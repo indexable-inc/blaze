@@ -286,8 +286,9 @@ pub const Queue = struct {
     /// the constants of all types, so a body is made and decoded once and not for each.
     called: code.evaluator.Bodies = .empty,
     known: ?code.evaluator.Known = null,
-    /// For the next evaluation, unless one is running.
-    pages: ?[]u8 = null,
+    /// The first memory of an evaluation, by how many run around it, kept for the next one there.
+    pages: std.ArrayList([]u8) = .empty,
+    running: u32 = 0,
     /// Set when only types ask this queue. Nothing in scratch then outlives the outermost constant.
     arena: ?*std.heap.ArenaAllocator = null,
     answers: IdMap(Item, Answer) = .empty,
@@ -471,10 +472,13 @@ pub const Queue = struct {
         const outer = self.scratch;
         defer self.scratch = outer;
         // Only the image outlives an evaluation. Most need little, and pages used before cost nothing to touch again.
-        const pages = self.pages orelse try self.a.alloc(u8, 512 << 10);
-        self.pages = null;
-        defer self.pages = pages;
-        var first: std.heap.BufferFirstAllocator = .init(pages, self.q.query_scratch orelse self.a);
+        if (self.running == self.pages.items.len) {
+            try self.pages.ensureUnusedCapacity(self.a, 1);
+            self.pages.appendAssumeCapacity(try self.a.alloc(u8, 512 << 10));
+        }
+        var first: std.heap.BufferFirstAllocator = .init(self.pages.items[self.running], self.q.query_scratch orelse self.a);
+        self.running += 1;
+        defer self.running -= 1;
         var arena: std.heap.ArenaAllocator = .init(first.allocator());
         defer arena.deinit();
         self.scratch = arena.allocator();
