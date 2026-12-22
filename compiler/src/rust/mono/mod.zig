@@ -154,7 +154,7 @@ const Reveal = struct {
             for (s.q.opaqueOwners(owner)) |d| _ = try s.checkedBody(d);
         } else switch (s.q.kind(owner)) {
             .fn_, .assoc_fn => {
-                if (s.q.parent(owner)) |p| if (s.q.kind(p) == .trait) return @import("hidden.zig").find(s, owner, alias.def, try fold.eraseAll(s.ts, alias.args));
+                if (s.q.parent(owner)) |p| if (s.q.kind(p) == .trait) return @import("hidden.zig").find(s, owner, alias.def, try s.normalized(alias.args, T.no_args));
                 _ = try s.checkedBody(owner);
             },
             else => return error.GapOpaqueDefinition,
@@ -376,7 +376,7 @@ pub const Queue = struct {
             var infer = types.infer.Table.codegen(self.a, self.ts);
             defer infer.deinit();
             var solver = types.solve.Solver(*DB.Worker).init(self.q, &infer, &self.solve_cache, T.no_args);
-            const found = types.select.resolveInstance(&solver, key.def, key.args) catch |err| return if (err == error.NonConcreteInstance) error.GapOpenInstance else err;
+            const found = adapters.implementing(self, &solver, key.def, key.args) catch |err| return if (err == error.NonConcreteInstance) error.GapOpenInstance else err;
             // The trait's own default stays under this key.
             if (found.def != key.def) {
                 const item: Item = .{ .def = found.def, .args = try self.concrete(found.args, T.no_args) };
@@ -550,6 +550,8 @@ pub const Queue = struct {
         var steps: u32 = 0;
         while (ts.flags(result).has_alias) : (steps += 1) {
             if (steps == 128) return error.OpaqueReturnDepth;
+            // `<V as Tr<'static>>::A`: the lifetimes in `V` are erased, and an impl can ask for the same one in both.
+            result = try fold.eraseAll(ts, result);
             const before = result;
             var reveal: Reveal = .{ .queue = self };
             result = try reveal.visit(result);
