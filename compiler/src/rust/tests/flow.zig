@@ -330,8 +330,6 @@ test "rust.flow alternatives, nested bindings and the rest of a slice bind" {
 
 // The results are the ones of rustc.
 test "rust.flow a pattern compares with a constant part by part" {
-    // The x86-64 backend has no pointers in data yet (GapDataPointer).
-    if (@import("builtin").cpu.arch != .aarch64) return error.SkipZigTest;
     const run = @import("programs.zig").expectSource;
     const items = " #[lang=\"copy\"] trait Copy{} impl Copy for E{} impl Copy for P{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} #[lang=\"structural_peq\"] trait Same{} #[lang=\"eq\"] trait Equal<R:?Sized=Self>{fn eq(&self,o:&R)->bool;} " ++
         "impl Equal for str{fn eq(&self,o:&str)->bool{let a=unsafe{&*(self as *const str as *const [u8])}; let b=unsafe{&*(o as *const str as *const [u8])}; match (a,b){([],[])=>true,([x],[y])=>*x==*y,([x,v],[y,w])=>*x==*y&&*v==*w,_=>false}}} " ++

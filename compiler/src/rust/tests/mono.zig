@@ -160,7 +160,6 @@ test "rust.mono recursion, repeated demands, scalar data and named failures" {
 }
 
 test "rust.mono constants and statics keep their memory from evaluation to native code" {
-    if (@import("builtin").os.tag != .macos or @import("builtin").cpu.arch != .aarch64) return error.SkipZigTest;
     const t = std.testing;
     const head =
         \\#![feature(no_core,lang_items)]
@@ -202,8 +201,7 @@ test "rust.mono constants and statics keep their memory from evaluation to nativ
         var out: Product = .{};
         errdefer std.debug.print("case {s} fault {?s}\n", .{ case[0], out.fault });
         try single(a, try std.mem.concat(a, u8, &.{ head, case[0] }), null, &out);
-        var code = try @import("../../codegen/aarch64.zig").compileForTest(a, &out.module);
-        var image = try @import("../../codegen/jit.zig").JitArena.load(a, &code);
+        var image = try @import("../code/native_test.zig").publish(a, &out.module);
         defer image.deinit();
         const run = try image.getFn(*const fn () callconv(.c) i32, out.entry);
         try t.expectEqual(case[1], run());
