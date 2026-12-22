@@ -138,7 +138,6 @@ comptime {
     _ = @import("rust/host/text.zig");
     _ = @import("rust/ids.zig");
     _ = @import("rust/intern.zig");
-    _ = @import("rust/items/check.zig");
     _ = @import("rust/items/generics.zig");
     _ = @import("rust/items/index.zig");
     _ = @import("rust/items/lower.zig");

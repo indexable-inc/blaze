@@ -23,6 +23,31 @@ pub fn check(q: anytype, d: Def) query.Error!void {
     if (c.refused) return error.Reported;
 }
 
+/// An impl is in its trait's crate or in one whose type it names. While a
+/// macro there has not run, that no impl exists is not known.
+pub fn unexpanded(q: anytype, ts: ty.Types, goal: Term) !bool {
+    var walk: struct {
+        q: @TypeOf(q),
+        ts: ty.Types,
+        found: bool = false,
+        fn crate(w: *@This(), d: Def) void {
+            const all = w.q.db.crates;
+            if (comptime !@hasDecl(std.meta.Child(std.meta.Elem(@TypeOf(all))), "faults")) return;
+            for (all[d.crate].faults()) |f| w.found = w.found or f.code == .gap;
+        }
+        pub fn visit(w: *@This(), t: Term) anyerror!Term {
+            switch (w.ts.get(t)) {
+                inline .adt, .alias, .foreign => |x| w.crate(x.def),
+                inline .is_trait, .exists_trait => |x| w.crate(x.trait),
+                else => {},
+            }
+            return fold.mapChildren(w.ts, t, w);
+        }
+    } = .{ .q = q, .ts = ts };
+    _ = try walk.visit(goal);
+    return walk.found;
+}
+
 fn Checker(comptime Q: type) type {
     return struct {
         const Self = @This();
@@ -111,30 +136,6 @@ fn Checker(comptime Q: type) type {
                 // Dropping a packed field moves it out first.
                 if (!last or (adt.repr.pack != null and try c.mayDrop(t))) try c.require(.sized, t);
             };
-        }
-
-        /// An impl is in its trait's crate or in one whose type it names. While a
-        /// macro there has not run, that no impl exists is not known.
-        fn unexpanded(c: *Self, goal: Term) !bool {
-            var walk: struct {
-                c: *Self,
-                found: bool = false,
-                fn crate(w: *@This(), d: Def) void {
-                    const all = w.c.q.db.crates;
-                    if (comptime !@hasDecl(std.meta.Child(std.meta.Elem(@TypeOf(all))), "faults")) return;
-                    for (all[d.crate].faults()) |f| w.found = w.found or f.code == .gap;
-                }
-                pub fn visit(w: *@This(), t: Term) anyerror!Term {
-                    switch (w.c.ts.get(t)) {
-                        inline .adt, .alias, .foreign => |x| w.crate(x.def),
-                        inline .is_trait, .exists_trait => |x| w.crate(x.trait),
-                        else => {},
-                    }
-                    return fold.mapChildren(w.c.ts, t, w);
-                }
-            } = .{ .c = c };
-            _ = try walk.visit(goal);
-            return walk.found;
         }
 
         fn mayDrop(c: *Self, t: Term) !bool {
@@ -360,7 +361,7 @@ fn Checker(comptime Q: type) type {
                 const settled = try own.visit(goal);
                 if (settled != goal) answer = try solver.prove(settled);
             }
-            if (answer.status == .no and try c.unexpanded(answer.failed orelse goal)) return error.GapUnexpandedMacro;
+            if (answer.status == .no and try unexpanded(c.q, c.ts, answer.failed orelse goal)) return error.GapUnexpandedMacro;
             const text = switch (answer.status) {
                 .yes => return,
                 .no => switch (c.ts.tag(goal)) {
