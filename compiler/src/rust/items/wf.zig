@@ -369,7 +369,7 @@ fn Checker(comptime Q: type, comptime Body: type) type {
                 },
                 // It runs under the clauses that hold where it is written.
                 inline .fn_def, .closure, .coroutine, .coroutine_closure => |x| if (Body != void) if (c.value)
-                    for (c.ts.items(try @import("../body/check/calls.zig").clauses(c.body, x.def))) |p| try c.declared(p.term(), x.args),
+                    for (c.ts.items(try c.body.clauses(x.def))) |p| try c.declared(p.term(), x.args),
                 // A constant's own expression is checked as a body.
                 .ct_unevaluated => return t,
                 else => {},
