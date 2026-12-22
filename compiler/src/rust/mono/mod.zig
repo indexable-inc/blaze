@@ -738,7 +738,7 @@ pub const Queue = struct {
     }
 
     /// The body of `d` as its source says it, with its types.
-    pub fn checkedBody(self: *Queue, d: Def) anyerror!*const bodies.stored.Checked.Body {
+    pub fn checkedBody(self: *Queue, d: Def) anyerror!*const bodies.stored.Checked.Kept {
         const q = self.q;
         const prior = q.faults.items.len;
         const found = bodies.stored.checked(q, d) catch |err| return self.refused(.bodies, if (err == error.Cycle) error.BodyNeedsItself else err);
@@ -769,7 +769,7 @@ pub const Queue = struct {
         q.current = d.owner();
         const checked = try self.checkedBody(d);
         const in_const = self.program != null;
-        const whole: ?*const Family = if (checked.h.unrolled != 0) null else whole: {
+        const whole: ?*const Family = if (checked.unrolled != 0) null else whole: {
             const prior = q.faults.items.len;
             const found = flows.stored.graph(q, d, in_const) catch |err| return self.refused(.flow, if (err == error.Cycle) error.BodyNeedsItself else err);
             break :whole switch (found.*) {
@@ -781,15 +781,16 @@ pub const Queue = struct {
                 },
             };
         };
-        if (whole) |f| if (!q.db.obligations or !try self.varies(d, &checked.t)) return f;
+        if (whole) |f| if (!q.db.obligations or !try self.varies(d, checked)) return f;
         const slot: Narrow = .{ .key = key, .in_const = in_const };
         if (self.narrow.get(slot)) |f| return f;
         const made = try self.a.create(Family);
-        made.* = if (whole == null) try self.unrolledGraph(key, checked) else made: {
+        const body = try checked.open(self.scratch);
+        made.* = if (whole == null) try self.unrolledGraph(key, &body) else made: {
             // The generic graph is the proof. What the arguments make a type owe is still checked.
-            var typed = try self.visit(checked.t, key.args);
+            var typed = try self.visit(body.t, key.args);
             typed.args = key.args;
-            break :made switch (try self.flow(key, &checked.h, &typed, .instance)) {
+            break :made switch (try self.flow(key, &body.h, &typed, .instance)) {
                 .family => |f| f,
                 .fault => |fault| return self.flowFault(fault),
                 .refused => unreachable,
@@ -839,10 +840,8 @@ pub const Queue = struct {
     }
 
     /// Whether the types of the body change on the way to an instance.
-    fn varies(self: *Queue, d: Def, t: *const typed_tree.Typed) !bool {
-        if ((try self.q.generics(d)).count() != 0 or self.ts.flags(try flows.stored.declared(self.ts, self.q, d)).has_alias) return true;
-        inline for (.{ t.expr_ty, t.pat_ty, t.local_ty }) |column| for (column) |x| if (self.ts.flags(x).has_alias) return true;
-        return false;
+    fn varies(self: *Queue, d: Def, checked: *const bodies.stored.Checked.Kept) !bool {
+        return checked.projects or (try self.q.generics(d)).count() != 0 or self.ts.flags(try flows.stored.declared(self.ts, self.q, d)).has_alias;
     }
 
     /// At most `most` copies of the members of each loop, with the types that only a member decides.

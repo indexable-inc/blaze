@@ -1,6 +1,6 @@
 //! Lists of small tagged values without the room that their largest variant would need, for what is written once and
 //! then only read from its start to its end. A value is its tags and the fields of its variants, byte after byte. The
-//! types say how to read, so nothing in the bytes does.
+//! types say how to read, so nothing in the bytes does. What a value points at follows it.
 const std = @import("std");
 const A = std.mem.Allocator;
 
@@ -13,6 +13,18 @@ fn default(comptime T: type, comptime name: []const u8) ?@FieldType(T, name) {
     return x.field_attrs[std.meta.fieldIndex(T, name).?].defaultValue(@FieldType(T, name));
 }
 
+/// Whether a `T` has anything behind it.
+fn points(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .pointer => true,
+        .optional => |x| points(x.child),
+        .@"struct", .@"union" => for (std.meta.fieldNames(T)) |name| {
+            if (points(@FieldType(T, name))) break true;
+        } else false,
+        else => false,
+    };
+}
+
 pub const Writer = struct {
     a: A,
     /// For `Reader`.
@@ -21,11 +33,29 @@ pub const Writer = struct {
     pub fn all(w: *Writer, items: anytype) A.Error!void {
         @setEvalBranchQuota(20_000);
         const T = std.meta.Elem(@TypeOf(items));
-        for (items) |*x| {
+        for (items) |*x| try w.one(T, x);
+    }
+
+    pub fn one(w: *Writer, comptime T: type, x: *const T) A.Error!void {
+        @setEvalBranchQuota(20_000);
+        {
             try w.bytes.ensureUnusedCapacity(w.a, comptime most(T));
             var at = w.bytes.items.ptr + w.bytes.items.len;
             value(&at, T, x);
             w.bytes.items.len = at - w.bytes.items.ptr;
+        }
+        if (comptime points(T)) try w.behind(T, x);
+    }
+
+    fn behind(w: *Writer, comptime T: type, v: *const T) A.Error!void {
+        switch (@typeInfo(T)) {
+            .pointer => |p| if (p.size == .slice) try w.all(v.*) else try w.one(p.child, v.*),
+            .optional => |x| if (v.*) |*inner| try w.behind(x.child, inner),
+            .@"struct" => inline for (comptime std.meta.fieldNames(T)) |name| if (comptime points(@FieldType(T, name))) try w.behind(@FieldType(T, name), &@field(v, name)),
+            .@"union" => switch (v.*) {
+                inline else => |*x| if (comptime points(std.meta.Child(@TypeOf(x)))) try w.behind(std.meta.Child(@TypeOf(x)), x),
+            },
+            else => comptime unreachable,
         }
     }
 
@@ -45,6 +75,7 @@ pub const Writer = struct {
                 break :largest @sizeOf(std.meta.Tag(T)) + n;
             },
             .bool, .int, .@"enum" => @sizeOf(T),
+            .pointer => |p| if (p.size == .slice) @sizeOf(u32) else 0,
             else => @compileError("no list of " ++ @typeName(T) ++ " can be squeezed"),
         };
     }
@@ -59,6 +90,7 @@ pub const Writer = struct {
         switch (@typeInfo(T)) {
             .void => {},
             .bool, .int => put(at, T, v.*),
+            .pointer => |p| if (p.size == .slice) put(at, u32, @intCast(v.len)),
             .@"enum" => put(at, @Int(.unsigned, @sizeOf(T) * 8), @backingInt(v.*)),
             .optional => |x| {
                 put(at, bool, v.* != null);
@@ -86,7 +118,38 @@ pub const Writer = struct {
 pub const Reader = struct {
     bytes: []const u8,
 
-    /// `out` has the types and lengths, in order, that the writer was given.
+    /// A `T` that the writer was given by `one`, with what it points at in the memory of `a`.
+    pub fn one(r: *Reader, a: A, comptime T: type) A.Error!T {
+        var out: [1]T = undefined;
+        r.all(T, &out);
+        if (comptime points(T)) try r.behind(a, T, &out[0]);
+        return out[0];
+    }
+
+    fn behind(r: *Reader, a: A, comptime T: type, v: *T) A.Error!void {
+        @setEvalBranchQuota(20_000);
+        switch (@typeInfo(T)) {
+            .pointer => |p| if (p.size == .slice) {
+                const out = try a.alloc(p.child, v.len);
+                if (comptime points(p.child)) {
+                    for (out) |*x| x.* = try r.one(a, p.child);
+                } else r.all(p.child, out);
+                v.* = out;
+            } else {
+                const out = try a.create(p.child);
+                out.* = try r.one(a, p.child);
+                v.* = out;
+            },
+            .optional => |x| if (v.*) |*inner| try r.behind(a, x.child, inner),
+            .@"struct" => inline for (comptime std.meta.fieldNames(T)) |name| if (comptime points(@FieldType(T, name))) try r.behind(a, @FieldType(T, name), &@field(v, name)),
+            .@"union" => switch (v.*) {
+                inline else => |*x| if (comptime points(std.meta.Child(@TypeOf(x)))) try r.behind(a, std.meta.Child(@TypeOf(x)), x),
+            },
+            else => comptime unreachable,
+        }
+    }
+
+    /// Without what the values point at. `out` has the types and lengths, in order, that the writer was given.
     pub fn all(r: *Reader, comptime T: type, out: []T) void {
         @setEvalBranchQuota(20_000);
         var at = r.bytes.ptr;
@@ -106,6 +169,8 @@ pub const Reader = struct {
         switch (@typeInfo(T)) {
             .void => {},
             .bool, .int => to.* = take(at, T),
+            // Not a place yet: `behind` gives it one.
+            .pointer => |p| to.* = if (p.size == .slice) @as([*]p.child, undefined)[0..take(at, u32)] else undefined,
             .@"enum" => |x| to.* = @fromBackingInt(@as(x.tag_type, @truncate(take(at, @Int(.unsigned, @sizeOf(T) * 8))))),
             .optional => |x| if (take(at, bool)) {
                 to.* = @as(x.child, undefined);
@@ -175,4 +240,14 @@ test "fast.squeeze values of every size come back" {
     try std.testing.expectEqual(5 + 13, small.bytes.items.len);
     try std.testing.expectEqual(4, paths[1].rest.start);
     try std.testing.expectEqual(0, paths[0].rest.len);
+    // Pointers inside pointers, an absent one and an empty list.
+    const Deep = struct { names: []const []const u32, next: ?*const Path, kind: union(enum) { none, at: *const u32 } };
+    const deep: Deep = .{ .names = &.{ &.{ 1, 2 }, &.{}, &.{3} }, .next = &paths[1], .kind = .{ .at = &8 } };
+    var many: Writer = .{ .a = arena.allocator() };
+    try many.all(&[_]Deep{ .{ .names = &.{}, .next = null, .kind = .none }, deep });
+    var again: Reader = .{ .bytes = many.bytes.items };
+    const none = try again.one(arena.allocator(), Deep);
+    try std.testing.expect(none.next == null and none.names.len == 0 and none.kind == .none);
+    try std.testing.expectEqualDeep(deep, try again.one(arena.allocator(), Deep));
+    try std.testing.expectEqual(0, again.bytes.len);
 }
