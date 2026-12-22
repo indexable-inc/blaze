@@ -39,6 +39,8 @@ pub const Facts = struct {
     variants: IdMap(struct { t: ty.Ty, index: u32 }, Variant) = .empty,
     drop_fields: IdMap(ty.Ty, ty.List) = .empty,
     behavior: IdMap(ty.Ty, Behavior) = .empty,
+    /// Types that nothing proves `Sized`. Their values have no temporary.
+    unsized: IdMap(ty.Ty, void) = .empty,
     statics: IdMap(ids.Def, ty.Mutability) = .empty,
     constants: IdMap(ids.Def, void) = .empty,
     /// The body's own generic arguments, which a `const` block inside it shares.
@@ -95,10 +97,16 @@ pub const Facts = struct {
         const mode: Behavior = switch (ts.get(v)) {
             .prim, .arbitrary_int, .fn_def, .fn_ptr, .ptr => .copy,
             // The bound can come through a supertrait.
-            .param => if (solver.q.lang(.copy) == null) .drop else try abstract(solver, v) orelse return null,
+            .param => blk: {
+                if (solver.q.lang(.sized)) |sized| if ((try solver.require(sized, v)).status != .yes) try f.unsized.put(solver.table.a, v, {});
+                break :blk if (solver.q.lang(.copy) == null) .drop else try abstract(solver, v) orelse return null;
+            },
             .ref => |r| if (r.mutability == .mut) .move else .copy,
             // Only its vtable knows what it owns.
-            .dynamic => .drop,
+            .dynamic => blk: {
+                try f.unsized.put(solver.table.a, v, {});
+                break :blk .drop;
+            },
             inline .pattern, .via => |p| try f.classify(solver, p.ty, depth + 1) orelse return null,
             .tuple => |tuple| blk: {
                 var result: Behavior = .copy;

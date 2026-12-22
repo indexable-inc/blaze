@@ -156,6 +156,7 @@ comptime {
     _ = @import("rust/layout/widths.zig");
     _ = @import("rust/map.zig");
     _ = @import("rust/mono/callable.zig");
+    _ = @import("rust/mono/coerce.zig");
     _ = @import("rust/mono/dispatch.zig");
     _ = @import("rust/mono/intrinsics.zig");
     _ = @import("rust/mono/native.zig");

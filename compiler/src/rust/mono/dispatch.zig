@@ -203,9 +203,12 @@ pub const Dispatch = struct {
         return keys;
     }
 
-    /// The table that a pointer to `source` carries once it points to `object`.
-    pub fn vtable(self: *Dispatch, queue: anytype, source: T, object: T, depth: u32) anyerror!void {
+    /// The table that a pointer to `from` carries once it points to `to`.
+    pub fn vtable(self: *Dispatch, queue: anytype, from: T, to: T, depth: u32) anyerror!void {
         const ts = queue.ts;
+        const ends = try rust.code.records_api.unsized(ts, &queue.records, from, to);
+        const source = ends.from;
+        const object = ends.to;
         if (ts.tag(object) != .dynamic) return;
         if (ts.tag(source) == .dynamic) return error.GapObjectUpcast;
         if (self.vtables.tables.contains(.{ .interface = object, .source = source })) return;
