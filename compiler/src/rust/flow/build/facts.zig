@@ -52,6 +52,19 @@ pub const Facts = struct {
                 const n = len.ct_int;
                 break :blk if (n.w0 | n.w1 | n.w2 | n.w3 == 0) .move else .drop;
             },
+            .alias => |alias| blk: {
+                if (alias.kind == .opaque_ or alias.kind == .inherent) return null;
+                var concrete = v;
+                if ((try solver.normalize(&concrete)).status == .yes and concrete != v)
+                    break :blk try f.classify(solver, concrete, depth + 1) orelse return null;
+                if (alias.kind != .projection or !ts.flags(v).has_param) return null;
+                const copy = solver.q.lang(.copy) orelse return null;
+                break :blk switch ((try solver.require(copy, v)).status) {
+                    .yes => .copy,
+                    .no => .drop,
+                    .ambiguous, .overflow => return null,
+                };
+            },
             .adt => blk: {
                 if (f.missing_index) return null;
                 const flags = ts.flags(v);
@@ -67,7 +80,11 @@ pub const Facts = struct {
                 }
                 const args = try ts.list(&.{.of(.ty, v)});
                 if (try solver.selectImpl(copy, args) != null) break :blk .copy;
-                break :blk if (try types.select.needsDrop(solver, v)) .drop else .move;
+                const needs = types.select.needsDrop(solver, v) catch |err| switch (err) {
+                    error.UnnormalizedDropType => try @import("../drops/glue.zig").needsDrop(solver, v),
+                    else => return err,
+                };
+                break :blk if (needs) .drop else .move;
             },
             else => return null,
         };
