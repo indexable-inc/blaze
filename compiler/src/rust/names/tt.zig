@@ -53,11 +53,11 @@ pub const View = struct {
 };
 
 pub fn lex(a: A, symbols: *Symbols, src: []const u8, edition: ids.Edition) !View {
-    return lexInto(a, a, symbols, src, edition);
+    return lexInto(a, a, symbols, src, edition, .spelled);
 }
 /// For a source file: what stays lives in `keep`, the rest in `scratch`.
-pub fn lexInto(keep: A, scratch: A, symbols: *Symbols, src: []const u8, edition: ids.Edition) !View {
-    return index(keep, symbols, try @import("../syntax/source.zig").lexInto(keep, scratch, symbols, src, edition), @fromBackingInt(0));
+pub fn lexInto(keep: A, scratch: A, symbols: *Symbols, src: []const u8, edition: ids.Edition, docs: @import("../syntax/source.zig").Docs) !View {
+    return index(keep, symbols, try @import("../syntax/source.zig").lexInto(keep, scratch, symbols, src, edition, docs), @fromBackingInt(0));
 }
 pub fn ident(tag: Tag) bool {
     return @backingInt(tag) <= @backingInt(Tag.kw_gen) and @as(lexer.TokenTag, @fromBackingInt(@backingInt(tag))).isAnyKeywordOrIdent();

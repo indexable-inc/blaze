@@ -329,7 +329,19 @@ const Writer = struct {
 
     fn copy(w: *Writer, first: u32, last: u32) !void {
         try w.rows.ensureUnusedCapacity(w.c.work, last - first);
-        for (first..last) |i| w.rows.appendAssumeCapacity(.{ .tag = w.v.tokens.tags[i], .text = w.v.tokens.text.at(i), .origin = w.v.origin(@intCast(i)) });
+        for (first..last) |i| {
+            const tag = w.v.tokens.tags[i];
+            var text = w.v.tokens.text.at(i);
+            if (text == .empty and (tag == .doc_outer or tag == .doc_inner)) text = try w.comment(i);
+            w.rows.appendAssumeCapacity(.{ .tag = tag, .text = text, .origin = w.v.origin(@intCast(i)) });
+        }
+    }
+
+    /// The doc comment at a token of a file. See `files.zig` `spell`.
+    fn comment(w: *Writer, i: usize) error{ OutOfMemory, UndecidedMacroInput }!Symbol {
+        const text = w.c.texts.getPtr(w.buffer) orelse return error.UndecidedMacroInput;
+        const bytes = text.bytes orelse return error.UndecidedMacroInput;
+        return w.v.symbols.intern(@import("../syntax/source.zig").comment(bytes, w.v.tokens.starts.?.at(i)));
     }
 
     fn upto(w: *Writer, end: u32) !void {

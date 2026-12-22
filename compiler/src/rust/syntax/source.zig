@@ -22,7 +22,7 @@ const Columns = struct {
         c.n += 1;
     }
 
-    fn comments(c: *Columns, syms: *symbols.Symbols, bytes: []const u8, offset: usize) A.Error!void {
+    fn comments(c: *Columns, syms: *symbols.Symbols, bytes: []const u8, offset: usize, docs: Docs) A.Error!void {
         var i: usize = 0;
         while (std.mem.findScalar(u8, bytes[i..], '/')) |delta| {
             i += delta;
@@ -40,11 +40,23 @@ const Columns = struct {
             if (tail.len < 3) continue;
             const inner = tail[2] == '!';
             if (!inner and (tail[2] != tail[1] or (tail.len > 3 and tail[3] == tail[1]) or (!line and i == start + 4))) continue;
-            const end = if (line and i < bytes.len and bytes[i - 1] == '\r') i - 1 else i;
-            c.put(offset + start, if (inner) .doc_inner else .doc_outer, try syms.intern(bytes[start..end]));
+            const text: ids.Symbol = if (docs == .spelled) try syms.intern(comment(bytes, start)) else .empty;
+            c.put(offset + start, if (inner) .doc_inner else .doc_outer, text);
         }
     }
 };
+
+/// Whether the tokens of doc comments get their text. A file has as much text in them as in all else, and hardly anyone
+/// reads it.
+pub const Docs = enum { spelled, unspelled };
+
+/// The doc comment that starts at `start`, without its line end.
+pub fn comment(bytes: []const u8, start: usize) []const u8 {
+    const tail = bytes[start..];
+    if (tail[1] != '/') return bytes[start .. scan.blockEnd(true, bytes, start + 2) orelse bytes.len];
+    const end = std.mem.findScalar(u8, tail, '\n') orelse return tail;
+    return tail[0 .. end - @intFromBool(tail[end - 1] == '\r')];
+}
 
 // Repeated identifiers within one buffer need no shard lock. Store offsets
 // into this buffer only, and verify every candidate against the full spelling.
@@ -67,11 +79,11 @@ const Recent = struct {
 };
 
 pub fn lex(a: A, syms: *symbols.Symbols, bytes: []const u8, edition: ids.Edition) (A.Error || error{SourceTooLarge})!tokens.Tokens {
-    return lexInto(a, a, syms, bytes, edition);
+    return lexInto(a, a, syms, bytes, edition, .spelled);
 }
 
 /// The columns live in `keep`, written once. `scratch` holds the raw tokens.
-pub fn lexInto(keep: A, scratch: A, syms: *symbols.Symbols, bytes: []const u8, edition: ids.Edition) (A.Error || error{SourceTooLarge})!tokens.Tokens {
+pub fn lexInto(keep: A, scratch: A, syms: *symbols.Symbols, bytes: []const u8, edition: ids.Edition, docs: Docs) (A.Error || error{SourceTooLarge})!tokens.Tokens {
     if (bytes.len >= std.math.maxInt(u32)) return error.SourceTooLarge;
     var result = try lexer.lex(scratch, bytes);
     defer result.deinit(scratch);
@@ -93,7 +105,7 @@ pub fn lexInto(keep: A, scratch: A, syms: *symbols.Symbols, bytes: []const u8, e
 
     var recent: Recent = .{};
     for (tags, starts, lens) |tag, start, len| {
-        if (start > end + 1) try c.comments(syms, bytes[end..start], end);
+        if (start > end + 1) try c.comments(syms, bytes[end..start], end, docs);
         end = start + len;
         const raw = bytes[start..end];
         // A tuple field followed by a spaced method call lexes as ". 0.".
