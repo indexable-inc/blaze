@@ -330,6 +330,23 @@ pub const Tree = struct {
         return self.rows.items(.token)[@backingInt(n)];
     }
 
+    /// Whether a type that is written at `n` leaves a part of itself, a `_`, to inference.
+    pub fn inferred(self: *const Tree, n: Index) bool {
+        if (n == .none) return false;
+        switch (self.tag(n)) {
+            .ty_infer, .expr_infer => return true,
+            inline else => |t| {
+                const node = self.as(t, n);
+                inline for (comptime std.meta.fieldNames(@TypeOf(node))) |name| switch (@FieldType(@TypeOf(node), name)) {
+                    Index => if (self.inferred(@field(node, name))) return true,
+                    List => for (self.list(@field(node, name))) |child| if (self.inferred(child)) return true,
+                    else => {},
+                };
+                return false;
+            },
+        }
+    }
+
     /// How many of a function's last parameters its `using` clause declares. `params` are the ones that no `cfg` removes.
     pub fn hidden(self: *const Tree, f: @FieldType(Node, "item_fn"), params: []const Index) u32 {
         const using = f.using.unwrap() orelse return 0;

@@ -41,9 +41,13 @@ pub fn signature(q: anytype, d: Def) Error!query.Signature {
         .expr_closure => |f| {
             c.regions = f.binder.len;
             c.binder = f.binder;
-            if (f.ret == .none) return (try q.callable(d)).signature;
+            // What the source leaves out, the body around the closure infers.
             const tr = &q.source(d).tree;
-            for (try q.active(d, f.params)) |n| if (tr.as(.param, n).ty == .none) return (try q.callable(d)).signature;
+            if (f.ret == .none or tr.inferred(f.ret)) return (try q.callable(d)).signature;
+            for (try q.active(d, f.params)) |n| {
+                const written = tr.as(.param, n).ty;
+                if (written == .none or tr.inferred(written)) return (try q.callable(d)).signature;
+            }
             return function(q, d, &c, .{ .is_const = f.flags.is_const, .is_async = f.flags.is_async, .is_gen = f.flags.is_gen }, .empty, f.params, f.ret);
         },
         // An `async` or `gen` block. Its body says what it gives.

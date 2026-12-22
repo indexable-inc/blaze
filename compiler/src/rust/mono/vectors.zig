@@ -73,7 +73,8 @@ fn select(target: ?Target, op: Op, size: u32, width: u32, elem: Kind) ?Native {
     const bitwise = op == .binary and elem != .float and (op.binary == .bit_and or op.binary == .bit_or or op.binary == .bit_xor);
     if (bitwise and size == 8) return .{ .size = size, .lane = width, .kind = .{ .word = op.binary } };
     // A lane has the instruction even where a whole vector is short.
-    if (op == .sqrt and elem == .float and (width == 4 or width == 8)) return .{ .size = size, .lane = width, .kind = .sqrt };
+    if (op == .sqrt and elem == .float and (width == 4 or width == 8 or width == 2 and halves(target))) return .{ .size = size, .lane = width, .kind = .sqrt };
+    if (op == .fused and op.fused == .exact and elem == .float and width == 8 and fused(target)) return .{ .size = size, .lane = width, .kind = .fused };
     if (size % 16 != 0) return null;
     const kind: Native.Kind = switch (op) {
         .splat => if (width > 8) return null else .splat,
@@ -108,8 +109,7 @@ fn select(target: ?Target, op: Op, size: u32, width: u32, elem: Kind) ?Native {
             } };
         },
         .bitmask => if (size == 16 and width == 1 and elem != .float) .{ .direct = .vmask_u8x16 } else return null,
-        .fused => |f| if (f == .exact and elem == .float and width == 8 and fused(target)) .fused else return null,
-        .neg, .abs, .round, .sqrt, .cast, .shuffle, .extract, .insert, .select, .memory, .fold => return null,
+        .fused, .neg, .abs, .round, .sqrt, .cast, .shuffle, .extract, .insert, .select, .memory, .fold => return null,
     };
     return .{ .size = size, .lane = width, .kind = kind };
 }
@@ -120,6 +120,11 @@ fn fused(target: ?Target) bool {
         .apple_arm64, .aapcs64 => true,
         .sysv, .win64 => false,
     };
+}
+
+/// Whether an instruction converts between a half and a single.
+fn halves(target: ?Target) bool {
+    return @import("../../ir/ssa/convention.zig").of(target orelse return false).half == .instruction;
 }
 
 fn Lanes(comptime R: type) type {
@@ -200,6 +205,7 @@ fn Lanes(comptime R: type) type {
         fn float(l: L, s: Shape) !struct { word: T, count: T, digits: u7, one: u128 } {
             if (kindOf(l.r.ts, s.elem) != .float) return error.InvalidVector;
             return switch (s.width) {
+                2 => .{ .word = .prim(.u16), .count = .prim(.i16), .digits = 10, .one = @as(u16, @bitCast(@as(f16, 1))) },
                 4 => .{ .word = .prim(.u32), .count = .prim(.i32), .digits = 23, .one = @as(u32, @bitCast(@as(f32, 1))) },
                 8 => .{ .word = .prim(.u64), .count = .prim(.i64), .digits = 52, .one = @as(u64, @bitCast(@as(f64, 1))) },
                 else => error.GapVectorRounding,
@@ -230,14 +236,14 @@ fn Lanes(comptime R: type) type {
             const kept = try l.choose(t, s.width, try l.bin(T.bool, .lt, size, limit), near, size);
             return l.same(t, try l.bin(f.word, .bit_or, try l.same(f.word, kept), sign));
         }
-        /// `x * y + z`. The product of two singles is exact in a double. The sum there is rounded to odd, so
-        /// that rounding it to a single gives what one rounding of the exact value would.
+        /// `x * y + z`. The product of two singles is exact in a double, as that of two halves is in a single.
+        /// The sum there is rounded to odd, so that rounding it back gives what one rounding of the exact value would.
         fn fused(l: L, exact: bool, s: Shape, x: V, y: V, z: V) !V {
             _ = try l.float(s);
             if (!exact) return l.bin(s.elem, .add, try l.bin(s.elem, .mul, x, y), z);
-            if (s.width != 4) return error.GapVectorFused;
-            const d: T = .prim(.f64);
-            const w: T = .prim(.u64);
+            if (s.width > 4) return error.GapVectorFused;
+            const d: T = if (s.width == 4) .prim(.f64) else .prim(.f32);
+            const w: T = if (s.width == 4) .prim(.u64) else .prim(.u32);
             const zero = try l.same(d, try l.lit(w, 0));
             const p = try l.bin(d, .mul, try l.cast(s.elem, d, x), try l.cast(s.elem, d, y));
             const q = try l.cast(s.elem, d, z);
@@ -250,7 +256,7 @@ fn Lanes(comptime R: type) type {
             const word = try l.same(w, sum);
             const even = try l.bin(T.bool, .eq, try l.bin(w, .bit_and, word, try l.lit(w, 1)), try l.lit(w, 0));
             const outward = try l.bin(T.bool, .eq, above, try l.bin(T.bool, .lt, zero, sum));
-            const step = try l.choose(w, 8, outward, try l.lit(w, 1), try l.lit(w, std.math.maxInt(u64)));
+            const step = try l.choose(w, 2 * s.width, outward, try l.lit(w, 1), try l.lit(w, if (s.width == 4) std.math.maxInt(u64) else std.math.maxInt(u32)));
             const change = try l.bin(w, .bit_and, step, try l.mask(w, try l.bin(T.bool, .bit_and, inexact, even)));
             return l.cast(d, s.elem, try l.same(d, try l.bin(w, .add, word, change)));
         }

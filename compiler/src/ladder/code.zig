@@ -207,6 +207,7 @@ pub fn isWorker(args: []const S) bool {
 pub const Counts = struct {
     total: usize = 0,
     offered: usize = 0,
+    compile_time: usize = 0,
     ns: u64 = 0,
     instructions: u64 = 0,
     stats: Stats = .{},
@@ -214,6 +215,7 @@ pub const Counts = struct {
     pub fn add(c: *Counts, o: Counts) void {
         c.total += o.total;
         c.offered += o.offered;
+        c.compile_time += o.compile_time;
         c.instructions += o.instructions;
         for (&c.failed.values, o.failed.values) |*n, more| n.* += more;
         c.stats.bytes += o.stats.bytes;
@@ -227,6 +229,7 @@ pub const Counts = struct {
         if (c.instructions != 0) try w.print("{d:.3} G instructions retired on this rung\n", .{@as(f64, @floatFromInt(c.instructions)) / 1e9});
         const f = c.failed;
         try w.print("{d} failed here, {d} blocked (items {d}, bodies {d}, flow {d})\n", .{ f.get(.code), f.get(.items) + f.get(.bodies) + f.get(.flow), f.get(.items), f.get(.bodies), f.get(.flow) });
+        if (c.compile_time != 0) try w.print("{d} functions not scored: they run only at compile time\n", .{c.compile_time});
         if (c.offered != 0) try w.print("{d} functions not scored: they offer an operation of one processor to other crates\n", .{c.offered});
     }
 };
@@ -256,6 +259,7 @@ pub fn score(db: *@import("../rust/session.zig").Database, keep: A, scratch: A, 
         r.code.stats = .{ .count = coverage.done.items.len, .chain = out.chain, .bytes = root.bytes, .ns = now() - start };
         r.code.total = coverage.done.items.len + coverage.failures.items.len;
         r.code.offered = coverage.offered;
+        r.code.compile_time = coverage.compile_time;
         const spent = try a.alloc(Spent, coverage.spent.items.len);
         for (spent, coverage.spent.items) |*to, from| to.* = .{ .def = from.def, .rung = .code, .instructions = from.instructions };
         try keys.dearest(keep, a, &r.costs, spent);
@@ -263,7 +267,7 @@ pub fn score(db: *@import("../rust/session.zig").Database, keep: A, scratch: A, 
         var rows: std.AutoArrayHashMapUnmanaged(struct { def: Def, reason: [*]const u8, len: usize, step: mono.Step }, ledger.Row) = .empty;
         for (coverage.failures.items) |f| {
             r.code.failed.getPtr(f.step).* += 1;
-            const reason = try coverage.text(a, f);
+            const reason = if (f.why) |why| try coverage.shared(a, try keys.waits(a, why)) else try coverage.text(a, f);
             const slot = try rows.getOrPut(a, .{ .def = f.def, .reason = reason.ptr, .len = reason.len, .step = f.step });
             if (slot.found_existing) {
                 slot.value_ptr.n += 1;
