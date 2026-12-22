@@ -446,7 +446,7 @@ pub fn inferred(q: anytype, d: Def) ![]const ty.Pred {
     return out.toOwnedSlice(q.a);
 }
 
-fn predicate(ts: ty.Types, subject: Term, bound: Term) !Term {
+pub fn predicate(ts: ty.Types, subject: Term, bound: Term) !Term {
     return ts.make(if (ty.isRegion(ts.tag(subject)))
         .{ .outlives_region = .{ .regions = 0, .a = subject, .b = bound } }
     else

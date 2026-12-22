@@ -83,7 +83,7 @@ test "rust.items an associated type through a higher-ranked bound" {
         .{ "trait G{type U;} trait I:Q<Y:G>{type U;type L:I<U=Self::U>;} fn f<T:I>(x:&T::U){}", null },
         .{ "trait G{type U;} trait I:Q<Y:G>{} fn f<T:I>(x:&T::U){}", "E0220" },
         // Hundreds of supertraits, of which one path leads to the item.
-        .{ "trait B0<A>{} trait B1<A>:B0<A>+B0<(A,)>+B0<[A;0]>+B0<&'static A>{} trait B2<A>:B1<A>+B1<(A,)>+B1<[A;0]>+B1<&'static A>{} trait B3<A>:B2<A>+B2<(A,)>+B2<[A;0]>+B2<&'static A>{} trait B4<A>:B3<A>+B3<(A,)>+B3<[A;0]>+B3<&'static A>{} trait B5<A>:B4<A>+B4<(A,)>+B4<[A;0]>+B4<&'static A>+Q{} fn f<T:B5<u8>>(x:&T::Y){}", null },
+        .{ "trait B0<A>{} trait B1<A>:B0<A>+B0<(A,)>+B0<[A;0]>+B0<*const A>{} trait B2<A>:B1<A>+B1<(A,)>+B1<[A;0]>+B1<*const A>{} trait B3<A>:B2<A>+B2<(A,)>+B2<[A;0]>+B2<*const A>{} trait B4<A>:B3<A>+B3<(A,)>+B3<[A;0]>+B3<*const A>{} trait B5<A>:B4<A>+B4<(A,)>+B4<[A;0]>+B4<*const A>+Q{} fn f<T:B5<u8>>(x:&T::Y){}", null },
         .{ "trait M where Self:Q,Self:V<Self::Y>{fn m(x:&Self::Y,y:&Self::W);}", null },
     }) |case| try expectItems(.rust2024, defs ++ case[0], case[1]);
     // A constraint on the trait that declares the item is read to find it, a bound on it is not.

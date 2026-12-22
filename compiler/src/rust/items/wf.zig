@@ -101,6 +101,18 @@ pub fn implemented(q: anytype, a: std.mem.Allocator, ts: ty.Types, env: Term, tr
     };
 }
 
+/// What the projection `t` stands for under the clauses of item `d`, without lifetimes.
+pub fn standsFor(q: anytype, a: std.mem.Allocator, ts: ty.Types, d: Def, t: Term) !Term {
+    var c: Checker(@TypeOf(q), void) = .{ .q = q, .a = a, .owner = d, .at = d, .body = {}, .ts = ts };
+    try c.enter(d);
+    var table: infer.Table = .init(c.a, c.ts);
+    table.erased = true;
+    var solver = solve.Solver(@TypeOf(q)).init(q, &table, try q.memory(), c.env);
+    var out = try fold.eraseFree(c.ts, t);
+    if ((try solver.normalize(&out)).status != .yes) return error.GapUnnormalizedAlias;
+    return out;
+}
+
 /// `Body` is void for an item, or the check of a body, whose table knows its closures.
 fn Checker(comptime Q: type, comptime Body: type) type {
     return struct {

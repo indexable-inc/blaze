@@ -540,3 +540,117 @@ test "rust.items a program starts at a function that the runtime can call" {
     try std.testing.expectEqual(null, try @import("../solve.zig").itemsOfProgram("#![no_main]" ++ more));
     try std.testing.expectEqual(null, try items(more));
 }
+
+test "rust.items the types that an item writes have the lifetimes that their parts ask for" {
+    // Every verdict is rustc's, and every code is the one that its own tests expect.
+    const declared =
+        \\#![feature(no_core)] #![no_core]
+        \\#[lang="pointee_sized"] trait PointeeSized{} #[lang="meta_sized"] trait MetaSized:PointeeSized{} #[lang="sized"] trait Sized:MetaSized{}
+        \\trait Z{} trait A{type X;} trait L<'a>:'a{type P;} trait M<'a,T:'a>{type Y;} trait G{type I<'a> where Self:'a;} trait W{type J<'a:'static>;} struct St<T:'static>(T); struct Rf<'a,T:'a>(&'a T); struct Bx<T:?Sized>(*const T); struct Kv<T>(T); impl<T> A for Kv<T>{type X=u8;} struct Ks<T>(T); impl<T> A for Ks<T>{type X=T;} struct Rr<'a,'b:'a>(&'a &'b u8); struct Ri<'a,'b>(&'a &'b u8);
+    ;
+    const cases = [_]struct { []const u8, ?[]const u8 }{
+        .{ "impl<'a,T> A for (&'a u8,T){type X=&'a T;}", "E0309" },
+        .{ "impl<'a,T> A for &'a T{type X=&'a T;}", null },
+        .{ "impl<'a,T:'a> A for (&'a u8,T){type X=&'a T;}", null },
+        .{ "impl<'a,'b> A for (&'a u8,&'b u8){type X=&'a &'b u8;}", "E0491" },
+        .{ "impl<'a,'b> A for &'a &'b u8{type X=&'a &'b u8;}", null },
+        .{ "impl<'a,'b> A for (&'a u8,&'b u8){type X=&'a Bx<&'b u8>;}", "E0491" },
+        .{ "impl<'a,'b:'a> A for (&'a u8,&'b u8){type X=&'a Bx<&'b u8>;}", null },
+        .{ "impl<'a,'b> A for (&'a u8,&'b u8){type X=Rf<'a,&'b u8>;}", "E0477" },
+        .{ "impl<T> A for Bx<T>{type X=St<T>;}", "E0310" },
+        .{ "impl<T> A for Bx<T>{type X=&'static T;}", "E0310" },
+        .{ "impl<'a> A for &'a u8{type X=&'static &'a u8;}", "E0491" },
+        .{ "impl<'a> A for &'a u8{type X=St<&'a u8>;}", "E0477" },
+        .{ "impl<'a,T> A for (&'a u8,T){type X=&'a fn(T);}", "E0309" },
+        .{ "impl<T> A for Bx<T>{type X=fn(&T)->&T;}", null },
+        .{ "impl<T> G for Bx<T>{type I<'a>=&'a T where Self:'a;}", null },
+        .{ "impl<T> G for Bx<T>{type I<'a>=&'a T;}", "E0309" },
+        .{ "struct Q<T>(fn()->&'static T);", "E0310" },
+        .{ "struct Q<T>(fn(&'static T));", "E0310" },
+        .{ "struct Q<T>(fn(&T));", null },
+        .{ "struct Q<'a,T>(fn(&'a T));", null },
+        .{ "struct Q<'a,'b>(Bx<dyn L<'a,P=u8>+'b>);", "E0478" },
+        .{ "struct Q<'a,'b:'a>(Bx<dyn L<'a,P=u8>+'b>);", null },
+        .{ "struct Q<'a:'b,'b>(Bx<dyn L<'a,P=u8>+'b>);", "E0478" },
+        .{ "struct Q<'a>(Bx<dyn L<'a,P=u8>>);", null },
+        .{ "struct Q<'a>(Bx<dyn L<'a,P=u8>+'static>);", null },
+        .{ "struct Q<'a>(Bx<dyn for<'x> L<'x,P=u8>+'a>);", null },
+        .{ "struct Q<'a,T:W>(T::J<'a>);", "E0478" },
+        .{ "struct Q<T:W>(T::J<'static>);", null },
+        .{ "struct Q<'a,T:G>(T::I<'a>);", "E0309" },
+        .{ "struct Q<'a,T:G+'a>(T::I<'a>);", null },
+        .{ "struct Q<'a,T,U:M<'a,T>>(U::Y,&'a T);", null },
+        .{ "struct Q<'a,T,U:M<'a,T>>(U::Y);", null },
+        .{ "struct Q<'a,T:'a,U:M<'a,T>>(U::Y);", null },
+        .{ "struct Q<'a,T>(&'a u8,T) where &'a T:Z;", "E0309" },
+        .{ "struct Q<'a,T>(&'a T) where &'a T:Z;", null },
+        .{ "fn f<'a,T>() where &'a T:Z{}", "E0309" },
+        .{ "fn f<'a,T>(x:&'a T) where &'a T:Z{}", null },
+        .{ "fn f<T>() where for<'a> &'a T:Z{}", null },
+        .{ "fn f<T>() where &'static T:Z{}", "E0310" },
+        .{ "fn f<'a,'b>() where &'a &'b u8:Z{}", "E0491" },
+        .{ "fn f<'a,T>()->&'a T where &'a T:Z{loop{}}", null },
+        .{ "fn f<'a,T,U:M<'a,T>>(){}", "E0309" },
+        .{ "fn f<'a,T,U>() where U:M<'a,T>{}", "E0309" },
+        .{ "fn f<'a,T,U:M<'a,T>>(x:&'a T){}", null },
+        .{ "fn f<'a,U:M<'a,&'a u8>>(){}", null },
+        .{ "fn f<'a,U:L<'a>>(){}", null },
+        .{ "fn f<T:A<X=&'static U>,U>(){}", "E0310" },
+        .{ "fn f<T:Z>() where St<T>:Z{}", "E0310" },
+        .{ "impl<'a,T> Z for T where &'a T:Z{}", "E0309" },
+        .{ "impl<'a,T> Bx<T> where &'a T:Z{}", "E0309" },
+        .{ "impl<'a,T> Bx<&'a T> where &'a T:Z{}", null },
+        .{ "trait V<'a>{type P;type R:M<'a,Self::P>;}", "E0309" },
+        .{ "trait V<'a>{type P:'a;type R:M<'a,Self::P>;}", null },
+        .{ "trait V<'a>{fn m(&'a self) where &'a Self:Z;}", null },
+        .{ "trait V<'a>{fn m(&self) where &'a Self:Z;}", "E0309" },
+        .{ "trait V<'a>:Sized where &'a Self:Z{}", "E0309" },
+        .{ "trait V<T>{const C:&'static T;}", "E0310" },
+        .{ "impl<'a> Bx<&'a u8>{const C:&'static &'a u8=loop{};}", "E0491" },
+        .{ "impl<'a> Bx<&'a u8>{const C:&'static u8=&0;}", null },
+        .{ "trait V<'a>:A{} struct Q<'a,T:V<'a>>(&'a T::X);", null },
+        .{ "struct Q<'a,T:A>(&'a T::X);", null },
+        .{ "struct Q<T:A>(&'static T::X);", "E0310" },
+        .{ "struct Q<T:A>(&'static T::X) where T::X:'static;", null },
+        .{ "struct Q<T:A>(&'static T::X) where T:'static;", null },
+        .{ "struct Q<'a>(St<&'a u8>);", "E0477" },
+        .{ "enum Q<'a>{V(St<&'a u8>)}", "E0477" },
+        .{ "impl<T:A> A for Bx<T> where T::X:'static{type X=St<T::X>;}", null },
+        .{ "impl<'a,T:A> A for (&'a T,Bx<T>){type X=&'a T::X;}", null },
+        .{ "impl<'a,T:A> A for &'a (T,T::X){type X=&'a T::X;}", null },
+        .{ "struct Rg<'a,T>(&'a T); impl<'a,T> A for Rg<'a,T>{type X=&'a T;}", null },
+        .{ "struct Sl<'a,T>(&'a [T]); impl<'a,T> A for Sl<'a,T>{type X=&'a T;}", null },
+        .{ "struct Q<'a,'b>(&'a u8,&'b u8) where &'b u8:L<'a>;", null },
+        .{ "struct Q<T>(&'static <Kv<T> as A>::X);", null },
+        .{ "struct Q<T>(&'static <Ks<T> as A>::X);", "E0310" },
+        .{ "struct Q<T:'static>(&'static <Ks<T> as A>::X);", null },
+        .{ "struct Q<T>(St<<Kv<T> as A>::X>);", null },
+        .{ "struct Q<T>(St<<Ks<T> as A>::X>);", "E0310" },
+        .{ "struct Q<'a>(St<<Kv<&'a u8> as A>::X>);", null },
+        .{ "impl<'a,'b> A for (&'a u8,&'b u8){type X=Rr<'a,'b>;}", "E0478" },
+        .{ "impl<'a,'b> A for (&'a u8,&'b u8){type X=Ri<'a,'b>;}", "E0478" },
+        .{ "impl<'a,T:M<'a,T>> A for (&'a u8,T){type X=<T as M<'a,T>>::Y;}", "E0309" },
+        .{ "struct Q<T>(Bx<dyn A<X=&'static T>>);", "E0310" },
+        .{ "struct Q<'a,T:for<'x> L<'x>>(<T as L<'a>>::P);", null },
+        .{ "struct Q<T:for<'x> L<'x>>(&'static T);", null },
+        .{ "struct Q<'a,T>(&'a u8,T) where for<'x> &'x T:M<'x,T>;", null },
+        .{ "struct Q<'a,T>(&'a u8,T) where for<'x> &'x T:M<'a,T>;", "E0309" },
+        .{ "trait V{type Y<'a>:A<X=&'a Self>;}", "E0309" },
+        .{ "trait V{type Y<'a>:A<X=&'a Self> where Self:'a;}", null },
+        .{ "trait V{const C:&'static Self;}", "E0310" },
+        .{ "trait V:'static{const C:&'static Self;}", null },
+        .{ "impl<T> Bx<T>{const C:&'static T=loop{};}", "E0310" },
+        .{ "impl<T:'static> Bx<T>{const C:&'static T=loop{};}", null },
+        .{ "impl<'a,T> Bx<&'a T>{const C:&'a T=loop{};}", null },
+        .{ "fn f<'a,T:G>(x:T::I<'a>){}", null },
+        .{ "fn f<'a,'b>(x:Bx<dyn L<'a,P=u8>+'b>){}", null },
+    };
+    var wrong: usize = 0;
+    for (cases) |case| {
+        const got = items(try std.mem.concat(std.heap.page_allocator, u8, &.{ declared, " ", case[0] })) catch |err| @errorName(err);
+        if (std.mem.eql(u8, case[1] orelse "accepted", got orelse "accepted")) continue;
+        std.debug.print("row failed: {s}: {s}, not {s}\n", .{ case[0], got orelse "accepted", case[1] orelse "accepted" });
+        wrong += 1;
+    }
+    try std.testing.expectEqual(0, wrong);
+}
