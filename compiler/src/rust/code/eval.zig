@@ -380,7 +380,7 @@ pub const Frame = struct {
                 },
             },
             inline .binary, .unchecked, .checked => |b, kind| {
-                if (b.op == .offset and kind != .checked) return arrays.evalOffset(self, dst, b.lhs, b.rhs);
+                if (b.op == .offset and kind != .checked) return arrays.evalOffset(self, dst, b.lhs, b.rhs, kind == .unchecked);
                 const x = try self.operand(b.lhs);
                 const y = try self.operand(b.rhs);
                 if (Float.of(x.t)) |float| {
