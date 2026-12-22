@@ -579,10 +579,12 @@ pub fn Solver(comptime Q: type) type {
             const obligations = &s.table.obligations;
             const mark = obligations.items.len;
             defer obligations.shrinkRetainingCapacity(mark);
+            var held: fold.Held = .{};
+            defer held.levels.deinit(s.ts.allocator());
             var value = t.*;
             for (0..96) |_| {
                 obligations.shrinkRetainingCapacity(mark);
-                value = try relate.generalize(s.table, value, obligations);
+                value = try relate.generalize(s.table, value, obligations, .{ .hold = &held });
                 var rewritten = false;
                 // Recursive projections can relocate the shared buffer.
                 for (mark..obligations.items.len) |i| {
@@ -599,7 +601,7 @@ pub fn Solver(comptime Q: type) type {
                         .projection => {
                             const r = try s.prove(try s.ts.make(.{ .is_projection = .{ .regions = 0, .def = a.def, .args = a.args, .term = .of(.ty, o.target) } }));
                             // The rollback below ends this goal's variables; a caller may not see them.
-                            if (r.status != .yes) return .{ .status = r.status, .failed = if (r.failed) |f| (if (f.isLocal()) t.* else f) else null };
+                            if (r.status != .yes) return .{ .status = r.status, .failed = if (r.failed) |f| (if (f.isLocal()) t.* else try held.release(s.ts, f)) else null };
                         },
                         .opaque_ => {
                             var inner = a;
@@ -613,6 +615,7 @@ pub fn Solver(comptime Q: type) type {
                 }
                 value = try s.table.resolve(value);
                 if (!rewritten or !s.ts.flags(value).has_alias) {
+                    value = try held.release(s.ts, value);
                     const independent = closed and !value.isLocal() and reads == s.closure_reads and s.table.owed.items.len == snap.owed;
                     retain_bindings = !independent;
                     if (independent and cycles == s.cycles) slot.put(if (s.regional) k | regional_bit else k, value);
@@ -943,7 +946,16 @@ pub fn Solver(comptime Q: type) type {
             const aliases = &s.table.obligations;
             const mark = aliases.items.len;
             defer aliases.shrinkRetainingCapacity(mark);
-            if (!try eq(s.table, try relate.generalize(s.table, header, aliases), args)) return refuted;
+            const shape = relate.generalize(s.table, header, aliases, .refuse) catch |err| known_first: {
+                if (err != error.EscapingAliasBinder) return err;
+                // `impl Tr for for<'a> fn(&'a u8) -> <u8 as P<'a>>::X`: this value is needed before anything matches.
+                var known = header;
+                const reduced = try s.normalize(&known);
+                if (reduced.status == .ambiguous) return err;
+                if (reduced.status != .yes) return .{ .result = reduced };
+                break :known_first try relate.generalize(s.table, known, aliases, .keep);
+            };
+            if (!try eq(s.table, shape, args)) return refuted;
             var undecided = false;
             // Normalizing can relocate the shared buffer.
             for (mark..aliases.items.len) |i| {
