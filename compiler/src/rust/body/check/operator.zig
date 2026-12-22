@@ -294,11 +294,18 @@ pub fn deref(c: anytype, s: anytype, base: T) anyerror!?T {
     const tr = c.q.lang(.deref) orelse return null;
     if (c.ts.tag(base) == .adt and !try @import("associated.zig").headed(c, s.env, tr, base)) return null;
     const target = c.q.lang(.deref_target) orelse return error.MissingDerefTarget;
+    // A step that is not taken owes nothing, and its debts would name variables that nothing decides.
+    const mark = c.table.owed.items.len;
+    var taken = false;
+    defer if (!taken) c.table.owed.shrinkRetainingCapacity(mark);
     const next = try c.table.fresh(.ty, .general);
     const args = try c.ts.list(&.{.of(.ty, base)});
     const goal = try c.ts.make(.{ .is_projection = .{ .regions = 0, .def = target, .args = args, .term = .of(.ty, next) } });
     switch ((try s.prove(goal)).status) {
-        .yes => return c.table.shallow(next),
+        .yes => {
+            taken = true;
+            return c.table.shallow(next);
+        },
         .no => return null,
         // The fresh output keeps a projection local even for a concrete
         // non-dereferenceable type. Ask about the input alone before stalling.
@@ -311,6 +318,7 @@ pub fn deref(c: anytype, s: anytype, base: T) anyerror!?T {
                 defer goals.deinit(c.a);
                 var to = (try s.expand(goal, &goals) orelse return error.AmbiguousDerefTarget).value.?;
                 if ((try s.normalize(&to)).status != .yes or !try eq(&c.table, next, to)) return error.AmbiguousDerefTarget;
+                taken = true;
                 return c.table.shallow(next);
             },
             .overflow => return error.MethodDerefDepth,

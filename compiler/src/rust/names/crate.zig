@@ -658,6 +658,32 @@ test "rust.names prelude, module attributes, opaque expressions and exported con
     try std.testing.expect(c.lookup(c.table.prelude.?, .values, try c.intern("Arg")) != null);
 }
 
+test "rust.names a const closure needs its feature before the blaze edition" {
+    const fixture = struct {
+        threadlocal var text: Str = "";
+        fn read(_: A, _: Str) anyerror!Str {
+            return text;
+        }
+    };
+    const plain = "fn f() { let x = const || {}; }";
+    inline for (.{
+        .{ ids.Edition.rust2024, plain, 1 },
+        .{ ids.Edition.rust2024, "#![feature(const_closures)] " ++ plain, 0 },
+        .{ ids.Edition.blaze, plain, 0 },
+        .{ ids.Edition.rust2024, "fn f() { let x = const { || {} }; }", 0 },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const syms = try a.create(Symbols);
+        try syms.init(a);
+        fixture.text = case[1];
+        const c = try build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = "lib.rs", .read = fixture.read, .edition = case[0] });
+        try std.testing.expectEqual(case[2], c.faults().len);
+        for (c.faults()) |f| try std.testing.expectEqual(defs.Code.feature_gate, f.code);
+    }
+}
+
 test "rust.names builtin dispatch uses declared keys and ignores local shadows" {
     const fixture = struct {
         fn read(_: A, _: Str) anyerror!Str {
