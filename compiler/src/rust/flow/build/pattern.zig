@@ -880,6 +880,7 @@ pub fn match(s: anytype, e: hir.Expr, d: g.Place) anyerror!void {
     const o = s.h.expr_origins[i];
     // What the matched value left lives until the enclosing statement ends, since an arm can lend from it.
     const subject = try Subject.evaluate(s, m.value);
+    const scope = s.open();
     var fakes: Fakes = .{};
     for (s.h.list(m.arms)) |arm| {
         if (arm.guard == .none) continue;
@@ -898,6 +899,7 @@ pub fn match(s: anytype, e: hir.Expr, d: g.Place) anyerror!void {
         }
         try s.into(arm.body, d);
         try s.end(arm_mark, o);
+        s.written = null;
         s.finish(.{ .goto = join }, o);
         s.start(next);
     }
@@ -905,6 +907,7 @@ pub fn match(s: anytype, e: hir.Expr, d: g.Place) anyerror!void {
     // The matched value and its temporaries live as long as the statement around the match.
     s.finish(.unreachable_, o);
     s.start(join);
+    try s.close(scope, o);
 }
 
 pub fn scrutinee(s: anytype, e: hir.Expr) anyerror!g.Operand {
@@ -966,6 +969,7 @@ fn condition(s: anytype, e: hir.Expr, yes: g.Block, no: g.Block, legacy: ?*usize
         try subject.bind(s, l.pat, .{ .tested = true }, 0);
         s.finish(.{ .goto = yes }, o);
     } else {
+        s.root = e;
         const cond = try s.operand(e);
         if (s.active.items.len == mark) return s.branch(cond, .bool, 1, yes, no, o);
         const pass = try s.block();

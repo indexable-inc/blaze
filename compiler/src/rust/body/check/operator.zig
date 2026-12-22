@@ -118,6 +118,8 @@ fn between(c: anytype, tr: Def, left: T, right: T) !T {
     return c.ts.make(.{ .is_trait = .{ .trait = tr, .args = try c.ts.list(&.{ .of(.ty, left), .of(.ty, right) }), .regions = 0, .constness = .not, .polarity = .positive } });
 }
 
+/// Whether `e` itself is changed. What a `*` above it reads the pointer from starts shared: that `*` then asks for
+/// the mutable form of each step that has one, which a raw pointer does not need.
 pub fn mutating(c: anytype, e: E) bool {
     var i = c.depth - 1;
     var child = e;
@@ -129,7 +131,6 @@ pub fn mutating(c: anytype, e: E) bool {
             .borrow => |x| return x.mutability == .mut,
             .field => {},
             inline .index, .member => |x| if (x.value != child) return false,
-            .unary => |x| if (x.op != .deref) return false,
             else => return false,
         }
         child = parent;

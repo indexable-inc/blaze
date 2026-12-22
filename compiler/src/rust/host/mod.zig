@@ -134,7 +134,6 @@ pub const Runner = struct {
             if (std.mem.eql(u8, path, out) or (std.mem.startsWith(u8, path, out) and std.fs.path.isSep(path[out.len]))) return error.OverlappingHostPaths;
         }
         if (std.mem.startsWith(u8, out, source) and std.fs.path.isSep(out[source.len])) return error.OverlappingHostPaths;
-        if (self.reads.len > 128) return error.TooManyDependencyGrants;
         if (self.reads.len != 0 and builtin.os.tag == .windows) return error.UnsupportedWindowsDependencyGrant;
         for (self.reads) |path| {
             self.diagnostic = path;
@@ -227,14 +226,22 @@ test "rust.host confined program runs only itself and the shims" {
     const image = try std.fs.path.join(a, &.{ root, "program" });
     const src = try std.fs.path.join(a, &.{ root, "src" });
     const triple = "aarch64-apple-darwin";
-    const env = [_]Env{ .{ .name = "RUSTC", .value = rustc }, .{ .name = "HOST", .value = triple }, .{ .name = "TARGET", .value = triple }, .{ .name = "CASE", .value = "gap" } };
+    const env = [_]Env{ .{ .name = "RUSTC", .value = rustc }, .{ .name = "HOST", .value = triple }, .{ .name = "TARGET", .value = triple }, .{ .name = "LAST", .value = try std.fs.path.join(a, &.{ root, "grants", "299", "data" }) }, .{ .name = "CASE", .value = "gap" } };
+    // No number bounds the libraries of a script.
+    const grants = try a.alloc(S, 300);
+    for (grants, 0..) |*grant, i| {
+        grant.* = try std.fmt.allocPrint(a, "{s}/grants/{d}", .{ root, i });
+        try std.Io.Dir.cwd().createDirPath(t.io, grant.*);
+    }
+    try std.Io.Dir.cwd().writeFile(t.io, .{ .sub_path = env[3].value, .data = "last" });
+    runner.reads = grants;
     var outs: [2]S = undefined;
     for (&outs, [_]S{ "program_out", "gap_out" }) |*out, name| {
         out.* = try std.fs.path.join(a, &.{ root, name });
         try std.Io.Dir.cwd().deleteTree(t.io, out.*);
         try std.Io.Dir.cwd().createDir(t.io, out.*, .default_dir);
     }
-    const result = runner.run(a, image, src, outs[0], env[0..3]) catch |err| {
+    const result = runner.run(a, image, src, outs[0], env[0..4]) catch |err| {
         std.debug.print("{s}\n", .{runner.diagnostic});
         return err;
     };
@@ -267,6 +274,7 @@ test {
 }
 pub const modules = @import("modules.zig");
 pub const images = @import("images.zig");
+pub const reruns = @import("reruns.zig");
 pub const macros = @import("macros.zig");
 pub const expander = @import("expander.zig");
 test {

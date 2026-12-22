@@ -2,6 +2,7 @@
 //! session on top has unused numbers, which hold an empty crate. What a crate is built from is its identity: sources
 //! are published ones, which never change under one path.
 const std = @import("std");
+const general = @import("../fast/general.zig").general;
 const session = @import("../rust/session.zig");
 const names = @import("../rust/names/crate.zig");
 const Reader = @import("files.zig").Reader;
@@ -55,8 +56,8 @@ pub const Shared = struct {
         const none = try a.create(Crate);
         none.* = try .empty(a, library.symbols);
         const budget = try a.create(Budget);
-        budget.* = .init(std.heap.smp_allocator, std.math.maxInt(usize));
-        return .{ .io = io, .a = std.heap.smp_allocator, .room = room - room / 4, .first = library.crates.items.len, .none = none, .budget = budget, .common_room = room / 4 };
+        budget.* = .init(general, std.math.maxInt(usize));
+        return .{ .io = io, .a = general, .room = room - room / 4, .first = library.crates.items.len, .none = none, .budget = budget, .common_room = room / 4 };
     }
 
     pub fn deinit(s: *Shared) void {
@@ -105,7 +106,7 @@ pub const Shared = struct {
     };
 
     /// Builds what `plan` needs into `front`, and what another program built is taken as it is.
-    pub fn build(s: *Shared, plan: *session.Session.Plan, keys: []const session.Key, front: *session.Session, reader: Reader, held: *Held) !void {
+    pub fn build(s: *Shared, plan: *session.Plan, keys: []const session.Key, front: *session.Session, reader: Reader, held: *Held) !void {
         const previous = @import("files.zig").enter(reader);
         defer _ = @import("files.zig").enter(previous);
         const mine = try front.a.alloc(?*Entry, plan.units.len);
@@ -195,7 +196,7 @@ pub const Shared = struct {
         return null;
     }
 
-    fn make(s: *Shared, e: *Entry, plan: *session.Session.Plan, front: *session.Session, index: usize) !void {
+    fn make(s: *Shared, e: *Entry, plan: *session.Plan, front: *session.Session, index: usize) !void {
         const start = now();
         const meter = Meter.start(.thread);
         const crate = try plan.apart(front, e.arena.allocator(), index, e.id, Reader.read);
@@ -284,7 +285,7 @@ test "rust.session programs share the crates that they are built from" {
         var held: Shared.Held = .{ .shared = &s };
         defer held.deinit();
         for (units, 0..) |list, i| {
-            var plan = try session.Session.Plan.init(a, list, &.{list.len - 1});
+            var plan = try session.Plan.init(a, list, &.{list.len - 1});
             var front: session.Session = .{ .a = a, .symbols = library.symbols, .libraries = &.{}, .lane = .init(a) };
             const result = s.build(&plan, try plan.keys(a), &front, .{ .io = t.io, .roots = &.{base} }, &held);
             defer held.release();
