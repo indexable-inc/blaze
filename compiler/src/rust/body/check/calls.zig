@@ -194,37 +194,30 @@ pub const Waits = struct {
     ready: std.ArrayList(u32) = .empty,
     /// Stalled since the last search for an only impl.
     stalled: std.ArrayList(u32) = .empty,
-    /// The answer read a closure, whose signature hides variables of its own.
+    /// The answer read a closure, which can be left open.
+    readers: std.ArrayList(u32) = .empty,
+    /// The answer read a closure that the goal does not name, so any fact may matter.
     restless: std.ArrayList(u32) = .empty,
     /// Position in the table's journal.
     seen: usize = 0,
     /// Closures left open now have their captures, which writes no variable.
     closed: bool = false,
     live: usize = 0,
-    /// The goal that stands for all equal ones of an expression. A projection counts without its value: it has
+    /// The goal that stands for all equal ones of the body. A projection counts without its value: it has
     /// one, so `<A as P>::X == ?1` and `<A as P>::X == ?2` are one goal with ?1 = ?2. An impl's trait goal and
-    /// each projection on it repeat the impl's bounds, so without this a nest of n adapters asks k^n goals.
-    first: std.AutoHashMapUnmanaged(struct { at: Expr, owes: bool, pred: T }, u32) = .empty,
+    /// each projection on it repeat the impl's bounds, so without this a nest of n adapters asks k^n goals. Each
+    /// call around a nest asks for all of it again, so they are shared between expressions too.
+    first: std.AutoHashMapUnmanaged(T, u32) = .empty,
     /// Goals that an equal one answers for. The first `rooted` are known to form no ring.
     shared: std.ArrayList(struct { goal: u32, by: u32 }) = .empty,
     rooted: usize = 0,
-    /// The waiting goal that each equal one of another expression follows. Nothing can decide those before it, so
-    /// they are proved when it is done, each for what it owes itself. Without this, n calls on a map whose key type
-    /// is still open prove n bounds again for each call.
-    leads: IdMap(T, u32) = .empty,
 
     const end = std.math.maxInt(u32);
-    const Slot = struct {
-        goal: Goal,
-        state: enum { ready, waiting, follows, done },
-        /// The oldest and the newest goal that follows this one, and the next one behind the same goal.
-        first: u32 = end,
-        last: u32 = end,
-        next: u32 = end,
-    };
+    /// `ignores`: its proof ignored a lifetime.
+    const Slot = struct { goal: Goal, state: enum { ready, waiting, done }, ignores: bool = false };
 
     pub fn deinit(w: *Waits, a: std.mem.Allocator) void {
-        inline for (.{ &w.slots, &w.links, &w.heads, &w.ready, &w.stalled, &w.restless, &w.first, &w.shared, &w.leads }) |list| list.deinit(a);
+        inline for (.{ &w.slots, &w.links, &w.heads, &w.ready, &w.stalled, &w.readers, &w.restless, &w.first, &w.shared }) |list| list.deinit(a);
         w.* = undefined;
     }
 
@@ -255,38 +248,6 @@ pub const Waits = struct {
         try w.ready.append(a, i);
     }
 
-    /// The goals that followed `i` go on without it.
-    fn done(w: *Waits, a: std.mem.Allocator, i: u32) !void {
-        w.slots.items[i].state = .done;
-        w.live -= 1;
-        var next = w.slots.items[i].first;
-        while (next != end) {
-            const slot = &w.slots.items[next];
-            slot.state = .ready;
-            try w.ready.append(a, next);
-            next = slot.next;
-        }
-    }
-
-    /// Whether `i` waits for an equal goal from now on. Goals that already follow `i` stay behind it.
-    fn follow(w: *Waits, c: anytype, i: u32) !bool {
-        const pred = try c.table.resolve(w.slots.items[i].goal.pred);
-        const lead = try w.leads.getOrPut(c.a, pred);
-        if (lead.found_existing and lead.value_ptr.* != i) {
-            const other = &w.slots.items[lead.value_ptr.*];
-            // A lead that a write woke has another predicate now.
-            if (other.state == .waiting and try c.table.resolve(other.goal.pred) == pred) {
-                w.slots.items[i].state = .follows;
-                w.slots.items[i].next = end;
-                if (other.first == end) other.first = i else w.slots.items[other.last].next = i;
-                other.last = i;
-                return true;
-            }
-        }
-        lead.value_ptr.* = i;
-        return false;
-    }
-
     /// Whether an equal goal answers for this one from now on.
     fn repeats(w: *Waits, c: anytype, i: u32) !bool {
         const goal = w.slots.items[i].goal;
@@ -306,7 +267,7 @@ pub const Waits = struct {
             } else null,
             else => null,
         };
-        const slot = try w.first.getOrPut(c.a, .{ .at = goal.at, .owes = goal.owes, .pred = key });
+        const slot = try w.first.getOrPut(c.a, key);
         if (!slot.found_existing) slot.value_ptr.* = i;
         const by = slot.value_ptr.*;
         if (by == i) return false;
@@ -331,8 +292,10 @@ pub const Waits = struct {
     }
 
     /// Goals may share a proof but not be each other's: a ring of them would hold for no reason.
-    fn grounded(w: *Waits, a: std.mem.Allocator) !void {
+    /// What the proof ignored about lifetimes was placed at its own expression, so a goal of another one owes itself.
+    fn grounded(w: *Waits, c: anytype) !void {
         if (w.shared.items.len == w.rooted) return;
+        const a = c.a;
         const none = std.math.maxInt(u32);
         const n = w.slots.items.len;
         const needs = try a.alloc(u32, 3 * n);
@@ -360,17 +323,26 @@ pub const Waits = struct {
         var at: usize = 0;
         while (at < gone.items.len) : (at += 1) {
             const i = gone.items[at];
+            const ignores = w.slots.items[i].ignores;
             if (w.slots.items[i].goal.of) |of| {
+                w.slots.items[of].ignores = w.slots.items[of].ignores or ignores;
                 needs[of] -= 1;
                 if (needs[of] == 0) gone.appendAssumeCapacity(of);
             }
             var user = users[i];
             while (user != none) : (user = next[user]) {
+                w.slots.items[user].ignores = w.slots.items[user].ignores or ignores;
                 needs[user] -= 1;
                 if (needs[user] == 0) gone.appendAssumeCapacity(user);
             }
         }
         if (gone.items.len != n) return error.ObligationDepth;
+        for (w.shared.items[w.rooted..]) |x| {
+            const g = w.slots.items[x.goal];
+            const other = w.slots.items[x.by].goal;
+            if (g.ignores and g.goal.owes and (g.goal.at != other.at or !other.owes))
+                try c.table.owed.append(a, .{ .at = g.goal.at, .def = .none, .need = .{ .goal = g.goal.pred }, .args = .no_args });
+        }
         w.rooted = w.shared.items.len;
     }
 
@@ -385,6 +357,10 @@ pub const Waits = struct {
             while (at != end) : (at = w.links.items[at].next) try w.wake(c.a, w.links.items[at].slot);
         }
         if (w.seen != before or w.closed) {
+            if (w.closed) {
+                for (w.readers.items) |i| try w.wake(c.a, i);
+                w.readers.clearRetainingCapacity();
+            }
             w.closed = false;
             for (w.restless.items) |i| try w.wake(c.a, i);
             w.restless.clearRetainingCapacity();
@@ -401,29 +377,49 @@ pub const Waits = struct {
         c.pending.clearRetainingCapacity();
     }
 
-    fn stall(w: *Waits, c: anytype, i: u32, restless: bool) !void {
+    fn stall(w: *Waits, c: anytype, i: u32, reader: bool) !void {
         w.slots.items[i].state = .waiting;
         try w.stalled.append(c.a, i);
-        if (restless) try w.restless.append(c.a, i);
         const pred = try c.table.resolve(w.slots.items[i].goal.pred);
-        var watch: Watch = .{ .w = w, .table = &c.table, .slot = i };
+        var watch: Watch = .{ .w = w, .table = &c.table, .slot = i, .bodies = reader };
+        defer watch.seen.deinit(c.a);
         _ = try watch.visit(pred);
+        if (reader) try (if (watch.named) &w.readers else &w.restless).append(c.a, i);
     }
 
     const Watch = struct {
         w: *Waits,
         table: *@import("../../types/infer.zig").Table,
         slot: u32,
+        /// Also what the closures and coroutines that it names wait for. Their types do not show it.
+        bodies: bool,
+        named: bool = false,
+        seen: IdMap(T, void) = .empty,
 
         pub fn visit(v: *Watch, t: T) anyerror!T {
-            if (!v.table.ts.flags(t).has_infer) return t;
-            const id = v.table.root(t) orelse return fold.mapChildren(v.table.ts, t, v);
-            const head = try v.w.heads.getOrPut(v.table.a, id);
-            if (!head.found_existing) head.value_ptr.* = end;
-            if (head.value_ptr.* != end and v.w.links.items[head.value_ptr.*].slot == v.slot) return t;
-            try v.w.links.append(v.table.a, .{ .slot = v.slot, .next = head.value_ptr.* });
-            head.value_ptr.* = @intCast(v.w.links.items.len - 1);
-            return t;
+            if (v.table.ts.flags(t).has_infer) if (v.table.root(t)) |id| {
+                const head = try v.w.heads.getOrPut(v.table.a, id);
+                if (!head.found_existing) head.value_ptr.* = end;
+                if (head.value_ptr.* != end and v.w.links.items[head.value_ptr.*].slot == v.slot) return t;
+                try v.w.links.append(v.table.a, .{ .slot = v.slot, .next = head.value_ptr.* });
+                head.value_ptr.* = @intCast(v.w.links.items.len - 1);
+                return t;
+            };
+            if (!v.bodies) return if (v.table.ts.flags(t).has_infer) fold.mapChildren(v.table.ts, t, v) else t;
+            if ((try v.seen.getOrPut(v.table.a, t)).found_existing) return t;
+            switch (v.table.ts.get(t)) {
+                .closure => |x| if (v.table.closures.get(x.def)) |own| {
+                    v.named = true;
+                    _ = try v.visit(try v.table.resolve(own.signature.sig));
+                    _ = try v.visit(try v.table.resolve(own.captures));
+                },
+                .coroutine => |x| if (v.table.coroutines.get(x.def)) |own| {
+                    v.named = true;
+                    for ([_]T{ own.resume_ty, own.yield_ty, own.output }) |part| _ = try v.visit(try v.table.resolve(part));
+                },
+                else => {},
+            }
+            return fold.mapChildren(v.table.ts, t, v);
         }
     };
 };
@@ -432,7 +428,7 @@ pub fn solve(c: anytype, final: bool) anyerror!void {
     std.debug.assert(c.table.level == 0);
     const w = &c.waits;
     try w.refill(c);
-    if (w.live == 0) return if (final) w.grounded(c.a);
+    if (w.live == 0) return if (final) w.grounded(c);
     if (w.ready.items.len != 0 or w.stalled.items.len != 0) {
         if (comptime @hasField(@TypeOf(c.q.*), "db")) if (!c.q.db.indexed) return error.MissingImplIndex;
         if (comptime !@hasDecl(@TypeOf(c.q.*), "implsOf")) return error.PredicateFacts;
@@ -451,11 +447,19 @@ pub fn solve(c: anytype, final: bool) anyerror!void {
     if (final) for (w.slots.items) |slot| {
         if (slot.state != .done) return c.fault(slot.goal.at, .type_annotations_needed, slot.goal.pred, .err);
     };
-    if (final) try w.grounded(c.a);
+    if (final) try w.grounded(c);
 }
 
 fn settle(c: anytype, s: anytype, i: u32) !void {
-    const g = c.waits.slots.items[i].goal;
+    const slot = &c.waits.slots.items[i];
+    const g = slot.goal;
+    // One without variables is proved from a cache, and then owes at its own expression.
+    if (c.ts.flags(try c.table.resolve(g.pred)).has_infer and try c.waits.repeats(c, i)) {
+        slot.state = .done;
+        c.waits.live -= 1;
+        return;
+    }
+    if (comptime @import("builtin").is_test) _ = c.cache.settled.fetchAdd(1, .monotonic);
     const new = c.pending.items.len;
     defer for (c.pending.items[new..]) |*p| {
         p.of = i;
@@ -469,9 +473,11 @@ fn settle(c: anytype, s: anytype, i: u32) !void {
     const special = try @import("closure.zig").prove(c, s, g.pred);
     if (special != null and special.?.status == .yes) try s.oweGoal(try s.table.resolve(g.pred), false);
     const result = special orelse try s.prove(g.pred);
+    slot.ignores = c.table.owed.items.len != mark;
     switch (result.status) {
         .yes => {
-            try c.waits.done(c.a, i);
+            c.waits.slots.items[i].state = .done;
+            c.waits.live -= 1;
         },
         .no => {
             const failed = if (result.failed != null and result.failed.? != g.pred) result.failed.? else T.err;
@@ -497,13 +503,7 @@ fn settle(c: anytype, s: anytype, i: u32) !void {
                 kept += 1;
             };
             c.table.journal.shrinkRetainingCapacity(kept);
-            if (try c.waits.repeats(c, i)) {
-                return c.waits.done(c.a, i);
-            }
-            // Another expression can learn more from a closure of its own.
-            const restless = special != null or s.closure_reads != reads;
-            if (!restless and try c.waits.follow(c, i)) return;
-            try c.waits.stall(c, i, restless);
+            try c.waits.stall(c, i, special != null or s.closure_reads != reads);
         },
     }
 }
@@ -552,10 +552,7 @@ fn expand(c: anytype, s: anytype) !void {
     if (comptime !@hasField(@TypeOf(c.q.*), "db")) return;
     var goals: std.ArrayList(T) = .empty;
     defer goals.deinit(c.a);
-    const own = w.stalled.items.len;
-    var at: usize = 0;
-    while (at < w.stalled.items.len) : (at += 1) {
-        const i = w.stalled.items[at];
+    for (w.stalled.items) |i| {
         const slot = &w.slots.items[i];
         if (slot.state != .waiting) continue;
         const g = slot.goal;
@@ -566,22 +563,10 @@ fn expand(c: anytype, s: anytype) !void {
         goals.clearRetainingCapacity();
         const mark = c.table.owed.items.len;
         defer if (g.owes) place(c, mark, g.at) else c.table.owed.shrinkRetainingCapacity(mark);
-        const found = try s.expand(g.pred, &goals) orelse if (try s.split(g.pred, &goals)) solver.Expansion{} else {
-            // It followed one that wrote a variable of both.
-            if (at >= own) {
-                slot.state = .ready;
-                try w.ready.append(c.a, i);
-            }
-            continue;
-        };
+        const found = try s.expand(g.pred, &goals) orelse if (try s.split(g.pred, &goals)) solver.Expansion{} else continue;
+        slot.ignores = c.table.owed.items.len != mark;
         slot.state = .done;
         w.live -= 1;
-        // What follows it has the same only impl.
-        var next = slot.first;
-        while (next != Waits.end) : (next = w.slots.items[next].next) {
-            w.slots.items[next].state = .waiting;
-            try w.stalled.append(c.a, next);
-        }
         for (goals.items) |pred| try c.pending.append(c.a, .{ .at = g.at, .pred = try fold.eraseFree(c.ts, pred), .owes = g.owes });
         const value = found.value orelse continue;
         const actual = try deferProjections(c, g.at, try fold.eraseFree(c.ts, value));
@@ -1213,7 +1198,10 @@ test "rust.body method dereferences, probes, borrows and discharges bounds" {
         pub fn written(_: *@This(), _: hir.TyNode, _: @FieldType(typed.Typed.Annotation, "on")) !T {
             return error.UnexpectedAnnotation;
         }
-        pub fn lowered(_: *@This(), _: hir.TyNode) !T {
+        pub fn noted(_: *@This(), _: hir.TyNode, raw: T, _: @FieldType(typed.Typed.Annotation, "on")) !T {
+            return raw;
+        }
+        pub fn lowered(_: *@This(), _: hir.TyNode, _: ?*u32) !T {
             return error.UnexpectedAnnotation;
         }
         pub fn lifetime(_: *@This(), _: @import("../../names/defs.zig").Place) !T {

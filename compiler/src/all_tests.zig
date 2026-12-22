@@ -142,6 +142,7 @@ comptime {
     _ = @import("rust/flow/build/quad.zig");
     _ = @import("rust/flow/check/init.zig");
     _ = @import("rust/flow/order.zig");
+    _ = @import("rust/flow/states.zig");
     _ = @import("rust/flow/validate.zig");
     _ = @import("rust/host/batch.zig");
     _ = @import("rust/host/bridge.zig");
@@ -226,6 +227,7 @@ comptime {
     _ = @import("rust/scratch.zig");
     _ = @import("rust/session.zig");
     _ = @import("rust/symbols.zig");
+    _ = @import("rust/syntax/attrs.zig");
     _ = @import("rust/syntax/expr.zig");
     _ = @import("rust/syntax/lexer.zig");
     _ = @import("rust/syntax/nfc.zig");

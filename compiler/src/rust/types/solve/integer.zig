@@ -34,7 +34,8 @@ const Shape = struct {
     }
 };
 
-/// Whether the type can still become an integer. Only a bound, which is asked first, can make a parameter one.
+/// Whether the type can still become an integer. Only a bound, which is asked first, can make a parameter or
+/// an opaque type one.
 fn open(ts: ty.Types, t: ty.Term) bool {
     return switch (ts.get(t)) {
         .infer => true,
