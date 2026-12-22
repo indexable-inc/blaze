@@ -115,6 +115,8 @@ pub fn Constraints(comptime Q: type) type {
         quiets: IdMap(T, bool) = .empty,
         erasures: IdMap(T, T) = .empty,
         projections: IdMap(T, T) = .empty,
+        /// Those whose value is being looked for, without lifetimes.
+        sought: IdMap(T, void) = .empty,
         fields: IdMap(Part, T) = .empty,
         sources: IdMap(T, []const Row) = .empty,
         lasting: IdMap(T, []const T) = .empty,
@@ -1168,7 +1170,14 @@ pub fn Constraints(comptime Q: type) type {
             if (slot.found_existing) return slot.value_ptr.*;
             slot.value_ptr.* = t;
             try s.spend();
-            const out = try s.value(t);
+            // The impl can take the value from this projection again, through `where F: FnMut(A) -> R`
+            // and a bound that says `R` is the projection. It stands for itself, and each round gives
+            // it new lifetimes: the ones that it came with are what the body says.
+            const bare = try s.erase(t);
+            if ((try s.sought.getOrPut(s.a, bare)).found_existing) return t;
+            defer _ = s.sought.remove(bare);
+            const found = try s.value(t);
+            const out = if (found != t and try s.erase(found) == bare) t else found;
             try s.projections.put(s.a, t, out);
             const alias = s.ts.get(t).alias;
             // Types keep it as itself where a bound such as `Self: Sub` hides the impl. All that they

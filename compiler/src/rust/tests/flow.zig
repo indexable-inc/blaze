@@ -373,8 +373,22 @@ test "rust.flow a pattern compares with a constant part by part" {
         .{ "fn g(x:&u8)->i32{match x{Z=>1,4=>2,_=>3}} fn f()->i32{g(&3)*100+g(&4)*10+g(&5)}", 123 },
         .{ "fn g(x:f32)->i32{match x{N=>1,0.0=>2,-1.0..1.0=>3,2.5.. =>4,_=>5}} fn f()->i32{g(-1.5)*10000+g(-0.0)*1000+g(0.5)*100+g(7.0)*10+g(1.0)}", 12345 },
         .{ "fn g(x:[E;2])->i32{match x{A=>1,[E::F,_]=>2,_=>3}} fn f()->i32{g([E::F,E::G(1,2)])*100+g([E::F,E::F])*10+g([E::G(1,2),E::F])}", 123 },
+        .{ "struct R<'a>(&'a u8,i32); impl<'a> Same for R<'a>{} enum L<'a>{X(R<'a>),Y} impl<'a> Same for L<'a>{} const Q:(L<'static>,R<'static>)=(L::X(R(&4,1)),R(&5,2)); fn g(x:(L<'_>,R<'_>))->i32{match x{Q=>1,(L::Y,_)=>2,_=>3}} fn f()->i32{let v=5; g((L::X(R(&4,1)),R(&v,2)))*100+g((L::Y,R(&v,2)))*10+g((L::X(R(&v,1)),R(&v,2)))}", 123 },
         .{ "fn g(x:&str)->i32{if let T|\"c\"=x {1} else {2}} fn f()->i32{let T=\"ab\" else {return 0}; g(\"c\")*10+g(\"d\")}", 12 },
     }) |row| try run(row[0] ++ items, row[1]);
+}
+
+// The results are the ones of rustc.
+test "rust.flow a guard runs for each alternative, and a parameter takes any pattern" {
+    const programs = @import("programs.zig");
+    var rows: programs.Rows = .{};
+    const items = " #[lang=\"copy\"] trait Copy{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} #[lang=\"drop_glue\"] fn drop_glue<T>(_: &mut T) {} enum O{A(i32),B(i32)}";
+    inline for (.{
+        .{ "fn g(x:(i32,i32),k:i32)->i32{match x{(a,_)|(_,a) if {let q=a; q==k}=>a*2,(a,b)=>a+b}} fn f()->i32{g((1,2),1)*100+g((1,2),2)*10+g((1,2),3)}", 243 },
+        .{ "fn h(x:(O,O),k:i32)->i32{match x{(O::A(a)|O::B(a),O::B(b))|(O::B(b),O::A(a)) if a==k=>a*10+b,_=>7}} fn f()->i32{h((O::B(1),O::B(2)),1)*1000+h((O::B(1),O::A(2)),2)*10+h((O::A(1),O::A(2)),2)}", 12217 },
+        .{ "fn p(ref mut x:i32,y@(a,_):(i32,i32),ref z:i32)->i32{*x=*x+1; *x*1000+y.1*100+a*10+*z} fn f()->i32{p(1,(3,4),5)}", 2435 },
+    }) |row| rows.check(programs.expectSource(row[0] ++ items, row[1]));
+    try rows.end();
 }
 
 // The checks see a call: they read the inputs, then write the outputs and enter a label.
@@ -1091,6 +1105,16 @@ test "rust.flow a projection that a bound keeps from its impl still has the life
     try sources(false, [_]struct { enum { refused }, []const u8, u16 }{
         .{ .refused, "fn f<'a,'b>(mut i:I<'a>)-><I<'b> as J>::O where I<'a>:K,I<'b>:K{i.e()} " ++ items, 1 },
         .{ .refused, "fn f<'a,'b>(mut i:I<'a>,k:I<'b>) where I<'a>:K,I<'b>:K{let y=i.e(); same::<I<'b>>(k,y)} " ++ items, 1 },
+    });
+}
+
+test "rust.flow a projection whose impl takes its value from the projection stands for itself" {
+    const items = " trait Call<A>{type O; fn call(&self,a:A)->Self::O;} trait Unary<A>:Call<A,O=<Self as Unary<A>>::R>{type R;} impl<F,A,R> Unary<A> for F where F:Call<A,O=R>{type R=R;}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a,F:Unary<&'a i32>>(g:F,x:&'a i32)->F::R{let y=g.call(x); y}" ++ items, 0 },
+    });
+    try sources(false, [_]struct { enum { refused }, []const u8, u16 }{
+        .{ .refused, "fn f<'a,'b,F:Unary<&'a i32>+Unary<&'b i32>>(g:F,x:&'b i32)-><F as Unary<&'a i32>>::R{let y=<F as Call<&'b i32>>::call(&g,x); y}" ++ items, 1 },
     });
 }
 

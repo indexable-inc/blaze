@@ -48,6 +48,8 @@ const Builder = struct {
     /// `.look` leaves a value that a binding moves where it is, and `.take` binds only those.
     binding: enum { all, look, take } = .all,
     looks: @import("../../map.zig").Map(hir.Local, P) = .empty,
+    /// The alternative of a `|` that a guard runs for.
+    chosen: @import("../../map.zig").Map(hir.Pat, hir.Pat) = .empty,
     labels: []?Label,
     locals: List(g.LocalInfo) = .empty,
     blocks: List(g.BlockInfo) = .empty,
@@ -841,21 +843,17 @@ pub fn inner(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, outp
     if (env) |capture| _ = try s.local(capture.ty, false, .empty, o);
     for (h.params) |p| {
         const i = @backingInt(p);
-        switch (h.pats[i]) {
-            .bind => |b| {
-                if (b.sub != .none or t.pat_mode[i] != .move or t.pat_derefs[i].len != 0) return error.GapParameterPattern;
-                const l = @backingInt(b.local);
-                const into = try s.local(t.local_ty[l], b.mode.is_mut, h.locals[l].name, h.pat_origins[i]);
-                s.map[l] = into;
-                // Of a closure only: what a function's inputs say is in its signature.
-                try s.ascribe(p, .of(into), h.pat_origins[i]);
-            },
-            .wild, .tuple, .ref, .tuple_struct, .struct_, .slice, .path => {
-                const into = try s.local(if (t.pat_derefs[i].len != 0) t.pat_derefs[i][0] else t.pat_ty[i], true, .empty, h.pat_origins[i]);
-                try s.ascribe(p, .of(into), h.pat_origins[i]);
-            },
-            else => return error.GapParameterPattern,
+        if (s.simple(p)) {
+            const b = h.pats[i].bind;
+            const l = @backingInt(b.local);
+            const into = try s.local(t.local_ty[l], b.mode.is_mut, h.locals[l].name, h.pat_origins[i]);
+            s.map[l] = into;
+            // Of a closure only: what a function's inputs say is in its signature.
+            try s.ascribe(p, .of(into), h.pat_origins[i]);
+            continue;
         }
+        const into = try s.local(if (t.pat_derefs[i].len != 0) t.pat_derefs[i][0] else t.pat_ty[i], true, .empty, h.pat_origins[i]);
+        try s.ascribe(p, .of(into), h.pat_origins[i]);
     }
     if (facts.context) |ctx| s.context = try s.local(ctx, true, .empty, o);
     for (1..h.params.len + 1 + offset) |i| {
@@ -865,7 +863,7 @@ pub fn inner(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, outp
     for (h.params, 1 + offset..) |p, i| {
         const j = @backingInt(p);
         const at: g.Place = .of(@fromBackingInt(@as(u32, @intCast(i))));
-        if (h.pats[j] != .bind and h.pats[j] != .wild) try s.bind(p, try s.read(s.locals.items[i].ty, at), h.pat_origins[j]);
+        if (h.pats[j] != .wild and !s.simple(p)) try s.bind(p, try s.read(s.locals.items[i].ty, at), h.pat_origins[j]);
     }
     if (env) |capture| if (capture.binds) for (capture.record.captures, 0..) |cap, i| {
         const from = h.locals[@backingInt(cap.local)];
