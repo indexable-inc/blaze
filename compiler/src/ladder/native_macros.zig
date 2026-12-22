@@ -54,7 +54,7 @@ const Live = struct {
     lock: Io.Mutex = .init,
 
     fn package(l: *Live, a: A, units: []const Unit, main: []const usize) !void {
-        var plan = try session.Session.Plan.init(a, units, main);
+        var plan = try session.Plan.init(a, units, main);
         plan.scoring = true;
         _ = try l.replay.outputs(a, &plan);
         const stored = plan.macros.?;
@@ -93,7 +93,7 @@ const Live = struct {
         };
     }
 
-    fn compile(l: *Live, plan: *const session.Session.Plan, index: usize, row: *Row) !void {
+    fn compile(l: *Live, plan: *const session.Plan, index: usize, row: *Row) !void {
         var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
         defer arena.deinit();
         const a = arena.allocator();
@@ -117,7 +117,7 @@ const Live = struct {
         try l.w.flush();
     }
 
-    fn one(l: *Live, a: A, plan: *const session.Session.Plan, index: usize, dir: S) !?S {
+    fn one(l: *Live, a: A, plan: *const session.Plan, index: usize, dir: S) !?S {
         try Dir.cwd().deleteTree(l.io, dir);
         try Dir.cwd().createDirPath(l.io, dir);
         const compiler: host_program.Compiler = .{ .io = l.io, .library = l.lib, .code = l.o.out, .stored = &.{l.replay.store.home}, .workers = l.workers, .names = true };

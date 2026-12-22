@@ -2,7 +2,7 @@
 //! with it: scripts.zig makes what is missing.
 const std = @import("std");
 const host = @import("../rust/host/mod.zig");
-const session = @import("../rust/session.zig");
+const front = @import("../rust/front.zig");
 const below = @import("../rust/paths.zig").below;
 const Unit = @import("../rust/package/mod.zig").Unit;
 const Io = std.Io;
@@ -115,7 +115,7 @@ pub const Replay = struct {
     }
 
     /// Gives `plan` what the store has for it.
-    pub fn outputs(self: *Replay, a: A, plan: *session.Session.Plan) !Uses {
+    pub fn outputs(self: *Replay, a: A, plan: *front.Plan) !Uses {
         const Supply = struct {
             a: A,
             store: host.images.Store,
@@ -130,7 +130,7 @@ pub const Replay = struct {
         };
         const found = try self.cache.collect(a, plan.units, plan.needed, Supply{ .a = a, .store = self.store });
         plan.scripts = found.outputs;
-        plan.macros = try expanders(a, self.place(), null, try session.pinned(a), plan.units, found.macros, &.{});
+        plan.macros = try expanders(a, self.place(), null, try front.pinned(a), plan.units, found.macros, &.{});
         return self.used(a, found);
     }
 

@@ -161,7 +161,7 @@ pub const Command = struct {
 
     /// Gives `plan` its outputs, after making those that no store has.
     /// `anyerror`, as making an output can load the library, which reads outputs itself.
-    pub fn outputs(self: *Command, a: A, plan: *session.Session.Plan) anyerror!void {
+    pub fn outputs(self: *Command, a: A, plan: *session.Plan) anyerror!void {
         const Supply = struct {
             a: A,
             store: host.images.Store,
@@ -224,7 +224,7 @@ pub const Command = struct {
         plan.macros = try expanders(a, published, self.own, base, plan.units, found.macros, why);
     }
 
-    fn lacks(self: *const Command, a: A, plan: *const session.Session.Plan, called: []const bool, found: host.Cache.Collected, base: S) !bool {
+    fn lacks(self: *const Command, a: A, plan: *const session.Plan, called: []const bool, found: host.Cache.Collected, base: S) !bool {
         for (plan.units, plan.needed, 0..) |unit, needed, i| {
             if (!needed) continue;
             if (unit.build_script) |script| if (found.outputs[script] == null) return true;
@@ -366,7 +366,7 @@ pub const Live = struct {
     fn compile(l: *Live, units: []const Unit, index: usize, id: [32]u8, crates: []const ?[32]u8, outputs: []const ?host.Output, name: S) !void {
         const place = l.at(units[index]);
         const store = place.store;
-        const plan = try session.Session.Plan.init(l.a, units, &.{index});
+        const plan = try session.Plan.init(l.a, units, &.{index});
         const needed_crates = try l.a.alloc(?[32]u8, index + 1);
         for (needed_crates, plan.needed, crates[0 .. index + 1], 0..) |*to, needed, key, i| {
             to.* = if (needed) key else null;

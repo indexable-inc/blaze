@@ -198,7 +198,7 @@ pub const Made = struct {
     dir: S = "",
     alone: bool = false,
     programs: []const S = &.{},
-    plan: ?session.Session.Plan = null,
+    plan: ?session.Plan = null,
     times: Times = .{},
     library: ?*Library = null,
 
@@ -625,7 +625,7 @@ test "rust.session a program that needs a system library that is not here is ref
     app.build_script = null;
     app.dependencies = &.{.{ .unit = 2, .extern_name = "above" }};
     const units = [_]Unit{ script, sys, above, app };
-    var plan = try session.Session.Plan.init(a, &units, &.{3});
+    var plan = try session.Plan.init(a, &units, &.{3});
     plan.scripts = &.{.{ .digest = @splat(0), .out_dir = "/out", .ordered = &.{}, .stdout = "", .stderr = "", .without = &.{ "x >= 2", "y" } }};
     var front = try session.Session.init(a, &.{});
     while (try plan.next(&front, Fixture.read)) |_| {}

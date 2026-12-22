@@ -174,7 +174,7 @@ pub fn run(gpa: A, io: Io, home: S, limit: usize, programs: Programs, top: usize
                 queue.unplanned += 1;
                 continue;
             };
-            const plan = try session.Session.Plan.init(a, units, session.mainUnits(a, units, pkg.root) catch |err| switch (err) {
+            const plan = try session.Plan.init(a, units, session.mainUnits(a, units, pkg.root) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 error.NoTargets => {
                     queue.unplanned += 1;
