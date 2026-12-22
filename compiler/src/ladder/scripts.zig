@@ -36,7 +36,7 @@ const threads = 4;
 const lanes = 4;
 
 /// What the parent tells a lane first, and what a lane answers to each task.
-const Setup = struct { home: S, tools: S, by: S, macros: bool };
+const Setup = struct { home: S, tools: S, library: ?S, by: S, macros: bool };
 const Task = struct { root: S, unit: usize };
 const Done = struct { good: bool, ran: []const S, refused: []const Refusal, compiled: usize, executions: usize };
 
@@ -111,7 +111,7 @@ const Live = struct {
         const result = try l.builder.image(l.a, units, index, id) orelse made: {
             const crates = try l.a.alloc(?[32]u8, index + 1);
             for (crates, units[0 .. index + 1], keys[0 .. index + 1]) |*to, unit, key| to.* = if (unit.target.kind == .proc_macro) key else null;
-            try l.compile(units, index, id, crates, outputs, try l.script(units[index]), null);
+            try l.compile(units, index, id, crates, outputs, try l.script(units[index]));
             break :made try l.builder.image(l.a, units, index, id) orelse return error.MissingHostProgram;
         };
         l.out_dir = result.runtime.out_dir;
@@ -119,16 +119,16 @@ const Live = struct {
         return result;
     }
 
-    /// Compiles unit `index` as program `id`: a script, or with `list` the program that runs those macros of a macro
-    /// crate. What this compiler cannot build is refused by its causes. `crates` are the keys of the macro crates.
-    fn compile(l: *Live, units: []const Unit, index: usize, id: [32]u8, crates: []const ?[32]u8, outputs: []const ?host.Output, name: S, list: ?[]const host.macros.Macro) !void {
+    /// Compiles unit `index` as program `id`: a script, or the program that runs the macros of a
+    /// macro crate. What this compiler cannot build is refused by its causes. `crates` are the keys of the macro crates.
+    fn compile(l: *Live, units: []const Unit, index: usize, id: [32]u8, crates: []const ?[32]u8, outputs: []const ?host.Output, name: S) !void {
         const store = l.builder.store;
         const plan = try session.Session.Plan.init(l.a, units, &.{index});
         const needed_crates = try l.a.alloc(?[32]u8, index + 1);
         for (needed_crates, plan.needed, crates[0 .. index + 1], 0..) |*to, needed, key, i| {
             to.* = if (needed) key else null;
             // A macro crate that has no program is a named gap of the crate that calls it.
-            if (i != index and to.* != null and (list == null or l.compiles_macros)) try l.macros(units, i, crates, outputs);
+            if (i != index and to.* != null and (units[index].target.kind != .proc_macro or l.compiles_macros)) try l.macros(units, i, crates, outputs);
         }
         var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
         defer arena.deinit();
@@ -138,10 +138,9 @@ const Live = struct {
         const stored = try host.expander.Macros.stored(a, store, l.cache.store.?, needed_crates);
         const dir = path.dirname(try store.program(a, id, .older)).?;
         try Io.Dir.cwd().createDirPath(l.io, dir);
-        const all = if (list) |m| try host.macros.programUnits(a, l.io, units, index, m, dir) else units;
         const to = try path.join(a, &.{ dir, "new" });
         const compiler: host_program.Compiler = .{ .io = l.io, .library = l.library.?, .code = store.home, .stored = store.home, .workers = l.workers };
-        if (try compiler.compile(a, all, if (list == null) index else all.len - 1, outputs, &stored, to)) |text| {
+        if (try compiler.compile(a, units, index, outputs, &stored, to)) |text| {
             var line = Io.Writer.Allocating.init(l.a);
             for (try host_program.causes(a, text), 0..) |cause, i| try line.writer.print("{s}{f}", .{ if (i == 0) "" else "; ", cause });
             l.builder.diagnostic = line.written();
@@ -164,8 +163,7 @@ const Live = struct {
         const unit = units[index];
         const name = try std.fmt.allocPrint(l.keep, "the macros of {s}-{s}", .{ unit.package.name, unit.package.version });
         l.builder.diagnostic = "";
-        const list = host.images.Builder.defines(l.a, l.io, units, index, outputs) catch |err| return l.stopped(id, name, err);
-        l.compile(units, index, id, crates, outputs, name, list) catch |err| return l.stopped(id, name, err);
+        l.compile(units, index, id, crates, outputs, name) catch |err| return l.stopped(id, name, err);
     }
 
     fn stopped(l: *Live, id: [32]u8, name: S, err: anyerror) !void {
@@ -264,7 +262,7 @@ pub fn lane(gpa: A, io: Io, w: *Io.Writer) !u8 {
     const buffer = try keep.alloc(u8, 1 << 20);
     var in = Io.File.stdin().readerStreaming(io, buffer);
     const setup = try std.json.parseFromSliceLeaky(Setup, keep, try in.interface.takeDelimiter('\n') orelse return error.MissingScriptSetup, .{ .allocate = .alloc_always });
-    const store = host.images.Store{ .io = io, .home = setup.home, .tools = setup.tools, .native = try host_program.Compiler.digest(keep) };
+    const store = host.images.Store{ .io = io, .home = setup.home, .tools = setup.tools, .library = setup.library, .native = try host_program.Compiler.digest(keep) };
     var log_buffer: [1024]u8 = undefined;
     var log = Io.File.stderr().writerStreaming(io, &log_buffer);
     var live: Live = undefined;
@@ -334,7 +332,7 @@ pub fn run(gpa: A, io: Io, home: S, limit: usize, programs: Programs, top: usize
     h.update(try session.pinned(keep));
     var by: [32]u8 = undefined;
     h.final(&by);
-    const setup: Setup = .{ .home = builder.store.home, .tools = builder.store.tools, .by = try std.fmt.allocPrint(keep, "{x}", .{&by}), .macros = compiles_macros };
+    const setup: Setup = .{ .home = builder.store.home, .tools = builder.store.tools, .library = builder.store.library, .by = try std.fmt.allocPrint(keep, "{x}", .{&by}), .macros = compiles_macros };
     var queue = Queue{ .a = keep, .io = io, .w = w, .store = builder.store, .roots = limit };
     {
         var live: Live = undefined;

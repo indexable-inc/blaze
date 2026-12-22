@@ -204,7 +204,29 @@ pub const whole = [_]Program{
     \\#[cfg(target_arch = "aarch64")] fn main() { unsafe { vendor::run() } }
     \\#[cfg(not(target_arch = "aarch64"))] fn main() {}
     },
-    // The reference has a niche, so it is first in memory: an address of the pair must agree.
+    // A constructor that takes private fields is not imported, so its name is free for a parameter.
+    .{ .name = "private_constructor", .body =
+    \\mod half { #[allow(non_camel_case_types)] #[derive(Clone, Copy, Debug)] pub struct h16(u16); pub fn one() -> h16 { h16(1) } }
+    \\mod other { #[allow(non_snake_case)] pub fn h16() -> u8 { 7 } }
+    \\mod user { use crate::half::*; use crate::other::*; #[derive(Debug)] pub enum S { F(h16) } pub fn a(h16: h16) -> S { S::F(h16) } pub fn b() -> u8 { h16() } }
+    \\fn main() { println!("{:?} {}", user::a(half::one()), user::b()); }
+    },
+    // The integer of an enum is the type that a macro was given.
+    .{ .name = "repr_fragment", .body =
+    \\macro_rules! e { ($t:ty, $n:ident) => { #[repr($t)] #[derive(Clone, Copy)] enum $n { A = 3, B = 5 } } }
+    \\e!(u8, Small); e!(u64, Large);
+    \\fn main() { println!("{} {} {} {}", size_of::<Small>(), size_of::<Large>(), Small::A as u8, Large::B as u64); }
+    },
+    // A pattern's constant comes from a trait that only the function's own block imports.
+    .{ .name = "block_trait", .body =
+    \\mod props {
+    \\    pub trait P { const N: &'static [u8]; const M: &'static [u8]; }
+    \\    pub struct A;
+    \\    impl P for A { const N: &'static [u8] = "a".as_bytes(); const M: &'static [u8] = b"bc"; }
+    \\}
+    \\fn find(p: &[u8]) -> Option<u8> { use crate::props::*; Some(match p { A::N | A::M => 1, _ => return None }) }
+    \\fn main() { println!("{:?} {:?} {:?} {}", find(b"a"), find(b"bc"), find(b"b"), 0x7F as char <= 'z'); }
+    },
     .{ .name = "default_const", .body =
     \\struct V<T, P = [u8; { 1 + 1 }], const MIN: usize = { usize::MIN }, const MAX: usize = { usize::MAX - 1 }>(Vec<T>, core::marker::PhantomData<P>);
     \\type W<T, const MIN: usize = 3, const MAX: usize = { u8::MAX as usize }> = V<T, (), MIN, MAX>;
@@ -228,6 +250,7 @@ pub const whole = [_]Program{
     \\type Mark<F, T> = <T as Okay<F>>::Mark;
     \\fn main() { let m = Mark::<&str, &S> { n: 7 }; println!("{}", m.n); }
     },
+    // The reference has a niche, so it is first in memory: an address of the pair must agree.
     .{ .name = "niche_pair", .body =
     \\struct A { n: u64, m: u64 }
     \\#[inline(never)]

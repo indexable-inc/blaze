@@ -28,6 +28,30 @@ fn addObject(s: anytype, set: *Set, t: Term) anyerror!void {
 const outlives = @import("../outlives.zig");
 const Def = @import("../../ids.zig").Def;
 const A = std.mem.Allocator;
+/// A list of bounds with all that their supertraits imply ends, unless a trait is its own supertrait.
+/// The list says nothing until it is this long, and then `endless` has to.
+pub const long = 1024;
+pub fn endless(a: A, ts: ty.Types, q: anytype, preds: anytype) !bool {
+    var seen: IdMap(Def, bool) = .empty;
+    defer seen.deinit(a);
+    for (preds) |x| {
+        const p = if (@TypeOf(x) == ty.Arg) x.term() else x;
+        if (ts.tag(p) == .is_trait and try cyclic(a, ts, q, ts.get(p).is_trait.trait, &seen)) return true;
+    }
+    return false;
+}
+/// Whether `tr` or a supertrait of it is above itself. `seen` holds whether a trait is still open.
+pub fn cyclic(a: A, ts: ty.Types, q: anytype, tr: Def, seen: *IdMap(Def, bool)) !bool {
+    const known = try seen.getOrPut(a, tr);
+    if (known.found_existing) return known.value_ptr.*;
+    known.value_ptr.* = true;
+    for (try q.superPredicates(tr)) |sup| {
+        if (ts.tag(sup) == .is_trait and try cyclic(a, ts, q, ts.get(sup).is_trait.trait, seen)) return true;
+    }
+    seen.getPtr(tr).?.* = false;
+    return false;
+}
+
 pub const Cache = struct {
     entries: IdMap(Term, Index) = .empty,
     builds: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {},
@@ -70,7 +94,7 @@ const Index = struct {
         var i: usize = 0;
         const stable = !source.isLocal();
         while (i < set.count()) : (i += 1) {
-            if (i == 1024) return error.BoundOverflow;
+            if (i == long and try endless(a, s.ts, s.q, set.keys())) return error.BoundOverflow;
             const p = try s.asCompared(set.keys()[i]);
             const k = s.ts.get(p);
             const def = key(k) orelse continue;
@@ -275,14 +299,24 @@ fn lookup(s: anytype, g: Term, t: Term, env: Term) anyerror!?Result {
     return root.yes;
 }
 
-/// The value that the only matching bound declares for a projection, where that
-/// value waits for a variable. Commits to the bound's arguments.
-pub fn pending(s: anytype, g: Term, t: Term) anyerror!?Term {
+/// What the only matching bound says of a goal, and what the goal says there, where the bound
+/// names a projection that waits for a variable: `F: Parser<?I, <?I as Stream>::Token>`.
+pub fn pending(s: anytype, g: Term, t: Term) anyerror!?root.Expansion {
     var m: Search = .{};
     if (try m.gather(s, g, t, s.env) != null or m.choice != null or m.opens != 1) return null;
-    const bound = s.ts.get(m.open.?).is_projection;
-    if (!try arguments(s, s.ts.get(g).is_projection.args, bound.args)) return error.InconsistentBound;
-    return bound.term.term();
+    const goal = try told(s, g);
+    const bound = try told(s, m.open.?);
+    if (!try relate.eq(s.table, goal[0].term(), (try written(s, bound[0].term())).value)) return error.InconsistentBound;
+    return .{ .value = try s.ts.list(bound[1..]), .expected = try s.ts.list(goal[1..]) };
+}
+
+/// The arguments of a trait or projection goal, then the value.
+fn told(s: anytype, p: Term) ![]const ty.Arg {
+    return switch (s.ts.get(p)) {
+        .is_trait => |x| s.ts.items(x.args),
+        .is_projection => |x| s.ts.items(try root.concat(s.ts, s.ts.items(x.args), &.{x.term})),
+        else => error.InvalidBoundGoal,
+    };
 }
 
 fn subject(s: anytype, p: Term) error{InvalidBoundGoal}!Term {
@@ -331,32 +365,51 @@ fn written(s: anytype, t: Term) anyerror!Written {
 
 const Written = struct { value: Term, open: bool = false };
 
-fn arguments(s: anytype, goal: Term, candidate: Term) anyerror!bool {
-    if (goal == candidate) return true;
-    if (!s.ts.flags(candidate).has_alias) return relate.eq(s.table, goal, candidate);
-    const own = s.ts.items(candidate)[0].term();
+const Match = enum { no, open, yes };
+
+fn arguments(s: anytype, goal: Term, candidate: Term) anyerror!Match {
+    if (goal == candidate) return .yes;
+    if (!s.ts.flags(candidate).has_alias) return if (try relate.eq(s.table, goal, candidate)) .yes else .no;
+    const all = s.ts.items(candidate);
+    const own = all[0].term();
     if (!s.ts.flags(own).has_alias) {
         const snap = s.table.snapshot();
         defer s.table.rollback(snap);
-        if (!try relate.eq(s.table, s.ts.items(goal)[0].term(), own)) return false;
+        if (!try relate.eq(s.table, s.ts.items(goal)[0].term(), own)) return .no;
     }
-    if (!s.ts.flags(goal).has_infer and try relate.eq(s.table, goal, candidate)) return true;
-    return relate.eq(s.table, goal, (try written(s, candidate)).value);
+    if (!s.ts.flags(goal).has_infer and try relate.eq(s.table, goal, candidate)) return .yes;
+    const rest = try s.ts.list(all[1..]);
+    if ((try written(s, rest)).open and try s.table.resolve(goal) != try s.table.resolve(candidate)) {
+        if (!try relate.eq(s.table, s.ts.items(goal)[0].term(), (try written(s, own)).value)) return .no;
+        if (try fits(s, try s.ts.list(s.ts.items(goal)[1..]), rest)) |fit| return if (fit) .open else .no;
+    }
+    return if (try relate.eq(s.table, goal, (try written(s, candidate)).value)) .yes else .no;
 }
 
-fn matches(s: anytype, g: Term, candidate: Term) anyerror!enum { no, open, yes } {
+/// Whether `goal` can be `declared` for some value of each projection there. Null when no variable can stand for one.
+fn fits(s: anytype, goal: Term, declared: Term) anyerror!?bool {
+    const aliases = &s.table.obligations;
+    const mark = aliases.items.len;
+    defer aliases.shrinkRetainingCapacity(mark);
+    const open = relate.generalizeValues(s.table, declared, aliases, .refuse) catch |err| return if (err == error.EscapingAliasBinder) null else err;
+    return try relate.eq(s.table, goal, open);
+}
+
+fn matches(s: anytype, g: Term, candidate: Term) anyerror!Match {
     if (g == candidate) return .yes;
     const c = s.ts.get(candidate);
     switch (s.ts.get(g)) {
         .is_trait => |p| {
             if (c != .is_trait or c.is_trait.trait != p.trait or c.is_trait.polarity != p.polarity) return .no;
             if (p.constness != .not and c.is_trait.constness != .const_ and p.constness != c.is_trait.constness) return .no;
-            return if (try arguments(s, p.args, c.is_trait.args)) .yes else .no;
+            return arguments(s, p.args, c.is_trait.args);
         },
         .is_projection => |p| {
             if (c != .is_projection or c.is_projection.def != p.def) return .no;
             const x = c.is_projection;
-            if (p.regions != x.regions or p.term.sort != x.term.sort or !try arguments(s, p.args, x.args)) return .no;
+            if (p.regions != x.regions or p.term.sort != x.term.sort) return .no;
+            const args = try arguments(s, p.args, x.args);
+            if (args != .yes) return args;
             const wanted = try s.table.resolve(p.term.term());
             if (wanted == x.term.term()) return .yes;
             const value = try written(s, x.term.term());

@@ -56,7 +56,7 @@ pub const Input = struct {
     }
 };
 
-const Context = struct { c: *@import("../crate.zig").Crate, owner: ids.Def };
+const Context = struct { c: *@import("../crate.zig").Crate, owner: ids.Def, place: @import("../defs.zig").Place };
 const Parser = struct {
     context: ?Context,
     a: A,
@@ -103,7 +103,7 @@ const Parser = struct {
         const input = @import("input.zig");
         const stop = try input.delimiter(p.v, p.i, p.end);
         defer p.i = stop;
-        return input.message(ctx.c, ctx.owner, p.v, p.i, stop);
+        return input.message(ctx.c, ctx.owner, ctx.place, p.v, p.i, stop);
     }
 
     fn expression(p: *Parser, mode: Mode) !Range {

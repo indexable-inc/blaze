@@ -1,6 +1,7 @@
 //! Pattern expectations flow from the scrutinee. An inherited shared
 //! borrow stays shared through any number of mutable references.
 const std = @import("std");
+const nesting = @import("../../nesting.zig");
 const IdMap = @import("../../map.zig").Map;
 const h = @import("../hir.zig");
 const typed = @import("../typed.zig");
@@ -52,7 +53,7 @@ pub fn scrutinee(c: anytype, p: h.Pat, e: h.Expr, input: T) anyerror!void {
 }
 
 fn visit(c: anytype, p: h.Pat, input: T, inherited: Mode, depth: u32) anyerror!void {
-    if (depth >= 256) return error.PatternDepth;
+    if (depth >= nesting.limit) return error.PatternDepth;
     const index = @backingInt(p);
     const node = c.b.pats[index];
     if (node == .path) if (node.path.value.unwrap()) |e| {
@@ -305,8 +306,7 @@ fn target(c: anytype, p: h.Pat, t: T, path: *const h.Path) !Target {
     const variant = if (q.kind(d) == .constructor) q.parent(d) orelse return error.ConstructorParent else d;
     const owner = switch (q.kind(variant)) {
         .variant => q.parent(variant) orelse return error.VariantParent,
-        .struct_, .enum_ => variant,
-        .union_ => return error.UnionPatternSafety,
+        .struct_, .union_, .enum_ => variant,
         else => return error.PatternKind,
     };
     return .{ .variant = variant, .owner = owner, .fixed = fixed, .raw = raw };
@@ -370,6 +370,7 @@ fn constructor(c: anytype, p: h.Pat, t: T, mode: Mode, path: *const h.Path, dept
         },
         .struct_ => |x| {
             if (foreign and !x.rest) return error.NonExhaustiveRecordPattern;
+            if (adt.kind == .union_ and (x.rest or x.fields.len != 1)) return report(c, p, .other, t, .err);
             _ = try @import("mod.zig").indexFields(c, v.def, v.fields);
             var seen: IdMap(u32, void) = .empty;
             defer seen.deinit(c.a);
@@ -377,10 +378,10 @@ fn constructor(c: anytype, p: h.Pat, t: T, mode: Mode, path: *const h.Path, dept
                 const j = try @import("mod.zig").fieldIndex(c, v.def, v.fields, field.name) orelse return error.UnknownPatternField;
                 if ((try seen.getOrPut(c.a, j)).found_existing) return error.DuplicatePatternField;
                 const f = v.fields[j];
-                if (adt.kind == .struct_ and !try visible(q, f, c.b.owner)) return report(c, p, .private, t, .err);
+                if (adt.kind != .enum_ and !try visible(q, f, c.b.owner)) return report(c, p, .private, t, .err);
                 try visit(c, field.pat, try fieldType(c, f, args), mode, depth);
             }
-            if (!x.rest and x.fields.len != v.fields.len) return error.MissingPatternFields;
+            if (adt.kind != .union_ and !x.rest and x.fields.len != v.fields.len) return error.MissingPatternFields;
         },
         else => unreachable,
     }
@@ -427,7 +428,14 @@ fn sequence(c: anytype, p: h.Pat, t: T, mode: Mode, children: []const h.Pat, dep
             }
             break :blk arr.elem;
         },
-        .infer => return error.UnknownSlicePattern,
+        // `let [a, b] = x.try_into()?`: a pattern that must match every value can only be an array's.
+        .infer => blk: {
+            if (!c.irrefutable or rest != null) return error.UnknownSlicePattern;
+            const count = try c.ts.make(.{ .ct_int = .{ .ty = .usize, .w0 = @intCast(required), .w1 = 0, .w2 = 0, .w3 = 0 } });
+            const each = try c.fresh(.general);
+            try expect(c, p, t, try c.ts.make(.{ .array = .{ .len = count, .elem = each } }));
+            break :blk each;
+        },
         .alias => return error.UnresolvedSlicePattern,
         else => return report(c, p, .expected_sequence, t, .err),
     };

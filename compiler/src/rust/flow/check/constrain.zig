@@ -922,7 +922,7 @@ pub fn Constraints(comptime Q: type) type {
             for (preds) |p| try set.put(s.a, p, {});
             var i: usize = 0;
             while (i < set.count()) : (i += 1) {
-                if (i == 1024) return error.GapBoundCount;
+                if (i == evidence.long and try evidence.endless(s.a, s.ts, s.q, preds)) return error.BoundOverflow;
                 const p = set.keys()[i];
                 const k = s.ts.get(p);
                 const def = switch (k) {
@@ -1095,13 +1095,52 @@ pub fn Constraints(comptime Q: type) type {
                 try s.lose(&.{args});
                 return null;
             }
-            const params = try s.land(erased, .fresh);
             const imp = try s.q.impl(inst.def);
+            const params = try s.meet(imp.trait.?.args, args, erased);
             const header = try s.land(try fold.subst(s.ts, imp.trait.?.args, params), .unknown);
             try s.lists(header, args, .exact, header, args, 0);
             if (s.paid) |paid| try paid.put(s.a, .{ .def = inst.def, .need = .header, .args = try s.erase(params) }, {});
             try s.demand(inst.def, params, depth + 1);
             return .{ .def = inst.def, .args = params };
+        }
+
+        /// The arguments of an impl whose header is `header` and has to be `args`. What the header names
+        /// is the goal's own type and no copy of it: under new lifetimes each goal below would be
+        /// another one, and the proof of a nested type grows by a factor for each level.
+        fn meet(s: *S, header: T, args: T, erased: T) !T {
+            const params = try s.a.dupe(Arg, s.ts.items(erased));
+            const met = try s.a.alloc(bool, params.len);
+            @memset(met, false);
+            try s.match(header, args, params, met);
+            for (params, met) |*arg, done| if (!done) {
+                arg.* = .of(arg.sort, try s.land(arg.term(), .fresh));
+            };
+            return s.ts.list(params);
+        }
+        fn match(s: *S, header: T, t: T, params: []Arg, met: []bool) anyerror!void {
+            if (!s.ts.flags(header).has_param) return;
+            const k = s.ts.get(t);
+            switch (s.ts.get(header)) {
+                inline .param, .re_param, .ct_param => |v| if (!met[v.index] and s.ts.flags(t).outer == 0 and try s.erase(t) == params[v.index].term()) {
+                    params[v.index] = .of(params[v.index].sort, t);
+                    met[v.index] = true;
+                },
+                .ref => |v| if (k == .ref) {
+                    try s.match(v.region, k.ref.region, params, met);
+                    try s.match(v.ty, k.ref.ty, params, met);
+                },
+                .ptr => |v| if (k == .ptr) try s.match(v.ty, k.ptr.ty, params, met),
+                .slice => |v| if (k == .slice) try s.match(v.elem, k.slice.elem, params, met),
+                .array => |v| if (k == .array) {
+                    try s.match(v.elem, k.array.elem, params, met);
+                    try s.match(v.len, k.array.len, params, met);
+                },
+                .tuple => |v| if (k == .tuple) try s.match(v.elems, k.tuple.elems, params, met),
+                .adt => |v| if (k == .adt and v.def == k.adt.def) try s.match(v.args, k.adt.args, params, met),
+                .list => |list| if (k == .list and k.list.len == list.len) for (list, k.list) |x, y| try s.match(x.term(), y.term(), params, met),
+                // The rest meets a copy, which `lists` relates.
+                else => {},
+            }
         }
 
         /// The solver may have found an impl for what the owner's bounds say too.
@@ -1407,6 +1446,8 @@ pub fn Constraints(comptime Q: type) type {
             const r = solver.normalize(&after) catch |err| if (err == error.OutOfMemory) return err else return t;
             if (r.status != .yes or after == before or s.ts.flags(after).has_infer) return t;
             const out = try s.land(after, .fresh);
+            // The metadata of a thin pointer is `()`, whatever the lifetimes in its pointee.
+            if ((try s.all(out)).len == 0) return out;
             // The language's own answer relates nothing but these.
             const mixed = try s.node();
             for ([_]T{ out, args }) |x| try s.tie(x, mixed);

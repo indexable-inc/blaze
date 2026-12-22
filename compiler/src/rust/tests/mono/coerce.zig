@@ -329,3 +329,7 @@ test "rust.code a float literal beyond its type is infinity" {
     }) |row| rows.check(@import("../programs.zig").expectSource(items ++ row, 37));
     try rows.end();
 }
+
+test "rust.code a number written in a cast has the bits of the target" {
+    try @import("../programs.zig").expectSource("fn f()->i32{let a=0xff_0000_0025 as u64; let b=0x25 as char; if (a>>32) as i32==255 && b as i32==37 {a as i32}else{0}}", 37);
+}

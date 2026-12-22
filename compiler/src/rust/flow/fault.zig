@@ -3,6 +3,8 @@ const Origin = @import("../body/hir.zig").Origin;
 pub const Fault = struct {
     code: Code,
     origin: Origin,
+    /// What was refused because its value moves and is not copied.
+    of: ?@import("../types/ty.zig").Ty = null,
 };
 
 pub const Code = enum(u16) {
