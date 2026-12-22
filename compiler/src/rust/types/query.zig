@@ -38,6 +38,13 @@ pub const Error = std.mem.Allocator.Error || error{
     Reported,
 };
 
+/// A checked body, which only the parts above `types` can read.
+pub const Stored = struct {
+    body: *const anyopaque,
+    /// False when a later question has to ask again.
+    final: bool,
+};
+
 /// Parameter indices run over the whole chain: `Self`, the parent's, then own.
 pub const Generics = struct {
     parent: ?*const Generics,
@@ -68,7 +75,8 @@ pub fn arity(q: anytype, ts: ty.Types, def: Def) !usize {
     return (try q.generics(def)).count();
 }
 
-/// The item whose body gives an opaque type its value. One can be written in a bound of another.
+/// The item that declares an opaque type. Unless it is an alias, its body gives the type its value.
+/// One can be written in a bound of another.
 pub fn definer(q: anytype, def: Def) ?Def {
     var at = q.parent(def) orelse return null;
     while (q.kind(at) == .opaque_type) at = q.parent(at) orelse return null;

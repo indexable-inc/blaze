@@ -261,7 +261,7 @@ pub fn find(pool: ?*const Pool, k: g.Constant) !?Value {
     const value = switch (k.value) {
         .item => |key| p.items.get(key) orelse return error.GapConstantItem,
         .term => |term| p.trees.get(term) orelse return null,
-        .static, .bytes, .zero_sized => return null,
+        .static, .bytes, .zero_sized, .assembly => return null,
     };
     if (value.t != k.ty) return error.ConstantTypeMismatch;
     return value;
@@ -320,7 +320,7 @@ pub fn operand(c: *lower.Context, k: g.Constant) !ssa.ValueId {
     const v = try bits(c.ts, c.pool, k);
     if (floats.kind(k.ty)) |f| return c.b.reinterpret(try c.b.constU64(@truncate(v)), f);
     const int = try lower.Integer.of(c.ts, k.ty);
-    return c.b.constU64(@as(u64, @truncate(v)) & int.mask());
+    return c.b.constU64(int.word(@truncate(v)));
 }
 
 pub fn literalSlice(c: *lower.Context, k: g.Constant) !@import("wide.zig").Pair {

@@ -1,8 +1,8 @@
 //! Relocatable ARM64 images and individual functions before JIT installation.
 //! The caller owns a scratch arena. decode and decodeFn own copies. readMappedFn borrows aligned words.
 const std = @import("std");
-const types = @import("../codegen/aarch64/types.zig");
-const DataPointer = @import("../codegen/common.zig").DataPointer;
+const types = @import("aarch64/types.zig");
+const DataPointer = @import("common.zig").DataPointer;
 const ssa = @import("../ir/ssa/mod.zig");
 const Allocator = std.mem.Allocator;
 const magic = "BZJIT03";
@@ -169,6 +169,8 @@ fn writeBody(w: *std.Io.Writer, value: anytype) !void {
         try writePatches(w, value.constants, "rodata_offset");
     } else {
         const m = value.compiled;
+        // The entry has no place for the tables, and a loader must know of the pads.
+        if (m.unwind.pads) return error.NoUnwindTables;
         try put(w, value.main);
         try put(w, @backingInt(value.kind));
         try put(w, value.size);
@@ -279,7 +281,7 @@ fn readBody(comptime T: type, a: Allocator, r: *std.Io.Reader, comptime mapped: 
 }
 // DISK
 const host = @import("builtin");
-pub const target_tag = "aarch64-" ++ @tagName(host.os.tag) ++ "-" ++ @tagName(host.abi) ++ "/BZJIT03/" ++ @import("toolchain.zig").current_version;
+pub const target_tag = "aarch64-" ++ @tagName(host.os.tag) ++ "-" ++ @tagName(host.abi) ++ "/BZJIT03/" ++ @import("../store/toolchain.zig").current_version;
 
 pub fn openDir(io: std.Io, home: []const u8) !std.Io.Dir {
     const parent = try std.Io.Dir.openDirAbsolute(io, home, .{});
@@ -309,7 +311,7 @@ pub const Store = struct {
     }
 
     pub fn save(self: Store, path: []const u8, key: [32]u8, bytes: []const u8) !void {
-        try @import("publication.zig").write(self.io, self.dir, path, &.{ bytes, &key, &digest(key, bytes) }, .{});
+        try @import("../store/publication.zig").write(self.io, self.dir, path, &.{ bytes, &key, &digest(key, bytes) }, .{});
     }
 
     fn load(self: Store, a: Allocator, path: []const u8, key: [32]u8) !?[]const u8 {

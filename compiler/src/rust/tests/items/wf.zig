@@ -92,3 +92,80 @@ test "rust.items an impl's trait argument may be computed from its own self type
         .{ "trait F<R=<Self as T>::R>{} trait T:F{type R;} struct N<T>(T); impl<U> T for N<U>{type R=u8;} impl<U> F<u16> for N<U>{}", "E0277" },
     });
 }
+
+test "rust.items an associated type is looked up where its parameter or impl declares it" {
+    try table(&.{
+        // The parameters of an item inside a function have the numbers of the function's own.
+        .{ "trait C{type X;} fn f<T:B>() where T::X:A{fn g<T:C>() where T::X:A{}}", null },
+        .{ "trait C{type X;} fn f<T:B+C>() where T::X:A{}", "E0221" },
+        .{ "trait C{} fn f<T:B>(){fn g<T:C>() where T::X:A{}}", "E0220" },
+        // `Self` in an impl of a trait.
+        .{ "trait C<R>{type X; fn f()->Self::X;} struct N<T>(T); impl<T:B> C<N<T>> for T{type X=u8; fn f()->Self::X{loop{}}}", null },
+        .{ "trait C{fn f(x:&u8);} impl<T:B> C for T{fn f(x:&Self::X){}}", "E0220" },
+    });
+}
+
+test "rust.items an object type names a trait that a vtable can stand for" {
+    const more = "#[lang=\"unsize\"] trait Unsize<T:?Sized>{} #[lang=\"dispatch_from_dyn\"] trait Go<T>{} #[lang=\"send\"] unsafe auto trait Send{} #[lang=\"clone\"] trait Clone:Sized{fn clone(&self)->Self;} struct P<T:?Sized>(*const T); impl<T:?Sized+Unsize<U>,U:?Sized> Go<P<U>> for P<T>{} struct N<T:?Sized>(*const T); trait G<T:?Sized>{} trait Bad{fn f();} trait E{} ";
+    const cases = [_]struct { []const u8, bool }{
+        // Every verdict is rustc's.
+        .{ "trait D{fn f();} fn u(_:&dyn D){}", false },
+        .{ "trait D{fn f() where Self:Sized;} fn u(_:&dyn D){}", true },
+        .{ "trait D{fn f() where Self:Clone;} fn u(_:&dyn D){}", true },
+        .{ "trait D{fn f<X>(&self,x:X);} fn u(_:&dyn D){}", false },
+        .{ "trait D{fn f<X>(&self,x:X) where Self:Sized;} fn u(_:&dyn D){}", true },
+        .{ "trait D{fn f(&self,x:impl E);} fn u(_:&dyn D){}", false },
+        .{ "trait D{fn f<const K:usize>(&self);} fn u(_:&dyn D){}", false },
+        .{ "trait D{fn f<'a>(&'a mut self,x:&'a u8)->&'a dyn D;} fn u(_:&dyn D){}", true },
+        .{ "trait D{fn f(&self)->Self;} fn u(_:&dyn D){}", false },
+        .{ "trait D{fn f(&self,x:&Self);} fn u(_:&dyn D){}", false },
+        .{ "trait D{fn f(&self,x:&dyn G<Self>);} fn u(_:&dyn D){}", false },
+        .{ "trait D{fn f(&self)->impl E;} fn u(_:&dyn D){}", false },
+        .{ "trait D{fn f(self);} fn u(_:&dyn D){}", true },
+        .{ "trait D{fn f(self:P<Self>);} fn u(_:&dyn D){}", true },
+        .{ "trait D{fn f(self:N<Self>);} fn u(_:&dyn D){}", false },
+        .{ "trait D{fn f(self:P<P<Self>>);} fn u(_:&dyn D){}", false },
+        .{ "trait D{fn f(self:&P<Self>);} fn u(_:&dyn D){}", false },
+        .{ "trait D{fn f(self:&&Self);} fn u(_:&dyn D){}", false },
+        .{ "trait D:Sized{} fn u(_:&dyn D){}", false },
+        .{ "trait D where Self:Sized{} fn u(_:&dyn D){}", false },
+        .{ "trait D:Clone{} fn u(_:&dyn D){}", false },
+        .{ "trait D:Bad{} fn u(_:&dyn D){}", false },
+        .{ "trait D:G<Self>{} fn u(_:&dyn D){}", false },
+        .{ "trait C:G<Self>{} trait D:C{} fn u(_:&dyn D){}", false },
+        .{ "trait D:G<u8>+Send{} fn u(_:&dyn D){}", true },
+        .{ "trait D{const K:u8;} fn u(_:&dyn D){}", false },
+        .{ "trait D{type X<'a>;} fn u(_:&dyn D){}", false },
+        .{ "trait D{type X<'a> where Self:Sized;} fn u(_:&dyn D){}", true },
+        .{ "trait D{type X;fn f(&self)->Self::X;} fn u(_:&dyn D<X=u8>){}", true },
+        .{ "trait D:B<X=u8>{fn f(&self)->Self::X;} fn u(_:&dyn D){}", true },
+        .{ "trait D{fn f(&self)->Self::X where Self:B;} fn u(_:&dyn D){}", false },
+        .{ "trait D{type X:G<Self>;} fn u(_:&dyn D<X=u8>){}", false },
+        .{ "trait D{type X:G<Self::Y>;type Y;} fn u(_:&dyn D<X=u8,Y=u8>){}", true },
+        .{ "trait D{fn f(&self) where Self:E;} fn u(_:&dyn D){}", false },
+        .{ "trait D{fn f(&self) where Self:Send;} fn u(_:&dyn D){}", true },
+        .{ "trait D{fn f<'a>(&'a self) where Self:'a;} fn u(_:&dyn D){}", true },
+        .{ "trait D{fn f(&self) where u8:G<Self>;} fn u(_:&dyn D){}", false },
+        // Where it is named.
+        .{ "struct S(P<dyn Bad>);", false },
+        .{ "type T=dyn Bad;", true },
+        .{ "type T=dyn Bad; fn f(_:&T){}", false },
+        .{ "impl E for dyn Bad{}", false },
+        .{ "impl G<dyn Bad> for u8{}", false },
+        .{ "impl dyn Bad{}", false },
+        .{ "fn f(_:fn(&dyn Bad)){}", false },
+        .{ "fn f<X:G<dyn Bad>>(){}", false },
+        .{ "trait Q{type O:?Sized;} impl Q for u8{type O=dyn Bad;}", false },
+        .{ "trait Q{fn m(&self,x:&dyn Bad);}", false },
+        .{ "trait Q{fn f(&self,x:&dyn Q)->Self;}", false },
+    };
+    var wrong: usize = 0;
+    for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        const got = try items(try std.mem.concat(std.heap.page_allocator, u8, &.{ lang, more, case[0] }));
+        if (std.mem.eql(u8, got orelse "", if (case[1]) "" else "E0038")) continue;
+        std.debug.print("{s}: {s}\n", .{ case[0], got orelse "accepted" });
+        wrong += 1;
+    }
+    try std.testing.expectEqual(0, wrong);
+}

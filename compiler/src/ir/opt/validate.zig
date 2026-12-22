@@ -77,6 +77,14 @@ pub fn validateFunc(allocator: Allocator, func: *const Function, module_opt: ?*c
 pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module_opt: ?*const Module) ValidateError!void {
     const n_insts = func.insts.len;
     const n_blocks = func.blocks.items.len;
+    if (func.machine) |m| {
+        if (n_blocks != 0 or n_insts != 0 or m.code.len == 0) return error.EmptyFunction;
+        for (m.refs) |*r| {
+            if (@as(usize, r.at) + 4 > m.code.len) return error.OperandOutOfBounds;
+            if (module_opt) |module| if (r.target()) |id| if (id.* >= module.functions.items.len) return error.InvalidCallTarget;
+        }
+        return;
+    }
     if (n_blocks == 0 or n_insts == 0) return error.EmptyFunction;
 
     const ops = func.insts.items(.op);
@@ -326,8 +334,9 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
                         try uses.check(i, b_idx, callee);
                     } else if (module_opt) |m| {
                         if (callee >= m.functions.items.len) return error.InvalidCallTarget;
-                        if ((pair or m.functions.items[callee].ret_type.isPair()) and ty != m.functions.items[callee].ret_type) return error.TypeMismatch;
-                        if (argc - @intFromBool(pair) != m.functions.items[callee].param_count) return error.CallArgCountMismatch;
+                        const free = m.functions.items[callee].machine != null and m.functions.items[callee].param_count == 0 and m.functions.items[callee].ret_type == .void;
+                        if (!free and (pair or m.functions.items[callee].ret_type.isPair()) and ty != m.functions.items[callee].ret_type) return error.TypeMismatch;
+                        if (!free and argc - @intFromBool(pair) != m.functions.items[callee].param_count) return error.CallArgCountMismatch;
                     }
                     for (func.call_args.items[start .. start + argc]) |a| {
                         try uses.check(i, b_idx, a);
@@ -383,6 +392,7 @@ pub fn validateModule(allocator: Allocator, module: *const Module) ValidateError
         if (entry.callee >= module.functions.items.len) return error.InvalidCallTarget;
         if (entry.rodata_offset % 4 != 0 or @as(usize, entry.rodata_offset) + 4 > module.rodata.items.len) return error.OperandOutOfBounds;
     }
+    if (module.personality) |id| if (id >= module.functions.items.len) return error.InvalidCallTarget;
     for (module.data_pointers.items) |p| if (p.target == .function and p.target.function >= module.functions.items.len) return error.InvalidCallTarget;
     if (module.functions.items.len >= 12) {
         _ = try runBatch(null, allocator, module, null, 0, null, null, false);

@@ -3,7 +3,6 @@
 const std = @import("std");
 const names = @import("names/crate.zig");
 const defs = @import("names/defs.zig");
-const hir = @import("body/hir.zig");
 const typed_tree = @import("body/typed.zig");
 const bodies = @import("body/mod.zig");
 const flows = @import("flow/mod.zig");
@@ -68,26 +67,33 @@ pub const Report = struct {
 };
 
 pub const Cost = struct { body_ns: u64 = 0, body_instructions: u64 = 0, flow_ns: u64 = 0, flow_instructions: u64 = 0, nodes: usize = 0, typed: bool = false };
-pub const Outcome = union(enum) { ok, typed: []const typed_tree.Fault, flow: flows.Fault };
+pub const Outcome = union(enum) { ok, typed: bodies.stored.Checked.Fault, flow: flows.Fault };
 
 pub const Depth = enum { types, flow };
 
 /// One function, constant or static, from its tree to moves and borrows. `a` holds only scratch and the answer.
 pub fn body(a: A, ts: ty.Types, q: *Database.Worker, cache: *flows.Cache, d: Def, depth: Depth, cost: *Cost) !Outcome {
-    const root = q.db.crates[d.crate];
-    const edition = root.options.edition;
+    const edition = q.db.crates[d.crate].options.edition;
     const start = now();
     const meter = Meter.start(.thread);
-    var h: hir.Body = undefined;
-    const t = blk: {
+    const prior = q.faults.items.len;
+    const found = blk: {
         defer {
             cost.body_ns += now() - start;
             cost.body_instructions += meter.spent();
         }
-        h = try bodies.lower(a, root, d, root.symbols);
-        break :blk try bodies.checkCached(a, ts, q, &h, edition, cache);
+        // Cheap when something else needed this body first.
+        break :blk try bodies.stored.checked(q, d);
     };
-    if (t.faults.len != 0) return .{ .typed = t.faults };
+    const checked = switch (found.*) {
+        .body => |*b| b,
+        .fault => |f| return .{ .typed = f },
+        .refused => |r| {
+            try r.recall(q, prior);
+            return r.err;
+        },
+    };
+    const t = &checked.t;
     cost.typed = true;
     if (depth == .types) return .ok;
     const flowed = now();
@@ -101,9 +107,10 @@ pub fn body(a: A, ts: ty.Types, q: *Database.Worker, cache: *flows.Cache, d: Def
             const args = ts.items(ts.get((try q.signature(d)).sig).sig.tys);
             break :blk args[args.len - 1].term();
         },
+        .global_asm => ty.Ty.never,
         else => try q.typeOf(d),
     };
-    switch (try flows.runWithItems(a, ts, q, cache, &h, &t, try types.fold.erase(ts, output), edition, true)) {
+    switch (try flows.runWithItems(a, ts, q, cache, &checked.h, t, try types.fold.erase(ts, output), edition, true)) {
         .fault => |f| return .{ .flow = f },
         .body => {},
     }
@@ -123,9 +130,10 @@ pub fn hasBody(root: *const Crate, d: Def, kind: defs.Kind) bool {
             // Lowering says what is wrong with it.
             else => true,
         },
+        .global_asm => true,
         // The default of a field.
         .anon_const => root.row(root.row(d).parent).kind == .field,
-        .module, .struct_, .union_, .enum_, .variant, .constructor, .trait, .trait_alias, .type_alias, .impl, .assoc_type, .field, .param_type, .param_const, .param_lifetime, .opaque_type, .param_impl, .closure, .foreign_mod, .foreign_type, .global_asm, .macro, .extern_crate, .use => false,
+        .module, .struct_, .union_, .enum_, .variant, .constructor, .trait, .trait_alias, .type_alias, .impl, .assoc_type, .field, .param_type, .param_const, .param_lifetime, .opaque_type, .param_impl, .closure, .foreign_mod, .foreign_type, .macro, .extern_crate, .use => false,
     };
 }
 
@@ -174,13 +182,6 @@ const Lane = struct {
         l.taken = l.q.faults.items.len;
     }
 
-    fn show(l: *Lane, t: ty.Term) A.Error!S {
-        if (t == ty.Term.err) return "";
-        var out = std.Io.Writer.Allocating.init(l.keep);
-        types.show.write(&out.writer, l.ts, &l.q, t) catch return error.OutOfMemory;
-        return out.written();
-    }
-
     fn body(l: *Lane, d: Def) !void {
         const c = l.q.db.crates[d.crate];
         l.q.current = c.options.id;
@@ -188,14 +189,14 @@ const Lane = struct {
         var cost: Cost = .{};
         switch (try check.body(l.scratch.allocator(), l.ts, &l.q, &l.cache, d, .flow, &cost)) {
             .ok => l.checked += 1,
-            .typed => |faults| for (faults) |f| try l.faults.append(l.keep, .{
+            .typed => |f| try l.faults.append(l.keep, .{
                 .cause = .{ .typed = f.code },
                 .state = f.code.state(),
                 .codes = try typedCodes(l.keep, f.code),
                 .reason = @tagName(f.code),
                 .at = .{ .crate = c, .place = f.origin.place, .token = @backingInt(f.origin.token) },
-                .left = try l.show(f.a),
-                .right = try l.show(f.b),
+                .left = f.left,
+                .right = f.right,
             }),
             .flow => |f| try l.faults.append(l.keep, .{
                 .cause = .{ .flow = f.code },
@@ -281,6 +282,7 @@ pub fn program(a: A, backing: A, db: *Database, roots: []const Root, team: Team)
     const lanes = try a.alloc(Lane, team.size());
     var ready: usize = 0;
     defer for (lanes[0..ready]) |*l| {
+        bodies.stored.release(&l.q);
         l.local.deinit();
         l.scratch.deinit();
     };
@@ -305,11 +307,18 @@ pub fn program(a: A, backing: A, db: *Database, roots: []const Root, team: Team)
     shared.defs = targets.items;
     team.each(targets.items.len, &shared, Shared.typed);
     var checked: usize = 0;
+    // A body that two lanes read gives its reason to both.
+    var told: std.StringHashMapUnmanaged(void) = .empty;
     for (lanes) |*l| {
         if (l.out_of_memory) return error.OutOfMemory;
         try l.queries();
         checked += l.checked;
         for (l.faults.items) |f| {
+            if (f.cause == .item) {
+                const at = f.at.?;
+                const key = try std.fmt.allocPrint(a, "{d} {d} {d} {s}", .{ at.crate.options.id, at.place.buffer, at.place.node, f.reason });
+                if ((try told.getOrPut(a, key)).found_existing) continue;
+            }
             var fault = f;
             const from = states[@backingInt(f.at.?.crate.options.id)];
             fault.certain = f.state == .wrong and from.root and from.whole and switch (f.cause) {
@@ -346,7 +355,7 @@ fn nameCodes(code: defs.Code) []const u16 {
 
 fn typedCodes(a: A, code: typed_tree.Code) A.Error![]const u16 {
     return switch (code) {
-        .gap, .other, .member_escapes => &.{},
+        .gap, .other, .member_escapes, .opaque_parameters => &.{},
         else => a.dupe(u16, &.{@backingInt(code)}),
     };
 }

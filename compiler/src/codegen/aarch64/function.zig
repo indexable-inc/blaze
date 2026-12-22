@@ -53,14 +53,26 @@ pub fn compileFunction(
     rodata_patches: *std.ArrayListUnmanaged(RodataPatch),
     global_patches: *std.ArrayListUnmanaged(GlobalPatch),
     extern_patches: *std.ArrayListUnmanaged(ExternPatch),
-    landings: *std.ArrayListUnmanaged(types.Landing),
+    unwind: *types.Unwind,
 ) CodegenError!u32 {
+    if (original.machine) |m| {
+        if (syscall_target.isSfi() or m.code.len % 4 != 0) return error.UnsupportedOp;
+        for (try code.addManyAsSlice(allocator, m.code.len / 4), 0..) |*w, i| w.* = std.mem.readInt(u32, m.code[i * 4 ..][0..4], .little);
+        for (m.refs) |r| switch (r.kind) {
+            .call => |id| try call_patches.append(patch_allocator, .{ .word_idx = r.at / 4, .callee = id }),
+            .function => |id| try fn_addr_patches.append(patch_allocator, .{ .word_idx = r.at / 4, .target_fn = id, .rd = r.register }),
+            .rodata => |at| try rodata_patches.append(patch_allocator, .{ .word_idx = r.at / 4, .rodata_offset = at, .rd = r.register }),
+            .global => |at| try global_patches.append(patch_allocator, .{ .word_idx = r.at / 4, .target = .{ .global = at }, .rd = r.register }),
+            .external => |id| try extern_patches.append(patch_allocator, .{ .word_idx = r.at / 4, .sym_id = id, .rd = r.register }),
+        };
+        return m.frame;
+    }
     // Scalar locations cannot preserve vector lanes across spills or calls.
     if (original.ret_type.isVector()) return error.UnsupportedOp;
     for (original.param_types[0..original.param_count]) |ty| if (ty.isVector()) return error.UnsupportedOp;
     for (original.insts.items(.ty)) |ty| if (ty.isVector()) return error.UnsupportedOp;
     // Linux and Darwin share the native register and frame conventions.
-    const mode: CodegenMode = if (syscall_target == .linux_jit) .native else syscall_target;
+    const mode: CodegenMode = if (syscall_target == .linux) .native else syscall_target;
     // The shared optimizer also feeds cross-target and sandbox builds.
     // Materialize native-only instructions in worker-local storage.
     var lowered: ?Function = null;
@@ -78,6 +90,7 @@ pub fn compileFunction(
     defer if (lowered) |*f| f.deinit(scratch);
     const scalars: []emit.Scalar = if (mode == .native and cpu.cssc) try arithmetic.scalarize(scratch, original, &lowered) else &.{};
     const func = if (lowered) |*f| f else original;
+    const landings = &unwind.landings;
     const n_insts = func.insts.len;
     const n_blocks = func.blocks.items.len;
     const cold: []const bool = if (mode == .native) try @import("branch.zig").coldBlocks(scratch, func, cpu) else &.{};
@@ -100,6 +113,7 @@ pub fn compileFunction(
     const spills_base = allocation.spills_base;
     const frame_size = allocation.frame_size;
     try frame.prologue(allocator, scratch, code, func, mode, &allocation);
+    unwind.frame = frame.unwinding(mode, &allocation);
     const block_word_off = try scratch.alloc(u32, n_blocks);
     @memset(block_word_off, 0);
 
@@ -535,7 +549,7 @@ pub fn compileFunction(
         .globals = global_patches.items,
         .externs = extern_patches.items,
         .landings = landings.items,
-    }, syscall_target == .linux_jit) else {};
+    }, syscall_target == .linux) else {};
     if (check.on) try check.verify(scratch, proved, code.items);
     if (mode != .native) return frame_size;
 

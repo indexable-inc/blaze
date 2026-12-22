@@ -116,7 +116,7 @@ fn faultAt(a: Allocator, kind: []const u8, src: []const u8, offset: u32) !Fault 
 
 const Cluster = struct { kind: []const u8, files: u32 = 0, crates: u32 = 0, sole: u32 = 0, last: u32 = std.math.maxInt(u32), path: []const u8, fault: Fault };
 
-pub const Options = struct { rung: Rung = .syntax, top: usize = 25, failures: bool = false, all_files: bool = false, jobs: u32 = 0, oracle: bool = false, unlocked: bool = false, names_root: ?[]const u8 = null, host_worker: ?[]const u8 = null };
+pub const Options = struct { rung: Rung = .syntax, top: usize = 25, failures: bool = false, all_files: bool = false, jobs: u32 = 0, oracle: bool = false, unlocked: bool = false, names_root: ?[]const u8 = null, host_worker: ?[]const u8 = null, only: ?[]const u8 = null };
 
 pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u8 {
     if (args.len != 0 and std.mem.eql(u8, args[0], "--reduce")) return @import("reduce.zig").command(a, io, args[1..], w);
@@ -130,6 +130,7 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
     var build_scripts = false;
     var compare = false;
     var plan = false;
+    var rows = false;
     var output: ?[]const u8 = null;
     for (args) |arg| {
         if (std.mem.startsWith(u8, arg, "--rung=")) {
@@ -143,6 +144,8 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
             compare = true;
         } else if (std.mem.eql(u8, arg, "--plan")) {
             plan = true;
+        } else if (std.mem.eql(u8, arg, "--rows")) {
+            rows = true;
         } else if (std.mem.eql(u8, arg, "--all")) {
             all = true;
         } else if (std.mem.eql(u8, arg, "--fetch")) {
@@ -153,6 +156,8 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
             opts.names_root = arg["--names-root=".len..];
         } else if (std.mem.startsWith(u8, arg, "--host-worker=")) {
             opts.host_worker = arg["--host-worker=".len..];
+        } else if (std.mem.startsWith(u8, arg, "--only=")) {
+            opts.only = arg["--only=".len..];
         } else if (std.mem.eql(u8, arg, "--oracle")) {
             opts.oracle = true;
         } else if (std.mem.eql(u8, arg, "--unlocked")) {
@@ -176,6 +181,10 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
     if (plan) {
         if (score or compare or roots.items.len != 1) return error.ExpectedOneLedger;
         return @import("plan.zig").run(a, io, roots.items[0], opts.top, w);
+    }
+    if (rows) {
+        if (score or roots.items.len != 2) return error.ExpectedLedgerAndText;
+        return @import("rows.zig").run(a, io, roots.items[0], roots.items[1], w);
     }
     if (output != null and !score and opts.rung != .reject) return error.LedgerRequiresScore;
     if (score) {
@@ -431,6 +440,7 @@ test {
     _ = @import("graph.zig");
     _ = @import("score.zig");
     _ = @import("compare.zig");
+    _ = @import("rows.zig");
     _ = @import("plan.zig");
     _ = @import("reject.zig");
     _ = @import("items.zig");

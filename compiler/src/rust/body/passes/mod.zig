@@ -169,7 +169,7 @@ fn safety(a: A, ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Ty
                 }
                 break :blk .{};
             },
-            .asm_ => .{ .inline_asm = true },
+            .asm_ => |x| .{ .inline_asm = x.kind == .inline_ },
             else => .{},
         };
         any = any or !hazards[i].empty();
@@ -474,6 +474,7 @@ pub fn checked(c: anytype, t: *const typed.Typed) !?Fault {
     const b = c.b;
     if (try patterns.run(a, ts, b, t, q)) |fault| return fault;
     const owner = q.kind(b.owner);
+    if (comptime @hasDecl(@TypeOf(q.*), "attrs")) if (try @import("naked.zig").check(q, b)) |fault| return fault;
     const sig = if (owner == .fn_ or owner == .assoc_fn) try q.signature(b.owner) else null;
     // `unsafe(ptr) fn` states a duty of its callers. Its body still marks its own operations.
     const open = if (sig) |s| ts.get(s.sig).sig.flags.is_unsafe and !namesHazard(q, b.owner) else false;
@@ -588,7 +589,7 @@ test "rust.body call safety, constness and visibility use different facts" {
     nodes[2].block.is_unsafe = true;
     try t.expect(try run(t.allocator, ts, &q, &b, &output) == null);
     const block = nodes[2];
-    const label: hir.Asm = .{ .template = &.{}, .operands = &.{.{ .label = @fromBackingInt(1) }}, .clobber_abis = &.{}, .options = .{} };
+    const label: hir.Asm = .{ .kind = .inline_, .template = &.{}, .operands = &.{.{ .label = @fromBackingInt(1) }}, .clobber_abis = &.{}, .options = .{} };
     nodes[2] = .{ .asm_ = &label };
     try t.expectEqual(typed.Code.needs_unsafe, (try safety(t.allocator, ts, &q, &b, &output, .all)).?.code);
     nodes[2] = block;

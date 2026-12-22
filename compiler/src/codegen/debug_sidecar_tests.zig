@@ -1,8 +1,8 @@
-const support = @import("support.zig");
+const support = @import("../store/store_tests/support.zig");
 const std = @import("std");
 const gpa = std.testing.allocator;
-const extents = @import("../extents.zig");
-const side = @import("../../codegen/debug_sidecar.zig");
+const extents = @import("../store/extents.zig");
+const side = @import("debug_sidecar.zig");
 const debug_files = [_][]const u8{ "main.rs", "lib.rs" };
 const debug_rows = [_]side.Row{
     .{ .pc_off = 0, .file_id = 0, .line = 130, .col = 1 },

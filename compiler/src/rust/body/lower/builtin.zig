@@ -44,7 +44,6 @@ pub fn lower(b: anytype, i: I, x: @FieldType(t.Node, "expr_builtin")) Error!h.No
     var args = Operands(@TypeOf(b)){ .b = b, .nodes = nodes };
     switch (input) {
         .assembly => |s| {
-            if (s.kind != .inline_) return error.StaticAssembly;
             if (s.ranges.len != nodes.len) return error.BuiltinOperands;
             args.ranges = s.ranges;
             const value = try s.lower(h.Path, b.a, &args);

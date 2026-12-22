@@ -68,7 +68,7 @@ pub fn value(c: *lower.Context, dest: ty.Ty, r: g.Rvalue) !?V {
 }
 
 pub fn fromInt(c: *lower.Context, source: ty.Ty, v: values.Value, to: ssa.IrType) !V {
-    if (lower.wideInteger(source)) return fromWide(c.b, v.pair, source == ty.Ty.prim(.i128), to);
+    if (lower.wideInteger(c.ts, source)) return fromWide(c.b, v.pair, (try lower.Integer.any(c.ts, source)).signed, to);
     const int = try lower.Integer.of(c.ts, source);
     return c.b.convertFloat(try int.extend(c.b, v.word), to, int.signed);
 }
@@ -77,7 +77,10 @@ pub fn fromInt(c: *lower.Context, source: ty.Ty, v: values.Value, to: ssa.IrType
 pub fn toInt(c: *lower.Context, v: V, dest: ty.Ty) !values.Value {
     if (dest == ty.Ty.bool or dest == ty.Ty.prim(.char)) return error.InvalidCastTarget;
     const b = c.b;
-    if (lower.wideInteger(dest)) return .{ .pair = try toWide(b, v, dest == ty.Ty.prim(.i128)) };
+    if (lower.wideInteger(c.ts, dest)) {
+        const int = try lower.Integer.any(c.ts, dest);
+        return .{ .pair = try limbs.clamp(b, int, try toWide(b, v, int.signed)) };
+    }
     const int = try lower.Integer.of(c.ts, dest);
     return .{ .word = try clamp(b, int, try b.convertFloat(try b.convertFloat(v, .f64, false), .u64, int.signed)) };
 }

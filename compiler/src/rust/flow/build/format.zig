@@ -82,19 +82,44 @@ pub const Plans = struct {
     entries: IdMap(usize, Plan) = .empty,
     constructors: IdMap(ids.Symbol, ids.Def) = .empty,
     finish: ?ids.Def = null,
+    text: ?ids.Def = null,
+
+    /// The function of `Arguments` with this name.
+    fn builder(q: anytype, owner: ids.Def, text: []const u8, slot: *?ids.Def) !ids.Def {
+        if (slot.*) |known| return known;
+        const name = try q.symbol(text);
+        for (q.inherentImpls(.{ .def = owner })) |parent| for (q.children(parent)) |item| {
+            if (q.kind(item) != .assoc_fn or q.name(item) != name) continue;
+            if (slot.* != null) return error.GapAmbiguousFormatBuilder;
+            slot.* = item;
+        };
+        return slot.* orelse error.GapFormatBuilder;
+    }
 
     pub fn collect(self: *Plans, a: A, ts: ty.Types, q: anytype, t: *const typed.Typed, i: usize, f: *const F) !Plan {
         const owner = q.lang(.format_arguments) orelse return error.GapFormatArguments;
         const slot = q.lang(.format_argument) orelse return error.GapFormatArgument;
-        if (self.finish == null) {
-            const name = try q.symbol("new");
-            for (q.inherentImpls(.{ .def = owner })) |parent| for (q.children(parent)) |item| {
-                if (q.kind(item) != .assoc_fn or q.name(item) != name) continue;
-                if (self.finish != null) return error.GapAmbiguousFormatBuilder;
-                self.finish = item;
+        // Text alone borrows nothing, so its result lives for any lifetime.
+        for (f.pieces) |piece| {
+            if (piece == .arg) break;
+        } else if (f.args.len == 0) {
+            var all: Bytes = .empty;
+            for (f.pieces) |piece| try all.appendSlice(a, q.text(piece.text));
+            const def = try builder(q, owner, "from_str", &self.text);
+            const args = try ts.list(&.{.of(.region, .re_erased)});
+            const str = try shared(ts, .prim(.str));
+            try signature(ts, q, def, args, &.{ str, t.expr_ty[i] });
+            const plan: Plan = .{
+                .template = .{ .constant = .{ .ty = str, .value = .{ .bytes = .{ .text = try q.symbol(all.items), .kind = .str } } } },
+                .calls = &.{},
+                .elem = .unit,
+                .array = .unit,
+                .finish = try ts.make(.{ .fn_def = .{ .def = def, .args = args } }),
             };
+            try self.entries.put(a, i, plan);
+            return plan;
         }
-        const finish = self.finish orelse return error.GapFormatBuilder;
+        const finish = try builder(q, owner, "new", &self.finish);
         const elem = try ts.make(.{ .adt = .{ .def = slot, .args = try ts.list(&.{.of(.region, .re_erased)}) } });
         // Keep all value slots first so implicit placeholder indices stay
         // consecutive even when several pieces share a dynamic count.
@@ -188,6 +213,7 @@ pub fn emit(s: anytype, i: usize, d: g.Place) anyerror!void {
     const f = s.h.exprs[i].format;
     const plan = s.facts.formats.entries.get(i) orelse return error.GapFormatFacts;
     const o = s.h.expr_origins[i];
+    if (plan.calls.len == 0) return call(s, plan.finish, &.{plan.template}, d, o);
     const values = try s.a.alloc(g.Operand, f.args.len);
     for (values, f.args) |*value, e| {
         const p = try @import("adjust.zig").borrowed(s, e);

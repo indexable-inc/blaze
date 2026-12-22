@@ -82,11 +82,16 @@ pub fn lifetime(q: anytype, d: Def, c: *Context, t: tree.OptToken) Error!ty.Regi
         const text = q.text(name);
         if (std.mem.eql(u8, text, "'static")) return .re_static;
         if (!std.mem.eql(u8, text, "'_")) {
-            for (src.tree.list(c.binder), 0..) |param, i| {
+            var at: ?*const Context = c;
+            var depth: u32 = 0;
+            while (at) |inner| : ({
+                at = inner.around;
+                depth += 1;
+            }) for (src.tree.list(inner.binder), 0..) |param, i| {
                 if (src.tree.tag(param) != .param_lifetime) return q.fail(d, "non-region binder");
                 if (src.tokens.text[@backingInt(src.tree.as(.param_lifetime, param).name)] == name)
-                    return q.types.make(.{ .re_bound = .{ .depth = 0, .index = @intCast(i) } });
-            }
+                    return q.types.make(.{ .re_bound = .{ .depth = depth, .index = @intCast(i) } });
+            };
             var g = c.generics orelse try q.generics(d);
             while (true) {
                 for (g.own, 0..) |p, i| {
@@ -118,9 +123,10 @@ pub fn lifetime(q: anytype, d: Def, c: *Context, t: tree.OptToken) Error!ty.Regi
     }
     if (!c.input) {
         if (c.output) |r| return r;
-        const around = c.around orelse return q.fail(d, "E0106");
+        const around = if (c.shut) null else c.around;
+        if (around == null) return q.fail(d, "E0106");
         // The object's binder lies between this place and the elided region's.
-        return fold.shift(q.types, try lifetime(q, d, around, .none), 1) catch |err| switch (err) {
+        return fold.shift(q.types, try lifetime(q, d, around.?, .none), 1) catch |err| switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             else => q.fail(d, "elided region binder"),
         };
@@ -233,7 +239,7 @@ fn endpoint(q: anytype, d: Def, c: *Context, n: Index, base: ty.Ty) Error!ty.Con
     if (tr.tag(n) == .pat_lit) return constant(q, d, c, tr.as(.pat_lit, n).value, base);
     if (tr.tag(n) != .pat_path) return q.gap(d, "range pattern endpoint");
     const path = tr.as(.pat_path, n).path;
-    const p = q.path(d, path) orelse return q.fail(d, "unresolved range pattern endpoint");
+    const p = try paths.resolved(q, d, path, "unresolved range pattern endpoint");
     if (p.unresolved == 0 and p.res == .def and q.kind(p.res.def) == .const_) {
         if (try q.typeOf(p.res.def) != base) return q.fail(d, "E0308");
         return constant(q, d, c, path, base);
@@ -273,7 +279,7 @@ pub fn constant(q: anytype, d: Def, c: *Context, n: Index, expected: ty.Ty) Erro
                 inline .ty_path, .expr_path => |x| x.path,
                 else => value,
             };
-            const partial = q.path(d, p) orelse return q.fail(d, "unresolved const path");
+            const partial = try paths.resolved(q, d, p, "unresolved const path");
             if (partial.unresolved == 0 and partial.res == .def) {
                 const target = partial.res.def;
                 switch (q.kind(target)) {
@@ -368,18 +374,23 @@ fn number(text: []const u8, expected: ty.Kind) error{ Overflow, InvalidCharacter
 const Captures = struct {
     names: IdMap(ids.Symbol, void) = .empty,
     precise: bool = false,
+    /// Inside `Fn(&T)` or `fn(&T)`, which name what they leave out themselves.
+    binds: bool = false,
 
     fn visit(self: *Captures, q: anytype, d: Def, n: Index) Error!void {
         const src = q.source(d);
         const tr = &src.tree;
         switch (tr.get(n)) {
-            .lifetime => try self.names.put(q.a, src.tokens.text[@backingInt(tr.token(n))], {}),
-            .bound_outlives => |x| try self.names.put(q.a, src.tokens.text[@backingInt(x.lifetime)], {}),
+            .lifetime => try self.add(q, src.tokens.text[@backingInt(tr.token(n))]),
+            .bound_outlives => |x| try self.add(q, src.tokens.text[@backingInt(x.lifetime)]),
             .ty_ref => |x| {
-                if (x.lifetime.unwrap()) |lt| try self.names.put(q.a, src.tokens.text[@backingInt(lt)], {});
+                try self.add(q, if (x.lifetime.unwrap()) |lt| src.tokens.text[@backingInt(lt)] else try q.symbol("'_"));
                 try self.visit(q, d, x.ty);
             },
-            inline .bound_use, .bound_trait, .path, .segment, .angle_args, .paren_args, .assoc_eq, .assoc_bound, .ty_path, .ty_ptr, .ty_slice, .ty_array, .ty_union, .ty_via, .ty_tuple, .ty_paren, .ty_impl, .ty_dyn, .ty_fn, .param => |x| {
+            inline .bound_use, .bound_trait, .path, .segment, .angle_args, .paren_args, .assoc_eq, .assoc_bound, .ty_path, .ty_ptr, .ty_slice, .ty_array, .ty_union, .ty_via, .ty_tuple, .ty_paren, .ty_impl, .ty_dyn, .ty_fn, .param => |x, tag| {
+                const binds = self.binds;
+                defer self.binds = binds;
+                if (tag == .paren_args or tag == .ty_fn) self.binds = true;
                 inline for (comptime std.meta.fieldNames(@TypeOf(x))) |field| {
                     const child = @field(x, field);
                     if (@TypeOf(child) == tree.List) {
@@ -392,16 +403,27 @@ const Captures = struct {
         }
     }
 
+    fn add(self: *Captures, q: anytype, text: ids.Symbol) Error!void {
+        if (self.binds and text == try q.symbol("'_")) return;
+        try self.names.put(q.a, text, {});
+    }
+
     fn has(self: Captures, name: ids.Symbol) bool {
         return self.names.contains(name);
     }
 };
 
+/// A method that a trait declares or an impl gives to one.
+fn ofTrait(q: anytype, d: Def) bool {
+    const owner = q.parent(d) orelse return false;
+    return q.kind(owner) == .trait or q.kind(owner) == .impl and q.node(owner).item_impl.trait != .none;
+}
+
 pub fn opaqueType(q: anytype, d: Def, c: *Context, target: Def) Error!ty.Ty {
     const src = q.source(target);
     const node = q.row(target).place.node;
     const edition = src.tokens.editionAt(@backingInt(src.tree.token(node)));
-    var all = edition == .rust2024 or edition == .blaze or q.kind(d) == .assoc_fn;
+    var all = edition == .rust2024 or edition == .blaze or q.kind(d) == .assoc_fn and ofTrait(q, d);
     var set: Captures = .{};
     defer set.names.deinit(q.a);
     switch (src.tree.get(node)) {
@@ -431,7 +453,7 @@ pub fn opaqueType(q: anytype, d: Def, c: *Context, target: Def) Error!ty.Ty {
     if (!all) {
         for (args[0..original.len]) |*arg| {
             if (arg.sort != .region) continue;
-            if (!(inferred and arg.term() == c.output.?) and !set.has(q.types.get(arg.term()).re_param.name)) arg.* = .of(.region, .re_erased);
+            if (!(inferred and arg.term() == c.output.?) and !set.has(q.types.get(arg.term()).re_param.name)) arg.* = .of(.region, .re_static);
         }
     }
     // Early parameters retain their indices. Late regions follow in binder order.

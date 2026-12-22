@@ -4,6 +4,7 @@ const tree = @import("../syntax/tree.zig");
 const defs = @import("defs.zig");
 const attrs = @import("attrs.zig");
 const tt = @import("tt.zig");
+const proc = @import("proc.zig");
 const Dir = @import("modules.zig").Dir;
 const Crate = @import("crate.zig").Crate;
 const Def = ids.Def;
@@ -20,8 +21,12 @@ const Context = struct {
 };
 const Snapshot = Crate.Snapshot;
 const Gate = @import("builtin/attributes.zig").Gate;
+const Verdict = @import("builtin/attributes.zig").Verdict;
+/// An item whose attributes do not say yet what it becomes.
 const Guarded = struct { snapshot: Snapshot, ctx: Context, place: Place, gate: Gate };
 const Pending = struct { snapshot: Snapshot, ctx: Context, place: Place, segments: []const Symbol, global: bool };
+/// A call that waits for its batch, and where its answer goes.
+const Queued = struct { snapshot: Snapshot, ctx: Context, call: proc.Call };
 const Shadow = struct { name: Symbol, previous: ?Def };
 
 pub fn run(c: *Crate, p: Place, items: tree.List) !void {
@@ -31,7 +36,34 @@ pub fn run(c: *Crate, p: Place, items: tree.List) !void {
     try settle(&w);
 }
 
+/// Every call that is ready runs before the next batch, so one process answers
+/// as many as it can. Derives come last: a macro that is still to run may
+/// define or import what they name. A chain of calls ends at the recursion limit.
 fn settle(w: *Walk) anyerror!void {
+    const c = w.c;
+    while (true) {
+        try solve(w);
+        if (w.calls.items.len == 0 and try w.release()) continue;
+        if (w.calls.items.len == 0) {
+            for (c.builtins.checked..c.rows.len) |i| try attrs.finish(c, try Def.init(c.options.id, @intCast(i)));
+            try @import("builtin.zig").attributes(c, w);
+        }
+        if (w.calls.items.len == 0) break;
+        try w.batch();
+    }
+    for (w.guarded.items) |slot| if (slot) |g| try g.gate.reject(c, g.place);
+    try @import("builtin/attributes.zig").finish(c);
+    try proc.judge(c);
+    for (w.pending.items) |opt| if (opt) |call| {
+        // The body walk knows more, and reports what it cannot find.
+        if (w.statement(call.ctx)) continue;
+        const x = bang(c, call.place);
+        try c.record(.{ .buffer = call.place.buffer, .node = x.path }, .{ .res = .err });
+        try c.fault(call.place, .gap, c.text(call.segments[call.segments.len - 1]));
+    };
+}
+
+fn solve(w: *Walk) anyerror!void {
     const c = w.c;
     var guard_rounds: u32 = 0;
     while (true) {
@@ -65,7 +97,7 @@ fn settle(w: *Walk) anyerror!void {
         if (progress) continue;
         // Bound chains of mutually guarded declarations like recursive macro calls.
         if (guard_rounds == 128) {
-            for (w.guarded.items) |slot| if (slot) |g| try c.fault(g.place, .recursion_limit, "cfg_accessible");
+            for (w.guarded.items) |slot| if (slot) |g| try c.fault(g.place, .recursion_limit, "item that waits for a name");
             w.guarded.clearRetainingCapacity();
             break;
         }
@@ -73,26 +105,16 @@ fn settle(w: *Walk) anyerror!void {
         const count = w.guarded.items.len;
         for (0..count) |i| {
             const g = w.guarded.items[i] orelse continue;
-            if (!g.gate.ready(c)) continue;
+            if (!try g.gate.ready(c)) continue;
             w.guarded.items[i] = null;
             const saved = c.current.parent;
             defer c.current.parent = saved;
             try c.reopen(g.snapshot);
-            try w.item(g.ctx, g.place);
+            try w.itemIn(g.ctx, g.place, false);
             progress = true;
         }
         if (!progress) break;
     }
-    for (w.guarded.items) |slot| if (slot) |g| try g.gate.reject(c, g.place);
-    for (c.builtins.checked..c.rows.len) |i| try attrs.finish(c, try Def.init(c.options.id, @intCast(i)));
-    try @import("builtin.zig").attributes(c, w);
-    for (w.pending.items) |opt| if (opt) |call| {
-        // The body walk knows more, and reports what it cannot find.
-        if (w.statement(call.ctx)) continue;
-        const x = bang(c, call.place);
-        try c.record(.{ .buffer = call.place.buffer, .node = x.path }, .{ .res = .err });
-        try c.fault(call.place, .gap, c.text(call.segments[call.segments.len - 1]));
-    };
 }
 pub const localSite = lexical.localSite;
 
@@ -111,6 +133,19 @@ fn bang(c: *const Crate, p: Place) struct { path: tree.Index, args: tree.Range }
     };
 }
 
+/// The file around the outermost call that made a buffer, and how many calls deep it is.
+fn written(c: *const Crate, buf: ids.Buffer) struct { file: []const u8, depth: u32 } {
+    var depth: u32 = 0;
+    var source = buf;
+    while (true) switch (c.sources()[@backingInt(source)].from) {
+        .file => |file| return .{ .file = file, .depth = depth },
+        .call => |call| {
+            depth += 1;
+            source = call.buffer;
+        },
+    };
+}
+
 /// The scope of a block that declares items, itself or through the macros it
 /// calls as statements. Those are expanded here, so that every item of the
 /// block sees what they declare. `around` knows the macros of the blocks around
@@ -119,19 +154,15 @@ pub fn block(c: *Crate, owner: Def, at: Place, list: tree.List, around: *@import
     const buf = at.buffer;
     // A macro can emit another function containing the same invocation.
     // The late queue resets its walk depth at each function.
-    var depth: u32 = 0;
-    var source = buf;
-    while (c.sources()[@backingInt(source)].from == .call) : (depth += 1) {
-        if (depth >= (c.builtins.attributes.recursion_limit orelse 128)) {
-            try c.fault(at, .recursion_limit, "block item expansion");
-            return owner;
-        }
-        source = c.sources()[@backingInt(source)].from.call.buffer;
+    const from = written(c, buf);
+    if (from.depth > (c.builtins.attributes.recursion_limit orelse 128)) {
+        try c.fault(at, .recursion_limit, "block item expansion");
+        return owner;
     }
     const outer = c.scope(owner);
     const d = try c.add(.{ .kind = .module, .name = .empty, .parent = owner, .place = at, .vis = .{ .restricted = outer } }, .{});
     try c.table.block(d, outer);
-    const ctx: Context = .{ .parent = d, .scope = d, .dir = Dir.root(c.sources()[@backingInt(source)].from.file) };
+    const ctx: Context = .{ .parent = d, .scope = d, .dir = Dir.root(from.file) };
     var w: Walk = .{ .c = c, .boundary = d, .around = around };
     const outside = c.reader;
     defer c.reader = outside;
@@ -148,6 +179,7 @@ const Walk = struct {
     prelude: ?Place = null,
     guarded: List(?Guarded) = .empty,
     pending: List(?Pending) = .empty,
+    calls: List(Queued) = .empty,
     changes: List(Shadow) = .empty,
 
     fn lookup(w: *Walk, name: Symbol) ?Def {
@@ -189,7 +221,27 @@ const Walk = struct {
         try c.fault(p, .private, "invalid visibility");
         return .{ .restricted = module };
     }
+    /// Nothing is left that could define a missing name, so the items that wait for one go on
+    /// without it. True when there were some.
+    fn release(w: *Walk) !bool {
+        const c = w.c;
+        var any = false;
+        for (0..w.guarded.items.len) |i| {
+            const g = w.guarded.items[i] orelse continue;
+            if (g.gate.path != null) continue;
+            w.guarded.items[i] = null;
+            any = true;
+            const saved = c.current.parent;
+            defer c.current.parent = saved;
+            try c.reopen(g.snapshot);
+            try w.itemIn(g.ctx, g.place, true);
+        }
+        return any;
+    }
     fn item(w: *Walk, ctx: Context, p: Place) anyerror!void {
+        return w.itemIn(ctx, p, false);
+    }
+    fn itemIn(w: *Walk, ctx: Context, p: Place, last: bool) anyerror!void {
         const c = w.c;
         if (ctx.depth >= 512) return c.fault(p, .recursion_limit, "module or expansion");
         const node = c.ast(p.buffer).get(p.node);
@@ -210,10 +262,21 @@ const Walk = struct {
                 }
             },
         }
-        var gate: ?Gate = null;
-        var m = try attrs.readIn(c, p, attrs_list, ctx.scope, &gate) orelse {
-            if (gate) |g| return w.guarded.append(c.work, .{ .snapshot = c.current, .ctx = ctx, .place = p, .gate = g });
-            return c.inactive.put(c.a, p, {});
+        var verdict: Verdict = .now;
+        var m = try attrs.readIn(c, p, attrs_list, ctx.scope, &verdict, last) orelse switch (verdict) {
+            .now => return c.inactive.put(c.a, p, {}),
+            .wait => |g| {
+                try w.guarded.append(c.work, .{ .snapshot = c.current, .ctx = ctx, .place = p, .gate = g });
+                c.current.end += 1;
+                return;
+            },
+            .call => |call| {
+                // Whoever walks the syntax passes the item by. Its replacement is in another buffer.
+                try c.inactive.put(c.a, p, {});
+                try w.calls.append(c.work, .{ .snapshot = c.current, .ctx = ctx, .call = call orelse return });
+                c.current.end += 1;
+                return;
+            },
         };
         for (m.places) |at| if (c.proc(at)) |tokens| {
             try w.output(ctx, at, tokens);
@@ -308,7 +371,7 @@ const Walk = struct {
             .fn_, .static, .const_ => {
                 try c.table.define(scope, .values, bound, d, vis);
                 // Other crates import and call it by this name. What a call becomes is not known here.
-                if (kind == .fn_) if (m.procedural) |as| try c.table.define(scope, .macros, if (as == .empty) bound else as, d, vis);
+                if (kind == .fn_) if (m.procedural) |as| try c.table.define(scope, .macros, if (as == .derive) as.derive.name else bound, d, vis);
             },
             .assoc_type, .assoc_fn, .assoc_const => if (parent.kind == .trait) try c.table.define(scope, if (kind == .assoc_type) .types else .values, bound, d, vis),
             .param_lifetime, .param_const, .param_type => try c.params.put(c.work, .{ .owner = ctx.parent, .name = name }, d),
@@ -428,13 +491,14 @@ const Walk = struct {
     }
     fn output(w: *Walk, ctx: Context, p: Place, tokens: @import("../syntax/tokens.zig").Tokens) anyerror!void {
         const c = w.c;
+        const tag = c.ast(p.buffer).tag(p.node);
+        const statement_call = w.statement(ctx) and (tag == .stmt_macro or tag == .item_macro_call);
         if (ctx.macro_depth >= (c.builtins.attributes.recursion_limit orelse 128)) {
             // The body walk counts the same calls and reports the limit.
-            return if (w.statement(ctx)) {} else c.fault(p, .recursion_limit, "item macro call");
+            return if (statement_call) {} else c.fault(p, .recursion_limit, "item macro call");
         }
         const v = tt.index(c.a, c.symbols, tokens, @fromBackingInt(0)) catch |err| return c.fault(p, .syntax, @errorName(err));
-        const tag = c.ast(p.buffer).tag(p.node);
-        if (w.statement(ctx) and (tag == .stmt_macro or tag == .item_macro_call))
+        if (statement_call)
             return w.expanded(ctx, try c.parse(v, "", .{ .call = p }, .stmts));
         const kind = c.row(ctx.parent).kind;
         const out = try c.parse(v, "", .{ .call = p }, switch (kind) {
@@ -464,11 +528,52 @@ const Walk = struct {
         const p = call.place;
         const x = bang(c, p);
         try c.record(.{ .buffer = p.buffer, .node = x.path }, .{ .res = .{ .def = d } });
+        if (c.options.expander != null and proc.of(c, d, .function))
+            return w.calls.append(c.work, .{ .snapshot = call.snapshot, .ctx = call.ctx, .call = try proc.function(c, d, p, x.args) });
         const tokens = try checked(c, d, p, x.args, call.ctx.scope) orelse return;
         try w.output(call.ctx, p, tokens);
     }
+
+    /// Whether `macro` is a procedural derive that this build can run.
+    pub fn derive(w: *Walk, d: Def, at: Place, macro: Def, site: @import("../syntax/tokens.zig").Tokens.Origin) !bool {
+        const c = w.c;
+        if (c.options.expander == null or !proc.of(c, macro, .derive)) return false;
+        try proc.claim(c, d, c.home(macro).metadata.items[macro.index].procedural.?.derive.helpers);
+        const input = proc.deriveInput(c, d, at) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            try c.fault(at, if (err == error.InvalidDeriveTarget) .invalid_attribute else .gap, try std.fmt.allocPrint(c.a, "{s}: {s}", .{ c.text(c.row(macro).name), @errorName(err) }));
+            return true;
+        };
+        const scope = c.scope(d);
+        const from = written(c, at.buffer);
+        try w.calls.append(c.work, .{
+            .snapshot = c.sites.items[d.index],
+            .ctx = .{ .parent = scope, .scope = scope, .dir = Dir.root(from.file), .macro_depth = from.depth },
+            .call = .{ .macro = macro, .kind = .derive, .at = at, .site = site, .context = try proc.mark(c, macro), .input = input },
+        });
+        return true;
+    }
+
+    fn batch(w: *Walk) anyerror!void {
+        const c = w.c;
+        const x = c.options.expander.?;
+        const queued = w.calls.items;
+        w.calls = .empty;
+        const calls = try c.work.alloc(proc.Call, queued.len);
+        for (calls, queued) |*call, q| call.* = q.call;
+        const answers = try c.work.alloc(proc.Answer, queued.len);
+        try x.run(x.context, c, calls, answers);
+        for (queued, answers) |q, answer| {
+            const tokens = try proc.accept(c, q.call, answer) orelse continue;
+            const saved = c.current.parent;
+            defer c.current.parent = saved;
+            try c.reopen(q.snapshot);
+            try w.output(q.ctx, q.call.at, tokens);
+        }
+    }
 };
 fn checked(c: *Crate, d: Def, p: Place, args: tree.Range, scope: Def) !?@import("../syntax/tokens.zig").Tokens {
+    if (c.options.expander) |x| if (proc.of(c, d, .function)) return proc.single(c, x, d, p, args);
     return invoke(c, d, p, args, scope) catch |err| {
         if (err == error.OutOfMemory) return err;
         if (err == error.BuiltinReported) return null;

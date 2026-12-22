@@ -282,7 +282,10 @@ pub fn machine(queue: anytype, rule: Rule, key: T) !?machine_ops.Binding {
         },
         .vector => |v| return if (try vectors.native(queue, v, key)) |op| .{ .vector = op } else null,
         .caller_location => .caller_location,
-        .catch_panic => if (queue.panic == .unwind) .catch_panic else return null,
+        .catch_panic => if (queue.panic == .unwind) blk: {
+            try queue.personality(0);
+            break :blk .catch_panic;
+        } else return null,
         .barrier => |kind| return .{ .barrier = kind },
         .distance => .pointer_distance,
         .raw_equal => .raw_equal,
@@ -307,7 +310,7 @@ pub fn machine(queue: anytype, rule: Rule, key: T) !?machine_ops.Binding {
 /// An x86-64 processor without `cmpxchg16b` has no instruction for sixteen bytes.
 fn available(queue: anytype, kind: atomic.Kind, key: T) !void {
     const callee = queue.ts.get(key).fn_def;
-    if (kind == .fence or kind == .compiler_fence or !code.wide(queue.ts.items(callee.args)[0].term())) return;
+    if (kind == .fence or kind == .compiler_fence or !code.wide(queue.ts, queue.ts.items(callee.args)[0].term())) return;
     for (queue.q.db.crates[callee.def.crate].options.cfg.values) |v| {
         if (std.mem.eql(u8, v.key, "target_has_atomic") and std.mem.eql(u8, v.value, "128")) return;
     }

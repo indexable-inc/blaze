@@ -16,15 +16,16 @@ const RodataPatch = types.RodataPatch;
 const function = @import("function.zig");
 const compileFunction = function.compileFunction;
 const enc = @import("enc.zig");
+const unwind_tables = @import("../unwind_tables.zig");
 
 const regalloc = @import("regalloc.zig");
 const Clobbers = regalloc.Clobbers;
 
 // x18 belongs to the platform. Nothing may keep a value in it across a call.
 const FULL_CALLER_SAVED: u32 = ssa.convention.of(.aapcs64).clobbers.gp | 1 << 18;
-const computeArm64ClobberMask = @import("../../store/fn_summary.zig").computeArm64ClobberMask;
+const computeArm64ClobberMask = @import("../fn_summary.zig").computeArm64ClobberMask;
 
-const DepBuild = @import("../../store/dep_fn_cache.zig").Build;
+const DepBuild = @import("../dep_fn_cache.zig").Build;
 const FnCompiled = struct {
     mapped: ?[]const u32 = null,
     words: std.ArrayListUnmanaged(u32) = .empty,
@@ -33,7 +34,7 @@ const FnCompiled = struct {
     rodata: std.ArrayListUnmanaged(RodataPatch) = .empty,
     globals: std.ArrayListUnmanaged(GlobalPatch) = .empty,
     externs: std.ArrayListUnmanaged(ExternPatch) = .empty,
-    landings: std.ArrayListUnmanaged(types.Landing) = .empty,
+    unwind: types.Unwind = .{},
     is_leaf: bool = true,
     frame: CodegenError!u32 = undefined,
     clobber_mask: u32 = FULL_CALLER_SAVED,
@@ -44,7 +45,7 @@ const FnCompiled = struct {
     fn summarize(r: *const FnCompiled, masks: []const u32) u32 {
         if (r.words.items.len == 0 or r.externs.items.len != 0) return FULL_CALLER_SAVED;
         // A return through a landing pad passed the unwinder, which keeps none of them.
-        if (r.landings.items.len != 0) return FULL_CALLER_SAVED;
+        if (r.unwind.landings.items.len != 0) return FULL_CALLER_SAVED;
         var mask = computeArm64ClobberMask(r.words.items);
         // Before relocation direct BLs and address materializations are NOPs.
         // Real BLR and SVC instructions already saturate the decoder's mask.
@@ -92,8 +93,9 @@ const CompileBatch = struct {
         const result = &batch.results[idx];
         const arena = batch.arenas[id].allocator();
         result.* = .{};
-        result.frame = compileFunction(arena, core.allocator(), arena, f, batch.mode, batch.cpu, batch.ipra.callee_clobbers, &result.words, &result.calls, &result.addresses, &result.rodata, &result.globals, &result.externs, &result.landings);
-        if (result.landings.items.len != 0) result.frame = if (result.frame) |_| error.NoUnwindTables else |err| err;
+        result.frame = compileFunction(arena, core.allocator(), arena, f, batch.mode, batch.cpu, batch.ipra.callee_clobbers, &result.words, &result.calls, &result.addresses, &result.rodata, &result.globals, &result.externs, &result.unwind);
+        if (f.machine != null) return;
+        if (result.unwind.landings.items.len != 0 and (batch.module.personality == null or batch.mode.isSfi())) result.frame = if (result.frame) |_| error.NoUnwindTables else |err| err;
         if (batch.ipra.callee_clobbers) |masks| result.clobber_mask = result.summarize(masks);
     }
 
@@ -199,7 +201,7 @@ pub fn compileFullAbi(allocator: Allocator, module: *const Module, mode: Codegen
 }
 
 pub fn compileWithDeps(a: Allocator, m: *const Module, cache: *DepBuild) !CompiledModule {
-    return emit(false, true, a, m, .native, cache.cpu, null, cache);
+    return emit(false, true, a, m, cache.mode, cache.cpu, null, cache);
 }
 
 fn emit(comptime fused: bool, comptime ipra: bool, allocator: Allocator, module: *const Module, mode: CodegenMode, cpu: types.CpuFeatures, pending: ?[]bool, cache: anytype) (if (fused or @TypeOf(cache) != @TypeOf(null)) anyerror else CodegenError)!CompiledModule {
@@ -220,6 +222,7 @@ fn emit(comptime fused: bool, comptime ipra: bool, allocator: Allocator, module:
 
     const count = module.functions.items.len;
 
+    var functions: []const unwind_tables.Function = &.{};
     if (count != 0) {
         const order = try scratch.alloc(usize, count);
         const results = try scratch.alloc(FnCompiled, count);
@@ -263,15 +266,17 @@ fn emit(comptime fused: bool, comptime ipra: bool, allocator: Allocator, module:
         // Publish all offsets before workers copy. Each relocation only
         // writes its own function, so patch directly in the destination.
         var total: usize = 0;
-        for (results) |*result| {
+        for (results, module.functions.items) |*result, *f| {
             out.fn_frame_sizes.appendAssumeCapacity(try result.frame);
+            if (f.machine) |x| total = std.mem.alignForward(usize, total, @max(1, x.alignment / 4));
             out.fn_byte_offsets.appendAssumeCapacity(@intCast(total * 4));
             total += result.code().len;
             if (total > std.math.maxInt(u32) / 4) return error.AdrOutOfRange;
         }
         if (@as(?*DepBuild, cache)) |b| {
             for (results, 0..) |*r, i| {
-                if (r.mapped != null or r.calls.items.len + r.addresses.items.len + r.rodata.items.len + r.globals.items.len + r.externs.items.len != 0) continue;
+                // An entry has no room for the frame that the unwind tables describe.
+                if (r.mapped != null or r.unwind.frame != null or module.functions.items[i].machine != null or r.calls.items.len + r.addresses.items.len + r.rodata.items.len + r.globals.items.len + r.externs.items.len != 0) continue;
                 try b.capture(i, module.functions.items[i].name, r.code(), try r.frame, r.clobber_mask);
             }
             try b.publish();
@@ -293,10 +298,12 @@ fn emit(comptime fused: bool, comptime ipra: bool, allocator: Allocator, module:
                     const result = &m.results[i];
                     const base = m.offsets[i] / 4;
                     @memcpy(m.words[base..][0..result.code().len], result.code());
+                    const end = if (i + 1 < m.offsets.len) m.offsets[i + 1] / 4 else m.words.len;
+                    @memset(m.words[base + result.code().len .. end], 0xd503201f); // NOP
                     for (result.calls.items) |cp| {
                         const at = base + cp.word_idx;
                         const delta = @as(i64, m.offsets[cp.callee] / 4) - at;
-                        m.words[at] = enc.bl(std.math.cast(i26, delta) orelse return error.BranchOutOfRange);
+                        m.words[at] = enc.relink(m.words[at], std.math.cast(i26, delta) orelse return error.BranchOutOfRange);
                     }
                     for (result.addresses.items) |fp| try patchAddress(m.words, base + fp.word_idx, fp.rd, m.offsets[fp.target_fn]);
                     for (result.rodata.items) |rp| try patchAddress(m.words, base + rp.word_idx, rp.rd, m.rodata + rp.rodata_offset);
@@ -314,6 +321,16 @@ fn emit(comptime fused: bool, comptime ipra: bool, allocator: Allocator, module:
         var merge = Merge{ .results = results, .offsets = out.fn_byte_offsets.items, .words = out.words.items, .rodata = @intCast(padded * 4), .failures = failures };
         if (team) |pool| pool.parallelFor(lanes, &merge, Merge.run) else try merge.copy(0);
         for (failures) |failure| if (failure) |err| return @errorCast(err);
+        if (module.personality != null and !mode.isSfi()) {
+            const list = try scratch.alloc(unwind_tables.Function, count);
+            for (list, results, out.fn_byte_offsets.items) |*f, *r, start| f.* = .{
+                .start = start,
+                .end = start + @as(u32, @intCast(r.code().len * 4)),
+                .frame = if (r.unwind.frame) |*frame| frame else null,
+                .landings = try scratch.dupe(types.Landing, r.unwind.landings.items),
+            };
+            functions = list;
+        }
         for (results) |*result| {
             try out.global_patches.appendSlice(allocator, result.globals.items);
             try out.extern_patches.appendSlice(allocator, result.externs.items);
@@ -343,6 +360,18 @@ fn emit(comptime fused: bool, comptime ipra: bool, allocator: Allocator, module:
         }
     }
 
+    if (module.personality) |id| if (functions.len != 0) {
+        if (id >= out.fn_byte_offsets.items.len) return error.InvalidFunctionReference;
+        var bytes: std.ArrayListUnmanaged(u8) = .empty;
+        out.unwind = unwind_tables.write(scratch, &bytes, @intCast(out.words.items.len * 4), .arm, out.fn_byte_offsets.items[id], functions) catch |err| return switch (err) {
+            error.InvalidLanding => error.WrongAllocation,
+            else => |e| e,
+        };
+        out.unwind.entries = try allocator.dupe(unwind_tables.Tables.Entry, out.unwind.entries);
+        const at = out.words.items.len;
+        try out.words.resize(allocator, at + bytes.items.len / 4);
+        @memcpy(std.mem.sliceAsBytes(out.words.items[at..]), bytes.items);
+    };
     return out;
 }
 
@@ -378,7 +407,7 @@ test "store.store_tests. BZFN native leaf splice preserves callers and invalidat
         try caller.ret(try caller.call(id, .u64, &.{}));
         _ = try m.addFunction(a, try caller.finish());
 
-        var cache: DepBuild = .{ .arena = a, .compiler = @splat(1), .cpu = cpu, .tier = 0, .store = .{ .io = t.io, .dir = try dir.dir.openDir(t.io, ".", .{}) } };
+        var cache: DepBuild = .{ .arena = a, .compiler = @splat(1), .mode = .native, .cpu = cpu, .tier = 0, .store = .{ .io = t.io, .dir = try dir.dir.openDir(t.io, ".", .{}) } };
         defer cache.deinit();
         try cache.prepare(2);
         for (0..2) |i| try cache.consider(@splat(2), &m, i);

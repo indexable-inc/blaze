@@ -224,6 +224,19 @@ const Relocation = image.Relocation;
 const patch = image.patch;
 
 fn compileFunction(a: Allocator, f: *const ssa.Function, mode: CodegenMode, result: *image.FunctionCode) CodegenError!u32 {
+    if (f.machine) |m| {
+        if (mode.isSfi()) return error.UnsupportedOp;
+        try result.bytes.appendSlice(a, m.code);
+        for (m.refs) |r| try result.refs.append(a, switch (r.kind) {
+            .call => |id| .{ .call = .{ .word_idx = r.at, .callee = id } },
+            .function => |id| .{ .function = .{ .word_idx = r.at, .target_fn = id, .rd = 0 } },
+            .rodata => |at| .{ .data = .{ .word_idx = r.at, .rodata_offset = at, .rd = 0 } },
+            .global => |at| .{ .global = .{ .word_idx = r.at, .target = .{ .global = at }, .rd = 0 } },
+            // An external address is loaded from a table, which the text does not say.
+            .external => return error.UnsupportedOp,
+        });
+        return m.frame;
+    }
     var scratch = std.heap.ArenaAllocator.init(a);
     defer scratch.deinit();
     var c = Lower{
@@ -542,7 +555,8 @@ const Lower = struct {
                     .atomic_load, .atomic_store, .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_xchg, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor, .atomic_cas, .memchr => if (c.strict) return error.UnconfinedMemForbiddenInSfi else try ops.emit(c, x),
                     .fn_ptr, .str_ptr, .global_addr, .extern_addr => {
                         if (c.strict) return error.UnsupportedOp;
-                        try enc.leaRipRel32(b, a, .rax, 0);
+                        // The address of an import is in a slot that the loader or the JIT fills.
+                        if (x.op == .extern_addr) try enc.loadRipRel32(b, a, .rax, 0) else try enc.leaRipRel32(b, a, .rax, 0);
                         const at = std.math.cast(u32, b.items.len) orelse return error.RipOutOfRange;
                         try c.refs.append(a, switch (x.op) {
                             .global_addr => .{ .global = .{ .word_idx = at - 4, .target = .{ .global = x.lhs }, .rd = 0 } },
@@ -592,7 +606,7 @@ const Lower = struct {
                             try c.refs.append(a, .{ .call = .{ .word_idx = at - 4, .callee = x.aux } });
                         }
                         if (c.f.unwinds(i)) {
-                            try c.landings.append(a, .{ .returns = std.math.cast(u32, b.items.len) orelse return error.BranchOutOfRange, .pad = c.f.insts.items(.rhs)[i + 1] });
+                            try c.landings.append(a, .of(c.f, i, std.math.cast(u32, b.items.len) orelse return error.BranchOutOfRange));
                         }
                         if (pair) {
                             const slot = c.loc[all[0]];

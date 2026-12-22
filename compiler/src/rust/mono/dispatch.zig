@@ -17,7 +17,8 @@ const Symbol = struct { name: ids.Symbol, kind: enum { hook, internal, exported 
 /// `def` is none when the program defines the symbol twice.
 const Provider = struct { def: Def, weak: bool };
 
-const has = @import("../items/data.zig").hasAttribute;
+const items_data = @import("../items/data.zig");
+const has = items_data.hasAttribute;
 
 /// How `#[linkage]` places a definition. A weak one gives way to another definition of its symbol.
 /// The program is one module that exports no names, so nothing outside can replace it.
@@ -76,10 +77,23 @@ pub const Dispatch = struct {
         return .{ .name = try queue.q.symbol(try std.mem.concat(queue.scratch, u8, &.{ "__rdl_", name[start.len..] })), .kind = .internal };
     }
 
+    /// Std links one runtime for each thing a panic can do, and both define the same symbols.
+    /// The runtime itself says which it is, in the feature that its users must name.
+    fn panicRuntime(q: *Worker, crate: anytype, panic: anytype) !enum { none, chosen, other } {
+        const root = crate.table.root;
+        if (!has(q, root, "panic_runtime")) return .none;
+        const feature = items_data.feature(q, root, "unstable") orelse return error.GapPanicRuntime;
+        return if (std.mem.eql(u8, feature, switch (panic) {
+            .abort => "panic_abort",
+            .unwind => "panic_unwind",
+        })) .chosen else .other;
+    }
+
     fn index(self: *Dispatch, queue: anytype) !void {
         if (self.indexed) return;
         const q = queue.q;
         for (q.db.crates) |crate| {
+            const runtime = try panicRuntime(q, crate, queue.panic);
             for (crate.langItems()) |item| {
                 const parent = crate.row(item.def).parent;
                 if (parent != Def.none and crate.row(parent).kind == .foreign_mod) try self.hooks.put(queue.a, item.def, item.name);
@@ -89,6 +103,7 @@ pub const Dispatch = struct {
                 const d = try Def.init(crate.options.id, @intCast(i));
                 if (q.node(d) != .item_fn or q.node(d).item_fn.body == .none) continue;
                 const found = try defined(q, d) orelse continue;
+                if (runtime == .other) continue;
                 const weak = linkage(q, d) == .weak;
                 const slot = try self.providers.getOrPut(queue.a, found);
                 if (!slot.found_existing or (slot.value_ptr.weak and !weak)) {
@@ -389,7 +404,6 @@ pub fn reachable(a: std.mem.Allocator, b: g.Body, unwinds: bool) ![]bool {
             .call => |c| if (c.target) |dest| try v.add(dest),
             inline .assert, .drop => |c| try v.add(c.target),
             .unreachable_, .return_, .tail_call => {},
-            .asm_ => return error.GapAssembly,
             .unwind_terminate => {},
             .unwind_resume => if (!unwinds) return error.InvalidLoweredTerminator,
             .yield, .false_edge, .false_unwind => return error.InvalidLoweredTerminator,
@@ -422,10 +436,16 @@ pub const Family = struct {
             parts[child.args] = .of(.ty, try queue.represent(child.locals[0].ty, T.no_args));
             const sig = try ts.make(.{ .sig = .{ .tys = try ts.list(parts), .flags = .{}, .abi = .empty } });
             // A scoring lane drops the parent's arena before visiting the child.
-            if (child.asms.len != 0) return error.GapClosureData;
             const promote = @import("../flow/build/promote.zig");
             var body = try promote.columns(a, child);
             body.promoted = try promote.Promotions.dupe(a, child.promoted);
+            const asms = try a.dupe(g.Asm, child.asms);
+            for (asms) |*x| {
+                x.template = try a.dupe(std.meta.Elem(@TypeOf(x.template)), x.template);
+                x.clobber_abis = try a.dupe(ids.Symbol, x.clobber_abis);
+                x.operands = try a.dupe(g.Asm.Operand, x.operands);
+            }
+            body.asms = asms;
             try self.items.put(a, key, .{ .body = body, .signature = sig });
         }
     }
@@ -457,7 +477,11 @@ pub fn forward(a: std.mem.Allocator, ts: ty.Types, declared: ty.Sig, c: bool, ta
 fn registers(a: std.mem.Allocator, ts: ty.Types, signature: ty.Sig, c: bool, opts: code.calls.Options) !ssa.Signature {
     const types = ts.items(ts.get(signature).sig.tys);
     var plan = try abi.Plan.init(ts, types[types.len - 1].term(), c, opts);
-    for (types[0 .. types.len - 1]) |t| try plan.add(ts, t.term());
+    for (types[0 .. types.len - 1]) |t| {
+        // The other signature may hold the bytes in a register, which has the same type as this address.
+        if (try code.calls.inMemory(ts, t.term(), c, opts)) return error.GapInternalSymbolAbi;
+        try plan.add(ts, t.term());
+    }
     const result = plan.signature();
     // Words past the registers and a result in memory need a copy.
     if (plan.bytes() != 0 or result.result.isPair() or plan.count != result.params.len) return error.GapInternalSymbolAbi;
@@ -467,7 +491,7 @@ fn registers(a: std.mem.Allocator, ts: ty.Types, signature: ty.Sig, c: bool, opt
 pub fn thunk(a: std.mem.Allocator, ts: ty.Types, signature: ty.Sig, symbol: u32, opts: code.calls.Options) !ssa.Function {
     if (ts.tag(signature) != .sig) return error.InvalidSignature;
     const sig = ts.get(signature).sig;
-    if (sig.abi == .empty or sig.abi != opts.c_abi) return error.GapAbi;
+    if (!(opts.c_abi orelse return error.GapAbi).has(sig.abi)) return error.GapAbi;
     if (sig.flags.variadic) return error.GapForeignVariadic;
     const types = ts.items(sig.tys);
     if (types.len == 0) return error.InvalidSignature;

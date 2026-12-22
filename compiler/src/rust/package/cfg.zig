@@ -3,15 +3,31 @@
 const std = @import("std");
 const S = @import("model.zig").S;
 
-pub fn flags(triple: S) ![]const S {
-    for (platforms) |platform| {
-        if (std.mem.eql(u8, triple, platform.triple)) return platform.cfg;
+/// Build scripts, macro crates and what they use run while a crate is built.
+pub const Side = enum { host, target };
+
+pub fn flags(triple: S, side: Side) ![]const S {
+    inline for (platforms) |platform| {
+        if (std.mem.eql(u8, triple, platform.triple)) return switch (side) {
+            .target => platform.cfg,
+            .host => comptime unwinding(platform.cfg),
+        };
     }
     return error.UnsupportedPackageTarget;
 }
 
-pub fn matches(expr: S, triple: S) !bool {
-    const cfg = try flags(triple);
+/// Host programs catch panics whatever the target does, as cargo builds them. So a
+/// target's choice is an input of a build script when it runs, not when it compiles.
+fn unwinding(comptime cfg: []const S) []const S {
+    @setEvalBranchQuota(100_000);
+    var out: [cfg.len]S = undefined;
+    for (&out, cfg) |*flag, x| flag.* = if (std.mem.startsWith(u8, x, "panic=")) "panic=\"unwind\"" else x;
+    const fixed = out;
+    return &fixed;
+}
+
+pub fn matches(expr: S, triple: S, side: Side) !bool {
+    const cfg = try flags(triple, side);
     const input = std.mem.trim(u8, expr, " \t\n\r");
     if (!std.mem.startsWith(u8, input, "cfg(")) {
         if (input.len == 0) return error.InvalidTargetSelector;
@@ -87,14 +103,20 @@ const Parser = struct {
     }
 };
 
-/// What a panic does in native code, for `cfg(panic)`, for the graph of an instance and for the rustc it is
-/// compared with. `unwind` still needs unwind tables in all three image formats; until they exist a program must
-/// be able to see that no panic is caught.
-pub const panic: Panic = .abort;
 pub const Panic = enum { abort, unwind };
 
+/// What a panic does in the code of one side: for `cfg(panic)`, for the graph of an instance and for the rustc it is
+/// compared with. It unwinds where the image writer makes unwind tables. Elsewhere a program must be able to see
+/// that no panic is caught.
+pub fn panic(triple: S, side: Side) !Panic {
+    for (try flags(triple, side)) |flag| {
+        if (std.mem.startsWith(u8, flag, "panic=\"")) return std.meta.stringToEnum(Panic, flag["panic=\"".len .. flag.len - 1]).?;
+    }
+    unreachable; // A test reads it for every target.
+}
+
 // Default development profile. Oracle: rustc nightly-2026-11-15 --print cfg --target <triple>, with
-// -Cpanic= as `panic` says for native targets.
+// -Cpanic= as the target's list says.
 const common = [_]S{
     "debug_assertions",
     "fmt_debug=\"full\"",
@@ -123,11 +145,12 @@ const common = [_]S{
     "ub_checks",
 };
 const native = [_]S{
-    "panic=\"" ++ @tagName(panic) ++ "\"",
     "relocation_model=\"pic\"",
     "target_has_threads",
     "target_pointer_width=\"64\"",
 };
+const unwinds = [_]S{"panic=\"unwind\""};
+const aborts = [_]S{"panic=\"abort\""};
 const apple = [_]S{
     "target_env=\"\"",
     "target_family=\"unix\"",
@@ -188,7 +211,7 @@ const wasm = [_]S{
     "target_vendor=\"unknown\"",
 };
 const platforms = [_]struct { triple: S, cfg: []const S }{
-    .{ .triple = "aarch64-apple-darwin", .cfg = &(common ++ native ++ apple ++ [_]S{
+    .{ .triple = "aarch64-apple-darwin", .cfg = &(common ++ native ++ unwinds ++ apple ++ [_]S{
         "target_arch=\"aarch64\"",
         "target_feature=\"aes\"",
         "target_feature=\"crc\"",
@@ -226,14 +249,14 @@ const platforms = [_]struct { triple: S, cfg: []const S }{
         "target_feature=\"vh\"",
         "target_has_reliable_f16b",
     }) },
-    .{ .triple = "x86_64-apple-darwin", .cfg = &(common ++ native ++ apple ++ intel ++ [_]S{
+    .{ .triple = "x86_64-apple-darwin", .cfg = &(common ++ native ++ aborts ++ apple ++ intel ++ [_]S{
         "target_feature=\"cmpxchg16b\"",
         "target_feature=\"lahfsahf\"",
         "target_feature=\"sse3\"",
         "target_feature=\"sse4.1\"",
         "target_feature=\"ssse3\"",
     }) },
-    .{ .triple = "aarch64-unknown-linux-gnu", .cfg = &(common ++ native ++ linux ++ [_]S{
+    .{ .triple = "aarch64-unknown-linux-gnu", .cfg = &(common ++ native ++ aborts ++ linux ++ [_]S{
         "target_arch=\"aarch64\"",
         "target_env=\"gnu\"",
         "target_feature=\"neon\"",
@@ -244,20 +267,20 @@ const platforms = [_]struct { triple: S, cfg: []const S }{
         "target_has_reliable_f128_math",
         "target_has_reliable_f16b",
     }) },
-    .{ .triple = "x86_64-unknown-linux-gnu", .cfg = &(common ++ native ++ intel ++ linux ++ [_]S{
+    .{ .triple = "x86_64-unknown-linux-gnu", .cfg = &(common ++ native ++ aborts ++ intel ++ linux ++ [_]S{
         "target_env=\"gnu\"",
         "target_has_reliable_f128_math",
     }) },
-    .{ .triple = "x86_64-unknown-linux-musl", .cfg = &(common ++ native ++ intel ++ linux ++ [_]S{
+    .{ .triple = "x86_64-unknown-linux-musl", .cfg = &(common ++ native ++ aborts ++ intel ++ linux ++ [_]S{
         "target_env=\"musl\"",
         "target_feature=\"crt-static\"",
     }) },
-    .{ .triple = "x86_64-pc-windows-msvc", .cfg = &(common ++ native ++ intel ++ windows ++ [_]S{
+    .{ .triple = "x86_64-pc-windows-msvc", .cfg = &(common ++ native ++ aborts ++ intel ++ windows ++ [_]S{
         "target_env=\"msvc\"",
         "target_has_reliable_f16",
         "target_has_reliable_f16_math",
     }) },
-    .{ .triple = "x86_64-pc-windows-gnu", .cfg = &(common ++ native ++ intel ++ windows ++ [_]S{
+    .{ .triple = "x86_64-pc-windows-gnu", .cfg = &(common ++ native ++ aborts ++ intel ++ windows ++ [_]S{
         "target_env=\"gnu\"",
     }) },
     .{ .triple = "wasm32-unknown-unknown", .cfg = &(common ++ wasm ++ [_]S{
@@ -286,22 +309,28 @@ test "rust.package target tables use target facts only" {
         .{ mac, "cfg(all())", true },
         .{ mac, "cfg(any())", false },
     };
-    for (cases) |case| try std.testing.expectEqual(case[2], try matches(case[1], case[0]));
+    for (cases) |case| try std.testing.expectEqual(case[2], try matches(case[1], case[0], .target));
     for ([_]S{ "cfg(not())", "cfg(any(unix,))x", "cfg(any(unix, =))", "cfg(not(unix, windows))", "cfg(target_os=)" }) |bad| {
-        try std.testing.expectError(error.InvalidTargetSelector, matches(bad, mac));
+        try std.testing.expectError(error.InvalidTargetSelector, matches(bad, mac, .target));
     }
-    try std.testing.expectError(error.UnsupportedTargetPredicate, matches("cfg(all(windows, unknown()))", mac));
-    try std.testing.expectError(error.UnsupportedPackageTarget, flags("unlisted"));
+    try std.testing.expectError(error.UnsupportedTargetPredicate, matches("cfg(all(windows, unknown()))", mac, .target));
+    try std.testing.expectError(error.UnsupportedPackageTarget, flags("unlisted", .target));
 }
 
 test "rust.package every unit cfg round trips through target selection" {
     var buf: [160]u8 = undefined;
     for (platforms) |platform| {
-        const cfg = try flags(platform.triple);
+        const cfg = try flags(platform.triple, .target);
+        try std.testing.expectEqual(if (std.mem.eql(u8, platform.triple, "aarch64-apple-darwin")) Panic.unwind else .abort, try panic(platform.triple, .target));
+        try std.testing.expectEqual(Panic.unwind, try panic(platform.triple, .host));
+        // Only the panic strategy tells the sides apart.
+        for (cfg, try flags(platform.triple, .host)) |x, y| {
+            if (std.mem.startsWith(u8, x, "panic=")) try std.testing.expectEqualStrings("panic=\"unwind\"", y) else try std.testing.expectEqualStrings(x, y);
+        }
         for (cfg, 0..) |flag, i| {
             for (cfg[0..i]) |prior| try std.testing.expect(!std.mem.eql(u8, flag, prior));
             const expr = try std.fmt.bufPrint(&buf, "cfg({s})", .{flag});
-            try std.testing.expect(try matches(expr, platform.triple));
+            try std.testing.expect(try matches(expr, platform.triple, .target));
         }
     }
 }

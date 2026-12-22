@@ -1,14 +1,13 @@
-//! Outputs of build scripts that ran before, confined.
+//! Outputs of build scripts that ran before, confined, and the macros of the plan.
 const std = @import("std");
 const host = @import("../rust/host/mod.zig");
 const session = @import("../rust/session.zig");
-const files = @import("files.zig");
 const Unit = @import("../rust/package/mod.zig").Unit;
 const Io = std.Io;
 const S = []const u8;
 const A = std.mem.Allocator;
 
-/// Reads outputs of earlier runs. It never compiles or executes.
+/// Reads outputs of earlier runs. It never compiles, and starts only macros, confined.
 pub const Replay = struct {
     store: host.images.Store,
     cache: host.Cache,
@@ -24,21 +23,23 @@ pub const Replay = struct {
 
     pub fn outputs(self: *Replay, a: A, plan: *session.Session.Plan, from: enum { library, corpus }) !void {
         var store = self.store;
-        if (from == .corpus) store.library = try store.published(a);
+        if (from == .corpus) store.library = store.published;
         const Supply = struct {
             a: A,
             store: host.images.Store,
 
             pub fn image(s: @This(), units: []const Unit, index: usize, keys: []const [32]u8, _: []const ?host.Output) !?host.Image {
-                const id = keys[index];
-                if (!try files.hasFile(s.store.io, try s.store.program(s.a, id))) return null;
-                return try s.store.image(s.a, units, index, id);
+                return s.store.image(s.a, units, index, keys[index]);
             }
 
             pub fn refused(_: @This(), _: usize, err: anyerror) !void {
                 if (err != error.MissingHostTranscript) return err;
             }
         };
-        plan.scripts = try self.cache.collect(a, self.store.compiler, plan.units, plan.needed, Supply{ .a = a, .store = store });
+        const found = try self.cache.collect(a, self.store.compiler, plan.units, plan.needed, Supply{ .a = a, .store = store });
+        plan.scripts = found.outputs;
+        const macros = try a.create(host.expander.Macros);
+        macros.* = try .stored(a, self.store, self.cache.store.?, found.macros);
+        plan.macros = macros;
     }
 };

@@ -40,7 +40,7 @@ pub fn assembly(c: anytype, x: *const h.Asm) anyerror!T {
             _ = try c.expr(e, .unit);
         },
     };
-    return if (x.options.noreturn and !branches) .never else .unit;
+    return if (x.kind != .inline_ or (x.options.noreturn and !branches)) .never else .unit;
 }
 
 const Width = enum { byte, half, word, double, quad, pointer, float16, float32, float64, float128 };

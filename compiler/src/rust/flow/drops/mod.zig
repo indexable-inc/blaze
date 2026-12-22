@@ -27,12 +27,11 @@ pub fn elaborate(a: A, ts: ty.Types, q: anytype, b: *const g.Body, facts: Facts)
         .false_edge, .false_unwind => rewrite = true,
         .drop => drops = true,
         .yield => suspended = true,
-        .assert, .goto, .switch_int, .return_, .unwind_resume, .unwind_terminate, .unreachable_, .call, .tail_call, .asm_ => {},
+        .assert, .goto, .switch_int, .return_, .unwind_resume, .unwind_terminate, .unreachable_, .call, .tail_call => {},
     };
     for (b.statements) |stmt| switch (stmt) {
         .ascribe, .mention, .fake_read => rewrite = true,
         .assign => |x| if (x.value == .ref) {
-            if (x.value.ref.kind == .fake) return error.GapFakeBorrow;
             rewrite = true;
         },
         .set_discriminant, .storage_dead, .storage_live, .assume, .copy_nonoverlapping => {},
@@ -407,7 +406,6 @@ fn Pass(comptime Q: type) type {
                         try s.event(.write, x.resume_arg, undefined);
                         queue.flow(s, x.resume_at);
                     },
-                    .asm_ => return error.GapAsmDropFlag,
                     .return_, .unwind_resume, .unwind_terminate, .unreachable_, .tail_call => {},
                 }
             }
@@ -508,7 +506,7 @@ fn Pass(comptime Q: type) type {
                 },
                 .assert => |x| try s.consume(x.cond, o),
                 .yield => |y| try s.consume(y.value, o),
-                .asm_, .goto, .drop, .tail_call, .return_, .unreachable_, .unwind_resume, .unwind_terminate, .false_edge, .false_unwind => {},
+                .goto, .drop, .tail_call, .return_, .unreachable_, .unwind_resume, .unwind_terminate, .false_edge, .false_unwind => {},
             }
         }
 
@@ -559,7 +557,8 @@ fn Pass(comptime Q: type) type {
                 }
                 switch (stmt) {
                     .ascribe, .mention, .fake_read => {},
-                    .assign, .set_discriminant, .storage_live, .storage_dead, .assume, .copy_nonoverlapping => try s.emit(lowered, o),
+                    .assign => |x| if (x.value != .ref or x.value.ref.kind != .fake) try s.emit(lowered, o),
+                    .set_discriminant, .storage_live, .storage_dead, .assume, .copy_nonoverlapping => try s.emit(lowered, o),
                 }
                 if (s.width == 0) continue;
                 try s.uses(stmt, o);
@@ -575,7 +574,7 @@ fn Pass(comptime Q: type) type {
                     x.target = try s.arrive(x.dest, to);
                 },
                 .yield => |*x| x.resume_at = try s.arrive(x.resume_arg, x.resume_at),
-                .tail_call, .switch_int, .assert, .asm_, .return_, .unreachable_, .unwind_resume, .unwind_terminate, .goto => {},
+                .tail_call, .switch_int, .assert, .return_, .unreachable_, .unwind_resume, .unwind_terminate, .goto => {},
             }
             s.blocks.items[i] = .{ .statements = span, .terminator = term, .origin = source.origin, .cleanup = source.cleanup };
         }
