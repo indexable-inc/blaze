@@ -211,6 +211,7 @@ test "rust.flow coroutine is Send when a projection in what it holds stands for 
         \\ trait Ar{type I;} impl<T> Ar for [T;8]{type I=T;} impl<T> Ar for [T;7]{type I=T;} struct Hs<X:Ar>(*const X); unsafe impl<X:Ar> Send for Hs<X> where X::I:Send{}
         \\ struct Hk<'a>(&'a u8); impl<'a> Hk<'a>{const L:usize=8;}
         \\ struct Hj<F:Ap<u8>>(*const F); unsafe impl<F:Ap<u8>> Send for Hj<F> where F::V:Az{} fn hj<F:Ap<u8>>(f:F)->Hj<F>{loop{}}
+        \\ struct Hi<'a>(&'a u8); impl<'a> Sv for Hi<'a>{type V=&'a u8;} struct Fl<I,G>(I,G); trait Pk{type V;} impl<I:Sv,G:FnOnce(I::V)->bool> Pk for Fl<I,G>{type V=I;} struct Hq<X:Pk>(X::V); impl<X:Pk> Az for Hq<X>{} fn hq<X:Pk>(x:X)->Hq<X>{loop{}} struct Hn<'a>(&'a u8,N); impl<'a> Sv for Hn<'a>{type V=&'a u8;}
     ;
     // What rustc 1.102 says of each, in edition 2024.
     try @import("../flow.zig").sources(false, [_]struct { []const u8, u16 }{
@@ -229,12 +230,16 @@ test "rust.flow coroutine is Send when a projection in what it holds stands for 
         .{ "fn f<'a>(z:&'a u8) {send(async move {let x=hj(|x:u8|{let y=z; N(x)}); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 277 },
         .{ "fn f<'a>(z:&'a u8) {send(async move {let x=mk::<Hs<[&'a u8;Hk::L]>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 0 },
         .{ "fn f<'a>(z:&'a u8) {send(async move {let x=mk::<Hs<[N;Hk::L]>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 277 },
+        // The body that made an opaque type proved the projections in it.
+        .{ "fn f<'a>(z:&'a u8) {send(async move {let x=hide(z); tick().await; use_(x)})} fn hide<'r,'a:'r>(z:&'a u8)->impl Az+'r{hq(Fl(Hi(z),move|r:&'a u8|true))}" ++ tasks ++ kinds ++ items, 0 },
+        .{ "fn f<'a>(z:&'a u8) {send(async move {let x=hide(z); tick().await; use_(x)})} fn hide<'r,'a:'r>(z:&'a u8)->impl Az+'r{hq(Fl(Hn(z,N(1)),move|r:&'a u8|true))}" ++ tasks ++ kinds ++ items, 277 },
     });
     // The impl is only for an object that lives for ever, or the parameter has one lifetime. Nobody outside knows those of a local.
     try @import("../flow.zig").sources(false, [_]struct { void, []const u8, u16 }{
         .{ {}, "fn f() {send(async {let x=mk::<Hd<dyn Az>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 1 },
         .{ {}, "fn f() {send(async {let x=mk::<Hd<Bx<dyn Az>>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 1 },
         .{ {}, "fn f<'a>(z:&'a u8) {send(async move {let x=hf::<&'static u8,_>(st); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 1 },
+        .{ {}, "fn f<'a>(z:&'a u8) {send(async move {let x=hq(Fl(Hi(z),move|r:&'a u8|true)); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 1 },
         .{ {}, "fn f<'a>(z:&'a u8) {send(async move {let x=hf::<&'a u8,_>(|x:&'a u8|1u8); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items, 1 },
     });
 }

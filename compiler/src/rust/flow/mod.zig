@@ -84,7 +84,7 @@ fn sends(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, owner: i
         .yes => {},
     }
     const k = ts.get(goal).is_trait;
-    var known: IdMap(ty.Term, bool) = .empty;
+    var known: [2]IdMap(ty.Term, bool) = @splat(.empty);
     var budget: u32 = 1 << 16;
     const auto: @import("check/auto.zig").Auto(@TypeOf(q)) = .{ .a = a, .ts = ts, .q = q, .table = &table, .cache = cache, .env = solver.env, .known = &known, .budget = &budget };
     return .{ .yes = try auto.holds(k.trait, ts.items(k.args)[0].term(), 0) };
