@@ -272,6 +272,7 @@ test "rust.mono recursion, repeated demands, scalar data and named failures" {
         .{ "fn leaf()->i32 { let f=|| 37; f() }", 3 },
         .{ "fn leaf()->i32 { let x=37; let f=move || x; f() }", 3 },
         .{ "fn leaf()->i32 { let x=37; let f=|| x; f() }", 3 },
+        .{ "fn leaf()->i32 { let x=34; let y=3; let f=move || x+y; f() }", 3 },
         .{ "fn f()->i32{37} fn leaf()->i32 { let p:fn()->i32=f; p() }", 3 },
         .{ "trait Get { fn get(&self)->i32; } impl Get for i32 { fn get(&self)->i32{37} } fn leaf()->i32{ 3i32.get() }", 3 },
         .{ "#[lang=\"unsize\"] trait Widen<T:PointeeSized>:PointeeSized{} trait Get { fn get(&self)->i32; } impl Get for i32 { fn get(&self)->i32{37} } fn call(x:&dyn Get)->i32{x.get()} fn leaf()->i32{let n=3i32; call(&n)}", 4 },

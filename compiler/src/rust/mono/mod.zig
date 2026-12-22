@@ -222,7 +222,7 @@ const Queue = struct {
             self.out.fault = @tagName(result.fault.code);
             return error.FlowFault;
         }
-        if (children.items.len != 0) try self.closures.add(self.a, self.ts, &typed, children.items);
+        if (children.items.len != 0) try self.closures.add(self, &typed, children.items);
         return result.body;
     }
 
@@ -285,7 +285,7 @@ const Queue = struct {
             return switch (captures.len) {
                 0 => .{ .use = .{ .constant = .{ .ty = T.unit, .value = .zero_sized } } },
                 1 => .{ .use = try self.visit(captures[0], args, depth, parent) },
-                else => error.GapMultiCapture,
+                else => self.closures.aggregate(self.ts, v.aggregate),
             };
         }
         // This tier and its oracle both use panic=abort.

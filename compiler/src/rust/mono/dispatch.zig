@@ -231,7 +231,9 @@ pub const Family = struct {
     items: std.AutoHashMapUnmanaged(T, Child) = .empty,
     envs: std.AutoHashMapUnmanaged(T, T) = .empty,
 
-    pub fn add(self: *Family, a: A, ts: rust.ty.Types, typed: *const rust.typed.Typed, children: []const g.Body) !void {
+    pub fn add(self: *Family, queue: anytype, typed: *const rust.typed.Typed, children: []const g.Body) !void {
+        const ts = queue.ts;
+        const a = queue.a;
         var captures: std.AutoHashMapUnmanaged(rust.ids.Def, []const rust.typed.Capture) = .empty;
         defer captures.deinit(a);
         for (typed.closures) |info| try captures.put(a, info.def, info.captures);
@@ -247,7 +249,19 @@ pub const Family = struct {
             const env = switch (fields.len) {
                 0 => T.unit,
                 1 => fields[0].ty,
-                else => return error.GapMultiCapture,
+                else => blk: {
+                    const types = try a.alloc(T, fields.len);
+                    const layouts = try queue.scratch.alloc(rust.layout.Layout, fields.len);
+                    defer queue.scratch.free(layouts);
+                    for (fields, types, layouts) |field, *t, *layout| {
+                        if (field.mode != .by_value) return error.GapBorrowedRecordCapture;
+                        t.* = try queue.concrete(field.ty, T.no_args);
+                        layout.* = try queue.layout.get(t.*);
+                    }
+                    const record = try ts.make(.{ .adt = .{ .def = child.owner, .args = closure.closure.args } });
+                    try queue.records.put(a, record, .{ .fields = types, .info = try rust.layout.record(a, layouts, .{}), .c = false });
+                    break :blk record;
+                },
             };
             try self.envs.put(a, receiver.ref.ty, env);
             const parts = try a.alloc(rust.ty.Arg, child.args + 1);
@@ -269,6 +283,14 @@ pub const Family = struct {
         }
     }
 
+    pub fn aggregate(self: *Family, ts: rust.ty.Types, ag: @FieldType(g.Rvalue, "aggregate")) !g.Rvalue {
+        const cl = ag.kind.closure;
+        const ty = try ts.make(.{ .closure = .{ .def = cl.def, .args = cl.args } });
+        const t = self.envs.get(ty) orelse return error.GapClosureInfo;
+        if (ts.tag(t) != .adt or ts.get(t).adt.def != cl.def) return error.InvalidClosureLayout;
+        return .{ .aggregate = .{ .kind = .{ .adt = .{ .def = cl.def, .args = cl.args, .variant = 0 } }, .fields = ag.fields } };
+    }
+
     pub fn physical(self: *Family, ts: rust.ty.Types, t: T) !T {
         if (self.envs.count() == 0) return t;
         if (self.envs.get(t)) |env| return env;
@@ -286,6 +308,8 @@ pub const Family = struct {
         const r = ts.get(b.locals[1].ty);
         if (r != .ref or !self.envs.contains(r.ref.ty)) return p;
         if (ts.get(r.ref.ty).closure.def != b.owner) return p;
+        const env = ts.get(self.envs.get(r.ref.ty).?);
+        if (env == .adt and env.adt.def == b.owner) return p;
         const path = b.projection(p);
         if (path[0] != .deref or path[1] != .field or path[1].field.index != 0) return error.GapCaptureProjection;
         var result = p;
