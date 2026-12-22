@@ -1108,6 +1108,10 @@ pub const Queue = struct {
         for (root.rows.items(.kind), 0..) |kind, i| {
             if (kind != .fn_ and kind != .assoc_fn) continue;
             const d = try Def.init(root.options.id, @intCast(i));
+            if (has(self.q, d, "rustc_comptime")) {
+                coverage.compile_time += 1;
+                continue;
+            }
             const prior = self.q.faults.items.len;
             self.out.step = null;
             self.seedConcrete(d) catch |err| try coverage.failed(self, prior, d, err);
@@ -1209,6 +1213,8 @@ pub const Coverage = struct {
     /// Functions of `root` itself that wrap a vendor intrinsic or take scalable vectors. A library offers thousands of them, so
     /// one fails only the crate that reaches it from outside.
     offered: usize = 0,
+    /// Functions of `root` that only constant evaluation may call. No program holds code for one.
+    compile_time: usize = 0,
     /// One entry per instance, so a generic function comes back.
     done: std.ArrayList(Def) = .empty,
     failures: std.ArrayList(Failure) = .empty,

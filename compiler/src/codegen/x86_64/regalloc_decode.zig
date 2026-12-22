@@ -269,7 +269,7 @@ fn instruction(r: *Reader) ?Step {
     switch (op) {
         0x50...0x57 => return .{ .kind = .push, .a = low },
         0x58...0x5f => return .{ .kind = .pop, .rd = low },
-        0x90 => return .{ .kind = .nop },
+        0x90, 0xcc => return .{ .kind = .nop },
         0xc3 => return .{ .kind = .ret },
         0x99 => return if (r.wide) .{ .kind = .op, .rd = RDX, .a = RAX } else null,
         0xb8...0xbf => return .{ .kind = .imm, .rd = low, .imm = if (r.wide) r.int(u64) else r.int(u32) },

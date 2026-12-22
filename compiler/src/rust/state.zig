@@ -143,7 +143,6 @@ pub const Gap = error{
     GapEnum,
     GapEnumNiche,
     GapEnumRvalue,
-    GapEnumTag,
     GapErrorExpression,
     GapExhaustive,
     GapExpectedPanic,
