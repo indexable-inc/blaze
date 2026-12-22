@@ -120,7 +120,11 @@ pub const Dispatch = struct {
     fn index(self: *Dispatch, queue: anytype) !void {
         if (self.indexed) return;
         const q = queue.q;
-        for (q.db.crates) |crate| {
+        // Of several weak definitions the first counts, and a linker meets the program's own code before the library's.
+        var n = q.db.crates.len;
+        while (n != 0) {
+            n -= 1;
+            const crate = q.db.crates[n];
             const runtime = try panicRuntime(q, crate, queue.panic);
             for (crate.langItems()) |item| {
                 const parent = crate.row(item.def).parent;
@@ -218,7 +222,7 @@ pub const Dispatch = struct {
         if (callee != .constant or queue.ts.tag(callee.constant.ty) != .fn_def) return null;
         const d = queue.ts.get(callee.constant.ty).fn_def.def;
         // Bounds and promotion items use a crate number past the session's.
-        if (d.crate >= queue.q.db.crates.len) return null;
+        if (d.isMade()) return null;
         return self.ruled(queue, d);
     }
 
@@ -420,7 +424,7 @@ pub fn assertions(queue: anytype, b: g.Body, depth: u32) !?*Assertions {
 
 /// The item of the function that a failed bounds check calls.
 pub fn boundsKey(queue: anytype) !T {
-    return queue.ts.make(.{ .fn_def = .{ .def = try ids.Def.init(@fromBackingInt(@intCast(queue.q.db.crates.len)), 0), .args = T.no_args } });
+    return queue.ts.make(.{ .fn_def = .{ .def = try ids.Def.init(.made, 0), .args = T.no_args } });
 }
 
 /// The assertion ABI supplies length first. Rust expects index first.
@@ -569,8 +573,8 @@ pub fn importName(queue: anytype, block: ids.Def, d: ids.Def) ![]const u8 {
         queue.out.step = .items;
         return error.GapUnexpandedMacro;
     };
-    if (std.mem.findScalar(u8, name, '!') != null or name[name.len - 1] == '?') return error.GapForeignName;
-    const library = try linked.library(a, q, block, queue.out.target) orelse return name;
+    if (name[name.len - 1] == '?') return error.GapForeignName;
+    const library = try linked.library(a, q, block, queue.out.target) orelse return if (std.mem.findScalar(u8, name, '!') == null) name else std.mem.concat(a, u8, &.{ "!", name });
     return std.fmt.allocPrint(a, "{s}!{s}", .{ library, name });
 }
 

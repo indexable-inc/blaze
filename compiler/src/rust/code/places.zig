@@ -4,6 +4,7 @@ pub const records_api = @import("records.zig");
 const slices = @import("slices.zig");
 const enums = @import("enums.zig");
 const std = @import("std");
+const interchangeable = @import("../types/relate.zig").interchangeable;
 const ty = @import("../types/ty.zig");
 const g = @import("../flow/graph.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
@@ -418,7 +419,7 @@ pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
         // The word of an object beside its address is a pointer too.
         .unary => |x| if (x.op == .ptr_metadata) try slices.metadata(c, dest.t, x.value) else return error.GapPointerRvalue,
         .use => |op| blk: {
-            if (try c.operandType(op) != dest.t) return error.PointerTypeMismatch;
+            if (!try interchangeable(c.ts, try c.operandType(op), dest.t)) return error.PointerTypeMismatch;
             break :blk try c.operand(op);
         },
         inline .ref, .raw_ref => |x| blk: {
@@ -432,7 +433,10 @@ pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
                 if (c.ts.tag(src) != .fn_def or c.ts.tag(dest.t) != .fn_ptr) return error.GapFunctionItem;
                 try lower.calls.checkItem(x.value);
                 const instance = (c.instances orelse return error.GapInstance).get(src) orelse return error.GapInstance;
-                if (c.ts.get(dest.t).fn_ptr.sig != instance.signature) return error.CallSignatureMismatch;
+                // A foreign declaration is unsafe, and the function that defines its symbol need not be.
+                const to = c.ts.get(c.ts.get(dest.t).fn_ptr.sig).sig;
+                const from = c.ts.get(instance.signature).sig;
+                if (to.tys != from.tys or to.abi != from.abi or to.flags.variadic != from.flags.variadic) return error.CallSignatureMismatch;
                 break :blk try @import("dispatch.zig").pointer(c, src);
             }
             if (x.kind == .with_exposed_provenance) {

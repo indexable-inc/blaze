@@ -157,8 +157,12 @@ const Builder = struct {
     fn uncallable(s: anytype, item: Def, args: Term) anyerror!bool {
         if (comptime !@hasDecl(std.meta.Child(@TypeOf(s)), "traitGoal")) return false;
         for (try s.q.predicates(item)) |pred| {
-            const goal = try s.asCompared(try fold.subst(s.ts, pred, args));
-            if (s.ts.tag(goal) == .is_trait and (try s.prove(goal)).status == .no) return true;
+            var goal = s.ts.get(try s.asCompared(try fold.subst(s.ts, pred, args)));
+            if (goal != .is_trait) continue;
+            // Only a const caller owes a conditional bound, and no call through a table is const: `Iterator::nth`
+            // asks for `Item: [const] Destruct`, which a box does not have.
+            if (goal.is_trait.constness == .maybe) goal.is_trait.constness = .not;
+            if ((try s.prove(try s.ts.make(goal))).status == .no) return true;
         }
         return false;
     }

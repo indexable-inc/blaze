@@ -85,7 +85,7 @@ pub fn lifetime(q: anytype, d: Def, c: *Context, t: tree.OptToken) Error!ty.Regi
 fn resolve(q: anytype, d: Def, c: *Context, t: tree.OptToken) Error!ty.Region {
     if (t.unwrap()) |tok| {
         const src = q.source(d);
-        const name = src.tokens.text[@backingInt(tok)];
+        const name = src.tokens.text.at(@backingInt(tok));
         const text = q.text(name);
         if (std.mem.eql(u8, text, "'static")) return .re_static;
         if (!std.mem.eql(u8, text, "'_")) {
@@ -96,7 +96,7 @@ fn resolve(q: anytype, d: Def, c: *Context, t: tree.OptToken) Error!ty.Region {
                 depth += 1;
             }) for (src.tree.list(inner.binder), 0..) |param, i| {
                 if (src.tree.tag(param) != .param_lifetime) return q.fail(d, "non-region binder");
-                if (src.tokens.text[@backingInt(src.tree.as(.param_lifetime, param).name)] == name)
+                if (src.tokens.text.at(@backingInt(src.tree.as(.param_lifetime, param).name)) == name)
                     return q.types.make(.{ .re_bound = .{ .depth = depth, .index = @intCast(i) } });
             };
             var g = c.generics orelse try q.generics(d);
@@ -255,7 +255,7 @@ fn endpoint(q: anytype, d: Def, c: *Context, n: Index, base: ty.Ty) Error!ty.Con
     if (p.unresolved != 1 or p.res != .prim or !q.db.indexed) return q.gap(d, "associated range pattern endpoint");
     const segments = tr.list(tr.as(.path, path).segments);
     for (segments) |seg| if (tr.as(.segment, seg).args != .none) return q.gap(d, "generic range pattern endpoint");
-    const name = src.tokens.text[@backingInt(tr.token(segments[segments.len - 1]))];
+    const name = src.tokens.text.at(@backingInt(tr.token(segments[segments.len - 1])));
     var found: ?Def = null;
     for (q.inherentImpls(.{ .prim = p.res.prim })) |owner| {
         if (try q.typeOf(owner) != ty.Term.prim(p.res.prim)) continue;
@@ -330,7 +330,7 @@ fn braced(q: anytype, d: Def, n: Index) Index {
 fn literal(q: anytype, d: Def, n: Index, expected: ty.Ty, negative: bool) Error!ty.Const {
     const src = q.source(d);
     const tok = @backingInt(src.tree.token(n));
-    const text = q.text(src.tokens.text[tok]);
+    const text = q.text(src.tokens.text.at(tok));
     const tag = src.tokens.tags[tok];
     var value: u128 = switch (tag) {
         .kw_true => 1,
@@ -402,10 +402,10 @@ const Captures = struct {
         const src = q.source(d);
         const tr = &src.tree;
         switch (tr.get(n)) {
-            .lifetime => try self.add(q, src.tokens.text[@backingInt(tr.token(n))]),
-            .bound_outlives => |x| try self.add(q, src.tokens.text[@backingInt(x.lifetime)]),
+            .lifetime => try self.add(q, src.tokens.text.at(@backingInt(tr.token(n)))),
+            .bound_outlives => |x| try self.add(q, src.tokens.text.at(@backingInt(x.lifetime))),
             .ty_ref => |x| {
-                try self.add(q, if (x.lifetime.unwrap()) |lt| src.tokens.text[@backingInt(lt)] else try q.symbol("'_"));
+                try self.add(q, if (x.lifetime.unwrap()) |lt| src.tokens.text.at(@backingInt(lt)) else try q.symbol("'_"));
                 try self.visit(q, d, x.ty);
             },
             inline .bound_use, .bound_trait, .path, .segment, .angle_args, .paren_args, .assoc_eq, .assoc_bound, .ty_path, .ty_ptr, .ty_slice, .ty_array, .ty_union, .ty_via, .ty_tuple, .ty_paren, .ty_impl, .ty_dyn, .ty_fn, .param => |x, tag| {
@@ -441,16 +441,21 @@ fn ofTrait(q: anytype, d: Def) bool {
     return q.kind(owner) == .trait or q.kind(owner) == .impl and q.node(owner).item_impl.trait != .none;
 }
 
-pub fn opaqueType(q: anytype, d: Def, c: *Context, target: Def) Error!ty.Ty {
-    const src = q.source(target);
-    const node = q.row(target).place.node;
+/// Whether an `impl Trait` in the header of `d`, without `use<..>`, names every lifetime in scope.
+pub fn capturesAll(q: anytype, d: Def, src: anytype, node: tree.Index) bool {
     const edition = src.tokens.editionAt(@backingInt(src.tree.token(node)));
     // The value of an alias or of an associated type may name each lifetime declared there, in every edition.
-    var all = edition == .rust2024 or edition == .blaze or switch (q.kind(d)) {
+    return edition == .rust2024 or edition == .blaze or switch (q.kind(d)) {
         .type_alias, .assoc_type => true,
         .assoc_fn => ofTrait(q, d),
         else => false,
     };
+}
+
+pub fn opaqueType(q: anytype, d: Def, c: *Context, target: Def) Error!ty.Ty {
+    const src = q.source(target);
+    const node = q.row(target).place.node;
+    var all = capturesAll(q, d, src, node);
     var set: Captures = .{};
     defer set.names.deinit(q.a);
     switch (src.tree.get(node)) {

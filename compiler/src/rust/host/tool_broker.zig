@@ -38,7 +38,7 @@ pub const Tools = struct {
     pub fn measure(a: A, io: Io, zig: S) ![32]u8 {
         var h = std.crypto.hash.Blake3.init(.{});
         cache.add(&h, &try cache.fileHash(io, Dir.cwd(), try join(a, &.{ zig, "zig" })));
-        cache.add(&h, &try cache.snapshot(a, io, try join(a, &.{ zig, "lib" }), .made));
+        cache.add(&h, &try cache.snapshot(a, io, try join(a, &.{ zig, "lib" }), .made, null));
         return cache.finish(&h);
     }
 };
@@ -170,7 +170,7 @@ pub const Broker = struct {
         if (!try b.granted(a, request.cwd)) return error.ToolOutsideGrants;
         if (std.mem.eql(u8, request.program, "rustc")) return b.probed(a, name, request, why);
         if (std.mem.eql(u8, request.program, "pkg-config")) return b.library(a, name, request.args);
-        const command = try native_tool.argv(a, .{ .target = b.target, .source = b.o.source, .out = b.o.out, .nowhere = try join(a, &.{ b.dir, "cache", "null" }) }, request, why);
+        const command = try native_tool.argv(a, .{ .host = b.host, .source = b.o.source, .out = b.o.out, .nowhere = try join(a, &.{ b.dir, "cache", "null" }) }, request, why);
         why.* = request.program;
         const ran = try b.run(a, request.cwd, command);
         host.Runner.ended(ran.term) catch |err| {
@@ -179,7 +179,11 @@ pub const Broker = struct {
             // The words of our own confinement and of a machine that ran out, never of the source.
             for ([_]S{ "Operation not permitted", "PermissionDenied" }) |words| if (std.mem.find(u8, ran.stderr, words) != null) return error.ToolOutsideGrants;
             for ([_]S{ "File too large", "Too many open files", "ProcessFdQuotaExceeded", "Resource temporarily unavailable", "SystemResources", "No space left", "NoSpaceLeft", "OutOfMemory" }) |words| if (std.mem.find(u8, ran.stderr, words) != null) return error.HostToolKilled;
-            b.said = try b.kept.allocator().dupe(u8, why.*[0..@min(why.len, 4096)]);
+            // cc-rs asks every compiler `-?` to know a clang-cl by its help, so this refusal is no reason of the script.
+            const asks = for (request.args) |arg| {
+                if (std.mem.eql(u8, arg, "-?")) break true;
+            } else false;
+            if (!asks) b.said = try b.kept.allocator().dupe(u8, why.*[0..@min(why.len, 4096)]);
         };
         try b.write(a, name, ".out", ran.stdout);
         try b.write(a, name, ".err", ran.stderr);
@@ -287,7 +291,7 @@ const Fixture = struct {
     fn script(f: *Fixture, case: S) !struct { S, @typeInfo(@typeInfo(@TypeOf(host.Runner.run)).@"fn".return_type.?).error_union.payload } {
         const a = f.arena.allocator();
         const dir = try f.out(case);
-        const env = [_]Env{ .{ .name = "CASE", .value = case }, .{ .name = "HOST", .value = "aarch64-apple-darwin" }, .{ .name = "TARGET", .value = "aarch64-apple-darwin" }, .{ .name = "PATH", .value = f.runner.program.?.tools.?.shims }, .{ .name = "SECRET", .value = f.secret }, .{ .name = "ZIG", .value = try join(a, &.{ f.runner.program.?.tools.?.zig, "zig" }) } };
+        const env = [_]Env{ .{ .name = "CASE", .value = case }, .{ .name = "HOST", .value = "aarch64-apple-darwin" }, .{ .name = "TARGET", .value = "aarch64-apple-darwin" }, .{ .name = "PATH", .value = f.runner.program.?.tools.?.shims }, .{ .name = "TMPDIR", .value = try @import("environment.zig").temporary(a, dir) }, .{ .name = "SECRET", .value = f.secret }, .{ .name = "ZIG", .value = try join(a, &.{ f.runner.program.?.tools.?.zig, "zig" }) } };
         const result = try f.runner.run(a, try join(a, &.{ f.root, "tool_fixture" }), try join(a, &.{ f.root, "csrc" }), dir, &env);
         try testing.expectError(error.FileNotFound, Dir.cwd().access(testing.io, try std.mem.concat(a, u8, &.{ dir, ".tools" }), .{}));
         return .{ dir, result };
@@ -314,6 +318,38 @@ test "rust.host a confined script compiles C, twice with the same bytes" {
         return err;
     })[1].stdout, "cc=0\n");
     for (made[0], made[1]) |one, two| try testing.expectEqualStrings(one, two);
+    const dir, _ = f.script("cross") catch |err| {
+        std.debug.print("cross: {s}\n", .{f.runner.diagnostic});
+        return err;
+    };
+    try testing.expectStringStartsWith(try Dir.cwd().readFileAlloc(testing.io, try join(a, &.{ dir, "t.o" }), a, .limited(1 << 20)), "\x7fELF");
+    const with, const wrote = try f.script("temporary");
+    try testing.expectEqualStrings("write 0\n", wrote.stdout);
+    var left = try Dir.cwd().openDir(testing.io, with, .{ .iterate = true });
+    defer left.close(testing.io);
+    var it = left.iterate();
+    try testing.expect(try it.next(testing.io) == null);
+}
+
+test "rust.host a supervisor that is stopped stops its script" {
+    // A process has no signals there.
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var f: Fixture = undefined;
+    try f.init("");
+    defer f.arena.deinit();
+    const a = f.arena.allocator();
+    const io = testing.io;
+    const dir = try f.out("wait");
+    var clean = std.process.Environ.Map.init(a);
+    var worker = try std.process.spawn(io, .{ .argv = &.{ f.runner.worker, try join(a, &.{ f.root, "tool_fixture" }), try join(a, &.{ f.root, "csrc" }), dir, "+exec", "CASE=wait", try std.mem.concat(a, u8, &.{ "OUT_DIR=", dir }) }, .environ_map = &clean });
+    const pid = for (0..5000) |_| {
+        const text = Dir.cwd().readFileAlloc(io, try join(a, &.{ dir, "pid" }), a, .limited(32)) catch "";
+        if (std.mem.endsWith(u8, text, "\n")) break try std.fmt.parseInt(std.posix.pid_t, text[0 .. text.len - 1], 10);
+        try Io.sleep(io, .fromMilliseconds(1), .awake);
+    } else return error.ScriptDidNotStart;
+    try std.posix.kill(worker.id.?, .TERM);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 71 }, try worker.wait(io));
+    try testing.expectError(error.ProcessNotFound, std.posix.kill(pid, @fromBackingInt(@intCast(0))));
 }
 
 test "rust.host a refused command or a limit fails the script by name" {

@@ -16,8 +16,6 @@ const Key = struct { file: ImageId, line: u32, column: u32 };
 pub const Locations = struct {
     files: std.StringHashMapUnmanaged(ImageId) = .empty,
     made: IdMap(Key, ImageId) = .empty,
-    /// Offsets of line starts, by crate and buffer.
-    lines: IdMap(struct { u32, ids.Buffer }, []const u32) = .empty,
     offsets: ?[3]u32 = null,
 
     /// Tells lowering what each block of a prepared body reports.
@@ -34,13 +32,8 @@ pub const Locations = struct {
         if (queue.pool.locations.contains(site)) return;
         const home = queue.q.db.crates[site.crate];
         const found = try input.position(home, site.origin.place.buffer, try reported(home, site.origin, called));
-        const lines = try self.lines.getOrPut(queue.a, .{ site.crate, found.buffer });
-        if (!lines.found_existing) {
-            errdefer _ = self.lines.remove(.{ site.crate, found.buffer });
-            lines.value_ptr.* = try input.lineStarts(queue.a, found.source);
-        }
-        const where = try found.lineColumn(lines.value_ptr.*);
-        try queue.pool.locate(site, try self.record(queue, home.options.printed, found.file, where.line, where.column));
+        const where = found.text.place(found.byte);
+        try queue.pool.locate(site, try self.record(queue, home.options.printed, found.text.file, where.line, where.column));
     }
 
     /// The token that stands for an expression.

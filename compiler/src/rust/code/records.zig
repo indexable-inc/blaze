@@ -1,5 +1,6 @@
 const enums = @import("enums.zig");
 const std = @import("std");
+const interchangeable = @import("../types/relate.zig").interchangeable;
 const IdMap = @import("../map.zig").Map;
 const ty = @import("../types/ty.zig");
 const g = @import("../flow/graph.zig");
@@ -24,7 +25,7 @@ fn wordField(ts: ty.Types, t: ty.Ty) bool {
 /// A type of its own whose fields its declaration gives: a struct, union, enum, closure or coroutine.
 pub fn nominal(ts: ty.Types, t: ty.Ty) bool {
     return switch (ts.tag(t)) {
-        .adt, .closure, .coroutine => true,
+        .adt, .closure, .coroutine, .coroutine_closure => true,
         else => false,
     };
 }
@@ -97,14 +98,16 @@ pub const Record = struct {
     /// The fields an aggregate fills: all of a struct's, one of a union's.
     fn written(rec: *const Record, ts: ty.Types, t: ty.Ty, kind: g.Aggregate) !g.Range {
         if (kind == .closure) {
-            const known = ts.get(t);
-            if (known != .closure or !std.meta.eql(known.closure, .{ .def = kind.closure.def, .args = kind.closure.args })) return error.InvalidRecord;
+            switch (ts.get(t)) {
+                inline .closure, .coroutine_closure => |known| if (known.def != kind.closure.def or known.args != kind.closure.args) return error.InvalidRecord,
+                else => return error.InvalidRecord,
+            }
             return .{ .len = @intCast(rec.fields.len) };
         }
         if (kind != .adt or ts.tag(t) != .adt) return error.InvalidRecord;
         const adt = kind.adt;
         const def = ts.get(t).adt;
-        if (adt.def != def.def or adt.args != def.args or adt.variant != 0 or (adt.active_field != null) != rec.overlay) return error.InvalidRecord;
+        if (adt.def != def.def or !try interchangeable(ts, adt.args, def.args) or adt.variant != 0 or (adt.active_field != null) != rec.overlay) return error.InvalidRecord;
         const active = adt.active_field orelse return .{ .len = @intCast(rec.fields.len) };
         if (active >= rec.fields.len) return error.InvalidRecord;
         return .{ .start = active, .len = 1 };
@@ -144,7 +147,7 @@ pub const Record = struct {
             for (elems, fields) |elem, *field| field.* = elem.term();
             return .{ .fields = fields, .info = try cache.get(t), .c = false };
         }
-        if (ts.tag(t) == .closure) return .{ .fields = try cache.captures(t), .info = try cache.get(t), .c = false };
+        if (ts.tag(t) == .closure or ts.tag(t) == .coroutine_closure) return .{ .fields = try cache.captures(t), .info = try cache.get(t), .c = false };
         if (ts.tag(t) == .coroutine) return .{ .fields = (try cache.frame(t)).fields, .info = try cache.get(t), .c = false };
         if (ts.tag(t) != .adt) return error.ExpectedRecord;
         const a = cache.types.get(t).adt;
@@ -178,7 +181,7 @@ pub fn remember(table: *Table, gpa: std.mem.Allocator, cache: anytype, whole: ty
     const t = ts.bare(whole);
     try inside(table, gpa, cache, t);
     switch (ts.tag(t)) {
-        .adt, .closure, .coroutine, .tuple => if (table.get(t)) |rec| if (rec.fault) |err| {
+        .adt, .closure, .coroutine, .coroutine_closure, .tuple => if (table.get(t)) |rec| if (rec.fault) |err| {
             if (comptime explains(@TypeOf(cache))) cache.items.why = rec.why;
             return err;
         },
@@ -198,12 +201,12 @@ fn inside(table: *Table, gpa: std.mem.Allocator, cache: anytype, whole: ty.Ty) !
         inline .array, .slice => |s| return inside(table, gpa, cache, s.elem),
         inline .ref, .ptr => |p| {
             const tag = ts.tag(p.ty);
-            if ((tag != .adt and tag != .closure and tag != .coroutine and tag != .tuple) or table.contains(t)) return;
+            if ((tag != .adt and tag != .closure and tag != .coroutine and tag != .coroutine_closure and tag != .tuple) or table.contains(t)) return;
             const known = if (table.get(p.ty)) |pointee| if (pointee.fault == null) pointee.info.metadata else null else null;
             const metadata = if (known) |m| m else cache.metadata(p.ty);
             return if (metadata) |m| table.at.put(gpa, t, &Table.pointers[@backingInt(m)]) else |err| table.put(gpa, t, try failed(cache, err));
         },
-        .adt, .closure, .coroutine, .tuple => {
+        .adt, .closure, .coroutine, .coroutine_closure, .tuple => {
             if (t == ty.Ty.unit or table.contains(t)) return;
             const rec = Record.query(cache, t) catch |err| try failed(cache, err);
             try table.put(gpa, t, rec);
@@ -279,7 +282,7 @@ pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
     if (rec.enumeration) |e| return enums.assign(c, dest, e, r);
     switch (r) {
         .use => |op| {
-            if (try c.operandType(op) != dest.t) return error.InvalidAssignment;
+            if (!try interchangeable(c.ts, try c.operandType(op), dest.t)) return error.InvalidAssignment;
             try values.put(c, dest, try values.read(c, op));
         },
         .aggregate => |ag| {
@@ -294,7 +297,7 @@ pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
             if (!rec.scalars(c.ts)) return values.aggregate(c, dest, fields, rec.fields[part.start..][0..part.len], rec.info.offsets[part.start..][0..part.len]);
             var parts: [2]V = @splat(ssa.NONE);
             for (fields, rec.fields, parts[0..fields.len]) |op, t, *v| {
-                if (try c.operandType(op) != t) return error.InvalidField;
+                if (!try interchangeable(c.ts, try c.operandType(op), t)) return error.InvalidField;
                 v.* = try floats.bits(c.b, try c.operand(op), .u64);
             }
             try values.put(c, dest, if (fields.len == 1) .{ .word = parts[0] } else .{ .pair = .{ .lo = parts[0], .hi = parts[1] } });
@@ -354,7 +357,7 @@ fn evalEach(self: *eval.Frame, dst: eval.Slot, operands: []const g.Operand, fiel
         temp.most = temp.by(most);
     };
     for (operands, fields, offsets) |op, t, off| {
-        if (op == .constant and op.constant.ty != t) return error.InvalidField;
+        if (op == .constant and !try interchangeable(self.ts, op.constant.ty, t)) return error.InvalidField;
         try self.assign(try temp.part(self.mem, t, off), .{ .use = op });
     }
     try self.mem.copy(dst.address, temp.address, info.size, dst.by(info.alignment), true);

@@ -7,6 +7,7 @@ const Crate = @import("names/crate.zig").Crate;
 const Global = @import("types/ty.zig").Global;
 const Unit = @import("package/mod.zig").Unit;
 pub const Database = @import("items/mod.zig").CrateDatabase;
+pub const Common = @import("mono/record.zig").Common;
 pub const most_crates = @import("items/mod.zig").most_crates;
 pub const Key = front.Key;
 pub const Plan = front.Plan;
@@ -17,6 +18,8 @@ pub const mainUnits = front.mainUnits;
 pub const Session = front.Front(struct {
     pub const Database = @import("items/mod.zig").CrateDatabase;
     pub const Global = @import("types/ty.zig").Global;
+    /// Terms and instances for the crates that keep their numbers. `own` are the numbers of the others.
+    pub const Shared = struct { of: *Common, own: @import("types/ty.zig").Global.Numbers };
     pub const queries = ask;
 });
 
@@ -29,10 +32,15 @@ fn ask(s: *Session, lanes: u32) !Database {
     }
     if (s.global == null) {
         const g = try s.a.create(Global);
-        if (s.base) |b| try g.initAbove(s.a, b.types.global, @intCast(b.crates.len)) else try g.init(s.a);
+        if (s.base) |b| try g.initAbove(s.a, b.types.global, b.crates.len) else try g.init(s.a);
+        if (s.common) |c| {
+            g.insert(&c.of.words, &c.own);
+        }
         s.global = g;
     }
-    return Database.initWithBase(s.a, s.lane.scratch.child, s.symbols, s.global.?, s.crates.items, counts, lanes, s.base, &@import("mono/mod.zig").above);
+    var db = try Database.initWithBase(s.a, s.lane.scratch.child, s.symbols, s.global.?, s.crates.items, counts, lanes, s.base, &@import("mono/mod.zig").above);
+    if (s.common) |c| db.common = c.of;
+    return db;
 }
 
 test "rust.session plans host macros, skips unrelated targets and shares item queries" {
@@ -188,7 +196,7 @@ test "rust.session threads build the same crates in the plan's order" {
                 try t.expectEqual(i, @backingInt(c.options.id));
                 try w.print("{s} {d}/{d}\n", .{ c.options.name, c.resolved, c.total });
                 for (c.options.libraries) |lib| try w.print(" sees {s}\n", .{lib.options.name});
-                for (c.sources()) |x| try w.print(" {s} {d}\n", .{ if (x.from == .file) x.from.file else "call", x.tree.rows.len });
+                for (c.sources()) |x| try w.print(" {s} {d}\n", .{ if (x.from == .file) x.from.file else "call", x.tree.len() });
                 for (0..c.rows.len) |n| {
                     const r = c.rows.get(n);
                     try w.print(" {s} {t} {any} {any}\n", .{ c.text(r.name), r.kind, r.parent, r.place });
@@ -217,7 +225,7 @@ test "rust.session threads build the same crates in the plan's order" {
         var s = try Session.init(a, &.{});
         defer s.lane.deinit();
         var p = try Plan.init(a, &units, &.{4});
-        if (round != 0) try p.all(&s, pool, Source.read, Source{});
+        if (round != 0) try p.all(&s, pool, Source.read, Source{}, null);
         while (try p.next(&s, Source.read)) |_| {}
         try t.expectEqual(4, s.crates.items.len);
         const got = try Source.describe(a, &s);

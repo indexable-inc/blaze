@@ -73,6 +73,8 @@ pub const Path = struct {
         on_owner: bool = false,
         explicit: []const Arg,
         inferred_lifetimes: bool,
+        /// Types that are not given are inferred when none is. In `<T as Tr<..>>` they have their defaults.
+        infers: bool = true,
     };
     pub const Arg = union(enum) { ty: TyNode, const_: Def, lifetime: names.Place, infer };
 };
@@ -188,11 +190,13 @@ pub const FieldPat = struct { name: ids.Symbol, pat: Pat };
 
 pub const Closure = struct {
     def: Def,
-    params: []const struct { pat: Pat, ty: Opt(TyNode) },
+    params: []const Param,
     ret: Opt(TyNode),
     body: Expr,
     by_move: bool,
     is_const: bool = false,
+    /// Of an async closure: the name of the future that `call_once` returns when that of `call` borrows.
+    moved: ?Def = null,
     kind: enum { closure, async_closure, async_block, gen_block, async_gen_block, coroutine },
 };
 
@@ -263,3 +267,4 @@ pub const Body = struct {
         };
     }
 };
+pub const Param = struct { pat: Pat, ty: Opt(TyNode) };

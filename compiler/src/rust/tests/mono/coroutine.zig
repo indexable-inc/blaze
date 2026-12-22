@@ -1,7 +1,8 @@
 //! Coroutines as whole programs: their layout, how they are resumed and how one that waits ends.
+const std = @import("std");
 const programs = @import("../programs.zig");
 
-const prelude = programs.items ++
+pub const prelude = programs.items ++
     \\ #[lang="copy"] trait Copy {} impl Copy for i32{} impl Copy for bool{} impl<T:PointeeSized> Copy for *mut T{} impl<T:PointeeSized> Copy for &T{}
     \\ #[lang="drop"] trait Drop {fn drop(&mut self);} #[lang="drop_glue"] fn drop_glue<T>(_:&mut T){}
     \\ #[lang="pin"] struct Pin<P>(P); #[lang="Context"] struct Cx<'a>(&'a i32); enum Poll<T>{#[lang="Ready"] Ready(T),#[lang="Pending"] Pending}
@@ -53,5 +54,43 @@ test "rust.code coroutines run, wait and end as rustc's do" {
     };
     var all: programs.Rows = .{};
     for (rows) |row| all.check(programs.expectProgramIn(.rust2024, prelude, row[0], row[1]));
+    try all.end();
+}
+
+const calls = prelude ++
+    \\ #[lang="fn_once"] #[rustc_paren_sugar] trait FnOnce<A>{#[lang="fn_once_output"] type Output; fn call_once(self,a:A)->Self::Output;} #[lang="fn_mut"] #[rustc_paren_sugar] trait FnMut<A>:FnOnce<A>{fn call_mut(&mut self,a:A)->Self::Output;} #[lang="fn"] #[rustc_paren_sugar] trait Fn<A>:FnMut<A>{fn call(&self,a:A)->Self::Output;}
+    \\ #[lang="async_fn_once"] #[rustc_paren_sugar] trait AsyncFnOnce<A>{#[lang="call_once_future"] type CallOnceFuture:Future<Output=Self::Output>; #[lang="async_fn_once_output"] type Output; fn async_call_once(self,a:A)->Self::CallOnceFuture;}
+    \\ #[lang="async_fn_mut"] #[rustc_paren_sugar] trait AsyncFnMut<A>:AsyncFnOnce<A>{#[lang="call_ref_future"] type CallRefFuture<'a>:Future<Output=Self::Output> where Self:'a; fn async_call_mut(&mut self,a:A)->Self::CallRefFuture<'_>;}
+    \\ #[lang="async_fn"] #[rustc_paren_sugar] trait AsyncFn<A>:AsyncFnMut<A>{fn async_call(&self,a:A)->Self::CallRefFuture<'_>;}
+;
+test "rust.code coroutines of async closures borrow from the closure, or own what it held" {
+    // What rustc 1.102 answers for each, over its own library.
+    const rows = [_]struct { []const u8, i32 }{
+        .{ "fn f()->i32{let k=4; let c=async|a:i32|a*k+Tick(1).await; run(c(10))+run(c(1))}", 58 },
+        .{ "fn f()->i32{let mut n=1; let mut c=async|a:i32|{n=n*a+Tick(1).await; n}; run(c(2)); let x=run(c(3)); x*10+n}", 374 },
+        .{ "fn f()->i32{let v=[1,2,3]; let c=async move|i:usize|{Tick(1).await; v[i]}; run(c(0))*10+run(c(2))}", 13 },
+        .{ "fn f()->i32{let mut l=0; let p=&raw mut l; {let a=Loud(p,1); let c=async move||{let r=&a; Tick(1).await; r.1}; let n=run(c()); l=l*10+n; run(c());} l*10+9}", 119 },
+        .{ "fn f()->i32{let mut l=0; let p=&raw mut l; {let a=Loud(p,1); let c=async move|b:Loud|{Tick(1).await; end(a); end(b); 5}; let mut x=c(Loud(p,2)); poll(&mut x); poll(&mut x);} l}", 12 },
+        .{ "fn f()->i32{let mut l=0; let p=&raw mut l; {let a=Loud(p,1); let c=async move|_:Loud|{end(a)}; end(c(Loud(p,2)));} l}", 21 },
+        .{ "fn f()->i32{let c=async|(a,b):(i32,i32),d:i32|{Tick(1).await+a*b+d}; run(c((2,3),4))}", 17 },
+        .{ "async fn twice(c:impl AsyncFn(i32)->i32)->i32{c(1).await*100+c(2).await} fn f()->i32{let k=4; run(twice(async|a|a*k+Tick(1).await))}", 1115 },
+        .{ "async fn twice(mut c:impl AsyncFnMut(i32)->i32)->i32{c(1).await*100+c(2).await} fn f()->i32{let mut k=4; run(twice(async|a|{k=k+a; Tick(1).await+k}))}", 1214 },
+        .{ "async fn once(c:impl AsyncFnOnce(i32)->i32)->i32{c(3).await} fn f()->i32{let k=4; run(once(async|a|a*k+Tick(1).await))}", 19 },
+        .{ "async fn once(c:impl AsyncFnOnce(i32)->i32)->i32{c(3).await} fn f()->i32{let mut l=0; let p=&raw mut l; let a=Loud(p,1); let n=run(once(async move|x|{Tick(1).await; end(a); x+1})); l*10+n}", 14 },
+        .{ "async fn once(c:impl AsyncFnOnce(i32)->i32)->i32{c(3).await} fn f()->i32{let mut l=0; let p=&raw mut l; let a=Loud(p,1); let n=run(once(async move|x|{let r=&a; Tick(1).await; x+r.1})); l*10+n}", 14 },
+        .{ "async fn once(c:impl AsyncFnOnce(i32)->i32)->i32{c(3).await} fn f()->i32{let mut n=1; let mut b=2; run(once(async move|x|{n=n+x; b=b*n; Tick(1).await; b+n}))}", 12 },
+        .{ "async fn once(c:impl AsyncFnOnce(i32)->i32)->i32{c(3).await} fn f()->i32{let mut n=1; let x=run(once(async|x|{n=n+x; Tick(1).await+n})); x*10+n}", 114 },
+        .{ "fn call<R:Future<Output=i32>>(c:impl FnOnce(i32)->R)->i32{run(c(6))} fn f()->i32{let v=[1,2,3]; call(async move|x|{Tick(1).await+v[2]+x})}", 16 },
+        .{ "fn call<R:Future<Output=i32>>(c:impl Fn(i32)->R)->i32{run(c(6))+run(c(7))} fn f()->i32{let v=[1,2,3]; call(async|x|{Tick(1).await+v[2]+x})}", 33 },
+        .{ "async fn twice(c:impl AsyncFn(i32)->i32)->i32{c(1).await*100+c(2).await} async fn p(a:i32)->i32{a+Tick(1).await} fn f()->i32{run(twice(p))+run(twice(|x:i32|async move {x*2}))}", 1013 },
+        .{ "async fn all<T>(c:impl AsyncFn(&T)->i32,t:T)->i32{c(&t).await+c(&t).await} fn f()->i32{let k=4; run(all(async|x:&i32|{let y=*x; Tick(1).await*k+y},5))}", 66 },
+        .{ "fn f()->i32{let mut l=0; let p=&raw mut l; {let a=Loud(p,1); let c=async move||{a.1+Tick(1).await}; let mut x=c(); poll(&mut x); end(x); l=l*10+3;} l}", 31 },
+        // `call_once` of a closure that lends: the future owns what the closure held, and drops it once.
+        .{ "async fn once(c:impl AsyncFnOnce(i32)->i32)->i32{c(3).await} fn f()->i32{let k=4; let c=async move|x:i32|{x+k+Tick(1).await}; run(once(c))}", 14 },
+        .{ "async fn once(c:impl AsyncFnOnce(i32)->i32)->i32{c(3).await} fn f()->i32{let mut l=0; let p=&raw mut l; let a=Loud(p,1); let b=4; let c=async move|x:i32|{let r=&a; Tick(1).await; x+r.1+b}; run(c(1)); let n=run(once(c)); n*10+l}", 81 },
+        .{ "fn call<R:Future<Output=i32>>(c:impl FnOnce(i32)->R)->i32{run(c(6))} fn f()->i32{let mut n=1; let c=async move|x:i32|{n=n+x; let k=||n*10; Tick(1).await+k()}; call(c)}", 77 },
+    };
+    var all: programs.Rows = .{};
+    for (rows) |row| all.check(programs.expectProgramIn(.rust2024, calls, row[0], row[1]));
     try all.end();
 }

@@ -114,7 +114,7 @@ fn settle(c: anytype, e: E, a: *T, b: *T) !bool {
     return true;
 }
 
-fn undecided(c: anytype, t: T) bool {
+pub fn undecided(c: anytype, t: T) bool {
     const p = c.ts.get(t);
     return p == .ref and c.ts.tag(c.table.shallow(p.ref.ty)) == .infer;
 }
@@ -162,7 +162,8 @@ pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
             const r = c.ts.get(v).ref;
             mutable = mutable and r.mutability == .mut;
             if (!mutable and m == .mut) break;
-            v = c.table.shallow(r.ty);
+            // `&unsafe { v.get_unchecked(0) }`: what the index gives is a variable until its goal is solved.
+            v = try calls.known(c, r.ty);
             count += 1;
             // Only the outermost reference unsizes: `&&[u8; 2]` is no `&[u8]`.
             const unsize = count == 1 and try unsizes(c, e, v, target);
@@ -310,6 +311,25 @@ fn number(ts: ty.Types, t: T) ?enum { int, float } {
     return if (integer(c)) .int else if (c == .float) .float else null;
 }
 
+/// Whether the built-in operator takes a left side of this class.
+fn takes(op: h.Op, k: Class) bool {
+    return switch (op) {
+        .and_, .or_ => k == .bool,
+        .eq, .ne, .lt, .le, .gt, .ge => true,
+        .bit_and, .bit_or, .bit_xor => integer(k) or k == .bool,
+        .add, .sub, .mul, .div, .rem => numeric(k),
+        .shl, .shr => integer(k),
+    };
+}
+/// The class of a number that has no type yet too.
+fn operandClass(ts: ty.Types, t: T) Class {
+    const k = ts.get(t);
+    return if (k == .infer) switch (k.infer.kind) {
+        .int => .signed,
+        .float => .float,
+        else => .other,
+    } else class(ts, t);
+}
 fn comparison(op: h.Op) bool {
     return switch (op) {
         .eq, .ne, .lt, .le, .gt, .ge => true,
@@ -317,13 +337,15 @@ fn comparison(op: h.Op) bool {
     };
 }
 
+fn isPlace(c: anytype, e: E) bool {
+    return switch (c.b.exprs[@backingInt(e)]) {
+        .local, .field, .member, .index, .path => true,
+        .unary => |x| x.op == .deref,
+        else => false,
+    };
+}
 pub fn place(c: anytype, e: E) !void {
-    switch (c.b.exprs[@backingInt(e)]) {
-        .local, .field, .member, .index, .path => return,
-        .unary => |x| if (x.op == .deref) return,
-        else => {},
-    }
-    return c.fault(e, .invalid_place, .err, .err);
+    if (!isPlace(c, e)) return c.fault(e, .invalid_place, .err, .err);
 }
 
 fn element(hint: ?ty.Kind) ?T {
@@ -374,7 +396,7 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
         },
         inline .binary, .assign_op => |x, tag| {
             const assign = tag == .assign_op;
-            if (assign) try place(c, x.lhs);
+            if (assign and !isPlace(c, x.lhs)) return c.fault(x.lhs, .invalid_changed_place, .err, .err);
             const logical = x.op == .and_ or x.op == .or_;
             const lhs = try c.expr(x.lhs, if (logical) .bool else null);
             const left = try calls.known(c, lhs);
@@ -394,7 +416,15 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
                 if (!assign and !comparison(x.op)) try throughReference(c, e, x.op, left, right, out);
                 return out;
             }
-            if (x.op != .shl and x.op != .shr and !try eq(&c.table, left, right)) return c.fault(e, .mismatched_types, right, left);
+            if (x.op != .shl and x.op != .shr and !try eq(&c.table, left, right)) {
+                const kinds = .{ number(c.ts, left), number(c.ts, right) };
+                // On two integers or two floats the operator is the built-in one, whose sides agree.
+                if (logical or comparison(x.op) or (kinds[0] != null and kinds[0] == kinds[1])) return c.fault(e, .mismatched_types, right, left);
+                if (!takes(x.op, operandClass(c.ts, left))) return c.fault(e, if (assign) .assigned_operand else .invalid_operand, left, right);
+                // Core has the operator for this type and for references to it, so rustc names the missing impl.
+                const tr = operator.traitOf(c.q, operator.of(x.op, assign).trait) orelse return c.fault(e, .mismatched_types, right, left);
+                return c.fault(e, .unsatisfied_bound, try operator.between(c, tr, left, right), .err);
+            }
             if (!logical and try scope.overrides(c, e, operator.traitOf(c.q, operator.of(x.op, assign).trait), &.{ left, right }))
                 return operator.binary(c, e, x, c.table.shallow(left), c.table.shallow(right), assign);
             return if (assign) .unit else if (comparison(x.op)) .bool else left;
@@ -427,7 +457,8 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
             else
                 // Only a hint: `&mut Some(&mut v)` for a `&mut Option<&mut [u8]>`.
                 try c.hinted(x.value, if (hint == null) null else switch (hint.?) {
-                    inline .ref, .ptr => |r| if (c.ts.tag(c.table.shallow(r.ty)) == .infer) null else try c.demand(r.ty),
+                    // `map.get(&(k, v))`: only the bound on the map's key says what the tuple holds.
+                    inline .ref, .ptr => |r| if (c.ts.tag(try calls.known(c, r.ty)) == .infer) null else try c.demand(r.ty),
                     else => null,
                 });
             if (x.raw) return pointer(c.ts, v, x.mutability);
@@ -609,7 +640,7 @@ pub fn knownThin(c: anytype, t: T) !bool {
 // its final field, even through layers of transparent newtypes.
 fn metadataTail(c: anytype, start: T) !T {
     var t = start;
-    for (0..128) |_| {
+    for (0..@import("../../recursion.zig").of(c.q)) |_| {
         switch (c.ts.get(t)) {
             .adt => |a| {
                 const info = try c.q.adt(a.def);
@@ -746,9 +777,9 @@ pub fn validate(c: anytype) !void {
                 if (k == .other) return error.OverloadedUnary;
                 if (x.op == .neg and (k == .signed or k == .float)) continue;
                 if (x.op == .not and (integer(k) or k == .bool)) continue;
-                return c.fault(e, .not_iterable, a, .err);
+                return c.fault(e, .unary_operand, a, .err);
             },
-            inline .binary, .assign_op => |x| {
+            inline .binary, .assign_op => |x, tag| {
                 if (c.resolution[i] == .item) continue;
                 const a = c.expr_ty[@backingInt(x.lhs)];
                 const b = c.expr_ty[@backingInt(x.rhs)];
@@ -758,14 +789,9 @@ pub fn validate(c: anytype) !void {
                 if (comparison(x.op) and c.ts.tag(a) == .ptr) continue;
                 if (x.op == .and_ or x.op == .or_) if (a == T.never or b == T.never) continue;
                 if (k == .other or rhs == .other) return error.OverloadedBinary;
-                const valid = switch (x.op) {
-                    .shl, .shr => integer(k) and integer(rhs),
-                    .and_, .or_ => k == .bool,
-                    .eq, .ne, .lt, .le, .gt, .ge => true,
-                    .bit_and, .bit_or, .bit_xor => integer(k) or k == .bool,
-                    .add, .sub, .mul, .div, .rem => numeric(k),
-                };
-                if (!valid) return c.fault(e, .invalid_operand, a, b);
+                if ((x.op == .shl or x.op == .shr) and takes(x.op, k) and !integer(rhs)) if (operator.traitOf(c.q, operator.of(x.op, tag == .assign_op).trait)) |tr|
+                    return c.fault(e, .unsatisfied_bound, try operator.between(c, tr, a, b), .err);
+                if (!takes(x.op, k)) return c.fault(e, if (tag == .assign_op) .assigned_operand else .invalid_operand, a, b);
             },
             else => {},
         }

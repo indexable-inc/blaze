@@ -5,6 +5,7 @@ const ty = @import("../ty.zig");
 const fold = @import("../fold.zig");
 const relate = @import("../relate.zig");
 const root = @import("root.zig");
+const reads = @import("../reads.zig");
 const Term = ty.Term;
 const Result = root.Result;
 const Set = std.array_hash_map.Auto(Term, void);
@@ -30,8 +31,9 @@ const query = @import("../query.zig");
 const Def = @import("../../ids.zig").Def;
 const A = std.mem.Allocator;
 /// A list of bounds with all that their supertraits imply ends, unless a trait is its own supertrait.
-/// The list says nothing until it is this long, and then `endless` has to.
-pub const long = 1024;
+/// The list says nothing until it is this long, and then `endless` has to. Each bound of a list without end
+/// can name a longer type than the one before, so the cost is the square of this.
+pub const long = 64;
 pub fn endless(a: A, ts: ty.Types, q: anytype, preds: anytype) !bool {
     var seen: IdMap(Def, bool) = .empty;
     defer seen.deinit(a);
@@ -83,6 +85,8 @@ const Index = struct {
     const Form = enum { written, values, named };
     heads: IdMap(Def, u32) = .empty,
     rows: std.ArrayList(Row) = .empty,
+    /// What it was made from: who finds it in the cache has read that.
+    from: reads.Ref = .none,
 
     fn deinit(idx: *Index, a: A) void {
         idx.heads.deinit(a);
@@ -228,6 +232,8 @@ const Search = struct {
     /// A projection whose declared value still waits for a variable, and how many there are.
     open: ?Term = null,
     opens: usize = 0,
+    /// Only asks whether a bound is written about exactly the goal's arguments, and compares nothing.
+    spelled: bool = false,
 
     /// Every declaration that can answer `g`, about `t`: the bounds in scope, then t's own.
     fn gather(m: *Search, s: anytype, g: Term, t: Term, env: Term) anyerror!?Result {
@@ -252,11 +258,21 @@ const Search = struct {
     fn visit(m: *Search, s: anytype, source: Term, g: Term) anyerror!?Result {
         const cache = &s.table.bounds;
         // A copy: a probe may ask for other bounds, and a new entry moves the table.
-        if (cache.entries.get(source)) |idx| return m.probe(s, &idx, g);
+        const record = reads.from(s.q);
+        if (cache.entries.get(source)) |idx| {
+            if (record) |r| r.touch(idx.from);
+            return m.probe(s, &idx, g);
+        }
         var idx: Index = .{};
         var keep = false;
         defer if (!keep) idx.deinit(s.table.a);
-        const stable = idx.build(s, source) catch |err| switch (err) {
+        if (record) |r| r.open();
+        const built = idx.build(s, source);
+        if (record) |r| {
+            idx.from = r.close();
+            r.touch(idx.from);
+        }
+        const stable = built catch |err| switch (err) {
             error.BoundOverflow => return root.overflow(g),
             else => return err,
         };
@@ -274,6 +290,12 @@ const Search = struct {
         while (cursor) |i| {
             const row = idx.rows.items[i];
             cursor = row.next;
+            if (m.spelled) {
+                const said = s.ts.get(row.pred).is_projection;
+                if (said.regions != 0 or said.args != s.ts.get(g).is_projection.args) continue;
+                m.choice = row.pred;
+                return null;
+            }
             if (row.form == .named and row.pred != g) continue;
             // Most bounds of a trait are about another type.
             if (self) |x| {
@@ -319,6 +341,14 @@ const Search = struct {
         return null;
     }
 };
+
+/// Whether a bound in scope gives the associated type that `g` asks for a value, as `u8: Tr<X = i32>` does.
+/// It hides the impl's value, also where the two differ.
+pub fn stated(s: anytype, g: Term) anyerror!bool {
+    if (s.ts.tag(g) != .is_projection or s.env == Term.no_args) return false;
+    var m: Search = .{ .spelled = true };
+    return try m.visit(s, s.env, g) != null or m.choice != null;
+}
 
 pub fn search(s: anytype, g: Term, t: Term) anyerror!?Result {
     const found = try lookup(s, g, t, s.env) orelse return null;

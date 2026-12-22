@@ -158,7 +158,7 @@ fn capture(c: anytype, e: E, s: *Scope, changes: *Changes, x: *const h.Closure, 
             }
             const child = inner.nodes[inner.id];
             const access = if (child.mode == .value and try copied(c, child.ty)) Mode.shared else child.mode;
-            places.record(id, out, access, x.by_move);
+            try places.record(c, id, out, access, x.by_move);
             continue;
         }
         var i = use.end - 1;
@@ -213,7 +213,7 @@ fn capture(c: anytype, e: E, s: *Scope, changes: *Changes, x: *const h.Closure, 
             base = value;
         }
         if (raw) {
-            places.record(id, out, .shared, x.by_move);
+            try places.record(c, id, out, .shared, x.by_move);
             continue;
         }
         const last = s.chain.items[use.start];
@@ -244,7 +244,7 @@ fn capture(c: anytype, e: E, s: *Scope, changes: *Changes, x: *const h.Closure, 
         }
         if (s.patterns.get(last)) |pats| {
             if (!changes.borrows.contains(last)) {
-                if (pats.len == 0) places.record(id, out, .shared, x.by_move);
+                if (pats.len == 0) try places.record(c, id, out, .shared, x.by_move);
                 for (pats) |pat| try places.destructure(c, id, pat, precise, indirect, x.by_move, out);
                 continue;
             }
@@ -270,19 +270,89 @@ fn capture(c: anytype, e: E, s: *Scope, changes: *Changes, x: *const h.Closure, 
         const moved = !called and borrow == null and !try copied(c, base);
         const write = borrow == .mut;
         const access: Mode = if (moved) .value else if (!write) .shared else if (indirect) .unique else .mutable;
-        places.record(id, out, access, x.by_move);
+        try places.record(c, id, out, access, x.by_move);
     }
-    out.captures = try places.emit(c, s.outer, around);
+    out.captures = try places.emit(c, if (around == null) null else s.outer, around);
+}
+
+/// What the future of an async closure holds once `out` has its captures. Unless one call uses the
+/// closure up, the future borrows each place that the body names, also one that the closure owns.
+fn suspend_(c: anytype, e: E, s: *Scope, changes: *Changes, x: *const h.Closure, out: *t.Closure) !void {
+    if (out.task.len == 0) return;
+    var borrowing = x.*;
+    borrowing.by_move = false;
+    var inside = out.*;
+    if (out.kind != .fn_once) try capture(c, e, s, changes, &borrowing, &inside, null);
+    const captures = try c.a.alloc(t.Capture, x.params.len + inside.captures.len);
+    const inputs = c.ts.items(c.ts.get(out.signature.sig).sig.tys);
+    for (captures[0..x.params.len], x.params, inputs[0..x.params.len]) |*cap, p, input| {
+        const pat = c.b.pats[@backingInt(p.pat)];
+        if (pat != .bind) return error.AsyncParameterPattern;
+        cap.* = .{ .local = pat.bind.local, .mode = .by_value, .ty = input.term(), .path = &.{} };
+    }
+    const Taken = std.meta.Child(@TypeOf(out.taken));
+    const taken = try c.a.alloc(Taken, inside.captures.len);
+    out.moved = null;
+    for (captures[x.params.len..], taken, inside.captures, 0..) |*cap, *from, own, i| {
+        cap.* = own;
+        from.* = if (out.kind == .fn_once) .{ .capture = @intCast(i) } else try lent(c, x, out, own);
+    }
+    const task = try c.a.alloc(t.Closure, if (out.moved == null) 1 else 2);
+    @memset(task, out.task[0]);
+    task[0].captures = captures;
+    if (out.moved) |def| {
+        task[1].def = def;
+        task[1].captures = try std.mem.concat(c.a, t.Capture, &.{ captures[0..x.params.len], out.captures });
+    }
+    out.task = task;
+    out.taken = taken;
+}
+/// The way to `place` from the captures of the closure that `out` describes.
+fn lent(c: anytype, closure: *const h.Closure, out: *t.Closure, place: t.Capture) !std.meta.Child(@TypeOf(out.taken)) {
+    for (out.captures, 0..) |cap, i| {
+        if (cap.local != place.local or cap.path.len > place.path.len) continue;
+        if (for (cap.path, place.path[0..cap.path.len]) |x, y| {
+            if (std.meta.activeTag(x) != std.meta.activeTag(y) or x == .field and x.field.index != y.field.index) break true;
+        } else false) continue;
+        const rest = place.path[cap.path.len..];
+        const by_ref = cap.mode == .by_ref;
+        const path = try c.a.alloc(@import("../../types/query.zig").Coroutine.Step, rest.len + @intFromBool(by_ref));
+        if (by_ref) path[0] = .deref;
+        // What is behind a shared reference outlives the closure.
+        var shared = by_ref and cap.mode.by_ref == .shared;
+        var at = c.table.shallow(cap.ty);
+        if (by_ref) at = c.table.shallow(c.ts.get(at).ref.ty);
+        for (rest, path[path.len - rest.len ..]) |step, *slot| switch (step) {
+            .deref => {
+                slot.* = .deref;
+                if (c.ts.tag(at) == .ref) {
+                    shared = shared or c.ts.get(at).ref.mutability == .not;
+                    at = c.table.shallow(c.ts.get(at).ref.ty);
+                } else at = c.table.shallow(@import("operator.zig").contents(c, at) orelse return error.CapturedPlace);
+            },
+            .field => |f| {
+                if (f.variant != 0) return error.CapturedPlace;
+                slot.* = .{ .field = f.index };
+                at = c.table.shallow(f.ty);
+            },
+        };
+        if (!shared) out.moved = closure.moved orelse return error.UnknownClosure;
+        return .{ .capture = @intCast(i), .path = path };
+    }
+    return error.CapturedPlace;
 }
 
 /// `raw` keeps the lifetimes that the source names; those it leaves out are erased in both. The closure keeps the
 /// signature that its place expects: flow equates what is written with it, so no named lifetime meets a bound one.
-const Said = struct { value: T, raw: T };
-fn annotation(c: anytype, node: h.TyNode, on: @FieldType(t.Typed.Annotation, "on")) !Said {
-    const before = c.annotations.items.len;
-    const value = try c.written(node, on);
-    const raw = if (c.annotations.items.len > before) c.annotations.items[before].ty else value;
-    return .{ .value = value, .raw = raw };
+/// In `bound` each lifetime left out has a place in the closure's binder, so that an alias that names one twice
+/// has one: the first `late` places are those of the function around, and `next` is the first free one.
+const Said = struct { value: T, raw: T, bound: T };
+fn annotation(c: anytype, node: h.TyNode, on: @FieldType(t.Typed.Annotation, "on"), late: usize, next: *u32) !Said {
+    const bound_ = try c.lowered(node, next);
+    const known = try c.a.alloc(ty.Arg, next.*);
+    for (known, 0..) |*arg, i| arg.* = .of(.region, if (i < late) try c.ts.make(.{ .re_bound = .{ .depth = 0, .index = @intCast(i) } }) else .re_erased);
+    const raw = try fold.open(c.ts, bound_, try c.ts.list(known));
+    return .{ .value = try c.noted(node, raw, on), .raw = raw, .bound = bound_ };
 }
 
 pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
@@ -308,7 +378,7 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
         .alias => return error.UnnormalizedClosureExpectation,
         else => &.{},
     } else &.{};
-    if (expected.len != 0 and expected.len != x.params.len + 1) return c.fault(e, .mismatched_types, .err, hint.?);
+    if (expected.len != 0 and expected.len != x.params.len + 1) return c.fault(e, .call_arity, .err, hint.?);
     const args = try c.a.alloc(ty.Arg, x.params.len + 1);
     // Each lifetime left out of an input that the source writes is any lifetime.
     const quantified = try c.a.alloc(ty.Arg, x.params.len + 1);
@@ -318,17 +388,26 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
         else => &.{},
     };
     @memset(around, .of(.region, .re_static));
+    const late: u32 = @intCast(around.len);
+    var next = late;
     var elided: Elided = .{ .ts = c.ts, .bind = true };
     // What the source writes, with the lifetimes that it names. Set once it names one.
     const raw = try c.a.alloc(ty.Arg, x.params.len + 1);
     var outside = false;
     for (x.params, 0..) |p, i| {
-        const said: ?Said = if (p.ty.unwrap()) |node| try annotation(c, node, .{ .pat = p.pat }) else null;
+        const said: ?Said = if (p.ty.unwrap()) |node| try annotation(c, node, .{ .pat = p.pat }, late, &next) else null;
         const v = if (said) |w| w.value else if (expected.len != 0) expected[i].term() else try c.fresh(.general);
         // `|m: HashMap<_, _>|` leaves the holes to the bound. A failure is reported where the closure is passed.
         if (said != null and expected.len != 0) _ = try eq(&c.table, v, expected[i].term());
         args[i] = .of(.ty, v);
-        quantified[i] = if (said) |w| .of(.ty, try fold.eraseFree(c.ts, try elided.visit(try fold.open(c.ts, w.raw, try c.ts.list(around))))) else args[i];
+        quantified[i] = if (said) |w| blk: {
+            const places = try c.a.alloc(ty.Arg, next);
+            for (places, 0..) |*arg, k| arg.* = if (k < late) around[k] else .of(.region, try c.ts.make(.{ .re_bound = .{ .depth = 0, .index = @intCast(k - late) } }));
+            elided.n = next - late;
+            const own = try elided.visit(try fold.open(c.ts, w.bound, try c.ts.list(places)));
+            next = late + elided.n;
+            break :blk .of(.ty, try fold.eraseFree(c.ts, own));
+        } else args[i];
         raw[i] = .of(.ty, if (said) |w| w.raw else v);
         outside = outside or (said != null and c.ts.flags(said.?.raw).has_region);
         try pattern(c, p.pat, v, .move);
@@ -337,7 +416,7 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
     defer c.output = saved;
     var result_raw: ?T = null;
     c.output = if (x.ret.unwrap()) |node| blk: {
-        result_raw = try c.lowered(node);
+        result_raw = try c.lowered(node, null);
         try c.closure_results.append(c.a, node);
         const said = c.ty_nodes[@backingInt(node)];
         // `fold(0, |n, c| -> usize { n.f() })`: the bound's result is also the type of an input. A failure is reported where the closure is passed.
@@ -375,6 +454,7 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
         try c.lambda.open.append(c.a, .{ .scope = scope, .at = e, .x = x, .index = c.lambda.closures.items.len, .asked = asked });
     };
     const result = try @import("coroutine.zig").resultType(c, x, &out);
+    if (out.known == .all) try suspend_(c, e, scope, &scope.changes, x, &out);
     try c.lambda.index.put(c.a, x.def, c.lambda.closures.items.len);
     try c.lambda.closures.append(c.a, out);
     try out.record(&c.table);
@@ -396,8 +476,9 @@ pub fn close(c: anytype) anyerror!void {
     for (s.open.items) |*o| {
         var out = s.closures.items[o.index];
         try capture(c, o.at, o.scope, &changes, o.x, &out, &o.scope.given);
-        if (o.asked) |kind| if (@backingInt(out.kind) > @backingInt(kind)) return c.fault(o.at, .unsatisfied_bound, c.expr_ty[@backingInt(o.at)], .err);
+        if (o.asked) |kind| if (@backingInt(out.kind) > @backingInt(kind)) return c.fault(o.at, .closure_kind, c.expr_ty[@backingInt(o.at)], .err);
         out.known = .all;
+        try suspend_(c, o.at, o.scope, &changes, o.x, &out);
         s.closures.items[o.index] = out;
         try out.record(&c.table);
         for (o.calls.items) |call| {
@@ -482,6 +563,17 @@ pub fn prove(c: anytype, s: anytype, pred: T) anyerror!?Result {
         },
         else => return null,
     };
+    // An undecided goal must leave no bindings: they would wake it again, forever.
+    const before = c.table.snapshot();
+    const r = attempt(c, s, pred, quantified) catch |err| {
+        c.table.rollback(before);
+        return err;
+    };
+    if (r != null and r.?.status == .yes) c.table.commit(before) else c.table.rollback(before);
+    return r;
+}
+
+fn attempt(c: anytype, s: anytype, pred: T, quantified: bool) anyerror!?Result {
     var b = try useBound(c, pred) orelse return null;
     if (b.is_async) return null;
     const cl = try c.lambda.get(c.ts.get(b.self).closure.def);
@@ -516,19 +608,10 @@ const Elided = struct {
                 defer w.n += 1;
                 return if (w.bind) w.bound(w.n) else x;
             },
-            .ref => |v| {
-                if (!w.bind or v.region != T.re_erased or w.ts.tag(v.ty) != .dynamic) return fold.mapChildren(w.ts, x, w);
-                var out = v;
-                out.region = try w.visit(v.region);
-                var object = w.ts.get(v.ty).dynamic;
-                // `&dyn P` is `&'a (dyn P + 'a)`: one lifetime, not two. The object's binder encloses it.
-                if (object.region == T.re_erased) object.region = try fold.shift(w.ts, out.region, 1);
-                out.ty = try w.visit(try w.ts.make(.{ .dynamic = object }));
-                return w.ts.make(.{ .ref = out });
-            },
             .dynamic => |v| {
                 if (!w.bind) return x;
                 var out = v;
+                // The object's binder encloses its own lifetime too.
                 w.depth += 1;
                 defer w.depth -= 1;
                 out.region = try w.visit(v.region);
@@ -736,6 +819,14 @@ const Mode = enum(u8) { shared, unique, mutable, value };
 const Prefix = struct { local: h.Local, parent: ?usize, field: ?u32 };
 const Place = struct { key: Prefix, ty: T, direct: bool = false, mode: Mode = .shared, shared_deref: ?usize = null };
 
+fn ends(c: anytype, raw: T) !bool {
+    if (comptime !@hasDecl(@TypeOf(c.q.*), "implsOf")) return false;
+    const v = c.ts.get(c.table.shallow(raw));
+    if (v != .adt) return false;
+    var impls = c.q.implsOf(c.q.lang(.drop) orelse return false, .{ .def = v.adt.def });
+    return impls.next() != null;
+}
+
 const Places = struct {
     index: IdMap(Prefix, usize) = .empty,
     nodes: std.ArrayList(Place) = .empty,
@@ -749,7 +840,7 @@ const Places = struct {
         return entry.value_ptr.*;
     }
 
-    fn record(p: *Places, id: usize, out: *t.Closure, access: Mode, by_move: bool) void {
+    fn record(p: *Places, c: anytype, id: usize, out: *t.Closure, access: Mode, by_move: bool) anyerror!void {
         if (access == .value) out.kind = .fn_once else if (access != .shared and out.kind == .fn_) out.kind = .fn_mut;
         const mode = if (by_move) Mode.value else access;
         var at = id;
@@ -757,6 +848,16 @@ const Places = struct {
         if (mode == .value) {
             var i = id;
             while (p.nodes.items[i].key.parent) |parent| : (i = parent) if (p.nodes.items[i].key.field == null) {
+                at = parent;
+            };
+            // Nor out of a value with a destructor: that moves in whole.
+            const taken = p.nodes.items[at].ty;
+            var whole: ?usize = null;
+            i = at;
+            while (p.nodes.items[i].key.parent) |parent| : (i = parent) if (try ends(c, p.nodes.items[parent].ty)) {
+                whole = parent;
+            };
+            if (whole) |parent| if (!try copied(c, taken)) {
                 at = parent;
             };
         }
@@ -787,7 +888,7 @@ const Places = struct {
             if (skip) continue;
             const value = c.table.shallow(try @import("mod.zig").fieldType(c, f, k.adt.args));
             const id = if (split) try p.intern(c.a, .{ .local = p.nodes.items[base].key.local, .parent = base, .field = @intCast(i) }, value) else base;
-            p.record(id, out, if (try copied(c, value)) .shared else .value, by_move);
+            try p.record(c, id, out, if (try copied(c, value)) .shared else .value, by_move);
         }
     }
 
@@ -803,7 +904,7 @@ const Places = struct {
         for (c.pat_derefs[i]) |ref| {
             if (c.ts.tag(ref) == .adt) {
                 // Which member the union holds is read from the whole value.
-                p.record(id, out, .shared, by_move);
+                try p.record(c, id, out, .shared, by_move);
                 precise = false;
             } else if (precise and !by_move) {
                 id = try p.intern(c.a, .{ .local = local, .parent = id, .field = null }, c.ts.get(ref).ref.ty);
@@ -820,7 +921,7 @@ const Places = struct {
                     .move => if (try copied(c, value)) .shared else .value,
                     .ref => |m| if (m == .not) .shared else if (indirect) .unique else .mutable,
                 };
-                p.record(id, out, mode, by_move);
+                try p.record(c, id, out, mode, by_move);
                 if (b.sub.unwrap()) |child| try p.destructure(c, id, child, precise, indirect, by_move, out);
             },
             .ref => |r| {
@@ -836,7 +937,7 @@ const Places = struct {
                 } else {
                     const adt = try c.q.adt(c.ts.get(value).adt.def);
                     precise = precise and adt.kind == .struct_ and adt.repr.pack == null;
-                    if (adt.kind == .enum_) p.record(id, out, .shared, by_move);
+                    if (adt.kind == .enum_) try p.record(c, id, out, .shared, by_move);
                     const variant = adt.variants[c.pat_resolution[i].variant];
                     count = variant.fields.len;
                     if (node == .struct_) {
@@ -860,10 +961,10 @@ const Places = struct {
             },
             .or_ => |children| for (c.b.list(children)) |child| try p.destructure(c, id, child, precise, indirect, by_move, out),
             .slice => |children| {
-                p.record(id, out, .shared, by_move);
+                try p.record(c, id, out, .shared, by_move);
                 for (c.b.list(children)) |child| try p.destructure(c, id, child, false, indirect, by_move, out);
             },
-            .value, .path, .range, .never => p.record(id, out, .shared, by_move),
+            .value, .path, .range, .never => try p.record(c, id, out, .shared, by_move),
             .guard => |g| try p.destructure(c, id, g.pat, precise, indirect, by_move, out),
             .box, .deref, .err => return error.CapturePattern,
         }

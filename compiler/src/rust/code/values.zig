@@ -1,6 +1,7 @@
 //! How a value of a type travels: in no register, one, two, or behind an address.
 //! Locals, stores, arguments and results all ask `classify`, so they cannot disagree.
 const std = @import("std");
+const interchangeable = @import("../types/relate.zig").interchangeable;
 const ty = @import("../types/ty.zig");
 const g = @import("../flow/graph.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
@@ -39,7 +40,7 @@ pub fn classify(ts: ty.Types, table: ?*const records.Table, t: ty.Ty) !Class {
         .tuple => {
             return if (registerTuple(ts, table, t)) .pair else .memory;
         },
-        .adt, .closure, .coroutine => {
+        .adt, .closure, .coroutine, .coroutine_closure => {
             const rec = try records.lookup(table, t);
             if (rec.emptyRecord()) return .none;
             if (rec.enumeration) |e| return if (e.memory) .memory else if (e.words() == 2) .pair else .word;
@@ -55,7 +56,7 @@ pub fn classify(ts: ty.Types, table: ?*const records.Table, t: ty.Ty) !Class {
 
 pub fn inMemory(ts: ty.Types, table: ?*const records.Table, t: ty.Ty) !bool {
     return switch (ts.tag(t)) {
-        .array, .tuple, .adt, .closure, .coroutine => try classify(ts, table, t) == .memory,
+        .array, .tuple, .adt, .closure, .coroutine, .coroutine_closure => try classify(ts, table, t) == .memory,
         else => false,
     };
 }
@@ -104,7 +105,7 @@ pub fn read(c: *C, op: g.Operand) !Value {
 
 fn composite(ts: ty.Types, t: ty.Ty) bool {
     return switch (ts.tag(t)) {
-        .adt, .closure, .coroutine, .tuple, .array => true,
+        .adt, .closure, .coroutine, .coroutine_closure, .tuple, .array => true,
         else => false,
     };
 }
@@ -163,7 +164,7 @@ pub fn store(c: *C, t: ty.Ty, at: V, offset: u64, value: Value) !void {
         },
         .pair => |p| {
             const rec = switch (tag) {
-                .adt, .closure, .coroutine, .tuple => try records.lookup(c.records, t),
+                .adt, .closure, .coroutine, .coroutine_closure, .tuple => try records.lookup(c.records, t),
                 else => {
                     try c.b.store64(base, p.lo, 0);
                     return c.b.store64(base, p.hi, 8);
@@ -185,7 +186,7 @@ pub fn aggregate(c: *C, dest: places.Slot, ops: []const g.Operand, fields: []con
     const held = try c.b.allocator.alloc(Value, ops.len);
     defer c.b.allocator.free(held);
     for (ops, fields, held) |op, t, *v| {
-        if (try c.operandType(op) != t) return error.InvalidField;
+        if (!try interchangeable(c.ts, try c.operandType(op), t)) return error.InvalidField;
         v.* = try read(c, op);
         if (v.* != .memory) continue;
         const src = switch (op) {
@@ -208,7 +209,7 @@ pub fn layoutOf(ts: ty.Types, table: ?*const records.Table, t: ty.Ty) !layout.La
         .prim, .arbitrary_int => layout.widths.scalar(ts, t),
         .fn_def => .{},
         .array => arrays.shape(ts, table, t),
-        .adt, .closure, .coroutine => (try records.lookup(table, t)).info,
+        .adt, .closure, .coroutine, .coroutine_closure => (try records.lookup(table, t)).info,
         .tuple => (try records.lookup(table, t)).info,
         else => if (slices.fat(ts, table, t)) .{ .size = 16, .alignment = 8 } else blk: {
             const n = try places.width(ts, t, table);

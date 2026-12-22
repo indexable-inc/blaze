@@ -153,7 +153,7 @@ const Attribute = struct {
         if (path.segments.len != 1 or path.global != .no) return null;
         const token = t.token(t.list(path.segments)[0]);
         return .{
-            .name = src.tokens.text[@backingInt(token)],
+            .name = src.tokens.text.at(@backingInt(token)),
             .tokens = &src.tokens,
             .at = @backingInt(a.args.start),
             .end = @backingInt(a.args.end),
@@ -184,12 +184,12 @@ const Attribute = struct {
         if (self.at == self.end) return null;
         const token = self.at;
         self.at += 1;
-        return q.text(self.tokens.text[token]);
+        return q.text(self.tokens.text.at(token));
     }
 
     fn alignment(self: *Attribute, q: anytype, d: Def) Error!u32 {
         if (!self.eat(.int_lit)) return q.fail(d, "E0589");
-        const bytes = q.text(self.tokens.text[self.at - 1]);
+        const bytes = q.text(self.tokens.text.at(self.at - 1));
         const value = std.fmt.parseUnsigned(u32, bytes, 0) catch return q.fail(d, "E0589");
         if (value == 0 or value > 1 << 29 or value & (value - 1) != 0) return q.fail(d, "E0589");
         if (!self.eat(.r_paren)) return q.fail(d, "E0589");
@@ -313,6 +313,17 @@ pub fn hasAttribute(q: anytype, d: Def, comptime name: []const u8) bool {
     for (q.attrs(d)) |p| {
         const attr = Attribute.get(q, d, p) orelse continue;
         if (attr.is(name)) return true;
+    }
+    return false;
+}
+
+/// Whether only a crate that calls `d` holds its code: `#[inline]`, but not `#[inline(never)]`.
+pub fn inlined(q: anytype, d: Def) bool {
+    for (q.attrs(d)) |p| {
+        var attr = Attribute.get(q, d, p) orelse continue;
+        if (!attr.is("inline")) continue;
+        if (!attr.eat(.l_paren)) return true;
+        return !std.mem.eql(u8, attr.word(q) orelse return true, "never");
     }
     return false;
 }

@@ -69,7 +69,9 @@ each answer is stored alone in `HOME/records`. Its key holds the macro crate, th
 environment, Cargo.toml, and what the crate's build script gave. Positions and the other files of the
 package join the key only for a call that asks for the first or fails without the second. A batch
 that crashes or hits a limit is halved, so only the guilty call is a gap. `--scripts` compiles the
-programs; a crate whose macros have none says `MacroProgramNotCompiled`. An
+programs; a crate whose macros have none says `MacroProgramNotCompiled`. A macro that remembers calls, as
+`#[enum_dispatch]` does, sees all earlier ones that changed its statics (`statics.zig`); state in a thread-local is
+not seen, and calls that a macro wrote come a round later than with rustc. An
 attribute takes its item once every `cfg` on it holds, and its answer replaces the item. An item whose
 attribute nothing defines waits until no import or call can bring one. Derives in front of an attribute macro
 run on the item as it stood there (`names/replaced.zig`). `Span::def_site()` is still refused by name.
@@ -122,6 +124,11 @@ Host units see `panic="unwind"` whatever the target has, so a target's cfg rerun
 compiling them.
 The compiler never loads a macro crate. Each becomes a program (`macros.zig`, `macro_program.rs`) that
 runs confined and opens one library, our bridge server (`src/macro_host_main.zig`, step `host-macros`).
+A macro reads the manifest first and, if that fails, the package that calls it and its build output, nothing else.
+`macro_parents.c` then answers `realpath` as `parents.c` does for scripts, and a panic names the path that was refused.
+The program only opens the library, so a change of how macros run compiles none of them again.
+A script's key has the digest of what its macros gave (`Cache.asks`, `Cache.with`), not of the library that ran them:
+a new library asks again, and the same answers start no script. `HOST/<asks>/answers` holds that digest.
 `--macros-native` compares its answers with those of the programs that the older compiler left. Those
 are used only where ours does not compile.
 

@@ -14,7 +14,16 @@ pub const Behavior = enum { copy, move, drop };
 pub const Variant = struct { def: ids.Def, tag: ?ty.Ty, elems: ty.List };
 /// `bare`: every field of the type is a parameter itself or mentions none, so
 /// the type is covariant.
-const Constructor = struct { index: u32, count: usize, owner: ids.Def, overlay: bool, bare: bool };
+pub const Constructor = struct {
+    index: u32,
+    count: usize,
+    owner: ids.Def,
+    overlay: bool,
+    bare: bool,
+    /// A variant's declared value: `after` more than the constant `value`, or than nothing.
+    value: ?ids.Def,
+    after: u32,
+};
 pub const Destructors = IdMap(ty.Ty, void);
 /// An instance has no lifetimes left to check, so its loans are proved in the generic body.
 pub const Part = enum {
@@ -103,10 +112,9 @@ pub const Facts = struct {
                 .free => error.GapAliasOwnership,
             },
             .slice, .dynamic, .foreign => error.GapUnsizedOwnership,
-            .coroutine_closure => error.GapCoroutineOwnership,
             .pattern => error.GapPatternOwnership,
             .param => error.GapParameterOwnership,
-            .closure => error.GapCaptureOwnership,
+            .closure, .coroutine_closure => error.GapCaptureOwnership,
             else => error.GapCopyAndDropQuery,
         };
     }
@@ -290,7 +298,7 @@ pub const Facts = struct {
                 break :blk result;
             },
             // Captures by reference are references, so the types say all there is to know.
-            .closure => |closure| blk: {
+            inline .closure, .coroutine_closure => |closure| blk: {
                 const captures = try types.fold.erase(ts, try types.fold.subst(ts, (try solver.closure(closure.def)).captures, closure.args));
                 var result: Behavior = .copy;
                 for (ts.items(captures)) |capture| {
@@ -410,7 +418,7 @@ pub fn copyBounds(facts: *Facts, a: std.mem.Allocator, ts: ty.Types, q: anytype,
         switch (q.kind(d)) {
             // The bound on Self in a default body is implicit.
             .trait => try preds.append(a, .of(.ty, try ts.make(.{ .is_trait = .{ .regions = 0, .trait = d, .args = try types.fold.erase(ts, try q.identity(d)), .polarity = .positive, .constness = .not } }))),
-            .impl, .assoc_fn, .fn_ => {},
+            .impl, .assoc_fn, .fn_, .assoc_const => {},
             else => break,
         }
     } else return error.GapCopyPredicateDepth;
@@ -435,9 +443,13 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
     for (columns) |col| for (col) |v| {
         _ = try facts.classify(&solver, v, 0);
     };
-    for (t.closures) |closure| {
+    for (t.closures) |*closure| {
         for (closure.captures) |capture| _ = try facts.classify(&solver, capture.ty, 0);
         if (closure.coroutine != null) _ = try facts.classify(&solver, try @import("future.zig").state(a, ts, closure.captures), 0);
+        for (closure.task) |task| {
+            for (task.captures) |capture| _ = try facts.classify(&solver, capture.ty, 0);
+            _ = try facts.classify(&solver, try @import("future.zig").state(a, ts, task.captures), 0);
+        }
     }
     facts.annotations = .{};
     try facts.annotations.?.collect(a, h, t);
@@ -519,8 +531,15 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
             } else true;
             if (!plain) break false;
         } else true;
+        var start: ?ids.Def = null;
+        var after: u32 = 0;
         for (info.variants, 0..) |v, n| {
-            const entry: Constructor = .{ .index = @intCast(n), .count = v.fields.len, .owner = owner, .overlay = info.kind == .union_, .bare = bare };
+            if (v.discriminant == .explicit) {
+                start = v.discriminant.explicit;
+                after = 0;
+            }
+            const entry: Constructor = .{ .index = @intCast(n), .count = v.fields.len, .owner = owner, .overlay = info.kind == .union_, .bare = bare, .value = start, .after = after };
+            after += 1;
             try facts.constructors.put(a, v.def, entry);
             if (v.constructor) |ctor| try facts.constructors.put(a, ctor, entry);
             if (v.shape == .record) for (v.fields, 0..) |field, j| {
@@ -652,8 +671,10 @@ pub fn indirect(s: anytype, callee: hir.Expr, args: hir.Range(hir.Expr), res: ty
     // The callee's type cannot tell: an instance knows which closure a parameter stands for.
     const receiver = s.ts.get(s.result(callee));
     const value = if (receiver == .ref) s.ts.get(receiver.ref.ty) else receiver;
-    if (value == .closure and value.closure.def == item.def)
-        return .{ method, try operands(s, args, callee) };
+    switch (value) {
+        inline .closure, .coroutine_closure => |v| if (v.def == item.def) return .{ method, try operands(s, args, callee) },
+        else => {},
+    }
     const at = std.math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
     _ = try s.operands.addManyAsSlice(s.a, 2);
     const self = try s.queued(callee);

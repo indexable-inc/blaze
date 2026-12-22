@@ -4,6 +4,8 @@
 const std = @import("std");
 const session = @import("../rust/session.zig");
 const check = @import("../rust/check.zig");
+const reuse = @import("../rust/reuse.zig");
+const publication = @import("../store/publication.zig");
 const sources = @import("sources");
 const Crate = @import("../rust/names/crate.zig").Crate;
 const Team = @import("../fast/team.zig").Team;
@@ -60,15 +62,16 @@ pub const Verdicts = struct {
 };
 
 /// Where the verdicts lie, and the key of the library that the crates were checked on.
-pub const At = struct { home: []const u8, base: Key };
+/// `contents` has, by unit, that of the crates which come from an image: hashing a crate costs as much as reading it.
+pub const At = struct { home: []const u8, base: Key, contents: []const ?Key = &.{} };
 
 /// Checks what no earlier run found right on the same library. `roots` are all built crates of `plan`, in its order.
 /// Without `at` nothing is stored.
 pub fn judge(a: A, backing: A, io: Io, db: *session.Database, roots: []const check.Root, plan: *const session.Plan, plan_keys: []const session.Key, at: ?At, team: Team) !check.Report {
-    const place = at orelse return check.program(a, backing, db, roots, team);
+    const place = at orelse return check.program(a, backing, db, roots, team, null);
     const stored = try Verdicts.open(io, place.home);
     defer stored.close();
-    const all = try keys(a, plan, plan_keys, place.base, team);
+    const all = try keys(a, plan, plan_keys, place, team);
     const asked = try a.dupe(check.Root, roots);
     const mine = try a.alloc(Key, roots.len);
     var n: usize = 0;
@@ -77,28 +80,76 @@ pub fn judge(a: A, backing: A, io: Io, db: *session.Database, roots: []const che
         asked[n].known = try stored.has(key);
         n += 1;
     };
-    const found = try check.program(a, backing, db, asked, team);
+    var bodies: Bodies = try .open(a, io, place, db, plan, plan_keys, all, for (asked) |root| {
+        if (!root.known) break true;
+    } else false);
+    const found = try check.program(a, backing, db, asked, team, if (bodies.past) |*past| past else null);
     for (mine, asked, found.clean) |key, root, clean| if (clean and !root.known) try stored.put(key);
+    try bodies.keep(io);
     return found;
 }
 
-/// By unit: everything that decides whether its crate is right. `plan_keys` are `plan.keys`, `base` names the
-/// library. The checker is named here: it is more than what the library is made with.
-pub fn keys(a: A, plan: *const session.Plan, plan_keys: []const session.Key, base: Key, team: Team) ![]const Key {
+/// What the last check of this program left about each body, in one file for each program. Programs share a fixed number
+/// of files, so they need no cleaning, and one that finds another's starts from nothing.
+const Bodies = struct {
+    path: []const u8 = "",
+    past: ?reuse.Past = null,
+
+    const slots = 1 << 10;
+
+    fn open(a: A, io: Io, at: At, db: *const session.Database, plan: *const session.Plan, plan_keys: []const session.Key, all: []const Key, asked: bool) !Bodies {
+        if (!asked) return .{};
+        var h = Blake3.init(.{});
+        h.update("checked bodies 1");
+        for (plan.units, plan.built) |unit, built| if (built != null) {
+            h.update(std.mem.asBytes(&@as(u64, unit.root.len)));
+            h.update(unit.root);
+        };
+        for (plan_keys) |*key| h.update(key);
+        var name: Key = undefined;
+        h.final(&name);
+        // What is below the program's own crates is one with this check, and those are told apart piece by piece.
+        h = .init(.{});
+        h.update(&name);
+        h.update(&sources.verdicts);
+        h.update(&at.base);
+        const below = if (db.base) |b| b.crates.len else 0;
+        h.update(std.mem.asBytes(&@as(u64, below)));
+        for (plan.built, all) |built, *key| if (built) |c| if (@backingInt(c.options.id) < below) h.update(key);
+        var key: Key = undefined;
+        h.final(&key);
+        const path = try std.fmt.allocPrint(a, "{s}/.blaze/store/checked-bodies-1/{x:0>3}", .{ at.home, std.mem.readInt(u16, name[0..2], .little) % slots });
+        const bytes: []align(16) const u8 = Io.Dir.cwd().readFileAllocOptions(io, path, a, .limited(1 << 30), .@"16", null) catch |err| switch (err) {
+            error.FileNotFound => &.{},
+            else => return err,
+        };
+        return .{ .path = path, .past = .{ .key = key, .bytes = bytes } };
+    }
+
+    fn keep(b: *const Bodies, io: Io) !void {
+        const past = b.past orelse return;
+        try publication.write(io, Io.Dir.cwd(), b.path, &.{past.left orelse return}, .{ .kind = .private, .make_path = true });
+    }
+};
+
+/// By unit: everything that decides whether its crate is right. `plan_keys` are `plan.keys`, `at.base` names
+/// the library. The checker is named here: it is more than what the library is made with.
+pub fn keys(a: A, plan: *const session.Plan, plan_keys: []const session.Key, at: At, team: Team) ![]const Key {
     const out = try a.alloc(Key, plan.units.len);
     const Hashing = struct {
         built: []const ?*const Crate,
+        contents: []const ?Key,
         out: []Key,
         fn one(s: @This(), _: usize, i: usize) void {
-            if (s.built[i]) |c| s.out[i] = content(c);
+            if (s.built[i]) |c| s.out[i] = (if (i < s.contents.len) s.contents[i] else null) orelse content(c);
         }
     };
-    team.each(out.len, Hashing{ .built = plan.built, .out = out }, Hashing.one);
+    team.each(out.len, Hashing{ .built = plan.built, .contents = at.contents, .out = out }, Hashing.one);
     for (plan.units, plan.built, out, 0..) |unit, built, *key, i| {
         var h = Blake3.init(.{});
         h.update("checked crate 2");
         h.update(&sources.verdicts);
-        h.update(&base);
+        h.update(&at.base);
         if (built != null) {
             h.update(&plan_keys[i]);
             h.update(key);
@@ -111,14 +162,15 @@ pub fn keys(a: A, plan: *const session.Plan, plan_keys: []const session.Key, bas
 }
 
 /// The crate after all macros, without its comments and spaces.
-fn content(c: *const Crate) Key {
+pub fn content(c: *const Crate) Key {
     var h = Blake3.init(.{});
     h.update(&c.included);
     for (c.sources()) |source| {
         const t = source.tokens;
         h.update(std.mem.asBytes(&@as(u64, t.tags.len)));
         h.update(std.mem.sliceAsBytes(t.tags));
-        for (t.text) |symbol| {
+        for (0..t.text.len()) |i| {
+            const symbol = t.text.at(i);
             if (symbol == .empty) continue;
             const text = c.symbols.get(symbol);
             h.update(std.mem.asBytes(&@as(u64, text.len)));

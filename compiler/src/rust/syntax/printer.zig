@@ -20,7 +20,7 @@ const Printer = struct {
 
     fn emit(self: Printer, i: usize) void {
         self.tags[i] = self.source.tags[i];
-        self.text[i] = self.source.text[i];
+        self.text[i] = self.source.text.at(i);
     }
 
     fn visit(self: *Printer, n: t.Index) !void {
@@ -36,7 +36,7 @@ const Printer = struct {
                 }
                 if (item.flags.is_safe or (kind == .item_fn and item.flags.is_final)) {
                     for (first..@backingInt(item.name)) |i| {
-                        if (self.source.text[i] == known("safe") or self.source.text[i] == known("final")) self.emit(i);
+                        if (self.source.text.at(i) == known("safe") or self.source.text.at(i) == known("final")) self.emit(i);
                     }
                 }
             },
@@ -114,7 +114,7 @@ pub fn print(a: A, tree: *const t.Tree, tokens: *const Tokens) !Tokens {
     const tags = try a.alloc(Tag, tokens.tags.len);
     errdefer a.free(tags);
     @memset(tags, .invalid);
-    const text = try a.alloc(Symbol, tokens.text.len);
+    const text = try a.alloc(Symbol, tokens.text.len());
     errdefer a.free(text);
     var printer: Printer = .{ .tree = tree, .source = tokens, .tags = tags, .text = text, .a = a };
     defer printer.pending.deinit(a);
@@ -123,7 +123,7 @@ pub fn print(a: A, tree: *const t.Tree, tokens: *const Tokens) !Tokens {
     try printer.complete();
     var result = tokens.*;
     result.tags = tags;
-    result.text = text;
+    result.text = .{ .all = text };
     return result;
 }
 
@@ -137,7 +137,7 @@ pub fn roundTrip(a: A, symbols: *Symbols, bytes: []const u8, edition: @import(".
     }
     const result = try print(a, &parsed.tree, &input);
     try std.testing.expectEqualSlices(Tag, input.tags, result.tags);
-    try std.testing.expectEqualSlices(Symbol, input.text, result.text);
+    try std.testing.expectEqualSlices(Symbol, input.text.all, result.text.all);
 }
 
 test "rust.syntax print includes opaque tokens and rejects a missing item" {

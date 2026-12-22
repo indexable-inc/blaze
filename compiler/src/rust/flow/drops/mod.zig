@@ -401,9 +401,11 @@ fn Pass(comptime Q: type) type {
                     },
                     .drop => |x| {
                         const found = try s.find(x.place, false);
+                        // `end` leaves nothing that could unwind of a value that is gone on every path.
+                        const runs = found.node == none or s.bitOf("live", s.nodes.items[found.node].bit);
                         if (found.node != none) try s.turn(found.node, false, undefined);
                         try queue.flow(s, x.target);
-                        try queue.unwind(s, x.unwind);
+                        if (runs) try queue.unwind(s, x.unwind);
                     },
                     .call => |x| {
                         try queue.unwind(s, x.unwind);
@@ -789,7 +791,7 @@ fn Pass(comptime Q: type) type {
                     }
                     break :blk row;
                 },
-                .closure => |c| blk: {
+                inline .closure, .coroutine_closure => |c| blk: {
                     if (comptime Q == @TypeOf(null)) return error.GapDropFields;
                     break :blk s.ts.items(try types.fold.erase(s.ts, try types.fold.subst(s.ts, (try (try s.solving()).closure(c.def)).captures, c.args)));
                 },

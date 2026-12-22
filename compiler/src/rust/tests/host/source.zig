@@ -65,11 +65,10 @@ test "rust.host supervised fixture" {
     const crate = (try plan.next(&session, Fixture.read)).?;
     try t.expectEqual(1, std.mem.countScalar(@import("../../names/defs.zig").Kind, crate.rows.items(.kind), .struct_));
     try t.expect(try plan.next(&session, Fixture.read) == null);
-    plan = try Plan.init(a, &plan_units, &.{3});
     try t.expectError(error.HostPlanAlreadyStarted, plan.prepareHost(a, &fresh, &plan_images));
     plan = try Plan.init(a, &plan_units, &.{3});
     const span: bridge.Span = @fromBackingInt(1);
-    const loc = server.Location{ .start = 0, .end = 1, .file = "caller.rs", .local = null, .parent = null, .source = span, .line = 1, .column = 1, .text = "!", .context = 0 };
+    const loc = server.Location{ .start = 0, .end = 1, .file = "caller.rs", .local = null, .parent = null, .source = span, .line = 1, .column = 1, .context = 0 };
     const item = try expansion.fixtureInput(a, "pub struct Owner;");
     const request = batch.Request{ .index = 0, .globals = @splat(span), .spans = &.{loc}, .input = item };
     var attr = request;

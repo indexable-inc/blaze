@@ -131,13 +131,7 @@ pub fn evaluate(s: anytype, goal: Term) anyerror!?Result {
                 },
                 else => unreachable,
             };
-            var output = try s.asCompared(try fold.subst(s.ts, value, c.args));
-            const answer = try s.normalize(&output);
-            if (answer.status != .yes) return answer;
-            var wanted = p.is_projection.term.term();
-            const rhs = try s.normalize(&wanted);
-            if (rhs.status != .yes) return rhs;
-            return check(try relate.eq(s.table, wanted, output), goal);
+            return try s.says(goal, try s.asCompared(try fold.subst(s.ts, value, c.args)), p.is_projection.term.term());
         },
         else => {},
     };
@@ -307,7 +301,7 @@ fn structural(s: anytype, req: Requirement, k: ty.Kind) anyerror!?Result {
         .coroutine => |c| {
             if (s.table.coroutines.contains(c.def)) {
                 // Its body is not checked to the end, so nobody knows yet what it holds. The proof comes with the graph.
-                s.closure_reads +%= 1;
+                s.askedAbout(@import("../infer.zig").unknown);
                 try s.table.owed.append(s.table.a, .{ .def = .none, .need = .{ .goal = try s.traitGoal(req.tr, try s.ts.list(&.{.of(.ty, try s.ts.make(k))})) }, .args = .no_args });
                 return yes;
             }
@@ -414,6 +408,9 @@ fn callable(s: anytype, item: query.LangItem, k: ty.Kind, goal: Term, args: []co
     };
     var params: Term = .no_args;
     var guess = false;
+    // The future of `call_once`, where it is not the one that every other call returns.
+    var moved: ?Def = null;
+    var unsure = false;
     const sig: query.Signature = switch (k) {
         .fn_ptr => |ptr| .{ .regions = ptr.regions, .sig = ptr.sig, .constness = .not, .has_self = false },
         .fn_def => |f| blk: {
@@ -425,6 +422,15 @@ fn callable(s: anytype, item: query.LangItem, k: ty.Kind, goal: Term, args: []co
             if (@backingInt(info.kind) > @backingInt(requested)) return check(false, goal);
             params = c.args;
             guess = info.known == .signature;
+            // Only an `AsyncFn*` lets what a call returns borrow from the closure.
+            if (k == .coroutine_closure and !async_call and requested != .fn_once) {
+                if (info.moved != null) return check(false, goal);
+                guess = info.known != .all;
+            }
+            if (k == .coroutine_closure and requested == .fn_once) {
+                moved = info.moved;
+                unsure = info.known != .all;
+            }
             break :blk info.signature;
         },
         else => return null,
@@ -456,8 +462,13 @@ fn callable(s: anytype, item: query.LangItem, k: ty.Kind, goal: Term, args: []co
     // An input still to be inferred can become a type without lifetimes only where the goal has none.
     if (closure and sig.regions == 0 and s.ts.flags(args[1].term()).has_placeholder) return check(false, goal);
     if (guess and requested != .fn_once) return @import("root.zig").ambiguous;
-    const out = values[values.len - 1].term();
+    const out = if (moved) |def| try s.ts.make(.{ .coroutine = .{ .def = def, .args = params } }) else values[values.len - 1].term();
     const p = s.ts.get(goal);
+    // The caller has to hold what it gets back. A closure's body has shown that already.
+    if (!closure and p == .is_trait) if (s.q.lang(.sized)) |sized| {
+        const held = try s.require(sized, out);
+        if (held.status == .no) return held;
+    };
     if (async_call) {
         const future = s.q.lang(.future_trait) orelse return error.MissingFutureTrait;
         const proof = try s.require(future, out);
@@ -474,15 +485,10 @@ fn callable(s: anytype, item: query.LangItem, k: ty.Kind, goal: Term, args: []co
         };
     }
     if (p == .is_projection) {
+        if (unsure) return @import("root.zig").ambiguous;
         // A function's written output can name an associated type.
-        var value = out;
-        const answer = try s.normalize(&value);
-        if (answer.status != .yes) return answer;
-        var target = p.is_projection.term.term();
-        if (erased) target = try fold.erase(s.ts, target);
-        const expected = try s.normalize(&target);
-        if (expected.status != .yes) return expected;
-        return check(try relate.eq(s.table, target, value), goal);
+        const target = p.is_projection.term.term();
+        return try s.says(goal, out, if (erased) try fold.erase(s.ts, target) else target);
     }
     return yes;
 }

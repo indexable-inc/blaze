@@ -54,6 +54,21 @@ pub fn expectProgramIn(edition: @import("../ids.zig").Edition, prefix: []const u
     try std.testing.expectEqual(expected, run());
 }
 
+/// `src` uses the crate `dep`.
+pub fn expectAcross(dep: []const u8, src: []const u8, editions: [2]@import("../ids.zig").Edition, expected: i32) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var s = try @import("../session.zig").Session.init(a, &.{});
+    var product: mono.Product = .{ .cfg = &.{.{ .key = "target_has_atomic", .value = "128" }} };
+    errdefer std.debug.print("{t} {t}: {s} fault {?s}\n", .{ editions[0], editions[1], src, product.fault });
+    const macros = try compile.add(&s, dep, &product, editions[0], &.{});
+    try compile.onTop(a, &s, src, null, &product, editions[1], &.{.{ .name = "dep", .crate = macros }});
+    var code = try @import("../code/native_test.zig").publish(a, &product.module);
+    defer code.deinit();
+    try std.testing.expectEqual(expected, (try code.getFn(*const fn () callconv(.c) i32, 0))());
+}
+
 test "rust.code reify a function item from a lowered source program" {
     try expectSource("fn leaf()->i32 {37} fn f()->i32{let p:fn()->i32=leaf; p()}", 37);
     try expectSource("#[lang=\"copy\"] trait Duplicable {} #[lang=\"drop\"] trait Dispose {} struct Table{call:unsafe fn()->i32,at:*const ()} fn leaf()->i32{37} const T:Table=Table{call:leaf,at:leaf as fn()->i32 as *const ()}; fn f()->i32{let t=&T; let p=leaf as fn()->i32 as *const (); if t.at==p {unsafe{(t.call)()}} else {0}}", 37);
@@ -87,6 +102,22 @@ test "rust.code an enum behind pointers and elements that no step names" {
         "fn see(x:&&&E)->i32{match x{E::A=>1,E::B=>37}} fn f()->i32{let n=6; let p=&n; let q=&p; see(unsafe{transmute(&q)})}",
         "fn see(x:&[&E;2])->i32{let [_,e]=x; match **e{E::A=>1,E::B=>37}} fn f()->i32{let n=6; let p=[&5,&n]; see(unsafe{transmute(&p)})}",
     }) |source| rows.check(expectSource(try std.mem.concat(arena.allocator(), u8, &.{ declared, source }), 37));
+    try rows.end();
+}
+
+// The lifetimes of the two binders differ in number: `T` holds one of them.
+test "rust.code a value that holds an fn pointer passes for one whose binder has fewer lifetimes" {
+    const more = "#[lang=\"copy\"] trait Duplicable {} #[lang=\"drop\"] trait Dispose {} #[lang=\"drop_glue\"] fn drop_glue<T>(_: &mut T) {} enum Op<T>{No,Yes(T)} struct Two<T>(T,i64,i64); struct M<T>{j:Op<fn(&T)->i32>,k:Two<fn(&T)->i32>} fn see(x:&&i32)->i32{**x} fn no(_:&&i32)->i32{0} " ++
+        "fn run<T>(j:Op<fn(&T)->i32>,x:&T)->i32{match j{Op::Yes(g)=>g(x),Op::No=>1}} ";
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var rows: Rows = .{};
+    for ([_][]const u8{
+        "fn on(j:Op<fn(&&i32)->i32>)->i32{let n=37; run::<&i32>(j,&&n)} fn f()->i32{on(Op::Yes(see))}",
+        "fn set(m:&mut M<&i32>,j:Op<fn(&&i32)->i32>,k:Two<fn(&&i32)->i32>){m.j=j; m.k=k;} fn f()->i32{let n=30; let q=&n; let mut m:M<&i32>=M{j:Op::No,k:Two(no,1,2)}; set(&mut m,Op::Yes(see),Two(see,3,4)); let g=m.k.0; g(&q)+(m.k.1+m.k.2) as i32}",
+        "fn arr<'a>(j:[fn(&&i32)->i32;3])->[fn(&&'a i32)->i32;3]{j} fn tup<'a>(j:(i64,fn(&&i32)->i32,i64))->(i64,fn(&&'a i32)->i32,i64){j} fn f()->i32{let n=18; let [_,g,_]=arr([no,see,no]); let h=tup((1,see,1)).1; g(&&n)+h(&&n)+1}",
+        "const fn keep<'a>(j:[fn(&&i32)->i32;3])->(i64,[fn(&&'a i32)->i32;3]){(1,j)} const K:(i64,[fn(&&'static i32)->i32;3]) =keep([no,see,no]); fn f()->i32{let [_,g,_]=K.1; g(&&37)}",
+    }) |source| rows.check(expectSource(try std.mem.concat(arena.allocator(), u8, &.{ more, source }), 37));
     try rows.end();
 }
 
@@ -253,6 +284,9 @@ test "rust.code a framework import reaches the library its block names" {
         .{ "#[link(wasm_import_module=\"env\")] #[link(name=\"CoreFoundation\", kind=\"framework\")]", null },
         .{ "#[link(name=\"z\")] #[link(name=\"objc\", kind=\"dylib\")]", "libz.1.dylib or libobjc.A.dylib" },
         .{ "#[link(name=\"CoreFoundation\", kind=\"static\")]", "CoreFoundation" },
+        .{ "#[cfg_attr(all(), link(name=\"nowhere\"))]", "nowhere" },
+        // As psm has it.
+        .{ "macro_rules! item { ($($t:tt)+) => { unsafe extern \"C\" $($t)+ } } item! { { #![cfg_attr(all(), link(name=\"nowhere\"))] #[link_name=\"CFStringConvertEncodingToWindowsCodepage\"] fn page(x:u32)->i32; } } #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32 { unsafe { page(134217984) } }", "nowhere" },
         .{ "#[link(name=\"z\", kind=\"own\")]", error.GapLinkedLibrary },
         .{ "#[link(kind=\"framework\")]", error.GapLinkedLibrary },
     }) |case| {
@@ -261,13 +295,14 @@ test "rust.code a framework import reaches the library its block names" {
         const a = arena.allocator();
         var out: mono.Product = .{};
         errdefer std.debug.print("{s}: {?s}\n", .{ case[0], out.fault });
-        const answer = compile.single(a, head ++ case[0] ++ tail, null, &out);
+        const written = comptime std.mem.startsWith(u8, case[0], "macro_rules!");
+        const answer = compile.single(a, head ++ case[0] ++ if (written) "" else tail, null, &out);
         if (@TypeOf(case[1]) == @TypeOf(error.GapLinkedLibrary)) {
             try t.expectError(case[1], answer);
             continue;
         }
         try answer;
-        const missing = try @import("../mono/linked.zig").unlinked(out.module.extern_syms.items);
+        const missing = try @import("../mono/linked.zig").unlinked(&out.module);
         if (@as(?[]const u8, case[1])) |library| {
             // It has code, and no image.
             try t.expectEqualStrings(library, missing.?.library.?);
@@ -312,21 +347,76 @@ test "rust.code a library that a block names is loaded by its own path" {
     }
 }
 
+test "rust.code a program links what it needs of an archive" {
+    if (@import("builtin").os.tag != .macos or @import("builtin").cpu.arch != .aarch64) return error.SkipZigTest;
+    const t = std.testing;
+    const start = mono.fixture[0..comptime std.mem.indexOf(u8, mono.fixture, "fn leaf").?];
+    const given: mono.Archive = .{ .name = "given", .bytes = @embedFile("archive.a") };
+    const source = start ++
+        \\#[link(name="given", kind="static")] unsafe extern "C" { fn first(x: i32) -> i32; }
+        \\#[unsafe(no_mangle)] pub extern "C" fn from_rust(x: i32) -> i32 { x + 6 }
+        \\#[unsafe(no_mangle)] pub extern "C" fn main() -> i32 {
+        \\    // -2350 each time, and then what each case adds.
+        \\    let sum = unsafe { first(0) + first(1) + first(2) + first(3) + first(4) + first(5) };
+        \\    if sum == 6 * -2350 + 21 + 119 + 2000 + 5 + 45 + 1 { 37 } else { 1 }
+        \\}
+    ;
+    for ([_]struct { []const mono.Archive, ?anyerror }{
+        .{ &.{given}, null },
+        // All of it needs a function that nothing has. The system could have it, so only the loader can say so.
+        .{ &.{.{ .name = "given", .bytes = given.bytes, .whole = true }}, error.NotLoaded },
+        .{ &.{.{ .name = "given", .bytes = given.bytes[0 .. given.bytes.len - 900] }}, error.InvalidObject },
+        .{ &.{.{ .name = "given", .bytes = "nothing" }}, error.GapObjectFormat },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var out: mono.Product = .{ .archives = case[0] };
+        errdefer std.debug.print("{?s}\n", .{out.fault});
+        compile.single(a, source, null, &out) catch |err| {
+            try t.expectEqual(case[1] orelse error.Compiles, @as(anyerror, err));
+            continue;
+        };
+        try t.expectEqual(null, try @import("../mono/linked.zig").unlinked(&out.module));
+        // The way that `blaze build` goes, since only a whole image has room for every kind of reference.
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+        const file = try std.fs.path.join(a, &.{ home, "program" });
+        var hits: usize = 0;
+        const image = try @import("../mono/native.zig").compile(a, t.io, home, .aarch64_macos, &out.module, &hits);
+        try image.write(a, t.io, file, out.entry, "program");
+        const got = try std.process.run(a, t.io, .{ .argv = &.{file} });
+        const died = got.term == .signal;
+        try t.expectEqual(case[1] != null, died);
+        if (!died) try t.expectEqual(37, got.term.exited);
+    }
+}
+
 test "rust.code statics lie in the sections they name, and start functions run before main" {
     if (@import("builtin").os.tag != .macos or @import("builtin").cpu.arch != .aarch64) return error.SkipZigTest;
     const t = std.testing;
     const start = mono.fixture[0..comptime std.mem.indexOf(u8, mono.fixture, "fn leaf").?];
     const main = " #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32 { unsafe { run() } }";
     const list = "#[used] #[unsafe(link_section=\"__DATA,__list\")] static ";
+    const asm_ = "#[rustc_builtin_macro] macro_rules! global_asm{()=>{}} ";
     const bounds = " unsafe extern \"C\" { #[link_name=\"\\x01section$start$__DATA$__list\"] static FIRST: i32; #[link_name=\"\\x01section$end$__DATA$__list\"] static LAST: i32; } ";
     inline for (.{
         // Nothing names either static or the functions.
         .{ "static mut N: i32 = 1; const _: () = { #[used] #[unsafe(link_section=\"__DATA,__mod_init_func,mod_init_funcs\")] static A: extern \"C\" fn() = { extern \"C\" fn a() { unsafe { N = N * 10; } } a }; }; #[used] #[link_section=\"__DATA,__mod_init_func\"] static B: fn() = b; fn b() { unsafe { N = N + 5; } } unsafe fn run()->i32{N}", 15, null },
         .{ list ++ "A: i32 = 5; static OTHER: i32 = 100; const _: () = { " ++ list ++ "B: i32 = 32; };" ++ bounds ++ "unsafe fn run()->i32{ let p = &raw const FIRST; let q = &raw const LAST; if q as usize - p as usize == 8 { *p + *((p as usize + 4) as *const i32) } else { OTHER } }", 37, null },
         .{ bounds ++ "unsafe fn run()->i32{ (&raw const LAST as usize - &raw const FIRST as usize) as i32 }", 0, null },
+        // Text puts words beside the static, in front of it.
+        .{ asm_ ++ "static X: i32 = 30; fn two()->i32{2} global_asm!(\".pushsection __DATA,__list,regular,no_dead_strip\\n.p2align 3\\n.quad {0}\\n.quad {1}\\n.long 5\\n.popsection\", sym X, sym two); " ++ list ++ "B: i32 = 0;" ++ bounds ++ "unsafe fn run()->i32{ let p = &raw const FIRST as usize; let q = &raw const LAST as usize; if q - p != 24 { return 1 } **(p as *const &i32) + (*((p + 8) as *const fn()->i32))() + *((p + 16) as *const i32) }", 37, null },
+        .{ asm_ ++ "global_asm!(\".pushsection __DATA,__mod_init_func\\n.quad 0\\n.popsection\"); unsafe fn run()->i32{ 0 }", 0, error.GapLinkSection },
+        .{ asm_ ++ "global_asm!(\".pushsection __DATA,__list\\na: .quad 0\\n.popsection\"); unsafe fn run()->i32{ 0 }", 0, error.GapAssembly },
+        .{ asm_ ++ "global_asm!(\".pushsection __DATA,__list\\n.quad 0\"); unsafe fn run()->i32{ 0 }", 0, error.GapAssembly },
+        .{ asm_ ++ "global_asm!(\".weak _other\"); unsafe fn run()->i32{ 0 }", 0, error.GapAssembly },
         .{ "#[used] #[unsafe(link_section=\"__TEXT,__words\")] static A: (i32, i32) = (30, 7); unsafe fn run()->i32{ A.0 + A.1 }", 37, null },
         .{ "#[used] #[unsafe(link_section=\"__TEXT,__words\")] static A: &i32 = &7; unsafe fn run()->i32{ 0 }", 0, error.GapLinkSection },
-        .{ "#[used] #[unsafe(link_section=\"__DATA,__mod_term_func\")] static A: fn() = a; fn a() {} unsafe fn run()->i32{ 0 }", 0, error.GapLinkSection },
+        // rustc's program does not call it either.
+        .{ "static mut N: i32 = 37; #[used] #[unsafe(link_section=\"__DATA,__mod_term_func\")] static A: fn() = a; fn a() { unsafe { N = 0; } } unsafe fn run()->i32{ N }", 37, null },
+        .{ "#[unsafe(link_section=\".own,end.X\")] static mut A: i32 = 30; #[unsafe(link_section=\".own,end.X\")] static B: i32 = 7; unsafe extern \"C\" { #[link_name=\"\\x01section$start$.own$end.X\"] static FIRST: i32; } unsafe fn run()->i32{ A = A + 0; if &raw const FIRST as usize == &raw const A as usize { A + B } else { 0 } }", 37, null },
         .{ "#[unsafe(link_section=\"__DATA,__code\")] fn a() {} unsafe fn run()->i32{ a(); 0 }", 0, error.GapLinkSection },
     }) |case| {
         var arena = std.heap.ArenaAllocator.init(t.allocator);

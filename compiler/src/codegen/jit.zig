@@ -269,12 +269,11 @@ pub const JitArena = struct {
     }
 
     // Split names as the PE linker does, so a run and a build bind the same export.
-    fn importSymbol(name: [:0]const u8) ?*anyopaque {
+    fn importSymbol(import: ssa.Import, export_name: [*:0]const u8) ?*anyopaque {
         const pe = @import("pe_coff.zig");
-        const import = pe.Import.parse(name) catch return null;
-        const export_name = name[name.len - import.name.len ..].ptr;
+        const place = pe.Import.of(import) catch return null;
         inline for (pe.libraries, 0..) |library, group| {
-            if (import.group == group) return os_fast.moduleSymbol(library, export_name);
+            if (place.group == group) return os_fast.moduleSymbol(library, export_name);
         }
         return null;
     }
@@ -289,7 +288,7 @@ pub const JitArena = struct {
     fn lookup(allocator: Allocator, sym: []const u8) JitError!usize {
         const is_darwin = comptime builtin.os.tag.isDarwin();
         const rtld_default: ?*anyopaque = if (is_darwin) @ptrFromInt(@as(usize, @bitCast(@as(isize, -2)))) else null;
-        const import = if (comptime builtin.os.tag == .windows) ssa.Import{ .name = sym } else ssa.Import.parse(sym) catch return error.UnresolvedExternSymbol;
+        const import = ssa.Import.parse(sym) catch return error.UnresolvedExternSymbol;
         var name = import.name;
         if (name.len != 0 and name[0] == 1) {
             name = name[1..];
@@ -304,7 +303,7 @@ pub const JitArena = struct {
         }
         const c_name = try allocator.dupeSentinel(u8, name, 0);
         defer allocator.free(c_name);
-        const found = if (comptime builtin.os.tag == .windows) importSymbol(c_name) else os_fast.dlsym(if (import.library) |path| try openLibrary(allocator, path) else rtld_default, c_name.ptr);
+        const found = if (comptime builtin.os.tag == .windows) importSymbol(import, c_name.ptr) else os_fast.dlsym(if (import.library) |path| try openLibrary(allocator, path) else rtld_default, c_name.ptr);
         const address = found orelse {
             if (import.weak) return 0;
             if (builtin.is_test) std.debug.print("unresolved JIT symbol {s}\n", .{name});
@@ -319,7 +318,7 @@ pub const JitArena = struct {
         const raw_bytes = compiled.asBytes();
         if (raw_bytes.len == 0) return error.EmptyImage;
         // No unwinder knows of the mapping.
-        if (!x86 and compiled.unwind.pads) return error.NoUnwindTables;
+        if (compiled.unwind.pads) return error.NoUnwindTables;
         if (code_len > raw_bytes.len) return error.FnOutOfBounds;
 
         const slots = if (x86) std.math.add(usize, compiled.global_patches.items.len, compiled.extern_patches.items.len) catch return error.OutOfMemory else 0;
@@ -342,6 +341,7 @@ pub const JitArena = struct {
         const ep_list: []const @import("common.zig").ExternPatch = compiled.extern_patches.items;
         const names: []const []u8 = compiled.extern_syms.items;
         for (ep_list) |ep| {
+            if (ep.part != .site) return error.UnresolvedExternSymbol;
             if ((!x86 and (@as(usize, ep.word_idx) + 4) * 4 > raw_bytes.len) or ep.sym_id >= names.len) return error.FnOutOfBounds;
         }
         for (patches) |p| switch (p.target) {
@@ -349,6 +349,7 @@ pub const JitArena = struct {
             .image, .external => {},
         };
         for (gp_list) |gp| {
+            if (gp.part != .site) return error.UnresolvedExternSymbol;
             if (!x86 and (@as(usize, gp.word_idx) + 4) * 4 > raw_bytes.len) return error.FnOutOfBounds;
             switch (gp.target) {
                 .global => |offset| size = @max(size, std.math.add(usize, offset, 64) catch return error.OutOfMemory),
@@ -369,7 +370,7 @@ pub const JitArena = struct {
         for (names, addresses) |sym, *address| address.* = try lookup(allocator, sym);
         for (compiled.data_pointers) |p| {
             const address = switch (p.target) {
-                .external => |sym| if (sym < names.len) addresses[sym] else return error.FnOutOfBounds,
+                .external => |to| if (to.sym < names.len) addresses[to.sym] +% @as(usize, @bitCast(@as(isize, to.distance))) else return error.FnOutOfBounds,
                 .image => |offset| @intFromPtr(mem.ptr) + offset,
                 .global => |offset| @intFromPtr(globals.ptr) + offset,
             };

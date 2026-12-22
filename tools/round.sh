@@ -34,7 +34,10 @@ ZIG_SLOT=1 zig build ladder-score
 if [ "${SCRIPTS:-1}" != 0 ] && ! "$ladder" --ready "$corpus" ${ALL:+--all}; then
     ZIG_SLOT=1 zig build host-scripts
     # Exit 1 is a script that was refused: its crates say so.
-    "$ladder" --scripts "$corpus" ${ALL:+--all} "$jobs" > "$out/scripts" 2>&1 || [ $? -eq 1 ] || { tail -5 "$out/scripts"; exit 1; }
+    # A crate that is for another system needs what its scripts say there. The last score knows which.
+    systems=
+    if [ -f "$out/before/ledger" ]; then systems=--systems=$out/before/ledger; fi
+    "$ladder" --scripts "$corpus" ${ALL:+--all} ${systems:+"$systems"} "$jobs" > "$out/scripts" 2>&1 || [ $? -eq 1 ] || { tail -5 "$out/scripts"; exit 1; }
     tail -1 "$out/scripts"
 fi
 since=
@@ -43,7 +46,7 @@ if [ -z "${FULL:-}" ] && [ -f "$out/before/ledger" ]; then since=--since=$out/be
 "$ladder" --slow "$out/ledger" > "$out/slow"
 # A cause in the plan may be fixed since: the plan names the commit that was scored.
 { git log -1 --date=iso --format='Scored at %h, %cd. What landed since may have fixed a cause: git log --oneline --no-merges %h.. -- compiler/src/rust'; "$ladder" --plan "$out/ledger"; } > "$out/plan"
-rg '^[0-9]+\. ' "$out/plan" | head -3 | cut -c1-200
+sed -nE '/^[0-9]+\. /p' "$out/plan" | head -3 | cut -c1-200
 worse=0
 if [ -f "$out/before/ledger" ]; then
     "$ladder" --compare "$out/before/ledger" "$out/ledger" > "$out/worse" 2>&1 || worse=$?

@@ -20,6 +20,11 @@ fn table(cases: []const struct { []const u8, ?[]const u8 }) !void {
     }
 }
 
+test "rust.items a trait whose bound on an associated type needs the trait itself has no end" {
+    // The query of the trait itself says E0391 for it, as rustc does.
+    try table(&.{.{ "trait Up{type T;} trait Down:Up<T:Down>{}", "E0275" }});
+}
+
 // Every row was run through rustc.
 test "rust.items a lifetime of a binder that its result names is one that its inputs decide" {
     const more = " #[lang=\"future_trait\"] trait Fut{#[lang=\"future_output\"] type Output;} #[rustc_builtin_macro(define_opaque)] macro define_opaque($t:tt){} trait N<Y>{type O;} struct V<T>(T); impl<T,Y> N<Y> for V<T>{type O=u8;}" ++
@@ -50,6 +55,11 @@ test "rust.items a lifetime of a binder that its result names is one that its in
         .{ "type C=for<'a> fn(Ty<'a>)->&'a u8;", "E0581" },
         .{ "fn f(x:&dyn for<'a> N<u8,O=&'a u8>){}", "E0582" },
         .{ "fn f(x:&dyn for<'a> N<&'a u8,O=&'a u8>){}", null },
+        .{ "fn f(x:&dyn for<'a> Up<&'a u8>){} trait Up<Y>:N<u8,O=Y>{}", "E0582" },
+        .{ "fn f(x:&dyn for<'a> Up<&'a u8>){} trait Mid<Y>:N<u8,O=Y>{} trait Up<Y>:Mid<Y>{}", "E0582" },
+        .{ "fn f(x:&dyn for<'a> Up<&'a u8>){} trait Up<Y>:N<Y,O=Y>{}", null },
+        .{ "fn f<'a>(x:&dyn Up<&'a u8>){} trait Up<Y>:N<u8,O=Y>{}", null },
+        .{ "fn f(x:&dyn for<'a> Up<&'a u8>){} trait Up<Y>:for<'b> N<&'b Y,O=&'b u8>{}", null },
         .{ "fn f<T:for<'a> N<u8,O=&'a u8>>(){}", "E0582" },
         .{ "fn f<T>() where for<'a> &'a T:N<u8,O=&'a u8>{}", null },
         .{ "fn f<T>() where for<'a> T:N<u8,O=&'a u8>{}", "E0582" },
@@ -95,6 +105,18 @@ test "rust.items a type names each lifetime of an associated type" {
         .{ "trait K:G{fn k(&self)->Self::A;}", "E0107" },
     };
     for (cases) |case| try table(&.{.{ try std.mem.concat(std.heap.page_allocator, u8, &.{ more, case[0] }), case[1] }});
+}
+
+// Every row was run through rustc. windows-implement writes `T<>`.
+test "rust.items an empty argument list is none" {
+    try table(&.{
+        .{ "trait Has{type O;} fn f<T:Has<>>(x:T<>,y:u8<>,z:T<>::O<>,w:<T<> as Has<>>::O<>)->u8<>{loop{}}", null },
+        .{ "struct Uu;impl Uu<>{fn f(x:Self<>)->Self<>{x}}", null },
+        .{ "struct Vv<T>(T);fn f(x:Vv<>){}", "E0107" },
+        .{ "fn f<T>(x:T<u8>){}", "E0109" },
+        .{ "fn f(x:u8<'static>){}", "E0109" },
+        .{ "struct Uu;impl Uu{fn f(x:Self<u8>){}}", "E0109" },
+    });
 }
 
 test "rust.items a method of an impl serves wherever the trait's is called" {
@@ -153,6 +175,11 @@ test "rust.items a method of an impl serves wherever the trait's is called" {
         .{ "trait D{type O;fn m(self)->Self::O;} struct S<X>(X); struct M<'o,X>(&'o mut S<X>); impl<'o,X:'o> D for M<'o,X>{type O=&'o mut S<X>;fn m(self)->&'o mut S<X>{loop{}}}", null },
         .{ "struct C; impl C{const M:usize=1;} struct S<X>{a:&'static [u8;C::M],p:X}", null },
         .{ "struct S<X>{a:&'static [X;1]}", "E0310" },
+        // What the fields of a type need counts for whoever names it, also through types that hold each other.
+        .{ "struct S<X>{a:C<'static,X>} struct C<'a,X>{a:E<'a,X>} struct E<'a,X>{a:&'a X}", "E0310" },
+        .{ "struct S<X>{a:C<'static,X>} struct C<'a,X>{a:&'a E<'a,X>} struct E<'a,X>{a:&'a C<'a,X>,b:&'a X}", "E0310" },
+        .{ "struct S<'b,X>{a:C<'b,X>} struct C<'a,X>{a:&'a E<'a,X>} struct E<'a,X>{a:&'a C<'a,X>,b:&'a X}", null },
+        .{ "struct S<X>{a:C<'static,X>} struct C<'a,X>{a:&'a u8,b:X}", null },
         .{ "trait Y<'a>:'static{} trait N<X:'static>{} impl<X:for<'a> Y<'a>> N<X> for u8{}", null },
         .{ "trait Y<'a>{} trait N<X:'static>{} impl<X:for<'a> Y<'a>> N<X> for u8{}", "E0310" },
         .{ "trait Y<'a>:'a{} trait N<X:'static>{} impl<X:for<'a> Y<'a>> N<X> for u8{}", null },
@@ -164,6 +191,27 @@ test "rust.items a method of an impl serves wherever the trait's is called" {
         .{ "type Byte=u8; trait T{fn m<const I:u8>();} impl T for u8{fn m<const J:Byte>(){}}", null },
     };
     inline for (cases) |case| try table(&.{.{ more ++ case[0], case[1] }});
+}
+
+test "rust.items a method of an impl has the lifetime parameters of the trait's" {
+    // Every verdict is rustc's, in both editions.
+    const cases = [_]struct { []const u8, ?[]const u8 }{
+        .{ "trait M{async fn f<'a>(&self);} impl M for u8{async fn f(&self){}}", "E0195" },
+        .{ "trait M{async fn f(&self);} impl M for u8{async fn f<'a>(&self){}}", "E0195" },
+        .{ "trait M{async fn f<'a>(&self);} impl M for u8{async fn f<'b>(&self){}}", null },
+        .{ "trait M{async fn f<'a>(&'a self);} impl M for u8{async fn f(&self){}}", null },
+        .{ "trait M{fn f<'a>(&self);} impl M for u8{fn f(&self){}}", null },
+        .{ "trait M{fn f<'a>(&self)->impl Sized;} impl M for u8{fn f(&self)->impl Sized{}}", "E0195" },
+        .{ "trait M{fn f<'a>(&self) where 'a:'a;} impl M for u8{fn f(&self){}}", "E0195" },
+        .{ "trait M{fn f<'a>(&self,x:&'a u8);} impl M for u8{fn f<'a:'a>(&self,x:&'a u8){}}", "E0195" },
+        .{ "trait M{fn f<'a,T:'a>(&self,x:T);} impl M for u8{fn f<T>(&self,x:T){}}", "E0195" },
+        .{ "trait M{fn f<'a,T>(&self,x:T) where 'a:'a;} impl M for u8{fn f(&self,x:u8){}}", "E0049" },
+    };
+    for (cases) |case| for ([_]@import("../../ids.zig").Edition{ .rust2021, .rust2024 }) |edition| {
+        errdefer std.debug.print("row failed {s}: {s}\n", .{ @tagName(edition), case[0] });
+        const got = try @import("../solve.zig").itemsIn(edition, try std.mem.concat(std.heap.page_allocator, u8, &.{ lang, "#[lang=\"future_trait\"] trait Fut{#[lang=\"future_output\"] type Output;} ", case[0] }));
+        try std.testing.expectEqualStrings(case[1] orelse "accepted", got orelse "accepted");
+    };
 }
 
 test "rust.items a type that holds itself by value has no size" {

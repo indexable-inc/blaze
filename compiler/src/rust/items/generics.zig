@@ -267,7 +267,7 @@ fn Uses(comptime Q: type) type {
         small: [8]struct { name: ids.Symbol, value: Use } = undefined,
         len: usize = 0,
         spill: IdMap(ids.Symbol, Use) = .empty,
-        text: []const ids.Symbol = undefined,
+        text: @import("../syntax/tokens.zig").Tokens.Words = undefined,
         t: *const tree.Tree = undefined,
 
         fn get(self: *Self, name: ids.Symbol) ?*Use {
@@ -277,10 +277,10 @@ fn Uses(comptime Q: type) type {
 
         fn mark(self: *Self, tok: tree.Token, pos: Position) void {
             if (pos == .header) {
-                if (self.text[@backingInt(tok)] == @import("../symbols.zig").known("'_")) self.elided +|= 1;
+                if (self.text.at(@backingInt(tok)) == @import("../symbols.zig").known("'_")) self.elided +|= 1;
                 return;
             }
-            const value = self.get(self.text[@backingInt(tok)]) orelse return;
+            const value = self.get(self.text.at(@backingInt(tok))) orelse return;
             switch (pos) {
                 .input => value.input = true,
                 .output => value.output = true,
@@ -306,6 +306,14 @@ fn Uses(comptime Q: type) type {
             self.walk(f.generics, .predicate);
             for (try q.active(d, f.params)) |n| self.walk(n, .input);
             self.walk(f.ret, .output);
+            if (f.flags.is_async) self.everyOutput();
+        }
+
+        /// The result captures each lifetime, so one that no input names is chosen by the caller.
+        fn everyOutput(self: *Self) void {
+            for (self.small[0..self.len]) |*slot| slot.value.output = true;
+            var it = self.spill.iterator();
+            while (it.next()) |slot| slot.value_ptr.output = true;
         }
 
         fn list(self: *Self, nodes: tree.List, pos: Position) void {
@@ -363,13 +371,19 @@ fn Uses(comptime Q: type) type {
                 .ty_impl => |x| switch (pos) {
                     .header => {}, // an argument of its own
                     .input => self.list(x.bounds, .predicate),
-                    .output, .predicate => self.list(x.bounds, pos),
+                    .predicate => self.list(x.bounds, pos),
+                    .output => {
+                        self.list(x.bounds, pos);
+                        for (self.t.list(x.bounds)) |b| {
+                            if (self.t.tag(b) == .bound_use) break;
+                        } else if (lowering.capturesAll(self.worker, self.owner, self.worker.source(self.owner), n)) self.everyOutput();
+                    },
                 },
                 .ty_macro => self.expansion(n, pos),
                 .ty_path => |x| self.walk(x.path, pos),
                 .path => |x| {
-                    // A projection in an input type cannot constrain its arguments.
-                    if (pos == .input and x.qself != .none) return;
+                    // A projection in an input type, `Self::Item<'a>` too, cannot constrain its arguments.
+                    if (pos == .input and (x.qself != .none or (if (self.worker.path(self.owner, n)) |r| r.unresolved != 0 else false))) return;
                     self.walk(x.qself, pos);
                     const segments = self.t.list(x.segments);
                     if (pos == .header) self.elided +|= omitted(self.worker, self.owner, n);
@@ -427,4 +441,25 @@ test "rust.items omitted lifetime slots in nested impl paths" {
     try std.testing.expectEqual(0, q.types.get(self[0].term()).re_param.index);
     try std.testing.expectEqual(2, q.types.get(q.types.get(self[2].term()).ref.region).re_param.index);
     try std.testing.expectEqual(4, q.types.get(args[1].term()).re_param.index);
+}
+
+test "rust.items a lifetime that only a projection has is early, however the projection is written" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const fixture = @import("fixture.zig");
+    const symbols = try a.create(@import("../symbols.zig").Symbols);
+    try symbols.init(a);
+    const global = try a.create(ty.Global);
+    try global.init(a);
+    const crate = try fixture.parse(a, symbols,
+        \\trait F { type Out<'a>; fn short<'a>(x: Self::Out<'a>) -> Self::Out<'a>; fn long<'a>(x: <Self as F>::Out<'a>) -> &'a u8; fn plain<'a>(x: &'a u8, y: Self::Out<'a>) -> &'a u8; }
+    );
+    var db = try @import("mod.zig").Database(fixture.Crate).init(a, symbols, global, &.{&crate}, &.{crate.count()}, 1, null);
+    var q = db.worker(a, 0);
+    for ([_][]const u8{ "short", "long", "plain" }, [_]usize{ 1, 1, 0 }) |name, early| {
+        const g = try q.generics(crate.named(name));
+        try std.testing.expectEqual(early, g.own.len);
+        try std.testing.expectEqual(1 - early, g.late_regions);
+    }
 }

@@ -54,10 +54,10 @@ pub fn path(p: *P, mode: Mode) E!t.Index {
         qself = try types.ty(p);
         if (p.eat(.kw_as)) {
             // `<T as $t>::x` with `$t:ty`: a captured type that is a path is the whole trait.
-            const captured = p.eat(.open_none);
+            const grouped = p.eat(.open_none);
             global = p.eat(.colon_colon);
             try segments(p, .ty);
-            if (captured) _ = try p.expect(.close_none);
+            if (grouped) _ = try p.expect(.close_none);
             trait_len = @intCast(p.mark() - mark);
         }
         _ = try p.expect(.gt);
@@ -72,6 +72,11 @@ pub fn path(p: *P, mode: Mode) E!t.Index {
     } });
 }
 
+/// The `<` of a fragment `$p:path` or `$t:ty`, which starts arguments wherever the fragment is put.
+pub fn captured(p: *P, ahead: u32) bool {
+    return lt(p.peek(ahead)) and p.tokens.origin != .file and p.tokens.origin.at(p.pos + ahead).arguments;
+}
+
 fn segments(p: *P, mode: Mode) E!void {
     while (true) {
         const name = try segmentName(p);
@@ -79,8 +84,7 @@ fn segments(p: *P, mode: Mode) E!void {
         if (mode != .simple) {
             const fish = p.tag() == .colon_colon and (lt(p.peek(1)) or (mode == .ty and p.peek(1) == .l_paren));
             if (fish) _ = p.bump();
-            const captured = lt(p.tag()) and if (p.tokens.origin) |o| o[p.pos].arguments else false;
-            if (fish or mode == .ty or captured) {
+            if (fish or mode == .ty or captured(p, 0)) {
                 if (lt(p.tag())) args = try angles(p) else if (p.tag() == .l_paren) args = try parens(p);
             }
         }
@@ -108,6 +112,7 @@ fn parens(p: *P) E!t.Index {
     return p.add(at, .{ .paren_args = .{ .inputs = inputs, .output = output } });
 }
 
+/// An empty list says what no list says: `T<>` is `T`, also where arguments are not allowed.
 pub fn angles(p: *P) E!t.Index {
     try p.enter();
     defer p.leave();
@@ -118,6 +123,7 @@ pub fn angles(p: *P) E!t.Index {
         if (!p.eat(.comma)) break;
     }
     _ = try p.expect(.gt);
+    if (p.mark() == mark) return .none;
     return p.add(at, .{ .angle_args = .{ .args = try p.finish(mark) } });
 }
 
@@ -140,7 +146,7 @@ fn argument(p: *P) E!t.Index {
     // Arguments precede the segment. Discard only its enclosing
     // segment, path and type, including the one-element segment list.
     p.tree.rows.len = @backingInt(segment);
-    p.tree.extra.shrinkRetainingCapacity(prefix.segments.start);
+    p.tree.lists.shrinkRetainingCapacity(prefix.segments.start);
     return assoc(p, at, args);
 }
 

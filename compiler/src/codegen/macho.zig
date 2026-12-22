@@ -30,6 +30,7 @@ pub const MachOError = wire.Imports.Error || error{
     InvalidGlobalAlignment,
     ImageTooLarge,
     AdrpOutOfRange,
+    InvalidPatch,
     OutOfMemory,
 };
 
@@ -127,6 +128,11 @@ pub fn emitExecutable(
     return emitImage(allocator, compiled, entry_fn, identifier, null);
 }
 
+fn patchHalf(word: *[4]u8, part: ssa.Machine.Ref.Part, pc: u64, target: u64) error{InvalidPatch}!void {
+    const old = std.mem.readInt(u32, word, .little);
+    std.mem.writeInt(u32, word, aarch64.enc.half(old, part == .low, pc, target) orelse return error.InvalidPatch, .little);
+}
+
 fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: FnId, identifier: []const u8, capture: ?*DeltaLayout) MachOError![]u8 {
     const payload = compiled.asBytes();
     if (payload.len == 0) return error.EmptyImage;
@@ -190,10 +196,16 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
     const chained_pages = std.math.cast(u16, got_pages + pointer_pages) orelse return error.ImageTooLarge;
     const segment_size: u32 = 22 + 2 * @as(u32, chained_pages);
     const imports_offset = wire.alignUp32(starts_offset + segment_offset + segment_size, 4);
-    const symbols_offset = imports_offset + @as(u32, @intCast(syms.len)) * 4;
+    // An import has one distance, so an address after a symbol is an import of its own.
+    var distant: usize = 0;
+    for (pointers) |p| distant += @intFromBool(p.target == .external and p.target.external.distance != 0);
+    if (syms.len + distant > 1 << 24) return error.ImageTooLarge;
+    const symbols_offset = std.math.cast(u32, imports_offset + (syms.len + distant) * @as(usize, if (distant == 0) 4 else 8)) orelse return error.ImageTooLarge;
     const pool_size = imports.pool_size;
     const fixups_size = if (has_got) wire.alignUp64(symbols_offset + pool_size, 8) else 0;
-    const signature_start = wire.alignUp64(fixups_off + fixups_size, wire.CS_ALIGN);
+    if (compiled.names.len != 0 and compiled.names.len != compiled.fn_byte_offsets.items.len) return error.InvalidSymbol;
+    const names: wire.Names = try .of(wire.alignUp64(fixups_off + fixups_size, 8), compiled.names);
+    const signature_start = wire.alignUp64(names.end(), wire.CS_ALIGN);
     if (signature_start > std.math.maxInt(u32)) return error.ImageTooLarge;
     const sig_off: u32 = @intCast(signature_start);
     const code_limit: usize = sig_off;
@@ -231,6 +243,7 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
         .sections = compiled.sections,
         .imports = &imports,
         .fixups_size = fixups_size,
+        .names = names,
         .signature = signature,
     };
     const uuid_pos = try image.write(&w);
@@ -270,7 +283,7 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
     // Globals share a base across initialized data and trailing zero fill.
     // Relocate before signing so the page digests include the final addresses.
     for (compiled.global_patches.items) |gp| {
-        if (@as(u64, gp.word_idx) * 4 + 16 > payload.len) return error.ImageTooLarge;
+        if (@as(u64, gp.word_idx) * 4 + @as(u64, if (gp.part == .site) 16 else 4) > payload.len) return error.ImageTooLarge;
         const pc_vm: u64 = wire.PAGEZERO_SIZE + code_off + @as(u64, gp.word_idx) * 4;
         const target_vm = switch (gp.target) {
             .global => |offset| globals_vmaddr + offset,
@@ -281,6 +294,11 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
         const page_delta = std.math.cast(i21, target_page - pc_page) orelse return error.AdrpOutOfRange;
         const page_off: u12 = @intCast(target_vm & 0xFFF);
         const file_off: usize = @intCast(code_off + @as(u64, gp.word_idx) * 4);
+        if (gp.part != .site) {
+            if (gp.target == .thread) return error.UnsupportedThreadLocal;
+            try patchHalf(img[file_off..][0..4], gp.part, pc_vm, target_vm);
+            continue;
+        }
         std.mem.writeInt(u32, img[file_off..][0..4], aarch64.enc.adrp(gp.rd, page_delta), .little);
         std.mem.writeInt(u32, img[file_off + 4 ..][0..4], aarch64.enc.addImm(gp.rd, gp.rd, page_off, false), .little);
         const rest: [2]u32 = if (gp.target == .thread) threads.call else @splat(aarch64.enc.NOP);
@@ -297,18 +315,24 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
         defer allocator.free(links);
         for (links[0..syms.len], 0..) |*slot, k| slot.* = .{ .at = k * 8, .value = Slot.bind(k) };
         if (plan) |p| p.writeDescriptors(img[@intCast(text_seg_size)..][0..@intCast(got_file_size)], links[syms.len..][0..descriptors], syms.len, code_off + payload.len, text_seg_size);
+        var far = syms.len;
         for (links[syms.len + descriptors ..], pointers) |*slot, p| slot.* = .{ .at = got_file_size + p.at, .value = switch (p.target) {
             .image => |offset| code_off + offset,
             .global => |offset| globals_vmaddr - wire.PAGEZERO_SIZE + offset,
-            .external => |sym| if (sym < compiled.extern_syms.items.len) Slot.bind(sym) else return error.InvalidSymbol,
+            .external => |to| blk: {
+                if (to.sym >= syms.len) return error.InvalidSymbol;
+                if (to.distance == 0) break :blk Slot.bind(to.sym);
+                defer far += 1;
+                break :blk Slot.bind(far);
+            },
         } };
         w.pos = @intCast(fixups_off);
         w.u32Le(0); // fixups_version
         w.u32Le(starts_offset);
         w.u32Le(imports_offset);
         w.u32Le(symbols_offset);
-        w.u32Le(@intCast(syms.len));
-        w.u32Le(1); // DYLD_CHAINED_IMPORT
+        w.u32Le(@intCast(syms.len + distant));
+        w.u32Le(if (distant == 0) 1 else 2); // DYLD_CHAINED_IMPORT, or with an addend
         w.u32Le(0); // uncompressed names
 
         w.u32Le(4); // only __DATA has chains
@@ -334,10 +358,14 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
 
         var pool: wire.Writer = .{ .buf = img[@intCast(fixups_off + symbols_offset)..], .pos = 1 };
         w.pos = @intCast(fixups_off + imports_offset);
-        for (syms, imports.ordinals) |sym, ordinal| {
+        const words = try allocator.alloc(u32, syms.len);
+        defer allocator.free(words);
+        for (syms, imports.ordinals, words) |sym, ordinal, *word| {
             const import = try ssa.Import.parse(sym);
             const name = import.name;
-            w.u32Le((@as(u32, @intCast(pool.pos)) << 9) | @as(u32, @intFromBool(import.weak)) << 8 | ordinal);
+            word.* = (@as(u32, @intCast(pool.pos)) << 9) | @as(u32, @intFromBool(import.weak)) << 8 | ordinal;
+            w.u32Le(word.*);
+            if (distant != 0) w.u32Le(0);
             if (std.mem.startsWith(u8, name, "\x01")) {
                 pool.bytes(name[1..]);
             } else {
@@ -346,6 +374,10 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
             }
             pool.u8Byte(0);
         }
+        for (pointers) |p| if (p.target == .external and p.target.external.distance != 0) {
+            w.u32Le(words[p.target.external.sym]);
+            w.u32Le(@bitCast(p.target.external.distance));
+        };
         // The UUID skips the header page, so it covers the load commands' paths through these copies.
         for (imports.paths.keys()) |path| {
             pool.bytes(path);
@@ -355,10 +387,14 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
     }
 
     for (compiled.extern_patches.items) |ep| {
-        if (@as(u64, ep.word_idx) * 4 + 16 > payload.len or ep.sym_id >= compiled.extern_syms.items.len) return error.ImageTooLarge;
+        if (@as(u64, ep.word_idx) * 4 + @as(u64, if (ep.part == .site) 16 else 4) > payload.len or ep.sym_id >= compiled.extern_syms.items.len) return error.ImageTooLarge;
         w.pos = @intCast(code_off + @as(u64, ep.word_idx) * 4);
         const pc_vm: u64 = wire.PAGEZERO_SIZE + w.pos;
         const target_vm = data_vmaddr + @as(u64, ep.sym_id) * 8;
+        if (ep.part != .site) {
+            try patchHalf(img[w.pos..][0..4], ep.part, pc_vm, target_vm);
+            continue;
+        }
         const pc_page: i64 = @intCast(pc_vm >> 12);
         const target_page: i64 = @intCast(target_vm >> 12);
         const page_delta = std.math.cast(i21, target_page - pc_page) orelse return error.AdrpOutOfRange;
@@ -368,6 +404,7 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
         w.u32Le(aarch64.enc.NOP);
     }
 
+    names.write(img, compiled.names, compiled.fn_byte_offsets.items, code_off);
     signature.write(&w, text_seg_size);
 
     // Per-page FIPS 180-4 SHA-256 digests over `[0 .. code_limit)`

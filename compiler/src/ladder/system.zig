@@ -1,0 +1,156 @@
+//! Which system a crate is scored for. A crate compiles when it does on a system that it is for, and some have
+//! nothing for this one: they stop at `compile_error!`, use names that only another libc has, or are empty here.
+const std = @import("std");
+const ledger = @import("ledger.zig");
+const toml = @import("../rust/package/toml.zig");
+const cfg = @import("../rust/package/cfg.zig");
+const convention = @import("code.zig").convention;
+pub const here = @import("mod.zig").here;
+const Code = @import("../rust/names/defs.zig").Code;
+const A = std.mem.Allocator;
+const S = []const u8;
+
+/// Asked in this order after what the author says.
+const usual = [_]S{ "x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc" };
+
+/// The table with which docs.rs builds a package.
+pub fn docs(a: A, manifest: S) !?toml.Table {
+    for (try toml.parse(a, manifest)) |table| {
+        if (table.path.len != 4) continue;
+        for (table.path, [_]S{ "package", "metadata", "docs", "rs" }) |part, want| {
+            if (!std.mem.eql(u8, part, want)) break;
+        } else return table;
+    }
+    return null;
+}
+
+/// The other systems to ask for a crate that has `root` on this one, the best first. None when it is fine here.
+pub fn others(a: A, manifest: S, root: *const ledger.Root) ![]const S {
+    if (!foreign(root)) return &.{};
+    var found = try authors(a, manifest);
+    for (usual) |t| try found.put(a, t, {});
+    var out: std.ArrayList(S) = .empty;
+    for (found.keys()) |t| if (!std.mem.eql(u8, t, here) and known(t)) try out.append(a, t);
+    return out.items;
+}
+
+/// Whether the author names systems, none of them known here, and what is against the crate can be the system.
+pub fn lacking(a: A, manifest: S, root: *const ledger.Root) !bool {
+    if (!foreign(root)) return false;
+    const named = try authors(a, manifest);
+    for (named.keys()) |t| if (known(t)) return false;
+    return named.count() != 0;
+}
+
+/// Whether this compiler has cfgs and machine code for it.
+fn known(target: S) bool {
+    _ = cfg.flags(target, .target) catch return false;
+    _ = convention(target) catch return false;
+    return true;
+}
+
+/// The systems that docs.rs builds the package for, the default one first.
+fn authors(a: A, manifest: S) !std.StringArrayHashMapUnmanaged(void) {
+    var found: std.StringArrayHashMapUnmanaged(void) = .empty;
+    if (try docs(a, manifest)) |table| {
+        if (table.field("default-target")) |f| {
+            if (!f.quoted) return error.InvalidDocsTarget;
+            try found.put(a, f.value, {});
+        }
+        if (table.field("targets")) |f| for (f.array orelse return error.InvalidDocsTarget) |t| try found.put(a, t, {});
+    }
+    return found;
+}
+
+/// Whether what is against the crate can be the system.
+fn foreign(root: *const ledger.Root) bool {
+    if (!root.loads()) return false;
+    if (empty(root)) return true;
+    for (root.rows.bad.items) |row| if (row.rung == .names) {
+        const own = if (std.mem.startsWith(u8, row.reason, blocked)) row.reason[blocked.len..] else row.reason;
+        const code = std.meta.stringToEnum(Code, own[0 .. std.mem.findScalar(u8, own, ':') orelse continue]) orelse continue;
+        switch (code) {
+            .compile_error, .unresolved_import, .unresolved_path, .unresolved_macro, .missing_file => return true,
+            .syntax, .no_rule_matched, .ambiguous, .private, .duplicate, .recursion_limit, .invalid_attribute, .feature_gate, .missing_library, .gap => {},
+        }
+    };
+    return false;
+}
+const blocked = "blocked by names: ";
+
+/// A crate without one path, as one that starts with `#![cfg(windows)]` is anywhere else.
+fn empty(root: *const ledger.Root) bool {
+    return root.cells.getPtrConst(.names).total == 0;
+}
+
+/// Whether `new`, on another system, says more about the crate than `old`: all its names are found there.
+pub fn better(old: *const ledger.Root, new: *const ledger.Root) bool {
+    if (!new.loads() or empty(new)) return false;
+    if (empty(old)) return true;
+    for (new.rows.bad.items) |row| if (row.rung == .graph or row.rung == .names) return false;
+    return true;
+}
+
+test "rust.session a crate that is not for this system is asked about the author's and then the usual ones" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const none = "[package]\nname = 'a'\n";
+    const some = none ++ "[package.metadata.docs.rs]\ndefault-target = 'aarch64-unknown-linux-gnu'\ntargets = ['x86_64-pc-windows-msvc', 'thumbv7em-none-eabi', '" ++ here ++ "']\n";
+    const Case = struct { reason: S, total: u64 = 3, manifest: S = none, want: []const S };
+    for ([_]Case{
+        .{ .reason = "", .manifest = some, .want = &.{} },
+        .{ .reason = "gap: build outputs", .want = &.{} },
+        .{ .reason = "no_rule_matched: x", .want = &.{} },
+        .{ .reason = "compile_error: only Linux", .want = &usual },
+        .{ .reason = "blocked by names: unresolved_import: libc::epoll_event", .want = &usual },
+        .{ .reason = "", .total = 0, .want = &usual },
+        .{ .reason = "unresolved_path: x", .manifest = some, .want = &.{ "aarch64-unknown-linux-gnu", "x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu" } },
+    }) |case| {
+        errdefer std.debug.print("{s} of {d}\n", .{ case.reason, case.total });
+        const root = try sample(a, case.reason, case.total);
+        const got = try others(a, case.manifest, &root);
+        var want: std.ArrayList(S) = .empty;
+        for (case.want) |name| if (!std.mem.eql(u8, name, here)) try want.append(a, name);
+        try t.expectEqual(want.items.len, got.len);
+        for (want.items, got) |x, y| try t.expectEqualStrings(x, y);
+    }
+}
+
+test "rust.session a crate only for unknown systems is told from one that fails here for another reason" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const start = "[package]\nname = 'a'\n[package.metadata.docs.rs]\ntargets = [";
+    const Case = struct { targets: S, reason: S = "unresolved_import: x", want: bool };
+    for ([_]Case{
+        .{ .targets = "'aarch64-linux-android', 'thumbv7em-none-eabi'", .want = true },
+        .{ .targets = "'aarch64-linux-android', 'thumbv7em-none-eabi'", .reason = "no_rule_matched: x", .want = false },
+        .{ .targets = "'aarch64-linux-android', 'x86_64-unknown-linux-gnu'", .want = false },
+        .{ .targets = "", .want = false },
+    }) |case| {
+        const root = try sample(a, case.reason, 3);
+        try t.expectEqual(case.want, try lacking(a, try std.mem.concat(a, u8, &.{ start, case.targets, "]\n" }), &root));
+    }
+}
+
+test "rust.session the score of another system counts only when every name is found there" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const bad = try sample(a, "compile_error: x", 3);
+    const none = try sample(a, "", 0);
+    const good = try sample(a, "", 3);
+    try t.expect(better(&bad, &good) and better(&none, &good) and better(&none, &bad));
+    try t.expect(!better(&bad, &bad) and !better(&bad, &none) and !better(&none, &none));
+}
+
+fn sample(a: A, reason: S, total: u64) !ledger.Root {
+    var root: ledger.Root = .{ .dir = "/x/a" };
+    root.cells.getPtr(.names).* = .{ .measured = true, .done = total, .total = total };
+    if (reason.len != 0) try root.rows.bad.append(a, .{ .key = 1, .rung = .names, .mark = .wrong, .reason = reason });
+    return root;
+}

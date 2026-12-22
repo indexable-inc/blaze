@@ -210,6 +210,7 @@ pub const Counts = struct {
     total: usize = 0,
     offered: usize = 0,
     compile_time: usize = 0,
+    panicking: usize = 0,
     ns: u64 = 0,
     instructions: u64 = 0,
     stats: Stats = .{},
@@ -218,6 +219,7 @@ pub const Counts = struct {
         c.total += o.total;
         c.offered += o.offered;
         c.compile_time += o.compile_time;
+        c.panicking += o.panicking;
         c.ns += o.ns;
         c.instructions += o.instructions;
         for (&c.failed.values, o.failed.values) |*n, more| n.* += more;
@@ -233,12 +235,13 @@ pub const Counts = struct {
         const f = c.failed;
         try w.print("{d} failed here, {d} blocked (items {d}, bodies {d}, flow {d})\n", .{ f.get(.code), f.get(.items) + f.get(.bodies) + f.get(.flow), f.get(.items), f.get(.bodies), f.get(.flow) });
         if (c.compile_time != 0) try w.print("{d} functions not scored: they run only at compile time\n", .{c.compile_time});
+        if (c.panicking != 0) try w.print("{d} functions not scored: a constant in them panics, and only a program that calls an inline function has them\n", .{c.panicking});
         if (c.offered != 0) try w.print("{d} functions not scored: they offer an operation of one processor to other crates\n", .{c.offered});
     }
 };
 
 /// How C is called on the system whose sources were read, whatever machine scores them.
-fn convention(triple: S) !@FieldType(mono.Product, "target") {
+pub fn convention(triple: S) !@FieldType(mono.Product, "target") {
     if (@import("../codegen/executable.zig").Target.parse(triple)) |t| return t.convention();
     return if (std.mem.eql(u8, triple, "x86_64-pc-windows-msvc")) .win64 else error.GapNativeTarget;
 }
@@ -271,6 +274,7 @@ pub fn score(db: *@import("../rust/session.zig").Database, keep: A, scratch: A, 
         counts.total = coverage.done.items.len + coverage.failures.items.len;
         counts.offered = coverage.offered;
         counts.compile_time = coverage.compile_time;
+        counts.panicking = coverage.panicking;
         const spent = try a.alloc(Spent, coverage.spent.items.len);
         for (spent, coverage.spent.items) |*to, from| to.* = .{ .def = from.def, .rung = .code, .instructions = from.instructions };
         try keys.dearest(keep, a, &r.costs, spent);
@@ -285,7 +289,7 @@ pub fn score(db: *@import("../rust/session.zig").Database, keep: A, scratch: A, 
             } else {
                 const mark: ledger.Mark = if (f.step == .code) .of(f.state) else .blocked;
                 // Glue and shims belong to no crate, so they have no path that another run could find.
-                slot.value_ptr.* = if (f.def.crate < db.crates.len) try keys.row(keep, f.def, .code, mark, reason, null) else .{
+                slot.value_ptr.* = if (!f.def.isMade()) try keys.row(keep, f.def, .code, mark, reason, null) else .{
                     .key = std.hash.Wyhash.hash(0, reason),
                     .rung = .code,
                     .mark = mark,
@@ -298,7 +302,7 @@ pub fn score(db: *@import("../rust/session.zig").Database, keep: A, scratch: A, 
         try r.rows.bad.appendSlice(keep, rows.values());
         const ok = r.rows.ok.getPtr(.code);
         try ok.ensureUnusedCapacity(keep, coverage.done.items.len);
-        for (coverage.done.items) |d| if (d.crate < db.crates.len) ok.appendAssumeCapacity(try keys.of(d));
+        for (coverage.done.items) |d| if (!d.isMade()) ok.appendAssumeCapacity(try keys.of(d));
         if (first and r.name_faults != 0) try r.whole(keep, .code, .blocked, "blocked by names");
         if (r.name_faults == 0 and r.resolved != r.total) return error.UnreportedPath;
     }

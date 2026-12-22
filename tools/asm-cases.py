@@ -30,7 +30,7 @@ ldp x0, x1, [x2]; ldp x29, x30, [sp], #16; stp x29, x30, [sp, #-16]!; stp w0, w1
 fadd s0, s1, s2; fadd d0, d1, d2; fadd h0, h1, h2; fsub d0, d1, d2; fmul s0, s1, s2; fdiv d0, d1, d2; fmax s0, s1, s2; fmin d0, d1, d2; fmaxnm s0, s1, s2; fminnm d0, d1, d2; fnmul s0, s1, s2; fmadd d0, d1, d2, d3; fmsub s0, s1, s2, s3; fnmadd h0, h1, h2, h3; fnmsub d0, d1, d2, d3
 fabs s0, s1; fneg d0, d1; fsqrt h0, h1; frintn s0, s1; frintp d0, d1; frintm s0, s1; frintz d0, d1; frinta s0, s1; frintx d0, d1; frinti s0, s1; fcvt s0, h1; fcvt h0, s1; fcvt d0, s1; fcvt s0, d1; fcvt d0, h1; fcmp s0, s1; fcmp d0, #0.0; fcmpe d0, d1; fcsel s0, s1, s2, gt; fmov s0, s1; fmov s0, w1; fmov w0, s1; fmov d0, x1; fmov x0, d1; fmov h0, w1; fmov d0, #1.0; fmov s0, #-0.5; fmov s1, #31.0
 scvtf s0, w1; scvtf d0, x1; ucvtf d0, w1; ucvtf s0, x1; fcvtzs w0, s1; fcvtzs x0, d1; fcvtzu x0, s1; fcvtns w0, d1; fcvtas x0, d1; fcvtps w0, s1; fcvtms x0, d1; fcvtnu w0, s1
-umov w0, v1.b[3]; umov w0, v1.h[7]; umov x0, v1.d[1]; mov w0, v1.s[2]; mov x0, v1.d[0]; smov x0, v1.b[1]; smov w0, v1.h[1]; mov v0.b[2], w1; mov v0.d[1], x1; mov v0.s[1], v2.s[3]; mov v0.d[0], v1.d[1]; dup v0.16b, w1; dup v0.2d, x1; dup v0.4s, v1.s[2]; movi v0.16b, #7; movi v0.8b, #255; movi v0.2d, #0; movi v3.2d, #0xffffffffffffffff
+umov w0, v1.b[3]; umov w0, v1.h[7]; umov x0, v1.d[1]; mov w0, v1.s[2]; mov x0, v1.d[0]; smov x0, v1.b[1]; smov w0, v1.h[1]; mov v0.b[2], w1; mov v0.d[1], x1; mov v0.s[1], v2.s[3]; mov v0.d[0], v1.d[1]; dup v0.16b, w1; dup v0.2d, x1; dup v0.4s, v1.s[2]; movi v0.16b, #7; movi v0.8b, #255; movi v0.2d, #0; movi v3.2d, #0xffffffffffffffff; movi v1.4s, 0; movi v0.4h, #7; movi v9.8h, #0xff, lsl #8; movi v31.2s, #129, lsl #24; movi v3.4s, #5, msl #8; mvni v3.2s, #5, msl #16; mvni v4.8h, #200; mvni v5.4s, #1, lsl #16; fmla v16.8h, v17.8h, v7.h[0]; fmla v1.4h, v2.4h, v15.h[7]; fmls v1.4s, v2.4s, v31.s[3]; fmul v1.2s, v2.2s, v3.s[1]; fmulx v1.2d, v2.2d, v30.d[1]; mul v1.8h, v2.8h, v3.h[5]; mla v1.4s, v2.4s, v20.s[2]; mls v1.2s, v2.2s, v3.s[0]
 and v0.16b, v1.16b, v2.16b; bic v0.8b, v1.8b, v2.8b; orr v0.16b, v1.16b, v2.16b; orn v0.16b, v1.16b, v2.16b; eor v0.16b, v1.16b, v2.16b; bsl v0.16b, v1.16b, v2.16b; bit v0.16b, v1.16b, v2.16b; bif v0.8b, v1.8b, v2.8b; mov v0.16b, v1.16b; mov v0.8b, v3.8b
 add v0.4s, v1.4s, v2.4s; add v0.2d, v1.2d, v2.2d; sub v0.8h, v1.8h, v2.8h; mul v0.4h, v1.4h, v2.4h; mla v0.4s, v1.4s, v2.4s; mls v0.8b, v1.8b, v2.8b; cmeq v0.16b, v1.16b, v2.16b; cmtst v0.16b, v1.16b, v2.16b; cmhi v0.16b, v1.16b, v2.16b; cmhs v0.4s, v1.4s, v2.4s; cmgt v0.2d, v1.2d, v2.2d; cmge v0.4s, v1.4s, v2.4s; umax v0.16b, v1.16b, v2.16b; umin v0.4s, v1.4s, v2.4s; smax v0.4s, v1.4s, v2.4s; smin v0.4s, v1.4s, v2.4s; addp v0.16b, v1.16b, v2.16b; umaxp v0.4s, v1.4s, v2.4s; zip1 v0.2d, v1.2d, v2.2d; zip2 v0.4s, v1.4s, v2.4s; uzp1 v0.8h, v1.8h, v2.8h; uzp2 v0.16b, v1.16b, v2.16b; trn1 v0.4s, v1.4s, v2.4s; trn2 v0.2d, v1.2d, v2.2d
 fadd v0.4s, v1.4s, v2.4s; fadd v0.2d, v1.2d, v2.2d; fadd v0.8h, v1.8h, v2.8h; fsub v0.2s, v1.2s, v2.2s; fsub v0.4h, v1.4h, v2.4h; fmul v0.8h, v1.8h, v2.8h; fmul v0.2d, v1.2d, v2.2d; fdiv v0.4s, v1.4s, v2.4s; fdiv v0.8h, v1.8h, v2.8h; fmla v0.4s, v1.4s, v2.4s; fmla v0.8h, v1.8h, v2.8h; fmls v0.4h, v1.4h, v2.4h; fmls v0.2d, v1.2d, v2.2d; fmax v0.8h, v1.8h, v2.8h; fmin v0.4s, v1.4s, v2.4s; fmaxnm v0.8h, v1.8h, v2.8h; fminnm v0.2d, v1.2d, v2.2d; fabd v0.4h, v1.4h, v2.4h; faddp v0.4s, v1.4s, v2.4s; fcmeq v0.8h, v1.8h, v2.8h; fcmge v0.4s, v1.4s, v2.4s; fcmgt v0.8h, v1.8h, v2.8h
@@ -150,6 +150,30 @@ vfmaddss xmm0, xmm1, xmm2, xmm3; vfmaddsd xmm0, xmm1, xmm2, xmm9; vfmaddss xmm0,
     out.append("sha256rnds2 xmm1, xmm2, xmm0")
     for i in "movups movupd movaps movapd movdqa movdqu".split(): out += [f"{i} xmm0, xmm9", f"{i} xmm9, [rax]", f"{i} [rsp + 16], xmm3", f"v{i} ymm0, [rax]", f"v{i} [rax], ymm9"]
     for i in "movss movsd".split(): out += [f"{i} xmm0, xmm9", f"{i} xmm9, [rax]", f"{i} [rsp + 16], xmm3", f"v{i} xmm0, [rax]", f"v{i} [rax], xmm9"]
+    two = lambda i: [f"{i} xmm0, xmm9", f"{i} xmm9, [rax]"]
+    # LLVM swaps `xmm1, xmm9` where the order means nothing, which saves a byte.
+    three = lambda i: [f"v{i} xmm8, xmm9, xmm1", f"v{i} ymm0, ymm9, ymm2", f"v{i} ymm1, ymm2, [r8]"]
+    for i in "packssdw packsswb packusdw packuswb pavgb pavgw pmaddubsw pmaddwd pmulhrsw pmulhw pmulhuw pmullw psadbw psignb psignw psignd pcmpgtw psubw minps minpd maxps maxpd gf2p8mulb".split(): out += two(i) + three(i)
+    for i in "rcpps rsqrtps".split(): out += two(i) + [f"v{i} ymm8, ymm1"]
+    out += two("phminposuw") + ["cvtpd2dq xmm0, xmm9", "cvttpd2dq xmm9, [rax]", "vcvtpd2dq xmm0, ymm9", "vcvttpd2dq xmm9, ymm0", "vcvttpd2dq xmm1, xmm2", "lddqu xmm9, [rdi]", "vlddqu ymm0, [r9]", "maskmovdqu xmm0, xmm9", "vcvtps2ph xmm0, ymm9, 4", "vcvtps2ph [rax], ymm1, 0", "vcvtps2ph xmm9, xmm1, 0"]
+    for i in "cmpps cmppd dpps mpsadbw gf2p8affineqb gf2p8affineinvqb".split(): out += [x + ", 3" for x in two(i) + three(i)]
+    for i in "pshufb pmulld aesenc aesdeclast".split(): out += three(i)
+    for i in "cmpss cmpsd insertps dppd".split(): out += [x + ", 3" for x in two(i)] + [f"v{i} xmm8, xmm1, xmm9, 1"]
+    for i in "roundps roundpd".split(): out += [x + ", 3" for x in two(i)] + [f"v{i} ymm8, ymm1, 1"]
+    for i in "pcmpestrm pcmpestri pcmpistrm pcmpistri".split(): out += [x + ", 0x1a" for x in two(i)]
+    out += ["vpclmulqdq ymm0, ymm1, ymm9, 0x11", "vpshufd ymm0, ymm9, 0xe4", "vpalignr ymm0, ymm1, ymm2, 8", "vshufps ymm0, ymm1, [rax], 1"]
+    for i in "permilps permilpd psrlvd psrlvq psravd psllvd psllvq pdpbssd pdpbssds pdpbsud pdpbsuds pdpbuud pdpbuuds pdpwsud pdpwsuds pdpwusd pdpwusds pdpwuud pdpwuuds".split(): out += three(i)
+    out += ["vpermd ymm0, ymm9, ymm2", "vpermps ymm8, ymm1, [rax]", "vtestps xmm0, xmm9", "vtestps ymm9, ymm0", "vtestpd ymm0, [rax]"]
+    # The bytes of an element and of an index.
+    for i, e, x in (("pgatherdd", 4, 4), ("pgatherdq", 8, 4), ("pgatherqd", 4, 8), ("pgatherqq", 8, 8), ("gatherdps", 4, 4), ("gatherdpd", 8, 4), ("gatherqps", 4, 8), ("gatherqpd", 8, 8)):
+        for wide in (16, 32):
+            d, n = ("y" if wide // max(e, x) * z > 16 else "x" for z in (e, x))
+            out += [f"v{i} {d}mm0, [rdi + {n}mm1*{e}], {d}mm2", f"v{i} {d}mm9, [r8 + {n}mm12*1 + 16], {d}mm10"]
+    for i in "psllw pslld psllq psrlw psrld psrlq psraw psrad".split(): out += [f"v{i} ymm0, ymm9, xmm2", f"v{i} ymm9, ymm1, 3", f"v{i} xmm0, xmm1, [rax]"]
+    out += ["vpslldq ymm0, ymm1, 4", "vpsrldq xmm0, xmm9, 4", "vpmovmskb eax, ymm9", "vpmovmskb ecx, xmm1", "vmovmskps eax, ymm1", "vmovmskpd r8d, ymm9"]
+    out += ["extrq xmm0, xmm9", "extrq xmm9, 8, 16", "insertq xmm9, xmm1", "insertq xmm0, xmm9, 8, 255", "movntss [rax], xmm9", "movntsd [r10], xmm5"]
+    out += ["crc32 eax, bl", "crc32 edi, sil", "crc32 r8d, cx", "crc32 eax, r9d", "crc32 rax, rbx", "crc32 r8, cl", "crc32 eax, dword ptr [rdi]"]
+    out += ["xsaves [rax]", "xsaves64 [rdi]", "xrstors [r8]", "xrstors64 [rax]"]
     return out
 
 def text(path):
@@ -178,4 +202,4 @@ def make(name, target, cases, features):
     print(name, len(cases))
 
 make("aarch64", "aarch64-unknown-none", arm() + simd(), "+v9a,+jsconv,+i8mm,+fcma,+frintts,+dotprod,+rdm,+faminmax,+fp8,+lse128,+aes,+sha2,+sha3,+sm4,+crc,+fp16,+rand,+ssbs,+mte,+dit,+paca,+pacg,+ecv,+sb,+dpb,+sve")
-make("x86_64", "x86_64-unknown-none", x86(), "+avx2,+fma,+fma4,+aes,+vaes,+sha,+bmi,+bmi2,+adx,+sse4.2,+popcnt")
+make("x86_64", "x86_64-unknown-none", x86(), "+avx2,+fma,+fma4,+aes,+vaes,+sha,+bmi,+bmi2,+adx,+sse4.2,+popcnt,+sse4a,+gfni,+f16c,+vpclmulqdq,+avxvnniint8,+avxvnniint16,+xsaves,+crc32")

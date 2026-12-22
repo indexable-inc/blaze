@@ -1,5 +1,6 @@
 const virtual = @import("virtual.zig");
 const std = @import("std");
+const interchangeable = @import("../types/relate.zig").interchangeable;
 const ty = @import("../types/ty.zig");
 const g = @import("../flow/graph.zig");
 const lower = @import("lower.zig");
@@ -27,7 +28,7 @@ pub fn meta(ts: ty.Types, table: ?*const records.Table, whole: ty.Ty) !@import("
         .foreign => .foreign,
         // A pattern is on an integer, a character or a pointer, which all have a size.
         .array, .ptr, .ref, .fn_ptr, .fn_def, .pattern => .none,
-        .adt, .closure, .coroutine, .tuple => blk: {
+        .adt, .closure, .coroutine, .coroutine_closure, .tuple => blk: {
             if (p == ty.Ty.unit) break :blk .none;
             const known = table orelse return if (ts.tag(p) == .tuple and values.registerTuple(ts, table, p)) .none else error.GapRecordLayout;
             if (known.get(p)) |rec| if (rec.fault == null) break :blk rec.info.metadata;
@@ -107,7 +108,7 @@ pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
     const pointee = try places.pointee(c.ts, dest.t);
     const parts: Slice = switch (r) {
         .use => |op| blk: {
-            if (try c.operandType(op) != dest.t) return error.PointerTypeMismatch;
+            if (!try interchangeable(c.ts, try c.operandType(op), dest.t)) return error.PointerTypeMismatch;
             const words = try pair(c, op);
             break :blk .{ .data = words.lo, .len = words.hi };
         },

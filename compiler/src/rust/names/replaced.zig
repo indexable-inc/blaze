@@ -45,6 +45,7 @@ pub fn run(c: *Crate, walk: anytype, x: Item) !void {
         } else return error.InvalidDeriveTarget;
         try @import("builtin/derive.zig").each(c, &held, d, before);
     }
+    try c.replaced.put(c.a, x.place, try c.a.dupe(Place, x.places));
     for (held.outputs.items) |out| {
         const target: ids.Buffer = @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));
         for (out.direct) |bound| try c.direct.put(c.a, .{ .buffer = target, .token = bound.token }, bound.def);

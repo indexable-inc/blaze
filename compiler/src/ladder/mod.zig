@@ -13,7 +13,7 @@
 //! Saved to --ledger=FILE, or ~/.blaze/ladder-{300,5000}.ledger beside the one it replaces.
 //! --since=LEDGER scores only the crates that LEDGER has something against and a tenth of the others, in turn.
 //! The rest is skipped: it keeps an age in the new ledger and counts as nothing.
-//! --seconds=20: a crate that takes more processor time is `gap time`. One that crashes the scorer is `wrong crash`.
+//! --limit=300: a crate that needs more G instructions is `gap time`. One that crashes the scorer is `wrong crash`.
 //! zig build ladder -- --compare OLD NEW
 //! What was ok in ledger OLD and is not in NEW, by cause, with places. Exit 1 when there is any.
 //! zig build ladder -- --plan LEDGER [--top=12]
@@ -99,7 +99,7 @@ fn measure(rung: Rung, input: File, lane: *Lane) !Result {
     const lexed_at = now();
     out.lex_ns = lexed_at - start;
     if (std.mem.indexOfScalar(@import("../rust/syntax/tokens.zig").Tag, tokens.tags, .invalid)) |invalid| {
-        out.fault = try faultAt(keep, "invalid token", src, tokens.starts.?[invalid]);
+        out.fault = try faultAt(keep, "invalid token", src, tokens.starts.?.at(invalid));
         return out;
     }
     const ast = try parser.parseFull(a, &tokens);
@@ -109,7 +109,7 @@ fn measure(rung: Rung, input: File, lane: *Lane) !Result {
     const at = @backingInt(err.token);
     const before: @import("../rust/syntax/tokens.zig").Tag = if (at == 0) .eof else tokens.tags[at - 1];
     const kind = try std.fmt.allocPrint(keep, "{s} after {s}: {s}", .{ @tagName(tokens.tags[at]), @tagName(before), err.message });
-    out.fault = try faultAt(keep, kind, src, tokens.starts.?[at]);
+    out.fault = try faultAt(keep, kind, src, tokens.starts.?.at(at));
     return out;
 }
 
@@ -149,6 +149,7 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
     var all = false;
     var explicit_rung = false;
     var build_scripts = false;
+    var systems: ?[]const u8 = null;
     var ready = false;
     var programs: @import("scripts.zig").Programs = .all;
     var compare = false;
@@ -157,7 +158,7 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
     var blockers = false;
     var top: ?usize = null;
     var since: ?[]const u8 = null;
-    var seconds: ?u32 = null;
+    var limit: ?u32 = null;
     var ranks: ?@import("score.zig").Ranks = null;
     var part: ?[]const u8 = null;
     var part_stage: @import("names.zig").Stage = .score;
@@ -182,8 +183,8 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
             slow = true;
         } else if (std.mem.startsWith(u8, arg, "--since=")) {
             since = arg["--since=".len..];
-        } else if (std.mem.startsWith(u8, arg, "--seconds=")) {
-            seconds = try std.fmt.parseInt(u32, arg["--seconds=".len..], 10);
+        } else if (std.mem.startsWith(u8, arg, "--limit=")) {
+            limit = try std.fmt.parseInt(u32, arg["--limit=".len..], 10);
         } else if (std.mem.startsWith(u8, arg, "--part=")) {
             part = arg["--part=".len..];
         } else if (std.mem.startsWith(u8, arg, "--stage=")) {
@@ -200,6 +201,8 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
             fetch = true;
         } else if (std.mem.eql(u8, arg, "--scripts")) {
             build_scripts = true;
+        } else if (std.mem.startsWith(u8, arg, "--systems=")) {
+            systems = arg["--systems=".len..];
         } else if (std.mem.eql(u8, arg, "--ready")) {
             ready = true;
         } else if (std.mem.eql(u8, arg, "--no-macros")) {
@@ -248,7 +251,7 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
         return @import("commands.zig").run(a, io, roots.items[0], roots.items[1], roots.items[2], try @import("../project/files.zig").corpus(a), ranks orelse .{ .last = 30 }, w);
     }
     if (ranks != null and (!score or all)) return error.RanksRequireScore;
-    if ((since != null or seconds != null) and !score) return error.PartialRequiresScore;
+    if ((since != null or limit != null) and !score) return error.PartialRequiresScore;
     if (compare) {
         if (score or roots.items.len != 2) return error.ExpectedTwoLedgers;
         return @import("compare.zig").run(a, io, roots.items[0], roots.items[1], w);
@@ -274,15 +277,16 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
             .code => .code,
             .lex, .syntax, .graph, .run, .reject => return error.RungHasNoScore,
         };
-        return @import("score.zig").run(a, io, .{ .corpus = corpus, .ranks = ranks orelse .{ .last = if (all) 5000 else 300 }, .jobs = if (opts.jobs == 0) 4 else opts.jobs, .stage = stage, .output = output, .since = since, .seconds = seconds orelse 20 }, w);
+        return @import("score.zig").run(a, io, .{ .corpus = corpus, .ranks = ranks orelse .{ .last = if (all) 5000 else 300 }, .jobs = if (opts.jobs == 0) 4 else opts.jobs, .stage = stage, .target = opts.target, .output = output, .since = since, .limit = limit orelse 300 }, w);
     }
+    if (systems != null and !build_scripts) return error.SystemsRequireScripts;
     if (ready) {
         if (roots.items.len != 1) return error.ExpectedOneCorpus;
         return @import("scripts.zig").finished(a, io, roots.items[0], if (all) 5000 else 300, w);
     }
     if (build_scripts) {
         if (roots.items.len != 1) return error.ExpectedOneCorpus;
-        return @import("scripts.zig").run(a, io, roots.items[0], if (all) 5000 else 300, programs, opts.top, w);
+        return @import("scripts.zig").run(a, io, roots.items[0], if (all) 5000 else 300, programs, opts.top, opts.target, systems, if (opts.jobs == 0) @import("scripts.zig").usual_lanes else opts.jobs, w);
     }
     if (programs != .all) return error.NoMacrosRequiresScripts;
     if (all) return error.AllRequiresScore;

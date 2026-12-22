@@ -1,4 +1,5 @@
 //! Calls and deferred obligations for the current body.
+const recursion = @import("../../recursion.zig");
 const std = @import("std");
 const IdMap = @import("../../map.zig").Map;
 const hir = @import("../hir.zig");
@@ -194,26 +195,30 @@ pub const Waits = struct {
     ready: std.ArrayList(u32) = .empty,
     /// Stalled since the last search for an only impl.
     stalled: std.ArrayList(u32) = .empty,
-    /// The answer read a closure, whose signature hides variables of its own.
+    /// The answer read a closure, which can be left open.
+    readers: std.ArrayList(u32) = .empty,
+    /// The answer read a closure that the goal does not name, so any fact may matter.
     restless: std.ArrayList(u32) = .empty,
     /// Position in the table's journal.
     seen: usize = 0,
     /// Closures left open now have their captures, which writes no variable.
     closed: bool = false,
     live: usize = 0,
-    /// The goal that stands for all equal ones of an expression. A projection counts without its value: it has
+    /// The goal that stands for all equal ones of the body. A projection counts without its value: it has
     /// one, so `<A as P>::X == ?1` and `<A as P>::X == ?2` are one goal with ?1 = ?2. An impl's trait goal and
-    /// each projection on it repeat the impl's bounds, so without this a nest of n adapters asks k^n goals.
-    first: std.AutoHashMapUnmanaged(struct { at: Expr, owes: bool, pred: T }, u32) = .empty,
+    /// each projection on it repeat the impl's bounds, so without this a nest of n adapters asks k^n goals. Each
+    /// call around a nest asks for all of it again, so they are shared between expressions too.
+    first: std.AutoHashMapUnmanaged(T, u32) = .empty,
     /// Goals that an equal one answers for. The first `rooted` are known to form no ring.
     shared: std.ArrayList(struct { goal: u32, by: u32 }) = .empty,
     rooted: usize = 0,
 
     const end = std.math.maxInt(u32);
-    const Slot = struct { goal: Goal, state: enum { ready, waiting, done } };
+    /// `ignores`: its proof ignored a lifetime.
+    const Slot = struct { goal: Goal, state: enum { ready, waiting, done }, ignores: bool = false };
 
     pub fn deinit(w: *Waits, a: std.mem.Allocator) void {
-        inline for (.{ &w.slots, &w.links, &w.heads, &w.ready, &w.stalled, &w.restless, &w.first, &w.shared }) |list| list.deinit(a);
+        inline for (.{ &w.slots, &w.links, &w.heads, &w.ready, &w.stalled, &w.readers, &w.restless, &w.first, &w.shared }) |list| list.deinit(a);
         w.* = undefined;
     }
 
@@ -263,7 +268,7 @@ pub const Waits = struct {
             } else null,
             else => null,
         };
-        const slot = try w.first.getOrPut(c.a, .{ .at = goal.at, .owes = goal.owes, .pred = key });
+        const slot = try w.first.getOrPut(c.a, key);
         if (!slot.found_existing) slot.value_ptr.* = i;
         const by = slot.value_ptr.*;
         if (by == i) return false;
@@ -288,8 +293,10 @@ pub const Waits = struct {
     }
 
     /// Goals may share a proof but not be each other's: a ring of them would hold for no reason.
-    fn grounded(w: *Waits, a: std.mem.Allocator) !void {
+    /// What the proof ignored about lifetimes was placed at its own expression, so a goal of another one owes itself.
+    fn grounded(w: *Waits, c: anytype) !void {
         if (w.shared.items.len == w.rooted) return;
+        const a = c.a;
         const none = std.math.maxInt(u32);
         const n = w.slots.items.len;
         const needs = try a.alloc(u32, 3 * n);
@@ -317,17 +324,26 @@ pub const Waits = struct {
         var at: usize = 0;
         while (at < gone.items.len) : (at += 1) {
             const i = gone.items[at];
+            const ignores = w.slots.items[i].ignores;
             if (w.slots.items[i].goal.of) |of| {
+                w.slots.items[of].ignores = w.slots.items[of].ignores or ignores;
                 needs[of] -= 1;
                 if (needs[of] == 0) gone.appendAssumeCapacity(of);
             }
             var user = users[i];
             while (user != none) : (user = next[user]) {
+                w.slots.items[user].ignores = w.slots.items[user].ignores or ignores;
                 needs[user] -= 1;
                 if (needs[user] == 0) gone.appendAssumeCapacity(user);
             }
         }
         if (gone.items.len != n) return error.ObligationDepth;
+        for (w.shared.items[w.rooted..]) |x| {
+            const g = w.slots.items[x.goal];
+            const other = w.slots.items[x.by].goal;
+            if (g.ignores and g.goal.owes and (g.goal.at != other.at or !other.owes))
+                try c.table.owed.append(a, .{ .at = g.goal.at, .def = .none, .need = .{ .goal = g.goal.pred }, .args = .no_args });
+        }
         w.rooted = w.shared.items.len;
     }
 
@@ -342,6 +358,10 @@ pub const Waits = struct {
             while (at != end) : (at = w.links.items[at].next) try w.wake(c.a, w.links.items[at].slot);
         }
         if (w.seen != before or w.closed) {
+            if (w.closed) {
+                for (w.readers.items) |i| try w.wake(c.a, i);
+                w.readers.clearRetainingCapacity();
+            }
             w.closed = false;
             for (w.restless.items) |i| try w.wake(c.a, i);
             w.restless.clearRetainingCapacity();
@@ -358,29 +378,49 @@ pub const Waits = struct {
         c.pending.clearRetainingCapacity();
     }
 
-    fn stall(w: *Waits, c: anytype, i: u32, restless: bool) !void {
+    fn stall(w: *Waits, c: anytype, i: u32, reader: bool) !void {
         w.slots.items[i].state = .waiting;
         try w.stalled.append(c.a, i);
-        if (restless) try w.restless.append(c.a, i);
         const pred = try c.table.resolve(w.slots.items[i].goal.pred);
-        var watch: Watch = .{ .w = w, .table = &c.table, .slot = i };
+        var watch: Watch = .{ .w = w, .table = &c.table, .slot = i, .bodies = reader };
+        defer watch.seen.deinit(c.a);
         _ = try watch.visit(pred);
+        if (reader) try (if (watch.named) &w.readers else &w.restless).append(c.a, i);
     }
 
     const Watch = struct {
         w: *Waits,
         table: *@import("../../types/infer.zig").Table,
         slot: u32,
+        /// Also what the closures and coroutines that it names wait for. Their types do not show it.
+        bodies: bool,
+        named: bool = false,
+        seen: IdMap(T, void) = .empty,
 
         pub fn visit(v: *Watch, t: T) anyerror!T {
-            if (!v.table.ts.flags(t).has_infer) return t;
-            const id = v.table.root(t) orelse return fold.mapChildren(v.table.ts, t, v);
-            const head = try v.w.heads.getOrPut(v.table.a, id);
-            if (!head.found_existing) head.value_ptr.* = end;
-            if (head.value_ptr.* != end and v.w.links.items[head.value_ptr.*].slot == v.slot) return t;
-            try v.w.links.append(v.table.a, .{ .slot = v.slot, .next = head.value_ptr.* });
-            head.value_ptr.* = @intCast(v.w.links.items.len - 1);
-            return t;
+            if (v.table.ts.flags(t).has_infer) if (v.table.root(t)) |id| {
+                const head = try v.w.heads.getOrPut(v.table.a, id);
+                if (!head.found_existing) head.value_ptr.* = end;
+                if (head.value_ptr.* != end and v.w.links.items[head.value_ptr.*].slot == v.slot) return t;
+                try v.w.links.append(v.table.a, .{ .slot = v.slot, .next = head.value_ptr.* });
+                head.value_ptr.* = @intCast(v.w.links.items.len - 1);
+                return t;
+            };
+            if (!v.bodies) return if (v.table.ts.flags(t).has_infer) fold.mapChildren(v.table.ts, t, v) else t;
+            if ((try v.seen.getOrPut(v.table.a, t)).found_existing) return t;
+            switch (v.table.ts.get(t)) {
+                inline .closure, .coroutine_closure => |x| if (v.table.closures.get(x.def)) |own| {
+                    v.named = true;
+                    _ = try v.visit(try v.table.resolve(own.signature.sig));
+                    _ = try v.visit(try v.table.resolve(own.captures));
+                },
+                .coroutine => |x| if (v.table.coroutines.get(x.def)) |own| {
+                    v.named = true;
+                    for ([_]T{ own.resume_ty, own.yield_ty, own.output }) |part| _ = try v.visit(try v.table.resolve(part));
+                },
+                else => {},
+            }
+            return fold.mapChildren(v.table.ts, t, v);
         }
     };
 };
@@ -389,7 +429,7 @@ pub fn solve(c: anytype, final: bool) anyerror!void {
     std.debug.assert(c.table.level == 0);
     const w = &c.waits;
     try w.refill(c);
-    if (w.live == 0) return if (final) w.grounded(c.a);
+    if (w.live == 0) return if (final) w.grounded(c);
     if (w.ready.items.len != 0 or w.stalled.items.len != 0) {
         if (comptime @hasField(@TypeOf(c.q.*), "db")) if (!c.q.db.indexed) return error.MissingImplIndex;
         if (comptime !@hasDecl(@TypeOf(c.q.*), "implsOf")) return error.PredicateFacts;
@@ -405,14 +445,20 @@ pub fn solve(c: anytype, final: bool) anyerror!void {
             if (w.ready.items.len == 0) break;
         } else return error.ObligationDepth;
     }
-    if (final) for (w.slots.items) |slot| {
-        if (slot.state != .done) return c.fault(slot.goal.at, .type_annotations_needed, slot.goal.pred, .err);
-    };
-    if (final) try w.grounded(c.a);
+    if (final) if (try @import("refusal.zig").undecided(c)) |open| return c.fault(open[0], open[1].code, open[1].left, .err);
+    if (final) try w.grounded(c);
 }
 
 fn settle(c: anytype, s: anytype, i: u32) !void {
-    const g = c.waits.slots.items[i].goal;
+    const slot = &c.waits.slots.items[i];
+    const g = slot.goal;
+    // One without variables is proved from a cache, and then owes at its own expression.
+    if (c.ts.flags(try c.table.resolve(g.pred)).has_infer and try c.waits.repeats(c, i)) {
+        slot.state = .done;
+        c.waits.live -= 1;
+        return;
+    }
+    if (comptime @import("builtin").is_test) _ = c.cache.settled.fetchAdd(1, .monotonic);
     const new = c.pending.items.len;
     defer for (c.pending.items[new..]) |*p| {
         p.of = i;
@@ -426,6 +472,7 @@ fn settle(c: anytype, s: anytype, i: u32) !void {
     const special = try @import("closure.zig").prove(c, s, g.pred);
     if (special != null and special.?.status == .yes) try s.oweGoal(try s.table.resolve(g.pred), false);
     const result = special orelse try s.prove(g.pred);
+    slot.ignores = c.table.owed.items.len != mark;
     switch (result.status) {
         .yes => {
             c.waits.slots.items[i].state = .done;
@@ -449,17 +496,7 @@ fn settle(c: anytype, s: anytype, i: u32) !void {
             c.table.owed.shrinkRetainingCapacity(mark);
             // Nobody waits for a variable that this proof made: with its writes, a goal that read a closure
             // would wake itself without end.
-            var kept = moved;
-            for (c.table.journal.items[moved..]) |id| if (id < born) {
-                c.table.journal.items[kept] = id;
-                kept += 1;
-            };
-            c.table.journal.shrinkRetainingCapacity(kept);
-            if (try c.waits.repeats(c, i)) {
-                c.waits.slots.items[i].state = .done;
-                c.waits.live -= 1;
-                return;
-            }
+            try c.table.forget(moved, born);
             try c.waits.stall(c, i, special != null or s.closure_reads != reads);
         },
     }
@@ -521,6 +558,7 @@ fn expand(c: anytype, s: anytype) !void {
         const mark = c.table.owed.items.len;
         defer if (g.owes) place(c, mark, g.at) else c.table.owed.shrinkRetainingCapacity(mark);
         const found = try s.expand(g.pred, &goals) orelse if (try s.split(g.pred, &goals)) solver.Expansion{} else continue;
+        slot.ignores = c.table.owed.items.len != mark;
         slot.state = .done;
         w.live -= 1;
         for (goals.items) |pred| try c.pending.append(c.a, .{ .at = g.at, .pred = try fold.eraseFree(c.ts, pred), .owes = g.owes });
@@ -635,6 +673,16 @@ pub fn deferProjections(c: anytype, at: Expr, term: T) !T {
     return result;
 }
 
+/// Whether the call at `e` goes through a trait such as `Fn`.
+fn overloaded(c: anytype, e: Expr) bool {
+    if (comptime !@hasField(@TypeOf(c.*), "expr_ty")) return false;
+    const x = c.b.exprs[@backingInt(e)];
+    if (x != .call) return false;
+    var t = c.table.shallow(c.expr_ty[@backingInt(x.call.callee)]);
+    while (c.ts.tag(t) == .ref) t = c.table.shallow(c.ts.get(t).ref.ty);
+    return c.ts.tag(t) != .fn_def and c.ts.tag(t) != .fn_ptr;
+}
+
 /// The last `hidden` parameters come from the scope of the call.
 fn arguments(c: anytype, e: Expr, args: hir.Range(Expr), sig: T, receiver: bool, hidden: u32, expected: ?T) anyerror!T {
     const s = c.ts.get(try deferProjections(c, e, sig)).sig;
@@ -645,7 +693,7 @@ fn arguments(c: anytype, e: Expr, args: hir.Range(Expr), sig: T, receiver: bool,
     if (all.len - 1 < outside) return c.fault(e, .argument_count, .err, .err);
     const inputs = all[@intFromBool(receiver) .. all.len - 1 - hidden];
     if (if (s.flags.variadic) args.len < inputs.len else args.len != inputs.len)
-        return c.fault(e, if (s.flags.variadic) .variadic_argument_count else .argument_count, .err, .err);
+        return c.fault(e, if (s.flags.variadic) .variadic_argument_count else if (overloaded(c, e)) .closure_argument_count else .argument_count, .err, .err);
     // `Pin::set(value: P::Target)`: an argument can need the type that the projection has already.
     if (c.ts.flags(sig).has_alias) for (inputs, c.ts.items(c.ts.get(sig).sig.tys)[@intFromBool(receiver)..][0..inputs.len]) |x, declared|
         if (c.ts.tag(declared.term()) == .alias and c.ts.tag(c.table.shallow(x.term())) == .infer) break try solve(c, false);
@@ -729,7 +777,7 @@ fn passArgument(c: anytype, a: Expr, param: T, hint: T) !void {
 /// Such a type is only a hint for a value: `Box::new(if b { f } else { g })` for a `Box<dyn Fn()>`.
 pub fn unsized(c: anytype, t: T) !bool {
     var v = c.table.shallow(t);
-    for (0..64) |_| switch (c.ts.get(v)) {
+    for (0..recursion.of(c.q)) |_| switch (c.ts.get(v)) {
         .prim => |p| return p == .str,
         .slice, .dynamic => return true,
         .tuple => |x| {
@@ -753,7 +801,7 @@ pub fn call(c: anytype, e: Expr, x: @FieldType(hir.Node, "call"), expected: ?T) 
     var callee = if (omitted) try c.hinted(x.callee, expected) else try c.expr(x.callee, null);
     const mark = c.table.owed.items.len;
     defer place(c, mark, e);
-    for (0..64) |_| {
+    for (0..recursion.of(c.q)) |_| {
         callee = try known(c, callee);
         switch (c.ts.get(callee)) {
             .ref => |r| {
@@ -945,7 +993,7 @@ const Chain = struct {
     /// With `x: &M`, `x.f()` can be M's `f(&self)`; with `x: Pin<&M>`, its
     /// `f(self: Pin<&Self>)`. Both come before any trait's method.
     fn below(chain: *Chain, c: anytype, s: anytype, e: Expr, name: ids.Symbol, from: usize, target: T, miss: *assoc.Miss) !?assoc.Candidate {
-        for (from + 1..64) |i| {
+        for (from + 1..@max(from + 1, recursion.of(c.q))) |i| {
             if (i == chain.items.items.len and !(chain.grow(c, s) catch |err| switch (err) {
                 // Only a method further down needs to know.
                 error.AmbiguousDerefTarget => return null,
@@ -979,7 +1027,7 @@ fn select(c: anytype, e: Expr, x: Method, initial: T) !T {
         }
         if (!miss.retry()) break;
     }
-    if (miss.private) return error.PrivateMethod;
+    if (miss.private) return c.fault(e, .private_item, initial, .err);
     return c.fault(e, .no_method, initial, .err);
 }
 
@@ -987,7 +1035,7 @@ const Step = enum { value, shared, mutable, const_ptr };
 const Pick = struct { depth: usize, step: Step, target: T, candidate: assoc.Candidate };
 
 fn pick(c: anytype, s: anytype, e: Expr, name: ids.Symbol, chain: *Chain, miss: *assoc.Miss) !?Pick {
-    for (0..64) |depth| {
+    for (0..recursion.of(c.q)) |depth| {
         const base = chain.items.items[depth];
         const kind = c.ts.get(base);
         if (kind == .infer and kind.infer.kind == .general) return error.InferredMethodReceiver;
@@ -1154,7 +1202,10 @@ test "rust.body method dereferences, probes, borrows and discharges bounds" {
         pub fn written(_: *@This(), _: hir.TyNode, _: @FieldType(typed.Typed.Annotation, "on")) !T {
             return error.UnexpectedAnnotation;
         }
-        pub fn lowered(_: *@This(), _: hir.TyNode) !T {
+        pub fn noted(_: *@This(), _: hir.TyNode, raw: T, _: @FieldType(typed.Typed.Annotation, "on")) !T {
+            return raw;
+        }
+        pub fn lowered(_: *@This(), _: hir.TyNode, _: ?*u32) !T {
             return error.UnexpectedAnnotation;
         }
         pub fn lifetime(_: *@This(), _: @import("../../names/defs.zig").Place) !T {

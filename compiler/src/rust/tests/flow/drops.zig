@@ -66,6 +66,8 @@ test "rust.flow temporaries of a block tail end where the edition says" {
         .{ "fn go(l:*mut i32,_:bool){let x={let a=D(l,1); peek(&D(l,2))}; unsafe{*l=*l*10+x;}}", .{ 128, 128, 218, 218 } },
         .{ "fn go(l:*mut i32,_:bool){let x={let a=D(l,1); peek(&D(l,2))+{let b=D(l,3); peek(&D(l,4))}}; unsafe{*l=*l*10+x;}}", .{ 31436, 31436, 43226, 43226 } },
         .{ "fn go(l:*mut i32,c:bool){let _a=D(l,1); if c {let b=D(l,2); peek(&D(l,3)); peek(&D(l,4)); } else {let b=D(l,5); peek(&D(l,6));}}", .{ 651, 3421, 651, 3421 } },
+        // The head of a `for` keeps nothing for the block whose tail the loop is.
+        .{ "fn go(l:*mut i32,c:bool){let _a=D(l,1); for _ in one(&D(l,2)) {peek(&D(l,3)); if c {return}}} struct It(i32); fn one(_:&D)->It{It(1)} enum O<T>{#[lang=\"None\"] None,#[lang=\"Some\"] Some(T)} #[lang=\"into_iter\"] fn start(x:It)->It{x} #[lang=\"next\"] fn step(x:&mut It)->O<i32>{if x.0==0 {O::None} else {x.0=0; O::Some(1)}}", .{ 321, 321, 321, 321 } },
         .{ "fn go(l:*mut i32,c:bool){let a=D(l,1); match if c {E::One(D(l,2))} else {E::No} {E::One(d)=>{peek(&D(l,3)); drop(d)}, E::Two(..)=>{}, E::No=>{}}}", .{ 1, 321, 1, 321 } },
         .{ "fn go(l:*mut i32,c:bool){inner(l,c); unsafe{*l=*l*10+7;}} fn inner(l:*mut i32,c:bool)->i32{let a=D(l,1); peek(&D(l,2))}", .{ 127, 127, 217, 217 } },
         .{ "fn go(l:*mut i32,c:bool){let _a=D(l,1); if let E::Two(..)=(if c {E::Two(D(l,2),D(l,3))} else {E::One(D(l,4))}) {peek(&D(l,5));} else {peek(&D(l,6));} peek(&D(l,7));}", .{ 6471, 52371, 4671, 52371 } },
@@ -103,23 +105,9 @@ test "rust.flow a block follows the edition of the macro that wrote it" {
         .{ "fn go(l:*mut i32){let _a=D(l,1); let x=dep::tail!(D(l,2),{let _b=D(l,3); peek(&D(l,4))}); unsafe{*l=*l*10+x;}}", .{ 32481, 43281, 34281, 43281 } },
         .{ "fn go(l:*mut i32){inner(l);} fn inner(l:*mut i32)->i32{let _g=D(l,1); dep::tail!(D(l,2),peek(&D(l,3)))}", .{ 213, 231, 321, 321 } },
     }) |row| {
-        for ([_][2]Edition{ .{ .rust2021, .rust2021 }, .{ .rust2021, .rust2024 }, .{ .rust2024, .rust2021 }, .{ .rust2024, .rust2024 } }, @as([4]i32, row[1])) |editions, expected| rows.check(across(macros, "#![no_main] use dep::{D,peek,Drop}; " ++ row[0] ++ end, editions, expected));
+        for ([_][2]Edition{ .{ .rust2021, .rust2021 }, .{ .rust2021, .rust2024 }, .{ .rust2024, .rust2021 }, .{ .rust2024, .rust2024 } }, @as([4]i32, row[1])) |editions, expected| rows.check(@import("../programs.zig").expectAcross(macros, "#![no_main] use dep::{D,peek,Drop}; " ++ row[0] ++ end, editions, expected));
     }
     try rows.end();
-}
-fn across(dep: []const u8, src: []const u8, editions: [2]@import("../../ids.zig").Edition, expected: i32) !void {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var s = try @import("../../session.zig").Session.init(a, &.{});
-    var product: @import("../../mono/mod.zig").Product = .{ .cfg = &.{.{ .key = "target_has_atomic", .value = "128" }} };
-    errdefer std.debug.print("{t} {t}: {s} fault {?s}\n", .{ editions[0], editions[1], src, product.fault });
-    const compile = @import("../../compile.zig");
-    const macros = try compile.add(&s, dep, &product, editions[0], &.{});
-    try compile.onTop(a, &s, src, null, &product, editions[1], &.{.{ .name = "dep", .crate = macros }});
-    var code = try @import("../../code/native_test.zig").publish(a, &product.module);
-    defer code.deinit();
-    try std.testing.expectEqual(expected, (try code.getFn(*const fn () callconv(.c) i32, 0))());
 }
 
 // Each number is the order of the drops as rustc runs them, one digit each.

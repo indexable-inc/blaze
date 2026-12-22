@@ -113,6 +113,11 @@ test "rust.code naked functions and global assembly are their text" {
             "extern \"C\" fn inc(x:i32)->i32{x+1} #[unsafe(naked)] extern \"C\" fn go(x:i32)->i32{{naked_asm!(\".p2align 4\n .cfi_escape 0x0f, /* expression */ 5\n b {}\", sym inc);}} fn f()->i32{let p:extern \"C\" fn(i32)->i32=go; p(36)}",
             "extern \"C\" fn inc(x:i32)->i32{x+1} #[unsafe(naked)] extern \"C\" fn go(x:i32)->i32{{naked_asm!(\".p2align 4\n .cfi_escape 0x0f, /* expression */ 5\n jmp {}\", sym inc);}} fn f()->i32{let p:extern \"C\" fn(i32)->i32=go; p(36)}",
         },
+        // The address of a place that starts another function, which a foreign static names.
+        .{
+            "global_asm!(\".globl " ++ us ++ "go\", \"" ++ us ++ "go:\", \"adr x9, 2f\", \"br x9\", \"2:\", \".globl " ++ us ++ "mid\", \".alt_entry " ++ us ++ "mid\", \"" ++ us ++ "mid:\", \"mov w0, #30\", \"ret\"); #[lang=\"drop\"] trait Dispose {} extern \"C\"{fn go()->i32; static mid:[u8;0];} union U{a:*const [u8;0],b:extern \"C\" fn()->i32} fn f()->i32{unsafe{let u=U{a:&raw const mid}; go()+(u.b)()-23}}",
+            "global_asm!(\".globl " ++ us ++ "go\", \"" ++ us ++ "go:\", \"lea rax, [rip + 2f]\", \"jmp rax\", \"2:\", \".globl " ++ us ++ "mid\", \".alt_entry " ++ us ++ "mid\", \"" ++ us ++ "mid:\", \"mov eax, 30\", \"ret\"); #[lang=\"drop\"] trait Dispose {} extern \"C\"{fn go()->i32; static mid:[u8;0];} union U{a:*const [u8;0],b:extern \"C\" fn()->i32} fn f()->i32{unsafe{let u=U{a:&raw const mid}; go()+(u.b)()-23}}",
+        },
         // Two functions that call each other's block, one name for a start with another, and a Rust function by its name.
         .{
             "global_asm!(\".text\", \".globl " ++ us ++ "one, " ++ us ++ "uno\", \".p2align 2\", \"" ++ us ++ "one:\", \"" ++ us ++ "uno:\", \"add w0, w0, #{}\", \"b " ++ us ++ "two\", \".globl " ++ us ++ "unused\", \"" ++ us ++ "unused:\", \"b " ++ us ++ "nowhere\", const 1+1); global_asm!(\".globl " ++ us ++ "two\", \"" ++ us ++ "two:\", \"cbz w0, 2f\", \"b " ++ us ++ "three\", \"2: ret\"); #[unsafe(no_mangle)] extern \"C\" fn three(x:i32)->i32{x*3} extern \"C\"{fn one(x:i32)->i32; fn uno(x:i32)->i32; safe fn two(x:i32)->i32;} fn f()->i32{unsafe{one(10)+uno(-2)+two(0)+1}}",
