@@ -40,6 +40,7 @@ pub const Emitted = struct {
     rodata: []const types.RodataPatch,
     globals: []const types.GlobalPatch,
     externs: []const types.ExternPatch,
+    landings: []const types.Landing = &.{},
 };
 
 fn regs(comptime list: []const u6) u64 {
@@ -141,6 +142,7 @@ pub fn input(a: std.mem.Allocator, f: *const ssa.Function, mode: types.CodegenMo
         .starts = e.starts,
         .jumps = jumps,
         .patches = try relocations(a, e),
+        .landings = e.landings,
         .masks = masks,
         .abi = abi,
         .entry_sp = allocation.frame_size,

@@ -28,6 +28,8 @@ pub const CodegenError = error{
     FrameTooLarge,
     TooManyCallArgs,
     UnsupportedOp,
+    /// A call has a landing pad, and nothing writes the tables that lead the unwinder to it.
+    NoUnwindTables,
     UnallocatedValue,
     WrongAllocation,
     WrongPeephole,
@@ -129,6 +131,8 @@ pub const LocTag = common.LocTag;
 pub const Loc = common.Loc;
 
 pub const CallPatch = common.CallPatch;
+
+pub const Landing = common.Landing;
 
 pub const FnAddrPatch = common.FnAddrPatch;
 

@@ -58,6 +58,7 @@ pub fn patch(b: *Bytes, end: usize, target: usize) CodegenError!void {
 pub const FunctionCode = struct {
     bytes: Bytes = .empty,
     refs: std.ArrayListUnmanaged(Relocation) = .empty,
+    landings: std.ArrayListUnmanaged(common.Landing) = .empty,
     frame: CodegenError!u32 = undefined,
 };
 
@@ -78,6 +79,7 @@ const Batch = struct {
     fn emit(self: *const Batch, a: Allocator, i: usize) void {
         const result = &self.results[i];
         result.frame = self.lower(a, &self.module.functions.items[i], self.mode, result);
+        if (result.landings.items.len != 0) result.frame = if (result.frame) |_| error.NoUnwindTables else |err| err;
     }
 };
 
@@ -101,6 +103,7 @@ pub fn compile(a: Allocator, m: *const ssa.Module, mode: CodegenMode, lower: Com
     defer for (results) |*result| {
         result.bytes.deinit(backing);
         result.refs.deinit(backing);
+        result.landings.deinit(backing);
     };
     const order = try a.alloc(usize, if (parallel) count else 0);
     defer a.free(order);

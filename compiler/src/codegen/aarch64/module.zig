@@ -32,6 +32,7 @@ const FnCompiled = struct {
     rodata: std.ArrayListUnmanaged(RodataPatch) = .empty,
     globals: std.ArrayListUnmanaged(GlobalPatch) = .empty,
     externs: std.ArrayListUnmanaged(ExternPatch) = .empty,
+    landings: std.ArrayListUnmanaged(types.Landing) = .empty,
     is_leaf: bool = true,
     frame: CodegenError!u32 = undefined,
     clobber_mask: u32 = FULL_CALLER_SAVED,
@@ -41,6 +42,8 @@ const FnCompiled = struct {
     }
     fn summarize(r: *const FnCompiled, masks: []const u32) u32 {
         if (r.words.items.len == 0 or r.externs.items.len != 0) return FULL_CALLER_SAVED;
+        // A return through a landing pad passed the unwinder, which keeps none of them.
+        if (r.landings.items.len != 0) return FULL_CALLER_SAVED;
         var mask = computeArm64ClobberMask(r.words.items);
         // Before relocation direct BLs and address materializations are NOPs.
         // Real BLR and SVC instructions already saturate the decoder's mask.
@@ -85,7 +88,8 @@ const CompileBatch = struct {
         const result = &batch.results[idx];
         const arena = batch.arenas[id].allocator();
         result.* = .{};
-        result.frame = compileFunction(arena, core.allocator(), arena, f, batch.mode, batch.cpu, batch.ipra.callee_clobbers, &result.words, &result.calls, &result.addresses, &result.rodata, &result.globals, &result.externs);
+        result.frame = compileFunction(arena, core.allocator(), arena, f, batch.mode, batch.cpu, batch.ipra.callee_clobbers, &result.words, &result.calls, &result.addresses, &result.rodata, &result.globals, &result.externs, &result.landings);
+        if (result.landings.items.len != 0) result.frame = if (result.frame) |_| error.NoUnwindTables else |err| err;
         if (batch.ipra.callee_clobbers) |masks| result.clobber_mask = result.summarize(masks);
     }
 

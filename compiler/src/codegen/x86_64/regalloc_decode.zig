@@ -23,6 +23,7 @@ pub const Emitted = struct {
     exit: usize,
     frame: u32,
     alignment: u32,
+    landings: []const common.Landing = &.{},
     pub const Edge = struct { end: usize, block: ?u32 };
 };
 
@@ -117,6 +118,7 @@ pub fn input(a: std.mem.Allocator, f: *const ssa.Function, kind: Convention, loc
         .marks = e.marks,
         .starts = starts,
         .jumps = jumps.items,
+        .landings = e.landings,
         .patches = .{ .call = calls.items, .fn_ptr = functions.items, .str_ptr = data.items, .global_addr = globals.items, .extern_addr = externs.items },
         .abi = abi,
         .entry_sp = top + link,
