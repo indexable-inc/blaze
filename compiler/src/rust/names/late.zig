@@ -223,7 +223,7 @@ const Walk = struct {
             if (w.c.candidate(w.owner, k.name, .values)) |r| {
                 if (r == .def) {
                     const row = w.c.row(r.def);
-                    if (row.kind == .const_ or row.kind == .assoc_const or row.kind == .constructor or row.kind == .variant) return w.set(r);
+                    if (row.kind == .const_ or row.kind == .assoc_const or row.kind == .param_const or row.kind == .constructor or row.kind == .variant) return w.set(r);
                 }
             }
         }

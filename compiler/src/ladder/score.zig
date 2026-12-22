@@ -9,7 +9,7 @@ const Io = std.Io;
 const A = std.mem.Allocator;
 const S = []const u8;
 const rungs = [_]Rung{ .graph, .lex, .syntax, .names, .items, .bodies, .flow, .code };
-const units = std.EnumArray(Rung, S).init(.{ .graph = "roots", .lex = "files", .syntax = "files", .names = "paths", .items = "defs", .bodies = "bodies", .flow = "bodies", .code = "instances", .run = "programs" });
+const units = std.EnumArray(Rung, S).init(.{ .graph = "roots", .lex = "files", .syntax = "files", .names = "paths", .items = "defs", .bodies = "bodies", .flow = "bodies", .code = "instances", .run = "programs", .reject = "errors" });
 
 const Blocker = struct {
     rung: Rung,
@@ -82,12 +82,12 @@ pub const Report = struct {
             // An item can be answered and still break a rule, so its rows decide, not the answers.
             const good = switch (rung) {
                 .items, .bodies, .flow => ok,
-                .lex, .syntax, .graph, .names, .code, .run => sum.done,
+                .lex, .syntax, .graph, .names, .code, .run, .reject => sum.done,
             };
             const known = good + marks.get(.gap) + marks.get(.wrong);
             const blocked = switch (rung) {
                 .items, .bodies, .flow, .code => sum.total -| known,
-                .lex, .syntax, .graph, .names, .run => marks.get(.blocked),
+                .lex, .syntax, .graph, .names, .run, .reject => marks.get(.blocked),
             };
             try w.print("{t:<8}{s:<10}{t:<8}{d:>9}{d:>8}{d:>8}{d:>9}{d:>10}{d:>5}/{d:<3}{d:>11}  ", .{ rung, units.get(rung), group, good, marks.get(.gap), marks.get(.wrong), blocked, sum.total, clean, roots.count(), sum.ns / std.time.ns_per_ms });
             if (previous != null) try w.print("{d}\n", .{clean_before}) else try w.writeAll("-\n");
