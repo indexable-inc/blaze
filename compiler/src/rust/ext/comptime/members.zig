@@ -183,6 +183,22 @@ pub fn reflectable(ts: ty.Types, q: anytype, t: T) !?bool {
 /// value for all of them. Null when the goal concerns no loop.
 pub fn prove(s: anytype, input: T) anyerror!?solver.Result {
     const loops = &s.table.loops;
+    const before = loops.culprit;
+    const result = try each(s, input) orelse return null;
+    if (result.status != .no or s.ts.tag(input) != .is_projection) return result;
+    const p = s.ts.get(input).is_projection;
+    if (p.regions != 0 or p.term.sort != .ty) return result;
+    // Members can disagree on an associated type. Until unrolling it is only itself.
+    const tr = s.q.parent(p.def) orelse return error.MissingProjectionParent;
+    const n = (try s.q.generics(tr)).count();
+    const bound = try each(s, try s.traitGoal(tr, try s.ts.list(s.ts.items(p.args)[0..n]))) orelse return result;
+    if (bound.status != .yes) return bound;
+    loops.culprit = before;
+    return try s.itself(try s.table.resolve(input));
+}
+
+fn each(s: anytype, input: T) anyerror!?solver.Result {
+    const loops = &s.table.loops;
     const g = try s.table.resolve(input);
     if (!s.ts.flags(g).has_param) return null;
     // A container can depend on an outer member that the goal does not name.

@@ -345,18 +345,15 @@ pub fn Solver(comptime Q: type) type {
             if (ts.flags(args).has_alias) {
                 var normalized = args;
                 const answer = try s.normalize(&normalized);
-                if (answer.status == .yes) {
-                    // What is left unchanged are aliases that nothing here defines.
-                    if (normalized != try s.table.resolve(args)) {
-                        switch (kind) {
-                            inline .is_trait, .is_projection => |*p| p.args = normalized,
-                            else => unreachable,
-                        }
-                        return s.prove(try ts.make(kind));
+                if (answer.status != .yes) return answer;
+                // What is left unchanged are aliases that nothing here defines.
+                if (normalized != try s.table.resolve(args)) {
+                    switch (kind) {
+                        inline .is_trait, .is_projection => |*p| p.args = normalized,
+                        else => unreachable,
                     }
-                    // A bound can prove `T: Tr` and leave `T::Out` without a value.
-                    // It then equals only itself, and the type around it decides.
-                } else if (answer.status != .no or ts.flags(args).has_infer or ts.tag(t) == .alias) return answer;
+                    return s.prove(try ts.make(kind));
+                }
             }
             const tr = switch (kind) {
                 .is_trait => |p| p.trait,
