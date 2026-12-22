@@ -219,6 +219,18 @@ pub const all = [_]Program{
     \\    (h ^ h >> 7 ^ h >> 14 ^ h >> 21) as i32 & 127
     \\}
     },
+    .{ .name = "c_literal", .body =
+    \\use core::ffi::{CStr, c_char};
+    \\unsafe extern "C" { fn strlen(s: *const c_char) -> usize; }
+    \\const HELD: &CStr = c"held";
+    \\fn at(s: &CStr, i: usize) -> u32 { unsafe { *s.as_ptr().wrapping_add(i) as u8 as u32 } }
+    \\fn size(s: &CStr) -> u32 { (s as *const CStr as *const [u8]).len() as u32 }
+    \\fn run() -> i32 {
+    \\    let short = c"ab\xffd";
+    \\    let n = unsafe { strlen(short.as_ptr()) + strlen(c"".as_ptr()) * 3 + strlen(HELD.as_ptr()) } as u32;
+    \\    (at(short, 2) ^ at(short, 4) ^ at(HELD, 3) << 1 ^ n << 2 ^ size(short) << 3 ^ size(c"") << 5 ^ size(HELD)) as i32 & 127
+    \\}
+    },
     .{ .name = "bits", .body =
     \\macro_rules! mix { ($h:ident: $($t:ty),*) => { $({
     \\    let mut x = 1 as $t;
