@@ -630,7 +630,8 @@ const FieldMap = IdMap(FieldKey, u32);
 
 pub fn fields(c: anytype, d: ids.Def) ![]const ids.Def {
     const adt = try c.q.adt(d);
-    if (adt.kind == .enum_) return error.EnumProjection;
+    // Only a match names a variant's field.
+    if (adt.kind == .enum_) return &.{};
     return indexFields(c, d, adt.variants[0].fields);
 }
 

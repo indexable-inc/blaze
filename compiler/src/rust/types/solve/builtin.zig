@@ -446,8 +446,11 @@ fn callable(s: anytype, item: query.LangItem, k: ty.Kind, goal: Term, args: []co
         var value = out;
         const answer = try s.normalize(&value);
         if (answer.status != .yes) return answer;
-        const target = p.is_projection.term.term();
-        return check(try relate.eq(s.table, if (erased) try fold.erase(s.ts, target) else target, value), goal);
+        var target = p.is_projection.term.term();
+        if (erased) target = try fold.erase(s.ts, target);
+        const expected = try s.normalize(&target);
+        if (expected.status != .yes) return expected;
+        return check(try relate.eq(s.table, target, value), goal);
     }
     return yes;
 }
