@@ -101,8 +101,9 @@ pub fn Cache(comptime Q: type) type {
                 },
                 .coroutine => return error.GapCoroutineState,
                 .alias => return error.GapUnnormalizedAlias,
-                .arbitrary_int => return error.GapArbitraryIntegerLayout,
+                .arbitrary_int => |v| return @import("../ext/types/widths.zig").integer(v.value.bits, v.value.signed),
                 .pattern => return self.pattern(t),
+                .via => |v| return self.get(v.ty),
                 .param, .placeholder, .infer => return error.GapNonMonomorphicLayout,
                 .err => return error.Reported,
                 .re_infer, .re_static, .re_erased, .re_param, .re_bound, .re_placeholder, .ct_param, .ct_int, .ct_tree, .ct_str, .ct_unevaluated, .ct_infer, .list, .sig, .is_trait, .is_projection, .outlives_region, .outlives_ty, .const_has_type, .exists_trait, .exists_projection, .exists_auto => return error.NotAType,
@@ -245,7 +246,7 @@ pub fn Cache(comptime Q: type) type {
                 },
                 .ptr, .ref, .array, .fn_ptr, .fn_def, .closure, .coroutine, .coroutine_closure => return .none,
                 .arbitrary_int => return .none,
-                .pattern => |p| return self.metadata(p.ty),
+                inline .pattern, .via => |p| return self.metadata(p.ty),
                 .alias, .param, .placeholder, .infer => return error.GapUnknownMetadata,
                 .err => return error.Reported,
                 .re_infer, .re_static, .re_erased, .re_param, .re_bound, .re_placeholder, .ct_param, .ct_int, .ct_tree, .ct_str, .ct_unevaluated, .ct_infer, .list, .sig, .is_trait, .is_projection, .outlives_region, .outlives_ty, .const_has_type, .exists_trait, .exists_projection, .exists_auto => return error.NotAType,
@@ -386,6 +387,10 @@ test "rust.layout generic substitution, recursive pointers and rejected cycles" 
     try t.expectError(error.GapForeignSize, cache.get(foreign_ty));
     try t.expectEqual(8, (try cache.get(address)).size);
     try t.expectError(error.GapNonMonomorphicLayout, cache.get(param));
+}
+
+test {
+    _ = @import("../ext/types/widths.zig");
 }
 
 test "rust.layout pattern types leave the values outside their ranges free" {

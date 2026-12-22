@@ -73,6 +73,7 @@ fn numericCandidate(c: anytype, s: anytype, tr: Def, self: T, pred: T) !bool {
 
 fn possibleHead(c: anytype, env: T, tr: Def, self: T) !bool {
     const Key = @import("../../items/query.zig").SelfKey;
+    if (c.ts.tag(self) == .via) return true;
     const key = Key.of(c.ts, self);
     if (key == .dynamic or c.q.langOf(tr) != null or (try c.q.trait(tr)).flags.auto) return true;
     if (key == .any) {
