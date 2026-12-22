@@ -260,13 +260,15 @@ pub fn Context(comptime Q: type) type {
         /// A function's own arguments follow from the pointer that it became.
         fn lateCasts(c: *C) anyerror!void {
             for (c.late_casts.items) |x| {
-                // What the defaults settled can still name the target.
-                if (c.ts.tag(c.table.shallow(x.target)) == .infer) try calls.solve(c, false);
+                // What the defaults settled can still name both types.
+                if (c.ts.tag(c.table.shallow(x.target)) == .infer or c.ts.tag(c.table.shallow(x.source)) == .infer) try calls.solve(c, false);
                 const from = c.table.shallow(x.source);
                 const to = c.table.shallow(x.target);
                 const k = c.ts.get(to);
                 // Nothing coerces the operand after this, so a target named later would go unchecked.
                 if (k == .infer and k.infer.kind == .general) return c.fault(x.value, .type_annotations_needed, to, .err);
+                // The target says nothing of the operand: `v.into() as String` does not choose the impl.
+                if (c.ts.tag(from) == .infer and c.ts.get(from).infer.kind == .general) return c.fault(x.value, .type_annotations_needed, from, .err);
                 if (coerces(k)) _ = try castInto(c, x.value, from, to) else if (k == .ptr) try c.pointee(x.cast, from, to);
             }
             for (c.nested.items) |child| {
@@ -295,7 +297,7 @@ pub fn Context(comptime Q: type) type {
             _ = if (element or y == .slice and x == .array) try types.relate.eq(&c.table, x.array.elem, if (y == .slice) y.slice.elem else to) else try types.relate.eq(&c.table, from, to);
         }
         /// Whether a cast to this type is always a coercion: `x.as_ref() as &str` says what `as_ref` gives.
-        /// Such a cast is coerced once, where it is checked or in `lateCasts`; the end judges only the others.
+        /// `lateCasts` coerces it, once all else is decided; the end judges only the others.
         pub fn coerces(to: ty.Kind) bool {
             return switch (to) {
                 .ref, .fn_ptr, .adt, .array, .tuple, .param => true,
@@ -304,18 +306,15 @@ pub fn Context(comptime Q: type) type {
             };
         }
 
-        /// Whether a cast to `t` leaves what it points at to the uses: `Box::new(f) as Box<_>` can still become a `Box<dyn Read>`.
-        fn leaves(c: *C, target: T) bool {
-            const to = c.table.shallow(target);
-            const inner = switch (c.ts.get(to)) {
-                .ref => |r| r.ty,
-                .adt => |x| for (c.ts.items(x.args)) |arg| {
-                    if (arg.sort == .ty) break arg.term();
-                } else return false,
+        /// Whether the target of a cast is a hint for its operand. It is for the elements of an array and for a
+        /// closure (a number: `castLiteral`), not for a part behind a borrow or a call: `&[1, 2] as &[u8]` has settled on `i32` by then.
+        fn tells(c: *C, value: E) bool {
+            var e = value;
+            while (true) switch (c.b.exprs[@backingInt(e)]) {
+                .block => |x| e = x.tail.unwrap() orelse return false,
+                .array, .closure => return true,
                 else => return false,
             };
-            const k = c.ts.get(c.table.shallow(inner));
-            return k == .infer and k.infer.kind == .general;
         }
 
         fn castInto(c: *C, value: E, from: T, to: T) anyerror!T {
@@ -604,24 +603,12 @@ pub fn Context(comptime Q: type) type {
                 .method => |x| return calls.method(c, e, x, expected),
                 .cast => |x| {
                     const target = try c.written(x.ty, .{ .expr = e });
-                    if (coerces(c.ts.get(try calls.known(c, target)))) {
-                        // `Arc::downgrade(a) as Weak<dyn Tr>`: the call gives its own type, which the cast converts.
-                        const own = switch (c.b.exprs[@backingInt(x.value)]) {
-                            .call, .method => !omitted.omitted(c.b, x.value),
-                            else => false,
-                        };
-                        const open = c.leaves(target);
-                        const source = try c.hinted(x.value, if (own or open) null else target);
-                        if (!open) return castInto(c, x.value, source, target);
-                        try c.late_casts.append(c.a, .{ .cast = e, .value = x.value, .source = source, .target = target });
-                        return target;
-                    }
-                    const source = try c.expr(x.value, null);
+                    const source = try c.hinted(x.value, if (c.tells(x.value)) target else null);
                     const right = c.ts.get(c.table.shallow(target));
                     try ops.castLiteral(c, x.value, source, target);
                     const left = c.ts.get(c.table.shallow(source));
                     const open = right == .ptr and (c.ts.flags(target).has_infer or c.ts.flags(source).has_infer);
-                    if (open or left == .infer or right == .infer) try c.late_casts.append(c.a, .{ .cast = e, .value = x.value, .source = source, .target = target });
+                    if (open or left == .infer or right == .infer or coerces(right)) try c.late_casts.append(c.a, .{ .cast = e, .value = x.value, .source = source, .target = target });
                     return target;
                 },
                 .block => |x| {

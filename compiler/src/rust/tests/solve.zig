@@ -1810,6 +1810,20 @@ test "rust.body a cast that only a coercion can make says what its operand is" {
     t.row("fn f(s:&S)->&u32{s.a() as &u32}", .unsatisfied_bound);
     t.row("fn f(){let x=&[] as &[u8];}", null);
     t.row("fn f()->*const u8{&[] as *const _}", null);
+    // The target is a hint for the elements of an array and for a closure alone, and the numbers settle before the cast.
+    t.row("fn f(){[1,2] as [u8;2];}", null);
+    t.row("fn f(){let x={[[1],[2]]} as [[u8;1];2];}", null);
+    t.row("fn f(){&[1u8,2] as &[u8];}", null);
+    t.row("fn f(){let x:&[u8]=&[1,2];}", null);
+    t.row("fn f(){&[1,2] as &[u8];}", .non_primitive_cast);
+    t.row("fn f(){let x=&[1,2] as &[_]; g(x)} fn g(x:&[u8]){}", .non_primitive_cast);
+    t.row("fn f(){let x=&[1u8,2] as &[_]; g(x)} fn g(x:&[u8]){}", null);
+    t.row("fn f(){(1u32,2u8) as (_,u8);}", null);
+    t.row("fn f(){(1u32,2) as (_,u8);}", .non_primitive_cast);
+    t.row("fn f(){R::<_,()>::Ok(1) as R<u8,()>;}", .non_primitive_cast);
+    t.row("fn f(){(|x|{let y:u8=x; x}) as fn(u8)->u8;}", null);
+    t.row("fn f()->u8{d() as u8} fn d<T>()->T{loop{}}", .type_annotations_needed);
+    t.row("fn f(){d() as S;} fn d<T>()->T{loop{}}", .type_annotations_needed);
     t.row("fn f(){let _=&[] as *const u8;}", null);
     t.row("fn f(x:&[u8;2])->*const u8{x as &_ as *const u8}", null);
     t.row("fn f(x:&[u8;2])->*const u16{x as &_ as *const u16}", .invalid_cast);
