@@ -267,7 +267,7 @@ pub fn compute(q: *Worker, d: Def) query.Error!query.Stored {
                 var expects: std.ArrayList(Checked.Kept.Expect) = .empty;
                 try expected(q, room.arena.allocator(), d, &expects);
                 if (q.db.passing) |passing| switch (passing.until) {
-                    .readers => |judged| kept.owed = .init(owing(q, d, b, judged[d.crate]).bits),
+                    .readers => |r| kept.owed = .init(owing(q, d, b, r.judged[d.crate]).bits),
                     .file => {},
                 };
                 kept.expects = try q.a.dupe(Checked.Kept.Expect, expects.items);
