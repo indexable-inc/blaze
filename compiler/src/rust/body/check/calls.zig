@@ -250,14 +250,13 @@ pub const Waits = struct {
     }
 
     /// Whether an equal goal answers for this one from now on.
-    fn repeats(w: *Waits, c: anytype, i: u32) !bool {
+    fn repeats(w: *Waits, c: anytype, i: u32, pred: T) !bool {
         const goal = w.slots.items[i].goal;
         // A value that is written as a projection has to be normalized first: the proof does it.
         switch (c.ts.get(goal.pred)) {
             .is_projection => |p| if (c.ts.flags(p.term.term()).has_alias) return false,
             else => {},
         }
-        const pred = try c.table.resolve(goal.pred);
         var key = pred;
         const value: ?T = switch (c.ts.get(pred)) {
             .is_projection => |p| if (p.regions == 0 and p.term.sort == .ty) blk: {
@@ -453,7 +452,8 @@ fn settle(c: anytype, s: anytype, i: u32) !void {
     const slot = &c.waits.slots.items[i];
     const g = slot.goal;
     // One without variables is proved from a cache, and then owes at its own expression.
-    if (c.ts.flags(try c.table.resolve(g.pred)).has_infer and try c.waits.repeats(c, i)) {
+    const pred = try c.table.resolve(g.pred);
+    if (c.ts.flags(pred).has_infer and try c.waits.repeats(c, i, pred)) {
         slot.state = .done;
         c.waits.live -= 1;
         return;
