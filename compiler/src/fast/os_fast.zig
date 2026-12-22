@@ -500,6 +500,9 @@ pub const sharedCacheRange = if (os != .macos) @compileError("only macOS has a s
     extern "c" fn _dyld_get_shared_cache_range(size: *usize) ?*const anyopaque;
 }._dyld_get_shared_cache_range;
 pub extern "c" fn sysctlbyname(name: [*:0]const u8, oldp: ?*anyopaque, oldlenp: *usize, newp: ?*const anyopaque, newlen: usize) c_int;
+/// `which` 0 is a process, and `who` 0 is this one. Every program that it starts inherits the priority.
+pub extern "c" fn getpriority(which: c_int, who: c_uint) c_int;
+pub extern "c" fn setpriority(which: c_int, who: c_uint, priority: c_int) c_int;
 pub extern "c" fn siglongjmp(*[32]u64, c_int) noreturn;
 pub extern "c" fn posix_spawn(pid: *c_int, path: [*:0]const u8, actions: ?*anyopaque, attr: ?*anyopaque, argv: [*]const ?[*:0]const u8, envp: [*]const ?[*:0]const u8) c_int;
 pub extern "c" fn waitpid(pid: c_int, status: *c_int, options: c_int) c_int;
