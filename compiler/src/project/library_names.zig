@@ -34,12 +34,14 @@ pub const Image = heap_image.Image(Root, sources.names_errors || usual_errors, 0
 pub fn plan(a: A, io: std.Io, dir: S, o: graph.Options) !front.Plan {
     const previous = files.enter(.{ .io = io, .roots = &.{dir} });
     defer _ = files.enter(previous);
-    var p = front.Names.sysroot(a, io, dir, o, files.Reader.read) catch |err| {
-        Io.Dir.cwd().access(io, dir, .{}) catch |e| if (e == error.FileNotFound) return error.MissingLibrarySource;
-        return err;
-    };
+    try present(io, dir);
+    var p = try front.Names.sysroot(a, io, dir, o, files.Reader.read);
     p.scoring = true;
     return p;
+}
+
+fn present(io: Io, dir: S) !void {
+    Io.Dir.cwd().access(io, dir, .{}) catch |err| return if (err == error.FileNotFound) error.MissingLibrarySource else err;
 }
 
 /// The crates in memory.
@@ -98,6 +100,7 @@ pub const Place = struct {
     /// `scripts` names what makes the outputs of the library's scripts; which there are is in `Root.uses`. Taken
     /// before the library is read, so what changes meanwhile has another key at the next build.
     pub fn of(a: A, io: Io, home: S, dir: S, o: graph.Options, scripts: S) !Place {
+        try present(io, dir);
         var h = std.crypto.hash.Blake3.init(.{});
         h.update("library names 2");
         // Not the program: another one with the same sources writes the same image.
@@ -223,6 +226,7 @@ test "rust.mono the key of the library's names holds every input" {
     }
     const one = try tmp.dir.realPathFileAlloc(t.io, "one", a);
     try t.expectError(error.MissingLibrarySource, plan(a, t.io, try std.fs.path.join(a, &.{ one, "absent" }), .{}));
+    try t.expectError(error.MissingLibrarySource, Place.of(a, t.io, "/", try std.fs.path.join(a, &.{ one, "absent" }), .{}, ""));
     var seen: std.array_hash_map.Auto(heap_image.Key, void) = .empty;
     const key = struct {
         fn key(mem: A, dir: S, o: graph.Options, scripts: S) !heap_image.Key {
