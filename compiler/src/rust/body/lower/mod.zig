@@ -25,6 +25,7 @@ pub const Error = A.Error || error{
     UnresolvedPath,
     MissingBinding,
     MissingDefinition,
+    InvalidLegacyConsts,
     QualifiedPath,
     GenericArguments,
     UnexpandedMacro,
@@ -501,6 +502,32 @@ fn Builder(comptime Names: type) type {
                 try b.capabilities.append(b.a, .{ .call = e, .value = try b.push(i, .{ .local = l }), .scope = s.depth });
             return e;
         }
+        /// `f(v, 0)` where the callee's crate says that the 0 is `f::<0>(v)`.
+        fn legacyCall(b: *B, i: I, x: @FieldType(t.Node, "expr_call")) Error!?E {
+            var buf: [16]u8 = undefined;
+            const legacy = try @import("../../names/legacy.zig").of(b.names, b.placeOf(x.callee), &buf) orelse return null;
+            const nodes = b.tree().list(x.args);
+            const explicit = try b.a.alloc(h.Path.Arg, legacy.positions.len);
+            var filled: usize = 0;
+            for (legacy.positions) |j| if (j < nodes.len) {
+                explicit[filled] = .{ .const_ = try b.child(nodes[j]) };
+                filled += 1;
+            };
+            const callee = try b.expr(x.callee);
+            var path_ = b.exprs.items[@backingInt(callee)].path.*;
+            const groups = try b.a.alloc(h.Path.Args, 1);
+            groups[0] = .{ .segment = 0, .explicit = explicit[0..filled], .inferred_lifetimes = true };
+            path_.args = groups;
+            b.exprs.items[@backingInt(callee)] = .{ .path = try b.pathStore(path_) };
+            const start = try reserve(u32, b.a, &b.words, @intCast(nodes.len - filled));
+            var at: usize = start;
+            for (nodes, 0..) |n, j| if (!legacy.has(j)) {
+                const v = try b.expr(n);
+                b.words.items[at] = @backingInt(v);
+                at += 1;
+            };
+            return try b.call(i, .{ .call = .{ .callee = callee, .args = .{ .start = start, .len = @intCast(at - start) } } });
+        }
         fn with(b: *B, i: I, x: @FieldType(t.Node, "expr_with")) Error!E {
             const tr = b.tree();
             const nodes = tr.list(x.entries);
@@ -560,7 +587,10 @@ fn Builder(comptime Names: type) type {
                 .expr_assign_op => |x| .{ .assign_op = .{ .lhs = try b.expr(x.lhs), .rhs = try b.expr(x.rhs), .op = x.op } },
                 .expr_borrow => |x| .{ .borrow = .{ .value = try b.expr(x.value), .raw = x.raw != .not, .mutability = if (x.raw == .raw_mut or x.mutability == .mut) .mut else .not } },
                 .expr_cast => |x| .{ .cast = .{ .value = try b.expr(x.value), .ty = try b.tyNode(x.ty) } },
-                .expr_call => |x| return b.call(i, .{ .call = .{ .callee = try b.expr(x.callee), .args = try b.sequence(E, x.args, false) } }),
+                .expr_call => |x| {
+                    if (comptime @TypeOf(b.names.*) == @import("../../names/crate.zig").Crate) if (try b.legacyCall(i, x)) |e| return e;
+                    return b.call(i, .{ .call = .{ .callee = try b.expr(x.callee), .args = try b.sequence(E, x.args, false) } });
+                },
                 .expr_method => |x| return b.call(i, .{ .method = .{ .receiver = try b.expr(x.receiver), .name = b.text(x.name), .args_generic = if (x.generics == .none) null else &(try b.genericArgs(x.generics, 0))[0], .args = try b.sequence(E, x.args, false) } }),
                 .expr_field => |x| .{ .field = .{ .value = try b.expr(x.value), .name = try b.fieldName(x.name, x.part) } },
                 .expr_member => |x| .{ .member = .{ .value = try b.expr(x.value), .member = try b.expr(x.member) } },

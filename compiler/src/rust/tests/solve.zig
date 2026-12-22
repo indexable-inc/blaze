@@ -850,3 +850,20 @@ test "rust.body whole methods of axum, clap and hybrid-array" {
     }
     try rows.end();
 }
+
+test "rust.body a call may write const arguments among the values where the callee's crate says so" {
+    const dep = "#[lang=\"sized\"] pub trait S{} #[lang=\"copy\"] pub trait C{} impl C for i32{} #[rustc_legacy_const_generics(1)] pub fn one<const N:i32>(a:u8)->u8{a} #[rustc_legacy_const_generics(0,2)] pub fn two<const A:i32,const B:bool>(a:u8)->u8{a} pub fn none<const N:i32>(a:u8)->u8{a}";
+    var table: Table = .{ .in = .{ .dep = dep } };
+    table.row("fn f()->u8{dep::one(1u8,0)}", null);
+    table.row("fn f()->u8{dep::one(1u8,-1)}", null);
+    table.row("fn f()->u8{dep::one(1u8,1+2)}", null);
+    table.row("fn f<const M:i32>()->u8{dep::one(1u8,M)}", null);
+    table.row("fn f()->u8{dep::one(1u8,K)} const K:i32=3;", null);
+    table.row("fn f()->u8{dep::one::<0>(1u8)}", null);
+    table.row("fn f()->u8{dep::two(4,1u8,true)}", null);
+    table.row("fn f()->u8{dep::two(true,1u8,4)}", error.Reported);
+    table.row("fn f()->u8{dep::one::<0>(1u8,0)}", .argument_count);
+    table.row("fn f()->u8{dep::none(1u8,0)}", .argument_count);
+    table.row("fn f()->u8{one(1u8,0)} #[rustc_legacy_const_generics(1)] fn one<const N:i32>(a:u8)->u8{a}", .argument_count);
+    try table.end();
+}
