@@ -332,6 +332,8 @@ test "rust.body inference learns from every goal that has one answer" {
         "fn f(b:Bytes)->Vec<u16>{b.map(|x| x.into()).collect()}",
         "fn f<I:Iterator>(i:I)->Vec<Flow<I::Item,u8>>{let v=i.map(|x| Flow::Stop(x)).collect(); v}",
         "fn f<I:Iterator>(i:I)->Option<I::Item>{drive(i,|x| Flow::Stop(x)).stop()}",
+        // An impl's header names an alias of the parameter that the result decides.
+        "fn f<A:Ar>(s:&[A::Item])->Small<A>{small(s)} trait Ar{type Item;} struct Small<A:Ar>(A); impl<A:Ar> From<&[A::Item]> for Small<A>{} fn small<T,A:Ar>(t:T)->Small<A> where Small<A>:From<T>{loop{}}",
     };
     const broken = [_][]const u8{
         "fn f(b:Bytes)->Vec<Option<u8>>{b.map(|_| Some(true)).collect()}",

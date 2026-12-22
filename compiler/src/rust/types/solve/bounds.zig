@@ -118,6 +118,26 @@ const Search = struct {
     answer: ?Term = null,
     /// The bounds are those that the alias or object itself declares.
     own: bool = false,
+    /// A projection whose declared value still waits for a variable, and how many there are.
+    open: ?Term = null,
+    opens: usize = 0,
+
+    /// Every declaration that can answer `g`, about `t`: the bounds in scope, then t's own.
+    fn gather(m: *Search, s: anytype, g: Term, t: Term, env: Term) anyerror!?Result {
+        if (env != Term.no_args) if (try m.visit(s, env, g)) |r| return r;
+        if (s.ts.tag(t) != .alias and s.ts.tag(t) != .dynamic) return null;
+        if (m.choice != null and !s.ts.flags(g).has_infer) return null;
+        m.own = true;
+        // `type A: Id<This: Copy>` declares the bound of `<A as Id>::This` on A.
+        var of = t;
+        while (true) {
+            if (try m.visit(s, of, g)) |r| return r;
+            if (m.choice != null or s.ts.tag(of) != .alias or s.ts.get(of).alias.kind != .projection) break;
+            of = s.table.shallow(s.ts.items(s.ts.get(of).alias.args)[0].term());
+            if (s.ts.tag(of) != .alias) break;
+        }
+        return null;
+    }
 
     fn visit(m: *Search, s: anytype, source: Term, g: Term) anyerror!?Result {
         const cache = &s.table.bounds;
@@ -146,10 +166,18 @@ const Search = struct {
             const snap = s.table.snapshot();
             defer s.table.rollback(snap);
             const regional = s.regional;
-            if ((m.own and !try about(s, g, candidate)) or !try matches(s, g, candidate)) {
-                // It fails whatever the lifetimes are.
-                s.regional = regional;
-                continue;
+            switch (if (m.own and !try about(s, g, candidate)) .no else try matches(s, g, candidate)) {
+                .yes => {},
+                .no => {
+                    // It fails whatever the lifetimes are.
+                    s.regional = regional;
+                    continue;
+                },
+                .open => {
+                    m.open = candidate;
+                    m.opens += 1;
+                    continue;
+                },
             }
             const resolved = try s.table.resolve(g);
             if (m.answer != null and m.answer.? != resolved) return root.ambiguous;
@@ -172,22 +200,22 @@ fn lookup(s: anytype, g: Term, t: Term, env: Term) anyerror!?Result {
     var commit = false;
     defer if (commit) s.table.commit(start) else s.table.rollback(start);
     var m: Search = .{};
-    if (env != Term.no_args) if (try m.visit(s, env, g)) |r| return r;
-    if (extra and (m.choice == null or s.ts.flags(g).has_infer)) {
-        m.own = true;
-        // `type A: Id<This: Copy>` declares the bound of `<A as Id>::This` on A.
-        var of = t;
-        while (true) {
-            if (try m.visit(s, of, g)) |r| return r;
-            if (m.choice != null or s.ts.tag(of) != .alias or s.ts.get(of).alias.kind != .projection) break;
-            of = s.table.shallow(s.ts.items(s.ts.get(of).alias.args)[0].term());
-            if (s.ts.tag(of) != .alias) break;
-        }
-    }
+    if (try m.gather(s, g, t, env)) |r| return r;
+    if (m.opens != 0 and (m.choice == null or s.ts.flags(g).has_infer)) return root.ambiguous;
     const selected = m.choice orelse return null;
-    if (!try matches(s, g, selected)) return error.InconsistentBound;
+    if (try matches(s, g, selected) != .yes) return error.InconsistentBound;
     commit = true;
     return root.yes;
+}
+
+/// The value that the only matching bound declares for a projection, where that
+/// value waits for a variable. Commits to the bound's arguments.
+pub fn pending(s: anytype, g: Term, t: Term) anyerror!?Term {
+    var m: Search = .{};
+    if (try m.gather(s, g, t, s.env) != null or m.choice != null or m.opens != 1) return null;
+    const bound = s.ts.get(m.open.?).is_projection;
+    if (!try arguments(s, s.ts.get(g).is_projection.args, bound.args)) return error.InconsistentBound;
+    return bound.term.term();
 }
 
 /// `type A: Id<This: Copy>` says that `<A as Id>::This` is Copy. A bound in scope that makes
@@ -206,15 +234,17 @@ fn about(s: anytype, g: Term, candidate: Term) anyerror!bool {
 
 /// A bound can name an alias that another bound defines:
 /// `T: IntoIterator<Item = u8>` makes `T::IntoIter::Item` a u8.
-fn written(s: anytype, t: Term) anyerror!Term {
-    if (!s.ts.flags(t).has_alias) return t;
+fn written(s: anytype, t: Term) anyerror!Written {
+    if (!s.ts.flags(t).has_alias) return .{ .value = t };
     var value = t;
     const r = s.normalize(&value) catch |err| switch (err) {
-        error.UnevaluatedConstant => return t,
+        error.UnevaluatedConstant => return .{ .value = t },
         else => return err,
     };
-    return if (r.status == .yes) value else t;
+    return if (r.status == .yes) .{ .value = value } else .{ .value = t, .open = r.status == .ambiguous and t.isLocal() };
 }
+
+const Written = struct { value: Term, open: bool = false };
 
 fn arguments(s: anytype, goal: Term, candidate: Term) anyerror!bool {
     if (goal == candidate) return true;
@@ -226,28 +256,33 @@ fn arguments(s: anytype, goal: Term, candidate: Term) anyerror!bool {
         if (!try relate.eq(s.table, s.ts.items(goal)[0].term(), own)) return false;
     }
     if (!s.ts.flags(goal).has_infer and try relate.eq(s.table, goal, candidate)) return true;
-    return relate.eq(s.table, goal, try written(s, candidate));
+    return relate.eq(s.table, goal, (try written(s, candidate)).value);
 }
 
-fn matches(s: anytype, g: Term, candidate: Term) anyerror!bool {
-    if (g == candidate) return true;
+fn matches(s: anytype, g: Term, candidate: Term) anyerror!enum { no, open, yes } {
+    if (g == candidate) return .yes;
     const c = s.ts.get(candidate);
     switch (s.ts.get(g)) {
         .is_trait => |p| {
-            if (c != .is_trait or c.is_trait.trait != p.trait or c.is_trait.polarity != p.polarity) return false;
-            if (p.constness != .not and c.is_trait.constness != .const_ and p.constness != c.is_trait.constness) return false;
-            return arguments(s, p.args, c.is_trait.args);
+            if (c != .is_trait or c.is_trait.trait != p.trait or c.is_trait.polarity != p.polarity) return .no;
+            if (p.constness != .not and c.is_trait.constness != .const_ and p.constness != c.is_trait.constness) return .no;
+            return if (try arguments(s, p.args, c.is_trait.args)) .yes else .no;
         },
         .is_projection => |p| {
-            if (c != .is_projection or c.is_projection.def != p.def) return false;
+            if (c != .is_projection or c.is_projection.def != p.def) return .no;
             const x = c.is_projection;
-            if (p.regions != x.regions or p.term.sort != x.term.sort or !try arguments(s, p.args, x.args)) return false;
+            if (p.regions != x.regions or p.term.sort != x.term.sort or !try arguments(s, p.args, x.args)) return .no;
             const wanted = try s.table.resolve(p.term.term());
-            if (wanted == x.term.term()) return true;
+            if (wanted == x.term.term()) return .yes;
             const value = try written(s, x.term.term());
-            if (try relate.eq(s.table, wanted, value)) return true;
+            // No variable may stand for an alias that can still get a value.
+            if (value.open) return .open;
+            if (try relate.eq(s.table, wanted, value.value)) return .yes;
             // `G::E == F::E` holds where both are bound to one type.
-            return s.ts.flags(wanted).has_alias and try relate.eq(s.table, try written(s, wanted), value);
+            if (!s.ts.flags(wanted).has_alias) return .no;
+            const own = try written(s, wanted);
+            if (own.open) return .open;
+            return if (try relate.eq(s.table, own.value, value.value)) .yes else .no;
         },
         else => return error.InvalidBoundGoal,
     }

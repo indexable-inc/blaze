@@ -694,6 +694,10 @@ pub fn Solver(comptime Q: type) type {
             };
             const items = ts.items(all);
             const self = items[0].term();
+            if (kind == .is_projection and ts.tag(self) != .infer) if (try bounds.pending(s, g, self)) |value| {
+                if (s.sensitive(g)) try s.oweGoal(g, true);
+                return .{ .value = value, .expected = kind.is_projection.term.term() };
+            };
             switch (ts.tag(self)) {
                 .alias, .param, .placeholder, .dynamic => return null,
                 .adt => {},
@@ -757,8 +761,16 @@ pub fn Solver(comptime Q: type) type {
             const imp = try s.q.impl(id);
             if (kind == .is_projection and !imp.settles(s.q, id, imp.provides(s.q, kind.is_projection.def))) return null;
             if (comptime witness.known(Q)) if (receiver and witness.direct(s.q, id, imp) and !try witness.agrees(s, id, tr, args)) return null;
-            const head = try s.instance(id, args);
-            if (head.result.status != .yes) return null;
+            // A write of a match that is given up would wake the goal again.
+            const start = s.table.snapshot();
+            const owned = goals.items.len;
+            const head = try s.instance(id, args, goals);
+            if (head.result.status != .yes) {
+                s.table.rollback(start);
+                goals.shrinkRetainingCapacity(owned);
+                return null;
+            }
+            s.table.commit(start);
             const vars = head.args;
             try s.oweHeader(id, imp.trait.?.args, vars);
             // The caller compares a projection's value.
@@ -898,14 +910,15 @@ pub fn Solver(comptime Q: type) type {
             return yes;
         }
         fn apply(s: *Self, id: Def, args: Term, constness: ty.Constness) anyerror!Attempt {
-            const head = try s.instance(id, args);
+            const head = try s.instance(id, args, null);
             if (head.result.status != .yes) return head;
             const out = try s.conditions(id, head.args, constness);
             if (out.result.status == .yes) try s.oweHeader(id, (try s.q.impl(id)).trait.?.args, out.args);
             return out;
         }
-        /// The impl's arguments once its header matches.
-        fn instance(s: *Self, id: Def, args: Term) anyerror!Attempt {
+        /// The impl's arguments once its header matches. An alias of the header that waits
+        /// for a variable leaves the answer open, or becomes a goal in `later`.
+        fn instance(s: *Self, id: Def, args: Term, later: ?*std.ArrayList(Term)) anyerror!Attempt {
             const refuted: Attempt = .{ .result = .{ .status = .no } };
             const imp = try s.q.impl(id);
             var pattern = imp.trait.?.args;
@@ -942,8 +955,14 @@ pub fn Solver(comptime Q: type) type {
                 // Normalizing can relocate the shared buffer.
                 for (mark..obligations.items.len) |i| {
                     const o = obligations.items[i];
-                    var value = try s.table.resolve(o.alias);
+                    const alias = try s.table.resolve(o.alias);
+                    var value = alias;
                     const reduced = try s.normalize(&value);
+                    if (reduced.status == .ambiguous) if (later) |goals| if (s.ts.tag(alias) == .alias and s.ts.get(alias).alias.kind == .projection) {
+                        const a = s.ts.get(alias).alias;
+                        try goals.append(s.table.a, try s.ts.make(.{ .is_projection = .{ .regions = 0, .def = a.def, .args = a.args, .term = .of(.ty, o.target) } }));
+                        continue;
+                    };
                     if (reduced.status != .yes) return .{ .result = reduced };
                     if (!try eq(s.table, o.target, value)) return refuted;
                 }
