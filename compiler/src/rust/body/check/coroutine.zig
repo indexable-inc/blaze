@@ -28,12 +28,23 @@ pub fn function(c: anytype, opaque_def: Def, output: T) anyerror!void {
         .flags = .{},
         .abi = .empty,
     } });
+    const declared = try fold.erase(c.ts, (try c.q.signature(owner)).sig);
+    const inputs = c.ts.items(c.ts.get(declared).sig.tys);
+    if (inputs.len != c.b.params.len + 1) return error.BodySignatureArity;
+    const captures = try c.a.alloc(typed.Capture, c.b.params.len);
+    // Function arguments enter the future by value, even when unused.
+    // A destructuring parameter needs its own pre-destructuring HIR local.
+    for (captures, c.b.params, inputs[0..captures.len]) |*cap, pat, input| {
+        const p = c.b.pats[@backingInt(pat)];
+        if (p != .bind or p.bind.mode.by_ref or p.bind.sub != .none) return error.AsyncParameterPattern;
+        cap.* = .{ .local = p.bind.local, .mode = .by_value, .ty = input.term(), .path = &.{} };
+    }
     try c.lambda.coroutines.put(c.a, owner, .future);
     try c.lambda.index.put(c.a, owner, c.lambda.closures.items.len);
     try c.lambda.closures.append(c.a, .{
         .def = owner,
         .signature = .{ .regions = 0, .sig = sig },
-        .captures = &.{},
+        .captures = captures,
         .kind = .fn_once,
         .return_ty = output,
     });
@@ -98,7 +109,6 @@ pub fn resultType(c: anytype, x: *const h.Closure, out: *typed.Closure) anyerror
 // The global item database cannot query the body that is currently inferring
 // these terms. Only dispatch on local definitions known to this checker.
 pub fn prove(c: anytype, pred: T) anyerror!?bool {
-    if (comptime !@hasField(@TypeOf(c.lambda), "coroutines")) return null;
     if (c.lambda.coroutines.count() == 0) return null;
     const goal = c.ts.get(pred);
     const args = c.ts.items(switch (goal) {
@@ -125,7 +135,9 @@ pub fn prove(c: anytype, pred: T) anyerror!?bool {
             .async_fn_once => .fn_once,
             else => return null,
         };
-        if (args.len != 2) return error.AsyncClosureArguments;
+        if (item == .call_ref_future) {
+            if (args.len != 3 or args[2].sort != .region) return error.AsyncClosureArguments;
+        } else if (args.len != 2) return error.AsyncClosureArguments;
         if (@backingInt(closure.kind) > @backingInt(requested)) return false;
         const sig = c.ts.items(c.ts.get(closure.signature.sig).sig.tys);
         const input = try c.ts.make(.{ .tuple = .{ .elems = try c.ts.list(sig[0 .. sig.len - 1]) } });
@@ -185,9 +197,7 @@ test "rust.body async return and generator suspension have separate outputs" {
     const owner = source.named("f");
     const sig = try q.signature(owner);
     const result = ts.items(ts.get(sig.sig).sig.tys)[0].term();
-    var body: h.Body = undefined;
-    body.owner = owner;
-    body.value = @fromBackingInt(0);
+    const body = try @import("../lower/mod.zig").lower(a, &source, owner, symbols);
     var c: @import("mod.zig").Context(@TypeOf(&q)) = undefined;
     c.a = a;
     c.q = &q;
@@ -201,7 +211,17 @@ test "rust.body async return and generator suspension have separate outputs" {
     const output = try @import("opaque.zig").output(&c, result, sig.is_async);
     try t.expectEqual(T.bool, output);
     try t.expectEqual(T.bool, (try c.lambda.get(owner)).return_ty);
-    try t.expectEqual(owner, ts.get(c.hidden.items[0].ty).coroutine.def);
+    const future = c.hidden.items[0].ty;
+    try t.expectEqual(owner, ts.get(future).coroutine.def);
+    const target = try c.fresh(.general);
+    const goal = try ts.make(.{ .is_projection = .{
+        .def = q.lang(.future_output).?,
+        .regions = 0,
+        .args = try ts.list(&.{.of(.ty, future)}),
+        .term = .of(.ty, target),
+    } });
+    try t.expect((try prove(&c, goal)) == true);
+    try t.expectEqual(T.bool, c.table.shallow(target));
     const f: h.Closure = .{ .kind = .gen_block, .params = &.{}, .body = body.value, .by_move = false, .ret = .none, .def = Def.fromRaw(90) };
     c.output = try c.fresh(.general);
     c.suspension = try begin(&c, &f, &.{});

@@ -32,6 +32,8 @@ test "rust.body source to erased columns and rustc UI codes" {
         .{ "fn f(x:f32)->u8 {x as u8}", null },
         .{ "fn f(t:(i32,i32))->i32 {let add=|x:i32| x+t.1; add(2)}", null },
         .{ "fn f(mut x:i32)->i32 {let mut inc=|| {x+=1;}; inc(); x}", null },
+        .{ "fn f(p:(u32,u32))->u32 { let outer = || { let inner = || p.1; inner() }; outer() }", null },
+        .{ "fn f(p:P)->u32 { let g = || p.v.0; g() } struct P { v:(u32,u32) }", null },
         .{ "fn f()->fn(i32)->i32 {|x| x+1}", null },
         .{ "fn f()->i32 {true}", .mismatched_types },
         .{ "fn f(){f(1);}", .argument_count },
@@ -73,9 +75,19 @@ test "rust.body source to erased columns and rustc UI codes" {
                 try t.expectEqual(1, cl.captures[0].path[0].field.index);
                 try t.expect(cl.captures[0].mode.by_ref == .shared);
             }
-            if (std.mem.indexOf(u8, case[0], "||") != null) {
+            if (std.mem.indexOf(u8, case[0], "mut inc") != null) {
                 try t.expectEqual(ty.ClosureKind.fn_mut, out.closures[0].kind);
                 try t.expect(out.closures[0].captures[0].mode.by_ref == .mutable);
+            }
+            if (std.mem.indexOf(u8, case[0], "let outer") != null) {
+                try t.expectEqual(2, out.closures.len);
+                for (out.closures) |cl| {
+                    try t.expectEqual(1, cl.captures.len);
+                    try t.expectEqual(1, cl.captures[0].path[0].field.index);
+                }
+            }
+            if (std.mem.indexOf(u8, case[0], "p.v.0") != null) {
+                try t.expectEqual(2, out.closures[0].captures[0].path.len);
             }
             if (std.mem.indexOf(u8, case[0], "&[u8;3]") != null) {
                 try t.expectEqual(3, out.adjusts.len);

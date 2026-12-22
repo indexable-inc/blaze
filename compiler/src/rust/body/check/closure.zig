@@ -11,13 +11,20 @@ const pattern = @import("pattern.zig").pattern;
 const reference = @import("ops.zig").reference;
 const Step = std.meta.Child(@FieldType(t.Capture, "path"));
 
-const Use = struct { local: h.Local, start: usize, end: usize, parent: ?E };
+const Use = struct {
+    local: h.Local,
+    start: usize = 0,
+    end: usize = 0,
+    parent: ?E = null,
+    nested: ?struct { nodes: []const Place, id: usize } = null,
+};
 
 pub const State = struct {
     closures: std.ArrayList(t.Closure) = .empty,
     index: std.AutoHashMapUnmanaged(ids.Def, usize) = .empty,
     coroutines: std.AutoHashMapUnmanaged(ids.Def, @FieldType(@import("coroutine.zig").Frame, "kind")) = .empty,
     scope: ?*Scope = null,
+    copy_status: std.AutoHashMapUnmanaged(ids.Def, enum { active, yes, no }) = .empty,
 
     pub fn get(s: *State, d: ids.Def) !*t.Closure {
         return &s.closures.items[s.index.get(d) orelse return error.UnknownClosure];
@@ -28,8 +35,18 @@ pub const Scope = struct {
     locals: std.AutoHashMapUnmanaged(h.Local, void) = .empty,
     uses: std.ArrayList(Use) = .empty,
 
+    outer: ?*Scope,
     chain: std.ArrayList(E) = .empty,
     start: usize,
+    borrows: std.AutoHashMapUnmanaged(E, ty.Mutability) = .empty,
+
+    fn adjustments(s: *Scope, c: anytype) !void {
+        for (c.changes.items[s.start..]) |ch| switch (ch.adjustment.kind) {
+            .borrow => |b| try s.borrows.put(c.a, ch.expr, b.mutability),
+            .borrow_raw => |m| try s.borrows.put(c.a, ch.expr, m),
+            else => {},
+        };
+    }
 
     pub fn use(s: *Scope, c: anytype, l: h.Local, e: E) !void {
         if (s.locals.contains(l)) return;
@@ -55,17 +72,30 @@ pub const Scope = struct {
 
 fn capture(c: anytype, s: *Scope, x: *const h.Closure, out: *t.Closure) anyerror!void {
     var places: Places = .{};
-    var borrows: std.AutoHashMapUnmanaged(E, ty.Mutability) = .empty;
-    for (c.changes.items[s.start..]) |ch| switch (ch.adjustment.kind) {
-        .borrow => |b| try borrows.put(c.a, ch.expr, b.mutability),
-        .borrow_raw => |m| try borrows.put(c.a, ch.expr, m),
-        else => {},
-    };
+    try s.adjustments(c);
+    var path: std.ArrayList(usize) = .empty;
     for (s.uses.items) |use| {
         var base = c.table.shallow(c.local_ty[@backingInt(use.local)]);
         var id = try places.intern(c.a, .{ .local = use.local, .parent = null, .field = null }, base);
         var precise = c.edition == .rust2021 or c.edition == .rust2024 or c.edition == .blaze;
         var indirect = false;
+        if (use.nested) |inner| {
+            // Constructing the inner closure consumes its final captures,
+            // regardless of how often its body uses the same place.
+            path.clearRetainingCapacity();
+            var j = inner.id;
+            while (inner.nodes[j].key.parent) |parent| : (j = parent)
+                try path.append(c.a, j);
+            while (path.pop()) |k| {
+                const step = inner.nodes[k];
+                if (x.by_move and step.key.field == null) break;
+                id = try places.intern(c.a, .{ .local = use.local, .parent = id, .field = step.key.field }, step.ty);
+            }
+            const child = inner.nodes[inner.id];
+            const access = if (child.mode == .value and try copied(c, child.ty)) Mode.shared else child.mode;
+            places.record(id, out, access, x.by_move);
+            continue;
+        }
         var i = use.end - 1;
         while (i > use.start) {
             i -= 1;
@@ -94,7 +124,7 @@ fn capture(c: anytype, s: *Scope, x: *const h.Closure, out: *t.Closure) anyerror
             base = value;
         }
         const last = s.chain.items[use.start];
-        var borrow = borrows.get(last);
+        var borrow = s.borrows.get(last);
         if (use.parent) |parent| switch (c.b.exprs[@backingInt(parent)]) {
             inline .assign, .assign_op => |op| if (op.lhs == last) {
                 borrow = .mut;
@@ -109,20 +139,20 @@ fn capture(c: anytype, s: *Scope, x: *const h.Closure, out: *t.Closure) anyerror
 
         const moved = borrow == null and !try copied(c, base);
         const write = borrow == .mut;
-        if (moved) out.kind = .fn_once else if (write and out.kind == .fn_) out.kind = .fn_mut;
-        const mode: Mode = if (moved or x.by_move) .value else if (!write) .shared else if (indirect) .unique else .mutable;
-        const node = &places.nodes.items[id];
-        node.direct = true;
-        if (@backingInt(mode) > @backingInt(node.mode)) node.mode = mode;
+        const access: Mode = if (moved) .value else if (!write) .shared else if (indirect) .unique else .mutable;
+        places.record(id, out, access, x.by_move);
     }
-    out.captures = try places.emit(c);
+    out.captures = try places.emit(c, s.outer);
 }
 
 pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
-    if (c.lambda.scope != null) return error.NestedClosure;
-    var scope: Scope = .{ .start = c.changes.items.len };
+    var scope: Scope = .{ .outer = c.lambda.scope, .start = c.changes.items.len };
+    if (scope.outer) |outer| try outer.adjustments(c);
     c.lambda.scope = &scope;
-    defer c.lambda.scope = null;
+    defer {
+        c.lambda.scope = scope.outer;
+        if (scope.outer) |outer| outer.start = c.changes.items.len;
+    }
     const expected: []const ty.Arg = if (hint) |v| switch (c.ts.get(c.table.shallow(v))) {
         .fn_ptr => |p| c.ts.items(c.ts.get(p.sig).sig.tys),
         .infer => try expectations(c, c.table.shallow(v)),
@@ -206,20 +236,34 @@ fn expectations(c: anytype, self: T) ![]const ty.Arg {
     return values;
 }
 
-pub fn copied(c: anytype, value: T) anyerror!bool {
+pub fn copied(c: anytype, raw: T) anyerror!bool {
+    const value = c.table.shallow(raw);
     switch (c.ts.get(value)) {
         .prim => |p| return p != .str,
         .infer => |v| return if (v.kind == .general) error.UnresolvedCapture else true,
         .ref => |r| return r.mutability == .not,
         .ptr, .fn_ptr, .fn_def => return true,
         .tuple => |tup| {
-            for (c.ts.items(tup.elems)) |elem| if (!try copied(c, c.table.shallow(elem.term()))) return false;
+            for (c.ts.items(tup.elems)) |elem| if (!try copied(c, elem.term())) return false;
             return true;
         },
-        .array => |arr| return copied(c, c.table.shallow(arr.elem)),
+        .array => |arr| return copied(c, arr.elem),
         .closure => |cl| {
-            for ((try c.lambda.get(cl.def)).captures) |cap| if (!try copied(c, c.table.shallow(cap.ty))) return false;
-            return true;
+            if (c.lambda.copy_status.get(cl.def)) |status| return switch (status) {
+                .active => error.CyclicClosure,
+                .yes => true,
+                .no => false,
+            };
+            try c.lambda.copy_status.put(c.a, cl.def, .active);
+            errdefer _ = c.lambda.copy_status.remove(cl.def);
+            const ok = for ((try c.lambda.get(cl.def)).captures) |cap| {
+                switch (cap.mode) {
+                    .by_ref => |m| if (m != .shared) break false,
+                    .by_value => if (!try copied(c, cap.ty)) break false,
+                }
+            } else true;
+            try c.lambda.copy_status.put(c.a, cl.def, if (ok) .yes else .no);
+            return ok;
         },
         else => {},
     }
@@ -258,7 +302,15 @@ const Places = struct {
         return entry.value_ptr.*;
     }
 
-    fn emit(p: *Places, c: anytype) ![]const t.Capture {
+    fn record(p: *Places, id: usize, out: *t.Closure, access: Mode, by_move: bool) void {
+        if (access == .value) out.kind = .fn_once else if (access != .shared and out.kind == .fn_) out.kind = .fn_mut;
+        const mode = if (by_move) Mode.value else access;
+        const node = &p.nodes.items[id];
+        node.direct = true;
+        if (@backingInt(mode) > @backingInt(node.mode)) node.mode = mode;
+    }
+
+    fn emit(p: *Places, c: anytype, outer: ?*Scope) ![]const t.Capture {
         // Parents precede children. Strengthen overlapping captures bottom-up,
         // then suppress every descendant of a directly captured prefix.
         var n = p.nodes.items.len;
@@ -281,12 +333,15 @@ const Places = struct {
             }
         }
         var steps = try std.ArrayList(Step).initCapacity(c.a, count);
-        for (p.nodes.items) |*node| {
+        for (p.nodes.items, 0..) |*node, id| {
             if (node.key.parent) |i| if (p.nodes.items[i].direct) {
                 node.direct = true;
                 continue;
             };
             if (!node.direct) continue;
+            if (outer) |s| if (!s.locals.contains(node.key.local)) {
+                try s.uses.append(c.a, .{ .local = node.key.local, .nested = .{ .nodes = p.nodes.items, .id = id } });
+            };
             const start = steps.items.len;
             var key = node.key;
             while (key.parent) |i| : (key = p.nodes.items[i].key)
