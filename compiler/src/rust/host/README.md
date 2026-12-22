@@ -142,7 +142,10 @@ have that text, so a checkout with a changed bridge finds all outputs. If its li
 `libblaze-macro-host.dylib` from its own directory (`zig build host-macros` puts it there; `ladder-score` does too).
 `MissingMacroLibrary`: it is not there either. `MacroLibraryOfAnotherBridge`: it is from an older build.
 A script's key has the digest of what its macros gave (`Cache.asks`, `Cache.with`), not of the library that ran them:
-a new library asks again, and the same answers start no script. `HOST/<asks>/answers` holds that digest.
+the same answers start no script. `HOST/<asks>/answers` holds that digest. `asks` has `macros.answers`, not the
+library: raise it when the library could have given a wrong answer.
+`HOST/<id>/refused-<makers>` says why a script has no output or a macro crate no program. `--ready` and a score count
+only what lacks without one, and do not start while there is any.
 
 A probe answer that is wrong selects the wrong flag without a message. After a change to `probe.zig`,
 `names/gates.zig` or `names/stability.zig`, run `zig build ladder-score && python3 -I
