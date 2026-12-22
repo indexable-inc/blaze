@@ -63,6 +63,7 @@ comptime {
     _ = @import("fast/meter.zig");
     _ = @import("fast/squeeze.zig");
     _ = @import("fast/sync.zig");
+    _ = @import("fast/system_exports.zig");
     _ = @import("fast/team.zig");
     _ = @import("fast/work_pool.zig");
     _ = @import("ir/opt.zig");
