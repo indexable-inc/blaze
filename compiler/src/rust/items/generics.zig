@@ -18,7 +18,7 @@ fn inherits(q: anytype, d: Def) bool {
     };
 }
 
-/// The parameters that a default of `d` can name.
+/// The parameters that a constant in the default of `d` can name.
 fn before(q: anytype, d: Def) E!G {
     const all = try q.generics(q.parent(d) orelse return q.fail(d, "generic owner"));
     return .{
@@ -31,7 +31,8 @@ fn before(q: anytype, d: Def) E!G {
 }
 
 pub fn generics(q: anytype, d: Def) E!G {
-    if (q.kind(d) == .param_type or q.kind(d) == .param_const) return before(q, d);
+    // The parameter's own bounds can name each parameter. Only its default cannot.
+    if (q.kind(d) == .anon_const) if (q.parent(d)) |p| if (q.kind(p) == .param_type or q.kind(p) == .param_const) return before(q, p);
     const parent = if (inherits(q, d)) try q.generics(q.parent(d) orelse return q.fail(d, "generic owner")) else null;
     const has_self = q.kind(d) == .trait or q.kind(d) == .trait_alias;
     var g: G = .{

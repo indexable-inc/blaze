@@ -56,7 +56,7 @@ const Live = struct {
     fn package(l: *Live, a: A, units: []const Unit, main: []const usize) !void {
         var plan = try session.Session.Plan.init(a, units, main);
         plan.scoring = true;
-        try l.replay.outputs(a, &plan);
+        _ = try l.replay.outputs(a, &plan);
         const stored = plan.macros.?;
         var silent = false;
         for (stored.ids, plan.needed, 0..) |key, needed, i| {

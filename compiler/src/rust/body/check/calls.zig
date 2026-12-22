@@ -83,7 +83,7 @@ fn staticSupers(c: anytype, list: *std.ArrayList(ty.Arg)) !void {
         const k = c.ts.get(fact);
         if (k != .is_trait or k.is_trait.polarity != .positive) continue;
         if ((try seen.getOrPut(c.a, fact)).found_existing) continue;
-        if (seen.count() > 1024) return error.BoundOverflow;
+        if (seen.count() == evidence.long and try evidence.endless(c.a, c.ts, c.q, list.items[0..direct])) return error.BoundOverflow;
         for (try c.q.superPredicates(k.is_trait.trait)) |sup| switch (c.ts.get(sup)) {
             .outlives_ty => |p| if (p.regions == 0) {
                 const subject = try fold.subst(c.ts, p.ty, k.is_trait.args);
@@ -1116,6 +1116,7 @@ test "rust.body method dereferences, probes, borrows and discharges bounds" {
         b: *const hir.Body,
         pending: std.ArrayList(Goal) = .empty,
         waits: Waits = .{},
+        bound_traits: IdMap(struct { env: T, base: T }, []const Def) = .empty,
         resolution: [1]typed.Resolution = .{.builtin},
         edition: ids.Edition = .rust2024,
         adjusted: [2]typed.Kind = undefined,
