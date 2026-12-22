@@ -330,6 +330,13 @@ test "rust.types trait rules, projections, objects, higher ranked calls and recu
         }
     }
     try std.testing.expectEqual(290, count);
+    const before = table.bounds.builds;
+    const env = try ts.list(&.{ .of(.ty, try w.goal("Z0")), .of(.ty, try w.goal("I0")) });
+    for ([_][]const u8{ "Z0", "Y0", "X0", "I0" }) |text| {
+        var fresh = root.Solver(*World).init(&w, &table, &cache, env);
+        try std.testing.expect((try fresh.prove(try w.goal(text))).status == .yes);
+    }
+    try std.testing.expectEqual(before + 1, table.bounds.builds);
 }
 
 // zig build test -Doptimize=ReleaseFast -Dfilter='rust.types adapter'
