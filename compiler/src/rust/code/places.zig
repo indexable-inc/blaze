@@ -1,5 +1,6 @@
 //! Reserve a home only when a borrow can observe the address. Every use
 //! then goes through that same home, including uses before a backedge.
+pub const records_api = @import("records.zig");
 const slices = @import("slices.zig");
 const std = @import("std");
 const ty = @import("../types/ty.zig");
@@ -102,6 +103,13 @@ pub const Slot = struct {
                 s.derefs += 1;
             },
             .field => |field| {
+                if (c.ts.tag(s.t) == .adt and s.derefs == 0) {
+                    const record = try records_api.pair(c.ts, c.records, s.t, false);
+                    if (field.index >= 2 or record.fields[field.index] != field.ty) return error.InvalidField;
+                    s.id += field.index;
+                    s.t = field.ty;
+                    continue;
+                }
                 if (s.derefs != 0 or c.ts.tag(s.t) != .tuple) return error.GapProjection;
                 const fields = c.ts.items(c.ts.get(s.t).tuple.elems);
                 if (fields.len != 2 or field.index >= 2) return error.GapTupleField;

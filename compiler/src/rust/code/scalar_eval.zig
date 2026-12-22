@@ -136,3 +136,106 @@ test "rust.code.eval floats preserve signs and saturate integer casts" {
         try t.expectEqual(encode(@as(F, -1)), float.fromInt(std.math.maxInt(u128), true));
     }
 }
+
+const layout = @import("../layout/mod.zig");
+pub const Int = struct {
+    bytes: u8,
+    signed: bool,
+
+    pub fn of(ts: ty.Types, t: ty.Ty) !Int {
+        if (ts.tag(t) != .prim) return error.GapNonInteger;
+        const p = ts.get(t).prim;
+        const signed = switch (p) {
+            .bool, .u8, .u16, .char, .u32, .usize, .u64, .u128 => false,
+            .i8, .i16, .i32, .isize, .i64, .i128 => true,
+            .str, .never, .f16, .f32, .f64, .f128 => return error.GapNonInteger,
+        };
+        return .{ .bytes = @intCast(layout.primitive(p).size), .signed = signed };
+    }
+
+    pub fn storage(ts: ty.Types, t: ty.Ty) !Int {
+        if (Float.of(t)) |float| return .{ .bytes = float.bytes(), .signed = false };
+        return of(ts, t);
+    }
+
+    pub fn mask(self: Int) u128 {
+        return @as(u128, std.math.maxInt(u128)) >> @as(u7, @intCast(128 - self.bytes * 8));
+    }
+
+    pub fn extend(self: Int, bits: u128) u128 {
+        const high = self.mask() ^ (self.mask() >> 1);
+        return if (self.signed and bits & high != 0) bits | ~self.mask() else bits;
+    }
+
+    pub fn binary(self: Int, op: graph.BinaryOp, x: u128, y: u128) !Result {
+        switch (self.bytes) {
+            inline 1, 2, 4, 8, 16 => |n| {
+                if (self.signed) return computeInteger(@Int(.signed, 8 * n), op, x, y);
+                return computeInteger(@Int(.unsigned, 8 * n), op, x, y);
+            },
+            else => unreachable,
+        }
+    }
+};
+
+const Result = struct { bits: u128, overflow: bool = false };
+
+fn computeInteger(comptime T: type, op: graph.BinaryOp, x: u128, y: u128) !Result {
+    const width = @bitSizeOf(T);
+    const U = @Int(.unsigned, width);
+    const lhs: T = @bitCast(@as(U, @truncate(x)));
+    const rhs: T = @bitCast(@as(U, @truncate(y)));
+    const shift: std.math.Log2Int(T) = @truncate(y);
+    var overflow = false;
+    const result: T = switch (op) {
+        .add, .sub, .mul => blk: {
+            const r = if (op == .add) @addWithOverflow(lhs, rhs) else if (op == .sub) @subWithOverflow(lhs, rhs) else @mulWithOverflow(lhs, rhs);
+            overflow = r[1] != 0;
+            break :blk r[0];
+        },
+        .div, .rem => blk: {
+            if (rhs == 0) return error.DivisionByZero;
+            if (comptime std.math.minInt(T) < 0) {
+                if (lhs == std.math.minInt(T) and rhs == -1) return error.DivisionOverflow;
+            }
+            break :blk if (op == .div) @divTrunc(lhs, rhs) else @rem(lhs, rhs);
+        },
+        .bit_xor => lhs ^ rhs,
+        .bit_and => lhs & rhs,
+        .bit_or => lhs | rhs,
+        .shl, .shr => blk: {
+            overflow = y >= width;
+            break :blk if (op == .shl) lhs << shift else lhs >> shift;
+        },
+        .eq => @intFromBool(lhs == rhs),
+        .ne => @intFromBool(lhs != rhs),
+        .lt => @intFromBool(lhs < rhs),
+        .gt => @intFromBool(lhs > rhs),
+        .le => @intFromBool(lhs <= rhs),
+        .ge => @intFromBool(lhs >= rhs),
+        .cmp => return error.GapThreeWayComparison,
+        .offset => return error.GapPointerArithmetic,
+    };
+    return .{ .bits = @as(U, @bitCast(result)), .overflow = overflow };
+}
+
+test "rust.code.eval integer boundaries, signed shifts and faults" {
+    const t = std.testing;
+    const Case = struct { int: Int, op: graph.BinaryOp, a: u128, b: u128, expected: u128, overflow: bool = false };
+    const byte: Int = .{ .bytes = 1, .signed = true };
+    const wide: Int = .{ .bytes = 16, .signed = false };
+    for ([_]Case{
+        .{ .int = byte, .op = .add, .a = 127, .b = 1, .expected = 128, .overflow = true },
+        .{ .int = byte, .op = .sub, .a = 128, .b = 1, .expected = 127, .overflow = true },
+        .{ .int = byte, .op = .shr, .a = 128, .b = 9, .expected = 192, .overflow = true },
+        .{ .int = byte, .op = .div, .a = 249, .b = 3, .expected = 254 },
+        .{ .int = byte, .op = .rem, .a = 249, .b = 3, .expected = 255 },
+        .{ .int = wide, .op = .mul, .a = 1 << 127, .b = 2, .expected = 0, .overflow = true },
+    }) |c| {
+        const result = try c.int.binary(c.op, c.a, c.b);
+        try t.expectEqual(c.expected, result.bits);
+        try t.expectEqual(c.overflow, result.overflow);
+    }
+    try t.expectError(error.DivisionOverflow, byte.binary(.rem, 128, 255));
+    try t.expectError(error.DivisionByZero, wide.binary(.div, 1, 0));
+}

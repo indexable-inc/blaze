@@ -243,7 +243,7 @@ pub fn runCases(ts: ty.Types, body: *const g.Body, division: bool) !void {
         errdefer std.debug.print("inputs {x}, {x}\n", .{ x, y });
         const expected = try eval(scratch.allocator(), ts, body, &.{ x, y });
         const actual = run(x, y);
-        if (@import("float_eval.zig").Float.of(body.locals[0].ty)) |ft| {
+        if (@import("scalar_eval.zig").Float.of(body.locals[0].ty)) |ft| {
             const both_nan = switch (ft) {
                 .single => std.math.isNan(@as(f32, @bitCast(@as(u32, @truncate(expected))))) and std.math.isNan(@as(f32, @bitCast(@as(u32, @truncate(actual))))),
                 .double => std.math.isNan(@as(f64, @bitCast(@as(u64, @truncate(expected))))) and std.math.isNan(@as(f64, @bitCast(actual))),

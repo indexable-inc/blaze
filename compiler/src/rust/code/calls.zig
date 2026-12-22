@@ -1,6 +1,7 @@
 //! Rust passes scalar bits in machine words. Pair returns cross the call
 //! in two registers. Beyond the inline SSA limit the last argument points at
 //! the remaining words, so large signatures don't inflate every function.
+pub const records_api = @import("records.zig");
 const slices = @import("slices.zig");
 const std = @import("std");
 const ty = @import("../types/ty.zig");
@@ -20,13 +21,18 @@ pub const Instance = struct { id: ssa.FnId, signature: ty.Sig };
 pub const Instances = std.AutoHashMapUnmanaged(ty.Ty, Instance);
 pub const Target = enum { apple_arm64, aapcs64, sysv, win64 };
 pub const Options = struct {
+    records: ?*const records_api.Table = null,
     instances: ?*const Instances = null,
     c_abi: ?@import("../ids.zig").Symbol = null,
     export_c: bool = false,
     target: ?Target = null,
 };
 
-fn words(ts: ty.Types, t: ty.Ty, c: bool) !u2 {
+fn words(ts: ty.Types, t: ty.Ty, c: bool, records: ?*const records_api.Table) !u2 {
+    if (ts.tag(t) == .adt) {
+        _ = try records_api.pair(ts, records, t, c);
+        return 2;
+    }
     if (t == ty.Ty.unit) return 0;
     if (slices.fat(ts, t)) return if (c) error.GapCAggregate else 2;
     if (places.pointer(ts, t)) {
@@ -96,10 +102,10 @@ const Cursor = struct {
         }
     };
 
-    fn wide(cur: *Cursor, target: Target, ts: ty.Types) !Wide {
+    fn wide(cur: *Cursor, target: Target, ts: ty.Types, t: ty.Ty) !Wide {
         if (target == .win64) return .{ .indirect = try cur.next(target, ts, .prim(.u64)) };
         const max: u8 = if (target == .sysv) 6 else 8;
-        const pad = target == .aapcs64 and cur.gp % 2 != 0;
+        const pad = lower.wide(t) and target == .aapcs64 and cur.gp % 2 != 0;
         if (cur.gp + @as(u8, @intFromBool(pad)) + 2 <= max) {
             cur.gp += 2 + @as(u8, @intFromBool(pad));
             return .{ .regs = pad };
@@ -107,7 +113,7 @@ const Cursor = struct {
         // SysV rolls back an incomplete assignment. AAPCS closes the bank.
         if (target != .sysv) cur.gp = max;
         if (cur.bytes > std.math.maxInt(u24) - 32) return error.ArgumentAreaTooLarge;
-        const offset = std.mem.alignForward(u32, cur.bytes, 16);
+        const offset = std.mem.alignForward(u32, cur.bytes, if (lower.wide(t)) 16 else 8);
         cur.bytes = offset + 16;
         return .{ .stack = offset };
     }
@@ -137,6 +143,8 @@ const Plan = struct {
     count: u32 = 0,
     result: u2,
     indirect: bool = false,
+    win_record: bool = false,
+    records: ?*const records_api.Table,
     c: bool,
     target: ?Target,
     output: ssa.IrType,
@@ -144,16 +152,22 @@ const Plan = struct {
     params: [limit]ssa.IrType = @splat(.u64),
 
     fn init(ts: ty.Types, output: ty.Ty, c: bool, opts: Options) !Plan {
-        const result = try words(ts, output, c);
+        const result = try words(ts, output, c, opts.records);
         if (c and opts.target == null) return error.GapCTarget;
-        var plan: Plan = .{ .result = result, .c = c, .target = opts.target, .output = if (result != 1) .void else if (c) floats.kind(output) orelse .u64 else .u64 };
+        var plan: Plan = .{ .records = opts.records, .result = result, .c = c, .target = opts.target, .output = if (result != 1) .void else if (c) floats.kind(output) orelse .u64 else .u64 };
         if (ts.tag(output) == .array) {
             plan.indirect = true;
             plan.output = .void;
             plan.params[0] = .u64;
             plan.count = 1;
         }
-        if (result == 2) {
+        if (c and ts.tag(output) == .adt and opts.target == .win64) {
+            plan.win_record = true;
+            plan.params[0] = .u64;
+            plan.cursor.gp = 1;
+            plan.count = 1;
+            plan.output = .u64;
+        } else if (result == 2) {
             plan.output = .pair64;
             plan.params[0] = .ptr;
             plan.count = 1;
@@ -161,11 +175,11 @@ const Plan = struct {
         return plan;
     }
     fn add(p: *Plan, ts: ty.Types, t: ty.Ty) !void {
-        const n = try words(ts, t, p.c);
+        const n = try words(ts, t, p.c, p.records);
         if (n == 0 and p.c) return error.GapCUnitArgument;
         if (p.c) {
             if (n == 2) {
-                p.count += (try p.cursor.wide(p.target.?, ts)).count();
+                p.count += (try p.cursor.wide(p.target.?, ts, t)).count();
                 return;
             }
             if (try p.cursor.next(p.target.?, ts, t) == null) {
@@ -181,7 +195,7 @@ const Plan = struct {
         }
     }
     pub fn signature(p: *const Plan) ssa.Signature {
-        return .{ .params = p.params[@intFromBool(p.result == 2)..@min(p.count, limit)], .result = p.output };
+        return .{ .params = p.params[@intFromBool(p.output == .pair64)..@min(p.count, limit)], .result = p.output };
     }
     fn offset(p: *const Plan, i: u32) ?u32 {
         if (p.count <= limit or i < limit - 1) return null;
@@ -219,16 +233,16 @@ pub const Entry = struct {
 
 pub fn parameters(c: *Context, plan: *const Plan) !Entry {
     var args: [limit]V = undefined;
-    const first: u32 = @intFromBool(plan.result == 2);
+    const first: u32 = @intFromBool(plan.output == .pair64);
     if (first == 1) args[0] = try c.b.stackAlloc(16, 16);
     for (first..@min(plan.count, limit)) |i| args[i] = try c.b.param(@intCast(i - first));
     const area = if (plan.cursor.bytes != 0) try c.b.argumentArea(.incoming, plan.cursor.bytes) else ssa.NONE;
-    var cursor: Cursor = .{};
-    var index: u32 = first + @as(u32, @intFromBool(plan.indirect));
+    var cursor: Cursor = .{ .gp = @intFromBool(plan.win_record) };
+    var index: u32 = first + @as(u32, @intFromBool(plan.indirect or plan.win_record));
     for (c.body.locals[1..][0..c.body.args], 1..) |local, i| {
-        const n = try words(c.ts, local.ty, plan.c);
+        const n = try words(c.ts, local.ty, plan.c, c.records);
         if (plan.c and n == 2) {
-            const w = try cursor.wide(plan.target.?, c.ts);
+            const w = try cursor.wide(plan.target.?, c.ts, local.ty);
             const id: u32 = @intCast(i * lower.stride);
             switch (w) {
                 .regs => |pad| {
@@ -274,9 +288,9 @@ const Out = struct {
     area: V = ssa.NONE,
     fn cArgument(o: *Out, c: *Context, item: ty.Ty, operand: g.Operand) !void {
         const b = c.b;
-        if (lower.wide(item)) {
-            const pair = try c.pair(operand);
-            const w = try o.cursor.wide(o.plan.target.?, c.ts);
+        if (lower.wide(item) or c.ts.tag(item) == .adt) {
+            const pair = if (lower.wide(item)) try c.pair(operand) else try records_api.read(c, operand);
+            const w = try o.cursor.wide(o.plan.target.?, c.ts, item);
             switch (w) {
                 .regs => |pad| {
                     if (pad) o.args[o.index] = try b.constU64(0);
@@ -356,7 +370,12 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
     if (plan.cursor.bytes != 0) out.area = try b.argumentArea(.outgoing, plan.cursor.bytes);
     if (plan.count > limit) out.args[limit - 1] = try b.stackAlloc((plan.count - (limit - 1)) * 8, 8);
     if (plan.indirect) try out.push(b, try floats.bits(b, try dest.address(c), .u64));
-    if (plan.result == 2) try out.push(b, try b.stackAlloc(16, 16));
+    var result_slot: V = ssa.NONE;
+    if (plan.result == 2) {
+        result_slot = try b.stackAlloc(16, 16);
+        if (plan.win_record) out.cursor.gp = 1;
+        try out.push(b, if (plan.win_record) try b.reinterpret(result_slot, .u64) else result_slot);
+    }
     for (operands, types[0..operands.len]) |op, arg| {
         const item = arg.term();
         if (is_c) {
@@ -369,6 +388,10 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
                 .constant => return error.GapArrayConstant,
             };
             try out.push(b, try floats.bits(b, try slot.address(c), .u64));
+        } else if (c.ts.tag(item) == .adt) {
+            const record = try records_api.read(c, op);
+            try out.push(b, record.lo);
+            try out.push(b, record.hi);
         } else if (slices.fat(c.ts, item)) {
             const src = try slices.source(c, op);
             try out.push(b, try c.read(src.id));
@@ -391,8 +414,8 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
     const signature = plan.signature();
     const v = try b.invoke(callee, signature, out.args[0..@min(plan.count, limit)]);
     if (plan.result == 2) {
-        try c.write(dest.id, try b.load64(out.args[0], 0));
-        try c.write(dest.id + 1, try b.load64(out.args[0], 8));
+        try c.write(dest.id, try b.load64(result_slot, 0));
+        try c.write(dest.id + 1, try b.load64(result_slot, 8));
     } else if (plan.result == 1 and !plan.indirect) {
         const bits = if (floats.kind(dest.t)) |ft| try floats.bits(b, v, ft) else if (is_c and !places.pointer(c.ts, dest.t)) try (try Integer.of(c.ts, dest.t)).narrow(b, v) else v;
         try dest.put(c, bits);

@@ -8,90 +8,11 @@ const layout = @import("../layout/mod.zig");
 const arrays = @import("arrays.zig");
 const memory = @import("memory.zig");
 const Pointer = memory.Pointer;
-const Float = @import("float_eval.zig").Float;
+const Float = @import("scalar_eval.zig").Float;
 const A = std.mem.Allocator;
 
-const Int = struct {
-    bytes: u8,
-    signed: bool,
-
-    fn of(ts: ty.Types, t: ty.Ty) !Int {
-        if (ts.tag(t) != .prim) return error.GapNonInteger;
-        const p = ts.get(t).prim;
-        const signed = switch (p) {
-            .bool, .u8, .u16, .char, .u32, .usize, .u64, .u128 => false,
-            .i8, .i16, .i32, .isize, .i64, .i128 => true,
-            .str, .never, .f16, .f32, .f64, .f128 => return error.GapNonInteger,
-        };
-        return .{ .bytes = @intCast(layout.primitive(p).size), .signed = signed };
-    }
-
-    fn storage(ts: ty.Types, t: ty.Ty) !Int {
-        if (Float.of(t)) |float| return .{ .bytes = float.bytes(), .signed = false };
-        return of(ts, t);
-    }
-
-    fn mask(self: Int) u128 {
-        return @as(u128, std.math.maxInt(u128)) >> @as(u7, @intCast(128 - self.bytes * 8));
-    }
-
-    fn extend(self: Int, bits: u128) u128 {
-        const high = self.mask() ^ (self.mask() >> 1);
-        return if (self.signed and bits & high != 0) bits | ~self.mask() else bits;
-    }
-
-    fn binary(self: Int, op: graph.BinaryOp, x: u128, y: u128) !Result {
-        switch (self.bytes) {
-            inline 1, 2, 4, 8, 16 => |n| {
-                if (self.signed) return compute(@Int(.signed, 8 * n), op, x, y);
-                return compute(@Int(.unsigned, 8 * n), op, x, y);
-            },
-            else => unreachable,
-        }
-    }
-};
-
-const Result = struct { bits: u128, overflow: bool = false };
-
-fn compute(comptime T: type, op: graph.BinaryOp, x: u128, y: u128) !Result {
-    const width = @bitSizeOf(T);
-    const U = @Int(.unsigned, width);
-    const lhs: T = @bitCast(@as(U, @truncate(x)));
-    const rhs: T = @bitCast(@as(U, @truncate(y)));
-    const shift: std.math.Log2Int(T) = @truncate(y);
-    var overflow = false;
-    const result: T = switch (op) {
-        .add, .sub, .mul => blk: {
-            const r = if (op == .add) @addWithOverflow(lhs, rhs) else if (op == .sub) @subWithOverflow(lhs, rhs) else @mulWithOverflow(lhs, rhs);
-            overflow = r[1] != 0;
-            break :blk r[0];
-        },
-        .div, .rem => blk: {
-            if (rhs == 0) return error.DivisionByZero;
-            if (comptime std.math.minInt(T) < 0) {
-                if (lhs == std.math.minInt(T) and rhs == -1) return error.DivisionOverflow;
-            }
-            break :blk if (op == .div) @divTrunc(lhs, rhs) else @rem(lhs, rhs);
-        },
-        .bit_xor => lhs ^ rhs,
-        .bit_and => lhs & rhs,
-        .bit_or => lhs | rhs,
-        .shl, .shr => blk: {
-            overflow = y >= width;
-            break :blk if (op == .shl) lhs << shift else lhs >> shift;
-        },
-        .eq => @intFromBool(lhs == rhs),
-        .ne => @intFromBool(lhs != rhs),
-        .lt => @intFromBool(lhs < rhs),
-        .gt => @intFromBool(lhs > rhs),
-        .le => @intFromBool(lhs <= rhs),
-        .ge => @intFromBool(lhs >= rhs),
-        .cmp => return error.GapThreeWayComparison,
-        .offset => return error.GapPointerArithmetic,
-    };
-    return .{ .bits = @as(U, @bitCast(result)), .overflow = overflow };
-}
-
+const Int = @import("scalar_eval.zig").Int;
+const records = @import("records.zig");
 fn range(comptime T: type, items: []const T, r: graph.Range) ![]const T {
     if (r.start > items.len or r.len > items.len - r.start) return error.InvalidGraphRange;
     return items[r.start..][0..r.len];
@@ -110,6 +31,7 @@ pub const Frame = struct {
     body: *const graph.Body,
     locals: []?Pointer,
     mem: *memory.Memory,
+    table: ?*const records.Table,
     fuel: *u64,
     elements: std.ArrayList(u128) = .empty,
 
@@ -160,6 +82,10 @@ pub const Frame = struct {
     }
 
     fn shape(self: *Frame, t: ty.Ty) !Shape {
+        if (self.ts.tag(t) == .adt) {
+            const info = (try records.pair(self.ts, self.table, t, false)).info;
+            return .{ .size = info.size, .alignment = info.alignment, .offsets = .{ 0, 8 } };
+        }
         if (slices.fat(self.ts, t)) return .{ .size = 16, .alignment = 8 };
         if (self.ts.tag(t) == .array) return (try self.array(t)).shape;
         if (t == ty.Ty.unit) return .{ .size = 0, .alignment = 1 };
@@ -209,6 +135,13 @@ pub const Frame = struct {
                 slot.address = try self.mem.readPointer(slot.address, 8);
             },
             .field => |f| {
+                if (self.ts.tag(slot.t) == .adt) {
+                    const rec = try records.pair(self.ts, self.table, slot.t, false);
+                    if (f.index >= 2 or rec.fields[f.index] != f.ty) return error.InvalidField;
+                    slot.address = try self.mem.offset(slot.address, @intCast(rec.info.offsets[f.index]));
+                    slot.t = f.ty;
+                    continue;
+                }
                 const first = try self.checkedType(slot.t);
                 if (f.index > 1 or f.ty != (if (f.index == 0) first else ty.Ty.bool)) return error.InvalidField;
                 slot.address = try self.mem.offset(slot.address, (try self.shape(slot.t)).offsets[f.index]);
@@ -247,7 +180,7 @@ pub const Frame = struct {
         return bits;
     }
 
-    fn write(self: *Frame, slot: Slot, bits: u128) !void {
+    pub fn write(self: *Frame, slot: Slot, bits: u128) !void {
         const int = try Int.storage(self.ts, slot.t);
         const value = bits & int.mask();
         try validate(slot.t, value);
@@ -391,6 +324,7 @@ pub const Frame = struct {
             .thread_local => return error.GapThreadLocal,
             .discriminant => return error.GapDiscriminant,
             .aggregate => |ag| {
+                if (ag.kind == .adt) return records.evalAggregate(self, dst, ag);
                 if (ag.kind == .raw_ptr) return slices.evalRaw(self, dst, ag);
                 if (ag.kind != .array) return error.GapAggregate;
                 const arr = try self.array(dst.t);
@@ -443,7 +377,7 @@ pub const Frame = struct {
         const locals = try self.a.alloc(?Pointer, callee.locals.len);
         defer self.a.free(locals);
         @memset(locals, null);
-        var child: Frame = .{ .a = self.a, .ts = self.ts, .body = callee, .locals = locals, .mem = self.mem, .fuel = fuel };
+        var child: Frame = .{ .a = self.a, .ts = self.ts, .body = callee, .locals = locals, .mem = self.mem, .table = self.table, .fuel = fuel };
         defer child.elements.deinit(self.a);
         for (locals, 0..) |_, i| try child.live(i);
         // Copy provenance with the argument bytes. Allocation identities stay
@@ -506,6 +440,10 @@ pub fn evalWithFuel(a: A, ts: ty.Types, body: *const graph.Body, args: []const u
 }
 
 pub fn evalProgram(a: A, ts: ty.Types, body: *const graph.Body, args: []const u128, bodies: *const Bodies, fuel: u64) !u128 {
+    return evalRecords(a, ts, body, args, bodies, fuel, null);
+}
+
+pub fn evalRecords(a: A, ts: ty.Types, body: *const graph.Body, args: []const u128, bodies: *const Bodies, fuel: u64, table: ?*const records.Table) !u128 {
     var remaining = fuel;
     var mem: memory.Memory = .{};
     defer mem.deinit(a);
@@ -515,7 +453,7 @@ pub fn evalProgram(a: A, ts: ty.Types, body: *const graph.Body, args: []const u1
     const locals = try a.alloc(?Pointer, body.locals.len);
     defer a.free(locals);
     @memset(locals, null);
-    var frame: Frame = .{ .a = a, .ts = ts, .body = body, .locals = locals, .fuel = &remaining, .mem = &mem };
+    var frame: Frame = .{ .a = a, .ts = ts, .body = body, .locals = locals, .fuel = &remaining, .mem = &mem, .table = table };
     defer frame.elements.deinit(a);
 
     for (locals, 0..) |_, i| try frame.live(i);
@@ -523,27 +461,6 @@ pub fn evalProgram(a: A, ts: ty.Types, body: *const graph.Body, args: []const u1
     try frame.run(&remaining, bodies, 0);
     const ret = try frame.place(.of(.ret));
     return if (ret.t == ty.Ty.unit) 0 else frame.read(ret);
-}
-
-test "rust.code.eval integer boundaries, signed shifts and faults" {
-    const t = std.testing;
-    const Case = struct { int: Int, op: graph.BinaryOp, a: u128, b: u128, expected: u128, overflow: bool = false };
-    const byte: Int = .{ .bytes = 1, .signed = true };
-    const wide: Int = .{ .bytes = 16, .signed = false };
-    for ([_]Case{
-        .{ .int = byte, .op = .add, .a = 127, .b = 1, .expected = 128, .overflow = true },
-        .{ .int = byte, .op = .sub, .a = 128, .b = 1, .expected = 127, .overflow = true },
-        .{ .int = byte, .op = .shr, .a = 128, .b = 9, .expected = 192, .overflow = true },
-        .{ .int = byte, .op = .div, .a = 249, .b = 3, .expected = 254 },
-        .{ .int = byte, .op = .rem, .a = 249, .b = 3, .expected = 255 },
-        .{ .int = wide, .op = .mul, .a = 1 << 127, .b = 2, .expected = 0, .overflow = true },
-    }) |c| {
-        const result = try c.int.binary(c.op, c.a, c.b);
-        try t.expectEqual(c.expected, result.bits);
-        try t.expectEqual(c.overflow, result.overflow);
-    }
-    try t.expectError(error.DivisionOverflow, byte.binary(.rem, 128, 255));
-    try t.expectError(error.DivisionByZero, wide.binary(.div, 1, 0));
 }
 
 test "rust.code.eval checked overflow branches through a reference and respects storage death" {

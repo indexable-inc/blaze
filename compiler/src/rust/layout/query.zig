@@ -159,7 +159,7 @@ pub fn Cache(comptime Q: type) type {
             }
         }
 
-        fn fieldType(self: *Self, id: Def, args: ty.List) anyerror!ty.Ty {
+        pub fn fieldType(self: *Self, id: Def, args: ty.List) anyerror!ty.Ty {
             return self.substitute(try self.items.typeOf(id), args);
         }
 

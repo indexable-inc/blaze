@@ -1,5 +1,6 @@
 //! Scalar Rust ABI. Registers carry zero extended low bits. Signed
 //! operations sign extend at the use, including casts.
+pub const records_api = @import("records.zig");
 const slices = @import("slices.zig");
 const std = @import("std");
 const layout = @import("../layout/mod.zig");
@@ -72,7 +73,7 @@ pub fn lowerWith(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body, op
     const direct = if (body.blocks.len == 1) try a.alloc(V, body.locals.len * stride) else null;
     defer if (direct) |d| a.free(d);
     if (direct) |d| @memset(d, ssa.NONE);
-    var c: Context = .{ .ts = ts, .body = body, .b = &b, .direct = direct, .instances = opts.instances };
+    var c: Context = .{ .ts = ts, .body = body, .b = &b, .direct = direct, .records = opts.records, .instances = opts.instances };
     defer c.scratch.deinit(a);
     defer if (c.homes) |homes| a.free(homes);
     try places.reserve(&c, a);
@@ -135,6 +136,7 @@ pub const Context = struct {
     body: *const graph.Body,
     b: *Builder,
     direct: ?[]V,
+    records: ?*const records_api.Table = null,
     scratch: std.ArrayList(V) = .empty,
     homes: ?[]places.Home = null,
     instances: ?*const calls.Instances = null,
@@ -210,6 +212,7 @@ pub const Context = struct {
     fn assign(c: *Context, p: graph.Place, r: graph.Rvalue) !void {
         const dest = try c.slot(p);
         const b = c.b;
+        if (c.ts.tag(dest.t) == .adt) return records_api.assign(c, dest, r);
         if (c.ts.tag(dest.t) == .array) return arrays.assign(c, dest, r);
         if (r == .aggregate and r.aggregate.kind == .tuple and r.aggregate.fields.len == 2) {
             if (p.path.len != 0 or c.ts.tag(dest.t) != .tuple) return error.GapNestedPair;
