@@ -17,7 +17,8 @@ const Context = struct {
     dir: Dir,
     depth: u32 = 0,
 };
-const Pending = struct { ctx: Context, place: Place, segments: []const Symbol, global: bool };
+const Snapshot = struct { start: usize = 0, end: usize = 0, parent: ?usize = null };
+const Pending = struct { snapshot: Snapshot, ctx: Context, place: Place, segments: []const Symbol, global: bool };
 const Shadow = struct { name: Symbol, previous: ?Def };
 
 pub fn run(c: *Crate, p: Place, items: tree.List) !void {
@@ -44,6 +45,10 @@ fn settle(w: *Walk) anyerror!void {
             const res = macroPath(c, call.ctx.scope, call.place, x.path, call.segments, call.global) orelse continue;
             if (res.unresolved != 0) continue;
             w.pending.items[i] = null;
+            // Reopen only the lexical history visible when this call was queued.
+            const parent = w.snapshots.items.len;
+            try w.snapshots.append(c.a, call.snapshot);
+            w.frame = .{ .start = c.revision, .parent = parent };
             try w.expand(call, res.res.def);
             progress = true;
         }
@@ -112,8 +117,18 @@ const Walk = struct {
     c: *Crate,
     prelude: ?Place = null,
     pending: List(?Pending) = .empty,
-    textual: std.AutoHashMapUnmanaged(Symbol, Def) = .empty,
+    snapshots: List(Snapshot) = .empty,
+    frame: Snapshot = .{},
     changes: List(Shadow) = .empty,
+
+    fn lookup(w: *Walk, name: Symbol) ?Def {
+        var cursor = w.frame;
+        cursor.end = w.c.revision;
+        while (true) {
+            if (w.c.atRevision(w.boundary, name, cursor.start, cursor.end, true)) |d| return d;
+            cursor = w.snapshots.items[cursor.parent orelse return null];
+        }
+    }
 
     fn list(w: *Walk, ctx: Context, b: ids.Buffer, l: tree.List) anyerror!void {
         for (0..l.len) |i| try w.item(ctx, .{ .buffer = b, .node = w.c.ast(b).list(l)[i] });
@@ -198,8 +213,9 @@ const Walk = struct {
                 const path = c.ast(p.buffer).as(.path, x.path);
                 if (path.segments.len == 0) return c.fault(p, .syntax, "empty macro path");
                 const seg = c.segments(.{ .buffer = p.buffer, .node = x.path }, try c.a.alloc(Symbol, path.segments.len));
-                const call: Pending = .{ .ctx = ctx, .place = p, .segments = seg, .global = path.global == .yes };
-                if (seg.len == 1 and !call.global) if (w.textual.get(seg[0])) |d| return w.expand(call, d);
+                w.frame.end = c.revision;
+                const call: Pending = .{ .snapshot = w.frame, .ctx = ctx, .place = p, .segments = seg, .global = path.global == .yes };
+                if (seg.len == 1 and !call.global) if (w.lookup(seg[0])) |d| return w.expand(call, d);
                 return w.pending.append(c.a, call);
             },
             else => return c.fault(p, .gap, @tagName(node)),
@@ -240,8 +256,7 @@ const Walk = struct {
             .param_lifetime, .param_const, .param_type => try c.params.put(c.a, .{ .owner = ctx.parent, .name = name }, d),
             .macro => {
                 if (node == .item_macro) try c.table.define(scope, .macros, name, d, vis) else {
-                    try w.changes.append(c.a, .{ .name = name, .previous = w.textual.get(name) });
-                    try w.textual.put(c.a, name, d);
+                    try w.changes.append(c.a, .{ .name = name, .previous = w.lookup(name) });
                     try c.mark(w.boundary, name, d);
                     if (m.macro_export) try c.table.define(c.table.root, .macros, name, d, .public);
                 }
@@ -272,7 +287,6 @@ const Walk = struct {
                 if (!m.macro_use) while (w.changes.items.len > mark) {
                     const change = w.changes.pop().?;
                     try c.mark(w.boundary, change.name, change.previous);
-                    if (change.previous) |prev| try w.textual.put(c.a, change.name, prev) else _ = w.textual.remove(change.name);
                 };
             },
             inline .item_impl, .item_trait, .item_foreign_mod => |x| try w.list(sub, p.buffer, x.items),
@@ -312,7 +326,7 @@ const Walk = struct {
         } else {
             var request: @import("imports.zig").Use = .{ .scope = scope, .path = path, .global = absolute, .glob = u.kind == .glob, .alias = if (u.rename.unwrap()) |tok| c.symbol(p, tok) else null, .vis = vis, .place = p, .token = t.token(p.node) };
             if (!absolute and !request.glob and path.len == 1) {
-                if (w.textual.get(path[0])) |d| {
+                if (w.lookup(path[0])) |d| {
                     request.textual = .{ .def = d, .vis = if (c.metadata.items[d.index].macro_export) .public else .{ .restricted = c.table.root } };
                 }
             }
@@ -447,4 +461,60 @@ pub fn expandBody(c: *Crate, owner: Def, local: ?Def, p: Place, n: tree.Index, a
     };
     const v = tt.index(c.a, c.symbols, tokens, @fromBackingInt(0)) catch |err| return c.fault(p, .syntax, @errorName(err));
     _ = try c.parse(v, "", .{ .call = p }, kind);
+}
+
+test "rust.names block items hoist, preserve generic and module scope and stay private" {
+    const front = @import("crate.zig");
+    const A = std.mem.Allocator;
+    const Str = []const u8;
+    const fixture = struct {
+        fn read(_: A, _: Str) anyerror!Str {
+            return
+            \\#![blaze::arbitrary_ints]
+            \\mod outer {
+            \\    struct Inner(*const Self, u24, i3);
+            \\    pub struct A;
+            \\    pub use u8 as Byte;
+            \\    enum Choice { First }
+            \\    fn sized<const N: usize>() {}
+            \\    macro_rules! accept { ($e:expr) => { $e } }
+            \\    macro_rules! send { ($n:literal) => { accept!(sized::<$n>()) } }
+            \\    fn nested() { send!(4); }
+            \\    fn make(b: Byte) -> Choice { Choice::from(b) }
+            \\    macro_rules! declare { ($( $v:vis struct $n:ident; )+) => { $( $v struct $n; )+ } }
+            \\    pub(crate) use declare;
+            \\    self::declare!(pub struct Extra;);
+            \\    macro_rules! via { () => { declare!(struct Early;); } }
+            \\    pub(crate) use via;
+            \\    self::via!();
+            \\    macro_rules! declare { () => {} }
+            \\    type Check = Early;
+            \\    fn f<T>(x: T) {
+            \\        macro_rules! capture { () => { x } }
+            \\        let captured = capture!();
+            \\        let y: T = x;
+            \\        let k: Local = build(self::A);
+            \\        struct Local(Alias);
+            \\        use self::A as Alias;
+            \\        macro_rules! make { () => { Local(A) } }
+            \\        fn build(_: Alias) -> Local { make!() }
+            \\        { const N: u8 = 1; let n = N; let z = make!(); }
+            \\        extern "C" { fn run(a: Alias); }
+            \\        unsafe { run(A); }
+            \\    }
+            \\}
+            ;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const syms = try a.create(front.Symbols);
+    try syms.init(a);
+    const c = try front.build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = "lib.rs", .read = fixture.read, .edition = .rust2021 });
+    for (c.faults()) |f| std.debug.print("{s} {s}\n", .{ @tagName(f.code), f.text });
+    try std.testing.expectEqual(0, c.faults().len);
+    const outer = c.table.resolve(c.table.root, .types, &.{try c.intern("outer")}, false).?.res.def;
+    try std.testing.expect(c.table.resolve(outer, .types, &.{try c.intern("Local")}, false) == null);
+    try std.testing.expectEqual(9, c.sources().len);
 }

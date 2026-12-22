@@ -75,11 +75,12 @@ pub const Crate = struct {
     traits: Map(Def, []const Def) = .empty,
     foreign: Map(ids.Crate, *const Crate) = .empty,
     matchers: Map(Arm, @import("match.zig").Matcher) = .empty,
+    revision: usize = 0,
     history: Map(Key, List(Change)) = .empty,
     contexts: List(Def) = .empty,
 
     pub const Arm = struct { def: Def, at: u32 };
-    const Change = struct { pos: usize, def: ?Def };
+    const Change = struct { revision: usize, pos: usize, def: ?Def };
     fn borrow(c: *Crate, other: *const Crate) !void {
         if (other.symbols != c.symbols or other.options.id == c.options.id) return error.InvalidDependency;
         if (c.foreign.get(other.options.id)) |prev| {
@@ -106,7 +107,8 @@ pub const Crate = struct {
     pub fn mark(c: *Crate, boundary: Def, name: Symbol, d: ?Def) !void {
         const e = try c.history.getOrPut(c.a, .{ .owner = boundary, .name = name });
         if (!e.found_existing) e.value_ptr.* = .empty;
-        try e.value_ptr.append(c.a, .{ .pos = c.rows.len, .def = d });
+        c.revision += 1;
+        try e.value_ptr.append(c.a, .{ .revision = c.revision, .pos = c.rows.len, .def = d });
     }
     pub fn textual(c: *const Crate, owner: Def, name: Symbol) ?Def {
         var pos = owner;
@@ -121,14 +123,17 @@ pub const Crate = struct {
         return c.previous(.none, pos, name);
     }
     fn previous(c: *const Crate, boundary: Def, pos: Def, name: Symbol) ?Def {
+        return c.atRevision(boundary, name, 0, pos.index, false);
+    }
+    pub fn atRevision(c: *const Crate, boundary: Def, name: Symbol, start: usize, limit: usize, comptime by_time: bool) ?Def {
         const events = (c.history.get(.{ .owner = boundary, .name = name }) orelse return null).items;
         var lo: usize = 0;
         var hi = events.len;
         while (lo < hi) {
             const mid = lo + (hi - lo) / 2;
-            if (events[mid].pos <= pos.index) lo = mid + 1 else hi = mid;
+            if ((if (by_time) events[mid].revision else events[mid].pos) <= limit) lo = mid + 1 else hi = mid;
         }
-        return if (lo == 0) null else events[lo - 1].def;
+        return if (lo == 0 or events[lo - 1].revision <= start) null else events[lo - 1].def;
     }
     pub fn home(c: *const Crate, d: Def) *const Crate {
         return if (d.owner() == c.options.id) c else c.foreign.get(d.owner()).?;
@@ -520,54 +525,6 @@ test "rust.names builtin dispatch uses declared keys and ignores local shadows" 
         }
     }
     try std.testing.expect(seen);
-}
-
-test "rust.names block items hoist, preserve generic and module scope and stay private" {
-    const fixture = struct {
-        fn read(_: A, _: Str) anyerror!Str {
-            return
-            \\#![blaze::arbitrary_ints]
-            \\mod outer {
-            \\    struct Inner(*const Self, u24, i3);
-            \\    pub struct A;
-            \\    pub use u8 as Byte;
-            \\    enum Choice { First }
-            \\    fn sized<const N: usize>() {}
-            \\    macro_rules! accept { ($e:expr) => { $e } }
-            \\    macro_rules! send { ($n:literal) => { accept!(sized::<$n>()) } }
-            \\    fn nested() { send!(4); }
-            \\    fn make(b: Byte) -> Choice { Choice::from(b) }
-            \\    macro_rules! declare { ($( $v:vis struct $n:ident; )+) => { $( $v struct $n; )+ } }
-            \\    pub(crate) use declare;
-            \\    self::declare!(pub struct Extra;);
-            \\    fn f<T>(x: T) {
-            \\        macro_rules! capture { () => { x } }
-            \\        let captured = capture!();
-            \\        let y: T = x;
-            \\        let k: Local = build(self::A);
-            \\        struct Local(Alias);
-            \\        use self::A as Alias;
-            \\        macro_rules! make { () => { Local(A) } }
-            \\        fn build(_: Alias) -> Local { make!() }
-            \\        { const N: u8 = 1; let n = N; let z = make!(); }
-            \\        extern "C" { fn run(a: Alias); }
-            \\        unsafe { run(A); }
-            \\    }
-            \\}
-            ;
-        }
-    };
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const syms = try a.create(Symbols);
-    try syms.init(a);
-    const c = try build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = "lib.rs", .read = fixture.read, .edition = .rust2021 });
-    for (c.faults()) |f| std.debug.print("{s} {s}\n", .{ @tagName(f.code), f.text });
-    try std.testing.expectEqual(0, c.faults().len);
-    const outer = c.table.resolve(c.table.root, .types, &.{try c.intern("outer")}, false).?.res.def;
-    try std.testing.expect(c.table.resolve(outer, .types, &.{try c.intern("Local")}, false) == null);
-    try std.testing.expectEqual(7, c.sources().len);
 }
 
 test "rust.names explicit sysroot externs and hygienic macro roots preserve visibility" {
