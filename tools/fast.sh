@@ -21,6 +21,8 @@ renice -n 10 -p $$ >/dev/null # The scoring build goes first; see tools/bin/zig.
 cd "$root/compiler"
 # One output per checkout, tool and process, so that two runs do not replace each other's program.
 out=.zig-cache/fast; mkdir -p "$out"
+# Rosetta has AVX2 and FMA, and cpuid says so only when asked.
+export ROSETTA_ADVERTISE_AVX=1
 # f16c: without it a conversion to f16 calls a routine that returns in ax, and this generator reads xmm0.
 flags=(-fno-llvm -target x86_64-macos -mcpu=baseline+f16c -lc --stack 268435456 --cache-dir .zig-cache)
 # The digests that name store entries. The tool is native, so it is built once for each of its versions.
