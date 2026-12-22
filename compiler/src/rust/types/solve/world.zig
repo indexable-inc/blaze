@@ -344,6 +344,9 @@ test "rust.types adapter chain throughput and recursion limits" {
     const adapters = "mmmmmmmmmmmmmmmmmmmm";
     const text = "I" ++ adapters ++ "i";
     const goal20 = try w.goal(text);
+    s.goal_limit = 3;
+    try std.testing.expect((try s.prove(goal20)).status == .overflow);
+    s.goal_limit = 8192;
     const start = now();
     try std.testing.expect((try s.prove(goal20)).status == .yes);
     const cold = now() - start;
