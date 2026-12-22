@@ -59,6 +59,12 @@ def simd():
     alike("shadd uhadd srhadd urhadd shsub uhsub sabd uabd saba uaba smaxp sminp umaxp uminp", 3, "bhs")
     alike("sqadd uqadd sqsub uqsub sqshl uqshl sqrshl uqrshl", 3, "bhsd", "bhsd")
     alike("sshl ushl srshl urshl add sub", 3, "bhsd", "d")
+    alike("cmeq cmtst cmgt cmge cmhi cmhs cmle cmlt cmls cmlo", 3, "bhsd", "d")
+    alike("cmgt cmeq cmlt cmge cmle", 2, "bhsd", "d", ", #0")
+    alike("fcmeq fcmge fcmgt", 3, "hsd", "hsd"); alike("fcmle fcmlt facle faclt", 3, "hsd", "sd")
+    alike("fcmgt fcmeq fcmlt fcmge fcmle", 2, "hsd", "hsd", ", #0.0")
+    for z, g, last in zip(F, "wwwx", (15, 7, 3, 1)):
+        for i in ("ins", "mov"): out += [f"{i} v{r}.{z}[{k}], {s}" for r, k in ((0, 0), (31, last)) for s in (f"{g}11", f"{g}zr", f"v7.{z}[{last - k}]", f"v7.{z}[{k}]")]
     alike("sqdmulh sqrdmulh sqrdmlah sqrdmlsh", 3, "hs", "hs")
     alike("pmul", 3, "b")
     alike("fmulx frecps frsqrts facge facgt fabd", 3, "hsd", "hsd")

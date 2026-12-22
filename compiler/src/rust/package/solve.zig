@@ -11,6 +11,8 @@ pub const Inputs = struct {
     opts: m.Options = .{},
     lock: Lock = .{},
     cutoff: ?S = null,
+    /// Set where no version of a package serves all: who asked last, and what the others got.
+    clash: ?*S = null,
 };
 const State = struct {
     p: m.Package,
@@ -174,6 +176,12 @@ const Solver = struct {
         const r = best orelse {
             if (reuse) |id| return s.domain(id, host);
             for (selected.items) |prev| try s.conflict.append(s.a, prev.id);
+            if (s.in.clash) |to| {
+                var out: std.Io.Writer.Allocating = .init(s.a);
+                out.writer.print("{s} {s} needs {s} {s}, which no version chosen for another package is:", .{ from.name, from.version, d.package, d.req }) catch return error.OutOfMemory;
+                for (selected.items) |prev| out.writer.print(" {s}", .{s.nodes.items[prev.id].p.version}) catch return error.OutOfMemory;
+                to.* = out.written();
+            }
             return error.VersionConflict;
         };
         s.next += 1;

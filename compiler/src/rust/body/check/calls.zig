@@ -644,12 +644,19 @@ pub fn deferProjections(c: anytype, at: Expr, term: T) !T {
     const relate = @import("../../types/relate.zig");
     var obligations: std.ArrayList(relate.Deferred) = .empty;
     defer obligations.deinit(c.a);
+    // A goal about a value that lost the lifetimes of its binder can say nothing of them. `flow` relates the declared types.
+    var owes = true;
     const result = relate.generalize(&c.table, term, &obligations, .refuse) catch |err| blk: {
         if (err != error.EscapingAliasBinder) return err;
         var value = term;
         var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try environment(c));
-        // A value that still waits for a variable has no place to go to: this stays a named gap.
-        if ((try s.normalize(&value)).status != .yes) return err;
+        const mark = c.table.owed.items.len;
+        defer place(c, mark, at);
+        // `for<'a> fn(&'a mut ?T) -> ?D::Of<'a>`: the value comes with `?D`.
+        if ((try s.normalize(&value)).status != .yes) {
+            owes = false;
+            break :blk try relate.generalize(&c.table, term, &obligations, .erase);
+        }
         break :blk try relate.generalize(&c.table, value, &obligations, .keep);
     };
     for (obligations.items) |o| {
@@ -668,7 +675,7 @@ pub fn deferProjections(c: anytype, at: Expr, term: T) !T {
         }
         if (alias.kind != .projection) return error.UnnormalizedSignature;
         const pred = try c.ts.make(.{ .is_projection = .{ .regions = 0, .def = alias.def, .args = alias.args, .term = .of(.ty, o.target) } });
-        try c.pending.append(c.a, .{ .at = at, .pred = pred });
+        try c.pending.append(c.a, .{ .at = at, .pred = pred, .owes = owes });
     }
     return result;
 }

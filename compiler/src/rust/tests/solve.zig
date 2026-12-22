@@ -1684,6 +1684,21 @@ test "rust.body a bound of an associated type that names its own trait again" {
     try t.end();
 }
 
+test "rust.body what the value of a family with a lifetime of a function pointer owes belongs to the expression" {
+    var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} trait Has:'static{type Of<'a>;} struct My<T>(T); impl<T:'static> Has for My<T>{type Of<'a> =&'a mut T;} struct Acc<T:'static,D:Has=My<T>>{g:fn(&mut T)->D::Of<'_>}" };
+    t.row("impl<T> Acc<T>{fn new()->Self{Self{g:|x|x}}}", null);
+    t.row("fn f<T:'static>()->Acc<T>{fn id<T>(x:&mut T)->&mut T{x} Acc{g:id}}", null);
+    t.row("impl<T> Acc<T>{fn new()->Self{Self{g:|_|0u8}}}", true);
+    // `D` is known after the literal, and the value of its family with it.
+    t.row("fn f<T:'static,D:Has>(g:fn(&mut T)->D::Of<'_>)->Acc<T,D>{let a=Acc{g}; a}", null);
+    t.row("fn f<T:'static>(g:fn(&mut T)->&mut T)->Acc<T>{let a=Acc{g}; a}", null);
+    t.row("fn f<T:'static>()->Acc<T>{fn id<T>(x:&mut T)->&mut T{x} let a=Acc{g:id}; a}", null);
+    t.row("fn f<T:'static,D:Has,E:Has>(g:fn(&mut T)->D::Of<'_>)->Acc<T,E>{let a=Acc{g}; a}", .projection_mismatch);
+    t.row("fn f<T:'static>(g:fn(&mut T)->&T)->Acc<T>{let a=Acc{g}; a}", .projection_mismatch);
+    t.row("fn f<T:'static>(g:fn(&mut T)->&mut T){let a=Acc{g};}", .undecided_bound);
+    try t.end();
+}
+
 test "rust.body undecided goals share a proof, but none is its own" {
     // Each adapter's trait goal and each projection on it repeat its bounds: 3^10 goals without sharing.
     var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} trait Q{} impl Q for u8{} trait P{type I;type S;} struct L<A>(A); impl<A:Q> P for L<A>{type I=A;type S=A;} struct M<X>(X); impl<X:P<I=I,S=S>,I,S> P for M<X>{type I=I;type S=S;} struct V<T>(T); impl<T> V<T>{fn new()->V<T>{loop{}} fn m(&self)->u8{1} fn set(&self,t:T){}} fn w<X:P>(x:X)->M<X>{loop{}} fn l<A>(v:&V<A>)->L<A>{loop{}}" };

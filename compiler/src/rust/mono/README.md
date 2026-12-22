@@ -22,7 +22,7 @@ of roots that later fail.
 The native command reuses relocation-free leaf code from the function store.
 Depth counts first demands including the root. Multiple roots can shorten the chain.
 Discovery and checking are serial. SSA emission uses the selected worker pool.
-A panic does what `package/cfg.zig` says for the target: it unwinds on Mach-O arm64 and aborts elsewhere. The tier disables arithmetic overflow checks.
+A panic does what `package/cfg.zig` says for the target: it unwinds on every target of `blaze build` and aborts elsewhere. The tier disables arithmetic overflow checks.
 
 The run rung builds all its programs over the library as one package, with the code of `blaze build`, and rustc
 builds the same units. Each program is a module, and `BLAZE_PROGRAM` names the one that a process runs. A program
