@@ -2057,6 +2057,13 @@ test "rust.flow a constant in a constant of an impl has the bounds of the impl" 
     });
 }
 
+test "rust.flow a pattern may pass over a field whose type rests on a lifetime" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(v:&V)->u8{match v{V::S(_)=>1,V::B(x)=>**x}} trait To<'a,P>{type O:'a;} impl<'a> To<'a,u8> for str{type O=u32;} impl<'a,P,T:?S+To<'a,P>> To<'a,P> for &'a T{type O=T::O;} enum V<'a>{S(<&'a str as To<'a,u8>>::O),B(&'a u8)}", 0 },
+        .{ "fn f<'a,'b>(v:V<'a>)->&'b u8{match v{V::S(x)=>x,V::B(x)=>&1}} trait To<'a,P>{type O:'a;} impl<'a> To<'a,u8> for str{type O=&'a u8;} impl<'a,P,T:?S+To<'a,P>> To<'a,P> for &'a T{type O=T::O;} enum V<'a>{S(<&'a str as To<'a,u8>>::O),B(&'a u8)}", 1 },
+    });
+}
+
 test "rust.flow a borrowed constant lives forever" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f()->&'static [i32] {const S:&[i32]=&[1,-2]; S}", 0 },
