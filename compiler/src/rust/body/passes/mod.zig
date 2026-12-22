@@ -227,7 +227,7 @@ fn inherited(a: A, ts: ty.Types, q: anytype, d: ids.Def) !hazard.Set {
 
 /// Marks what constant evaluation can reach: the body itself if it is const,
 /// and the body of each `const` closure. Null when that is nothing.
-fn constParts(a: A, b: *const hir.Body, const_body: bool) !?[]const bool {
+pub fn constParts(a: A, b: *const hir.Body, const_body: bool) !?[]const bool {
     var any = const_body;
     for (b.exprs) |n| any = any or (n == .closure and n.closure.is_const);
     if (!any) return null;
