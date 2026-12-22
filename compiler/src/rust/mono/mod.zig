@@ -818,7 +818,7 @@ pub const Queue = struct {
                 },
                 .static => |d| try self.bind(d, depth),
                 .bytes => |lit| try self.hold(lit),
-                .term, .zero_sized => {},
+                .term, .zero_sized, .assembly => {},
             }
             // Functions lower in parallel and cannot add data.
             if (self.program == null) {

@@ -137,7 +137,6 @@ pub fn lowerWith(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body, op
             .tail_call => return error.GapTailCall,
             .assert => |check| try @import("dispatch.zig").assertion(&c, @fromBackingInt(@as(u32, @intCast(i))), check, opts),
             .yield, .false_edge, .false_unwind => return error.InvalidLoweredTerminator,
-            .asm_ => return error.GapAssembly,
         }
     }
     if (c.trap_block) |id| {

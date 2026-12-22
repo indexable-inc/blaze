@@ -634,7 +634,6 @@ pub const Frame = struct {
                 .unwind_terminate => return error.ConstantAborted,
                 .unwind_resume => return error.GapUnwind,
                 .yield, .false_edge, .false_unwind => return error.NotLowered,
-                .asm_ => return error.GapAsm,
             };
         }
         return error.EvalLimit;

@@ -273,7 +273,7 @@ const Flow = struct {
                 .constant => |c| switch (c.value) {
                     .bytes, .static => .{},
                     .item => |item| if (item.promoted != null) .{} else unknown,
-                    .term, .zero_sized => unknown,
+                    .term, .zero_sized, .assembly => unknown,
                 },
             },
             .ref => |r| blk: {
@@ -358,7 +358,7 @@ const Flow = struct {
                 .false_edge => |x| self.edge(x.real),
                 .false_unwind => |x| self.edge(x.real),
                 .return_, .unreachable_, .unwind_resume, .unwind_terminate => {},
-                .yield, .tail_call, .asm_ => return error.GapReturnRegionTerminator,
+                .yield, .tail_call => return error.GapReturnRegionTerminator,
             }
         }
         return null;

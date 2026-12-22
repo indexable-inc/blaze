@@ -313,11 +313,6 @@ fn Analysis(comptime Q: type) type {
                     s.undecided = true;
                     try s.call(v.callee, s.b.operands[v.args.start..][0..v.args.len]);
                 },
-                .asm_ => |v| {
-                    s.undecided = true;
-                    for (s.b.targets[v.targets.start..][0..v.targets.len]) |to| try s.edge(to.block);
-                    try s.unwind(v.unwind);
-                },
             }
         }
 

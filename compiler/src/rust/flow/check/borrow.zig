@@ -389,7 +389,7 @@ const Analysis = struct {
                 try s.edge(y.resume_at);
                 if (y.on_drop) |to| try s.edge(to);
             },
-            .asm_, .tail_call => return error.SuspendedLoan,
+            .tail_call => return error.SuspendedLoan,
         }
     }
 
