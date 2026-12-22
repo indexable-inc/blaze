@@ -13,7 +13,9 @@ zig build ladder -- ~/.blaze/corpus --rung=flow --jobs=6
 
 The oracle reads literal fixture rows from `test.zig`. It checks parameterized
 functions as libraries and runs the zero-argument functions with expected
-results. It also runs its own destructor fixture on normal and panic exits.
+results. It checks receiver reservations against two scalar method calls,
+runs a destructor fixture on normal and panic exits, and compares the order
+of scrutinee destruction and the else branch under Rust 2021 and 2024.
 The Zig tests evaluate scalar graphs and inspect cleanup edges directly.
 The evaluator cannot execute destructor calls with unwind edges.
 

@@ -7,7 +7,7 @@ const ty = @import("../types/ty.zig");
 const flow = @import("mod.zig");
 const eval = @import("../code/eval.zig").eval;
 const A = std.mem.Allocator;
-const Case = enum { add, branch, labelled, binding, uninitialized, immutable, moved, conflict, nll, destructors, repeated, speed };
+const Case = enum { add, branch, labelled, binding, uninitialized, immutable, moved, conflict, nll, destructors, rescope, repeated, speed };
 const Body = struct { h: hir.Body, types: typed.Typed };
 
 fn origin(i: usize) hir.Origin {
@@ -107,6 +107,15 @@ const Fixture = struct {
                 _ = try f.bind(nominal, false, true, null);
                 return f.expr(.i32, .{ .binary = .{ .op = .add, .lhs = try f.literal(1), .rhs = try f.literal(2) } });
             },
+            .rescope => {
+                const nominal = try ts.make(.{ .adt = .{ .def = .fromRaw(1), .args = .no_args } });
+                const arg = try f.bind(nominal, false, true, null);
+                const temp = try f.expr(nominal, .{ .block = .{ .stmts = .{}, .tail = .of(try f.read(arg)), .is_unsafe = false, .labelled = false } });
+                const field = try f.expr(.i32, .{ .field = .{ .value = temp, .name = .empty } });
+                try f.pats.append(f.a, .{ .value = try f.literal(1) });
+                const cond = try f.expr(.bool, .{ .let_ = .{ .pat = @fromBackingInt(1), .value = field } });
+                return f.expr(.i32, .{ .if_ = .{ .cond = cond, .then = try f.literal(1), .else_ = .of(try f.literal(2)) } });
+            },
             .repeated => {
                 const len = try ts.make(.{ .ct_int = .{ .ty = .usize, .w0 = @intCast(count), .w1 = 0, .w2 = 0, .w3 = 0 } });
                 const array = try ts.make(.{ .array = .{ .elem = .i32, .len = len } });
@@ -133,6 +142,7 @@ fn fixture(a: A, ts: ty.Types, case: Case, count: usize) !Body {
     for (f.nodes.items, origins, res, 0..) |node, *o, *r, i| {
         o.* = origin(i);
         if (node == .local) r.* = .{ .local = node.local };
+        if (node == .field) r.* = .{ .field = 0 };
     }
     const pats = try a.alloc(hir.Origin, m);
     for (pats, 0..) |*o, i| o.* = origin(i);
@@ -158,7 +168,7 @@ fn fixture(a: A, ts: ty.Types, case: Case, count: usize) !Body {
             .adjust_at = try fill(a, u32, n + 1, 0),
             .adjusts = &.{},
             .resolution = res,
-            .pat_ty = f.local_ty.items,
+            .pat_ty = if (case == .rescope) try a.dupe(ty.Ty, &.{ f.local_ty.items[0], .i32 }) else f.local_ty.items,
             .pat_derefs = try fill(a, []const ty.Ty, m, &.{}),
             .pat_resolution = try fill(a, typed.Resolution, m, .builtin),
             .pat_mode = try fill(a, typed.BindingMode, m, .move),
@@ -458,5 +468,42 @@ test "rust.flow receiver reservation permits argument reads until call activatio
             try t.expect(out == .body);
             try t.expectEqual(.mutable, out.body.statements[0].assign.value.ref.kind);
         }
+    }
+}
+
+test "rust.flow failed if let drops the scrutinee before else starting in 2024" {
+    const g = @import("graph.zig");
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ts = try types(a);
+    const input = try fixture(a, ts, .rescope, 0);
+    var facts: @import("build/facts.zig").Facts = .{};
+    try facts.behavior.put(a, input.types.local_ty[0], .drop);
+    for ([_]@import("../ids.zig").Edition{ .rust2021, .rust2024 }) |edition| {
+        const b = try @import("build/mod.zig").withFacts(a, ts, &input.h, &input.types, .i32, edition, true, facts);
+        try flow.validate(&b);
+        const branch = b.blocks[0].terminator.switch_int;
+        const temp = branch.value.copy.local;
+        var id: g.Block = branch.otherwise.?;
+        var assigned = false;
+        for (0..b.blocks.len) |_| {
+            const block = b.blocks[@backingInt(id)];
+            const range = block.statements;
+            for (b.statements[range.start..][0..range.len]) |stmt| {
+                if (stmt == .assign and stmt.assign.place.local == .ret) assigned = true;
+            }
+            switch (block.terminator) {
+                .goto => |next| id = next,
+                .drop => |drop| {
+                    try t.expectEqual(temp, drop.place.local);
+                    try t.expectEqual(edition == .rust2021, assigned);
+                    break;
+                },
+                else => return error.MissingScrutineeDrop,
+            }
+        } else return error.MissingScrutineeDrop;
+        const checked = try flow.lower(a, ts, &b);
+        try t.expect(checked == .body);
     }
 }

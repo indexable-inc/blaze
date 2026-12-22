@@ -51,5 +51,20 @@ fn main() {
     assert order == "21 21", order
     print("parameter destruction on return and unwind", order)
 
+    scope_source = """
+struct M(i32);
+impl Drop for M { fn drop(&mut self) {print!("D");} }
+fn f(x:M) -> i32 {
+    if let 1 = {x}.0 {1} else {print!("E"); 2}
+}
+fn main() {assert_eq!(f(M(2)),2);}
+"""
+    for edition, expected in [("2021", "ED"), ("2024", "DE")]:
+        subprocess.run(["rustc", "--edition=" + edition, "-", "-o", target],
+                       input=scope_source, text=True, check=True)
+        order = subprocess.check_output([target], text=True)
+        assert order == expected, order
+        print(edition, "if let destruction and else", order)
+
 print(f"{len(cases)} cases, {sum(int(c) != 0 for _, c, _ in cases)} coded errors, "
       f"{sum(r is not None and int(c) == 0 for _, c, r in cases)} executed results")
