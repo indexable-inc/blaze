@@ -148,7 +148,7 @@ pub fn finish(a: std.mem.Allocator, ts: ty.Types, built: *const g.Body, q: anyty
 fn checked(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, q: anytype, facts: @import("build/facts.zig").Facts) !?Fault {
     if (try @import("check/access.zig").check(a, ts, b)) |f| return f;
     if (comptime @TypeOf(q) != @TypeOf(null)) {
-        const proof = try @import("check/loans.zig").prove(a, ts, q, facts.cache orelse return error.MissingSolverCache, b, facts.args, facts.context != null or facts.generator, facts.paid, facts.needs);
+        const proof = try @import("check/loans.zig").prove(a, ts, q, facts.cache orelse return error.MissingSolverCache, b, facts.args, facts.context != null or facts.generator, facts.guarded.count() != 0, facts.paid, facts.needs);
         if (proof.loans == .fault) return proof.loans.fault;
         if (!proof.held) return proof.fault orelse error.GapRegionConstraint;
         if (proof.loans == .gap) return proof.loans.gap;

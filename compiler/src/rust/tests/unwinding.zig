@@ -1,0 +1,212 @@
+//! Programs that panic, run on the SSA itself: images have no unwind tables yet, so no processor can.
+//! `Machine` unwinds as the system's unwinder does: a call without an edge is passed over.
+const std = @import("std");
+const mono = @import("../mono/mod.zig");
+const compile = @import("../compile.zig");
+const ssa = @import("../../ir/ssa/mod.zig");
+const opt = @import("../../ir/opt.zig");
+
+const Machine = struct {
+    a: std.mem.Allocator,
+    m: *const ssa.Module,
+    fuel: u32 = 100_000,
+    /// The exception under way after `error.Unwinding`.
+    object: u64 = 0,
+
+    const code = 1 << 60;
+    const foreign = 1 << 61;
+    const Error = error{ OutOfMemory, Unwinding, Stopped, InCleanup, Trapped, OutOfFuel, UnknownInstruction, UnknownFunction, ExceptionLost };
+
+    fn call(s: *Machine, id: u64, args: []const u64) Error!u64 {
+        if (id & foreign != 0) {
+            const name = s.m.extern_syms.items[@intCast(id & ~@as(u64, foreign))];
+            if (std.mem.eql(u8, name, "throw")) {
+                s.object = 0x1234;
+                return error.Unwinding;
+            }
+            if (std.mem.eql(u8, name, "_Unwind_Resume")) return if (args[0] == s.object) error.Unwinding else error.ExceptionLost;
+            if (std.mem.eql(u8, name, "stop")) return error.Stopped;
+            if (std.mem.eql(u8, name, "stop_cleanup")) return error.InCleanup;
+            return error.UnknownFunction;
+        }
+        const f = &s.m.functions.items[@intCast(id & ~@as(u64, code))];
+        const v = try s.a.alloc(u64, f.insts.len);
+        var from: ssa.BlockId = 0;
+        var at: ssa.BlockId = 0;
+        while (true) {
+            const block = f.blocks.items[at];
+            var next: ssa.BlockId = undefined;
+            var left: enum { no, returned, unwound } = .no;
+            // Phis read their inputs at once.
+            var held: std.ArrayList([2]u64) = .empty;
+            for (block.inst_start..block.inst_end) |i| if (f.insts.items(.op)[i] == .phi) {
+                for (f.phiArgsOf(i)) |in| if (in.block == from) try held.append(s.a, .{ i, v[in.value] });
+            };
+            for (held.items) |x| v[@intCast(x[0])] = x[1];
+            for (block.inst_start..block.inst_end) |i| {
+                if (s.fuel == 0) return error.OutOfFuel;
+                s.fuel -= 1;
+                const x = f.insts.get(i);
+                const n = f.insts.len;
+                const l = if (x.lhs < n) v[x.lhs] else 0;
+                const r = if (x.rhs < n) v[x.rhs] else 0;
+                switch (x.op) {
+                    .block, .nop, .phi => {},
+                    .const_u64 => v[i] = x.constVal(),
+                    .param => v[i] = args[x.aux],
+                    .fn_ptr => v[i] = code | @as(u64, x.aux),
+                    .extern_addr => v[i] = foreign | @as(u64, x.lhs),
+                    .copy, .reinterpret => v[i] = l,
+                    .add => v[i] = l +% r,
+                    .sub => v[i] = l -% r,
+                    .mul => v[i] = l *% r,
+                    .bit_and => v[i] = l & r,
+                    .bit_or => v[i] = l | r,
+                    .bit_xor => v[i] = l ^ r,
+                    .shl => v[i] = l << @truncate(r),
+                    .lsr => v[i] = l >> @truncate(r),
+                    .asr => v[i] = @bitCast(@as(i64, @bitCast(l)) >> @truncate(r)),
+                    .cmp_eq => v[i] = @intFromBool(l == r),
+                    .cmp_ne => v[i] = @intFromBool(l != r),
+                    .cmp_ult => v[i] = @intFromBool(l < r),
+                    .cmp_ule => v[i] = @intFromBool(l <= r),
+                    .cmp_lt => v[i] = @intFromBool(@as(i64, @bitCast(l)) < @as(i64, @bitCast(r))),
+                    .cmp_le => v[i] = @intFromBool(@as(i64, @bitCast(l)) <= @as(i64, @bitCast(r))),
+                    .select => v[i] = if (l != 0) r else v[x.aux],
+                    .stack_alloc => v[i] = @intFromPtr((try s.a.alignedAlloc(u8, .@"16", x.lhs)).ptr),
+                    .load8 => v[i] = at8(u8, l, x.rhs).*,
+                    .load32 => v[i] = at8(u32, l, x.rhs).*,
+                    .load64 => v[i] = at8(u64, l, x.rhs).*,
+                    .store8 => at8(u8, l, x.aux).* = @truncate(r),
+                    .store32 => at8(u32, l, x.aux).* = @truncate(r),
+                    .store64 => at8(u64, l, x.aux).* = r,
+                    .call, .call_indirect => {
+                        const passed = try s.a.alloc(u64, x.rhs);
+                        for (f.callArgsOf(i), passed) |arg, *p| p.* = v[arg];
+                        left = .returned;
+                        v[i] = s.call(if (x.op == .call) code | @as(u64, x.aux) else v[x.aux], passed) catch |err| blk: {
+                            if (err != error.Unwinding or !f.unwinds(i)) return err;
+                            left = .unwound;
+                            break :blk 0;
+                        };
+                    },
+                    .unwind => next = if (left == .unwound) x.rhs else x.aux,
+                    .caught => v[i] = s.object,
+                    .jump => next = x.aux,
+                    .branch => next = if (l != 0) x.rhs else x.aux,
+                    .ret => return l,
+                    .trap => return error.Trapped,
+                    else => {
+                        std.debug.print("unknown instruction {t}\n", .{x.op});
+                        return error.UnknownInstruction;
+                    },
+                }
+            }
+            from = at;
+            at = next;
+        }
+    }
+
+    fn at8(comptime T: type, base: u64, offset: u32) *align(1) T {
+        return @ptrFromInt(base + offset);
+    }
+};
+
+/// Windows raises structured exceptions, which have no routine that resumes one.
+const no_runtime = @import("builtin").os.tag == .windows;
+
+const prelude = mono.closure_fixture[0..std.mem.indexOf(u8, mono.closure_fixture, "#[unsafe(no_mangle)]").?] ++
+    \\#[lang="drop"] trait Dispose {fn drop(&mut self);}
+    \\#[lang="clone"] trait Dup:Sized {fn clone(&self)->Self;}
+    \\#[lang="panic_bounds_check"] fn bounds(i:usize,n:usize)->!{raise()}
+    \\#[lang="panic_cannot_unwind"] fn cannot()->!{unsafe{stop()}}
+    \\#[lang="panic_in_cleanup"] fn twice()->!{unsafe{stop_cleanup()}}
+    \\#[rustc_intrinsic] unsafe fn catch_unwind<D>(f:unsafe fn(*mut D),d:*mut D,c:unsafe fn(*mut D,*mut u8))->bool;
+    \\unsafe extern "C" {fn throw()->!; fn stop()->!; fn stop_cleanup()->!;}
+    \\fn raise()->!{unsafe{throw()}}
+    \\struct D(*mut i32,i32); impl Dispose for D{fn drop(&mut self){unsafe{*self.0=*self.0*10+self.1}}}
+    \\struct Bomb(*mut i32); impl Dispose for Bomb{fn drop(&mut self){unsafe{*self.0=*self.0*10+9} raise()}}
+    \\fn log(p:*mut i32,n:i32){unsafe{*p=*p*10+n}}
+    \\fn keep(_:*mut i32,_:*mut u8){}
+    \\
+;
+
+test "rust.code a panic runs the cleanups on its way to the frame that catches it" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var failed: usize = 0;
+    // What `run` logs, digit by digit, and 1000000 more if the panic was caught. rustc agrees on each.
+    for ([_]struct { []const u8, Machine.Error!i32 }{
+        .{ "fn run(p:*mut i32){let a=D(p,1); let b=D(p,2); log(p,3);}", 321 },
+        .{ "fn run(p:*mut i32){let a=D(p,1); let b=D(p,2); raise();}", 1000021 },
+        // The cleanup reads what the variable holds at the call.
+        .{ "fn run(p:*mut i32){let mut a=D(p,1); a.1=7; let mut i=0; while i<3 {i=i+1; a.1=i; step(p,i);}} fn step(p:*mut i32,i:i32){log(p,i); if i==2 {raise()}}", 1000122 },
+        // The callee owns its argument, and a value that moved out is not dropped again.
+        .{ "fn take(d:D){log(d.0,5); raise()} fn run(p:*mut i32){let a=D(p,1); let b=D(p,2); take(b); log(p,8);}", 1000521 },
+        .{ "fn run(p:*mut i32){let a=D(p,1); let b=D(p,2); maybe(p,true,b); let c=D(p,3); raise();} fn maybe(p:*mut i32,b:bool,d:D){if b {let e=d; log(p,4);} log(p,6);}", 1042631 },
+        // A destructor that panics does not stop the others.
+        .{ "fn run(p:*mut i32){let a=D(p,1); let b=Bomb(p); let c=D(p,2);}", 1000291 },
+        .{ "struct Both(Bomb,D,D); fn run(p:*mut i32){let a=Both(Bomb(p),D(p,1),D(p,2));}", 1000912 },
+        .{ "fn run(p:*mut i32){let mut x=D(p,1); x=D(p,2); let c=[1,2]; let i=pick(); let y=c[i]; log(p,y);} fn pick()->usize{5}", 1000012 },
+        // The callee returns its result only if it returns.
+        .{ "fn make(p:*mut i32)->D{let d=D(p,4); raise(); d} fn run(p:*mut i32){let a=D(p,1); let b=make(p);}", 1000041 },
+        // Bodies that no source text defines clean up too.
+        .{ "struct N(*mut i32,i32); impl Dispose for N{fn drop(&mut self){log(self.0,self.1)}} impl Dup for N{fn clone(&self)->N{if self.1==3 {raise()} N(self.0,self.1+5)}} fn copy<T:Dup>(t:&T)->T{t.clone()} fn run(p:*mut i32){let t=(N(p,1),N(p,2),N(p,3)); let u=copy(&t);}", 1076123 },
+        .{ "fn once<F:FnOnce()>(f:F){f()} fn run(p:*mut i32){let d=D(p,6); let c=move||{let k=&d; log(k.0,k.1+1); raise()}; once(c)}", 1000076 },
+        // A second panic, or one that would leave C's convention, ends the program.
+        .{ "fn run(p:*mut i32){let a=Bomb(p); raise();}", error.InCleanup },
+        .{ "extern \"C\" fn wall(p:*mut i32){let a=D(p,1); raise();} fn run(p:*mut i32){wall(p)}", error.Stopped },
+        // One catch inside another.
+        .{ "fn inner(p:*mut i32){let a=D(p,2); raise()} fn run(p:*mut i32){let a=D(p,1); if unsafe{catch_unwind(inner,p,keep)} {log(p,3)} raise()}", 1000231 },
+    }) |case| for ([_]bool{ false, true }) |optimized| {
+        run(a, case[0], case[1], optimized) catch |err| {
+            std.debug.print("{t}, optimized {}: {s}\n", .{ err, optimized, case[0] });
+            failed += 1;
+        };
+    };
+    try std.testing.expectEqual(0, failed);
+}
+
+fn run(a: std.mem.Allocator, case: []const u8, want: Machine.Error!i32, optimized: bool) !void {
+    // The exception that `catch_unwind` hands over is the one thrown.
+    const entry = "fn got(p:*mut i32,e:*mut u8){if e as usize==0x1234 {unsafe{*p=*p+1000000}}} #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{let mut n=0; unsafe{if catch_unwind(run,&raw mut n,got) {if n<1000000 {n=-1}}} n}";
+    var product: mono.Product = .{ .cfg = &.{.{ .key = "panic", .value = "unwind" }} };
+    errdefer std.debug.print("fault {?s}\n", .{product.fault});
+    const compiled = compile.single(a, try std.mem.concat(a, u8, &.{ prelude, case, entry }), null, &product);
+    if (no_runtime) return std.testing.expectError(error.GapUnwindRuntime, compiled);
+    try compiled;
+    try opt.validateModule(a, &product.module);
+    if (optimized) {
+        _ = try opt.optimizeModule(a, &product.module);
+        try opt.validateModule(a, &product.module);
+    }
+    var machine: Machine = .{ .a = a, .m = &product.module };
+    const got = machine.call(product.entry, &.{});
+    if (want) |n| {
+        try std.testing.expectEqual(n, @as(i32, @truncate(@as(i64, @bitCast(try got)))));
+    } else |err| try std.testing.expectError(err, got);
+}
+
+test "rust.code an image whose frames have cleanups needs unwind tables" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{ "unwind", "abort" }) |panic| {
+        var product: mono.Product = .{ .cfg = &.{.{ .key = "panic", .value = panic }} };
+        const compiled = compile.single(a, prelude ++ "fn run(p:*mut i32){let a=D(p,1); log(p,2);} #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{let mut n=0; unsafe{if catch_unwind(run,&raw mut n,keep) {return 1;}} n}", null, &product);
+        if (no_runtime and panic[0] == 'u') {
+            try std.testing.expectError(error.GapUnwindRuntime, compiled);
+            continue;
+        }
+        try compiled;
+        const image = @import("../code/native_test.zig").publish(a, &product.module);
+        if (panic[0] == 'u') {
+            try std.testing.expectError(error.NoUnwindTables, image);
+            continue;
+        }
+        var jit = try image;
+        defer jit.deinit();
+        try std.testing.expectEqual(21, (try jit.getFn(*const fn () callconv(.c) i32, 0))());
+    }
+}

@@ -179,7 +179,7 @@ fn toInteger(wide: bool, signed: bool) Routine {
 const Shape = struct { wide: bool, int: lower.Integer };
 fn integer(ts: ty.Types, t: T) !Shape {
     if (t == T.bool or t == T.prim(.char)) return error.InvalidCastTarget;
-    if (lower.wideInteger(t)) return .{ .wide = true, .int = .{ .bits = 64, .signed = t == T.prim(.i128) } };
+    if (lower.wideInteger(ts, t)) return .{ .wide = true, .int = .{ .bits = 64, .signed = t == T.prim(.i128) } };
     return .{ .wide = false, .int = try .of(ts, t) };
 }
 

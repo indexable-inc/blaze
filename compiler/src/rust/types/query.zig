@@ -38,6 +38,13 @@ pub const Error = std.mem.Allocator.Error || error{
     Reported,
 };
 
+/// A checked body, which only the parts above `types` can read.
+pub const Stored = struct {
+    body: *const anyopaque,
+    /// False when a later question has to ask again.
+    final: bool,
+};
+
 /// Parameter indices run over the whole chain: `Self`, the parent's, then own.
 pub const Generics = struct {
     parent: ?*const Generics,
@@ -73,6 +80,15 @@ pub fn definer(q: anytype, def: Def) ?Def {
     var at = q.parent(def) orelse return null;
     while (q.kind(at) == .opaque_type) at = q.parent(at) orelse return null;
     return at;
+}
+
+/// Whether the body of `owner` gives the opaque type `def` its value.
+pub fn defines(q: anytype, owner: Def, def: Def) bool {
+    const at = definer(q, def) orelse return false;
+    if (at == owner) return true;
+    if (comptime !@hasDecl(@import("std").meta.Child(@TypeOf(q)), "definesOpaque")) return false;
+    if (q.kind(at) != .type_alias) return false;
+    return @import("std").mem.indexOfScalar(Def, q.definesOpaque(owner), at) != null;
 }
 
 /// The arguments of `def` itself. Those of a method or a hidden region can go on after them.

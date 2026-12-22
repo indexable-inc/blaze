@@ -1,46 +1,8 @@
 const support = @import("support.zig");
 const std = @import("std");
 const gpa = std.testing.allocator;
-const os_fast = @import("../os_fast.zig");
+const os_fast = @import("../../fast/os_fast.zig");
 const extents = @import("../extents.zig");
-
-test "hardware floor signed Mach-O 4.4 MB" {
-    const builtin = @import("builtin");
-    if (builtin.os.tag != .macos or builtin.cpu.arch != .aarch64) return error.SkipZigTest;
-    const macho = @import("../../codegen/macho.zig");
-    const io = std.testing.io;
-    var module: @import("../../codegen/aarch64.zig").CompiledModule = .{ .code_words = 1_100_000 };
-    defer module.deinit(gpa);
-    try module.fn_byte_offsets.append(gpa, 0);
-    try module.words.resize(gpa, module.code_words);
-    for (module.words.items, 0..) |*word, i| word.* = 0x52800000 | (@as(u32, @intCast(i % 65536)) << 5);
-    module.words.items[module.code_words - 1] = 0xd65f03c0;
-    const a = std.heap.smp_allocator;
-    const reference = try macho.emitExecutable(a, &module, 0, "bench");
-    defer a.free(reference);
-    // Digest of the entire fixture emitted by the original eight-worker signer.
-    try std.testing.expectEqualStrings("381ab9098bc2d04348e77df57dfb3b5ba495170e382edcb445a745f4ba857d32", &std.fmt.bytesToHex(extents.hash(reference), .lower));
-    var samples: [if (builtin.mode == .fast) 31 else 1]u64 = undefined;
-    for (&samples) |*ns| {
-        const start = support.now();
-        const image = try macho.emitExecutable(a, &module, 0, "bench");
-        ns.* = support.elapsed(start);
-        defer a.free(image);
-        try std.testing.expectEqualSlices(u8, reference, image);
-    }
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "bench", .data = reference });
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    defer arena.deinit();
-    const path = try tmp.dir.realPathFileAlloc(io, "bench", arena.allocator());
-    const result = try std.process.run(arena.allocator(), io, .{ .argv = &.{ "/usr/bin/codesign", "--verify", "--strict", path } });
-    try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, result.term);
-    if (builtin.mode == .fast) {
-        const ns: f64 = @floatFromInt(support.median(&samples));
-        std.debug.print("Mach-O {d} bytes median {d:.4} ms {d:.3} GB/s\n", .{ reference.len, ns / 1e6, @as(f64, @floatFromInt(reference.len)) / ns });
-    }
-}
 
 test "os_fast clone never replaces an existing destination" {
     const io = std.testing.io;

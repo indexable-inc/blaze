@@ -221,6 +221,8 @@ fn apply(in: *Inputs, op: ssa.Op) anyerror!?u32 {
     return switch (op) {
         // Part of every function here, or erased before code generation.
         .param, .ret, .block, .const_u64, .nop, .copy, .trap => return null,
+        // A landing pad is a whole graph: `regalloc_check_test.zig` builds one.
+        .unwind, .caught => return null,
         .phi, .jump, .branch => blk: {
             if (op != .branch) return null;
             const ways = [_]u32{ try b.createBlock(), try b.createBlock(), try b.createBlock() };

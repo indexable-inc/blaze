@@ -4,8 +4,8 @@ const Ip = Io.net.IpAddress;
 const cwd = Io.Dir.cwd;
 const Bytes = []const u8;
 const A = std.mem.Allocator;
-const os = @import("../store/os_fast.zig");
-const common = @import("../cli/common.zig");
+const os = @import("../fast/os_fast.zig");
+const common = @import("../fast/command.zig");
 const eq = common.eq;
 pub fn isHttp(url: Bytes) bool {
     return std.mem.startsWith(u8, url, "http://") or std.mem.startsWith(u8, url, "https://");

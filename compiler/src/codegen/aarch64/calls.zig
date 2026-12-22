@@ -31,6 +31,9 @@ code: *std.ArrayListUnmanaged(u32),
 func: *const Function,
 mode: CodegenMode,
 locs: []const types.Loc,
+/// Calls with a landing pad, for the caller's unwind tables.
+landings: *std.ArrayListUnmanaged(types.Landing),
+landing_allocator: Allocator,
 
 // SSA uses GPR homes for the raw bits. SIMD registers are live only
 // between this boundary and the actual call or return.
@@ -147,6 +150,9 @@ pub fn call(self: Calls, i: ValueId, target: Target, frame_size: u32, scratch: A
             try self.code.append(self.allocator, enc.NOP);
             try call_patches.append(patch_allocator, .{ .word_idx = patch_idx, .callee = callee });
         },
+    }
+    if (self.func.unwinds(i)) {
+        try self.landings.append(self.landing_allocator, .of(self.func, i, @intCast(self.code.items.len)));
     }
     if (pair) {
         if (tys[i] == .pair_ff) {

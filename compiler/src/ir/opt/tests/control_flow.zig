@@ -469,3 +469,84 @@ test "loop egraph skips outer loops and preserves an intermediate used after exi
     try std.testing.expectEqual(Op.bit_and, ops[saved]);
     try std.testing.expectEqual(saved, lhs[result]);
 }
+
+/// caller: a call of function 1, direct or through a pointer that is one of two functions.
+fn unwinding(a: std.mem.Allocator, callee_calls: bool, guess: bool) !Module {
+    var m: Module = .{};
+    errdefer m.deinit(a);
+    var b = try ssa.SsaBuilder.init(a, "caller", &.{.u64}, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    try b.sealBlock(0);
+    const x = try b.param(0);
+    const result = if (guess)
+        try b.callIndirect(try b.select(.ptr, x, try b.fnPtr(1), try b.fnPtr(2)), .u64, &.{x})
+    else
+        try b.call(1, .u64, &.{x});
+    const normal = try b.createBlock();
+    const pad = try b.createBlock();
+    try b.unwind(normal, pad);
+    try b.sealBlock(normal);
+    try b.sealBlock(pad);
+    b.switchToBlock(normal);
+    try b.ret(result);
+    b.switchToBlock(pad);
+    _ = try b.caught(.cleanup);
+    try b.ret(x);
+    _ = try m.addFunction(a, try b.finish());
+    for (1..3) |id| {
+        var callee = try ssa.SsaBuilder.init(a, "callee", &.{.u64}, .u64);
+        defer callee.deinit();
+        callee.switchToBlock(try callee.createBlock());
+        try callee.sealBlock(0);
+        const p = try callee.param(0);
+        try callee.ret(if (id == 1 and callee_calls) try callee.call(1, .u64, &.{p}) else try callee.add(p, p));
+        _ = try m.addFunction(a, try callee.finish());
+    }
+    return m;
+}
+
+test "a landing pad goes with the callee's last call, and no guess splits its call" {
+    const a = std.testing.allocator;
+    for ([_][2]bool{ .{ false, false }, .{ true, false }, .{ true, true } }) |row| {
+        errdefer std.debug.print("callee calls {}, through a pointer {}\n", .{ row[0], row[1] });
+        var m = try unwinding(a, row[0], row[1]);
+        defer m.deinit(a);
+        try opt.validateModule(a, &m);
+        if (row[1]) try std.testing.expectEqual(0, try @import("../devirt.zig").run(a, &m, 0));
+        if (!row[1]) _ = try @import("../inliner.zig").inlineSmallFunctions(a, &m, 64);
+        try opt.validateModule(a, &m);
+        const ops = m.functions.items[0].insts.items(.op);
+        const pads = std.mem.countScalar(Op, ops, .caught);
+        try std.testing.expectEqual(pads, std.mem.countScalar(Op, ops, .unwind));
+        try std.testing.expectEqual(@intFromBool(row[0]), pads);
+    }
+}
+
+test "a landing pad is entered by one unwinding call and nothing else" {
+    const a = std.testing.allocator;
+    const Bad = enum { nothing, no_call, pad_is_normal, no_caught, result_in_pad };
+    for (std.enums.values(Bad)) |bad| {
+        errdefer std.debug.print("{t}\n", .{bad});
+        var m = try unwinding(a, true, false);
+        defer m.deinit(a);
+        const insts = m.functions.items[0].insts;
+        const ops = insts.items(.op);
+        const call: u32 = @intCast(std.mem.findScalar(Op, ops, .call).?);
+        const caught = std.mem.findScalar(Op, ops, .caught).?;
+        switch (bad) {
+            .nothing => {},
+            .no_call => ops[call] = .const_u64,
+            .pad_is_normal => insts.items(.aux)[call + 1] = insts.items(.rhs)[call + 1],
+            .no_caught => ops[caught] = .nop,
+            .result_in_pad => insts.items(.lhs)[caught + 1] = call,
+        }
+        const checked = opt.validateFunc(a, &m.functions.items[0], null);
+        switch (bad) {
+            .nothing => try checked,
+            .no_call => try std.testing.expectError(error.UnwindWithoutCall, checked),
+            .pad_is_normal, .no_caught => try std.testing.expectError(error.InvalidLandingPad, checked),
+            .result_in_pad => try std.testing.expectError(error.ResultOfUnwoundCall, checked),
+        }
+    }
+}

@@ -252,6 +252,7 @@ pub fn run(a: A, args: []const S, context: Context) !Result {
     var q = db.worker(mem, 0);
     q.current = root.options.id;
     q.query_scratch = a;
+    defer body.stored.release(&q);
     try q.buildIndex();
     // Feature detection asks exactly this. A name that the library neither
     // declares nor enables may be a language feature or an error (E0635).
@@ -379,22 +380,28 @@ fn judge(mem: A, types: ty.Types, q: anytype, cache: *flow.Cache, root: *const n
         .global_asm, .foreign_mod, .foreign_type, .anon_const, .closure => return error.GapProbeDefinition,
         .module, .struct_, .union_, .enum_, .variant, .constructor, .trait, .trait_alias, .type_alias, .impl, .assoc_type, .field, .param_type, .param_const, .param_lifetime, .opaque_type, .param_impl, .use, .extern_crate, .macro => return,
     };
-    const h = try body.lower(mem, root, d, root.symbols);
-    const typed = try body.checkCached(mem, types, q, &h, edition, cache);
-    // Codes from 60000 are rules of the blaze edition, which no probe selects.
-    for (typed.faults) |fault| {
-        const real = switch (fault.code) {
-            .gap, .other, .wildcard_enum_arm, .write_the_type, .no_such_member => false,
-            else => true,
-        };
-        const word = if (fault.name == .empty) "" else root.symbols.get(fault.name);
-        const reason = try std.fmt.allocPrint(mem, "{t} {s}", .{ fault.code, word });
-        try verdict.note(real, std.mem.trimEnd(u8, reason, " "), d, fault.origin.place, @backingInt(fault.origin.token));
-    }
-    if (typed.faults.len != 0) return;
-    try features(mem, types, q, root, &h, &typed, verdict);
+    const checked = switch ((try body.stored.checked(q, d)).*) {
+        .body => |*x| x,
+        .fault => |fault| {
+            // Codes from 60000 are rules of the blaze edition, which no probe selects.
+            const real = switch (fault.code) {
+                .gap, .other, .wildcard_enum_arm, .write_the_type, .no_such_member => false,
+                else => true,
+            };
+            const word = if (fault.name == .empty) "" else root.symbols.get(fault.name);
+            const reason = try std.fmt.allocPrint(mem, "{t} {s}", .{ fault.code, word });
+            return verdict.note(real, std.mem.trimEnd(u8, reason, " "), d, fault.origin.place, @backingInt(fault.origin.token));
+        },
+        .refused => |r| {
+            try r.list(q);
+            // `run` ends with every fault of the worker.
+            if (r.cause == null) return r.err;
+            return;
+        },
+    };
+    try features(mem, types, q, root, &checked.h, &checked.t, verdict);
     const erased = try @import("types/mod.zig").fold.erase(types, output);
-    switch (try flow.runWithItems(mem, types, q, cache, &h, &typed, erased, edition, true)) {
+    switch (try flow.runWithItems(mem, types, q, cache, &checked.h, &checked.t, erased, edition, true)) {
         .body => {},
         .fault => |fault| try verdict.note(@backingInt(fault.code) < 9000, @tagName(fault.code), d, fault.origin.place, @backingInt(fault.origin.token)),
     }
@@ -472,7 +479,7 @@ test "rust.host a compiler probe with a gap anywhere is never rejected" {
     var ctx = Context{ .host = "host", .target = "target", .out_dir = "/out", .read = Input.wrong };
     try t.expectEqualStrings("mismatched_types in fn_ probe::wrong at -:1: pub fn wrong() -> bool { 42u8 }", (try run(a, args, ctx)).rejected);
     ctx.read = Input.both;
-    try t.expectEqualStrings("async opaque definition in fn_ probe::later at -:2: pub async fn later() {}", (try run(a, args, ctx)).gap);
+    try t.expectEqualStrings("GapAsyncProbe in fn_ probe::later at -:2: pub async fn later() {}", (try run(a, args, ctx)).gap);
     // A feature is known when a library declares or enables it.
     const Library = struct {
         fn read(_: A, _: S) !S {

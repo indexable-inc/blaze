@@ -193,6 +193,12 @@ pub const SsaBuilder = struct {
 
     // --- Instruction builders ---
 
+    /// Null when `val` is not known to be a constant yet.
+    pub fn constantOf(self: *const SsaBuilder, val: ValueId) ?u64 {
+        const v = self.resolve(val);
+        return if (v < self.insts.len and self.insts.items(.op)[v] == .const_u64) self.insts.get(v).constVal() else null;
+    }
+
     pub fn constU64(self: *SsaBuilder, val: u64) !ValueId {
         return self.constTyped(.u64, val);
     }
@@ -468,17 +474,17 @@ pub const SsaBuilder = struct {
     }
 
     pub fn atomicFence(self: *SsaBuilder) !void {
-        self.flushPendingStores();
-        _ = try self.emitBody(.{
-            .op = .atomic_fence,
-            .ty = .void,
-        });
+        return self.barrier(.{});
     }
 
     /// Orders memory for the optimizer alone, as a signal handler on this thread needs.
     pub fn compilerFence(self: *SsaBuilder) !void {
+        return self.barrier(.{ .kind = .compiler });
+    }
+
+    pub fn barrier(self: *SsaBuilder, b: ssa.Barrier) !void {
         self.flushPendingStores();
-        _ = try self.emitBody(.{ .op = .atomic_fence, .ty = .void, .aux = ssa.COMPILER_ONLY });
+        _ = try self.emitBody(.{ .op = .atomic_fence, .ty = .void, .aux = @bitCast(b) });
     }
 
     pub fn load8(self: *SsaBuilder, ptr: ValueId, offset: u32) !ValueId {
@@ -722,6 +728,24 @@ pub const SsaBuilder = struct {
             .rhs = true_blk,
             .aux = false_blk,
         });
+    }
+
+    /// Ends the block after the call that was just emitted. `pad` must be new, get no other
+    /// predecessor and start with `caught`.
+    pub fn unwind(self: *SsaBuilder, normal: BlockId, pad: BlockId) !void {
+        const block = &self.blocks.items[self.current_block];
+        std.debug.assert(!block.terminated and self.pending_store.len == 0);
+        const last = self.insts.items(.op)[block.body.items[block.body.items.len - 1]];
+        std.debug.assert(last == .call or last == .call_indirect);
+        try self.addPred(normal, self.current_block);
+        try self.addPred(pad, self.current_block);
+        self.blocks.items[self.current_block].terminated = true;
+        _ = try self.emitBody(.{ .op = .unwind, .ty = .void, .rhs = pad, .aux = normal });
+    }
+
+    pub fn caught(self: *SsaBuilder, landing: Op.Landing) !ValueId {
+        std.debug.assert(self.blocks.items[self.current_block].body.items.len == 0);
+        return self.emitBody(.{ .op = .caught, .ty = .ptr, .aux = @backingInt(landing) });
     }
 
     pub fn trap(self: *SsaBuilder) !void {

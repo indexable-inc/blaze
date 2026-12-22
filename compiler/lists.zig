@@ -4,7 +4,7 @@
 //!   once something analysed imports it.
 //! - `Gap` in `src/rust/state.zig` names every `Gap*` and `Unsupported*` error that `src/rust` raises.
 //! And where `extern` may stand:
-//! - `src/store/os_fast.zig` declares every function of an operating system.
+//! - `src/fast/os_fast.zig` declares every function of an operating system.
 //! - A `blaze_*` stub has its code in file-scope `asm`, which Zig's own code generator for x86-64
 //!   leaves out without a word. Only the ARM stubs in `arm_stubs` may be written so; any other is a
 //!   `callconv(.naked)` function, whose name cannot exist without its code.
@@ -17,7 +17,7 @@ const arm_stubs = std.StaticStringMap(void).initComptime(.{
 });
 
 /// `bench_tests.zig` owns these.
-const benches = [_][]const u8{ "accel/", "bench_tests.zig", "codegen/neon_kernels", "all_tests.zig" };
+const benches = [_][]const u8{ "accel/", "codegen/sfi/", "bench_tests.zig", "codegen/neon_kernels", "all_tests.zig" };
 
 pub fn main(init: std.process.Init) !void {
     const a = init.arena.allocator();
@@ -53,7 +53,7 @@ pub fn main(init: std.process.Init) !void {
 
 /// True when the file declares an `extern` function or variable that belongs elsewhere.
 fn externs(a: std.mem.Allocator, path: []const u8, text: []const u8) !bool {
-    if (std.mem.eql(u8, path, "store/os_fast.zig") or std.mem.find(u8, text, "extern") == null) return false;
+    if (std.mem.eql(u8, path, "fast/os_fast.zig") or std.mem.find(u8, text, "extern") == null) return false;
     var bad = false;
     var tokens = std.zig.Tokenizer.init(try a.dupeSentinel(u8, text, 0));
     while (true) {
@@ -67,7 +67,7 @@ fn externs(a: std.mem.Allocator, path: []const u8, text: []const u8) !bool {
         const name = text[loc.start..loc.end];
         if (arm_stubs.has(name)) continue;
         bad = true;
-        const cure = if (std.mem.startsWith(u8, name, "blaze_")) "write it as a callconv(.naked) function" else "move it to store/os_fast.zig";
+        const cure = if (std.mem.startsWith(u8, name, "blaze_")) "write it as a callconv(.naked) function" else "move it to fast/os_fast.zig";
         std.debug.print("lists: src/{s} declares extern {s}: {s}\n", .{ path, name, cure });
     }
 }

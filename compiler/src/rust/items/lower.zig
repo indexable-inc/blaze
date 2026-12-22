@@ -295,7 +295,9 @@ pub fn constant(q: anytype, d: Def, c: *Context, n: Index, expected: ty.Ty) Erro
     }
     const target = q.find(d, outer) orelse q.find(d, n) orelse return q.fail(d, "unindexed constant expression");
     if (q.kind(target) != .anon_const) return q.fail(d, "constant expression definition");
-    return q.types.make(.{ .ct_unevaluated = .{ .def = target, .args = try q.identity(d) } });
+    // The default of a parameter can name only the ones before it.
+    const args = if (c.generics) |g| try @import("generics.zig").parameters(q, g) else try q.identity(d);
+    return q.types.make(.{ .ct_unevaluated = .{ .def = target, .args = args } });
 }
 
 fn literal(q: anytype, d: Def, n: Index, expected: ty.Ty, negative: bool) Error!ty.Const {

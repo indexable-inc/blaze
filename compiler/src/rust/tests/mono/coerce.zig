@@ -101,6 +101,34 @@ test "rust.code pointers and integers behind a pattern" {
     try std.testing.expectEqual(0, failed);
 }
 
+test "rust.code a niche of sixteen bytes marks the other variants" {
+    const prelude =
+        \\#[lang="copy"] trait Copy{} #[lang="drop"] trait Drop{fn drop(&mut self);} #[rustc_intrinsic] const unsafe fn transmute<T,U>(x:T)->U;
+        \\#[rustc_builtin_macro(pattern_type)] macro_rules! refined {($($t:tt)*)=>{}}
+        \\struct Pos(refined!(u128 is 1..)); struct Low(refined!(u128 is 0..=0xffff_ffff_ffff_ffff_0000_0000_0000_0000)); struct Neg(refined!(i128 is ..=-1));
+        \\enum Maybe<T>{No,Yes(T)} enum Four<T>{A,B,Yes(T),C}
+        \\const fn pos(n:u128)->Pos{unsafe{transmute(n)}} const fn plain(x:Pos)->u128{unsafe{transmute(x.0)}}
+        \\const fn some(n:u128)->Maybe<Pos>{if n==0{Maybe::No}else{Maybe::Yes(pos(n))}} const fn get(m:Maybe<Pos>)->u128{match m{Maybe::Yes(x)=>plain(x),Maybe::No=>9}}
+        \\const fn four(n:i32)->Four<Low>{if n==0{Four::A}else if n==1{Four::B}else if n==2{Four::C}else{Four::Yes(Low(unsafe{transmute(0xffff_ffff_ffff_fffe_ffff_ffff_ffff_ffff_u128)}))}}
+        \\const fn which(x:&Four<Low>)->i32{match x{Four::A=>1,Four::B=>2,Four::C=>3,Four::Yes(_)=>4}}
+        \\
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var failed: usize = 0;
+    for ([_][]const u8{
+        "const fn run()->i32{let a=get(some(0)); let b=get(some(1<<64)); let c=get(some(27)); (a+(b>>64)+c) as i32}",
+        "const fn run()->i32{(which(&four(0))*1000+which(&four(1))*100+which(&four(2))*10+which(&four(3)))-1197}",
+        "const fn run()->i32{let n:u128=unsafe{transmute(Maybe::<Pos>::No)}; let a:u128=unsafe{transmute(four(0))}; let c:u128=unsafe{transmute(four(2))}; if n==0&&a==0xffff_ffff_ffff_ffff_0000_0000_0000_0001&&c==0xffff_ffff_ffff_ffff_0000_0000_0000_0004{37}else{0}}",
+        "const fn run()->i32{let m:Maybe<Neg>=unsafe{transmute(0i128)}; let k:Maybe<Neg>=unsafe{transmute(-5i128)}; let a=match m{Maybe::No=>30,_=>0}; match k{Maybe::No=>0,Maybe::Yes(_)=>a+7}}",
+        "const fn run()->i32{let mut p=(5u8,Maybe::Yes(pos(3))); p.1=Maybe::No; let a=match p.1{Maybe::No=>30,_=>0}; p.1=Maybe::Yes(pos(2)); match p.1{Maybe::Yes(x)=>a+p.0 as i32+plain(x) as i32,_=>0}}",
+    }) |case| @import("../programs.zig").expectSource(try std.mem.concat(arena.allocator(), u8, &.{ prelude, case, " const K:i32=run(); fn f()->i32{if K==37 {run()} else {K+1000}}" }), 37) catch |err| {
+        std.debug.print("case {t}: {s}\n", .{ err, case });
+        failed += 1;
+    };
+    try std.testing.expectEqual(0, failed);
+}
+
 test "rust.code constants read and write packed fields" {
     const prelude =
         \\#[lang="copy"] trait Copy {} #[lang="drop"] trait Drop {fn drop(&mut self);} #[lang="panic_bounds_check"] const fn bounds(i:usize,n:usize)->!{loop{}}
