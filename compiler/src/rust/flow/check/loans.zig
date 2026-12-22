@@ -1294,7 +1294,7 @@ fn apart(x: g.Projection, y: g.Projection) bool {
 
 /// `args` instantiate the owner; `paid` gets the outlives predicates that the
 /// constraints cover, and is null when the body owes none.
-pub fn prove(a: A, types: ty.Types, q: anytype, cache: *solve.Cache, b: *const g.Body, args: ty.List, coroutine: bool, paid: ?*constrain.Paid, needs: ?*constrain.Needs) !Proof {
+pub fn prove(a: A, types: ty.Types, q: anytype, cache: *solve.Cache, b: *const g.Body, args: ty.List, coroutine: bool, guarded: bool, paid: ?*constrain.Paid, needs: ?*constrain.Needs) !Proof {
     var ts = types;
     if (ts.local == null) {
         ts.local = try a.create(ty.Types.Local);
@@ -1308,7 +1308,7 @@ pub fn prove(a: A, types: ty.Types, q: anytype, cache: *solve.Cache, b: *const g
         .q = q,
         .b = b,
         .shapes = .{ .a = a, .ts = ts, .b = b },
-        .c = .{ .a = a, .ts = ts, .q = q, .cache = cache, .b = b, .at = b.blocks[0].origin, .args = args, .coroutine = coroutine, .paid = paid, .needs = needs, .table = .init(a, ts) },
+        .c = .{ .a = a, .ts = ts, .q = q, .cache = cache, .b = b, .at = b.blocks[0].origin, .args = args, .coroutine = coroutine, .guarded = guarded, .paid = paid, .needs = needs, .table = .init(a, ts) },
         .blocks = blocks,
         .at = b.blocks[0].origin,
     };

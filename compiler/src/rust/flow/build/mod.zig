@@ -30,6 +30,8 @@ const Builder = struct {
     annotations: adjust.Annotations = .{},
     /// The temporaries that live as long as the bindings of a `let`, made before its value.
     extended: IdMap(E, g.Local) = .empty,
+    /// The same for what the adjustments of such a value make.
+    coerced: IdMap(E, g.Local) = .empty,
     /// Set while a promoted constant is built.
     claims: ?*std.ArrayList(g.Claim) = null,
     cleanup: List(?g.Block) = .empty,
@@ -425,6 +427,7 @@ const Builder = struct {
         const d = try s.temp(t, s.h.expr_origins[i]);
         try s.into(e, d);
         try s.settle(d.local, s.h.expr_origins[i]);
+        if (s.facts.guarded.contains(t)) return .{ .move = d };
         return s.read(t, d);
     }
     pub fn optional(s: *Builder, e: hir.Opt(E), d: P, o: O) anyerror!void {
