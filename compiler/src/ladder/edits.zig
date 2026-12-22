@@ -223,7 +223,16 @@ fn put(a: A, text: S, from: usize, to: usize, new: S) !S {
 fn bodyFrom(text: S, at: usize) ?[2]usize {
     var i = at;
     while (std.mem.findPos(u8, text, i, "fn ")) |f| {
-        const open = std.mem.findAnyPos(u8, text, f, "{;") orelse return null;
+        var depth: usize = 0;
+        const open = for (text[f..], f..) |b, k| {
+            // The length of an array type has a `;` before it.
+            if (depth == 0 and (b == '{' or b == ';')) break k;
+            switch (b) {
+                '(', '[' => depth += 1,
+                ')', ']' => depth -|= 1,
+                else => {},
+            }
+        } else return null;
         if (text[open] == '{') return .{ open + 1, itemEnd(text, open) -| 2 };
         i = open;
     }
