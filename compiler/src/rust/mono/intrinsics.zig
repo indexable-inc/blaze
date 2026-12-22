@@ -30,6 +30,8 @@ pub const Rule = union(enum) {
     raw_ptr,
     element,
     copy,
+    /// Its library body swaps in chunks, for targets without a typed swap.
+    swap,
     assume,
     unreachable_,
     /// Calls one of two functions with the first argument spread out.
@@ -86,6 +88,7 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
     .{ "aggregate_raw_ptr", .raw_ptr },
     .{ "slice_get_unchecked", .element },
     .{ "copy_nonoverlapping", .copy },
+    .{ "typed_swap_nonoverlapping", .swap },
     .{ "assume", .assume },
     .{ "unreachable", .unreachable_ },
     .{ "const_eval_select", .select_eval },
@@ -229,7 +232,7 @@ pub const Rewrite = struct {
             .fact, .check, .inhabited => 0,
             .skip => args.len,
             .read, .transmute, .use, .value_fact, .discriminant, .metadata, .assume => 1,
-            .binary, .unchecked, .checked, .write, .raw_ptr, .element => 2,
+            .binary, .unchecked, .checked, .write, .raw_ptr, .element, .swap => 2,
             .copy => 3,
         };
         if (args.len != arity) return error.CallArity;
@@ -281,6 +284,17 @@ pub const Rewrite = struct {
             },
             .copy => {
                 try r.push(block, .{ .copy_nonoverlapping = .{ .from = args[0], .to = args[1], .count = args[2] } });
+                return r.jump(block, c);
+            },
+            .swap => {
+                var places: [2]g.Place = undefined;
+                var held: [2]g.Place = undefined;
+                for (&places, &held, args) |*p, *old, arg| {
+                    p.* = try r.extend(try r.home(block, arg), &.{.deref});
+                    if (generics[0].term() != T.unit) old.* = try r.temporary(block, try r.placeType(p.*), .{ .use = .{ .copy = p.* } });
+                }
+                if (generics[0].term() != T.unit) for (places, 0..) |p, i|
+                    try r.push(block, .{ .assign = .{ .place = p, .value = .{ .use = .{ .move = held[1 - i] } } } });
                 return r.jump(block, c);
             },
             .assume => {

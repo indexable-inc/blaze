@@ -103,6 +103,7 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
     var stats: Stats = .{};
     {
         if (roots.len != 1) return error.GapConfinedRunner;
+        var failed: usize = 0;
         for (fixtures) |sample| {
             const path = try std.fs.path.join(a, &.{ roots[0], sample.file });
             const src = Io.Dir.cwd().readFileAlloc(io, path, a, .limited(sample.source.len + 1)) catch |err| switch (err) {
@@ -112,14 +113,17 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
             if (!std.mem.eql(u8, src, sample.source)) return error.GapConfinedRunner;
             const start = now();
             var product: mono.Product = .{};
-            try mono.single(a, sample.source, pool, &product);
+            mono.single(a, sample.source, pool, &product) catch |err| {
+                failed += 1;
+                try w.print("run: {s} FAILED {s} at definition {d}\n", .{ sample.file, product.fault orelse @errorName(err), product.at.index });
+                continue;
+            };
             var image = try arm.compileModule(a, &product.module, .native);
             defer image.deinit(a);
             stats.add(product, start);
             try mono.native.compare(a, io, sample.source, &.{ try std.process.executablePathAlloc(io, a), flag, sample.file }, &image, product.entry);
             try w.print("run: {s} JIT and executable match rustc\n", .{sample.file});
         }
-        var failed: usize = 0;
         const lib = try library.Library.load(a, io);
         for (programs.all) |p| {
             const source = try std.mem.concat(a, u8, &.{ programs.head, p.body, "\n" });
