@@ -92,3 +92,15 @@ test "rust.items an impl's trait argument may be computed from its own self type
         .{ "trait F<R=<Self as T>::R>{} trait T:F{type R;} struct N<T>(T); impl<U> T for N<U>{type R=u8;} impl<U> F<u16> for N<U>{}", "E0277" },
     });
 }
+
+test "rust.items an associated type is looked up where its parameter or impl declares it" {
+    try table(&.{
+        // The parameters of an item inside a function have the numbers of the function's own.
+        .{ "trait C{type X;} fn f<T:B>() where T::X:A{fn g<T:C>() where T::X:A{}}", null },
+        .{ "trait C{type X;} fn f<T:B+C>() where T::X:A{}", "E0221" },
+        .{ "trait C{} fn f<T:B>(){fn g<T:C>() where T::X:A{}}", "E0220" },
+        // `Self` in an impl of a trait.
+        .{ "trait C<R>{type X; fn f()->Self::X;} struct N<T>(T); impl<T:B> C<N<T>> for T{type X=u8; fn f()->Self::X{loop{}}}", null },
+        .{ "trait C{fn f(x:&u8);} impl<T:B> C for T{fn f(x:&Self::X){}}", "E0220" },
+    });
+}
