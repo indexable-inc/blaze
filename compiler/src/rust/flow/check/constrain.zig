@@ -1130,7 +1130,10 @@ pub fn Constraints(comptime Q: type) type {
             switch (c.value) {
                 .zero_sized => switch (s.ts.get(t)) {
                     // A function that is never called still owes its bounds.
-                    inline .fn_def, .adt => |v| try s.demand(v.def, v.args, 0),
+                    inline .fn_def, .adt => |v| {
+                        try s.demand(v.def, v.args, 0);
+                        try s.follow(c.written, v.def, v.args);
+                    },
                     else => {},
                 },
                 .term, .bytes => {},
@@ -1138,10 +1141,44 @@ pub fn Constraints(comptime Q: type) type {
                 .item => |v| if (v.promoted == null) {
                     const args = try s.land(v.args, .fresh);
                     try s.demand(v.def, args, 0);
+                    try s.follow(c.written, v.def, args);
                     if (!try s.quiet(t)) try s.sub(try s.land(try fold.subst(s.ts, try s.q.typeOf(v.def), args), .unknown), t);
                 },
             }
             return t;
+        }
+        const OnlyStatic = struct {
+            s: *S,
+            pub fn visit(w: *OnlyStatic, t: T) anyerror!T {
+                const ts = w.s.ts;
+                if (t == T.re_static or !ts.flags(t).has_region) return t;
+                return if (ty.isRegion(ts.tag(t))) .re_erased else fold.mapChildren(ts, t, w);
+            }
+        };
+        /// The arguments of `def` have the lifetimes that the source gives them.
+        fn follow(s: *S, r: g.WrittenRange, def: Def, args: T) !void {
+            if (r.len == 0) return;
+            const before = s.guess;
+            defer s.guess = before;
+            // How a capture relates to a named lifetime outside is not known here.
+            const inside = s.q.kind(s.b.owner) == .closure;
+            if (inside) s.guess = true;
+            var keep: OnlyStatic = .{ .s = s };
+            for (s.b.written[r.start..][0..r.len]) |w| {
+                const wanted = if (inside) try s.land(try keep.visit(w.ty), .fresh) else try s.declared(w.ty, .fresh);
+                switch (w.is) {
+                    .args => {
+                        const given = s.ts.items(wanted);
+                        const have = s.ts.items(args);
+                        if (given.len > have.len) return error.InvalidAnnotation;
+                        for (given, have[0..given.len]) |x, y| try s.equate(x.term(), y.term());
+                    },
+                    .owner => {
+                        const impl = try s.q.impl(s.q.parent(def) orelse return error.InvalidAnnotation);
+                        try s.equate(wanted, try s.land(try fold.subst(s.ts, impl.self, args), .unknown));
+                    },
+                }
+            }
         }
         fn address(s: *S, def: Def, t: T) !void {
             if (try s.quiet(t)) return;
@@ -1263,7 +1300,11 @@ pub fn Constraints(comptime Q: type) type {
                     const k = s.ts.get(into);
                     if (k != .adt) return error.GapAggregateType;
                     try s.demand(v.def, k.adt.args, 0);
-                    for (ops, 0..) |op, i| try s.sub(try s.operand(op), try s.field(into, v.variant, v.active_field orelse @intCast(i), null));
+                    // A value with written lifetimes can still go to a place with shorter ones.
+                    const made = if (v.written.len == 0) into else try s.land(try s.erase(into), .fresh);
+                    try s.follow(v.written, v.def, s.ts.get(made).adt.args);
+                    for (ops, 0..) |op, i| try s.sub(try s.operand(op), try s.field(made, v.variant, v.active_field orelse @intCast(i), null));
+                    try s.sub(made, into);
                 },
                 .array, .tuple => for (ops, 0..) |op, i| {
                     const k = s.ts.get(into);

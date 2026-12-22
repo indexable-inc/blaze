@@ -114,6 +114,8 @@ pub fn finish(a: std.mem.Allocator, ts: ty.Types, built: *const g.Body, q: anyty
         if (proof.fault) |f| if (proof.lifetimes == .broken or proof.loans == .stored) return .{ .fault = f };
         if (proof.loans == .stored) return error.GapCallStoresLoan;
         if (proof.lifetimes == .broken) return error.GapRegionConstraint;
+        // The older check does not know what a path says.
+        if (b.written.len != 0) return if (proof.fault) |f| .{ .fault = f } else error.GapRegionAnnotation;
         // Exact for a returned reference and for annotations.
         const found = regions.check(a, ts, q, b, calls) catch |err| {
             return .{ .fault = proof.fault orelse return err };
