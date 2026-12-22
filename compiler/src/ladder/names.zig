@@ -70,7 +70,7 @@ fn collect(a: A, io: Io, root: []const u8, packages: *std.ArrayList(Package)) !v
     }.before);
 }
 
-const no_outputs = "gap: build outputs";
+pub const no_outputs = "gap: build outputs";
 
 fn label(buffer: *[256]u8, fault: defs.Fault) !S {
     const text = try std.fmt.bufPrint(buffer, "{t}: {s}", .{ fault.code, fault.text[0..@min(200, fault.text.len)] });
@@ -277,6 +277,7 @@ const Lane = struct {
     scripts: ?Replay = null,
     stage: Stage,
     part: ?*parts.Part = null,
+    store: ?*stored.Store = null,
 
     /// After a crate that got no memory, which can have stopped halfway in any of these.
     fn empty(l: *Lane) void {
@@ -409,6 +410,10 @@ const Lane = struct {
         const targets = try a.alloc(?*Result, p.front.crates.items.len);
         @memset(targets, null);
         for (roots) |c| targets[@backingInt(c.options.id)] = r;
+        if (l.store) |s| {
+            for (roots) |c| try stored.compare(s, a, l.scratch.child_allocator, &p, path.basename(pkg.root), l.library.?.front.crates.items.len, c, l.target, l.team);
+            return;
+        }
         var db = try p.front.queries(l.team.size());
         try items.score(&p.front, &db, keep, l.scratch.child_allocator, targets, l.stage, l.target, l.team, l.keys);
     }
@@ -541,7 +546,7 @@ const Lack = struct {
 fn missesName(f: defs.Fault) bool {
     return switch (f.code) {
         .unresolved_import, .unresolved_path, .unresolved_macro => true,
-        .syntax, .outer_parameter, .outer_label, .outer_local, .constant_local, .shadowed, .no_module, .unrelated_module, .dependent_parameter, .no_rule_matched, .ambiguous, .private, .duplicate, .missing_file, .recursion_limit, .invalid_attribute, .compile_error, .feature_gate, .missing_library, .gap => false,
+        .syntax, .outer_parameter, .outer_label, .outer_local, .constant_local, .shadowed, .no_module, .unrelated_module, .dependent_parameter, .lifetime_name, .no_rule_matched, .ambiguous, .private, .duplicate, .missing_file, .recursion_limit, .invalid_attribute, .compile_error, .feature_gate, .missing_library, .gap => false,
     };
 }
 
@@ -613,6 +618,7 @@ pub fn run(a: A, io: Io, roots: []const []const u8, top: usize, names_root: ?[]c
 }
 
 const parts = @import("parts.zig");
+const stored = @import("stored.zig");
 const Budget = @import("../fast/budget.zig").Budget;
 const Shared = @import("../project/shared.zig").Shared;
 const session_mod = @import("../rust/session.zig");
@@ -627,7 +633,12 @@ pub const Stage = enum { names, items, bodies, flow, code, twice };
 const S = []const u8;
 
 pub fn runStage(_: A, io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlocked: bool, target: S, stage: Stage, failures: bool, w: *Io.Writer) !u8 {
-    return execute(io, roots, top, boundary, jobs, unlocked, target, stage, failures, w, null);
+    return execute(io, roots, top, boundary, jobs, unlocked, target, stage, failures, w, null, null);
+}
+
+/// See stored.zig. `store` is the directory with the files, which a second run finds full.
+pub fn runStored(io: Io, roots: []const S, top: usize, jobs: u32, target: S, store: S, w: *Io.Writer) !u8 {
+    return execute(io, roots, top, null, jobs, true, target, .code, false, w, null, store);
 }
 
 /// Scores what a parent asked for in `dir`.
@@ -640,10 +651,13 @@ pub fn work(a: A, io: Io, corpus: S, dir: S, jobs: u32, stage: Stage, target: S)
     }
     var buffer: [512]u8 = undefined;
     var discard = Io.Writer.Discarding.init(&buffer);
-    _ = try execute(io, &.{corpus}, 0, null, jobs, true, target, stage, false, &discard.writer, &part);
+    _ = try execute(io, &.{corpus}, 0, null, jobs, true, target, stage, false, &discard.writer, &part, null);
     if (part.failed) |err| return err;
     return 0;
 }
+
+/// The exit code when no crate got as far as a plan, so that a run without a verdict cannot look like one.
+pub const nothing_checked: u8 = 2;
 
 /// Whether a score that stops at `stage` measures `rung`.
 pub fn covers(stage: Stage, rung: Rung) bool {
@@ -706,7 +720,7 @@ fn record(a: A, part: *parts.Part, group: ledger.Group, pkg: Package, r: *Result
     try part.record(group, &root);
 }
 
-fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlocked: bool, target: S, stage: Stage, failures: bool, w: *Io.Writer, part: ?*parts.Part) !u8 {
+fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlocked: bool, target: S, stage: Stage, failures: bool, w: *Io.Writer, part: ?*parts.Part, store: ?S) !u8 {
     if (roots.len == 0) return error.EmptyCorpus;
     var budget = Budget.init(std.heap.smp_allocator, 6_000_000_000);
     const backing = budget.allocator();
@@ -852,7 +866,9 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
     const dir = corpus orelse try files.corpus(a);
     var shared: ?Shared = if (base_library != null and packages.items.len != 1) try .init(a, io, &base_library.?.front, .within(try @import("../accel/platform.zig").available(io))) else null;
     defer if (shared) |*s| s.deinit();
+    var files_of: ?stored.Store = if (store) |at| try .init(a, io, at, base_library.?.front.crates.items, &budget, w) else null;
     for (lanes, 0..) |*lane, i| {
+        lane.store = if (files_of) |*x| x else null;
         lane.unlocked = unlocked;
         // One package runs on the calling thread, so it may use the pool itself.
         lane.team = if (packages.items.len == 1) whole else .{};
@@ -878,6 +894,10 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
     const elapsed = now() - start;
 
     if (part != null) return 0;
+    if (files_of) |*x| {
+        for (packages.items, results) |pkg, r| if (r.failed) |err| try w.print("stored: {s} was not made: {t}\n", .{ path.basename(pkg.root), err });
+        return x.end();
+    }
     return items.summarize(a, packages.items, results, elapsed, lanes.len, stage, true, corpus != null, budget.exceeded(), top, failures, w);
 }
 

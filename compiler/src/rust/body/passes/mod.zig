@@ -170,7 +170,7 @@ fn safety(a: A, ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Ty
     var any = false;
     for (b.exprs, 0..) |n, i| {
         hazards[i] = if (try signature(ts, q, t, n, i)) |sig|
-            (if (ts.get(sig.sig).sig.flags.is_unsafe and !try onceSafe(ts, q, b, t, n, i)) duty(ts, q, t, n, i) else .{})
+            (if (ts.field(sig.sig, .sig, .flags).is_unsafe and !try onceSafe(ts, q, b, t, n, i)) duty(ts, q, t, n, i) else .{})
         else switch (n) {
             .unary => |u| .{ .ptr = u.op == .deref and ts.tag(adjusted(t, u.value)) == .ptr },
             .field => |f| switch (ts.get(adjusted(t, f.value))) {
@@ -294,7 +294,7 @@ fn inherited(a: A, ts: ty.Types, q: anytype, d: ids.Def) !hazard.Set {
     var root = q.parent(d) orelse return .{};
     while (q.kind(root) == .closure or q.kind(root) == .module) root = q.parent(root) orelse return .{};
     const outer: hazard.Set = switch (q.kind(root)) {
-        .fn_, .assoc_fn => if (ts.get((try q.signature(root)).sig).sig.flags.is_unsafe and !namesHazard(q, root)) .all else .{},
+        .fn_, .assoc_fn => if (ts.field((try q.signature(root)).sig, .sig, .flags).is_unsafe and !namesHazard(q, root)) .all else .{},
         .const_, .assoc_const, .static => .{},
         .anon_const => try inherited(a, ts, q, root),
         else => return .{},
@@ -579,7 +579,7 @@ pub fn checked(c: anytype, t: *const typed.Typed) !?Fault {
     if (comptime @hasDecl(@TypeOf(q.*), "attrs")) if (try @import("naked.zig").check(q, b)) |fault| return fault;
     const sig = if (owner == .fn_ or owner == .assoc_fn) try q.signature(b.owner) else null;
     // `unsafe(ptr) fn` states a duty of its callers. Its body still marks its own operations.
-    const open = if (sig) |s| ts.get(s.sig).sig.flags.is_unsafe and !namesHazard(q, b.owner) else false;
+    const open = if (sig) |s| ts.field(s.sig, .sig, .flags).is_unsafe and !namesHazard(q, b.owner) else false;
     if (try safety(a, ts, q, b, t, if (open) .all else .{})) |fault| {
         const around = if (owner == .anon_const) try inherited(a, ts, q, b.owner) else hazard.Set{};
         if (around.empty()) return fault;

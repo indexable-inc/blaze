@@ -76,7 +76,7 @@ fn visit(c: anytype, p: h.Pat, input: T, inherited: Mode, depth: u32) anyerror!v
         }
         c.pat_derefs[index] = chain.items;
     }
-    if (c.ts.tag(t) == .adt and c.q.lang(.error_union) == c.ts.get(t).adt.def) {
+    if (c.ts.tag(t) == .adt and c.q.lang(.error_union) == c.ts.field(t, .adt, .def)) {
         c.union_patterns = true;
         if (try named(c, p)) |path| {
             const to = try target(c, p, t, path);
@@ -156,7 +156,7 @@ fn tuple(c: anytype, p: h.Pat, t: T, mode: Mode, children: []const h.Pat, depth:
             rest = i;
         }
     }
-    const elems = if (c.ts.tag(t) == .tuple) c.ts.items(c.ts.get(t).tuple.elems) else blk: {
+    const elems = if (c.ts.tag(t) == .tuple) c.ts.items(c.ts.field(t, .tuple, .elems)) else blk: {
         if (rest != null) return error.UnknownTupleArity;
         const args = try c.a.alloc(ty.Arg, children.len);
         for (args) |*arg| arg.* = .of(.ty, try c.fresh(.general));
@@ -216,7 +216,7 @@ fn isConstant(c: anytype, e: h.Expr, path: *const h.Path) !bool {
                 .type_alias => blk: {
                     var t = try c.q.typeOf(d);
                     if (c.ts.tag(t) == .alias) t = try calls.normalized(c, try fold.subst(c.ts, t, try calls.freshArgs(c, d)));
-                    break :blk if (c.ts.tag(t) == .adt) c.ts.get(t).adt.def else return true;
+                    break :blk if (c.ts.tag(t) == .adt) c.ts.field(t, .adt, .def) else return true;
                 },
                 else => return false,
             },
@@ -287,7 +287,7 @@ fn target(c: anytype, p: h.Pat, t: T, path: *const h.Path) !Target {
         if (c.ts.tag(found.ty) != .adt) return error.PatternKind;
         fixed = found.ty;
         raw = found.raw;
-        break :blk c.ts.get(found.ty).adt.def;
+        break :blk c.ts.field(found.ty, .adt, .def);
     } else switch (path.base) {
         .res => |r| switch (r) {
             .def => |item| if (q.kind(item) != .type_alias) item else blk: {
@@ -298,7 +298,7 @@ fn target(c: anytype, p: h.Pat, t: T, path: *const h.Path) !Target {
                 const aliased = try calls.normalized(c, try c.table.resolve(try fold.substErase(c.ts, try q.typeOf(item), args)));
                 if (c.ts.tag(aliased) != .adt) return error.PatternKind;
                 fixed = aliased;
-                break :blk c.ts.get(aliased).adt.def;
+                break :blk c.ts.field(aliased, .adt, .def);
             },
             .self_type, .self_constructor => |item| blk: {
                 if (q.kind(item) != .impl) return error.AbstractSelfPattern;
@@ -306,7 +306,7 @@ fn target(c: anytype, p: h.Pat, t: T, path: *const h.Path) !Target {
                 const self = try associated.selfType(c, item);
                 if (c.ts.tag(self) != .adt) return error.NonAdtSelfPattern;
                 fixed = self;
-                break :blk c.ts.get(self).adt.def;
+                break :blk c.ts.field(self, .adt, .def);
             },
             else => return error.PatternResolution,
         },
@@ -315,7 +315,7 @@ fn target(c: anytype, p: h.Pat, t: T, path: *const h.Path) !Target {
         },
         .expected => blk: {
             fixed = try @import("expected.zig").adt(c, c.b.pat_origins[@backingInt(p)], path.rest, t);
-            break :blk c.ts.get(fixed.?).adt.def;
+            break :blk c.ts.field(fixed.?, .adt, .def);
         },
         // `<$path>::Variant` in a macro.
         .ty => |node| blk: {
@@ -325,7 +325,7 @@ fn target(c: anytype, p: h.Pat, t: T, path: *const h.Path) !Target {
             const self = try calls.known(c, try c.written(node, .{ .pat = p }));
             if (c.ts.tag(self) != .adt) return error.PatternKind;
             fixed = self;
-            break :blk c.ts.get(self).adt.def;
+            break :blk c.ts.field(self, .adt, .def);
         },
         .qualified => return error.QualifiedPattern,
     };
@@ -347,7 +347,7 @@ fn constructor(c: anytype, p: h.Pat, t: T, mode: Mode, path: *const h.Path, dept
     const variant = to.variant;
     const fixed = to.fixed;
     const adt = try q.adt(owner);
-    const args = if (fixed) |v| c.ts.get(v).adt.args else try calls.freshArgs(c, owner);
+    const args = if (fixed) |v| c.ts.field(v, .adt, .args) else try calls.freshArgs(c, owner);
     const wanted = try c.ts.make(.{ .adt = .{ .def = owner, .args = args } });
     const raw = to.raw orelse if (path.args.len != 0) try c.ts.make(.{ .adt = .{ .def = owner, .args = try associated.explicit(c, p, owner, args, &path.args[0]) } }) else null;
     if (raw) |said| try c.annotate(said, .{ .constructor = p });

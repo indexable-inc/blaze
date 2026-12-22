@@ -37,17 +37,19 @@ fn visit(table: *const Table, declared: Term, right: Term, bound: []?Arg, depth:
     // Unification accepts an error without learning from it: a parameter
     // that met only errors stays open.
     if (g == Term.err) return .yes;
-    const pk = ts.get(p);
-    const gk = ts.get(g);
+    const pw = ts.words(p);
+    const gw = ts.words(g);
+    const pk = ty.tagOf(pw[0]);
     switch (pk) {
-        inline .param, .re_param, .ct_param => |v, k| {
+        inline .param, .re_param, .ct_param => |k| {
             const sort: ty.Sort = switch (k) {
                 .param => .ty,
                 .re_param => .region,
                 else => .const_,
             };
-            if (v.index >= bound.len) return .unsure;
-            const slot = &bound[v.index];
+            const index = ts.field(p, k, .index);
+            if (index >= bound.len) return .unsure;
+            const slot = &bound[index];
             const old = slot.* orelse {
                 // A region bound inside the goal cannot leave its binder.
                 if (gf.outer != 0) return .no;
@@ -63,45 +65,20 @@ fn visit(table: *const Table, declared: Term, right: Term, bound: []?Arg, depth:
         .alias, .ct_unevaluated => return .unsure,
         else => {},
     }
-    switch (gk) {
-        .infer => |v| return if (infer.accepts(v.kind, pk)) .unsure else .no,
+    switch (ty.tagOf(gw[0])) {
+        .infer => return if (infer.accepts(ts.field(g, .infer, .kind), ts.get(p))) .unsure else .no,
         .re_infer, .ct_infer => return .unsure,
         else => {},
     }
     // An instance's types lost their binders' lifetimes. The comparison knows whether this is one.
     if (table.erased and pk == .re_bound and g == Term.re_erased) return .unsure;
-    if (std.meta.activeTag(pk) != std.meta.activeTag(gk)) return .no;
+    // Plain words first: they cost nothing and refuse most often.
+    if (!ty.alike(pw, gw)) return .no;
     var out: Answer = .yes;
-    switch (pk) {
-        .prim => return .no,
-        .list => |args| {
-            if (args.len != gk.list.len) return .no;
-            for (args, gk.list) |u, v| {
-                if (u.sort != v.sort) return .no;
-                out = out.also(visit(table, u.term(), v.term(), bound, depth + 1));
-                if (out == .no) return .no;
-            }
-        },
-        inline else => |x, k| {
-            const y = @field(gk, @tagName(k));
-            const names = comptime std.meta.fieldNames(@TypeOf(x));
-            // Plain words first: they cost nothing and refuse most often.
-            inline for (names) |name| {
-                const u = @field(x, name);
-                if (@TypeOf(u) != Term and @TypeOf(u) != Arg and !std.meta.eql(u, @field(y, name))) return .no;
-            }
-            inline for (names) |name| {
-                const u = @field(x, name);
-                const v = @field(y, name);
-                if (@TypeOf(u) == Term) {
-                    out = out.also(visit(table, u, v, bound, depth + 1));
-                } else if (@TypeOf(u) == Arg) {
-                    if (u.sort != v.sort) return .no;
-                    out = out.also(visit(table, u.term(), v.term(), bound, depth + 1));
-                }
-                if (out == .no) return .no;
-            }
-        },
+    var places: ty.Places = .of(pw);
+    while (places.next()) |at| {
+        out = out.also(visit(table, ty.named(pw[at]), ty.named(gw[at]), bound, depth + 1));
+        if (out == .no) return .no;
     }
     return out;
 }
@@ -115,38 +92,16 @@ pub fn apart(ts: ty.Types, a: Term, b: Term) bool {
 
 fn differ(ts: ty.Types, a: Term, b: Term, depth: u32) bool {
     if (a == b or depth == 64) return false;
-    const x = ts.get(a);
-    const y = ts.get(b);
-    for ([_]ty.Kind{ x, y }) |k| switch (k) {
+    const x = ts.words(a);
+    const y = ts.words(b);
+    for ([_][]const u32{ x, y }) |w| switch (ty.tagOf(w[0])) {
         .param, .ct_param, .infer, .ct_infer, .alias, .ct_unevaluated, .err => return false,
         .re_param, .re_infer, .re_static, .re_erased, .re_bound, .re_placeholder => return false,
         else => {},
     };
-    if (std.meta.activeTag(x) != std.meta.activeTag(y)) return true;
-    switch (x) {
-        .prim => return true,
-        .list => |args| {
-            if (args.len != y.list.len) return true;
-            for (args, y.list) |u, v| if (u.sort != v.sort or differ(ts, u.term(), v.term(), depth + 1)) return true;
-        },
-        inline else => |u, k| {
-            const v = @field(y, @tagName(k));
-            const names = comptime std.meta.fieldNames(@TypeOf(u));
-            inline for (names) |name| {
-                const f = @field(u, name);
-                if (@TypeOf(f) != Term and @TypeOf(f) != Arg and !std.meta.eql(f, @field(v, name))) return true;
-            }
-            inline for (names) |name| {
-                const f = @field(u, name);
-                const g = @field(v, name);
-                if (@TypeOf(f) == Term) {
-                    if (differ(ts, f, g, depth + 1)) return true;
-                } else if (@TypeOf(f) == Arg) {
-                    if (f.sort != g.sort or differ(ts, f.term(), g.term(), depth + 1)) return true;
-                }
-            }
-        },
-    }
+    if (!ty.alike(x, y)) return true;
+    var places: ty.Places = .of(x);
+    while (places.next()) |at| if (differ(ts, ty.named(x[at]), ty.named(y[at]), depth + 1)) return true;
     return false;
 }
 
@@ -174,16 +129,15 @@ pub const Shape = packed struct(u64) {
 
     fn head(table: *const Table, t: Term) u16 {
         const ts = table.ts;
-        const k = ts.get(table.shallow(t));
-        var h: u64 = @backingInt(std.meta.activeTag(k)) + 1;
-        switch (k) {
+        const w = ts.words(table.shallow(t));
+        const tag = ty.tagOf(w[0]);
+        var h: u64 = @backingInt(tag) + 1;
+        switch (tag) {
             .param, .re_param, .ct_param, .infer, .re_infer, .ct_infer, .err, .alias, .ct_unevaluated => return 0,
-            .prim => |p| h = mix(h, @backingInt(p)),
-            .list => |l| h = mix(h, l.len),
-            .tuple => |x| h = mix(h, ts.items(x.elems).len),
-            inline else => |x| inline for (comptime std.meta.fieldNames(@TypeOf(x))) |name| {
-                const v = @field(x, name);
-                if (@TypeOf(v) != Term and @TypeOf(v) != Arg) h = mix(h, @as([1]u32, @bitCast(v))[0]);
+            .list => h = mix(h, w.len),
+            .tuple => h = mix(h, ts.items(ty.named(w[1])).len),
+            else => for (w[1..], 1..) |v, i| {
+                if (ty.Types.parts(tag) >> @intCast(i) & 1 == 0) h = mix(h, v);
             },
         }
         return @truncate((h >> 48) | 1);

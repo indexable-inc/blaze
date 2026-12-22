@@ -252,6 +252,14 @@ test "rust.flow coroutine is Send when a projection in what it holds stands for 
         .{ "fn f<'a>(z:&'a u8) {send(async move {let x=hide(z); tick().await; use_(x)})} fn hide<'r,'a:'r>(z:&'a u8)->impl Az+'r{hq(Fl(Hi(z),move|r:&'a u8|true))}" ++ tasks ++ kinds ++ items, 0 },
         .{ "fn f<'a>(z:&'a u8) {send(async move {let x=hide(z); tick().await; use_(x)})} fn hide<'r,'a:'r>(z:&'a u8)->impl Az+'r{hq(Fl(Hn(z,N(1)),move|r:&'a u8|true))}" ++ tasks ++ kinds ++ items, 277 },
     });
+    // An impl that asks for a bound with any lifetime.
+    const wide = " struct Ins<F>(F); impl<A,F:for<'x> Ap<&'x A,V=()>> Ap<A> for Ins<F>{type V=A;} struct Hh<T>(*const T); unsafe impl<T> Send for Hh<T> where for<'x> &'x T:Al{} trait Al{} impl Al for &'static u8{} impl<'x> Al for &'x u16{}";
+    try @import("../flow.zig").sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a>(z:&'a u8) {send(async move {let x=hf::<u8,_>(Ins(|x:&u8|{let y=z;})); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items ++ wide, 0 },
+        .{ "fn f<'a>(z:&'a u8) {send(async move {let x=hf::<N,_>(Ins(|x:&N|{let y=z;})); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items ++ wide, 277 },
+        .{ "fn f<'a>(z:&'a u8) {send(async move {let x=mk::<Hh<u16>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items ++ wide, 0 },
+        .{ "fn f<'a>(z:&'a u8) {send(async move {let x=mk::<Hh<u8>>(); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items ++ wide, 277 },
+    });
     // The impl is only for an object that lives for ever, or the parameter has one lifetime. Nobody outside knows those of a local.
     try @import("../flow.zig").sources(false, [_]struct { void, []const u8, u16 }{
         .{ {}, "fn f<'a,T:Send+'a>(z:&'a u8,k:T) {send(async move {let x=hc(Ck(z,k)); tick().await; use_(x)})}" ++ tasks ++ kinds ++ items ++ ever, 310 },
