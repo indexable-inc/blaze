@@ -18,7 +18,18 @@ const values = @import("values.zig");
 const floats = @import("floats.zig");
 const Integer = lower.Integer;
 
-pub const Instance = struct { id: ssa.FnId, signature: ty.Sig };
+pub const Instance = struct {
+    id: ssa.FnId,
+    signature: ty.Sig,
+    /// Takes the address of its caller's location as a hidden last argument. The signature omits it.
+    location: bool = false,
+    /// A shim without the hidden argument, once something takes the function's address.
+    address: ?ssa.FnId = null,
+
+    pub fn pointer(self: Instance) !ssa.FnId {
+        return self.address orelse if (self.location) error.GapLocationShim else self.id;
+    }
+};
 pub const Instances = std.AutoHashMapUnmanaged(ty.Ty, Instance);
 pub const convention = @import("../../ir/ssa/convention.zig");
 pub const Target = convention.Target;
@@ -45,6 +56,8 @@ pub const Options = struct {
     c_abi: ?@import("../ids.zig").Symbol = null,
     intrinsics: ?*const @import("intrinsics.zig").Table = null,
     variadic_definition: bool = false,
+    /// The body itself is `Instance.location`.
+    location: bool = false,
     export_c: bool = false,
     target: ?Target = null,
 };
@@ -69,7 +82,7 @@ pub fn words(ts: ty.Types, t: ty.Ty, c: bool, records: ?*const records_api.Table
         },
         else => {},
     }
-    if (slices.fat(ts, t)) return error.GapCAggregate;
+    if (slices.fat(ts, records, t)) return error.GapCAggregate;
     return if (class == .word) 1 else 2;
 }
 
@@ -217,6 +230,7 @@ pub const Cursor = struct {
 
 pub const Plan = struct {
     count: u32 = 0,
+    location: bool = false,
     result: u2,
     /// The caller passes the address where a result in memory goes.
     indirect: bool = false,
@@ -293,11 +307,20 @@ pub const Plan = struct {
             p.count += passed.count();
             return;
         }
-        if (p.count > std.math.maxInt(u29) - @as(u32, n)) return error.ArgumentAreaTooLarge;
+        try p.push(n);
+    }
+    fn push(p: *Plan, n: u32) !void {
+        if (p.count > std.math.maxInt(u29) - n) return error.ArgumentAreaTooLarge;
         p.count += n;
         if (p.count > limit) {
             p.params[limit - 1] = .ptr;
         }
+    }
+    /// The hidden argument of `Instance.location`, after every other one.
+    pub fn addLocation(p: *Plan) !void {
+        if (p.c != null) return error.GapLocationAbi;
+        try p.push(1);
+        p.location = true;
     }
     /// Bytes of stack arguments under the C convention.
     pub fn bytes(p: *const Plan) u32 {
@@ -327,5 +350,6 @@ comptime {
 pub fn definition(ts: ty.Types, body: *const g.Body, opts: Options) !Plan {
     var plan = try Plan.init(ts, body.locals[0].ty, opts.export_c, opts);
     for (body.locals[1..][0..body.args]) |arg| try plan.add(ts, arg.ty);
+    if (opts.location) try plan.addLocation();
     return plan;
 }

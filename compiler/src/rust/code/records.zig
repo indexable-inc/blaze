@@ -16,7 +16,7 @@ fn registerWidth(ts: ty.Types, t: ty.Ty) u8 {
     return @max(1, int.bits / 8);
 }
 fn wordField(ts: ty.Types, t: ty.Ty) bool {
-    return values.registerField(ts, t) and registerWidth(ts, t) == 8;
+    return values.registerField(ts, t, 8) and registerWidth(ts, t) == 8;
 }
 
 pub const Table = std.AutoHashMapUnmanaged(ty.Ty, Record);
@@ -30,9 +30,10 @@ pub const Record = struct {
     /// Why this type has no record. Only a use of the layout reports it.
     fault: ?anyerror = null,
 
+    /// Its fields, if any, hold no bytes either.
     pub fn emptyRecord(rec: Record) bool {
         if (rec.enumeration) |e| return e.info.size == 0 and e.payload == null and !e.memory;
-        return rec.fields.len == 0 and rec.info.size == 0 and rec.info.metadata == .none;
+        return rec.info.size == 0 and rec.info.metadata == .none;
     }
     /// One or two scalar fields that fill registers without a memory copy.
     pub fn scalars(rec: Record, ts: ty.Types) bool {
@@ -44,11 +45,17 @@ pub const Record = struct {
             return true;
         }
         if (info.offsets[0] != 0) return false;
-        for (rec.fields, info.offsets) |field, offset| {
-            const size = if (rec.singles()) @as(u8, 4) else if (values.registerField(ts, field)) registerWidth(ts, field) else return false;
-            if ((size > 4 and rec.fields.len != 1) or size > info.size or offset > info.size - size or offset % size != 0 or info.alignment < size) return false;
+        for (rec.fields, info.offsets) |field, at| {
+            const size = if (rec.singles()) @as(u8, 4) else if (values.registerField(ts, field, info.size)) registerWidth(ts, field) else return false;
+            if ((size > 4 and rec.fields.len != 1) or size > info.size or at > info.size - size or at % size != 0 or info.alignment < size) return false;
         }
         return true;
+    }
+    pub fn offset(rec: Record, field: @FieldType(g.Projection, "field")) !u64 {
+        if (field.index >= rec.fields.len or rec.fields[field.index] != field.ty) return error.InvalidField;
+        // Only the vtable knows the alignment of a dynamic tail, and so where it starts.
+        if (rec.info.metadata == .vtable and field.index + 1 == rec.fields.len) return error.GapDynField;
+        return rec.info.offsets[field.index];
     }
     /// The fields an aggregate fills: all of a struct's, one of a union's.
     fn written(rec: Record, ts: ty.Types, t: ty.Ty, adt: @FieldType(g.Aggregate, "adt")) !g.Range {
@@ -128,7 +135,10 @@ fn inside(table: *Table, gpa: std.mem.Allocator, cache: anytype, t: ty.Ty) !void
         inline .ref, .ptr => |p| {
             const tag = ts.tag(p.ty);
             if ((tag != .adt and tag != .tuple) or table.contains(t)) return;
-            const rec: Record = if (cache.get(t)) |info| .{ .fields = &.{}, .info = info, .c = false } else |err| try failed(err);
+            // A closure's captures are a record that no item declares, so only the table knows it.
+            const known = if (table.get(p.ty)) |pointee| if (pointee.fault == null) pointee.info.metadata else null else null;
+            const metadata = if (known) |m| m else cache.metadata(p.ty);
+            const rec: Record = if (metadata) |m| .{ .fields = &.{}, .info = .{ .metadata = m }, .c = false } else |err| try failed(err);
             return table.put(gpa, t, rec);
         },
         .adt, .tuple => {

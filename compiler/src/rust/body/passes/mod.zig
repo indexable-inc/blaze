@@ -116,7 +116,7 @@ fn safety(a: A, ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Ty
             !(v.use == .write and n == .field))
             return .{ .code = .needs_unsafe, .origin = b.expr_origins[i] };
         switch (n) {
-            .lit, .path, .local, .continue_, .const_block, .offset_of => {},
+            .lit, .path, .local, .continue_, .const_block, .offset_of, .zero_sized => {},
             .block => |x| {
                 const inner: Visit = .{ .e = v.e, .grant = if (x.is_unsafe) v.grant.with(x.grant) else v.grant };
                 if (inner.grant == hazard.Set.all) continue;
@@ -141,10 +141,18 @@ fn safety(a: A, ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Ty
                 try v.push(a, &stack, x.lhs);
                 try v.push(a, &stack, x.rhs);
             },
-            inline .unary, .cast, .field, .let_, .repeat => |x| try v.push(a, &stack, x.value),
+            inline .unary, .cast, .field, .downcast, .let_, .repeat => |x| try v.push(a, &stack, x.value),
             .index => |x| {
                 try v.push(a, &stack, x.value);
                 try v.push(a, &stack, x.index);
+            },
+            .member => |x| {
+                try v.push(a, &stack, x.value);
+                try v.push(a, &stack, x.member);
+            },
+            .inline_for => |x| {
+                try v.push(a, &stack, x.domain);
+                try v.push(a, &stack, x.body);
             },
             .call => |x| {
                 try v.push(a, &stack, x.callee);

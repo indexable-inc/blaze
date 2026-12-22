@@ -44,7 +44,28 @@ const Normal = struct {
         slot.value = value;
     }
 };
+/// How each nominal type uses its parameters, two bits each.
+const Variance = struct {
+    const Slot = struct { busy: std.atomic.Value(bool) = .init(false), key: u32 = std.math.maxInt(u32), bits: u64 = 0 };
+    slots: [512]Slot = @splat(.{}),
+    fn take(v: *Variance, def: u32) ?*Slot {
+        const slot = &v.slots[(def *% 0x9e3779b9) >> 23];
+        return if (slot.busy.cmpxchgStrong(false, true, .acquire, .monotonic) == null) slot else null;
+    }
+    pub fn get(v: *Variance, def: u32) ?u64 {
+        const slot = v.take(def) orelse return null;
+        defer slot.busy.store(false, .release);
+        return if (slot.key == def) slot.bits else null;
+    }
+    pub fn put(v: *Variance, def: u32, bits: u64) void {
+        const slot = v.take(def) orelse return;
+        defer slot.busy.store(false, .release);
+        slot.key = def;
+        slot.bits = bits;
+    }
+};
 pub const Cache = struct {
+    variance: Variance = .{},
     normalizations: if (@import("builtin").is_test) std.atomic.Value(usize) else void = if (@import("builtin").is_test) .init(0) else {},
     forms: [1024]Normal = @splat(.{}),
     evaluations: if (@import("builtin").is_test) std.atomic.Value(usize) else void = if (@import("builtin").is_test) .init(0) else {},
@@ -178,6 +199,14 @@ pub fn Solver(comptime Q: type) type {
             return ok;
         }
         pub fn prove(s: *Self, input: Term) anyerror!Result {
+            const result = try s.search(input);
+            if (s.depth != 0 or s.table.loops.items.items.len == 0) return result;
+            return switch (result.status) {
+                .yes, .overflow => result,
+                .no, .ambiguous => try @import("../../ext/comptime/members.zig").prove(s, input) orelse result,
+            };
+        }
+        fn search(s: *Self, input: Term) anyerror!Result {
             const g = if (input.isLocal()) try s.table.resolve(input) else input;
             const global = !g.isLocal() and !s.env.isLocal();
             const k = (1 << 62) | (@as(u64, @backingInt(s.env)) << 30) | @backingInt(g);
@@ -338,7 +367,7 @@ pub fn Solver(comptime Q: type) type {
                 var normalized = args;
                 const answer = try s.normalize(&normalized);
                 if (answer.status != .yes) return answer;
-                // What is left are aliases that nothing here defines.
+                // What is left unchanged are aliases that nothing here defines.
                 if (normalized != try s.table.resolve(args)) {
                     switch (kind) {
                         inline .is_trait, .is_projection => |*p| p.args = normalized,
@@ -819,6 +848,14 @@ test "rust.types.solve trait aliases require every bound and associated equality
     try t.expect(try check("fn f(){need(V)}" ++ defs ++ " impl B for V{}") == null);
     try t.expect(try check("fn f(){need(V)}" ++ defs) == .unsatisfied_bound);
     try t.expect(try check("fn f(){need(W)}" ++ defs ++ " struct W; impl B for W{} impl A for W{type X=u16;}") == .unsatisfied_bound);
+}
+test "rust.types.solve a type around an associated type without a value decides" {
+    const t = std.testing;
+    const check = @import("source_test.zig").check;
+    const defs = " #[lang=\"sized\"] trait S{} trait A{type X;} trait B{} impl B for &u8{} trait C{} impl<T> C for &T{} fn need<T:C>(_:T){} fn exact<T:B>(_:T){}";
+    try t.expect(try check("fn f<T:A>(x:&T::X){need(x)}" ++ defs) == null);
+    try t.expect(try check("fn f<T:A>(x:&T::X){exact(x)}" ++ defs) == .unsatisfied_bound);
+    try t.expect(try check("fn f<T:A<X=u8>>(x:&T::X){exact(x)}" ++ defs) == null);
 }
 test "rust.types.solve const trait calls require a const implementation or conditional bound" {
     const t = std.testing;

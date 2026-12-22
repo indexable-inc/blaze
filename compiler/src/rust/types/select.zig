@@ -32,7 +32,15 @@ pub fn resolveInstance(s: anytype, method: Def, args: Term) !Instance {
     const all = ts.items(args);
     if (n == 0 or n > all.len or all.len != (try s.q.generics(method)).count()) return error.InstanceArity;
     if (ts.tag(all[0].term()) == .dynamic) return error.VirtualDispatch;
-    const chosen = try s.selectImpl(parent, try ts.list(all[0..n])) orelse return error.NoImplementingItem;
+    const trait_args = try ts.list(all[0..n]);
+    const chosen = try s.selectImpl(parent, trait_args) orelse {
+        if (comptime !@hasDecl(std.meta.Child(@TypeOf(s)), "traitGoal")) return error.NoImplementingItem;
+        // The language implements the trait, so its own body is the only one.
+        const item = s.q.node(method);
+        if (item != .item_fn or item.item_fn.body == .none) return error.NoImplementingItem;
+        if ((try s.prove(try s.traitGoal(parent, trait_args))).status != .yes) return error.NoImplementingItem;
+        return .{ .def = method, .args = args };
+    };
     const impl = try s.q.impl(chosen.def);
     if (impl.provides(s.q, method)) |id| {
         return .{ .def = id, .args = try join(s.table.a, ts, ts.items(chosen.args), all[n..]) };

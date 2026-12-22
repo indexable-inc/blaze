@@ -4,6 +4,7 @@ const ssa = @import("../../ir/ssa/mod.zig");
 const work_pool = @import("../../fast/work_pool.zig");
 const Module = ssa.Module;
 const types = @import("types.zig");
+const common = @import("../common.zig");
 const CodegenMode = types.CodegenMode;
 const CodegenError = types.CodegenError;
 const GlobalPatch = types.GlobalPatch;
@@ -318,6 +319,12 @@ fn emit(comptime fused: bool, comptime ipra: bool, allocator: Allocator, module:
 
     // All relocations use the padded code length.
     const rodata_base_byte: i64 = @as(i64, out.code_words) * 4;
+    const pointers = try allocator.alloc(common.DataPointer, module.data_pointers.items.len);
+    out.data_pointers = pointers;
+    for (pointers, module.data_pointers.items) |*to, from| to.* = .{ .at = from.at, .target = switch (from.target) {
+        .rodata => |offset| .{ .image = @intCast(rodata_base_byte + offset) },
+        .global => |offset| .{ .global = offset },
+    } };
     if (module.rodata.items.len > 0) {
         const pad_words = (module.rodata.items.len + 3) / 4;
         const old_len = out.words.items.len;

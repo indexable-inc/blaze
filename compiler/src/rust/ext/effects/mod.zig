@@ -18,7 +18,7 @@ const Sink = struct {
         if (op != .constant) return self.unknown();
         if (self.intrinsics.get(op.constant.ty)) |intrinsic| return switch (intrinsic) {
             .simple => |simple| switch (simple) {
-                .rotate_left, .rotate_right => {},
+                .rotate_left, .rotate_right, .caller_location => {},
                 .va_arg, .widen_add_pairs, .byte_sign_mask => error.GapIntrinsicAbi,
             },
             .atomic => self.seed(.state),
@@ -41,14 +41,14 @@ pub fn check(queue: anytype) !void {
         sink.bits = 0;
         const d = queue.ts.get(job.key).fn_def.def;
         queue.out.at = d;
-        if (job.bounds != null or queue.closures.items.contains(job.key)) {
-            names[i] = if (job.bounds != null) "<bounds>" else "<closure>";
+        if (job.bounds != null or job.shim != null or queue.closures.items.contains(job.key)) {
+            names[i] = if (job.bounds != null) "<bounds>" else if (job.shim != null) "<fn pointer>" else "<closure>";
             allowed[i] = row.all;
         } else {
             names[i] = queue.q.text(queue.q.name(d));
             allowed[i] = try row.declared(queue.q, d, job.external != null);
             if (queue.q.langOf(d)) |lang| {
-                inline for (.{ .panic, .panic_fmt, .panic_nounwind, .panic_bounds_check, .panic_misaligned_pointer_dereference, .panic_cannot_unwind, .panic_in_cleanup, .panic_impl }) |item| {
+                inline for (.{ .panic, .panic_fmt, .panic_nounwind, .panic_bounds_check, .panic_misaligned_pointer_dereference, .panic_null_pointer_dereference, .panic_const_add_overflow, .panic_const_sub_overflow, .panic_const_mul_overflow, .panic_const_div_overflow, .panic_const_rem_overflow, .panic_const_neg_overflow, .panic_const_shr_overflow, .panic_const_shl_overflow, .panic_const_div_by_zero, .panic_const_rem_by_zero, .panic_cannot_unwind, .panic_in_cleanup, .panic_impl }) |item| {
                     if (lang == item) sink.seed(.panic);
                 }
             }
@@ -59,6 +59,8 @@ pub fn check(queue: anytype) !void {
             sink.bits |= allowed[i];
         } else if (job.bounds) |target| {
             sink.seed(.panic);
+            try sink.edges.append(a, target);
+        } else if (job.shim) |target| {
             try sink.edges.append(a, target);
         } else {
             try @import("flow.zig").scan(a, &job.body, &sink);

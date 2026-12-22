@@ -84,6 +84,7 @@ fn possibleHead(c: anytype, env: T, tr: Def, self: T) !bool {
     if (key == .any) {
         if (comptime @hasField(@TypeOf(c.q.*), "db")) {
             if (c.ts.tag(self) == .param) {
+                if (try c.table.loops.inside(c.ts, self)) return true;
                 var blanket = c.q.db.index.blanketImpls(tr);
                 if (blanket.next() != null) return true;
                 var buf: [2048]u8 = undefined;
@@ -636,7 +637,7 @@ test "rust.body method forwarding through fields" {
         .{ rhs ++ "fn g(x:&M,y:&u8){<M as E>::e(x,y)}", .mismatched_types },
         .{ rhs ++ "fn g(x:&M,y:&u8){E::e(x,y)}", null },
         .{ kind ++ "fn g<X>(x:&X)-><X as K>::Q{a(x)}", null },
-        .{ kind ++ "fn g<X,Y>(x:&X)-><Y as K>::Q{a(x)}", .projection_mismatch },
+        .{ kind ++ "fn g<X,Y>(x:&X)-><Y as K>::Q{a(x)}", .mismatched_types },
         .{ qualified ++ "impl m::A for Q {fn f(&self)->u8{self.0.f()}}", null },
         .{ qualified ++ "fn g(x:Q)->u8{x.0.f()}", .no_method },
         .{ "struct P; struct Q(P); trait A{fn f(&self);} impl A for Q{fn f(&self){self.0.f()}}", .no_method },

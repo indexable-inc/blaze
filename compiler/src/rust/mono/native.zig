@@ -37,8 +37,8 @@ fn match(expected: Result, actual: Result) !void {
     if (!std.mem.eql(u8, expected.stderr, actual.stderr)) return error.StderrMismatch;
 }
 
-/// The caller supplies a built-in source and either a worker command or a
-/// linked fixture. No path from a package is allowed here.
+/// The caller supplies a built-in source. An empty worker command skips the
+/// JIT and compares only the linked executable. No path from a package is allowed here.
 pub fn compare(a: A, io: Io, source: S, worker_argv: []const S, image: *const @import("../../codegen/aarch64.zig").CompiledModule, entry: u32) !void {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
@@ -51,8 +51,7 @@ pub fn compare(a: A, io: Io, source: S, worker_argv: []const S, image: *const @i
     try cwd.writeFile(io, .{ .sub_path = src, .data = source });
     try rustc(tmp, io, &.{ "--edition=2024", "-lSystem", src, "-o", exe });
     const oracle = try Runner.fixture(tmp, io, &.{exe});
-    const worker = try Runner.fixture(tmp, io, worker_argv);
-    try match(oracle, worker);
+    if (worker_argv.len != 0) try match(oracle, try Runner.fixture(tmp, io, worker_argv));
     const linked = try std.fs.path.join(tmp, &.{ dir, "linked" });
     try @import("../../codegen/macho.zig").writeExecutableFile(tmp, io, linked, image, entry, "fixture");
     try match(oracle, try Runner.fixture(tmp, io, &.{linked}));
@@ -309,7 +308,7 @@ test "rust.mono reachable function items share dense ids and ignore dead bodies"
         out = .{};
     }
     try single(arena.allocator(), mono.mutable_fixture, null, &out);
-    try std.testing.expectEqual(2, out.entry);
+    try std.testing.expectEqual(37, std.mem.readInt(i32, out.module.globals.items[out.module.globals.items.len - 4 ..][0..4], .little));
     out = .{};
     try single(arena.allocator(), mono.closure_fixture, null, &out);
     try std.testing.expectEqual(2, out.module.functions.items.len);
@@ -460,7 +459,6 @@ pub fn tests(self: anytype, root: anytype, workers: ?*work.WorkPool) !void {
     var b = try ssa.SsaBuilder.init(self.a, "", &.{}, .u64);
     defer b.deinit();
     b.switchToBlock(try b.createBlock());
-    try self.globals.initialize(&b);
     for (entries.items) |id| _ = try b.call(id, .void, &.{});
     try b.ret(try b.constU64(0));
     self.out.entry = try self.out.module.addFunction(self.a, try b.finish());

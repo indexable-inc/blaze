@@ -569,6 +569,10 @@ const Walk = struct {
                 try w.visit(p.value);
                 try w.visit(p.index);
             },
+            .expr_member => |p| {
+                try w.visit(p.value);
+                try w.visit(p.member);
+            },
             .expr_if => |p| {
                 try w.condition(p.cond);
                 try w.visit(p.then);

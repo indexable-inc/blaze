@@ -125,8 +125,18 @@ const teardowns = [_]Case{
     .{ null, "fn eat(_h: Heap) {}", "let mut h = Heap(0); let b = Buf(1); free(b, &mut h); eat(h); 0" },
     .{ "conflict", "fn f(h: &mut Heap) -> &i32 { let _b = Buf(1); &h.0 }", "0" },
     .{ null, "fn f(h: &mut Heap) -> &i32 { let b = Buf(1); free(b, h); &h.0 }", "0" },
-    // Holding a value is not providing its teardown.
-    .{ "linear_drop", "struct Two { a: Buf, b: i32 }", "let mut h = Heap(0); let _t = Two { a: Buf(1), b: 2 }; 0" },
+    // A struct or tuple without a teardown ends field by field.
+    .{ null, "struct Two { a: Buf, b: i32 }", "let mut h = Heap(0); let _t = Two { a: Buf(1), b: 2 }; 0" },
+    .{ null, "struct Two { a: Buf, b: Slot }", "let mut h = Heap(0); let _t = (Two { a: Buf(1), b: Slot(2) }, 3); 0" },
+    .{ null, "struct Two { a: Buf, b: Buf }", "let mut h = Heap(0); let t = Two { a: Buf(1), b: Buf(2) }; free(t.a, &mut h); 0" },
+    .{ null, "struct Two { a: Buf, b: Buf } fn f(h: &mut Heap, t: Two) { let Two { a, .. } = t; }", "0" },
+    .{ "linear_drop", "struct Two { a: Buf, b: Token }", "let mut h = Heap(0); let _t = Two { a: Buf(1), b: Token(2) }; 0" },
+    .{ "linear_context", "struct Two { a: Buf, b: i32 }", "let mut g = Heap(0); let mut h = Heap(0); let _t = Two { a: Buf(1), b: 2 }; 0" },
+    // The author who marks the struct decides how it ends.
+    .{ "linear_drop", "#[blaze::linear] struct Two { a: Buf, b: i32 }", "let mut h = Heap(0); let _t = Two { a: Buf(1), b: 2 }; 0" },
+    // Neither an element nor the payload of a variant has a drop of its own.
+    .{ "linear_drop", "", "let mut h = Heap(0); let _t = [Buf(1)]; 0" },
+    .{ "linear_drop", "", "let mut h = Heap(0); let _t = Some(Buf(1)); 0" },
     .{ "GapTeardownBrand", "struct Dev<'a>(&'a i32); #[blaze::linear] struct Mem<'a>(&'a i32); impl<'a> With<&Dev<'a>> for Mem<'a> { fn end(self, _d: &Dev<'a>) { let Mem(_) = self; } } fn f<'a>(d: &Dev<'a>, m: Mem<'a>) {}", "0" },
     .{ "GapTeardownBrand", "struct Pool<T>(T); #[blaze::linear] struct Own<T>(T); impl<T> With<&mut Pool<T>> for Own<T> { fn end(self, _p: &mut Pool<T>) { let Own(_) = self; } } fn f<'a, 'b>(p: &mut Pool<&'a i32>, o: Own<&'b i32>) {}", "0" },
     .{ "linear_drop", "#[blaze::linear] struct Mem(i32); impl With<&'static Heap> for Mem { fn end(self, _d: &'static Heap) { let Mem(_) = self; } } fn f(d: &Heap) { let _m = Mem(1); }", "0" },
@@ -136,6 +146,14 @@ const teardowns = [_]Case{
 
 /// The digits are the order in which values ended.
 const orders = [_]struct { i32, []const u8, []const u8 }{
+    // Fields in declaration order, each at most once.
+    .{ 123, "struct Two { a: Buf, b: Buf }", "let mut h = Heap(0); { let _c = Buf(3); let _t = Two { a: Buf(1), b: Buf(2) }; } h.0" },
+    .{ 21, "struct Two { a: Buf, b: Buf }", "let mut h = Heap(0); { let t = Two { a: Buf(1), b: Buf(2) }; free(t.b, &mut h); } h.0" },
+    .{ 21, "struct Two { a: Buf, b: Buf } fn f(h: &mut Heap, c: bool) { let t = Two { a: Buf(1), b: Buf(2) }; if c { free(t.b, h); } }", "let mut h = Heap(0); f(&mut h, true); h.0" },
+    .{ 12, "struct Two { a: Buf, b: Buf } fn f(h: &mut Heap, c: bool) { let t = Two { a: Buf(1), b: Buf(2) }; if c { free(t.b, h); } }", "let mut h = Heap(0); f(&mut h, false); h.0" },
+    .{ 12, "struct One { a: Buf, n: i32 }", "let mut h = Heap(0); { let mut t = One { a: Buf(1), n: 5 }; t = One { a: Buf(2), n: 6 }; t.n = 7; } h.0" },
+    .{ 1, "struct One { a: Buf, n: i32 }", "let mut h = Heap(0); { let t = One { a: Buf(1), n: 5 }; let One { a: Buf(_), n } = t; h.0 = 1; } h.0" },
+    .{ 12, "", "let mut h = Heap(0); { let _t = (Buf(1), Buf(2)); } h.0" },
     .{ 21, "", "let mut h = Heap(0); { let _a = Buf(1); let _b = Buf(2); } h.0" },
     .{ 3, "", "let mut h = Heap(0); { let a = Buf(3); free(a, &mut h); } h.0" },
     .{ 12, "", "let mut h = Heap(0); { let mut a = Buf(1); a = Buf(2); } h.0" },
