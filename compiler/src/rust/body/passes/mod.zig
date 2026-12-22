@@ -56,6 +56,22 @@ fn duty(ts: ty.Types, q: anytype, t: *const typed.Typed, node: hir.Node, i: usiz
     return .{ .contract = true };
 }
 
+/// A call written before the 2024 edition may name such a function without `unsafe`. rustc warns there.
+fn onceSafe(ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Typed, node: hir.Node, i: usize) !bool {
+    if (node != .call) return false;
+    const callee = if (t.resolution[i] == .item) t.resolution[i].item.def else switch (ts.get(adjusted(t, node.call.callee))) {
+        .fn_def => |f| f.def,
+        else => return false,
+    };
+    const written = @import("../written.zig");
+    if (comptime !written.known(@TypeOf(q))) return false;
+    if (!@import("../../items/data.zig").hasAttribute(q, callee, "rustc_deprecated_safe_2024")) return false;
+    return switch (written.edition(q, b.owner, b.expr_origins[@backingInt(node.call.callee)]) orelse return false) {
+        .rust2015, .rust2018, .rust2021 => true,
+        .rust2024, .blaze => false,
+    };
+}
+
 const Visit = struct {
     e: hir.Expr,
     grant: hazard.Set,
@@ -86,7 +102,7 @@ const Visit = struct {
                 };
                 try inner.optional(a, stack, x.tail);
             },
-            .task_context => {},
+            .task_context, .suspend_ => {},
             .pin_mut => |e| try v.push(a, stack, e),
             .borrow => |x| try stack.append(a, .{ .e = x.value, .grant = v.grant, .use = if (x.raw) .raw_address else .read }),
             .assign => |x| {
@@ -153,7 +169,7 @@ fn safety(a: A, ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Ty
     var any = false;
     for (b.exprs, 0..) |n, i| {
         hazards[i] = if (try signature(ts, q, t, n, i)) |sig|
-            (if (ts.get(sig.sig).sig.flags.is_unsafe) duty(ts, q, t, n, i) else .{})
+            (if (ts.get(sig.sig).sig.flags.is_unsafe and !try onceSafe(ts, q, b, t, n, i)) duty(ts, q, t, n, i) else .{})
         else switch (n) {
             .unary => |u| .{ .ptr = u.op == .deref and ts.tag(adjusted(t, u.value)) == .ptr },
             .field => |f| switch (ts.get(adjusted(t, f.value))) {
@@ -409,7 +425,7 @@ fn constness(c: anytype, t: *const typed.Typed, const_body: bool) !?Fault {
                     return .{ .code = .thread_local_in_constant, .origin = b.expr_origins[i] };
             },
             .format => |x| if (x.args.len != 0) return error.ConstFormatting,
-            .pin_mut, .task_context, .asm_, .yield_, .become_ => return error.ConstOperation,
+            .pin_mut, .task_context, .asm_, .yield_, .suspend_, .become_ => return error.ConstOperation,
             .cast => |x| {
                 const source = ts.tag(adjusted(t, x.value));
                 if ((source == .ptr or source == .fn_ptr) and ts.tag(t.expr_ty[i]) == .prim)

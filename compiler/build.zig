@@ -66,9 +66,6 @@ fn buildBlaze(b: *std.Build) void {
     if (target.result.os.tag == .macos) {
         const worker = b.addExecutable(.{ .name = "blaze-host-worker", .root_module = b.createModule(.{ .target = target, .optimize = .fast, .link_libc = true }) });
         worker.root_module.addCSourceFile(.{ .file = b.path("src/rust/host/worker.c") });
-        // --rung=run executes published crates under it.
-        for ([_]*std.Build.Step{ dev_step, score_step }) |step| step.dependOn(&b.addInstallArtifact(worker, .{}).step);
-        try_.addPrefixedArtifactArg("--host-worker=", worker);
         const tools = b.step("host-scripts", "Install blaze-ladder-dev with the worker and probe it needs for --scripts");
         for ([_]*std.Build.Step.Compile{ dev, worker, probe }) |tool| tools.dependOn(&b.addInstallArtifact(tool, .{}).step);
         // Beside the programs, where --scripts looks for all three.

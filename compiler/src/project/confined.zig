@@ -48,9 +48,26 @@ const profile =
     \\(allow signal (target self))
 ;
 
-fn apple(a: A, io: Io, dir: S, real: S, args: []const S) !u8 {
+/// What the program says without arguments or environment, for a comparison. Both paths are canonical.
+pub fn capture(a: A, io: Io, package: S, real: S) !std.process.RunResult {
+    if (builtin.os.tag != .macos) return error.GapConfinedRunner;
+    const none: std.process.Environ.Map = .init(a);
+    return std.process.run(a, io, .{
+        .argv = try wrapped(a, package, real, &.{}),
+        .environ_map = &none,
+        .timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(10) } },
+        .stdout_limit = .limited(1 << 20),
+        .stderr_limit = .limited(1 << 20),
+    });
+}
+
+fn wrapped(a: A, dir: S, real: S, args: []const S) ![]const S {
     const head = [_]S{ "/usr/bin/sandbox-exec", "-D", try std.fmt.allocPrint(a, "PROGRAM={s}", .{real}), "-D", try std.fmt.allocPrint(a, "PACKAGE={s}", .{dir}), "-p", profile, real };
-    var child = try std.process.spawn(io, .{ .argv = try std.mem.concat(a, S, &.{ &head, args }) });
+    return std.mem.concat(a, S, &.{ &head, args });
+}
+
+fn apple(a: A, io: Io, dir: S, real: S, args: []const S) !u8 {
+    var child = try std.process.spawn(io, .{ .argv = try wrapped(a, dir, real, args) });
     defer child.kill(io);
     return switch (try child.wait(io)) {
         .exited => |code| code,

@@ -16,8 +16,10 @@ pub const Slot = extern struct {
     /// Place in `todo` plus one, or one of the two below.
     crate: u32 align(64) = idle,
     rung: u32 = 0,
+    /// 1: it used more time than the limit. 2: the worker died here.
     over: u32 = 0,
-    _: u32 = 0,
+    /// Not 0 while it waits for a crate that another lane builds.
+    waits: u32 = 0,
     /// The lane's processor time when it began.
     from: u64 = 0,
     clock: u64 = 0,
@@ -30,6 +32,7 @@ pub const Slot = extern struct {
         s.clock = @bitCast(clock);
         s.from = clock.ns();
         s.over = 0;
+        mine = s;
         s.enter(.graph);
         @atomicStore(u32, &s.crate, crate, .release);
     }
@@ -56,6 +59,15 @@ pub const Slot = extern struct {
     }
 };
 
+/// The slot of the lane on this thread.
+threadlocal var mine: ?*Slot = null;
+
+/// The program is about to end because this thread failed. Without this call, as when a stack overflows, the crates
+/// in flight are tried alone.
+pub fn died() void {
+    if (mine) |s| @atomicStore(u32, &s.over, 2, .release);
+}
+
 const max_lanes = 64;
 const slots_size = max_lanes * @sizeOf(Slot);
 /// A worker that stopped because a crate went over the limit.
@@ -66,6 +78,8 @@ pub const Part = struct {
     io: Io,
     stage: @import("names.zig").Stage,
     names: []const S,
+    /// By name: the inputs with which it need not run again, or 0.
+    unless: []const u64,
     sysroot: bool,
     slots: *[max_lanes]Slot,
     map: Io.File.MemoryMap,
@@ -78,7 +92,8 @@ pub const Part = struct {
     failed: ?anyerror = null,
     limit_ns: u64,
 
-    /// Parses `todo`: a line for the limit in seconds and whether to score the library, then names.
+    /// Parses `todo`: a line for the limit in seconds and whether to score the library, then names,
+    /// each with the inputs of the last score where that still counts.
     pub fn open(a: A, io: Io, dir: S, stage: @import("names.zig").Stage) !Part {
         const text = try Io.Dir.cwd().readFileAlloc(io, try path.join(a, &.{ dir, "todo" }), a, .limited(16 << 20));
         var lines = std.mem.tokenizeScalar(u8, text, '\n');
@@ -86,7 +101,12 @@ pub const Part = struct {
         const seconds = try std.fmt.parseInt(u32, head.first(), 10);
         const sysroot = std.mem.eql(u8, head.next() orelse return error.InvalidTodo, "sysroot");
         var names: std.ArrayList(S) = .empty;
-        while (lines.next()) |name| try names.append(a, name);
+        var unless: std.ArrayList(u64) = .empty;
+        while (lines.next()) |line| {
+            var parts = std.mem.splitScalar(u8, line, ' ');
+            try names.append(a, parts.first());
+            try unless.append(a, try std.fmt.parseInt(u64, parts.next() orelse return error.InvalidTodo, 16));
+        }
         const file = try Io.Dir.cwd().openFile(io, try path.join(a, &.{ dir, "slots" }), .{ .mode = .read_write });
         const journal = try Io.Dir.cwd().openFile(io, try path.join(a, &.{ dir, "journal" }), .{ .mode = .write_only });
         const map = try file.createMemoryMap(io, .{ .len = slots_size });
@@ -94,6 +114,7 @@ pub const Part = struct {
             .io = io,
             .stage = stage,
             .names = names.items,
+            .unless = unless.items,
             .sysroot = sysroot,
             .map = map,
             .slots = @ptrCast(@alignCast(map.memory.ptr)),
@@ -165,7 +186,7 @@ pub const Part = struct {
     fn stuck(p: *const Part) bool {
         var any = false;
         for (p.slots) |*s| {
-            if (s.doing() == Slot.idle) continue;
+            if (s.doing() == Slot.idle or @atomicLoad(u32, &s.waits, .acquire) != 0) continue;
             if (s.over == 0) return false;
             any = true;
         }
@@ -190,21 +211,25 @@ pub const Workers = struct {
     w: *Io.Writer,
     /// How many crates to score in all, for the lines of progress.
     total: usize,
+    /// Crates that passed, by the inputs with which they did.
+    unless: std.StringHashMapUnmanaged(u64) = .empty,
     started: u64,
     journal: Io.File,
     /// What of the journal is read.
     end: u64 = 0,
     crates: usize = 0,
+    /// When the last line of progress was printed.
+    said: u64,
 
     pub fn init(a: A, io: Io, dir: S, stage: @import("names.zig").Stage, seconds: u32, total: usize, w: *Io.Writer) !Workers {
         const cwd = Io.Dir.cwd();
         try cwd.createDirPath(io, dir);
-        return .{ .a = a, .io = io, .dir = dir, .stage = stage, .seconds = seconds, .total = total, .w = w, .started = now(), .journal = try cwd.createFile(io, try path.join(a, &.{ dir, "journal" }), .{ .read = true }) };
+        return .{ .a = a, .io = io, .dir = dir, .stage = stage, .seconds = seconds, .total = total, .w = w, .started = now(), .said = now(), .journal = try cwd.createFile(io, try path.join(a, &.{ dir, "journal" }), .{ .read = true }) };
     }
 
     /// Prints a line each 30 s while the worker is at work. Its caller does not write meanwhile.
     const Progress = struct {
-        p: *const Workers,
+        p: *Workers,
         finished: std.atomic.Value(bool) = .init(false),
         at: u64,
         n: usize,
@@ -212,11 +237,10 @@ pub const Workers = struct {
         const every = 30 * std.time.ns_per_s;
 
         fn run(g: *Progress) void {
-            var last = now();
             while (!g.finished.load(.acquire)) {
                 g.p.io.sleep(.fromMilliseconds(100), .awake) catch return;
-                if (now() - last < every) continue;
-                last = now();
+                if (now() - g.p.said < every) continue;
+                g.p.said = now();
                 g.line() catch return;
             }
         }
@@ -246,7 +270,7 @@ pub const Workers = struct {
         const cwd = Io.Dir.cwd();
         var todo = Io.Writer.Allocating.init(p.a);
         try todo.writer.print("{d} {s}\n", .{ p.seconds, if (sysroot) "sysroot" else "-" });
-        for (names) |name| try todo.writer.print("{s}\n", .{name});
+        for (names) |name| try todo.writer.print("{s} {x}\n", .{ name, p.unless.get(name) orelse 0 });
         const files = [_]S{ "todo", "slots" };
         var paths: [files.len]S = undefined;
         for (files, &paths, [_]S{ todo.written(), &@as([slots_size]u8, @splat(0)) }) |name, *at, text| {
@@ -320,15 +344,22 @@ pub fn score(a: A, workers: anytype, src: S, all: []const S, jobs: u32, limit_s:
             return error.LibraryNotScored;
         }
         var flight: std.ArrayList(S) = .empty;
+        var known = false;
         for (&end.slots) |*slot| {
             if (!Slot.isCrate(slot.crate)) continue;
             if (slot.crate > part.len) return error.InvalidSlots;
             const name = part[slot.crate - 1];
             // It ended between its last row and the end of the process.
             if (corpus.contains(name)) continue;
-            if (end.how == .over and slot.over != 0) try convict(a, w, corpus, src, name, slot, limit_s) else try flight.append(a, name);
+            if (end.how == .over and slot.over == 1) {
+                try convict(a, w, corpus, src, name, slot, limit_s);
+            } else if (end.how == .crashed and slot.over == 2) {
+                try convict(a, w, corpus, src, name, slot, null);
+                known = true;
+            } else try flight.append(a, name);
         }
-        if (end.how == .crashed and (width == 1 or flight.items.len == 1)) {
+        if (known) flight.clearRetainingCapacity();
+        if (end.how == .crashed and !known and (width == 1 or flight.items.len == 1)) {
             for (&end.slots) |*slot| if (Slot.isCrate(slot.crate) and !corpus.contains(part[slot.crate - 1])) try convict(a, w, corpus, src, part[slot.crate - 1], slot, null);
             flight.clearRetainingCapacity();
         }

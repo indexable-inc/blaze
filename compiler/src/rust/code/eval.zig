@@ -282,7 +282,13 @@ pub const Frame = struct {
     }
 
     pub fn pointerOperand(self: *Frame, op: graph.Operand) anyerror!Slot {
-        const s = switch (op) {
+        const s = try self.slotOperand(op);
+        _ = try self.pointee(s.t);
+        return s;
+    }
+    /// Where the operand is, which for a constant is a new place.
+    pub fn slotOperand(self: *Frame, op: graph.Operand) anyerror!Slot {
+        return switch (op) {
             .copy, .move => |p| try self.place(p),
             .constant => |c| held: {
                 const s = try self.shape(c.ty);
@@ -292,8 +298,6 @@ pub const Frame = struct {
                 break :held held;
             },
         };
-        _ = try self.pointee(s.t);
-        return s;
     }
     pub fn consume(self: *Frame, op: graph.Operand, s: Slot) !void {
         if (op == .move) try self.mem.uninit(s.address, (try self.shape(s.t)).size);
@@ -363,6 +367,12 @@ pub const Frame = struct {
                 if (c.kind == .reify_fn) return self.functions.reify(self, dst, c.value);
                 if (c.kind == .unsize or c.kind == .ptr_to_ptr) return slices.evalCast(self, dst, c);
                 if (c.kind == .transmute or c.kind == .witness) if (try self.reinterpret(dst, c.value)) return;
+                if (c.kind == .unsafe_fn or c.kind == .fn_ptr_to_ptr) {
+                    const src = try self.slotOperand(c.value);
+                    if (self.ts.tag(src.t) != .fn_ptr) return error.InvalidFunctionItem;
+                    try self.mem.writePointer(dst.address, dst.by(8), try self.mem.readPointer(src.address, src.by(8)));
+                    return self.consume(c.value, src);
+                }
                 if (c.kind == .expose_address) {
                     const src = try self.pointerOperand(c.value);
                     const p = try self.mem.readPointer(src.address, src.by(8));
@@ -548,7 +558,7 @@ pub const Frame = struct {
         if (call.target == null and dest.t != ty.Ty.never) return error.InvalidDivergingCall;
         if (dest.t != callee.locals[0].ty) return error.CallResultType;
         if (resolved) |v| {
-            if (try self.pointee(callee.locals[1].ty) != v.receiver.t) return error.InvalidVtableReceiver;
+            if ((try virtual.behind(self.ts, self.table, callee.locals[1].ty, v.declared)).from != v.receiver.t) return error.InvalidVtableReceiver;
             try self.callBody(callee, operands[1..], dest, v.receiver, false, bodies, fuel, depth);
         } else try self.callBody(callee, operands, dest, null, variadic, bodies, fuel, depth);
         return if (dest.t == ty.Ty.never) error.UnreachableExecuted else call.target.?;

@@ -31,6 +31,33 @@ test "rust.mono boxed objects run, end and measure what their vtable names" {
     try rows.end();
 }
 
+test "rust.mono an object is called through a receiver that wraps its pointer" {
+    var rows: @import("../programs.zig").Rows = .{};
+    // A counted value lies behind a header, as in `Rc`, so the pointer leads to a struct that ends in the object.
+    const items = "#[lang=\"copy\"] trait Copy{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} #[lang=\"unsize\"] trait Unsize<T:PointeeSized>:PointeeSized{} #[lang=\"coerce_unsized\"] trait CoerceUnsized<T>{} #[lang=\"dispatch_from_dyn\"] trait Dispatch<T>{} " ++
+        "#[lang=\"manually_drop\"] struct M<T>(T); #[lang=\"drop_glue\"] unsafe fn glue<T:PointeeSized>(_:&mut T){} #[lang=\"phantom_data\"] struct Phantom<T:PointeeSized>; " ++
+        "impl<T:PointeeSized> Copy for *mut T{} impl<T:PointeeSized> Copy for *const T{} impl<T:PointeeSized> Copy for &T{} " ++
+        "impl<'a,T:PointeeSized+Unsize<U>,U:PointeeSized> CoerceUnsized<&'a mut U> for &'a mut T{} impl<'a,T:PointeeSized+Unsize<U>,U:PointeeSized> Dispatch<&'a mut U> for &'a mut T{} " ++
+        "struct Unique<T:PointeeSized>{p:*mut T,mark:Phantom<T>} impl<T:PointeeSized+Unsize<U>,U:PointeeSized> CoerceUnsized<Unique<U>> for Unique<T>{} impl<T:PointeeSized+Unsize<U>,U:PointeeSized> Dispatch<Unique<U>> for Unique<T>{} " ++
+        "#[lang=\"owned_box\"] struct Box<T:PointeeSized>(Unique<T>,()); impl<T:PointeeSized+Unsize<U>,U:PointeeSized> CoerceUnsized<Box<U>> for Box<T>{} impl<T:PointeeSized+Unsize<U>,U:PointeeSized> Dispatch<Box<U>> for Box<T>{} impl<T:PointeeSized> Drop for Box<T>{fn drop(&mut self){}} " ++
+        "#[lang=\"pin\"] struct Pin<P>{p:P} impl<P:CoerceUnsized<U>,U> CoerceUnsized<Pin<U>> for Pin<P>{} impl<P:Dispatch<U>,U> Dispatch<Pin<U>> for Pin<P>{} " ++
+        "struct Counted<T:?Sized>{n:u8,value:T} struct Rc<T:?Sized>{p:*mut Counted<T>,mark:Phantom<T>} impl<T:?Sized+Unsize<U>,U:?Sized> CoerceUnsized<Rc<U>> for Rc<T>{} impl<T:?Sized+Unsize<U>,U:?Sized> Dispatch<Rc<U>> for Rc<T>{} " ++
+        "struct D(*mut i32,i32); impl Drop for D{fn drop(&mut self){unsafe{*self.0=*self.0*10+self.1;}}} fn boxed<T>(p:&mut T)->Box<T>{Box(Unique{p,mark:Phantom},())} ";
+    inline for (.{
+        "trait Go{fn go(self:Box<Self>,k:i32)->i32;} impl Go for i32{fn go(self:Box<Self>,k:i32)->i32{*self+k}} fn f()->i32{let mut x=30; let b:Box<dyn Go>=boxed::<i32>(&mut x); b.go(7)}",
+        // The call takes the box and ends its contents once.
+        "trait Go{fn go(self:Box<Self>);} impl Go for D{fn go(self:Box<Self>){unsafe{*(*self).0=3;}}} fn f()->i32{let mut n=0; let mut d=M(D(&mut n,7)); let b:Box<dyn Go>=boxed::<D>(&mut d.0); b.go(); n}",
+        "trait Go{fn go(self:Pin<&mut Self>,k:i32)->i32;} impl Go for i32{fn go(self:Pin<&mut Self>,k:i32)->i32{*self.p=*self.p+k; *self.p}} fn f()->i32{let mut x=30; let p:Pin<&mut dyn Go>=Pin{p:&mut x}; p.go(3)+x-29}",
+        "trait Go{fn go(self:Pin<Box<Self>>)->i32;} impl Go for i32{fn go(self:Pin<Box<Self>>)->i32{*self.p}} fn f()->i32{let mut x=37; let p:Pin<Box<dyn Go>>=Pin{p:boxed::<i32>(&mut x)}; p.go()}",
+        // A lifetime in a where clause is a parameter of the method.
+        "trait Go<D>{fn go<'m>(self:Box<Self>,k:&'m D)->&'m D where Self:'m;} impl Go<i32> for i32{fn go<'m>(self:Box<Self>,k:&'m i32)->&'m i32 where Self:'m{k}} fn f()->i32{let mut x=30; let b:Box<dyn Go<i32>>=boxed::<i32>(&mut x); *b.go(&37)}",
+        // Slots of a supertrait, and a body that the trait gives.
+        "trait Up{fn up(self:Box<Self>)->i32;} trait Go:Up{fn go(self:Box<Self>)->i32{7} fn no(&self)->i32{1}} impl Up for i32{fn up(self:Box<Self>)->i32{*self}} impl Go for i32{} fn f()->i32{let mut x=30; let b:Box<dyn Go>=boxed::<i32>(&mut x); let c:Box<dyn Go>=boxed::<i32>(&mut x); let u:Box<dyn Up>=b; u.up()+c.go()}",
+        "trait Go{fn go(self:Rc<Self>)->i32;} #[repr(align(32))] struct W(i32); impl Go for W{fn go(self:Rc<Self>)->i32{unsafe{(*self.p).value.0+(*self.p).n as i32}}} fn f()->i32{let mut c=Counted{n:7,value:W(30)}; let r:Rc<dyn Go>=Rc{p:&mut c,mark:Phantom}; r.go()}",
+    }) |row| rows.check(@import("../programs.zig").expectSource(items ++ row, 37));
+    try rows.end();
+}
+
 test "rust.code unsizing through structs, to slices and to objects" {
     const dispatch = @import("../programs.zig");
     const prelude =
@@ -94,6 +121,8 @@ test "rust.code pointers and integers behind a pattern" {
     var failed: usize = 0;
     for ([_][]const u8{
         "const fn run()->i32{let x=[1,30,7]; let b=many(&x); let s=see(&b); s[1]+s[2]}",
+        // A reference to a value with a pattern is one word.
+        "const fn same(x:&refined!(u32 is 1..))->&refined!(u32 is 1..){x} const fn run()->i32{let x:Pos=unsafe{transmute(37u32)}; let y=*same(&x.0); unsafe{transmute(y)}}",
         // Both operands of an operator have their types read through the pointer inside a box.
         "#[lang=\"owned_box\"] struct Own<T:PointeeSized>(Solid<T>,()); struct Held{m:Own<[i32;3]>} const fn run()->i32{let mut x=[1,30,7]; let mut h=Held{m:Own(Solid{p:unsafe{transmute(&mut x)}},())}; h.m[1]+=6; h.m[1]+1}",
         "const fn run()->i32{let x=Inner{a:1,code:37}; let b=solid(&x); let c=b; unsafe{(*transmute::<refined!(*const Inner is !null),&Inner>(c.0.p)).code}}",
@@ -127,6 +156,7 @@ test "rust.code a niche of sixteen bytes marks the other variants" {
         "const fn run()->i32{(which(&four(0))*1000+which(&four(1))*100+which(&four(2))*10+which(&four(3)))-1197}",
         "const fn run()->i32{let n:u128=unsafe{transmute(Maybe::<Pos>::No)}; let a:u128=unsafe{transmute(four(0))}; let c:u128=unsafe{transmute(four(2))}; if n==0&&a==0xffff_ffff_ffff_ffff_0000_0000_0000_0001&&c==0xffff_ffff_ffff_ffff_0000_0000_0000_0004{37}else{0}}",
         "const fn run()->i32{let m:Maybe<Neg>=unsafe{transmute(0i128)}; let k:Maybe<Neg>=unsafe{transmute(-5i128)}; let a=match m{Maybe::No=>30,_=>0}; match k{Maybe::No=>0,Maybe::Yes(_)=>a+7}}",
+        "const fn inner(x:&Pos)->&refined!(u128 is 1..){&x.0} const fn run()->i32{let a=pos(37); let r=inner(&a); let n:&u128=unsafe{transmute(r)}; *n as i32}",
         "const fn run()->i32{let mut p=(5u8,Maybe::Yes(pos(3))); p.1=Maybe::No; let a=match p.1{Maybe::No=>30,_=>0}; p.1=Maybe::Yes(pos(2)); match p.1{Maybe::Yes(x)=>a+p.0 as i32+plain(x) as i32,_=>0}}",
     }) |case| @import("../programs.zig").expectSource(try std.mem.concat(arena.allocator(), u8, &.{ prelude, case, " const K:i32=run(); fn f()->i32{if K==37 {run()} else {K+1000}}" }), 37) catch |err| {
         std.debug.print("case {t}: {s}\n", .{ err, case });

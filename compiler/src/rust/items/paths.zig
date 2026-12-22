@@ -43,12 +43,17 @@ pub fn object(q: anytype, d: Def, at: *const Index) ?[]const Index {
     };
 }
 
+pub fn unparen(tr: *const tree.Tree, n: Index) Index {
+    var node = n;
+    while (tr.tag(node) == .ty_paren) node = tr.as(.ty_paren, node).ty;
+    return node;
+}
+
 // A containing parameter's outlives requirement takes precedence over
 // the trait's own object default. Only the immediately enclosing type counts.
 fn objectRegion(q: anytype, d: Def, n: Index, param: Def, prefix: []const ty.Arg) Error!?ty.Region {
     const tr = &q.source(d).tree;
-    var node = n;
-    while (tr.tag(node) == .ty_paren) node = tr.as(.ty_paren, node).ty;
+    var node = unparen(tr, n);
     for (object(q, d, &node) orelse return null) |b| if (tr.tag(b) == .bound_outlives) return null;
     const owner = q.parent(param) orelse return q.fail(d, "object parameter owner");
     const subject = try q.param(param);
@@ -292,8 +297,10 @@ pub fn inferred(q: anytype, d: Def, subject: ty.Ty, name: ids.Symbol, self_owner
         for (tr.list(tr.as(.generics, gen).where_)) |n| {
             if (tr.tag(n) != .where_bound) continue;
             const b = tr.as(.where_bound, n);
-            if (tr.tag(b.ty) != .ty_path) continue;
-            const r = q.path(item, tr.as(.ty_path, b.ty).path) orelse continue;
+            // A macro's `$t:ty` arrives in parentheses.
+            const bounded = unparen(tr, b.ty);
+            if (tr.tag(bounded) != .ty_path) continue;
+            const r = q.path(item, tr.as(.ty_path, bounded).path) orelse continue;
             if (r.unresolved != 0) continue;
             const t = switch (r.res) {
                 .def => |v| if (q.kind(v) == .param_type) try q.param(v) else continue,

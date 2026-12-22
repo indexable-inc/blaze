@@ -49,6 +49,9 @@ pub const Location = struct {
     parent: ?b.Span,
     source: b.Span,
     text: ?S,
+    /// Spans with the same number have the same hygiene. 0 is that of the source as written, 1 to 3 are of the
+    /// spans that every call gets, and what macros wrote is above.
+    context: u32,
 };
 
 pub const Diagnostic = struct {
@@ -58,8 +61,11 @@ pub const Diagnostic = struct {
     parent: ?usize,
 };
 
-/// A span the guest made: the place of one sent span with the hygiene of another.
-pub const Derived = struct { place: b.Span, context: b.Span };
+/// A span the guest made: from the start of `place` to the end of `end`, with the hygiene of `context`. All three were sent.
+pub const Derived = struct { place: b.Span, end: b.Span, context: b.Span };
+
+/// The last context that is not of what a macro wrote.
+pub const mixed_context = 3;
 
 pub const Server = struct {
     diagnostics: std.ArrayList(Diagnostic) = .empty,
@@ -164,24 +170,56 @@ pub const Server = struct {
         const n = @backingInt(span);
         const count = s.sent();
         if (n == 0 or n > count + s.derived.items.len) return error.UnknownBridgeSpan;
-        return if (n <= count) .{ .place = span, .context = span } else s.derived.items[n - 1 - count];
+        return if (n <= count) .{ .place = span, .end = span, .context = span } else s.derived.items[n - 1 - count];
     }
 
     fn location(s: *const Server, span: b.Span) !Location {
         const o = try s.origin(span);
         if (s.spans.len == 0) return error.MacroNeedsPositions;
         var loc = s.spans[@backingInt(o.place) - 1];
+        if (o.end != o.place) {
+            const last = s.spans[@backingInt(o.end) - 1];
+            loc.end = last.end;
+            loc.text = null;
+            loc.source = span;
+        }
         if (o.context != o.place) {
             const from = s.spans[@backingInt(o.context) - 1];
             loc.parent = from.parent;
+            loc.context = from.context;
             loc.source = if (from.source == o.context) span else from.source;
         }
         return loc;
     }
 
     fn resolvedAt(s: *Server, span: b.Span, at: b.Span) !b.Span {
-        const pair = Derived{ .place = (try s.origin(span)).place, .context = (try s.origin(at)).context };
-        if (pair.place == pair.context) return pair.place;
+        const from = try s.origin(span);
+        return s.derive(.{ .place = from.place, .end = from.end, .context = (try s.origin(at)).context });
+    }
+
+    /// `rustc_span::Span::to`, and null for two files.
+    fn joined(s: *Server, x: b.Span, y: b.Span) !?b.Span {
+        const first = try s.location(x);
+        const second = try s.location(y);
+        if (!std.mem.eql(u8, first.file, second.file)) return null;
+        if (first.context != second.context) {
+            // Two contexts that macros made can meet in the variable of a macro that one of them went through,
+            // and the call does not say which tokens did.
+            if (first.context > mixed_context and second.context > mixed_context) return error.UnsupportedBridgeMethod;
+            return if (first.context == 0) y else x;
+        }
+        const from = try s.origin(x);
+        const to = try s.origin(y);
+        const start = if (second.start < first.start) to else from;
+        return try s.derive(.{
+            .place = start.place,
+            .end = if (second.end > first.end) to.end else from.end,
+            .context = start.context,
+        });
+    }
+
+    fn derive(s: *Server, pair: Derived) !b.Span {
+        if (pair.place == pair.context and pair.place == pair.end) return pair.place;
         const slot = try s.derivations.getOrPut(s.a, pair);
         if (!slot.found_existing) {
             try s.charge(1);
@@ -300,7 +338,8 @@ pub const Server = struct {
                 try w.handle(try s.store(list));
             },
             .span_parent, .span_source, .span_byte_range, .span_line, .span_column, .span_file, .span_local_file, .span_source_text => {
-                const loc = try s.location(try r.handle(b.Span));
+                const span = try r.handle(b.Span);
+                const loc = try s.location(span);
                 switch (op) {
                     .span_parent => {
                         try w.flag(loc.parent == null);
@@ -315,7 +354,15 @@ pub const Server = struct {
                     .span_column => try w.number(u64, loc.column),
                     .span_file => try w.text(loc.file),
                     .span_local_file => try optionalText(&w, loc.local),
-                    .span_source_text => try optionalText(&w, loc.text),
+                    .span_source_text => {
+                        const o = try s.origin(span);
+                        // The text between two sent spans was not sent.
+                        if (o.end != o.place) {
+                            s.refused = @tagName(op);
+                            return error.UnsupportedBridgeMethod;
+                        }
+                        try optionalText(&w, loc.text);
+                    },
                     else => unreachable,
                 }
             },
@@ -343,7 +390,14 @@ pub const Server = struct {
                 const span = try r.handle(b.Span);
                 try w.handle(try s.resolvedAt(span, try r.handle(b.Span)));
             },
-            .ts_expand_expr, .span_debug, .span_start, .span_end, .span_join, .span_subspan => {
+            .span_join => {
+                s.refused = @tagName(op);
+                const first = try r.handle(b.Span);
+                const span = try s.joined(first, try r.handle(b.Span));
+                try w.flag(span == null);
+                if (span) |id| try w.handle(id);
+            },
+            .ts_expand_expr, .span_debug, .span_start, .span_end, .span_subspan => {
                 s.refused = @tagName(op);
                 return error.UnsupportedBridgeMethod;
             },
@@ -359,7 +413,7 @@ test "rust.host bridge streams consume handles and validate tracked inputs" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const span: b.Span = @fromBackingInt(1);
-    var s = Server{ .a = arena.allocator(), .spans = &.{.{ .start = 4, .end = 5, .line = 2, .column = 3, .source = span, .parent = null, .file = "input", .local = null, .text = "+" }} };
+    var s = Server{ .a = arena.allocator(), .spans = &.{.{ .start = 4, .end = 5, .line = 2, .column = 3, .source = span, .parent = null, .file = "input", .local = null, .text = "+", .context = 0 }} };
     var bytes: [512]u8 = undefined;
     const one = "\x01\x00\x00\x00";
     const two = "\x02\x00\x00\x00";
@@ -385,6 +439,28 @@ test "rust.host bridge streams consume handles and validate tracked inputs" {
         const answer = try unplaced.dispatch(try std.mem.concat(arena.allocator(), u8, &.{ "\x1a", request }), &bytes);
         try t.expectEqualSlices(u8, &.{ 0, id[0], 0, 0, 0 }, answer);
     }
+    var places: [5]Location = undefined;
+    for (&places, 0.., [_]u32{ 0, 0, 5, 6, 2 }) |*loc, i, context| {
+        loc.* = .{ .file = "f", .local = null, .start = 10 * i, .end = 10 * i + 5, .line = 1, .column = 10 * i + 1, .parent = null, .source = @fromBackingInt(@as(u32, @intCast(i + 1))), .text = "word_", .context = context };
+    }
+    var placed = Server{ .a = arena.allocator(), .spans = &places };
+    const three = "\x03\x00\x00\x00";
+    const join = "\x18";
+    // A join is the same span from either end, and has the text of neither.
+    for ([_]S{ one ++ two, two ++ one }) |pair| {
+        try t.expectEqualSlices(u8, "\x00\x00\x06\x00\x00\x00", try placed.dispatch(try std.mem.concat(arena.allocator(), u8, &.{ join, pair }), &bytes));
+    }
+    const all = try placed.location(@fromBackingInt(6));
+    try t.expectEqual(0, all.start);
+    try t.expectEqual(15, all.end);
+    try t.expectError(error.UnsupportedBridgeMethod, placed.dispatch("\x1b\x06\x00\x00\x00", &bytes));
+    // Of two contexts the one that is not the source's stays, then the first.
+    for ([_]S{ one ++ three, three ++ one, three ++ "\x05\x00\x00\x00", "\x05\x00\x00\x00" ++ three }, [_]u8{ 3, 3, 3, 5 }) |pair, id| {
+        try t.expectEqualSlices(u8, &.{ 0, 0, id, 0, 0, 0 }, try placed.dispatch(try std.mem.concat(arena.allocator(), u8, &.{ join, pair }), &bytes));
+    }
+    try t.expectError(error.UnsupportedBridgeMethod, placed.dispatch(join ++ three ++ "\x04\x00\x00\x00", &bytes));
+    places[1].file = "g";
+    try t.expectEqualSlices(u8, "\x00\x01", try placed.dispatch(join ++ one ++ two, &bytes));
     try t.expectError(error.MacroNeedsPositions, unplaced.dispatch("\x14" ++ one, &bytes));
     try t.expectError(error.UndeclaredMacroPath, s.dispatch("\x01" ++ count ++ "x", &bytes));
     try t.expectError(error.UndeclaredMacroEnvironment, s.dispatch("\x00" ++ count ++ "v\x01", &bytes));

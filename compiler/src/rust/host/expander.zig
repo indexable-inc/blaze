@@ -49,6 +49,16 @@ pub const Macros = struct {
     program: *const fn (*const Macros, A, Digest) anyerror!S,
     /// By unit: the identity of each macro crate. Null where it waits for a build script.
     ids: []const ?Digest,
+    twin: ?Twin = null,
+
+    /// Runs a second program of the same macro crate on every packet, to compare what two compilers made.
+    pub const Twin = struct {
+        context: *anyopaque,
+        /// Null when there is no second program.
+        program: *const fn (*anyopaque, A, Digest) anyerror!?S,
+        /// `other` is null when the second program failed, and `why` says how.
+        compared: *const fn (*anyopaque, Digest, usize, S, ?S, S) anyerror!void,
+    };
 
     pub fn stored(a: A, store: images.Store, records: Dir, keys: []const ?Digest) !Macros {
         return .{ .io = store.io, .home = store.home, .worker = try store.tool(a, "worker"), .library = try store.tool(a, "macros"), .tools = try store.expanding(a), .records = records, .program = ofStore, .ids = keys };
@@ -253,6 +263,7 @@ const Run = struct {
             cache.add(&h, p.file);
             for ([_]u64{ p.start, p.end, p.line, p.column }) |n| cache.add(&h, std.mem.asBytes(&n));
             cache.add(&h, p.text orelse "");
+            cache.add(&h, std.mem.asBytes(&p.context));
         }
         w.key = cache.finish(&h);
     }
@@ -326,7 +337,19 @@ const Run = struct {
         const packet = try batch.encode(a, requests, g.source, if (r.caller.output) |o| o.out_dir else null, reads, seen);
         var runner: host.Runner = .{ .io = m.io, .worker = m.worker, .reads = reads, .program = .{ .library = m.library } };
         defer detail.* = runner.diagnostic;
-        const ran = try runner.expand(a, works[0].home.program, g.source, out, try std.mem.concat(a, Env, &.{ seen, &.{.{ .name = "BLAZE_MACRO_HOST", .value = m.library }} }), packet);
+        const env = try std.mem.concat(a, Env, &.{ seen, &.{.{ .name = "BLAZE_MACRO_HOST", .value = m.library }} });
+        const ran = try runner.expand(a, works[0].home.program, g.source, out, env, packet);
+        if (m.twin) |twin| if (try twin.program(twin.context, a, works[0].home.id)) |second| {
+            const beside = try join(a, &.{ out, "twin" });
+            try Dir.cwd().createDirPath(m.io, beside);
+            var again = runner;
+            again.diagnostic = "";
+            const other: ?S = if (again.expand(a, second, g.source, beside, env, packet)) |x| x.stdout else |err| blk: {
+                again.diagnostic = try std.fmt.allocPrint(a, "{t}: {s}", .{ err, again.diagnostic });
+                break :blk null;
+            };
+            try twin.compared(twin.context, works[0].home.id, works.len, ran.stdout, other, again.diagnostic);
+        };
         var reading: batch.Reading = .{ .bytes = .{ .rest = ran.stdout } };
         const done = try a.alloc(batch.Reading.One, works.len);
         for (done, requests) |*one, q| one.* = try reading.next(a, q);
@@ -407,7 +430,8 @@ const Run = struct {
             }
             end = @min(end, spot.bytes.len);
             cursor.move(spot.bytes, spot.offset);
-            loc.* = .{ .file = spot.file, .local = spot.file, .start = spot.offset, .end = end, .line = cursor.line, .column = cursor.column, .parent = null, .source = @fromBackingInt(@as(u32, @intCast(own))), .text = spot.bytes[spot.offset..end] };
+            const context: u32 = if (own <= host.server.mixed_context) @intCast(own) else if (o.context == .root) 0 else try std.math.add(u32, host.server.mixed_context, @backingInt(o.context));
+            loc.* = .{ .context = context, .file = spot.file, .local = spot.file, .start = spot.offset, .end = end, .line = cursor.line, .column = cursor.column, .parent = null, .source = @fromBackingInt(@as(u32, @intCast(own))), .text = spot.bytes[spot.offset..end] };
         }
         return list;
     }
@@ -542,8 +566,8 @@ test "rust.host confined macros answer an ordinary crate, once per input" {
     try Dir.cwd().writeFile(t.io, .{ .sub_path = try join(a, &.{ dir, "Cargo.toml" }), .data = "[package]\n" });
     try Dir.cwd().writeFile(t.io, .{ .sub_path = try join(a, &.{ dir, "notes" }), .data = "Noted" });
     var m: Macros = .{ .io = t.io, .home = home, .worker = try join(a, &.{ root, "worker" }), .library = try join(a, &.{ root, "macros.dylib" }), .tools = "", .records = records, .program = Fixture.program, .ids = &.{ @splat(1), null } };
-    const calls = "#[derive(m::Show)] struct A { #[show] a: u8 }\nm::same!{ #[derive(m::Show)] pub struct B; }\n m::placed!{ x } m::reads!{}\n#[derive(m::Show)] enum E {}\n#[m::beside(Extra)] #[derive(m::Show)] struct F; impl F { #[m::beside()] fn f(&self) {} }";
-    const made = [_]S{ "AShown", "B", "BShown", "Line3Column14", "Noted", "Extra", "FShown" };
+    const calls = "#[derive(m::Show)] struct A { #[show] a: u8 }\nm::same!{ #[derive(m::Show)] pub struct B; }\n m::placed!{ x } m::reads!{}\n#[derive(m::Show)] enum E {}\n#[m::beside(Extra)] #[derive(m::Show)] struct F; impl F { #[m::beside()] fn f(&self) {} }\nm::joined!{ x + yz }";
+    const made = [_]S{ "AShown", "B", "BShown", "Line3Column14", "Noted", "Extra", "FShown", "Line6Column13To19" };
     // One crash does not take the calls beside it along.
     try Fixture.check(a, &m, dir, calls ++ " m::crash!{}", &made, &.{ "crash: Host", "Show panicked: only structs" });
     // No worker: every answer is a stored one. A moved call keeps its answer unless it asked for its place.

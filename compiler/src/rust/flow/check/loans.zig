@@ -659,10 +659,26 @@ fn Analysis(comptime Q: type) type {
         fn owe(s: *S, from: usize, to: usize) !bool {
             if (s.c.own_hidden.len == 0) return false;
             const x = s.outside(from) orelse return false;
-            const y = s.outside(to) orelse return false;
             const rigid = s.c.rigid.items;
             const sure = try s.proven(rigid[from].node, if (to == rigid.len) constrain.static else rigid[to].node) != null;
-            try s.needs.put(s.a, .{ .from = x, .to = y, .guess = !sure }, {});
+            if (s.outside(to)) |y| {
+                try s.needs.put(s.a, .{ .from = x, .to = y, .guess = !sure }, {});
+                return true;
+            }
+            // Only this closure knows `to`, a lifetime of one call. Whatever the body around it can
+            // name and is known to outlive `to` is enough: each shortest one.
+            var any = false;
+            for (rigid, 0..) |_, i| if (i != to and s.outlives(i, to, 0)) {
+                const y = s.outside(i) orelse continue;
+                for (rigid, 0..) |_, k| {
+                    if (k == i or k == to or s.outside(k) == null) continue;
+                    if (s.outlives(i, k, 0) and s.outlives(k, to, 0) and (k < i or !s.outlives(k, i, 0))) break;
+                } else {
+                    try s.needs.put(s.a, .{ .from = x, .to = y, .guess = !sure }, {});
+                    any = true;
+                }
+            };
+            if (!any) try s.needs.put(s.a, .{ .from = x, .to = .static, .guess = !sure }, {});
             return true;
         }
         /// What the body around this closure calls rigid `i`.
@@ -675,6 +691,19 @@ fn Analysis(comptime Q: type) type {
             return if (i >= own.start and i < own.start + own.len) .{ .hidden = @intCast(i - own.start) } else null;
         }
 
+        /// Whether a type outlives a lifetime because it outlives another that has to: `got` holds
+        /// that one too, so it is checked on its own. Never the other way, or two could excuse each other.
+        fn follows(s: *S, j: usize, got: []const u64) bool {
+            const rigid = s.c.rigid.items;
+            if (rigid[j].subject == null) return false;
+            const loans = s.loans.items.len;
+            for (rigid, 0..) |r, k| {
+                const bit = loans + k;
+                if (r.subject == null and got[bit / 64] >> @truncate(bit) & 1 != 0 and s.outlives(j, k, 0)) return true;
+            }
+            return false;
+        }
+
         /// Whether each lifetime of the caller got only what may outlive it.
         fn holdsAll(s: *S) !bool {
             const rigid = s.c.rigid.items;
@@ -685,6 +714,7 @@ fn Analysis(comptime Q: type) type {
                     const bit = loans + j;
                     if (got[bit / 64] >> @truncate(bit) & 1 == 0) continue;
                     if (s.outlives(j, i, 0)) continue;
+                    if (s.follows(j, got)) continue;
                     if (try s.owe(j, i)) continue;
                     const to: constrain.Rigid = if (i == rigid.len) .{ .node = constrain.static } else rigid[i];
                     if (!rigid[j].placeholder and !to.placeholder) try s.blame(if (rigid[j].thread) .thread_borrow else .lifetime, rigid[j].node, to.node);

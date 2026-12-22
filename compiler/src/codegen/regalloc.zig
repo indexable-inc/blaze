@@ -127,7 +127,10 @@ pub fn For(comptime Config: type) type {
             const target = func.insts.items(.aux)[pos];
             // A mask says what survives a return, not what survives unwinding.
             if (func.insts.items(.op)[pos] != .call or target >= masks.len or func.unwinds(pos)) return 0xffff;
-            return @as(u16, @truncate(masks[target])) | argument_masks[@min(arg_regs.len, argc)];
+            // A callee that never returns may not write its result register, but the caller still reads it.
+            const ty = func.insts.items(.ty)[pos];
+            const result: u16 = if (ty == .void or ty.isFloat()) 0 else if (ty.isPair()) 3 else 1;
+            return @as(u16, @truncate(masks[target])) | argument_masks[@min(arg_regs.len, argc)] | result;
         }
 
         fn stackObject(bytes: *u32, size: u32, alignment: u32) CodegenError!Loc {
