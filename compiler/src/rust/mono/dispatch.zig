@@ -73,8 +73,15 @@ pub const Dispatch = struct {
 
     pub fn intrinsic(self: *Dispatch, queue: anytype, key: T) !bool {
         const found = try self.rule(queue, .{ .constant = .{ .ty = key, .value = .zero_sized } }) orelse return false;
+        if (found == .symbol) return false;
         if (try intrinsics.machine(queue.ts, found, key)) |op| try self.intrinsics.put(queue.a, key, op);
         return true;
+    }
+
+    /// The C library function that implements this item.
+    pub fn symbol(self: *Dispatch, d: Def) ?[]const u8 {
+        const found = (self.rules.get(d) orelse return null) orelse return null;
+        return if (found == .symbol) found.symbol else null;
     }
 
     pub fn resolve(self: *Dispatch, queue: anytype, key: T) !T {

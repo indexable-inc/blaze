@@ -221,7 +221,7 @@ pub fn instance(ts: ty.Types, pred: Term, args: ty.List) !struct { subject: Term
 }
 
 test "rust.body a declared 'static matches erased types and is owed" {
-    const decl = " #[lang=\"sized\"] trait Sized{} trait Say{fn say(&self){}} trait Any{} impl Say for dyn Any+'static {} impl<T:Say> Say for Own<T>{} struct Own<T>(T); struct Ptr<T:?Sized>(*const T); impl<T:?Sized+Say> Say for Ptr<T>{} impl Say for &'static str{} trait From<T>{fn from(t:T)->Self;} impl From<&'static str> for u8{fn from(t:&'static str)->u8{1}} trait Get{type X;fn get(&self)->Self::X;} impl Get for u8{type X=&'static str; fn get(&self)->&'static str{\"a\"}} fn say<T:Say>(_:T){} fn take(_:&str){} fn need<T:Get<X=&'static str>>(_:T){} trait Tab{type Y:From<&'static str>;} impl dyn Any{fn is(&self)->bool{true}}";
+    const decl = " #[lang=\"sized\"] trait Sized{} trait Say{fn say(&self){}} trait Any{} impl Say for dyn Any+'static {} impl<T:Say> Say for Own<T>{} struct Own<T>(T); struct Ptr<T:?Sized>(*const T); impl<T:?Sized+Say> Say for Ptr<T>{} impl Say for &'static str{} trait From<T>{fn from(t:T)->Self;} impl From<&'static str> for u8{fn from(t:&'static str)->u8{1}} trait Get{type X;fn get(&self)->Self::X;} impl Get for u8{type X=&'static str; fn get(&self)->&'static str{\"a\"}} fn say<T:Say>(_:T){} fn take(_:&str){} fn need<T:Get<X=&'static str>>(_:T){} trait Tab{type Y:From<&'static str>;} impl dyn Any{fn is(&self)->bool{true}} trait Put<'a>{fn put(&self,x:&'a u8);} impl Put<'static> for bool{fn put(&self,x:&'static u8){}}";
     try expectOwed(decl, &.{
         .{ .owed = 1, .sound = true, .source = "fn f(p:Ptr<dyn Any>){say(p)}" },
         .{ .owed = 1, .sound = true, .source = "fn f(){say(\"a\")}" },
@@ -234,6 +234,7 @@ test "rust.body a declared 'static matches erased types and is owed" {
         .{ .owed = 0, .source = "fn f<T:From<&'static str>>()->T{T::from(\"a\")}" },
         .{ .owed = 0, .source = "fn f<T:Tab>()->T::Y{<T::Y as From<_>>::from(\"a\")}" },
         .{ .owed = 1, .source = "fn f(x:&dyn Any)->bool{x.is()}" },
+        .{ .owed = 1, .source = "fn f(t:bool,x:u8){t.put(&x)}" },
     });
 }
 

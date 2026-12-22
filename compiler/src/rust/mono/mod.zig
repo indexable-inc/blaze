@@ -47,7 +47,7 @@ pub const Product = struct {
     bytes: u64 = 0,
 };
 
-const Job = struct { bounds: ?ssa.FnId = null, assertions: ?*const adapters.Assertions = null, external: ?u32 = null, key: T, depth: u32, body: Body = undefined, c: bool, failure: ?anyerror = null };
+const Job = struct { bounds: ?ssa.FnId = null, assertions: ?*const adapters.Assertions = null, external: ?u32 = null, foreign: T = .err, key: T, depth: u32, body: Body = undefined, c: bool, failure: ?anyerror = null };
 const Checked = struct { h: rust.hir.Body, t: rust.typed.Typed };
 const Item = @FieldType(@FieldType(rust.graph.Constant, "value"), "item");
 
@@ -191,7 +191,13 @@ const Queue = struct {
         const sig = try self.represent(signature.sig, f.args);
         const abi = self.ts.get(sig).sig.abi;
         if (abi != .empty and abi != self.c) return error.GapAbi;
-        const symbol = if (foreign) blk: {
+        var c_sig = sig;
+        const symbol = if (self.dispatch.symbol(f.def)) |name| blk: {
+            var s = self.ts.get(sig).sig;
+            s.abi = self.c;
+            c_sig = try self.ts.make(.{ .sig = s });
+            break :blk try self.out.module.internExternSym(self.a, name);
+        } else if (foreign) blk: {
             const owner = q.parent(f.def) orelse return error.GapExternalSymbol;
             if (q.kind(owner) != .foreign_mod) return error.GapMethodDispatch;
             if (abi != self.c) return error.GapForeignAbi;
@@ -200,7 +206,7 @@ const Queue = struct {
         } else null;
         const id = std.math.cast(u32, self.jobs.items.len) orelse return error.TooManyInstances;
         try self.ids.put(self.a, key, .{ .id = id, .signature = sig });
-        try self.jobs.append(self.a, .{ .external = symbol, .key = key, .depth = depth, .c = abi == self.c });
+        try self.jobs.append(self.a, .{ .external = symbol, .foreign = c_sig, .key = key, .depth = depth, .c = abi == self.c });
         self.out.chain = @max(self.out.chain, depth);
     }
 
@@ -329,6 +335,7 @@ const Queue = struct {
         for (blocks, 0..) |*block, i| {
             if (block.terminator != .call) continue;
             const rule = try self.dispatch.rule(self, block.terminator.call.callee) orelse continue;
+            if (rule == .symbol) continue;
             if (try intrinsics.machine(self.ts, rule, block.terminator.call.callee.constant.ty) == null) try rewrite.call(self, i, rule);
         }
         rewrite.finish();
@@ -424,7 +431,7 @@ const Queue = struct {
             .export_c = job.c,
             .target = ssa.convention.host,
         };
-        var f = if (job.external) |symbol| try adapters.thunk(a, self.ts, self.ids.get(job.key).?.signature, symbol, opts) else try rust.code.lowerWith(a, self.ts, &job.body, opts);
+        var f = if (job.external) |symbol| try adapters.thunk(a, self.ts, job.foreign, symbol, opts) else try rust.code.lowerWith(a, self.ts, &job.body, opts);
         self.globals.relocate(&f);
         return f;
     }
@@ -699,15 +706,15 @@ pub fn single(a: A, src: S, workers: ?*work.WorkPool, out: *Product) !void {
 }
 pub fn singleEdition(a: A, src: S, workers: ?*work.WorkPool, out: *Product, edition: rust.ids.Edition) !void {
     var s = try Session.init(a, &.{});
-    return onTop(a, &s, src, workers, out, edition);
+    return onTop(a, &s, src, workers, out, edition, &.{});
 }
 
 /// Compiles one file on top of the crates the session already holds.
-pub fn onTop(a: A, s: *Session, src: S, workers: ?*work.WorkPool, out: *Product, edition: rust.ids.Edition) !void {
+pub fn onTop(a: A, s: *Session, src: S, workers: ?*work.WorkPool, out: *Product, edition: rust.ids.Edition, deps: []const rust.names.Dependency) !void {
     source = src;
     defer source = null;
-    const c = try s.add(.{ .id = @fromBackingInt(@as(u32, @intCast(s.crates.items.len))), .symbols = s.symbols, .libraries = s.libraries, .edition = edition, .name = "entry", .file = "entry.rs", .read = read, .cfg = .{ .flags = if (out.test_mode) &.{"test"} else &.{} } });
-    try complete(c, out);
+    const c = try s.add(.{ .id = @fromBackingInt(@as(u32, @intCast(s.crates.items.len))), .symbols = s.symbols, .libraries = s.libraries, .edition = edition, .deps = deps, .name = "entry", .file = "entry.rs", .read = read, .cfg = .{ .flags = if (out.test_mode) &.{"test"} else &.{} } });
+    for (s.crates.items) |dep| if (s.base == null or @backingInt(dep.options.id) >= s.base.?.crates.len) try complete(dep, out);
     var db = try s.queries(1);
     return fromDatabase(a, &db, c, workers, out, null);
 }

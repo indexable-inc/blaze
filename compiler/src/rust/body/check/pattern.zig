@@ -60,7 +60,7 @@ fn visit(c: anytype, p: h.Pat, input: T, inherited: Mode, depth: u32) anyerror!v
     if (c.ts.tag(t) == .adt and c.q.lang(.error_union) == c.ts.get(t).adt.def) {
         c.union_patterns = true;
         if (try named(c, p)) |path| {
-            const to = try target(c, path);
+            const to = try target(c, p, t, path);
             if (unions.memberOf(c.ts, t, to.owner)) |held| {
                 c.pat_derefs[index] = try std.mem.concat(c.a, T, &.{ c.pat_derefs[index], &.{t} });
                 t = held;
@@ -170,7 +170,7 @@ fn named(c: anytype, pat: h.Pat) !?*const h.Path {
 
 const Target = struct { variant: Def, owner: Def, fixed: ?T };
 
-fn target(c: anytype, path: *const h.Path) !Target {
+fn target(c: anytype, p: h.Pat, t: T, path: *const h.Path) !Target {
     if (comptime !@hasDecl(@TypeOf(c.q.*), "parent") or !@hasDecl(@TypeOf(c.q.*), "name")) return error.ConstructorFacts;
     if (path.args.len != 0) return error.ExplicitPatternArguments;
     const q = c.q;
@@ -209,7 +209,7 @@ fn target(c: anytype, path: *const h.Path) !Target {
 
 fn constructor(c: anytype, p: h.Pat, t: T, mode: Mode, path: *const h.Path, depth: u32) anyerror!void {
     const q = c.q;
-    const to = try target(c, path);
+    const to = try target(c, p, t, path);
     const owner = to.owner;
     const variant = to.variant;
     const fixed = to.fixed;
