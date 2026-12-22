@@ -1,0 +1,282 @@
+//! Instance identity is the interned function item type. Queue order is SSA
+//! function order, so recursive edges need no fixups.
+const std = @import("std");
+const rust = @import("../mod.zig");
+const ssa = @import("../../ir/ssa/mod.zig");
+const work = @import("../../fast/work_pool.zig");
+const Session = rust.session.Session;
+const DB = rust.session.Database;
+const A = std.mem.Allocator;
+const S = []const u8;
+const Def = rust.ids.Def;
+const T = rust.ty.Term;
+const fold = rust.types.fold;
+const Body = rust.graph.Body;
+const calls = rust.code.calls;
+pub const runner = @import("runner.zig");
+pub const fixture = @embedFile("entry.rs");
+
+pub const Product = struct {
+    module: ssa.Module = .{},
+    chain: u32 = 0,
+    fault: ?S = null,
+    at: Def = Def.none,
+    bytes: u64 = 0,
+};
+
+const Job = struct { key: T, depth: u32, body: Body = undefined, c: bool, failure: ?anyerror = null };
+const Queue = struct {
+    a: A,
+    ts: rust.ty.Types,
+    q: *DB.Worker,
+    root: *const rust.names.Crate,
+    out: *Product,
+    c: rust.ids.Symbol,
+    jobs: std.ArrayList(Job) = .empty,
+    ids: calls.Instances = .empty,
+    graphs: std.AutoHashMapUnmanaged(Def, Body) = .empty,
+    pool: rust.code.constants.Pool,
+
+    fn concrete(self: *Queue, term: T, args: T) !T {
+        const ts = self.ts;
+        const result = try fold.erase(ts, if (args == T.no_args) term else try fold.subst(ts, term, args));
+        const f = ts.flags(result);
+        if (f.has_err or f.has_infer or f.has_placeholder or f.has_param) return error.GapOpenInstance;
+        if (f.has_alias) return error.GapInstanceNormalization;
+        return result;
+    }
+
+    fn demand(self: *Queue, key: T, depth: u32) !void {
+        if (self.ids.contains(key)) return;
+        if (depth > 1024) return error.InstanceDepth;
+        const f = self.ts.get(key).fn_def;
+        const q = self.q;
+        if (q.kind(f.def) != .fn_ and q.kind(f.def) != .assoc_fn) return error.GapCallableShim;
+        if (q.node(f.def).item_fn.body == .none) return error.GapExternalSymbol;
+        const signature = try q.signature(f.def);
+        if (signature.is_async) return error.GapAsyncBody;
+        const sig = try self.concrete(signature.sig, f.args);
+        const abi = self.ts.get(sig).sig.abi;
+        if (abi != .empty and abi != self.c) return error.GapAbi;
+        const id = std.math.cast(u32, self.jobs.items.len) orelse return error.TooManyInstances;
+        try self.ids.put(self.a, key, .{ .id = id, .signature = sig });
+        try self.jobs.append(self.a, .{ .key = key, .depth = depth, .c = abi == self.c });
+        self.out.chain = @max(self.out.chain, depth);
+    }
+
+    fn seed(self: *Queue, d: Def) !void {
+        try self.demand(try self.ts.make(.{ .fn_def = .{ .def = d, .args = T.no_args } }), 1);
+    }
+
+    fn graph(self: *Queue, d: Def) !Body {
+        if (self.graphs.get(d)) |g| return g;
+        const home = self.root.home(d);
+        const q = self.q;
+        const prev = q.current;
+        defer q.current = prev;
+        q.current = d.owner();
+        const h = try rust.body.lower(self.a, home, d, home.symbols);
+        const t = try rust.body.check(self.a, self.ts, q, &h, home.options.edition);
+        if (t.faults.len != 0) {
+            self.out.fault = @tagName(t.faults[0].code);
+            return error.BodyFault;
+        }
+        const output = switch (q.kind(d)) {
+            .fn_, .assoc_fn => blk: {
+                const sig = try q.signature(d);
+                const list = self.ts.items(self.ts.get(sig.sig).sig.tys);
+                break :blk list[list.len - 1].term();
+            },
+            .const_, .assoc_const, .static => try q.typeOf(d),
+            else => return error.GapGraphOwner,
+        };
+        const result = try rust.flow.runWithItems(self.a, self.ts, q, &h, &t, try fold.erase(self.ts, output), home.options.edition, false);
+        if (result == .fault) {
+            self.out.fault = @tagName(result.fault.code);
+            return error.FlowFault;
+        }
+        try self.graphs.put(self.a, d, result.body);
+        return result.body;
+    }
+
+    // Copy only the graph columns containing terms. The generic graph stays
+    // immutable for the next instantiation.
+    fn specialize(self: *Queue, body: Body, args: T, depth: u32) anyerror!Body {
+        var g = body;
+        inline for (.{ "locals", "blocks", "statements", "projections", "operands", "annotations" }) |name| {
+            const src = @field(body, name);
+            const dest = try self.a.alloc(std.meta.Elem(@TypeOf(src)), src.len);
+            for (src, dest) |v, *p| p.* = try self.visit(v, args, depth, body);
+            @field(g, name) = dest;
+        }
+        return g;
+    }
+
+    fn visit(self: *Queue, v: anytype, args: T, depth: u32, parent: Body) anyerror!@TypeOf(v) {
+        const V = @TypeOf(v);
+        if (V == T) return self.concrete(v, args);
+        // This tier and its oracle both use panic=abort.
+        if (V == rust.graph.Unwind and v == .resume_) return .unreachable_;
+        var out = v;
+        switch (@typeInfo(V)) {
+            .@"struct" => inline for (comptime std.meta.fieldNames(V)) |field| {
+                @field(out, field) = try self.visit(@field(v, field), args, depth, parent);
+            },
+            .@"union" => switch (v) {
+                inline else => |payload, tag| out = @unionInit(V, @tagName(tag), try self.visit(payload, args, depth, parent)),
+            },
+            .optional => if (v) |x| return try self.visit(x, args, depth, parent),
+            else => {},
+        }
+        if (V == rust.graph.Constant) {
+            if (self.ts.tag(out.ty) == .fn_def) try self.demand(out.ty, depth + 1);
+            switch (out.value) {
+                .item => |key| if (!self.pool.items.contains(key)) {
+                    if (depth >= 128) return error.ConstantDepth;
+                    const generic = if (key.promoted) |idx| blk: {
+                        if (idx >= parent.promoted.len) return error.InvalidPromotion;
+                        break :blk parent.promoted[idx].*;
+                    } else try self.graph(key.def);
+                    const g = try self.specialize(generic, key.args, depth + 1);
+                    const bits = try rust.code.evaluator.program(self.a, self.ts, &g, &.{}, &.{}, 1000000, .{ .pool = &self.pool });
+                    try self.pool.scalar(key, out.ty, bits);
+                },
+                .static => |d| if (!self.pool.statics.contains(d)) {
+                    if (self.q.node(d).item_static.flags.is_mut) return error.GapMutableStatic;
+                    if (depth >= 128) return error.ConstantDepth;
+                    const g = try self.specialize(try self.graph(d), T.no_args, depth + 1);
+                    const bits = try rust.code.evaluator.program(self.a, self.ts, &g, &.{}, &.{}, 1000000, .{ .pool = &self.pool });
+                    const int = try rust.code.Integer.of(self.ts, g.locals[0].ty);
+                    const size: u32 = @max(1, int.bits / 8);
+                    try self.pool.immutable(d, std.mem.asBytes(&bits)[0..size], size);
+                },
+                .bytes => return error.GapLiteralDecoding,
+                .term, .zero_sized => {},
+            }
+        }
+        return out;
+    }
+
+    fn emit(self: *Queue, i: usize, a: A) !void {
+        const job = self.jobs.items[i];
+        self.out.module.functions.items[i] = try rust.code.lowerWith(a, self.ts, &job.body, .{
+            .instances = &self.ids,
+            .pool = &self.pool,
+            .c_abi = self.c,
+            .export_c = job.c,
+            .target = if (@import("builtin").cpu.arch == .aarch64) (if (@import("builtin").os.tag == .macos) .apple_arm64 else .aapcs64) else if (@import("builtin").os.tag == .windows) .win64 else .sysv,
+        });
+    }
+
+    const Parallel = struct {
+        queue: *Queue,
+        arenas: []std.heap.ArenaAllocator,
+        fn run(p: *const Parallel, i: usize, worker: *work.WorkerCtx) void {
+            p.queue.emit(i, p.arenas[worker.worker_id].allocator()) catch |err| {
+                p.queue.jobs.items[i].failure = err;
+            };
+        }
+    };
+
+    fn finish(self: *Queue, workers: ?*work.WorkPool) !void {
+        var i: usize = 0;
+        while (i < self.jobs.items.len) : (i += 1) {
+            const job = self.jobs.items[i];
+            const f = self.ts.get(job.key).fn_def;
+            self.out.at = f.def;
+            const g = try self.specialize(try self.graph(f.def), f.args, job.depth);
+            self.jobs.items[i].body = g;
+        }
+        const n = self.jobs.items.len;
+        try self.out.module.functions.resize(self.a, n);
+        if (workers != null and n >= 2) {
+            const arenas = try self.a.alloc(std.heap.ArenaAllocator, workers.?.threadCount());
+            for (arenas) |*arena| arena.* = .init(std.heap.smp_allocator);
+            defer for (arenas) |*arena| arena.deinit();
+            const batch: Parallel = .{ .queue = self, .arenas = arenas };
+            workers.?.parallelFor(n, &batch, Parallel.run);
+            for (self.jobs.items, self.out.module.functions.items) |job, *func| {
+                self.out.at = self.ts.get(job.key).fn_def.def;
+                if (job.failure) |err| return err;
+                try retain(self.a, func);
+            }
+        } else for (self.jobs.items, 0..) |job, j| {
+            self.out.at = self.ts.get(job.key).fn_def.def;
+            try self.emit(j, self.a);
+        }
+        self.out.at = Def.none;
+    }
+};
+
+fn retain(a: A, f: *ssa.Function) !void {
+    inline for (.{ "insts", "blocks", "block_preds", "phi_incomings", "call_args" }) |name| {
+        @field(f, name) = try @field(f, name).clone(a);
+    }
+}
+
+pub fn compile(a: A, crates: []const *const rust.names.Crate, root: *const rust.names.Crate, entry: bool, workers: ?*work.WorkPool, out: *Product) !void {
+    for (crates) |c| {
+        if (c.faults().len != 0) {
+            out.fault = @tagName(c.faults()[0].code);
+            return error.NameFault;
+        }
+        if (c.resolved != c.total) return error.UnresolvedNames;
+        for (c.sources()) |src| if (src.from == .file) {
+            const starts = src.tokens.starts orelse return error.MissingFileOffsets;
+            out.bytes += starts[starts.len - 1];
+        };
+    }
+    var session = try Session.init(a, crates);
+    var db = try session.queries(1);
+    var q = db.worker(a, 0);
+    q.current = root.options.id;
+    try q.buildIndex();
+    const local = try a.create(rust.ty.Types.Local);
+    try local.init(a);
+    var queue: Queue = .{ .a = a, .root = root, .q = &q, .out = out, .c = try root.intern("C"), .ts = .{ .global = session.global.?, .local = local }, .pool = .{ .allocator = a, .module = &out.module } };
+    if (entry) {
+        const res = root.lookup(root.table.root, .values, try root.intern("main")) orelse return error.MissingMain;
+        if (res != .def or q.kind(res.def) != .fn_) return error.InvalidMain;
+        const d = res.def;
+        if ((try q.generics(d)).count() != 0) return error.GenericMain;
+        const sig = queue.ts.get((try q.signature(d)).sig).sig;
+        if (sig.abi != queue.c) return error.GapStartRuntime;
+        const params = queue.ts.items(sig.tys);
+        if (params.len != 1 or params[0].term() != T.i32 or sig.flags.variadic) return error.GapMainAbi;
+        try queue.seed(d);
+    } else {
+        for (root.rows.items(.kind), 0..) |kind, i| {
+            if (kind != .fn_ and kind != .assoc_fn) continue;
+            const d = try Def.init(root.options.id, @intCast(i));
+            if (q.node(d).item_fn.body == .none or (try q.generics(d)).count() != 0) continue;
+            try queue.seed(d);
+        }
+        if (queue.jobs.items.len == 0) return error.NoConcreteRoots;
+    }
+    try queue.finish(workers);
+}
+
+threadlocal var source: ?S = null;
+fn read(_: A, file: S) !S {
+    if (!std.mem.eql(u8, file, "entry.rs")) return error.GapAdditionalModule;
+    return source orelse error.NoSource;
+}
+
+pub fn single(a: A, src: S, workers: ?*work.WorkPool, out: *Product) !void {
+    source = src;
+    defer source = null;
+    var s = try Session.init(a, &.{});
+    const c = try s.add(.{ .id = @fromBackingInt(0), .symbols = s.symbols, .edition = .rust2024, .name = "entry", .file = "entry.rs", .read = read });
+    try compile(a, s.crates.items, c, true, workers, out);
+}
+
+test "rust.mono reachable function items share dense ids and ignore dead bodies" {
+    _ = runner;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var out: Product = .{};
+    errdefer std.debug.print("fault {?s}\n", .{out.fault});
+    try single(arena.allocator(), fixture ++ "\nfn dead() -> i32 { false }", null, &out);
+    try std.testing.expectEqual(2, out.module.functions.items.len);
+    try std.testing.expectEqual(2, out.chain);
+}
