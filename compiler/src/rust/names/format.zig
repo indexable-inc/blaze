@@ -143,7 +143,7 @@ const Parser = struct {
         out.width = try p.count();
         if (p.eat('.')) {
             out.precision = if (p.eat('*')) .{ .argument = try p.next() } else try p.count();
-            if (out.precision == .none) return error.MissingFormatPrecision;
+            // `{:.e}` says nothing more than `{:e}`, and rustc takes it.
         }
         if (p.eat('?')) {
             out.style = .debug;
@@ -330,6 +330,8 @@ test "rust.names format literals, implicit positions, named counts and captures"
     try t.expectEqual(1, captures.len);
     try t.expectEqualStrings("π", captures[0]);
     try t.expectError(error.MissingFormatArgument, validate(a, fmt, 3, &.{"w"}, false));
+    const bare = try parse(a, "{:.e}");
+    try t.expect(bare.fields[0].precision == .none and bare.fields[0].style == .lower_exp);
     try t.expectError(error.UnusedFormatArgument, validate(a, fmt, 4, &.{"w"}, true));
     try t.expectError(error.DuplicateFormatArgument, validate(a, fmt, 3, &.{ "w", "w" }, true));
 }
@@ -344,7 +346,6 @@ test "rust.names format rejects malformed fields" {
         .{ "{_}", error.InvalidFormatIdentifier },
         .{ "{0:🦀>65536}", error.FormatNumberOverflow },
         .{ "{:q}", error.UnknownFormatStyle },
-        .{ "{:.}", error.MissingFormatPrecision },
         .{ "{a.b}", error.InvalidFormatField },
         .{ "{0:\xff}", error.InvalidFormatUtf8 },
     }) |case| try std.testing.expectError(case[1], parse(arena.allocator(), case[0]));
