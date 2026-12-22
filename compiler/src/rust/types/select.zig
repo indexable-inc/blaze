@@ -213,7 +213,7 @@ fn dropInner(s: anytype, t: Term, seen: *IdMap(Term, bool), depth: usize) anyerr
             if (comptime !@hasDecl(@TypeOf(s.*), "normalize")) return error.UnnormalizedDropType;
             var concrete = t;
             if ((try s.normalize(&concrete)).status != .yes) return error.UnnormalizedDropType;
-            if (concrete == t) return if (ts.get(t).alias.kind == .opaque_) true else error.UnnormalizedDropType;
+            if (concrete == t) return if (ts.field(t, .alias, .kind) == .opaque_) true else error.UnnormalizedDropType;
             return dropInner(s, concrete, seen, depth + 1);
         },
         else => return error.NonConcreteDropType,
@@ -270,7 +270,7 @@ const Fixture = struct {
     chosen: Instance,
 
     fn selectImpl(s: *@This(), id: Def, args: Term) !?Instance {
-        if (id == destructor and s.ts.get(s.ts.items(args)[0].term()).adt.def != droppable) return null;
+        if (id == destructor and s.ts.field(s.ts.items(args)[0].term(), .adt, .def) != droppable) return null;
         return s.chosen;
     }
 

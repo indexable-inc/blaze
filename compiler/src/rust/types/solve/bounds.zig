@@ -39,7 +39,7 @@ pub fn endless(a: A, ts: ty.Types, q: anytype, preds: anytype) !bool {
     defer seen.deinit(a);
     for (preds) |x| {
         const p = if (@TypeOf(x) == ty.Arg) x.term() else x;
-        if (ts.tag(p) == .is_trait and try cyclic(a, ts, q, ts.get(p).is_trait.trait, &seen)) return true;
+        if (ts.tag(p) == .is_trait and try cyclic(a, ts, q, ts.field(p, .is_trait, .trait), &seen)) return true;
     }
     return false;
 }
@@ -49,7 +49,7 @@ pub fn cyclic(a: A, ts: ty.Types, q: anytype, tr: Def, seen: *IdMap(Def, bool)) 
     if (known.found_existing) return known.value_ptr.*;
     known.value_ptr.* = true;
     for (try q.superPredicates(tr)) |sup| {
-        if (ts.tag(sup) == .is_trait and try cyclic(a, ts, q, ts.get(sup).is_trait.trait, seen)) return true;
+        if (ts.tag(sup) == .is_trait and try cyclic(a, ts, q, ts.field(sup, .is_trait, .trait), seen)) return true;
     }
     seen.getPtr(tr).?.* = false;
     return false;
@@ -248,8 +248,8 @@ const Search = struct {
         while (true) {
             m.own = of;
             if (try m.visit(s, of, g)) |r| return r;
-            if (m.choice != null or s.ts.tag(of) != .alias or s.ts.get(of).alias.kind != .projection) break;
-            of = s.table.shallow(s.ts.items(s.ts.get(of).alias.args)[0].term());
+            if (m.choice != null or s.ts.tag(of) != .alias or s.ts.field(of, .alias, .kind) != .projection) break;
+            of = s.table.shallow(s.ts.items(s.ts.field(of, .alias, .args))[0].term());
             if (s.ts.tag(of) != .alias) break;
         }
         return null;
@@ -304,7 +304,7 @@ const Search = struct {
             cursor = row.next;
             if (m.spelled) {
                 const said = s.ts.get(row.pred).is_projection;
-                if (said.regions != 0 or said.args != s.ts.get(g).is_projection.args) continue;
+                if (said.regions != 0 or said.args != s.ts.field(g, .is_projection, .args)) continue;
                 m.choice = row.pred;
                 return null;
             }
@@ -382,7 +382,7 @@ fn listed(s: anytype, g: Term, tr: Def, t: Term) anyerror!Result {
     const object_ = s.ts.get(t).dynamic;
     for (s.ts.items(object_.preds)) |p| {
         if (s.ts.tag(p.term()) != .exists_projection) continue;
-        const def = s.ts.get(p.term()).exists_projection.def;
+        const def = s.ts.field(p.term(), .exists_projection, .def);
         if (!try above(s, tr, s.q.parent(def) orelse return error.MissingProjectionParent)) continue;
         const own = s.ts.get(try root.instantiate(s, try existential(s, t, p.term(), object_.regions), true)).is_projection;
         for (try s.q.itemBounds(def)) |bound| {
@@ -492,7 +492,7 @@ fn about(s: anytype, g: Term, candidate: Term) anyerror!bool {
 /// Whether an impl gives the projection's value. That value answers then, not what the trait declares: over
 /// `type C: Add<Self, Output = Self::U>; type U = <Self::C as Add<T>>::Output` the declaration leads back to U.
 fn defined(s: anytype, t: Term) anyerror!bool {
-    if (s.ts.get(t).alias.kind != .projection) return false;
+    if (s.ts.field(t, .alias, .kind) != .projection) return false;
     const snap = s.table.snapshot();
     defer s.table.rollback(snap);
     const regional = s.regional;

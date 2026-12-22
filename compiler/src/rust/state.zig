@@ -364,6 +364,7 @@ pub const Gap = error{
     GapTeardownPart,
     GapTeardownTrait,
     GapTemporaryPlace,
+    GapTermSpace,
     GapTerminator,
     GapTestSignature,
     GapThreadLocal,

@@ -124,7 +124,7 @@ pub fn keyword(tag: Tag) Symbol {
 }
 
 pub const Symbols = struct {
-    table: @import("intern.zig").Interner(u8, &words, .shared),
+    table: @import("intern.zig").Interner(u8, 29, &words, .shared),
 
     pub fn init(self: *Symbols, a: A) A.Error!void {
         try self.table.init(a);
@@ -135,7 +135,10 @@ pub const Symbols = struct {
     }
 
     pub fn intern(self: *Symbols, spelling: []const u8) A.Error!Symbol {
-        return @fromBackingInt(try self.table.intern(spelling));
+        return @fromBackingInt(self.table.intern(spelling) catch |err| return switch (err) {
+            // After 2 GB of names.
+            error.OutOfMemory, error.NoNumbers => error.OutOfMemory,
+        });
     }
 
     pub fn get(self: *const Symbols, symbol: Symbol) []const u8 {

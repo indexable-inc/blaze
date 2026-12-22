@@ -39,7 +39,7 @@ pub fn typeOf(q: anytype, d: Def) Error!ty.Ty {
             if (q.kind(owner) == .fn_ or q.kind(owner) == .assoc_fn) {
                 const sig = try q.signature(owner);
                 c.regions = sig.regions;
-                const terms = q.types.items(q.types.get(sig.sig).sig.tys);
+                const terms = q.types.items(q.types.field(sig.sig, .sig, .tys));
                 const ret = terms[terms.len - 1].term();
                 const k = q.types.get(ret);
                 if (k == .alias and k.alias.def == d) return ret;
@@ -267,13 +267,10 @@ fn endpoint(q: anytype, d: Def, c: *Context, n: Index, base: ty.Ty) Error!ty.Con
     for (segments) |seg| if (tr.as(.segment, seg).args != .none) return q.gap(d, "generic range pattern endpoint");
     const name = src.tokens.text.at(@backingInt(tr.token(segments[segments.len - 1])));
     var found: ?Def = null;
-    for (q.inherentImpls(.{ .prim = p.res.prim })) |owner| {
-        if (try q.typeOf(owner) != ty.Term.prim(p.res.prim)) continue;
-        for (q.children(owner)) |item| {
-            if (q.kind(item) != .assoc_const or q.name(item) != name) continue;
-            if (found != null) return q.fail(d, "E0034");
-            found = item;
-        }
+    for (q.inherentItems(.{ .prim = p.res.prim }, name)) |item| {
+        if (q.kind(item) != .assoc_const or try q.typeOf(q.parent(item).?) != ty.Term.prim(p.res.prim)) continue;
+        if (found != null) return q.fail(d, "E0034");
+        found = item;
     }
     const target = found orelse return q.fail(d, "unresolved associated range pattern endpoint");
     if ((try q.generics(target)).count() != 0) return q.gap(d, "generic associated range pattern endpoint");
@@ -495,7 +492,7 @@ pub fn opaqueType(q: anytype, d: Def, c: *Context, target: Def) Error!ty.Ty {
     if (!all) {
         for (args[0..original.len]) |*arg| {
             if (arg.sort != .region) continue;
-            if (!(inferred and arg.term() == c.output.?) and !set.has(q.types.get(arg.term()).re_param.name)) arg.* = .of(.region, .re_static);
+            if (!(inferred and arg.term() == c.output.?) and !set.has(q.types.field(arg.term(), .re_param, .name))) arg.* = .of(.region, .re_static);
         }
     }
     // Early parameters retain their indices. Late regions follow in binder order.
@@ -578,7 +575,7 @@ test "rust.items range pattern endpoints and alternatives" {
     for ([_][]const u8{ "A", "B" }, [_][]const u8{ "LIMIT", "LAST" }, [_]ty.PatternKind{ .closed, .half_open }) |alias, bound, kind| {
         const p = ts.get(try q.typeOf(crate.named(alias))).pattern;
         try std.testing.expectEqual(kind, p.kind);
-        try std.testing.expectEqual(crate.named(bound), ts.get(p.end).ct_unevaluated.def);
+        try std.testing.expectEqual(crate.named(bound), ts.field(p.end, .ct_unevaluated, .def));
     }
     const union_ty = ts.get(try q.typeOf(crate.named("C"))).pattern;
     try std.testing.expectEqual(.alternatives, union_ty.kind);
@@ -587,13 +584,13 @@ test "rust.items range pattern endpoints and alternatives" {
     const left = ts.get(ranges[0].term()).pattern;
     const right = ts.get(ranges[1].term()).pattern;
     try std.testing.expectEqual(ty.Term.no_args, left.start);
-    try std.testing.expectEqual(std.math.maxInt(u32), ts.get(left.end).ct_int.w3);
-    try std.testing.expectEqual(0, ts.get(right.start).ct_int.w0);
+    try std.testing.expectEqual(std.math.maxInt(u32), ts.field(left.end, .ct_int, .w3));
+    try std.testing.expectEqual(0, ts.field(right.start, .ct_int, .w0));
     try std.testing.expectEqual(ty.Term.no_args, right.end);
     const chars = ts.get(try q.typeOf(crate.named("D"))).pattern;
-    try std.testing.expectEqual(0x10ffff, ts.get(chars.end).ct_int.w0);
+    try std.testing.expectEqual(0x10ffff, ts.field(chars.end, .ct_int, .w0));
     try std.testing.expectError(error.Reported, q.typeOf(crate.named("E")));
-    try std.testing.expectEqual(.non_null, ts.get(try q.typeOf(crate.named("F"))).pattern.kind);
-    try std.testing.expectEqual(.param, ts.tag(ts.get(try q.typeOf(crate.first(.field))).pattern.ty));
+    try std.testing.expectEqual(.non_null, ts.field(try q.typeOf(crate.named("F")), .pattern, .kind));
+    try std.testing.expectEqual(.param, ts.tag(ts.field(try q.typeOf(crate.first(.field)), .pattern, .ty)));
     try std.testing.expectError(error.Reported, q.typeOf(crate.named("H")));
 }

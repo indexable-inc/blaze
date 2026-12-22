@@ -283,7 +283,7 @@ fn expected(q: *Worker, a: A, d: Def, out: *std.ArrayList(Checked.Kept.Expect)) 
 /// Whether `v` names a term of the check's own interner.
 pub fn lent(v: anytype) bool {
     const V = @TypeOf(v);
-    if (V == ty.Term) return @backingInt(v) & ty.local_bit != 0;
+    if (V == ty.Term) return v.isLocal();
     switch (@typeInfo(V)) {
         .pointer => |p| {
             if (comptime !terms(p.child)) return false;
