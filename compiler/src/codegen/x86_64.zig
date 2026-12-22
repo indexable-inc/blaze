@@ -23,7 +23,7 @@ pub const CodegenMode = enum {
         return self == .sfi_x86_64_v1_strict;
     }
 };
-pub const CodegenError = error{ WorkerPoolUnavailable, SyscallForbiddenInSfi, UnconfinedMemForbiddenInSfi, DirectCallForbiddenInSfi, BranchOutOfRange, RipOutOfRange, FrameTooLarge, TooManyCallArgs, UnsupportedOp, WrongAllocation, NoUnwindTables, OutOfMemory };
+pub const CodegenError = error{ WorkerPoolUnavailable, SyscallForbiddenInSfi, UnconfinedMemForbiddenInSfi, DirectCallForbiddenInSfi, BranchOutOfRange, RipOutOfRange, FrameTooLarge, TooManyCallArgs, UnsupportedOp, WrongAllocation, NoUnwindTables, AdrOutOfRange, OutOfMemory };
 
 const image = @import("x86_64/module.zig");
 pub const CompiledModule = image.CompiledModule;
@@ -260,6 +260,7 @@ fn compileFunction(a: Allocator, f: *const ssa.Function, mode: CodegenMode, resu
         .landings = &result.landings,
     };
     try c.run();
+    if (!c.strict) result.unwinding = c.unwinding();
     return @intCast(c.frame);
 }
 
@@ -269,6 +270,7 @@ pub fn compileModule(a: Allocator, m: *const ssa.Module, mode: CodegenMode) Code
 
 const common = @import("common.zig");
 const Loc = common.Loc;
+const tables = @import("unwind_tables.zig");
 fn ArchConfig(comptime win: bool) type {
     return struct {
         pub const CodegenMode = @import("x86_64.zig").CodegenMode;
@@ -318,7 +320,9 @@ const Lower = struct {
     strict: bool,
     mode: CodegenMode,
     use_count: []const u32 = &.{},
-    save_offset: u32 = 0,
+    /// Of the first saved register from RBP, which realigning SP leaves where the unwinder finds it.
+    save_base: i32 = 0,
+    vector_base: u32 = 0,
     register_save: ?usize = null,
     has_syscall: bool = false,
     refs: *std.ArrayListUnmanaged(Relocation),
@@ -399,22 +403,42 @@ const Lower = struct {
                 break;
             }
         };
-        if (allocation.frame_size + extra > Config.MAX_FRAME) return error.FrameTooLarge;
+        // Only the top of the frame lies at a known distance from RBP once SP is realigned.
+        const saves = @as(u32, @intCast(allocation.saved_callee_len)) * 8;
+        const top: u32 = if (c.alignment > 16) std.mem.alignForward(u32, saves, 16) else 0;
+        const frame = allocation.frame_size + extra + top;
+        if (frame > Config.MAX_FRAME) return error.FrameTooLarge;
         if (extra != 0) for (allocation.locs) |*loc| {
             if (loc.tag == .spill or loc.tag == .stack_obj) loc.val += extra;
         };
         for (c.f.insts.items(.op), 0..) |op, i| {
             if (op != .argument_area) continue;
             allocation.locs[i].val = switch (@as(ssa.Area, @fromBackingInt(@intCast(c.f.insts.items(.aux)[i])))) {
-                .incoming => c.row().shadow + allocation.frame_size + extra + 16,
+                .incoming => c.row().shadow + frame + 16,
                 .outgoing => ssa.convention.of(@as(ssa.convention.Choice, @fromBackingInt(@intCast(c.f.insts.items(.rhs)[i]))).target(c.system())).shadow,
             };
         }
-        c.save_offset = home + allocation.outgoing_bytes;
+        c.save_base = @as(i32, @intCast(if (top != 0) frame - top else home + allocation.outgoing_bytes)) - @as(i32, @intCast(frame));
+        c.vector_base = home + allocation.outgoing_bytes + saves;
         c.use_count = allocation.use_count;
         c.loc = allocation.locs;
         c.saves = allocation.saved_callee[0..allocation.saved_callee_len];
-        c.frame = @intCast(allocation.frame_size + extra);
+        c.frame = @intCast(frame);
+    }
+    fn saved(c: *const Lower, j: usize) i32 {
+        return c.save_base + @as(i32, @intCast(j * 8));
+    }
+    /// Where the prologue leaves what the caller needs back. The system's unwinder keeps no vector registers.
+    fn unwinding(c: *const Lower) ?tables.Frame {
+        for (c.f.insts.items(.op)) |op| {
+            if (op == .call or op == .call_indirect) break;
+        } else return null;
+        const link = 16;
+        const numbers = [16]u8{ 0, 2, 1, 3, 7, 6, 4, 5, 8, 9, 10, 11, 12, 13, 14, 15 };
+        var f: tables.Frame = .{ .base = numbers[@backingInt(Reg.rbp)], .size = link };
+        f.save(f.base, 0);
+        for (c.saves, 0..) |r, j| f.keep(numbers[r], @intCast(link - c.saved(j)));
+        return f;
     }
     pub fn read(c: *Lower, v: u32, r: Reg) !void {
         try c.emitMove(register(r), c.loc[v]);
@@ -446,14 +470,14 @@ const Lower = struct {
         try common.emitParallelMoves(c.tmp, moves, @backingInt(Reg.rax), c);
     }
     fn finish(c: *Lower) !void {
-        for (c.saves, 0..) |r, j| try enc.loadRsp64(c.b, c.a, @fromBackingInt(@intCast(r)), @intCast(c.save_offset + j * 8));
+        for (c.saves, 0..) |r, j| try enc.loadBase64(c.b, c.a, @fromBackingInt(@intCast(r)), .rbp, c.saved(j));
         try c.vectors(enc.loadRspXmm);
         if (c.alignment > 16) try enc.movReg64(c.b, c.a, .rsp, .rbp) else if (c.frame != 0) try enc.addImm64(c.b, c.a, .rsp, c.frame);
         if (!c.strict) try enc.popReg(c.b, c.a, .rbp);
         try enc.ret(c.b, c.a);
     }
     fn vectors(c: *Lower, comptime move: anytype) !void {
-        var at = c.save_offset + c.saves.len * 8;
+        var at = c.vector_base;
         var left = c.vector_saves;
         while (left != 0) : (left &= left - 1) {
             try move(c.b, c.a, @intCast(@ctz(left)), @intCast(at));
@@ -501,7 +525,7 @@ const Lower = struct {
             if (c.mode == .native_windows and remaining != 0) try enc.loadRsp64(b, a, .r11, 0);
             try enc.andImm64(b, a, .rsp, -@as(i32, @intCast(c.alignment)));
         }
-        for (c.saves, 0..) |r, j| try enc.storeRsp64(b, a, @fromBackingInt(@intCast(r)), @intCast(c.save_offset + j * 8));
+        for (c.saves, 0..) |r, j| try enc.storeBase64(b, a, @fromBackingInt(@intCast(r)), .rbp, c.saved(j));
         try c.vectors(enc.storeRspXmm);
         // Parameter moves can overwrite unnamed arguments before va_start.
         if (c.register_save) |i| {

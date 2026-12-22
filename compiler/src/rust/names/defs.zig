@@ -237,7 +237,20 @@ pub fn constArguments(c: anytype, p: Place, seg: tree.Index, target: Def) void {
 // nodes have a definition or an answer, so what stays has room for those only.
 pub const Places = struct {
     const A = std.mem.Allocator;
-    const Slot = struct { owner: Def = Def.none, result: u32 = 0 };
+    const Slot = extern struct {
+        owner: Def = Def.none,
+        result: u32 = 0,
+
+        const lane = 8;
+        /// A bit for each slot that is not the default.
+        inline fn used(slots: []const Slot) u8 {
+            var all: [lane]Slot = @splat(.{});
+            if (slots.len == lane) all = slots[0..lane].* else @memcpy(all[0..slots.len], slots);
+            const empty: @Vector(lane, u64) = @splat(comptime @bitCast([2]u32{ @bitCast(Def.none), 0 }));
+            const read: *align(@alignOf(Slot)) const [lane]u64 = @ptrCast(&all);
+            return @bitCast(@as(@Vector(lane, u64), read.*) != empty);
+        }
+    };
     buffers: std.ArrayList([]Slot) = .empty,
     results: std.ArrayList(Partial) = .empty,
     settled: ?Settled = null,
@@ -353,29 +366,36 @@ pub const Places = struct {
         const starts = try a.alloc(u32, self.buffers.items.len + 1);
         var groups: usize = 0;
         var owners: usize = 0;
-        var large: usize = 0;
-        for (self.buffers.items, starts[0 .. starts.len - 1], 0..) |rows, *start, i| {
+        for (self.buffers.items, starts[0 .. starts.len - 1]) |rows, *start| {
             start.* = @intCast(groups);
             groups += (rows.len + Sparse(Def).group - 1) / Sparse(Def).group;
-            for (rows) |r| {
-                owners += @intFromBool(r.owner != Def.none);
-                if (r.result != 0 and Small.of(@fromBackingInt(@as(u32, @intCast(i))), self.results.items[r.result - 1]) == null) large += 1;
-            }
+            for (rows) |r| owners += @intFromBool(r.owner != Def.none);
         }
         const total = std.math.mul(u32, std.math.cast(u32, groups) orelse return error.TooManyNodes, Sparse(Def).group) catch return error.TooManyNodes;
         starts[starts.len - 1] = @intCast(groups);
         var defs: Sparse(Def).Builder = try .init(a, total, owners);
         var results: Sparse(Small).Builder = try .init(a, total, self.results.items.len);
-        var rest: std.ArrayList(Partial) = try .initCapacity(a, large);
-        for (self.buffers.items, starts[0 .. starts.len - 1], 0..) |rows, start, i| for (rows, start * Sparse(Def).group..) |r, at| {
-            if (r.owner != Def.none) defs.put(@intCast(at), r.owner);
-            if (r.result == 0) continue;
-            const result = self.results.items[r.result - 1];
-            results.put(@intCast(at), Small.of(@fromBackingInt(@as(u32, @intCast(i))), result) orelse small: {
-                rest.appendAssumeCapacity(result);
-                break :small .{ .kind = .large, .unresolved = 0, .word = @intCast(rest.items.len - 1) };
-            });
-        };
+        var rest: std.ArrayList(Partial) = .empty;
+        for (self.buffers.items, starts[0 .. starts.len - 1], 0..) |rows, start, i| {
+            const buffer: ids.Buffer = @fromBackingInt(@as(u32, @intCast(i)));
+            var from: usize = 0;
+            while (from < rows.len) : (from += Slot.lane) {
+                const here = rows[from..@min(rows.len, from + Slot.lane)];
+                // Most nodes have neither.
+                var left = Slot.used(here);
+                while (left != 0) : (left &= left - 1) {
+                    const r = here[@ctz(left)];
+                    const at: u32 = @intCast(start * Sparse(Def).group + from + @ctz(left));
+                    if (r.owner != Def.none) defs.put(at, r.owner);
+                    if (r.result == 0) continue;
+                    const result = self.results.items[r.result - 1];
+                    results.put(at, Small.of(buffer, result) orelse small: {
+                        try rest.append(a, result);
+                        break :small .{ .kind = .large, .unresolved = 0, .word = @intCast(rest.items.len - 1) };
+                    });
+                }
+            }
+        }
         self.* = .{ .settled = .{ .starts = starts, .owners = defs.finish(), .results = results.finish(), .large = rest.items } };
     }
 };

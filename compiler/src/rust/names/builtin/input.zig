@@ -328,7 +328,7 @@ fn eager(c: *Crate, scope: ids.Def, p: Place, d: ids.Def, v: tt.View, first: u32
             depth += 1;
         }
     }
-    if (depth >= (c.builtins.attributes.recursion_limit orelse 128)) return error.EagerRecursionLimit;
+    if (depth >= @import("../../recursion.zig").ofCrate(c)) return error.EagerRecursionLimit;
     const key = c.home(d).metadata.items[d.index].builtin orelse {
         const out = if (proc.of(c, d, .function))
             try proc.nested(c, c.options.expander orelse return error.MissingMacroOutput, d, p, v, first, begin, stop) orelse return error.BuiltinReported

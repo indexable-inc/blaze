@@ -454,6 +454,7 @@ pub const Fake = struct {
         \\#[proc_macro_attribute] pub fn derive(_: S, i: S) -> S { i }
         \\#[proc_macro_attribute] pub fn bind(_: S, i: S) -> S { i }
         \\#[proc_macro_derive(Bound, attributes(bind))] pub fn derive_bound(i: S) -> S { i }
+        \\#[proc_macro_derive(Call)] pub fn derive_call(i: S) -> S { i }
         \\#[proc_macro_derive(Show, attributes(show, default))] pub fn derive_show(i: S) -> S { i }
     ;
     pub fn read(_: A, source: Str) anyerror!Str {
@@ -474,8 +475,10 @@ pub const Fake = struct {
             }
             try f.inputs.append(f.a, text.items);
             const name = c.text(c.row(call.macro).name);
-            const out = if (call.kind == .derive)
-                try std.fmt.allocPrint(f.a, "mod derived{d} {{ pub struct Out; }} macro_rules! made {{ () => {{ 7 }} }}", .{f.inputs.items.len})
+            const out = if (std.mem.eql(u8, name, "derive_call"))
+                "macro_rules! given { () => { 7 } }"
+            else if (call.kind == .derive)
+                try std.fmt.allocPrint(f.a, "mod derived{d} {{ pub struct Out; }}", .{f.inputs.items.len})
             else if (std.mem.eql(u8, name, "again"))
                 "m::again!{}"
             else if (std.mem.eql(u8, name, "bind"))
@@ -485,7 +488,7 @@ pub const Fake = struct {
                 continue;
             } else text.items[if (std.mem.find(u8, text.items, "=>")) |i| i + 2 else 0..];
             var tokens = (try tt.lex(f.a, c.symbols, out, .rust2021)).tokens;
-            if (std.mem.eql(u8, name, "placed")) {
+            if (std.mem.eql(u8, name, "placed") or std.mem.eql(u8, name, "derive_call")) {
                 const origin = try f.a.alloc(Tokens.Origin, tokens.tags.len);
                 @memset(origin, call.site);
                 tokens.origin = .{ .loose = origin };
@@ -511,17 +514,17 @@ test "rust.names procedural macros run in batches, and see their input after cfg
         .{ "use m::build as go; fn f() -> u8 { use m::wrap as go; go!(7) }", 1, &.{"7"}, &.{} },
         .{ "use m::wrap as go; fn f() { use m::build as go; #[go] struct B; }", 1, &.{"=> struct B ;"}, &.{} },
         .{ "use m::wrap as go; fn f() { macro_rules! made { () => {} } use made as go; #[go] struct B; }", 1, &.{"=> struct B ;"}, &.{} },
+        // A derive or an attribute in a body can give the macro that a later statement calls (proc-macro-hack).
+        .{ "macro_rules! date { () => {{ #[derive(::m::Call)] enum E { A } given!() }} } static S: u8 = date!(); fn f() -> u8 { date!() }", 2, &.{ "enum E { A }", "enum E { A }" }, &.{} },
+        .{ "fn f() -> u8 { #[m::wrap] macro_rules! given { () => { 7 } } given!() }", 1, &.{"=> macro_rules ! given { ( ) => { 7 } }"}, &.{} },
+        .{ "fn f() -> u8 { #[m::wrap] #[derive(m::Call)] enum E { A } given!() }", 2, &.{ "=> # [ derive ( m :: Call ) ] enum E { A }", "enum E { A }" }, &.{} },
+        .{ "fn f() -> u8 { given!(); #[derive(m::Call)] enum E { A } 7 }", 1, &.{"enum E { A }"}, &.{"given"} },
         // A builtin reads the text that the macro gives.
         .{ "#[rustc_builtin_macro(compile_error)] macro_rules! say {()=>{}} #[rustc_builtin_macro(concat)] macro_rules! join {()=>{}} macro_rules! same {($x:expr)=>{$x}} fn f() { say!(join!(\"a\", m::build!(\"b\"))); } say!(same!(m::build!(\"c\")));", 2, &.{ "\"c\"", "\"b\"" }, &.{ "c", "ab" } },
         .{ "#[rustc_builtin_macro(compile_error)] macro_rules! say {()=>{}} say!(m::broken!(1));", 1, &.{"1"}, &.{"broken panicked: no"} },
         .{ "fn f() { #[derive(m::Show)] struct Inner; let _: derived1::Out; }", 1, &.{"struct Inner ;"}, &.{} },
-        // As proc_macro_hack has it: the derive of an item writes the macro that the next line calls.
-        .{ "fn f() -> u8 { #[derive(m::Show)] enum I {} made!() }", 1, &.{"enum I { }"}, &.{} },
-        .{ "static X: u8 = { #[derive(m::Show)] enum I {} made!() };", 1, &.{"enum I { }"}, &.{} },
-        .{ "macro_rules! date { () => {{ #[derive(m::Show)] enum I {} made!() }} } fn f() -> u8 { date!() }", 1, &.{"enum I { }"}, &.{} },
-        .{ "fn f() -> u8 { #[cfg_attr(all(), derive(m::Show))] #[m::wrap] enum I {} { made!() } }", 2, &.{ "=> enum I { }", "# [ m :: wrap ] enum I { }" }, &.{} },
-        .{ "fn f() -> u8 { let x = made!(); #[derive(m::Show)] enum I {} x }", 1, &.{"enum I { }"}, &.{"made"} },
-        .{ "macro_rules! date { () => {{ #[derive(m::Show)] enum I {} made!() }} } static X: u8 = date!();", 1, &.{"enum I { }"}, &.{} },
+        .{ "static X: u8 = { #[derive(m::Call)] enum I {} given!() };", 1, &.{"enum I { }"}, &.{} },
+        .{ "fn f() -> u8 { #[cfg_attr(all(), derive(m::Call))] #[m::wrap] enum I {} { given!() } }", 2, &.{ "=> enum I { }", "# [ m :: wrap ] enum I { }" }, &.{} },
         .{ "#[derive(m::Show)] struct A { #[other] a: u8 } struct B { #[show] b: u8 }", 1, &.{"struct A { # [ other ] a : u8 }"}, &.{ "other", "show" } },
         // The answer replaces the item, whose later attributes act on it. A cfg acts first.
         .{ "use m::wrap; #[wrap(a, b)] #[inline] /// Text\npub fn f() {}", 1, &.{"a , b => # [ inline ] # [ doc = \" Text\" ] pub fn f ( ) { }"}, &.{} },

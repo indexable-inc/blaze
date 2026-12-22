@@ -103,6 +103,7 @@ fn examine(q: *Worker, d: ids.Def) anyerror!bool {
     var arena = std.heap.ArenaAllocator.init(q.query_scratch orelse q.a);
     defer arena.deinit();
     const a = arena.allocator();
+    q.whole(d);
     const h = try bodies.lower(a, home, d, home.symbols);
     const local = try a.create(ty.Types.Local);
     try local.init(a);
@@ -587,7 +588,7 @@ pub const Promotions = struct {
         const p = g.Place.of(@fromBackingInt(1));
         // The value names no local, so the same tables build it in a body of its own.
         var claims: std.ArrayList(g.Claim) = .empty;
-        var made = std.meta.Child(@TypeOf(s)){ .forever = true, .facts = s.facts, .promotions = self.*, .a = s.a, .h = s.h, .t = s.t, .ts = s.ts, .overflow = false, .annotations = s.annotations, .map = &.{}, .labels = &.{}, .depth = s.depth, .claims = &claims };
+        var made = std.meta.Child(@TypeOf(s)){ .forever = true, .facts = s.facts, .promotions = self.*, .a = s.a, .h = s.h, .t = s.t, .ts = s.ts, .overflow = false, .annotations = s.annotations, .depth = s.depth, .claims = &claims };
         _ = try made.block();
         _ = try made.local(t, true, .empty, o);
         _ = try made.local(pointee, false, .empty, s.h.expr_origins[@backingInt(e)]);

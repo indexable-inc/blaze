@@ -203,7 +203,9 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
     const symbols_offset = std.math.cast(u32, imports_offset + (syms.len + distant) * @as(usize, if (distant == 0) 4 else 8)) orelse return error.ImageTooLarge;
     const pool_size = imports.pool_size;
     const fixups_size = if (has_got) wire.alignUp64(symbols_offset + pool_size, 8) else 0;
-    const signature_start = wire.alignUp64(fixups_off + fixups_size, wire.CS_ALIGN);
+    if (compiled.names.len != 0 and compiled.names.len != compiled.fn_byte_offsets.items.len) return error.InvalidSymbol;
+    const names: wire.Names = try .of(wire.alignUp64(fixups_off + fixups_size, 8), compiled.names);
+    const signature_start = wire.alignUp64(names.end(), wire.CS_ALIGN);
     if (signature_start > std.math.maxInt(u32)) return error.ImageTooLarge;
     const sig_off: u32 = @intCast(signature_start);
     const code_limit: usize = sig_off;
@@ -241,6 +243,7 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
         .sections = compiled.sections,
         .imports = &imports,
         .fixups_size = fixups_size,
+        .names = names,
         .signature = signature,
     };
     const uuid_pos = try image.write(&w);
@@ -401,6 +404,7 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
         w.u32Le(aarch64.enc.NOP);
     }
 
+    names.write(img, compiled.names, compiled.fn_byte_offsets.items, code_off);
     signature.write(&w, text_seg_size);
 
     // Per-page FIPS 180-4 SHA-256 digests over `[0 .. code_limit)`

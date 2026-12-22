@@ -100,7 +100,11 @@ pub const Dispatch = struct {
     fn index(self: *Dispatch, queue: anytype) !void {
         if (self.indexed) return;
         const q = queue.q;
-        for (q.db.crates) |crate| {
+        // Of several weak definitions the first counts, and a linker meets the program's own code before the library's.
+        var n = q.db.crates.len;
+        while (n != 0) {
+            n -= 1;
+            const crate = q.db.crates[n];
             const runtime = try panicRuntime(q, crate, queue.panic);
             for (crate.langItems()) |item| {
                 const parent = crate.row(item.def).parent;
@@ -549,8 +553,8 @@ pub fn importName(queue: anytype, block: ids.Def, d: ids.Def) ![]const u8 {
         queue.out.step = .items;
         return error.GapUnexpandedMacro;
     };
-    if (std.mem.findScalar(u8, name, '!') != null or name[name.len - 1] == '?') return error.GapForeignName;
-    const library = try linked.library(a, q, block, queue.out.target) orelse return name;
+    if (name[name.len - 1] == '?') return error.GapForeignName;
+    const library = try linked.library(a, q, block, queue.out.target) orelse return if (std.mem.findScalar(u8, name, '!') == null) name else std.mem.concat(a, u8, &.{ "!", name });
     return std.fmt.allocPrint(a, "{s}!{s}", .{ library, name });
 }
 
