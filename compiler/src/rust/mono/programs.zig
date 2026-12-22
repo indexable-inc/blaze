@@ -167,6 +167,20 @@ pub const whole = [_]Program{
     \\    drop(std::panic::take_hook());
     \\}
     },
+    // `stringify!` shows how a doc comment is spelled as an attribute.
+    .{ .name = "doc_spelling", .body =
+    \\macro_rules! shown { ($($t:tt)*) => { stringify!($($t)*) }; }
+    \\fn main() {
+    \\    println!("{}", shown!(
+    \\        /// a \\ b
+    \\        struct S;
+    \\    ));
+    \\    println!("{}", shown!(
+    \\        /// "quotes" and "#hashes"##
+    \\        struct S;
+    \\    ));
+    \\}
+    },
 };
 pub const all = [_]Program{
     .{ .name = "object_impls", .body =

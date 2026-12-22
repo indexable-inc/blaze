@@ -235,10 +235,10 @@ pub fn macroInput(a: A, v: View, first: u32, last: u32, as: Doc) !Input {
         try string.append(a, '"');
         try string.appendNTimes(a, '#', hashes);
         const literal = try v.symbols.intern(string.items);
-        origin.joint = false;
         const lit: Tag = if (as == .raw) .raw_str_lit else .str_lit;
         for ([_]Tag{ .pound, .bang, .l_bracket, .ident, .eq, lit, .r_bracket }) |k| {
             if (k == .bang and tag == .doc_outer) continue;
+            origin.joint = k == .pound or k == .bang;
             rows.appendAssumeCapacity(.{ .tag = k, .text = switch (k) {
                 .ident => doc,
                 .str_lit, .raw_str_lit => literal,
