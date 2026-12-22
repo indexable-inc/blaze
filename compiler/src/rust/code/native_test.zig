@@ -186,7 +186,7 @@ pub fn dump(w: *std.Io.Writer, ts: ty.Types, body: *const g.Body) !void {
     }
 }
 
-fn publish(a: A, module: *const ssa.Module) !jit.JitArena {
+pub fn publish(a: A, module: *const ssa.Module) !jit.JitArena {
     return publishAbi(a, module, host_abi);
 }
 
