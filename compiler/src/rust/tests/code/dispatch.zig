@@ -49,7 +49,7 @@ test "rust.code closures over parts of a place run" {
         .{ "fn g(s:&V)->i32{let k=||{let h=||s.a*s.b.1; h()+s.b.0}; k()} fn f()->i32{g(&V{a:3,b:(10,4)})}", 22 },
         .{ "fn g(s:&V)->i32{once(move||s.a+once(||s.b.1))} fn f()->i32{g(&V{a:3,b:(10,4)})}", 7 },
         // A callable field behind a reference, and an unsized field behind one.
-        .{ "struct X<F>{n:i32,f:F} impl<F:FnMut(i32)->i32> X<F>{fn go(&mut self)->i32{let mut k=|a|(self.f)(a); k(3)+k(4)+self.n}} fn f()->i32{let mut t=1; X{n:10,f:|a|{t+=a;t}}.go()}", 22 },
+        .{ "struct X<F>{n:i32,f:F} impl<F:FnMut(i32)->i32> X<F>{fn go(&mut self)->i32{let mut k=|a|(self.f)(a); k(3)+k(4)+self.n}} fn f()->i32{let mut t=1; X{n:10,f:|a:i32|{t+=a;t}}.go()}", 22 },
         .{ "trait L{fn at(&self,i:usize)->i32;} impl L for [i32]{fn at(&self,i:usize)->i32{if i==0{5}else{6}}} struct P<T:?Sized>{a:usize,d:T} fn g(s:&mut P<[i32]>)->i32{once(||s.d.at(s.a))} fn f()->i32{let mut p=P{a:1,d:[1,2]}; g(&mut p)}", 6 },
         // One slice is used whole, through its methods and by index.
         .{ "#[lang=\"panic_bounds_check\"] fn bounds(_:usize,_:usize)->!{loop{}} trait L{fn n(&self)->i32;} impl L for [i32]{fn n(&self)->i32{2}} fn h(a:&[i32],b:&[i32])->i32{a[0]+b[1]} fn g(s:&[i32],p:i32)->i32{let k=|i:usize|if s[i]!=p{s.n()}else{h(s,s)}; k(0)*10+k(1)} fn f()->i32{g(&[3,4],4)}", 27 },
@@ -85,11 +85,22 @@ test "rust.code a place that is borrowed to change it is reached mutably all the
         .{ "fn f()->i32{let mut p=P(H{n:N(1)},H{n:N(2)}); match *p{H{n:ref mut n}=>n.set(5)} let H{n:ref m}=*p; p.1.n.0*10+m.0}", 51 },
         .{ "#[lang=\"tuple_trait\"] trait Tu{} #[lang=\"fn_once\"] #[rustc_paren_sugar] trait FnOnce<A:Tu>{#[lang=\"fn_once_output\"] type Output; extern \"rust-call\" fn call_once(self,a:A)->Self::Output;} #[lang=\"fn_mut\"] #[rustc_paren_sugar] trait FnMut<A:Tu>:FnOnce<A>{extern \"rust-call\" fn call_mut(&mut self,a:A)->Self::Output;} " ++
             "impl FnOnce<(i32,)> for N{type Output=(); extern \"rust-call\" fn call_once(mut self,a:(i32,)){self.0+=a.0;}} impl FnMut<(i32,)> for N{extern \"rust-call\" fn call_mut(&mut self,a:(i32,)){self.0+=a.0;}} fn f()->i32{let mut p=P(N(1),N(2)); p(5); p.0.0*10+p.1.0}", 17 },
+        .{ "fn g(n:&mut N){n.set(5);} struct R<'a>{n:&'a mut N} fn f()->i32{let mut a=N(1); let mut b=N(2); {let mut p=P(R{n:&mut a},R{n:&mut b}); g(p.n);} a.0*10+b.0}", 15 },
     }) |row| try @import("../programs.zig").expectSource(prefix ++ row[0], row[1]);
+    var wrong: usize = 0;
     // Valid, 15. Nothing pays yet what a type that holds `&mut N` owes about the lifetime in its Output.
-    inline for (.{
+    for ([_][]const u8{
         "fn g(n:&mut N){n.set(5);} fn f()->i32{let mut a=N(1); let mut b=N(2); {let mut p=P(&mut a,&mut b); g(*p);} a.0*10+b.0}",
-        "fn g(n:&mut N){n.set(5);} struct R<'a>{n:&'a mut N} fn f()->i32{let mut a=N(1); let mut b=N(2); {let mut p=P(R{n:&mut a},R{n:&mut b}); g(p.n);} a.0*10+b.0}",
         "fn f()->i32{let mut a=N(1); let mut b=N(2); {let mut v=V(&mut a,&mut b); v[0].set(5);} a.0*10+b.0}",
-    }) |row| try std.testing.expectError(error.GapOutlives, @import("../programs.zig").expectSource(prefix ++ row, 15));
+    }) |row| {
+        const source = try std.mem.concat(std.testing.allocator, u8, &.{ prefix, row });
+        defer std.testing.allocator.free(source);
+        const got = @import("../programs.zig").expectSource(source, 15);
+        if (got) |_| std.debug.print("now runs: {s}\n", .{row}) else |e| {
+            if (e == error.GapOutlives) continue;
+            std.debug.print("{t}: {s}\n", .{ e, row });
+        }
+        wrong += 1;
+    }
+    try std.testing.expectEqual(0, wrong);
 }
