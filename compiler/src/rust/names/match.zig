@@ -188,7 +188,8 @@ pub fn compile(a: A, pattern: View, start: u32, end: u32) !Matcher {
     return .{ .definition = pattern, .instructions = c.code.items, .paths = c.captures.paths };
 }
 
-// Restrictions apply across skipped groups, separator edges and loop backs.
+// rustc checks the token after a repetition and any explicit separator,
+// but does not enforce FIRST/FOLLOW disjointness on a bare loop back.
 // Each edge is traversed at most once per distinct restriction.
 const Follow = enum(u3) {
     expr,
@@ -250,8 +251,8 @@ fn checkFollowers(a: A, code: []const Op, view: View) !void {
             switch (code[pc]) {
                 .enter, .exit => try work.append(a, pc + 1),
                 .branch => |b| {
-                    try work.append(a, b.left);
-                    if (b.left != b.right) try work.append(a, b.right);
+                    if (b.left > pc) try work.append(a, b.left);
+                    if (b.left != b.right and b.right > pc) try work.append(a, b.right);
                 },
                 .accept, .literal, .capture => if (!follow.allows(code[pc], view)) return error.InvalidFragmentFollower,
             }
@@ -336,7 +337,7 @@ fn isLiteral(t: Tag) bool {
 fn canStart(kind: Fragment, t: Tag, input: View, at: u32, edition: ids.Edition) bool {
     if (t == .eof) return kind == .vis;
     if (t == .open_none) return switch (kind) {
-        .tt, .expr, .expr_2021, .ty, .pat, .pat_param, .stmt, .item, .block, .path, .meta, .literal => true,
+        .tt, .expr, .expr_2021, .ty, .pat, .pat_param, .stmt, .item, .block, .path, .meta, .literal, .vis => true,
         else => false,
     };
     if (t == .close_none or t == .r_paren or t == .r_brace or t == .r_bracket) return false;
@@ -369,6 +370,21 @@ fn canStart(kind: Fragment, t: Tag, input: View, at: u32, edition: ids.Edition) 
 }
 
 fn consume(a: A, kind: Fragment, edition: ids.Edition, input: View, at: u32, last: u32, parse: ?Parser) !?u32 {
+    if (input.tokens.tags[at] == .open_none) switch (kind) {
+        .literal, .vis, .path, .meta, .block, .item, .stmt => {
+            const close = input.mate[at];
+            if (close >= last) return null;
+            if (at + 1 == close) return if (kind == .vis) close + 1 else null;
+            if (!canStart(kind, input.tokens.tags[at + 1], input, at + 1, edition)) return null;
+            const end = try consumePlain(a, kind, edition, input, at + 1, close, parse) orelse return null;
+            return if (end == close) close + 1 else null;
+        },
+        else => {},
+    };
+    return consumePlain(a, kind, edition, input, at, last, parse);
+}
+
+fn consumePlain(a: A, kind: Fragment, edition: ids.Edition, input: View, at: u32, last: u32, parse: ?Parser) !?u32 {
     const mode: entry.Entry = switch (kind) {
         .ident, .lifetime => return at + 1,
         .tt => switch (input.tokens.tags[at]) {
@@ -416,7 +432,7 @@ test "rust.names NFA empty nested captures, separator forks and local ambiguity"
         const frag = caps.get(name, &.{ 1, 1 }).?.fragment;
         try t.expectEqual(3, frag.end - frag.start);
     }
-    for ([_][]const u8{ "$($e:expr)*", "$p:pat |", "$x:ty $(,)? @" }) |src| {
+    for ([_][]const u8{ "$($e:expr)* @", "$p:pat |", "$x:ty $(,)? @" }) |src| {
         const invalid = try tt.lex(a, symbols, src, .rust2021);
         try t.expectError(error.InvalidFragmentFollower, compile(a, invalid, 0, @intCast(invalid.tokens.tags.len - 1)));
     }

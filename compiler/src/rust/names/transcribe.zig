@@ -27,7 +27,7 @@ const Error = A.Error || error{
 pub fn run(a: A, template: View, start: u32, end: u32, input: View, captures: matching.Captures, context: ids.Context) Error!Tokens {
     if (start > end or end >= template.tokens.tags.len) return error.InvalidTemplate;
     var state: State = .{ .a = a, .template = template, .input = input, .captures = captures, .context = context };
-    try state.emit(start, end, 0);
+    try state.emit(start, end, 0, 0);
     try state.append(.eof, .empty, state.mark(end));
     return .{
         .tags = state.rows.items(.tag),
@@ -79,12 +79,14 @@ const State = struct {
         return s.intern(s.template.word(i));
     }
 
-    fn emit(s: *State, first: u32, end: u32, depth: usize) Error!void {
+    fn emit(s: *State, first: u32, end: u32, depth: usize, enclosing_call: u32) Error!void {
+        var call_end = enclosing_call;
         const tags = s.template.tokens.tags;
         try s.charge(end - first);
         var i = first;
         while (i < end) {
             if (tags[i] != .dollar) {
+                if (i >= call_end and i > first and tags[i - 1] == .bang and (tags[i] == .l_paren or tags[i] == .l_bracket or tags[i] == .l_brace)) call_end = s.template.mate[i];
                 try s.literal(i);
                 i += 1;
                 continue;
@@ -120,7 +122,7 @@ const State = struct {
                     for (0..n) |k| {
                         if (k > 0 and sep != op) try s.literal(sep);
                         s.indices[depth] = @intCast(k);
-                        try s.emit(i + 1, close, depth + 1);
+                        try s.emit(i + 1, close, depth + 1, call_end);
                     }
                     i = op;
                 },
@@ -128,7 +130,7 @@ const State = struct {
                     const name = try s.nameAt(i);
                     if (s.captures.get(name, s.indices[0..depth])) |value| {
                         switch (value) {
-                            .fragment => |fragment| try s.splice(fragment, i),
+                            .fragment => |fragment| try s.splice(fragment, i, i < call_end),
                             .count => return error.MetavariableStillRepeating,
                         }
                     } else {
@@ -142,23 +144,26 @@ const State = struct {
         }
     }
 
-    fn splice(s: *State, f: anytype, i: u32) Error!void {
-        // A visibility in front of an item is part of that item. In another
-        // macro's argument list it must still match as one nonterminal.
-        const opaque_group = switch (f.kind) {
+    fn splice(s: *State, f: anytype, i: u32, forwarded: bool) Error!void {
+        // Macro arguments preserve nonterminals. In ordinary syntax only
+        // precedence-sensitive fragments still require invisible parentheses.
+        const grouped = switch (f.kind) {
             .tt, .lifetime, .ident => false,
-            .vis => switch (s.template.tokens.tags[i + 1]) {
-                .kw_struct, .kw_enum, .kw_union, .kw_fn, .kw_mod, .kw_type, .kw_const, .kw_static, .kw_trait, .kw_use, .kw_unsafe, .kw_extern => false,
-                else => true,
-            },
-            .expr, .expr_2021, .ty, .pat, .pat_param, .stmt, .block, .path, .meta, .literal, .item => true,
+            .expr, .expr_2021, .ty, .pat, .pat_param => true,
+            .vis, .stmt, .block, .path, .meta, .literal, .item => forwarded,
         };
-        if (opaque_group) try s.append(.open_none, .empty, s.mark(i));
-        var k = f.start;
-        while (k < f.end) : (k += 1) {
+        var start = f.start;
+        var end = f.end;
+        if (f.kind != .tt and start < end and s.input.tokens.tags[start] == .open_none and s.input.mate[start] == end - 1) {
+            start += 1;
+            end -= 1;
+        }
+        if (grouped) try s.append(.open_none, .empty, s.mark(i));
+        var k = start;
+        while (k < end) : (k += 1) {
             try s.append(s.input.tokens.tags[k], s.input.tokens.text[k], s.input.origin(k));
         }
-        if (opaque_group) try s.append(.close_none, .empty, s.mark(i));
+        if (grouped) try s.append(.close_none, .empty, s.mark(i));
     }
 
     fn iterations(s: *State, first: u32, end: u32, depth: usize) Error!u32 {
@@ -316,4 +321,32 @@ test "rust.names transcribe nested repetition, counts, identifier construction a
     }
     const bad = try tt.lex(a, symbols, "$($x)*", .rust2021);
     try t.expectError(error.MetavariableStillRepeating, run(a, bad, 0, @intCast(bad.tokens.tags.len - 1), input, captures, context));
+}
+
+test "rust.names forward nonterminals and desugar documentation before matching" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const symbols = try a.create(tt.Symbols);
+    try symbols.init(a);
+    defer symbols.deinit();
+
+    const parse = @import("../syntax/parse.zig").parse;
+    const pattern = try tt.lex(a, symbols, "$( #[$m:meta] )* $v:vis fn $n:ident() $b:block $( $t:ty )*", .rust2021);
+    const matcher = try matching.compile(a, pattern, 0, @intCast(pattern.tokens.tags.len - 1));
+    const forward = try tt.lex(a, symbols, "again! { $(#[$m])* $v fn $n() $b $($t)* }", .rust2021);
+    const output = try tt.lex(a, symbols, "$(#[$m])* $v fn $n() $b", .rust2021);
+    for ([_][]const u8{ "/// xyz\npub fn f() {} u8 i8", "#[allow(dead_code)] fn g() {}" }) |source| {
+        const raw = try tt.lex(a, symbols, source, .rust2021);
+        const input = try tt.macroInput(a, raw, 0, @intCast(raw.tokens.tags.len - 1));
+        const first = (try matcher.match(a, input.view, input.start, input.end, parse)).?;
+        const nested = try run(a, forward, 0, @intCast(forward.tokens.tags.len - 1), input.view, first, @fromBackingInt(1));
+        const view = try tt.index(a, symbols, nested, @fromBackingInt(1));
+        const second = (try matcher.match(a, view, 3, view.mate[2], parse)).?;
+        const result = try run(a, output, 0, @intCast(output.tokens.tags.len - 1), view, second, @fromBackingInt(2));
+        const parsed = try parse(a, &result, .items, 0);
+        try t.expectEqual(0, parsed.tree.errors.items.len);
+        try t.expectEqual(1, parsed.tree.as(.root, .none).items.len);
+    }
 }

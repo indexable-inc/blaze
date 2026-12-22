@@ -171,3 +171,54 @@ test "rust.names token tree indexes both directions and keeps token provenance" 
     try t.expectError(error.MismatchedDelimiter, lex(a, syms, "([)]", .rust2021));
     try t.expectError(error.UnclosedDelimiter, lex(a, syms, "{[]", .rust2021));
 }
+
+const Input = struct { view: View, start: u32, end: u32 };
+
+/// Doc comments are attributes by the time a declarative matcher sees them.
+pub fn macroInput(a: A, v: View, first: u32, last: u32) !Input {
+    const tags = v.tokens.tags[first..last];
+    const outer = std.mem.countScalar(Tag, tags, .doc_outer);
+    const inner = std.mem.countScalar(Tag, tags, .doc_inner);
+    if (outer + inner == 0) return .{ .view = v, .start = first, .end = last };
+    const count = @as(u64, tags.len) + 5 * @as(u64, outer) + 6 * @as(u64, inner);
+    if (count >= std.math.maxInt(u32)) return error.InvalidTokenBuffer;
+    var rows: std.MultiArrayList(struct { tag: Tag, text: ids.Symbol, origin: Tokens.Origin }) = .empty;
+    try rows.ensureTotalCapacity(a, @intCast(count + 1));
+    const doc = try v.symbols.intern("doc");
+    var i = first;
+    while (i < last) : (i += 1) {
+        const tag = v.tokens.tags[i];
+        var origin = v.origin(i);
+        if (tag != .doc_outer and tag != .doc_inner) {
+            rows.appendAssumeCapacity(.{ .tag = tag, .text = v.tokens.text[i], .origin = origin });
+            continue;
+        }
+        const comment = v.word(i);
+        if (comment.len < 3) return error.InvalidDocComment;
+        const end = if (comment[1] == '*') comment.len -| 2 else comment.len;
+        if (end < 3) return error.InvalidDocComment;
+        const body = comment[3..end];
+        var string: std.ArrayList(u8) = .empty;
+        defer string.deinit(a);
+        try string.append(a, '"');
+        for (body, 0..) |b, j| {
+            if (b == '\r' and j + 1 < body.len and body[j + 1] == '\n') continue;
+            if (b == '\\' or b == '"') try string.append(a, '\\');
+            try string.append(a, b);
+        }
+        try string.append(a, '"');
+        const literal = try v.symbols.intern(string.items);
+        origin.joint = false;
+        for ([_]Tag{ .pound, .bang, .l_bracket, .ident, .eq, .str_lit, .r_bracket }) |k| {
+            if (k == .bang and tag == .doc_outer) continue;
+            rows.appendAssumeCapacity(.{ .tag = k, .text = switch (k) {
+                .ident => doc,
+                .str_lit => literal,
+                else => .empty,
+            }, .origin = origin });
+        }
+    }
+    rows.appendAssumeCapacity(.{ .tag = .eof, .text = .empty, .origin = v.origin(last) });
+    const result = try index(a, v.symbols, .{ .tags = rows.items(.tag), .text = rows.items(.text), .origin = rows.items(.origin), .edition = v.tokens.edition }, v.buffer);
+    return .{ .view = result, .start = 0, .end = @intCast(count) };
+}
