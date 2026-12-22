@@ -156,25 +156,29 @@ pub const all = [_]Program{
     },
     .{ .name = "variadic", .body =
     \\use core::ffi::{c_char, c_double, c_int};
-    \\unsafe extern "C" { fn snprintf(b: *mut c_char, n: usize, f: *const c_char, ...) -> c_int; fn abs(x: c_int) -> c_int; }
-    \\type Print = unsafe extern "C" fn(*mut c_char, usize, *const c_char, ...) -> c_int;
-    \\fn hash(b: &[u8; 64]) -> u32 {
-    \\    let mut h = 0u32;
-    \\    let mut i = 0;
-    \\    while i < 64 { h = h.wrapping_mul(31) ^ unsafe { *b.as_ptr().add(i) } as u32; i += 1; }
-    \\    h
+    \\unsafe extern "C" {
+    \\    fn snprintf(b: *mut c_char, n: usize, f: *const c_char, ...) -> c_int;
+    \\    fn sscanf(b: *const c_char, f: *const c_char, ...) -> c_int;
+    \\    fn strcmp(a: *const c_char, b: *const c_char) -> c_int;
+    \\    fn abs(x: c_int) -> c_int;
     \\}
+    \\type Print = unsafe extern "C" fn(*mut c_char, usize, *const c_char, ...) -> c_int;
+    \\fn text<const N: usize>(b: &'static [u8; N]) -> *const c_char { b as *const [u8; N] as *const c_char }
     \\fn run() -> i32 {
-    \\    let (mut a, mut b) = ([0u8; 64], [0u8; 64]);
+    \\    let mut a = [0u8; 64];
+    \\    let to: *mut c_char = a.as_mut_ptr().cast();
     \\    let print: Print = snprintf;
     \\    let magnitude: unsafe extern "C" fn(c_int) -> c_int = abs;
     \\    let half: c_double = 0.5;
-    \\    let h = unsafe {
-    \\        let n = snprintf(a.as_mut_ptr().cast(), 64, c"%d %s %.3f %lld %d %d %d %d %.1f".as_ptr(), -5, c"ab".as_ptr(), 2.5, 1i64 << 40, 1, 2, 3, 4, 9.5);
-    \\        let m = print(b.as_mut_ptr().cast(), 64, c"%x-%.1f".as_ptr(), 77u32, half);
-    \\        hash(&a) ^ hash(&b).rotate_left(5) ^ n as u32 ^ (m as u32) << 9 ^ (magnitude(-9) as u32) << 13
-    \\    };
-    \\    ((h ^ h >> 8 ^ h >> 16) & 255) as i32
+    \\    let (mut x, mut y) = (0i32, 0f64);
+    \\    unsafe {
+    \\        let n = snprintf(to, 64, text(b"%d %s %.3f %lld %d %d %d %d %.1f\0"), -5, text(b"ab\0"), 2.5, 1i64 << 40, 1, 2, 3, 4, 9.5);
+    \\        let first = strcmp(to, text(b"-5 ab 2.500 1099511627776 1 2 3 4 9.5\0")) == 0;
+    \\        let m = print(to, 64, text(b"%x-%.1f\0"), 77u32, half);
+    \\        let second = strcmp(to, text(b"4d-0.5\0")) == 0;
+    \\        let read = sscanf(to, text(b"%x-%lf\0"), &mut x, &mut y);
+    \\        (n ^ m << 1 ^ (first as i32) << 5 ^ (second as i32) << 6 ^ magnitude(-x) ^ read << 3 ^ ((y == 0.5) as i32) << 7) & 255
+    \\    }
     \\}
     },
     .{ .name = "bits", .body =
