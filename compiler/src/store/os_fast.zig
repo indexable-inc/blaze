@@ -194,6 +194,9 @@ pub const Win = struct {
     pub extern "kernel32" fn CreateFileMappingW(file: Handle, attrs: ?*anyopaque, protect: u32, high: u32, low: u32, name: ?[*:0]const u16) callconv(.winapi) ?Handle;
     pub extern "kernel32" fn VirtualFree(address: [*]u8, size: usize, flags: u32) callconv(.winapi) i32;
     pub extern "kernel32" fn UnmapViewOfFile(address: [*]u8) callconv(.winapi) i32;
+    pub extern "kernel32" fn TlsAlloc() callconv(.winapi) u32;
+    pub extern "kernel32" fn TlsFree(u32) callconv(.winapi) i32;
+    pub extern "kernel32" fn TlsSetValue(u32, ?*anyopaque) callconv(.winapi) i32;
 };
 
 // Darwin statfs64 has 72 bytes before f_fstypename, Linux starts with

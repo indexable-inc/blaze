@@ -170,6 +170,7 @@ pub fn declarative(c: *Crate, d: Def, source: tt.View, raw_first: u32, raw_last:
     const body = switch (node) {
         .item_macro_rules => |x| x.body,
         .item_macro => |x| x.body,
+        .item_fn => return error.MissingMacroOutput,
         else => return error.NotDeclarativeMacro,
     };
     var i = @backingInt(body.start);

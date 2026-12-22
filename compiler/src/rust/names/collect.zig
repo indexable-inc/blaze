@@ -113,8 +113,9 @@ fn bang(c: *const Crate, p: Place) struct { path: tree.Index, args: tree.Range }
 
 /// The scope of a block that declares items, itself or through the macros it
 /// calls as statements. Those are expanded here, so that every item of the
-/// block sees what they declare.
-pub fn block(c: *Crate, owner: Def, at: Place, list: tree.List) !Def {
+/// block sees what they declare. `around` knows the macros of the blocks around
+/// this one, up to here: their own sites say nothing of where in them this block is.
+pub fn block(c: *Crate, owner: Def, at: Place, list: tree.List, around: *@import("late.zig").Walk) !Def {
     const buf = at.buffer;
     // A macro can emit another function containing the same invocation.
     // The late queue resets its walk depth at each function.
@@ -131,7 +132,7 @@ pub fn block(c: *Crate, owner: Def, at: Place, list: tree.List) !Def {
     const d = try c.add(.{ .kind = .module, .name = .empty, .parent = owner, .place = at, .vis = .{ .restricted = outer } }, .{});
     try c.table.block(d, outer);
     const ctx: Context = .{ .parent = d, .scope = d, .dir = Dir.root(c.sources()[@backingInt(source)].from.file) };
-    var w: Walk = .{ .c = c, .boundary = d };
+    var w: Walk = .{ .c = c, .boundary = d, .around = around };
     try w.statements(ctx, buf, list);
     try settle(&w);
     return d;
@@ -139,6 +140,7 @@ pub fn block(c: *Crate, owner: Def, at: Place, list: tree.List) !Def {
 
 const Walk = struct {
     boundary: Def = .none,
+    around: ?*@import("late.zig").Walk = null,
     c: *Crate,
     prelude: ?Place = null,
     guarded: List(?Guarded) = .empty,
@@ -256,6 +258,7 @@ const Walk = struct {
                 const call: Pending = .{ .snapshot = c.current, .ctx = ctx, .place = p, .segments = seg, .global = path.global == .yes };
                 if (seg.len == 1 and !call.global and !isOpaque(c, p, x.path)) {
                     if (w.lookup(seg[0])) |d| return w.expand(call, d);
+                    if (w.around) |body| if (body.localMacro(p, x.path)) |d| return w.expand(call, d);
                     // A late block starts after the module's textual scope closed.
                     if (w.boundary != Def.none) if (c.textual(w.boundary, seg[0])) |d| return w.expand(call, d);
                 }
@@ -298,7 +301,11 @@ const Walk = struct {
                 try c.table.define(scope, .types, name, d, vis);
             },
             .struct_, .union_, .variant, .type_alias, .trait_alias, .foreign_type => try c.table.define(scope, .types, name, d, vis),
-            .fn_, .static, .const_ => try c.table.define(scope, .values, name, d, vis),
+            .fn_, .static, .const_ => {
+                try c.table.define(scope, .values, name, d, vis);
+                // Other crates import and call it by this name. What a call becomes is not known here.
+                if (kind == .fn_) if (m.procedural) |as| try c.table.define(scope, .macros, if (as == .empty) name else as, d, vis);
+            },
             .assoc_type, .assoc_fn, .assoc_const => if (parent.kind == .trait) try c.table.define(scope, if (kind == .assoc_type) .types else .values, name, d, vis),
             .param_lifetime, .param_const, .param_type => try c.params.put(c.work, .{ .owner = ctx.parent, .name = name }, d),
             .macro => {

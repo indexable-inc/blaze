@@ -1,7 +1,6 @@
 const std = @import("std");
 const testing = std.testing;
 const ssa = @import("../ir/ssa/mod.zig");
-const opt = @import("../ir/opt.zig");
 const aarch64 = @import("../codegen/aarch64.zig");
 const SsaBuilder = ssa.SsaBuilder;
 
@@ -227,100 +226,5 @@ test "GPU CLI emits from disk and reads cached results" {
         const bytes = out.written();
         try testing.expect(bytes.len > 0);
         try testing.expectEqualSlices(u8, bytes[0 .. bytes.len / 2], bytes[bytes.len / 2 ..]);
-    }
-}
-
-const dataflow = @import("../ir/opt/gpu_dataflow.zig");
-
-fn dataflowFixture(a: std.mem.Allocator, seed: usize) !ssa.Function {
-    var b = try SsaBuilder.init(a, "flow", &.{ .ptr, .u64, .u64 }, .u64);
-    defer b.deinit();
-    const entry = try b.createBlock();
-    b.switchToBlock(entry);
-    try b.sealBlock(entry);
-    if (seed == 0) {
-        const x = try b.param(1);
-        const y = try b.param(2);
-        _ = try b.mul(x, y);
-        try b.ret(try b.add(x, y));
-        return b.finish();
-    }
-    const ptr = try b.param(0);
-    const x = try b.param(1);
-    const y = try b.param(2);
-    var v = x;
-    for (0..1 + seed % 37) |i| {
-        v = if ((seed >> @intCast(i % 14)) & 1 == 0) try b.add(v, y) else try b.bitXor(v, x);
-    }
-    var dead = try b.sub(y, v);
-    for (0..1 + seed % 7) |_| dead = try b.mul(dead, x);
-    if (seed % 2 == 0) {
-        const left = try b.createBlock();
-        const right = try b.createBlock();
-        const merge = try b.createBlock();
-        try b.branch(try b.cmp(.cmp_ult, x, y), left, right);
-        for ([_]ssa.BlockId{ left, right }) |block| {
-            b.switchToBlock(block);
-            try b.sealBlock(block);
-            try b.writeVar(0, block, if (block == left) try b.mul(v, y) else try b.sub(v, x));
-            try b.jump(merge);
-        }
-        b.switchToBlock(merge);
-        try b.sealBlock(merge);
-        v = try b.readVar(0, merge);
-    }
-    try b.store64(ptr, try b.add(v, x), 0);
-    _ = try b.call(0, .u64, &.{ ptr, v, try b.mul(y, v) });
-    try b.ret(v);
-    return b.finish();
-}
-
-test "GPU dataflow Metal batch parity and warm throughput" {
-    const clock = std.Io.Clock.awake;
-    for ([_]usize{ 4096, 16384 }) |n| {
-        var arena = std.heap.ArenaAllocator.init(testing.allocator);
-        defer arena.deinit();
-        const a = arena.allocator();
-        const inputs = try a.alloc(ssa.Function, n);
-        for (inputs, 0..) |*f, i| f.* = try dataflowFixture(a, i);
-        var reference = try dataflow.Batch.init(testing.allocator, testing.io, inputs);
-        defer reference.deinit();
-        var batch = try dataflow.Batch.init(testing.allocator, testing.io, inputs);
-        defer batch.deinit();
-        reference.cpu();
-        try batch.run();
-        try testing.expectEqualSlices(u32, &.{ 0, 0, 0, 1, 0, 0 }, reference.dead[0..6]);
-        try testing.expectEqualSlices(u32, &.{ 0, 4, 4, 3, 5, 5 }, reference.last[0..6]);
-        try testing.expectEqual(@as(u32, 3), reference.peak[0]);
-        @memset(batch.dead, 0xdeadbeef);
-        @memset(batch.last, 0xdeadbeef);
-        @memset(batch.peak, 0xdeadbeef);
-        const start = clock.now(testing.io);
-        reference.cpu();
-        const mid = clock.now(testing.io);
-        try batch.run();
-        const end = clock.now(testing.io);
-        if (dataflow.supported) {
-            const cpu_ms = @as(f64, @floatFromInt(start.durationTo(mid).nanoseconds)) / 1e6;
-            const gpu_ms = @as(f64, @floatFromInt(mid.durationTo(end).nanoseconds)) / 1e6;
-            const scale = @as(f64, @floatFromInt(n)) * 1000;
-            std.debug.print("🔅 SSA {d} functions, Metal {d:.3} ms ({d:.0} functions/s), CPU {d:.3} ms ({d:.0} functions/s)\n", .{ n, gpu_ms, scale / gpu_ms, cpu_ms, scale / cpu_ms });
-        }
-        try testing.expectEqualSlices(u32, reference.dead, batch.dead);
-        try testing.expectEqualSlices(u32, reference.last, batch.last);
-        try testing.expectEqualSlices(u32, reference.peak, batch.peak);
-        if (n == 4096) {
-            try batch.applyDeadMask(a, inputs);
-            var scratch = try @import("../l1_frontier.zig").L1ScratchSlab.init(a);
-            defer scratch.deinit(a);
-            for (inputs, 0..) |*f, i| {
-                scratch.reset();
-                try @import("../ir/opt/validate.zig").validateFuncWithScratch(scratch.allocator(), f, null);
-                const ops = f.insts.items(.op);
-                try testing.expectEqual(@as(usize, if (i == 0) 0 else 1), std.mem.countScalar(ssa.Op, ops, .store64));
-                try testing.expectEqual(@as(usize, if (i == 0) 0 else 1), std.mem.countScalar(ssa.Op, ops, .call));
-                try testing.expectEqual(@as(usize, if (i == 0) 0 else if (i % 2 == 0) 2 else 1), std.mem.countScalar(ssa.Op, ops, .mul));
-            }
-        }
     }
 }

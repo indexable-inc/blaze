@@ -101,6 +101,9 @@ const Path = struct {
 };
 const End = union(enum) { cut, ret, trap: u32 };
 const Outcome = union(enum) { next, branch: struct { when: Condition, target: u32 }, end: End };
+const thread_kind = std.meta.fieldIndex(check.Patches, "thread_addr").?;
+/// Registers that a thread-local's address may change apart from x0: x16, x17, x30, and the vectors from 16 up.
+const thread_lost: u64 = 1 << 16 | 1 << 17 | 1 << 30 | @as(u64, 0xffff_0000) << check.FP;
 const Note = union(enum) { call: u32, address: struct { rd: u8, kind: u32, value: u32 } };
 
 pub fn prove(a: Allocator, in: Input) Error!void {
@@ -223,8 +226,8 @@ const Check = struct {
         @memset(out, null);
         inline for (@typeInfo(check.Patches).@"struct".field_names, 0..) |name, kind| {
             for (@field(prog.patches, name)) |p| {
-                // A direct call is one reserved word, an address is two.
-                const size: u32 = if (kind == 0) 1 else 2;
+                // A direct call is one reserved word, an address is two, a thread-local's is four.
+                const size: u32 = if (kind == 0) 1 else if (kind == thread_kind) 4 else 2;
                 if (p.pos + size > prog.words.len) return c.fail(.wrong_patch);
                 for (p.pos..p.pos + size) |i| if (prog.words[i] != NOP or out[i] != null) return c.fail(.wrong_patch);
                 @memset(out[p.pos..][0..size], if (kind == 0) .{ .call = p.value } else .{ .address = .{ .rd = p.rd, .kind = kind, .value = p.value } });
@@ -268,8 +271,18 @@ const Check = struct {
         s.pos = pos + 1;
         if (c.notes[@intFromBool(new)][pos]) |n| switch (n) {
             .address => |v| {
-                set(s, v.rd, try c.term(.{ .tag = .symbol, .a = v.kind, .b = v.value }));
+                const symbol = try c.term(.{ .tag = .symbol, .a = v.kind, .b = v.value });
                 s.pos = pos + 2;
+                if (v.kind == thread_kind) {
+                    s.pos = pos + 4;
+                    s.r[FLAGS] = try c.term(.{ .tag = .after, .a = symbol, .b = s.r[FLAGS], .k = FLAGS });
+                    var lost = thread_lost;
+                    while (lost != 0) : (lost &= lost - 1) {
+                        const r = @ctz(lost);
+                        s.r[r] = try c.term(.{ .tag = .after, .a = symbol, .b = s.r[r], .k = r });
+                    }
+                }
+                set(s, v.rd, symbol);
                 return .next;
             },
             .call => |callee| {
@@ -602,6 +615,7 @@ const Check = struct {
         }
         if (c.notes[0][pos]) |n| if (n == .address) {
             writes |= bit(n.address.rd);
+            if (n.address.kind == thread_kind) writes |= @as(Mask, thread_lost) | 1 << FLAGS;
         };
         b.gen |= reads & ~b.kill;
         b.kill |= writes;

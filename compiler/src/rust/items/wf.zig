@@ -263,9 +263,8 @@ fn Checker(comptime Q: type) type {
                     const items = c.ts.items(x.args);
                     for (items) |arg| try c.type_(arg.term());
                     const tr = if (tag == .is_trait) x.trait else c.q.parent(x.def) orelse return error.MissingProjectionParent;
-                    const n = (try c.q.generics(tr)).count();
                     if (tag == .is_trait) if (c.q.kind(tr) == .trait_alias) return;
-                    const args = if (n == items.len) x.args else try c.ts.list(items[0..n]);
+                    const args = try query.front(c.q, c.ts, tr, x.args);
                     for (try c.q.predicates(tr)) |need| try c.declared(need, args);
                     if (tag == .is_projection) try c.type_(x.term.term());
                 },
@@ -296,7 +295,7 @@ fn Checker(comptime Q: type) type {
                     // The new goal has a binder of its own, which would catch the lifetime.
                     if (x.kind == .projection and c.ts.flags(x.args).outer == 0) {
                         const tr = c.q.parent(x.def) orelse return error.MissingProjectionParent;
-                        const args = try c.ts.list(c.ts.items(x.args)[0..(try c.q.generics(tr)).count()]);
+                        const args = try query.front(c.q, c.ts, tr, x.args);
                         try c.prove(try c.ts.make(.{ .is_trait = .{ .regions = 0, .trait = tr, .args = args, .polarity = .positive, .constness = .not } }));
                     }
                 },

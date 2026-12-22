@@ -27,6 +27,9 @@ pub const Table = struct {
     /// The terms compared here lost their regions, as in a body. A declared
     /// `'static` then compares as erased, and whoever relies on it owes it.
     erased: bool = false,
+    /// The crate whose source is checked. An impl that it cannot see settles nothing there. Null when
+    /// instances from every crate meet, as in codegen.
+    home: ?@import("../ids.zig").Crate = null,
     universe: u32 = 0,
     rows: std.MultiArrayList(Row) = .empty,
     log: std.ArrayList(Undo) = .empty,

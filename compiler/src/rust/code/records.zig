@@ -94,7 +94,7 @@ pub const Record = struct {
     pub fn split(rec: Record, c: *C, dest: Slot, v: V) !void {
         var parts: [2]V = @splat(ssa.NONE);
         for (rec.fields, rec.info.offsets, 0..) |field, off, i| {
-            const int = if (field == ty.Ty.prim(.f32)) lower.Integer{ .bits = 32 } else try lower.Integer.of(c.ts, field);
+            const int: lower.Integer = if (field == ty.Ty.prim(.f32)) .{ .bits = 32 } else if (@import("places.zig").pointer(c.ts, field)) .{ .bits = 64 } else try lower.Integer.of(c.ts, field);
             parts[i] = try int.narrow(c.b, try c.b.lsr(v, try c.b.constU64(off * 8)));
         }
         try values.put(c, dest, if (rec.fields.len == 1) .{ .word = parts[0] } else .{ .pair = .{ .lo = parts[0], .hi = parts[1] } });

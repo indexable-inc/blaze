@@ -5,6 +5,7 @@ const Symbols = @import("../../symbols.zig").Symbols;
 const typed = @import("../../body/typed.zig");
 const lower = @import("../../body/lower/mod.zig").lower;
 const check = @import("../../body/check/mod.zig").check;
+const Rows = @import("../programs.zig").Rows;
 
 test "rust.body source to erased columns and rustc UI codes" {
     const t = std.testing;
@@ -51,6 +52,12 @@ test "rust.body source to erased columns and rustc UI codes" {
         .{ "fn f(x:[u8;2]){let [a]=x;}", .array_pattern_length },
         .{ "fn f(x:[u8;2]){let [a,b,c,..]=x;}", .array_pattern_minimum },
         .{ "fn f(x:u8){let [a]=x;}", .expected_sequence },
+        // A pattern without a rest says how long an array of unknown length is.
+        .{ "fn f()->u8{let [a,b]=some();a+b} fn some<const N:usize>()->[u8;N]{loop{}}", null },
+        .{ "fn f(){let [a,b]=same([1u8;3]);} fn same<const N:usize>(x:[u8;N])->[u8;N]{x}", .array_pattern_length },
+        .{ "fn f(){let [a,..]:[u8;_]=some();} fn some<const N:usize>()->[u8;N]{loop{}}", .array_pattern_open },
+        .{ "fn f<const N:usize>(x:[u8;N]){let [a]=x;}", .mismatched_types },
+        .{ "fn f<const N:usize>(x:[u8;N]){let [a,..]=x;}", .array_pattern_open },
         .{ "fn f()->S{S{x:1,x:2}}struct S{x:u8}", .duplicate_field },
         .{ "fn f()->u8{let [a,b]=pair::<2>();a+b} fn pair<const N:usize>()->[u8;N]{[1;N]}", null },
         .{ "fn f(a:&[u8;2],b:&[u8;3]){let _: &[&[u8]]=&[a,b];}", null },
@@ -68,6 +75,12 @@ test "rust.body source to erased columns and rustc UI codes" {
         .{ "fn f()->usize {g as usize} fn g(){}", null },
         .{ "fn f(x:fn())->*mut () {x as *mut ()}", null },
         .{ "fn f()->fn(u8)->u8 { (|x:u8| x) as fn(u8)->u8 }", null },
+        // The pointer that a later use asks for says what the function's own argument is.
+        .{ "fn f()->fn(u8)->u8{g as _} fn g<T>(x:T)->T{x} #[lang=\"sized\"] trait Z{}", null },
+        .{ "fn f()->S{let p=g as _; S{p}} struct S{p:fn(u8)->u8} fn g<T>(x:T)->T{x} #[lang=\"sized\"] trait Z{}", null },
+        .{ "fn f()->S{let p=(|x| x) as _; S{p}} struct S{p:fn(u8)->u8}", null },
+        .{ "fn f()->S{let p=g as _; S{p}} struct S{p:fn(u8)->u16} fn g<T>(x:T)->T{x} #[lang=\"sized\"] trait Z{}", .mismatched_types },
+        .{ "fn f(){let p=g as _;} fn g(){}", .type_annotations_needed },
         .{ "fn f()->[u8;2*2]{[1,2,3,4]}", null },
         .{ "fn f()->[u8;2*2]{[1,2,3]}", .mismatched_types },
         .{ "fn f(x:[u8;4])->[u8;4]{same::<{2*2}>(x)} fn same<const N:usize>(x:[u8;N])->[u8;N]{x}", null },
@@ -83,6 +96,10 @@ test "rust.body source to erased columns and rustc UI codes" {
         .{ "fn f(x:&[bool]) {match x {[]=>(),[true,..]=>(),[..,false]=>()}}", .non_exhaustive },
         .{ "fn f(p:(bool,u8))->u8 {let g=||{let (_,last)=p;last};g()}", null },
         .{ "fn f(p:P)->u8 {let g=||{let P{last,..}=p;last};g()} struct P{first:bool,last:u8}", null },
+        // An overloaded dereference borrows the whole field, and a box is a place of its own.
+        .{ "fn f(p:P)->u16 {let g=||(*p.last).b;g()} #[lang=\"sized\"] trait Z{} struct P{first:bool,last:D} #[lang=\"deref\"] trait Deref{#[lang=\"deref_target\"] type Target; fn deref(&self)->&Self::Target;} struct D(T); struct T{a:u8,b:u16} impl Deref for D{type Target=T;fn deref(&self)->&T{&self.0}}", null },
+        .{ "fn f(p:P)->u16 {let g=||p.last.b;g()} struct P{first:bool,last:D} #[lang=\"deref\"] trait Deref{#[lang=\"deref_target\"] type Target; fn deref(&self)->&Self::Target;} struct D(T); struct T{a:u8,b:u16} impl Deref for D{type Target=T;fn deref(&self)->&T{&self.0}}", null },
+        .{ "fn f(boxed:Box<P>)->u8 {let g=||boxed.v;g()} struct P{a:bool,v:u8} #[lang=\"owned_box\"] struct Box<T>(*const T);", null },
         .{ "fn f(p:P)->fn(){move ||{let _=p;}} struct P;", .mismatched_types },
         .{ "fn f()-><P as A>::X { 5u8 } trait A { type X; } struct P; impl A for P {type X=u8;}", null },
         .{ "fn f(mut a:u8,mut b:u8)->u8 {(a,b)=(b,a); _=b; a}", null },
@@ -119,6 +136,7 @@ test "rust.body source to erased columns and rustc UI codes" {
         .{ "fn f()->u32 { <V as A>::read() } struct V; trait A { fn read()->u32; } impl A for V { fn read()->u32 {1} }", null },
         .{ "fn f(p:P)->u8 { p.1 } struct P(bool,u8);", null },
         .{ "fn f()->u8 { const C:u8=1; C }", null },
+        .{ "fn f(x:V)->u8{x} struct V;", .mismatched_types },
         .{ "fn f()->u8 { macro_rules! put { ($v:ident) => { let $v = 1; } } put!(n); n }", null },
         .{ "fn f()->i32 {true}", .mismatched_types },
         .{ "fn f(){f(1);}", .argument_count },
@@ -144,87 +162,101 @@ test "rust.body source to erased columns and rustc UI codes" {
         .{ "#![blaze::arbitrary_ints] fn f(x:&u24)->u24{x as u24}", .invalid_cast },
         .{ "fn f(x:i32){x();}", .not_callable },
     };
-    for (cases) |case| {
-        errdefer std.debug.print("source: {s}\n", .{case[0]});
-        const Fixture = struct {
-            threadlocal var text: []const u8 = "";
-            fn read(_: std.mem.Allocator, _: []const u8) anyerror![]const u8 {
-                return text;
-            }
-        };
-        Fixture.text = case[0];
-        const names = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "sample", .file = "ui.rs", .read = Fixture.read, .edition = .rust2024 });
-        try t.expectEqual(0, names.faults().len);
-        var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{&names}, &.{names.rows.len}, 1, &rust.mono.above);
-        var q = db.worker(a, 0);
-        try q.buildIndex();
-        var scratch = std.heap.ArenaAllocator.init(t.allocator);
-        defer scratch.deinit();
-        const b = try lower(scratch.allocator(), &names, names.children(names.table.root)[0], symbols);
-        const out = try check(scratch.allocator(), ts, &q, &b, .rust2024);
-        try t.expect(scratch.queryCapacity() < 1024 * 1024);
-        if (case[1]) |code| {
-            try t.expectEqual(1, out.faults.len);
-            try t.expectEqual(code, out.faults[0].code);
-            if (code == .type_annotations_needed) try t.expect(out.faults[0].origin.place.node != b.expr_origins[@backingInt(b.value)].place.node);
-        } else {
-            if (out.faults.len != 0) std.debug.print("{s}\n", .{@tagName(out.faults[0].code)});
-            try t.expectEqual(0, out.faults.len);
-            if (std.mem.indexOf(u8, case[0], "|x:i32|") != null) {
-                try t.expectEqual(1, out.closures.len);
-                const cl = out.closures[0];
-                try t.expectEqual(ty.ClosureKind.fn_, cl.kind);
-                try t.expectEqual(1, cl.captures.len);
-                try t.expectEqual(1, cl.captures[0].path.len);
-                try t.expectEqual(1, cl.captures[0].path[0].field.index);
-                try t.expect(cl.captures[0].mode.by_ref == .shared);
-            }
-            if (std.mem.indexOf(u8, case[0], "shared.0") != null) {
-                const caps = out.closures[0].captures;
-                try t.expectEqual(1, caps.len);
-                try t.expectEqual(1, caps[0].path.len);
-                try t.expect(caps[0].path[0] == .deref);
-            }
-            if (std.mem.indexOf(u8, case[0], "last") != null) {
-                const caps = out.closures[0].captures;
-                try t.expectEqual(1, caps.len);
-                try t.expectEqual(1, caps[0].path.len);
-                try t.expectEqual(1, caps[0].path[0].field.index);
-            }
-            if (std.mem.indexOf(u8, case[0], "mut inc") != null) {
-                try t.expectEqual(ty.ClosureKind.fn_mut, out.closures[0].kind);
-                try t.expect(out.closures[0].captures[0].mode.by_ref == .mutable);
-            }
-            if (std.mem.indexOf(u8, case[0], "let outer") != null) {
-                try t.expectEqual(2, out.closures.len);
-                for (out.closures) |cl| {
-                    try t.expectEqual(1, cl.captures.len);
-                    try t.expectEqual(1, cl.captures[0].path[0].field.index);
-                }
-            }
-            if (std.mem.indexOf(u8, case[0], "p.v.0") != null) {
-                try t.expectEqual(2, out.closures[0].captures[0].path.len);
-            }
-            if (std.mem.indexOf(u8, case[0], "&[u8;4]") != null) {
-                try t.expectEqual(1, out.adjusts.len);
-                try t.expect(out.adjusts[0].kind == .array_to_ptr);
-            }
-            if (std.mem.indexOf(u8, case[0], "[u8;5]") != null) {
-                try t.expect(out.adjusts.len >= 2);
-                try t.expect(out.adjusts[out.adjusts.len - 1].kind == .unsize);
-            }
-            if (std.mem.indexOf(u8, case[0], "&[&[u8]]") != null) {
-                try t.expectEqual(9, out.adjusts.len);
-                for ([_]usize{ 2, 5, 8 }) |idx| try t.expect(out.adjusts[idx].kind == .unsize);
-            }
-            if (std.mem.indexOf(u8, case[0], "x:&[u8;3])->") != null) {
-                try t.expectEqual(3, out.adjusts.len);
-                try t.expect(out.adjusts[2].kind == .unsize);
-            }
-            try t.expectEqual(out.expr_ty.len + 1, out.adjust_at.len);
-            try t.expectEqual(out.adjusts.len, out.adjust_at[out.expr_ty.len]);
-            for ([_][]const ty.Term{ out.expr_ty, out.local_ty, out.pat_ty, out.ty_nodes }) |col| for (col) |v| try t.expect(!v.isLocal() and v == try rust.types.fold.erase(ts, v) and v != ty.Term.err);
+    var rows: Rows = .{};
+    for (cases) |case| judge(&rows, a, symbols, ts, case[0], case[1]) catch |err| rows.wrong(case[0], "the columns that the test names", @errorName(err), "");
+    try rows.end();
+}
+
+/// Checks one source, and what else the row's shape says about the columns.
+fn judge(rows: *Rows, a: std.mem.Allocator, symbols: *Symbols, ts: ty.Types, source: []const u8, want: ?typed.Code) !void {
+    const t = std.testing;
+    const Fixture = struct {
+        threadlocal var text: []const u8 = "";
+        fn read(_: std.mem.Allocator, _: []const u8) anyerror![]const u8 {
+            return text;
         }
+    };
+    Fixture.text = source;
+    const names = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "sample", .file = "ui.rs", .read = Fixture.read, .edition = .rust2024 });
+    try t.expectEqual(0, names.faults().len);
+    var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{&names}, &.{names.rows.len}, 1, &rust.mono.above);
+    var q = db.worker(a, 0);
+    try q.buildIndex();
+    errdefer for (q.faults.items) |f| std.debug.print("item fault: {s}; ", .{f.reason});
+    var scratch = std.heap.ArenaAllocator.init(t.allocator);
+    defer scratch.deinit();
+    const b = try lower(scratch.allocator(), &names, names.children(names.table.root)[0], symbols);
+    const out = try check(scratch.allocator(), ts, &q, &b, .rust2024);
+    try t.expect(scratch.queryCapacity() < 1024 * 1024);
+    const same = if (want) |code| out.faults.len == 1 and out.faults[0].code == code else out.faults.len == 0;
+    if (!same) {
+        const got = if (out.faults.len == 0) "accepted" else @tagName(out.faults[0].code);
+        return rows.wrong(source, if (want) |code| @tagName(code) else "accepted", got, if (out.faults.len > 1) "and more faults" else "");
+    }
+    if (want) |code| {
+        if (code == .type_annotations_needed) try t.expect(out.faults[0].origin.place.node != b.expr_origins[@backingInt(b.value)].place.node);
+    } else {
+        if (std.mem.indexOf(u8, source, "|x:i32|") != null) {
+            try t.expectEqual(1, out.closures.len);
+            const cl = out.closures[0];
+            try t.expectEqual(ty.ClosureKind.fn_, cl.kind);
+            try t.expectEqual(1, cl.captures.len);
+            try t.expectEqual(1, cl.captures[0].path.len);
+            try t.expectEqual(1, cl.captures[0].path[0].field.index);
+            try t.expect(cl.captures[0].mode.by_ref == .shared);
+        }
+        if (std.mem.indexOf(u8, source, "shared.0") != null) {
+            const caps = out.closures[0].captures;
+            try t.expectEqual(1, caps.len);
+            try t.expectEqual(1, caps[0].path.len);
+            try t.expect(caps[0].path[0] == .deref);
+        }
+        if (std.mem.indexOf(u8, source, "last") != null) {
+            const caps = out.closures[0].captures;
+            try t.expectEqual(1, caps.len);
+            try t.expectEqual(1, caps[0].path.len);
+            try t.expectEqual(1, caps[0].path[0].field.index);
+        }
+        if (std.mem.indexOf(u8, source, "last:D") != null) try t.expect(out.closures[0].captures[0].mode.by_ref == .shared);
+        if (std.mem.indexOf(u8, source, "boxed") != null) {
+            const path = out.closures[0].captures[0].path;
+            try t.expectEqual(2, path.len);
+            try t.expect(path[0] == .deref);
+            try t.expectEqual(1, path[1].field.index);
+        }
+        if (std.mem.indexOf(u8, source, "mut inc") != null) {
+            try t.expectEqual(ty.ClosureKind.fn_mut, out.closures[0].kind);
+            try t.expect(out.closures[0].captures[0].mode.by_ref == .mutable);
+        }
+        if (std.mem.indexOf(u8, source, "let outer") != null) {
+            try t.expectEqual(2, out.closures.len);
+            for (out.closures) |cl| {
+                try t.expectEqual(1, cl.captures.len);
+                try t.expectEqual(1, cl.captures[0].path[0].field.index);
+            }
+        }
+        if (std.mem.indexOf(u8, source, "p.v.0") != null) {
+            try t.expectEqual(2, out.closures[0].captures[0].path.len);
+        }
+        if (std.mem.indexOf(u8, source, "&[u8;4]") != null) {
+            try t.expectEqual(1, out.adjusts.len);
+            try t.expect(out.adjusts[0].kind == .array_to_ptr);
+        }
+        if (std.mem.indexOf(u8, source, "[u8;5]") != null) {
+            try t.expect(out.adjusts.len >= 2);
+            try t.expect(out.adjusts[out.adjusts.len - 1].kind == .unsize);
+        }
+        if (std.mem.indexOf(u8, source, "&[&[u8]]") != null) {
+            try t.expectEqual(9, out.adjusts.len);
+            for ([_]usize{ 2, 5, 8 }) |idx| try t.expect(out.adjusts[idx].kind == .unsize);
+        }
+        if (std.mem.indexOf(u8, source, "x:&[u8;3])->") != null) {
+            try t.expectEqual(3, out.adjusts.len);
+            try t.expect(out.adjusts[2].kind == .unsize);
+        }
+        try t.expectEqual(out.expr_ty.len + 1, out.adjust_at.len);
+        try t.expectEqual(out.adjusts.len, out.adjust_at[out.expr_ty.len]);
+        for ([_][]const ty.Term{ out.expr_ty, out.local_ty, out.pat_ty, out.ty_nodes }) |col| for (col) |v| try t.expect(!v.isLocal() and v == try rust.types.fold.erase(ts, v) and v != ty.Term.err);
     }
 }
 

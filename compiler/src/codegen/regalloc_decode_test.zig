@@ -243,6 +243,7 @@ fn apply(in: *Inputs, op: ssa.Op) anyerror!?u32 {
         },
         .str_ptr => try b.strPtr(try m.addRodata(a, "text"), 4),
         .extern_addr => try b.externAddr(try m.internExternSym(a, "symbol")),
+        .thread_addr => try b.threadAddr(0),
         .global_addr => try b.globalAddr(try m.addGlobal(a, "global", 8)),
         .add, .sub, .mul, .udiv, .sdiv, .urem, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .umulh, .adds_c, .subs_b, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => if (ty != .u64) return null else try b.binop(op, ty, try in.x(), try in.y()),
         .fadd, .fsub, .fmul, .fdiv => if (!ty.isFloat()) return null else try b.binop(op, ty, try in.x(), try in.y()),

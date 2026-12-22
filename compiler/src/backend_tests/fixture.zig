@@ -56,8 +56,3 @@ fn optimize(gpa: std.mem.Allocator, module: *Module) !void {
     _ = try opt.optimizeModule(gpa, module);
     try opt.validateModule(gpa, module);
 }
-
-pub fn verifyImage(path: []const u8, expected: u8) !void {
-    try checkSignature(path);
-    try checkExit(&.{path}, expected);
-}

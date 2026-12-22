@@ -16,7 +16,12 @@ const T = ty.Term;
 const Def = ids.Def;
 const Expr = hir.Expr;
 
-pub const Goal = struct { at: Expr, pred: T };
+pub const Goal = struct {
+    at: Expr,
+    pred: T,
+    /// False where another expression owes the same: what the proof ignored about lifetimes is dropped.
+    owes: bool = true,
+};
 
 pub fn environment(c: anytype) !T {
     if (comptime @hasField(@TypeOf(c.*), "env")) if (c.env) |saved| return saved;
@@ -92,7 +97,9 @@ pub fn owed(c: anytype) ![]const typed.Outlives {
     const env = try environment(c);
     for (list) |o| {
         // A region that is still free may be any region, so erasing it is exact.
-        const args = try fold.erase(c.ts, try c.table.resolve(o.args));
+        var args = try fold.erase(c.ts, try c.table.resolve(o.args));
+        // A method's arguments go on after those of its impl or trait, and only `def`'s own name the debt.
+        if (o.def != Def.none) args = try query.front(c.q, c.ts, o.def, args);
         if (args.isLocal()) return error.OutlivesUndecided;
         const index = switch (o.need) {
             .predicate => |i| i,
@@ -104,9 +111,14 @@ pub fn owed(c: anytype) ![]const typed.Outlives {
                 continue;
             },
             .result => {
-                for (try outlives.formed(c.ts, c.q, o.def, comptime @hasDecl(@TypeOf(c.q.*), "adt"))) |b| {
+                // An operator on a place that is changed calls the mutable method in the end (`operator.mutate`).
+                const def = if (o.at) |at| switch (c.b.exprs[@backingInt(at)]) {
+                    .index, .unary => if (c.resolution[@backingInt(at)] == .item) c.resolution[@backingInt(at)].item.def else o.def,
+                    else => o.def,
+                } else o.def;
+                for (try outlives.formed(c.ts, c.q, def, comptime @hasDecl(@TypeOf(c.q.*), "adt"))) |b| {
                     if (try outlives.judge(c.ts, c.q, env, &c.table.closures, try fold.subst(c.ts, b.subject, args), b.bound) == .proved) continue;
-                    try out.put(c.a, .{ .at = o.at orelse return error.OutlivesUnplaced, .def = o.def, .need = .result, .args = args, .subject = .err, .bound = .re_erased }, {});
+                    try out.put(c.a, .{ .at = o.at orelse return error.OutlivesUnplaced, .def = def, .need = .result, .args = args, .subject = .err, .bound = .re_erased }, {});
                     break;
                 }
                 continue;
@@ -280,7 +292,7 @@ fn settle(c: anytype, s: anytype, i: u32) !void {
     const g = c.waits.slots.items[i].goal;
     // What a proof owes belongs to this goal, however often it is proved.
     const mark = c.table.owed.items.len;
-    defer place(c, mark, g.at);
+    defer if (g.owes) place(c, mark, g.at) else c.table.owed.shrinkRetainingCapacity(mark);
     const reads = s.closure_reads;
     const special = try @import("closure.zig").prove(c, s, g.pred);
     if (special != null and special.?.status == .yes) try s.oweGoal(g.pred, false);
@@ -295,9 +307,8 @@ fn settle(c: anytype, s: anytype, i: u32) !void {
             if (c.ts.tag(g.pred) != .is_projection) return c.fault(g.at, .unsatisfied_bound, g.pred, failed);
             const p = c.ts.get(g.pred).is_projection;
             const tr = c.q.parent(p.def) orelse return error.MissingProjectionParent;
-            const n = (try c.q.generics(tr)).count();
             // Without the trait there is no value to disagree with.
-            var goal = c.ts.get(try s.traitGoal(tr, try c.ts.list(c.ts.items(p.args)[0..n]))).is_trait;
+            var goal = c.ts.get(try s.traitGoal(tr, try query.front(c.q, c.ts, tr, p.args))).is_trait;
             goal.regions = p.regions;
             const bound = try c.ts.make(.{ .is_trait = goal });
             const missing = (try s.prove(bound)).status == .no;
@@ -362,11 +373,11 @@ fn expand(c: anytype, s: anytype) !void {
         const g = slot.goal;
         goals.clearRetainingCapacity();
         const mark = c.table.owed.items.len;
-        defer place(c, mark, g.at);
+        defer if (g.owes) place(c, mark, g.at) else c.table.owed.shrinkRetainingCapacity(mark);
         const found = try s.expand(g.pred, &goals) orelse if (try s.split(g.pred, &goals)) solver.Expansion{} else continue;
         slot.state = .done;
         w.live -= 1;
-        for (goals.items) |pred| try c.pending.append(c.a, .{ .at = g.at, .pred = try fold.eraseFree(c.ts, pred) });
+        for (goals.items) |pred| try c.pending.append(c.a, .{ .at = g.at, .pred = try fold.eraseFree(c.ts, pred), .owes = g.owes });
         const value = found.value orelse continue;
         const actual = try deferProjections(c, g.at, try fold.eraseFree(c.ts, value));
         const wanted = try deferProjections(c, g.at, found.expected);
@@ -589,7 +600,7 @@ pub fn call(c: anytype, e: Expr, x: @FieldType(hir.Node, "call"), expected: ?T) 
             inline .closure, .coroutine_closure => |cl| {
                 const found = try c.lambda.get(cl.def);
                 const m: ty.Mutability = if (found.kind == .fn_mut) .mut else .not;
-                if (found.kind != .fn_once) try c.adjust(x.callee, .{ .borrow = .{ .mutability = m, .two_phase = m == .mut } }, try reference(c.ts, callee, m));
+                if (found.kind != .fn_once) try borrowCallee(c, e, x.callee, callee, m);
                 c.resolution[@backingInt(e)] = .{ .item = .{ .def = cl.def, .args = cl.args } };
                 return arguments(c, e, x.args, found.signature.sig, false, 0, expected);
             },
@@ -612,6 +623,14 @@ pub fn call(c: anytype, e: Expr, x: @FieldType(hir.Node, "call"), expected: ?T) 
         }
     }
     return error.CallDerefDepth;
+}
+
+fn borrowCallee(c: anytype, e: Expr, callee: Expr, t: T, m: ty.Mutability) !void {
+    if (comptime @hasField(@TypeOf(c.*), "changes") and @hasField(@TypeOf(c.q.*), "db")) if (m == .mut) {
+        var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try environment(c));
+        try @import("operator.zig").mutate(c, &s, e, callee, c.changes.items.len);
+    };
+    try c.adjust(callee, .{ .borrow = .{ .mutability = m, .two_phase = m == .mut } }, try reference(c.ts, t, m));
 }
 
 fn callable(c: anytype, e: Expr, x: @FieldType(hir.Node, "call"), callee: T, expected: ?T) anyerror!?T {
@@ -650,7 +669,7 @@ fn callable(c: anytype, e: Expr, x: @FieldType(hir.Node, "call"), callee: T, exp
     const args = try c.ts.list(&.{ .of(.ty, callee), .of(.ty, inputs.?) });
     if (kind != .fn_once) {
         const m: ty.Mutability = if (kind == .fn_mut) .mut else .not;
-        try c.adjust(x.callee, .{ .borrow = .{ .mutability = m, .two_phase = m == .mut } }, try reference(c.ts, callee, m));
+        try borrowCallee(c, e, x.callee, callee, m);
     }
     c.resolution[@backingInt(e)] = .{ .item = .{ .def = method_id, .args = args } };
     try bounds(c, e, method_id, args);
@@ -690,11 +709,6 @@ fn implemented(c: anytype, count: usize, callee: T) !?Overloaded {
     return null;
 }
 
-/// Where the next recorded change goes.
-fn changed(c: anytype) usize {
-    return if (comptime @hasField(@TypeOf(c.*), "changes")) c.changes.items.len else 0;
-}
-
 const Method = @FieldType(hir.Node, "method");
 
 const reference = @import("ops.zig").reference;
@@ -702,8 +716,7 @@ const reference = @import("ops.zig").reference;
 pub fn method(c: anytype, e: Expr, x: Method, expected: ?T) anyerror!T {
     if (comptime !@hasDecl(@TypeOf(c.q.*), "inherentImpls")) return error.MethodFacts;
     if (comptime @hasField(@TypeOf(c.q.*), "db")) if (!c.q.db.indexed) return error.MissingImplIndex;
-    const from = changed(c);
-    const sig = try select(c, e, x, try known(c, try c.expr(x.receiver, null)), from);
+    const sig = try select(c, e, x, try known(c, try c.expr(x.receiver, null)));
     return arguments(c, e, x.args, sig, true, try given.implicit(c, c.resolution[@backingInt(e)].item.def), expected);
 }
 
@@ -769,7 +782,7 @@ const Chain = struct {
 };
 
 // Keep the solver and its cache off recursive expression frames.
-fn select(c: anytype, e: Expr, x: Method, initial: T, from: usize) !T {
+fn select(c: anytype, e: Expr, x: Method, initial: T) !T {
     const mark = c.table.owed.items.len;
     defer place(c, mark, e);
     var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try environment(c));
@@ -781,7 +794,7 @@ fn select(c: anytype, e: Expr, x: Method, initial: T, from: usize) !T {
     while (true) {
         if (try pick(c, &s, e, x.name, &chain, &miss)) |found| {
             chain.settle(c, found.depth);
-            return take(c, &s, e, x, chain.items.items[0 .. found.depth + 1], found, from);
+            return take(c, &s, e, x, chain.items.items[0 .. found.depth + 1], found);
         }
         if (!miss.retry()) break;
     }
@@ -817,7 +830,7 @@ fn pick(c: anytype, s: anytype, e: Expr, name: ids.Symbol, chain: *Chain, miss: 
 }
 
 /// Record the steps from the receiver to the method that was found.
-fn take(c: anytype, s: anytype, e: Expr, x: Method, chain: []const T, p: Pick, from: usize) !T {
+fn take(c: anytype, s: anytype, e: Expr, x: Method, chain: []const T, p: Pick) !T {
     const base = chain[chain.len - 1];
     const kind = c.ts.get(base);
     const array: ?T = if (chain.len > 1 and c.ts.tag(chain[chain.len - 2]) == .array) chain[chain.len - 2] else null;
@@ -827,7 +840,7 @@ fn take(c: anytype, s: anytype, e: Expr, x: Method, chain: []const T, p: Pick, f
         else => try @import("operator.zig").step(c, e, x.receiver, base_ty, to, .not),
     };
     const changing = p.step == .mutable or (p.step == .value and kind == .ref and kind.ref.mutability == .mut);
-    if (comptime @hasField(@TypeOf(c.*), "changes")) if (changing) try @import("operator.zig").mutate(c, s, e, x.receiver, from);
+    if (comptime @hasField(@TypeOf(c.*), "changes")) if (changing) try @import("operator.zig").mutate(c, s, e, x.receiver, c.changes.items.len);
     const m = try assoc.attempt(c, s, e, p.target, p.candidate, true, true) orelse return error.MethodProbeChanged;
     if (x.args_generic) |syntax| try c.annotate(try assoc.explicit(c, e, p.candidate.item, m.args, syntax), .{ .args = e });
     switch (p.step) {

@@ -414,12 +414,10 @@ pub const Family = struct {
             parts[child.args] = .of(.ty, try queue.represent(child.locals[0].ty, T.no_args));
             const sig = try ts.make(.{ .sig = .{ .tys = try ts.list(parts), .flags = .{}, .abi = .empty } });
             // A scoring lane drops the parent's arena before visiting the child.
-            var body = child;
-            if (child.promoted.len != 0 or child.asms.len != 0) return error.GapClosureData;
-            inline for (.{ "locals", "blocks", "statements", "statement_origins", "operands", "projections", "targets", "annotations" }) |field| {
-                const slice = @field(child, field);
-                @field(body, field) = try a.dupe(std.meta.Elem(@TypeOf(slice)), slice);
-            }
+            if (child.asms.len != 0) return error.GapClosureData;
+            const promote = @import("../flow/build/promote.zig");
+            var body = try promote.columns(a, child);
+            body.promoted = try promote.Promotions.dupe(a, child.promoted);
             try self.items.put(a, key, .{ .body = body, .signature = sig });
         }
     }
