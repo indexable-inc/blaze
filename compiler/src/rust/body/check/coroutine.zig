@@ -101,7 +101,8 @@ pub fn resultType(c: anytype, x: *const h.Closure, out: *typed.Closure) anyerror
     made.resume_ty = state.resume_ty;
     made.yield_ty = if (state.yielded) state.yield_ty else .unit;
     made.return_ty = c.output;
-    try c.table.coroutines.put(c.table.a, x.def, .{ .kind = state.kind, .resume_ty = made.resume_ty, .yield_ty = made.yield_ty, .output = made.return_ty });
+    for ([_]?Def{ x.def, x.moved }) |name| if (name) |d|
+        try c.table.coroutines.put(c.table.a, d, .{ .kind = state.kind, .resume_ty = made.resume_ty, .yield_ty = made.yield_ty, .output = made.return_ty });
     if (x.kind != .async_closure) {
         out.* = made;
         return value;
