@@ -17,6 +17,7 @@ const defs = @import("defs.zig");
 const tt = @import("tt.zig");
 const imports = @import("imports.zig");
 const modules = @import("modules.zig");
+const files_mod = @import("files.zig");
 const attrs_mod = @import("attrs.zig");
 const builtin = @import("builtin.zig");
 const entry = @import("../syntax/entry.zig");
@@ -46,6 +47,8 @@ pub const Options = struct {
     deps: []const Dependency = &.{},
     prelude: ?Def = null,
     libraries: []const *const Crate = &.{},
+    /// Threads that read and parse this crate's files ahead of its walk.
+    queue: ?*files_mod.Queue = null,
     cfg: @import("cfg.zig").Set = .{},
     env: []const builtin.Env = &.{},
     outputs: []const Proc = &.{},
@@ -64,6 +67,7 @@ pub const Crate = struct {
     /// Both are valid only while the crate is being built.
     scratch: *@import("../scratch.zig").Scratch,
     work: A,
+    files: *files_mod.Files,
     options: Options,
     symbols: *Symbols,
     table: imports.Table,
@@ -385,13 +389,20 @@ pub const Crate = struct {
                 parsed.tree = state.tree;
             }
         }
+        return c.source(.{ .view = tokens, .src = src, .tree = try parsed.tree.exact(c.a, attrs_mod.conditional(&parsed.tree, tokens)), .node = parsed.node }, from);
+    }
+    /// The next buffer of this crate.
+    pub fn source(c: *Crate, parsed: files_mod.Parsed, from: @FieldType(defs.Source, "from")) !Place {
+        var tokens = parsed.view;
+        tokens.buffer = @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));
+        const kept = parsed.tree;
+        const src = parsed.src;
         const p: Place = .{ .buffer = tokens.buffer, .node = parsed.node };
-        const kept = try parsed.tree.exact(c.a, attrs_mod.conditional(&parsed.tree, tokens));
         try c.buffers.append(c.work, .{ .tokens = tokens.tokens, .tree = kept, .from = from });
         try c.data.append(c.work, .{ .tokens = tokens, .src = src });
         try c.owners.addBuffer(c.a, kept.rows.capacity);
         c.bytes += src.len;
-        for (parsed.tree.errors.items) |e| try c.issues.append(c.a, .{ .place = p, .token = e.token, .code = .syntax, .text = e.message });
+        for (kept.errors.items) |e| try c.issues.append(c.a, .{ .place = p, .token = e.token, .code = .syntax, .text = e.message });
         if (from == .call) try c.outputs.put(c.work, from.call, p);
         return p;
     }
@@ -408,6 +419,7 @@ pub const Crate = struct {
         c.frames = .empty;
         c.history = .empty;
         c.scratch = undefined;
+        c.files = undefined;
         c.work = undefined;
     }
     fn finish(c: *Crate) !void {
@@ -478,7 +490,10 @@ pub fn build(a: A, o: Options) !Crate {
     const lane = o.lane orelse &own;
     defer _ = lane.work.reset(.free_all);
     const work = lane.work.allocator();
-    var c: Crate = .{ .a = a, .scratch = &lane.scratch, .work = work, .options = o, .symbols = o.symbols, .table = try .init(work, o.symbols, root, o.edition) };
+    // Another thread may still hold a file of this crate when the crate is done.
+    const files = try a.create(files_mod.Files);
+    files.* = .{ .a = a, .symbols = o.symbols, .edition = o.edition, .cfg = o.cfg, .read = o.read, .queue = o.queue };
+    var c: Crate = .{ .a = a, .scratch = &lane.scratch, .work = work, .files = files, .options = o, .symbols = o.symbols, .table = try .init(work, o.symbols, root, o.edition) };
     c.table.prelude = o.prelude;
     for (o.deps) |dep| {
         const other = dep.crate;
@@ -486,9 +501,10 @@ pub fn build(a: A, o: Options) !Crate {
         try c.table.external(try c.intern(dep.name), other.table.root);
     }
     for (o.outputs) |*out| try c.provided.put(a, out.call, out);
-    const src = try o.read(a, o.file);
-    const v = try tt.lexInto(a, c.scratch.allocator(), o.symbols, src, o.edition);
-    const p = try c.parse(v, src, .{ .file = o.file }, .file);
+    defer files.over.store(true, .monotonic);
+    const first = try files_mod.parse(a, c.scratch, o.symbols, try o.read(a, o.file), o.edition);
+    try files.ask(c.scratch, &first, .root(o.file));
+    const p = try c.source(first, .{ .file = o.file });
     if (c.ast(p.buffer).tag(p.node) != .root) return error.InvalidCrateRoot;
     const node = c.ast(p.buffer).as(.root, p.node);
     const m = try attrs_mod.read(&c, p, node.attrs);

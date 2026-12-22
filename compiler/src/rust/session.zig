@@ -2,6 +2,9 @@
 //! targets, so assign dense crate numbers only as dependencies become ready.
 const std = @import("std");
 const names = @import("names/crate.zig");
+const files = @import("names/files.zig");
+const WorkPool = @import("../fast/work_pool.zig").WorkPool;
+const now = @import("../accel/platform.zig").now;
 const cfg = @import("names/cfg.zig");
 const graph = @import("package/mod.zig");
 const Unit = graph.Unit;
@@ -79,6 +82,30 @@ pub const Session = struct {
         return s;
     }
 
+    /// The crates that can hand a crate its prelude: those given to the session, and the ones among
+    /// its own dependencies.
+    pub fn preludes(s: *const Session, deps: []const names.Dependency) ![]const *const Crate {
+        var out: std.ArrayList(*const Crate) = .empty;
+        try out.appendSlice(s.a, s.libraries);
+        const given = out.items.len;
+        for (deps) |dep| {
+            const c = dep.crate;
+            next: for (c.options.libraries) |lib| {
+                for (out.items) |old| if (old == lib) continue :next;
+                try out.append(s.a, lib);
+            }
+            if (c.table.prelude) |prelude| if (prelude.owner() == c.options.id) {
+                if (std.mem.findScalar(*const Crate, out.items, c) == null) try out.append(s.a, c);
+            };
+        }
+        std.mem.sortUnstable(*const Crate, out.items[given..], {}, struct {
+            fn before(_: void, x: *const Crate, y: *const Crate) bool {
+                return @backingInt(x.options.id) < @backingInt(y.options.id);
+            }
+        }.before);
+        return out.items;
+    }
+
     pub fn add(s: *Session, options: names.Options) !*const Crate {
         if (options.symbols != s.symbols or @backingInt(options.id) != s.crates.items.len) return error.InvalidCrateOrder;
         const c = try s.a.create(Crate);
@@ -137,6 +164,8 @@ pub const Session = struct {
         units: []const Unit,
         needed: []bool,
         built: []?*const Crate,
+        /// How long each crate took one thread, where `all` built it.
+        ns: []u64,
         cursor: usize = 0,
         scripts: []const ?@import("host/mod.zig").Output = &.{},
         expansions: []const []const names.Proc = &.{},
@@ -160,7 +189,9 @@ pub const Session = struct {
             }
             const built = try a.alloc(?*const Crate, need.len);
             @memset(built, null);
-            return .{ .units = units[0..need.len], .needed = need, .built = built };
+            const ns = try a.alloc(u64, need.len);
+            @memset(ns, 0);
+            return .{ .units = units[0..need.len], .needed = need, .built = built, .ns = ns };
         }
 
         pub fn prepareHost(p: *Plan, a: A, cache: *@import("host/mod.zig").Cache, compiler: [32]u8, images: []const ?@import("host/mod.zig").Image) !void {
@@ -176,17 +207,114 @@ pub const Session = struct {
         pub fn next(p: *Plan, s: *Session, read: Read) !?*const Crate {
             while (p.cursor < p.units.len and !p.needed[p.cursor]) p.cursor += 1;
             if (p.cursor == p.units.len) return null;
-            var u = p.units[p.cursor];
-            if (u.build_script) |index| {
-                if (index >= p.cursor or p.units[index].target.kind != .build) return error.InvalidBuildOrder;
-                const output = if (index < p.scripts.len) p.scripts[index] else null;
+            const c = p.built[p.cursor] orelse blk: {
+                const c = try s.add(try p.options(s, p.cursor, s.crates.items.len, read));
+                p.built[p.cursor] = c;
+                break :blk c;
+            };
+            p.cursor += 1;
+            return c;
+        }
+
+        /// What `next` builds one by one, on every thread of the pool. Numbers follow the plan, not
+        /// the order in which crates finish. `source.enter()` prepares a thread for `read`.
+        pub fn all(p: *Plan, s: *Session, pool: *WorkPool, read: Read, source: anytype) !void {
+            const a = s.a;
+            const base = s.crates.items.len;
+            const n = p.units.len;
+            const Shared = struct {
+                plan: *Plan,
+                session: *Session,
+                read: Read,
+                source: @TypeOf(source),
+                queue: files.Queue,
+                base: usize,
+                /// By unit: its place among the needed ones, and the dependencies it still waits for.
+                rank: []usize,
+                waits: []std.atomic.Value(u32),
+                /// By unit: the units that depend on it.
+                users: []std.ArrayList(u32),
+                errors: []?anyerror,
+
+                fn work(x: *@This(), _: usize, _: *@import("../fast/work_pool.zig").WorkerCtx) void {
+                    x.source.enter();
+                    defer x.source.leave();
+                    var lane: Lane = .init(x.session.lane.scratch.child);
+                    defer lane.deinit();
+                    while (x.queue.next()) |job| switch (job) {
+                        .file => |f| f.run(&lane.scratch),
+                        .crate => |unit| x.build(unit, &lane) catch |err| {
+                            x.errors[unit] = err;
+                            x.queue.finish(null) catch unreachable;
+                        },
+                    };
+                }
+
+                fn build(x: *@This(), unit: u32, lane: *Lane) !void {
+                    const start = now();
+                    const id = x.base + x.rank[unit];
+                    var o = try x.plan.options(x.session, unit, id, x.read);
+                    o.lane = lane;
+                    o.queue = &x.queue;
+                    const c = try x.session.a.create(Crate);
+                    c.* = try names.build(x.session.a, o);
+                    x.plan.built[unit] = c;
+                    x.plan.ns[unit] = now() - start;
+                    x.session.crates.items[id] = c;
+                    const top = lane.scratch.mark();
+                    defer lane.scratch.rewind(top);
+                    var ready: std.ArrayList(u32) = .empty;
+                    for (x.users[unit].items) |user| if (x.waits[user].fetchSub(1, .acq_rel) == 1) try ready.append(lane.scratch.allocator(), user);
+                    try x.queue.finish(ready.items);
+                }
+            };
+            var x: Shared = .{
+                .plan = p,
+                .session = s,
+                .read = read,
+                .source = source,
+                .queue = .{ .a = a, .left = 0 },
+                .base = base,
+                .rank = try a.alloc(usize, n),
+                .waits = try a.alloc(std.atomic.Value(u32), n),
+                .users = try a.alloc(std.ArrayList(u32), n),
+                .errors = try a.alloc(?anyerror, n),
+            };
+            @memset(x.errors, null);
+            @memset(x.users, .empty);
+            if (p.cursor != 0) return error.PlanAlreadyStarted;
+            for (p.units, p.needed, 0..) |unit, need, i| {
+                if (!need) continue;
+                x.rank[i] = x.queue.left;
+                x.queue.left += 1;
+                x.waits[i] = .init(@intCast(unit.dependencies.len));
+                for (unit.dependencies) |dep| {
+                    if (dep.unit >= i) return error.InvalidBuildOrder;
+                    try x.users[dep.unit].append(a, @intCast(i));
+                }
+                if (unit.dependencies.len == 0) try x.queue.crates.append(a, @intCast(i));
+            }
+            const total = x.queue.left;
+            try s.crates.ensureUnusedCapacity(a, total);
+            s.crates.items.len += total;
+            errdefer s.crates.items.len = base;
+            pool.parallelFor(pool.threadCount(), &x, Shared.work);
+            for (x.errors) |e| if (e) |err| return err;
+        }
+
+        /// Reads only what `index` depends on, so any thread can ask once those are built.
+        fn options(p: *Plan, s: *Session, index: usize, id: usize, read: Read) !names.Options {
+            var u = p.units[index];
+            if (u.build_script) |script| {
+                if (script >= index or p.units[script].target.kind != .build) return error.InvalidBuildOrder;
+                const output = if (script < p.scripts.len) p.scripts[script] else null;
                 if (output) |o| {
                     u = try o.apply(s.a, u);
                 } else if (!p.scoring) {
                     return error.MissingBuildScriptOutput;
                 } else if (p.reviewed) |facts| {
-                    const script = p.units[index];
-                    try facts.apply(s.a, &u, script, try read(s.a, script.root));
+                    const unit = p.units[script];
+                    try facts.apply(s.a, &u, unit, try read(s.a, unit.root));
                 }
             }
             const a = s.a;
@@ -203,25 +331,19 @@ pub const Session = struct {
             }
             const env = try a.alloc(@import("names/builtin.zig").Env, u.env.len);
             for (env, u.env) |*out, v| out.* = .{ .key = v.name, .value = v.value };
-            const c = try s.add(.{
-                .id = @fromBackingInt(@as(u32, @intCast(s.crates.items.len))),
+            return .{
+                .id = @fromBackingInt(@as(u32, @intCast(id))),
                 .symbols = s.symbols,
-                .libraries = s.libraries,
+                .libraries = try s.preludes(deps.items),
                 .file = u.root,
                 .read = read,
                 .edition = u.edition,
                 .cfg = .{ .flags = flags.items, .values = values.items, .features = u.features },
                 .deps = deps.items,
                 .env = env,
-                .outputs = if (p.cursor < p.expansions.len) p.expansions[p.cursor] else &.{},
+                .outputs = if (index < p.expansions.len) p.expansions[index] else &.{},
                 .name = u.crate_name,
-            });
-            if (c.table.prelude) |prelude| if (prelude.owner() == c.options.id) {
-                s.libraries = try std.mem.concat(a, *const Crate, &.{ s.libraries, &.{c} });
             };
-            p.built[p.cursor] = c;
-            p.cursor += 1;
-            return c;
         }
     };
 };
@@ -327,4 +449,80 @@ test "rust.session sibling closures share an inferred parent signature table" {
         try t.expectEqual(1 - i, q.types.items((try q.callable(d)).captures).len);
     }
     try t.expectEqual((try q.closures(owner)).ptr, (try q.closures(owner)).ptr);
+}
+
+test "rust.session threads build the same crates in the plan's order" {
+    const t = std.testing;
+    const Source = struct {
+        const text = std.StaticStringMap(Str).initComptime(.{
+            .{ "/s/core/lib.rs", "#![no_core] #[macro_use] mod m; pub mod prelude { pub mod rust_2021 { pub use crate::a::Shared; } } #[prelude_import] use prelude::rust_2021::*; pub mod a; pub mod b; #[cfg(off)] mod absent; #[path=\"odd/place.rs\"] pub mod c; #[path=\"odd/place.rs\"] pub mod again; mod missing; mod twice;" },
+            .{ "/s/core/m.rs", "macro_rules! make { ($x:ident) => { pub struct $x; mod late; } }" },
+            .{ "/s/core/a.rs", "pub struct Shared; make!(Made); pub mod deep { pub mod er; }" },
+            .{ "/s/core/a/late.rs", "pub struct Late;" },
+            .{ "/s/core/a/deep/er.rs", "pub fn er(x: crate::b::B) {}" },
+            .{ "/s/core/b/mod.rs", "pub struct B; mod bad;" },
+            .{ "/s/core/b/bad.rs", "fn (" },
+            .{ "/s/core/odd/place.rs", "#[derive(Nope)] pub struct Placed; mod beside;" },
+            .{ "/s/core/odd/beside.rs", "pub struct Beside;" },
+            .{ "/s/core/twice.rs", "" },
+            .{ "/s/core/twice/mod.rs", "" },
+            .{ "/s/other/lib.rs", "#![no_core] pub struct Other(Shared);" },
+            .{ "/s/left/lib.rs", "#![no_std] pub fn left(x: Shared) {} mod one; mod two;" },
+            .{ "/s/left/one.rs", "pub struct One;" },
+            .{ "/s/left/two.rs", "use crate::one::One; fn f(x: One) {}" },
+            .{ "/s/top/lib.rs", "#![no_std] pub fn top(x: Shared) { left::left(x) }" },
+        });
+        pub fn enter(_: @This()) void {}
+        pub fn leave(_: @This()) void {}
+        fn read(_: A, file: Str) !Str {
+            return text.get(file) orelse error.FileNotFound;
+        }
+        fn unit(name: Str, root: Str, dependencies: []const @import("package/units.zig").Dependency) Unit {
+            return .{ .package = .{ .name = name, .version = "1.0.0" }, .target = .{ .kind = .lib, .name = name, .path = root }, .crate_name = name, .root = root, .edition = .rust2021, .features = &.{}, .cfgs = &.{}, .env = &.{}, .run_env = &.{}, .dependencies = dependencies, .build_script = null, .host = false, .harness = false };
+        }
+        fn describe(a: A, s: *const Session) !Str {
+            var out: std.Io.Writer.Allocating = .init(a);
+            const w = &out.writer;
+            for (s.crates.items, 0..) |c, i| {
+                try t.expectEqual(i, @backingInt(c.options.id));
+                try w.print("{s} {d}/{d}\n", .{ c.options.name, c.resolved, c.total });
+                for (c.options.libraries) |lib| try w.print(" sees {s}\n", .{lib.options.name});
+                for (c.sources()) |x| try w.print(" {s} {d}\n", .{ if (x.from == .file) x.from.file else "call", x.tree.rows.len });
+                for (0..c.rows.len) |n| {
+                    const r = c.rows.get(n);
+                    try w.print(" {s} {t} {any} {any}\n", .{ c.text(r.name), r.kind, r.parent, r.place });
+                }
+                for (c.faults()) |f| try w.print(" {t} {s} {any}\n", .{ f.code, f.text, f.place });
+            }
+            return out.written();
+        }
+    };
+    const units = [_]Unit{
+        Source.unit("core", "/s/core/lib.rs", &.{}),
+        Source.unit("other", "/s/other/lib.rs", &.{}),
+        Source.unit("left", "/s/left/lib.rs", &.{.{ .extern_name = "core", .unit = 0 }}),
+        Source.unit("unused", "/s/unused/lib.rs", &.{}),
+        Source.unit("top", "/s/top/lib.rs", &.{ .{ .extern_name = "left", .unit = 2 }, .{ .extern_name = "other", .unit = 1 } }),
+    };
+    const pool = try WorkPool.initWithArena(t.allocator, t.io, 4, 0);
+    defer pool.deinit();
+    var want: ?Str = null;
+    var kept = std.heap.ArenaAllocator.init(t.allocator);
+    defer kept.deinit();
+    for (0..40) |round| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var s = try Session.init(a, &.{});
+        defer s.lane.deinit();
+        var p = try Session.Plan.init(a, &units, 4);
+        if (round != 0) try p.all(&s, pool, Source.read, Source{});
+        while (try p.next(&s, Source.read)) |_| {}
+        try t.expectEqual(4, s.crates.items.len);
+        const got = try Source.describe(a, &s);
+        if (want) |x| try t.expectEqualStrings(x, got) else want = try kept.allocator().dupe(u8, got);
+    }
+    // `other` depends on nothing, so no prelude reaches it. `top` gets the one of `left`.
+    try t.expect(std.mem.find(u8, want.?, "other 0/1\n") != null);
+    try t.expect(std.mem.find(u8, want.?, " sees core") != null);
 }
