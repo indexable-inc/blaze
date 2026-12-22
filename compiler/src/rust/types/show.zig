@@ -36,6 +36,11 @@ fn Paths(comptime Q: type) type {
     };
 }
 
+/// The path of an item from its crate.
+pub fn path(w: W, q: anytype, d: Def) std.Io.Writer.Error!void {
+    return item(w, Paths(@TypeOf(q)){ .q = q }, d);
+}
+
 fn full(comptime Q: type) bool {
     return @typeInfo(Q) == .@"struct" and @hasDecl(Q, "paths");
 }

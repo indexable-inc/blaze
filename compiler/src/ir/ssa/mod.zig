@@ -131,6 +131,11 @@ pub const Machine = struct {
             external: u32,
         },
         register: u5 = 0,
+        part: Part = .site,
+
+        /// What of the address goes to `at` on aarch64. Compiled C has the two halves apart, each in an instruction of
+        /// its own: `page` is the `adrp`, and `low` is the addition, load or store that adds the last twelve bits.
+        pub const Part = enum { site, page, low };
 
         pub fn target(r: *Ref) ?*FnId {
             return switch (r.kind) {
@@ -292,6 +297,14 @@ pub const DataPointer = struct {
     tables: struct { offset: u32 = 0, len: u32 = 0 } = .{},
 };
 
+/// Where an import lies after all: this program defines it, in the code of a function or in the globals. Code and
+/// data name it as an import, and the code generator makes each such reference a direct one.
+pub const Definition = struct {
+    /// Indexes `Module.extern_syms`.
+    sym: u32,
+    at: union(enum) { code: struct { function: FnId, offset: u32 }, global: u32 },
+};
+
 /// A section of the image that the program names: a range of `globals`, or of `rodata` without `global`.
 /// Those of each kind do not overlap and go up. Whoever holds a list owns its names.
 pub const Section = struct {
@@ -391,6 +404,8 @@ pub const Module = struct {
     sections: std.ArrayListUnmanaged(Section) = .empty,
     extern_syms: std.ArrayListUnmanaged([]u8) = .empty,
     extern_sym_map: std.StringHashMapUnmanaged(u32) = .empty,
+    /// At most one for an import.
+    definitions: std.ArrayListUnmanaged(Definition) = .empty,
 
     pub fn deinit(self: *Module, allocator: Allocator) void {
         for (self.functions.items) |*f| {
@@ -407,6 +422,7 @@ pub const Module = struct {
         self.extern_sym_map.deinit(allocator);
         for (self.extern_syms.items) |name| allocator.free(name);
         self.extern_syms.deinit(allocator);
+        self.definitions.deinit(allocator);
     }
 
     pub fn internExternSym(self: *Module, allocator: Allocator, name: []const u8) !u32 {
@@ -501,6 +517,21 @@ pub const Module = struct {
             .external => |to| if (to.sym >= self.extern_syms.items.len) return error.InvalidDataPointer,
         }
         try self.data_pointers.append(allocator, pointer);
+    }
+
+    /// `list` goes up too, and shares no slot with those that are there.
+    pub fn mergeDataPointers(self: *Module, allocator: Allocator, list: []const DataPointer) !void {
+        if (list.len == 0) return;
+        const own = self.data_pointers;
+        self.data_pointers = try .initCapacity(allocator, own.items.len + list.len);
+        defer @constCast(&own).deinit(allocator);
+        var i: usize = 0;
+        for (list) |pointer| {
+            while (i < own.items.len and own.items[i].at < pointer.at) : (i += 1) self.data_pointers.appendAssumeCapacity(own.items[i]);
+            try self.addDataPointer(allocator, pointer);
+        }
+        if (i < own.items.len and own.items[i].at == list[list.len - 1].at) return error.InvalidDataPointer;
+        self.data_pointers.appendSliceAssumeCapacity(own.items[i..]);
     }
 
     pub fn addRodata(self: *Module, allocator: Allocator, bytes: []const u8) !u32 {

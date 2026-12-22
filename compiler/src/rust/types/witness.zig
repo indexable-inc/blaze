@@ -22,7 +22,7 @@ pub fn named(q: anytype, d: Def) bool {
 
 /// All impls written under the name of `w`, in its scope.
 pub fn group(q: anytype, w: Def) []const Def {
-    return q.db.index.witnesses(q.parent(w) orelse .none, q.name(w));
+    return q.witnesses(q.parent(w) orelse .none, q.name(w));
 }
 
 const Traits = std.AutoArrayHashMapUnmanaged(Def, void);

@@ -21,8 +21,8 @@ struct bounds { rlim_t cpu, file, files; uint64_t wall, all, memory; };
 static const struct bounds SCRIPT = {5, 64 << 20, 64, 5000000000ull, 900000000000ull, 256ull << 20};
 // The processor time bounds the work of a program and of each probe it starts. The clock only ends one that waits for
 // ever: on a loaded machine probes that need one second of processor time took more than five. Generators such as those
-// of cranelift need tens of seconds.
-static const struct bounds PROGRAM = {120, 64 << 20, 64, 180000000000ull, 900000000000ull, 256ull << 20};
+// of cranelift need tens of seconds, and one that builds a compiler from C++ waits for its tools for half an hour.
+static const struct bounds PROGRAM = {120, 64 << 20, 64, 180000000000ull, 3600000000000ull, 256ull << 20};
 static const struct bounds TOOL = {600, 1ull << 30, 1024, 600000000000ull, 600000000000ull, 4ull << 30};
 
 // Without a buffer the system only estimates the space needed.
@@ -198,6 +198,9 @@ static int asking(const char *ask) {
     return found;
 }
 
+static volatile sig_atomic_t stopped;
+static void stop(int signal) { (void)signal; stopped = 1; }
+
 // Never rely on timers or descriptors controlled by the guest.
 static int supervise(pid_t pid, int most, const struct bounds *b, const char *ask, int *gone) {
     int queue = kqueue();
@@ -221,7 +224,7 @@ static int supervise(pid_t pid, int most, const struct bounds *b, const char *as
         if (result == pid && WIFSIGNALED(status) && WTERMSIG(status) == SIGXCPU) return 73;
         if (result == pid && WIFSIGNALED(status)) fprintf(stderr, "\nended by signal %d (%s)\n", WTERMSIG(status), strsignal(WTERMSIG(status)));
         if (result == pid) return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : 72;
-        if (result < 0 || getppid() == 1) return 71;
+        if (result < 0 || stopped || getppid() == 1) return 71;
         const uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
         if (ask && asking(ask)) waited += now - before;
         before = now;
@@ -255,6 +258,8 @@ int main(int argc, char **argv) {
     char most[32];
     snprintf(most, sizeof(most), "MOST=%d", used + ROOM);
     char *clean[] = {most, NULL};
+    // The guest has a group of its own, so whoever stops ours does not reach it.
+    for (int i = 0; i < 3; i++) if (signal((int[]){SIGTERM, SIGINT, SIGHUP}[i], stop) == SIG_ERR) return 71;
     pid_t pid;
     if (posix_spawn(&pid, path, &files, &attr, argv, clean)) return 71;
     const struct bounds *b = bounds(argc, argv);

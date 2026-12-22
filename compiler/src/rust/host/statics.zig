@@ -1,0 +1,203 @@
+//! Which calls of a batch changed the statics of the macro program. Rust runs all calls of one macro crate in one
+//! process, so a macro can remember an earlier call (`#[enum_dispatch]` does), and expander.zig has to know which
+//! ones matter. Runs in the guest, on the writable data of the program's image.
+//!
+//! Most changes only initialise something: a flag of proc-macro2, a `Once` of std. After all answers are made, the
+//! statics go back to how the first call found them and each macro runs twice on no tokens. A word that the first
+//! of these runs sets and the second leaves alone does not depend on a call, so setting it to that is no change.
+//!
+//! Every mistake but one makes a key longer than needed. The one: state that no static shows. That is a
+//! thread-local, or memory behind a pointer that stays the same.
+const std = @import("std");
+const builtin = @import("builtin");
+const A = std.mem.Allocator;
+const Word = usize;
+
+const Change = struct { word: u32, call: u32, from: Word, to: Word };
+
+pub const Statics = struct {
+    a: A,
+    /// The live words, one slice for each writable segment.
+    live: []const []Word,
+    /// By word: before the first call, and after the last one that was looked at.
+    first: []Word,
+    last: []Word,
+    changes: std.ArrayList(Change) = .empty,
+
+    /// `inside` is any address in the image.
+    pub fn of(a: A, inside: *const anyopaque) !Statics {
+        if (builtin.os.tag != .macos) return error.UnsupportedMacroSystem;
+        const macho = std.macho;
+        const header: *const macho.mach_header_64 = @ptrCast(@alignCast(std.c._dyld_get_image_header_containing_address(inside) orelse return error.UnknownMacroImage));
+        if (header.magic != macho.MH_MAGIC_64) return error.UnknownMacroImage;
+        const commands = @as([*]const u8, @ptrCast(header)) + @sizeOf(macho.mach_header_64);
+        const base = @intFromPtr(header);
+        var text: ?u64 = null;
+        for ([_]bool{ true, false }) |finding| {
+            var live: std.ArrayList([]Word) = .empty;
+            var at: usize = 0;
+            for (0..header.ncmds) |_| {
+                const command: *const macho.load_command = @ptrCast(@alignCast(commands + at));
+                defer at += command.cmdsize;
+                if (command.cmd != .SEGMENT_64) continue;
+                const segment: *const macho.segment_command_64 = @ptrCast(@alignCast(command));
+                if (finding) {
+                    if (std.mem.eql(u8, segment.segName(), "__TEXT")) text = segment.vmaddr;
+                } else if (segment.initprot.WRITE and segment.vmsize != 0) {
+                    const from: [*]Word = @ptrFromInt(base +% (segment.vmaddr -% (text orelse return error.UnknownMacroImage)));
+                    try live.append(a, from[0..@intCast(segment.vmsize / @sizeOf(Word))]);
+                }
+            }
+            if (!finding) return start(a, live.items);
+        }
+        unreachable;
+    }
+
+    fn start(a: A, live: []const []Word) !Statics {
+        var n: usize = 0;
+        for (live) |part| n += part.len;
+        if (n > std.math.maxInt(u32)) return error.MacroImageTooLarge;
+        const s: Statics = .{ .a = a, .live = live, .first = try a.alloc(Word, n), .last = try a.alloc(Word, n) };
+        s.copy(s.first);
+        @memcpy(s.last, s.first);
+        return s;
+    }
+
+    fn copy(s: *const Statics, to: []Word) void {
+        var at: usize = 0;
+        for (s.live) |part| {
+            @memcpy(to[at..][0..part.len], part);
+            at += part.len;
+        }
+    }
+
+    /// Notes what call `number` changed since the last note.
+    pub fn after(s: *Statics, number: u32) !void {
+        // Most of the data never changes, so whole blocks compare first.
+        const block = 512;
+        var base: usize = 0;
+        for (s.live) |part| {
+            var at: usize = 0;
+            while (at < part.len) : (at += block) {
+                const end = @min(part.len, at + block);
+                const old = s.last[base + at .. base + end];
+                if (std.mem.eql(Word, part[at..end], old)) continue;
+                for (part[at..end], old, base + at..) |now, *was, word| if (now != was.*) {
+                    try s.changes.append(s.a, .{ .word = @intCast(word), .call = number, .from = was.*, .to = now });
+                    was.* = now;
+                };
+            }
+            base += part.len;
+        }
+    }
+
+    /// Puts back what the calls changed. Only those words, since others may belong to the loader.
+    fn restore(s: *Statics) void {
+        for (s.changes.items) |c| {
+            var word: usize = c.word;
+            for (s.live) |part| {
+                if (word < part.len) {
+                    part[word] = s.first[c.word];
+                    break;
+                }
+                word -= part.len;
+            }
+        }
+    }
+
+    /// Sets `changed` for the calls that changed more than an initialisation does. `probe.run()` runs every macro of
+    /// the batch on no tokens. Nothing may follow it in this process.
+    pub fn judge(s: *Statics, probe: anytype, changed: []bool) !void {
+        @memset(changed, false);
+        if (s.changes.items.len == 0) return;
+        s.restore();
+        try probe.run();
+        const once = try s.a.alloc(Word, s.first.len);
+        s.copy(once);
+        try probe.run();
+        const twice = try s.a.alloc(Word, s.first.len);
+        s.copy(twice);
+        for (s.changes.items) |c| {
+            const w = c.word;
+            const set = once[w] == twice[w] and c.from == s.first[w] and (c.to == once[w] or (allocated(c.to) and allocated(once[w])));
+            if (!set) changed[c.call] = true;
+        }
+    }
+};
+
+/// Two runs get different addresses for the same thing.
+fn allocated(word: Word) bool {
+    return word % 16 == 0 and word != 0 and std.c.malloc_size(@ptrFromInt(word)) != 0;
+}
+
+test "rust.host statics tell state from what is only initialised" {
+    const t = std.testing;
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const Data = struct {
+        /// A flag, a counter, an allocation made once, the last input, and one that only some inputs set.
+        words: [2048]Word = @splat(0),
+        boxes: [8]usize = undefined,
+        used: usize = 0,
+
+        fn call(d: *@This(), input: Word) !void {
+            d.words[0] = 2;
+            if (input >= 10) d.words[700] += 1;
+            if (d.words[900] == 0) {
+                const box = std.c.malloc(32) orelse return error.OutOfMemory;
+                d.boxes[d.used] = @intFromPtr(box);
+                d.used += 1;
+                d.words[900] = @intFromPtr(box);
+            }
+            if (input >= 20) d.words[2047] = input;
+            if (input >= 30) d.words[1] = 1;
+        }
+        pub fn run(d: *@This()) !void {
+            try d.call(0);
+        }
+    };
+    for ([_]struct { []const Word, []const bool }{
+        // Only what every call does.
+        .{ &.{ 1, 2, 3 }, &.{ false, false, false } },
+        .{ &.{ 1, 10, 2 }, &.{ false, true, false } },
+        // The same value again is no change, but the counter counts.
+        .{ &.{ 20, 1, 30 }, &.{ true, false, true } },
+        .{ &.{1}, &.{false} },
+    }) |case| {
+        var d: Data = .{};
+        defer for (d.boxes[0..d.used]) |box| std.c.free(@ptrFromInt(box));
+        var s = try Statics.start(arena.allocator(), &.{ d.words[0..1000], d.words[1000..] });
+        for (case[0], 0..) |input, i| {
+            try d.call(input);
+            try s.after(@intCast(i));
+        }
+        var changed: [3]bool = undefined;
+        try s.judge(&d, changed[0..case[0].len]);
+        try t.expectEqualSlices(bool, case[1], changed[0..case[0].len]);
+    }
+    // A counter that every call bumps is state, though the empty call bumps it too.
+    const Counter = struct {
+        words: [1]Word = .{0},
+        pub fn run(d: *@This()) !void {
+            d.words[0] += 1;
+        }
+    };
+    var d: Counter = .{};
+    var s = try Statics.start(arena.allocator(), &.{&d.words});
+    try d.run();
+    try s.after(0);
+    var changed: [1]bool = undefined;
+    try s.judge(&d, &changed);
+    try t.expect(changed[0]);
+    // Of a real image, its own data.
+    const own = struct {
+        var word: Word = 5;
+    };
+    var real = try Statics.of(arena.allocator(), &own.word);
+    @as(*volatile Word, &own.word).* = 6;
+    try real.after(0);
+    for (real.changes.items) |c| {
+        if (c.from == 5 and c.to == 6) break;
+    } else return error.StaticNotSeen;
+}

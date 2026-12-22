@@ -35,21 +35,25 @@ pub const Near = union(enum) {
     pub fn of(a: A, list: []const u32) A.Error!Near {
         const past = try a.alloc(u16, list.len);
         const groups = try a.alloc(u32, (list.len + group - 1) / group);
+        const Row = @Vector(group, u32);
+        const nothing: Row = @splat(none);
         for (groups, 0..) |*base, g| {
             const here = list[g * group .. @min(list.len, (g + 1) * group)];
-            var low: u32 = none;
-            var high: u32 = 0;
-            for (here) |x| if (x != none) {
-                low = @min(low, x);
-                high = @max(high, x);
+            const row: Row = if (here.len == group) here[0..group].* else part: {
+                var own: [group]u32 = @splat(none);
+                @memcpy(own[0..here.len], here);
+                break :part own;
             };
+            const low = @reduce(.Min, row);
+            const high = @reduce(.Max, @select(u32, row == nothing, @as(Row, @splat(0)), row));
             base.* = low;
             if (high > low and high - low >= absent) {
                 a.free(groups);
                 a.free(past);
                 return .{ .wide = try a.dupe(u32, list) };
             }
-            for (here, past[g * group ..][0..here.len]) |x, *p| p.* = if (x == none) absent else @intCast(x - low);
+            const far: [group]u16 = @as(@Vector(group, u16), @truncate(@select(u32, row == nothing, nothing, row -% @as(Row, @splat(low)))));
+            @memcpy(past[g * group ..][0..here.len], far[0..here.len]);
         }
         return .{ .close = .{ .groups = groups, .past = past } };
     }

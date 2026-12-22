@@ -43,6 +43,11 @@ const Variables = struct {
     }
 };
 
+/// The one place that a script can write to is OUT_DIR. Who runs the script makes this and removes it after.
+pub fn temporary(a: A, out_dir: S) !S {
+    return std.fs.path.join(a, &.{ out_dir, ".blaze-tmp" });
+}
+
 /// metadata_by_unit[script] is null until the script completes, even if it emits no keys.
 pub fn complete(a: A, base: []const m.Env, r: Runtime, sources: []const Source, metadata_by_unit: []const ?[]const m.Env) ![]const m.Env {
     if (!std.fs.path.isAbsolute(r.out_dir)) return error.ExpectedAbsoluteOutDir;
@@ -58,6 +63,7 @@ pub fn complete(a: A, base: []const m.Env, r: Runtime, sources: []const Source, 
     }
     if (r.path) |path| try vars.tool("PATH", path);
     try vars.put("OUT_DIR", r.out_dir);
+    try vars.put("TMPDIR", try temporary(a, r.out_dir));
     try vars.tool("CARGO", r.cargo);
     try vars.tool("RUSTC", r.rustc_probe);
     try vars.tool("RUSTDOC", r.rustdoc);

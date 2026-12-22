@@ -76,14 +76,14 @@ pub const Keys = struct {
         const c = k.crates[f.def.crate];
         const item = c.row(f.def);
         const node = c.ast(item.place.buffer).get(item.place.node);
-        return std.fmt.allocPrint(a, "{s} ({t}/{t})", .{ f.reason, item.kind, std.meta.activeTag(node) });
+        return std.fmt.allocPrint(a, "{s} ({t}/{t})", .{ c.options.symbols.get(f.reason), item.kind, std.meta.activeTag(node) });
     }
 
     /// What a row says whose item uses one that was refused before. Names have their own rows, in this
     /// crate and for each one it needs.
     pub fn waits(k: *const Keys, a: A, why: ?Fault) !S {
         const f = why orelse return unexplained;
-        if (f.state == .blocked) return a.dupe(u8, f.reason);
+        if (f.state == .blocked) return a.dupe(u8, k.crates[f.def.crate].options.symbols.get(f.reason));
         return std.fmt.allocPrint(a, "blocked by items: {s}", .{try k.cause(a, f)});
     }
 

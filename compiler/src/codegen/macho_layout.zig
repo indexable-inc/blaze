@@ -322,6 +322,45 @@ pub const Signature = struct {
     }
 };
 
+/// The names of the functions, which follow the fixups: 16 bytes for each, then the text. The loader does not read them.
+pub const Names = struct {
+    at: u64,
+    count: u32,
+    text: u32,
+
+    pub const empty: Names = .{ .at = 0, .count = 0, .text = 0 };
+    pub const row = 16;
+
+    pub fn of(at: u64, names: []const []const u8) error{ImageTooLarge}!Names {
+        if (names.len == 0) return .{ .at = at, .count = 0, .text = 0 };
+        // An offset of zero means that there is no name.
+        var text: u64 = 1;
+        for (names) |name| text += name.len + 2;
+        return .{ .at = at, .count = std.math.cast(u32, names.len) orelse return error.ImageTooLarge, .text = std.math.cast(u32, text) orelse return error.ImageTooLarge };
+    }
+    fn textAt(self: Names) u64 {
+        return self.at + @as(u64, self.count) * row;
+    }
+    pub fn end(self: Names) u64 {
+        return self.textAt() + self.text;
+    }
+    pub fn write(self: Names, image: []u8, names: []const []const u8, starts: []const u32, code: u64) void {
+        if (self.count == 0) return;
+        var w: Writer = .{ .buf = image, .pos = @intCast(self.at) };
+        var text: Writer = .{ .buf = image[@intCast(self.textAt())..][0..self.text], .pos = 1 };
+        for (names, starts) |name, start| {
+            w.u32Le(@intCast(text.pos));
+            w.u8Byte(0x0e); // N_SECT: local, in the section
+            w.u8Byte(1); // __text
+            w.u16Le(0);
+            w.u64Le(PAGEZERO_SIZE + code + start);
+            text.u8Byte('_');
+            text.bytes(name);
+            text.u8Byte(0);
+        }
+    }
+};
+
 pub const Image = struct {
     code_off: u64,
     code_len: u64,
@@ -336,6 +375,7 @@ pub const Image = struct {
     sections: []const ssa.Section = &.{},
     imports: ?*const Imports = null,
     fixups_size: u64 = 0,
+    names: Names = .empty,
     signature: Signature,
 
     pub fn globalsAddress(self: Image) u64 {
@@ -539,18 +579,20 @@ pub const Image = struct {
         w.u32Le(0); // nsects
         w.u32Le(0); // flags
 
-        // 5. LC_SYMTAB (empty)
+        // 5. LC_SYMTAB
+        const names = self.names;
         w.u32Le(LC_SYMTAB);
         w.u32Le(symtab_cmd_size);
-        w.u32Le(0); // symoff
-        w.u32Le(0); // nsyms
-        w.u32Le(0); // stroff
-        w.u32Le(0); // strsize
+        w.u32Le(if (names.count == 0) 0 else @intCast(names.at));
+        w.u32Le(names.count);
+        w.u32Le(if (names.count == 0) 0 else @intCast(names.textAt()));
+        w.u32Le(names.text);
 
-        // 6. LC_DYSYMTAB (empty)
+        // 6. LC_DYSYMTAB: every symbol is local.
         w.u32Le(LC_DYSYMTAB);
         w.u32Le(dysymtab_cmd_size);
-        for (0..18) |_| w.u32Le(0);
+        for ([_]u32{ 0, names.count, names.count, 0, names.count, 0 }) |n| w.u32Le(n);
+        for (0..12) |_| w.u32Le(0);
 
         // 7. LC_LOAD_DYLINKER (/usr/lib/dyld)
         w.u32Le(LC_LOAD_DYLINKER);
@@ -710,7 +752,7 @@ test "rust.code a library import runs in the JIT and in an executable" {
     try t.expectEqual(std.process.Child.Term{ .exited = 339 % 256 }, result.term);
 }
 
-test "rust.code executables name the sections of the program" {
+test "rust.code executables name the sections and functions of the program" {
     const t = std.testing;
     const a = t.allocator;
     var m: ssa.Module = .{};
@@ -730,13 +772,24 @@ test "rust.code executables name the sections of the program" {
     var code = try @import("aarch64.zig").compileForTest(a, &m);
     defer code.deinit(a);
 
+    code.names = &.{"start_of_all"};
     const image = try @import("macho.zig").emitExecutable(a, &code, id, "named");
     defer a.free(image);
     const header = std.mem.bytesToValue(std.macho.mach_header_64, image[0..32]);
     var commands = try std.macho.LoadCommandIterator.init(&header, image[32..]);
     var found: usize = 0;
+    var text: u64 = 0;
     while (try commands.next()) |command| {
+        if (command.cast(std.macho.symtab_command)) |table| if (command.hdr.cmd == .SYMTAB) {
+            try t.expectEqual(1, table.nsyms);
+            const row = std.mem.bytesToValue(std.macho.nlist_64, image[table.symoff..][0..16]);
+            try t.expectEqual(text, row.n_value);
+            try t.expectEqualStrings("_start_of_all", std.mem.sliceTo(image[table.stroff + row.n_strx ..], 0));
+        };
         if (command.hdr.cmd != .SEGMENT_64) continue;
+        for (command.getSections()) |s| if (std.mem.eql(u8, s.sectName(), "__text")) {
+            text = s.addr;
+        };
         for (command.getSections()) |s| {
             const bytes = if (s.offset == 0) "" else image[s.offset..][0..@intCast(s.size)];
             const wanted: struct { []const u8, []const u8, u32 } = if (std.mem.eql(u8, s.sectName(), "__list")) .{ "__DATA", "in order", 5 } else if (std.mem.eql(u8, s.sectName(), "__words")) .{ "__TEXT", "words", 0 } else if (std.mem.eql(u8, s.sectName(), "__data")) .{ "__DATA", "behind", 0 } else {
@@ -769,4 +822,12 @@ test "rust.code executables name the sections of the program" {
         try t.expectEqual(0, s.sh_addr % s.sh_addralign);
     }
     try t.expectEqual(2, found);
+    for (rows) |s| if (s.sh_type == elf.SHT_SYMTAB) {
+        const row = std.mem.bytesToValue(elf.Elf64_Sym, linux[@intCast(s.sh_offset + 24)..][0..24]);
+        const code_row = rows[row.st_shndx];
+        try t.expectEqualStrings("start_of_all", std.mem.sliceTo(linux[@intCast(rows[s.sh_link].sh_offset + row.st_name)..], 0));
+        try t.expectEqual([2]u64{ code_row.sh_addr, code_row.sh_size }, .{ row.st_value, row.st_size });
+        found += 1;
+    };
+    try t.expectEqual(3, found);
 }
