@@ -115,6 +115,8 @@ pub const Code = enum(u16) {
     invalid_operand = 369,
     invalid_place = 70,
     needs_unsafe = 133,
+    // blaze edition rules have no rustc number.
+    wildcard_enum_arm = 60001,
     not_const = 15,
     other = 1,
 };

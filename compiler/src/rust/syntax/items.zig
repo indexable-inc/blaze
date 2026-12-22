@@ -7,6 +7,7 @@ const paths = @import("paths.zig");
 const types = @import("types.zig");
 const expr = @import("expr.zig");
 const stmts = @import("stmts.zig");
+const hazard = @import("../ext/safe/hazard.zig");
 const I = t.Index;
 const L = t.List;
 
@@ -28,11 +29,18 @@ pub fn starts(p: *P) bool {
             .pipe, .pipe_pipe, .kw_move, .l_brace => false,
             else => true,
         },
-        .kw_unsafe => p.peek(1) != .l_brace,
+        // `unsafe(bounds) {}` is a block, `unsafe(bounds) fn` an item.
+        .kw_unsafe => p.peek(1) != .l_brace and (p.peek(1) != .l_paren or !grantedBlock(p)),
         .kw_macro_rules => p.peek(1) == .bang and @import("tokens.zig").isIdentLike(p.peek(2)),
         .kw_union => @import("tokens.zig").isIdentLike(p.peek(1)),
         else => (p.word("final") and p.peek(1) == .kw_fn) or p.word("macro") or (p.word("safe") and (p.peek(1) == .kw_fn or p.peek(1) == .kw_static)) or (p.word("reuse") and @import("tokens.zig").isIdentLike(p.peek(1))),
     };
+}
+
+fn grantedBlock(p: *const P) bool {
+    var i: u32 = 2;
+    while (p.peek(i) != .r_paren) : (i += 1) if (p.peek(i) == .eof) return false;
+    return p.peek(i + 1) == .l_brace;
 }
 
 fn members(p: *P, attrs: *L) E!L {
@@ -53,6 +61,7 @@ pub fn item(p: *P, outer: L) E!I {
     var ff: t.FnFlags = .{};
     var abi: t.OptToken = .none;
     var restriction: I = .none;
+    var hazards: ?hazard.Set = null;
     while (true) {
         switch (p.tag()) {
             .kw_default => if (starts(p)) {
@@ -61,7 +70,14 @@ pub fn item(p: *P, outer: L) E!I {
             .kw_auto => if (starts(p)) {
                 f.is_auto = true;
             } else break,
-            .kw_unsafe => f.is_unsafe = true,
+            .kw_unsafe => {
+                f.is_unsafe = true;
+                if (p.peek(1) == .l_paren) {
+                    _ = p.bump();
+                    hazards = try hazard.grant(p);
+                    continue;
+                }
+            },
             .kw_async => ff.is_async = true,
             .kw_gen => ff.is_gen = true,
             .kw_const => switch (p.peek(1)) {
@@ -98,11 +114,14 @@ pub fn item(p: *P, outer: L) E!I {
         _ = p.bump();
     }
     if (restriction != .none and p.tag() != .kw_trait) return p.fail("expected trait after impl restriction");
+    if (hazards != null and p.tag() != .kw_fn) return p.fail("only a function or a block names hazards");
     if (p.eat(.kw_fn)) {
+        ff.names_hazard = f.is_unsafe and hazards != null;
         ff.is_const = f.is_const;
         ff.is_safe = f.is_safe;
         ff.is_unsafe = f.is_unsafe;
         ff.is_default = f.is_default;
+        if (f.is_unsafe and hazards == null) hazards = if (p.tokens.editionAt(@backingInt(at)) == .blaze) return p.fail(hazard.unnamed) else .{ .contract = true };
         const name = try p.name();
         const g = try G.begin(p);
         const params = try types.parameters(p, &ff, false);
@@ -125,7 +144,7 @@ pub fn item(p: *P, outer: L) E!I {
             _ = try p.group();
             break :blk try p.add(start, .{ .lazy_body = .{ .body = .{ .start = start, .end = p.at() } } });
         };
-        return p.add(at, .{ .item_fn = .{ .attrs = attrs, .vis = vis, .flags = ff, .name = name, .abi = abi, .generics = generics, .params = params, .ret = ret, .effects = .{ .start = start_row, .end = body_row }, .body = body } });
+        return p.add(at, .{ .item_fn = .{ .attrs = attrs, .vis = vis, .flags = ff, .name = name, .abi = abi, .hazards = hazards orelse .{}, .generics = generics, .params = params, .ret = ret, .effects = .{ .start = start_row, .end = body_row }, .body = body } });
     }
     if (ff.is_async or ff.is_gen or ff.is_extern) return p.fail("expected function after qualifiers");
     if (p.eat(.kw_mod)) {

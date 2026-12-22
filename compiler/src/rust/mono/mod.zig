@@ -624,4 +624,5 @@ pub fn singleEdition(a: A, src: S, workers: ?*work.WorkPool, out: *Product, edit
 test {
     _ = native;
     _ = @import("../ext/effects/mod.zig");
+    _ = @import("../ext/safe/mod.zig");
 }

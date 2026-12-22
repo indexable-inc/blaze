@@ -390,7 +390,7 @@ fn Builder(comptime Names: type) type {
             const list = b.pending_stmts.items[mark..];
             const start = try reserve(h.Stmt, b.a, &b.stmts, @intCast(list.len));
             @memcpy(b.stmts.items[start..], list);
-            b.exprs.items[@backingInt(id)] = .{ .block = .{ .stmts = .{ .start = start, .len = @intCast(list.len) }, .tail = tail, .is_unsafe = x.kind == .unsafe_, .labelled = x.label != .none } };
+            b.exprs.items[@backingInt(id)] = .{ .block = .{ .stmts = .{ .start = start, .len = @intCast(list.len) }, .tail = tail, .is_unsafe = x.kind == .unsafe_, .grant = x.grant, .labelled = x.label != .none } };
             return id;
         }
         // The expansion's braces are a parser container, not a lexical scope.

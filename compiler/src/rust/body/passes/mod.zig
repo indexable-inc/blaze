@@ -7,6 +7,7 @@ const ty = @import("../../types/ty.zig");
 const query = @import("../../items/query.zig");
 const ids = @import("../../ids.zig");
 pub const patterns = @import("patterns.zig");
+const hazard = @import("../../ext/safe/hazard.zig");
 const A = std.mem.Allocator;
 const Fault = typed.Fault;
 
@@ -38,12 +39,30 @@ fn signature(ts: ty.Types, q: anytype, t: *const typed.Typed, node: hir.Node, i:
     }
 }
 
+fn namesHazard(q: anytype, d: ids.Def) bool {
+    if (comptime !@hasDecl(@TypeOf(q.*), "node")) return false;
+    const node = q.node(d);
+    return node == .item_fn and node.item_fn.flags.names_hazard;
+}
+
+/// A function pointer names no hazard.
+fn duty(ts: ty.Types, q: anytype, t: *const typed.Typed, node: hir.Node, i: usize) hazard.Set {
+    if (comptime !@hasDecl(@TypeOf(q.*), "node")) return .{ .contract = true };
+    if (t.resolution[i] == .item) return hazard.callee(q, t.resolution[i].item.def);
+    if (node == .call) {
+        const f = ts.get(adjusted(t, node.call.callee));
+        if (f == .fn_def) return hazard.callee(q, f.fn_def.def);
+    }
+    return .{ .contract = true };
+}
+
 const Visit = struct {
     e: hir.Expr,
+    grant: hazard.Set,
     use: enum { read, raw_address, write } = .read,
 
-    fn push(_: Visit, a: A, stack: *std.ArrayList(Visit), e: hir.Expr) !void {
-        try stack.append(a, .{ .e = e });
+    fn push(v: Visit, a: A, stack: *std.ArrayList(Visit), e: hir.Expr) !void {
+        try stack.append(a, .{ .e = e, .grant = v.grant });
     }
 
     fn optional(v: Visit, a: A, stack: *std.ArrayList(Visit), e: hir.Opt(hir.Expr)) !void {
@@ -51,70 +70,71 @@ const Visit = struct {
     }
 };
 
-fn safety(a: A, ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Typed, unsafe_fn: bool) !?Fault {
+fn safety(a: A, ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Typed, grant: hazard.Set) !?Fault {
     // Most functions have no operation needing a lexical scope walk.
-    const hazards = try a.alloc(bool, b.exprs.len);
+    const hazards = try a.alloc(hazard.Set, b.exprs.len);
     defer a.free(hazards);
     var any = false;
     for (b.exprs, 0..) |n, i| {
         hazards[i] = if (try signature(ts, q, t, n, i)) |sig|
-            ts.get(sig.sig).sig.flags.is_unsafe
+            (if (ts.get(sig.sig).sig.flags.is_unsafe) duty(ts, q, t, n, i) else .{})
         else switch (n) {
-            .unary => |u| u.op == .deref and ts.tag(adjusted(t, u.value)) == .ptr,
+            .unary => |u| .{ .ptr = u.op == .deref and ts.tag(adjusted(t, u.value)) == .ptr },
             .field => |f| switch (ts.get(adjusted(t, f.value))) {
-                .adt => |x| (try q.adt(x.def)).kind == .union_,
-                else => false,
+                .adt => |x| .{ .union_field = (try q.adt(x.def)).kind == .union_ },
+                else => .{},
             },
             .path => blk: {
                 const r = t.resolution[i];
                 if (r == .item and q.kind(r.item.def) == .static) {
                     if (comptime !@hasDecl(@TypeOf(q.*), "node")) return error.StaticSafety;
                     const x = q.node(r.item.def).item_static;
-                    break :blk x.flags.is_mut or x.flags.is_unsafe or (x.value == .none and !x.flags.is_safe);
+                    break :blk .{ .sync = x.flags.is_mut, .contract = x.flags.is_unsafe, .ffi = x.value == .none and !x.flags.is_safe };
                 }
-                break :blk false;
+                break :blk .{};
             },
-            .asm_ => true,
-            else => false,
+            .asm_ => .{ .inline_asm = true },
+            else => .{},
         };
-        any = any or hazards[i];
+        any = any or !hazards[i].empty();
     }
     if (!any) return null;
     var stack: std.ArrayList(Visit) = .empty;
     defer stack.deinit(a);
-    if (!unsafe_fn) try stack.append(a, .{ .e = b.value });
+    try stack.append(a, .{ .e = b.value, .grant = grant });
     // Assembly label blocks start a safe context even inside unsafe blocks.
     for (b.exprs) |n| if (n == .asm_) {
         for (n.asm_.operands) |operand| if (operand == .label) {
-            try stack.append(a, .{ .e = operand.label });
+            try stack.append(a, .{ .e = operand.label, .grant = .{} });
         };
     };
     while (stack.pop()) |v| {
         const i = @backingInt(v.e);
         const n = b.exprs[i];
-        if (hazards[i] and
+        if (!hazards[i].within(v.grant) and
             !(v.use == .raw_address and (n == .unary or n == .path)) and
             !(v.use == .write and n == .field))
             return .{ .code = .needs_unsafe, .origin = b.expr_origins[i] };
         switch (n) {
             .lit, .path, .local, .continue_, .const_block, .offset_of => {},
             .block => |x| {
-                if (x.is_unsafe) continue;
+                const inner: Visit = .{ .e = v.e, .grant = if (x.is_unsafe) v.grant.with(x.grant) else v.grant };
+                if (inner.grant == hazard.Set.all) continue;
                 for (b.list(x.stmts)) |s| switch (s) {
                     .item => {},
-                    .expr => |expr| try v.push(a, &stack, expr.value),
+                    .expr => |expr| try inner.push(a, &stack, expr.value),
                     .let => |l| {
-                        try v.optional(a, &stack, l.init);
-                        try v.optional(a, &stack, l.else_);
+                        try inner.optional(a, &stack, l.init);
+                        try inner.optional(a, &stack, l.else_);
                     },
                 };
-                try v.optional(a, &stack, x.tail);
+                try inner.optional(a, &stack, x.tail);
             },
             .task_context => {},
             .pin_mut => |e| try v.push(a, &stack, e),
-            .borrow => |x| try stack.append(a, .{ .e = x.value, .use = if (x.raw) .raw_address else .read }),
+            .borrow => |x| try stack.append(a, .{ .e = x.value, .grant = v.grant, .use = if (x.raw) .raw_address else .read }),
             .assign => |x| {
-                try stack.append(a, .{ .e = x.lhs, .use = .write });
+                try stack.append(a, .{ .e = x.lhs, .grant = v.grant, .use = .write });
                 try v.push(a, &stack, x.rhs);
             },
             inline .binary, .assign_op => |x| {
@@ -270,8 +290,12 @@ pub fn checked(c: anytype, t: *const typed.Typed) !?Fault {
     if (try patterns.run(a, ts, b, t, q)) |fault| return fault;
     const owner = q.kind(b.owner);
     const sig = if (owner == .fn_ or owner == .assoc_fn) try q.signature(b.owner) else null;
-    const unsafe_fn = if (sig) |s| ts.get(s.sig).sig.flags.is_unsafe else false;
-    if (try safety(a, ts, q, b, t, unsafe_fn)) |fault| return fault;
+    // `unsafe(ptr) fn` states a duty of its callers. Its body still marks its own operations.
+    const open = if (sig) |s| ts.get(s.sig).sig.flags.is_unsafe and !namesHazard(q, b.owner) else false;
+    if (try safety(a, ts, q, b, t, if (open) .all else .{})) |fault| return fault;
+    if (comptime @hasField(std.meta.Child(@TypeOf(c)), "edition")) {
+        if (c.edition == .blaze) if (try @import("../../ext/safe/arms.zig").check(ts, q, b, t)) |fault| return fault;
+    }
     const const_body = if (sig) |s| s.constness == .const_ else owner == .const_ or owner == .assoc_const or owner == .anon_const or owner == .static;
     if (const_body) {
         if (try constness(c, t)) |fault| return fault;
@@ -365,7 +389,7 @@ test "rust.body call safety, constness and visibility use different facts" {
     const block = nodes[2];
     const label: hir.Asm = .{ .template = &.{}, .operands = &.{.{ .label = @fromBackingInt(1) }}, .clobber_abis = &.{}, .options = .{} };
     nodes[2] = .{ .asm_ = &label };
-    try t.expectEqual(typed.Code.needs_unsafe, (try safety(t.allocator, ts, &q, &b, &output, true)).?.code);
+    try t.expectEqual(typed.Code.needs_unsafe, (try safety(t.allocator, ts, &q, &b, &output, .all)).?.code);
     nodes[2] = block;
     q.sigs[0].constness = .const_;
     try t.expectEqual(typed.Code.not_const, (try run(t.allocator, ts, &q, &b, &output)).?.code);

@@ -61,7 +61,7 @@ pub fn declared(q: *Q, d: Def, foreign: bool) !Row {
                 row |= mask;
             }
             allowed &= row;
-        }
+        } else allowed &= @import("../safe/mod.zig").unwritten(q, d);
     }
     if (!foreign) {
         var parent = q.parent(d);

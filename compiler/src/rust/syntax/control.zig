@@ -8,6 +8,7 @@ const paths = @import("paths.zig");
 const patterns = @import("patterns.zig");
 const stmts = @import("stmts.zig");
 const types = @import("types.zig");
+const hazard = @import("../ext/safe/hazard.zig");
 
 pub fn atom(p: *P, restricted: bool) E!t.Index {
     const at = p.at();
@@ -47,7 +48,7 @@ pub fn atom(p: *P, restricted: bool) E!t.Index {
         },
         .kw_unsafe => {
             _ = p.bump();
-            return stmts.block(p, .unsafe_, .none);
+            return stmts.granted(p, try hazard.grant(p) orelse .all);
         },
         .kw_const, .kw_async, .kw_gen, .kw_move, .kw_static, .pipe, .pipe_pipe => return closureOrBlock(p, restricted),
         else => {
