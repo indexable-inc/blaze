@@ -430,11 +430,13 @@ pub const Walk = struct {
             },
             .ty_impl => {
                 // `impl A<T = impl B>` in an argument declares two parameters of the function, not one inside the other.
-                if (w.phase == .input) while (w.enclosing) |e| {
+                // `<I: A<T = impl B>>` declares one too: the caller chooses it as it chooses `I`.
+                const input = w.phase == .input or w.phase == .bounds;
+                if (input) while (w.enclosing) |e| {
                     if (w.c.row(e).kind != .param_impl) break;
                     w.enclosing = w.c.row(e).parent;
                 };
-                w.enclosing = try w.nested(n, if (w.phase == .input) .param_impl else .opaque_type);
+                w.enclosing = try w.nested(n, if (input) .param_impl else .opaque_type);
             },
             .block => |x| switch (x.kind) {
                 .plain, .unsafe_, .try_ => {},

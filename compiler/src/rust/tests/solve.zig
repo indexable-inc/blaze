@@ -1020,6 +1020,10 @@ test "rust.body Self::X in an impl for a parameter, and impl Trait inside anothe
     table.row("fn f<I:B>(i:I){fn h<I:It>(i:I,t:I::Item)->I::Item{t}}", null);
     table.row("fn f(){g(A,1u8)}", null);
     table.row("fn f(){g(A,true)}", true);
+    // In the bound of a named parameter it is a parameter of the function too.
+    table.row("fn k<I:It<Item=impl In<u8>>>(i:I){h(i,1u8)} fn h<I:It<Item=impl In<V>>,V>(i:I,v:V){}", null);
+    table.row("fn f(){h(A,1u8)} fn h<I:It<Item=impl In<V>>,V>(i:I,v:V){}", null);
+    table.row("fn f(){h(A,true)} fn h<I:It<Item=impl In<V>>,V>(i:I,v:V){}", true);
     try table.end();
 }
 
