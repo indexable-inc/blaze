@@ -95,3 +95,40 @@ pub fn cast(s: anytype, value: h.Expr, d: g.Place, t: ty.Ty, o: h.Origin) anyerr
     };
     try s.assign(d, .{ .cast = .{ .kind = k, .ty = t, .value = try s.operand(value) } }, o);
 }
+
+pub fn borrowed(s: anytype, e: h.Expr) anyerror!g.Place {
+    const i = @backingInt(e);
+    if (s.t.adjust_at[i] != s.t.adjust_at[i + 1]) return s.place(e);
+    return initial(s, e);
+}
+
+// Allocate the extending temporary before evaluating its operands. This
+// keeps those operands on the statement side of the cleanup boundary.
+pub fn initializer(s: anytype, pat: h.Pat, e: h.Expr, mark: *usize) anyerror!g.Operand {
+    const i = @backingInt(e);
+    const j = @backingInt(pat);
+    if (s.t.pat_mode[j] == .ref) {
+        const p = try borrowed(s, e);
+        if (s.active.items.len > mark.* and s.active.items[mark.*] == p.local) mark.* += 1;
+        return s.read(s.result(e), p);
+    }
+    if (s.h.pats[j] != .bind) return @import("pattern.zig").scrutinee(s, e);
+    if (s.h.exprs[i] == .borrow and s.t.adjust_at[i] == s.t.adjust_at[i + 1]) {
+        const b = s.h.exprs[i].borrow;
+        if (static(s, b.value) == null) {
+            const p = try borrowed(s, b.value);
+            if (s.active.items.len > mark.* and s.active.items[mark.*] == p.local) mark.* += 1;
+            const o = s.h.expr_origins[i];
+            const d = try s.temp(s.result(e), o);
+            try borrow(s, b, p, d, o);
+            return s.read(s.result(e), d);
+        }
+    }
+    return s.operand(e);
+}
+
+pub fn borrow(s: anytype, b: anytype, p: g.Place, d: g.Place, o: h.Origin) !void {
+    if (b.raw) return s.assign(d, .{ .raw_ref = .{ .mutability = b.mutability, .place = p } }, o);
+    s.region += 1;
+    try s.assign(d, .{ .ref = .{ .kind = if (b.mutability == .mut) .mutable else .shared, .place = p, .region = @fromBackingInt(s.region) } }, o);
+}

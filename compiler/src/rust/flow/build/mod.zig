@@ -355,10 +355,8 @@ const Builder = struct {
                     if (b.mutability == .mut and s.facts.statics.get(def).? != .mut) return error.GapImmutableStaticBorrow;
                     return s.assign(d, .{ .use = .{ .constant = .{ .ty = t, .value = .{ .static = def } } } }, o);
                 }
-                const p = try s.place(b.value);
-                if (b.raw) return s.assign(d, .{ .raw_ref = .{ .mutability = b.mutability, .place = p } }, o);
-                s.region += 1;
-                try s.assign(d, .{ .ref = .{ .kind = if (b.mutability == .mut) .mutable else .shared, .place = p, .region = @fromBackingInt(s.region) } }, o);
+                const p = try adjust.borrowed(s, b.value);
+                try adjust.borrow(s, b, p, d, o);
             },
             .unary => |u| {
                 if (r != .builtin) return error.GapOverloadedUnary;
@@ -446,8 +444,8 @@ const Builder = struct {
                                 }
                                 continue;
                             }
-                            const base = s.active.items.len;
-                            const value = if (l.init.unwrap()) |init| (if (s.h.pats[@backingInt(l.pat)] != .bind or s.t.pat_mode[@backingInt(l.pat)] == .ref) try pattern.scrutinee(s, init) else try s.operand(init)) else null;
+                            var base = s.active.items.len;
+                            const value = if (l.init.unwrap()) |init| try adjust.initializer(s, l.pat, init, &base) else null;
                             const before = s.active.items.len;
                             try s.bind(l.pat, value, at);
                             const bindings = s.active.items[before..];
