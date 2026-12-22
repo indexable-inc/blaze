@@ -95,38 +95,31 @@ pub const Settled = struct {
         if (!std.mem.eql(u8, &head.key, &s.key) or !std.mem.eql(u8, &head.sum, &sum(bytes[32..]))) return .no;
         const count = std.math.cast(usize, head.count) orelse return error.CorruptCheckRecord;
         if (count > bytes.len / @sizeOf(Row)) return error.CorruptCheckRecord;
-        const Known = struct { file: S, at: usize, row: Row, changed: bool = false };
-        const rows = try a.alloc(Known, count);
+        const rows = try a.alloc(struct { file: S, at: usize, row: Row }, count);
+        const looks = try a.alloc(files.Witness.Known, count);
         if (head.uses > bytes.len - @sizeOf(Head)) return error.CorruptCheckRecord;
         var at: usize = @sizeOf(Head) + @as(usize, @intCast(head.uses));
         const uses = std.json.parseFromSliceLeaky(Uses, a, bytes[@sizeOf(Head)..at], .{}) catch return error.CorruptCheckRecord;
         if (!try uses.current(a, s.io, corpus)) return .no;
-        for (rows) |*row| {
+        for (rows, looks) |*row, *x| {
             const end = std.mem.findScalarPos(u8, bytes, at, 0) orelse return error.CorruptCheckRecord;
             if (bytes.len - end - 1 < @sizeOf(Row)) return error.CorruptCheckRecord;
             row.* = .{ .file = bytes[at..end], .at = end + 1, .row = std.mem.bytesToValue(Row, bytes[end + 1 ..][0..@sizeOf(Row)]) };
+            x.* = .{ .file = row.file, .is = if (row.row.kind == 0) null else row.row.is };
             at = end + 1 + @sizeOf(Row);
         }
         if (at != bytes.len) return error.CorruptCheckRecord;
-        const Looking = struct {
-            io: Io,
-            rows: []Known,
-            fn one(x: @This(), _: usize, i: usize) void {
-                const row = &x.rows[i];
-                row.changed = !files.Witness.holds(x.io, row.file, if (row.row.kind == 0) null else row.row.is);
-            }
-        };
-        team.each(rows.len, Looking{ .io = s.io, .rows = rows }, Looking.one);
+        try files.Witness.compare(a, s.io, looks, team);
         try s.known.ensureTotalCapacity(a, @intCast(rows.len));
         for (rows) |row| s.known.putAssumeCapacity(row.file, row.row);
         var again = false;
-        for (rows) |row| if (row.changed) {
+        for (rows, looks) |row, x| if (x.changed) {
             again = true;
             if (row.row.kind != 2) return .no;
         };
         if (!again) return .yes;
         var edited: std.StringHashMapUnmanaged(void) = .empty;
-        for (rows) |*row| if (row.changed) {
+        for (rows, looks) |*row, x| if (x.changed) {
             var witness: files.Witness = .{ .a = a, .io = s.io };
             const reader: files.Reader = .{ .io = s.io, .roots = roots, .witness = &witness };
             // Whoever checks it reads it again and says why it cannot be read.
