@@ -370,6 +370,13 @@ pub fn summarize(a: A, packages: []const ladder.Package, results: []ladder.Resul
     }
     for (clusters.values()[0..@min(top, clusters.count())]) |c| try w.print("{d} sole, {d} crates, {d} {s}: {s}\n    {s}\n", .{ c.sole, c.crates, c.faults, if (stage == .bodies or stage == .flow) "failures" else "faults", c.key, c.example });
     if (stage == .bodies or stage == .flow) for (results) |*r| try r.bodies.examples(w);
+    if (stage == .bodies and failures) {
+        try w.writeAll("every failing body: definition, reason, place, types\n");
+        for (results) |*r| {
+            std.mem.sortUnstable([]const u8, r.bodies.every.items, {}, @import("mod.zig").textLess);
+            for (r.bodies.every.items) |line| try w.print("{s}\n", .{line});
+        }
+    }
     if (stage == .code and failures) for (results) |*r| {
         for (r.code.examples.items) |line| try w.print("{s}\n", .{line});
     };
