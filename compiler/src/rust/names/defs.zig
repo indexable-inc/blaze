@@ -64,6 +64,7 @@ pub const Visibility = union(enum) {
 
 /// One row per definition, in source order; a parent comes before its children.
 pub const Row = struct {
+    array_length: bool = false,
     kind: Kind,
     parent: Def,
     name: ids.Symbol,

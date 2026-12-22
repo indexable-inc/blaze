@@ -321,11 +321,12 @@ const Walk = struct {
     fn nested(w: *Walk, n: Index, kind: d.Kind) !ids.Def {
         return w.c.add(.{ .kind = kind, .name = .empty, .vis = .{ .restricted = w.c.scope(w.owner) }, .parent = w.enclosing orelse w.owner, .place = .{ .buffer = w.at.buffer, .node = n } }, .{});
     }
-    fn constant(w: *Walk, n: Index) anyerror!void {
+    fn constant(w: *Walk, n: Index, array_length: bool) anyerror!void {
         if (n == .none) return;
         const outer = w.enclosing;
         defer w.enclosing = outer;
         w.enclosing = try w.nested(n, .anon_const);
+        w.c.rows.items(.array_length)[w.enclosing.?.index] = array_length;
         try w.visit(n);
     }
     fn many(w: *Walk, list: tree.List) anyerror!void {
@@ -395,7 +396,7 @@ const Walk = struct {
                 try w.visit(p.ty);
                 try w.visit(p.default);
             },
-            .variant => |p| try w.constant(p.discriminant),
+            .variant => |p| try w.constant(p.discriminant, false),
             .generics => |p| {
                 try w.many(p.params);
                 try w.many(p.where_);
@@ -462,7 +463,7 @@ const Walk = struct {
             .ty_slice => |p| try w.visit(p.elem),
             .ty_array => |p| {
                 try w.visit(p.elem);
-                try w.constant(p.len);
+                try w.constant(p.len, true);
             },
             inline .ty_tuple, .expr_tuple, .expr_array, .pat_tuple, .pat_slice => |p| try w.many(p.elems),
             inline .ty_impl, .ty_dyn => |p| try w.many(p.bounds),
@@ -526,7 +527,7 @@ const Walk = struct {
                 if (w.enclosing == null) w.enclosing = owner;
                 try w.statements(p.stmts);
             },
-            .arg_const => |p| try w.constant(p.value),
+            .arg_const => |p| try w.constant(p.value, false),
             inline .ty_typeof, .pat_lit, .stmt_expr, .expr_unary, .expr_borrow, .expr_field, .expr_try, .expr_await, .expr_return, .expr_yield, .expr_become, .expr_yeet, .expr_struct_field, .expr_paren, .expr_attrs => |p| try w.visit(p.value),
             inline .expr_binary, .expr_assign, .expr_assign_op => |p| {
                 try w.visit(p.lhs);
@@ -584,7 +585,7 @@ const Walk = struct {
             .expr_continue => |p| try w.label(p.label, false),
             .expr_repeat => |p| {
                 try w.visit(p.value);
-                try w.constant(p.len);
+                try w.constant(p.len, true);
             },
             .expr_struct => |p| {
                 try w.visit(p.path);

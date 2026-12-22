@@ -197,6 +197,7 @@ pub fn Database(comptime Names: type) type {
             }
 
             pub fn anonymous(q: *Q, d: Def) Error!ty.Ty {
+                if (q.row(d).array_length) return .prim(.usize);
                 const owner = q.parent(d) orelse return q.fail(d, "anonymous constant owner");
                 if (q.kind(owner) == .variant) {
                     const adt_def = q.parent(owner) orelse return q.fail(d, "discriminant owner");
