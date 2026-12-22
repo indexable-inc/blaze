@@ -15,6 +15,7 @@ const SelfKey = @import("types/query.zig").SelfKey;
 const Database = @import("session.zig").Database;
 const Team = @import("../fast/team.zig").Team;
 const IdMap = @import("map.zig").Map;
+const Sink = @import("types/digest.zig").Quick;
 const Def = ids.Def;
 const Place = defs.Place;
 const A = std.mem.Allocator;
@@ -154,44 +155,6 @@ fn item(c: *const Crate, d: Def) bool {
         .variant, .constructor, .field, .param_type, .param_const, .param_lifetime, .closure, .anon_const, .opaque_type, .param_impl => false,
     };
 }
-
-/// A fast digest for what is compared once in a run, on this machine.
-pub const Sink = struct {
-    const Hash = std.crypto.auth.siphash.SipHash128(1, 3);
-    hash: Hash = .init(&@splat(0x5b)),
-    held: [32]u64 = undefined,
-    len: usize = 0,
-
-    pub fn word(s: *Sink, x: u64) void {
-        if (s.len == s.held.len) s.flush();
-        s.held[s.len] = x;
-        s.len += 1;
-    }
-    pub fn wide(s: *Sink, x: u128) void {
-        s.word(@truncate(x));
-        s.word(@truncate(x >> 64));
-    }
-    pub fn bytes(s: *Sink, text: []const u8) void {
-        s.word(text.len);
-        var rest = text;
-        while (rest.len >= 8) : (rest = rest[8..]) s.word(std.mem.readInt(u64, rest[0..8], .little));
-        if (rest.len == 0) return;
-        var last: [8]u8 = @splat(0);
-        @memcpy(last[0..rest.len], rest);
-        s.word(std.mem.readInt(u64, &last, .little));
-    }
-    fn flush(s: *Sink) void {
-        s.hash.update(std.mem.sliceAsBytes(s.held[0..s.len]));
-        s.len = 0;
-    }
-    /// Never zero, which stands for nothing at all.
-    pub fn end(s: *Sink) u128 {
-        s.flush();
-        var out: [16]u8 = undefined;
-        s.hash.final(&out);
-        return @max(1, std.mem.readInt(u128, &out, .little));
-    }
-};
 
 /// Names the definitions in order. An impl has no name, so its header is it, and those that agree in everything are
 /// told apart by their order: to add one before another only makes more work.
