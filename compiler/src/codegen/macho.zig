@@ -380,7 +380,7 @@ pub fn publishImage(allocator: Allocator, io: std.Io, path: []const u8, bytes: [
     // Write to a fresh sibling temporary file and atomically rename into `path`.
     // This preserves any existing binary on failure AND guarantees a brand-new inode
     // so macOS never reuses a stale kernel code-signature (`csblob`) cache entry.
-    const pid = if (@import("builtin").os.tag == .windows) std.os.windows.GetCurrentProcessId() else std.c.getpid();
+    const pid = @import("../store/gc.zig").processId();
     const tmp_path = try std.fmt.allocPrint(allocator, "{s}.blaze-tmp.{d}", .{ path, pid });
     defer allocator.free(tmp_path);
 
