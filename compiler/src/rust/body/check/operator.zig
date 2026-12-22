@@ -320,7 +320,13 @@ pub fn deref(c: anytype, s: anytype, base: T) anyerror!?T {
                 var goals: std.ArrayList(T) = .empty;
                 defer goals.deinit(c.a);
                 var to = (try s.expand(goal, &goals) orelse return error.AmbiguousDerefTarget).value.?;
-                if ((try s.normalize(&to)).status != .yes or !try eq(&c.table, next, to)) return error.AmbiguousDerefTarget;
+                if ((try s.normalize(&to)).status != .yes) {
+                    // A field's `ArrayVec<S::Stack>` has a variable for `S::Stack` until its goal is solved.
+                    try calls.solve(c, false);
+                    const now = try c.table.resolve(base);
+                    return if (now == base) error.AmbiguousDerefTarget else deref(c, s, now);
+                }
+                if (!try eq(&c.table, next, to)) return error.AmbiguousDerefTarget;
                 taken = true;
                 return c.table.shallow(next);
             },

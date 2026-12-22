@@ -186,7 +186,9 @@ fn dropInner(s: anytype, t: Term, seen: *IdMap(Term, bool), depth: usize) anyerr
         },
         .slice => |slice| return dropInner(s, slice.elem, seen, depth + 1),
         inline .pattern, .via => |p| return dropInner(s, p.ty, seen, depth + 1),
-        .tuple, .closure, .coroutine_closure, .coroutine, .adt => {},
+        // Its glue decides by the state that it is in.
+        .coroutine => return true,
+        .tuple, .closure, .coroutine_closure, .adt => {},
         .alias => {
             if (comptime !@hasDecl(@TypeOf(s.*), "normalize")) return error.UnnormalizedDropType;
             var concrete = t;
@@ -224,9 +226,8 @@ fn dropInner(s: anytype, t: Term, seen: *IdMap(Term, bool), depth: usize) anyerr
                 if (try dropInner(s, elem.term(), seen, depth + 1)) return true;
             }
         },
-        inline .closure, .coroutine_closure, .coroutine => |c, tag| {
-            const fields = if (tag == .coroutine) (try s.q.coroutine(c.def)).fields else (try s.q.callable(c.def)).captures;
-            for (ts.items(try fold.subst(ts, fields, c.args))) |field| {
+        inline .closure, .coroutine_closure => |c| {
+            for (ts.items(try fold.subst(ts, (try s.q.callable(c.def)).captures, c.args))) |field| {
                 if (try dropInner(s, field.term(), seen, depth + 1)) return true;
             }
         },
@@ -298,9 +299,6 @@ const Fixture = struct {
             return q.ty_of;
         }
         fn callable(_: Q, _: Def) !query.Callable {
-            return error.Reported;
-        }
-        fn coroutine(_: Q, _: Def) !query.Coroutine {
             return error.Reported;
         }
     };

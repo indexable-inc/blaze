@@ -292,9 +292,12 @@ pub const Slot = struct {
     }
     fn rootAddress(s: Slot, c: *C, depth: u32) !V {
         if (depth == 0) {
-            const homes = c.homes orelse return error.MissingHome;
-            if (homes[s.id].base == ssa.NONE) return error.MissingHome;
-            return if (s.part) homes[s.id].address(c.b) else homes[s.id].base;
+            if (c.homes) |homes| if (homes[s.id].base != ssa.NONE) return if (s.part) homes[s.id].address(c.b) else homes[s.id].base;
+            // A local without bytes has a home only when it is borrowed. An array in it still goes by address, and
+            // any aligned one does for a copy of nothing.
+            const t = c.body.locals[s.id / lower.stride].ty;
+            if (try values.classify(c.ts, c.records, t) != .none) return error.MissingHome;
+            return c.b.constU64((try values.layoutOf(c.ts, c.records, t)).alignment);
         }
         var ptr = try c.read(s.id);
         for (1..depth) |_| ptr = try c.b.load64(ptr, 0);
@@ -360,7 +363,7 @@ pub fn reserve(c: *C, a: std.mem.Allocator, glue: ?*const @import("dispatch.zig"
     for (c.body.blocks) |block| if (block.terminator == .drop) {
         const p = block.terminator.drop.place;
         const s = try Slot.of(c, p);
-        if (try @import("dispatch.zig").resolve(glue, s.t) != .trivial) try reservePlace(c, a, p);
+        if (try @import("dispatch.zig").resolve(glue, s.t, block.terminator.drop) != .trivial) try reservePlace(c, a, p);
     };
 }
 

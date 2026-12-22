@@ -107,7 +107,7 @@ pub fn lower(a: Allocator, f: *const ssa.Function, sum: *Sum) Allocator.Error!?s
 }
 
 fn build(a: Allocator, f: *const ssa.Function, k: Kernel) !ssa.Function {
-    var b = try ssa.SsaBuilder.init(a, f.name, f.param_types[0..f.param_count], f.ret_type);
+    var b = try ssa.SsaBuilder.define(a, f.name, f.signature());
     b.attrs = f.attrs;
     defer b.deinit();
     const entry = try b.createBlock();

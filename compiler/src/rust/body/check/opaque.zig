@@ -1,6 +1,5 @@
 //! Reveal return-position opaques only inside their defining body. Instantiating
 //! an item at a call site must preserve its nominal alias.
-const std = @import("std");
 const IdMap = @import("../../map.zig").Map;
 const ty = @import("../../types/ty.zig");
 const fold = @import("../../types/fold.zig");
@@ -15,12 +14,6 @@ pub fn output(c: anytype, written: T, is_async: bool) anyerror!T {
     }
     const result = try fold.erase(c.ts, written);
     if (!is_async and !c.ts.flags(result).has_alias) return result;
-    const inner = try revealed(c, result, is_async);
-    if (c.hidden.items.len != 0) try promised(c, if (is_async) c.hidden.items[0].ty else inner);
-    return inner;
-}
-
-fn revealed(c: anytype, result: T, is_async: bool) anyerror!T {
     var walk: Reveal(@TypeOf(c)) = .{ .c = c };
     defer walk.cache.deinit(c.a);
     if (!is_async) return walk.visit(result);
@@ -41,55 +34,6 @@ fn revealed(c: anytype, result: T, is_async: bool) anyerror!T {
         return inner;
     }
     return error.MissingAsyncProjection;
-}
-
-/// The trait may say that what its method returns is `Send`. Of an opaque type of this method only
-/// the body knows that; `items/methods.zig` proves every other bound.
-fn promised(c: anytype, value: T) !void {
-    const query = @import("../../types/query.zig");
-    const owner = c.b.owner;
-    if (c.q.kind(owner) != .assoc_fn) return;
-    const parent = c.q.parent(owner) orelse return;
-    if (c.q.kind(parent) != .impl) return;
-    const imp = try c.q.impl(parent);
-    const tr = imp.trait orelse return;
-    const decl = for ((try c.q.trait(tr.def)).items) |x| {
-        if (c.q.kind(x) == .assoc_fn and c.q.name(x) == c.q.name(owner)) break x;
-    } else return;
-    for (c.q.children(decl)) |child| {
-        if (c.q.kind(child) == .opaque_type) break;
-    } else return;
-    const own = c.ts.items(try c.q.identity(owner))[(try c.q.generics(owner)).start..];
-    const args = try @import("../../types/solve/root.zig").concat(c.ts, c.ts.items(tr.args), own);
-    const tys = c.ts.items(c.ts.get((try c.q.signature(decl)).sig).sig.tys);
-    var values: struct {
-        c: @TypeOf(c),
-        decl: @TypeOf(decl),
-        found: std.ArrayList(struct { T, T }) = .empty,
-        pub fn visit(w: *@This(), t: T) anyerror!T {
-            const ts = w.c.ts;
-            if (!ts.flags(t).has_alias) return t;
-            const k = ts.get(t);
-            if (k != .alias or k.alias.kind != .opaque_ or query.definer(w.c.q, k.alias.def) != w.decl) return fold.mapChildren(ts, t, w);
-            for (w.found.items) |x| if (x[0] == t) return x[1];
-            const v = try w.c.fresh(.general);
-            try w.found.append(w.c.a, .{ t, v });
-            return v;
-        }
-    } = .{ .c = c, .decl = decl };
-    const calls = @import("calls.zig");
-    const wanted = try values.visit(try fold.erase(c.ts, try fold.subst(c.ts, tys[tys.len - 1].term(), args)));
-    // Another shape is the signature's fault, which its own check reports.
-    if (!try @import("../../types/relate.zig").eq(&c.table, try calls.normalized(c, wanted), try calls.normalized(c, value))) return;
-    var i: usize = 0;
-    while (i < values.found.items.len) : (i += 1) {
-        const alias = c.ts.get(values.found.items[i][0]).alias;
-        for (try c.q.itemBounds(alias.def)) |bound| {
-            if (c.ts.get(bound) != .is_trait or !(try c.q.trait(c.ts.get(bound).is_trait.trait)).flags.auto) continue;
-            const goal = try values.visit(try fold.eraseFree(c.ts, try fold.subst(c.ts, bound, alias.args)));
-            try c.pending.append(c.a, .{ .at = c.b.value, .pred = goal });
-        }
-    }
 }
 
 /// A type as the body declares it, its constants and associated types computed.

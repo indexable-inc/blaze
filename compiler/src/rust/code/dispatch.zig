@@ -13,16 +13,20 @@ const Drop = @FieldType(g.Terminator, "drop");
 // Only the owner of the monomorphic instance graph knows which drops
 // have been proved trivial. An absent entry is never that proof.
 pub const Glue = union(enum) { trivial, item: ty.Ty };
-pub const Table = IdMap(ty.Ty, Glue);
+pub const Table = IdMap(Ended, Glue);
+/// `shell`: a box whose contents are gone.
+pub const End = enum(u32) { whole, shell };
+pub const Ended = struct { t: ty.Ty, end: End = .whole };
 
-pub fn resolve(table: ?*const Table, t: ty.Ty) !Glue {
+/// `t`: the type of the place that `d` ends.
+pub fn resolve(table: ?*const Table, t: ty.Ty, d: Drop) !Glue {
     const map = table orelse return error.GapDrop;
-    return map.get(t) orelse error.GapDropGlue;
+    return map.get(.{ .t = t, .end = if (d.shell) .shell else .whole }) orelse error.GapDropGlue;
 }
 
 pub fn emit(c: *lower.Context, d: Drop, opts: calls.Options) !void {
     const s = try c.slot(d.place);
-    const glue = try resolve(opts.drops, s.t);
+    const glue = try resolve(opts.drops, s.t, d);
     const target = try c.blockId(d.target);
     if (glue == .item) {
         const instances = opts.instances orelse return error.GapInstance;
@@ -43,9 +47,11 @@ pub fn emit(c: *lower.Context, d: Drop, opts: calls.Options) !void {
 }
 
 pub fn checkReceiver(ts: ty.Types, t: ty.Ty, receiver: ty.Ty) !void {
-    if (ts.tag(receiver) != .ptr) return error.InvalidDropSignature;
-    const ptr = ts.get(receiver).ptr;
-    if (ptr.ty != t or ptr.mutability != .mut) return error.InvalidDropSignature;
+    const ok = switch (ts.get(receiver)) {
+        inline .ptr, .ref => |p| p.ty == t and p.mutability == .mut,
+        else => false,
+    };
+    if (!ok) return error.InvalidDropSignature;
 }
 
 /// The address of `item` as a value of a function pointer type.
@@ -153,7 +159,7 @@ test "rust.code drop glue observes fields and mutates the original pointee" {
     const id = try module.addFunction(a, try lower.lowerWith(a, ts, &glue, .{ .records = &records }));
     try instances.put(a, item, .{ .id = id, .signature = sig });
     try std.testing.expectError(error.GapDropGlue, lower.lowerWith(a, ts, &caller, .{ .records = &records, .drops = &table }));
-    try table.put(a, record, .{ .item = item });
+    try table.put(a, .{ .t = record }, .{ .item = item });
     const entry = try module.addFunction(a, try lower.lowerWith(a, ts, &caller, .{ .instances = &instances, .records = &records, .drops = &table }));
     var code = try native.publish(a, &module);
     defer code.deinit();

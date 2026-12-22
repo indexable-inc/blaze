@@ -72,6 +72,14 @@ test "rust.items a method of an impl serves wherever the trait's is called" {
         .{ "trait T{fn m<'a,X:P+'static,S:P>(&'a self,s:&'a S)->impl P+'a;} impl T for u8{fn m<'a,X:P+'static,S:P>(&'a self,s:&'a S)->&'a S{s}} impl<'a,S:P> P for &'a S{type V=u8;}", null },
         .{ "trait T{fn m<'a,S:P>(&'a self,s:S)->impl P+'a;} impl T for u8{fn m<'a,S:P>(&'a self,s:S)->S{s}}", "E0309" },
         .{ "trait T{fn m(x:&[u8]);} impl T for u8{fn m(x:&[u16]){}}", "E0053" },
+        .{ "trait D{type G:?Sized;fn m(&mut self)->&mut Self::G;} struct M<'a,X:?Sized>(&'a mut X); impl<'a,X:?Sized+'a> D for M<'a,X>{type G=X;fn m(&mut self)->&mut X{loop{}}}", null },
+        .{ "trait D{type O;fn m(self)->Self::O;} struct S<X>(X); struct M<'o,X>(&'o mut S<X>); impl<'o,X:'o> D for M<'o,X>{type O=&'o mut S<X>;fn m(self)->&'o mut S<X>{loop{}}}", null },
+        .{ "trait Y<'a>:'static{} trait N<X:'static>{} impl<X:for<'a> Y<'a>> N<X> for u8{}", null },
+        .{ "trait Y<'a>{} trait N<X:'static>{} impl<X:for<'a> Y<'a>> N<X> for u8{}", "E0310" },
+        .{ "trait Y<'a>:'a{} trait N<X:'static>{} impl<X:for<'a> Y<'a>> N<X> for u8{}", null },
+        .{ "trait N<X:'static>{} impl<X> N<X> for u8 where for<'a> X:'a{}", null },
+        .{ "trait N<'a,X>:'a{} impl<'a,X> N<'a,X> for &'a mut (dyn P<V=X>+'a){}", null },
+        .{ "trait N<'a,X>:'a{} impl<'a,X> N<'a,X> for *mut (dyn P<V=X>+'a){}", "E0309" },
         .{ "trait T{fn m<A,B>(a:A,b:B);} impl T for u8{fn m<A,B>(a:B,b:A){}}", "E0053" },
     };
     inline for (cases) |case| try table(&.{.{ more ++ case[0], case[1] }});
@@ -156,6 +164,10 @@ test "rust.items an associated type is looked up where its parameter or impl dec
         .{ "trait C{type X;} fn f<T:B>() where T::X:A{fn g<T:C>() where T::X:A{}}", null },
         .{ "trait C{type X;} fn f<T:B+C>() where T::X:A{}", "E0221" },
         .{ "trait C{} fn f<T:B>(){fn g<T:C>() where T::X:A{}}", "E0220" },
+        // A macro's `$t:ty` arrives in parentheses.
+        .{ "trait C{type X;} fn f<T>(x:T::X) where (T):C{}", null },
+        .{ "trait C{type X;} trait D where (Self):C{fn f(x:Self::X);}", null },
+        .{ "trait C{type X;} fn f<T,U>(x:T::X) where (U):C{}", "E0220" },
         // `Self` in an impl of a trait.
         .{ "trait C<R>{type X; fn f()->Self::X;} struct N<T>(T); impl<T:B> C<N<T>> for T{type X=u8; fn f()->Self::X{loop{}}}", null },
         .{ "trait C{fn f(x:&u8);} impl<T:B> C for T{fn f(x:&Self::X){}}", "E0220" },

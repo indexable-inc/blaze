@@ -3,7 +3,7 @@ const std = @import("std");
 test "rust.code clone of tuples, closures and functions" {
     const dispatch = @import("../programs.zig");
     const prelude =
-        \\#[lang="copy"] trait Duplicable:Dup {} #[lang="drop"] trait Dispose {fn drop(&mut self);}
+        \\#[lang="copy"] trait Duplicable:Dup {} #[lang="drop"] trait Dispose {fn drop(&mut self);} #[lang="drop_glue"] fn drop_glue<T>(_: &mut T) {}
         \\#[lang="clone"] trait Dup:Sized {fn clone(&self)->Self; fn clone_from(&mut self,o:&Self){*self=o.clone()}}
         \\impl Dup for i32{fn clone(&self)->i32{*self}} impl Duplicable for i32{}
         \\struct N(i32); impl Dup for N{fn clone(&self)->N{N(self.0+1)}}
@@ -34,7 +34,7 @@ test "rust.code clone of tuples, closures and functions" {
 
 test "rust.code closures as function pointers" {
     const mono = @import("../../mono/mod.zig");
-    const prelude = mono.closure_fixture[0..comptime std.mem.indexOf(u8, mono.closure_fixture, "#[unsafe(no_mangle)]").?] ++ "#[lang=\"drop\"] trait Dispose {} ";
+    const prelude = mono.closure_fixture[0..comptime std.mem.indexOf(u8, mono.closure_fixture, "#[unsafe(no_mangle)]").?] ++ "#[lang=\"drop\"] trait Dispose {} #[lang=\"drop_glue\"] fn drop_glue<T>(_: &mut T) {} ";
     var failed: usize = 0;
     for ([_][]const u8{
         "fn f()->i32{let p:fn(i32)->i32=|x|x+1; p(36)}",
