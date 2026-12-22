@@ -26,6 +26,7 @@ pub fn pointer(ts: ty.Types, t: ty.Ty) bool {
 pub fn pointee(ts: ty.Types, t: ty.Ty) !ty.Ty {
     return switch (ts.get(t)) {
         inline .ref, .ptr => |p| p.ty,
+        .pattern => |p| pointee(ts, p.ty),
         else => error.InvalidDeref,
     };
 }

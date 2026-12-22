@@ -852,7 +852,25 @@ test "rust.flow a value moved or replaced in part drops the rest once" {
         .{ "fn go(l:*mut i32,c:bool){let mut p=D(l,1); if c {set(&mut p,D(l,2));} unsafe{*l=*l*10+6;}} fn set<T>(p:&mut T,v:T){*p=v;}", 61, 162 },
         .{ "struct P{a:D,b:D} fn go(l:*mut i32,c:bool){let p=(P{a:D(l,1),b:D(l,2)},D(l,3)); if c {drop(p.0.b);} else {drop(p.1);} unsafe{*l=*l*10+6;}}", 3612, 2613 },
         .{ "fn go(l:*mut i32,c:bool){let p=[D(l,1),D(l,2),D(l,3)]; if c {let [_,b,_]=p; unsafe{*l=*l*10+5;}} unsafe{*l=*l*10+6;}}", 6123, 52613 },
+        .{ "fn look(d:&D,c:bool)->bool{unsafe{*d.0=*d.0*10+8;} c} fn go(l:*mut i32,c:bool){let o=E::Two(D(l,1),D(l,2)); match o {E::Two(a,_) if look(&a,c)=>{unsafe{*l=*l*10+5;}}, E::Two(_,b)=>drop(b), _=>{}} unsafe{*l=*l*10+6;}}", 8261, 85162 },
         .{ "union U{a:u32,b:u8} fn go(l:*mut i32,c:bool){let u=if c {U{b:3}} else {U{a:259}}; unsafe{*l=*l*10+u.b as i32;}}", 3, 3 },
+    }) |row| {
+        inline for (.{ skip, run }, .{ row[1], row[2] }) |end, expected| try @import("../../code/dispatch.zig").expectEdition(traits ++ row[0] ++ end, expected, .rust2024);
+    }
+}
+
+// The digit 9 is the box's own destructor: it follows what the box still owns.
+test "rust.flow a box ends what it still owns and then itself" {
+    const traits = "#[lang=\"copy\"] trait Copy {} #[lang=\"drop\"] trait Drop {fn drop(&mut self);} fn drop<T>(_:T){} #[lang=\"drop_glue\"] unsafe fn glue<T:PointeeSized>(_:&mut T){} #[lang=\"manually_drop\"] struct M<T>(T); #[lang=\"owned_box\"] struct Box<T:PointeeSized>(*mut T,*mut i32); impl<T:PointeeSized> Drop for Box<T>{fn drop(&mut self){unsafe{*self.1=*self.1*10+9;}}} struct D(*mut i32,i32); impl Drop for D{fn drop(&mut self){unsafe{*self.0=*self.0*10+self.1;}}} struct P{a:D,b:D} enum O{Some(Box<L>),None} struct L(D,O); ";
+    const run = " fn f()->i32{let mut n=0; go(&mut n,true); n}";
+    const skip = " fn f()->i32{let mut n=0; go(&mut n,false); n}";
+    inline for (.{
+        .{ "fn go(l:*mut i32,c:bool){let mut m=M(D(l,1)); let b=Box(&mut m.0 as *mut D,l); if c {drop(*b);} unsafe{*l=*l*10+6;}}", 619, 169 },
+        .{ "fn go(l:*mut i32,c:bool){let mut m=M(D(l,1)); let mut b=Box(&mut m.0 as *mut D,l); if c {drop(*b); *b=D(l,3);} unsafe{*l=*l*10+6;}}", 619, 1639 },
+        .{ "fn go(l:*mut i32,c:bool){let mut m=M(D(l,1)); let mut b=Box(&mut m.0 as *mut D,l); if c {*b=D(l,3);} unsafe{*l=*l*10+6;}}", 619, 1639 },
+        .{ "fn go(l:*mut i32,c:bool){let mut m=M(P{a:D(l,1),b:D(l,2)}); let b=Box(&mut m.0 as *mut P,l); if c {drop(b.a);} else {drop((*b).b);} unsafe{*l=*l*10+6;}}", 2619, 1629 },
+        .{ "fn go(l:*mut i32,c:bool){let mut m=M(L(D(l,1),O::None)); let mut n=M(L(D(l,2),O::Some(Box(&mut m.0 as *mut L,l)))); let b=Box(&mut n.0 as *mut L,l); if c {let L(_,o)=*b; unsafe{*l=*l*10+5;}} unsafe{*l=*l*10+6;}}", 62199, 519629 },
+        .{ "fn go(l:*mut i32,c:bool){let mut m=M(7); let b=Box(&mut m.0 as *mut i32,l); unsafe{if c {*l=*b;}} unsafe{*l=*l*10+6;}}", 69, 769 },
     }) |row| {
         inline for (.{ skip, run }, .{ row[1], row[2] }) |end, expected| try @import("../../code/dispatch.zig").expectEdition(traits ++ row[0] ++ end, expected, .rust2024);
     }

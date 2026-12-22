@@ -278,7 +278,7 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
                 .ptr => |r| r.ty,
                 .ref => |r| r.ty,
                 .prim => c.fault(e, .not_dereferencable, v, .err),
-                else => operator.unary(c, e, x, v),
+                else => operator.contents(c, v) orelse operator.unary(c, e, x, v),
             };
             if (x.op == .neg and c.ts.tag(v) == .arbitrary_int and c.b.exprs[@backingInt(x.value)] == .lit) return v;
             if (!builtin(c.ts, v)) return operator.unary(c, e, x, v);

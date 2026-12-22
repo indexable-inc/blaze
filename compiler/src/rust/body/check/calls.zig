@@ -538,8 +538,10 @@ pub fn call(c: anytype, e: Expr, x: @FieldType(hir.Node, "call"), expected: ?T) 
                 if (try callable(c, e, x, callee, expected)) |out| return out;
                 if (comptime !@hasField(@TypeOf(c.q.*), "db")) return error.CallableTrait;
                 var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try environment(c));
-                callee = c.table.shallow(try @import("operator.zig").deref(c, &s, callee) orelse return c.fault(e, .not_callable, callee, .err));
-                try c.adjust(x.callee, .{ .deref = .not }, callee);
+                const operator = @import("operator.zig");
+                const next = c.table.shallow(try operator.deref(c, &s, callee) orelse return c.fault(e, .not_callable, callee, .err));
+                try operator.step(c, e, x.callee, callee, next, .not);
+                callee = next;
             },
             else => return error.CallableTrait,
         }
@@ -735,8 +737,9 @@ fn take(c: anytype, s: anytype, e: Expr, x: Method, chain: []const T, p: Pick) !
         .ref => try c.adjust(x.receiver, .{ .deref = null }, to),
         .array => {},
         else => {
-            try c.adjust(x.receiver, .{ .deref = .not }, to);
-            overloaded = true;
+            const operator = @import("operator.zig");
+            try operator.step(c, e, x.receiver, from, to, .not);
+            if (operator.contents(c, from) == null) overloaded = true;
         },
     };
     if (overloaded and (p.step == .mutable or (p.step == .value and kind == .ref and kind.ref.mutability == .mut))) try @import("operator.zig").makeMutable(c, x.receiver, chain[0], start);

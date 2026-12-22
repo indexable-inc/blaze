@@ -93,12 +93,19 @@ pub fn finish(a: std.mem.Allocator, ts: ty.Types, built: *const g.Body, q: anyty
         if (st != .assign or st.assign.place.path.len == 0) continue;
         const p = st.assign.place;
         var t = b.locals[@backingInt(p.local)].ty;
+        var readonly = false;
         for (b.projection(p)) |step| switch (step) {
             .deref => switch (ts.get(t)) {
-                inline .ref, .ptr => |v| {
-                    if (v.mutability == .not) return .{ .fault = .{ .origin = o, .code = .readonly } };
+                .ref => |v| {
+                    readonly = readonly or v.mutability == .not;
                     t = v.ty;
                 },
+                // A raw pointer can be written wherever it is found.
+                .ptr => |v| {
+                    readonly = v.mutability == .not;
+                    t = v.ty;
+                },
+                .adt => t = try g.stepType(ts, t, step),
                 else => return error.GapDerefWrite,
             },
             .field => |f| t = f.ty,
@@ -108,6 +115,7 @@ pub fn finish(a: std.mem.Allocator, ts: ty.Types, built: *const g.Body, q: anyty
             },
             .constant_index, .subslice, .downcast => return error.GapProjectedWrite,
         };
+        if (readonly) return .{ .fault = .{ .origin = o, .code = .readonly } };
     }
     const regions = @import("check/regions.zig");
     var calls: regions.Calls = if (comptime @TypeOf(q) != @TypeOf(null)) try regions.callsFor(a, ts, q, b) else .empty;

@@ -37,6 +37,9 @@ const Builder = struct {
     overflow: bool,
     edition: ids.Edition,
     map: []?g.Local,
+    /// `.look` leaves a value that a binding moves where it is, and `.take` binds only those.
+    binding: enum { all, look, take } = .all,
+    looks: @import("../../map.zig").Map(hir.Local, P) = .empty,
     labels: []?Label,
     locals: List(g.LocalInfo) = .empty,
     blocks: List(g.BlockInfo) = .empty,
@@ -215,22 +218,27 @@ const Builder = struct {
         defer s.depth -= 1;
         return adjust.place(s, e, s.adjustments(e));
     }
+    /// Where a binding is: in its own local, or still inside the matched value while a guard looks at it.
+    pub fn bound(s: *const Builder, l: hir.Local) !P {
+        if (s.looks.get(l)) |p| return p;
+        return P.of(s.map[@backingInt(l)] orelse return error.UnboundLocal);
+    }
     pub fn rawPlace(s: *Builder, e: E) anyerror!P {
         if (s.env) |env| if (try env.lookup(s, e)) |p| return p;
         const i = @backingInt(e);
         const o = s.h.expr_origins[i];
         const r = s.t.resolution[i];
         switch (s.h.exprs[i]) {
-            .local => |l| return P.of(s.map[@backingInt(l)] orelse return error.UnboundLocal),
+            .local => |l| return s.bound(l),
             .path => {
                 if (r != .local) return adjust.address(s, e);
-                return P.of(s.map[@backingInt(r.local)] orelse return error.UnboundLocal);
+                return s.bound(r.local);
             },
             .unary => |u| {
                 if (r == .item and u.op == .deref) return nominal.projectedPlace(s, i, &.{u.value});
                 if (u.op != .deref or r != .builtin) return error.GapDerefPlace;
                 const tag = s.ts.tag(s.result(u.value));
-                if (tag != .ref and tag != .ptr) return error.GapDerefType;
+                if (tag != .ref and tag != .ptr and tag != .adt) return error.GapDerefType;
                 return s.project(try s.place(u.value), .deref);
             },
             .field => |f| {
@@ -274,6 +282,14 @@ const Builder = struct {
             .bind => |b| {
                 if (b.sub != .none) return error.GapNestedBinding;
                 const at = @backingInt(b.local);
+                const moved = v != null and v.? == .move and s.t.pat_mode[i] == .move;
+                switch (s.binding) {
+                    .all => {},
+                    .look => if (moved) return s.looks.put(s.a, b.local, v.?.move),
+                    .take => if (moved) {
+                        _ = s.looks.remove(b.local);
+                    } else return,
+                }
                 if (s.map[at] != null) return error.DuplicateBinding;
                 const info = s.h.locals[at];
                 const l = try s.local(s.t.local_ty[at], b.mode.is_mut, info.name, info.origin);

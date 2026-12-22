@@ -62,7 +62,7 @@ pub fn emit(s: anytype, t: T, d: g.Place, o: hir.Origin) anyerror!void {
     const start = std.math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
     for (info.captures) |cap| {
         const k = try key(cap);
-        var p = g.Place.of(s.map[@backingInt(k.local)] orelse return error.GapCaptureLocal);
+        var p = try s.bound(k.local);
         if (k.field) |idx| {
             const field_ty = if (cap.mode == .by_ref) s.ts.get(cap.ty).ref.ty else cap.ty;
             p = try s.project(p, .{ .field = .{ .index = idx, .ty = field_ty } });
