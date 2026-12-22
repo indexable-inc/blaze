@@ -113,7 +113,7 @@ fn compiler(a: A, tool: Tool, call: Call, r: Request, why: *S) Refused![]const S
             const to = if (std.mem.eql(u8, name, "/dev/null")) call.nowhere else name;
             if (to.ptr != call.nowhere.ptr and !try within(a, call.out, r.cwd, to)) return error.NativeOutputOutsideOutDir;
             try out.appendSlice(a, &.{ "-o", to });
-        } else if (equals(arg, &.{ "-I", "-isystem", "-iquote", "-idirafter", "-include", "-imacros", "-x", "-MF", "-MT", "-MQ", "-D", "-U", "-L" })) {
+        } else if (equals(arg, &.{ "-I", "-isystem", "-iquote", "-idirafter", "-include", "-imacros", "-x", "-MF", "-MT", "-MQ", "-D", "-U", "-L", "--param" })) {
             i += 1;
             if (i == r.args.len) return error.InvalidNativeArgument;
             try out.appendSlice(a, &.{ arg, r.args[i] });
@@ -237,6 +237,7 @@ test "rust.host native tool passes known flags in Zig's words and refuses the re
         .{ "x86_64-linux-gnu-gcc", "--target=x86_64-unknown-linux-gnu -c a.c", "cc -target x86_64-linux-gnu " ++ head ++ " -c a.c" },
         .{ "x86_64-linux-gnu-ar", "cq /o/liba.a /o/a.o", "ar cq /o/liba.a /o/a.o" },
         .{ "x86_64-linux-gnu-ranlib", "--version", "ranlib --version" },
+        .{ "x86_64-linux-gnu-gcc", "--param ssp-buffer-size=4 -c a.c", "cc -target x86_64-linux-gnu " ++ head ++ " --param ssp-buffer-size=4 -c a.c" },
         .{ "x86_64-linux-gnu-gcc", "-fsanitize-undefined-strip-path-components=-1 -c a.c", "cc -target x86_64-linux-gnu " ++ head ++ " -fsanitize-undefined-strip-path-components=-1 -c a.c" },
         .{ "cc", "--version", "cc -target aarch64-macos --version -E" },
         .{ "ar", "cqD /o/liba.a /o/a.o", "ar cqD /o/liba.a /o/a.o" },
