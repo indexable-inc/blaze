@@ -31,7 +31,7 @@ pub const End = enum {
 pub fn edge(terminator: g.Terminator) g.Unwind {
     return switch (terminator) {
         inline .call, .assert, .drop => |x| x.unwind,
-        .goto, .switch_int, .return_, .unwind_resume, .unwind_terminate, .unreachable_, .tail_call, .yield, .false_edge, .false_unwind => .unreachable_,
+        .goto, .switch_int, .return_, .unwind_resume, .unwind_terminate, .unreachable_, .canceled, .tail_call, .yield, .false_edge, .false_unwind => .unreachable_,
     };
 }
 
@@ -71,7 +71,7 @@ pub fn entered(c: *Context, a: std.mem.Allocator, opts: Options) !?[]const bool 
                 if (try dispatch.resolve(opts.drops, (try c.slot(x.place)).t) == .item) next[1] = pad(x.unwind);
             },
             .assert => |x| next = .{ x.target, pad(x.unwind) },
-            .return_, .unreachable_, .tail_call, .unwind_resume, .unwind_terminate => {},
+            .return_, .unreachable_, .canceled, .tail_call, .unwind_resume, .unwind_terminate => {},
             .yield, .false_edge, .false_unwind => return error.InvalidLoweredTerminator,
         }
         for (0..next.len + more.len) |i| {

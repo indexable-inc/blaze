@@ -22,12 +22,12 @@ pub fn elaborate(a: A, ts: ty.Types, q: anytype, b: *const g.Body, facts: Facts)
     if (b.phase != .built) return error.ExpectedBuiltBody;
     var rewrite = false;
     var drops = false;
-    var suspended = facts.context != null or facts.generator;
+    var suspended = facts.coroutine != null;
     for (b.blocks) |block| switch (block.terminator) {
         .false_edge, .false_unwind => rewrite = true,
         .drop => drops = true,
         .yield => suspended = true,
-        .assert, .goto, .switch_int, .return_, .unwind_resume, .unwind_terminate, .unreachable_, .call, .tail_call => {},
+        .assert, .goto, .switch_int, .return_, .unwind_resume, .unwind_terminate, .unreachable_, .canceled, .call, .tail_call => {},
     };
     for (b.statements) |stmt| switch (stmt) {
         .ascribe, .mention, .fake_read => rewrite = true,
@@ -406,7 +406,7 @@ fn Pass(comptime Q: type) type {
                         try s.event(.write, x.resume_arg, undefined);
                         queue.flow(s, x.resume_at);
                     },
-                    .return_, .unwind_resume, .unwind_terminate, .unreachable_, .tail_call => {},
+                    .return_, .unwind_resume, .unwind_terminate, .unreachable_, .canceled, .tail_call => {},
                 }
             }
             s.effect = effects;
@@ -506,7 +506,7 @@ fn Pass(comptime Q: type) type {
                 },
                 .assert => |x| try s.consume(x.cond, o),
                 .yield => |y| try s.consume(y.value, o),
-                .goto, .drop, .tail_call, .return_, .unreachable_, .unwind_resume, .unwind_terminate, .false_edge, .false_unwind => {},
+                .goto, .drop, .tail_call, .return_, .unreachable_, .canceled, .unwind_resume, .unwind_terminate, .false_edge, .false_unwind => {},
             }
         }
 
@@ -574,7 +574,7 @@ fn Pass(comptime Q: type) type {
                     x.target = try s.arrive(x.dest, to);
                 },
                 .yield => |*x| x.resume_at = try s.arrive(x.resume_arg, x.resume_at),
-                .tail_call, .switch_int, .assert, .return_, .unreachable_, .unwind_resume, .unwind_terminate, .goto => {},
+                .tail_call, .switch_int, .assert, .return_, .unreachable_, .canceled, .unwind_resume, .unwind_terminate, .goto => {},
             }
             s.blocks.items[i] = .{ .statements = span, .terminator = term, .origin = source.origin, .cleanup = source.cleanup };
         }

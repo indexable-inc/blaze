@@ -141,7 +141,8 @@ pub fn evaluate(s: anytype, goal: Term) anyerror!?Result {
         .ptr, .ref => return yes,
         else => {},
     };
-    if (lang == .unpin and k == .coroutine) return error.UnknownCoroutineMovability;
+    // Only what never borrows from itself across a suspension can move after it started.
+    if (lang == .unpin and k == .coroutine) return check((try s.coroutine(k.coroutine.def)).kind == .gen, goal);
     return structural(s, .{ .tr = tr }, k);
 }
 fn tail(s: anytype, k: ty.Kind) anyerror!?Term {
@@ -293,7 +294,7 @@ fn structural(s: anytype, req: Requirement, k: ty.Kind) anyerror!?Result {
             return try all(s, req, try s.asCompared(try fold.subst(s.ts, captures, c.args)));
         },
         .coroutine => |c| {
-            const fields = (try s.q.coroutine(c.def)).fields;
+            const fields = try s.q.held(c.def);
             return try all(s, req, try s.asCompared(try fold.subst(s.ts, fields, c.args)));
         },
         inline .ptr, .ref, .pattern => |p| return try req.prove(s, p.ty),

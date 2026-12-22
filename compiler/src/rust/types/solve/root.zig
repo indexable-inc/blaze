@@ -204,7 +204,7 @@ pub fn Solver(comptime Q: type) type {
             s.closure_reads +%= 1;
             return s.table.closures.get(d) orelse try s.q.callable(d);
         }
-        /// What it yields and returns. What it holds while suspended is `s.q.coroutine`'s to say.
+        /// What it yields and returns. What it holds while suspended is `s.q.held`'s to say.
         pub fn coroutine(s: *Self, d: Def) !query.Coroutine {
             s.closure_reads +%= 1;
             return s.table.coroutines.get(d) orelse try s.q.coroutine(d);
