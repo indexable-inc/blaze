@@ -11,7 +11,7 @@ const Io = std.Io;
 const A = std.mem.Allocator;
 const S = []const u8;
 
-const Cause = struct { rung: Rung, mark: ledger.Mark, reason: S, crates: usize = 0, example: ledger.Row, dir: S };
+const Cause = struct { rung: Rung, mark: ledger.Mark, reason: S, crates: usize = 0, example: ledger.Row, dir: S, system: S = "" };
 const Set = std.DynamicBitSetUnmanaged;
 const Crate = struct { name: S, open: Set, done: bool = false };
 
@@ -160,7 +160,7 @@ pub fn print(a: A, w: *Io.Writer, lost_to: *Io.Writer, table: *const ledger.Tabl
         for (root.rows.bad.items) |row| {
             const b = blame(row) orelse continue;
             const slot = try causes.getOrPut(a, try std.fmt.allocPrint(a, "{t} {s}", .{ b.rung, b.reason }));
-            if (!slot.found_existing) slot.value_ptr.* = .{ .rung = b.rung, .mark = row.mark, .reason = b.reason, .example = row, .dir = home(row, root.dir) };
+            if (!slot.found_existing) slot.value_ptr.* = .{ .rung = b.rung, .mark = row.mark, .reason = b.reason, .example = row, .dir = home(row, root.dir), .system = root.system };
             if (!(try seen.getOrPut(a, slot.index)).found_existing) slot.value_ptr.crates += 1;
         }
     }
@@ -239,7 +239,7 @@ pub fn print(a: A, w: *Io.Writer, lost_to: *Io.Writer, table: *const ledger.Tabl
             const c = &causes.values()[i];
             try w.print("    {t} {t} {s} (stops {d})", .{ c.mark, c.rung, c.reason, c.crates });
             try c.example.place(w);
-            try w.print("\n        zig-out/bin/blaze-ladder {s} --rung={t} --failures\n", .{ c.dir, c.rung });
+            try w.print("\n        zig-out/bin/blaze-ladder {s} --rung={t}{s}{s} --failures\n", .{ c.dir, c.rung, if (c.system.len == 0) "" else " --target=", c.system });
         }
     }
     return lost;
