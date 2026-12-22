@@ -27,7 +27,9 @@ pub fn prologue(allocator: Allocator, scratch: Allocator, code: *std.ArrayListUn
     const saved_callee = allocation.saved_callee;
     const saved_callee_len = allocation.saved_callee_len;
     const has_calls = allocation.has_calls;
-    const outgoing_bytes = allocation.outgoing_bytes;
+    // Large argument areas exceed the signed pair-transfer displacement.
+    const split: u32 = if (allocation.outgoing_bytes > 400) allocation.outgoing_bytes else 0;
+    const outgoing_bytes = allocation.outgoing_bytes - split;
     const frame_size = allocation.frame_size;
     const lr_save_bytes = allocation.lr_save_bytes;
     if (mode.isSfi()) {
@@ -47,7 +49,7 @@ pub fn prologue(allocator: Allocator, scratch: Allocator, code: *std.ArrayListUn
             try code.append(allocator, enc.str64Imm(saved_callee[ci], SP, off_words));
         }
     } else {
-        if (frame_size != 0) try emitSubSp(allocator, code, frame_size);
+        if (frame_size != split) try emitSubSp(allocator, code, frame_size - split);
         if (has_calls) {
             try code.append(allocator, enc.stp64(FP, LR, SP, @intCast(outgoing_bytes / 8)));
             try code.append(allocator, enc.addImm(FP, SP, @intCast(outgoing_bytes), false));
@@ -62,36 +64,62 @@ pub fn prologue(allocator: Allocator, scratch: Allocator, code: *std.ArrayListUn
         }
     }
 
+    if (split != 0) try emitSubSp(allocator, code, split);
     var entry_moves: std.ArrayListUnmanaged(Move) = .empty;
-    // Move incoming AAPCS64 parameters (x0..x7, then caller SP + 8 * (index - 8)) into their allocated locations immediately
-    // at function entry before any instruction can clobber `x0..x7`.
+    const Cursor = @import("calls.zig").Cursor;
+    var slots: [ssa.MAX_PARAMS]Cursor.Slot = undefined;
+    var cursor: Cursor = .{};
+    for (func.param_types[0..func.param_count], 0..) |ty, i| {
+        slots[i] = cursor.next(if (mode.isSfi()) .u64 else ty);
+    }
     for (0..n_insts) |i| {
-        if (ops[i] == .param) {
-            const index = auxs[i];
-            if (index >= ssa.MAX_PARAMS or (mode.isSfi() and index >= 8)) return error.TooManyCallArgs;
-            if (index >= 8) {
+        if (ops[i] != .param or locs[i].tag == .none) continue;
+        const index = auxs[i];
+        if (index >= func.param_count or (mode.isSfi() and index >= 8)) return error.TooManyCallArgs;
+        switch (slots[index]) {
+            .gp => |r| {
+                if (mode.isSfi()) {
+                    try emitStoreToLoc(allocator, code, locs[i], r);
+                } else if (locs[i].tag != .reg or locs[i].val != r) {
+                    try entry_moves.append(scratch, .{ .dst = locs[i], .src = .{ .tag = .reg, .val = r } });
+                }
+            },
+            .stack => |offset| if (func.param_types[index] != .f32) {
                 try entry_moves.append(scratch, .{
                     .dst = locs[i],
-                    .src = .{ .tag = .spill, .val = frame_size + (index - 8) * 8 },
+                    .src = .{ .tag = .spill, .val = frame_size + offset },
                 });
-                continue;
-            }
-            const p_reg: u5 = @intCast(index);
-            if (mode.isSfi()) {
-                try emitStoreToLoc(allocator, code, locs[i], p_reg);
-            } else if (locs[i].tag != .reg or locs[i].val != p_reg) {
-                try entry_moves.append(scratch, .{ .dst = locs[i], .src = .{ .tag = .reg, .val = p_reg } });
-            }
+            },
+            .fp => {},
         }
     }
     if (mode == .native) try emitParallelMoves(allocator, code, func, mode, entry_moves.items);
+    // A SIMD destination's GPR home may still contain a GP argument until
+    // the parallel move completes. Stack f32 has only four defined bytes.
+    if (cursor.fp != 0) for (0..n_insts) |i| {
+        if (ops[i] != .param or locs[i].tag == .none) continue;
+        const index = auxs[i];
+        const ty = func.param_types[index];
+        const dst = emit.dstRegOr(locs[i], types.SCR0);
+        switch (slots[index]) {
+            .gp => continue,
+            .fp => |r| try code.append(allocator, enc.precision(enc.fmovDToGpr(dst, r), ty == .f32)),
+            .stack => |offset| {
+                if (ty != .f32) continue;
+                try emit.emitLoadMem(allocator, code, .load32, dst, SP, frame_size + offset);
+            },
+        }
+        try emitStoreToLoc(allocator, code, locs[i], dst);
+    };
 }
 
 pub fn epilogue(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), mode: CodegenMode, allocation: *const regalloc.Allocation) CodegenError!void {
     const saved_callee = allocation.saved_callee;
     const saved_callee_len = allocation.saved_callee_len;
     const has_calls = allocation.has_calls;
-    const outgoing_bytes = allocation.outgoing_bytes;
+    // Large argument areas exceed the signed pair-transfer displacement.
+    const split: u32 = if (allocation.outgoing_bytes > 400) allocation.outgoing_bytes else 0;
+    const outgoing_bytes = allocation.outgoing_bytes - split;
     const frame_size = allocation.frame_size;
     const lr_save_bytes = allocation.lr_save_bytes;
     if (mode.isSfi()) {
@@ -108,6 +136,7 @@ pub fn epilogue(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), mode: 
         try code.append(allocator, enc.RET);
     } else {
         // Emit epilogue: restore callee-saved regs, restore FP/LR, deallocate frame, ret.
+        if (split != 0) try emitAddSp(allocator, code, split);
         var rp_idx: usize = 0;
         while (rp_idx < saved_callee_len) : (rp_idx += 2) {
             const r1 = saved_callee[rp_idx];
@@ -116,7 +145,7 @@ pub fn epilogue(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), mode: 
             try code.append(allocator, enc.ldp64(r1, r2, SP, off_words));
         }
         if (has_calls) try code.append(allocator, enc.ldp64(FP, LR, SP, @intCast(outgoing_bytes / 8)));
-        if (frame_size != 0) try emitAddSp(allocator, code, frame_size);
+        if (frame_size != split) try emitAddSp(allocator, code, frame_size - split);
         try code.append(allocator, enc.RET);
     }
 }

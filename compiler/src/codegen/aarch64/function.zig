@@ -216,7 +216,7 @@ pub fn compileFunction(
                 }
             }
             switch (op) {
-                .block, .phi, .param, .stack_alloc, .nop => {},
+                .block, .phi, .param, .argument_area, .stack_alloc, .nop => {},
                 .atomic_fence => {
                     if (mode == .sc_sfi_guard4g) return error.UnsupportedOp;
                     try code.append(allocator, enc.dmbIsh());
@@ -231,7 +231,7 @@ pub fn compileFunction(
                         .u32 => if (load) enc.ldar32(rt, ptr) else enc.stlr32(rt, ptr),
                         .u16 => if (load) enc.ldarh(rt, ptr) else enc.stlrh(rt, ptr),
                         .u8 => if (load) enc.ldarb(rt, ptr) else enc.stlrb(rt, ptr),
-                        .void, .ptr, .i1, .f32, .f64, .u8x8, .u8x16, .u16x4, .u16x8, .u32x2, .u32x4, .u64x1, .u64x2, .f32x2, .f32x4, .f64x1, .f64x2 => return error.UnsupportedOp,
+                        .void, .ptr, .i1, .f32, .f64, .u8x8, .u8x16, .u16x4, .u16x8, .u32x2, .u32x4, .u64x1, .u64x2, .f32x2, .f32x4, .f64x1, .f64x2, .pair64, .pair_ff, .pair_if, .pair_fi, .arm_result, .variadic_ptr => return error.UnsupportedOp,
                     });
                     if (load and dst.tag != .none) try emitStoreToLoc(allocator, code, dst, rt);
                 },
@@ -309,7 +309,7 @@ pub fn compileFunction(
                 .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => try arithmetic.compare(allocator, code, func, mode, locs, i),
                 .fadd, .fsub, .fmul, .fdiv => try arithmetic.floatBinary(allocator, code, func, mode, locs, i),
                 .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le => try arithmetic.compare(allocator, code, func, mode, locs, i),
-                .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => try arithmetic.convert(allocator, code, func, mode, locs, i),
+                .reinterpret, .float_resize, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => try arithmetic.convert(allocator, code, func, mode, locs, i),
                 .select => {
                     const user = if (mode == .native and use_count[i] == 1) allocation.single_user[i] else NONE;
                     try arithmetic.select(allocator, code, func, mode, locs, i, fused, user != NONE and ops[user] == .store8 and rhss[user] == i);
@@ -468,9 +468,21 @@ pub fn compileFunction(
                     }
                 },
                 .ret => {
-                    if (lhss[i] != NONE) {
+                    if (func.ret_type.isPair()) {
+                        if (mode.isSfi() or !func.pairSlot(lhss[i])) return error.UnsupportedOp;
+                        const slot = locs[lhss[i]];
+                        if (slot.tag != .stack_obj) return error.UnsupportedOp;
+                        try emitLoadMem(allocator, code, .load64, 0, SP, slot.val);
+                        try emitLoadMem(allocator, code, .load64, 1, SP, slot.val + 8);
+                        if (func.ret_type == .pair_ff) {
+                            try code.append(allocator, enc.fmovGprToD(0, 0));
+                            try code.append(allocator, enc.fmovGprToD(1, 1));
+                        } else if (func.ret_type != .pair64) return error.UnsupportedOp;
+                    } else if (lhss[i] != NONE) {
                         const rret = try emitLoadFromLoc(allocator, code, func, mode, locs[lhss[i]], 0);
-                        if (rret != 0) try code.append(allocator, enc.movReg(0, rret));
+                        if (mode == .native and func.ret_type.isFloat()) {
+                            try code.append(allocator, enc.precision(enc.fmovGprToD(0, rret), func.ret_type == .f32));
+                        } else if (rret != 0) try code.append(allocator, enc.movReg(0, rret));
                     }
                     try frame.epilogue(allocator, code, mode, &allocation);
                 },

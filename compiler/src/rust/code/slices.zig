@@ -1,0 +1,186 @@
+const virtual = @import("virtual.zig");
+const std = @import("std");
+const ty = @import("../types/ty.zig");
+const g = @import("../flow/graph.zig");
+const lower = @import("lower.zig");
+const places = @import("places.zig");
+const arrays = @import("arrays.zig");
+const ssa = @import("../../ir/ssa/mod.zig");
+const V = ssa.ValueId;
+const C = lower.Context;
+const Slot = places.Slot;
+
+pub fn fat(ts: ty.Types, t: ty.Ty) bool {
+    const p = switch (ts.get(t)) {
+        inline .ptr, .ref => |r| r.ty,
+        else => return false,
+    };
+    return ts.tag(p) == .dynamic or ts.tag(p) == .slice or p == ty.Ty.prim(.str);
+}
+
+pub fn source(c: *C, op: g.Operand) !Slot {
+    const p = switch (op) {
+        .copy, .move => |p| p,
+        .constant => return error.GapSliceConstant,
+    };
+    if (p.path.len != 0) return error.GapNestedSlice;
+    const slot = try c.slot(p);
+    if (!fat(c.ts, slot.t)) return error.ExpectedSlicePointer;
+    return slot;
+}
+
+pub fn metadata(c: *C, op: g.Operand) !V {
+    if (op == .constant) return (try lower.constants.literalSlice(c, op.constant)).hi;
+    const src = try source(c, op);
+    if (c.ts.tag(try places.pointee(c.ts, src.t)) == .dynamic) return error.GapDynMetadata;
+    return c.read(src.id + 1);
+}
+
+const Slice = struct { data: V, len: V };
+pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
+    if (dest.derefs != 0) return error.GapNestedSlice;
+    const b = c.b;
+    const pointee = try places.pointee(c.ts, dest.t);
+    const parts: Slice = switch (r) {
+        .use => |op| blk: {
+            if (op == .constant) {
+                if (op.constant.ty != dest.t) return error.PointerTypeMismatch;
+                const pair = try lower.constants.literalSlice(c, op.constant);
+                break :blk .{ .data = pair.lo, .len = pair.hi };
+            }
+            const src = try source(c, op);
+            if (src.t != dest.t) return error.PointerTypeMismatch;
+            break :blk .{ .data = try c.read(src.id), .len = try c.read(src.id + 1) };
+        },
+        .cast => |x| blk: {
+            const src = try c.operandType(x.value);
+            const from = try places.pointee(c.ts, src);
+            if (x.kind == .unsize and c.ts.tag(pointee) == .dynamic) {
+                const t = try virtual.table(c.vtables, from, pointee);
+                const ptr = try b.strPtr(t.offset, @intCast(t.entries.len * 4));
+                break :blk .{ .data = try c.operand(x.value), .len = try b.reinterpret(ptr, .u64) };
+            }
+            if (c.ts.tag(pointee) == .dynamic or c.ts.tag(from) == .dynamic) return error.GapDynCast;
+            if (x.kind == .unsize and c.ts.tag(from) == .array and c.ts.tag(pointee) == .slice) {
+                const arr = c.ts.get(from).array;
+                if (arr.elem != c.ts.get(pointee).slice.elem) return error.PointerTypeMismatch;
+                break :blk .{ .data = try c.operand(x.value), .len = try b.constU64(try arrays.length(c.ts, arr.len)) };
+            }
+            if (x.kind == .ptr_to_ptr and fat(c.ts, src)) {
+                const s = try source(c, x.value);
+                break :blk .{ .data = try c.read(s.id), .len = try c.read(s.id + 1) };
+            }
+            return error.GapSliceCast;
+        },
+        inline .ref, .raw_ref => |x| blk: {
+            const s = try c.slot(x.place);
+            if (s.t != pointee or s.derefs != 1) return error.GapSliceBorrow;
+            break :blk .{ .data = try s.address(c), .len = try s.length(c) };
+        },
+        .aggregate => |ag| blk: {
+            if (c.ts.tag(pointee) == .dynamic) return error.GapRawVtable;
+            if (ag.kind != .raw_ptr or ag.kind.raw_ptr.pointee != pointee or ag.fields.len != 2) return error.InvalidRawPointer;
+            const args = try lower.range(g.Operand, c.body.operands, ag.fields);
+            const data = try c.operandType(args[0]);
+            if (c.ts.tag(data) != .ptr or try c.operandType(args[1]) != ty.Ty.prim(.usize)) return error.InvalidRawPointer;
+            try places.thin(c.ts, data);
+            break :blk .{ .data = try c.operand(args[0]), .len = try c.operand(args[1]) };
+        },
+        else => return error.GapSliceRvalue,
+    };
+    try c.write(dest.id, parts.data);
+    try c.write(dest.id + 1, parts.len);
+}
+
+const eval = @import("eval.zig");
+pub fn evalCast(self: *eval.Frame, dst: eval.Slot, c: @FieldType(g.Rvalue, "cast")) !void {
+    const src = try self.pointerOperand(c.value);
+    const ptr = try self.mem.readPointer(src.address, 8);
+    var len: ?u64 = null;
+    if (c.kind == .unsize) {
+        const from = try self.pointee(src.t);
+        const to = try self.pointee(dst.t);
+        if (self.ts.tag(to) == .dynamic) {
+            const meta = try self.vtables.metadata(self, from, to);
+            try self.consume(c.value, src);
+            try self.mem.writePointer(dst.address, 8, ptr);
+            return self.mem.writePointer(try self.mem.offset(dst.address, 8), 8, meta);
+        }
+        if (self.ts.tag(from) != .array or self.ts.tag(to) != .slice) return error.GapSliceCast;
+        const arr = try self.array(from);
+        if (arr.elem != self.ts.get(to).slice.elem) return error.InvalidSlice;
+        len = arr.len;
+    } else if (fat(self.ts, dst.t)) {
+        if (!fat(self.ts, src.t)) return error.InvalidSlice;
+        len = @intCast(try self.mem.read(try self.mem.offset(src.address, 8), 8, 8));
+    }
+    try self.consume(c.value, src);
+    try self.mem.writePointer(dst.address, 8, ptr);
+    if (len) |n| try self.mem.write(try self.mem.offset(dst.address, 8), 8, 8, n);
+}
+pub fn evalLen(self: *eval.Frame, op: g.Operand) !u128 {
+    const src = try self.pointerOperand(op);
+    if (!fat(self.ts, src.t)) return error.GapPointerMetadata;
+    if (self.ts.tag(try self.pointee(src.t)) == .dynamic) return error.GapDynMetadata;
+    const len = try self.mem.read(try self.mem.offset(src.address, 8), 8, 8);
+    try self.consume(op, src);
+    return len;
+}
+pub fn evalRaw(self: *eval.Frame, dst: eval.Slot, ag: @FieldType(g.Rvalue, "aggregate")) !void {
+    if (!fat(self.ts, dst.t) or ag.kind.raw_ptr.pointee != try self.pointee(dst.t) or ag.fields.len != 2) return error.InvalidRawPointer;
+    if (self.ts.tag(ag.kind.raw_ptr.pointee) == .dynamic) return error.GapRawVtable;
+    const args = try lower.range(g.Operand, self.body.operands, ag.fields);
+    const src = try self.pointerOperand(args[0]);
+    if (self.ts.tag(src.t) != .ptr or fat(self.ts, src.t)) return error.InvalidRawPointer;
+    const data = try self.mem.readPointer(src.address, 8);
+    try self.consume(args[0], src);
+    const len = try self.operand(args[1]);
+    if (len.t != ty.Ty.prim(.usize)) return error.InvalidRawPointer;
+    try self.mem.writePointer(dst.address, 8, data);
+    try self.mem.write(try self.mem.offset(dst.address, 8), 8, 8, len.bits);
+}
+test "rust.code array unsizing, slice metadata and indexed subslices" {
+    const native = @import("native_test.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const global = try a.create(ty.Global);
+    try global.init(a);
+    defer global.deinit();
+    const ts: ty.Types = .{ .global = global };
+    const len = try ts.make(.{ .ct_int = .{ .ty = .usize, .w0 = 4, .w1 = 0, .w2 = 0, .w3 = 0 } });
+    for ([_]ty.Prim{ .u8, .u16, .u32, .u64 }) |prim| {
+        const elem = ty.Ty.prim(prim);
+        const arr = try ts.make(.{ .array = .{ .elem = elem, .len = len } });
+        const slice = try ts.make(.{ .slice = .{ .elem = elem } });
+        const ptr = try ts.make(.{ .ref = .{ .ty = arr, .region = .re_erased, .mutability = .not } });
+        const fat_ptr = try ts.make(.{ .ref = .{ .ty = slice, .region = .re_erased, .mutability = .not } });
+        var body = try native.parse(a, "2 usize u64 u64 u64 u64 u64 u64 usize u64 usize; 3 copy 1; 3 copy 2; 4 copy 3; 5 copy 4; 6 copy 5; 7 copy 6; 8 copy 6; 9 cast 8; 0 add 7 9; ret");
+        const locals = try a.dupe(g.LocalInfo, body.locals);
+        body.locals = locals;
+        locals[1].ty = elem;
+        locals[2].ty = elem;
+        locals[3].ty = arr;
+        locals[4].ty = ptr;
+        locals[5].ty = fat_ptr;
+        locals[6].ty = fat_ptr;
+        locals[8].ty = elem;
+        const stmts = try a.dupe(g.Statement, body.statements);
+        body.statements = stmts;
+        body.projections = &.{
+            .{ .constant_index = .{ .offset = 2, .min_len = 3, .from_end = false } },
+            .deref,
+            .{ .subslice = .{ .from = 1, .to = 1, .from_end = true } },
+            .deref,
+            .{ .constant_index = .{ .offset = 1, .min_len = 1, .from_end = true } },
+        };
+        stmts[0].assign.value = .{ .repeat = .{ .value = .{ .copy = .of(@fromBackingInt(1)) }, .len = len } };
+        stmts[1].assign.place.path.len = 1;
+        stmts[2].assign.value = .{ .ref = .{ .kind = .shared, .region = .erased, .place = .of(@fromBackingInt(3)) } };
+        stmts[3].assign.value = .{ .cast = .{ .kind = .unsize, .value = .{ .copy = .of(@fromBackingInt(4)) }, .ty = fat_ptr } };
+        stmts[4].assign.value = .{ .ref = .{ .kind = .shared, .region = .erased, .place = .{ .local = @fromBackingInt(5), .path = .{ .start = 1, .len = 2 } } } };
+        stmts[5].assign.value = .{ .unary = .{ .op = .ptr_metadata, .value = .{ .copy = .of(@fromBackingInt(6)) } } };
+        stmts[6].assign.value.use.copy.path = .{ .start = 3, .len = 2 };
+        try native.runCases(ts, &body, false);
+    }
+}

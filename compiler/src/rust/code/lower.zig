@@ -1,5 +1,10 @@
 //! Scalar Rust ABI. Registers carry zero extended low bits. Signed
 //! operations sign extend at the use, including casts.
+pub const constants = @import("constants.zig");
+pub const records_api = @import("records.zig");
+const slices = @import("slices.zig");
+const enums = @import("enums.zig");
+const virtual = @import("virtual.zig");
 const std = @import("std");
 const layout = @import("../layout/mod.zig");
 const graph = @import("../flow/graph.zig");
@@ -7,6 +12,11 @@ pub const evaluator = @import("eval.zig");
 pub const eval = evaluator.eval;
 const ty = @import("../types/ty.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
+const arrays = @import("arrays.zig");
+const places = @import("places.zig");
+const floats = @import("floats.zig");
+// Two limbs and a checked arithmetic flag.
+pub const stride = 3;
 const V = ssa.ValueId;
 const Builder = ssa.SsaBuilder;
 
@@ -28,7 +38,7 @@ pub const Integer = struct {
         return .{ .bits = @intCast(layout.primitive(p).size * 8), .signed = signed };
     }
 
-    fn mask(t: Integer) u64 {
+    pub fn mask(t: Integer) u64 {
         return @as(u64, std.math.maxInt(u64)) >> @intCast(64 - t.bits);
     }
 
@@ -54,7 +64,7 @@ pub fn lowerWith(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body, op
     if (body.phase != .lowered) return error.GraphNotLowered;
     if (body.spread) return error.GapSpread;
     if (body.blocks.len == 0 or body.locals.len <= body.args) return error.InvalidBody;
-    if (body.locals.len > std.math.maxInt(u31)) return error.TooManyLocals;
+    if (body.locals.len > std.math.maxInt(u32) / stride) return error.TooManyLocals;
     const plan = try calls.definition(ts, body, opts);
     const sig = plan.signature();
     var b = try Builder.init(a, "", sig.params, sig.result);
@@ -63,43 +73,47 @@ pub fn lowerWith(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body, op
     b.switchToBlock(0);
 
     // Single blocks need neither a reaching definition map nor phis.
-    const direct = if (body.blocks.len == 1) try a.alloc(V, body.locals.len * 2) else null;
+    const direct = if (body.blocks.len == 1) try a.alloc(V, body.locals.len * stride) else null;
     defer if (direct) |d| a.free(d);
     if (direct) |d| @memset(d, ssa.NONE);
-    var c: Context = .{ .ts = ts, .body = body, .b = &b, .direct = direct };
+    var c: Context = .{ .ts = ts, .body = body, .b = &b, .direct = direct, .pool = opts.pool, .vtables = opts.vtables, .records = opts.records, .instances = opts.instances };
+    defer c.scratch.deinit(a);
+    defer if (c.homes) |homes| a.free(homes);
+    try places.reserve(&c, a, opts.drops);
     const entry = try calls.parameters(&c, &plan);
     for (body.blocks, 0..) |block, i| {
         if (block.cleanup) return error.GapCleanup;
-        b.switchToBlock(@intCast(i));
+        if (i != 0) b.switchToBlock(@intCast(i));
         for (try range(graph.Statement, body.statements, block.statements)) |s| switch (s) {
             .assign => |x| try c.assign(x.place, x.value),
-            // No addressable locals, so storage markers emit no instructions.
+            // Stack slots live for the entire frame.
             .storage_dead, .storage_live => {},
             .assume => return error.GapAssume,
-            .set_discriminant => return error.GapDiscriminant,
-            .copy_nonoverlapping => return error.GapMemoryCopy,
+            .set_discriminant => |d| try enums.set(&c, try c.slot(d.place), d.variant),
+            .copy_nonoverlapping => |op| try arrays.copyNonoverlapping(&c, op),
             .fake_read, .ascribe, .mention => return error.BorrowStatementAfterLowering,
         };
         switch (block.terminator) {
             .return_ => try entry.finish(&c),
             .goto => |target| try b.jump(try c.blockId(target)),
             .switch_int => |sw| {
-                const value = try c.operand(sw.value);
-                const t = try Integer.of(ts, sw.ty);
+                const n = if (wide(sw.ty)) try c.pair(sw.value) else Pair{ .lo = try c.operand(sw.value), .hi = ssa.NONE };
+                const mask = if (n.hi == ssa.NONE) (try Integer.of(ts, sw.ty)).mask() else std.math.maxInt(u64);
                 const targets = try range(graph.Target, body.targets, sw.targets);
                 const fallback = try c.blockId(sw.otherwise orelse return error.GapExhaustiveSwitch);
                 for (targets, 0..) |target, j| {
                     const next = if (j + 1 == targets.len) fallback else try b.createBlock();
                     const hit = try c.blockId(target.block);
-                    const literal = try b.constU64(@as(u64, @truncate(target.value)) & t.mask());
-                    try b.branch(try b.cmp(.cmp_eq, value, literal), hit, next);
+                    const literal = try b.constU64(@as(u64, @truncate(target.value)) & mask);
+                    const match = if (n.hi == ssa.NONE) try b.cmp(.cmp_eq, n.lo, literal) else try limbs.compare(&b, .eq, n, .{ .lo = literal, .hi = try b.constU64(@truncate(target.value >> 64)) }, false);
+                    try b.branch(match, hit, next);
                     if (j + 1 < targets.len) b.switchToBlock(next);
                 }
                 if (targets.len == 0) try b.jump(fallback);
             },
             .unwind_resume, .unwind_terminate => return error.GapUnwind,
             .unreachable_ => return error.GapTrap,
-            .drop => return error.GapDrop,
+            .drop => |d| try @import("dispatch.zig").emit(&c, d, opts),
             .call => |call| try calls.emit(&c, call, opts),
             .tail_call => return error.GapTailCall,
             .assert => return error.GapAssert,
@@ -118,12 +132,19 @@ pub fn range(comptime T: type, items: []const T, r: graph.Range) ![]const T {
 pub fn wide(t: ty.Ty) bool {
     return t == ty.Ty.prim(.u128) or t == ty.Ty.prim(.i128);
 }
-const Pair = struct { lo: V, hi: V };
+const limbs = @import("wide.zig");
+const Pair = limbs.Pair;
 pub const Context = struct {
     ts: ty.Types,
     body: *const graph.Body,
     b: *Builder,
     direct: ?[]V,
+    vtables: ?*const virtual.Registry = null,
+    pool: ?*const constants.Pool = null,
+    records: ?*const records_api.Table = null,
+    scratch: std.ArrayList(V) = .empty,
+    homes: ?[]places.Home = null,
+    instances: ?*const calls.Instances = null,
 
     pub fn blockId(c: *Context, id: graph.Block) !ssa.BlockId {
         if (id == .entry or @backingInt(id) >= c.body.blocks.len) return error.InvalidTarget;
@@ -131,10 +152,12 @@ pub const Context = struct {
     }
 
     pub fn write(c: *Context, id: u32, value: V) !void {
+        if (c.homes) |homes| if (homes[id].base != ssa.NONE) return homes[id].store(c.b, value);
         if (c.direct) |d| d[id] = value else try c.b.writeVar(id, c.b.current_block, value);
     }
 
     pub fn read(c: *Context, id: u32) !V {
+        if (c.homes) |homes| if (homes[id].base != ssa.NONE) return homes[id].load(c.b);
         if (c.direct) |d| {
             if (d[id] == ssa.NONE) return error.UndefinedLocal;
             return d[id];
@@ -142,24 +165,10 @@ pub const Context = struct {
         return c.b.readVar(id, c.b.current_block);
     }
 
-    const Slot = struct { id: u32, t: ty.Ty };
-
-    pub fn slot(c: *Context, p: graph.Place) !Slot {
-        const local = @backingInt(p.local);
-        if (local >= c.body.locals.len) return error.InvalidLocal;
-        const id = local * 2;
-        const t = c.body.locals[local].ty;
-        if (p.path.len == 0) return .{ .id = id, .t = t };
-        if (p.path.len != 1 or c.ts.tag(t) != .tuple) return error.GapProjection;
-        const projection = (try range(graph.Projection, c.body.projections, p.path))[0];
-        if (projection != .field) return error.GapProjection;
-        const fields = c.ts.items(c.ts.get(t).tuple.elems);
-        const i = projection.field.index;
-        if (fields.len != 2 or i >= 2) return error.GapTupleField;
-        return .{ .id = id + i, .t = fields[i].term() };
+    pub fn slot(c: *Context, p: graph.Place) !places.Slot {
+        return places.Slot.of(c, p);
     }
-
-    fn integer(c: *Context, op: graph.Operand) !Integer {
+    pub fn integer(c: *Context, op: graph.Operand) !Integer {
         return Integer.of(c.ts, try c.operandType(op));
     }
     pub fn operandType(c: *Context, op: graph.Operand) !ty.Ty {
@@ -173,18 +182,11 @@ pub const Context = struct {
         return switch (op) {
             .copy, .move => |p| blk: {
                 const s = try c.slot(p);
-                if (c.ts.tag(s.t) != .fn_ptr) _ = try Integer.of(c.ts, s.t);
-                break :blk c.read(s.id);
+                if (slices.fat(c.ts, s.t)) return error.GapScalarSlice;
+                if (floats.kind(s.t) == null and !places.pointer(c.ts, s.t)) _ = try Integer.of(c.ts, s.t);
+                break :blk s.get(c);
             },
-            .constant => |k| switch (k.value) {
-                .term => |term| blk: {
-                    const t = try Integer.of(c.ts, k.ty);
-                    if (c.ts.tag(term) != .ct_int) return error.GapConstantTerm;
-                    const n = c.ts.get(term).ct_int;
-                    break :blk c.b.constU64((@as(u64, n.w1) << 32 | n.w0) & t.mask());
-                },
-                .zero_sized, .static, .item, .bytes => error.GapConstant,
-            },
+            .constant => |k| try constants.operand(c, k),
         };
     }
 
@@ -192,58 +194,22 @@ pub const Context = struct {
         if (!wide(try c.operandType(op))) return error.ExpectedWide;
         switch (op) {
             .copy, .move => |p| {
-                const slot_id = (try c.slot(p)).id;
-                if (p.path.len != 0) return error.GapNestedPair;
+                const src = try c.slot(p);
+                if (src.derefs != 0) return error.GapNestedPair;
+                const slot_id = src.id;
                 return .{ .lo = try c.read(slot_id), .hi = try c.read(slot_id + 1) };
             },
             .constant => |k| {
-                if (k.value != .term or c.ts.tag(k.value.term) != .ct_int) return error.GapConstantTerm;
-                const n = c.ts.get(k.value.term).ct_int;
-                return .{ .lo = try c.b.constU64(@as(u64, n.w1) << 32 | n.w0), .hi = try c.b.constU64(@as(u64, n.w3) << 32 | n.w2) };
+                const n = try constants.bits(c.ts, c.pool, k);
+                return .{ .lo = try c.b.constU64(@truncate(n)), .hi = try c.b.constU64(@truncate(n >> 64)) };
             },
-        }
-    }
-    fn wideValue(c: *Context, r: graph.Rvalue, signed: bool) !Pair {
-        const b = c.b;
-        switch (r) {
-            .use => |x| return c.pair(x),
-            .cast => |x| {
-                if (x.kind != .int_to_int) return error.GapCast;
-                if (wide(try c.operandType(x.value))) return c.pair(x.value);
-                const from = try c.integer(x.value);
-                const lo = try from.extend(b, try c.operand(x.value));
-                return .{ .lo = lo, .hi = if (from.signed) try b.asr(lo, try b.constU64(63)) else try b.constU64(0) };
-            },
-            inline .binary, .unchecked => |x| {
-                const l = try c.pair(x.lhs);
-                if (x.op == .shl or x.op == .shr) {
-                    const amount = if (wide(try c.operandType(x.rhs))) (try c.pair(x.rhs)).lo else try c.operand(x.rhs);
-                    return shiftPair(b, l, amount, x.op == .shr, signed);
-                }
-                const y = try c.pair(x.rhs);
-                switch (x.op) {
-                    .add, .sub => {
-                        const add = x.op == .add;
-                        const lo = if (add) try b.add(l.lo, y.lo) else try b.sub(l.lo, y.lo);
-                        const carry = try b.cmp(.cmp_ult, if (add) lo else l.lo, if (add) l.lo else y.lo);
-                        const hi = if (add) try b.add(try b.add(l.hi, y.hi), carry) else try b.sub(try b.sub(l.hi, y.hi), carry);
-                        return .{ .lo = lo, .hi = hi };
-                    },
-                    .mul => {
-                        const cross = try b.add(try b.mul(l.hi, y.lo), try b.mul(l.lo, y.hi));
-                        return .{ .lo = try b.mul(l.lo, y.lo), .hi = try b.add(try b.umulh(l.lo, y.lo), cross) };
-                    },
-                    .bit_and, .bit_or, .bit_xor => return .{ .lo = try binary(b, .{ .bits = 64 }, x.op, l.lo, y.lo), .hi = try binary(b, .{ .bits = 64 }, x.op, l.hi, y.hi) },
-                    .div, .rem => return error.GapWideDivision,
-                    .shl, .shr, .lt, .le, .gt, .ge, .eq, .ne, .cmp, .offset => return error.InvalidWideOperation,
-                }
-            },
-            else => return error.GapWideRvalue,
         }
     }
     fn assign(c: *Context, p: graph.Place, r: graph.Rvalue) !void {
         const dest = try c.slot(p);
         const b = c.b;
+        if (c.ts.tag(dest.t) == .adt) return records_api.assign(c, dest, r);
+        if (c.ts.tag(dest.t) == .array) return arrays.assign(c, dest, r);
         if (r == .aggregate and r.aggregate.kind == .tuple and r.aggregate.fields.len == 2) {
             if (p.path.len != 0 or c.ts.tag(dest.t) != .tuple) return error.GapNestedPair;
             const elements = c.ts.items(c.ts.get(dest.t).tuple.elems);
@@ -260,6 +226,9 @@ pub const Context = struct {
             const fields = if (c.ts.tag(dest.t) == .tuple) c.ts.items(c.ts.get(dest.t).tuple.elems) else return error.InvalidCheckedType;
             if (fields.len != 2 or fields[1].term() != ty.Ty.bool) return error.InvalidCheckedType;
             const x = r.checked;
+            const lhs = try c.operandType(x.lhs);
+            if (fields[0].term() != lhs) return error.InvalidCheckedType;
+            if (wide(lhs)) return limbs.checked(c, dest.id, x, lhs == ty.Ty.prim(.i128));
             const t = try c.integer(x.lhs);
             const a = try c.operand(x.lhs);
             const y = try c.operand(x.rhs);
@@ -277,20 +246,28 @@ pub const Context = struct {
             return error.GapUnitValue;
         }
         if (wide(dest.t)) {
-            if (p.path.len != 0) return error.GapNestedPair;
-            const pair_value = try c.wideValue(r, dest.t == ty.Ty.prim(.i128));
+            if (dest.derefs != 0) return error.GapNestedPair;
+            const pair_value = try limbs.value(c, r, dest.t == ty.Ty.prim(.i128));
             try c.write(dest.id, pair_value.lo);
             return c.write(dest.id + 1, pair_value.hi);
         }
+        if (slices.fat(c.ts, dest.t)) return slices.assign(c, dest, r);
+        if (places.pointer(c.ts, dest.t)) return places.assign(c, dest, r);
+        if (try floats.value(c, dest.t, r)) |v| return dest.put(c, v);
         const t = try Integer.of(c.ts, dest.t);
         const value = switch (r) {
             .use => |v| try c.operand(v),
-            inline .binary, .unchecked => |x| try binary(b, try c.integer(x.lhs), x.op, try c.operand(x.lhs), try c.operand(x.rhs)),
+            inline .binary, .unchecked => |x| blk: {
+                const left = try c.operandType(x.lhs);
+                if (wide(left)) break :blk try limbs.compare(b, x.op, try c.pair(x.lhs), try c.pair(x.rhs), left == ty.Ty.prim(.i128));
+                const rhs = if ((x.op == .shl or x.op == .shr) and wide(try c.operandType(x.rhs))) (try c.pair(x.rhs)).lo else try c.operand(x.rhs);
+                break :blk try binary(b, try c.integer(x.lhs), x.op, try c.operand(x.lhs), rhs);
+            },
             .checked => return error.InvalidCheckedType,
             .unary => |x| switch (x.op) {
                 .neg => try t.narrow(b, try b.sub(try b.constU64(0), try c.operand(x.value))),
                 .not => try b.bitXor(try c.operand(x.value), try b.constU64(t.mask())),
-                .ptr_metadata => return error.GapMetadata,
+                .ptr_metadata => try slices.metadata(c, x.value),
             },
             .cast => |x| blk: {
                 if (x.kind != .int_to_int) return error.GapCast;
@@ -301,11 +278,12 @@ pub const Context = struct {
             .repeat, .aggregate => return error.GapAggregate,
             .ref, .raw_ref => return error.GapAddress,
             .thread_local => return error.GapThreadLocal,
-            .discriminant => return error.GapDiscriminant,
+            .discriminant => |src| try t.narrow(b, try enums.discriminant(c, src)),
             inline .size_of, .align_of => |item, kind| blk: {
                 const l: layout.Layout = if (item == ty.Ty.unit) .{} else switch (c.ts.get(item)) {
                     .prim => |prim| layout.primitive(prim),
                     .fn_def => .{},
+                    .array => try arrays.shape(c.ts, item),
                     else => return error.GapLayoutQuery,
                 };
                 if (l.metadata != .none) return error.UnsizedLayoutQuery;
@@ -313,11 +291,11 @@ pub const Context = struct {
             },
             .runtime_check => return error.GapRuntimeCheck,
         };
-        try c.write(dest.id, value);
+        try dest.put(c, value);
     }
 };
 
-fn binary(b: *Builder, t: Integer, op: graph.BinaryOp, x: V, y: V) !V {
+pub fn binary(b: *Builder, t: Integer, op: graph.BinaryOp, x: V, y: V) !V {
     const value = switch (op) {
         .add => try b.add(x, y),
         .sub => try b.sub(x, y),
@@ -373,22 +351,4 @@ fn checkedOverflow(b: *Builder, t: Integer, op: graph.BinaryOp, x: V, y: V, v: V
         },
         .div, .rem, .bit_xor, .bit_and, .bit_or, .eq, .lt, .le, .ne, .ge, .gt, .cmp, .offset => return error.InvalidCheckedOperation,
     }
-}
-
-// Shifting a limb by 64 wraps to zero bits on both targets. Select the
-// cross-limb contribution explicitly at multiples of 64.
-fn shiftPair(b: *Builder, x: Pair, amount: V, right: bool, signed: bool) !Pair {
-    const zero = try b.constU64(0);
-    const n = try b.bitAnd(amount, try b.constU64(63));
-    const over = try b.cmp(.cmp_ne, try b.bitAnd(amount, try b.constU64(64)), zero);
-    const reverse = try b.bitAnd(try b.sub(zero, n), try b.constU64(63));
-    const src = if (right) x.hi else x.lo;
-    const cross = try b.select(.u64, try b.cmp(.cmp_eq, n, zero), zero, if (right) try b.shl(src, reverse) else try b.lsr(src, reverse));
-    if (right) {
-        const hi = if (signed) try b.asr(x.hi, n) else try b.lsr(x.hi, n);
-        const fill = if (signed) try b.asr(x.hi, try b.constU64(63)) else zero;
-        return .{ .lo = try b.select(.u64, over, hi, try b.bitOr(try b.lsr(x.lo, n), cross)), .hi = try b.select(.u64, over, fill, hi) };
-    }
-    const lo = try b.shl(x.lo, n);
-    return .{ .lo = try b.select(.u64, over, zero, lo), .hi = try b.select(.u64, over, lo, try b.bitOr(try b.shl(x.hi, n), cross)) };
 }

@@ -40,7 +40,7 @@ pub const Variants = struct {
         const f = &module.functions.items[target];
         if (f.param_count == 0 or f.insts.len > 128 or f.blocks.items.len < 2 or f.blocks.items.len > 16) return;
         const caller = &module.functions.items[id];
-        const key = discriminant(f, caller, caller.callArgsOf(i), target) orelse return;
+        const key = discriminant(f, caller, caller.physicalArgs(i), target) orelse return;
         const targets = caller.insts.items(.aux);
         var variants: usize = 0;
         for (self.keys[0..self.count], 0..) |*prior, j| {
