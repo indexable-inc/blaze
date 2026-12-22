@@ -130,13 +130,16 @@ pub fn mark(c: *Crate, macro: Def) !ids.Context {
 }
 
 pub fn function(c: *Crate, macro: Def, at: Place, args: tree.Range) !Call {
-    const v = c.view(at.buffer);
-    const input = try tt.macroInput(c.work, v, @backingInt(args.start), @backingInt(args.end), .str);
+    return called(c, macro, at, c.view(at.buffer), @backingInt(c.ast(at.buffer).token(at.node)), @backingInt(args.start), @backingInt(args.end));
+}
+
+fn called(c: *Crate, macro: Def, at: Place, v: tt.View, name: u32, start: u32, end: u32) !Call {
+    const input = try tt.macroInput(c.work, v, start, end, .str);
     return .{
         .macro = macro,
         .kind = .function,
         .at = at,
-        .site = v.origin(@backingInt(c.ast(at.buffer).token(at.node))),
+        .site = v.origin(name),
         .context = try mark(c, macro),
         .input = .{ .view = input.view, .first = input.start, .last = input.end },
     };
@@ -192,7 +195,15 @@ fn inside(t: *const tree.Tree, n: tree.Index) bool {
 
 /// A call whose answer is wanted now, from a body.
 pub fn single(c: *Crate, x: Expander, macro: Def, at: Place, args: tree.Range) !?Tokens {
-    const call = try function(c, macro, at, args);
+    return one(c, x, try function(c, macro, at, args));
+}
+
+/// A call in the input of the builtin at `at`. `name` is the first token of the call's path in `v`.
+pub fn nested(c: *Crate, x: Expander, macro: Def, at: Place, v: tt.View, name: u32, start: u32, end: u32) !?Tokens {
+    return one(c, x, try called(c, macro, at, v, name, start, end));
+}
+
+fn one(c: *Crate, x: Expander, call: Call) !?Tokens {
     var answer: [1]Answer = undefined;
     try x.run(x.context, c, &.{call}, &answer);
     return accept(c, call, answer[0]);
@@ -443,6 +454,9 @@ test "rust.names procedural macros run in batches, and see their input after cfg
         .{ "use names::Show; m::build!{ mod names { pub use m::Show; } } m::build!{ struct B; } #[derive(Show)] struct A;", 2, &.{ "mod names { pub use m :: Show ; }", "struct B ;", "struct A ;" }, &.{} },
         .{ "m::build!{ #[derive(m::Show)] struct B; }", 2, &.{ "# [ derive ( m :: Show ) ] struct B ;", "struct B ;" }, &.{} },
         .{ "fn f() -> u8 { m::build!(7) }", 1, &.{"7"}, &.{} },
+        // A builtin reads the text that the macro gives.
+        .{ "#[rustc_builtin_macro(compile_error)] macro_rules! say {()=>{}} #[rustc_builtin_macro(concat)] macro_rules! join {()=>{}} macro_rules! same {($x:expr)=>{$x}} fn f() { say!(join!(\"a\", m::build!(\"b\"))); } say!(same!(m::build!(\"c\")));", 2, &.{ "\"c\"", "\"b\"" }, &.{ "c", "ab" } },
+        .{ "#[rustc_builtin_macro(compile_error)] macro_rules! say {()=>{}} say!(m::broken!(1));", 1, &.{"1"}, &.{"broken panicked: no"} },
         .{ "fn f() { #[derive(m::Show)] struct Inner; let _: derived1::Out; }", 1, &.{"struct Inner ;"}, &.{} },
         .{ "#[derive(m::Show)] struct A { #[other] a: u8 } struct B { #[show] b: u8 }", 1, &.{"struct A { # [ other ] a : u8 }"}, &.{ "other", "show" } },
         // The answer replaces the item, whose later attributes act on it. A cfg acts first.
