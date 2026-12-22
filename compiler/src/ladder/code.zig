@@ -118,18 +118,20 @@ pub fn isWorker(args: []const S) bool {
 }
 
 pub const Counts = struct {
-    complete: bool = false,
+    total: usize = 0,
+    examples: std.ArrayList(S) = .empty,
     ns: u64 = 0,
     stats: Stats = .{},
     faults: std.StringArrayHashMapUnmanaged(usize) = .empty,
     pub fn add(c: *Counts, o: Counts) void {
+        c.total += o.total;
         c.stats.bytes += o.stats.bytes;
         c.stats.chain = @max(c.stats.chain, o.stats.chain);
         c.stats.count += o.stats.count;
         c.stats.ns += o.stats.ns;
     }
     pub fn print(c: Counts, passed: usize, total: usize, w: *Io.Writer) !void {
-        try w.print("code: {d}/{d} crates, ", .{ passed, total });
+        try w.print("code: {d}/{d} crates, {d} demands, ", .{ passed, total, c.total });
         try c.stats.print(w);
     }
 };
@@ -144,20 +146,29 @@ pub fn score(db: *@import("../rust/session.zig").Database, keep: A, scratch: A, 
         const start = now();
         defer r.code.ns = now() - start;
         var out: mono.Product = .{ .bytes = root.bytes };
-        mono.fromDatabase(a, db, root, false, null, &out) catch |err| {
-            if (err == error.OutOfMemory) return err;
-            const reason = out.fault orelse @errorName(err);
+        var coverage: mono.Coverage = .{};
+        try mono.fromDatabase(a, db, root, null, &out, .{ .backing = scratch, .coverage = &coverage });
+        r.code.stats = .{ .count = coverage.done, .chain = out.chain, .bytes = root.bytes, .ns = now() - start };
+        r.code.total = coverage.done;
+        for (coverage.failures.keys(), coverage.failures.values()) |reason, f| {
             const key = try keep.dupe(u8, reason);
-            try r.code.faults.put(keep, key, 1);
-            if (standalone) try r.count(keep, key);
-            continue;
-        };
+            try r.code.faults.put(keep, key, f.count);
+            r.code.total += f.count;
+            if (standalone) {
+                try r.count(keep, key);
+                r.counts.getPtr(key).?.* += f.count - 1;
+                const home = db.crates[f.example.crate];
+                const row = home.row(f.example);
+                const p = row.place;
+                const src = home.sources()[@backingInt(p.buffer)];
+                const token = @backingInt(src.tree.token(p.node));
+                const file = if (src.from == .file) src.from.file else home.options.file;
+                try r.code.examples.append(keep, try std.fmt.allocPrint(keep, "{s}: {s} {s} token {d}", .{ reason, file, home.text(row.name), token }));
+            }
+        }
         if (r.name_faults != 0 or r.resolved != r.total) {
             try r.code.faults.put(keep, "incomplete inputs", 1);
             if (standalone) try r.count(keep, "incomplete inputs");
-            continue;
         }
-        r.code.complete = true;
-        r.code.stats.add(out, start);
     }
 }

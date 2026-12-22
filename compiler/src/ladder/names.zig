@@ -283,7 +283,7 @@ fn record(out: *scoring.Report, group: scoring.Group, pkg: Package, r: *Result) 
     try out.record(group, root, .items, r.answered, r.definitions, r.query_ns, reasons[r.name_faults..@max(r.name_faults, r.item_faults)]);
     try out.record(group, root, .bodies, r.bodies.done(), r.bodies.total(), r.bodies.ns, r.bodies.faults.keys());
     try out.record(group, root, .flow, r.flow.done(), r.flow.total(), r.flow.ns, r.flow.faults.keys());
-    try out.record(group, root, .code, @intFromBool(r.code.complete), 1, r.code.ns, r.code.faults.keys());
+    try out.record(group, root, .code, r.code.stats.count, r.code.total, r.code.ns, r.code.faults.keys());
 }
 
 fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlocked: bool, stage: Stage, failures: bool, w: *Io.Writer, report: ?*scoring.Report, limit: usize) !u8 {
