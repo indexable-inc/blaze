@@ -1070,6 +1070,13 @@ test "rust.flow a signature proves what the arguments of its projections need" {
         .{ "fn f<'a,T,R:As<&'a T>>(x:R) {need::<'a,T>()}" ++ n, 1 },
         .{ "fn f<'a,'b,T,R:As<&'a T>>(x:R::O,y:&'b u8) {need::<'b,T>()}" ++ n, 1 },
     });
+    const q = " trait Q<'a,'h>:S{type H; fn f(h:&'h mut Self::H)->Self;}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "impl<'a,'h> Q<'a,'h> for &'h u8{type H=&'a u8; fn f(h:&'h mut Self::H)->Self{*h}}" ++ q, 0 },
+        .{ "impl<'a,'h> Q<'a,'h> for &'h u8{type H=(u8,&'a u8); fn f(h:&'h mut Self::H)->Self{h.1}}" ++ q, 0 },
+        .{ "impl<'a,'h> Q<'a,'h> for &'a u8{type H=(u8,&'a u8); fn f(h:&'h mut Self::H)->Self{&h.0}}" ++ q, 1 },
+        .{ "impl<'a,'b,'h> Q<'b,'h> for (&'h u8,&'a u8){type H=(&'a u8,&'b u8); fn f(h:&'h mut Self::H)->Self{(h.1,h.1)}}" ++ q, 1 },
+    });
 }
 
 // Every row was run through rustc.

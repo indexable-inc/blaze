@@ -1945,6 +1945,7 @@ pub fn Constraints(comptime Q: type) type {
                     // What an argument of a projection needs is known even where its value leaves it out.
                     if (s.ts.flags(sig.sig).has_alias)
                         try s.implied(s.ts.get(try fold.open(s.ts, try fold.subst(s.ts, sig.sig, s.generic), s.late)).sig.tys, 0);
+                    try s.settle();
                     for (tys[0..params.len], params) |x, y| try s.equate(x.term(), y);
                     s.out = .returned;
                     try s.sub(ret, tys[params.len].term());
@@ -2015,6 +2016,47 @@ pub fn Constraints(comptime Q: type) type {
                     if (try s.quiet(ret)) return;
                     try s.sub(ret, try s.declared(try s.q.typeOf(owner), .unknown));
                 },
+            }
+        }
+        /// `&'b Self::Item` says what outlives `'b` with nodes of the impl that gives the item. Until the
+        /// body adds its own constraints, a node that is equal to a rigid one can be no other lifetime.
+        fn settle(s: *S) !void {
+            var rigid: std.AutoHashMapUnmanaged(Node, void) = .empty;
+            for (s.rigid.items) |r| try rigid.put(s.a, r.node, {});
+            try rigid.put(s.a, static, {});
+            var ends: std.AutoArrayHashMapUnmanaged(Node, void) = .empty;
+            for (s.known.items) |e| for ([_]Node{ e.from, e.to }) |n| if (!rigid.contains(n)) try ends.put(s.a, n, {});
+            if (ends.count() == 0) return;
+            var edges: std.AutoHashMapUnmanaged([2]Node, void) = .empty;
+            var next: std.AutoHashMapUnmanaged(Node, std.ArrayList(Node)) = .empty;
+            for (s.hard.items) |e| if (!e.guess and e.from != unknown and e.to != unknown) {
+                if ((try edges.getOrPut(s.a, .{ e.from, e.to })).found_existing or !edges.contains(.{ e.to, e.from })) continue;
+                for ([_][2]Node{ .{ e.from, e.to }, .{ e.to, e.from } }) |pair| {
+                    const slot = try next.getOrPutValue(s.a, pair[0], .empty);
+                    try slot.value_ptr.append(s.a, pair[1]);
+                }
+            };
+            var is: std.AutoHashMapUnmanaged(Node, Node) = .empty;
+            var queue: std.ArrayList(Node) = .empty;
+            for (0..s.rigid.items.len + 1) |r| {
+                const first = if (r == s.rigid.items.len) static else s.rigid.items[r].node;
+                queue.clearRetainingCapacity();
+                try queue.append(s.a, first);
+                var i: usize = 0;
+                while (i < queue.items.len) : (i += 1) {
+                    const list = next.get(queue.items[i]) orelse continue;
+                    for (list.items) |n| {
+                        if (rigid.contains(n)) continue;
+                        const slot = try is.getOrPut(s.a, n);
+                        if (slot.found_existing) continue;
+                        slot.value_ptr.* = first;
+                        try queue.append(s.a, n);
+                    }
+                }
+            }
+            for (s.known.items) |*e| {
+                e.from = is.get(e.from) orelse e.from;
+                e.to = is.get(e.to) orelse e.to;
             }
         }
         /// Each position has a lifetime that nothing is known about.
