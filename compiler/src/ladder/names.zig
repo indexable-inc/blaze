@@ -369,7 +369,16 @@ const Batch = struct {
         result.* = .{};
         if (lane.cache != null) {
             lane.planned(self.packages[i], result) catch |err| {
-                result.failed = err;
+                if (err == error.MissingRegistrySource and lane.cache.?.last_missing != null) {
+                    const keep = lane.keep.allocator();
+                    const key = std.fmt.allocPrint(keep, "MissingRegistrySource {s}", .{path.basename(lane.cache.?.last_missing.?)}) catch {
+                        result.failed = error.OutOfMemory;
+                        return;
+                    };
+                    result.count(keep, key) catch {
+                        result.failed = error.OutOfMemory;
+                    };
+                } else result.failed = err;
             };
             return;
         }
