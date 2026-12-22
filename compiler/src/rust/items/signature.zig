@@ -203,6 +203,7 @@ const Regions = struct {
 pub const Closure = struct {
     def: Def,
     value: query.Callable,
+    coroutine: ?query.Coroutine,
     pub fn before(_: void, l: Closure, r: Closure) bool {
         return l.def.raw() < r.def.raw();
     }
@@ -220,7 +221,20 @@ pub fn checked(q: anytype, d: Def) Error!query.Stored {
 
 pub fn callable(q: anytype, d: Def) Error!query.Callable {
     if (@hasField(@TypeOf(q.*), "bodies")) return q.bodies.callable(d);
-    if (q.kind(d) != .closure) return q.fail(d, "not a closure");
+    return (try closure(q, d)).value;
+}
+
+pub fn coroutine(q: anytype, d: Def) Error!query.Coroutine {
+    if (@hasField(@TypeOf(q.*), "bodies")) return q.bodies.coroutine(d);
+    return (try closure(q, d)).coroutine orelse q.fail(d, "not a coroutine");
+}
+
+pub fn held(q: anytype, d: Def) Error!ty.List {
+    return q.gap(d, "coroutine state requires body inference");
+}
+
+/// The record of a closure, or of the coroutine that an `async fn` makes, which is known by that function.
+fn closure(q: anytype, d: Def) Error!Closure {
     var owner = d;
     while (q.kind(owner) == .closure) owner = q.parent(owner) orelse return q.fail(d, "closure owner");
     const list = try q.closures(owner);
@@ -228,15 +242,10 @@ pub fn callable(q: anytype, d: Def) Error!query.Callable {
     var hi = list.len;
     while (lo < hi) {
         const mid = lo + (hi - lo) / 2;
-        if (list[mid].def == d) return list[mid].value;
+        if (list[mid].def == d) return list[mid];
         if (list[mid].def.raw() < d.raw()) lo = mid + 1 else hi = mid;
     }
     return q.fail(d, "closure absent from checked body");
-}
-
-pub fn coroutine(q: anytype, d: Def) Error!query.Coroutine {
-    if (@hasField(@TypeOf(q.*), "bodies")) return q.bodies.coroutine(d);
-    return q.gap(d, "coroutine state requires body inference");
 }
 
 const SelfBorrow = struct {

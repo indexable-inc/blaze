@@ -633,7 +633,7 @@ pub const Frame = struct {
                 .drop => |d| try self.drop(d, bodies, fuel, depth),
                 .unwind_terminate => return error.ConstantAborted,
                 .unwind_resume => return error.GapUnwind,
-                .yield, .false_edge, .false_unwind => return error.NotLowered,
+                .yield, .canceled, .false_edge, .false_unwind => return error.NotLowered,
             };
         }
         return error.EvalLimit;

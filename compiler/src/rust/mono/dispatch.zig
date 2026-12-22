@@ -406,7 +406,7 @@ pub fn reachable(a: std.mem.Allocator, b: g.Body, unwinds: bool) ![]bool {
             .unreachable_, .return_, .tail_call => {},
             .unwind_terminate => {},
             .unwind_resume => if (!unwinds) return error.InvalidLoweredTerminator,
-            .yield, .false_edge, .false_unwind => return error.InvalidLoweredTerminator,
+            .yield, .canceled, .false_edge, .false_unwind => return error.InvalidLoweredTerminator,
         }
     }
     return live;
