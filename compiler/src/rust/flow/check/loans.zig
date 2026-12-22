@@ -597,9 +597,12 @@ fn Analysis(comptime Q: type) type {
                 if (r.node != constrain.unknown) try index.put(s.a, r.node, i);
                 s.promise(i)[i / 64] |= @as(u64, 1) << @truncate(i);
             }
+            for (s.c.twins.items) |t| try index.put(s.a, t.node, t.rigid);
             for (s.c.known.items) |e| {
                 const from = index.get(e.from) orelse continue;
                 const to = index.get(e.to) orelse continue;
+                // Of two lifetimes from around a closure, its signature promises nothing.
+                if (from != n and s.c.rigid.items[from].node != e.from and (to == n or s.c.rigid.items[to].node != e.to)) continue;
                 if (from != n) s.promise(to)[from / 64] |= @as(u64, 1) << @truncate(from);
             }
             // Whatever outlives 'static outlives everything.
@@ -675,6 +678,19 @@ fn Analysis(comptime Q: type) type {
             return if (i >= own.start and i < own.start + own.len) .{ .hidden = @intCast(i - own.start) } else null;
         }
 
+        /// Whether a type outlives a lifetime because it outlives another that has to: `got` holds
+        /// that one too, so it is checked on its own. Never the other way, or two could excuse each other.
+        fn follows(s: *S, j: usize, got: []const u64) bool {
+            const rigid = s.c.rigid.items;
+            if (rigid[j].subject == null) return false;
+            const loans = s.loans.items.len;
+            for (rigid, 0..) |r, k| {
+                const bit = loans + k;
+                if (r.subject == null and got[bit / 64] >> @truncate(bit) & 1 != 0 and s.outlives(j, k, 0)) return true;
+            }
+            return false;
+        }
+
         /// Whether each lifetime of the caller got only what may outlive it.
         fn holdsAll(s: *S) !bool {
             const rigid = s.c.rigid.items;
@@ -685,6 +701,7 @@ fn Analysis(comptime Q: type) type {
                     const bit = loans + j;
                     if (got[bit / 64] >> @truncate(bit) & 1 == 0) continue;
                     if (s.outlives(j, i, 0)) continue;
+                    if (s.follows(j, got)) continue;
                     if (try s.owe(j, i)) continue;
                     const to: constrain.Rigid = if (i == rigid.len) .{ .node = constrain.static } else rigid[i];
                     if (!rigid[j].placeholder and !to.placeholder) try s.blame(if (rigid[j].thread) .thread_borrow else .lifetime, rigid[j].node, to.node);
