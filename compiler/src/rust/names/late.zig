@@ -870,7 +870,7 @@ pub const Walk = struct {
             .expr_continue => |p| try w.label(p.label, false),
             .expr_repeat => |p| {
                 try w.visit(p.value);
-                try w.constant(p.len, .array_length);
+                try w.constant(p.len, .repeat_count);
             },
             .expr_struct => |p| {
                 try w.visit(p.path);
@@ -989,6 +989,7 @@ test "rust.names macros written in a loop use its label, given blocks end statem
         .{ "trait R { fn f(a: u8, a: u8); } type F = fn(a: u8, a: u8);", 0 },
         .{ "static X: u8 = 1; struct T(u8); trait R { fn f(X: u8, T: T); } type F = fn(X: u8, T: T) -> T; extern \"C\" { fn g(X: u8, T: T); }", 0 },
         .{ "static X: u8 = 1; fn f() { |X: u8| 1; }", 1 },
+        .{ "struct T(u8); const K: u8 = 1; static Z: u8 = 1; type F = fn(T: T, K: u8, Z: u8); trait R { fn f(T: T, K: u8, Z: u8); } extern \"C\" { fn g(T: u8, K: u8, Z: u8); }", 0 },
         .{ "fn f<T>(a: u8) { fn g<T>(a: u8) {} let a = a; let a = |a: u8| a; }", 0 },
         .{ "fn f(v: (u8, (u8, u8))) { match v { (x, (1, y) | (y, 1)) | (y, (x, _) | (_, x)) => {} (x, _) => {} } }", 0 },
         .{ "fn f(v: u8) { match v { x if { let x = 1; true } => {} x => { let x = x; } } }", 0 },

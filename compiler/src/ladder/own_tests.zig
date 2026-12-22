@@ -176,18 +176,25 @@ const Judge = struct {
         const app = try join(a, &.{ top, "app" });
         try fresh(a, io, root.dir, app);
         var cache = try project.registry(a, io);
-        const missing = try graph.missingSources(a, &cache, app, .{ .host = commands.checked.triple(), .target = commands.checked.triple(), .testing = true });
+        const missing = try graph.missingSources(a, &cache, app, .{ .host = commands.checked.triple(), .target = commands.checked.triple(), .testing = true }) catch |err| {
+            if (err != error.MissingIndex) return err;
+            return fault(keep, root, .blocked, .{ .reason = try std.fmt.allocPrint(a, "no index of {s}", .{cache.last_missing orelse return err}) });
+        };
         for (missing) |source| try fault(keep, root, .blocked, .{ .reason = try std.fmt.allocPrint(a, "no source of {s}", .{source}) });
         if (missing.len != 0) return;
 
         var out: Io.Writer.Allocating = .init(a);
+        // As after `blaze test`, the next crate has what this one found out. The dependencies go before `a` does.
+        defer {
+            commands.keep(j.lib, &out.writer);
+            j.lib.leave();
+        }
         const made = try commands.make(a, io, try commands.userHome(), j.lib, .{ .dir = app, .tests = true, .stored_macros = true }, j.pool, &out.writer);
         // rustc builds all units, so it reads the outputs of all.
         if (made.plan) |plan| for (plan.units, 0..) |u, i| if (plan.missingOutput(i)) {
             try fault(keep, root, .blocked, .{ .reason = try std.fmt.allocPrint(a, "no output of the build script of {s}", .{u.package.name}) });
         };
         if (root.rows.bad.items.len != 0) return;
-
         if (made.status != 0) try whyNot(a, keep, try std.mem.replaceOwned(u8, a, out.written(), app, name), root);
         const plan = made.plan orelse return;
         const units = plan.units;

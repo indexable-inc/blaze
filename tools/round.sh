@@ -3,7 +3,7 @@
 # Usage: tools/round.sh OUT     JOBS=6 threads; ALL=1 scores 5,000 crates in place of the top 300; FULL=1 every crate
 # With the ledger of a last round in OUT it scores the library, the crates that failed, are new or are built from
 # something else now, and a tenth of the rest, so that ten rounds see all. What it skipped is named and counts as
-# nothing. A landing needs FULL=1.
+# nothing. A landing needs FULL=1, which also builds all programs of OUT/run twice from nothing; else a few are.
 # Build scripts that have no outputs for this source run first, in their sandbox.
 # OUT/score: ok, gap and wrong per rung on the library and the crates; whole crates last. OUT/worse: every function the
 # last round had and this one lost, by cause; the round exits 1 when there is any. OUT/reject: rustc's own tests that

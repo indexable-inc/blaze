@@ -103,8 +103,7 @@ const Stats = struct {
 pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) !u8 {
     if (opts.rung == .code) {
         if (opts.oracle or opts.all_files) return error.CodeRequiresPackageRoots;
-        if (opts.stored) |dir| return names.runStored(io, roots, opts.top, opts.jobs, opts.target, dir, w);
-        return names.runStage(a, io, roots, opts.top, opts.names_root, opts.jobs, opts.unlocked, opts.target, if (opts.twice) .twice else .code, opts.failures, w);
+        return names.runStage(a, io, roots, opts, if (opts.twice) .twice else .code, w);
     }
     if (!supported) return error.GapNativeTarget;
     if (roots.len != 1) return error.GapConfinedRunner;

@@ -2,7 +2,9 @@
 //! Order matters: the next value converts to the type so far, else everything so far converts to the next value's type.
 const std = @import("std");
 const ty = @import("../../types/ty.zig");
-const eq = @import("../../types/relate.zig").eq;
+const fold = @import("../../types/fold.zig");
+const relate = @import("../../types/relate.zig");
+const eq = relate.eq;
 const solver = @import("../../types/solve/root.zig");
 const calls = @import("calls.zig");
 const ops = @import("ops.zig");
@@ -46,9 +48,12 @@ const Step = enum { reborrows, converts };
 
 /// How a value of `from` becomes one of `to`. `ops.coerce` records the steps once the shared type is known.
 fn fits(c: anytype, e: E, from: T, to: T) !?Step {
-    if (try eq(&c.table, from, to)) return .reborrows;
     const x = c.ts.get(from);
     const y = c.ts.get(to);
+    // A coercion to a type that something else gives may choose lifetimes. Here neither type is given.
+    if (x == .fn_ptr and y == .fn_ptr) {
+        if (try relate.identical(&c.table, x, y)) return .reborrows;
+    } else if (try eq(&c.table, from, to)) return .reborrows;
     switch (x) {
         .ref => |r| switch (y) {
             .ref => |s| {
@@ -69,8 +74,9 @@ fn fits(c: anytype, e: E, from: T, to: T) !?Step {
         .fn_def, .fn_ptr, .closure => {
             if (y != .fn_ptr) return null;
             const actual = try pointer(c, from) orelse return null;
-            if (try eq(&c.table, actual, to)) return .converts;
-            return if (try eq(&c.table, try relaxed(c, actual), to)) .converts else null;
+            for ([_]T{ actual, try relaxed(c, actual) }) |t|
+                if (if (x == .closure) try eq(&c.table, t, to) else try relate.identical(&c.table, c.ts.get(t), y)) return .converts;
+            return null;
         },
         .adt => |r| {
             if (y != .adt or r.def != y.adt.def) return null;
@@ -128,9 +134,13 @@ fn functions(c: anytype, a: T, b: T) !?T {
     if (try eq(&c.table, a, b)) return a;
     const first = try pointer(c, a) orelse return null;
     const second = try pointer(c, b) orelse return null;
-    if (try eq(&c.table, first, second)) return first;
+    if (try serves(c, first, second)) return first;
     const wide = try relaxed(c, first);
-    return if (try eq(&c.table, wide, try relaxed(c, second))) wide else null;
+    return if (try serves(c, wide, try relaxed(c, second))) wide else null;
+}
+/// Whether two fn pointers are one type up to lifetimes. Flow asks whether the binders allow it.
+fn serves(c: anytype, a: T, b: T) !bool {
+    return eq(&c.table, try fold.erase(c.ts, c.ts.get(a).fn_ptr.sig), try fold.erase(c.ts, c.ts.get(b).fn_ptr.sig));
 }
 
 /// The pointer to a function or to a closure that captures nothing.
