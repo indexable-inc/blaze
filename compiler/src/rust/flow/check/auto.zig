@@ -177,6 +177,12 @@ pub fn Auto(comptime Q: type) type {
                     if (v.regions != 0 or seen.sensitive and outlives.mentions(s.ts, try fold.subst(s.ts, p, args))) return .refused;
                 },
                 .const_has_type => {},
+                // A type without lifetimes outlives all of them.
+                .outlives_ty => |v| {
+                    const x = try fold.subst(s.ts, v.ty, args);
+                    const flags = s.ts.flags(x);
+                    if (v.regions != 0 or outlives.mentions(s.ts, x) or flags.has_param or flags.has_alias) return .refused;
+                },
                 else => return .refused,
             };
             return .{ .impl = .{ .def = found.def, .args = args } };
@@ -223,7 +229,8 @@ pub fn Auto(comptime Q: type) type {
                 .impl => |x| x,
                 .refused => return null,
                 .none => {
-                    if (!try s.language(parent, header, depth)) return null;
+                    // Without a lifetime a bound in scope can be about no others.
+                    if (outlives.mentions(s.ts, header) and !try s.language(parent, header, depth)) return null;
                     var out = try s.ts.make(.{ .alias = .{ .kind = v.kind, .def = v.def, .args = try solve.concat(s.ts, s.ts.items(header), own) } });
                     const before = out;
                     const snap = s.table.snapshot();
