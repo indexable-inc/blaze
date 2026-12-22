@@ -425,6 +425,24 @@ test "rust.body a binding has a known size" {
     try table.end();
 }
 
+test "rust.body an object type that a body writes names a trait that has objects" {
+    const decl =
+        \\ #[lang="sized"] trait Sized{} trait D{fn f(&self);} trait N{fn f();} struct S<T:?Sized>(*const T); fn any<T>()->T{loop{}} fn un<T:?Sized>(){}
+    ;
+    const cases = [_]struct { []const u8, ?typed.Code }{
+        .{ "fn f(){let x:&dyn D=any(); un::<dyn D>(); let c=|x:&dyn D|{};}", null },
+        .{ "fn f(){let x:&dyn N=any();}", .no_object },
+        .{ "fn f(){let x:S<(u8,&dyn N)>=any();}", .no_object },
+        .{ "fn f(){let x=any::<&dyn N>();}", .no_object },
+        .{ "fn f(){un::<dyn N>();}", .no_object },
+        .{ "fn f(){let c=|x:&dyn N|{};}", .no_object },
+        .{ "fn f(x:*const S<u8>){let y=x as *const dyn N;}", .no_object },
+    };
+    var table: Table = .{ .after = decl };
+    inline for (cases) |case| table.row(case[0], case[1]);
+    try table.end();
+}
+
 test "rust.body inference learns from every goal that has one answer" {
     const decl =
         \\ #[lang="sized"] trait Sized{} #[lang="copy"] trait Copy{} impl Copy for u8{}
