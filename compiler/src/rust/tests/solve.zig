@@ -1860,6 +1860,15 @@ test "rust.body a goal gives the type that an if is expected to have before its 
     try t.end();
 }
 
+test "rust.body a constant in a where clause does not assume the clause" {
+    var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} trait Q{type O;} impl Q for u8{type O=u8;} trait N{const N:usize;} impl<T> N for T{const N:usize=3;} const fn n<T:N>()->usize{T::N} trait F<T:?Z,const N:usize>{} impl<T:?Z> F<T,3> for (){} struct C(<u8 as Q>::O); trait I{} fn i<T:I>(){}" };
+    t.row("impl I for C where ():F<Self,{n::<Self>()}>{} fn f(){i::<C>()}", null);
+    t.row("impl I for C where ():F<Self,{n::<<u8 as Q>::O>()}>{} fn f(){i::<C>()}", null);
+    t.row("impl I for C where ():F<Self,{n::<Self>()+1}>{} fn f(){i::<C>()}", .unsatisfied_bound);
+    t.row("fn f<T:N>()->[u8;3]{[0;n::<u8>()]}", null);
+    try t.end();
+}
+
 test "rust.body the default of an omitted argument chooses the impl of a path" {
     var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} trait R{type N;} struct F<T,N=<T as R>::N>(T,N); impl<T> F<T,u8>{fn n(v:u8)->u8{0}} impl<T> F<T,u16>{fn n(v:u16)->u16{0}} struct A; impl R for A{type N=u16;}" };
     t.row("fn f(){let x:u16=F::<A>::n(1u16);}", null);
