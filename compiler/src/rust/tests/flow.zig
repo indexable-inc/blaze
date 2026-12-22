@@ -826,6 +826,22 @@ test "rust.flow a closure follows references and a cast borrows again" {
     });
 }
 
+// Every row was run through rustc.
+test "rust.flow a temporary lives as long as the bindings that the source extends it to" {
+    const own = " struct Own(i32); impl D for Own{fn release(&mut self){}} fn g()->Own{Own(1)}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f()->i32 {let x=R{a:&g()}; x.a.0} struct R<'a>{a:&'a Own}" ++ own, 0 },
+        .{ "fn f()->i32 {let x=(&g(),[&g()]); x.0.0+x.1[0].0}" ++ own, 0 },
+        .{ "fn f()->i32 {let x=T(&g()); x.0.0} struct T<'a>(&'a Own);" ++ own, 0 },
+        .{ "fn f(c:bool)->i32 {let x=if c {&g()} else {match c {true=>&g(),_=>{let y=1; &g()}}}; x.0}" ++ own, 0 },
+        .{ "fn f()->i32 {let (ref a,_)=(g(),1); a.0}" ++ own, 0 },
+        .{ "fn f(c:bool)->i32 {let O::S(x)=(if c {O::S(&g())} else {O::N}) else {return 0}; x.0} enum O<T>{S(T),N}" ++ own, 0 },
+        .{ "fn f()->i32 {let x=h(&g()); x.0} fn h(x:&Own)->&Own{x}" ++ own, 716 },
+        .{ "fn f()->i32 {let x; x=&g(); x.0}" ++ own, 716 },
+        .{ "fn f(c:bool)->&'static Own {let x=if c {&g()} else {&g()}; x}" ++ own, 515 },
+    });
+}
+
 test "rust.flow a borrowed constant lives forever" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f()->&'static [i32] {const S:&[i32]=&[1,-2]; S}", 0 },

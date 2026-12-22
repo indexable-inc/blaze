@@ -28,6 +28,8 @@ const Builder = struct {
     /// The body makes a constant: no storage in it ends and nothing in it is dropped.
     forever: bool = false,
     annotations: adjust.Annotations = .{},
+    /// The temporaries that live as long as the bindings of a `let`, made before its value.
+    extended: IdMap(E, g.Local) = .empty,
     /// Set while a promoted constant is built.
     claims: ?*std.ArrayList(g.Claim) = null,
     cleanup: List(?g.Block) = .empty,

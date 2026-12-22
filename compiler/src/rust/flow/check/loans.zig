@@ -1209,8 +1209,10 @@ fn Analysis(comptime Q: type) type {
         }
         fn outlived(s: *S, id: u32) Fault {
             const u = s.used[0];
+            const l = @backingInt(s.loans.items[id].place.local);
+            const temporary = l > s.b.args and s.b.locals[l].name == .empty;
             const returned = u != none and s.row(u).has(id);
-            return .{ .code = if (returned) .escape else .dangling, .origin = s.loans.items[id].origin };
+            return .{ .code = if (returned) .escape else if (temporary) .temporary else .dangling, .origin = s.loans.items[id].origin };
         }
 
         fn judge(s: *S) !Loans {
