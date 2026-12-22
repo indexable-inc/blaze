@@ -643,6 +643,9 @@ pub fn work(a: A, io: Io, corpus: S, dir: S, jobs: u32, stage: Stage, target: S)
     return 0;
 }
 
+/// The exit code when no crate got as far as a plan, so that a run without a verdict cannot look like one.
+pub const nothing_checked: u8 = 2;
+
 /// Whether a score that stops at `stage` measures `rung`.
 pub fn covers(stage: Stage, rung: Rung) bool {
     return switch (rung) {
