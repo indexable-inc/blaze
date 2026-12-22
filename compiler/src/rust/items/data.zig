@@ -1,0 +1,300 @@
+const std = @import("std");
+const Def = @import("../ids.zig").Def;
+const defs = @import("../names/defs.zig");
+const Tokens = @import("../syntax/tokens.zig").Tokens;
+const Tag = @import("../syntax/tokens.zig").Tag;
+const ty = @import("../types/ty.zig");
+const Context = @import("context.zig").Context;
+const paths = @import("paths.zig");
+const query = @import("query.zig");
+const Error = query.Error;
+const Adt = query.Adt;
+
+const Group = enum {
+    fields,
+    associated,
+
+    fn accepts(group: Group, kind: defs.Kind) bool {
+        return switch (group) {
+            .fields => kind == .field,
+            .associated => kind == .assoc_type or kind == .assoc_fn or kind == .assoc_const,
+        };
+    }
+};
+
+// Usually a single run in the definitions, even after cfg and expansion.
+fn members(q: anytype, d: Def, group: Group) Error![]const Def {
+    const children = q.children(d);
+    var first: usize = children.len;
+    var last: usize = 0;
+    var count: usize = 0;
+    for (children, 0..) |child, i| {
+        if (!group.accepts(q.kind(child))) continue;
+        first = @min(first, i);
+        last = i + 1;
+        count += 1;
+    }
+    if (count == 0) return &.{};
+    if (last - first == count) return children[first..last];
+    const out = try q.a.alloc(Def, count);
+    var at: usize = 0;
+    for (children[first..last]) |child| {
+        if (!group.accepts(q.kind(child))) continue;
+        out[at] = child;
+        at += 1;
+    }
+    return out;
+}
+
+fn variant(q: anytype, d: Def) Error!Adt.Variant {
+    const node = q.node(d);
+    const data = switch (node) {
+        inline .variant, .item_struct, .item_union => |x| x.data,
+        else => return q.fail(d, "missing variant data"),
+    };
+    var out: Adt.Variant = .{
+        .def = d,
+        .shape = switch (q.source(d).tree.tag(data)) {
+            .data_tuple => .tuple,
+            .data_record => .record,
+            .data_unit => .unit,
+            else => return q.fail(d, "unknown variant shape"),
+        },
+        .constructor = null,
+        .fields = try members(q, d, .fields),
+        .discriminant = .previous_plus_one,
+    };
+    for (q.children(d)) |child| {
+        if (q.kind(child) != .constructor) continue;
+        if (out.shape == .record) return q.fail(d, "record constructor");
+        if (out.constructor != null) return q.fail(d, "duplicate constructor");
+        out.constructor = child;
+    }
+    if (out.shape != .record and out.constructor == null)
+        return q.fail(d, "missing constructor");
+    if (out.shape == .unit and out.fields.len != 0)
+        return q.fail(d, "unit variant with fields");
+    if (node == .variant and node.variant.discriminant != .none) {
+        const value = q.find(d, node.variant.discriminant) orelse return q.fail(d, "missing discriminant");
+        if (q.kind(value) != .anon_const) return q.fail(d, "discriminant definition kind");
+        out.discriminant = .{ .explicit = value };
+    }
+    return out;
+}
+
+pub fn adt(q: anytype, d: Def) Error!Adt {
+    var out: Adt = .{
+        .kind = switch (q.kind(d)) {
+            .enum_ => .enum_,
+            .struct_ => .struct_,
+            .union_ => .union_,
+            else => return q.fail(d, "expected ADT"),
+        },
+        .variants = &.{},
+        .repr = .{},
+    };
+    if (out.kind == .enum_) {
+        var count: usize = 0;
+        for (q.children(d)) |child| {
+            if (q.kind(child) == .variant) count += 1;
+        }
+        const variants = try q.a.alloc(Adt.Variant, count);
+        var i: usize = 0;
+        for (q.children(d)) |child| {
+            if (q.kind(child) != .variant) continue;
+            variants[i] = try variant(q, child);
+            i += 1;
+        }
+        out.variants = variants;
+    } else {
+        const one = try q.a.alloc(Adt.Variant, 1);
+        one[0] = try variant(q, d);
+        out.variants = one;
+    }
+    if (q.langOf(d)) |item| switch (item) {
+        .phantom_data => out.flags.phantom_data = true,
+        .owned_box => out.flags.owned_box = true,
+        .manually_drop => out.flags.manually_drop = true,
+        .unsafe_cell => out.flags.unsafe_cell = true,
+        else => {},
+    };
+    var rust_repr = false;
+    for (q.attrs(d)) |p| {
+        var attr = Attribute.get(q, d, p) orelse continue;
+        if (attr.is("fundamental")) out.flags.fundamental = true;
+        if (attr.is("non_exhaustive")) out.flags.non_exhaustive = true;
+        if (attr.is("repr")) try attr.representation(q, d, &out.repr, &rust_repr);
+    }
+    const repr = out.repr;
+    if (repr.pack != null and repr.alignment != null) return q.fail(d, "E0587");
+    if (repr.transparent and (repr.c or rust_repr or repr.int != null or repr.pack != null or repr.alignment != null or repr.simd))
+        return q.fail(d, "E0692");
+    if ((repr.c and repr.simd) or (rust_repr and (repr.c or repr.simd or repr.int != null))) return q.fail(d, "E0566");
+    if (out.kind != .enum_ and repr.int != null) return q.fail(d, "E0517");
+    if (out.kind != .struct_ and repr.simd) return q.fail(d, "E0517");
+    return out;
+}
+
+const Attribute = struct {
+    name: []const u8,
+    tokens: *const Tokens,
+    at: usize,
+    end: usize,
+
+    fn get(q: anytype, d: Def, p: defs.Place) ?Attribute {
+        const src = q.src(d, p);
+        const t = &src.tree;
+        if (t.tag(p.node) != .attr) return null;
+        const a = t.as(.attr, p.node);
+        const path = t.as(.path, a.path);
+        if (path.segments.len != 1 or path.global != .no) return null;
+        const token = t.token(t.list(path.segments)[0]);
+        return .{
+            .name = q.text(src.tokens.text[@backingInt(token)]),
+            .tokens = &src.tokens,
+            .at = @backingInt(a.args.start),
+            .end = @backingInt(a.args.end),
+        };
+    }
+
+    fn is(self: Attribute, name: []const u8) bool {
+        return std.mem.eql(u8, self.name, name);
+    }
+
+    fn eat(self: *Attribute, tag: Tag) bool {
+        if (self.at == self.end or self.tokens.tags[self.at] != tag) return false;
+        self.at += 1;
+        return true;
+    }
+
+    fn word(self: *Attribute, q: anytype) ?[]const u8 {
+        if (self.at == self.end) return null;
+        const token = self.at;
+        self.at += 1;
+        return q.text(self.tokens.text[token]);
+    }
+
+    fn alignment(self: *Attribute, q: anytype, d: Def) Error!u32 {
+        if (!self.eat(.int_lit)) return q.fail(d, "E0589");
+        const bytes = q.text(self.tokens.text[self.at - 1]);
+        const value = std.fmt.parseUnsigned(u32, bytes, 0) catch return q.fail(d, "E0589");
+        if (value == 0 or value > 1 << 29 or value & (value - 1) != 0) return q.fail(d, "E0589");
+        if (!self.eat(.r_paren)) return q.fail(d, "E0589");
+        return value;
+    }
+
+    fn representation(self: *Attribute, q: anytype, d: Def, repr: *Adt.Repr, rust_repr: *bool) Error!void {
+        if (!self.eat(.l_paren)) return q.fail(d, "E0552");
+        while (!self.eat(.r_paren)) {
+            const key = self.word(q) orelse return q.fail(d, "E0552");
+            if (std.mem.eql(u8, key, "align")) {
+                if (!self.eat(.l_paren)) return q.fail(d, "E0589");
+                repr.alignment = @max(repr.alignment orelse 1, try self.alignment(q, d));
+            } else if (std.mem.eql(u8, key, "packed")) {
+                const pack = if (self.eat(.l_paren)) try self.alignment(q, d) else 1;
+                repr.pack = @min(repr.pack orelse pack, pack);
+            } else if (std.mem.eql(u8, key, "C")) {
+                repr.c = true;
+            } else if (std.mem.eql(u8, key, "Rust")) {
+                rust_repr.* = true;
+            } else if (std.mem.eql(u8, key, "transparent")) {
+                repr.transparent = true;
+            } else if (std.mem.eql(u8, key, "simd")) {
+                repr.simd = true;
+                if (self.eat(.l_paren)) {
+                    const modifier = self.word(q) orelse return q.fail(d, "SIMD modifier");
+                    if (!std.mem.eql(u8, modifier, "scalable") or !self.eat(.r_paren)) return q.fail(d, "SIMD modifier");
+                    repr.scalable = true;
+                }
+            } else {
+                const prim = std.meta.stringToEnum(ty.Prim, key) orelse return q.fail(d, "E0552");
+                switch (prim) {
+                    .i8, .i16, .i32, .i64, .i128, .isize, .u8, .u16, .u32, .u64, .u128, .usize => {},
+                    .bool, .char, .str, .never, .f16, .f32, .f64, .f128 => return q.fail(d, "E0552"),
+                }
+                if (repr.int != null) return q.fail(d, "E0566");
+                repr.int = prim;
+            }
+            if (!self.eat(.comma)) {
+                if (!self.eat(.r_paren)) return q.fail(d, "repr syntax");
+                break;
+            }
+        }
+        if (self.at != self.end) return q.fail(d, "repr trailing tokens");
+    }
+};
+
+pub fn trait(q: anytype, d: Def) Error!query.Trait {
+    var out: query.Trait = .{ .items = try members(q, d, .associated), .flags = .{} };
+    switch (q.node(d)) {
+        .item_trait => |x| {
+            out.flags.auto = x.flags.is_auto;
+            out.flags.unsafe_ = x.flags.is_unsafe;
+            out.flags.const_ = x.flags.is_const;
+        },
+        .item_trait_alias => {},
+        else => return q.fail(d, "expected trait"),
+    }
+    for (q.attrs(d)) |p| {
+        var attr = Attribute.get(q, d, p) orelse continue;
+        inline for (.{
+            .{ "fundamental", "fundamental" },
+            .{ "marker", "marker" },
+            .{ "const_trait", "const_" },
+            .{ "rustc_coinductive", "coinductive" },
+            .{ "rustc_paren_sugar", "paren_sugar" },
+            .{ "rustc_specialization_trait", "specialization" },
+            .{ "rustc_unsafe_specialization_marker", "specialization" },
+            .{ "rustc_deny_explicit_impl", "deny_explicit_impl" },
+        }) |entry| {
+            if (attr.is(entry[0])) @field(out.flags, entry[1]) = true;
+        }
+        if (attr.is("rustc_skip_during_method_dispatch")) {
+            if (!attr.eat(.l_paren)) return q.fail(d, "method dispatch attribute");
+            while (!attr.eat(.r_paren)) {
+                const target = attr.word(q) orelse return q.fail(d, "method dispatch target");
+                if (std.mem.eql(u8, target, "array")) {
+                    out.flags.skip_array_method = true;
+                } else if (std.mem.eql(u8, target, "boxed_slice")) {
+                    out.flags.skip_boxed_slice_method = true;
+                } else return q.fail(d, "method dispatch target");
+                if (!attr.eat(.comma)) {
+                    if (!attr.eat(.r_paren)) return q.fail(d, "method dispatch attribute");
+                    break;
+                }
+            }
+            if (attr.at != attr.end) return q.fail(d, "method dispatch trailing tokens");
+        }
+    }
+    return out;
+}
+
+pub fn impl(q: anytype, d: Def) Error!query.Impl {
+    const x = switch (q.node(d)) {
+        .item_impl => |node| node,
+        else => return q.fail(d, "expected impl"),
+    };
+    var out: query.Impl = .{
+        .self = try q.typeOf(d),
+        .items = try members(q, d, .associated),
+        .trait = null,
+        .has_defaults = x.flags.is_default,
+    };
+    if (x.trait != .none) {
+        var c: Context = .{};
+        const tr = try paths.traitRef(q, d, &c, x.trait, out.self);
+        out.trait = .{
+            .def = tr.def,
+            .args = tr.args,
+            .polarity = if (x.flags.is_negative) .negative else .positive,
+            .constness = if (x.flags.is_const) .const_ else .not,
+        };
+    } else if (x.flags.is_negative) return q.fail(d, "negative inherent impl");
+    for (out.items) |member| {
+        switch (q.node(member)) {
+            inline .item_fn, .item_type, .item_const => |item| out.has_defaults = out.has_defaults or item.flags.is_default,
+            else => return q.fail(member, "associated item syntax"),
+        }
+    }
+    return out;
+}
