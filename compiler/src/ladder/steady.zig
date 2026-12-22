@@ -5,6 +5,7 @@ const std = @import("std");
 const commands = @import("../project/commands.zig");
 const Library = @import("../project/library.zig").Library;
 const work = @import("../fast/work_pool.zig");
+const now = @import("../accel/platform.zig").now;
 const A = std.mem.Allocator;
 const Io = std.Io;
 const S = []const u8;
@@ -31,6 +32,7 @@ pub fn check(a: A, io: Io, app: S, ours: S, top: S, jobs: u32, w: *Io.Writer) !b
     const limit: Io.Limit = .limited(1 << 30);
     const want = try cwd.readFileAlloc(io, ours, a, limit);
     var same = true;
+    const start = now();
     for ([_]u32{ 1, @max(2, jobs) }) |n| {
         const home = try std.fmt.allocPrint(a, "{s}/nothing-{d}", .{ top, n });
         const output = try std.fmt.allocPrint(a, "{s}/steady-{d}", .{ top, n });
@@ -51,7 +53,7 @@ pub fn check(a: A, io: Io, app: S, ours: S, top: S, jobs: u32, w: *Io.Writer) !b
             same = false;
         }
     }
-    if (same) try w.print("steady: {d} bytes are the same from nothing with 1 and {d} threads\n", .{ want.len, @max(2, jobs) });
+    if (same) try w.print("steady: {d} bytes are the same from nothing with 1 and {d} threads, {d:.1}s\n", .{ want.len, @max(2, jobs), @as(f64, @floatFromInt(now() - start)) / 1e9 });
     try w.flush();
     return same;
 }
