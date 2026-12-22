@@ -81,8 +81,8 @@ const Path = struct {
     side: Side,
     from: u32,
     steps: u32 = 0,
-    calls: [8]u32 = undefined,
-    n_calls: u32 = 0,
+    /// Two paths never share one list.
+    calls: std.ArrayListUnmanaged(u32) = .empty,
     known: [16]Condition = undefined,
     n_known: u32 = 0,
     /// Which way each branch went, the first in the lowest bit.
@@ -397,14 +397,13 @@ const Check = struct {
     /// The new words' calls take their facts from the old ones, in order.
     fn call(c: *Check, comptime new: bool, p: *Path, s: *Side, pos: u32, used: *u32, callee: u32) Error!void {
         if (!new) {
-            if (c.call_at[pos] == NONE or p.n_calls == p.calls.len) return c.fail(.wrong_call);
-            p.calls[p.n_calls] = c.call_at[pos];
-            p.n_calls += 1;
+            if (c.call_at[pos] == NONE) return c.fail(.wrong_call);
+            try p.calls.append(c.a, c.call_at[pos]);
         } else {
-            if (used.* == p.n_calls) return c.fail(.wrong_call);
+            if (used.* == p.calls.items.len) return c.fail(.wrong_call);
             used.* += 1;
         }
-        const facts = c.in.calls[p.calls[if (new) used.* - 1 else p.n_calls - 1]];
+        const facts = c.in.calls[p.calls.items[if (new) used.* - 1 else p.calls.items.len - 1]];
         var id = try c.term(.{ .tag = .argument, .a = callee, .b = s.memory, .c = s.r[SP] });
         id = try c.term(.{ .tag = .argument, .a = id, .b = s.loads });
         var m = facts.reads;
@@ -436,6 +435,7 @@ const Check = struct {
                         if (yes) p.side.pos = b.target;
                     } else {
                         var taken = p.*;
+                        taken.calls = try p.calls.clone(c.a);
                         taken.turn(true);
                         try Path.learn(c, &taken, b.when);
                         taken.side.pos = b.target;
@@ -458,7 +458,7 @@ const Check = struct {
             before = p.n_known;
             p.side = .{ .r = undefined, .pos = p.from };
             for (&p.side.r, 0..) |*x, r| x.* = @intCast(r);
-            p.n_calls = 0;
+            p.calls.clearRetainingCapacity();
             var k: u6 = 0;
             for (0..p.steps) |_| switch (try c.step(false, p, &p.side, &none)) {
                 .next, .end => {},
@@ -509,7 +509,7 @@ const Check = struct {
     }
 
     fn differs(c: *Check, p: *const Path, s: *const Side, read: Mask, used: u32) ?@FieldType(Fault, "kind") {
-        if (used != p.n_calls) return .wrong_call;
+        if (used != p.calls.items.len) return .wrong_call;
         if (s.memory != p.side.memory) return .wrong_memory;
         if (s.loads != p.side.loads) return .wrong_loads;
         var m = read;
