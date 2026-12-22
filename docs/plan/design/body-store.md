@@ -79,7 +79,8 @@ lie in one file for each crate, in `~/.blaze/store/bodies-1`:
   does not match counts as absent, and the next writer writes the file whole.
 - A program on a layer that others share (`db.common`) uses the files like any other. The layer holds terms and
   lowered instances, which are copies. Bodies and graphs stay with the program, so none outlives its mapping.
-- New bodies and graphs of the dependencies lie in memory of their own (`db.passing`, `.file`). When `blaze build` has
+- New bodies and graphs of the dependencies lie in memory of their own (`db.passing`, `.file`). A build checks at depth
+  `.graph`, which keeps each proved graph for the code, so `settle` writes those too. When `blaze build` has
   checked everything, `Bodies.settle` writes the files, reads each answer from its file from then on, and gives that
   memory back as a whole before code is made. What no file can have is copied. If this fails, all stays in memory and
   the build says so. No question may run meanwhile. The questions of a graph keep their address, which names them.
