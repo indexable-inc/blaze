@@ -21,6 +21,7 @@ const kept = 2;
 pub const Root = struct {
     global: *Global,
     db: *session.Database,
+    uses: @import("scripts.zig").Uses = .{},
     // The last one is copied first: the others point to parts of crates.
     crates: []const *const names.Crate,
 };
@@ -51,11 +52,11 @@ pub const Place = struct {
     home: S,
     key: heap_image.Key,
 
-    /// `scripts` names the outputs of the library's scripts by content. Taken before the library is read, so what
+    /// `scripts` names what makes the outputs of the library's scripts; which there are is in `Root.uses`. Taken before the library is read, so what
     /// changes meanwhile has another key at the next build.
     pub fn of(a: A, io: Io, home: S, dir: S, o: Options, scripts: S) !Place {
         var h = std.crypto.hash.Blake3.init(.{});
-        h.update("library image 1");
+        h.update("library image 2");
         h.update(&try @import("../store/artifact_cache.zig").compilerId(io));
         for ([_]S{ dir, o.host, o.target, scripts }) |s| text(&h, s);
         for (o.features) |s| text(&h, s);
