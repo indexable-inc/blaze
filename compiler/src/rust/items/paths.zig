@@ -191,6 +191,13 @@ pub fn uninferred(q: anytype, d: Def, list: ty.List) Error!bool {
     return walk.found;
 }
 
+/// The predicate as a supertrait of `tr`. `trait T: P<X: Q>` also says `Self::X: Q`, whose items are not those of `Self`.
+fn supertrait(q: anytype, tr: Def, pred: ty.Pred) Error!?@FieldType(ty.Kind, "is_trait") {
+    const p = q.types.get(pred);
+    if (p != .is_trait or p.is_trait.polarity == .negative) return null;
+    return if (q.types.items(p.is_trait.args)[0].term() == try lo.selfType(q, tr)) p.is_trait else null;
+}
+
 // Deduplicate diamonds by instantiated trait, not just by trait definition.
 const Search = struct {
     name: ids.Symbol,
@@ -198,22 +205,47 @@ const Search = struct {
     small: [8]u64 = undefined,
     used: usize = 0,
     spill: IdMap(u64, void) = .empty,
+    /// Whether a trait or one above it declares `name`.
+    declares: IdMap(Def, bool) = .empty,
 
-    fn visit(s: *Search, q: anytype, d: Def, r: TraitRef) Error!void {
+    /// False when `r` was met before.
+    fn enter(s: *Search, q: anytype, d: Def, r: TraitRef) Error!bool {
         const key = @as(u64, r.def.raw()) << 32 | @backingInt(r.args);
-        for (s.small[0..s.used]) |k| if (k == key) return;
+        for (s.small[0..s.used]) |k| if (k == key) return false;
         if (s.used < s.small.len) {
             s.small[s.used] = key;
             s.used += 1;
-        } else {
-            if ((try s.spill.getOrPut(q.a, key)).found_existing) return;
-            if (s.spill.count() > 256) return q.gap(d, "supertrait expansion limit");
+            return true;
         }
-        if (try s.own(q, d, r)) return;
+        if ((try s.spill.getOrPut(q.a, key)).found_existing) return false;
+        if (s.spill.count() > 256) return q.gap(d, "supertrait expansion limit");
+        return true;
+    }
+
+    /// Looks at each trait once, whatever its arguments.
+    fn leads(s: *Search, q: anytype, tr: Def) Error!bool {
+        const known = try s.declares.getOrPut(q.a, tr);
+        if (known.found_existing) return known.value_ptr.*;
+        // For a cycle, which its own query refuses.
+        known.value_ptr.* = false;
+        const found = found: {
+            for (q.children(tr)) |item| if (q.kind(item) == .assoc_type and q.name(item) == s.name) break :found true;
+            for (try q.superPredicates(tr)) |pred| {
+                const super = try supertrait(q, tr, pred) orelse continue;
+                if (try s.leads(q, super.trait)) break :found true;
+            }
+            break :found false;
+        };
+        try s.declares.put(q.a, tr, found);
+        return found;
+    }
+
+    fn visit(s: *Search, q: anytype, d: Def, r: TraitRef) Error!void {
+        if (!try s.enter(q, d, r) or try s.own(q, d, r)) return;
         for (try q.superPredicates(r.def)) |pred| {
-            const p = q.types.get(pred);
-            if (p != .is_trait or p.is_trait.polarity == .negative) continue;
-            const super = p.is_trait;
+            const super = try supertrait(q, r.def, pred) orelse continue;
+            // Not for the usual few supertraits, where it would cost more than it saves.
+            if (s.used == s.small.len and !try s.leads(q, super.trait)) continue;
             try s.visit(q, d, .{ .def = super.trait, .args = try subst(q, d, try unbound(q, d, super.regions, super.args), r.args) });
         }
     }
@@ -321,8 +353,10 @@ pub fn inferred(q: anytype, d: Def, subject: ty.Ty, name: ids.Symbol, self_owner
         const tr = &q.source(item).tree;
         const g = try q.generics(item);
         // Its supertraits are read as written: `trait T: Q + P<Self::X>` asks for the `X` of `Q`.
-        if (q.kind(item) == .trait and try lo.selfType(q, item) == subject)
-            if (!try s.own(q, d, .{ .def = item, .args = try q.identity(item) })) try s.bounds(q, item, .{}, try @import("bounds.zig").traitBounds(q, item), subject);
+        if (q.kind(item) == .trait and try lo.selfType(q, item) == subject) {
+            const r: TraitRef = .{ .def = item, .args = try q.identity(item) };
+            if (try s.enter(q, d, r) and !try s.own(q, d, r)) try s.bounds(q, item, .{}, try @import("bounds.zig").traitBounds(q, item), subject);
+        }
         for (g.own) |p| {
             if (q.kind(p.def) != .param_type or try q.param(p.def) != subject) continue;
             try s.bounds(q, p.def, .{}, q.node(p.def).param_type.bounds, subject);
