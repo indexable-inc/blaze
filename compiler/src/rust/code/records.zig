@@ -9,6 +9,7 @@ const C = lower.Context;
 const Slot = @import("places.zig").Slot;
 const ssa = @import("../../ir/ssa/mod.zig");
 const floats = @import("floats.zig");
+const Refusal = @import("../types/cache.zig").Fault;
 const Pair = @import("wide.zig").Pair;
 
 const values = @import("values.zig");
@@ -39,6 +40,8 @@ pub const Record = struct {
     pack: ?u32 = null,
     /// Why this type has no record. Only a use of the layout reports it.
     fault: ?anyerror = null,
+    /// The refused item behind `fault`, when that is `error.Reported` and the item is known.
+    why: ?Refusal = null,
 
     /// Its fields, if any, hold no bytes either.
     pub fn emptyRecord(rec: Record) bool {
@@ -151,7 +154,10 @@ pub fn remember(table: *Table, gpa: std.mem.Allocator, cache: anytype, whole: ty
     const t = ts.bare(whole);
     try inside(table, gpa, cache, t);
     switch (ts.tag(t)) {
-        .adt, .closure, .coroutine, .tuple => if (table.get(t)) |rec| if (rec.fault) |err| return err,
+        .adt, .closure, .coroutine, .tuple => if (table.get(t)) |rec| if (rec.fault) |err| {
+            if (comptime explains(@TypeOf(cache))) cache.items.why = rec.why;
+            return err;
+        },
         else => {},
     }
     var at = t;
@@ -171,12 +177,12 @@ fn inside(table: *Table, gpa: std.mem.Allocator, cache: anytype, whole: ty.Ty) !
             if ((tag != .adt and tag != .closure and tag != .coroutine and tag != .tuple) or table.contains(t)) return;
             const known = if (table.get(p.ty)) |pointee| if (pointee.fault == null) pointee.info.metadata else null else null;
             const metadata = if (known) |m| m else cache.metadata(p.ty);
-            const rec: Record = if (metadata) |m| .{ .fields = &.{}, .info = .{ .metadata = m }, .c = false } else |err| try failed(err);
+            const rec: Record = if (metadata) |m| .{ .fields = &.{}, .info = .{ .metadata = m }, .c = false } else |err| try failed(cache, err);
             return table.put(gpa, t, rec);
         },
         .adt, .closure, .coroutine, .tuple => {
             if (t == ty.Ty.unit or table.contains(t)) return;
-            const rec = Record.query(cache, t) catch |err| try failed(err);
+            const rec = Record.query(cache, t) catch |err| try failed(cache, err);
             try table.put(gpa, t, rec);
             for (rec.fields) |field| try inside(table, gpa, cache, field);
             if (rec.enumeration) |e| for (e.variants) |types| for (types) |field| try inside(table, gpa, cache, field);
@@ -184,9 +190,35 @@ fn inside(table: *Table, gpa: std.mem.Allocator, cache: anytype, whole: ty.Ty) !
         else => {},
     }
 }
-fn failed(err: anyerror) !Record {
+fn failed(cache: anytype, err: anyerror) !Record {
     if (err == error.OutOfMemory) return error.OutOfMemory;
-    return .{ .fields = &.{}, .info = .{}, .c = false, .fault = err };
+    const why = if (comptime explains(@TypeOf(cache))) if (err == error.Reported) cache.items.why else null else null;
+    return .{ .fields = &.{}, .info = .{}, .c = false, .fault = err, .why = why };
+}
+/// Whether the items behind a layout cache say which refused item an answer met.
+fn explains(comptime Cache: type) bool {
+    const Items = @FieldType(@typeInfo(Cache).pointer.child, "items");
+    return @typeInfo(Items) == .pointer and @hasField(@typeInfo(Items).pointer.child, "why");
+}
+
+/// The refused item behind the first record without a layout that `whole` reaches as `remember` walks it.
+/// Code reads records after the queries ran, so its error can only say that there is one.
+pub fn refusal(table: *const Table, ts: ty.Types, whole: ty.Ty, seen: *IdMap(ty.Ty, void), a: std.mem.Allocator) error{OutOfMemory}!?Refusal {
+    const t = ts.bare(whole);
+    switch (ts.get(t)) {
+        inline .array, .slice => |s| return refusal(table, ts, s.elem, seen, a),
+        else => {},
+    }
+    if ((try seen.getOrPut(a, t)).found_existing) return null;
+    if (table.getPtr(t)) |rec| {
+        if (rec.why) |why| return why;
+        for (rec.fields) |field| if (try refusal(table, ts, field, seen, a)) |why| return why;
+        if (rec.enumeration) |e| for (e.variants) |types| for (types) |field| if (try refusal(table, ts, field, seen, a)) |why| return why;
+    }
+    return switch (ts.get(t)) {
+        inline .ref, .ptr => |p| refusal(table, ts, p.ty, seen, a),
+        else => null,
+    };
 }
 
 /// A record whose fields travel as scalar words.
