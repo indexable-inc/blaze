@@ -333,6 +333,8 @@ test "rust.reuse a check of edited bodies in the image of a program says the sam
         .{ .lib = head ++ "One(1)" ++ tail ++ "with(|x| with(|y| y))}", .part = "pub fn inner()->i32 { 7}", .edited = 2 },
         // Faults, with where they are.
         .{ .lib = head ++ "One(1)" ++ tail ++ "with(|x| with(|y|\n  true))}", .edited = 1 },
+        // A refusal that names a closure which comes before those of the image: it cannot say the number of a definition.
+        .{ .lib = head ++ "let _n: i32 = |z: i32| z; One(1)" ++ tail ++ "with(|x| 2)}", .edited = 1 },
         // A name that is not there.
         .{ .lib = head ++ "One(1)" ++ tail ++ "nothing(); with(|x| with(|y| 1))}", .edited = 1 },
         // And a wrong type in a crate that uses this one, which nobody looks at then.
