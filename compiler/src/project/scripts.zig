@@ -190,9 +190,9 @@ pub const Command = struct {
 
             pub fn image(s: @This(), units: []const Unit, index: usize, before: host.Cache.Before) !?host.Image {
                 const id = before.keys[index];
-                if (isPublished(s.store, s.base, units[index])) return s.store.image(s.a, units, index, id);
+                if (isPublished(s.store, s.base, units[index])) return s.store.image(s.a, units, index, id, before.outputs);
                 const own = s.own orelse return null;
-                var result = try own.store.image(s.a, units, index, id) orelse return null;
+                var result = try own.store.image(s.a, units, index, id, before.outputs) orelse return null;
                 result.place = try own.ofImage(s.a);
                 return result;
             }
@@ -387,10 +387,10 @@ pub const Live = struct {
         if (!try l.begin(units, index, id)) return null;
         const place = l.at(units[index]);
         const builder: host.images.Builder = .{ .store = place.store };
-        var result = try builder.image(l.a, units, index, id) orelse made: {
+        var result = try builder.image(l.a, units, index, id, before.outputs) orelse made: {
             // One that calls macros was made to know its answers.
             _ = try l.compile(units, index, id, null, before.macros, before.outputs, try l.script(units[index]));
-            break :made try builder.image(l.a, units, index, id) orelse return error.MissingHostProgram;
+            break :made try builder.image(l.a, units, index, id, before.outputs) orelse return error.MissingHostProgram;
         };
         result.place = try place.ofImage(l.a);
         l.out_dir = result.runtime.out_dir;
