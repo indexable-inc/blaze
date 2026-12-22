@@ -4,7 +4,11 @@ const std = @import("std");
 const tt = @import("tt.zig");
 const ids = @import("../ids.zig");
 const cfg = @import("cfg.zig");
-const format = @import("format.zig");
+const input = @import("builtin/input.zig");
+pub const State = input.State;
+pub const deferred = @import("builtin/derive.zig").deferred;
+pub const attributes = @import("builtin/derive.zig").attributes;
+pub const expression = input.expression;
 const lexer = @import("../../front/lexer.zig");
 const Tokens = @import("../syntax/tokens.zig").Tokens;
 const Tag = @import("../syntax/tokens.zig").Tag;
@@ -27,6 +31,12 @@ pub const Options = struct {
 
 const Key = enum {
     assert,
+    core_panic,
+    std_panic,
+    unreachable_,
+    @"asm",
+    naked_asm,
+    global_asm,
     cfg,
     cfg_select,
     concat,
@@ -45,15 +55,16 @@ const Key = enum {
     format_args_nl,
     const_format_args,
     compile_error,
+    pattern_type,
 };
 
 pub fn run(a: A, name: []const u8, v: tt.View, start: u32, end: u32, opts: Options) !Tokens {
-    const key = std.meta.stringToEnum(Key, name) orelse return error.UnsupportedBuiltin;
+    const key = if (std.mem.eql(u8, name, "unreachable")) Key.unreachable_ else std.meta.stringToEnum(Key, name) orelse return error.UnsupportedBuiltin;
     if (start > end or end >= v.tokens.tags.len) return error.InvalidArguments;
     const tags = v.tokens.tags;
     const last = if (end > start and tags[end - 1] == .comma) end - 1 else end;
     switch (key) {
-        .assert => return error.MissingLanguageItem,
+        .assert, .core_panic, .std_panic, .unreachable_, .@"asm", .naked_asm, .global_asm => return error.RequiresExpansionContext,
         .cfg => {
             const yes = try cfg.eval(v, start, last, opts.cfg);
             return literal(a, v, start, if (yes) .kw_true else .kw_false, "");
@@ -107,12 +118,8 @@ pub fn run(a: A, name: []const u8, v: tt.View, start: u32, end: u32, opts: Optio
             const pos = if (key == .line) std.mem.countScalar(u8, prefix, '\n') else try std.unicode.utf8CountCodepoints(prefix[begin..]);
             return literal(a, v, start, .int_lit, try std.fmt.allocPrint(a, "{d}u32", .{pos + 1}));
         },
-        .format_args, .format_args_nl, .const_format_args => {
-            if (start >= last) return error.ExpectedLiteral;
-            _ = try format.parse(a, try decode(a, v, start));
-            return error.FormatArgumentsLowering;
-        },
-        .compile_error => return error.CompileError,
+        .pattern_type => return input.pattern(a, v, start, end),
+        .format_args, .format_args_nl, .const_format_args, .compile_error => return error.RequiresExpansionContext,
     }
 }
 
@@ -160,7 +167,7 @@ fn quote(a: A, raw: []const u8, bytes: bool) ![]const u8 {
     return out.items;
 }
 
-fn decode(a: A, v: tt.View, i: u32) ![]const u8 {
+pub fn decode(a: A, v: tt.View, i: u32) ![]const u8 {
     const tag = v.tokens.tags[i];
     if (tag != .str_lit and tag != .raw_str_lit) return error.ExpectedLiteral;
     return lexer.unescapeStringLit(a, v.word(i), @fromBackingInt(@backingInt(tag)));
@@ -252,7 +259,7 @@ fn byteArray(a: A, v: tt.View, out: *Bytes, start: u32, end: u32) !void {
     }
 }
 
-fn concat(a: A, v: tt.View, start: u32, end: u32, bytes: bool) ![]const u8 {
+pub fn concat(a: A, v: tt.View, start: u32, end: u32, bytes: bool) ![]const u8 {
     const tags = v.tokens.tags;
     var out: Bytes = .empty;
     var i = start;
@@ -305,12 +312,13 @@ fn concat(a: A, v: tt.View, start: u32, end: u32, bytes: bool) ![]const u8 {
     return out.items;
 }
 
-fn stringify(a: A, v: tt.View, start: u32, end: u32) ![]const u8 {
+pub fn stringify(a: A, v: tt.View, start: u32, end: u32) ![]const u8 {
     var out: Bytes = .empty;
     var i = start;
     const tags = v.tokens.tags;
     while (i < end) : (i += 1) {
         const tag = tags[i];
+        if (tag == .open_none or tag == .close_none) continue;
         if (i > start) {
             const prev = tags[i - 1];
             const attached = if (v.tokens.starts) |s| s[i] - s[i - 1] == v.word(i - 1).len + @as(usize, if (prev == .raw_ident) 2 else 0) else v.origin(i - 1).joint or switch (tag) {
@@ -328,7 +336,7 @@ fn stringify(a: A, v: tt.View, start: u32, end: u32) ![]const u8 {
     return out.items;
 }
 
-test "rust.names builtin values, selected token origins and unsupported lowering" {
+test "rust.builtin values, selected token origins and expansion context" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
@@ -372,7 +380,7 @@ test "rust.names builtin values, selected token origins and unsupported lowering
     const empty = try tt.lex(a, symbols, "", .rust2024);
     try t.expectError(error.UnsupportedBuiltin, run(a, "unknown", empty, 0, 0, opts));
     const arg = try tt.lex(a, symbols, "\"{}\"", .rust2024);
-    try t.expectError(error.FormatArgumentsLowering, run(a, "format_args", arg, 0, 1, opts));
+    try t.expectError(error.RequiresExpansionContext, run(a, "format_args", arg, 0, 1, opts));
 }
 
 const Crate = @import("crate.zig").Crate;
@@ -398,13 +406,34 @@ pub fn expand(c: *Crate, h: *const Crate, scope: ids.Def, name: []const u8, p: P
     var at = p;
     while (c.sources()[@backingInt(at.buffer)].from == .call) at = c.sources()[@backingInt(at.buffer)].from.call;
     const file = c.sources()[@backingInt(at.buffer)];
-    const key = std.meta.stringToEnum(Key, name) orelse return error.UnsupportedBuiltin;
+    const key = if (std.mem.eql(u8, name, "unreachable")) Key.unreachable_ else std.meta.stringToEnum(Key, name) orelse return error.UnsupportedBuiltin;
     const target: ids.Buffer = @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));
     var options: Options = .{ .cfg = c.options.cfg, .env = c.options.env, .file = file.from.file, .source = c.data.items[@backingInt(at.buffer)].src, .offset = if (file.tokens.starts) |s| s[@backingInt(file.tree.token(at.node))] else null, .read = c.options.read };
     if (key == .module_path) options.module = try moduleName(c, scope);
+    switch (key) {
+        .compile_error => {
+            const last = if (end > start and v.tokens.tags[end - 1] == .comma) end - 1 else end;
+            try c.fault(p, .compile_error, try input.message(c, scope, v, start, last));
+            return error.BuiltinReported;
+        },
+        .core_panic, .std_panic, .unreachable_, .@"asm", .naked_asm, .global_asm, .format_args, .format_args_nl, .const_format_args => return input.expand(c, h, scope, p, key, start, end, target),
+        else => {},
+    }
+    if (key == .include or key == .include_str or key == .include_bytes) {
+        const last = if (start < end and v.tokens.tags[end - 1] == .comma) end - 1 else end;
+        if (last > start + 1) {
+            const path = try input.message(c, scope, v, start, last);
+            const file_arg = try string(c.a, v, start, path, false);
+            return run(c.a, name, try tt.index(c.a, c.symbols, file_arg, p.buffer), 0, 1, options);
+        }
+    }
+    if (key == .concat) return string(c.a, v, start, try input.join(c, scope, v, start, end, 0), false);
     if (key == .assert) {
         const panic = lang(h, "panic") orelse return error.MissingLanguageItem;
-        const result = try assertion(c.a, v, start, end, c.row(panic).name);
+        const result = assertion(c.a, v, start, end, c.row(panic).name) catch |err| {
+            if (err == error.FormattedAssertion) return input.expand(c, h, scope, p, key, start, end, target);
+            return err;
+        };
         try c.direct.put(c.a, .{ .buffer = target, .token = @intCast(result.tags.len - 6) }, panic);
         return result;
     }
@@ -451,4 +480,98 @@ fn assertion(a: A, v: tt.View, start: u32, end: u32, panic: ids.Symbol) !Tokens 
     text[n + 5] = panic;
     text[n + 7] = try v.symbols.intern(try quote(a, msg, false));
     return .{ .tags = tags, .text = text, .origin = origin, .edition = v.tokens.edition };
+}
+
+test "rust.builtin resolved aliases keep derive methods, user operands and program errors" {
+    const fixture = struct {
+        fn read(_: A, _: []const u8) anyerror![]const u8 {
+            return
+            \\#[rustc_diagnostic_item="Clone"] trait Duplicate {fn dup(&self)->Self;}
+            \\#[rustc_diagnostic_item="Copy"] #[lang="copy"] trait Bitwise {}
+            \\#[rustc_diagnostic_item="PartialEq"] trait Compare {fn same(&self,rhs:&Self)->bool;}
+            \\#[lang="structural_peq"] trait Structural {}
+            \\#[rustc_builtin_macro(Clone)] pub macro Dup($t:item){}
+            \\#[rustc_builtin_macro(Copy)] pub macro Bits($t:item){}
+            \\#[rustc_builtin_macro(PartialEq)] pub macro Same($t:item){}
+            \\#[repr(packed)] #[derive(Dup,Bits,Same)] struct S<T>(T,u8);
+            \\#[derive(Dup,Same)] enum E {A=5,B(u32)=1}
+            \\#[lang="panic"] fn fail(x:&str)->!{loop{}}
+            \\#[lang="panic_fmt"] fn report(x:&str)->!{loop{}}
+            \\#[rustc_builtin_macro(assert)] macro_rules! check {()=>{}}
+            \\#[rustc_builtin_macro(core_panic)] macro_rules! abort {()=>{}}
+            \\#[rustc_builtin_macro(compile_error)] macro_rules! reject {()=>{}}
+            \\fn f(v:u32){check!(v!=0,"oops {v}");abort!("oops {}",v)}
+            \\reject!("diagnostic");
+            ;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const syms = try a.create(tt.Symbols);
+    try syms.init(a);
+    defer syms.deinit();
+    const c = try @import("crate.zig").build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = "src/lib.rs", .read = fixture.read, .edition = .rust2024 });
+    for (c.faults()) |f| if (f.code != .compile_error) std.debug.print("{s}: {s}\n", .{ @tagName(f.code), f.text });
+    try std.testing.expectEqual(1, c.faults().len);
+    try std.testing.expectEqualStrings("diagnostic", c.faults()[0].text);
+    try std.testing.expectEqual(2, c.builtins.inputs.count());
+    try std.testing.expectEqual(7, std.mem.countScalar(@import("defs.zig").Kind, c.rows.items(.kind), .impl));
+}
+
+pub fn attribute(c: *Crate, scope: ids.Def, place: Place, at: Place) !enum { keep, remove, ordinary } {
+    if (c.proc(at) != null) return .ordinary;
+    const t = c.ast(at.buffer);
+    const attr = t.as(.attr, at.node);
+    const q = t.as(.path, attr.path);
+    if (q.segments.len == 0) return .ordinary;
+    var small: [8]ids.Symbol = undefined;
+    const path = Place{ .buffer = at.buffer, .node = attr.path };
+    const seg = c.segments(path, if (q.segments.len <= small.len) &small else try c.a.alloc(ids.Symbol, q.segments.len));
+    const res = c.table.resolve(scope, .macros, seg, q.global == .yes) orelse return .ordinary;
+    if (res.unresolved != 0 or res.res != .def) return .ordinary;
+    const d = res.res.def;
+    const key = c.home(d).metadata.items[d.index].builtin orelse return .ordinary;
+    const name = c.text(if (key == .empty) c.row(d).name else key);
+    const kind = std.meta.stringToEnum(enum { @"test", bench, test_case, cfg_eval }, name) orelse return .ordinary;
+    try c.record(path, res);
+    if (attr.args.start != attr.args.end) try c.fault(at, .invalid_attribute, name);
+    // Collection already applies nested cfg before derives run.
+    if (kind == .cfg_eval) return .keep;
+    for (c.options.cfg.flags) |flag| if (std.mem.eql(u8, flag, "test")) {
+        if (kind != .test_case and t.tag(place.node) != .item_fn) try c.fault(at, .invalid_attribute, name);
+        try c.builtins.tests.append(c.a, .{ .place = place, .kind = switch (kind) {
+            .@"test" => .unit,
+            .bench => .bench,
+            .test_case => .case,
+            .cfg_eval => unreachable,
+        } });
+        return .keep;
+    };
+    return .remove;
+}
+
+test "rust.builtin test collection follows attribute identity and cfg" {
+    const fixture = struct {
+        fn read(_: A, _: []const u8) anyerror![]const u8 {
+            return
+            \\#[rustc_builtin_macro(test)] pub macro sample($t:item){}
+            \\#[rustc_builtin_macro(bench)] pub macro measure($t:item){}
+            \\#[sample] fn a(){}
+            \\#[measure] fn b(x:&mut u32){}
+            \\#[cfg(any())] #[sample] fn c(){}
+            ;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const syms = try a.create(tt.Symbols);
+    try syms.init(a);
+    defer syms.deinit();
+    for ([_]bool{ false, true }) |enabled| {
+        const c = try @import("crate.zig").build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = "src/lib.rs", .read = fixture.read, .edition = .rust2024, .cfg = .{ .flags = if (enabled) &.{"test"} else &.{} } });
+        try std.testing.expectEqual(0, c.faults().len);
+        try std.testing.expectEqual(@as(usize, if (enabled) 2 else 0), c.builtins.tests.items.len);
+    }
 }

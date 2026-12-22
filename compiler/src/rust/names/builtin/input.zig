@@ -1,0 +1,320 @@
+//! A builtin expression owns the HIR input. Resolve operands in a separate
+//! tuple so consumers cannot mistake their types for the expression result.
+const std = @import("std");
+const tt = @import("../tt.zig");
+const ids = @import("../../ids.zig");
+const Crate = @import("../crate.zig").Crate;
+const Place = @import("../defs.zig").Place;
+const format = @import("../format.zig");
+const assembly = @import("asm.zig");
+const tokens = @import("../../syntax/tokens.zig");
+const Tokens = tokens.Tokens;
+const A = std.mem.Allocator;
+const Input = union(enum) { format: format.Input, assembly: assembly.Input };
+pub const State = struct {
+    offsets: std.AutoHashMapUnmanaged(Place, Offset) = .empty,
+    tests: std.ArrayList(struct { place: Place, kind: enum { unit, bench, case } }) = .empty,
+    helpers: std.AutoHashMapUnmanaged(ids.Crate, @import("derive.zig").Helpers) = .empty,
+    checked: usize = 0,
+    discriminants: std.AutoHashMapUnmanaged(ids.Crate, ids.Def) = .empty,
+    inputs: std.AutoHashMapUnmanaged(ids.Span, Input) = .empty,
+    globals: std.AutoHashMapUnmanaged(Place, assembly.Input) = .empty,
+};
+
+const Builder = struct {
+    c: *Crate,
+    v: tt.View,
+    target: ids.Buffer,
+    tags: std.ArrayList(tokens.Tag) = .empty,
+    text: std.ArrayList(ids.Symbol) = .empty,
+    origins: std.ArrayList(Tokens.Origin) = .empty,
+
+    fn one(b: *Builder, tag: tokens.Tag, sym: ids.Symbol, at: u32) !void {
+        try b.tags.append(b.c.a, tag);
+        try b.text.append(b.c.a, sym);
+        var o = b.v.origin(at);
+        o.joint = false;
+        try b.origins.append(b.c.a, o);
+    }
+    fn copy(b: *Builder, start: u32, end: u32) !void {
+        try b.tags.appendSlice(b.c.a, b.v.tokens.tags[start..end]);
+        try b.text.appendSlice(b.c.a, b.v.tokens.text[start..end]);
+        for (start..end) |i| try b.origins.append(b.c.a, b.v.origin(@intCast(i)));
+    }
+    fn mark(b: *Builder) ids.Span {
+        return .{ .buffer = b.target, .token = @intCast(b.tags.items.len) };
+    }
+    fn operand(b: *Builder, r: anytype) !void {
+        try b.copy(r.start, r.end);
+        try b.one(.comma, .empty, r.start);
+    }
+    fn input(b: *Builder, at: u32, x: Input) !void {
+        try b.one(.ident, try b.c.intern("builtin"), at);
+        try b.one(.pound, .empty, at);
+        try b.c.builtins.inputs.put(b.c.a, b.mark(), x);
+        try b.one(.ident, try b.c.intern(@tagName(x)), at);
+        try b.one(.l_paren, .empty, at);
+        try b.one(.l_paren, .empty, at);
+        switch (x) {
+            .format => |f| for (f.args) |arg| switch (arg) {
+                .expr => |e| try b.operand(e),
+                .capture => |s| {
+                    try b.one(.ident, s, f.literal);
+                    try b.one(.comma, .empty, f.literal);
+                },
+            },
+            .assembly => |s| for (s.ranges) |r| try b.operand(r),
+        }
+        try b.one(.r_paren, .empty, at);
+        try b.one(.r_paren, .empty, at);
+    }
+    fn finish(b: *Builder, at: u32) !Tokens {
+        try b.one(.eof, .empty, at);
+        return .{ .tags = b.tags.items, .text = b.text.items, .origin = b.origins.items, .edition = b.v.tokens.editionAt(at) };
+    }
+};
+
+pub fn lang(c: *const Crate, h: *const Crate, word: []const u8) ?ids.Def {
+    for (h.langItems()) |x| if (std.mem.eql(u8, h.text(x.name), word)) return x.def;
+    for (c.options.libraries) |lib| for (lib.langItems()) |x| if (std.mem.eql(u8, lib.text(x.name), word)) return x.def;
+    return null;
+}
+
+pub fn expand(c: *Crate, h: *const Crate, scope: ids.Def, p: Place, key: anytype, start: u32, end: u32, target: ids.Buffer) !Tokens {
+    const v = c.view(p.buffer);
+    var b: Builder = .{ .c = c, .v = v, .target = target };
+    switch (key) {
+        .@"asm", .naked_asm, .global_asm => {
+            const x = try assembly.parse(c.a, v, start, end, if (key == .@"asm") .inline_ else if (key == .naked_asm) .naked else .global);
+            if (key == .global_asm) {
+                try c.builtins.globals.put(c.a, p, x);
+                return error.BuiltinReported;
+            }
+            try b.input(start, .{ .assembly = x });
+        },
+        .format_args, .format_args_nl, .const_format_args => try b.input(start, .{ .format = try formatted(c, scope, v, start, end, key == .format_args_nl) }),
+        .assert, .core_panic, .std_panic, .unreachable_ => {
+            var msg = start;
+            if (key == .assert) {
+                if (start >= end) return error.MissingPredicate;
+                var parsed = try @import("../../syntax/parse.zig").parse(c.a, &v.tokens, .expr, start);
+                defer parsed.tree.deinit(c.a);
+                if (parsed.tree.errors.items.len != 0 or parsed.end >= end or v.tokens.tags[parsed.end] != .comma) return error.InvalidPredicate;
+                msg = parsed.end + 1;
+                try b.one(.kw_if, try c.intern("if"), start);
+                try b.one(.bang, .empty, start);
+                try b.one(.l_paren, .empty, start);
+                try b.copy(start, parsed.end);
+                try b.one(.r_paren, .empty, start);
+                try b.one(.l_brace, .empty, start);
+            }
+            const plain = msg == end;
+
+            const callee = lang(c, h, if (plain) "panic" else "panic_fmt") orelse return error.MissingLanguageItem;
+            var args = if (plain) null else try formatted(c, scope, v, msg, end, false);
+            if (args) |f| if (key == .unreachable_) {
+                const texts = try c.a.dupe(ids.Symbol, f.texts);
+                texts[0] = try c.intern(try std.mem.concat(c.a, u8, &.{ "internal error: entered unreachable code: ", c.text(texts[0]) }));
+                args.?.texts = texts;
+            };
+            try c.direct.put(c.a, b.mark(), callee);
+            try b.one(.ident, c.row(callee).name, start);
+            try b.one(.l_paren, .empty, start);
+            if (args) |f| try b.input(msg, .{ .format = f }) else try b.one(.str_lit, try c.intern(if (key == .unreachable_) "\"internal error: entered unreachable code\"" else "\"explicit panic\""), start);
+            try b.one(.r_paren, .empty, start);
+            if (key == .assert) try b.one(.r_brace, .empty, start);
+        },
+        else => return error.UnsupportedBuiltin,
+    }
+    return b.finish(end);
+}
+
+const builtin = @import("../builtin.zig");
+const Str = []const u8;
+
+fn formatted(c: *Crate, scope: ids.Def, v: tt.View, start: u32, end: u32, newline: bool) !format.Input {
+    return format.arguments(c.a, v, start, end, newline) catch |err| {
+        if (err != error.ExpectedFormatLiteral) return err;
+        const stop = try delimiter(v, start, end);
+        const text = try message(c, scope, v, start, stop);
+        return format.decoded(c.a, v, start, stop, end, text, newline, false);
+    };
+}
+
+fn delimiter(v: tt.View, start: u32, end: u32) !u32 {
+    var i = start;
+    while (i < end) : (i += 1) switch (v.tokens.tags[i]) {
+        .comma => break,
+        .l_paren, .l_brace, .l_bracket, .open_none => {
+            if (v.mate[i] <= i or v.mate[i] >= end) return error.InvalidDelimiter;
+            i = v.mate[i];
+        },
+        else => {},
+    };
+    return i;
+}
+
+pub fn message(c: *Crate, scope: ids.Def, v: tt.View, start: u32, end: u32) !Str {
+    return part(c, scope, v, start, end, 0, false);
+}
+
+pub fn join(c: *Crate, scope: ids.Def, v: tt.View, start: u32, end: u32, depth: u32) anyerror!Str {
+    var out: std.ArrayList(u8) = .empty;
+    var i = start;
+    while (i < end) {
+        const stop = try delimiter(v, i, end);
+        try out.appendSlice(c.a, try part(c, scope, v, i, stop, depth, true));
+        i = stop + 1;
+    }
+    return out.items;
+}
+
+fn part(c: *Crate, scope: ids.Def, v: tt.View, start: u32, end: u32, depth: u32, scalar: bool) anyerror!Str {
+    if (depth >= 64) return error.EagerRecursionLimit;
+    const tags = v.tokens.tags;
+    var first = start;
+    var last = end;
+    while (first < last and tags[first] == .open_none and v.mate[first] == last - 1) {
+        first += 1;
+        last -= 1;
+    }
+    if (first >= last) return error.ExpectedLiteral;
+    if (last - first == 1 or tags[first] == .minus) {
+        if (scalar) return builtin.concat(c.a, v, first, last, false);
+        return builtin.decode(c.a, v, first);
+    }
+    var i = first;
+    var root = scope;
+    const global = tags[i] == .colon_colon;
+    if (global) i += 1;
+    const context = @backingInt(v.tokens.context(i));
+    if (!global and tags[i] == .kw_crate and context != 0 and context <= c.contexts.items.len and i + 1 < last and tags[i + 1] == .colon_colon) {
+        root = c.home(c.contexts.items[context - 1]).table.root;
+        i += 2;
+    }
+    var path: std.ArrayList(ids.Symbol) = .empty;
+    while (i < last and tt.ident(tags[i])) {
+        try path.append(c.a, try c.intern(v.word(i)));
+        i += 1;
+        if (i >= last or tags[i] != .colon_colon) break;
+        i += 1;
+    }
+    if (path.items.len == 0 or last - i < 3 or tags[i] != .bang or v.mate[i + 1] != last - 1) return error.ExpectedFormatLiteral;
+    const r = c.table.resolve(root, .macros, path.items, global) orelse return error.UnresolvedEagerMacro;
+    if (r.unresolved != 0 or r.res != .def) return error.UnresolvedEagerMacro;
+    const d = r.res.def;
+    const key = c.home(d).metadata.items[d.index].builtin orelse return error.NonBuiltinEagerMacro;
+    const name = c.text(if (key == .empty) c.row(d).name else key);
+    if (std.mem.eql(u8, name, "stringify")) return builtin.stringify(c.a, v, i + 2, last - 1);
+    if (std.mem.eql(u8, name, "concat")) return join(c, scope, v, i + 2, last - 1, depth + 1);
+    if (std.mem.eql(u8, name, "env")) {
+        const key_text = try part(c, scope, v, i + 2, last - 1, depth + 1, false);
+        for (c.options.env) |entry| if (std.mem.eql(u8, key_text, entry.key)) return entry.value;
+        return error.UndefinedEnvironmentVariable;
+    }
+    return error.UnsupportedEagerMacro;
+}
+
+const tree = @import("../../syntax/tree.zig");
+const parser = @import("../../syntax/parse.zig");
+pub const Offset = struct { ty: Place, fields: []const ids.Symbol };
+
+fn slice(a: A, v: tt.View, start: u32, end: u32) !Tokens {
+    const tags = try a.dupe(tokens.Tag, v.tokens.tags[start .. end + 1]);
+    const words = try a.dupe(ids.Symbol, v.tokens.text[start .. end + 1]);
+    const origins = try a.alloc(Tokens.Origin, tags.len);
+    for (origins, start..) |*o, i| o.* = v.origin(@intCast(i));
+    tags[tags.len - 1] = .eof;
+    words[words.len - 1] = .empty;
+    return .{ .tags = tags, .text = words, .origin = origins, .edition = v.tokens.editionAt(start) };
+}
+
+pub fn pattern(a: A, v: tt.View, start: u32, end: u32) !Tokens {
+    if (start >= end) return error.MissingPatternType;
+    const out = try slice(a, v, start, end);
+    var parsed = try parser.parse(a, &out, .whole_ty, 0);
+    defer parsed.tree.deinit(a);
+    if (parsed.tree.errors.items.len != 0 or parsed.node == .none or parsed.tree.tag(parsed.node) != .ty_pattern) return error.InvalidPatternType;
+    return out;
+}
+
+pub fn expression(c: *Crate, p: Place, x: @FieldType(tree.Node, "expr_builtin")) !?Place {
+    const v = c.view(p.buffer);
+    if (c.builtins.inputs.contains(.{ .buffer = p.buffer, .token = @backingInt(x.name) })) {
+        const operands = try slice(c.a, v, @backingInt(x.args.start), @backingInt(x.args.end));
+        return try c.parse(try tt.index(c.a, c.symbols, operands, p.buffer), "", .{ .call = p }, .whole_expr);
+    }
+    const name = v.word(@backingInt(x.name));
+    if (!std.mem.eql(u8, name, "offset_of")) {
+        try c.fault(p, .gap, name);
+        return null;
+    }
+    const result = offset(c, p, @backingInt(x.args.start), @backingInt(x.args.end)) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        try c.fault(p, .gap, @errorName(err));
+        return null;
+    };
+    try c.builtins.offsets.put(c.a, p, result);
+    return result.ty;
+}
+
+fn offset(c: *Crate, p: Place, start: u32, end: u32) !Offset {
+    const v = c.view(p.buffer);
+    const tags = v.tokens.tags;
+    if (start >= end) return error.MissingOffsetType;
+    var parsed = try parser.parse(c.a, &v.tokens, .ty, start);
+    defer parsed.tree.deinit(c.a);
+    const comma = parsed.end;
+    if (parsed.tree.errors.items.len != 0 or comma <= start or comma >= end or tags[comma] != .comma) return error.InvalidOffsetType;
+    var fields: std.ArrayList(ids.Symbol) = .empty;
+    var i = comma + 1;
+    var need = true;
+    while (i < end) : (i += 1) {
+        if (tags[i] == .open_none or tags[i] == .close_none) continue;
+        if (!need) {
+            if (tags[i] == .comma and i + 1 == end) break;
+            if (tags[i] != .dot) return error.InvalidOffsetSeparator;
+            need = true;
+            continue;
+        }
+        const word = v.word(i);
+        if (tags[i] == .int_lit or tags[i] == .float_lit) {
+            var parts = std.mem.splitScalar(u8, word, '.');
+            while (parts.next()) |s| {
+                if (s.len == 0 or std.mem.indexOfNone(u8, s, "0123456789") != null) return error.InvalidOffsetIndex;
+                try fields.append(c.a, try c.intern(s));
+            }
+        } else if (tags[i] == .ident or tags[i] == .raw_ident) {
+            try fields.append(c.a, try c.intern(word));
+        } else return error.InvalidOffsetField;
+        need = false;
+    }
+    if (need) return error.MissingOffsetField;
+    const ty = try tt.index(c.a, c.symbols, try slice(c.a, v, start, comma), p.buffer);
+    return .{ .ty = try c.parse(ty, "", .{ .call = p }, .whole_ty), .fields = fields.items };
+}
+
+test "rust.builtin nested offset fields and pattern types" {
+    const fixture = struct {
+        fn read(_: A, _: Str) anyerror!Str {
+            return
+            \\#[rustc_builtin_macro(pattern_type)] pub macro refined($t:tt){}
+            \\type Positive=refined!(i32 is 1..);
+            \\struct S<T>(T);
+            \\fn f<T>() {let _=builtin # offset_of(S<(T,T)>,0.1);}
+            ;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const symbols = try a.create(tt.Symbols);
+    try symbols.init(a);
+    defer symbols.deinit();
+    const c = try @import("../crate.zig").build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "sample", .file = "src/lib.rs", .read = fixture.read, .edition = .rust2024 });
+    for (c.faults()) |f| std.debug.print("{s} {s}\n", .{ @tagName(f.code), f.text });
+    try std.testing.expectEqual(0, c.faults().len);
+    var it = c.builtins.offsets.valueIterator();
+    const value = it.next() orelse return error.MissingOffset;
+    try std.testing.expectEqualSlices(ids.Symbol, &.{ try c.intern("0"), try c.intern("1") }, value.fields);
+}
