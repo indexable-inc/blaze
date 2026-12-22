@@ -1928,13 +1928,14 @@ pub fn single(a: A, text: []const u8) !Lowered {
     return lowered(a, try types(a), symbols, text);
 }
 
-test "rust.flow an opaque result captures what its edition says, and one with a bound lives as long as that" {
+test "rust.flow an opaque result captures and the temporaries of a tail live on as the edition says" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const symbols = try a.create(@import("../mod.zig").names.Symbols);
     try symbols.init(a);
     const ts = try types(a);
+    const guard = " struct M; struct G<'a>(&'a M); impl<'a> D for G<'a>{fn release(&mut self){}} impl M{fn g(&self)->G<'_>{G(self)}} impl D for M{fn release(&mut self){}} fn mk()->u8{1} fn two(g:G<'_>,n:u8)->u8{n}";
     const Row = struct { []const u8, bool, bool };
     var failed = false;
     // Whether rustc accepts it in 2021 and in 2024.
@@ -1944,6 +1945,10 @@ test "rust.flow an opaque result captures what its edition says, and one with a 
         .{ "fn f(s:&mut u8,m:&u8){let x=e(s,m); *s=1; let y=x;} fn e<'a>(_s:&mut u8,m:&'a u8)->impl N+'a{m} trait N{} impl<'a> N for &'a u8{}", true, true },
         .{ "fn f(s:&mut u8,m:&u8){let x=e(s,m); *s=1; let y=x;} fn e<'a>(_s:&mut u8,m:&'a u8)->impl N<&'a u8>{m} trait N<T>{} impl<'a> N<&'a u8> for &'a u8{}", true, false },
         .{ "fn f(mut s:u8){let x=e(&s,1); s=2; let y=x;} fn e<F:G>(s:&u8,f:F)->impl N<V=fn(&u8)>{0u8} trait G{} trait N{type V;} impl N for u8{type V=fn(&u8);} impl G for i32{}", true, false },
+        // An operand ends with the call that takes it, not with the statement.
+        .{ "fn f(m:M)->u8 {let k=m; two(k.g(),mk())}" ++ guard, true, true },
+        .{ "fn f(m:M)->u8 {let k=m; two(k.g(),return 1)}" ++ guard, true, true },
+        .{ "fn f(m:M)->u8 {let k=m; (k.g(),mk()).1}" ++ guard, false, true },
     }) |row| for ([_]@import("../ids.zig").Edition{ .rust2021, .rust2024 }, [_]bool{ row[1], row[2] }) |edition, accepted| {
         const r = try loweredIn(edition, .whole, a, ts, symbols, try std.mem.concat(a, u8, &.{ row[0], markers }));
         const right = if (r.out) |out| (out == .body) == accepted else |_| false;
