@@ -341,7 +341,7 @@ fn matchesBinder(table: *types.infer.Table, left: ty.List, actual: u32, right: t
     return try table.resolve(provided) == expected;
 }
 
-fn matchesMethod(q: anytype, left: ty.Term, actual: u32, right: ty.Term, required_count: u32) !bool {
+fn matchesMethod(q: anytype, owner: Def, left: ty.Term, actual: u32, right: ty.Term, required_count: u32) !bool {
     var local: ty.Types.Local = undefined;
     const a = q.query_scratch orelse q.types.allocator();
     try local.init(a);
@@ -364,7 +364,11 @@ fn matchesMethod(q: anytype, left: ty.Term, actual: u32, right: ty.Term, require
         }
     }
     var cache: types.solve.Cache = .{};
-    var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, &cache, .no_args);
+    const predicates = try q.predicates(owner);
+    const env = try a.alloc(ty.Arg, predicates.len);
+    defer a.free(env);
+    for (env, predicates) |*arg, pred| arg.* = .of(.ty, pred);
+    var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, &cache, try table.ts.list(env));
     var lhs = left;
     var rhs = right;
     if ((try solver.normalize(&lhs)).status != .yes or (try solver.normalize(&rhs)).status != .yes) return error.MethodNormalization;
@@ -376,6 +380,7 @@ fn matchesMethod(q: anytype, left: ty.Term, actual: u32, right: ty.Term, require
 fn MethodTypes(comptime Q: type) type {
     return struct {
         q: Q,
+        owner: Def,
         members: *const Members,
         trait: Def,
         args: ty.List,
@@ -430,7 +435,7 @@ fn checkMethod(q: anytype, member: Def, decl: Def, args: ty.List, projections: a
     const lhs = q.types.flags(x.tys);
     const rhs = q.types.flags(expected_types);
     if (lhs.has_alias or rhs.has_alias or sig.regions != 0) {
-        if (matchesMethod(q, x.tys, sig.regions, expected_types, expected.regions) catch |err| return propagate(q, member, err)) return;
+        if (matchesMethod(q, projections.owner, x.tys, sig.regions, expected_types, expected.regions) catch |err| return propagate(q, member, err)) return;
     }
     if (lhs.has_region or rhs.has_region) return q.fail(member, "method signature variance");
     return q.fail(member, "E0053");
@@ -465,7 +470,7 @@ fn checkImpl(q: anytype, d: Def) Error!void {
         } else return q.fail(d, "E0199");
     }
     if (!unsafe_ and trait.flags.unsafe_) return q.fail(d, "E0200");
-    var projections: MethodTypes(@TypeOf(q)) = .{ .q = q, .trait = tr.def, .args = tr.args, .members = &members };
+    var projections: MethodTypes(@TypeOf(q)) = .{ .q = q, .owner = d, .trait = tr.def, .args = tr.args, .members = &members };
     defer projections.seen.deinit(a);
     for (trait.items) |decl| {
         const member = members.get(Member.key(q, decl)) orelse {

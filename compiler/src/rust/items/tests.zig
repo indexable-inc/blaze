@@ -341,3 +341,19 @@ test "rust.items match closed constant arguments by resolved expression" {
         if (i == 0) try result else try t.expectError(error.Reported, result);
     }
 }
+
+test "rust.items normalize method signatures under impl projection bounds" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var db = try database(a,
+        \\#[lang="sized"] trait S {}
+        \\trait A { type X; }
+        \\trait B { fn f() -> u8; }
+        \\impl<T:A<X=u8>> B for T { fn f()->T::X { loop {} } }
+    );
+    var q = db.worker(a, 0);
+    errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{f.reason});
+    try q.buildIndex();
+    try items.check.wellFormed(&q, db.crates[0].first(.impl));
+}
