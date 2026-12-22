@@ -46,7 +46,7 @@ const Carrier = struct {
     stored: bool = false,
 };
 const Link = struct { to: usize, next: ?usize };
-const Access = enum { read, move, write, live, dead, shared, mutable, reserve, argument, activate, indirect_write };
+const Access = enum { read, move, write, live, dead, shared, unique, mutable, reserve, argument, activate, indirect_write };
 const Event = struct { origin: Origin, local: g.Local, access: Access, path: usize, indirect: bool = false };
 const Totals = struct { exact: Counts = .{}, subtree: Counts = .{} };
 const Key = struct { prefix: usize, field: u32 };
@@ -189,7 +189,8 @@ const Analysis = struct {
                     .mutable => .mutable,
                     .shared => .shared,
                     .two_phase => .reserve,
-                    .fake, .unique_capture => return error.CaptureOrGuardLoan,
+                    .unique_capture => .unique,
+                    .fake => return error.GuardLoan,
                 };
                 const e = try s.project(r.place, access);
                 try s.events.append(s.a, e);
@@ -372,7 +373,7 @@ const Analysis = struct {
             if (c.loan != null or c.captures != null) {
                 const add = switch (ev.access) {
                     .write, .live, .dead => false,
-                    .read, .move, .mutable, .reserve, .shared, .argument, .activate, .indirect_write => true,
+                    .read, .move, .mutable, .reserve, .unique, .shared, .argument, .activate, .indirect_write => true,
                 };
                 const mask = @as(u64, 1) << @as(u6, @truncate(c.slot));
                 const word = &bits[c.slot / 64];
@@ -396,7 +397,7 @@ const Analysis = struct {
                 .move => if (n.total != 0) .borrowed_move else null,
                 .read => if (n.exclusive != 0) .borrowed_use else null,
                 .shared => if (n.exclusive != 0) .conflict else null,
-                .reserve, .mutable => if (!mutable) .borrow_mut else if (n.exclusive + n.reserved != 0) .double_mut else if (ev.access == .mutable and n.total != 0) .conflict else null,
+                .unique, .reserve, .mutable => if (!mutable and ev.access != .unique) .borrow_mut else if (n.exclusive + n.reserved != 0) .double_mut else if (ev.access != .reserve and n.total != 0) .conflict else null,
                 .activate => if (c.loan) |l| (if (l.kind == .two_phase and s.conflicts(cs, l.path).total > 1) .conflict else null) else null,
                 .indirect_write => if (!mutable) .readonly else if (n.total != 0) .borrowed_assign else null,
                 .argument => if (c.loan != null and c.loan.?.kind == .two_phase) return error.NonReceiverReservation else null,
@@ -513,6 +514,8 @@ test "rust.flow direct loans cross blocks through aliases and end on last use" {
         .{ .reborrow = true, .kind = .mutable, .access = read, .last_use_first = true, .expected = null },
         .{ .reborrow = true, .kind = .shared, .access = read, .expected = null },
         .{ .reborrow = true, .kind = .shared, .access = write, .expected = .borrowed_assign },
+        .{ .kind = .unique_capture, .access = read, .expected = .borrowed_use },
+        .{ .kind = .unique_capture, .access = write, .last_use_first = true, .expected = null },
         .{ .kind = .mutable, .access = read, .expected = .borrowed_use },
         .{ .kind = .shared, .access = read, .expected = null },
         .{ .kind = .shared, .access = write, .expected = .borrowed_assign },
@@ -523,7 +526,7 @@ test "rust.flow direct loans cross blocks through aliases and end on last use" {
         defer arena.deinit();
         const ref = try ts.make(.{ .ref = .{ .ty = .unit, .mutability = if (case.kind == .mutable) .mut else .not, .region = .re_erased } });
         const local: g.LocalInfo = .{ .ty = .unit, .mutable = true, .origin = origin };
-        const root: g.LocalInfo = .{ .ty = if (case.target.path.len != 0) pair else .unit, .mutable = true, .origin = origin };
+        const root: g.LocalInfo = .{ .ty = if (case.target.path.len != 0) pair else .unit, .mutable = case.kind != .unique_capture, .origin = origin };
         const carrier: g.LocalInfo = .{ .ty = ref, .mutable = false, .origin = origin };
         const b: g.Body = .{
             .phase = .built,
