@@ -1231,6 +1231,28 @@ test "rust.body an operator's operand takes what the only impl for the other one
     t.row("fn f(o:[i32;2])->bool{[1u8,2]==o}", true);
     t.row("fn f(m:&M<u8>,k:&u8)->u8{m[k]}", null);
     t.row("fn f(m:&M<u8>,k:u8)->u8{m[k]}", true);
+// Every row was run through rustc.
+test "rust.body the value of an alias meets its bounds by the alias's own clauses" {
+    const lib = " #[lang=\"sized\"] trait Z{} #[lang=\"fn_once\"] #[rustc_paren_sugar] trait FnOnce<A>{#[lang=\"fn_once_output\"] type Output;} #[lang=\"tuple_trait\"] trait Tu{}" ++
+        " trait D{} impl D for u8{} trait I{type Item;} struct N<T>(T); impl<T> I for N<T>{type Item=T;} struct S<T:D>(T); fn g<T:D>(){} trait Q<A>{} impl Q<u8> for u8{}";
+    var t: Table = .{ .before = "#[rustc_builtin_macro(define_opaque)] macro define_opaque($t:tt){} ", .after = lib };
+    t.row("#[define_opaque(L)] fn f<T:D>(t:T)->L<T>{t} type L<T>=impl D;", true);
+    t.row("#[define_opaque(L)] fn f<T:D>(t:T)->L<T>{t} type L<T:D>=impl D;", null);
+    t.row("#[define_opaque(L)] fn f<A:D,B>(a:A,b:B)->L<B,A>{a} type L<X,Y:D>=impl D;", null);
+    t.row("#[define_opaque(L)] fn f<A:D,B:D>(a:A,b:B)->L<B,A>{a} type L<X:D,Y>=impl D;", true);
+    t.row("#[define_opaque(L)] fn f<T:D>(t:T)->L<T>{t} type L<T>=impl Z;", null);
+    t.row("#[define_opaque(L)] fn f<T:D>(t:T)->L<T>{S(t)} type L<T>=impl Z;", true);
+    t.row("#[define_opaque(L)] fn f<T:D>(t:T)->L<T>{S(t)} type L<T:D>=impl Z;", null);
+    // A closure and a function item run under clauses of their own.
+    t.row("#[define_opaque(L)] fn f<T:D>(t:T)->L<T>{||()} type L<T>=impl FnOnce();", true);
+    t.row("#[define_opaque(L)] fn f<T:D>(t:T)->L<T>{||()} type L<T:D>=impl FnOnce();", null);
+    t.row("#[define_opaque(L)] fn f<T:D>(t:T)->L<T>{g::<T>} type L<T>=impl FnOnce();", true);
+    t.row("#[define_opaque(L)] fn f<T>(t:T)->L<T> where u8:D{||()} type L<T>=impl FnOnce();", null);
+    t.row("trait W{#[define_opaque(L)] fn f(self)->L<Self> where Self:Z{||()}} type L<T>=impl FnOnce();", true);
+    // A type inside another has its value there as well.
+    t.row("#[define_opaque(L)] fn f<T:D>(t:T)->L<T>{N(t)} type L<T>=impl I<Item=impl D>;", true);
+    t.row("#[define_opaque(L)] fn f<T:D>(t:T)->L<T>{N(t)} type L<T>=impl I<Item=impl Z>;", null);
+    t.row("#[define_opaque(K,L)] fn f()->(L,K){(1u8,1u8)} type L=impl Q<K>; type K=impl D;", null);
     try t.end();
 }
 
