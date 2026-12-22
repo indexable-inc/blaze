@@ -36,8 +36,12 @@ pub fn resolveInstance(s: anytype, method: Def, args: Term) !Instance {
     const chosen = try s.selectImpl(parent, trait_args) orelse {
         if (comptime !@hasDecl(std.meta.Child(@TypeOf(s)), "traitGoal")) return error.NoImplementingItem;
         // The language implements the trait, so its own body is the only one.
-        const item = s.q.node(method);
-        if (item != .item_fn or item.item_fn.body == .none) return error.NoImplementingItem;
+        const given = switch (s.q.node(method)) {
+            .item_fn => |x| x.body != .none,
+            .item_const => |x| x.value != .none,
+            else => false,
+        };
+        if (!given) return error.NoImplementingItem;
         if ((try s.prove(try s.traitGoal(parent, trait_args))).status != .yes) return error.NoImplementingItem;
         return .{ .def = method, .args = args };
     };
