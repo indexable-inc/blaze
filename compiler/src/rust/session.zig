@@ -183,3 +183,33 @@ test "rust.session plans host macros, skips unrelated targets and shares item qu
     units[2].dependencies = &.{.{ .extern_name = "cycle", .unit = 2 }};
     try t.expectError(error.InvalidBuildOrder, Session.Plan.init(a, &units, 2));
 }
+
+test "rust.session sibling closures share an inferred parent signature table" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var s = try Session.init(a, &.{});
+    const fixture = struct {
+        fn read(_: A, _: Str) !Str {
+            return "fn run(y:i32)->i32 { let a=|x:i32| x+y; let b=|x:i32| x+1; b(a(2)) }";
+        }
+    };
+    const cr = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .name = "client", .file = "file", .read = fixture.read, .edition = .rust2021 });
+    const owner = cr.children(cr.table.root)[0];
+    const defs = cr.children(owner);
+    try t.expectEqual(2, defs.len);
+    var db = try s.queries(1);
+    var q = db.worker(a, 0);
+    q.body_scratch = t.allocator;
+    try t.expectError(error.Reported, q.signature(defs[0]));
+    try q.buildIndex();
+    for (defs, 0..) |d, i| {
+        const sig = try q.signature(d);
+        const types = q.types.items(q.types.get(sig.sig).sig.tys);
+        try t.expectEqual(2, types.len);
+        for (types) |arg| try t.expectEqual(@import("types/ty.zig").Term.prim(.i32), arg.term());
+        try t.expectEqual(1 - i, q.types.items((try q.callable(d)).captures).len);
+    }
+    try t.expectEqual((try q.closures(owner)).ptr, (try q.closures(owner)).ptr);
+}

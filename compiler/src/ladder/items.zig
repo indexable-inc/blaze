@@ -17,6 +17,13 @@ pub fn score(s: *rust.session.Session, keep: A, targets: []const ?*ladder.Result
         return;
     };
     var q = db.worker(s.a, 0);
+    q.body_scratch = std.heap.smp_allocator;
+    q.buildIndex() catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        error.Cycle, error.Reported => {
+            for (targets) |target| if (target) |r| try r.count(keep, "incomplete impl index");
+        },
+    };
     for (db.definitions) |d| {
         const r = targets[d.crate] orelse continue;
         q.answer(d) catch |err| switch (err) {
@@ -25,12 +32,6 @@ pub fn score(s: *rust.session.Session, keep: A, targets: []const ?*ladder.Result
         };
         r.answered += 1;
     }
-    q.buildIndex() catch |err| switch (err) {
-        error.OutOfMemory => return err,
-        error.Cycle, error.Reported => {
-            for (targets) |target| if (target) |r| try r.count(keep, "incomplete impl index");
-        },
-    };
     if (db.indexed) for (db.definitions) |d| {
         if (targets[d.crate] == null) continue;
         inline for (.{ rust.items.check.orphan, rust.items.check.coherence, rust.items.check.wellFormed }) |pass| {

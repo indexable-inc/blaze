@@ -70,6 +70,7 @@ pub fn Database(comptime Names: type) type {
             types: ty.Types,
             lane: u32,
             current: ids.Crate,
+            body_scratch: ?A = null,
             faults: std.ArrayList(cache.Fault) = .empty,
             stack: std.ArrayList(cache.Step) = .empty,
             expansion: ?struct { owner: Def, depth: usize, buffer: ids.Buffer } = null,
@@ -101,9 +102,16 @@ pub fn Database(comptime Names: type) type {
                 return (try cache.ask(q, d, .typeOf, ty.Ty, @import("lower.zig").typeOf)).*;
             }
             pub fn signature(q: *Q, d: Def) Error!query.Signature {
+                if (!q.db.indexed and q.kind(d) == .closure) return q.fail(d, "closure requires impl index");
                 return (try cache.ask(q, d, .signature, query.Signature, @import("signature.zig").signature)).*;
             }
+            pub fn closures(q: *Q, d: Def) Error![]const @import("signature.zig").Closure {
+                if (!q.db.indexed) return q.fail(d, "closure requires impl index");
+                const sig = @import("signature.zig");
+                return (try cache.ask(q, d, .closures, []const sig.Closure, sig.closures)).*;
+            }
             pub fn callable(q: *Q, d: Def) Error!query.Callable {
+                if (!q.db.indexed) return q.fail(d, "closure requires impl index");
                 return (try cache.ask(q, d, .callable, query.Callable, @import("signature.zig").callable)).*;
             }
             pub fn coroutine(q: *Q, d: Def) Error!query.Coroutine {
