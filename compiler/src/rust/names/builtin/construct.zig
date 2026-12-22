@@ -1,5 +1,4 @@
-//! Structural derive bodies. Matching both variants tests the discriminants
-//! even with explicit repr values and leaves uninhabited variants unreachable.
+//! Structural derive bodies. Only variants carrying data require field comparisons.
 const std = @import("std");
 const Crate = @import("../crate.zig").Crate;
 const Place = @import("../defs.zig").Place;
@@ -8,14 +7,26 @@ const tt = @import("../tt.zig");
 const Str = []const u8;
 const Kind = enum { clone, default, equal, hash, order, check, debug };
 
-pub fn write(c: *Crate, p: Place, out: *std.ArrayList(u8), kind: Kind, packed_: bool, method: Str) !void {
+pub const SourceMap = std.ArrayList(struct { offset: usize, token: tree.Token });
+
+pub fn write(c: *Crate, p: Place, out: *std.ArrayList(u8), spans: *SourceMap, kind: Kind, packed_: bool, method: Str) !void {
+    return writeBody(c, p, out, spans, kind, packed_, method, "");
+}
+
+pub fn writeDebug(c: *Crate, p: Place, out: *std.ArrayList(u8), spans: *SourceMap, packed_: bool, record: Str, tuple: Str) !void {
+    return writeBody(c, p, out, spans, .debug, packed_, record, tuple);
+}
+
+fn writeBody(c: *Crate, p: Place, out: *std.ArrayList(u8), spans: *SourceMap, kind: Kind, packed_: bool, method: Str, tuple: Str) !void {
     const w: Writer = .{
         .c = c,
         .t = c.ast(p.buffer),
         .v = c.view(p.buffer),
         .out = out,
+        .spans = spans,
         .kind = kind,
         .method = method,
+        .tuple = tuple,
         .item = p,
         .is_packed = packed_,
     };
@@ -38,8 +49,10 @@ const Writer = struct {
     t: *const tree.Tree,
     v: tt.View,
     out: *std.ArrayList(u8),
+    spans: *SourceMap,
     kind: Kind,
     method: Str,
+    tuple: Str,
     item: Place,
     is_packed: bool,
 
@@ -47,7 +60,12 @@ const Writer = struct {
         try w.out.appendSlice(w.c.a, s);
     }
 
+    fn mark(w: Writer, tok: tree.Token) !void {
+        try w.spans.append(w.c.a, .{ .offset = w.out.items.len, .token = tok });
+    }
+
     fn ident(w: Writer, tok: tree.Token) !void {
+        try w.mark(tok);
         const i = @backingInt(tok);
         if (w.v.tokens.tags[i] == .raw_ident) try w.put("r#");
         try w.put(w.v.word(i));
@@ -160,13 +178,18 @@ const Writer = struct {
     fn debug(w: Writer, name: ?tree.Token, data: Shape) !void {
         const record = std.mem.eql(u8, data.open, "{");
         const tok = name orelse w.t.as(.item_struct, w.item.node).name;
-        try w.put(if (record) "__Record(__fmt," else "__Tuple(__fmt,");
+        // The receiver supplies the lifetime of the inherent impl.
+        try w.put("__fmt.");
+        try w.put(if (record) w.method else w.tuple);
+        try w.put("(");
+        try w.mark(tok);
         try w.out.print(w.c.a, "\"{s}\",", .{w.v.word(@backingInt(tok))});
         if (record) {
             try w.put("&[");
             for (data.fields) |n| {
                 if (!w.c.active(w.place(n))) continue;
                 const field = w.t.as(.field, n).name.unwrap() orelse return error.MissingFieldName;
+                try w.mark(field);
                 try w.out.print(w.c.a, "\"{s}\",", .{w.v.word(@backingInt(field))});
             }
             try w.put("],");
@@ -250,6 +273,31 @@ const Writer = struct {
     fn enumeration(w: Writer, variants: []const tree.Index) !void {
         if (w.kind == .default) return w.defaultVariant(variants);
         const compare = w.kind == .equal or w.kind == .order;
+        if (compare or w.kind == .hash or w.kind == .check) {
+            var active: usize = 0;
+            var payload = false;
+            for (variants) |n| {
+                if (!w.c.active(w.place(n))) continue;
+                active += 1;
+                const data = try w.shape(w.t.as(.variant, n).data);
+                for (data.fields) |field| if (w.c.active(w.place(field))) {
+                    payload = true;
+                    break;
+                };
+            }
+            if (active > 1 and w.kind == .hash) try w.out.print(w.c.a, "__Trait::{s}(&__Disc(self),__state);", .{w.method});
+            // Matching pairs of fieldless variants forces exhaustiveness
+            // checking to enumerate their Cartesian product.
+            if (active != 0 and !payload) switch (w.kind) {
+                .equal => return w.put(if (active == 1) "true" else "__Disc(self)==__Disc(other)"),
+                .order => {
+                    if (active == 1) return w.out.print(w.c.a, "__Trait::{s}(&(),&())", .{w.method});
+                    return w.out.print(w.c.a, "__Trait::{s}(&__Disc(self),&__Disc(other))", .{w.method});
+                },
+                .hash, .check => return,
+                .clone, .debug, .default => unreachable,
+            };
+        }
         var count: usize = 0;
         for (variants) |n| {
             if (!w.c.active(w.place(n))) continue;
@@ -281,6 +329,8 @@ test "rust.builtin packed copies and enum dispatch match expansion oracle" {
             return
             \\#[repr(packed)] pub struct S<T>(T,u8);
             \\pub struct Config { a:u8, b:u32=5 }
+            \\#[repr(i16)] pub enum Code { A=12,B=-1,C,#[cfg(any())] Disabled(u32) }
+            \\pub enum One { Only, #[cfg(any())] Hidden }
             \\#[repr(i16)] pub enum E { A=5,B(u32)=1 }
             ;
         }
@@ -306,13 +356,20 @@ test "rust.builtin packed copies and enum dispatch match expansion oracle" {
         .{ "Config", .default, false, "Self{a: __Trait::call(),..}" },
         .{ "S", .default, true, "Self(__Trait::call(),__Trait::call(),)" },
         .{ "S", .hash, true, "{__Trait::call(&({self.0}),__state);__Trait::call(&({self.1}),__state);}" },
-        .{ "S", .debug, true, "__Tuple(__fmt,\"S\",&[&&({self.0}),&&({self.1}),])" },
+        .{ "S", .debug, true, "__fmt.positional(\"S\",&[&&({self.0}),&&({self.1}),])" },
+        .{ "Config", .debug, false, "__fmt.named(\"Config\",&[\"a\",\"b\",],&[&&self.a,&&self.b,])" },
+        .{ "Code", .equal, false, "__Disc(self)==__Disc(other)" },
+        .{ "Code", .order, false, "__Trait::call(&__Disc(self),&__Disc(other))" },
+        .{ "Code", .hash, false, "__Trait::call(&__Disc(self),__state);" },
+        .{ "One", .hash, false, "" },
+        .{ "One", .equal, false, "true" },
         .{ "E", .equal, false, "match (self,other) {(Self::A,Self::A)=>true,(Self::B(__a_0,),Self::B(__b_0,))=>__a_0 == __b_0,_ => false,}" },
         .{ "E", .clone, false, "match self {Self::A=>Self::A,Self::B(__a_0,)=>Self::B(__Trait::call(__a_0),),}" },
     }) |case| {
         const r = c.lookup(c.table.root, .types, try c.intern(case[0])) orelse return error.MissingTarget;
         var out: std.ArrayList(u8) = .empty;
-        try write(&c, c.row(r.def).place, &out, case[1], case[2], "call");
+        var spans: SourceMap = .empty;
+        if (case[1] == .debug) try writeDebug(&c, c.row(r.def).place, &out, &spans, case[2], "named", "positional") else try write(&c, c.row(r.def).place, &out, &spans, case[1], case[2], "call");
         try t.expectEqualStrings(case[3], out.items);
     }
 }

@@ -11,6 +11,8 @@ const Decision = enum { keep, remove, ordinary };
 const Key = enum { derive, derive_const, @"test", bench, test_case, cfg_eval, cfg_accessible, define_opaque, contract_test, global_allocator, alloc_error_handler, contracts_ensures, contracts_requires, eii, unsafe_eii, eii_declaration, autodiff_forward, autodiff_reverse, offload_kernel };
 const Pending = struct { item: Place, attr: Place, scope: ids.Def };
 pub const State = struct {
+    recursion_limit: ?usize = null,
+    unresolved: std.AutoHashMapUnmanaged(Place, Str) = .empty,
     foreign_attrs: std.AutoHashMapUnmanaged(Place, Place) = .empty,
     allocator: ?Place = null,
     alloc_error: ?Place = null,
@@ -45,6 +47,20 @@ fn resolve(c: *Crate, scope: ids.Def, at: Place) !?Resolved {
     const name = c.text(if (key == .empty) c.row(d).name else key);
     const kind = std.meta.stringToEnum(Key, name) orelse return null;
     return .{ .kind = kind, .path = path, .result = res };
+}
+
+// A module may precede the extern declaration or re-export used in its
+// attribute path. Only derive expansion is still valid after collection.
+pub fn settleDerive(c: *Crate, scope: ids.Def, at: Place) !?bool {
+    const entry = c.builtins.attributes.unresolved.fetchRemove(at) orelse return null;
+    if (try resolve(c, scope, at)) |r| {
+        if (r.kind == .derive or r.kind == .derive_const) {
+            try c.record(r.path, r.result);
+            return r.kind == .derive_const;
+        }
+    }
+    try c.fault(at, .gap, entry.value);
+    return null;
 }
 
 pub fn attribute(c: *Crate, scope: ids.Def, place: Place, at: Place, resolved: ?Resolved) !Decision {
@@ -85,7 +101,6 @@ pub fn attribute(c: *Crate, scope: ids.Def, place: Place, at: Place, resolved: ?
             const slot = if (alloc) &c.builtins.attributes.allocator else &c.builtins.attributes.alloc_error;
             if (tag != (if (alloc) tree.Tag.item_static else tree.Tag.item_fn) or attr.args.start != attr.args.end) try c.fault(at, .invalid_attribute, name) else if (slot.* != null) try c.fault(at, .duplicate, name) else {
                 slot.* = place;
-                if (alloc) try c.fault(at, .gap, "global_allocator: unmarked allocator trait");
             }
             return .keep;
         },
@@ -242,38 +257,136 @@ fn opaqueDefs(c: *Crate, x: Pending) ![]const ids.Def {
     return defs.items;
 }
 
-fn layoutConstructor(c: *Crate) !ids.Def {
+fn feature(h: *const Crate, d: ids.Def, attr: Str, key: Str) bool {
+    for (h.attrs(d)) |at| {
+        const t = h.ast(at.buffer);
+        if (t.tag(at.node) != .attr) continue;
+        const a = t.as(.attr, at.node);
+        const v = h.view(at.buffer);
+        if (!eq(v.word(@backingInt(t.token(a.path))), attr)) continue;
+        const start = @backingInt(a.args.start);
+        const end = @backingInt(a.args.end);
+        if (end > start and end - start >= 5 and eq(v.word(start + 1), "feature") and eq(v.word(start + 3), key)) return true;
+    }
+    return false;
+}
+
+const Layout = struct { make: ids.Def, alignment: ids.Def = ids.Def.none };
+
+fn layoutConstructor(c: *Crate, typed: bool) !Layout {
     const layout = @import("input.zig").lang(c, c, "alloc_layout") orelse return error.MissingLayout;
     const h = c.home(layout);
-    var found: ?ids.Def = null;
+    var found: ?Layout = null;
     for (h.rows.items(.kind), 0..) |kind, i| {
         if (kind != .assoc_fn) continue;
         const method = try ids.Def.init(h.options.id, @intCast(i));
         const row = h.row(method);
-        for (h.attrs(method)) |at| {
-            const tree_at = h.ast(at.buffer);
-            if (tree_at.tag(at.node) != .attr) continue;
-            const attr = tree_at.as(.attr, at.node);
-            const v = h.view(at.buffer);
-            if (!eq(v.word(@backingInt(tree_at.token(attr.path))), "rustc_const_stable")) continue;
-            const start = @backingInt(attr.args.start);
-            const end = @backingInt(attr.args.end);
-            if (end > start and end - start >= 5 and eq(v.word(start + 1), "feature") and eq(v.word(start + 3), "\"const_alloc_layout_unchecked\"")) break;
-        } else continue;
         const parent = h.row(row.parent);
         if (parent.kind != .impl) continue;
         const p = parent.place;
         const impl = h.ast(p.buffer).as(.item_impl, p.node);
         if (impl.trait != .none or @import("derive.zig").typePath(h, row.parent, p, impl.self) != layout) continue;
+        var candidate: Layout = .{ .make = method };
+        if (typed) {
+            if (!feature(h, method, "unstable", "\"ptr_alignment_type\"")) continue;
+            const t = h.ast(row.place.buffer);
+            const f = t.as(.item_fn, row.place.node);
+            if (!f.flags.is_unsafe or f.params.len != 2) continue;
+            const param = t.list(f.params)[1];
+            if (t.tag(param) != .param) continue;
+            candidate.alignment = @import("derive.zig").typePath(h, method, row.place, t.as(.param, param).ty) orelse return error.MissingAlignmentType;
+        } else if (!feature(h, method, "rustc_const_stable", "\"const_alloc_layout_unchecked\"")) continue;
         if (found != null) return error.AmbiguousLayoutConstructor;
-        found = method;
+        found = candidate;
     }
     return found orelse error.MissingLayoutConstructor;
 }
 
+const Operation = enum { allocate, release, resize, zero };
+const Methods = std.EnumArray(Operation, ids.Def);
+
+fn allocatorMethods(h: *const Crate) !Methods {
+    var methods = Methods.initFill(ids.Def.none);
+    var found = false;
+    for (h.rows.items(.kind), 0..) |kind, i| {
+        if (kind != .trait) continue;
+        const d = try ids.Def.init(h.options.id, @intCast(i));
+        if (!feature(h, d, "stable", "\"global_alloc\"")) continue;
+        if (found) return error.AmbiguousAllocatorTrait;
+        found = true;
+        const p = h.row(d).place;
+        const t = h.ast(p.buffer);
+        const tr = t.as(.item_trait, p.node);
+        if (!tr.flags.is_unsafe) return error.InvalidAllocatorTrait;
+        for (t.list(tr.items)) |n| {
+            if (t.tag(n) != .item_fn) continue;
+            const f = t.as(.item_fn, n);
+            if (!f.flags.is_unsafe) return error.InvalidAllocatorMethod;
+            // Only the zero-filling two-argument operation has a default body.
+            const op: Operation = switch (f.params.len) {
+                2 => if (f.body == .none) .allocate else .zero,
+                3 => .release,
+                4 => .resize,
+                else => return error.InvalidAllocatorMethod,
+            };
+            if (methods.get(op) != ids.Def.none) return error.AmbiguousAllocatorMethod;
+            methods.set(op, h.owners.get(.{ .buffer = p.buffer, .node = n }) orelse return error.MissingAllocatorMethod);
+        }
+    }
+    if (!found) return error.MissingAllocatorTrait;
+    for (methods.values) |d| if (d == ids.Def.none) return error.MissingAllocatorMethod;
+    return methods;
+}
+
+pub fn allocatorShim(c: *Crate, walk: anytype, d: ids.Def) !void {
+    const p = c.row(d).place;
+    const layout = layoutConstructor(c, true) catch |err| return c.fault(p, .gap, @errorName(err));
+    const methods = allocatorMethods(c.home(layout.make)) catch |err| return c.fault(p, .gap, @errorName(err));
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(c.a, "const _:()={");
+    const abi = std.EnumArray(Operation, struct { Str, Str }).init(.{
+        .allocate = .{ "__rust_alloc", "rustc_allocator" },
+        .release = .{ "__rust_dealloc", "rustc_deallocator" },
+        .resize = .{ "__rust_realloc", "rustc_reallocator" },
+        .zero = .{ "__rust_alloc_zeroed", "rustc_allocator_zeroed" },
+    });
+    for (std.enums.values(Operation)) |op| {
+        const entry = abi.get(op);
+        const ptr = op == .release or op == .resize;
+        try out.print(c.a, "#[rustc_std_internal_symbol] #[{s}] unsafe fn {s}(", .{ entry[1], entry[0] });
+        if (ptr) try out.appendSlice(c.a, "ptr:*mut u8,");
+        try out.appendSlice(c.a, "size:usize,align:__Alignment");
+        if (op == .resize) try out.appendSlice(c.a, ",new_size:usize");
+        try out.appendSlice(c.a, if (op == .release) ")->(){" else ")->*mut u8{");
+        try out.print(c.a, "__Interface::r#{s}(&__static,", .{c.text(c.row(methods.get(op)).name)});
+        if (ptr) try out.appendSlice(c.a, "ptr,");
+        try out.appendSlice(c.a, "__layout(size,align)");
+        if (op == .resize) try out.appendSlice(c.a, ",new_size");
+        try out.appendSlice(c.a, ")}");
+    }
+    try out.appendSlice(c.a, "};");
+    const tokens = try @import("../builtin.zig").generated(c.a, c.view(p.buffer), @backingInt(c.ast(p.buffer).token(p.node)), out.items);
+    const receiver = try c.intern("__static");
+    const make = try c.intern("__layout");
+    const alignment = try c.intern("__Alignment");
+    const interface = try c.intern("__Interface");
+    const target: ids.Buffer = @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));
+    var index: usize = 0;
+    for (tokens.text, 0..) |name, i| {
+        if (tokens.tags[i] == .raw_ident) continue;
+        const def = if (name == receiver) d else if (name == make) layout.make else if (name == alignment) layout.alignment else if (name == interface) blk: {
+            const method = methods.values[index];
+            index += 1;
+            break :blk method;
+        } else continue;
+        try c.direct.put(c.a, .{ .buffer = target, .token = @intCast(i) }, def);
+    }
+    try walk.derived(c.scope(d), p, tokens);
+}
+
 pub fn failureShim(c: *Crate, walk: anytype, d: ids.Def) !void {
     const p = c.row(d).place;
-    const make = layoutConstructor(c) catch |err| return c.fault(p, .gap, @errorName(err));
+    const make = (layoutConstructor(c, false) catch |err| return c.fault(p, .gap, @errorName(err))).make;
     const source =
         \\const _: () = {
         \\    #[rustc_std_internal_symbol]
@@ -318,7 +431,9 @@ test "rust.builtin attributes bind aliases and scope variant helpers to active d
             \\#[rustc_builtin_macro(cfg_accessible)] pub macro exists($t:tt){}
             \\#[rustc_diagnostic_item="Default"] trait Init {fn make()->Self;}
             \\#[rustc_builtin_macro(Default,attributes(default))] pub macro Build($t:tt){}
+            \\#[crate::later::apply(Build)] struct Early;
             \\#[rustc_builtin_macro(derive)] pub macro apply($t:tt){}
+            \\mod later { pub use crate::apply; }
             \\macro_rules! tagged { ($d:ty)=>{#[crate::apply($d)] enum Value {#[default] A{n:u32=7},B}} }
             \\tagged!(Build);
             \\#[exists(Value)] #[mark(Later)] fn foo(){}
@@ -331,6 +446,16 @@ test "rust.builtin attributes bind aliases and scope variant helpers to active d
             \\#[lang="alloc_layout"] struct Shape;
             \\impl Shape {#[rustc_const_stable(feature="const_alloc_layout_unchecked")] unsafe fn make(a:usize,b:usize)->Self {Shape}}
             \\#[rustc_builtin_macro(alloc_error_handler)] pub macro handle($t:tt){}
+            \\struct Boundary;
+            \\impl Shape {#[unstable(feature="ptr_alignment_type")] unsafe fn typed(a:usize,b:Boundary)->Self {Shape}}
+            \\#[stable(feature="global_alloc")] unsafe trait Memory {
+            \\    unsafe fn clear(&self,s:Shape)->*mut u8 { loop{} }
+            \\    unsafe fn give(&self,s:Shape)->*mut u8;
+            \\    unsafe fn take(&self,p:*mut u8,s:Shape);
+            \\    unsafe fn change(&self,p:*mut u8,s:Shape,n:usize)->*mut u8 { loop{} }
+            \\}
+            \\#[rustc_builtin_macro(global_allocator)] pub macro pool($t:tt){}
+            \\#[pool] static INSTANCE:Shape=Shape;
             \\#[handle] fn failure(x:Shape)->!{loop{}}
             ;
         }
@@ -348,5 +473,16 @@ test "rust.builtin attributes bind aliases and scope variant helpers to active d
     try std.testing.expect(c.lookup(c.table.root, .values, try c.intern("missing")) == null);
     try std.testing.expect(c.lookup(c.table.root, .values, try c.intern("private_item")) == null);
     try std.testing.expectEqual(1, c.builtins.attributes.opaque_defs.count());
+    try std.testing.expectEqual(4, std.mem.countScalar(@import("../defs.zig").Kind, c.rows.items(.kind), .impl));
     try std.testing.expect(c.output(c.builtins.attributes.alloc_error.?) != null);
+    const b = c.expansion(c.builtins.attributes.allocator.?) orelse return error.MissingShim;
+    const v = c.view(b);
+    var count: usize = 0;
+    for (v.tokens.text, 0..) |name, i| {
+        if (name != try c.intern("__Interface")) continue;
+        const method = c.direct.get(.{ .buffer = b, .token = @intCast(i) }) orelse return error.MissingMethod;
+        try std.testing.expectEqual(v.tokens.text[i + 2], c.row(method).name);
+        count += 1;
+    }
+    try std.testing.expectEqual(4, count);
 }
