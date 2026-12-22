@@ -624,4 +624,14 @@ test "rust.builtin an included file finds its modules beside itself" {
     const c = try @import("../crate.zig").build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = "src/lib.rs", .read = Fixture.read, .edition = .rust2024 });
     for (c.faults()) |f| std.debug.print("{t}: {s}\n", .{ f.code, f.text });
     try t.expectEqual(0, c.faults().len);
+    // What it wrote has a place in it.
+    var files: u32 = 0;
+    for (0..c.sources().len) |i| if (c.builtins.files.get(@fromBackingInt(@as(u32, @intCast(i))))) |x| {
+        files += 1;
+        const spot = (try c.find(.{ .buffer = @fromBackingInt(@as(u32, @intCast(i))), .node = .none }, 0)).?;
+        try t.expectEqualStrings(x.file, spot.file);
+        try t.expectEqualStrings(x.source, spot.bytes);
+        try t.expect(!spot.expanded);
+    };
+    try t.expectEqual(4, files);
 }

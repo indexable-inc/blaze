@@ -366,7 +366,8 @@ pub const Table = struct {
             }
             if (table.offered(key, id) != null) return table.without(at, id);
         }
-        if (key.scope == Def.none) return .{ .def = t.externs.get(key.name) orelse return null, .vis = .public };
+        // A crate's name is a module: `use ::hex;` brings no macro `hex`.
+        if (key.scope == Def.none) return if (key.ns != .types) null else .{ .def = t.externs.get(key.name) orelse return null, .vis = .public };
         return t.winner(key);
     }
 
