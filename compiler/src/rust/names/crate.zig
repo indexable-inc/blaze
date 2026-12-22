@@ -64,12 +64,11 @@ pub const Crate = struct {
     issues: List(defs.Fault) = .empty,
     builtins: builtin.State = .{},
     direct: Map(ids.Span, Def) = .empty,
-    results: Map(Place, defs.Partial) = .empty,
     outputs: Map(Place, Place) = .empty,
     provided: Map(Place, Tokens) = .empty,
     inactive: Map(Place, void) = .empty,
     params: Map(Key, Def) = .empty,
-    owners: Map(Place, Def) = .empty,
+    owners: defs.Places = .{},
     edges: []Def = &.{},
     ranges: []Slice = &.{},
     traits: Map(Def, []const Def) = .empty,
@@ -208,7 +207,7 @@ pub const Crate = struct {
         return c.table.lookup(m, ns, s);
     }
     pub fn path(c: *const Crate, p: Place) ?defs.Partial {
-        return c.results.get(p) orelse c.table.imported(p);
+        return c.owners.path(p) orelse c.table.imported(p);
     }
     pub fn traitsInScope(c: *const Crate, p: Place) []const Def {
         return c.traits.get(c.scope(c.owners.get(p) orelse return &.{})) orelse &.{};
@@ -217,13 +216,12 @@ pub const Crate = struct {
         try c.issues.append(c.a, .{ .place = p, .token = c.ast(p.buffer).token(p.node), .code = code, .text = msg });
     }
     pub fn record(c: *Crate, p: Place, r: defs.Partial) !void {
-        const e = try c.results.getOrPut(c.a, p);
+        const old = try c.owners.record(c.a, p, c.ast(p.buffer).rows.len, r);
         const tag = c.ast(p.buffer).tag(p.node);
         if (tag == .path or tag == .use_tree) {
-            if (!e.found_existing) c.total += 1 else if (e.value_ptr.res != .err) c.resolved -= 1;
+            if (old == null) c.total += 1 else if (old.?.res != .err) c.resolved -= 1;
             if (r.res != .err) c.resolved += 1;
         }
-        e.value_ptr.* = r;
     }
     pub fn scope(c: *const Crate, d: Def) Def {
         var cur = d;
@@ -261,7 +259,7 @@ pub const Crate = struct {
         return buf[0..list.len];
     }
     pub fn resolvePath(c: *Crate, owner: Def, p: Place, ns: defs.Namespace, first: ?defs.Res) !defs.Partial {
-        try c.owners.put(c.a, p, owner);
+        try c.owners.put(c.a, p, c.ast(p.buffer).rows.len, owner);
         const t = c.ast(p.buffer);
         const q = t.as(.path, p.node);
         var small: [16]Symbol = undefined;
@@ -319,7 +317,7 @@ pub const Crate = struct {
         try c.metadata.append(c.a, m);
         if (m.lang) |s| try c.langs.append(c.a, .{ .name = s, .def = d });
         if (m.diagnostic) |s| try c.diagnostics.append(c.a, .{ .name = s, .def = d });
-        try c.owners.put(c.a, r.place, d);
+        try c.owners.put(c.a, r.place, c.ast(r.place.buffer).rows.len, d);
         return d;
     }
     pub fn parse(c: *Crate, v: tt.View, src: Str, from: @FieldType(defs.Source, "from"), kind: entry.Entry) !Place {
@@ -353,6 +351,7 @@ pub const Crate = struct {
         const p: Place = .{ .buffer = tokens.buffer, .node = parsed.node };
         try c.buffers.append(c.a, .{ .tokens = tokens.tokens, .tree = parsed.tree, .from = from });
         try c.data.append(c.a, .{ .tokens = tokens, .src = src });
+        try c.owners.addBuffer(c.a, parsed.tree.rows.len);
         c.bytes += src.len;
         for (parsed.tree.errors.items) |e| try c.issues.append(c.a, .{ .place = p, .token = e.token, .code = .syntax, .text = e.message });
         if (from == .call) try c.outputs.put(c.a, from.call, p);
@@ -441,7 +440,11 @@ pub fn build(a: A, o: Options) !Crate {
             const prelude_def = lib.table.prelude orelse continue;
             if (prelude_def.owner() != lib.options.id) continue;
             try c.borrow(lib);
-            try c.table.external(lib.row(lib.table.root).name, lib.table.root);
+            const provider = lib.row(lib.table.root).name;
+            try c.table.external(provider, lib.table.root);
+            // Edition 2015 use paths begin at the injected extern in the root.
+            if (o.edition == .rust2015 and flags.no_std == meta.no_core)
+                try c.table.define(root, .types, provider, lib.table.root, .{ .restricted = root });
             {
                 const parent = lib.row(prelude_def).parent;
                 const edition = try c.intern(try std.mem.concat(a, u8, &.{ "rust_", o.edition.name() }));
@@ -534,10 +537,11 @@ test "rust.names builtin dispatch uses declared keys and ignores local shadows" 
     try std.testing.expectEqual(3, c.sources().len);
     try std.testing.expectEqualStrings("\"sample::nested\"", c.view(@fromBackingInt(2)).word(0));
     var seen = false;
-    var it = c.results.iterator();
-    while (it.next()) |e| {
-        if (@backingInt(e.key_ptr.buffer) == 1 and e.value_ptr.res == .def) {
-            try std.testing.expectEqual(c.langItems()[0].def, e.value_ptr.res.def);
+    const buf: ids.Buffer = @fromBackingInt(1);
+    for (0..c.ast(buf).rows.len) |idx| {
+        const result = c.path(.{ .buffer = buf, .node = @fromBackingInt(@as(u32, @intCast(idx))) }) orelse continue;
+        if (result.res == .def) {
+            try std.testing.expectEqual(c.langItems()[0].def, result.res.def);
             seen = true;
         }
     }
@@ -547,7 +551,10 @@ test "rust.names builtin dispatch uses declared keys and ignores local shadows" 
 test "rust.names explicit sysroot externs and hygienic macro roots preserve visibility" {
     const fixture = struct {
         fn read(_: A, file: Str) !Str {
+            if (std.mem.eql(u8, file, "legacy")) return "#![no_std] use provider::X; mod sub {use provider::X; fn f(_:X) {}}";
             if (std.mem.eql(u8, file, "provider")) return
+            \\#![no_core] pub struct X; pub mod pre { pub mod rust_2015 {} pub mod rust_2021 {} }
+            \\#[prelude_import] use crate::pre::rust_2021::*;
             \\#[macro_export] macro_rules! leaf { () => { 1 } }
             \\#[macro_export] macro_rules! outer { () => { $crate::leaf!() } }
             ;
@@ -569,5 +576,7 @@ test "rust.names explicit sysroot externs and hygienic macro roots preserve visi
     const lib = try build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "provider", .file = "provider", .read = fixture.read, .edition = .rust2021 });
     const c = try build(a, .{ .symbols = syms, .id = @fromBackingInt(1), .name = "client", .file = "client", .read = fixture.read, .edition = .rust2021, .libraries = &.{&lib} });
     try std.testing.expectEqual(0, c.faults().len);
+    const legacy = try build(a, .{ .symbols = syms, .id = @fromBackingInt(1), .name = "legacy", .file = "legacy", .read = fixture.read, .edition = .rust2015, .libraries = &.{&lib} });
+    try std.testing.expectEqual(0, legacy.faults().len);
     try std.testing.expectEqual(4, c.sources().len);
 }

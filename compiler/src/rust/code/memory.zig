@@ -126,6 +126,15 @@ pub const Memory = struct {
         @memset(self.tags.items[pos..][0..@intCast(size)], uninitialized);
     }
 
+    pub fn immutable(self: *Memory, a: A, bytes: []const u8, alignment: u32) Error!Pointer {
+        const base = try self.alloc(a, bytes.len, alignment);
+        const pos = try self.access(base, bytes.len, alignment, true);
+        @memcpy(self.bytes.items[pos..][0..bytes.len], bytes);
+        @memset(self.tags.items[pos..][0..bytes.len], plain);
+        try self.freeze(base);
+        return base;
+    }
+
     pub fn write(self: *Memory, p: Pointer, size: u8, alignment: u32, bits: u128) Error!void {
         if (size > 16) return error.InvalidScalarWidth;
         const pos = try self.access(p, size, alignment, true);

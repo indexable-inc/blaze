@@ -46,8 +46,8 @@ const Printer = struct {
             },
             .ty_pattern => {
                 self.emit(first);
-                const pat = self.tree.as(.ty_pattern, n).pat;
-                self.emit(@backingInt(self.tree.token(pat)) - 1);
+                const x = self.tree.as(.ty_pattern, n);
+                if (x.non_null.unwrap()) |tok| self.emit(@backingInt(tok) - 2) else self.emit(@backingInt(self.tree.token(x.pat)) - 1);
             },
             .pat_deref => {
                 self.emit(first);

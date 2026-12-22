@@ -85,14 +85,13 @@ const State = struct {
         try s.charge(end - first);
         var i = first;
         while (i < end) {
-            if (tags[i] != .dollar) {
+            if (tags[i] != .dollar or matching.terminalDollar(s.template, i, end)) {
                 if (i >= call_end and i > first and tags[i - 1] == .bang and (tags[i] == .l_paren or tags[i] == .l_bracket or tags[i] == .l_brace)) call_end = s.template.mate[i];
                 try s.literal(i);
                 i += 1;
                 continue;
             }
             i += 1;
-            if (i == end) return error.InvalidTemplate;
             switch (tags[i]) {
                 .dollar, .kw_crate => try s.literal(i),
                 .l_brace => {
@@ -147,10 +146,10 @@ const State = struct {
     fn splice(s: *State, f: anytype, i: u32, forwarded: bool) Error!void {
         // Macro arguments preserve nonterminals. In ordinary syntax only
         // precedence-sensitive fragments still require invisible parentheses.
-        const grouped = switch (f.kind) {
-            .tt, .lifetime, .ident => false,
-            .expr, .expr_2021, .ty, .pat, .pat_param => true,
-            .vis, .stmt, .block, .path, .meta, .literal, .item => forwarded,
+        const grouping: enum { none, syntax, forward } = switch (f.kind) {
+            .tt, .lifetime, .ident => .none,
+            .expr, .expr_2021, .ty, .pat, .pat_param => .syntax,
+            .vis, .stmt, .block, .path, .meta, .literal, .item => .forward,
         };
         var start = f.start;
         var end = f.end;
@@ -158,12 +157,18 @@ const State = struct {
             start += 1;
             end -= 1;
         }
-        if (grouped) try s.append(.open_none, .empty, s.mark(i));
+        // A tt capture can relay a nonterminal through arbitrarily many calls.
+        // Only the final syntax consumer can discard its forwarding delimiters.
+        const grouped = grouping == .syntax or (grouping == .forward and forwarded);
+        var marker = s.mark(i);
+        marker.forward_only = grouping == .forward;
+        if (grouped) try s.append(.open_none, .empty, marker);
         var k = start;
         var opaque_until: u32 = 0;
         while (k < end) : (k += 1) {
             const tags = s.input.tokens.tags;
             if (k >= opaque_until and k > start and tags[k - 1] == .bang and (tags[k] == .l_paren or tags[k] == .l_brace or tags[k] == .l_bracket)) opaque_until = s.input.mate[k];
+            if (!forwarded and k >= opaque_until and (tags[k] == .open_none or tags[k] == .close_none) and s.input.origin(k).forward_only) continue;
             if (!forwarded and k >= opaque_until and f.kind != .tt and matching.literalGroup(s.input, k)) {
                 try s.append(tags[k + 1], s.input.tokens.text[k + 1], s.input.origin(k + 1));
                 k += 2;
@@ -171,7 +176,7 @@ const State = struct {
             }
             try s.append(s.input.tokens.tags[k], s.input.tokens.text[k], s.input.origin(k));
         }
-        if (grouped) try s.append(.close_none, .empty, s.mark(i));
+        if (grouped) try s.append(.close_none, .empty, marker);
     }
 
     fn iterations(s: *State, first: u32, end: u32, depth: usize) Error!u32 {
@@ -179,9 +184,8 @@ const State = struct {
         var count: ?u32 = null;
         var i = first;
         while (i < end) : (i += 1) {
-            if (tags[i] != .dollar) continue;
+            if (tags[i] != .dollar or matching.terminalDollar(s.template, i, end)) continue;
             i += 1;
-            if (i == end) return error.InvalidTemplate;
             if (!tt.ident(tags[i])) continue;
             const v = s.captures.get(try s.nameAt(i), s.indices[0..depth]) orelse continue;
             if (v == .count) {
@@ -345,6 +349,10 @@ test "rust.names forward nonterminals and desugar documentation before matching"
     const matcher = try matching.compile(a, pattern, 0, @intCast(pattern.tokens.tags.len - 1));
     const forward = try tt.lex(a, symbols, "again! { $(#[$m])* $v fn $n() $b $($t)* }", .rust2021);
     const output = try tt.lex(a, symbols, "$(#[$m])* $v fn $n() $b", .rust2021);
+    const relay = try tt.lex(a, symbols, "again! { $(#[$m])* $v fn $n() $b }", .rust2021);
+    const trees = try tt.lex(a, symbols, "$($x:tt)*", .rust2021);
+    const pass = try matching.compile(a, trees, 0, @intCast(trees.tokens.tags.len - 1));
+    const emit = try tt.lex(a, symbols, "$($x)*", .rust2021);
     for ([_][]const u8{ "/// xyz\npub fn f() {} u8 i8", "#[allow(dead_code)] fn g() {}" }) |source| {
         const raw = try tt.lex(a, symbols, source, .rust2021);
         const input = try tt.macroInput(a, raw, 0, @intCast(raw.tokens.tags.len - 1));
@@ -356,5 +364,10 @@ test "rust.names forward nonterminals and desugar documentation before matching"
         const parsed = try parse(a, &result, .items, 0);
         try t.expectEqual(0, parsed.tree.errors.items.len);
         try t.expectEqual(1, parsed.tree.as(.root, .none).items.len);
+        const wrapped = try run(a, relay, 0, @intCast(relay.tokens.tags.len - 1), input.view, first, @fromBackingInt(1));
+        const args = try tt.index(a, symbols, wrapped, @fromBackingInt(1));
+        const captured = (try pass.match(a, args, 3, args.mate[2], parse)).?;
+        const relayed = try run(a, emit, 0, @intCast(emit.tokens.tags.len - 1), args, captured, @fromBackingInt(2));
+        try t.expectEqualSlices(Tag, result.tags, relayed.tags);
     }
 }

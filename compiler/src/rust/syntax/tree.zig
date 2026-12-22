@@ -184,7 +184,8 @@ pub const Node = union(enum(u8)) {
     ty_typeof: struct { value: Index },
     /// `for<'a> Trait<'a>` without `dyn`, unsafe binders and pattern types.
     ty_unsafe_binder: struct { binder: List, ty: Index },
-    ty_pattern: struct { ty: Index, pat: Index },
+    /// `!null` is a pointer validity constraint, not the never pattern.
+    ty_pattern: struct { ty: Index, pat: Index, non_null: OptToken = .none },
     ty_self_implicit: struct {},
 
     // Patterns
