@@ -135,7 +135,7 @@ const Index = struct {
 /// proved from this list has a cache of its own. Found in rounds, each of which compares the bounds that the round
 /// before gave as they are. To take the values where a proof compares them with each `u8: Tr` that it asks for would
 /// find `<T as X>::Y` in the middle of that proof, and could need what is being proved.
-fn settledBounds(s: anytype) anyerror!Term {
+pub fn settledBounds(s: anytype) anyerror!Term {
     const env = s.ts.items(s.env);
     if (env.len == 0 or env[env.len - 1].term() == Term.unit) return s.env;
     const list = try s.table.a.alloc(ty.Arg, env.len + 1);
