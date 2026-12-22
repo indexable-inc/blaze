@@ -158,6 +158,7 @@ const Analysis = struct {
         var e: Event = .{ .origin = s.origin, .local = p.local, .access = access, .path = @backingInt(p.local) };
         for (s.b.projection(p), 0..) |proj, index| switch (proj) {
             .deref => {
+                if (s.ts) |ts| if (ts.tag(try g.placeType(ts, s.b.locals, s.b.projections, .{ .local = p.local, .path = .{ .start = p.path.start, .len = @intCast(index) } })) == .adt) continue;
                 if (access == .move) return error.MoveThroughReference;
                 if (index != 0 and e.nested_mut == null) e.nested_mut = try s.nestedMutable(p);
                 e.indirect = true;
@@ -373,7 +374,7 @@ const Analysis = struct {
                 try s.unwind(v.unwind);
             },
             .drop => |v| {
-                try s.place(v.place, if (v.inside) .write else .move);
+                try s.place(v.place, if (v.with == null and v.place.path.len != 0) .write else .move);
                 if (v.with) |w| if (w == .call) try s.place(w.call.context, if (w.call.by) |kind| (if (kind == .mutable) .mutable else .shared) else .read);
                 try s.edge(v.target);
                 try s.unwind(v.unwind);
