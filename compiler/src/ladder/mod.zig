@@ -13,7 +13,7 @@
 //! Saved to --ledger=FILE, or ~/.blaze/ladder-{300,5000}.ledger beside the one it replaces.
 //! --since=LEDGER scores only the crates that LEDGER has something against and a tenth of the others, in turn.
 //! The rest is skipped: it keeps an age in the new ledger and counts as nothing.
-//! --limit=100: a crate that needs more G instructions is `gap time`. One that crashes the scorer is `wrong crash`.
+//! --limit=300: a crate that needs more G instructions is `gap time`. One that crashes the scorer is `wrong crash`.
 //! zig build ladder -- --compare OLD NEW
 //! What was ok in ledger OLD and is not in NEW, by cause, with places. Exit 1 when there is any.
 //! zig build ladder -- --plan LEDGER [--top=12]
@@ -277,7 +277,7 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
             .code => .code,
             .lex, .syntax, .graph, .run, .reject => return error.RungHasNoScore,
         };
-        return @import("score.zig").run(a, io, .{ .corpus = corpus, .ranks = ranks orelse .{ .last = if (all) 5000 else 300 }, .jobs = if (opts.jobs == 0) 4 else opts.jobs, .stage = stage, .target = opts.target, .output = output, .since = since, .limit = limit orelse 100 }, w);
+        return @import("score.zig").run(a, io, .{ .corpus = corpus, .ranks = ranks orelse .{ .last = if (all) 5000 else 300 }, .jobs = if (opts.jobs == 0) 4 else opts.jobs, .stage = stage, .target = opts.target, .output = output, .since = since, .limit = limit orelse 300 }, w);
     }
     if (systems != null and !build_scripts) return error.SystemsRequireScripts;
     if (ready) {

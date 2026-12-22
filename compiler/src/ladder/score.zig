@@ -292,7 +292,7 @@ pub const Options = struct {
     /// The ledger that a partial score goes on from.
     since: ?S = null,
     /// G instructions for one crate on all rungs.
-    limit: u32 = 100,
+    limit: u32 = 300,
 };
 
 pub fn run(a: A, io: Io, opts: Options, w: *Io.Writer) !u8 {
