@@ -278,7 +278,7 @@ pub const Queue = struct {
         try local.init(a);
         const arena = try a.create(std.heap.ArenaAllocator);
         arena.* = .init(q.query_scratch orelse a);
-        queue.* = .{ .layout = .{ .arena = a, .types = q.types, .items = q }, .a = a, .scratch = arena.allocator(), .arena = arena, .q = q, .out = out, .c = try .init(q, .symbol), .tupled = try q.symbol("rust-call"), .ts = .{ .global = q.types.global, .local = local }, .pool = .{ .allocator = a, .module = &out.module } };
+        queue.* = .{ .layout = .{ .arena = a, .types = q.types, .items = q }, .a = a, .scratch = arena.allocator(), .arena = arena, .q = q, .out = out, .c = try .init(q, .symbol), .tupled = try q.symbol("rust-call"), .ts = .{ .global = q.types.global, .local = local }, .pool = .{ .allocator = a, .module = &out.module, .binds = out.target != .win64 } };
         queue.attach();
         q.evaluator_scratch = arena;
         return queue;
@@ -414,7 +414,8 @@ pub const Queue = struct {
         defer self.asks = held;
         const thread = has(self.q, d, "thread_local");
         if (thread and self.program != null) return error.ThreadLocalInConstant;
-        if (has(self.q, d, "linkage")) return error.GapLinkage;
+        const linkage = adapters.linkage(self.q, d);
+        if (linkage != .extern_weak and has(self.q, d, "linkage")) return error.GapLinkage;
         const node = self.q.node(d);
         if (node != .item_static) return error.GapBodyOrigin;
         const mutable = node.item_static.flags.is_mut;
@@ -424,6 +425,7 @@ pub const Queue = struct {
             const owner = self.q.parent(d) orelse return error.GapExternalSymbol;
             if (thread or self.q.kind(owner) != .foreign_mod or has(self.q, d, "link_ordinal")) return error.GapForeignStatic;
             errdefer self.outside = true;
+            if (linkage == .extern_weak) return self.weakStatic(d, owner, depth);
             if (try Sections.bound(self, adapters.symbolName(self.q, d))) |home| return self.pool.boundary(d, home);
             if (try self.dispatch.static(self, d)) |own| {
                 try self.bind(own, depth);
@@ -432,6 +434,7 @@ pub const Queue = struct {
             const name = try adapters.importName(self, owner, d);
             return self.pool.foreignStatic(d, try self.out.module.internExternSym(self.a, name));
         }
+        if (linkage == .extern_weak) return error.GapLinkage;
         errdefer if (self.out.constant == Def.none) {
             self.out.constant = d;
         };
@@ -449,6 +452,23 @@ pub const Queue = struct {
         try self.pool.begin(d, shape.size, shape.alignment, writable);
         self.pool.images.items[@backingInt(self.pool.statics.get(d).?)].reserved = self.sections.reserved.get(d);
         try self.pool.end(d, self.run(body, T.no_args, depth + 1));
+    }
+
+    /// The static is not the symbol but a word that holds its address, or zero where no library has it.
+    fn weakStatic(self: *Queue, d: Def, owner: Def, depth: u32) !void {
+        const shape = try self.layout.get(try self.represent(try self.q.typeOf(d), T.no_args));
+        // On Windows only the import table can hold the address of an import.
+        if (shape.size != 8 or !self.pool.binds) return error.GapLinkage;
+        const target = if (try self.dispatch.static(self, d)) |own| blk: {
+            try self.bind(own, depth + 1);
+            break :blk self.pool.statics.get(own) orelse return error.GapForeignStatic;
+        } else blk: {
+            if (try self.globals.demand(self, try adapters.linkName(self.q, d), depth) != null) return error.GapLinkage;
+            const name = try std.fmt.allocPrint(self.a, "{s}?", .{try adapters.importName(self, owner, d)});
+            break :blk try self.pool.imported(try self.out.module.internExternSym(self.a, name));
+        };
+        const value = try self.pool.holding(&@as([8]u8, @splat(0)), 8, &.{.{ .offset = 0, .target = target }});
+        return self.pool.static(d, value, false);
     }
 
     pub fn staticLayout(self: *Queue, d: Def) !struct { size: u64, alignment: u32 } {
@@ -595,7 +615,7 @@ pub const Queue = struct {
             .external => {},
             // A weak declaration is null where nothing defines it, which a call cannot say.
             .weak => if (q.node(f.def).item_fn.body == .none) return error.GapLinkage,
-            .other => return error.GapLinkage,
+            .extern_weak, .other => return error.GapLinkage,
         }
         const forward = self.dispatch.forwards.get(key);
         const foreign = forward == null and q.node(f.def).item_fn.body == .none;
@@ -1422,7 +1442,7 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
     if (measurement) |m| q.query_scratch = m.backing;
     const local = try a.create(tys.Types.Local);
     try local.init(a);
-    var queue: Queue = .{ .layout = .{ .arena = a, .types = q.types, .items = &q }, .a = a, .scratch = a, .q = &q, .out = out, .c = try .init(root, .intern), .tupled = try root.intern("rust-call"), .ts = .{ .global = db.types.global, .local = local }, .pool = .{ .allocator = a, .module = &out.module }, .panic = try root.options.cfg.panic() };
+    var queue: Queue = .{ .layout = .{ .arena = a, .types = q.types, .items = &q }, .a = a, .scratch = a, .q = &q, .out = out, .c = try .init(root, .intern), .tupled = try root.intern("rust-call"), .ts = .{ .global = db.types.global, .local = local }, .pool = .{ .allocator = a, .module = &out.module, .binds = out.target != .win64 }, .panic = try root.options.cfg.panic() };
     queue.attach();
     queue.solve_cache.wide = try .create(a);
     queue.compare = out.compare;
