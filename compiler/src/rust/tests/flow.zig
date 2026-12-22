@@ -1039,6 +1039,36 @@ test "rust.flow an object that names no lifetime has the one that any trait abov
     });
 }
 
+test "rust.flow a type written on a pattern, a closure's result or the first part of a path keeps its lifetimes" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a>(x:&(&'a u8,u8))->&'a u8{let (a,_):(&'a u8,u8)=*x; a}", 0 },
+        .{ "fn f<'a,'b>(x:(&'a u8,u8))->u8{let (_,b):(&'b u8,u8)=x; b}", 1 },
+        .{ "fn f<'a>(x:(&'a u8,u8))->u8{let (_,b):(&'static u8,u8)=x; b}", 1 },
+        .{ "fn f<'a>(x:&'a u8){let _:&'static u8=x;}", 1 },
+        .{ "fn f<X:V>(k:<X::M as V>::M)->u8{let g=<<X as V>::M as V>::M::m; g(k)} trait V{type M:V;fn m(self)->u8;}", 0 },
+        .{ "fn f<'a>(x:&'a u8)->&'a u8{let g=<&'a u8 as V>::M::m; g(x)} trait V{type M:W;} trait W{fn m(self)->Self;} impl<'a> V for &'a u8{type M=&'a u8;} impl<'a> W for &'a u8{fn m(self)->Self{self}}", 0 },
+        .{ "fn f<'a>(x:&'a u8)->&'a u8{let g=<&'static u8 as V>::M::m; g(x)} trait V{type M:W;} trait W{fn m(self)->Self;} impl<'a> V for &'a u8{type M=&'a u8;} impl<'a> W for &'a u8{fn m(self)->Self{self}}", 1 },
+        .{ "fn f<'a>(s:&'a u8)->&'a u8{let g=|k:&'a u8,j:&u8|->&'a u8{k}; g(s,s)}", 0 },
+        .{ "fn f()->&'static u8{let g=|k:u8|->&'static u8{&1}; g(1)}", 0 },
+        .{ "fn f(s:&u8){let g=|k:u8|->&'static u8{s}; g(1);}", 1 },
+    });
+}
+
+test "rust.flow the body around a closure checks the lifetimes that its signature names" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a>(s:&'a u8)->&'a u8{let g=|k:&'a u8,j:&u8|->&'a u8{k}; g(s,&1)}", 0 },
+        .{ "fn f<'a,'b:'a>(){let c=|x:&'b i32|->&'a i32{x};}", 0 },
+        .{ "fn f<'a,'b>(){let c=|x:&'a i32|->&'b i32{x};}", 1 },
+        .{ "fn f<'a,'b>(s:&'a u8){let g=|k:u8|->&'b u8{s};}", 1 },
+        .{ "fn f<'a,'b>(s:&'a u8){let g=|k:&'b u8|k; g(s);}", 1 },
+    });
+    // A gap is enough: blaze cannot yet say why.
+    try sources(false, [_]struct { enum { refused }, []const u8, u16 }{
+        .{ .refused, "fn f<'a>(s:&'a u8)->&'a u8{let g=|k:&'a u8,j:&u8|->&'a u8{j}; g(s,s)}", 521 },
+        .{ .refused, "fn f<'a,'b>(){let c=||{let d=|x:&'a i32|->&'b i32{x};};}", 521 },
+    });
+}
+
 test "rust.flow a borrowed constant lives forever" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f()->&'static [i32] {const S:&[i32]=&[1,-2]; S}", 0 },

@@ -146,8 +146,11 @@ pub const X86 = struct {
 
     // A RIP-relative load can reach an image slot even when the shared
     // object or writable allocation lies more than 2 GiB away.
-    fn indirect(image: []u8, code_len: usize, at: usize, slot: usize, address: usize) Error!void {
-        if (at < 3 or at + 4 > code_len or image[at - 3] & 0xfb != 0x48 or image[at - 2] != 0x8d or image[at - 1] & 0xc7 != 5) return error.InvalidInstruction;
+    // An address of its own is an lea, an import's a load that the image writers keep.
+    const own = 0x8d;
+    const import = 0x8b;
+    fn indirect(op: u8, image: []u8, code_len: usize, at: usize, slot: usize, address: usize) Error!void {
+        if (at < 3 or at + 4 > code_len or image[at - 3] & 0xfb != 0x48 or image[at - 2] != op or image[at - 1] & 0xc7 != 5) return error.InvalidInstruction;
         image[at - 2] = 0x8b;
         try relative(image[at..][0..4], at, 4, slot);
         std.mem.writeInt(u64, image[slot..][0..8], address, .little);
@@ -378,13 +381,13 @@ pub const JitArena = struct {
             if (x86) try X86.apply(mem[0..raw_bytes.len], code_len, globals, patches);
             for (gp_list, 0..) |gp, i| {
                 switch (gp.target) {
-                    .global => |offset| if (x86) try X86.indirect(mem, code_len, gp.word_idx, raw_bytes.len + (i) * 8, @intFromPtr(globals.ptr) + offset) else Arm.patchAddress(mem, gp.word_idx, gp.rd, @intFromPtr(globals.ptr) + offset),
+                    .global => |offset| if (x86) try X86.indirect(X86.own, mem, code_len, gp.word_idx, raw_bytes.len + (i) * 8, @intFromPtr(globals.ptr) + offset) else Arm.patchAddress(mem, gp.word_idx, gp.rd, @intFromPtr(globals.ptr) + offset),
                     .thread => |number| if (x86) try X86.thread(mem, code_len, gp.word_idx, thunk, try threads.offset(number)) else try Arm.patchThread(mem, 0, gp.word_idx, thunk, try threads.offset(number)),
                 }
             }
             if (blocks) |b| try b.thunk(mem[thunk..][0..jit_threads.thunk_len]);
             for (ep_list, 0..) |ep, i| {
-                if (x86) try X86.indirect(mem, code_len, ep.word_idx, raw_bytes.len + (gp_list.len + i) * 8, addresses[ep.sym_id]) else Arm.patchAddress(mem, ep.word_idx, ep.rd, addresses[ep.sym_id]);
+                if (x86) try X86.indirect(X86.import, mem, code_len, ep.word_idx, raw_bytes.len + (gp_list.len + i) * 8, addresses[ep.sym_id]) else Arm.patchAddress(mem, ep.word_idx, ep.rd, addresses[ep.sym_id]);
             }
         }
         try executable.seal(mem, image_size);

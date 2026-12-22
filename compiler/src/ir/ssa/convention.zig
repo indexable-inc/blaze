@@ -8,7 +8,8 @@ pub const Target = enum { apple_arm64, aapcs64, sysv, win64 };
 /// The convention of C code on the machine that runs this compiler.
 pub const host: ?Target = switch (builtin.cpu.arch) {
     .aarch64 => if (builtin.os.tag.isDarwin()) .apple_arm64 else if (builtin.os.tag == .windows) null else .aapcs64,
-    .x86_64 => if (builtin.os.tag == .windows) .win64 else .sysv,
+    // Apple's runtime routines pass a 16-bit float in another register there.
+    .x86_64 => if (builtin.os.tag == .windows) .win64 else if (builtin.os.tag.isDarwin()) null else .sysv,
     else => null,
 };
 

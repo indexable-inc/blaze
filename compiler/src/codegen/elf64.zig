@@ -1,166 +1,26 @@
+//! Linux executables for both machines. Every image starts with its own code, which calls a C `main`:
+//! without imports it ends the process itself, with imports it leaves that to the C library.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const x86_64 = @import("x86_64.zig");
+const aarch64 = @import("aarch64.zig");
+const enc = aarch64.enc;
 const thread_site = @import("x86_64/module.zig").thread_site;
 const ssa = @import("../ir/ssa/mod.zig");
+const elf = std.elf;
 
-pub const BASE_VADDR: u64 = 0x400000;
-pub const ENTRY_VADDR: u64 = BASE_VADDR + start;
-pub const EM_X86_64: u16 = 62;
-pub const ET_EXEC: u16 = 2;
-pub const PT_LOAD: u32 = 1;
-pub const PF_X: u32 = 1;
-pub const PF_W: u32 = 2;
-pub const PF_R: u32 = 4;
-pub const SYS_WRITE: u32 = 1;
-pub const SYS_EXIT_GROUP: u32 = 231;
-pub const Elf64Error = error{ EmptyImage, InvalidEntryFn, ImageTooLarge, OutOfMemory, UnresolvedGlobal, UnresolvedImport };
-pub const Elf64Info = struct { entry: u64, phnum: u16, shnum: u16, text_offset: u64, text_size: u64, wx_clean: bool };
-
-const start = 128; // The headers take 64 + 56. Code is aligned to 16 bytes.
-const names = "\x00.text\x00.rodata\x00.shstrtab\x00";
-const ident = "\x7fELF\x02\x01\x01" ++ "\x00\x00\x00\x00\x00\x00\x00\x00\x00";
-
-fn put(comptime T: type, bytes: []u8, at: usize, value: T) void {
-    std.mem.writeInt(T, bytes[at..][0..@sizeOf(T)], value, .little);
-}
-
-fn get(comptime T: type, bytes: []const u8, at: usize) T {
-    return std.mem.readInt(T, bytes[at..][0..@sizeOf(T)], .little);
-}
-
-fn section(buf: []u8, name: u32, flags: u64, offset: usize, size: usize) void {
-    put(u32, buf, 0, name);
-    put(u32, buf, 4, if (flags == 0) 3 else 1); // STRTAB or PROGBITS
-    put(u64, buf, 8, flags);
-    if (flags != 0) put(u64, buf, 16, BASE_VADDR + offset);
-    put(u64, buf, 24, offset);
-    put(u64, buf, 32, size);
-    put(u64, buf, 48, 1);
-}
-
-fn sections(table: []u8, text_end: usize, end: usize) void {
-    section(table[64..], 1, 6, start, text_end - start);
-    if (text_end != end) section(table[128..], 7, 2, text_end, end - text_end);
-    section(table[table.len - 64 ..], 15, 0, end, names.len);
-}
-
-fn image(allocator: Allocator, prefix: []const u8, payload: []const u8, code_len: usize) Elf64Error![]u8 {
-    if (payload.len > std.math.maxInt(u32) - 512 or code_len > payload.len) return error.ImageTooLarge;
-    const end = start + prefix.len + payload.len;
-    const text_end = start + prefix.len + code_len;
-    const shoff = std.mem.alignForward(usize, end + names.len, 8);
-    const count: u16 = if (text_end == end) 3 else 4;
-    const buf = try allocator.alloc(u8, shoff + 64 * count);
-    @memset(buf, 0);
-    @memcpy(buf[0..16], ident);
-    put(u16, buf, 16, ET_EXEC);
-    put(u16, buf, 18, EM_X86_64);
-    put(u32, buf, 20, 1);
-    put(u64, buf, 24, ENTRY_VADDR);
-    put(u64, buf, 32, 64);
-    put(u64, buf, 40, shoff);
-    put(u16, buf, 52, 64);
-    put(u16, buf, 54, 56);
-    put(u16, buf, 56, 1);
-    put(u16, buf, 58, 64);
-    put(u16, buf, 60, count);
-    put(u16, buf, 62, count - 1);
-
-    put(u32, buf, 64, PT_LOAD);
-    put(u32, buf, 68, PF_R | PF_X);
-    put(u64, buf, 80, BASE_VADDR);
-    put(u64, buf, 88, BASE_VADDR);
-    put(u64, buf, 96, end);
-    put(u64, buf, 104, end);
-    put(u64, buf, 112, 0x1000);
-
-    @memcpy(buf[start..][0..prefix.len], prefix);
-    @memcpy(buf[start + prefix.len .. end], payload);
-    @memcpy(buf[end..][0..names.len], names);
-    sections(buf[shoff..], text_end, end);
-    return buf;
-}
-
-pub fn emitExecutable(allocator: Allocator, compiled: *const x86_64.CompiledModule, entry_fn: ssa.FnId) Elf64Error![]u8 {
-    if (compiled.global_patches.items.len != 0) return error.UnresolvedGlobal;
-    if (compiled.extern_patches.items.len != 0) return error.UnresolvedImport;
-    const payload = compiled.asBytes();
-    if (payload.len == 0 or compiled.code_len == 0) return error.EmptyImage;
-    if (entry_fn >= compiled.fn_byte_offsets.items.len) return error.InvalidEntryFn;
-    const offset = compiled.fn_byte_offsets.items[entry_fn];
-    if (offset >= compiled.code_len) return error.InvalidEntryFn;
-    return image(allocator, &try callAndExit(offset), payload, compiled.code_len);
-}
-
-/// Calls the function at `offset` of the code right behind it, and ends the process with its result.
-fn callAndExit(offset: u32) error{ImageTooLarge}![16]u8 {
-    var stub = [_]u8{ 0xe8, 0, 0, 0, 0, 0x48, 0x89, 0xc7, 0xb8, 0, 0, 0, 0, 0x0f, 0x05, 0x90 };
-    const delta = @as(u64, offset) + stub.len - 5;
-    put(i32, &stub, 1, std.math.cast(i32, delta) orelse return error.ImageTooLarge);
-    put(u32, &stub, 9, SYS_EXIT_GROUP);
-    return stub;
-}
-
-pub fn emitWriteAndExitExecutable(allocator: Allocator, msg: []const u8, exit_code: u8) Elf64Error![]u8 {
-    var code = [_]u8{
-        0xb8, 0, 0, 0, 0, // mov eax, SYS_write
-        0xbf, 1, 0, 0, 0, // mov edi, stdout
-        0x48, 0x8d, 0x35, 0, 0, 0, 0, // lea rsi, [rip + msg]
-        0xba, 0,    0,    0,         0, // mov edx, len
-        0x0f, 0x05, 0xbf, exit_code, 0,
-        0,    0,    0xb8, 0,         0,
-        0,    0,    0x0f, 0x05,
-    };
-    put(u32, &code, 1, SYS_WRITE);
-    put(i32, &code, 13, code.len - 17);
-    put(u32, &code, 18, std.math.cast(u32, msg.len) orelse return error.ImageTooLarge);
-    put(u32, &code, 30, SYS_EXIT_GROUP);
-    return image(allocator, &code, msg, 0);
-}
-
-pub fn validateElf64(bytes: []const u8) !Elf64Info {
-    if (bytes.len >= start and get(u16, bytes, 60) >= 5) return validateLinked(bytes);
-    if (bytes.len < start or !std.mem.eql(u8, bytes[0..16], ident) or
-        get(u16, bytes, 16) != ET_EXEC or get(u16, bytes, 18) != EM_X86_64 or
-        get(u32, bytes, 20) != 1 or get(u64, bytes, 24) != ENTRY_VADDR or
-        get(u64, bytes, 32) != 64 or get(u16, bytes, 52) != 64 or
-        get(u16, bytes, 54) != 56 or get(u16, bytes, 56) != 1 or
-        get(u16, bytes, 58) != 64) return error.InvalidHeader;
-    const end = get(u64, bytes, 96);
-    if (get(u32, bytes, 64) != PT_LOAD or get(u32, bytes, 68) != (PF_R | PF_X) or
-        get(u64, bytes, 72) != 0 or get(u64, bytes, 80) != BASE_VADDR or
-        get(u64, bytes, 88) != BASE_VADDR or end <= start or end > bytes.len or
-        get(u64, bytes, 104) != end or get(u64, bytes, 112) != 4096) return error.InvalidSegment;
-
-    const count = get(u16, bytes, 60);
-    const shoff = get(u64, bytes, 40);
-    if ((count != 3 and count != 4) or get(u16, bytes, 62) != count - 1 or
-        shoff > bytes.len or shoff < end or shoff % 8 != 0 or
-        bytes.len - shoff != 64 * count or shoff - end < names.len or shoff - end >= names.len + 8)
-        return error.InvalidSections;
-    if (!std.mem.eql(u8, bytes[@intCast(end)..][0..names.len], names)) return error.InvalidSections;
-    const table = bytes[@intCast(shoff)..];
-    const size = get(u64, table, 64 + 32);
-    if (size == 0 or size > end - start or (size == end - start) != (count == 3)) return error.InvalidSections;
-
-    // Compare every field, including ranges, section types, flags and name indices.
-    var expected = std.mem.zeroes([4 * 64]u8);
-    const text_end: usize = @intCast(start + size);
-    sections(expected[0..table.len], text_end, @intCast(end));
-    if (!std.mem.eql(u8, table, expected[0..table.len])) return error.InvalidSections;
-    return .{ .entry = ENTRY_VADDR, .phnum = 1, .shnum = count, .text_offset = start, .text_size = size, .wx_clean = true };
-}
-
-/// Offset is the start of a trailing disp32. Target is a global byte
-/// offset or symbol index. Calls through imports use FF 15, not E8.
-pub const Patch = struct { offset: u32, target: u32 };
-/// Code includes process startup and resolved internal references.
-/// Literal bytes immediately follow the code.
+pub const DataPointer = @import("common.zig").DataPointer;
+/// Where the code refers to something. On x86-64 `offset` names a trailing disp32, and the instruction of
+/// an import reads its slot: 48 8B 05 or FF 15. On arm64 it names the first of four instructions that leave an address in `rd`.
+/// `target` is an offset in the globals, the number of an import or the number of a thread-local.
+/// For a thread-local on x86-64 `offset` names the first of `thread_site` bytes.
+pub const Patch = struct { offset: u32, target: u32, rd: u5 = 0 };
+/// Internal references are resolved. The literals follow the code at once.
 pub const LinkInput = struct {
     code: []const u8,
     rodata: []const u8 = "",
     globals: []const u8 = "",
+    globals_alignment: u32 = 1,
     entry_offset: u32 = 0,
     global_patches: []const Patch = &.{},
     extern_patches: []const Patch = &.{},
@@ -168,626 +28,669 @@ pub const LinkInput = struct {
     /// In order of `at`. An image offset counts through `code` and then `rodata`.
     data_pointers: []const DataPointer = &.{},
     threads: ssa.Threads = .{},
-    /// The offset is the first of the site's `x86_64.thread_site` bytes, the target a thread-local's number.
     thread_patches: []const Patch = &.{},
 };
-pub const DataPointer = @import("common.zig").DataPointer;
-const interp = "/lib64/ld-linux-x86-64.so.2\x00";
-const libs = "\x00libc.so.6\x00libpthread.so.0\x00libm.so.6\x00";
-const strings = names ++ ".data\x00.interp\x00.dynstr\x00.dynsym\x00.hash\x00.rela.dyn\x00.got\x00.dynamic\x00.tdata\x00.tbss\x00.start\x00";
-const limit = std.math.maxInt(i32);
-fn aligned(n: usize) usize {
-    return std.mem.alignForward(usize, n, 8);
+
+const base: u64 = 0x400000;
+/// Bounds every distance, so that each fits a signed 32-bit displacement.
+const limit = std.math.maxInt(i32) - (1 << 20);
+
+pub const Machine = enum {
+    x86_64,
+    aarch64,
+
+    const Facts = struct {
+        number: elf.EM,
+        /// The largest page that a kernel for the machine uses.
+        page: u32,
+        loader: []const u8,
+        /// The relocation that fills a slot with the address of a symbol.
+        glob_dat: u32,
+    };
+    fn facts(m: Machine) Facts {
+        return switch (m) {
+            .x86_64 => .{ .number = .X86_64, .page = 4096, .loader = "/lib64/ld-linux-x86-64.so.2\x00", .glob_dat = 6 },
+            .aarch64 => .{ .number = .AARCH64, .page = 65536, .loader = "/lib/ld-linux-aarch64.so.1\x00", .glob_dat = 1025 },
+        };
+    }
+};
+
+/// What a site needs: the address of data, the address that the loader left in a slot,
+/// or the address of a thread-local, whose distance from the thread pointer is known.
+const Site = enum {
+    data,
+    slot,
+    thread,
+
+    fn len(s: Site, m: Machine) usize {
+        return switch (m) {
+            .x86_64 => switch (s) {
+                .data, .slot => 4,
+                .thread => thread_site,
+            },
+            .aarch64 => switch (s) {
+                .data, .slot, .thread => 16,
+            },
+        };
+    }
+
+    /// `at` is the site's address. `target` is an address, or the distance from the thread pointer.
+    fn write(s: Site, m: Machine, out: []u8, rd: u5, at: u64, target: i64) error{ThreadLocalsTooLarge}!void {
+        switch (m) {
+            .x86_64 => switch (s) {
+                .data, .slot => put(i32, out, 0, @intCast(target - @as(i64, @intCast(at + 4)))),
+                .thread => {
+                    @memcpy(out[0..12], "\x64\x48\x8b\x04\x25\x00\x00\x00\x00\x48\x8d\x80"); // mov rax, fs:0; lea rax, [rax + target]
+                    put(i32, out, 12, @intCast(target));
+                    @memcpy(out[16..], "\x66\x0f\x1f\x84\x00\x00\x00\x00\x00\x90"); // nop
+                },
+            },
+            .aarch64 => {
+                const low: u12 = @truncate(@as(u64, @bitCast(target)));
+                const words: [4]u32 = switch (s) {
+                    .data => .{ page(rd, at, @intCast(target)), enc.addImm(rd, rd, low, false), enc.NOP, enc.NOP },
+                    .slot => .{ page(rd, at, @intCast(target)), enc.ldr64Imm(rd, rd, low >> 3), enc.NOP, enc.NOP },
+                    // R_AARCH64_TLSLE_ADD_TPREL_HI12 and _LO12_NC reach 16 MiB.
+                    .thread => .{
+                        mrs_tpidr | @as(u32, rd),
+                        enc.addImm(rd, rd, std.math.cast(u12, target >> 12) orelse return error.ThreadLocalsTooLarge, true),
+                        enc.addImm(rd, rd, low, false),
+                        enc.NOP,
+                    },
+                };
+                for (words, 0..) |word, i| put(u32, out, 4 * i, word);
+            },
+        }
+    }
+};
+const mrs_tpidr = 0xD53B_D040;
+const msr_tpidr = 0xD51B_D040;
+fn page(rd: u5, at: u64, target: u64) u32 {
+    return enc.adrp(rd, @intCast(@as(i64, @intCast(target >> 12)) - @as(i64, @intCast(at >> 12))));
 }
-fn program(b: []u8, t: u32, f: u32, o: usize, n: usize, a: usize) void {
-    put(u32, b, 0, t);
-    put(u32, b, 4, f);
-    put(u64, b, 8, o);
-    put(u64, b, 16, BASE_VADDR + o);
-    put(u64, b, 24, BASE_VADDR + o);
-    put(u64, b, 32, n);
-    put(u64, b, 40, n);
-    put(u64, b, 48, a);
+
+fn put(comptime T: type, bytes: []u8, at: usize, value: T) void {
+    std.mem.writeInt(T, bytes[at..][0..@sizeOf(T)], value, .little);
 }
-fn shdr(b: []u8, comptime name: []const u8, t: u32, f: u64, o: usize, n: usize, a: usize, e: usize, link: u32, info: u32) void {
-    section(b, comptime std.mem.find(u8, strings, name).?, f, o, n);
-    put(u32, b, 4, t);
-    put(u32, b, 40, link);
-    put(u32, b, 44, info);
-    put(u64, b, 48, a);
-    put(u64, b, 56, e);
+/// The fields of a record one after the other, each of its own size.
+fn record(bytes: []u8, start: usize, fields: anytype) void {
+    var at = start;
+    inline for (fields) |field| {
+        put(@TypeOf(field), bytes, at, field);
+        at += @sizeOf(@TypeOf(field));
+    }
 }
-fn record(b: anytype, o: usize, v: []const u8) !void {
-    if (@TypeOf(b) == []u8) @memcpy(b[o..][0..v.len], v) else if (!std.mem.eql(u8, b[o..][0..v.len], v)) return error.InvalidMetadata;
-}
-/// The loader copies `template` bytes, the last of the data, below each thread's pointer and clears the rest.
+
+/// Every thread has one block, which starts as the last bytes of the globals with zeros after them.
 const Tls = struct {
-    template: usize,
-    size: usize,
-    alignment: usize,
-    /// From the start of the block to the thread pointer.
-    fn below(t: Tls) usize {
-        return std.mem.alignForward(usize, t.size, t.alignment);
+    template: u32,
+    size: u32,
+    alignment: u32,
+
+    /// From the thread pointer to the block. The ABI says so: the block of an executable ends at
+    /// the pointer on x86-64, and starts after the pointer's own two words on arm64.
+    fn fromPointer(t: Tls, m: Machine) i64 {
+        return switch (m) {
+            .x86_64 => -@as(i64, std.mem.alignForward(u32, t.size, t.alignment)),
+            .aarch64 => @max(16, t.alignment),
+        };
     }
 };
-/// Without a loader the image makes the first thread's block itself. Then it goes to the program's entry
-/// with the stack pointer and the zero in rdx that the kernel gave. A program that starts more threads
-/// without a libc gives each its own block, as PT_TLS describes it.
-const start_message = "no memory for the thread-locals of the first thread\n";
-const start_exit = "\xbf\x02\x00\x00\x00" ++ // mov edi, stderr
-    "\x48\x8d\x35\x18\x00\x00\x00" ++ // lea rsi, [rip + start_message]
-    "\xba" ++ word(start_message.len) ++ "\xb8" ++ word(SYS_WRITE) ++ "\x0f\x05" ++
-    "\xbf" ++ word(101) ++ "\xb8" ++ word(SYS_EXIT_GROUP) ++ "\x0f\x05";
-const start_len = 88 + start_exit.len + start_message.len;
-fn word(value: u32) *const [4]u8 {
-    return &std.mem.toBytes(std.mem.nativeToLittle(u32, value));
-}
-fn startCode(l: Layout, t: Tls, entry: usize) [start_len]u8 {
-    // What a thread pointer's own memory holds: its address first, the rest zeros.
-    const thread_len = 64;
-    var out: [start_len]u8 = undefined;
-    const mapped = "\x31\xff" ++ // xor edi, edi
-        "\xbe????" ++ // mov esi, length
-        "\xba" ++ word(3) ++ // mov edx, READ|WRITE
-        "\x41\xba" ++ word(0x22) ++ // mov r10d, PRIVATE|ANONYMOUS
-        "\x49\x83\xc8\xff\x45\x31\xc9" ++ // or r8, -1; xor r9d, r9d
-        "\xb8" ++ word(9) ++ "\x0f\x05" ++ // mmap
-        "\x48\x85\xc0\x78\x33"; // test rax, rax; js failed
-    const copied = "\x48\x89\xc7" ++ // mov rdi, rax
-        "\x48\x8d\x35????" ++ // lea rsi, [rip + template]
-        "\xb9????\xf3\x48\xa5" ++ // mov ecx, words; rep movsq
-        "\x48\x8d\xb0????" ++ // lea rsi, [rax + below]
-        "\x48\x89\x36"; // mov [rsi], rsi
-    const entered = "\xbf" ++ word(0x1002) ++ // mov edi, ARCH_SET_FS
-        "\xb8" ++ word(158) ++ "\x0f\x05" ++ // arch_prctl
-        "\x85\xc0\x75\x07" ++ // test eax, eax; jnz failed
-        "\x31\xd2\xe9????"; // xor edx, edx; jmp entry
-    comptime std.debug.assert(mapped.len + copied.len + entered.len == 88);
-    @memcpy(&out, mapped ++ copied ++ entered ++ start_exit ++ start_message);
-    put(u32, &out, 3, @intCast(t.below() + thread_len));
-    const template = l.data + l.ds - t.template;
-    put(i32, &out, mapped.len + 6, @intCast(@as(i64, @intCast(template)) - @as(i64, @intCast(l.start + mapped.len + 10))));
-    // Whole words: `ssa.Threads.template` says so.
-    put(u32, &out, mapped.len + 11, @intCast(t.template / 8));
-    put(u32, &out, mapped.len + 21, @intCast(t.below()));
-    put(i32, &out, 84, @intCast(@as(i64, @intCast(l.text + entry)) - @as(i64, @intCast(l.start + 88))));
-    return out;
-}
+
+/// The code that the kernel or the loader enters. All addresses are final.
+const Start = struct {
+    at: u64 = base,
+    main: u64 = base,
+    /// The slot of `__libc_start_main`. Then a loader made the first thread's block.
+    libc: ?u64 = null,
+    tls: ?Tls = null,
+    template: u64 = base,
+
+    const message = "no memory for the thread-locals of the first thread\n";
+    const Code = struct {
+        at: u64,
+        bytes: [512]u8 = undefined,
+        len: usize = 0,
+        entry: usize = 0,
+
+        fn here(c: *const Code) u64 {
+            return c.at + c.len;
+        }
+        fn add(c: *Code, v: []const u8) void {
+            @memcpy(c.bytes[c.len..][0..v.len], v);
+            c.len += v.len;
+        }
+        /// An opcode with an immediate.
+        fn imm(c: *Code, op: []const u8, value: u32) void {
+            c.add(op);
+            put(u32, &c.bytes, c.len, value);
+            c.len += 4;
+        }
+        /// An opcode with a displacement to `target`.
+        fn rel(c: *Code, op: []const u8, target: u64) void {
+            const end: i64 = @intCast(c.here() + op.len + 4);
+            c.imm(op, @bitCast(@as(i32, @intCast(@as(i64, @intCast(target)) - end))));
+        }
+        fn words(c: *Code, list: []const u32) void {
+            for (list) |w| c.imm("", w);
+        }
+        fn number(c: *Code, rd: u5, value: u32) void {
+            c.words(&.{ enc.movz(rd, @truncate(value), 0), enc.movk(rd, @intCast(value >> 16), 1) });
+        }
+        fn address(c: *Code, rd: u5, target: u64) void {
+            c.words(&.{ page(rd, c.here(), target), enc.addImm(rd, rd, @truncate(target), false) });
+        }
+        /// In instructions.
+        fn distance(c: *const Code, target: u64) i64 {
+            return @divExact(@as(i64, @intCast(target)) - @as(i64, @intCast(c.here())), 4);
+        }
+    };
+
+    /// Its length does not depend on the addresses.
+    fn code(s: Start, m: Machine) Code {
+        var c: Code = .{ .at = s.at };
+        const own = s.libc == null and s.tls != null;
+        if (own) c.add(message ++ @as([std.mem.alignForward(usize, message.len, 16) - message.len]u8, @splat(0)));
+        switch (m) {
+            .x86_64 => s.intel(&c, own),
+            .aarch64 => s.arm(&c, own),
+        }
+        return c;
+    }
+
+    fn intel(s: Start, c: *Code, own: bool) void {
+        const syscall = "\x0f\x05";
+        const write = 1;
+        const mmap = 9;
+        const arch_prctl = 158;
+        const exit_group = 231;
+        const failed = c.here();
+        if (own) {
+            c.imm("\xbf", 2); // mov edi, stderr
+            c.rel("\x48\x8d\x35", s.at); // lea rsi, [rip + message]
+            c.imm("\xba", message.len); // mov edx
+            c.imm("\xb8", write); // mov eax
+            c.add(syscall);
+            c.imm("\xbf", 101);
+            c.imm("\xb8", exit_group);
+            c.add(syscall);
+        }
+        c.entry = c.len;
+        c.add("\x31\xed"); // xor ebp, ebp
+        if (s.libc) |slot| {
+            c.add("\x49\x89\xd1" ++ // mov r9, rdx: what the loader wants to run at exit
+                "\x5e\x48\x89\xe2" ++ // pop rsi; mov rdx, rsp: the arguments
+                "\x48\x83\xe4\xf0\x50\x54" ++ // and rsp, -16; push rax; push rsp: the stack's end
+                "\x45\x31\xc0\x31\xc9"); // xor r8d, r8d; xor ecx, ecx: no init and fini
+            c.rel("\x48\x8d\x3d", s.main); // lea rdi, [rip + main]
+            c.rel("\xff\x15", slot); // call [rip + slot]
+            return c.add("\xf4"); // hlt
+        }
+        c.add("\x48\x89\xe3"); // mov rbx, rsp
+        if (s.tls) |t| {
+            const below: u32 = @intCast(-t.fromPointer(.x86_64));
+            c.add("\x31\xff"); // xor edi, edi
+            // The thread pointer's own memory holds its address first, then zeros.
+            c.imm("\xbe", below + 64); // mov esi
+            c.imm("\xba", 3); // mov edx, READ|WRITE
+            c.imm("\x41\xba", 0x22); // mov r10d, PRIVATE|ANONYMOUS
+            c.add("\x49\x83\xc8\xff\x45\x31\xc9"); // or r8, -1; xor r9d, r9d
+            c.imm("\xb8", mmap);
+            c.add(syscall ++ "\x48\x85\xc0"); // test rax, rax
+            c.rel("\x0f\x88", failed); // js
+            c.add("\x48\x89\xc7"); // mov rdi, rax
+            c.rel("\x48\x8d\x35", s.template); // lea rsi, [rip + template]
+            c.imm("\xb9", t.template / 8); // mov ecx
+            c.add("\xf3\x48\xa5"); // rep movsq
+            c.imm("\x48\x8d\xb0", below); // lea rsi, [rax + below]
+            c.add("\x48\x89\x36"); // mov [rsi], rsi
+            c.imm("\xbf", 0x1002); // mov edi, ARCH_SET_FS
+            c.imm("\xb8", arch_prctl);
+            c.add(syscall ++ "\x85\xc0"); // test eax, eax
+            c.rel("\x0f\x85", failed); // jnz
+        }
+        c.add("\x48\x8b\x3b" ++ // mov rdi, [rbx]
+            "\x48\x8d\x73\x08" ++ // lea rsi, [rbx + 8]
+            "\x48\x8d\x54\xfe\x08"); // lea rdx, [rsi + rdi * 8 + 8]
+        c.rel("\xe8", s.main);
+        c.add("\x89\xc7"); // mov edi, eax
+        c.imm("\xb8", exit_group);
+        c.add(syscall ++ "\x0f\x0b"); // ud2
+    }
+
+    fn arm(s: Start, c: *Code, own: bool) void {
+        const svc = enc.svc(0);
+        const sp = 31;
+        const write = 64;
+        const exit_group = 94;
+        const mmap = 222;
+        const failed = c.here();
+        if (own) {
+            c.address(1, s.at);
+            c.words(&.{
+                enc.movz(0, 2, 0),
+                enc.movz(2, message.len, 0),
+                enc.movz(8, write, 0),
+                svc,
+                enc.movz(0, 101, 0),
+                enc.movz(8, exit_group, 0),
+                svc,
+                enc.brk(1),
+            });
+        }
+        c.entry = c.len;
+        c.words(&.{ enc.movz(29, 0, 0), enc.movz(30, 0, 0) });
+        if (s.libc) |slot| {
+            c.words(&.{
+                enc.movReg(5, 0), // what the loader wants to run at exit
+                enc.ldr64Imm(1, sp, 0),
+                enc.addImm(2, sp, 8, false),
+                enc.movz(3, 0, 0), // no init and fini
+                enc.movz(4, 0, 0),
+                enc.addImm(6, sp, 0, false), // the stack's end
+            });
+            c.address(0, s.main);
+            c.words(&.{ page(16, c.here(), slot), enc.ldr64Imm(16, 16, @as(u12, @truncate(slot)) >> 3) });
+            return c.words(&.{ enc.blr(16), enc.brk(1) });
+        }
+        c.words(&.{enc.addImm(19, sp, 0, false)});
+        if (s.tls) |t| {
+            const above: u32 = @intCast(t.fromPointer(.aarch64));
+            c.number(1, above + t.size);
+            c.words(&.{
+                enc.movz(0, 0, 0),
+                enc.movz(2, 3, 0), // READ|WRITE
+                enc.movz(3, 0x22, 0), // PRIVATE|ANONYMOUS
+                enc.movn(4, 0, 0),
+                enc.movz(5, 0, 0),
+                enc.movz(8, mmap, 0),
+                svc,
+                enc.lsrImm(9, 0, 63),
+            });
+            c.words(&.{enc.cbnz(9, @intCast(c.distance(failed)))});
+            // A page is aligned enough for the pointer.
+            c.words(&.{ msr_tpidr | 0, enc.addImm(0, 0, @intCast(above >> 12), true), enc.addImm(0, 0, @truncate(above), false) });
+            if (t.template != 0) {
+                c.address(1, s.template);
+                c.number(2, t.template / 8);
+                c.words(&.{
+                    0xF840_8423, // ldr x3, [x1], #8
+                    0xF800_8403, // str x3, [x0], #8
+                    enc.subImm(2, 2, 1, false),
+                    enc.cbnz(2, -3),
+                });
+            }
+        }
+        c.words(&.{
+            enc.ldr64Imm(0, 19, 0),
+            enc.addImm(1, 19, 8, false),
+            enc.addRegLsl(2, 1, 0, 3),
+            enc.addImm(2, 2, 8, false),
+        });
+        c.words(&.{enc.bl(@intCast(c.distance(s.main)))});
+        c.words(&.{ enc.movz(8, exit_group, 0), svc, enc.brk(1) });
+    }
+};
+
+/// Shared libraries by what a program imports. Every program with imports needs the first.
+const Library = struct {
+    file: []const u8,
+    prefixes: []const []const u8 = &.{},
+    /// Alone, or with the suffix of `float` or `long double`.
+    names: []const u8 = "",
+
+    fn has(l: Library, symbol: []const u8) bool {
+        for (l.prefixes) |p| if (std.mem.startsWith(u8, symbol, p)) return true;
+        var it = std.mem.tokenizeScalar(u8, l.names, ' ');
+        while (it.next()) |name| {
+            const rest = std.mem.cutPrefix(u8, symbol, name) orelse continue;
+            if (rest.len == 0 or std.mem.eql(u8, rest, "f") or std.mem.eql(u8, rest, "l")) return true;
+        }
+        return false;
+    }
+};
+const libraries = [_]Library{
+    .{ .file = "libc.so.6", .prefixes = &.{""} },
+    .{ .file = "libpthread.so.0", .prefixes = &.{ "pthread_", "sem_" } },
+    .{ .file = "libm.so.6", .names = "sin cos tan asin acos atan atan2 sinh cosh tanh acosh asinh atanh exp exp2 expm1 log log2 log10 log1p pow sqrt cbrt hypot fabs ceil floor round trunc fdim fmod remainder fma copysign frexp ldexp modf scalbn erf erfc tgamma lgamma rint nearbyint lround llround fmin fmax nextafter sincos" },
+    .{ .file = "libgcc_s.so.1", .prefixes = &.{"_Unwind_"} },
+};
+
+/// In the order of the image and of the section headers. An empty one gets no header.
+const Section = enum {
+    interp,
+    dynstr,
+    dynsym,
+    hash,
+    rela,
+    start,
+    text,
+    rodata,
+    tdata,
+    tbss,
+    got,
+    dynamic,
+    data,
+    bss,
+    shstrtab,
+
+    const Row = struct { name: []const u8, kind: u32 = elf.SHT_PROGBITS, flags: u64 = elf.SHF_ALLOC, entry: u64 = 0, link: ?Section = null };
+    fn row(s: Section) Row {
+        const write = elf.SHF_ALLOC | elf.SHF_WRITE;
+        return switch (s) {
+            .interp => .{ .name = ".interp" },
+            .dynstr => .{ .name = ".dynstr", .kind = elf.SHT_STRTAB },
+            .dynsym => .{ .name = ".dynsym", .kind = elf.SHT_DYNSYM, .entry = 24, .link = .dynstr },
+            .hash => .{ .name = ".hash", .kind = elf.SHT_HASH, .entry = 4, .link = .dynsym },
+            .rela => .{ .name = ".rela.dyn", .kind = elf.SHT_RELA, .entry = 24, .link = .dynsym },
+            .start => .{ .name = ".start", .flags = elf.SHF_ALLOC | elf.SHF_EXECINSTR },
+            .text => .{ .name = ".text", .flags = elf.SHF_ALLOC | elf.SHF_EXECINSTR },
+            .rodata => .{ .name = ".rodata" },
+            .tdata => .{ .name = ".tdata", .flags = write | elf.SHF_TLS },
+            .tbss => .{ .name = ".tbss", .kind = elf.SHT_NOBITS, .flags = write | elf.SHF_TLS },
+            .got => .{ .name = ".got", .flags = write, .entry = 8 },
+            .dynamic => .{ .name = ".dynamic", .kind = elf.SHT_DYNAMIC, .flags = write, .entry = 16, .link = .dynstr },
+            .data => .{ .name = ".data", .flags = write },
+            .bss => .{ .name = ".bss", .kind = elf.SHT_NOBITS, .flags = write },
+            .shstrtab => .{ .name = ".shstrtab", .kind = elf.SHT_STRTAB, .flags = 0 },
+        };
+    }
+};
+const section_names = blk: {
+    var out: []const u8 = "\x00";
+    for (std.enums.values(Section)) |s| out = out ++ s.row().name ++ "\x00";
+    break :blk out;
+};
+
 const Layout = struct {
-    tls: ?Tls,
-    ph: u16,
-    text: usize,
-    ro: usize,
-    ip: usize,
-    /// Of `startCode`, or the end of the read-only data.
-    start: usize,
-    str: usize,
-    sz: usize,
-    sym: usize,
-    hash: usize,
-    rela: usize,
-    rx: usize,
-    data: usize,
-    ds: usize,
-    got: usize,
-    dyn: usize,
+    const Place = struct { at: usize = 0, len: usize = 0, alignment: usize = 1 };
+    page: usize,
+    places: std.EnumArray(Section, Place) = .initFill(.{}),
+    /// In the file.
     end: usize,
-    sh: usize,
-    count: u16,
-    n: usize,
-    len: usize,
-    fn init(code: usize, r: usize, ds: usize, n: usize, sz: usize, tls: ?Tls) !Layout {
-        if (code == 0) return error.EmptyImage;
-        if (@max(code, r, ds, n, sz) > limit) return error.ImageTooLarge;
-        const d = n != 0;
-        if (tls) |t| {
-            if (t.template > ds or t.template > t.size or t.template % 8 != 0 or t.size > limit - 4096 - 64) return error.UnsupportedThreadLocal;
-            // The start code relies on a page being aligned enough.
-            if (t.alignment == 0 or t.alignment > 4096 or !std.math.isPowerOfTwo(t.alignment)) return error.UnsupportedThreadLocal;
-        }
-        const ph: u16 = if (d) 4 + @as(u16, @intFromBool(tls != null)) else if (tls != null) 3 else if (ds != 0) 2 else 1;
-        const text: usize = std.mem.alignForward(usize, 64 + 56 * ph, 16);
-        const ro = text + code;
-        const ip = ro + r;
-        const str = ip + interp.len;
-        const sym = aligned(str + sz);
-        const hash = sym + 24 * (n + 1);
-        const rela = aligned(hash + 4 * (n + 4));
-        const own = !d and tls != null;
-        const begin = if (own) std.mem.alignForward(usize, ip, 16) else ip;
-        const rx = if (d) rela + 24 * n else if (own) begin + start_len else ip;
-        const data = if (ph > 1) std.mem.alignForward(usize, rx, 4096) else rx;
-        const got = aligned(data + ds);
-        const dyn = got + 8 * n;
-        const end = if (d) dyn + 192 else data + ds;
-        const sh = aligned(end + strings.len);
-        const count: u16 = if (own) 8 else if (tls != null) 14 else if (d) 12 else 5;
-        const len = sh + 64 * count + 4;
-        if (len > limit) return error.ImageTooLarge;
-        return .{ .tls = tls, .ph = ph, .text = text, .ro = ro, .ip = ip, .start = begin, .str = str, .sz = sz, .sym = sym, .hash = hash, .rela = rela, .rx = rx, .data = data, .ds = ds, .got = got, .dyn = dyn, .end = end, .sh = sh, .count = count, .n = n, .len = len };
+
+    fn add(l: *Layout, s: Section, len: usize, alignment: usize) error{ImageTooLarge}!void {
+        l.end = std.mem.alignForward(usize, l.end, alignment);
+        l.places.set(s, .{ .at = l.end, .len = len, .alignment = alignment });
+        if (s.row().kind != elf.SHT_NOBITS) l.end += len;
+        if (l.end > limit) return error.ImageTooLarge;
+    }
+    fn at(l: *const Layout, s: Section) usize {
+        return l.places.get(s).at;
+    }
+    /// The writable part maps the file one page further, so its first page can start with the end of the code.
+    fn address(l: *const Layout, s: Section) u64 {
+        const flags = s.row().flags;
+        if (flags == 0) return 0;
+        return base + l.at(s) + if (flags & elf.SHF_WRITE != 0) l.page else 0;
     }
 };
-// Generate or compare the same canonical headers and loader records.
-fn metadata(b: anytype, l: Layout, entry: usize) !void {
-    var h = std.mem.zeroes([352]u8);
-    @memcpy(h[0..16], ident);
-    put(u16, &h, 16, ET_EXEC);
-    put(u16, &h, 18, EM_X86_64);
-    put(u32, &h, 20, 1);
-    put(u64, &h, 24, BASE_VADDR + if (l.count == 8) l.start else l.text + entry);
-    put(u64, &h, 32, 64);
-    put(u64, &h, 40, l.sh);
-    put(u16, &h, 52, 64);
-    put(u16, &h, 54, 56);
-    put(u16, &h, 56, l.ph);
-    put(u16, &h, 58, 64);
-    put(u16, &h, 60, l.count);
-    put(u16, &h, 62, l.count - 1);
-    const load: usize = if (l.n != 0) 120 else 64;
-    if (l.n != 0) program(h[64..], 3, PF_R, l.ip, interp.len, 1);
-    program(h[load..], PT_LOAD, 5, 0, l.rx, 4096);
-    if (l.ph > 1) program(h[load + 56 ..], PT_LOAD, 6, l.data, l.end - l.data, 4096);
-    if (l.n != 0) program(h[232..], 2, 6, l.dyn, 192, 8);
-    const template = if (l.tls) |t| t.template else 0;
-    const tdata = l.data + l.ds - template;
-    if (l.tls) |t| {
-        const at = 64 + 56 * @as(usize, l.ph - 1);
-        program(h[at..], 7, PF_R, tdata, template, t.alignment);
-        put(u64, &h, at + 40, t.size);
-    }
-    try record(b, 0, h[0..l.text]);
-    var s = std.mem.zeroes([896]u8);
-    shdr(s[64..], ".text", 1, 6, l.text, l.ro - l.text, 16, 0, 0, 0);
-    shdr(s[128..], ".rodata", 1, 2, l.ro, l.ip - l.ro, 1, 0, 0, 0);
-    shdr(s[192..], ".data", 1, 3, l.data, l.ds - template, 1, 0, 0, 0);
-    shdr(s[64 * (l.count - 1) ..], ".shstrtab", 3, 0, l.end, strings.len, 1, 0, 0, 0);
-    if (l.n != 0) {
-        shdr(s[256..], ".interp", 1, 2, l.ip, interp.len, 1, 0, 0, 0);
-        shdr(s[320..], ".dynstr", 3, 2, l.str, l.sz, 1, 0, 0, 0);
-        shdr(s[384..], ".dynsym", 11, 2, l.sym, l.hash - l.sym, 8, 24, 5, 1);
-        shdr(s[448..], ".hash", 5, 2, l.hash, 4 * (l.n + 4), 4, 4, 6, 0);
-        shdr(s[512..], ".rela.dyn", 4, 2, l.rela, 24 * l.n, 8, 24, 6, 9);
-        shdr(s[576..], ".got", 1, 3, l.got, 8 * l.n, 8, 8, 0, 0);
-        shdr(s[640..], ".dynamic", 6, 3, l.dyn, 192, 8, 16, 5, 0);
-        try dynamic(b, l);
-    }
-    if (l.tls) |t| {
-        if (l.n == 0) {
-            shdr(s[256..], ".start", 1, 6, l.start, start_len, 16, 0, 0, 0);
-            try record(b, l.start, &startCode(l, t, entry));
-        }
-        const at = 64 * @as(usize, l.count - 3);
-        shdr(s[at..], ".tdata", 1, 0x403, tdata, template, t.alignment, 0, 0, 0);
-        shdr(s[at + 64 ..], ".tbss", 8, 0x403, l.data + l.ds, t.size - template, 8, 0, 0, 0);
-    }
-    try record(b, l.end, strings);
-    try record(b, l.sh, s[0 .. 64 * l.count]);
-}
-fn isMath(name: []const u8) bool {
-    var it = std.mem.tokenizeScalar(u8, "sin cos tan asin acos atan atan2 sinh cosh tanh acosh asinh atanh exp exp2 expm1 log log2 log10 log1p pow sqrt cbrt hypot fabs ceil floor round trunc fmod remainder fma copysign frexp ldexp modf scalbn erf erfc tgamma lgamma rint nearbyint lround llround fmin fmax nextafter sincos", ' ');
-    while (it.next()) |base| {
-        if (std.mem.eql(u8, name, base) or (name.len == base.len + 1 and (name[base.len] == 'f' or name[base.len] == 'l') and std.mem.startsWith(u8, name, base))) return true;
-    }
-    return false;
-}
-fn dynamic(b: anytype, l: Layout) !void {
-    try record(b, l.ip, interp);
-    if (l.sz < libs.len) return error.InvalidStrings;
-    try record(b, l.str, libs);
-    try record(b, l.sym, &@as([24]u8, @splat(0)));
-    // SysV hash with one bucket chaining all undefined symbols.
-    var hash = std.mem.zeroes([16]u8);
-    put(u32, &hash, 0, 1);
-    put(u32, &hash, 4, @intCast(l.n + 1));
-    put(u32, &hash, 8, 1);
-    try record(b, l.hash, &hash);
-    var pos: usize = libs.len;
-    var pthread = false;
-    var math = false;
-    for (0..l.n) |i| {
-        const tail = b[l.str + pos .. l.str + l.sz];
-        const len = std.mem.findScalar(u8, tail, 0) orelse return error.InvalidStrings;
-        if (len == 0) return error.InvalidStrings;
-        const name = tail[0..len];
-        pthread = pthread or std.mem.startsWith(u8, name, "pthread_") or std.mem.startsWith(u8, name, "sem_");
-        math = math or isMath(name);
-        var sym = std.mem.zeroes([24]u8);
-        put(u32, &sym, 0, @intCast(pos));
-        sym[4] = 0x10;
-        try record(b, l.sym + 24 * (i + 1), &sym);
-        pos += len + 1;
-        var chain: [4]u8 = undefined;
-        put(u32, &chain, 0, if (i + 1 == l.n) 0 else @intCast(i + 2));
-        try record(b, l.hash + 16 + 4 * i, &chain);
-        var rel = std.mem.zeroes([24]u8);
-        put(u64, &rel, 0, BASE_VADDR + l.got + 8 * i);
-        put(u64, &rel, 8, ((i + 1) << 32) | 6); // R_X86_64_GLOB_DAT
-        try record(b, l.rela + 24 * i, &rel);
-        try record(b, l.got + 8 * i, &@as([8]u8, @splat(0)));
-    }
-    if (pos != l.sz) return error.InvalidStrings;
-    var tags = std.mem.zeroes([192]u8);
-    const pairs = [_][2]usize{ .{ 1, 1 }, .{ 4, BASE_VADDR + l.hash }, .{ 5, BASE_VADDR + l.str }, .{ 6, BASE_VADDR + l.sym }, .{ 10, l.sz }, .{ 11, 24 }, .{ 7, BASE_VADDR + l.rela }, .{ 8, 24 * l.n }, .{ 9, 24 }, .{ 1, 11 }, .{ 1, 27 } };
-    var at: usize = 0;
-    for (pairs, 0..) |pair, i| {
-        if ((i == 9 and !pthread) or (i == 10 and !math)) continue;
-        put(u64, &tags, at, pair[0]);
-        put(u64, &tags, at + 8, pair[1]);
-        at += 16;
-    }
-    try record(b, l.dyn, &tags);
-}
-pub fn emitLinkedExecutable(a: Allocator, input: LinkInput) ![]u8 {
+
+pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
+    const facts = machine.facts();
+    const linked = input.extern_syms.len != 0;
     if (input.entry_offset >= input.code.len) return error.InvalidEntryFn;
-    var sz: usize = libs.len;
-    for (input.extern_syms) |name| {
-        if (name.len >= limit - sz) return error.ImageTooLarge;
-        if ((try @import("../ir/ssa/mod.zig").Import.parse(name)).library != null) return error.UnsupportedLibrary;
-        sz += name.len + 1;
-    }
-    const l = try Layout.init(input.code.len, input.rodata.len, input.globals.len, input.extern_syms.len, sz, if (input.threads.offsets.len == 0) null else .{
+    for ([_]usize{ input.code.len, input.rodata.len, input.globals.len, input.extern_syms.len, input.threads.size }) |n| if (n > limit) return error.ImageTooLarge;
+    if (!ssa.Module.validGlobalAlignment(input.globals_alignment)) return error.InvalidGlobalAlignment;
+    const tls: ?Tls = if (input.threads.offsets.len == 0) null else .{
         .template = try input.threads.template(input.globals.len),
         .size = input.threads.size,
         .alignment = input.threads.alignment,
-    });
-    const b = try a.alloc(u8, l.len);
-    errdefer a.free(b);
-    @memset(b, 0);
-    @memcpy(b[l.text..l.ro], input.code);
-    @memcpy(b[l.ro..l.ip], input.rodata);
-    @memcpy(b[l.data..][0..l.ds], input.globals);
-    var pos = l.str + libs.len;
-    for (input.extern_syms) |name| {
-        @memcpy(b[pos..][0..name.len], name);
-        pos += name.len + 1;
+    };
+    // Thread-locals do not lie among the globals, only the bytes that they start from.
+    const globals = input.globals[0..if (tls != null) input.threads.at else input.globals.len];
+    // The kernel clears what follows the filled bytes.
+    var filled = std.mem.trimEnd(u8, globals, "\x00").len;
+    for (input.data_pointers) |p| {
+        const end = @as(usize, p.at) + 8;
+        if (end > input.globals.len or (p.at < globals.len and end > globals.len)) return error.InvalidPatch;
+        if (p.at < globals.len) filled = @max(filled, end);
     }
-    inline for (.{ false, true }) |ext| {
-        for (if (ext) input.extern_patches else input.global_patches) |p| {
-            const o = l.text + p.offset;
-            if (o + 4 > l.ro or p.target >= (if (ext) l.n else l.ds)) return error.InvalidPatch;
-            const target = if (ext) l.got + 8 * @as(usize, p.target) else l.data + p.target;
-            put(i32, b, o, @intCast(target - (o + 4)));
+
+    // The start code has the last import.
+    const imports = if (linked) input.extern_syms.len + 1 else 0;
+    var strings: std.ArrayList(u8) = .empty;
+    defer strings.deinit(a);
+    const symbols = try a.alloc(u32, imports);
+    defer a.free(symbols);
+    var tags: std.ArrayList([2]u64) = .empty;
+    defer tags.deinit(a);
+    if (linked) {
+        try strings.append(a, 0);
+        for (libraries) |library| {
+            for (input.extern_syms) |s| {
+                if (!library.has(s)) continue;
+                try tags.append(a, .{ elf.DT_NEEDED, strings.items.len });
+                try strings.print(a, "{s}\x00", .{library.file});
+                break;
+            }
+        }
+        for (symbols, 0..) |*slot, i| {
+            const import = try ssa.Import.parse(if (i < input.extern_syms.len) input.extern_syms[i] else "__libc_start_main");
+            if (import.library != null) return error.UnsupportedLibrary;
+            if (import.name.len > limit - strings.items.len) return error.ImageTooLarge;
+            slot.* = @intCast(strings.items.len);
+            try strings.print(a, "{s}\x00", .{import.name});
         }
     }
-    for (input.thread_patches) |p| {
-        const offset = try input.threads.offset(p.target);
-        const o = l.text + p.offset;
-        if (o + thread_site > l.ro) return error.InvalidPatch;
-        // An executable's block ends at the thread pointer, whose own word holds its address.
-        const below = l.tls.?.below() - offset;
-        const site = b[o..][0..thread_site];
-        @memcpy(site[0..12], "\x64\x48\x8b\x04\x25\x00\x00\x00\x00\x48\x8d\x80"); // mov rax, fs:0; lea rax, [rax - below]
-        put(i32, site, 12, -@as(i32, @intCast(below)));
-        @memcpy(site[16..], "\x66\x0f\x1f\x84\x00\x00\x00\x00\x00\x90"); // nop
+
+    const writable = linked or tls != null or globals.len != 0;
+    const segments: usize = 2 + 2 * @as(usize, @intFromBool(linked)) + @intFromBool(writable) + @intFromBool(tls != null);
+    var l: Layout = .{ .page = facts.page, .end = 64 + 56 * segments };
+    if (linked) {
+        try l.add(.interp, facts.loader.len, 1);
+        try l.add(.dynstr, strings.items.len, 1);
+        try l.add(.dynsym, 24 * (imports + 1), 8);
+        try l.add(.hash, 4 * (imports + 4), 4);
+        try l.add(.rela, 24 * imports, 8);
+    }
+    var start: Start = .{ .tls = tls, .libc = if (linked) base else null };
+    try l.add(.start, start.code(machine).len, 16);
+    // Code generators align literals from the start of the code, at most to this.
+    try l.add(.text, input.code.len, ssa.Module.max_global_alignment);
+    try l.add(.rodata, input.rodata.len, 1);
+    const readable = l.end;
+    if (tls) |t| {
+        try l.add(.tdata, t.template, t.alignment);
+        try l.add(.tbss, t.size - t.template, 1);
+    }
+    if (linked) {
+        const fixed = 9;
+        try l.add(.got, 8 * imports, 8);
+        try l.add(.dynamic, 16 * (tags.items.len + fixed), 8);
+        try tags.appendSlice(a, &[fixed][2]u64{
+            .{ elf.DT_HASH, l.address(.hash) },
+            .{ elf.DT_STRTAB, l.address(.dynstr) },
+            .{ elf.DT_SYMTAB, l.address(.dynsym) },
+            .{ elf.DT_STRSZ, strings.items.len },
+            .{ elf.DT_SYMENT, 24 },
+            .{ elf.DT_RELA, l.address(.rela) },
+            .{ elf.DT_RELASZ, 24 * imports },
+            .{ elf.DT_RELAENT, 24 },
+            .{ elf.DT_NULL, 0 },
+        });
+    }
+    try l.add(.data, filled, input.globals_alignment);
+    try l.add(.bss, globals.len - filled, 1);
+    const loaded = l.end;
+    if (loaded + globals.len > limit) return error.ImageTooLarge;
+    try l.add(.shstrtab, section_names.len, 1);
+    var count: u16 = 1;
+    var numbers: std.EnumArray(Section, u16) = .initFill(0);
+    for (std.enums.values(Section)) |s| if (l.places.get(s).len != 0) {
+        numbers.set(s, count);
+        count += 1;
+    };
+    const table = std.mem.alignForward(usize, l.end, 8);
+
+    const b = try a.alloc(u8, table + 64 * @as(usize, count));
+    errdefer a.free(b);
+    @memset(b, 0);
+    start.at = l.address(.start);
+    start.main = l.address(.text) + input.entry_offset;
+    start.template = l.address(.tdata);
+    if (linked) start.libc = l.address(.got) + 8 * (imports - 1);
+    const code = start.code(machine);
+    std.debug.assert(code.len == l.places.get(.start).len);
+
+    b[0..16].* = "\x7fELF\x02\x01\x01".* ++ @as([9]u8, @splat(0));
+    record(b, 16, .{
+        @as(u16, @backingInt(elf.ET.EXEC)), @as(u16, @backingInt(facts.number)), @as(u32, 1),
+        start.at + code.entry,              @as(u64, 64),                        @as(u64, table),
+        @as(u32, 0),                        @as(u16, 64),                        @as(u16, 56),
+        @as(u16, @intCast(segments)),       @as(u16, 64),                        count,
+        count - 1,
+    });
+    var segment: usize = 64;
+    const Segment = struct { kind: elf.PT, flags: u32, at: usize = 0, address: u64 = 0, file: usize = 0, memory: usize = 0, alignment: u64 };
+    const place = struct {
+        fn of(layout: *const Layout, s: Section) Segment {
+            const p = layout.places.get(s);
+            return .{ .kind = .NULL, .flags = 4, .at = p.at, .address = layout.address(s), .file = p.len, .memory = p.len, .alignment = p.alignment };
+        }
+    }.of;
+    var list: [6]?Segment = @splat(null);
+    if (linked) {
+        list[0] = place(&l, .interp);
+        list[0].?.kind = .INTERP;
+        list[4] = place(&l, .dynamic);
+        list[4].?.kind = .DYNAMIC;
+        list[4].?.flags = 6;
+    }
+    list[1] = .{ .kind = .LOAD, .flags = 5, .address = base, .file = readable, .memory = readable, .alignment = facts.page };
+    if (writable) list[2] = .{ .kind = .LOAD, .flags = 6, .at = readable, .address = base + readable + facts.page, .file = loaded - readable, .memory = loaded - readable + globals.len - filled, .alignment = facts.page };
+    if (tls) |t| {
+        list[3] = place(&l, .tdata);
+        list[3].?.kind = .TLS;
+        list[3].?.memory = t.size;
+    }
+    // Without this the loader gives every thread a stack that can run code.
+    list[5] = .{ .kind = .GNU_STACK, .flags = 6, .alignment = 16 };
+    for (list) |entry| if (entry) |s| {
+        record(b, segment, .{ @as(u32, @backingInt(s.kind)), s.flags, @as(u64, s.at), s.address, s.address, @as(u64, s.file), @as(u64, s.memory), s.alignment });
+        segment += 56;
+    };
+    std.debug.assert(segment == 64 + 56 * segments);
+    var name: u32 = 1;
+    for (std.enums.values(Section)) |s| {
+        const row = s.row();
+        defer name += @intCast(row.name.len + 1);
+        const p = l.places.get(s);
+        if (p.len == 0) continue;
+        record(b, table + 64 * @as(usize, numbers.get(s)), .{
+            name,                                                row.kind,
+            row.flags,                                           l.address(s),
+            @as(u64, p.at),                                      @as(u64, p.len),
+            @as(u32, if (row.link) |to| numbers.get(to) else 0),
+            // The first symbol that is not local.
+            @as(u32, @intFromBool(s == .dynsym)),
+            @as(u64, p.alignment),                               row.entry,
+        });
+    }
+
+    @memcpy(b[l.at(.start)..][0..code.len], code.bytes[0..code.len]);
+    const text = b[l.at(.text)..][0 .. input.code.len + input.rodata.len];
+    @memcpy(text[0..input.code.len], input.code);
+    @memcpy(text[input.code.len..], input.rodata);
+    @memcpy(b[l.at(.data)..][0..filled], globals[0..filled]);
+    if (tls) |t| @memcpy(b[l.at(.tdata)..][0..t.template], input.globals[globals.len..]);
+    @memcpy(b[l.at(.shstrtab)..][0..section_names.len], section_names);
+    if (linked) {
+        @memcpy(b[l.at(.interp)..][0..facts.loader.len], facts.loader);
+        @memcpy(b[l.at(.dynstr)..][0..strings.items.len], strings.items);
+        // One empty bucket: the image exports nothing, and the loader looks here for every symbol of every library.
+        record(b, l.at(.hash), .{ @as(u32, 1), @as(u32, @intCast(imports + 1)) });
+        for (symbols, 0..) |symbol, i| {
+            record(b, l.at(.dynsym) + 24 * (i + 1), .{ symbol, @as(u8, 0x10) }); // global, no type
+            record(b, l.at(.rela) + 24 * i, .{ l.address(.got) + 8 * i, facts.glob_dat, @as(u32, @intCast(i + 1)) });
+        }
+        for (tags.items, 0..) |tag, i| record(b, l.at(.dynamic) + 16 * i, .{ tag[0], tag[1] });
+    }
+
+    for (std.enums.values(Site)) |site| {
+        const len = site.len(machine);
+        for (switch (site) {
+            .data => input.global_patches,
+            .slot => input.extern_patches,
+            .thread => input.thread_patches,
+        }) |p| {
+            if (@as(usize, p.offset) + len > input.code.len) return error.InvalidPatch;
+            // Any other instruction would take the slot for the function.
+            if (site == .slot and machine == .x86_64) {
+                const before = input.code[0..p.offset];
+                if (!std.mem.endsWith(u8, before, "\x48\x8b\x05") and !std.mem.endsWith(u8, before, "\xff\x15")) return error.InvalidPatch;
+            }
+            const target: i64 = switch (site) {
+                .data => if (p.target <= globals.len) @intCast(l.address(.data) + p.target) else return error.InvalidPatch,
+                .slot => if (p.target < input.extern_syms.len) @intCast(l.address(.got) + 8 * @as(u64, p.target)) else return error.InvalidPatch,
+                .thread => blk: {
+                    const offset = try input.threads.offset(p.target);
+                    break :blk tls.?.fromPointer(machine) + offset;
+                },
+            };
+            try site.write(machine, text[p.offset..][0..len], p.rd, l.address(.text) + p.offset, target);
+        }
     }
     // The image always loads at its base, so the addresses are final.
     for (input.data_pointers) |p| {
-        const base, const size, const offset = switch (p.target) {
-            .image => |offset| .{ l.text, l.ip - l.text, offset },
-            .global => |offset| .{ l.data, l.ds, offset },
+        const target = switch (p.target) {
+            .image => |offset| if (offset <= text.len) l.address(.text) + offset else return error.InvalidPatch,
+            .global => |offset| if (offset <= globals.len) l.address(.data) + offset else return error.InvalidPatch,
         };
-        if (@as(u64, p.at) + 8 > l.ds or offset > size) return error.InvalidPatch;
-        put(u64, b, l.data + p.at, BASE_VADDR + base + offset);
+        put(u64, b, if (p.at < globals.len) l.at(.data) + p.at else l.at(.tdata) + p.at - globals.len, target);
     }
-    try metadata(b, l, input.entry_offset);
-    // Unmapped trailer covers opaque payload and variable fields too.
-    put(u32, b, l.len - 4, std.hash.Crc32.hash(b[0 .. l.len - 4]));
     return b;
 }
-fn validateLinked(b: []const u8) !Elf64Info {
-    const count = get(u16, b, 60);
-    const sh = get(u64, b, 40);
-    if ((count != 5 and count != 8 and count != 12 and count != 14) or sh > b.len or b.len - sh != 64 * count + 4) return error.InvalidSections;
-    const s = b[sh..];
-    const code = get(u64, s, 96);
-    const linked = count >= 12;
-    const n = if (linked) get(u64, s, 544) / 24 else 0;
-    var data = get(u64, s, 224);
-    var tls: ?Tls = null;
-    if (count == 8 or count == 14) {
-        const at = 64 * @as(usize, count - 3);
-        const template = get(u64, s, at + 32);
-        const zeros = get(u64, s, at + 96);
-        if (@max(data, template, zeros) > limit) return error.InvalidSections;
-        data += template;
-        tls = .{ .template = template, .size = template + zeros, .alignment = get(u64, s, at + 48) };
-    }
-    const l = try Layout.init(code, get(u64, s, 160), data, n, if (linked) get(u64, s, 352) else 0, tls);
-    if (l.len != b.len or l.count != count) return error.InvalidHeader;
-    const entry = get(u64, b, 24);
-    // The start code's last jump names the program's own entry.
-    const program_entry = if (count == 8) @as(u64, @intCast(BASE_VADDR + l.start + 88)) +% @as(u64, @bitCast(@as(i64, get(i32, b, l.start + 84)))) else entry;
-    if (program_entry < BASE_VADDR + l.text or program_entry >= BASE_VADDR + l.ro) return error.InvalidHeader;
-    try metadata(b, l, program_entry - BASE_VADDR - l.text);
-    if (get(u32, b, b.len - 4) != std.hash.Crc32.hash(b[0 .. b.len - 4])) return error.InvalidChecksum;
-    return .{ .entry = entry, .phnum = l.ph, .shnum = count, .text_offset = l.text, .text_size = code, .wx_clean = true };
-}
 
-test "fast.linked ELF64 static and writable globals" {
-    const a = std.testing.allocator;
-    for ([_][]const u8{ "", "abcd" }, 1..) |data, num| {
-        const b = try emitLinkedExecutable(a, .{ .code = "\xc3\x48\x8d\x05\x00\x00\x00\x00\xc3", .entry_offset = 1, .rodata = "lit", .globals = data, .global_patches = if (num == 2) &.{.{ .offset = 4, .target = 1 }} else &.{} });
-        defer a.free(b);
-        const info = try validateElf64(b);
-        try std.testing.expectEqual(num, info.phnum);
-        try std.testing.expectEqual(BASE_VADDR + info.text_offset + 1, info.entry);
-        try std.testing.expectEqualStrings("lit", b[info.text_offset + 9 ..][0..3]);
-        if (num == 2) {
-            try std.testing.expectEqual(4097, info.text_offset + 8 + get(u32, b, info.text_offset + 4));
-            try std.testing.expectEqualStrings(data, b[4096..4100]);
-        }
-    }
-}
+/// Code for Linux, with where each machine's compiler left its references.
+pub const Compiled = union(Machine) {
+    x86_64: *const x86_64.CompiledModule,
+    aarch64: *const aarch64.CompiledModule,
+};
 
-test "fast.linked ELF64 data holds the addresses of functions, literals and globals" {
-    const a = std.testing.allocator;
-    var m: ssa.Module = .{};
-    defer m.deinit(a);
-    for (0..2) |i| {
-        var b = try ssa.SsaBuilder.init(a, "node", &.{}, .u64);
-        defer b.deinit();
-        b.switchToBlock(try b.createBlock());
-        try b.ret(try b.constU64(i));
-        var finished = try b.finish();
-        errdefer finished.deinit(a);
-        _ = try m.addFunction(a, finished);
-    }
-    const text = try m.addAlignedRodata(a, "literal", 1);
-    const at = try m.addGlobal(a, &@as([24]u8, @splat(0)), 8);
-    try m.addDataPointer(a, .{ .at = at, .target = .{ .function = 1 } });
-    try m.addDataPointer(a, .{ .at = at + 8, .target = .{ .rodata = text + 3 } });
-    try m.addDataPointer(a, .{ .at = at + 16, .target = .{ .global = at + 8 } });
-    var c = try x86_64.compileModule(a, &m, .native);
-    defer c.deinit(a);
-    var input: LinkInput = .{ .code = c.bytes.items[0..c.code_len], .rodata = c.bytes.items[c.code_len..], .globals = c.globals, .data_pointers = c.data_pointers };
-    const b = try emitLinkedExecutable(a, input);
-    defer a.free(b);
-    const info = try validateElf64(b);
-    const data = 4096;
-    try std.testing.expectEqual(BASE_VADDR + info.text_offset + c.fn_byte_offsets.items[1], get(u64, b, data + at));
-    try std.testing.expectEqualStrings("eral", b[get(u64, b, data + at + 8) - BASE_VADDR ..][0..4]);
-    try std.testing.expectEqual(BASE_VADDR + data + at + 8, get(u64, b, data + at + 16));
-    for ([_]DataPointer{
-        .{ .at = @intCast(c.globals.len - 7), .target = .{ .image = 0 } },
-        .{ .at = at, .target = .{ .image = @intCast(c.bytes.items.len + 1) } },
-        .{ .at = at, .target = .{ .global = @intCast(c.globals.len + 1) } },
-    }) |wrong| {
-        input.data_pointers = &.{wrong};
-        try std.testing.expectError(error.InvalidPatch, emitLinkedExecutable(a, input));
-    }
-}
-
-test "fast.linked ELF64 dynamic GOT and loader metadata" {
-    const a = std.testing.allocator;
-    const b = try emitLinkedExecutable(a, .{ .code = "\xc3\x31\xff\xff\x15\x00\x00\x00\x00", .entry_offset = 1, .globals = "abc", .extern_syms = &.{ "sin", "exit", "pthread_self" }, .extern_patches = &.{.{ .offset = 5, .target = 1 }} });
-    defer a.free(b);
-    const info = try validateElf64(b);
-    try std.testing.expectEqual(4, info.phnum);
-    const rela = get(u64, b, get(u64, b, 40) + 512 + 24);
-    const dyn = get(u64, b, 240);
-    try std.testing.expectEqual(BASE_VADDR + info.text_offset + 9 + get(u32, b, info.text_offset + 5), get(u64, b, rela + 24));
-    try std.testing.expectEqual(0x200000006, get(u64, b, rela + 32));
-    for ([_]usize{ 0, 9, 10 }, [_][]const u8{ "libc.so.6", "libpthread.so.0", "libm.so.6" }) |i, name| {
-        try std.testing.expectEqual(1, get(u64, b, dyn + 16 * i));
-        const off = get(u64, b, dyn + 40) - BASE_VADDR + get(u64, b, dyn + 16 * i + 8);
-        try std.testing.expectEqualStrings(name, std.mem.sliceTo(b[off..], 0));
-    }
-    for ([_]usize{ 24, 64, 224, 232, info.text_offset + 9, dyn, dyn + 24, rela, rela + 8, 4096, b.len - 1 }) |off| {
-        b[off] ^= 1;
-        defer b[off] ^= 1;
-        if (validateElf64(b)) |_| return error.AcceptedCorruption else |_| {}
-    }
-    try std.testing.expectError(error.InvalidPatch, emitLinkedExecutable(a, .{ .code = "abcd", .extern_patches = &.{.{ .offset = 0, .target = 0 }} }));
-    try std.testing.expectError(error.UnsupportedLibrary, emitLinkedExecutable(a, .{ .code = "abcd", .extern_syms = &.{"libz.so!crc32"} }));
-}
-
-test "fast.linked ELF64 libc only with internal call and no globals" {
-    const a = std.testing.allocator;
-    // helper returns 42, startup calls helper then exit(42).
-    const code = "\xb8\x2a\x00\x00\x00\xc3\xe8\xf5\xff\xff\xff\x89\xc7\xff\x15\x00\x00\x00\x00";
-    const b = try emitLinkedExecutable(a, .{
-        .code = code,
-        .entry_offset = 6,
-        .extern_syms = &.{"exit"},
-        .extern_patches = &.{.{ .offset = 15, .target = 0 }},
-    });
-    defer a.free(b);
-    const info = try validateElf64(b);
-    const dyn = get(u64, b, 240);
-    try std.testing.expectEqual(1, get(u64, b, dyn));
-    try std.testing.expectEqual(0, get(u64, b, dyn + 9 * 16));
-    try std.testing.expectEqual(4096, info.text_offset + code.len + get(u32, b, info.text_offset + 15));
-    for (0..b.len) |end| {
-        if (validateElf64(b[0..end])) |_| return error.AcceptedTruncation else |_| {}
-    }
-}
-
-// strip retains the bytes described by allocated sections. Read these with
-// an independent parser since the validator shares the writer's layout.
-/// For tests.
-pub fn expectAllocated(bytes: []const u8, expected: []const u8) !void {
-    const elf = std.elf;
-    var reader = std.Io.Reader.fixed(bytes);
-    const header = try elf.Header.read(&reader);
-    var sections_it = header.iterateSectionHeadersBuffer(bytes);
-    sections_it.index = header.shstrndx;
-    const strings_hdr = (try sections_it.next()).?;
-    const table = bytes[strings_hdr.sh_offset..][0..strings_hdr.sh_size];
-    sections_it.index = 1;
-    var wanted = std.mem.tokenizeScalar(u8, expected, ' ');
-    while (try sections_it.next()) |s| {
-        if (s.sh_type == elf.SHT_STRTAB and s.sh_offset == strings_hdr.sh_offset) continue;
-        const name = std.mem.sliceTo(table[s.sh_name..], 0);
-        try std.testing.expectEqualStrings(wanted.next() orelse return error.ExtraSection, name);
-        try std.testing.expect(s.sh_flags & elf.SHF_ALLOC != 0);
-        try std.testing.expect(s.sh_size != 0);
-        try std.testing.expectEqual(0, s.sh_addr % s.sh_addralign);
-        var segments = header.iterateProgramHeadersBuffer(bytes);
-        var mapped = false;
-        var dynamic_segment = false;
-        while (try segments.next()) |p| {
-            if (p.type == .DYNAMIC and s.sh_addr == p.vaddr and s.sh_size == p.filesz and s.sh_offset == p.offset)
-                dynamic_segment = true;
-            if (p.type != .LOAD or s.sh_offset < p.offset or s.sh_offset + s.sh_size > p.offset + p.filesz) continue;
-            try std.testing.expectEqual(p.vaddr + (s.sh_offset - p.offset), s.sh_addr);
-            try std.testing.expectEqual(p.flags.W, s.sh_flags & elf.SHF_WRITE != 0);
-            if (std.mem.eql(u8, name, ".text")) {
-                try std.testing.expect(p.flags.X and s.sh_flags & elf.SHF_EXECINSTR != 0);
-                try std.testing.expect(header.entry >= s.sh_addr and header.entry < s.sh_addr + s.sh_size);
+pub fn emitExecutable(a: Allocator, compiled: Compiled, entry_fn: ssa.FnId) ![]u8 {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    switch (compiled) {
+        inline else => |c, machine| {
+            // Patches count what the compiler emits: bytes or instructions.
+            const unit = switch (machine) {
+                .x86_64 => 1,
+                .aarch64 => 4,
+            };
+            const code_len: usize = switch (machine) {
+                .x86_64 => c.code_len,
+                .aarch64 => @as(usize, c.code_words) * unit,
+            };
+            if (entry_fn >= c.fn_byte_offsets.items.len) return error.InvalidEntryFn;
+            // cfg says that a panic aborts here, so no code has a landing pad.
+            if (machine == .aarch64 and c.unwind.len != 0) return error.NoUnwindTables;
+            var globals: std.ArrayList(Patch) = .empty;
+            var threads: std.ArrayList(Patch) = .empty;
+            for (c.global_patches.items) |p| {
+                const list, const target = switch (p.target) {
+                    .global => |offset| .{ &globals, offset },
+                    .thread => |number| .{ &threads, number },
+                };
+                try list.append(scratch, .{ .offset = try std.math.mul(u32, p.word_idx, unit), .target = target, .rd = p.rd });
             }
-            mapped = true;
-        }
-        try std.testing.expect(mapped);
-        if (std.mem.eql(u8, name, ".dynamic"))
-            try std.testing.expect(dynamic_segment and s.sh_type == elf.SHT_DYNAMIC);
-    }
-    try std.testing.expect(wanted.next() == null);
-}
-
-test "linked ELF and PE thread locals" {
-    const a = std.testing.allocator;
-    const pe = @import("pe_coff.zig");
-    var m: ssa.Module = .{};
-    defer m.deinit(a);
-    const shared = try m.addGlobal(a, &@as([16]u8, @splat(9)), 8);
-    try m.placeThreads(a, &.{
-        .{ .bytes = &@as([40]u8, @splat(0)), .alignment = 64 },
-        .{ .bytes = &@as([16]u8, @splat(0)), .alignment = 8, .linked = true },
-        .{ .bytes = "\x07", .alignment = 1 },
-    });
-    const block = m.threads;
-    try std.testing.expectEqualSlices(u32, &.{ 64, 0, 16 }, block.offsets);
-    try m.addDataPointer(a, .{ .at = shared, .target = .{ .global = shared + 8 } });
-    try m.addDataPointer(a, .{ .at = block.at + 8, .target = .{ .global = shared } });
-    for ([_]x86_64.CodegenMode{ .native, .native_win64 }) |mode| {
-        var b = try ssa.SsaBuilder.init(a, "main", &.{}, .u64);
-        defer b.deinit();
-        b.switchToBlock(try b.createBlock());
-        try b.ret(try b.add(try b.load64(try b.threadAddr(0), 0), try b.load64(try b.threadAddr(2), 0)));
-        var one: ssa.Module = .{};
-        defer one.deinit(a);
-        _ = try one.addFunction(a, try b.finish());
-        var c = try x86_64.compileModule(a, &one, mode);
-        defer c.deinit(a);
-        const pointers = try a.alloc(DataPointer, m.data_pointers.items.len);
-        defer a.free(pointers);
-        for (pointers, m.data_pointers.items) |*to, p| to.* = .{ .at = p.at, .target = .{ .global = p.target.global } };
-        var patches: [2]Patch = undefined;
-        try std.testing.expectEqual(2, c.global_patches.items.len);
-        for (&patches, c.global_patches.items) |*to, p| to.* = .{ .offset = p.word_idx, .target = p.target.thread };
-        var input: LinkInput = .{ .code = c.asBytes(), .globals = m.globals.items, .data_pointers = pointers, .threads = block, .thread_patches = &patches, .extern_syms = &.{"exit"} };
-        const image_bytes = if (mode == .native) try emitLinkedExecutable(a, input) else try pe.emitLinkedPe(a, input);
-        defer a.free(image_bytes);
-        if (mode == .native) {
-            const info = try validateElf64(image_bytes);
-            try std.testing.expectEqual(5, info.phnum);
-            const h = image_bytes[288..];
-            for ([_]u64{ 4096 + block.at, 24, 104, 64 }, [_]usize{ 8, 32, 40, 48 }) |want, at| try std.testing.expectEqual(want, get(u64, h, at));
-            try std.testing.expectEqual(7, get(u32, h, 0));
-            try std.testing.expectEqual(BASE_VADDR + 4096 + shared, get(u64, image_bytes, 4096 + block.at + 8));
-            // The block of 104 bytes ends 128 below the thread pointer's own word, for the alignment.
-            for (patches, [_]i32{ 64 - 128, 16 - 128 }) |p, below| {
-                const site = image_bytes[info.text_offset + p.offset ..];
-                try std.testing.expectEqualStrings("\x64\x48\x8b\x04\x25\x00\x00\x00\x00\x48\x8d\x80", site[0..12]);
-                try std.testing.expectEqual(below, @as(i32, @bitCast(get(u32, site, 12))));
-            }
-        } else {
-            const info = try pe.verifyPe32Plus(image_bytes);
-            const optional = pe.PE_HEADER_OFFSET + 24;
-            const data = get(u32, image_bytes, optional + 240 + 100);
-            const rva = get(u32, image_bytes, optional + 184);
-            try std.testing.expectEqual(info.data_rva + block.at, rva);
-            const directory = image_bytes[data + block.at ..];
-            const start_at = pe.DEFAULT_IMAGE_BASE + rva + 64;
-            for ([_]u64{ start_at, start_at + 104, pe.DEFAULT_IMAGE_BASE + rva + 40, 0, 7 << 52 }, 0..) |want, k| try std.testing.expectEqual(want, get(u64, directory, 8 * k));
-            try std.testing.expectEqual(pe.DEFAULT_IMAGE_BASE + info.data_rva + shared, get(u64, directory, 64 + 8));
-            try std.testing.expectEqual(7, directory[64 + 16]);
-            const text = get(u32, image_bytes, optional + 240 + 20);
-            for (patches, [_]u32{ 64, 16 }) |p, offset| {
-                const site = image_bytes[text + p.offset ..];
-                try std.testing.expectEqual(rva + 40, info.text_rva + p.offset + 15 + get(u32, site, 11));
-                try std.testing.expectEqual(offset, get(u32, site, 22));
-            }
-            for ([_]usize{ optional + 184, data + block.at, data + block.at + 16, data + block.at + 24, data + block.at + 38 }) |at| {
-                image_bytes[at] ^= 8;
-                defer image_bytes[at] ^= 8;
-                if (pe.verifyPe32Plus(image_bytes)) |_| return error.AcceptedCorruption else |_| {}
-            }
-        }
-        for ([_]struct { Patch, anyerror }{
-            .{ .{ .offset = 0, .target = 3 }, error.InvalidThreadLocal },
-            .{ .{ .offset = @intCast(c.asBytes().len - 25), .target = 0 }, error.InvalidPatch },
-        }) |wrong| {
-            input.thread_patches = &.{wrong[0]};
-            try std.testing.expectError(wrong[1], if (mode == .native) emitLinkedExecutable(a, input) else pe.emitLinkedPe(a, input));
-        }
-    }
-}
-
-test "rust.code static ELF makes the block of its first thread" {
-    const t = std.testing;
-    const elf = std.elf;
-    for ([_]u32{ 8, 64, 4096 }) |alignment| {
-        var arena = std.heap.ArenaAllocator.init(t.allocator);
-        defer arena.deinit();
-        const a = arena.allocator();
-        var m: ssa.Module = .{};
-        const text = try m.addAlignedRodata(a, "L", 1);
-        try m.placeThreads(a, &.{
-            .{ .bytes = &@as([40]u8, @splat(0)), .alignment = alignment },
-            .{ .bytes = &@as([8]u8, @splat(0)), .alignment = 8, .linked = true },
-            .{ .bytes = "\x07", .alignment = 1 },
-        });
-        try m.addDataPointer(a, .{ .at = m.threads.at + m.threads.offsets[1], .target = .{ .rodata = text } });
-        // 7 + 'L' + 1 = 84. Misplaced or dirty memory changes the sum.
-        var b = try ssa.SsaBuilder.init(a, "main", &.{}, .u64);
-        b.switchToBlock(try b.createBlock());
-        const zeros = try b.threadAddr(0);
-        var sum = try b.add(try b.load64(zeros, 32), try b.bitAnd(zeros, try b.constU64(alignment - 1)));
-        try b.store64(zeros, try b.constU64(1), 32);
-        sum = try b.add(sum, try b.load64(zeros, 32));
-        sum = try b.add(sum, try b.load8(try b.load64(try b.threadAddr(1), 0), 0));
-        try b.ret(try b.add(sum, try b.load8(try b.threadAddr(2), 0)));
-        const main = try m.addFunction(a, try b.finish());
-        const c = try x86_64.compileModule(a, &m, .native);
-        const stub = try callAndExit(c.fn_byte_offsets.items[main]);
-        const pointers = try a.dupe(DataPointer, c.data_pointers);
-        for (pointers) |*p| p.target.image += stub.len;
-        const patches = try a.alloc(Patch, c.global_patches.items.len);
-        for (patches, c.global_patches.items) |*to, p| to.* = .{ .offset = p.word_idx + @as(u32, stub.len), .target = p.target.thread };
-        const bytes = try emitLinkedExecutable(a, .{
-            .code = try std.mem.concat(a, u8, &.{ &stub, c.bytes.items[0..c.code_len] }),
-            .rodata = c.bytes.items[c.code_len..],
-            .globals = c.globals,
-            .data_pointers = pointers,
-            .threads = c.threads,
-            .thread_patches = patches,
-        });
-        const info = try validateElf64(bytes);
-        try t.expectEqual(3, info.phnum);
-        var reader = std.Io.Reader.fixed(bytes);
-        const header = try elf.Header.read(&reader);
-        var segments = header.iterateProgramHeadersBuffer(bytes);
-        const code_segment = (try segments.next()).?;
-        try t.expect(code_segment.flags.X and header.entry >= code_segment.vaddr and header.entry + start_len <= code_segment.vaddr + code_segment.filesz);
-        const data_segment = (try segments.next()).?;
-        const tls = (try segments.next()).?;
-        try t.expectEqual(elf.PT.TLS, tls.type);
-        try t.expect(tls.vaddr % alignment == 0 and tls.@"align" == alignment and tls.memsz == c.threads.size);
-        try t.expectEqual(data_segment.vaddr + data_segment.filesz, tls.vaddr + tls.filesz);
-        for ([_]usize{ @intCast(header.entry - BASE_VADDR + 3), @intCast(header.entry - BASE_VADDR + 84), 176 + 48 }) |at| {
-            bytes[at] ^= 1;
-            defer bytes[at] ^= 1;
-            if (validateElf64(bytes)) |_| return error.AcceptedCorruption else |_| {}
-        }
-        const host = @import("builtin");
-        if (comptime host.os.tag != .linux or host.cpu.arch != .x86_64) continue;
-        var tmp = t.tmpDir(.{});
-        defer tmp.cleanup();
-        try tmp.dir.writeFile(t.io, .{ .sub_path = "threads", .data = bytes, .flags = .{ .permissions = .executable_file } });
-        const path = try std.fs.path.join(a, &.{ try tmp.dir.realPathFileAlloc(t.io, ".", a), "threads" });
-        const result = try std.process.run(a, t.io, .{ .argv = &.{path} });
-        try t.expectEqualStrings("", result.stderr);
-        try t.expectEqual(std.process.Child.Term{ .exited = 84 }, result.term);
+            const externs = try scratch.alloc(Patch, c.extern_patches.items.len);
+            for (externs, c.extern_patches.items) |*to, p| to.* = .{ .offset = try std.math.mul(u32, p.word_idx, unit), .target = p.sym_id, .rd = p.rd };
+            const bytes = c.asBytes();
+            return emitLinkedElf(a, machine, .{
+                .code = bytes[0..code_len],
+                .rodata = bytes[code_len..],
+                .globals = c.globals,
+                .globals_alignment = c.globals_alignment,
+                .entry_offset = c.fn_byte_offsets.items[entry_fn],
+                .global_patches = globals.items,
+                .extern_patches = externs,
+                .extern_syms = c.extern_syms.items,
+                .data_pointers = c.data_pointers,
+                .threads = c.threads,
+                .thread_patches = threads.items,
+            });
+        },
     }
 }

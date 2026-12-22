@@ -122,10 +122,10 @@ fn Rewrite(comptime S: type) type {
         }
     };
 }
-pub fn emit(s: anytype, t: T, d: g.Place, o: hir.Origin) anyerror!void {
+pub fn emit(s: anytype, e: usize, t: T, d: g.Place, o: hir.Origin) anyerror!void {
     const value = s.ts.get(t);
     const kind: g.Aggregate = switch (value) {
-        .closure => |cl| .{ .closure = .{ .def = cl.def, .args = cl.args } },
+        .closure => |cl| .{ .closure = .{ .def = cl.def, .args = cl.args, .written = s.annotations.of(e) } },
         .coroutine => |cl| .{ .coroutine = .{ .def = cl.def, .args = cl.args } },
         else => return error.GapClosureType,
     };
