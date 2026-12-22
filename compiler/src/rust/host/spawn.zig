@@ -1,16 +1,7 @@
 //! Linux std.process.spawn can fork the multithreaded driver. Use libc's
 //! posix_spawn and hand only the two output pipes to the trusted supervisor.
 const std = @import("std");
-const c = struct {
-    const close = std.c.close;
-    const pid_t = c_int;
-    // Linux libc spawn.h uses the same storage on musl and glibc.
-    const posix_spawn_file_actions_t = extern struct { size: [2]c_int, actions: ?*anyopaque, padding: [16]c_int };
-    extern "c" fn posix_spawn_file_actions_init(*posix_spawn_file_actions_t) c_int;
-    extern "c" fn posix_spawn_file_actions_destroy(*posix_spawn_file_actions_t) c_int;
-    extern "c" fn posix_spawn_file_actions_adddup2(*posix_spawn_file_actions_t, c_int, c_int) c_int;
-    extern "c" fn posix_spawn(*pid_t, [*:0]const u8, *posix_spawn_file_actions_t, ?*anyopaque, [*]const ?[*:0]const u8, [*]const ?[*:0]const u8) c_int;
-};
+const c = @import("../../store/os_fast.zig").Spawn;
 const Io = std.Io;
 fn pipe() ![2]c_int {
     var pair: [2]c_int = undefined;
