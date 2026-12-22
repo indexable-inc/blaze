@@ -109,7 +109,7 @@ pub const Ready = struct {
         errdefer front.lane.deinit();
         const reader: files.Reader = .{ .io = io, .roots = ready.sources, .witness = witness };
         if (o.kept) |kept| kept.library.dependencies = try .put(a, general, kept.library, &plan, ready.keys, &front, kept.published, reader, o.pool.?);
-        if (o.held) |held| try held.shared.build(&plan, ready.keys, &front, reader, held) else _ = try files.build(&plan, &front, reader, o.pool);
+        if (o.held) |held| try held.shared.build(&plan, ready.keys, ready.roots, &front, reader, held) else _ = try files.build(&plan, &front, reader, o.pool);
         return .{ .plan = plan, .front = front, .roots = ready.roots, .graph_ns = ready.graph_ns, .graph_instructions = ready.graph_instructions, .inputs = ready.inputs, .keys = ready.keys };
     }
 };

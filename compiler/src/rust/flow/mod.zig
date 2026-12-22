@@ -258,6 +258,8 @@ fn judged(ts: ty.Types, q: anytype, f: Fault) !Fault {
 fn checked(a: std.mem.Allocator, ts: ty.Types, b: *g.Body, q: anytype, facts: @import("build/facts.zig").Facts) !?Fault {
     if (try @import("check/access.zig").check(a, ts, b)) |f| return f;
     if (comptime @TypeOf(q) != @TypeOf(null)) {
+        // How long the borrows in a constant last is an answer that others read.
+        if (q.kind(b.owner) != .anon_const and q.provedElsewhere(b.owner)) return null;
         const prove = @import("check/loans.zig").prove;
         const cache = facts.cache orelse return error.MissingSolverCache;
         var proof = try prove(a, ts, q, cache, b, &facts);

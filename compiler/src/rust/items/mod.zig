@@ -41,7 +41,8 @@ pub fn Database(comptime Names: type) type {
         idle: std.ArrayList(*Worker) = .empty,
         /// The records of instances that programs above share.
         instances: Instances = .{},
-        /// The layer between `base` and this program, if one has no database: see `mono/record.zig`.
+        /// The layer between `base` and this program, if one has no database: see `mono/record.zig` and
+        /// `provedElsewhere`.
         common: ?*anyopaque = null,
         /// The library's faults that this program has reported. Under `lock`, as is `idle`.
         told: IdMap(Told, void) = .empty,
@@ -444,6 +445,12 @@ pub fn Database(comptime Names: type) type {
                 q.read(d, .body);
             }
             // The kind, the parent and the name are part of what a definition is, so to know it is to know them.
+            /// Whether the borrows in the body of `d` are proved by another program: the one that has the crate for its
+            /// own, on the layer that both share. A program without such a layer proves all that it uses.
+            pub fn provedElsewhere(q: *const Q, d: Def) bool {
+                const g = q.db.types.global;
+                return q.db.common != null and g.layerOfDef(d) != g.own;
+            }
             pub fn kind(q: *Q, d: Def) defs.Kind {
                 return q.db.crates[d.crate].column(d, .kind);
             }

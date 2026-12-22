@@ -159,8 +159,8 @@ pub const Shared = struct {
         }
     };
 
-    /// Builds what `plan` needs into `front`, and what another program built is taken as it is.
-    pub fn build(s: *Shared, plan: *session.Plan, keys: []const session.Key, front: *session.Session, reader: Reader, held: *Held) !void {
+    /// `roots`: the units whose verdicts the program gives. Builds what `plan` needs into `front`, and what another program built is taken as it is.
+    pub fn build(s: *Shared, plan: *session.Plan, keys: []const session.Key, roots: []const usize, front: *session.Session, reader: Reader, held: *Held) !void {
         const previous = @import("files.zig").enter(reader);
         defer _ = @import("files.zig").enter(previous);
         const mine = try front.a.alloc(?*Entry, plan.units.len);
@@ -185,6 +185,8 @@ pub const Shared = struct {
         // Programs seldom have the crates that nobody here depends on.
         var own: session.Common.Numbers = .full;
         for (plan.units, plan.needed) |unit, need| if (need) for (unit.dependencies) |dep| own.unset(mine[dep.unit].?.id);
+        // Their borrows are proved here, and an instance that another program made of them was not.
+        for (roots) |i| if (mine[i]) |e| own.set(e.id);
         // A lane builds a second program for a crate that needs other features. The first one has ended by then.
         if (try s.join(held, &own)) |unused| unused.destroy();
         front.common = .{ .of = held.common.?, .own = own };
@@ -359,7 +361,7 @@ test "rust.session programs share the crates that they are built from" {
         for (units, 0..) |list, i| {
             var plan = try session.Plan.init(a, list, &.{list.len - 1});
             var front: session.Session = .{ .a = a, .symbols = library.symbols, .libraries = &.{}, .lane = .init(a) };
-            const result = s.build(&plan, try plan.keys(a), &front, .{ .io = t.io, .roots = &.{base} }, &held);
+            const result = s.build(&plan, try plan.keys(a), &.{list.len - 1}, &front, .{ .io = t.io, .roots = &.{base} }, &held);
             defer held.release();
             if (i == 2) {
                 try t.expectError(error.FileNotFound, result);
@@ -369,7 +371,7 @@ test "rust.session programs share the crates that they are built from" {
             // One lane can build twice before it gives back what it holds.
             var again = try session.Plan.init(a, list, &.{list.len - 1});
             front = .{ .a = a, .symbols = library.symbols, .libraries = &.{}, .lane = .init(a) };
-            try s.build(&again, try again.keys(a), &front, .{ .io = t.io, .roots = &.{base} }, &held);
+            try s.build(&again, try again.keys(a), &.{list.len - 1}, &front, .{ .io = t.io, .roots = &.{base} }, &held);
             var db = try front.queries(1);
             var q = db.worker(a, 0);
             // A number that this program does not use has a crate without definitions.

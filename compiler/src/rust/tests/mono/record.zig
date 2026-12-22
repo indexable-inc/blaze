@@ -209,6 +209,26 @@ test "rust.mono what fails in one program is made again in the next" {
     try l.expect("fn f()->i32{middle()}", whole);
 }
 
+// The program that has the crate for its own says what is wrong with it.
+test "rust.mono a program on a shared layer proves its own borrows, and not those of the crates that it shares" {
+    const wrong = "pub fn long<'a>(x:&i32,y:&'a i32)->&'a i32 {x} ";
+    var budget: Budget = .init(t.allocator, std.math.maxInt(usize));
+    for ([_]bool{ true, false }) |common| {
+        var l: Library = undefined;
+        try l.init(shared, 4);
+        defer l.deinit();
+        const beside = "#![no_core] use entry::*; " ++ wrong ++ "pub fn middle()->i32 {*long(&3,&4)}";
+        if (common) try l.addMiddle(beside, &budget, 1 << 30) else try l.addBeside(beside);
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var product: mono.Product = .{};
+        if (common) try l.expect("fn f()->i32{middle()}", 3) else try t.expectError(error.FlowFault, l.program(a, "fn f()->i32{middle()}", &product));
+        product = .{};
+        try t.expectError(error.FlowFault, l.program(a, wrong ++ "fn f()->i32{*long(&3,&4)}", &product));
+    }
+}
+
 // In the scorer's process a small crate can come after two thousand others that share its numbers.
 test "rust.mono the last crate that has a number can use a function that the compiler makes" {
     var l: Library = undefined;
