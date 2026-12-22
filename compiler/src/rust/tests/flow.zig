@@ -1383,6 +1383,10 @@ test "rust.flow an object can be coerced to itself, and a wrapper goes through i
         .{ "fn f<'a,G>(o:&'a dyn Q<G>,g:G)->E<'a,G> {E(g,o)} trait Q<G>{} struct E<'a,G:'a>(G,&'a dyn Q<G>);", 0 },
         .{ "fn f<'a,'b>(o:&'b (dyn U+'a))->&'b (dyn U+'static) {o} trait U:V{} trait V:'static{}", 0 },
         .{ "fn f<'a,'b,'l>(o:&'b (dyn L<'l>+'a))->&'b (dyn L<'l>+'l) {o} trait L<'l>:'l{}", 0 },
+        // A body that writes such an object owes it.
+        .{ "fn f<'a>(x:&'a u8) {let o:P<dyn U+'a>;} struct P<T:?S>(*const T); trait U:'static{}", 1 },
+        .{ "fn f<'a>(x:&'a u8) {let o:P<dyn U+'_>;} struct P<T:?S>(*const T); trait U:'static{}", 0 },
+        .{ "fn f<'a>(x:&'a u8) {let o:P<dyn M+'a>;} struct P<T:?S>(*const T); trait M:for<'x> L<'x>{} trait L<'l>:'l{}", 0 },
         .{ "fn f<'a,'b>(o:&'b (dyn M+'a))->&'b (dyn M+'static) {o} trait M:for<'x> L<'x>{} trait L<'l>:'l{}", 1 },
         .{ "fn f<'a,G>(o:&'a mut (dyn Q<G>+'static))->&'a mut (dyn Q<G>+'a) {o} trait Q<G>{}", 0 },
         .{ "fn f<'a,'b>(o:&'b mut (dyn Q<&'a i32>+'b))->&'b mut (dyn Q<&'b i32>+'b) where 'a:'b {o} trait Q<G>{}", 1 },

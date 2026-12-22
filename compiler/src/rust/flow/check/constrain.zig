@@ -890,6 +890,7 @@ pub fn Constraints(comptime Q: type) type {
             if (s.ts.flags(t).outer == 0) switch (s.ts.get(t)) {
                 .ref => |v| try s.outlive(v.ty, try s.free(v.region), 0),
                 .adt => |v| try s.demand(v.def, v.args, 0),
+                .dynamic => |v| for (try s.lifespan(t)) |r| try s.edge(try s.free(v.region), try s.free(r)),
                 else => {},
             };
             var w: Formed = .{ .s = s, .depth = above + 1 };
@@ -2140,6 +2141,19 @@ pub fn Constraints(comptime Q: type) type {
                 return t;
             }
         };
+        /// What the traits of an object ask of its lifetime: `dyn Tr + 'a` with `trait Tr: 'static` needs `'a: 'static`.
+        fn lifespan(s: *S, t: T) ![]const T {
+            var list: std.ArrayList(T) = .empty;
+            for (try s.own(t)) |row| {
+                if (s.ts.tag(row.pred) != .is_trait) continue;
+                for (try s.q.superPredicates(row.def)) |sup| if (s.ts.tag(sup) == .outlives_ty) {
+                    const x = s.ts.get(try fold.subst(s.ts, sup, s.ts.get(row.pred).is_trait.args)).outlives_ty;
+                    // `for<'x> Tr<'x>` with `trait Tr<'l>: 'l` says nothing, to the language.
+                    if (x.ty == t and s.ts.tag(x.region) != .re_bound) try list.append(s.a, x.region);
+                };
+            }
+            return list.items;
+        }
         /// A type in the signature is well formed, which proves its own bounds.
         fn implied(s: *S, t: T, above: usize) anyerror!void {
             if (above == 128) return error.GapRegionDepth;
@@ -2177,15 +2191,8 @@ pub fn Constraints(comptime Q: type) type {
                 inline .ptr, .pattern, .via => |v| try s.implied(v.ty, depth),
                 inline .slice, .array => |v| try s.implied(v.elem, depth),
                 .fn_ptr, .sig, .dynamic, .exists_trait, .exists_projection => {
-                    // `dyn Tr + 'a` with `trait Tr: 'static` says that `'a` is `'static`.
-                    if (!bound and s.ts.tag(t) == .dynamic) for (try s.own(t)) |row| {
-                        if (s.ts.tag(row.pred) != .is_trait) continue;
-                        for (try s.q.superPredicates(row.def)) |sup| if (s.ts.tag(sup) == .outlives_ty) {
-                            const x = s.ts.get(try fold.subst(s.ts, sup, s.ts.get(row.pred).is_trait.args)).outlives_ty;
-                            // `for<'x> Tr<'x>` with `trait Tr<'l>: 'l` says nothing, to the language.
-                            if (x.ty == t and s.ts.tag(x.region) != .re_bound) try s.known.append(s.a, .{ .at = s.at, .from = try s.free(s.ts.get(t).dynamic.region), .to = try s.free(x.region) });
-                        };
-                    };
+                    if (!bound and s.ts.tag(t) == .dynamic) for (try s.lifespan(t)) |r|
+                        try s.known.append(s.a, .{ .at = s.at, .from = try s.free(s.ts.get(t).dynamic.region), .to = try s.free(r) });
                     var w: Implied = .{ .s = s, .depth = depth };
                     _ = try fold.mapChildren(s.ts, t, &w);
                 },
