@@ -241,6 +241,8 @@ pub const Build = struct {
     store: Store,
     arena: Allocator,
     compiler: Hash,
+    /// Not in the shard key: only system calls depend on it, and no function with one is stored.
+    mode: types.CodegenMode,
     /// Read by both the shard key and compileWithDeps, so they cannot differ.
     cpu: types.CpuFeatures,
     tier: u8,
@@ -385,6 +387,7 @@ test "store.store_tests. BZFN batch keeps identical names in separate dependency
     }
     for (0..2) |pass| {
         var cache: Build = .{
+            .mode = .native,
             .cpu = .{},
             .arena = a,
             .compiler = @splat(1),

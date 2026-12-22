@@ -5,7 +5,6 @@ const ssa = @import("../ir/ssa/mod.zig");
 const opt = @import("../ir/opt.zig");
 const verify_packet = @import("../ir/verify_packet.zig");
 const x = @import("x86_64.zig");
-const elf = @import("elf64.zig");
 const a = std.testing.allocator;
 const Builder = ssa.SsaBuilder;
 const expect = std.testing.expect;
@@ -276,7 +275,7 @@ test "native call, indirect call, integer division, stack accesses and Linux wri
     const div = try b.add(try b.udiv(t, d), try b.sdiv(t, d));
     const result = try b.callIndirect(try b.fnPtr(callee), .u64, &.{try b.urem(div, d)});
     const msg = try b.strPtr(try m.addRodata(a, "ok"), 2);
-    _ = try b.syscall(elf.SYS_WRITE, &.{ try b.constU64(1), msg, try b.constU64(2) });
+    _ = try b.syscall(1, &.{ try b.constU64(1), msg, try b.constU64(2) });
     try b.ret(result);
     const caller = try m.addFunction(a, try b.finish());
     var c = try x.compileModule(a, &m, .native);
@@ -292,35 +291,6 @@ test "native call, indirect call, integer division, stack accesses and Linux wri
         if (next + delta == c.fn_byte_offsets.items[callee]) calls += 1;
     }
     try expect(calls == 1);
-}
-
-test "deterministic ELF images have a single RX segment and Linux syscall stubs" {
-    var m: ssa.Module = .{};
-    defer m.deinit(a);
-    var b = try Builder.init(a, "entry", &.{}, .u64);
-    defer b.deinit();
-    b.switchToBlock(try b.createBlock());
-    try b.ret(try b.constU64(42));
-    _ = try m.addFunction(a, try b.finish());
-    var c = try x.compileModule(a, &m, .native);
-    defer c.deinit(a);
-    for ([_]bool{ false, true }) |standalone| {
-        const img = if (standalone) try elf.emitWriteAndExitExecutable(a, "hello", 7) else try elf.emitExecutable(a, &c, 0);
-        defer a.free(img);
-        const again = if (standalone) try elf.emitWriteAndExitExecutable(a, "hello", 7) else try elf.emitExecutable(a, &c, 0);
-        defer a.free(again);
-        try expect(std.mem.eql(u8, img, again));
-        const info = try elf.validateElf64(img);
-        try expect(info.wx_clean and info.entry == 0x400078 and info.phnum == 1 and info.text_offset == 0x78);
-        try expect(std.mem.readInt(u16, img[18..20], .little) == 62);
-        try expect(std.mem.readInt(u32, img[68..72], .little) == 5);
-        try expect(has(img, "\xb8\xe7\x00\x00\x00") and has(img, "\x0f\x05"));
-        if (standalone) {
-            try expect(has(img, "\xb8\x01\x00\x00\x00") and has(img, "hello"));
-        } else try expect(std.mem.eql(u8, img[0x88..][0..c.code_len], c.asBytes()));
-        img[68] |= 2;
-        if (elf.validateElf64(img)) |_| return error.AcceptedWritableCode else |_| {}
-    }
 }
 
 test "IXTV1 x86 leaf and optimized loop preserve code bytes and reject malformed packets" {

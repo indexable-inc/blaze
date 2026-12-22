@@ -71,13 +71,11 @@ pub const Routine = enum {
             .__fixunstfti => .{ .args = &.{.f128}, .result = .u128 },
         };
     }
-    /// `half` is how the symbol takes and returns an f16: Apple's on x86 use a u16, except beside an f128.
-    pub fn @"type"(r: Routine, ts: ty.Types, c_abi: @import("../ids.zig").Symbol, half: ty.Prim) !ty.Sig {
+    pub fn @"type"(r: Routine, ts: ty.Types, c_abi: @import("../ids.zig").Symbol) !ty.Sig {
         const s = r.signature();
-        const swap = r != .__trunctfhf2;
         var tys: [3]ty.Arg = undefined;
-        for (s.args, tys[0..s.args.len]) |arg, *slot| slot.* = .of(.ty, .prim(if (arg == .f16 and swap) half else arg));
-        tys[s.args.len] = .of(.ty, .prim(if (s.result == .f16 and swap) half else s.result));
+        for (s.args, tys[0..s.args.len]) |arg, *slot| slot.* = .of(.ty, .prim(arg));
+        tys[s.args.len] = .of(.ty, .prim(s.result));
         return ts.make(.{ .sig = .{ .tys = try ts.list(tys[0 .. s.args.len + 1]), .abi = c_abi, .flags = .{} } });
     }
     pub fn compares(r: Routine) bool {
