@@ -60,7 +60,8 @@ pub const Verdicts = struct {
 };
 
 /// Where the verdicts lie, and the key of the library that the crates were checked on.
-pub const At = struct { home: []const u8, base: Key };
+/// `contents` has, by unit, that of the crates which come from an image: hashing a crate costs as much as reading it.
+pub const At = struct { home: []const u8, base: Key, contents: []const ?Key = &.{} };
 
 /// Checks what no earlier run found right on the same library. `roots` are all built crates of `plan`, in its order.
 /// Without `at` nothing is stored.
@@ -68,7 +69,7 @@ pub fn judge(a: A, backing: A, io: Io, db: *session.Database, roots: []const che
     const place = at orelse return check.program(a, backing, db, roots, team);
     const stored = try Verdicts.open(io, place.home);
     defer stored.close();
-    const all = try keys(a, plan, plan_keys, place.base, team);
+    const all = try keys(a, plan, plan_keys, place, team);
     const asked = try a.dupe(check.Root, roots);
     const mine = try a.alloc(Key, roots.len);
     var n: usize = 0;
@@ -82,23 +83,24 @@ pub fn judge(a: A, backing: A, io: Io, db: *session.Database, roots: []const che
     return found;
 }
 
-/// By unit: everything that decides whether its crate is right. `plan_keys` are `plan.keys`, `base` names the
-/// library. The checker is named here: it is more than what the library is made with.
-pub fn keys(a: A, plan: *const session.Plan, plan_keys: []const session.Key, base: Key, team: Team) ![]const Key {
+/// By unit: everything that decides whether its crate is right. `plan_keys` are `plan.keys`, `at.base` names
+/// the library. The checker is named here: it is more than what the library is made with.
+pub fn keys(a: A, plan: *const session.Plan, plan_keys: []const session.Key, at: At, team: Team) ![]const Key {
     const out = try a.alloc(Key, plan.units.len);
     const Hashing = struct {
         built: []const ?*const Crate,
+        contents: []const ?Key,
         out: []Key,
         fn one(s: @This(), _: usize, i: usize) void {
-            if (s.built[i]) |c| s.out[i] = content(c);
+            if (s.built[i]) |c| s.out[i] = (if (i < s.contents.len) s.contents[i] else null) orelse content(c);
         }
     };
-    team.each(out.len, Hashing{ .built = plan.built, .out = out }, Hashing.one);
+    team.each(out.len, Hashing{ .built = plan.built, .contents = at.contents, .out = out }, Hashing.one);
     for (plan.units, plan.built, out, 0..) |unit, built, *key, i| {
         var h = Blake3.init(.{});
         h.update("checked crate 2");
         h.update(&sources.verdicts);
-        h.update(&base);
+        h.update(&at.base);
         if (built != null) {
             h.update(&plan_keys[i]);
             h.update(key);
@@ -111,14 +113,15 @@ pub fn keys(a: A, plan: *const session.Plan, plan_keys: []const session.Key, bas
 }
 
 /// The crate after all macros, without its comments and spaces.
-fn content(c: *const Crate) Key {
+pub fn content(c: *const Crate) Key {
     var h = Blake3.init(.{});
     h.update(&c.included);
     for (c.sources()) |source| {
         const t = source.tokens;
         h.update(std.mem.asBytes(&@as(u64, t.tags.len)));
         h.update(std.mem.sliceAsBytes(t.tags));
-        for (t.text) |symbol| {
+        for (0..t.text.len()) |i| {
+            const symbol = t.text.at(i);
             if (symbol == .empty) continue;
             const text = c.symbols.get(symbol);
             h.update(std.mem.asBytes(&@as(u64, text.len)));

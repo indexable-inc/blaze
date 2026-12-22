@@ -261,6 +261,7 @@ test {
 test {}
 
 pub const Cache = @import("cache.zig").Cache;
+pub const Final = @import("cache.zig").Final;
 pub const Image = @import("cache.zig").Image;
 pub const tool_broker = @import("tool_broker.zig");
 pub const probes = @import("probes.zig");
@@ -274,6 +275,7 @@ test {
 }
 pub const modules = @import("modules.zig");
 pub const images = @import("images.zig");
+pub const known = @import("known.zig");
 pub const reruns = @import("reruns.zig");
 pub const macros = @import("macros.zig");
 pub const expander = @import("expander.zig");

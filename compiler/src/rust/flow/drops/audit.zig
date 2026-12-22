@@ -25,6 +25,11 @@ pub const Counts = std.enums.EnumFieldStruct(Reason, u32, 0);
 /// Since the last `expect`. The test runner fails a test that ends with any left here.
 var unaudited: [std.enums.values(Reason).len]std.atomic.Value(u32) = @splat(.init(0));
 
+/// For a test whose number of such bodies depends on the system.
+pub fn allow(reason: Reason) void {
+    unaudited[@backingInt(reason)].store(0, .monotonic);
+}
+
 pub fn skip(reason: Reason) void {
     _ = unaudited[@backingInt(reason)].fetchAdd(1, .monotonic);
     // `zig build check` compiles the tests with Zig's own runner, which runs none of them.

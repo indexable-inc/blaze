@@ -419,6 +419,11 @@ fn callable(s: anytype, item: query.LangItem, k: ty.Kind, goal: Term, args: []co
             if (@backingInt(info.kind) > @backingInt(requested)) return check(false, goal);
             params = c.args;
             guess = info.known == .signature;
+            // Only an `AsyncFn*` lets what a call returns borrow from the closure.
+            if (k == .coroutine_closure and !async_call and requested != .fn_once) {
+                if (info.lends) return check(false, goal);
+                guess = info.known != .all;
+            }
             break :blk info.signature;
         },
         else => return null,
@@ -452,6 +457,11 @@ fn callable(s: anytype, item: query.LangItem, k: ty.Kind, goal: Term, args: []co
     if (guess and requested != .fn_once) return @import("root.zig").ambiguous;
     const out = values[values.len - 1].term();
     const p = s.ts.get(goal);
+    // The caller has to hold what it gets back. A closure's body has shown that already.
+    if (!closure and p == .is_trait) if (s.q.lang(.sized)) |sized| {
+        const held = try s.require(sized, out);
+        if (held.status == .no) return held;
+    };
     if (async_call) {
         const future = s.q.lang(.future_trait) orelse return error.MissingFutureTrait;
         const proof = try s.require(future, out);

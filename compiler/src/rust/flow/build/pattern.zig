@@ -1009,8 +1009,5 @@ pub fn letElse(s: anytype, p: hir.Pat, value: hir.Expr, other: hir.Expr, o: hir.
     const before = s.active.items.len;
     try subject.bind(s, p, .{ .tested = true }, 0);
     // The other temporaries end with the statement, before what comes after it.
-    const bindings = s.active.items[before..];
-    s.active.items.len = before;
-    try s.end(base, o);
-    for (bindings) |id| try s.activate(id, o);
+    try s.endBelow(before, base, o);
 }

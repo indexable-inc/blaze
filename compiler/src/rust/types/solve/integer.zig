@@ -39,6 +39,7 @@ const Shape = struct {
 fn open(ts: ty.Types, t: ty.Term) bool {
     return switch (ts.get(t)) {
         .infer => true,
+        // Outside its own function, where a variable stands for it, an opaque type has its bounds only.
         .alias => |x| x.kind != .opaque_ and ts.flags(t).has_infer,
         else => false,
     };

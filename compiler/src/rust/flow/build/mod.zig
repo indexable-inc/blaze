@@ -470,6 +470,16 @@ const Builder = struct {
         try s.deaths(mark, o);
         s.active.items.len = mark;
     }
+    /// Ends the temporaries of a `let`, from `mark` to `bindings`. The bindings outlive them, also where the end of one unwinds.
+    pub fn endBelow(s: *Builder, bindings: usize, mark: usize, o: O) !void {
+        const kept = s.active.items.len - bindings;
+        const drop = for (s.active.items[mark..bindings]) |l| {
+            if (s.drops(l)) break true;
+        } else false;
+        std.mem.rotate(g.Local, s.active.items[mark..], bindings - mark);
+        if (drop) try s.rechain(mark, o);
+        try s.end(mark + kept, o);
+    }
     pub fn local(s: *Builder, t: T, mut: bool, name: ids.Symbol, o: O) !g.Local {
         _ = try s.copyable(t, 0);
         const id = std.math.cast(u32, s.locals.items.len) orelse return error.TooManyLocals;
@@ -967,10 +977,7 @@ const Builder = struct {
                             const before = s.active.items.len;
                             if (value) |x| try s.given(l.pat, x, s.result(l.init.unwrap().?), at);
                             try s.bind(l.pat, value, at);
-                            const bindings = s.active.items[before..];
-                            s.active.items.len = before;
-                            try s.end(base, at);
-                            for (bindings) |id| try s.activate(id, at);
+                            try s.endBelow(before, base, at);
                         }
                     },
                 };
@@ -1156,12 +1163,13 @@ pub fn inner(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, outp
         if (h.pats[j] == .wild or s.simple(p)) continue;
         try s.bind(p, try s.read(s.locals.items[i].ty, .of(l)), h.pat_origins[j]);
     }
-    if (env) |capture| if (capture.binds) for (capture.record.captures, 0..) |cap, i| {
+    if (env) |capture| for (capture.record.captures[0..capture.binds], 0..) |cap, i| {
         const from = h.locals[@backingInt(cap.local)];
         const own = try s.local(cap.ty, facts.mutable[@backingInt(cap.local)], from.name, from.origin);
         try s.live(own, from.origin);
         try s.assign(.of(own), .{ .use = try s.read(cap.ty, try capture.slot(&s, i)) }, from.origin);
         s.map[@backingInt(cap.local)] = own;
+        if (i < capture.params.len) try s.ascribe(capture.params[i].pat, .of(own), from.origin);
     };
     s.root = h.value;
     try s.into(h.value, .of(.ret));

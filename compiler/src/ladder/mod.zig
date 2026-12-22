@@ -99,7 +99,7 @@ fn measure(rung: Rung, input: File, lane: *Lane) !Result {
     const lexed_at = now();
     out.lex_ns = lexed_at - start;
     if (std.mem.indexOfScalar(@import("../rust/syntax/tokens.zig").Tag, tokens.tags, .invalid)) |invalid| {
-        out.fault = try faultAt(keep, "invalid token", src, tokens.starts.?[invalid]);
+        out.fault = try faultAt(keep, "invalid token", src, tokens.starts.?.at(invalid));
         return out;
     }
     const ast = try parser.parseFull(a, &tokens);
@@ -109,7 +109,7 @@ fn measure(rung: Rung, input: File, lane: *Lane) !Result {
     const at = @backingInt(err.token);
     const before: @import("../rust/syntax/tokens.zig").Tag = if (at == 0) .eof else tokens.tags[at - 1];
     const kind = try std.fmt.allocPrint(keep, "{s} after {s}: {s}", .{ @tagName(tokens.tags[at]), @tagName(before), err.message });
-    out.fault = try faultAt(keep, kind, src, tokens.starts.?[at]);
+    out.fault = try faultAt(keep, kind, src, tokens.starts.?.at(at));
     return out;
 }
 
@@ -286,7 +286,7 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
     }
     if (build_scripts) {
         if (roots.items.len != 1) return error.ExpectedOneCorpus;
-        return @import("scripts.zig").run(a, io, roots.items[0], if (all) 5000 else 300, programs, opts.top, systems, w);
+        return @import("scripts.zig").run(a, io, roots.items[0], if (all) 5000 else 300, programs, opts.top, systems, if (opts.jobs == 0) @import("scripts.zig").usual_lanes else opts.jobs, w);
     }
     if (programs != .all) return error.NoMacrosRequiresScripts;
     if (all) return error.AllRequiresScore;

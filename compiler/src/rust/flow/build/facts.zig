@@ -110,10 +110,9 @@ pub const Facts = struct {
                 .free => error.GapAliasOwnership,
             },
             .slice, .dynamic, .foreign => error.GapUnsizedOwnership,
-            .coroutine_closure => error.GapCoroutineOwnership,
             .pattern => error.GapPatternOwnership,
             .param => error.GapParameterOwnership,
-            .closure => error.GapCaptureOwnership,
+            .closure, .coroutine_closure => error.GapCaptureOwnership,
             else => error.GapCopyAndDropQuery,
         };
     }
@@ -297,7 +296,7 @@ pub const Facts = struct {
                 break :blk result;
             },
             // Captures by reference are references, so the types say all there is to know.
-            .closure => |closure| blk: {
+            inline .closure, .coroutine_closure => |closure| blk: {
                 const captures = try types.fold.erase(ts, try types.fold.subst(ts, (try solver.closure(closure.def)).captures, closure.args));
                 var result: Behavior = .copy;
                 for (ts.items(captures)) |capture| {
@@ -442,9 +441,13 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
     for (columns) |col| for (col) |v| {
         _ = try facts.classify(&solver, v, 0);
     };
-    for (t.closures) |closure| {
+    for (t.closures) |*closure| {
         for (closure.captures) |capture| _ = try facts.classify(&solver, capture.ty, 0);
-        if (closure.coroutine != null) _ = try facts.classify(&solver, try @import("future.zig").state(a, ts, closure.captures), 0);
+        const task = if (closure.task.len != 0) &closure.task[0] else closure;
+        if (task != closure) for (task.captures) |capture| {
+            _ = try facts.classify(&solver, capture.ty, 0);
+        };
+        if (task.coroutine != null) _ = try facts.classify(&solver, try @import("future.zig").state(a, ts, task.captures), 0);
     }
     if (t.closures.len != 0) {
         const mutable = try a.alloc(bool, h.locals.len);
@@ -664,8 +667,10 @@ pub fn indirect(s: anytype, callee: hir.Expr, args: hir.Range(hir.Expr), res: ty
     // The callee's type cannot tell: an instance knows which closure a parameter stands for.
     const receiver = s.ts.get(s.result(callee));
     const value = if (receiver == .ref) s.ts.get(receiver.ref.ty) else receiver;
-    if (value == .closure and value.closure.def == item.def)
-        return .{ method, try operands(s, args, callee) };
+    switch (value) {
+        inline .closure, .coroutine_closure => |v| if (v.def == item.def) return .{ method, try operands(s, args, callee) },
+        else => {},
+    }
     const at = std.math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
     _ = try s.operands.addManyAsSlice(s.a, 2);
     const self = try s.queued(callee);

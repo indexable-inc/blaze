@@ -48,6 +48,8 @@ pub const Image = struct {
     missing: ?anyerror = null,
     /// The foreign static, by its symbol in the module, that this stands for. Another image holds its bytes.
     external: ?u32 = null,
+    /// How many bytes the type of an external one has.
+    extent: u64 = 0,
 
     pub const Link = struct { offset: u32, target: ImageId };
     /// What a program may write to by way of a static: nothing, its own bytes (interior mutability), or also what it
@@ -113,8 +115,6 @@ pub const Pool = struct {
     merged: std.HashMapUnmanaged(ImageId, void, Content, 80) = .empty,
     /// Set where records are made: then these say what each address is, and which static an image is.
     traced: bool = false,
-    /// Whether the loader can write the address of an import into data.
-    binds: bool = true,
     homes: IdMap(Address, ImageId) = .empty,
     owners: IdMap(ImageId, ids.Def) = .empty,
 
@@ -203,11 +203,11 @@ pub const Pool = struct {
         return id;
     }
     /// What `sym` names, wherever the loader finds it.
-    pub fn imported(pool: *Pool, sym: u32) !ImageId {
-        return pool.add(.{ .bytes = &.{}, .alignment = 1, .writable = true, .external = sym, .home = .{ .offset = 0 } });
+    pub fn imported(pool: *Pool, sym: u32, extent: u64, alignment: u32) !ImageId {
+        return pool.add(.{ .bytes = &.{}, .alignment = alignment, .writable = true, .external = sym, .extent = extent, .home = .{ .offset = 0 } });
     }
-    pub fn foreignStatic(pool: *Pool, def: ids.Def, sym: u32) !void {
-        const id = try pool.imported(sym);
+    pub fn foreignStatic(pool: *Pool, def: ids.Def, sym: u32, extent: u64, alignment: u32) !void {
+        const id = try pool.imported(sym, extent, alignment);
         try pool.statics.put(pool.allocator, def, id);
         if (pool.traced) try pool.owners.put(pool.allocator, id, def);
     }
@@ -283,9 +283,8 @@ pub const Pool = struct {
                     continue;
                 }
                 if (pool.image(p.target).external) |sym| {
-                    // Mach-O has eight bits for a distance from an import.
-                    if (try it.word(p.offset) != 0 or !pool.binds) return error.GapForeignStaticPointer;
-                    try pool.module.addDataPointer(pool.allocator, .{ .at = it.home.?.offset + p.offset, .target = .{ .external = sym } });
+                    const distance = std.math.cast(i32, @as(i64, @bitCast(try it.word(p.offset)))) orelse return error.GapForeignStaticPointer;
+                    try pool.module.addDataPointer(pool.allocator, .{ .at = it.home.?.offset + p.offset, .target = .{ .external = .{ .sym = sym, .distance = distance } } });
                     continue;
                 }
                 const to = pool.image(p.target).home orelse return error.UnplacedConstant;
@@ -321,7 +320,7 @@ pub const Pool = struct {
     pub fn reach(pool: *Pool, ts: ty.Types, k: g.Constant) !void {
         const value = try find(pool, k) orelse return;
         switch (ts.tag(k.ty)) {
-            .adt, .closure, .coroutine, .tuple, .array => try pool.place(value.image, false),
+            .adt, .closure, .coroutine, .coroutine_closure, .tuple, .array => try pool.place(value.image, false),
             else => for (pool.image(value.image).pointers) |p| if (pool.image(p.target).home == null) try pool.place(p.target, false),
         }
     }
@@ -468,7 +467,9 @@ pub fn operand(c: *lower.Context, k: g.Constant) !ssa.ValueId {
     if (places.pointer(c.ts, k.ty)) {
         try places.thinWith(c.ts, k.ty, c.records);
         if (try find(c.pool, k)) |value| return part(c, c.pool.?.image(value.image), 0);
-        return address(c.pool orelse return error.GapConstantPool, c.b, try target(c.pool, k));
+        const p = c.pool orelse return error.GapConstantPool;
+        const id = try target(c.pool, k);
+        return if (p.image(id).function) |function| dispatch.pointer(c, function) else address(p, c.b, id);
     }
     const v = try bits(c.ts, c.pool, k);
     if (floats.kind(k.ty)) |f| return c.b.reinterpret(try c.b.constU64(@truncate(v)), f);
@@ -545,8 +546,8 @@ pub const Loaded = struct {
             return p;
         }
         try frame.charge(it.bytes.len);
-        if (it.missing != null) {
-            const p = try frame.mem.pending(frame.a, it.bytes.len, it.alignment);
+        if (it.missing != null or it.external != null) {
+            const p = if (it.missing != null) try frame.mem.closed(frame.a, it.bytes.len, it.alignment, error.ConstantCycle) else try frame.mem.closed(frame.a, it.extent, it.alignment, error.ForeignStaticInConstant);
             try state.images.put(frame.a, id, p);
             try state.sources.put(frame.a, p.id, id);
             return p;

@@ -397,6 +397,8 @@ pub const Annotations = struct {
                     try self.types.append(s.a, ann.ty);
                 },
                 .expr => |e| {
+                    // An offset is the same whatever the lifetimes are, and asks nothing of them.
+                    if (s.h.exprs[@backingInt(e)] == .offset_of) continue;
                     if (s.h.exprs[@backingInt(e)] != .cast) return error.GapRegionAnnotation;
                     try self.casts.put(s.a, e, @intCast(self.types.items.len));
                     try self.types.append(s.a, ann.ty);
