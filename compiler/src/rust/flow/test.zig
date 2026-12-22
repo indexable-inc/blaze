@@ -238,6 +238,27 @@ test "rust.flow parameters copy through supertraits" {
         .{ " fn f<T:N>(x:&T::V)->T::V {*x} trait N{type V:M;} trait M:C{}", 0 },
         .{ " fn f<T:N<V=u8>>(x:&T::V)->u8 {*x} trait N{type V;}", 0 },
         .{ " fn f<T:N>(x:&R<T>)->R<T> {*x} trait N:C{} struct R<T>(T); impl<T:C> C for R<T>{}", 0 },
+        .{ " fn f<T:N>(x:&O<T::V>)->O<T::V> {*x} trait N{type V:C;} enum O<T>{A(T),B} impl<T:C> C for O<T>{}", 0 },
+        .{ " fn f<T:N>(x:&O<T::V>)->O<T::V> {*x} trait N{type V;} enum O<T>{A(T),B} impl<T:C> C for O<T>{}", 507 },
+        .{ " fn f<T:N>(x:O<T::V>)->(O<T::V>,O<T::V>) {(x,x)} trait N{type V;} enum O<T>{A(T),B}", 382 },
+        .{ " fn f<T:N>(mut i:T)->i32 {match i.next() {O::A(_)=>1,O::B=>0}} trait N{type V; fn next(&mut self)->O<Self::V>;} enum O<T>{A(T),B}", 0 },
+        .{ " trait N:S{type V; fn f(mut self)->O<Self::V>{let x=self.next(); x} fn next(&mut self)->O<Self::V>;} enum O<T>{A(T),B}", 0 },
+    });
+}
+
+test "rust.flow a scrutinee is a place that only a binding moves from" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<T>(x:&O<T>)->bool {match *x {O::A(_)=>true,O::B=>false}} enum O<T>{A(T),B}", 0 },
+        .{ "fn f<T>(x:&O<T>)->O<&T> {match *x {O::A(ref y)=>O::A(y),O::B=>O::B}} enum O<T>{A(T),B}", 0 },
+        .{ "fn f<T>(x:&mut O<T>)->O<&mut T> {match *x {O::A(ref mut y)=>O::A(y),O::B=>O::B}} enum O<T>{A(T),B}", 0 },
+        .{ "fn f<T>(x:&O<T>)->bool {if let O::A(_)=*x {true} else {false}} enum O<T>{A(T),B}", 0 },
+        .{ "fn f<T>(x:&O<T>)->O<T> {match *x {O::A(y)=>O::A(y),O::B=>O::B}} enum O<T>{A(T),B}", 507 },
+        .{ "fn f<T>(x:&(T,i32))->i32 {let (_,n)=*x; n}", 0 },
+        .{ "fn f<T>(x:&(T,i32))->T {let (t,_)=*x; t}", 507 },
+        .{ "fn f<T>(x:&[O<T>],i:usize)->bool {match x[i] {O::A(_)=>true,O::B=>false}} enum O<T>{A(T),B}", 0 },
+        .{ "fn f(x:&[i32])->i32 {match *x {[a,..]=>a,_=>0}}", 0 },
+        .{ "fn f<T>(x:O<T>,n:i32)->i32 {match x {O::A(_) if n==1=>1,O::A(ref y) if n==2=>{y;2},_=>0}} enum O<T>{A(T),B}", 0 },
+        .{ "fn f<T>(x:T)->T {match x {y=>y}}", 0 },
     });
 }
 

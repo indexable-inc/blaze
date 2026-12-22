@@ -7,7 +7,8 @@ const ty = @import("../../types/ty.zig");
 const typed = @import("../../body/typed.zig");
 const fold = @import("../../types/fold.zig");
 
-fn initial(s: anytype, e: h.Expr) anyerror!g.Place {
+/// The place that `e` names, or a temporary with its value.
+pub fn initial(s: anytype, e: h.Expr) anyerror!g.Place {
     const i = @backingInt(e);
     switch (s.h.exprs[i]) {
         .local, .field, .downcast, .index => return s.rawPlace(e),

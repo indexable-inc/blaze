@@ -1,7 +1,6 @@
 //! Every file with a named test, so that any test filter finds its tests: Zig collects the tests of
 //! a file only once something analysed imports it. Each suite shares one module.
-const std = @import("std");
-
+//! `lists.zig` writes this list.
 comptime {
     _ = @import("backend_tests/execution.zig");
     _ = @import("backend_tests/gpu.zig");
@@ -63,21 +62,25 @@ comptime {
     _ = @import("know/mod.zig");
     _ = @import("l1_frontier.zig");
     _ = @import("ladder/bodies.zig");
+    _ = @import("ladder/compare.zig");
     _ = @import("ladder/graph.zig");
     _ = @import("ladder/items.zig");
+    _ = @import("ladder/ledger.zig");
     _ = @import("ladder/mod.zig");
     _ = @import("ladder/names.zig");
+    _ = @import("ladder/render.zig");
     _ = @import("ladder/score.zig");
     _ = @import("ladder/team.zig");
-    _ = @import("main.zig");
     _ = @import("rust/body/check/associated.zig");
     _ = @import("rust/body/check/calls.zig");
     _ = @import("rust/body/check/coroutine.zig");
+    _ = @import("rust/body/check/given.zig");
     _ = @import("rust/body/check/integers.zig");
     _ = @import("rust/body/check/opaque.zig");
     _ = @import("rust/body/check/operator.zig");
     _ = @import("rust/body/check/ops.zig");
     _ = @import("rust/body/check/pattern.zig");
+    _ = @import("rust/body/check/scope.zig");
     _ = @import("rust/body/lower/builtin.zig");
     _ = @import("rust/body/lower/sugar.zig");
     _ = @import("rust/body/mod.zig");
@@ -150,9 +153,9 @@ comptime {
     _ = @import("rust/layout/variants.zig");
     _ = @import("rust/layout/widths.zig");
     _ = @import("rust/map.zig");
-    _ = @import("rust/mod.zig");
     _ = @import("rust/mono/dispatch.zig");
     _ = @import("rust/mono/native.zig");
+    _ = @import("rust/mono/vectors.zig");
     _ = @import("rust/names/attrs.zig");
     _ = @import("rust/names/builtin.zig");
     _ = @import("rust/names/builtin/asm.zig");
@@ -209,6 +212,7 @@ comptime {
     _ = @import("rust/types/cache.zig");
     _ = @import("rust/types/fold.zig");
     _ = @import("rust/types/infer.zig");
+    _ = @import("rust/types/lifetimes_test.zig");
     _ = @import("rust/types/match.zig");
     _ = @import("rust/types/outlives.zig");
     _ = @import("rust/types/relate.zig");
@@ -244,33 +248,4 @@ comptime {
     _ = @import("tier0/tier0_tests/aarch64.zig");
     _ = @import("tier0/tier0_tests/lazy.zig");
     _ = @import("tier0/tier0_tests/specialization.zig");
-    _ = @import("x86_64_tests.zig");
-}
-
-/// `bench_tests.zig` owns these.
-const benches = [_][]const u8{ "accel/", "bench_tests.zig", "codegen/neon_kernels", "all_tests.zig" };
-
-test "every file with a named test is imported here" {
-    const t = std.testing;
-    var dir = try std.Io.Dir.cwd().openDir(t.io, "src", .{ .iterate = true });
-    defer dir.close(t.io);
-    var walker = try dir.walk(t.allocator);
-    defer walker.deinit();
-    var missing = false;
-    files: while (try walker.next(t.io)) |file| {
-        if (file.kind != .file or !std.mem.endsWith(u8, file.basename, ".zig")) continue;
-        const path = try t.allocator.dupe(u8, file.path);
-        defer t.allocator.free(path);
-        std.mem.replaceScalar(u8, path, '\\', '/');
-        for (benches) |prefix| if (std.mem.startsWith(u8, path, prefix)) continue :files;
-        const text = try dir.readFileAlloc(t.io, file.path, t.allocator, .unlimited);
-        defer t.allocator.free(text);
-        if (std.mem.find(u8, text, "\ntest \"") == null) continue;
-        const line = try std.fmt.allocPrint(t.allocator, "    _ = @import(\"{s}\");\n", .{path});
-        defer t.allocator.free(line);
-        if (std.mem.find(u8, @embedFile("all_tests.zig"), line) != null) continue;
-        missing = true;
-        std.debug.print("src/all_tests.zig lacks{s}", .{line[3..]});
-    }
-    try t.expect(!missing);
 }

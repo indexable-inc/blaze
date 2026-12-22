@@ -80,11 +80,16 @@ fn buildBlaze(b: *std.Build) void {
     layers.addDirectoryArg(b.path("src/rust"));
     layers.has_side_effects = true;
     check.dependOn(&layers.step);
+    const lists = b.addRunArtifact(b.addExecutable(.{ .name = "lists", .root_module = b.createModule(.{ .root_source_file = b.path("lists.zig"), .target = b.graph.host }) }));
+    lists.addDirectoryArg(b.path("src"));
+    lists.has_side_effects = true;
+    check.dependOn(&lists.step);
     // Everything a change needs before landing, in one parallel run.
     const gate = b.step("gate", "Format check, correctness tests, and Linux and Windows type checks");
     gate.dependOn(&b.addRunArtifact(converter_tests).step);
     gate.dependOn(&layers.step);
-    gate.dependOn(&b.addFmt(.{ .check = true, .paths = &.{ b.path("src"), b.path("tools/to_blaze"), b.path("build.zig"), b.path("layers.zig"), b.path("test_runner.zig") } }).step);
+    gate.dependOn(&lists.step);
+    gate.dependOn(&b.addFmt(.{ .check = true, .paths = &.{ b.path("src"), b.path("tools/to_blaze"), b.path("build.zig"), b.path("layers.zig"), b.path("lists.zig"), b.path("test_runner.zig") } }).step);
     for ([_]std.Target.Query{
         .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu },
         .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .gnu },

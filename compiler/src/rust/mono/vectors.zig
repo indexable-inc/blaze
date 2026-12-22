@@ -2,40 +2,16 @@
 //! lane, so the constant evaluator and native code cannot disagree about one.
 //! `native` replaces a whole call where both targets have the instruction.
 const std = @import("std");
-const rust = @import("../mod.zig");
-const g = rust.graph;
-const T = rust.ty.Term;
+const g = @import("../flow/graph.zig");
+const ty = @import("../types/ty.zig");
+const fold = @import("../types/fold.zig");
+const constants = @import("../code/constants.zig");
+const calls = @import("../code/lanes.zig");
+const T = ty.Term;
 const bits = @import("bits.zig");
 const Native = @import("../code/vectors.zig").Op;
 
-pub const Op = union(enum) {
-    binary: g.BinaryOp,
-    /// A lane is all ones for true.
-    compare: g.BinaryOp,
-    bits: bits.Op,
-    neg,
-    abs,
-    cast,
-    shuffle,
-    splat,
-    extract,
-    insert,
-    select,
-    bitmask,
-    fold: Fold,
-
-    pub const Fold = enum { add, mul, bit_and, bit_or, bit_xor, min, max, add_ordered, mul_ordered, all, any };
-
-    pub fn arity(op: Op) usize {
-        return switch (op) {
-            .bits => |b| b.arity(),
-            .neg, .abs, .cast, .splat, .bitmask => 1,
-            .binary, .compare, .extract => 2,
-            .shuffle, .insert, .select => 3,
-            .fold => |f| if (f == .add_ordered or f == .mul_ordered) 2 else 1,
-        };
-    }
-};
+pub const Op = calls.Op;
 
 /// A `repr(simd)` struct: one array of scalars.
 pub const Shape = struct {
@@ -53,7 +29,7 @@ pub const Shape = struct {
         const def = try queue.q.adt(adt.def);
         if (def.repr.scalable) return error.GapScalableVector;
         if (!def.repr.simd or def.kind != .struct_ or def.variants[0].fields.len != 1) return error.InvalidVector;
-        const array = try rust.types.fold.erase(ts, try queue.layout.fieldType(def.variants[0].fields[0], adt.args));
+        const array = try fold.erase(ts, try queue.layout.fieldType(def.variants[0].fields[0], adt.args));
         if (ts.tag(array) != .array) return error.InvalidVector;
         const info = ts.get(array).array;
         const len = std.math.cast(u32, try @import("../code/arrays.zig").length(ts, info.len)) orelse return error.InvalidVector;
@@ -62,7 +38,7 @@ pub const Shape = struct {
 };
 
 const Kind = enum { signed, unsigned, float, other };
-fn kindOf(ts: rust.ty.Types, t: T) Kind {
+fn kindOf(ts: ty.Types, t: T) Kind {
     if (ts.tag(t) != .prim) return .other;
     return switch (ts.get(t).prim) {
         .u8, .u16, .u32, .u64, .u128, .usize => .unsigned,
@@ -94,24 +70,6 @@ pub fn native(queue: anytype, op: Op, key: T) !?Native {
         .other => return null,
     });
 }
-
-/// The lane numbers that a shuffle's last argument holds.
-pub const Indices = struct {
-    bytes: []const u8,
-    pub fn of(pool: *const rust.code.constants.Pool, value: g.Operand, len: u32, limit: u32) !Indices {
-        if (value != .constant) return error.GapShuffleIndices;
-        const found = try rust.code.constants.find(pool, value.constant) orelse return error.GapShuffleIndices;
-        const image = pool.image(found.image);
-        for (image.undef) |span| if (span.start < @as(u64, len) * 4) return error.InvalidShuffle;
-        if (image.pointers.len != 0 or image.bytes.len < @as(u64, len) * 4) return error.InvalidShuffle;
-        const all: Indices = .{ .bytes = image.bytes };
-        for (0..len) |i| if (all.at(i) >= limit) return error.ShuffleOutOfBounds;
-        return all;
-    }
-    pub fn at(x: Indices, i: usize) u32 {
-        return std.mem.readInt(u32, x.bytes[4 * i ..][0..4], .little);
-    }
-};
 
 fn Lanes(comptime R: type) type {
     return struct {
@@ -171,7 +129,7 @@ fn Lanes(comptime R: type) type {
         /// A lane whose number is a constant or a `u32` in a local.
         fn numbered(l: L, s: Shape, x: g.Place, index: V) !g.Place {
             if (index == .constant) {
-                const n = try rust.code.constants.bits(l.r.ts, &l.queue.pool, index.constant);
+                const n = try constants.bits(l.r.ts, &l.queue.pool, index.constant);
                 if (n >= s.len) return error.VectorIndexOutOfBounds;
                 return (try l.lane(s, x, @intCast(n))).copy;
             }
@@ -276,7 +234,7 @@ pub fn lower(r: anytype, queue: anytype, block: *g.BlockInfo, op: Op, args: []co
     const y = if (args.len > 1) try r.home(block, args[1]) else x;
     if (op == .shuffle) {
         if (s.elem != out.elem) return error.InvalidVector;
-        const indices = try Indices.of(&queue.pool, args[2], out.len, 2 * s.len);
+        const indices = try calls.Indices.of(&queue.pool, args[2], out.len, 2 * s.len);
         for (lanes, 0..) |*v, i| {
             const n = indices.at(i);
             v.* = if (n < s.len) try l.lane(s, x, n) else try l.lane(s, y, n - s.len);

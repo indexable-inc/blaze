@@ -31,7 +31,6 @@ pub const Gap = error{
     GapAggregateConstant,
     GapAggregateDropDepth,
     GapAggregateMove,
-    GapAggregatePattern,
     GapAggregateType,
     GapAggregateVararg,
     GapAliasOwnership,
@@ -355,6 +354,7 @@ pub const Gap = error{
     GapScopedSyntaxTrait,
     GapSelectedClosure,
     GapSharedMutableImage,
+    GapShuffleIndices,
     GapSliceBorrow,
     GapSliceCast,
     GapSliceConstant,
@@ -364,7 +364,6 @@ pub const Gap = error{
     GapSliceRvalue,
     GapSpread,
     GapSpreadArguments,
-    GapStackAlignment,
     GapStartRuntime,
     GapStatement,
     GapStatic,
@@ -429,7 +428,11 @@ pub const Gap = error{
     GapVariantPattern,
     GapVariantType,
     GapVariantWrite,
+    GapVectorCast,
     GapVectorConstant,
+    GapVectorLane,
+    GapVectorMask,
+    GapVectorReduction,
     GapVendorIntrinsic,
     GapVirtualMethod,
     GapVtable,
@@ -478,41 +481,3 @@ pub const Gap = error{
     UnsupportedWindowsMacroInput,
     UnsupportedWorkspaceGlob,
 };
-
-test "rust.names every gap error is listed, and every listed one is raised" {
-    const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var raised: std.StringArrayHashMapUnmanaged(void) = .empty;
-    var dir = try std.Io.Dir.cwd().openDir(t.io, "src/rust", .{ .iterate = true });
-    defer dir.close(t.io);
-    var walk = try dir.walk(a);
-    while (try walk.next(t.io)) |entry| {
-        if (entry.kind != .file or !std.mem.endsWith(u8, entry.basename, ".zig")) continue;
-        const text = try dir.readFileAlloc(t.io, entry.path, a, .limited(16 << 20));
-        var rest = text;
-        while (std.mem.indexOf(u8, rest, "error.")) |at| {
-            rest = rest[at + "error.".len ..];
-            const end = for (rest, 0..) |c, i| {
-                if (!std.ascii.isAlphanumeric(c)) break i;
-            } else rest.len;
-            try raised.put(a, rest[0..end], {});
-        }
-    }
-    var missing: usize = 0;
-    for (raised.keys()) |name| {
-        if (!std.mem.startsWith(u8, name, "Gap") and !std.mem.startsWith(u8, name, "Unsupported")) continue;
-        const listed = for (@typeInfo(Gap).error_set.error_names.?) |known| {
-            if (std.mem.eql(u8, known, name)) break true;
-        } else false;
-        if (listed) continue;
-        missing += 1;
-        std.debug.print("error.{s} is not in Gap in src/rust/state.zig\n", .{name});
-    }
-    for (@typeInfo(Gap).error_set.error_names.?) |name| if (!raised.contains(name)) {
-        missing += 1;
-        std.debug.print("Gap.{s} in src/rust/state.zig is raised nowhere\n", .{name});
-    };
-    try t.expectEqual(0, missing);
-}
