@@ -183,7 +183,11 @@ pub const Facts = struct {
                 if (alias.kind == .opaque_ or alias.kind == .inherent) return null;
                 var concrete = v;
                 if ((try solver.normalize(&concrete)).status != .yes) return null;
-                if (concrete != v) break :blk try f.classify(solver, concrete, depth + 1) orelse return null;
+                if (concrete != v) {
+                    // The body checker owes for naming the type. Here only a proof of `Copy` counts.
+                    solver.table.owed.shrinkRetainingCapacity(debts);
+                    break :blk try f.classify(solver, concrete, depth + 1) orelse return null;
+                }
                 if (alias.kind != .projection or !ts.flags(v).has_param) return null;
                 break :blk try abstract(solver, v) orelse return null;
             },
@@ -194,7 +198,10 @@ pub const Facts = struct {
                 if (flags.has_alias) {
                     var normalized = v;
                     if ((try solver.normalize(&normalized)).status != .yes) return null;
-                    if (normalized != v) break :blk try f.classify(solver, normalized, depth + 1) orelse return null;
+                    if (normalized != v) {
+                        solver.table.owed.shrinkRetainingCapacity(debts);
+                        break :blk try f.classify(solver, normalized, depth + 1) orelse return null;
+                    }
                 }
                 if (flags.has_unevaluated) return null;
                 const copy = solver.q.lang(.copy) orelse return null;
@@ -230,7 +237,7 @@ pub const Facts = struct {
 
 // Only an explicit positive bound licenses a copy before monomorphization.
 // Region erasure must not turn a lifetime-specific bound into a blanket one.
-fn copyBounds(facts: *Facts, a: std.mem.Allocator, ts: ty.Types, q: anytype, owner: ids.Def) !ty.List {
+pub fn copyBounds(facts: *Facts, a: std.mem.Allocator, ts: ty.Types, q: anytype, owner: ids.Def) !ty.List {
     const copy = q.lang(.copy) orelse return .no_args;
     var preds: std.ArrayList(ty.Arg) = .empty;
     var d = owner;
@@ -280,17 +287,17 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
     for (t.closures) |closure| for (closure.captures) |capture| {
         _ = try facts.classify(&solver, capture.ty, 0);
     };
+    if (t.closures.len != 0) {
+        const mutable = try a.alloc(bool, h.locals.len);
+        @memset(mutable, false);
+        for (h.pats) |p| if (p == .bind) {
+            mutable[@backingInt(p.bind.local)] = p.bind.mode.is_mut;
+        };
+        facts.mutable = mutable;
+    }
     for (h.exprs, 0..) |node, i| if (node == .closure and ts.tag(t.expr_ty[i]) == .coroutine) {
         switch (node.closure.kind) {
             .async_block, .gen_block => {
-                if (facts.mutable.len == 0 and h.locals.len != 0) {
-                    const mutable = try a.alloc(bool, h.locals.len);
-                    @memset(mutable, false);
-                    for (h.pats) |p| if (p == .bind) {
-                        mutable[@backingInt(p.bind.local)] = p.bind.mode.is_mut;
-                    };
-                    facts.mutable = mutable;
-                }
                 try facts.behavior.put(a, t.expr_ty[i], .move);
             },
             else => return error.GapCoroutineKind,
@@ -624,7 +631,7 @@ pub fn construct(s: anytype, i: usize, dest: g.Place) anyerror!bool {
         else => return false,
     };
     if (active == null and fields.len != ctor.count) return error.GapConstructorArity;
-    const kind: g.Aggregate = .{ .adt = .{ .def = ctor.owner, .args = t.adt.args, .variant = ctor.index, .active_field = active } };
+    const kind: g.Aggregate = .{ .adt = .{ .def = ctor.owner, .args = t.adt.args, .variant = ctor.index, .active_field = active, .written = s.annotations.of(index) } };
     try s.assign(dest, .{ .aggregate = .{ .kind = kind, .fields = fields } }, s.h.expr_origins[i]);
     return true;
 }

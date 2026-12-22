@@ -148,5 +148,9 @@ pub fn child(a: std.mem.Allocator, ts: ty.Types, h: *const hir.Body, t: *const t
     view.owner = cl.def;
     view.value = cl.body;
     var env = try Environment.init(a, ts, info, t.expr_ty[e]);
-    return @import("mod.zig").inner(a, ts, &view, t, output, edition, overflow, facts, &env);
+    const frozen = try a.alloc(bool, info.captures.len);
+    for (frozen, info.captures) |*x, cap| x.* = cap.mode == .by_value and !facts.mutable[@backingInt(cap.local)];
+    var out = try @import("mod.zig").inner(a, ts, &view, t, output, edition, overflow, facts, &env);
+    out.frozen = frozen;
+    return out;
 }

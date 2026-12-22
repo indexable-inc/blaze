@@ -42,17 +42,18 @@ pub const Scope = struct {
     chain: std.ArrayList(E) = .empty,
     start: usize,
     borrows: IdMap(E, ty.Mutability) = .empty,
-    /// How often `*` was inserted after an expression: `self.f()` uses `*self`.
-    derefs: IdMap(E, u32) = .empty,
+    /// The built-in dereferences inserted after an expression before any overloaded one: `self.f()` uses `*self`.
+    derefs: IdMap(E, struct { n: u32 = 0, open: bool = true }) = .empty,
 
     fn adjustments(s: *Scope, c: anytype) !void {
         for (c.changes.items[s.start..]) |ch| switch (ch.adjustment.kind) {
+            .deref => |overloaded| {
+                const seen = (try s.derefs.getOrPutValue(c.a, ch.expr, .{})).value_ptr;
+                seen.open = seen.open and overloaded == null;
+                seen.n += @intFromBool(seen.open);
+            },
             .borrow => |b| try s.borrows.put(c.a, ch.expr, b.mutability),
             .borrow_raw => |m| try s.borrows.put(c.a, ch.expr, m),
-            .deref => |via| if (via == null) {
-                const n = try s.derefs.getOrPutValue(c.a, ch.expr, 0);
-                n.value_ptr.* += 1;
-            },
             else => {},
         };
     }
@@ -149,7 +150,9 @@ fn capture(c: anytype, s: *Scope, x: *const h.Closure, out: *t.Closure) anyerror
             continue;
         }
         const last = s.chain.items[use.start];
-        for (0..s.derefs.get(last) orelse 0) |_| {
+        for (0..if (s.derefs.get(last)) |d| d.n else 0) |_| {
+            // A pointer is followed, not borrowed, and no place behind it is captured.
+            if (c.ts.tag(base) == .ptr) indirect = true;
             if (c.ts.tag(base) != .ref) break;
             base = c.table.shallow(c.ts.get(base).ref.ty);
             if (precise and !x.by_move) {

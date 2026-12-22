@@ -466,6 +466,8 @@ fn arguments(c: anytype, e: Expr, args: hir.Range(Expr), sig: T, receiver: bool,
     const all = c.ts.items(s.tys);
     if (all.len == 0) return error.EmptySignature;
     const out = all[all.len - 1].term();
+    const outside = @as(usize, @intFromBool(receiver)) + hidden;
+    if (all.len - 1 < outside) return c.fault(e, .argument_count, .err, .err);
     const inputs = all[@intFromBool(receiver) .. all.len - 1 - hidden];
     if (if (s.flags.variadic) args.len < inputs.len else args.len != inputs.len)
         return c.fault(e, if (s.flags.variadic) .variadic_argument_count else .argument_count, .err, .err);
@@ -811,7 +813,7 @@ fn take(c: anytype, s: anytype, e: Expr, x: Method, chain: []const T, p: Pick) !
     };
     if (overloaded and (p.step == .mutable or (p.step == .value and kind == .ref and kind.ref.mutability == .mut))) try @import("operator.zig").makeMutable(c, x.receiver, chain[0], start);
     const m = try assoc.attempt(c, s, e, p.target, p.candidate, true, true) orelse return error.MethodProbeChanged;
-    if (x.args_generic) |syntax| try assoc.explicit(c, e, p.candidate.item, m.args, syntax);
+    if (x.args_generic) |syntax| try c.annotate(try assoc.explicit(c, e, p.candidate.item, m.args, syntax), .{ .args = e });
     switch (p.step) {
         .value => if (kind == .ref) {
             try c.adjust(x.receiver, .{ .deref = null }, kind.ref.ty);
@@ -928,9 +930,17 @@ test "rust.body method dereferences, probes, borrows and discharges bounds" {
         adjusted: [2]typed.Kind = undefined,
         n: usize = 0,
         input: T,
+        ty_nodes: []const T = &.{},
         pub fn written(_: *@This(), _: hir.TyNode, _: @FieldType(typed.Typed.Annotation, "on")) !T {
             return error.UnexpectedAnnotation;
         }
+        pub fn lowered(_: *@This(), _: hir.TyNode) !T {
+            return error.UnexpectedAnnotation;
+        }
+        pub fn lifetime(_: *@This(), _: @import("../../names/defs.zig").Place) !T {
+            return error.UnexpectedAnnotation;
+        }
+        pub fn annotate(_: *@This(), _: T, _: @FieldType(typed.Typed.Annotation, "on")) !void {}
         pub fn expr(c: *@This(), _: Expr, _: ?T) anyerror!T {
             return c.input;
         }

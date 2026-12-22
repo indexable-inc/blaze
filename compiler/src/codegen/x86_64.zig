@@ -192,9 +192,7 @@ fn instruction(c: *Lower, i: usize, x: ssa.Inst) CodegenError!void {
             try enc.cmpReg64(b, a, .r10, .r11);
             try enc.jccRel32(b, a, .ne, 0);
             const divide = b.items.len;
-            try enc.xorReg32(b, a, .r11, .r11);
-            try enc.subReg64(b, a, .r11, .rax);
-            try enc.movReg64(b, a, .rax, .r11);
+            try enc.neg64(b, a, .rax);
             try enc.jmpRel32(b, a, 0);
             const done = b.items.len;
             try patch(b, divide, done);

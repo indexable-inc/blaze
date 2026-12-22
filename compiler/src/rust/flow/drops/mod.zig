@@ -40,6 +40,7 @@ pub fn elaborate(a: A, ts: ty.Types, q: anytype, b: *const g.Body, facts: Facts)
     var out = b.*;
     out.phase = if (suspended) .checked else .lowered;
     out.annotations = &.{};
+    out.written = &.{};
     var s = Pass(@TypeOf(q)){ .a = a, .ts = ts, .solver = if (@TypeOf(q) == @TypeOf(null)) {} else .{ .q = q }, .b = b, .facts = facts };
     if (!drops and !rewrite) return s.audited(out);
 
@@ -441,7 +442,9 @@ fn Pass(comptime Q: type) type {
                 node.flag = @fromBackingInt(l);
                 s.flags += 1;
             }
-            if (!s.divided(id)) return;
+            // `parts` opens every variant of a divided enum, whichever variant was taken from.
+            const variant = node.place.path.len != 0 and s.b.projection(node.place)[node.place.path.len - 1] == .downcast;
+            if (!variant and !s.divided(id)) return;
             var child = node.first;
             while (child != none) : (child = s.nodes.items[child].next) try s.ask(child);
         }

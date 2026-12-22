@@ -12,8 +12,9 @@ const g = @import("../flow/graph.zig");
 const T = ty.Term;
 const Def = ids.Def;
 const bits = @import("bits.zig");
+const machine_ops = @import("../code/intrinsics.zig");
+const atomic = machine_ops.atomic;
 const vectors = @import("vectors.zig");
-const atomic = @import("../code/atomic.zig");
 
 pub const Rule = union(enum) {
     bits: bits.Op,
@@ -44,6 +45,14 @@ pub const Rule = union(enum) {
     abort,
     caller_location,
     distance,
+    /// An enum of one signed byte: -1, 0 or 1.
+    three_way,
+    volatile_load,
+    volatile_store,
+    unaligned_volatile_load,
+    unaligned_volatile_store,
+    /// Fills or copies a counted range.
+    transfer: machine_ops.transfer.Spec,
     /// The type argument decides whether `min` and `max` are signed.
     atomic: atomic.Kind,
     /// Calls one of two functions with the first argument spread out.
@@ -110,12 +119,18 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
     .{ "caller_location", .caller_location },
     .{ "ptr_offset_from", .distance },
     .{ "ptr_offset_from_unsigned", .distance },
-    .{ "compare_bytes", Rule{ .symbol = "memcmp" } },
+    .{ "volatile_load", .volatile_load },
+    .{ "volatile_store", .volatile_store },
+    .{ "unaligned_volatile_load", .unaligned_volatile_load },
+    .{ "unaligned_volatile_store", .unaligned_volatile_store },
+    .{ "copy", Rule{ .transfer = .{ .kind = .move, .source_first = true } } },
+    .{ "write_bytes", Rule{ .transfer = .{ .kind = .fill } } },
+    .{ "volatile_set_memory", Rule{ .transfer = .{ .kind = .fill, .@"volatile" = true } } },
+    .{ "volatile_copy_memory", Rule{ .transfer = .{ .kind = .move, .@"volatile" = true } } },
+    .{ "volatile_copy_nonoverlapping_memory", Rule{ .transfer = .{ .kind = .copy, .@"volatile" = true } } },
     .{ "atomic_load", Rule{ .atomic = .load } },
     .{ "atomic_store", Rule{ .atomic = .store } },
     .{ "atomic_xchg", Rule{ .atomic = .exchange } },
-    .{ "atomic_cxchg", Rule{ .atomic = .compare_exchange } },
-    .{ "atomic_cxchgweak", Rule{ .atomic = .compare_exchange } },
     .{ "atomic_xadd", Rule{ .atomic = .add } },
     .{ "atomic_xsub", Rule{ .atomic = .sub } },
     .{ "atomic_and", Rule{ .atomic = .bit_and } },
@@ -123,12 +138,15 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
     .{ "atomic_or", Rule{ .atomic = .bit_or } },
     .{ "atomic_xor", Rule{ .atomic = .bit_xor } },
     .{ "atomic_max", Rule{ .atomic = .max } },
-    .{ "atomic_min", Rule{ .atomic = .min } },
     .{ "atomic_umax", Rule{ .atomic = .max } },
+    .{ "atomic_min", Rule{ .atomic = .min } },
     .{ "atomic_umin", Rule{ .atomic = .min } },
+    .{ "atomic_cxchg", Rule{ .atomic = .compare_exchange } },
+    .{ "atomic_cxchgweak", Rule{ .atomic = .compare_exchange } },
     .{ "atomic_fence", Rule{ .atomic = .fence } },
-    // A fence of the processor also holds the compiler back.
-    .{ "atomic_singlethreadfence", Rule{ .atomic = .fence } },
+    .{ "atomic_singlethreadfence", Rule{ .atomic = .compiler_fence } },
+    .{ "three_way_compare", .three_way },
+    .{ "compare_bytes", Rule{ .symbol = "memcmp" } },
     .{ "arith_offset", Rule{ .binary = .offset } },
     .{ "simd_add", Rule{ .vector = .{ .binary = .add } } },
     .{ "simd_sub", Rule{ .vector = .{ .binary = .sub } } },
@@ -187,37 +205,54 @@ pub fn find(q: anytype, d: Def) !?Rule {
 }
 
 /// The back end's own operation for this item, if a rewrite does not cover it.
-pub fn machine(queue: anytype, rule: Rule, key: T) !?@import("../code/intrinsics.zig").Binding {
+pub fn machine(queue: anytype, rule: Rule, key: T) !?machine_ops.Binding {
     const ts = queue.ts;
-    if (rule == .caller_location) return .{ .simple = .caller_location };
-    if (rule == .distance) return .{ .simple = .pointer_distance };
-    if (rule == .atomic) {
-        const args = ts.items(ts.get(key).fn_def.args);
-        var orders: [2]atomic.Order = undefined;
-        var n: usize = 0;
-        for (args) |arg| if (arg.sort == .const_ and n < orders.len and arg.term() != T.err) {
-            // `VOLATILE` follows the orderings, and no access here is ever merged or dropped.
-            if (try order(ts, arg.term())) |o| {
-                orders[n] = o;
-                n += 1;
-            }
-        };
-        if (n != @as(usize, if (rule.atomic == .compare_exchange) 2 else 1)) return error.InvalidAtomicOrder;
-        return .{ .atomic = .{ .kind = rule.atomic, .order = orders[0], .failure = if (n == 2) orders[1] else null } };
-    }
-    if (rule == .vector) return if (try vectors.native(queue, rule.vector, key)) |op| .{ .vector = op } else null;
-    if (rule != .bits or !try bits.wideRotation(ts, rule.bits, ts.items(ts.get(key).fn_def.args)[0].term())) return null;
-    return .{ .simple = if (rule.bits == .rotate_left) .rotate_left else .rotate_right };
+    const op: machine_ops.Op = switch (rule) {
+        .atomic => |kind| {
+            try available(queue, kind, key);
+            return .{ .atomic = try ordered(ts, kind, key) };
+        },
+        .vector => |v| return if (try vectors.native(queue, v, key)) |op| .{ .vector = op } else null,
+        .caller_location => .caller_location,
+        .distance => .pointer_distance,
+        .volatile_load => .volatile_load,
+        .volatile_store => .volatile_store,
+        .unaligned_volatile_load => .unaligned_volatile_load,
+        .unaligned_volatile_store => .unaligned_volatile_store,
+        .transfer => |spec| return .{ .transfer = spec },
+        .bits => |b| if (!try bits.wideRotation(ts, b, ts.items(ts.get(key).fn_def.args)[0].term())) return null else if (b == .rotate_left) .rotate_left else .rotate_right,
+        else => return null,
+    };
+    return .{ .simple = op };
 }
 
-/// The library declares the orderings in this order. Null for a constant that is no enum.
-fn order(ts: ty.Types, k: T) !?atomic.Order {
-    if (ts.tag(k) != .ct_tree) return null;
-    const fields = ts.items(ts.get(k).ct_tree.fields);
-    if (fields.len != 1 or ts.tag(fields[0].term()) != .ct_int) return error.InvalidAtomicOrder;
-    const all = [_]atomic.Order{ .relaxed, .release, .acquire, .acq_rel, .seq_cst };
-    const n = ts.get(fields[0].term()).ct_int.w0;
-    return if (n < all.len) all[n] else error.InvalidAtomicOrder;
+/// An x86-64 processor without `cmpxchg16b` has no instruction for sixteen bytes.
+fn available(queue: anytype, kind: atomic.Kind, key: T) !void {
+    const callee = queue.ts.get(key).fn_def;
+    if (kind == .fence or kind == .compiler_fence or !code.wide(queue.ts.items(callee.args)[0].term())) return;
+    for (queue.q.db.crates[callee.def.crate].options.cfg.values) |v| {
+        if (std.mem.eql(u8, v.key, "target_has_atomic") and std.mem.eql(u8, v.value, "128")) return;
+    }
+    return error.GapAtomicWidth;
+}
+
+/// The orders stand among the generic arguments as `AtomicOrdering` values: success, then failure.
+fn ordered(ts: ty.Types, kind: atomic.Kind, key: T) !atomic.Spec {
+    // The declaration order of the library's `AtomicOrdering`, which the language fixes.
+    const orders = [_]atomic.Order{ .relaxed, .release, .acquire, .acq_rel, .seq_cst };
+    var found: [2]atomic.Order = undefined;
+    var n: usize = 0;
+    for (ts.items(ts.get(key).fn_def.args)) |arg| {
+        if (ts.tag(arg.term()) != .ct_tree) continue;
+        const variant = ts.items(ts.get(arg.term()).ct_tree.fields);
+        if (variant.len != 1 or ts.tag(variant[0].term()) != .ct_int) return error.InvalidAtomicOrder;
+        const i = ts.get(variant[0].term()).ct_int.w0;
+        if (n == found.len or i >= orders.len) return error.InvalidAtomicOrder;
+        found[n] = orders[i];
+        n += 1;
+    }
+    if (n != @as(usize, if (kind == .compare_exchange) 2 else 1)) return error.InvalidAtomicOrder;
+    return .{ .kind = kind, .order = found[0], .failure = if (n == 2) found[1] else null };
 }
 
 fn constant(ts: ty.Types, t: T, n: u128) !T {
@@ -325,17 +360,17 @@ pub const Rewrite = struct {
         if (rule == .select_eval) return r.select(queue, block, c, args);
         const dest = try r.placeType(c.dest);
         const arity: usize = switch (rule) {
-            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance, .atomic => return error.InvalidIntrinsic,
+            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .atomic => return error.InvalidIntrinsic,
             inline .bits, .vector => |op| op.arity(),
             .fact, .check, .inhabited => 0,
             .skip => args.len,
             .read, .transmute, .use, .value_fact, .discriminant, .metadata, .assume => 1,
-            .binary, .unchecked, .checked, .write, .raw_ptr, .element, .swap => 2,
+            .binary, .unchecked, .checked, .write, .raw_ptr, .element, .swap, .three_way => 2,
             .copy => 3,
         };
         if (args.len != arity) return error.CallArity;
         const value: ?g.Rvalue = switch (rule) {
-            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance, .atomic => unreachable,
+            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .atomic => unreachable,
             .vector => |op| {
                 try vectors.lower(r, queue, block, op, args, c.dest, dest);
                 return r.jump(block, c);
@@ -348,6 +383,15 @@ pub const Rewrite = struct {
             .value_fact => |kind| try r.valueFact(queue, block, if (kind == .size) .size else .alignment, args[0], generics[0].term(), dest),
             // Constant evaluation always looks for undefined behaviour. The run tier has every check off.
             .check => |kind| try number(r.ts, .bool, if (queue.program == null) 0 else if (kind == .ub) 1 else return error.GapConstantCheck),
+            .three_way => blk: {
+                var sides: [2]g.Operand = undefined;
+                for (&sides, [_]g.BinaryOp{ .gt, .lt }) |*side, op| {
+                    const flag = try r.temporary(block, .bool, .{ .binary = .{ .op = op, .lhs = args[0], .rhs = args[1] } });
+                    side.* = .{ .copy = try r.temporary(block, .prim(.i8), .{ .cast = .{ .kind = .int_to_int, .ty = .prim(.i8), .value = .{ .copy = flag } } }) };
+                }
+                const sign = try r.temporary(block, .prim(.i8), .{ .binary = .{ .op = .sub, .lhs = sides[0], .rhs = sides[1] } });
+                break :blk try r.transmute(queue, .{ .copy = sign }, dest);
+            },
             .use => .{ .use = args[0] },
             .transmute => try r.transmute(queue, args[0], dest),
             .read => .{ .use = .{ .copy = try r.extend(try r.home(block, args[0]), &.{.deref}) } },

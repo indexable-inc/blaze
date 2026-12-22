@@ -13,7 +13,28 @@ const Solver = solving.solve.Solver(*Worker);
 const intrinsics = @import("intrinsics.zig");
 const Symbol = struct { name: ids.Symbol, kind: enum { hook, internal, exported } };
 
+/// `def` is none when the program defines the symbol twice.
+const Provider = struct { def: Def, weak: bool };
+
 const has = @import("../items/data.zig").hasAttribute;
+
+/// How `#[linkage]` places a definition. A weak one gives way to another definition of its symbol.
+/// The program is one module that exports no names, so nothing outside can replace it.
+pub fn linkage(q: *Worker, d: Def) enum { external, weak, other } {
+    if (!has(q, d, "linkage")) return .external;
+    var space: [512]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&space);
+    const text = (attributeText(fixed.allocator(), q, d, "linkage") catch null) orelse return .other;
+    if (std.mem.eql(u8, text, "weak")) return .weak;
+    return if (std.mem.eql(u8, text, "external")) .external else .other;
+}
+
+/// The symbol that a function with a body defines for declarations elsewhere.
+fn defined(q: *Worker, d: Def) !?Symbol {
+    if (has(q, d, "panic_handler")) return .{ .name = try q.symbol("panic_impl"), .kind = .hook };
+    if (has(q, d, "rustc_std_internal_symbol")) return .{ .name = q.name(d), .kind = .internal };
+    return if (has(q, d, "no_mangle")) .{ .name = q.name(d), .kind = .exported } else null;
+}
 
 /// `#[track_caller]`, on the function or on the trait method it implements.
 pub fn tracked(q: *Worker, d: Def) !bool {
@@ -39,7 +60,7 @@ pub const Dispatch = struct {
 
     intrinsics: @import("../code/intrinsics.zig").Table = .empty,
     rules: IdMap(Def, ?intrinsics.Rule) = .empty,
-    providers: IdMap(Symbol, Def) = .empty,
+    providers: IdMap(Symbol, Provider) = .empty,
     /// Declarations whose provider has another signature, or needs no code (null).
     forwards: IdMap(T, ?T) = .empty,
     /// Foreign declarations of a language item, which another crate defines.
@@ -57,11 +78,16 @@ pub const Dispatch = struct {
     fn internal(self: *Dispatch, queue: anytype, key: T) anyerror!T {
         const q = queue.q;
         const f = queue.ts.get(key).fn_def;
-        if (q.kind(f.def) != .fn_ or q.node(f.def) != .item_fn or q.node(f.def).item_fn.body != .none) return key;
-        const owner = q.parent(f.def) orelse return key;
-        if (q.kind(owner) != .foreign_mod or has(q, owner, "link") or has(q, f.def, "link_ordinal")) return key;
+        if (q.kind(f.def) != .fn_ or q.node(f.def) != .item_fn) return key;
+        const replaceable: ?Symbol = if (q.node(f.def).item_fn.body == .none) null else blk: {
+            if (linkage(q, f.def) != .weak) return key;
+            break :blk try defined(q, f.def) orelse return key;
+        };
+        if (replaceable == null) {
+            const owner = q.parent(f.def) orelse return key;
+            if (q.kind(owner) != .foreign_mod or has(q, owner, "link") or has(q, f.def, "link_ordinal")) return key;
+        }
         if (!self.indexed) {
-            const panic_hook = try q.symbol("panic_impl");
             for (q.db.crates) |crate| {
                 for (crate.langItems()) |item| {
                     const parent = crate.row(item.def).parent;
@@ -71,18 +97,21 @@ pub const Dispatch = struct {
                     if (kind != .fn_) continue;
                     const d = try Def.init(crate.options.id, @intCast(i));
                     if (q.node(d) != .item_fn or q.node(d).item_fn.body == .none) continue;
-                    const found: Symbol = if (has(q, d, "panic_handler")) .{ .name = panic_hook, .kind = .hook } else if (has(q, d, "rustc_std_internal_symbol")) .{ .name = q.name(d), .kind = .internal } else if (has(q, d, "no_mangle")) .{ .name = q.name(d), .kind = .exported } else continue;
+                    const found = try defined(q, d) orelse continue;
+                    const weak = linkage(q, d) == .weak;
                     const slot = try self.providers.getOrPut(queue.a, found);
-                    slot.value_ptr.* = if (slot.found_existing) Def.none else d;
+                    if (!slot.found_existing or (slot.value_ptr.weak and !weak)) {
+                        slot.value_ptr.* = .{ .def = d, .weak = weak };
+                    } else if (!weak) slot.value_ptr.def = Def.none;
                 }
             }
             self.indexed = true;
         }
-        const wanted: Symbol = if (self.hooks.get(f.def)) |item| .{ .name = item, .kind = .hook } else .{
+        const wanted: Symbol = replaceable orelse if (self.hooks.get(f.def)) |item| .{ .name = item, .kind = .hook } else .{
             .name = if (has(q, f.def, "link_name")) try q.symbol(try linkName(queue.scratch, q, f.def)) else q.name(f.def),
             .kind = if (has(q, f.def, "rustc_std_internal_symbol")) .internal else .exported,
         };
-        const d = self.providers.get(wanted) orelse self.providers.get(try fallback(queue, wanted)) orelse return switch (wanted.kind) {
+        const provider = self.providers.get(wanted) orelse self.providers.get(try fallback(queue, wanted)) orelse return switch (wanted.kind) {
             .hook => error.GapRuntimeHook,
             .internal => if (std.mem.eql(u8, q.text(wanted.name), "__rust_no_alloc_shim_is_unstable_v2")) {
                 // The library calls it to show that the compiler supplies the allocator symbols.
@@ -91,7 +120,9 @@ pub const Dispatch = struct {
             } else error.GapInternalSymbol,
             .exported => key,
         };
+        const d = provider.def;
         if (d == Def.none) return error.DuplicateInternalSymbol;
+        if (d == f.def) return key;
         if (f.args != T.no_args or (try q.generics(d)).count() != 0) return error.GapGenericInternalSymbol;
         const decl = try queue.concrete((try q.signature(f.def)).sig, T.no_args);
         const impl = try queue.concrete((try q.signature(d)).sig, T.no_args);
@@ -173,13 +204,18 @@ pub const Dispatch = struct {
         var solver = Solver.init(queue.q, &infer, &queue.solve_cache, T.no_args);
         const slots = try solving.select.vtable(&solver, object);
         defer queue.scratch.free(slots);
-        if (slots.len <= 3) return error.GapEmptyVtable;
-        // The native ABI stores only method displacements. Drop and layout
-        // metadata must never be interpreted as relative function pointers.
-        const keys = try queue.a.alloc(T, slots.len - 3);
-        for (slots[3..], keys, 0..) |slot, *key, i| {
-            if (slot != .method) return error.GapSuperVtable;
-            const method = slot.method;
+        // The native ABI stores only method displacements. Drop and layout metadata must never be
+        // interpreted as relative function pointers, and a supertrait's own table has a reader
+        // only in an upcast, which `cast` refuses.
+        var methods: std.ArrayList(solving.select.Instance) = .empty;
+        defer methods.deinit(queue.scratch);
+        for (slots) |slot| switch (slot) {
+            .method => |m| try methods.append(queue.scratch, m),
+            .drop, .size, .alignment, .super_vptr => {},
+        };
+        if (methods.items.len == 0) return error.GapEmptyVtable;
+        const keys = try queue.a.alloc(T, methods.items.len);
+        for (methods.items, keys, 0..) |method, *key, i| {
             const args = try queue.concrete(method.args, T.no_args);
             key.* = try ts.make(.{ .fn_def = .{ .def = method.def, .args = args } });
             const signature = try queue.represent((try queue.q.signature(method.def)).sig, args);
@@ -476,7 +512,12 @@ fn linkedFramework(a: std.mem.Allocator, q: *items.CrateDatabase.Worker, block: 
     return result;
 }
 
-pub fn linkName(a: std.mem.Allocator, q: *items.CrateDatabase.Worker, d: ids.Def) ![]const u8 {
+pub fn linkName(a: std.mem.Allocator, q: *Worker, d: ids.Def) ![]const u8 {
+    return try attributeText(a, q, d, "link_name") orelse q.text(q.name(d));
+}
+
+/// The string of `#[key = "..."]`.
+fn attributeText(a: std.mem.Allocator, q: *Worker, d: ids.Def, key: []const u8) !?[]const u8 {
     var result: ?[]const u8 = null;
     for (q.attrs(d)) |place| {
         const home = q.db.crates[d.crate];
@@ -486,12 +527,12 @@ pub fn linkName(a: std.mem.Allocator, q: *items.CrateDatabase.Worker, d: ids.Def
         const segments = tree.list(tree.as(.path, attr.path).segments);
         if (segments.len != 1) continue;
         const v = home.view(place.buffer);
-        if (!std.mem.eql(u8, v.word(@backingInt(tree.token(segments[0]))), "link_name")) continue;
+        if (!std.mem.eql(u8, v.word(@backingInt(tree.token(segments[0]))), key)) continue;
         const i = @backingInt(attr.args.start);
         if (result != null or @backingInt(attr.args.end) - i != 2 or v.tokens.tags[i] != .eq) return error.GapForeignName;
         const name = try @import("../names/builtin.zig").decode(a, v, i + 1);
         if (name.len == 0 or name[0] == 1 or std.mem.indexOfScalar(u8, name, 0) != null) return error.GapForeignName;
         result = name;
     }
-    return result orelse q.text(q.name(d));
+    return result;
 }

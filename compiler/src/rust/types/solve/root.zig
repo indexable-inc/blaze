@@ -841,9 +841,12 @@ pub fn Solver(comptime Q: type) type {
                 it.learn(.of(s.table, header.args));
                 const probe = s.table.snapshot();
                 defer s.table.rollback(probe);
+                const regional = s.regional;
                 const a = try s.apply(id, args, constness);
                 switch (a.result.status) {
                     .no => {
+                        // It fails whatever the lifetimes are.
+                        s.regional = regional;
                         if (a.result.failed != null) refused.* = a.result;
                         continue;
                     },
