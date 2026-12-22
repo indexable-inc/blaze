@@ -9,6 +9,7 @@ const graph = @import("../flow/graph.zig");
 const ty = @import("../types/ty.zig");
 const layout = @import("../layout/mod.zig");
 const arrays = @import("arrays.zig");
+const numbers = @import("numbers.zig");
 const memory = @import("memory.zig");
 const Pointer = memory.Pointer;
 const Float = @import("scalar_eval.zig").Float;
@@ -64,9 +65,9 @@ const Known = struct {
         self.bodies.deinit(a);
     }
 
-    fn localsOf(self: *Known, a: A, body: *const graph.Body) !*Locals {
+    fn localsOf(self: *Known, a: A, ts: ty.Types, pool: ?*const constants.Pool, body: *const graph.Body) !*Locals {
         if (self.bodies.get(body)) |found| return found;
-        const made = try Locals.create(a, body);
+        const made = try Locals.create(a, ts, pool, body);
         errdefer made.destroy(a);
         try self.bodies.put(a, body, made);
         return made;
@@ -81,8 +82,9 @@ const Locals = struct {
     exposed: std.DynamicBitSetUnmanaged,
     /// Found where a local first lives: a type may have no layout and its local no life.
     shapes: []?Shape,
+    numbers: numbers.Numbers,
 
-    fn create(a: A, body: *const graph.Body) !*Locals {
+    fn create(a: A, ts: ty.Types, pool: ?*const constants.Pool, body: *const graph.Body) !*Locals {
         const n = body.locals.len;
         const self = try a.create(Locals);
         errdefer a.destroy(self);
@@ -93,6 +95,8 @@ const Locals = struct {
         self.shapes = try a.alloc(?Shape, n);
         errdefer a.free(self.shapes);
         @memset(self.shapes, null);
+        self.numbers = try .create(a, ts, pool, body);
+        errdefer self.numbers.destroy(a);
         for (body.statements) |stmt| switch (stmt) {
             .storage_live => |l| {
                 const i = @backingInt(l);
@@ -110,6 +114,7 @@ const Locals = struct {
         return self;
     }
     fn destroy(self: *Locals, a: A) void {
+        self.numbers.destroy(a);
         a.free(self.shapes);
         self.exposed.deinit(a);
         self.whole.deinit(a);
@@ -137,6 +142,8 @@ pub const Frame = struct {
     locals: []?Pointer,
     /// The place of a local that rests between two lifetimes, or no place.
     resting: []Pointer,
+    /// Of the locals in `about.numbers`, which have no place.
+    registers: []numbers.Register,
     about: *Locals,
     mem: *memory.Memory,
     table: ?*const records.Table,
@@ -258,6 +265,10 @@ pub const Frame = struct {
 
     fn live(self: *Frame, i: usize) !void {
         if (i >= self.locals.len) return error.InvalidLocal;
+        if (self.about.numbers.register(@fromBackingInt(@as(u32, @intCast(i))))) |r| {
+            self.registers[r] = .{ .live = true };
+            return;
+        }
         try self.dead(i);
         const s = self.about.shapes[i] orelse made: {
             const s = try self.shape(self.body.locals[i].ty);
@@ -330,7 +341,7 @@ pub const Frame = struct {
                 const id = @backingInt(local);
                 if (id >= self.locals.len) return error.InvalidLocal;
                 if (self.body.locals[id].ty != ty.Ty.prim(.usize)) return error.InvalidIndexType;
-                const n = try self.read(.{ .address = self.locals[id] orelse return error.DeadLocal, .t = .prim(.usize) });
+                const n = if (self.about.numbers.held(self.body, .{ .copy = .of(local) })) |held| try held.take(self.registers) else try self.read(.{ .address = self.locals[id] orelse return error.DeadLocal, .t = .prim(.usize) });
                 slot = try (try self.sequence(slot)).at(self.mem, slot, @intCast(n));
             },
             .constant_index => |ci| {
@@ -373,13 +384,16 @@ pub const Frame = struct {
     }
 
     fn validate(t: ty.Ty, value: u128) !void {
-        if (t == ty.Ty.bool and value > 1) return error.InvalidBool;
-        if (t == ty.Ty.prim(.char) and (value > 0x10ffff or (value >= 0xd800 and value <= 0xdfff))) return error.InvalidChar;
+        if (!numbers.valid(t, value)) return if (t == ty.Ty.bool) error.InvalidBool else error.InvalidChar;
     }
 
     pub fn operand(self: *Frame, op: graph.Operand) !Value {
         switch (op) {
             .copy, .move => |p| {
+                if (self.about.numbers.held(self.body, op)) |held| {
+                    const t = if (p.path.len == 0) self.body.locals[@backingInt(p.local)].ty else self.body.projections[p.path.start].field.ty;
+                    return .{ .bits = try held.take(self.registers), .t = t };
+                }
                 const src = try self.place(p);
                 const bits = try self.read(src);
                 if (op == .move) try self.mem.uninit(src.address, (try self.shape(src.t)).size);
@@ -692,8 +706,11 @@ pub const Frame = struct {
         const resting = try self.a.alloc(Pointer, callee.locals.len);
         defer self.a.free(resting);
         @memset(resting, .{});
-        const about = try self.known.localsOf(self.a, callee);
-        var child: Frame = .{ .a = self.a, .ts = self.ts, .body = callee, .locals = locals, .resting = resting, .about = about, .mem = self.mem, .table = self.table, .loaded = self.loaded, .vtables = self.vtables, .drops = self.drops, .instances = self.instances, .intrinsics = self.intrinsics, .checks = self.checks, .functions = self.functions, .fuel = fuel, .known = self.known, .source = self.source };
+        const about = try self.known.localsOf(self.a, self.ts, self.loaded.pool, callee);
+        const registers = try self.a.alloc(numbers.Register, about.numbers.count);
+        defer self.a.free(registers);
+        @memset(registers, .{});
+        var child: Frame = .{ .a = self.a, .ts = self.ts, .body = callee, .locals = locals, .resting = resting, .registers = registers, .about = about, .mem = self.mem, .table = self.table, .loaded = self.loaded, .vtables = self.vtables, .drops = self.drops, .instances = self.instances, .intrinsics = self.intrinsics, .checks = self.checks, .functions = self.functions, .fuel = fuel, .known = self.known, .source = self.source };
         defer child.elements.deinit(self.a);
         var whole = about.whole.iterator(.{});
         while (whole.next()) |i| try child.live(i);
@@ -731,7 +748,13 @@ pub const Frame = struct {
         while (true) {
             if (@backingInt(current) >= self.body.blocks.len) return error.InvalidBlock;
             const block = self.body.blocks[@backingInt(current)];
-            for (try range(graph.Statement, self.body.statements, block.statements)) |stmt| try self.execute(stmt);
+            const statements = try range(graph.Statement, self.body.statements, block.statements);
+            for (statements, self.about.numbers.steps[block.statements.start..][0..statements.len]) |*stmt, *known| switch (known.*) {
+                .compute => |*c| try numbers.run(self, c),
+                .live => |r| self.registers[r] = .{ .live = true },
+                .dead => |r| self.registers[r].live = false,
+                .other => try self.execute(stmt.*),
+            };
             const next: graph.Block = switch (block.terminator) {
                 .goto => |target| target,
                 .return_ => return if (self.body.locals[0].ty == ty.Ty.never) error.UnreachableExecuted,
@@ -796,7 +819,7 @@ pub fn tree(a: A, ts: ty.Types, pool: *const constants.Pool, table: *const recor
     var fuel: u64 = std.math.maxInt(u64);
     var known: Known = .{};
     defer known.deinit(a);
-    var frame: Frame = .{ .a = a, .ts = ts, .body = undefined, .locals = &.{}, .resting = &.{}, .about = undefined, .fuel = &fuel, .known = &known, .mem = &mem, .table = table, .loaded = &loaded, .vtables = &vtables, .drops = null, .checks = null, .functions = &functions };
+    var frame: Frame = .{ .a = a, .ts = ts, .body = undefined, .locals = &.{}, .resting = &.{}, .registers = &.{}, .about = undefined, .fuel = &fuel, .known = &known, .mem = &mem, .table = table, .loaded = &loaded, .vtables = &vtables, .drops = null, .checks = null, .functions = &functions };
     return leaf(&frame, .{ .address = try loaded.load(&frame, value.image), .t = value.t });
 }
 fn number(ts: ty.Types, t: ty.Ty, bits: u128) !ty.Term {
@@ -869,8 +892,11 @@ fn start(a: A, ts: ty.Types, body: *const graph.Body, args: []const u128, bodies
     const resting = try a.alloc(Pointer, body.locals.len);
     defer a.free(resting);
     @memset(resting, .{});
-    const about = try known.localsOf(a, body);
-    var frame: Frame = .{ .a = a, .ts = ts, .body = body, .locals = locals, .resting = resting, .about = about, .fuel = &remaining, .known = &known, .mem = &mem, .table = opts.table, .loaded = &loaded, .vtables = &vtables, .drops = opts.drops, .instances = opts.instances, .varargs = opts.varargs, .intrinsics = opts.intrinsics, .checks = opts.checks, .functions = &functions, .source = opts.source };
+    const about = try known.localsOf(a, ts, opts.pool, body);
+    const registers = try a.alloc(numbers.Register, about.numbers.count);
+    defer a.free(registers);
+    @memset(registers, .{});
+    var frame: Frame = .{ .a = a, .ts = ts, .body = body, .locals = locals, .resting = resting, .registers = registers, .about = about, .fuel = &remaining, .known = &known, .mem = &mem, .table = opts.table, .loaded = &loaded, .vtables = &vtables, .drops = opts.drops, .instances = opts.instances, .varargs = opts.varargs, .intrinsics = opts.intrinsics, .checks = opts.checks, .functions = &functions, .source = opts.source };
     defer frame.elements.deinit(a);
 
     var whole = about.whole.iterator(.{});

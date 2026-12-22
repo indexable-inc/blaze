@@ -1334,6 +1334,18 @@ test "rust.body an associated type's value is read through another's bound" {
     try t.end();
 }
 
+test "rust.body undecided goals share a proof, but none is its own" {
+    // Each adapter's trait goal and each projection on it repeat its bounds: 3^10 goals without sharing.
+    var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} trait Q{} impl Q for u8{} trait P{type I;type S;} struct L<A>(A); impl<A:Q> P for L<A>{type I=A;type S=A;} struct M<X>(X); impl<X:P<I=I,S=S>,I,S> P for M<X>{type I=I;type S=S;} struct V<T>(T); impl<T> V<T>{fn new()->V<T>{loop{}} fn m(&self)->u8{1} fn set(&self,t:T){}} fn w<X:P>(x:X)->M<X>{loop{}} fn l<A>(v:&V<A>)->L<A>{loop{}}" };
+    t.row("fn f(){let v=V::new(); let x=w(w(w(w(w(w(w(w(w(w(l(&v))))))))))); v.m(); v.set(1u8);}", null);
+    t.row("fn f(){let v=V::new(); let x=w(w(w(w(w(w(w(w(w(w(l(&v))))))))))); v.m(); v.set(1u16);}", .unsatisfied_bound);
+    try t.end();
+    var g: Table = .{ .after = " #[lang=\"sized\"] trait Z{} struct W<T>(T); impl<T> W<T>{fn new()->W<T>{loop{}} fn m(&self)->u8{1}} trait A{} trait B{} impl<T> A for W<T> where W<T>:B{} impl<T> B for W<T> where W<T>:A{} fn a<T:A>(t:&T){} fn both<T:A+B>(t:&T){}" };
+    g.row("fn f(){let w=W::new(); both(&w); w.m(); let x:u8=w.0;}", error.ObligationDepth);
+    g.row("fn f(){let w=W::new(); a(&w); w.m(); let x:u8=w.0;}", error.ObligationDepth);
+    try g.end();
+}
+
 test "rust.body a raw pointer cast keeps the metadata of an associated type" {
     var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} trait K{type M:?Z; type N:?Z;} struct W<T:?Z+K>(u8,T::M); struct X<T:?Z+K>(u8,T::N); struct S; impl K for S{type M=[u8]; type N=u8;}" };
     t.row("fn f<T:?Z+K>(p:*mut W<T>)->*mut T::M{p as *mut T::M}", null);
