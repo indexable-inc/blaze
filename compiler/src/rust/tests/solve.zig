@@ -142,11 +142,14 @@ fn run(comptime what: enum { body, flow, coherence }, in: In, source: []const u8
         }
         return null;
     }
-    // The first item with a body that is not a macro, or the first such method of an impl or trait.
+    // The first item with a body that is not a macro, or the first such method or constant of an impl or trait.
     const owner = found: for (home.children(home.table.root)) |d| {
         if (q.kind(d) == .macro) continue;
         if (q.kind(d) != .impl and q.kind(d) != .trait) break d;
-        for (home.children(d)) |m| if (q.kind(m) == .assoc_fn and rust.check.hasBody(home, m, .assoc_fn)) break :found m;
+        for (home.children(d)) |m| switch (q.kind(m)) {
+            .assoc_fn, .assoc_const => |kind| if (rust.check.hasBody(home, m, kind)) break :found m,
+            else => {},
+        };
     } else return error.MissingItem;
     const body = try rust.body.lower(a, home, owner, symbols);
     var answers: rust.types.solve.Cache = .{};
@@ -913,5 +916,19 @@ test "rust.zz a derived Clone of a Copy type and Eq check the fields without con
         " #[rustc_builtin_macro] macro Clone($i:item){} #[rustc_builtin_macro] macro Copy($i:item){} #[rustc_builtin_macro] macro Eq($i:item){}" ++
         " impl Copy for u8{} impl Clone for u8{fn clone(&self)->u8{*self}} impl Eq for u8{} fn k<T:Clone>(){} fn e<T:Eq>(){} const fn kc<T:const Clone>(){}" };
     table.row("fn f(){kc::<S>()} #[derive_const(Clone)] struct S(u8); impl Copy for S{}", null);
+    try table.end();
+}
+
+test "rust.body a const block has the bounds and items around it, and may name what it may not call" {
+    var table: Table = .{ .after = " #[lang=\"sized\"] trait Z{} trait M{const B:u8;} struct C<I>(I); const fn h<T:[const] Q>(){} const fn k<T>(){} const trait Q{} struct S; impl Q for S{}" };
+    table.row("impl<I:M> C<I>{const D:u8=const{I::B};}", null);
+    table.row("impl<I> C<I>{const D:u8=const{I::B};}", true);
+    table.row("trait X{type I:M; const D:u8=const{Self::I::B};}", null);
+    table.row("fn f<I:M>(){let c=||const{I::B};}", null);
+    table.row("fn f<const N:usize>()->[u8;N]{const{struct S<const L:usize>([u8;L]); let s=S([0;N]); s.0}}", null);
+    table.row("fn f()->u8{const{struct S(bool); let s=S(true); s.0}}", true);
+    table.row("fn f(){let x=const{if true{h::<S>}else{k::<S>}}; x()}", null);
+    table.row("fn f(){const{h::<S>()}}", true);
+    table.row("fn f(){const{let x=h::<S>; x()}}", true);
     try table.end();
 }
