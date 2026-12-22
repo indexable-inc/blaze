@@ -106,6 +106,11 @@ pub const Store = struct {
         return std.fmt.allocPrint(a, "{s}\n{d}\n{s}\n{d}\n{s}\n", .{ self.tools, self.count, if (self.native) |digest| try hex(a, digest) else "", self.roots, self.library orelse "" });
     }
 
+    /// What decides, with an id, which program and output are read. The two counts of `readyText` only say how far a run got.
+    pub fn makers(self: Store, a: A) !S {
+        return std.mem.concat(a, u8, &.{ self.tools, "\n", if (self.native) |digest| try hex(a, digest) else "" });
+    }
+
     pub fn tool(self: Store, a: A, name: S) !S {
         return join(a, &.{ self.home, try std.mem.concat(a, u8, &.{ "tools-", self.tools }), name });
     }
@@ -157,12 +162,10 @@ pub const Store = struct {
         return std.mem.concat(a, u8, &.{ file, ".same" });
     }
 
-    /// The program that runs the macros of the crate with this identity: ours, else one that the older compiler left.
+    /// The program that runs the macros of the crate with this identity.
     pub fn macrosOf(self: Store, a: A, crate: Digest) !?S {
         const id = macroProgram(crate);
-        if (self.native) |digest| if (try self.ours(a, id, digest)) |by| return try self.program(a, id, by);
-        const older = try self.program(a, id, .older);
-        return if (try exists(self.io, older)) older else null;
+        return try self.program(a, id, try self.ours(a, id, self.native orelse return null) orelse return null);
     }
 
     /// Names the two files that run a macro. The shim is not one of them.
@@ -256,6 +259,10 @@ fn ready(a: A) !S {
     const nodes = [_]m.Node{.{ .pkg = .{ .name = "a", .version = "1.0.0", .dir = "a", .links = "a", .targets = &targets }, .root = true, .host = false, .features = &.{"b"}, .edges = &.{} }};
     var h = std.crypto.hash.Blake3.init(.{});
     for ([_]S{ cache.version, @import("records.zig").version, &macroProgram(@splat(0)) }) |part| cache.add(&h, part);
+    // The tools of a store have to read what this checkout sends them.
+    const one: @import("bridge.zig").Span = @fromBackingInt(1);
+    const place: host.server.Location = .{ .file = "a", .local = "a", .start = 1, .end = 2, .line = 3, .column = 4, .parent = one, .source = one, .text = "a", .context = 5, .call = 6 };
+    cache.add(&h, try @import("batch.zig").encode(a, &.{.{ .index = 0, .globals = @splat(one), .spans = &.{place}, .input = "a" }}, "a", "a", &.{}, &[_]m.Env{}));
     const absolute = if (@import("builtin").os.tag == .windows) "C:\\a" else "/a";
     for (try @import("../package/units.zig").emit(a, &nodes, .{})) |unit| {
         if (unit.target.kind != .build) continue;
@@ -335,13 +342,6 @@ pub const Builder = struct {
         const result = try self.store.image(a, units, index, id) orelse return null;
         try Dir.cwd().createDirPath(self.store.io, result.runtime.out_dir);
         return result;
-    }
-
-    /// The macros of a macro crate, as the flags of its own script leave them.
-    pub fn defines(a: A, io: std.Io, units: []const Unit, index: usize, outputs: []const ?host.Output) ![]const macros.Macro {
-        const unit = units[index];
-        const script = unit.build_script orelse return macros.defined(a, io, unit);
-        return macros.defined(a, io, try (outputs[script] orelse return error.MissingBuildScriptOutput).apply(a, unit));
     }
 
     /// Takes a program that our own back end made at `path`, on the same volume.
@@ -458,15 +458,12 @@ test "rust.host two compilers never share a program or an output directory" {
         try t.expectEqualStrings(bytes, try Dir.cwd().readFileAlloc(t.io, try later.program(a, id, by), a, .unlimited));
         last = digest;
     }
-    // A macro crate prefers ours.
     const runs = macroProgram(id);
     try t.expectEqual(null, try store.macrosOf(a, id));
     try tmp.dir.createDirPath(t.io, try hex(a, runs));
-    for ([_]Compiler{ .older, .{ .native = native } }) |by| {
-        const file = try store.program(a, runs, by);
-        try Dir.cwd().writeFile(t.io, .{ .sub_path = file, .data = "" });
-        try t.expectEqualStrings(file, (try store.macrosOf(a, id)).?);
-    }
+    const file = try store.program(a, runs, .{ .native = native });
+    try Dir.cwd().writeFile(t.io, .{ .sub_path = file, .data = "" });
+    try t.expectEqualStrings(file, (try store.macrosOf(a, id)).?);
     try tmp.dir.createDirPath(t.io, "script");
     try tmp.dir.writeFile(t.io, .{ .sub_path = "script/build.rs", .data = "fn main() {}" });
     const dir = try join(a, &.{ home, "script" });

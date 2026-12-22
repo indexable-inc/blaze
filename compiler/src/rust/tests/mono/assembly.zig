@@ -164,6 +164,19 @@ test "rust.code a function, a pointer and a call follow the convention that they
     try std.testing.expectEqual(0, failed);
 }
 
+test "rust.code slices, wrapped words, enums and empty values go to C functions" {
+    const wrapped = "#[lang=\"drop\"] trait Dispose {} #[repr(transparent)] struct T(u64); unsafe extern \"C\"{fn snprintf(b:*mut u8,n:usize,f:*const u8,...)->i32;}" ++
+        "extern \"C\" fn last(a:i32,s:&[u8],b:i32)->i32{match s{[_,_,x]=>a+(*x as i32)*b,_=>0}} fn f()->i32{let mut b=[0u8;32]; let n=unsafe{snprintf(&raw mut b as *mut u8,32,b\"%d.%lld.%c\\0\" as *const [u8;11] as *const u8,7i32,T(1234567890123),'%' as u32 as i32)}; n+last(3,&[1,2,3],5)+match b{[55,46,49,_,_,_,_,_,_,_,_,_,_,_,51,46,37,..]=>2,_=>0}}";
+    const empty = "#[lang=\"drop\"] trait Dispose {} #[repr(C)] struct E; struct N; extern \"C\" fn g(a:i32,_x:(),_y:E,_z:[u8;0],b:i32,_w:N)->i32{a*4+b} extern \"C\" fn e(a:i32)->E{let _=a; E} fn f()->i32{let p:extern \"C\" fn(i32,(),E,[u8;0],i32,N)->i32=g; p(8,(),e(1),[],3,N)+g(0,(),E,[],2,N)}";
+    const enums = "#[lang=\"drop\"] trait Dispose {} #[repr(u8)] enum D{A(f64),B(f64)} #[repr(u8)] enum X{A(u8,i32),B(i32,i32)} #[repr(C)] enum Y{A(f64,i32),B(i32)} #[repr(u8)] enum Z{A(u8),B(u8,u8,u8)} enum O{N,S(u8,u64,u64)}" ++
+        "extern \"C\" fn d(n:i32,a:D)->D{match a{D::A(x)=>D::B(x),D::B(_)=>D::A(n as f64)}} extern \"C\" fn x(a:X,n:i32)->X{match a{X::A(p,q)=>X::B(q+n,p as i32),X::B(p,_)=>X::A(1,p)}} extern \"C\" fn y(a:Y)->Y{match a{Y::A(_,n)=>Y::B(n),Y::B(n)=>Y::A(0.0,n)}} extern \"C\" fn z(a:Z)->Z{match a{Z::A(n)=>Z::B(0,n,0),Z::B(_,n,_)=>Z::A(n)}} extern \"C\" fn o(a:O)->O{match a{O::N=>O::S(1,2,3),O::S(p,q,r)=>O::S(p,r,q)}}" ++
+        "fn f()->i32{let p:extern \"C\" fn(X,i32)->X=x; (match d(9,D::B(0.5)){D::A(v)=>v as i32,D::B(_)=>0})+(match p(X::A(4,5),6){X::B(a,b)=>a+b,X::A(..)=>0})+(match y(Y::A(1.5,7)){Y::B(n)=>n,Y::A(..)=>0})+(match z(Z::A(3)){Z::B(0,n,0)=>n as i32,_=>0})+(match o(O::S(0,0,3)){O::S(0,3,0)=>3,_=>0})}";
+    try programs.expectSource(prelude ++ wrapped, 37);
+    try programs.expectSource(prelude ++ enums, 37);
+    // Windows refuses them: GapCEmptyArgument.
+    if (builtin.os.tag != .windows) try programs.expectSource(prelude ++ empty, 37);
+}
+
 test "rust.code inline assembly that cannot be encoded is refused by name" {
     inline for (.{
         .{ "fn f()->i32{unsafe{asm!(\"frobnicate x0\");} 1}", "GapAssembly UnknownInstruction: frobnicate x0" },

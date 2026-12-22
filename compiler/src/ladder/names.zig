@@ -268,7 +268,10 @@ const Lane = struct {
             _ = l.registry.reset(.free_all);
             cache.* = .{ .a = l.registry.allocator(), .io = cache.io, .src_dir = cache.src_dir, .index_dir = cache.index_dir };
         }
-        const defaults: graph.Options = .{ .use_lock = !l.unlocked, .target = l.target };
+        // The score of the corpus takes its newest versions, and macro programs exist for those: a
+        // run of one of its crates asks the same question, and not its own lockfile's.
+        const own = std.mem.startsWith(u8, pkg.root, cache.src_dir) and pkg.root.len > cache.src_dir.len and pkg.root[cache.src_dir.len] == '/';
+        const defaults: graph.Options = .{ .use_lock = !l.unlocked and !own, .target = l.target };
         r.show_sites = l.part == null and (l.stage == .items or l.stage == .names);
         try l.attempt(pkg, r, defaults);
         if (!r.compile_error and r.requests.len == 0) return;

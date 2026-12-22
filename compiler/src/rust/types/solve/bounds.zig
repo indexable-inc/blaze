@@ -25,8 +25,33 @@ fn addObject(s: anytype, set: *Set, t: Term) anyerror!void {
     for (s.ts.items(d.preds)) |p| try set.put(s.table.a, try existential(s, t, p.term(), d.regions), {});
 }
 
+const outlives = @import("../outlives.zig");
 const Def = @import("../../ids.zig").Def;
 const A = std.mem.Allocator;
+/// A list of bounds with all that their supertraits imply ends, unless a trait is its own supertrait.
+/// The list says nothing until it is this long, and then `endless` has to.
+pub const long = 1024;
+pub fn endless(a: A, ts: ty.Types, q: anytype, preds: anytype) !bool {
+    var seen: IdMap(Def, bool) = .empty;
+    defer seen.deinit(a);
+    for (preds) |x| {
+        const p = if (@TypeOf(x) == ty.Arg) x.term() else x;
+        if (ts.tag(p) == .is_trait and try cyclic(a, ts, q, ts.get(p).is_trait.trait, &seen)) return true;
+    }
+    return false;
+}
+/// Whether `tr` or a supertrait of it is above itself. `seen` holds whether a trait is still open.
+pub fn cyclic(a: A, ts: ty.Types, q: anytype, tr: Def, seen: *IdMap(Def, bool)) !bool {
+    const known = try seen.getOrPut(a, tr);
+    if (known.found_existing) return known.value_ptr.*;
+    known.value_ptr.* = true;
+    for (try q.superPredicates(tr)) |sup| {
+        if (ts.tag(sup) == .is_trait and try cyclic(a, ts, q, ts.get(sup).is_trait.trait, seen)) return true;
+    }
+    seen.getPtr(tr).?.* = false;
+    return false;
+}
+
 pub const Cache = struct {
     entries: IdMap(Term, Index) = .empty,
     builds: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {},
@@ -69,7 +94,7 @@ const Index = struct {
         var i: usize = 0;
         const stable = !source.isLocal();
         while (i < set.count()) : (i += 1) {
-            if (i == 1024) return error.BoundOverflow;
+            if (i == long and try endless(a, s.ts, s.q, set.keys())) return error.BoundOverflow;
             const p = try s.asCompared(set.keys()[i]);
             const k = s.ts.get(p);
             const def = key(k) orelse continue;
@@ -207,12 +232,12 @@ pub fn search(s: anytype, g: Term, t: Term) anyerror!?Result {
         var m: Search = .{};
         if (try m.visit(s, s.env, g) != null or m.choice != null) return found;
     }
-    return try listed(s, k.is_trait.trait, t);
+    return try listed(s, g, k.is_trait.trait, t);
 }
 
 /// Whether what an object lists for the items of `tr` and its supertraits meets the bounds declared there:
 /// `dyn X<Y = str>` is no `X` where that has `type Y: Clone`.
-fn listed(s: anytype, tr: Def, t: Term) anyerror!Result {
+fn listed(s: anytype, g: Term, tr: Def, t: Term) anyerror!Result {
     const object_ = s.ts.get(t).dynamic;
     for (s.ts.items(object_.preds)) |p| {
         if (s.ts.tag(p.term()) != .exists_projection) continue;
@@ -232,7 +257,14 @@ fn listed(s: anytype, tr: Def, t: Term) anyerror!Result {
                         b.term = .of(b.term.sort, term);
                     }
                 },
-                .outlives_ty => |*b| if ((try s.normalize(&b.ty)).status != .yes) continue,
+                .outlives_ty => |b| {
+                    var held = b.ty;
+                    if ((try s.normalize(&held)).status != .yes) continue;
+                    if (try outlives.judge(s.ts, s.q, s.env, {}, held, b.region) == .proved) continue;
+                    if (!s.table.erased) return error.RegionObligation;
+                    try s.ignored(g);
+                    continue;
+                },
                 else => continue,
             }
             const r = try s.prove(try s.ts.make(k));

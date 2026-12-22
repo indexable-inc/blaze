@@ -27,7 +27,7 @@ fn fail(err: anyerror) noreturn {
 fn reserve(buf: Buffer, n: usize) callconv(.c) Buffer {
     var next = buf;
     const size = std.math.add(usize, buf.len, n) catch fail(error.BridgeOverflow);
-    if (size > 32 << 20) fail(error.BridgeMessageTooLarge);
+    if (size > b.most_message) fail(error.BridgeMessageTooLarge);
     if (size > buf.capacity) {
         next.data = @ptrCast(std.c.realloc(buf.data, size) orelse fail(error.OutOfMemory));
         next.capacity = size;

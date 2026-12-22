@@ -20,6 +20,7 @@ const kept = 2;
 pub const Root = struct {
     global: *Global,
     db: *session.Database,
+    uses: @import("scripts.zig").Uses = .{},
     // The last one is copied first: the others point to parts of crates.
     crates: []const *const names.Crate,
 };
@@ -50,11 +51,11 @@ pub const Place = struct {
     home: S,
     key: heap_image.Key,
 
-    /// `scripts` names the outputs of the library's scripts by content. Taken before the library is read, so what
+    /// `scripts` names what makes the outputs of the library's scripts; which there are is in `Root.uses`. Taken before the library is read, so what
     /// changes meanwhile has another key at the next build.
     pub fn of(a: A, io: Io, home: S, dir: S, o: Options, scripts: S) !Place {
         var h = std.crypto.hash.Blake3.init(.{});
-        h.update("library image 1");
+        h.update("library image 2");
         h.update(&try @import("../store/artifact_cache.zig").compilerId(io));
         for ([_]S{ dir, o.host, o.target, scripts }) |s| text(&h, s);
         for (o.features) |s| text(&h, s);
@@ -126,16 +127,29 @@ fn tree(a: A, io: Io, dir: S) !u128 {
     return sum;
 }
 
+/// The name that `Io.File.Atomic` gives a file until it is whole. A build that is killed leaves it.
+fn temporary(name: S) bool {
+    if (name.len != 16) return false;
+    for (name) |c| if (!std.ascii.isDigit(c) and (c < 'a' or c > 'f')) return false;
+    return true;
+}
+
+/// Keeps the newest images, and removes the files that killed builds left.
 fn prune(io: Io, dir: Io.Dir) !void {
+    const now = Io.Clock.real.now(io).nanoseconds;
     var times: [kept]i96 = @splat(std.math.minInt(i96));
     for (0..2) |round| {
         var it = dir.iterate();
         while (try it.next(io)) |entry| {
-            if (!std.mem.endsWith(u8, entry.name, ".library")) continue;
+            const left = round == 0 and temporary(entry.name);
+            if (!left and !std.mem.endsWith(u8, entry.name, ".library")) continue;
             // Another build can remove it first.
             const stat = dir.statFile(io, entry.name, .{}) catch |err| if (err == error.FileNotFound) continue else return err;
             const time = stat.mtime.nanoseconds;
-            if (round == 0) {
+            if (left) {
+                // A younger one can belong to a build that still writes it.
+                if (now - time > std.time.ns_per_hour) dir.deleteFile(io, entry.name) catch |err| if (err != error.FileNotFound) return err;
+            } else if (round == 0) {
                 const oldest = std.mem.findMin(i96, &times);
                 times[oldest] = @max(times[oldest], time);
             } else if (time < std.mem.min(i96, &times)) {
@@ -178,11 +192,11 @@ test "rust.mono an image of the library gives later sessions the same programs" 
         \\
     ;
     const programs = [_]S{ "base::guarded(1)", "base::twice(&base::Square(base::STEP))", "{ let s = base::Square(3); let _w = base::WORD; base::Shape::area(&s) + base::guarded(5) }" };
-    const Run = struct { code: S, mapped: bool, bodies: u32, refused: ?anyerror };
+    const Run = struct { code: S, mapped: bool, bodies: u32, instances: usize, refused: ?anyerror };
     const run = struct {
         fn run(mem: A, root: S, lib: S, program: S) !Run {
             const place: Place = try .of(mem, t.io, root, lib, .{}, "");
-            var out: Run = .{ .code = "", .mapped = true, .bodies = 0, .refused = null };
+            var out: Run = .{ .code = "", .mapped = true, .bodies = 0, .instances = 0, .refused = null };
             const image = place.load(mem, mem) catch |err| refused: {
                 out.refused = err;
                 break :refused null;
@@ -209,6 +223,7 @@ test "rust.mono an image of the library gives later sessions the same programs" 
             try made.write(mem, t.io, file, product.entry, "program");
             out.code = try Io.Dir.cwd().readFileAlloc(t.io, file, mem, .unlimited);
             out.bodies = l.db.?.memo.bodies.load(.monotonic);
+            out.instances = mono.record.Store.fresh(l.db.?);
             _ = try l.keep(t.allocator);
             return out;
         }
@@ -218,12 +233,13 @@ test "rust.mono an image of the library gives later sessions the same programs" 
     for (programs, &cold) |p, *c| {
         try tmp.dir.deleteTree(io, "home/.blaze");
         c.* = try run(a, home, dir, p);
-        try t.expect(!c.mapped and c.bodies != 0);
+        try t.expect(!c.mapped and c.bodies != 0 and c.instances != 0);
     }
     // The image of the last one lacks bodies that the others need. After each its image has them.
     for (0..2) |round| for (programs, cold, 0..) |p, c, i| {
         const again = try run(a, home, dir, p);
         try t.expect(again.mapped);
+        if (round == 1 or i == 2) try t.expectEqual(0, again.instances);
         if (round == 1 or i == 2) try t.expectEqual(0, again.bodies);
         try t.expectEqualSlices(u8, c.code, again.code);
     };
@@ -254,12 +270,22 @@ test "rust.mono old images of the library are removed" {
         try tmp.dir.writeFile(t.io, .{ .sub_path = file, .data = "" });
         try tmp.dir.setTimestamps(t.io, file, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = @as(i96, @intCast((i * 5) % 7)) * std.time.ns_per_s } } });
     }
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "other", .data = "" });
+    const now = Io.Clock.real.now(t.io).nanoseconds;
+    const rest = [_]struct { S, i96, bool }{
+        .{ "0123456789abcdef", 61, false }, .{ "0123456789abcde0", 59, true },
+        .{ "0123456789abcdeg", 61, true },  .{ "0123456789ABCDEF.old", 61, true },
+        .{ "other", 61, true },
+    };
+    for (rest) |x| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = x[0], .data = "" });
+        try tmp.dir.setTimestamps(t.io, x[0], .{ .modify_timestamp = .{ .new = .{ .nanoseconds = now - x[1] * std.time.ns_per_min } } });
+    }
     try prune(t.io, tmp.dir);
-    var n: usize = 0;
-    var it = tmp.dir.iterate();
-    while (try it.next(t.io)) |_| n += 1;
-    try t.expectEqual(kept + 1, n);
-    // The times 0 to 4.
-    for ([_]S{ "0.library", "3.library", "6.library" }) |old| try t.expectError(error.FileNotFound, tmp.dir.access(t.io, old, .{}));
+    for (rest) |x| if (x[2]) try tmp.dir.access(t.io, x[0], .{}) else try t.expectError(error.FileNotFound, tmp.dir.access(t.io, x[0], .{}));
+    // The times of the images are 0 5 3 1 6 4 2.
+    for (0..7) |i| {
+        var name: [16]u8 = undefined;
+        const file = try std.fmt.bufPrint(&name, "{d}.library", .{i});
+        if (i == 1 or i == 4) try tmp.dir.access(t.io, file, .{}) else try t.expectError(error.FileNotFound, tmp.dir.access(t.io, file, .{}));
+    }
 }
