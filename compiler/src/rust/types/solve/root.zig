@@ -299,9 +299,13 @@ pub fn Solver(comptime Q: type) type {
                 if (imp.has_defaults and ts.flags(args).has_param) return ambiguous;
                 const subst = if (item != null) try concat(ts, ts.items(inst.args), items[n..]) else args;
                 var value = try fold.subst(ts, try s.q.typeOf(item orelse p.def), subst);
+                var expected = p.term.term();
+                if (value == expected) return yes;
                 const answer = try s.normalize(&value);
                 if (answer.status != .yes) return answer;
-                return if (try eq(s.table, value, p.term.term())) yes else no(g);
+                const rhs = try s.normalize(&expected);
+                if (rhs.status != .yes) return rhs;
+                return if (try eq(s.table, value, expected)) yes else no(g);
             }
             if (r) |answer| return answer;
             if (neg) return no(g);
@@ -510,4 +514,12 @@ test "rust.types.solve const trait calls require a const implementation or condi
     try t.expect(try check("const fn f(v:&V)->u8{v.n()}" ++ defs ++ " impl A for V{fn n(&self)->u8{1}}") == .not_const);
     try t.expect(try check("const fn f<T:[const] A>(v:&T)->u8{v.n()}" ++ defs) == null);
     try t.expect(try check("const fn f<T:A>(v:&T)->u8{v.n()}" ++ defs) == .not_const);
+}
+
+test "rust.types.solve compare associated types on both sides of a bound" {
+    const t = std.testing;
+    const check = @import("source_test.zig").check;
+    const defs = "fn f(){need(V)} #[lang=\"sized\"] trait S{} trait A{type X;} struct V; struct W; impl A for V{type X=u8;} fn need<T:A<X=<W as A>::X>>(_:T){}";
+    try t.expect(try check(defs ++ " impl A for W{type X=u8;}") == null);
+    try t.expect(try check(defs ++ " impl A for W{type X=u16;}") == .projection_mismatch);
 }

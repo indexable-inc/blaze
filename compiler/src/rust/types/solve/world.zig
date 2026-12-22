@@ -263,8 +263,8 @@ test "rust.types trait rules, projections, objects, higher ranked calls and recu
     const Group = struct { env: []const u8 = "", yes: []const u8 = "", no: []const u8 = "" };
     for ([_]Group{
         .{
-            .yes = "Ii Imi Immi Immmi Immmmmmmmmmi Ji Jmi Jmmi Jmmmi Jmmmmmmmmmmi @ii @mimi @mmimmi",
-            .no = "Ib Imb Immb Immmb Immmmmmmmmmb Jb Jmb Jmmb Jmmmb Jmmmmmmmmmmb @ib @mii @immi",
+            .yes = "Ii Imi Immi Immmi Immmmmmmmmmi Ji Jmi Jmmi Jmmmi Jmmmmmmmmmmi @i%i @mim%i @ii @mimi @mmimmi",
+            .no = "Ib Imb Immb Immmb Immmmmmmmmmb Jb Jmb Jmmb Jmmmb Jmmmmmmmmmmb @i%mi @mi%i @ib @mii @immi",
         },
         .{
             .yes = "Fii Fbi Fbb Fxx Fyy Fmimi F&x&x Gii Gib Gbb Gxx Gyy Gmimi G&x&x",
@@ -329,7 +329,7 @@ test "rust.types trait rules, projections, objects, higher ranked calls and recu
             }
         }
     }
-    try std.testing.expectEqual(290, count);
+    try std.testing.expectEqual(294, count);
     const before = table.bounds.builds;
     const env = try ts.list(&.{ .of(.ty, try w.goal("Z0")), .of(.ty, try w.goal("I0")) });
     for ([_][]const u8{ "Z0", "Y0", "X0", "I0" }) |text| {
