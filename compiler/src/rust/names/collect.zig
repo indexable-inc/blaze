@@ -17,7 +17,7 @@ const Context = struct {
     dir: Dir,
     depth: u32 = 0,
 };
-const Snapshot = struct { start: usize = 0, end: usize = 0, parent: ?usize = null };
+const Snapshot = Crate.Snapshot;
 const Pending = struct { snapshot: Snapshot, ctx: Context, place: Place, segments: []const Symbol, global: bool };
 const Shadow = struct { name: Symbol, previous: ?Def };
 
@@ -46,9 +46,9 @@ fn settle(w: *Walk) anyerror!void {
             if (res.unresolved != 0) continue;
             w.pending.items[i] = null;
             // Reopen only the lexical history visible when this call was queued.
-            const parent = w.snapshots.items.len;
-            try w.snapshots.append(c.a, call.snapshot);
-            w.frame = .{ .start = c.revision, .parent = parent };
+            const saved = c.current.parent;
+            defer c.current.parent = saved;
+            try c.reopen(call.snapshot);
             try w.expand(call, res.res.def);
             progress = true;
         }
@@ -117,17 +117,10 @@ const Walk = struct {
     c: *Crate,
     prelude: ?Place = null,
     pending: List(?Pending) = .empty,
-    snapshots: List(Snapshot) = .empty,
-    frame: Snapshot = .{},
     changes: List(Shadow) = .empty,
 
     fn lookup(w: *Walk, name: Symbol) ?Def {
-        var cursor = w.frame;
-        cursor.end = w.c.revision;
-        while (true) {
-            if (w.c.atRevision(w.boundary, name, cursor.start, cursor.end, true)) |d| return d;
-            cursor = w.snapshots.items[cursor.parent orelse return null];
-        }
+        return w.c.atSite(w.boundary, name, w.c.current);
     }
 
     fn list(w: *Walk, ctx: Context, b: ids.Buffer, l: tree.List) anyerror!void {
@@ -213,8 +206,7 @@ const Walk = struct {
                 const path = c.ast(p.buffer).as(.path, x.path);
                 if (path.segments.len == 0) return c.fault(p, .syntax, "empty macro path");
                 const seg = c.segments(.{ .buffer = p.buffer, .node = x.path }, try c.a.alloc(Symbol, path.segments.len));
-                w.frame.end = c.revision;
-                const call: Pending = .{ .snapshot = w.frame, .ctx = ctx, .place = p, .segments = seg, .global = path.global == .yes };
+                const call: Pending = .{ .snapshot = c.current, .ctx = ctx, .place = p, .segments = seg, .global = path.global == .yes };
                 if (seg.len == 1 and !call.global) if (w.lookup(seg[0])) |d| return w.expand(call, d);
                 return w.pending.append(c.a, call);
             },
@@ -484,7 +476,7 @@ test "rust.names block items hoist, preserve generic and module scope and stay p
             \\    macro_rules! declare { ($( $v:vis struct $n:ident; )+) => { $( $v struct $n; )+ } }
             \\    pub(crate) use declare;
             \\    self::declare!(pub struct Extra;);
-            \\    macro_rules! via { () => { declare!(struct Early;); } }
+            \\    macro_rules! via { () => { declare!(struct Early;); fn delayed(){ accept!(1); } } }
             \\    pub(crate) use via;
             \\    self::via!();
             \\    macro_rules! declare { () => {} }
@@ -516,5 +508,5 @@ test "rust.names block items hoist, preserve generic and module scope and stay p
     try std.testing.expectEqual(0, c.faults().len);
     const outer = c.table.resolve(c.table.root, .types, &.{try c.intern("outer")}, false).?.res.def;
     try std.testing.expect(c.table.resolve(outer, .types, &.{try c.intern("Local")}, false) == null);
-    try std.testing.expectEqual(9, c.sources().len);
+    try std.testing.expectEqual(10, c.sources().len);
 }

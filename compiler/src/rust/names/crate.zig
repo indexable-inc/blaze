@@ -75,12 +75,16 @@ pub const Crate = struct {
     traits: Map(Def, []const Def) = .empty,
     foreign: Map(ids.Crate, *const Crate) = .empty,
     matchers: Map(Arm, @import("match.zig").Matcher) = .empty,
-    revision: usize = 0,
+    current: Snapshot = .{},
+    frames: List(Frame) = .empty,
+    sites: List(Snapshot) = .empty,
     history: Map(Key, List(Change)) = .empty,
     contexts: List(Def) = .empty,
 
+    pub const Snapshot = struct { end: usize = 0, parent: ?usize = null };
+    const Frame = struct { start: usize, caller: Snapshot };
     pub const Arm = struct { def: Def, at: u32 };
-    const Change = struct { revision: usize, pos: usize, def: ?Def };
+    const Change = struct { revision: usize, def: ?Def };
     fn borrow(c: *Crate, other: *const Crate) !void {
         if (other.symbols != c.symbols or other.options.id == c.options.id) return error.InvalidDependency;
         if (c.foreign.get(other.options.id)) |prev| {
@@ -107,8 +111,8 @@ pub const Crate = struct {
     pub fn mark(c: *Crate, boundary: Def, name: Symbol, d: ?Def) !void {
         const e = try c.history.getOrPut(c.a, .{ .owner = boundary, .name = name });
         if (!e.found_existing) e.value_ptr.* = .empty;
-        c.revision += 1;
-        try e.value_ptr.append(c.a, .{ .revision = c.revision, .pos = c.rows.len, .def = d });
+        c.current.end += 1;
+        try e.value_ptr.append(c.a, .{ .revision = c.current.end, .def = d });
     }
     pub fn textual(c: *const Crate, owner: Def, name: Symbol) ?Def {
         var pos = owner;
@@ -123,17 +127,29 @@ pub const Crate = struct {
         return c.previous(.none, pos, name);
     }
     fn previous(c: *const Crate, boundary: Def, pos: Def, name: Symbol) ?Def {
-        return c.atRevision(boundary, name, 0, pos.index, false);
+        return c.atSite(boundary, name, c.sites.items[pos.index]);
     }
-    pub fn atRevision(c: *const Crate, boundary: Def, name: Symbol, start: usize, limit: usize, comptime by_time: bool) ?Def {
+    pub fn reopen(c: *Crate, caller: Snapshot) !void {
+        const frame = c.frames.items.len;
+        try c.frames.append(c.a, .{ .start = c.current.end, .caller = caller });
+        c.current.parent = frame;
+    }
+    pub fn atSite(c: *const Crate, boundary: Def, name: Symbol, site: Snapshot) ?Def {
         const events = (c.history.get(.{ .owner = boundary, .name = name }) orelse return null).items;
-        var lo: usize = 0;
-        var hi = events.len;
-        while (lo < hi) {
-            const mid = lo + (hi - lo) / 2;
-            if ((if (by_time) events[mid].revision else events[mid].pos) <= limit) lo = mid + 1 else hi = mid;
+        var cursor = site;
+        while (true) {
+            var lo: usize = 0;
+            var hi = events.len;
+            while (lo < hi) {
+                const mid = lo + (hi - lo) / 2;
+                if (events[mid].revision <= cursor.end) lo = mid + 1 else hi = mid;
+            }
+            if (lo == 0) return null;
+            const latest = events[lo - 1];
+            const frame = c.frames.items[cursor.parent orelse return latest.def];
+            if (latest.revision > frame.start) return latest.def;
+            cursor = frame.caller;
         }
-        return if (lo == 0 or events[lo - 1].revision <= start) null else events[lo - 1].def;
     }
     pub fn home(c: *const Crate, d: Def) *const Crate {
         return if (d.owner() == c.options.id) c else c.foreign.get(d.owner()).?;
@@ -299,6 +315,7 @@ pub const Crate = struct {
     pub fn add(c: *Crate, r: defs.Row, m: attrs_mod.Attrs) !Def {
         const d = try Def.init(c.options.id, @intCast(c.rows.len));
         try c.rows.append(c.a, r);
+        try c.sites.append(c.a, c.current);
         try c.metadata.append(c.a, m);
         if (m.lang) |s| try c.langs.append(c.a, .{ .name = s, .def = d });
         if (m.diagnostic) |s| try c.diagnostics.append(c.a, .{ .name = s, .def = d });
