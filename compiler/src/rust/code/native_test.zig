@@ -187,13 +187,17 @@ pub fn dump(w: *std.Io.Writer, ts: ty.Types, body: *const g.Body) !void {
 }
 
 fn publish(a: A, module: *const ssa.Module) !jit.JitArena {
+    return publishAbi(a, module, host_abi);
+}
+
+fn publishAbi(a: A, module: *const ssa.Module, comptime abi: Target) !jit.JitArena {
     if (comptime jit.arm_host) {
         var image = try @import("../../codegen/aarch64.zig").compileForTest(a, module);
         defer image.deinit(a);
         return jit.JitArena.load(a, &image);
     }
     if (comptime host.cpu.arch == .x86_64) {
-        var image = try @import("../../codegen/x86_64.zig").compileModule(a, module, if (host.os.tag == .windows) .native_win64 else .native);
+        var image = try @import("../../codegen/x86_64.zig").compileModule(a, module, if (abi == .win64) .native_win64 else .native);
         defer image.deinit(a);
         return jit.JitArena.load(a, &image);
     }
@@ -419,23 +423,37 @@ test "rust.code direct calls pass word tails and return both limbs" {
     }
 }
 
+const Target = @import("lower.zig").calls.Target;
+const host_abi: Target = if (host.cpu.arch == .aarch64) (if (host.os.tag.isDarwin()) .apple_arm64 else .aapcs64) else if (host.os.tag == .windows) .win64 else .sysv;
+
 // The external oracle links zig cc callees into a separate test root.
 // Keep the generated C, symbol table and object out of the normal build.
-pub fn checkC(ts: ty.Types, target: usize, signed: []const bool, seed: u64) !void {
+pub fn checkC(comptime convention: Target, ts: ty.Types, target: usize, kinds: []const ty.Prim, seed: u64) !void {
     const api = @import("lower.zig");
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var caller = try parse(a, "3 u64 u64 u64 u64; goto 1; ret");
-    const locals = try a.dupe(g.LocalInfo, caller.locals);
+    const locals = try a.alloc(g.LocalInfo, 4 + kinds.len);
+    @memcpy(locals[0..4], caller.locals);
     caller.locals = locals;
-    const types = try a.alloc(ty.Arg, signed.len + 1);
-    const operands = try a.alloc(g.Operand, signed.len);
-    for (signed, 0..) |sign, i| {
-        types[i] = .of(.ty, .prim(if (sign) .i64 else .u64));
-        operands[i] = .{ .copy = .of(@fromBackingInt(@as(u32, if (sign) 2 else 3))) };
+    const types = try a.alloc(ty.Arg, kinds.len + 1);
+    const operands = try a.alloc(g.Operand, kinds.len);
+    const stmts = try a.alloc(g.Statement, kinds.len);
+    const origins = try a.alloc(Origin, kinds.len);
+    @memset(origins, locals[0].origin);
+    for (kinds, 0..) |kind, i| {
+        const term = ty.Ty.prim(kind);
+        const int = try api.Integer.of(ts, term);
+        const place = g.Place.of(@fromBackingInt(@as(u32, @intCast(i)) + 4));
+        locals[4 + i] = .{ .ty = term, .origin = origins[i], .mutable = true };
+        types[i] = .of(.ty, term);
+        operands[i] = .{ .copy = place };
+        stmts[i] = .{ .assign = .{ .place = place, .value = .{ .cast = .{ .kind = .int_to_int, .value = .{ .copy = .of(@fromBackingInt(@as(u32, if (int.signed) 2 else 3))) }, .ty = term } } } };
     }
-    types[signed.len] = .of(.ty, .prim(.u64));
+    caller.statements = stmts;
+    caller.statement_origins = origins;
+    types[kinds.len] = .of(.ty, .prim(.u64));
     const abi: @import("../ids.zig").Symbol = @fromBackingInt(1);
     const sig = try ts.make(.{ .sig = .{ .tys = try ts.list(types), .flags = .{}, .abi = abi } });
     locals[1].ty = try ts.make(.{ .fn_ptr = .{ .regions = 0, .sig = sig } });
@@ -443,26 +461,40 @@ pub fn checkC(ts: ty.Types, target: usize, signed: []const bool, seed: u64) !voi
     caller.operands = operands;
     const blocks = try a.dupe(g.BlockInfo, caller.blocks);
     caller.blocks = blocks;
+    blocks[0].statements.len = @intCast(stmts.len);
     blocks[0].terminator = .{ .call = .{
         .callee = .{ .copy = .of(@fromBackingInt(1)) },
-        .args = .{ .len = @intCast(signed.len) },
+        .args = .{ .len = @intCast(kinds.len) },
         .dest = .of(.ret),
         .target = @fromBackingInt(1),
         .unwind = .unreachable_,
     } };
     try t.expectError(error.GapAbi, lower(a, ts, &caller));
     var module: ssa.Module = .{};
-    const id = try module.addFunction(a, try api.lowerWith(a, ts, &caller, .{ .c_abi = abi }));
-    var code = try publish(a, &module);
+    const id = try module.addFunction(a, try api.lowerWith(a, ts, &caller, .{ .c_abi = abi, .target = convention }));
+    var code = try publishAbi(a, &module, convention);
     defer code.deinit();
-    const run = try code.getFn(*const fn (usize, u64, u64) callconv(.c) u64, id);
+    const run = try code.getFn(*const fn (usize, u64, u64) callconv(if (convention == .win64) .{ .x86_64_win = .{} } else .c) u64, id);
     var prng = std.Random.DefaultPrng.init(seed);
     const rng = prng.random();
     for (0..2048) |_| {
         const x = rng.int(u64);
         const y = rng.int(u64);
         var expected: u64 = 1;
-        for (signed) |sign| expected = expected *% 31 +% (if (sign) x else y);
+        for (kinds) |kind| {
+            const word: u64 = switch (kind) {
+                .i8 => @bitCast(@as(i64, @as(i8, @truncate(@as(i64, @bitCast(x)))))),
+                .i16 => @bitCast(@as(i64, @as(i16, @truncate(@as(i64, @bitCast(x)))))),
+                .i32 => @bitCast(@as(i64, @as(i32, @truncate(@as(i64, @bitCast(x)))))),
+                .i64 => x,
+                .u8 => y & 255,
+                .u16 => y & 65535,
+                .u32 => y & 0xffffffff,
+                .u64 => y,
+                else => return error.BadOracleType,
+            };
+            expected = expected *% 31 +% word;
+        }
         try t.expectEqual(expected, run(target, x, y));
     }
 }
@@ -478,5 +510,26 @@ test "rust.code indirect C word calls cross the register boundary" {
     defer t.allocator.destroy(global);
     try global.init(t.allocator);
     defer global.deinit();
-    try checkC(.{ .global = global }, @intFromPtr(&cWords), &.{ true, false, true, false, false, true, false, false, true, false }, 9834);
+    const api = @import("lower.zig");
+    const ts: ty.Types = .{ .global = global };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const body = try parse(a, "12 i16 u64 u64 u64 u64 u64 u64 u64 u64 i8 u8 i16 i32 i16 i16; 0 cast 9; 13 cast 10; 0 add 0 13; 0 add 0 11; 14 cast 12; 0 add 0 14; ret");
+    try t.expectError(error.GapCTarget, api.lowerWith(a, ts, &body, .{ .export_c = true }));
+    var module: ssa.Module = .{};
+    const id = try module.addFunction(a, try api.lowerWith(a, ts, &body, .{ .export_c = true, .target = host_abi }));
+    var image = try publish(a, &module);
+    defer image.deinit();
+    const run = try image.getFn(*const fn (u64, u64, u64, u64, u64, u64, u64, u64, i8, u8, i16, i32) callconv(.c) i16, id);
+    var prng = std.Random.DefaultPrng.init(32);
+    const rng = prng.random();
+    for (0..2048) |_| {
+        const x = rng.int(i8);
+        const y = rng.int(u8);
+        const z = rng.int(i16);
+        const w = rng.int(i32);
+        try t.expectEqual(@as(i16, x) +% y +% z +% @as(i16, @truncate(w)), run(0, 1, 2, 3, 4, 5, 6, 7, x, y, z, w));
+    }
+    try checkC(host_abi, .{ .global = global }, @intFromPtr(&cWords), &.{ .i64, .u64, .i64, .u64, .u64, .i64, .u64, .u64, .i64, .u64 }, 9834);
 }

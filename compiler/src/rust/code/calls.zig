@@ -14,10 +14,12 @@ const Context = lower.Context;
 
 pub const Instance = struct { id: ssa.FnId, signature: ty.Sig };
 pub const Instances = std.AutoHashMapUnmanaged(ty.Ty, Instance);
+pub const Target = enum { apple_arm64, aapcs64, sysv, win64 };
 pub const Options = struct {
     instances: ?*const Instances = null,
     c_abi: ?@import("../ids.zig").Symbol = null,
     export_c: bool = false,
+    target: ?Target = null,
 };
 
 fn words(ts: ty.Types, t: ty.Ty, c: bool) !u2 {
@@ -34,8 +36,7 @@ fn words(ts: ty.Types, t: ty.Ty, c: bool) !u2 {
         for (fields) |f| _ = try Integer.of(ts, f.term());
         return 2;
     }
-    const integer = try Integer.of(ts, t);
-    if (c and integer.bits != 64) return error.GapCNarrowInteger;
+    _ = try Integer.of(ts, t);
     return 1;
 }
 
@@ -43,11 +44,16 @@ const Plan = struct {
     count: u32 = 0,
     result: u2,
     c: bool,
+    apple: bool,
+    stack_end: u16 = 64,
+    logical: u32 = 0,
+    positions: [limit]u8 = undefined,
     params: [limit]ssa.IrType = @splat(.u64),
 
-    fn init(ts: ty.Types, output: ty.Ty, c: bool) !Plan {
+    fn init(ts: ty.Types, output: ty.Ty, c: bool, opts: Options) !Plan {
         const result = try words(ts, output, c);
-        var plan: Plan = .{ .result = result, .c = c };
+        if (c and opts.target == null) return error.GapCTarget;
+        var plan: Plan = .{ .result = result, .c = c, .apple = c and opts.target == .apple_arm64 };
         if (result == 2) {
             plan.params[0] = .ptr;
             plan.count = 1;
@@ -57,10 +63,26 @@ const Plan = struct {
     fn add(p: *Plan, ts: ty.Types, t: ty.Ty) !void {
         const n = try words(ts, t, p.c);
         if (n == 0 and p.c) return error.GapCUnitArgument;
+        if (p.c) {
+            if (p.logical == limit) return error.GapCArgumentCount;
+            // Darwin packs stack arguments at natural alignment. A word
+            // home can hold several arguments, none straddles a word.
+            if (p.apple and p.logical >= 8) {
+                const size: u16 = if (ts.tag(t) == .fn_ptr) 8 else @max(1, (try Integer.of(ts, t)).bits / 8);
+                const start = std.mem.alignForward(u16, p.stack_end, size);
+                p.positions[p.logical] = @intCast(start);
+                p.stack_end = start + size;
+                p.count = (p.stack_end + 7) / 8;
+            } else {
+                p.positions[p.logical] = @intCast(p.logical * 8);
+                p.count += 1;
+            }
+            p.logical += 1;
+            return;
+        }
         if (p.count > std.math.maxInt(u29) - @as(u32, n)) return error.ArgumentAreaTooLarge;
         p.count += n;
         if (p.count > limit) {
-            if (p.c) return error.GapCArgumentCount;
             p.params[limit - 1] = .ptr;
         }
     }
@@ -73,20 +95,25 @@ const Plan = struct {
     }
 };
 
-pub fn definition(ts: ty.Types, body: *const g.Body, c: bool) !Plan {
-    var plan = try Plan.init(ts, body.locals[0].ty, c);
+pub fn definition(ts: ty.Types, body: *const g.Body, opts: Options) !Plan {
+    var plan = try Plan.init(ts, body.locals[0].ty, opts.export_c, opts);
     for (body.locals[1..][0..body.args]) |arg| try plan.add(ts, arg.ty);
     return plan;
 }
 
 pub const Entry = struct {
     result: ?V,
+    c_abi: bool,
     pub fn finish(e: Entry, c: *Context) !void {
         if (e.result) |ptr| {
             try c.b.store64(ptr, try c.read(0), 0);
             try c.b.store64(ptr, try c.read(1), 8);
         }
-        try c.b.ret(if (c.b.ret_type == .void) null else try c.read(0));
+        if (c.b.ret_type == .void) return c.b.ret(null);
+        var v = try c.read(0);
+        const t = c.body.locals[0].ty;
+        if (e.c_abi and c.ts.tag(t) != .fn_ptr) v = try (try Integer.of(c.ts, t)).extend(c.b, v);
+        try c.b.ret(v);
     }
 };
 
@@ -98,18 +125,38 @@ pub fn parameters(c: *Context, plan: *const Plan) !Entry {
         const n = try words(c.ts, local.ty, plan.c);
         for (0..n) |j| {
             defer index += 1;
-            var v = if (plan.offset(index)) |off| try c.b.load64(args[limit - 1], off) else args[index];
+            const pos = if (plan.c) plan.positions[index] else 0;
+            var v = if (plan.c) args[pos / 8] else if (plan.offset(index)) |off| try c.b.load64(args[limit - 1], off) else args[index];
+            if (pos % 8 != 0) v = try c.b.lsr(v, try c.b.constU64((pos % 8) * 8));
             if (n == 1 and c.ts.tag(local.ty) != .fn_ptr) v = try (try Integer.of(c.ts, local.ty)).narrow(c.b, v);
             try c.write(@intCast(i * 2 + j), v);
         }
     }
-    return .{ .result = if (plan.result == 2) args[0] else null };
+    return .{ .c_abi = plan.c, .result = if (plan.result == 2) args[0] else null };
 }
 
 const Out = struct {
     args: [limit]V = undefined,
     index: u32 = 0,
     plan: *const Plan,
+    fn cArgument(o: *Out, c: *Context, item: ty.Ty, operand: g.Operand) !void {
+        const pos = o.plan.positions[o.index];
+        o.index += 1;
+        const b = c.b;
+        var v = try c.operand(operand);
+        if (c.ts.tag(item) != .fn_ptr) {
+            const int = try Integer.of(c.ts, item);
+            if (pos < 64 or !o.plan.apple) v = try int.extend(b, v);
+            if (int.bits == 1) v = try int.narrow(b, v);
+        }
+        if (pos % 8 == 0) {
+            o.args[pos / 8] = v;
+        } else {
+            const shifted = try b.shl(v, try b.constU64((pos % 8) * 8));
+            o.args[pos / 8] = try b.bitOr(o.args[pos / 8], shifted);
+        }
+    }
+
     fn push(o: *Out, b: *Builder, v: V) !void {
         defer o.index += 1;
         if (o.plan.offset(o.index)) |off| {
@@ -150,7 +197,7 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
     if (types.len != operands.len + 1) return error.CallArity;
     const result = types[operands.len];
     if (result.sort != .ty or result.term() != dest.t) return error.CallResultType;
-    var plan = try Plan.init(c.ts, dest.t, is_c);
+    var plan = try Plan.init(c.ts, dest.t, is_c, opts);
     if (plan.result == 2 and call.dest.path.len != 0) return error.GapNestedPair;
     for (operands, types[0..operands.len]) |op, arg| {
         if (arg.sort != .ty or arg.term() != try c.operandType(op)) return error.CallArgumentType;
@@ -162,7 +209,9 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
     if (plan.result == 2) try out.push(b, try b.stackAlloc(16, 16));
     for (operands, types[0..operands.len]) |op, arg| {
         const item = arg.term();
-        if (item == ty.Ty.unit) {
+        if (is_c) {
+            try out.cArgument(c, item, op);
+        } else if (item == ty.Ty.unit) {
             if (op == .constant and op.constant.value != .zero_sized) return error.GapConstant;
         } else if (lower.wide(item)) {
             const pair = try c.pair(op);
@@ -184,6 +233,9 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
     if (plan.result == 2) {
         try c.write(dest.id, try b.load64(out.args[0], 0));
         try c.write(dest.id + 1, try b.load64(out.args[0], 8));
-    } else if (plan.result == 1) try c.write(dest.id, v);
+    } else if (plan.result == 1) {
+        const bits = if (is_c and c.ts.tag(dest.t) != .fn_ptr) try (try Integer.of(c.ts, dest.t)).narrow(b, v) else v;
+        try c.write(dest.id, bits);
+    }
     try b.jump(target);
 }

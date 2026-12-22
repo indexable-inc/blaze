@@ -37,7 +37,7 @@ pub const Integer = struct {
         return b.bitAnd(v, try b.constU64(t.mask()));
     }
 
-    fn extend(t: Integer, b: *Builder, v: V) !V {
+    pub fn extend(t: Integer, b: *Builder, v: V) !V {
         if (!t.signed or t.bits == 64) return v;
         const shift = try b.constU64(64 - t.bits);
         return b.asr(try b.shl(v, shift), shift);
@@ -55,7 +55,7 @@ pub fn lowerWith(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body, op
     if (body.spread) return error.GapSpread;
     if (body.blocks.len == 0 or body.locals.len <= body.args) return error.InvalidBody;
     if (body.locals.len > std.math.maxInt(u31)) return error.TooManyLocals;
-    const plan = try calls.definition(ts, body, opts.export_c);
+    const plan = try calls.definition(ts, body, opts);
     const sig = plan.signature();
     var b = try Builder.init(a, "", sig.params, sig.result);
     defer b.deinit();
