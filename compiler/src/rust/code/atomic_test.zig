@@ -108,6 +108,8 @@ test "rust.code ordered atomic graphs return old bits and update addressable loc
         var module: ssa.Module = .{};
         var cases: std.ArrayList(Case) = .empty;
         var table: intrin.Table = .{};
+        var records: lower.calls.records_api.Table = .{};
+        if (lower.wide(word)) try records.put(a, try ts.make(.{ .tuple = .{ .elems = try ts.list(&.{ .of(.ty, word), .of(.ty, .bool) }) } }), .{ .fields = &.{ word, .bool }, .info = .{ .size = 32, .alignment = 16, .offsets = &.{ 0, 16 } }, .c = false });
         for (std.enums.values(Kind)) |kind| {
             if (barrier(kind) and prim != .u8) continue;
             for (std.enums.values(Order)) |order| {
@@ -117,7 +119,7 @@ test "rust.code ordered atomic graphs return old bits and update addressable loc
                 const item = try ts.make(.{ .fn_def = .{ .def = .fromRaw(@intCast(cases.items.len + 1)), .args = .no_args } });
                 try table.putAtomic(a, item, atom);
                 const body = try graph(a, ts, word, item, kind);
-                const id = try module.addFunction(a, try lower.lowerWith(a, ts, &body, .{ .intrinsics = &table }));
+                const id = try module.addFunction(a, try lower.lowerWith(a, ts, &body, .{ .intrinsics = &table, .records = &records }));
                 try @import("../../ir/opt/validate.zig").validateFunc(a, &module.functions.items[id], &module);
                 try cases.append(a, .{ .atom = atom, .id = id, .body = body });
             }
@@ -133,7 +135,7 @@ test "rust.code ordered atomic graphs return old bits and update addressable loc
                 const factor = rng.int(u64);
                 errdefer std.debug.print("{s} {s} {s} x={x} y={x} factor={x}\n", .{ @tagName(prim), @tagName(case.atom.kind), @tagName(case.atom.order), x, y, factor });
                 const expected = reference(case.atom.kind, int, x, y, factor);
-                const result = try lower.evaluator.program(scratch.allocator(), ts, &case.body, &.{ x, y, factor }, &.{}, 512, .{ .intrinsics = &table });
+                const result = try lower.evaluator.program(scratch.allocator(), ts, &case.body, &.{ x, y, factor }, &.{}, 512, .{ .intrinsics = &table, .table = &records });
                 try std.testing.expectEqual(@as(u128, expected), result);
                 try std.testing.expectEqual(expected, run(x, y, factor));
             }

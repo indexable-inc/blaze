@@ -199,13 +199,18 @@ pub const Dispatch = struct {
         var solver = Solver.init(queue.q, &infer, &queue.solve_cache, T.no_args);
         const slots = try rust.types.select.vtable(&solver, object);
         defer queue.scratch.free(slots);
-        if (slots.len <= 3) return error.GapEmptyVtable;
-        // The native ABI stores only method displacements. Drop and layout
-        // metadata must never be interpreted as relative function pointers.
-        const keys = try queue.a.alloc(T, slots.len - 3);
-        for (slots[3..], keys, 0..) |slot, *key, i| {
-            if (slot != .method) return error.GapSuperVtable;
-            const method = slot.method;
+        // The native ABI stores only method displacements. Drop and layout metadata must never be
+        // interpreted as relative function pointers, and a supertrait's own table has a reader
+        // only in an upcast, which `cast` refuses.
+        var methods: std.ArrayList(rust.types.select.Instance) = .empty;
+        defer methods.deinit(queue.scratch);
+        for (slots) |slot| switch (slot) {
+            .method => |m| try methods.append(queue.scratch, m),
+            .drop, .size, .alignment, .super_vptr => {},
+        };
+        if (methods.items.len == 0) return error.GapEmptyVtable;
+        const keys = try queue.a.alloc(T, methods.items.len);
+        for (methods.items, keys, 0..) |method, *key, i| {
             const args = try queue.concrete(method.args, T.no_args);
             key.* = try ts.make(.{ .fn_def = .{ .def = method.def, .args = args } });
             const signature = try queue.represent((try queue.q.signature(method.def)).sig, args);

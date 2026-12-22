@@ -11,6 +11,7 @@ const places = @import("places.zig");
 const slices = @import("slices.zig");
 const floats = @import("floats.zig");
 const arrays = @import("arrays.zig");
+const atomic = @import("atomic.zig");
 const layout = @import("../layout/mod.zig");
 pub const Pair = @import("wide.zig").Pair;
 const C = lower.Context;
@@ -59,11 +60,10 @@ pub fn inMemory(ts: ty.Types, table: ?*const records.Table, t: ty.Ty) !bool {
     };
 }
 
-/// Two integers or thin pointers, or the result of a checked wide operation.
+/// Two integers of at most a word, or thin pointers.
 pub fn registerTuple(ts: ty.Types, table: ?*const records.Table, t: ty.Ty) bool {
     const fields = ts.items(ts.get(t).tuple.elems);
     if (fields.len != 2) return false;
-    if (lower.wide(fields[0].term())) return fields[1].term() == ty.Ty.bool;
     for (fields) |field| {
         const elem = field.term();
         if (places.pointer(ts, elem)) places.thinWith(ts, elem, table) catch return false;
@@ -75,9 +75,6 @@ pub fn registerTuple(ts: ty.Types, table: ?*const records.Table, t: ty.Ty) bool 
 pub fn registerField(ts: ty.Types, t: ty.Ty, size: u64) bool {
     if (places.pointer(ts, t)) return size == 8;
     return if (lower.Integer.of(ts, t)) |_| true else |_| false;
-}
-fn threeWords(ts: ty.Types, t: ty.Ty) bool {
-    return ts.tag(t) == .tuple and lower.wide(ts.items(ts.get(t).tuple.elems)[0].term());
 }
 
 pub fn read(c: *C, op: g.Operand) !Value {
@@ -96,13 +93,11 @@ pub fn read(c: *C, op: g.Operand) !Value {
     const s = switch (op) {
         .copy, .move => |p| try c.slot(p),
         .constant => |k| {
-            if (class != .memory and threeWords(c.ts, t)) return error.GapWideTuple;
             const base = try lower.constants.composite(c, k);
             return if (class == .memory) .{ .memory = base } else load(c, t, base);
         },
     };
     if (class == .memory) return .{ .memory = try s.address(c) };
-    if (threeWords(c.ts, t)) return error.GapWideTuple;
     if (s.projected()) return load(c, t, try s.address(c));
     const lo = try c.read(s.id);
     return if (class == .word) .{ .word = lo } else .{ .pair = .{ .lo = lo, .hi = try c.read(s.id + 1) } };
@@ -175,7 +170,6 @@ pub fn store(c: *C, t: ty.Ty, at: V, offset: u64, value: Value) !void {
                     return c.b.store64(base, p.hi, 8);
                 },
             };
-            if (threeWords(c.ts, t)) return error.GapWideTuple;
             if (rec.enumeration) |e| return enums.store(c, e, base, p);
             for ([_]V{ p.lo, p.hi }, 0..) |v, i| {
                 const home = if (tag == .tuple) try places.Home.init(c, rec.fields[i], base, @intCast(rec.info.offsets[i])) else try records.fieldHome(c, rec, base, i);
@@ -243,6 +237,72 @@ pub fn transmute(c: *C, dest: places.Slot, op: g.Operand) !void {
         break :blk temp;
     };
     try put(c, dest, if (class == .memory) .{ .memory = base } else try load(c, dest.t, base));
+}
+
+fn unitType(size: u64) !ssa.IrType {
+    return switch (size) {
+        1 => .u8,
+        2 => .u16,
+        4 => .u32,
+        8 => .u64,
+        else => error.InvalidScalarWidth,
+    };
+}
+
+/// Whether one access moves the whole value.
+fn single(c: *C, t: ty.Ty, info: layout.Layout) !bool {
+    return !composite(c.ts, t) and try classify(c.ts, c.records, t) == .word and info.size <= info.alignment;
+}
+
+/// The aligned accesses that together cover a volatile value.
+const Units = struct {
+    size: u32,
+    count: u64,
+    type: ssa.IrType,
+    fn of(info: layout.Layout) !Units {
+        const size = @min(info.alignment, 8);
+        if (info.size / size > 64) return error.GapVolatileSize;
+        return .{ .size = size, .count = info.size / size, .type = try unitType(size) };
+    }
+};
+
+/// An ordered access is the one kind that no pass removes, repeats, splits or merges.
+pub fn readVolatile(c: *C, dest: places.Slot, ptr: V) !void {
+    const info = try layoutOf(c.ts, c.records, dest.t);
+    if (info.size == 0) return;
+    const b = c.b;
+    if (try single(c, dest.t, info)) {
+        const unit = try unitType(info.size);
+        const v = try atomic.widen(b, unit, try b.atomicLoad(unit, ptr));
+        return dest.put(c, try floats.bits(b, v, floats.kind(dest.t) orelse .u64));
+    }
+    const units: Units = try .of(info);
+    const temp = try reserve(c, info);
+    for (0..units.count) |i| {
+        const at: u32 = @intCast(i * units.size);
+        const v = try b.atomicLoad(units.type, try b.add(ptr, try b.constU64(at)));
+        try (places.Home{ .base = temp, .offset = at, .size = @intCast(units.size) }).store(b, v);
+    }
+    try put(c, dest, if (try classify(c.ts, c.records, dest.t) == .memory) .{ .memory = temp } else try load(c, dest.t, temp));
+}
+
+pub fn writeVolatile(c: *C, t: ty.Ty, ptr: V, op: g.Operand) !void {
+    const info = try layoutOf(c.ts, c.records, t);
+    const value = try read(c, op);
+    if (info.size == 0) return;
+    const b = c.b;
+    if (try single(c, t, info)) return b.atomicStore(try unitType(info.size), ptr, if (floats.kind(t) != null) try floats.bits(b, value.word, .u64) else value.word);
+    const units: Units = try .of(info);
+    const base = if (value == .memory) value.memory else blk: {
+        const temp = try reserve(c, info);
+        try store(c, t, temp, 0, value);
+        break :blk temp;
+    };
+    for (0..units.count) |i| {
+        const at: u32 = @intCast(i * units.size);
+        const v = try (places.Home{ .base = base, .offset = at, .size = @intCast(units.size) }).load(b);
+        try b.atomicStore(units.type, try b.add(ptr, try b.constU64(at)), v);
+    }
 }
 
 pub fn reserve(c: *C, info: layout.Layout) !V {

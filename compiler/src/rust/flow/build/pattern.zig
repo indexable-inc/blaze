@@ -93,7 +93,7 @@ const Subject = struct {
     /// A struct pattern that names every field, or any variant pattern, ends
     /// the mark of the value itself. Its fields stay owed.
     fn destructured(self: Subject, s: anytype, p: hir.Pat) anyerror!void {
-        if (self.value == .constant or !s.facts.linear.marked(self.t)) return;
+        if (s.binding == .look or self.value == .constant or !s.facts.linear.marked(self.t)) return;
         const i = @backingInt(p);
         const res = s.t.pat_resolution[i];
         if (res != .variant) return;
@@ -116,7 +116,7 @@ const Subject = struct {
     /// could have matched names it. Alternatives of other variants could not.
     fn discharge(self: Subject, s: anytype, alts: []const hir.Pat, o: hir.Origin, depth: usize) anyerror!void {
         if (depth >= 128) return error.GapPatternDepth;
-        if (self.value == .constant or !s.facts.linear.holds(self.t)) return;
+        if (s.binding == .look or self.value == .constant or !s.facts.linear.holds(self.t)) return;
         var flat: @import("std").ArrayList(hir.Pat) = .empty;
         try flat.appendSlice(s.a, alts);
         var n: usize = 0;
@@ -421,11 +421,11 @@ pub fn match(s: anytype, e: hir.Expr, d: g.Place) anyerror!void {
         const arm_mark = s.active.items.len;
         try subject.decide(s, arm.pat, enter, next, 0, false);
         s.start(enter);
-        const bound = s.statements.items.len;
-        try subject.bind(s, arm.pat, true, 0);
         if (arm.guard.unwrap()) |guard| {
-            // A failed guard must leave the value whole.
-            for (s.statements.items[bound..]) |x| if (x == .assign and x.assign.value == .use and x.assign.value.use == .move) return error.GapGuardedMove;
+            // A failed guard leaves the value whole, so it looks at what a binding will move where it is.
+            s.binding = .look;
+            try subject.bind(s, arm.pat, true, 0);
+            s.binding = .all;
             const go = s.h.expr_origins[@backingInt(guard)];
             const success = try s.block();
             const failure = try s.block();
@@ -436,7 +436,10 @@ pub fn match(s: anytype, e: hir.Expr, d: g.Place) anyerror!void {
             s.finish(.{ .goto = next }, go);
             s.start(success);
             try s.end(before, go);
-        }
+            s.binding = .take;
+            try subject.bind(s, arm.pat, true, 0);
+            s.binding = .all;
+        } else try subject.bind(s, arm.pat, true, 0);
         try s.into(arm.body, d);
         try s.end(arm_mark, o);
         s.finish(.{ .goto = join }, o);

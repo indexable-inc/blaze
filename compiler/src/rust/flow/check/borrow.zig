@@ -158,6 +158,7 @@ const Analysis = struct {
         var e: Event = .{ .origin = s.origin, .local = p.local, .access = access, .path = @backingInt(p.local) };
         for (s.b.projection(p), 0..) |proj, index| switch (proj) {
             .deref => {
+                if (s.ts) |ts| if (ts.tag(try g.placeType(ts, s.b.locals, s.b.projections, .{ .local = p.local, .path = .{ .start = p.path.start, .len = @intCast(index) } })) == .adt) continue;
                 if (access == .move) return error.MoveThroughReference;
                 if (index != 0 and e.nested_mut == null) e.nested_mut = try s.nestedMutable(p);
                 e.indirect = true;

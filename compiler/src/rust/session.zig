@@ -22,6 +22,18 @@ pub fn pinned(a: A) !Str {
     return std.fs.path.join(a, &.{ home, ".blaze", "library", "5767e5cf3bb939536b8df172852ff7f804eb02e929fe997db22cfc24338172e6", "library" });
 }
 
+/// The library's own record of the Rust commit it is. Panics name its files under it, as rustc's do.
+fn upstreamCommit(record: Str) !Str {
+    var lines = std.mem.splitScalar(u8, record, '\n');
+    while (lines.next()) |line| {
+        const hash = std.mem.cutPrefix(u8, std.mem.trimEnd(u8, line, "\r"), "commit ") orelse continue;
+        if (hash.len != 40) break;
+        for (hash) |c| if (!std.ascii.isHex(c)) return error.InvalidLibraryRecord;
+        return hash;
+    }
+    return error.InvalidLibraryRecord;
+}
+
 pub fn libraryUnit(units: []const graph.Unit, root: []const u8) !usize {
     for (units, 0..) |u, i| if (std.mem.eql(u8, u.package.dir, root) and (u.target.kind == .lib or u.target.kind == .proc_macro) and !u.harness) return i;
     return error.MissingLibraryTarget;
@@ -142,6 +154,7 @@ pub const Session = struct {
         const units = try Session.vendored(a, io, base, aggregate, read);
         var plan = try Plan.init(a, units, try libraryUnit(units, aggregate));
         plan.reviewed = ScriptFacts.reviewed;
+        plan.printed = .{ .dir = base, .as = try std.fmt.allocPrint(a, "/rustc/{s}/library", .{try upstreamCommit(try read(a, try std.fs.path.join(a, &.{ base, "UPSTREAM" })))}) };
         return plan;
     }
 
@@ -172,6 +185,7 @@ pub const Session = struct {
         // The ladder goes on without a script's output, and reports that crate as blocked.
         scoring: bool = false,
         reviewed: ?ScriptFacts = null,
+        printed: ?names.Printed = null,
 
         pub fn init(a: A, units: []const Unit, root: usize) !Plan {
             if (root >= units.len) return error.InvalidBuildOrder;
@@ -336,6 +350,7 @@ pub const Session = struct {
                 .symbols = s.symbols,
                 .libraries = try s.preludes(deps.items),
                 .file = u.root,
+                .printed = p.printed,
                 .read = read,
                 .edition = u.edition,
                 .cfg = .{ .flags = flags.items, .values = values.items, .features = u.features },

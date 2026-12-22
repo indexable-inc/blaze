@@ -466,6 +466,8 @@ fn arguments(c: anytype, e: Expr, args: hir.Range(Expr), sig: T, receiver: bool,
     const all = c.ts.items(s.tys);
     if (all.len == 0) return error.EmptySignature;
     const out = all[all.len - 1].term();
+    const outside = @as(usize, @intFromBool(receiver)) + hidden;
+    if (all.len - 1 < outside) return c.fault(e, .argument_count, .err, .err);
     const inputs = all[@intFromBool(receiver) .. all.len - 1 - hidden];
     if (if (s.flags.variadic) args.len < inputs.len else args.len != inputs.len)
         return c.fault(e, if (s.flags.variadic) .variadic_argument_count else .argument_count, .err, .err);
@@ -588,7 +590,7 @@ pub fn call(c: anytype, e: Expr, x: @FieldType(hir.Node, "call"), expected: ?T) 
                 var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try environment(c));
                 const operator = @import("operator.zig");
                 const next = c.table.shallow(try operator.deref(c, &s, callee) orelse return c.fault(e, .not_callable, callee, .err));
-                try operator.step(c, x.callee, .not, callee, next);
+                try operator.step(c, e, x.callee, callee, next, .not);
                 callee = next;
             },
             else => return error.CallableTrait,
@@ -804,8 +806,9 @@ fn take(c: anytype, s: anytype, e: Expr, x: Method, chain: []const T, p: Pick) !
         .ref => try c.adjust(x.receiver, .{ .deref = null }, to),
         .array => {},
         else => {
-            try @import("operator.zig").step(c, x.receiver, .not, from, to);
-            overloaded = true;
+            const operator = @import("operator.zig");
+            try operator.step(c, e, x.receiver, from, to, .not);
+            if (operator.contents(c, from) == null) overloaded = true;
         },
     };
     if (overloaded and (p.step == .mutable or (p.step == .value and kind == .ref and kind.ref.mutability == .mut))) try @import("operator.zig").makeMutable(c, x.receiver, chain[0], start);

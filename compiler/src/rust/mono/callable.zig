@@ -1,5 +1,5 @@
 //! Bodies for callable items that no source text defines: a tuple constructor used as a function,
-//! and the `Fn` methods of closures, functions and function pointers. Each is a flow graph, so the
+//! the `Fn` methods of closures, functions and function pointers, and the end of what a box owns. Each is a flow graph, so the
 //! evaluator, both targets and the drop glue read it like any other.
 const std = @import("std");
 const rust = @import("../mod.zig");
@@ -26,6 +26,17 @@ pub fn find(queue: anytype, key: T) anyerror!bool {
             if (n > args.len) return error.GapClosureOwner;
             _ = try queue.graph(owner, try ts.list(args[0..n]));
             if (!queue.closures.items.contains(key)) return error.GapClosureOwner;
+            return true;
+        },
+        .fn_ => {
+            if (q.langOf(f.def) != .drop_glue) return false;
+            var b = try start(queue, key);
+            _ = try b.local(.unit);
+            const value = ts.items(f.args)[0].term();
+            const self = try b.local(try ts.make(.{ .ref = .{ .ty = value, .mutability = .mut, .region = .re_erased } }));
+            try b.end(.{ .drop = .{ .place = try b.project(self, .deref), .target = @fromBackingInt(1), .unwind = .unreachable_ } });
+            try b.end(.return_);
+            try b.finish(queue, key, 1);
             return true;
         },
         .constructor => {
