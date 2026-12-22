@@ -87,9 +87,11 @@ pub fn unary(c: anytype, e: E, x: @FieldType(h.Node, "unary"), value: T) anyerro
     return apply(c, e, op, .{ .at = x.value, .ty = value }, null);
 }
 
-pub fn index(c: anytype, e: E, x: @FieldType(h.Node, "index"), base: T, idx: T) anyerror!T {
+pub fn index(c: anytype, e: E, x: @FieldType(h.Node, "index"), base: T, written: T) anyerror!T {
     const mark = c.table.owed.items.len;
     defer calls.place(c, mark, e);
+    // A loop variable has its type only after the iterator is solved.
+    const idx = try calls.known(c, written);
     var current = base;
     const mut = mutating(c, e);
     for (0..64) |_| {
@@ -262,6 +264,8 @@ test "rust.body operator dispatch records method, output projection and implicit
 }
 
 pub fn deref(c: anytype, s: anytype, base: T) anyerror!?T {
+    // Without the trait nothing can overload `*`.
+    if (c.q.lang(.deref) == null) return null;
     const target = c.q.lang(.deref_target) orelse return error.MissingDerefTarget;
     const next = try c.table.fresh(.ty, .general);
     const args = try c.ts.list(&.{.of(.ty, base)});

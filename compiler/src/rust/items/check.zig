@@ -267,6 +267,12 @@ fn checkMethod(q: anytype, member: Def, decl: Def, args: ty.List, projections: a
     const y = q.types.get(expected.sig).sig;
     if (q.types.items(x.tys).len != q.types.items(y.tys).len) return q.fail(member, "E0050");
     if (x.flags.is_unsafe != y.flags.is_unsafe or x.abi != y.abi or x.flags.variadic != y.flags.variadic) return q.fail(member, "E0053");
+    // The caller proves the hazards the trait names, and no others.
+    const named = q.node(decl).item_fn;
+    if (named.flags.names_hazard) {
+        const own = q.node(member).item_fn;
+        if (!own.flags.names_hazard or !own.hazards.within(named.hazards)) return q.fail(member, "E0053");
+    }
     const g = try q.generics(member);
     const required_g = try q.generics(decl);
     if (g.own.len != required_g.own.len) return q.fail(member, "E0049");
