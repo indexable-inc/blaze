@@ -625,8 +625,11 @@ pub fn validate(c: anytype) !void {
                         }
                     }
                     if (try pointerCast(c, a, b)) {
-                        if (left == .ref and right == .ptr and left.ref.ty != right.ptr.ty)
-                            try c.adjust(x.value, .array_to_ptr, b);
+                        // `&mut [T; 2] as *mut T` lends the array as a pointer first.
+                        if (left == .ref and right == .ptr and left.ref.ty != right.ptr.ty) {
+                            try c.adjust(x.value, .{ .deref = null }, left.ref.ty);
+                            try c.adjust(x.value, .{ .borrow_raw = right.ptr.mutability }, try pointer(c.ts, left.ref.ty, right.ptr.mutability));
+                        }
                         continue;
                     }
                     if (left == .ref and (integer(to) or right == .ptr)) return c.fault(e, .invalid_cast, a, b);

@@ -239,8 +239,8 @@ fn judge(rows: *Rows, a: std.mem.Allocator, symbols: *Symbols, ts: ty.Types, sou
             try t.expectEqual(2, out.closures[0].captures[0].path.len);
         }
         if (std.mem.indexOf(u8, source, "&[u8;4]") != null) {
-            try t.expectEqual(1, out.adjusts.len);
-            try t.expect(out.adjusts[0].kind == .array_to_ptr);
+            try t.expectEqual(2, out.adjusts.len);
+            try t.expect(out.adjusts[1].kind == .borrow_raw);
         }
         if (std.mem.indexOf(u8, source, "[u8;5]") != null) {
             try t.expect(out.adjusts.len >= 2);

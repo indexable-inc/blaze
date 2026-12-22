@@ -23,7 +23,6 @@ pub const Kind = union(enum) {
     unsafe_fn,
     closure_fn: struct { is_unsafe: bool },
     mut_to_const_ptr,
-    array_to_ptr,
     /// `CoerceUnsized`, or a built-in unsizing when both sides are pointers.
     unsize,
 };
