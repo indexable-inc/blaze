@@ -269,7 +269,10 @@ pub fn probe(c: anytype, s: anytype, at: Expr, name: ids.Symbol, base: T, receiv
                         const args = c.ts.items(kind.adt.args);
                         if (args.len != 0 and c.ts.tag(args[0].term()) == .slice) continue;
                     }
-                } else if (!is_trait) _ = try c.q.impl(parent);
+                } else if (!is_trait) {
+                    if (comptime @hasDecl(@TypeOf(c.q.*), "links")) if (!c.q.links(c.b.owner, item)) continue;
+                    _ = try c.q.impl(parent);
+                }
                 const candidate: Candidate = .{ .item = item, .parent = parent, .is_trait = is_trait, .self = if (source == .bound) base else null };
                 if (try attempt(c, s, at, target, candidate, receiver != null, false) == null) continue;
                 if (!is_trait) {

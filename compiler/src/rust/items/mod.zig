@@ -300,6 +300,9 @@ pub fn Database(comptime Names: type) type {
             pub fn coroutine(q: *Q, d: Def) Error!query.Coroutine {
                 return (try cache.ask(q, d, .coroutine, query.Coroutine, @import("signature.zig").coroutine)).*;
             }
+            pub fn held(q: *Q, d: Def) Error!ty.List {
+                return (try cache.ask(q, d, .held, ty.List, @import("signature.zig").held)).*;
+            }
             pub fn adt(q: *Q, d: Def) Error!*const query.Adt {
                 return (try cache.ask(q, d, .adt, query.Adt, @import("data.zig").adt));
             }
@@ -341,6 +344,9 @@ pub fn Database(comptime Names: type) type {
             }
             pub fn attrs(q: *Q, d: Def) []const defs.Place {
                 return q.db.crates[d.crate].attrs(d);
+            }
+            pub fn links(q: *Q, from: Def, item: Def) bool {
+                return if (comptime @hasDecl(Names, "links")) q.db.crates[from.crate].links(item) else true;
             }
             pub fn gated(q: *Q, from: Def, item: Def) bool {
                 return q.db.crates[from.crate].gated(item);

@@ -229,7 +229,11 @@ pub const Verdict = union(enum) {
     now,
     wait: Gate,
     /// The answer of this macro replaces the item. Null: it cannot be called, which is reported.
-    call: ?proc.Call,
+    call: ?struct {
+        call: proc.Call,
+        /// The attributes of the item, if a derive among them comes before the macro.
+        derives: ?[]const Place,
+    },
 };
 
 /// Attributes act in order, once every `cfg` among them holds. `last`: a name that is still
@@ -255,15 +259,18 @@ pub fn guard(c: *Crate, scope: ids.Def, item: Place, places: []const Place, resu
             const d = r.res.def;
             if (!proc.of(c, d, .attribute)) continue;
             try c.record(.{ .buffer = at.buffer, .node = x.path }, r);
-            // The derive takes the item as it stands here, and its impls describe what the macro makes of it.
-            const call = if (derived) error.DeriveBeforeAttributeMacro else proc.attribute(c, d, item, at, places);
-            return .{ .call = call catch |err| {
+            const call = if (derived and !@import("../replaced.zig").derivable(c, item)) error.InvalidDeriveTarget else proc.attribute(c, d, item, at, places);
+            return .{ .call = .{ .derives = if (derived) try c.work.dupe(Place, places) else null, .call = call catch |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
                 try c.fault(at, .gap, try std.fmt.allocPrint(c.a, "{s}: {s}", .{ c.text(c.row(d).name), @errorName(err) }));
                 return .{ .call = null };
-            } };
+            } } };
         };
-        if (resolved.kind == .derive or resolved.kind == .derive_const) derived = true;
+        if (resolved.kind == .derive or resolved.kind == .derive_const) {
+            derived = true;
+            try c.record(resolved.path, resolved.result);
+            try c.builtins.attributes.derives.put(c.a, at, resolved.kind == .derive_const);
+        }
         if (resolved.kind != .cfg_accessible) continue;
         const args = t.as(.attr, at.node).args;
         const v = c.view(at.buffer);

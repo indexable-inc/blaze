@@ -14,6 +14,7 @@ export ZIG_LIB_DIR=${ZIG_LIB_DIR:-$HOME/.local/zig/lib}
 what=${1:-}; [ $# -gt 0 ] && shift
 case $what in test | ladder) ;; *) sed -n 2,7p "$0" >&2; exit 2 ;; esac
 "$root/tools/bin/mains"
+renice -n 10 -p $$ >/dev/null # The scoring build goes first; see tools/bin/zig.
 cd "$root/compiler"
 # One output per checkout, tool and process, so that two runs do not replace each other's program.
 out=.zig-cache/fast; mkdir -p "$out"

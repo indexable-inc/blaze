@@ -1,0 +1,350 @@
+//! A method of an impl against the one that its trait declares.
+const std = @import("std");
+const IdMap = @import("../map.zig").Map;
+const Def = @import("../ids.zig").Def;
+const query = @import("../types/query.zig");
+const ty = @import("../types/ty.zig");
+const types = @import("../types/mod.zig");
+const outlives = @import("../types/outlives.zig");
+const witness = @import("../types/witness.zig");
+const overlap = @import("coherence.zig");
+const subtype = @import("subtype.zig");
+const Error = query.Error;
+const Member = overlap.Member;
+const Members = overlap.Members;
+
+pub fn check(q: anytype, member: Def, decl: Def, args: ty.List, projections: anytype) Error!void {
+    const sig = try q.signature(member);
+    const expected = try q.signature(decl);
+    if (sig.has_self != expected.has_self) return q.fail(member, if (sig.has_self) "E0185" else "E0186");
+    const x = q.types.get(sig.sig).sig;
+    const y = q.types.get(expected.sig).sig;
+    if (q.types.items(x.tys).len != q.types.items(y.tys).len) return q.fail(member, "E0050");
+    if (sig.implicit != expected.implicit) return q.fail(member, "the trait and the impl hide different parameters behind `using`");
+    if (x.flags.is_unsafe != y.flags.is_unsafe or x.abi != y.abi or x.flags.variadic != y.flags.variadic) return q.fail(member, "E0053");
+    // The caller proves the hazards the trait names, and no others.
+    const named = q.node(decl).item_fn;
+    if (named.flags.names_hazard) {
+        const own = q.node(member).item_fn;
+        if (!own.flags.names_hazard or !own.hazards.within(named.hazards)) return q.fail(member, "E0053");
+    }
+    const g = try q.generics(member);
+    const required_g = try q.generics(decl);
+    if (g.own.len != required_g.own.len) return q.fail(member, "E0049");
+    for (g.own, required_g.own) |actual, formal| {
+        if (actual.sort != formal.sort) return q.fail(member, "E0049");
+        if (actual.synthetic != formal.synthetic) return q.fail(member, "E0643");
+    }
+    var c: Compare(@TypeOf(q)) = .{ .q = q, .member = member, .decl = decl, .trait_args = args, .projections = projections };
+    const fault = c.run(sig, expected) catch |err| return overlap.propagate(q, member, err);
+    if (fault) |code| return q.fail(member, code);
+}
+
+fn Compare(comptime Q: type) type {
+    return struct {
+        const S = @This();
+        q: Q,
+        member: Def,
+        decl: Def,
+        trait_args: ty.List,
+        projections: *MethodTypes(Q),
+
+        /// Null when the method can stand in for the trait's; otherwise rustc's code.
+        fn run(c: *S, sig: query.Signature, declared: query.Signature) !?[]const u8 {
+            const q = c.q;
+            const g = try q.generics(c.member);
+            const own = q.types.items(try q.identity(c.member))[g.start..];
+            const subst = try types.solve.concat(q.types, q.types.items(c.trait_args), own);
+            var given = q.types.get(sig.sig).sig.tys;
+            var wanted = try types.fold.subst(q.types, q.types.get(declared.sig).sig.tys, subst);
+            if (witness.named(q, c.projections.owner)) {
+                // Only what converts freely may differ from the trait's view, `Self via W`.
+                wanted = try witness.free(q.types, try c.projections.visit(wanted));
+                given = try witness.free(q.types, try c.projections.visit(given));
+            }
+            if (given == wanted) return null;
+            wanted = try c.projections.visit(wanted);
+            if (given == wanted) return null;
+
+            var local: ty.Types.Local = undefined;
+            const a = q.query_scratch orelse q.types.allocator();
+            try local.init(a);
+            defer local.deinit();
+            var table: types.infer.Table = .init(a, .{ .global = q.types.global, .local = &local });
+            defer table.deinit();
+            var cache: types.solve.Cache = .{};
+            const env = try c.assumed(&table, subst);
+            defer a.free(env);
+            var solver = types.solve.Solver(Q).init(q, &table, &cache, try table.ts.list(env));
+            var values: Values = .{ .q = q, .table = &table, .decl = c.decl };
+            defer values.deinit();
+            var y = try values.visit(try subtype.open(&table, wanted, declared.regions, true));
+            var x = try subtype.open(&table, given, sig.regions, false);
+            var formed: std.ArrayList(ty.Term) = .empty;
+            defer formed.deinit(a);
+            try formed.append(a, y);
+            const aliased = table.ts.flags(x).has_alias or table.ts.flags(y).has_alias;
+            if (!aliased or values.found.items.len == 0) {
+                const first = try c.attempt(&solver, x, y, formed.items, &values);
+                if (first == null or !aliased) return first;
+            }
+
+            var supers: SuperTypes(Q) = .{ .solver = &solver, .self = (try q.impl(c.projections.owner)).self };
+            defer supers.seen.deinit(a);
+            x = try supers.visit(x);
+            y = try supers.visit(y);
+            for ([_]*ty.Term{ &x, &y }) |t| {
+                const done = try solver.normalize(t);
+                if (done.status == .yes) continue;
+                return if (try @import("wf.zig").unexpanded(q, table.ts, done.failed orelse t.*)) error.GapUnexpandedMacro else error.MethodNormalization;
+            }
+            if (table.owed.items.len != 0) return error.MethodOutlives;
+            try formed.append(a, y);
+            return c.attempt(&solver, x, y, formed.items, &values);
+        }
+
+        /// The clauses of the impl, and those of the trait's method: its caller proves no others.
+        fn assumed(c: *S, table: *types.infer.Table, subst: ty.List) ![]ty.Arg {
+            const own = try c.q.predicates(c.projections.owner);
+            const method = try c.q.predicates(c.decl);
+            const out = try table.a.alloc(ty.Arg, own.len + method.len);
+            for (out[0..own.len], own) |*slot, p| slot.* = .of(.ty, p);
+            for (out[own.len..], method) |*slot, p| slot.* = .of(.ty, try types.fold.subst(table.ts, p, subst));
+            return out;
+        }
+
+        fn attempt(c: *S, solver: *types.solve.Solver(Q), x: ty.List, y: ty.List, formed: []const ty.Term, values: *Values) !?[]const u8 {
+            const table = solver.table;
+            const snap = table.snapshot();
+            defer table.rollback(snap);
+            var relation: subtype.Relation(Q) = .{ .table = table, .q = c.q, .cache = solver.cache };
+            defer relation.deinit();
+            if (!try relation.function(x, y, 0)) return "E0053";
+            const granted: []const outlives.Bound = if (values.found.items.len == 0) &.{} else try c.wellFormed(table, formed);
+            if (try values.bounds(solver, &relation, granted)) |code| return code;
+            if (relation.edges.count() == 0 or try relation.refusal(&.{}) == null) return null;
+            const a = table.a;
+            var known: std.ArrayList(subtype.Edge) = .empty;
+            defer known.deinit(a);
+            for (table.ts.items(solver.env)) |p| switch (table.ts.get(p.term())) {
+                .outlives_region => {
+                    const said = try outlives.read(table.ts, p.term());
+                    if (!said.binder) try known.append(a, .{ .long = said.subject, .short = said.bound });
+                },
+                else => {},
+            };
+            for (try c.wellFormed(table, formed)) |b| if (ty.isRegion(table.ts.tag(b.subject)))
+                try known.append(a, .{ .long = b.subject, .short = b.bound });
+            return relation.refusal(known.items);
+        }
+
+        /// What the caller proved to name the trait's signature and the header of the impl.
+        fn wellFormed(c: *S, table: *types.infer.Table, formed: []const ty.Term) ![]const outlives.Bound {
+            var terms: std.ArrayList(ty.Term) = .empty;
+            defer terms.deinit(table.a);
+            try terms.appendSlice(table.a, formed);
+            const imp = try c.q.impl(c.projections.owner);
+            try terms.append(table.a, imp.self);
+            if (imp.trait) |tr| try terms.append(table.a, tr.args);
+            return outlives.granted(table.ts, c.q, terms.items);
+        }
+
+        /// Each `impl Trait` that the trait's method returns has the value that this method returns.
+        const Values = struct {
+            const Found = struct { def: Def, args: ty.List, value: ty.Term };
+            q: Q,
+            table: *types.infer.Table,
+            decl: Def,
+            found: std.ArrayList(Found) = .empty,
+            seen: IdMap(ty.Term, ty.Term) = .empty,
+
+            fn deinit(v: *Values) void {
+                v.seen.deinit(v.table.a);
+                v.found.deinit(v.table.a);
+            }
+
+            pub fn visit(v: *Values, t: ty.Term) anyerror!ty.Term {
+                const ts = v.table.ts;
+                if (!ts.flags(t).has_alias) return t;
+                if (v.seen.get(t)) |known| return known;
+                const k = ts.get(t);
+                if (k == .alias and k.alias.kind == .opaque_ and query.definer(v.q, k.alias.def) == v.decl) {
+                    const value = try v.table.fresh(.ty, .general);
+                    try v.seen.put(v.table.a, t, value);
+                    try v.found.append(v.table.a, .{ .def = k.alias.def, .args = k.alias.args, .value = value });
+                    return value;
+                }
+                const out = try types.fold.mapChildren(ts, t, v);
+                try v.seen.put(v.table.a, t, out);
+                return out;
+            }
+
+            /// Null when each value meets the bounds that the trait gives it. Whether an opaque type of
+            /// this method is `Send` is in its body, which proves that itself.
+            fn bounds(v: *Values, solver: *types.solve.Solver(Q), relation: *subtype.Relation(Q), granted: []const outlives.Bound) !?[]const u8 {
+                const ts = v.table.ts;
+                const mark = v.found.items.len;
+                // What a bound named goes with the attempt that made it.
+                defer {
+                    v.found.shrinkRetainingCapacity(mark);
+                    v.seen.clearRetainingCapacity();
+                }
+                var i: usize = 0;
+                while (i < v.found.items.len) : (i += 1) {
+                    const x = v.found.items[i];
+                    for (try v.q.itemBounds(x.def)) |bound| {
+                        const pred = try v.visit(try types.fold.subst(ts, bound, x.args));
+                        if (outlives.is(ts, pred)) {
+                            const said = try outlives.read(ts, pred);
+                            if (said.binder) return error.GapQuantifiedOutlives;
+                            var parts: Parts = .{ .solver = solver, .relation = relation, .granted = granted, .bound = said.bound };
+                            _ = try parts.visit(try v.table.resolve(said.subject));
+                            if (parts.lacks) return if (said.bound == ty.Term.re_static) "E0310" else "E0309";
+                            continue;
+                        }
+                        var goal = ts.get(pred);
+                        var term: ?ty.Arg = null;
+                        if (goal == .is_projection and goal.is_projection.regions == 0) {
+                            term = goal.is_projection.term;
+                            goal.is_projection.term = .of(term.?.sort, try v.table.fresh(term.?.sort, .general));
+                        }
+                        const answer = solver.prove(try ts.make(goal)) catch |err| if (err == error.OpaqueAutoTrait) continue else return err;
+                        switch (answer.status) {
+                            .yes => {},
+                            .no => return if (try @import("wf.zig").unexpanded(v.q, ts, answer.failed orelse pred)) error.GapUnexpandedMacro else "E0277",
+                            .ambiguous, .overflow => return error.GapTraitOpaque,
+                        }
+                        const wanted = term orelse continue;
+                        var t = wanted.term();
+                        if ((try solver.normalize(&t)).status != .yes) return error.GapTraitOpaque;
+                        if (!try relation.same(goal.is_projection.term.term(), t)) return "E0271";
+                    }
+                }
+                return if (v.table.owed.items.len != 0) error.GapTraitOpaque else null;
+            }
+        };
+
+        /// Each part of a type that can hold a loan outlives `bound`.
+        const Parts = struct {
+            solver: *types.solve.Solver(Q),
+            relation: *subtype.Relation(Q),
+            granted: []const outlives.Bound,
+            bound: ty.Term,
+            lacks: bool = false,
+
+            fn better(p: *Parts, best: *?ty.Term, t: ty.Term, said: outlives.Said) void {
+                if (said.binder or said.subject != t) return;
+                if (best.* == null or said.bound == ty.Term.re_static or said.bound == p.bound and best.*.? != ty.Term.re_static) best.* = said.bound;
+            }
+
+            pub fn visit(p: *Parts, t: ty.Term) anyerror!ty.Term {
+                const ts = p.solver.ts;
+                if (ty.isRegion(ts.tag(t))) {
+                    try p.relation.longer(t, p.bound);
+                    return t;
+                }
+                switch (ts.tag(t)) {
+                    .param, .alias => {
+                        // The longest that is said to be shorter than `t`.
+                        var best: ?ty.Term = null;
+                        for (ts.items(p.solver.env)) |fact| if (outlives.is(ts, fact.term())) p.better(&best, t, try outlives.read(ts, fact.term()));
+                        if (ts.tag(t) == .alias) for (try p.solver.q.itemBounds(ts.get(t).alias.def)) |b| if (outlives.is(ts, b))
+                            p.better(&best, t, try outlives.instance(ts, b, ts.get(t).alias.args));
+                        for (p.granted) |b| p.better(&best, t, .{ .subject = b.subject, .bound = b.bound, .binder = false });
+                        if (best) |r| {
+                            try p.relation.longer(r, p.bound);
+                            return t;
+                        }
+                        if (ts.tag(t) == .param) {
+                            p.lacks = true;
+                            return t;
+                        }
+                    },
+                    // Lifetimes that it binds itself constrain nothing.
+                    .fn_ptr => return error.GapTraitOpaque,
+                    .dynamic => return p.visit(ts.get(t).dynamic.region),
+                    else => {},
+                }
+                return types.fold.mapChildren(ts, t, p);
+            }
+        };
+    };
+}
+
+// Reveal the selected supertrait's final definition once. Its result may
+// itself be an abstract projection that both signatures use identically.
+fn SuperTypes(comptime Q: type) type {
+    return struct {
+        solver: *types.solve.Solver(Q),
+        self: ty.Ty,
+        seen: IdMap(ty.Term, ty.Term) = .empty,
+        depth: usize = 0,
+
+        pub fn visit(v: *@This(), t: ty.Term) anyerror!ty.Term {
+            const s = v.solver;
+            const ts = s.ts;
+            if (!ts.flags(t).has_alias) return t;
+            if (v.seen.get(t)) |prior| return prior;
+            if (v.depth >= 256) return error.FoldOverflow;
+            v.depth += 1;
+            defer v.depth -= 1;
+            const result = if (ts.tag(t) == .alias) try v.reveal(t) else try types.fold.mapChildren(ts, t, v);
+            try v.seen.put(s.table.a, t, result);
+            return result;
+        }
+
+        fn reveal(v: *@This(), t: ty.Term) anyerror!ty.Term {
+            const s = v.solver;
+            const ts = s.ts;
+            const p = ts.get(t).alias;
+            if (p.kind != .projection or ts.flags(p.args).outer != 0) return t;
+            const args = ts.items(p.args);
+            if (args.len == 0 or args[0].term() != v.self) return t;
+            const tr = s.q.parent(p.def) orelse return t;
+            if (args.len != (try s.q.generics(tr)).count()) return t;
+            const inst = s.selectImpl(tr, p.args) catch |err| switch (err) {
+                error.AmbiguousImpl => return t,
+                else => return err,
+            } orelse return t;
+            if (ts.flags(inst.args).has_infer) return t;
+            const imp = try s.q.impl(inst.def);
+            const member = imp.provides(s.q, p.def) orelse return t;
+            if (s.q.node(member).item_type.flags.is_default or s.q.node(inst.def).item_impl.flags.is_default) return t;
+            return types.fold.subst(ts, try s.q.typeOf(member), inst.args);
+        }
+    };
+}
+
+// An impl can name its own final associated type even when the global
+// solver cannot select a unique candidate under generic arguments.
+pub fn MethodTypes(comptime Q: type) type {
+    return struct {
+        q: Q,
+        owner: Def,
+        members: *const Members,
+        trait: Def,
+        args: ty.List,
+        seen: IdMap(ty.Term, ty.Term) = .empty,
+        depth: usize = 0,
+
+        pub fn visit(v: *@This(), t: ty.Term) Error!ty.Term {
+            const q = v.q;
+            if (!q.types.flags(t).has_alias) return t;
+            if (v.seen.get(t)) |result| return result;
+            if (v.depth == 256) return q.fail(v.trait, "method projection depth");
+            v.depth += 1;
+            defer v.depth -= 1;
+            if (q.types.tag(t) == .alias) {
+                const p = q.types.get(t).alias;
+                if (p.kind == .projection and p.args == v.args and q.parent(p.def) == v.trait) {
+                    if (v.members.get(Member.key(q, p.def))) |def| {
+                        if (!q.node(def).item_type.flags.is_default and (try q.generics(def)).own.len == 0) return q.typeOf(def);
+                    }
+                }
+            }
+            const result = try types.fold.mapChildren(q.types, t, v);
+            try v.seen.put(q.types.allocator(), t, result);
+            return result;
+        }
+    };
+}
