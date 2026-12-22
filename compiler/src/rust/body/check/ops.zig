@@ -62,6 +62,12 @@ pub fn join(c: anytype, e: E, a: T, b: T) !T {
     const y = c.ts.get(c.table.shallow(b));
     if (x == .ref and y == .ref and c.ts.tag(x.ref.ty) == .array and c.ts.tag(y.ref.ty) == .array and !try eq(&c.table, x.ref.ty, y.ref.ty))
         return c.fault(e, .mismatched_types, b, a);
+    if (x == .ptr and y == .ptr and x.ptr.mutability != y.ptr.mutability and try eq(&c.table, x.ptr.ty, y.ptr.ty))
+        return if (x.ptr.mutability == .not) a else b;
+    if (x == .ptr and y == .ref and (x.ptr.mutability == .not or y.ref.mutability == .mut) and try eq(&c.table, x.ptr.ty, y.ref.ty))
+        return a;
+    if (x == .ref and y == .ptr and (y.ptr.mutability == .not or x.ref.mutability == .mut) and try eq(&c.table, x.ref.ty, y.ptr.ty))
+        return b;
     const both_callable = (x == .closure or x == .fn_ptr or x == .fn_def) and (y == .closure or y == .fn_ptr or y == .fn_def);
     const left = if (both_callable) try reifyClosure(c, a) else a;
     const right = if (both_callable) try reifyClosure(c, b) else b;
@@ -204,7 +210,12 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
                 const n = std.math.cast(u32, c.q.text(s).len) orelse return error.ByteStringLength;
                 break :blk try reference(c.ts, try array(c.ts, .prim(.u8), n), .not);
             },
-            .c_str => error.CStringLanguageItem,
+            .c_str => blk: {
+                const d = c.q.lang(.CStr) orelse return error.CStringLanguageItem;
+                const pointee = try c.q.typeOf(d);
+                if (c.ts.tag(pointee) != .adt or c.ts.flags(pointee).has_param) return error.CStringLanguageType;
+                break :blk try reference(c.ts, pointee, .not);
+            },
         },
         .unary => |x| {
             const v = try c.expr(x.value, null);
@@ -237,6 +248,13 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
             // Borrowing is not a coercion site for a place. Propagate only
             // the element expectation into an array literal, keeping its length.
             const child = c.b.exprs[@backingInt(x.value)];
+            if (child == .closure and !x.raw and hint != null and hint.? == .ref) {
+                const target = c.table.shallow(hint.?.ref.ty);
+                if (c.ts.tag(target) == .dynamic) {
+                    const v = try c.hinted(x.value, target);
+                    return reference(c.ts, v, x.mutability);
+                }
+            }
             const expected_array: ?T = blk: {
                 if (child != .array or hint == null or x.raw) break :blk null;
                 const target = switch (hint.?) {
@@ -471,17 +489,35 @@ pub fn validate(c: anytype) !void {
                         try c.adjust(x.value, .reify_fn, reified);
                         continue;
                     }
+                    if ((left == .ptr or left == .ref) and right == .ptr) {
+                        const from_ty = if (left == .ptr) left.ptr.ty else left.ref.ty;
+                        const mut = if (left == .ptr) left.ptr.mutability else left.ref.mutability;
+                        const src = c.ts.get(from_ty);
+                        const dst = c.ts.get(right.ptr.ty);
+                        const widen = (src == .array and dst == .slice and src.array.elem == dst.slice.elem) or
+                            (dst == .dynamic and from_ty != right.ptr.ty);
+                        if ((widen or (left == .ref and from_ty == right.ptr.ty)) and (mut == .mut or right.ptr.mutability == .not)) {
+                            // Both types are written back. A cast to an inferred
+                            // pointer can now select the same coercion as a let.
+                            _ = try coerce(c, x.value, a, b);
+                            try @import("calls.zig").solve(c, true);
+                            continue;
+                        }
+                    }
                     if (try pointerCast(c, a, b)) {
                         if (left == .ref and right == .ptr and left.ref.ty != right.ptr.ty)
                             try c.adjust(x.value, .array_to_ptr, b);
                         continue;
                     }
+                    if (left == .ref and (integer(to) or right == .ptr)) return c.fault(e, .invalid_cast, a, b);
                     if (left == .adt and integer(to)) {
                         if (try enumCast(c, left.adt.def)) continue;
                         return c.fault(e, .non_primitive_cast, a, b);
                     }
                     if ((left == .ptr and lengthMetadata(c.ts, left.ptr.ty) and integer(to)) or (right == .ptr and lengthMetadata(c.ts, right.ptr.ty) and integer(from)))
                         return c.fault(e, .invalid_cast, a, b);
+                    if (left == .ptr and right == .ptr and lengthMetadata(c.ts, try metadataTail(c, right.ptr.ty)) and try knownThin(c, left.ptr.ty))
+                        return c.fault(e, .thin_to_wide, a, b);
                     return error.NonScalarCast;
                 }
                 if ((numeric(from) and numeric(to)) or ((from == .bool or from == .char) and integer(to)) or (a == T.prim(.u8) and to == .char)) continue;

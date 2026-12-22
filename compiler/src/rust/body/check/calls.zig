@@ -311,8 +311,17 @@ fn select(c: anytype, e: Expr, x: Method, initial: T) !T {
     var base = initial;
     var array: ?T = null;
     for (0..64) |_| {
+        // A reference can expose a projection that was never a call result.
+        // Bound-only projections still participate through their item bounds.
+        if (c.ts.tag(base) == .alias and c.ts.get(base).alias.kind == .projection) {
+            switch ((try s.normalize(&base)).status) {
+                .yes => base = c.table.shallow(base),
+                .no, .ambiguous => {},
+                .overflow => return error.MethodPredicateOverflow,
+            }
+        }
         const kind = c.ts.get(base);
-        if (kind == .infer) return error.InferredMethodReceiver;
+        if (kind == .infer and kind.infer.kind == .general) return error.InferredMethodReceiver;
         const Step = enum { value, shared, mutable, const_ptr };
         for ([_]Step{ .value, .shared, .mutable, .const_ptr }) |step| {
             const target = switch (step) {
@@ -513,4 +522,18 @@ test "rust.body method dereferences, probes, borrows and discharges bounds" {
     const item = try path(&c, e, &p);
     try solve(&c, true);
     try std.testing.expectEqual(Q.func, ts.get(item).fn_def.def);
+
+    var probes: std.AutoHashMapUnmanaged(T, bool) = .empty;
+    defer probes.deinit(a);
+    var s = solver.Solver(*Q).init(&q, &c.table, &cache, .no_args);
+    const before = cache.evaluations.load(.monotonic);
+    for (0..2) |_| {
+        const unknown = try c.table.fresh(.ty, .general);
+        const goal = try s.traitGoal(Q.tr, try ts.list(&.{.of(.ty, unknown)}));
+        try std.testing.expect(try s.mayApply(goal, &probes));
+        try std.testing.expectEqual(unknown, c.table.shallow(unknown));
+    }
+    try std.testing.expectEqual(before + 1, cache.evaluations.load(.monotonic));
+    const wrong = try s.traitGoal(Q.tr, try ts.list(&.{.of(.ty, .bool)}));
+    try std.testing.expect(!try s.mayApply(wrong, &probes));
 }
