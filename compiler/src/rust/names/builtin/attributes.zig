@@ -159,6 +159,7 @@ test "rust.builtin test collection follows attribute identity and cfg" {
             \\#[sample] fn a(){}
             \\#[measure] fn b(x:&mut u32){}
             \\#[cfg(any())] #[sample] fn c(){}
+            \\macro_rules! typed{($a:ty)=>{#[$a] fn d(){}}} typed!(sample);
             ;
         }
     };
@@ -171,7 +172,7 @@ test "rust.builtin test collection follows attribute identity and cfg" {
     for ([_]bool{ false, true }) |enabled| {
         const c = try @import("../crate.zig").build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = "src/lib.rs", .read = fixture.read, .edition = .rust2024, .cfg = .{ .flags = if (enabled) &.{"test"} else &.{} } });
         try std.testing.expectEqual(0, c.faults().len);
-        try std.testing.expectEqual(@as(usize, if (enabled) 2 else 0), c.builtins.tests.items.len);
+        try std.testing.expectEqual(@as(usize, if (enabled) 3 else 0), c.builtins.tests.items.len);
     }
 }
 

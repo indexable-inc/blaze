@@ -1177,3 +1177,12 @@ test "rust.body a path through a qualified trait keeps the trait's arguments, an
     own.row("fn f<T,U,E:En<T>>(i:T,u:U)->U{tag().p(i)}", true);
     try own.end();
 }
+
+test "rust.body a parameter unsizes to a slice only by a bound and else derefs" {
+    var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} #[lang=\"unsize\"] trait U<T:?Z>{} #[lang=\"deref\"] trait D{#[lang=\"deref_target\"] type Target:?Z; fn deref(&self)->&Self::Target;} trait Bs:D<Target=[u8]>{}" };
+    t.row("fn f<B:D<Target=[u8]>>(b:&B)->&[u8]{b}", null);
+    t.row("fn f<B:Bs>(b:&B)->&[u8]{b}", null);
+    t.row("fn f<B>(b:&B)->&[u8]{b}", .mismatched_types);
+    t.row("fn f<B:U<[u8]>>(b:&B)->&[u8]{b}", null);
+    try t.end();
+}
