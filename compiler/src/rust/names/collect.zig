@@ -31,9 +31,12 @@ const Pending = struct {
     place: Place,
     segments: []const Symbol,
     global: bool,
-    /// The builtin that reads what another call is still to declare: `global_asm!(m!())`.
-    reads: ?Def = null,
+    /// What the path means, if that is known. The call waits for another reason: a builtin reads what
+    /// another call is still to declare, as `global_asm!(m!())` does, or the walk is `deep`.
+    target: ?Def = null,
 };
+/// A chain of calls this long goes on from the queue, so that the crate's limit bounds it and not the stack.
+const deep = 256;
 /// A call that waits for its batch, and where its answer goes.
 const Queued = struct { snapshot: Snapshot, ctx: Context, call: proc.Call };
 const Shadow = struct { name: Symbol, previous: ?Def };
@@ -67,7 +70,7 @@ fn settle(w: *Walk) anyerror!void {
     try @import("builtin/attributes.zig").finish(c);
     try proc.judge(c);
     for (w.pending.items) |opt| if (opt) |call| {
-        if (call.reads) |d| {
+        if (call.target) |d| {
             const saved = c.current.parent;
             defer c.current.parent = saved;
             try c.reopen(call.snapshot);
@@ -97,7 +100,7 @@ fn solve(w: *Walk) anyerror!void {
         for (0..n) |i| {
             const call = w.pending.items[i] orelse continue;
             const x = bang(c, call.place);
-            const target = blk: {
+            const target = call.target orelse blk: {
                 if (call.segments.len == 1 and !call.global and !isOpaque(c, call.place, x.path)) {
                     if (c.emitted.lookup(c, call.ctx.scope, call.segments[0], call.snapshot, null)) |d| break :blk d;
                 }
@@ -114,7 +117,7 @@ fn solve(w: *Walk) anyerror!void {
                 progress = true;
             } else {
                 w.pending.items[i] = call;
-                w.pending.items[i].?.reads = target;
+                w.pending.items[i].?.target = target;
             }
         }
         if (progress) continue;
@@ -361,11 +364,11 @@ const Walk = struct {
                 const seg = c.segments(.{ .buffer = p.buffer, .node = x.path }, try c.work.alloc(Symbol, path.segments.len));
                 var call: Pending = .{ .snapshot = c.current, .ctx = ctx, .place = p, .segments = seg, .global = path.global == .yes };
                 if (seg.len == 1 and !call.global and !isOpaque(c, p, x.path)) {
-                    call.reads = w.lookup(seg[0]) orelse
+                    call.target = w.lookup(seg[0]) orelse
                         (if (w.around) |body| body.localMacro(p, x.path) else null) orelse
                         // A late block starts after the module's textual scope closed.
                         if (w.boundary != Def.none) c.textual(w.boundary, seg[0]) else null;
-                    if (call.reads) |d| if (try w.expand(call, d)) return;
+                    if (ctx.depth >= deep) call.ctx.depth = 0 else if (call.target) |d| if (try w.expand(call, d)) return;
                 }
                 c.current.end += 1;
                 return w.pending.append(c.work, call);
