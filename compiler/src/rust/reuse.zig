@@ -454,6 +454,16 @@ const Keep = struct {
             .old_bucket = try blank(a, r.old.buckets.len),
             .made = made,
         };
+        // Most edits leave a graph of about the old size.
+        const old = &r.old;
+        try k.names.ensureTotalCapacity(a, old.names.len + old.names.len / 8);
+        try k.facts.ensureTotalCapacity(a, old.facts.len + old.facts.len / 8);
+        try k.buckets.ensureTotalCapacity(a, old.buckets.len + old.buckets.len / 8);
+        try k.steps.ensureTotalCapacity(a, old.steps.len + old.steps.len / 8);
+        try k.units.ensureTotalCapacity(a, old.units.len + old.units.len / 8);
+        try k.nodes.ensureTotalCapacity(a, old.nodes.len + old.nodes.len / 8);
+        try k.edges.ensureTotalCapacity(a, old.edges.len + old.edges.len / 8);
+        try k.work.ensureTotalCapacity(a, old.nodes.len + old.steps.len);
         try k.facts.append(a, .{ .digest = 0, .what = none });
         return k;
     }
