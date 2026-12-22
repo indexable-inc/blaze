@@ -159,6 +159,7 @@ comptime {
     _ = @import("rust/layout/widths.zig");
     _ = @import("rust/map.zig");
     _ = @import("rust/mono/glue.zig");
+    _ = @import("rust/mono/linked.zig");
     _ = @import("rust/mono/native.zig");
     _ = @import("rust/names/attrs.zig");
     _ = @import("rust/names/builtin.zig");
