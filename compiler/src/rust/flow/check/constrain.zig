@@ -144,7 +144,7 @@ pub fn Constraints(comptime Q: type) type {
         meanings: IdMap(T, T) = .empty,
         lasting: IdMap(T, []const T) = .empty,
         goals: IdMap(T, void) = .empty,
-        autos: IdMap(T, bool) = .empty,
+        autos: [2]IdMap(T, bool) = @splat(.empty),
         /// Structs whose fields `implied` has read.
         budget: u32 = 1 << 16,
         /// Some promise is missing. A failure is then no proof that the body is wrong.
