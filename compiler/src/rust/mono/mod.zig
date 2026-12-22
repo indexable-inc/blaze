@@ -17,6 +17,7 @@ pub const cache = @import("cache.zig");
 pub const runner = @import("runner.zig");
 pub const foreign_fixture = @embedFile("foreign.rs");
 pub const start_fixture = @embedFile("start.rs");
+pub const bounds_fixture = @embedFile("bounds.rs");
 pub const virtual_fixture = @embedFile("virtual.rs");
 pub const fixture = @embedFile("entry.rs");
 pub const reduced = @embedFile("reduced.rs");
@@ -31,7 +32,7 @@ pub const Product = struct {
     bytes: u64 = 0,
 };
 
-const Job = struct { external: ?u32 = null, key: T, depth: u32, body: Body = undefined, c: bool, failure: ?anyerror = null };
+const Job = struct { bounds: ?ssa.FnId = null, assertions: ?*const @import("dispatch.zig").Assertions = null, external: ?u32 = null, key: T, depth: u32, body: Body = undefined, c: bool, failure: ?anyerror = null };
 const Checked = struct { h: rust.hir.Body, t: rust.typed.Typed };
 const Item = @FieldType(@FieldType(rust.graph.Constant, "value"), "item");
 
@@ -49,7 +50,7 @@ const Constants = struct {
         if (q.ts.tag(value) != .ct_unevaluated) return value;
         const ct = q.ts.get(value).ct_unevaluated;
         const key: Item = .{ .def = ct.def, .args = try fold.erase(q.ts, ct.args) };
-        try q.evaluate(key, null);
+        try q.evaluate(key);
         const scalar = q.pool.items.get(key).?;
         if (q.ts.tag(scalar.t) != .prim) return error.GapStructuralConstant;
         const bits = scalar.bits;
@@ -103,7 +104,7 @@ const Queue = struct {
         return rust.code.evaluator.program(self.scratch, self.ts, &g, &.{}, &program.bodies, 1000000, .{ .pool = &self.pool, .table = &self.records });
     }
 
-    fn evaluate(self: *Queue, key: Item, parent: ?Body) anyerror!void {
+    fn evaluate(self: *Queue, key: Item) anyerror!void {
         if (self.pool.items.contains(key)) return;
         errdefer if (self.out.constant == Def.none) {
             self.out.constant = key.def;
@@ -111,11 +112,7 @@ const Queue = struct {
         if (self.evaluating.count() >= 64) return error.ConstantDepth;
         if ((try self.evaluating.getOrPut(self.a, key)).found_existing) return error.ConstantCycle;
         defer _ = self.evaluating.remove(key);
-        const generic = if (key.promoted) |idx| blk: {
-            const body = parent orelse return error.InvalidPromotion;
-            if (idx >= body.promoted.len) return error.InvalidPromotion;
-            break :blk body.promoted[idx].*;
-        } else try self.graph(key.def, key.args);
+        const generic = try self.graph(key.def, key.args);
         const bits = try self.scalar(generic, key.args, self.evaluating.count());
         try self.pool.scalar(key, try self.concrete(generic.locals[0].ty, key.args), bits);
     }
@@ -228,18 +225,46 @@ const Queue = struct {
     // Instantiation never writes into the columns returned by flow.
     fn specialize(self: *Queue, body: Body, args: T, depth: u32) anyerror!Body {
         var g = body;
-        inline for (.{ "locals", "blocks", "statements", "projections", "operands", "annotations" }) |name| {
+        const live = try @import("dispatch.zig").reachable(self.scratch, body);
+        defer self.scratch.free(live);
+        const blocks = try self.scratch.dupe(rust.graph.BlockInfo, body.blocks);
+        const statements = try self.scratch.dupe(rust.graph.Statement, body.statements);
+        const operands = try self.scratch.dupe(rust.graph.Operand, body.operands);
+        g.blocks = blocks;
+        g.statements = statements;
+        g.operands = operands;
+        for (blocks, live) |*block, keep| {
+            if (!keep) {
+                block.* = .{ .origin = block.origin, .statements = .{}, .terminator = .unreachable_ };
+                continue;
+            }
+            block.* = try self.visit(block.*, args, depth, body);
+            const range = block.statements;
+            for (statements[range.start..][0..range.len]) |*stmt| {
+                if (stmt.* == .assign and stmt.assign.value == .aggregate) try self.fields(body, operands, stmt.assign.value.aggregate.fields, args, depth);
+                stmt.* = try self.visit(stmt.*, args, depth, body);
+            }
+            switch (block.terminator) {
+                inline .call, .tail_call => |c| try self.fields(body, operands, c.args, args, depth),
+                else => {},
+            }
+        }
+        inline for (.{ "locals", "projections", "annotations" }) |name| {
             const src = @field(body, name);
             const dest = try self.scratch.alloc(std.meta.Elem(@TypeOf(src)), src.len);
             for (src, dest) |v, *p| p.* = try self.visit(v, args, depth, body);
             @field(g, name) = dest;
         }
-        for (g.statements) |stmt| {
+        for (g.blocks) |block| for (try rust.code.range(rust.graph.Statement, g.statements, block.statements)) |stmt| {
             if (stmt != .assign) continue;
             const r = stmt.assign.value;
             if (r == .cast and r.cast.kind == .unsize) try self.dispatch.cast(self, g, r.cast, depth);
-        }
+        };
         return g;
+    }
+
+    fn fields(self: *Queue, body: Body, dest: []rust.graph.Operand, r: rust.graph.Range, args: T, depth: u32) !void {
+        for (try rust.code.range(rust.graph.Operand, body.operands, r), 0..) |op, i| dest[r.start + i] = try self.visit(op, args, depth, body);
     }
 
     fn visit(self: *Queue, v: anytype, args: T, depth: u32, parent: ?Body) anyerror!@TypeOf(v) {
@@ -252,15 +277,15 @@ const Queue = struct {
                 return .{ .constant = .{ .ty = T.unit, .value = .zero_sized } };
         }
         if (V == rust.graph.Rvalue and v == .aggregate and v.aggregate.kind == .closure) {
-            const fields = try rust.code.range(rust.graph.Operand, parent.?.operands, v.aggregate.fields);
-            return switch (fields.len) {
+            const captures = try rust.code.range(rust.graph.Operand, parent.?.operands, v.aggregate.fields);
+            return switch (captures.len) {
                 0 => .{ .use = .{ .constant = .{ .ty = T.unit, .value = .zero_sized } } },
-                1 => .{ .use = try self.visit(fields[0], args, depth, parent) },
+                1 => .{ .use = try self.visit(captures[0], args, depth, parent) },
                 else => error.GapMultiCapture,
             };
         }
         // This tier and its oracle both use panic=abort.
-        if (V == rust.graph.Unwind and v == .resume_) return .unreachable_;
+        if (V == rust.graph.Unwind) return .unreachable_;
         var out = v;
         switch (@typeInfo(V)) {
             .@"struct" => inline for (comptime std.meta.fieldNames(V)) |field| {
@@ -291,7 +316,7 @@ const Queue = struct {
                     if (key.promoted != null) {
                         errdefer self.out.constant = key.def;
                         out.value = .{ .static = try self.promotions.put(self, parent orelse return error.InvalidPromotion, out.ty, key, args) };
-                    } else try self.evaluate(key, parent);
+                    } else try self.evaluate(key);
                 },
                 .static => |d| if (!self.pool.statics.contains(d)) {
                     if (has(self.q, d, "thread_local")) return error.GapThreadLocal;
@@ -316,7 +341,9 @@ const Queue = struct {
 
     fn lower(self: *Queue, i: usize, a: A) !ssa.Function {
         const job = self.jobs.items[i];
+        if (job.bounds) |target| return @import("dispatch.zig").bounds(a, target);
         const opts: calls.Options = .{
+            .assertions = job.assertions,
             .instances = &self.ids,
             .vtables = &self.dispatch.vtables,
             .records = &self.records,
@@ -345,13 +372,20 @@ const Queue = struct {
         try self.seed(d);
     }
 
-    fn one(self: *Queue, i: usize) !void {
+    fn prepare(self: *Queue, i: usize) !void {
         const job = self.jobs.items[i];
-        if (job.external == null) {
+        if (job.external == null and job.bounds == null) {
             const f = self.ts.get(job.key).fn_def;
+            self.out.at = f.def;
             const g = try self.specialize(try self.graph(f.def, f.args), f.args, job.depth);
+            const assertions = try @import("dispatch.zig").assertions(self, g, job.depth);
+            self.jobs.items[i].assertions = assertions;
             self.jobs.items[i].body = g;
         }
+    }
+
+    fn one(self: *Queue, i: usize) !void {
+        try self.prepare(i);
         _ = try self.lower(i, self.scratch);
     }
 
@@ -384,14 +418,7 @@ const Queue = struct {
 
     fn finish(self: *Queue, workers: ?*work.WorkPool) !void {
         var i: usize = 0;
-        while (i < self.jobs.items.len) : (i += 1) {
-            const job = self.jobs.items[i];
-            if (job.external != null) continue;
-            const f = self.ts.get(job.key).fn_def;
-            self.out.at = f.def;
-            const g = try self.specialize(try self.graph(f.def, f.args), f.args, job.depth);
-            self.jobs.items[i].body = g;
-        }
+        while (i < self.jobs.items.len) : (i += 1) try self.prepare(i);
         const n = self.jobs.items.len;
         try self.out.module.functions.resize(self.a, n);
         if (workers != null and n >= 2) {
@@ -545,6 +572,9 @@ test "rust.mono reachable function items share dense ids and ignore dead bodies"
     try std.testing.expectEqual(2, out.chain);
     out = .{};
     if (@import("builtin").os.tag == .macos and @import("builtin").cpu.arch == .aarch64) {
+        try single(arena.allocator(), bounds_fixture, null, &out);
+        try std.testing.expectEqual(5, out.module.functions.items.len);
+        out = .{};
         try single(arena.allocator(), foreign_fixture, null, &out);
         try std.testing.expectEqual(1, out.module.extern_syms.items.len);
         out = .{};

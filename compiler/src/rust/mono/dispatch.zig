@@ -86,3 +86,91 @@ pub const Dispatch = struct {
         try self.vtables.bind(queue.a, ts, module, &queue.ids, source, object, keys, entries);
     }
 };
+
+const ssa = @import("../../ir/ssa/mod.zig");
+pub const Assertions = @import("../code/dispatch.zig").Assertions;
+
+pub fn assertions(queue: anytype, b: rust.graph.Body, depth: u32) !?*Assertions {
+    var result: ?*Assertions = null;
+    for (b.blocks, 0..) |block, idx| {
+        if (block.terminator != .assert) continue;
+        const message = block.terminator.assert.message;
+        const hook = switch (message) {
+            .bounds => queue.q.lang(.panic_bounds_check),
+            .misaligned => queue.q.lang(.panic_misaligned_pointer_dereference),
+            .div_by_zero, .rem_by_zero, .overflow, .overflow_neg => return error.GapArithmeticPanic,
+            .invalid_enum, .null_pointer => return error.GapInvalidValuePanic,
+            .resumed_after_return, .resumed_after_drop, .resumed_after_panic => return error.GapResumePanic,
+        } orelse return error.GapPanicRuntime;
+        if (@import("../items/data.zig").hasAttribute(queue.q, hook, "track_caller")) return error.GapCallerLocation;
+        const ts = queue.ts;
+        var key = try ts.make(.{ .fn_def = .{ .def = hook, .args = T.no_args } });
+        try queue.demand(key, depth + (if (message == .bounds) @as(u32, 2) else 1));
+        const target = queue.ids.get(key).?;
+        if (message == .bounds) {
+            // The assertion ABI supplies length first. Rust expects index first.
+            const id = try rust.ids.Def.init(@fromBackingInt(@intCast(queue.q.db.crates.len)), 0);
+            key = try ts.make(.{ .fn_def = .{ .def = id, .args = T.no_args } });
+            if (!queue.ids.contains(key)) {
+                const n = std.math.cast(u32, queue.jobs.items.len) orelse return error.TooManyInstances;
+                try queue.ids.put(queue.a, key, .{ .id = n, .signature = target.signature });
+                try queue.jobs.append(queue.a, .{ .key = key, .depth = depth + 1, .bounds = target.id, .c = false });
+                queue.out.chain = @max(queue.out.chain, depth + 1);
+            }
+        }
+        if (result == null) {
+            result = try queue.scratch.create(Assertions);
+            result.?.* = .empty;
+        }
+        try result.?.put(queue.scratch, @fromBackingInt(@intCast(idx)), key);
+    }
+    return result;
+}
+
+pub fn bounds(a: std.mem.Allocator, target: ssa.FnId) !ssa.Function {
+    var b = try ssa.SsaBuilder.init(a, "", &.{ .u64, .u64 }, .void);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    _ = try b.call(target, .void, &.{ try b.param(1), try b.param(0) });
+    try b.trap();
+    return b.finish();
+}
+
+// Flow preserves unreachable continuations for diagnostics. On the abort
+// tier only normal edges can demand another instance or a constant.
+pub fn reachable(a: std.mem.Allocator, b: rust.graph.Body) ![]bool {
+    const g = rust.graph;
+    const live = try a.alloc(bool, b.blocks.len);
+    @memset(live, false);
+    const todo = try a.alloc(g.Block, b.blocks.len);
+    defer a.free(todo);
+    const Visit = struct {
+        live: []bool,
+        todo: []g.Block,
+        n: usize = 0,
+        fn add(self: *@This(), block: g.Block) !void {
+            const i = @backingInt(block);
+            if (i >= self.live.len) return error.InvalidBlock;
+            if (self.live[i]) return;
+            self.live[i] = true;
+            self.todo[self.n] = block;
+            self.n += 1;
+        }
+    };
+    var v = Visit{ .todo = todo, .live = live };
+    try v.add(.entry);
+    var i: usize = 0;
+    while (i < v.n) : (i += 1) switch (b.blocks[@backingInt(todo[i])].terminator) {
+        .goto => |dest| try v.add(dest),
+        .switch_int => |sw| {
+            for (try rust.code.range(g.Target, b.targets, sw.targets)) |t| try v.add(t.block);
+            if (sw.otherwise) |dest| try v.add(dest);
+        },
+        .call => |c| if (c.target) |dest| try v.add(dest),
+        inline .assert, .drop => |c| try v.add(c.target),
+        .unreachable_, .return_, .tail_call => {},
+        .asm_ => return error.GapAssembly,
+        .yield, .false_edge, .false_unwind, .unwind_resume, .unwind_terminate => return error.InvalidLoweredTerminator,
+    };
+    return live;
+}

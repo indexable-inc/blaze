@@ -17,6 +17,7 @@ const flag = "--mono-fixture-worker";
 const fixtures = [_]struct { file: S, source: S }{
     .{ .file = "entry.rs", .source = mono.fixture },
     .{ .file = "foreign.rs", .source = mono.foreign_fixture },
+    .{ .file = "bounds.rs", .source = mono.bounds_fixture },
     .{ .file = "virtual.rs", .source = mono.virtual_fixture },
     .{ .file = "start.rs", .source = mono.start_fixture },
     .{ .file = "reduced.rs", .source = mono.reduced },
