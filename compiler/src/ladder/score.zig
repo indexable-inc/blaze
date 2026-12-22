@@ -293,6 +293,8 @@ pub const Options = struct {
     since: ?S = null,
     /// G instructions for one crate on all rungs.
     limit: u32 = 300,
+    /// Scores also the crates whose build scripts and macros have not run, which then fail for that.
+    without_outputs: bool = false,
 };
 
 pub fn run(a: A, io: Io, opts: Options, w: *Io.Writer) !u8 {
@@ -309,6 +311,15 @@ pub fn run(a: A, io: Io, opts: Options, w: *Io.Writer) !u8 {
     const chosen = packages.items[opts.ranks.first - 1 ..];
     const all = try a.alloc(S, chosen.len);
     for (all, chosen) |*name, pkg| name.* = std.fs.path.basename(pkg.root);
+
+    if (!opts.without_outputs) {
+        const found = try @import("outputs.zig").count(a, io, corpus, chosen, opts.target, opts.jobs);
+        if (found) |c| try c.print(w) else try w.writeAll("no build script ran with the keys of this source\n");
+        if (found == null or !found.?.enough()) {
+            try w.writeAll("not scored: those crates would fail for want of the outputs. Run zig build host-scripts && zig-out/bin/blaze-ladder --scripts ~/.blaze/corpus [--all], or score with --without-outputs\n");
+            return 1;
+        }
+    }
 
     var report: Report = .{ .a = a };
     const start = now();
