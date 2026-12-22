@@ -185,7 +185,20 @@ fn Builder(comptime Names: type) type {
             if (p.res == .err) return error.UnresolvedPath;
             return p;
         }
+        fn omitted(b: *B, i: I) bool {
+            const tr = b.tree();
+            return tr.tag(i) == .path and tr.as(.path, i).global == .expected;
+        }
+        fn named(b: *B, i: I) Error!*const h.Path {
+            if (!b.omitted(i)) return b.path(i, try b.lookup(i));
+            const tr = b.tree();
+            const segs = tr.list(tr.as(.path, i).segments);
+            const rest = try b.a.alloc(ids.Symbol, segs.len);
+            for (segs, rest) |seg, *dest| dest.* = b.text(tr.token(seg));
+            return b.pathStore(.{ .base = .expected, .args = &.{}, .rest = rest });
+        }
         fn pathExpr(b: *B, i: I) Error!h.Node {
+            if (b.omitted(i)) return .{ .path = try b.named(i) };
             const p = try b.lookup(i);
             if (p.res == .local and p.unresolved == 0) {
                 const tr = b.tree();
@@ -266,7 +279,7 @@ fn Builder(comptime Names: type) type {
                         }
                         break :blk .{ .ty = try b.tyNode(n) };
                     },
-                    .ty_ref, .ty_ptr, .ty_slice, .ty_array, .ty_tuple, .ty_paren, .ty_never, .ty_impl, .ty_dyn, .ty_fn, .ty_macro, .ty_typeof, .ty_unsafe_binder, .ty_pattern => .{ .ty = try b.tyNode(n) },
+                    .ty_ref, .ty_ptr, .ty_slice, .ty_array, .ty_tuple, .ty_union, .ty_via, .ty_paren, .ty_never, .ty_impl, .ty_dyn, .ty_fn, .ty_macro, .ty_typeof, .ty_unsafe_binder, .ty_pattern => .{ .ty = try b.tyNode(n) },
                     else => return error.GenericArguments,
                 };
             }
@@ -345,7 +358,7 @@ fn Builder(comptime Names: type) type {
                     const local = entry.value_ptr.*;
                     break :blk .{ .bind = .{ .local = local, .mode = x.flags, .sub = if (x.sub == .none) .none else .of(try b.pat(x.sub, param)) } };
                 },
-                .pat_path => |x| .{ .path = try b.path(x.path, try b.lookup(x.path)) },
+                .pat_path => |x| .{ .path = try b.named(x.path) },
                 .pat_lit => |x| .{ .value = try b.expr(x.value) },
                 .pat_range => |x| .{ .range = .{ .start = try b.endpoint(x.start), .end = try b.endpoint(x.end), .closed = x.kind == .closed } },
                 .pat_ref => |x| .{ .ref = .{ .mutability = @fromBackingInt(@backingInt(x.mutability)), .pat = try b.pat(x.pat, param) } },
@@ -355,7 +368,7 @@ fn Builder(comptime Names: type) type {
                 .pat_slice => |x| .{ .slice = try b.sequence(P, x.elems, param) },
                 .pat_or => |x| .{ .or_ = try b.sequence(P, x.alts, param) },
                 .pat_guard => |x| .{ .guard = .{ .pat = try b.pat(x.pat, param), .cond = try b.expr(x.cond) } },
-                .pat_tuple_struct => |x| .{ .tuple_struct = .{ .path = try b.path(x.path, try b.lookup(x.path)), .elems = try b.sequence(P, x.elems, param) } },
+                .pat_tuple_struct => |x| .{ .tuple_struct = .{ .path = try b.named(x.path), .elems = try b.sequence(P, x.elems, param) } },
                 .pat_struct => |x| blk: {
                     const enabled = try b.active(x.fields);
                     const start = try reserve(h.FieldPat, b.a, &b.pattern_fields, @intCast(enabled.len));
@@ -364,7 +377,7 @@ fn Builder(comptime Names: type) type {
                         const v = try b.pat(f.pat, param);
                         b.pattern_fields.items[j] = .{ .name = b.text(f.name), .pat = v };
                     }
-                    break :blk .{ .struct_ = .{ .path = try b.path(x.path, try b.lookup(x.path)), .fields = .{ .start = start, .len = @intCast(enabled.len) }, .rest = x.rest == .yes } };
+                    break :blk .{ .struct_ = .{ .path = try b.named(x.path), .fields = .{ .start = start, .len = @intCast(enabled.len) }, .rest = x.rest == .yes } };
                 },
                 else => return error.PatternSyntax,
             };
@@ -390,7 +403,7 @@ fn Builder(comptime Names: type) type {
             const list = b.pending_stmts.items[mark..];
             const start = try reserve(h.Stmt, b.a, &b.stmts, @intCast(list.len));
             @memcpy(b.stmts.items[start..], list);
-            b.exprs.items[@backingInt(id)] = .{ .block = .{ .stmts = .{ .start = start, .len = @intCast(list.len) }, .tail = tail, .is_unsafe = x.kind == .unsafe_, .labelled = x.label != .none } };
+            b.exprs.items[@backingInt(id)] = .{ .block = .{ .stmts = .{ .start = start, .len = @intCast(list.len) }, .tail = tail, .is_unsafe = x.kind == .unsafe_, .grant = x.grant, .labelled = x.label != .none } };
             return id;
         }
         // The expansion's braces are a parser container, not a lexical scope.
@@ -460,7 +473,12 @@ fn Builder(comptime Names: type) type {
                 .expr_path => |x| try b.pathExpr(x.path),
                 .lit => .{ .lit = try sugar.literal(b.a, b.symbols, b.source(), tr.token(i)) },
                 .expr_binary => |x| .{ .binary = .{ .lhs = try b.expr(x.lhs), .rhs = try b.expr(x.rhs), .op = x.op } },
-                .expr_unary => |x| .{ .unary = .{ .value = try b.expr(x.value), .op = x.op } },
+                .expr_unary => |x| blk: {
+                    const value = try b.expr(x.value);
+                    const operand_node = &b.exprs.items[@backingInt(value)];
+                    if (x.op == .neg and operand_node.* == .lit and operand_node.lit == .int) operand_node.lit.int.negated = true;
+                    break :blk .{ .unary = .{ .value = value, .op = x.op } };
+                },
                 .expr_assign => |x| try sugar.assignment(b, x),
                 .expr_assign_op => |x| .{ .assign_op = .{ .lhs = try b.expr(x.lhs), .rhs = try b.expr(x.rhs), .op = x.op } },
                 .expr_borrow => |x| .{ .borrow = .{ .value = try b.expr(x.value), .raw = x.raw != .not, .mutability = if (x.raw == .raw_mut or x.mutability == .mut) .mut else .not } },
@@ -508,7 +526,7 @@ fn Builder(comptime Names: type) type {
                         const v = try b.expr(f.value);
                         b.fields.items[j] = .{ .name = b.text(f.name), .value = v };
                     }
-                    break :blk .{ .struct_ = .{ .path = try b.path(x.path, try b.lookup(x.path)), .fields = .{ .start = start, .len = @intCast(enabled.len) }, .base = if (x.base != .none) .{ .value = try b.expr(x.base) } else if (x.rest == .yes) .rest else .none } };
+                    break :blk .{ .struct_ = .{ .path = try b.named(x.path), .fields = .{ .start = start, .len = @intCast(enabled.len) }, .base = if (x.base != .none) .{ .value = try b.expr(x.base) } else if (x.rest == .yes) .rest else .none } };
                 },
                 .expr_yeet => return error.YeetExpression,
                 .expr_for => |x| try sugar.forLoop(b, i, x),

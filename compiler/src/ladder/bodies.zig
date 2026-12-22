@@ -134,15 +134,10 @@ pub const Example = struct {
     }
 };
 
-fn label(ts: ty.Types, q: *DB.Worker, t: ty.Term) Str {
-    const k = ts.get(t);
-    return switch (k) {
-        .prim => |p| @tagName(p),
-        .infer => |v| @tagName(v.kind),
-        inline .adt, .fn_def, .alias, .is_projection => |v| q.text(q.name(v.def)),
-        .is_trait => |v| q.text(q.name(v.trait)),
-        else => @tagName(k),
-    };
+fn label(a: A, ts: ty.Types, q: *DB.Worker, t: ty.Term) !Str {
+    var out = std.Io.Writer.Allocating.init(a);
+    rust.types.show.write(&out.writer, ts, q, t) catch return error.OutOfMemory;
+    return out.written();
 }
 
 // Expanded bodies have no source-byte throughput. Report the outer call site
@@ -243,8 +238,8 @@ const Lane = struct {
         const place = root.row(target.def).place;
         var sample = if (fault) |f| try excerpt(root, f.origin.place, null, target.x) else if (target.x.line != 0) target.x else try excerpt(root, place, null, target.x);
         if (fault) |f| {
-            if (f.a != ty.Term.err) sample.left = label(ts, &l.q, f.a);
-            if (sample.left.len != 0 and f.b != ty.Term.err) sample.right = label(ts, &l.q, f.b);
+            if (f.a != ty.Term.err) sample.left = try label(l.scratch.allocator(), ts, &l.q, f.a);
+            if (sample.left.len != 0 and f.b != ty.Term.err) sample.right = try label(l.scratch.allocator(), ts, &l.q, f.b);
         }
         try r.bodies.note(keep, reason, sample);
     }
@@ -261,11 +256,12 @@ pub fn score(s: *rust.session.Session, db: *DB, keep: A, backing: A, results: []
         const indexes = try files.allocator().alloc(?[]Index, root.sources().len);
         @memset(indexes, null);
         for (root.rows.items(.kind), 0..) |kind, i| {
-            if (kind != .fn_ and kind != .assoc_fn and kind != .const_ and kind != .assoc_const and kind != .static) continue;
             const d = try rust.ids.Def.init(root.options.id, @intCast(i));
+            const default = kind == .anon_const and root.row(root.row(d).parent).kind == .field;
+            if (kind != .fn_ and kind != .assoc_fn and kind != .const_ and kind != .assoc_const and kind != .static and !default) continue;
             const p = root.row(d).place;
             const is_fn = kind == .fn_ or kind == .assoc_fn;
-            switch (root.ast(p.buffer).get(p.node)) {
+            if (!default) switch (root.ast(p.buffer).get(p.node)) {
                 .item_fn => |x| if (x.body == .none) continue,
                 inline .item_const, .item_static => |x| if (x.value == .none) continue,
                 else => {
@@ -273,7 +269,7 @@ pub fn score(s: *rust.session.Session, db: *DB, keep: A, backing: A, results: []
                     try r.bodies.note(keep, "unexpected body origin", .{});
                     continue;
                 },
-            }
+            };
             const x = if (is_fn) try example(files.allocator(), root, indexes, p) else Example{ .text = root.text(namer.name(d)), .path = root.options.file };
             if (is_fn) {
                 r.bodies.functions += 1;
@@ -336,7 +332,7 @@ fn one(fault: *?rust.typed.Fault, a: A, ts: ty.Types, q: *DB.Worker, root: *cons
             r.bodies.lines += x.lines;
         }
     } else r.bodies.initialized += 1;
-    if (flow) return r.flow.lower(a, ts, q, d, &h, &t);
+    if (flow) return r.flow.lower(a, ts, q, cache, d, &h, &t);
     return null;
 }
 

@@ -92,11 +92,15 @@ const Paths = struct {
     }
 };
 
+const Plan = @import("../../ext/effects/linear.zig").Plan;
 const Analysis = struct {
+    plan: Plan,
     body: *const g.Body,
     paths: Paths,
     inputs: []Word,
     state: []Word,
+    /// The obligation words before a switch narrows them for one edge.
+    saved: []Word,
     status: []Status,
     queue: []g.Block,
     head: usize = 0,
@@ -105,6 +109,7 @@ const Analysis = struct {
     origin: Origin,
     fault: ?Fault = null,
     reporting: bool = false,
+    unwinding: bool = false,
 
     fn input(self: *Analysis, block: g.Block) []Word {
         const n = self.state.len;
@@ -112,10 +117,17 @@ const Analysis = struct {
     }
 
     fn edge(self: *Analysis, target: g.Block) void {
+        self.flow(target, self.state.len);
+    }
+    /// A canceled path ends no obligation, so it carries none.
+    fn abandon(self: *Analysis, target: g.Block) void {
+        self.flow(target, self.state.len - self.plan.width());
+    }
+    fn flow(self: *Analysis, target: g.Block, len: usize) void {
         if (self.reporting) return;
         const status = &self.status[@backingInt(target)];
         var changed = status.* == .unseen;
-        for (self.input(target), self.state) |*dest, src| {
+        for (self.input(target)[0..len], self.state[0..len]) |*dest, src| {
             if (dest.join(src)) changed = true;
         }
         if (!changed or status.* == .queued) return;
@@ -214,8 +226,15 @@ const Analysis = struct {
             id = self.paths.ids.get(Key.of(id, step) orelse return error.PartialMove) orelse return error.PartialMove;
         }
         if (place.path.len == 0) self.word(id).unavailable |= bit(id);
+        self.plan.move(self.state, place);
         self.word(id).moved |= bit(id);
         self.paths.activate(id, self.body.locals.len);
+    }
+
+    fn owe(self: *Analysis, code: ?@FieldType(Fault, "code")) void {
+        if (self.fault == null and !self.unwinding) if (code) |c| {
+            self.fault = .{ .origin = self.origin, .code = c };
+        };
     }
 
     fn write(self: *Analysis, place: g.Place) void {
@@ -259,6 +278,18 @@ const Analysis = struct {
                         return;
                     }
                 }
+                if (self.plan.destructors.count() != 0) {
+                    var parent = self.body.locals[@backingInt(p.local)].ty;
+                    for (path) |step| {
+                        if (step == .downcast) continue;
+                        if (step != .field) break;
+                        if (self.plan.destructors.contains(parent)) {
+                            if (self.fault == null) self.fault = .{ .origin = self.origin, .code = .destructor_move };
+                            return;
+                        }
+                        parent = step.field.ty;
+                    }
+                }
                 try self.consume(p);
             },
         }
@@ -290,13 +321,18 @@ const Analysis = struct {
 
     fn statement(self: *Analysis, stmt: g.Statement) !void {
         switch (stmt) {
-            .storage_live, .storage_dead => |local| self.kill(local),
+            .storage_live, .storage_dead => |local| {
+                self.owe(self.plan.discard(self.state, .of(local)));
+                self.kill(local);
+            },
             .assign => |v| {
+                const owed = self.plan.assign(self.state, v.place, v.value);
                 try self.rvalue(v.value);
                 self.write(v.place);
+                self.owe(owed);
             },
             .set_discriminant => return error.VariantInitialization,
-            .fake_read => |v| self.read(v.place),
+            .fake_read => |v| if (v.cause == .destructure) self.plan.destructure(self.state, v.place) else self.read(v.place),
             .assume => |op| try self.operand(op),
             .copy_nonoverlapping => |v| {
                 try self.operand(v.from);
@@ -318,6 +354,8 @@ const Analysis = struct {
             }
         }
         const block = &self.body.blocks[@backingInt(id)];
+        // A panic may leave obligations open; only a teardown looks at them there.
+        self.unwinding = block.cleanup;
         const r = block.statements;
         for (self.body.statements[r.start..][0..r.len], self.body.statement_origins[r.start..][0..r.len]) |stmt, origin| {
             self.origin = origin;
@@ -326,28 +364,59 @@ const Analysis = struct {
         self.origin = block.origin;
         switch (block.terminator) {
             .goto => |target| self.edge(target),
-            .return_ => self.readLocal(.ret),
+            .return_ => {
+                self.readLocal(.ret);
+                self.owe(self.plan.exit(self.state));
+            },
             .unwind_resume, .unwind_terminate, .unreachable_ => {},
             .switch_int => |v| {
                 try self.operand(v.value);
-                for (self.body.targets[v.targets.start..][0..v.targets.len]) |t| self.edge(t.block);
-                if (v.otherwise) |target| self.edge(target);
+                const targets = self.body.targets[v.targets.start..][0..v.targets.len];
+                const subject = self.plan.subject(block) orelse {
+                    for (targets) |t| self.edge(t.block);
+                    if (v.otherwise) |target| self.edge(target);
+                    return;
+                };
+                const words = self.state[self.state.len - self.saved.len ..];
+                @memcpy(self.saved, words);
+                for (targets) |t| {
+                    self.plan.is(self.state, subject, t.value);
+                    self.edge(t.block);
+                    @memcpy(words, self.saved);
+                }
+                if (v.otherwise) |target| {
+                    for (targets) |t| self.plan.not(self.state, subject, t.value);
+                    self.edge(target);
+                }
             },
             .call => |v| {
+                self.owe(self.plan.give(self.state, v.callee, v.args));
                 try self.operand(v.callee);
                 try self.operands(v.args);
                 self.unwind(v.unwind);
                 if (v.target) |target| {
                     self.write(v.dest);
+                    self.owe(self.plan.returned(self.state, v.callee, v.dest));
                     self.edge(target);
                 }
             },
             .tail_call => |v| {
                 try self.operand(v.callee);
+                self.owe(self.plan.give(self.state, v.callee, v.args));
                 try self.operands(v.args);
+                self.owe(self.plan.exit(self.state));
             },
             .drop => |v| {
                 // Before elaboration a drop of an uninitialized place is conditional.
+                const owed = self.plan.discard(self.state, v.place);
+                if (v.with) |with| if (owed != null) switch (with) {
+                    .ambiguous => self.owe(.linear_context),
+                    .call => |c| {
+                        self.plan.reached[@backingInt(id)] = true;
+                        if (self.partial(v.place.local) and self.fault == null) self.fault = .{ .origin = self.origin, .code = .moved };
+                        self.read(c.context);
+                    },
+                } else {} else self.owe(owed);
                 try self.consume(v.place);
                 self.unwind(v.unwind);
                 self.edge(v.target);
@@ -379,7 +448,8 @@ const Analysis = struct {
             },
             .yield => |v| {
                 try self.operand(v.value);
-                if (v.on_drop) |target| self.edge(target);
+                self.owe(self.plan.suspended(self.state));
+                if (v.on_drop) |target| self.abandon(target);
                 self.write(v.resume_arg);
                 self.edge(v.resume_at);
             },
@@ -388,7 +458,7 @@ const Analysis = struct {
     }
 };
 
-pub fn check(a: std.mem.Allocator, b: *const g.Body) !?Fault {
+pub fn check(a: std.mem.Allocator, b: *const g.Body, plan: Plan) !?Fault {
     const n = b.blocks.len;
     var paths: Paths = .{};
     defer paths.ids.deinit(a);
@@ -404,7 +474,7 @@ pub fn check(a: std.mem.Allocator, b: *const g.Body) !?Fault {
             while (it.next()) |entry| paths.nodes[@backingInt(entry.value_ptr.*)].parent = entry.key_ptr.parent;
         }
     }
-    const width = std.math.divCeil(usize, b.locals.len + paths.ids.count(), 64) catch return error.OutOfMemory;
+    const width = (std.math.divCeil(usize, b.locals.len + paths.ids.count(), 64) catch return error.OutOfMemory) + plan.width();
     const inputs = try a.alloc(Word, std.math.mul(usize, n, width) catch return error.OutOfMemory);
     defer a.free(inputs);
     @memset(inputs, .{});
@@ -413,20 +483,28 @@ pub fn check(a: std.mem.Allocator, b: *const g.Body) !?Fault {
     @memset(status, .unseen);
     const state = try a.alloc(Word, width);
     defer a.free(state);
+    const saved = try a.alloc(Word, plan.width());
+    defer a.free(saved);
     @memset(state, .{ .unavailable = ~@as(u64, 0) });
     const queue = try a.alloc(g.Block, n);
     defer a.free(queue);
     var analysis: Analysis = .{
+        .plan = plan,
         .body = b,
         .paths = paths,
         .inputs = inputs,
         .state = state,
+        .saved = saved,
         .queue = queue,
         .status = status,
         .origin = b.blocks[0].origin,
     };
 
-    for (0..b.args) |i| analysis.write(.of(@fromBackingInt(@as(u32, @intCast(i + 1)))));
+    for (0..b.args) |i| {
+        const l: g.Local = @fromBackingInt(@intCast(i + 1));
+        analysis.write(.of(l));
+        if (!plan.consumes) plan.arrive(state, l);
+    }
     analysis.edge(.entry);
     while (analysis.count != 0) {
         const id = queue[analysis.head];
@@ -485,11 +563,11 @@ test "rust.flow initialization at joins and loop backedges across bitset words" 
         .asms = &.{},
         .annotations = &.{},
     };
-    try t.expect((try check(t.allocator, &body)).?.code == .uninitialized);
+    try t.expect((try check(t.allocator, &body, .{})).?.code == .uninitialized);
     blocks[0].terminator = .{ .goto = init };
-    try t.expect(try check(t.allocator, &body) == null);
+    try t.expect(try check(t.allocator, &body, .{}) == null);
     blocks[1].terminator = .{ .goto = init };
-    try t.expect((try check(t.allocator, &body)).?.code == .immutable);
+    try t.expect((try check(t.allocator, &body, .{})).?.code == .immutable);
 }
 
 test "rust.flow nested field moves keep siblings available and reinitialize across edges" {
@@ -526,14 +604,14 @@ test "rust.flow nested field moves keep siblings available and reinitialize acro
         .asms = &.{},
         .annotations = &.{},
     };
-    try t.expect(try check(t.allocator, &body) == null);
+    try t.expect(try check(t.allocator, &body, .{}) == null);
     for ([_]g.Place{ field, parent, .of(arg) }) |partial| {
         stmts[1].fake_read.place = partial;
-        try t.expect((try check(t.allocator, &body)).?.code == .moved);
+        try t.expect((try check(t.allocator, &body, .{})).?.code == .moved);
     }
     stmts[1].fake_read.place = sibling;
     stmts[2].assign.place = sibling;
-    try t.expect((try check(t.allocator, &body)).?.code == .moved);
+    try t.expect((try check(t.allocator, &body, .{})).?.code == .moved);
     stmts[2].assign.place = parent;
-    try t.expect(try check(t.allocator, &body) == null);
+    try t.expect(try check(t.allocator, &body, .{}) == null);
 }

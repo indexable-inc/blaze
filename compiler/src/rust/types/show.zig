@@ -1,0 +1,228 @@
+//! Terms as short Rust-like text, for failure lists. Unresolved variables
+//! print as `?`, erased regions not at all.
+const std = @import("std");
+const ty = @import("ty.zig");
+const Def = @import("../ids.zig").Def;
+const Term = ty.Term;
+const W = *std.Io.Writer;
+
+/// Needs `text`, `name` and `parent` of an item query.
+pub fn write(w: W, ts: ty.Types, q: anytype, t: Term) std.Io.Writer.Error!void {
+    return term(w, ts, q, t, 0);
+}
+
+fn term(w: W, ts: ty.Types, q: anytype, t: Term, depth: u32) std.Io.Writer.Error!void {
+    if (depth == 12) return w.writeAll("..");
+    const n = depth + 1;
+    switch (ts.get(t)) {
+        .prim => |p| try w.writeAll(if (p == .never) "!" else @tagName(p)),
+        .arbitrary_int => |x| try w.print("{c}{d}", .{ @as(u8, if (x.value.signed) 'i' else 'u'), x.value.bits }),
+        inline .adt, .fn_def => |x| {
+            try w.writeAll(q.text(q.name(x.def)));
+            try generics(w, ts, q, ts.items(x.args), n);
+        },
+        .foreign => |x| try w.writeAll(q.text(q.name(x.def))),
+        .ref => |x| {
+            try w.writeAll(if (x.mutability == .mut) "&mut " else "&");
+            try term(w, ts, q, x.ty, n);
+        },
+        .ptr => |x| {
+            try w.writeAll(if (x.mutability == .mut) "*mut " else "*const ");
+            try term(w, ts, q, x.ty, n);
+        },
+        .slice => |x| {
+            try w.writeByte('[');
+            try term(w, ts, q, x.elem, n);
+            try w.writeByte(']');
+        },
+        .array => |x| {
+            try w.writeByte('[');
+            try term(w, ts, q, x.elem, n);
+            try w.writeAll("; ");
+            try term(w, ts, q, x.len, n);
+            try w.writeByte(']');
+        },
+        .tuple => |x| {
+            try w.writeByte('(');
+            try list(w, ts, q, ts.items(x.elems), n);
+            try w.writeByte(')');
+        },
+        .fn_ptr => |x| {
+            try binder(w, x.regions);
+            try term(w, ts, q, x.sig, n);
+        },
+        .sig => |x| {
+            const all = ts.items(x.tys);
+            try w.writeAll("fn(");
+            try list(w, ts, q, all[0 .. all.len - 1], n);
+            try w.writeAll(") -> ");
+            try term(w, ts, q, all[all.len - 1].term(), n);
+        },
+        inline .closure, .coroutine, .coroutine_closure => |x, k| try w.print("{{{t}#{d}}}", .{ k, x.def.index }),
+        .dynamic => |x| {
+            try w.writeAll("dyn ");
+            try binder(w, x.regions);
+            for (ts.items(x.preds), 0..) |p, i| {
+                if (i != 0) try w.writeAll(" + ");
+                try term(w, ts, q, p.term(), n);
+            }
+        },
+        inline .param, .re_param, .ct_param => |x| if (x.name == .empty) try w.print("#{d}", .{x.index}) else try w.writeAll(q.text(x.name)),
+        .alias => |x| {
+            const args = ts.items(x.args);
+            if (x.kind == .projection and args.len != 0) {
+                try projection(w, ts, q, x.def, args, n);
+            } else {
+                try w.writeAll(if (x.kind == .opaque_) "impl#" else "");
+                try w.writeAll(q.text(q.name(x.def)));
+                try generics(w, ts, q, args, n);
+            }
+        },
+        .pattern => |x| {
+            try term(w, ts, q, x.ty, n);
+            try w.print(" is {t}", .{x.kind});
+        },
+        .via => |x| {
+            try term(w, ts, q, x.ty, n);
+            try w.print(" via {s}", .{q.text(q.name(x.witness))});
+        },
+        .infer => |x| try w.writeAll(switch (x.kind) {
+            .general => "?",
+            .int => "?int",
+            .float => "?float",
+        }),
+        .re_infer, .ct_infer => try w.writeByte('?'),
+        .placeholder => |x| try w.print("!{d}", .{x.id}),
+        .err => try w.writeAll("{error}"),
+        .re_static => try w.writeAll("'static"),
+        .re_erased => try w.writeAll("'_"),
+        .re_bound => |x| try w.print("'b{d}.{d}", .{ x.depth, x.index }),
+        .re_placeholder => |x| try w.print("'!{d}", .{x.index}),
+        .ct_int => |x| {
+            const low = @as(u64, x.w1) << 32 | x.w0;
+            if (x.w2 | x.w3 == 0) try w.print("{d}", .{low}) else try w.print("0x{x}", .{@as(u128, @as(u64, x.w3) << 32 | x.w2) << 64 | low});
+        },
+        .ct_tree => |x| {
+            try term(w, ts, q, x.ty, n);
+            try generics(w, ts, q, ts.items(x.fields), n);
+        },
+        .ct_str => |x| try w.print("\"{s}\"", .{q.text(x.text)}),
+        .ct_unevaluated => |x| {
+            const word = q.text(q.name(x.def));
+            try w.print("const {s}", .{if (word.len == 0) "{..}" else word});
+            try generics(w, ts, q, ts.items(x.args), n);
+        },
+        .list => |items| try list(w, ts, q, items, n),
+        .is_trait => |x| {
+            try binder(w, x.regions);
+            const args = ts.items(x.args);
+            if (args.len != 0) try term(w, ts, q, args[0].term(), n);
+            try w.writeAll(": ");
+            if (x.constness != .not) try w.writeAll(if (x.constness == .const_) "const " else "[const] ");
+            if (x.polarity == .negative) try w.writeByte('!');
+            try w.writeAll(q.text(q.name(x.trait)));
+            if (args.len != 0) try generics(w, ts, q, args[1..], n);
+        },
+        .is_projection => |x| {
+            try binder(w, x.regions);
+            try projection(w, ts, q, x.def, ts.items(x.args), n);
+            try w.writeAll(" == ");
+            try term(w, ts, q, x.term.term(), n);
+        },
+        .outlives_region => |x| {
+            try term(w, ts, q, x.a, n);
+            try w.writeAll(": ");
+            try term(w, ts, q, x.b, n);
+        },
+        .outlives_ty => |x| {
+            try term(w, ts, q, x.ty, n);
+            try w.writeAll(": ");
+            try term(w, ts, q, x.region, n);
+        },
+        .const_has_type => |x| {
+            try w.writeAll("const ");
+            try term(w, ts, q, x.value, n);
+            try w.writeAll(": ");
+            try term(w, ts, q, x.ty, n);
+        },
+        .exists_trait => |x| {
+            try w.writeAll(q.text(q.name(x.trait)));
+            try generics(w, ts, q, ts.items(x.args), n);
+        },
+        .exists_projection => |x| {
+            try w.print("{s}=", .{q.text(q.name(x.def))});
+            try term(w, ts, q, x.term.term(), n);
+        },
+        .exists_auto => |x| try w.writeAll(q.text(q.name(x.trait))),
+    }
+}
+
+fn binder(w: W, regions: u32) !void {
+    if (regions != 0) try w.print("for<{d}> ", .{regions});
+}
+
+fn projection(w: W, ts: ty.Types, q: anytype, d: Def, args: []const ty.Arg, n: u32) !void {
+    try w.writeByte('<');
+    if (args.len != 0) try term(w, ts, q, args[0].term(), n);
+    if (q.parent(d)) |tr| try w.print(" as {s}", .{q.text(q.name(tr))});
+    if (args.len != 0) try generics(w, ts, q, args[1..], n);
+    try w.print(">::{s}", .{q.text(q.name(d))});
+}
+
+fn generics(w: W, ts: ty.Types, q: anytype, args: []const ty.Arg, n: u32) !void {
+    for (args) |arg| {
+        if (arg.term() != Term.re_erased) break;
+    } else return;
+    try w.writeByte('<');
+    try list(w, ts, q, args, n);
+    try w.writeByte('>');
+}
+
+fn list(w: W, ts: ty.Types, q: anytype, args: []const ty.Arg, n: u32) !void {
+    var first = true;
+    for (args) |arg| {
+        if (arg.term() == Term.re_erased) continue;
+        if (!first) try w.writeAll(", ");
+        first = false;
+        try term(w, ts, q, arg.term(), n);
+    }
+}
+
+test "rust.types.show prints predicates with generics and leaves erased regions out" {
+    const t = std.testing;
+    const Symbol = @import("../ids.zig").Symbol;
+    const Q = struct {
+        pub fn text(_: @This(), s: Symbol) []const u8 {
+            return switch (@backingInt(s)) {
+                1 => "Map",
+                2 => "Iterator",
+                3 => "Item",
+                else => "T",
+            };
+        }
+        pub fn name(_: @This(), d: Def) Symbol {
+            return @fromBackingInt(d.index);
+        }
+        pub fn parent(_: @This(), _: Def) ?Def {
+            return .{ .crate = 0, .index = 2 };
+        }
+    };
+    const global = try t.allocator.create(ty.Global);
+    defer t.allocator.destroy(global);
+    try global.init(t.allocator);
+    defer global.deinit();
+    const local = try t.allocator.create(ty.Types.Local);
+    defer t.allocator.destroy(local);
+    try local.init(t.allocator);
+    defer local.deinit();
+    const ts: ty.Types = .{ .global = global, .local = local };
+    const ref = try ts.make(.{ .ref = .{ .region = .re_erased, .ty = try ts.make(.{ .infer = .{ .kind = .int, .id = 0 } }), .mutability = .mut } });
+    const map = try ts.make(.{ .adt = .{ .def = .{ .crate = 0, .index = 1 }, .args = try ts.list(&.{ .of(.region, .re_erased), .of(.ty, ref) }) } });
+    const args = try ts.list(&.{.of(.ty, map)});
+    var out = std.Io.Writer.Allocating.init(t.allocator);
+    defer out.deinit();
+    try write(&out.writer, ts, Q{}, try ts.make(.{ .is_projection = .{ .regions = 1, .def = .{ .crate = 0, .index = 3 }, .args = args, .term = .of(.ty, .unit) } }));
+    try out.writer.writeAll("; ");
+    try write(&out.writer, ts, Q{}, try ts.make(.{ .is_trait = .{ .regions = 0, .trait = .{ .crate = 0, .index = 2 }, .args = args, .polarity = .positive, .constness = .maybe } }));
+    try t.expectEqualStrings("for<1> <Map<&mut ?int> as Iterator>::Item == (); Map<&mut ?int>: [const] Iterator", out.written());
+}

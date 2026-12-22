@@ -5,6 +5,7 @@
 const std = @import("std");
 const g = @import("../graph.zig");
 const ty = @import("../../types/ty.zig");
+const fold = @import("../../types/fold.zig");
 const ids = @import("../../ids.zig");
 const Fault = @import("../fault.zig").Fault;
 const A = std.mem.Allocator;
@@ -74,7 +75,7 @@ pub const OwnedResults = struct {
         if ((try self.seen.getOrPut(a, t)).found_existing) return;
         const args = switch (ts.get(t)) {
             .prim, .arbitrary_int, .fn_ptr, .fn_def, .ptr => return,
-            .pattern => |v| return self.require(a, ts, v.ty, depth + 1),
+            inline .pattern, .via => |v| return self.require(a, ts, v.ty, depth + 1),
             .array => |arr| return self.require(a, ts, arr.elem, depth + 1),
             .tuple => |v| v.elems,
             .adt => |v| v.args,
@@ -108,18 +109,18 @@ const Source = struct {
     local: bool = false,
 };
 
-// A late-bound result with exactly one matching reference input can only
-// borrow through that argument. Early-bound regions require substitution.
-pub const Call = union(enum) { permanent, argument: g.Operand };
+// Early-bound regions require substitution. A shared late-bound result
+// keeps every matching input alive, even when the body selects just one.
+pub const Call = union(enum) { permanent, argument: g.Operand, shared: []const g.Operand };
 pub const Calls = std.AutoHashMapUnmanaged(usize, Call);
 pub fn callsFor(a: A, ts: ty.Types, q: anytype, b: *const g.Body) !Calls {
     var calls: Calls = .empty;
+    var shared: std.ArrayList(g.Operand) = .empty;
+    defer shared.deinit(a);
     for (b.blocks, 0..) |block, i| {
         if (block.terminator != .call) continue;
         const c = block.terminator.call;
         if (c.target == null or c.dest.path.len != 0 or c.callee != .constant) continue;
-        const dest = ts.tag(b.locals[@backingInt(c.dest.local)].ty);
-        if (dest != .ref and dest != .param) continue;
         const callee = ts.get(c.callee.constant.ty);
         if (callee != .fn_def) continue;
         const def = callee.fn_def.def;
@@ -131,6 +132,12 @@ pub fn callsFor(a: A, ts: ty.Types, q: anytype, b: *const g.Body) !Calls {
         const terms = ts.items(ts.get(sig.sig).sig.tys);
         if (terms.len != @as(usize, c.args.len) + 1) continue;
         const ret = ts.get(terms[c.args.len].term());
+        if (ret == .param and try unrelated(ts, q, def, terms[0..c.args.len], terms[c.args.len].term())) {
+            try calls.put(a, i, .permanent);
+            continue;
+        }
+        const dest = ts.tag(b.locals[@backingInt(c.dest.local)].ty);
+        if (dest != .ref and dest != .param) continue;
         // The erased signature of a generic identity has no lifetime.
         // Its instantiation can still carry the caller's loan.
         if (ret == .param and c.args.len == 1 and terms[0].term() == terms[1].term()) {
@@ -143,6 +150,7 @@ pub fn callsFor(a: A, ts: ty.Types, q: anytype, b: *const g.Body) !Calls {
             continue;
         }
         if (ts.tag(ret.ref.region) != .re_bound) continue;
+        shared.clearRetainingCapacity();
         var source: ?g.Operand = null;
         for (terms[0..c.args.len], 0..) |term, j| {
             if (!ts.flags(term.term()).has_region) continue;
@@ -154,12 +162,61 @@ pub fn callsFor(a: A, ts: ty.Types, q: anytype, b: *const g.Body) !Calls {
                 if (ts.tag(v.ref.region) != .re_bound and v.ref.region != T.re_static) break;
                 continue;
             }
-            if (source != null) break;
-            source = b.operands[c.args.start + j];
-        } else if (source) |op| try calls.put(a, i, .{ .argument = op });
+            if (source) |first| {
+                if (ret.ref.mutability == .mut) break;
+                if (shared.items.len == 0) try shared.append(a, first);
+                try shared.append(a, b.operands[c.args.start + j]);
+            } else source = b.operands[c.args.start + j];
+        } else if (source) |op| {
+            if (shared.items.len == 0) {
+                try calls.put(a, i, .{ .argument = op });
+            } else {
+                try calls.put(a, i, .{ .shared = try a.dupe(g.Operand, shared.items) });
+            }
+        }
     }
     return calls;
 }
+
+/// Whether the caller chooses this result type freely, so that its lifetimes
+/// owe nothing to an argument: no input names it, and no bound ties it to
+/// anything else.
+fn unrelated(ts: ty.Types, q: anytype, callee: ids.Def, inputs: []const ty.Arg, result: T) !bool {
+    for (inputs) |input| if (try mentions(ts, input.term(), result)) return false;
+    var d = callee;
+    for (0..64) |_| {
+        for (try q.predicates(d)) |p| {
+            if (ts.get(p) == .is_trait) {
+                const args = ts.items(ts.get(p).is_trait.args);
+                if (args.len == 1 and args[0].term() == result) continue;
+            }
+            if (try mentions(ts, p, result)) return false;
+        }
+        d = q.parent(d) orelse return true;
+        switch (q.kind(d)) {
+            .impl, .trait => {},
+            else => return true,
+        }
+    } else return error.GapRegionParentDepth;
+}
+
+fn mentions(ts: ty.Types, t: T, wanted: T) !bool {
+    var search: Mentions = .{ .ts = ts, .wanted = wanted };
+    _ = try search.visit(t);
+    return search.found;
+}
+
+const Mentions = struct {
+    ts: ty.Types,
+    wanted: T,
+    found: bool = false,
+
+    pub fn visit(m: *Mentions, t: T) anyerror!T {
+        if (t == m.wanted) m.found = true;
+        if (m.found or !m.ts.flags(t).has_param) return t;
+        return fold.mapChildren(m.ts, t, m);
+    }
+};
 
 const Flow = struct {
     b: *const g.Body,
@@ -226,7 +283,7 @@ const Flow = struct {
                 if (self.ts.tag(self.b.locals[@backingInt(r.place.local)].ty) != .ref) break :blk unknown;
                 break :blk self.get(r.place.local);
             },
-            .cast => |c| if (c.kind == .unsize) self.source(.{ .use = c.value }) else unknown,
+            .cast => |c| if (c.kind == .unsize or c.kind == .witness) self.source(.{ .use = c.value }) else unknown,
             .thread_local, .raw_ref, .repeat, .aggregate, .checked, .unchecked, .binary, .unary, .runtime_check, .size_of, .align_of, .discriminant => unknown,
         };
     }
@@ -275,6 +332,16 @@ const Flow = struct {
                     if (c.dest.path.len == 0) {
                         const src: Source = if (self.calls.get(@backingInt(id))) |call| switch (call) {
                             .permanent => .{},
+                            .shared => |ops| blk: {
+                                var joined: Source = .{ .unknown = self.nested };
+                                for (ops) |op| {
+                                    const v = self.source(.{ .use = op });
+                                    joined.short = joined.short or v.short;
+                                    joined.local = joined.local or v.local;
+                                    joined.unknown = joined.unknown or v.unknown;
+                                }
+                                break :blk joined;
+                            },
                             .argument => |op| if (self.nested) .{ .unknown = true } else self.source(.{ .use = op }),
                         } else .{ .unknown = true };
                         if (self.required[@backingInt(c.dest.local)] == self.target) {

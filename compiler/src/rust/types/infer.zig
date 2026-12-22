@@ -13,18 +13,25 @@ pub fn mismatch(err: anyerror) bool {
 
 const Row = struct { parent: u32, rank: u8 = 0, universe: u32, value: Term };
 const Undo = struct { id: u32, old: Row };
-pub const Snapshot = struct { level: usize, vars: usize, changes: usize, universe: u32 };
+pub const Snapshot = struct { level: usize, vars: usize, changes: usize, universe: u32, owed: usize };
 
 pub const Table = struct {
     a: std.mem.Allocator,
     ts: ty.Types,
     obligations: std.ArrayList(@import("relate.zig").Deferred) = .empty,
     bounds: @import("solve/bounds.zig").Cache = .{},
+    owed: std.ArrayList(@import("outlives.zig").Owed) = .empty,
     closures: std.AutoHashMapUnmanaged(@import("../ids.zig").Def, @import("../items/query.zig").Callable) = .empty,
+    /// The terms compared here lost their regions, as in a body. A declared
+    /// `'static` then compares as erased, and whoever relies on it owes it.
+    erased: bool = false,
     universe: u32 = 0,
     rows: std.MultiArrayList(Row) = .empty,
     log: std.ArrayList(Undo) = .empty,
     level: usize = 0,
+    /// Every variable whose row changed for good, oldest first. A reader keeps
+    /// its own position, so nested bodies that share the table miss nothing.
+    journal: std.ArrayList(u32) = .empty,
 
     pub fn init(a: std.mem.Allocator, ts: ty.Types) Table {
         return .{ .a = a, .ts = ts };
@@ -33,9 +40,11 @@ pub const Table = struct {
     pub fn deinit(self: *Table) void {
         self.obligations.deinit(self.a);
         self.bounds.deinit(self.a);
+        self.owed.deinit(self.a);
         self.closures.deinit(self.a);
         self.rows.deinit(self.a);
         self.log.deinit(self.a);
+        self.journal.deinit(self.a);
         self.* = undefined;
     }
 
@@ -53,7 +62,7 @@ pub const Table = struct {
 
     pub fn snapshot(self: *Table) Snapshot {
         self.level += 1;
-        return .{ .level = self.level, .vars = self.rows.len, .changes = self.log.items.len, .universe = self.universe };
+        return .{ .level = self.level, .vars = self.rows.len, .changes = self.log.items.len, .universe = self.universe, .owed = self.owed.items.len };
     }
 
     pub fn rollback(self: *Table, s: Snapshot) void {
@@ -64,13 +73,17 @@ pub const Table = struct {
         }
         self.rows.shrinkRetainingCapacity(s.vars);
         self.universe = s.universe;
+        self.owed.shrinkRetainingCapacity(s.owed);
         self.level -= 1;
     }
 
     pub fn commit(self: *Table, s: Snapshot) void {
         std.debug.assert(self.level == s.level);
         self.level -= 1;
-        if (self.level == 0) self.log.clearRetainingCapacity();
+        if (self.level != 0) return;
+        // `write` reserved the room.
+        for (self.log.items) |u| self.journal.appendAssumeCapacity(u.id);
+        self.log.clearRetainingCapacity();
     }
 
     pub fn enter(self: *Table) Error!u32 {
@@ -93,13 +106,14 @@ pub const Table = struct {
     }
 
     fn write(self: *Table, id: u32, row: Row) Error!void {
-        if (self.level != 0) try self.log.append(self.a, .{ .id = id, .old = self.rows.get(id) });
+        try self.journal.ensureUnusedCapacity(self.a, self.log.items.len + 1);
+        if (self.level != 0) try self.log.append(self.a, .{ .id = id, .old = self.rows.get(id) }) else self.journal.appendAssumeCapacity(id);
         self.rows.set(id, row);
     }
 
     // Rank bounds the walk even across rollbacks. Path compression
     // would require undo entries for ordinary reads in probes.
-    fn root(self: *const Table, t: Term) ?u32 {
+    pub fn root(self: *const Table, t: Term) ?u32 {
         if (!t.isLocal()) return null;
         var id = switch (self.ts.get(t)) {
             inline .infer, .re_infer, .ct_infer => |v| v.id,
@@ -285,7 +299,9 @@ test "rust.types inference nested probes, numeric constraints and universes" {
     for ([_]Term{ x, y, int, float }) |v| try t.expectEqual(v, tab.shallow(v));
     const signed24 = try ts.make(.{ .arbitrary_int = .{ .value = .{ .bits = 24, .signed = true } } });
     try t.expectError(error.TypeMismatch, tab.bind(float, signed24));
+    try t.expectEqual(0, tab.journal.items.len);
     try tab.bind(int, signed24);
+    try t.expectEqualSlices(u32, &.{tab.root(int).?}, tab.journal.items);
     try t.expectEqual(signed24, try tab.resolve(int));
 
     const region = try tab.fresh(.region, .general);

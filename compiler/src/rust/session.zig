@@ -12,6 +12,7 @@ const Crate = names.Crate;
 pub const Database = @import("items/mod.zig").Database(Crate);
 const Global = @import("types/ty.zig").Global;
 const Read = @import("names/modules.zig").Read;
+const Lane = @import("scratch.zig").Lane;
 
 pub fn pinned(a: A) !Str {
     const home = std.mem.span(@import("../store/os_fast.zig").getenv("HOME") orelse return error.MissingHome);
@@ -62,6 +63,7 @@ pub const Session = struct {
     crates: std.ArrayList(*const Crate) = .empty,
     global: ?*Global = null,
     base: ?*const Database = null,
+    lane: Lane,
 
     pub fn init(a: A, libraries: []const *const Crate) !Session {
         const symbols = if (libraries.len != 0) libraries[0].symbols else blk: {
@@ -72,7 +74,7 @@ pub const Session = struct {
         for (libraries, 0..) |lib, i| {
             if (@backingInt(lib.options.id) != i or lib.symbols != symbols) return error.InvalidLibraryOrder;
         }
-        var s: Session = .{ .a = a, .symbols = symbols, .libraries = libraries };
+        var s: Session = .{ .a = a, .symbols = symbols, .libraries = libraries, .lane = .init(a) };
         try s.crates.appendSlice(a, libraries);
         return s;
     }
@@ -80,7 +82,9 @@ pub const Session = struct {
     pub fn add(s: *Session, options: names.Options) !*const Crate {
         if (options.symbols != s.symbols or @backingInt(options.id) != s.crates.items.len) return error.InvalidCrateOrder;
         const c = try s.a.create(Crate);
-        c.* = try names.build(s.a, options);
+        var o = options;
+        o.lane = &s.lane;
+        c.* = try names.build(s.a, o);
         try s.crates.append(s.a, c);
         return c;
     }
@@ -160,6 +164,11 @@ pub const Session = struct {
         pub fn prepareHost(p: *Plan, a: A, cache: *@import("host/mod.zig").Cache, compiler: [32]u8, images: []const ?@import("host/mod.zig").Image) !void {
             if (p.cursor != 0) return error.HostPlanAlreadyStarted;
             p.scripts = try cache.execute(a, compiler, p.units, p.needed, images);
+        }
+
+        pub fn missingOutput(p: *const Plan, index: usize) bool {
+            const script = p.units[index].build_script orelse return false;
+            return script >= p.scripts.len or p.scripts[script] == null;
         }
 
         pub fn next(p: *Plan, s: *Session, read: Read) !?*const Crate {

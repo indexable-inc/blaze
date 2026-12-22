@@ -157,7 +157,11 @@ pub fn invoke(c: *Crate, d: Def, p: Place, args: tree.Range, scope: Def) !@impor
 pub fn declarative(c: *Crate, d: Def, source: tt.View, raw_first: u32, raw_last: u32) !@import("../../syntax/tokens.zig").Tokens {
     const h = c.home(d);
     const r = c.row(d);
-    const normalized = try tt.macroInput(c.a, source, raw_first, raw_last);
+    // Matching keeps nothing but the winning arm's output.
+    const mark = c.scratch.mark();
+    defer c.scratch.rewind(mark);
+    const scratch = c.scratch.allocator();
+    const normalized = try tt.macroInput(scratch, source, raw_first, raw_last);
     const input = normalized.view;
     const first = normalized.start;
     const last = normalized.end;
@@ -183,19 +187,20 @@ pub fn declarative(c: *Crate, d: Def, source: tt.View, raw_first: u32, raw_last:
         if (rhs >= end or (!single and tags[close + 1] != .fat_arrow) or v.mate[rhs] <= rhs or v.mate[rhs] >= end) return error.InvalidTemplate;
         const key: Crate.Arm = .{ .def = d, .at = i };
         const matcher = c.matchers.get(key) orelse blk: {
-            const compiled = try @import("../match.zig").compile(c.a, v, i + 1, close);
+            const compiled = try @import("../match.zig").compile(c.a, scratch, v, i + 1, close);
             try c.matchers.put(c.a, key, compiled);
             break :blk compiled;
         };
-        if (try matcher.match(c.a, input, first, last, @import("../../syntax/parse.zig").parse)) |caps| {
+        if (try matcher.match(scratch, input, first, last, @import("../../syntax/parse.zig").parse)) |caps| {
             try c.contexts.append(c.a, d);
-            const mark: ids.Context = @fromBackingInt(@as(u32, @intCast(c.contexts.items.len)));
+            const context: ids.Context = @fromBackingInt(@as(u32, @intCast(c.contexts.items.len)));
             const mode = transparency(c, d);
             const caller = source.tokens.context(raw_first -| 1);
-            return @import("../transcribe.zig").marked(c.a, v, rhs + 1, v.mate[rhs], input, caps, .{
-                .context = if (mode == .transparent) caller else mark,
-                .crate_keyword = if (mode == .@"opaque") mark else .root,
-                .dollar_crate = mark,
+            return @import("../transcribe.zig").marked(c.a, scratch, v, rhs + 1, v.mate[rhs], input, caps, .{
+                .context = if (mode == .transparent) caller else context,
+                .crate_keyword = if (mode == .@"opaque") context else .root,
+                .dollar_crate = context,
+                .foreign = if (h == c) null else .{ .from = h.contexts.items, .to = &c.contexts },
             });
         }
         i = v.mate[rhs] + 1;
@@ -296,5 +301,35 @@ test "rust.builtin delayed macro definitions respect invocation order, module bo
         const c = try front.build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = case[0], .read = fixture.read, .edition = .rust2021 });
         try std.testing.expectEqual(case[1], c.faults().len);
         for (c.faults()) |fault| try std.testing.expectEqualStrings("fresh", fault.text);
+    }
+}
+
+test "rust.builtin a generated macro keeps the crate its author wrote through later crates" {
+    const front = @import("../crate.zig");
+    const fixture = struct {
+        fn read(_: std.mem.Allocator, file: []const u8) anyerror![]const u8 {
+            if (std.mem.eql(u8, file, "base")) return
+            \\pub fn origin()->u32{1}
+            \\#[macro_export] macro_rules! leaf { ($x:tt) => { $crate::leaf!($x: $x) }; ($x:tt: $y:tt) => { $crate::origin() } }
+            \\#[macro_export] macro_rules! make { ($n:ident) => { #[macro_export] macro_rules! $n { () => { ($crate::leaf!("a"), $crate::origin(), crate::own()) } } } }
+            \\make!(near);
+            ;
+            if (std.mem.eql(u8, file, "middle")) return "extern crate base; base::make!(far); pub fn own()->u32{2} fn f(){far!();}";
+            return "extern crate base; extern crate middle; pub fn own()->u32{3} fn f(){base::near!(); middle::far!(); { use middle::far as again; again!(); }}";
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const syms = try a.create(front.Symbols);
+    try syms.init(a);
+    defer syms.deinit();
+    var crates: [3]*const Crate = undefined;
+    for (&crates, [_][]const u8{ "base", "middle", "client" }, 0..) |*slot, name, i| {
+        const c = try a.create(Crate);
+        c.* = try front.build(a, .{ .symbols = syms, .id = @fromBackingInt(@as(u32, @intCast(i))), .name = name, .file = name, .read = fixture.read, .edition = .rust2021, .libraries = crates[0..i] });
+        for (c.faults()) |f| std.debug.print("{s}: {s} {s}\n", .{ name, @tagName(f.code), f.text });
+        try std.testing.expectEqual(0, c.faults().len);
+        slot.* = c;
     }
 }

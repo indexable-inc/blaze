@@ -26,7 +26,6 @@ pub const Attrs = struct {
     deferred: bool = false,
     no_std: bool = false,
     no_core: bool = false,
-    arbitrary_ints: bool = false,
     no_implicit_prelude: bool = false,
     prelude_import: bool = false,
     macro_use: bool = false,
@@ -46,19 +45,20 @@ pub fn read(c: *Crate, place: Place, list: tree.List) !?Attrs {
 
 pub fn readIn(c: *Crate, place: Place, list: tree.List, scope: ?ids.Def, gate: ?*?builtin_attrs.Gate) !?Attrs {
     if (list.len == 0) return Attrs{};
+    const mark = c.scratch.mark();
+    defer c.scratch.rewind(mark);
+    const temp = c.scratch.allocator();
     const t = &c.buffers.items[@backingInt(place.buffer)].tree;
     const v = c.view(place.buffer);
     var places: std.ArrayList(Place) = .empty;
-    defer places.deinit(c.a);
-    try places.ensureTotalCapacityPrecise(c.a, list.len);
+    try places.ensureTotalCapacity(temp, list.len);
     var ranges: std.ArrayList(cfg.Range) = .empty;
-    defer ranges.deinit(c.a);
     for (0..list.len) |i| {
         // Re-fetch extra after each insertion of generated nodes.
         const n = t.list(list)[i];
         const at: Place = .{ .buffer = place.buffer, .node = n };
         if (t.tag(n) == .doc) {
-            try places.append(c.a, at);
+            try places.append(temp, at);
             continue;
         }
         if (t.tag(n) != .attr) {
@@ -72,7 +72,7 @@ pub fn readIn(c: *Crate, place: Place, list: tree.List, scope: ?ids.Def, gate: ?
             const name = v.word(start);
             if (eq(name, "cfg") or eq(name, "cfg_attr")) {
                 ranges.clearRetainingCapacity();
-                const keep = cfg.appendActive(c.a, v, start, @backingInt(attr.args.end), c.options.cfg, &ranges) catch |err| {
+                const keep = cfg.appendActive(temp, v, start, @backingInt(attr.args.end), c.options.cfg, &ranges) catch |err| {
                     switch (err) {
                         error.OutOfMemory => return error.OutOfMemory,
                         error.InvalidCfg, error.InvalidCfgVersion => try c.fault(at, .invalid_attribute, name),
@@ -91,30 +91,28 @@ pub fn readIn(c: *Crate, place: Place, list: tree.List, scope: ?ids.Def, gate: ?
                                 continue;
                             },
                         };
-                        try places.append(c.a, .{ .buffer = place.buffer, .node = node });
+                        try places.append(temp, .{ .buffer = place.buffer, .node = node });
                     }
                     continue;
                 }
             }
         }
-        try places.append(c.a, at);
+        try places.append(temp, at);
     }
     // Resolve once, but delay attribute effects until all guards hold.
     var small: [8]?builtin_attrs.Resolved = undefined;
-    const resolved = if (places.items.len <= small.len) small[0..places.items.len] else try c.a.alloc(?builtin_attrs.Resolved, places.items.len);
-    defer if (resolved.len > small.len) c.a.free(resolved);
+    const resolved = if (places.items.len <= small.len) small[0..places.items.len] else try temp.alloc(?builtin_attrs.Resolved, places.items.len);
     if (gate) |out_gate| {
         out_gate.* = try builtin_attrs.guard(c, scope.?, places.items, resolved);
         if (out_gate.* != null) return null;
     }
     var helpers: std.AutoHashMapUnmanaged(ids.Symbol, void) = .empty;
-    defer helpers.deinit(c.a);
     var out: Attrs = .{};
     for (places.items, 0..) |at, i| {
         if (t.tag(at.node) == .doc) continue;
         if (c.provided.count() != 0) {
             if (c.provided.get(at)) |proc| {
-                if (proc.derive_helpers) |names| for (names) |name| try helpers.put(c.a, name, {});
+                if (proc.derive_helpers) |names| for (names) |name| try helpers.put(temp, name, {});
                 continue;
             }
             if (helpers.count() != 0) {
@@ -129,8 +127,23 @@ pub fn readIn(c: *Crate, place: Place, list: tree.List, scope: ?ids.Def, gate: ?
         };
         try inspect(c, t, v, place, at, &out);
     }
-    out.places = try places.toOwnedSlice(c.a);
+    out.places = try c.a.dupe(Place, places.items);
     return out;
+}
+
+/// About how many attributes `synthetic` can add to this tree: a reservation, not a limit.
+pub fn conditional(t: *const tree.Tree, v: tt.View) usize {
+    var n: usize = 0;
+    const tags = t.rows.items(.tag);
+    var at: usize = 0;
+    while (std.mem.findScalarPos(tree.Tag, tags, at, .attr)) |i| {
+        at = i + 1;
+        const x = t.as(.attr, @fromBackingInt(@as(u32, @intCast(i))));
+        const path = t.as(.path, x.path);
+        if (path.segments.len != 1 or !eq(v.word(@backingInt(t.token(t.list(path.segments)[0]))), "cfg_attr")) continue;
+        n += std.mem.countScalar(@import("../syntax/tokens.zig").Tag, v.tokens.tags[@backingInt(x.args.start)..@backingInt(x.args.end)], .comma);
+    }
+    return n;
 }
 
 fn synthetic(a: A, t: *tree.Tree, v: tt.View, inner: @FieldType(Attr, "inner"), r: cfg.Range) !Index {
@@ -186,10 +199,17 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
     const end = @backingInt(attr.args.end);
     const tags = v.tokens.tags;
     if (segments.len != 1 or path.global == .yes) {
-        if (path.global == .no and attr.inner == .inner and segments.len == 2 and eq(name, "blaze") and eq(v.word(@backingInt(t.token(segments[1]))), "arbitrary_ints") and start == end) {
-            out.arbitrary_ints = true;
+        const effect = if (path.global == .no and segments.len == 2 and eq(name, "blaze")) @import("../ext/effects/row.zig").mark(v.word(@backingInt(t.token(segments[1])))) else null;
+        // Sources written for the older compiler still opt in; the widths are always on.
+        const widths = path.global == .no and attr.inner == .inner and segments.len == 2 and eq(name, "blaze") and eq(v.word(@backingInt(t.token(segments[1]))), "arbitrary_ints") and start == end;
+        if (effect) |m| {
+            if (m == .linear or m == .must_handle) c.obligations = true;
+            if (m == .drop_with) {
+                if (out.lang != null) return c.fault(at, .duplicate, "lang");
+                out.lang = try c.symbols.intern("drop_with");
+            }
             try c.record(.{ .buffer = at.buffer, .node = attr.path }, .{ .res = .tool });
-        } else if (isTool(name)) {
+        } else if (widths or isTool(name) or c.builtins.attributes.tools.contains(name)) {
             try c.record(.{ .buffer = at.buffer, .node = attr.path }, .{ .res = .tool });
         } else if (c.proc(at) == null) {
             try unresolved(c, place, at, v.word(@backingInt(t.token(segments[segments.len - 1]))));
@@ -242,6 +262,21 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
                 return c.fault(at, .invalid_attribute, name);
             out.builtin = try c.symbols.intern(v.word(start + 1));
         }
+        return;
+    }
+    if (eq(name, "register_tool") and @backingInt(place.buffer) == 0 and t.tag(place.node) == .root) {
+        if (end <= start or tags[start] != .l_paren or v.mate[start] != end - 1) return c.fault(at, .invalid_attribute, name);
+        var i = start + 1;
+        while (i < end - 1) : (i += 2) {
+            if (!tt.ident(tags[i]) or (i + 1 < end - 1 and tags[i + 1] != .comma)) return c.fault(at, .invalid_attribute, name);
+            try c.builtins.attributes.tools.put(c.a, v.word(i), {});
+        }
+        return;
+    }
+    // The old spelling of macro_use on a module; it never took arguments.
+    if (eq(name, "macro_escape")) {
+        if (start != end) return c.fault(at, .invalid_attribute, name);
+        out.macro_use = true;
         return;
     }
     if (eq(name, "macro_use") or eq(name, "macro_export")) {
@@ -345,7 +380,6 @@ const Inert = enum {
     windows_subsystem,
     recursion_limit,
     type_length_limit,
-    register_tool,
     automatically_derived,
     fundamental,
     marker,
@@ -366,6 +400,8 @@ const Inert = enum {
     define_opaque,
     coroutine,
     pattern_complexity_limit,
+    move_size_limit,
+    no_link,
     debugger_visualizer,
     collapse_debuginfo,
 };
@@ -450,7 +486,7 @@ test "rust.names forwarded meta and literal fragments in conditional attributes"
 // Macro imports need the completed item scope. Literal attributes remain
 // available during collection, including for builtins used by item macros.
 pub fn finish(c: *Crate, d: ids.Def) !void {
-    const m = &c.metadata.items[d.index];
+    const m = c.metadata.items[d.index];
     if (!m.deferred) return;
     m.deferred = false;
     for (m.places) |at| {
@@ -482,5 +518,32 @@ pub fn finish(c: *Crate, d: ids.Def) !void {
         slot.* = sym;
         const entries = if (lang) &c.langs else &c.diagnostics;
         try entries.append(c.a, .{ .name = sym, .def = d });
+    }
+}
+
+test "rust.builtin registered tools, macro_escape and unregistered paths" {
+    const fixture = struct {
+        fn read(_: A, source: Str) anyerror!Str {
+            return source;
+        }
+    };
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const symbols = try a.create(tt.Symbols);
+    try symbols.init(a);
+    defer symbols.deinit();
+    for ([_]struct { Str, []const Str }{
+        .{ "#![register_tool(prove, check)] #[prove::spec(x > 1)] fn f(){} #[check::off] struct S;", &.{} },
+        .{ "#![register_tool(prove)] #[check::off] fn f(){}", &.{"off"} },
+        .{ "#[macro_escape] mod m { macro_rules! make { () => { fn made(){} } } } make!();", &.{} },
+        .{ "mod m { #![macro_escape] macro_rules! make { () => { fn made(){} } } } make!();", &.{} },
+        .{ "#[macro_escape(make)] mod m {}", &.{"macro_escape"} },
+        .{ "#![register_tool = \"prove\"] fn f(){}", &.{"register_tool"} },
+    }) |case| {
+        const c = try @import("crate.zig").build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "sample", .file = case[0], .read = fixture.read, .edition = .rust2021 });
+        try t.expectEqual(case[1].len, c.faults().len);
+        for (case[1], c.faults()) |want, fault| try t.expectEqualStrings(want, fault.text);
     }
 }

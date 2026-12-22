@@ -5,12 +5,12 @@ const h = @import("../hir.zig");
 const typed = @import("../typed.zig");
 const ty = @import("../../types/ty.zig");
 const eq = @import("../../types/relate.zig").eq;
+const unions = @import("../../ext/types/unions.zig");
 const T = ty.Term;
 const Mode = typed.BindingMode;
 
-fn report(c: anytype, p: h.Pat, code: typed.Code, found: T, expected: T) error{Reported} {
-    c.failure = .{ .origin = c.b.pat_origins[@backingInt(p)], .code = code, .a = found, .b = expected };
-    return error.Reported;
+fn report(c: anytype, p: h.Pat, code: typed.Code, found: T, expected: T) @TypeOf(c.*).Refused {
+    return c.report(c.b.pat_origins[@backingInt(p)], code, found, expected);
 }
 
 fn expect(c: anytype, p: h.Pat, found: T, expected: T) !void {
@@ -56,6 +56,16 @@ fn visit(c: anytype, p: h.Pat, input: T, inherited: Mode, depth: u32) anyerror!v
             t = c.table.shallow(r.ty);
         }
         c.pat_derefs[index] = chain.items;
+    }
+    if (c.ts.tag(t) == .adt and c.q.lang(.error_union) == c.ts.get(t).adt.def) {
+        c.union_patterns = true;
+        if (try named(c, p)) |path| {
+            const to = try target(c, path);
+            if (unions.memberOf(c.ts, t, to.owner)) |held| {
+                c.pat_derefs[index] = try std.mem.concat(c.a, T, &.{ c.pat_derefs[index], &.{t} });
+                t = held;
+            }
+        }
     }
     c.pat_ty[index] = t;
     c.pat_resolution[index] = .builtin;
@@ -146,7 +156,21 @@ const calls = @import("calls.zig");
 const visible = @import("../visibility.zig").visible;
 const fieldType = @import("mod.zig").fieldType;
 
-fn constructor(c: anytype, p: h.Pat, t: T, mode: Mode, path: *const h.Path, depth: u32) anyerror!void {
+// The constructor a pattern tests first, through any `x @`.
+fn named(c: anytype, pat: h.Pat) !?*const h.Path {
+    var p = pat;
+    for (0..256) |_| switch (c.b.pats[@backingInt(p)]) {
+        .path => |path| return path,
+        inline .tuple_struct, .struct_ => |x| return x.path,
+        .bind => |x| p = x.sub.unwrap() orelse return null,
+        else => return null,
+    };
+    return error.PatternDepth;
+}
+
+const Target = struct { variant: Def, owner: Def, fixed: ?T };
+
+fn target(c: anytype, path: *const h.Path) !Target {
     if (comptime !@hasDecl(@TypeOf(c.q.*), "parent") or !@hasDecl(@TypeOf(c.q.*), "name")) return error.ConstructorFacts;
     if (path.args.len != 0) return error.ExplicitPatternArguments;
     const q = c.q;
@@ -166,6 +190,10 @@ fn constructor(c: anytype, p: h.Pat, t: T, mode: Mode, path: *const h.Path, dept
         .lang => |item| switch (item) {
             inline else => |l| q.lang(l) orelse return error.MissingLangItem,
         },
+        .expected => blk: {
+            fixed = try @import("../../ext/safe/expected.zig").adt(c, c.b.pat_origins[@backingInt(p)], path.rest, t);
+            break :blk c.ts.get(fixed.?).adt.def;
+        },
         else => return error.QualifiedPattern,
     };
     const variant = if (q.kind(d) == .constructor) q.parent(d) orelse return error.ConstructorParent else d;
@@ -176,6 +204,15 @@ fn constructor(c: anytype, p: h.Pat, t: T, mode: Mode, path: *const h.Path, dept
         .const_, .assoc_const, .param_const => return error.ConstantPattern,
         else => return error.PatternKind,
     };
+    return .{ .variant = variant, .owner = owner, .fixed = fixed };
+}
+
+fn constructor(c: anytype, p: h.Pat, t: T, mode: Mode, path: *const h.Path, depth: u32) anyerror!void {
+    const q = c.q;
+    const to = try target(c, path);
+    const owner = to.owner;
+    const variant = to.variant;
+    const fixed = to.fixed;
     const adt = try q.adt(owner);
     const args = if (fixed) |v| c.ts.get(v).adt.args else try calls.freshArgs(c, owner);
     const wanted = try c.ts.make(.{ .adt = .{ .def = owner, .args = args } });

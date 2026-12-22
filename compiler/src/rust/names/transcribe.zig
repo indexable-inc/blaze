@@ -24,25 +24,35 @@ const Error = A.Error || error{
     TranscriptionLimit,
 };
 
-pub fn run(a: A, template: View, start: u32, end: u32, input: View, captures: matching.Captures, context: ids.Context) Error!Tokens {
-    return marked(a, template, start, end, input, captures, .{ .context = context, .crate_keyword = context, .dollar_crate = context });
+pub fn run(keep: A, a: A, template: View, start: u32, end: u32, input: View, captures: matching.Captures, context: ids.Context) Error!Tokens {
+    return marked(keep, a, template, start, end, input, captures, .{ .context = context, .crate_keyword = context, .dollar_crate = context });
 }
 
-const Marks = struct { context: ids.Context, crate_keyword: ids.Context, dollar_crate: ids.Context };
-pub fn marked(a: A, template: View, start: u32, end: u32, input: View, captures: matching.Captures, marks: Marks) Error!Tokens {
+const Marks = struct {
+    context: ids.Context,
+    crate_keyword: ids.Context,
+    dollar_crate: ids.Context,
+    // Contexts are numbered per crate: the template's owner, then the caller.
+    // Null when both are the same crate.
+    foreign: ?struct { from: []const ids.Def, to: *std.ArrayList(ids.Def) } = null,
+};
+/// The tokens live in `keep` at their exact size. `a` is scratch.
+pub fn marked(keep: A, a: A, template: View, start: u32, end: u32, input: View, captures: matching.Captures, marks: Marks) Error!Tokens {
     if (start > end or end >= template.tokens.tags.len) return error.InvalidTemplate;
-    var state: State = .{ .a = a, .template = template, .input = input, .captures = captures, .marks = marks };
+    var state: State = .{ .keep = keep, .a = a, .template = template, .input = input, .captures = captures, .marks = marks };
     try state.emit(start, end, 0, 0);
     try state.append(.eof, .empty, state.mark(end));
     return .{
-        .tags = state.rows.items(.tag),
-        .text = state.rows.items(.text),
-        .origin = state.rows.items(.origin),
+        .tags = try keep.dupe(Tag, state.rows.items(.tag)),
+        .text = try keep.dupe(Symbol, state.rows.items(.text)),
+        .origin = try keep.dupe(Tokens.Origin, state.rows.items(.origin)),
         .edition = template.tokens.edition,
     };
 }
 
 const State = struct {
+    /// Outlives the expansion, as `marks.foreign.to` does.
+    keep: A,
     a: A,
     template: View,
     input: View,
@@ -51,6 +61,7 @@ const State = struct {
     rows: std.MultiArrayList(Row) = .empty,
     indices: [128]u32 = undefined,
     lengths: [128]u32 = undefined,
+    last_bound: ids.Context = .root,
     // Even an expansion made entirely of ignore expressions must terminate cheaply.
     fuel: usize = 8 << 20,
 
@@ -69,9 +80,25 @@ const State = struct {
         return origin;
     }
 
+    // A template written by another macro holds that macro's `$crate`, already
+    // bound. It names the same crate however many expansions carry it.
+    fn bound(s: *State, context: ids.Context) Error!ids.Context {
+        const foreign = s.marks.foreign orelse return context;
+        const i = @backingInt(context) - 1;
+        if (i >= foreign.from.len) return error.InvalidTemplate;
+        const d = foreign.from[i];
+        if (s.last_bound != .root and foreign.to.items[@backingInt(s.last_bound) - 1] == d) return s.last_bound;
+        try foreign.to.append(s.keep, d);
+        s.last_bound = @fromBackingInt(@as(u32, @intCast(foreign.to.items.len)));
+        return s.last_bound;
+    }
+
     fn literal(s: *State, i: u32) Error!void {
         var origin = s.mark(i);
-        if (s.template.tokens.tags[i] == .kw_crate) origin.context = s.marks.crate_keyword;
+        if (s.template.tokens.tags[i] == .kw_crate) {
+            const written = s.template.origin(i).context;
+            origin.context = if (written == .root) s.marks.crate_keyword else try s.bound(written);
+        }
         try s.append(s.template.tokens.tags[i], s.template.tokens.text[i], origin);
     }
 
@@ -338,7 +365,7 @@ test "rust.names transcribe nested repetition, counts, identifier construction a
     const context: ids.Context = @fromBackingInt(9);
     for (cases) |case| {
         const template = try tt.lex(a, symbols, case[0], .rust2021);
-        const got = try run(a, template, 0, @intCast(template.tokens.tags.len - 1), input, captures, context);
+        const got = try run(a, a, template, 0, @intCast(template.tokens.tags.len - 1), input, captures, context);
         const want = try tt.lex(a, symbols, case[1], .rust2021);
         try t.expectEqualSlices(Tag, want.tokens.tags, got.tags);
         try t.expectEqualSlices(Symbol, want.tokens.text, got.text);
@@ -349,7 +376,7 @@ test "rust.names transcribe nested repetition, counts, identifier construction a
         }
     }
     const bad = try tt.lex(a, symbols, "$($x)*", .rust2021);
-    try t.expectError(error.MetavariableStillRepeating, run(a, bad, 0, @intCast(bad.tokens.tags.len - 1), input, captures, context));
+    try t.expectError(error.MetavariableStillRepeating, run(a, a, bad, 0, @intCast(bad.tokens.tags.len - 1), input, captures, context));
 }
 
 test "rust.names forward nonterminals and desugar documentation before matching" {
@@ -363,31 +390,31 @@ test "rust.names forward nonterminals and desugar documentation before matching"
 
     const parse = @import("../syntax/parse.zig").parse;
     const pattern = try tt.lex(a, symbols, "$( #[$m:meta] )* $v:vis fn $n:ident() $b:block $( $t:ty )*", .rust2021);
-    const matcher = try matching.compile(a, pattern, 0, @intCast(pattern.tokens.tags.len - 1));
+    const matcher = try matching.compile(a, a, pattern, 0, @intCast(pattern.tokens.tags.len - 1));
     const forward = try tt.lex(a, symbols, "again! { $(#[$m])* $v fn $n() $b $($t)* }", .rust2021);
     const output = try tt.lex(a, symbols, "$(#[$m])* $v fn $n() $b", .rust2021);
     const relay = try tt.lex(a, symbols, "again! { $(#[$m])* $v fn $n() $b }", .rust2021);
     const item = try tt.lex(a, symbols, "$i:item", .rust2021);
-    const whole = try matching.compile(a, item, 0, @intCast(item.tokens.tags.len - 1));
+    const whole = try matching.compile(a, a, item, 0, @intCast(item.tokens.tags.len - 1));
     const trees = try tt.lex(a, symbols, "$($x:tt)*", .rust2021);
-    const pass = try matching.compile(a, trees, 0, @intCast(trees.tokens.tags.len - 1));
+    const pass = try matching.compile(a, a, trees, 0, @intCast(trees.tokens.tags.len - 1));
     const emit = try tt.lex(a, symbols, "$($x)*", .rust2021);
     for ([_][]const u8{ "/// xyz\npub fn f() {} u8 i8", "#[allow(dead_code)] fn g() {}", "fn h() {}" }) |source| {
         const raw = try tt.lex(a, symbols, source, .rust2021);
         const input = try tt.macroInput(a, raw, 0, @intCast(raw.tokens.tags.len - 1));
         const first = (try matcher.match(a, input.view, input.start, input.end, parse)).?;
-        const nested = try run(a, forward, 0, @intCast(forward.tokens.tags.len - 1), input.view, first, @fromBackingInt(1));
+        const nested = try run(a, a, forward, 0, @intCast(forward.tokens.tags.len - 1), input.view, first, @fromBackingInt(1));
         const view = try tt.index(a, symbols, nested, @fromBackingInt(1));
         const second = (try matcher.match(a, view, 3, view.mate[2], parse)).?;
-        const result = try run(a, output, 0, @intCast(output.tokens.tags.len - 1), view, second, @fromBackingInt(2));
+        const result = try run(a, a, output, 0, @intCast(output.tokens.tags.len - 1), view, second, @fromBackingInt(2));
         const parsed = try parse(a, &result, .items, 0);
         try t.expectEqual(0, parsed.tree.errors.items.len);
         try t.expectEqual(1, parsed.tree.as(.root, .none).items.len);
-        const wrapped = try run(a, relay, 0, @intCast(relay.tokens.tags.len - 1), input.view, first, @fromBackingInt(1));
+        const wrapped = try run(a, a, relay, 0, @intCast(relay.tokens.tags.len - 1), input.view, first, @fromBackingInt(1));
         const args = try tt.index(a, symbols, wrapped, @fromBackingInt(1));
         try t.expect((try whole.match(a, args, 3, args.mate[2], parse)) != null);
         const captured = (try pass.match(a, args, 3, args.mate[2], parse)).?;
-        const relayed = try run(a, emit, 0, @intCast(emit.tokens.tags.len - 1), args, captured, @fromBackingInt(2));
+        const relayed = try run(a, a, emit, 0, @intCast(emit.tokens.tags.len - 1), args, captured, @fromBackingInt(2));
         try t.expectEqualSlices(Tag, result.tags, relayed.tags);
     }
 }

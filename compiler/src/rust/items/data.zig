@@ -307,6 +307,16 @@ pub fn hasAttribute(q: anytype, d: Def, name: []const u8) bool {
     return false;
 }
 
+/// `#[cfg(test)]` and nothing else in it.
+pub fn underTest(q: anytype, d: Def) bool {
+    for (q.attrs(d)) |p| {
+        var attr = Attribute.get(q, d, p) orelse continue;
+        if (!attr.is("cfg") or !attr.eat(.l_paren)) continue;
+        if (std.mem.eql(u8, attr.word(q) orelse continue, "test") and attr.eat(.r_paren)) return true;
+    }
+    return false;
+}
+
 pub fn hasFeature(q: anytype, root: Def, name: []const u8) bool {
     for (q.attrs(root)) |p| {
         var attr = Attribute.get(q, root, p) orelse continue;
