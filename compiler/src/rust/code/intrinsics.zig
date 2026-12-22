@@ -162,8 +162,11 @@ fn counted(ts: @import("../types/ty.zig").Types, records: ?*const @import("recor
 /// The type whose bytes two references compare.
 fn compared(ts: @import("../types/ty.zig").Types, records: ?*const @import("records.zig").Table, result: Ty, count: usize, x: Ty, y: Ty) !Ty {
     if (count != 2) return error.CallArity;
-    if (x != y or result != Ty.bool) return error.PointerTypeMismatch;
-    return @import("arrays.zig").element(ts, records, x);
+    if (ts.tag(x) != .ref or ts.tag(y) != .ref or result != Ty.bool) return error.PointerTypeMismatch;
+    const elem = ts.get(x).ref.ty;
+    // The two lifetimes can differ. The references cannot be to values of an unknown size.
+    if (elem != ts.get(y).ref.ty or @import("slices.zig").fat(ts, records, x)) return error.PointerTypeMismatch;
+    return elem;
 }
 
 fn loads(op: Op) bool {
