@@ -84,6 +84,7 @@ comptime {
     _ = @import("ladder/code.zig");
     _ = @import("ladder/commands.zig");
     _ = @import("ladder/compare.zig");
+    _ = @import("ladder/edits.zig");
     _ = @import("ladder/graph.zig");
     _ = @import("ladder/items.zig");
     _ = @import("ladder/ledger.zig");

@@ -37,7 +37,7 @@ pub const Cause = union(enum) {
     flow: @import("flow/fault.zig").Code,
     /// The step failed without a fault of its own.
     failed: anyerror,
-    /// The body or item uses something that was refused before, or that the library refused.
+    /// The body or item uses something that was refused, and has no such fault of its own. Once for a definition.
     cut,
 };
 
@@ -175,13 +175,11 @@ const Lane = struct {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         const c = l.q.db.crates[d.crate];
         const at: Site = .{ .crate = c, .place = c.row(d).place };
-        const spoke = l.q.faults.items.len > l.taken;
         try l.queries();
-        // The query that failed left its reason.
-        if (err == error.Reported or err == error.Cycle) {
-            if (!spoke) try l.faults.append(l.keep, .{ .cause = .cut, .state = .gap, .reason = "uses a refused item", .at = at });
-            return;
-        }
+        // The query that failed left its reason, here or where it was asked first. Which one is chance, so `program`
+        // drops this where the reason stands at the same place.
+        if (err == error.Reported or err == error.Cycle)
+            return l.faults.append(l.keep, .{ .cause = .cut, .state = .gap, .reason = "uses a refused item", .at = at });
         try l.faults.append(l.keep, .{ .cause = .{ .failed = err }, .state = .of(err), .reason = @errorName(err), .at = at });
     }
 
@@ -400,6 +398,9 @@ pub fn program(a: A, backing: A, db: *Database, roots: []const Root, team: Team,
     }
     // A body that two lanes read gives its reason to both.
     var told: std.StringHashMapUnmanaged(void) = .empty;
+    const Spot = struct { crate: u32, buffer: u32, node: u32 };
+    var spots: std.AutoHashMapUnmanaged(Spot, void) = .empty;
+    var cuts: std.ArrayList(Fault) = .empty;
     for (lanes) |*l| {
         if (l.out_of_memory) return error.OutOfMemory;
         try l.queries();
@@ -412,7 +413,13 @@ pub fn program(a: A, backing: A, db: *Database, roots: []const Root, team: Team,
                 const key = try std.fmt.allocPrint(a, "{d} {d} {d} {s}", .{ at.crate.options.id, at.place.buffer, at.place.node, f.reason });
                 if ((try told.getOrPut(a, key)).found_existing) continue;
             }
-            if (f.at) |at| refused[@backingInt(at.crate.options.id)].store(true, .monotonic);
+            const site = f.at.?;
+            refused[@backingInt(site.crate.options.id)].store(true, .monotonic);
+            if (f.cause == .cut) {
+                try cuts.append(a, f);
+                continue;
+            }
+            try spots.put(a, .{ .crate = @backingInt(site.crate.options.id), .buffer = @backingInt(site.place.buffer), .node = @backingInt(site.place.node) }, {});
             var fault = f;
             const from = states[@backingInt(f.at.?.crate.options.id)];
             fault.certain = f.state == .wrong and from.root and from.whole and switch (f.cause) {
@@ -423,6 +430,10 @@ pub fn program(a: A, backing: A, db: *Database, roots: []const Root, team: Team,
             };
             try out.append(a, fault);
         }
+    }
+    for (cuts.items) |f| {
+        const at = f.at.?;
+        if (!(try spots.getOrPut(a, .{ .crate = @backingInt(at.crate.options.id), .buffer = @backingInt(at.place.buffer), .node = @backingInt(at.place.node) })).found_existing) try out.append(a, f);
     }
     for (roots, clean) |root, *yes| yes.* = yes.* and indexed and !refused[@backingInt(root.crate.options.id)].load(.monotonic);
     report.faults = out.items;
