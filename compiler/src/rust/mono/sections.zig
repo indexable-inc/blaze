@@ -1,6 +1,6 @@
 //! The statics that attributes keep in a program or place in it: `#[used]` and `#[link_section]`.
 //! The statics of one section lie together, and symbols name where they start and end. What the system's loader runs
-//! before `main` the program's own entry calls, so a program works the same from a file and in memory.
+//! before `main` the program's own entry calls, and what it runs at the end the entry registers, so a program works the same from a file and in memory.
 const std = @import("std");
 const ids = @import("../ids.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
@@ -34,6 +34,8 @@ const Os = enum {
 const Spec = union(enum) {
     /// Functions to call before `main`, lowest first.
     start: Order,
+    /// Functions to call after `main`, highest first.
+    stop: Order,
     data: struct { segment: S = "", name: S, order: Order = .{}, kind: Kind = .regular },
 
     /// By number, then by text, then by where the static stands.
@@ -67,12 +69,11 @@ fn parse(os: Os, text: S) error{GapLinkSection}!Spec {
             return .{ .data = .{ .segment = segment, .name = name, .kind = if (kind.len == 0) usual else std.meta.stringToEnum(Kind, kind) orelse return error.GapLinkSection } };
         },
         .linux => {
-            const init = ".init_array";
-            if (std.mem.startsWith(u8, text, init)) {
-                if (text.len == init.len) return .{ .start = .{ .number = unordered } };
-                if (text[init.len] == '.') return .{ .start = .{ .number = std.fmt.parseUnsigned(u16, text[init.len + 1 ..], 10) catch return error.GapLinkSection } };
-            }
-            // Run by the loader too, or code.
+            for ([_]S{ ".init_array", ".fini_array" }, 0..) |array, stop| if (std.mem.startsWith(u8, text, array) and (text.len == array.len or text[array.len] == '.')) {
+                const order: Spec.Order = .{ .number = if (text.len == array.len) unordered else std.fmt.parseUnsigned(u16, text[array.len + 1 ..], 10) catch return error.GapLinkSection };
+                return if (stop == 0) .{ .start = order } else .{ .stop = order };
+            };
+            // Run by the loader too, or code. GNU's linker moves .ctors into .init_array, and LLVM's leaves them where nothing calls them.
             for ([_]S{ ".preinit_array", ".init", ".fini", ".ctors", ".dtors", ".text", ".tdata", ".tbss" }) |own| if (std.mem.startsWith(u8, text, own)) return error.GapLinkSection;
             return .{ .data = .{ .name = text } };
         },
@@ -144,7 +145,7 @@ const Static = struct {
     }
     fn order(spec: Spec) Spec.Order {
         return switch (spec) {
-            .start => |o| o,
+            .start, .stop => |o| o,
             .data => |d| d.order,
         };
     }
@@ -173,7 +174,7 @@ pub const Sections = struct {
     /// Where the statics of the program with a section of their own will lie. Each is there before any code needs it.
     reserved: std.AutoHashMapUnmanaged(Def, constants.Image.Home) = .empty,
     pieces: std.AutoHashMapUnmanaged(*const Data, constants.Image.Home) = .empty,
-    /// The statics that hold the functions to call before `main`, in their order.
+    /// The statics that hold the functions to call before or after `main`, in their order.
     starts: []const Static = &.{},
     placed: bool = false,
 
@@ -217,17 +218,24 @@ pub const Sections = struct {
                 // `bind` names the fault.
                 const spec = parse(Os.of(crate) catch continue, text) catch continue;
                 switch (spec) {
-                    .start => try starts.append(a, .{ .def = d, .spec = spec }),
+                    .start, .stop => try starts.append(a, .{ .def = d, .spec = spec }),
                     .data => try member(a, &groups, .{ .def = d, .spec = spec }),
                 }
             }
         }
         std.mem.sort(Static, starts.items, {}, Static.less);
         self.starts = starts.items;
-        for (groups.values()) |*group| {
-            std.mem.sort(Static, group.items, {}, Static.less);
-            self.reserve(queue, group.items, coverage) catch |err| try failed(queue, coverage, group.items[0].def, err);
-        }
+        // A segment of the program's own has pages to itself, before all other data.
+        var own = false;
+        for (groups.keys(), groups.values()) |segment, *names| if (isOwn(segment)) {
+            own = true;
+            try queue.out.module.startSegment(a);
+            for (names.values()) |group| try self.join(queue, group, coverage);
+        };
+        if (own) try queue.out.module.startSegment(a);
+        for (groups.keys(), groups.values()) |segment, *names| if (!isOwn(segment)) {
+            for (names.values()) |group| try self.join(queue, group, coverage);
+        };
         for (texts.items) |x| {
             queue.out.at = x.def;
             self.fill(queue, x) catch |err| try failed(queue, coverage, x.def, err);
@@ -243,11 +251,20 @@ pub const Sections = struct {
         for (self.starts) |s| _ = self.functions(queue, s.def) catch |err| try failed(queue, coverage, s.def, err);
     }
 
-    const Groups = std.StringArrayHashMapUnmanaged(std.ArrayList(Static));
+    fn join(self: *Sections, queue: anytype, group: std.ArrayList(Static), coverage: ?*Coverage) !void {
+        std.mem.sort(Static, group.items, {}, Static.less);
+        self.reserve(queue, group.items, coverage) catch |err| try failed(queue, coverage, group.items[0].def, err);
+    }
+    fn isOwn(segment: S) bool {
+        return segment.len != 0 and !std.mem.eql(u8, segment, "__TEXT") and !std.mem.eql(u8, segment, "__DATA");
+    }
+
+    /// By segment, then by name.
+    const Groups = std.StringArrayHashMapUnmanaged(std.StringArrayHashMapUnmanaged(std.ArrayList(Static)));
     fn member(a: std.mem.Allocator, groups: *Groups, s: Static) !void {
         const to = s.spec.data;
-        const slot = try groups.getOrPut(a, try std.fmt.allocPrint(a, "{s},{s}", .{ to.segment, to.name }));
-        if (!slot.found_existing) slot.value_ptr.* = .empty;
+        const segment = try groups.getOrPutValue(a, to.segment, .empty);
+        const slot = try segment.value_ptr.getOrPutValue(a, to.name, .empty);
         try slot.value_ptr.append(a, s);
     }
 
@@ -339,13 +356,21 @@ pub const Sections = struct {
     /// argc, argv and the environment, which Apple's and GNU's loaders pass.
     pub const arguments = 3;
 
-    /// Calls what runs before `main`, with the arguments that the program's entry got.
+    /// Calls what runs before `main`, with the arguments that the program's entry got. Has `exit` call what runs after it:
+    /// the loader's own part of `exit` comes last too, as it was the first to register.
     pub fn enter(self: *const Sections, queue: anytype, b: *ssa.SsaBuilder, argc: ssa.ValueId, argv: ssa.ValueId) !void {
         if (self.starts.len == 0) return;
         // The environment follows the arguments and their null.
         const environment = try b.add(argv, try b.shl(try b.add(argc, try b.constU64(1)), try b.constU64(3)));
         const all = [arguments]ssa.ValueId{ argc, argv, environment };
-        for (self.starts) |s| for (try self.functions(queue, s.def)) |p| {
+        for (self.starts) |s| if (s.spec == .stop) for (try self.functions(queue, s.def)) |p| {
+            const instance = queue.ids.get(queue.pool.image(p.target).function.?) orelse return error.GapInstance;
+            if (queue.ts.items(queue.ts.get(instance.signature).sig.tys).len != 1) return error.GapLinkSection;
+            const register = try b.externAddr(try queue.out.module.internExternSym(queue.a, "__cxa_atexit"));
+            const none = try b.constU64(0);
+            _ = try b.callIndirect(register, .u64, &.{ try b.fnPtr(try instance.pointer()), none, none });
+        };
+        for (self.starts) |s| if (s.spec == .start) for (try self.functions(queue, s.def)) |p| {
             const instance = queue.ids.get(queue.pool.image(p.target).function.?) orelse return error.GapInstance;
             const count = queue.ts.items(queue.ts.get(instance.signature).sig.tys).len - 1;
             // Windows passes none.
@@ -371,7 +396,9 @@ test "rust.mono sections are read as each system's linker reads them" {
         .{ .os = .linux, .text = ".init_array", .name = "", .order = .{ .number = unordered } },
         .{ .os = .linux, .text = ".init_array.00099", .name = "", .order = .{ .number = 99 } },
         .{ .os = .linux, .text = ".init_array.late", .name = null },
-        .{ .os = .linux, .text = ".fini_array", .name = null },
+        .{ .os = .linux, .text = ".fini_array.7", .name = "", .order = .{ .number = 7 } },
+        .{ .os = .linux, .text = ".fini_arrays", .name = null },
+        .{ .os = .linux, .text = ".ctors", .name = null },
         .{ .os = .linux, .text = "linkme_X", .name = "linkme_X" },
         .{ .os = .windows, .text = ".CRT$XCU", .name = "", .order = .{ .text = "XCU" } },
         .{ .os = .windows, .text = ".CRT$XLB", .name = null },

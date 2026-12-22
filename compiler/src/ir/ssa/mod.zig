@@ -442,6 +442,15 @@ pub const Module = struct {
         return offset;
     }
 
+    /// What comes to lie in `globals` next gets pages that nothing else is on, as each of the program's own segments
+    /// needs, and __DATA after them.
+    pub fn startSegment(self: *Module, allocator: Allocator) !void {
+        const page = 16384;
+        const to = std.mem.alignForward(usize, @max(runtime_globals_size, self.globals.items.len), page);
+        if (to > NONE) return error.GlobalsTooLarge;
+        try self.globals.appendNTimes(allocator, 0, to - self.globals.items.len);
+    }
+
     /// Makes room for a section, all zeros, and returns where. Nothing else comes to lie in it.
     pub fn reserveSection(self: *Module, allocator: Allocator, wanted: Section) !u32 {
         var made = wanted;
