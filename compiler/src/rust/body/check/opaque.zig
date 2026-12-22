@@ -31,11 +31,22 @@ pub fn output(c: anytype, result: T, is_async: bool) anyerror!T {
     return error.MissingAsyncProjection;
 }
 
-pub fn constants(c: anytype, t: T) !T {
+/// A type as the body declares it, its constants and associated types computed.
+pub fn declared(c: anytype, t: T) !T {
     if (!c.ts.flags(t).has_alias) return t;
     var walk: Reveal(@TypeOf(c)) = .{ .c = c, .reveal = false };
     defer walk.cache.deinit(c.a);
-    return walk.visit(t);
+    const calls = @import("calls.zig");
+    var value = try walk.visit(t);
+    var s = @import("../../types/solve/root.zig").Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try calls.environment(c));
+    const mark = c.table.owed.items.len;
+    defer calls.place(c, mark, c.b.value);
+    // What only a bound knows stays an alias.
+    return switch ((try s.normalize(&value)).status) {
+        .yes => fold.erase(c.ts, value),
+        .no, .ambiguous => value,
+        .overflow => error.ObligationOverflow,
+    };
 }
 
 fn Reveal(comptime C: type) type {

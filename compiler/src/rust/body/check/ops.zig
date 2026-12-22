@@ -391,7 +391,7 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
                 var context: @import("../../items/context.zig").Context = .{};
                 break :blk try @import("../../items/lower.zig").constant(c.q, c.b.owner, &context, place_.node, .usize);
             };
-            const len = try @import("opaque.zig").constants(c, raw);
+            const len = try @import("opaque.zig").declared(c, raw);
             const elem = try c.expr(x.value, if (hint != null and hint.? == .array) hint.?.array.elem else null);
             return c.ts.make(.{ .array = .{ .elem = elem, .len = len } });
         },
