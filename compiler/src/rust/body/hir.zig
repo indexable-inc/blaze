@@ -217,8 +217,10 @@ pub const Body = struct {
     stmts: []const Stmt,
     field_inits: []const FieldInit,
     field_pats: []const FieldPat,
-    /// Backing words of `Range(Expr)`, `Range(Pat)` and `Range(Symbol)`.
+    /// Backing words of `Range(Expr)` and `Range(Pat)`.
     extra: []const u32,
+    /// Of `Range(Symbol)`.
+    fields: []const ids.Symbol = &.{},
     params: []const Pat,
     value: Expr,
     /// What each call could take for a `using` parameter; by call, then from the innermost scope out.
@@ -263,6 +265,7 @@ pub const Body = struct {
             Stmt => self.stmts[r.start..][0..r.len],
             FieldInit => self.field_inits[r.start..][0..r.len],
             FieldPat => self.field_pats[r.start..][0..r.len],
+            ids.Symbol => self.fields[r.start..][0..r.len],
             else => @ptrCast(self.extra[r.start..][0..r.len]),
         };
     }

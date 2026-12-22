@@ -109,6 +109,7 @@ fn load(a: A, io: Io, shared: ?*const Library, given: S, target: Target, workers
         settling = null;
     };
     if (lib) |l| if (l.dependencies) |d| if (d.refused) |err| try w.print("the dependencies are read again, because their image is refused: {t}\n", .{err});
+    if (lib) |l| if (l.dependencies) |d| for (d.bodies.refused, d.db.crates) |refused, c| if (refused) |err| try w.print("the bodies of {s} are checked again, because their file is refused: {t}\n", .{ c.options.name, err });
     const db = try a.create(session.Database);
     db.* = try p.front.queries(@intCast(workers.threadCount()));
     const built = now();

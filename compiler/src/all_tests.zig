@@ -104,6 +104,7 @@ comptime {
     _ = @import("ladder/steady.zig");
     _ = @import("ladder/system.zig");
     _ = @import("project/archives.zig");
+    _ = @import("project/bodies.zig");
     _ = @import("project/commands.zig");
     _ = @import("project/confined.zig");
     _ = @import("project/dependencies.zig");
@@ -296,6 +297,7 @@ comptime {
     _ = @import("rust/tests/mono/record.zig");
     _ = @import("rust/tests/mono/vectors.zig");
     _ = @import("rust/tests/nesting.zig");
+    _ = @import("rust/tests/portable.zig");
     _ = @import("rust/tests/programs.zig");
     _ = @import("rust/tests/recursion.zig");
     _ = @import("rust/tests/reuse.zig");
