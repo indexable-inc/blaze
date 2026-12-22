@@ -314,7 +314,8 @@ pub fn coherence(q: anytype, d: Def) Error!void {
 }
 
 fn specializes(q: anytype, child: Def, parent: Def) !bool {
-    return try specialize.order(q.query_scratch orelse q.types.allocator(), q.types.global, q, child, parent) == .yes;
+    var pair: specialize.Pair = .{ .child = child, .parent = parent };
+    return try specialize.order(q.query_scratch orelse q.types.allocator(), q.types.global, q, &pair) == .yes;
 }
 
 fn overrides(q: anytype, child: *const query.Impl, parent: Def, general: *const query.Impl) Error!void {

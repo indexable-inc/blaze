@@ -9,18 +9,40 @@ const ty = @import("../ty.zig");
 
 pub const Answer = enum { yes, no, unknown };
 
+/// A comparison in progress, under the ones whose conditions asked for it.
+pub const Pair = struct {
+    child: Def,
+    parent: Def,
+    above: ?*Pair = null,
+    /// The answer rests on a comparison further up that is not finished, so nothing may remember it.
+    cut: bool = false,
+
+    /// Whether this comparison is already in progress. Then the two have no order.
+    pub fn asked(p: *const Pair) bool {
+        var up = p.above;
+        while (up) |x| : (up = x.above) if (x.child == p.child and x.parent == p.parent) {
+            var between = p.above.?;
+            while (between != x) : (between = between.above.?) between.cut = true;
+            return true;
+        };
+        return false;
+    }
+};
+
 /// Whether everything that `child` covers is covered by `parent`, and not the
-/// other way round. The impls decide it, and no goal takes part.
-pub fn order(a: std.mem.Allocator, global: *ty.Global, q: anytype, child: Def, parent: Def) anyerror!Answer {
+/// other way round. The impls decide it, and the goal that asks takes no part.
+pub fn order(a: std.mem.Allocator, global: *ty.Global, q: anytype, pair: *Pair) anyerror!Answer {
+    const child = pair.child;
+    const parent = pair.parent;
     const types: ty.Types = .{ .global = global };
     const concrete = (try q.impl(child)).trait.?;
     const general = (try q.impl(parent)).trait.?;
     if (concrete.polarity != .positive or general.polarity != .positive) return .no;
     if (!types.flags(general.args).has_param) return .no;
     if (types.flags(general.args).has_alias or types.flags(concrete.args).has_alias) return .unknown;
-    const down = try implies(a, global, q, child, parent);
+    const down = try implies(a, global, q, child, parent, pair);
     if (down != .yes) return down;
-    return switch (try implies(a, global, q, parent, child)) {
+    return switch (try implies(a, global, q, parent, child, pair)) {
         .yes => .no,
         .no => .yes,
         .unknown => .unknown,
@@ -41,7 +63,7 @@ pub fn fresh(q: anytype, d: Def, table: *infer.Table) !ty.Term {
 
 // Keep the child parameters rigid. Proving overlap with both sides fresh
 // only shows that the intersection is nonempty.
-fn implies(a: std.mem.Allocator, global: *ty.Global, q: anytype, child: Def, parent: Def) anyerror!Answer {
+fn implies(a: std.mem.Allocator, global: *ty.Global, q: anytype, child: Def, parent: Def, pair: *Pair) anyerror!Answer {
     const concrete = (try q.impl(child)).trait.?;
     const general = (try q.impl(parent)).trait.?;
     var local: ty.Types.Local = undefined;
@@ -64,12 +86,13 @@ fn implies(a: std.mem.Allocator, global: *ty.Global, q: anytype, child: Def, par
     const env = try a.alloc(ty.Arg, facts.len);
     defer a.free(env);
     for (env, facts) |*arg, p| arg.* = .of(.ty, p);
-    // Terms of this table must not reach the cache of the goal that asks. It is too large for a deep stack.
+    // Never the cache of the goal that asks: this table keeps lifetimes that a body's table erases, its
+    // variables are its own, and a cut comparison answers for this chain only. Too large for a deep stack.
     const cache = try a.create(root.Cache);
     defer a.destroy(cache);
     cache.* = .{};
     var solver = root.Solver(@TypeOf(q)).init(q, &table, cache, try ts.list(env));
-    solver.ordering = true;
+    solver.ordering = pair;
     for (try q.predicates(parent)) |bound| {
         const goal = try fold.subst(ts, bound, args);
         switch (ts.tag(goal)) {

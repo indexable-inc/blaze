@@ -329,6 +329,9 @@ test "rust.body inference learns from every goal that has one answer" {
         \\ fn put<T,A,I>(v:&Vec<T>,i:I) where Vec<T>:Put<A,I>{} fn empty<T>()->Vec<T>{loop{}}
         \\ trait Any<A>{fn any(&self);} impl<T,A> Any<A> for Vec<T>{default fn any(&self){}} impl<T> Any<u8> for Vec<T>{fn any(&self){}} fn any<T,A>(v:Vec<T>) where Vec<T>:Any<A>{}
         \\ trait Two<A>{fn two(&self);} impl<T> Two<u8> for Vec<T>{default fn two(&self){}} impl<T> Two<u16> for Vec<T>{default fn two(&self){}} fn two<T,A>(v:Vec<T>) where Vec<T>:Two<A>{}
+        \\ trait Sib<A,U>{fn sib(&self);} impl<T> Sib<T,u8> for Vec<T>{fn sib(&self){}} impl<T> Sib<T,u16> for Vec<T>{fn sib(&self){}} impl<T,U> Sib<T,U> for Vec<T>{default fn sib(&self){}} fn sib<T,A,U>(v:Vec<T>,u:&U)->A where Vec<T>:Sib<A,U>{loop{}} fn blank<T>()->T{loop{}}
+        \\ trait Bis<A,U>{fn bis(&self);} impl<T,U> Bis<T,U> for Vec<T>{default fn bis(&self){}} impl<T> Bis<T,u8> for Vec<T>{fn bis(&self){}} impl<T> Bis<T,u16> for Vec<T>{fn bis(&self){}} fn bis<T,A,U>(v:Vec<T>,u:&U)->A where Vec<T>:Bis<A,U>{loop{}}
+        \\ trait Odd<A,U>{} impl<T> Odd<T,u8> for Vec<T>{} impl<T> Odd<u16,u16> for Vec<T>{} fn odd<T,A,U>(v:Vec<T>,u:&U)->A where Vec<T>:Odd<A,U>{loop{}}
         \\ trait Tag{type A;type B;} impl<T> Tag for Vec<T>{default type A=u32;default type B=u32;} impl<T:Copy> Tag for Vec<T>{default type A=u16;} impl Tag for Vec<u8>{}
         \\ trait Prim{type Raw;} impl<T> Prim for Own<T>{type Raw=T;} struct Cell<T>(T); struct Atom<T:Prim>(Cell<T::Raw>); struct Node{next:Atom<Own<Node>>} fn sized<T>(t:&T){}
         \\ fn last<U:Iterator>(l:Option<U::Item>,i:U)->Option<U::Item>{l} fn call<A,F:FnOnce<A>>(f:F,a:A)->F::Output{loop{}}
@@ -355,6 +358,9 @@ test "rust.body inference learns from every goal that has one answer" {
         "fn f<I:Len>(i:I)->Vec<I::Item>{let v=empty(); put(&v,i); v}",
         "fn f<T>(i:Own<T>)->Vec<T>{let v=empty(); put(&v,i); v}",
         "fn f(v:Vec<u8>){any::<u8,u8>(v)}",
+        // The impls agree on one argument while another is open, in either order of declaration.
+        "fn f(v:Vec<Flow<u8,u8>>)->(Option<u8>,u16){let u=blank(); let b=sib(v,&u).stop(); (b,u)}",
+        "fn f(v:Vec<Flow<u8,u8>>)->(Option<u8>,u16){let u=blank(); let b=bis(v,&u).stop(); (b,u)}",
         // An item that the chosen impl leaves out comes from the nearest one that has it.
         "fn f(a:<Vec<u8> as Tag>::A)->u16{a}",
         "fn f(b:<Vec<u8> as Tag>::B)->u32{b}",
@@ -367,6 +373,8 @@ test "rust.body inference learns from every goal that has one answer" {
     };
     const broken = [_][]const u8{
         "fn f(b:Bytes)->Vec<Option<u8>>{b.map(|_| Some(true)).collect()}",
+        // One of the impls says something else.
+        "fn f(v:Vec<Flow<u8,u8>>)->(Option<u8>,u8){let u=blank(); let b=odd(v,&u).stop(); (b,u)}",
         "fn f(b:Bytes){b.map(|_| None).collect::<Vec<_>>();}",
         "fn f(b:Bytes)->Vec<bool>{b.map(|x| x.into()).collect()}",
         "fn f(b:Bytes){b.map(|x| x.into()).collect::<Vec<_>>();}",
@@ -383,6 +391,53 @@ test "rust.body inference learns from every goal that has one answer" {
         errdefer std.debug.print("{s}\n", .{source});
         try std.testing.expectEqual(refused, try check(text) != null);
     };
+}
+
+test "rust.body impls that specialize one another settle what they agree on" {
+    const decl =
+        \\ #[lang="sized"] trait Sized{} trait It{type Item;} trait Tl:It{} trait Ra{} trait Rc:Ra{}
+        \\ struct Vec<T>(T); struct Into<T>(T); impl<T> It for Into<T>{type Item=T;} impl<T> Tl for Into<T>{}
+        \\ trait Ext<T,I>{fn ext(&mut self,i:I);} fn new<T>()->Vec<T>{loop{}}
+        \\ impl<T,I:It<Item=T>> Ext<T,I> for Vec<T>{default fn ext(&mut self,i:I){}}
+        \\ impl<T,I:Tl<Item=T>> Ext<T,I> for Vec<T>{default fn ext(&mut self,i:I){}}
+        \\ impl<T> Ext<T,Into<T>> for Vec<T>{fn ext(&mut self,i:Into<T>){}}
+        \\ struct Zip<A,B>(A,B); trait Z<A,B>{type Item;fn nth(&mut self)->Option<Self::Item>;fn sup(&mut self)->Option<Self::Item>;} enum Option<T>{Some(T),None}
+    ;
+    const zip =
+        \\ impl<A,B> Zip<A,B>{fn all(&mut self)->Option<(A::Item,B::Item)> where A:It,B:It{loop{}}}
+        \\ impl<A:It,B:It> Z<A,B> for Zip<A,B>{type Item=(A::Item,B::Item);default fn nth(&mut self)->Option<(A::Item,B::Item)>{self.all()} default fn sup(&mut self)->Option<(A::Item,B::Item)>{self.all()}}
+        \\ impl<A:Ra+It,B:Ra+It> Z<A,B> for Zip<A,B>{default fn nth(&mut self)->Option<Self::Item>{self.all()}}
+        \\ impl<A:Rc+It,B:Rc+It> Z<A,B> for Zip<A,B>{fn nth(&mut self)->Option<Self::Item>{self.all()}}
+    ;
+    for ([_]struct { []const u8, bool }{
+        .{ "fn f<T>(i:Into<T>)->Vec<T>{let mut v=new(); v.ext(i); v}", false },
+        .{ "fn f(i:Into<u8>)->Vec<u8>{let mut v=new(); v.ext(i); v}", false },
+        .{ "fn f(i:Into<u8>)->Vec<u16>{let mut v=new(); v.ext(i); v}", true },
+        .{ zip, false },
+    }) |case| {
+        const text = try std.mem.concat(std.testing.allocator, u8, &.{ case[0], decl });
+        defer std.testing.allocator.free(text);
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        try std.testing.expectEqual(case[1], try check(text) != null);
+    }
+}
+
+test "rust.body a condition says what an associated type in an impl's header is" {
+    const decl =
+        \\ #[lang="sized"] trait Sized{} trait To<U>{} trait P{type Item;} trait C<I>{type R;}
+        \\ trait Fold<T>{type Out;fn done(self)->Self::Out;} struct Fm<C,F,R>(C,F,R);
+        \\ impl<T,U:P,C:self::C<U::Item>,F:To<U>> Fold<T> for Fm<C,F,C::R>{type Out=C::R;fn done(self)->Self::Out{self.2}}
+    ;
+    for ([_]struct { []const u8, bool }{
+        .{ "", false },
+        .{ "struct N;struct G;struct K;impl P for N{type Item=u8;} impl To<N> for G{} impl C<u8> for K{type R=u16;} fn f(x:Fm<K,G,u16>)->u16{<Fm<K,G,u16> as Fold<u8>>::done(x)}", false },
+        .{ "struct N;struct G;struct K;impl P for N{type Item=u8;} impl To<N> for G{} impl C<u8> for K{type R=u16;} fn f(x:Fm<K,G,u32>)->u16{<Fm<K,G,u32> as Fold<u8>>::done(x)}", true },
+    }) |case| {
+        const text = try std.mem.concat(std.testing.allocator, u8, &.{ case[0], decl });
+        defer std.testing.allocator.free(text);
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        try std.testing.expectEqual(case[1], try check(text) != null);
+    }
 }
 
 test "rust.body an object with for<'a> takes what holds for every lifetime" {
@@ -459,6 +514,20 @@ test "rust.body coerce arms, operands and tuple parts to the type that is wanted
         errdefer std.debug.print("{s}\n", .{case[0]});
         try t.expectEqual(case[1], try check(case[0] ++ defs));
     }
+}
+
+test "rust.body a macro in a body names an associated type of the function's parameter" {
+    const defs = " #[lang=\"sized\"] trait S{} trait Ar{type I; type J:Ar;} fn size<T>()->usize{0} macro_rules! m{($($t:tt)*)=>{$($t)*}}";
+    inline for (.{
+        "fn f<A>()->usize where A:Ar{m!(size::<A::I>())}",
+        "struct V<A:Ar>(A); impl<A:Ar> V<A>{fn f()->usize{m!(size::<(A::I,<A::J as Ar>::I)>())}}",
+        "fn f<A:Ar>()->usize{m!(size::<<A as Ar>::J>())}",
+    }) |text| try std.testing.expectEqual(null, try check(text ++ defs));
+}
+
+test "rust.body a deref step that is not taken owes nothing" {
+    const defs = " #[lang=\"sized\"] trait S{} #[lang=\"deref\"] trait D{#[lang=\"deref_target\"] type Target:?S; fn deref(&self)->&Self::Target;} trait Ar{type I;} struct V<A:Ar>(A); impl<A:Ar> D for V<A>{type Target=[A::I]; fn deref(&self)->&[A::I]{loop{}}} impl<A:Ar> V<A>{fn new()->V<A>{loop{}} fn grow(&mut self,_:usize){}}";
+    try std.testing.expectEqual(null, try check("fn f<A:Ar>(n:usize)->V<A>{let mut v=V::new(); v.grow(n); v}" ++ defs));
 }
 
 test "rust.body find a method on an opaque type, and behind an associated type in its impl header" {
