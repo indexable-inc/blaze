@@ -278,6 +278,10 @@ pub fn program(a: A, io: Io, home: S, target: Target, db: *session.Database, roo
         try missing(a, target, db, root, workers, w, product.fault orelse @errorName(err), stopped);
         return null;
     };
+    if (try mono.unlinked(product.module.extern_syms.items)) |import| {
+        try w.print("not built: `{s}`: `{s}` is in the library {s}, which cannot be linked yet\n", .{ root.options.name, import.name, import.library.? });
+        return null;
+    }
     const lowered = now();
     var hits: usize = 0;
     const image = try mono.native.compile(a, io, home, target, &product.module, &hits);
