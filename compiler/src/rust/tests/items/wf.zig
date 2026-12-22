@@ -163,6 +163,11 @@ test "rust.items a method of an impl serves wherever the trait's is called" {
         .{ "trait D{type O;fn m(self)->Self::O;} struct S<X>(X); struct M<'o,X>(&'o mut S<X>); impl<'o,X:'o> D for M<'o,X>{type O=&'o mut S<X>;fn m(self)->&'o mut S<X>{loop{}}}", null },
         .{ "struct C; impl C{const M:usize=1;} struct S<X>{a:&'static [u8;C::M],p:X}", null },
         .{ "struct S<X>{a:&'static [X;1]}", "E0310" },
+        // What the fields of a type need counts for whoever names it, also through types that hold each other.
+        .{ "struct S<X>{a:C<'static,X>} struct C<'a,X>{a:E<'a,X>} struct E<'a,X>{a:&'a X}", "E0310" },
+        .{ "struct S<X>{a:C<'static,X>} struct C<'a,X>{a:&'a E<'a,X>} struct E<'a,X>{a:&'a C<'a,X>,b:&'a X}", "E0310" },
+        .{ "struct S<'b,X>{a:C<'b,X>} struct C<'a,X>{a:&'a E<'a,X>} struct E<'a,X>{a:&'a C<'a,X>,b:&'a X}", null },
+        .{ "struct S<X>{a:C<'static,X>} struct C<'a,X>{a:&'a u8,b:X}", null },
         .{ "trait Y<'a>:'static{} trait N<X:'static>{} impl<X:for<'a> Y<'a>> N<X> for u8{}", null },
         .{ "trait Y<'a>{} trait N<X:'static>{} impl<X:for<'a> Y<'a>> N<X> for u8{}", "E0310" },
         .{ "trait Y<'a>:'a{} trait N<X:'static>{} impl<X:for<'a> Y<'a>> N<X> for u8{}", null },

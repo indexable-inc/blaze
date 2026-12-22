@@ -13,14 +13,14 @@ const Def = @import("../ids.zig").Def;
 const A = std.mem.Allocator;
 const parking = std.Io.Threaded.global_single_threaded.io();
 
-pub const Topic = enum { generics, identity, param, predicates, superPredicates, itemBounds, typeOf, signature, callable, coroutine, suspended, revealed, adt, trait, impl, closures, scalar, unsizedTail, inert, objectSafe, checked, graph, graphInConst };
+pub const Topic = enum { generics, identity, param, predicates, superPredicates, itemBounds, typeOf, signature, callable, coroutine, suspended, revealed, adt, trait, impl, closures, scalar, inferredOutlives, unsizedTail, inert, objectSafe, checked, graph, graphInConst };
 /// What the table holds for each topic.
 pub fn Answer(comptime topic: Topic) type {
     return switch (topic) {
         .generics => query.Generics,
         .identity => ty.List,
         .param => ty.Term,
-        .predicates, .superPredicates, .itemBounds => []const ty.Pred,
+        .predicates, .superPredicates, .itemBounds, .inferredOutlives => []const ty.Pred,
         .typeOf, .revealed => ty.Ty,
         .signature => query.Signature,
         .callable => query.Callable,

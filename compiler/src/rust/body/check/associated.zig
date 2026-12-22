@@ -554,9 +554,9 @@ fn chain(c: anytype, e: Expr, p: *const hir.Path, names: []const ids.Symbol) !Ba
             const self: Base = .{ .raw = try c.lowered(q.self, null), .ty = c.ty_nodes[@backingInt(q.self)] };
             const args = try calls.freshArgs(c, q.trait);
             if (!try eq(&c.table, c.ts.items(args)[0].term(), self.ty)) return error.TraitSubject;
-            try c.annotate(try supplied(c, e, q.trait, args, q.args orelse &none, .defaults), .{ .args = e });
             trait = .{ .def = q.trait, .args = args };
-            named = .{ .def = q.trait, .args = try replaced(c, args, &.{.of(.ty, self.raw)}) };
+            // The path ends at an item of another type, whose own arguments these are not.
+            named = .{ .def = q.trait, .args = try replaced(c, try supplied(c, e, q.trait, args, q.args orelse &none, .defaults), &.{.of(.ty, self.raw)}) };
             break :blk self;
         },
         else => blk: {

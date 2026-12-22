@@ -146,7 +146,6 @@ pub fn Constraints(comptime Q: type) type {
         goals: IdMap(T, void) = .empty,
         autos: IdMap(T, bool) = .empty,
         /// Structs whose fields `implied` has read.
-        read_fields: IdMap(T, void) = .empty,
         budget: u32 = 1 << 16,
         /// Some promise is missing. A failure is then no proof that the body is wrong.
         vague: bool = false,
@@ -1350,6 +1349,10 @@ pub fn Constraints(comptime Q: type) type {
                     };
                     try s.prove(goal, depth);
                 }
+                switch (s.q.kind(d)) {
+                    .struct_, .enum_, .union_ => for (try s.q.inferredOutlives(d)) |pred| try s.prove(try fold.subst(s.ts, pred, args), depth),
+                    else => {},
+                }
                 if (s.q.kind(d) == .trait) {
                     try s.prove(try s.traitGoal(d, try query.front(s.q, s.ts, d, args)), depth);
                 }
@@ -2368,21 +2371,12 @@ pub fn Constraints(comptime Q: type) type {
                     try s.implied(v.ty, depth);
                 },
                 .adt => |v| {
-                    if (!bound) for (try s.q.predicates(v.def)) |p| switch (s.ts.get(try fold.subst(s.ts, p, v.args))) {
+                    if (!bound) for ([_][]const T{ try s.q.predicates(v.def), try s.q.inferredOutlives(v.def) }) |list| for (list) |p| switch (s.ts.get(try fold.subst(s.ts, p, v.args))) {
                         .outlives_region => |x| if (x.regions == 0) try s.known.append(s.a, .{ .at = s.at, .from = try s.free(x.a), .to = try s.free(x.b) }),
                         .outlives_ty => |x| if (x.regions == 0) try s.promise(try s.land(x.ty, .unknown), try s.free(x.region), 0),
                         else => {},
                     };
                     for (s.ts.items(v.args)) |arg| try s.implied(arg.term(), depth);
-                    // A bound that a field needs is not written, unless it is `'static`.
-                    if (s.ts.items(v.args).len < 2 or !s.ts.flags(v.args).has_infer) return;
-                    if ((try s.read_fields.getOrPut(s.a, t)).found_existing) return;
-                    for ((try s.q.adt(v.def)).variants) |variant| for (variant.fields) |f| {
-                        const written = try fold.subst(s.ts, try s.q.typeOf(f), v.args);
-                        try s.implied(written, depth);
-                        const valued = try s.land(written, .unknown);
-                        if (valued != written) try s.implied(valued, depth);
-                    };
                 },
                 .list => |args| for (args) |arg| try s.implied(arg.term(), depth),
                 .tuple => |v| try s.implied(v.elems, depth),

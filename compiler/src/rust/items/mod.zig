@@ -391,6 +391,10 @@ pub fn Database(comptime Names: type) type {
             pub fn adt(q: *Q, d: Def) Error!*const query.Adt {
                 return (try cache.ask(q, d, .adt, @import("data.zig").adt));
             }
+            /// The outlives bounds of type `d` that its fields imply and nobody wrote.
+            pub fn inferredOutlives(q: *Q, d: Def) Error![]const ty.Pred {
+                return (try cache.ask(q, d, .inferredOutlives, @import("outlives.zig").inferred)).*;
+            }
             pub fn unsizedTail(q: *Q, d: Def) Error!bool {
                 return (try cache.ask(q, d, .unsizedTail, @import("tail.zig").unsizedTail)).*;
             }
