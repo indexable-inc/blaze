@@ -5,6 +5,7 @@ const body = @import("../rust/body/mod.zig");
 const now = @import("../accel/platform.zig").now;
 const A = std.mem.Allocator;
 const ladder = @import("mod.zig");
+const Meter = @import("meter.zig").Meter;
 
 pub const Counts = struct {
     functions: u64 = 0,
@@ -16,6 +17,7 @@ pub const Counts = struct {
     bytes: u64 = 0,
     lines: u64 = 0,
     ns: u64 = 0,
+    instructions: u64 = 0,
     success_ns: u64 = 0,
     faults: std.StringArrayHashMapUnmanaged(usize) = .empty,
     snippets: std.StringArrayHashMapUnmanaged(Example) = .empty,
@@ -36,11 +38,6 @@ pub const Counts = struct {
             if (x.left.len != 0) try w.writeByte(']');
             try w.writeByte('\n');
         }
-    }
-
-    fn record(self: *Counts, keep: A, d: rust.ids.Def, reason: Str, x: Example) !void {
-        const line = x.text[0 .. std.mem.indexOfScalar(u8, x.text, '\n') orelse x.text.len];
-        try self.every.append(keep, try std.fmt.allocPrint(keep, "{x:0>12} {s} {s}:{d}: {s} [{s} / {s}]", .{ d.raw(), reason, x.path, x.line, line, x.left, x.right }));
     }
 
     fn note(self: *Counts, keep: A, reason: Str, x: Example) !void {
@@ -64,7 +61,7 @@ pub const Counts = struct {
     }
 
     pub fn add(self: *Counts, other: Counts) void {
-        inline for (.{ "functions", "checked", "no_call", "initializers", "initialized", "checked_no_call", "bytes", "lines", "ns", "success_ns" }) |f| @field(self, f) += @field(other, f);
+        inline for (.{ "functions", "checked", "no_call", "initializers", "initialized", "checked_no_call", "bytes", "lines", "ns", "instructions", "success_ns" }) |f| @field(self, f) += @field(other, f);
     }
 
     pub fn join(self: *Counts, keep: A, part: *const Counts) !void {
@@ -350,7 +347,11 @@ fn one(fault: *?rust.typed.Fault, a: A, ts: ty.Types, q: *DB.Worker, root: *cons
     const start = now();
     var h: rust.hir.Body = undefined;
     const t = blk: {
-        defer r.bodies.ns += now() - start;
+        const meter = Meter.start(.thread);
+        defer {
+            r.bodies.ns += now() - start;
+            r.bodies.instructions += meter.spent();
+        }
         h = try body.lower(a, root, d, root.symbols);
         break :blk try body.checkCached(a, ts, q, &h, root.options.edition, cache);
     };

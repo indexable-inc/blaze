@@ -1,11 +1,11 @@
-"""python3 src/rust/flow/oracle.py checks the source column of test.zig."""
+"""python3 src/rust/flow/oracle.py checks the source column of tests/flow.zig."""
 from pathlib import Path
 import json
 import re
 import subprocess
 import tempfile
 
-fixtures = Path(__file__).with_name("test.zig").read_text()
+fixtures = (Path(__file__).parents[1] / "tests/flow.zig").read_text()
 cases = re.findall(r'\.\{ \.\w+, "(fn f(?:[^"\\]|\\.)+)", (\d+), (\d+) \}', fixtures)
 executed = re.search(r"sources\(true.*?\n    \}\);", fixtures, re.S).group()
 cases.extend((source, "0", result) if source.startswith("fn f()") and f'"{source}"' in executed else (source, result, None) for source, result in re.findall(

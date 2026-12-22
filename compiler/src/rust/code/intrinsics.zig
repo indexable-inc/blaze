@@ -194,8 +194,8 @@ pub fn evaluate(f: *eval.Frame, binding: Binding, dest: eval.Slot, args: []const
             const x = try f.pointerOperand(args[0]);
             const y = try f.pointerOperand(args[1]);
             const size = (try f.shape(try counted(f.ts, f.table, dest.t, x.t, y.t))).size;
-            const p = try f.mem.readPointer(x.address, 8);
-            const q = try f.mem.readPointer(y.address, 8);
+            const p = try f.mem.readPointer(x.address, x.by(8));
+            const q = try f.mem.readPointer(y.address, y.by(8));
             if (p.id != q.id) return error.UnrelatedPointers;
             const bytes = @as(i128, p.offset) - q.offset;
             if (size == 0 or @rem(bytes, size) != 0 or (bytes < 0 and dest.t == Ty.prim(.usize))) return error.InvalidPointerDistance;
@@ -225,12 +225,12 @@ pub fn evaluate(f: *eval.Frame, binding: Binding, dest: eval.Slot, args: []const
             const x = try f.pointerOperand(args[0]);
             // An assignment checks the type of a stored value.
             const elem = try accessed(f.ts, f.table, op, dest.t, args.len, x.t, if (loads(op)) dest.t else null);
-            const at = try f.mem.readPointer(x.address, 8);
+            const at = try f.mem.readPointer(x.address, x.by(8));
             try f.consume(args[0], x);
             const info = try f.shape(elem);
             const alignment = if (op == .volatile_load or op == .volatile_store) info.alignment else 1;
             try f.charge(info.size);
-            if (loads(op)) return f.mem.copy(dest.address, at, info.size, alignment, false);
+            if (loads(op)) return f.mem.copy(dest.address, at, info.size, dest.by(alignment), false);
             const value: eval.Slot = .{ .address = try f.mem.alloc(f.a, info.size, info.alignment), .t = elem };
             try f.assign(value, .{ .use = args[1] });
             try f.mem.copy(at, value.address, info.size, alignment, false);
@@ -304,7 +304,7 @@ fn evalLanes(f: *eval.Frame, op: Op, dest: eval.Slot, args: []const g.Operand) !
     for (bytes[0..n], 0..) |*v, i| v.* = @intCast(try f.mem.read(try f.mem.offset(src.address, @intCast(i)), 1, 1));
     try f.consume(args[0], src);
     if (op == .widen_add_pairs) {
-        for (0..8) |i| try f.mem.write(try f.mem.offset(dest.address, @intCast(i * 2)), 2, 2, @as(u16, bytes[2 * i]) + bytes[2 * i + 1]);
+        for (0..8) |i| try f.mem.write(try f.mem.offset(dest.address, @intCast(i * 2)), 2, dest.by(2), @as(u16, bytes[2 * i]) + bytes[2 * i + 1]);
     } else {
         var result: u32 = 0;
         for (bytes, 0..) |byte, i| result |= @as(u32, byte >> 7) << @intCast(i);

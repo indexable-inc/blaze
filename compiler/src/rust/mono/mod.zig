@@ -109,7 +109,7 @@ const Constants = struct {
         const value = try fold.mapChildren(q.ts, t, self);
         if (q.ts.tag(value) != .ct_unevaluated) return value;
         const ct = q.ts.get(value).ct_unevaluated;
-        const key: Item = .{ .def = ct.def, .args = try fold.erase(q.ts, ct.args) };
+        const key: Item = .{ .def = ct.def, .args = try fold.eraseAll(q.ts, ct.args) };
         return q.structural(key);
     }
 };
@@ -188,6 +188,8 @@ pub const Queue = struct {
     /// Null while the body is being checked. A constant inside it re-enters
     /// `graph` and may grow this map, so a finished body has its own address.
     checked: IdMap(Def, ?*const Checked) = .empty,
+    /// Where checked bodies live when `scratch` is reset between batches.
+    kept: ?A = null,
     pool: code.constants.Pool,
     solve_cache: types.solve.Cache = .{},
     records: code.records_api.Table = .empty,
@@ -404,7 +406,7 @@ pub const Queue = struct {
         var result = if (args == T.no_args) term else try fold.subst(ts, term, args);
         const open = ts.flags(result);
         if (open.has_param or open.has_infer or open.has_placeholder) {
-            result = try fold.erase(ts, result);
+            result = try fold.eraseAll(ts, result);
             const left = ts.flags(result);
             if (left.has_param or left.has_infer or left.has_placeholder) return error.GapOpenInstance;
         }
@@ -426,7 +428,7 @@ pub const Queue = struct {
             var solver = types.solve.Solver(*DB.Worker).init(self.q, &table, &self.solve_cache, T.no_args);
             if ((try solver.normalize(&result)).status != .yes or result == before) return error.GapInstanceNormalization;
         }
-        result = try fold.erase(ts, result);
+        result = try fold.eraseAll(ts, result);
         const f = ts.flags(result);
         if (f.has_err or f.has_infer or f.has_placeholder or f.has_param) return error.GapOpenInstance;
         if (f.has_alias) return error.GapInstanceNormalization;
@@ -564,7 +566,7 @@ pub const Queue = struct {
         q.current = d.owner();
         try self.checked.put(self.a, d, null);
         errdefer _ = self.checked.remove(d);
-        const keep = if (self.arena != null) self.a else self.scratch;
+        const keep = self.kept orelse if (self.arena != null) self.a else self.scratch;
         const h = bodies.lower(keep, home, d, home.symbols) catch |err| return self.refused(.bodies, err);
         const t = bodies.checkCached(keep, self.ts, q, &h, home.options.edition, &self.solve_cache) catch |err| return self.refused(.bodies, err);
         if (t.faults.len != 0) {
@@ -676,7 +678,14 @@ pub const Queue = struct {
         }
         for (g.blocks) |block| for (try code.range(cfg.Statement, g.statements, block.statements), block.statements.start..) |stmt, i| {
             if (stmt != .assign) continue;
-            const r = stmt.assign.value;
+            var r = stmt.assign.value;
+            if (r == .cast and r.cast.kind == .closure_fn) {
+                const key = try @import("callable.zig").pointed(self, try cfg.operandType(self.ts, g.locals, g.projections, r.cast.value), r.cast.ty);
+                r.cast.kind = .reify_fn;
+                r.cast.value = .{ .constant = .{ .ty = key, .value = .zero_sized } };
+                statements[i].assign.value = r;
+                if (self.program == null) try self.demand(key, depth + 1);
+            }
             if (r == .cast and r.cast.kind == .reify_fn and self.program == null) {
                 const item = try cfg.operandType(self.ts, g.locals, g.projections, r.cast.value);
                 try self.addressed(item, depth + 1);
@@ -695,7 +704,7 @@ pub const Queue = struct {
             if (self.ts.tag(object) == .dynamic and seen != plain) return error.GapWitnessObject;
             try self.dispatch.vtable(self, try places.pointee(self.ts, plain), object, depth);
         };
-        var rewrite: intrinsics.Rewrite = .{ .a = self.scratch, .ts = self.ts, .b = &g, .blocks = blocks };
+        var rewrite: intrinsics.Rewrite = .{ .a = self.scratch, .ts = self.ts, .b = &g, .blocks = blocks, .depth = depth };
         try @import("coerce.zig").structs(self, &rewrite, depth);
         for (blocks, 0..) |*block, i| {
             if (block.terminator != .call) continue;
@@ -751,16 +760,26 @@ pub const Queue = struct {
                     } else try self.evaluate(key);
                 },
                 .static => |d| try self.bind(d, depth),
-                .bytes => |lit| {
-                    const image = self.pool.literals.get(lit) orelse try self.pool.literal(lit, self.q.text(lit.text));
-                    if (self.program == null and self.pool.image(image).home == null) try self.pool.place(image, false);
-                },
+                .bytes => |lit| try self.hold(lit),
                 .term, .zero_sized => {},
             }
             // Functions lower in parallel and cannot add data.
             if (self.program == null) try self.pool.reach(self.ts, out);
         }
         return out;
+    }
+
+    fn hold(self: *Queue, lit: @FieldType(@FieldType(cfg.Constant, "value"), "bytes")) !void {
+        const image = self.pool.literals.get(lit) orelse try self.pool.literal(lit, self.q.text(lit.text));
+        if (self.program == null and self.pool.image(image).home == null) try self.pool.place(image, false);
+    }
+
+    /// A `&'static str`, of type `t`, that no source spells.
+    pub fn string(self: *Queue, text: []const u8, t: T) !cfg.Operand {
+        const k: cfg.Constant = .{ .ty = t, .value = .{ .bytes = .{ .text = try self.q.symbol(text), .kind = .str } } };
+        try self.hold(k.value.bytes);
+        if (self.program == null) try self.pool.reach(self.ts, k);
+        return .{ .constant = k };
     }
 
     fn options(self: *Queue, job: Job) calls.Options {
@@ -837,6 +856,12 @@ pub const Queue = struct {
         var arena = std.heap.ArenaAllocator.init(backing);
         defer arena.deinit();
         self.scratch = arena.allocator();
+        // Every instance of a function has the same checked body, so those outlive a batch, up to a limit.
+        var bodies_arena = std.heap.ArenaAllocator.init(backing);
+        defer bodies_arena.deinit();
+        self.kept = bodies_arena.allocator();
+        defer self.kept = null;
+        defer self.checked.clearRetainingCapacity();
         self.q.query_scratch = backing;
         for (root.rows.items(.kind), 0..) |kind, i| {
             if (kind != .fn_ and kind != .assoc_fn) continue;
@@ -852,7 +877,11 @@ pub const Queue = struct {
         const ready = try self.a.alloc(usize, @max(1, lanes * 4));
         var i: usize = 0;
         while (i < self.jobs.items.len) {
-            self.checked.clearRetainingCapacity();
+            if (bodies_arena.queryCapacity() > 64 << 20) {
+                // An entry must not outlive the memory it points to.
+                self.checked.clearRetainingCapacity();
+                _ = bodies_arena.reset(.free_all);
+            }
             _ = arena.reset(.{ .retain_with_limit = 1 << 20 });
             var count: usize = 0;
             const limit = @min(i + ready.len, self.jobs.items.len);

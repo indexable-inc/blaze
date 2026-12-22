@@ -76,6 +76,31 @@ fn changed(old: *const ledger.Root, marks: *const Marks, row: ledger.Row) ?Chang
     return if (row.mark == .blocked) .waits else .lost;
 }
 
+/// Instructions per rung over the crates that both scores measured. More for the same units is named but fails nothing.
+fn work(w: *Io.Writer, old: *const ledger.Table, new: *const ledger.Table) !void {
+    for (std.enums.values(Rung)) |rung| {
+        var sums: [2]ledger.Cell = @splat(.{});
+        for (std.enums.values(ledger.Group)) |group| for (old.getPtrConst(group).keys(), old.getPtrConst(group).values()) |name, *before| {
+            const after = new.getPtrConst(group).getPtr(name) orelse continue;
+            const cells = [_]ledger.Cell{ before.cells.get(rung), after.cells.get(rung) };
+            if (cells[0].instructions == 0 or cells[1].instructions == 0) continue;
+            for (&sums, cells) |*sum, c| inline for (.{ "done", "total", "instructions" }) |f| {
+                @field(sum, f) += @field(c, f);
+            };
+        };
+        const a, const b = sums;
+        if (a.instructions == 0) continue;
+        const from: f64 = @floatFromInt(a.instructions);
+        const to: f64 = @floatFromInt(b.instructions);
+        const percent = (to / from - 1) * 100;
+        const same = a.done == b.done and a.total == b.total;
+        try w.print("instructions {t}: {d:.1} G -> {d:.1} G, {s}{d:.1}%", .{ rung, from / 1e9, to / 1e9, if (percent >= 0) "+" else "", percent });
+        if (!same) try w.print(" ({d}/{d} -> {d}/{d} units)", .{ a.done, a.total, b.done, b.total });
+        if (same and percent > 5) try w.writeAll(" SLOWER for the same units");
+        try w.writeByte('\n');
+    }
+}
+
 /// True when anything got worse.
 pub fn print(a: A, w: *Io.Writer, old: *const ledger.Table, new: *const ledger.Table) !bool {
     var clusters: std.StringArrayHashMapUnmanaged(Cluster) = .empty;
@@ -129,6 +154,7 @@ pub fn print(a: A, w: *Io.Writer, old: *const ledger.Table, new: *const ledger.T
         totals.getPtr(c.change).* += c.n;
         try c.print(w);
     }
+    try work(w, old, new);
     try w.print("compare: {d} lost, {d} gap->wrong, {d} waiting on those, {d} gone, {d} crates unloaded; {d} newly ok\n", .{ totals.get(.lost), totals.get(.accused), totals.get(.waits), gone, unloaded, gained });
     return clusters.count() != 0 or gone != 0 or unloaded != 0;
 }
@@ -172,5 +198,29 @@ test "rust.session compare names each lost function once and by its cause" {
         try t.expectEqual(case[1], try print(a, &out.writer, &tables[0], &tables[1]));
         for (case[2]) |text| try t.expect(std.mem.indexOf(u8, out.written(), text) != null);
         for (case[3]) |text| try t.expect(std.mem.indexOf(u8, out.written(), text) == null);
+    }
+}
+
+test "rust.session compare names a rung that needs more instructions for the same units" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]struct { u64, u64, S }{
+        .{ 4, 2_120_000_000, "instructions code: 2.0 G -> 2.1 G, +6.0% SLOWER for the same units\n" },
+        .{ 4, 1_500_000_000, "instructions code: 2.0 G -> 1.5 G, -25.0%\n" },
+        .{ 5, 3_000_000_000, "instructions code: 2.0 G -> 3.0 G, +50.0% (4/9 -> 5/9 units)\n" },
+        .{ 4, 0, "" },
+    }) |case| {
+        var tables: [2]ledger.Table = @splat(.initFill(.empty));
+        for (&tables, [_]u64{ 4, case[0] }, [_]u64{ 2_000_000_000, case[1] }) |*table, done, instructions| {
+            var root: ledger.Root = .{ .dir = "/x/c" };
+            root.cells.getPtr(.names).measured = true;
+            root.cells.getPtr(.code).* = .{ .measured = true, .done = done, .total = 9, .instructions = instructions };
+            try table.getPtr(.corpus).put(a, "c", root);
+        }
+        var out = Io.Writer.Allocating.init(a);
+        try t.expect(!try print(a, &out.writer, &tables[0], &tables[1]));
+        try t.expectEqualStrings(case[2], out.written()[0..std.mem.indexOf(u8, out.written(), "compare: ").?]);
     }
 }

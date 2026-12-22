@@ -211,6 +211,12 @@ pub const Types = struct {
         return @bitCast(self.words(t)[0]);
     }
 
+    /// The type whose bits a value has. A pattern only says which of them occur, and that is in the layout.
+    pub fn bare(self: Types, t: Term) Term {
+        var at = t;
+        while (self.tag(at) == .pattern) at = self.get(at).pattern.ty;
+        return at;
+    }
     pub fn tag(self: Types, t: Term) Tag {
         return @fromBackingInt(self.flags(t).tag);
     }

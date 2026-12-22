@@ -74,7 +74,7 @@ pub const Functions = struct {
             slot.value_ptr.* = p;
             try f.by_address.put(frame.a, p.id, item);
         }
-        try frame.mem.writePointer(dst.address, 8, slot.value_ptr.*);
+        try frame.mem.writePointer(dst.address, dst.by(8), slot.value_ptr.*);
     }
     pub fn callee(f: *Functions, frame: *eval.Frame, op: g.Operand) !ty.Ty {
         const src = switch (op) {
@@ -89,7 +89,7 @@ pub const Functions = struct {
             return src.t;
         }
         if (frame.ts.tag(src.t) != .fn_ptr) return error.GapCallee;
-        const ptr = try frame.mem.readPointer(src.address, 8);
+        const ptr = try frame.mem.readPointer(src.address, src.by(8));
         if (ptr.offset != 0) return error.InvalidFunctionAddress;
         try frame.consume(op, src);
         return f.by_address.get(ptr.id) orelse error.InvalidFunctionAddress;
