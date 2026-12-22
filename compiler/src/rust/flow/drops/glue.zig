@@ -26,10 +26,11 @@ const Plan = struct {
     method: ?struct { callee: ty.Ty, receiver: ty.Ty } = null,
     fields: g.Range = .{},
     tag: ?ty.Ty = null,
+    array: ?struct { elem: ty.Ty, len: ty.Const } = null,
     calls: u32 = 0,
     height: usize = 0,
     fn empty(p: Plan) bool {
-        return p.method == null and p.fields.len == 0;
+        return p.method == null and p.fields.len == 0 and p.array == null;
     }
 };
 
@@ -94,13 +95,10 @@ const Glue = struct {
                 if (n != .ct_int) return error.GapDropArrayLength;
                 const count = n.ct_int;
                 if (count.w0 | count.w1 | count.w2 | count.w3 != 0 and !(try s.plan(solver, array.elem, depth + 1)).empty()) {
-                    if (count.w1 | count.w2 | count.w3 != 0 or count.w0 > 1024) return error.GapArrayDropLoop;
-                    p.fields = try s.reserve(count.w0);
-                    p.fields.len = count.w0;
-                    for (0..count.w0) |i| s.fields.items[p.fields.start + i] = .{
-                        .projection = .{ .constant_index = .{ .offset = @intCast(i), .min_len = count.w0, .from_end = false } },
-                        .t = array.elem,
-                    };
+                    if (count.w2 | count.w3 != 0) return error.GapDropArrayLength;
+                    p.array = .{ .elem = array.elem, .len = array.len };
+                    p.height = s.plans.get(array.elem).?.?.height + 1;
+                    if (p.height >= 96) return error.GapDropGlueDepth;
                 }
             },
             .adt => |adt| blk: {
@@ -139,7 +137,7 @@ const Glue = struct {
         }
         // A compact type DAG can describe an exponentially large unrolled
         // ladder. Bound expansion before reserving any call blocks.
-        p.calls = @intFromBool(p.method != null);
+        p.calls = if (p.array) |arr| s.plans.get(arr.elem).?.?.calls else @intFromBool(p.method != null);
         for (s.fields.items[p.fields.start..][0..p.fields.len]) |child| {
             const nested = s.plans.get(child.t).?.?;
             p.height = @max(p.height, nested.height + 1);
@@ -205,10 +203,60 @@ const Glue = struct {
         };
     }
 
+    fn literal(s: *Glue, n: u32) !g.Operand {
+        const v = try s.ts.make(.{ .ct_int = .{ .ty = .usize, .w0 = n, .w1 = 0, .w2 = 0, .w3 = 0 } });
+        return .{ .constant = .{ .ty = .usize, .value = .{ .term = v } } };
+    }
+
+    fn write(s: *Glue, dest: g.Place, value: g.Rvalue, o: Origin) !g.Range {
+        const at = s.statements.items.len;
+        try s.statements.append(s.a, .{ .assign = .{ .place = dest, .value = value } });
+        try s.origins.append(s.a, o);
+        return .{ .start = @intCast(at), .len = 1 };
+    }
+
+    const Loop = struct { head: g.Block, step: g.Block };
+    fn loop(s: *Glue, cursor: g.Place, current: g.Place, len: ty.Const, done: g.Block, o: Origin, cleanup: bool) !Loop {
+        // Advance before calling the element destructor. Its unwind edge
+        // resumes at the next element even if the first call panics.
+        const index: g.Operand = .{ .copy = cursor };
+        var step_range = try s.write(current, .{ .use = index }, o);
+        _ = try s.write(cursor, .{ .binary = .{ .op = .add, .lhs = index, .rhs = try s.literal(1) } }, o);
+        step_range.len = 2;
+        const step = try s.block(.unreachable_, step_range, o, cleanup);
+        const more = g.Place.of(try s.temp(.bool, o));
+        const cond = try s.write(more, .{ .binary = .{ .op = .lt, .lhs = index, .rhs = .{ .constant = .{ .ty = .usize, .value = .{ .term = len } } } } }, o);
+        const at = s.targets.items.len;
+        try s.targets.append(s.a, .{ .value = 1, .block = step });
+        const head = try s.block(.{ .switch_int = .{ .value = .{ .copy = more }, .ty = .bool, .targets = .{ .start = @intCast(at), .len = 1 }, .otherwise = done } }, cond, o, cleanup);
+        return .{ .head = head, .step = step };
+    }
+
+    fn arrayLoop(s: *Glue, elem: ty.Ty, len: ty.Const, l: g.Local, path: *std.ArrayList(g.Projection), tail: Tail, source: g.BlockInfo, earlier: bool) anyerror!Tail {
+        const o = source.origin;
+        const cursor = g.Place.of(try s.temp(.usize, o));
+        const current = g.Place.of(try s.temp(.usize, o));
+        const main = try s.loop(cursor, current, len, tail.target, o, source.cleanup);
+        const cleanup = if (source.cleanup) null else try s.cleanupTail(tail.unwind, o);
+        const panic = if (cleanup) |dest| try s.loop(cursor, current, len, dest, o, true) else null;
+        try path.append(s.a, .{ .index = current.local });
+        const element = try s.ladder(elem, l, path, .{ .target = main.head, .unwind = if (panic) |u| .{ .cleanup = u.head } else tail.unwind }, source, panic != null);
+        _ = path.pop();
+        s.blocks.items[@backingInt(main.step)].terminator = .{ .goto = element.target };
+        const zero: g.Rvalue = .{ .use = try s.literal(0) };
+        var result = Tail{ .target = try s.block(.{ .goto = main.head }, try s.write(cursor, zero, o), o, source.cleanup), .unwind = tail.unwind };
+        if (panic) |u| {
+            s.blocks.items[@backingInt(u.step)].terminator = .{ .goto = element.unwind.cleanup };
+            if (earlier) result.unwind = .{ .cleanup = try s.block(.{ .goto = u.head }, try s.write(cursor, zero, o), o, true) };
+        }
+        return result;
+    }
+
     // Build both continuations together. A nested enum branches once per
     // exit, even when its own destructor can unwind into its fields.
     fn ladder(s: *Glue, t: ty.Ty, l: g.Local, path: *std.ArrayList(g.Projection), tail: Tail, source: g.BlockInfo, earlier: bool) anyerror!Tail {
         const plan_info = s.plans.get(t).?.?;
+        if (plan_info.array) |arr| return s.arrayLoop(arr.elem, arr.len, l, path, tail, source, earlier);
         const o = source.origin;
         const fields = s.fields.items[plan_info.fields.start..][0..plan_info.fields.len];
         var next = tail;
@@ -431,6 +479,20 @@ test "rust.flow destructor resolves impl and drops fields on normal and cleanup 
         }
         if (cleanup) try t.expect(out.blocks[@backingInt(next)].terminator == .unwind_resume) else try t.expectEqual(end, next);
     }
+    const len = try ts.make(.{ .ct_int = .{ .ty = .usize, .w0 = 100000, .w1 = 0, .w2 = 0, .w3 = 0 } });
+    solver.q.field_ty = try ts.make(.{ .array = .{ .elem = leaf, .len = len } });
+    const repeated = try apply(a, ts, &solver, &b);
+    try @import("../validate.zig").validate(&repeated);
+    try t.expect(repeated.blocks.len < 32);
+    const begin = repeated.blocks[@backingInt(repeated.blocks[0].terminator.goto)].terminator.call;
+    const head = repeated.blocks[@backingInt(begin.target.?)].terminator.goto;
+    const sw_loop = repeated.blocks[@backingInt(head)].terminator.switch_int;
+    const step = repeated.blocks[@backingInt(repeated.targets[sw_loop.targets.start].block)];
+    try t.expectEqual(2, step.statements.len);
+    const element = repeated.blocks[@backingInt(step.terminator.goto)].terminator.call;
+    try t.expectEqual(head, element.target.?);
+    try t.expect(repeated.blocks[@backingInt(element.unwind.cleanup)].terminator == .switch_int);
+    solver.q.field_ty = leaf;
     solver.q.variants = true;
     const tagged = try apply(a, ts, &solver, &b);
     try @import("../validate.zig").validate(&tagged);
