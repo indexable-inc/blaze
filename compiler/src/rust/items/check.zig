@@ -211,6 +211,8 @@ fn required(q: anytype, d: Def) bool {
 const Parameters = struct {
     ts: ty.Types,
     found: []bool,
+    inputs: bool = false,
+    changed: ?*std.ArrayList(usize) = null,
     depth: u32 = 0,
     seen: std.AutoHashMapUnmanaged(ty.Term, void) = .empty,
 
@@ -223,10 +225,13 @@ const Parameters = struct {
         switch (self.ts.get(t)) {
             inline .param, .ct_param, .re_param => |v| {
                 if (v.index >= self.found.len) return error.MissingArgument;
-                self.found[v.index] = true;
+                if (!self.found[v.index]) {
+                    if (self.changed) |list| try list.append(self.ts.allocator(), v.index);
+                    if (!self.inputs) self.found[v.index] = true;
+                }
             },
             // Associated types and unevaluated expressions need not be injective.
-            .alias, .ct_unevaluated => {},
+            .alias, .ct_unevaluated => if (self.inputs) return types.fold.mapChildren(self.ts, t, self),
             else => return types.fold.mapChildren(self.ts, t, self),
         }
         return t;
@@ -245,12 +250,57 @@ fn constrained(q: anytype, d: Def, i: *const query.Impl) Error!void {
     defer params.seen.deinit(a);
     const term = if (i.trait) |tr| tr.args else i.self;
     _ = params.visit(term) catch |err| return propagate(q, d, err);
-    for (g.own, used[g.start..]) |p, present| {
-        if (p.sort == .region or present) continue;
-        for (try q.predicates(d)) |pred| {
-            if (q.types.tag(pred) == .is_projection) return q.fail(d, "impl parameter constrained by projection");
+    for (g.own, used[g.start..]) |param, present| {
+        if (param.sort == .region or present) continue;
+        try constrainProjections(q, d, i, &params);
+        break;
+    }
+    for (g.own, used[g.start..]) |param, present| {
+        if (param.sort != .region and !present) return q.fail(param.def, "E0207");
+    }
+}
+
+fn constrainProjections(q: anytype, d: Def, i: *const query.Impl, output: *Parameters) Error!void {
+    const Rule = struct { pending: usize, term: ty.Term };
+    const a = q.types.allocator();
+    const watchers = try a.alloc(std.ArrayList(usize), output.found.len);
+    defer a.free(watchers);
+    @memset(watchers, .empty);
+    defer for (watchers) |*list| list.deinit(a);
+    var rules: std.ArrayList(Rule) = .empty;
+    defer rules.deinit(a);
+    var ready: std.ArrayList(usize) = .empty;
+    defer ready.deinit(a);
+    var missing: std.ArrayList(usize) = .empty;
+    defer missing.deinit(a);
+    var inputs: Parameters = .{ .ts = q.types, .found = output.found, .inputs = true, .changed = &missing };
+    defer inputs.seen.deinit(a);
+    for (try q.predicates(d)) |pred| {
+        if (q.types.tag(pred) != .is_projection) continue;
+        const p = q.types.get(pred).is_projection;
+        // An impl cannot determine its parameters from its own associated type.
+        if (i.trait) |tr| {
+            if (p.args == tr.args and q.parent(p.def) == tr.def) continue;
         }
-        return q.fail(p.def, "E0207");
+        inputs.seen.clearRetainingCapacity();
+        missing.clearRetainingCapacity();
+        _ = inputs.visit(p.args) catch |err| return propagate(q, d, err);
+        const index = rules.items.len;
+        try rules.append(a, .{ .pending = missing.items.len, .term = p.term.term() });
+        for (missing.items) |n| try watchers[n].append(a, index);
+        if (missing.items.len == 0) try ready.append(a, index);
+    }
+    output.changed = &missing;
+    defer output.changed = null;
+    while (ready.pop()) |index| {
+        missing.clearRetainingCapacity();
+        _ = output.visit(rules.items[index].term) catch |err| return propagate(q, d, err);
+        for (missing.items) |n| {
+            for (watchers[n].items) |j| {
+                rules.items[j].pending -= 1;
+                if (rules.items[j].pending == 0) try ready.append(a, j);
+            }
+        }
     }
 }
 

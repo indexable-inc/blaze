@@ -274,3 +274,28 @@ test "rust.items inline constants keep their syntactic expectation after expansi
         try t.expectEqual(.anon_const, q.kind(q.types.get(len).ct_unevaluated.def));
     };
 }
+
+test "rust.items associated type equalities constrain impl parameters in dependency order" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{
+        "impl<P,T,U> B for P where T:A<X=U>, P:A<X=(T,)> {}",
+        "impl<P,T,U> B for P where T:A<X=U>, U:A<X=T> {}",
+    }, 0..) |source, i| {
+        var db = try database(a, try std.mem.concat(a, u8, &.{
+            "#[lang=\"sized\"] trait S {} trait A { type X; } trait B {} ",
+            source,
+        }));
+        var q = db.worker(a, 0);
+        errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{f.reason});
+        try q.buildIndex();
+        const result = items.check.wellFormed(&q, db.crates[0].first(.impl));
+        if (i == 0) {
+            try result;
+        } else {
+            try t.expectError(error.Reported, result);
+            try t.expectEqualStrings("E0207", q.faults.items[0].reason);
+        }
+    }
+}
