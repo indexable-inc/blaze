@@ -1,6 +1,6 @@
 #!/bin/bash
 # zig for many workers on one Mac: `zig build` with tests, the ladder or an optimised build takes one of
-# HEAVY (default 4) machine-wide slots and waits for one; every other command runs at once.
+# HEAVY (default 2) machine-wide slots and waits for one; every other command runs at once.
 # export PATH=<checkout>/tools/bin:$PATH
 real=${ZIG_REAL:-$HOME/.local/zig/zig}
 heavy=
@@ -9,7 +9,7 @@ if [ "$1" = build ]; then
 fi
 if [ -z "$heavy" ] || [ -n "$ZIG_SLOT" ] || ! command -v lockf >/dev/null; then exec "$real" "$@"; fi
 export ZIG_SLOT=1
-n=${HEAVY:-4}
+n=${HEAVY:-2}
 wait=0
 while :; do
   for ((i = 1; i <= n; i++)); do

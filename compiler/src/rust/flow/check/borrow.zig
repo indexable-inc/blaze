@@ -6,10 +6,11 @@ const g = @import("../graph.zig");
 const Fault = @import("../fault.zig").Fault;
 const Origin = @import("../../body/hir.zig").Origin;
 const Types = @import("../../types/ty.zig").Types;
+const Calls = @import("regions.zig").Calls;
 const Ty = @import("../../types/ty.zig").Ty;
 const A = std.mem.Allocator;
 
-const Loan = struct {
+pub const Loan = struct {
     root: g.Local,
     path: usize,
     indirect: bool,
@@ -40,6 +41,7 @@ const Counts = struct {
 const Carrier = struct {
     loan: ?Loan = null,
     captures: ?g.Range = null,
+    origins: u64 = 0,
     slot: usize = 0,
     next: ?usize = null,
     unknown_source: bool = false,
@@ -47,7 +49,7 @@ const Carrier = struct {
 };
 const Link = struct { to: usize, next: ?usize };
 const Access = enum { read, move, write, live, dead, shared, unique, mutable, reserve, argument, activate, indirect_write };
-const Event = struct { origin: Origin, local: g.Local, access: Access, path: usize, indirect: bool = false };
+const Event = struct { origin: Origin, local: g.Local, access: Access, path: usize, indirect: bool = false, source: ?usize = null };
 const Totals = struct { exact: Counts = .{}, subtree: Counts = .{} };
 const Key = struct { prefix: usize, field: u32 };
 const Block = struct {
@@ -63,7 +65,9 @@ const Analysis = struct {
     a: A,
     b: *const g.Body,
     ts: ?Types,
+    owned: @import("regions.zig").OwnedResults = .{},
     regions: bool,
+    calls: Calls,
     locals: []Carrier,
     blocks: []Block,
     events: std.ArrayList(Event) = .empty,
@@ -73,6 +77,8 @@ const Analysis = struct {
     work: std.ArrayList(usize) = .empty,
     paths: std.AutoHashMapUnmanaged(Key, usize) = .empty,
     parents: std.ArrayList(usize) = .empty,
+    mixed: bool = false,
+    reaching: @import("origins.zig").State = .{},
     current: usize = 0,
     origin: Origin,
 
@@ -88,6 +94,11 @@ const Analysis = struct {
         try s.carriers.append(s.a, local);
     }
     fn adjustCarrier(s: *Analysis, totals: []Totals, c: Carrier, add: bool) void {
+        if (s.mixed) {
+            var set = c.origins;
+            while (set != 0) : (set &= set - 1) s.adjust(totals, s.reaching.loans.items[@ctz(set)], add);
+            return;
+        }
         var fields = c.captures;
         if (c.loan) |l| {
             s.adjust(totals, l, add);
@@ -104,7 +115,8 @@ const Analysis = struct {
         const c = &s.locals[@backingInt(local)];
         if (c.unknown_source or c.captures != null) return error.MixedLoanOrigins;
         if (c.loan) |old| {
-            if (old.path != loan.path or old.indirect != loan.indirect or old.kind != loan.kind) return error.MixedLoanOrigins;
+            if (old.indirect != loan.indirect or old.kind != loan.kind) return error.MixedLoanOrigins;
+            if (old.path != loan.path) s.mixed = true;
             return;
         }
         c.loan = loan;
@@ -134,7 +146,8 @@ const Analysis = struct {
                 e.path = entry.value_ptr.*;
             },
             .index => |l| try s.event(l, .read),
-            .downcast, .constant_index, .subslice => return error.IndexedOrVariantLoan,
+            .downcast => {},
+            .constant_index, .subslice => return error.IndexedOrVariantLoan,
         };
         return e;
     }
@@ -181,6 +194,7 @@ const Analysis = struct {
     }
 
     fn assign(s: *Analysis, dest: g.Place, value: g.Rvalue) !void {
+        const start = s.events.items.len;
         const local = dest.local;
         switch (value) {
             .ref => |r| {
@@ -249,6 +263,8 @@ const Analysis = struct {
             .thread_local => return error.IndirectLoan,
         }
         try s.place(dest, .write);
+        const last = s.events.items.len - 1;
+        if (last > start and (value == .ref or value == .use)) s.events.items[last].source = last - 1;
     }
 
     fn edge(s: *Analysis, target: g.Block) !void {
@@ -311,8 +327,17 @@ const Analysis = struct {
                 };
                 if (v.dest.path.len != 0) return error.ProjectedLoanWrite;
                 const ty = s.b.locals[@backingInt(v.dest.local)].ty;
-                if (@backingInt(ty) > @backingInt(Ty.unit)) return error.CallResultRegions;
-                try s.event(v.dest.local, .write);
+                if (s.calls.get(s.current)) |call| switch (call) {
+                    .argument => |op| try s.assign(v.dest, .{ .use = op }),
+                    .permanent => {
+                        s.locals[@backingInt(v.dest.local)].unknown_source = true;
+                        try s.event(v.dest.local, .write);
+                    },
+                } else {
+                    if (v.target != null and @backingInt(ty) > @backingInt(Ty.unit))
+                        try s.owned.require(s.a, s.ts orelse return error.CallResultRegions, ty, 0);
+                    try s.event(v.dest.local, .write);
+                }
                 if (v.target) |t| try s.edge(t);
                 try s.unwind(v.unwind);
             },
@@ -391,6 +416,7 @@ const Analysis = struct {
                 }
             }
             const cs = counts orelse continue;
+            if (s.mixed and c.loan != null) s.locals[id].origins = s.reaching.before[s.blocks[s.current].first + i];
             const n = s.conflicts(cs, ev.path);
             const mutable = if (ev.indirect) (if (c.loan) |l| l.kind == .mutable else blk: {
                 const ts = s.ts orelse return error.ExternalReborrow;
@@ -426,6 +452,7 @@ const Analysis = struct {
             s.blocks[i].end = s.events.items.len;
         }
         try s.resolve();
+        if (s.mixed) try s.reaching.solve(s);
         const width = (s.carriers.items.len + 63) / 64;
         const words = try std.math.mul(usize, width, s.blocks.len);
         const sets = try s.a.alloc(u64, words);
@@ -460,8 +487,10 @@ const Analysis = struct {
         }
         const counts = try s.a.alloc(Totals, s.locals.len + s.parents.items.len);
         @memset(counts, .{});
-        for (s.blocks) |block| {
+        for (s.blocks, 0..) |block, index| {
             if (!block.seen) continue;
+            s.current = index;
+            if (s.mixed) s.reaching.restore(s, index);
             @memcpy(bits, block.out);
             s.seed(bits, counts, true);
             if (try s.transfer(s.events.items[block.first..block.end], bits, counts)) |fault| return fault;
@@ -481,7 +510,7 @@ const Analysis = struct {
     }
 };
 
-pub fn check(a: A, b: *const g.Body, ts: ?Types, regions: bool) !?Fault {
+pub fn check(a: A, b: *const g.Body, ts: ?Types, regions: bool, calls: Calls) !?Fault {
     for (b.statements) |stmt| {
         if (stmt == .assign and stmt.assign.value == .ref) break;
     } else return null;
@@ -491,7 +520,7 @@ pub fn check(a: A, b: *const g.Body, ts: ?Types, regions: bool) !?Fault {
     for (locals[1..][0..b.args]) |*c| c.unknown_source = true;
     const blocks = try a.alloc(Block, b.blocks.len);
     @memset(blocks, .{});
-    var s: Analysis = .{ .ts = ts, .regions = regions, .a = a, .b = b, .blocks = blocks, .locals = locals, .origin = b.blocks[0].origin };
+    var s: Analysis = .{ .ts = ts, .regions = regions, .calls = calls, .a = a, .b = b, .blocks = blocks, .locals = locals, .origin = b.blocks[0].origin };
     return s.run();
 }
 
@@ -561,7 +590,7 @@ test "rust.flow direct loans cross blocks through aliases and end on last use" {
             .asms = &.{},
             .annotations = &.{},
         };
-        const result = try check(arena.allocator(), &b, null, false);
+        const result = try check(arena.allocator(), &b, null, false, .{});
         try std.testing.expectEqual(case.expected, if (result) |f| @as(?Code, f.code) else null);
     }
 }

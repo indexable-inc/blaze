@@ -23,7 +23,6 @@ pub fn source(c: *C, op: g.Operand) !Slot {
         .copy, .move => |p| p,
         .constant => return error.GapSliceConstant,
     };
-    if (p.path.len != 0) return error.GapNestedSlice;
     const slot = try c.slot(p);
     if (!fat(c.ts, slot.t)) return error.ExpectedSlicePointer;
     return slot;
@@ -33,12 +32,11 @@ pub fn metadata(c: *C, op: g.Operand) !V {
     if (op == .constant) return (try lower.constants.literalSlice(c, op.constant)).hi;
     const src = try source(c, op);
     if (c.ts.tag(try places.pointee(c.ts, src.t)) == .dynamic) return error.GapDynMetadata;
-    return c.read(src.id + 1);
+    return (try src.readPair(c)).hi;
 }
 
 const Slice = struct { data: V, len: V };
 pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
-    if (dest.derefs != 0) return error.GapNestedSlice;
     const b = c.b;
     const pointee = try places.pointee(c.ts, dest.t);
     const parts: Slice = switch (r) {
@@ -50,7 +48,8 @@ pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
             }
             const src = try source(c, op);
             if (src.t != dest.t) return error.PointerTypeMismatch;
-            break :blk .{ .data = try c.read(src.id), .len = try c.read(src.id + 1) };
+            const pair = try src.readPair(c);
+            break :blk .{ .data = pair.lo, .len = pair.hi };
         },
         .cast => |x| blk: {
             const src = try c.operandType(x.value);
@@ -68,7 +67,8 @@ pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
             }
             if (x.kind == .ptr_to_ptr and fat(c.ts, src)) {
                 const s = try source(c, x.value);
-                break :blk .{ .data = try c.read(s.id), .len = try c.read(s.id + 1) };
+                const pair = try s.readPair(c);
+                break :blk .{ .data = pair.lo, .len = pair.hi };
             }
             return error.GapSliceCast;
         },
@@ -88,8 +88,7 @@ pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
         },
         else => return error.GapSliceRvalue,
     };
-    try c.write(dest.id, parts.data);
-    try c.write(dest.id + 1, parts.len);
+    try dest.writePair(c, .{ .lo = parts.data, .hi = parts.len });
 }
 
 const eval = @import("eval.zig");
@@ -155,7 +154,7 @@ test "rust.code array unsizing, slice metadata and indexed subslices" {
         const slice = try ts.make(.{ .slice = .{ .elem = elem } });
         const ptr = try ts.make(.{ .ref = .{ .ty = arr, .region = .re_erased, .mutability = .not } });
         const fat_ptr = try ts.make(.{ .ref = .{ .ty = slice, .region = .re_erased, .mutability = .not } });
-        var body = try native.parse(a, "2 usize u64 u64 u64 u64 u64 u64 usize u64 usize; 3 copy 1; 3 copy 2; 4 copy 3; 5 copy 4; 6 copy 5; 7 copy 6; 8 copy 6; 9 cast 8; 0 add 7 9; ret");
+        var body = try native.parse(a, "2 usize u64 u64 u64 u64 u64 u64 usize u64 usize u64; 3 copy 1; 3 copy 2; 4 copy 3; 5 copy 4; 6 copy 5; 10 copy 6; 10 copy 5; 7 copy 6; 8 copy 6; 9 cast 8; 0 add 7 9; ret");
         const locals = try a.dupe(g.LocalInfo, body.locals);
         body.locals = locals;
         locals[1].ty = elem;
@@ -165,6 +164,7 @@ test "rust.code array unsizing, slice metadata and indexed subslices" {
         locals[5].ty = fat_ptr;
         locals[6].ty = fat_ptr;
         locals[8].ty = elem;
+        locals[10].ty = try ts.make(.{ .ptr = .{ .ty = fat_ptr, .mutability = .mut } });
         const stmts = try a.dupe(g.Statement, body.statements);
         body.statements = stmts;
         body.projections = &.{
@@ -179,8 +179,13 @@ test "rust.code array unsizing, slice metadata and indexed subslices" {
         stmts[2].assign.value = .{ .ref = .{ .kind = .shared, .region = .erased, .place = .of(@fromBackingInt(3)) } };
         stmts[3].assign.value = .{ .cast = .{ .kind = .unsize, .value = .{ .copy = .of(@fromBackingInt(4)) }, .ty = fat_ptr } };
         stmts[4].assign.value = .{ .ref = .{ .kind = .shared, .region = .erased, .place = .{ .local = @fromBackingInt(5), .path = .{ .start = 1, .len = 2 } } } };
-        stmts[5].assign.value = .{ .unary = .{ .op = .ptr_metadata, .value = .{ .copy = .of(@fromBackingInt(6)) } } };
-        stmts[6].assign.value.use.copy.path = .{ .start = 3, .len = 2 };
+        stmts[5].assign.value = .{ .raw_ref = .{ .mutability = .mut, .place = .of(@fromBackingInt(6)) } };
+        stmts[6].assign.place.path = .{ .start = 1, .len = 1 };
+        stmts[7].assign.value = .{ .unary = .{ .op = .ptr_metadata, .value = .{ .copy = stmts[6].assign.place } } };
+        stmts[8].assign.value.use.copy.path = .{ .start = 3, .len = 2 };
+        stmts[6].assign.value.use.copy.local = @fromBackingInt(6);
+        try native.runCases(ts, &body, false);
+        stmts[6].assign.value.use.copy.local = @fromBackingInt(5);
         try native.runCases(ts, &body, false);
     }
 }

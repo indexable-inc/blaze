@@ -1,6 +1,6 @@
 """On Apple silicon run python3 src/rust/code/c_oracle.py from compiler/.
 Pass one or more of apple_arm64 aapcs64 sysv win64 to restrict the run.
-The x86 tests run under Rosetta. All generated code runs in the test process.
+Pass x86_tests to run the rust.code native suite under Rosetta. All generated code runs in the test process.
 """
 from pathlib import Path
 from random import Random
@@ -41,7 +41,7 @@ def oracle(work, abi):
     widths = [f"{s}{w}" for s in "iu" for w in (8, 16, 32, 64)]
     header.extend(f"typedef {'signed' if t[0]=='i' else 'unsigned'} {base} {t};"
                   for t, base in zip(widths, ["char", "short", "int", "long long"] * 2))
-    pairs = [("u64","u64"),("f64","f64"),("u64","f64"),("f64","u64")]
+    pairs = [("u64","u64"),("f64","f64"),("u64","f64"),("f64","u64"),("u8","u8"),("u16","u16"),("u32","u32"),("u8","u32"),("u32","u16")]
     for k,(left,right) in enumerate(pairs):
         header.append(f"typedef struct {{ {left} a; {right} b; }} Pair{k};")
     for width in (3, 4, 7):
@@ -104,8 +104,11 @@ def oracle(work, abi):
             declarations.append(signature + ";")
             c.append(signature + " { U v=1;")
             c.extend(f"v=v*31+x{j};" for j in range(n))
-            c.append("U a=__builtin_bit_cast(U,p.a)+v, b=__builtin_bit_cast(U,p.b)*3+y;")
-            c.append(f"return (Pair{k}){{__builtin_bit_cast({left},a),__builtin_bit_cast({right},b)}}; }}")
+            if left in ("u8", "u16", "u32"):
+                c.append(f"return (Pair{k}){{p.a+v,p.b*3ULL+y}}; }}")
+            else:
+                c.append("U a=__builtin_bit_cast(U,p.a)+v, b=__builtin_bit_cast(U,p.b)*3+y;")
+                c.append(f"return (Pair{k}){{__builtin_bit_cast({left},a),__builtin_bit_cast({right},b)}}; }}")
             zig.append(f'try @import("rust/code/records.zig").check(.{abi},.{{.global=global}},callee({i}),{n},.{{.{left},.{right}}});')
     for width in (3, 4, 7):
         for n in range(12):
@@ -151,10 +154,21 @@ def oracle(work, abi):
     print(f"{abi} {len(names)} signatures x 2048 passed", flush=True)
 
 
+def x86_tests(work):
+    (work / "x86.zig").write_text('test { _ = @import("rust/code/native_test.zig"); }')
+    run(["zig", "test", "-target", "x86_64-macos", "--test-no-exec",
+         "-femit-bin=x86-test", "x86.zig", "-lc", "--test-filter", "rust.code"],
+        cwd=work, check=True)
+    run([str(work / "x86-test")], cwd=work, check=True)
+
+
 if __name__ == "__main__":
     with TemporaryDirectory() as directory:
         root = Path(directory)
         for path in Path(__file__).resolve().parents[2].iterdir():
             (root / path.name).symlink_to(path)
         for convention in sys.argv[1:] or ["apple_arm64", "aapcs64", "sysv", "win64"]:
-            oracle(root, convention)
+            if convention == "x86_tests":
+                x86_tests(root)
+            else:
+                oracle(root, convention)

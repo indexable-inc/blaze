@@ -81,7 +81,7 @@ pub fn target(c: *lower.Context, m: Method, args: []const g.Operand) !ssa.ValueI
     const receiver = try slices.source(c, args[0]);
     if (try places.pointee(c.ts, receiver.t) != m.interface) return error.InvalidVtableReceiver;
     const b = c.b;
-    const entry = try b.add(try c.read(receiver.id + 1), try b.constU64(m.index * 4));
+    const entry = try b.add((try receiver.readPair(c)).hi, try b.constU64(m.index * 4));
     const offset = try b.load32(entry, 0);
     const delta = try (lower.Integer{ .bits = 32, .signed = true }).extend(b, offset);
     return b.add(entry, delta);

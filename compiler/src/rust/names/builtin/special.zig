@@ -178,7 +178,9 @@ test "rust.builtin generator closure and direct const retain operand spans" {
 
 test "rust.builtin diagnostic events are ordered and scoped to the invoking crate" {
     const fixture = struct {
-        fn read(_: A, _: Str) anyerror!Str {
+        fn read(_: A, file: Str) anyerror!Str {
+            if (std.mem.endsWith(u8, file, "helpers.rs")) return "#![macro_use] macro_rules! exported {()=>{5}}";
+            if (!std.mem.endsWith(u8, file, "lib.rs")) return error.FileNotFound;
             return
             \\#[rustc_builtin_macro(log_syntax)] macro_rules! emit { () => {} }
             \\#[rustc_builtin_macro(trace_macros)] macro_rules! trace_it { () => {} }
@@ -187,15 +189,29 @@ test "rust.builtin diagnostic events are ordered and scoped to the invoking crat
             \\macro_rules! pick { [$]=>{1}; [($)]=>{2}; [other]=>{3} }
             \\macro_rules! forward { ()=>{pick![$]} }
             \\const TOKENS:[usize;3]=[forward!(),pick![($)],pick![other]];
+            \\macro_rules! member { () => {fn get()->u32{5}} }
+            \\fn build() {
+            \\    struct Local; impl Local { member!(); }
+            \\    macro_rules! recurse {()=>{recurse!(done)}; (done)=>{42}}
+            \\    macro_rules! use_later {()=>{later!()}}
+            \\    macro_rules! later {()=>{43}}
+            \\    let pair=(recurse!(),use_later!());
+            \\}
+            \\macro_rules! member { (later) => {} }
+            \\mod helpers;
             \\mod nested {
+            \\    const FILE:u32=exported!();
             \\    macro_rules! helper {()=>{22}}
             \\    const VALUE:(u32,u32)=outer!(helper);
             \\}
             \\mod origin {
             \\    #[rustc_builtin_macro(log_syntax)] pub macro report($t:tt){}
             \\    pub macro wrapped(){report!(marked)}
+            \\    #[rustc_macro_transparency="semiopaque"] pub macro mixed(){report!()}
+            \\    #[rustc_macro_transparency="transparent"] pub macro value(){local}
             \\}
-            \\macro_rules! report { () => {} }
+            \\macro_rules! report { () => {33} }
+            \\fn transparent(){let local=3; let _=(origin::mixed!(),origin::value!());}
             \\fn f() { origin::wrapped!(); trace_it!(true); emit!(name + 2); trace_it!(false); emit!(outside); }
             ;
         }
@@ -216,14 +232,15 @@ test "rust.builtin diagnostic events are ordered and scoped to the invoking crat
         .edition = .rust2024,
     });
     try t.expectEqual(0, c.faults().len);
-    var hits: [2]usize = @splat(0);
+    var hits: [3]usize = @splat(0);
     for (c.sources()) |source| {
         const ts = source.tokens;
         if (ts.tags.len != 2 or ts.tags[0] != .int_lit) continue;
         if (std.mem.eql(u8, c.text(ts.text[0]), "11")) hits[0] += 1;
         if (std.mem.eql(u8, c.text(ts.text[0]), "22")) hits[1] += 1;
+        if (std.mem.eql(u8, c.text(ts.text[0]), "33")) hits[2] += 1;
     }
-    try t.expectEqual([2]usize{ 1, 1 }, hits);
+    try t.expectEqual([3]usize{ 1, 1, 1 }, hits);
     const diag = c.builtins.diagnostics;
     try t.expect(!diag.tracing);
     try t.expectEqualStrings("marked", diag.events.items[0].value.syntax);
@@ -233,4 +250,35 @@ test "rust.builtin diagnostic events are ordered and scoped to the invoking crat
     try t.expectEqualStrings("name + 2", events[1].value.syntax);
     try t.expectEqualStrings("trace_it", c.text(c.row(events[2].value.expansion).name));
     try t.expectEqualStrings("outside", events[3].value.syntax);
+}
+
+test "rust.builtin extern macro prelude is lexical and accepts selected exports" {
+    const fixture = struct {
+        fn read(_: A, file: Str) !Str {
+            if (std.mem.eql(u8, file, "provider")) return
+            \\#[macro_export] macro_rules! leaf { () => { 1 } }
+            \\#[macro_export] macro_rules! extra { () => { 2 } }
+            \\#[macro_export] macro_rules! both { () => { (crate::here!(), $crate::extra!()) } }
+            ;
+            return
+            \\#[macro_use(leaf, both,)] extern crate provider;
+            \\#[macro_export] macro_rules! here { () => { 3 } }
+            \\const PAIR:(u32,u32)=both!();
+            \\mod inner { const X:u32=leaf!(); macro_rules! leaf {(local)=>{3}} const Y:u32=leaf!(local); }
+            ;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const syms = try a.create(tt.Symbols);
+    try syms.init(a);
+    defer syms.deinit();
+    const build = @import("../crate.zig").build;
+    const lib = try build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "provider", .file = "provider", .read = fixture.read, .edition = .rust2021 });
+    const c = try build(a, .{ .symbols = syms, .id = @fromBackingInt(1), .name = "client", .file = "client", .read = fixture.read, .edition = .rust2021, .libraries = &.{&lib} });
+    try std.testing.expectEqual(0, c.faults().len);
+    try std.testing.expectEqual(6, c.sources().len);
+    try std.testing.expect(!c.table.macro_imports.contains(try syms.intern("extra")));
+    try std.testing.expect(c.lookup(c.table.root, .macros, try syms.intern("leaf")) == null);
 }

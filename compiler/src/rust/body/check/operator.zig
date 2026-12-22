@@ -88,8 +88,51 @@ pub fn unary(c: anytype, e: E, x: @FieldType(h.Node, "unary"), value: T) anyerro
 }
 
 pub fn index(c: anytype, e: E, x: @FieldType(h.Node, "index"), base: T, idx: T) anyerror!T {
-    const op: Operator = if (mutating(c, e)) .{ .trait = .index_mut, .lhs = .mutable, .project = true } else .{ .trait = .index, .lhs = .shared, .project = true };
-    return apply(c, e, op, .{ .at = x.value, .ty = base }, .{ .at = x.index, .ty = idx });
+    var current = base;
+    const mut = mutating(c, e);
+    for (0..64) |_| {
+        const k = c.ts.get(current);
+        if (k == .array or k == .slice) {
+            if (idx == T.usize or (c.ts.tag(idx) == .infer and c.ts.get(idx).infer.kind == .int)) {
+                _ = try ops.coerce(c, x.index, idx, .usize);
+                return if (k == .array) k.array.elem else k.slice.elem;
+            }
+            break;
+        }
+        if (k == .ref) {
+            current = c.table.shallow(k.ref.ty);
+            try c.adjust(x.value, .{ .deref = null }, current);
+            continue;
+        }
+        if (k != .adt and k != .param and k != .dynamic) break;
+        if (comptime @hasField(@TypeOf(c.q.*), "db")) if (!c.q.db.indexed) return error.MissingImplIndex;
+        var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try calls.environment(c));
+        // An index implementation on the wrapper takes precedence over
+        // dereferencing it. Probe the shared operation before requiring mutation.
+        if (c.q.lang(.index)) |tr| {
+            const args = try c.ts.list(&.{ .of(.ty, current), .of(.ty, idx) });
+            const goal = try c.ts.make(.{ .is_trait = .{ .trait = tr, .args = args, .regions = 0, .constness = .not, .polarity = .positive } });
+            switch ((try s.prove(goal)).status) {
+                .yes => break,
+                .ambiguous => {
+                    var candidates = c.q.implsOf(tr, .of(c.ts, current));
+                    if (k != .adt or candidates.next() != null) break;
+                    for (c.ts.items(s.env)) |arg| {
+                        const pred = c.ts.get(arg.term());
+                        if (pred == .is_trait and pred.is_trait.trait == tr) return error.AmbiguousIndex;
+                    }
+                },
+                .no => {},
+                .overflow => return error.IndexObligationOverflow,
+            }
+        }
+        const next = try deref(c, &s, current) orelse break;
+        if (mut) try mutable(c, e, current);
+        try c.adjust(x.value, .{ .deref = if (mut) .mut else .not }, next);
+        current = next;
+    } else return error.IndexDerefDepth;
+    const op: Operator = if (mut) .{ .trait = .index_mut, .lhs = .mutable, .project = true } else .{ .trait = .index, .lhs = .shared, .project = true };
+    return apply(c, e, op, .{ .at = x.value, .ty = current }, .{ .at = x.index, .ty = idx });
 }
 
 fn argument(c: anytype, input: Operand, expected: T, mode: Borrow, two_phase: bool) !void {

@@ -263,6 +263,7 @@ pub const Op = enum(u8) {
     float_resize = 77,
     reinterpret = 78,
     argument_area = 79,
+    trap = 80,
 
     // Only these positions carry ValueIds. All other fields are immediates
     // or indices into separate tables (phi inputs are visited by block).
@@ -273,7 +274,7 @@ pub const Op = enum(u8) {
 
     fn info(self: Op) Info {
         return switch (self) {
-            .jump => .{ .operands = .none, .kind = .terminator },
+            .jump, .trap => .{ .operands = .none, .kind = .terminator },
             .branch, .ret => .{ .operands = .lhs, .kind = .terminator },
             .block, .atomic_fence => .{ .operands = .none, .kind = .statement },
             .store8, .store16, .store32, .store64, .sfi_store8, .sfi_store64, .atomic_store => .{ .operands = .pair, .kind = .statement },
