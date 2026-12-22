@@ -5,7 +5,7 @@ date: 2026-12-22
 ---
 # Body store
 
-Nothing here is built. Three records share one file and one key rule:
+Nothing here is built. Three records share one key rule:
 
 - the verdict of a body: checked, nothing wrong
 - its checked body and graph, squeezed (`fast/squeeze.zig`)
@@ -58,6 +58,34 @@ made without the flag has no `drop_fields`, and an instance with such an argumen
 that graph as final. The flag is read in `flow/build/facts.zig`, `flow/linear.zig`, `check.zig` and `mono/mod.zig`.
 
 An instance with an argument of the program's own crate is not stored at first.
+
+## Plan
+
+Today `project/dependencies.zig` maps one image per package: the names, item answers and bodies of all its published
+crates. Its pointers are addresses, and its crates, terms and symbols are numbers of one program, so two images that
+were made apart cannot lie on each other. Bodies move out of it into one file for each crate:
+
+- A file belongs to one crate key. It names other crates by their keys in one table, the library's by number, because
+  its key holds the library.
+- Terms and symbols have numbers of the file, with one table for each. The opener resolves the crate table once. A term
+  or symbol gets its number in the program when the first body needs it, and keeps it in an array beside the file.
+- A body is the squeezed bytes that `fast/squeeze.zig` makes now, with numbers of the file in place of those of the
+  program. It is read from the mapping when an instance opens it. An index by item and topic says where it lies.
+- The image of a package keeps names and item answers. A body then has one home.
+- The library keeps its image. It is one set of crates on every program.
+- A file is written beside its place and renamed. Two writers leave one whole file. A build that made bodies which the
+  file lacks writes it again with both.
+- The header holds the key and a sum over the tables; each body has a sum of its own, checked when it is opened. A
+  wrong one counts as absent. Numbers out of range are refused where they are read.
+- Faults and refusals are not stored.
+
+Traps found in the source:
+
+- `dyn` lists its auto traits in the order of their numbers in the program, so a term is sorted again when it is made.
+- `hir.Body.extra` holds symbols as plain words. They need a column with their type.
+- Bodies of a crate can differ with `obligations`, so it is in the name of the file until it is asked per crate.
+
+A mode of the ladder builds each crate twice, from nothing and from the store, and compares the machine code.
 
 ## Test first
 
