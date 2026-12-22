@@ -96,6 +96,7 @@ comptime {
     _ = @import("project/files.zig");
     _ = @import("project/host_program.zig");
     _ = @import("project/library_image.zig");
+    _ = @import("project/scripts.zig");
     _ = @import("project/shared.zig");
     _ = @import("rust/body/check/calls.zig");
     _ = @import("rust/body/check/coroutine.zig");
@@ -117,6 +118,7 @@ comptime {
     _ = @import("rust/code/lower.zig");
     _ = @import("rust/code/memory.zig");
     _ = @import("rust/code/native_test.zig");
+    _ = @import("rust/code/numbers.zig");
     _ = @import("rust/code/places.zig");
     _ = @import("rust/code/records.zig");
     _ = @import("rust/code/scalar_eval.zig");

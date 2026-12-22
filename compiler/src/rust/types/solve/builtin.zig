@@ -296,8 +296,9 @@ fn structural(s: anytype, req: Requirement, k: ty.Kind) anyerror!?Result {
         },
         .tuple => |x| return try all(s, req, x.elems),
         inline .closure, .coroutine_closure => |c| {
-            const captures = (try s.closure(c.def)).captures;
-            return try all(s, req, try s.asCompared(try fold.subst(s.ts, captures, c.args)));
+            const own = try s.closure(c.def);
+            if (own.known != .all) return @import("root.zig").ambiguous;
+            return try all(s, req, try s.asCompared(try fold.subst(s.ts, own.captures, c.args)));
         },
         .coroutine => |c| {
             if (s.table.coroutines.contains(c.def)) {
@@ -408,6 +409,7 @@ fn callable(s: anytype, item: query.LangItem, k: ty.Kind, goal: Term, args: []co
         else => unreachable,
     };
     var params: Term = .no_args;
+    var guess = false;
     const sig: query.Signature = switch (k) {
         .fn_ptr => |ptr| .{ .regions = ptr.regions, .sig = ptr.sig, .constness = .not, .has_self = false },
         .fn_def => |f| blk: {
@@ -418,6 +420,7 @@ fn callable(s: anytype, item: query.LangItem, k: ty.Kind, goal: Term, args: []co
             const info = try s.closure(c.def);
             if (@backingInt(info.kind) > @backingInt(requested)) return check(false, goal);
             params = c.args;
+            guess = info.known == .signature;
             break :blk info.signature;
         },
         else => return null,
@@ -448,6 +451,7 @@ fn callable(s: anytype, item: query.LangItem, k: ty.Kind, goal: Term, args: []co
     // Without a binder a closure takes one lifetime there, not each: `|a: &'x u8|` is no `for<'a> Fn(&'a u8)`.
     // An input still to be inferred can become a type without lifetimes only where the goal has none.
     if (closure and sig.regions == 0 and s.ts.flags(args[1].term()).has_placeholder) return check(false, goal);
+    if (guess and requested != .fn_once) return @import("root.zig").ambiguous;
     const out = values[values.len - 1].term();
     const p = s.ts.get(goal);
     if (async_call) {
