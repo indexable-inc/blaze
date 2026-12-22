@@ -664,3 +664,57 @@ test "rust.body a trait gives str its operators" {
         try std.testing.expectEqual(@as(?typed.Code, case[1]), try check(case[0] ++ defs));
     }
 }
+
+test "rust.items impls are apart only when a condition fails" {
+    const t = std.testing;
+    const dep = "#[lang=\"sized\"] pub trait Z{} #[lang=\"tuple_trait\"] pub trait Tu{} #[lang=\"fn_once\"] #[fundamental] pub trait FnOnce<A>{#[lang=\"fn_once_output\"] type Output;}" ++
+        " #[lang=\"fn_mut\"] #[fundamental] pub trait FnMut<A>:FnOnce<A>{} pub trait Er{} impl !Er for &str{} pub trait It{type I;} pub struct In<T>(T); impl<T> It for In<T>{type I=T;} #[fundamental] pub struct Bx<T>(T);";
+    const calls = "use dep::*; trait M<A>{} struct N; impl<A,F:FnMut(&A)->bool> M<A> for F{} ";
+    const denies = "#![feature(negative_impls,with_negative_coherence)] use dep::*; trait T{} trait G{} ";
+    const special = "#![feature(specialization)] use dep::*; trait L:It{} trait E<I>{fn e(&self,_:I);} struct V<T>(T); ";
+    const cases = [_]struct { []const u8, ?[]const u8 }{
+        // The language makes no struct or number callable.
+        .{ calls ++ "impl<A> M<A> for N{}", null },
+        .{ calls ++ "impl<A> M<A> for u8{}", null },
+        .{ calls ++ "impl<A> M<A> for fn(&A)->bool{}", "E0119" },
+        // Another crate may make a `Bx` of its own type callable.
+        .{ calls ++ "impl<A,X> M<A> for Bx<X>{}", "IntercrateOverlap" },
+        .{ "use dep::*; trait M<A>{} struct N; impl<A:It,F:FnMut(&A::I)->bool> M<A> for F{} impl<A:It> M<A> for N{}", null },
+        // A negative impl says that no other crate adds the impl either, if this crate asks for that.
+        .{ denies ++ "impl<X> !T for [X]{} impl<X:T+?Z> G for X{} impl<X> G for [X]{}", null },
+        .{ denies ++ "impl !T for [u8]{} impl<X:T+?Z> G for X{} impl<X> G for [X]{}", null },
+        .{ denies ++ "impl !T for [u8]{} impl T for [u16]{} impl<X:T+?Z> G for X{} impl<X> G for [X]{}", "E0119" },
+        .{ denies ++ "impl<X:Er> G for X{} impl<'a> G for &'a str{}", null },
+        .{ denies ++ "impl<X:Er> G for X{} impl G for u8{}", "IntercrateOverlap" },
+        .{ "use dep::*; trait G{} impl<X:Er> G for X{} impl<'a> G for &'a str{}", "IntercrateOverlap" },
+        // The parent's T follows from its condition on I, and the value in a header from its arguments.
+        .{ special ++ "impl<T,I:It<I=T>> E<I> for V<T>{default fn e(&self,_:I){}} impl<T,I:L<I=T>> E<I> for V<T>{fn e(&self,_:I){}}", null },
+        .{ special ++ "impl<T,I:It<I=T>> E<I> for V<T>{default fn e(&self,_:I){}} trait O{} impl<T,I:O> E<I> for V<T>{fn e(&self,_:I){}}", "E0119" },
+        .{ special ++ "impl<I:It> E<I> for V<I::I>{default fn e(&self,_:I){}} impl<T> E<In<T>> for V<T>{fn e(&self,_:In<T>){}}", null },
+        .{ special ++ "trait O{} impl<I:It> E<I> for V<I::I>{default fn e(&self,_:I){}} impl<T:O,I:O> E<I> for V<T>{fn e(&self,_:I){}}", "E0119" },
+    };
+    inline for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        const found = try run(.coherence, .{ .dep = dep }, case[0]);
+        if (case[1]) |reason| try t.expectEqualStrings(reason, found orelse "accepted") else try t.expectEqual(null, found);
+    }
+}
+
+test "rust.items the sealed traits of integers and function pointers keep impls apart" {
+    const t = std.testing;
+    const defs = "#[lang=\"sized\"] trait Z{} #[lang=\"copy\"] trait Copy{} #[lang=\"arbitrary_int\"] trait Ai{} #[lang=\"fn_ptr_trait\"] trait Fp{} #[lang=\"int_from\"] trait If<S>{} #[lang=\"int_try_from\"] trait Tf<S>{}" ++
+        " trait G{} trait From<T>{} trait Into<T>{} trait Try<T>{} impl<T,U:Into<T>> Try<U> for T{} impl<S:Copy,D:Tf<S>> Try<S> for D{} ";
+    const cases = [_]struct { []const u8, ?[]const u8 }{
+        .{ "impl<F:Fp> G for F{} impl<T:Ai> G for T{}", null },
+        .{ "impl<F:Fp> G for F{} impl<T:Copy> G for T{}", "E0119" },
+        // `U: Into<T>` needs T to be U or to hold every U, and `T: Tf<U>` is neither.
+        .{ "impl<T,U:From<T>> Into<U> for T{} impl<T> From<T> for T{} impl<S:Copy,D:If<S>> From<S> for D{}", null },
+        .{ "impl<S:Copy,D:Tf<S>> Into<D> for S{}", "E0119" },
+        .{ "impl<T,U:From<T>> Into<U> for T{} impl<S:Copy,D:Tf<S>> From<S> for D{}", "E0119" },
+    };
+    inline for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        const found = try items(defs ++ case[0]);
+        if (case[1]) |reason| try t.expectEqualStrings(reason, found orelse "accepted") else try t.expectEqual(null, found);
+    }
+}
