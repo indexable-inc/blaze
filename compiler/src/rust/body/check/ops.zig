@@ -294,11 +294,42 @@ pub fn thin(ts: ty.Types, pointee: T) bool {
     };
 }
 
+fn lengthMetadata(ts: ty.Types, v: T) bool {
+    return ts.tag(v) == .slice or v == T.prim(.str);
+}
+
+fn enumCast(c: anytype, d: @import("../../ids.zig").Def) !bool {
+    if (c.castable.contains(d)) return true;
+    const adt = try c.q.adt(d);
+    if (adt.kind != .enum_) return false;
+    for (adt.variants) |v| {
+        if (v.fields.len != 0 or (v.shape != .unit and v.discriminant == .explicit)) return false;
+    }
+    if (c.q.lang(.drop)) |tr| {
+        if (comptime @hasField(@TypeOf(c.q.*), "db")) if (!c.q.db.indexed) return error.MissingImplIndex;
+        var it = c.q.implsOf(tr, .{ .def = d });
+        while (it.next()) |imp| {
+            const rule = try c.q.impl(imp);
+            const self = c.ts.get(rule.self);
+            if (self != .adt) return error.UnresolvedDestructor;
+            if (self.adt.def == d) return error.CastEnumWithDestructor;
+        }
+    }
+    try c.castable.put(c.a, d, {});
+    return true;
+}
+
 fn pointerCast(ts: ty.Types, a: T, b: T) bool {
     const x = ts.get(a);
     const y = ts.get(b);
     if (y == .ptr) {
-        if (x == .ref) return (x.ref.mutability == .mut or y.ptr.mutability == .not) and x.ref.ty == y.ptr.ty;
+        if (x == .ref) {
+            if (x.ref.mutability != .mut and y.ptr.mutability == .mut) return false;
+            if (x.ref.ty == y.ptr.ty) return true;
+            const a_ref = ts.get(x.ref.ty);
+            return a_ref == .array and a_ref.array.elem == y.ptr.ty;
+        }
+        if (x == .ptr and lengthMetadata(ts, x.ptr.ty) and lengthMetadata(ts, y.ptr.ty)) return true;
         if (x == .ptr and x.ptr.ty == y.ptr.ty) return true;
         return thin(ts, y.ptr.ty) and (x == .ptr or integer(class(ts, a)) or x == .fn_ptr);
     }
@@ -326,12 +357,26 @@ pub fn validate(c: anytype) !void {
                 const b = c.expr_ty[i];
                 const from = class(c.ts, a);
                 const to = class(c.ts, b);
+                if (a == b) continue;
                 if (from == .other or to == .other) {
-                    if (pointerCast(c.ts, a, b)) continue;
+                    const left = c.ts.get(a);
+                    const right = c.ts.get(b);
+                    if (pointerCast(c.ts, a, b)) {
+                        if (left == .ref and right == .ptr and left.ref.ty != right.ptr.ty)
+                            try c.adjust(x.value, .array_to_ptr, b);
+                        continue;
+                    }
+                    if (left == .adt and integer(to)) {
+                        if (try enumCast(c, left.adt.def)) continue;
+                        return c.fault(e, .non_primitive_cast, a, b);
+                    }
+                    if ((left == .ptr and lengthMetadata(c.ts, left.ptr.ty) and integer(to)) or (right == .ptr and lengthMetadata(c.ts, right.ptr.ty) and integer(from)))
+                        return c.fault(e, .invalid_cast, a, b);
                     return error.NonScalarCast;
                 }
-                if (a == b or (numeric(from) and numeric(to)) or ((from == .bool or from == .char) and integer(to)) or (a == T.prim(.u8) and to == .char)) continue;
-                if (to == .char or to == .bool) return error.RestrictedCast;
+                if ((numeric(from) and numeric(to)) or ((from == .bool or from == .char) and integer(to)) or (a == T.prim(.u8) and to == .char)) continue;
+                if (to == .char) return c.fault(e, .cast_to_char, a, b);
+                if (to == .bool) return c.fault(e, .cast_to_bool, a, b);
                 return c.fault(e, .invalid_cast, a, b);
             },
             .unary => |x| {

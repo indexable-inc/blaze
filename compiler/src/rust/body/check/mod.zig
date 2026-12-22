@@ -136,6 +136,7 @@ pub fn Context(comptime Q: type) type {
         nested: std.ArrayList(*C) = .empty,
         nesting: u8 = 0,
         const_context: bool = false,
+        castable: std.AutoHashMapUnmanaged(ids.Def, void) = .empty,
         hidden: std.ArrayList(t.Opaque) = .empty,
         lambda: @import("closure.zig").State = .{},
         depth: u32 = 0,

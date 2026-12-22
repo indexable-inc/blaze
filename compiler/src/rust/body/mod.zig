@@ -68,6 +68,13 @@ test "rust.body source to erased columns and rustc UI codes" {
         .{ "fn f(x:i32){*x;}", .not_dereferencable },
         .{ "fn f(x:*const u8)->u8 {*x}", .needs_unsafe },
         .{ "fn f(x:bool)->i32 {match x {true=>1}}", .non_exhaustive },
+        .{ "fn f(x:E)->u8{x as u8} enum E{A,B}", null },
+        .{ "fn f(x:E)->u8{x as u8} enum E{A(u8)}", .non_primitive_cast },
+        .{ "fn f(x:*const [u8])->*const [u16]{x as *const [u16]}", null },
+        .{ "fn f(x:*const [u8])->usize{x as usize}", .invalid_cast },
+        .{ "fn f(x:&[u8;4])->*const u8{x as *const u8}", null },
+        .{ "fn f(x:u16)->char{x as char}", .cast_to_char },
+        .{ "fn f(x:i32)->bool{x as bool}", .cast_to_bool },
         .{ "fn f(x:bool)->f32 {x as f32}", .invalid_cast },
         .{ "fn f(x:i32){x();}", .not_callable },
     };
@@ -121,6 +128,10 @@ test "rust.body source to erased columns and rustc UI codes" {
             }
             if (std.mem.indexOf(u8, case[0], "p.v.0") != null) {
                 try t.expectEqual(2, out.closures[0].captures[0].path.len);
+            }
+            if (std.mem.indexOf(u8, case[0], "&[u8;4]") != null) {
+                try t.expectEqual(1, out.adjusts.len);
+                try t.expect(out.adjusts[0].kind == .array_to_ptr);
             }
             if (std.mem.indexOf(u8, case[0], "&[u8;3]") != null) {
                 try t.expectEqual(3, out.adjusts.len);
