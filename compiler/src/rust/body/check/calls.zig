@@ -138,7 +138,7 @@ pub fn owed(c: anytype) ![]const typed.Outlives {
                     .index, .unary => if (c.resolution[@backingInt(at)] == .item) c.resolution[@backingInt(at)].item.def else o.def,
                     else => o.def,
                 } else o.def;
-                for (try outlives.formed(c.ts, c.q, def, comptime @hasDecl(@TypeOf(c.q.*), "adt"))) |b| {
+                for (if (comptime @hasDecl(@TypeOf(c.q.*), "resultOutlives")) try c.q.resultOutlives(def) else try outlives.formed(c.ts, c.q, def, false)) |b| {
                     if (try outlives.judge(c.ts, c.q, env, &c.table.closures, try fold.subst(c.ts, b.subject, args), b.bound) == .proved) continue;
                     try out.put(c.a, .{ .at = o.at orelse return error.OutlivesUnplaced, .def = def, .need = .result, .args = args, .subject = .err, .bound = .re_erased }, {});
                     break;
@@ -603,7 +603,7 @@ fn calledConst(c: anytype, at: Expr, def: Def, args: T) !void {
         var k = c.ts.get(pred);
         if (k != .is_trait or k.is_trait.constness != .maybe) continue;
         k.is_trait.constness = c.const_context;
-        try c.pending.append(c.a, .{ .at = at, .pred = try fold.eraseFree(c.ts, try fold.subst(c.ts, try c.ts.make(k), args)) });
+        try c.pending.append(c.a, .{ .at = at, .pred = try fold.substEraseFree(c.ts, try c.ts.make(k), args) });
     }
 }
 
@@ -613,7 +613,7 @@ fn demands(c: anytype, at: Expr, def: Def, args: T, called: bool) !void {
             try c.table.owed.append(c.table.a, .{ .at = at, .def = def, .need = .{ .predicate = @intCast(i) }, .args = args });
             continue;
         }
-        var goal = try fold.eraseFree(c.ts, try fold.subst(c.ts, pred, args));
+        var goal = try fold.substEraseFree(c.ts, pred, args);
         if (comptime @hasField(@TypeOf(c.*), "const_context")) {
             var k = c.ts.get(goal);
             if (k == .is_trait and k.is_trait.constness == .maybe) {
@@ -623,8 +623,8 @@ fn demands(c: anytype, at: Expr, def: Def, args: T, called: bool) !void {
         }
         try c.pending.append(c.a, .{ .at = at, .pred = goal });
     }
-    if (comptime @hasDecl(@TypeOf(c.q.*), "adt")) switch (c.q.kind(def)) {
-        .fn_, .assoc_fn => if ((try outlives.formed(c.ts, c.q, def, true)).len != 0)
+    if (comptime @hasDecl(@TypeOf(c.q.*), "resultOutlives")) switch (c.q.kind(def)) {
+        .fn_, .assoc_fn => if ((try c.q.resultOutlives(def)).len != 0)
             try c.table.owed.append(c.table.a, .{ .at = at, .def = def, .need = .result, .args = args }),
         else => {},
     };
@@ -635,7 +635,7 @@ pub const path = assoc.path;
 
 pub fn signature(c: anytype, def: Def, args: T) !T {
     const s = try c.q.signature(def);
-    return fold.erase(c.ts, try fold.subst(c.ts, s.sig, args));
+    return fold.substErase(c.ts, s.sig, args);
 }
 
 /// The pointer that a function item becomes. It keeps the function's own binder.

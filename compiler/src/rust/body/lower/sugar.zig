@@ -166,7 +166,7 @@ pub fn coroutine(b: anytype, i: I, x: @FieldType(t.Node, "block")) Error!E {
         error.MissingDefinition => return error.CoroutineBlock,
         else => return err,
     };
-    if (b.names.row(def).kind != .closure) return error.CoroutineBlock;
+    if (b.names.column(def, .kind) != .closure) return error.CoroutineBlock;
     const saved = b.enter(def);
     defer b.scope = saved;
     const body = try b.statements(i, x);
@@ -257,6 +257,9 @@ const Fixture = struct {
             .parent = if (index == 0) .none else ids.Def.fromRaw(index - 1),
             .vis = .public,
         };
+    }
+    pub fn column(self: *const @This(), d: ids.Def, comptime field: std.meta.FieldEnum(defs.Row)) @FieldType(defs.Row, @tagName(field)) {
+        return @field(self.row(d), @tagName(field));
     }
     pub fn children(self: *const @This(), d: ids.Def) []const ids.Def {
         return if (d.raw() >= self.nested.len) &.{} else all[d.raw()..][0..1];

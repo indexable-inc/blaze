@@ -209,7 +209,7 @@ pub fn constPath(c: anytype, owner: Def, p: Place) ?tree.Index {
     if (c.candidate(owner, name, .types) != null) return null;
     const value = c.candidate(owner, name, .values) orelse return null;
     if (value != .def) return null;
-    const kind = c.row(value.def).kind;
+    const kind = c.column(value.def, .kind);
     return if (kind == .param_const or kind == .const_ or kind == .assoc_const) i else null;
 }
 
@@ -224,7 +224,7 @@ pub fn constArguments(c: anytype, p: Place, seg: tree.Index, target: Def) void {
         if (t.tag(a) == .arg_const) break;
     } else return;
     const h = c.home(target);
-    const at = h.row(target).place;
+    const at = h.column(target, .place);
     const decl = h.ast(at.buffer);
     const generics = switch (decl.get(at.node)) {
         inline .item_fn, .item_struct, .item_enum, .item_union, .item_type, .item_trait, .item_trait_alias, .item_const => |x| x.generics,
@@ -243,7 +243,7 @@ pub fn constArguments(c: anytype, p: Place, seg: tree.Index, target: Def) void {
         const param_def = h.params.get(.{ .owner = target, .name = name }) orelse continue;
         const value = t.as(.arg_const, arg).value;
         const d = c.owners.get(.{ .buffer = p.buffer, .node = value }) orelse continue;
-        if (c.row(d).kind == .anon_const) c.rows.items(.const_context)[d.index] = .{ .parameter = param_def };
+        if (c.column(d, .kind) == .anon_const) c.rows.items(.const_context)[d.index] = .{ .parameter = param_def };
     }
 }
 

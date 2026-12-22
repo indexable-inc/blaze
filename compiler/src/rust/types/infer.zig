@@ -448,6 +448,9 @@ const Walk = struct {
     used: usize = 0,
     memo: IdMap(Term, Term) = .empty,
 
+    pub inline fn skips(self: *const Walk, t: Term) bool {
+        return !t.isLocal() and (self.needle == null or !t.isMoving());
+    }
     pub fn visit(self: *Walk, t: Term) Error!Term {
         const tab = self.table;
         if (!t.isLocal() and (self.needle == null or !tab.ts.flags(t).has_placeholder)) return t;

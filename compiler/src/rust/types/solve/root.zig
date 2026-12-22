@@ -264,6 +264,9 @@ const Canonical = struct {
     /// Variables below this keep their names, and the others are numbered from `first` on.
     base: u32 = 0,
     first: u32 = 0,
+    pub inline fn skips(_: *const Canonical, t: Term) bool {
+        return !t.isLocal();
+    }
     pub fn visit(c: *Canonical, t: Term) anyerror!Term {
         if (!t.isLocal()) return t;
         for (c.small[0..c.used]) |pair| if (pair[0] == t) return pair[1];
@@ -291,6 +294,9 @@ const Opened = struct {
     const first = 1 << 31;
     table: *infer.Table,
     ids: IdMap(Term, Term) = .empty,
+    pub inline fn skips(_: *const Opened, t: Term) bool {
+        return !t.isLocal();
+    }
     pub fn visit(o: *Opened, t: Term) anyerror!Term {
         const ts = o.table.ts;
         if (!t.isLocal()) return t;
@@ -1492,7 +1498,7 @@ pub fn Solver(comptime Q: type) type {
                 const any = try s.table.a.alloc(Arg, sig.regions);
                 defer s.table.a.free(any);
                 @memset(any, .of(.region, .re_erased));
-                const raw = ts.get(try fold.open(ts, try fold.erase(ts, try fold.subst(ts, sig.sig, f.args)), try ts.list(any))).sig;
+                const raw = ts.get(try fold.open(ts, try fold.substErase(ts, sig.sig, f.args), try ts.list(any))).sig;
                 if (raw.flags.is_unsafe or raw.flags.variadic) return null;
                 const tys = ts.items(raw.tys);
                 if (tys.len == 0) return error.InvalidSignature;

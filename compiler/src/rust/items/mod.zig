@@ -123,8 +123,8 @@ pub fn Database(comptime Names: type) type {
                 for (cr.langItems()) |entry| {
                     const lang_item = std.meta.stringToEnum(query.LangItem, symbols.get(entry.name)) orelse continue;
                     // A foreign declaration requires this hook. Only its provider defines it.
-                    const parent = cr.row(entry.def).parent;
-                    if (parent != Def.none and cr.row(parent).kind == .foreign_mod) continue;
+                    const parent = cr.column(entry.def, .parent);
+                    if (parent != Def.none and cr.column(parent, .kind) == .foreign_mod) continue;
                     if (db.langs.get(lang_item) != null) return error.DuplicateLanguageItem;
                     db.langs.set(lang_item, entry.def);
                     try db.reverse.put(a, entry.def, lang_item);
@@ -352,7 +352,7 @@ pub fn Database(comptime Names: type) type {
             pub fn typeOf(q: *Q, d: Def) Error!ty.Ty {
                 // Asking what type `x.m::<{ N }>()` gives its constant checks the body around it, which gives the type
                 // and then needs the value, so it asks again before the first question has its answer.
-                if (d.crate < q.db.crates.len and q.kind(d) == .anon_const and q.row(d).const_context == .argument) if (q.expected(d)) |t| return t;
+                if (d.crate < q.db.crates.len and q.kind(d) == .anon_const and q.column(d, .const_context) == .argument) if (q.expected(d)) |t| return t;
                 return (try cache.ask(q, d, .typeOf, @import("lower.zig").typeOf)).*;
             }
             pub fn explain(q: *Q, d: Def) void {
@@ -402,6 +402,10 @@ pub fn Database(comptime Names: type) type {
             pub fn inferredOutlives(q: *Q, d: Def) Error![]const ty.Pred {
                 return (try cache.ask(q, d, .inferredOutlives, @import("outlives.zig").inferred)).*;
             }
+            /// See `formed` in `types/outlives.zig`.
+            pub fn resultOutlives(q: *Q, d: Def) Error![]const @import("../types/outlives.zig").Bound {
+                return (try cache.ask(q, d, .resultOutlives, @import("outlives.zig").result)).*;
+            }
             pub fn unsizedTail(q: *Q, d: Def) Error!bool {
                 return (try cache.ask(q, d, .unsizedTail, @import("tail.zig").unsizedTail)).*;
             }
@@ -422,9 +426,13 @@ pub fn Database(comptime Names: type) type {
             pub fn impl(q: *Q, d: Def) Error!*const query.Impl {
                 return (try cache.ask(q, d, .impl, @import("data.zig").impl));
             }
-            pub inline fn row(q: *Q, d: Def) defs.Row {
+            pub fn row(q: *Q, d: Def) defs.Row {
                 q.read(d, .shell);
                 return q.db.crates[d.crate].row(d);
+            }
+            pub inline fn column(q: *Q, d: Def, comptime field: std.meta.FieldEnum(defs.Row)) @FieldType(defs.Row, @tagName(field)) {
+                q.read(d, .shell);
+                return q.db.crates[d.crate].column(d, field);
             }
             /// Notes that the answer in the making depends on this part of the source of `d`.
             pub inline fn read(q: *Q, d: Def, part: reads_mod.Part) void {
@@ -437,14 +445,14 @@ pub fn Database(comptime Names: type) type {
             }
             // The kind, the parent and the name are part of what a definition is, so to know it is to know them.
             pub fn kind(q: *Q, d: Def) defs.Kind {
-                return q.db.crates[d.crate].row(d).kind;
+                return q.db.crates[d.crate].column(d, .kind);
             }
             pub fn parent(q: *Q, d: Def) ?Def {
-                const p = q.db.crates[d.crate].row(d).parent;
+                const p = q.db.crates[d.crate].column(d, .parent);
                 return if (p == Def.none) null else p;
             }
             pub fn name(q: *Q, d: Def) ids.Symbol {
-                return q.db.crates[d.crate].row(d).name;
+                return q.db.crates[d.crate].column(d, .name);
             }
             pub fn children(q: *Q, d: Def) []const Def {
                 q.read(d, .children);
@@ -471,7 +479,7 @@ pub fn Database(comptime Names: type) type {
             pub fn bufferOf(q: *Q, d: Def) ids.Buffer {
                 q.read(d, .shell);
                 if (q.expansion) |e| if (e.owner == d and e.depth == q.stack.items.len) return e.buffer;
-                return q.row(d).place.buffer;
+                return q.column(d, .place).buffer;
             }
             pub fn macroType(q: *Q, d: Def, n: tree.Index, ctx: *@import("context.zig").Context) Error!ty.Ty {
                 const out = q.db.crates[d.crate].output(.{ .buffer = q.bufferOf(d), .node = n }) orelse return q.fail(d, "unexpanded type macro");
@@ -484,7 +492,7 @@ pub fn Database(comptime Names: type) type {
                 return &q.db.crates[d.crate].sources()[@backingInt(q.bufferOf(d))];
             }
             pub fn node(q: *Q, d: Def) tree.Node {
-                return q.src(d, q.row(d).place).tree.get(q.row(d).place.node);
+                return q.src(d, q.column(d, .place)).tree.get(q.column(d, .place).node);
             }
             pub fn path(q: *Q, d: Def, n: tree.Index) ?defs.Partial {
                 return q.db.crates[d.crate].path(.{ .buffer = q.bufferOf(d), .node = n });
@@ -509,7 +517,7 @@ pub fn Database(comptime Names: type) type {
                 return q.db.symbols.intern(bytes);
             }
             pub fn definesOpaque(q: *Q, d: Def) []const Def {
-                return q.db.crates[d.crate].definesOpaque(q.row(d).place);
+                return q.db.crates[d.crate].definesOpaque(q.column(d, .place));
             }
             pub fn opaqueOwners(q: *Q, alias: Def) []const Def {
                 q.read(alias, .shell);
@@ -613,7 +621,7 @@ pub fn Database(comptime Names: type) type {
             }
 
             pub fn anonymous(q: *Q, d: Def) Error!ty.Ty {
-                switch (q.row(d).const_context) {
+                switch (q.column(d, .const_context)) {
                     .array_length => return .prim(.usize),
                     .condition => return .prim(.bool),
                     .inline_body => if (try @import("inline_const.zig").inlineConstant(q, d)) |result| return result,
@@ -644,7 +652,7 @@ pub fn Database(comptime Names: type) type {
                     }
                 }
                 const result = q.expected(d) orelse return q.fail(d, "anonymous constant expected type");
-                if (q.row(d).const_context == .inline_body and q.types.flags(result).has_region and !@import("inline_const.zig").fixed(q, result))
+                if (q.column(d, .const_context) == .inline_body and q.types.flags(result).has_region and !@import("inline_const.zig").fixed(q, result))
                     return q.gap(d, "inline constant erased regions");
                 return result;
             }

@@ -268,7 +268,7 @@ const Walk = struct {
             .public => return .public,
             .crate => return .{ .restricted = c.table.root },
             .self => return .{ .restricted = module },
-            .super => if (module != c.table.root) return .{ .restricted = c.table.enclosingModule(c.scope(c.row(module).parent)) },
+            .super => if (module != c.table.root) return .{ .restricted = c.table.enclosingModule(c.scope(c.column(module, .parent))) },
             .in_path => {
                 const at = Place{ .buffer = p.buffer, .node = vis.path };
                 const r = try c.resolvePath(ctx.parent, at, .types, null);
@@ -280,12 +280,12 @@ const Walk = struct {
                     try c.fault(at, .unresolved_path, name);
                     return around;
                 }
-                if (r.res != .def or c.row(r.res.def).kind != .module) {
+                if (r.res != .def or c.column(r.res.def, .kind) != .module) {
                     try c.fault(at, .no_module, name);
                     return around;
                 }
                 var outer = module;
-                while (outer != r.res.def) : (outer = c.row(outer).parent) if (outer == c.table.root) {
+                while (outer != r.res.def) : (outer = c.column(outer, .parent)) if (outer == c.table.root) {
                     try c.fault(at, .unrelated_module, name);
                     return around;
                 };
@@ -472,7 +472,7 @@ const Walk = struct {
             // Impls of one name are one witness, reached through the first.
             .impl => if (name != .empty) {
                 const first = c.table.defined(scope, .types, bound);
-                if (first == null or c.row(first.?).kind != .impl) try c.table.define(scope, .types, bound, d, vis);
+                if (first == null or c.column(first.?, .kind) != .impl) try c.table.define(scope, .types, bound, d, vis);
             },
             .use, .extern_crate, .field, .foreign_mod, .global_asm => {},
             .param_impl, .closure, .anon_const, .opaque_type, .constructor => unreachable,
@@ -599,7 +599,7 @@ const Walk = struct {
         const v = tt.index(c.a, c.symbols, tokens, @fromBackingInt(0)) catch |err| return c.fault(p, .syntax, @errorName(err));
         if (statement_call)
             return w.expanded(ctx, try c.parse(v, "", .{ .call = p }, .stmts));
-        const kind = c.row(ctx.parent).kind;
+        const kind = c.column(ctx.parent, .kind);
         const out = try c.parse(v, "", .{ .call = p }, switch (kind) {
             .trait => .trait_items,
             .impl => .impl_items,
@@ -655,7 +655,7 @@ const Walk = struct {
         const c = w.c;
         const input = proc.deriveInput(c, d, at) catch |err| {
             if (err == error.OutOfMemory) return err;
-            return c.fault(at, if (err == error.InvalidDeriveTarget) .invalid_attribute else .gap, try std.fmt.allocPrint(c.a, "{s}: {s}", .{ c.text(c.row(macro).name), @errorName(err) }));
+            return c.fault(at, if (err == error.InvalidDeriveTarget) .invalid_attribute else .gap, try std.fmt.allocPrint(c.a, "{s}: {s}", .{ c.text(c.column(macro, .name)), @errorName(err) }));
         };
         const scope = c.scope(d);
         const from = written(c, at.buffer);
@@ -698,7 +698,7 @@ fn rejected(c: *Crate, d: Def, p: Place, err: anyerror) !void {
         error.Ambiguous => .ambiguous,
         error.NoRuleMatched => .no_rule_matched,
         else => .gap,
-    }, try std.fmt.allocPrint(c.a, "{s}: {s}", .{ c.text(c.row(d).name), @errorName(err) }));
+    }, try std.fmt.allocPrint(c.a, "{s}: {s}", .{ c.text(c.column(d, .name)), @errorName(err) }));
 }
 const invoke = lexical.invoke;
 pub const declarative = lexical.declarative;

@@ -38,13 +38,13 @@ pub fn attempt(c: anytype, s: anytype, at: Expr, target: T, cand: Candidate, dot
 
     var sig: T = .err;
     const written = if (met.whole) target else if (dot and !commit)
-        try fold.erase(c.ts, try fold.subst(c.ts, met.pattern, args))
+        try fold.substErase(c.ts, met.pattern, args)
     else if (dot) blk: {
         sig = try calls.signature(c, cand.item, args);
         const tys = c.ts.items(c.ts.get(sig).sig.tys);
         if (tys.len < 2) return error.MissingReceiver;
         break :blk tys[0].term();
-    } else if (cand.is_trait) c.ts.items(args)[0].term() else try fold.erase(c.ts, try fold.subst(c.ts, (try c.q.impl(cand.parent)).self, args));
+    } else if (cand.is_trait) c.ts.items(args)[0].term() else try fold.substErase(c.ts, (try c.q.impl(cand.parent)).self, args);
     // `impl<R: Try> ControlFlow<R, R::Output>`: a goal of its own compares the associated type.
     const required = try calls.deferProjections(c, at, written);
     const goal = c.pending.items.len;
@@ -188,7 +188,7 @@ fn inScope(c: anytype, at: Expr, name: ids.Symbol) ![]const Def {
     cached.value_ptr.* = &.{};
     const parents = c.q.traitsWithMember(name);
     if (parents.len == 0) return parents;
-    const traits = if (block.len != 0) block else c.q.traitsInScope(c.q.row(c.b.owner).place);
+    const traits = if (block.len != 0) block else c.q.traitsInScope(c.q.column(c.b.owner, .place));
     const entry = try c.scope.getOrPut(c.a, traits.ptr);
     const set = entry.value_ptr;
     if (!entry.found_existing) {
@@ -393,7 +393,7 @@ fn value(c: anytype, e: Expr, p: *const hir.Path) anyerror!T {
 }
 
 fn instantiate(c: anytype, def: Def, args: T) !T {
-    return fold.erase(c.ts, try fold.subst(c.ts, try c.q.typeOf(def), args));
+    return fold.substErase(c.ts, try c.q.typeOf(def), args);
 }
 
 pub fn resolved(c: anytype, e: Expr, def: Def, args: T) !T {
@@ -709,7 +709,7 @@ fn supplied(c: anytype, at: anytype, def: Def, args: T, syntax: *const hir.Path.
         const variable = all[position].term();
         const said = if (i == syntax.explicit.len) blk: {
             const default = param.default orelse return refuse(c, at, .wrong_generic_count, .err, .err);
-            break :blk try fold.erase(c.ts, try fold.subst(c.ts, default.term(), args));
+            break :blk try fold.substErase(c.ts, default.term(), args);
         } else blk: {
             const arg = syntax.explicit[i];
             i += 1;
@@ -752,7 +752,7 @@ fn constant(c: anytype, def: Def, expected: T) !T {
         .anon_const => {
             // Its owner can be written in another buffer than an argument that a macro expanded to.
             var context: @import("../../items/context.zig").Context = .{};
-            return @import("../../items/lower.zig").constant(c.q, def, &context, c.q.row(def).place.node, expected);
+            return @import("../../items/lower.zig").constant(c.q, def, &context, c.q.column(def, .place).node, expected);
         },
         else => return error.ExplicitConstArgument,
     }

@@ -504,7 +504,7 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
         .yield_, .suspend_, .inline_for, .downcast, .zero_sized => return error.BodyExpressionDispatch,
         .closure => return error.BodyExpressionDispatch,
         .repeat => |x| {
-            const place_ = c.q.row(x.len).place;
+            const place_ = c.q.column(x.len, .place);
             const inferred = c.q.node(x.len) == .expr_infer;
             if (!inferred) _ = try c.anonymous(x.len, .usize);
             const raw = if (inferred) try c.table.fresh(.const_, .general) else blk: {
@@ -636,7 +636,7 @@ fn metadataTail(c: anytype, start: T) !T {
                 if (info.kind != .struct_) return t;
                 const fields = info.variants[0].fields;
                 if (fields.len == 0) return t;
-                t = try calls.normalized(c, try fold.erase(c.ts, try fold.subst(c.ts, try c.q.typeOf(fields[fields.len - 1]), a.args)));
+                t = try calls.normalized(c, try fold.substErase(c.ts, try c.q.typeOf(fields[fields.len - 1]), a.args));
             },
             .tuple => |tup| {
                 const fields = c.ts.items(tup.elems);
