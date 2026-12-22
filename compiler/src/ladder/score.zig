@@ -167,8 +167,39 @@ fn carry(table: *ledger.Table, since: *const ledger.Table, all: []const S, w: *I
     if (n != 0) try w.print("\n{d} crates were skipped. They passed when last scored, from the same inputs, and count as nothing below.\n", .{n});
 }
 
+/// Places in the list of the most downloaded crates, from 1, both ends included.
+pub const Ranks = struct {
+    first: usize = 1,
+    last: usize,
+
+    pub fn parse(text: S) !Ranks {
+        const dash = std.mem.indexOfScalar(u8, text, '-') orelse return error.InvalidRanks;
+        const r: Ranks = .{
+            .first = std.fmt.parseInt(usize, text[0..dash], 10) catch return error.InvalidRanks,
+            .last = std.fmt.parseInt(usize, text[dash + 1 ..], 10) catch return error.InvalidRanks,
+        };
+        return if (r.first == 0 or r.first > r.last) error.InvalidRanks else r;
+    }
+    /// The start keeps the name that it had: `300`.
+    fn name(r: Ranks, a: A) !S {
+        return if (r.first == 1) std.fmt.allocPrint(a, "{d}", .{r.last}) else std.fmt.allocPrint(a, "{d}-{d}", .{ r.first, r.last });
+    }
+};
+
+test "rust.session a score of some ranks has a ledger of its own" {
+    const t = std.testing;
+    const some = try Ranks.parse("301-1000");
+    try t.expectEqual(Ranks{ .first = 301, .last = 1000 }, some);
+    for ([_]Ranks{ some, .{ .last = 300 } }, [_]S{ "301-1000", "300" }) |r, expected| {
+        const got = try r.name(t.allocator);
+        defer t.allocator.free(got);
+        try t.expectEqualStrings(expected, got);
+    }
+    for ([_]S{ "", "300", "0-3", "4-3", "-3", "1-", "a-b" }) |bad| try t.expectError(error.InvalidRanks, Ranks.parse(bad));
+}
+
 pub const Options = struct {
-    limit: usize,
+    ranks: Ranks,
     jobs: u32,
     /// With a stage other than `.score` only that stage and what it needs run, into a ledger of its own.
     stage: Stage,
@@ -185,13 +216,14 @@ pub fn run(a: A, io: Io, opts: Options, w: *Io.Writer) !u8 {
     const stage = opts.stage;
     const corpus = try files.corpus(a);
     const home = std.fs.path.dirname(corpus) orelse return error.MissingHome;
-    const file = opts.output orelse try std.fmt.allocPrint(a, "{s}/ladder-{d}{s}{s}.ledger", .{ home, opts.limit, if (stage == .score) "" else ".", if (stage == .score) "" else @tagName(stage) });
+    const file = opts.output orelse try std.fmt.allocPrint(a, "{s}/ladder-{s}{s}{s}.ledger", .{ home, try opts.ranks.name(a), if (stage == .score) "" else ".", if (stage == .score) "" else @tagName(stage) });
     const old = try std.fmt.allocPrint(a, "{s}.before", .{file});
     const since: ?ledger.Table = if (opts.since) |from| try ledger.load(a, io, from) else null;
     var packages: std.ArrayList(names.Package) = .empty;
-    if (!try names.ranked(a, io, corpus, opts.limit, &packages) or packages.items.len != opts.limit) return error.IncompleteCorpus;
-    const all = try a.alloc(S, packages.items.len);
-    for (all, packages.items) |*name, pkg| name.* = std.fs.path.basename(pkg.root);
+    if (!try names.ranked(a, io, corpus, opts.ranks.last, &packages) or packages.items.len != opts.ranks.last) return error.IncompleteCorpus;
+    const chosen = packages.items[opts.ranks.first - 1 ..];
+    const all = try a.alloc(S, chosen.len);
+    for (all, chosen) |*name, pkg| name.* = std.fs.path.basename(pkg.root);
 
     var report: Report = .{ .a = a };
     const start = now();
@@ -200,7 +232,7 @@ pub fn run(a: A, io: Io, opts: Options, w: *Io.Writer) !u8 {
     try w.flush();
     var workers: parts.Workers = try .init(a, io, dir, stage, opts.seconds, all.len, w);
     if (since) |*s| workers.unless = try choose(a, s, all, stage);
-    try parts.score(a, &workers, packages.items[0].base, all, opts.jobs, opts.seconds, w, &report.table);
+    try parts.score(a, &workers, chosen[0].base, all, opts.jobs, opts.seconds, w, &report.table);
     const wall = now() - start;
     if (report.table.getPtr(.corpus).count() != all.len) return error.IncompleteScore;
     const libs = report.table.getPtr(.sysroot).count();
