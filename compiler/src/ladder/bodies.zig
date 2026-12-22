@@ -479,8 +479,8 @@ test "rust.body rust.mono scores, closures and instances check each body once" {
             \\#![no_core]
             \\#[lang="sized"] trait Sized {}
             \\#[lang="copy"] trait Copy {} impl Copy for i32 {}
-            \\const N: usize = 2;
             \\fn pair(x: i32) -> [i32; N] { [x, x] }
+            \\const N: usize = 2;
             \\fn id<T>(x: T) -> T { x }
             \\fn capture(y: i32) -> i32 { let f = move || y; y }
             \\fn first() -> i32 { id(1); id(2) }
@@ -492,7 +492,7 @@ test "rust.body rust.mono scores, closures and instances check each body once" {
     const root = try session.add(.{ .symbols = session.symbols, .id = @fromBackingInt(0), .name = "sample", .file = "lib.rs", .read = Source.read, .edition = .rust2021, .cfg = .{ .flags = &.{"overflow_checks"} } });
     try t.expectEqual(0, root.faults().len);
     var db = try session.queries(1);
-    db.passing = t.allocator;
+    db.passing = .{ .a = t.allocator, .until = .read };
     defer rust.body.stored.empty(&db);
     var worker = db.worker(a, 0);
     defer rust.body.stored.release(&worker);
@@ -509,6 +509,7 @@ test "rust.body rust.mono scores, closures and instances check each body once" {
         if (worker.kind(d) == .fn_) asked += (try worker.closures(d)).len;
     }
     try t.expectEqual(1, asked);
+    db.passing.?.until = .graph;
     var out: rust.mono.Product = .{};
     var coverage: rust.mono.Coverage = .{ .root = root.options.id };
     try rust.mono.fromDatabase(a, &db, root, null, &out, .{ .backing = t.allocator, .coverage = &coverage });

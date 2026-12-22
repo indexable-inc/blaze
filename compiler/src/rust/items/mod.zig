@@ -52,8 +52,8 @@ pub fn Database(comptime Names: type) type {
         /// By crate, the file with the bodies and graphs that earlier programs made: see `project/bodies.zig`.
         records: []const ?*portable.Record = &.{},
         /// Has the bytes of each checked body until its graph is there, for a program that is read once: see `leave` in
-        /// `body/stored.zig`. Null where bodies are written to a file or an image afterwards. All threads use it.
-        passing: ?A = null,
+        /// `body/stored.zig`. Null where bodies are written to a file or an image afterwards.
+        passing: ?Passing = null,
         crates: []const *const Names,
         symbols: *Symbols,
         types: ty.Types,
@@ -74,6 +74,9 @@ pub fn Database(comptime Names: type) type {
         obligations: bool = false,
 
         /// Whoever maps an image sets `scratch` and `above`.
+        /// All threads use `a`. Until the program's own bodies have been judged one by one, each is `read` again, even
+        /// one whose graph a constant needed before.
+        pub const Passing = struct { a: A, until: enum { read, graph } };
         pub const unsaved = .{ "base", "common", "idle", "told", "lock", "above", "records", "passing" };
         /// `mono/record.zig` gives them their type.
         pub const Instances = struct {
