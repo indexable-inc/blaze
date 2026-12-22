@@ -1696,6 +1696,17 @@ test "rust.flow a let checks its written type where the pattern keeps no value" 
     });
 }
 
+test "rust.flow a projection in a field says what its trait and its value need" {
+    const by_trait = " enum Q<'a,T:P<'a,X>,X>{N,F(T::V),R(&'a i32)} trait P<'a,X>:?S where X:'a{type V:'a;} struct W<'a,X>(&'a Q<'a,W<'a,X>,X>); impl<'a,X> P<'a,X> for W<'a,X>{type V=&'a i32;} fn mk<'a,X>()->W<'a,X>{loop{}}";
+    const by_value = " trait R{type V;} trait H<X>{type O;} struct U; impl<X:R> H<X> for U{type O=X::V;} struct E<'b,T>(&'b T); struct G<'b,X,Y:H<X>>{f:E<'b,Y::O>,p:fn(Y)} impl<X> R for (X,){type V=X;} fn mk<'b,X:R>()->G<'b,X,U>{loop{}}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a,X>()->W<'a,X>{mk()}" ++ by_trait, 0 },
+        .{ "fn f<'a,'b>(x:&'a i32,y:&'b i32){let _z=mk::<'a,&'b i32>();}" ++ by_trait, 1 },
+        .{ "fn f<'b,X:R>()->G<'b,X,U>{mk()}" ++ by_value, 0 },
+        .{ "fn f<'a,'b>(x:&'a i32,y:&'b i32){let _z=mk::<'a,(&'b i32,)>();}" ++ by_value, 1 },
+    });
+}
+
 test "rust.flow a nested type costs one proof for each level" {
     const m = " struct L<'a>(&'a i32); struct Cn<X,Y>(X,Y); trait It{type I;} impl<'a> It for L<'a>{type I=&'a i32;} impl<X:It,Y:It<I=X::I>> It for Cn<X,Y>{type I=X::I;} fn nx<T:It>(t:T)->T::I{loop{}}";
     const deep = comptime blk: {
