@@ -401,3 +401,12 @@ test "rust.types.solve trait aliases require every bound and associated equality
     try t.expect(try check("fn f(){need(V)}" ++ defs) == .unsatisfied_bound);
     try t.expect(try check("fn f(){need(W)}" ++ defs ++ " struct W; impl B for W{} impl A for W{type X=u16;}") == .unsatisfied_bound);
 }
+test "rust.types.solve const trait calls require a const implementation or conditional bound" {
+    const t = std.testing;
+    const check = @import("source_test.zig").check;
+    const defs = " #[lang=\"sized\"] trait S{} const trait A{fn n(&self)->u8;} struct V;";
+    try t.expect(try check("const fn f(v:&V)->u8{v.n()}" ++ defs ++ " impl const A for V{fn n(&self)->u8{1}}") == null);
+    try t.expect(try check("const fn f(v:&V)->u8{v.n()}" ++ defs ++ " impl A for V{fn n(&self)->u8{1}}") == .not_const);
+    try t.expect(try check("const fn f<T:[const] A>(v:&T)->u8{v.n()}" ++ defs) == null);
+    try t.expect(try check("const fn f<T:A>(v:&T)->u8{v.n()}" ++ defs) == .not_const);
+}
