@@ -222,7 +222,7 @@ const Crew = struct {
     fn keep(c: *Crew, i: usize, answer: anyerror!?S) !void {
         if (try answer) |text| c.work[i].detail = try c.arena.allocator().dupe(u8, text);
         c.done += 1;
-        try c.w.print("  {d}/{d} {s} in {d:.1} s{s}\n", .{ c.done, c.ids.len, c.work[i].script, @as(f64, @floatFromInt(c.work[i].ns)) / 1e9, if (c.work[i].detail == null) "" else ": does not compile" });
+        try c.w.print("  {d}/{d} {s} in {d:.1} s{s}{s}\n", .{ c.done, c.ids.len, c.work[i].script, @as(f64, @floatFromInt(c.work[i].ns)) / 1e9, if (c.work[i].detail == null) "" else ": does not compile: ", std.mem.trim(u8, c.work[i].detail orelse "", " \r\n") });
         try c.w.flush();
     }
 };

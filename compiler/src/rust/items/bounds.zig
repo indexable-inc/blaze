@@ -70,7 +70,7 @@ const Set = struct {
         if (segments.len == 0) return q.fail(d, "empty trait path");
         const a = t.as(.segment, segments[segments.len - 1]).args;
         c.input = a != .none and t.tag(a) == .paren_args;
-        if (c.input) c.around = null;
+        if (c.input) c.shut = true;
         var tr = try paths.traitRef(q, d, &c, b.path, subject);
         if (b.flags.is_async) {
             tr.def = switch (q.langOf(tr.def) orelse return q.gap(d, "async bound")) {
@@ -310,27 +310,51 @@ fn less(_: void, a: Def, b: Def) bool {
     return a.raw() < b.raw();
 }
 
-fn objectDefault(q: anytype, d: Def, tr: Def, args: Term) Error!?Term {
+/// The lifetime that `tr`, or any trait above it, asks of every implementor, under the object's own binder.
+fn objectDefault(q: anytype, d: Def, tr: paths.TraitRef, regions: u32) Error!?Term {
+    return objectBound(q, d, tr, regions) catch |err| switch (err) {
+        error.MissingArgument, error.WrongArgumentSort, error.BinderOverflow, error.FoldOverflow, error.NotFreeVariable => q.fail(d, "object lifetime substitution"),
+        else => |e| e,
+    };
+}
+
+/// To outlive every lifetime is to outlive `'static`, so that is what each binder is opened with.
+fn objectBound(q: anytype, d: Def, tr: paths.TraitRef, regions: u32) (Error || @import("../types/fold.zig").Error)!?Term {
     const fold = @import("../types/fold.zig");
+    const Trait = struct { def: Def, args: Term };
+    var above: std.array_hash_map.Auto(Trait, void) = .empty;
+    try above.put(q.a, .{ .def = tr.def, .args = try unbound(q, tr.args, regions) }, {});
+    const self = q.types.items(tr.args)[0].term();
     var found: ?Term = null;
     var ambiguous = false;
-    for (try q.superPredicates(tr)) |p| switch (q.types.get(p)) {
-        .outlives_ty => |o| {
-            const subject = q.types.get(o.ty);
-            if (subject != .param or subject.param.index != 0) continue;
-            if (o.regions != 0) return q.gap(d, "quantified object lifetime");
-            const r = fold.subst(q.types, o.region, args) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return q.fail(d, "object lifetime substitution"),
-            };
-            if (r == ty.Term.re_static) return r;
-            if (found != null and r != found) ambiguous = true;
-            found = r;
-        },
-        else => {},
-    };
+    var i: usize = 0;
+    while (i < above.count()) : (i += 1) {
+        const at = above.keys()[i];
+        for (try q.superPredicates(at.def)) |raw| switch (q.types.get(try fold.subst(q.types, raw, at.args))) {
+            .outlives_ty => |o| {
+                if (try unbound(q, o.ty, o.regions) != self) continue;
+                const r = try unbound(q, o.region, o.regions);
+                if (r == ty.Term.re_static) return r;
+                if (found != null and r != found) ambiguous = true;
+                found = r;
+            },
+            .is_trait => |x| {
+                const args = try unbound(q, x.args, x.regions);
+                if (x.polarity != .positive or q.types.items(args)[0].term() != self) continue;
+                if (above.count() == 1024) return q.gap(d, "supertraits that grow without end");
+                try above.put(q.a, .{ .def = x.trait, .args = args }, {});
+            },
+            else => {},
+        };
+    }
     if (ambiguous) return q.fail(d, "E0227");
-    return found;
+    return if (found) |r| try fold.shift(q.types, r, 1) else null;
+}
+
+fn unbound(q: anytype, t: Term, regions: u32) !Term {
+    const args = try q.a.alloc(ty.Arg, regions);
+    @memset(args, .of(.region, .re_static));
+    return @import("../types/fold.zig").open(q.types, t, try q.types.list(args));
 }
 
 /// `nodes` are the bounds after `dyn`, or the one path of a bare trait.
@@ -395,7 +419,7 @@ pub fn dynamic(q: anytype, d: Def, c: *Context, nodes: []const tree.Index) Error
     }
     if (out.items.len == 0) return q.fail(d, "E0224");
     // A lifetime the trait asks of every implementor wins over the enclosing type's.
-    const bound = if (explicit == null) if (principal) |tr| try objectDefault(q, d, tr.def, tr.args) else null else null;
+    const bound = if (explicit == null) if (principal) |tr| try objectDefault(q, d, tr, regions) else null else null;
     // The object's own binder encloses its lifetime too. A body infers what it leaves out.
     const r: Term = bound orelse if (explicit orelse c.object) |x| @import("../types/fold.zig").shift(q.types, x, 1) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,

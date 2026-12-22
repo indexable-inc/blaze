@@ -21,6 +21,8 @@ const Context = struct {
 };
 const Snapshot = Crate.Snapshot;
 const Gate = @import("builtin/attributes.zig").Gate;
+const Verdict = @import("builtin/attributes.zig").Verdict;
+/// An item whose attributes do not say yet what it becomes.
 const Guarded = struct { snapshot: Snapshot, ctx: Context, place: Place, gate: Gate };
 const Pending = struct { snapshot: Snapshot, ctx: Context, place: Place, segments: []const Symbol, global: bool };
 /// A call that waits for its batch, and where its answer goes.
@@ -41,6 +43,7 @@ fn settle(w: *Walk) anyerror!void {
     const c = w.c;
     while (true) {
         try solve(w);
+        if (w.calls.items.len == 0 and try w.release()) continue;
         if (w.calls.items.len == 0) {
             for (c.builtins.checked..c.rows.len) |i| try attrs.finish(c, try Def.init(c.options.id, @intCast(i)));
             try @import("builtin.zig").attributes(c, w);
@@ -94,7 +97,7 @@ fn solve(w: *Walk) anyerror!void {
         if (progress) continue;
         // Bound chains of mutually guarded declarations like recursive macro calls.
         if (guard_rounds == 128) {
-            for (w.guarded.items) |slot| if (slot) |g| try c.fault(g.place, .recursion_limit, "cfg_accessible");
+            for (w.guarded.items) |slot| if (slot) |g| try c.fault(g.place, .recursion_limit, "item that waits for a name");
             w.guarded.clearRetainingCapacity();
             break;
         }
@@ -102,12 +105,12 @@ fn solve(w: *Walk) anyerror!void {
         const count = w.guarded.items.len;
         for (0..count) |i| {
             const g = w.guarded.items[i] orelse continue;
-            if (!g.gate.ready(c)) continue;
+            if (!try g.gate.ready(c)) continue;
             w.guarded.items[i] = null;
             const saved = c.current.parent;
             defer c.current.parent = saved;
             try c.reopen(g.snapshot);
-            try w.item(g.ctx, g.place);
+            try w.itemIn(g.ctx, g.place, false);
             progress = true;
         }
         if (!progress) break;
@@ -161,6 +164,9 @@ pub fn block(c: *Crate, owner: Def, at: Place, list: tree.List, around: *@import
     try c.table.block(d, outer);
     const ctx: Context = .{ .parent = d, .scope = d, .dir = Dir.root(from.file) };
     var w: Walk = .{ .c = c, .boundary = d, .around = around };
+    const outside = c.reader;
+    defer c.reader = outside;
+    c.reader = .{ .block = .{ .boundary = d, .around = around } };
     try w.statements(ctx, buf, list);
     try settle(&w);
     return d;
@@ -215,7 +221,27 @@ const Walk = struct {
         try c.fault(p, .private, "invalid visibility");
         return .{ .restricted = module };
     }
+    /// Nothing is left that could define a missing name, so the items that wait for one go on
+    /// without it. True when there were some.
+    fn release(w: *Walk) !bool {
+        const c = w.c;
+        var any = false;
+        for (0..w.guarded.items.len) |i| {
+            const g = w.guarded.items[i] orelse continue;
+            if (g.gate.path != null) continue;
+            w.guarded.items[i] = null;
+            any = true;
+            const saved = c.current.parent;
+            defer c.current.parent = saved;
+            try c.reopen(g.snapshot);
+            try w.itemIn(g.ctx, g.place, true);
+        }
+        return any;
+    }
     fn item(w: *Walk, ctx: Context, p: Place) anyerror!void {
+        return w.itemIn(ctx, p, false);
+    }
+    fn itemIn(w: *Walk, ctx: Context, p: Place, last: bool) anyerror!void {
         const c = w.c;
         if (ctx.depth >= 512) return c.fault(p, .recursion_limit, "module or expansion");
         const node = c.ast(p.buffer).get(p.node);
@@ -236,10 +262,21 @@ const Walk = struct {
                 }
             },
         }
-        var gate: ?Gate = null;
-        var m = try attrs.readIn(c, p, attrs_list, ctx.scope, &gate) orelse {
-            if (gate) |g| return w.guarded.append(c.work, .{ .snapshot = c.current, .ctx = ctx, .place = p, .gate = g });
-            return c.inactive.put(c.a, p, {});
+        var verdict: Verdict = .now;
+        var m = try attrs.readIn(c, p, attrs_list, ctx.scope, &verdict, last) orelse switch (verdict) {
+            .now => return c.inactive.put(c.a, p, {}),
+            .wait => |g| {
+                try w.guarded.append(c.work, .{ .snapshot = c.current, .ctx = ctx, .place = p, .gate = g });
+                c.current.end += 1;
+                return;
+            },
+            .call => |call| {
+                // Whoever walks the syntax passes the item by. Its replacement is in another buffer.
+                try c.inactive.put(c.a, p, {});
+                try w.calls.append(c.work, .{ .snapshot = c.current, .ctx = ctx, .call = call orelse return });
+                c.current.end += 1;
+                return;
+            },
         };
         for (m.places) |at| if (c.proc(at)) |tokens| {
             try w.output(ctx, at, tokens);

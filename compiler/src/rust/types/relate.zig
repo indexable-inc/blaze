@@ -153,13 +153,22 @@ pub const Escaping = union(enum) {
 /// Break a potential occurs cycle through aliases. The replacement must
 /// later equal the normalized alias, even if the variable is already bound.
 pub fn generalize(table: *Table, t: Term, obligations: *std.ArrayList(Deferred), escaping: Escaping) Error!Term {
+    return replaceAliases(table, t, obligations, escaping, false);
+}
+
+/// As `generalize`, but an opaque type stays, since it is no other type: only its arguments change.
+pub fn generalizeValues(table: *Table, t: Term, obligations: *std.ArrayList(Deferred), escaping: Escaping) Error!Term {
+    return replaceAliases(table, t, obligations, escaping, true);
+}
+
+fn replaceAliases(table: *Table, t: Term, obligations: *std.ArrayList(Deferred), escaping: Escaping, keep_opaque: bool) Error!Term {
     const snap = table.snapshot();
     const len = obligations.items.len;
     errdefer {
         table.rollback(snap);
         obligations.shrinkRetainingCapacity(len);
     }
-    var ctx: Generalizer = .{ .table = table, .out = obligations, .escaping = escaping };
+    var ctx: Generalizer = .{ .table = table, .out = obligations, .escaping = escaping, .keep_opaque = keep_opaque };
     defer ctx.seen.deinit(table.a);
     const result = try ctx.visit(try table.resolve(t));
     table.commit(snap);
@@ -172,6 +181,7 @@ const Generalizer = struct {
     table: *Table,
     out: *std.ArrayList(Deferred),
     escaping: Escaping,
+    keep_opaque: bool,
     small: [8]struct { Key, Term } = undefined,
     used: usize = 0,
     seen: IdMap(u64, Term) = .empty,
@@ -191,6 +201,7 @@ const Generalizer = struct {
         const kind = ts.get(t);
         const result = switch (kind) {
             .alias, .ct_unevaluated => blk: {
+                if (self.keep_opaque and kind == .alias and kind.alias.kind == .opaque_) break :blk try fold.mapChildren(ts, t, self);
                 const alias = if (flags.outer == 0) t else switch (self.escaping) {
                     .refuse => return error.EscapingAliasBinder,
                     .keep => break :blk t,

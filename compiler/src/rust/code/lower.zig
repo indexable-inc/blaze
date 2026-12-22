@@ -407,6 +407,7 @@ pub const Context = struct {
             .use => |v| try c.operand(v),
             inline .binary, .unchecked => |x| blk: {
                 const left = try c.operandType(x.lhs);
+                if (places.pointer(c.ts, left)) break :blk try slices.compare(c, x.op, x.lhs, x.rhs);
                 if (wide(c.ts, left)) break :blk try limbs.compare(b, x.op, try c.pair(x.lhs), try c.pair(x.rhs), (try Integer.any(c.ts, left)).signed);
                 const rhs = if (x.op == .shl or x.op == .shr) try c.shiftBy(try c.integer(x.lhs), x.rhs) else try c.operand(x.rhs);
                 break :blk try binary(b, try c.integer(x.lhs), x.op, try c.operand(x.lhs), rhs);

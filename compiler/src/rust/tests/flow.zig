@@ -930,6 +930,17 @@ test "rust.flow a closure hands a lifetime that a generic type owes to the body 
 }
 
 // Every row was run through rustc.
+test "rust.flow an object or fn pointer inside a binder names its lifetimes" {
+    const h = " fn h<T>(_:T){} trait W<'a>{fn g(&self)->&'a i32;}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<I:for<'x> Fn(&'x i32)->&'x (dyn W<'x>+'x)>(i:I) {let v=1; h(i(&v));}" ++ h, 0 },
+        .{ "fn f<I:for<'x> Fn(&'x i32)->&'x (dyn W<'x>+'x)>(i:I) {let t; {let v=1; t=i(&v).g();} h(t);}" ++ h, 597 },
+        .{ "fn f(i:for<'x> fn(&'x i32)->fn(&i32)->&'x i32) {let v=1; let t; {let w=2; t=i(&v)(&w);} h(t);}" ++ h, 0 },
+        .{ "fn f(i:for<'x> fn(&'x i32)->fn(&i32)->&'x i32) {let w=1; let t; {let v=2; t=i(&v)(&w);} h(t);}" ++ h, 597 },
+    });
+}
+
+// Every row was run through rustc.
 test "rust.flow a temporary lives as long as the bindings that the source extends it to" {
     const own = " struct Own(i32); impl D for Own{fn release(&mut self){}} fn g()->Own{Own(1)}";
     try sources(false, [_]struct { []const u8, u16 }{
@@ -1015,6 +1026,16 @@ test "rust.flow an opaque result captures the lifetimes that its edition and its
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f<'a>(s:&'a u8)->impl M+'a{s} trait M{} impl<'a> M for &'a u8{}", 0 },
         .{ "fn f(s:&u8)->impl N<V=&u8>{s} trait N{type V;} impl<'a> N for &'a u8{type V=&'a u8;}", 0 },
+    });
+}
+
+test "rust.flow an object that names no lifetime has the one that any trait above asks for" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'b>(a:&'b &'b mut dyn G)->&'b &'b mut (dyn G+'static){a} trait P:'static{} trait G:P{}", 0 },
+        .{ "fn f<'b>(a:&'b &'b mut dyn G)->&'b &'b mut (dyn G+'static){a} trait P<'x>:'static{} trait G:for<'x> P<'x>{}", 0 },
+        .{ "fn f<'a,'b>(a:&'b &'b mut dyn G<'a>)->&'b &'b mut (dyn G<'a>+'a){a} trait P<'a>:'a{} trait G<'a>:P<'a>{}", 0 },
+        .{ "fn f<'a,'b>(a:&'b &'b mut dyn G<'a>)->&'b &'b mut (dyn G<'a>+'static){a} trait P<'a>:'a{} trait G<'a>:P<'a>{}", 1 },
+        .{ "fn f<'b>(a:&'b &'b mut dyn G)->&'b &'b mut (dyn G+'static){a} trait P{} trait G:P{}", 1 },
     });
 }
 

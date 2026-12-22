@@ -207,14 +207,15 @@ pub fn Context(comptime Q: type) type {
             switch (c.q.kind(c.b.owner)) {
                 .const_, .assoc_const, .static, .anon_const => {
                     c.const_context = .const_;
-                    c.output = try @import("opaque.zig").declared(c, try types.fold.erase(c.ts, try c.q.typeOf(c.b.owner)));
+                    c.output = try @import("opaque.zig").declared(c, try @import("opaque.zig").output(c, try c.q.typeOf(c.b.owner), false));
                 },
                 .fn_, .assoc_fn => {
                     const s = try c.q.signature(c.b.owner);
                     c.const_context = if (try @import("../../types/solve/builtin.zig").constBody(c.q, c.b.owner)) .maybe else .not;
                     const args = c.ts.items(c.ts.get(try types.fold.erase(c.ts, s.sig)).sig.tys);
                     if (args.len != c.b.params.len + 1) return error.BodySignatureArity;
-                    c.output = try @import("opaque.zig").output(c, args[args.len - 1].term(), s.is_async);
+                    const declared = c.ts.items(c.ts.get(s.sig).sig.tys);
+                    c.output = try @import("opaque.zig").output(c, declared[declared.len - 1].term(), s.is_async);
                     for (c.b.params, 0..) |p, i| try pattern(c, p, try @import("opaque.zig").declared(c, args[i].term()), .move);
                 },
                 else => return error.BodyOwner,
@@ -345,6 +346,7 @@ pub fn Context(comptime Q: type) type {
                     try @import("integers.zig").checkLiteral(c, @fromBackingInt(@as(u32, @intCast(i))), v.*);
             };
             try c.sizes();
+            try c.objects();
             for (c.changes.items) |*ch| ch.adjustment.target = try c.finish(ch.adjustment.target);
             for (c.pat_derefs) |ds| for (@constCast(ds)) |*v| {
                 v.* = try c.finish(v.*);
@@ -360,6 +362,7 @@ pub fn Context(comptime Q: type) type {
                 if (ann.ty.isLocal()) return error.UnresolvedAnnotation;
             }
             for (c.hidden.items) |*x| x.ty = try c.finish(x.ty);
+            try @import("opaque.zig").closed(c);
             for (c.lambda.closures.items) |*cl| {
                 cl.resume_ty = try c.finish(cl.resume_ty);
                 cl.return_ty = try c.finish(cl.return_ty);
@@ -377,6 +380,12 @@ pub fn Context(comptime Q: type) type {
             }
             try ops.validate(c);
             try comptime_check.contained(c);
+        }
+        /// Every object type in a body is one that it writes, or that an item with a check of its own names.
+        fn objects(c: *C) !void {
+            var seen: std.AutoHashMapUnmanaged(T, void) = .empty;
+            for (c.ty_nodes, c.b.ty_nodes) |v, origin|
+                if (try @import("../../items/object.zig").refused(c.q, c.a, c.ts, v, &seen) != null) return c.report(origin, .no_object, v, .err);
         }
         /// A binding holds its value, so its type has a known size.
         fn sizes(c: *C) !void {

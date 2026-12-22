@@ -95,7 +95,7 @@ pub fn check(comptime target: Target, oracle: ?CCaller) !void {
     try instances.put(a, item, .{ .id = id, .signature = sig });
     var bodies: lower.evaluator.Bodies = .{};
     try bodies.put(a, item, &body);
-    const wrap = try module.addFunction(a, try lower.lowerWith(a, ts, &caller, .{ .instances = &instances, .target = target, .c_abi = abi }));
+    const wrap = try module.addFunction(a, try lower.lowerWith(a, ts, &caller, .{ .instances = &instances, .target = target, .c_abi = .only(abi) }));
     var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer scratch.deinit();
     var code = try native.publishAbi(a, &module, target);

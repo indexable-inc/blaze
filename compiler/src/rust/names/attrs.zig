@@ -50,10 +50,10 @@ fn eq(a: Str, b: Str) bool {
 }
 
 pub fn read(c: *Crate, place: Place, list: tree.List) !?Attrs {
-    return readIn(c, place, list, null, null);
+    return readIn(c, place, list, null, null, false);
 }
 
-pub fn readIn(c: *Crate, place: Place, list: tree.List, scope: ?ids.Def, gate: ?*?builtin_attrs.Gate) !?Attrs {
+pub fn readIn(c: *Crate, place: Place, list: tree.List, scope: ?ids.Def, verdict: ?*builtin_attrs.Verdict, last: bool) !?Attrs {
     if (list.len == 0) return Attrs{};
     const mark = c.scratch.mark();
     defer c.scratch.rewind(mark);
@@ -113,9 +113,9 @@ pub fn readIn(c: *Crate, place: Place, list: tree.List, scope: ?ids.Def, gate: ?
     // Resolve once, but delay attribute effects until all guards hold.
     var small: [8]?builtin_attrs.Resolved = undefined;
     const resolved = if (places.items.len <= small.len) small[0..places.items.len] else try temp.alloc(?builtin_attrs.Resolved, places.items.len);
-    if (gate) |out_gate| {
-        out_gate.* = try builtin_attrs.guard(c, scope.?, places.items, resolved);
-        if (out_gate.* != null) return null;
+    if (verdict) |v_out| {
+        v_out.* = try builtin_attrs.guard(c, scope.?, place, places.items, resolved, last);
+        if (v_out.* != .now) return null;
     }
     var helpers: IdMap(ids.Symbol, void) = .empty;
     var out: Attrs = .{};
@@ -382,6 +382,22 @@ fn unresolved(c: *Crate, p: Place, at: Place, name: Str) !void {
         if (!entry.found_existing) entry.value_ptr.* = at;
     }
     try c.fault(at, .gap, name);
+}
+
+/// Whether an attribute belongs to the compiler or to a tool, so that no macro has its name.
+pub fn own(c: *const Crate, at: Place) bool {
+    const t = c.ast(at.buffer);
+    const path = t.as(.path, t.as(.attr, at.node).path);
+    if (path.segments.len == 0) return true;
+    if (path.global == .yes) return false;
+    const token = @backingInt(t.token(t.list(path.segments)[0]));
+    const v = c.view(at.buffer);
+    const word = v.tokens.text[token];
+    const name = v.word(token);
+    if (path.segments.len != 1) return isTool(word) or word == known("blaze") or c.builtins.attributes.tools.contains(name);
+    if (isInert(name) or @import("builtin.zig").deferred(name)) return true;
+    inline for (.{ "cfg_attr", "path", "lang", "prelude_import", "register_tool", "macro_escape", "macro_use", "macro_export", "proc_macro", "proc_macro_attribute", "proc_macro_derive" }) |s| if (word == known(s)) return true;
+    return false;
 }
 
 fn isTool(word: ids.Symbol) bool {

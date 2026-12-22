@@ -345,13 +345,17 @@ pub const Builder = struct {
         // Builds share one store and one set of CPU slots, and give up when
         // either stays busy. That says nothing about the script: ask again.
         for (0..300) |_| {
-            const run = try std.process.run(a, io, .{
+            const run = std.process.run(a, io, .{
                 .argv = &.{ self.blaze, "build", ".", "--aot-experimental", "--offline", "--workers", "2", "-o", "program" },
                 .cwd = .{ .path = work },
                 .stdout_limit = .limited(16 << 20),
                 .stderr_limit = .limited(16 << 20),
-                .timeout = .{ .duration = .{ .raw = .fromSeconds(300), .clock = .awake } },
-            });
+                .timeout = .{ .duration = .{ .raw = .fromSeconds(900), .clock = .awake } },
+            }) catch |err| switch (err) {
+                // One slow program does not end the run for the others.
+                error.Timeout => return "not compiled within 900 s",
+                else => return err,
+            };
             const built = try join(a, &.{ work, "program" });
             if (run.term == .exited and run.term.exited == 0 and try exists(io, built)) {
                 try cwd.rename(built, cwd, try self.store.program(a, id), io);

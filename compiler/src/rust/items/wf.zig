@@ -285,6 +285,11 @@ fn Checker(comptime Q: type) type {
             if ((try c.seen.getOrPut(c.a, t)).found_existing) return t;
             switch (k) {
                 .adt => |x| for (try c.q.predicates(x.def)) |p| try c.declared(p, x.args),
+                .dynamic => if (try @import("object.zig").unusable(c.q, c.ts, t) != null) {
+                    c.refused = true;
+                    const err = c.q.report(c.at, .wrong, "E0038");
+                    return if (err == error.Reported) t else err;
+                },
                 inline .slice, .array => |x| try c.require(.sized, x.elem),
                 .tuple => |x| {
                     const items = c.ts.items(x.elems);
