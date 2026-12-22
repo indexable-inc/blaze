@@ -143,9 +143,8 @@ pub fn deferProjections(c: anytype, at: Expr, term: T) !T {
         const alias = switch (c.ts.get(o.alias)) {
             .alias => |a| a,
             .ct_unevaluated => {
-                // Substitution preserves the constant's identity. Evaluation
-                // belongs to the solver only when equality needs its value.
-                try c.table.bind(o.target, o.alias);
+                const literal = try @import("../../types/solve/constant.zig").literal(c.q, o.alias, c.ts);
+                try c.table.bind(o.target, literal orelse o.alias);
                 continue;
             },
             else => return error.UnevaluatedArgument,

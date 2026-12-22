@@ -246,7 +246,11 @@ pub fn Solver(comptime Q: type) type {
                 obligations.clearRetainingCapacity();
                 value = try relate.generalize(s.table, value, &obligations);
                 for (obligations.items) |o| {
-                    if (s.ts.tag(o.alias) == .ct_unevaluated) return error.UnevaluatedConstant;
+                    if (s.ts.tag(o.alias) == .ct_unevaluated) {
+                        const literal = try @import("constant.zig").literal(s.q, o.alias, s.ts) orelse return error.UnevaluatedConstant;
+                        try s.table.bind(o.target, literal);
+                        continue;
+                    }
                     const a = s.ts.get(o.alias).alias;
                     switch (a.kind) {
                         .free => try s.table.bind(o.target, try fold.subst(s.ts, try s.q.typeOf(a.def), a.args)),
