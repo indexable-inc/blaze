@@ -1160,6 +1160,23 @@ test "rust.flow an object names one type for a member however many bounds name i
     });
 }
 
+test "rust.flow a reference in a signature says that all its object or function type names lives as long" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a,G>(g:G)->K<'a,G>{h(g,&1)} fn h<'a,G>(g:G,c:&'a i32)->K<'a,G>{loop{}} struct K<'a,G>{g:G,o:&'a dyn Q<G>} trait Q<G>{}", 0 },
+        .{ "fn f<'a,G>(g:G)->K<'a,G>{h(g,&1)} fn h<'a,G>(g:G,c:&'a i32)->K<'a,G>{loop{}} struct K<'a,G>{g:G,o:&'a fn(G)}", 0 },
+        .{ "fn f<'a,'b>(o:&'a fn(&'b i32),g:&'b i32)->&'a i32{g}", 0 },
+        .{ "fn f<'a,'b>(o:&'a dyn for<'x> Q<&'b i32,&'x i32>,g:&'b i32)->&'a i32{g} trait Q<G,H>{}", 0 },
+        .{ "fn f<'a,'b>(o:&'a fn(&'b i32),g:&'a i32)->&'b i32{g}", 1 },
+    });
+}
+
+test "rust.flow a dropped field has the type that its projection stands for, and an array of unknown length may drop" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(b:V<W>){} struct W; trait L{type S;} impl L for W{type S=O<i32>;} struct V<A:L>{s:A::S} impl<A:L> D for V<A>{fn release(&mut self){}} struct O<T>(T); impl<T> D for O<T>{fn release(&mut self){}}", 0 },
+        .{ "fn f(a:R<P,u8>)->i32{match a{R::A(_)=>1,R::B(_)=>2}} enum R<T,E>{A(T),B(E)} const N:usize=2; struct P{a:[O;N]} struct O; impl D for O{fn release(&mut self){}}", 0 },
+    });
+}
+
 test "rust.flow a borrowed constant lives forever" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f()->&'static [i32] {const S:&[i32]=&[1,-2]; S}", 0 },

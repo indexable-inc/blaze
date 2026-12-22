@@ -1839,7 +1839,7 @@ pub fn Constraints(comptime Q: type) type {
                 .re_infer, .re_static => try s.known.append(s.a, .{ .at = s.at, .from = try s.free(t), .to = r }),
                 .param => try s.known.append(s.a, .{ .at = s.at, .from = try s.subject(t), .to = r }),
                 // Its arguments may live shorter than its value.
-                .alias => |v| if (v.kind != .projection) {
+                .alias => |v| if (v.kind != .projection or s.ts.flags(t).outer != 0) {
                     s.vague = true;
                 } else {
                     const slot = try s.promised.getOrPut(s.a, try s.erase(t));
@@ -1850,12 +1850,6 @@ pub fn Constraints(comptime Q: type) type {
                 .ref => |v| {
                     try s.promise(v.region, r, above + 1);
                     try s.promise(v.ty, r, above + 1);
-                },
-                // Every free lifetime it names, its own included.
-                .dynamic, .fn_ptr, .fn_def => {
-                    const f = s.ts.flags(t);
-                    if (f.has_param or f.has_alias) s.vague = true;
-                    for (try s.all(t)) |p| try s.known.append(s.a, .{ .at = s.at, .from = p.node, .to = r });
                 },
                 // Only what a value captures matters.
                 .closure => for (s.ts.items(try s.captured(t))) |arg| try s.promise(arg.term(), r, above + 1),
@@ -1868,9 +1862,22 @@ pub fn Constraints(comptime Q: type) type {
                 inline .slice, .array => |v| try s.promise(v.elem, r, above + 1),
                 .tuple => |v| for (s.ts.items(v.elems)) |arg| try s.promise(arg.term(), r, above + 1),
                 .adt => |v| for (s.ts.items(v.args)) |arg| if (arg.sort != .const_) try s.promise(arg.term(), r, above + 1),
-                else => {},
+                // `outlive` asks this of every part too, in an object's bounds and a signature.
+                else => {
+                    var w: Promise = .{ .s = s, .r = r, .depth = above + 1 };
+                    _ = try fold.mapChildren(s.ts, t, &w);
+                },
             }
         }
+        const Promise = struct {
+            s: *S,
+            r: Node,
+            depth: usize,
+            pub fn visit(w: *Promise, t: T) anyerror!T {
+                try w.s.promise(t, w.r, w.depth);
+                return t;
+            }
+        };
         /// A type in the signature is well formed, which proves its own bounds.
         fn implied(s: *S, t: T, above: usize) anyerror!void {
             if (above == 128) return error.GapRegionDepth;
