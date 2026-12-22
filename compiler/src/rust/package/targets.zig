@@ -91,6 +91,14 @@ fn binRequirements(t: Table) ![]const S {
     return required.array orelse error.InvalidRequiredFeatures;
 }
 
+/// Target paths use `/` on every system, so a written path and a discovered one
+/// for the same file are equal.
+fn manifestPath(a: A, path: S) !S {
+    const text = try a.dupe(u8, path);
+    if (std.fs.path.sep == '\\') std.mem.replaceScalar(u8, text, '\\', '/');
+    return std.fs.path.resolvePosix(a, &.{text});
+}
+
 const Source = struct {
     a: A,
     dir: Io.Dir,
@@ -108,7 +116,7 @@ const Source = struct {
 
     fn explicit(self: Source, path: S) !S {
         if (path.len == 0 or !try self.file(path)) return error.MissingTargetFile;
-        return std.fs.path.resolveAlloc(self.a, &.{path});
+        return manifestPath(self.a, path);
     }
 
     fn script(self: Source, pkg: Table) !?m.Target {
