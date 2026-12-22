@@ -564,10 +564,9 @@ const Writer = struct {
 
     fn address(w: *Writer, key: T) !void {
         const queue = w.queue;
-        if (queue.dispatch.vtables.methods.contains(key)) return;
         const instance = queue.ids.get(key) orelse return;
         if (instance.symbol != null) return;
-        const chosen = try declared(queue, key) or !queue.jobs.items[instance.id].plain();
+        const chosen = queue.dispatch.vtables.methods.contains(key) or try declared(queue, key) or !queue.jobs.items[instance.id].plain();
         const own = if (chosen) key else queue.jobs.items[instance.id].key;
         if ((try w.addresses.getOrPut(w.a, own)).found_existing) return;
         const at = try w.need(.{ .address = .{ .key = own, .demanded = chosen } });

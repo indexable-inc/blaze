@@ -722,8 +722,11 @@ pub const Queue = struct {
         if (self.asks) |asks| try asks.add(.{ .address = key });
         const asks = self.mute();
         defer self.asks = asks;
-        const target = try self.dispatch.resolve(self, key);
+        const chosen = try self.dispatch.resolve(self, key);
+        // Of an object's method this program has only slots, so a pointer needs a function that asks the table.
+        const target = if (self.dispatch.vtables.methods.contains(key)) try @import("callable.zig").indirect(self, key) else chosen;
         if (target != key) {
+            if (target != chosen) try self.demand(target, depth);
             try self.addressed(target, depth);
             if (self.ids.get(target)) |instance| try self.ids.put(self.a, key, instance);
             return;
