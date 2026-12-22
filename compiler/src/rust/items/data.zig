@@ -371,8 +371,8 @@ pub fn feature(q: anytype, d: Def, comptime name: @import("../names/attrs.zig").
     return null;
 }
 
-/// Whether `#[target_feature(enable = "a,b")]` on `d` names this one.
-pub fn targetFeature(q: anytype, d: Def, name: []const u8) bool {
+/// Whether `#[target_feature(enable = "a,b")]` on `d` names one that `gives` this one. Ask `processor.has`.
+pub fn targetFeature(q: anytype, d: Def, name: []const u8, gives: *const fn ([]const u8, []const u8) bool) bool {
     if (!hasAttribute(q, d, .target_feature)) return false;
     for (q.attrs(d)) |p| {
         var attr = Attribute.get(q, d, p) orelse continue;
@@ -380,7 +380,7 @@ pub fn targetFeature(q: anytype, d: Def, name: []const u8) bool {
         while (attr.word(q)) |word| {
             if (!std.mem.eql(u8, word, "enable") or !attr.eat(.eq)) break;
             var each = std.mem.splitScalar(u8, std.mem.trim(u8, attr.word(q) orelse break, "\""), ',');
-            while (each.next()) |x| if (std.mem.eql(u8, x, name)) return true;
+            while (each.next()) |x| if (gives(x, name)) return true;
             if (!attr.eat(.comma)) break;
         }
     }
