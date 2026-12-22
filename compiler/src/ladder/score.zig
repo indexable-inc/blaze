@@ -232,13 +232,13 @@ pub fn choose(a: A, since: *const ledger.Table, all: []const S, set: std.EnumSet
     return out;
 }
 
-/// Scores the crates that have nothing for this system on the ones that they are for. `file` is the ledger's.
+/// Scores the crates that have nothing for the asked system on the ones that they are for. `file` is the ledger's.
 fn elsewhere(a: A, io: Io, opts: Options, file: S, base: S, w: *Io.Writer, table: *ledger.Table) !void {
     const roots = table.getPtr(.corpus);
     const asked = try a.alloc([]const S, roots.count());
     var most: usize = 0;
     for (asked, roots.values()) |*to, *root| {
-        to.* = if (root.age != 0) &.{} else try system.others(a, try manifest(a, io, root), root);
+        to.* = if (root.age != 0) &.{} else try system.others(a, try manifest(a, io, root), root, opts.target);
         most = @max(most, to.len);
     }
     // How many other systems the source refuses too.
@@ -253,7 +253,7 @@ fn elsewhere(a: A, io: Io, opts: Options, file: S, base: S, w: *Io.Writer, table
             try group.value_ptr.append(a, name);
         }
         for (groups.keys(), groups.values()) |triple, names_here| {
-            try w.print("{d} crates that have nothing for this system: {s}\n", .{ names_here.items.len, triple });
+            try w.print("{d} crates that have nothing for {s}: {s}\n", .{ names_here.items.len, opts.target, triple });
             var workers: parts.Workers = try .init(a, io, opts.corpus, try std.fmt.allocPrint(a, "{s}.{s}", .{ file, triple }), opts.stage, opts.limit, names_here.items.len, w);
             workers.target = triple;
             var part: ledger.Table = .initFill(.empty);
@@ -282,6 +282,7 @@ fn elsewhere(a: A, io: Io, opts: Options, file: S, base: S, w: *Io.Writer, table
         }
     }
     if (lost != 0) try w.print("{d} scores on other systems were dropped, for the reasons above\n", .{lost});
+    if (!std.mem.eql(u8, opts.target, system.here)) return;
     for (roots.values(), asked, refusals) |*root, list, refused| {
         if (root.age != 0 or root.system.len != 0) continue;
         // Such a crate often refuses the others by a compile_error of its own.
@@ -434,8 +435,7 @@ pub fn run(a: A, io: Io, opts: Options, w: *Io.Writer) !u8 {
     try parts.score(a, &workers, chosen[0].base, all, opts.jobs, opts.limit, w, &report.table);
     const wall = now() - start;
     if (report.table.getPtr(.corpus).count() != all.len) return error.IncompleteScore;
-    // Asked about one system, a crate that is for others only is not whole.
-    if (own) try elsewhere(a, io, opts, file, chosen[0].base, w, &report.table);
+    try elsewhere(a, io, opts, file, chosen[0].base, w, &report.table);
     const libs = report.table.getPtr(.sysroot).count();
     try w.print("{t}  {d} sysroot units  {d} roots  {d:.2} s wall", .{ builtin.mode, libs, all.len, @as(f64, @floatFromInt(wall)) / std.time.ns_per_s });
     if (builtin.os.tag == .macos or builtin.os.tag == .linux) {

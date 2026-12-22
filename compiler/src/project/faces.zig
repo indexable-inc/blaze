@@ -48,18 +48,30 @@ pub const Faces = struct {
         var arena = std.heap.ArenaAllocator.init(general);
         defer arena.deinit();
         const scratch = arena.allocator();
-        var plan = try session.Plan.init(scratch, ready.plan.units, missing.items);
-        plan.scripts = ready.plan.scripts;
-        plan.why = ready.plan.why;
-        plan.macros = ready.plan.macros;
-        plan.scoring = ready.plan.scoring;
-        var front = if (f.library) |*l| try l.program(scratch, general) else try session.Session.init(scratch, &.{});
-        defer front.lane.deinit();
-        _ = try files.build(&plan, &front, .{ .io = f.io, .roots = ready.sources }, o.pool);
-        for (missing.items) |i| {
-            const text = try macros.face(keep, plan.built[i].?);
-            try f.known.put(keep, ready.keys[i], text);
-            out[i] = text;
+        // Nearly every macro crate writes its macros itself, and what it is made of can be large.
+        const alone = try scratch.dupe(@import("../rust/package/units.zig").Unit, ready.plan.units);
+        for (missing.items) |i| alone[i].dependencies = &.{};
+        var made: usize = 0;
+        for ([_]bool{ true, false }) |try_alone| {
+            if (missing.items.len == made) break;
+            const asked = missing.items[made..];
+            var plan = try session.Plan.init(scratch, if (try_alone) alone else ready.plan.units, asked);
+            plan.scripts = ready.plan.scripts;
+            plan.why = ready.plan.why;
+            plan.macros = ready.plan.macros;
+            plan.scoring = ready.plan.scoring;
+            var front = if (f.library) |*l| try l.program(scratch, general) else try session.Session.init(scratch, &.{});
+            defer front.lane.deinit();
+            _ = try files.build(&plan, &front, .{ .io = f.io, .roots = ready.sources }, o.pool);
+            for (asked, 0..) |i, n| {
+                const c = plan.built[i].?;
+                if (try_alone and !macros.complete(c)) continue;
+                const text = try macros.face(keep, c);
+                try f.known.put(keep, ready.keys[i], text);
+                out[i] = text;
+                std.mem.swap(usize, &asked[n], &missing.items[made]);
+                made += 1;
+            }
         }
         return out;
     }

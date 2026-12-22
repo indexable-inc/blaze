@@ -39,6 +39,37 @@ pub fn registered(a: A, c: *const names.Crate) ![]const Registered {
     return out.items;
 }
 
+/// Whether `registered` has all of them although `c` was built without its dependencies: no macro that is missing
+/// writes items of its root. A function elsewhere is no macro.
+pub fn complete(c: *const names.Crate) bool {
+    for (c.faults()) |f| switch (f.code) {
+        .unresolved_macro, .gap => if (inRoot(c, f.place)) return false,
+        else => {},
+    };
+    return true;
+}
+
+/// Whether `place` is an item of the root module, or an attribute of one.
+fn inRoot(c: *const names.Crate, place: defs.Place) bool {
+    var at = place;
+    while (true) {
+        const t = c.ast(at.buffer);
+        // The root of a tree is its first node.
+        if (t.tag(.none) != .root) return false;
+        for (t.list(t.as(.root, .none).items)) |item| {
+            if (item == at.node) break;
+            const attrs = switch (t.get(item)) {
+                inline else => |x| if (@typeInfo(@TypeOf(x)) == .@"struct" and @hasField(@TypeOf(x), "attrs")) x.attrs else continue,
+            };
+            if (std.mem.indexOfScalar(@import("../syntax/tree.zig").Index, t.list(attrs), at.node) != null) break;
+        } else return false;
+        switch (c.sources()[@backingInt(at.buffer)].from) {
+            .file => return @backingInt(at.buffer) == 0,
+            .call => |call| at = call,
+        }
+    }
+}
+
 pub fn listed(a: A, c: *const names.Crate) ![]const Macro {
     const list = try registered(a, c);
     const out = try a.alloc(Macro, list.len);
@@ -125,6 +156,18 @@ test "rust.host macro crates list the functions their flags leave and other crat
     try symbols.init(a);
     const lib = try names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "lib", .file = "lib", .read = fixture.read, .edition = .rust2021 });
     const c = try names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(1), .name = "m", .file = "m", .read = fixture.read, .edition = .rust2021, .libraries = &.{&lib} });
+    try t.expect(complete(&c));
+    inline for (.{
+        .{ "lib::made!(at);", false },
+        .{ "macro_rules! mine { () => { lib::made!(at); } } mine!();", false },
+        .{ "#[lib::over] #[proc_macro] pub fn at(i: u8) -> u8 { i }", false },
+        .{ "#[proc_macro] pub fn at(i: u8) -> u8 { lib::quote!(i) } mod kw { lib::made!(at); #[derive(lib::D)] struct S; }", true },
+        .{ "#[derive(lib::D)] struct S;", false },
+    }) |case| {
+        const alone = try names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(1), .name = "m", .file = "m", .source = "#![no_std] " ++ case[0], .read = fixture.read, .edition = .rust2021 });
+        errdefer for (alone.faults()) |f| std.debug.print("{s}: {t} {s}\n", .{ case[0], f.code, f.text });
+        try t.expectEqual(case[1], complete(&alone));
+    }
     const list = try listed(a, &c);
     try t.expectEqual(2, list.len);
     const text = try source(a, list);

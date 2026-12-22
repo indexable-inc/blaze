@@ -239,7 +239,7 @@ pub fn run(gpa: A, io: Io, home: S, limit: usize, programs: Programs, top: usize
                 const docs = if (root.class == .tried_features) try names.documented(a, &registry, pkg.root, try registry.readPublished(pkg.root), .{ .use_lock = false }) else null;
                 if (docs) |options| try enqueue(&queue, a, &cache, &registry, pkg.root, options, programs);
                 const manifest = try Io.Dir.cwd().readFileAlloc(io, try path.join(a, &.{ pkg.root, "Cargo.toml" }), a, .limited(16 << 20));
-                for (if (root.system.len != 0) &.{root.system} else try system.others(a, manifest, root)) |found| {
+                for (if (root.system.len != 0) &.{root.system} else try system.others(a, manifest, root, target)) |found| {
                     const seen = try met.getOrPut(keep, found);
                     if (!seen.found_existing) {
                         seen.key_ptr.* = try keep.dupe(u8, found);
