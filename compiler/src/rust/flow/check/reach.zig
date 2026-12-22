@@ -199,7 +199,7 @@ fn Fixpoint(comptime Q: type) type {
                         inline .param, .re_param, .ct_param => |p| p.index,
                         else => null,
                     };
-                    if (index) |n| if (hasAttribute(s.q, generics.at(n).def, "may_dangle")) continue;
+                    if (index) |n| if (hasAttribute(s.q, generics.at(n).def, .may_dangle)) continue;
                     s.mark(@intCast(i), .used);
                 }
             }

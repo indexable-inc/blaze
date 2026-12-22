@@ -393,6 +393,46 @@ test "rust.code a program links what it needs of an archive" {
     }
 }
 
+test "rust.code the entry of a program for Linux calls the constructors of an archive" {
+    const t = std.testing;
+    const start = mono.fixture[0..comptime std.mem.indexOf(u8, mono.fixture, "fn leaf").?];
+    const given: mono.Archive = .{ .name = "given", .bytes = @embedFile("archive_linux.a") };
+    const source = start ++
+        \\#[link(name="given", kind="static")] unsafe extern "C" { fn second(x: i32) -> i32; }
+        \\#[unsafe(no_mangle)] pub extern "C" fn from_rust(x: i32) -> i32 { x }
+        \\#[unsafe(no_mangle)] pub extern "C" fn main() -> i32 { unsafe { second(1) } }
+    ;
+    for ([_]bool{ false, true }) |whole| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var out: mono.Product = .{ .target = .aapcs64, .cfg = &.{.{ .key = "target_os", .value = "linux" }}, .archives = &.{.{ .name = given.name, .bytes = given.bytes, .whole = whole }} };
+        errdefer std.debug.print("{?s}\n", .{out.fault});
+        const made = compile.single(a, source, null, &out);
+        if (whole) {
+            // The fourth member has one with a priority.
+            try t.expectError(error.GapObjectSection, made);
+            try t.expect(std.mem.endsWith(u8, out.fault.?, ".init_array.200"));
+            continue;
+        }
+        try made;
+        // It loads each address from the globals, and the loader puts the code of the archive there.
+        const insts = out.module.functions.items[out.entry].insts;
+        var calls: usize = 0;
+        for (insts.items(.op), insts.items(.aux)) |op, callee| {
+            if (op != .call_indirect or insts.items(.op)[callee] != .load64) continue;
+            const from = insts.get(insts.items(.lhs)[callee]);
+            try t.expectEqual(.global_addr, from.op);
+            const held = for (out.module.data_pointers.items) |p| {
+                if (p.at == from.lhs) break p.target.external;
+            } else return error.NoPointer;
+            try t.expectEqualStrings("\x01archives", out.module.extern_syms.items[held.sym]);
+            calls += 1;
+        }
+        try t.expectEqual(1, calls);
+    }
+}
+
 test "rust.code statics lie in the sections they name, and start functions run before main" {
     if (@import("builtin").os.tag != .macos or @import("builtin").cpu.arch != .aarch64) return error.SkipZigTest;
     const t = std.testing;

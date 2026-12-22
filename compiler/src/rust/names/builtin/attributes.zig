@@ -126,7 +126,7 @@ fn another(c: *Crate, scope: ids.Def, name: ids.Symbol) !void {
 fn builtin(c: *const Crate, at: Place, res: Partial) ?Resolved {
     const d = res.res.def;
     const key = c.home(d).metadata.items[d.index].builtin orelse return null;
-    const name = c.text(if (key == .empty) c.row(d).name else key);
+    const name = c.text(if (key == .empty) c.column(d, .name) else key);
     const kind = std.meta.stringToEnum(Key, name) orelse return null;
     return .{ .kind = kind, .path = .{ .buffer = at.buffer, .node = c.ast(at.buffer).as(.attr, at.node).path }, .result = res };
 }
@@ -294,7 +294,7 @@ pub const Gate = struct {
         // Only a known module has a closed set of members after imports settle.
         if (seg.len > 1) {
             const parent = c.table.resolve(g.scope, .types, seg[0 .. seg.len - 1], path.start);
-            if (parent) |r| if (r.unresolved == 0 and r.res == .def and c.row(r.res.def).kind == .module and r.res.def != g.scope) {
+            if (parent) |r| if (r.unresolved == 0 and r.res == .def and c.column(r.res.def, .kind) == .module and r.res.def != g.scope) {
                 return c.inactive.put(c.a, p, {});
             };
         }
@@ -390,7 +390,7 @@ pub fn guard(c: *Crate, scope: ids.Def, item: Place, places: []const Place, resu
             const call = if (derived and !@import("../replaced.zig").derivable(c, item)) error.InvalidDeriveTarget else proc.attribute(c, d, item, at, places);
             return .{ .call = .{ .derives = if (derived) try c.work.dupe(Place, places) else null, .call = call catch |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
-                try c.fault(at, .gap, try std.fmt.allocPrint(c.a, "{s}: {s}", .{ c.text(c.row(d).name), @errorName(err) }));
+                try c.fault(at, .gap, try std.fmt.allocPrint(c.a, "{s}: {s}", .{ c.text(c.column(d, .name)), @errorName(err) }));
                 return .{ .call = null };
             } } };
         };
@@ -507,7 +507,7 @@ fn allocatorMethods(h: *const Crate) !Methods {
         if (!feature(h, d, "stable", "\"global_alloc\"")) continue;
         if (found) return error.AmbiguousAllocatorTrait;
         found = true;
-        const p = h.row(d).place;
+        const p = h.column(d, .place);
         const t = h.ast(p.buffer);
         const tr = t.as(.item_trait, p.node);
         if (!tr.flags.is_unsafe) return error.InvalidAllocatorTrait;
@@ -532,7 +532,7 @@ fn allocatorMethods(h: *const Crate) !Methods {
 }
 
 pub fn allocatorShim(c: *Crate, walk: anytype, d: ids.Def) !void {
-    const p = c.row(d).place;
+    const p = c.column(d, .place);
     const layout = layoutConstructor(c, true) catch |err| return c.fault(p, .gap, @errorName(err));
     const methods = allocatorMethods(c.home(layout.make)) catch |err| return c.fault(p, .gap, @errorName(err));
     var out: std.ArrayList(u8) = .empty;
@@ -551,7 +551,7 @@ pub fn allocatorShim(c: *Crate, walk: anytype, d: ids.Def) !void {
         try out.appendSlice(c.a, "size:usize,align:__Alignment");
         if (op == .resize) try out.appendSlice(c.a, ",new_size:usize");
         try out.appendSlice(c.a, if (op == .release) ")->(){" else ")->*mut u8{");
-        try out.print(c.a, "__Interface::r#{s}(&__static,", .{c.text(c.row(methods.get(op)).name)});
+        try out.print(c.a, "__Interface::r#{s}(&__static,", .{c.text(c.column(methods.get(op), .name))});
         if (ptr) try out.appendSlice(c.a, "ptr,");
         try out.appendSlice(c.a, "__layout(size,align)");
         if (op == .resize) try out.appendSlice(c.a, ",new_size");
@@ -578,7 +578,7 @@ pub fn allocatorShim(c: *Crate, walk: anytype, d: ids.Def) !void {
 }
 
 pub fn failureShim(c: *Crate, walk: anytype, d: ids.Def) !void {
-    const p = c.row(d).place;
+    const p = c.column(d, .place);
     const make = (layoutConstructor(c, false) catch |err| return c.fault(p, .gap, @errorName(err))).make;
     const source =
         \\const _: () = {
@@ -691,7 +691,7 @@ test "rust.builtin attributes bind aliases and scope variant helpers to active d
     for (0..v.tokens.text.len()) |i| {
         if (v.tokens.text.at(i) != try c.intern("__Interface")) continue;
         const method = c.direct.get(.{ .buffer = b, .token = @intCast(i) }) orelse return error.MissingMethod;
-        try std.testing.expectEqual(v.tokens.text.at(i + 2), c.row(method).name);
+        try std.testing.expectEqual(v.tokens.text.at(i + 2), c.column(method, .name));
         count += 1;
     }
     try std.testing.expectEqual(4, count);

@@ -7,7 +7,6 @@
 //!                                 and the library that each script loads, parents.c
 //!   HOME/tools-<tools>/toolchain  the pinned Zig that answers for them, and its digest
 //!   HOME/probes/                  see probes.zig
-//!   HOME/settled-<scheme>         the scripts with outputs of the last finished run, and whose programs gave them
 //!   HOME/<module id>/<Compiler.file>
 //!   HOME/<module id>/<Compiler.file>.same
 //!                                 instead of a program: the compiler of ours that made these bytes first
@@ -104,42 +103,6 @@ pub const Store = struct {
     /// Lets readers use this store from now on. The caller holds HOME/lock.
     pub fn commit(self: Store, a: A) !void {
         try replace(self.io, try join(a, &.{ self.home, try ready(a) }), try self.readyText(a));
-    }
-
-    /// Says which scripts, by the hexadecimal id, have an output, and whose program gave it. `unread` compares that with
-    /// what a reader takes. The caller commits after it.
-    pub fn settle(self: Store, a: A, ids: []const S) !void {
-        var out: std.ArrayList(u8) = .empty;
-        for (ids) |text| {
-            var id: Digest = undefined;
-            if (text.len != 64) return error.InvalidScriptId;
-            _ = try std.fmt.hexToBytes(&id, text);
-            const by = try self.compiled(a, id) orelse return error.MissingScriptProgram;
-            try out.print(a, "{s} {s}\n", .{ text, try by.file(a) });
-        }
-        try replace(self.io, try self.settledFile(a), out.items);
-    }
-
-    /// How many outputs of the last finished run no reader takes any more. Null when that run did not name them.
-    pub fn unread(self: Store, a: A) !?usize {
-        const raw = Dir.cwd().readFileAlloc(self.io, try self.settledFile(a), a, .limited(64 << 20)) catch |err| switch (err) {
-            error.FileNotFound => return null,
-            else => return err,
-        };
-        var count: usize = 0;
-        var lines = std.mem.tokenizeScalar(u8, raw, '\n');
-        while (lines.next()) |line| {
-            var id: Digest = undefined;
-            if (line.len < 66 or line[64] != ' ') return error.CorruptHostStore;
-            _ = std.fmt.hexToBytes(&id, line[0..64]) catch return error.CorruptHostStore;
-            const by = try self.compiled(a, id);
-            count += @intFromBool(by == null or !std.mem.eql(u8, line[65..], try by.?.file(a)));
-        }
-        return count;
-    }
-
-    fn settledFile(self: Store, a: A) !S {
-        return join(a, &.{ self.home, try std.mem.concat(a, u8, &.{ "settled-", (try ready(a))["ready-".len..] }) });
     }
 
     /// What `open` reads.
@@ -533,15 +496,6 @@ test "rust.host two compilers never share a program or an output directory" {
     try t.expectEqualDeep(Compiler{ .native = native }, try store.compiled(a, id));
     try tmp.dir.writeFile(t.io, .{ .sub_path = try join(a, &.{ try hex(a, id), "program" }), .data = "older" });
     try t.expectEqualDeep(Compiler{ .native = native }, try store.compiled(a, id));
-    // A program that a reader no longer takes gave no output that counts.
-    try t.expectEqual(null, try store.unread(a));
-    try store.settle(a, &.{try hex(a, id)});
-    try t.expectEqual(0, try store.unread(a));
-    try tmp.dir.deleteFile(t.io, try join(a, &.{ try hex(a, id), try (Compiler{ .native = native }).file(a) }));
-    try t.expectEqual(1, try store.unread(a));
-    try t.expectError(error.MissingScriptProgram, store.settle(a, &.{try hex(a, id)}));
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "made", .data = "native" });
-    try (Builder{ .store = store }).adopt(a, id, native, try join(a, &.{ home, "made" }));
     // A later compiler that makes the same bytes uses the first one's program, and so does the one after it.
     var later = store;
     var last = native;

@@ -2213,7 +2213,7 @@ pub fn Constraints(comptime Q: type) type {
                 }
                 for (try s.q.predicates(d)) |p| {
                     const bound = try fold.subst(s.ts, p, s.generic);
-                    try erased.append(s.a, .of(.ty, try fold.eraseFree(s.ts, p)));
+                    try erased.append(s.a, .of(.ty, try outlives.eraseBound(s.ts, p)));
                     try preds.append(s.a, bound);
                 }
                 if (s.q.kind(d) == .trait) {

@@ -881,6 +881,32 @@ test "rust.flow a loan holds while a live local has it" {
     });
 }
 
+// Every row was run through rustc.
+test "rust.flow a refused borrow names what holds it: a destructor, a closure or the function" {
+    const items = " struct G<'a>(&'a mut i32); impl<'a> D for G<'a>{fn release(&mut self){}} struct N<'a>(&'a mut i32); struct O<T>(T); impl<T> D for O<T>{fn release(&mut self){}} fn st<F:Fn()->i32+'static>(_:F){}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a>(s:G<'a>)->&'a mut i32 {&mut *s.0}" ++ items, 713 },
+        .{ "fn f<'a>(s:N<'a>)->&'a mut i32 {&mut *s.0}" ++ items, 0 },
+        .{ "fn f<'a>(s:N<'a>)->&'a &'a mut i32 {&s.0}" ++ items, 515 },
+        .{ "fn f(s:O<i32>)->&'static i32 {&s.0}" ++ items, 713 },
+        .{ "fn f()->i32 {let r; {let t=O(1); r=&t.0;} *r}" ++ items, 713 },
+        .{ "fn f()->i32 {let r; {let t=O(1); r=&t;} r.0}" ++ items, 597 },
+        .{ "fn f<'a>(x:i32)->impl Fn()->i32+'a {||x}" ++ items, 373 },
+        .{ "fn f(x:i32) {st(||x)}" ++ items, 373 },
+        .{ "fn f(x:i32) {let c=||x; st(c)}" ++ items, 373 },
+        .{ "fn f(x:i32)->i32 {let r; {let y=x; r=||y;} r()}" ++ items, 597 },
+        .{ "fn f(x:&mut i32) {let mut a=||*x=1; let mut b=||*x=2; a(); b();}" ++ items, 524 },
+        .{ "fn f(x:&mut i32) {let a=&mut *x; let mut b=||*x=2; *a=1; b();}" ++ items, 500 },
+        .{ "fn f(x:&mut i32)->i32 {let a=&*x; let mut b=||*x=2; b(); *a}" ++ items, 500 },
+        .{ "fn f(x:&mut i32) {let mut b=||*x=2; let a=&*x; b();}" ++ items, 501 },
+        .{ "fn f(x:&mut i32) {let mut b=||*x=2; let a=&mut *x; b();}" ++ items, 501 },
+        .{ "fn f(mut x:i32) {let mut a=||x=1; let mut b=||x=2; a(); b();}" ++ items, 499 },
+        .{ "fn f(mut x:&mut i32) {let mut a=||*x=1; let mut b=||*x=2; a(); b();}" ++ items, 499 },
+        .{ "fn f(x:&mut &mut i32) {let mut a=||**x=1; let mut b=||**x=2; a(); b();}" ++ items, 524 },
+        .{ "fn f(x:&mut i32) {let mut a=||{let mut c=||*x=1; c()}; let mut b=||*x=2; a(); b();}" ++ items, 524 },
+    });
+}
+
 test "rust.flow a body with hundreds of loans has the first conflict of all" {
     // What rustc 1.102 says of each.
     @setEvalBranchQuota(20_000);
@@ -1614,10 +1640,11 @@ test "rust.flow a closure's call lifetime is owed to the body around it through 
         .{ "fn f<W:Fn(i32)>(w:W) {sc(|s|sp(s,||w(1)))} struct Sc<'s,'e:'s>(fn(&'s i32)->&'s i32,fn(&'e i32)->&'e i32); fn sc<'e,F,T>(f:F)->T where F:for<'s> FnOnce(&'s Sc<'s,'e>)->T{loop{}} fn sp<'s,'e,F:FnOnce()+'s>(s:&'s Sc<'s,'e>,f:F){}", 0 },
         .{ "fn f<W:Fn(i32)>(w:W) {sc(|s|sh(|t|sp(s,move||{let x=t;})))} struct Sc<'s,'e:'s>(fn(&'s i32)->&'s i32,fn(&'e i32)->&'e i32); fn sc<'e,F,T>(f:F)->T where F:for<'s> FnOnce(&'s Sc<'s,'e>)->T{loop{}} fn sp<'s,'e,F:FnOnce()+'s>(s:&'s Sc<'s,'e>,f:F){} fn sh<F:FnMut(i32)>(f:F){}", 0 },
         .{ "fn f(w:&i32) {sc(|s|sh(|t|sp(s,||{let x=w;})))} struct Sc<'s,'e:'s>(fn(&'s i32)->&'s i32,fn(&'e i32)->&'e i32); fn sc<'e,F,T>(f:F)->T where F:for<'s> FnOnce(&'s Sc<'s,'e>)->T{loop{}} fn sp<'s,'e,F:FnOnce()+'s>(s:&'s Sc<'s,'e>,f:F){} fn sh<F:FnMut(i32)>(f:F){}", 0 },
-        .{ "fn f(w:&i32) {sc(|s|{let q=1; sp(s,||{let x=&q;})})} struct Sc<'s,'e:'s>(fn(&'s i32)->&'s i32,fn(&'e i32)->&'e i32); fn sc<'e,F,T>(f:F)->T where F:for<'s> FnOnce(&'s Sc<'s,'e>)->T{loop{}} fn sp<'s,'e,F:FnOnce()+'s>(s:&'s Sc<'s,'e>,f:F){}", 597 },
-        .{ "fn f(w:i32) {sc(|s|sp(s,||{let x=&w;}))} struct Sc<'s,'e:'s>(fn(&'s i32)->&'s i32,fn(&'e i32)->&'e i32); fn sc<F,T>(f:F)->T where F:for<'s> FnOnce(&'s Sc<'s,'static>)->T{loop{}} fn sp<'s,'e,F:FnOnce()+'s>(s:&'s Sc<'s,'e>,f:F){}", 597 },
-        .{ "fn f<'e>(o:&Oo<'e>,w:&'e i32) {let k=1; o.go(|s|sp(s,||{let x=&k;}))} struct Oo<'e>(fn(&'e i32)->&'e i32); impl<'e> Oo<'e>{fn go<F:for<'s> FnOnce(&'s Sc<'s,'e>)>(&self,f:F){}} struct Sc<'s,'e:'s>(fn(&'s i32)->&'s i32,fn(&'e i32)->&'e i32); fn sp<'s,'e,F:FnOnce()+'s>(s:&'s Sc<'s,'e>,f:F){}", 597 },
-        .{ "fn f(w:&i32) {sc(|s|sp(s,||{let x=w;}))} struct Sc<'s>(fn(&'s i32)->&'s i32); fn sc<F:for<'s> FnOnce(&'s Sc<'s>)>(f:F){} fn sp<'s,F:FnOnce()+'s>(s:&'s Sc<'s>,f:F){}", 597 },
+        .{ "fn f(w:&i32) {sc(|s|{let q=1; sp(s,||{let x=&q;})})} struct Sc<'s,'e:'s>(fn(&'s i32)->&'s i32,fn(&'e i32)->&'e i32); fn sc<'e,F,T>(f:F)->T where F:for<'s> FnOnce(&'s Sc<'s,'e>)->T{loop{}} fn sp<'s,'e,F:FnOnce()+'s>(s:&'s Sc<'s,'e>,f:F){}", 373 },
+        .{ "fn f(w:i32) {sc(|s|sp(s,||{let x=&w;}))} struct Sc<'s,'e:'s>(fn(&'s i32)->&'s i32,fn(&'e i32)->&'e i32); fn sc<F,T>(f:F)->T where F:for<'s> FnOnce(&'s Sc<'s,'static>)->T{loop{}} fn sp<'s,'e,F:FnOnce()+'s>(s:&'s Sc<'s,'e>,f:F){}", 373 },
+        .{ "fn f<'e>(o:&Oo<'e>,w:&'e i32) {let k=1; o.go(|s|sp(s,||{let x=&k;}))} struct Oo<'e>(fn(&'e i32)->&'e i32); impl<'e> Oo<'e>{fn go<F:for<'s> FnOnce(&'s Sc<'s,'e>)>(&self,f:F){}} struct Sc<'s,'e:'s>(fn(&'s i32)->&'s i32,fn(&'e i32)->&'e i32); fn sp<'s,'e,F:FnOnce()+'s>(s:&'s Sc<'s,'e>,f:F){}", 373 },
+        // rustc also refuses this one, as E0521 and E0597: it blames the lifetime of `Sc` first.
+        .{ "fn f(w:&i32) {sc(|s|sp(s,||{let x=w;}))} struct Sc<'s>(fn(&'s i32)->&'s i32); fn sc<F:for<'s> FnOnce(&'s Sc<'s>)>(f:F){} fn sp<'s,F:FnOnce()+'s>(s:&'s Sc<'s>,f:F){}", 373 },
     });
 }
 
@@ -1676,7 +1703,7 @@ test "rust.flow a closure that casts a reference to a pointer borrows what it po
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f(x:&mut i32) {let _=||{let mut p=x as *mut i32; g(&mut p)}; h(x);} fn g(p:&mut *mut i32){} fn h(x:&mut i32){}", 0 },
         .{ "fn f(x:&mut i32)->i32 {let c=||{let _p=x as *const i32;}; let n=*x; c(); n}", 0 },
-        .{ "fn f(x:&mut i32) {let mut c=||{let _p=x as *mut i32;}; h(x); c();} fn h(x:&mut i32){}", 499 },
+        .{ "fn f(x:&mut i32) {let mut c=||{let _p=x as *mut i32;}; h(x); c();} fn h(x:&mut i32){}", 501 },
         .{ "fn f(x:&mut i32) {let c=move||{let _p=x as *mut i32;}; h(x);} fn h(x:&mut i32){}", 382 },
     });
 }
@@ -1970,9 +1997,9 @@ test "rust.flow a closure captures what a reference points at where another refe
         .{ "fn f<'a>(x:&'a u8)->impl Fn()+'a {k(||{let y:&u8=if true {x} else {&1};})} fn k<F:Fn()>(f:F)->F{f}", 0 },
         .{ "fn f<'a>(x:&'a u8)->impl Fn()+'a {k(||{let y:(&u8,u8)=(x,1);})} fn k<F:Fn()>(f:F)->F{f}", 0 },
         .{ "fn f<'a>(x:&'a u8)->impl Fn()+'a {k(||{let mut y=&3; y=x;})} fn k<F:Fn()>(f:F)->F{f}", 0 },
-        .{ "fn f<'a>(x:&'a u8)->impl Fn()+'a {k(||{v(x);})} fn k<F:Fn()>(f:F)->F{f} fn v<T>(x:T){}", 515 },
-        .{ "fn f<'a>(x:&'a u8)->impl Fn()+'a {k(||{let y=x;})} fn k<F:Fn()>(f:F)->F{f}", 515 },
-        .{ "fn f<'a>(x:u8)->impl Fn()+'a {k(||{v(&x);})} fn k<F:Fn()>(f:F)->F{f} fn v(x:&u8){}", 515 },
+        .{ "fn f<'a>(x:&'a u8)->impl Fn()+'a {k(||{v(x);})} fn k<F:Fn()>(f:F)->F{f} fn v<T>(x:T){}", 373 },
+        .{ "fn f<'a>(x:&'a u8)->impl Fn()+'a {k(||{let y=x;})} fn k<F:Fn()>(f:F)->F{f}", 373 },
+        .{ "fn f<'a>(x:u8)->impl Fn()+'a {k(||{v(&x);})} fn k<F:Fn()>(f:F)->F{f} fn v(x:&u8){}", 373 },
     });
 }
 

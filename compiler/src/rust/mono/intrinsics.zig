@@ -278,7 +278,7 @@ const scalable = std.StaticStringMap(void).initComptime(.{ .{"sve_tuple_create2"
 pub fn find(q: anytype, d: Def) !?Rule {
     if (q.kind(d) == .fn_) if (q.parent(d)) |owner| if (q.kind(owner) == .foreign_mod and std.mem.eql(u8, q.text(q.types.get((try q.signature(d)).sig).sig.abi), "llvm-intrinsic"))
         return barriers.get(try @import("dispatch.zig").linkName(q, d)) orelse .vendor;
-    if (q.kind(d) != .fn_ or !@import("../items/data.zig").hasAttribute(q, d, "rustc_intrinsic")) return null;
+    if (q.kind(d) != .fn_ or !@import("../items/data.zig").hasAttribute(q, d, .rustc_intrinsic)) return null;
     if (rules.get(q.text(q.name(d)))) |rule| return rule;
     if (q.node(d) == .item_fn and q.node(d).item_fn.body != .none) return null;
     if (scalable.has(q.text(q.name(d)))) return error.GapScalableVector;
