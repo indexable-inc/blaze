@@ -60,9 +60,11 @@ fn reifyClosure(c: anytype, v: T) !T {
 
 // Without a concrete expectation, a later arm can force earlier function
 // items to reify or a mutable reference to become shared.
-pub fn join(c: anytype, e: E, a: T, b: T) !T {
-    if (a == b or b == T.never) return a;
-    if (a == T.never) return b;
+pub fn join(c: anytype, e: E, first: T, second: T) !T {
+    if (first == second or second == T.never) return first;
+    if (first == T.never) return second;
+    const a = try outer(c, first);
+    const b = try outer(c, second);
     const x = c.ts.get(c.table.shallow(a));
     const y = c.ts.get(c.table.shallow(b));
     if (x == .ref and y == .ref and c.ts.tag(x.ref.ty) == .array and c.ts.tag(y.ref.ty) == .array and !try eq(&c.table, x.ref.ty, y.ref.ty))
@@ -76,7 +78,10 @@ pub fn join(c: anytype, e: E, a: T, b: T) !T {
     const both_callable = (x == .closure or x == .fn_ptr or x == .fn_def) and (y == .closure or y == .fn_ptr or y == .fn_def);
     const left = if (both_callable) try reifyClosure(c, a) else a;
     const right = if (both_callable) try reifyClosure(c, b) else b;
-    return try @import("../../types/relate.zig").lub(&c.table, c.q, left, right) orelse c.fault(e, .mismatched_types, b, a);
+    if (try @import("../../types/relate.zig").lub(&c.table, c.q, left, right)) |both| return both;
+    if (try operator.reaches(c, right, left)) return left;
+    if (try operator.reaches(c, left, right)) return right;
+    return c.fault(e, .mismatched_types, b, a);
 }
 
 // A coercion depends on both outer types. Comparing with a variable would
