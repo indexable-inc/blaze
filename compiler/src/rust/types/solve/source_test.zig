@@ -192,3 +192,34 @@ test "rust.body only a default type leaves its projection open, and the attribut
     try std.testing.expectEqual(null, try check("#[rustc_do_not_const_check] const fn f()->u8{g()} fn g()->u8{1}" ++ decl));
     try std.testing.expectEqual(typed.Code.not_const, try check("const fn f()->u8{g()} fn g()->u8{1}" ++ decl));
 }
+
+test "rust.body an object with for<'a> takes what holds for every lifetime" {
+    const decl =
+        \\ #[lang="sized"] trait Sized{} #[lang="unsize"] trait Unsize<T:?Sized>{} #[lang="tuple_trait"] trait Tuple{}
+        \\ #[lang="fn_once"] #[rustc_paren_sugar] trait FnOnce<A:Tuple>{#[lang="fn_once_output"] type Output;} #[lang="fn_mut"] #[rustc_paren_sugar] trait FnMut<A:Tuple>:FnOnce<A>{} #[lang="fn"] #[rustc_paren_sugar] trait Fn<A:Tuple>:FnMut<A>{}
+        \\ fn call<R>(_:&dyn Fn(&u8)->R)->R{loop{}} fn get(x:&u8)->u8{*x} fn wide(x:&u16)->u8{0} fn long(x:&'static u8)->u8{0}
+        \\ struct Own<T:?Sized>(T); #[lang="coerce_unsized"] trait CoerceUnsized<T>{} impl<T:?Sized+Unsize<U>,U:?Sized> CoerceUnsized<Own<U>> for Own<T>{} fn own<T>(x:T)->Own<T>{Own(x)}
+        \\ trait Send{} impl Send for u8{} trait P<'a>{fn put(&self,x:&'a u8)->&'a u8;} struct S; impl<'a> P<'a> for S{fn put(&self,x:&'a u8)->&'a u8{x}} fn takes(_:&dyn for<'a> P<'a>){}
+    ;
+    const cases = [_]struct { []const u8, ?typed.Code }{
+        .{ "fn f()->u8{call(&get)}", null },
+        .{ "fn f()->u8{call(&|x|*x)}", null },
+        .{ "fn f()->u8{call(&|x:&u8|*x)}", null },
+        .{ "fn f(k:u8)->u8{call(&|x|get(x)+k)}", null },
+        .{ "fn f()->Own<dyn Fn(&u8)->u8>{own(|x|*x)}", null },
+        .{ "fn f<F:Fn(&u8)->u8>(g:F)->Own<dyn Fn(&u8)->u8>{own(g)}", null },
+        .{ "fn f<'x>(d:&dyn for<'a> P<'a>,x:&'x u8)->&'x u8{takes(d); d.put(x)}", null },
+        .{ "fn f(){takes(&S)}", null },
+        .{ "fn f()->u8{call(&wide)}", .unsatisfied_bound },
+        .{ "fn f()->u8{call(&long)}", .unsatisfied_bound },
+        .{ "fn f()->u16{call::<u16>(&get)}", .unsatisfied_bound },
+        .{ "fn f<F:Fn(&u16)->u8>(g:F)->Own<dyn Fn(&u8)->u8>{own(g)}", .unsatisfied_bound },
+        .{ "fn f(){takes(&1u8)}", .unsatisfied_bound },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        const source = try std.mem.concat(std.testing.allocator, u8, &.{ case[0], decl });
+        defer std.testing.allocator.free(source);
+        try std.testing.expectEqual(case[1], try check(source));
+    }
+}

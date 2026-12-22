@@ -9,20 +9,20 @@ const Term = ty.Term;
 const Result = root.Result;
 const Set = std.array_hash_map.Auto(Term, void);
 
-pub fn existential(s: anytype, t: Term, p: Term) anyerror!Term {
-    const first = [_]ty.Arg{.of(.ty, t)};
+/// What `t` has to satisfy to be the object that lists `p`. The object's `for<..>` becomes the goal's own.
+pub fn existential(s: anytype, t: Term, p: Term, regions: u32) anyerror!Term {
+    const first = [_]ty.Arg{.of(.ty, try fold.shift(s.ts, t, 1))};
     return switch (s.ts.get(p)) {
-        .exists_trait => |x| s.traitGoal(x.trait, try root.concat(s.ts, &first, s.ts.items(x.args))),
+        .exists_trait => |x| s.ts.make(.{ .is_trait = .{ .regions = regions, .trait = x.trait, .args = try root.concat(s.ts, &first, s.ts.items(x.args)), .constness = .not, .polarity = .positive } }),
         .exists_auto => |x| s.traitGoal(x.trait, try s.ts.list(&first)),
-        .exists_projection => |x| s.ts.make(.{ .is_projection = .{ .regions = 0, .def = x.def, .args = try root.concat(s.ts, &first, s.ts.items(x.args)), .term = x.term } }),
+        .exists_projection => |x| s.ts.make(.{ .is_projection = .{ .regions = regions, .def = x.def, .args = try root.concat(s.ts, &first, s.ts.items(x.args)), .term = x.term } }),
         else => error.InvalidExistential,
     };
 }
 
 fn addObject(s: anytype, set: *Set, t: Term) anyerror!void {
     const d = s.ts.get(t).dynamic;
-    if (d.regions != 0) return error.HigherRankedObject;
-    for (s.ts.items(d.preds)) |p| try set.put(s.table.a, try existential(s, t, p.term()), {});
+    for (s.ts.items(d.preds)) |p| try set.put(s.table.a, try existential(s, t, p.term(), d.regions), {});
 }
 
 const Def = @import("../../ids.zig").Def;
@@ -220,10 +220,8 @@ fn matches(s: anytype, g: Term, candidate: Term) anyerror!bool {
 
 pub fn object(s: anytype, t: Term, target: Term) anyerror!Result {
     const dst = s.ts.get(target).dynamic;
-    if (dst.regions != 0) return error.HigherRankedObject;
     const src = s.ts.get(t);
     if (src == .dynamic) {
-        if (src.dynamic.regions != 0) return error.HigherRankedObject;
         if (dst.region != Term.re_erased and src.dynamic.region != Term.re_static and dst.region != src.dynamic.region) return error.ObjectOutlives;
     } else {
         const sized = s.q.lang(.sized) orelse return error.MissingSized;
@@ -232,10 +230,10 @@ pub fn object(s: anytype, t: Term, target: Term) anyerror!Result {
         if (dst.region != Term.re_erased) return error.ObjectOutlives;
     }
     for (s.ts.items(dst.preds)) |p| {
-        const goal = try existential(s, t, p.term());
+        const goal = try existential(s, t, p.term(), dst.regions);
         // Upcasting requires evidence on the object itself. Blanket impls
         // cannot supply a missing vtable segment.
-        const result = if (src == .dynamic) (try lookup(s, goal, t, .no_args)) orelse return root.no(goal) else try s.prove(goal);
+        const result = if (src == .dynamic) (try lookup(s, try root.instantiate(s, goal, true), t, .no_args)) orelse return root.no(goal) else try s.prove(goal);
         if (result.status != .yes) return result;
     }
     return root.yes;

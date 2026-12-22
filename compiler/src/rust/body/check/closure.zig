@@ -189,7 +189,7 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
             break :blk c.ts.items(c.ts.get(p.sig).sig.tys);
         },
         .infer => try expectations(c, e, c.table.shallow(v), &regions),
-        .dynamic => |obj| try objectSignature(c, obj),
+        .dynamic => |obj| try objectSignature(c, obj, &regions),
         .alias => return error.UnnormalizedClosureExpectation,
         else => &.{},
     } else &.{};
@@ -316,10 +316,12 @@ pub fn erasedRegions(ts: ty.Types, v: T) !u32 {
 
 // The existential projection omits Self. It supplies an expectation
 // without turning a borrowing closure into a function pointer.
-fn objectSignature(c: anytype, obj: @FieldType(ty.Kind, "dynamic")) ![]const ty.Arg {
-    if (obj.regions != 0) return error.HigherRankedObject;
+fn objectSignature(c: anytype, obj: @FieldType(ty.Kind, "dynamic"), regions: *u32) ![]const ty.Arg {
     const output = c.q.lang(.fn_once_output) orelse return &.{};
-    for (c.ts.items(obj.preds)) |arg| {
+    const erased = try c.a.alloc(ty.Arg, obj.regions);
+    @memset(erased, .of(.region, .re_erased));
+    const preds = if (obj.regions == 0) obj.preds else try @import("../../types/fold.zig").open(c.ts, obj.preds, try c.ts.list(erased));
+    for (c.ts.items(preds)) |arg| {
         const k = c.ts.get(arg.term());
         if (k != .exists_projection or k.exists_projection.def != output) continue;
         const p = k.exists_projection;
@@ -329,6 +331,7 @@ fn objectSignature(c: anytype, obj: @FieldType(ty.Kind, "dynamic")) ![]const ty.
         const values = try c.a.alloc(ty.Arg, inputs.len + 1);
         @memcpy(values[0..inputs.len], inputs);
         values[inputs.len] = p.term;
+        regions.* = obj.regions;
         return values;
     }
     return &.{};

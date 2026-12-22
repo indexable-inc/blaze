@@ -624,9 +624,9 @@ pub fn Solver(comptime Q: type) type {
             }
             if (s.q.langOf(tr) == .unsize) {
                 const target = ts.get(items[1].term());
-                if (target != .dynamic or target.dynamic.regions != 0 or target.dynamic.region != Term.re_erased) return null;
+                if (target != .dynamic or target.dynamic.region != Term.re_erased) return null;
                 try goals.append(s.table.a, try s.traitGoal(s.q.lang(.sized) orelse return error.MissingSized, try ts.list(&.{items[0]})));
-                for (ts.items(target.dynamic.preds)) |p| try goals.append(s.table.a, try bounds.existential(s, self, p.term()));
+                for (ts.items(target.dynamic.preds)) |p| try goals.append(s.table.a, try bounds.existential(s, self, p.term(), target.dynamic.regions));
                 return .{};
             }
             const n = (try s.q.generics(tr)).count();
