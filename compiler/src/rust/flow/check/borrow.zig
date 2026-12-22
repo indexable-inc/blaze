@@ -65,6 +65,7 @@ const Analysis = struct {
     a: A,
     b: *const g.Body,
     ts: ?Types,
+    owned: @import("regions.zig").OwnedResults = .{},
     regions: bool,
     calls: Calls,
     locals: []Carrier,
@@ -333,7 +334,8 @@ const Analysis = struct {
                         try s.event(v.dest.local, .write);
                     },
                 } else {
-                    if (@backingInt(ty) > @backingInt(Ty.unit)) return error.CallResultRegions;
+                    if (v.target != null and @backingInt(ty) > @backingInt(Ty.unit))
+                        try s.owned.require(s.a, s.ts orelse return error.CallResultRegions, ty, 0);
                     try s.event(v.dest.local, .write);
                 }
                 if (v.target) |t| try s.edge(t);
