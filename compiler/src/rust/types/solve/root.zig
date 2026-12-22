@@ -325,9 +325,13 @@ pub fn Solver(comptime Q: type) type {
             // Each condition of an adapter asks for the inner iterator's item again: without this, the
             // work doubles or worse with every adapter.
             const again: ?Term = if (s.trace != null) null else if (global) g else try s.answerKey(g);
+            if (again) |k2| if (s.table.proof(k2)) |found| if (try s.same(k2, found.goal, g)) {
+                try s.table.oweAgain(found);
+                s.regional = s.regional or found.regional;
+                return yes;
+            };
             if (again) |k2| if (s.table.answer(k2)) |found| {
-                const holds = found.status != .yes or k2 == g or try eq(s.table, s.ts.get(found.goal).is_projection.term.term(), s.ts.get(g).is_projection.term.term());
-                if (holds) {
+                if (found.status != .yes or try s.same(k2, found.goal, g)) {
                     if (found.reads) s.closure_reads +%= 1;
                     s.regional = s.regional or found.regional;
                     return switch (found.status) {
@@ -415,17 +419,21 @@ pub fn Solver(comptime Q: type) type {
             s.regional = false;
             s.uniform = false;
             defer s.regional = s.regional or outside;
-            const last = global and s.concrete(g);
+            const last = s.trace == null and s.concrete(g);
+            const impls = if (last) s.table.snapshot() else undefined;
             var result = s.evaluate(g, !last) catch |err| switch (err) {
                 error.InferenceOverflow, error.FoldOverflow, error.BinderOverflow => overflow(g),
-                else => return err,
+                else => {
+                    if (last) s.table.rollback(impls);
+                    return err;
+                },
             };
-            if (last and result.status != .yes) if (try bounds.search(s, g, s.ts.items(s.ts.get(g).is_trait.args)[0].term())) |found| {
-                if (found.status == .yes) {
-                    s.table.owed.shrinkRetainingCapacity(snap.owed);
+            if (last) if (result.status == .yes) s.table.commit(impls) else {
+                s.table.rollback(impls);
+                if (try bounds.search(s, g, s.table.shallow(try bounds.subject(s, g)))) |found| if (found.status == .yes) {
                     s.uniform = false;
                     result = found;
-                }
+                };
             };
             const inner = s.regional;
             const regional = result.status == .yes and (inner or (!s.uniform and s.sensitive(g)));
@@ -460,7 +468,10 @@ pub fn Solver(comptime Q: type) type {
             }
             s.turns &= ~bit(place);
             // A goal that stays open may still hold where a coinductive goal that it needs is above it.
-            if (closed and result.status == .yes) s.cycles = before;
+            if (closed) switch (result.status) {
+                .yes, .no => s.cycles = before,
+                .ambiguous, .overflow => {},
+            };
             if (independent and !indebted and result.status == .yes) {
                 // Only the fixed point at the root can publish provisional successes.
                 if (global and (before == s.cycles or s.depth == 1)) s.cache.slot(k).store(if (regional) k | regional_bit else k, .monotonic);
@@ -487,7 +498,7 @@ pub fn Solver(comptime Q: type) type {
                 const goal = if (status == .yes) try s.table.resolve(g) else g;
                 if (shared and independent and !indebted and !regional and goal == g) {
                     try s.table.rememberForm(key, status);
-                } else try s.table.remember(.{ .key = k2, .goal = goal, .failed = result.failed, .status = status, .regional = regional, .reads = !independent });
+                } else if (!(indebted and independent and status == .yes and !s.env.isLocal() and try s.table.rememberProof(k2, goal, regional, snap.owed))) try s.table.remember(.{ .key = k2, .goal = goal, .failed = result.failed, .status = status, .regional = regional, .reads = !independent });
             };
             return result;
         }
@@ -511,6 +522,10 @@ pub fn Solver(comptime Q: type) type {
             if (value != .infer or value.infer.kind != .general) return g;
             k.is_projection.term = .of(.ty, .err);
             return s.ts.make(k);
+        }
+        /// Gives `g`, whose answer has the key `k`, the value that `found` has.
+        fn same(s: *Self, k: Term, found: Term, g: Term) !bool {
+            return k == g or try eq(s.table, s.ts.get(found).is_projection.term.term(), s.ts.get(g).is_projection.term.term());
         }
         pub fn ignored(s: *Self, g: Term) !void {
             s.regional = true;
@@ -587,16 +602,23 @@ pub fn Solver(comptime Q: type) type {
             }
             try s.table.owed.append(s.table.a, .{ .def = def, .need = .{ .predicate = @intCast(predicate) }, .args = args });
         }
-        /// Whether the bounds in scope are asked after the impls: `u8: Tr` names nothing that they are about.
-        /// To compare it with `<T as X>::Y: Tr` takes the value of `T::Y`, whose proof can need the same of
-        /// the next such type, and so on through all of them.
+        /// Whether the bounds in scope are asked after the impls: `u8: Tr` and `<u8 as Tr>::X` name nothing
+        /// that they are about. To compare them with `<T as X>::Y: Tr` takes the value of `T::Y`, whose proof
+        /// can need the same of the next such type. Those that are open already leave the answer provisional,
+        /// so it is found again each time.
         fn concrete(s: *Self, g: Term) bool {
             if (s.env == Term.no_args) return false;
-            const k = s.ts.get(g);
-            if (k != .is_trait or k.is_trait.polarity != .positive or k.is_trait.regions != 0) return false;
-            const flags = s.ts.flags(k.is_trait.args);
-            return !(flags.has_param or flags.has_alias or flags.has_placeholder or flags.has_err) and switch (s.ts.tag(s.ts.items(k.is_trait.args)[0].term())) {
+            const args = switch (s.ts.get(g)) {
+                .is_trait => |p| if (p.polarity == .positive and p.regions == 0) p.args else return false,
+                .is_projection => |p| if (p.regions == 0) p.args else return false,
+                else => return false,
+            };
+            const flags = s.ts.flags(args);
+            if (flags.has_param or flags.has_infer or flags.has_placeholder or flags.has_err) return false;
+            // These have bounds of their own, which come first.
+            return switch (s.ts.get(s.ts.items(args)[0].term())) {
                 .dynamic => false,
+                .alias => |a| a.kind == .projection,
                 else => true,
             };
         }
@@ -1050,12 +1072,13 @@ pub fn Solver(comptime Q: type) type {
             const had = goals.items.len;
             switch (kind) {
                 inline .is_trait, .is_projection => |*p| {
-                    // Under a binder too: `FnMut(&mut <P as Parser<?I>>::Output)`. `spread` gives up on a type that
-                    // names a lifetime of the binder, which no variable can stand for.
-                    if (s.ts.flags(p.args).has_alias) p.args = try s.spread(p.args, goals) orelse return false;
+                    // A variable can stand for no lifetime of the goal's binder. `for<'a> F: FnMut<(&'a P::Output,)>`
+                    // still gives up `P::Output`.
+                    const escaping: relate.Escaping = if (p.regions != 0) .keep else .refuse;
+                    if (s.ts.flags(p.args).has_alias) p.args = try s.spread(p.args, goals, escaping) orelse return false;
                     // `<T as Tr>::X == <(?A, ?B) as Tr>::X`, where T's bound gives no value.
                     if (@hasField(@TypeOf(p.*), "term")) if (s.ts.flags(p.term.term()).has_alias) {
-                        const value = try s.spread(try s.ts.list(&.{p.term}), goals) orelse return false;
+                        const value = try s.spread(try s.ts.list(&.{p.term}), goals, escaping) orelse return false;
                         p.term = s.ts.items(value)[0];
                     };
                 },
@@ -1067,10 +1090,14 @@ pub fn Solver(comptime Q: type) type {
         }
         /// The values of the associated types in a trait's arguments. Where one waits for a variable,
         /// puts a variable for each, and a goal for its value. Null when that cannot be said as a goal.
-        fn spread(s: *Self, args: Term, goals: *std.ArrayList(Term)) anyerror!?Term {
+        fn spread(s: *Self, args: Term, goals: *std.ArrayList(Term), escaping: relate.Escaping) anyerror!?Term {
             // A known value tells the impls apart. What is left as written has no value here.
             var known = args;
-            const reduced = s.normalize(&known) catch |err| return if (err == error.UnevaluatedConstant or err == error.EscapingAliasBinder) null else err;
+            const reduced = s.normalize(&known) catch |err| switch (err) {
+                error.EscapingAliasBinder => if (escaping == .keep) ambiguous else return null,
+                error.UnevaluatedConstant => return null,
+                else => return err,
+            };
             switch (reduced.status) {
                 .yes => return try s.table.resolve(known),
                 .no, .overflow => return null,
@@ -1079,7 +1106,7 @@ pub fn Solver(comptime Q: type) type {
             const aliases = &s.table.obligations;
             const mark = aliases.items.len;
             defer aliases.shrinkRetainingCapacity(mark);
-            const out = relate.generalize(s.table, args, aliases, .refuse) catch |err| return if (err == error.EscapingAliasBinder) null else err;
+            const out = relate.generalize(s.table, args, aliases, escaping) catch |err| return if (err == error.EscapingAliasBinder) null else err;
             for (aliases.items[mark..]) |o| {
                 const k = s.ts.get(o.alias);
                 if (k != .alias) return null;
@@ -1131,7 +1158,12 @@ pub fn Solver(comptime Q: type) type {
             const owed = s.table.owed.items.len;
             const had = goals.items.len;
             const found = try s.expandOnly(try instantiate(s, written, true), goals) orelse return null;
-            if (found.value) |value| if (!try eq(s.table, found.expected, value)) return null;
+            if (found.value) |value| {
+                // An associated type that waits, as in `fn(&mut C, C::Pixel)`, and every lifetime are for the goal itself, which stays.
+                const expected = try s.spread(try fold.erase(s.ts, found.expected), goals, .refuse) orelse return null;
+                const actual = try s.spread(try fold.erase(s.ts, value), goals, .refuse) orelse return null;
+                if (!try eq(s.table, expected, actual)) return null;
+            }
             goals.shrinkRetainingCapacity(had);
             s.table.owed.shrinkRetainingCapacity(owed);
             const now = try s.table.resolve(written);
@@ -1157,7 +1189,7 @@ pub fn Solver(comptime Q: type) type {
             if (s.q.kind(tr) != .trait) return null;
             const all = switch (kind) {
                 inline .is_trait, .is_projection => |*p| blk: {
-                    if (ts.flags(p.args).has_alias) p.args = try s.spread(p.args, goals) orelse return null;
+                    if (ts.flags(p.args).has_alias) p.args = try s.spread(p.args, goals, .refuse) orelse return null;
                     break :blk p.args;
                 },
                 else => unreachable,
@@ -1174,7 +1206,10 @@ pub fn Solver(comptime Q: type) type {
                 const f = ts.get(self).fn_def;
                 const sig = try s.q.signature(f.def);
                 // Flow checks the binder's regions.
-                const raw = ts.get(try fold.erase(ts, try fold.subst(ts, sig.sig, f.args))).sig;
+                const any = try s.table.a.alloc(Arg, sig.regions);
+                defer s.table.a.free(any);
+                @memset(any, .of(.region, .re_erased));
+                const raw = ts.get(try fold.open(ts, try fold.erase(ts, try fold.subst(ts, sig.sig, f.args)), try ts.list(any))).sig;
                 if (raw.flags.is_unsafe or raw.flags.variadic) return null;
                 const tys = ts.items(raw.tys);
                 if (tys.len == 0) return error.InvalidSignature;
@@ -1183,7 +1218,9 @@ pub fn Solver(comptime Q: type) type {
                 return .{ .value = try ts.make(.{ .tuple = .{ .elems = try ts.list(tys[0 .. tys.len - 1]) } }), .expected = items[1].term() };
             };
             switch (ts.tag(self)) {
-                .param, .placeholder, .dynamic => return null,
+                .param, .placeholder => return null,
+                // What the object lists comes first, below. Besides, `impl AsRef<A> for dyn Tr` is an impl like any.
+                .dynamic => if (s.q.langOf(tr) != null) return null,
                 // Only an impl for all types fits one, and its own bounds come first, below.
                 .alias => if (ts.get(self).alias.kind != .opaque_ or s.q.langOf(tr) != null and s.q.langOf(tr) != .unsize) return null,
                 .adt => {},

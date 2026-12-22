@@ -66,6 +66,8 @@ test "rust.flow temporaries of a block tail end where the edition says" {
         .{ "fn go(l:*mut i32,_:bool){let x={let a=D(l,1); peek(&D(l,2))}; unsafe{*l=*l*10+x;}}", .{ 128, 128, 218, 218 } },
         .{ "fn go(l:*mut i32,_:bool){let x={let a=D(l,1); peek(&D(l,2))+{let b=D(l,3); peek(&D(l,4))}}; unsafe{*l=*l*10+x;}}", .{ 31436, 31436, 43226, 43226 } },
         .{ "fn go(l:*mut i32,c:bool){let _a=D(l,1); if c {let b=D(l,2); peek(&D(l,3)); peek(&D(l,4)); } else {let b=D(l,5); peek(&D(l,6));}}", .{ 651, 3421, 651, 3421 } },
+        // The head of a `for` keeps nothing for the block whose tail the loop is.
+        .{ "fn go(l:*mut i32,c:bool){let _a=D(l,1); for _ in one(&D(l,2)) {peek(&D(l,3)); if c {return}}} struct It(i32); fn one(_:&D)->It{It(1)} enum O<T>{#[lang=\"None\"] None,#[lang=\"Some\"] Some(T)} #[lang=\"into_iter\"] fn start(x:It)->It{x} #[lang=\"next\"] fn step(x:&mut It)->O<i32>{if x.0==0 {O::None} else {x.0=0; O::Some(1)}}", .{ 321, 321, 321, 321 } },
         .{ "fn go(l:*mut i32,c:bool){let a=D(l,1); match if c {E::One(D(l,2))} else {E::No} {E::One(d)=>{peek(&D(l,3)); drop(d)}, E::Two(..)=>{}, E::No=>{}}}", .{ 1, 321, 1, 321 } },
         .{ "fn go(l:*mut i32,c:bool){inner(l,c); unsafe{*l=*l*10+7;}} fn inner(l:*mut i32,c:bool)->i32{let a=D(l,1); peek(&D(l,2))}", .{ 127, 127, 217, 217 } },
         .{ "fn go(l:*mut i32,c:bool){let _a=D(l,1); if let E::Two(..)=(if c {E::Two(D(l,2),D(l,3))} else {E::One(D(l,4))}) {peek(&D(l,5));} else {peek(&D(l,6));} peek(&D(l,7));}", .{ 6471, 52371, 4671, 52371 } },
@@ -178,4 +180,41 @@ test "rust.flow a box whose pointer has a pattern ends the part that is left in 
         "#[lang=\"owned_box\"] struct Box<T:PointeeSized>(Solid<T>,*mut i32); impl<T:PointeeSized> Drop for Box<T>{fn drop(&mut self){unsafe{*self.1=*self.1*10+9;}}} struct D(*mut i32,i32); impl Drop for D{fn drop(&mut self){unsafe{*self.0=*self.0*10+self.1;}}} struct P{a:D,b:D} ";
     try @import("../programs.zig").expectSourceIn(.rust2024, traits ++
         "fn f()->i32{let mut n=0; go(&mut n); n} fn go(l:*mut i32){let mut m=M(P{a:D(l,1),b:D(l,2)}); let b=Box(Solid(unsafe{transmute::<*mut P,refined!(*const P is !null)>(&mut m.0 as *mut P)}),l); drop(b.a); unsafe{*l=*l*10+6;}}", 1629);
+}
+
+test "rust.flow jumps out of n live values share their way down" {
+    const rust = @import("../../mod.zig");
+    const Input = struct {
+        threadlocal var text: []const u8 = "";
+        fn read(_: A, _: []const u8) anyerror![]const u8 {
+            return text;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var sizes: [3][2]usize = undefined;
+    for (&sizes, 1..) |*size, n| {
+        var source = std.Io.Writer.Allocating.init(a);
+        try source.writer.writeAll("fn f(c:bool){");
+        for (0..8 * n) |i| try source.writer.print("let a{d}=if c {{return}} else {{R(0)}};", .{i});
+        try source.writer.writeAll("} #[lang=\"sized\"] trait S {} #[lang=\"copy\"] trait C {} #[lang=\"drop\"] trait D {fn release(&mut self);} struct R(i32); impl D for R {fn release(&mut self){}}");
+        Input.text = source.written();
+        const symbols = try a.create(rust.names.Symbols);
+        try symbols.init(a);
+        const ts: ty.Types = .{ .global = try a.create(ty.Global), .local = try a.create(ty.Types.Local) };
+        try ts.global.init(a);
+        try ts.local.?.init(a);
+        const names = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "sample", .file = "flow.rs", .read = Input.read, .edition = .rust2024 });
+        var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{&names}, &.{names.rows.len}, 1, &rust.mono.above);
+        var q = db.worker(a, 0);
+        try q.buildIndex();
+        const h = try rust.body.lower(a, &names, names.children(names.table.root)[0], symbols);
+        const t = try rust.body.check(a, ts, &q, &h, .rust2024);
+        var cache: rust.flow.Cache = .{};
+        const result = try rust.flow.runWithItems(a, ts, &q, &cache, &h, &t, t.expr_ty[@backingInt(h.value)], .rust2024, true);
+        try std.testing.expect(result == .body);
+        size.* = .{ result.body.blocks.len, result.body.statements.len };
+    }
+    for (0..2) |i| try std.testing.expectEqual(sizes[1][i] - sizes[0][i], sizes[2][i] - sizes[1][i]);
 }

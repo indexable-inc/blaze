@@ -29,7 +29,13 @@ pub fn Interner(comptime T: type, comptime known: []const []const T, comptime sh
         }
 
         const Entry = packed struct(u64) { id: u32 = empty, tag: u32 = 0 };
-        const Table = struct { slots: []Atomic(u64) };
+        const Table = struct {
+            slots: []Atomic(u64),
+            pub const changes = true;
+            pub fn imaged(table: *const Table, w: anytype, at: usize) @TypeOf(w.*).Error!void {
+                w.point(at + @offsetOf(Table, "slots"), try w.again(Atomic(u64), table.slots));
+            }
+        };
         const Shard = struct {
             /// Replaced when it grows. A reader of an old table can only miss,
             /// and a miss looks again under the lock.
@@ -116,16 +122,30 @@ pub fn Interner(comptime T: type, comptime known: []const []const T, comptime sh
             return first << chunk_bits;
         }
 
+        /// Whether the word at `at` can change when an item is added: all that `imaged` never leaves to the layer below.
+        pub fn changes(self: *const Self, at: usize) bool {
+            if (at -% @intFromPtr(self) < @sizeOf(Self)) return true;
+            for (&self.shards) |*s| if (s.shard.table.load(.monotonic)) |table|
+                if (at -% @intFromPtr(table.slots.ptr) < table.slots.len * @sizeOf(u64)) return true;
+            return false;
+        }
+
         /// For `store/heap_image.zig`. Nobody adds meanwhile.
         pub fn imaged(self: *const Self, w: anytype, at: usize) @TypeOf(w.*).Error!void {
             try w.later(std.heap.ArenaAllocator, at + @offsetOf(Self, "arena"), 1);
             try w.later(Padded, at + @offsetOf(Self, "shards"), self.shards.len);
+            // Whoever maps it starts new chunks, so a layer above can point into these.
+            if (@TypeOf(w.*).closes) for (0..self.shards.len) |i| {
+                w.view(Shard, at + @offsetOf(Self, "shards") + i * @sizeOf(Padded) + @offsetOf(Padded, "shard")).left = 0;
+            };
             // Chunks in a row stay in a row: a long item lies in several.
             const chunk = chunk_words * @sizeOf(u32);
             const n = self.next_chunk.load(.monotonic);
-            const start = try w.room((n - 1) * chunk, @alignOf(u32));
-            for (1..n) |i| {
-                const to = start + (i - 1) * chunk;
+            var from: usize = 1;
+            while (from < n and w.isBelow(@intFromPtr(self.chunks[from].load(.monotonic).?))) from += 1;
+            const start = try w.room((n - from) * chunk, @alignOf(u32));
+            for (from..n) |i| {
+                const to = start + (i - from) * chunk;
                 @memcpy(w.bytes.items[to..][0..chunk], dense.bytes(self.chunks[i].load(.monotonic).?[0..chunk_words]));
                 w.point(at + @offsetOf(Self, "chunks") + i * @sizeOf(usize), to);
             }

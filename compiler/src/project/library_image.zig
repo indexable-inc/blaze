@@ -1,35 +1,29 @@
-//! The whole library as an earlier build left it: names, item answers, checked bodies and graphs with their drops, in
-//! one file that a build maps and uses in place. Ids, terms and symbols keep their values, so nothing is remapped.
-//! One file for everything, and not a record for each body: reading the names again would cost a build as much as all
-//! the bodies that it needs, and records would leave that.
+//! What earlier builds found out about the library: item answers, checked bodies and graphs with their drops, in one
+//! file that a build maps and uses in place. It lies on the image of the names (library_names.zig) and points into it.
+//! Ids, terms and symbols keep their values, so nothing is remapped. One file for everything, and not a record for each
+//! body, because a build needs answers of many items before the first body.
 const std = @import("std");
 const dense = @import("../store/dense.zig");
 const builtin = @import("builtin");
 const heap_image = @import("../store/heap_image.zig");
 const session = @import("../rust/session.zig");
 const names = @import("../rust/names/crate.zig");
+const library_names = @import("library_names.zig");
+pub const Place = library_names.Place;
 const query = @import("../rust/types/query.zig");
 const Global = @import("../rust/types/ty.zig").Global;
-const Options = @import("../rust/package/mod.zig").Options;
 const Io = std.Io;
 const A = std.mem.Allocator;
 const S = []const u8;
 
-/// Newest first. More than one compiler and target share a home, and each image is large.
-const kept = 2;
-
 pub const Root = struct {
     global: *Global,
     db: *session.Database,
-    uses: @import("replay.zig").Uses = .{},
-    // The last one is copied first: the others point to parts of crates.
-    crates: []const *const names.Crate,
+    /// Every name that a program adds goes there too.
+    symbols: heap_image.Grown(names.Symbols),
 };
 const sources = @import("sources");
-/// What the library's answers can hold: every error that their makers name, and those of the standard library's
-/// numbers and memory.
-const Errors = sources.library_errors || A.Error || std.fmt.ParseIntError || error{ Overflow, Underflow, DivisionByZero, NegativeDenominator, UnexpectedRemainder };
-pub const Image = heap_image.Image(Root, Errors);
+pub const Image = heap_image.Image(Root, sources.library_errors || library_names.usual_errors, 1);
 
 const Above = struct {
     pub fn instances(_: Above, w: anytype, from: *const anyopaque) !usize {
@@ -50,122 +44,41 @@ const Above = struct {
     }
 };
 
-/// Where the image of one library lies.
-pub const Place = struct {
-    io: Io,
-    home: S,
-    key: heap_image.Key,
-
-    /// `scripts` names what makes the outputs of the library's scripts; which there are is in `Root.uses`. Taken before the library is read, so what
-    /// changes meanwhile has another key at the next build.
-    pub fn of(a: A, io: Io, home: S, dir: S, o: Options, scripts: S) !Place {
-        var h = std.crypto.hash.Blake3.init(.{});
-        h.update("library image 5");
-        // Not the program: another one with the same sources writes the same image.
-        h.update(&sources.library);
-        text(&h, heap_image.layout_rules);
-        for ([_]S{ dir, o.host, o.target, scripts }) |s| text(&h, s);
-        for (o.features) |s| text(&h, s);
-        h.update(&.{ @intFromBool(o.default_features), @intFromBool(o.testing), @intFromBool(o.use_lock) });
-        h.update(dense.one(&try tree(a, io, dir)));
-        var key: heap_image.Key = undefined;
-        h.final(&key);
-        return .{ .io = io, .home = home, .key = key };
-    }
-
-    fn text(h: *std.crypto.hash.Blake3, s: S) void {
-        h.update(dense.one(&@as(u64, s.len)));
-        h.update(s);
-    }
-
-    fn name(p: Place) [72]u8 {
-        return std.fmt.bytesToHex(p.key, .lower) ++ ".library".*;
-    }
-
-    fn open(p: Place) !Io.Dir {
-        const parent = try Io.Dir.openDirAbsolute(p.io, p.home, .{});
-        defer parent.close(p.io);
-        return parent.createDirPathOpen(p.io, ".blaze/store/library", .{ .open_options = .{ .iterate = true } });
-    }
-
-    /// `backing` serves short-lived memory, `a` all that the library learns from now on.
-    pub fn load(p: Place, a: A, backing: A) !?Image {
-        const dir = try p.open();
-        defer dir.close(p.io);
-        const image = try Image.open(p.io, dir, &p.name(), p.key, a) orelse return null;
-        const root = image.root;
-        root.global.library = &root.global.words;
-        root.db.scratch = backing;
-        root.db.above = &@import("../rust/mono/mod.zig").above;
-        return image;
-    }
-
-    /// Nobody may ask the library anything meanwhile.
-    /// `strange` gets the error that an answer holds and `Errors` does not have.
-    pub fn save(p: Place, strange: *?anyerror, backing: A, root: Root, expected: usize) !usize {
-        // `load` refuses there too, so that nothing below is part of that compiler.
-        if (builtin.os.tag == .windows) return error.GapImageMapping;
-        const dir = try p.open();
-        defer dir.close(p.io);
-        const size = try Image.save(Above{}, strange, backing, p.io, dir, &p.name(), p.key, &root, expected);
-        try prune(p.io, dir);
-        return size;
-    }
-};
-
-/// Every name, size and time below `dir`. A file cannot change and keep its `ctime`.
-fn tree(a: A, io: Io, dir: S) !u128 {
-    const root = try Io.Dir.openDirAbsolute(io, dir, .{ .iterate = true });
-    defer root.close(io);
-    var walk = try root.walk(a);
-    defer walk.deinit();
-    // The order of a directory is the system's.
-    var sum: u128 = 0;
-    while (try walk.next(io)) |entry| {
-        if (entry.kind == .directory) continue;
-        const stat = try entry.dir.statFile(io, entry.basename, .{ .follow_symlinks = false });
-        if (stat.kind == .sym_link) return error.LibraryHasLink;
-        var h = std.crypto.hash.Blake3.init(.{});
-        h.update(entry.path);
-        for ([_]i128{ stat.size, stat.inode, stat.mtime.nanoseconds, stat.ctime.nanoseconds }) |n| h.update(dense.one(&n));
-        var out: [16]u8 = undefined;
-        h.final(&out);
-        sum +%= @bitCast(out);
-    }
-    return sum;
+/// Where the answers on `below` lie. They point into it, so its bytes are part of their key.
+pub fn placeOf(names_place: Place, below: library_names.Image) Place {
+    var h = std.crypto.hash.Blake3.init(.{});
+    h.update("library answers 1");
+    h.update(&sources.library);
+    h.update(&names_place.key);
+    h.update(dense.one(&below.identity()));
+    var p = names_place;
+    p.kind = .library;
+    h.final(&p.key);
+    return p;
 }
 
-/// The name that `Io.File.Atomic` gives a file until it is whole. A build that is killed leaves it.
-fn temporary(name: S) bool {
-    if (name.len != 16) return false;
-    for (name) |c| if (!std.ascii.isDigit(c) and (c < 'a' or c > 'f')) return false;
-    return true;
+/// `backing` serves short-lived memory, `a` all that the library learns from now on.
+pub fn load(p: Place, below: library_names.Image, a: A, backing: A) !?Image {
+    const dir = try p.open();
+    defer dir.close(p.io);
+    var buf: Place.Name = .{};
+    const image = try Image.open(p.io, dir, p.name(&buf), p.key, a) orelse return null;
+    const root = image.root;
+    below.root.symbols.* = root.symbols.it.*;
+    root.global.library = &root.global.words;
+    root.db.scratch = backing;
+    root.db.above = &@import("../rust/mono/mod.zig").above;
+    return image;
 }
 
-/// Keeps the newest images, and removes the files that killed builds left.
-fn prune(io: Io, dir: Io.Dir) !void {
-    const now = Io.Clock.real.now(io).nanoseconds;
-    var times: [kept]i96 = @splat(std.math.minInt(i96));
-    for (0..2) |round| {
-        var it = dir.iterate();
-        while (try it.next(io)) |entry| {
-            const left = round == 0 and temporary(entry.name);
-            if (!left and !std.mem.endsWith(u8, entry.name, ".library")) continue;
-            // Another build can remove it first.
-            const stat = dir.statFile(io, entry.name, .{}) catch |err| if (err == error.FileNotFound) continue else return err;
-            const time = stat.mtime.nanoseconds;
-            if (left) {
-                // A younger one can belong to a build that still writes it.
-                if (now - time > std.time.ns_per_hour) dir.deleteFile(io, entry.name) catch |err| if (err != error.FileNotFound) return err;
-            } else if (round == 0) {
-                const oldest = std.mem.findMin(i96, &times);
-                times[oldest] = @max(times[oldest], time);
-            } else if (time < std.mem.min(i96, &times)) {
-                var seal: [256]u8 = undefined;
-                for ([_]S{ entry.name, try std.fmt.bufPrint(&seal, "{s}.seal", .{entry.name}) }) |old| dir.deleteFile(io, old) catch |err| if (err != error.FileNotFound) return err;
-            }
-        }
-    }
+/// Nobody may ask the library anything meanwhile. `strange` gets the error that an answer holds and no source names.
+pub fn save(p: Place, below: library_names.Image, strange: *?anyerror, backing: A, root: Root, expected: usize) !usize {
+    const dir = try p.open();
+    defer dir.close(p.io);
+    var buf: Place.Name = .{};
+    const size = try Image.save(Above{}, strange, below.memory, backing, p.io, dir, p.name(&buf), p.key, &root, expected);
+    try library_names.prune(p.io, dir, ".library");
+    return size;
 }
 
 test "rust.mono an image of the library gives later sessions the same programs" {
@@ -204,23 +117,25 @@ test "rust.mono an image of the library gives later sessions the same programs" 
     const run = struct {
         fn run(mem: A, root: S, lib: S, program: S) !Run {
             const place: Place = try .of(mem, t.io, root, lib, .{}, "");
-            var out: Run = .{ .code = "", .mapped = true, .bodies = 0, .instances = 0, .refused = null };
-            const image = place.load(mem, mem) catch |err| refused: {
-                out.refused = err;
-                break :refused null;
+            const Maker = struct {
+                a: A,
+                lib: S,
+                pub fn read(m: @This(), memory: A) !library_names.Read {
+                    var made = try @import("../rust/front.zig").Names.init(memory, &.{});
+                    const before = files.enter(.{ .io = t.io, .roots = &.{m.lib} });
+                    defer _ = files.enter(before);
+                    _ = try made.add(.{ .id = @fromBackingInt(0), .symbols = made.symbols, .edition = .rust2024, .name = "base", .file = try std.fs.path.join(memory, &.{ m.lib, "lib.rs" }), .read = files.Reader.read });
+                    return .{ .front = made, .plan = null };
+                }
+                pub fn current(_: @This(), _: @import("replay.zig").Uses) !bool {
+                    return true;
+                }
             };
-            var l: Library = if (image) |x| try .mapped(mem, mem, place, x) else cold: {
-                out.mapped = false;
-                var front = try session.Session.init(mem, &.{});
-                const before = files.enter(.{ .io = t.io, .roots = &.{lib} });
-                defer _ = files.enter(before);
-                _ = try front.add(.{ .id = @fromBackingInt(0), .symbols = front.symbols, .edition = .rust2024, .name = "base", .file = try std.fs.path.join(mem, &.{ lib, "lib.rs" }), .read = files.Reader.read });
-                var l: Library = .{ .front = front, .plan = null, .place = place, .graph_ns = 0, .graph_instructions = 0, .names_instructions = 0 };
-                _ = try l.index(mem, mem, 1);
-                break :cold l;
-            };
+            var l: Library = try .on(mem, mem, place, Maker{ .a = mem, .lib = lib }, 1);
+            var out: Run = .{ .code = "", .mapped = l.image != null, .bodies = 0, .instances = 0, .refused = l.refused };
             defer l.close();
-            var front = try l.program(mem);
+            var front = try l.program(mem, std.testing.allocator);
+            defer front.lane.deinit();
             var product: mono.Product = .{ .target = @import("../codegen/executable.zig").Target.aarch64_macos.convention() };
             errdefer std.debug.print("{s}: {?s}\n", .{ program, product.fault });
             const text = try std.mem.concat(mem, u8, &.{ "#![feature(no_core)] #![no_core] #![no_main] #[unsafe(no_mangle)] pub extern \"C\" fn main() -> i32 { ", program, " }" });
@@ -232,6 +147,14 @@ test "rust.mono an image of the library gives later sessions the same programs" 
             out.code = try Io.Dir.cwd().readFileAlloc(t.io, file, mem, .unlimited);
             out.bodies = l.db.?.memo.bodies.load(.monotonic);
             out.instances = mono.record.Store.fresh(l.db.?);
+            // Nothing but the symbols changes in the layer below, or the one on it would point to something else.
+            const lower = l.names.?;
+            const file_name = blk: {
+                var buf: Place.Name = .{};
+                break :blk try std.fs.path.join(mem, &.{ root, ".blaze/store/library", place.name(&buf) });
+            };
+            const saved = try Io.Dir.cwd().readFileAlloc(t.io, file_name, mem, .unlimited);
+            try t.expectEqual(0, try lower.changed(t.allocator, saved, &lower.root.symbols.table));
             _ = try l.keep(t.allocator);
             return out;
         }
@@ -251,49 +174,40 @@ test "rust.mono an image of the library gives later sessions the same programs" 
         if (round == 1 or i == 2) try t.expectEqual(0, again.bodies);
         try t.expectEqualSlices(u8, c.code, again.code);
     };
-    // A torn image is named, and the next one is whole.
+    // An image that is cut short or has a wrong byte is named, and the next one is whole.
     const place: Place = try .of(a, io, home, dir, .{}, "");
-    const name = try std.fs.path.join(a, &.{ "home/.blaze/store/library", &place.name() });
-    const whole = try tmp.dir.readFileAlloc(io, name, a, .unlimited);
-    try tmp.dir.writeFile(io, .{ .sub_path = name, .data = whole[0 .. whole.len / 2] });
-    const torn = try run(a, home, dir, programs[0]);
-    try t.expectEqual(error.TornImage, torn.refused.?);
-    try t.expectEqualSlices(u8, cold[0].code, torn.code);
-    try t.expect((try run(a, home, dir, programs[0])).mapped);
+    for (std.enums.values(@FieldType(Place, "kind"))) |kind| for ([_]enum { half, page, byte }{ .half, .page, .byte }) |damage| {
+        const store = try place.open();
+        defer store.close(io);
+        const lower = (try place.load(a)).?;
+        const at = switch (kind) {
+            .names => place,
+            .library => placeOf(place, lower),
+        };
+        lower.close();
+        var buf: Place.Name = .{};
+        const name = at.name(&buf);
+        const whole = try store.readFileAlloc(io, name, a, .unlimited);
+        if (damage == .byte) whole[whole.len / 2] ^= 1;
+        try store.writeFile(io, .{ .sub_path = name, .data = whole[0..switch (damage) {
+            .half => whole.len / 2,
+            .page => whole.len - std.heap.page_size_max,
+            .byte => whole.len,
+        }] });
+        const torn = try run(a, home, dir, programs[0]);
+        try t.expectEqual(error.TornImage, torn.refused.?);
+        try t.expectEqualSlices(u8, cold[0].code, torn.code);
+        // Answers point to addresses of the one file of names that they were made on, not to any other with its key.
+        try t.expect(!torn.mapped);
+        try t.expect((try run(a, home, dir, programs[0])).mapped);
+    };
     // An item of the same length changes.
     try tmp.dir.writeFile(io, .{ .sub_path = "lib/lib.rs", .data = try std.mem.replaceOwned(u8, a, source, "STEP: i32 = 2", "STEP: i32 = 3") });
     const changed = try run(a, home, dir, programs[0]);
     try t.expect(!changed.mapped and changed.refused == null);
     try t.expect(!std.mem.eql(u8, cold[0].code, changed.code));
-}
-
-test "rust.mono old images of the library are removed" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
-    const t = std.testing;
-    var tmp = t.tmpDir(.{ .iterate = true });
-    defer tmp.cleanup();
-    for (0..7) |i| {
-        var name: [16]u8 = undefined;
-        const file = try std.fmt.bufPrint(&name, "{d}.library", .{i});
-        try tmp.dir.writeFile(t.io, .{ .sub_path = file, .data = "" });
-        try tmp.dir.setTimestamps(t.io, file, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = @as(i96, @intCast((i * 5) % 7)) * std.time.ns_per_s } } });
-    }
-    const now = Io.Clock.real.now(t.io).nanoseconds;
-    const rest = [_]struct { S, i96, bool }{
-        .{ "0123456789abcdef", 61, false }, .{ "0123456789abcde0", 59, true },
-        .{ "0123456789abcdeg", 61, true },  .{ "0123456789ABCDEF.old", 61, true },
-        .{ "other", 61, true },
-    };
-    for (rest) |x| {
-        try tmp.dir.writeFile(t.io, .{ .sub_path = x[0], .data = "" });
-        try tmp.dir.setTimestamps(t.io, x[0], .{ .modify_timestamp = .{ .new = .{ .nanoseconds = now - x[1] * std.time.ns_per_min } } });
-    }
-    try prune(t.io, tmp.dir);
-    for (rest) |x| if (x[2]) try tmp.dir.access(t.io, x[0], .{}) else try t.expectError(error.FileNotFound, tmp.dir.access(t.io, x[0], .{}));
-    // The times of the images are 0 5 3 1 6 4 2.
-    for (0..7) |i| {
-        var name: [16]u8 = undefined;
-        const file = try std.fmt.bufPrint(&name, "{d}.library", .{i});
-        if (i == 1 or i == 4) try tmp.dir.access(t.io, file, .{}) else try t.expectError(error.FileNotFound, tmp.dir.access(t.io, file, .{}));
-    }
+    // Only a name changes, and a program finds the new one.
+    try tmp.dir.writeFile(io, .{ .sub_path = "lib/lib.rs", .data = try std.mem.replaceOwned(u8, a, source, "guarded", "watched") });
+    const renamed = try run(a, home, dir, "base::watched(1)");
+    try t.expect(!renamed.mapped and renamed.refused == null);
 }

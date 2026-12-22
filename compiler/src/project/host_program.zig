@@ -51,10 +51,10 @@ pub const Compiler = struct {
         return c.linked(a, try c.resolved(a, units, index, scripts, macros, seen), index, to);
     }
 
-    const Resolved = struct { plan: *session.Session.Plan, front: *session.Session };
+    const Resolved = struct { plan: *session.Plan, front: *session.Session };
 
     fn resolved(c: Compiler, a: A, units: []const Unit, index: usize, scripts: []const ?host.Output, macros: *const host.expander.Macros, seen: ?*files.Reader.Seen) !Resolved {
-        const plan = try a.create(session.Session.Plan);
+        const plan = try a.create(session.Plan);
         plan.* = try .init(a, units, &.{index});
         plan.scripts = scripts;
         plan.macros = macros;
@@ -65,7 +65,8 @@ pub const Compiler = struct {
             try roots.appendSlice(a, try host.modules.siblings(a, c.io, unit));
         };
         const front = try a.create(session.Session);
-        front.* = try c.library.program(a);
+        front.* = try c.library.program(a, std.heap.smp_allocator);
+        errdefer front.lane.deinit();
         _ = try files.build(plan, front, .{ .io = c.io, .roots = roots.items, .seen = seen }, c.workers);
         return .{ .plan = plan, .front = front };
     }

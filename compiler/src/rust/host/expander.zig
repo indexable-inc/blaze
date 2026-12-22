@@ -60,6 +60,8 @@ pub const Macros = struct {
     own: ?struct { macros: *const Macros, units: []const bool } = null,
     /// By unit: why a macro crate has no program. Empty where nobody tried.
     why: []const S = &.{},
+    /// Set when a macro was given every file of the package that calls it.
+    wide: *std.atomic.Value(bool),
     twin: ?Twin = null,
 
     /// Runs a second program of the same macro crate on every packet, to compare what two compilers made.
@@ -72,7 +74,9 @@ pub const Macros = struct {
     };
 
     pub fn stored(a: A, store: images.Store, records: Dir, keys: []const ?Digest) !Macros {
-        return .{ .io = store.io, .home = store.home, .worker = try store.tool(a, "worker"), .library = try store.macroLibrary(a), .tools = try store.expanding(a), .records = records, .program = ofStore, .ids = keys, .store = store };
+        const wide = try a.create(std.atomic.Value(bool));
+        wide.* = .init(false);
+        return .{ .wide = wide, .io = store.io, .home = store.home, .worker = try store.tool(a, "worker"), .library = try store.macroLibrary(a), .tools = try store.expanding(a), .records = records, .program = ofStore, .ids = keys, .store = store };
     }
 
     fn ofStore(m: *const Macros, a: A, id: Digest, list: []const macros.Macro) anyerror!?S {
@@ -80,6 +84,11 @@ pub const Macros = struct {
         // A macro is asked for by its number, so with another list it would be another macro.
         const text = Dir.cwd().readFileAlloc(m.io, try join(a, &.{ std.fs.path.dirname(file).?, "main.rs" }), a, .limited(16 << 20)) catch |err| return if (err == error.FileNotFound) error.MacroProgramWithoutSource else err;
         return if (std.mem.eql(u8, text, try macros.source(a, list))) file else error.MacroProgramOutOfDate;
+    }
+
+    /// Whether an answer can follow from any file of a package.
+    pub fn sawAll(m: *const Macros) bool {
+        return m.wide.load(.monotonic) or if (m.own) |own| own.macros.sawAll() else false;
     }
 
     /// For unit `index`, with `env` as its build script left it. What `index`
@@ -240,6 +249,7 @@ const Run = struct {
         if (slot.*) |g| return g;
         const io = r.caller.macros.io;
         const package = r.caller.units[r.caller.index].package.dir;
+        if (wide) r.caller.macros.wide.store(true, .monotonic);
         slot.* = if (wide) .{ .source = package, .digest = try cache.snapshot(r.a, io, package, .package) } else narrow: {
             const text = Dir.cwd().readFileAlloc(io, try join(r.a, &.{ package, "Cargo.toml" }), r.a, .limited(4 << 20)) catch |err| switch (err) {
                 error.FileNotFound => null,
@@ -640,7 +650,8 @@ test "rust.host a macro call without a program is a gap with its reason" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
-    var m: Macros = .{ .io = t.io, .home = dir, .worker = "/none", .library = "/none/library", .tools = "", .records = tmp.dir, .program = Fixture.program, .ids = &.{ @splat(1), null } };
+    var wide: std.atomic.Value(bool) = .init(false);
+    var m: Macros = .{ .wide = &wide, .io = t.io, .home = dir, .worker = "/none", .library = "/none/library", .tools = "", .records = tmp.dir, .program = Fixture.program, .ids = &.{ @splat(1), null } };
     const mac = builtin.os.tag == .macos;
     try Fixture.check(a, &m, dir, "#[derive(m::Show)] pub struct A;", &.{"A"}, &.{if (mac) "Show: MacroProgramNotCompiled" else "Show: macros only run on macOS"});
     m.ids = &.{ null, null };
@@ -664,7 +675,8 @@ test "rust.host confined macros answer an ordinary crate, once per input" {
     defer records.close(t.io);
     try Dir.cwd().writeFile(t.io, .{ .sub_path = try join(a, &.{ dir, "Cargo.toml" }), .data = "[package]\n" });
     try Dir.cwd().writeFile(t.io, .{ .sub_path = try join(a, &.{ dir, "notes" }), .data = "Noted" });
-    var m: Macros = .{ .io = t.io, .home = home, .worker = try join(a, &.{ root, "worker" }), .library = try join(a, &.{ root, "macros.dylib" }), .tools = "", .records = records, .program = Fixture.program, .ids = &.{ @splat(1), null } };
+    var wide: std.atomic.Value(bool) = .init(false);
+    var m: Macros = .{ .wide = &wide, .io = t.io, .home = home, .worker = try join(a, &.{ root, "worker" }), .library = try join(a, &.{ root, "macros.dylib" }), .tools = "", .records = records, .program = Fixture.program, .ids = &.{ @splat(1), null } };
     const calls = "#[derive(m::Show)] struct A { #[show] a: u8 }\nm::same!{ #[derive(m::Show)] pub struct B; }\n m::placed!{ x } m::reads!{} m::opens!{}\n#[derive(m::Show)] enum E {}\n#[m::beside(Extra)] #[derive(m::Show)] struct F; impl F { #[m::beside()] fn f(&self) {} }\nm::joined!{ x + yz }";
     const made = [_]S{ "AShown", "B", "BShown", "Line3Column14", "Noted", "Closed", "Extra", "FShown", "Line6Column13To19" };
     // One crash does not take the calls beside it along.

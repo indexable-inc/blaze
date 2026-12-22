@@ -64,7 +64,7 @@ pub const At = struct { home: []const u8, base: Key };
 
 /// Checks what no earlier run found right on the same library. `roots` are all built crates of `plan`, in its order.
 /// Without `at` nothing is stored.
-pub fn judge(a: A, backing: A, io: Io, db: *session.Database, roots: []const check.Root, plan: *const session.Session.Plan, plan_keys: []const session.Key, at: ?At, team: Team) !check.Report {
+pub fn judge(a: A, backing: A, io: Io, db: *session.Database, roots: []const check.Root, plan: *const session.Plan, plan_keys: []const session.Key, at: ?At, team: Team) !check.Report {
     const place = at orelse return check.program(a, backing, db, roots, team);
     const stored = try Verdicts.open(io, place.home);
     defer stored.close();
@@ -84,7 +84,7 @@ pub fn judge(a: A, backing: A, io: Io, db: *session.Database, roots: []const che
 
 /// By unit: everything that decides whether its crate is right. `plan_keys` are `plan.keys`, `base` names the
 /// library. The checker is named here: it is more than what the library is made with.
-pub fn keys(a: A, plan: *const session.Session.Plan, plan_keys: []const session.Key, base: Key, team: Team) ![]const Key {
+pub fn keys(a: A, plan: *const session.Plan, plan_keys: []const session.Key, base: Key, team: Team) ![]const Key {
     const out = try a.alloc(Key, plan.units.len);
     const Hashing = struct {
         built: []const ?*const Crate,

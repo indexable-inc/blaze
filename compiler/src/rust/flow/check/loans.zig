@@ -14,6 +14,7 @@ const g = @import("../graph.zig");
 const ty = @import("../../types/ty.zig");
 const Shapes = @import("shapes.zig").Shapes;
 const constrain = @import("constrain.zig");
+const fold = @import("../../types/fold.zig");
 const Facts = @import("../build/facts.zig").Facts;
 const reach = @import("reach.zig");
 const solve = @import("../../types/solve/root.zig");
@@ -697,9 +698,9 @@ fn Analysis(comptime Q: type) type {
         fn owe(s: *S, from: usize, to: usize) !bool {
             if (s.c.own_hidden.len == 0) return false;
             const rigid = s.c.rigid.items;
-            const x = s.outside(from) orelse s.outside(try s.longest(from) orelse return false) orelse return false;
+            const x = try s.outside(from) orelse try s.outside(try s.longest(from) orelse return false) orelse return false;
             const sure = try s.proven(rigid[from].node, if (to == rigid.len) constrain.static else rigid[to].node) != null;
-            if (s.outside(to)) |y| {
+            if (try s.outside(to)) |y| {
                 try s.needs.put(s.a, .{ .from = x, .to = y, .guess = !sure }, {});
                 return true;
             }
@@ -707,9 +708,9 @@ fn Analysis(comptime Q: type) type {
             // name and is known to outlive `to` is enough: each shortest one.
             var any = false;
             for (rigid, 0..) |_, i| if (i != to and try s.outlives(i, to, 0)) {
-                const y = s.outside(i) orelse continue;
+                const y = try s.outside(i) orelse continue;
                 for (rigid, 0..) |_, k| {
-                    if (k == i or k == to or s.outside(k) == null) continue;
+                    if (k == i or k == to or try s.outside(k) == null) continue;
                     if (try s.outlives(i, k, 0) and try s.outlives(k, to, 0) and (k < i or !try s.outlives(k, i, 0))) break;
                 } else {
                     try s.needs.put(s.a, .{ .from = x, .to = y, .guess = !sure }, {});
@@ -724,21 +725,46 @@ fn Analysis(comptime Q: type) type {
         fn longest(s: *S, from: usize) !?usize {
             const n = s.c.rigid.items.len;
             next: for (0..n) |i| {
-                if (s.outside(i) == null or !try s.outlives(from, i, 0)) continue;
-                for (0..n) |k| if (s.outside(k) != null and try s.outlives(from, k, 0) and !try s.outlives(i, k, 0)) continue :next;
+                if (try s.outside(i) == null or !try s.outlives(from, i, 0)) continue;
+                for (0..n) |k| if (try s.outside(k) != null and try s.outlives(from, k, 0) and !try s.outlives(i, k, 0)) continue :next;
                 return i;
             }
             return null;
         }
         /// What the body around this closure calls rigid `i`.
-        fn outside(s: *S, i: usize) ?constrain.End {
+        fn outside(s: *S, i: usize) !?constrain.End {
             const own = s.c.own_hidden;
             if (i == s.c.rigid.items.len) return .static;
             if (s.c.rigid.items[i].node == constrain.unknown) return null;
             if (i < s.c.shared) return .{ .shared = @intCast(i) };
-            if (s.c.rigid.items[i].subject) |t| return .{ .subject = t };
+            if (s.c.rigid.items[i].subject) |t| {
+                var w: Abroad = .{ .s = s, .ts = s.c.ts };
+                return .{ .subject = w.visit(t) catch |err| switch (err) {
+                    error.Unnamed => return null,
+                    else => |e| return e,
+                } };
+            }
             return if (i >= own.start and i < own.start + own.len) .{ .hidden = @intCast(i - own.start) } else null;
         }
+
+        /// A type with the lifetimes in it as the body around this closure calls them.
+        const Abroad = struct {
+            s: *S,
+            ts: ty.Types,
+            pub fn visit(w: *Abroad, t: T) anyerror!T {
+                if (!w.ts.flags(t).has_infer) return t;
+                const k = w.ts.get(t);
+                if (k != .re_infer) return fold.mapChildren(w.ts, t, w);
+                const n = k.re_infer.id;
+                if (n == constrain.static) return .re_static;
+                for (w.s.c.rigid.items, 0..) |r, i| {
+                    if (r.subject != null or r.node != n and (try w.s.proven(n, r.node) == null or try w.s.proven(r.node, n) == null)) continue;
+                    const e = try w.s.outside(i) orelse continue;
+                    return w.ts.make(.{ .re_infer = .{ .id = e.code() orelse continue } });
+                }
+                return error.Unnamed;
+            }
+        };
 
         /// Whether a type outlives a lifetime because it outlives another that has to: `got` holds
         /// that one too, so it is checked on its own. Never the other way, or two could excuse each other.
