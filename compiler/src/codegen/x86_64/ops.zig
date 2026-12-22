@@ -15,7 +15,14 @@ pub fn emit(c: anytype, x: ssa.Inst) !void {
             // Both unsigned overflow and borrow are CF on x86.
             return b.appendSlice(a, &.{ 0x0f, 0x92, 0xc0, 0x0f, 0xb6, 0xc0 }); // setc al; movzx eax,al
         },
-        .atomic_fence => return if (x.aux == ssa.COMPILER_ONLY) {} else b.appendSlice(a, &.{ 0x0f, 0xae, 0xf0 }),
+        .atomic_fence => {
+            const fence = ssa.Barrier.decode(x.aux) orelse return error.UnsupportedOp;
+            return switch (fence.kind) {
+                .compiler => {},
+                .full => b.appendSlice(a, (ssa.Barrier{ .kind = .mfence }).x86_64().?),
+                .dmb, .dsb, .isb, .hint, .pause, .lfence, .mfence, .sfence => b.appendSlice(a, fence.x86_64() orelse return error.UnsupportedOp),
+            };
+        },
         else => {},
     }
     try c.read(x.lhs, .r10);

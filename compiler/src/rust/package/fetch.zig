@@ -1,6 +1,6 @@
 //! Online refresh is explicit. Offline plans never revalidate the index.
 const std = @import("std");
-const stage = @import("../../store/gh_fetch.zig").stage;
+const stage = @import("gh_fetch.zig").stage;
 const Io = std.Io;
 const cwd = Io.Dir.cwd;
 const A = std.mem.Allocator;

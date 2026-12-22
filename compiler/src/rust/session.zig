@@ -18,7 +18,7 @@ const Read = @import("names/modules.zig").Read;
 const Lane = @import("scratch.zig").Lane;
 
 pub fn pinned(a: A) !Str {
-    const home = std.mem.span(@import("../store/os_fast.zig").getenv("HOME") orelse return error.MissingHome);
+    const home = std.mem.span(@import("../fast/os_fast.zig").getenv("HOME") orelse return error.MissingHome);
     return std.fs.path.join(a, &.{ home, ".blaze", "library", "5767e5cf3bb939536b8df172852ff7f804eb02e929fe997db22cfc24338172e6", "library" });
 }
 
@@ -182,7 +182,10 @@ pub const Session = struct {
             list[0] = .{ .version = try @import("package/semver.zig").Version.parse(pkg.version), .text = pkg.version, .line = doc, .yanked = false };
             slot.value_ptr.* = list;
         }
-        return graph.plan(a, &cache, aggregate, o);
+        // The library's one default feature is the panic runtime that unwinds. A program holds one runtime.
+        var opts = o;
+        opts.default_features = try @import("package/cfg.zig").panic(o.target) == .unwind;
+        return graph.plan(a, &cache, aggregate, opts);
     }
 
     pub fn sysroot(a: A, io: std.Io, base: Str, o: graph.Options, read: Read) !Plan {
@@ -512,6 +515,7 @@ test "rust.session sibling closures share an inferred parent signature table" {
     var db = try s.queries(1);
     var q = db.worker(a, 0);
     q.query_scratch = t.allocator;
+    defer @import("body/mod.zig").stored.release(&q);
     try t.expectError(error.Reported, q.signature(defs[0]));
     try q.buildIndex();
     for (defs, 0..) |d, i| {

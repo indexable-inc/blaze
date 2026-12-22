@@ -4,7 +4,7 @@ const Module = ssa.Module;
 const aarch64 = @import("../../aarch64.zig");
 const compileModule = aarch64.compileModule;
 const enc = aarch64.enc;
-const jit = @import("../../../tier0/tier0_aarch64.zig");
+const jit = @import("../../tier0_aarch64.zig");
 const builtin = @import("builtin");
 
 test "native NEON integer product high cross terms, iota, store and horizontal reduction" {

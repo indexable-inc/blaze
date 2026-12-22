@@ -16,8 +16,8 @@ pub const atomic = @import("atomic.zig");
 const vectors = @import("vectors.zig");
 pub const transfer = @import("transfer.zig");
 const measure = @import("measure.zig");
-pub const Op = enum { va_arg, widen_add_pairs, byte_sign_mask, rotate_left, rotate_right, caller_location, pointer_distance, raw_equal, volatile_load, volatile_store, unaligned_volatile_load, unaligned_volatile_store, value_size, value_alignment, vtable_size, vtable_alignment };
-pub const Binding = union(enum) { simple: Op, atomic: atomic.Spec, vector: vectors.Op, transfer: transfer.Spec };
+pub const Op = enum { va_arg, widen_add_pairs, byte_sign_mask, rotate_left, rotate_right, caller_location, pointer_distance, raw_equal, volatile_load, volatile_store, unaligned_volatile_load, unaligned_volatile_store, value_size, value_alignment, vtable_size, vtable_alignment, catch_panic };
+pub const Binding = union(enum) { simple: Op, atomic: atomic.Spec, vector: vectors.Op, transfer: transfer.Spec, barrier: ssa.Barrier.Kind };
 pub const Table = struct {
     entries: IdMap(Ty, Binding) = .empty,
     pub const empty: Table = .{};
@@ -95,10 +95,22 @@ fn rotation(result: Ty, x: Ty, n: Ty) !void {
     if (result != x or (x != Ty.prim(.u128) and x != Ty.prim(.i128)) or n != Ty.prim(.u32)) return error.InvalidRotation;
 }
 
+/// The instruction holds its operand, so the operand must be a constant.
+fn barrier(c: *C, kind: ssa.Barrier.Kind, args: []const g.Operand) !void {
+    const options = ssa.Barrier.options(kind);
+    if (args.len != @intFromBool(options != 0)) return error.CallArity;
+    if (options == 0) return c.b.barrier(.{ .kind = kind });
+    // A named constant reaches the call through a local.
+    const n = c.b.constantOf(try c.operand(args[0])) orelse return error.GapBarrierOption;
+    if (n >= options) return error.GapBarrierOption;
+    try c.b.barrier(.{ .kind = kind, .option = @intCast(n) });
+}
+
 pub fn emit(c: *C, binding: Binding, dest: Slot, args: []const g.Operand) !void {
     if (binding == .atomic) return atomic.emit(c, binding.atomic, dest, args);
     if (binding == .vector) return vectors.emit(c, binding.vector, dest, args);
     if (binding == .transfer) return transfer.emit(c, binding.transfer, args);
+    if (binding == .barrier) return barrier(c, binding.barrier, args);
     const op = binding.simple;
     switch (op) {
         .caller_location => {
@@ -134,6 +146,7 @@ pub fn emit(c: *C, binding: Binding, dest: Slot, args: []const g.Operand) !void 
             const aligned = op == .volatile_load or op == .volatile_store;
             if (loads(op)) try values.readVolatile(c, dest, ptr, aligned) else try values.writeVolatile(c, elem, ptr, args[1], aligned);
         },
+        .catch_panic => try @import("unwind.zig").catching(c, dest, args),
         .value_size => try measure.emit(c, .size, dest, args),
         .value_alignment => try measure.emit(c, .alignment, dest, args),
         .vtable_size, .vtable_alignment => try measure.emitTable(c, if (op == .vtable_size) .size else .alignment, dest, args),
@@ -186,9 +199,11 @@ pub fn evaluate(f: *eval.Frame, binding: Binding, dest: eval.Slot, args: []const
     // A body for the evaluator has its lanes spelled out.
     if (binding == .vector) return error.InvalidVectorEvaluation;
     if (binding == .transfer) return transfer.evaluate(f, binding.transfer, args);
+    if (binding == .barrier) return error.GapVendorIntrinsic;
     const op = binding.simple;
     switch (op) {
         .caller_location => return error.GapCallerLocation,
+        .catch_panic => return error.NonConstCall,
         .widen_add_pairs, .byte_sign_mask => try evalLanes(f, op, dest, args),
         .pointer_distance => {
             if (args.len != 2) return error.CallArity;

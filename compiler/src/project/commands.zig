@@ -1,4 +1,4 @@
-//! `blaze check`, `blaze build` and `blaze run` for a package on disk.
+//! `blaze check`, `blaze build` and `blaze run` for a package or a single source file on disk.
 const std = @import("std");
 const builtin = @import("builtin");
 const project = @import("package.zig");
@@ -20,11 +20,11 @@ const A = std.mem.Allocator;
 const S = []const u8;
 
 /// A package with every body checked.
-const Loaded = struct { dir: S, package: project.Package, db: *session.Database, report: checker.Report };
+const Loaded = struct { dir: S, name: S, alone: bool, package: project.Package, db: *session.Database, report: checker.Report };
 
 fn threads() !u32 {
     if (builtin.is_test) return 2;
-    const value = @import("../store/os_fast.zig").envVar("BLAZE_JOBS") orelse return @intCast(try std.Thread.getCpuCount());
+    const value = @import("../fast/os_fast.zig").envVar("BLAZE_JOBS") orelse return @intCast(try std.Thread.getCpuCount());
     const n = std.fmt.parseInt(u32, value, 10) catch return error.InvalidBlazeJobs;
     if (n == 0 or n > 64) return error.InvalidBlazeJobs;
     return n;
@@ -32,7 +32,9 @@ fn threads() !u32 {
 
 fn load(a: A, io: Io, given: S, target: Target, workers: *pool.WorkPool, w: *Io.Writer) !Loaded {
     const backing = std.heap.smp_allocator;
-    const dir = try Io.Dir.cwd().realPathFileAlloc(io, given, a);
+    const real = try Io.Dir.cwd().realPathFileAlloc(io, given, a);
+    const file: ?S = if (std.mem.endsWith(u8, real, ".rs") and try files.hasFile(io, real)) std.fs.path.basename(real) else null;
+    const dir = if (file != null) std.fs.path.dirname(real).? else real;
     var cache = try project.registry(a, io);
     errdefer if (cache.last_missing) |name| w.print("not found among the fetched sources: {s}\n", .{name}) catch {};
     const options: @import("../rust/package/mod.zig").Options = .{ .host = checked.triple(), .target = target.triple() };
@@ -40,10 +42,10 @@ fn load(a: A, io: Io, given: S, target: Target, workers: *pool.WorkPool, w: *Io.
     const lib: ?Library = if (builtin.is_test) null else try Library.load(a, backing, io, options, workers);
     var replay: ?Replay = if (builtin.is_test) null else try Replay.open(a, io, try files.corpus(a));
     defer if (replay) |*r| r.close();
-    var p = try project.Package.open(a, if (lib) |*l| l else null, &cache, if (replay) |*r| r else null, .{ .dir = dir, .goal = .targets, .graph = options, .pool = workers });
+    var p = try project.Package.open(a, if (lib) |*l| l else null, &cache, if (replay) |*r| r else null, .{ .dir = dir, .file = file, .goal = .targets, .graph = options, .pool = workers });
     const db = try a.create(session.Database);
     db.* = try p.front.queries(@intCast(workers.threadCount()));
-    return .{ .dir = dir, .package = p, .db = db, .report = try checker.program(a, backing, db, try p.crates(a), .{ .pool = workers }) };
+    return .{ .dir = dir, .name = std.fs.path.stem(real), .alone = file != null, .package = p, .db = db, .report = try checker.program(a, backing, db, try p.crates(a), .{ .pool = workers }) };
 }
 
 /// What `check` checks for. A system without native programs has the answers of Apple silicon, like the ladder.
@@ -60,7 +62,7 @@ pub fn check(io: Io, dir: S, w: *Io.Writer) !u8 {
         try w.print("not checked: {s}: {t}\n", .{ dir, err });
         return 2;
     };
-    try report.write(a, w, l.dir, std.fs.path.basename(l.dir), l.report);
+    try report.write(a, w, l.dir, l.name, l.report);
     return l.report.status();
 }
 
@@ -121,10 +123,11 @@ pub fn run(io: Io, o: BuildOptions, args: []const S, w: *Io.Writer) !u8 {
         return 1;
     }
     try w.flush();
-    return confined.run(a, io, made.dir, made.programs[0], args);
+    // A file alone has no package. What lies beside it, perhaps a whole home directory, is not its own.
+    return confined.run(a, io, if (made.alone) null else made.dir, made.programs[0], args);
 }
 
-const Made = struct { status: u8, dir: S = "", programs: []const S = &.{} };
+const Made = struct { status: u8, dir: S = "", alone: bool = false, programs: []const S = &.{} };
 
 fn make(a: A, io: Io, o: BuildOptions, w: *Io.Writer) !Made {
     const target = o.target orelse Target.host orelse return error.GapNativeTarget;
@@ -134,7 +137,7 @@ fn make(a: A, io: Io, o: BuildOptions, w: *Io.Writer) !Made {
         try w.print("not built: {s}: {t}\n", .{ o.dir, err });
         return .{ .status = 2 };
     };
-    try report.write(a, w, l.dir, std.fs.path.basename(l.dir), l.report);
+    try report.write(a, w, l.dir, l.name, l.report);
     if (l.report.status() != 0) return .{ .status = l.report.status() };
     var bins: std.ArrayList(usize) = .empty;
     for (l.package.plan.units, 0..) |u, i| {
@@ -166,12 +169,12 @@ fn make(a: A, io: Io, o: BuildOptions, w: *Io.Writer) !Made {
         try p.image.write(a, io, out, p.product.entry, name);
         try made.append(a, out);
     }
-    return .{ .status = status, .dir = l.dir, .programs = made.items };
+    return .{ .status = status, .dir = l.dir, .alone = l.alone, .programs = made.items };
 }
 
 /// Its store keeps the machine code of functions from one build to the next.
 pub fn userHome() !S {
-    return std.mem.span(@import("../store/os_fast.zig").getenv("HOME") orelse return error.MissingHome);
+    return std.mem.span(@import("../fast/os_fast.zig").getenv("HOME") orelse return error.MissingHome);
 }
 
 pub const Program = struct { image: executable.Image, product: mono.Product };
@@ -287,6 +290,30 @@ test "rust.check workspace checks all targets and dependencies, separating fault
     }
 }
 
+test "rust.check a single file is a program" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    // No rule makes the other files of the directory part of it.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data = "not a manifest" });
+    for ([_]struct { S, S, u8, S }{
+        .{ "one-file.rs", "mod part; fn main() { part::f(); }", 0, "" },
+        .{ "wrong.rs", "fn main() { let x: bool = 1u8; }", 1, " --> wrong.rs:1:27\n" },
+        .{ "a.b.rs", "fn main() {}", 2, "FileNameIsNoCrateName" },
+    }) |case| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "part.rs", .data = "pub fn f() {}" });
+        try tmp.dir.writeFile(t.io, .{ .sub_path = case[0], .data = case[1] });
+        var out = Io.Writer.Allocating.init(a);
+        errdefer std.debug.print("{s}", .{out.written()});
+        try t.expectEqual(case[2], try check(t.io, try std.fs.path.join(a, &.{ dir, case[0] }), &out.writer));
+        try t.expect(std.mem.indexOf(u8, out.written(), case[3]) != null);
+    }
+}
+
 test "rust.check run builds a program and confines it" {
     confined.supported() catch return error.SkipZigTest;
     if (Target.host == null) return error.SkipZigTest;
@@ -343,10 +370,15 @@ test "rust.check run builds a program and confines it" {
     const inside = try std.fs.path.join(a, &.{ root, "inside" });
     const outside = try std.fs.path.join(a, &.{ parent, "outside" });
     const secret = try std.fs.path.join(a, &.{ parent, "secret" });
+    const beside = try std.fs.path.join(a, &.{ root, "src", "beside" });
+    const file = try std.fs.path.join(a, &.{ root, "src", "main.rs" });
     var out = Io.Writer.Allocating.init(a);
     errdefer std.debug.print("{s}", .{out.written()});
     try t.expectEqual(42, try run(t.io, .{ .dir = root }, &.{ inside, outside, secret, "/etc/passwd" }, &out.writer));
+    // Its first check writes the first name, which a file alone may not.
+    try t.expectEqual(1, try run(t.io, .{ .dir = file }, &.{ beside, outside, secret, "/etc/passwd" }, &out.writer));
     try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "outside", .{}));
+    try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "app/src/beside", .{}));
     try t.expectEqual(3, (try tmp.dir.statFile(t.io, "app/inside", .{})).size);
     try t.expectEqual(1, (try tmp.dir.readFileAlloc(t.io, "secret", a, .limited(8))).len);
 }
@@ -382,6 +414,6 @@ test "rust.check build writes a program for every target from any machine" {
             continue;
         }
         const got = try std.process.run(a, t.io, .{ .argv = &.{file} });
-        try @import("../backend_tests/linux.zig").expectExit(a, file, &.{}, got.term, code);
+        try @import("../fast/exits.zig").expect(a, file, &.{}, got.term, code);
     }
 }

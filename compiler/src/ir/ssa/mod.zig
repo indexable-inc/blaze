@@ -22,7 +22,7 @@ pub const Op = opcodes.Op;
 pub const Neon = opcodes.Neon;
 pub const VectorOp = opcodes.VectorOp;
 pub const SMULH = opcodes.SMULH;
-pub const COMPILER_ONLY = opcodes.COMPILER_ONLY;
+pub const Barrier = @import("barrier.zig").Barrier;
 pub const SsaBuilder = @import("builder.zig").SsaBuilder;
 
 /// Flat columnar SSA instruction.
@@ -41,6 +41,7 @@ pub const SsaBuilder = @import("builder.zig").SsaBuilder;
 /// - `block`: `aux` = BlockId
 /// - `jump`: `aux` = target BlockId
 /// - `branch`: `lhs` = cond ValueId, `rhs` = true BlockId, `aux` = false BlockId
+/// - `unwind`: `rhs` = landing pad BlockId, `aux` = BlockId after a normal return
 /// - `phi`: `lhs` = start in `phi_incomings`, `rhs` = incoming count, `aux` = owning BlockId
 /// - `fn_ptr`: `aux` = target FnId
 /// - `call_indirect`: same argument slice as `call`, `aux` = callee pointer ValueId
@@ -62,6 +63,16 @@ pub const Inst = struct {
 
     pub inline fn constVal(self: Inst) u64 {
         return (@as(u64, self.rhs) << 32) | @as(u64, self.lhs);
+    }
+
+    /// The block IDs that a terminator holds, for passes that follow or rewrite edges.
+    /// The last one is the edge to lay out next.
+    pub fn targets(self: *Inst) [2]?*BlockId {
+        return switch (self.op.terminator() orelse return .{ null, null }) {
+            .jump => .{ null, &self.aux },
+            .branch, .unwind => .{ &self.rhs, &self.aux },
+            .ret, .trap => .{ null, null },
+        };
     }
 
     pub inline fn makeConst(ty: IrType, value: u64) Inst {
@@ -99,6 +110,35 @@ pub const MAX_PARAMS: usize = 32;
 pub const Signature = struct { params: []const IrType, result: IrType, variadic: bool = false };
 pub const Callee = union(enum) { direct: FnId, indirect: ValueId };
 
+/// Code that already is machine code of the host, such as inline assembly with its register moves. It keeps the
+/// host's calling convention. No pass looks inside, so whatever it names is in `refs`.
+pub const Machine = struct {
+    code: []const u8,
+    refs: []Ref,
+    frame: u32,
+
+    pub const Ref = struct {
+        /// The byte where the instruction (aarch64) or its four-byte field (x86-64) starts.
+        at: u32,
+        kind: union(enum) {
+            call: FnId,
+            /// The rest put an address into a register: on aarch64 `register`, in a site of four instructions.
+            function: FnId,
+            rodata: u32,
+            global: u32,
+            external: u32,
+        },
+        register: u5 = 0,
+
+        pub fn target(r: *Ref) ?*FnId {
+            return switch (r.kind) {
+                .call, .function => |*id| id,
+                .rodata, .global, .external => null,
+            };
+        }
+    };
+};
+
 pub const Function = struct {
     pub fn physicalArgs(self: *const Function, i: usize) []const ValueId {
         return self.callArgsOf(i)[@intFromBool(self.insts.items(.ty)[i].isPair())..];
@@ -115,6 +155,8 @@ pub const Function = struct {
     // Bit i certifies that pointer parameter i is exclusive for the call.
     param_noalias_mask: u32 = 0,
     name: []const u8,
+    /// Set instead of instructions and blocks. Never inlined, folded or cached. Borrowed, like the name.
+    machine: ?*const Machine = null,
     attrs: Attributes = .{},
     param_types: [MAX_PARAMS]IrType = @splat(.void),
     param_count: u8 = 0,
@@ -132,6 +174,17 @@ pub const Function = struct {
         self.block_preds.deinit(allocator);
         self.phi_incomings.deinit(allocator);
         self.call_args.deinit(allocator);
+    }
+
+    pub fn terminator(self: *const Function, blk: BlockId) Inst {
+        return self.insts.get(self.blocks.items[blk].inst_end - 1);
+    }
+
+    /// Whether call `i` has a landing pad. The unwinder restores only callee-saved registers, so
+    /// nothing else survives such a call, whatever its callee is known to preserve.
+    pub fn unwinds(self: *const Function, i: usize) bool {
+        const ops = self.insts.items(.op);
+        return i + 1 < ops.len and ops[i + 1] == .unwind;
     }
 
     pub fn isColdBlock(self: *const Function, blk_id: BlockId, module_opt: ?*const Module) bool {
@@ -243,6 +296,9 @@ pub const Threads = struct {
 pub const Module = struct {
     threads: Threads = .{},
     functions: std.ArrayListUnmanaged(Function) = .empty,
+    /// Set if a panic unwinds: the function that the system's unwinder asks what a frame with landing pads
+    /// does. Every frame then has an entry in the image's unwind tables.
+    personality: ?FnId = null,
     vtable_entries: std.ArrayListUnmanaged(VtableEntry) = .empty,
     rodata: std.ArrayListUnmanaged(u8) = .empty,
     rodata_alignment: u32 = 1,

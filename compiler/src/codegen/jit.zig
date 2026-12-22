@@ -79,8 +79,8 @@ extern "c" fn blaze_test_longjmp(buf: *TestJmpBuf, code: u64) noreturn;
 
 const TEST_TIMEOUT_CODE: u64 = 0xDEAD_713E_0000_0001;
 const ITIMER_REAL = 0;
-const IntervalTimer = @import("../store/os_fast.zig").IntervalTimer;
-const setitimer = @import("../store/os_fast.zig").setitimer;
+const IntervalTimer = @import("../fast/os_fast.zig").IntervalTimer;
+const setitimer = @import("../fast/os_fast.zig").setitimer;
 
 fn alarmHandler(_: std.posix.SIG) callconv(.c) void {
     const slot: *volatile ?*TestJmpBuf = &active_test_jmp;
@@ -134,7 +134,7 @@ const Arm = struct {
     }
 };
 
-const os_fast = @import("../store/os_fast.zig");
+const os_fast = @import("../fast/os_fast.zig");
 
 pub const X86 = struct {
     pub const Error = error{ InvalidInstruction, OutOfRange };
@@ -146,10 +146,11 @@ pub const X86 = struct {
 
     // A RIP-relative load can reach an image slot even when the shared
     // object or writable allocation lies more than 2 GiB away.
-    const own = "\x48\x8d\x05"; // lea rax, [rip + disp]
-    pub const import = "\x48\x8b\x05"; // mov rax, [rip + disp]
-    fn indirect(site: *const [3]u8, image: []u8, code_len: usize, at: usize, slot: usize, address: usize) Error!void {
-        if (at < 3 or at + 4 > code_len or !std.mem.eql(u8, image[at - 3 .. at], site)) return error.InvalidInstruction;
+    // An address of its own is an lea, an import's a load that the image writers keep.
+    const own = 0x8d;
+    const import = 0x8b;
+    fn indirect(op: u8, image: []u8, code_len: usize, at: usize, slot: usize, address: usize) Error!void {
+        if (at < 3 or at + 4 > code_len or image[at - 3] & 0xfb != 0x48 or image[at - 2] != op or image[at - 1] & 0xc7 != 5) return error.InvalidInstruction;
         image[at - 2] = 0x8b;
         try relative(image[at..][0..4], at, 4, slot);
         std.mem.writeInt(u64, image[slot..][0..8], address, .little);
@@ -212,6 +213,7 @@ pub const X86 = struct {
 };
 
 pub const JitError = X86.Error || jit_threads.Error || error{
+    NoUnwindTables,
     InvalidThreadLocal,
     UnsupportedPlatform,
     TimerFailed,
@@ -312,6 +314,8 @@ pub const JitArena = struct {
         const code_len: usize = if (x86) compiled.code_len else @as(usize, compiled.code_words) * 4;
         const raw_bytes = compiled.asBytes();
         if (raw_bytes.len == 0) return error.EmptyImage;
+        // No unwinder knows of the mapping.
+        if (!x86 and compiled.unwind.pads) return error.NoUnwindTables;
         if (code_len > raw_bytes.len) return error.FnOutOfBounds;
 
         const slots = if (x86) std.math.add(usize, compiled.global_patches.items.len, compiled.extern_patches.items.len) catch return error.OutOfMemory else 0;
@@ -696,7 +700,9 @@ pub const Lazy = struct {
         var constants: std.ArrayList(types.RodataPatch) = .empty;
         var globals: std.ArrayList(types.GlobalPatch) = .empty;
         var externs: std.ArrayList(types.ExternPatch) = .empty;
-        _ = try @import("aarch64/function.zig").compileFunction(a, a, a, &self.module.functions.items[id], .native, .native(), &.{}, &words, &calls, &pointers, &constants, &globals, &externs);
+        var unwind: types.Unwind = .{};
+        _ = try @import("aarch64/function.zig").compileFunction(a, a, a, &self.module.functions.items[id], .native, .native(), &.{}, &words, &calls, &pointers, &constants, &globals, &externs, &unwind);
+        if (unwind.landings.items.len != 0) return error.NoUnwindTables;
         const base = self.cursor;
         const bytes = std.mem.sliceAsBytes(words.items);
         if (bytes.len > data_base - base) return error.BranchOutOfRange;

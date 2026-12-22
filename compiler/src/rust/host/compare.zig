@@ -12,7 +12,7 @@ const S = []const u8;
 /// `unit` is a published crate without a build script or dependencies, so
 /// rustc runs none of its code. Both executables run in the host sandbox.
 /// They are never loaded into this process, which rules out the JIT.
-pub fn compareConfined(a: A, io: Io, worker: S, name: S, unit: @import("../package/mod.zig").Unit, source: S, image: *const Image, entry: u32) !void {
+pub fn compareConfined(a: A, io: Io, worker: S, name: S, unit: @import("../package/mod.zig").Unit, source: S, image: *const Image, entry: u32, panic: @import("../package/cfg.zig").Panic) !void {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const tmp = arena.allocator();
@@ -34,10 +34,10 @@ pub fn compareConfined(a: A, io: Io, worker: S, name: S, unit: @import("../packa
         else => return error.GapPackagedEdition,
     } });
     for (unit.features) |feature| try args.appendSlice(tmp, &.{ "--cfg", try std.fmt.allocPrint(tmp, "feature=\"{s}\"", .{feature}) });
-    try rustc(tmp, io, args.items);
+    try rustc(tmp, io, panic, args.items);
     const oracle = try join(tmp, &.{ dir, "oracle" });
     const linked = try join(tmp, &.{ dir, "linked" });
-    try rustc(tmp, io, &.{ "--edition=2024", "-lSystem", "--extern", try std.fmt.allocPrint(tmp, "{s}={s}", .{ name, lib }), main, "-o", oracle });
+    try rustc(tmp, io, panic, &.{ "--edition=2024", "-lSystem", "--extern", try std.fmt.allocPrint(tmp, "{s}={s}", .{ name, lib }), main, "-o", oracle });
     try image.write(tmp, io, linked, entry, "program");
     var outputs: [2]S = undefined;
     for ([_]S{ oracle, linked }, [_]S{ "oracle-out", "linked-out" }, &outputs) |exe, leaf, *text| {

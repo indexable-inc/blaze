@@ -60,7 +60,8 @@ pub fn summarize(m: *const ssa.Module, f: *const ssa.Function, words: []const u3
     const ops = f.insts.items(.op);
     for (ops, f.insts.items(.lhs), f.insts.items(.rhs)) |op, lhs, rhs| {
         switch (op) {
-            .call, .call_indirect, .syscall => {
+            // Not a leaf either way: both follow a call.
+            .call, .call_indirect, .syscall, .unwind, .caught => {
                 flags.is_leaf = false;
                 flags.is_pure = false;
             },
@@ -209,7 +210,7 @@ test "store.store_tests. fn_summary private body edits preserve caller keys, inl
 }
 
 test "store.store_tests. fn_summary A64 destinations across ALU, loads, stores, FP, calls" {
-    const enc = @import("../codegen/aarch64/enc.zig");
+    const enc = @import("aarch64/enc.zig");
     const words = [_]u32{
         enc.addReg(0, 9, 10), enc.subImm(1, 10, 1, false), enc.movReg(2, 9),
         enc.orrReg(3, 9, 10), enc.ldr64Imm(4, 9, 0),       enc.mulReg(5, 9, 10),

@@ -60,6 +60,7 @@ pub const Library = struct {
             error.Reported, error.Cycle => if (!l.db.indexed) return error.IncompleteLibraryIndex,
             else => return err,
         };
+        @import("../rust/body/mod.zig").stored.release(&q);
         return q;
     }
 

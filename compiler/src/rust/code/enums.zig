@@ -7,6 +7,7 @@ const values = @import("values.zig");
 const lower = @import("lower.zig");
 const eval = @import("eval.zig");
 const places = @import("places.zig");
+const wide = @import("wide.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
 const C = lower.Context;
 const V = ssa.ValueId;
@@ -43,7 +44,7 @@ pub const Enum = struct {
         switch (result.info.tag) {
             .direct => |width| if (width > 8) return error.GapEnumTag,
             // An explicit value beside fields needs a fixed representation, which has no niche.
-            .niche => |n| if (n.width > 8 or explicit) return error.GapEnumNiche,
+            .niche => if (explicit) return error.GapEnumNiche,
             .single, .none => {},
         }
         for (variants, 0..) |types, i| {
@@ -70,6 +71,14 @@ pub const Enum = struct {
     }
     pub fn words(e: Enum) u2 {
         return if (e.info.tag == .direct and e.payload != null) 2 else 1;
+    }
+    /// All its bytes are one integer or pointer: the tag of an enum without fields, or a payload with a niche.
+    pub fn scalar(e: Enum) bool {
+        return !e.memory and e.info.size != 0 and switch (e.info.tag) {
+            .direct => e.payload == null,
+            .niche => e.payload != null,
+            .none, .single => false,
+        };
     }
     pub fn elem(e: Enum) ty.Ty {
         return e.variants[e.payload.?][0];
@@ -100,13 +109,18 @@ pub const Enum = struct {
         return error.InvalidDiscriminant;
     }
     /// Whether the tag's bytes sign-extend to the declared values.
-    fn signed(e: Enum) bool {
+    pub fn signed(e: Enum) bool {
         for (e.values) |v| if (v < 0) return true;
         return false;
     }
     /// The tag's bytes. An enum with one possible variant has none.
     fn tagHome(e: Enum, base: V) places.Home {
         return .{ .base = base, .offset = if (e.info.tag == .niche) @intCast(e.info.tag.niche.offset) else 0, .size = e.tagWidth() };
+    }
+    /// The halves of a tag of sixteen bytes. Such an enum is always in memory: its payload is no register word.
+    fn wideTag(e: Enum, base: V) [2]places.Home {
+        const at = e.tagHome(base);
+        return .{ .{ .base = base, .offset = at.offset, .size = 8 }, .{ .base = base, .offset = at.offset + 8, .size = 8 } };
     }
     fn tagWidth(e: Enum) u8 {
         return switch (e.info.tag) {
@@ -122,12 +136,12 @@ pub const Enum = struct {
         if (word == 0 and tag != 0) return .{ .base = base, .size = tag };
         return .{ .base = base, .offset = if (e.payload) |p| @intCast(e.offset(p, 0)) else 0, .size = e.elem_width };
     }
-    fn encoded(e: Enum, index: u32) !?u64 {
+    fn encoded(e: Enum, index: u32) !?u128 {
         if (index >= e.count) return error.InvalidVariant;
         return switch (e.info.tag) {
-            .direct => |w| @truncate(try e.value(index) & layout.mask(w)),
+            .direct => |w| try e.value(index) & layout.mask(w),
             .none, .single => null,
-            .niche => |n| if (index == n.payload) null else @truncate((n.value +% (index - n.first)) & layout.mask(n.width)),
+            .niche => |n| if (index == n.payload) null else (n.value +% (index - n.first)) & layout.mask(n.width),
         };
     }
     fn fields(e: Enum, ts: ty.Types, t: ty.Ty, body: *const g.Body, ag: @FieldType(g.Rvalue, "aggregate")) ![]const g.Operand {
@@ -170,7 +184,13 @@ pub fn store(c: *C, e: Enum, base: V, parts: values.Pair) !void {
 }
 pub fn set(c: *C, dest: places.Slot, index: u32) !void {
     const e = try get(c.records, dest.t);
-    const v = try c.b.constU64(try e.encoded(index) orelse return);
+    const tag = try e.encoded(index) orelse return;
+    if (e.tagWidth() == 16) {
+        const halves = e.wideTag(try dest.address(c));
+        for (halves, [2]u64{ @truncate(tag), @intCast(tag >> 64) }) |half, bits| try half.store(c.b, try c.b.constU64(bits));
+        return;
+    }
+    const v = try c.b.constU64(@intCast(tag));
     if (e.memory or dest.projected()) return e.tagHome(try dest.address(c)).store(c.b, v);
     try c.write(dest.id, v);
 }
@@ -194,9 +214,9 @@ pub fn assign(c: *C, dest: places.Slot, e: Enum, r: g.Rvalue) !void {
             const tag = try e.encoded(variant);
             if (e.words() == 2) {
                 if (payload == ssa.NONE) payload = try c.b.constU64(0);
-                return values.put(c, dest, .{ .pair = .{ .lo = try c.b.constU64(tag.?), .hi = payload } });
+                return values.put(c, dest, .{ .pair = .{ .lo = try c.b.constU64(@intCast(tag.?)), .hi = payload } });
             }
-            const word = if (tag) |n| try c.b.constU64(n) else if (payload != ssa.NONE) payload else try c.b.constU64(0);
+            const word = if (tag) |n| try c.b.constU64(@intCast(n)) else if (payload != ssa.NONE) payload else try c.b.constU64(0);
             try values.put(c, dest, .{ .word = word });
         },
         .use => |op| {
@@ -214,6 +234,14 @@ pub fn discriminant(c: *C, p: g.Place) !V {
         .none => return b.constU64(if (e.count == 0) 0 else @truncate(try e.value(0))),
         .single => |only| return b.constU64(@truncate(try e.value(only))),
         else => {},
+    }
+    if (e.tagWidth() == 16) {
+        const n = e.info.tag.niche;
+        const halves = e.wideTag(try s.address(c));
+        const first: wide.Pair = .{ .lo = try b.constU64(@truncate(n.value)), .hi = try b.constU64(@intCast(n.value >> 64)) };
+        const delta = try wide.minus(b, .{ .lo = try halves[0].load(b), .hi = try halves[1].load(b) }, first);
+        const other = try wide.compare(b, .le, delta, .{ .lo = try b.constU64(n.last - n.first), .hi = try b.constU64(0) }, false);
+        return b.select(.u64, other, try b.add(delta.lo, try b.constU64(n.first)), try b.constU64(n.payload));
     }
     const raw = if (e.memory or s.projected()) try e.tagHome(try s.address(c)).load(b) else try c.read(s.id);
     switch (e.info.tag) {

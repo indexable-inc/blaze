@@ -247,7 +247,7 @@ fn Walk(comptime Q: type) type {
             var width: u32 = 0;
             for (w.nodes.items, 0..) |*n, i| {
                 const s = seen[n.root];
-                if (n.loose or s.part or (s.stepped and n.parent != none) or s.writes > 1 or b.asms.len != 0) {
+                if (n.loose or s.part or (s.stepped and n.parent != none) or s.writes > 1) {
                     n.column = width;
                     try w.columns.append(w.a, n.ty);
                     width += 1;
@@ -345,7 +345,7 @@ fn Walk(comptime Q: type) type {
                     const open = try w.ts.make(.{ .ct_unevaluated = .{ .def = x.def, .args = x.args } });
                     break :blk try @import("../../types/solve/constant.zig").value(w.q, open, w.ts) orelse open;
                 },
-                .zero_sized, .static, .bytes => null,
+                .zero_sized, .static, .bytes, .assembly => null,
             };
             const r = w.typeRange(k.ty);
             if (term) |v| if (w.ts.tag(v) == .ct_unevaluated) {
@@ -847,10 +847,6 @@ fn Walk(comptime Q: type) type {
                     _ = try w.overwrite(y.resume_arg);
                     try w.edge(y.resume_at, null);
                 },
-                .asm_ => |x| {
-                    for (0..w.nodes.items.len) |n| w.set(@intCast(n), try w.unknown(@intCast(n)));
-                    for (w.b.targets[x.targets.start..][0..x.targets.len]) |to| try w.edge(to.block, null);
-                },
                 .return_, .unwind_resume, .unwind_terminate, .unreachable_, .tail_call => {},
             }
         }
@@ -877,7 +873,6 @@ fn order(a: A, b: *const g.Body, ways: []u32) ![]const u32 {
             .call => |x| if (k == 0) x.target else null,
             .yield => |x| if (k == 0) x.resume_at else null,
             .switch_int => |x| if (k < x.targets.len) b.targets[x.targets.start + k].block else if (k == x.targets.len) x.otherwise else null,
-            .asm_ => |x| if (k < x.targets.len) b.targets[x.targets.start + k].block else null,
             .return_, .unwind_resume, .unwind_terminate, .unreachable_, .tail_call => null,
         };
         if (to) |x| {

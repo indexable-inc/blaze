@@ -23,6 +23,7 @@ pub const Emitted = struct {
     exit: usize,
     frame: u32,
     alignment: u32,
+    landings: []const common.Landing = &.{},
     pub const Edge = struct { end: usize, block: ?u32 };
 };
 
@@ -122,6 +123,7 @@ pub fn input(a: std.mem.Allocator, f: *const ssa.Function, kind: Convention, loc
         .marks = e.marks,
         .starts = starts,
         .jumps = jumps.items,
+        .landings = e.landings,
         .patches = .{ .call = calls.items, .fn_ptr = functions.items, .str_ptr = data.items, .global_addr = globals.items, .extern_addr = externs.items, .thread_addr = threads.items },
         .abi = abi,
         .entry_sp = top + link,
@@ -255,6 +257,8 @@ fn instruction(r: *Reader) ?Step {
         op = r.byte();
     }
     if (op == 0x0f) return extended(r, prefix, lock);
+    // `pause`.
+    if (op == 0x90 and prefix == .f3) return .{ .kind = .nop };
     if (lock or prefix == .f2 or prefix == .f3) return null;
     const width: u8 = if (r.wide) 8 else if (prefix == .op16) 2 else 4;
     const low = (op & 7) | r.bit(0);
@@ -416,7 +420,10 @@ fn extended(r: *Reader, prefix: Prefix, lock: bool) ?Step {
     switch (op) {
         0x05 => return .{ .kind = .syscall },
         0x0b => return .{ .kind = .trap },
-        0xae => return if (prefix == .none and r.byte() == 0xf0) .{ .kind = .nop } else null,
+        0xae => return if (prefix == .none) switch (r.byte()) {
+            0xe8, 0xf0, 0xf8 => .{ .kind = .nop },
+            else => null,
+        } else null,
         0x80...0x8f => return .{ .kind = .cond, .flags_in = true, .target = r.branch(i32) },
         else => {},
     }

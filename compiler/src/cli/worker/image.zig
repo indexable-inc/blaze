@@ -5,7 +5,7 @@ const builtin = @import("builtin");
 const arm = @import("../../codegen/aarch64.zig");
 const jit = @import("../../codegen/jit.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
-const images = @import("../../store/jit_image.zig");
+const images = @import("../../codegen/jit_image.zig");
 const Allocator = std.mem.Allocator;
 const Arg = ?[*:0]const u8;
 

@@ -664,6 +664,8 @@ pub fn emitExecutable(a: Allocator, compiled: Compiled, entry_fn: ssa.FnId) ![]u
                 .aarch64 => @as(usize, c.code_words) * unit,
             };
             if (entry_fn >= c.fn_byte_offsets.items.len) return error.InvalidEntryFn;
+            // cfg says that a panic aborts here, so no code has a landing pad.
+            if (machine == .aarch64 and c.unwind.len != 0) return error.NoUnwindTables;
             var globals: std.ArrayList(Patch) = .empty;
             var threads: std.ArrayList(Patch) = .empty;
             for (c.global_patches.items) |p| {

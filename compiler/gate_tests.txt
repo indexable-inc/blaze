@@ -14,6 +14,11 @@ codegen.regalloc
 codegen.macho.
 codegen.pe_coff_tests.
 codegen.executable_memory.
+codegen.tier0_aarch64.
+codegen.jit_image.
+codegen.dep_fn_cache
+codegen.fn_summary.
+codegen.debug_sidecar_tests.
 l1_frontier.
 know.
 cli.

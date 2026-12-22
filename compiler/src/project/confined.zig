@@ -22,12 +22,12 @@ pub fn supported() error{ GapConfinedRunner, GapLandlock }!void {
     }
 }
 
-/// The program's status, or as in a shell 128 and the signal that ended it. `dir` is its package.
-pub fn run(a: A, io: Io, dir: S, file: S, args: []const S) !u8 {
+/// The program's status, or as in a shell 128 and the signal that ended it. Without a package it has only itself.
+pub fn run(a: A, io: Io, package: ?S, file: S, args: []const S) !u8 {
     const real = try Io.Dir.cwd().realPathFileAlloc(io, file, a);
     return switch (builtin.os.tag) {
-        .macos => apple(a, io, dir, real, args),
-        .linux => landlock(a, io, dir, real, args),
+        .macos => apple(a, io, package orelse real, real, args),
+        .linux => landlock(a, io, package, real, args),
         else => error.GapConfinedRunner,
     };
 }
@@ -186,14 +186,14 @@ fn filter(a: A, pid: u32) ![]const Filter {
 const Failure = extern struct { step: Step, number: u32 };
 const Step = enum(u32) { rules, path, privileges, landlock, filter, start };
 
-fn landlock(a: A, io: Io, dir: S, real: S, args: []const S) !u8 {
+fn landlock(a: A, io: Io, package: ?S, real: S, args: []const S) !u8 {
     const argv = try a.allocSentinel(?[*:0]const u8, args.len + 1, null);
     argv[0] = try a.dupeSentinel(u8, real, 0);
     for (argv[1..], args) |*to, from| to.* = try a.dupeSentinel(u8, from, 0);
-    var package: Rights = @bitCast(Rights.all);
-    package.execute = false;
-    package.make_char = false;
-    package.make_block = false;
+    var own: Rights = @bitCast(Rights.all);
+    own.execute = false;
+    own.make_char = false;
+    own.make_block = false;
     const device: Rights = .{ .read_file = true, .write_file = true, .truncate = true };
     const loader: [*:0]const u8 = switch (builtin.cpu.arch) {
         .x86_64 => "/lib64/ld-linux-x86-64.so.2",
@@ -202,7 +202,7 @@ fn landlock(a: A, io: Io, dir: S, real: S, args: []const S) !u8 {
     };
     const grants = [_]Grant{
         .{ .path = argv[0].?, .rights = .{ .execute = true, .read_file = true }, .required = true },
-        .{ .path = try a.dupeSentinel(u8, dir, 0), .rights = package, .required = true },
+        if (package) |dir| .{ .path = try a.dupeSentinel(u8, dir, 0), .rights = own, .required = true } else .{ .path = argv[0].?, .rights = .{ .read_file = true }, .required = true },
         // The kernel starts it for every program with libraries.
         .{ .path = loader, .rights = .{ .execute = true, .read_file = true } },
         .{ .path = "/lib", .rights = .read },

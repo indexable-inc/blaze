@@ -421,7 +421,7 @@ test "JIT thread locals start from their image in each thread" {
 
 test "saved images and lazy JITs build the thread locals of their own process" {
     try fixture.requireArmJit();
-    const images = @import("../store/jit_image.zig");
+    const images = @import("../codegen/jit_image.zig");
     var scratch = std.heap.ArenaAllocator.init(testing.allocator);
     defer scratch.deinit();
     const a = scratch.allocator();
