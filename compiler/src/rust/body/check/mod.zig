@@ -181,6 +181,8 @@ pub fn Context(comptime Q: type) type {
         union_patterns: bool = false,
         /// The pattern being checked has a `ref mut` binding.
         ref_mut: bool = false,
+        /// The pattern is that of a `let` without `else`, so it must match every value.
+        irrefutable: bool = false,
 
         pub const Refused = @import("../../types/infer.zig").Error || error{Reported};
         pub fn fault(c: *C, e: E, code: t.Code, left: T, right: T) Refused {
@@ -583,6 +585,8 @@ pub fn Context(comptime Q: type) type {
                             const hint = if (l.ty.unwrap()) |id| try c.written(id, .{ .pat = l.pat }) else null;
                             const value = if (l.init.unwrap()) |init| try c.expr(init, hint) else hint orelse try c.fresh(.general);
                             if (l.else_.unwrap()) |alt| _ = try c.expr(alt, .never);
+                            c.irrefutable = l.else_ == .none;
+                            defer c.irrefutable = false;
                             if (l.init.unwrap()) |init| try scrutinee(c, l.pat, init, value) else try pattern(c, l.pat, value, .move);
                             if (c.lambda.scope) |closure| if (l.init.unwrap()) |init| {
                                 try closure.patterns.put(c.a, init, try c.a.dupe(h.Pat, &.{l.pat}));
