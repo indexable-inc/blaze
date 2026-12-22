@@ -105,8 +105,8 @@ const Live = struct {
         const out = try path.join(a, &.{ dir, "out" });
         try Dir.cwd().createDirPath(l.io, out);
         const file = try path.join(a, &.{ dir, "program" });
-        const compiler: host_program.Compiler = .{ .io = l.io, .library = l.lib, .code = l.o.out, .stored = l.replay.store.home, .workers = l.workers };
-        if (try compiler.compile(a, plan.units, index, plan.scripts, plan.macros.?, file)) |why| {
+        const compiler: host_program.Compiler = .{ .io = l.io, .library = l.lib, .code = l.o.out, .stored = &.{l.replay.store.home}, .workers = l.workers };
+        if (try compiler.compile(a, plan.units, index, plan.scripts, plan.macros.?, null, file)) |why| {
             try Dir.cwd().writeFile(l.io, .{ .sub_path = try path.join(a, &.{ dir, "refused" }), .data = why });
             return "does not compile";
         }

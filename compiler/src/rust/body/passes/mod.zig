@@ -538,12 +538,15 @@ fn privacy(ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Typed) 
                 if (adt.kind == .enum_) return error.VariantField;
                 break :blk adt.variants[0].fields[r.field];
             },
-            .struct_ => {
+            .struct_ => |x| {
                 if (r != .item) return error.StructVisibility;
                 if (q.kind(r.item.def) == .variant) continue;
                 const adt = try q.adt(r.item.def);
-                for (adt.variants[0].fields) |field| if (!try @import("../visibility.zig").visible(q, field, b.owner))
-                    return .{ .origin = b.expr_origins[i], .code = .private };
+                for (adt.variants[0].fields) |field| {
+                    // A union is made from one field. The others need no value, so nothing names them.
+                    if (comptime @hasDecl(std.meta.Child(@TypeOf(q)), "name")) if (adt.kind == .union_ and q.name(field) != b.list(x.fields)[0].name) continue;
+                    if (!try @import("../visibility.zig").visible(q, field, b.owner)) return .{ .origin = b.expr_origins[i], .code = .private };
+                }
                 continue;
             },
             .method => if (r == .item) r.item.def else return error.MethodVisibility,
