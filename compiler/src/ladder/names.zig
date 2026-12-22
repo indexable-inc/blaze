@@ -118,6 +118,21 @@ pub const Result = struct {
     failed: ?anyerror = null,
     compile_error: bool = false,
     docs_retry: bool = false,
+    show_sites: bool = false,
+    sites: std.AutoHashMapUnmanaged(usize, S) = .empty,
+
+    pub fn countAt(self: *Result, keep: A, key: S, c: *const names.Crate, place: @import("../rust/names/defs.zig").Place, token: ?u32) !void {
+        const index = self.counts.count();
+        try self.count(keep, key);
+        if (!self.show_sites or index == self.counts.count()) return;
+        const x = try @import("bodies.zig").excerpt(c, place, token, .{});
+        if (x.text.len == 0) return;
+        const site = try std.fmt.allocPrint(keep, "{s} byte {d}  {s}", .{ x.path, x.offset, x.text });
+        for (site) |*ch| if (ch.* < 32 or ch.* == 127) {
+            ch.* = '?';
+        };
+        try self.sites.put(keep, index, site);
+    }
 
     pub fn count(self: *Result, keep: A, key: []const u8) !void {
         if (self.counts.getPtr(key)) |n| {
@@ -135,7 +150,7 @@ pub const Result = struct {
             for (label) |*ch| if (ch.* < 32 or ch.* == 127) {
                 ch.* = '?';
             };
-            try self.count(keep, label);
+            try self.countAt(keep, label, c, fault.place, @backingInt(fault.token));
         }
         if (self.counts.count() == 0 and self.total != self.resolved) return error.UnreportedPath;
     }
@@ -376,6 +391,7 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
             r.total = c.total;
             if (scripted[index]) try r.count(a, "gap: build outputs");
             if (incomplete) try r.count(a, "gap: incomplete dependency");
+            r.show_sites = report == null and (stage == .items or stage == .names);
             try r.report(a, c);
             r.name_faults = r.counts.count();
         }
@@ -510,4 +526,8 @@ test "rust.session directory and explicit workspace select the same dependency c
         try t.expectEqual(0, try runStage(a, t.io, &.{root}, 5, boundary, 1, false, .items, true, &out.writer));
         try t.expect(std.mem.indexOf(u8, out.written(), "items: 2/2 crates complete, 4/4 known definitions answered") != null);
     }
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "sysroot/src/lib.rs", .data = "fn bad(_: Missing) {}" });
+    var bad = Io.Writer.Allocating.init(a);
+    try t.expectEqual(1, try runStage(a, t.io, &.{root}, 5, null, 1, false, .names, false, &bad.writer));
+    try t.expect(std.mem.indexOf(u8, bad.written(), "lib.rs byte 10  Missing") != null);
 }

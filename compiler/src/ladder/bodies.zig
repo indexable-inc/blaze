@@ -102,27 +102,30 @@ const names = @import("names.zig");
 const Str = []const u8;
 const Cache = @import("../rust/types/solve/root.zig").Cache;
 const DB = rust.session.Database;
-const Example = struct { path: Str = "", line: u32 = 0, text: Str = "", lines: u32 = 0, calls: bool = true };
+pub const Example = struct { path: Str = "", offset: u32 = 0, line: u32 = 0, text: Str = "", lines: u32 = 0, calls: bool = true };
 // Expanded bodies have no source-byte throughput. Report the outer call site
 // without counting the invocation once per generated definition.
-fn excerpt(c: *const rust.names.Crate, place: defs.Place, fallback: Example) !Example {
+pub fn excerpt(c: *const rust.names.Crate, place: defs.Place, first: ?u32, fallback: Example) !Example {
     var p = place;
+    var explicit = first;
     for (0..256) |_| {
         const i = @backingInt(p.buffer);
+        if (i >= c.sources().len) return fallback;
         const src = &c.sources()[i];
         if (src.from == .call) {
+            explicit = null;
             p = src.from.call;
             continue;
         }
         const starts = src.tokens.starts orelse return fallback;
         const bytes = c.data.items[i].src;
-        const token = @backingInt(src.tree.token(p.node));
+        const token = explicit orelse if (p.node != .none) @backingInt(src.tree.token(p.node)) else return fallback;
         if (token >= starts.len or starts[token] >= bytes.len) return fallback;
         const at = starts[token];
         const line = bytes[at..@min(bytes.len, @as(usize, at) + 180)];
         const text = std.mem.trim(u8, line[0 .. std.mem.indexOfScalar(u8, line, '\n') orelse line.len], " \t\r");
         if (text.len == 0) return fallback;
-        return .{ .path = src.from.file, .text = text };
+        return .{ .path = src.from.file, .offset = at, .text = text };
     }
     return error.ExpansionTraceDepth;
 }
@@ -194,7 +197,7 @@ pub fn score(s: *rust.session.Session, db: *DB, keep: A, scratch: A, targets: []
                 if (r.flow.typed != typed) {
                     try r.flow.note(keep, key);
                 } else {
-                    try r.bodies.note(keep, key, if (x.line != 0) x else try excerpt(root, p, x));
+                    try r.bodies.note(keep, key, if (x.line != 0) x else try excerpt(root, p, null, x));
                 }
             }
         }

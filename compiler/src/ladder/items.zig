@@ -48,7 +48,7 @@ pub fn score(s: *rust.session.Session, db: *rust.session.Database, keep: A, scra
         for (q.faults.items) |f| {
             var buffer: [512]u8 = undefined;
             const key = std.fmt.bufPrint(&buffer, "{s} ({s}/{s})", .{ f.reason, @tagName(q.kind(f.def)), @tagName(q.node(f.def)) }) catch return error.OversizedDiagnostic;
-            if (targets[f.def.crate]) |r| try r.count(keep, key) else {
+            if (targets[f.def.crate]) |r| try r.countAt(keep, key, db.crates[f.def.crate], q.row(f.def).place, null) else {
                 for (targets) |target| if (target) |r| try r.count(keep, key);
             }
         }
@@ -286,9 +286,9 @@ pub fn summarize(a: A, packages: []const ladder.Package, results: []ladder.Resul
         sum.total += r.total;
         if (r.ns != 0) measured += 1;
         if (r.counts.count() == 0) passed += 1;
-        for (r.counts.keys(), r.counts.values()) |key, n| {
+        for (r.counts.keys(), r.counts.values(), 0..) |key, n, index| {
             const e = try clusters.getOrPut(a, key);
-            if (!e.found_existing) e.value_ptr.* = .{ .key = key, .example = pkg.root };
+            if (!e.found_existing) e.value_ptr.* = .{ .key = key, .example = r.sites.get(index) orelse pkg.root };
             e.value_ptr.faults += n;
             e.value_ptr.crates += 1;
             if (r.counts.count() == 1) e.value_ptr.sole += 1;
