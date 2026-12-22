@@ -1262,6 +1262,9 @@ test "rust.body an operator's operand takes what the only impl for the other one
     t.row("fn f(o:[i32;2])->bool{[1u8,2]==o}", true);
     t.row("fn f(m:&M<u8>,k:&u8)->u8{m[k]}", null);
     t.row("fn f(m:&M<u8>,k:u8)->u8{m[k]}", true);
+    try t.end();
+}
+
 // Every row was run through rustc.
 test "rust.body the value of an alias meets its bounds by the alias's own clauses" {
     const lib = " #[lang=\"sized\"] trait Z{} #[lang=\"fn_once\"] #[rustc_paren_sugar] trait FnOnce<A>{#[lang=\"fn_once_output\"] type Output;} #[lang=\"tuple_trait\"] trait Tu{}" ++
