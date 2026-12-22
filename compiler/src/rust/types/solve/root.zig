@@ -317,8 +317,8 @@ pub fn Solver(comptime Q: type) type {
         env: Term,
         /// The innermost open goal.
         stack: ?*const Frame = null,
-        /// How many goals may be open: the crate's `recursion_limit`.
-        limit: usize = recursion.default,
+        /// How many goals may be open.
+        limit: usize = recursion.goals(recursion.default),
         depth: usize = 0,
         // Branching searches can exhaust work long before exhausting stack.
         goal_limit: usize = 8192,
@@ -346,7 +346,7 @@ pub fn Solver(comptime Q: type) type {
         /// The two impls that this solver compares.
         ordering: ?*specialize.Pair = null,
         pub fn init(q: Q, table: *infer.Table, cache: *Cache, env: Term) Self {
-            return .{ .ts = table.ts, .q = q, .table = table, .cache = cache, .env = env, .limit = recursion.of(q) };
+            return .{ .ts = table.ts, .q = q, .table = table, .cache = cache, .env = env, .limit = recursion.goals(recursion.of(q)) };
         }
         pub fn askedAbout(s: *Self, set: u64) void {
             if (set == 0) return;

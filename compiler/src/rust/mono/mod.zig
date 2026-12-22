@@ -1064,7 +1064,7 @@ pub const Queue = struct {
         if (known.result == .private) return false;
         // Records are made at the default limit. Below what a goal needed, or where one hit it, the answer can be another.
         const limit = recursion.of(self.q);
-        if (limit != recursion.default and known.deepest >= @min(limit, recursion.default)) return false;
+        if (limit != recursion.default and known.deepest >= recursion.goals(@min(limit, recursion.default))) return false;
         const numbers = try self.a.alloc(Linked.Number, known.needs.len);
         for (known.needs, numbers) |need, *to| to.* = try self.provide(need, job.depth) orelse return false;
         const linked = try self.a.create(Linked);
