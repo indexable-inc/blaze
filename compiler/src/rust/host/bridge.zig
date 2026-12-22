@@ -4,7 +4,16 @@ const std = @import("std");
 
 pub const Stream = enum(u32) { _ };
 pub const Span = enum(u32) { _ };
-pub const Delimiter = enum(u8) { paren, brace, bracket, none };
+pub const Delimiter = enum(u8) {
+    paren,
+    brace,
+    bracket,
+    /// A program made it, or took it from its stream and gave it back. rustc parses through it.
+    none,
+    /// Ours, never sent to a program, which gets `none`: a group of `macro_rules!` in a stream that the
+    /// program passed on whole. rustc still parses it as a group.
+    fragment,
+};
 pub const Prefix = enum(u8) { normal, raw, forced_keyword };
 pub const Kind = union(enum(u8)) {
     byte,

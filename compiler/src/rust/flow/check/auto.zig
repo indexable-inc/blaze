@@ -25,6 +25,8 @@ pub fn Auto(comptime Q: type) type {
         known: *IdMap(T, bool),
         /// Goals left. Bounds the walk through types that grow.
         budget: *u32,
+        /// Look below a type without lifetimes too: an impl there can still name one that has to be checked.
+        thorough: bool = false,
 
         /// Whether `t`, an erased type, has the trait whatever its lifetimes are. The solver proved it for some.
         pub fn holds(s: S, tr: Def, t: T, depth: usize) anyerror!bool {
@@ -55,7 +57,7 @@ pub fn Auto(comptime Q: type) type {
             var vague: Vague = .{ .ts = s.ts };
             _ = try vague.visit(given);
             // Every lifetime is `'static` or one that a type binds: nothing could change.
-            if (!vague.found and !flags.has_param and !flags.has_alias) return true;
+            if (!s.thorough and !vague.found and !flags.has_param and !flags.has_alias) return true;
             const list = try fold.erase(s.ts, given);
             const goal = try fold.erase(s.ts, written);
             const t = s.ts.items(list)[0].term();
@@ -75,7 +77,11 @@ pub fn Auto(comptime Q: type) type {
                 .alias => |v| return s.alias(tr, t, v, depth),
                 else => {},
             };
-            switch (try s.chosen(tr, list, depth)) {
+            // An impl is written for what an item stands for: `impl Send for P<&'static u8>` and `P<X::T>`.
+            var plain: Plain = .{ .s = s, .depth = depth };
+            const plain_list = if (auto) try plain.visit(list) else list;
+            if (plain.lost) return false;
+            switch (try s.chosen(tr, plain_list, depth)) {
                 .impl => return true,
                 .refused => return false,
                 .none => {},
@@ -194,7 +200,12 @@ pub fn Auto(comptime Q: type) type {
                 // A parameter that only the value fixes takes whatever lifetimes the value has.
                 .is_projection => |v| {
                     _ = try seen.visit(v.term.term());
-                    if (v.regions != 0 or seen.sensitive and outlives.mentions(s.ts, try fold.subst(s.ts, p, args))) return .refused;
+                    if (v.regions != 0) return .refused;
+                    if (!seen.sensitive or !outlives.mentions(s.ts, try fold.subst(s.ts, p, args))) continue;
+                    // The solver found it equal up to lifetimes, so one side without any is enough.
+                    var worth: Plain = .{ .s = s, .depth = depth };
+                    const term = try worth.visit(try fold.erase(s.ts, try fold.subst(s.ts, v.term.term(), args)));
+                    if (worth.lost or outlives.mentions(s.ts, term)) return .refused;
                 },
                 .const_has_type => {},
                 // A type without lifetimes outlives all of them.
@@ -214,10 +225,17 @@ pub fn Auto(comptime Q: type) type {
         }
 
         fn declares(s: S, v: @FieldType(ty.Kind, "alias"), goal: T) !bool {
-            if (v.kind != .projection and v.kind != .opaque_) return false;
-            const args = try query.front(s.q, s.ts, v.def, v.args);
-            for (try s.q.itemBounds(v.def)) |p| if (try s.says(try fold.erase(s.ts, try fold.subst(s.ts, p, args)), goal, 0)) return true;
+            for (try s.declared(v)) |p| if (try s.says(p, goal, 0)) return true;
             return false;
+        }
+        /// The bounds that an opaque type or an item declares, erased.
+        fn declared(s: S, v: @FieldType(ty.Kind, "alias")) ![]const T {
+            if (v.kind != .projection and v.kind != .opaque_) return &.{};
+            const args = try query.front(s.q, s.ts, v.def, v.args);
+            const list = try s.q.itemBounds(v.def);
+            const out = try s.a.alloc(T, list.len);
+            for (out, list) |*p, bound| p.* = try fold.erase(s.ts, try fold.subst(s.ts, bound, args));
+            return out;
         }
         /// A bound that the item declares holds for all of its arguments. One in scope can be about
         /// some lifetimes, unless the type has none.
@@ -249,20 +267,24 @@ pub fn Auto(comptime Q: type) type {
             const own = s.ts.items(v.args)[s.ts.items(front).len..];
             const header = try s.settled(front, depth) orelse return null;
             const self = s.ts.items(header)[0].term();
-            if (s.ts.tag(self) == .dynamic) {
-                const args = try solve.concat(s.ts, s.ts.items(header), own);
-                for (try s.object(self)) |p| if (s.ts.tag(p) == .is_projection) {
-                    const x = s.ts.get(p).is_projection;
-                    if (x.def == v.def and x.args == args) return x.term.term();
-                };
-            }
+            // An object, an opaque type or an item states it itself, for all of its lifetimes.
+            const stated: []const T = switch (s.ts.get(self)) {
+                .dynamic => try s.object(self),
+                .alias => |of| try s.declared(of),
+                else => &.{},
+            };
+            const args = try solve.concat(s.ts, s.ts.items(header), own);
+            for (stated) |p| if (s.ts.tag(p) == .is_projection) {
+                const x = s.ts.get(p).is_projection;
+                if (x.def == v.def and x.args == args) return x.term.term();
+            };
             const inst = switch (try s.chosen(parent, header, depth)) {
                 .impl => |x| x,
                 .refused => return null,
                 .none => {
                     // Without a lifetime a bound in scope can be about no others.
                     if (outlives.mentions(s.ts, header) and !try s.language(parent, header, depth)) return null;
-                    var out = try s.ts.make(.{ .alias = .{ .kind = v.kind, .def = v.def, .args = try solve.concat(s.ts, s.ts.items(header), own) } });
+                    var out = try s.ts.make(.{ .alias = .{ .kind = v.kind, .def = v.def, .args = args } });
                     const before = out;
                     const snap = s.table.snapshot();
                     defer s.table.rollback(snap);
@@ -292,6 +314,29 @@ pub fn Auto(comptime Q: type) type {
             }
             return try s.ts.list(args);
         }
+        const Plain = struct {
+            s: S,
+            depth: usize,
+            /// What some projection stands for depends on lifetimes.
+            lost: bool = false,
+            pub fn visit(w: *Plain, t: T) anyerror!T {
+                const ts = w.s.ts;
+                if (w.lost or !ts.flags(t).has_alias) return t;
+                const k = ts.get(t);
+                if (k != .alias or k.alias.kind != .projection) return fold.mapChildren(ts, t, w);
+                if (w.depth < 64) if (try w.s.value(k.alias, w.depth + 1)) |x| if (x != t) {
+                    // The item can stand for one of another type.
+                    w.depth += 1;
+                    defer w.depth -= 1;
+                    return w.visit(x);
+                };
+                // The item of a generic type stands for itself.
+                var self = ts.items(k.alias.args)[0].term();
+                while (ts.tag(self) == .alias and ts.get(self).alias.kind == .projection) self = ts.items(ts.get(self).alias.args)[0].term();
+                w.lost = ts.tag(self) != .param and outlives.mentions(ts, t);
+                return t;
+            }
+        };
         const Valued = struct {
             q: Q,
             ts: ty.Types,

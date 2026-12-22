@@ -17,10 +17,14 @@ pub const Frame = struct {
     len: u8 = 0,
 
     pub const Saved = struct { reg: u8, below: u32 };
+    /// `reg` lies `below` bytes under the end of the caller's stack.
+    pub fn keep(f: *Frame, reg: u8, below: u32) void {
+        f.saved[f.len] = .{ .reg = reg, .below = below };
+        f.len += 1;
+    }
     /// `reg` lies at `base + at`.
     pub fn save(f: *Frame, reg: u8, at: u32) void {
-        f.saved[f.len] = .{ .reg = reg, .below = f.size - at };
-        f.len += 1;
+        f.keep(reg, f.size - at);
     }
 };
 
@@ -42,6 +46,8 @@ pub const Machine = struct {
     initial: []const u8,
 
     pub const arm: Machine = .{ .unit = 4, .ret = 30, .initial = &.{} };
+    /// The call itself puts the return address under the end of the caller's stack.
+    pub const x86_64: Machine = .{ .unit = 1, .ret = 16, .initial = &.{ cfa.offset | 16, 1 } };
 };
 
 pub const Tables = struct {

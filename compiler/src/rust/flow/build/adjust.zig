@@ -194,7 +194,14 @@ pub fn cast(s: anytype, value: h.Expr, d: g.Place, t: ty.Ty, o: h.Origin) anyerr
     const from = s.ts.get(s.result(value));
     const to = s.ts.get(t);
     if (from == .adt and (to == .prim or to == .arbitrary_int)) {
-        const tag = try s.temp(s.facts.tags.get(s.result(value)) orelse return error.GapPointerCast, o);
+        const int = s.facts.tags.get(s.result(value)) orelse return error.GapPointerCast;
+        const tag = try s.temp(int, o);
+        // In `enum E { A = 1, B = E::A as isize }` a value of `E` needs a layout, which needs the value of `B`.
+        if (declared(s, value)) |ctor| {
+            const start: g.Operand = if (ctor.value) |def| .{ .constant = .{ .ty = int, .value = .{ .item = .{ .def = def, .args = .no_args } } } } else try s.integer(int, 0);
+            try s.assign(tag, if (ctor.after == 0) .{ .use = start } else .{ .binary = .{ .op = .add, .lhs = start, .rhs = try s.integer(int, ctor.after) } }, o);
+            return s.assign(d, .{ .cast = .{ .kind = .int_to_int, .ty = t, .value = .{ .copy = tag } } }, o);
+        }
         const whole = try s.temp(s.result(value), o);
         try s.into(value, whole);
         try s.assign(tag, .{ .discriminant = whole }, o);
@@ -219,6 +226,13 @@ pub fn cast(s: anytype, value: h.Expr, d: g.Place, t: ty.Ty, o: h.Origin) anyerr
         break :blk if (ff) (if (ft) .float_to_float else .float_to_int) else if (ft) .int_to_float else .int_to_int;
     };
     try s.assign(d, .{ .cast = .{ .kind = k, .ty = t, .value = try s.operand(value) } }, o);
+}
+
+/// The variant that `e` names, where it is no more than that name.
+fn declared(s: anytype, e: h.Expr) ?@import("facts.zig").Constructor {
+    const i = @backingInt(e);
+    if (s.h.exprs[i] != .path or s.t.resolution[i] != .item or s.t.adjust_at[i] != s.t.adjust_at[i + 1]) return null;
+    return s.facts.constructors.get(s.t.resolution[i].item.def);
 }
 
 pub fn borrowed(s: anytype, e: h.Expr) anyerror!g.Place {
@@ -304,7 +318,7 @@ pub fn outer(s: anytype, stmts: []const h.Stmt, ahead: bool) !void {
         const pat = s.h.pats[@backingInt(p)];
         if (pat != .bind or pat.bind.sub != .none or st.let.else_ != .none) return error.GapSuperLet;
         // The enclosing `let` started them already.
-        if (s.map[@backingInt(pat.bind.local)] != null or first and !ahead) continue;
+        if (s.map.contains(pat.bind.local) or first and !ahead) continue;
         try s.declare(p, s.h.pat_origins[@backingInt(p)]);
         try extends(s, p, super(s, st.let).?);
     };
@@ -371,32 +385,32 @@ pub const Annotations = struct {
     written: @import("std").ArrayList(g.Written) = .empty,
     items: IdMap(h.Expr, g.WrittenRange) = .empty,
 
-    pub fn collect(self: *Annotations, s: anytype) !void {
-        for (s.t.annotations) |ann| {
+    pub fn collect(self: *Annotations, a: @import("std").mem.Allocator, body: *const h.Body, t: *const typed.Typed) !void {
+        for (t.annotations) |ann| {
             switch (ann.on) {
                 .pat => |p| {
-                    try self.patterns.put(s.a, p, @intCast(self.types.items.len));
-                    try self.types.append(s.a, ann.ty);
+                    try self.patterns.put(a, p, @intCast(self.types.items.len));
+                    try self.types.append(a, ann.ty);
                 },
                 .constructor => |p| {
-                    try self.constructors.put(s.a, p, @intCast(self.types.items.len));
-                    try self.types.append(s.a, ann.ty);
+                    try self.constructors.put(a, p, @intCast(self.types.items.len));
+                    try self.types.append(a, ann.ty);
                 },
                 .expr => |e| {
                     // An offset is the same whatever the lifetimes are, and asks nothing of them.
-                    if (s.h.exprs[@backingInt(e)] == .offset_of) continue;
-                    if (s.h.exprs[@backingInt(e)] != .cast) return error.GapRegionAnnotation;
-                    try self.casts.put(s.a, e, @intCast(self.types.items.len));
-                    try self.types.append(s.a, ann.ty);
+                    if (body.exprs[@backingInt(e)] == .offset_of) continue;
+                    if (body.exprs[@backingInt(e)] != .cast) return error.GapRegionAnnotation;
+                    try self.casts.put(a, e, @intCast(self.types.items.len));
+                    try self.types.append(a, ann.ty);
                 },
                 // What one path says is recorded together, unless a block among its arguments has paths.
                 inline .args, .owner, .signature => |e, is| {
-                    const slot = try self.items.getOrPut(s.a, e);
+                    const slot = try self.items.getOrPut(a, e);
                     const end: u32 = @intCast(self.written.items.len);
                     if (!slot.found_existing) slot.value_ptr.* = .{ .start = end };
                     if (slot.value_ptr.start + slot.value_ptr.len != end) return error.GapRegionAnnotation;
                     slot.value_ptr.len += 1;
-                    try self.written.append(s.a, .{ .ty = ann.ty, .is = switch (is) {
+                    try self.written.append(a, .{ .ty = ann.ty, .is = switch (is) {
                         .args => .args,
                         .owner => .owner,
                         .signature => .signature,

@@ -4,6 +4,7 @@
 //! DIR/<seed> holds the digest of the package that the script saw, and then the digest and path of each file.
 const std = @import("std");
 const cache = @import("cache.zig");
+const Known = @import("known.zig").Known;
 const paths = @import("../paths.zig");
 const Unit = @import("../package/units.zig").Unit;
 const Directive = @import("directives.zig").Directive;
@@ -19,6 +20,7 @@ pub const Reruns = struct {
     dir: Dir,
     /// Packages below these never change.
     published: []const S,
+    known: ?*Known = null,
     /// By unit of the plan at hand.
     seen: std.AutoHashMapUnmanaged(usize, Seen) = .empty,
     /// By script: the package's digest that its key has.
@@ -62,7 +64,7 @@ pub const Reruns = struct {
             error.FileNotFound, error.NotDir => return none,
             else => return err,
         };
-        return if (stat.kind == .directory) cache.snapshot(a, r.io, file, .package) else cache.fileHash(r.io, Dir.cwd(), file);
+        return if (stat.kind == .directory) cache.snapshot(a, r.io, file, .package, r.known) else Known.file(r.known, r.io, Dir.cwd(), file);
     }
 
     /// Unit `index` ran or was found. `compiled` are the files of its program.
@@ -90,7 +92,7 @@ pub const Reruns = struct {
             text.writer.print("{x} {s}\n", .{ &try r.state(a, file), file }) catch return error.OutOfMemory;
         }
         // Another tree was edited meanwhile, or is the one that this names already.
-        if (!std.mem.eql(u8, &seen.tree, &try cache.snapshot(a, r.io, unit.package.dir, .package))) return;
+        if (!std.mem.eql(u8, &seen.tree, &try cache.snapshot(a, r.io, unit.package.dir, .package, r.known))) return;
         var file = try r.dir.createFileAtomic(r.io, &std.fmt.bytesToHex(seen.seed, .lower), .{ .replace = true });
         defer file.deinit(r.io);
         try file.file.writeStreamingAll(r.io, text.written());

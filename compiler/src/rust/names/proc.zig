@@ -145,15 +145,15 @@ fn helperSite(c: *Crate, call: *Call) !void {
 /// Only the names of macro calls keep the mark: every other name means what it means at the call.
 fn outerSite(c: *Crate, call: Call, tokens: Tokens) !Tokens {
     const outer = call.outer orelse return tokens;
-    const old = tokens.origin orelse return tokens;
-    const new = try c.a.dupe(Tokens.Origin, old);
+    const new = try c.a.alloc(Tokens.Origin, tokens.origin.len() orelse return tokens);
     for (new, 0..) |*x, i| {
+        x.* = tokens.origin.at(i);
         if (x.context != call.site.context) continue;
         const helper = tokens.tags[i] == .ident and i + 1 < new.len and tokens.tags[i + 1] == .bang;
         if (!helper) x.context = outer;
     }
     var out = tokens;
-    out.origin = new;
+    out.origin = .{ .loose = new };
     return out;
 }
 
@@ -329,7 +329,19 @@ const Writer = struct {
 
     fn copy(w: *Writer, first: u32, last: u32) !void {
         try w.rows.ensureUnusedCapacity(w.c.work, last - first);
-        for (first..last) |i| w.rows.appendAssumeCapacity(.{ .tag = w.v.tokens.tags[i], .text = w.v.tokens.text[i], .origin = w.v.origin(@intCast(i)) });
+        for (first..last) |i| {
+            const tag = w.v.tokens.tags[i];
+            var text = w.v.tokens.text.at(i);
+            if (text == .empty and (tag == .doc_outer or tag == .doc_inner)) text = try w.comment(i);
+            w.rows.appendAssumeCapacity(.{ .tag = tag, .text = text, .origin = w.v.origin(@intCast(i)) });
+        }
+    }
+
+    /// The doc comment at a token of a file. See `files.zig` `spell`.
+    fn comment(w: *Writer, i: usize) error{ OutOfMemory, UndecidedMacroInput }!Symbol {
+        const text = w.c.texts.getPtr(w.buffer) orelse return error.UndecidedMacroInput;
+        const bytes = text.bytes orelse return error.UndecidedMacroInput;
+        return w.v.symbols.intern(@import("../syntax/source.zig").comment(bytes, w.v.tokens.starts.?.at(i)));
     }
 
     fn upto(w: *Writer, end: u32) !void {
@@ -345,7 +357,7 @@ const Writer = struct {
         if (w.t.tag(n) != .attr or tags[first] != .pound) return error.MacroInputAttribute;
         const open = first + 1 + @as(u32, @intFromBool(tags[first + 1] == .bang));
         if (tags[open] != .l_bracket) return error.MacroInputAttribute;
-        return .{ .first = first, .last = w.v.mate[open] + 1 };
+        return .{ .first = first, .last = w.v.mate(open) + 1 };
     }
 
     /// The written attributes, which stand together before what they mark.
@@ -385,7 +397,7 @@ const Writer = struct {
             if (!w.c.active(p)) {
                 const first = w.outside(marks.?.first);
                 try w.upto(first);
-                w.at = if (i + 1 < list.len) try w.start(w.t.list(list)[i + 1]) else if (closed) w.v.mate[try w.start(w.t.list(list)[0]) - 1] else return error.UnsupportedMacroInputCfg;
+                w.at = if (i + 1 < list.len) try w.start(w.t.list(list)[i + 1]) else if (closed) w.v.mate(try w.start(w.t.list(list)[0]) - 1) else return error.UnsupportedMacroInputCfg;
                 continue;
             }
             if (marks) |m| {
@@ -420,7 +432,7 @@ const Writer = struct {
         const n: u32 = @intCast(w.rows.len);
         try w.rows.append(a, .{ .tag = .eof, .text = .empty, .origin = w.v.origin(end) });
         const s = w.rows.slice();
-        const v = try tt.index(a, w.v.symbols, .{ .tags = s.items(.tag), .text = s.items(.text), .origin = s.items(.origin), .edition = w.v.tokens.edition }, w.buffer);
+        const v = try tt.index(a, w.v.symbols, .{ .tags = s.items(.tag), .text = .{ .all = s.items(.text) }, .origin = .{ .loose = s.items(.origin) }, .edition = w.v.tokens.edition }, w.buffer);
         const input = try tt.macroInput(a, v, 0, n, .str);
         return .{ .view = input.view, .first = input.start, .last = input.end };
     }
@@ -442,6 +454,7 @@ pub const Fake = struct {
         \\#[proc_macro_attribute] pub fn derive(_: S, i: S) -> S { i }
         \\#[proc_macro_attribute] pub fn bind(_: S, i: S) -> S { i }
         \\#[proc_macro_derive(Bound, attributes(bind))] pub fn derive_bound(i: S) -> S { i }
+        \\#[proc_macro_derive(Call)] pub fn derive_call(i: S) -> S { i }
         \\#[proc_macro_derive(Show, attributes(show, default))] pub fn derive_show(i: S) -> S { i }
     ;
     pub fn read(_: A, source: Str) anyerror!Str {
@@ -462,7 +475,9 @@ pub const Fake = struct {
             }
             try f.inputs.append(f.a, text.items);
             const name = c.text(c.row(call.macro).name);
-            const out = if (call.kind == .derive)
+            const out = if (std.mem.eql(u8, name, "derive_call"))
+                "macro_rules! given { () => { 7 } }"
+            else if (call.kind == .derive)
                 try std.fmt.allocPrint(f.a, "mod derived{d} {{ pub struct Out; }}", .{f.inputs.items.len})
             else if (std.mem.eql(u8, name, "again"))
                 "m::again!{}"
@@ -473,10 +488,10 @@ pub const Fake = struct {
                 continue;
             } else text.items[if (std.mem.find(u8, text.items, "=>")) |i| i + 2 else 0..];
             var tokens = (try tt.lex(f.a, c.symbols, out, .rust2021)).tokens;
-            if (std.mem.eql(u8, name, "placed")) {
+            if (std.mem.eql(u8, name, "placed") or std.mem.eql(u8, name, "derive_call")) {
                 const origin = try f.a.alloc(Tokens.Origin, tokens.tags.len);
                 @memset(origin, call.site);
-                tokens.origin = origin;
+                tokens.origin = .{ .loose = origin };
             }
             answer.* = .{ .tokens = tokens };
         }
@@ -499,6 +514,11 @@ test "rust.names procedural macros run in batches, and see their input after cfg
         .{ "use m::build as go; fn f() -> u8 { use m::wrap as go; go!(7) }", 1, &.{"7"}, &.{} },
         .{ "use m::wrap as go; fn f() { use m::build as go; #[go] struct B; }", 1, &.{"=> struct B ;"}, &.{} },
         .{ "use m::wrap as go; fn f() { macro_rules! made { () => {} } use made as go; #[go] struct B; }", 1, &.{"=> struct B ;"}, &.{} },
+        // A derive or an attribute in a body can give the macro that a later statement calls (proc-macro-hack).
+        .{ "macro_rules! date { () => {{ #[derive(::m::Call)] enum E { A } given!() }} } static S: u8 = date!(); fn f() -> u8 { date!() }", 2, &.{ "enum E { A }", "enum E { A }" }, &.{} },
+        .{ "fn f() -> u8 { #[m::wrap] macro_rules! given { () => { 7 } } given!() }", 1, &.{"=> macro_rules ! given { ( ) => { 7 } }"}, &.{} },
+        .{ "fn f() -> u8 { #[m::wrap] #[derive(m::Call)] enum E { A } given!() }", 2, &.{ "=> # [ derive ( m :: Call ) ] enum E { A }", "enum E { A }" }, &.{} },
+        .{ "fn f() -> u8 { given!(); #[derive(m::Call)] enum E { A } 7 }", 1, &.{"enum E { A }"}, &.{"given"} },
         // A builtin reads the text that the macro gives.
         .{ "#[rustc_builtin_macro(compile_error)] macro_rules! say {()=>{}} #[rustc_builtin_macro(concat)] macro_rules! join {()=>{}} macro_rules! same {($x:expr)=>{$x}} fn f() { say!(join!(\"a\", m::build!(\"b\"))); } say!(same!(m::build!(\"c\")));", 2, &.{ "\"c\"", "\"b\"" }, &.{ "c", "ab" } },
         .{ "#[rustc_builtin_macro(compile_error)] macro_rules! say {()=>{}} say!(m::broken!(1));", 1, &.{"1"}, &.{"broken panicked: no"} },

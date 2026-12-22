@@ -222,7 +222,7 @@ pub fn run(gpa: A, io: Io, home: S, given: Options, w: *Io.Writer) !u8 {
     try Dir.cwd().createDirPath(io, o.out);
     o.out = try Dir.cwd().realPathFileAlloc(io, o.out, keep);
     const dir = try Dir.cwd().realPathFileAlloc(io, home, keep);
-    var replay = try Replay.open(keep, io, dir) orelse return error.NoOutputsToCompare;
+    var replay = try Replay.open(keep, io, dir, null) orelse return error.NoOutputsToCompare;
     defer replay.close();
     const lease = if (o.jobs == 1) null else try pool.acquirePool(io, o.jobs);
     defer if (lease) |l| l.release();

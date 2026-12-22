@@ -1,4 +1,4 @@
-//! zig build host-scripts && zig-out/bin/blaze-ladder --scripts DIR [--all] [--no-macros | --only-macros] [--top=25]
+//! zig build host-scripts && zig-out/bin/blaze-ladder --scripts DIR [--all] [--jobs=4] [--no-macros | --only-macros] [--top=25]
 //! --ready in place of --scripts only says whether that was done with the keys of this source.
 //! Runs, confined, the build scripts that the pinned sysroot and the first 300
 //! roots of DIR/top5000.tsv need (every root with --all). This compiler compiles
@@ -9,7 +9,7 @@
 //! --systems=LEDGER also runs them for the other systems that the crates of that score are for.
 //! Every later rung reads the stored outputs from DIR/host. Work already
 //! stored is not repeated. The scripts of all roots are collected first, and
-//! run in `lanes` processes, those that most roots wait for first: a script that
+//! run in `--jobs` processes, those that most roots wait for first: a script that
 //! crashes the compiler is refused, and the others go on. Run the installed program, not a build step: a long
 //! run must not hold one of the Mac's build slots. A refused script keeps "gap: build outputs".
 const std = @import("std");
@@ -33,9 +33,10 @@ const S = []const u8;
 const A = std.mem.Allocator;
 const path = std.fs.path;
 
-/// Threads of one compile by this compiler, and processes that compile and run scripts at once.
+/// Threads of one compile by this compiler.
 const threads = 4;
-const lanes = 4;
+/// Processes that compile and run scripts at once, without `--jobs`.
+pub const usual_lanes = 4;
 
 /// What the parent tells a lane first, and what a lane answers to each task.
 const Setup = struct { home: S, tools: S, library: ?S, earlier: ?[32]u8, by: S, macros: bool };
@@ -143,7 +144,7 @@ fn enqueue(queue: *Queue, a: A, cache: *host.Cache, registry: *graph.Cache, root
     try queue.add(a, cache, root, options, plan.units, plan.needed, programs != .scripts);
 }
 
-pub fn run(gpa: A, io: Io, home: S, limit: usize, programs: Programs, top: usize, systems: ?S, w: *Io.Writer) !u8 {
+pub fn run(gpa: A, io: Io, home: S, limit: usize, programs: Programs, top: usize, systems: ?S, lanes: u32, w: *Io.Writer) !u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const keep = arena.allocator();

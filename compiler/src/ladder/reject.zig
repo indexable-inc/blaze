@@ -311,7 +311,7 @@ const Checker = struct {
         }) catch |err| return c.failed(err, null);
         c.root = root;
         var db = front.queries(1) catch |err| return c.failed(err, null);
-        const report = rust.check.program(a, a, &db, &.{.{ .crate = root }}, .{}) catch |err| return c.failed(err, null);
+        const report = rust.check.program(a, a, &db, &.{.{ .crate = root }}, .{}, null) catch |err| return c.failed(err, null);
         for (report.faults) |f| {
             if (f.cause == .cut) continue;
             const own = if (f.at) |at| at.crate == root else false;

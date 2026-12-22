@@ -302,7 +302,7 @@ pub const Walk = struct {
         return w.missing(k.name);
     }
     fn expansion(w: *Walk, n: Index, args: tree.Range, kind: @import("../syntax/entry.zig").Entry) anyerror!void {
-        if (w.macro_depth >= (w.c.builtins.attributes.recursion_limit orelse 128)) return w.c.fault(w.at, .recursion_limit, "macro call");
+        if (w.macro_depth >= @import("../recursion.zig").ofCrate(w.c)) return w.c.fault(w.at, .recursion_limit, "macro call");
         w.macro_depth += 1;
         defer w.macro_depth -= 1;
         const walked = w.c.output(w.at) != null;
@@ -346,7 +346,7 @@ pub const Walk = struct {
     fn declares(w: *Walk, list: tree.List) anyerror!bool {
         for (w.ast().list(list)) |n| if (collect.declaration(w.ast().tag(n))) return true;
         // `expansion` reports the limit.
-        if (w.macro_depth >= (w.c.builtins.attributes.recursion_limit orelse 128)) return false;
+        if (w.macro_depth >= @import("../recursion.zig").ofCrate(w.c)) return false;
         w.macro_depth += 1;
         defer w.macro_depth -= 1;
         const prev = w.at;
@@ -386,11 +386,29 @@ pub const Walk = struct {
         for (0..list.len) |i| {
             const n = w.ast().list(list)[i];
             const tag = w.ast().tag(n);
-            if (!collect.declaration(tag)) try w.visit(n);
-            if (tag != .item_macro_rules) continue;
-            // Textual macros enter scope at their declaration.
-            const def = w.c.owners.get(.{ .buffer = w.at.buffer, .node = n }) orelse continue;
-            try w.push(w.key(w.ast().as(.item_macro_rules, n).name, .macro), .{ .def = def });
+            if (!collect.declaration(tag)) try w.visit(n) else try w.declared(.{ .buffer = w.at.buffer, .node = n });
+        }
+    }
+    /// Textual macros enter scope at their declaration, and so do those that a macro on a declaration
+    /// gives. Collection has expanded these, to a limited depth.
+    fn declared(w: *Walk, at: Place) anyerror!void {
+        const c = w.c;
+        const t = c.ast(at.buffer);
+        switch (t.get(at.node)) {
+            .root => |x| for (t.list(x.items)) |n| try w.declared(.{ .buffer = at.buffer, .node = n }),
+            .item_macro_call, .stmt_macro => if (c.output(at)) |given| try w.declared(given),
+            .block => |x| for (t.list(x.stmts)) |n| try w.declared(.{ .buffer = at.buffer, .node = n }),
+            inline else => |x| if (@hasField(@TypeOf(x), "attrs")) {
+                if (c.owners.get(at)) |def| {
+                    if (@TypeOf(x) == @FieldType(tree.Node, "item_macro_rules")) {
+                        const outer = w.at;
+                        defer w.at = outer;
+                        w.at = at;
+                        try w.push(w.key(x.name, .macro), .{ .def = def });
+                    }
+                    for (c.attrs(def)) |own| if (c.output(own)) |given| try w.declared(given);
+                } else for (t.list(x.attrs)) |n| if (c.output(.{ .buffer = at.buffer, .node = n })) |given| try w.declared(given);
+            },
         }
     }
     fn nested(w: *Walk, n: Index, kind: d.Kind) !ids.Def {
@@ -445,7 +463,7 @@ pub const Walk = struct {
             .expr_method, .expr_path, .pat_path => {
                 const row = w.c.row(w.owner);
                 if (row.kind == .module and row.name == .empty and w.c.owners.get(w.at) == null)
-                    try w.c.owners.put(w.c.a, w.at, t.rows.len, w.owner);
+                    try w.c.owners.put(w.c.work, w.at, t.len(), w.owner);
             },
             .expr_closure => |x| {
                 const token = t.token(n);
@@ -850,6 +868,7 @@ test "rust.names macros written in a loop use its label, given blocks end statem
         .{ "macro_rules! s { ($crate::$x:ident) => { 1 }; ($($t:tt)*) => { nope }; } fn f() { s!(crate::A); }", 1 },
         // A path from a call keeps the caller's names, in its arguments too.
         .{ "mod p { pub struct P<T, U>(T, U); impl<T, U> P<T, U> { pub fn parse(_: u8) -> u8 { 1 } } pub fn go<F>(_: F, x: u8) -> u8 { x } } macro_rules! T { [,] => { $crate::p::P<u8, u8> } } macro_rules! pm { ($t:ident as $y:ty) => { 1 }; ($t:ident with $q:path) => { match $crate::p::go($q, $t) { x => x } }; } use p::P; struct M; fn f(attr: u8) { let a = pm!(attr with P<M, T![,]>::parse); a; }", 0 },
+        .{ "struct A<T> { x: T } macro_rules! m { ($p:path, $f:ident) => { fn a<T>($p { .. }: A<T>) {} fn b<T>(v: A<T>) { let $p { $f: _, .. } = v; } fn c<T>(v: A<T>) { match v { $p { .. } => {} } } } } m!(A<T>, x);", 0 },
         .{ "struct P<T>(T); impl<T> P<T> { const N: usize = 1; } macro_rules! n { ($q:path, $r:path) => { [0; $q] == [0; $r] } } fn f() { n!(P<<u8 as I>::T>::N, P<[u8; (1 < 2) as usize]>::N); } trait I { type T; }", 0 },
         .{ "#[macro_use(x)] macro_rules! a { () => {} } a!();", 0 },
         .{ "#[macro_use(x)] mod a {}", 1 },

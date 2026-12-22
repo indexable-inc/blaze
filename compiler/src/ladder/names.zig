@@ -276,12 +276,22 @@ const Lane = struct {
     stage: Stage,
     part: ?*parts.Part = null,
 
+    /// After a crate that got no memory, which can have stopped halfway in any of these.
+    fn empty(l: *Lane) void {
+        l.scratch.reset(0);
+        l.keep.reset(0);
+        l.forget();
+    }
+
+    fn forget(l: *Lane) void {
+        const cache = &l.cache.?;
+        l.registry.reset(0);
+        cache.* = .{ .a = l.registry.allocator(), .io = cache.io, .src_dir = cache.src_dir, .index_dir = cache.index_dir };
+    }
+
     fn planned(l: *Lane, pkg: Package, r: *Result) !void {
         const cache = &l.cache.?;
-        if (l.registry.capacity() > 64 << 20) {
-            l.registry.reset(0);
-            cache.* = .{ .a = l.registry.allocator(), .io = cache.io, .src_dir = cache.src_dir, .index_dir = cache.index_dir };
-        }
+        if (l.registry.capacity() > 64 << 20) l.forget();
         // The score of the corpus takes its newest versions, and macro programs exist for those: a
         // run of one of its crates asks the same question, and not its own lockfile's.
         const own = std.mem.startsWith(u8, pkg.root, cache.src_dir) and pkg.root.len > cache.src_dir.len and pkg.root[cache.src_dir.len] == '/';
@@ -339,7 +349,7 @@ const Lane = struct {
         lane.scratch.reset(8 << 20);
         if (lane.held) |*h| h.release();
         // What the crate before it had is given back by now.
-        if (lane.budget) |b| b.high.store(b.used(), .monotonic);
+        if (lane.budget) |b| b.begin(result.slot.?.crate);
         lane.planned(pkg, result) catch |err| {
             if (err == error.MissingRegistrySource and lane.cache.?.last_missing != null) {
                 const keep = lane.keep.allocator();
@@ -536,13 +546,20 @@ const Batch = struct {
         result.slot = slot;
         lane.unless = part.unless[i];
         lane.measure(self.packages[i], result);
+        if (slot.late() and lane.budget.?.exceeded()) {
+            // Whatever it says is for want of memory.
+            lane.budget.?.begin(0);
+            lane.empty();
+            result.* = .{ .slot = slot };
+            const row = parts.overtime(lane.keep.allocator(), slot.at(), part.limit_ns / std.time.ns_per_s) catch |e| return part.fail(e);
+            result.rows.bad.append(lane.keep.allocator(), row) catch |e| return part.fail(e);
+        }
         if (result.failed) |err| if (err == error.Unchanged) {
             var same: ledger.Root = .{ .dir = self.packages[i].root, .age = 1 };
             return part.record(.corpus, &same) catch |e| part.fail(e);
         } else if (err == error.OutOfMemory) {
             // The lane is full, and the row needs some.
-            lane.scratch.reset(0);
-            lane.keep.reset(0);
+            lane.empty();
             result.* = .{ .slot = slot };
             result.whole(lane.keep.allocator(), slot.at(), .gap, "memory") catch |e| return part.fail(e);
         };
@@ -786,6 +803,7 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
     // A crate that needs more than its lane may have costs no other crate its verdict.
     const budgets = try a.alloc(Budget, if (part != null) lanes.len else 0);
     for (budgets) |*b| b.* = .init(std.heap.smp_allocator, 4_000_000_000);
+    if (part) |p| p.budgets = budgets;
     for (lanes, 0..) |*lane, i| {
         const b = if (part != null) &budgets[i] else null;
         const from = if (b) |own| own.allocator() else backing;
@@ -801,7 +819,7 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
         lane.library = base_library;
         lane.keys = known;
         if (shared) |*s| lane.held = .{ .shared = s, .waits = if (part) |p| &p.slots[i].waits else null };
-        if (dir_scripts) |home| lane.scripts = try Replay.open(lane.outputs.allocator(), io, home);
+        if (dir_scripts) |home| lane.scripts = try Replay.open(lane.outputs.allocator(), io, home, null);
         lane.cache = .{ .a = lane.registry.allocator(), .io = io, .src_dir = if (corpus != null) packages.items[0].base else try path.join(a, &.{ dir, "src" }), .index_dir = try path.join(a, &.{ dir, "index" }) };
     }
     if (dir_scripts != null and lanes[0].scripts == null) try w.writeAll("no build script outputs with the keys of this source, so their crates are blocked; run: zig build host-scripts && zig-out/bin/blaze-ladder-dev --scripts ~/.blaze/corpus\n");

@@ -450,7 +450,15 @@ test "rust.types adapter chain throughput and recursion limits" {
         std.debug.print("adapter bytes={d} cold_ns={d} cached_ns={d} samples={d}\n", .{ text.len, cold, elapsed, n });
     }
     try std.testing.expect((try s.prove(try w.goal("Wi"))).status == .ambiguous);
-    try std.testing.expect((try s.prove(try w.goal("I" ++ adapters ++ adapters ++ adapters ++ adapters ++ adapters ++ "b"))).status == .overflow);
+    // rustc goes 128 goals deep. Of a deeper chain nothing is known, whatever its end is.
+    const hundred = adapters ++ adapters ++ adapters ++ adapters ++ adapters;
+    try std.testing.expect((try s.prove(try w.goal("I" ++ hundred ++ adapters ++ adapters ++ "b"))).status == .overflow);
+    try std.testing.expect((try s.prove(try w.goal("I" ++ hundred ++ "b"))).status == .no);
+    s.limit = 200;
+    try std.testing.expect((try s.prove(try w.goal("I" ++ hundred ++ adapters ++ adapters ++ "b"))).status == .no);
+    s.limit = 20;
+    try std.testing.expect((try s.prove(try w.goal("I" ++ adapters ++ adapters ++ "0"))).status == .overflow);
+    s.limit = 128;
     const actual = try s.selectImpl(id('M'), ts.get(try w.goal("Mi")).is_trait.args);
     try std.testing.expectEqual(id(concrete), actual.?.def);
     var nested = try w.parse("t%m%i");
@@ -473,7 +481,7 @@ test "rust.types adapter chain throughput and recursion limits" {
         defer if (kept.wide) |w2| table.a.destroy(w2);
         s.cache = &kept;
         defer s.cache = &cache;
-        if (open) try table.closures.put(table.a, id('h'), try w.callable(id('h')));
+        if (open) try table.setClosure(id('h'), try w.callable(id('h')));
         defer _ = table.closures.remove(id('h'));
         for (0..2) |_| try std.testing.expectEqual(.yes, (try s.prove(try w.goal("Ch"))).status);
         try std.testing.expectEqual(asked, kept.evaluations.load(.monotonic));

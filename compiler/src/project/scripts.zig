@@ -71,6 +71,15 @@ const Making = struct {
         return Io.Dir.cwd().realPathFileAlloc(m.io, dir, m.a);
     }
 
+    /// What the last command for `what` read, a directory or a name of ours. Two that share a file read more, not wrong.
+    fn knownOf(a: A, io: Io, home: S, what: S) !*host.known.Known {
+        var name: [32]u8 = undefined;
+        std.crypto.hash.Blake3.hash(what, &name, .{});
+        const known = try a.create(host.known.Known);
+        known.* = try .open(a, io, try std.fmt.allocPrint(a, "{s}/.blaze/store/hashes-1/{x:0>3}", .{ home, std.mem.readInt(u16, name[0..2], .little) % (1 << 12) }));
+        return known;
+    }
+
     /// The store in `dir`, whose tools are those that this program came with. Null when it came with none.
     fn install(m: *const Making, dir: S, published: ?host.images.Store) !?host.images.Store {
         const guard = try Io.Dir.cwd().createFile(m.io, try path.join(m.a, &.{ dir, "lock" }), .{ .truncate = false, .lock = .exclusive });
@@ -126,9 +135,10 @@ pub const Command = struct {
 
     /// Null when nothing here can confine a script.
     pub fn open(a: A, io: Io, corpus: S, home: S, workers: *pool.WorkPool, w: *Io.Writer) !?Command {
+        const known = try Making.knownOf(a, io, home, "tools");
         const making = try a.create(Making);
         making.* = .{ .a = a, .io = io, .w = w, .workers = workers, .home = home };
-        var published = try Replay.open(a, io, corpus) orelse first: {
+        var published = try Replay.open(a, io, corpus, known) orelse first: {
             // The library's own scripts run before anything is built on it.
             const dir = try path.join(a, &.{ corpus, "host" });
             try Io.Dir.cwd().createDirPath(io, dir);
@@ -142,13 +152,18 @@ pub const Command = struct {
             for (live.met.items) |r| try w.print("refused {s}: {s}: {s}\n", .{ r.script, r.err, r.detail });
             store.count = live.ran.count();
             try making.commit(store);
-            break :first try Replay.open(a, io, corpus) orelse return error.CorruptHostStore;
+            break :first try Replay.open(a, io, corpus, known) orelse return error.CorruptHostStore;
         };
         // Programs of another version of our back end are not used, also when the store was filled with them.
         const native = try host_program.Compiler.digest(a);
         published.store = madeBy(published.store, native);
         var self: Command = .{ .published = published, .making = making };
-        if (try host.images.Store.open(a, io, try making.directory())) |store| self.own = try .open(a, madeBy(store, native));
+        if (try host.images.Store.open(a, io, try making.directory())) |found| {
+            var store = madeBy(found, native);
+            store.known = known;
+            self.own = try .open(a, store);
+        }
+        try known.keep();
         return self;
     }
 
@@ -187,6 +202,10 @@ pub const Command = struct {
                 return err;
             }
         };
+        const known = try Making.knownOf(self.making.a, self.making.io, self.making.home, if (plan.printed) |p| p.dir else "");
+        self.published.store.known = known;
+        self.published.cache.known = known;
+        if (self.own) |*own| own.store.known = known;
         const base = try session.pinned(a);
         if (self.own) |own| self.published.cache.reruns = try own.reruns(a, self.published.store, base);
         defer if (self.published.cache.reruns) |r| {
@@ -202,7 +221,9 @@ pub const Command = struct {
             const mine = for (plan.units, plan.needed) |unit, needed| {
                 if (needed and !isPublished(self.published.store, base, unit)) break true;
             } else false;
-            if (mine) if (try making.install(try making.directory(), self.published.store)) |store| {
+            if (mine) if (try making.install(try making.directory(), self.published.store)) |made| {
+                var store = made;
+                store.known = self.published.store.known;
                 if (self.own) |old| old.close();
                 self.own = try .open(making.a, store);
             };
@@ -230,6 +251,7 @@ pub const Command = struct {
         plan.scripts = found.outputs;
         plan.why = why;
         plan.macros = try expanders(a, published, self.own, base, plan.units, found.macros, why);
+        try known.keep();
     }
 
     fn lacks(self: *const Command, a: A, plan: *const session.Plan, called: []const bool, found: host.Cache.Collected, base: S) !bool {

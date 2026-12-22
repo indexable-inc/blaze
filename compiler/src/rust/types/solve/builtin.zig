@@ -131,13 +131,7 @@ pub fn evaluate(s: anytype, goal: Term) anyerror!?Result {
                 },
                 else => unreachable,
             };
-            var output = try s.asCompared(try fold.subst(s.ts, value, c.args));
-            const answer = try s.normalize(&output);
-            if (answer.status != .yes) return answer;
-            var wanted = p.is_projection.term.term();
-            const rhs = try s.normalize(&wanted);
-            if (rhs.status != .yes) return rhs;
-            return check(try relate.eq(s.table, wanted, output), goal);
+            return try s.says(goal, try s.asCompared(try fold.subst(s.ts, value, c.args)), p.is_projection.term.term());
         },
         else => {},
     };
@@ -307,7 +301,7 @@ fn structural(s: anytype, req: Requirement, k: ty.Kind) anyerror!?Result {
         .coroutine => |c| {
             if (s.table.coroutines.contains(c.def)) {
                 // Its body is not checked to the end, so nobody knows yet what it holds. The proof comes with the graph.
-                s.closure_reads +%= 1;
+                s.askedAbout(@import("../infer.zig").unknown);
                 try s.table.owed.append(s.table.a, .{ .def = .none, .need = .{ .goal = try s.traitGoal(req.tr, try s.ts.list(&.{.of(.ty, try s.ts.make(k))})) }, .args = .no_args });
                 return yes;
             }
@@ -485,14 +479,8 @@ fn callable(s: anytype, item: query.LangItem, k: ty.Kind, goal: Term, args: []co
     }
     if (p == .is_projection) {
         // A function's written output can name an associated type.
-        var value = out;
-        const answer = try s.normalize(&value);
-        if (answer.status != .yes) return answer;
-        var target = p.is_projection.term.term();
-        if (erased) target = try fold.erase(s.ts, target);
-        const expected = try s.normalize(&target);
-        if (expected.status != .yes) return expected;
-        return check(try relate.eq(s.table, target, value), goal);
+        const target = p.is_projection.term.term();
+        return try s.says(goal, out, if (erased) try fold.erase(s.ts, target) else target);
     }
     return yes;
 }

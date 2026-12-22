@@ -6,6 +6,7 @@ const Row = effect.Row;
 const Mark = effect.Mark;
 const Effect = effect.Effect;
 const data = @import("data.zig");
+const reads = @import("../types/reads.zig");
 
 pub fn attributes(q: anytype, d: Def) !std.EnumSet(Mark) {
     var result: std.EnumSet(Mark) = .empty;
@@ -16,8 +17,8 @@ pub fn attributes(q: anytype, d: Def) !std.EnumSet(Mark) {
         const segments = tree.list(tree.as(.path, attr.path).segments);
         if (segments.len != 2) continue;
         const words = q.src(d, place).tokens.text;
-        if (!std.mem.eql(u8, q.text(words[@backingInt(tree.token(segments[0]))]), "blaze")) continue;
-        const m = effect.mark(q.text(words[@backingInt(tree.token(segments[1]))])) orelse continue;
+        if (!std.mem.eql(u8, q.text(words.at(@backingInt(tree.token(segments[0])))), "blaze")) continue;
+        const m = effect.mark(q.text(words.at(@backingInt(tree.token(segments[1]))))) orelse continue;
 
         if (attr.args.start != attr.args.end) return error.GapEffectArguments;
         result.insert(m);
@@ -55,7 +56,13 @@ pub fn declared(q: anytype, d: Def, foreign: bool) !Row {
 
 /// Whether `module` or one around it is `sans_io`. Remembered: every function below asks.
 fn within(q: anytype, module: Def) !bool {
-    if (q.sans_io.get(module)) |known| return known;
+    if (q.sans_io.get(module)) |known| {
+        if (reads.from(q)) |r| {
+            var at: ?Def = module;
+            while (at) |m| : (at = q.parent(m)) r.fact(m, .shell);
+        }
+        return known;
+    }
     const result = (try attributes(q, module)).contains(.sans_io) or if (q.parent(module)) |p| try within(q, p) else false;
     try q.sans_io.put(q.a, module, result);
     return result;
