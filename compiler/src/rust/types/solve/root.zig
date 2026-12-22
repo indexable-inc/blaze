@@ -2,7 +2,7 @@
 const std = @import("std");
 const IdMap = @import("../../map.zig").Map;
 const ty = @import("../ty.zig");
-const witness = @import("../../ext/types/witness.zig");
+const witness = @import("../witness.zig");
 const Def = @import("../../ids.zig").Def;
 const query = @import("../query.zig");
 const infer = @import("../infer.zig");
@@ -393,7 +393,7 @@ pub fn Solver(comptime Q: type) type {
                 const flags = ts.flags(args);
                 if (flags.has_infer or flags.has_param or flags.has_placeholder) return ambiguous;
                 const def = s.q.lang(.error_union) orelse return error.MissingErrorUnion;
-                const path = try @import("../../ext/types/unions.zig").injection(ts, def, t, items[1].term());
+                const path = try @import("../unions.zig").injection(ts, def, t, items[1].term());
                 if (kind == .is_trait) return if ((path != null) != neg) yes else no(g);
                 return if (try eq(s.table, kind.is_projection.term.term(), path orelse return no(g))) yes else no(g);
             }

@@ -7,7 +7,7 @@ const ty = @import("../types/ty.zig");
 const hir = @import("../body/hir.zig");
 const ids = @import("../ids.zig");
 const g = @import("graph.zig");
-const unions = @import("../ext/types/unions.zig");
+const unions = @import("../types/unions.zig");
 
 pub const Storage = struct { repr: ty.Ty, tag: ty.Ty };
 
@@ -118,7 +118,7 @@ test "rust.ext_types member match reaches the held value" {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
         const a = arena.allocator();
-        const r = try @import("test.zig").single(a, try std.mem.concat(a, u8, &.{ case[0], lib }));
+        const r = try @import("../tests/flow.zig").single(a, try std.mem.concat(a, u8, &.{ case[0], lib }));
         const result = try r.out;
         try std.testing.expect(result == .body);
         const out = result.body;

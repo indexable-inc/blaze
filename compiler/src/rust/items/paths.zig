@@ -259,10 +259,10 @@ pub fn inferred(q: anytype, d: Def, subject: ty.Ty, name: ids.Symbol, self_owner
         if (q.kind(item) == .trait and try lo.selfType(q, item) == subject) try s.visit(q, d, .{ .def = item, .args = try q.identity(item) });
         if (q.kind(item) == .impl and self_owner == item) {
             const trait_node = q.node(item).item_impl.trait;
-            if (@import("../ext/types/witness.zig").named(q, item)) {
+            if (@import("../types/witness.zig").named(q, item)) {
                 // `Self::X` is the item written here, not the one of T's own impl.
                 const i = try q.impl(item);
-                try s.visit(q, d, .{ .def = i.trait.?.def, .args = try @import("../ext/types/witness.zig").wrap(q.types, i.trait.?.args, i.self, item) });
+                try s.visit(q, d, .{ .def = i.trait.?.def, .args = try @import("../types/witness.zig").wrap(q.types, i.trait.?.args, i.self, item) });
             } else if (trait_node != .none) {
                 var ctx: Context = .{ .impl_region = @import("generics.zig").implSelfRegions(q, item) };
                 try s.bound(q, item, &ctx, trait_node, subject);

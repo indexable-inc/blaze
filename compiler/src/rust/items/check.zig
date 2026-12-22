@@ -10,7 +10,7 @@ const Error = query.Error;
 
 const hasAttribute = @import("data.zig").hasAttribute;
 
-const witness = @import("../ext/types/witness.zig");
+const witness = @import("../types/witness.zig");
 const overlap = @import("coherence.zig");
 pub const orphan = overlap.orphan;
 pub const coherence = overlap.coherence;
@@ -337,7 +337,7 @@ fn checkImpl(q: anytype, d: Def) Error!void {
         } else return q.fail(d, "E0199");
     }
     if (!unsafe_ and trait.flags.unsafe_) return q.fail(d, "E0200");
-    const args = if (witness.named(q, d)) try witness.header(q, d, i) else tr.args;
+    const args = if (witness.named(q, d)) try @import("witness.zig").header(q, d, i) else tr.args;
     var projections: MethodTypes(@TypeOf(q)) = .{ .q = q, .owner = d, .trait = tr.def, .args = args, .members = &members };
     defer projections.seen.deinit(a);
     var inherited: Members = .empty;

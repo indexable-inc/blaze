@@ -6,7 +6,7 @@ const h = @import("../hir.zig");
 const typed = @import("../typed.zig");
 const ty = @import("../../types/ty.zig");
 const eq = @import("../../types/relate.zig").eq;
-const unions = @import("../../ext/types/unions.zig");
+const unions = @import("../../types/unions.zig");
 const T = ty.Term;
 const Mode = typed.BindingMode;
 

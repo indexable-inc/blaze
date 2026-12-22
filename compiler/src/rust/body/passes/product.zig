@@ -9,7 +9,7 @@ const Span = patterns.Span;
 const Matrix = patterns.Matrix;
 const bounds = patterns.bounds;
 const flat = patterns.flat;
-const unions = @import("../../ext/types/unions.zig");
+const unions = @import("../unions.zig");
 
 // For products, split only at endpoints observed in a projected field.
 // The same projection in different arms must share a coordinate. Fields
