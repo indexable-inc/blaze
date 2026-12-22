@@ -612,6 +612,11 @@ test "rust.body a path on an open type finds the traits in scope" {
     of.row("fn f(){<A<u8> as N>::B::go();}", null);
     of.row("fn f<T:N>() where T::B:N{T::B::go();}", null);
     try of.end();
+    // The value of either member is the other one.
+    var each: Table = .{ .after = " #[lang=\"sized\"] trait Sized{} trait P{type X;} trait Q{type Y;} fn b<T:P>(){}" };
+    each.row("fn f<T:P<X=<T as Q>::Y>+Q<Y=<T as P>::X>>(){b::<T::X>();}", error.MethodPredicateOverflow);
+    each.row("fn f<T:P<X=<T as Q>::Y>+Q<Y=u8>>(x:T::X)->u8{x}", null);
+    try each.end();
     try table.end();
 }
 

@@ -252,6 +252,7 @@ const Attempt = struct { result: Result, args: Term = .no_args };
 const Cycle = enum { fails, passes, holds };
 const Frame = struct { key: Term, cycle: Cycle, above: ?*const Frame };
 /// A goal that holds if the goal at `low` of the stack does, which is not proved to the end yet.
+const Rewriting = struct { alias: Term, up: ?*const Rewriting };
 const Held = struct { low: usize, regional: bool, reads: u64 };
 const Trial = struct { value: Term, turns: u128, regional: bool };
 const settled = std.math.maxInt(usize);
@@ -326,6 +327,8 @@ pub fn Solver(comptime Q: type) type {
         /// How many goals may be open: the crate's `recursion_limit`.
         limit: usize = recursion.default,
         depth: usize = 0,
+        /// The aliases that `normalize` is rewriting, each found alone in the value of the one before.
+        rewriting: ?*const Rewriting = null,
         // Branching searches can exhaust work long before exhausting stack.
         goal_limit: usize = 8192,
         remaining: usize = 0,
@@ -1057,6 +1060,9 @@ pub fn Solver(comptime Q: type) type {
         /// A term that comes out as it went in was equal whatever its lifetimes are, so the
         /// goal that asked ignores none. Whoever wrote the term owes that it is well formed.
         pub fn normalize(s: *Self, t: *Term) anyerror!Result {
+            // Only a direct call goes on with the chain: a goal in between ends cycles by itself.
+            const above = s.rewriting;
+            s.rewriting = null;
             const flags = s.ts.flags(t.*);
             if (!flags.has_alias) return yes;
             const closed = !flags.has_infer and !s.env.isLocal() and s.trace == null;
@@ -1119,6 +1125,11 @@ pub fn Solver(comptime Q: type) type {
                             // Alone, it has one answer for all that name it: a goal which found it must not see it open again.
                             if (closed and o.alias != original and !o.alias.isLocal()) {
                                 var alone = o.alias;
+                                // `T: A<X = <T as B>::Y> + B<Y = <T as A>::X>`: neither has a value.
+                                var up = above;
+                                while (up) |one| : (up = one.up) if (one.alias == alone) return overflow(t.*);
+                                const chain: Rewriting = .{ .alias = original, .up = above };
+                                s.rewriting = &chain;
                                 const r = try s.normalize(&alone);
                                 if (r.status != .yes) return r;
                                 try s.table.bind(o.target, alone);
