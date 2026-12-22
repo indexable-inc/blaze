@@ -191,7 +191,7 @@ const Walk = struct {
             },
         }
         var gate: ?Gate = null;
-        const m = try attrs.readIn(c, p, attrs_list, ctx.scope, &gate) orelse {
+        var m = try attrs.readIn(c, p, attrs_list, ctx.scope, &gate) orelse {
             if (gate) |g| return w.guarded.append(c.a, .{ .snapshot = c.current, .ctx = ctx, .place = p, .gate = g });
             return c.inactive.put(c.a, p, {});
         };
@@ -235,7 +235,11 @@ const Walk = struct {
                 if (path.segments.len == 0) return c.fault(p, .syntax, "empty macro path");
                 const seg = c.segments(.{ .buffer = p.buffer, .node = x.path }, try c.a.alloc(Symbol, path.segments.len));
                 const call: Pending = .{ .snapshot = c.current, .ctx = ctx, .place = p, .segments = seg, .global = path.global == .yes };
-                if (seg.len == 1 and !call.global and !isOpaque(c, p, x.path)) if (w.lookup(seg[0])) |d| return w.expand(call, d);
+                if (seg.len == 1 and !call.global and !isOpaque(c, p, x.path)) {
+                    if (w.lookup(seg[0])) |d| return w.expand(call, d);
+                    // A late block starts after the module's textual scope closed.
+                    if (w.boundary != Def.none) if (c.textual(w.boundary, seg[0])) |d| return w.expand(call, d);
+                }
                 return w.pending.append(c.a, call);
             },
             else => return c.fault(p, .gap, @tagName(node)),
@@ -254,7 +258,8 @@ const Walk = struct {
                 const file = try c.parse(v, src, .{ .file = child.file.? }, .file);
                 if (c.ast(file.buffer).tag(file.node) != .root) return c.fault(p, .syntax, "module root");
                 const root = c.ast(file.buffer).as(.root, file.node);
-                if (try attrs.read(c, file, root.attrs) == null) return c.inactive.put(c.a, p, {});
+                const inner = try attrs.read(c, file, root.attrs) orelse return c.inactive.put(c.a, p, {});
+                m.macro_use = m.macro_use or inner.macro_use;
                 module_buf = file.buffer;
                 module_items = root.items;
             } else module_items = x.items;
@@ -296,8 +301,17 @@ const Walk = struct {
                 const alias = if (x.rename.unwrap()) |tok| c.symbol(p, tok) else name;
                 try c.table.define(scope, .types, alias, target, vis);
                 if (scope == c.table.root and alias != c.table.underscore) try c.table.external(alias, target);
+                if ((m.macro_use or m.macro_names.items.len != 0) and scope != c.table.root)
+                    return c.fault(p, .invalid_attribute, "macro_use");
+                for (m.macro_names.items) |sym| {
+                    const r = c.lookup(target, .macros, sym) orelse {
+                        try c.fault(p, .unresolved_import, c.text(sym));
+                        continue;
+                    };
+                    try c.table.macro_imports.put(c.a, sym, r.def);
+                }
                 if (m.macro_use) for (c.table.names(target)) |key| {
-                    if (key.ns == .macros) if (c.lookup(target, .macros, key.name)) |r| try c.table.define(scope, .macros, key.name, r.def, .{ .restricted = scope });
+                    if (key.ns == .macros) if (c.lookup(target, .macros, key.name)) |r| try c.table.macro_imports.put(c.a, key.name, r.def);
                 };
             },
             .item_mod => {
