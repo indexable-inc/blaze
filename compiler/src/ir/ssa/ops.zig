@@ -74,6 +74,11 @@ pub const IrType = enum(u8) {
         return self == .f32 or self == .f64;
     }
 
+    /// Whether a register that holds one type holds the other: the same kind of register, and as much of it.
+    pub fn sameRegister(self: IrType, other: IrType) bool {
+        return self == other or ((self.isInt() or self == .ptr) and (other.isInt() or other == .ptr) and self.byteWidth() == other.byteWidth());
+    }
+
     pub fn isVector(self: IrType) bool {
         return self.lane() != self;
     }

@@ -579,7 +579,8 @@ pub fn unroll(a: Allocator, f: *F, scratch: Allocator) !bool {
         return false;
     }
     var tmp = build(scratch, f, k) catch |err| switch (err) {
-        error.InvalidNeonOperands => unreachable,
+        // Its operand counts are fixed, and its variables are words.
+        error.InvalidNeonOperands, error.VariableChangesType => unreachable,
         error.OutOfMemory => return error.OutOfMemory,
     };
     defer tmp.deinit(scratch);
