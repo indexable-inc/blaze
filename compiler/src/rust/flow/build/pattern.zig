@@ -144,6 +144,7 @@ const Subject = struct {
             .path, .tuple_struct, .struct_, .slice => {
                 // A constant binds nothing.
                 if (constant(s, p) != null) return;
+                if (!mode.tested) try self.ascribe(s, p);
                 try self.destructured(s, p);
                 // The body checker proves irrefutability at let and parameter sites.
                 var fields = try Fields.aggregate(s, self, p, null);
@@ -321,6 +322,12 @@ const Subject = struct {
         };
     }
 
+    /// The path of a constructor pattern says lifetimes too. A test says it once, for the bindings after it.
+    fn ascribe(self: Subject, s: anytype, p: hir.Pat) !void {
+        const index = s.annotations.constructors.get(p) orelse return;
+        try s.emit(.{ .ascribe = .{ .place = self.where() orelse return error.GapPatternAnnotation, .annotation = index, .variance = .covariant } }, s.h.pat_origins[@backingInt(p)]);
+    }
+
     fn decide(raw: Subject, s: anytype, p: hir.Pat, yes: g.Block, no: g.Block, depth: usize) anyerror!void {
         if (depth == 128) return error.GapPatternDepth;
         const i = @backingInt(p);
@@ -361,6 +368,7 @@ const Subject = struct {
             },
             .path, .tuple_struct, .struct_, .slice => {
                 if (constant(s, p)) |e| return self.equal(s, o, e, yes, no);
+                try self.ascribe(s, p);
                 var fields = try Fields.aggregate(s, self, p, no);
                 while (try fields.next(s)) |field| {
                     const pass = try s.block();

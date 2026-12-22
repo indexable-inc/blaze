@@ -43,48 +43,28 @@ pub fn assembly(c: anytype, x: *const h.Asm) anyerror!T {
     return if (x.kind != .inline_ or (x.options.noreturn and !branches)) .never else .unit;
 }
 
-const Width = enum { byte, half, word, double, quad, pointer, float16, float32, float64, float128 };
-
-fn width(c: anytype, v: T) !Width {
-    return switch (c.ts.get(v)) {
-        .prim => |p| switch (p) {
-            .i8, .u8 => .byte,
-            .i16, .u16 => .half,
-            .i32, .u32 => .word,
-            .i64, .u64 => .double,
-            .i128, .u128 => .quad,
-            .isize, .usize => .pointer,
-            .f16 => .float16,
-            .f32 => .float32,
-            .f64 => .float64,
-            .f128 => .float128,
-            .bool, .char, .str, .never => error.InvalidAssemblyOperand,
-        },
-        .fn_ptr => .pointer,
-        .ptr => |p| if (try ops.knownThin(c, p.ty)) .pointer else error.AssemblyPointerMetadata,
-        else => error.AssemblyOperandType,
-    };
-}
-
-// Register class and ABI legality require a target. Here the two halves
-// of a split register must agree even if their Rust types differ.
+/// The operands have types that their registers take, and the two halves of a split register agree.
 pub fn validate(c: anytype, x: *const h.Asm) !void {
     for (x.operands) |op| switch (op) {
-        .in => |v| _ = try width(c, c.expr_ty[@backingInt(v.value)]),
+        .in => |v| _ = try operand(c, v.reg, v.value),
         .out => |v| if (v.place.unwrap()) |p| {
-            _ = try width(c, c.expr_ty[@backingInt(p)]);
+            _ = try operand(c, v.reg, p);
         },
         .in_out => |v| {
-            const a = try width(c, c.expr_ty[@backingInt(v.value)]);
-            if (v.place.unwrap()) |p| {
-                const b = try width(c, c.expr_ty[@backingInt(p)]);
-                if (a != b) return error.AssemblyRegisterWidth;
-            }
+            const a = try operand(c, v.reg, v.value);
+            if (v.place.unwrap()) |p| if (!std.meta.eql(a, try operand(c, v.reg, p))) return error.AssemblyRegisterWidth;
         },
         .const_, .sym, .label => {},
     };
 }
 
+fn operand(c: anytype, reg: anytype, e: h.Expr) !registers.Value {
+    const v = try registers.value(c, c.expr_ty[@backingInt(e)]);
+    try registers.takes(c.q.text(reg.name), reg.explicit, v);
+    return v;
+}
+
+const registers = @import("registers.zig");
 const ids = @import("../../ids.zig");
 
 pub fn formatConstructor(q: anytype, name: ids.Symbol) !ids.Def {
