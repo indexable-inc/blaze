@@ -323,6 +323,8 @@ test "rust.flow closure environment and captured loan lifetime" {
         .{ "fn f(x:&mut [i32],i:usize)->i32 {let y=&x[i]; x[0]=2; *y}", 506 },
         .{ "fn f(x:i32)->i32 {let y=&(x+1); *y}", 0 },
         .{ "fn f(x:i32)->i32 {let ref y=4; x+*y}", 0 },
+        .{ "fn f(x:&i32)->&i32 {&*x}", 0 },
+        .{ "fn f(x:&(i32,i32))->&i32 {&x.1}", 0 },
         .{ "fn f(x:&i32)->i32 {*x=3; *x}", 594 },
         .{ "fn f(x:i32)->i32 {let _n=2.5f32; x}", 0 },
         .{ "fn f(x:i32)->i32 {let _p=&x as *const i32; x}", 0 },
@@ -343,7 +345,10 @@ test "rust.flow closure environment and captured loan lifetime" {
         const checked = try rust.body.check(a, ts, &q, &h, .rust2024);
         try t.expectEqual(0, checked.faults.len);
         var children: std.ArrayList(rust.graph.Body) = .empty;
-        const out = try flow.family(a, ts, &q, &h, &checked, .i32, .rust2024, true, &children);
+        const sig = try q.signature(h.owner);
+        const terms = ts.items(ts.get(sig.sig).sig.tys);
+        const output = try rust.types.fold.erase(ts, terms[terms.len - 1].term());
+        const out = try flow.family(a, ts, &q, &h, &checked, output, .rust2024, true, &children);
         if (case[1] != 0) {
             try t.expect(out == .fault);
             try t.expectEqual(case[1], @backingInt(out.fault.code));
