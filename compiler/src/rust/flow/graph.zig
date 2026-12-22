@@ -135,7 +135,8 @@ pub const Terminator = union(enum) {
     unwind_resume,
     unwind_terminate,
     unreachable_,
-    drop: struct { place: Place, target: Block, unwind: Unwind, with: ?Teardown = null },
+    /// `shell`: a box whose contents are gone.
+    drop: struct { place: Place, target: Block, unwind: Unwind, with: ?Teardown = null, shell: bool = false },
     /// Arguments are in `Body.operands`.
     call: struct { callee: Operand, args: Range, dest: Place, target: ?Block, unwind: Unwind },
     tail_call: struct { callee: Operand, args: Range },
@@ -207,19 +208,25 @@ pub const Body = struct {
 /// Works on the parts of a body, so that a pass can ask while it builds them.
 pub fn placeType(ts: ty.Types, locals: []const LocalInfo, projections: []const Projection, p: Place) !ty.Ty {
     var t = locals[@backingInt(p.local)].ty;
-    for (projections[p.path.start..][0..p.path.len]) |step| t = switch (step) {
+    for (projections[p.path.start..][0..p.path.len]) |step| t = try stepType(ts, t, step);
+    return t;
+}
+
+pub fn stepType(ts: ty.Types, t: ty.Ty, step: Projection) !ty.Ty {
+    return switch (step) {
         .deref => switch (ts.get(t)) {
             inline .ref, .ptr => |x| x.ty,
-            else => return error.InvalidDeref,
+            // Only a box is dereferenced without its trait, and its contents are its first argument.
+            .adt => |x| ts.items(x.args)[0].term(),
+            else => error.InvalidDeref,
         },
         .field => |f| f.ty,
         .index, .constant_index => switch (ts.get(t)) {
             inline .array, .slice => |x| x.elem,
-            else => return error.InvalidIndexType,
+            else => error.InvalidIndexType,
         },
         .subslice, .downcast => t,
     };
-    return t;
 }
 
 pub fn operandType(ts: ty.Types, locals: []const LocalInfo, projections: []const Projection, op: Operand) !ty.Ty {

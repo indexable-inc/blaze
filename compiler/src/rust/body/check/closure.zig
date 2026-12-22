@@ -123,6 +123,13 @@ fn capture(c: anytype, s: *Scope, x: *const h.Closure, out: *t.Closure) anyerror
                 base = target;
                 if (op == .unary) break;
             } else if (op == .unary) {
+                if (@import("operator.zig").contents(c, base)) |target| {
+                    if (precise and !x.by_move) {
+                        id = try places.intern(c.a, .{ .local = use.local, .parent = id, .field = null }, target);
+                    } else precise = false;
+                    base = value;
+                    continue;
+                }
                 if (c.ts.tag(base) != .ptr) return error.TraitDerefCapture;
                 raw = true;
                 break;

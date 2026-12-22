@@ -262,6 +262,45 @@ test "rust.flow a scrutinee is a place that only a binding moves from" {
     });
 }
 
+test "rust.flow a value inside another moves out, and an assignment ends the old one" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<T>(x:W<T>)->T {x.a} struct W<T>{a:T,b:i32}", 0 },
+        .{ "fn f<T>(x:W<V<T>>)->(T,i32) {(x.a.0,x.b)} struct W<T>{a:T,b:i32} struct V<T>(T);", 0 },
+        .{ "fn f<T>(x:W<T>)->T {x.a} struct W<T>{a:T} impl<T> D for W<T>{fn release(&mut self){}}", 509 },
+        .{ "fn f<T>(x:W<T>)->(T,T) {(x.a,x.a)} struct W<T>{a:T}", 382 },
+        .{ "fn f<T>(x:&mut T,y:T) {*x=y}", 0 },
+        .{ "fn f<T>(x:&mut W<T>,y:T) {x.a=y} struct W<T>{a:T}", 0 },
+        .{ "fn f<T>(x:&W<T>,y:T) {x.a=y} struct W<T>{a:T}", 594 },
+        .{ "fn f<T>(x:&mut [T],y:T,i:usize) {x[i]=y}", 0 },
+        .{ "fn f<T>(mut x:W<T>,y:T)->W<T> {x.a=y; x} struct W<T>{a:T}", 0 },
+        .{ "fn f<T>(mut x:W<T>,y:T)->(T,W<T>) {let z=x.a; x.a=y; (z,x)} struct W<T>{a:T}", 0 },
+        .{ "fn f<T>(mut x:W<T>,y:T)->W<T> {x.a=y; x} struct W<T>{a:T} impl<T> D for W<T>{fn release(&mut self){}}", 0 },
+        .{ "fn f(mut x:W)->i32 {x.a=2; x.a} struct W{a:i32} impl D for W{fn release(&mut self){}}", 0 },
+        .{ "fn f<T>(x:&mut T,y:T,z:T) {*x=y; *x=y;}", 382 },
+        .{ "fn f<T>(x:&mut T,y:T)->&mut T {let r=&mut *x; *x=y; r}", 506 },
+        .{ "fn f<T>(x:&mut W<T>,y:T)->(&T,i32) {x.a=y; (&x.a,x.b)} struct W<T>{a:T,b:i32}", 0 },
+        .{ "fn f<T>(y:T) {let mut x:W<T>; x.a=y;} struct W<T>{a:T}", 381 },
+    });
+}
+
+test "rust.flow alternatives, nested bindings and the rest of a slice bind" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<T>(x:O<T>)->T {match x {O::A(y)|O::B(y)=>y}} enum O<T>{A(T),B(T)}", 0 },
+        .{ "fn f<T>(x:O<T>)->T {let (O::A(y)|O::B(y))=x; y} enum O<T>{A(T),B(T)}", 0 },
+        .{ "fn f<T>(x:O<T>)->(T,O<T>) {match x {O::A(y)|O::B(y)=>(y,x)}} enum O<T>{A(T),B(T)}", 382 },
+        .{ "fn f<T>(x:&O<T>)->&T {match x {O::A(y)|O::B(y)=>y}} enum O<T>{A(T),B(T)}", 0 },
+        .{ "fn f<T>(x:&mut O<T>,z:T) {match x {O::A(y)|O::B(y)=>*y=z}} enum O<T>{A(T),B(T)}", 0 },
+        .{ "fn f(x:(O<i32>,O<i32>))->i32 {match x {(O::A(a)|O::B(a),O::A(b)|O::B(b)) if a==1=>b,(O::A(a),_)=>a,_=>0}} enum O<T>{A(T),B(T)}", 0 },
+        .{ "fn f<T>(x:&O<T>)->Option<&O<T>> {match x {y@O::A(_)=>Option::Some(y),_=>Option::None}} enum O<T>{A(T),B(T)} enum Option<T>{Some(T),None}", 0 },
+        .{ "fn f<T>(x:O<T>)->O<T> {match x {y@O::A(_)=>y,y=>y}} enum O<T>{A(T),B(T)}", 0 },
+        .{ "fn f(x:i32)->i32 {match x {y@1..=5=>y,y@(-3|-1)=>y,_=>0}}", 0 },
+        .{ "fn f(x:&[i32])->&[i32] {match x {[_,y@..]=>y,[]=>x}}", 0 },
+        .{ "fn f(x:&[i32])->&[i32] {match x {[_,y@..,_]=>y,_=>x}}", 0 },
+        .{ "fn f()->i32 {let (a,b); a=1; b=a; b}", 0 },
+        .{ "fn f()->i32 {let (a,b):(i32,i32); a=1; b}", 381 },
+    });
+}
+
 test "rust.flow callable parameters take one argument tuple" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f<F:FnOnce(i32)->i32>(g:F)->i32 {g(1)}", 0 },
