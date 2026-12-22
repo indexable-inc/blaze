@@ -269,7 +269,7 @@ const Fixture = struct {
         }
         const p: query.Generics.Param = .{ .sort = .ty, .name = .empty, .def = .none };
         const g: query.Generics = .{ .parent = null, .start = 0, .own = &.{p}, .has_self = true, .late_regions = 0 };
-        fn generics(_: Q, id: Def) !*const query.Generics {
+        pub fn generics(_: Q, id: Def) !*const query.Generics {
             if (id == method) return &.{ .parent = &g, .start = 1, .own = &.{p}, .has_self = true, .late_regions = 0 };
             if (id == override) return &.{ .parent = &g, .start = 1, .own = &.{}, .has_self = true, .late_regions = 0 };
             return &g;
