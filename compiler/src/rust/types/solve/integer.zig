@@ -2,7 +2,7 @@
 //! no impl exists, and none can be written.
 const std = @import("std");
 const ty = @import("../ty.zig");
-const LangItem = @import("../../items/query.zig").LangItem;
+const LangItem = @import("../query.zig").LangItem;
 const Status = @import("root.zig").Status;
 
 const Shape = struct {
@@ -34,9 +34,11 @@ const Shape = struct {
     }
 };
 
-fn open(k: ty.Kind) bool {
-    return switch (k) {
-        .infer, .param, .placeholder, .alias => true,
+/// Whether the type can still become an integer. Only a bound, which is asked first, can make a parameter one.
+fn open(ts: ty.Types, t: ty.Term) bool {
+    return switch (ts.get(t)) {
+        .infer => true,
+        .alias => |x| x.kind == .opaque_ or ts.flags(t).has_infer,
         else => false,
     };
 }
@@ -48,7 +50,7 @@ pub fn decide(ts: ty.Types, lang: ?LangItem, args: []const ty.Term) ?Status {
         .arbitrary_int, .arbitrary_signed => {
             const k = ts.get(args[0]);
             if (k == .infer and k.infer.kind != .general) return .no;
-            if (open(k)) return .ambiguous;
+            if (open(ts, args[0])) return .ambiguous;
             const shape = Shape.of(k) orelse return .no;
             return if (shape.arbitrary and (item == .arbitrary_int or shape.signed)) .yes else .no;
         },
@@ -57,9 +59,9 @@ pub fn decide(ts: ty.Types, lang: ?LangItem, args: []const ty.Term) ?Status {
             if (args[0] == args[1]) return .no;
             const keys = [_]ty.Kind{ ts.get(args[0]), ts.get(args[1]) };
             var shapes: [2]?Shape = undefined;
-            for (keys, &shapes) |k, *s| {
+            for (keys, &shapes, args[0..2]) |k, *s, arg| {
                 s.* = .of(k);
-                if (s.* == null and (!open(k) or (k == .infer and k.infer.kind == .float))) return .no;
+                if (s.* == null and (!open(ts, arg) or (k == .infer and k.infer.kind == .float))) return .no;
             }
             const to = shapes[0] orelse return .ambiguous;
             const from = shapes[1] orelse return .ambiguous;
@@ -76,7 +78,10 @@ test "rust.types.solve integer traits compare ranges on every target" {
     defer t.allocator.destroy(global);
     try global.init(t.allocator);
     defer global.deinit();
-    const ts: ty.Types = .{ .global = global, .local = null };
+    var local: ty.Types.Local = undefined;
+    try local.init(t.allocator);
+    defer local.deinit();
+    const ts: ty.Types = .{ .global = global, .local = &local };
     const wide = struct {
         fn make(types: ty.Types, signed: bool, bits: u7) !ty.Term {
             return types.make(.{ .arbitrary_int = .{ .value = .{ .signed = signed, .bits = bits } } });
@@ -87,6 +92,7 @@ test "rust.types.solve integer traits compare ranges on every target" {
     const @"u65" = try wide(ts, false, 65);
     const @"u24" = try wide(ts, false, 24);
     const param = try ts.make(.{ .param = .{ .index = 0, .name = .empty } });
+    const fresh = try ts.make(.{ .infer = .{ .id = 0, .kind = .general } });
     const Case = struct { ty.Term, ty.Term, Status, Status };
     for ([_]Case{
         .{ .prim(.u16), @"u3", .yes, .no },
@@ -100,12 +106,14 @@ test "rust.types.solve integer traits compare ranges on every target" {
         .{ @"u24", .usize, .no, .yes },
         .{ .prim(.char), param, .no, .no },
         .{ param, param, .no, .no },
-        .{ param, @"u3", .ambiguous, .ambiguous },
+        .{ param, @"u3", .no, .no },
+        .{ fresh, @"u3", .ambiguous, .ambiguous },
     }) |case| {
         try t.expectEqual(case[2], decide(ts, .int_from, &.{ case[0], case[1] }));
         try t.expectEqual(case[3], decide(ts, .int_try_from, &.{ case[0], case[1] }));
     }
     try t.expectEqual(.yes, decide(ts, .arbitrary_signed, &.{@"i4"}));
     try t.expectEqual(.no, decide(ts, .arbitrary_signed, &.{@"u3"}));
+    try t.expectEqual(.no, decide(ts, .arbitrary_int, &.{param}));
     try t.expectEqual(null, decide(ts, .copy, &.{@"u3"}));
 }

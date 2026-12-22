@@ -38,7 +38,7 @@ test "SFI rejects stack access outside the allocation and wrapping offsets" {
             }
             _ = try mod.addFunction(a, try b.finish());
             for ([_]aarch64.CodegenMode{ .sfi_aarch64_v1, .sc_sfi_guard4g }) |mode| {
-                try testing.expectError(error.UnconfinedMemForbiddenInSfi, aarch64.compileModule(a, &mod, mode));
+                try testing.expectError(error.UnconfinedMemForbiddenInSfi, aarch64.compileModule(a, &mod, mode, .native()));
             }
         }
     }
@@ -57,7 +57,7 @@ test "native refuses a return operand with no allocated value" {
     _ = try mod.addFunction(a, try b.finish());
     const f = &mod.functions.items[0];
     f.insts.items(.lhs)[f.insts.len - 1] = 0; // Block marker, never a value.
-    try testing.expectError(error.UnallocatedValue, aarch64.compileModule(a, &mod, .native));
+    try testing.expectError(error.UnallocatedValue, aarch64.compileModule(a, &mod, .native, .native()));
 }
 
 test "non-RPO fallthrough to dominating header consumes fuel and preserves live values under pressure" {
@@ -96,7 +96,7 @@ test "non-RPO fallthrough to dominating header consumes fuel and preserves live 
     try b.ret(sum);
     const id = try mod.addFunction(a, try b.finish());
     try opt.validateModule(a, &mod);
-    var native = try aarch64.compileModule(a, &mod, .native);
+    var native = try aarch64.compileModule(a, &mod, .native, .native());
     defer native.deinit(a);
     try @import("fixture.zig").requireArmJit();
     var arena = try jit.JitArena.load(a, &native);
@@ -104,7 +104,7 @@ test "non-RPO fallthrough to dominating header consumes fuel and preserves live 
     for ([_]u64{ 0, 1, 7, 35 }) |x0| {
         try testing.expectEqual(x0 * (32 * x0 + 528), try arena.call1(id, x0));
     }
-    var sfi = try aarch64.compileModule(a, &mod, .sfi_aarch64_v1);
+    var sfi = try aarch64.compileModule(a, &mod, .sfi_aarch64_v1, .native());
     defer sfi.deinit(a);
     var checks: usize = 0;
     for (sfi.words.items, 0..) |w, i| {
@@ -132,7 +132,7 @@ test "division guards trap only for potentially zero divisors" {
         const id = try mod.addFunction(a, try b.finish());
         for ([_]aarch64.CodegenMode{ .native, .sfi_aarch64_v1, .sc_sfi_guard4g }) |mode| {
             // Only native mode rematerializes integer constants.
-            var compiled = try aarch64.compileModule(a, &mod, mode);
+            var compiled = try aarch64.compileModule(a, &mod, mode, .native());
             defer compiled.deinit(a);
             const words = compiled.words.items;
             var guards: usize = 0;
@@ -206,12 +206,12 @@ test "5. SfiAArch64_v1 emits BTI c, [x26, wN, uxtw], x27 fuel guard, and refuses
 
         _ = try opt.optimizeModule(allocator, &mod);
         try opt.validateModule(allocator, &mod);
-        var guard = try aarch64.compileModule(allocator, &mod, .sc_sfi_guard4g);
+        var guard = try aarch64.compileModule(allocator, &mod, .sc_sfi_guard4g, .native());
         defer guard.deinit(allocator);
         const verified = try verifyScSfiGuard4gWords(guard.words.items[0..guard.code_words]);
         try testing.expect(verified.backedges >= 1);
 
-        var compiled = try aarch64.compileModule(allocator, &mod, .sfi_aarch64_v1);
+        var compiled = try aarch64.compileModule(allocator, &mod, .sfi_aarch64_v1, .native());
         defer compiled.deinit(allocator);
 
         // Word 0 must be `BTI c` (0xD503_245F).
@@ -251,7 +251,7 @@ test "5. SfiAArch64_v1 emits BTI c, [x26, wN, uxtw], x27 fuel guard, and refuses
         try b.ret(r);
         _ = try mod.addFunction(allocator, try b.finish());
 
-        try testing.expectError(error.SyscallForbiddenInSfi, aarch64.compileModule(allocator, &mod, .sfi_aarch64_v1));
+        try testing.expectError(error.SyscallForbiddenInSfi, aarch64.compileModule(allocator, &mod, .sfi_aarch64_v1, .native()));
     }
 
     // 5c. Arbitrary pointer load must be refused loudly in SFI mode.
@@ -269,7 +269,7 @@ test "5. SfiAArch64_v1 emits BTI c, [x26, wN, uxtw], x27 fuel guard, and refuses
         try b.ret(v);
         _ = try mod.addFunction(allocator, try b.finish());
 
-        try testing.expectError(error.UnconfinedMemForbiddenInSfi, aarch64.compileModule(allocator, &mod, .sfi_aarch64_v1));
+        try testing.expectError(error.UnconfinedMemForbiddenInSfi, aarch64.compileModule(allocator, &mod, .sfi_aarch64_v1, .native()));
     }
 }
 
@@ -554,7 +554,7 @@ test "backend strict SFI never reads or writes x18 or x29 under pressure" {
 
     var counts: [2]usize = undefined;
     for ([_]aarch64.CodegenMode{ .sfi_aarch64_v1, .sc_sfi_guard4g }, &counts) |mode, *count| {
-        var compiled = try aarch64.compileModule(gpa, &mod, mode);
+        var compiled = try aarch64.compileModule(gpa, &mod, mode, .native());
         defer compiled.deinit(gpa);
         count.* = compiled.words.items.len;
         try testing.expect(count.* > 0);

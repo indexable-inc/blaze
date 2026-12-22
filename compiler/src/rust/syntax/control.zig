@@ -8,7 +8,7 @@ const paths = @import("paths.zig");
 const patterns = @import("patterns.zig");
 const stmts = @import("stmts.zig");
 const types = @import("types.zig");
-const hazard = @import("../ext/safe/hazard.zig");
+const hazard = @import("hazard.zig");
 
 pub fn atom(p: *P, restricted: bool) E!t.Index {
     const at = p.at();
@@ -60,6 +60,7 @@ pub fn atom(p: *P, restricted: bool) E!t.Index {
                 _ = p.bump();
                 return p.add(at, .{ .expr_become = .{ .value = try expr.rhs(p, restricted, 0) } });
             }
+            if (atWith(p)) return withExpr(p);
             if (p.word("do") and p.wordAt(1, "yeet")) {
                 _ = p.bump();
                 _ = p.bump();
@@ -68,6 +69,36 @@ pub fn atom(p: *P, restricted: bool) E!t.Index {
             return p.fail("expected control flow expression");
         },
     }
+}
+
+/// Rust never puts a name straight after another, so `with` stays one.
+pub fn atWith(p: *P) bool {
+    return p.tokens.extensions and p.word("with") and switch (p.peek(1)) {
+        .kw_mut, .kw_crate, .kw_super, .kw_self, .kw_Self => true,
+        else => |next| next != .kw_try and next != .kw_gen and @import("tokens.zig").isIdentLike(next),
+    };
+}
+
+fn withExpr(p: *P) E!t.Index {
+    const at = p.bump();
+    const mark = p.mark();
+    while (true) {
+        const start = p.at();
+        const mutable = p.eat(.kw_mut);
+        if (mutable or p.ident() and p.peek(1) == .eq) {
+            const name = try p.name();
+            const pat = try p.add(name, .{ .pat_bind = .{ .name = name, .flags = .{ .is_mut = mutable }, .sub = .none } });
+            _ = try p.expect(.eq);
+            const value = try expr.condition(p);
+            try p.push(try p.add(start, .{ .stmt_let = .{ .attrs = .{}, .pat = pat, .ty = .none, .init = value, .else_ = .none } }));
+        } else {
+            if (p.tokens.editionAt(@backingInt(start)) != .blaze) return p.fail("choosing an impl by scope needs the blaze edition; write `T via W`");
+            try p.push(try paths.path(p, .expr));
+        }
+        if (!p.eat(.comma) or p.tag() == .l_brace) break;
+    }
+    const entries = try p.finish(mark);
+    return p.add(at, .{ .expr_with = .{ .entries = entries, .body = try stmts.block(p, .plain, .none) } });
 }
 
 fn optionalLabel(p: *P) t.OptToken {

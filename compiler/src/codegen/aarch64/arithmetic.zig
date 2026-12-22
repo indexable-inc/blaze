@@ -218,7 +218,7 @@ pub fn convert(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *
     if (dst.tag != .reg) try emitStoreToLoc(allocator, code, dst, rd);
 }
 
-pub fn select(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *const Function, mode: CodegenMode, locs: []const Loc, i: u32, fused: ?u32, byte_only: bool) CodegenError!void {
+pub fn select(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *const Function, mode: CodegenMode, cpu: types.CpuFeatures, locs: []const Loc, i: u32, fused: ?u32, byte_only: bool) CodegenError!void {
     const lhss = func.insts.items(.lhs);
     const rhss = func.insts.items(.rhs);
     const auxs = func.insts.items(.aux);
@@ -227,7 +227,7 @@ pub fn select(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *c
     const t = locs[rhss[i]];
     const f = locs[auxs[i]];
     const fused_cond: ?Cond = if (fused) |cmp| blk: {
-        if (enc.hasCssc() and try extremum(allocator, code, func, locs, i, cmp)) return;
+        if (cpu.cssc and try extremum(allocator, code, func, locs, i, cmp)) return;
         std.debug.assert(mode == .native);
         const cond = try flags(allocator, code, func, mode, locs, cmp);
         if (t.tag == .remat and f.tag == .remat) {

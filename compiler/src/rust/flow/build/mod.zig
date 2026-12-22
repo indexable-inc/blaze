@@ -19,7 +19,7 @@ const nominal = @import("facts.zig");
 const Facts = nominal.Facts;
 const adjust = @import("adjust.zig");
 const closures = @import("closure.zig");
-const teardown = @import("../../ext/effects/teardown.zig");
+const teardown = @import("../teardown.zig");
 const Builder = struct {
     env: ?*const closures.Environment = null,
     context: ?g.Local = null,
@@ -46,6 +46,8 @@ const Builder = struct {
     operands: List(g.Operand) = .empty,
     targets: List(g.Target) = .empty,
     active: List(g.Local) = .empty,
+    /// Jumps out of a scope: how much was live, and how much stays so.
+    exits: List(struct { live: usize, mark: usize }) = .empty,
     current: g.Block = .entry,
     first: u32 = 0,
     depth: u32 = 0,
@@ -165,6 +167,38 @@ const Builder = struct {
             try s.emit(.{ .storage_dead = s.active.items[i] }, o);
         }
     }
+    fn leave(s: *Builder, mark: usize, o: O) !void {
+        try s.exits.append(s.a, .{ .live = s.active.items.len, .mark = mark });
+        try s.deaths(mark, o);
+    }
+    /// Ends the locals of a block, `mark..tail`, below the temporaries of its
+    /// tail, which live on. An unwind out of the tail also ends the locals first.
+    fn outlive(s: *Builder, mark: usize, tail: usize, jumps: usize, o: O) !void {
+        const all = try s.a.dupe(g.Local, s.active.items[mark..]);
+        const locals = all[0 .. tail - mark];
+        const temps = all[locals.len..];
+        const entries = try s.a.alloc(?g.Block, temps.len);
+        var first: ?usize = null;
+        for (temps, entries, 0..) |l, *entry, i| {
+            entry.* = if (s.drops(l)) s.cleanup.items[@backingInt(l)] else null;
+            if (entry.* != null and first == null) first = i;
+        }
+        const ordered = first != null and for (locals) |l| {
+            if (s.drops(l)) break true;
+        } else false;
+        if (ordered) for (s.exits.items[jumps..]) |x| {
+            if (x.mark < tail and x.live > tail + first.?) return error.GapLegacyTailDrop;
+        };
+        s.active.items.len = mark;
+        for (temps) |l| try s.activate(l, o);
+        const kept = s.active.items.len;
+        for (locals) |l| try s.activate(l, o);
+        if (ordered) for (entries) |entry| if (entry) |b| {
+            // The flags skip what the unwind did not reach.
+            s.blocks.items[@backingInt(b)].terminator = .{ .goto = s.unwind(s.active.items.len).cleanup };
+        };
+        try s.end(kept, o);
+    }
     pub fn end(s: *Builder, mark: usize, o: O) !void {
         try s.deaths(mark, o);
         s.active.items.len = mark;
@@ -245,7 +279,7 @@ const Builder = struct {
                 const l = try s.local(s.t.local_ty[at], b.mode.is_mut, info.name, info.origin);
                 s.map[at] = l;
                 try s.live(l, o);
-                if (s.annotations.patterns.get(p)) |index| try s.emit(.{ .ascribe = .{ .place = .of(l), .annotation = index, .variance = .covariant } }, o);
+                if (s.annotations.patterns.get(p)) |index| if (s.env != null) return error.GapRegionAnnotation else try s.emit(.{ .ascribe = .{ .place = .of(l), .annotation = index, .variance = .covariant } }, o);
                 if (v) |value| switch (s.t.pat_mode[i]) {
                     .move => try s.assign(.of(l), .{ .use = value }, o),
                     .ref => |mut| {
@@ -319,6 +353,8 @@ const Builder = struct {
         const t = s.result(e);
         if (s.adjustments(e).len == 0) {
             if (s.h.exprs[i] == .lit) return s.literal(t, s.h.exprs[i].lit);
+            // A shuffle takes its lane numbers from the operand itself.
+            if (s.h.exprs[i] == .const_block) return .{ .constant = .{ .ty = t, .value = .{ .item = .{ .def = s.h.exprs[i].const_block, .args = .no_args } } } };
             if (s.ts.tag(t) == .fn_def and s.h.exprs[i] == .path and s.t.resolution[i] == .item) return .{ .constant = .{ .ty = t, .value = .zero_sized } };
         }
         const d = try s.temp(t, s.h.expr_origins[i]);
@@ -443,7 +479,7 @@ const Builder = struct {
                         if (tag == .fn_def and r == .item and r.item.def != s.ts.get(s.result(v.callee)).fn_def.def)
                             break :blk try nominal.indirect(s, v.callee, v.args, r, o);
                         const callee = try s.operand(v.callee);
-                        break :blk .{ callee, try nominal.operands(s, v.args, null) };
+                        break :blk .{ callee, try nominal.taking(s, e, v.args, null) };
                     },
                     else => try nominal.indirect(s, v.callee, v.args, r, o),
                 };
@@ -497,17 +533,14 @@ const Builder = struct {
                     },
                 };
                 const tail = s.active.items.len;
+                const jumps = s.exits.items.len;
                 try s.optional(v.tail, d, o);
-                if (s.edition == .rust2024 or s.edition == .blaze) {
+                const legacy = s.edition != .rust2024 and s.edition != .blaze;
+                if (!legacy or s.active.items.len == tail) {
                     try s.end(mark, o);
                 } else {
                     // Earlier editions keep tail temporaries in the enclosing statement.
-                    if (s.resume_block != null and s.active.items.len != tail) return error.GapLegacyTailDrop;
-                    const stack = s.active.items;
-                    s.active.items.len = tail;
-                    try s.deaths(mark, o);
-                    std.mem.copyForwards(g.Local, stack[mark..], stack[tail..]);
-                    s.active.items.len = mark + (stack.len - tail);
+                    try s.outlive(mark, tail, jumps, o);
                 }
                 if (exit) |x| {
                     s.finish(.{ .goto = x }, o);
@@ -529,19 +562,19 @@ const Builder = struct {
             .break_ => |v| {
                 const l = s.labels[@backingInt(v.label)] orelse return error.InvalidBreak;
                 try s.optional(v.value, l.dest, o);
-                try s.deaths(l.mark, o);
+                try s.leave(l.mark, o);
                 s.finish(.{ .goto = l.exit }, o);
                 s.start(try s.block());
             },
             .continue_ => |v| {
                 const l = s.labels[@backingInt(v)] orelse return error.InvalidContinue;
-                try s.deaths(l.mark, o);
+                try s.leave(l.mark, o);
                 s.finish(.{ .goto = l.head orelse return error.InvalidContinue }, o);
                 s.start(try s.block());
             },
             .return_ => |v| {
                 try s.optional(v, .of(.ret), o);
-                try s.deaths(0, o);
+                try s.leave(0, o);
                 s.finish(.return_, o);
                 s.start(try s.block());
             },
@@ -558,7 +591,7 @@ const Builder = struct {
             .cast => |v| try adjust.cast(s, v.value, d, t, o),
             .method => |v| {
                 if (r != .item) return error.GapMethod;
-                try s.dispatch(i, d, try nominal.operands(s, v.args, v.receiver));
+                try s.dispatch(i, d, try nominal.taking(s, e, v.args, v.receiver));
             },
             .struct_ => return error.GapStruct,
             .let_ => return error.GapLetChain,
@@ -604,6 +637,7 @@ pub fn inner(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, outp
     if (env) |capture| _ = try s.local(capture.ty, false, .empty, o);
     for (h.params) |p| {
         const i = @backingInt(p);
+        if (env != null and s.annotations.patterns.contains(p)) return error.GapRegionAnnotation;
         switch (h.pats[i]) {
             .bind => |b| {
                 if (b.sub != .none or t.pat_mode[i] != .move or t.pat_derefs[i].len != 0) return error.GapParameterPattern;

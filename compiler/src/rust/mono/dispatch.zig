@@ -122,7 +122,7 @@ pub const Dispatch = struct {
     pub fn intrinsic(self: *Dispatch, queue: anytype, key: T) !bool {
         const found = try self.rule(queue, .{ .constant = .{ .ty = key, .value = .zero_sized } }) orelse return false;
         if (found == .symbol) return false;
-        if (try intrinsics.machine(queue.ts, found, key)) |op| try self.intrinsics.put(queue.a, key, op);
+        if (try intrinsics.machine(queue, found, key)) |op| try self.intrinsics.bind(queue.a, key, op);
         return true;
     }
 
@@ -240,7 +240,7 @@ pub fn assertions(queue: anytype, b: rust.graph.Body, depth: u32) !?*Assertions 
             .rem_by_zero => queue.q.lang(.panic_const_rem_by_zero),
             .overflow_neg => queue.q.lang(.panic_const_neg_overflow),
             .overflow => |op| switch (op) {
-                inline .add, .sub, .mul, .div, .rem, .shl, .shr => |known| queue.q.lang(@field(@import("../items/query.zig").LangItem, "panic_const_" ++ @tagName(known) ++ "_overflow")),
+                inline .add, .sub, .mul, .div, .rem, .shl, .shr => |known| queue.q.lang(@field(@import("../types/query.zig").LangItem, "panic_const_" ++ @tagName(known) ++ "_overflow")),
                 .bit_xor, .bit_and, .bit_or, .eq, .lt, .le, .ne, .ge, .gt, .cmp, .offset => return error.InvalidOverflowCheck,
             },
             .invalid_enum => return error.GapInvalidValuePanic,
