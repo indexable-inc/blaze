@@ -1385,6 +1385,15 @@ test "rust.flow a pointer to an object goes to one with a shorter bound" {
     });
 }
 
+test "rust.flow a function pointer without lifetimes is 'static" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f()->i32 {h(P(k as fn(i32)->i32)).0(1)} struct P<F>(F); trait T{} impl<F:G+'static> T for P<F>{} trait G{} impl<R> G for fn(R)->R{} fn h<X:T>(x:X)->X{x} fn k(x:i32)->i32{x}", 0 },
+        .{ "fn f<A:'static>(x:fn(A)->A) {h(P(x))} struct P<F>(F); trait T{} impl<F:'static> T for P<F>{} fn h<X:T>(x:X){}", 0 },
+        .{ "fn f<A>(x:fn(A)->A) {h(P(x))} struct P<F>(F); trait T{} impl<F:'static> T for P<F>{} fn h<X:T>(x:X){}", 1 },
+        .{ "fn f<'a>(x:fn(&'a i32)) {h(P(x))} struct P<F>(F); trait T{} impl<F:'static> T for P<F>{} fn h<X:T>(x:X){}", 0 },
+    });
+}
+
 test "rust.flow a borrowed constant lives forever" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f()->&'static [i32] {const S:&[i32]=&[1,-2]; S}", 0 },
