@@ -450,7 +450,7 @@ test "rust.builtin a macro in a builtin's arguments is the one its call sees" {
             return source;
         }
     };
-    const lib = "#[rustc_builtin_macro(concat)] macro_rules! join {()=>{}} #[rustc_builtin_macro(compile_error)] macro_rules! say {()=>{}} ";
+    const lib = "#[rustc_builtin_macro(concat)] macro_rules! join {()=>{}} #[rustc_builtin_macro(compile_error)] macro_rules! say {()=>{}} #[rustc_builtin_macro(cfg_select)] macro_rules! pick {()=>{}} #[rustc_builtin_macro(cfg)] macro_rules! on {()=>{}} ";
     for ([_][2][]const u8{
         .{ "mod m{macro_rules! s{()=>{\"m\"}} fn f(){macro_rules! op{()=>{say!(join!(s!(),1))}} {op!()}}}", "m1" },
         .{ "fn f(){macro_rules! s{()=>{\"a\"}} {macro_rules! op{()=>{say!(join!(s!()))}} op!()} macro_rules! s{()=>{\"b\"}}}", "a" },
@@ -458,6 +458,10 @@ test "rust.builtin a macro in a builtin's arguments is the one its call sees" {
         .{ "macro_rules! s{()=>{\"o\"}} fn f(){macro_rules! s{()=>{\"a\"}} {macro_rules! s{()=>{\"b\"}} say!(join!(s!()));} say!(join!(s!()));}", "ab" },
         .{ "say!(join!(s!(),x::t!())); mod x{macro_rules! t{()=>{\"t\"}} pub(crate) use t;} macro_rules! s{()=>{\"b\"}}", "say: UnresolvedEagerMacro" },
         .{ "x::d!{{s}{t}} say!(join!(s!(),x::t!())); mod x{macro_rules! d{({$($n:ident)*}{$m:ident})=>{$crate::x::d!{$($n)*}}; ($($n:ident)*)=>{$(macro_rules! $n{()=>{\"n\"}})*}} pub(crate) use d; macro_rules! t{()=>{\"t\"}} pub(crate) use t;}", "nt" },
+        .{ "macro_rules! s{()=>{\"s\"}} say!(pick!{any()=>{1+1} all()=>{join!(s!(),on!(any()),on!(all()))}}); say!(join!(pick!{all()=>\"x\", _=>f()}, pick!{_=>{s!()}}));", "sfalsetruexs" },
+        .{ "say!(pick!{any()=>{\"x\"}});", "say: NoMatchingCfgArm" },
+        .{ "say!(on!(all()));", "say: UnsupportedEagerMacro" },
+        .{ "say!(pick!{target_thread_local=>{\"x\"} _=>{\"y\"}});", "cfg_target_thread_localy" },
         .{ "fn f(){{macro_rules! op{()=>{say!(join!(s!()))}} op!()} macro_rules! s{()=>{\"b\"}}}", "say: UnresolvedEagerMacro" },
     }) |case| {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

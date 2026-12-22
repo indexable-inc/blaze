@@ -110,7 +110,7 @@ const Maker = struct {
         for ([_][]const u8{ "k", "mm", "st(", "tmm" }) |prefix| if (std.mem.startsWith(u8, name, prefix)) return null;
         for ([_][]const u8{ "xmm", "ymm", "zmm" }) |prefix| if (std.mem.startsWith(u8, name, prefix)) {
             const n = std.fmt.parseInt(u5, name[3..], 10) catch return error.UnknownRegister;
-            // AVX-512 has the rest, and no code here uses them.
+            // Only the moves of AVX-512 reach the rest.
             return if (n > 15) null else .{ .file = .vector, .n = n };
         };
         const r = x86.general(name) orelse return error.UnknownRegister;
@@ -138,8 +138,8 @@ const Maker = struct {
         for ([_]?Slot{ op.in, op.out }) |slot| {
             const n = (slot orelse continue).size;
             const byte = !m.arm and p.file == .gp and if (op.explicit) x86.general(op.name).?.size == 1 else std.mem.eql(u8, op.name, "reg_byte");
-            // Only the names of ymm registers say that the processor has 32 bytes.
-            if (n == 32 and !m.arm and p.file == .vector and op.name[0] == 'y') continue;
+            // Only the names of ymm and zmm registers say that the processor has 32 and 64 bytes.
+            if (!m.arm and p.file == .vector and ((n == 32 and op.name[0] == 'y') or (n == 64 and op.name[0] == 'z'))) continue;
             const whole = n == 1 or n == 2 or n == 4 or n == 8 or n == 16;
             const ok = whole and if (p.file == .vector) n <= 16 and (m.arm or n >= 4) else if (m.arm) n <= 8 else if (byte) n == 1 else n >= 2 and n <= 8;
             if (!ok) return error.RegisterOperand;
@@ -257,7 +257,10 @@ const Maker = struct {
             return m.say("{s}{s} {s}, [{s}, #{d}]", .{ if (load) "ldr" else "str", suffix, try m.registerName(p, slot.size), from, slot.offset });
         }
         if (p.file == .vector) {
-            if (slot.size == 32) return if (load) m.say("vmovups ymm{d}, [{s} + {d}]", .{ p.n, from, slot.offset }) else m.say("vmovups [{s} + {d}], ymm{d}", .{ from, slot.offset, p.n });
+            if (slot.size > 16) {
+                const c: u8 = if (slot.size == 32) 'y' else 'z';
+                return if (load) m.say("vmovups {c}mm{d}, [{s} + {d}]", .{ c, p.n, from, slot.offset }) else m.say("vmovups [{s} + {d}], {c}mm{d}", .{ from, slot.offset, c, p.n });
+            }
             const op = switch (slot.size) {
                 4 => "movss",
                 8 => "movsd",
@@ -352,7 +355,7 @@ const Maker = struct {
             // Upper halves that hold something make the SSE code of the caller slow.
             for (m.b.operands) |op| if (op == .reg) {
                 const wide = for ([_]?Slot{ op.reg.in, op.reg.out }) |slot| {
-                    if (slot) |x| if (x.size == 32) break true;
+                    if (slot) |x| if (x.size > 16) break true;
                 } else false;
                 if (!wide) continue;
                 try m.say("vzeroupper", .{});

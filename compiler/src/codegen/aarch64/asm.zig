@@ -835,6 +835,21 @@ fn exclusive(name: []const u8, ops: []const []const u8) Error!?u32 {
         const sf = try same(ops[0..2], &r);
         return x[1] | sf << 30 | r[1] << 10 | try bare(ops[2..]) << 5 | r[0];
     };
+    // They move the address by the size of the pair or not at all.
+    for ([_]One{ .{ "ldiapp", 0x99400800 }, .{ "stilp", 0x99000800 } }) |x| if (eql(u8, name, x[0])) {
+        try need(ops.len >= 3);
+        var r: [2]u32 = undefined;
+        const sf = try same(ops[0..2], &r);
+        const size: i128 = if (sf == 1) 16 else 8;
+        const m = try memory(ops[2..]);
+        const still: u32 = switch (m.kind) {
+            .offset => |d| if (d == 0) 0x1000 else return error.InvalidOperands,
+            .post => |d| if (name[0] == 'l' and d == size) 0 else return error.InvalidOperands,
+            .pre => |d| if (name[0] == 's' and d == -size) 0 else return error.InvalidOperands,
+            else => return error.InvalidOperands,
+        };
+        return x[1] | sf << 30 | still | r[1] << 16 | m.base << 5 | r[0];
+    };
     for ([_]One{ .{ "stxp", 0x88200000 }, .{ "stlxp", 0x88208000 } }) |x| if (eql(u8, name, x[0])) {
         try need(ops.len == 4);
         var r: [2]u32 = undefined;

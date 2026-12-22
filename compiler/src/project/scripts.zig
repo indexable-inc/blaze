@@ -209,6 +209,7 @@ pub const Command = struct {
             }
         };
         const known = try Making.knownOf(self.making.a, self.making.io, self.making.home, if (plan.printed) |p| p.dir else "");
+        if (path.dirname(self.published.store.home)) |corpus| known.published = try path.join(self.making.a, &.{ corpus, "src" });
         self.published.store.known = known;
         self.published.cache.known = known;
         if (self.own) |*own| own.store.known = known;

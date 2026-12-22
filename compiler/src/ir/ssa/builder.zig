@@ -37,6 +37,13 @@ pub const SsaBuilder = struct {
         }
     };
 
+    pub const Variable = struct {
+        /// Of the last value written.
+        ty: IrType = .u64,
+        block: BlockId = NONE,
+        value: ValueId = NONE,
+    };
+
     const IncompletePhi = struct {
         var_id: VarId,
         phi: ValueId,
@@ -75,8 +82,10 @@ pub const SsaBuilder = struct {
     pending_store: PendingStore8 = .{},
 
     // Braun SSA state
-    current_def: std.HashMapUnmanaged(VarKey, ValueId, DefContext, 80) = .empty,
-    var_types: std.AutoHashMapUnmanaged(VarId, IrType) = .empty,
+    /// By variable, whose numbers are dense: most are written and read in one block, and need no entry in `older`.
+    vars: std.ArrayListUnmanaged(Variable) = .empty,
+    /// What a variable is in blocks besides its latest. The entry for the latest block itself, if any, is out of date.
+    older: std.HashMapUnmanaged(VarKey, ValueId, DefContext, 80) = .empty,
     phi_nodes: std.ArrayListUnmanaged(graph.PhiNode) = .empty,
     inputs: std.ArrayListUnmanaged(ssa.PhiIncoming) = .empty,
     uses: std.ArrayListUnmanaged(graph.PhiUse) = .empty,
@@ -108,8 +117,8 @@ pub const SsaBuilder = struct {
         self.call_args.deinit(self.allocator);
         for (self.blocks.items) |*blk| blk.deinit(self.allocator);
         self.blocks.deinit(self.allocator);
-        self.current_def.deinit(self.allocator);
-        self.var_types.deinit(self.allocator);
+        self.vars.deinit(self.allocator);
+        self.older.deinit(self.allocator);
         self.inputs.deinit(self.allocator);
         self.uses.deinit(self.allocator);
         self.phi_nodes.deinit(self.allocator);
@@ -174,15 +183,31 @@ pub const SsaBuilder = struct {
 
     pub fn writeVar(self: *SsaBuilder, var_id: VarId, blk: BlockId, val: ValueId) !void {
         const resolved = self.resolve(val);
-        try self.current_def.put(self.allocator, .{ .block = blk, .var_id = var_id }, resolved);
-        const ty = self.insts.items(.ty)[resolved];
-        try self.var_types.put(self.allocator, var_id, ty);
+        try self.hold(var_id, blk, resolved);
+        self.vars.items[var_id].ty = self.insts.items(.ty)[resolved];
+    }
+
+    /// The value of a variable at the end of `blk` from now on.
+    pub fn hold(self: *SsaBuilder, var_id: VarId, blk: BlockId, value: ValueId) Allocator.Error!void {
+        if (var_id >= self.vars.items.len) try self.vars.appendNTimes(self.allocator, .{}, var_id + 1 - self.vars.items.len);
+        const v = &self.vars.items[var_id];
+        if (v.block != blk and v.block != NONE) try self.older.put(self.allocator, .{ .block = v.block, .var_id = var_id }, v.value);
+        v.block = blk;
+        v.value = value;
+    }
+
+    pub fn typeOf(self: *const SsaBuilder, var_id: VarId) IrType {
+        return if (var_id < self.vars.items.len) self.vars.items[var_id].ty else .u64;
     }
 
     pub fn readVar(self: *SsaBuilder, var_id: VarId, blk: BlockId) Allocator.Error!ValueId {
-        if (self.current_def.getPtr(.{ .block = blk, .var_id = var_id })) |v| {
-            if (self.redirect.items.len != 0) v.* = self.resolve(v.*);
-            return v.*;
+        if (var_id < self.vars.items.len) {
+            const latest = &self.vars.items[var_id];
+            const known = if (latest.block == blk) &latest.value else self.older.getPtr(.{ .block = blk, .var_id = var_id });
+            if (known) |v| {
+                if (self.redirect.items.len != 0) v.* = self.resolve(v.*);
+                return v.*;
+            }
         }
         return graph.readVarRecursive(self, var_id, blk);
     }

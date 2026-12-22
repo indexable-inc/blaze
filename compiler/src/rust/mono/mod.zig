@@ -346,7 +346,7 @@ pub const Queue = struct {
 
         fn tracked(context: *anyopaque, d: Def) anyerror!bool {
             const p: *Program = @ptrCast(@alignCast(context));
-            return adapters.tracked(p.queue.q, d);
+            return p.queue.dispatch.tracks(p.queue, d);
         }
         fn located(context: *anyopaque, site: code.constants.Site) anyerror!code.constants.ImageId {
             const p: *Program = @ptrCast(@alignCast(context));
@@ -660,7 +660,7 @@ pub const Queue = struct {
         const q = self.q;
         if (q.kind(f.def) != .fn_ and q.kind(f.def) != .assoc_fn) return error.GapCallableShim;
         if (q.node(f.def) != .item_fn) return error.GapBodyOrigin;
-        switch (adapters.linkage(q, f.def)) {
+        switch ((try self.dispatch.marksOf(self, f.def)).linkage) {
             .external => {},
             // A weak declaration is null where nothing defines it, which a call cannot say.
             .weak => if (q.node(f.def).item_fn.body == .none) return error.GapLinkage,
@@ -706,7 +706,7 @@ pub const Queue = struct {
             return self.ids.put(self.a, key, .{ .id = id, .symbol = symbol, .signature = sig });
         }
         const id = std.math.cast(u32, self.jobs.items.len) orelse return error.TooManyInstances;
-        try self.ids.put(self.a, key, .{ .id = id, .signature = sig, .location = try adapters.tracked(q, f.def) });
+        try self.ids.put(self.a, key, .{ .id = id, .signature = sig, .location = try self.dispatch.tracks(self, f.def) });
         try self.jobs.append(self.a, .{ .external = symbol, .external_signature = c_sig, .key = key, .depth = depth, .foreign = foreign_abi, .forward = forward });
         if (forward) |to| if (to) |provider| try self.demand(provider, depth + 1);
         self.out.chain = @max(self.out.chain, depth);
@@ -1017,7 +1017,7 @@ pub const Queue = struct {
             if (self.q.db.crates[f.def.crate].metadata.items[f.def.index].link_section) |s| {
                 if (!try sections.plainCode(self.q.db.crates[f.def.crate], self.q.text(s))) return error.GapLinkSection;
             }
-            if (self.q.kind(f.def) != .closure and has(self.q, f.def, "naked")) {
+            if ((try self.dispatch.marksOf(self, f.def)).naked) {
                 if (self.asks != null) self.outside = true;
                 const machine = try assembly.naked(self, &(try self.named(job.key)).head, f.args, job.depth);
                 self.jobs.items[i].machine = machine;
@@ -1568,7 +1568,7 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
         }
         try queue.finish(workers);
         // Nothing here runs before the roots.
-        if (queue.sections.starts.len != 0) return error.GapLinkSection;
+        if (queue.sections.begins()) return error.GapLinkSection;
         return;
     }
     if (out.test_mode) return @import("test_program.zig").build(&queue, root, workers);
@@ -1625,7 +1625,7 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
     }
     if (measurement) |m| return queue.measure(m.backing, m.coverage, workers, null);
     try queue.finish(workers);
-    if (wrap or queue.sections.starts.len != 0) {
+    if (wrap or queue.sections.begins()) {
         var b = try ssa.SsaBuilder.init(a, "", &.{ .u64, .u64 }, .u64);
         defer b.deinit();
         b.switchToBlock(try b.createBlock());
