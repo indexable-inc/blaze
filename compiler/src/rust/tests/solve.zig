@@ -86,11 +86,11 @@ fn run(comptime what: enum { body, flow, coherence }, in: In, source: []const u8
         return null;
     }
     errdefer for (q.faults.items) |f| std.debug.print("item fault: {s}\n", .{f.reason});
-    // The first item that is not a macro, or the first method of an impl.
+    // The first item that is not a macro, or the first method of an impl or trait.
     const first = for (home.children(home.table.root)) |d| {
         if (q.kind(d) != .macro) break d;
     } else return error.MissingItem;
-    const owner = if (q.kind(first) != .impl) first else for (home.children(first)) |d| {
+    const owner = if (q.kind(first) != .impl and q.kind(first) != .trait) first else for (home.children(first)) |d| {
         if (q.kind(d) == .assoc_fn) break d;
     } else return error.MissingMethod;
     const body = try rust.body.lower(a, home, owner, symbols);
@@ -229,6 +229,12 @@ test "rust.body only a default type leaves its projection open, and the attribut
     try std.testing.expect(try check("fn f<A>(r:R<A>)->A{r.n()} trait M{type I;fn n(self)->Self::I;} impl<A> M for R<A>{default type I=A;default fn n(self)->Self::I{loop{}}}" ++ decl) != null);
     try std.testing.expectEqual(null, try check("#[rustc_do_not_const_check] const fn f()->u8{g()} fn g()->u8{1}" ++ decl));
     try std.testing.expectEqual(typed.Code.not_const, try check("const fn f()->u8{g()} fn g()->u8{1}" ++ decl));
+    // A constant panics with a string or with nothing.
+    const shows = " #[lang=\"panic_display\"] #[rustc_do_not_const_check] const fn show<T>(x:&T)->!{loop{}}" ++ decl;
+    try std.testing.expectEqual(null, try check("const fn f(m:&str)->u8{show(&m)}" ++ shows));
+    try std.testing.expectEqual(null, try check("fn f(m:u8)->u8{show(&m)}" ++ shows));
+    try std.testing.expectEqual(typed.Code.not_const, try check("const fn f(m:u8)->u8{show(&m)}" ++ shows));
+    try std.testing.expectEqual(typed.Code.not_const, try check("const fn f(m:&&str)->u8{show(&m)}" ++ shows));
 }
 
 test "rust.body coverage of open domains and constants" {

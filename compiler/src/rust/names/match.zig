@@ -207,7 +207,8 @@ const Follow = enum(u3) {
                         .fat_arrow, .eq, .pipe, .semi, .colon, .gt, .shr, .l_bracket, .l_brace, .kw_as, .kw_where => true,
                         else => false,
                     },
-                    .vis => canStart(.ty, tag, view, at, view.tokens.editionAt(at)) and !(tag == .ident and std.mem.eql(u8, view.word(at), "priv")),
+                    // Any word but `priv` may follow, `struct` too.
+                    .vis => (tt.ident(tag) or canStart(.ty, tag, view, at, view.tokens.editionAt(at))) and !(tag == .ident and std.mem.eql(u8, view.word(at), "priv")),
                 };
             },
             .capture => |c| return switch (self) {
@@ -431,7 +432,7 @@ fn canStart(kind: Fragment, t: Tag, input: View, at: u32, edition: ids.Edition) 
     if (t == .close_none or t == .r_paren or t == .r_brace or t == .r_bracket) return false;
     const ident = tt.ident(t);
     const path = ident or t == .colon_colon;
-    const ty = path or switch (t) {
+    const ty = (path and beginsType(t, edition)) or switch (t) {
         .l_paren, .l_bracket, .bang, .star, .amp, .amp_amp, .lt, .shl, .question => true,
         else => false,
     };
@@ -441,19 +442,38 @@ fn canStart(kind: Fragment, t: Tag, input: View, at: u32, edition: ids.Edition) 
         .lifetime => t == .lifetime,
         .block => t == .l_brace,
         .path, .meta => path,
-        .vis => t == .comma or ty,
+        .vis => t == .comma or path or ty,
         .ty => ty,
         .literal => t == .minus or isLiteral(t),
         .item, .stmt => true,
-        .pat, .pat_param => ty or t == .minus or isLiteral(t) or t == .dot_dot or t == .dot_dot_eq or (kind == .pat and @backingInt(edition) >= @backingInt(ids.Edition.rust2021) and t == .pipe),
+        .pat, .pat_param => path or ty or t == .minus or isLiteral(t) or t == .dot_dot or t == .dot_dot_eq or (kind == .pat and @backingInt(edition) >= @backingInt(ids.Edition.rust2021) and t == .pipe),
         .expr, .expr_2021 => blk: {
             if ((kind == .expr_2021 or @backingInt(edition) < @backingInt(ids.Edition.rust2024)) and
                 (t == .kw_const or (t == .ident and std.mem.eql(u8, input.word(at), "_")))) break :blk false;
-            break :blk (ty and t != .question and t != .kw_let) or isLiteral(t) or switch (t) {
+            break :blk (path and beginsExpr(t, edition)) or (ty and !path and t != .question) or isLiteral(t) or switch (t) {
                 .l_brace, .minus, .pipe, .pipe_pipe, .lifetime, .dot_dot, .dot_dot_eq, .pound => true,
                 else => false,
             };
         },
+    };
+}
+
+/// Whether a name or a keyword begins a type. One that does not ends the arm: `const` is no type
+/// that fails to parse.
+fn beginsType(t: Tag, edition: ids.Edition) bool {
+    return switch (t) {
+        .colon_colon, .kw_self, .kw_Self, .kw_super, .kw_crate, .kw_for, .kw_impl, .kw_fn, .kw_unsafe, .kw_extern, .kw_dyn => true,
+        .kw_async, .kw_await => edition == .rust2015,
+        else => tokens.isIdentLike(t),
+    };
+}
+
+fn beginsExpr(t: Tag, edition: ids.Edition) bool {
+    return switch (t) {
+        .colon_colon, .kw_self, .kw_Self, .kw_super, .kw_crate => true,
+        .kw_async, .kw_break, .kw_const, .kw_continue, .kw_false, .kw_for, .kw_if, .kw_loop, .kw_match, .kw_move, .kw_return, .kw_static, .kw_true, .kw_unsafe, .kw_while => true,
+        .kw_await, .kw_dyn => edition == .rust2015,
+        else => tokens.isIdentLike(t),
     };
 }
 
@@ -631,4 +651,25 @@ test "rust.names NFA empty nested captures, separator forks and local ambiguity"
         try t.expectError(error.Ambiguous, run(a, amb, 0, @intCast(amb.tokens.tags.len - 1), single, 0, 1, null));
     }
     try t.expect(try run(a, pattern, 0, end, single, 0, 1, null) == null);
+    // A keyword that begins no type ends the arm, and a path or a pattern takes it as before.
+    const parse = @import("../syntax/parse.zig").parse;
+    for ([_]struct { []const u8, []const u8, bool }{
+        .{ "$x:ty : $y:ident", "const N: usize", false },
+        .{ "$x:ty : $y:ident", "mut : usize", false },
+        .{ "$x:ty : $y:ident", "Self: usize", true },
+        .{ "$x:ty : $y:ident", "union: usize", true },
+        .{ "$x:ty : $y:ident", "dyn A: usize", true },
+        .{ "$x:expr", "const { 1 }", false },
+        .{ "$x:expr", "if a {} else {}", true },
+        .{ "$x:expr", "pub struct", false },
+        .{ "$x:expr", "move || a", true },
+        .{ "$x:pat", "ref a", true },
+        .{ "$x:vis struct", "struct", true },
+    }) |case| {
+        errdefer std.debug.print("{s} on {s}\n", .{ case[0], case[1] });
+        const rule = try tt.lex(a, symbols, case[0], .rust2021);
+        const input = try tt.lex(a, symbols, case[1], .rust2021);
+        const caps = try run(a, rule, 0, @intCast(rule.tokens.tags.len - 1), input, 0, @intCast(input.tokens.tags.len - 1), parse);
+        try t.expectEqual(case[2], caps != null);
+    }
 }

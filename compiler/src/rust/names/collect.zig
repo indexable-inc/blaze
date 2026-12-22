@@ -301,7 +301,11 @@ const Walk = struct {
                 try c.table.define(scope, .types, name, d, vis);
             },
             .struct_, .union_, .variant, .type_alias, .trait_alias, .foreign_type => try c.table.define(scope, .types, name, d, vis),
-            .fn_, .static, .const_ => try c.table.define(scope, .values, name, d, vis),
+            .fn_, .static, .const_ => {
+                try c.table.define(scope, .values, name, d, vis);
+                // Other crates import and call it by this name. What a call becomes is not known here.
+                if (kind == .fn_) if (m.procedural) |as| try c.table.define(scope, .macros, if (as == .empty) name else as, d, vis);
+            },
             .assoc_type, .assoc_fn, .assoc_const => if (parent.kind == .trait) try c.table.define(scope, if (kind == .assoc_type) .types else .values, name, d, vis),
             .param_lifetime, .param_const, .param_type => try c.params.put(c.work, .{ .owner = ctx.parent, .name = name }, d),
             .macro => {

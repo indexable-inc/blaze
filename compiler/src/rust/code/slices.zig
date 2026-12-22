@@ -55,8 +55,21 @@ pub fn pair(c: *C, op: g.Operand) !lower.Pair {
     return error.ExpectedSlicePointer;
 }
 
-pub fn metadata(c: *C, op: g.Operand) !V {
-    if (try meta(c.ts, c.records, try c.operandType(op)) == .vtable) return error.GapDynMetadata;
+/// The type of the word beside the address, as `ptr_metadata` gives it and a raw pointer takes it. The
+/// library's `DynMetadata` is one pointer, which an intrinsic's rewrite reaches by a transmute.
+pub fn wordType(ts: ty.Types, table: ?*const records.Table, wide: ty.Ty) !ty.Ty {
+    return switch (try meta(ts, table, wide)) {
+        .length => .usize,
+        .vtable => vtableWord(ts),
+        .none, .foreign => error.InvalidRawPointer,
+    };
+}
+pub fn vtableWord(ts: ty.Types) !ty.Ty {
+    return ts.make(.{ .ptr = .{ .ty = ty.Ty.unit, .mutability = .not } });
+}
+
+pub fn metadata(c: *C, dest: ty.Ty, op: g.Operand) !V {
+    if (dest != try wordType(c.ts, c.records, try c.operandType(op))) return error.InvalidPointerMetadata;
     return (try pair(c, op)).hi;
 }
 
@@ -106,11 +119,10 @@ pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
             break :blk .{ .data = try s.address(c), .len = try s.length(c) };
         },
         .aggregate => |ag| blk: {
-            if (try meta(c.ts, c.records, dest.t) == .vtable) return error.GapRawVtable;
             if (ag.kind != .raw_ptr or ag.kind.raw_ptr.pointee != pointee or ag.fields.len != 2) return error.InvalidRawPointer;
             const args = try lower.range(g.Operand, c.body.operands, ag.fields);
             const data = try c.operandType(args[0]);
-            if (c.ts.tag(data) != .ptr or try c.operandType(args[1]) != ty.Ty.prim(.usize)) return error.InvalidRawPointer;
+            if (c.ts.tag(data) != .ptr or try c.operandType(args[1]) != try wordType(c.ts, c.records, dest.t)) return error.InvalidRawPointer;
             try places.thinWith(c.ts, data, c.records);
             break :blk .{ .data = try c.operand(args[0]), .len = try c.operand(args[1]) };
         },
@@ -156,24 +168,38 @@ pub fn evalCast(self: *eval.Frame, dst: eval.Slot, c: @FieldType(g.Rvalue, "cast
     try self.mem.writePointer(dst.address, dst.by(8), ptr);
     if (len) |n| try self.mem.write(try self.mem.offset(dst.address, 8), 8, dst.by(8), n);
 }
-pub fn evalLen(self: *eval.Frame, op: g.Operand) !u128 {
+pub fn evalMetadata(self: *eval.Frame, dst: eval.Slot, op: g.Operand) !void {
     const src = try self.pointerOperand(op);
     if (!fat(self.ts, self.table, src.t)) return error.GapPointerMetadata;
-    if (try meta(self.ts, self.table, src.t) == .vtable) return error.GapDynMetadata;
-    const len = try self.mem.read(try self.mem.offset(src.address, 8), 8, src.by(8));
+    if (dst.t != try wordType(self.ts, self.table, src.t)) return error.InvalidPointerMetadata;
+    const word = try self.mem.offset(src.address, 8);
+    if (dst.t != ty.Ty.usize) {
+        const vtable = try self.mem.readPointer(word, src.by(8));
+        try self.consume(op, src);
+        return self.mem.writePointer(dst.address, dst.by(8), vtable);
+    }
+    const len = try self.mem.read(word, 8, src.by(8));
     try self.consume(op, src);
-    return len;
+    try self.write(dst, len);
 }
 pub fn evalRaw(self: *eval.Frame, dst: eval.Slot, ag: @FieldType(g.Rvalue, "aggregate")) !void {
     if (!fat(self.ts, self.table, dst.t) or ag.kind.raw_ptr.pointee != try self.pointee(dst.t) or ag.fields.len != 2) return error.InvalidRawPointer;
-    if (try meta(self.ts, self.table, dst.t) == .vtable) return error.GapRawVtable;
     const args = try lower.range(g.Operand, self.body.operands, ag.fields);
     const src = try self.pointerOperand(args[0]);
     if (self.ts.tag(src.t) != .ptr or fat(self.ts, self.table, src.t)) return error.InvalidRawPointer;
     const data = try self.mem.readPointer(src.address, src.by(8));
     try self.consume(args[0], src);
+    const word = try wordType(self.ts, self.table, dst.t);
+    if (word != ty.Ty.usize) {
+        const beside = try self.pointerOperand(args[1]);
+        if (beside.t != word) return error.InvalidRawPointer;
+        const vtable = try self.mem.readPointer(beside.address, beside.by(8));
+        try self.consume(args[1], beside);
+        try self.mem.writePointer(dst.address, dst.by(8), data);
+        return self.mem.writePointer(try self.mem.offset(dst.address, 8), dst.by(8), vtable);
+    }
     const len = try self.operand(args[1]);
-    if (len.t != ty.Ty.prim(.usize)) return error.InvalidRawPointer;
+    if (len.t != word) return error.InvalidRawPointer;
     try self.mem.writePointer(dst.address, dst.by(8), data);
     try self.mem.write(try self.mem.offset(dst.address, 8), 8, dst.by(8), len.bits);
 }
