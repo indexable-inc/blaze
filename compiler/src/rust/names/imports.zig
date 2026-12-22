@@ -332,7 +332,7 @@ pub const Table = struct {
                 key.scope = m.parent;
                 result = try t.read(key, q.use);
             }
-            if (result == null and lexical and i == 0 and !old and ns == .types) {
+            if (result == null and lexical and i == 0 and ns == .types) {
                 key.scope = .none;
                 result = try t.read(key, q.use);
             }
@@ -567,4 +567,5 @@ test "rust.names imports wake late aliases, retract shadowed globs and preserve 
     try testing.expectEqual(x, consumer.resolve(dep, .types, &.{item}, false).?.res.def);
     consumer.edition = .rust2015;
     try testing.expect(consumer.resolve(dep, .types, &.{alias}, true) == null);
+    try testing.expectEqual(root, consumer.resolve(dep, .types, &.{alias}, false).?.res.def);
 }
