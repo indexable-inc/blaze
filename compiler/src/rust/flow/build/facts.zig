@@ -80,6 +80,8 @@ pub const Facts = struct {
     lasting: IdMap(hir.Expr, void) = .empty,
     /// The body's own generic arguments, which a `const` block inside it shares.
     generics: ty.List = .no_args,
+    /// The bounds of the body that can say something of a type without parameters.
+    closed_env: ty.List = .no_args,
     /// The `const` operands of inline assembly.
     assembly: IdMap(ids.Def, @FieldType(@import("../graph.zig").Asm.Operand, "const_")) = .empty,
     floats: IdMap(ids.Symbol, []const u8) = .empty,
@@ -149,7 +151,7 @@ pub const Facts = struct {
             return .drop;
         }
         return switch (info.kind) {
-            .struct_ => try f.divide(solver, v, info, depth) orelse .drop,
+            .struct_ => try f.divide(solver, v, try fields(solver, v, info), depth) orelse .drop,
             .enum_ => .drop,
             // The language drops no field of a union.
             .union_ => .move,
@@ -164,20 +166,62 @@ pub const Facts = struct {
         var concrete = written;
         return if ((try solver.normalize(&concrete)).status == .yes) types.fold.erase(ts, concrete) else written;
     }
+    /// The types of the fields of a struct.
+    fn fields(solver: anytype, v: ty.Ty, info: anytype) !ty.List {
+        const list = info.variants[0].fields;
+        const elems = try solver.table.a.alloc(ty.Arg, list.len);
+        for (list, elems) |field, *elem| elem.* = .of(.ty, try held(solver, field, solver.ts.get(v).adt.args));
+        return solver.ts.list(elems);
+    }
     /// Records the fields that end one by one, and returns the most that one owes.
-    fn divide(f: *Facts, solver: anytype, v: ty.Ty, info: anytype, depth: usize) anyerror!?Behavior {
-        const ts = solver.ts;
-        const fields = info.variants[0].fields;
-        const elems = try solver.table.a.alloc(ty.Arg, fields.len);
+    fn divide(f: *Facts, solver: anytype, v: ty.Ty, elems: ty.List, depth: usize) anyerror!?Behavior {
         var most: Behavior = .move;
-        for (fields, elems) |field, *elem| {
-            const ft = try held(solver, field, ts.get(v).adt.args);
-            const mode = try f.classify(solver, ft, depth + 1) orelse return null;
+        for (solver.ts.items(elems)) |elem| {
+            const mode = try f.classify(solver, elem.term(), depth + 1) orelse return null;
             if (@backingInt(mode) > @backingInt(most)) most = mode;
-            elem.* = .of(.ty, ft);
         }
-        if (most == .drop or (comptime @hasField(std.meta.Child(@TypeOf(solver.q)), "db")) and solver.q.db.obligations) try f.drop_fields.put(solver.table.a, v, try ts.list(elems));
+        if (most == .drop or (comptime @hasField(std.meta.Child(@TypeOf(solver.q)), "db")) and solver.q.db.obligations) try f.drop_fields.put(solver.table.a, v, elems);
         return most;
+    }
+
+    /// A nominal type without parameters owes the same in every body, so its row in `Cache.ends` says it once.
+    fn nominal(f: *Facts, solver: anytype, v: ty.Ty, depth: usize) anyerror!?Behavior {
+        const Ends = types.solve.Ends;
+        const cache = solver.cache;
+        const key = @as(u64, @backingInt(f.closed_env)) << 32 | @backingInt(v);
+        const row = if (cache.ends.get(key)) |known| known: {
+            cache.met(solver.q, .ends, Ends.at(key));
+            break :known known;
+        } else made: {
+            const making: types.solve.Making = .start(solver.q, cache);
+            defer making.end();
+            const made = try ending(solver, v);
+            const local = v.isLocal() or f.closed_env.isLocal() or if (made.fields) |list| list.isLocal() else false;
+            if (!local) {
+                cache.ends.put(key, made);
+                cache.made(solver.q, .ends, Ends.at(key));
+            }
+            break :made made;
+        };
+        if (row.guarded) try f.guarded.put(solver.table.a, v, {});
+        if (row.destructor) try f.destructors.put(solver.table.a, v, {});
+        if (row.fields) |list| _ = try f.divide(solver, v, list, depth) orelse return null;
+        return if (row.copy) .copy else if (row.drop) .drop else .move;
+    }
+    fn ending(solver: anytype, v: ty.Ty) anyerror!types.solve.Ends.Row {
+        const ts = solver.ts;
+        const args = try ts.list(&.{.of(.ty, v)});
+        // What finding the type itself owes is not counted: the body's own check has that.
+        const debts = solver.table.owed.items.len;
+        if (try solver.selectImpl(solver.q.lang(.copy).?, args) != null) return .{ .copy = true, .guarded = solver.table.owed.items.len != debts };
+        const drop = try types.select.needsDrop(solver, v);
+        // A struct that owes a teardown for a field ends field by field too.
+        const owes = comptime @hasField(std.meta.Child(@TypeOf(solver.q)), "db");
+        if (!drop and !(owes and solver.q.db.obligations)) return .{ .copy = false };
+        const info = try solver.q.adt(ts.get(v).adt.def);
+        if (drop and !info.flags.owned_box and try solver.selectImpl(solver.q.lang(.drop).?, args) != null) return .{ .copy = false, .drop = true, .destructor = true };
+        const apart = info.kind == .struct_ and !info.flags.owned_box and !info.flags.manually_drop;
+        return .{ .copy = false, .drop = drop, .fields = if (apart) try fields(solver, v, info) else null };
     }
 
     fn number(f: *Facts, a: std.mem.Allocator, q: anytype, def: ids.Def, name: ids.Symbol) !void {
@@ -353,32 +397,12 @@ pub const Facts = struct {
                     if (normalized != v) break :blk try f.within(solver, v, normalized, depth) orelse return null;
                 }
                 if (flags.has_unevaluated) return null;
-                const copy = solver.q.lang(.copy) orelse return null;
-                if (solver.q.lang(.drop) == null) return null;
+                if (solver.q.lang(.copy) == null or solver.q.lang(.drop) == null) return null;
                 if (flags.has_param or flags.has_alias) {
                     const mode = try f.abstract(solver, v) orelse return null;
                     break :blk if (mode == .drop) try f.generic(solver, v, depth) else mode;
                 }
-                const args = try ts.list(&.{.of(.ty, v)});
-                // What finding the type itself owes is not counted: the body's own check has that.
-                const debts = solver.table.owed.items.len;
-                if (try solver.selectImpl(copy, args) != null) {
-                    if (solver.table.owed.items.len != debts) try f.guarded.put(solver.table.a, v, {});
-                    break :blk .copy;
-                }
-                const needs = try types.select.needsDrop(solver, v);
-                // A struct that owes a teardown for a field ends field by field too.
-                const owes = comptime @hasField(std.meta.Child(@TypeOf(solver.q)), "db");
-                if (needs or (owes and solver.q.db.obligations)) {
-                    const adt = ts.get(v).adt;
-                    const info = try solver.q.adt(adt.def);
-                    if (needs and !info.flags.owned_box and try solver.selectImpl(solver.q.lang(.drop).?, args) != null) {
-                        try f.destructors.put(solver.table.a, v, {});
-                    } else if (info.kind == .struct_ and !info.flags.owned_box and !info.flags.manually_drop) {
-                        _ = try f.divide(solver, v, info, depth) orelse return null;
-                    }
-                }
-                break :blk if (needs) .drop else .move;
+                break :blk try f.nominal(solver, v, depth) orelse return null;
             },
             else => return null,
         };
@@ -443,6 +467,11 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
     scan: for (columns) |col| for (col) |v| {
         if (ts.flags(v).has_param) {
             solver.env = try copyBounds(&facts, a, ts, q, h.owner);
+            // `T: Iterator<Item = String>` may have more to say of `String` through the bounds of `Item`.
+            for (ts.items(solver.env)) |pred| {
+                const flags = ts.flags(pred.term());
+                if (!flags.has_param or flags.has_alias or ts.tag(pred.term()) == .is_projection) facts.closed_env = solver.env;
+            }
             break :scan;
         }
     };
