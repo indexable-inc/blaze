@@ -124,6 +124,8 @@ pub fn adt(q: anytype, d: Def) Error!Adt {
         var attr = Attribute.get(q, d, p) orelse continue;
         if (attr.is("fundamental")) out.flags.fundamental = true;
         if (attr.is("non_exhaustive")) out.flags.non_exhaustive = true;
+        // Only the processor knows its size.
+        if (attr.is("rustc_scalable_vector")) out.repr.scalable = true;
         if (attr.is("repr")) try attr.representation(q, d, &out.repr, &rust_repr);
     }
     const repr = out.repr;

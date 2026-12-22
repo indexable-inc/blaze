@@ -85,6 +85,7 @@ const words = blk: {
         "rustc_paren_sugar",
         "rustc_promotable",
         "rustc_reallocator",
+        "rustc_scalable_vector",
         "rustc_skip_during_method_dispatch",
         "rustc_specialization_trait",
         "rustc_std_internal_symbol",
