@@ -236,7 +236,7 @@ pub fn probe(c: anytype, s: anytype, at: Expr, name: ids.Symbol, base: T, receiv
             for (c.q.children(parent)) |item| {
                 if (c.q.name(item) != name or !isValue(c.q, item)) continue;
                 if (receiver != null and c.q.kind(item) != .assoc_fn) continue;
-                if (@import("../../items/coherence.zig").mayOwn(c.q, parent, item, base)) return error.IncompleteInherentImpl;
+                if (@import("../../items/coherence.zig").mayOwn(c.q, c.ts, parent, item, base)) return error.IncompleteInherentImpl;
             }
         };
     }

@@ -45,10 +45,10 @@ fn coverage(q: anytype, ts: ty.Types, d: Def, t: ty.Term, depth: u32) Error!Cove
 }
 
 /// Whether `member` of the inherent impl `d` may belong to `t`, when the type that `d` names is not known.
-pub fn mayOwn(q: anytype, d: Def, member: Def, t: ty.Term) bool {
-    const nominal: ?Def = switch (q.types.get(t)) {
+pub fn mayOwn(q: anytype, ts: ty.Types, d: Def, member: Def, t: ty.Term) bool {
+    const nominal: ?Def = switch (ts.get(t)) {
         inline .adt, .foreign => |a| a.def,
-        .dynamic => query.SelfKey.of(q.types, t).dynamic orelse return true,
+        .dynamic => query.SelfKey.of(ts, t).dynamic orelse return true,
         else => null,
     };
     if (nominal) |owner| if (owner.crate == d.crate) return true;
@@ -178,7 +178,7 @@ fn onlyValue(q: anytype, solver: anytype, d: Def, alias: types.relate.Deferred, 
     const p = ts.get(term).alias;
     if (p.kind != .projection) return null;
     const tr = q.parent(p.def) orelse return error.MissingProjectionParent;
-    const own = try query.front(q, ts, tr, p.args);
+    const own = try ts.list(ts.items(p.args)[0..(try q.generics(tr)).count()]);
     if (!try knowable(q, ts, d, tr, own)) return null;
     // That the impl's conditions hold is not asked: a header with this alias needs them anyway.
     goals.clearRetainingCapacity();
@@ -239,7 +239,7 @@ fn overlaps(q: anytype, first: Def, second: Def) anyerror!bool {
                         .is_projection => |x| blk: {
                             // An impl that exists fixes its associated types.
                             const tr = q.parent(x.def) orelse return error.IntercrateOverlap;
-                            const own = try query.front(q, ts, tr, x.args);
+                            const own = try ts.list(ts.items(x.args)[0..(try q.generics(tr)).count()]);
                             const holds = try ts.make(.{ .is_trait = .{ .regions = x.regions, .trait = tr, .args = own, .polarity = .positive, .constness = .not } });
                             if ((try solver.prove(holds)).status == .yes) return false;
                             break :blk ts.get(holds).is_trait;
