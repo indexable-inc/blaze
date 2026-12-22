@@ -648,6 +648,8 @@ pub fn deferProjections(c: anytype, at: Expr, term: T) !T {
         if (err != error.EscapingAliasBinder) return err;
         var value = term;
         var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try environment(c));
+        const mark = c.table.owed.items.len;
+        defer place(c, mark, at);
         // A value that still waits for a variable has no place to go to: this stays a named gap.
         if ((try s.normalize(&value)).status != .yes) return err;
         break :blk try relate.generalize(&c.table, value, &obligations, .keep);
