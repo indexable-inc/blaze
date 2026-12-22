@@ -15,18 +15,19 @@ const kinds = "ididididididdddid";
 test "rust.code C variadic definitions cross both register limits" {
     switch (host.cpu.arch) {
         .x86_64 => {
-            try check(.sysv);
-            try check(.win64);
+            try check(.sysv, null);
+            try check(.win64, null);
         },
         .aarch64 => {
-            if (host.os.tag.isDarwin()) try check(.apple_arm64);
-            try check(.aapcs64);
+            if (host.os.tag.isDarwin()) try check(.apple_arm64, null);
+            try check(.aapcs64, null);
         },
         else => return error.SkipZigTest,
     }
 }
 
-fn check(comptime target: Target) !void {
+const CCaller = *const fn (usize, u64, [*]const i32, [*]const f64) callconv(.c) u64;
+pub fn check(comptime target: Target, oracle: ?CCaller) !void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -144,6 +145,7 @@ fn check(comptime target: Target) !void {
         const double_bits: u64 = @bitCast(d[0]);
         const through = try lower.evaluator.program(scratch.allocator(), ts, &caller, &.{ seed, int, double_bits }, &bodies, 512, .{ .intrinsics = &intrinsics, .instances = &instances });
         try std.testing.expectEqual(through, @as(u128, nested(seed, int, double_bits)));
+        if (oracle) |invoke| try std.testing.expectEqual(expected, invoke(@intFromPtr(run), seed, &i, &d));
         try std.testing.expectEqual(expected, run(seed, i[0], d[0], i[1], d[1], i[2], d[2], i[3], d[3], i[4], d[4], i[5], d[5], d[6], d[7], d[8], i[6], d[9]));
     }
 }
