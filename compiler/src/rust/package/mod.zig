@@ -1,7 +1,7 @@
 //! plan(arena, &cache, dir, options) reads Cargo.toml and the workspace lock.
 //! debug(units, writer) lists units with dependency indices. Keep both arenas alive.
 //! Cache expects index/<name> JSON lines and src/<name>-<version>/Cargo.toml.
-//! Supply Cache.online only to refresh the index. No source downloads or execution.
+//! Supply Cache.online only to refresh the index. ladder --fetch fills source gaps explicitly.
 //!
 //! zig build ladder -- <top> --rung=graph reports the first missing source per failed root.
 //! Add --unlocked to ignore lockfiles or --oracle to compare index selections
@@ -19,6 +19,8 @@ pub const debug = @import("units.zig").debug;
 pub const fetch = @import("fetch.zig").batch;
 test {
     _ = fetch;
+    _ = @import("oracle.zig");
+    _ = @import("corpus.zig");
     _ = ws;
     _ = index;
     _ = Lock;
@@ -76,7 +78,8 @@ pub const Cache = struct {
         try c.sources.put(c.a, key, p);
         return p;
     }
-    fn readPublished(c: *Cache, dir: S) !m.Package {
+    pub fn readPublished(c: *Cache, dir: S) !m.Package {
+        if (c.sources.get(dir)) |pkg| return pkg;
         const key = try c.a.dupe(u8, dir);
         const p = try published(c.a, try ws.single(c.a, c.io, key));
         try c.sources.put(c.a, key, p);
@@ -89,7 +92,6 @@ pub const Cache = struct {
             c.last_missing = key;
             return error.MissingRegistrySource;
         }
-        if (c.sources.get(dir)) |p| return p;
         return c.readPublished(dir) catch |err| switch (err) {
             error.FileNotFound => {
                 const key = try c.a.dupe(u8, dir);
@@ -113,13 +115,11 @@ fn published(a: A, p: m.Package) !m.Package {
 }
 
 fn readWorkspace(a: A, c: *Cache, dir: S) !ws.Workspace {
-    var w = try ws.read(a, c.io, dir);
-    if (c.src_dir.len == 0 or !std.mem.eql(u8, std.fs.path.dirname(dir) orelse "", c.src_dir)) return w;
-    const roots = try a.dupe(m.Package, w.roots);
-    for (roots) |*r| r.* = try published(a, r.*);
-    w.roots = roots;
-    w.patches = &.{};
-    return w;
+    if (c.src_dir.len == 0 or !std.mem.eql(u8, std.fs.path.dirname(dir) orelse "", c.src_dir)) return ws.read(a, c.io, dir);
+    // A published root is independent of any workspace enclosing the corpus.
+    const roots = try a.alloc(m.Package, 1);
+    roots[0] = try c.readPublished(dir);
+    return .{ .roots = roots, .dir = dir, .patches = &.{} };
 }
 
 fn readLock(a: A, io: std.Io, dir: S) !Lock {
@@ -132,14 +132,42 @@ fn readLock(a: A, io: std.Io, dir: S) !Lock {
 }
 pub const Options = m.Options;
 pub const resolve = solver.resolve;
-pub fn plan(a: A, c: *Cache, dir: S, opts: Options) ![]const Unit {
+/// Borrows immutable sources and options. Unit emission can move across
+/// workers without retaining solver scratch.
+pub const Graph = struct {
+    nodes: []const m.Node,
+    opts: Options,
+
+    pub fn emit(g: Graph, a: A) ![]const Unit {
+        return @import("units.zig").emit(a, g.nodes, g.opts);
+    }
+};
+
+fn select(a: A, c: *Cache, dir: S, opts: Options) ![]const m.Node {
     c.last_missing = null;
     const w = try readWorkspace(a, c, dir);
-    // A candidate that is tried and rejected needs no source; a chosen one does.
-    const nodes = try resolve(a, Selection{ .c = c }, .{ .roots = w.roots, .patches = w.patches, .opts = opts, .lock = if (opts.use_lock) try readLock(a, c.io, w.dir) else .{} });
+    return resolve(a, Selection{ .c = c }, .{ .roots = w.roots, .patches = w.patches, .opts = opts, .lock = if (opts.use_lock) try readLock(a, c.io, w.dir) else .{} });
+}
+
+fn selected(a: A, c: *Cache, dir: S, opts: Options) ![]const m.Node {
+    const nodes = try select(a, c, dir, opts);
     for (nodes) |n| if (n.pkg.dir.len == 0) return error.MissingRegistrySource;
     c.last_missing = null;
-    return @import("units.zig").emit(a, nodes, opts);
+    return nodes;
+}
+
+pub fn snapshot(a: A, c: *Cache, dir: S, opts: Options) !Graph {
+    if (c.src_dir.len == 0 or !std.mem.eql(u8, std.fs.path.dirname(dir) orelse "", c.src_dir)) return error.ExpectedPublishedRoot;
+    const nodes = try c.a.dupe(m.Node, try selected(a, c, dir, opts));
+    for (nodes) |*n| {
+        n.edges = try c.a.dupe(m.Edge, n.edges);
+        n.features = try c.a.dupe(S, n.features);
+    }
+    return .{ .nodes = nodes, .opts = opts };
+}
+
+pub fn plan(a: A, c: *Cache, dir: S, opts: Options) ![]const Unit {
+    return @import("units.zig").emit(a, try selected(a, c, dir, opts), opts);
 }
 
 /// `name-version` of every registry source that `plan` would read and that is not on
@@ -147,8 +175,7 @@ pub fn plan(a: A, c: *Cache, dir: S, opts: Options) ![]const Unit {
 /// The index does not say which packages are procedural macros, so features can shift
 /// once those are read: fetch, then ask again until the answer is empty.
 pub fn missingSources(a: A, c: *Cache, dir: S, opts: Options) ![]const S {
-    const w = try readWorkspace(a, c, dir);
-    const nodes = try resolve(a, Selection{ .c = c }, .{ .roots = w.roots, .patches = w.patches, .opts = opts, .lock = if (opts.use_lock) try readLock(a, c.io, w.dir) else .{} });
+    const nodes = try select(a, c, dir, opts);
     var out: std.StringArrayHashMapUnmanaged(void) = .empty;
     for (nodes) |n| if (n.pkg.dir.len == 0) try out.put(a, try std.fmt.allocPrint(a, "{s}-{s}", .{ n.pkg.name, n.pkg.version }), {});
     return out.keys();
@@ -174,7 +201,7 @@ const Selection = struct {
 };
 
 // The oracle checks version membership only. Index records do not specify target paths.
-const Historical = struct {
+pub const Historical = struct {
     c: *Cache,
     pub fn prepare(_: Historical, _: A, _: []const m.Dep, _: []const m.Request, _: []const m.Dep) !void {}
     pub fn records(h: Historical, name: S) ![]const index.Record {
@@ -191,25 +218,12 @@ const Historical = struct {
         return p;
     }
 };
-const Comparison = struct { matched: usize = 0, total: usize = 0 };
+pub const Comparison = @import("oracle.zig").Comparison;
 pub fn compare(a: A, c: *Cache, dir: S) !Comparison {
     const lock = try readLock(a, c.io, dir);
     if (lock.registry.count() == 0) return error.NoPublishedLock;
-    const root = try ws.single(a, c.io, dir);
-    const date = for (try c.records(root.name)) |r| {
-        if (std.mem.eql(u8, r.text, root.version)) break r.pubtime orelse return error.UnknownPublication;
-    } else return error.UnknownPublication;
-    const nodes = try resolve(a, Historical{ .c = c }, .{ .roots = &.{root}, .cutoff = date });
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
-    var result: Comparison = .{};
-    for (nodes) |n| {
-        if (n.root) continue;
-        const key = try std.fmt.allocPrint(a, "{s}@{s}", .{ n.pkg.name, n.pkg.version });
-        if ((try seen.getOrPut(a, key)).found_existing) continue;
-        result.total += 1;
-        if (lock.contains(n.pkg.name, n.pkg.version)) result.matched += 1;
-    }
-    return result;
+    const root = try published(a, try ws.single(a, c.io, dir));
+    return @import("oracle.zig").compare(a, Historical{ .c = c }, root, lock);
 }
 
 test "rust.package backtrack a compatible selection and split build features" {
@@ -297,4 +311,9 @@ test "rust.package a published crate ignores its author's paths" {
     try c.headers.put(a, "inner", try index.parse(a, "{\"name\":\"inner\",\"vers\":\"1.0.0\",\"deps\":[],\"features\":{},\"yanked\":false}"));
     const units = try plan(a, &c, try std.fs.path.join(a, &.{ src_dir, "outer-1.0.0" }), .{});
     try t.expectEqual(3, units.len);
+    var scratch = std.heap.ArenaAllocator.init(t.allocator);
+    defer scratch.deinit();
+    const saved = try snapshot(scratch.allocator(), &c, units[2].package.dir, .{});
+    _ = scratch.reset(.free_all);
+    try t.expectEqualDeep(units, try saved.emit(scratch.allocator()));
 }

@@ -107,9 +107,12 @@ pub const Options = struct { rung: Rung = .syntax, top: usize = 25, failures: bo
 pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u8 {
     var opts: Options = .{};
     var roots: std.ArrayList([]const u8) = .empty;
+    var fetch = false;
     for (args) |arg| {
         if (std.mem.startsWith(u8, arg, "--rung=")) {
             opts.rung = std.meta.stringToEnum(Rung, arg["--rung=".len..]) orelse return error.UnknownRung;
+        } else if (std.mem.eql(u8, arg, "--fetch")) {
+            fetch = true;
         } else if (std.mem.startsWith(u8, arg, "--names-root=")) {
             opts.names_root = arg["--names-root=".len..];
         } else if (std.mem.eql(u8, arg, "--oracle")) {
@@ -127,6 +130,13 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
         } else if (std.mem.startsWith(u8, arg, "-")) {
             return error.UnknownFlag;
         } else try roots.append(a, arg);
+    }
+    if (fetch) {
+        if (roots.items.len > 1) return error.ExpectedOneCorpus;
+        const graph = @import("graph.zig");
+        if (roots.items.len == 0) try roots.append(a, try graph.defaultHome(a));
+        try graph.complete(a, io, roots.items[0], opts.unlocked, w);
+        opts.rung = .graph;
     }
     if (roots.items.len == 0) return error.MissingCorpus;
     return run(a, io, roots.items, opts, w);
