@@ -1,97 +1,83 @@
+//! When a constant in a type has a value. The value always comes from the
+//! evaluator that code generation uses, over the checked body.
 const ty = @import("../ty.zig");
+const fold = @import("../fold.zig");
 const Def = @import("../../ids.zig").Def;
-const tree = @import("../../syntax/tree.zig");
 const Error = @import("../../items/query.zig").Error;
 const cache = @import("../../items/cache.zig");
+const Worker = @import("../../session.zig").Database.Worker;
+const Queue = @import("../../mono/mod.zig").Queue;
 
-pub fn literal(q: anytype, value: ty.Term, ts: ty.Types) !?ty.Term {
-    if (comptime !@hasDecl(@TypeOf(q.*), "expectConst")) return null;
-    const v = ts.get(value).ct_unevaluated;
-    switch (q.kind(v.def)) {
-        .anon_const => {},
-        .const_, .assoc_const => if (v.args != ty.Term.no_args) return null,
-        else => return null,
-    }
-    // Only closed expressions are cached. A reference to a parameter
-    // stops evaluation even when the caller has supplied a substitution.
-    return scalar(q, v.def);
+pub const Answer = union(enum) {
+    value: ty.Term,
+    /// The body needs a parameter that has no argument yet.
+    open,
+    cycle,
+    fault: []const u8,
+};
+
+/// Null while the value depends on a parameter or an inference variable.
+pub fn value(q: anytype, term: ty.Term, ts: ty.Types) !?ty.Term {
+    if (comptime @TypeOf(q.*) != Worker) return null;
+    const v = ts.get(term).ct_unevaluated;
+    const parent = q.parent(v.def);
+    const chosen = q.kind(v.def) == .assoc_const and parent != null and q.kind(parent.?) == .trait;
+    // Most constants need none of the arguments in scope. One answer then
+    // serves every use, also where the arguments are still open.
+    if (!chosen) if (try settle(q, v.def, try written(q, v.def))) |t| return t;
+    if (v.args == ty.Term.no_args) return null;
+    const args = try fold.erase(ts, v.args);
+    const f = ts.flags(args);
+    if (f.has_infer or f.has_param or f.has_placeholder or f.has_err) return null;
+    return settle(q, v.def, try (try Queue.evaluator(q)).constant(v.def, args));
 }
 
-fn scalar(q: anytype, d: Def) Error!?ty.Term {
-    if (q.stack.items.len >= 96) return q.fail(d, "constant definition depth");
-    return (try cache.ask(q, d, .scalar, ?ty.Term, compute)).*;
-}
-
-fn compute(q: anytype, d: Def) Error!?ty.Term {
-    const n = if (q.kind(d) == .anon_const) q.row(d).place.node else switch (q.node(d)) {
-        .item_const => |x| x.value,
-        else => return null,
+fn settle(q: *Worker, d: Def, answer: Answer) Error!?ty.Term {
+    return switch (answer) {
+        .value => |t| t,
+        .open => null,
+        .cycle => error.Cycle,
+        .fault => |reason| q.fail(d, reason),
     };
-    if (n == .none) return null;
-    return expression(q, d, n, try q.typeOf(d), 0);
 }
 
-fn expression(q: anytype, d: Def, n: tree.Index, expected: ty.Term, depth: u8) Error!?ty.Term {
-    if (depth == 96) return q.fail(d, "constant expression depth");
-    const tr = &q.source(d).tree;
-    switch (tr.get(n)) {
-        .arg_const => |x| return expression(q, d, x.value, expected, depth + 1),
-        .expr_paren => |x| return expression(q, d, x.value, expected, depth + 1),
-        .block => |b| {
-            if (b.kind != .plain or b.stmts.len != 1 or b.attrs.len != 0 or b.label != .none) return null;
-            const stmt = tr.get(tr.list(b.stmts)[0]);
-            if (stmt != .stmt_expr or stmt.stmt_expr.semi != .no or stmt.stmt_expr.attrs.len != 0) return null;
-            return expression(q, d, stmt.stmt_expr.value, expected, depth + 1);
-        },
-        .expr_path => |x| {
-            const p = q.path(d, x.path) orelse return null;
-            if (p.unresolved != 0 or p.res != .def or q.kind(p.res.def) != .const_) return null;
-            const target = p.res.def;
-            if ((try q.generics(target)).count() != 0) return null;
-            if (try q.typeOf(target) != expected) return q.fail(d, "E0308");
-            return scalar(q, target);
-        },
-        .expr_binary => |x| {
-            if (expected != ty.Term.usize) return null;
-            const left = try expression(q, d, x.lhs, expected, depth + 1) orelse return null;
-            const right = try expression(q, d, x.rhs, expected, depth + 1) orelse return null;
-            const a = small(q.types, left) orelse return null;
-            const b = small(q.types, right) orelse return null;
-            // Target width isn't part of the item query. Fold only
-            // results identical on 16-, 32- and 64-bit targets.
-            const result: u64 = switch (x.op) {
-                .add => a + b,
-                .mul => a * b,
-                .sub => if (a >= b) a - b else return q.fail(d, "E0080"),
-                .div => if (b != 0) a / b else return q.fail(d, "E0080"),
-                .rem => if (b != 0) a % b else return q.fail(d, "E0080"),
-                .bit_and => a & b,
-                .bit_or => a | b,
-                .bit_xor => a ^ b,
-                .shl, .shr, .eq, .ne, .lt, .le, .gt, .ge, .and_, .or_ => return null,
-            };
-            if (result > 65535) return null;
-            return try q.types.make(.{ .ct_int = .{ .ty = expected, .w0 = @intCast(result), .w1 = 0, .w2 = 0, .w3 = 0 } });
-        },
-        .lit => {},
-        .expr_unary => |x| if (x.op != .neg or tr.tag(x.value) != .lit) return null,
-        else => return null,
-    }
-    var ctx: @import("../../items/context.zig").Context = .{};
-    return try @import("../../items/lower.zig").constant(q, d, &ctx, n, expected);
+fn written(q: *Worker, d: Def) Error!Answer {
+    if (q.stack.items.len >= 96) return q.fail(d, "constant definition depth");
+    return (try cache.ask(q, d, .scalar, Answer, compute)).*;
 }
 
-fn small(ts: ty.Types, t: ty.Term) ?u64 {
-    const v = ts.get(t).ct_int;
-    return if (v.w1 | v.w2 | v.w3 == 0 and v.w0 <= 65535) v.w0 else null;
+fn compute(q: *Worker, d: Def) Error!Answer {
+    const args = fold.erase(q.types, try q.identity(d)) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else q.fail(d, @errorName(err));
+    const queue = Queue.evaluator(q) catch return error.OutOfMemory;
+    const answer = try queue.constant(d, args);
+    return if (answer == .cycle) error.Cycle else answer;
 }
 
-test "rust.types.solve scalar array lengths" {
-    const t = @import("std").testing;
+test "rust.types.solve a constant in a type has the value its checked body returns" {
+    const std = @import("std");
+    const t = std.testing;
+    const Code = @import("../../body/typed.zig").Code;
     const check = @import("source_test.zig").check;
-    try t.expect(try check("fn f()->[u8;{2*3}]{[0;6]}") == null);
-    try t.expect(try check("fn f()->[u8;M]{[0;6]} const N:usize=2; const M:usize=(N+1)*N;") == null);
-    try t.expect(try check("fn f()->[u8;{2*3}]{[0;5]}") == .mismatched_types);
+    const defs = " #[lang=\"sized\"] trait S{} #[lang=\"copy\"] trait Copy{} impl Copy for usize{} #[rustc_intrinsic] const fn size_of<T>()->usize; " ++
+        "trait P:S{const SIZE:usize=size_of::<Self>(); const N:usize=1;} impl<T> P for T{} trait Q{const N:usize=1;} impl Q for u8{const N:usize=3;} impl Q for u16{} " ++
+        "const fn twice(n:usize)->usize{if n==0{0}else{2+twice(n-1)}} const M:usize=(N+1)*N; const N:usize=2; const fn bytes<T>()->usize{<T as P>::SIZE} struct W<T>(T); impl<T> W<T>{const L:usize=bytes::<T>()/2;}";
+    const cases = [_]struct { []const u8, ?Code }{
+        .{ "fn f()->[u8;{2*3}]{[0;6]}", null },
+        .{ "fn f()->[u8;{2*3}]{[0;5]}", .mismatched_types },
+        .{ "fn f()->[u8;M]{[0;6]}", null },
+        .{ "fn f()->[u8;{twice(4)}]{[0;8]}", null },
+        .{ "fn f()->[u8;<u8 as Q>::N]{[0;3]}", null },
+        .{ "fn f()->[u8;<u16 as Q>::N]{[0;<u16 as Q>::N]}", null },
+        .{ "fn f()->[u8;<u8 as Q>::N]{[0;1]}", .mismatched_types },
+        .{ "fn f()->[u8;{bytes::<u32>()/bytes::<u16>()}]{[0;2]}", null },
+        .{ "fn f()->[u8;W::<u64>::L]{[0;4]}", null },
+        // Needs no argument, so it has a value where `T` is still open.
+        .{ "fn f<T>(x:&T)->[u8;{M+70000}]{[0;70006]}", null },
+    };
+    inline for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        try t.expectEqual(case[1], try check(case[0] ++ defs));
+    }
     try t.expectError(error.Reported, check("fn f()->[u8;M]{[0;1]} const M:usize=1/0;"));
     try t.expectError(error.Cycle, check("fn f()->[u8;M]{[0;1]} const M:usize=M+1;"));
 }
