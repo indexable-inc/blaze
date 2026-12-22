@@ -282,20 +282,55 @@ const Walk = struct {
         if (w.macro_depth >= (w.c.builtins.attributes.recursion_limit orelse 128)) return w.c.fault(w.at, .recursion_limit, "macro call");
         w.macro_depth += 1;
         defer w.macro_depth -= 1;
-        if (w.c.output(w.at) == null) {
-            const p = w.ast().as(.path, n);
-            const key_ = if (p.segments.len == 1) w.key(w.ast().token(w.ast().list(p.segments)[0]), .macro) else null;
-            const local = if (key_) |k| if (w.lexical(k)) |r| r.def else null else null;
-            try collect.expandBody(w.c, w.owner, local, w.at, n, args, kind);
-        }
+        const walked = w.c.output(w.at) != null;
+        try w.expand(n, args, kind);
         const stmt = kind == .stmts;
         if (w.c.output(w.at)) |out| {
             const prev = w.at;
             defer w.at = prev;
             w.at = out;
-            if (stmt and w.ast().tag(out.node) == .block) return w.statements(w.ast().as(.block, out.node).stmts);
+            if (stmt and w.ast().tag(out.node) == .block) {
+                const list = w.ast().as(.block, out.node).stmts;
+                // What a macro expanded earlier declares is in the block already.
+                return if (walked) w.sequence(list) else w.statements(list);
+            }
             return w.visit(out.node);
         }
+    }
+    /// A call whose path has an answer but which has no output failed before,
+    /// and that is reported.
+    fn expand(w: *Walk, n: Index, args: tree.Range, kind: @import("../syntax/entry.zig").Entry) anyerror!void {
+        if (w.c.output(w.at) == null and w.c.path(.{ .buffer = w.at.buffer, .node = n }) == null) {
+            const p = w.ast().as(.path, n);
+            const key_ = if (p.segments.len == 1) w.key(w.ast().token(w.ast().list(p.segments)[0]), .macro) else null;
+            const local = if (key_) |k| if (w.lexical(k)) |r| r.def else null else null;
+            try collect.expandBody(w.c, w.owner, local, w.at, n, args, kind);
+        }
+    }
+    /// Whether these statements declare an item. When none is written, this
+    /// expands the macros called as statements, up to the first that declares one.
+    fn declares(w: *Walk, list: tree.List) anyerror!bool {
+        for (w.ast().list(list)) |n| if (collect.declaration(w.ast().tag(n))) return true;
+        // `expansion` reports the limit.
+        if (w.macro_depth >= (w.c.builtins.attributes.recursion_limit orelse 128)) return false;
+        w.macro_depth += 1;
+        defer w.macro_depth -= 1;
+        const prev = w.at;
+        defer w.at = prev;
+        for (0..list.len) |i| {
+            w.at = prev;
+            w.at.node = w.ast().list(list)[i];
+            switch (w.ast().get(w.at.node)) {
+                inline .stmt_macro, .item_macro_call => |x| {
+                    if (!try w.enabled(w.at, x.attrs)) continue;
+                    try w.expand(x.path, x.args, .stmts);
+                },
+                else => continue,
+            }
+            w.at = w.c.output(w.at) orelse continue;
+            if (w.ast().tag(w.at.node) == .block and try w.declares(w.ast().as(.block, w.at.node).stmts)) return true;
+        }
+        return false;
     }
 
     fn argument(w: *Walk, n: Index) anyerror!void {
@@ -310,7 +345,10 @@ const Walk = struct {
     }
 
     fn statements(w: *Walk, list: tree.List) anyerror!void {
-        w.owner = try collect.block(w.c, w.owner, w.at, list);
+        if (try w.declares(list)) w.owner = try collect.block(w.c, w.owner, w.at, list);
+        try w.sequence(list);
+    }
+    fn sequence(w: *Walk, list: tree.List) anyerror!void {
         for (0..list.len) |i| {
             const n = w.ast().list(list)[i];
             const tag = w.ast().tag(n);
