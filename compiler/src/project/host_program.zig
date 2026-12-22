@@ -55,7 +55,7 @@ pub const Compiler = struct {
         const db = try a.create(session.Database);
         db.* = try front.queries(if (c.workers) |p| @intCast(p.threadCount()) else 1);
         var why = Io.Writer.Allocating.init(a);
-        const made = try commands.program(a, c.io, c.code, commands.checked, db, plan.built[index].?, c.workers, &why.writer) orelse return why.written();
+        const made = try commands.program(a, c.io, c.code, commands.checked, db, plan.built[index].?, c.workers, &why.writer, null) orelse return why.written();
         try made.image.write(a, c.io, to, made.product.entry, plan.units[index].crate_name);
         if (c.names) {
             var text = Io.Writer.Allocating.init(a);
