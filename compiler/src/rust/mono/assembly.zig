@@ -9,6 +9,8 @@ const ty = @import("../types/ty.zig");
 const ids = @import("../ids.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
 const code = @import("../code/lower.zig");
+const constants = @import("../code/constants.zig");
+const Sections = @import("sections.zig").Sections;
 const asmr = @import("../../codegen/assembler.zig");
 const maker = @import("../../codegen/inline_asm.zig");
 const Rewrite = @import("intrinsics.zig").Rewrite;
@@ -94,7 +96,7 @@ pub fn invoke(queue: anytype, r: *Rewrite, block: *g.BlockInfo, machine: ssa.Mac
 pub const darwin = @import("builtin").os.tag.isDarwin();
 
 /// What the text of a block names, found in the instance.
-const Block = struct {
+pub const Block = struct {
     a: std.mem.Allocator,
     o: asmr.Output,
     symbols: std.ArrayList(Symbol) = .empty,
@@ -206,10 +208,23 @@ fn plain(queue: anytype, a: std.mem.Allocator, x: g.Asm, args: ty.List, global: 
     return b;
 }
 
+/// The memory of what a module's text puts in a section, which `Sections` keeps as it keeps a static.
+pub fn piece(queue: anytype, b: *const Block, x: *const asmr.Output.Data, depth: u32) !constants.ImageId {
+    const links = try queue.a.alloc(constants.Image.Link, x.refs.len);
+    for (x.refs, links) |ref, *to| {
+        const d = b.symbols.items[ref.symbol].item;
+        to.* = .{ .offset = ref.at, .target = if (queue.q.kind(d) == .static) blk: {
+            try queue.bind(d, depth);
+            break :blk queue.pool.statics.get(d) orelse return error.GapAssemblySymbol;
+        } else try queue.pool.code(try queue.ts.make(.{ .fn_def = .{ .def = d, .args = T.no_args } })) };
+    }
+    return queue.pool.holding(x.bytes, x.alignment, links);
+}
+
 /// The functions that `global_asm!` defines in every crate of the program. One that nothing names is left out.
 pub const Globals = struct {
     const Home = struct { block: u32, part: u32 };
-    blocks: std.ArrayList(Block) = .empty,
+    blocks: std.ArrayList(struct { def: ids.Def, block: Block }) = .empty,
     names: std.StringHashMapUnmanaged(Home) = .empty,
     made: std.AutoHashMapUnmanaged(Home, ssa.FnId) = .empty,
 
@@ -218,8 +233,13 @@ pub const Globals = struct {
         const body = &(try queue.graph(.{ .def = d, .args = T.no_args })).body;
         if (body.asms.len != 1) return error.InvalidAsm;
         const b = try plain(queue, queue.a, body.asms[0], T.no_args, true);
+        // A symbol that nothing defines is null then. Code here never asks for one, except for the ends of a section.
+        for (b.o.weak.items) |name| if (!Sections.bounds(queue.q.db.crates[d.crate], name)) {
+            queue.out.fault = try std.fmt.allocPrint(queue.a, "GapAssembly .weak {s}", .{name});
+            return error.GapAssembly;
+        };
         const n: u32 = @intCast(self.blocks.items.len);
-        try self.blocks.append(queue.a, b);
+        try self.blocks.append(queue.a, .{ .def = d, .block = b });
         for (b.o.parts.items, 0..) |part, i| for (part.names.items) |name| {
             const slot_ = try self.names.getOrPut(queue.a, name);
             if (slot_.found_existing or try queue.dispatch.routine(queue, name) != null) return duplicate(queue, name);
@@ -235,7 +255,7 @@ pub const Globals = struct {
     pub fn demand(self: *Globals, queue: anytype, name: []const u8, depth: u32) anyerror!?ssa.FnId {
         const home = self.names.get(name) orelse return null;
         if (self.made.get(home)) |id| return id;
-        const b = &self.blocks.items[home.block];
+        const b = &self.blocks.items[home.block].block;
         const part = b.o.parts.items[home.part];
         const sig = try queue.ts.make(.{ .sig = .{ .tys = try queue.ts.list(&.{.of(.ty, .unit)}), .flags = .{}, .abi = .empty } });
         const m = try queue.a.create(ssa.Machine);

@@ -483,7 +483,7 @@ pub const Queue = struct {
         return self.pool.static(d, value, false);
     }
 
-    pub fn staticLayout(self: *Queue, d: Def) !struct { size: u64, alignment: u32 } {
+    pub fn staticLayout(self: *Queue, d: Def) !Shape {
         const body = (try self.graph(try .closed(self, d, T.no_args))).body;
         const shape = try self.layout.get(try self.represent(body.locals[0].ty, T.no_args));
         return .{ .size = shape.size, .alignment = shape.alignment };
@@ -1385,6 +1385,8 @@ pub fn retain(a: A, f: *ssa.Function) !void {
 }
 
 pub const Step = enum { items, bodies, flow, code };
+
+pub const Shape = struct { size: u64, alignment: u32 };
 
 pub const Coverage = struct {
     /// `why`: the fault of the item that is the cause, now or before.

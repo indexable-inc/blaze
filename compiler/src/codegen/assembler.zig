@@ -32,7 +32,8 @@ pub const Ref = struct {
     /// From `Output.symbols` on, a name in `Output.outside`.
     symbol: u32,
     /// `address`: `adrp` and `add` with this register, or a field relative to the next instruction.
-    kind: union(enum) { call, address: u5 },
+    /// `word`: the eight bytes of data hold the address.
+    kind: union(enum) { call, address: u5, word },
 };
 
 pub const Fix = struct {
@@ -57,7 +58,7 @@ pub const Output = struct {
     refs: std.ArrayList(Ref) = .empty,
     fixes: std.ArrayList(Fix) = .empty,
     labels: std.ArrayList(Label) = .empty,
-    aligned: std.ArrayList(struct { at: u32, size: u32 }) = .empty,
+    aligned: std.ArrayList(Aligned) = .empty,
     /// How many symbols the caller names by number.
     symbols: u32 = 0,
     /// The names that the text goes to and does not define, as in the source language.
@@ -67,6 +68,11 @@ pub const Output = struct {
     /// The text of a module, not of a function: the names that it makes global, and the functions they start.
     global: ?std.ArrayList([]const u8) = null,
     parts: std.ArrayList(Part) = .empty,
+    data: std.ArrayList(Data) = .empty,
+    /// What `.popsection` goes back to.
+    pushed: ?Pushed = null,
+    /// The names that need no definition.
+    weak: std.ArrayList([]const u8) = .empty,
     /// Whether the code so far can run on past its end.
     open: bool = false,
     /// The statement at fault.
@@ -74,6 +80,35 @@ pub const Output = struct {
 
     /// The code of one function. Several names can start it.
     pub const Part = struct { start: u32, end: u32, alignment: u32, names: std.ArrayList([]const u8) };
+
+    /// What a module's text puts in another section. It defines no name there.
+    pub const Data = struct { section: []const u8, bytes: []const u8, alignment: u32, refs: []const Ref };
+    const Aligned = struct { at: u32, size: u32 };
+    /// `section` is null for the section of the code itself.
+    const Pushed = struct { section: ?[]const u8, bytes: std.ArrayList(u8), refs: std.ArrayList(Ref), aligned: std.ArrayList(Aligned), labels: usize };
+
+    fn push(o: *Output, section: ?[]const u8) Error!void {
+        if (o.global == null or o.pushed != null) return error.UnknownInstruction;
+        o.pushed = .{ .section = section, .bytes = o.bytes, .refs = o.refs, .aligned = o.aligned, .labels = o.labels.items.len };
+        if (section == null) return;
+        o.bytes = .empty;
+        o.refs = .empty;
+        o.aligned = .empty;
+    }
+    fn pop(o: *Output) Error!void {
+        const outer = o.pushed orelse return error.UnknownInstruction;
+        o.pushed = null;
+        const section = outer.section orelse return;
+        if (o.labels.items.len != outer.labels) return error.UnknownLabel;
+        try o.data.append(o.a, .{ .section = section, .bytes = o.bytes.items, .alignment = try o.alignment(0, o.here()), .refs = o.refs.items });
+        o.bytes = outer.bytes;
+        o.refs = outer.refs;
+        o.aligned = outer.aligned;
+    }
+    /// Whether what comes next is no code.
+    fn inData(o: *const Output) bool {
+        return if (o.pushed) |p| p.section != null else false;
+    }
 
     pub fn here(o: *const Output) u32 {
         return @intCast(o.bytes.items.len);
@@ -161,6 +196,7 @@ pub const Output = struct {
 
     /// Writes the distance to its label into every field that waits for one, or leaves it to a reference.
     pub fn finish(o: *Output) Error!void {
+        if (o.pushed != null) return error.UnknownInstruction;
         if (o.global) |names| try o.cut(names.items);
         for (o.fixes.items) |f| {
             o.fault = f.label;
@@ -233,6 +269,7 @@ pub fn assemble(o: *Output, text: []const u8, comments: Comments, target: anytyp
         const name = try std.ascii.allocLowerString(o.a, s[0..end]);
         const args = std.mem.trim(u8, s[end..], " \t");
         if (name[0] == '.') try directive(o, name, args, target) else {
+            if (o.inData()) return error.UnknownInstruction;
             try target.instruction(o, name, args);
             o.open = for (@TypeOf(target.*).last) |x| {
                 if (std.mem.eql(u8, x, name)) break false;
@@ -354,15 +391,21 @@ pub fn isLabel(s: []const u8) bool {
     return s.len > 1 and (s[s.len - 1] == 'b' or s[s.len - 1] == 'f');
 }
 
+/// Every function has the same section here.
+fn ofCode(section: []const u8) bool {
+    return std.mem.startsWith(u8, section, ".text") or std.mem.startsWith(u8, section, "__TEXT,__text");
+}
+
 fn directive(o: *Output, name: []const u8, args: []const u8, target: anytype) Error!void {
-    // They describe the text to a debugger or allow instructions that are always allowed here.
-    for ([_][]const u8{ ".cfi_", ".arch", ".cpu", ".loc", ".file", ".type", ".size", ".hidden", ".private_extern", ".subsections_via_symbols" }) |prefix| if (std.mem.startsWith(u8, name, prefix)) return;
-    if (std.mem.eql(u8, name, ".text")) return;
+    // They describe the text to a debugger or allow instructions that are always allowed here. `.alt_entry` keeps
+    // a linker from parting the text at a label, which nothing here does.
+    for ([_][]const u8{ ".alt_entry", ".cfi_", ".arch", ".cpu", ".loc", ".file", ".type", ".size", ".hidden", ".private_extern", ".subsections_via_symbols" }) |prefix| if (std.mem.startsWith(u8, name, prefix)) return;
+    if (std.mem.eql(u8, name, ".text")) return if (o.inData()) error.UnknownInstruction;
     if (std.mem.eql(u8, name, ".section")) {
-        // Every function has the same section here.
-        if (std.mem.startsWith(u8, args, ".text") or std.mem.startsWith(u8, args, "__TEXT,__text")) return;
-        return error.UnknownInstruction;
+        return if (ofCode(args) and !o.inData()) {} else error.UnknownInstruction;
     }
+    if (std.mem.eql(u8, name, ".pushsection")) return o.push(if (ofCode(args)) null else args);
+    if (std.mem.eql(u8, name, ".popsection")) return o.pop();
     var buffer: [64][]const u8 = undefined;
     const list = try split(args, &buffer);
     if (std.mem.eql(u8, name, ".globl") or std.mem.eql(u8, name, ".global")) {
@@ -371,9 +414,19 @@ fn directive(o: *Output, name: []const u8, args: []const u8, target: anytype) Er
         for (list) |x| try o.global.?.append(o.a, x);
         return;
     }
+    if (std.mem.eql(u8, name, ".weak")) {
+        if (o.global == null) return error.UnknownInstruction;
+        for (list) |x| try o.weak.append(o.a, o.source(x) orelse return error.UnknownLabel);
+        return;
+    }
     const Data = struct { []const u8, u8 };
     for ([_]Data{ .{ ".byte", 1 }, .{ ".short", 2 }, .{ ".hword", 2 }, .{ ".2byte", 2 }, .{ ".word", @TypeOf(target.*).word }, .{ ".long", 4 }, .{ ".int", 4 }, .{ ".4byte", 4 }, .{ ".inst", 4 }, .{ ".quad", 8 }, .{ ".xword", 8 }, .{ ".8byte", 8 } }) |d| if (std.mem.eql(u8, name, d[0])) {
         for (list) |x| {
+            if (d[1] == 8 and o.inData()) if (marked(x, symbol_mark)) |n| {
+                try o.refs.append(o.a, .{ .at = o.here(), .symbol = n, .kind = .word });
+                try o.little(0, 8);
+                continue;
+            };
             const v = try evaluate(x);
             const bits: u7 = @intCast(@as(u32, d[1]) * 8);
             if (v >= @as(i128, 1) << bits or v < -(@as(i128, 1) << (bits - 1))) return error.ImmediateRange;
@@ -402,7 +455,7 @@ fn directive(o: *Output, name: []const u8, args: []const u8, target: anytype) Er
         const size = if (power) @as(u32, 1) << (std.math.cast(u4, n) orelse return error.ImmediateRange) else n;
         if (size > max_alignment or (size != 0 and !std.math.isPowerOfTwo(size))) return error.ImmediateRange;
         if (size <= 1) return;
-        while (o.here() % nop.len != 0) try o.bytes.append(o.a, 0);
+        while (o.here() % (if (o.inData()) size else nop.len) != 0) try o.bytes.append(o.a, 0);
         while (o.here() % size != 0) try o.bytes.appendSlice(o.a, nop);
         return o.aligned.append(o.a, .{ .at = o.here(), .size = size });
     }
