@@ -145,7 +145,7 @@ test "rust.session plans host macros, skips unrelated targets and shares item qu
     const a = arena.allocator();
     const Fixture = struct {
         fn read(_: A, file: Str) !Str {
-            if (std.mem.eql(u8, file, "input")) return "pub struct Marker; fn broken(_: Missing) {} extern \"Rust\" { #[lang=\"copy\"] fn hook(); } extern \"Rust\" { #[lang=\"copy\"] fn again(); }";
+            if (std.mem.eql(u8, file, "input")) return "#![blaze::arbitrary_ints] pub struct Marker; fn broken(_: Missing) {} extern \"Rust\" { #[lang=\"copy\"] fn hook(); } extern \"Rust\" { #[lang=\"copy\"] fn again(); } impl u24 {}";
             if (std.mem.eql(u8, file, "host")) return "#[cfg(proc_macro)] pub fn build(x: dep::Marker) { let _ = [0; 2]; } mod u8 {} macro_rules! ident { ($t:ty)=>{$t} } fn typed(_:ident!(u8)) {}";
             return error.FileNotFound;
         }
@@ -167,6 +167,11 @@ test "rust.session plans host macros, skips unrelated targets and shares item qu
     var q = db.worker(a, 0);
     try t.expect(dep.faults().len != 0);
     try t.expect(q.lang(.copy) == null);
+    try q.buildIndex();
+    const candidates = q.inherentImpls(.{ .arbitrary_int = .{ .signed = false, .bits = 24 } });
+    try t.expectEqual(1, candidates.len);
+    try t.expectError(error.Reported, q.impl(candidates[0]));
+    try t.expectEqual(0, q.inherentImpls(.{ .arbitrary_int = .{ .signed = true, .bits = 24 } }).len);
     try t.expectError(error.Reported, q.answer(dep.children(dep.table.root)[1]));
     try q.answer(root.children(root.table.root)[0]);
     try q.answer(root.children(root.table.root)[3]);
