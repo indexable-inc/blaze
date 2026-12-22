@@ -12,6 +12,8 @@ pub const Counts = struct {
     total: u64 = 0,
     checked: u64 = 0,
     no_call: u64 = 0,
+    initializers: u64 = 0,
+    initialized: u64 = 0,
     checked_no_call: u64 = 0,
     bytes: u64 = 0,
     lines: u64 = 0,
@@ -23,6 +25,7 @@ pub const Counts = struct {
 
     pub fn print(self: Counts, w: *std.Io.Writer, wall: u64, threads: usize) !void {
         try w.print("bodies: {d}/{d} known functions checked, {d}/{d} without explicit calls\n", .{ self.checked, self.total, self.checked_no_call, self.no_call });
+        try w.print("{d}/{d} named constant and static initializers checked\n", .{ self.initialized, self.initializers });
         try w.print("wall {d:.1} ms on {d} threads; per core on checked functions including signature queries: {d:.2} MB/s, {d:.3} M lines/s ({d} bytes, {d} lines)\n", .{ @as(f64, @floatFromInt(wall)) / 1e6, threads, ladder.rate(self.bytes, self.ns), ladder.rate(self.lines, self.ns), self.bytes, self.lines });
     }
 };
@@ -106,17 +109,33 @@ const Result = struct {
         const sizes = try a.alloc(usize, input.crates.len);
         for (input.crates, sizes) |crate, *size| {
             size.* = crate.rows.len;
-            for (crate.faults()) |f| try r.note(keep, @tagName(f.code), .{});
+            for (crate.faults()) |f| {
+                const reason = if (f.code == .gap) f.text else @tagName(f.code);
+                const src = &crate.sources()[@backingInt(f.place.buffer)];
+                const path = if (src.from == .file) src.from.file else pkg.root;
+                try r.note(keep, reason, .{ .path = path, .text = f.text });
+            }
             if (crate.total != crate.resolved and crate.faults().len == 0) try r.note(keep, "incomplete resolution", .{});
         }
         const indexes = try a.alloc(?[]Index, root.sources().len);
         @memset(indexes, null);
         var functions: std.ArrayList(rust.ids.Def) = .empty;
         for (root.rows.items(.kind), 0..) |kind, i| {
-            if (kind != .fn_ and kind != .assoc_fn) continue;
+            if (kind != .fn_ and kind != .assoc_fn and kind != .const_ and kind != .assoc_const and kind != .static) continue;
             const d = try rust.ids.Def.init(root.options.id, @intCast(i));
             const p = root.row(d).place;
             const tr = root.ast(p.buffer);
+            if (kind != .fn_ and kind != .assoc_fn) {
+                const value = switch (tr.get(p.node)) {
+                    inline .item_const, .item_static => |x| x.value,
+                    else => return error.InitializerOrigin,
+                };
+                if (value != .none) {
+                    r.counts.initializers += 1;
+                    try functions.append(a, d);
+                }
+                continue;
+            }
             if (tr.tag(p.node) != .item_fn) {
                 try r.note(keep, "function origin", .{});
                 continue;
@@ -124,7 +143,7 @@ const Result = struct {
             if (tr.as(.item_fn, p.node).body == .none) continue;
             try functions.append(a, d);
         }
-        r.counts.total = functions.items.len;
+        r.counts.total = functions.items.len - r.counts.initializers;
         const global = try a.create(ty.Global);
         try global.init(a);
         var db = try DB.init(a, symbols, global, input.crates, sizes, 1);
@@ -137,7 +156,8 @@ const Result = struct {
         const ts: ty.Types = .{ .global = global, .local = &l.local };
         for (functions.items) |d| {
             const p = root.row(d).place;
-            const x = try example(a, root, indexes, p);
+            const is_fn = q.kind(d) == .fn_ or q.kind(d) == .assoc_fn;
+            const x = if (is_fn) try example(a, root, indexes, p) else Example{ .text = symbols.get(q.name(d)), .path = pkg.root };
             r.counts.no_call += @intFromBool(!x.calls);
             _ = l.scratch.reset(.{ .retain_with_limit = 1 << 20 });
             const before = q.faults.items.len;
@@ -153,6 +173,10 @@ const Result = struct {
                 for (result.faults) |f| try r.note(keep, @tagName(f.code), x);
                 continue;
             }
+            if (!is_fn) {
+                r.counts.initialized += 1;
+                continue;
+            }
             r.counts.checked += 1;
             r.counts.checked_no_call += @intFromBool(!x.calls);
             if (x.text.len != 0) {
@@ -163,10 +187,17 @@ const Result = struct {
         }
         if (r.issues.count() == 0) {
             for (db.definitions) |d| {
+                q.current = d.owner();
                 q.answer(d) catch |err| switch (err) {
                     error.OutOfMemory => return err,
                     error.Cycle, error.Reported => try r.note(keep, "incomplete item", .{}),
                 };
+                inline for (.{ rust.items.check.orphan, rust.items.check.coherence, rust.items.check.wellFormed }) |pass| {
+                    pass(&q, d) catch |err| switch (err) {
+                        error.OutOfMemory => return err,
+                        error.Cycle, error.Reported => try r.note(keep, "item check", .{}),
+                    };
+                }
             }
             for (q.faults.items) |f| try r.note(keep, f.reason, .{});
         }
@@ -254,7 +285,7 @@ pub fn run(a: A, io: std.Io, roots: []const Str, opts: ladder.Options, w: *std.I
             try r.note(a, @errorName(err), .{});
             failed += 1;
         }
-        if (r.issues.count() == 0 and r.counts.checked == r.counts.total) passed += 1;
+        if (r.issues.count() == 0 and r.counts.checked == r.counts.total and r.counts.initialized == r.counts.initializers) passed += 1;
         for (r.issues.keys(), r.issues.values()) |key, g| {
             const entry = try clusters.getOrPut(a, key);
             const c = entry.value_ptr;
