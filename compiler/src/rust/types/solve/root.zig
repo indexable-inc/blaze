@@ -269,7 +269,7 @@ pub fn Solver(comptime Q: type) type {
             var walk: outlives.Permanent = .{ .ts = s.ts };
             defer walk.found.deinit(s.ts.allocator());
             _ = try walk.visit(header);
-            // `impl P<'static> for U`: no type surrounds the lifetime.
+            // `impl P<'static> for U`: no type encloses this region, so it is owed itself.
             if (walk.here) try walk.found.append(s.ts.allocator(), .re_static);
             for (walk.found.items) |t| {
                 const subject = try s.table.resolve(try s.asCompared(try fold.subst(s.ts, t, args)));
