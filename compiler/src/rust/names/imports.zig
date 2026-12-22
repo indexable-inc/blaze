@@ -49,7 +49,7 @@ const Module = struct {
     keys: List(Key) = .empty,
     globs: List(u32) = .empty,
 };
-const Prim = @import("../types/ty.zig").Prim;
+const Prim = @import("defs.zig").Prim;
 const Binding = struct {
     fn res(b: Binding) defs.Res {
         if (b.primitive) |p| return .{ .prim = p };

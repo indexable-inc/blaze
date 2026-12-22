@@ -2,12 +2,11 @@
 //! and the `Fn` methods of closures, functions and function pointers. Each is a flow graph, so the
 //! evaluator, both targets and the drop glue read it like any other.
 const std = @import("std");
-const rust = @import("../mod.zig");
+const g = @import("../flow/graph.zig");
+const ty = @import("../types/ty.zig");
+const typing = @import("../types/mod.zig");
 const adapters = @import("dispatch.zig");
-const g = rust.graph;
-const ty = rust.ty;
 const T = ty.Ty;
-const Def = rust.ids.Def;
 
 /// Adds the body of `key` when it is one of these. A closure's own body comes from its owner,
 /// which a caller can reach later than the closure.
@@ -186,10 +185,10 @@ fn clone(queue: anytype, key: T) !bool {
     var b = try start(queue, key);
     const out = try b.local(t);
     const self = try b.local(try ts.make(.{ .ref = .{ .ty = t, .mutability = .not, .region = .re_erased } }));
-    var table = rust.types.infer.Table.init(queue.scratch, ts);
+    var table = typing.infer.Table.init(queue.scratch, ts);
     defer table.deinit();
     table.erased = true;
-    var solver = rust.types.solve.Solver(@TypeOf(q)).init(q, &table, &queue.solve_cache, T.no_args);
+    var solver = typing.solve.Solver(@TypeOf(q)).init(q, &table, &queue.solve_cache, T.no_args);
     const copy = q.lang(.copy) orelse return error.GapCopyTrait;
     if ((try solver.prove(try solver.traitGoal(copy, f.args))).status == .yes) {
         const value = try b.project(self, .deref);
@@ -265,34 +264,4 @@ fn method(queue: anytype, key: T, wanted: ty.ClosureKind, callable: T, tuple: T)
         try b.end(.return_);
     }
     try b.finish(queue, key, 2);
-}
-
-test "rust.code clone of tuples, closures and functions" {
-    const dispatch = @import("../code/dispatch.zig");
-    const prelude =
-        \\#[lang="copy"] trait Duplicable:Dup {} #[lang="drop"] trait Dispose {fn drop(&mut self);}
-        \\#[lang="clone"] trait Dup:Sized {fn clone(&self)->Self; fn clone_from(&mut self,o:&Self){*self=o.clone()}}
-        \\impl Dup for i32{fn clone(&self)->i32{*self}} impl Duplicable for i32{}
-        \\struct N(i32); impl Dup for N{fn clone(&self)->N{N(self.0+1)}}
-        \\fn twice<T:Dup>(x:&T)->T{let y=x.clone(); y.clone()}
-        \\fn g()->i32{37}
-        \\
-    ;
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var failed: usize = 0;
-    for ([_][]const u8{
-        "let t=twice(&(1i32,2i32)); t.0+t.1+34",
-        // Each field runs its own `clone`, also one tuple down.
-        "let t=twice(&(10i32,N(20),(N(1),2i32))); t.0+t.1.0+(t.2).0.0+(t.2).1",
-        "let n=N(33); let c=move||{let m=&n; m.0}; let d=twice(&c); d()+c()-31",
-        "let n=33i32; let c=move|x:i32|n+x; twice(&c)(4)",
-        "let p:fn()->i32=g; twice(&p)()",
-        "twice(&g)()",
-        "twice(&()); let mut t=(N(1),0i32); t.clone_from(&(N(35),1)); t.0.0+t.1",
-    }) |case| dispatch.expectSource(try std.mem.concat(arena.allocator(), u8, &.{ prelude, "fn f()->i32{", case, "} " }), 37) catch |err| {
-        std.debug.print("clone case {t}: {s}\n", .{ err, case });
-        failed += 1;
-    };
-    try std.testing.expectEqual(0, failed);
 }

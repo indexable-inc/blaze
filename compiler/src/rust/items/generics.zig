@@ -361,7 +361,7 @@ test "rust.items omitted lifetime slots in nested impl paths" {
         \\struct S<'a, 'b, T>(&'a T, &'b T);
         \\impl A<S<u8>> for S<&u8> {}
     );
-    var db = try @import("mod.zig").Database(fixture.Crate).init(a, symbols, global, &.{&crate}, &.{crate.count()}, 1);
+    var db = try @import("mod.zig").Database(fixture.Crate).init(a, symbols, global, &.{&crate}, &.{crate.count()}, 1, null);
     var q = db.worker(a, 0);
     const d = crate.first(.impl);
     const g = try q.generics(d);
