@@ -77,7 +77,7 @@ test "lazy native run promotes indirect recursive calls once and leaves untaken 
         break :blk try module.addFunction(allocator, try b.finish());
     };
 
-    var eager = try aarch64.compileModule(allocator, &module, .native);
+    var eager = try aarch64.compileModule(allocator, &module, .native, .native());
     defer eager.deinit(allocator);
     var reference = try jit.JitArena.loadNamed(allocator, &eager, &module);
     defer reference.deinit();
@@ -213,7 +213,7 @@ test "lazy slot cold SSA to exit vs eager compile and execute 500 functions" {
     defer engine.deinit();
     const result = try engine.call(0);
     const middle = Clock.now(io);
-    var eager = try @import("../../codegen/aarch64.zig").compileModule(a, &engine.module, .native);
+    var eager = try @import("../../codegen/aarch64.zig").compileModule(a, &engine.module, .native, .native());
     defer eager.deinit(a);
     var arena = try @import("../../codegen/jit.zig").JitArena.loadNamed(a, &eager, &engine.module);
     defer arena.deinit();

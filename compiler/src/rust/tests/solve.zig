@@ -14,12 +14,22 @@ pub fn across(dep: []const u8, source: []const u8) !?typed.Code {
 pub fn checkIn(edition: Edition, source: []const u8) !?typed.Code {
     return (try run(.body, .{ .edition = edition }, source)).code;
 }
-/// How many predicates the body leaves to `flow`, which must not accept a `broken` body that owes any.
+/// How many predicates about outliving the body leaves to `flow`, which must not accept a `broken` body that owes any.
 pub fn owes(source: []const u8, broken: bool) !usize {
     const out = try run(.body, .{}, source);
     if (out.code != null) return error.Refused;
-    if (broken and out.outlives != 0) try std.testing.expect(!out.accepted);
+    if (broken and out.outlives != 0) try std.testing.expect(!(accepts(source) catch |err| switch (err) {
+        // Flow cannot name a hidden type that borrows yet, so it refuses the body, as it does
+        // for a debt that it did not come across.
+        error.GapOpaqueMemberConstraint, error.GapOutlives => false,
+        else => return err,
+    }));
     return out.outlives;
+}
+
+/// Whether checking and `flow` together accept the first body. An error is a named gap.
+pub fn accepts(source: []const u8) !bool {
+    return (try run(.flow, .{}, source)).accepted;
 }
 
 /// The reason the first item is refused by its own checks, not its body's.
@@ -31,7 +41,7 @@ pub fn itemsIn(edition: Edition, source: []const u8) !?[]const u8 {
 }
 
 const In = struct { dep: []const u8 = "", edition: Edition = .rust2024 };
-fn run(comptime what: enum { body, coherence }, in: In, source: []const u8) !(if (what == .coherence) ?[]const u8 else struct { code: ?typed.Code, outlives: usize, accepted: bool }) {
+fn run(comptime what: enum { body, flow, coherence }, in: In, source: []const u8) !(if (what == .coherence) ?[]const u8 else struct { code: ?typed.Code, outlives: usize, accepted: bool }) {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -72,18 +82,16 @@ fn run(comptime what: enum { body, coherence }, in: In, source: []const u8) !(if
     } else return error.MissingMethod;
     const body = try rust.body.lower(a, &names, owner, symbols);
     const out = try rust.body.check(a, ts, &q, &body, in.edition);
-    const accepted = out.faults.len == 0 and out.outlives.len != 0 and blk: {
+    const accepted = out.faults.len == 0 and what == .flow and blk: {
         const tys = ts.items(ts.get((try q.signature(body.owner)).sig).sig.tys);
         const output = try rust.types.fold.erase(ts, tys[tys.len - 1].term());
         var cache: rust.flow.Cache = .{};
-        const result = rust.flow.runWithItems(a, ts, &q, &cache, &body, &out, output, in.edition, true) catch |err| switch (err) {
-            // Flow cannot name a hidden type that borrows or prove every debt yet, so it refuses the body.
-            error.GapOpaqueMemberConstraint, error.GapOutlives => break :blk false,
-            else => return err,
-        };
+        const result = try rust.flow.runWithItems(a, ts, &q, &cache, &body, &out, output, in.edition, true);
         break :blk result == .body;
     };
-    return .{ .accepted = accepted, .code = if (out.faults.len == 0) null else out.faults[0].code, .outlives = out.outlives.len };
+    var outlives: usize = 0;
+    for (out.outlives) |o| outlives += @intFromBool(o.need == .predicate or o.need == .header);
+    return .{ .accepted = accepted, .code = if (out.faults.len == 0) null else out.faults[0].code, .outlives = outlives };
 }
 
 test "rust.types.solve overlap depends on whether downstream impls are possible" {

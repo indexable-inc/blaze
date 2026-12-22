@@ -241,6 +241,8 @@ pub const Build = struct {
     store: Store,
     arena: Allocator,
     compiler: Hash,
+    /// Read by both the shard key and compileWithDeps, so they cannot differ.
+    cpu: types.CpuFeatures,
     tier: u8,
     shards: std.AutoHashMapUnmanaged(Hash, *Shard) = .empty,
     candidates: []?Candidate = &.{},
@@ -271,7 +273,8 @@ pub const Build = struct {
         const slot = try b.shards.getOrPut(b.arena, dep);
         if (!slot.found_existing) {
             errdefer _ = b.shards.remove(dep);
-            const cfg = Config{ .dep_valid = summary.depKey(dep, "native-leaves-v1", b.compiler, jit.target_tag, b.tier), .opt_tier = b.tier };
+            const input = summary.depKey(dep, "native-leaves-v1", b.compiler, jit.target_tag, b.tier);
+            const cfg = Config{ .dep_valid = summary.compiledKey(input, &.{}, b.cpu, b.tier, jit.target_tag), .opt_tier = b.tier };
             const s = try b.arena.create(Shard);
             s.* = .{ .config = cfg };
             if (b.lookup == .immediate) s.pack = try b.store.load(b.arena, cfg);
@@ -381,6 +384,7 @@ test "store.store_tests. BZFN batch keeps identical names in separate dependency
     }
     for (0..2) |pass| {
         var cache: Build = .{
+            .cpu = .{},
             .arena = a,
             .compiler = @splat(1),
             .tier = 0,

@@ -33,9 +33,7 @@ fn trim(x: S) S {
 fn now(io: Io) u64 {
     return @intCast(@max(0, Io.Timestamp.now(io, .real).toSeconds()));
 }
-fn pid() u32 {
-    return if (windows) std.os.windows.GetCurrentProcessId() else @intCast(std.c.getpid());
-}
+const pid = @import("gc.zig").processId;
 pub fn validVersion(v: S) bool {
     if (v.len > 128) return false;
     _ = std.SemanticVersion.parse(v) catch return false;
