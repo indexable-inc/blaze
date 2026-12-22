@@ -52,6 +52,7 @@ pub const ImplIterator = struct {
 };
 
 pub const Index = struct {
+    base: ?*const Index = null,
     ranges: std.AutoHashMapUnmanaged(Key, Range) = .empty,
     defs: []const Def = &.{},
     unplaced: std.ArrayList(Def) = .empty,
@@ -72,6 +73,8 @@ pub const Index = struct {
         var scratch = std.heap.ArenaAllocator.init(q.types.allocator());
         defer scratch.deinit();
         var b: Builder = .{ .a = q.a, .scratch = scratch.allocator() };
+        b.index.base = self.base;
+        if (self.base) |base| try b.index.unplaced.appendSlice(q.a, base.unplaced.items);
         for (defs) |d| switch (q.kind(d)) {
             .impl => {
                 const path = q.node(d).item_impl.trait;
@@ -106,7 +109,7 @@ pub const Index = struct {
     }
 
     fn get(self: *const Index, k: Key) []const Def {
-        const range = self.ranges.get(k) orelse return &.{};
+        const range = self.ranges.get(k) orelse return if (self.base) |base| base.get(k) else &.{};
         return self.defs[range.start..][0..range.len];
     }
 
@@ -140,7 +143,14 @@ const Builder = struct {
     fn add(b: *Builder, key: Key, d: Def) A.Error!void {
         const entry = try b.index.ranges.getOrPut(b.a, key);
         const r = entry.value_ptr;
-        if (!entry.found_existing) r.* = .{ .start = 0, .len = 0 };
+        if (!entry.found_existing) {
+            r.* = .{ .start = 0, .len = 0 };
+            // Copy only the buckets this root extends.
+            if (b.index.base) |base| for (base.get(key)) |prior| try b.appendDef(r, prior);
+        }
+        return b.appendDef(r, d);
+    }
+    fn appendDef(b: *Builder, r: *Range, d: Def) A.Error!void {
         // A trait can declare the same spelling in two namespaces.
         if (r.len != 0 and b.links.items[r.start].def == d) return;
         if (b.links.items.len >= std.math.maxInt(u32)) return error.OutOfMemory;
@@ -189,6 +199,11 @@ test "rust.items cross-crate candidate buckets isolate constructors and include 
     try b.add(.all(tr), second);
     try b.add(.keyed(Def.none, k), second);
     const index = try b.finish();
+    var child: Builder = .{ .a = b.a, .scratch = b.scratch, .index = .{ .base = &index } };
+    try child.add(.member(sym), second);
+    const merged = try child.finish();
+    try t.expectEqualSlices(Def, &.{ tr, first, second }, merged.traitsWithMember(sym));
+    try t.expectEqualSlices(Def, &.{second}, merged.inherentImpls(k));
     try t.expectEqualSlices(Def, &.{ tr, first }, index.traitsWithMember(sym));
     try t.expectEqualSlices(Def, &.{second}, index.inherentImpls(k));
     for ([_]SelfKey{ k, .any }) |key| {

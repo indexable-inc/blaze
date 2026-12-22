@@ -15,6 +15,7 @@ pub const cache = @import("cache.zig");
 pub fn Database(comptime Names: type) type {
     return struct {
         const DB = @This();
+        base: ?*const DB = null,
         crates: []const *const Names,
         symbols: *Symbols,
         types: ty.Types,
@@ -29,6 +30,13 @@ pub fn Database(comptime Names: type) type {
         indexed: bool = false,
 
         pub fn init(a: A, symbols: *Symbols, global: *ty.Global, crates: []const *const Names, counts: []const usize, lanes: u32) !DB {
+            return initWithBase(a, symbols, global, crates, counts, lanes, null);
+        }
+
+        pub fn initWithBase(a: A, symbols: *Symbols, global: *ty.Global, crates: []const *const Names, counts: []const usize, lanes: u32, base: ?*const DB) !DB {
+            if (base) |b| {
+                if (!b.indexed or b.base != null or b.symbols != symbols or b.crates.len > crates.len or !std.mem.eql(*const Names, b.crates, crates[0..b.crates.len])) return error.InvalidLibraryIndex;
+            }
             const offsets = try a.alloc(usize, counts.len);
             var total: usize = 0;
             for (counts, 0..) |n, i| {
@@ -39,13 +47,22 @@ pub fn Database(comptime Names: type) type {
             const expected = try a.alloc(std.atomic.Value(u32), total);
             @memset(expected, .init(@backingInt(ty.Term.err)));
             var db: DB = .{ .expected = expected, .crates = try a.dupe(*const Names, crates), .symbols = symbols, .types = .{ .global = global }, .definitions = try a.alloc(Def, total), .offsets = offsets, .memo = try .init(a, total, lanes) };
+            if (base) |b| {
+                db.base = b;
+                db.index.base = &b.index;
+                for (b.crates, 0..) |_, i| {
+                    const end = if (i + 1 < b.crates.len) b.offsets[i + 1] else b.definitions.len;
+                    if (counts[i] != end - b.offsets[i]) return error.InvalidLibraryIndex;
+                }
+                @memcpy(db.definitions[0..b.definitions.len], b.definitions);
+            }
             for (crates, counts, 0..) |cr, n, i| {
-                for (0..n) |j| {
+                if (base == null or i >= base.?.crates.len) for (0..n) |j| {
                     const d = try Def.init(@fromBackingInt(@as(u32, @intCast(i))), @intCast(j));
                     db.definitions[offsets[i] + j] = d;
                     const r = cr.row(d);
                     if (r.kind != .constructor) try db.places.put(a, .{ .crate = d.crate, .place = r.place }, d);
-                }
+                };
                 for (cr.langItems()) |entry| {
                     const lang_item = std.meta.stringToEnum(query.LangItem, symbols.get(entry.name)) orelse continue;
                     // A foreign declaration requires this hook. Only its provider defines it.
@@ -170,7 +187,8 @@ pub fn Database(comptime Names: type) type {
                 return q.db.crates[d.crate].path(.{ .buffer = q.bufferOf(d), .node = n });
             }
             pub fn find(q: *Q, d: Def, n: tree.Index) ?Def {
-                return q.db.places.get(.{ .crate = d.crate, .place = .{ .buffer = q.bufferOf(d), .node = n } });
+                const db = if (q.db.base) |b| if (d.crate < b.crates.len) b else q.db else q.db;
+                return db.places.get(.{ .crate = d.crate, .place = .{ .buffer = q.bufferOf(d), .node = n } });
             }
             pub fn lang(q: *Q, comptime item: query.LangItem) ?Def {
                 return q.db.langs.get(item);
@@ -189,7 +207,8 @@ pub fn Database(comptime Names: type) type {
             }
             pub fn buildIndex(q: *Q) Error!void {
                 if (!q.db.indexed) {
-                    try q.db.index.build(q, q.db.definitions);
+                    const start = if (q.db.base) |b| b.definitions.len else 0;
+                    try q.db.index.build(q, q.db.definitions[start..]);
                     q.db.indexed = true;
                 }
                 if (q.db.index.unplaced.items.len != 0) return error.Reported;

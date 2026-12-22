@@ -19,6 +19,7 @@ pub const Session = struct {
     libraries: []const *const Crate,
     crates: std.ArrayList(*const Crate) = .empty,
     global: ?*Global = null,
+    base: ?*const Database = null,
 
     pub fn init(a: A, libraries: []const *const Crate) !Session {
         const symbols = if (libraries.len != 0) libraries[0].symbols else blk: {
@@ -73,7 +74,7 @@ pub const Session = struct {
             try g.init(s.a);
             s.global = g;
         }
-        return Database.init(s.a, s.symbols, s.global.?, s.crates.items, counts, lanes);
+        return Database.initWithBase(s.a, s.symbols, s.global.?, s.crates.items, counts, lanes, s.base);
     }
 
     pub const Plan = struct {
@@ -160,6 +161,10 @@ test "rust.session plans host macros, skips unrelated targets and shares item qu
     var p = try Session.Plan.init(a, &units, 2);
     var s = try Session.init(a, &.{});
     const dep = (try p.next(&s, Fixture.read)).?;
+    var prefix = try s.queries(1);
+    var previous = prefix.worker(a, 0);
+    try previous.buildIndex();
+    s.base = &prefix;
     const root = (try p.next(&s, Fixture.read)).?;
     try t.expect(try p.next(&s, Fixture.read) == null);
     try t.expectEqual(6, root.rows.len);
