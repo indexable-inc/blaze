@@ -154,7 +154,6 @@ test "rust.items an output elides a lifetime that the inputs write, not one that
         "struct N;impl N{fn f(self:&Bx<&Self>)->&u8{loop{}}}",
         "struct N;impl N{fn f(self:P<'_,Self>)->&u8{loop{}}}",
         "async fn f(x:impl It<Item=&u8>)->&u8{loop{}}",
-        "fn f<T:It<Item=&u8>>(x:T){}",
         "impl<'a> W<'a>{fn f(x:Self)->&u8{loop{}}}",
         "fn f<'a>(x:&'a u8,y:&'static u8)->&u8{loop{}}",
         "fn f(y:A)->&u8{loop{}}",
@@ -166,6 +165,30 @@ test "rust.items an output elides a lifetime that the inputs write, not one that
         "fn f(x:&W)->&u8{loop{}}",
         "impl<'a> W<'a>{fn f(self:W<'a>)->&u8{loop{}}}",
     }) |case| try expectItems(.rust2021, defs ++ case, "E0106");
+}
+
+test "rust.items a lifetime left out where it must be named" {
+    const defs = lang ++ "trait P<T:?Sized>{} struct R<'a>(&'a u8); trait X{type X;} #[lang=\"fn_once\"] #[rustc_paren_sugar] trait O<A>{#[lang=\"fn_once_output\"] type Output;} ";
+    inline for (.{
+        .{ "trait A where u8:P<&u8>{}", "E0637" },
+        .{ "trait A{type X:P<&u8>;}", "E0637" },
+        .{ "struct S<T:P<&u8>>(T);", "E0637" },
+        .{ "struct S<T=&u8>(T);", "E0637" },
+        .{ "struct S<const N:&u8>;", "E0637" },
+        .{ "impl X for u8{type X=R<'_>;}", "E0637" },
+        .{ "fn f<T>() where &u8:P<T>{}", "E0637" },
+        .{ "fn f<T:'_>(){}", "E0637" },
+        .{ "fn f<T>() where T:P<dyn P<&u8>>{}", "E0637" },
+        .{ "fn f<T:X<X=&u8>>(){}", "E0637" },
+        .{ "struct Q<'a,'b>(&'a u8,&'b u8); fn f<'a>(x:Q<'a>){}", "E0107" },
+        .{ "fn f<'a>(x:R<'a,'a>){}", "E0107" },
+        .{ "struct Q<'a,T>(&'a T); fn f<'a>(x:Q<u8,'a>){}", "E0747" },
+        .{ "fn f<T>() where T:P<R>{}", "E0106" },
+        .{ "fn f<T>() where T:O()->&u8{}", "E0106" },
+        .{ "impl X for u8{type X=R;}", "E0106" },
+        .{ "trait A:P<&u8>{}", "E0106" },
+        .{ "struct S(R<'_>);", "E0106" },
+    }) |case| try expectItems(.rust2024, defs ++ case[0], case[1]);
 }
 
 test "rust.items an object is its trait where what it lists meets the bounds of the items" {

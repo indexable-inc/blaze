@@ -50,6 +50,7 @@ comptime {
     _ = @import("codegen/x86_64/asm.zig");
     _ = @import("codegen/x86_64/jit_data_test.zig");
     _ = @import("codegen/x86_64/scalar.zig");
+    _ = @import("codegen/x86_64/vendor.zig");
     _ = @import("codegen/x86_64_tests.zig");
     _ = @import("codegen/x86_64_tests/native.zig");
     _ = @import("cpu_features.zig");
@@ -63,6 +64,7 @@ comptime {
     _ = @import("fast/meter.zig");
     _ = @import("fast/squeeze.zig");
     _ = @import("fast/sync.zig");
+    _ = @import("fast/system_exports.zig");
     _ = @import("fast/team.zig");
     _ = @import("fast/work_pool.zig");
     _ = @import("ir/opt.zig");
@@ -226,6 +228,7 @@ comptime {
     _ = @import("rust/package/mod.zig");
     _ = @import("rust/package/oracle.zig");
     _ = @import("rust/package/package_source.zig");
+    _ = @import("rust/package/profile.zig");
     _ = @import("rust/package/semver.zig");
     _ = @import("rust/package/targets.zig");
     _ = @import("rust/package/toml.zig");

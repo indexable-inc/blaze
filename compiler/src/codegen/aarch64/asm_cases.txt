@@ -277,6 +277,14 @@ e0ff5fc8 ldaxr x0, [sp]
 82fc6048 caspal x0, x1, x2, x3, [x4]
 067d6408 caspa w4, w5, w6, w7, [x8]
 e2ff2048 caspl x0, x1, x2, x3, [sp]
+401841d9 ldiapp x0, x1, [x2]
+e31b4499 ldiapp w3, w4, [sp]
+400841d9 ldiapp x0, x1, [x2], #16
+40084199 ldiapp w0, w1, [x2], #8
+401801d9 stilp x0, x1, [x2]
+e31b0499 stilp w3, w4, [sp]
+400801d9 stilp x0, x1, [x2, #-16]!
+40080199 stilp w0, w1, [x2, #-8]!
 410020f8 ldadd x0, x1, [x2]
 4100e0b8 ldaddal w0, w1, [x2]
 4100a038 ldaddab w0, w1, [x2]

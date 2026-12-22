@@ -114,7 +114,7 @@ pub fn undecided(c: anytype) !?struct { h.Expr, Refusal } {
         const g = slot.goal;
         const code: Code = switch (c.ts.get(g.pred)) {
             .is_trait => |p| if (p.trait == c.q.lang(.sized)) .type_annotations_needed else if (chosenBySelf(c, g.at, p)) .undecided_self else .undecided_bound,
-            .is_projection => .undecided_projection,
+            .is_projection, .const_has_type => .undecided_projection,
             else => .type_annotations_needed,
         };
         if (code == .undecided_bound) if (resultFirst(c, g.at)) |of_result| return .{ g.at, .{ .code = .undecided_projection, .left = of_result } };

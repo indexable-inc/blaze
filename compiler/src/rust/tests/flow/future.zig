@@ -159,6 +159,8 @@ test "rust.flow coroutine is Send when what it holds across a suspension is" {
         .{ "fn f(d:V) {send(async {let a=match two(V,Z(N(1))) {R::O(v)=>v, R::E(e)=>return look(&e)}; tick().await; use_(a)})}", 0 },
         .{ "fn f(d:V) {send(async {match two(V,Z(N(1))) {R::O(v)=>{tick().await; use_(v)}, R::E(e)=>use_(e)}})}", 277 },
         .{ "fn f(d:V) {send(async {match &two(V,Z(N(1))) {R::O(v)=>{tick().await; use_(v)}, R::E(e)=>use_(e)}})}", 277 },
+        .{ "fn f(d:V) {send(async {let r=two(L(1),2u8); match &r {R::E(e) if ok(e)=>tick().await, _=>{}} use_(r)})} fn ok<T>(x:&T)->bool{true}", 0 },
+        .{ "fn f(d:V) {send(async {let r=two(L(1),2u8); match &r {R::O(e) if ok(e)=>{tick().await; look(e)}, _=>{}} use_(r)})} fn ok<T>(x:&T)->bool{true}", 277 },
         .{ "fn f(d:V) {send(async {let a=match get().await {R::O(v)=>v, R::E(e)=>return use_(e)}; tick().await; use_(a)})}", 0 },
         .{ "fn f(d:V) {send(async {let a=get().await; use_(a); tick().await;})}", 0 },
         .{ "fn f(d:V) {send(async {get().await; tick().await;})}", 0 },

@@ -163,23 +163,61 @@ pub fn keys(a: A, plan: *const session.Plan, plan_keys: []const session.Key, at:
 
 /// The crate after all macros, without its comments and spaces.
 pub fn content(c: *const Crate) Key {
-    var h = Blake3.init(.{});
-    h.update(&c.included);
+    var h: Gathered = .{};
+    h.put(&c.included);
     for (c.sources()) |source| {
         const t = source.tokens;
-        h.update(std.mem.asBytes(&@as(u64, t.tags.len)));
-        h.update(std.mem.sliceAsBytes(t.tags));
+        h.put(std.mem.asBytes(&@as(u64, t.tags.len)));
+        h.put(std.mem.sliceAsBytes(t.tags));
         for (0..t.text.len()) |i| {
             const symbol = t.text.at(i);
             if (symbol == .empty) continue;
             const text = c.symbols.get(symbol);
-            h.update(std.mem.asBytes(&@as(u64, text.len)));
-            h.update(text);
+            h.put(std.mem.asBytes(&@as(u64, text.len)));
+            h.put(text);
         }
     }
-    var out: Key = undefined;
-    h.final(&out);
-    return out;
+    return h.end();
+}
+
+/// Blake3 takes many bytes at once far faster than the same ones word by word.
+const Gathered = struct {
+    h: Blake3 = .init(.{}),
+    held: [1 << 14]u8 = undefined,
+    len: usize = 0,
+
+    fn put(g: *Gathered, bytes: []const u8) void {
+        if (bytes.len > g.held.len - g.len) {
+            g.h.update(g.held[0..g.len]);
+            g.len = 0;
+            if (bytes.len > g.held.len) return g.h.update(bytes);
+        }
+        @memcpy(g.held[g.len..][0..bytes.len], bytes);
+        g.len += bytes.len;
+    }
+    fn end(g: *Gathered) Key {
+        g.h.update(g.held[0..g.len]);
+        var out: Key = undefined;
+        g.h.final(&out);
+        return out;
+    }
+};
+
+test "rust.check gathered bytes have the digest of the whole" {
+    const t = std.testing;
+    const all = try t.allocator.alloc(u8, 100_000);
+    defer t.allocator.free(all);
+    for (all, 0..) |*b, i| b.* = @truncate(i *% 31);
+    var g: Gathered = .{};
+    var at: usize = 0;
+    for ([_]usize{ 0, 1, 16_383, 1, 16_384, 0, 40_000, 7, 20_000 }) |n| {
+        g.put(all[at..][0..n]);
+        at += n;
+    }
+    g.put(all[at..]);
+    var want: Key = undefined;
+    Blake3.hash(all, &want, .{});
+    try t.expectEqual(want, g.end());
 }
 
 test "rust.check a stored verdict is found again, and a damaged one is not" {

@@ -4,6 +4,7 @@ const m = @import("model.zig");
 const manifest = @import("build_inputs.zig");
 const targets = @import("targets.zig");
 const toml = @import("toml.zig");
+const profile = @import("profile.zig");
 const A = std.mem.Allocator;
 const Io = std.Io;
 const S = m.S;
@@ -93,7 +94,7 @@ fn eq(x: S, y: S) bool {
     return std.mem.eql(u8, x, y);
 }
 
-fn within(base: S, dir: S) bool {
+pub fn within(base: S, dir: S) bool {
     return std.mem.startsWith(u8, dir, base) and (dir.len == base.len or path.isSep(dir[base.len]));
 }
 
@@ -101,6 +102,7 @@ pub const Workspace = struct {
     roots: []const m.Package,
     patches: []const m.Dep,
     dir: S,
+    profile: []const profile.Rule,
 };
 
 fn absolute(a: A, io: Io, dir: S) !S {
@@ -122,6 +124,11 @@ pub fn patches(a: A, io: Io, dir: S) ![]const m.Dep {
     return root.pathPatches(a);
 }
 
+/// What the manifest in `dir` says about the checks, whatever workspace is around it.
+pub fn profileOf(a: A, io: Io, dir: S) ![]const profile.Rule {
+    return profile.read(a, (try Document.open(a, io, dir)).tables);
+}
+
 pub fn load(a: A, io: Io, dir: S) ![]const m.Package {
     return (try read(a, io, dir)).roots;
 }
@@ -130,7 +137,7 @@ pub fn read(a: A, io: Io, dir: S) !Workspace {
     const d = try Document.open(a, io, try absolute(a, io, dir));
     const ws = try d.workspace(a, io);
     const root = ws orelse d;
-    return .{ .roots = try select(a, io, d, ws), .patches = try root.pathPatches(a), .dir = root.dir };
+    return .{ .roots = try select(a, io, d, ws), .patches = try root.pathPatches(a), .dir = root.dir, .profile = try profile.read(a, root.tables) };
 }
 
 fn select(a: A, io: Io, d: Document, ws: ?Document) ![]const m.Package {
@@ -231,6 +238,8 @@ test "rust.package workspace selection, inheritance and patches" {
         \\resolver = "2"
         \\[workspace.package]
         \\version = "1.2.3"
+        \\[profile.dev]
+        \\overflow-checks = false
         \\[patch.crates-io]
         \\item = { path = "parts/item" }
     });
@@ -251,6 +260,7 @@ test "rust.package workspace selection, inheritance and patches" {
     try t.expectEqualStrings(w.roots[0].dir, w.patches[0].path.?);
     const child = try read(a, io, w.roots[0].dir);
     try t.expectEqualStrings(root, child.dir);
+    try t.expectEqual(1, child.profile.len);
     try t.expectEqual(2, child.roots[0].resolver);
     try t.expectEqualStrings("1.2.3", (try single(a, io, w.roots[0].dir)).version);
 }

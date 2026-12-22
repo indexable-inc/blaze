@@ -93,7 +93,7 @@ pub fn body(a: A, ts: ty.Types, q: *Database.Worker, cache: *flows.Cache, d: Def
         break :blk try bodies.stored.checked(q, d);
     };
     const checked = switch (found.*) {
-        .body => |*b| b,
+        .body => |*b| try b.open(a),
         .fault => |f| return .{ .typed = f },
         .refused => |r| {
             try r.recall(q, prior);
@@ -344,11 +344,9 @@ pub fn program(a: A, backing: A, db: *Database, roots: []const Root, team: Team,
         keep.* = .init(a);
         l.* = .{ .q = db.worker(keep.allocator(), @intCast(i)), .keep = keep.allocator(), .scratch = .init(backing) };
         l.q.query_scratch = backing;
-        l.cache.wide = try .create(a);
         if (keeping) {
             l.reads = .{ .a = l.keep, .offsets = db.offsets, .below = if (db.base) |b| b.definitions.len else 0, .width = reuse.width };
             l.q.reads = &l.reads;
-            l.cache.sources = try .create(a, .wide);
         }
         try l.local.init(backing);
         l.ts = .{ .global = db.types.global, .local = &l.local };
@@ -381,6 +379,12 @@ pub fn program(a: A, backing: A, db: *Database, roots: []const Root, team: Team,
             break :blk some.items;
         } else every;
         if (ask == .body) report.checked += every.len - shared.defs.len;
+        // Only bodies ask a lane's solver. Filling its large tables costs more than an edit's few bodies.
+        if (ask == .body) for (lanes) |*l| {
+            const wide = shared.defs.len > 64 * lanes.len;
+            if (wide) l.cache.wide = try .create(a);
+            if (keeping) l.cache.sources = try .create(a, if (wide) .wide else .small);
+        };
         if (ask != .rule or db.indexed) team.each(shared.defs.len, &shared, func);
     }
     if (kept) |*k| {
