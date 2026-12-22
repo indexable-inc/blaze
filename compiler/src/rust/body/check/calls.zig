@@ -622,6 +622,9 @@ fn arguments(c: anytype, e: Expr, args: hir.Range(Expr), sig: T, receiver: bool,
     const inputs = all[@intFromBool(receiver) .. all.len - 1 - hidden];
     if (if (s.flags.variadic) args.len < inputs.len else args.len != inputs.len)
         return c.fault(e, if (s.flags.variadic) .variadic_argument_count else .argument_count, .err, .err);
+    // `Pin::set(value: P::Target)`: an argument can need the type that the projection has already.
+    if (c.ts.flags(sig).has_alias) for (inputs, c.ts.items(c.ts.get(sig).sig.tys)[@intFromBool(receiver)..][0..inputs.len]) |x, declared|
+        if (c.ts.tag(declared.term()) == .alias and c.ts.tag(c.table.shallow(x.term())) == .infer) break try solve(c, false);
     // The expected result only suggests argument types: the result itself
     // can still coerce, as `Box::new(f)` does for `Box<dyn Fn()>`.
     const hints = try c.a.alloc(T, inputs.len);

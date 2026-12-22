@@ -358,7 +358,7 @@ pub const Queue = struct {
                 try self.bind(own, depth);
                 return self.pool.statics.put(self.pool.allocator, d, self.pool.statics.get(own) orelse return error.GapForeignStatic);
             }
-            const name = try adapters.importName(self.a, self.q, owner, d);
+            const name = try adapters.importName(self.a, self.q, owner, d, self.out.target);
             return self.pool.foreignStatic(d, try self.out.module.internExternSym(self.a, name));
         }
         errdefer if (self.out.constant == Def.none) {
@@ -535,7 +535,7 @@ pub const Queue = struct {
             if (q.kind(owner) != .foreign_mod) return error.GapMethodDispatch;
             if (foreign_abi == null) return error.GapForeignAbi;
             if (has(q, f.def, "link_ordinal")) return error.GapForeignName;
-            break :blk try self.out.module.internExternSym(self.a, try adapters.importName(self.a, q, owner, f.def));
+            break :blk try self.out.module.internExternSym(self.a, try adapters.importName(self.a, q, owner, f.def, self.out.target));
         } else null;
         if (symbol != null and foreign_abi != null) {
             const id = std.math.cast(u32, self.foreign.items.len) orelse return error.TooManyInstances;

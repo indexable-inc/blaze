@@ -146,8 +146,9 @@ pub const Function = struct {
         return self.callArgsOf(i)[@intFromBool(self.insts.items(.ty)[i].isPair())..];
     }
 
-    pub fn pairSlot(self: *const Function, v: ValueId) bool {
-        return v < self.insts.len and self.insts.items(.op)[v] == .stack_alloc and self.insts.items(.lhs)[v] >= 16;
+    /// Whether `v` is a stack object that holds a result of type `ty`.
+    pub fn pairSlot(self: *const Function, v: ValueId, ty: IrType) bool {
+        return v < self.insts.len and self.insts.items(.op)[v] == .stack_alloc and self.insts.items(.lhs)[v] >= ty.byteWidth();
     }
 
     pub fn signature(self: *const Function) Signature {

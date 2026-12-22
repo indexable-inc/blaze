@@ -47,6 +47,7 @@ pub const Gap = error{
     GapAssemblyConstant,
     GapAssemblySymbol,
     GapAssemblyTarget,
+    GapAssemblyTargetFeature,
     GapAssert,
     GapAssertInstance,
     GapAssignmentPattern,

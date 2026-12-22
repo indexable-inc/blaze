@@ -689,11 +689,15 @@ pub fn indexFields(c: anytype, d: ids.Def, fs: []const ids.Def) ![]const ids.Def
 
 pub fn fieldIndex(c: anytype, d: ids.Def, fs: []const ids.Def, name: ids.Symbol) !?u32 {
     if (fs.len == 0 or c.q.name(fs[0]) != .empty) return c.field_index.get(.{ .owner = d, .name = name });
-    const word = c.q.text(name);
+    return numbered(c.q.text(name), fs.len);
+}
+
+/// The field of a tuple struct that a record literal or pattern calls `word`.
+pub fn numbered(word: []const u8, count: usize) ?u32 {
     if (word.len == 0 or (word.len > 1 and word[0] == '0')) return null;
     for (word) |ch| if (!std.ascii.isDigit(ch)) return null;
     const i = std.fmt.parseUnsigned(u32, word, 10) catch return null;
-    return if (i < fs.len) i else null;
+    return if (i < count) i else null;
 }
 
 pub fn fieldType(c: anytype, d: ids.Def, args: T) !T {
@@ -750,7 +754,7 @@ fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anye
         const subst = try calls.freshArgs(c, d);
         const raw = if (path.args.len != 0) try associated.explicit(c, e, d, subst, &path.args[0]) else subst;
         try associated.given(c, e, try types.fold.subst(c.ts, try c.q.typeOf(d), raw));
-        fixed = try fieldType(c, d, subst);
+        fixed = try c.table.resolve(try fieldType(c, d, subst));
         if (c.ts.tag(fixed.?) != .adt) return error.RecordAlias;
         d = c.ts.get(fixed.?).adt.def;
     }

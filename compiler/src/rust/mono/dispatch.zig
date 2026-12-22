@@ -13,6 +13,7 @@ const Solver = solving.solve.Solver(*Worker);
 const intrinsics = @import("intrinsics.zig");
 const Interface = @import("../code/virtual.zig").Interface;
 const callable = @import("callable.zig");
+const linked = @import("linked.zig");
 const Symbol = struct { name: ids.Symbol, kind: enum { hook, internal, exported } };
 
 /// `def` is none when the program defines the symbol twice.
@@ -243,7 +244,7 @@ pub const Dispatch = struct {
         var infer = solving.infer.Table.codegen(queue.scratch, ts);
         defer infer.deinit();
         var solver = Solver.init(queue.q, &infer, &queue.solve_cache, T.no_args);
-        const selected = try solving.select.resolveInstance(&solver, f.def, f.args);
+        const selected = try implementing(queue, &solver, f.def, f.args);
         const args = try queue.concrete(selected.args, T.no_args);
         const t = try ts.make(.{ .fn_def = .{ .def = selected.def, .args = args } });
         try self.resolved.put(queue.a, key, t);
@@ -494,6 +495,23 @@ fn registers(a: std.mem.Allocator, ts: ty.Types, signature: ty.Sig, opts: code.c
     return .{ .params = try a.dupe(ssa.IrType, result.params), .result = result.result, .convention = result.convention };
 }
 
+/// The body that a trait's method has for `args`. Where a macro that did not run may have made the impl,
+/// that no impl exists is not known.
+pub fn implementing(queue: anytype, solver: anytype, method: ids.Def, args: T) !solving.select.Instance {
+    return solving.select.resolveInstance(solver, method, args) catch |err| {
+        if (err != error.NoImplementingItem) return err;
+        const ts = queue.ts;
+        const tr = queue.q.parent(method) orelse return err;
+        const goal = try ts.make(.{ .is_trait = .{ .regions = 0, .trait = tr, .args = try @import("../types/query.zig").front(queue.q, ts, tr, args), .constness = .not, .polarity = .positive } });
+        const waits = try @import("../items/wf.zig").unexpanded(queue.q, ts, goal);
+        const name = if (waits) "GapUnexpandedMacro" else "NoImplementingItem";
+        queue.out.fault = try std.fmt.allocPrint(queue.a, "{s} {s}", .{ name, try intrinsics.typeName(queue, try ts.make(.{ .fn_def = .{ .def = method, .args = args } })) });
+        if (!waits) return err;
+        queue.out.step = .items;
+        return error.GapUnexpandedMacro;
+    };
+}
+
 pub fn thunk(a: std.mem.Allocator, ts: ty.Types, signature: ty.Sig, symbol: u32, opts: code.calls.Options) !ssa.Function {
     if (ts.tag(signature) != .sig) return error.InvalidSignature;
     const sig = ts.get(signature).sig;
@@ -512,7 +530,7 @@ pub fn thunk(a: std.mem.Allocator, ts: ty.Types, signature: ty.Sig, symbol: u32,
     // Both sides follow one convention, so every register passes through unread.
     var args: [ssa.MAX_PARAMS]ssa.ValueId = undefined;
     const pair = physical.result.isPair();
-    if (pair) args[0] = try b.stackAlloc(16, 16);
+    if (pair) args[0] = try b.stackAlloc(plan.slot(), 16);
     const forwarded = args[@intFromBool(pair)..][0..physical.params.len];
     for (forwarded, 0..) |*arg, i| arg.* = try b.param(@intCast(i));
     // The callee owns its argument area, so it gets a copy and not the caller's.
@@ -533,48 +551,12 @@ pub fn thunk(a: std.mem.Allocator, ts: ty.Types, signature: ty.Sig, symbol: u32,
     return b.finish();
 }
 
-/// The import spelling of a foreign item: `library!name` when its block links a framework.
-pub fn importName(a: std.mem.Allocator, q: *items.CrateDatabase.Worker, block: ids.Def, d: ids.Def) ![]const u8 {
+/// The import spelling of a foreign item: `library!name` when its block links a library.
+pub fn importName(a: std.mem.Allocator, q: *Worker, block: ids.Def, d: ids.Def, target: ?linked.Target) ![]const u8 {
     const name = try linkName(q, d);
     if (std.mem.findScalar(u8, name, '!') != null) return error.GapForeignName;
-    const framework = try linkedFramework(a, q, block) orelse return name;
-    return std.fmt.allocPrint(a, "/System/Library/Frameworks/{0s}.framework/{0s}!{1s}", .{ framework, name });
-}
-
-// A framework's install path follows from its name. Every other kind needs a library search.
-fn linkedFramework(a: std.mem.Allocator, q: *items.CrateDatabase.Worker, block: ids.Def) !?[]const u8 {
-    var result: ?[]const u8 = null;
-    for (q.attrs(block)) |place| {
-        const home = q.db.crates[block.crate];
-        const tree = &q.src(block, place).tree;
-        if (tree.tag(place.node) != .attr) continue;
-        const attr = tree.as(.attr, place.node);
-        const segments = tree.list(tree.as(.path, attr.path).segments);
-        if (segments.len != 1) continue;
-        const v = home.view(place.buffer);
-        if (!std.mem.eql(u8, v.word(@backingInt(tree.token(segments[0]))), "link")) continue;
-        var i = @backingInt(attr.args.start);
-        const end = @backingInt(attr.args.end);
-        if (result != null or end - i < 2 or v.tokens.tags[i] != .l_paren or v.mate[i] + 1 != end) return error.GapLinkedLibrary;
-        i += 1;
-        var name: ?[]const u8 = null;
-        var framework = false;
-        while (i + 1 < end) : (i += 4) {
-            if (i + 3 >= end or v.tokens.tags[i + 1] != .eq) return error.GapLinkedLibrary;
-            const value = try @import("../names/builtin.zig").decode(a, v, i + 2);
-            const key = v.word(i);
-            if (std.mem.eql(u8, key, "name")) {
-                name = value;
-            } else if (std.mem.eql(u8, key, "kind") and std.mem.eql(u8, value, "framework")) {
-                framework = true;
-            } else return error.GapLinkedLibrary;
-            if (i + 4 < end and v.tokens.tags[i + 3] != .comma) return error.GapLinkedLibrary;
-        }
-        const found = name orelse return error.GapLinkedLibrary;
-        if (!framework or found.len == 0 or std.mem.findAny(u8, found, "/!\x00") != null) return error.GapLinkedLibrary;
-        result = found;
-    }
-    return result;
+    const library = try linked.library(a, q, block, target) orelse return name;
+    return std.fmt.allocPrint(a, "{s}!{s}", .{ library, name });
 }
 
 pub fn linkName(q: *Worker, d: ids.Def) ![]const u8 {

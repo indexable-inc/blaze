@@ -565,7 +565,7 @@ const Lower = struct {
                     .trap => try b.appendSlice(a, "\x0f\x0b"),
                     .ret => {
                         if (c.f.ret_type.isPair()) {
-                            if (c.strict or !c.f.pairSlot(x.lhs)) return error.UnsupportedOp;
+                            if (c.strict or c.f.ret_type.parts() != 2 or !c.f.pairSlot(x.lhs, c.f.ret_type)) return error.UnsupportedOp;
                             const slot = c.loc[x.lhs];
                             if (slot.tag != .stack_obj) return error.UnsupportedOp;
                             if (c.f.ret_type != .pair64) {
@@ -609,7 +609,7 @@ const Lower = struct {
                     .call, .call_indirect, .syscall => {
                         const all = c.f.callArgsOf(i);
                         const pair = x.ty.isPair();
-                        if (pair and (x.op == .syscall or all.len == 0 or !c.f.pairSlot(all[0]))) return error.UnsupportedOp;
+                        if (pair and (x.op == .syscall or x.ty.parts() != 2 or all.len == 0 or !c.f.pairSlot(all[0], x.ty))) return error.UnsupportedOp;
                         const args = all[@intFromBool(pair)..];
                         if (x.op == .syscall) {
                             if (x.aux == ssa.SMULH) {

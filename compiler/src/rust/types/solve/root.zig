@@ -951,11 +951,31 @@ pub fn Solver(comptime Q: type) type {
             try goals.append(s.table.a, try s.ts.make(.{ .is_trait = .{ .trait = callable, .args = p.args, .regions = p.regions, .constness = .not, .polarity = .positive } }));
             return .{ .value = value, .expected = p.term.term() };
         }
+        /// `for<'a> <PhantomData<?E> as Seed<'a>>::Value == T`: what the only impl says for any one
+        /// lifetime names the variables. The goal itself stays, for all of them.
+        fn expandBound(s: *Self, written: Term, goals: *std.ArrayList(Term)) anyerror!?Expansion {
+            if (!s.ts.flags(written).has_infer) return null;
+            const owed = s.table.owed.items.len;
+            const had = goals.items.len;
+            const found = try s.expandOnly(try instantiate(s, written, true), goals) orelse return null;
+            if (found.value) |value| if (!try eq(s.table, found.expected, value)) return null;
+            goals.shrinkRetainingCapacity(had);
+            s.table.owed.shrinkRetainingCapacity(owed);
+            const now = try s.table.resolve(written);
+            // One that is still open would come back here forever.
+            if (s.ts.flags(now).has_infer) return null;
+            try goals.append(s.table.a, now);
+            return .{};
+        }
         fn expandOnly(s: *Self, written: Term, goals: *std.ArrayList(Term)) anyerror!?Expansion {
             const ts = s.ts;
             var g = written;
             var kind = ts.get(g);
             if (kind == .is_projection) if (try s.returned(kind.is_projection, goals)) |found| return found;
+            switch (kind) {
+                inline .is_trait, .is_projection => |p| if (p.regions != 0) return s.expandBound(written, goals),
+                else => {},
+            }
             const tr = switch (kind) {
                 .is_trait => |p| if (p.regions == 0 and p.polarity == .positive and p.constness == .not) p.trait else return null,
                 .is_projection => |p| if (p.regions == 0 and p.term.sort == .ty) s.q.parent(p.def) orelse return error.MissingProjectionParent else return null,
@@ -992,7 +1012,7 @@ pub fn Solver(comptime Q: type) type {
             switch (ts.tag(self)) {
                 .param, .placeholder, .dynamic => return null,
                 // Only an impl for all types fits one, and its own bounds come first, below.
-                .alias => if (ts.get(self).alias.kind != .opaque_ or s.q.langOf(tr) != null) return null,
+                .alias => if (ts.get(self).alias.kind != .opaque_ or s.q.langOf(tr) != null and s.q.langOf(tr) != .unsize) return null,
                 .adt => {},
                 // `n + x` with `x: u32` fits one impl, so a literal's `n` is that u32 and not
                 // the default. The language's own impls for `uN` take `uN` alone.
@@ -1003,7 +1023,7 @@ pub fn Solver(comptime Q: type) type {
                 // The language supplies impls that the index does not list.
                 else => |tag| if (s.q.langOf(tr)) |lang| switch (lang) {
                     .unsize, .index, .index_mut => {},
-                    .eq, .partial_ord, .add, .sub, .mul, .div, .rem, .bitand, .bitor, .bitxor, .shl, .shr => if (tag != .ref) return null,
+                    .deref, .eq, .partial_ord, .add, .sub, .mul, .div, .rem, .bitand, .bitor, .bitxor, .shl, .shr => if (tag != .ref) return null,
                     .add_assign, .sub_assign, .mul_assign, .div_assign, .rem_assign, .bitand_assign, .bitor_assign, .bitxor_assign, .shl_assign, .shr_assign => if (tag != .ref) return null,
                     else => return null,
                 },

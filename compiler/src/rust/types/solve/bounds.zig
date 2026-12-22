@@ -196,7 +196,59 @@ const Search = struct {
 };
 
 pub fn search(s: anytype, g: Term, t: Term) anyerror!?Result {
-    return lookup(s, g, t, s.env);
+    const found = try lookup(s, g, t, s.env) orelse return null;
+    const k = s.ts.get(g);
+    if (found.status != .yes or k != .is_trait or k.is_trait.polarity != .positive or s.ts.tag(t) != .dynamic) return found;
+    // A bound in scope answers for what it says.
+    if (s.env != Term.no_args) {
+        const snap = s.table.snapshot();
+        defer s.table.rollback(snap);
+        var m: Search = .{};
+        if (try m.visit(s, s.env, g) != null or m.choice != null) return found;
+    }
+    return try listed(s, k.is_trait.trait, t);
+}
+
+/// Whether what an object lists for the items of `tr` and its supertraits meets the bounds declared there:
+/// `dyn X<Y = str>` is no `X` where that has `type Y: Clone`.
+fn listed(s: anytype, tr: Def, t: Term) anyerror!Result {
+    const object_ = s.ts.get(t).dynamic;
+    for (s.ts.items(object_.preds)) |p| {
+        if (s.ts.tag(p.term()) != .exists_projection) continue;
+        const def = s.ts.get(p.term()).exists_projection.def;
+        if (!try above(s, tr, s.q.parent(def) orelse return error.MissingProjectionParent)) continue;
+        const own = s.ts.get(try root.instantiate(s, try existential(s, t, p.term(), object_.regions), true)).is_projection;
+        for (try s.q.itemBounds(def)) |bound| {
+            var k = s.ts.get(try root.instantiate(s, try fold.subst(s.ts, bound, own.args), true));
+            switch (k) {
+                inline .is_trait, .is_projection => |*b| {
+                    // Under its own name the item meets its bounds by declaration.
+                    const before = b.args;
+                    if ((try s.normalize(&b.args)).status != .yes or b.args == before) continue;
+                    if (comptime @hasField(@TypeOf(b.*), "term")) {
+                        var term = b.term.term();
+                        if ((try s.normalize(&term)).status != .yes) continue;
+                        b.term = .of(b.term.sort, term);
+                    }
+                },
+                .outlives_ty => |*b| if ((try s.normalize(&b.ty)).status != .yes) continue,
+                else => continue,
+            }
+            const r = try s.prove(try s.ts.make(k));
+            // A type still to be inferred must not keep the trait from choosing it.
+            if (r.status != .yes and r.status != .ambiguous) return r;
+        }
+    }
+    return root.yes;
+}
+
+fn above(s: anytype, tr: Def, super: Def) anyerror!bool {
+    if (tr == super) return true;
+    for (try s.q.superPredicates(tr)) |pred| {
+        const p = s.ts.get(pred);
+        if (p == .is_trait and p.is_trait.polarity == .positive and p.is_trait.trait != tr and try above(s, p.is_trait.trait, super)) return true;
+    }
+    return false;
 }
 
 fn lookup(s: anytype, g: Term, t: Term, env: Term) anyerror!?Result {
