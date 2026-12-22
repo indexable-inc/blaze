@@ -535,6 +535,13 @@ test "rust.body a binding has a known size" {
         .{ "fn f<X:P>(){let y:X::A;}", .unsatisfied_bound },
         .{ "fn f(){let y:[u8];}", .unsatisfied_bound },
         .{ "fn f(x:&dyn D){match *x{y=>{}}}", .unsatisfied_bound },
+        // What a closure takes and gives, and what an expression makes or overwrites.
+        .{ "fn f<X>(x:X){let c=|y:X|y; let s=S(1,2u8); let g:fn(u8,X)->S<X>=S;}", null },
+        .{ "fn f<X:?Sized>(x:&mut S<X>){x.0=1; let c=|y:&X|{};}", null },
+        .{ "fn f(){let c=|y:[u8]|{};}", .unsatisfied_bound },
+        .{ "fn f<X:?Sized>(){let c=|y:X|{};}", .unsatisfied_bound },
+        .{ "fn f(){let g:fn(u8,[u8])->S<[u8]>=S;}", .unsatisfied_bound },
+        .{ "fn f<X:?Sized>(x:&mut X,y:&X){*x=*y;}", .unsatisfied_bound },
     };
     var table: Table = .{ .after = decl };
     inline for (cases) |case| table.row(case[0], case[1]);
@@ -677,6 +684,14 @@ test "rust.body a closure is no part of its own signature or captures" {
     table.row("fn f(){let mut p=A{x:O::N,b:4}; let q=||u(&p.b); p.x=O::S(q);}", null);
     table.row("fn f(){let mut p=A{x:O::N,b:4}; let r=&p; let q=||{let s=r;}; p.x=O::S(q);}", .mismatched_types);
     table.row("fn f(){let r=5; let q=||u(&r); let p=A{x:O::S(q),b:4};}", null);
+    try table.end();
+}
+
+test "rust.body a goal that waits for itself has no end" {
+    var table: Table = .{ .after = " #[lang=\"sized\"] trait Sized{} struct Z; fn any<T>()->T{loop{}} fn ask<L:Tr<R>,R>(l:L,r:R){}" ++
+        " trait Tr<R>:Sized{type P:Tr<R,P=Self>;} trait In<L:Tr<R>,R>:Tr<R,P=<L::P as Tr<R>>::P>{} impl<L,R> In<L,R> for R where L:Tr<R>,R:Tr<R,P=<L::P as Tr<R>>::P>{} impl<L,R> Tr<R> for L where L:Tr<R>,R:In<L,R>{type P=R;}" };
+    table.row("fn f<X:Tr<Z,P=X>>(x:X){ask::<X,Z>(x,Z)}", null);
+    table.row("fn f(){ask::<_,Z>(1u8,Z)}", .endless_goal);
     try table.end();
 }
 

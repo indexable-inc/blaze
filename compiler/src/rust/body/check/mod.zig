@@ -483,7 +483,8 @@ pub fn Context(comptime Q: type) type {
             for (c.ty_nodes, c.b.ty_nodes) |v, origin|
                 if (try @import("../../items/object.zig").refused(c.q, c.a, c.ts, v, &seen) != null) return c.report(origin, .no_object, v, .err);
         }
-        /// A binding holds its value, so its type has a known size.
+        /// A binding holds its value, so its type has a known size. So does what a closure takes, gives and keeps, and what
+        /// an expression makes or overwrites.
         fn sizes(c: *C) !void {
             if (c.q.lang(.sized) == null) return;
             var proven: std.AutoHashMapUnmanaged(T, void) = .empty;
@@ -491,15 +492,29 @@ pub fn Context(comptime Q: type) type {
             defer calls.place(c, mark, c.b.value);
             var s = types.solve.Solver(Q).init(c.q, &c.table, c.cache, try calls.environment(c));
             for (c.b.locals, c.local_ty) |local, v| {
-                // `items/wf.zig` checks a function's, by `unsized_fn_params`. Nothing checks a closure's yet.
+                // `items/wf.zig` checks a function's, by `unsized_fn_params`.
                 if (local.kind == .param or local.kind == .self) continue;
-                switch (c.ts.get(v)) {
-                    .prim => |p| if (p != .str) continue,
-                    .ref, .ptr, .array, .fn_ptr, .fn_def, .closure, .arbitrary_int => continue,
-                    else => {},
-                }
                 try c.holds(&s, &proven, local.origin, v);
             }
+            for (c.b.exprs, c.expr_ty, c.b.expr_origins) |node, made, at| switch (node) {
+                .struct_ => try c.holds(&s, &proven, at, made),
+                .path => if (c.ts.tag(made) == .fn_def) {
+                    const f = c.ts.get(made).fn_def;
+                    if (c.q.kind(f.def) != .constructor) continue;
+                    const owner = try @import("associated.zig").constructorOwner(c.q, f.def);
+                    try c.holds(&s, &proven, at, try c.ts.make(.{ .adt = .{ .def = owner, .args = f.args } }));
+                },
+                .assign => |x| try c.holds(&s, &proven, c.b.expr_origins[@backingInt(x.lhs)], c.expr_ty[@backingInt(x.lhs)]),
+                .repeat => |x| try c.holds(&s, &proven, at, c.expr_ty[@backingInt(x.value)]),
+                .closure => |x| {
+                    const own = try c.lambda.get(x.def);
+                    const tys = c.ts.items(c.ts.field(own.signature.sig, .sig, .tys));
+                    for (x.params, tys[0..x.params.len]) |p, input| try c.holds(&s, &proven, c.b.pat_origins[@backingInt(p.pat)], input.term());
+                    try c.holds(&s, &proven, at, tys[tys.len - 1].term());
+                    for (own.captures) |cap| if (cap.mode == .by_value) try c.holds(&s, &proven, at, cap.ty);
+                },
+                else => {},
+            };
             // Nothing written and no value says that this type exists.
             for (c.bare_lets.items) |l| {
                 var w: Held = .{ .c = c, .s = &s, .proven = &proven, .at = c.b.pat_origins[@backingInt(l.pat)] };
@@ -507,6 +522,11 @@ pub fn Context(comptime Q: type) type {
             }
         }
         fn holds(c: *C, s: anytype, proven: *std.AutoHashMapUnmanaged(T, void), at: h.Origin, v: T) !void {
+            switch (c.ts.get(v)) {
+                .prim => |p| if (p != .str) return,
+                .ref, .ptr, .array, .fn_ptr, .fn_def, .closure, .arbitrary_int => return,
+                else => {},
+            }
             if ((try proven.getOrPut(c.a, v)).found_existing) return;
             const goal = try s.traitGoal(c.q.lang(.sized).?, try c.ts.list(&.{.of(.ty, v)}));
             const result = try s.prove(goal);

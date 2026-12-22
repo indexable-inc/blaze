@@ -261,6 +261,18 @@ pub const Waits = struct {
         try w.ready.append(a, i);
     }
 
+    /// Whether what `i` is for goes up for more than `limit` goals, or to `i` itself without a variable that could change it.
+    fn endless(w: *const Waits, i: u32, limit: usize) bool {
+        const pred = w.slots.items[i].goal.pred;
+        var left = limit;
+        var up = w.slots.items[i].goal.of;
+        while (up) |at| : (up = w.slots.items[at].goal.of) {
+            if (left == 0 or !pred.isLocal() and w.slots.items[at].goal.pred == pred) return true;
+            left -= 1;
+        }
+        return false;
+    }
+
     /// Whether an equal goal answers for this one from now on.
     fn repeats(w: *Waits, c: anytype, i: u32) !bool {
         const goal = w.slots.items[i].goal;
@@ -569,6 +581,7 @@ fn expand(c: anytype, s: anytype) !void {
         const mark = c.table.owed.items.len;
         defer if (g.owes) place(c, mark, g.at) else c.table.owed.shrinkRetainingCapacity(mark);
         const found = try s.expand(g.pred, &goals) orelse if (try s.split(g.pred, &goals)) solver.Expansion{} else continue;
+        if (w.endless(i, recursion.of(c.q))) return c.fault(g.at, .endless_goal, g.pred, .err);
         slot.ignores = c.table.owed.items.len != mark;
         slot.state = .done;
         w.live -= 1;

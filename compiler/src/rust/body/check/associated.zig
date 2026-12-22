@@ -386,7 +386,7 @@ pub fn path(c: anytype, e: Expr, p: *const hir.Path) anyerror!T {
     return result;
 }
 
-fn constructorOwner(q: anytype, def: Def) !Def {
+pub fn constructorOwner(q: anytype, def: Def) !Def {
     const variant = q.parent(def) orelse return error.ConstructorParent;
     return if (q.kind(variant) == .variant) q.parent(variant) orelse return error.VariantParent else variant;
 }
