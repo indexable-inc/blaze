@@ -2,6 +2,7 @@
 //! query worker: a body adds the types it owns, and the answer of every node
 //! is final once its batch settles, so instances share the walk.
 const std = @import("std");
+const IdMap = @import("../../map.zig").Map;
 const rust = @import("../../mod.zig");
 const row = @import("row.zig");
 const ty = rust.ty;
@@ -39,11 +40,11 @@ const Node = struct {
 };
 
 pub const Holding = struct {
-    ids: std.AutoHashMapUnmanaged(Ty, u32) = .empty,
+    ids: IdMap(Ty, u32) = .empty,
     nodes: std.ArrayList(Node) = .empty,
     list: std.ArrayList(Part) = .empty,
     /// Safe functions without a body. A value given to one never comes back.
-    sinks: std.AutoHashMapUnmanaged(Def, bool) = .empty,
+    sinks: IdMap(Def, bool) = .empty,
 
     pub fn find(h: *const Holding, t: Ty) ?u32 {
         const id = h.ids.get(t) orelse return null;

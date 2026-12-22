@@ -6,6 +6,7 @@
 //! a tree of the paths its body names; `rest` covers what no path names.
 //! Slots are numbered in preorder, so a subtree is a range.
 const std = @import("std");
+const IdMap = @import("../../map.zig").Map;
 const rust = @import("../../mod.zig");
 const holding = @import("holding.zig");
 const teardown = @import("teardown.zig");
@@ -27,7 +28,7 @@ pub const Facts = struct {
     residual: ?Def = null,
     teardown: teardown.Ways = .empty,
     /// Types with an impl of the teardown.
-    ends: std.AutoHashMapUnmanaged(Ty, void) = .empty,
+    ends: IdMap(Ty, void) = .empty,
 
     pub fn marked(f: Facts, t: Ty) bool {
         return if (f.types) |h| h.marked(t) else false;
@@ -73,7 +74,7 @@ pub const Facts = struct {
 };
 
 const Step = struct { variant: bool, index: u32 };
-const Children = std.AutoHashMapUnmanaged(struct { parent: u32, step: Step }, u32);
+const Children = IdMap(struct { parent: u32, step: Step }, u32);
 const Node = struct {
     type: u32,
     step: Step = .{ .variant = false, .index = 0 },

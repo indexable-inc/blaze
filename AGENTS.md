@@ -28,6 +28,7 @@ Future agents inherit your tools, not your effort. Spend now so that they do not
 |---|---|
 | `blaze know <path\|words>` | facts about an area |
 | `tools/land.sh "Title" body.md` | merge main in, gate, PR, merge |
+| `tools/fast.sh test FILTER...` or `ladder ROOT --rung=R` | the edit loop on a Mac: 4 s from an edit to an answer (LLVM: 35-50 s); once per Mac: `tools/zig-fast/build.sh` |
 | `zig build ladder -- DIR --rung=R` (in `compiler/`) | score the front end over real crates and group failures; unoptimised (20 s to build, whole library in 15 s), so use it after every edit |
 | `export PATH=<checkout>/tools/bin:$PATH` | `zig` that queues heavy builds machine-wide: four test builds (`HEAVY=n`), three `ladder` builds, one optimised build (`-Doptimize`) at a time |
 | `tools/join.sh BRANCH...` | merge branches one at a time, all tests after each; one that breaks a test is left out and named |
@@ -60,7 +61,7 @@ Future agents inherit your tools, not your effort. Spend now so that they do not
 
 ## Check (in `compiler/`)
 
-- Editing: `zig build check`; `zig build test -Dfilter=<topic>`. Full gate: `zig build gate` (tests, format, Linux and Windows checks in one parallel run); `land.sh` runs it, once.
+- Editing: `zig build check`; `tools/fast.sh test <topic>` (Mac), `zig build test -Dfilter=<topic>` elsewhere and for aarch64 code generation. Full gate: `zig build gate` (tests, format, Linux and Windows checks in one parallel run); `land.sh` runs it, once.
 - Codegen or kernels: + `zig build test-bench`. OS, install, release: + ReleaseFast.
 - CI: every PR, macOS + Linux + Windows. Draft PR = how to test a system you lack. Diff failures against `main`.
 - Rust code: `blaze`, never `cargo`; `rustc` only as an oracle. Native `blaze check`: exit 0 = checked, 1 = program errors, 2 = incomplete. [Focused runs](.agents/skills/blaze/SKILL.md#focus-a-run).

@@ -2,6 +2,7 @@
 //! loans when a region position occurs in it at all. A generic parameter
 //! cannot: its argument outlives the call.
 const std = @import("std");
+const IdMap = @import("../../map.zig").Map;
 const g = @import("../graph.zig");
 const ty = @import("../../types/ty.zig");
 const T = ty.Term;
@@ -10,7 +11,7 @@ pub const Shapes = struct {
     a: std.mem.Allocator,
     ts: ty.Types,
     b: *const g.Body,
-    known: std.AutoHashMapUnmanaged(T, bool) = .empty,
+    known: IdMap(T, bool) = .empty,
 
     pub fn holds(s: *Shapes, t: T) anyerror!bool {
         return s.walk(t, 0);

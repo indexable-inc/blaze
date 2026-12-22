@@ -203,7 +203,7 @@ pub const Types = struct {
         return self.global.allocator();
     }
 
-    fn words(self: Types, t: Term) []const u32 {
+    inline fn words(self: Types, t: Term) []const u32 {
         const id = @backingInt(t);
         return if (id & local_bit != 0) self.local.?.get(id & ~local_bit) else self.global.get(id);
     }
@@ -223,8 +223,10 @@ pub const Types = struct {
             inline else => |k| {
                 const P = @FieldType(Kind, @tagName(k));
                 if (P == Prim) return @unionInit(Kind, @tagName(k), @fromBackingInt(w[1]));
+                const names = comptime std.meta.fieldNames(P);
+                const fields = w[1..][0..names.len];
                 var out: P = undefined;
-                inline for (comptime std.meta.fieldNames(P), 1..) |name, i| @field(out, name) = @bitCast(@as([1]u32, .{w[i]}));
+                inline for (names, fields) |name, v| @field(out, name) = @bitCast(@as([1]u32, .{v}));
                 return @unionInit(Kind, @tagName(k), out);
             },
         }

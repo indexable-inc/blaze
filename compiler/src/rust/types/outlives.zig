@@ -3,6 +3,7 @@
 //! inference table (a rollback forgets it with the probe that made it), the
 //! body checker gives it a place, and `flow` has to pay it.
 const std = @import("std");
+const IdMap = @import("../map.zig").Map;
 const ty = @import("ty.zig");
 const fold = @import("fold.zig");
 const Def = @import("../ids.zig").Def;
@@ -103,7 +104,7 @@ fn Holds(comptime Q: type, comptime Closures: type) type {
         loan: bool = false,
         open: bool = false,
         depth: u32 = 0,
-        seen: std.AutoHashMapUnmanaged(Term, void) = .empty,
+        seen: IdMap(Term, void) = .empty,
 
         pub fn visit(w: *@This(), t: Term) anyerror!Term {
             if (w.loan) return t;
@@ -179,7 +180,7 @@ pub fn Evidence(comptime Q: type, comptime fields: bool) type {
         /// A projection could still hide evidence.
         hidden: bool = false,
         depth: u32 = 0,
-        seen: std.AutoHashMapUnmanaged(Term, void) = .empty,
+        seen: IdMap(Term, void) = .empty,
 
         pub fn visit(w: *@This(), t: Term) anyerror!Term {
             if (w.found or (try w.seen.getOrPut(w.ts.allocator(), t)).found_existing) return t;
