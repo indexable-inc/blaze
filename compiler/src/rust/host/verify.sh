@@ -18,6 +18,9 @@ cd src/rust/host
 zig build-obj -j2 -O ReleaseFast -fPIC -lc "$root/entry.zig" -femit-bin="$root/oracle.o"
 rustc +nightly-2026-11-15 -Ccodegen-units=1 -O --crate-type cdylib client.rs -Clink-arg="$root/oracle.o" -o "$root/client.dylib"
 )
+rustc +nightly-2026-11-15 -Ccodegen-units=1 --edition 2021 src/rust/host/program.rs -o "$root/program"
+zig build host-rustc -j2 -p "$root/tools"
+mv "$root/tools/bin/blaze-rustc" "$root/rustc"
 rustc +nightly-2026-11-15 -vV >"$root/version"
 export BLAZE_HOST_FIXTURE=$root
 export BLAZE_HOST_ZIG="$(command -v zig)"

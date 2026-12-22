@@ -46,11 +46,20 @@ pub const Output = struct {
     }
 };
 
+/// The image is an executable, not a library exporting blaze_entry. It may
+/// start one other executable, the compiler probe, under the same confinement.
+pub const Program = struct { rustc: ?S = null };
+
+/// The probe leaves the reason here when it cannot answer. A failed exit alone
+/// would read as "the compiler rejects this" and select the wrong branch.
+pub const probe_gap = ".blaze-probe-gap";
+
 pub const Runner = struct {
     io: std.Io,
     worker: S,
     diagnostic: S = "",
     reads: []const S = &.{},
+    program: ?Program = null,
 
     /// Trusted caller supplies canonical, private roots and a fresh output directory.
     pub fn run(self: *Runner, a: A, image: S, source: S, out: S, env: []const Env) !Output {
@@ -104,6 +113,15 @@ pub const Runner = struct {
             if (!std.mem.eql(u8, path, real)) return error.NonCanonicalHostPath;
             try args.append(a, path);
         }
+        if (self.program) |program| {
+            if (builtin.os.tag != .macos) return error.UnsupportedHostProgram;
+            try args.append(a, "+exec");
+            if (program.rustc) |path| {
+                self.diagnostic = path;
+                if (!std.fs.path.isAbsolute(path) or !std.mem.eql(u8, path, try std.Io.Dir.cwd().realPathFileAlloc(self.io, path, a))) return error.NonCanonicalHostPath;
+                try args.appendSlice(a, &.{ "+rustc", path });
+            }
+        }
         for ([_]S{ source, image, self.worker }) |path| {
             if (std.mem.eql(u8, path, out) or (std.mem.startsWith(u8, path, out) and std.fs.path.isSep(path[out.len]))) return error.OverlappingHostPaths;
         }
@@ -119,6 +137,7 @@ pub const Runner = struct {
         }
         for (env) |v| {
             if (v.name.len == 0 or v.name[0] == '/' or std.mem.findAny(u8, v.name, "=\x00") != null or std.mem.findScalar(u8, v.value, 0) != null) return error.InvalidScriptVariable;
+            if (self.program != null and std.mem.startsWith(u8, v.name, "DYLD_")) return error.InvalidScriptVariable;
             try args.append(a, try std.fmt.allocPrint(a, "{s}={s}", .{ v.name, v.value }));
         }
         var clean = std.process.Environ.Map.init(a);
@@ -126,6 +145,13 @@ pub const Runner = struct {
         self.diagnostic = self.worker;
         const launch = if (builtin.os.tag == .linux) @import("spawn.zig").run else std.process.run;
         const result = try launch(a, self.io, .{ .argv = args.items, .timeout = timeout, .environ_map = &clean, .stdout_limit = .limited(4 << 20), .stderr_limit = .limited(1 << 20) });
+        if (self.program != null) {
+            const gap = try std.fs.path.join(a, &.{ out, probe_gap });
+            if (std.Io.Dir.cwd().readFileAlloc(self.io, gap, a, .limited(4096))) |reason| {
+                self.diagnostic = reason;
+                return error.UnansweredCompilerProbe;
+            } else |err| if (err != error.FileNotFound) return err;
+        }
         self.diagnostic = result.stderr;
         switch (result.term) {
             .exited => |code| switch (code) {
@@ -158,6 +184,35 @@ test "rust.host runner requires explicit grants" {
     try std.testing.expectError(error.ExpectedHostImageSourceAndOutput, runner.run(std.testing.allocator, std.testing.io, &.{}));
 }
 
+test "rust.host confined program runs only itself and the probe" {
+    const t = std.testing;
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const root = t.environ.getPosix("BLAZE_HOST_FIXTURE") orelse return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rustc = try std.fs.path.join(a, &.{ root, "rustc" });
+    var runner = Runner{ .io = t.io, .worker = try std.fs.path.join(a, &.{ root, "worker" }), .program = .{ .rustc = rustc } };
+    const image = try std.fs.path.join(a, &.{ root, "program" });
+    const src = try std.fs.path.join(a, &.{ root, "src" });
+    const triple = "aarch64-apple-darwin";
+    const env = [_]Env{ .{ .name = "RUSTC", .value = rustc }, .{ .name = "HOST", .value = triple }, .{ .name = "TARGET", .value = triple }, .{ .name = "CASE", .value = "gap" } };
+    var outs: [2]S = undefined;
+    for (&outs, [_]S{ "program_out", "gap_out" }) |*out, name| {
+        out.* = try std.fs.path.join(a, &.{ root, name });
+        try std.Io.Dir.cwd().createDir(t.io, out.*, .default_dir);
+    }
+    const result = runner.run(a, image, src, outs[0], env[0..3]) catch |err| {
+        std.debug.print("{s}\n", .{runner.diagnostic});
+        return err;
+    };
+    try t.expectEqual(2, result.ordered.len);
+    try t.expect(std.mem.find(u8, result.stdout, "VERSION=1.102.0-nightly") != null);
+    try t.expectError(error.UnansweredCompilerProbe, runner.run(a, image, src, outs[1], &env));
+    try t.expect(std.mem.startsWith(u8, runner.diagnostic, "MissingProbeLibrary"));
+    try t.expectError(error.InvalidScriptVariable, runner.run(a, image, src, outs[0], &.{.{ .name = "DYLD_INSERT_LIBRARIES", .value = rustc }}));
+}
+
 test "rust.host supervised fixture" {
     const t = std.testing;
     if (builtin.os.tag != .macos) return error.SkipZigTest;
@@ -181,7 +236,7 @@ test "rust.host supervised fixture" {
     build.dependencies = &.{.{ .unit = 0, .extern_name = "helper" }};
     const units = [_]Unit{ helper, build };
     const keys = try modules.plan(a, t.io, &units, compiler, &.{ null, null });
-    const images = [_]?Image{ null, .{ .module_id = keys[1], .library = image, .reads = runner.reads, .source = src, .runtime = .{ .out_dir = out, .cargo = "/tools/build", .rustc_probe = "/tools/probe", .rustdoc = "/tools/docs", .jobs = 1, .debug_info = true, .opt_level = .@"0", .profile = .debug, .rustflags = &.{} } } };
+    const given = [_]?Image{ null, .{ .module_id = keys[1], .library = image, .reads = runner.reads, .source = src, .runtime = .{ .out_dir = out, .cargo = "/tools/build", .rustc_probe = "/tools/probe", .rustdoc = "/tools/docs", .jobs = 1, .debug_info = true, .opt_level = .@"0", .profile = .debug, .rustflags = &.{} } } };
     const Session = @import("../session.zig").Session;
     var target = script;
     target.target.kind = .lib;
@@ -189,7 +244,7 @@ test "rust.host supervised fixture" {
     var unused = build;
     unused.package.dir = "undeclared";
     const plan_units = [_]Unit{ helper, build, unused, target };
-    const plan_images = [_]?Image{ null, images[1], null, null };
+    const plan_images = [_]?Image{ null, given[1], null, null };
     var plan = try Session.Plan.init(a, &plan_units, 3);
     try plan.prepareHost(a, &cache, compiler, &plan_images);
     try plan.prepareHost(a, &cache, compiler, &plan_images);
@@ -262,6 +317,10 @@ test {
     _ = native_tool;
 }
 pub const modules = @import("modules.zig");
+pub const images = @import("images.zig");
+test {
+    _ = images;
+}
 test {
     _ = modules;
 }

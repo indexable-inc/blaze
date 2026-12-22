@@ -16,6 +16,18 @@ The compiler chooses the absolute trusted worker binary. Bind it to
 fresh private output directory. The supervisor spawns itself with a clean
 environment. The child confines itself before loading the library, including
 its initializers. Commands and arbitrary executables have no grant.
+
+`Image.program` marks an image that is an executable with `main` instead of a
+library. macOS only. The worker applies the same profile, then replaces itself
+with exactly that image. `Program.rustc` is the one other executable the script
+may start. Use the binary of `zig build host-rustc`: it inherits the sandbox and
+answers version and status-only requests with this front end. When it cannot
+answer, it leaves the reason in the output directory and the run fails with
+`UnansweredCompilerProbe`, because a script reads a failed status as "feature
+missing". The memory limit samples the script process, not its probes. A child
+that leaves the process group can outlive the script, still confined, until its
+CPU limit.
+
 Only use these workers with compiler fixtures pending platform validation.
 Windows requires a private copy and does not accept extra read roots.
 Mac monitors resident memory by sampling. It has no hard address-space cap.
@@ -65,5 +77,4 @@ A broker must validate requested paths against immutable grants, give Zig
 private scratch and cache directories, run the driver under separate
 confinement and collect the object and dependency file. Normalize header
 keys only after verifying access. Include the pin, target, ordered arguments,
-source and header content in artifact identity. The worker currently denies
-subprocesses. Neither tool has a live subprocess broker.
+source and header content in artifact identity. The native tool has no live subprocess broker.

@@ -113,6 +113,14 @@ fn parse(a: A, args: []const S, ctx: Context) !Options {
     return opts;
 }
 
+/// Every other request is answered without source or libraries.
+pub fn compiles(args: []const S) bool {
+    for (args) |arg| {
+        if (eql(arg, "--version") or eql(arg, "-V") or eql(arg, "-vV") or eql(arg, "-Vv") or std.mem.startsWith(u8, arg, "--print")) return false;
+    }
+    return true;
+}
+
 pub fn run(a: A, args: []const S, context: Context) !Result {
     if ((args.len == 1 and eql(args[0], "--print=sysroot")) or
         (args.len == 2 and eql(args[0], "--print") and eql(args[1], "sysroot")))
