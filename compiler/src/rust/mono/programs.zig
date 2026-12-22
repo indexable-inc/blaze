@@ -1,6 +1,6 @@
 //! Programs over the real library, smallest first. The run rung builds each
 //! with the pinned sources and with rustc and compares every output.
-const Program = struct { name: []const u8, body: []const u8 };
+pub const Program = struct { name: []const u8, body: []const u8 };
 
 /// Programs that call a published crate. Its code is not ours, so both
 /// executables run confined, print what they find and exit with zero. Printing
@@ -37,7 +37,9 @@ pub const packaged = [_]Packaged{
 };
 
 /// Std is linked, but only what `main` reaches becomes code.
-pub const head = "#![no_main]\n#![feature(specialization, core_intrinsics)]\n#![allow(incomplete_features, internal_features)]\n#[unsafe(no_mangle)] pub extern \"C\" fn main() -> i32 { run() }\n";
+pub const head = "#![no_main]\n#![feature(specialization, core_intrinsics, f16, f128)]\n#![allow(incomplete_features, internal_features)]\n#[unsafe(no_mangle)] pub extern \"C\" fn main(count: i32, _: *const *const u8) -> i32 { run() ^ (count - 1) }\n";
+/// The whole program as a person writes it: std's own start and `println!`.
+pub const hello = "fn main() { println!(\"hello\"); }\n";
 pub const all = [_]Program{
     .{ .name = "unwrap_or", .body = "fn get(x: Option<i32>) -> i32 { x.unwrap_or(3) } fn run() -> i32 { get(Some(40)) - get(None) }" },
     .{ .name = "wrapping", .body = "fn run() -> i32 { (u32::MAX.wrapping_add(8).wrapping_mul(3) ^ 5u32.wrapping_sub(6)) as i32 & 127 }" },
@@ -54,6 +56,20 @@ pub const all = [_]Program{
     \\}
     \\fn run() -> i32 {
     \\    (Of::<u32, 5>(1).both::<u8>() ^ Of::<u8, 2>(1).both::<u64>() << 1) as i32 & 127
+    \\}
+    },
+    .{ .name = "nested_const_fn", .body =
+    \\struct Of<T>(T);
+    \\impl<T> Of<T> {
+    \\    fn split<U>(&self) -> usize {
+    \\        const fn gcd(a: usize, b: usize) -> usize { if b == 0 { a } else { gcd(b, a % b) } }
+    \\        let gcd: usize = const { gcd(size_of::<T>(), size_of::<U>()) };
+    \\        gcd
+    \\    }
+    \\}
+    \\fn run() -> i32 {
+    \\    let (a, b, c) = unsafe { [1u8; 40].align_to::<u64>() };
+    \\    (Of([0u32; 3]).split::<u64>() * 3 ^ a.len() + b.len() * 8 + c.len()) as i32
     \\}
     },
     .{ .name = "checked", .body = "fn get(x: Option<u32>) -> i32 { match x { Some(v) => v as i32, None => 50 } } fn run() -> i32 { get(7u32.checked_add(8)) + get(u32::MAX.checked_add(1)) }" },
@@ -267,6 +283,60 @@ pub const all = [_]Program{
     \\const EVALUATED: u32 = hash();
     \\fn run() -> i32 { let h = hash(); if h != EVALUATED { return 1; } ((h ^ h >> 8 ^ h >> 16 ^ h >> 24) & 255) as i32 }
     },
+    .{ .name = "raw_equal", .body =
+    \\use core::intrinsics::raw_eq;
+    \\/// Counts the bytes whose change is seen.
+    \\const fn seen<const N: usize>() -> i32 {
+    \\    let (mut x, y) = ([7u8; N], [7u8; N]);
+    \\    let mut n = if unsafe { raw_eq(&x, &y) } { 1 } else { 0 };
+    \\    let mut i = 0;
+    \\    while i < N {
+    \\        unsafe { *x.as_mut_ptr().add(i) = 9; }
+    \\        if unsafe { !raw_eq(&x, &y) } { n += 1; }
+    \\        unsafe { *x.as_mut_ptr().add(i) = 7; }
+    \\        i += 1;
+    \\    }
+    \\    n
+    \\}
+    \\const KNOWN: i32 = seen::<0>() + seen::<7>() + seen::<64>() + seen::<77>();
+    \\fn run() -> i32 {
+    \\    let live = seen::<0>() + seen::<7>() + seen::<64>() + seen::<77>() + seen::<80>();
+    \\    let arrays = [1u32, 2, 3] == [1, 2, 3] && [1u64; 3] != [1, 1, 2];
+    \\    (live ^ KNOWN << 1 ^ arrays as i32) & 127
+    \\}
+    },
+    .{ .name = "wide_constants", .body =
+    \\const WORDS: &[u16] = &[300, 5, 70];
+    \\const RAW: *const [u16] = WORDS;
+    \\const SHOWN: &dyn Fn(u32) -> u32 = &twice;
+    \\fn twice(x: u32) -> u32 { x * 2 + 1 }
+    \\fn run() -> i32 {
+    \\    let bytes = "wide" as *const str as *const [u8];
+    \\    let words = WORDS as *const [u16];
+    \\    let thin = WORDS as *const [u16] as *const u16;
+    \\    let sum = unsafe { (&*bytes).len() as u32 ^ (*thin) as u32 ^ (*words)[2] as u32 };
+    \\    ((sum ^ SHOWN(9) ^ (RAW.len() + size_of_val(WORDS)) as u32) & 127) as i32
+    \\}
+    },
+    .{ .name = "hidden", .body =
+    \\trait Weigh { fn weigh(&self) -> u32; }
+    \\static mut ENDED: u32 = 0;
+    \\struct Held(u32);
+    \\impl Weigh for Held { fn weigh(&self) -> u32 { self.0 * 3 } }
+    \\impl Drop for Held { fn drop(&mut self) { unsafe { ENDED += self.0; } } }
+    \\struct Two<A, B>(A, B);
+    \\impl<A: Weigh, B: Weigh> Weigh for Two<A, B> { fn weigh(&self) -> u32 { self.0.weigh() ^ self.1.weigh() << 1 } }
+    \\fn held(n: u32) -> impl Weigh { Held(n) }
+    \\/// Hides a type that another function hides, beside one of its own parameter.
+    \\fn two<T: Weigh>(n: u32, x: T) -> impl Weigh { Two(held(n), x) }
+    \\fn steps(n: u32) -> impl Iterator<Item = u32> { (0..n).step_by(2) }
+    \\fn pairs(n: u32) -> impl Iterator<Item = (u32, u32)> { steps(n).zip((0..n).skip(1).step_by(2)) }
+    \\fn run() -> i32 {
+    \\    let mut n = { let x = two(2, two(5, Held(1))); held(4); x.weigh() };
+    \\    for (a, b) in pairs(9) { n = n.wrapping_mul(5) ^ a ^ b << 2; }
+    \\    ((n ^ n >> 9 ^ unsafe { ENDED } << 1) & 127) as i32
+    \\}
+    },
     .{ .name = "atomics", .body =
     \\use core::intrinsics::{self as raw, AtomicOrdering as AO};
     \\trait Word: Copy { fn of(n: i32) -> Self; fn bits(self) -> u32; }
@@ -335,5 +405,79 @@ pub const all = [_]Program{
     \\impl Leaf for u8 { fn leaf(&self) -> i32 { 11 } }
     \\fn sum(x: &dyn Leaf) -> i32 { x.root() + x.twice() * 3 + x.left() * 5 + x.leaf() * 7 + Pick::<u8>::pick(x, 90) as i32 * 9 + Pick::<i32>::pick(x, 60) * 11 }
     \\fn run() -> i32 { (sum(&9i32) * 13 + sum(&6u8)) & 255 }
+    },
+    .{ .name = "object_casts", .body =
+    \\trait First { fn one(&self) -> i32; fn two(&self) -> i32; }
+    \\trait Second: First { fn three(&self) -> i32; }
+    \\impl First for u8 { fn one(&self) -> i32 { *self as i32 } fn two(&self) -> i32 { *self as i32 * 3 } }
+    \\impl First for u16 { fn one(&self) -> i32 { 1 } fn two(&self) -> i32 { 2 } }
+    \\impl Second for u8 { fn three(&self) -> i32 { *self as i32 * 7 } }
+    \\fn plain(x: &(dyn First + Send + Sync)) -> &dyn First { x }
+    \\fn up(x: &dyn Second) -> &dyn First { x }
+    \\const SIZE: usize = { let x: &(dyn First + Send) = &5u16; let p = x as *const (dyn First + Send) as *const dyn First; let y: &dyn First = x; unsafe { size_of_val(&*p) + align_of_val(y) } };
+    \\fn run() -> i32 {
+    \\    let mut n = 6u8;
+    \\    let near = plain(&9u8);
+    \\    let raw = &mut n as *mut u8 as *mut (dyn First + Send) as *const (dyn First + Send) as *const dyn First;
+    \\    let far = up(&4u8);
+    \\    near.one() ^ unsafe { (*raw).two() * 2 } ^ (far.two() * 5) ^ SIZE as i32
+    \\}
+    },
+    .{ .name = "upcasts", .body =
+    \\trait Root { fn root(&self) -> i32; }
+    \\trait Left: Root { fn left(&self) -> i32; }
+    \\trait Pick<T> { fn pick(&self, x: T) -> T; }
+    \\trait Right: Root + Pick<i32> { fn right(&self) -> i32; }
+    \\trait Leaf: Left + Right { fn leaf(&self) -> i32; }
+    \\trait Marked: Send + Leaf {}
+    \\struct Item(i32, u64);
+    \\impl Root for Item { fn root(&self) -> i32 { self.0 } }
+    \\impl Left for Item { fn left(&self) -> i32 { self.0 ^ 3 } }
+    \\impl Pick<i32> for Item { fn pick(&self, x: i32) -> i32 { x ^ self.0 << 1 } }
+    \\impl Right for Item { fn right(&self) -> i32 { self.0 ^ 5 } }
+    \\impl Leaf for Item { fn leaf(&self) -> i32 { self.0 ^ 9 } }
+    \\impl Marked for Item {}
+    \\impl Drop for Item { fn drop(&mut self) { unsafe { DROPPED = DROPPED * 5 + self.0 } } }
+    \\static mut DROPPED: i32 = 0;
+    \\fn root(x: &dyn Root) -> i32 { x.root() + size_of_val(x) as i32 }
+    \\fn pick(x: &dyn Pick<i32>) -> i32 { x.pick(33) + align_of_val(x) as i32 }
+    \\fn right(x: &dyn Right) -> i32 { x.right() * 3 + root(x) * 5 + pick(x) * 7 }
+    \\fn left(x: &(dyn Left + Sync)) -> i32 { x.left() * 11 + root(x) * 13 }
+    \\fn end(x: *mut dyn Right) { unsafe { core::ptr::drop_in_place(x as *mut dyn Pick<i32>) } }
+    \\fn run() -> i32 {
+    \\    let mut item = core::mem::ManuallyDrop::new(Item(6, 1));
+    \\    let x: &(dyn Marked + Sync) = &*item;
+    \\    let mut h = right(x) * 17 + x.leaf();
+    \\    h = h * 3 + right(x as &dyn Leaf) + pick(x) + root(x);
+    \\    let y: &(dyn Left + Sync) = &*item;
+    \\    h = h * 3 + left(y);
+    \\    let z: &mut dyn Marked = &mut *item;
+    \\    end(z);
+    \\    (h ^ unsafe { DROPPED }) & 255
+    \\}
+    },
+    .{ .name = "wide_floats", .body =
+    \\extern "C" fn pass(a: f128, b: f64, c: f128) -> f128 { a - c * b as f128 }
+    \\fn mix(h: u64, x: u64) -> u64 { (h ^ x).wrapping_mul(0x100000001b3) }
+    \\fn quad(mut h: u64, a: f128, b: f128) -> u64 {
+    \\    for x in [a + b, a - b, a * b, a / b, a % b, -a, pass(a, 0.75, b)] { let n = x.to_bits(); h = mix(mix(h, n as u64), (n >> 64) as u64); }
+    \\    h = mix(h, (a < b) as u64 | ((a == b) as u64) << 1 | ((a >= b) as u64) << 2 | ((a != a) as u64) << 3);
+    \\    mix(mix(mix(h, a as i32 as u64), a as u64), (a as f64).to_bits() ^ (b as f32).to_bits() as u64)
+    \\}
+    \\fn half(mut h: u64, a: f16, b: f16) -> u64 {
+    \\    for x in [a + b, a - b, a * b, a / b, a % b, -a] { h = mix(h, x.to_bits() as u64); }
+    \\    h = mix(h, (a < b) as u64 | ((a == b) as u64) << 1 | ((a > b) as u64) << 2);
+    \\    mix(mix(mix(h, a as i32 as u64), a as u8 as u64), (a as f64).to_bits() ^ (b as f128).to_bits() as u64)
+    \\}
+    \\fn run() -> i32 {
+    \\    let mut h = 7;
+    \\    for i in 1..9i32 {
+    \\        let x = i as f128 * 1.375e9 - 3.0e9; let y = (i * 7 - 20) as f128 / 3.0;
+    \\        h = quad(h, x, y);
+    \\        h = half(h, i as f16 * 12.5 - 40.0, y as f16);
+    \\        h = mix(h, ((u64::MAX - i as u64) as f128).to_bits() as u64);
+    \\    }
+    \\    ((h ^ h >> 32 ^ h >> 48) & 255) as i32
+    \\}
     },
 };

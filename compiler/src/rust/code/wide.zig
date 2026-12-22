@@ -9,6 +9,7 @@ const V = ssa.ValueId;
 const wide = lower.wide;
 const binary = lower.binary;
 const places = @import("places.zig");
+const floats = @import("floats.zig");
 const values = @import("values.zig");
 pub const Pair = struct { lo: V, hi: V };
 
@@ -93,7 +94,11 @@ pub fn value(c: *Context, r: graph.Rvalue, signed: bool) !Pair {
             }
         },
         .cast => |x| {
-            if (x.kind == .float_to_int) return @import("floats.zig").toWide(c, x.value, signed);
+            if (x.kind == .float_to_int) {
+                const from = try c.operandType(x.value);
+                if (floats.kind(from) == null) return error.InvalidFloatType;
+                return (try floats.toInt(c, try c.operand(x.value), x.ty)).pair;
+            }
             if (x.kind == .expose_address) {
                 try @import("places.zig").thinWith(c.ts, try c.operandType(x.value), c.records);
                 return .{ .lo = try @import("floats.zig").bits(b, try c.operand(x.value), .u64), .hi = try b.constU64(0) };

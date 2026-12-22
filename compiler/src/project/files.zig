@@ -1,0 +1,116 @@
+//! The only way from a source path to its bytes: a file outside the given directories is refused.
+const std = @import("std");
+const Io = std.Io;
+const A = std.mem.Allocator;
+const S = []const u8;
+const path = std.fs.path;
+const now = @import("../accel/platform.zig").now;
+const Meter = @import("../fast/meter.zig").Meter;
+const Session = @import("../rust/session.zig").Session;
+const WorkPool = @import("../fast/work_pool.zig").WorkPool;
+
+pub const Reader = struct {
+    io: Io,
+    /// Directories that sources may lie in. Files that build scripts generated have one too.
+    roots: []const S,
+
+    pub fn contains(self: Reader, file: []const u8) bool {
+        for (self.roots) |dir| {
+            if (file.len > dir.len and std.mem.startsWith(u8, file, dir) and path.isSep(file[dir.len])) return true;
+        }
+        return false;
+    }
+
+    pub fn canonical(self: Reader, a: A, file: []const u8) ![]const u8 {
+        if (std.mem.indexOfScalar(u8, file, 0) != null or !path.isAbsolute(file)) return error.InvalidPath;
+        const clean = try path.resolveAlloc(a, &.{file});
+        if (!self.contains(clean)) return error.OutsideSourceRoot;
+        const real = try Io.Dir.cwd().realPathFileAlloc(self.io, file, a);
+        if (!self.contains(real)) return error.OutsideSourceRoot;
+        return real;
+    }
+
+    pub fn read(a: A, file: []const u8) anyerror![]const u8 {
+        const self = current orelse return error.NoSourceRoot;
+        const real = try self.canonical(a, file);
+        const cwd = Io.Dir.cwd();
+        const stat = try cwd.statFile(self.io, real, .{ .follow_symlinks = false });
+        if (stat.kind != .file) return error.NotRegularFile;
+        return cwd.readFileAlloc(self.io, real, a, .limited(64 << 20));
+    }
+};
+
+// The file callback has no context parameter. One synchronous build owns
+// the callback on a worker, and no result retains it.
+threadlocal var current: ?Reader = null;
+
+/// Readies a thread of `Session.Plan.all`.
+const Entry = struct {
+    reader: Reader,
+    pub fn enter(e: Entry) void {
+        current = e.reader;
+    }
+    pub fn leave(_: Entry) void {
+        current = null;
+    }
+};
+
+/// Sets the root for `Reader.read` on this thread and returns the previous one.
+pub fn enter(reader: ?Reader) ?Reader {
+    defer current = reader;
+    return current;
+}
+
+/// Builds every crate that the plan needs, in the plan's order when there is no pool.
+/// Returns the instructions that took; with a pool, also whatever else the process did meanwhile.
+pub fn build(plan: *Session.Plan, front: *Session, reader: Reader, pool: ?*WorkPool) !u64 {
+    const total = Meter.start(if (pool == null) .thread else .process);
+    const previous = enter(reader);
+    defer current = previous;
+    if (pool) |p| {
+        try plan.all(front, p, Reader.read, Entry{ .reader = reader });
+        // This thread took part too, and left with no reader.
+        current = reader;
+    }
+    while (true) {
+        const start = now();
+        const meter = Meter.start(.thread);
+        _ = try plan.next(front, Reader.read) orelse return total.spent();
+        const ns = &plan.ns[plan.cursor - 1];
+        if (ns.* != 0) continue;
+        ns.* = @max(1, now() - start);
+        plan.instructions[plan.cursor - 1] = meter.spent();
+    }
+}
+
+pub fn hasFile(io: Io, file: []const u8) !bool {
+    const stat = Io.Dir.cwd().statFile(io, file, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    return stat.kind == .file;
+}
+
+/// Published sources, their index and the outputs of their build scripts.
+pub fn corpus(a: A) !S {
+    const home = std.mem.span(@import("../store/os_fast.zig").getenv("HOME") orelse return error.MissingHome);
+    return path.join(a, &.{ home, ".blaze", "corpus" });
+}
+
+test "rust.names reads only below the given roots" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(t.io, "inside");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "inside/lib.rs", .data = "mod a;" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "outside", .data = "" });
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const base = try tmp.dir.realPathFileAlloc(t.io, "inside", a);
+    current = .{ .io = t.io, .roots = &.{base} };
+    defer current = null;
+    try t.expectEqualStrings("mod a;", try Reader.read(a, try path.join(a, &.{ base, "lib.rs" })));
+    try t.expectError(error.OutsideSourceRoot, Reader.read(a, try path.join(a, &.{ base, "..", "outside" })));
+    try t.expectError(error.FileNotFound, Reader.read(a, try path.join(a, &.{ base, "missing.rs" })));
+}

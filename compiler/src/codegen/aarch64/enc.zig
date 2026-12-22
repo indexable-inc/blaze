@@ -369,6 +369,17 @@ pub inline fn fmovGprToD(vd: u5, rn: u5) u32 {
 pub inline fn fmovDToGpr(rd: u5, vn: u5) u32 {
     return 0x9E66_0000 | (@as(u32, vn) << 5) | rd;
 }
+/// The upper 64 bits of a vector register. The lower ones stay.
+pub inline fn fmovGprToHigh(vd: u5, rn: u5) u32 {
+    return 0x9EAF_0000 | (@as(u32, rn) << 5) | vd;
+}
+pub inline fn fmovHighToGpr(rd: u5, vn: u5) u32 {
+    return 0x9EAE_0000 | (@as(u32, vn) << 5) | rd;
+}
+pub const Precision = enum(u2) { single = 0, double = 1, half = 3 };
+pub inline fn fcvt(vd: u5, to: Precision, vn: u5, from: Precision) u32 {
+    return 0x1E22_4000 | (@as(u32, @backingInt(from)) << 22) | (@as(u32, @backingInt(to)) << 15) | (@as(u32, vn) << 5) | vd;
+}
 pub inline fn faddD(vd: u5, vn: u5, vm: u5) u32 {
     return 0x1E60_2800 | (@as(u32, vm) << 16) | (@as(u32, vn) << 5) | vd;
 }

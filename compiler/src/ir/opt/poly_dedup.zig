@@ -98,6 +98,10 @@ pub fn deduplicateModule(a: Allocator, module: *ssa.Module, options: Options) !R
         if (entry.callee >= funcs.len) return error.InvalidFunctionReference;
         pinned[entry.callee] = true;
     }
+    for (module.data_pointers.items) |p| if (p.target == .function) {
+        if (p.target.function >= funcs.len) return error.InvalidFunctionReference;
+        pinned[p.target.function] = true;
+    };
     for (funcs) |*f| {
         var edges = Edges{ .ops = f.insts.items(.op) };
         while (edges.next(true)) |index| {
@@ -109,6 +113,9 @@ pub fn deduplicateModule(a: Allocator, module: *ssa.Module, options: Options) !R
 
     const result = try fold(a, module, pinned, options.code_sizes, null, null, null);
     for (module.vtable_entries.items) |*entry| entry.callee = result.aliases[entry.callee];
+    for (module.data_pointers.items) |*p| if (p.target == .function) {
+        p.target.function = result.aliases[p.target.function];
+    };
     return result;
 }
 
