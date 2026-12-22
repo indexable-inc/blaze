@@ -118,6 +118,7 @@ pub fn Constraints(comptime Q: type) type {
         budget: u32 = 1 << 16,
         /// Some promise is missing. A failure is then no proof that the body is wrong.
         vague: bool = false,
+        living: bool = false,
         guess: bool = false,
         at: @FieldType(g.BlockInfo, "origin"),
         /// The caller's lifetime behind what a closure captured.
@@ -195,7 +196,7 @@ pub fn Constraints(comptime Q: type) type {
         fn hides(k: ty.Kind) bool {
             return switch (k) {
                 .closure, .coroutine, .coroutine_closure => true,
-                .alias => |v| v.kind == .opaque_,
+                // The arguments of an opaque type name every lifetime that it captures.
                 else => false,
             };
         }
@@ -446,9 +447,33 @@ pub fn Constraints(comptime Q: type) type {
                     try s.positions(x.args, .exact, list, depth);
                     try s.positions(x.term.term(), .exact, list, depth);
                 },
-                inline .alias, .fn_def, .closure, .coroutine, .coroutine_closure, .exists_trait, .ct_unevaluated => |x| try s.positions(x.args, .exact, list, depth),
+                .alias => |x| {
+                    if (s.living and x.kind != .free) if (try s.only(try s.lasts(t))) |r| {
+                        if (r != static) try list.append(s.a, .{ .node = r, .way = .exact });
+                        return;
+                    };
+                    try s.positions(x.args, .exact, list, depth);
+                },
+                inline .fn_def, .closure, .coroutine, .coroutine_closure, .exists_trait, .ct_unevaluated => |x| try s.positions(x.args, .exact, list, depth),
                 else => {},
             }
+        }
+        /// The lifetimes that must hold while a value of this type can be used. `impl Tr + 'a` is
+        /// valid for all of `'a` whatever it captures.
+        pub fn live(s: *S, t: T) ![]const Position {
+            s.living = true;
+            defer s.living = false;
+            return s.all(t);
+        }
+        fn only(s: *S, regions: []const T) !?Node {
+            var one: ?Node = null;
+            for (regions) |r| {
+                const n = try s.free(r);
+                if (n == static) return n;
+                if (one != null and one.? != n) return null;
+                one = n;
+            }
+            return one;
         }
         pub fn all(s: *S, t: T) ![]const Position {
             var list: std.ArrayList(Position) = .empty;
@@ -1229,30 +1254,9 @@ pub fn Constraints(comptime Q: type) type {
             const sig: Sig = .{ .inputs = items[0 .. items.len - 1], .output = items[items.len - 1].term() };
             // The caller owes that every type in the signature is well formed.
             for (items) |x| try s.formed(x.term(), depth);
-            var lumps: Lumps = .{ .s = s };
-            _ = try lumps.visit(sig.output);
-            const before = s.guess;
-            defer s.guess = before;
-            s.guess = true;
-            for (lumps.list.items) |n| {
-                for (sig.inputs) |x| for (try s.all(x.term())) |p| {
-                    try s.edge(p.node, n);
-                    if (p.way != .co) try s.edge(n, p.node);
-                };
-                for (try s.all(t)) |p| try s.both(p.node, n);
-            }
-            if (hides_all and lumps.list.items.len == 0) try s.lose(&.{ terms, t });
+            if (hides_all and s.ts.tag(sig.output) != .alias) try s.lose(&.{ terms, t });
             return sig;
         }
-        const Lumps = struct {
-            s: *S,
-            list: std.ArrayList(Node) = .empty,
-            pub fn visit(w: *Lumps, t: T) anyerror!T {
-                const k = w.s.ts.get(t);
-                if (k == .alias) if (try w.s.lump(k)) |n| try w.list.append(w.s.a, n);
-                return fold.mapChildren(w.s.ts, t, w);
-            }
-        };
         /// Arguments arrive as one tuple.
         fn pass(s: *S, tuple: T, sig: Sig) !void {
             const k = s.ts.get(tuple);
