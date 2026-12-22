@@ -251,7 +251,7 @@ test "rust.code by-value array parameters and indirect returns share no writable
 const eval = @import("eval.zig");
 const Copy = @FieldType(g.Statement, "copy_nonoverlapping");
 
-fn element(ts: ty.Types, table: ?*const places.records_api.Table, t: ty.Ty) !ty.Ty {
+pub fn element(ts: ty.Types, table: ?*const places.records_api.Table, t: ty.Ty) !ty.Ty {
     if (ts.tag(t) != .ptr) return error.ExpectedRawPointer;
     const elem = try places.pointee(ts, t);
     if (@import("slices.zig").fat(ts, table, t)) return error.GapUnsizedElement;

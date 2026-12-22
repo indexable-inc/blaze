@@ -8,8 +8,8 @@ const Program = struct { name: []const u8, body: []const u8 };
 pub const Packaged = struct { package: []const u8, extern_name: []const u8, body: []const u8 };
 pub const put =
     \\unsafe extern "C" { fn putchar(c: i32) -> i32; }
-    \\fn digit(n: &mut i32, unit: i32) { let mut c = 48; while *n >= unit { *n = n.wrapping_sub(unit); c = 1i32.wrapping_add(c); } unsafe { putchar(c); } }
-    \\fn put(mut n: i32) { digit(&mut n, 100); digit(&mut n, 10); digit(&mut n, 1); unsafe { putchar(10); } }
+    \\fn digit(n: i32) { let d = n & 15; unsafe { putchar(if d < 10 { 48i32.wrapping_add(d) } else { 87i32.wrapping_add(d) }); } }
+    \\fn put(mut n: i32) { let mut i = 8; while i != 0 { i = i32::wrapping_sub(i, 1); n = n.rotate_left(4); digit(n); } unsafe { putchar(10); } }
     \\
 ;
 pub const packaged = [_]Packaged{
@@ -74,7 +74,7 @@ pub const all = [_]Program{
     \\    }
     \\    $h = $h.wrapping_mul(31) ^ (0 as $t).leading_zeros() ^ (0 as $t).trailing_zeros() << 9;
     \\})* } }
-    \\const fn hash() -> u32 { let mut h = 7u32; mix!(h: u8, i8, u16, i16, u32, i32, u64, i64, usize); h }
+    \\const fn hash() -> u32 { let mut h = 7u32; mix!(h: u8, i8, u16, i16, u32, i32, u64, i64, usize, u128, i128); h }
     \\const EVALUATED: u32 = hash();
     \\fn run() -> i32 { let h = hash(); if h != EVALUATED { return 1; } ((h ^ h >> 8 ^ h >> 16 ^ h >> 24) & 255) as i32 }
     },

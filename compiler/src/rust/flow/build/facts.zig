@@ -38,6 +38,8 @@ pub const Facts = struct {
     behavior: std.AutoHashMapUnmanaged(ty.Ty, Behavior) = .empty,
     statics: std.AutoHashMapUnmanaged(ids.Def, ty.Mutability) = .empty,
     constants: std.AutoHashMapUnmanaged(ids.Def, void) = .empty,
+    /// The body's own generic arguments, which a `const` block inside it shares.
+    generics: ty.List = .no_args,
     floats: std.AutoHashMapUnmanaged(ids.Symbol, []const u8) = .empty,
     closures: std.AutoHashMapUnmanaged(ids.Def, usize) = .empty,
     unions: @import("../../ext/types/unions_flow.zig").Facts = .{},
@@ -355,6 +357,10 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
             break;
         }
     }
+    for (h.exprs) |node| if (node == .const_block) {
+        facts.generics = try types.fold.erase(ts, try q.identity(h.owner));
+        break;
+    };
     for (h.exprs) |node| if (node == .lit and node.lit == .float) {
         const sym = node.lit.float.text;
         const entry = try facts.floats.getOrPut(a, sym);
