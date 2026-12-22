@@ -1343,6 +1343,13 @@ test "rust.body a cast that only a coercion can make says what its operand is" {
     t.row("fn f(s:&S)->&u32{s.a() as &u32}", .unsatisfied_bound);
     t.row("fn f(){let x=&[] as &[u8];}", null);
     t.row("fn f()->*const u8{&[] as *const _}", null);
+    t.row("fn f(){let _=&[] as *const u8;}", null);
+    t.row("fn f(){let _=&[] as *const L;} struct L([u8]);", .invalid_cast);
+    t.row("fn f(){let _=&[0u32;0] as *const L;} struct L([u8]);", .invalid_cast);
+    t.row("fn f(){let _=&[] as *const str;}", .invalid_cast);
+    t.row("fn f(){const{let _=&[] as *const str;}}", .invalid_cast);
+    t.row("fn f(){let _=&[0;3] as *const u8;}", .invalid_cast);
+    t.row("fn f<T:?Z>(){let _=&[] as *const T;}", .invalid_cast);
     t.row("fn f<T:Q>(s:&T){u(s as _)}", null);
     t.row("fn f<T>(s:&T){u(s as _)}", .unsatisfied_bound);
     t.row("fn f(){w(&1u8 as _)}", null);
