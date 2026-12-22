@@ -149,15 +149,23 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.Bod
     return facts;
 }
 
+pub fn arguments(s: anytype, exprs: []const hir.Expr) anyerror!g.Range {
+    return evaluate(s, exprs, null);
+}
+
 pub fn operands(s: anytype, r: hir.Range(hir.Expr), receiver: ?hir.Expr) anyerror!g.Range {
+    return evaluate(s, s.h.list(r), receiver);
+}
+
+fn evaluate(s: anytype, exprs: []const hir.Expr, receiver: ?hir.Expr) anyerror!g.Range {
     const at = std.math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
-    const count = try std.math.add(u32, r.len, @intFromBool(receiver != null));
+    const count = try std.math.add(u32, @intCast(exprs.len), @intFromBool(receiver != null));
     _ = try s.operands.addManyAsSlice(s.a, count);
     if (receiver) |e| {
         const v = try s.operand(e);
         s.operands.items[at] = v;
     }
-    for (s.h.list(r), at + @as(usize, @intFromBool(receiver != null))..) |e, i| {
+    for (exprs, at + @as(usize, @intFromBool(receiver != null))..) |e, i| {
         const v = try s.operand(e);
         s.operands.items[i] = v;
     }

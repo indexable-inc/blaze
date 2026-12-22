@@ -377,6 +377,7 @@ test "rust.flow closure environment and captured loan lifetime" {
         .{ "fn f(mut x:i32)->i32 {let y=keep(&x); x=3; *y} fn keep(x:&i32)->&i32{x}", 506 },
         .{ "fn f(x:i32)->&'static i32 {keep(&x)} fn keep(x:&i32)->&i32{x}", 515 },
         .{ "fn f(mut x:i32)->i32 {let p=pair(&x); x=1; p.0+x} fn pair(x:&i32)->(i32,i32){(*x,1)}", 0 },
+        .{ "fn f(x:&i32)->i32 {x+2i32}", 0 },
         .{ "fn f(x:bool)->R {R{b:x,a:1}} struct R{a:i32,b:bool}", 0 },
         .{ "fn f(x:bool)->E {if x {E::A(3)} else {E::B}} enum E{A(i32),B}", 0 },
         .{ "fn f(x:bool)->impl M {x} trait M {} impl M for bool {}", 0 },
@@ -393,7 +394,7 @@ test "rust.flow closure environment and captured loan lifetime" {
     };
     for (cases) |case| {
         errdefer std.debug.print("source: {s}\n", .{case[0]});
-        Input.source = try std.mem.concat(a, u8, &.{ case[0], " #[lang=\"sized\"] trait S {} #[lang=\"copy\"] trait C {} #[lang=\"drop\"] trait D {}" });
+        Input.source = try std.mem.concat(a, u8, &.{ case[0], " #[lang=\"sized\"] trait S {} #[lang=\"copy\"] trait C {} #[lang=\"drop\"] trait D {} #[lang=\"add\"] trait A<R>{fn add(self,r:R)->i32;} impl A<i32> for &i32{fn add(self,r:i32)->i32{*self+r}}" });
         const names = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "sample", .file = "flow.rs", .read = Input.read, .edition = .rust2024 });
         try t.expectEqual(0, names.faults().len);
         var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{&names}, &.{names.rows.len}, 1);

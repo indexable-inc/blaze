@@ -326,6 +326,13 @@ const Builder = struct {
         if (adj.len != 0 and !(adj.len == 1 and adj[0].kind == .never_to_any)) return adjust.apply(s, e, d, adj);
         return s.rawValue(e, d);
     }
+    fn dispatch(s: *Builder, i: usize, d: P, args: g.Range) anyerror!void {
+        const item = s.t.resolution[i].item;
+        const ft = try s.ts.make(.{ .fn_def = .{ .def = item.def, .args = item.args } });
+        const next = try s.block();
+        s.finish(.{ .call = .{ .callee = .{ .constant = .{ .ty = ft, .value = .zero_sized } }, .args = args, .dest = d, .target = if (s.t.expr_ty[i] == T.never) null else next, .unwind = s.unwind(s.active.items.len) } }, s.h.expr_origins[i]);
+        s.start(next);
+    }
     pub fn rawValue(s: *Builder, e: E, d: P) anyerror!void {
         const i = @backingInt(e);
         const o = s.h.expr_origins[i];
@@ -352,6 +359,7 @@ const Builder = struct {
                 try adjust.borrow(s, b, p, d, o);
             },
             .unary => |u| {
+                if (r == .item and u.op != .deref) return s.dispatch(i, d, try nominal.arguments(s, &.{u.value}));
                 if (r != .builtin) return error.GapOverloadedUnary;
                 switch (u.op) {
                     .deref => try s.assign(d, .{ .use = try s.read(t, try s.rawPlace(e)) }, o),
@@ -364,6 +372,7 @@ const Builder = struct {
                 }
             },
             .binary => |b| {
+                if (r == .item) return s.dispatch(i, d, try nominal.arguments(s, &.{ b.lhs, b.rhs }));
                 if (r != .builtin) return error.GapOverloadedBinary;
                 const lhs = try s.operand(b.lhs);
                 if (b.op == .and_ or b.op == .or_) {
@@ -397,6 +406,7 @@ const Builder = struct {
                 try s.assign(d, .{ .use = unit }, o);
             },
             .assign_op => |v| {
+                if (r == .item) return s.dispatch(i, d, try nominal.arguments(s, &.{ v.lhs, v.rhs }));
                 if (r != .builtin) return error.GapOverloadedAssignment;
                 const rhs = try s.operand(v.rhs);
                 const p = try s.place(v.lhs);
@@ -518,11 +528,7 @@ const Builder = struct {
             .cast => |v| try adjust.cast(s, v.value, d, t, o),
             .method => |v| {
                 if (r != .item) return error.GapMethod;
-                const ft = try s.ts.make(.{ .fn_def = .{ .def = r.item.def, .args = r.item.args } });
-                const args = try nominal.operands(s, v.args, v.receiver);
-                const next = try s.block();
-                s.finish(.{ .call = .{ .callee = .{ .constant = .{ .ty = ft, .value = .zero_sized } }, .args = args, .dest = d, .target = if (t == T.never) null else next, .unwind = s.unwind(s.active.items.len) } }, o);
-                s.start(next);
+                try s.dispatch(i, d, try nominal.operands(s, v.args, v.receiver));
             },
             .struct_ => return error.GapStruct,
             .let_ => return error.GapLetChain,
