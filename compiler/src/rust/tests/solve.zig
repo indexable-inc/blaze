@@ -1828,6 +1828,15 @@ test "rust.body calls on a type that is still open share the wait for it" {
     try t.end();
 }
 
+test "rust.body a struct literal does not have the unsized type hoped for" {
+    var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} #[lang=\"unsize\"] trait U<T:?Z>{} #[lang=\"coerce_unsized\"] trait C<T>{} struct B<T:?Z>(*const T); fn b<T>(x:T)->B<T>{loop{}} impl<T:?Z+U<V>,V:?Z> C<B<V>> for B<T>{} trait K{} impl K for u8{} struct G<T:?Z>{v:T} fn g<T>(x:T)->G<T>{loop{}} struct I<T:?Z>{n:u8,g:G<T>}" };
+    t.row("fn f<T:K>(x:T)->B<I<dyn K>>{b(I{n:0,g:g(x)})}", null);
+    t.row("fn f<T:K>(x:T)->B<I<dyn K>>{b(I{n:0,g:G{v:x}})}", null);
+    t.row("fn f(x:u16)->B<I<dyn K>>{b(I{n:0,g:g(x)})}", .unsatisfied_bound);
+    t.row("fn f()->B<I<u8>>{b(I{n:0,g:g(1)})}", null);
+    try t.end();
+}
+
 test "rust.body a raw pointer cast keeps the metadata of an associated type" {
     var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} trait K{type M:?Z; type N:?Z;} struct W<T:?Z+K>(u8,T::M); struct X<T:?Z+K>(u8,T::N); struct S; impl K for S{type M=[u8]; type N=u8;}" };
     t.row("fn f<T:?Z+K>(p:*mut W<T>)->*mut T::M{p as *mut T::M}", null);

@@ -889,7 +889,7 @@ fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anye
     const result = try c.ts.make(.{ .adt = .{ .def = d, .args = args } });
     // A bare variable expects nothing. Tied to it now, `0..3` would meet its `?X: Iterator` before the fields
     // are seen, and a bound in scope such as `Range<T>: Iterator` would choose T.
-    if (expected) |hint| if (c.ts.tag(c.table.shallow(hint)) != .infer) {
+    if (expected) |hint| if (c.ts.tag(c.table.shallow(hint)) != .infer and !try calls.unsized(c, hint)) {
         _ = try types.relate.eq(&c.table, result, hint);
     };
     try calls.bounds(c, e, d, args);
