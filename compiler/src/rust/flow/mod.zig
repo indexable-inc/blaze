@@ -266,6 +266,7 @@ fn checked(a: std.mem.Allocator, ts: ty.Types, b: *g.Body, q: anytype, facts: @i
     if (comptime @TypeOf(q) != @TypeOf(null)) {
         const prove = @import("check/loans.zig").prove;
         const cache = facts.cache orelse return error.MissingSolverCache;
+        if (try @import("check/layouts.zig").check(a, ts, q, cache, b)) |f| return f;
         var proof = try prove(a, ts, q, cache, b, &facts);
         if (!proof.held and proof.fault == null and q.kind(b.owner) == .anon_const) {
             b.eternal = true;
