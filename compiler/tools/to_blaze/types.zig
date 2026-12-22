@@ -51,7 +51,11 @@ pub const Ty = union(enum) {
     int: Int,
     float: u16,
     /// A generic parameter, inside the function or type that declares it.
-    param: []const u8,
+    param: struct {
+        name: []const u8,
+        /// One of the types it is given: a trait over them would say what this one's members say.
+        like: ?*const Ty = null,
+    },
     optional: *const Ty,
     result: struct { set: *const Ty, ok: *const Ty },
     /// An error value. The set when it is written down.
@@ -79,6 +83,11 @@ pub const Ty = union(enum) {
     /// The pointee of a one-item pointer, else the type itself.
     pub fn place(self: Ty) Ty {
         return if (self == .ptr and self.ptr.size == .one) self.ptr.child.* else self;
+    }
+    /// The type whose members a generic value has.
+    pub fn shape(self: Ty) Ty {
+        const t = self.place();
+        return if (t == .param and t.param.like != null) t.param.like.?.place() else t;
     }
     /// The element of a slice, array, vector, or of a pointer to one.
     pub fn element(self: Ty) Ty {
@@ -158,6 +167,8 @@ pub const Local = struct {
     is_comptime: bool = false,
     is_allocator: bool = false,
     value: ?Ref = null,
+    /// Why `ty` is unknown.
+    why: []const u8 = "",
 };
 
 pub const Scope = struct {
@@ -182,6 +193,8 @@ pub const Types = struct {
     insts: std.StringHashMapUnmanaged(*Inst) = .empty,
     member_types: std.AutoHashMapUnmanaged(struct { *Inst, Node.Index }, Ty) = .empty,
     depth: u32 = 0,
+    /// The first type each type parameter is given, by function and place.
+    given: std.AutoHashMapUnmanaged(struct { *File, u32 }, Ty) = .empty,
 
     pub const Error = A.Error;
 
@@ -415,6 +428,7 @@ pub const Types = struct {
             },
             .deref => {
                 const t = try self.of(scope, data.node);
+                if (t == .param and t.param.like != null and t.param.like.?.* == .ptr) return t.param.like.?.ptr.child.*;
                 return if (t == .ptr) t.ptr.child.* else .unknown;
             },
             .array_access => {
@@ -560,6 +574,58 @@ pub const Types = struct {
         }
         return .{ .inst = d.tags.? };
     }
+    /// The innermost part of an expression whose type is unknown, as a name to count by.
+    pub fn cause(self: *Types, scope: *Scope, node: Node.Index) Error![]const u8 {
+        const file = scope.file;
+        const tree = &file.tree;
+        const data = tree.nodeData(node);
+        const base: ?Node.Index = switch (tree.nodeTag(node)) {
+            .field_access, .unwrap_optional, .grouped_expression => data.node_and_token[0],
+            .@"try", .deref, .address_of, .negation, .bit_not, .bool_not => data.node,
+            .array_access, .shl, .shr, .@"catch", .@"orelse" => data.node_and_node[0],
+            .slice, .slice_open, .slice_sentinel => tree.fullSlice(node).?.ast.sliced,
+            .call, .call_comma, .call_one, .call_one_comma => blk: {
+                var buffer: [1]Node.Index = undefined;
+                break :blk tree.fullCall(&buffer, node).?.ast.fn_expr;
+            },
+            .equal_equal, .bang_equal, .less_than, .greater_than, .less_or_equal, .greater_or_equal, .add, .sub, .mul, .div, .mod, .bit_and, .bit_or, .bit_xor => blk: {
+                const l, const r = data.node_and_node;
+                break :blk if ((try self.of(scope, l)).known()) r else l;
+            },
+            else => null,
+        };
+        if (base) |b| {
+            const t = try self.of(scope, b);
+            if (!t.known()) return self.cause(scope, b);
+            switch (tree.nodeTag(node)) {
+                .call, .call_comma, .call_one, .call_one_comma => if (t == .func) return std.fmt.allocPrint(self.a, "result of {s}{s}", .{ if (t.func.file.ours) "" else "std ", t.func.name }),
+                .field_access => {
+                    const name = file.token(data.node_and_token[1]);
+                    const p = if (t == .meta) t.meta.* else t.place();
+                    if (p == .inst) return std.fmt.allocPrint(self.a, "{s}{s}.{s}", .{ if (p.inst.decl.file.ours) "" else "std ", if (p.inst.decl.name.len == 0) "struct" else p.inst.decl.name, name });
+                    return std.fmt.allocPrint(self.a, "field of {s}", .{@tagName(p)});
+                },
+                else => {},
+            }
+            return std.fmt.allocPrint(self.a, "{s} on {s}", .{ @tagName(tree.nodeTag(node)), @tagName(t) });
+        }
+        if (tree.nodeTag(node) == .identifier) switch (try self.lookup(scope, file.token(tree.nodeMainToken(node)))) {
+            .local => |l| return if (l.why.len != 0) l.why else if (l.ty.known()) "place of unknown type" else if (l.is_param) "parameter" else "capture",
+            .member => |m| {
+                const v = m.inst.decl.file.tree.fullVarDecl(m.node) orelse return "declaration";
+                const init = v.ast.init_node.unwrap() orelse return "extern variable";
+                if (self.depth > 30) return "declaration";
+                self.depth += 1;
+                defer self.depth -= 1;
+                return self.cause(m.inst.scope, v.ast.type_node.unwrap() orelse init);
+            },
+            .none => return "undeclared name",
+        };
+        return switch (tree.nodeTag(node)) {
+            .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => if (std.mem.startsWith(u8, file.text(node), "@import(\"")) std.fmt.allocPrint(self.a, "{s}", .{std.mem.trimEnd(u8, file.text(node), " ")}) else file.token(tree.nodeMainToken(node)),
+            else => |tag| @tagName(tag),
+        };
+    }
     /// Library functions whose result comes from `@typeInfo`, which this pass does not run.
     fn reflected(self: *Types, f: *Func, scope: *Scope, call: Ast.full.Call.Components) Error!?Ty {
         const file = std.fs.path.basename(f.file.path);
@@ -689,7 +755,7 @@ pub const Types = struct {
             .err => return .{ .err = t.meta.err },
             else => return .unknown,
         };
-        const p = t.place();
+        const p = t.shape();
         switch (p) {
             .inst => |inst| {
                 if (try self.fieldType(inst, name)) |f| return f;
@@ -756,9 +822,9 @@ pub const Types = struct {
             },
             .FieldType => {
                 const t = try self.eval(scope, args[0]);
-                const text = scope.file.text(args[1]);
-                if (t != .inst or text[0] != '"') return .unknown;
-                return self.metaOf((try self.fieldType(t.inst, text[1 .. text.len - 1])) orelse return .unknown);
+                if (t != .inst) return .unknown;
+                const wanted = (try self.nameOf(scope, args[1])) orelse return .unknown;
+                return self.metaOf((try self.fieldType(t.inst, wanted)) orelse return .unknown);
             },
             .addWithOverflow, .subWithOverflow, .mulWithOverflow => {
                 const items = try self.a.alloc(Ty, 2);
@@ -833,6 +899,37 @@ pub const Types = struct {
         return inner;
     }
 
+    pub fn give(self: *Types, f: *const Func, index: usize, t: Ty) Error!void {
+        if (!t.known() or t == .param) return;
+        const slot = try self.given.getOrPut(self.a, place(f, index));
+        if (!slot.found_existing) slot.value_ptr.* = t;
+    }
+    pub fn place(f: *const Func, index: usize) struct { *File, u32 } {
+        return .{ f.file, @backingInt(f.node) * 32 + @as(u32, @intCast(index)) };
+    }
+    /// A name computed at compile time: `"x"`, or `@tagName` of a tag given by the caller.
+    fn nameOf(self: *Types, scope: *Scope, node: Node.Index) Error!?[]const u8 {
+        const tree = &scope.file.tree;
+        switch (tree.nodeTag(node)) {
+            .string_literal => {
+                const text = scope.file.text(node);
+                return text[1 .. text.len - 1];
+            },
+            .enum_literal => return scope.file.token(tree.nodeMainToken(node)),
+            .field_access => return scope.file.token(tree.nodeData(node).node_and_token[1]),
+            .identifier => switch (try self.lookup(scope, scope.file.token(tree.nodeMainToken(node)))) {
+                .local => |l| return if (l.value) |v| self.nameOf(v.scope, v.node) else null,
+                else => return null,
+            },
+            .builtin_call_two, .builtin_call_two_comma => {
+                var buffer: [2]Node.Index = undefined;
+                const args = tree.builtinCallParams(&buffer, node).?;
+                return if (args.len == 1 and std.mem.eql(u8, scope.file.token(tree.nodeMainToken(node)), "@tagName")) self.nameOf(scope, args[0]) else null;
+            },
+            else => return null,
+        }
+    }
+
     pub fn returnOf(self: *Types, f: *Func, caller: *Scope, args: []const Node.Index) Error!Ty {
         const tree = &f.file.tree;
         var buffer: [1]Node.Index = undefined;
@@ -853,8 +950,9 @@ pub const Types = struct {
         var key: std.ArrayList(u8) = .empty;
         try key.print(self.a, "{x}:{d}", .{ @intFromPtr(f.file), @backingInt(f.node) });
         var args: std.ArrayList(Ty) = .empty;
-        for (inner.names.values()) |l| {
+        for (inner.names.values(), 0..) |l, i| {
             const t: Ty = if (l.ty == .meta) l.ty.meta.* else .unknown;
+            try self.give(f, i, t);
             try args.append(self.a, t);
             try key.append(self.a, ',');
             if (l.value) |v| try key.print(self.a, "{x}:{d}", .{ @intFromPtr(v.scope), @backingInt(v.node) }) else try self.write(&key, t);
@@ -890,7 +988,7 @@ pub const Types = struct {
         switch (t) {
             .int => |i| try out.print(a, "{}{d}", .{ i.signed, i.bits }),
             .float => |f| try out.print(a, "{d}", .{f}),
-            .param => |p| try out.appendSlice(a, p),
+            .param => |p| try out.appendSlice(a, p.name),
             .optional, .meta => |c| try self.write(out, c.*),
             .result => |r| try self.write(out, r.ok.*),
             .ptr => |p| {

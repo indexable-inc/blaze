@@ -60,8 +60,8 @@ fn convert(a: std.mem.Allocator, p: *program.Program, out: *std.Io.Writer, dir: 
     var c: Converter.Converter = .{ .a = a, .types = &types, .options = options };
     for (p.files.items) |file| try c.nameFile(try types.root(file));
     // What `anytype` parameters are given shows only at the calls, and those may sit in
-    // functions that take `anytype` themselves: two passes gather, the third writes.
-    for ([_]bool{ false, false, true }) |final| {
+    // functions that take `anytype` themselves: each pass before the last carries them one call deeper.
+    for ([_]bool{ false, false, false, false, false, true }) |final| {
         c.restart(final);
         for (p.files.items) |file| {
             const text = try c.convertFile(file);

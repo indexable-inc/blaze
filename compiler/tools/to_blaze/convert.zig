@@ -61,7 +61,7 @@ pub const Options = struct {
     released: bool = false,
 };
 
-pub const AnyKind = enum { @"one concrete type", @"fixed set of methods", @"rows or comptime literals", @"asks for the type", @"any type, operators only", @"no call seen" };
+pub const AnyKind = enum { @"one concrete type", @"fixed set of methods", @"rows or comptime literals", @"asks for the type", @"any type, operators only", @"no call seen", @"caller not resolved" };
 
 pub const Converter = struct {
     a: A,
@@ -75,6 +75,8 @@ pub const Converter = struct {
     errors: std.array_hash_map.String(void) = .empty,
     /// What each `anytype` parameter is given, gathered by earlier passes.
     sites: std.AutoHashMapUnmanaged(struct { *File, u32 }, std.ArrayList(Ty)) = .empty,
+    /// The pass under way gathers here: what an earlier pass could not type must not stay.
+    next: std.AutoHashMapUnmanaged(struct { *File, u32 }, std.ArrayList(Ty)) = .empty,
     final: bool = true,
 
     file: *File = undefined,
@@ -96,6 +98,8 @@ pub const Converter = struct {
     /// How often the bound allocator was handed on.
     hands: usize = 0,
     steps: usize = 0,
+    /// Where the expression being written stands, for `cause`.
+    at: ?*Scope = null,
     probing: u32 = 0,
     uses: std.EnumSet(Held) = .empty,
     uses_alloc: bool = false,
@@ -109,7 +113,10 @@ pub const Converter = struct {
         return t;
     }
 
-    fn gap(self: *Converter, what: []const u8, node: Node.Index) Error!X {
+    fn gap(self: *Converter, what0: []const u8, node: Node.Index) Error!X {
+        // What cannot be written is a symptom; the table counts why the type is unknown.
+        const unknown = std.mem.indexOf(u8, what0, "unresolved") != null or std.mem.indexOf(u8, what0, "not resolved") != null;
+        const what = if (unknown and self.final and self.at != null and self.at.?.file == self.file) try self.print("type unknown: {s}", .{try self.types.cause(self.at.?, self.culprit(node))}) else what0;
         self.gap_count += 1;
         const line = self.file.line(self.file.tree.firstToken(node));
         if (self.final) {
@@ -341,7 +348,7 @@ pub const Converter = struct {
             .comptime_int => return "usize",
             .comptime_float => return "f64",
             .float => |f| return self.print("f{d}", .{f}),
-            .param => |p| return p,
+            .param => |p| return p.name,
             .optional => |c| return self.print("Option<{s}>", .{try self.tyText(c.*, life, node)}),
             .result => |r| return self.print("Result<{s}, {s}>", .{ try self.tyText(r.ok.*, life, node), try self.errText(r.set.*, node) }),
             .err => return self.errText(t, node),
@@ -626,7 +633,27 @@ pub const Converter = struct {
     }
 
     /// A gap keeps the type its Zig expression has, so that one cause is counted once.
+    /// The part of `node` that its own conversion needed the type of.
+    fn culprit(self: *Converter, node: Node.Index) Node.Index {
+        const tree = &self.file.tree;
+        return switch (tree.nodeTag(node)) {
+            .@"switch", .switch_comma => tree.fullSwitch(node).?.ast.condition,
+            .for_simple, .@"for" => tree.fullFor(node).?.ast.inputs[0],
+            .if_simple, .@"if" => tree.fullIf(node).?.ast.cond_expr,
+            .while_simple, .while_cont, .@"while" => tree.fullWhile(node).?.ast.cond_expr,
+            .assign => tree.nodeData(node).node_and_node[0],
+            .builtin_call, .builtin_call_comma, .builtin_call_two, .builtin_call_two_comma => blk: {
+                var buffer: [2]Node.Index = undefined;
+                const args = tree.builtinCallParams(&buffer, node).?;
+                break :blk if (args.len == 0) node else args[0];
+            },
+            else => node,
+        };
+    }
     fn raw(self: *Converter, s: *Scope, node: Node.Index, want: Ty) Error!X {
+        const outer = self.at;
+        self.at = s;
+        defer self.at = outer;
         var x = try self.written(s, node, want);
         if (!x.ty.known()) x.ty = try self.types.of(s, node);
         if (x.konst or x.ty == .comptime_int) x.value = try self.types.int(s, node);
@@ -872,6 +899,7 @@ pub const Converter = struct {
         // `(*x).f` is `x.f`.
         const text = if (left.len > 3 and left[0] == '(' and left[1] == '*' and std.mem.indexOfAny(u8, left[2 .. left.len - 1], " (*&") == null) left[2 .. left.len - 1] else left;
         switch (t) {
+            .param => return self.gap("field of a generic value", node),
             .inst => |inst| {
                 if (self.isList(t)) {
                     if (std.mem.eql(u8, name, "items")) return .{ .text = try self.print("{s}[..]", .{text}), .ty = .{ .array = .{ .child = &inst.args[0], .len = null, .text = "list" } } };
@@ -1023,7 +1051,7 @@ pub const Converter = struct {
             b = try self.coerce(r, p, node);
         }
         if (l.ty == .ptr and l.ty.ptr.size == .one) return .{ .text = try self.print("{s}core::ptr::eq({s}, {s})", .{ if (negate) "!" else "", a.text, b.text }), .ty = .bool, .prec = if (negate) Prec.unary else Prec.atom };
-        if (l.ty == .param) try self.bound(l.ty.param, if (sign[0] == '<' or sign[0] == '>') "PartialOrd" else "PartialEq");
+        if (l.ty == .param) try self.bound(l.ty.param.name, if (sign[0] == '<' or sign[0] == '>') "PartialOrd" else "PartialEq");
         // `x as T < y` would read as generics.
         const left = if (a.prec == Prec.cast) try self.print("({s})", .{a.text}) else try self.wrap(a, Prec.compare + 1);
         return .{ .text = try self.print("{s} {s} {s}", .{ left, sign, try self.wrap(b, Prec.compare + 1) }), .ty = .bool, .prec = Prec.compare };
@@ -1118,7 +1146,7 @@ pub const Converter = struct {
             .bit_or => .{ "|", Prec.bit_or, "BitOr" },
             else => .{ "^", Prec.bit_xor, "BitXor" },
         };
-        if (p == .param) try self.bound(p.param, try self.print("core::ops::{s}<Output = {s}>", .{ op[2], p.param }));
+        if (p == .param) try self.bound(p.param.name, try self.print("core::ops::{s}<Output = {s}>", .{ op[2], p.param.name }));
         return .{ .text = try self.print("{s} {s} {s}", .{ try self.wrap(l, op[1]), op[0], try self.wrap(r, op[1] + 1) }), .ty = p, .prec = op[1], .konst = l0.konst or r0.konst };
     }
     /// `x` of `@intCast(x)`, `@as(u5, @intCast(x))`: a shift count needs no narrow type here.
@@ -1500,7 +1528,7 @@ pub const Converter = struct {
                 break :blk try self.print("{s} {s} = &{s};", .{ word, label, x.text });
             }
             const ty = x.ty;
-            try s.names.put(self.a, name, .{ .ty = ty, .mutable = mutable });
+            try s.names.put(self.a, name, .{ .ty = ty, .mutable = mutable, .why = if (ty.known()) "" else try self.types.cause(s, init) });
             if (ty == .comptime_int or ty == .comptime_float) {
                 const n = try self.types.int(s, init);
                 break :blk try self.print("{s} {s}: {s} = {s};", .{ word, label, numberType(ty, n), x.text });
@@ -2004,6 +2032,7 @@ pub const Converter = struct {
             i += 1;
             const pt = if (cs.names.get(p.name)) |l| l.ty else if (p.node) |pn| try self.types.eval(cs, pn) else .unknown;
             if (p.is_type) {
+                if (pt == .meta) try self.types.give(f, n, pt.meta.*);
                 if (types_text.items.len != 0) try types_text.appendSlice(self.a, ", ");
                 try types_text.appendSlice(self.a, if (pt == .meta) try self.tyText(pt.meta.*, "", arg) else (try self.gap("type argument not resolved", arg)).text);
                 continue;
@@ -2051,7 +2080,7 @@ pub const Converter = struct {
 
     fn site(self: *Converter, f: *Func, index_: usize, t: Ty) Error!void {
         if (self.final) return;
-        const slot = try self.sites.getOrPut(self.a, .{ f.file, @backingInt(f.node) * 32 + @as(u32, @intCast(index_)) });
+        const slot = try self.next.getOrPut(self.a, types.Types.place(f, index_));
         if (!slot.found_existing) slot.value_ptr.* = .empty;
         for (slot.value_ptr.items) |have| if (try self.types.same(have, t)) return;
         try slot.value_ptr.append(self.a, t);
@@ -2418,11 +2447,19 @@ pub const Converter = struct {
             if (p.name.len == 0) continue;
             var l: types.Local = .{ .is_param = true, .is_comptime = p.is_comptime };
             if (p.is_type) {
-                l.ty = .{ .meta = try self.types.new(.{ .param = try names.pascal(self.a, p.name) }) };
+                l.ty = .{ .meta = try self.types.new(.{ .param = .{ .name = try names.pascal(self.a, p.name), .like = if (self.types.given.getPtr(types.Types.place(f, i))) |x| x else null } }) };
             } else if (p.is_any) {
                 const kind, const t = try self.anyKind(f, i);
                 l.ty = t;
-                if (kind == .@"any type, operators only") l.ty = .{ .param = try self.print("P{d}", .{i}) };
+                l.why = try self.print("anytype, {s}", .{@tagName(kind)});
+                if (kind == .@"any type, operators only") l.ty = .{ .param = .{ .name = try self.print("P{d}", .{i}) } };
+                if (kind == .@"fixed set of methods" or kind == .@"asks for the type") if (self.sites.get(types.Types.place(f, i))) |list| for (list.items) |given| {
+                    // The caller is generic too, and its parameter's name means nothing here.
+                    const x = if (given == .param and given.param.like != null) given.param.like.?.* else given;
+                    if (!x.known() or x == .param or x == .tuple or x == .comptime_int or x == .enum_literal or x == .null) continue;
+                    l.ty = .{ .param = .{ .name = try self.print("P{d}", .{i}), .like = try self.types.new(x) } };
+                    break;
+                };
             } else if (p.node) |n| {
                 l.ty = try self.types.eval(sc, n);
                 if (p.is_comptime) l.text = try names.upper(self.a, p.name);
@@ -2441,7 +2478,7 @@ pub const Converter = struct {
         const tree = &f.file.tree;
         const ps = try self.types.params(f.file, f.node);
         const name = ps[index_].name;
-        const list: []const Ty = if (self.sites.get(.{ f.file, @backingInt(f.node) * 32 + @as(u32, @intCast(index_)) })) |l| l.items else &.{};
+        const list: []const Ty = if (self.sites.get(types.Types.place(f, index_))) |l| l.items else &.{};
         var asks = false;
         var methods = false;
         var t = tree.firstToken(f.node);
@@ -2451,9 +2488,11 @@ pub const Converter = struct {
             if (t > 1 and tree.tokenTag(t - 1) == .l_paren and tree.tokenTag(t - 2) == .builtin and std.mem.eql(u8, f.file.token(t - 2), "@TypeOf")) asks = true;
             if (tree.tokenTag(t + 1) == .period) methods = true;
         }
-        if (list.len == 1 and list[0].known() and list[0] != .comptime_int and list[0] != .meta and list[0] != .enum_literal and list[0] != .null) return .{ .@"one concrete type", list[0] };
+        if (list.len == 1 and list[0].known() and list[0] != .param and list[0] != .comptime_int and list[0] != .meta and list[0] != .enum_literal and list[0] != .null) return .{ .@"one concrete type", list[0] };
         if (list.len == 0) return .{ .@"no call seen", .unknown };
-        for (list) |x| if (x == .tuple or x == .unknown or x == .comptime_int or x == .enum_literal or x == .null) return .{ if (asks) .@"asks for the type" else .@"rows or comptime literals", .unknown };
+        for (list) |x| if (x == .param and x.param.like == null) return .{ .@"any type, operators only", .unknown };
+        for (list) |x| if (x == .unknown) return .{ .@"caller not resolved", .unknown };
+        for (list) |x| if (x == .tuple or x == .comptime_int or x == .enum_literal or x == .null) return .{ if (asks) .@"asks for the type" else .@"rows or comptime literals", .unknown };
         if (asks) return .{ .@"asks for the type", .unknown };
         if (methods) return .{ .@"fixed set of methods", .unknown };
         return .{ .@"any type, operators only", .unknown };
@@ -2498,7 +2537,7 @@ pub const Converter = struct {
             const l = sc.names.get(p.name) orelse types.Local{ .ty = if (p.node) |n| try self.types.eval(sc, n) else .unknown };
             const at = p.node orelse node;
             if (p.is_type) {
-                try generics.append(self.a, l.ty.meta.param);
+                try generics.append(self.a, l.ty.meta.param.name);
                 continue;
             }
             if (p.is_comptime) {
@@ -2525,7 +2564,10 @@ pub const Converter = struct {
             }
             if (p.is_any) {
                 const kind, _ = try self.anyKind(f, i);
-                if (l.ty == .param) try generics.append(self.a, l.ty.param) else if (!l.ty.known()) {
+                if (l.ty == .param) {
+                    try generics.append(self.a, l.ty.param.name);
+                    if (kind != .@"any type, operators only") _ = try self.gap(try self.print("anytype: {s}", .{@tagName(kind)}), node);
+                } else if (!l.ty.known()) {
                     try params.appendSlice(self.a, (try self.gap(try self.print("anytype: {s}", .{@tagName(kind)}), node)).text);
                     continue;
                 }
@@ -2667,7 +2709,7 @@ pub const Converter = struct {
                 try args.appendSlice(self.a, ", ");
             }
             if (l.ty == .meta and l.ty.meta.* == .param) {
-                const p = l.ty.meta.param;
+                const p = l.ty.meta.param.name;
                 try gens.print(self.a, "{s}: Copy", .{p});
                 for (self.bounds.keys()) |b| if (std.mem.startsWith(u8, b, p) and b[p.len] == ':') try gens.print(self.a, " + {s}", .{b[p.len + 2 ..]});
                 try args.appendSlice(self.a, p);
@@ -2878,6 +2920,8 @@ pub const Converter = struct {
     /// Forgets what a pass wrote and keeps what it learned.
     pub fn restart(self: *Converter, final: bool) void {
         self.final = final;
+        self.sites = self.next;
+        self.next = .empty;
         self.seen = 0;
         self.whole = 0;
         self.gap_count = 0;
