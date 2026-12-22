@@ -1,10 +1,10 @@
-//! zig build host-scripts && zig-out/bin/blaze-ladder --scripts DIR [--all] [--no-macros] [--top=25]
+//! zig build host-scripts && zig-out/bin/blaze-ladder --scripts DIR [--all] [--no-macros | --only-macros] [--top=25]
 //! --ready in place of --scripts only says whether that was done with the keys of this source.
 //! Runs, confined, the build scripts that the pinned sysroot and the first 300
 //! roots of DIR/top5000.tsv need (every root with --all). This compiler compiles
 //! a script that has no program yet, and refuses it by the causes if it cannot.
 //! So it does with the programs that run macro crates, which later rungs start;
-//! --no-macros leaves out those that do not exist yet.
+//! --no-macros leaves out those that do not exist yet. --only-macros makes them, and runs only the scripts that they need.
 //! Every later rung reads the stored outputs from DIR/host. Work already
 //! stored is not repeated. The scripts of all roots are collected first, and
 //! run in `lanes` processes, those that most roots wait for first: a script that
@@ -289,13 +289,16 @@ pub fn finished(a: A, io: Io, home: S, limit: usize, w: *Io.Writer) !u8 {
     return @intFromBool(store.roots < limit);
 }
 
-pub fn run(gpa: A, io: Io, home: S, limit: usize, compiles_macros: bool, top: usize, w: *Io.Writer) !u8 {
+pub const Programs = enum { all, scripts, macros };
+
+pub fn run(gpa: A, io: Io, home: S, limit: usize, programs: Programs, top: usize, w: *Io.Writer) !u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const keep = arena.allocator();
     var scratch = std.heap.ArenaAllocator.init(gpa);
     defer scratch.deinit();
     const dir = try Io.Dir.cwd().realPathFileAlloc(io, home, keep);
+    const compiles_macros = programs != .scripts;
     const store_dir = try path.join(keep, &.{ dir, "host" });
     try Io.Dir.cwd().createDirPath(io, store_dir);
     const lock = try path.join(keep, &.{ store_dir, "lock" });
@@ -351,6 +354,9 @@ pub fn run(gpa: A, io: Io, home: S, limit: usize, compiles_macros: bool, top: us
                     continue;
                 },
             });
+            if (programs == .macros) for (plan.needed, plan.units) |*needed, unit| {
+                if (unit.target.kind != .proc_macro) needed.* = false;
+            };
             try queue.add(a, &cache, pkg.root, plan.units, plan.needed, compiles_macros);
         }
     }
