@@ -111,9 +111,11 @@ pub const Signature = struct { params: []const IrType, result: IrType, variadic:
 pub const Callee = union(enum) { direct: FnId, indirect: ValueId };
 
 /// Code that already is machine code of the host, such as inline assembly with its register moves. It keeps the
-/// host's calling convention. No pass looks inside, so whatever it names is in `refs`.
+/// host's calling convention. No pass looks inside, so whatever it names is in `refs`. A call of one with
+/// neither parameters nor a result can pass and expect anything: its text alone knows its signature.
 pub const Machine = struct {
     code: []const u8,
+    alignment: u32 = 1,
     refs: []Ref,
     frame: u32,
 

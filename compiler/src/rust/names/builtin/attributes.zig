@@ -159,6 +159,7 @@ test "rust.builtin test collection follows attribute identity and cfg" {
             \\#[sample] fn a(){}
             \\#[measure] fn b(x:&mut u32){}
             \\#[cfg(any())] #[sample] fn c(){}
+            \\macro_rules! typed{($a:ty)=>{#[$a] fn d(){}}} typed!(sample);
             ;
         }
     };
@@ -171,7 +172,7 @@ test "rust.builtin test collection follows attribute identity and cfg" {
     for ([_]bool{ false, true }) |enabled| {
         const c = try @import("../crate.zig").build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = "src/lib.rs", .read = fixture.read, .edition = .rust2024, .cfg = .{ .flags = if (enabled) &.{"test"} else &.{} } });
         try std.testing.expectEqual(0, c.faults().len);
-        try std.testing.expectEqual(@as(usize, if (enabled) 2 else 0), c.builtins.tests.items.len);
+        try std.testing.expectEqual(@as(usize, if (enabled) 3 else 0), c.builtins.tests.items.len);
     }
 }
 
@@ -228,7 +229,11 @@ pub const Verdict = union(enum) {
     now,
     wait: Gate,
     /// The answer of this macro replaces the item. Null: it cannot be called, which is reported.
-    call: ?proc.Call,
+    call: ?struct {
+        call: proc.Call,
+        /// The attributes of the item, if a derive among them comes before the macro.
+        derives: ?[]const Place,
+    },
 };
 
 /// Attributes act in order, once every `cfg` among them holds. `last`: a name that is still
@@ -254,15 +259,18 @@ pub fn guard(c: *Crate, scope: ids.Def, item: Place, places: []const Place, resu
             const d = r.res.def;
             if (!proc.of(c, d, .attribute)) continue;
             try c.record(.{ .buffer = at.buffer, .node = x.path }, r);
-            // The derive takes the item as it stands here, and its impls describe what the macro makes of it.
-            const call = if (derived) error.DeriveBeforeAttributeMacro else proc.attribute(c, d, item, at, places);
-            return .{ .call = call catch |err| {
+            const call = if (derived and !@import("../replaced.zig").derivable(c, item)) error.InvalidDeriveTarget else proc.attribute(c, d, item, at, places);
+            return .{ .call = .{ .derives = if (derived) try c.work.dupe(Place, places) else null, .call = call catch |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
                 try c.fault(at, .gap, try std.fmt.allocPrint(c.a, "{s}: {s}", .{ c.text(c.row(d).name), @errorName(err) }));
                 return .{ .call = null };
-            } };
+            } } };
         };
-        if (resolved.kind == .derive or resolved.kind == .derive_const) derived = true;
+        if (resolved.kind == .derive or resolved.kind == .derive_const) {
+            derived = true;
+            try c.record(resolved.path, resolved.result);
+            try c.builtins.attributes.derives.put(c.a, at, resolved.kind == .derive_const);
+        }
         if (resolved.kind != .cfg_accessible) continue;
         const args = t.as(.attr, at.node).args;
         const v = c.view(at.buffer);
@@ -507,8 +515,8 @@ test "rust.builtin attributes bind aliases and scope variant helpers to active d
             \\#[crate::later::apply(Build)] struct Early;
             \\#[rustc_builtin_macro(derive)] pub macro apply($t:tt){}
             \\mod later { pub use crate::apply; }
-            \\macro_rules! tagged { ($d:ty)=>{#[crate::apply($d)] enum Value {#[default] A{n:u32=7},B}} }
-            \\tagged!(Build);
+            \\macro_rules! tagged { ($d:ty,$m:ty)=>{#[crate::apply($d)] enum Value {#[$m] A{n:u32=7},B}} }
+            \\tagged!(Build,default);
             \\#[exists(Value)] #[mark(Later)] fn foo(){}
             \\#[exists(Imported)] pub fn kept(){}
             \\#[exists(nested::Missing)] pub fn missing(){}

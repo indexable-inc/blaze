@@ -16,6 +16,10 @@ pub const Error = error{
     UnknownLabel,
     DuplicateLabel,
     LabelRange,
+    /// The code before a global label runs into it, and each global label starts a function of its own.
+    FallsIntoLabel,
+    /// Two alignments that no start of a function gives together.
+    Alignment,
 };
 
 /// In a template, these characters start the name of a symbol or of a target outside the text. Its number follows.
@@ -25,6 +29,7 @@ pub const target_mark = 2;
 pub const Ref = struct {
     /// Where the instruction (aarch64) or the four-byte field (x86-64) starts.
     at: u32,
+    /// From `Output.symbols` on, a name in `Output.outside`.
     symbol: u32,
     /// `address`: `adrp` and `add` with this register, or a field relative to the next instruction.
     kind: union(enum) { call, address: u5 },
@@ -36,9 +41,12 @@ pub const Fix = struct {
     end: u32 = 0,
     label: []const u8,
     kind: enum { b26, b19, b14, adr, rel8, rel32 },
+    /// The instruction goes there. Otherwise it takes the address.
+    goes: bool = true,
 };
 
-const Label = struct { name: []const u8, at: u32 };
+/// `falls`: the code before the label can run into it.
+const Label = struct { name: []const u8, at: u32, falls: bool };
 
 pub const Comments = struct { line: []const []const u8, separator: []const u8 = ";" };
 
@@ -49,8 +57,23 @@ pub const Output = struct {
     refs: std.ArrayList(Ref) = .empty,
     fixes: std.ArrayList(Fix) = .empty,
     labels: std.ArrayList(Label) = .empty,
+    aligned: std.ArrayList(struct { at: u32, size: u32 }) = .empty,
+    /// How many symbols the caller names by number.
+    symbols: u32 = 0,
+    /// The names that the text goes to and does not define, as in the source language.
+    outside: std.ArrayList([]const u8) = .empty,
+    /// Mach-O writes `_f` for the `f` of the source.
+    underscore: bool = false,
+    /// The text of a module, not of a function: the names that it makes global, and the functions they start.
+    global: ?std.ArrayList([]const u8) = null,
+    parts: std.ArrayList(Part) = .empty,
+    /// Whether the code so far can run on past its end.
+    open: bool = false,
     /// The statement at fault.
     fault: []const u8 = "",
+
+    /// The code of one function. Several names can start it.
+    pub const Part = struct { start: u32, end: u32, alignment: u32, names: std.ArrayList([]const u8) };
 
     pub fn here(o: *const Output) u32 {
         return @intCast(o.bytes.items.len);
@@ -68,7 +91,51 @@ pub const Output = struct {
     pub fn bind(o: *Output, name: []const u8) Error!void {
         const numeric = std.ascii.isDigit(name[0]);
         if (!numeric) for (o.labels.items) |l| if (std.mem.eql(u8, l.name, name)) return error.DuplicateLabel;
-        try o.labels.append(o.a, .{ .name = name, .at = o.here() });
+        const last = o.labels.getLastOrNull();
+        const falls = if (last != null and last.?.at == o.here()) last.?.falls else o.open;
+        try o.labels.append(o.a, .{ .name = name, .at = o.here(), .falls = falls });
+        o.open = true;
+    }
+
+    /// The name in the source, or null for a name that ends with the text.
+    fn source(o: *const Output, name: []const u8) ?[]const u8 {
+        if (std.ascii.isDigit(name[0]) or name[0] == '.' or name[0] == target_mark) return null;
+        if (!o.underscore) return name;
+        return if (name.len > 1 and name[0] == '_') name[1..] else null;
+    }
+
+    /// The alignment that the code from `start` to `end` asks of its place.
+    pub fn alignment(o: *const Output, start: u32, end: u32) Error!u32 {
+        var most: u32 = 1;
+        for (o.aligned.items) |x| if (x.at >= start and (x.at < end or x.at == start)) {
+            most = @max(most, x.size);
+        };
+        if (start % most != 0) return error.Alignment;
+        return most;
+    }
+
+    /// Cuts the text of a module at its global labels. Nothing can name what stands before the first.
+    fn cut(o: *Output, names: []const []const u8) Error!void {
+        for (o.labels.items) |l| {
+            for (names) |n| {
+                if (std.mem.eql(u8, n, l.name)) break;
+            } else continue;
+            o.fault = l.name;
+            const list = o.parts.items;
+            if (list.len == 0 or list[list.len - 1].start != l.at) {
+                if (l.falls) return error.FallsIntoLabel;
+                if (list.len != 0) list[list.len - 1].end = l.at;
+                try o.parts.append(o.a, .{ .start = l.at, .end = o.here(), .alignment = 1, .names = .empty });
+            }
+            const part = &o.parts.items[o.parts.items.len - 1];
+            try part.names.append(o.a, o.source(l.name) orelse return error.UnknownLabel);
+        }
+        for (o.parts.items) |*p| p.alignment = try o.alignment(p.start, p.end);
+    }
+    fn part_(o: *const Output, at: u32) usize {
+        var n: usize = 0;
+        for (o.parts.items) |p| n += @intFromBool(p.start <= at);
+        return n;
     }
 
     fn find(o: *const Output, f: Fix) Error!u32 {
@@ -92,11 +159,23 @@ pub const Output = struct {
         return error.UnknownLabel;
     }
 
-    /// Writes the distance to its label into every field that waits for one.
+    /// Writes the distance to its label into every field that waits for one, or leaves it to a reference.
     pub fn finish(o: *Output) Error!void {
+        if (o.global) |names| try o.cut(names.items);
         for (o.fixes.items) |f| {
             o.fault = f.label;
-            const to: i64 = try o.find(f);
+            const found: ?u32 = o.find(f) catch |err| if (err == error.UnknownLabel) null else return err;
+            if (found == null or o.part_(found.?) != o.part_(f.at)) {
+                const name = o.source(f.label) orelse return error.UnknownLabel;
+                // A name of the text that is not global stands for a place inside a function.
+                if (found) |at| for (o.parts.items) |p| {
+                    if (p.start == at) break;
+                } else return error.UnknownLabel;
+                if (f.kind != .b26 and (f.kind != .rel32 or f.end != f.at + 4)) return if (found == null) error.UnknownLabel else error.LabelRange;
+                try o.refs.append(o.a, .{ .at = f.at, .symbol = try o.named(name), .kind = if (f.goes) .call else .{ .address = 0 } });
+                continue;
+            }
+            const to: i64 = found.?;
             const field = o.bytes.items[f.at..];
             switch (f.kind) {
                 .rel8 => field[0] = @bitCast(std.math.cast(i8, to - f.end) orelse return error.LabelRange),
@@ -124,12 +203,22 @@ pub const Output = struct {
         o.fixes.clearRetainingCapacity();
         o.fault = "";
     }
+
+    fn named(o: *Output, name: []const u8) Error!u32 {
+        const n = for (o.outside.items, 0..) |x, i| {
+            if (std.mem.eql(u8, x, name)) break i;
+        } else blk: {
+            try o.outside.append(o.a, name);
+            break :blk o.outside.items.len - 1;
+        };
+        return o.symbols + @as(u32, @intCast(n));
+    }
 };
 
 /// Appends the code of `text`. `target.instruction(o, name, operands)` encodes one statement; both are lower case
 /// where letters do not name a label.
 pub fn assemble(o: *Output, text: []const u8, comments: Comments, target: anytype) Error!void {
-    var rest = text;
+    var rest = try uncommented(o.a, text, comments);
     while (rest.len != 0) {
         const raw = statement(&rest, comments);
         var s = std.mem.trim(u8, raw, " \t\r\n");
@@ -143,12 +232,45 @@ pub fn assemble(o: *Output, text: []const u8, comments: Comments, target: anytyp
         const end = std.mem.findAny(u8, s, " \t") orelse s.len;
         const name = try std.ascii.allocLowerString(o.a, s[0..end]);
         const args = std.mem.trim(u8, s[end..], " \t");
-        if (name[0] == '.') try directive(o, name, args, target) else try target.instruction(o, name, args);
+        if (name[0] == '.') try directive(o, name, args, target) else {
+            try target.instruction(o, name, args);
+            o.open = for (@TypeOf(target.*).last) |x| {
+                if (std.mem.eql(u8, x, name)) break false;
+            } else true;
+        }
     }
     o.fault = "";
 }
 
-/// Cuts one statement off, without its comment. A block comment ends one too.
+/// Every kind of image has its code on at least this many bytes.
+const max_alignment = 16;
+
+/// A block comment is a space, even inside a statement.
+fn uncommented(a: A, text: []const u8, c: Comments) Error![]const u8 {
+    if (std.mem.find(u8, text, "/*") == null) return text;
+    var out: std.ArrayList(u8) = .empty;
+    var quoted = false;
+    var line = false;
+    var i: usize = 0;
+    while (i < text.len) : (i += 1) {
+        if (text[i] == '\n') {
+            line = false;
+        } else if (text[i] == '"' and !line) quoted = !quoted;
+        if (!quoted and !line) {
+            if (std.mem.startsWith(u8, text[i..], "/*")) {
+                const close = std.mem.findPos(u8, text, i + 2, "*/") orelse return error.UnknownInstruction;
+                try out.append(a, ' ');
+                i = close + 1;
+                continue;
+            }
+            for (c.line) |mark| line = line or std.mem.startsWith(u8, text[i..], mark);
+        }
+        try out.append(a, text[i]);
+    }
+    return out.items;
+}
+
+/// Cuts one statement off, without its comment.
 fn statement(rest: *[]const u8, c: Comments) []const u8 {
     const s = rest.*;
     var i: usize = 0;
@@ -158,11 +280,6 @@ fn statement(rest: *[]const u8, c: Comments) []const u8 {
         if (quoted) continue;
         if (s[i] == '\n') {
             rest.* = s[i + 1 ..];
-            return s[0..i];
-        }
-        if (std.mem.startsWith(u8, s[i..], "/*")) {
-            const close = std.mem.findPos(u8, s, i + 2, "*/") orelse s.len - 2;
-            rest.* = s[close + 2 ..];
             return s[0..i];
         }
         for (c.line) |mark| if (std.mem.startsWith(u8, s[i..], mark)) {
@@ -229,9 +346,21 @@ pub fn isLabel(s: []const u8) bool {
 
 fn directive(o: *Output, name: []const u8, args: []const u8, target: anytype) Error!void {
     // They describe the text to a debugger or allow instructions that are always allowed here.
-    for ([_][]const u8{ ".cfi_", ".arch", ".cpu", ".loc", ".file" }) |prefix| if (std.mem.startsWith(u8, name, prefix)) return;
+    for ([_][]const u8{ ".cfi_", ".arch", ".cpu", ".loc", ".file", ".type", ".size", ".hidden", ".private_extern", ".subsections_via_symbols" }) |prefix| if (std.mem.startsWith(u8, name, prefix)) return;
+    if (std.mem.eql(u8, name, ".text")) return;
+    if (std.mem.eql(u8, name, ".section")) {
+        // Every function has the same section here.
+        if (std.mem.startsWith(u8, args, ".text") or std.mem.startsWith(u8, args, "__TEXT,__text")) return;
+        return error.UnknownInstruction;
+    }
     var buffer: [64][]const u8 = undefined;
     const list = try split(args, &buffer);
+    if (std.mem.eql(u8, name, ".globl") or std.mem.eql(u8, name, ".global")) {
+        // Inside a function, a name that others see would be a second entry.
+        if (o.global == null) return error.UnknownInstruction;
+        for (list) |x| try o.global.?.append(o.a, x);
+        return;
+    }
     const Data = struct { []const u8, u8 };
     for ([_]Data{ .{ ".byte", 1 }, .{ ".short", 2 }, .{ ".hword", 2 }, .{ ".2byte", 2 }, .{ ".word", @TypeOf(target.*).word }, .{ ".long", 4 }, .{ ".int", 4 }, .{ ".4byte", 4 }, .{ ".inst", 4 }, .{ ".quad", 8 }, .{ ".xword", 8 }, .{ ".8byte", 8 } }) |d| if (std.mem.eql(u8, name, d[0])) {
         for (list) |x| {
@@ -255,14 +384,17 @@ fn directive(o: *Output, name: []const u8, args: []const u8, target: anytype) Er
         return o.bytes.appendNTimes(o.a, fill, n);
     };
     if (std.mem.eql(u8, name, ".p2align") or std.mem.eql(u8, name, ".balign") or std.mem.eql(u8, name, ".align")) {
-        if (list.len != 1) return error.InvalidOperands;
+        if (list.len == 0 or list.len > 2) return error.InvalidOperands;
+        const nop = @TypeOf(target.*).nop;
+        if (list.len == 2 and (nop.len != 1 or try evaluate(list[1]) != nop[0])) return error.InvalidOperands;
         const n = std.math.cast(u16, try evaluate(list[0])) orelse return error.ImmediateRange;
         const power = name[1] == 'p' or (name[1] == 'a' and @TypeOf(target.*).align_is_power);
-        // Functions start on four bytes on aarch64 and anywhere on x86-64, so more cannot be promised.
         const size = if (power) @as(u32, 1) << (std.math.cast(u4, n) orelse return error.ImmediateRange) else n;
-        if (size > @TypeOf(target.*).max_alignment) return error.UnknownInstruction;
-        while (size != 0 and o.bytes.items.len % size != 0) try o.bytes.append(o.a, 0);
-        return;
+        if (size > max_alignment or (size != 0 and !std.math.isPowerOfTwo(size))) return error.ImmediateRange;
+        if (size <= 1) return;
+        while (o.here() % nop.len != 0) try o.bytes.append(o.a, 0);
+        while (o.here() % size != 0) try o.bytes.appendSlice(o.a, nop);
+        return o.aligned.append(o.a, .{ .at = o.here(), .size = size });
     }
     return target.directive(o, name, args);
 }
@@ -413,7 +545,8 @@ test "codegen.assembler statements, labels and data" {
     const Bytes = struct {
         const word = 4;
         const align_is_power = true;
-        const max_alignment = 4;
+        const nop = "\x90";
+        const last: []const []const u8 = &.{"jump"};
         fn instruction(_: *@This(), o: *Output, name: []const u8, args: []const u8) Error!void {
             if (!std.mem.eql(u8, name, "jump")) return error.UnknownInstruction;
             try o.bytes.append(o.a, 0xee);
@@ -426,7 +559,7 @@ test "codegen.assembler statements, labels and data" {
     };
     var target: Bytes = .{};
     var o: Output = .{ .a = arena.allocator() };
-    try assemble(&o, "2: JUMP 2f ; .byte 1, 2 // no\n jump 2b\n2: jump out /* x */ .cfi_endproc\nout: .asciz \"ab\"", .{ .line = &.{"//"} }, &target);
+    try assemble(&o, "2: JUMP 2f ; .byte 1, 2 // no\n jump 2b\n2: jump /* x\n */ out; .cfi_endproc\nout: .asciz \"ab\"", .{ .line = &.{"//"} }, &target);
     try o.finish();
     try t.expectEqualSlices(u8, &.{ 0xee, 4, 1, 2, 0xee, 0xfa, 0xee, 0, 'a', 'b', 0 }, o.bytes.items);
     var bad: Output = .{ .a = arena.allocator() };

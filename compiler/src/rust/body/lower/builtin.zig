@@ -44,7 +44,6 @@ pub fn lower(b: anytype, i: I, x: @FieldType(t.Node, "expr_builtin")) Error!h.No
     var args = Operands(@TypeOf(b)){ .b = b, .nodes = nodes };
     switch (input) {
         .assembly => |s| {
-            if (s.kind != .inline_) return error.StaticAssembly;
             if (s.ranges.len != nodes.len) return error.BuiltinOperands;
             args.ranges = s.ranges;
             const value = try s.lower(h.Path, b.a, &args);
@@ -53,13 +52,120 @@ pub fn lower(b: anytype, i: I, x: @FieldType(t.Node, "expr_builtin")) Error!h.No
         },
         .format => |f| {
             if (f.args.len != nodes.len) return error.BuiltinOperands;
-            const value = f.lower(b.a, &args) catch |err| switch (err) {
+            args.uses = try f.uses(b.a);
+            args.folds = try b.a.alloc(Fold, nodes.len);
+            const lowered = f.lower(b.a, &args) catch |err| switch (err) {
                 error.Overflow => return error.BodyTooLarge,
                 else => |e| return e,
             };
+            const value = try folded(b, lowered, args.folds);
             return .{ .format = try alloc(h.Format, b.a, &b.builtins.formats, value) };
         },
     }
+}
+
+/// What the text of a format takes from an operand. The rules are rustc's: a program sees them through
+/// `Arguments::as_str` and the payload of a panic.
+const Fold = union(enum) {
+    none,
+    text: struct { symbol: ids.Symbol, gone: bool },
+    nested: *const h.Format,
+};
+
+fn truncate(b: anytype, len: usize) void {
+    b.exprs.shrinkRetainingCapacity(len);
+    b.origins.shrinkRetainingCapacity(len);
+}
+
+const Ints = struct {
+    const @"i8" = i8;
+    const @"i16" = i16;
+    const @"i32" = i32;
+    const @"i64" = i64;
+    const @"i128" = i128;
+    const @"u8" = u8;
+    const @"u16" = u16;
+    const @"u32" = u32;
+    const @"u64" = u64;
+    const @"u128" = u128;
+};
+
+/// The text of a string or of an integer that its type can hold.
+fn shown(b: anytype, lit: h.Lit) Error!?ids.Symbol {
+    switch (lit) {
+        .str => |s| return s,
+        .int => |n| {
+            if (n.width != null) return null;
+            const max: u128 = switch (n.suffix orelse .i32) {
+                inline .i8, .i16, .i32, .i64, .i128, .u8, .u16, .u32, .u64, .u128 => |p| std.math.maxInt(@field(Ints, @tagName(p))),
+                .isize => std.math.maxInt(i64),
+                .usize => std.math.maxInt(u64),
+                .f16, .f32, .f64, .f128, .bool, .char, .str, .never => return null,
+            };
+            if (n.value > max) return null;
+            return try b.symbols.intern(try std.fmt.allocPrint(b.a, "{d}", .{n.value}));
+        },
+        .float, .bool, .char, .byte, .byte_str, .c_str => return null,
+    }
+}
+
+fn folded(b: anytype, f: h.Format, folds: []const Fold) Error!h.Format {
+    for (folds) |x| {
+        if (x != .none) break;
+    } else return f;
+    const Piece = std.meta.Elem(@FieldType(h.Format, "pieces"));
+    var args: std.ArrayList(ids.Expr) = .empty;
+    var pieces: std.ArrayList(Piece) = .empty;
+    var text: std.ArrayList(u8) = .empty;
+    const places = try b.a.alloc(u32, folds.len);
+    for (places, folds, f.args) |*place, x, arg| {
+        place.* = std.math.cast(u32, args.items.len) orelse return error.BodyTooLarge;
+        switch (x) {
+            .none => try args.append(b.a, arg),
+            .text => |x_| if (!x_.gone) try args.append(b.a, arg),
+            .nested => |n| try args.appendSlice(b.a, n.args),
+        }
+    }
+    const display = try b.symbols.intern("new_display");
+    for (f.pieces) |piece| switch (piece) {
+        .text => |s| try text.appendSlice(b.a, b.symbols.get(s)),
+        .arg => |arg| {
+            switch (folds[arg.index]) {
+                .text => |lit_text| if (arg.constructor == display and std.meta.eql(arg.options, .{})) {
+                    try text.appendSlice(b.a, b.symbols.get(lit_text.symbol));
+                    continue;
+                },
+                .nested => |n| {
+                    for (n.pieces) |inner| switch (inner) {
+                        .text => |s| try text.appendSlice(b.a, b.symbols.get(s)),
+                        .arg => |x| {
+                            try pieces.append(b.a, .{ .text = try b.symbols.intern(text.items) });
+                            text.clearRetainingCapacity();
+                            const base = places[arg.index];
+                            var moved = x;
+                            moved.index += base;
+                            for ([_]*h.Format.Amount{ &moved.options.width, &moved.options.precision }) |c| {
+                                if (c.* == .arg) c.arg += base;
+                            }
+                            try pieces.append(b.a, .{ .arg = moved });
+                        },
+                    };
+                    continue;
+                },
+                .none => {},
+            }
+            try pieces.append(b.a, .{ .text = try b.symbols.intern(text.items) });
+            text.clearRetainingCapacity();
+            var moved = arg;
+            moved.index = places[arg.index];
+            for ([_]*h.Format.Amount{ &moved.options.width, &moved.options.precision }) |c| {
+                if (c.* == .arg) c.arg = places[c.arg];
+            }
+            try pieces.append(b.a, .{ .arg = moved });
+        },
+    };
+    try pieces.append(b.a, .{ .text = try b.symbols.intern(text.items) });
+    return .{ .args = args.items, .pieces = pieces.items, .written = f.written };
 }
 
 fn Operands(comptime B: type) type {
@@ -69,6 +175,8 @@ fn Operands(comptime B: type) type {
         nodes: []const I,
         ranges: []const assembly.Range = &.{},
         index: usize = 0,
+        uses: []const format.Input.Use = &.{},
+        folds: []Fold = &.{},
 
         // Ranges point into the original tokens. Names resolved a second buffer
         // with exactly one tuple element per range, preserving hygiene.
@@ -115,7 +223,29 @@ fn Operands(comptime B: type) type {
         }
         pub fn expression(self: *Self, index: u32, _: format.Arg) Error!h.Expr {
             if (index >= self.nodes.len) return error.BuiltinOperands;
-            return self.b.expr(self.nodes[index]);
+            const b = self.b;
+            const start = b.exprs.items.len;
+            const e = try b.expr(self.nodes[index]);
+            self.folds[index] = .none;
+            var at = @backingInt(e);
+            while (b.exprs.items[at] == .borrow and !b.exprs.items[at].borrow.raw) at = @backingInt(b.exprs.items[at].borrow.value);
+            const use = self.uses[index];
+            // The nodes from `at` on are the operand and its borrows only. Every node of a body has a type, so
+            // those that are folded away must go.
+            switch (b.exprs.items[at]) {
+                .lit => |lit| {
+                    const text = try shown(b, lit) orelse return e;
+                    const gone = use.plain == use.placeholders and use.counts == 0;
+                    self.folds[index] = .{ .text = .{ .symbol = text, .gone = gone } };
+                    if (gone) truncate(b, start);
+                },
+                .format => |nested| if (use.placeholders == 1 and use.shown == 1 and use.counts == 0) {
+                    self.folds[index] = .{ .nested = nested };
+                    truncate(b, at);
+                },
+                else => {},
+            }
+            return e;
         }
         pub fn formatConstructor(self: *Self, style: format.Style) Error!ids.Symbol {
             return switch (style) {

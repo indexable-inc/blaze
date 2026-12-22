@@ -18,8 +18,8 @@ pub fn allows(cache: anytype, t: ty.Ty, fill: Fill) anyerror!bool {
     switch (kind) {
         .prim, .fn_ptr, .fn_def, .array, .pattern => return true,
         // A vtable is an object too.
-        .ptr => |p| return (try cache.get(p.ty)).metadata != .vtable,
-        .ref => |r| return (try cache.get(r.ty)).metadata != .vtable and try dereferences(cache, r.ty),
+        .ptr => |p| return try cache.metadata(p.ty) != .vtable,
+        .ref => |r| return try cache.metadata(r.ty) != .vtable and try dereferences(cache, r.ty),
         .via => |x| return allows(cache, x.ty, fill),
         .tuple => |x| {
             for (ts.items(x.elems)) |e| if (!try allows(cache, e.term(), fill)) return false;
