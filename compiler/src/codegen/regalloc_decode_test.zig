@@ -278,7 +278,12 @@ fn apply(in: *Inputs, op: ssa.Op) anyerror!?u32 {
             break :blk try in.p(1);
         },
         .gep => try b.load64(try b.gep(try in.p(0), try in.p(1), width), 0),
-        .call => try b.call(0, .u64, &.{ try in.p(0), try in.p(1), try in.p(2), try in.x(), try in.y() }),
+        .call => blk: {
+            const args = [_]u32{ try in.p(0), try in.p(1), try in.p(2), try in.x(), try in.y() };
+            // A call of another signature is refused as a whole: `regalloc_check.signatures`.
+            for (args, 0..) |v, k| if (!b.insts.items(.ty)[b.resolve(v)].sameRegister(if (k < 3) .u64 else ty)) return error.NoSuchOperation;
+            break :blk try b.call(0, .u64, &args);
+        },
         .fn_ptr => try b.fnPtr(0),
         .call_indirect => try b.callIndirect(try in.p(2), .u64, &.{ try in.p(0), try in.p(1), try in.p(2) }),
         .syscall => try b.smulh(try in.p(0), try in.p(1)),
