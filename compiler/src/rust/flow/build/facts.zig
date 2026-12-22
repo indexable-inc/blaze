@@ -266,7 +266,9 @@ pub const Facts = struct {
                 break :blk if (n.w0 | n.w1 | n.w2 | n.w3 == 0) .move else .drop;
             },
             .alias => |alias| blk: {
-                if (alias.kind == .opaque_ or alias.kind == .inherent) return null;
+                if (alias.kind == .inherent) return null;
+                // Its bounds say whether it copies. What it hides may owe a drop.
+                if (alias.kind == .opaque_) break :blk try abstract(solver, v) orelse return null;
                 var concrete = v;
                 if ((try solver.normalize(&concrete)).status != .yes) return null;
                 if (concrete != v) {

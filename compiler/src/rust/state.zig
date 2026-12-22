@@ -391,6 +391,7 @@ pub const Gap = error{
     GapThreadLocal,
     GapThreadLocalType,
     GapThreeWayComparison,
+    GapTraitOpaque,
     GapTupleConstantProjection,
     GapTupleField,
     GapTupleHome,

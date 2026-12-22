@@ -64,7 +64,17 @@ pub const Product = struct {
 };
 
 const Job = struct { forward: ??T = null, bounds: ?ssa.FnId = null, shim: ?ssa.FnId = null, assertions: ?*const adapters.Assertions = null, external: ?u32 = null, foreign: T = .err, key: T, depth: u32, body: Body = undefined, c: bool, failure: ?anyerror = null };
-const Checked = struct { h: hir.Body, t: typed_tree.Typed };
+const Checked = struct {
+    h: hir.Body,
+    t: typed_tree.Typed,
+    /// Its types change on the way to an instance: it is generic, or it names a type that another body hides.
+    open: bool,
+
+    fn hides(ts: tys.Types, t: *const typed_tree.Typed) bool {
+        inline for (.{ t.expr_ty, t.pat_ty, t.local_ty }) |column| for (column) |x| if (ts.flags(x).has_alias) return true;
+        return false;
+    }
+};
 const Answer = @import("../types/query.zig").Answer;
 const Item = @FieldType(@FieldType(cfg.Constant, "value"), "item");
 
@@ -101,6 +111,35 @@ const Constants = struct {
         const ct = q.ts.get(value).ct_unevaluated;
         const key: Item = .{ .def = ct.def, .args = try fold.erase(q.ts, ct.args) };
         return q.structural(key);
+    }
+};
+
+/// Replaces each `impl Trait` in return position by the type that the body of its function gives it.
+const Reveal = struct {
+    queue: *Queue,
+    depth: u32 = 0,
+
+    pub fn visit(self: *Reveal, t: T) anyerror!T {
+        const s = self.queue;
+        if (!s.ts.flags(t).has_alias) return t;
+        // Two functions can hide each other's type.
+        if (self.depth >= 128) return error.OpaqueReturnDepth;
+        self.depth += 1;
+        defer self.depth -= 1;
+        const x = try fold.mapChildren(s.ts, t, self);
+        if (s.ts.tag(x) != .alias) return x;
+        const alias = s.ts.get(x).alias;
+        if (alias.kind != .opaque_) return x;
+        const owner = s.q.parent(alias.def) orelse return error.GapOpaqueDefinition;
+        // The impl that `Self` selects declares its own.
+        if (s.q.parent(owner)) |p| if (s.q.kind(p) == .trait) return error.GapTraitOpaque;
+        switch (s.q.kind(owner)) {
+            .fn_, .assoc_fn => {},
+            else => return error.GapOpaqueDefinition,
+        }
+        for ((try s.checkedBody(owner)).t.opaque_defs) |found| if (found.def == alias.def)
+            return self.visit(try fold.subst(s.ts, found.ty, alias.args));
+        return error.GapOpaqueDefinition;
     }
 };
 
@@ -373,12 +412,19 @@ pub const Queue = struct {
             var constants: Constants = .{ .queue = self };
             result = try constants.visit(result);
         }
-        if (ts.flags(result).has_alias) {
+        // A projection can name a hidden type, and its answer can hold another.
+        var steps: u32 = 0;
+        while (ts.flags(result).has_alias) : (steps += 1) {
+            if (steps == 128) return error.OpaqueReturnDepth;
+            const before = result;
+            var reveal: Reveal = .{ .queue = self };
+            result = try reveal.visit(result);
+            if (!ts.flags(result).has_alias) break;
             var table = types.infer.Table.init(self.a, ts);
             defer table.deinit();
             table.erased = true;
             var solver = types.solve.Solver(*DB.Worker).init(self.q, &table, &self.solve_cache, T.no_args);
-            if ((try solver.normalize(&result)).status != .yes) return error.GapInstanceNormalization;
+            if ((try solver.normalize(&result)).status != .yes or result == before) return error.GapInstanceNormalization;
         }
         result = try fold.erase(ts, result);
         const f = ts.flags(result);
@@ -490,60 +536,79 @@ pub const Queue = struct {
         return self.refused(.flow, error.FlowFault);
     }
 
-    pub fn graph(self: *Queue, key: Key) anyerror!Body {
-        const d = key.def;
-        const args = key.args;
-        const home = self.q.db.crates[d.crate];
+    fn declaredOutput(self: *Queue, d: Def) !T {
         const q = self.q;
-        const prev = q.current;
-        defer q.current = prev;
-        q.current = d.owner();
-        const output = switch (q.kind(d)) {
+        return switch (q.kind(d)) {
             .fn_, .assoc_fn => blk: {
                 const sig = try q.signature(d);
                 const list = self.ts.items(self.ts.get(sig.sig).sig.tys);
                 break :blk list[list.len - 1].term();
             },
             .const_, .assoc_const, .anon_const, .static => try q.typeOf(d),
-            else => return error.GapGraphOwner,
+            else => error.GapGraphOwner,
         };
-        const checks = self.program != null or (q.kind(d) != .fn_ and q.kind(d) != .assoc_fn);
-        const checked = if (self.checked.get(d)) |known| known orelse return self.refused(.bodies, error.BodyNeedsItself) else checked: {
-            try self.checked.put(self.a, d, null);
-            errdefer _ = self.checked.remove(d);
-            const keep = if (self.arena != null) self.a else self.scratch;
-            const h = bodies.lower(keep, home, d, home.symbols) catch |err| return self.refused(.bodies, err);
-            const t = bodies.checkCached(keep, self.ts, q, &h, home.options.edition, &self.solve_cache) catch |err| return self.refused(.bodies, err);
-            if (t.faults.len != 0) {
-                const f = t.faults[0];
-                var text: std.Io.Writer.Allocating = .init(self.a);
-                try text.writer.writeAll(@tagName(f.code));
-                if (f.a != T.err) {
-                    try text.writer.writeByte(' ');
-                    try types.show.write(&text.writer, self.ts, q, f.a);
-                }
-                self.out.fault = text.written();
-                if (f.member) self.out.member = home.symbols.get(f.name);
-                return self.refused(.bodies, if (f.code.state() == .gap) error.GapBody else error.BodyFault);
+    }
+
+    /// Every operation of a constant is checked, and of a function that runs in one.
+    fn overflows(self: *const Queue, d: Def) bool {
+        return self.program != null or (self.q.kind(d) != .fn_ and self.q.kind(d) != .assoc_fn);
+    }
+
+    /// The body of `d` as its source says it, with its types and, if instances differ from it, its borrows proved.
+    fn checkedBody(self: *Queue, d: Def) anyerror!*const Checked {
+        if (self.checked.get(d)) |known| return known orelse self.refused(.bodies, error.BodyNeedsItself);
+        const q = self.q;
+        const home = q.db.crates[d.crate];
+        const prev = q.current;
+        defer q.current = prev;
+        q.current = d.owner();
+        try self.checked.put(self.a, d, null);
+        errdefer _ = self.checked.remove(d);
+        const keep = if (self.arena != null) self.a else self.scratch;
+        const h = bodies.lower(keep, home, d, home.symbols) catch |err| return self.refused(.bodies, err);
+        const t = bodies.checkCached(keep, self.ts, q, &h, home.options.edition, &self.solve_cache) catch |err| return self.refused(.bodies, err);
+        if (t.faults.len != 0) {
+            const f = t.faults[0];
+            var text: std.Io.Writer.Allocating = .init(self.a);
+            try text.writer.writeAll(@tagName(f.code));
+            if (f.a != T.err) {
+                try text.writer.writeByte(' ');
+                try types.show.write(&text.writer, self.ts, q, f.a);
             }
-            // A borrow is proved here, where lifetimes still have names. An instance has only erased ones.
-            if (args != T.no_args and h.unrolled == 0) {
-                const generic: Flow = .{ .queue = self, .home = home, .output = try fold.erase(self.ts, output), .overflow = checks };
-                const proof = generic.run(&h, &t, null, .proof) catch |err| return self.refused(.flow, err);
-                if (proof == .fault) return self.flowFault(proof.fault);
-            }
-            const done = try keep.create(Checked);
-            done.* = .{ .h = h, .t = t };
-            self.checked.putAssumeCapacity(d, done);
-            break :checked done;
-        };
+            self.out.fault = text.written();
+            if (f.member) self.out.member = home.symbols.get(f.name);
+            return self.refused(.bodies, if (f.code.state() == .gap) error.GapBody else error.BodyFault);
+        }
+        const output = try self.declaredOutput(d);
+        const open = (try q.generics(d)).count() != 0 or self.ts.flags(output).has_alias or Checked.hides(self.ts, &t);
+        // A borrow is proved here, where lifetimes still have names. An instance has only erased ones.
+        if (open and h.unrolled == 0) {
+            const flow: Flow = .{ .queue = self, .home = home, .output = try fold.erase(self.ts, output), .overflow = self.overflows(d) };
+            const proof = flow.run(&h, &t, null, .proof) catch |err| return self.refused(.flow, err);
+            if (proof == .fault) return self.flowFault(proof.fault);
+        }
+        const done = try keep.create(Checked);
+        done.* = .{ .h = h, .t = t, .open = open };
+        self.checked.putAssumeCapacity(d, done);
+        return done;
+    }
+
+    pub fn graph(self: *Queue, key: Key) anyerror!Body {
+        const d = key.def;
+        const args = key.args;
+        const q = self.q;
+        const home = q.db.crates[d.crate];
+        const prev = q.current;
+        defer q.current = prev;
+        q.current = d.owner();
+        const checked = try self.checkedBody(d);
         // Flow needs concrete ownership facts before it can elaborate drops.
-        const flow: Flow = .{ .queue = self, .home = home, .output = try self.concrete(output, args), .overflow = checks };
+        const flow: Flow = .{ .queue = self, .home = home, .output = try self.concrete(try self.declaredOutput(d), args), .overflow = self.overflows(d) };
         var children: std.ArrayList(Body) = .empty;
         if (checked.h.unrolled == 0) {
-            var typed = if (args == T.no_args) checked.t else try self.visit(checked.t, args, 0, null);
+            var typed = if (checked.open) try self.visit(checked.t, args, 0, null) else checked.t;
             typed.args = args;
-            return flow.body(&checked.h, &typed, &children, if (args == T.no_args) .whole else .instance);
+            return flow.body(&checked.h, &typed, &children, if (checked.open) .instance else .whole);
         }
         const base = (try q.generics(d)).count();
         const instance = try unrolling.arguments(self.scratch, self.ts, args, base, checked.h.unrolled);

@@ -289,6 +289,25 @@ pub const all = [_]Program{
     \\    (live ^ KNOWN << 1 ^ arrays as i32) & 127
     \\}
     },
+    .{ .name = "hidden", .body =
+    \\trait Weigh { fn weigh(&self) -> u32; }
+    \\static mut ENDED: u32 = 0;
+    \\struct Held(u32);
+    \\impl Weigh for Held { fn weigh(&self) -> u32 { self.0 * 3 } }
+    \\impl Drop for Held { fn drop(&mut self) { unsafe { ENDED += self.0; } } }
+    \\struct Two<A, B>(A, B);
+    \\impl<A: Weigh, B: Weigh> Weigh for Two<A, B> { fn weigh(&self) -> u32 { self.0.weigh() ^ self.1.weigh() << 1 } }
+    \\fn held(n: u32) -> impl Weigh { Held(n) }
+    \\/// Hides a type that another function hides, beside one of its own parameter.
+    \\fn two<T: Weigh>(n: u32, x: T) -> impl Weigh { Two(held(n), x) }
+    \\fn steps(n: u32) -> impl Iterator<Item = u32> { (0..n).step_by(2) }
+    \\fn pairs(n: u32) -> impl Iterator<Item = (u32, u32)> { steps(n).zip((0..n).skip(1).step_by(2)) }
+    \\fn run() -> i32 {
+    \\    let mut n = { let x = two(2, two(5, Held(1))); held(4); x.weigh() };
+    \\    for (a, b) in pairs(9) { n = n.wrapping_mul(5) ^ a ^ b << 2; }
+    \\    ((n ^ n >> 9 ^ unsafe { ENDED } << 1) & 127) as i32
+    \\}
+    },
     .{ .name = "atomics", .body =
     \\use core::intrinsics::{self as raw, AtomicOrdering as AO};
     \\trait Word: Copy { fn of(n: i32) -> Self; fn bits(self) -> u32; }
