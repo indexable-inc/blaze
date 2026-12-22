@@ -433,52 +433,6 @@ pub fn bounds(a: std.mem.Allocator, target: ssa.FnId, location: bool) !ssa.Funct
     return b.finish();
 }
 
-// Flow preserves unreachable continuations for diagnostics. Only a block that `unwinds` can reach
-// may demand another instance or a constant.
-pub fn reachable(a: std.mem.Allocator, b: g.Body, unwinds: bool) ![]bool {
-    const live = try a.alloc(bool, b.blocks.len);
-    @memset(live, false);
-    const todo = try a.alloc(g.Block, b.blocks.len);
-    defer a.free(todo);
-    const Visit = struct {
-        live: []bool,
-        todo: []g.Block,
-        n: usize = 0,
-        fn add(self: *@This(), block: g.Block) !void {
-            const i = @backingInt(block);
-            if (i >= self.live.len) return error.InvalidBlock;
-            if (self.live[i]) return;
-            self.live[i] = true;
-            self.todo[self.n] = block;
-            self.n += 1;
-        }
-    };
-    var v = Visit{ .todo = todo, .live = live };
-    try v.add(.entry);
-    var i: usize = 0;
-    while (i < v.n) : (i += 1) {
-        const terminator = b.blocks[@backingInt(todo[i])].terminator;
-        if (unwinds) switch (code.unwind.edge(terminator)) {
-            .cleanup => |to| try v.add(to),
-            .resume_, .terminate, .unreachable_ => {},
-        };
-        switch (terminator) {
-            .goto => |dest| try v.add(dest),
-            .switch_int => |sw| {
-                for (try code.range(g.Target, b.targets, sw.targets)) |t| try v.add(t.block);
-                if (sw.otherwise) |dest| try v.add(dest);
-            },
-            .call => |c| if (c.target) |dest| try v.add(dest),
-            inline .assert, .drop => |c| try v.add(c.target),
-            .unreachable_, .return_, .tail_call => {},
-            .unwind_terminate => {},
-            .unwind_resume => if (!unwinds) return error.InvalidLoweredTerminator,
-            .yield, .canceled, .false_edge, .false_unwind => return error.InvalidLoweredTerminator,
-        }
-    }
-    return live;
-}
-
 // Empty and single-field environments retain closure identity only in function keys.
 
 const A = std.mem.Allocator;
