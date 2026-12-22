@@ -207,7 +207,8 @@ const Follow = enum(u3) {
                         .fat_arrow, .eq, .pipe, .semi, .colon, .gt, .shr, .l_bracket, .l_brace, .kw_as, .kw_where => true,
                         else => false,
                     },
-                    .vis => canStart(.ty, tag, view, at, view.tokens.editionAt(at)) and !(tag == .ident and std.mem.eql(u8, view.word(at), "priv")),
+                    // Any word but `priv` may follow, `struct` too.
+                    .vis => (tt.ident(tag) or canStart(.ty, tag, view, at, view.tokens.editionAt(at))) and !(tag == .ident and std.mem.eql(u8, view.word(at), "priv")),
                 };
             },
             .capture => |c| return switch (self) {
