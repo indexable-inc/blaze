@@ -220,6 +220,7 @@ fn matchesMethod(q: anytype, owner: Def, left: ty.Term, actual: u32, right: ty.T
     var rhs = try supers.visit(right);
     if (lhs == rhs) return true;
     if ((try solver.normalize(&lhs)).status != .yes or (try solver.normalize(&rhs)).status != .yes) return error.MethodNormalization;
+    if (table.owed.items.len != 0) return error.MethodOutlives;
     return lhs == rhs or (actual != 0 and try matchesBinder(&table, lhs, actual, rhs, required_count));
 }
 

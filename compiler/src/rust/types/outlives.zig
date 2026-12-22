@@ -1,0 +1,216 @@
+//! Outlives predicates that types alone cannot decide. A body erases its
+//! regions, so whoever needs such a predicate owes it: the debt lives in the
+//! inference table (a rollback forgets it with the probe that made it), the
+//! body checker gives it a place, and `flow` has to pay it.
+const std = @import("std");
+const ty = @import("ty.zig");
+const fold = @import("fold.zig");
+const Def = @import("../ids.zig").Def;
+const Expr = @import("../body/hir.zig").Expr;
+const Term = ty.Term;
+
+/// `predicate` indexes `declared(q, def)`. Null `at`: found inside a proof.
+pub const Owed = struct { at: ?Expr = null, def: Def, predicate: u32, args: ty.List };
+
+pub fn is(ts: ty.Types, pred: Term) bool {
+    return switch (ts.tag(pred)) {
+        .outlives_ty, .outlives_region => true,
+        else => false,
+    };
+}
+
+pub fn declared(q: anytype, def: Def) ![]const ty.Pred {
+    return if (q.kind(def) == .opaque_type) q.itemBounds(def) else q.predicates(def);
+}
+
+/// `open`: an inference variable still hides the answer.
+pub const Verdict = enum { proved, open, owed };
+
+/// `subject` and `bound` are instantiated; `closures` lists what each closure captures.
+pub fn judge(ts: ty.Types, env: Term, closures: anytype, subject: Term, bound: Term) !Verdict {
+    if (subject == Term.re_static) return .proved;
+    if (subject == bound and subject != Term.re_erased) return .proved;
+    if (ts.tag(bound) == .re_infer) return .open;
+    switch (ts.tag(subject)) {
+        .re_infer => return .open,
+        .re_erased, .re_param, .re_bound, .re_placeholder => return .owed,
+        else => {},
+    }
+    var walk: Holds(@TypeOf(closures)) = .{ .ts = ts, .env = env, .closures = closures };
+    defer walk.seen.deinit(ts.allocator());
+    _ = try walk.visit(subject);
+    return if (walk.loan) .owed else if (walk.open) .open else .proved;
+}
+
+/// Whether a type can hold a loan. A projection cannot when its arguments do not.
+fn Holds(comptime Closures: type) type {
+    return struct {
+        ts: ty.Types,
+        env: Term,
+        closures: Closures,
+        loan: bool = false,
+        open: bool = false,
+        depth: u32 = 0,
+        seen: std.AutoHashMapUnmanaged(Term, void) = .empty,
+
+        pub fn visit(w: *@This(), t: Term) anyerror!Term {
+            if (w.loan) return t;
+            switch (w.ts.get(t)) {
+                .prim, .re_static => {},
+                .infer, .ct_infer, .re_infer => w.open = true,
+                .param, .alias => if (!try w.static(t)) {
+                    if (w.ts.tag(t) == .param) w.loan = true else return w.children(t);
+                },
+                .closure => |x| {
+                    const known = if (Closures == void) null else w.closures.get(x.def);
+                    if (known) |callable| {
+                        _ = try w.visit(callable.captures);
+                    } else w.loan = true;
+                },
+                .re_erased, .re_param, .re_bound, .re_placeholder, .placeholder, .dynamic, .fn_ptr, .coroutine, .coroutine_closure => w.loan = true,
+                else => return w.children(t),
+            }
+            return t;
+        }
+        fn children(w: *@This(), t: Term) anyerror!Term {
+            if ((try w.seen.getOrPut(w.ts.allocator(), t)).found_existing) return t;
+            if (w.depth == 128) return error.FoldOverflow;
+            w.depth += 1;
+            defer w.depth -= 1;
+            return fold.mapChildren(w.ts, t, w);
+        }
+        fn static(w: *@This(), t: Term) !bool {
+            for (w.ts.items(w.env)) |fact| switch (w.ts.get(fact.term())) {
+                .outlives_ty => |p| if (p.regions == 0 and p.region == Term.re_static and p.ty == t) return true,
+                else => {},
+            };
+            return false;
+        }
+    };
+}
+
+/// A well-formed `&'a T` or `S<'a, T>` already proves the bounds that it
+/// needs. Inputs of a function and the header of an impl are such evidence;
+/// a function's result is not.
+pub fn implied(ts: ty.Types, q: anytype, def: Def, pred: Term) !bool {
+    const Q = @TypeOf(q.*);
+    var walk: Evidence(@TypeOf(q)) = .{ .ts = ts, .q = q, .pred = pred };
+    defer walk.seen.deinit(ts.allocator());
+    switch (q.kind(def)) {
+        .impl => {
+            const imp = try q.impl(def);
+            _ = try walk.visit(imp.self);
+            if (imp.trait) |tr| _ = try walk.visit(tr.args);
+        },
+        .fn_, .assoc_fn => if (comptime @hasDecl(Q, "signature")) {
+            const tys = ts.items(ts.get((try q.signature(def)).sig).sig.tys);
+            for (tys[0 .. tys.len - 1]) |t| _ = try walk.visit(t.term());
+        },
+        else => {},
+    }
+    return walk.found;
+}
+
+fn Evidence(comptime Q: type) type {
+    return struct {
+        ts: ty.Types,
+        q: Q,
+        pred: Term,
+        found: bool = false,
+        depth: u32 = 0,
+        seen: std.AutoHashMapUnmanaged(Term, void) = .empty,
+
+        pub fn visit(w: *@This(), t: Term) anyerror!Term {
+            if (w.found or (try w.seen.getOrPut(w.ts.allocator(), t)).found_existing) return t;
+            if (w.depth == 128) return error.FoldOverflow;
+            w.depth += 1;
+            defer w.depth -= 1;
+            switch (w.ts.get(t)) {
+                .ref => |r| {
+                    const subject, const bound = switch (w.ts.get(w.pred)) {
+                        .outlives_ty => |p| .{ p.ty, p.region },
+                        .outlives_region => |p| .{ p.a, p.b },
+                        else => return error.UnsupportedPredicate,
+                    };
+                    if (r.region == bound and try component(w.ts, r.ty, subject, 0)) w.found = true;
+                },
+                .adt => |x| for (try w.q.predicates(x.def)) |p| {
+                    if (is(w.ts, p) and try fold.subst(w.ts, p, x.args) == w.pred) w.found = true;
+                },
+                // Binders shift regions, and a projection's arguments need not be well-formed uses.
+                .fn_ptr, .dynamic, .alias => return t,
+                else => {},
+            }
+            return fold.mapChildren(w.ts, t, w);
+        }
+    };
+}
+
+/// `t: 'r` holds only when each component's does.
+fn component(ts: ty.Types, t: Term, part: Term, depth: u32) !bool {
+    if (t == part) return true;
+    if (depth == 128) return error.FoldOverflow;
+    switch (ts.get(t)) {
+        inline .ref, .slice, .array, .ptr, .pattern => |x, tag| {
+            if (tag == .ref and x.region == part) return true;
+            const inner = if (@hasField(@TypeOf(x), "ty")) x.ty else x.elem;
+            return component(ts, inner, part, depth + 1);
+        },
+        .tuple => |x| return any(ts, x.elems, part, depth),
+        .adt => |x| return any(ts, x.args, part, depth),
+        else => return false,
+    }
+}
+fn any(ts: ty.Types, args: Term, part: Term, depth: u32) error{FoldOverflow}!bool {
+    for (ts.items(args)) |arg| if (arg.sort != .const_ and try component(ts, arg.term(), part, depth + 1)) return true;
+    return false;
+}
+
+/// What a declared predicate says about these arguments.
+pub fn instance(ts: ty.Types, pred: Term, args: ty.List) !struct { subject: Term, bound: Term, binder: bool } {
+    return switch (ts.get(try fold.subst(ts, pred, args))) {
+        .outlives_ty => |p| .{ .subject = p.ty, .bound = p.region, .binder = p.regions != 0 },
+        .outlives_region => |p| .{ .subject = p.a, .bound = p.b, .binder = p.regions != 0 },
+        else => error.UnsupportedPredicate,
+    };
+}
+
+test "rust.body outlives obligations are proved from types or handed to flow" {
+    const owes = @import("solve/source_test.zig").owes;
+    // `sound` bodies are valid Rust that only regions can prove.
+    const Case = struct { owed: usize, sound: bool = false, source: []const u8 };
+    const decl = " #[lang=\"sized\"] trait S{} #[lang=\"fn_once\"] trait Once<A>{#[lang=\"fn_once_output\"] type Output;} fn want<T:'static>(_:T){} trait Any{} impl<T:'static> Any for T{} fn any<T:Any>(_:T){} struct Own<T>(T); trait Long:'static{} trait Longer:Long{} struct Held<'a,T:'a>(&'a T); trait Show{} impl<'a,T:'a> Show for Held<'a,T>{} fn show<T:Show>(_:T){} fn near<'a,T:'a>(_:&'a T){} fn far<'a,T:'a>(_:T,_:&'a u8){}";
+    for ([_]Case{
+        // `T: 'static` through a call, directly and through an impl's condition.
+        .{ .owed = 1, .source = "fn f(x:&u8){want(x)}" },
+        .{ .owed = 1, .source = "fn f<T>(x:T){want(x)}" },
+        .{ .owed = 1, .source = "fn f(x:&u8){any(x)}" },
+        .{ .owed = 1, .source = "fn f(x:&u8){any(Own(x))}" },
+        // The second proof must not find the first one's debt paid by a cache.
+        .{ .owed = 2, .source = "fn f(x:&u8){any(x); any(x)}" },
+        .{ .owed = 0, .source = "fn f(x:u8){want(x); any(Own(x))}" },
+        .{ .owed = 0, .source = "fn f<T:'static>(x:T){want(Own(x))}" },
+        .{ .owed = 0, .source = "fn f<T:Longer>(x:T){want(x)}" },
+        // A closure owes for what it captures.
+        .{ .owed = 1, .source = "fn f(x:u8){let r=&x; want(move||{r;})}" },
+        .{ .owed = 0, .source = "fn f(x:u8){want(move||{x;})}" },
+        // A struct's own bound, and one that its header or a reference implies.
+        .{ .owed = 1, .sound = true, .source = "fn f<'a,T>(x:&'a T)->Bound<'a,T>{Bound(x)} struct Bound<'a,T:'a>(&'a T);" },
+        .{ .owed = 0, .source = "fn f<T:Show>(x:T){show(x)}" },
+        .{ .owed = 0, .source = "fn f<'a,T>(x:Held<'a,T>){show(x)}" },
+        .{ .owed = 0, .source = "fn f<T>(x:&T){near(x)}" },
+        .{ .owed = 1, .sound = true, .source = "fn f<T>(x:T,y:&u8){far(x,y)}" },
+        .{ .owed = 1, .source = "fn f<'a>(x:&'a u8)->impl Show+'static{Mine(x)} struct Mine<'a>(&'a u8); impl<'a> Show for Mine<'a>{}" },
+    }) |case| {
+        var buf: [2048]u8 = undefined;
+        const text = try std.fmt.bufPrint(&buf, "{s}{s}", .{ case.source, decl });
+        const n = owes(text, !case.sound) catch |err| {
+            std.debug.print("{t}: {s}\n", .{ err, case.source });
+            return err;
+        };
+        std.testing.expectEqual(case.owed, n) catch |err| {
+            std.debug.print("{s}\n", .{case.source});
+            return err;
+        };
+    }
+}

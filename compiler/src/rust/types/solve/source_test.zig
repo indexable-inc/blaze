@@ -4,10 +4,17 @@ const ty = @import("../ty.zig");
 const typed = @import("../../body/typed.zig");
 
 pub fn check(source: []const u8) !?typed.Code {
-    return run(false, source);
+    return (try run(.body, source)).code;
+}
+/// How many predicates the body leaves to `flow`, which must not accept a `broken` body that owes any.
+pub fn owes(source: []const u8, broken: bool) !usize {
+    const out = try run(.body, source);
+    if (out.code != null) return error.Refused;
+    if (broken and out.outlives != 0) try std.testing.expect(!out.accepted);
+    return out.outlives;
 }
 
-fn run(comptime coherence: bool, source: []const u8) !(if (coherence) ?[]const u8 else ?typed.Code) {
+fn run(comptime what: enum { body, coherence }, source: []const u8) !(if (what == .coherence) ?[]const u8 else struct { code: ?typed.Code, outlives: usize, accepted: bool }) {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -28,7 +35,7 @@ fn run(comptime coherence: bool, source: []const u8) !(if (coherence) ?[]const u
     var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{&names}, &.{names.rows.len}, 1);
     var q = db.worker(a, 0);
     try q.buildIndex();
-    if (coherence) {
+    if (what == .coherence) {
         for (db.definitions) |d| {
             rust.items.check.coherence(&q, d) catch |err| switch (err) {
                 error.Reported => return q.faults.items[q.faults.items.len - 1].reason,
@@ -39,12 +46,21 @@ fn run(comptime coherence: bool, source: []const u8) !(if (coherence) ?[]const u
     }
     const body = try rust.body.lower(a, &names, names.children(names.table.root)[0], symbols);
     const out = try rust.body.check(a, ts, &q, &body, .rust2024);
-    return if (out.faults.len == 0) null else out.faults[0].code;
+    const accepted = out.faults.len == 0 and out.outlives.len != 0 and blk: {
+        const tys = ts.items(ts.get((try q.signature(body.owner)).sig).sig.tys);
+        const output = try rust.types.fold.erase(ts, tys[tys.len - 1].term());
+        const result = rust.flow.runWithItems(a, ts, &q, &body, &out, output, .rust2024, true) catch |err| switch (err) {
+            error.GapOutlives => break :blk false,
+            else => return err,
+        };
+        break :blk result == .body;
+    };
+    return .{ .accepted = accepted, .code = if (out.faults.len == 0) null else out.faults[0].code, .outlives = out.outlives.len };
 }
 
 test "rust.types.solve overlap depends on whether downstream impls are possible" {
     const t = std.testing;
     const decl = " #[lang=\"sized\"] trait S{} trait A{} trait B{} struct V<T>(T); impl<T:A>B for T{} ";
-    try t.expect(try run(true, decl ++ "impl<T>B for V<T>{}") == null);
-    try t.expectEqualStrings("E0119", (try run(true, decl ++ "impl A for V<u8>{} impl B for V<u8>{}")).?);
+    try t.expect(try run(.coherence, decl ++ "impl<T>B for V<T>{}") == null);
+    try t.expectEqualStrings("E0119", (try run(.coherence, decl ++ "impl A for V<u8>{} impl B for V<u8>{}")).?);
 }
