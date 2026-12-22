@@ -56,7 +56,7 @@ pub fn native(a: A, io: Io, args: []const S, w: *Io.Writer, home: S) !u8 {
         return 1;
     };
     var hits: usize = 0;
-    var image = try mono.cache.compile(a, io, home, &out.module, &hits);
+    var image = try mono.native.compile(a, io, home, &out.module, &hits);
     defer image.deinit(a);
     var stats: Stats = .{};
     stats.add(out, start);
@@ -107,7 +107,7 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
             var image = try arm.compileModule(a, &product.module, .native);
             defer image.deinit(a);
             stats.add(product, start);
-            try mono.runner.compare(a, io, sample.source, &.{ try std.process.executablePathAlloc(io, a), flag, sample.file }, &image, product.entry);
+            try mono.native.compare(a, io, sample.source, &.{ try std.process.executablePathAlloc(io, a), flag, sample.file }, &image, product.entry);
             try w.print("run: {s} JIT and executable match rustc\n", .{sample.file});
         }
         try stats.print(w);

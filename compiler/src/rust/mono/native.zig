@@ -1,0 +1,300 @@
+//! Only compiler-owned fixtures may enter the host runner. Corpus callers
+//! must supply a confined runner even for the oracle binary.
+const std = @import("std");
+const A = std.mem.Allocator;
+const Io = std.Io;
+const S = []const u8;
+const Result = std.process.RunResult;
+
+pub const Runner = struct {
+    confined: ?*const fn (A, Io, []const S, Io.Timeout) anyerror!Result = null,
+
+    pub fn run(self: Runner, a: A, io: Io, argv: []const S) !Result {
+        const spawn = self.confined orelse return error.GapConfinedRunner;
+        return spawn(a, io, argv, deadline(io));
+    }
+
+    fn deadline(io: Io) Io.Timeout {
+        const timeout: Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } };
+        return timeout.toDeadline(io);
+    }
+
+    fn fixture(a: A, io: Io, argv: []const S) !Result {
+        if (argv.len == 0) return error.MissingWorker;
+        return std.process.run(a, io, .{
+            .argv = argv,
+            .timeout = deadline(io),
+            .stdout_limit = .limited(1 << 20),
+            .stderr_limit = .limited(1 << 20),
+        });
+    }
+};
+
+fn match(expected: Result, actual: Result) !void {
+    if (!std.meta.eql(expected.term, actual.term)) return error.StatusMismatch;
+    if (!std.mem.eql(u8, expected.stdout, actual.stdout)) return error.StdoutMismatch;
+    if (!std.mem.eql(u8, expected.stderr, actual.stderr)) return error.StderrMismatch;
+}
+
+/// The caller supplies a built-in source and either a worker command or a
+/// linked fixture. No path from a package is allowed here.
+pub fn compare(a: A, io: Io, source: S, worker_argv: []const S, image: *const @import("../../codegen/aarch64.zig").CompiledModule, entry: u32) !void {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const tmp = arena.allocator();
+    const cwd = Io.Dir.cwd();
+    const windows = @import("builtin").os.tag == .windows;
+    var nonce: [16]u8 = undefined;
+    try io.randomSecure(&nonce);
+    const dir = try std.fmt.allocPrint(tmp, "{s}blaze-oracle-{s}", .{
+        if (windows) ".\\" else "/tmp/", std.fmt.bytesToHex(nonce, .lower),
+    });
+    try cwd.createDir(io, dir, if (windows) .default_dir else .fromMode(0o700));
+    defer cwd.deleteTree(io, dir) catch |err| std.log.err("remove {s}: {t}", .{ dir, err });
+    const src = try std.fs.path.join(tmp, &.{ dir, "fixture.rs" });
+    const exe = try std.fs.path.join(tmp, &.{ dir, if (windows) "oracle.exe" else "oracle" });
+    try cwd.writeFile(io, .{ .sub_path = src, .data = source });
+    const build = try Runner.fixture(tmp, io, &.{
+        "rustc", "+nightly-2026-11-15", "--edition=2024", "-Cpanic=abort", "-Ccodegen-units=1", "-lSystem", src, "-o", exe,
+    });
+    if (!build.term.success()) {
+        std.log.err("rustc {f}: {s}", .{ build.term, build.stderr });
+        return error.OracleCompilationFailed;
+    }
+    const oracle = try Runner.fixture(tmp, io, &.{exe});
+    const worker = try Runner.fixture(tmp, io, worker_argv);
+    try match(oracle, worker);
+    const linked = try std.fs.path.join(tmp, &.{ dir, "linked" });
+    try @import("../../codegen/macho.zig").writeExecutableFile(tmp, io, linked, image, entry, "fixture");
+    try match(oracle, try Runner.fixture(tmp, io, &.{linked}));
+}
+
+test "rust.mono runner requires confinement and compares both streams and termination" {
+    const t = std.testing;
+    const runner: Runner = .{};
+    try t.expectError(error.GapConfinedRunner, runner.run(t.allocator, t.io, &.{}));
+    var bytes = [_]u8{ 'a', 'b' };
+    const original: Result = .{ .term = .{ .exited = 17 }, .stdout = bytes[0..1], .stderr = bytes[1..] };
+    try match(original, original);
+    var changed = original;
+    changed.stdout = &.{};
+    try t.expectError(error.StdoutMismatch, match(original, changed));
+    changed = original;
+    changed.stderr = &.{};
+    try t.expectError(error.StderrMismatch, match(original, changed));
+    changed = original;
+    changed.term = .{ .exited = 0 };
+    try t.expectError(error.StatusMismatch, match(original, changed));
+}
+
+const ssa = @import("../../ir/ssa/mod.zig");
+const dep = @import("../../store/dep_fn_cache.zig");
+const summary = @import("../../store/fn_summary.zig");
+const artifact = @import("../../store/artifact_cache.zig");
+const arm = @import("../../codegen/aarch64/module.zig");
+const Image = @import("../../codegen/aarch64/types.zig").CompiledModule;
+
+// Build.consider hashes the physical signature and every SSA column. Include
+// the remaining function metadata in the shard key. Bucket by code shape so
+// a small edit doesn't republish a single pack containing every cached leaf.
+fn shard(f: *const ssa.Function) summary.FnValId {
+    var key: summary.FnValId = @splat(0);
+    key[0] = @bitCast(f.attrs);
+    std.mem.writeInt(u32, key[1..5], f.param_noalias_mask, .little);
+    key[5] = @backingInt(f.ret_type);
+    key[6] = f.param_count;
+    key[7] = @truncate(f.insts.len);
+    return key;
+}
+
+pub fn compile(a: A, io: std.Io, home: []const u8, module: *const ssa.Module, hits: *usize) !Image {
+    const compiler = summary.compiledKey(try artifact.compilerId(io), &.{}, 0, "rust.mono.aarch64-macos.native.v1");
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    var cache: dep.Build = .{
+        .store = .{ .io = io, .dir = try dep.openDir(io, home) },
+        .compiler = compiler,
+        .arena = scratch,
+        .tier = 0,
+    };
+    defer cache.deinit();
+
+    // BZFN uses a nonempty path for lookup and capture. Spelling and dense
+    // definition numbers are not inputs to emission of relocation-free code.
+    var view = module.*;
+    view.functions = try module.functions.clone(scratch);
+    try cache.prepare(view.functions.items.len);
+    for (view.functions.items, 0..) |*f, i| {
+        f.name = "rust.mono";
+        try cache.consider(shard(f), &view, i);
+    }
+    const image = try arm.compileWithDeps(a, &view, &cache);
+    hits.* = cache.count;
+    return image;
+}
+
+test "rust.mono native leaves survive renaming and reordering but invalidate on body or metadata changes" {
+    const t = std.testing;
+    var dir = t.tmpDir(.{});
+    defer dir.cleanup();
+    var storage = std.heap.ArenaAllocator.init(t.allocator);
+    defer storage.deinit();
+    const a = storage.allocator();
+    const home = try dir.dir.realPathFileAlloc(t.io, ".", a);
+    const Case = struct {
+        value: u64 = 7,
+        name: []const u8 = "",
+        cold: bool = false,
+        first: bool = true,
+        hits: usize,
+    };
+    for ([_]Case{
+        .{ .hits = 0 },
+        .{ .hits = 1, .first = false, .name = "other" },
+        .{ .hits = 0, .value = 8 },
+        .{ .hits = 0, .cold = true },
+        .{ .hits = 1 },
+    }) |case| {
+        var m: ssa.Module = .{};
+        var leaf = try ssa.SsaBuilder.init(a, case.name, &.{}, .u64);
+        defer leaf.deinit();
+        leaf.switchToBlock(try leaf.createBlock());
+        try leaf.ret(try leaf.constU64(case.value));
+        var f = try leaf.finish();
+        f.attrs.cold = case.cold;
+        const id: ssa.FnId = @intFromBool(!case.first);
+        var caller = try ssa.SsaBuilder.init(a, "caller", &.{}, .u64);
+        defer caller.deinit();
+        caller.switchToBlock(try caller.createBlock());
+        try caller.ret(try caller.call(id, .u64, &.{}));
+        if (case.first) _ = try m.addFunction(a, f);
+        _ = try m.addFunction(a, try caller.finish());
+        if (!case.first) _ = try m.addFunction(a, f);
+        const expected = try arm.compileModule(a, &m, .native);
+        var hits: usize = 0;
+        const actual = try compile(a, t.io, home, &m, &hits);
+        try t.expectEqual(case.hits, hits);
+        try t.expectEqualStrings(case.name, m.functions.items[id].name);
+        try t.expectEqualSlices(u32, expected.words.items, actual.words.items);
+        try t.expectEqualSlices(u32, expected.fn_frame_sizes.items, actual.fn_frame_sizes.items);
+    }
+}
+
+const ladder = @import("../../ladder/mod.zig");
+
+test "rust.mono code rung scores shared demands once in a package" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data =
+        \\[package]
+        \\name = "sample"
+        \\version = "0.1.0"
+        \\edition = "2024"
+        \\[lib]
+        \\path = "root.rs"
+    });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "root.rs", .data =
+        \\fn leaf() -> i32 { 37 }
+        \\pub fn left() -> i32 { leaf() }
+        \\pub fn right() -> i32 { leaf() }
+    });
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    var out = std.Io.Writer.Allocating.init(a);
+    errdefer std.debug.print("{s}", .{out.written()});
+    try t.expectEqual(0, try ladder.command(a, t.io, &.{ root, "--rung=code", "--jobs=1" }, &out.writer));
+    try t.expect(std.mem.indexOf(u8, out.written(), "3 instances") != null);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "root.rs", .data =
+        \\fn broken() -> i32 { false }
+        \\fn leaf() -> i32 { 37 }
+        \\pub fn left() -> i32 { leaf() }
+        \\pub fn right() -> i32 { leaf() }
+    });
+    out = std.Io.Writer.Allocating.init(a);
+    try t.expectEqual(1, try ladder.command(a, t.io, &.{ root, "--rung=code", "--jobs=1", "--failures" }, &out.writer));
+    try t.expect(std.mem.indexOf(u8, out.written(), "4 demands, 3 instances") != null);
+    try t.expect(std.mem.indexOf(u8, out.written(), "broken token") != null);
+}
+
+const mono = @import("mod.zig");
+const work = @import("../../fast/work_pool.zig");
+const Product = mono.Product;
+const single = mono.single;
+const fixture_source = mono.fixture;
+const bounds_fixture = mono.bounds_fixture;
+const virtual_fixture = mono.virtual_fixture;
+const foreign_fixture = mono.foreign_fixture;
+const start_fixture = mono.start_fixture;
+const reduced = mono.reduced;
+test "rust.mono reachable function items share dense ids and ignore dead bodies" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var out: Product = .{};
+    errdefer std.debug.print("fault {?s}\n", .{out.fault});
+    try single(arena.allocator(), fixture_source ++ "\nfn dead() -> i32 { false }", null, &out);
+    try std.testing.expectEqual(2, out.module.functions.items.len);
+    try std.testing.expectEqual(2, out.chain);
+    out = .{};
+    if (@import("builtin").os.tag == .macos and @import("builtin").cpu.arch == .aarch64) {
+        try single(arena.allocator(), bounds_fixture, null, &out);
+        try std.testing.expectEqual(5, out.module.functions.items.len);
+        out = .{};
+        try single(arena.allocator(), foreign_fixture, null, &out);
+        try std.testing.expectEqual(1, out.module.extern_syms.items.len);
+        out = .{};
+    }
+    try single(arena.allocator(), virtual_fixture, null, &out);
+    try std.testing.expectEqual(1, out.module.vtable_entries.items.len);
+    const offset = out.module.vtable_entries.items[0].rodata_offset;
+    try std.testing.expectEqual(4, offset);
+    try std.testing.expectEqual(3, std.mem.readInt(u32, out.module.rodata.items[0..4], .little));
+    try std.testing.expect(out.module.vtable_entries.items[0].callee < out.module.functions.items.len);
+    try std.testing.expectEqual(2, out.chain);
+    try std.testing.expectEqual(3, out.module.functions.items.len);
+    out = .{};
+    try single(arena.allocator(), start_fixture, null, &out);
+    try std.testing.expectEqual(2, out.entry);
+    out = .{};
+    try single(arena.allocator(), reduced, null, &out);
+    try std.testing.expectEqual(2, out.module.functions.items.len);
+}
+
+test "rust.mono recursion, repeated demands, scalar data and named failures" {
+    const t = std.testing;
+    const prefix = fixture_source[0..comptime std.mem.indexOf(u8, fixture_source, "fn leaf").?];
+    const entry = fixture_source[comptime std.mem.indexOf(u8, fixture_source, "#[unsafe").?..];
+    const cases = [_]struct { S, usize }{
+        .{ "fn leaf()->i32 { leaf() }", 2 },
+        .{ "fn leaf()->i32 { let f=|| 37; f() }", 3 },
+        .{ "fn leaf()->i32 { let x=37; let f=move || x; f() }", 3 },
+        .{ "fn leaf()->i32 { let x=37; let f=|| x; f() }", 3 },
+        .{ "fn f()->i32{37} fn leaf()->i32 { let p:fn()->i32=f; p() }", 3 },
+        .{ "trait Get { fn get(&self)->i32; } impl Get for i32 { fn get(&self)->i32{37} } fn leaf()->i32{ 3i32.get() }", 3 },
+        .{ "#[lang=\"unsize\"] trait Widen<T:PointeeSized>:PointeeSized{} trait Get { fn get(&self)->i32; } impl Get for i32 { fn get(&self)->i32{37} } fn call(x:&dyn Get)->i32{x.get()} fn leaf()->i32{let n=3i32; call(&n)}", 4 },
+        .{ "fn other()->i32{3} fn leaf()->i32{ if true {other()} else {other()} }", 3 },
+        .{ "const N:usize=3; #[unsafe(no_mangle)] fn take(x:[u8;N])->i32{7} fn leaf()->i32{1}", 3 },
+        .{ "const fn value()->i32{21} const fn nested()->i32{value()} const K:i32=nested(); fn leaf()->i32{ K }", 2 },
+        .{ "fn length(_: &str)->i32{37} fn leaf()->i32{length(\"a\\nb\")}", 3 },
+        .{ "const K:i32=42; fn leaf()->i32{ K }", 2 },
+        .{ "static N:i32=9; fn leaf()->i32{ N }", 2 },
+    };
+    const lease = try work.acquirePool(t.io, 2);
+    defer lease.release();
+    for (cases) |case| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var out: Product = .{};
+        errdefer std.debug.print("case {s} fault {?s}\n", .{ case[0], out.fault });
+        try single(a, try std.mem.concat(a, u8, &.{ prefix, case[0], entry }), lease.pool, &out);
+        try t.expectEqual(case[1], out.module.functions.items.len);
+    }
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var out: Product = .{};
+    try t.expectError(error.GapStartRuntime, single(arena.allocator(), "fn main() {}", null, &out));
+}

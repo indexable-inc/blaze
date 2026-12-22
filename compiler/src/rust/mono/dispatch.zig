@@ -1,3 +1,4 @@
+const abi = @import("../code/abi.zig");
 const std = @import("std");
 const rust = @import("../mod.zig");
 const T = rust.ty.Term;
@@ -139,7 +140,6 @@ pub fn bounds(a: std.mem.Allocator, target: ssa.FnId) !ssa.Function {
 // Flow preserves unreachable continuations for diagnostics. On the abort
 // tier only normal edges can demand another instance or a constant.
 pub fn reachable(a: std.mem.Allocator, b: rust.graph.Body) ![]bool {
-    const g = rust.graph;
     const live = try a.alloc(bool, b.blocks.len);
     @memset(live, false);
     const todo = try a.alloc(g.Block, b.blocks.len);
@@ -173,4 +173,203 @@ pub fn reachable(a: std.mem.Allocator, b: rust.graph.Body) ![]bool {
         .yield, .false_edge, .false_unwind, .unwind_resume, .unwind_terminate => return error.InvalidLoweredTerminator,
     };
     return live;
+}
+
+// Empty and single-field environments retain closure identity only in function keys.
+
+const A = std.mem.Allocator;
+const g = rust.graph;
+const Child = struct { body: g.Body, signature: T };
+
+pub const Family = struct {
+    items: std.AutoHashMapUnmanaged(T, Child) = .empty,
+    envs: std.AutoHashMapUnmanaged(T, T) = .empty,
+
+    pub fn add(self: *Family, a: A, ts: rust.ty.Types, typed: *const rust.typed.Typed, children: []const g.Body) !void {
+        var captures: std.AutoHashMapUnmanaged(rust.ids.Def, []const rust.typed.Capture) = .empty;
+        defer captures.deinit(a);
+        for (typed.closures) |info| try captures.put(a, info.def, info.captures);
+        for (children) |child| {
+            if (child.args == 0 or child.locals.len <= child.args) return error.InvalidClosureBody;
+            const receiver = ts.get(child.locals[1].ty);
+            if (receiver != .ref) return error.GapOwnedClosure;
+            const closure = ts.get(receiver.ref.ty);
+            if (closure != .closure or closure.closure.def != child.owner) return error.InvalidClosureReceiver;
+            const key = try ts.make(.{ .fn_def = .{ .def = child.owner, .args = closure.closure.args } });
+            if (self.items.contains(key)) continue;
+            const fields = captures.get(child.owner) orelse return error.GapClosureInfo;
+            const env = switch (fields.len) {
+                0 => T.unit,
+                1 => fields[0].ty,
+                else => return error.GapMultiCapture,
+            };
+            try self.envs.put(a, receiver.ref.ty, env);
+            const parts = try a.alloc(rust.ty.Arg, child.args + 1);
+            for (parts[0..child.args], child.locals[1..][0..child.args]) |*arg, local| arg.* = .of(.ty, try self.physical(ts, local.ty));
+            parts[child.args] = .of(.ty, try self.physical(ts, child.locals[0].ty));
+            const sig = try ts.make(.{ .sig = .{ .tys = try ts.list(parts), .flags = .{}, .abi = .empty } });
+            // A scoring lane drops the parent's arena before visiting the child.
+            var body = child;
+            if (child.promoted.len != 0 or child.asms.len != 0) return error.GapClosureData;
+            inline for (.{ "locals", "blocks", "statements", "statement_origins", "operands", "targets", "annotations" }) |field| {
+                const slice = @field(child, field);
+                @field(body, field) = try a.dupe(std.meta.Elem(@TypeOf(slice)), slice);
+            }
+            const paths = try a.alloc(g.Projection, child.projections.len + 2);
+            @memcpy(paths[0..child.projections.len], child.projections);
+            @memset(paths[child.projections.len..], .deref);
+            body.projections = paths;
+            try self.items.put(a, key, .{ .body = body, .signature = sig });
+        }
+    }
+
+    pub fn physical(self: *Family, ts: rust.ty.Types, t: T) !T {
+        if (self.envs.count() == 0) return t;
+        if (self.envs.get(t)) |env| return env;
+        const k = ts.get(t);
+        if (k == .ref) {
+            var r = k.ref;
+            r.ty = self.envs.get(r.ty) orelse return t;
+            return ts.make(.{ .ref = r });
+        }
+        return t;
+    }
+
+    pub fn place(self: *Family, ts: rust.ty.Types, b: g.Body, p: g.Place) !g.Place {
+        if (p.path.len < 2 or @backingInt(p.local) != 1 or b.args == 0) return p;
+        const r = ts.get(b.locals[1].ty);
+        if (r != .ref or !self.envs.contains(r.ref.ty)) return p;
+        if (ts.get(r.ref.ty).closure.def != b.owner) return p;
+        const path = b.projection(p);
+        if (path[0] != .deref or path[1] != .field or path[1].field.index != 0) return error.GapCaptureProjection;
+        var result = p;
+        if (path.len == 2) result.path.len = 1 else if (path[2] == .deref and path.len == 3) {
+            // Keep one dereference for the environment and one for the borrow.
+            result.path = .{ .start = @intCast(b.projections.len - 2), .len = 2 };
+        } else return error.GapCaptureProjection;
+        return result;
+    }
+};
+
+const Def = rust.ids.Def;
+const Item = @FieldType(@FieldType(g.Constant, "value"), "item");
+
+pub const Promotions = struct {
+    ids: std.AutoHashMapUnmanaged(Item, Def) = .empty,
+
+    pub fn put(self: *Promotions, q: anytype, body: g.Body, ref: T, item: Item, args: T) anyerror!Def {
+        var key = item;
+        key.args = args;
+        if (self.ids.get(key)) |id| return id;
+        const index = key.promoted orelse return error.InvalidPromotion;
+        if (index >= body.promoted.len or key.def != body.owner) return error.InvalidPromotion;
+        const b = body.promoted[index];
+        if (b.blocks.len != 1 or b.blocks[0].terminator != .return_ or b.statements.len != 2 or b.locals.len != 2) return error.GapPromotionBody;
+        const init = b.statements[0];
+        const ret = b.statements[1];
+        if (init != .assign or ret != .assign or ret.assign.value != .ref or ret.assign.place.local != .ret or ret.assign.place.path.len != 0) return error.GapPromotionBody;
+        const borrow = ret.assign.value.ref;
+        if (borrow.kind != .shared or borrow.place.path.len != 0 or @backingInt(borrow.place.local) != 1 or !std.meta.eql(borrow.place, init.assign.place)) return error.GapPromotionBody;
+        const ty = try q.concrete(b.locals[1].ty, args);
+        if (q.ts.tag(ref) != .ref or q.ts.get(ref).ref.ty != ty) return error.InvalidPromotion;
+        const info = try q.layout.get(ty);
+        if (info.metadata != .none or info.size > std.math.maxInt(u32)) return error.GapPromotionLayout;
+        const bytes = try q.scratch.alloc(u8, @intCast(info.size));
+        defer q.scratch.free(bytes);
+        @memset(bytes, 0);
+        switch (init.assign.value) {
+            .use => |op| try write(q, op, bytes, ty),
+            .aggregate => |ag| {
+                const fields = try rust.code.range(g.Operand, b.operands, ag.fields);
+                switch (q.ts.get(ty)) {
+                    .array => |array| {
+                        const stride = (try q.layout.get(array.elem)).size;
+                        if (ag.kind != .array or @as(u128, stride) * fields.len != bytes.len) return error.InvalidPromotion;
+                        for (fields, 0..) |op, i| try write(q, op, bytes[i * stride ..][0..stride], array.elem);
+                    },
+                    .tuple => |tuple| {
+                        const elems = q.ts.items(tuple.elems);
+                        if (ag.kind != .tuple or elems.len != fields.len or info.offsets.len != fields.len) return error.InvalidPromotion;
+                        for (elems, fields, info.offsets) |elem, op, off| {
+                            const len = (try q.layout.get(elem.term())).size;
+                            if (off > bytes.len or len > bytes.len - off) return error.InvalidPromotion;
+                            try write(q, op, bytes[off..][0..len], elem.term());
+                        }
+                    },
+                    else => return error.GapPromotionLayout,
+                }
+            },
+            else => return error.GapPromotionBody,
+        }
+        // This crate index lies outside the closed session and never enters queries.
+        const id = try Def.init(@fromBackingInt(@intCast(q.q.db.crates.len)), self.ids.count());
+        try q.pool.immutable(id, bytes, info.alignment);
+        try self.ids.put(q.a, key, id);
+        return id;
+    }
+
+    fn write(q: anytype, op: g.Operand, bytes: []u8, ty: T) !void {
+        if (op != .constant or op.constant.ty != ty) return error.GapPromotedOperand;
+        if (ty == T.unit and op.constant.value == .zero_sized) return;
+        if (q.ts.tag(ty) != .prim or op.constant.value != .term or bytes.len > 16) return error.GapPromotedRelocation;
+        const term = q.ts.get(op.constant.value.term);
+        if (term != .ct_int or term.ct_int.ty != ty) return error.GapPromotedOperand;
+        var buf: [16]u8 = undefined;
+        const n = term.ct_int;
+        inline for (.{ n.w0, n.w1, n.w2, n.w3 }, 0..) |w, i| std.mem.writeInt(u32, buf[i * 4 ..][0..4], w, .little);
+        @memcpy(bytes, buf[0..bytes.len]);
+    }
+};
+
+pub fn thunk(a: std.mem.Allocator, ts: rust.ty.Types, signature: rust.ty.Sig, symbol: u32, opts: rust.code.calls.Options) !ssa.Function {
+    if (ts.tag(signature) != .sig) return error.InvalidSignature;
+    const sig = ts.get(signature).sig;
+    if (sig.abi == .empty or sig.abi != opts.c_abi) return error.GapAbi;
+    if (sig.flags.variadic) return error.GapForeignVariadic;
+    if (opts.target != .apple_arm64) return error.GapForeignTarget;
+    const types = ts.items(sig.tys);
+    if (types.len == 0) return error.InvalidSignature;
+    for (types) |arg| if (arg.sort != .ty) return error.InvalidSignature;
+    const result = types[types.len - 1].term();
+    var plan = try abi.Plan.init(ts, result, true, opts);
+    if (plan.indirect or plan.output.isPair()) return error.GapForeignReturn;
+    for (types[0 .. types.len - 1]) |param| {
+        try plan.add(ts, param.term());
+        // An incoming argument area belongs to the caller's frame.
+        if (plan.cursor.bytes != 0) return error.GapForeignStack;
+    }
+    const physical = plan.signature();
+    var b = try ssa.SsaBuilder.init(a, "", physical.params, physical.result);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    var args: [ssa.MAX_PARAMS]ssa.ValueId = undefined;
+    for (physical.params, 0..) |_, i| args[i] = try b.param(@intCast(i));
+    const address = try b.externAddr(symbol);
+    const value = try b.invoke(.{ .indirect = address }, physical, args[0..physical.params.len]);
+    if (result == rust.ty.Ty.never) {
+        try b.trap();
+    } else {
+        try b.ret(if (physical.result == .void) null else value);
+    }
+    return b.finish();
+}
+
+pub fn linkName(a: std.mem.Allocator, q: *rust.session.Database.Worker, d: rust.ids.Def) ![]const u8 {
+    var result: ?[]const u8 = null;
+    for (q.attrs(d)) |place| {
+        const home = q.db.crates[d.crate];
+        const tree = &q.src(d, place).tree;
+        if (tree.tag(place.node) != .attr) continue;
+        const attr = tree.as(.attr, place.node);
+        const segments = tree.list(tree.as(.path, attr.path).segments);
+        if (segments.len != 1) continue;
+        const v = home.view(place.buffer);
+        if (!std.mem.eql(u8, v.word(@backingInt(tree.token(segments[0]))), "link_name")) continue;
+        const i = @backingInt(attr.args.start);
+        if (result != null or @backingInt(attr.args.end) - i != 2 or v.tokens.tags[i] != .eq) return error.GapForeignName;
+        const name = try @import("../names/builtin.zig").decode(a, v, i + 1);
+        if (name.len == 0 or name[0] == 1 or std.mem.indexOfScalar(u8, name, 0) != null) return error.GapForeignName;
+        result = name;
+    }
+    return result orelse q.text(q.name(d));
 }

@@ -12,9 +12,9 @@ const Def = rust.ids.Def;
 const T = rust.ty.Term;
 const fold = rust.types.fold;
 const Body = rust.graph.Body;
+const adapters = @import("dispatch.zig");
 const calls = rust.code.calls;
-pub const cache = @import("cache.zig");
-pub const runner = @import("runner.zig");
+pub const native = @import("native.zig");
 pub const foreign_fixture = @embedFile("foreign.rs");
 pub const start_fixture = @embedFile("start.rs");
 pub const bounds_fixture = @embedFile("bounds.rs");
@@ -32,7 +32,7 @@ pub const Product = struct {
     bytes: u64 = 0,
 };
 
-const Job = struct { bounds: ?ssa.FnId = null, assertions: ?*const @import("dispatch.zig").Assertions = null, external: ?u32 = null, key: T, depth: u32, body: Body = undefined, c: bool, failure: ?anyerror = null };
+const Job = struct { bounds: ?ssa.FnId = null, assertions: ?*const adapters.Assertions = null, external: ?u32 = null, key: T, depth: u32, body: Body = undefined, c: bool, failure: ?anyerror = null };
 const Checked = struct { h: rust.hir.Body, t: rust.typed.Typed };
 const Item = @FieldType(@FieldType(rust.graph.Constant, "value"), "item");
 
@@ -67,9 +67,9 @@ const Queue = struct {
     c: rust.ids.Symbol,
     jobs: std.ArrayList(Job) = .empty,
     ids: calls.Instances = .empty,
-    promotions: @import("promotions.zig").Promotions = .{},
-    dispatch: @import("dispatch.zig").Dispatch = .{},
-    closures: @import("closures.zig").Family = .{},
+    promotions: adapters.Promotions = .{},
+    dispatch: adapters.Dispatch = .{},
+    closures: adapters.Family = .{},
     checked: std.AutoHashMapUnmanaged(Def, Checked) = .empty,
     pool: rust.code.constants.Pool,
     solve_cache: rust.types.solve.Cache = .{},
@@ -168,7 +168,7 @@ const Queue = struct {
             if (abi != self.c) return error.GapForeignAbi;
             if (has(q, owner, "link")) return error.GapLinkedLibrary;
             if (has(q, f.def, "link_ordinal")) return error.GapForeignName;
-            break :blk try self.out.module.internExternSym(self.a, try @import("foreign.zig").linkName(self.a, q, f.def));
+            break :blk try self.out.module.internExternSym(self.a, try adapters.linkName(self.a, q, f.def));
         } else null;
         const id = std.math.cast(u32, self.jobs.items.len) orelse return error.TooManyInstances;
         try self.ids.put(self.a, key, .{ .id = id, .signature = sig });
@@ -225,7 +225,7 @@ const Queue = struct {
     // Instantiation never writes into the columns returned by flow.
     fn specialize(self: *Queue, body: Body, args: T, depth: u32) anyerror!Body {
         var g = body;
-        const live = try @import("dispatch.zig").reachable(self.scratch, body);
+        const live = try adapters.reachable(self.scratch, body);
         defer self.scratch.free(live);
         const blocks = try self.scratch.dupe(rust.graph.BlockInfo, body.blocks);
         const statements = try self.scratch.dupe(rust.graph.Statement, body.statements);
@@ -341,7 +341,7 @@ const Queue = struct {
 
     fn lower(self: *Queue, i: usize, a: A) !ssa.Function {
         const job = self.jobs.items[i];
-        if (job.bounds) |target| return @import("dispatch.zig").bounds(a, target);
+        if (job.bounds) |target| return adapters.bounds(a, target);
         const opts: calls.Options = .{
             .assertions = job.assertions,
             .instances = &self.ids,
@@ -352,7 +352,7 @@ const Queue = struct {
             .export_c = job.c,
             .target = if (@import("builtin").cpu.arch == .aarch64) (if (@import("builtin").os.tag == .macos) .apple_arm64 else .aapcs64) else if (@import("builtin").os.tag == .windows) .win64 else .sysv,
         };
-        return if (job.external) |symbol| try @import("foreign.zig").thunk(a, self.ts, self.ids.get(job.key).?.signature, symbol, opts) else try rust.code.lowerWith(a, self.ts, &job.body, opts);
+        return if (job.external) |symbol| try adapters.thunk(a, self.ts, self.ids.get(job.key).?.signature, symbol, opts) else try rust.code.lowerWith(a, self.ts, &job.body, opts);
     }
 
     const Parallel = struct {
@@ -378,7 +378,7 @@ const Queue = struct {
             const f = self.ts.get(job.key).fn_def;
             self.out.at = f.def;
             const g = try self.specialize(try self.graph(f.def, f.args), f.args, job.depth);
-            const assertions = try @import("dispatch.zig").assertions(self, g, job.depth);
+            const assertions = try adapters.assertions(self, g, job.depth);
             self.jobs.items[i].assertions = assertions;
             self.jobs.items[i].body = g;
         }
@@ -559,69 +559,6 @@ pub fn single(a: A, src: S, workers: ?*work.WorkPool, out: *Product) !void {
     try compile(a, s.crates.items, c, workers, out);
 }
 
-test "rust.mono reachable function items share dense ids and ignore dead bodies" {
-    _ = cache;
-    _ = runner;
-    _ = @import("score_test.zig");
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var out: Product = .{};
-    errdefer std.debug.print("fault {?s}\n", .{out.fault});
-    try single(arena.allocator(), fixture ++ "\nfn dead() -> i32 { false }", null, &out);
-    try std.testing.expectEqual(2, out.module.functions.items.len);
-    try std.testing.expectEqual(2, out.chain);
-    out = .{};
-    if (@import("builtin").os.tag == .macos and @import("builtin").cpu.arch == .aarch64) {
-        try single(arena.allocator(), bounds_fixture, null, &out);
-        try std.testing.expectEqual(5, out.module.functions.items.len);
-        out = .{};
-        try single(arena.allocator(), foreign_fixture, null, &out);
-        try std.testing.expectEqual(1, out.module.extern_syms.items.len);
-        out = .{};
-    }
-    try single(arena.allocator(), virtual_fixture, null, &out);
-    try std.testing.expectEqual(1, out.module.vtable_entries.items.len);
-    try std.testing.expectEqual(3, out.module.functions.items.len);
-    out = .{};
-    try single(arena.allocator(), start_fixture, null, &out);
-    try std.testing.expectEqual(2, out.entry);
-    out = .{};
-    try single(arena.allocator(), reduced, null, &out);
-    try std.testing.expectEqual(2, out.module.functions.items.len);
-}
-
-test "rust.mono recursion, repeated demands, scalar data and named failures" {
-    const t = std.testing;
-    const prefix = fixture[0..comptime std.mem.indexOf(u8, fixture, "fn leaf").?];
-    const entry = fixture[comptime std.mem.indexOf(u8, fixture, "#[unsafe").?..];
-    const cases = [_]struct { S, usize }{
-        .{ "fn leaf()->i32 { leaf() }", 2 },
-        .{ "fn leaf()->i32 { let f=|| 37; f() }", 3 },
-        .{ "fn leaf()->i32 { let x=37; let f=move || x; f() }", 3 },
-        .{ "fn leaf()->i32 { let x=37; let f=|| x; f() }", 3 },
-        .{ "fn f()->i32{37} fn leaf()->i32 { let p:fn()->i32=f; p() }", 3 },
-        .{ "trait Get { fn get(&self)->i32; } impl Get for i32 { fn get(&self)->i32{37} } fn leaf()->i32{ 3i32.get() }", 3 },
-        .{ "#[lang=\"unsize\"] trait Widen<T:PointeeSized>:PointeeSized{} trait Get { fn get(&self)->i32; } impl Get for i32 { fn get(&self)->i32{37} } fn call(x:&dyn Get)->i32{x.get()} fn leaf()->i32{let n=3i32; call(&n)}", 4 },
-        .{ "fn other()->i32{3} fn leaf()->i32{ if true {other()} else {other()} }", 3 },
-        .{ "const N:usize=3; #[unsafe(no_mangle)] fn take(x:[u8;N])->i32{7} fn leaf()->i32{1}", 3 },
-        .{ "const fn value()->i32{21} const fn nested()->i32{value()} const K:i32=nested(); fn leaf()->i32{ K }", 2 },
-        .{ "fn length(_: &str)->i32{37} fn leaf()->i32{length(\"a\\nb\")}", 3 },
-        .{ "const K:i32=42; fn leaf()->i32{ K }", 2 },
-        .{ "static N:i32=9; fn leaf()->i32{ N }", 2 },
-    };
-    const lease = try work.acquirePool(t.io, 2);
-    defer lease.release();
-    for (cases) |case| {
-        var arena = std.heap.ArenaAllocator.init(t.allocator);
-        defer arena.deinit();
-        const a = arena.allocator();
-        var out: Product = .{};
-        errdefer std.debug.print("case {s} fault {?s}\n", .{ case[0], out.fault });
-        try single(a, try std.mem.concat(a, u8, &.{ prefix, case[0], entry }), lease.pool, &out);
-        try t.expectEqual(case[1], out.module.functions.items.len);
-    }
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
-    defer arena.deinit();
-    var out: Product = .{};
-    try t.expectError(error.GapStartRuntime, single(arena.allocator(), "fn main() {}", null, &out));
+test {
+    _ = native;
 }
