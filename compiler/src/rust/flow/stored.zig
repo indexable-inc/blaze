@@ -285,7 +285,11 @@ pub fn compute(q: *Worker, d: Def, in_const: bool) query.Error!query.Stored {
         final = q.cycles == cycles and err != error.Cycle;
     }
     if (final) switch ((try bodies.checked(q, d)).*) {
-        .body => |*b| b.leave(q.db, if (in_const and bodies.twice(q, d)) .graph_in_const else .graph),
+        .body => |*b| {
+            const two = bodies.twice(q, d);
+            b.leave(q.db, if (in_const and two) .graph_in_const else .graph);
+            if (!two) b.leave(q.db, .graph_in_const);
+        },
         .fault, .refused => {},
     };
     return .{ .kind = .graph, .body = out, .final = final };

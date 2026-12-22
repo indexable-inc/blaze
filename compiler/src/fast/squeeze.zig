@@ -106,7 +106,14 @@ pub fn WriterBy(comptime By: type) type {
             @setEvalBranchQuota(20_000);
             const T = std.meta.Elem(@TypeOf(items));
             try w.note(T);
-            for (items) |*x| try w.next(T, x);
+            if (comptime points(T)) {
+                for (items) |*x| try w.next(T, x);
+                return;
+            }
+            try w.bytes.ensureUnusedCapacity(w.a, std.math.mul(usize, items.len, comptime most(T)) catch return error.OutOfMemory);
+            var at = w.bytes.items.ptr + w.bytes.items.len;
+            for (items) |*x| w.value(&at, T, x);
+            w.bytes.items.len = at - w.bytes.items.ptr;
         }
 
         fn note(w: *W, comptime T: type) A.Error!void {

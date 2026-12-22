@@ -297,7 +297,8 @@ fn owing(q: *Worker, d: Def, b: Checked.Body, judged: bool) Checked.Readers {
     return .of(.{
         .judge = judged,
         .graph = true,
-        .graph_in_const = twice(q, d),
+        // The first graph takes this back where one serves both: whether it does is not asked for each body.
+        .graph_in_const = q.kind(d) == .fn_ or q.kind(d) == .assoc_fn,
         .closures = b.t.closures.len != 0,
         .suspended = for (b.t.closures) |cl| {
             if (cl.coroutine != null or cl.task.len != 0) break true;
