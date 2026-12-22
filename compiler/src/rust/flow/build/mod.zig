@@ -700,7 +700,8 @@ const Builder = struct {
                 };
                 const tail = s.active.items.len;
                 const jumps = s.exits.items.len;
-                const legacy = s.edition != .rust2024 and s.edition != .blaze;
+                const edition = s.h.editionAt(o, s.edition);
+                const legacy = edition != .rust2024 and edition != .blaze;
                 const waits = legacy and for (s.active.items[begin..]) |l| {
                     if (s.drops(l)) break true;
                 } else false;

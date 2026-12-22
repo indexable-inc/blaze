@@ -888,7 +888,8 @@ pub fn conditional(s: anytype, e: hir.Expr, d: g.Place) anyerror!void {
     const no = try s.block();
     const join = try s.block();
     const mark = s.active.items.len;
-    const legacy = s.edition != .rust2024 and s.edition != .blaze;
+    const edition = s.h.editionAt(o, s.edition);
+    const legacy = edition != .rust2024 and edition != .blaze;
     var keep = mark;
     try condition(s, v.cond, yes, no, if (legacy) &keep else null, 0);
     s.start(yes);

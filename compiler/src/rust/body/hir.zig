@@ -221,6 +221,29 @@ pub const Body = struct {
     capabilities: []const Capability = &.{},
     /// How many `inline_for` there are.
     unrolled: u32 = 0,
+    /// Of the owner's own tokens. None for a body that no source has.
+    edition: ?ids.Edition = null,
+    /// Places of another edition: a macro keeps the one of the crate that wrote it. Sorted.
+    foreign: []const Foreign = &.{},
+
+    pub const Foreign = struct {
+        place: names.Place,
+        edition: ids.Edition,
+
+        pub fn order(place: names.Place, x: Foreign) std.math.Order {
+            const buffer = std.math.order(@backingInt(place.buffer), @backingInt(x.place.buffer));
+            return if (buffer != .eq) buffer else std.math.order(@backingInt(place.node), @backingInt(x.place.node));
+        }
+        pub fn before(_: void, x: Foreign, y: Foreign) bool {
+            return order(x.place, y) == .lt;
+        }
+    };
+
+    /// `own` is the edition of the body's crate.
+    pub fn editionAt(self: *const Body, origin: Origin, own: ids.Edition) ids.Edition {
+        const i = std.sort.binarySearch(Foreign, self.foreign, origin.place, Foreign.order) orelse return self.edition orelse own;
+        return self.foreign[i].edition;
+    }
 
     pub fn list(self: *const Body, r: anytype) []const @TypeOf(r).Item {
         return switch (@TypeOf(r).Item) {

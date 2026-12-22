@@ -82,14 +82,15 @@ pub const Scope = struct {
     }
 };
 
-fn capture(c: anytype, s: *Scope, x: *const h.Closure, out: *t.Closure) anyerror!void {
+fn capture(c: anytype, e: E, s: *Scope, x: *const h.Closure, out: *t.Closure) anyerror!void {
+    const edition = c.b.editionAt(c.b.expr_origins[@backingInt(e)], c.edition);
     var places: Places = .{};
     try s.adjustments(c);
     var path: std.ArrayList(usize) = .empty;
     for (s.uses.items) |use| {
         var base = c.table.shallow(c.local_ty[@backingInt(use.local)]);
         var id = try places.intern(c.a, .{ .local = use.local, .parent = null, .field = null }, base);
-        var precise = c.edition == .rust2021 or c.edition == .rust2024 or c.edition == .blaze;
+        var precise = edition == .rust2021 or edition == .rust2024 or edition == .blaze;
         var indirect = false;
         var raw = false;
         // An impl of `Deref` or `Index` borrows what it is called on, and gives no place inside it.
@@ -303,7 +304,7 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
     if (outside or result_raw != null) try c.annotate(try c.ts.list(raw), .{ .signature = e });
     const sig = try c.ts.make(.{ .sig = .{ .tys = try c.ts.list(args), .flags = .{}, .abi = .empty } });
     var out: t.Closure = .{ .def = x.def, .kind = kind, .signature = .{ .regions = if (regions != 0) regions else any, .sig = sig, .constness = if (x.is_const) .const_ else .not, .bound = named }, .captures = &.{} };
-    try capture(c, &scope, x, &out);
+    try capture(c, e, &scope, x, &out);
     const result = try @import("coroutine.zig").resultType(c, x, &out);
     try c.lambda.index.put(c.a, x.def, c.lambda.closures.items.len);
     try c.lambda.closures.append(c.a, out);
