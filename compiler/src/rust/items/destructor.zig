@@ -56,7 +56,10 @@ fn refusal(q: anytype, d: Def, i: *const query.Impl) anyerror!?[]const u8 {
             if (r.state == .wrong) return "E0367";
             return error.GapDropOutlives;
         }
-        switch ((try solver.prove(try types.fold.substEraseFree(ts, fact, args))).status) {
+        var goal = ts.get(try types.fold.substEraseFree(ts, fact, args));
+        // `[const]` is asked of a caller. The type has to say only that the trait holds.
+        if (goal == .is_trait and goal.is_trait.constness == .maybe) goal.is_trait.constness = .not;
+        switch ((try solver.prove(try ts.make(goal))).status) {
             .yes => {},
             .no => return "E0367",
             .ambiguous, .overflow => return error.GapDropBound,

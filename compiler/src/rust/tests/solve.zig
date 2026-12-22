@@ -653,6 +653,10 @@ test "rust.body a destructor is neither called nor named" {
     t.row("fn f(mut a:u8){Own::drop(&mut a); a.drop()}", null);
     t.row("fn f(a:A){drop(a)}", null);
     try t.end();
+    var own: Table = .{ .after = " #[lang=\"sized\"] trait Sized{} struct A;" };
+    own.row("#[lang=\"drop\"] trait Drop{fn drop(&mut self){unsafe{Drop::pin(self)}} fn pin(&mut self);}", null);
+    own.row("#[lang=\"drop\"] trait Drop{fn drop(&mut self); fn pin(&mut self);} impl Drop for A{fn drop(&mut self){unsafe{Drop::pin(self)}} fn pin(&mut self){}}", .named_destructor);
+    try own.end();
 }
 
 test "rust.body a path on an open type finds the traits in scope" {

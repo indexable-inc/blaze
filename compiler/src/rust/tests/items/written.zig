@@ -87,6 +87,16 @@ test "rust.items a Drop impl covers a whole type of its crate" {
         errdefer std.debug.print("{s}\n", .{text});
         try expectVerdict(try source.itemsFrom(dep, text), row[2]);
     }
+    const conditional = "#![feature(const_trait_impl)] use dep::*; #[lang=\"destruct\"] const trait Destruct{} const trait Foo{} ";
+    inline for (.{
+        .{ "struct A<T:Foo>(*const T); const impl<T:[const] Foo> Drop for A<T>", null },
+        .{ "struct A<T>(*const T); const impl<T:[const] Foo> Drop for A<T>", "E0367" },
+        .{ "struct A<T:Foo>(*const T); const impl<T:const Foo> Drop for A<T>", "E0367" },
+        .{ "struct A<T:const Foo>(*const T); const impl<T:const Foo> Drop for A<T>", null },
+        .{ "struct A<T:Foo>(*const T); impl<T:const Foo> Drop for A<T>", "E0367" },
+        .{ "struct A<T>(T); const impl<T:[const] Destruct> Drop for A<T>", null },
+        .{ "struct A<T>(T); impl<T:const Destruct> Drop for A<T>", "E0367" },
+    }) |row| try expectVerdict(try source.itemsFrom(dep, conditional ++ row[0] ++ "{fn drop(&mut self){}}"), row[1]);
     const twice = "use dep::*; struct A; impl Drop for A{fn drop(&mut self){}} impl Copy for A{}";
     try expectVerdict(try source.itemsFrom(dep, twice), "E0184");
     inline for (.{ .{ "", "E0569" }, .{ "unsafe ", null } }) |row| {
