@@ -674,11 +674,14 @@ test "rust.body a macro takes the word self from its caller" {
 }
 
 test "rust.body an inherent impl that failed is in doubt only for types its crate may extend" {
-    const dep = "#[lang=\"sized\"] pub trait S{} struct G; impl G<u8>{pub fn a(&self)->u8{0}} pub struct H;";
+    const dep = "#[lang=\"sized\"] pub trait S{} struct G; impl G<u8>{pub fn a(&self)->u8{0}} pub struct H; pub struct J<T>(T);";
     var table: Table = .{ .in = .{ .dep = dep } };
     table.row("fn f(x:&M)->u8{x.a()} struct M; impl M{fn a(&self)->u8{0}}", null);
     table.row("fn f(x:&u8)->u8{x.a()} trait T{fn a(&self)->u8;} impl T for u8{fn a(&self)->u8{0}}", null);
     table.row("fn f(x:&dep::H)->u8{x.a()}", error.IncompleteInherentImpl);
+    // With variables: the type is only in this body's own arena.
+    table.row("fn f()->W<u8>{W::a(0)} struct W<T>(T); impl<T> W<T>{fn a(t:T)->W<T>{W(t)}}", null);
+    table.row("fn f()->u8{dep::J::a(0)}", error.IncompleteInherentImpl);
     try table.end();
 }
 
@@ -846,4 +849,31 @@ test "rust.body whole methods of axum, clap and hybrid-array" {
         rows.failed += table.rows.failed;
     }
     try rows.end();
+}
+
+test "rust.body a call may write const arguments among the values where the callee's crate says so" {
+    const dep = "#[lang=\"sized\"] pub trait S{} #[lang=\"copy\"] pub trait C{} impl C for i32{} #[rustc_legacy_const_generics(1)] pub fn one<const N:i32>(a:u8)->u8{a} #[rustc_legacy_const_generics(0,2)] pub fn two<const A:i32,const B:bool>(a:u8)->u8{a} pub fn none<const N:i32>(a:u8)->u8{a}";
+    var table: Table = .{ .in = .{ .dep = dep } };
+    table.row("fn f()->u8{dep::one(1u8,0)}", null);
+    table.row("fn f()->u8{dep::one(1u8,-1)}", null);
+    table.row("fn f()->u8{dep::one(1u8,1+2)}", null);
+    table.row("fn f<const M:i32>()->u8{dep::one(1u8,M)}", null);
+    table.row("fn f()->u8{dep::one(1u8,K)} const K:i32=3;", null);
+    table.row("fn f()->u8{dep::one::<0>(1u8)}", null);
+    table.row("fn f()->u8{dep::two(4,1u8,true)}", null);
+    table.row("fn f()->u8{dep::two(true,1u8,4)}", error.Reported);
+    table.row("fn f()->u8{dep::one::<0>(1u8,0)}", .argument_count);
+    table.row("fn f()->u8{dep::none(1u8,0)}", .argument_count);
+    table.row("fn f()->u8{one(1u8,0)} #[rustc_legacy_const_generics(1)] fn one<const N:i32>(a:u8)->u8{a}", .argument_count);
+    try table.end();
+}
+
+test "rust.body an item that a macro declares in a caller's block belongs to that expansion" {
+    var table: Table = .{ .after = " #[lang=\"sized\"] trait Z{}" };
+    table.row("fn f()->u8{w!{a} w!{b} *a} macro w($n:ident){static D:u8=1; let $n=&D;}", null);
+    table.row("fn f()->u8{w!{D} D} macro w($n:ident){static $n:u8=1;}", null);
+    table.row("fn f()->u8{w!{} D} static D:u8=1; macro w(){static D:u16=1; let n:&u16=&D;}", null);
+    table.row("fn f()->u8{w!{}} macro w(){{static D:u8=1; struct S(u8); fn g(s:S)->u8{D} g(S(D))}}", null);
+    table.row("fn f()->u8{w!{a} D} macro w($n:ident){static D:u8=1; let $n=&D;}", error.NameFault);
+    try table.end();
 }

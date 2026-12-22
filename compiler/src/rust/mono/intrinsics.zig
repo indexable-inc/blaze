@@ -62,6 +62,7 @@ pub const Rule = union(enum) {
     unreachable_,
     abort,
     caller_location,
+    instruction_barrier,
     distance,
     raw_equal,
     /// An enum of one signed byte: -1, 0 or 1.
@@ -254,7 +255,14 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
 });
 
 /// Null means an ordinary function, including an intrinsic whose library body is its definition.
+/// Operations of one processor, which its vendor's headers and the library declare under these link names.
+const vendor = std.StaticStringMap(Rule).initComptime(.{
+    .{ "llvm.aarch64.isb", Rule{ .instruction_barrier = {} } },
+});
+
 pub fn find(q: anytype, d: Def) !?Rule {
+    if (q.kind(d) == .fn_) if (q.parent(d)) |owner| if (q.kind(owner) == .foreign_mod and std.mem.eql(u8, q.text(q.types.get((try q.signature(d)).sig).sig.abi), "llvm-intrinsic"))
+        return vendor.get(try @import("dispatch.zig").linkName(q.types.allocator(), q, d));
     if (q.kind(d) != .fn_ or !@import("../items/data.zig").hasAttribute(q, d, "rustc_intrinsic")) return null;
     if (rules.get(q.text(q.name(d)))) |rule| return rule;
     if (q.node(d) == .item_fn and q.node(d).item_fn.body != .none) return null;
@@ -272,6 +280,7 @@ pub fn machine(queue: anytype, rule: Rule, key: T) !?machine_ops.Binding {
         .vector => |v| return if (try vectors.native(queue, v, key)) |op| .{ .vector = op } else null,
         .caller_location => .caller_location,
         .catch_panic => if (queue.panic == .unwind) .catch_panic else return null,
+        .instruction_barrier => .instruction_barrier,
         .distance => .pointer_distance,
         .raw_equal => .raw_equal,
         .table_fact => |fact| if (fact == .size) .vtable_size else .vtable_alignment,
@@ -440,7 +449,7 @@ pub const Rewrite = struct {
         if (rule == .select_eval) return r.select(queue, block, c, args);
         const dest = try r.placeType(c.dest);
         const arity: usize = switch (rule) {
-            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance, .raw_equal, .table_fact, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .atomic => return error.InvalidIntrinsic,
+            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance, .raw_equal, .table_fact, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .atomic, .instruction_barrier => return error.InvalidIntrinsic,
             inline .bits, .vector => |op| op.arity(),
             .fact, .check, .valid, .type_id, .type_name => 0,
             .skip => args.len,
@@ -450,7 +459,7 @@ pub const Rewrite = struct {
         };
         if (args.len != arity) return error.CallArity;
         const value: ?g.Rvalue = switch (rule) {
-            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance, .raw_equal, .table_fact, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .atomic => unreachable,
+            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance, .raw_equal, .table_fact, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .atomic, .instruction_barrier => unreachable,
             .vector => |op| {
                 try vectors.lower(r, queue, block, op, args, c.dest, dest);
                 return r.jump(block, c);

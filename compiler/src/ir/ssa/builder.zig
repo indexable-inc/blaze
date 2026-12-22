@@ -475,6 +475,11 @@ pub const SsaBuilder = struct {
         });
     }
 
+    pub fn instructionBarrier(self: *SsaBuilder) !void {
+        self.flushPendingStores();
+        _ = try self.emitBody(.{ .op = .atomic_fence, .ty = .void, .aux = ssa.INSTRUCTIONS });
+    }
+
     /// Orders memory for the optimizer alone, as a signal handler on this thread needs.
     pub fn compilerFence(self: *SsaBuilder) !void {
         self.flushPendingStores();
