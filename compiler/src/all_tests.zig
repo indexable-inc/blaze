@@ -58,6 +58,7 @@ comptime {
     _ = @import("deploy/scripted.zig");
     _ = @import("deploy/wire.zig");
     _ = @import("fast/chase_lev.zig");
+    _ = @import("fast/general.zig");
     _ = @import("fast/meter.zig");
     _ = @import("fast/sync.zig");
     _ = @import("fast/team.zig");
@@ -92,11 +93,14 @@ comptime {
     _ = @import("ladder/rows.zig");
     _ = @import("ladder/score.zig");
     _ = @import("ladder/slow.zig");
+    _ = @import("ladder/steady.zig");
     _ = @import("project/commands.zig");
     _ = @import("project/confined.zig");
     _ = @import("project/files.zig");
     _ = @import("project/host_program.zig");
     _ = @import("project/library_image.zig");
+    _ = @import("project/library_names.zig");
+    _ = @import("project/replay.zig");
     _ = @import("project/scripts.zig");
     _ = @import("project/settled.zig");
     _ = @import("project/shared.zig");
@@ -295,6 +299,7 @@ comptime {
     _ = @import("store/bundle.zig");
     _ = @import("store/compact_index.zig");
     _ = @import("store/daemon.zig");
+    _ = @import("store/dense.zig");
     _ = @import("store/extents.zig");
     _ = @import("store/fn_delta.zig");
     _ = @import("store/fs_caps.zig");

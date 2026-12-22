@@ -300,6 +300,7 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
         for (links[syms.len + descriptors ..], pointers) |*slot, p| slot.* = .{ .at = got_file_size + p.at, .value = switch (p.target) {
             .image => |offset| code_off + offset,
             .global => |offset| globals_vmaddr - wire.PAGEZERO_SIZE + offset,
+            .external => |sym| if (sym < compiled.extern_syms.items.len) Slot.bind(sym) else return error.InvalidSymbol,
         } };
         w.pos = @intCast(fixups_off);
         w.u32Le(0); // fixups_version
@@ -334,8 +335,9 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
         var pool: wire.Writer = .{ .buf = img[@intCast(fixups_off + symbols_offset)..], .pos = 1 };
         w.pos = @intCast(fixups_off + imports_offset);
         for (syms, imports.ordinals) |sym, ordinal| {
-            const name = (try ssa.Import.parse(sym)).name;
-            w.u32Le((@as(u32, @intCast(pool.pos)) << 9) | ordinal);
+            const import = try ssa.Import.parse(sym);
+            const name = import.name;
+            w.u32Le((@as(u32, @intCast(pool.pos)) << 9) | @as(u32, @intFromBool(import.weak)) << 8 | ordinal);
             if (std.mem.startsWith(u8, name, "\x01")) {
                 pool.bytes(name[1..]);
             } else {

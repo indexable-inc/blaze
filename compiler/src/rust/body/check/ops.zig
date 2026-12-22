@@ -96,6 +96,11 @@ pub fn outer(c: anytype, term: T) !T {
 
 /// Rewrites both sides' aliases, or says that one waits for a variable.
 fn settle(c: anytype, e: E, a: *T, b: *T) !bool {
+    // A variable inside can be bound to an alias, which only the resolved type shows.
+    for ([_]*T{ a, b }) |t| if (c.ts.flags(t.*).has_infer) {
+        const known = try c.table.resolve(t.*);
+        if (c.ts.flags(known).has_alias) t.* = known;
+    };
     if (!c.ts.flags(a.*).has_alias and !c.ts.flags(b.*).has_alias) return true;
     if (comptime !@hasField(@TypeOf(c.q.*), "db")) return false;
     var s = @import("../../types/solve/root.zig").Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try calls.environment(c));
@@ -340,6 +345,7 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
         },
         .unary => |x| {
             const v = try calls.known(c, try c.hinted(x.value, if (x.op == .deref) null else expected));
+            if (x.op == .deref and operator.mutating(c, e)) try operator.mutateValue(c, x.value);
             if (x.op == .deref) return switch (c.ts.get(v)) {
                 .ptr => |r| r.ty,
                 .ref => |r| r.ty,

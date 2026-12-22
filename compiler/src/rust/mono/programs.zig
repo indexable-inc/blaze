@@ -208,7 +208,7 @@ pub const whole = [_]Program{
     .{ .name = "private_constructor", .body =
     \\mod half { #[allow(non_camel_case_types)] #[derive(Clone, Copy, Debug)] pub struct h16(u16); pub fn one() -> h16 { h16(1) } }
     \\mod other { #[allow(non_snake_case)] pub fn h16() -> u8 { 7 } }
-    \\mod user { use crate::half::*; use crate::other::*; #[derive(Debug)] pub enum S { F(h16) } pub fn a(h16: h16) -> S { S::F(h16) } pub fn b() -> u8 { h16() } }
+    \\mod user { use super::half::*; use super::other::*; #[derive(Debug)] pub enum S { F(h16) } pub fn a(h16: h16) -> S { S::F(h16) } pub fn b() -> u8 { h16() } }
     \\fn main() { println!("{:?} {}", user::a(half::one()), user::b()); }
     },
     // The integer of an enum is the type that a macro was given.
@@ -224,7 +224,7 @@ pub const whole = [_]Program{
     \\    pub struct A;
     \\    impl P for A { const N: &'static [u8] = "a".as_bytes(); const M: &'static [u8] = b"bc"; }
     \\}
-    \\fn find(p: &[u8]) -> Option<u8> { use crate::props::*; Some(match p { A::N | A::M => 1, _ => return None }) }
+    \\fn find(p: &[u8]) -> Option<u8> { use self::props::*; Some(match p { A::N | A::M => 1, _ => return None }) }
     \\fn main() { println!("{:?} {:?} {:?} {}", find(b"a"), find(b"bc"), find(b"b"), 0x7F as char <= 'z'); }
     },
     .{ .name = "default_const", .body =
@@ -448,6 +448,7 @@ pub const all = [_]Program{
     .{ .name = "checked", .body = "fn get(x: Option<u32>) -> i32 { match x { Some(v) => v as i32, None => 50 } } fn run() -> i32 { get(7u32.checked_add(8)) + get(u32::MAX.checked_add(1)) }" },
     .{ .name = "str_len", .body = "fn run() -> i32 { \"twelve bytes\".len() as i32 }" },
     .{ .name = "size_of", .body = "fn run() -> i32 { (size_of::<Option<Box<u8>>>() + size_of::<Result<u32, u8>>() * 2 + size_of::<Option<core::num::NonZeroI32>>() * 4 + size_of::<Option<core::time::Duration>>()) as i32 }" },
+    .{ .name = "valued_enum", .body = "#[repr(u8)] #[derive(Clone, Copy, PartialEq)] enum Load<V, const N: usize> { Clear([V; N]) = 3, Keep = 4, Any = 10 } fn tag<V: Copy, const N: usize>(x: &Load<V, N>) -> i32 { unsafe { *(x as *const _ as *const u8) as i32 } } fn run() -> i32 { let c: Load<u16, 2> = Load::Clear([1, 2]); let k: Load<Box<u8>, 0> = Load::Keep; let k = std::mem::discriminant(&k) == std::mem::discriminant(&Load::Keep); tag(&c) + tag(&Load::<u8, 1>::Any) + size_of_val(&c) as i32 + k as i32 }" },
     .{ .name = "caller", .body =
     \\use core::panic::Location;
     \\#[track_caller] fn line() -> &'static Location<'static> { Location::caller() }
@@ -464,6 +465,30 @@ pub const all = [_]Program{
     \\        .at());
     \\    h = h.wrapping_mul(7) ^ hash(here!());
     \\    h = h.wrapping_mul(7) ^ call(line);
+    \\    ((h ^ h >> 8 ^ h >> 16) & 255) as i32
+    \\}
+    },
+    .{ .name = "caller_const", .body =
+    \\use core::panic::Location;
+    \\type L = &'static Location<'static>;
+    \\#[track_caller] const fn line() -> L { Location::caller() }
+    \\#[track_caller] const fn through(_: u8) -> L { line() }
+    \\const fn own() -> L { line() }
+    \\struct Unit;
+    \\impl Unit { #[track_caller] const fn at(&self) -> L { Location::caller() } }
+    \\macro_rules! here { () => { line() } }
+    \\const A: L = line();
+    \\const B: [L; 3] = [ through(1),
+    \\    Unit
+    \\      .at(), here!()];
+    \\static C: (L, L) = (own(), Location::caller());
+    \\const LINE: u32 = line().line() * 100 + line().column();
+    \\const FILE: usize = line().file().len();
+    \\fn hash(l: L) -> u32 { l.line().wrapping_mul(31) ^ l.column() }
+    \\fn run() -> i32 {
+    \\    let mut h = LINE;
+    \\    for l in [A, B[0], B[1], B[2], C.0, C.1, const { line() }] { h = h.wrapping_mul(7) ^ hash(l); }
+    \\    assert_eq!(FILE, A.file().len());
     \\    ((h ^ h >> 8 ^ h >> 16) & 255) as i32
     \\}
     },

@@ -25,16 +25,16 @@ pub const Settled = struct {
     slot: u16,
     key: [32]u8,
 
-    /// `base` names the library with what makes its scripts' outputs, and `by` the compiler. Files are not part of the
+    /// `base` is the key of the library's names, `outputs` tells which outputs its scripts have, and `by` is the compiler. Files are not part of the
     /// key, but in the record.
-    pub fn of(io: Io, home: S, base: [32]u8, by: [32]u8, ready: *const project.Ready, dir: S, file: ?S) Settled {
+    pub fn of(io: Io, home: S, base: [32]u8, outputs: S, by: [32]u8, ready: *const project.Ready, dir: S, file: ?S) Settled {
         const plan = &ready.plan;
         var name = Hash.init(.{});
         for ([_]S{ dir, file orelse "" }) |s| text(&name, s);
         var first: [32]u8 = undefined;
         name.final(&first);
         var h = Hash.init(.{});
-        for ([_]S{ "settled check 1", &base, &by, &first, if (plan.printed) |p| p.dir else "" }) |s| text(&h, s);
+        for ([_]S{ "settled check 2", &base, outputs, &by, &first, if (plan.printed) |p| p.dir else "" }) |s| text(&h, s);
         for (ready.keys, plan.needed) |*key, needed| text(&h, if (needed) key else "");
         // What a macro answers follows from its program, its tokens and the files that the record has.
         if (plan.macros) |m| for ([_]?*const @TypeOf(m.*){ m, if (m.own) |own| own.macros else null }) |given| {
@@ -146,12 +146,12 @@ test "rust.check a package is settled until a file that its check read or missed
         const before: project.Ready = try .of(a, &cache, null, o);
         var witness: files.Witness = .{ .a = a, .io = t.io };
         _ = try before.open(a, null, t.io, o, &witness);
-        try (Settled.of(t.io, root, @splat(0), @splat(0), &before, dir, null)).keep(a, &witness);
+        try (Settled.of(t.io, root, @splat(0), "", @splat(0), &before, dir, null)).keep(a, &witness);
         if (case.write) |f| try tmp.dir.writeFile(t.io, .{ .sub_path = f[0], .data = f[1] });
         if (case.delete) |f| try tmp.dir.deleteFile(t.io, f);
         cache = try project.registry(a, t.io);
         const after: project.Ready = try .of(a, &cache, null, o);
-        const now: Settled = .of(t.io, root, @splat(case.base), @splat(0), &after, dir, null);
+        const now: Settled = .of(t.io, root, @splat(case.base), "", @splat(0), &after, dir, null);
         try t.expectEqual(case.settled, try now.holds(a, .{}));
         if (!case.settled) continue;
         // Every byte counts, and so does every length of a write that stopped early.

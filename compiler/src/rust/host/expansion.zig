@@ -77,7 +77,11 @@ pub fn literal(a: A, buf: *std.ArrayList(u8), value: Literal) !TokenTag {
     }
     if (spec.delimiter == 0) {
         const token = scan.Scanner(.parser).nextToken(false, buf.items);
-        if (token.end != buf.items.len or @backingInt(token.tag) != @backingInt(spec.tag)) return error.InvalidMacroLiteral;
+        const tag: TokenTag = @fromBackingInt(@backingInt(token.tag));
+        // The bridge calls `1f64` an integer with a suffix; the parser calls it a float.
+        const floated = tag == .float_lit and spec.tag == .int_lit and value.suffix != null;
+        if (token.end != buf.items.len or (tag != spec.tag and !floated)) return error.InvalidMacroLiteral;
+        return tag;
     }
     return spec.tag;
 }
@@ -247,6 +251,9 @@ test "rust.host literal spellings and joint operator origins" {
     const negative = try tokens(a, symbols, try b.encode(&bytes, &.{.{ .literal = .{ .kind = .integer, .symbol = "-1", .suffix = "i8", .span = id } }}), &.{origin}, origin);
     try t.expectEqualSlices(TokenTag, &.{ .minus, .int_lit, .eof }, negative.tags);
     try t.expectEqualStrings("1i8", symbols.get(negative.text[1]));
+    const floated = try tokens(a, symbols, try b.encode(&bytes, &.{.{ .literal = .{ .kind = .integer, .symbol = "0_", .suffix = "f64", .span = id } }}), &.{origin}, origin);
+    try t.expectEqualSlices(TokenTag, &.{ .float_lit, .eof }, floated.tags);
+    try t.expectEqualStrings("0_f64", symbols.get(floated.text[0]));
     const frame = try b.encode(&bytes, &.{
         .{ .punct = .{ .ch = '>', .joint = true, .span = id } },
         .{ .punct = .{ .ch = '>', .joint = true, .span = id } },

@@ -4,7 +4,7 @@ const graph = @import("../rust/package/mod.zig");
 const session = @import("../rust/session.zig");
 const files = @import("files.zig");
 const Library = @import("library.zig").Library;
-const Replay = @import("scripts.zig").Replay;
+const Replay = @import("replay.zig").Replay;
 const WorkPool = @import("../fast/work_pool.zig").WorkPool;
 const check = @import("../rust/check.zig");
 const names = @import("../rust/names/crate.zig");
@@ -33,9 +33,12 @@ pub const Options = struct {
     unless: u64 = 0,
 };
 
+/// Where the outputs of build scripts and the programs of macros come from.
+pub const Scripts = union(enum) { stored: *Replay, made: *@import("scripts.zig").Command };
+
 /// A package whose crates are known and not yet read.
 pub const Ready = struct {
-    plan: session.Session.Plan,
+    plan: session.Plan,
     /// See `Package`.
     roots: []const usize,
     /// Where the sources may lie.
@@ -45,7 +48,7 @@ pub const Ready = struct {
     inputs: u64,
     keys: []const session.Key,
 
-    pub fn of(a: A, cache: *graph.Cache, replay: ?*Replay, o: Options) !Ready {
+    pub fn of(a: A, cache: *graph.Cache, scripts: ?Scripts, o: Options) !Ready {
         const start = now();
         const meter = Meter.start(.thread);
         const units = if (o.file) |name| try a.dupe(Unit, &.{try alone(a, o.dir, name, o.graph.target)}) else try graph.plan(a, cache, o.dir, o.graph);
@@ -58,7 +61,7 @@ pub const Ready = struct {
                 break :blk all;
             },
         };
-        var plan = try session.Session.Plan.init(a, units, main);
+        var plan = try session.Plan.init(a, units, main);
         if (o.goal == .targets) {
             // Cargo runs rustc in the workspace's directory, so its own files have paths from there.
             plan.printed = .{ .dir = if (o.file == null) try graph.workspaceDir(a, cache, o.dir) else o.dir, .as = "" };
@@ -77,10 +80,16 @@ pub const Ready = struct {
                 try roots.append(a, try std.Io.Dir.cwd().realPathFileAlloc(cache.io, u.package.dir, a));
             }
         }
-        if (replay) |r| {
-            _ = try r.outputs(a, &plan);
-            try roots.appendSlice(a, try r.roots(a));
-        }
+        if (scripts) |from| switch (from) {
+            .stored => |r| {
+                _ = try r.outputs(a, &plan);
+                try roots.append(a, r.store.home);
+            },
+            .made => |c| {
+                try c.outputs(a, &plan);
+                try roots.appendSlice(a, try c.roots(a));
+            },
+        };
         const keys = try plan.keys(a);
         var whole = std.hash.Wyhash.init(0);
         for (main) |i| whole.update(&keys[i]);
@@ -98,7 +107,7 @@ pub const Ready = struct {
 };
 
 pub const Package = struct {
-    plan: session.Session.Plan,
+    plan: session.Plan,
     front: session.Session,
     /// `session.mainUnits` with `Options.goal` `.main`, otherwise every target.
     roots: []const usize,
@@ -110,8 +119,8 @@ pub const Package = struct {
     keys: []const session.Key,
 
     /// `lib` is null only in tests that have no library.
-    pub fn open(a: A, lib: ?*const Library, cache: *graph.Cache, replay: ?*Replay, o: Options) !Package {
-        const ready: Ready = try .of(a, cache, replay, o);
+    pub fn open(a: A, lib: ?*const Library, cache: *graph.Cache, scripts: ?Scripts, o: Options) !Package {
+        const ready: Ready = try .of(a, cache, scripts, o);
         if (o.unless != 0 and ready.inputs == o.unless) return error.Unchanged;
         return ready.open(a, lib, cache.io, o, null);
     }
@@ -123,12 +132,12 @@ pub const Package = struct {
         return names.without(a, built);
     }
 
-    /// Every crate of the plan, in build order. `known`, by unit, says which need no check.
-    pub fn crates(p: *const Package, a: A, known: ?[]const bool) ![]const check.Root {
+    /// Every crate of the plan, in build order.
+    pub fn crates(p: *const Package, a: A) ![]const check.Root {
         var out: std.ArrayList(check.Root) = .empty;
         for (p.plan.built, 0..) |c, i| if (c) |crate| {
             const why = if (p.plan.units[i].build_script) |script| (if (script < p.plan.why.len) p.plan.why[script] else "") else "";
-            try out.append(a, .{ .crate = crate, .whole = !p.plan.missingOutput(i), .why = why, .known = if (known) |k| k[i] else false });
+            try out.append(a, .{ .crate = crate, .whole = !p.plan.missingOutput(i), .why = why });
         };
         return out.items;
     }

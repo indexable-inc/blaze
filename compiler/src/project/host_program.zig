@@ -28,7 +28,7 @@ pub const Compiler = struct {
     /// that every script is compiled again. A script's meaning does not depend on
     /// this compiler, so its own build is not an input: naming it here would
     /// compile every script again after each edit.
-    const version = "native-program-v2";
+    const version = "native-program-v3";
 
     /// What changes the meaning of a program besides its own source.
     pub fn digest(a: A) ![32]u8 {
@@ -51,10 +51,10 @@ pub const Compiler = struct {
         return c.linked(a, try c.resolved(a, units, index, scripts, macros, seen), index, to);
     }
 
-    const Resolved = struct { plan: *session.Session.Plan, front: *session.Session };
+    const Resolved = struct { plan: *session.Plan, front: *session.Session };
 
     fn resolved(c: Compiler, a: A, units: []const Unit, index: usize, scripts: []const ?host.Output, macros: *const host.expander.Macros, seen: ?*files.Reader.Seen) !Resolved {
-        const plan = try a.create(session.Session.Plan);
+        const plan = try a.create(session.Plan);
         plan.* = try .init(a, units, &.{index});
         plan.scripts = scripts;
         plan.macros = macros;
