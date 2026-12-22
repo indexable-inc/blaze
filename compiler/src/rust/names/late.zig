@@ -417,7 +417,14 @@ pub const Walk = struct {
                     try w.c.fault(w.at, .feature_gate, "const_closures");
                 w.enclosing = try w.nested(n, .closure);
             },
-            .ty_impl => w.enclosing = try w.nested(n, if (w.phase == .input) .param_impl else .opaque_type),
+            .ty_impl => {
+                // `impl A<T = impl B>` in an argument declares two parameters of the function, not one inside the other.
+                if (w.phase == .input) while (w.enclosing) |e| {
+                    if (w.c.row(e).kind != .param_impl) break;
+                    w.enclosing = w.c.row(e).parent;
+                };
+                w.enclosing = try w.nested(n, if (w.phase == .input) .param_impl else .opaque_type);
+            },
             .block => |x| if (x.kind == .const_ and (outer == null or !std.meta.eql(w.c.row(outer.?).place, w.at))) {
                 w.enclosing = try w.nested(n, .anon_const);
                 w.c.rows.items(.const_context)[w.enclosing.?.index] = .inline_body;

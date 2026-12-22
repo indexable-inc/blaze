@@ -877,3 +877,15 @@ test "rust.body an item that a macro declares in a caller's block belongs to tha
     table.row("fn f()->u8{w!{a} D} macro w($n:ident){static D:u8=1; let $n=&D;}", error.NameFault);
     try table.end();
 }
+
+test "rust.body Self::X in an impl for a parameter, and impl Trait inside another's bound" {
+    var table: Table = .{ .after = " #[lang=\"sized\"] trait Z{} struct N<T>(T); trait P{} trait B<R=Self>{type Output; fn b(self,r:R)->Self::Output;}" ++
+        " trait It{type Item;} trait In<T>{} impl In<u8> for u16{} struct A; impl It for A{type Item=u16;} fn g<V>(i:impl It<Item=impl In<V>>,v:V){}" };
+    table.row("impl<T> B<N<T>> for T where T:P+B<Output=T>{type Output=N<T>; fn b(self,r:N<T>)->Self::Output{r}}", null);
+    table.row("impl<T> B<N<T>> for T where T:P+B<Output=T>{type Output=N<T>; fn b(self,r:N<T>)->Self::Output{self}}", true);
+    // An item in a body does not see the bounds of the function around it.
+    table.row("fn f<I:B>(i:I){fn h<I:It>(i:I,t:I::Item)->I::Item{t}}", null);
+    table.row("fn f(){g(A,1u8)}", null);
+    table.row("fn f(){g(A,true)}", true);
+    try table.end();
+}
