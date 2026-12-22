@@ -397,19 +397,6 @@ pub fn underTest(q: anytype, d: Def) bool {
     return false;
 }
 
-pub fn hasFeature(q: anytype, root: Def, name: []const u8) bool {
-    for (q.attrs(root)) |p| {
-        var attr = Attribute.get(q, root, p) orelse continue;
-        if (!attr.is("feature") or !attr.eat(.l_paren)) continue;
-        while (!attr.eat(.r_paren)) {
-            const word = attr.word(q) orelse break;
-            if (std.mem.eql(u8, word, name)) return true;
-            if (!attr.eat(.comma)) break;
-        }
-    }
-    return false;
-}
-
 pub const FeatureSet = std.StringArrayHashMapUnmanaged(void);
 
 /// The names in `#![feature(..)]` on a crate root.

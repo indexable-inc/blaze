@@ -77,7 +77,7 @@ fn inherentOwner(q: anytype, d: Def, i: *const query.Impl) Error!void {
         const root = rootOf(q, d);
         if (hasAttribute(q, root, .rustc_coherence_is_core)) return;
         // In compiler-internal crates permission is checked on each member.
-        if (i.items.len == 0 and @import("data.zig").hasFeature(q, root, "rustc_attrs")) return;
+        if (i.items.len == 0 and try q.enables(root, "rustc_attrs")) return;
         break :blk "E0390";
     };
     if (i.items.len == 0) return q.fail(d, code);
@@ -363,7 +363,7 @@ fn denied(q: anytype, solver: anytype, d: Def, goal: ty.Term, given: []const ty.
     const asked = try table.resolve(goal);
     const g = solver.ts.get(asked);
     if (g != .is_trait or g.is_trait.regions != 0 or g.is_trait.polarity != .positive) return false;
-    if (!@import("data.zig").hasFeature(q, rootOf(q, d), "with_negative_coherence")) return false;
+    if (!try q.enables(d, "with_negative_coherence")) return false;
     var it = q.implsOf(d.owner(), g.is_trait.trait, query.SelfKey.of(solver.ts, solver.ts.items(g.is_trait.args)[0].term()));
     each: while (it.next()) |id| {
         const header = (try q.impl(id)).trait orelse return error.InherentInTraitIndex;

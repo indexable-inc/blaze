@@ -534,8 +534,10 @@ pub fn Database(comptime Names: type) type {
             pub fn links(q: *Q, from: Def, item: Def) bool {
                 return if (comptime @hasDecl(Names, "links")) q.db.crates[from.crate].links(item) else true;
             }
+            /// Whether the crate of `user` has `#![feature(..)]` for it.
             pub fn enables(q: *Q, user: Def, feature: []const u8) A.Error!bool {
-                return if (comptime @hasDecl(Names, "enables")) q.db.crates[user.crate].enables(try q.symbol(feature)) else false;
+                q.read(.{ .crate = user.crate, .index = 0 }, .shell);
+                return q.db.crates[user.crate].enables(try q.symbol(feature));
             }
             pub fn gated(q: *Q, from: Def, item: Def) bool {
                 return q.db.crates[from.crate].gated(item);
