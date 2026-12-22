@@ -61,11 +61,13 @@ pub fn metadata(c: *C, op: g.Operand) !V {
 }
 
 /// A pointer cast moves the word beside the address, so it must mean the same on both sides.
-fn keeps(ts: ty.Types, table: ?*const records.Table, from: ty.Ty, to: ty.Ty) !void {
+fn keeps(ts: ty.Types, table: ?*const records.Table, vtables: ?*const virtual.Registry, from: ty.Ty, to: ty.Ty) !void {
     const a = try records.tail(ts, table, from);
     const b = try records.tail(ts, table, to);
+    if (a == b or (ts.tag(a) != .dynamic and ts.tag(b) != .dynamic)) return;
+    if (ts.tag(a) != ts.tag(b)) return error.PointerTypeMismatch;
     // Another list of traits can have another table.
-    if ((ts.tag(a) == .dynamic or ts.tag(b) == .dynamic) and a != b) return error.GapDynCast;
+    if (!try (vtables orelse return error.GapVtable).covers(ts, a, b)) return error.GapDynCast;
 }
 
 const Slice = struct { data: V, len: V };
@@ -82,7 +84,7 @@ pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
             const src = try c.operandType(x.value);
             const from = try places.pointee(c.ts, src);
             const ends: records.Unsized = if (x.kind == .unsize) try records.unsized(c.ts, c.records, from, pointee) else undefined;
-            if (x.kind == .unsize and c.ts.tag(ends.to) == .dynamic) {
+            if (x.kind == .unsize and c.ts.tag(ends.to) == .dynamic and c.ts.tag(ends.from) != .dynamic) {
                 const t = try virtual.table(c.vtables, ends.from, ends.to);
                 const ptr = try b.strPtr(t.offset, virtual.bytes(t));
                 break :blk .{ .data = try c.operand(x.value), .len = try b.reinterpret(ptr, .u64) };
@@ -93,8 +95,8 @@ pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
                 if (arr.elem != c.ts.get(ends.to).slice.elem) return error.PointerTypeMismatch;
                 break :blk .{ .data = try c.operand(x.value), .len = try b.constU64(try arrays.length(c.ts, arr.len)) };
             }
-            if (x.kind == .ptr_to_ptr and (beside == .length or beside == .vtable)) {
-                try keeps(c.ts, c.records, from, pointee);
+            if (beside == .length or beside == .vtable) {
+                try keeps(c.ts, c.records, c.vtables, from, pointee);
                 const words = try pair(c, x.value);
                 break :blk .{ .data = words.lo, .len = words.hi };
             }
@@ -129,7 +131,10 @@ pub fn evalCast(self: *eval.Frame, dst: eval.Slot, c: @FieldType(g.Rvalue, "cast
         const from = ends.from;
         const to = ends.to;
         if (self.ts.tag(to) == .dynamic) {
-            const vtable = try self.vtables.metadata(self, from, to);
+            const vtable = if (self.ts.tag(from) == .dynamic) held: {
+                try keeps(self.ts, self.table, self.vtables.registry, from, to);
+                break :held try self.mem.readPointer(try self.mem.offset(src.address, 8), 8);
+            } else try self.vtables.metadata(self, from, to);
             try self.consume(c.value, src);
             try self.mem.writePointer(dst.address, dst.by(8), ptr);
             return self.mem.writePointer(try self.mem.offset(dst.address, 8), dst.by(8), vtable);
@@ -140,7 +145,7 @@ pub fn evalCast(self: *eval.Frame, dst: eval.Slot, c: @FieldType(g.Rvalue, "cast
         len = arr.len;
     } else if (fat(self.ts, self.table, dst.t)) {
         if (!fat(self.ts, self.table, src.t)) return error.InvalidSlice;
-        try keeps(self.ts, self.table, try self.pointee(src.t), try self.pointee(dst.t));
+        try keeps(self.ts, self.table, self.vtables.registry, try self.pointee(src.t), try self.pointee(dst.t));
         if (try meta(self.ts, self.table, dst.t) == .vtable) {
             const vtable = try self.mem.readPointer(try self.mem.offset(src.address, 8), src.by(8));
             try self.consume(c.value, src);

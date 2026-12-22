@@ -390,4 +390,21 @@ pub const all = [_]Program{
     \\fn sum(x: &dyn Leaf) -> i32 { x.root() + x.twice() * 3 + x.left() * 5 + x.leaf() * 7 + Pick::<u8>::pick(x, 90) as i32 * 9 + Pick::<i32>::pick(x, 60) * 11 }
     \\fn run() -> i32 { (sum(&9i32) * 13 + sum(&6u8)) & 255 }
     },
+    .{ .name = "object_casts", .body =
+    \\trait First { fn one(&self) -> i32; fn two(&self) -> i32; }
+    \\trait Second: First { fn three(&self) -> i32; }
+    \\impl First for u8 { fn one(&self) -> i32 { *self as i32 } fn two(&self) -> i32 { *self as i32 * 3 } }
+    \\impl First for u16 { fn one(&self) -> i32 { 1 } fn two(&self) -> i32 { 2 } }
+    \\impl Second for u8 { fn three(&self) -> i32 { *self as i32 * 7 } }
+    \\fn plain(x: &(dyn First + Send + Sync)) -> &dyn First { x }
+    \\fn up(x: &dyn Second) -> &dyn First { x }
+    \\const SIZE: usize = { let x: &(dyn First + Send) = &5u16; let p = x as *const (dyn First + Send) as *const dyn First; let y: &dyn First = x; unsafe { size_of_val(&*p) + align_of_val(y) } };
+    \\fn run() -> i32 {
+    \\    let mut n = 6u8;
+    \\    let near = plain(&9u8);
+    \\    let raw = &mut n as *mut u8 as *mut (dyn First + Send) as *const (dyn First + Send) as *const dyn First;
+    \\    let far = up(&4u8);
+    \\    near.one() ^ unsafe { (*raw).two() * 2 } ^ (far.two() * 5) ^ SIZE as i32
+    \\}
+    },
 };

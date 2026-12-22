@@ -28,6 +28,7 @@ const intrinsics = @import("intrinsics.zig");
 const calls = code.calls;
 const unrolling = @import("expand.zig");
 const places = @import("../code/places.zig");
+const slices = @import("../code/slices.zig");
 const witness = @import("../types/witness.zig");
 pub const native = @import("native.zig");
 pub const foreign_fixture = @embedFile("foreign.rs");
@@ -689,6 +690,12 @@ pub const Queue = struct {
             if (r == .cast and r.cast.kind == .reify_fn and self.program == null) {
                 const item = try cfg.operandType(self.ts, g.locals, g.projections, r.cast.value);
                 try self.addressed(item, depth + 1);
+            }
+            if (r == .cast and r.cast.kind == .ptr_to_ptr and slices.fat(self.ts, &self.records, r.cast.ty)) {
+                const src = try cfg.operandType(self.ts, g.locals, g.projections, r.cast.value);
+                const from = try code.records_api.tail(self.ts, &self.records, try places.pointee(self.ts, src));
+                const to = try code.records_api.tail(self.ts, &self.records, try places.pointee(self.ts, r.cast.ty));
+                if (self.ts.tag(from) == .dynamic and self.ts.tag(to) == .dynamic) try self.dispatch.recast(self, from, to);
             }
             if (r != .cast or r.cast.kind != .unsize) continue;
             const old = body.statements[i].assign.value.cast;
