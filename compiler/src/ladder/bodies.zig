@@ -2,10 +2,8 @@ const std = @import("std");
 const ty = @import("../rust/types/ty.zig");
 const defs = @import("../rust/names/defs.zig");
 const body = @import("../rust/body/mod.zig");
-const now = @import("../accel/platform.zig").now;
 const A = std.mem.Allocator;
 const ladder = @import("mod.zig");
-const Meter = @import("meter.zig").Meter;
 
 pub const Counts = struct {
     functions: u64 = 0,
@@ -117,7 +115,7 @@ const names = @import("names.zig");
 const Str = []const u8;
 const Cache = @import("../rust/types/solve/root.zig").Cache;
 const DB = rust.session.Database;
-const Team = @import("team.zig").Team;
+const Team = @import("../fast/team.zig").Team;
 const Keys = @import("keys.zig").Keys;
 const ledger = @import("ledger.zig");
 pub const Example = struct {
@@ -144,38 +142,19 @@ fn label(a: A, ts: ty.Types, q: *DB.Worker, t: ty.Term) !Str {
     return out.written();
 }
 
-// Expanded bodies have no source-byte throughput. Report the outer call site
-// without counting the invocation once per generated definition.
 pub fn excerpt(c: *const rust.names.Crate, place: defs.Place, first: ?u32, fallback: Example) !Example {
     return excerptAt(c, place, first, fallback, true);
 }
 
 pub fn excerptAt(c: *const rust.names.Crate, place: defs.Place, first: ?u32, fallback: Example, line_number: bool) !Example {
-    var p = place;
-    var explicit = first;
-    for (0..256) |_| {
-        const i = @backingInt(p.buffer);
-        if (i >= c.sources().len) return fallback;
-        const src = &c.sources()[i];
-        if (src.from == .call) {
-            explicit = null;
-            p = src.from.call;
-            continue;
-        }
-        const starts = src.tokens.starts orelse return fallback;
-        const bytes = c.data.items[i].src;
-        const token = explicit orelse if (p.node != .none) @backingInt(src.tree.token(p.node)) else return fallback;
-        if (token >= starts.len or starts[token] >= bytes.len) return fallback;
-        const at = starts[token];
-        // Start at the line, unless a generated file has it all on one.
-        const start = at -| 72;
-        const begin = if (std.mem.lastIndexOfScalar(u8, bytes[start..at], '\n')) |j| start + j + 1 else start;
-        const line = bytes[begin..@min(bytes.len, @as(usize, begin) + 180)];
-        const text = std.mem.trim(u8, line[0 .. std.mem.indexOfScalar(u8, line, '\n') orelse line.len], " \t\r");
-        if (text.len == 0) return fallback;
-        return .{ .path = src.from.file, .offset = at, .line = if (line_number) @intCast(1 + std.mem.countScalar(u8, bytes[0..at], '\n')) else 0, .text = text };
-    }
-    return error.ExpansionTraceDepth;
+    const at = try c.find(place, first) orelse return fallback;
+    // Start at the line, unless a generated file has it all on one.
+    const start = at.offset -| 72;
+    const begin = if (std.mem.lastIndexOfScalar(u8, at.bytes[start..at.offset], '\n')) |j| start + j + 1 else start;
+    const line = at.bytes[begin..@min(at.bytes.len, @as(usize, begin) + 180)];
+    const text = std.mem.trim(u8, line[0 .. std.mem.indexOfScalar(u8, line, '\n') orelse line.len], " \t\r");
+    if (text.len == 0) return fallback;
+    return .{ .path = at.file, .offset = at.offset, .line = if (line_number) at.line() else 0, .text = text };
 }
 
 fn example(a: A, c: *const rust.names.Crate, indexes: []?[]Index, p: defs.Place) !Example {
@@ -227,7 +206,7 @@ const Lane = struct {
         const ts: ty.Types = .{ .global = db.types.global, .local = &l.local };
         var fault: ?rust.typed.Fault = null;
         var mark: ledger.Mark = .wrong;
-        const reason = one(&fault, l.scratch.allocator(), ts, &l.q, root, target.def, &l.cache, r, target.x, target.is_fn, flow) catch |err| switch (err) {
+        const reason = one(&fault, l.scratch.allocator(), ts, &l.q, target.def, &l.cache, r, target.x, target.is_fn, flow) catch |err| switch (err) {
             error.OutOfMemory => return err,
             // Without a fault of its own, the query met something that was refused before.
             error.Reported, error.Cycle => if (l.q.faults.items.len > prior) blk: {
@@ -242,19 +221,11 @@ const Lane = struct {
                 break :blk @errorName(err);
             },
         } orelse {
-            if (r.checking) return;
             try r.rows.ok.getPtr(.bodies).append(keep, keys.get(target.def));
             if (flow) try r.rows.ok.getPtr(.flow).append(keep, keys.get(target.def));
             return;
         };
         if (fault) |f| mark = .of(f.code.state());
-        if (r.checking) {
-            if (mark != .wrong or (fault == null and r.flow.fault == null)) r.incomplete = true;
-            const origin = if (fault) |f| f.origin else if (r.flow.fault) |f| f.origin else null;
-            r.flow.fault = null;
-            try r.countAt(keep, reason, root, if (origin) |o| o.place else root.row(target.def).place, if (origin) |o| @backingInt(o.token) else null);
-            return;
-        }
         try r.count(keep, reason);
         const flowed = r.flow.typed != typed;
         const origin = if (fault) |f| f.origin else if (r.flow.fault) |f| f.origin else null;
@@ -289,19 +260,9 @@ pub fn score(s: *rust.session.Session, db: *DB, keep: A, backing: A, results: []
         @memset(indexes, null);
         for (root.rows.items(.kind), 0..) |kind, i| {
             const d = try rust.ids.Def.init(root.options.id, @intCast(i));
-            const default = kind == .anon_const and root.row(root.row(d).parent).kind == .field;
-            if (kind != .fn_ and kind != .assoc_fn and kind != .const_ and kind != .assoc_const and kind != .static and !default) continue;
+            if (!rust.check.hasBody(root, d, kind)) continue;
             const p = root.row(d).place;
             const is_fn = kind == .fn_ or kind == .assoc_fn;
-            if (!default) switch (root.ast(p.buffer).get(p.node)) {
-                .item_fn => |x| if (x.body == .none) continue,
-                inline .item_const, .item_static => |x| if (x.value == .none) continue,
-                else => {
-                    try r.count(keep, "unexpected body origin");
-                    if (!r.checking) try r.rows.bad.append(keep, try keys.row(keep, d, .bodies, .wrong, "unexpected body origin", null));
-                    continue;
-                },
-            };
             const x = if (is_fn) try example(files.allocator(), root, indexes, p) else Example{ .text = root.text(namer.name(d)), .path = root.options.file };
             if (is_fn) {
                 r.bodies.functions += 1;
@@ -327,9 +288,6 @@ pub fn score(s: *rust.session.Session, db: *DB, keep: A, backing: A, results: []
             .results = try files.allocator().alloc(names.Result, results.len),
         };
         @memset(l.results, .{});
-        for (results, l.results) |target, *part| if (target) |r| {
-            part.checking = r.checking;
-        };
         l.q = db.worker(l.answers.allocator(), @intCast(i));
         l.q.query_scratch = backing;
         try l.local.init(backing);
@@ -343,32 +301,42 @@ pub fn score(s: *rust.session.Session, db: *DB, keep: A, backing: A, results: []
     }
 }
 
-fn one(fault: *?rust.typed.Fault, a: A, ts: ty.Types, q: *DB.Worker, root: *const rust.names.Crate, d: rust.ids.Def, cache: *Cache, r: *names.Result, x: Example, is_fn: bool, flow: bool) !?Str {
-    const start = now();
-    var h: rust.hir.Body = undefined;
-    const t = blk: {
-        const meter = Meter.start(.thread);
-        defer {
-            r.bodies.ns += now() - start;
-            r.bodies.instructions += meter.spent();
+fn one(fault: *?rust.typed.Fault, a: A, ts: ty.Types, q: *DB.Worker, d: rust.ids.Def, cache: *Cache, r: *names.Result, x: Example, is_fn: bool, flow: bool) !?Str {
+    var cost: rust.check.Cost = .{};
+    defer {
+        r.bodies.ns += cost.body_ns;
+        r.flow.ns += cost.flow_ns;
+        r.bodies.instructions += cost.body_instructions;
+        r.flow.instructions += cost.flow_instructions;
+        if (cost.typed) {
+            if (is_fn) {
+                r.bodies.checked += 1;
+                r.bodies.checked_no_call += @intFromBool(!x.calls);
+                if (x.text.len != 0) {
+                    r.bodies.success_ns += cost.body_ns;
+                    r.bodies.bytes += x.text.len;
+                    r.bodies.lines += x.lines;
+                }
+            } else r.bodies.initialized += 1;
+            if (flow) r.flow.typed += 1;
         }
-        h = try body.lower(a, root, d, root.symbols);
-        break :blk try body.checkCached(a, ts, q, &h, root.options.edition, cache);
-    };
-    if (t.faults.len != 0) {
-        fault.* = t.faults[0];
-        return @tagName(t.faults[0].code);
     }
-    if (is_fn) {
-        r.bodies.checked += 1;
-        r.bodies.checked_no_call += @intFromBool(!x.calls);
-        if (x.text.len != 0) {
-            r.bodies.success_ns += now() - start;
-            r.bodies.bytes += x.text.len;
-            r.bodies.lines += x.lines;
-        }
-    } else r.bodies.initialized += 1;
-    if (flow) return r.flow.lower(a, ts, q, cache, d, &h, &t);
+    switch (try rust.check.body(a, ts, q, cache, d, if (flow) .flow else .types, &cost)) {
+        .ok => {},
+        .typed => |faults| {
+            fault.* = faults[0];
+            return @tagName(faults[0].code);
+        },
+        .flow => |f| {
+            r.flow.fault = f;
+            return @tagName(f.code);
+        },
+    }
+    if (flow) {
+        r.flow.success_ns += cost.flow_ns;
+        r.flow.nodes += cost.nodes;
+        r.flow.lowered += 1;
+    }
     return null;
 }
 

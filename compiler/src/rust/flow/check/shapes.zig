@@ -44,7 +44,8 @@ pub const Shapes = struct {
     pub fn step(s: *Shapes, t: T, p: g.Projection) !T {
         return switch (p) {
             .field => |f| f.ty,
-            .downcast, .subslice => t,
+            .downcast => t,
+            .subslice => |x| @import("../paths.zig").part(s.ts, t, x),
             .index, .constant_index => switch (s.ts.get(t)) {
                 inline .array, .slice => |v| v.elem,
                 else => error.Undecided,

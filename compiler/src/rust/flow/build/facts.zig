@@ -15,6 +15,14 @@ pub const Variant = struct { def: ids.Def, tag: ?ty.Ty, elems: ty.List };
 /// the type is covariant.
 const Constructor = struct { index: u32, count: usize, owner: ids.Def, overlay: bool, bare: bool };
 pub const Destructors = IdMap(ty.Ty, void);
+/// An instance has no lifetimes left to check, so its loans are proved in the generic body.
+pub const Part = enum {
+    whole,
+    /// Every check of a generic body, without a graph to run. The graph that comes out is not for use.
+    proof,
+    /// The graph of an instance whose generic body has its proof. What its types owe is still checked.
+    instance,
+};
 pub const Facts = struct {
     pub const Linear = linear.Facts;
     cache: ?*types.solve.Cache = null,
@@ -26,6 +34,7 @@ pub const Facts = struct {
     /// See `check/loans.zig`.
     args: ty.List = .no_args,
     paid: ?*@import("../check/constrain.zig").Paid = null,
+    part: Part = .whole,
     captured: []const typed.Capture = &.{},
     mutable: []const bool = &.{},
     pin: ?ids.Def = null,

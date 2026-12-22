@@ -257,10 +257,6 @@ test "rust.package graph ladder counts missing roots and repeats a warm plan" {
         try t.expect(std.mem.indexOf(u8, out.written(), part) != null);
 }
 
-pub fn defaultHome(a: A) !S {
-    const home = std.mem.span(@import("../store/os_fast.zig").getenv("HOME") orelse return error.MissingHome);
-    return std.fs.path.join(a, &.{ home, ".blaze", "corpus" });
-}
 pub fn complete(a: A, io: Io, base: S, unlocked: bool, w: *Io.Writer) !void {
     for ([_]S{ "crates", "src", "index" }) |sub| try Io.Dir.cwd().createDirPath(io, try std.fs.path.join(a, &.{ base, sub }));
     const guard = try Io.Dir.cwd().createFile(io, try std.fs.path.join(a, &.{ base, "fetch.lock" }), .{ .truncate = false, .lock = .exclusive });

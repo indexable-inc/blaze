@@ -92,9 +92,7 @@ fn binRequirements(t: Table) ![]const S {
 /// Target paths use `/` on every system, so a written path and a discovered one
 /// for the same file are equal.
 fn manifestPath(a: A, path: S) !S {
-    const text = try a.dupe(u8, path);
-    if (std.fs.path.sep == '\\') std.mem.replaceScalar(u8, text, '\\', '/');
-    return std.fs.path.resolvePosix(a, &.{text});
+    return std.fs.path.resolvePosix(a, &.{try @import("../paths.zig").slashed(a, path)});
 }
 
 const Source = struct {

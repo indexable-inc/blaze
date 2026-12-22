@@ -21,7 +21,7 @@ pub const CodegenMode = enum {
         return self == .sfi_x86_64_v1_strict;
     }
 };
-pub const CodegenError = error{ GapDataPointer, WorkerPoolUnavailable, SyscallForbiddenInSfi, UnconfinedMemForbiddenInSfi, DirectCallForbiddenInSfi, BranchOutOfRange, RipOutOfRange, FrameTooLarge, TooManyCallArgs, UnsupportedOp, WrongAllocation, OutOfMemory };
+pub const CodegenError = error{ WorkerPoolUnavailable, SyscallForbiddenInSfi, UnconfinedMemForbiddenInSfi, DirectCallForbiddenInSfi, BranchOutOfRange, RipOutOfRange, FrameTooLarge, TooManyCallArgs, UnsupportedOp, WrongAllocation, OutOfMemory };
 
 const image = @import("x86_64/module.zig");
 pub const CompiledModule = image.CompiledModule;

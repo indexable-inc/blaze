@@ -21,7 +21,9 @@ const render = @import("render.zig");
 const ladder = @import("mod.zig");
 const session = rust.session;
 const now = @import("../accel/platform.zig").now;
-const Library = @import("library.zig").Library;
+const Library = @import("../project/library.zig").Library;
+const Replay = @import("../project/scripts.zig").Replay;
+const project = @import("../project/package.zig");
 const Crate = rust.names.Crate;
 const Def = rust.ids.Def;
 const Edit = render.Edit;
@@ -68,28 +70,14 @@ const Bodies = struct {
         const root = b.db.crates[d.crate];
         b.q.current = root.options.id;
         const ts: ty.Types = .{ .global = b.db.types.global, .local = &b.local };
-        const h = try rust.body.lower(b.a, root, d, root.symbols);
-        const typed = try rust.body.checkCached(b.a, ts, &b.q, &h, root.options.edition, &b.cache);
-        if (typed.faults.len != 0) return @tagName(typed.faults[0].code);
-        if (!b.flow) return null;
-        var counts: @import("flow.zig").Counts = .{};
-        return counts.lower(b.a, ts, &b.q, &b.cache, d, &h, &typed);
+        var cost: rust.check.Cost = .{};
+        return switch (try rust.check.body(b.a, ts, &b.q, &b.cache, d, if (b.flow) .flow else .types, &cost)) {
+            .ok => null,
+            .typed => |faults| @tagName(faults[0].code),
+            .flow => |f| @tagName(f.code),
+        };
     }
 };
-
-/// Functions, constants and statics with something to check.
-fn hasBody(c: *const Crate, d: Def) bool {
-    const row = c.row(d);
-    switch (row.kind) {
-        .fn_, .assoc_fn, .const_, .assoc_const, .static => {},
-        else => return false,
-    }
-    return switch (c.ast(row.place.buffer).get(row.place.node)) {
-        .item_fn => |x| x.body != .none,
-        inline .item_const, .item_static => |x| x.value != .none,
-        else => false,
-    };
-}
 
 fn nameToken(tree: *const t.Tree, n: I) ?t.Token {
     return switch (tree.get(n)) {
@@ -152,7 +140,7 @@ const Oracle = struct {
         const d = for (0..c.rows.len) |i| {
             const d = try Def.init(c.options.id, @intCast(i));
             const p = c.row(d).place;
-            if (@backingInt(p.buffer) != 0 or !hasBody(c, d)) continue;
+            if (@backingInt(p.buffer) != 0 or !rust.check.hasBody(c, d, c.row(d).kind)) continue;
             if (starts[@backingInt(nameToken(c.ast(p.buffer), p.node).?)] == at) break d;
         } else return v;
         const db = try a.create(session.Database);
@@ -674,22 +662,12 @@ const Whole = struct {
     db: *session.Database,
 
     fn load(w: *Whole, a: A, io: Io, lib: *const Library, dir: S) !void {
-        w.front = try session.Session.init(a, lib.front.crates.items);
-        w.front.base = lib.db;
-        const home = try @import("graph.zig").defaultHome(a);
-        const src = try std.fs.path.join(a, &.{ home, "src" });
-        var cache: graph.Cache = .{ .a = a, .io = io, .src_dir = src, .index_dir = try std.fs.path.join(a, &.{ home, "index" }) };
-        const units = try graph.plan(a, &cache, dir, .{ .use_lock = true });
-        const previous = names.enter(.{ .io = io, .base = std.fs.path.dirname(dir) orelse dir, .outputs = try std.fs.path.join(a, &.{ home, "host" }) });
-        defer _ = names.enter(previous);
-        var plan = try session.Session.Plan.init(a, units, try session.libraryUnit(units, dir));
-        plan.scoring = true;
-        if (try @import("scripts.zig").Replay.open(a, io, home)) |r| {
-            var replay = r;
-            defer replay.close();
-            try replay.outputs(a, &plan, .corpus);
-        }
-        while (try plan.next(&w.front, names.Reader.read)) |c| w.root = c;
+        var cache = try project.registry(a, io);
+        var replay = try Replay.open(a, io, std.fs.path.dirname(cache.src_dir).?);
+        defer if (replay) |*r| r.close();
+        const p = try project.Package.open(a, lib, &cache, if (replay) |*r| r else null, .{ .dir = dir, .roots = &.{std.fs.path.dirname(dir) orelse dir}, .goal = .library });
+        w.front = p.front;
+        w.root = p.plan.built[p.root].?;
         w.db = try a.create(session.Database);
         w.db.* = try w.front.queries(1);
     }
@@ -763,7 +741,7 @@ fn find(a: A, c: *const Crate, b: *Bodies, item: S, w: *Io.Writer) !Def {
     var best: usize = std.math.maxInt(usize);
     for (0..c.rows.len) |i| {
         const d = try Def.init(c.options.id, @intCast(i));
-        if (!hasBody(c, d)) continue;
+        if (!rust.check.hasBody(c, d, c.row(d).kind)) continue;
         if (item[0] == '@') {
             const reason = try b.reason(d) orelse continue;
             if (!std.mem.eql(u8, reason, item[1..])) continue;
@@ -831,12 +809,12 @@ fn run(io: Io, root: S, item: S, opts: Options, w: *Io.Writer) !u8 {
     defer arena.deinit();
     const a = arena.allocator();
     const start = now();
-    const lib = try a.create(Library);
-    lib.* = try .load(a, io);
-    const loaded = now();
-
     const lease = if (opts.jobs == 1) null else try pool.acquirePool(io, opts.jobs);
     defer if (lease) |l| l.release();
+    const lib = try a.create(Library);
+    lib.* = try .load(a, a, io, if (lease) |l| l.pool else null);
+    const loaded = now();
+
     const lanes = try a.alloc(Lane, if (lease) |l| l.pool.threadCount() else 1);
     for (lanes) |*l| l.* = .{ .arena = .init(std.heap.smp_allocator) };
     defer for (lanes) |*l| l.arena.deinit();

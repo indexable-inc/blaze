@@ -8,6 +8,7 @@ const g = @import("graph.zig");
 pub const coroutine = @import("drops/coroutine.zig");
 pub const build = @import("build/mod.zig").build;
 pub const validate = @import("validate.zig").validate;
+pub const Part = @import("build/facts.zig").Part;
 pub const Destructors = @import("build/facts.zig").Destructors;
 pub const Fault = @import("fault.zig").Fault;
 const safe = @import("range/mod.zig");
@@ -21,13 +22,13 @@ pub fn run(a: std.mem.Allocator, ts: ty.Types, h: *const hir.Body, t: *const typ
     return lower(a, ts, &b);
 }
 pub fn runWithItems(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: *const hir.Body, t: *const typed.Typed, output: ty.Ty, edition: ids.Edition, overflow: bool) !Result {
-    return family(a, ts, q, cache, h, t, output, edition, overflow, null);
+    return family(a, ts, q, cache, h, t, output, edition, overflow, null, .whole);
 }
-pub fn family(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: *const hir.Body, t: *const typed.Typed, declared: ty.Ty, edition: ids.Edition, checks: bool, children: ?*std.ArrayList(g.Body)) !Result {
+pub fn family(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: *const hir.Body, t: *const typed.Typed, declared: ty.Ty, edition: ids.Edition, checks: bool, children: ?*std.ArrayList(g.Body), part: Part) !Result {
     if (t.faults.len != 0) return error.GapFaultedBody;
     var paid: Paid = .empty;
-    const out = try members(a, ts, q, cache, h, t, declared, edition, checks, children, if (t.outlives.len == 0) null else &paid);
-    if (out == .fault) return out;
+    const out = try members(a, ts, q, cache, h, t, declared, edition, checks, children, part, if (t.outlives.len == 0 or part == .instance) null else &paid);
+    if (out == .fault or part == .instance) return out;
     for (t.outlives) |o| {
         if (paid.contains(.{ .def = o.def, .need = o.need, .args = o.args })) continue;
         // An instance of a body can leave projections that the constraints resolve.
@@ -48,9 +49,9 @@ pub fn family(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: 
     }
     return out;
 }
-fn members(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: *const hir.Body, t: *const typed.Typed, declared: ty.Ty, edition: ids.Edition, checks: bool, children: ?*std.ArrayList(g.Body), paid: ?*Paid) !Result {
+fn members(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: *const hir.Body, t: *const typed.Typed, declared: ty.Ty, edition: ids.Edition, checks: bool, children: ?*std.ArrayList(g.Body), part: Part, paid: ?*Paid) !Result {
     const overflow = checks or safe.proves(q, h.owner, edition);
-    if (t.closures.len != 0 and t.closures[0].def == h.owner) return @import("build/future.zig").family(a, ts, q, cache, h, t, declared, edition, overflow, children, paid);
+    if (t.closures.len != 0 and t.closures[0].def == h.owner) return @import("build/future.zig").family(a, ts, q, cache, h, t, declared, edition, overflow, children, part, paid);
     // A signature can still name its own binder here.
     const erased = try @import("../types/mod.zig").fold.erase(ts, declared);
     const output = if (t.opaque_defs.len == 0) erased else blk: {
@@ -64,6 +65,7 @@ fn members(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: *co
     };
     var facts = try @import("build/facts.zig").collect(a, ts, q, cache, h, t, output);
     facts.paid = paid;
+    facts.part = part;
     const b = try @import("build/mod.zig").withFacts(a, ts, h, t, output, edition, overflow, facts);
     const proved = switch (try safe.guard(a, ts, q, h.owner, edition, &b)) {
         .fault => |f| return .{ .fault = f },
@@ -93,20 +95,13 @@ pub fn lower(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body) !Result {
 pub fn finish(a: std.mem.Allocator, ts: ty.Types, built: *const g.Body, q: anytype, facts: @import("build/facts.zig").Facts) !Result {
     try validate(built);
     const plan = try @import("linear.zig").plan(a, ts, built, facts);
+    // What an instance owes depends on its types, so this runs for each one.
     if (try @import("check/init.zig").check(a, ts, built, plan)) |f| return .{ .fault = f };
     const settled = try @import("teardown.zig").settle(a, built, plan.reached);
     const b = &settled;
-    if (try @import("check/access.zig").check(a, ts, b)) |f| return .{ .fault = f };
-    if (comptime @TypeOf(q) != @TypeOf(null)) {
-        const proof = try @import("check/loans.zig").prove(a, ts, q, facts.cache orelse return error.MissingSolverCache, b, facts.args, facts.context != null or facts.generator, facts.paid);
-        if (proof.loans == .fault) return .{ .fault = proof.loans.fault };
-        if (proof.lifetimes != .held) if (try lifetimes(a, ts, b, q, facts, proof)) |f| return .{ .fault = f };
-        if (proof.loans == .gap) return proof.loans.gap;
-    } else {
-        // Fixtures without items.
-        if (b.annotations.len != 0) return error.GapRegionSignature;
-        for (b.statements) |st| if (st == .assign and st.assign.value == .ref) return error.GapBorrowQuery;
-    }
+    if (facts.part != .instance) if (try checked(a, ts, b, q, facts)) |f| return .{ .fault = f };
+    // What runs a task is made from the finished graph, and its own checks come after that.
+    if (facts.part == .proof and facts.context == null and !facts.generator) return .{ .body = b.* };
     const body = try @import("drops/mod.zig").elaborate(a, ts, q, b, facts);
     try validate(&body);
     if (facts.context != null or facts.generator) return .{ .body = body };
@@ -117,6 +112,20 @@ pub fn finish(a: std.mem.Allocator, ts: ty.Types, built: *const g.Body, q: anyty
         return .{ .body = expanded };
     }
     return .{ .body = body };
+}
+fn checked(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, q: anytype, facts: @import("build/facts.zig").Facts) !?Fault {
+    if (try @import("check/access.zig").check(a, ts, b)) |f| return f;
+    if (comptime @TypeOf(q) != @TypeOf(null)) {
+        const proof = try @import("check/loans.zig").prove(a, ts, q, facts.cache orelse return error.MissingSolverCache, b, facts.args, facts.context != null or facts.generator, facts.paid);
+        if (proof.loans == .fault) return proof.loans.fault;
+        if (proof.lifetimes != .held) if (try lifetimes(a, ts, b, q, facts, proof)) |f| return f;
+        if (proof.loans == .gap) return proof.loans.gap;
+    } else {
+        // Fixtures without items.
+        if (b.annotations.len != 0) return error.GapRegionSignature;
+        for (b.statements) |st| if (st == .assign and st.assign.value == .ref) return error.GapBorrowQuery;
+    }
+    return null;
 }
 /// Decides a relation between lifetimes of the caller that did not hold for the body as a whole.
 fn lifetimes(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, q: anytype, facts: @import("build/facts.zig").Facts, proof: @import("check/loans.zig").Proof) !?Fault {

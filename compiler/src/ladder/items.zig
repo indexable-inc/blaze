@@ -10,9 +10,9 @@ const Options = @import("mod.zig").Options;
 const ladder = @import("names.zig");
 const Keys = @import("keys.zig").Keys;
 
-const Meter = @import("meter.zig").Meter;
+const Meter = @import("../fast/meter.zig").Meter;
 const Database = rust.session.Database;
-const Team = @import("team.zig").Team;
+const Team = @import("../fast/team.zig").Team;
 const Lane = struct {
     q: Database.Worker,
     /// Query answers outlive the lane, in the session's arena.
@@ -50,7 +50,7 @@ const Shared = struct {
         const l = &self.lanes[lane];
         const d = self.db.definitions[self.first + i];
         if (self.targets[d.crate] == null) return;
-        inline for (.{ rust.items.check.orphan, rust.items.check.coherence, rust.items.check.wellFormed }) |pass| {
+        inline for (rust.check.rules) |pass| {
             pass(&l.q, d) catch |err| l.refuse(d, err);
         }
     }
@@ -73,8 +73,8 @@ pub fn score(s: *rust.session.Session, db: *Database, keep: A, backing: A, targe
         },
     };
     var keys = try Keys.init(s.a, db.crates, known);
-    if (stage != .check) for (targets, 0..) |target, i| if (target != null) try keys.make(i);
-    if (stage == .items or stage == .check or stage == .score) {
+    for (targets, 0..) |target, i| if (target != null) try keys.make(i);
+    if (stage == .items or stage == .score) {
         var first = db.definitions.len;
         var end = first;
         for (targets, 0..) |target, i| {
@@ -95,7 +95,7 @@ pub fn score(s: *rust.session.Session, db: *Database, keep: A, backing: A, targe
             r.query_ns = elapsed / count;
             r.query_instructions = instructions / count;
         };
-        if (stage != .check) for (targets, 0..) |target, i| if (target) |r| {
+        for (targets, 0..) |target, i| if (target) |r| {
             try r.rows.ok.getPtr(.items).appendSlice(keep, keys.made[i].?);
         };
         for (lanes) |*l| {
@@ -103,18 +103,15 @@ pub fn score(s: *rust.session.Session, db: *Database, keep: A, backing: A, targe
             for (targets, l.answered) |target, n| if (target) |r| {
                 r.answered += n;
             };
-            if (stage != .check) for (l.refused.items) |d| {
+            for (l.refused.items) |d| {
                 try targets[d.crate].?.rows.bad.append(keep, try keys.row(keep, d, .items, .blocked, "uses a refused item", null));
-            };
+            }
             for (l.q.faults.items) |f| {
                 var buffer: [512]u8 = undefined;
                 const key = std.fmt.bufPrint(&buffer, "{s} ({s}/{s})", .{ f.reason, @tagName(l.q.kind(f.def)), @tagName(l.q.node(f.def)) }) catch return error.OversizedDiagnostic;
-                if (stage != .check) {
-                    const row = try keys.row(keep, f.def, .items, .of(f.state), key, null);
-                    if (targets[f.def.crate]) |r| try r.rows.bad.append(keep, row) else for (targets) |target| if (target) |r| try r.rows.bad.append(keep, row);
-                }
+                const row = try keys.row(keep, f.def, .items, .of(f.state), key, null);
+                if (targets[f.def.crate]) |r| try r.rows.bad.append(keep, row) else for (targets) |target| if (target) |r| try r.rows.bad.append(keep, row);
                 if (targets[f.def.crate]) |r| {
-                    if (f.state == .gap) r.incomplete = true;
                     try r.countAt(keep, key, db.crates[f.def.crate], l.q.row(f.def).place, null);
                 } else {
                     for (targets) |target| if (target) |r| try r.count(keep, key);
@@ -125,7 +122,7 @@ pub fn score(s: *rust.session.Session, db: *Database, keep: A, backing: A, targe
     for (targets) |target| if (target) |r| {
         r.item_faults = r.counts.count();
     };
-    if (stage == .bodies or stage == .flow or stage == .check or stage == .score) try @import("bodies.zig").score(s, db, keep, backing, targets, stage != .bodies, team, &keys);
+    if (stage == .bodies or stage == .flow or stage == .score) try @import("bodies.zig").score(s, db, keep, backing, targets, stage != .bodies, team, &keys);
     if (stage == .code or stage == .score) try @import("code.zig").score(db, keep, backing, targets, stage == .code, team.pool, &keys);
 }
 

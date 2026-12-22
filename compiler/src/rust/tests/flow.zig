@@ -317,8 +317,6 @@ test "rust.flow alternatives, nested bindings and the rest of a slice bind" {
 
 // The results are the ones of rustc.
 test "rust.flow a pattern compares with a constant part by part" {
-    // The x86-64 backend has no pointers in data yet (GapDataPointer).
-    if (@import("builtin").cpu.arch != .aarch64) return error.SkipZigTest;
     const run = @import("programs.zig").expectSource;
     const items = " #[lang=\"copy\"] trait Copy{} impl Copy for E{} impl Copy for P{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} #[lang=\"structural_peq\"] trait Same{} #[lang=\"eq\"] trait Equal<R:?Sized=Self>{fn eq(&self,o:&R)->bool;} " ++
         "impl Equal for str{fn eq(&self,o:&str)->bool{let a=unsafe{&*(self as *const str as *const [u8])}; let b=unsafe{&*(o as *const str as *const [u8])}; match (a,b){([],[])=>true,([x],[y])=>*x==*y,([x,v],[y,w])=>*x==*y&&*v==*w,_=>false}}} " ++
@@ -345,6 +343,7 @@ test "rust.flow callable parameters take one argument tuple" {
         .{ "fn f<F:FnOnce(i32)->i32>(g:F)->i32 {g(1)+g(2)}", 382 },
         .{ "fn f<F:FnMut()->i32>(mut g:F)->i32 {g()+g()}", 0 },
         .{ "fn f<F:FnMut()->i32>(g:F)->i32 {g()}", 596 },
+        .{ " fn f(mut v:V) {v[0].m()} struct V(Sv); struct Sv{n:i32} impl Sv{fn m(&mut self){self.n=1;}} #[lang=\"index\"] trait Ix<I>{type Output; fn index(&self,i:I)->&Self::Output;} #[lang=\"index_mut\"] trait Im<I>:Ix<I>{fn index_mut(&mut self,i:I)->&mut Self::Output;} impl Ix<usize> for V{type Output=Sv; fn index(&self,_:usize)->&Sv{&self.0}}", 596 },
         .{ "fn f<F:FnMut(i32,i32)->i32>(g:&mut F)->i32 {g(1,2)+g(3,4)}", 0 },
         .{ "fn f<F:Fn(i32)->i32>(g:&F)->i32 {g(g(1))}", 0 },
         .{ "fn f<T,U,F:FnOnce(T)->U>(x:T,g:F)->U {g(x)}", 0 },
@@ -821,7 +820,7 @@ fn loweredIn(edition: @import("../ids.zig").Edition, a: A, ts: ty.Types, symbols
     const terms = ts.items(ts.get(sig.sig).sig.tys);
     const output = try rust.types.fold.erase(ts, terms[terms.len - 1].term());
     var cache: flow.Cache = .{};
-    const out = flow.family(a, ts, &q, &cache, &h, &checked, output, edition, true, &children);
+    const out = flow.family(a, ts, &q, &cache, &h, &checked, output, edition, true, &children, .whole);
     return .{ .checked = checked, .children = children.items, .out = out };
 }
 

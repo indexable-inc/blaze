@@ -173,6 +173,16 @@ pub fn floatBinary(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), fun
     if (dst.tag != .reg) try emitStoreToLoc(allocator, code, dst, rd);
 }
 
+/// u16 holds the bits of a half.
+fn precisionOf(ty: ssa.IrType) CodegenError!enc.Precision {
+    return switch (ty) {
+        .u16 => .half,
+        .f32 => .single,
+        .f64 => .double,
+        else => error.UnsupportedOp,
+    };
+}
+
 pub fn convert(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *const Function, mode: CodegenMode, locs: []const Loc, i: u32) CodegenError!void {
     const ops = func.insts.items(.op);
     const lhss = func.insts.items(.lhs);
@@ -199,9 +209,12 @@ pub fn convert(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), func: *
             } else if (rd != ra) try code.append(allocator, enc.movReg(rd, ra));
         },
         .float_resize => {
-            try code.append(allocator, enc.precision(enc.fmovGprToD(0, ra), !single));
-            try code.append(allocator, if (single) 0x1e624000 else 0x1e22c000);
-            try code.append(allocator, enc.precision(enc.fmovDToGpr(rd, 0), single));
+            const from = try precisionOf(func.insts.items(.ty)[lhss[i]]);
+            const to = try precisionOf(func.insts.items(.ty)[i]);
+            try code.append(allocator, enc.precision(enc.fmovGprToD(0, ra), from != .double));
+            try code.append(allocator, enc.fcvt(0, to, 0, from));
+            // A narrow result clears the rest of its register, so 32 bits carry a half.
+            try code.append(allocator, enc.precision(enc.fmovDToGpr(rd, 0), to != .double));
         },
         .u64_to_f64, .i64_to_f64 => {
             const word = if (op == .u64_to_f64) enc.ucvtfD(0, ra) else enc.scvtfD(0, ra);
