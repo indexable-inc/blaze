@@ -386,6 +386,14 @@ pub const Walk = struct {
         w.c.rows.items(.const_context)[w.enclosing.?.index] = context;
         try w.visit(n);
     }
+    /// A constant in a parameter's default belongs to the parameter: it sees only the parameters before it.
+    fn default(w: *Walk, param: Index, n: Index) anyerror!void {
+        if (n == .none) return;
+        const outer = w.enclosing;
+        defer w.enclosing = outer;
+        w.enclosing = w.c.owners.get(.{ .buffer = w.at.buffer, .node = param }) orelse return error.UncollectedParameter;
+        try w.visit(n);
+    }
     fn condition(w: *Walk, n: Index) anyerror!void {
         if (n != .none and w.ast().tag(n) == .block and w.ast().as(.block, n).kind == .const_)
             return w.constant(n, .condition);
@@ -497,11 +505,11 @@ pub const Walk = struct {
             .param_lifetime => |p| try w.many(p.bounds),
             .param_type => |p| {
                 try w.many(p.bounds);
-                try w.visit(p.default);
+                try w.default(n, p.default);
             },
             .param_const => |p| {
                 try w.visit(p.ty);
-                try w.visit(p.default);
+                try w.default(n, p.default);
             },
             .where_bound => |p| {
                 defer w.restore(checkpoint);

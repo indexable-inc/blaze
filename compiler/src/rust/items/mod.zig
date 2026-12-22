@@ -518,7 +518,7 @@ pub fn Database(comptime Names: type) type {
                     .argument => {},
                 }
                 const owner = q.parent(d) orelse return q.fail(d, "anonymous constant owner");
-                if (q.kind(owner) == .field) return q.typeOf(owner);
+                if (q.kind(owner) == .field or q.kind(owner) == .param_const) return q.typeOf(owner);
                 if (q.kind(owner) == .variant) {
                     const adt_def = q.parent(owner) orelse return q.fail(d, "discriminant owner");
                     return .prim((try q.adt(adt_def)).repr.int orelse .isize);

@@ -252,8 +252,8 @@ pub fn command(gpa: A, io: Io, args: []const S, w: *Io.Writer) !u8 {
     const lib = try library.Library.load(keep, std.heap.smp_allocator, io, .{}, workers);
     var packages: std.ArrayList(names.Package) = .empty;
     if (o.root) |name| {
-        const src = try path.join(keep, &.{ dir, "src" });
-        try packages.append(keep, .{ .root = try path.join(keep, &.{ src, name }), .base = src });
+        const src: S = try Dir.cwd().realPathFileAlloc(io, try path.join(keep, &.{ dir, "src" }), keep);
+        try packages.append(keep, .{ .root = try path.resolve(keep, &.{ src, name }), .base = src });
     } else if (!try names.ranked(keep, io, dir, o.limit, &packages)) return error.ExpectedOneCorpus;
     var registry: graph.Cache = .{ .a = keep, .io = io, .src_dir = packages.items[0].base, .index_dir = try path.join(keep, &.{ dir, "index" }) };
     var live: Live = .{ .keep = keep, .io = io, .w = w, .o = o, .lib = &lib, .replay = &replay, .workers = workers, .records = records_dir };
@@ -265,11 +265,13 @@ pub fn command(gpa: A, io: Io, args: []const S, w: *Io.Writer) !u8 {
         const a = scratch.allocator();
         const units = graph.plan(a, &registry, pkg.root, .{ .use_lock = false }) catch |err| {
             if (err == error.OutOfMemory) return err;
+            try w.print("{s}: {t}\n", .{ path.basename(pkg.root), err });
             unplanned += 1;
             continue;
         };
         const roots = session.mainUnits(a, units, pkg.root) catch |err| {
             if (err == error.OutOfMemory) return err;
+            try w.print("{s}: {t}\n", .{ path.basename(pkg.root), err });
             unplanned += 1;
             continue;
         };
