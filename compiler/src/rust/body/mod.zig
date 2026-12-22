@@ -20,6 +20,7 @@ test "rust.body source to erased columns and rustc UI codes" {
     try ts.local.?.init(a);
     const cases = [_]struct { []const u8, ?typed.Code }{
         .{ "fn f() {}", null },
+        .{ "fn f(shared:&(u8,u8))->u8 {let g=||shared.0+shared.1;g()}", null },
         .{ "fn f(x:[bool;2]) {match x {[true,..] | [false,true] | [false,false]=>()}}", null },
         .{ "fn f(x:&[bool]) {match x {[]=>(),[true,..]=>(),[..,false]=>(),[_,_,..]=>()}}", null },
         .{ "fn f(x:&[bool]) {match x {[]=>(),[true,..]=>(),[..,false]=>()}}", .non_exhaustive },
@@ -108,6 +109,12 @@ test "rust.body source to erased columns and rustc UI codes" {
                 try t.expectEqual(1, cl.captures[0].path.len);
                 try t.expectEqual(1, cl.captures[0].path[0].field.index);
                 try t.expect(cl.captures[0].mode.by_ref == .shared);
+            }
+            if (std.mem.indexOf(u8, case[0], "shared.0") != null) {
+                const caps = out.closures[0].captures;
+                try t.expectEqual(1, caps.len);
+                try t.expectEqual(1, caps[0].path.len);
+                try t.expect(caps[0].path[0] == .deref);
             }
             if (std.mem.indexOf(u8, case[0], "last") != null) {
                 const caps = out.closures[0].captures;
