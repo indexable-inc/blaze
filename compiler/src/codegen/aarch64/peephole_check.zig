@@ -81,7 +81,7 @@ const Path = struct {
     side: Side,
     from: u32,
     steps: u32 = 0,
-    calls: [8]u32 = undefined,
+    calls: [1]u32 = undefined,
     n_calls: u32 = 0,
     known: [16]Condition = undefined,
     n_known: u32 = 0,
@@ -363,8 +363,14 @@ const Check = struct {
         const at = if (x.index == check.NO) try c.plus(base, @bitCast(x.disp)) else try c.term(.{ .tag = .index, .a = base, .b = try c.get(s, x.index), .k = w >> 12 & 15 });
         // Acquire, release and exclusive accesses are kept word for word.
         if (w & 0x3F000000 == 0x08000000) {
-            s.memory = try c.term(.{ .tag = .word_memory, .a = s.memory, .b = at, .c = if (x.kind == .store) try c.get(s, x.a) else NONE, .k = w });
-            return set(s, x.rd, try c.term(.{ .tag = .after, .a = s.memory }));
+            var value: u32 = NONE;
+            if (x.kind == .store) {
+                value = try c.get(s, x.a);
+                if (x.b != check.NO) value = try c.term(.{ .tag = .argument, .a = value, .b = try c.get(s, x.b) });
+            }
+            s.memory = try c.term(.{ .tag = .word_memory, .a = s.memory, .b = at, .c = value, .k = w });
+            set(s, x.rd, try c.term(.{ .tag = .after, .a = s.memory }));
+            return set(s, x.rd2, try c.term(.{ .tag = .after, .a = s.memory, .k = 1 }));
         }
         if (x.kind == .store) {
             const v = [2]u32{ try c.get(s, x.a), try c.get(s, x.b) };
@@ -527,7 +533,8 @@ const Check = struct {
         while (pos < n) : (pos += 1) {
             const x = try c.fetch(false, pos);
             if (x.kind == .jump or x.kind == .cond) leader[try c.target(false, x)] = true;
-            if (x.kind == .cond or x.kind == .jump or x.kind == .ret or x.kind == .trap) leader[pos + 1] = true;
+            // Cutting after each call keeps a path short, however many calls a block has.
+            if (x.kind == .cond or x.kind == .jump or x.kind == .ret or x.kind == .trap or c.call_at[pos] != NONE) leader[pos + 1] = true;
         }
         c.cut = leader[0..n];
         c.live = try c.a.alloc(Mask, n);

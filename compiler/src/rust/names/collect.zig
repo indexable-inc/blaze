@@ -260,6 +260,7 @@ const Walk = struct {
                 const root = c.ast(file.buffer).as(.root, file.node);
                 const inner = try attrs.read(c, file, root.attrs) orelse return c.inactive.put(c.a, p, {});
                 m.macro_use = m.macro_use or inner.macro_use;
+                if (inner.stability != .inherited) m.stability = inner.stability;
                 module_buf = file.buffer;
                 module_items = root.items;
             }
@@ -303,7 +304,7 @@ const Walk = struct {
             .item_use => |x| {
                 const at: Place = .{ .buffer = p.buffer, .node = x.tree };
                 if (m.prelude_import) w.prelude = at;
-                try w.useTree(ctx.scope, at, vis, &.{}, false, 0);
+                try w.useTree(ctx.scope, at, vis, c.table.root, &.{}, false, 0);
             },
             .item_extern_crate => |x| {
                 const target = try c.externalCrate(name) orelse return c.fault(p, .unresolved_import, c.text(name));
@@ -349,12 +350,13 @@ const Walk = struct {
             else => {},
         }
     }
-    fn useTree(w: *Walk, scope: Def, p: Place, vis: Vis, prefix: []const Symbol, global: bool, depth: u32) anyerror!void {
+    fn useTree(w: *Walk, scope: Def, p: Place, vis: Vis, above: Def, prefix: []const Symbol, global: bool, depth: u32) anyerror!void {
         const c = w.c;
         if (depth >= 128) return c.fault(p, .recursion_limit, "nested import");
         const t = c.ast(p.buffer);
         const u = t.as(.use_tree, p.node);
         var path = prefix;
+        var root = above;
         var absolute = global;
         if (u.prefix != .none) {
             const q = t.as(.path, u.prefix);
@@ -362,12 +364,15 @@ const Walk = struct {
             @memcpy(buf[0..prefix.len], prefix);
             _ = c.segments(.{ .buffer = p.buffer, .node = u.prefix }, buf[prefix.len..]);
             path = buf;
+            if (prefix.len == 0 and buf.len != 0) {
+                if (lexical.macroMark(c, p, u.prefix)) |d| root = c.home(d).table.root;
+            }
             absolute = absolute or q.global == .yes;
         }
         if (u.kind == .nested) {
-            for (t.list(u.children)) |n| try w.useTree(scope, .{ .buffer = p.buffer, .node = n }, vis, path, absolute, depth + 1);
+            for (t.list(u.children)) |n| try w.useTree(scope, .{ .buffer = p.buffer, .node = n }, vis, root, path, absolute, depth + 1);
         } else {
-            var request: @import("imports.zig").Use = .{ .scope = scope, .path = path, .global = absolute, .glob = u.kind == .glob, .alias = if (u.rename.unwrap()) |tok| c.symbol(p, tok) else null, .vis = vis, .place = p, .token = t.token(p.node) };
+            var request: @import("imports.zig").Use = .{ .scope = scope, .root = root, .path = path, .global = absolute, .glob = u.kind == .glob, .alias = if (u.rename.unwrap()) |tok| c.symbol(p, tok) else null, .vis = vis, .place = p, .token = t.token(p.node) };
             if (!absolute and !request.glob and path.len == 1) {
                 if (w.lookup(path[0])) |d| {
                     request.textual = .{ .def = d, .vis = if (c.metadata.items[d.index].macro_export) .public else .{ .restricted = c.table.root } };

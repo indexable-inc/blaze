@@ -297,8 +297,10 @@ fn settle(c: anytype, s: anytype, i: u32) !void {
             const tr = c.q.parent(p.def) orelse return error.MissingProjectionParent;
             const n = (try c.q.generics(tr)).count();
             // Without the trait there is no value to disagree with.
-            const bound = try s.traitGoal(tr, try c.ts.list(c.ts.items(p.args)[0..n]));
-            const missing = p.regions == 0 and (try s.prove(bound)).status == .no;
+            var goal = c.ts.get(try s.traitGoal(tr, try c.ts.list(c.ts.items(p.args)[0..n]))).is_trait;
+            goal.regions = p.regions;
+            const bound = try c.ts.make(.{ .is_trait = goal });
+            const missing = (try s.prove(bound)).status == .no;
             return if (missing) c.fault(g.at, .unsatisfied_bound, bound, failed) else c.fault(g.at, .projection_mismatch, g.pred, failed);
         },
         .overflow => return error.ObligationOverflow,
@@ -431,6 +433,12 @@ pub const path = assoc.path;
 pub fn signature(c: anytype, def: Def, args: T) !T {
     const s = try c.q.signature(def);
     return fold.erase(c.ts, try fold.subst(c.ts, s.sig, args));
+}
+
+/// The pointer that a function item becomes. It keeps the function's own binder.
+pub fn pointer(c: anytype, def: Def, args: T) !T {
+    const s = try c.q.signature(def);
+    return fold.erase(c.ts, try c.ts.make(.{ .fn_ptr = .{ .regions = s.regions, .sig = try fold.subst(c.ts, s.sig, args) } }));
 }
 
 pub fn deferProjections(c: anytype, at: Expr, term: T) !T {

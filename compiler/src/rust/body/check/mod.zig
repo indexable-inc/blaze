@@ -8,6 +8,7 @@ const h = @import("../hir.zig");
 const t = @import("../typed.zig");
 const calls = @import("calls.zig");
 const ops = @import("ops.zig");
+const Join = @import("join.zig").Join;
 const pattern = @import("pattern.zig").pattern;
 const scope = @import("scope.zig");
 const comptime_check = @import("comptime.zig");
@@ -193,7 +194,7 @@ pub fn Context(comptime Q: type) type {
             switch (c.q.kind(c.b.owner)) {
                 .const_, .assoc_const, .static, .anon_const => {
                     c.const_context = .const_;
-                    c.output = try @import("opaque.zig").constants(c, try types.fold.erase(c.ts, try c.q.typeOf(c.b.owner)));
+                    c.output = try @import("opaque.zig").declared(c, try types.fold.erase(c.ts, try c.q.typeOf(c.b.owner)));
                 },
                 .fn_, .assoc_fn => {
                     const s = try c.q.signature(c.b.owner);
@@ -201,7 +202,7 @@ pub fn Context(comptime Q: type) type {
                     const args = c.ts.items(c.ts.get(try types.fold.erase(c.ts, s.sig)).sig.tys);
                     if (args.len != c.b.params.len + 1) return error.BodySignatureArity;
                     c.output = try @import("opaque.zig").output(c, args[args.len - 1].term(), s.is_async);
-                    for (c.b.params, 0..) |p, i| try pattern(c, p, try @import("opaque.zig").constants(c, args[i].term()), .move);
+                    for (c.b.params, 0..) |p, i| try pattern(c, p, try @import("opaque.zig").declared(c, args[i].term()), .move);
                 },
                 else => return error.BodyOwner,
             }
@@ -353,7 +354,7 @@ pub fn Context(comptime Q: type) type {
             c.q.types = c.ts;
             c.q.expansion = .{ .owner = c.b.owner, .depth = c.q.stack.items.len, .buffer = place.buffer };
             const raw = try @import("../../items/lower.zig").lower(c.q, c.b.owner, &context, place.node);
-            c.ty_nodes[i] = try @import("opaque.zig").constants(c, try types.fold.erase(c.ts, raw));
+            c.ty_nodes[i] = try @import("opaque.zig").declared(c, try types.fold.erase(c.ts, raw));
             return raw;
         }
         pub fn expr(c: *C, e: E, expected: ?T) anyerror!T {
@@ -429,7 +430,7 @@ pub fn Context(comptime Q: type) type {
                             if (l.else_.unwrap()) |alt| _ = try c.expr(alt, .never);
                             try pattern(c, l.pat, value, .move);
                             if (c.lambda.scope) |closure| if (l.init.unwrap()) |init| {
-                                try closure.patterns.put(c.a, init, l.pat);
+                                try closure.patterns.put(c.a, init, try c.a.dupe(h.Pat, &.{l.pat}));
                             };
                         },
                         .expr => |s| {
@@ -457,21 +458,23 @@ pub fn Context(comptime Q: type) type {
                         }
                         const first = try c.expr(x.then, null);
                         const second = try c.expr(other, null);
-                        const target = try ops.join(c, other, first, second);
-                        _ = try ops.coerce(c, x.then, first, target);
-                        _ = try ops.coerce(c, other, second, target);
-                        return target;
+                        var both: Join = .{ .ty = first };
+                        try both.add(c, other, second);
+                        _ = try ops.coerce(c, x.then, first, both.ty);
+                        _ = try ops.coerce(c, other, second, both.ty);
+                        return both.ty;
                     }
                     _ = try c.expr(x.then, .unit);
                     return .unit;
                 },
                 .let_ => |x| {
                     try pattern(c, x.pat, try c.expr(x.value, null), .move);
+                    if (c.lambda.scope) |closure| try closure.patterns.put(c.a, x.value, try c.a.dupe(h.Pat, &.{x.pat}));
                     return .bool;
                 },
                 .match => |x| {
                     const v = try c.expr(x.value, null);
-                    var target: T = expected orelse .never;
+                    var joined: Join = .{};
                     const arms = c.b.list(x.arms);
                     var covered: @import("../unions.zig").Covered = .{};
                     for (arms) |arm| {
@@ -479,12 +482,17 @@ pub fn Context(comptime Q: type) type {
                         if (c.union_patterns) try covered.arm(c, arm);
                         if (arm.guard.unwrap()) |guard| _ = try c.expr(guard, .bool);
                         const value = try c.expr(arm.body, expected);
-                        if (expected == null) target = try ops.join(c, arm.body, target, value);
+                        if (expected == null) try joined.add(c, arm.body, value);
+                    }
+                    if (c.lambda.scope) |closure| {
+                        const pats = try c.a.alloc(h.Pat, arms.len);
+                        for (pats, arms) |*to, arm| to.* = arm.pat;
+                        try closure.patterns.put(c.a, x.value, pats);
                     }
                     if (expected == null) for (arms) |arm| {
-                        _ = try ops.coerce(c, arm.body, c.expr_ty[@backingInt(arm.body)], target);
+                        _ = try ops.coerce(c, arm.body, c.expr_ty[@backingInt(arm.body)], joined.ty);
                     };
-                    return if (arms.len == 0) .never else target;
+                    return if (arms.len == 0) .never else expected orelse joined.ty;
                 },
                 .loop => |x| {
                     try c.loops.append(c.a, .{ .label = e, .ty = expected orelse try c.fresh(.general) });
@@ -597,7 +605,6 @@ fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anye
     if (c.q.kind(d) == .type_alias) {
         const subst = try calls.freshArgs(c, d);
         const raw = if (path.args.len != 0) try associated.explicit(c, e, d, subst, &path.args[0]) else subst;
-        try calls.bounds(c, e, d, subst);
         try associated.given(c, e, try types.fold.subst(c.ts, try c.q.typeOf(d), raw));
         fixed = try fieldType(c, d, subst);
         if (c.ts.tag(fixed.?) != .adt) return error.RecordAlias;

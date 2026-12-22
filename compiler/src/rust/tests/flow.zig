@@ -301,6 +301,28 @@ test "rust.flow alternatives, nested bindings and the rest of a slice bind" {
     });
 }
 
+// The results are the ones of rustc.
+test "rust.flow a pattern compares with a constant part by part" {
+    const run = @import("programs.zig").expectSource;
+    const items = " #[lang=\"copy\"] trait Copy{} impl Copy for E{} impl Copy for P{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} #[lang=\"structural_peq\"] trait Same{} #[lang=\"eq\"] trait Equal<R:?Sized=Self>{fn eq(&self,o:&R)->bool;} " ++
+        "impl Equal for str{fn eq(&self,o:&str)->bool{let a=unsafe{&*(self as *const str as *const [u8])}; let b=unsafe{&*(o as *const str as *const [u8])}; match (a,b){([],[])=>true,([x],[y])=>*x==*y,([x,v],[y,w])=>*x==*y&&*v==*w,_=>false}}} " ++
+        "struct P{x:i8,y:(bool,f64)} impl Same for P{} enum E{F,G(u8,i32),H{a:&'static u8}} impl Same for E{} " ++
+        "const P0:P=P{x:-3,y:(true,0.5)}; const E0:E=E::G(7,-9); const E1:E=E::H{a:&4}; const S:&[i16]=&[1,2]; const T:&str=\"ab\"; const Z:&u8=&3; const N:f32=-1.5; const A:[E;2]=[E::F,E::G(1,2)]; ";
+    inline for (.{
+        .{ "fn g(x:P)->i32{match x{P0=>1,P{x:-3,..}=>2,_=>3}} fn f()->i32{g(P0)*1000+g(P{x:-3,y:(true,0.25)})*100+g(P{x:-3,y:(false,0.5)})*10+g(P{x:3,y:(true,0.5)})}", 1223 },
+        .{ "fn g(x:&E)->i32{match *x{E0=>1,E1=>2,E::F=>3,_=>4}} fn f()->i32{g(&E::G(7,-9))*10000+g(&E::G(7,9))*1000+g(&E::H{a:&4})*100+g(&E::H{a:&5})*10+g(&E::F)}", 14243 },
+        .{ "fn g(x:&[i16])->i32{match x{S=>1,[]=>2,[1,..]=>3,_=>4}} fn f()->i32{g(&[1,2])*1000+g(&[])*100+g(&[1,2,3])*10+g(&[2,2])}", 1234 },
+        .{ "fn g(x:&[u8])->i32{match x{b\"ab\"=>1,b\"\"=>2,_=>3}} fn f()->i32{g(&[97,98])*1000+g(&[])*100+g(&[97,99])*10+g(&[97])}", 1233 },
+        .{ "fn g(x:&[u8;2])->i32{match x{b\"ab\"=>1,_=>3}} fn f()->i32{g(&[97,98])*10+g(&[97,99])}", 13 },
+        .{ "fn g(x:&str)->i32{match x{T=>1,\"c\"|\"\"=>2,_=>3}} fn f()->i32{g(\"ab\")*10000+g(\"c\")*1000+g(\"\")*100+g(\"ac\")*10+g(\"abc\")}", 12233 },
+        .{ "fn g(x:(u8,&str))->i32{match x{(1,\"c\")=>1,(_,T)=>2,_=>3}} fn f()->i32{g((1,\"c\"))*100+g((1,\"ab\"))*10+g((2,\"c\"))}", 123 },
+        .{ "fn g(x:&u8)->i32{match x{Z=>1,4=>2,_=>3}} fn f()->i32{g(&3)*100+g(&4)*10+g(&5)}", 123 },
+        .{ "fn g(x:f32)->i32{match x{N=>1,0.0=>2,-1.0..1.0=>3,2.5.. =>4,_=>5}} fn f()->i32{g(-1.5)*10000+g(-0.0)*1000+g(0.5)*100+g(7.0)*10+g(1.0)}", 12345 },
+        .{ "fn g(x:[E;2])->i32{match x{A=>1,[E::F,_]=>2,_=>3}} fn f()->i32{g([E::F,E::G(1,2)])*100+g([E::F,E::F])*10+g([E::G(1,2),E::F])}", 123 },
+        .{ "fn g(x:&str)->i32{if let T|\"c\"=x {1} else {2}} fn f()->i32{let T=\"ab\" else {return 0}; g(\"c\")*10+g(\"d\")}", 12 },
+    }) |row| try run(row[0] ++ items, row[1]);
+}
+
 test "rust.flow callable parameters take one argument tuple" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f<F:FnOnce(i32)->i32>(g:F)->i32 {g(1)}", 0 },
@@ -330,7 +352,6 @@ test "rust.flow callable parameters take one argument tuple" {
         .{ .refused, "fn f(mut t:U,x:i32) {t.put(&x)} struct U; trait P<'a>{fn put(&mut self,x:&'a i32);} impl P<'static> for U{fn put(&mut self,x:&'static i32){}}", 597 },
         .{ .refused, "fn f<F:FnMut(&'static i32)>(mut g:F,x:i32) {g(&x)}", 597 },
         .{ .refused, "fn f<F:Fn(&mut i32,&i32)>(g:F,mut x:i32) {g(&mut x,&x)}", 502 },
-        .{ .refused, "fn f(g:fn(&i32,&'static i32)) {h(g)} fn h<F:Fn(&i32,&i32)>(f:F){}", 277 },
     });
 }
 

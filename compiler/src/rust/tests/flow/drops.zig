@@ -92,6 +92,8 @@ test "rust.flow a value moved or replaced in part drops the rest once" {
         .{ "struct P{a:D,b:D} fn go(l:*mut i32,c:bool){let p=(P{a:D(l,1),b:D(l,2)},D(l,3)); if c {drop(p.0.b);} else {drop(p.1);} unsafe{*l=*l*10+6;}}", 3612, 2613 },
         .{ "fn go(l:*mut i32,c:bool){let p=[D(l,1),D(l,2),D(l,3)]; if c {let [_,b,_]=p; unsafe{*l=*l*10+5;}} unsafe{*l=*l*10+6;}}", 6123, 52613 },
         .{ "fn look(d:&D,c:bool)->bool{unsafe{*d.0=*d.0*10+8;} c} fn go(l:*mut i32,c:bool){let o=E::Two(D(l,1),D(l,2)); match o {E::Two(a,_) if look(&a,c)=>{unsafe{*l=*l*10+5;}}, E::Two(_,b)=>drop(b), _=>{}} unsafe{*l=*l*10+6;}}", 8261, 85162 },
+        // `Two` is in parts on one path, all of `o` is gone on another. `One` has parts too, but is whole wherever `o` is.
+        .{ "fn go(l:*mut i32,c:bool){let r=inner(if c {E::One(D(l,3))} else {E::Two(D(l,1),D(l,2))},l); unsafe{*l=*l*10+6;}} fn eat(_:E,l:*mut i32)->D{D(l,4)} fn inner(e:E,l:*mut i32)->D{let mut o=e; loop {match o {E::Two(a,_)=>return a, E::One(b)=>o=E::Two(b,D(l,5)), _=>return eat(o,l)}}}", 261, 563 },
         .{ "fn go(l:*mut i32,c:bool){let o; if c {o=E::Two(D(l,1),D(l,2)); match o {E::Two(a,_)=>drop(a), E::One(b)=>loop {}, E::No=>{}}} unsafe{*l=*l*10+6;}}", 6, 162 },
         .{ "union U{a:u32,b:u8} fn go(l:*mut i32,c:bool){let u=if c {U{b:3}} else {U{a:259}}; unsafe{*l=*l*10+u.b as i32;}}", 3, 3 },
     }) |row| {

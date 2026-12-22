@@ -51,7 +51,7 @@ pub const Capture = struct {
 pub const Closure = struct {
     def: Def,
     kind: ty.ClosureKind,
-    signature: struct { regions: u32, sig: ty.Sig },
+    signature: struct { regions: u32, sig: ty.Sig, constness: ty.Constness = .not },
     captures: []const Capture,
     /// For coroutines.
     yield_ty: ty.Ty = .unit,
@@ -66,7 +66,7 @@ pub const Closure = struct {
         for (args, cl.captures) |*arg, cap| arg.* = .of(.ty, cap.ty);
         try table.closures.put(table.a, cl.def, .{
             .kind = cl.kind,
-            .signature = .{ .regions = cl.signature.regions, .sig = cl.signature.sig, .constness = .not, .has_self = false },
+            .signature = .{ .regions = cl.signature.regions, .sig = cl.signature.sig, .constness = cl.signature.constness, .has_self = false },
             .captures = try table.ts.list(args),
         });
     }

@@ -223,3 +223,190 @@ test "rust.body only a default type leaves its projection open, and the attribut
     try std.testing.expectEqual(null, try check("#[rustc_do_not_const_check] const fn f()->u8{g()} fn g()->u8{1}" ++ decl));
     try std.testing.expectEqual(typed.Code.not_const, try check("const fn f()->u8{g()} fn g()->u8{1}" ++ decl));
 }
+
+test "rust.body coverage of open domains and constants" {
+    const Code = typed.Code;
+    const defs = " #[lang=\"sized\"] trait S{} #[lang=\"copy\"] trait Copy{} impl Copy for usize{} impl Copy for u8{} #[lang=\"structural_peq\"] trait Same{} " ++
+        "const A:u8=1; const B:u8=A+1; const Z:usize=0; const M:i8=-128; const T:&str=\"t\"; const L:&[u8;2]=b\"ab\"; const Y:&u8=&3; " ++
+        "struct P(u8); impl Same for P{} impl P{const Q:P=P(1); const N:u8=7;} struct R(u8); const X:R=R(1); " ++
+        "enum E{F,G} impl E{const F:u8=0; const H:E=E::G; fn m(&self)->u8{match self{Self::F=>1,Self::G=>2}} fn n(self)->u8{match self{Self::H=>1,_=>2}}} impl Same for E{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} type W=E; struct J(E); impl Same for J{} impl J{const O:J=J(E::F); const T:J=J(E::G);} struct Y1<T>(T); impl<T> Y1<T>{const O:u8=1;} trait K{const C:u8;} const V:Pair=(1,true); type Pair=(u8,bool); " ++
+        "const Bt:&bool=&true; const Sl:&[bool]=&[true]; const Nan:f64=0.0/0.0; const Np:(u8,f64)=(1,Nan); const Fp:(u8,f64)=(1,2.0); #[lang=\"eq\"] trait Eq<R:?S=Self>{fn eq(&self,o:&R)->bool;} impl Eq for str{fn eq(&self,_:&str)->bool{true}}";
+    inline for ([_]struct { []const u8, ?Code }{
+        .{ "fn f(x:usize)->u8{match x{0=>1,1..=9=>2,_=>3}}", null },
+        .{ "fn f(x:usize)->u8{match x{0=>1,1..=9=>2}}", .non_exhaustive },
+        .{ "fn f(x:usize)->u8{match x{0..=9=>1,10.. =>2}}", null },
+        .{ "fn f(x:usize)->u8{match x{0..=0xffff_ffff_ffff_ffff=>1}}", .non_exhaustive },
+        .{ "fn f(x:isize)->u8{match x{..0=>1,0=>2,1.. =>3}}", null },
+        .{ "fn f(x:isize)->u8{match x{-0x8000_0000_0000_0000..=0x7fff_ffff_ffff_ffff=>1}}", .non_exhaustive },
+        .{ "fn f(x:(usize,bool))->u8{match x{(Z,true)=>1,(1..,_)=>2,(_,false)=>3}}", null },
+        .{ "fn f(x:&str)->u8{match x{\"a\"|\"b\"=>1,T=>2,_=>3}}", null },
+        .{ "fn f(x:&str)->u8{match x{\"a\"=>1,T=>2}}", .non_exhaustive },
+        .{ "fn f(x:&str)->u8{match x{1=>1,_=>2}}", .mismatched_types },
+        .{ "fn f(x:(&str,bool))->u8{match x{(\"a\",true)=>1,(_,true)=>2,(_,false)=>3}}", null },
+        .{ "fn f(x:f64)->u8{match x{0.0=>1,1.0..=2.0=>2,_=>3}}", null },
+        .{ "fn f(x:f64)->u8{match x{..0.0=>1,0.0.. =>2}}", .non_exhaustive },
+        .{ "fn f(x:&[u8])->u8{match x{b\"ab\"=>1,L=>4,[]=>2,[_,..]=>3}}", .mismatched_types },
+        .{ "fn f(x:&[u8])->u8{match x{b\"ab\"=>1,b\"\"=>2,[_,..]=>3}}", null },
+        .{ "fn f(x:&[u8;2])->u8{match x{L=>1,_=>2}}", null },
+        .{ "fn f(x:u8)->u8{match x{0=>0,A=>1,B..=255=>2}}", null },
+        .{ "fn f(x:u8)->u8{match x{0=>0,A=>1,B=>2}}", .non_exhaustive },
+        .{ "fn f(x:i8)->u8{match x{M..=-1=>0,0..=127=>2}}", null },
+        .{ "fn f(x:(u8,bool))->u8{match x{(0|A,_)=>0,(B..,true)=>1,(2..=255,false)=>2}}", null },
+        .{ "fn f(x:u8)->u8{match x{P::N=>1,<P>::N=>2,_=>3}}", null },
+        .{ "fn f(x:usize)->u8{match x{A=>1,_=>3}}", .mismatched_types },
+        .{ "fn f(x:P)->u8{match x{P::Q=>1,_=>3}}", null },
+        .{ "fn f(x:R)->u8{match x{X=>1,_=>3}}", .unsatisfied_bound },
+        .{ "fn f(x:&u8)->u8{match x{Y=>1,_=>3}}", null },
+        .{ "fn f(x:&u8)->u8{match x{A=>1,_=>3}}", .mismatched_types },
+        .{ "fn f(x:E)->u8{match x{E::H=>1,W::F=>2,W::G=>3}}", null },
+        .{ "fn f(x:E)->u8{match x{E::H=>1,E::F=>2}}", null },
+        .{ "fn f(x:J)->u8{match x{J::O=>1,J::T=>2}}", null },
+        .{ "fn f(x:J)->u8{match x{J::O=>1}}", .non_exhaustive },
+        .{ "fn f(x:(J,bool))->u8{match x{(J::O,_)=>1,(J::T,true)=>2,(J(E::G),false)=>3}}", null },
+        .{ "fn f(x:Pair)->u8{match x{V=>1,(0|2..,_)=>2,(1,false)=>3}}", null },
+        .{ "fn f<const N:u8>(x:u8)->u8{match x{N=>1,_=>3}}", .open_constant },
+        .{ "fn f<T:K>(x:u8)->u8{match x{T::C=>1,_=>3}}", .open_constant },
+        .{ "fn f<T>(x:u8)->u8{match x{Y1::<T>::O=>1,_=>3}}", null },
+        .{ "fn f(x:[E;24])->u8{match x{[E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F,E::F]=>1,_=>3}}", null },
+        .{ "fn f(x:&[u8])->u8{match x{[b'!',b'E',b'L',b'E',b'M',b'E',b'N',b'T',..]=>1,[b'!',b'A',b'T',b'T',b'L',b'I',b'S',b'T',..]=>2,[b'?',..]=>3,_=>4}}", null },
+        .{ "fn f(x:Pair)->u8{match x{V=>1,(_,true)=>2,(_,false)=>3}}", null },
+        .{ "fn f(x:&bool)->u8{match x{Bt=>1,false=>2}}", null },
+        .{ "fn f(x:&bool)->u8{match x{Bt=>1}}", .non_exhaustive },
+        .{ "fn f(x:&[bool])->u8{match x{Sl=>1,[false]|[]|[_,_,..]=>2}}", null },
+        .{ "fn f(x:&[bool])->u8{match x{Sl=>1,[]|[_,_,..]=>2}}", .non_exhaustive },
+        .{ "fn f(x:(u8,f64))->u8{match x{Fp=>1,(1..,_)=>2,(0,_)=>3}}", null },
+        .{ "fn f(x:(u8,f64))->u8{match x{Fp=>1,(2..,_)=>2,(0,_)=>3}}", .non_exhaustive },
+        .{ "fn f(x:f64)->u8{match x{Nan=>1,_=>2}}", .other },
+        .{ "fn f(x:f64)->u8{match x{0.0..Nan=>1,_=>2}}", .other },
+        .{ "fn f(x:(u8,f64))->u8{match x{Np=>1,_=>2}}", .other },
+        .{ "const fn f(x:&str)->u8{match x{\"a\"=>1,_=>2}}", .not_const },
+        .{ "const fn f(x:&[u8])->u8{match x{b\"a\"=>1,_=>2}}", null },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        try std.testing.expectEqual(case[1], try check(case[0] ++ defs));
+    }
+}
+
+// Each letter is one arm. Every row was run through rustc; `refused` also holds the rows that crash it.
+test "rust.body arms without an expected type convert in the order they are written" {
+    const decl =
+        \\ (i:u8,a:&A,b:&B,c:&C,d:&D,r:&&C,v:&mut A,t:&dyn T,p:*const C,q:*mut C,x:&[u8;2],y:&[u8;3],s:&[u8],m:&mut [u8;2],k:fn(u8)->u8,l:unsafe fn(u8)->u8,j:u8){let f=f0; let g=f1; let h=f2; let o=|x:u8|x; let n=|x:u8|x; let w=|x:u8|x+j;
+        \\ #[lang="sized"] trait Sized{} #[lang="unsize"] trait Unsize<T:?Sized>{} #[lang="copy"] trait Copy{} #[lang="deref"] trait Deref{#[lang="deref_target"] type Target:?Sized; fn deref(&self)->&Self::Target;}
+        \\ struct A(B); struct B(C); struct C(D); struct D; impl Deref for A{type Target=B; fn deref(&self)->&B{&self.0}} impl Deref for B{type Target=C; fn deref(&self)->&C{&self.0}} impl Deref for C{type Target=D; fn deref(&self)->&D{&self.0}}
+        \\ trait T{} impl T for A{} impl T for C{} fn f0(x:u8)->u8{x} fn f1(x:u8)->u8{x} unsafe fn f2(x:u8)->u8{x}
+    ;
+    const split = std.mem.indexOfScalar(u8, decl, '\n').?;
+    const fine = "ab ba acb bca cba cab aab bab va av vac avc acv dcba dabc at ta ct cta tac atc ac qp pq qpq xs sx ms sm xsy ysx xm mx sxy fg fgk gfk kfg fo of ofk on kl lk lkf fh hf fhl klk lfk rc cr";
+    const refused = "abc bac abd bcd acd abcd bacd ccbd ar rv acp cap xy yx xym xyy xmy mxy kh hk fgh khf fkl fol onl fgl kfl fw wf kw xk ra ap pa crd";
+    inline for (.{ fine, refused }, .{ false, true }) |rows, wrong| {
+        var each = std.mem.tokenizeScalar(u8, rows, ' ');
+        while (each.next()) |row| {
+            var text: std.ArrayList(u8) = .empty;
+            defer text.deinit(std.testing.allocator);
+            errdefer std.debug.print("{s}\n", .{row});
+            try text.print(std.testing.allocator, "fn arms{s} let z=match i{{", .{decl[1..split]});
+            for (row, 0..) |arm, i| if (i + 1 < row.len) try text.print(std.testing.allocator, "{d}=>{c},", .{ i, arm }) else try text.print(std.testing.allocator, "_=>{c}}};}}", .{arm});
+            try text.appendSlice(std.testing.allocator, decl[split..]);
+            try std.testing.expectEqual(wrong, try check(text.items) != null);
+        }
+    }
+}
+
+test "rust.body inference learns from every goal that has one answer" {
+    const decl =
+        \\ #[lang="sized"] trait Sized{} #[lang="copy"] trait Copy{} impl Copy for u8{}
+        \\ enum Option<T>{Some(T),None} use Option::*;
+        \\ #[lang="fn_once"] trait FnOnce<A>{#[lang="fn_once_output"] type Output;} #[lang="fn_mut"] trait FnMut<A>:FnOnce<A>{}
+        \\ trait From<T>{} trait Into<T>{fn into(self)->T;} impl<T,U:From<T>> Into<U> for T{fn into(self)->U{loop{}}} impl From<u8> for u16{} impl From<u8> for u32{}
+        \\ trait Iterator{type Item; fn map<B,F:FnMut<(Self::Item,),Output=B>>(self,f:F)->Map<Self,F> where Self:Sized{Map(self,f)} fn collect<B:FromIterator<Self::Item>>(self)->B where Self:Sized{loop{}}}
+        \\ struct Map<I,F>(I,F); impl<B,I:Iterator,F:FnMut<(I::Item,),Output=B>> Iterator for Map<I,F>{type Item=B;} struct Bytes; impl Iterator for Bytes{type Item=u8;}
+        \\ struct Vec<T>(T); trait FromIterator<A>{} impl<T> FromIterator<T> for Vec<T>{}
+    ;
+    const sound = [_][]const u8{
+        // The closure's result holds a variable that the goal does not show.
+        "fn f(b:Bytes)->Vec<Option<u8>>{b.map(|_| None).collect()}",
+        "fn f(b:Bytes)->Vec<Option<u8>>{b.map(|_| None).collect::<Vec<_>>()}",
+    };
+    const broken = [_][]const u8{
+        "fn f(b:Bytes)->Vec<Option<u8>>{b.map(|_| Some(true)).collect()}",
+        "fn f(b:Bytes){b.map(|_| None).collect::<Vec<_>>();}",
+    };
+    inline for (.{ sound, broken }, .{ false, true }) |cases, refused| for (cases) |source| {
+        const text = try std.mem.concat(std.testing.allocator, u8, &.{ source, decl });
+        defer std.testing.allocator.free(text);
+        errdefer std.debug.print("{s}\n", .{source});
+        try std.testing.expectEqual(refused, try check(text) != null);
+    };
+}
+
+test "rust.body an object with for<'a> takes what holds for every lifetime" {
+    const decl =
+        \\ #[lang="sized"] trait Sized{} #[lang="unsize"] trait Unsize<T:?Sized>{} #[lang="tuple_trait"] trait Tuple{}
+        \\ #[lang="fn_once"] #[rustc_paren_sugar] trait FnOnce<A:Tuple>{#[lang="fn_once_output"] type Output;} #[lang="fn_mut"] #[rustc_paren_sugar] trait FnMut<A:Tuple>:FnOnce<A>{} #[lang="fn"] #[rustc_paren_sugar] trait Fn<A:Tuple>:FnMut<A>{}
+        \\ fn call<R>(_:&dyn Fn(&u8)->R)->R{loop{}} fn get(x:&u8)->u8{*x} fn wide(x:&u16)->u8{0} fn long(x:&'static u8)->u8{0}
+        \\ struct Own<T:?Sized>(T); #[lang="coerce_unsized"] trait CoerceUnsized<T>{} impl<T:?Sized+Unsize<U>,U:?Sized> CoerceUnsized<Own<U>> for Own<T>{} fn own<T>(x:T)->Own<T>{Own(x)}
+        \\ trait Send{} impl Send for u8{} trait P<'a>{fn put(&self,x:&'a u8)->&'a u8;} struct S; impl<'a> P<'a> for S{fn put(&self,x:&'a u8)->&'a u8{x}} fn takes(_:&dyn for<'a> P<'a>){}
+        \\ fn two(_:&dyn Fn(&u8,&'static u8)->u8)->u8{0} fn half(_:&u8,_:&'static u8)->u8{0} fn both(_:&'static u8,_:&'static u8)->u8{0}
+        \\ fn by<'x>(_:&dyn Fn(&u8,&'x u8)->u8)->u8{0} fn own2<'x:'x>(_:&u8,_:&'x u8)->u8{0} fn own1<'x:'x>(_:&'x u8,_:&'x u8)->u8{0}
+        \\ struct U; impl P<'static> for U{fn put(&self,x:&'static u8)->&'static u8{x}} struct V<'v>(&'v u8); impl<'v> P<'v> for V<'v>{fn put(&self,x:&'v u8)->&'v u8{x}}
+    ;
+    const cases = [_]struct { []const u8, ?typed.Code }{
+        .{ "fn f()->u8{call(&get)}", null },
+        .{ "fn f()->u8{call(&|x|*x)}", null },
+        .{ "fn f()->u8{call(&|x:&u8|*x)}", null },
+        .{ "fn f(k:u8)->u8{call(&|x|get(x)+k)}", null },
+        .{ "fn f()->Own<dyn Fn(&u8)->u8>{own(|x|*x)}", null },
+        .{ "fn f<F:Fn(&u8)->u8>(g:F)->Own<dyn Fn(&u8)->u8>{own(g)}", null },
+        .{ "fn f<'x>(d:&dyn for<'a> P<'a>,x:&'x u8)->&'x u8{takes(d); d.put(x)}", null },
+        .{ "fn f(){takes(&S)}", null },
+        .{ "fn f()->u8{call(&wide)}", .unsatisfied_bound },
+        .{ "fn f()->u8{call(&long)}", .unsatisfied_bound },
+        .{ "fn f<'x>(p:fn(&'x u8)->u8)->u8{call(&p)}", .unsatisfied_bound },
+        .{ "fn f(p:fn(&u8)->u8)->u8{call(&p)}", null },
+        .{ "fn f()->u8{two(&half)}", null },
+        .{ "fn f()->u8{two(&both)}", .unsatisfied_bound },
+        .{ "fn f<'x>()->u8{by(&own2::<'x>)}", null },
+        .{ "fn f<'x>()->u8{by(&own1::<'x>)}", .unsatisfied_bound },
+        .{ "fn f(p:fn(&u8,&'static u8)->u8)->u8{two(&p)}", null },
+        .{ "fn f(p:fn(&'static u8,&u8)->u8)->u8{two(&p)}", .unsatisfied_bound },
+        .{ "fn f(g:fn(&u8,&'static u8)){h(g)} fn h<F:Fn(&u8,&u8)>(f:F){}", .unsatisfied_bound },
+        .{ "fn f(){takes(&U)}", .unsatisfied_bound },
+        .{ "fn f<'x>(v:&V<'x>){takes(v)}", .unsatisfied_bound },
+        .{ "fn f()->u16{call::<u16>(&get)}", .unsatisfied_bound },
+        .{ "fn f<F:Fn(&u16)->u8>(g:F)->Own<dyn Fn(&u8)->u8>{own(g)}", .unsatisfied_bound },
+        .{ "fn f(){takes(&1u8)}", .unsatisfied_bound },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        const source = try std.mem.concat(std.testing.allocator, u8, &.{ case[0], decl });
+        defer std.testing.allocator.free(source);
+        try std.testing.expectEqual(case[1], try check(source));
+    }
+}
+
+test "rust.body coerce arms, operands and tuple parts to the type that is wanted there" {
+    const t = std.testing;
+    const defs = " #[lang=\"sized\"] trait S{} #[lang=\"deref\"] trait D{#[lang=\"deref_target\"] type Target;fn deref(&self)->&Self::Target;}" ++
+        " #[lang=\"eq\"] trait Eq<R=Self>{fn eq(&self,r:&R)->bool;fn ne(&self,r:&R)->bool{loop{}}} impl<A:Eq<B>,B> Eq<&B> for &A{fn eq(&self,r:&&B)->bool{loop{}}}" ++
+        " struct V; struct W; impl D for V{type Target=W;fn deref(&self)->&W{loop{}}} fn w(x:&W){} fn a(x:&mut u8){} fn b(x:&mut u8){} fn c(x:&u8){} fn p(f:fn(&mut u8)){}" ++
+        " trait I{type X;} struct H<T>{x:T} impl I for u8{type X=H<u8>;} impl I for u16{type X=(&'static u8,u8);} fn two<T:I>(_:T,_:T::X){}";
+    const cases = [_]struct { []const u8, ?@import("../body/typed.zig").Code }{
+        .{ "fn f(x:bool){p(if x {a} else {b})}", null },
+        .{ "fn f(x:bool,i:&mut u8){(match x {true=>a,false=>b})(i)}", null },
+        .{ "fn f(x:bool){let g=if x {a} else {c};}", .mismatched_types },
+        // Behind any number of references.
+        .{ "fn f(x:&V){w(&x)}", null },
+        .{ "fn f(x:&V){w(&&&x)}", null },
+        .{ "fn f(x:&H<u8>){w(&x)}", .mismatched_types },
+        // The one impl for references says that the right side is a shared one.
+        .{ "fn f<K:Eq>(x:K,y:&mut K)->bool{&x==y}", null },
+        .{ "fn f<K:Eq>(x:K,y:K)->bool{&x==y}", .mismatched_types },
+        // An associated type is known by its value, in a parameter and in an argument.
+        .{ "fn f(x:&<u8 as I>::X)->u8{x.x}", null },
+        .{ "fn f(x:&'static mut u8){two(1u16,(x,1))}", null },
+    };
+    inline for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        try t.expectEqual(case[1], try check(case[0] ++ defs));
+    }
+}

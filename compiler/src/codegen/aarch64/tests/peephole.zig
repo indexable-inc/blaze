@@ -60,6 +60,11 @@ const rewrites = [_]Rewrite{
         enc.lsrImm(9, 0, 1), enc.movReg(11, 9), enc.movReg(0, 11),          enc.movz(9, 1, 0),           enc.cmpImm(0, 7),  enc.cset(0, .eq),
         enc.RET,
     } },
+    // The retry loop of a 16-byte compare and swap, whose branch tests what its store of two registers answered.
+    .{ .name = "exclusive pair", .live = returned | 3 << 6, .old = &.{
+        enc.ldaxp(6, 7, 1),     enc.cmpReg(6, 2), enc.ccmpEq(7, 3),    enc.csel(9, 4, 6, .eq), enc.csel(10, 5, 7, .eq),
+        enc.stlxp(8, 9, 10, 1), enc.cbnzW(8, -6), enc.mulReg(9, 1, 2), enc.addReg(0, 3, 9),    enc.RET,
+    } },
 };
 
 test "peephole every rewrite is proved and every flipped bit in its words is refused" {
@@ -118,6 +123,24 @@ test "peephole check refuses each unproved side condition" {
         var in = same;
         in.new.words = c.new;
         in.cuts = c.cuts;
+        try std.testing.expect(try refused(in));
+    }
+}
+
+test "peephole check follows any number of calls in one block" {
+    var words: [64]u32 = @splat(enc.blr(16));
+    words[63] = enc.RET;
+    var calls: [63]proof.Call = undefined;
+    for (&calls, 0..) |*c, i| c.* = .{ .pos = @intCast(i), .reads = 1, .lost = 0x3ffff };
+    var cuts: [64]u32 = undefined;
+    for (&cuts, 0..) |*c, i| c.* = @intCast(i);
+    var in = proof.Input{ .old = .{ .words = &words }, .new = .{ .words = &words }, .returned = returned, .calls = &calls, .cuts = &cuts };
+    try proof.prove(std.testing.allocator, in);
+    var other = words;
+    for (0..63) |i| {
+        other[i] = enc.blr(17);
+        defer other[i] = words[i];
+        in.new.words = &other;
         try std.testing.expect(try refused(in));
     }
 }

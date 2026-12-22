@@ -670,7 +670,7 @@ pub fn Constraints(comptime Q: type) type {
                     for (try s.q.itemBounds(v.def)) |p| try preds.append(s.a, try fold.subst(s.ts, p, args));
                 },
                 .dynamic => |v| for (s.ts.items(try s.open(v.preds, v.regions, false))) |p|
-                    try preds.append(s.a, try evidence.existential(s, t, p.term())),
+                    try preds.append(s.a, try evidence.existential(s, t, p.term(), 0)),
                 else => {},
             }
             const list = try s.rows(preds.items);
@@ -1270,7 +1270,7 @@ pub fn Constraints(comptime Q: type) type {
                     try s.relate(p.dynamic.region, k.dynamic.region, .co, 0);
                 } else try s.outlive(x, try s.free(k.dynamic.region), 0);
                 const preds = try s.open(k.dynamic.preds, k.dynamic.regions, true);
-                for (s.ts.items(preds)) |pred| try s.prove(try evidence.existential(s, x, pred.term()), depth + 1);
+                for (s.ts.items(preds)) |pred| try s.prove(try evidence.existential(s, x, pred.term(), 0), depth + 1);
                 return;
             }
             switch (p) {
@@ -1410,6 +1410,8 @@ pub fn Constraints(comptime Q: type) type {
                 },
                 else => {},
             };
+            // Whoever chose the types of an instance proved them well formed.
+            if (instance) for (args) |arg| if (arg.sort == .ty) try s.implied(arg.term(), 0);
             // Bounds of supertraits: `trait P: 'static`.
             for (s.env) |row| {
                 const k = s.ts.get(row.pred);
@@ -1441,12 +1443,17 @@ pub fn Constraints(comptime Q: type) type {
                     try s.promise(v.ty, r, above + 1);
                 },
                 // Every free lifetime it names, its own included.
-                .dynamic => {
+                .dynamic, .fn_ptr, .fn_def => {
                     const f = s.ts.flags(t);
                     if (f.has_param or f.has_alias) s.vague = true;
                     for (try s.all(t)) |p| try s.known.append(s.a, .{ .at = s.at, .from = p.node, .to = r });
                 },
-                .fn_ptr, .fn_def, .closure, .coroutine, .coroutine_closure => s.vague = true,
+                // Only what a value captures matters, and the lump is that.
+                .closure, .coroutine, .coroutine_closure => {
+                    if (try s.hidden(s.ts.get(t))) |n| try s.known.append(s.a, .{ .at = s.at, .from = n, .to = r });
+                    const f = s.ts.flags(t);
+                    if (f.has_param or f.has_alias) s.vague = true;
+                },
                 inline .ptr, .pattern, .via => |v| try s.promise(v.ty, r, above + 1),
                 inline .slice, .array => |v| try s.promise(v.elem, r, above + 1),
                 .tuple => |v| for (s.ts.items(v.elems)) |arg| try s.promise(arg.term(), r, above + 1),

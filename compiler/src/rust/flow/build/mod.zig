@@ -398,6 +398,8 @@ const Builder = struct {
         const i = @backingInt(e);
         const t = s.result(e);
         if (s.adjustments(e).len == 0) {
+            // It is passed where it stands. An instance may well know its size.
+            if (s.facts.unsized.contains(t)) return .{ .move = try s.rawPlace(e) };
             if (s.h.exprs[i] == .lit) return s.literal(t, s.h.exprs[i].lit);
             // A shuffle takes its lane numbers from the operand itself.
             if (s.h.exprs[i] == .const_block) return s.inlineConstant(t, s.h.exprs[i].const_block);
