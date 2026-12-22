@@ -279,10 +279,15 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
         .closure => return error.BodyExpressionDispatch,
         .repeat => |x| {
             const place_ = c.q.row(x.len).place;
-            if (place_.buffer != c.q.row(c.b.owner).place.buffer) return error.ExpandedArrayLength;
             _ = try c.anonymous(x.len, .usize);
-            var context: @import("../../items/context.zig").Context = .{};
-            const len = try @import("../../items/lower.zig").constant(c.q, c.b.owner, &context, place_.node, .usize);
+            const raw = blk: {
+                const saved = c.q.expansion;
+                defer c.q.expansion = saved;
+                c.q.expansion = .{ .owner = c.b.owner, .depth = c.q.stack.items.len, .buffer = place_.buffer };
+                var context: @import("../../items/context.zig").Context = .{};
+                break :blk try @import("../../items/lower.zig").constant(c.q, c.b.owner, &context, place_.node, .usize);
+            };
+            const len = try @import("opaque.zig").constants(c, raw);
             const elem = try c.expr(x.value, if (hint != null and hint.? == .array) hint.?.array.elem else null);
             return c.ts.make(.{ .array = .{ .elem = elem, .len = len } });
         },
