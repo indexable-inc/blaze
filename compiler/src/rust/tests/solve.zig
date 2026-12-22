@@ -718,10 +718,10 @@ test "rust.body an inherent impl that failed is in doubt only for types its crat
     var table: Table = .{ .in = .{ .dep = dep } };
     table.row("fn f(x:&M)->u8{x.a()} struct M; impl M{fn a(&self)->u8{0}}", null);
     table.row("fn f(x:&u8)->u8{x.a()} trait T{fn a(&self)->u8;} impl T for u8{fn a(&self)->u8{0}}", null);
-    table.row("fn f(x:&dep::H)->u8{x.a()}", error.IncompleteInherentImpl);
+    table.row("fn f(x:&dep::H)->u8{x.a()}", error.Reported);
     // With variables: the type is only in this body's own arena.
     table.row("fn f()->W<u8>{W::a(0)} struct W<T>(T); impl<T> W<T>{fn a(t:T)->W<T>{W(t)}}", null);
-    table.row("fn f()->u8{dep::J::a(0)}", error.IncompleteInherentImpl);
+    table.row("fn f()->u8{dep::J::a(0)}", error.Reported);
     try table.end();
 }
 
