@@ -76,6 +76,7 @@ const words = blk: {
         "rustc_intrinsic",
         "rustc_macro_transparency",
         "rustc_paren_sugar",
+        "rustc_promotable",
         "rustc_reallocator",
         "rustc_skip_during_method_dispatch",
         "rustc_specialization_trait",
