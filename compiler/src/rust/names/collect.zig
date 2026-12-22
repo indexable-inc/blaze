@@ -238,8 +238,12 @@ const Walk = struct {
     }
     fn noteImports(w: *Walk, ctx: Context, b: ids.Buffer, l: tree.List) !void {
         const t = w.c.ast(b);
-        for (t.list(l)) |n| if (t.tag(n) == .item_use)
-            try @import("builtin/attributes.zig").noteImports(w.c, ctx.scope, .{ .buffer = b, .node = t.as(.item_use, n).tree });
+        const attributes = @import("builtin/attributes.zig");
+        for (t.list(l)) |n| switch (t.tag(n)) {
+            .item_use => try attributes.noteImports(w.c, ctx.scope, .{ .buffer = b, .node = t.as(.item_use, n).tree }),
+            .item_extern_crate => if (ctx.scope == w.c.table.root) try attributes.noteCrate(w.c, w.c.symbol(.{ .buffer = b, .node = n }, t.as(.item_extern_crate, n).name)),
+            else => {},
+        };
     }
     fn statements(w: *Walk, ctx: Context, b: ids.Buffer, l: tree.List) anyerror!void {
         try w.noteImports(ctx, b, l);

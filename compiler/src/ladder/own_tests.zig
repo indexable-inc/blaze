@@ -94,7 +94,7 @@ pub fn run(a: A, io: Io, o: Options, w: *Io.Writer) !u8 {
     if (try files.hasFile(io, file)) try Io.Dir.cwd().rename(file, Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}.before", .{file}), io);
     try ledger.save(a, io, file, &table);
     Io.Dir.cwd().deleteFile(io, part) catch |err| if (err != error.FileNotFound) return err;
-    if (previous) |*p| _ = try @import("compare.zig").print(a, w, p, &table);
+    if (previous) |*p| _ = try @import("compare.zig").print(a, w, p, &table, o.only != null);
     try w.print("saved {s}\n", .{file});
     for (roots.values()) |*root| for (root.rows.bad.items) |row| if (row.mark == .wrong) return 1;
     return 0;
@@ -160,7 +160,7 @@ fn fault(a: A, root: *ledger.Root, mark: ledger.Mark, c: Why) !void {
 
 const Judge = struct {
     io: Io,
-    lib: *const library.Library,
+    lib: *library.Library,
     pool: *work.WorkPool,
     oracles: rustc.Oracles,
     w: *Io.Writer,

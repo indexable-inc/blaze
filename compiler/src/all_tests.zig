@@ -112,6 +112,7 @@ comptime {
     _ = @import("project/dependencies.zig");
     _ = @import("project/files.zig");
     _ = @import("project/host_program.zig");
+    _ = @import("project/image_room.zig");
     _ = @import("project/library_image.zig");
     _ = @import("project/library_names.zig");
     _ = @import("project/replay.zig");
@@ -320,6 +321,7 @@ comptime {
     _ = @import("rust/types/cache.zig");
     _ = @import("rust/types/fold.zig");
     _ = @import("rust/types/infer.zig");
+    _ = @import("rust/types/learned.zig");
     _ = @import("rust/types/match.zig");
     _ = @import("rust/types/reads.zig");
     _ = @import("rust/types/relate.zig");

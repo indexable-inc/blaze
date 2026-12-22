@@ -388,8 +388,13 @@ pub fn Context(comptime Q: type) type {
             try @import("operator.zig").decide(c);
             try scope.finish(c);
             // Keep the origin columns cold until a variable escapes writeback.
+            // Nothing is chosen any more, and many expressions have the same type.
+            var finished: IdMap(T, T) = .empty;
             inline for (.{ c.expr_ty, c.pat_ty, c.local_ty, c.ty_nodes }, 0..) |col, column| for (col, 0..) |*v, i| {
-                v.* = c.finish(v.*) catch |err| {
+                const known = if (v.isLocal()) try finished.getOrPut(c.a, v.*) else null;
+                if (known != null and known.?.found_existing) {
+                    v.* = known.?.value_ptr.*;
+                } else v.* = c.finish(v.*) catch |err| {
                     if (c.failure) |*failure| failure.origin = switch (column) {
                         0 => c.b.expr_origins[i],
                         1 => c.b.pat_origins[i],
@@ -399,6 +404,7 @@ pub fn Context(comptime Q: type) type {
                     };
                     return err;
                 };
+                if (known) |k| k.value_ptr.* = v.*;
                 if (column == 0 and c.ts.tag(v.*) == .arbitrary_int)
                     try @import("integers.zig").checkLiteral(c, @fromBackingInt(@as(u32, @intCast(i))), v.*);
             };
@@ -892,7 +898,7 @@ fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anye
             var original = try calls.known(c, try c.hinted(base, result));
             // `..Default::default()` says nothing about its own type.
             // `..BitPtr::DANGLING` has parameters that only the result decides.
-            if (c.ts.flags(try c.table.resolve(original)).has_infer and try types.relate.eq(&c.table, original, result)) original = c.table.shallow(result);
+            if ((try c.table.holds(original)).has_infer and try types.relate.eq(&c.table, original, result)) original = c.table.shallow(result);
             const k = c.ts.get(original);
             if (k != .adt or k.adt.def != d) return c.fault(base, .mismatched_types, original, result);
             for (fs, seen) |f, explicit| {

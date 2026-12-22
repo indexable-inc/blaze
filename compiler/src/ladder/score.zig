@@ -328,6 +328,41 @@ pub const Ranks = struct {
     }
 };
 
+/// Of `packages` those that `text` names, a line each; `#` begins a comment. A name that is not there is an error.
+fn listed(a: A, packages: []const names.Package, text: S, w: *Io.Writer) ![]const names.Package {
+    var wanted: std.array_hash_map.String(bool) = .empty;
+    var lines = std.mem.tokenizeAny(u8, text, "\r\n");
+    while (lines.next()) |line| if (line[0] != '#') try wanted.put(a, line, false);
+    var out: std.ArrayList(names.Package) = .empty;
+    for (packages) |p| {
+        const found = wanted.getPtr(std.fs.path.basename(p.root)) orelse continue;
+        found.* = true;
+        try out.append(a, p);
+    }
+    for (wanted.keys(), wanted.values()) |name, found| if (!found) {
+        try w.print("{s} is not in the corpus\n", .{name});
+        try w.flush();
+        return error.UnknownCrate;
+    };
+    return if (out.items.len == 0) error.NoCrates else out.items;
+}
+
+test "rust.session a score of listed crates keeps their rank and refuses a name that is not there" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const packages = [_]names.Package{ .{ .root = "/c/a-1", .base = "/c" }, .{ .root = "/c/b-2", .base = "/c" }, .{ .root = "/c/c-3", .base = "/c" } };
+    var out: Io.Writer.Allocating = .init(a);
+    const some = try listed(a, &packages, "# two\nc-3\na-1\n", &out.writer);
+    try t.expectEqual(2, some.len);
+    try t.expectEqualStrings("/c/a-1", some[0].root);
+    try t.expectEqualStrings("/c/c-3", some[1].root);
+    try t.expectError(error.UnknownCrate, listed(a, &packages, "a-1\nd-4\n", &out.writer));
+    try t.expectEqualStrings("d-4 is not in the corpus\n", out.written());
+    try t.expectError(error.NoCrates, listed(a, &packages, "# none\n", &out.writer));
+}
+
 test "rust.session a score of some ranks has a ledger of its own" {
     const t = std.testing;
     const some = try Ranks.parse("301-1000");
@@ -343,6 +378,8 @@ test "rust.session a score of some ranks has a ledger of its own" {
 pub const Options = struct {
     corpus: S,
     ranks: Ranks,
+    /// A file with the names of the crates of these ranks to score; the others are left out.
+    crates: ?S = null,
     jobs: u32,
     /// One before `.code` has a ledger of its own.
     stage: Stage,
@@ -369,7 +406,8 @@ pub fn run(a: A, io: Io, opts: Options, w: *Io.Writer) !u8 {
     const since: ?ledger.Table = if (opts.since) |from| try ledger.load(a, io, from) else null;
     var packages: std.ArrayList(names.Package) = .empty;
     if (!try names.ranked(a, io, corpus, opts.ranks.last, &packages) or packages.items.len != opts.ranks.last) return error.IncompleteCorpus;
-    const chosen = packages.items[opts.ranks.first - 1 ..];
+    const in_ranks = packages.items[opts.ranks.first - 1 ..];
+    const chosen = if (opts.crates) |list| try listed(a, in_ranks, try Io.Dir.cwd().readFileAlloc(io, list, a, .limited(1 << 20)), w) else in_ranks;
     const all = try a.alloc(S, chosen.len);
     for (all, chosen) |*name, pkg| name.* = std.fs.path.basename(pkg.root);
 
@@ -412,7 +450,7 @@ pub fn run(a: A, io: Io, opts: Options, w: *Io.Writer) !u8 {
     try report.summarize(w, if (previous) |*p| p else null);
     try ledger.save(a, io, file, &report.table);
     if (previous) |*p| {
-        _ = try @import("compare.zig").print(a, w, p, &report.table);
+        _ = try @import("compare.zig").print(a, w, p, &report.table, false);
         try w.print("saved {s}; the previous score is {s}\n", .{ file, opts.since orelse old });
     } else try w.print("saved {s}\n", .{file});
     try whole(a, w, &report.table, stage);
@@ -529,11 +567,11 @@ test "rust.session score, plan and compare count no crate as whole that waits fo
     for ([_]S{ "0 of 1 crates are whole up to code. 1 causes stop 1, 0 have no cause.", "names gap: build outputs (stops 1)" }) |text| try t.expect(std.mem.indexOf(u8, out.written(), text) != null);
     out.clearRetainingCapacity();
     const compare = @import("compare.zig").print;
-    try t.expect(try compare(a, &out.writer, &tables[0], &tables[1]));
+    try t.expect(try compare(a, &out.writer, &tables[0], &tables[1], false));
     for ([_]S{ "LOST names gap: build outputs: 1 in 1 crates", "WAITS names blocked by libc: 2 in 2 crates", "1 lost, 0 gap->wrong, 2 waiting" }) |text| try t.expect(std.mem.indexOf(u8, out.written(), text) != null);
     out.clearRetainingCapacity();
     // Nothing new: it waited before.
-    try t.expect(!try compare(a, &out.writer, &tables[1], &tables[1]));
+    try t.expect(!try compare(a, &out.writer, &tables[1], &tables[1], false));
 }
 
 test "rust.session score counts gaps apart from errors and ranks single blockers" {
