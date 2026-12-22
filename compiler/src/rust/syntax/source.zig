@@ -81,10 +81,11 @@ pub fn lexInto(keep: A, scratch: A, syms: *symbols.Symbols, bytes: []const u8, e
     // At most one split per float and one unterminated block comment.
     const cap = tags.len + result.doc_comment_count + std.mem.countScalar(lexer.TokenTag, tags, .float_lit) + 1;
     var c: Columns = .{
-        .tags = try keep.alloc(Tag, cap),
-        .text = try keep.alloc(ids.Symbol, cap),
-        .starts = try keep.alloc(u32, cap),
+        .tags = try scratch.alloc(Tag, cap),
+        .text = try scratch.alloc(ids.Symbol, cap),
+        .starts = try scratch.alloc(u32, cap),
     };
+    defer scratch.free(c.starts);
     var end: usize = if (std.mem.startsWith(u8, bytes, "\xef\xbb\xbf")) 3 else 0;
     if (std.mem.startsWith(u8, bytes[end..starts[0]], "#!")) {
         end += std.mem.findScalar(u8, bytes[end..], '\n') orelse bytes.len - end;
@@ -111,7 +112,7 @@ pub fn lexInto(keep: A, scratch: A, syms: *symbols.Symbols, bytes: []const u8, e
             .empty;
         c.put(start, @fromBackingInt(@backingInt(tag)), text);
     }
-    return .{ .tags = c.tags[0..c.n], .text = c.text[0..c.n], .starts = c.starts[0..c.n], .edition = edition };
+    return .{ .tags = c.tags[0..c.n], .text = .{ .all = c.text[0..c.n] }, .starts = try .of(keep, c.starts[0..c.n]), .edition = edition };
 }
 
 test "rust.syntax source recovers docs and preserves spelling" {
@@ -125,9 +126,9 @@ test "rust.syntax source recovers docs and preserves spelling" {
     const src = "\xef\xbb\xbf#!/usr/bin/env x\n//! inner\r\n//// not doc\n/**/ /*** */ /* /// */ /** a /* b */ */ r#fn 'a fn \"///\" .0.1 .0. x /*";
     const ts = try lex(a, s, src, .rust2021);
     try t.expectEqualSlices(Tag, &.{ .doc_inner, .doc_outer, .raw_ident, .lifetime, .kw_fn, .str_lit, .dot, .float_lit, .dot, .int_lit, .dot, .ident, .invalid, .eof }, ts.tags);
-    try t.expectEqualStrings("//! inner", s.get(ts.text[0]));
-    try t.expectEqualStrings("/** a /* b */ */", s.get(ts.text[1]));
-    try t.expectEqual(ts.text[2], ts.text[4]);
-    try t.expectEqualStrings("'a", s.get(ts.text[3]));
-    try t.expectEqual(src.len, ts.starts.?[ts.tags.len - 1]);
+    try t.expectEqualStrings("//! inner", s.get(ts.text.at(0)));
+    try t.expectEqualStrings("/** a /* b */ */", s.get(ts.text.at(1)));
+    try t.expectEqual(ts.text.at(2), ts.text.at(4));
+    try t.expectEqualStrings("'a", s.get(ts.text.at(3)));
+    try t.expectEqual(src.len, ts.starts.?.at(ts.tags.len - 1));
 }

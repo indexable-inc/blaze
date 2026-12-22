@@ -433,7 +433,7 @@ pub const Walk = struct {
             .expr_method, .expr_path, .pat_path => {
                 const row = w.c.row(w.owner);
                 if (row.kind == .module and row.name == .empty and w.c.owners.get(w.at) == null)
-                    try w.c.owners.put(w.c.a, w.at, t.rows.len, w.owner);
+                    try w.c.owners.put(w.c.work, w.at, t.len(), w.owner);
             },
             .expr_closure => |x| {
                 const token = t.token(n);

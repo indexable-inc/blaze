@@ -84,11 +84,11 @@ fn place(c: *const names.Crate, start: defs.Place, first: ?u32) struct { file: S
         token = null;
     }
     const src = &c.sources()[@backingInt(p.buffer)];
-    const bytes = c.data.items[@backingInt(p.buffer)].src;
+    const bytes = c.texts.get(p.buffer).?.bytes.?;
     const starts = src.tokens.starts orelse return .{ .file = src.from.file, .line = 0, .text = "" };
     const index = token orelse if (p.node == .none) 0 else @backingInt(src.tree.token(p.node));
-    if (index >= starts.len or starts[index] > bytes.len) return .{ .file = src.from.file, .line = 0, .text = "" };
-    const at = starts[index];
+    if (index >= starts.len() or starts.at(index) > bytes.len) return .{ .file = src.from.file, .line = 0, .text = "" };
+    const at = starts.at(index);
     const begin = if (std.mem.findScalarLast(u8, bytes[0..at], '\n')) |j| j + 1 else 0;
     const end = std.mem.findScalarPos(u8, bytes, at, '\n') orelse bytes.len;
     return .{ .file = src.from.file, .line = 1 + std.mem.countScalar(u8, bytes[0..at], '\n'), .text = std.mem.trim(u8, bytes[begin..@min(end, begin + 180)], " \t\r") };

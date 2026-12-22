@@ -188,7 +188,7 @@ test "rust.session threads build the same crates in the plan's order" {
                 try t.expectEqual(i, @backingInt(c.options.id));
                 try w.print("{s} {d}/{d}\n", .{ c.options.name, c.resolved, c.total });
                 for (c.options.libraries) |lib| try w.print(" sees {s}\n", .{lib.options.name});
-                for (c.sources()) |x| try w.print(" {s} {d}\n", .{ if (x.from == .file) x.from.file else "call", x.tree.rows.len });
+                for (c.sources()) |x| try w.print(" {s} {d}\n", .{ if (x.from == .file) x.from.file else "call", x.tree.len() });
                 for (0..c.rows.len) |n| {
                     const r = c.rows.get(n);
                     try w.print(" {s} {t} {any} {any}\n", .{ c.text(r.name), r.kind, r.parent, r.place });

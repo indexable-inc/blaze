@@ -59,6 +59,12 @@ pub const Reader = struct {
     }
 };
 
+/// Reads a source once more, to show a part of it. Its crate was built from a file that `Reader.read` had allowed.
+pub fn again(a: A, file: S) anyerror!S {
+    const self: Reader = .{ .io = Io.Threaded.global_single_threaded.io(), .roots = &.{path.dirname(file) orelse return error.InvalidPath} };
+    return self.bytes(a, file);
+}
+
 /// Every file that a build read or looked for, as it was then. While `holds` says yes, reading again gives the same.
 pub const Witness = struct {
     a: A,

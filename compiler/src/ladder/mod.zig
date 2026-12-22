@@ -99,7 +99,7 @@ fn measure(rung: Rung, input: File, lane: *Lane) !Result {
     const lexed_at = now();
     out.lex_ns = lexed_at - start;
     if (std.mem.indexOfScalar(@import("../rust/syntax/tokens.zig").Tag, tokens.tags, .invalid)) |invalid| {
-        out.fault = try faultAt(keep, "invalid token", src, tokens.starts.?[invalid]);
+        out.fault = try faultAt(keep, "invalid token", src, tokens.starts.?.at(invalid));
         return out;
     }
     const ast = try parser.parseFull(a, &tokens);
@@ -109,7 +109,7 @@ fn measure(rung: Rung, input: File, lane: *Lane) !Result {
     const at = @backingInt(err.token);
     const before: @import("../rust/syntax/tokens.zig").Tag = if (at == 0) .eof else tokens.tags[at - 1];
     const kind = try std.fmt.allocPrint(keep, "{s} after {s}: {s}", .{ @tagName(tokens.tags[at]), @tagName(before), err.message });
-    out.fault = try faultAt(keep, kind, src, tokens.starts.?[at]);
+    out.fault = try faultAt(keep, kind, src, tokens.starts.?.at(at));
     return out;
 }
 

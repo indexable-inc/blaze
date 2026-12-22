@@ -198,6 +198,7 @@ comptime {
     _ = @import("rust/names/modules.zig");
     _ = @import("rust/names/proc.zig");
     _ = @import("rust/names/replaced.zig");
+    _ = @import("rust/names/text.zig");
     _ = @import("rust/names/transcribe.zig");
     _ = @import("rust/names/tt.zig");
     _ = @import("rust/package/build_inputs.zig");
@@ -230,6 +231,7 @@ comptime {
     _ = @import("rust/syntax/patterns.zig");
     _ = @import("rust/syntax/printer.zig");
     _ = @import("rust/syntax/source.zig");
+    _ = @import("rust/syntax/tokens.zig");
     _ = @import("rust/syntax/tree.zig");
     _ = @import("rust/syntax/types.zig");
     _ = @import("rust/tests/body/associated.zig");
@@ -306,6 +308,8 @@ comptime {
     _ = @import("store/gc.zig");
     _ = @import("store/heap_image.zig");
     _ = @import("store/journal.zig");
+    _ = @import("store/near.zig");
+    _ = @import("store/sparse.zig");
     _ = @import("store/store_tests/cache.zig");
     _ = @import("store/store_tests/lifecycle.zig");
     _ = @import("store/store_tests/system.zig");

@@ -22,8 +22,9 @@ pub const Loaded = struct { child: modules.Child, parsed: anyerror!Parsed };
 pub fn parse(keep: A, scratch: *Scratch, symbols: *tt.Symbols, src: Str, edition: ids.Edition) !Parsed {
     const top = scratch.mark();
     defer scratch.rewind(top);
-    const view = try tt.lexInto(keep, scratch.allocator(), symbols, src, edition);
+    var view = try tt.lexInto(keep, scratch.allocator(), symbols, src, edition);
     const made = try @import("../syntax/parse.zig").parseFull(scratch.allocator(), &view.tokens);
+    view.tokens = try view.tokens.keep(keep);
     return .{ .view = view, .src = src, .tree = try made.tree.exact(keep, @import("attrs.zig").conditional(&made.tree, view)), .node = made.node };
 }
 
@@ -120,7 +121,7 @@ pub const Files = struct {
                 const start = @backingInt(tr.token(tr.list(name.segments)[0]));
                 const args = @backingInt(attr.args.start);
                 const end = @backingInt(attr.args.end);
-                const word = p.view.tokens.text[start];
+                const word = p.view.tokens.text.at(start);
                 if (word == known("cfg")) {
                     var active: std.ArrayList(cfg.Range) = .empty;
                     // Judged when the item is collected.
