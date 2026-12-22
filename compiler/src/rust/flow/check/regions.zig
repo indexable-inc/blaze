@@ -5,6 +5,7 @@
 const std = @import("std");
 const g = @import("../graph.zig");
 const ty = @import("../../types/ty.zig");
+const fold = @import("../../types/fold.zig");
 const ids = @import("../../ids.zig");
 const Fault = @import("../fault.zig").Fault;
 const A = std.mem.Allocator;
@@ -120,8 +121,6 @@ pub fn callsFor(a: A, ts: ty.Types, q: anytype, b: *const g.Body) !Calls {
         if (block.terminator != .call) continue;
         const c = block.terminator.call;
         if (c.target == null or c.dest.path.len != 0 or c.callee != .constant) continue;
-        const dest = ts.tag(b.locals[@backingInt(c.dest.local)].ty);
-        if (dest != .ref and dest != .param) continue;
         const callee = ts.get(c.callee.constant.ty);
         if (callee != .fn_def) continue;
         const def = callee.fn_def.def;
@@ -133,6 +132,12 @@ pub fn callsFor(a: A, ts: ty.Types, q: anytype, b: *const g.Body) !Calls {
         const terms = ts.items(ts.get(sig.sig).sig.tys);
         if (terms.len != @as(usize, c.args.len) + 1) continue;
         const ret = ts.get(terms[c.args.len].term());
+        if (ret == .param and try unrelated(ts, q, def, terms[0..c.args.len], terms[c.args.len].term())) {
+            try calls.put(a, i, .permanent);
+            continue;
+        }
+        const dest = ts.tag(b.locals[@backingInt(c.dest.local)].ty);
+        if (dest != .ref and dest != .param) continue;
         // The erased signature of a generic identity has no lifetime.
         // Its instantiation can still carry the caller's loan.
         if (ret == .param and c.args.len == 1 and terms[0].term() == terms[1].term()) {
@@ -172,6 +177,46 @@ pub fn callsFor(a: A, ts: ty.Types, q: anytype, b: *const g.Body) !Calls {
     }
     return calls;
 }
+
+/// Whether the caller chooses this result type freely, so that its lifetimes
+/// owe nothing to an argument: no input names it, and no bound ties it to
+/// anything else.
+fn unrelated(ts: ty.Types, q: anytype, callee: ids.Def, inputs: []const ty.Arg, result: T) !bool {
+    for (inputs) |input| if (try mentions(ts, input.term(), result)) return false;
+    var d = callee;
+    for (0..64) |_| {
+        for (try q.predicates(d)) |p| {
+            if (ts.get(p) == .is_trait) {
+                const args = ts.items(ts.get(p).is_trait.args);
+                if (args.len == 1 and args[0].term() == result) continue;
+            }
+            if (try mentions(ts, p, result)) return false;
+        }
+        d = q.parent(d) orelse return true;
+        switch (q.kind(d)) {
+            .impl, .trait => {},
+            else => return true,
+        }
+    } else return error.GapRegionParentDepth;
+}
+
+fn mentions(ts: ty.Types, t: T, wanted: T) !bool {
+    var search: Mentions = .{ .ts = ts, .wanted = wanted };
+    _ = try search.visit(t);
+    return search.found;
+}
+
+const Mentions = struct {
+    ts: ty.Types,
+    wanted: T,
+    found: bool = false,
+
+    pub fn visit(m: *Mentions, t: T) anyerror!T {
+        if (t == m.wanted) m.found = true;
+        if (m.found or !m.ts.flags(t).has_param) return t;
+        return fold.mapChildren(m.ts, t, m);
+    }
+};
 
 const Flow = struct {
     b: *const g.Body,

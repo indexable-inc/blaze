@@ -281,6 +281,8 @@ test "rust.flow loans through calls, aggregates and stores" {
         .{ "fn f(mut v:W)->i32 {v.put(v.get()); v.get()} struct W(i32); impl W{fn put(&mut self,x:i32){self.0=x;} fn get(&self)->i32{self.0}}", 0 },
         .{ "fn f(w:&mut W)->i32 {w.put(w.get()); w.get()} struct W(i32); impl W{fn put(&mut self,x:i32){self.0=x;} fn get(&self)->i32{self.0}}", 0 },
         .{ "fn f(o:O)->i32 {match o {O::A(ref x)=>*x, O::B=>0}} enum O{A(i32),B}", 0 },
+        .{ "fn f<'a>(x:&'a i32)->&'a u8 {cast(x)} fn cast<A,B>(_:A)->B{loop{}}", 0 },
+        .{ "fn f(mut x:i32)->i32 {let r:&i32=cast(&x); x=2; *r} fn cast<A,B>(_:A)->B{loop{}}", 0 },
     });
     try sources(false, [_]struct { enum { refused }, []const u8, u16 }{
         .{ .refused, "fn f(mut x:i32)->i32 {let v=wrap(&x); x=2; *v.x} struct V<'a>{x:&'a i32} fn wrap<'a>(x:&'a i32)->V<'a>{V{x}}", 506 },
@@ -298,6 +300,8 @@ test "rust.flow loans through calls, aggregates and stores" {
         .{ .refused, "fn f(mut w:W)->i32 {let v=short(&w); w.0=2; *v} struct W(i32); fn short<'a,'b:'a>(w:&'b W)->&'a i32{&w.0}", 506 },
         .{ .refused, "fn f(y:i32)->i32 {let mut n=N{x:&y,y:1}; tie(&mut n); n.y} struct N<'a>{x:&'a i32,y:i32} fn tie<'a>(n:&'a mut N<'a>){n.x=&n.y;}", 503 },
         .{ .refused, "fn f(mut x:i32)->i32 {let v:U=turn(V(&x)); x=2; *v.0} struct V<'a>(&'a i32); struct U<'a>(&'a i32); trait Turn<T>{fn turn(self)->T;} impl<'a> Turn<U<'a>> for V<'a>{fn turn(self)->U<'a>{U(self.0)}} fn turn<A:Turn<B>,B>(_:A)->B{loop{}}", 506 },
+        .{ .refused, "fn f(mut x:i32)->i32 {let r:&i32=turn(&x); x=2; *r} trait Turn<T>{} impl<'a> Turn<&'a i32> for &'a i32{} fn turn<A:Turn<B>,B>(_:A)->B{loop{}}", 506 },
+        .{ .refused, "fn f(y:i32)->&'static i32 {turn(&y)} trait Turn<T>{} impl<'a> Turn<&'a i32> for &'a i32{} fn turn<A:Turn<B>,B>(_:A)->B{loop{}}", 515 },
     });
 }
 
