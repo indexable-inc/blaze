@@ -66,13 +66,16 @@ pub fn check(q: anytype, d: Def) !?Reason {
     }
 }
 
-/// Whether the clauses of the type `d`, those that its fields imply among them, give `p` with `args`.
-pub fn follows(q: anytype, d: Def, p: Term, args: Term) !?Reason {
-    var c: Checker(@TypeOf(q)) = .{ .q = q, .ts = q.types, .owner = d };
-    defer c.facts.deinit(q.types.allocator());
-    try c.build();
-    for (try q.inferredOutlives(d)) |fact| try c.learn(fact);
-    return c.declared(p, args);
+/// The first of `preds`, which speak of the parameters of type `d`, that `d` does not grant.
+pub fn owes(q: anytype, ts: ty.Types, d: Def, preds: []const ty.Pred) !?Reason {
+    var c: Checker(@TypeOf(q)) = .{ .q = q, .ts = ts, .owner = d };
+    defer c.facts.deinit(ts.allocator());
+    for (preds) |p| {
+        const x = try outlives.read(ts, p);
+        if (x.binder) return .{ .state = .gap, .text = "quantified outlives bound" };
+        if (try c.holds(x.subject, x.bound)) |r| return r;
+    }
+    return null;
 }
 
 fn Checker(comptime Q: type) type {
@@ -269,6 +272,10 @@ fn Checker(comptime Q: type) type {
                     else => break,
                 }
                 for (try c.q.predicates(d)) |p| try c.learn(p);
+                switch (c.q.kind(d)) {
+                    .struct_, .enum_, .union_ => for (try c.q.inferredOutlives(d)) |p| try c.learn(p),
+                    else => {},
+                }
                 if (c.q.kind(d) == .trait) for (try c.q.superPredicates(d)) |p| try c.learn(p);
                 d = c.q.parent(d) orelse break;
             } else return error.PredicateParentDepth;

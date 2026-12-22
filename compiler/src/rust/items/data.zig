@@ -117,6 +117,7 @@ pub fn adt(q: anytype, d: Def) Error!Adt {
         .owned_box => out.flags.owned_box = true,
         .manually_drop => out.flags.manually_drop = true,
         .unsafe_cell => out.flags.unsafe_cell = true,
+        .maybe_dangling => out.flags.maybe_dangling = true,
         else => {},
     };
     var rust_repr = false;

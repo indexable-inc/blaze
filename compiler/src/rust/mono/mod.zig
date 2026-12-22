@@ -290,6 +290,7 @@ pub const Queue = struct {
     quieted: IdMap(Def, bool) = .empty,
     bodies: instancing.Bodies = .{},
     layout: layouts.Cache(*DB.Worker),
+    validity: code.validity.Known = .{},
 
     panic: @import("../package/cfg.zig").Panic = .abort,
     /// What becomes of the unwind edges of the body being prepared. `end`: no panic may leave it, and
@@ -367,7 +368,7 @@ pub const Queue = struct {
                 self.q.cycles += 1;
                 break :cycle .cycle;
             },
-            else => .{ .fault = if (self.q.behind(err)) |f| .{ .state = f.state, .reason = f.reason } else .{ .state = .of(err), .reason = try self.q.symbol(try @import("judge.zig").words(self.scratch, err, self.out.fault)) } },
+            else => .{ .fault = if (self.q.behind(err)) |f| .{ .state = f.state, .reason = f.reason } else .{ .state = .of(err), .reason = try self.q.symbol(try @import("refusals.zig").words(self.scratch, err, self.out.fault)) } },
         };
         self.q.forget(mark);
         self.out.fault = fault;
@@ -497,7 +498,7 @@ pub const Queue = struct {
         self.scratch = arena.allocator();
         if (self.known == null) self.known = .{ .a = self.a };
         const g = try instancing.make(self, generic, args, depth);
-        return code.evaluator.image(self.scratch, self.ts, &g, &self.called, code.evaluator.limit, .{ .known = &self.known.?, .source = .{ .context = &program, .load = Program.load, .tracked = Program.tracked, .located = Program.located }, .pool = &self.pool, .table = &self.records, .vtables = &self.dispatch.vtables, .intrinsics = &self.dispatch.intrinsics, .drops = &self.drops }, &self.pool);
+        return code.evaluator.image(self.scratch, self.ts, &g, &self.called, code.evaluator.limit, .{ .known = &self.known.?, .source = .{ .context = &program, .load = Program.load, .tracked = Program.tracked, .located = Program.located }, .pool = &self.pool, .stage = if (self.q.kind(program.owner) == .static) .static else .constant, .table = &self.records, .vtables = &self.dispatch.vtables, .intrinsics = &self.dispatch.intrinsics, .drops = &self.drops }, &self.pool);
     }
 
     pub fn evaluate(self: *Queue, key: Item) anyerror!void {
@@ -526,7 +527,15 @@ pub const Queue = struct {
         }
         const generic = &(try self.graph(try .complete(self, key.def, key.args))).body;
         const image = try self.run(generic, key.args, self.evaluating.count());
-        try self.pool.item(key, try self.represent(generic.head.locals[0].ty, key.args), image);
+        const t = try self.represent(generic.head.locals[0].ty, key.args);
+        try self.pool.item(key, t, try self.valid(image, t, .constant));
+    }
+
+    /// `image`, when it is a value of `t`.
+    fn valid(self: *Queue, image: code.constants.ImageId, t: T, owner: code.validity.Owner) anyerror!code.constants.ImageId {
+        const fault = try code.validity.check(self.scratch, &self.validity, &self.layout, &self.pool, image, t, owner) orelse return image;
+        self.out.fault = try std.fmt.allocPrint(self.a, "InvalidValue {s}: {s}", .{ try intrinsics.typeName(self, fault.t), fault.problem.text() });
+        return error.InvalidValue;
     }
 
     /// A temporary that outlives its body is a constant of that body.
@@ -558,7 +567,6 @@ pub const Queue = struct {
         const node = self.q.node(d);
         if (node != .item_static) return error.GapBodyOrigin;
         const mutable = node.item_static.flags.is_mut;
-        if (mutable and self.program != null) return error.MutableStaticInConstant;
         if (self.pool.statics.contains(d) or self.pool.threads.contains(d)) return;
         if (node.item_static.value == .none) {
             const owner = self.q.parent(d) orelse return error.GapExternalSymbol;
@@ -590,11 +598,15 @@ pub const Queue = struct {
         const body = &(try self.graph(try .closed(self, d, T.no_args))).body;
         const t = try self.represent(body.head.locals[0].ty, T.no_args);
         const writes: code.constants.Image.Writes = if (mutable) .all else if (try self.frozen(t)) .none else .own;
-        if (thread) return self.pool.threadLocal(d, t, try self.run(body, T.no_args, depth + 1), writes);
+        if (thread) return self.pool.threadLocal(d, t, try self.initial(body, t, depth, mutable), writes);
         const shape = try self.layout.get(t);
         try self.pool.begin(d, shape.size, shape.alignment, writes);
         self.pool.images.items[@backingInt(self.pool.statics.get(d).?)].reserved = self.sections.reserved.get(d);
-        try self.pool.end(d, self.run(body, T.no_args, depth + 1));
+        try self.pool.end(d, self.initial(body, t, depth, mutable));
+    }
+
+    fn initial(self: *Queue, body: *const Stored, t: T, depth: u32, mutable: bool) anyerror!code.constants.ImageId {
+        return self.valid(try self.run(body, T.no_args, depth + 1), t, if (mutable) .static_mut else .static);
     }
 
     /// The static is not the symbol but a word that holds its address, or zero where no library has it.

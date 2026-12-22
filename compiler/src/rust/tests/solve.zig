@@ -2488,3 +2488,8 @@ test "rust.types.solve a refutation that runs out takes steps in proportion to t
     try std.testing.expectEqual(short.goals, long.goals);
     try std.testing.expect(long.proofs < 6 * short.proofs);
 }
+
+test "rust.body a bound without variables that rests on itself is not taken apart" {
+    const decl = " #[lang=\"sized\"] trait Sized{} trait T<R>:Sized{type P:T<R,P=Self>;} trait I<L:T<R>,R>:T<R,P=<L::P as T<R>>::P>{} impl<L,R> I<L,R> for R where L:T<R>,R:T<R,P=<L::P as T<R>>::P>{} impl<L,R> T<R> for L where L:T<R>,R:I<L,R>{type P=R;} fn t<L:T<R>,R>(r:L)-><L::P as T<R>>::P{loop{}}";
+    try std.testing.expectEqual(.circular_bound, try check("fn f(){let s:u16=t::<_,u16>(1u8);}" ++ decl));
+}

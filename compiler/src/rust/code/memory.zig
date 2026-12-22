@@ -7,6 +7,7 @@ pub const Error = A.Error || error{
     AllocationTooLarge,
     ConstantCycle,
     ForeignStaticInConstant,
+    MutableStaticInConstant,
     TooManyAllocations,
     InvalidAlignment,
     InvalidScalarWidth,

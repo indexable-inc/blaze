@@ -203,7 +203,7 @@ fn checkImpl(q: anytype, d: Def) Error!void {
     if (tr.polarity == .negative) {
         if (unsafe_) return q.fail(d, "E0198");
         if (i.items.len != 0) return q.fail(d, "E0749");
-        return;
+        return if (trait.flags.auto) @import("whole.zig").check(q, d, i);
     }
     if (!trait.flags.unsafe_) {
         const dangling = for (q.children(d)) |child| {
@@ -243,12 +243,14 @@ fn checkImpl(q: anytype, d: Def) Error!void {
     });
     if (q.langOf(tr.def)) |item| switch (item) {
         .plain_data, .zeroable => try @import("bytes.zig").check(q, d, i, item == .plain_data),
-        .copy => try @import("fieldwise.zig").check(q, d, i, .copy),
-        .const_param_ty => try @import("fieldwise.zig").check(q, d, i, .const_param_ty),
         .drop, .async_drop => {
-            try @import("destructor.zig").check(q, d, i);
+            try @import("whole.zig").check(q, d, i);
             if (item == .drop) try @import("fieldwise.zig").check(q, d, i, .drop);
         },
+        inline .copy, .const_param_ty => |x| try @import("fieldwise.zig").check(q, d, i, switch (x) {
+            .copy => .copy,
+            else => .const_param_ty,
+        }),
         else => {},
     };
 }

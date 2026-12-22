@@ -1044,7 +1044,10 @@ pub fn evalProgram(a: A, ts: ty.Types, body: *const graph.Body, args: []const u1
     return program(a, ts, body, args, bodies, fuel, .{});
 }
 
-pub const Options = struct { source: ?Source = null, instances: ?*const @import("abi.zig").Instances = null, varargs: ?[]const Value = null, intrinsics: ?*const @import("intrinsics.zig").Table = null, checks: ?@import("calls.zig").Checks = null, vtables: ?*const virtual.Registry = null, table: ?*const records.Table = null, pool: ?*const constants.Pool = null, drops: ?*const dispatch.Table = null, known: ?*Known = null };
+/// When the code runs, which decides what it may do with memory that the program can change: a constant does not even
+/// read it, and the initial value of a static reads it as it is before the program starts.
+pub const Stage = enum { running, static, constant };
+pub const Options = struct { source: ?Source = null, instances: ?*const @import("abi.zig").Instances = null, varargs: ?[]const Value = null, intrinsics: ?*const @import("intrinsics.zig").Table = null, checks: ?@import("calls.zig").Checks = null, vtables: ?*const virtual.Registry = null, table: ?*const records.Table = null, pool: ?*const constants.Pool = null, stage: Stage = .running, drops: ?*const dispatch.Table = null, known: ?*Known = null };
 /// Call a function whose arguments and result are scalars.
 pub fn program(a: A, ts: ty.Types, body: *const graph.Body, args: []const u128, bodies: *const Bodies, fuel: u64, opts: Options) !u128 {
     return (try start(a, ts, body, args, bodies, fuel, opts, null)).bits;
@@ -1060,7 +1063,7 @@ pub fn tree(a: A, ts: ty.Types, pool: *const constants.Pool, table: *const recor
     defer mem.deinit(a);
     var vtables: virtual.Loaded = .{ .registry = null };
     var functions: dispatch.Functions = .{};
-    var loaded: constants.Loaded = .{ .pool = pool };
+    var loaded: constants.Loaded = .{ .pool = pool, .stage = .constant };
     defer loaded.deinit(a);
     var fuel: u64 = std.math.maxInt(u64);
     var known: Known = .{ .a = a };
@@ -1125,7 +1128,7 @@ fn start(a: A, ts: ty.Types, body: *const graph.Body, args: []const u128, bodies
     defer vtables.deinit(a);
     var functions: dispatch.Functions = .{};
     defer functions.deinit(a);
-    var loaded: constants.Loaded = .{ .pool = opts.pool };
+    var loaded: constants.Loaded = .{ .pool = opts.pool, .stage = opts.stage };
     defer loaded.deinit(a);
     var remaining = fuel;
     var own: Known = .{ .a = a };

@@ -223,6 +223,7 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
                 },
                 .type_annotations_needed => return if (one) w.print("the type `{s}` is not known here: write it", .{l}) else w.writeAll("the type is not known here: write it"),
                 .undecided_bound, .undecided_projection => return if (one) w.print("several types could satisfy `{s}` here: write the one that is meant", .{l}) else w.writeAll("several types could satisfy a bound here: write the one that is meant"),
+                .circular_bound => return if (one) w.print("`{s}` holds only if it holds itself", .{l}) else w.writeAll("a bound here holds only if it holds itself"),
                 .undecided_self => return if (one) w.print("nothing says for which type `{s}` is meant: write `<Type as Trait>::name`", .{l}) else w.writeAll("nothing says for which type this trait is meant: write `<Type as Trait>::name`"),
                 .call_inputs => return if (both) w.print("this takes `{s}`, but it is called with `{s}`", .{ l, r }) else w.writeAll("this takes other arguments than it is called with"),
                 .call_arity => return w.writeAll("this takes another number of arguments than it is called with"),

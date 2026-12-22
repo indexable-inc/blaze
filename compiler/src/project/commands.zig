@@ -28,7 +28,10 @@ const A = std.mem.Allocator;
 const S = []const u8;
 
 /// A package with every body checked.
-const Loaded = struct { dir: S, name: S, alone: bool, package: project.Package, db: *session.Database, report: checker.Report, times: Times, library: ?*Library, settling: ?Settling, program: ?*ProgramImage };
+const Loaded = struct { dir: S, name: S, alone: bool, package: project.Package, db: *session.Database, report: checker.Report, times: Times, library: ?*Library, settling: ?Settling, program: ?*ProgramImage, own: Own };
+
+/// What the check of the crates that run here left, for a package for another system.
+const Own = struct { faces: []const ?S = &.{}, status: u8 = 0, stopped: []const report.Where = &.{} };
 
 /// What makes a check with no fault the last one until something changes.
 const Settling = struct { record: *const Settled, compared: ?Settled.Compared, witness: *const files.Witness };
@@ -100,7 +103,7 @@ fn load(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *poo
     // A script that ran has loaded it.
     errdefer if (lib orelse if (scripts) |*s| s.making.loaded else null) |l| keep(l, w);
     const o: project.Options = .{ .dir = dir, .backing = backing, .file = file, .goal = .targets, .graph = options, .pool = workers };
-    const ready: project.Ready = try .of(a, &cache, if (scripts) |*s| .{ .made = s } else null, o);
+    var ready: project.Ready = try .of(a, &cache, if (scripts) |*s| .{ .made = s } else null, o);
     var settling: ?Settling = null;
     const witness = try a.create(files.Witness);
     witness.* = .{ .a = a, .io = io };
@@ -131,6 +134,14 @@ fn load(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *poo
         for (ready.plan.units) |u| if (file == null) try witness.note(try std.fs.path.join(a, &.{ u.package.dir, "Cargo.toml" }));
         settling = .{ .record = record, .compared = compared, .witness = witness };
     };
+    var own: Own = .{};
+    const mixed = ready.plan.mixed(options.target);
+    if (mixed) {
+        const loaded = if (scripts) |*s| s.making.loaded else null;
+        if (scripts) |*s| s.making.loaded = null;
+        own = try here(a, io, loaded, try ready.half(a, options.host, &.{}), o, cache.src_dir, dir, std.fs.path.stem(real), w, how);
+        ready = try ready.half(a, options.target, own.faces);
+    }
     // Tests write packages that need no library.
     if (!builtin.is_test and shared == null) {
         lib = (if (scripts) |*s| (if (target == Target.host) s.making.loaded else null) else null) orelse blk: {
@@ -145,7 +156,8 @@ fn load(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *poo
     var above = o;
     if (all) |l| {
         above.kept = .{ .library = l, .published = cache.src_dir };
-        if (how.from == .kept) if (settling) |s| {
+        // The image holds one plan, and a mixed one is checked as two.
+        if (how.from == .kept and !mixed) if (settling) |s| {
             const image = try a.create(ProgramImage);
             image.* = .{ .key = s.record.key, .compared = s.compared, .witness = witness };
             above.program = image;
@@ -166,7 +178,7 @@ fn load(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *poo
         break :blk db;
     };
     const built = now();
-    const at: ?verdicts.At = if (how.from == .fresh) null else if (all) |l| (if (l.place) |place| .{ .home = place.home, .base = place.key, .contents = if (l.dependencies) |d| d.contents else &.{} } else null) else null;
+    const at: ?verdicts.At = if (how.from == .fresh) null else placed(all);
     var relief = if (all) |l| if (l.dependencies) |*d| d.relief(backing) else null else null;
     const found = try verdicts.judge(a, backing, io, db, try p.crates(a), &p.plan, p.keys, at, if (above.program) |x| &x.own else null, .{ .pool = workers }, how.depth, if (relief) |*r| r.pause() else null);
     const whole = now() - built;
@@ -180,9 +192,48 @@ fn load(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *poo
         .report = found,
         .library = lib,
         .settling = settling,
+        .own = own,
         .program = if (settling != null) above.program else null,
         .times = .{ .read = built - start, .check = whole, .borrow = @intFromFloat(share * @as(f64, @floatFromInt(whole))) },
     };
+}
+
+/// Checks the build scripts, the macro crates and what they use, with the library of this system. Each library's image
+/// has one address, so this one is closed before the target's is opened.
+fn here(a: A, io: Io, loaded: ?*Library, ready: project.Ready, options: project.Options, published: S, dir: S, name: S, w: *Io.Writer, how: How) !Own {
+    var o = options;
+    o.graph.target = o.graph.host;
+    var arena = std.heap.ArenaAllocator.init(general);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const lib: ?*Library = loaded orelse if (builtin.is_test) null else blk: {
+        const l = try scratch.create(Library);
+        l.* = try Library.load(scratch, general, io, o.graph, o.pool);
+        break :blk l;
+    };
+    defer if (lib) |l| {
+        keep(l, w);
+        l.close();
+    };
+    if (lib) |l| o.kept = .{ .library = l, .published = published };
+    var p = try ready.open(scratch, lib, io, o, null);
+    defer p.release();
+    const db = try scratch.create(session.Database);
+    db.* = try p.front.queries(@intCast(o.pool.?.threadCount()));
+    var relief = if (lib) |l| if (l.dependencies) |*d| d.relief(general) else null else null;
+    const found = try verdicts.judge(scratch, general, io, db, try p.crates(scratch), &p.plan, p.keys, if (how.from == .fresh) null else placed(lib), null, .{ .pool = o.pool }, how.depth, if (relief) |*r| r.pause() else null);
+    if (found.status() != 0) try report.write(scratch, w, dir, name, found);
+    const stopped = try a.dupe(report.Where, try report.places(scratch, found));
+    for (stopped) |*at| at.file = try a.dupe(u8, at.file);
+    const faces = try a.alloc(?S, p.plan.units.len);
+    for (faces, p.plan.units, p.plan.built) |*face, u, built| face.* = if (built != null and u.target.kind == .proc_macro) try @import("../rust/host/macros.zig").face(a, built.?) else null;
+    return .{ .faces = faces, .status = found.status(), .stopped = stopped };
+}
+
+fn placed(lib: ?*const Library) ?verdicts.At {
+    const l = lib orelse return null;
+    const place = l.place orelse return null;
+    return .{ .home = place.home, .base = place.key, .contents = if (l.dependencies) |d| d.contents else &.{} };
 }
 
 /// Leaves the next build what this one found out about the library. The build is done, so a failure only costs time.
@@ -378,6 +429,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
     };
     errdefer if (l.library) |x| keep(x, w);
     try report.write(a, w, l.dir, l.name, l.report);
+    if (l.own.status != 0) return .{ .status = l.own.status, .stopped = l.own.stopped, .plan = l.package.plan, .library = l.library };
     if (l.report.status() != 0 and !o.each) return .{ .status = l.report.status(), .stopped = try report.places(a, l.report), .plan = l.package.plan, .library = l.library };
     const clean = try cleanUnits(a, &l.package.plan, l.report.clean);
     var bins: std.ArrayList(usize) = .empty;
@@ -795,10 +847,11 @@ test "rust.check build writes a program for every target from any machine" {
     defer arena.deinit();
     const a = arena.allocator();
     try tmp.dir.createDirPath(t.io, "app/src");
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/Cargo.toml", .data = "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/Cargo.toml", .data = "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n[dependencies]\nmade={path='../made'}\n" });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data =
         \\#![no_main]
         \\#![feature(lang_items)]
+        \\#[allow(unused_imports)] use made::Give;
         \\#[lang = "panic_cannot_unwind"] fn stuck() -> ! { loop {} }
         \\#[lang = "eh_personality"] fn personality() {}
         \\unsafe extern "C" { fn abs(x: i32) -> i32; }
@@ -813,6 +866,14 @@ test "rust.check build writes a program for every target from any machine" {
         \\static START: extern "C" fn() = { extern "C" fn start() {} start };
         \\#[unsafe(no_mangle)] extern "C" fn main() -> i32 { unsafe { abs(CODE) } }
     });
+    // A macro crate and what it uses are for this system, and are checked too.
+    try tmp.dir.createDirPath(t.io, "made/src");
+    try tmp.dir.createDirPath(t.io, "used/src");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "made/Cargo.toml", .data = "[package]\nname='made'\nversion='1.0.0'\nedition='2024'\n[lib]\nproc-macro=true\n[dependencies]\nused={path='../used'}\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "made/src/lib.rs", .data = "#[proc_macro_derive(Give)] pub fn give(i: u8) -> u8 { used::HERE; i }" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "used/Cargo.toml", .data = "[package]\nname='used'\nversion='1.0.0'\nedition='2024'\n" });
+    const here_only = try std.fmt.allocPrint(a, "#[cfg(all(target_os = \"{s}\", target_arch = \"{s}\"))] pub const HERE: u8 = 1;", .{ if (std.mem.endsWith(u8, checked.triple(), "darwin")) "macos" else "linux", checked.triple()[0..std.mem.findScalar(u8, checked.triple(), '-').?] });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "used/src/lib.rs", .data = here_only });
     const root = try tmp.dir.realPathFileAlloc(t.io, "app", a);
     for (std.enums.values(Target), [_]S{ "\xcf\xfa\xed\xfe", "\x7fELF", "\x7fELF" }, [_]u8{ 21, 22, 12 }) |target, magic, code| {
         const file = try std.fs.path.join(a, &.{ root, @tagName(target) });
@@ -827,6 +888,12 @@ test "rust.check build writes a program for every target from any machine" {
         }
         const got = try std.process.run(a, t.io, .{ .argv = &.{file} });
         try @import("../fast/exits.zig").expect(a, file, &.{}, got.term, code);
+    }
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "used/src/lib.rs", .data = try std.mem.concat(a, u8, &.{ here_only, " const WRONG: u8 = true;" }) });
+    for (std.enums.values(Target)) |target| {
+        var out = Io.Writer.Allocating.init(a);
+        try t.expectEqual(1, try build(t.io, .{ .dir = root, .target = target }, &out.writer));
+        try t.expect(std.mem.indexOf(u8, out.written(), "used/src/lib.rs:1:") != null);
     }
 }
 
