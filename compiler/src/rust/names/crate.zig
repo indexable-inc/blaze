@@ -135,7 +135,7 @@ pub const Crate = struct {
     frames: List(Frame) = .empty,
     sites: List(Snapshot) = .empty,
     history: Map(Key, List(Change)) = .empty,
-    contexts: List(Def) = .empty,
+    contexts: List(ids.Mark) = .empty,
     /// Valid only while the crate is being built.
     macros: proc_mod.State = .{},
 
@@ -445,7 +445,7 @@ pub const Crate = struct {
         if (ctx == .root or @backingInt(ctx) > c.contexts.items.len or scope_id == c.table.root) return name;
         const outer = c.row(scope_id);
         if (outer.kind != .module or outer.name != .empty) return name;
-        if (@import("collect.zig").transparency(c, c.contexts.items[@backingInt(ctx) - 1]) != .@"opaque") return name;
+        if (@import("collect.zig").transparency(c, c.contexts.items[@backingInt(ctx) - 1].macro) != .@"opaque") return name;
         if (c.wrote(scope_id) == ctx) return name;
         var buf: [256]u8 = undefined;
         const word = c.text(name);
@@ -470,7 +470,7 @@ pub const Crate = struct {
         if (c.direct.get(.{ .buffer = p.buffer, .token = @backingInt(tok) })) |target| return .{ .res = .{ .def = target } };
         const ctx = v.tokens.context(@backingInt(tok));
         if (ctx != .root and @backingInt(ctx) <= c.contexts.items.len) {
-            const d = c.contexts.items[@backingInt(ctx) - 1];
+            const d = c.contexts.items[@backingInt(ctx) - 1].macro;
             const h = c.home(d);
             if (@import("collect.zig").transparency(c, d) == .@"opaque") {
                 // What this expansion wrote into the blocks around precedes its definition site.
@@ -491,7 +491,7 @@ pub const Crate = struct {
             }
         }
         if (ctx != .root and @backingInt(ctx) <= c.contexts.items.len and v.tokens.tags[@backingInt(tok)] == .kw_crate) {
-            const root = c.home(c.contexts.items[@backingInt(ctx) - 1]).table.root;
+            const root = c.home(c.contexts.items[@backingInt(ctx) - 1].macro).table.root;
             if (seg.len == 1) return .{ .res = .{ .def = root } };
             if (c.table.fromRoot(scope_id, root, ns, seg)) |r| return r;
             try c.fault(p, .unresolved_path, c.text(seg[1]));

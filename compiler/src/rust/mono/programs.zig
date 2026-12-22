@@ -183,6 +183,35 @@ pub const whole = [_]Program{
     \\#[cfg(target_arch = "aarch64")] fn main() { unsafe { vendor::run() } }
     \\#[cfg(not(target_arch = "aarch64"))] fn main() {}
     },
+    // The reference has a niche, so it is first in memory: an address of the pair must agree.
+    .{ .name = "niche_pair", .body =
+    \\struct A { n: u64, m: u64 }
+    \\#[inline(never)]
+    \\fn look(p: &(usize, &A)) -> bool { p.1.m == 7 }
+    \\#[inline(never)]
+    \\fn check<T>(x: T, f: impl Fn(&T) -> bool) -> Option<T> { if f(&x) { Some(x) } else { None } }
+    \\#[inline(never)]
+    \\fn read(x: (usize, &A)) -> u64 { x.0 as u64 * 100 + x.1.n }
+    \\fn main() {
+    \\    let v = vec![A { n: 1, m: 2 }, A { n: 3, m: 7 }];
+    \\    println!("{} {}", read((5, &v[0])), check((9, &v[1]), look).map_or(0, |t| t.0));
+    \\    println!("{:?}", v.iter().enumerate().find(|&(_, a)| a.m == 7).map(|t| t.0));
+    \\}
+    },
+    // `stringify!` shows how a doc comment is spelled as an attribute.
+    .{ .name = "doc_spelling", .body =
+    \\macro_rules! shown { ($($t:tt)*) => { stringify!($($t)*) }; }
+    \\fn main() {
+    \\    println!("{}", shown!(
+    \\        /// a \\ b
+    \\        struct S;
+    \\    ));
+    \\    println!("{}", shown!(
+    \\        /// "quotes" and "#hashes"##
+    \\        struct S;
+    \\    ));
+    \\}
+    },
 };
 pub const all = [_]Program{
     .{ .name = "object_impls", .body =
