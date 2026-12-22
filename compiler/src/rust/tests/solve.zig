@@ -942,7 +942,7 @@ test "rust.body find a method on an opaque type, and behind an associated type i
 test "rust.body an operator that no right side fits is refused as the operator, not as a bound" {
     const defs = " #[lang=\"sized\"] trait S{} #[lang=\"add\"] trait Add<R=Self>{type O;fn add(self,r:R)->Self::O;} #[lang=\"add_assign\"] trait AddA<R=Self>{fn add_assign(&mut self,r:R);}" ++
         " #[lang=\"neg\"] trait Neg{type O;fn neg(self)->Self::O;} #[lang=\"deref\"] trait Deref{#[lang=\"deref_target\"] type T:?S;fn deref(&self)->&Self::T;} #[lang=\"index\"] trait Index<I>{type O;fn index(&self,i:I)->&Self::O;}" ++
-        " struct N; struct V; impl Add<u8> for V{type O=u8;fn add(self,r:u8)->u8{r}} impl Index<u8> for V{type O=u8;fn index(&self,i:u8)->&u8{loop{}}} impl Add for i32{type O=i32;fn add(self,r:i32)->i32{r}} impl Add for f32{type O=f32;fn add(self,r:f32)->f32{r}}";
+        " struct N; struct V; impl Add<u8> for V{type O=u8;fn add(self,r:u8)->u8{r}} impl Index<u8> for V{type O=u8;fn index(&self,i:u8)->&u8{loop{}}} impl Add for i32{type O=i32;fn add(self,r:i32)->i32{r}} impl Add for f32{type O=f32;fn add(self,r:f32)->f32{r}} #[lang=\"deref_mut\"] trait DerefMut:Deref{fn deref_mut(&mut self)->&mut Self::T;} #[lang=\"index_mut\"] trait IndexMut<I>:Index<I>{fn index_mut(&mut self,i:I)->&mut Self::O;} struct Rc(P); struct P{x:u8} impl Deref for Rc{type T=P;fn deref(&self)->&P{&self.0}}";
     var table: Table = .{ .after = defs };
     inline for (.{
         .{ "fn f(a:N,b:N){a+b;}", .invalid_operand },
@@ -957,6 +957,16 @@ test "rust.body an operator that no right side fits is refused as the operator, 
         .{ "fn f(a:f32){a+1;}", .unsatisfied_bound },
         .{ "fn f(a:bool){a+1;}", .invalid_operand },
         .{ "fn f(a:i32,b:u8){a+b;}", .mismatched_types },
+        .{ "fn f(mut a:Rc){&mut *a;}", .fixed_borrow },
+        .{ "fn f(mut a:Rc){&mut a.x;}", .fixed_borrow },
+        .{ "fn f(mut a:Rc){*a=P{x:1};}", .fixed_assignment },
+        .{ "fn f(a:&mut Rc){a.x=1;}", .fixed_assignment },
+        .{ "fn f(a:&mut Rc){a.x+=1;}", .fixed_assignment },
+        .{ "fn f(mut a:V){a[0u8]=1;}", .fixed_assignment },
+        .{ "fn f(mut a:V){&mut a[0u8];}", .fixed_borrow },
+        .{ "fn f(mut a:V){a[N]=1;}", .unsatisfied_bound },
+        .{ "fn f(mut a:N){*a=1;}", .not_dereferencable },
+        .{ "fn f(mut a:N){a[0u8]=1;}", .not_indexable },
     }) |case| table.row(case[0], case[1]);
     try table.end();
 }
@@ -1936,7 +1946,11 @@ test "rust.body what a value's own parts say comes before what a bound in scope 
     late.row("fn f()->Q<u8>{let mut x=Q::E; let y=Q::E; let h=||{x=y;}; c(h); x}", null);
     late.row("fn f()->Q<N>{let mut x=Q::E; let y=Q::E; let h=||{x=y;}; c(h); x}", .closure_kind);
     late.row("fn f()->Q<u8>{let mut x=Q::E; let y=Q::E; let h=||{x=y;}; g(h); x}", .closure_kind);
-    late.row("fn f()->Q<u8>{let mut x=Q::E; let y=Q::E; g(||{x=y;}); x}", .closure_kind);
+    late.row("fn f()->Q<u8>{let mut x=Q::E; let y=Q::E; g(||{x=y;}); x}", .fixed_assignment);
+    late.row("fn f(x:N){g(||{let y=x;});}", .moved_capture);
+    late.row("fn f(){let mut x=1; c(||{x=2;}); g(||{x+=1;});}", .fixed_assignment);
+    late.row("fn f(){let mut x=1; g(||{let y=&mut x;});}", .fixed_borrow);
+    late.row("fn f(x:N){let h=||{let y=x;}; c(h);}", .closure_kind);
     late.row("fn f(){let x=Q::E; let h=||x; h();}", .type_annotations_needed);
     try late.end();
     // `&V<?A>` is a `&[?X]` before anything says what `A` is.

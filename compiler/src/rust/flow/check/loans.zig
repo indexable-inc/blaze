@@ -46,6 +46,14 @@ const Loan = struct {
     kind: g.BorrowKind,
     region: Node,
     origin: Origin,
+    /// The local that the reference is first put into.
+    holder: g.Local,
+    /// A closure or an `async` block captures it.
+    captured: bool = false,
+    /// Its closure alone may use the place, though the place could not be borrowed as `&mut` by name.
+    unique: bool,
+    /// The event that starts it.
+    issue: u32 = none,
     /// The next two-phase loan of the same temporary.
     next: u32 = none,
 };
@@ -63,6 +71,8 @@ const Event = struct {
     cut: bool = false,
     /// A drop that an assignment to the same place follows.
     replaced: bool = false,
+    /// The borrow of a `unique` loan that a closure captures.
+    capture: bool = false,
     /// A drop of what the local itself owns.
     owned: bool = false,
     use_ends: bool = false,
@@ -413,9 +423,12 @@ fn Analysis(comptime Q: type) type {
                 .kind = kind,
                 .region = s.c.borrows[at] orelse return error.GapBorrowType,
                 .origin = s.at,
+                .holder = dest.local,
+                .unique = kind == .unique_capture or kind == .mutable and !s.b.locals[@backingInt(p.local)].mutable,
                 .next = if (kind == .two_phase) first.* else none,
             });
             if (kind == .two_phase) first.* = id;
+            s.loans.items[id].issue = @intCast(s.events.items.len);
             _ = try s.append(p, .issue, id);
         }
 
@@ -433,7 +446,31 @@ fn Analysis(comptime Q: type) type {
                     try s.read(v.lhs);
                     try s.read(v.rhs);
                 },
-                .aggregate => |v| for (s.b.operands[v.fields.start..][0..v.fields.len]) |op| try s.read(op),
+                .aggregate => |v| {
+                    const parts = s.b.operands[v.fields.start..][0..v.fields.len];
+                    for (parts) |op| try s.read(op);
+                    switch (v.kind) {
+                        // The borrows for it are the last ones made, in the order of the captures.
+                        .closure, .coroutine => {
+                            var i = parts.len;
+                            var left = s.loans.items;
+                            while (i > 0 and left.len > 0) {
+                                i -= 1;
+                                const loan = &left[left.len - 1];
+                                const from = switch (parts[i]) {
+                                    .copy, .move => |p| p.local,
+                                    .constant => continue,
+                                };
+                                if (from != loan.holder) continue;
+                                loan.captured = true;
+                                // Its access comes just before its issue.
+                                if (loan.unique) s.events.items[loan.issue - 1].capture = true;
+                                left.len -= 1;
+                            }
+                        },
+                        else => {},
+                    }
+                },
             }
             try s.replace(dest);
         }
@@ -1023,6 +1060,9 @@ fn Analysis(comptime Q: type) type {
 
         // Where each loan holds.
 
+        fn holds(s: *S, n: Node, id: u32) bool {
+            return (Set{ .of = s.held, .row = n, .len = s.held.width }).has(id);
+        }
         fn row(s: *S, i: usize) Set {
             return .{ .of = s.held, .row = s.c.nodes + i, .len = s.held.width };
         }
@@ -1184,7 +1224,7 @@ fn Analysis(comptime Q: type) type {
                         s.full.put(d, ev.access == .write);
                         try s.owes(d);
                     }
-                    if (s.check(ev)) |f| return f;
+                    if (try s.check(ev)) |f| return f;
                     if (!ev.cut) return null;
                     var link = s.under[ev.path];
                     while (link != none) {
@@ -1197,7 +1237,7 @@ fn Analysis(comptime Q: type) type {
                 },
                 else => {
                     if (ev.uses() or ev.access == .activate) if (try s.activate(ev)) |f| return f;
-                    if (s.check(ev)) |f| return f;
+                    if (try s.check(ev)) |f| return f;
                     if (ev.access == .suspended) {
                         try s.settle();
                         var it = s.scope.iterate();
@@ -1346,7 +1386,7 @@ fn Analysis(comptime Q: type) type {
             }
         }
 
-        fn check(s: *S, ev: Event) ?Fault {
+        fn check(s: *S, ev: Event) !?Fault {
             if (s.totals == null) return null;
             const depth: Depth, const against: Against = switch (ev.access) {
                 .read, .shared => .{ .deep, .exclusive },
@@ -1357,25 +1397,29 @@ fn Analysis(comptime Q: type) type {
                 .exclusive => .{ .deep, .any },
                 .write, .live, .dead => .{ .shallow, .any },
                 .drop => .{ .dropped, .any },
-                .returned, .unwound => return s.leave(ev.access == .unwound),
+                .returned, .unwound => return try s.leave(ev.access == .unwound),
                 .use, .activate, .issue, .suspended => return null,
             };
             const id = s.clash(ev.place, ev.path, depth, against) orelse return null;
             if (s.class(id) == .fake) return .{ .code = .tested, .origin = ev.origin };
             const code: fault.Code = switch (ev.access) {
                 .read, .peek, .length => .borrowed_use,
-                .shared => .conflict,
-                .reserve, .exclusive => if (s.class(id) == .shared) .conflict else .double_mut,
+                .shared => if (s.loans.items[id].captured and s.loans.items[id].unique) .before_capture else .conflict,
+                .reserve, .exclusive => if (s.loans.items[id].captured and s.loans.items[id].unique)
+                    if (ev.capture) .captured_twice else .before_capture
+                else if (ev.capture)
+                    .capture_after
+                else if (s.class(id) == .shared) .conflict else .double_mut,
                 .move => .borrowed_move,
                 .write => .borrowed_assign,
-                .drop => if (ev.replaced) .borrowed_assign else return s.outlived(id),
-                .live, .dead => return s.outlived(id),
+                .drop => if (ev.replaced) .borrowed_assign else return try s.outlived(id),
+                .live, .dead => return try s.outlived(id),
                 .returned, .unwound, .use, .activate, .issue, .suspended => unreachable,
             };
             return .{ .code = code, .origin = ev.origin, .of = if (ev.access == .move) g.placeType(s.ts, s.b.locals, s.b.projections, ev.place) catch null else null };
         }
         /// No local survives the body, except in a constant or a static.
-        fn leave(s: *S, unwinds: bool) ?Fault {
+        fn leave(s: *S, unwinds: bool) !?Fault {
             if ((if (unwinds) s.kept else s.open) == 0) return null;
             switch (s.q.kind(s.b.owner)) {
                 .static, .const_, .assoc_const, .anon_const => return null,
@@ -1384,16 +1428,40 @@ fn Analysis(comptime Q: type) type {
             var it = s.scope.iterate();
             while (it.next()) |id| {
                 if (s.holders[id] == 0 or s.loans.items[id].through) continue;
-                if (!unwinds or s.pinned.has(id)) return s.outlived(id);
+                if (!unwinds or s.pinned.has(id)) return try s.outlived(id);
             }
             unreachable;
         }
-        fn outlived(s: *S, id: u32) Fault {
+        fn outlived(s: *S, id: u32) !Fault {
+            const loan = &s.loans.items[id];
             const u = s.used[0];
-            const l = @backingInt(s.loans.items[id].place.local);
+            const l = @backingInt(loan.place.local);
             const temporary = l > s.b.args and s.b.locals[l].name == .empty;
-            const returned = u != none and s.row(u).has(id);
-            return .{ .code = if (returned) .escape else if (temporary) .temporary else .dangling, .origin = s.loans.items[id].origin };
+            // A constant returns nothing.
+            const returned = u != none and s.row(u).has(id) and switch (s.q.kind(s.b.owner)) {
+                .static, .const_, .assoc_const, .anon_const => false,
+                else => true,
+            };
+            const code: fault.Code = if (try s.destroys(loan.place))
+                .destroyed
+            else if (loan.captured and !temporary and (returned or s.handed(id)))
+                .captured_escape
+            else if (returned) .escape else if (temporary) .temporary else .dangling;
+            return .{ .code = code, .origin = loan.origin };
+        }
+        /// Whether one of the caller's lifetimes or `'static` holds the loan.
+        fn handed(s: *S, id: u32) bool {
+            for (s.c.rigid.items) |r| if (!r.placeholder and s.holds(r.node, id)) return true;
+            return s.holds(constrain.static, id);
+        }
+        /// Whether the place lies in a value whose own destructor runs.
+        fn destroys(s: *S, p: g.Place) !bool {
+            var t = s.shapes.local(p.local);
+            for (s.b.projection(p)) |x| {
+                if (x == .field and try s.owner(t)) return true;
+                t = try s.shapes.step(t, x);
+            }
+            return false;
         }
 
         fn judge(s: *S) !Loans {
