@@ -169,7 +169,7 @@ const Analysis = struct {
                 .storage_dead => |l| try s.event(l, .dead),
                 .storage_live => |l| try s.event(l, .live),
                 .assume => |op| try s.operand(op),
-                .mention => |p| try s.place(p, .read),
+                .mention => {},
                 .fake_read => |f| try s.place(f.place, .read),
                 .ascribe, .copy_nonoverlapping, .set_discriminant => return error.IndirectLoan,
             }

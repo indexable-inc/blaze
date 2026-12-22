@@ -86,7 +86,7 @@ const Counts = struct {
         };
         const erased = try rust.types.fold.erase(ts, output);
         const start = now();
-        const result = try rust.flow.run(a, ts, &h, &t, erased, root.options.edition, true);
+        const result = try rust.flow.runWithItems(a, ts, q, &h, &t, erased, root.options.edition, true);
         if (result == .fault) return @tagName(result.fault.code);
         c.ns += now() - start;
         c.nodes += t.expr_ty.len + t.pat_ty.len;

@@ -7,7 +7,7 @@ const ty = @import("../types/ty.zig");
 const flow = @import("mod.zig");
 const eval = @import("../code/eval.zig").eval;
 const A = std.mem.Allocator;
-const Case = enum { add, branch, binding, uninitialized, immutable, moved, conflict, nll, speed };
+const Case = enum { add, branch, binding, uninitialized, immutable, moved, conflict, nll, destructors, speed };
 const Body = struct { h: hir.Body, types: typed.Typed };
 
 fn origin(i: usize) hir.Origin {
@@ -95,6 +95,12 @@ const Fixture = struct {
                 _ = try f.bind(.i32, false, false, deref);
                 try f.assign(x);
                 return f.read(x);
+            },
+            .destructors => {
+                const nominal = try ts.make(.{ .adt = .{ .def = .fromRaw(1), .args = .no_args } });
+                _ = try f.bind(nominal, false, true, null);
+                _ = try f.bind(nominal, false, true, null);
+                return f.expr(.i32, .{ .binary = .{ .op = .add, .lhs = try f.literal(1), .rhs = try f.literal(2) } });
             },
             .speed => {
                 const x = try f.bind(.i32, true, false, try f.literal(4));
@@ -263,8 +269,29 @@ test "rust.flow source through lowered graphs" {
         const h = try rust.body.lower(a, &names, names.children(names.table.root)[0], symbols);
         const checked = try rust.body.check(a, ts, &q, &h, .rust2024);
         try t.expectEqual(0, checked.faults.len);
-        const out = try flow.run(a, ts, &h, &checked, .i32, .rust2024, true);
+        const out = try flow.runWithItems(a, ts, &q, &h, &checked, .i32, .rust2024, true);
         try t.expect(out == .body);
         try t.expectEqual(case[1], try eval(a, ts, &out.body, &.{}));
     }
+}
+
+test "rust.flow parameter cleanup shares suffix and unwinds in reverse order" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ts = try types(a);
+    const input = try fixture(a, ts, .destructors, 0);
+    var facts: @import("build/facts.zig").Facts = .{};
+    try facts.behavior.put(a, input.types.local_ty[0], .drop);
+    const b = try @import("build/mod.zig").withFacts(a, ts, &input.h, &input.types, .i32, .rust2024, true, facts);
+    const checked = try flow.lower(a, ts, &b);
+    try t.expect(checked == .body);
+    const op = b.blocks[0].terminator.assert;
+    const normal = b.blocks[@backingInt(op.target)].terminator.drop;
+    const cleanup = b.blocks[@backingInt(op.unwind.cleanup)].terminator.drop;
+    try t.expectEqual(2, @backingInt(normal.place.local));
+    try t.expectEqual(normal.place.local, cleanup.place.local);
+    try t.expectEqual(normal.unwind.cleanup, cleanup.target);
+    try t.expectEqual(1, @backingInt(b.blocks[@backingInt(cleanup.target)].terminator.drop.place.local));
+    try t.expectEqual(1, @backingInt(b.blocks[@backingInt(normal.target)].terminator.drop.place.local));
 }

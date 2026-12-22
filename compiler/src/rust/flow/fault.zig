@@ -10,6 +10,7 @@ pub const Fault = struct {
         borrowed_move = 505,
         borrowed_assign = 506,
         escape = 515,
+        readonly = 594,
         borrow_mut = 596,
         dangling = 597,
     },
