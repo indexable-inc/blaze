@@ -8,6 +8,8 @@ const names = @import("../rust/names/crate.zig");
 const Reader = @import("files.zig").Reader;
 const now = @import("../accel/platform.zig").now;
 const Meter = @import("../fast/meter.zig").Meter;
+const Budget = @import("../fast/budget.zig").Budget;
+const Common = session.Common;
 const Crate = names.Crate;
 const Io = std.Io;
 const A = std.mem.Allocator;
@@ -23,12 +25,21 @@ pub const Shared = struct {
     done: Io.Condition = .init,
     entries: std.AutoHashMapUnmanaged(session.Key, *Entry) = .empty,
     /// By crate number.
-    slots: std.ArrayList(?*Entry) = .empty,
+    slots: std.ArrayList(Slot) = .empty,
+    /// The numbers of freed crates that `common` names. The same crate gets its number back, and no other does.
+    freed: std.AutoHashMapUnmanaged(session.Key, usize) = .empty,
     /// The numbers below belong to the library.
     first: usize,
     none: *const Crate,
     clock: u64 = 0,
     built: usize = 0,
+    /// What new programs share about these crates. It names crates by number, so it ends when no number is left.
+    common: ?*Common = null,
+    /// Of every `Common` that some program still uses.
+    budget: *Budget,
+    common_room: usize,
+
+    const Slot = union(enum) { empty, crate: *Entry, freed };
 
     const Entry = struct {
         key: session.Key,
@@ -38,22 +49,34 @@ pub const Shared = struct {
         deps: []const *Entry,
         /// Sessions, and crates here that depend on it.
         users: usize,
+        /// `common` can name it.
+        named: bool = false,
         last: u64 = 0,
         bytes: usize = 0,
         ns: u64 = 0,
         instructions: u64 = 0,
     };
 
-    /// `a` lives as long as the result.
+    /// `a` lives as long as the result. A quarter of `room` is for what programs learn about the crates.
     pub fn init(a: A, io: Io, library: *const session.Session, room: usize) !Shared {
         const none = try a.create(Crate);
         none.* = try .empty(a, library.symbols);
-        return .{ .io = io, .a = general, .room = room, .first = library.crates.items.len, .none = none };
+        const budget = try a.create(Budget);
+        budget.* = .init(general, std.math.maxInt(usize));
+        return .{ .io = io, .a = general, .room = room - room / 4, .first = library.crates.items.len, .none = none, .budget = budget, .common_room = room / 4 };
     }
 
     pub fn deinit(s: *Shared) void {
-        for (s.slots.items) |slot| if (slot) |e| s.free(e);
+        if (s.common) |c| {
+            std.debug.assert(c.users == 1);
+            c.destroy();
+        }
+        for (s.slots.items) |slot| switch (slot) {
+            .crate => |e| s.free(e),
+            .empty, .freed => {},
+        };
         s.slots.deinit(s.a);
+        s.freed.deinit(s.a);
         s.entries.deinit(s.a);
     }
 
@@ -70,9 +93,13 @@ pub const Shared = struct {
         entries: std.ArrayList(*Entry) = .empty,
         /// Not 0 while this lane waits for another.
         waits: ?*u32 = null,
+        common: ?*Common = null,
 
         pub fn release(h: *Held) void {
             const s = h.shared;
+            const unused = if (h.common) |c| s.leave(c) else null;
+            h.common = null;
+            defer if (unused) |c| c.destroy();
             s.lock.lockUncancelable(s.io);
             defer s.lock.unlock(s.io);
             s.clock += 1;
@@ -111,6 +138,43 @@ pub const Shared = struct {
             plan.instructions[i] = e.instructions;
         }
         plan.cursor = plan.units.len;
+        // Programs seldom have the crates that nobody here depends on.
+        var own: session.Common.Numbers = .full;
+        for (plan.units, plan.needed) |unit, need| if (need) for (unit.dependencies) |dep| own.unset(mine[dep.unit].?.id);
+        held.common = try s.join(held.entries.items, &own);
+        front.common = .{ .of = held.common.?, .own = own };
+    }
+
+    fn join(s: *Shared, entries: []const *Entry, own: *const Common.Numbers) !*Common {
+        s.lock.lockUncancelable(s.io);
+        defer s.lock.unlock(s.io);
+        if (s.common) |c| if (c.full()) s.retire();
+        const c = s.common orelse try Common.create(s.budget, s.common_room);
+        s.common = c;
+        c.users += 1;
+        for (entries) |e| if (!own.isSet(e.id)) {
+            e.named = true;
+        };
+        return c;
+    }
+
+    /// The caller destroys the result.
+    fn leave(s: *Shared, c: *Common) ?*Common {
+        s.lock.lockUncancelable(s.io);
+        defer s.lock.unlock(s.io);
+        c.users -= 1;
+        return if (c.users == 0) c else null;
+    }
+
+    /// New programs get another one, and other crates the numbers that it named.
+    fn retire(s: *Shared) void {
+        var freed = s.freed.valueIterator();
+        while (freed.next()) |id| s.slots.items[id.* - s.first] = .empty;
+        s.freed.clearRetainingCapacity();
+        const c = s.common orelse return;
+        s.common = null;
+        c.users -= 1;
+        if (c.users == 0) c.destroy();
     }
 
     /// Null when the caller has to build it: its entry is then the last one held.
@@ -130,21 +194,35 @@ pub const Shared = struct {
             s.done.waitUncancelable(s.io, &s.lock);
         }
         s.trim();
-        const slot = std.mem.findScalar(?*Entry, s.slots.items, null) orelse blk: {
-            try s.slots.append(s.a, null);
-            break :blk s.slots.items.len - 1;
-        };
+        const id = s.freed.get(key) orelse try s.nameless();
         const deps = try s.a.alloc(*Entry, uses.len);
         errdefer s.a.free(deps);
         for (deps, uses) |*to, dep| to.* = mine[dep.unit] orelse return error.InvalidBuildOrder;
         const e = try s.a.create(Entry);
         errdefer s.a.destroy(e);
+        // So that `drop` cannot fail.
+        try s.freed.ensureTotalCapacity(s.a, s.freed.count() + s.entries.count() + 1);
         try s.entries.put(s.a, key, e);
-        e.* = .{ .key = key, .id = s.first + slot, .arena = .init(s.a), .deps = deps, .users = 1 };
+        e.* = .{ .key = key, .id = id, .arena = .init(s.a), .deps = deps, .users = 1 };
         for (deps) |dep| dep.users += 1;
-        s.slots.items[slot] = e;
+        _ = s.freed.remove(key);
+        s.slots.items[id - s.first] = .{ .crate = e };
         held.entries.appendAssumeCapacity(e);
         return null;
+    }
+
+    /// A number that nothing names.
+    fn nameless(s: *Shared) !usize {
+        const none = std.math.maxInt(usize);
+        for ([_]usize{ session.most_crates - s.first, none }) |most| {
+            for (s.slots.items, s.first..) |slot, id| if (slot == .empty) return id;
+            if (s.slots.items.len < most) {
+                try s.slots.append(s.a, .empty);
+                return s.first + s.slots.items.len - 1;
+            }
+            s.retire();
+        }
+        unreachable;
     }
 
     fn make(s: *Shared, e: *Entry, plan: *session.Plan, front: *session.Session, index: usize) !void {
@@ -178,7 +256,8 @@ pub const Shared = struct {
             dep.users -= 1;
             dep.last = @max(dep.last, e.last);
         }
-        s.slots.items[e.id - s.first] = null;
+        s.slots.items[e.id - s.first] = if (e.named) .freed else .empty;
+        if (e.named) s.freed.putAssumeCapacityNoClobber(e.key, e.id);
         std.debug.assert(s.entries.remove(e.key));
         s.free(e);
     }
@@ -191,7 +270,10 @@ pub const Shared = struct {
         while (s.used.load(.monotonic) > s.room / 4 * 3 or s.entries.count() > full / 4 * 3) {
             var oldest: ?*Entry = null;
             for (s.slots.items) |slot| {
-                const e = slot orelse continue;
+                const e = switch (slot) {
+                    .crate => |e| e,
+                    .empty, .freed => continue,
+                };
                 if (e.users == 0 and e.crate != null and (oldest == null or e.last < oldest.?.last)) oldest = e;
             }
             s.drop(oldest orelse return);
@@ -210,6 +292,7 @@ test "rust.session programs share the crates that they are built from" {
         .{ "low.rs", "pub struct Low;" },
         .{ "mid.rs", "pub fn mid(x: low::Low) -> low::Low { x }" },
         .{ "top.rs", "pub fn top(x: low::Low) -> low::Low { mid::mid(x) }" },
+        .{ "solo.rs", "" },
         .{ "other.rs", "pub fn other(x: low::Low) -> low::Low { x }" },
     }) |file| try tmp.dir.writeFile(t.io, .{ .sub_path = file[0], .data = file[1] });
     const base = try tmp.dir.realPathFileAlloc(t.io, ".", a);
@@ -226,14 +309,16 @@ test "rust.session programs share the crates that they are built from" {
         &.{ low, try make(a, base, "other", on_low) },
         &.{ low, try make(a, base, "absent", on_low) },
         &.{ low, try make(a, base, "mid", on_low) },
+        &.{ try make(a, base, "solo", &.{}), low, try make(a, base, "mid", &.{ .{ .extern_name = "low", .unit = 1 }, .{ .extern_name = "solo", .unit = 0 } }) },
     };
     var library = try session.Session.init(a, &.{});
     // With no room, each program frees what it does not use.
-    for ([_]usize{ 1 << 30, 0 }, [_]usize{ 4, 5 }) |room, built| {
+    for ([_]usize{ 1 << 30, 0 }, [_]usize{ 6, 8 }) |room, built| {
         var s = try Shared.init(a, t.io, &library, room);
         defer s.deinit();
         var held: Shared.Held = .{ .shared = &s };
         defer held.deinit();
+        var number: ?u32 = null;
         for (units, 0..) |list, i| {
             var plan = try session.Plan.init(a, list, &.{list.len - 1});
             var front: session.Session = .{ .a = a, .symbols = library.symbols, .libraries = &.{}, .lane = .init(a) };
@@ -250,12 +335,17 @@ test "rust.session programs share the crates that they are built from" {
             for (db.crates) |c| if (c.rootModule()) |d| try t.expectEqual(c.options.id, d.owner());
             try q.buildIndex();
             const root = plan.built[list.len - 1].?;
+            const lowest = plan.built[if (i == 4) 1 else 0].?;
+            // What programs share about a crate names its number, also when it was freed since.
+            const id = @backingInt(lowest.options.id);
+            try t.expectEqual(number orelse id, id);
+            number = id;
             try t.expectEqual(0, root.faults().len);
             const sig = try q.signature(root.children(root.table.root)[0]);
             const input = q.types.items(q.types.get(sig.sig).sig.tys)[0].term();
-            try t.expectEqual(plan.built[0].?.children(plan.built[0].?.table.root)[0], q.types.get(input).adt.def);
+            try t.expectEqual(lowest.children(lowest.table.root)[0], q.types.get(input).adt.def);
         }
         try t.expectEqual(built, s.built);
-        try t.expect(s.entries.count() <= 4);
+        try t.expect(s.entries.count() <= 6);
     }
 }

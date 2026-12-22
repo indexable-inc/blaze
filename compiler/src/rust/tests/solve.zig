@@ -891,10 +891,13 @@ test "rust.body find a method on an opaque type, and behind an associated type i
     const defs = " #[lang=\"sized\"] trait S{} trait P<I>{fn go(&self,_:&I)->u8{0}} trait It{fn go(&self,_:u8)->bool{true}} impl<T:It> It for &T{} struct A<T>(T); impl<T> P<T> for A<T>{} fn a<T>()->A<T>{loop{}}" ++
         " fn hide<I,F:P<I>>(f:F)->impl P<I>{f} trait Try{type Output;} struct C<B,X>(B,X); impl<R:Try> C<R,R::Output>{fn done(self)->R{loop{}}} impl Try for u8{type Output=bool;}" ++
         " trait Q<I,O>{fn run(&mut self,i:&mut I)->O;} trait St{type T;} struct V<P,I,O>(P,I,O); impl<P:Q<I,O>,I,O> Q<I,u8> for V<P,I,O>{fn run(&mut self,i:&mut I)->u8{0}} fn val<P:Q<I,O>,I,O>(p:P)->V<P,I,O>{loop{}}" ++
+        " #[lang=\"arbitrary_int\"] trait Wide{} trait Most{fn top(&self)->u8{0}} impl<T:Wide> Most for T{} trait Own{fn top(&self)->u8{0}} impl Own for u8{} fn own()->impl Own{0u8}" ++
         " struct L; impl<I:St> Q<I,I::T> for L{fn run(&mut self,i:&mut I)->I::T{loop{}}} fn lit<I:St>()->impl Q<I,<I as St>::T>{L} fn wrap<I,O>(p:impl Q<I,O>)->impl Q<I,O>{p}";
     const cases = [_]struct { []const u8, ?@import("../body/typed.zig").Code }{
         // Its bounds are all that is known of an opaque type, so `It` is not a candidate.
         .{ "fn f(i:&u16)->u8{hide(a()).go(i)}", null },
+        // Nor can it be an integer: `Most` is no candidate.
+        .{ "fn f()->u8{own().top()}", null },
         .{ "fn f(c:C<u8,bool>)->u8{c.done()}", null },
         .{ "fn f<R:Try>(c:C<R,R::Output>)->R{c.done()}", null },
         .{ "fn f(c:C<u8,u8>)->u8{c.done()}", .no_method },
@@ -907,6 +910,16 @@ test "rust.body find a method on an opaque type, and behind an associated type i
     var table: Table = .{ .after = defs };
     inline for (cases) |case| table.row(case[0], case[1]);
     try table.end();
+    // No opaque type is an integer, so the library's `Clone` for the integers of any width is no candidate either.
+    var guard: Table = .{ .after = " #[lang=\"sized\"] trait S{} #[lang=\"clone\"] trait Cl:S{fn clone(&self)->Self;} #[lang=\"arbitrary_int\"] trait Any{} impl<T:Any> Cl for T{fn clone(&self)->T{loop{}}} #[lang=\"deref\"] trait Deref{#[lang=\"deref_target\"] type Target:?S; fn deref(&self)->&Self::Target;} struct A; impl Cl for A{fn clone(&self)->A{A}} fn lock(a:&A)->impl Deref<Target=A>{G(A)} struct G(A); impl Deref for G{type Target=A; fn deref(&self)->&A{&self.0}} fn both(a:&A)->impl Deref<Target=u8>+Cl{loop{}}" };
+    guard.row("fn f(a:&A)->A{lock(a).clone()}", null);
+    guard.row("fn f(a:&A)->u8{both(a).clone()}", .mismatched_types);
+    try guard.end();
+    var index: Table = .{ .after = " #[lang=\"sized\"] trait S{} trait Ix<T:?S>{type O:?S;} impl<T> Ix<[T]> for usize{type O=T;} fn at<T,I:Ix<[T]>>(v:&[T],i:I)->&I::O{loop{}} struct V<T>(T); #[lang=\"deref\"] trait Deref{#[lang=\"deref_target\"] type Target:?S; fn deref(&self)->&Self::Target;} impl<T> Deref for V<T>{type Target=[T]; fn deref(&self)->&[T]{loop{}}} fn s(x:&[u8]){}" };
+    index.row("fn f(v:&[V<u8>]){s(&{at(v,0)})}", null);
+    index.row("fn f(v:&[V<u8>]){s(&at(v,0))}", null);
+    index.row("fn f(v:&[V<u16>]){s(&at(v,0))}", true);
+    try index.end();
 }
 
 test "rust.body a trait gives str its operators" {
