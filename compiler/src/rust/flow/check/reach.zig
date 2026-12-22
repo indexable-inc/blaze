@@ -45,7 +45,7 @@ fn Local(comptime C: type) type {
         fn ends(s: *S, t: T, depth: usize) anyerror!void {
             if (try s.c.quiet(t)) return;
             if (s.c.ts.get(t) == .closure) {
-                // Its lifetimes have one node together: owed when any capture owes one.
+                // No capture owes anything, or all of them count.
                 const v = s.c.ts.get(t).closure;
                 const captures = try fold.subst(s.c.ts, (try s.c.q.callable(v.def)).captures, v.args);
                 const before = s.list.items.len;

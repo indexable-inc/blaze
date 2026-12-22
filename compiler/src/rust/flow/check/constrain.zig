@@ -7,8 +7,10 @@
 //! constraint that this file cannot express: a loan that reaches it holds to the
 //! end of the body, and a conflict that this causes leaves the body undecided.
 //!
-//! A closure or an opaque type has hidden regions. One extra region argument,
-//! its lump, stands for all of them.
+//! An opaque type or a coroutine has hidden regions. One extra region argument,
+//! its lump, stands for all of them. A closure type instead gets one argument
+//! for each region of its captures, and a lump for its signature. What the body
+//! of a closure needs between those is owed where the closure is made.
 const std = @import("std");
 const IdMap = @import("../../map.zig").Map;
 const g = @import("../graph.zig");
@@ -38,6 +40,14 @@ pub const Rigid = struct { node: Node, placeholder: bool = false, thread: bool =
 /// The records of `typed.Outlives` whose edges exist.
 pub const Paid = IdMap(struct { def: Def, need: outlives.Need, args: T }, void);
 
+/// A lifetime that a closure body and the body around it both know: `'static`,
+/// a rigid node of their common bounds, or a hidden region of the closure's type.
+pub const End = union(enum) { static, shared: u32, hidden: u32 };
+/// `from` must outlive `to` for the body of a closure to be right.
+pub const Need = struct { from: End, to: End };
+/// Of each closure in a family, whose bodies are checked before the one around them.
+pub const Needs = IdMap(Def, []const Need);
+
 const Row = struct { pred: T, def: Def, erased: T };
 const Sig = struct { inputs: []const Arg, output: T };
 const Part = struct { t: T, variant: u32, index: u32 };
@@ -57,6 +67,14 @@ pub fn Constraints(comptime Q: type) type {
         args: ty.List,
         paid: ?*Paid,
         coroutine: bool,
+        /// Null: no other body can take on what a closure needs.
+        needs: ?*Needs,
+        /// How many rigid nodes the common bounds made.
+        shared: usize = 0,
+        /// The rigid nodes of a closure's own hidden regions.
+        own_hidden: struct { start: usize = 0, len: usize = 0 } = .{},
+        captures: IdMap(T, T) = .empty,
+        counts: IdMap(Def, usize) = .empty,
         table: infer.Table,
         nodes: Node = 0,
         rigid: std.ArrayList(Rigid) = .empty,
@@ -173,14 +191,75 @@ pub fn Constraints(comptime Q: type) type {
                 else => false,
             };
         }
-        fn hidden(s: *S, k: ty.Kind) !?Node {
+        fn hidden(s: *S, k: ty.Kind) !?[]const Arg {
             if (!hides(k)) return null;
             const def, const args = switch (k) {
                 inline .closure, .coroutine, .coroutine_closure, .alias => |v| .{ v.def, s.ts.items(v.args) },
                 else => unreachable,
             };
-            return if (args.len == (try s.q.generics(def)).count()) null else try s.free(args[args.len - 1].term());
+            const count = (try s.q.generics(def)).count();
+            return if (args.len == count) null else args[count..];
         }
+        fn lump(s: *S, k: ty.Kind) !?Node {
+            const args = try s.hidden(k) orelse return null;
+            return try s.free(args[args.len - 1].term());
+        }
+        fn hiddenCount(s: *S, k: ty.Kind) !usize {
+            if (k != .closure) return 1;
+            if (s.counts.get(k.closure.def)) |n| return n;
+            var w: Fill = .{ .s = s, .given = null };
+            _ = try w.visit((try s.q.callable(k.closure.def)).captures);
+            try s.counts.put(s.a, k.closure.def, w.next + 1);
+            return w.next + 1;
+        }
+        /// The types that a closure holds, with its hidden regions in place.
+        fn captured(s: *S, t: T) anyerror!T {
+            if (s.captures.get(t)) |known| return known;
+            const k = s.ts.get(t);
+            var w: Fill = .{ .s = s, .given = try s.hidden(k) orelse return error.GapClosureInfo };
+            const list = try w.visit((try s.q.callable(k.closure.def)).captures);
+            const out = try s.land(try fold.subst(s.ts, list, k.closure.args), .fresh);
+            try s.captures.put(s.a, t, out);
+            return out;
+        }
+        /// Visits the region positions in the order of `Land`. Counts them, or fills them.
+        const Fill = struct {
+            s: *S,
+            given: ?[]const Arg,
+            next: usize = 0,
+            depth: u32 = 0,
+            fn take(w: *Fill) !Arg {
+                defer w.next += 1;
+                const given = w.given orelse return .of(.region, .re_erased);
+                return if (w.next < given.len) given[w.next] else error.GapClosureInfo;
+            }
+            pub fn visit(w: *Fill, t: T) anyerror!T {
+                const s = w.s;
+                if (try s.quiet(t)) return t;
+                if (w.depth == 128) return error.GapRegionDepth;
+                w.depth += 1;
+                defer w.depth -= 1;
+                switch (s.ts.get(t)) {
+                    .re_erased => return (try w.take()).term(),
+                    .re_static => return s.term(static),
+                    .re_infer, .re_bound => return t,
+                    .re_param, .re_placeholder => return s.term(unknown),
+                    else => {},
+                }
+                if (s.ts.tag(t) == .fn_ptr) if (try s.bind(t)) |whole| return w.visit(whole);
+                const out = try fold.mapChildren(s.ts, t, w);
+                var k = s.ts.get(out);
+                if (!hides(k)) return out;
+                const args = try s.a.alloc(Arg, try s.hiddenCount(k));
+                for (args) |*arg| arg.* = try w.take();
+                if (w.given == null) return out;
+                switch (k) {
+                    inline .closure, .coroutine, .coroutine_closure, .alias => |*v| v.args = try solve.concat(s.ts, s.ts.items(v.args), args),
+                    else => unreachable,
+                }
+                return s.ts.make(k);
+            }
+        };
 
         /// A body type gets new nodes. A declared one keeps what it names.
         fn land(s: *S, t: T, erased: Erased) !T {
@@ -215,7 +294,9 @@ pub fn Constraints(comptime Q: type) type {
                 if (hides(k)) {
                     if (try s.hidden(k) == null) switch (k) {
                         inline .closure, .coroutine, .coroutine_closure, .alias => |*v| {
-                            v.args = try solve.concat(s.ts, s.ts.items(v.args), &.{.of(.region, if (w.erased == .universal) try s.term(try s.universal()) else try s.fresh())});
+                            const args = try s.a.alloc(Arg, try s.hiddenCount(s.ts.get(out)));
+                            for (args) |*arg| arg.* = .of(.region, if (w.erased == .universal) try s.term(try s.universal()) else try s.fresh());
+                            v.args = try solve.concat(s.ts, s.ts.items(v.args), args);
                             out = try s.ts.make(k);
                         },
                         else => unreachable,
@@ -279,10 +360,10 @@ pub fn Constraints(comptime Q: type) type {
                 .re_bound => t,
                 else => blk: {
                     var k = s.ts.get(t);
-                    if (try s.hidden(k) != null) switch (k) {
+                    if (try s.hidden(k)) |own_args| switch (k) {
                         inline .closure, .coroutine, .coroutine_closure, .alias => |*v| {
                             const args = s.ts.items(v.args);
-                            v.args = try s.ts.list(args[0 .. args.len - 1]);
+                            v.args = try s.ts.list(args[0 .. args.len - own_args.len]);
                             break :blk try s.erase(try s.ts.make(k));
                         },
                         else => unreachable,
@@ -356,6 +437,14 @@ pub fn Constraints(comptime Q: type) type {
             defer s.guess = before;
             s.guess = true;
             for (try s.all(t)) |p| try s.both(p.node, n);
+        }
+
+        /// As `tie`, for the lifetimes made since `first`.
+        fn tieSince(s: *S, first: Node, t: T, n: Node) !void {
+            const before = s.guess;
+            defer s.guess = before;
+            s.guess = true;
+            for (try s.all(t)) |p| if (p.node >= first) try s.both(p.node, n);
         }
 
         /// A generic type of the owner as something that must outlive.
@@ -515,11 +604,8 @@ pub fn Constraints(comptime Q: type) type {
                     if (v.kind == .projection and s.subjects.contains(try s.erase(t))) return s.edge(try s.subject(t), r);
                     try s.outlive(v.args, r, depth);
                 },
-                .closure => |v| {
-                    // Generics that no capture mentions do not matter.
-                    if (try s.hidden(s.ts.get(t))) |n| try s.edge(n, r);
-                    if (f.has_param) try s.outlive(try fold.subst(s.ts, (try s.q.callable(v.def)).captures, v.args), r, depth);
-                },
+                // Generics that no capture mentions do not matter.
+                .closure => try s.outlive(try s.captured(t), r, depth),
                 else => {
                     var w: Outlive = .{ .s = s, .r = r, .depth = depth };
                     _ = try fold.mapChildren(s.ts, t, &w);
@@ -531,8 +617,7 @@ pub fn Constraints(comptime Q: type) type {
             r: Node,
             depth: usize,
             pub fn visit(w: *Outlive, t: T) anyerror!T {
-                // Captures come erased. Their lump already has the edge.
-                if (t != T.re_erased) try w.s.outlive(t, w.r, w.depth);
+                try w.s.outlive(t, w.r, w.depth);
                 return t;
             }
         };
@@ -855,11 +940,7 @@ pub fn Constraints(comptime Q: type) type {
                 .tuple => |v| v.elems,
                 .array => |v| try s.ts.list(&.{.of(.ty, v.elem)}),
                 .pattern => |v| try s.ts.list(&.{.of(.ty, v.ty)}),
-                .closure => |v| blk: {
-                    const captures = try s.land(try fold.subst(s.ts, (try s.q.callable(v.def)).captures, v.args), .fresh);
-                    try s.tie(captures, try s.hidden(s.ts.get(t)) orelse unknown);
-                    break :blk captures;
-                },
+                .closure => try s.captured(t),
                 else => return,
             };
             for (s.ts.items(list)) |arg| {
@@ -1019,16 +1100,17 @@ pub fn Constraints(comptime Q: type) type {
                     break :blk try s.land(s.ts.get(opened[0].term()).sig.tys, .unknown);
                 },
                 .closure => |v| blk: {
-                    const lump = try s.hidden(s.ts.get(t)) orelse unknown;
+                    const all_of_it = try s.lump(s.ts.get(t)) orelse unknown;
                     const sig = (try s.q.callable(v.def)).signature;
                     const inner = try s.open(try fold.subst(s.ts, sig.sig, v.args), sig.regions, false);
-                    const tys = s.ts.items(s.ts.get(try fold.erase(s.ts, inner)).sig.tys);
+                    const tys = s.ts.items(s.ts.get(inner).sig.tys);
                     const out = try s.a.alloc(Arg, tys.len);
-                    // The body was checked with nothing but its captures in
-                    // the result, and with inputs of any lifetime when general.
+                    // As `signature` checked the body: an unnamed lifetime is the
+                    // lump, except in an input that serves any lifetime.
                     for (tys, out, 1..) |x, *y, i| {
+                        const first = s.nodes;
                         const landed = try s.land(x.term(), .fresh);
-                        if (i == tys.len or sig.regions == 0) try s.tie(landed, lump);
+                        if (i == tys.len or sig.regions == 0) try s.tieSince(first, landed, all_of_it);
                         y.* = .of(.ty, landed);
                     }
                     break :blk try s.ts.list(out);
@@ -1059,7 +1141,7 @@ pub fn Constraints(comptime Q: type) type {
             list: std.ArrayList(Node) = .empty,
             pub fn visit(w: *Lumps, t: T) anyerror!T {
                 const k = w.s.ts.get(t);
-                if (k == .alias) if (try w.s.hidden(k)) |n| try w.list.append(w.s.a, n);
+                if (k == .alias) if (try w.s.lump(k)) |n| try w.list.append(w.s.a, n);
                 return fold.mapChildren(w.s.ts, t, w);
             }
         };
@@ -1121,9 +1203,14 @@ pub fn Constraints(comptime Q: type) type {
                     break :blk items[index].term();
                 },
                 .via => |v| try s.field(v.ty, variant, index, erased),
-                .closure, .coroutine, .coroutine_closure => blk: {
+                .closure => blk: {
+                    const items = s.ts.items(try s.captured(t));
+                    if (index >= items.len) return error.GapRegionField;
+                    break :blk items[index].term();
+                },
+                .coroutine, .coroutine_closure => blk: {
                     const part = try s.land(erased orelse return error.GapRegionField, .fresh);
-                    try s.tie(part, try s.hidden(s.ts.get(t)) orelse unknown);
+                    try s.tie(part, try s.lump(s.ts.get(t)) orelse unknown);
                     break :blk part;
                 },
                 else => return error.GapRegionField,
@@ -1348,23 +1435,49 @@ pub fn Constraints(comptime Q: type) type {
                     const k = s.ts.get(into);
                     try s.sub(try s.operand(op), if (k == .tuple) try s.field(into, 0, @intCast(i), null) else element(k) orelse return error.GapAggregateType);
                 },
-                .closure, .coroutine => {
-                    const lump = try s.hidden(s.ts.get(into)) orelse unknown;
-                    for (ops) |op| {
-                        const t = try s.operand(op);
-                        for (try s.all(t)) |p| {
-                            try s.edge(p.node, lump);
-                            if (p.way == .co) continue;
-                            // The closure can also write there.
-                            const before = s.guess;
-                            defer s.guess = before;
-                            s.guess = true;
-                            try s.edge(lump, p.node);
-                        }
-                    }
+                .closure => |v| {
+                    const mine = try s.hidden(s.ts.get(into)) orelse return error.GapClosureInfo;
+                    for (ops, 0..) |op, i| try s.sub(try s.operand(op), try s.field(into, 0, @intCast(i), null));
+                    const before = s.guess;
+                    defer s.guess = before;
+                    s.guess = true;
+                    const all_of_it = try s.free(mine[mine.len - 1].term());
+                    try s.enclosed(s.ts.get(into));
+                    const needs = s.needs orelse {
+                        for (mine) |arg| try s.both(try s.free(arg.term()), all_of_it);
+                        return;
+                    };
+                    for (needs.get(v.def) orelse return error.GapClosureNeeds) |need| try s.edge(try s.end(mine, need.from), try s.end(mine, need.to));
+                },
+                .coroutine => {
+                    const all_of_it = try s.lump(s.ts.get(into)) orelse unknown;
+                    for (ops) |op| for (try s.all(try s.operand(op))) |p| {
+                        try s.edge(p.node, all_of_it);
+                        if (p.way == .co) continue;
+                        // The coroutine can also write there.
+                        const before = s.guess;
+                        defer s.guess = before;
+                        s.guess = true;
+                        try s.edge(all_of_it, p.node);
+                    };
                 },
                 .raw_ptr => for (ops) |op| try s.lose(&.{ try s.operand(op), into }),
             }
+        }
+
+        fn end(s: *S, mine: []const Arg, x: End) !Node {
+            return switch (x) {
+                .static => static,
+                .shared => |i| s.rigid.items[i].node,
+                .hidden => |i| s.free(mine[i].term()),
+            };
+        }
+        /// A closure sees the generics of the item around it as they are.
+        fn enclosed(s: *S, k: ty.Kind) !void {
+            const args = s.ts.items(k.closure.args);
+            const generic = s.ts.items(s.generic);
+            if (args.len < generic.len) return error.GapClosureGenerics;
+            for (args[0..generic.len], generic) |x, y| if (x.sort != .const_) try s.equate(x.term(), y.term());
         }
 
         fn assign(s: *S, at: usize, dest: g.Place, rv: g.Rvalue) !void {
@@ -1491,9 +1604,9 @@ pub fn Constraints(comptime Q: type) type {
                     if (f.has_param or f.has_alias) s.vague = true;
                     for (try s.all(t)) |p| try s.known.append(s.a, .{ .at = s.at, .from = p.node, .to = r });
                 },
-                // Only what a value captures matters, and the lump is that.
+                // Only what a value captures matters.
                 .closure, .coroutine, .coroutine_closure => {
-                    if (try s.hidden(s.ts.get(t))) |n| try s.known.append(s.a, .{ .at = s.at, .from = n, .to = r });
+                    if (try s.hidden(s.ts.get(t))) |mine| for (mine) |arg| try s.known.append(s.a, .{ .at = s.at, .from = try s.free(arg.term()), .to = r });
                     const f = s.ts.flags(t);
                     if (f.has_param or f.has_alias) s.vague = true;
                 },
@@ -1570,26 +1683,53 @@ pub fn Constraints(comptime Q: type) type {
                 .closure => {
                     // The language hands what fails here to the enclosing body.
                     s.vague = true;
-                    const group = try s.universal();
+                    var group = try s.universal();
                     s.group = group;
-                    for (params, 0..) |t, i| {
-                        if (s.coroutine) {
-                            if (i + 1 == params.len) try s.distinct(t) else try s.tie(t, group);
-                            continue;
+                    if (s.coroutine) {
+                        for (params, 1..) |t, i| if (i == params.len) try s.distinct(t) else try s.tie(t, group);
+                        s.out = .returned;
+                        for (try s.all(ret)) |p| {
+                            try s.edge(p.node, group);
+                            if (p.way != .co) try s.edge(group, p.node);
                         }
-                        if (i == 0) {
-                            const k = s.ts.get(t);
-                            if (k == .ref) try s.distinct(k.ref.region);
-                            try s.tie(if (k == .ref) k.ref.ty else t, group);
-                            continue;
-                        }
-                        if ((try s.q.callable(owner)).signature.regions == 0) try s.tie(t, group) else try s.distinct(t);
+                        return;
                     }
+                    if (params.len == 0) return error.GapRegionSignature;
+                    const k = s.ts.get(params[0]);
+                    if (k == .ref) try s.distinct(k.ref.region);
+                    const self = s.ts.get(if (k == .ref) k.ref.ty else params[0]);
+                    const mine = try s.hidden(self) orelse return error.GapClosureInfo;
+                    try s.enclosed(self);
+                    if (s.needs == null) {
+                        for (mine) |arg| try s.both(try s.free(arg.term()), group);
+                    } else {
+                        s.own_hidden = .{ .start = s.rigid.items.len, .len = mine.len };
+                        for (mine) |arg| {
+                            group = try s.universal();
+                            try s.both(try s.free(arg.term()), group);
+                        }
+                        s.group = group;
+                    }
+                    const sig = (try s.q.callable(owner)).signature;
+                    const late = try s.a.alloc(Arg, sig.regions);
+                    for (late) |*arg| arg.* = .of(.region, try s.term(try s.universal()));
+                    s.late = try s.ts.list(late);
+                    const inner = try fold.open(s.ts, try fold.subst(s.ts, sig.sig, s.generic), s.late);
+                    const tys = s.ts.items(s.ts.get(inner).sig.tys);
+                    if (tys.len != params.len) return error.GapRegionSignature;
+                    for (tys[0 .. tys.len - 1], params[1..]) |x, y| {
+                        const first = s.nodes;
+                        const wanted = try s.land(x.term(), .fresh);
+                        if (sig.regions == 0) try s.tieSince(first, wanted, group) else for (try s.all(wanted)) |p| {
+                            if (p.node >= first) try s.both(p.node, try s.universal());
+                        }
+                        try s.equate(wanted, y);
+                    }
+                    const first = s.nodes;
+                    const wanted = try s.land(tys[tys.len - 1].term(), .fresh);
+                    try s.tieSince(first, wanted, group);
                     s.out = .returned;
-                    for (try s.all(ret)) |p| {
-                        try s.edge(p.node, group);
-                        if (p.way != .co) try s.edge(group, p.node);
-                    }
+                    try s.sub(ret, wanted);
                 },
                 else => {
                     s.out = .returned;
@@ -1655,6 +1795,7 @@ pub fn Constraints(comptime Q: type) type {
             _ = try s.universal();
             // A projection in a local's type needs the bounds.
             try s.bounds();
+            s.shared = s.rigid.items.len;
             s.locals = try s.a.alloc(T, s.b.locals.len);
             for (s.b.locals, s.locals) |l, *t| t.* = try s.land(l.ty, .fresh);
             s.borrows = try s.a.alloc(?Node, s.b.statements.len);

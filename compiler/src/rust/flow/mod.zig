@@ -73,23 +73,53 @@ fn members(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: *co
         .fault => |f| return .{ .fault = f },
         .body => |x| x,
     };
-    const parent = try finish(a, ts, &proved, q, facts);
-    if (parent == .fault or t.closures.len == 0) return parent;
+    if (t.closures.len == 0) return finish(a, ts, &proved, q, facts);
+    // What a closure needs is owed by the body around it, so the inner ones go
+    // first. The outer one still speaks first.
+    var needs: @import("check/constrain.zig").Needs = .empty;
+    facts.needs = &needs;
+    const Child = struct { expr: usize, depth: usize, out: anyerror!Result = error.GapClosureOrder };
+    var inner: std.ArrayList(Child) = .empty;
     for (h.exprs, 0..) |node, i| if (node == .closure) {
-        if (ts.tag(t.expr_ty[i]) == .coroutine) {
-            if (try @import("build/future.zig").block(a, ts, q, h, t, node.closure, edition, inside, facts, children)) |fault| return .{ .fault = fault };
+        var depth: usize = 0;
+        var up = node.closure.def;
+        while (up != h.owner) : (depth += 1) up = q.parent(up) orelse return error.GapClosureInfo;
+        if (ts.tag(t.expr_ty[i]) == .closure) try needs.put(a, node.closure.def, &.{});
+        try inner.append(a, .{ .expr = i, .depth = depth });
+    };
+    const order = try a.alloc(u32, inner.items.len);
+    for (order, 0..) |*slot, i| slot.* = @intCast(i);
+    std.mem.sort(u32, order, inner.items, struct {
+        fn deeper(items: []const Child, x: u32, y: u32) bool {
+            return items[x].depth > items[y].depth;
+        }
+    }.deeper);
+    for (order) |i| {
+        const at = inner.items[i].expr;
+        if (ts.tag(t.expr_ty[at]) == .coroutine) continue;
+        inner.items[i].out = closure(a, ts, q, h, t, at, edition, inside, facts);
+        _ = inner.items[i].out catch |err| if (err == error.OutOfMemory) return err;
+    }
+    const parent = try finish(a, ts, &proved, q, facts);
+    if (parent == .fault) return parent;
+    for (inner.items) |c| {
+        if (ts.tag(t.expr_ty[c.expr]) == .coroutine) {
+            if (try @import("build/future.zig").block(a, ts, q, h, t, h.exprs[c.expr].closure, edition, inside, facts, children)) |fault| return .{ .fault = fault };
             continue;
         }
-        const child = try @import("build/closure.zig").child(a, ts, h, t, i, edition, inside, facts);
-        const inner = switch (try safe.guard(a, ts, q, h.owner, edition, &child)) {
-            .fault => |f| return .{ .fault = f },
-            .body => |x| x,
-        };
-        const out = try finish(a, ts, &inner, q, facts);
+        const out = try c.out;
         if (out == .fault) return out;
         if (children) |list| try list.append(a, out.body);
-    };
+    }
     return parent;
+}
+fn closure(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.Body, t: *const typed.Typed, expr: usize, edition: ids.Edition, overflow: bool, facts: @import("build/facts.zig").Facts) anyerror!Result {
+    const child = try @import("build/closure.zig").child(a, ts, h, t, expr, edition, overflow, facts);
+    const proved = switch (try safe.guard(a, ts, q, h.owner, edition, &child)) {
+        .fault => |f| return .{ .fault = f },
+        .body => |x| x,
+    };
+    return finish(a, ts, &proved, q, facts);
 }
 pub fn lower(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body) !Result {
     return finish(a, ts, b, null, .{});
@@ -118,7 +148,7 @@ pub fn finish(a: std.mem.Allocator, ts: ty.Types, built: *const g.Body, q: anyty
 fn checked(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, q: anytype, facts: @import("build/facts.zig").Facts) !?Fault {
     if (try @import("check/access.zig").check(a, ts, b)) |f| return f;
     if (comptime @TypeOf(q) != @TypeOf(null)) {
-        const proof = try @import("check/loans.zig").prove(a, ts, q, facts.cache orelse return error.MissingSolverCache, b, facts.args, facts.context != null or facts.generator, facts.paid);
+        const proof = try @import("check/loans.zig").prove(a, ts, q, facts.cache orelse return error.MissingSolverCache, b, facts.args, facts.context != null or facts.generator, facts.paid, facts.needs);
         if (proof.loans == .fault) return proof.loans.fault;
         if (proof.lifetimes != .held) if (try lifetimes(a, ts, b, q, facts, proof)) |f| return f;
         if (proof.loans == .gap) return proof.loans.gap;
@@ -132,6 +162,8 @@ fn checked(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, q: anytype, fac
 /// Decides a relation between lifetimes of the caller that did not hold for the body as a whole.
 fn lifetimes(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, q: anytype, facts: @import("build/facts.zig").Facts, proof: @import("check/loans.zig").Proof) !?Fault {
     if (proof.lifetimes == .broken) return proof.fault orelse error.GapRegionConstraint;
+    // The older check does not know the hidden lifetimes of a closure.
+    if (q.kind(b.owner) == .closure) return proof.fault orelse error.GapRegionConstraint;
     // The older check does not know what a path says.
     if (b.written.len != 0) return proof.fault orelse error.GapRegionAnnotation;
     const regions = @import("check/regions.zig");

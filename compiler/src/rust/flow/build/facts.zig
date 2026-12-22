@@ -34,6 +34,7 @@ pub const Facts = struct {
     /// See `check/loans.zig`.
     args: ty.List = .no_args,
     paid: ?*@import("../check/constrain.zig").Paid = null,
+    needs: ?*@import("../check/constrain.zig").Needs = null,
     part: Part = .whole,
     captured: []const typed.Capture = &.{},
     mutable: []const bool = &.{},

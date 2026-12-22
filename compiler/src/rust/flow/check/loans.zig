@@ -211,6 +211,8 @@ fn Analysis(comptime Q: type) type {
         /// The loans at or below each path.
         under: []u32 = &.{},
         below: std.ArrayList(Link) = .empty,
+        /// What this closure hands to the body around it.
+        needs: std.array_hash_map.Auto(constrain.Need, void) = .empty,
 
         // While a block runs forward.
 
@@ -610,7 +612,7 @@ fn Analysis(comptime Q: type) type {
         }
         /// The constraint that let `from` into `to`.
         fn blame(s: *S, code: @FieldType(Fault, "code"), from: Node, to: Node) !void {
-            if (s.fault != null or s.c.vague) return;
+            if (s.fault != null or s.c.vague and code != .thread_borrow) return;
             const by = try s.a.alloc(u32, s.c.nodes);
             @memset(by, none);
             var queue: std.ArrayList(Node) = .empty;
@@ -635,6 +637,23 @@ fn Analysis(comptime Q: type) type {
             return s.promised[i * s.span ..][0..s.span];
         }
 
+        /// Whether the body around this closure can prove it instead.
+        fn owe(s: *S, from: usize, to: usize) !bool {
+            if (s.c.own_hidden.len == 0) return false;
+            const x = s.outside(from) orelse return false;
+            const y = s.outside(to) orelse return false;
+            try s.needs.put(s.a, .{ .from = x, .to = y }, {});
+            return true;
+        }
+        /// What the body around this closure calls rigid `i`.
+        fn outside(s: *S, i: usize) ?constrain.End {
+            const own = s.c.own_hidden;
+            if (i == s.c.rigid.items.len) return .static;
+            if (s.c.rigid.items[i].node == constrain.unknown) return null;
+            if (i < s.c.shared) return .{ .shared = @intCast(i) };
+            return if (i >= own.start and i < own.start + own.len) .{ .hidden = @intCast(i - own.start) } else null;
+        }
+
         /// Whether each lifetime of the caller got only what may outlive it.
         fn holdsAll(s: *S) !bool {
             const rigid = s.c.rigid.items;
@@ -645,6 +664,7 @@ fn Analysis(comptime Q: type) type {
                     const bit = loans + j;
                     if (got[bit / 64] >> @truncate(bit) & 1 == 0) continue;
                     if (s.promise(i)[j / 64] >> @truncate(j) & 1 != 0) continue;
+                    if (try s.owe(j, i)) continue;
                     const to: constrain.Rigid = if (i == rigid.len) .{ .node = constrain.static } else rigid[i];
                     if (!rigid[j].placeholder and !to.placeholder) try s.blame(if (rigid[j].thread) .thread_borrow else .lifetime, rigid[j].node, to.node);
                     return false;
@@ -1202,6 +1222,7 @@ fn Analysis(comptime Q: type) type {
             try s.add(s.c.returned.items);
             if (proof.lifetimes == .held and !try s.holdsAll()) proof.lifetimes = .returned;
             proof.fault = s.fault;
+            if (s.c.own_hidden.len != 0) try s.c.needs.?.put(s.a, s.b.owner, s.needs.keys());
             return proof;
         }
     };
@@ -1228,7 +1249,7 @@ fn apart(x: g.Projection, y: g.Projection) bool {
 
 /// `args` instantiate the owner; `paid` gets the outlives predicates that the
 /// constraints cover, and is null when the body owes none.
-pub fn prove(a: A, types: ty.Types, q: anytype, cache: *solve.Cache, b: *const g.Body, args: ty.List, coroutine: bool, paid: ?*constrain.Paid) !Proof {
+pub fn prove(a: A, types: ty.Types, q: anytype, cache: *solve.Cache, b: *const g.Body, args: ty.List, coroutine: bool, paid: ?*constrain.Paid, needs: ?*constrain.Needs) !Proof {
     var ts = types;
     if (ts.local == null) {
         ts.local = try a.create(ty.Types.Local);
@@ -1242,7 +1263,7 @@ pub fn prove(a: A, types: ty.Types, q: anytype, cache: *solve.Cache, b: *const g
         .q = q,
         .b = b,
         .shapes = .{ .a = a, .ts = ts, .b = b },
-        .c = .{ .a = a, .ts = ts, .q = q, .cache = cache, .b = b, .at = b.blocks[0].origin, .args = args, .coroutine = coroutine, .paid = paid, .table = .init(a, ts) },
+        .c = .{ .a = a, .ts = ts, .q = q, .cache = cache, .b = b, .at = b.blocks[0].origin, .args = args, .coroutine = coroutine, .paid = paid, .needs = needs, .table = .init(a, ts) },
         .blocks = blocks,
         .at = b.blocks[0].origin,
     };
