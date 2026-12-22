@@ -22,3 +22,23 @@ with tempfile.TemporaryDirectory() as root:
             assert proc.returncode == 0, proc.stderr
             assert subprocess.check_output([target], text=True).strip() == result, source
         print(source, "E%04d" % int(code) if int(code) else result)
+
+    # Match the parameter identities and both exits in the cleanup graph test.
+    drop_source = """
+struct Marker(u8);
+impl Drop for Marker {
+    fn drop(&mut self) { print!("{}", self.0); }
+}
+fn f(_a: Marker, _b: Marker, value: i32) -> i32 { value + 2 }
+fn main() {
+    assert_eq!(f(Marker(1), Marker(2), 1), 3);
+    print!(" ");
+    std::panic::set_hook(Box::new(|_| {}));
+    assert!(std::panic::catch_unwind(|| f(Marker(1), Marker(2), i32::MAX)).is_err());
+}
+"""
+    subprocess.run(["rustc", "--edition=2024", "-Coverflow-checks=yes", "-Cpanic=unwind",
+                    "-", "-o", target], input=drop_source, text=True, check=True)
+    order = subprocess.check_output([target], text=True)
+    assert order == "21 21", order
+    print("parameter destruction on return and unwind", order)
