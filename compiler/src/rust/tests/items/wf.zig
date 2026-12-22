@@ -20,6 +20,52 @@ fn table(cases: []const struct { []const u8, ?[]const u8 }) !void {
     }
 }
 
+// Every row was run through rustc.
+test "rust.items a lifetime of a binder that its result names is one that its inputs decide" {
+    const more = " #[rustc_builtin_macro(define_opaque)] macro define_opaque($t:tt){} trait N<Y>{type O;} struct V<T>(T); impl<T,Y> N<Y> for V<T>{type O=u8;}" ++
+        " type Ty<'a>=impl Sized; #[define_opaque(Ty)] fn de<'a>(s:&'a u8)->Ty<'a>{s} ";
+    const cases = [_]struct { []const u8, ?[]const u8 }{
+        .{ "type C=for<'a> fn()->&'a u8;", "E0581" },
+        .{ "type C=for<'a> fn(&'a u8)->&'a u8;", null },
+        .{ "type C=for<'a> fn(<V<&'a u8> as N<u8>>::O)->&'a u8;", "E0581" },
+        .{ "type C=fn(<V<&u8> as N<u8>>::O)->&u8;", "E0581" },
+        .{ "type C=for<'a> fn()->for<'b> fn(&'a u8,&'b u8);", "E0581" },
+        .{ "type C=for<'a> fn()->for<'b> fn(&'b u8)->&'b u8;", null },
+        .{ "type C=for<'a> fn(for<'b> fn(&'a u8,&'b u8))->&'a u8;", null },
+        .{ "type C=for<'a> fn(fn(&'a u8))->fn()->&'a u8;", null },
+        .{ "type C=for<'a> fn()-><V<&'a u8> as N<u8>>::O;", "E0581" },
+        .{ "type C=for<'a> fn(E<'a>)->&'a u8; type E<'a>=u8;", "E0581" },
+        .{ "type C=for<'a> fn(E<'a>)->&'a u8; type E<'a>=&'a u8;", null },
+        .{ "type C=for<'a> fn()->Ty<'a>;", "E0581" },
+        .{ "type C=for<'a> fn(Ty<'a>)->&'a u8;", "E0581" },
+        .{ "fn f(x:&dyn for<'a> N<u8,O=&'a u8>){}", "E0582" },
+        .{ "fn f(x:&dyn for<'a> N<&'a u8,O=&'a u8>){}", null },
+        .{ "fn f<T:for<'a> N<u8,O=&'a u8>>(){}", "E0582" },
+        .{ "fn f<T>() where for<'a> &'a T:N<u8,O=&'a u8>{}", null },
+        .{ "fn f<T>() where for<'a> T:N<u8,O=&'a u8>{}", "E0582" },
+        .{ "fn f<T:for<'a> N<Ty<'a>,O=&'a u8>>(){}", "E0582" },
+        .{ "fn f<T:for<'a> N<&'a u8,O:N<u8,O=&'a u8>>>(){}", "E0582" },
+        .{ "fn f<T:for<'a> G<X<'a>=&'a u8>>(){} trait G{type X<'a>;}", null },
+        .{ "fn f<T:H<O=u8>>(){} trait H:for<'a> N<&'a u8>{}", null },
+        .{ "fn f(x:<V<&u8> as N<u8>>::O)->&u8{loop{}}", null },
+        .{ "fn f<'a>(x:<V<&'a u8> as N<u8>>::O)->&'a u8{loop{}}", null },
+        .{ "fn f(x:Ty<'_>)->&u8{loop{}}", "E0581" },
+        .{ "fn f<'a>(x:Ty<'a>)->&'a u8{loop{}}", "E0581" },
+        .{ "fn f<'a>(x:Ty<'a>,y:&'a u8)->&'a u8{loop{}}", null },
+        .{ "fn f<'a>(x:u8)->Ty<'a>{loop{}}", null },
+        .{ "fn f(x:Ty<'_>)->Ty<'_>{x}", "E0581" },
+        .{ "fn f(x:Ty<'_>)->u8{1}", null },
+        .{ "fn f(x:E<'_>)->&u8{loop{}} type E<'a>=(u8,Ty<'a>);", "E0581" },
+        .{ "fn f(x:E<'_>)->&u8{loop{}} type E<'a>=(&'a u8,Ty<'a>);", null },
+        .{ "fn f<T>(x:Ub<T>){} type Ub<T:A>=impl Sized; #[define_opaque(Ub)] fn e<T:A>()->Ub<T>{1u8}", "E0277" },
+        .{ "fn f<T:A>(x:Ub<T>){} type Ub<T:A>=impl Sized; #[define_opaque(Ub)] fn e<T:A>()->Ub<T>{1u8}", null },
+    };
+    for (cases) |case| {
+        const use = if (std.mem.startsWith(u8, case[0], "type C=")) " fn u(x:C){}" else "";
+        try table(&.{.{ try std.mem.concat(std.heap.page_allocator, u8, &.{ more, case[0], use }), case[1] }});
+    }
+}
+
 test "rust.items a method of an impl serves wherever the trait's is called" {
     const more = "struct Co<'a,T>(&'a T); struct In<'a>(&'a mut &'a u8,fn(&'a u8)->&'a u8); struct W<'a>(&'a u8); trait P{type V;} trait Mk<'a>{type V;} #[lang=\"send\"] unsafe auto trait Send{} enum Option<T>{None,Some(T)} ";
     // Every verdict is rustc's, and every code but the one for `+'static`, which it calls E0477.
