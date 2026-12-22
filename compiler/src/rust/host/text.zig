@@ -242,7 +242,7 @@ const Printer = struct {
                         .brace => .{ @as(S, if (g.stream == null) "{" else "{ "), @as(S, if (g.stream == null) "}" else " }") },
                         .paren => .{ @as(S, "("), @as(S, ")") },
                         .bracket => .{ @as(S, "["), @as(S, "]") },
-                        .none => .{ @as(S, ""), @as(S, "") },
+                        .none, .fragment => .{ @as(S, ""), @as(S, "") },
                     };
                     try p.push(left);
                     if (g.stream) |inner| try p.sequence(@backingInt(inner), depth + 1);

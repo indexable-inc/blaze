@@ -2,8 +2,9 @@
 //! by number, and each program counts its own, so a record holds what it needs by name. `Queue.adopt`
 //! gives each need its number in the program, and `link` writes the numbers into a copy of the code.
 //!
-//! `ty.Home` of its name says who can have an instance: every program on the library, or those that share the
-//! crates they depend on (`Common`). An impl of another crate has to name a type or trait of its own, so it
+//! The layer of its name (`ty.Global.layers`) says who can have an instance: every program on that layer. A layer
+//! is a database that programs lie on, of this process or from an image, or the `Common` of programs that have
+//! some crates of their own in common. An impl of another crate has to name a type or trait of its own, so it
 //! answers no question about these. What a program can still choose is who defines a foreign or weak declaration:
 //! `Need.demanded` asks the program.
 const std = @import("std");
@@ -62,7 +63,7 @@ pub const Asks = struct {
 
 /// A thing that a program has to have before it links the record.
 pub const Need = union(enum) {
-    /// An instance that the library owns too. `key` is what `Dispatch.resolve` found.
+    /// An instance of this layer or a lower one. `key` is what `Dispatch.resolve` found.
     function: Callee,
     /// The program finds out what runs under this name. Code depends on the form alone.
     demanded: struct { callee: Callee, symbol: bool },
@@ -124,6 +125,9 @@ pub const Failure = struct {
 
 pub const Record = struct {
     needs: []const Need,
+    /// The most goals that were open at once while this was made, at `recursion.default`. What the lane knew already
+    /// is not in it, so two that are equal can differ here.
+    deepest: usize = 0,
     result: union(enum) {
         /// Null where nobody keeps code.
         code: ?Code,
@@ -138,12 +142,12 @@ pub const Options = struct {
     panic: Panic,
     target: ?ssa.convention.Target,
     code: bool,
-    /// `DB.obligations`. The library's own bodies never have them.
+    /// `DB.obligations` of the layer. The library's own bodies never have them.
     obligations: bool = false,
 };
 
-/// Whose records `ty.Global.deps` names. The crates in it keep their numbers as long as it is used, and a program
-/// that gives a number to something else has it in `ty.Global.roots`.
+/// The layer below programs of one process, each with a database of its own. The crates in it keep their numbers as
+/// long as it is used, and a program that gives a number to something else has it in its own layer.
 pub const Common = struct {
     pub const Numbers = ty.Global.Numbers;
     /// Of every `Common` in the process, so that old ones count until their last program ends.
@@ -179,32 +183,36 @@ pub const Common = struct {
 
     /// Null where `db` cannot share: a crate above the library has language items.
     fn open(db: *DB, options: Options) !?*Variant {
-        const c: *Common = @ptrCast(@alignCast(db.deps.store orelse return null));
-        if (hasLangs(db)) return null;
+        const c: *Common = @ptrCast(@alignCast(db.common orelse return null));
+        if (hasLangs(db, db.base orelse return null)) return null;
         return c.store.variant(null, c, c.arena.allocator(), options);
     }
 };
 
-/// A queue's access to the records of one home.
+/// A queue's access to the records of one layer.
 pub const Source = struct {
     variant: *Variant,
     lane: ?*Lane = null,
 
-    /// By `at`. `clash`: two crates of the program have one identity, which `TypeId` refuses, so nothing is shared
-    /// with a program that has only one of them.
-    pub fn all(db: *DB, options: Options, clash: bool) ![2]?Source {
-        const own: Options = .{ .panic = options.panic, .target = options.target, .code = options.code };
-        const library = try Store.open(db, own);
-        const deps = if (clash) null else try Common.open(db, options);
-        return .{ if (library) |v| .{ .variant = v } else null, if (deps) |v| .{ .variant = v } else null };
-    }
+    /// By layer. There is none for that of the program itself.
+    pub const All = [@typeInfo(@FieldType(ty.Global, "layers")).array.len]?Source;
 
-    pub fn at(key: T) ?usize {
-        return switch (ty.Home.of(key)) {
-            .library => 0,
-            .deps => 1,
-            .own => null,
+    /// `options` are those of `db`. `clash`: two crates of the program have one identity, which `TypeId` refuses, so
+    /// only the library is shared with a program that has one of them.
+    pub fn all(db: *DB, options: Options, clash: bool) !All {
+        var out: All = @splat(null);
+        var below = db.base;
+        while (below) |base| : (below = base.base) {
+            const layer = base.types.global.own;
+            if (clash and layer != 0) continue;
+            var own = options;
+            own.obligations = base.obligations;
+            if (try Store.open(db, base, own)) |v| out[layer] = .{ .variant = v };
+        }
+        if (!clash) if (try Common.open(db, options)) |v| {
+            out[db.types.global.own - 1] = .{ .variant = v };
         };
+        return out;
     }
 
     pub fn find(s: *Source, queue: *Queue, key: T) !*const Record {
@@ -225,22 +233,20 @@ pub const Source = struct {
     }
 };
 
-/// A crate above the library then answers for the library too.
-fn hasLangs(db: *const DB) bool {
-    const base = db.base orelse return true;
+/// Whether a crate above `base` has language items. It then answers for `base` too.
+fn hasLangs(db: *const DB, base: *const DB) bool {
     for (db.crates[base.crates.len..]) |crate| if (crate.langItems().len != 0) return true;
     return false;
 }
 
-/// All records of one library, or of one `Common`.
+/// All records of one layer.
 pub const Store = struct {
     pub const unsaved = .{"lock"};
     lock: Lock = .{},
     variants: std.ArrayList(*Variant) = .empty,
 
-    fn open(db: *DB, options: Options) !?*Variant {
-        if (hasLangs(db)) return null;
-        const base = db.base.?;
+    fn open(db: *const DB, base: *DB, options: Options) !?*Variant {
+        if (hasLangs(db, base)) return null;
         base.lock.lock();
         const self: *Store = if (base.instances.store) |p| @ptrCast(@alignCast(p)) else blk: {
             errdefer base.lock.unlock();
@@ -283,7 +289,7 @@ pub const Variant = struct {
     pub const unsaved = .{ "common", "lock", "idle", "fresh" };
     /// Holds the records. Every thread allocates here.
     a: A,
-    /// The library whose records these are, or null for those of `common`.
+    /// The database whose records these are, or null for those of `common`.
     db: ?*DB,
     common: ?*Common = null,
     options: Options,
@@ -326,12 +332,12 @@ pub const Variant = struct {
             if (!slot.found_existing) {
                 slot.value_ptr.* = own;
                 _ = v.fresh.fetchAdd(1, .monotonic);
-                // The image of the library lacks it.
+                // The image of the layer lacks it.
                 if (v.db) |db| _ = db.memo.bodies.fetchAdd(1, .monotonic);
             }
             break :new slot.value_ptr.*;
         };
-        if (std.debug.runtime_safety) std.debug.assert(known.result == .private or record.result == .private or deep(known.*, record.*));
+        if (std.debug.runtime_safety) std.debug.assert(known.result == .private or record.result == .private or (deep(known.needs, record.needs) and deep(known.result, record.result)));
         return known;
     }
 
@@ -355,8 +361,8 @@ pub const Variant = struct {
     }
 };
 
-/// Makes records. It is a program without a root. For the library it has only the library's crates, and serves many
-/// programs. For `Common` it runs on the database of the one program that made it.
+/// Makes records. It is a program without a root. For a layer with a database it has only the crates of that, and
+/// serves many programs. For `Common` it runs on the database of the one program that made it.
 pub const Lane = struct {
     variant: *Variant,
     /// The memory of the program whose lane this is, for records that nobody else gets.
@@ -377,6 +383,7 @@ pub const Lane = struct {
         l.scratch = .init(backing);
         l.worker = db.worker(db.a, try db.memo.join());
         l.worker.query_scratch = backing;
+        l.worker.program_limit = @import("../recursion.zig").default;
         try l.start();
     }
 
@@ -402,7 +409,7 @@ pub const Lane = struct {
         l.arena.deinit();
     }
 
-    /// The record of `key`, an instance that the library owns.
+    /// The record of `key`, an instance of the layer.
     pub fn make(l: *Lane, key: T) anyerror!*const Record {
         const queue = &l.queue;
         const q = &l.worker;
@@ -414,6 +421,7 @@ pub const Lane = struct {
         l.asks.list.clearRetainingCapacity();
         l.asks.roots.clearRetainingCapacity();
         q.faults.clearRetainingCapacity();
+        q.deepest = 0;
         l.out.fault = null;
         l.out.step = null;
         l.out.member = "";
@@ -436,7 +444,7 @@ pub const Lane = struct {
         };
         if (failure) |err| if (err == error.OutOfMemory) return error.OutOfMemory;
         var w: Writer = .{ .a = l.scratch.allocator(), .queue = queue };
-        const record: Record = if (queue.outside) private else blk: {
+        var record: Record = if (queue.outside) private else blk: {
             w.collect(&l.asks) catch |err| if (err == error.OutsideRecord) break :blk private else return err;
             if (failure) |err| break :blk .{ .needs = w.needs.items, .result = .{ .failed = .{
                 .err = err,
@@ -444,14 +452,17 @@ pub const Lane = struct {
                 .text = l.out.fault,
                 .member = l.out.member,
                 .constant = l.out.constant,
-                .fault = if (q.faults.items.len != 0) q.faults.items[0] else if (err != error.Reported) null else if (q.trail.items.len != 0) q.trail.items[0] else q.why,
+                .fault = q.behind(err),
             } } };
             const done = made.?;
             if (!l.variant.options.code) break :blk .{ .needs = w.needs.items, .result = .{ .code = null } };
             const written = w.code(done.id, done.function) catch |err| if (err == error.OutsideRecord) break :blk private else return err;
             break :blk .{ .needs = w.needs.items, .result = .{ .code = written } };
         };
-        const own = l.variant.db == null and !reaches(l.queue.ts.global, record);
+        record.deepest = q.deepest;
+        // An impl for a type that is refused could be one for any type. So a program can fail because of a crate that
+        // the next one lacks, and nothing in the record names it.
+        const own = l.variant.db == null and (record.result == .failed or !reaches(l.queue.ts.global, record));
         return l.variant.publish(key, if (own) &private else &record, l.keep);
     }
     const private: Record = .{ .needs = &.{}, .result = .private };
@@ -642,8 +653,8 @@ const Writer = struct {
 /// own crate changes the answer, and then the record is the program's.
 fn reaches(global: *const ty.Global, x: anytype) bool {
     const V = @TypeOf(x);
-    if (V == T) return ty.Home.of(x) != .own;
-    if (V == ids.Def) return global.home(x) != .own;
+    if (V == T) return ty.layerOf(x) != global.own;
+    if (V == ids.Def) return global.layerOfDef(x) != global.own;
     if (V == ssa.Function) return true;
     switch (@typeInfo(V)) {
         .pointer => |p| if (p.size == .slice) {

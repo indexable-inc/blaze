@@ -1780,6 +1780,24 @@ test "rust.flow a reference has an auto trait for the lifetimes that its target 
     });
 }
 
+test "rust.flow a closure whose result waits for a projection under the goal's binder" {
+    const more = " struct Ca<'a>(&'a u8); trait Dr{type T;} struct Bx<V>(V); impl<V> Dr for Bx<V>{type T=V;} trait Yo<'a>{type O;} impl<'a> Yo<'a> for Ca<'static>{type O=Ca<'a>;} struct Yk<Y,K>(Y,K);" ++
+        " fn at<Y:for<'a> Yo<'a>,K:Dr,F:for<'d> FnOnce(&'d <K as Dr>::T)-><Y as Yo<'d>>::O>(k:K,f:F)->Yk<Y,K>{loop{}} fn mk<'a>(x:&'a u8)->Ca<'a>{Ca(x)}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(k:Bx<u8>)->Yk<Ca<'static>,Bx<u8>>{let r=at(k,|x|mk(x));r}" ++ more, 0 },
+        .{ "fn f<'l>(k:Bx<u8>,o:&'l u8)->Yk<Ca<'static>,Bx<u8>>{let r=at(k,|x|mk(o));r}" ++ more, 1 },
+    });
+}
+
+test "rust.flow an impl's parameter that only a projection's value names" {
+    const more = " struct P2<P,Q>(P,Q); struct Bx<'a>(&'a u8); trait Into<T>{} trait Bd{type E;fn g(&self){}} trait Dc{type I;} struct G<T>(T); struct W<M:Dc>(M); impl<T:Bd> Dc for G<T>{type I=P2<T,T::E>;}" ++
+        " impl<T,M> Bd for W<M> where T:Bd,T::E:Into<Bx<'static>>,M:Dc<I=P2<T,T::E>>{type E=u8;}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a,T:Bd>(x:&'a W<G<T>>)->&'a W<G<T>> where T::E:Into<Bx<'static>>{x.g();x}" ++ more, 0 },
+        .{ "fn f<'a,T:Bd>(x:&'a W<G<T>>)->&'static W<G<T>> where T::E:Into<Bx<'static>>{x.g();x}" ++ more, 1 },
+    });
+}
+
 test "rust.flow a nested type costs one proof for each level" {
     const m = " struct L<'a>(&'a i32); struct Cn<X,Y>(X,Y); trait It{type I;} impl<'a> It for L<'a>{type I=&'a i32;} impl<X:It,Y:It<I=X::I>> It for Cn<X,Y>{type I=X::I;} fn nx<T:It>(t:T)->T::I{loop{}}";
     const deep = comptime blk: {
@@ -2094,6 +2112,29 @@ test "rust.flow an object owes the bounds of the items that it lists" {
         .{ "fn f(p:&mut dyn Pa<U=Bx<dyn Un>>)->u8 {p.go()} trait Un:'static{} struct Bx<T:?S>(*const T); impl Un for Bx<dyn Un>{} trait Pa{type U:Un; fn go(&mut self)->u8;}", 0 },
         .{ "fn f<'a>(p:&mut dyn Pa<U=&'a u8>)->u8 {p.go()} trait Un{} impl<'a> Un for &'a u8{} trait Pa{type U:Un; fn go(&mut self)->u8;}", 0 },
         .{ "fn f<'a>(p:&mut dyn Pa<U=&'a u8>)->u8 {p.go()} trait Un{} impl Un for &'static u8{} trait Pa{type U:Un; fn go(&mut self)->u8;}", 1 },
+    });
+}
+
+test "rust.flow an auto trait holds by an impl for a type that an item lists" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f() {is::<L>()} trait Any{} auto trait Sy{} trait K{type T:?S;} struct L(Au<L>); struct P<T:?S>(*const T); struct Au<X:K>(P<X::T>); impl K for L{type T=dyn Any;} impl Sy for P<dyn Any>{} fn is<T:Sy>(){}", 0 },
+        .{ "fn f() {is::<&mut L>()} trait Any{} auto trait Sy{} trait K{type T:?S;} struct L(Au<L>); struct P<T:?S>(*const T); struct Au<X:K>(P<X::T>); impl K for L{type T=dyn Any;} impl Sy for P<dyn Any>{} fn is<T:Sy>(){}", 0 },
+        .{ "fn f() {is::<L>()} trait Any{} auto trait Sy{} trait K{type T:?S;} struct L(Au<L>); struct P<T:?S>(*const T); struct Au<X:K>(P<X::T>); impl K for L{type T=<u8 as K>::T;} impl K for u8{type T=dyn Any;} impl Sy for P<dyn Any>{} fn is<T:Sy>(){}", 0 },
+        .{ "fn f<'a>(x:&'a u8) {is(L(x,Au(P(&raw const x))))} auto trait Sy{} trait K{type T;} struct L<'a>(&'a u8,Au<L<'a>>); struct P<T>(*const T); struct Au<X:K>(P<X::T>); impl<'a> K for L<'a>{type T=&'a u8;} impl Sy for P<&'static u8>{} fn is<T:Sy>(_:T){}", 1 },
+    });
+}
+
+test "rust.flow an auto trait holds whatever the item of a generic type is" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a,T:K<'a>>(x:&'a u8,y:T::E) {is::<L<T::E>>(L(y))} auto trait Sy{} trait K<'a>{type E:Sy;} struct L<T>(T); fn is<T:Sy>(_:T){}", 0 },
+        .{ "fn f<'a,T:K<'a>>(x:&'a u8,y:L<&'a dyn OfSy<O=T::E>>) {is(y)} auto trait Sy{} trait OfSy:Sy{type O;} trait K<'a>{type E:Sy;} impl<'x,T:Sy+?S> Sy for &'x T{} struct L<T>(T); fn is<T:Sy>(_:T){}", 0 },
+    });
+}
+
+test "rust.flow a size can rest on an impl for one lifetime" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(n:u8)->Rs<P<&'static u8>> {Rs::No(n)} enum Rs<T>{Ok(T),No(u8)} trait Bk{type T;} impl Bk for &'static u8{type T=Self;} struct P<B:Bk>{t:B::T}", 0 },
+        .{ "fn f(n:u8)->Rs<P<&'static u8>> {Rs::No(n)} enum Rs<T>{Ok(T),No(u8)} trait Bk{type T;} impl Bk for &'static u8{type T=Self;} struct P<B:Bk>{b:B,t:Q<B>} struct Q<B:Bk>{t:B::T}", 0 },
     });
 }
 
@@ -2600,8 +2641,8 @@ fn outcome(comptime execute: bool, a: A, ts: ty.Types, symbols: anytype, text: [
     if (out == .fault) return .{ .fault = @backingInt(out.fault.code) };
     if (execute) return .{ .value = try eval(a, ts, &out.body, &.{}) };
     var made: usize = 0;
-    // The machine of a coroutine is two bodies.
-    for (r.checked.closures) |c| made += if (c.coroutine == null) 1 else 2;
+    // The machine of a coroutine is two bodies. An async closure has the one that makes its future too.
+    for (r.checked.closures) |c| made += (if (c.coroutine == null) @as(usize, 1) else 2) + 2 * c.task.len;
     if (made != r.children.len) return error.MissingChild;
     if (r.children.len != 0 and (r.checked.closures[0].def != r.children[0].owner or r.children[0].phase != .lowered)) return error.WrongChild;
     return .accepted;

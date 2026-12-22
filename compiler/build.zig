@@ -9,15 +9,6 @@ pub const build = if (zig.major == 0 and zig.minor == 17) buildBlaze else @compi
     .{ zig.major, zig.minor, zig.patch },
 ));
 
-/// The name prefixes of the correctness suite, one to a line. `tools/fast.sh test gate` reads it too.
-const gate_tests: []const []const u8 = blk: {
-    var names: []const []const u8 = &.{};
-    var lines = std.mem.tokenizeAny(u8, @embedFile("gate_tests.txt"), "\r\n");
-    @setEvalBranchQuota(10_000);
-    while (lines.next()) |line| names = names ++ .{line};
-    break :blk names;
-};
-
 fn buildBlaze(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -158,10 +149,9 @@ fn buildBlaze(b: *std.Build) void {
             .link_libc = true,
         });
         check.dependOn(&b.addTest(.{ .name = name, .root_module = tests }).step);
-        // Zig discovers tests in transitive imports too. Scope full runs by
-        // namespace so shared code does not run hardware tests in the PR gate.
+        // Without a filter test_runner.zig leaves the hardware tests out.
         const correctness = comptime std.mem.eql(u8, step, "test");
-        const selected: []const []const u8 = if (filters.len != 0) filters else if (correctness) gate_tests else &.{ "accel.", "codegen.sfi.", "codegen.neon_kernels", "store benchmark" };
+        const selected: []const []const u8 = if (filters.len != 0 or correctness) filters else &.{ "accel.", "codegen.sfi.", "codegen.neon_kernels", "store benchmark" };
         const binary = b.addTest(.{
             .name = name,
             .root_module = tests,

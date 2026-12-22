@@ -25,6 +25,14 @@ pub const Spent = struct {
     }
 };
 
+fn owned(a: A, options: graph.Options) !graph.Options {
+    var out = options;
+    const features = try a.alloc(S, options.features.len);
+    for (features, options.features) |*to, from| to.* = try a.dupe(u8, from);
+    out.features = features;
+    return out;
+}
+
 /// What makes a task one: a program, and for a script also the system that it is told. A plan for another system can
 /// need one script for both, for a crate that a macro uses too.
 fn taskKey(unit: Unit, id: [32]u8) ![32]u8 {
@@ -45,8 +53,8 @@ const Item = struct {
     /// Where it was seen first, and as which unit there.
     root: S,
     unit: usize,
-    /// The triple that the root is built for.
-    target: S,
+    /// With which the root is planned. `unit` is a place in that plan and in no other.
+    options: graph.Options,
     /// Tasks before it whose outputs it needs.
     needs: []const u32,
     roots: usize = 0,
@@ -81,7 +89,7 @@ pub const Queue = struct {
     settled: usize = 0,
     said: u64 = 0,
 
-    pub fn add(q: *Queue, a: A, cache: *host.Cache, root: S, target: S, units: []const Unit, needed: []const bool, macros: bool) !void {
+    pub fn add(q: *Queue, a: A, cache: *host.Cache, root: S, options: graph.Options, units: []const Unit, needed: []const bool, macros: bool) !void {
         const need = try host.Cache.required(a, units, needed);
         var planner = host.modules.Planner{ .a = a, .io = q.io, .cache = cache };
         const ids = try a.alloc([32]u8, units.len);
@@ -107,7 +115,7 @@ pub const Queue = struct {
                 defer only[i] = false;
                 var needs: std.ArrayList(u32) = .empty;
                 for (try host.Cache.required(a, units, only), 0..) |up, k| if (up and k != i and units[k].target.kind == .build) try needs.append(q.a, task[k].?);
-                g.value_ptr.* = .{ .name = try std.fmt.allocPrint(q.a, "{s}{s}-{s}", .{ if (unit.target.kind == .build) "" else "the macros of ", unit.package.name, unit.package.version }), .root = try q.a.dupe(u8, root), .unit = i, .target = target, .needs = needs.items };
+                g.value_ptr.* = .{ .name = try std.fmt.allocPrint(q.a, "{s}{s}-{s}", .{ if (unit.target.kind == .build) "" else "the macros of ", unit.package.name, unit.package.version }), .root = try q.a.dupe(u8, root), .unit = i, .options = try owned(q.a, options), .needs = needs.items };
             }
             g.value_ptr.roots += 1;
             try mine.append(q.a, @intCast(g.index));
@@ -162,7 +170,7 @@ pub const Queue = struct {
             }
             const item = q.items.values()[i];
             const answer = blk: {
-                child.?.stdin.?.writeStreamingAll(q.io, try std.fmt.allocPrint(a, "{f}\n", .{std.json.fmt(.{ .root = item.root, .unit = item.unit, .target = item.target }, .{})})) catch break :blk null;
+                child.?.stdin.?.writeStreamingAll(q.io, try std.fmt.allocPrint(a, "{f}\n", .{std.json.fmt(.{ .root = item.root, .unit = item.unit, .options = item.options }, .{})})) catch break :blk null;
                 break :blk from.interface.takeDelimiter('\n') catch null;
             };
             if (answer) |line| {

@@ -268,10 +268,10 @@ test "rust.mono bounded parallel scoring retains only reached instances" {
     try t.expectEqual(11, coverage.done.items.len);
     var refused: usize = 0;
     for (coverage.failures.items) |f| {
-        if (std.mem.eql(u8, f.reason, @errorName(error.Reported))) {
+        if (f.why) |why| {
             // Its code met the refused field after the queries had run.
             refused += 1;
-            try t.expectEqualStrings("E0107", f.why.?.reason);
+            try t.expectEqualStrings("E0107", why.reason);
         } else try t.expectEqualStrings(coverage.failures.items[0].reason, f.reason);
     }
     try t.expectEqual(1, refused);

@@ -8,6 +8,7 @@ const std = @import("std");
 const general = @import("../fast/general.zig").general;
 const dense = @import("../store/dense.zig");
 const Lock = @import("../fast/sync.zig").Lock;
+const Arena = @import("../fast/arena.zig");
 const A = std.mem.Allocator;
 const Atomic = std.atomic.Value;
 
@@ -48,7 +49,7 @@ pub fn Interner(comptime T: type, comptime known: []const []const T, comptime sh
         };
         const Padded = struct { shard: Shard align(std.atomic.cache_line) = .{} };
 
-        arena: std.heap.ArenaAllocator,
+        arena: Arena,
         next_chunk: Atomic(u32) = .init(1),
         shards: [1 << shard_bits]Padded = @splat(.{}),
         chunks: [max_chunks]Atomic(?[*]u32) = @splat(.init(null)),
@@ -132,7 +133,7 @@ pub fn Interner(comptime T: type, comptime known: []const []const T, comptime sh
 
         /// For `store/heap_image.zig`. Nobody adds meanwhile.
         pub fn imaged(self: *const Self, w: anytype, at: usize) @TypeOf(w.*).Error!void {
-            try w.later(std.heap.ArenaAllocator, at + @offsetOf(Self, "arena"), 1);
+            try w.later(Arena, at + @offsetOf(Self, "arena"), 1);
             try w.later(Padded, at + @offsetOf(Self, "shards"), self.shards.len);
             // Whoever maps it starts new chunks, so a layer above can point into these.
             if (@TypeOf(w.*).closes) for (0..self.shards.len) |i| {
@@ -146,7 +147,7 @@ pub fn Interner(comptime T: type, comptime known: []const []const T, comptime sh
             const start = try w.room((n - from) * chunk, @alignOf(u32));
             for (from..n) |i| {
                 const to = start + (i - from) * chunk;
-                @memcpy(w.bytes.items[to..][0..chunk], dense.bytes(self.chunks[i].load(.monotonic).?[0..chunk_words]));
+                @memcpy(w.file.bytes()[to..][0..chunk], dense.bytes(self.chunks[i].load(.monotonic).?[0..chunk_words]));
                 w.point(at + @offsetOf(Self, "chunks") + i * @sizeOf(usize), to);
             }
         }

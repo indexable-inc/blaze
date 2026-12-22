@@ -2,6 +2,7 @@
 const std = @import("std");
 const check = @import("../rust/check.zig");
 const names = @import("../rust/names/crate.zig");
+const files = @import("files.zig");
 const paths = @import("../rust/paths.zig");
 const Io = std.Io;
 const A = std.mem.Allocator;
@@ -73,13 +74,13 @@ pub fn write(a: A, w: *Io.Writer, dir: S, name: S, r: check.Report) !void {
         try w.writeAll(": ");
         try sentence(w, line.fault.*);
         try w.writeByte('\n');
-        try show(w, line, line.fault.*);
+        try show(a, w, line, line.fault.*);
     }
     for (open) |line| {
         try w.writeAll("not checked: ");
         try skip(w, line.fault.*);
         try w.writeByte('\n');
-        try show(w, line, null);
+        try show(a, w, line, null);
     }
     if (wrong.len != 0) {
         try w.print("error: could not compile `{s}` due to {d} error{s}\n", .{ name, wrong.len, if (wrong.len == 1) "" else "s" });
@@ -110,14 +111,14 @@ fn sorted(lines: []Line) ![]Line {
     return lines[0..n];
 }
 
-fn show(w: *Io.Writer, line: Line, label: ?check.Fault) !void {
+fn show(a: A, w: *Io.Writer, line: Line, label: ?check.Fault) !void {
     const file = line.file;
     const spot = line.spot orelse return w.print(" --> {s}\n\n", .{file});
-    const start = if (std.mem.lastIndexOfScalar(u8, spot.bytes[0..spot.offset], '\n')) |i| i + 1 else 0;
-    const rest = spot.bytes[start..];
+    const number = spot.line();
+    const start = spot.text.lines[number - 1];
+    const rest = (try spot.text.read(a, files.again))[start..];
     const text = std.mem.trimEnd(u8, rest[0 .. std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len], " \t\r");
     const at = spot.offset - start;
-    const number = spot.line();
     const margin = std.fmt.count("{d}", .{number});
     try w.splatByteAll(' ', margin);
     try w.print("--> {s}:{d}:{d}\n", .{ file, number, 1 + width(text[0..@min(at, text.len)]) });

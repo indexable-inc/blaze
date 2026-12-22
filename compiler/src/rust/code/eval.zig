@@ -236,7 +236,7 @@ pub const Frame = struct {
     }
 
     fn tuple(self: *Frame, t: ty.Ty) !?*const records.Record {
-        const rec = (self.table orelse return null).getPtr(t) orelse return null;
+        const rec = (self.table orelse return null).get(t) orelse return null;
         if (rec.fault) |err| return err;
         return rec;
     }
@@ -251,7 +251,7 @@ pub const Frame = struct {
     fn measure(self: *Frame, whole: ty.Ty) anyerror!Shape {
         const t = self.ts.bare(whole);
         if (records.nominal(self.ts, t)) {
-            const rec = try records.find(self.table, t);
+            const rec = try records.lookup(self.table, t);
             if (rec.emptyRecord()) return .{ .size = 0, .alignment = rec.info.alignment };
             if (rec.enumeration) |e| return .{ .size = e.info.size, .alignment = e.info.alignment };
             if (rec.info.metadata != .none) return error.GapMetadata;
@@ -337,7 +337,7 @@ pub const Frame = struct {
             },
             .field => |f| {
                 if (records.nominal(self.ts, slot.t)) {
-                    const rec = try records.find(self.table, slot.t);
+                    const rec = try records.lookup(self.table, slot.t);
                     if (rec.enumeration) |*e| {
                         slot.address = try self.mem.offset(slot.address, @intCast(try e.fieldOffset(slot.variant, f)));
                         slot.t = f.ty;
@@ -345,7 +345,7 @@ pub const Frame = struct {
                         continue;
                     }
                     const begin = try rec.offset(f);
-                    const at = if (begin.dynamic) try @import("measure.zig").evaluateTail(self, rec.*, begin.at, slot.vtable orelse return error.InvalidVtable) else begin.at;
+                    const at = if (begin.dynamic) try @import("measure.zig").evaluateTail(self, rec, begin.at, slot.vtable orelse return error.InvalidVtable) else begin.at;
                     slot.address = try self.mem.offset(slot.address, @intCast(at));
                     if (rec.pack) |most| slot.most = slot.by(most);
                     slot.t = f.ty;
@@ -463,7 +463,7 @@ pub const Frame = struct {
                 .constant => |c| {
                     if (c.value == .static or c.value == .bytes) return self.loaded.assign(self, dst, c);
                     if (self.ts.tag(dst.t) != .prim and try constants.find(self.loaded.pool, c) != null) return self.loaded.assign(self, dst, c);
-                    if (records.nominal(self.ts, dst.t) and (try records.find(self.table, dst.t)).emptyRecord()) {
+                    if (records.nominal(self.ts, dst.t) and (try records.lookup(self.table, dst.t)).emptyRecord()) {
                         if (c.ty != dst.t or c.value != .zero_sized) return error.InvalidRecord;
                         return;
                     }
@@ -817,7 +817,7 @@ pub const Frame = struct {
                 .switch_int => |s| blk: {
                     const v = try self.operand(s.value);
                     const int = try Int.of(self.ts, s.ty);
-                    const names: ?enums.Enum = if (s.names == .variants) try enums.get(self.table, (try self.place(try enums.subject(self.body, block, s.value))).t) else null;
+                    const names: ?*const enums.Enum = if (s.names == .variants) try enums.get(self.table, (try self.place(try enums.subject(self.body, block, s.value))).t) else null;
                     for (try range(graph.Target, self.body.targets, s.targets)) |target| {
                         const value = if (names) |e| try e.value(target.value) else target.value;
                         if (v.bits == int.word(value)) break :blk target.block;
