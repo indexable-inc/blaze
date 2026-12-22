@@ -28,6 +28,30 @@ pub const Product = struct {
 
 const Job = struct { key: T, depth: u32, body: Body = undefined, c: bool, failure: ?anyerror = null };
 const Checked = struct { h: rust.hir.Body, t: rust.typed.Typed };
+const Item = @FieldType(@FieldType(rust.graph.Constant, "value"), "item");
+
+const Constants = struct {
+    queue: *Queue,
+    depth: u32 = 0,
+
+    pub fn visit(self: *Constants, t: T) anyerror!T {
+        const q = self.queue;
+        if (!q.ts.flags(t).has_unevaluated) return t;
+        if (self.depth >= 128) return error.ConstantDepth;
+        self.depth += 1;
+        defer self.depth -= 1;
+        const value = try fold.mapChildren(q.ts, t, self);
+        if (q.ts.tag(value) != .ct_unevaluated) return value;
+        const ct = q.ts.get(value).ct_unevaluated;
+        const key: Item = .{ .def = ct.def, .args = try fold.erase(q.ts, ct.args) };
+        try q.evaluate(key, null);
+        const scalar = q.pool.items.get(key).?;
+        if (q.ts.tag(scalar.t) != .prim) return error.GapStructuralConstant;
+        const bits = scalar.bits;
+        return q.ts.make(.{ .ct_int = .{ .ty = scalar.t, .w0 = @truncate(bits), .w1 = @truncate(bits >> 32), .w2 = @truncate(bits >> 64), .w3 = @truncate(bits >> 96) } });
+    }
+};
+
 const Queue = struct {
     a: A,
     ts: rust.ty.Types,
@@ -43,9 +67,33 @@ const Queue = struct {
     records: rust.code.records_api.Table = .empty,
     layout: rust.layout.Cache(*DB.Worker),
 
-    fn concrete(self: *Queue, term: T, args: T) !T {
+    evaluating: std.AutoHashMapUnmanaged(Item, void) = .empty,
+
+    fn evaluate(self: *Queue, key: Item, parent: ?Body) anyerror!void {
+        if (self.pool.items.contains(key)) return;
+        errdefer if (self.out.constant == Def.none) {
+            self.out.constant = key.def;
+        };
+        if (self.evaluating.count() >= 64) return error.ConstantDepth;
+        if ((try self.evaluating.getOrPut(self.a, key)).found_existing) return error.ConstantCycle;
+        defer _ = self.evaluating.remove(key);
+        const generic = if (key.promoted) |idx| blk: {
+            const body = parent orelse return error.InvalidPromotion;
+            if (idx >= body.promoted.len) return error.InvalidPromotion;
+            break :blk body.promoted[idx].*;
+        } else try self.graph(key.def, key.args);
+        const g = try self.specialize(generic, key.args, self.evaluating.count());
+        const bits = try rust.code.evaluator.program(self.a, self.ts, &g, &.{}, &.{}, 1000000, .{ .pool = &self.pool });
+        try self.pool.scalar(key, g.locals[0].ty, bits);
+    }
+
+    fn concrete(self: *Queue, term: T, args: T) anyerror!T {
         const ts = self.ts;
         var result = if (args == T.no_args) term else try fold.subst(ts, term, args);
+        if (ts.flags(result).has_unevaluated) {
+            var constants: Constants = .{ .queue = self };
+            result = try constants.visit(result);
+        }
         if (ts.flags(result).has_alias) {
             var table = rust.types.infer.Table.init(self.a, ts);
             defer table.deinit();
@@ -110,10 +158,10 @@ const Queue = struct {
                 const list = self.ts.items(self.ts.get(sig.sig).sig.tys);
                 break :blk list[list.len - 1].term();
             },
-            .const_, .assoc_const, .static => try q.typeOf(d),
+            .const_, .assoc_const, .anon_const, .static => try q.typeOf(d),
             else => return error.GapGraphOwner,
         };
-        const result = try rust.flow.runWithItems(self.a, self.ts, q, &checked.h, &typed, try self.concrete(output, args), home.options.edition, false);
+        const result = try rust.flow.runWithItems(self.a, self.ts, q, &checked.h, &typed, try self.concrete(output, args), home.options.edition, q.kind(d) != .fn_ and q.kind(d) != .assoc_fn);
         if (result == .fault) {
             self.out.fault = @tagName(result.fault.code);
             return error.FlowFault;
@@ -157,19 +205,7 @@ const Queue = struct {
         if (V == rust.graph.Constant) {
             if (self.ts.tag(out.ty) == .fn_def) try self.demand(out.ty, depth + 1);
             switch (out.value) {
-                .item => |key| if (!self.pool.items.contains(key)) {
-                    if (depth >= 128) return error.ConstantDepth;
-                    errdefer if (self.out.constant == Def.none) {
-                        self.out.constant = key.def;
-                    };
-                    const generic = if (key.promoted) |idx| blk: {
-                        if (idx >= parent.?.promoted.len) return error.InvalidPromotion;
-                        break :blk parent.?.promoted[idx].*;
-                    } else try self.graph(key.def, key.args);
-                    const g = try self.specialize(generic, key.args, depth + 1);
-                    const bits = try rust.code.evaluator.program(self.a, self.ts, &g, &.{}, &.{}, 1000000, .{ .pool = &self.pool });
-                    try self.pool.scalar(key, out.ty, bits);
-                },
+                .item => |key| try self.evaluate(key, parent),
                 .static => |d| if (!self.pool.statics.contains(d)) {
                     if (has(self.q, d, "thread_local")) return error.GapThreadLocal;
                     if (self.q.node(d).item_static.flags.is_mut) return error.GapMutableStatic;
@@ -348,6 +384,7 @@ test "rust.mono recursion, repeated demands, scalar data and named failures" {
     const cases = [_]struct { S, usize }{
         .{ "fn leaf()->i32 { leaf() }", 2 },
         .{ "fn other()->i32{3} fn leaf()->i32{ if true {other()} else {other()} }", 3 },
+        .{ "const N:usize=3; #[unsafe(no_mangle)] fn take(x:[u8;N])->i32{7} fn leaf()->i32{1}", 3 },
         .{ "const K:i32=42; fn leaf()->i32{ K }", 2 },
         .{ "static N:i32=9; fn leaf()->i32{ N }", 2 },
     };
