@@ -554,9 +554,7 @@ pub fn Constraints(comptime Q: type) type {
                         else => unreachable,
                     };
                     var w: Erase = .{ .s = s };
-                    const bare = try fold.mapChildren(s.ts, t, &w);
-                    // Body types erase what a function pointer binds.
-                    break :blk if (k == .fn_ptr) try fold.erase(s.ts, bare) else bare;
+                    break :blk try fold.mapChildren(s.ts, t, &w);
                 },
             };
             try s.erasures.put(s.a, t, out);

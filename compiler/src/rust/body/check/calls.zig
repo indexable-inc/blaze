@@ -194,7 +194,13 @@ pub fn owed(c: anytype) ![]const typed.Outlives {
             o.at = @fromBackingInt(@intCast(i));
         };
     };
-    return result;
+    // Who only names a function, as in `f.clone()`, owes nothing for what a call would return.
+    var kept: usize = 0;
+    for (result) |o| if (o.need != .result or c.b.exprs[@backingInt(o.at)] != .path) {
+        result[kept] = o;
+        kept += 1;
+    };
+    return result[0..kept];
 }
 
 /// Goals that inference has not decided, indexed by the variables that can
