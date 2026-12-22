@@ -114,6 +114,10 @@ pub fn items(source: []const u8) !?[]const u8 {
 pub fn itemsIn(edition: Edition, source: []const u8) !?[]const u8 {
     return told(run(.coherence, .{ .edition = edition }, source));
 }
+/// The same with a crate that `source` depends on.
+fn itemsFrom(dep: []const u8, source: []const u8) !?[]const u8 {
+    return told(run(.coherence, .{ .dep = dep }, source));
+}
 
 const In = struct { dep: []const u8 = "", older: Edition = .rust2024, edition: Edition = .rust2024, upstream: bool = false, library: bool = false };
 /// How often the body's goals were tried until all were decided, and how many proofs they and what they rest on took.
@@ -160,7 +164,7 @@ fn run(comptime what: enum { body, flow, coherence }, in: In, source: []const u8
         q.deepest = 0;
         defer deepest = q.deepest;
         for (db.definitions) |d| {
-            inline for (.{ rust.items.check.coherence, rust.items.check.wellFormed }) |pass| pass(&q, d) catch |err| switch (err) {
+            inline for (.{ rust.items.check.orphan, rust.items.check.coherence, rust.items.check.wellFormed }) |pass| pass(&q, d) catch |err| switch (err) {
                 error.Reported => return std.heap.page_allocator.dupe(u8, q.text(q.faults.items[q.faults.items.len - 1].reason)) catch unreachable,
                 else => return err,
             };
@@ -206,6 +210,31 @@ test "rust.types.solve overlap depends on whether downstream impls are possible"
     table.items("impl<T>B for V<T>{}", null);
     table.items("impl A for V<u8>{} impl B for V<u8>{}", "E0119");
     try table.end();
+}
+
+test "rust.types.solve the orphan rule reads the value of a projection" {
+    const dep = "#[lang=\"sized\"] pub trait S{} pub trait Tr<T:?S>{} pub trait P{type X;} impl P for u8{type X=u8;}";
+    const decl = "use dep::*; pub struct L; pub struct A; pub struct N<T>(T); pub struct U<T>(T); pub trait Q{type Y;} " ++
+        "impl P for L{type X=A;} impl Q for L{type Y=u16;} impl<T> Q for N<T>{type Y=A;} impl<T> Q for U<T>{type Y=N<T>;} impl<T:P> P for N<T>{type X=N<T::X>;} ";
+    const Row = struct { []const u8, ?[]const u8 };
+    var failed: usize = 0;
+    for ([_]Row{
+        .{ "impl Tr<u8> for <L as P>::X{}", null },
+        .{ "type V<T>=<T as P>::X; impl<D> Tr<D> for V<L> where L:P,u8:P,<u8 as P>::X:P{}", null },
+        .{ "impl<T:P> Tr<N<T>> for <N<T> as P>::X{}", null },
+        .{ "impl<T> Tr<T> for <U<T> as Q>::Y{}", null },
+        .{ "impl Tr<u8> for &<L as P>::X{}", null },
+        .{ "impl Tr<u8> for <L as Q>::Y{}", "E0117" },
+        .{ "impl Tr<u8> for <u8 as P>::X{}", "E0117" },
+        .{ "impl Tr<u8> for (<L as P>::X,){}", "E0117" },
+        .{ "impl<T> Tr<T> for <L as Q>::Y{}", "E0210" },
+    }) |row| {
+        const got = try itemsFrom(dep, try std.mem.concat(std.heap.page_allocator, u8, &.{ decl, row[0] }));
+        if (std.mem.eql(u8, got orelse "", row[1] orelse "")) continue;
+        std.debug.print("row failed: {s} | got {?s}\n", .{ row[0], got });
+        failed += 1;
+    }
+    try std.testing.expectEqual(0, failed);
 }
 
 test "rust.body an associated type equals its declared value, or only itself" {
