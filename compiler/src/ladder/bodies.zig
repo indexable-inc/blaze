@@ -492,7 +492,7 @@ test "rust.body rust.mono scores, closures and instances check each body once" {
     const root = try session.add(.{ .symbols = session.symbols, .id = @fromBackingInt(0), .name = "sample", .file = "lib.rs", .read = Source.read, .edition = .rust2021, .cfg = .{ .flags = &.{"overflow_checks"} } });
     try t.expectEqual(0, root.faults().len);
     var db = try session.queries(1);
-    db.passing = .{ .a = t.allocator, .until = .read };
+    db.passing = .{ .a = t.allocator, .judged = &.{true} };
     defer rust.body.stored.empty(&db);
     var worker = db.worker(a, 0);
     defer rust.body.stored.release(&worker);
@@ -509,14 +509,15 @@ test "rust.body rust.mono scores, closures and instances check each body once" {
         if (worker.kind(d) == .fn_) asked += (try worker.closures(d)).len;
     }
     try t.expectEqual(1, asked);
-    db.passing.?.until = .graph;
     var out: rust.mono.Product = .{};
     var coverage: rust.mono.Coverage = .{ .root = root.options.id };
     try rust.mono.fromDatabase(a, &db, root, null, &out, .{ .backing = t.allocator, .coverage = &coverage });
     try t.expect(coverage.done.items.len != 0);
     for (0..root.rows.len) |i| {
         const d = try rust.ids.Def.init(root.options.id, @intCast(i));
-        if (worker.kind(d) == .fn_) try t.expectEqual(null, (try rust.body.stored.sound(&worker, d)).bytes);
+        if (worker.kind(d) == .fn_) try t.expectEqual(0, (try rust.body.stored.sound(&worker, d)).bytes.len);
+        // Nobody told the constant of this reader, so it fails although the bytes are there.
+        if (worker.kind(d) == .const_) try t.expectError(error.GapPassedBody, (try rust.body.stored.sound(&worker, d)).open(a, .file));
     }
     for (db.checks, 0..) |*n, i| {
         const d = try rust.ids.Def.init(root.options.id, @intCast(i));

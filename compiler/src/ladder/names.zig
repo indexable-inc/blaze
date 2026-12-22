@@ -433,7 +433,9 @@ const Lane = struct {
             return;
         }
         var db = try p.front.queries(l.team.size());
-        db.passing = .{ .a = l.scratch.child_allocator, .until = .read };
+        const judged = try a.alloc(bool, targets.len);
+        for (targets, judged) |target, *one| one.* = target != null and covers(l.stage, .bodies);
+        db.passing = .{ .a = l.scratch.child_allocator, .judged = judged };
         defer @import("../rust/body/stored.zig").empty(&db);
         try items.score(&p.front, &db, keep, l.scratch.child_allocator, targets, l.stage, l.target, l.team, l.keys);
     }

@@ -885,7 +885,7 @@ pub const Queue = struct {
         const slot: Narrow = .{ .key = key, .in_const = in_const };
         if (self.narrow.get(slot)) |f| return f;
         const made = try self.a.create(Family);
-        const body = try checked.open(self.scratch);
+        const body = try checked.open(self.scratch, .instances);
         made.* = if (whole == null) try self.unrolledGraph(key, &body) else made: {
             // The generic graph is the proof. What the arguments make a type owe is still checked.
             var typed = try self.visit(body.t, key.args);
