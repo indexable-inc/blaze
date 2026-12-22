@@ -606,6 +606,12 @@ test "rust.body a path on an open type finds the traits in scope" {
     table.row("fn f()->bool{<_>::make()}", .unsatisfied_bound);
     table.row("fn f()->u8{<_>::own()} impl Z{fn own()->u8{1}}", .no_method);
     table.row("fn f()->u8{<_>::make()} trait N{fn make()->Self;} impl N for u8{fn make()->u8{1}}", .ambiguous_method);
+    // Only a bound names a member of a type without its trait.
+    var of: Table = .{ .after = " #[lang=\"sized\"] trait Sized{} trait N{type B; fn go();} struct A<T>(T); impl N for A<u8>{type B=u8; fn go(){}} impl N for u8{type B=u8; fn go(){}}" };
+    of.row("fn f(){A::B::go();}", .ambiguous_member_type);
+    of.row("fn f(){<A<u8> as N>::B::go();}", null);
+    of.row("fn f<T:N>() where T::B:N{T::B::go();}", null);
+    try of.end();
     try table.end();
 }
 

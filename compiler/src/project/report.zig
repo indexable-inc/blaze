@@ -233,6 +233,7 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
                 .no_field => return if (one) w.print("`{s}` has no such field", .{l}) else w.writeAll("there is no such field"),
                 .no_method => return if (one) w.print("`{s}` has no such method", .{l}) else w.writeAll("there is no such method"),
                 .not_callable => return if (one) w.print("a `{s}` cannot be called", .{l}) else w.writeAll("this cannot be called"),
+                .ambiguous_member_type => return w.writeAll("write `<Type as Trait>::Name`: a type has no such names of its own"),
                 .ambiguous_method => return w.writeAll("more than one trait gives this method: name the trait"),
                 .not_dereferencable => return if (one) w.print("a `{s}` cannot be dereferenced", .{l}) else w.writeAll("this cannot be dereferenced"),
                 .unary_operand => return if (one) w.print("this operator does not take `{s}`", .{l}) else w.writeAll("this operator does not take this type"),
