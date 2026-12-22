@@ -9,6 +9,7 @@ const single = std.StaticStringMap(S).initComptime(.{
     .{ "edition.zig", "base" },    .{ "effect.zig", "base" },   .{ "ids.zig", "base" },       .{ "intern.zig", "base" },
     .{ "map.zig", "base" },        .{ "scratch.zig", "base" },  .{ "symbols.zig", "syntax" }, .{ "session.zig", "session" },
     .{ "compile.zig", "session" }, .{ "probe.zig", "session" }, .{ "mod.zig", "root" },       .{ "state.zig", "base" },
+    .{ "check.zig", "session" },
 });
 
 fn part(path: S) ?S {

@@ -1,0 +1,329 @@
+//! Diagnostics for people, in rustc's layout: what is wrong first, then what was not checked and why.
+const std = @import("std");
+const check = @import("../rust/check.zig");
+const names = @import("../rust/names/crate.zig");
+const Io = std.Io;
+const A = std.mem.Allocator;
+const S = []const u8;
+
+const Line = struct {
+    fault: *const check.Fault,
+    file: S,
+    spot: ?names.Spot,
+
+    fn before(_: void, x: Line, y: Line) bool {
+        switch (std.mem.order(u8, x.file, y.file)) {
+            .lt => return true,
+            .gt => return false,
+            .eq => {},
+        }
+        const a = if (x.spot) |s| s.offset else 0;
+        const b = if (y.spot) |s| s.offset else 0;
+        if (a != b) return a < b;
+        const left = @backingInt(std.meta.activeTag(x.fault.cause));
+        const right = @backingInt(std.meta.activeTag(y.fault.cause));
+        if (left != right) return left < right;
+        return std.mem.lessThan(u8, x.fault.reason, y.fault.reason);
+    }
+
+    /// The same source can be built twice, as a dependency and for a build script.
+    fn same(x: Line, y: Line) bool {
+        return !before({}, x, y) and !before({}, y, x);
+    }
+};
+
+/// Paths below `dir` are shown from there.
+pub fn write(a: A, w: *Io.Writer, dir: S, name: S, r: check.Report) !void {
+    var errors: std.ArrayList(Line) = .empty;
+    var skipped: std.ArrayList(Line) = .empty;
+    var cut: usize = 0;
+    for (r.faults) |*f| {
+        if (f.cause == .cut) {
+            cut += 1;
+            continue;
+        }
+        const spot = if (f.at) |at| try at.crate.find(at.place, at.token) else null;
+        const line: Line = .{ .fault = f, .spot = spot, .file = if (spot) |s| s.file else if (f.at) |at| at.crate.options.file else "" };
+        try (if (f.certain) &errors else &skipped).append(a, line);
+    }
+    const wrong = try sorted(errors.items);
+    const open = try sorted(skipped.items);
+    for (wrong) |line| {
+        try w.writeAll("error");
+        // Several numbers are guesses between rustc's own cases.
+        if (line.fault.codes.len == 1 and line.fault.codes[0] < 1000) try w.print("[E{d:0>4}]", .{line.fault.codes[0]});
+        try w.writeAll(": ");
+        try sentence(w, line.fault.*);
+        try w.writeByte('\n');
+        try show(w, dir, line, line.fault.*);
+    }
+    for (open) |line| {
+        try w.writeAll("not checked: ");
+        try skip(w, line.fault.*);
+        try w.writeByte('\n');
+        try show(w, dir, line, null);
+    }
+    if (wrong.len != 0) {
+        try w.print("error: could not compile `{s}` due to {d} error{s}\n", .{ name, wrong.len, if (wrong.len == 1) "" else "s" });
+        if (r.checked < r.bodies) try w.print("{d} of {d} bodies were checked in full\n", .{ r.checked, r.bodies });
+    } else if (r.status() != 0) {
+        try w.print("`{s}` is not checked in full: {d} of {d} bodies were, and {d} place{s} above stopped the rest", .{ name, r.checked, r.bodies, open.len, if (open.len == 1) "" else "s" });
+        if (cut != 0) try w.print(" ({d} definitions use something that was refused)", .{cut});
+        try w.writeByte('\n');
+    }
+}
+
+fn sorted(lines: []Line) ![]Line {
+    std.mem.sortUnstable(Line, lines, {}, Line.before);
+    var n: usize = 0;
+    for (lines) |line| {
+        if (n != 0 and lines[n - 1].same(line)) continue;
+        lines[n] = line;
+        n += 1;
+    }
+    return lines[0..n];
+}
+
+fn show(w: *Io.Writer, dir: S, line: Line, label: ?check.Fault) !void {
+    const file = if (line.file.len > dir.len and std.mem.startsWith(u8, line.file, dir) and std.fs.path.isSep(line.file[dir.len])) line.file[dir.len + 1 ..] else line.file;
+    const spot = line.spot orelse return w.print(" --> {s}\n\n", .{file});
+    const start = if (std.mem.lastIndexOfScalar(u8, spot.bytes[0..spot.offset], '\n')) |i| i + 1 else 0;
+    const rest = spot.bytes[start..];
+    const text = std.mem.trimEnd(u8, rest[0 .. std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len], " \t\r");
+    const at = spot.offset - start;
+    const number = spot.line();
+    const margin = std.fmt.count("{d}", .{number});
+    try w.splatByteAll(' ', margin);
+    try w.print("--> {s}:{d}:{d}\n", .{ file, number, 1 + width(text[0..@min(at, text.len)]) });
+    // A generated file can have everything on one line.
+    if (text.len > 400) return w.writeByte('\n');
+    try w.splatByteAll(' ', margin);
+    try w.print(" |\n{d} | ", .{number});
+    // The caret must stand below its place, whatever a tab is worth.
+    for (text) |c| try w.writeAll(if (c == '\t') "    " else &.{c});
+    try w.writeByte('\n');
+    try w.splatByteAll(' ', margin);
+    try w.writeAll(" | ");
+    for (text[0..@min(at, text.len)]) |c| {
+        if (c == '\t') try w.writeAll("    ") else if (c & 0xc0 != 0x80) try w.writeByte(' ');
+    }
+    const end = @min(text.len, at + spot.len);
+    try w.splatByteAll('^', @max(1, if (end > at) width(text[at..end]) else 0));
+    if (label) |f| if (f.cause == .typed and f.left.len != 0 and f.right.len != 0) switch (f.cause.typed) {
+        .mismatched_types => try w.print(" expected `{s}`, found `{s}`", .{ f.right, f.left }),
+        else => {},
+    };
+    if (spot.expanded) try w.writeAll(" in the code that this macro makes");
+    try w.writeAll("\n\n");
+}
+
+fn width(text: S) usize {
+    var n: usize = 0;
+    for (text) |c| n += @intFromBool(c & 0xc0 != 0x80);
+    return n;
+}
+
+fn skip(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
+    switch (f.cause) {
+        .script => try w.writeAll("this crate needs the output of its build script, and no confined run of it is stored"),
+        .names => |code| if (code == .gap) try w.print("blaze does not support this yet ({s})", .{f.reason}) else {
+            try sentence(w, f);
+            try w.writeAll(", unless something that is not supported yet defines it");
+        },
+        .typed => |code| if (code == .gap) try w.writeAll("blaze does not check this expression yet") else {
+            try sentence(w, f);
+            try w.writeAll(", unless something that is not supported yet changes it");
+        },
+        .flow => {
+            try sentence(w, f);
+            try w.writeAll(", unless something that is not supported yet changes it");
+        },
+        .item => if (f.codes.len != 0) try sentence(w, f) else try w.print("blaze stopped at this item ({s})", .{f.reason}),
+        .failed => try w.print("blaze stopped here ({s})", .{f.reason}),
+        .cut => unreachable,
+    }
+}
+
+fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
+    switch (f.cause) {
+        .names => |code| switch (code) {
+            .compile_error => return w.writeAll(f.reason),
+            .syntax => return w.print("this is not valid syntax: {s}", .{f.reason}),
+            .unresolved_import => return w.print("the import `{s}` leads to nothing", .{f.reason}),
+            .unresolved_path => return w.print("cannot find `{s}` here", .{f.reason}),
+            .unresolved_macro => return w.print("cannot find the macro `{s}` here", .{f.reason}),
+            .no_rule_matched => return w.print("no rule of this macro accepts these tokens ({s})", .{f.reason}),
+            .ambiguous => return w.print("`{s}` can mean more than one thing here", .{f.reason}),
+            .private => return w.print("`{s}` is private", .{f.reason}),
+            .duplicate => return w.print("`{s}` is defined more than once", .{f.reason}),
+            .missing_file => return w.print("there is no file for this module ({s})", .{f.reason}),
+            .recursion_limit => return w.print("this expands without an end in sight ({s})", .{f.reason}),
+            .invalid_attribute => return w.print("this attribute is not valid here ({s})", .{f.reason}),
+            .gap => return w.print("blaze does not support this yet ({s})", .{f.reason}),
+        },
+        .typed => |code| {
+            const l = f.left;
+            const r = f.right;
+            const one = l.len != 0;
+            const both = one and r.len != 0;
+            switch (code) {
+                .mismatched_types => return if (both) w.print("this has type `{s}`, but `{s}` is expected here", .{ l, r }) else w.writeAll("this does not have the type that is expected here"),
+                .argument_count => return w.writeAll("this call has the wrong number of arguments"),
+                .variadic_argument_count => return w.writeAll("this call has too few arguments"),
+                .unpromoted_variadic => return if (one) w.print("C cannot pass a `{s}` to `...`: cast it to the wider type first", .{l}) else w.writeAll("C cannot pass this type to `...`: cast it to the wider type first"),
+                .wrong_generic_count => return w.writeAll("the wrong number of generic arguments is given"),
+                .not_a_struct_field => return w.writeAll("the struct has no field with this name"),
+                .unsatisfied_bound => return if (both) w.print("`{s}` does not implement `{s}`", .{ l, r }) else if (one) w.print("`{s}` does not implement a trait that is required here", .{l}) else w.writeAll("a trait that is required here is not implemented"),
+                .projection_mismatch => return if (both) w.print("this associated type is `{s}`, but `{s}` is required", .{ l, r }) else w.writeAll("an associated type is not the one that is required here"),
+                .type_annotations_needed => return if (one) w.print("the type `{s}` is not known here: write it", .{l}) else w.writeAll("the type is not known here: write it"),
+                .cast_to_bool => return w.writeAll("a number cannot be cast to `bool`: compare it with zero"),
+                .cast_to_char => return w.writeAll("only `u8` can be cast to `char`"),
+                .non_primitive_cast => return if (both) w.print("`{s}` cannot be cast to `{s}`", .{ l, r }) else w.writeAll("only primitive types can be cast"),
+                .invalid_cast => return if (both) w.print("a cast from `{s}` to `{s}` is not allowed", .{ l, r }) else w.writeAll("this cast is not allowed"),
+                .no_field => return if (one) w.print("`{s}` has no such field", .{l}) else w.writeAll("there is no such field"),
+                .no_method => return if (one) w.print("`{s}` has no such method", .{l}) else w.writeAll("there is no such method"),
+                .not_callable => return if (one) w.print("a `{s}` cannot be called", .{l}) else w.writeAll("this cannot be called"),
+                .ambiguous_method => return w.writeAll("more than one trait gives this method: name the trait"),
+                .not_dereferencable => return if (one) w.print("a `{s}` cannot be dereferenced", .{l}) else w.writeAll("this cannot be dereferenced"),
+                .not_iterable => return if (one) w.print("`{s}` is not an iterator", .{l}) else w.writeAll("this cannot be iterated over"),
+                .private => return w.writeAll("this field is private"),
+                .non_exhaustive => return w.writeAll("this `match` leaves out some values"),
+                .refutable => return w.writeAll("this pattern leaves out some values: use `if let` or `let ... else`"),
+                .duplicate_field => return w.writeAll("this field is given twice"),
+                .missing_field => return w.writeAll("a field of this struct is missing"),
+                .array_pattern_length => return w.writeAll("this pattern does not have the length of the array"),
+                .array_pattern_minimum => return w.writeAll("this pattern needs more elements than the array has"),
+                .expected_sequence => return if (one) w.print("a slice pattern needs an array or a slice, not `{s}`", .{l}) else w.writeAll("a slice pattern needs an array or a slice"),
+                .open_constant => return w.writeAll("a pattern cannot depend on a generic parameter"),
+                .thin_to_wide => return w.writeAll("a thin pointer cannot be cast to a wide one"),
+                .invalid_operand => return if (both) w.print("this operator does not take `{s}` and `{s}`", .{ l, r }) else if (one) w.print("this operator does not take `{s}`", .{l}) else w.writeAll("this operator does not take these types"),
+                .integer_out_of_range => return if (one) w.print("this number does not fit in `{s}`", .{l}) else w.writeAll("this number does not fit in its type"),
+                .invalid_place => return w.writeAll("this cannot be assigned to"),
+                .needs_unsafe => return w.writeAll("this needs an `unsafe` block"),
+                .wildcard_enum_arm => return w.writeAll("name every variant of the enum: in the blaze edition `_` does not stand for them"),
+                .write_the_type => return w.writeAll("write the type here: the blaze edition does not guess it"),
+                .no_such_member => return w.writeAll("the type has no such member"),
+                .witness_unreached => return w.writeAll("nothing in this scope uses the impl that `with` names"),
+                .ambiguous_witness => return w.writeAll("more than one impl that `with` names fits here"),
+                .witness_escapes => return w.writeAll("the opaque result would hide which impl `with` chose"),
+                .not_a_witness => return w.writeAll("`with` needs an impl here"),
+                .missing_capability => return w.writeAll("no value in scope has the type of the `using` parameter"),
+                .ambiguous_capability => return w.writeAll("several values in scope have the type of the `using` parameter"),
+                .not_const => return w.writeAll("a constant cannot call a function that is not `const`"),
+                .member_escapes => return w.writeAll("a type of an `inline for` member is used outside the loop"),
+                .other => return w.writeAll("this expression does not type-check"),
+                .gap => return w.writeAll("blaze does not check this expression yet"),
+            }
+        },
+        .flow => |code| return w.writeAll(switch (code) {
+            .lifetime => "a reference may not live long enough here",
+            .uninitialized => "this is used before it has a value on every path",
+            .moved => "this value was moved before",
+            .immutable => "this is assigned twice, or borrowed as `&mut`, but it is not `mut`",
+            .double_mut => "this is already borrowed as `&mut`",
+            .conflict => "this borrow conflicts with one that is still in use",
+            .borrowed_use => "this is used while it is borrowed as `&mut`",
+            .borrowed_move => "this is moved while it is borrowed",
+            .borrowed_assign => "this is assigned while it is borrowed",
+            .borrowed_content => "a value cannot be moved out of a borrow",
+            .indexed_move => "a value cannot be moved out of an array or a slice by its index",
+            .destructor_move => "a field cannot be moved out of a type that implements `Drop`",
+            .escape => "this returns a reference to something that ends with the function",
+            .readonly => "this cannot be assigned through a shared reference",
+            .borrow_mut => "this cannot be borrowed as `&mut`: it is not mutable",
+            .dangling => "this does not live as long as the reference to it",
+            .arithmetic_may_overflow => "this arithmetic may overflow",
+            .divisor_may_be_zero => "this divisor may be zero",
+            .index_may_be_outside => "this index may lie outside",
+            .linear_drop => "this value must be used up and is dropped instead",
+            .linear_overwrite => "this value must be used up and is overwritten instead",
+            .linear_lost => "this value must be used up and is lost on one path",
+            .linear_suspend => "this value must be used up before the function suspends",
+            .unhandled => "this result must be handled",
+            .linear_context => "more than one binding could end this value",
+        }),
+        .item => return w.print("{s}", .{rule(if (f.codes.len == 1) f.codes[0] else 0)}),
+        .script, .failed, .cut => return skip(w, f),
+    }
+}
+
+/// Rules between items, by rustc's number.
+fn rule(code: u16) S {
+    return switch (code) {
+        34 => "more than one trait gives this item: name the trait",
+        46 => "this impl leaves out an item that its trait requires",
+        49 => "this method does not have the generic parameters that the trait declares",
+        50 => "this method does not have the number of parameters that the trait declares",
+        53 => "this method does not have the types that the trait declares",
+        72 => "this type contains itself without indirection, so it has no size",
+        84 => "an enum without variants cannot have a `repr`",
+        106 => "a lifetime is missing here",
+        107 => "the wrong number of generic arguments is given",
+        109 => "this type takes no generic arguments",
+        116 => "an inherent impl must be in the crate that defines the type",
+        117 => "neither the trait nor the type of this impl is from this crate",
+        118 => "an inherent impl needs a struct, enum, union or trait object of this crate",
+        119 => "two impls of this trait overlap",
+        121 => "`_` cannot stand for a type in a signature",
+        124 => "this field is declared twice",
+        128 => "this default uses a parameter that is declared later",
+        185 => "this method takes `self`, but the trait's does not",
+        186 => "this method does not take `self`, but the trait's does",
+        197 => "an inherent impl cannot be `unsafe`",
+        198 => "a negative impl cannot be `unsafe`",
+        199 => "this trait is safe, so its impl cannot be `unsafe`",
+        200 => "this trait is `unsafe`, so its impl must be too",
+        201 => "this impl defines the same item twice",
+        204 => "this type cannot be `Copy`: one of its fields is not",
+        207 => "this parameter does not appear in the trait, the type or a bound of the impl",
+        210 => "this impl of a foreign trait needs a type of this crate before its parameters",
+        220 => "there is no associated type with this name",
+        221 => "more than one bound gives this associated type: name the trait",
+        223 => "this associated type is ambiguous: name the trait",
+        224 => "a trait object needs at least one trait",
+        225 => "a trait object can have only one trait that is not an auto trait",
+        226, 227 => "more than one lifetime bound fits this trait object: write it",
+        228 => "the lifetime of this trait object is not known here: write it",
+        229 => "an associated type cannot be bound here",
+        261 => "this lifetime is not declared",
+        277 => "a trait that is required here is not implemented",
+        308 => "this does not have the type that is expected here",
+        309, 310 => "a type parameter may not live long enough here",
+        316 => "`for<..>` cannot be nested in another",
+        321 => "this auto trait cannot be implemented for this type",
+        322 => "this trait cannot be implemented by hand",
+        323 => "the trait has an item with this name, but it is not a constant",
+        324 => "the trait has an item with this name, but it is not a method",
+        390 => "a primitive type cannot have an inherent impl here",
+        403 => "this parameter is declared twice",
+        404 => "this is not a trait",
+        407 => "the trait has no method with this name",
+        411 => "`Self` has no meaning here",
+        412 => "there is no type with this name here",
+        437 => "the trait has no type with this name",
+        438 => "the trait has no constant with this name",
+        478 => "a lifetime bound is not met here",
+        516 => "`typeof` is reserved and not implemented",
+        517 => "this `repr` does not fit this kind of item",
+        520 => "this item is not `default`, so it cannot be specialized",
+        552 => "this `repr` is not known",
+        562 => "`impl Trait` is not allowed here",
+        566 => "these `repr` hints conflict",
+        573 => "this is not a type",
+        587 => "`packed` and `align` cannot be used together",
+        589 => "this alignment is not valid",
+        592 => "this item is defined twice for the type",
+        600 => "this operator does not take this type",
+        643 => "this method and the trait's differ in whether a parameter is `impl Trait`",
+        658 => "this feature is unstable and needs its `#![feature]`",
+        692 => "`transparent` cannot be used with another `repr`",
+        703 => "this ABI is not known",
+        731 => "a `transparent` enum needs exactly one variant",
+        747 => "generic arguments are in the wrong order or of the wrong kind",
+        749 => "a negative impl cannot have items",
+        751 => "this trait has both a positive and a negative impl for the type",
+        782 => "a trait object is written with `dyn`",
+        785 => "an inherent impl for a trait object needs a trait of this crate",
+        else => "this item breaks a rule of the language",
+    };
+}

@@ -1,0 +1,358 @@
+//! What a program is refused for. `blaze check` and `blaze build`, the ladder's rungs and its score of
+//! programs that rustc refuses all ask here, so none of them can see a check that another does not.
+const std = @import("std");
+const names = @import("names/crate.zig");
+const defs = @import("names/defs.zig");
+const hir = @import("body/hir.zig");
+const typed_tree = @import("body/typed.zig");
+const bodies = @import("body/mod.zig");
+const flows = @import("flow/mod.zig");
+const types = @import("types/mod.zig");
+const items = @import("items/mod.zig");
+const ty = @import("types/ty.zig");
+const Def = @import("ids.zig").Def;
+const State = @import("state.zig").State;
+const Database = @import("session.zig").Database;
+const Team = @import("../fast/team.zig").Team;
+const now = @import("../accel/platform.zig").now;
+const Meter = @import("../fast/meter.zig").Meter;
+const Crate = names.Crate;
+const A = std.mem.Allocator;
+const S = []const u8;
+
+/// rustc gives this error no number: "lifetime may not live long enough".
+pub const lifetime = 1;
+
+pub const Site = struct { crate: *const Crate, place: defs.Place, token: ?u32 = null };
+
+/// Which step refused, with its own code. A sentence for each is in `report.zig`.
+pub const Cause = union(enum) {
+    names: defs.Code,
+    /// No output of the crate's build script is there.
+    script,
+    /// The reason is rustc's code or the name of an error.
+    item,
+    typed: typed_tree.Code,
+    flow: @import("flow/fault.zig").Code,
+    /// The step failed without a fault of its own.
+    failed: anyerror,
+    /// The body or item uses something that was refused before, or that the library refused.
+    cut,
+};
+
+pub const Fault = struct {
+    cause: Cause,
+    state: State,
+    /// What rustc could call it. Empty when only the text says what is wrong.
+    codes: []const u16 = &.{},
+    reason: S,
+    at: ?Site,
+    /// The types that `typed` is about.
+    left: S = "",
+    right: S = "",
+    /// The program is wrong, whatever blaze does not support yet.
+    certain: bool = false,
+};
+
+pub const Report = struct {
+    faults: []const Fault = &.{},
+    bodies: usize = 0,
+    /// Bodies with neither a fault nor a skipped part.
+    checked: usize = 0,
+
+    /// 0 when everything was checked, 1 for an error, 2 when something was skipped and nothing is certainly wrong.
+    pub fn status(r: Report) u8 {
+        for (r.faults) |f| if (f.certain) return 1;
+        return if (r.faults.len == 0 and r.checked == r.bodies) 0 else 2;
+    }
+};
+
+pub const Cost = struct { body_ns: u64 = 0, body_instructions: u64 = 0, flow_ns: u64 = 0, flow_instructions: u64 = 0, nodes: usize = 0, typed: bool = false };
+pub const Outcome = union(enum) { ok, typed: []const typed_tree.Fault, flow: flows.Fault };
+
+pub const Depth = enum { types, flow };
+
+/// One function, constant or static, from its tree to moves and borrows. `a` holds only scratch and the answer.
+pub fn body(a: A, ts: ty.Types, q: *Database.Worker, cache: *flows.Cache, d: Def, depth: Depth, cost: *Cost) !Outcome {
+    const root = q.db.crates[d.crate];
+    const edition = root.options.edition;
+    const start = now();
+    const meter = Meter.start(.thread);
+    var h: hir.Body = undefined;
+    const t = blk: {
+        defer {
+            cost.body_ns += now() - start;
+            cost.body_instructions += meter.spent();
+        }
+        h = try bodies.lower(a, root, d, root.symbols);
+        break :blk try bodies.checkCached(a, ts, q, &h, edition, cache);
+    };
+    if (t.faults.len != 0) return .{ .typed = t.faults };
+    cost.typed = true;
+    if (depth == .types) return .ok;
+    const flowed = now();
+    const flow_meter = Meter.start(.thread);
+    defer {
+        cost.flow_ns += now() - flowed;
+        cost.flow_instructions += flow_meter.spent();
+    }
+    const output = switch (q.kind(d)) {
+        .fn_, .assoc_fn => blk: {
+            const args = ts.items(ts.get((try q.signature(d)).sig).sig.tys);
+            break :blk args[args.len - 1].term();
+        },
+        else => try q.typeOf(d),
+    };
+    switch (try flows.runWithItems(a, ts, q, cache, &h, &t, try types.fold.erase(ts, output), edition, true)) {
+        .fault => |f| return .{ .flow = f },
+        .body => {},
+    }
+    cost.nodes = t.expr_ty.len + t.pat_ty.len;
+    return .ok;
+}
+
+/// The rules between definitions, once every definition has an answer.
+pub const rules = .{ items.check.orphan, items.check.coherence, items.check.wellFormed };
+
+pub fn hasBody(root: *const Crate, d: Def, kind: defs.Kind) bool {
+    const p = root.row(d).place;
+    return switch (kind) {
+        .fn_, .assoc_fn, .const_, .assoc_const, .static => switch (root.ast(p.buffer).get(p.node)) {
+            .item_fn => |x| x.body != .none,
+            inline .item_const, .item_static => |x| x.value != .none,
+            // Lowering says what is wrong with it.
+            else => true,
+        },
+        // The default of a field.
+        .anon_const => root.row(root.row(d).parent).kind == .field,
+        .module, .struct_, .union_, .enum_, .variant, .constructor, .trait, .trait_alias, .type_alias, .impl, .assoc_type, .field, .param_type, .param_const, .param_lifetime, .opaque_type, .param_impl, .closure, .foreign_mod, .foreign_type, .global_asm, .macro, .extern_crate, .use => false,
+    };
+}
+
+/// A crate to check. It is not `whole` when a build script's output is missing for it.
+pub const Root = struct { crate: *const Crate, whole: bool = true };
+
+const Lane = struct {
+    q: Database.Worker,
+    /// Answers and faults live as long as the session.
+    keep: A,
+    scratch: std.heap.ArenaAllocator,
+    local: ty.Types.Local = undefined,
+    ts: ty.Types = undefined,
+    cache: flows.Cache = .{},
+    faults: std.ArrayList(Fault) = .empty,
+    checked: usize = 0,
+    /// How many query faults became `faults`.
+    taken: usize = 0,
+    out_of_memory: bool = false,
+
+    fn guard(l: *Lane, d: Def, err: anyerror) void {
+        l.refuse(d, err) catch {
+            l.out_of_memory = true;
+        };
+    }
+
+    fn refuse(l: *Lane, d: Def, err: anyerror) A.Error!void {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        const c = l.q.db.crates[d.crate];
+        const at: Site = .{ .crate = c, .place = c.row(d).place };
+        const spoke = l.q.faults.items.len > l.taken;
+        try l.queries();
+        // The query that failed left its reason.
+        if (err == error.Reported or err == error.Cycle) {
+            if (!spoke) try l.faults.append(l.keep, .{ .cause = .cut, .state = .gap, .reason = "uses a refused item", .at = at });
+            return;
+        }
+        try l.faults.append(l.keep, .{ .cause = .{ .failed = err }, .state = .of(err), .reason = @errorName(err), .at = at });
+    }
+
+    fn queries(l: *Lane) A.Error!void {
+        for (l.q.faults.items[l.taken..]) |f| {
+            const c = l.q.db.crates[f.def.crate];
+            try l.faults.append(l.keep, .{ .cause = .item, .state = f.state, .codes = try numbered(l.keep, f.reason), .reason = f.reason, .at = .{ .crate = c, .place = c.row(f.def).place } });
+        }
+        l.taken = l.q.faults.items.len;
+    }
+
+    fn show(l: *Lane, t: ty.Term) A.Error!S {
+        if (t == ty.Term.err) return "";
+        var out = std.Io.Writer.Allocating.init(l.keep);
+        types.show.write(&out.writer, l.ts, &l.q, t) catch return error.OutOfMemory;
+        return out.written();
+    }
+
+    fn body(l: *Lane, d: Def) !void {
+        const c = l.q.db.crates[d.crate];
+        l.q.current = c.options.id;
+        _ = l.scratch.reset(.{ .retain_with_limit = 1 << 20 });
+        var cost: Cost = .{};
+        switch (try check.body(l.scratch.allocator(), l.ts, &l.q, &l.cache, d, .flow, &cost)) {
+            .ok => l.checked += 1,
+            .typed => |faults| for (faults) |f| try l.faults.append(l.keep, .{
+                .cause = .{ .typed = f.code },
+                .state = f.code.state(),
+                .codes = try typedCodes(l.keep, f.code),
+                .reason = @tagName(f.code),
+                .at = .{ .crate = c, .place = f.origin.place, .token = @backingInt(f.origin.token) },
+                .left = try l.show(f.a),
+                .right = try l.show(f.b),
+            }),
+            .flow => |f| try l.faults.append(l.keep, .{
+                .cause = .{ .flow = f.code },
+                .state = f.code.state(),
+                .codes = try flowCodes(l.keep, f.code),
+                .reason = @tagName(f.code),
+                .at = .{ .crate = c, .place = f.origin.place, .token = @backingInt(f.origin.token) },
+            }),
+        }
+    }
+};
+const check = @This();
+
+const Shared = struct {
+    db: *Database,
+    lanes: []Lane,
+    defs: []const Def,
+
+    fn answer(s: *Shared, lane: usize, i: usize) void {
+        const l = &s.lanes[lane];
+        l.q.answer(s.defs[i]) catch |err| return l.guard(s.defs[i], err);
+    }
+    fn rule(s: *Shared, lane: usize, i: usize) void {
+        const l = &s.lanes[lane];
+        inline for (rules) |pass| pass(&l.q, s.defs[i]) catch |err| l.guard(s.defs[i], err);
+    }
+    fn typed(s: *Shared, lane: usize, i: usize) void {
+        const l = &s.lanes[lane];
+        l.body(s.defs[i]) catch |err| return l.guard(s.defs[i], err);
+    }
+};
+
+/// Every fault of `roots`, which are in build order. The library below them is not checked.
+/// A crate with a name that does not resolve is not checked further, nor is one that uses it: what
+/// followed would only repeat it.
+pub fn program(a: A, backing: A, db: *Database, roots: []const Root, team: Team) !Report {
+    var out: std.ArrayList(Fault) = .empty;
+    const states = try a.alloc(struct { root: bool = false, whole: bool = true, open: bool = true }, db.crates.len);
+    @memset(states, .{});
+    var targets: std.ArrayList(Def) = .empty;
+    var all: std.ArrayList(Def) = .empty;
+    var total: usize = 0;
+    for (roots) |root| {
+        const c = root.crate;
+        const state = &states[@backingInt(c.options.id)];
+        state.* = .{ .root = true, .whole = root.whole };
+        if (!root.whole) try out.append(a, .{
+            .cause = .script,
+            .state = .gap,
+            .reason = "build script output",
+            .at = .{ .crate = c, .place = .{ .buffer = @fromBackingInt(0), .node = .none } },
+        });
+        for (c.options.deps) |dep| {
+            const below = states[@backingInt(dep.crate.options.id)];
+            state.whole = state.whole and below.whole;
+            state.open = state.open and below.open;
+        }
+        for (c.faults()) |f| if (f.code.state() == .gap) {
+            state.whole = false;
+        };
+        for (c.faults()) |f| {
+            state.open = false;
+            try out.append(a, .{
+                .cause = .{ .names = f.code },
+                .state = f.code.state(),
+                .codes = nameCodes(f.code),
+                .reason = if (f.text.len != 0) f.text else @tagName(f.code),
+                .at = .{ .crate = c, .place = f.place, .token = @backingInt(f.token) },
+                .certain = state.whole and f.code.state() == .wrong,
+            });
+        }
+        if (state.open and c.resolved != c.total) return error.UnreportedPath;
+        for (c.rows.items(.kind), 0..) |kind, i| {
+            const d = try Def.init(c.options.id, @intCast(i));
+            const has = hasBody(c, d, kind);
+            total += @intFromBool(has);
+            if (!state.open) continue;
+            try all.append(a, d);
+            if (has) try targets.append(a, d);
+        }
+    }
+    if (all.items.len == 0) return .{ .faults = out.items, .bodies = total };
+    const lanes = try a.alloc(Lane, team.size());
+    var ready: usize = 0;
+    defer for (lanes[0..ready]) |*l| {
+        l.local.deinit();
+        l.scratch.deinit();
+    };
+    for (lanes, 0..) |*l, i| {
+        // Lanes allocate at the same time, so each has an arena of its own in the session's.
+        const keep = try a.create(std.heap.ArenaAllocator);
+        keep.* = .init(a);
+        l.* = .{ .q = db.worker(keep.allocator(), @intCast(i)), .keep = keep.allocator(), .scratch = .init(backing) };
+        l.q.query_scratch = backing;
+        try l.local.init(backing);
+        l.ts = .{ .global = db.types.global, .local = &l.local };
+        ready += 1;
+    }
+    var shared: Shared = .{ .db = db, .lanes = lanes, .defs = all.items };
+    lanes[0].q.buildIndex() catch |err| {
+        if (err == error.OutOfMemory) return err;
+        try lanes[0].queries();
+        if (lanes[0].faults.items.len == 0) return err;
+    };
+    team.each(all.items.len, &shared, Shared.answer);
+    if (db.indexed) team.each(all.items.len, &shared, Shared.rule);
+    shared.defs = targets.items;
+    team.each(targets.items.len, &shared, Shared.typed);
+    var checked: usize = 0;
+    for (lanes) |*l| {
+        if (l.out_of_memory) return error.OutOfMemory;
+        try l.queries();
+        checked += l.checked;
+        for (l.faults.items) |f| {
+            var fault = f;
+            const from = states[@backingInt(f.at.?.crate.options.id)];
+            fault.certain = f.state == .wrong and from.root and from.whole and switch (f.cause) {
+                .names, .typed, .flow => true,
+                // Without a number it can be a rule of our own that broke.
+                .item => f.codes.len != 0,
+                .script, .failed, .cut => false,
+            };
+            try out.append(a, fault);
+        }
+    }
+    return .{ .faults = out.items, .bodies = total, .checked = checked };
+}
+
+/// Item queries write rustc's code in the reason.
+fn numbered(a: A, reason: S) A.Error![]const u16 {
+    if (reason.len < 5 or reason[0] != 'E' or (reason.len > 5 and std.ascii.isAlphanumeric(reason[5]))) return &.{};
+    const n = std.fmt.parseUnsigned(u16, reason[1..5], 10) catch return &.{};
+    return a.dupe(u16, &.{n});
+}
+
+fn nameCodes(code: defs.Code) []const u16 {
+    return switch (code) {
+        .syntax, .unresolved_macro, .no_rule_matched, .recursion_limit, .invalid_attribute, .compile_error, .gap => &.{},
+        .unresolved_import => &.{ 432, 433, 463 },
+        .unresolved_path => &.{ 261, 405, 408, 411, 412, 416, 423, 424, 425, 426, 433, 531, 532, 573, 574, 576 },
+        .ambiguous => &.{659},
+        .private => &.{ 603, 616, 624, 364, 365 },
+        .duplicate => &.{ 428, 403, 415, 416, 252, 254, 255, 260 },
+        .missing_file => &.{583},
+    };
+}
+
+fn typedCodes(a: A, code: typed_tree.Code) A.Error![]const u16 {
+    return switch (code) {
+        .gap, .other, .member_escapes => &.{},
+        else => a.dupe(u16, &.{@backingInt(code)}),
+    };
+}
+
+fn flowCodes(a: A, code: @import("flow/fault.zig").Code) A.Error![]const u16 {
+    return switch (code) {
+        .lifetime => &.{ lifetime, 521, 621, 700, 310, 309 },
+        else => a.dupe(u16, &.{@backingInt(code)}),
+    };
+}

@@ -179,6 +179,8 @@ pub const Session = struct {
         built: []?*const Crate,
         /// How long each crate took one thread, where `all` built it.
         ns: []u64,
+        /// 0 where `all` built it: threads share the files of a crate, so nobody knows.
+        instructions: []u64,
         cursor: usize = 0,
         scripts: []const ?@import("host/mod.zig").Output = &.{},
         expansions: []const []const names.Proc = &.{},
@@ -205,7 +207,8 @@ pub const Session = struct {
             @memset(built, null);
             const ns = try a.alloc(u64, need.len);
             @memset(ns, 0);
-            return .{ .units = units[0..need.len], .needed = need, .built = built, .ns = ns };
+            const instructions = try a.dupe(u64, ns);
+            return .{ .units = units[0..need.len], .needed = need, .built = built, .ns = ns, .instructions = instructions };
         }
 
         pub fn prepareHost(p: *Plan, a: A, cache: *@import("host/mod.zig").Cache, compiler: [32]u8, images: []const ?@import("host/mod.zig").Image) !void {

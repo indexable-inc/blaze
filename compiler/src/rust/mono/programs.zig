@@ -1,6 +1,6 @@
 //! Programs over the real library, smallest first. The run rung builds each
 //! with the pinned sources and with rustc and compares every output.
-const Program = struct { name: []const u8, body: []const u8 };
+pub const Program = struct { name: []const u8, body: []const u8 };
 
 /// Programs that call a published crate. Its code is not ours, so both
 /// executables run confined, print what they find and exit with zero. Printing
@@ -38,6 +38,8 @@ pub const packaged = [_]Packaged{
 
 /// Std is linked, but only what `main` reaches becomes code.
 pub const head = "#![no_main]\n#![feature(specialization, core_intrinsics)]\n#![allow(incomplete_features, internal_features)]\n#[unsafe(no_mangle)] pub extern \"C\" fn main() -> i32 { run() }\n";
+/// The whole program as a person writes it: std's own start and `println!`.
+pub const hello = "fn main() { println!(\"hello\"); }\n";
 pub const all = [_]Program{
     .{ .name = "unwrap_or", .body = "fn get(x: Option<i32>) -> i32 { x.unwrap_or(3) } fn run() -> i32 { get(Some(40)) - get(None) }" },
     .{ .name = "wrapping", .body = "fn run() -> i32 { (u32::MAX.wrapping_add(8).wrapping_mul(3) ^ 5u32.wrapping_sub(6)) as i32 & 127 }" },
