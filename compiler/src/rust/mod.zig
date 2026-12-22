@@ -37,6 +37,10 @@ test {
     // Contracts without users yet: resolve every field type.
     inline for (.{ hir.Node, hir.PatNode, hir.Stmt, hir.Body, hir.Closure, hir.Format, hir.Asm, typed.Typed, typed.Adjust, typed.Closure, typed.Fault, graph.Body, graph.Statement, graph.Terminator, graph.BlockInfo, graph.Projection }) |T| _ = @sizeOf(T);
 }
+pub const names = @import("names/crate.zig");
+test {
+    _ = names;
+}
 pub const items = @import("items/mod.zig");
 test {
     _ = items;

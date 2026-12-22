@@ -16,7 +16,7 @@ const now = @import("../accel/platform.zig").now;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
-pub const Rung = enum { lex, syntax, graph, items };
+pub const Rung = enum { lex, syntax, graph, names, items };
 
 const File = struct { crate: u32, edition: Edition, path: []const u8 };
 
@@ -102,7 +102,7 @@ fn faultAt(a: Allocator, kind: []const u8, src: []const u8, offset: u32) !Fault 
 
 const Cluster = struct { kind: []const u8, files: u32 = 0, crates: u32 = 0, sole: u32 = 0, last: u32 = std.math.maxInt(u32), path: []const u8, fault: Fault };
 
-pub const Options = struct { rung: Rung = .syntax, top: usize = 25, failures: bool = false, all_files: bool = false, jobs: u32 = 0, oracle: bool = false, unlocked: bool = false };
+pub const Options = struct { rung: Rung = .syntax, top: usize = 25, failures: bool = false, all_files: bool = false, jobs: u32 = 0, oracle: bool = false, unlocked: bool = false, names_root: ?[]const u8 = null };
 
 pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u8 {
     var opts: Options = .{};
@@ -110,6 +110,8 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
     for (args) |arg| {
         if (std.mem.startsWith(u8, arg, "--rung=")) {
             opts.rung = std.meta.stringToEnum(Rung, arg["--rung=".len..]) orelse return error.UnknownRung;
+        } else if (std.mem.startsWith(u8, arg, "--names-root=")) {
+            opts.names_root = arg["--names-root=".len..];
         } else if (std.mem.eql(u8, arg, "--oracle")) {
             opts.oracle = true;
         } else if (std.mem.eql(u8, arg, "--unlocked")) {
@@ -131,6 +133,8 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
 }
 
 pub fn run(a: Allocator, io: Io, roots: []const []const u8, opts: Options, w: *Io.Writer) !u8 {
+    if (opts.rung == .names) return @import("names.zig").run(a, io, roots, opts.top, opts.names_root, opts.jobs, opts.unlocked, w);
+    if (opts.names_root != null) return error.UnknownFlag;
     if (opts.rung == .items) {
         if (opts.oracle) {
             if (roots.len != 1) return error.ExpectedOneCorpus;
@@ -138,7 +142,6 @@ pub fn run(a: Allocator, io: Io, roots: []const []const u8, opts: Options, w: *I
         }
         if (opts.all_files) return error.ItemsRequireCrateRoots;
         const rust = @import("../rust/mod.zig");
-        if (!@hasDecl(rust, "names")) return error.NamesUnavailable;
         return @import("items.zig").run(rust.names, a, io, roots, opts, w);
     }
     if (opts.rung == .graph) {
