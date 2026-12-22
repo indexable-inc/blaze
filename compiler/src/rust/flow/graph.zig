@@ -251,6 +251,8 @@ pub const Body = struct {
     frame: ?Frame = null,
     /// Of `const { .. }`: its value has its type with `'static` everywhere, and not for all lifetimes.
     eternal: bool = false,
+    /// What the columns ask of the arguments. Null where nothing stores the body.
+    questions: ?*const @import("questions.zig").Questions = null,
 
     pub fn projection(self: *const Body, p: Place) []const Projection {
         return self.projections[p.path.start..][0..p.path.len];

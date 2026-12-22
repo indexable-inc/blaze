@@ -1,7 +1,7 @@
 //! Leaves out of a lowered graph whatever does nothing: a drop that ends nothing, with its flag, the tag
 //! that it reads and a landing pad that only resumes, then dead blocks and lone jumps. Flow tidies each
-//! graph once. A generic graph still asks whether a type owes a drop, and `settle` puts in the answer of
-//! an instance's arguments, so an instance never holds a question.
+//! graph once. A generic graph still asks whether a type owes a drop, and `settle` makes the graph
+//! for one set of answers, which all instances with these answers share.
 const std = @import("std");
 const g = @import("../graph.zig");
 const A = std.mem.Allocator;
