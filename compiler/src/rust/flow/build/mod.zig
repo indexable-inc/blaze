@@ -63,6 +63,8 @@ const Builder = struct {
     tails: List(usize) = .empty,
     /// Jumps out of such a tail. Which temporaries outlive the locals is known only at its end, so `hole` is filled last.
     exits: List(struct { live: []g.Local, mark: usize, hole: g.Block, after: g.Block, origin: O }) = .empty,
+    /// The operands made in such a tail. What takes them ends them, so they never outlive the locals.
+    passed: IdMap(g.Local, void) = .empty,
     current: g.Block = .entry,
     first: u32 = 0,
     depth: u32 = 0,
@@ -239,6 +241,27 @@ const Builder = struct {
             s.finish(.{ .goto = x.after }, x.origin);
         }
     }
+    /// What an operation takes. Only an unwind or a jump before that ends it.
+    pub fn taken(s: *Builder, l: g.Local) !void {
+        if (s.tails.items.len != 0) try s.passed.put(s.a, l, {});
+    }
+    /// The temporaries that live on, the locals, then the operands: the end takes them from the back.
+    fn arrange(s: *Builder, list: []g.Local, locals: usize) !usize {
+        const old = try s.a.dupe(g.Local, list);
+        var n: usize = 0;
+        for (old[locals..]) |l| if (!s.passed.contains(l)) {
+            list[n] = l;
+            n += 1;
+        };
+        const kept = n;
+        @memcpy(list[n..][0..locals], old[0..locals]);
+        n += locals;
+        for (old[locals..]) |l| if (s.passed.contains(l)) {
+            list[n] = l;
+            n += 1;
+        };
+        return kept;
+    }
     /// Ends the locals of a block, `mark..tail`, below the temporaries of its
     /// tail, which live on. An unwind or a jump out of the tail also ends the locals first.
     fn outlive(s: *Builder, mark: usize, tail: usize, jumps: usize, o: O) !void {
@@ -251,15 +274,14 @@ const Builder = struct {
             if (x.mark >= tail) continue;
             var kept: usize = 0;
             while (kept < temps.len and tail + kept < x.live.len and x.live[tail + kept] == temps[kept]) kept += 1;
-            std.mem.rotate(g.Local, x.live[mark .. tail + kept], locals.len);
+            _ = try s.arrange(x.live[mark .. tail + kept], locals.len);
         }
         const ordered = for (locals) |l| {
             if (s.drops(l)) break true;
         } else false;
         s.active.items.len = mark;
-        for (temps) |l| try s.activate(l, o);
-        const kept = s.active.items.len;
-        for (locals) |l| try s.activate(l, o);
+        const kept = mark + try s.arrange(all, tail - mark);
+        for (all) |l| try s.activate(l, o);
         if (ordered) for (entries) |entry| if (entry) |b| {
             // The flags skip what the unwind did not reach.
             s.blocks.items[@backingInt(b)].terminator = .{ .goto = s.unwind(s.active.items.len).cleanup };
@@ -465,6 +487,7 @@ const Builder = struct {
         const d = try s.temp(t, s.h.expr_origins[i]);
         try s.into(e, d);
         try s.settle(d.local, s.h.expr_origins[i]);
+        try s.taken(d.local);
         if (s.facts.guarded.contains(t)) return .{ .move = d };
         return s.read(t, d);
     }

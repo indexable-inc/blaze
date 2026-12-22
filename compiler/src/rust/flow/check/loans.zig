@@ -208,6 +208,8 @@ fn Analysis(comptime Q: type) type {
         nodes: std.ArrayList(Node) = .empty,
         used: []u32 = &.{},
         dropped: []u32 = &.{},
+        /// What the end of each dropped local looks at.
+        ended: std.AutoArrayHashMapUnmanaged(g.Local, []const T) = .empty,
         /// Drop slots start here.
         drops: u32 = 0,
         /// The slots live at the start of each block.
@@ -796,6 +798,16 @@ fn Analysis(comptime Q: type) type {
 
         // Where each local is live.
 
+        fn ends(s: *S) !void {
+            if (s.loans.items.len == 0) return;
+            for (s.events.items) |ev| if (ev.access == .drop and ev.owned) {
+                const entry = try s.ended.getOrPut(s.a, ev.local);
+                if (entry.found_existing) continue;
+                var seen: std.ArrayList(T) = .empty;
+                try reach.local(&s.c, s.c.locals[@backingInt(ev.local)], &seen);
+                entry.value_ptr.* = seen.items;
+            };
+        }
         fn arrange(s: *S) !void {
             s.words = (s.loans.items.len + 63) / 64;
             const n = s.b.locals.len;
@@ -810,18 +822,12 @@ fn Analysis(comptime Q: type) type {
                 try s.slot(&s.used[l], @fromBackingInt(@as(u32, @intCast(l))), from);
             }
             s.drops = @intCast(s.slots.items.len);
-            const asked = try s.a.alloc(bool, n);
-            @memset(asked, false);
-            for (s.events.items) |ev| if (ev.access == .drop and ev.owned) {
-                const l = @backingInt(ev.local);
-                if (asked[l] or s.used[l] == none) continue;
-                asked[l] = true;
-                var seen: std.ArrayList(T) = .empty;
-                try reach.local(&s.c, s.c.locals[l], &seen);
+            for (s.ended.keys(), s.ended.values()) |l, seen| {
+                if (s.used[@backingInt(l)] == none) continue;
                 const from = s.nodes.items.len;
-                for (seen.items) |t| for (try s.c.live(t)) |p| try s.nodes.append(s.a, p.node);
-                try s.slot(&s.dropped[l], ev.local, from);
-            };
+                for (seen) |t| for (try s.c.live(t)) |p| try s.nodes.append(s.a, p.node);
+                try s.slot(&s.dropped[@backingInt(l)], l, from);
+            }
             const states = try std.math.mul(usize, s.blocks.len, 2 * s.words + s.slots.items.len / 64 + 1);
             if (states > 1 << 23 or try std.math.mul(usize, s.slots.items.len, s.words) > 1 << 23) return error.GapLoanCount;
 
@@ -1335,6 +1341,7 @@ fn Analysis(comptime Q: type) type {
                 block.end = @intCast(s.events.items.len);
                 block.edges_end = @intCast(s.edges.items.len);
             }
+            try s.ends();
             try s.prepare();
             try s.promises();
             var proof: Proof = .{};
