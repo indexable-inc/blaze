@@ -7,7 +7,7 @@ const A = std.mem.Allocator;
 const S = []const u8;
 const fmt = std.fmt.allocPrint;
 
-fn validate(name: S) !void {
+pub fn validate(name: S) !void {
     if (name.len == 0 or name.len > 64) return error.InvalidRegistryName;
     for (name) |c| if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-') return error.InvalidRegistryName;
 }
@@ -25,6 +25,7 @@ fn url(a: A, name: S) !S {
 }
 
 const Request = struct {
+    client: *Client,
     uri: S,
     condition: ?S,
     body: S,
@@ -33,26 +34,89 @@ const Request = struct {
 
 const Status = enum { changed, unchanged };
 
-fn curl(a: A, io: Io, request: Request) !Status {
-    const args = [_]S{
-        "curl",           "--disable",      "--silent",                  "--show-error",
-        "--user-agent",   "blaze",          "--max-time",                "60",
-        "--max-filesize", "67108864",       "--output",                  request.body,
-        "--etag-save",    request.tag,      "--write-out",               "%{http_code}",
-        request.uri,      "--etag-compare", request.condition orelse "",
-    };
-    const result = try std.process.run(a, io, .{
-        .argv = args[0..if (request.condition != null) args.len else args.len - 2],
-        .stdout_limit = .limited(16),
-        .stderr_limit = .limited(8192),
-    });
-    defer a.free(result.stdout);
-    defer a.free(result.stderr);
-    if (result.term != .exited or result.term.exited != 0) return error.IndexTransport;
-    if (std.mem.eql(u8, result.stdout, "304")) return .unchanged;
-    if (std.mem.eql(u8, result.stdout, "200")) return .changed;
-    if (std.mem.eql(u8, result.stdout, "404")) return error.RegistryNameMissing;
-    return error.IndexHttpStatus;
+const Response = struct { body: S, tag: S };
+
+pub const Client = struct {
+    http: std.http.Client,
+
+    pub fn init(a: A, io: Io) Client {
+        return .{ .http = .{ .allocator = a, .io = io } };
+    }
+
+    pub fn deinit(self: *Client) void {
+        self.http.deinit();
+    }
+
+    pub fn get(self: *Client, a: A, uri: S) !S {
+        const response = try self.download(a, uri, null) orelse return error.UnexpectedNotModified;
+        a.free(response.tag);
+        return response.body;
+    }
+
+    fn download(self: *Client, a: A, uri: S, condition: ?S) !?Response {
+        if (!std.mem.startsWith(u8, uri, "https://")) return error.RegistryRequiresHttps;
+        const parsed = try std.Uri.parse(uri);
+        var attempt: u32 = 0;
+        while (true) : (attempt += 1) {
+            return self.once(a, parsed, condition) catch |err| switch (err) {
+                error.ReadFailed, error.WriteFailed, error.HttpConnectionClosing, error.RegistryBusy => {
+                    if (attempt == 3) return err;
+                    try Io.sleep(self.http.io, .fromSeconds(@as(i64, 1) << @intCast(attempt)), .awake);
+                    continue;
+                },
+                else => return err,
+            };
+        }
+    }
+
+    fn once(self: *Client, a: A, uri: std.Uri, condition: ?S) !?Response {
+        const limit = 64 * 1024 * 1024;
+        if (condition) |tag| {
+            for (tag) |b| if (b < ' ' or b == 127) return error.InvalidRegistryTag;
+        }
+        const headers = [_]std.http.Header{.{ .name = "If-None-Match", .value = condition orelse "" }};
+        var req = try self.http.request(.GET, uri, .{
+            .headers = .{ .user_agent = .{ .override = "blaze" }, .accept_encoding = .{ .override = "identity" } },
+            .extra_headers = headers[0..@intFromBool(condition != null)],
+            .redirect_behavior = .unhandled,
+        });
+        defer req.deinit();
+        errdefer if (req.connection) |conn| {
+            conn.closing = true;
+        };
+        try req.sendBodiless();
+        var response = try req.receiveHead(&.{});
+        switch (response.head.status) {
+            .ok => {},
+            .not_modified => {
+                // A 304 can advertise the length of the unchanged representation.
+                req.response_content_length = 0;
+                req.response_transfer_encoding = .none;
+                return null;
+            },
+            .not_found => return error.RegistryNameMissing,
+            .too_many_requests, .internal_server_error, .bad_gateway, .service_unavailable, .gateway_timeout => return error.RegistryBusy,
+            else => return error.RegistryHttpStatus,
+        }
+        if (response.head.content_encoding != .identity) return error.RegistryEncoding;
+        if ((response.head.content_length orelse 0) > limit) return error.RegistryResponseTooLarge;
+        var headers_it = response.head.iterateHeaders();
+        const tag = while (headers_it.next()) |header| {
+            if (std.ascii.eqlIgnoreCase(header.name, "etag")) break try a.dupe(u8, header.value);
+        } else "";
+        errdefer a.free(tag);
+        var buf: [16384]u8 = undefined;
+        const body = try response.reader(&buf).allocRemaining(a, .limited(limit));
+        return .{ .body = body, .tag = tag };
+    }
+};
+
+fn sendIndex(a: A, io: Io, req: Request) !Status {
+    const tag = if (req.condition) |path| try cwd().readFileAlloc(io, path, a, .limited(4096)) else null;
+    const response = try req.client.download(a, req.uri, if (tag) |t| std.mem.trimEnd(u8, t, "\r\n") else null) orelse return .unchanged;
+    try cwd().writeFile(io, .{ .sub_path = req.body, .data = response.body });
+    if (response.tag.len != 0) try cwd().writeFile(io, .{ .sub_path = req.tag, .data = response.tag });
+    return .changed;
 }
 
 fn present(io: Io, path: S) !bool {
@@ -63,20 +127,21 @@ fn present(io: Io, path: S) !bool {
     return stat.size != 0;
 }
 
-fn refresh(a: A, io: Io, dir: S, name: S, comptime send: anytype) !void {
+fn refresh(a: A, io: Io, dir: S, name: S, client: *Client, comptime send: anytype) !void {
     const uri = try url(a, name);
     const dest = try fmt(a, "{s}/{s}", .{ dir, name });
     const guard = try cwd().createFile(io, try fmt(a, "{s}.lock", .{dest}), .{ .truncate = false, .lock = .exclusive });
     defer guard.close(io);
     const tmp = try stage(a, io, dest);
-    const result = exchange(a, io, uri, dest, tmp, send);
+    const result = exchange(a, io, uri, dest, tmp, client, send);
     try cwd().deleteTree(io, tmp);
     return result;
 }
 
-fn exchange(a: A, io: Io, uri: S, dest: S, tmp: S, comptime send: anytype) !void {
+fn exchange(a: A, io: Io, uri: S, dest: S, tmp: S, client: *Client, comptime send: anytype) !void {
     const tag = try fmt(a, "{s}.etag", .{dest});
     const req: Request = .{
+        .client = client,
         .uri = uri,
         .condition = if (try present(io, dest) and try present(io, tag)) tag else null,
         .body = try fmt(a, "{s}/body", .{tmp}),
@@ -97,6 +162,7 @@ fn exchange(a: A, io: Io, uri: S, dest: S, tmp: S, comptime send: anytype) !void
 }
 
 const Worker = struct {
+    client: *Client,
     allocator: A,
     io: Io,
     dir: S,
@@ -111,7 +177,7 @@ const Worker = struct {
             const i = w.next.fetchAdd(1, .monotonic);
             if (i >= w.names.len) return;
             _ = scratch.reset(.retain_capacity);
-            refresh(scratch.allocator(), w.io, w.dir, w.names[i], curl) catch |err| {
+            refresh(scratch.allocator(), w.io, w.dir, w.names[i], w.client, sendIndex) catch |err| {
                 w.failure = err;
                 return;
             };
@@ -124,13 +190,15 @@ pub fn batch(a: A, io: Io, dir: S, names: []const S) !void {
     if (names.len == 0) return;
     for (names) |name| try validate(name);
     try cwd().createDirPath(io, dir);
+    var client = Client.init(a, io);
+    defer client.deinit();
     const workers = try a.alloc(Worker, @min(8, names.len));
     defer a.free(workers);
     var next = std.atomic.Value(usize).init(0);
     var group: Io.Group = .init;
     defer group.cancel(io);
     for (workers) |*w| {
-        w.* = .{ .allocator = a, .io = io, .dir = dir, .names = names, .next = &next };
+        w.* = .{ .client = &client, .allocator = a, .io = io, .dir = dir, .names = names, .next = &next };
         group.async(io, Worker.work, .{w});
     }
     try group.await(io);
@@ -149,6 +217,9 @@ test "rust.package sparse index paths and conditional publication" {
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    var client = Client.init(a, t.io);
+    defer client.deinit();
+    try t.expectError(error.RegistryRequiresHttps, client.get(a, "http://example.invalid"));
     const Fake = struct {
         fn first(_: A, io: Io, req: Request) !Status {
             try t.expect(req.condition == null);
@@ -165,8 +236,8 @@ test "rust.package sparse index paths and conditional publication" {
             return error.IndexTransport;
         }
     };
-    try refresh(a, t.io, dir, "Ab_C", Fake.first);
-    try t.expectError(error.IndexTransport, refresh(a, t.io, dir, "Ab_C", Fake.broken));
-    try refresh(a, t.io, dir, "Ab_C", Fake.again);
+    try refresh(a, t.io, dir, "Ab_C", &client, Fake.first);
+    try t.expectError(error.IndexTransport, refresh(a, t.io, dir, "Ab_C", &client, Fake.broken));
+    try refresh(a, t.io, dir, "Ab_C", &client, Fake.again);
     try t.expectEqualStrings("{}\n", try tmp.dir.readFileAlloc(t.io, "Ab_C", a, .limited(64)));
 }
