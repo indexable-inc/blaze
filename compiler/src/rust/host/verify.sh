@@ -12,8 +12,10 @@ printf declared >"$root/src/input"
 zig cc -O2 src/rust/host/worker.c -o "$root/worker"
 CARGO_MANIFEST_DIR="$root/dependency" rustc +nightly-2026-11-15 -Ccodegen-units=1 --crate-type cdylib src/rust/host/hostile.rs -o "$root/script.dylib"
 (
+ln -s "$PWD/src" "$root/src_compiler"
+printf 'comptime { _ = @import("src_compiler/rust/host/oracle.zig"); }\n' >"$root/entry.zig"
 cd src/rust/host
-zig build-obj -j2 -O ReleaseFast -fPIC -lc oracle.zig -femit-bin="$root/oracle.o"
+zig build-obj -j2 -O ReleaseFast -fPIC -lc "$root/entry.zig" -femit-bin="$root/oracle.o"
 rustc +nightly-2026-11-15 -Ccodegen-units=1 -O --crate-type cdylib client.rs -Clink-arg="$root/oracle.o" -o "$root/client.dylib"
 )
 rustc +nightly-2026-11-15 -vV >"$root/version"

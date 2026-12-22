@@ -31,7 +31,7 @@ fn identifier(symbol: S) !TokenTag {
 
 const Literal = @FieldType(b.Tree, "literal");
 const Quote = struct { tag: TokenTag, prefix: S = "", delimiter: u8 = '"', hashes: u8 = 0 };
-fn literal(a: A, buf: *std.ArrayList(u8), value: Literal) !TokenTag {
+pub fn literal(a: A, buf: *std.ArrayList(u8), value: Literal) !TokenTag {
     const spec: Quote = switch (value.kind) {
         .integer => .{ .tag = .int_lit, .delimiter = 0 },
         .float => .{ .tag = .float_lit, .delimiter = 0 },
