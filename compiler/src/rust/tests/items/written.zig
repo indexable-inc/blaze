@@ -46,6 +46,20 @@ test "rust.items a Copy impl needs every field to be Copy" {
     }) |case| try expectItems(.rust2024, defs ++ case[0], case[1]);
 }
 
+test "rust.items a declared value beside a variant with fields needs a named tag type" {
+    inline for (.{
+        .{ "enum E{A=1,B(u8)}", "E0732" },
+        .{ "enum E{A=1,B()}", "E0732" },
+        .{ "enum E{A()=1}", "E0732" },
+        .{ "enum E{A=1,B{}}", "E0732" },
+        .{ "#[repr(C)] enum E{A=1,B(u8)}", "E0732" },
+        .{ "#[repr(u8)] enum E{A=1,B(u8)=4}", null },
+        .{ "#[repr(C,u8)] enum E{A=1,B(u8)}", null },
+        .{ "enum E{A=1,B}", null },
+        .{ "enum E{A,B(u8)}", null },
+    }) |case| try expectItems(.rust2024, lang ++ case[0], case[1]);
+}
+
 test "rust.items elided lifetimes inside an object and behind a wrapped self" {
     const defs = lang ++ "trait I{type X;} struct Pin<P>(P); #[lang=\"fn_once\"] #[rustc_paren_sugar] trait O<A>{#[lang=\"fn_once_output\"] type Output;} struct S; ";
     inline for (.{

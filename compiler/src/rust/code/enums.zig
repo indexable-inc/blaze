@@ -43,8 +43,8 @@ pub const Enum = struct {
         if (explicit) result.values = try cache.discriminants(adt);
         switch (result.info.tag) {
             .direct => |width| if (width > 8) return error.GapEnumTag,
-            // An explicit value beside fields needs a fixed representation, which has no niche.
-            .niche => if (explicit) return error.GapEnumNiche,
+            // E0732: a declared value beside fields needs a fixed representation, which has no niche.
+            .niche => if (explicit) return error.InvalidEnum,
             .single, .none => {},
         }
         for (variants, 0..) |types, i| {
