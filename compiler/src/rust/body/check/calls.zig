@@ -647,17 +647,17 @@ const Chain = struct {
             .adt, .param, .dynamic, .alias => try @import("operator.zig").deref(c, s, last) orelse return false,
             else => return false,
         };
-        try chain.items.append(c.a, try pointed(c, next));
+        try chain.items.append(c.a, try settled(c, next));
         return true;
     }
 
-    /// `&?T` would match a trait's method for every `T`, so its pointee must be known too.
-    fn pointed(c: anytype, t: T) !T {
+    /// `&?T` matches a trait's method for every `T` and `Option<?T>` several of
+    /// its own, so what the goals already say about the inside counts too.
+    fn settled(c: anytype, t: T) !T {
         const v = try known(c, t);
-        var k = c.ts.get(v);
-        if (k != .ref) return v;
-        k.ref.ty = try known(c, k.ref.ty);
-        return c.ts.make(k);
+        if (!c.ts.flags(v).has_infer) return v;
+        try solve(c, false);
+        return c.table.resolve(v);
     }
 
     /// `self: Pin<&Self>` is a method of the type that the receiver points to,
@@ -691,7 +691,7 @@ fn select(c: anytype, e: Expr, x: Method, initial: T) !T {
     var array: ?T = null;
     var chain: Chain = .{};
     defer chain.items.deinit(c.a);
-    try chain.items.append(c.a, try Chain.pointed(c, initial));
+    try chain.items.append(c.a, try Chain.settled(c, initial));
     for (0..64) |depth| {
         const base = chain.items.items[depth];
         const kind = c.ts.get(base);
