@@ -12,6 +12,7 @@ const session = @import("../rust/session.zig");
 const names = @import("../rust/names/crate.zig");
 const verdicts = @import("verdicts.zig");
 const Settled = @import("settled.zig").Settled;
+const ProgramImage = @import("program_image.zig").Program;
 const library_names = @import("library_names.zig");
 const Team = @import("../fast/team.zig").Team;
 const ids = @import("../rust/ids.zig");
@@ -27,10 +28,10 @@ const A = std.mem.Allocator;
 const S = []const u8;
 
 /// A package with every body checked.
-const Loaded = struct { dir: S, name: S, alone: bool, package: project.Package, db: *session.Database, report: checker.Report, times: Times, library: ?*Library, settling: ?Settling };
+const Loaded = struct { dir: S, name: S, alone: bool, package: project.Package, db: *session.Database, report: checker.Report, times: Times, library: ?*Library, settling: ?Settling, program: ?*ProgramImage };
 
 /// What makes a check with no fault the last one until something changes.
-const Settling = struct { record: Settled, witness: *const files.Witness };
+const Settling = struct { record: *const Settled, witness: *const files.Witness };
 
 /// Nanoseconds from the source to a program on disk, one stage after the other.
 pub const Times = struct {
@@ -83,8 +84,9 @@ fn load(a: A, io: Io, shared: ?*const Library, given: S, target: Target, workers
         const home = try userHome();
         const corpus = try files.corpus(a);
         const below: library_names.Place = try .of(a, io, home, try session.pinned(a), options, try @import("replay.zig").identity(a, io, corpus));
-        var record: Settled = .of(io, home, below.key, try @import("../store/artifact_cache.zig").compilerId(io), &ready, dir, file);
-        if (try record.holds(a, corpus, ready.sources, .{ .pool = workers })) return error.Unchanged;
+        const record = try a.create(Settled);
+        record.* = .of(io, home, below.key, try @import("../store/artifact_cache.zig").compilerId(io), &ready, dir, file);
+        if (try record.holds(a, corpus, ready.sources, .{ .pool = workers }) == .yes) return error.Unchanged;
         // Macros read it.
         for (ready.plan.units) |u| if (file == null) try witness.note(try std.fs.path.join(a, &.{ u.package.dir, "Cargo.toml" }));
         settling = .{ .record = record, .witness = witness };
@@ -101,6 +103,11 @@ fn load(a: A, io: Io, shared: ?*const Library, given: S, target: Target, workers
     var above = o;
     if (lib) |l| {
         above.kept = .{ .library = l, .published = cache.src_dir };
+        if (settling) |s| {
+            const image = try a.create(ProgramImage);
+            image.* = .{ .record = s.record, .witness = witness };
+            above.program = image;
+        }
     }
     var p = try ready.open(a, shared orelse lib, io, above, if (settling != null) witness else null);
     errdefer p.release();
@@ -108,11 +115,16 @@ fn load(a: A, io: Io, shared: ?*const Library, given: S, target: Target, workers
         settling = null;
     };
     if (lib) |l| if (l.dependencies) |d| if (d.refused) |err| try w.print("the dependencies are read again, because their image is refused: {t}\n", .{err});
-    const db = try a.create(session.Database);
-    db.* = try p.front.queries(@intCast(workers.threadCount()));
+    const mapped = if (above.program) |x| x.db else null;
+    if (above.program) |x| if (x.refused) |err| try w.print("the package is read again, because its image is refused: {t}\n", .{err});
+    const db = mapped orelse blk: {
+        const db = try a.create(session.Database);
+        db.* = try p.front.queries(@intCast(workers.threadCount()));
+        break :blk db;
+    };
     const built = now();
     const at: ?verdicts.At = if (lib) |l| (if (l.place) |place| .{ .home = place.home, .base = place.key, .contents = if (l.dependencies) |d| d.contents else &.{} } else null) else null;
-    const found = try verdicts.judge(a, backing, io, db, try p.crates(a), &p.plan, p.keys, at, .{ .pool = workers });
+    const found = try verdicts.judge(a, backing, io, db, try p.crates(a), &p.plan, p.keys, at, if (above.program) |x| &x.own else null, .{ .pool = workers });
     const whole = now() - built;
     const share = @as(f64, @floatFromInt(found.flow_ns)) / @as(f64, @floatFromInt(@max(1, found.typed_ns + found.flow_ns)));
     return .{
@@ -124,6 +136,7 @@ fn load(a: A, io: Io, shared: ?*const Library, given: S, target: Target, workers
         .report = found,
         .library = lib,
         .settling = settling,
+        .program = if (settling != null) above.program else null,
         .times = .{ .read = built - start, .check = whole, .borrow = @intFromFloat(share * @as(f64, @floatFromInt(whole))) },
     };
 }
@@ -153,6 +166,11 @@ pub fn check(io: Io, dir: S, w: *Io.Writer) !u8 {
     const lacks = try l.package.without(a);
     try report.without(w, lacks);
     if (l.report.status() == 0 and lacks.len == 0) if (l.settling) |s| s.record.keep(a, l.library.?.uses, s.witness, try l.package.made(a)) catch |err| try w.print("the next check reads all of this again, because its record is not written: {t}\n", .{err});
+    if (l.report.status() == 0 and lacks.len == 0) if (l.program) |p| {
+        try w.flush();
+        var front = l.package.front;
+        p.keep(a, general, l.library.?, &front, l.db, lease.pool.threadCount()) catch |err| try w.print("the next check reads the package again, because its image is not written: {t}\n", .{err});
+    };
     try w.flush();
     return if (l.report.status() == 0 and lacks.len != 0) 2 else l.report.status();
 }
@@ -494,7 +512,7 @@ test "rust.check a crate is checked again when it, a file it includes or a depen
         const keys = try verdicts.keys(a, &p.plan, p.keys, at, team);
         try t.expectEqual(2, keys.len);
         for (keys, case[3]) |key, known| try t.expectEqual(known, try stored.has(key));
-        try t.expectEqual(case[4], (try verdicts.judge(a, t.allocator, t.io, &db, try p.crates(a), &p.plan, p.keys, at, team)).status());
+        try t.expectEqual(case[4], (try verdicts.judge(a, t.allocator, t.io, &db, try p.crates(a), &p.plan, p.keys, at, null, team)).status());
     }
 }
 

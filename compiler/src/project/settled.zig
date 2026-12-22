@@ -43,6 +43,8 @@ pub const Settled = struct {
     key: [32]u8,
     /// What the record said, once `holds` read it.
     before: std.StringHashMapUnmanaged(Row) = .empty,
+    /// Those of `before` that have other tokens now. Only `holds` with `.edited` tells of all.
+    edited: std.StringHashMapUnmanaged(void) = .empty,
 
     /// `base` is the key of the library's names, and `by` the compiler. Files and what the library's own scripts left are
     /// not part of the key, but in the record.
@@ -75,13 +77,15 @@ pub const Settled = struct {
         return std.fmt.allocPrint(a, "{s}/.blaze/store/settled-1/{x:0>3}", .{ s.home, s.slot });
     }
 
-    /// Whether the check with this key found nothing, and none of its files changed since. `corpus` has the outputs of
+    pub const Held = enum { no, edited, yes };
+
+    /// Whether the check with this key found nothing, and none of its files changed since, or only sources. `corpus` has the outputs of
     /// the library's scripts, and `roots` the sources of the package.
-    pub fn holds(s: *Settled, a: A, corpus: S, roots: []const S, team: Team) !bool {
-        const bytes = Io.Dir.cwd().readFileAlloc(s.io, try s.path(a), a, .limited(256 << 20)) catch |err| return if (err == error.FileNotFound) false else err;
-        if (bytes.len < @sizeOf(Head)) return false;
+    pub fn holds(s: *Settled, a: A, corpus: S, roots: []const S, team: Team) !Held {
+        const bytes = Io.Dir.cwd().readFileAlloc(s.io, try s.path(a), a, .limited(256 << 20)) catch |err| return if (err == error.FileNotFound) .no else err;
+        if (bytes.len < @sizeOf(Head)) return .no;
         const head = std.mem.bytesToValue(Head, bytes[0..@sizeOf(Head)]);
-        if (!std.mem.eql(u8, &head.key, &s.key) or !std.mem.eql(u8, &head.sum, &sum(bytes[32..]))) return false;
+        if (!std.mem.eql(u8, &head.key, &s.key) or !std.mem.eql(u8, &head.sum, &sum(bytes[32..]))) return .no;
         const count = std.math.cast(usize, head.count) orelse return error.CorruptCheckRecord;
         if (count > bytes.len / @sizeOf(Row)) return error.CorruptCheckRecord;
         const Known = struct { file: S, at: usize, row: Row, changed: bool = false };
@@ -89,7 +93,7 @@ pub const Settled = struct {
         if (head.uses > bytes.len - @sizeOf(Head)) return error.CorruptCheckRecord;
         var at: usize = @sizeOf(Head) + @as(usize, @intCast(head.uses));
         const uses = std.json.parseFromSliceLeaky(Uses, a, bytes[@sizeOf(Head)..at], .{}) catch return error.CorruptCheckRecord;
-        if (!try uses.current(a, s.io, corpus)) return false;
+        if (!try uses.current(a, s.io, corpus)) return .no;
         for (rows) |*row| {
             const end = std.mem.findScalarPos(u8, bytes, at, 0) orelse return error.CorruptCheckRecord;
             if (bytes.len - end - 1 < @sizeOf(Row)) return error.CorruptCheckRecord;
@@ -111,32 +115,37 @@ pub const Settled = struct {
         var again = false;
         for (rows) |row| if (row.changed) {
             again = true;
-            if (row.row.kind != 2) return false;
+            if (row.row.kind != 2) return .no;
         };
-        if (!again) return true;
+        if (!again) return .yes;
         for (rows) |*row| if (row.changed) {
             var witness: files.Witness = .{ .a = a, .io = s.io };
             const reader: files.Reader = .{ .io = s.io, .roots = roots, .witness = &witness };
             // Whoever checks it reads it again and says why it cannot be read.
-            const text_ = reader.bytes(a, row.file) catch |err| return if (err == error.OutOfMemory) err else false;
-            const tokens = try tokensOf(a, text_) orelse return false;
-            if (!std.mem.eql(u8, &tokens, &row.row.tokens)) return false;
+            const text_ = reader.bytes(a, row.file) catch |err| return if (err == error.OutOfMemory) err else .no;
+            const tokens = try tokensOf(a, text_) orelse return .no;
+            if (!std.mem.eql(u8, &tokens, &row.row.tokens)) {
+                try s.edited.put(a, row.file, {});
+                continue;
+            }
             row.row.is = witness.files.get(row.file).?.?;
             bytes[row.at..][0..@sizeOf(Row)].* = std.mem.toBytes(row.row);
         };
+        if (s.edited.count() != 0) return .edited;
         bytes[0..32].* = sum(bytes[32..]);
         try publication.write(s.io, Io.Dir.cwd(), try s.path(a), &.{bytes}, .{ .kind = .private, .make_path = true });
-        return true;
+        return .yes;
     }
 
-    /// The files that only their tokens stand for in all of `crates`, by name. Not for a check with `Macros.sawAll`.
-    fn plain(a: A, crates: []const *const Crate) !std.StringHashMapUnmanaged(S) {
-        var out: std.StringHashMapUnmanaged(S) = .empty;
+    /// The files that only their tokens stand for in all of `crates`, by name. Not for a check with
+    /// `Macros.sawAll`. Null where the crate is from an image and nobody read the file.
+    fn plain(a: A, crates: []const *const Crate) !std.StringHashMapUnmanaged(?S) {
+        var out: std.StringHashMapUnmanaged(?S) = .empty;
         for (crates) |c| {
             var texts = c.texts.iterator();
             while (texts.next()) |entry| {
                 const x = entry.value_ptr;
-                if (c.sources()[@backingInt(entry.key_ptr.*)].from == .file) if (x.bytes) |bytes| try out.put(a, x.file, bytes);
+                if (c.sources()[@backingInt(entry.key_ptr.*)].from == .file) if (x.bytes) |bytes| try out.put(a, x.file, bytes) else if (!x.fixed) try out.put(a, x.file, null);
             }
         }
         for (crates) |c| {
@@ -166,7 +175,7 @@ pub const Settled = struct {
                 row.kind = 1;
                 if (shapes.get(file)) |bytes| {
                     const old = s.before.get(file);
-                    if (if (old != null and old.?.kind == 2 and std.meta.eql(old.?.is, x)) old.?.tokens else try tokensOf(a, bytes)) |tokens| {
+                    if (if (old != null and old.?.kind == 2 and std.meta.eql(old.?.is, x)) old.?.tokens else if (bytes) |b| try tokensOf(a, b) else null) |tokens| {
                         row.kind = 2;
                         row.tokens = tokens;
                     }
@@ -253,18 +262,18 @@ test "rust.check a package is settled until a file that its check read or missed
         const corpus = root;
         const after: project.Ready = try .of(a, &cache, null, o);
         var now: Settled = .of(t.io, root, @splat(case.base), @splat(0), &after, dir, null);
-        try t.expectEqual(case.settled, try now.holds(a, corpus, after.sources, .{}));
+        try t.expectEqual(case.settled, try now.holds(a, corpus, after.sources, .{}) == .yes);
         if (!case.settled) continue;
         // Every byte counts, and so does every length of a write that stopped early.
         const file = try now.path(a);
         const whole = try Io.Dir.cwd().readFileAlloc(t.io, file, a, .unlimited);
         for (0..whole.len) |n| {
             try Io.Dir.cwd().writeFile(t.io, .{ .sub_path = file, .data = whole[0..n] });
-            try t.expect(!try now.holds(a, corpus, after.sources, .{}));
+            try t.expectEqual(.no, try now.holds(a, corpus, after.sources, .{}));
             const wrong = try a.dupe(u8, whole);
             wrong[n] ^= 1;
             try Io.Dir.cwd().writeFile(t.io, .{ .sub_path = file, .data = wrong });
-            try t.expect(!try now.holds(a, corpus, after.sources, .{}));
+            try t.expectEqual(.no, try now.holds(a, corpus, after.sources, .{}));
         }
     }
 }

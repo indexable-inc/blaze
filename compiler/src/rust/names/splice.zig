@@ -195,8 +195,11 @@ fn compare(a: A, old: tt.View, new: tt.View, src: Str, list: []const Body) ![]co
     // A replaced body leaves an earlier end of the file behind.
     const end = std.mem.findScalar(syntax.Tag, old.tokens.tags, .eof).?;
     while (i <= end) {
-        if (j >= new.tokens.tags.len or !try same(old, new, src, i, j)) return error.NotSpliced;
-        if (next < list.len and list[next].open == i) {
+        if (j >= new.tokens.tags.len) return error.NotSpliced;
+        const opens = next < list.len and list[next].open == i;
+        // What the bracket of a body touches is in the body.
+        if (!if (opens) try alike(old, new, src, i, j) else try same(old, new, src, i, j)) return error.NotSpliced;
+        if (opens) {
             const x = list[next];
             next += 1;
             const close = new.mate(j);
@@ -214,8 +217,8 @@ fn compare(a: A, old: tt.View, new: tt.View, src: Str, list: []const Body) ![]co
     return out.items;
 }
 
-/// Whether two tokens are one, and touch what follows alike.
-fn same(old: tt.View, new: tt.View, src: Str, i: u32, j: u32) !bool {
+/// Whether two tokens are one.
+fn alike(old: tt.View, new: tt.View, src: Str, i: u32, j: u32) !bool {
     const tag = old.tokens.tags[i];
     if (tag != new.tokens.tags[j]) return false;
     const word = old.tokens.text.at(i);
@@ -223,6 +226,13 @@ fn same(old: tt.View, new: tt.View, src: Str, i: u32, j: u32) !bool {
         // Only those that a macro reads have their text.
         if (!isDoc(tag) or word == .empty or word != try new.symbols.intern(source.comment(src, new.tokens.starts.?.at(j)))) return false;
     }
+    return true;
+}
+
+/// And whether both touch what follows alike.
+fn same(old: tt.View, new: tt.View, src: Str, i: u32, j: u32) !bool {
+    if (!try alike(old, new, src, i, j)) return false;
+    const tag = old.tokens.tags[i];
     if (tag == .eof or isDoc(tag)) return true;
     const starts = .{ old.tokens.starts.?, new.tokens.starts.? };
     return starts[0].at(i + 1) - starts[0].at(i) == starts[1].at(j + 1) - starts[1].at(j) or old.adjacent(i) == new.adjacent(j);

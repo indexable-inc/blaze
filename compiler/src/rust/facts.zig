@@ -59,9 +59,17 @@ pub const Facts = struct {
         var shared: Shared = .{ .f = &f, .digests = digests, .homes = homes, .lanes = lanes };
         team.each(count, &shared, Shared.one);
         if (shared.failed.load(.monotonic)) return error.OutOfMemory;
+        try f.inherit(digests, homes, db.definitions[below..]);
+        return f;
+    }
+
+    /// The parts of those in `list`, a rising row, that are no items.
+    fn inherit(f: *const Facts, digests: []u128, homes: []u32, list: []const Def) A.Error!void {
+        const named: Named = .{ .f = f };
         // What no node names, such as a constructor, belongs to what is around it. A parent comes first.
-        for (db.definitions[below..], 0..) |d, i| {
-            const c = db.crates[d.crate];
+        for (list) |d| {
+            const i = f.position(d).?;
+            const c = f.db.crates[d.crate];
             if (item(c, d)) continue;
             if (homes[i] == none) {
                 const p = c.row(d).parent;
@@ -69,15 +77,46 @@ pub const Facts = struct {
                 homes[i] = if (item(c, p)) @intCast(at * parts + @backingInt(Part.shell)) else homes[at];
                 var out: Sink = .{};
                 out.wide(digests[homes[i]]);
-                try f.scalars(&out, Named{ .f = &f }, d, d);
+                try f.scalars(&out, named, d, d);
                 digests[homes[i]] = out.end();
             }
         }
-        for (db.definitions[below..], 0..) |d, i| if (!item(db.crates[d.crate], d)) {
+        for (list) |d| if (!item(f.db.crates[d.crate], d)) {
+            const i = f.position(d).?;
             digests[i * parts + @backingInt(Part.shell)] = digests[homes[i]];
             digests[i * parts + @backingInt(Part.body)] = digests[homes[i]];
         };
-        return f;
+    }
+
+    /// Reads the functions `edited` again, whose bodies are new, with all that lies in them. `digests` are its own. Gives the parts that say something else now, by position times `parts`.
+    pub fn again(f: *const Facts, a: A, backing: A, digests: []u128, edited: []const Def) A.Error![]const u32 {
+        std.debug.assert(f.digests.ptr == digests.ptr);
+        var all: std.ArrayList(Def) = .empty;
+        for (edited) |d| try within(a, f.db.crates[d.crate], d, &all);
+        const nested = all.items;
+        std.mem.sort(Def, nested, {}, struct {
+            fn before(_: void, x: Def, y: Def) bool {
+                return if (x.crate != y.crate) x.crate < y.crate else x.index < y.index;
+            }
+        }.before);
+        const homes = try backing.alloc(u32, f.names.len);
+        defer backing.free(homes);
+        for (nested) |d| homes[f.position(d).?] = none;
+        const old = try a.alloc([parts]u128, edited.len + nested.len);
+        for ([_][]const Def{ edited, nested }, [_]usize{ 0, edited.len }) |list, from| {
+            for (list, old[from..][0..list.len]) |d, *to| to.* = digests[f.position(d).? * parts ..][0..parts].*;
+        }
+        var lane: [1]std.heap.ArenaAllocator = .{.init(backing)};
+        defer lane[0].deinit();
+        var shared: Shared = .{ .f = f, .digests = digests, .homes = homes, .lanes = &lane };
+        for (edited) |d| try shared.read(&lane[0], f.position(d).?);
+        try f.inherit(digests, homes, nested);
+        var out: std.ArrayList(u32) = .empty;
+        for ([_][]const Def{ edited, nested }, [_]usize{ 0, edited.len }) |list, from| for (list, old[from..][0..list.len]) |d, was| {
+            const at = f.position(d).? * parts;
+            for (was, digests[at..][0..parts], at..) |x, y, part| if (x != y) try out.append(a, @intCast(part));
+        };
+        return out.items;
     }
 
     pub fn position(f: *const Facts, d: Def) ?usize {
@@ -140,6 +179,13 @@ pub const Facts = struct {
 };
 
 const none = std.math.maxInt(u32);
+
+fn within(a: A, c: *const Crate, d: Def, out: *std.ArrayList(Def)) A.Error!void {
+    for (c.children(d)) |x| {
+        try out.append(a, x);
+        try within(a, c, x, out);
+    }
+}
 
 fn foreign(d: Def) u128 {
     return @as(u128, 1) << 64 | d.raw();
@@ -527,6 +573,7 @@ fn Walk(comptime To: type) type {
 
 const Small = struct {
     threadlocal var text: []const u8 = "";
+    threadlocal var functions: []const Def = &.{};
     fn read(_: A, _: []const u8) ![]const u8 {
         return text;
     }
@@ -541,7 +588,7 @@ const Small = struct {
             const splice = @import("names/splice.zig");
             try splice.prepare(a, @constCast(c), &.empty);
             var scratch: @import("scratch.zig").Scratch = .init(a);
-            _ = try splice.into(a, &scratch, @constCast(c), @fromBackingInt(0), after);
+            functions = (try splice.into(a, &scratch, @constCast(c), @fromBackingInt(0), after)).functions;
         }
         const db = try a.create(Database);
         db.* = try s.queries(1);
@@ -664,6 +711,14 @@ test "rust.facts a crate with an edited body put in says the same as one that is
         const put = try Small.facts(a, base, after);
         try t.expectEqualSlices(u128, new.names, put.names);
         try t.expectEqualSlices(u128, new.digests, put.digests);
+        // The same from those of before.
+        const old = try Small.facts(a, base, null);
+        const again: Facts = .{ .db = put.db, .crates = 0, .below = 0, .names = old.names, .digests = try a.dupe(u128, old.digests) };
+        const changed = try again.again(a, t.allocator, @constCast(again.digests), Small.functions);
+        try t.expectEqualSlices(u128, new.digests, again.digests);
+        var count: usize = 0;
+        for (old.digests, new.digests) |x, y| count += @intFromBool(x != y);
+        try t.expectEqual(count, changed.len);
         const c = .{ new.db.crates[0], put.db.crates[0] };
         try t.expectEqual(c[0].faults().len, c[1].faults().len);
         for (new.db.definitions) |d| {

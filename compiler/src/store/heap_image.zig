@@ -82,8 +82,8 @@ pub fn Writer(comptime Above: type, comptime Errors: type, comptime layer: compt
 
         a: A,
         above: Above,
-        /// The mapped image of the layer below.
-        below: []const u8 = &.{},
+        /// The mapped images of layers below whose values this one can point to.
+        below: []const []const u8 = &.{},
         file: Growing,
         seen: std.AutoHashMapUnmanaged(Origin, usize) = .empty,
         tasks: std.ArrayList(Task) = .empty,
@@ -123,7 +123,9 @@ pub fn Writer(comptime Above: type, comptime Errors: type, comptime layer: compt
         }
 
         pub fn isBelow(w: *const W, x: usize) bool {
-            return x -% @intFromPtr(w.below.ptr) < w.below.len;
+            return for (w.below) |memory| {
+                if (x -% @intFromPtr(memory.ptr) < memory.len) break true;
+            } else false;
         }
 
         /// Copies `items` once, unless the layer below has them, and returns where they are.
@@ -519,7 +521,7 @@ pub fn Image(comptime T: type, comptime Errors: type, comptime layer: comptime_i
 
         /// A reader sees the old file or the whole new one, whatever ends this process. Returns the size.
         /// `expected` is the size, if known.
-        pub fn save(above: anytype, strange: *?anyerror, below: []const u8, a: A, io: Io, dir: Io.Dir, name: []const u8, key: Key, root: *const T, expected: usize) !usize {
+        pub fn save(above: anytype, strange: *?anyerror, below: []const []const u8, a: A, io: Io, dir: Io.Dir, name: []const u8, key: Key, root: *const T, expected: usize) !usize {
             var arena = std.heap.ArenaAllocator.init(a);
             defer arena.deinit();
             var w: Writer(@TypeOf(above), Errors, layer) = .{ .a = arena.allocator(), .above = above, .below = below, .file = try .init(io, dir, name, expected) };
@@ -782,7 +784,7 @@ test "store.heap_image a layer holds only what the one below does not have, and 
         const l = (try L.open(t.io, tmp.dir, "l", key, t.allocator)).?;
         defer l.close();
         l.root.count.n = 2;
-        const size = try U.save({}, &strange, l.memory, t.allocator, t.io, tmp.dir, "u", key, &.{ .count = .{ .it = l.root.count }, .same = l.root.count, .words = &.{ l.root.text[4..], "new" } }, 0);
+        const size = try U.save({}, &strange, &.{l.memory}, t.allocator, t.io, tmp.dir, "u", key, &.{ .count = .{ .it = l.root.count }, .same = l.root.count, .words = &.{ l.root.text[4..], "new" } }, 0);
         try t.expect(size < long.len);
     }
     const l = (try L.open(t.io, tmp.dir, "l", key, t.allocator)).?;

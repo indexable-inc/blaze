@@ -43,7 +43,11 @@ const Run = struct {
         }
         var bodies: std.ArrayList(u8) = .empty;
         for (past.bodies) |d| if (c.row(d).parent != Def.none) try bodies.print(a, "{s}{s}", .{ if (bodies.items.len == 0) "" else " ", try path(mem, &db, d) });
-        if (past.left) |x| past.left = try a.dupe(u8, x);
+        if (past.left) |x| {
+            const to = try a.alignedAlloc(u8, .@"16", x.len);
+            @memcpy(to, x);
+            past.left = to;
+        }
         past.bodies = &.{};
         return .{ .total = found.bodies, .status = found.status(), .report = out.items, .past = past, .bodies = bodies.items };
     }

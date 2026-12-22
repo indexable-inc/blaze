@@ -10,6 +10,7 @@ pub const Database = @import("items/mod.zig").CrateDatabase;
 pub const Common = @import("mono/record.zig").Common;
 pub const most_crates = @import("items/mod.zig").most_crates;
 pub const Key = front.Key;
+pub const Def = @import("ids.zig").Def;
 pub const Plan = front.Plan;
 pub const pinned = front.pinned;
 const ScriptFacts = front.ScriptFacts;

@@ -170,7 +170,7 @@ pub const Dependencies = struct {
         };
         std.debug.assert(at == contents.len);
         const root: Root = .{ .contents = contents, .global = d.db.types.global, .db = d.db, .on = row[row.len - 1] };
-        _ = try Image.save(library_image.Above{}, strange, l.names.?.memory, backing, d.place.io, dir, d.place.name(&buf), d.place.key, &root, if (d.image) |x| x.memory.len else 0);
+        _ = try Image.save(library_image.Above{}, strange, &.{l.names.?.memory}, backing, d.place.io, dir, d.place.name(&buf), d.place.key, &root, if (d.image) |x| x.memory.len else 0);
         try library_names.prune(d.place.io, dir, ".dependencies", kept);
     }
 };

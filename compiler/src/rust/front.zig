@@ -246,6 +246,8 @@ pub const Plan = struct {
     scoring: bool = false,
     reviewed: []const ScriptFacts = &.{},
     printed: ?names.Printed = null,
+    /// Whether a later check wants to put an edited body into the crates; see `names/splice.zig`.
+    again: bool = false,
 
     /// Builds the `roots` and all that they depend on.
     pub fn init(a: A, units: []const Unit, roots: []const usize) !Plan {
@@ -517,6 +519,7 @@ pub const Plan = struct {
         return .{
             .id = @fromBackingInt(@as(u32, @intCast(id))),
             .symbols = s.symbols,
+            .again = p.again,
             .libraries = try s.preludes(deps.items),
             .file = u.root,
             .printed = p.printed,

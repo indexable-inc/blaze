@@ -79,7 +79,7 @@ pub fn save(p: Place, below: library_names.Image, strange: *?anyerror, backing: 
     const dir = try p.open();
     defer dir.close(p.io);
     var buf: Place.Name = .{};
-    const size = try Image.save(Above{}, strange, below.memory, backing, p.io, dir, p.name(&buf), p.key, &root, expected);
+    const size = try Image.save(Above{}, strange, &.{below.memory}, backing, p.io, dir, p.name(&buf), p.key, &root, expected);
     try library_names.prune(p.io, dir, ".library", library_names.usual_kept);
     return size;
 }
@@ -186,7 +186,7 @@ test "rust.mono an image of the library gives later sessions the same programs" 
         const at = switch (kind) {
             .names => place,
             .library => placeOf(place, lower),
-            .dependencies => unreachable,
+            .dependencies, .program => unreachable,
         };
         lower.close();
         var buf: Place.Name = .{};

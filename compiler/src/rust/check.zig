@@ -263,6 +263,35 @@ const Shared = struct {
 /// followed would only repeat it.
 /// With `past`, only what reads something that changed since the last check is asked again. The report is the same.
 pub fn program(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past: ?*reuse.Past) !Report {
+    return either(a, backing, db, roots, team, past, null);
+}
+
+/// The same report for a program that found nothing wrong before an edit of bodies.
+pub fn edited(a: A, backing: A, db: *Database, roots: []const Root, team: Team, edit: reuse.Edit) !Report {
+    return either(a, backing, db, roots, team, null, edit);
+}
+
+/// What a check of `db` that found nothing leaves to `edited`. Null when it did not compare or keep anything.
+pub fn base(a: A, backing: A, db: *const Database, past: *const reuse.Past) !?reuse.Base {
+    var out = try reuse.Base.of(a, backing, past) orelse return null;
+    const lower = db.base.?.definitions.len;
+    var asked: std.DynamicBitSetUnmanaged = try .initEmpty(backing, out.names.len * 4);
+    defer asked.deinit(backing);
+    out.asked(&asked);
+    var rest: std.ArrayList(u32) = .empty;
+    for (db.definitions[lower..], 0..) |d, i| {
+        const has = hasBody(db.crates[d.crate], d, db.crates[d.crate].row(d).kind);
+        out.bodies += @intFromBool(has);
+        for ([_]reads.Ask{ .answer, .rule, .body }) |ask| {
+            const what = i * 4 + @backingInt(ask);
+            if ((ask != .body or has) and !asked.isSet(what)) try rest.append(a, @intCast(what));
+        }
+    }
+    out.rest = rest.items;
+    return out;
+}
+
+fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past: ?*reuse.Past, edit: ?reuse.Edit) !Report {
     var out: std.ArrayList(Fault) = .empty;
     const states = try a.alloc(struct { root: bool = false, whole: bool = true, open: bool = true, lost: bool = false }, db.crates.len);
     @memset(states, .{});
@@ -304,6 +333,10 @@ pub fn program(a: A, backing: A, db: *Database, roots: []const Root, team: Team,
             });
         }
         if (state.open and c.resolved != c.total) return error.UnreportedPath;
+        if (edit != null) {
+            if (!state.open or !state.whole) return error.FaultInEditedProgram;
+            continue;
+        }
         for (c.rows.items(.kind), 0..) |kind, i| {
             const d = try Def.init(c.options.id, @intCast(i));
             const has = hasBody(c, d, kind);
@@ -322,7 +355,7 @@ pub fn program(a: A, backing: A, db: *Database, roots: []const Root, team: Team,
         const state = states[@backingInt(root.crate.options.id)];
         yes.* = state.whole and state.open;
     }
-    if (all.items.len == 0) return .{ .faults = out.items, .bodies = total, .checked = known, .clean = clean };
+    if (edit) |e| total = e.base.bodies else if (all.items.len == 0) return .{ .faults = out.items, .bodies = total, .checked = known, .clean = clean };
     const refused = try a.alloc(std.atomic.Value(bool), db.crates.len);
     @memset(refused, .init(false));
     // What is missing in a crate that is not open could be the reason for anything, and linear types ask in an order of
@@ -330,7 +363,7 @@ pub fn program(a: A, backing: A, db: *Database, roots: []const Root, team: Team,
     const keeping = past != null and !db.obligations and for (states) |state| {
         if (!state.open) break false;
     } else true;
-    db.replays = keeping;
+    db.replays = keeping or edit != null;
     defer db.replays = false;
     const lanes = try a.alloc(Lane, team.size());
     var ready: usize = 0;
@@ -366,6 +399,14 @@ pub fn program(a: A, backing: A, db: *Database, roots: []const Root, team: Team,
     var kept: ?reuse.Reuse = if (keeping and indexed) try .start(a, backing, db, past.?, team) else null;
     if (kept) |*k| {
         try k.verify(workers, team);
+        past.?.facts = k.facts;
+        past.?.world = k.key;
+    }
+    const left: ?[3][]const Def = if (edit) |e| blk: {
+        var k: reuse.Reuse = try .after(a, backing, db, e);
+        break :blk try k.left(e, workers, team);
+    } else null;
+    if (kept != null or left != null) {
         // Whoever asks again hears of what went wrong here.
         db.told.clearRetainingCapacity();
         for (lanes) |*l| l.q.faults.clearRetainingCapacity();
@@ -373,13 +414,13 @@ pub fn program(a: A, backing: A, db: *Database, roots: []const Root, team: Team,
     var report: Report = .{ .bodies = total, .checked = known, .clean = clean };
     inline for (.{ reads.Ask.answer, reads.Ask.rule, reads.Ask.body }, .{ Shared.answer, Shared.rule, Shared.typed }) |ask, func| {
         const every: []const Def = if (ask == .body) targets.items else all.items;
-        shared.defs = if (kept) |*k| blk: {
+        shared.defs = if (left) |x| x[@backingInt(ask)] else if (kept) |*k| blk: {
             var some: std.ArrayList(Def) = .empty;
             for (every) |d| if (!k.stands(d, ask)) try some.append(a, d);
             past.?.counts.asked[@backingInt(ask)] = some.items.len;
             break :blk some.items;
         } else every;
-        if (ask == .body) report.checked += every.len - shared.defs.len;
+        if (ask == .body) report.checked += (if (edit) |e| e.base.bodies else every.len) - shared.defs.len;
         // Only bodies ask a lane's solver. Filling its large tables costs more than an edit's few bodies.
         if (ask == .body) for (lanes) |*l| {
             const wide = shared.defs.len > 64 * lanes.len;
