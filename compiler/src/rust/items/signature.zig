@@ -166,14 +166,8 @@ const Regions = struct {
             .re_bound => |r| if (r.depth >= self.depth) {
                 self.add(try self.ts.make(.{ .re_bound = .{ .depth = r.depth - self.depth, .index = r.index } }));
             },
-            .dynamic => |obj| {
-                _ = try self.visit(obj.region);
-                self.depth += 1;
-                defer self.depth -= 1;
-                _ = try self.visit(obj.preds);
-            },
             else => {
-                const enters = kind == .fn_ptr;
+                const enters = kind == .fn_ptr or kind == .dynamic;
                 self.depth += @intFromBool(enters);
                 defer self.depth -= @intFromBool(enters);
                 _ = try fold.mapChildren(self.ts, t, self);
