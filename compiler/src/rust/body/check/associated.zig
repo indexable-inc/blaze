@@ -615,7 +615,7 @@ test "rust.body method forwarding through fields" {
         .{ "trait A{type X;fn n(&self)->Self::X;} impl A for u8{type X=&'static (u8,bool);fn n(&self)->Self::X{loop{}}} fn g(x:u8)->bool{let (_,b)=A::n(&x);*b}", null },
         .{ "trait A{type X;fn n(&self)->Self::X;} impl A for u8{type X=(u8,);fn n(&self)->Self::X{loop{}}} fn g(x:u8){let (_,_)=A::n(&x);}", .mismatched_types },
         .{ kind ++ "fn g<X>(x:&X)-><X as K>::Q{a(x)}", null },
-        .{ kind ++ "fn g<X,Y>(x:&X)-><Y as K>::Q{a(x)}", .projection_mismatch },
+        .{ kind ++ "fn g<X,Y>(x:&X)-><Y as K>::Q{a(x)}", .mismatched_types },
         .{ qualified ++ "impl m::A for Q {fn f(&self)->u8{self.0.f()}}", null },
         .{ qualified ++ "fn g(x:Q)->u8{x.0.f()}", .no_method },
         .{ "struct P; struct Q(P); trait A{fn f(&self);} impl A for Q{fn f(&self){self.0.f()}}", .no_method },
