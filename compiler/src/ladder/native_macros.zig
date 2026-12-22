@@ -1,7 +1,8 @@
-//! zig build ladder-dev && zig-out/bin/blaze-ladder-dev --macros-native DIR --out=OUT [--only=NAME] [--top=25] [--jobs=4]
+//! zig build ladder-dev && zig-out/bin/blaze-ladder-dev --macros-native DIR --out=OUT [--only=NAME] [--top=25] [--jobs=4] [--keep]
 //! Compiles the programs that run the macro crates of the first 300 roots of DIR/top5000.tsv with this compiler. Then
 //! it resolves the crates of each root and runs every macro call twice, confined: with that program and with the one
 //! the older compiler left in DIR/host. The answers must have the same bytes. Changes nothing in DIR.
+//! --keep uses the programs of an earlier run in OUT, to compare again.
 //! OUT/NAME-ID: a program, or why there is none. OUT/report: a line for each macro crate, then the causes.
 const std = @import("std");
 const host = @import("../rust/host/mod.zig");
@@ -22,7 +23,7 @@ const S = []const u8;
 const A = std.mem.Allocator;
 const path = std.fs.path;
 
-const Options = struct { out: S = "", only: ?S = null, limit: usize = 300, top: usize = 25, jobs: u32 = 4 };
+const Options = struct { out: S = "", only: ?S = null, keep: bool = false, limit: usize = 300, top: usize = 25, jobs: u32 = 4 };
 
 const Row = struct {
     name: S,
@@ -56,7 +57,7 @@ const Live = struct {
         plan.scoring = true;
         try l.replay.outputs(a, &plan, .corpus);
         const stored = plan.macros.?;
-        var fresh = false;
+        var silent = false;
         for (stored.ids, plan.needed, 0..) |key, needed, i| {
             if (!needed) continue;
             const id = key orelse continue;
@@ -67,11 +68,12 @@ const Live = struct {
                 const old = try l.replay.store.program(a, host.images.macroProgram(id), .older);
                 entry.value_ptr.* = .{ .name = name, .dir = try std.fmt.allocPrint(l.keep, "{s}/{s}-{s}", .{ l.o.out, name, std.fmt.bytesToHex(id, .lower)[0..8] }), .oracle = try files.hasFile(l.io, old) };
                 if (l.o.only == null or std.mem.startsWith(u8, name, l.o.only.?)) try l.compile(&plan, i, entry.value_ptr);
-                fresh = true;
             }
             entry.value_ptr.roots += 1;
+            // Most crates that link a macro crate never call it.
+            if (entry.value_ptr.built and entry.value_ptr.oracle and entry.value_ptr.calls == 0) silent = true;
         }
-        if (!fresh) return;
+        if (!silent) return;
         l.macros = stored.*;
         l.macros.records = l.records;
         l.macros.program = program;
@@ -94,6 +96,11 @@ const Live = struct {
         var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
         defer arena.deinit();
         const a = arena.allocator();
+        if (l.o.keep and try files.hasFile(l.io, try path.join(a, &.{ row.dir, "program" }))) {
+            row.ns = 1;
+            row.built = true;
+            return;
+        }
         // The next line tells which crate a crash belongs to.
         try l.w.print("{s}: ", .{row.name});
         try l.w.flush();
@@ -212,6 +219,8 @@ pub fn command(gpa: A, io: Io, args: []const S, w: *Io.Writer) !u8 {
             o.top = try std.fmt.parseInt(usize, arg["--top=".len..], 10);
         } else if (std.mem.startsWith(u8, arg, "--jobs=")) {
             o.jobs = try std.fmt.parseInt(u32, arg["--jobs=".len..], 10);
+        } else if (std.mem.eql(u8, arg, "--keep")) {
+            o.keep = true;
         } else if (std.mem.startsWith(u8, arg, "-")) {
             return error.UnknownFlag;
         } else {
