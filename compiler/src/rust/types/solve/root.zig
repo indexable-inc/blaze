@@ -488,7 +488,7 @@ pub fn Solver(comptime Q: type) type {
             k.is_projection.term = .of(.ty, .err);
             return s.ts.make(k);
         }
-        fn ignored(s: *Self, g: Term) !void {
+        pub fn ignored(s: *Self, g: Term) !void {
             s.regional = true;
             if (s.depth == 0) try s.oweGoal(g, false);
         }
@@ -756,7 +756,7 @@ pub fn Solver(comptime Q: type) type {
             }
             // Every impl and builtin rule refused the goal as it stands. What inference
             // still learns only narrows it, unless the self type itself is open.
-            if (openSelf(ts, t)) return ambiguous;
+            if (openSelf(ts, t, s.q.langOf(tr) != null)) return ambiguous;
             return refused orelse no(g);
         }
         /// `T: Tr` alone says nothing about `T::X`, which then equals only itself.
@@ -945,9 +945,10 @@ pub fn Solver(comptime Q: type) type {
             if (status == .ambiguous) return ambiguous;
             return if ((status == .yes) == (p.polarity == .positive)) yes else no(g);
         }
-        fn openSelf(ts: ty.Types, t: Term) bool {
+        fn openSelf(ts: ty.Types, t: Term, lang: bool) bool {
             return switch (ts.get(t)) {
-                .infer => true,
+                // The index lists every impl for a number, except those that the language supplies.
+                .infer => |v| v.kind == .general or lang,
                 // The goal's aliases are rewritten by now, so a projection
                 // without variables is one that nothing here defines. Its bounds
                 // are all that anyone but its own function knows of an opaque
@@ -1112,9 +1113,9 @@ pub fn Solver(comptime Q: type) type {
             g = try ts.make(kind);
             const items = ts.items(all);
             const self = items[0].term();
-            if (kind == .is_projection and ts.tag(self) != .infer) if (try bounds.pending(s, g, self)) |value| {
+            if (ts.tag(self) != .infer) if (try bounds.pending(s, g, self)) |found| {
                 if (s.sensitive(g)) try s.oweGoal(g, true);
-                return .{ .value = value, .expected = kind.is_projection.term.term() };
+                return found;
             };
             // A function has one signature, so what its aliases wait for does not matter.
             if (ts.tag(self) == .fn_def) if (s.q.langOf(tr)) |lang| if (lang == .@"fn" or lang == .fn_mut or lang == .fn_once) {
@@ -1144,7 +1145,7 @@ pub fn Solver(comptime Q: type) type {
                 // The language supplies impls that the index does not list.
                 else => |tag| if (s.q.langOf(tr)) |lang| switch (lang) {
                     .unsize, .index, .index_mut => {},
-                    .deref, .eq, .partial_ord, .add, .sub, .mul, .div, .rem, .bitand, .bitor, .bitxor, .shl, .shr => if (tag != .ref) return null,
+                    .deref, .eq, .partial_ord, .add, .sub, .mul, .div, .rem, .bitand, .bitor, .bitxor, .shl, .shr => if (tag != .ref and !((lang == .eq or lang == .partial_ord) and (tag == .array or tag == .slice))) return null,
                     .add_assign, .sub_assign, .mul_assign, .div_assign, .rem_assign, .bitand_assign, .bitor_assign, .bitxor_assign, .shl_assign, .shr_assign => if (tag != .ref) return null,
                     else => return null,
                 },

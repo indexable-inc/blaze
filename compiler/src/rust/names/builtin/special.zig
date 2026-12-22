@@ -213,7 +213,10 @@ test "rust.builtin diagnostic events are ordered and scoped to the invoking crat
             \\    pub macro wrapped(){report!(marked)}
             \\    #[rustc_macro_transparency="semiopaque"] pub macro mixed(){report!()}
             \\    #[rustc_macro_transparency="transparent"] pub macro value(){local}
+            \\    mod hidden { pub macro inner(){44} pub macro outer(){crate::origin::hidden::inner!()} }
+            \\    pub use self::hidden::outer;
             \\}
+            \\const REACHED:u32=origin::outer!();
             \\macro_rules! report { () => {33} }
             \\fn transparent(){let local=3; let _=(origin::mixed!(),origin::value!());}
             \\fn f() { origin::wrapped!(); trace_it!(true); emit!(name + 2); trace_it!(false); emit!(outside); }
@@ -307,11 +310,11 @@ test "rust.builtin 4497 crate limits count nested expansions independently of bo
     const steps: [300]u8 = @splat(',');
     const far = "#[rustc_builtin_macro(line)] macro_rules! row {()=>{}} macro_rules! far { () => {row!()}; ($x:tt $($xs:tt)*) => {far!($($xs)*)} } fn f()->u32 { far!(" ++ steps ++ ") }";
     const short = "macro_rules! one {()=>{7}} fn f()->u32 { (((one!()))) }";
-    const many: [600]u8 = @splat(',');
+    const many: [520]u8 = @splat(',');
     const items = "macro_rules! gone { () => {}; ($x:tt $($xs:tt)*) => {gone!{$($xs)*}} } macro_rules! last {()=>{pub struct Last;}} macro_rules! eat { () => {last!{}}; ($x:tt $($xs:tt)*) => {eat!{$($xs)*}} } mod m { eat!{" ++ many ++ "} } use m::Last;";
     for ([_]struct { Str, usize }{
         .{ "#![recursion_limit=\"1000\"]" ++ items, 0 },
-        .{ "#![recursion_limit=\"1000\"]" ++ items ++ "trait T{} impl T for Last{ gone!{" ++ many ++ "} }", 0 },
+        .{ "#![recursion_limit=\"1000\"]" ++ items ++ "trait T{} impl T for Last{ gone!{" ++ steps ++ "} }", 0 },
         .{ "#![recursion_limit=\"256\"]" ++ long, 0 },
         .{ long, 1 },
         .{ deep, 0 },

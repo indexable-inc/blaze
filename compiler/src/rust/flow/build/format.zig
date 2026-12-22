@@ -219,7 +219,7 @@ pub fn emit(s: anytype, i: usize, d: g.Place) anyerror!void {
         const p = try @import("adjust.zig").borrowed(s, e);
         value.* = try borrow(s, p, s.result(e), s.h.expr_origins[@backingInt(e)]);
     }
-    const array = try s.temp(plan.array, o);
+    const array: g.Place = if (s.arrays.get(@fromBackingInt(@as(u32, @intCast(i))))) |l| .of(l) else try s.temp(plan.array, o);
     const start = std.math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
     const len: u32 = @intCast(plan.calls.len);
     _ = try std.math.add(u32, start, len);

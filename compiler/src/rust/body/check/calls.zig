@@ -653,7 +653,8 @@ fn arguments(c: anytype, e: Expr, args: hir.Range(Expr), sig: T, receiver: bool,
     // can still coerce, as `Box::new(f)` does for `Box<dyn Fn()>`.
     const hints = try c.a.alloc(T, inputs.len);
     for (hints, inputs) |*hint, param| hint.* = param.term();
-    if (expected) |t| if (out.isLocal()) {
+    // No result has an unsized type: in `Box::new(Clone::clone(x))` for a `Box<dyn Any>`, `x` is not a `&dyn Any`.
+    if (expected) |t| if (out.isLocal() and !try unsized(c, t)) {
         const snap = c.table.snapshot();
         defer c.table.rollback(snap);
         if (try eq(&c.table, out, t)) for (hints) |*hint| {
@@ -782,7 +783,7 @@ pub fn call(c: anytype, e: Expr, x: @FieldType(hir.Node, "call"), expected: ?T) 
                 if (comptime !@hasField(@TypeOf(c.q.*), "db")) return error.CallableTrait;
                 var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try environment(c));
                 const operator = @import("operator.zig");
-                const next = c.table.shallow(try operator.deref(c, &s, callee) orelse return c.fault(e, .not_callable, callee, .err));
+                const next = c.table.shallow(try operator.deref(c, &s, e, callee) orelse return c.fault(e, .not_callable, callee, .err));
                 try operator.step(c, e, x.callee, callee, next, .not);
                 callee = next;
             },
@@ -890,6 +891,8 @@ pub fn method(c: anytype, e: Expr, x: Method, expected: ?T) anyerror!T {
 
 /// The types that dereferencing a receiver gives, found as they are needed.
 const Chain = struct {
+    /// The method call.
+    at: Expr,
     items: std.ArrayList(T) = .empty,
     /// What each step after the first one owes, as a range of `table.owed`.
     debts: std.ArrayList([2]usize) = .empty,
@@ -911,7 +914,7 @@ const Chain = struct {
         const next = switch (c.ts.get(last)) {
             .ref => |r| r.ty,
             .array => |a| try c.ts.make(.{ .slice = .{ .elem = a.elem } }),
-            .adt, .param, .dynamic, .alias => try @import("operator.zig").deref(c, s, last) orelse return false,
+            .adt, .param, .dynamic, .alias => try @import("operator.zig").deref(c, s, chain.at, last) orelse return false,
             else => return false,
         };
         // Settling solves goals of other expressions, whose debts stay.
@@ -955,7 +958,7 @@ fn select(c: anytype, e: Expr, x: Method, initial: T) !T {
     defer place(c, mark, e);
     var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try environment(c));
     var miss: assoc.Miss = .{};
-    var chain: Chain = .{};
+    var chain: Chain = .{ .at = e };
     defer chain.items.deinit(c.a);
     defer chain.debts.deinit(c.a);
     try chain.items.append(c.a, try Chain.settled(c, initial));

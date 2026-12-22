@@ -19,7 +19,7 @@ cd "$root/compiler"
 # One output per checkout, tool and process, so that two runs do not replace each other's program.
 out=.zig-cache/fast; mkdir -p "$out"
 # f16c: without it a conversion to f16 calls a routine that returns in ax, and this generator reads xmm0.
-flags=(-fno-llvm -target x86_64-macos -mcpu=baseline+f16c -lc --cache-dir .zig-cache)
+flags=(-fno-llvm -target x86_64-macos -mcpu=baseline+f16c -lc --stack 268435456 --cache-dir .zig-cache)
 if [ "$what" = ladder ]; then
     "$zig" build-exe "${flags[@]}" -Osafe -Mroot=src/ladder_main.zig -femit-bin="$out/ladder.$$"
     trap 'rm -rf "$out/ladder.$$" "$out/ladder.$$.dSYM"' EXIT

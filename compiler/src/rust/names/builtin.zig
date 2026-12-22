@@ -411,8 +411,15 @@ pub fn moduleName(c: *const Crate, scope: ids.Def) ![]const u8 {
 
 pub fn expand(c: *Crate, h: *const Crate, scope: ids.Def, name: []const u8, p: Place, start: u32, end: u32) !Tokens {
     return expandInner(c, h, scope, name, p, start, end) catch |err| {
-        if (err != error.EagerRecursionLimit) return err;
-        try c.fault(p, .recursion_limit, name);
+        switch (err) {
+            error.EagerRecursionLimit => try c.fault(p, .recursion_limit, name),
+            // The script ran for checking only, and that can skip what it makes for the crate.
+            error.FileNotFound, error.UndefinedEnvironmentVariable => {
+                if (c.options.without.len == 0) return err;
+                try c.fault(p, .missing_library, try std.mem.join(c.a, ", ", c.options.without));
+            },
+            else => return err,
+        }
         return error.BuiltinReported;
     };
 }
@@ -435,7 +442,7 @@ fn expandInner(c: *Crate, h: *const Crate, scope: ids.Def, name: []const u8, p: 
         },
         .compile_error => {
             const last = if (end > start and v.tokens.tags[end - 1] == .comma) end - 1 else end;
-            try c.fault(p, .compile_error, try input.message(c, scope, v, start, last));
+            try c.fault(p, .compile_error, try input.message(c, scope, p, v, start, last));
             return error.BuiltinReported;
         },
         .assert, .core_panic, .std_panic, .unreachable_, .@"asm", .naked_asm, .global_asm, .format_args, .format_args_nl, .const_format_args => return input.expand(c, h, scope, p, key, start, end, target),
@@ -446,18 +453,19 @@ fn expandInner(c: *Crate, h: *const Crate, scope: ids.Def, name: []const u8, p: 
         var included: input.Included = undefined;
         if (key == .include) options.included = &included;
         const result = if (last > start + 1) blk: {
-            const path = try input.message(c, scope, v, start, last);
+            const path = try input.message(c, scope, p, v, start, last);
             const file_arg = try string(c.a, v, start, path, false);
             break :blk try run(c.a, name, try tt.index(c.a, c.symbols, file_arg, p.buffer), 0, 1, options);
         } else try run(c.a, name, v, start, end, options);
         if (key == .include) try c.builtins.files.put(c.a, target, included);
         return result;
     }
-    if (key == .concat) return string(c.a, v, start, try input.join(c, scope, v, start, end, 0), false);
+    if (key == .concat) return string(c.a, v, start, try input.join(c, scope, p, v, start, end, 0), false);
     if (key == .env or key == .option_env) {
-        const resolved = try input.variable(c, scope, v, start, end, 0, key == .option_env);
+        const resolved = try input.variable(c, scope, p, v, start, end, 0, key == .option_env);
         if (key == .env) {
             if (resolved.value) |value| return string(c.a, v, start, value, false);
+            if (c.options.without.len != 0) return error.UndefinedEnvironmentVariable;
             const diagnostic = resolved.diagnostic orelse try std.fmt.allocPrint(c.a, "UndefinedEnvironmentVariable: {s}", .{resolved.key});
             try c.fault(p, .gap, diagnostic);
             return error.BuiltinReported;
