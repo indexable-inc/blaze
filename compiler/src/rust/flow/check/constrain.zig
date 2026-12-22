@@ -820,9 +820,9 @@ pub fn Constraints(comptime Q: type) type {
                         // Its declaration can promise more than the caller does, about any lifetime that
                         // the body makes equal: where it may not, that is a fault of its own.
                         for (try s.lasts(t)) |bound| {
-                            const end = try s.free(bound);
-                            if (end >= same.len) continue;
-                            const n = root(same, end);
+                            const named = try s.free(bound);
+                            if (named >= same.len) continue;
+                            const n = root(same, named);
                             if (n == root(same, static)) try s.known.append(s.a, .{ .at = s.at, .from = own_node, .to = static });
                             for (s.rigid.items) |other| if (other.node != unknown and other.node < same.len and other.node != own_node and root(same, other.node) == n)
                                 try s.known.append(s.a, .{ .at = s.at, .from = own_node, .to = other.node });
