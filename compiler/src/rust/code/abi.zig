@@ -75,7 +75,7 @@ pub fn words(ts: ty.Types, t: ty.Ty, c: bool, records: ?*const records_api.Table
     if (!c) return switch (class) {
         .none => 0,
         .word, .memory => 1,
-        .pair => if (ts.tag(t) == .tuple and lower.wide(ts.items(ts.get(t).tuple.elems)[0].term())) error.GapTupleAbi else 2,
+        .pair => 2,
     };
     switch (ts.tag(t)) {
         .fn_def => return error.GapCFunctionItem,

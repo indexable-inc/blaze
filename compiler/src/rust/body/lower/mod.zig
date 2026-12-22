@@ -287,7 +287,7 @@ fn Builder(comptime Names: type) type {
                     .ty_infer => .infer,
                     .lifetime => blk: {
                         inferred_lifetimes = false;
-                        break :blk .{ .lifetime = (try b.lookup(n)).res };
+                        break :blk .{ .lifetime = b.placeOf(n) };
                     },
                     .arg_const => |x| .{ .const_ = try b.child(x.value) },
                     .ty_path => |x| blk: {

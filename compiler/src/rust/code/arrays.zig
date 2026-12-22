@@ -16,7 +16,7 @@ pub fn shape(ts: ty.Types, table: ?*const places.records_api.Table, t: ty.Ty) an
 }
 
 /// The widest load whose multiples fill `size`.
-fn unitOf(size: u64) u8 {
+pub fn unitOf(size: u64) u8 {
     return if (size % 8 == 0) 8 else if (size % 4 == 0) 4 else if (size % 2 == 0) 2 else 1;
 }
 
@@ -88,10 +88,10 @@ pub fn assign(c: *C, dest: places.Slot, r: g.Rvalue) !void {
             const v = try values.read(c, rep.value);
             if (n == 0 or size == 0) return;
             if (v == .word and size <= 8 and !places.records_api.nominal(c.ts, arr.elem))
-                return transferBytes(c, base, @intCast(size), try b.constU64(n * size), .{ .fill = try @import("floats.zig").bits(b, v.word, .u64) }, false);
+                return transferBytes(c, base, @intCast(size), try b.constU64(n * size), .{ .fill = try @import("floats.zig").bits(b, v.word, .u64) }, .{});
             // The first element, copied forward over the rest.
             try values.store(c, arr.elem, base, 0, v);
-            if (n != 1) try transferBytes(c, try b.add(base, try b.constU64(size)), unitOf(size), try b.constU64((n - 1) * size), .{ .copy = base }, true);
+            if (n != 1) try transferBytes(c, try b.add(base, try b.constU64(size)), unitOf(size), try b.constU64((n - 1) * size), .{ .copy = base }, .{ .ascending = true, .empty = true });
         },
         .use => |op| {
             const src = switch (op) {
@@ -114,7 +114,7 @@ pub fn copyBytes(c: *C, dest: V, src: V, size: u64) !void {
     var at: u64 = 0;
     if (size > 128) {
         at = size & ~@as(u64, 7);
-        try transferBytes(c, dest, 8, try b.constU64(at), .{ .copy = src }, false);
+        try transferBytes(c, dest, 8, try b.constU64(at), .{ .copy = src }, .{});
     }
     while (at < size) {
         const unit: u8 = if (size - at >= 8) 8 else if (size - at >= 4) 4 else if (size - at >= 2) 2 else 1;
@@ -124,27 +124,38 @@ pub fn copyBytes(c: *C, dest: V, src: V, size: u64) !void {
     }
 }
 
-const Source = union(enum) { fill: V, copy: V };
-/// `forward` copies in ascending order and accepts no bytes at all.
-fn transferBytes(c: *C, dest: V, unit: u8, bytes: V, source: Source, forward: bool) !void {
+pub const Source = union(enum) { fill: V, copy: V };
+
+pub const Manner = struct {
+    /// Otherwise a copy picks the direction that overlapping ranges need.
+    ascending: bool = false,
+    /// There may be no bytes at all.
+    empty: bool = false,
+    /// No access is merged, dropped or moved over another.
+    each: bool = false,
+};
+
+/// `unit` divides `bytes`.
+pub fn transferBytes(c: *C, dest: V, unit: u8, bytes: V, source: Source, how: Manner) !void {
     const b = c.b;
     const step = try b.constU64(unit);
     const z = try b.constU64(0);
     const head = try b.createBlock();
     const exit = try b.createBlock();
-    const reverse = if (!forward and source == .copy) try b.cmp(.cmp_ult, source.copy, dest) else ssa.NONE;
+    const reverse = if (!how.ascending and source == .copy) try b.cmp(.cmp_ult, source.copy, dest) else ssa.NONE;
     const var_id: u32 = @intCast(c.body.locals.len * lower.stride);
     try b.writeVar(var_id, b.current_block, z);
-    if (forward) try b.branch(try b.cmp(.cmp_eq, bytes, z), exit, head) else try b.jump(head);
+    if (how.empty) try b.branch(try b.cmp(.cmp_eq, bytes, z), exit, head) else try b.jump(head);
     b.switchToBlock(head);
     const i = try b.readVar(var_id, head);
     const next = try b.add(i, step);
     const offset = if (reverse == ssa.NONE) i else try b.select(.u64, reverse, try b.sub(bytes, next), i);
     const v = switch (source) {
         .fill => |value| value,
-        .copy => |base| try (places.Home{ .base = try b.add(base, offset), .size = unit }).load(b),
+        .copy => |base| if (how.each) try b.atomicLoad(try values.unitType(unit), try b.add(base, offset)) else try (places.Home{ .base = try b.add(base, offset), .size = unit }).load(b),
     };
-    try (places.Home{ .base = try b.add(dest, offset), .size = unit }).store(b, v);
+    const to = try b.add(dest, offset);
+    if (how.each) try b.atomicStore(try values.unitType(unit), to, v) else try (places.Home{ .base = to, .size = unit }).store(b, v);
     try b.writeVar(var_id, head, next);
     try b.branch(try b.cmp(.cmp_ult, next, bytes), head, exit);
     b.switchToBlock(exit);
@@ -293,7 +304,7 @@ pub fn copyNonoverlapping(c: *C, op: Copy) !void {
     const dst = try c.operand(op.to);
     const n = try c.operand(op.count);
     if (size == 0) return;
-    try transferBytes(c, dst, unitOf(size), try b.mul(n, try b.constU64(size)), .{ .copy = src }, true);
+    try transferBytes(c, dst, unitOf(size), try b.mul(n, try b.constU64(size)), .{ .copy = src }, .{ .ascending = true, .empty = true });
 }
 pub fn evalCopy(frame: *eval.Frame, op: Copy) !void {
     const src = try frame.pointerOperand(op.from);

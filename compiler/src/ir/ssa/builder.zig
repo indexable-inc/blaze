@@ -470,6 +470,12 @@ pub const SsaBuilder = struct {
         });
     }
 
+    /// Orders memory for the optimizer alone, as a signal handler on this thread needs.
+    pub fn compilerFence(self: *SsaBuilder) !void {
+        self.flushPendingStores();
+        _ = try self.emitBody(.{ .op = .atomic_fence, .ty = .void, .aux = ssa.COMPILER_ONLY });
+    }
+
     pub fn load8(self: *SsaBuilder, ptr: ValueId, offset: u32) !ValueId {
         self.flushPendingStores();
         return self.emitBody(.{ .op = .load8, .ty = .u64, .lhs = self.resolve(ptr), .rhs = offset });

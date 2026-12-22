@@ -7,6 +7,7 @@ test "rust.code clone of tuples, closures and functions" {
         \\#[lang="clone"] trait Dup:Sized {fn clone(&self)->Self; fn clone_from(&mut self,o:&Self){*self=o.clone()}}
         \\impl Dup for i32{fn clone(&self)->i32{*self}} impl Duplicable for i32{}
         \\struct N(i32); impl Dup for N{fn clone(&self)->N{N(self.0+1)}}
+        \\#[lang="fn_ptr_trait"] trait Pointer:Duplicable {fn code(self)->Address; unsafe fn back(p:Address)->Self;} struct Address(*const u8); impl Dup for Address{fn clone(&self)->Address{*self}} impl Duplicable for Address{}
         \\fn twice<T:Dup>(x:&T)->T{let y=x.clone(); y.clone()}
         \\fn g()->i32{37}
         \\
@@ -22,6 +23,7 @@ test "rust.code clone of tuples, closures and functions" {
         "let n=33i32; let c=move|x:i32|n+x; twice(&c)(4)",
         "let p:fn()->i32=g; twice(&p)()",
         "twice(&g)()",
+        "let p:fn()->i32=g; let a=p.code(); if a.0 as usize==p as usize {let q:fn()->i32=unsafe{Pointer::back(a)}; q()} else {0}",
         "twice(&()); let mut t=(N(1),0i32); t.clone_from(&(N(35),1)); t.0.0+t.1",
     }) |case| dispatch.expectSource(try std.mem.concat(arena.allocator(), u8, &.{ prelude, "fn f()->i32{", case, "} " }), 37) catch |err| {
         std.debug.print("clone case {t}: {s}\n", .{ err, case });

@@ -5,6 +5,7 @@ const IdMap = @import("../../map.zig").Map;
 const h = @import("../hir.zig");
 const t = @import("../typed.zig");
 const ids = @import("../../ids.zig");
+const fold = @import("../../types/fold.zig");
 const ty = @import("../../types/ty.zig");
 const T = ty.Term;
 const E = h.Expr;
@@ -34,7 +35,8 @@ pub const State = struct {
 };
 
 pub const Scope = struct {
-    patterns: IdMap(E, h.Pat) = .empty,
+    /// The patterns that take a place apart, by its expression. They, not the place, decide what moves.
+    patterns: IdMap(E, []const h.Pat) = .empty,
     locals: IdMap(h.Local, void) = .empty,
     uses: std.ArrayList(Use) = .empty,
 
@@ -42,9 +44,16 @@ pub const Scope = struct {
     chain: std.ArrayList(E) = .empty,
     start: usize,
     borrows: IdMap(E, ty.Mutability) = .empty,
+    /// The built-in dereferences inserted after an expression before any overloaded one: `self.f()` uses `*self`.
+    derefs: IdMap(E, struct { n: u32 = 0, open: bool = true }) = .empty,
 
     fn adjustments(s: *Scope, c: anytype) !void {
         for (c.changes.items[s.start..]) |ch| switch (ch.adjustment.kind) {
+            .deref => |overloaded| {
+                const seen = (try s.derefs.getOrPutValue(c.a, ch.expr, .{})).value_ptr;
+                seen.open = seen.open and overloaded == null;
+                seen.n += @intFromBool(seen.open);
+            },
             .borrow => |b| try s.borrows.put(c.a, ch.expr, b.mutability),
             .borrow_raw => |m| try s.borrows.put(c.a, ch.expr, m),
             else => {},
@@ -143,9 +152,22 @@ fn capture(c: anytype, s: *Scope, x: *const h.Closure, out: *t.Closure) anyerror
             continue;
         }
         const last = s.chain.items[use.start];
-        if (s.patterns.get(last)) |pat| {
+        for (0..if (s.derefs.get(last)) |d| d.n else 0) |_| {
+            // A pointer is followed, not borrowed, and no place behind it is captured.
+            if (c.ts.tag(base) == .ptr) indirect = true;
+            if (c.ts.tag(base) != .ref) break;
+            base = c.table.shallow(c.ts.get(base).ref.ty);
+            if (precise and !x.by_move) {
+                id = try places.intern(c.a, .{ .local = use.local, .parent = id, .field = null }, base);
+            } else {
+                precise = false;
+                indirect = true;
+            }
+        }
+        if (s.patterns.get(last)) |pats| {
             if (!s.borrows.contains(last)) {
-                try places.destructure(c, id, pat, precise, indirect, x.by_move, out);
+                if (pats.len == 0) places.record(id, out, .shared, x.by_move);
+                for (pats) |pat| try places.destructure(c, id, pat, precise, indirect, x.by_move, out);
                 continue;
             }
         }
@@ -191,13 +213,14 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
         if (scope.outer) |outer| outer.start = c.changes.items.len;
     }
     var regions: u32 = 0;
+    var kind: ty.ClosureKind = .fn_;
     const expected: []const ty.Arg = if (hint) |v| switch (c.ts.get(c.table.shallow(v))) {
         .fn_ptr => |p| blk: {
             regions = p.regions;
-            break :blk c.ts.items(c.ts.get(p.sig).sig.tys);
+            break :blk c.ts.items(c.ts.get(try fold.erase(c.ts, p.sig)).sig.tys);
         },
-        .infer => try expectations(c, e, c.table.shallow(v), &regions),
-        .dynamic => |obj| try objectSignature(c, obj),
+        .infer => try expectations(c, e, c.table.shallow(v), &regions, &kind),
+        .dynamic => |obj| try objectSignature(c, obj, &regions),
         .alias => return error.UnnormalizedClosureExpectation,
         else => &.{},
     } else &.{};
@@ -219,10 +242,16 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
     const saved_frame = c.suspension;
     defer c.suspension = saved_frame;
     c.suspension = try @import("coroutine.zig").begin(c, x, args);
+    const calls_const = comptime @hasField(@TypeOf(c.*), "const_context");
+    const saved_const = if (calls_const) c.const_context;
+    defer if (calls_const) {
+        c.const_context = saved_const;
+    };
+    if (calls_const) c.const_context = if (x.is_const) .maybe else .not;
     _ = try c.expr(x.body, c.output);
     args[x.params.len] = .of(.ty, c.output);
     const sig = try c.ts.make(.{ .sig = .{ .tys = try c.ts.list(args), .flags = .{}, .abi = .empty } });
-    var out: t.Closure = .{ .def = x.def, .kind = .fn_, .signature = .{ .regions = if (regions != 0) regions else elided, .sig = sig }, .captures = &.{} };
+    var out: t.Closure = .{ .def = x.def, .kind = kind, .signature = .{ .regions = if (regions != 0) regions else elided, .sig = sig, .constness = if (x.is_const) .const_ else .not }, .captures = &.{} };
     try capture(c, &scope, x, &out);
     const result = try @import("coroutine.zig").resultType(c, x, &out);
     try c.lambda.index.put(c.a, x.def, c.lambda.closures.items.len);
@@ -244,7 +273,7 @@ pub fn useBound(c: anytype, pred: T) !?Bound {
     };
     if (n == 0) return null;
     const inst = try @import("../../types/solve/root.zig").instantiate(c, pred, false);
-    return bound(c, try @import("../../types/fold.zig").eraseFree(c.ts, inst));
+    return bound(c, try fold.eraseFree(c.ts, inst));
 }
 
 fn bound(c: anytype, pred: T) ?Bound {
@@ -276,7 +305,7 @@ pub fn prove(c: anytype, s: anytype, pred: T) anyerror!?Result {
     if (try @import("coroutine.zig").prove(c, pred)) |ok| return if (ok) solve.yes else solve.no(pred);
     const quantified = switch (c.ts.get(pred)) {
         inline .is_trait, .is_projection => |p| blk: {
-            // Whether a closure is const is not decided here.
+            // The solver decides whether a closure is const.
             if (comptime @hasField(@TypeOf(p), "constness")) if (p.constness != .not) return null;
             const args = c.ts.items(p.args);
             if (args.len != 2 or c.ts.tag(c.table.shallow(args[0].term())) != .closure) return null;
@@ -308,7 +337,7 @@ pub fn erasedRegions(ts: ty.Types, v: T) !u32 {
         n: u32 = 0,
         pub fn visit(w: *@This(), x: T) anyerror!T {
             if (x == T.re_erased) w.n += 1;
-            return if (ts_leaf(w.ts, x)) x else @import("../../types/fold.zig").mapChildren(w.ts, x, w);
+            return if (ts_leaf(w.ts, x)) x else fold.mapChildren(w.ts, x, w);
         }
         fn ts_leaf(types: ty.Types, x: T) bool {
             return switch (types.tag(x)) {
@@ -324,10 +353,12 @@ pub fn erasedRegions(ts: ty.Types, v: T) !u32 {
 
 // The existential projection omits Self. It supplies an expectation
 // without turning a borrowing closure into a function pointer.
-fn objectSignature(c: anytype, obj: @FieldType(ty.Kind, "dynamic")) ![]const ty.Arg {
-    if (obj.regions != 0) return error.HigherRankedObject;
+fn objectSignature(c: anytype, obj: @FieldType(ty.Kind, "dynamic"), regions: *u32) ![]const ty.Arg {
     const output = c.q.lang(.fn_once_output) orelse return &.{};
-    for (c.ts.items(obj.preds)) |arg| {
+    const erased = try c.a.alloc(ty.Arg, obj.regions);
+    @memset(erased, .of(.region, .re_erased));
+    const preds = if (obj.regions == 0) obj.preds else try fold.open(c.ts, obj.preds, try c.ts.list(erased));
+    for (c.ts.items(preds)) |arg| {
         const k = c.ts.get(arg.term());
         if (k != .exists_projection or k.exists_projection.def != output) continue;
         const p = k.exists_projection;
@@ -337,26 +368,32 @@ fn objectSignature(c: anytype, obj: @FieldType(ty.Kind, "dynamic")) ![]const ty.
         const values = try c.a.alloc(ty.Arg, inputs.len + 1);
         @memcpy(values[0..inputs.len], inputs);
         values[inputs.len] = p.term;
+        regions.* = obj.regions;
         return values;
     }
     return &.{};
 }
 
-fn expectations(c: anytype, e: E, self: T, regions: *u32) ![]const ty.Arg {
+/// `kind`: what the bounds ask at most. `F: FnOnce()` makes a closure that one call uses up,
+/// whatever its body does.
+fn expectations(c: anytype, e: E, self: T, regions: *u32, kind: *ty.ClosureKind) ![]const ty.Arg {
     var found: ?Bound = null;
+    var asked: ?ty.ClosureKind = null;
     const calls = @import("calls.zig");
     try calls.solve(c, false);
     var it = c.waits.on(c.table.root(self) orelse return &.{});
     while (it.next()) |goal| {
         const b = try useBound(c, goal.pred) orelse continue;
         if (self != b.self or c.ts.tag(b.input) != .tuple) continue;
+        if (c.ts.tag(goal.pred) == .is_trait and (asked == null or @backingInt(b.kind) < @backingInt(asked.?))) asked = b.kind;
+        if (found != null and found.?.output != null) continue;
         found = b;
         regions.* = @max(regions.*, switch (c.ts.get(goal.pred)) {
             inline .is_trait, .is_projection => |p| p.regions,
             else => unreachable,
         });
-        if (b.output != null) break;
     }
+    if (asked) |k| kind.* = k;
     const b = found orelse return &.{};
     // The body needs the type behind `I::Item`, not the projection.
     const wanted = c.pending.items.len;
@@ -438,7 +475,15 @@ const Places = struct {
     fn record(p: *Places, id: usize, out: *t.Closure, access: Mode, by_move: bool) void {
         if (access == .value) out.kind = .fn_once else if (access != .shared and out.kind == .fn_) out.kind = .fn_mut;
         const mode = if (by_move) Mode.value else access;
-        const node = &p.nodes.items[id];
+        var at = id;
+        // Nothing moves out through a pointer: the pointer moves in whole.
+        if (mode == .value) {
+            var i = id;
+            while (p.nodes.items[i].key.parent) |parent| : (i = parent) if (p.nodes.items[i].key.field == null) {
+                at = parent;
+            };
+        }
+        const node = &p.nodes.items[at];
         node.direct = true;
         if (@backingInt(mode) > @backingInt(node.mode)) node.mode = mode;
     }
@@ -578,7 +623,7 @@ const Places = struct {
             const start = steps.items.len;
             var key = node.key;
             while (key.parent) |i| : (key = p.nodes.items[i].key)
-                steps.appendAssumeCapacity(if (key.field) |idx| .{ .field = .{ .index = idx, .variant = 0 } } else .deref);
+                steps.appendAssumeCapacity(if (key.field) |idx| .{ .field = .{ .index = idx, .variant = 0, .ty = p.nodes.items[p.index.get(key).?].ty } } else .deref);
             std.mem.reverse(Step, steps.items[start..]);
             const mode: t.CaptureMode = switch (node.mode) {
                 .value => .by_value,
