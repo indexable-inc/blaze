@@ -1,12 +1,17 @@
 //! Packages that this compiler checked in full, so that a second `blaze check` with nothing changed answers before it
 //! reads the library or any crate. A record has every file that the check read or looked for; one for each place in a
 //! fixed table, so they need no cleaning. Losing one costs one check.
+//!
+//! A source file whose tokens are the same as before counts as unchanged, unless something could see more than those:
+//! who asked for a line, included the text, or ran a procedural macro.
 const std = @import("std");
 const files = @import("files.zig");
 const project = @import("package.zig");
 const publication = @import("../store/publication.zig");
 const Uses = @import("replay.zig").Uses;
 const Team = @import("../fast/team.zig").Team;
+const tokensOf = @import("../rust/syntax/source.zig").digest;
+const Crate = @import("../rust/names/crate.zig").Crate;
 const Io = std.Io;
 const A = std.mem.Allocator;
 const S = []const u8;
@@ -22,11 +27,21 @@ const Head = extern struct {
     uses: u64,
 };
 
+/// After the name of a file and a zero.
+const Row = extern struct {
+    is: Identity,
+    tokens: [32]u8,
+    /// 0 where nothing was, 1 for a file, 2 when `tokens` stands for it.
+    kind: u64,
+};
+
 pub const Settled = struct {
     io: Io,
     home: S,
     slot: u16,
     key: [32]u8,
+    /// What the record said, once `holds` read it.
+    before: std.StringHashMapUnmanaged(Row) = .empty,
 
     /// `base` is the key of the library's names, and `by` the compiler. Files and what the library's own scripts left are
     /// not part of the key, but in the record.
@@ -37,7 +52,7 @@ pub const Settled = struct {
         var first: [32]u8 = undefined;
         name.final(&first);
         var h = Hash.init(.{});
-        for ([_]S{ "settled check 2", &base, &by, &first, if (plan.printed) |p| p.dir else "" }) |s| text(&h, s);
+        for ([_]S{ "settled check 3", &base, &by, &first, if (plan.printed) |p| p.dir else "" }) |s| text(&h, s);
         for (ready.keys, plan.needed) |*key, needed| text(&h, if (needed) key else "");
         // What a macro answers follows from its program, its tokens and the files that the record has.
         if (plan.macros) |m| for ([_]?*const @TypeOf(m.*){ m, if (m.own) |own| own.macros else null }) |given| {
@@ -60,50 +75,104 @@ pub const Settled = struct {
     }
 
     /// Whether the check with this key found nothing, and none of its files changed since. `corpus` has the outputs of
-    /// the library's scripts.
-    pub fn holds(s: Settled, a: A, corpus: S, team: Team) !bool {
+    /// the library's scripts, and `roots` the sources of the package.
+    pub fn holds(s: *Settled, a: A, corpus: S, roots: []const S, team: Team) !bool {
         const bytes = Io.Dir.cwd().readFileAlloc(s.io, try s.path(a), a, .limited(256 << 20)) catch |err| return if (err == error.FileNotFound) false else err;
         if (bytes.len < @sizeOf(Head)) return false;
         const head = std.mem.bytesToValue(Head, bytes[0..@sizeOf(Head)]);
         if (!std.mem.eql(u8, &head.key, &s.key) or !std.mem.eql(u8, &head.sum, &sum(bytes[32..]))) return false;
-        const Row = struct { file: S, is: ?Identity };
-        const rows = try a.alloc(Row, std.math.cast(usize, head.count) orelse return error.CorruptCheckRecord);
+        const count = std.math.cast(usize, head.count) orelse return error.CorruptCheckRecord;
+        if (count > bytes.len / @sizeOf(Row)) return error.CorruptCheckRecord;
+        const Known = struct { file: S, at: usize, row: Row, changed: bool = false };
+        const rows = try a.alloc(Known, count);
         if (head.uses > bytes.len - @sizeOf(Head)) return error.CorruptCheckRecord;
         var at: usize = @sizeOf(Head) + @as(usize, @intCast(head.uses));
         const uses = std.json.parseFromSliceLeaky(Uses, a, bytes[@sizeOf(Head)..at], .{}) catch return error.CorruptCheckRecord;
         if (!try uses.current(a, s.io, corpus)) return false;
         for (rows) |*row| {
             const end = std.mem.findScalarPos(u8, bytes, at, 0) orelse return error.CorruptCheckRecord;
-            if (bytes.len - end < 2 + @sizeOf(Identity)) return error.CorruptCheckRecord;
-            row.* = .{ .file = bytes[at..end], .is = if (bytes[end + 1] == 0) null else std.mem.bytesToValue(Identity, bytes[end + 2 ..][0..@sizeOf(Identity)]) };
-            at = end + 2 + @sizeOf(Identity);
+            if (bytes.len - end - 1 < @sizeOf(Row)) return error.CorruptCheckRecord;
+            row.* = .{ .file = bytes[at..end], .at = end + 1, .row = std.mem.bytesToValue(Row, bytes[end + 1 ..][0..@sizeOf(Row)]) };
+            at = end + 1 + @sizeOf(Row);
         }
         if (at != bytes.len) return error.CorruptCheckRecord;
         const Looking = struct {
             io: Io,
-            rows: []const Row,
-            changed: *std.atomic.Value(bool),
+            rows: []Known,
             fn one(x: @This(), _: usize, i: usize) void {
-                if (x.changed.load(.monotonic)) return;
-                if (!files.Witness.holds(x.io, x.rows[i].file, x.rows[i].is)) x.changed.store(true, .monotonic);
+                const row = &x.rows[i];
+                row.changed = !files.Witness.holds(x.io, row.file, if (row.row.kind == 0) null else row.row.is);
             }
         };
-        var changed: std.atomic.Value(bool) = .init(false);
-        team.each(rows.len, Looking{ .io = s.io, .rows = rows, .changed = &changed }, Looking.one);
-        return !changed.load(.monotonic);
+        team.each(rows.len, Looking{ .io = s.io, .rows = rows }, Looking.one);
+        try s.before.ensureTotalCapacity(a, @intCast(rows.len));
+        for (rows) |row| s.before.putAssumeCapacity(row.file, row.row);
+        var again = false;
+        for (rows) |row| if (row.changed) {
+            again = true;
+            if (row.row.kind != 2) return false;
+        };
+        if (!again) return true;
+        for (rows) |*row| if (row.changed) {
+            var witness: files.Witness = .{ .a = a, .io = s.io };
+            const reader: files.Reader = .{ .io = s.io, .roots = roots, .witness = &witness };
+            // Whoever checks it reads it again and says why it cannot be read.
+            const text_ = reader.bytes(a, row.file) catch |err| return if (err == error.OutOfMemory) err else false;
+            const tokens = try tokensOf(a, text_) orelse return false;
+            if (!std.mem.eql(u8, &tokens, &row.row.tokens)) return false;
+            row.row.is = witness.files.get(row.file).?.?;
+            bytes[row.at..][0..@sizeOf(Row)].* = std.mem.toBytes(row.row);
+        };
+        bytes[0..32].* = sum(bytes[32..]);
+        try publication.write(s.io, Io.Dir.cwd(), try s.path(a), &.{bytes}, .{ .kind = .private, .make_path = true });
+        return true;
+    }
+
+    /// The files that only their tokens stand for in all of `crates`, by name.
+    fn plain(a: A, crates: []const *const Crate) !std.StringHashMapUnmanaged(S) {
+        var out: std.StringHashMapUnmanaged(S) = .empty;
+        for (crates) |c| if (c.expanded) return out;
+        for (crates) |c| {
+            var texts = c.texts.iterator();
+            while (texts.next()) |entry| {
+                const x = entry.value_ptr;
+                if (c.sources()[@backingInt(entry.key_ptr.*)].from == .file) if (x.bytes) |bytes| try out.put(a, x.file, bytes);
+            }
+        }
+        for (crates) |c| {
+            for (c.raw.items) |file| _ = out.remove(file);
+            var texts = c.texts.valueIterator();
+            while (texts.next()) |x| if (x.placed) |placed| if (placed.load(.monotonic)) {
+                _ = out.remove(x.file);
+            };
+        }
+        return out;
     }
 
     /// Only for a check that found and skipped nothing.
-    pub fn keep(s: Settled, a: A, uses: Uses, w: *const files.Witness) !void {
+    pub fn keep(s: *const Settled, a: A, uses: Uses, w: *const files.Witness, crates: []const *const Crate) !void {
         if (w.unsure) return;
+        const shapes = try plain(a, crates);
         var out: std.ArrayList(u8) = .empty;
         const library = try std.json.Stringify.valueAlloc(a, uses, .{});
         try out.appendSlice(a, std.mem.asBytes(&Head{ .key = s.key, .count = w.files.count(), .uses = library.len }));
         try out.appendSlice(a, library);
         for (w.files.keys(), w.files.values()) |file, is| {
             try out.appendSlice(a, file);
-            try out.appendSlice(a, &.{ 0, @intFromBool(is != null) });
-            try out.appendSlice(a, std.mem.asBytes(&(is orelse std.mem.zeroes(Identity))));
+            try out.append(a, 0);
+            var row = std.mem.zeroes(Row);
+            if (is) |x| {
+                row.is = x;
+                row.kind = 1;
+                if (shapes.get(file)) |bytes| {
+                    const old = s.before.get(file);
+                    if (if (old != null and old.?.kind == 2 and std.meta.eql(old.?.is, x)) old.?.tokens else try tokensOf(a, bytes)) |tokens| {
+                        row.kind = 2;
+                        row.tokens = tokens;
+                    }
+                }
+            }
+            try out.appendSlice(a, std.mem.asBytes(&row));
         }
         out.items[0..32].* = sum(out.items[32..]);
         try publication.write(s.io, Io.Dir.cwd(), try s.path(a), &.{out.items}, .{ .kind = .private, .make_path = true });
@@ -135,6 +204,7 @@ test "rust.check a package is settled until a file that its check read or missed
         .{ "dep/src/part/mod.rs", "" },
     };
     for (all) |f| try tmp.dir.writeFile(t.io, .{ .sub_path = f[0], .data = f[1] });
+    const macros = "#[rustc_builtin_macro] macro_rules! line { () => {} } #[rustc_builtin_macro] macro_rules! concat { () => {} } #[rustc_builtin_macro] macro_rules! include_str { () => {} }\n";
     // Each case starts from a record of the state before it.
     for ([_]struct { write: ?Write = null, delete: ?S = null, base: u8 = 0, asked: bool = false, settled: bool = false }{
         .{ .settled = true },
@@ -149,6 +219,19 @@ test "rust.check a package is settled until a file that its check read or missed
         .{ .asked = true },
         // Nothing reads it.
         .{ .write = .{ "dep/src/other.rs", "" }, .settled = true },
+        // The same tokens. The file afterwards is the one that the record has.
+        .{ .write = .{ "app/src/main.rs", "// one\nfn main() {\n dep::f(); }" }, .settled = true },
+        .{ .write = .{ "app/src/main.rs", "/// one\nfn main() {\n dep::f(); }" } },
+        // Without the library, which has the macros.
+        .{ .write = .{ "app/src/main.rs", macros ++ "fn main() { line!(); dep::f(); }" } },
+        .{ .write = .{ "app/src/main.rs", "\n" ++ macros ++ "fn main() { line!(); dep::f(); }" } },
+        .{ .write = .{ "dep/src/lib.rs", "// another file\nmod part; pub fn g() {}" }, .settled = true },
+        .{ .write = .{ "app/src/main.rs", macros ++ "fn main() { include_str!(\"../../dep/src/lib.rs\"); }" } },
+        .{ .write = .{ "dep/src/lib.rs", "// its text is read\nmod part; pub fn g() {}" } },
+        .{ .write = .{ "app/src/main.rs", macros ++ "fn main() { concat!(include_str!(\"../../dep/src/lib.rs\")); }" } },
+        .{ .write = .{ "dep/src/lib.rs", "mod part; pub fn g() {}" } },
+        .{ .write = .{ "dep/src/part/mod.rs", "" } },
+        .{ .write = .{ "dep/src/part/mod.rs", "/*" } },
     }, 0..) |case, i| {
         errdefer std.debug.print("case {d}\n", .{i});
         var cache = try project.registry(a, t.io);
@@ -159,26 +242,29 @@ test "rust.check a package is settled until a file that its check read or missed
         var witness: files.Witness = .{ .a = a, .io = t.io };
         var opened = try before.open(a, null, t.io, o, &witness);
         opened.release();
-        try (Settled.of(t.io, root, @splat(0), @splat(0), &before, dir, null)).keep(a, uses, &witness);
+        var record: Settled = .of(t.io, root, @splat(0), @splat(0), &before, dir, null);
+        // What an older record knows of the files is still true.
+        _ = try record.holds(a, root, before.sources, .{});
+        try record.keep(a, uses, &witness, try opened.made(a));
         if (case.write) |f| try tmp.dir.writeFile(t.io, .{ .sub_path = f[0], .data = f[1] });
         if (case.delete) |f| try tmp.dir.deleteFile(t.io, f);
         cache = try project.registry(a, t.io);
         // It has no store.
         const corpus = root;
         const after: project.Ready = try .of(a, &cache, null, o);
-        const now: Settled = .of(t.io, root, @splat(case.base), @splat(0), &after, dir, null);
-        try t.expectEqual(case.settled, try now.holds(a, corpus, .{}));
+        var now: Settled = .of(t.io, root, @splat(case.base), @splat(0), &after, dir, null);
+        try t.expectEqual(case.settled, try now.holds(a, corpus, after.sources, .{}));
         if (!case.settled) continue;
         // Every byte counts, and so does every length of a write that stopped early.
         const file = try now.path(a);
         const whole = try Io.Dir.cwd().readFileAlloc(t.io, file, a, .unlimited);
         for (0..whole.len) |n| {
             try Io.Dir.cwd().writeFile(t.io, .{ .sub_path = file, .data = whole[0..n] });
-            try t.expect(!try now.holds(a, corpus, .{}));
+            try t.expect(!try now.holds(a, corpus, after.sources, .{}));
             const wrong = try a.dupe(u8, whole);
             wrong[n] ^= 1;
             try Io.Dir.cwd().writeFile(t.io, .{ .sub_path = file, .data = wrong });
-            try t.expect(!try now.holds(a, corpus, .{}));
+            try t.expect(!try now.holds(a, corpus, after.sources, .{}));
         }
     }
 }

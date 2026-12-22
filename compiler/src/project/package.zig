@@ -145,6 +145,13 @@ pub const Package = struct {
         return names.without(a, built);
     }
 
+    /// The same as `crates`, without whether each is whole.
+    pub fn made(p: *const Package, a: A) ![]const *const names.Crate {
+        var out: std.ArrayList(*const names.Crate) = .empty;
+        for (p.plan.built) |c| if (c) |crate| try out.append(a, crate);
+        return out.items;
+    }
+
     /// Every crate of the plan, in build order.
     pub fn crates(p: *const Package, a: A) ![]const check.Root {
         var out: std.ArrayList(check.Root) = .empty;
