@@ -229,6 +229,11 @@ test "rust.code assert shims and diverging calls have no return edge" {
     shim.locals = inputs;
     inputs[0].ty = ty.Ty.never;
     try std.testing.expectError(error.ReturnFromNever, lower.lower(a, ts, &shim));
+    // No caller has a value of `!` to give, so this one never returns either.
+    inputs[1].ty = ty.Ty.never;
+    var trapped = try lower.lower(a, ts, &shim);
+    try std.testing.expect(std.mem.indexOfScalar(ssa.Op, trapped.insts.items(.op), .trap) != null);
+    inputs[1].ty = word;
     const cold = try a.dupe(g.BlockInfo, shim.blocks);
     shim.blocks = cold;
     cold[0].terminator = .unreachable_;

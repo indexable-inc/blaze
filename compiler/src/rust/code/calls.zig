@@ -36,11 +36,16 @@ pub const Entry = struct {
     indirect: ?V,
     location: V,
     pub fn finish(e: Entry, c: *Context) !void {
-        if (c.body.locals[0].ty == ty.Ty.never) return error.ReturnFromNever;
+        if (c.body.locals[0].ty == ty.Ty.never) {
+            // Nothing calls an instance that takes a value of `!`, so what it returns is one too.
+            for (c.body.locals[1..][0..c.body.args]) |local| if (local.ty == ty.Ty.never) return c.b.trap();
+            return error.ReturnFromNever;
+        }
         const result = c.body.locals[0].ty;
         if (e.c_abi and records_api.nominal(c.ts, result)) {
             const rec = try records_api.lookup(c.records, result);
             if (rec.fields.len == 1 and rec.compact()) return c.b.ret(try c.read(0));
+            if (rec.number() != null) return c.b.ret(try rec.combine(c, .{ .lo = try c.read(0), .hi = ssa.NONE }));
             if (rec.compact() and e.result == null) return c.b.ret(try floats.bits(c.b, try rec.combine(c, .{ .lo = try c.read(0), .hi = try c.read(1) }), c.b.ret_type));
         }
         if (e.indirect) |ptr| {
