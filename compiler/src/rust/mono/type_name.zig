@@ -34,6 +34,19 @@ fn Printer(comptime Queue: type) type {
             return at;
         }
 
+        /// Whether the body of `d` is a future's: that of an `async fn` or an async closure. An `async` block is one itself.
+        fn deferred(p: *Self, d: Def) bool {
+            const q = p.queue.q;
+            return switch (q.kind(d)) {
+                .fn_, .assoc_fn => @import("../items/lower.zig").shows(q, d),
+                .closure => switch (q.node(d)) {
+                    .expr_closure => |x| x.flags.is_async,
+                    else => false,
+                },
+                else => false,
+            };
+        }
+
         /// `args` are those of `d`, or none for an item around the one that has them.
         fn path(p: *Self, d: Def, args: Args) anyerror!void {
             const q = p.queue.q;
@@ -50,9 +63,16 @@ fn Printer(comptime Queue: type) type {
         fn simple(p: *Self, d: Def, up: Def, args: Args) anyerror!void {
             const q = p.queue.q;
             if (q.kind(up) == .trait and args.len != 0) try p.qualified(args[0].term(), up, args) else try p.path(up, args);
+            // What stands in the body stands in the future.
+            const inside = switch (q.kind(d)) {
+                .opaque_type, .param_impl, .param_type, .param_const, .param_lifetime => false,
+                else => p.deferred(up),
+            };
+            if (inside) try p.w.writeAll("::{{closure}}");
             try p.w.writeAll("::");
             try p.w.writeAll(switch (q.kind(d)) {
-                .closure => "{{closure}}",
+                // The future that `call_once` of an async closure makes has the place of the closure.
+                .closure => if (inside and std.meta.eql(q.column(d, .place), q.column(up, .place))) "{{call_once}}" else "{{closure}}",
                 .anon_const => "{{constant}}",
                 .constructor => "{{constructor}}",
                 .foreign_mod => "{{extern}}",
@@ -154,7 +174,11 @@ fn Printer(comptime Queue: type) type {
             switch (p.ts.get(t)) {
                 .prim => |x| try w.writeAll(if (x == .never) "!" else @tagName(x)),
                 .arbitrary_int => |x| try w.print("{c}{d}", .{ @as(u8, if (x.value.signed) 'i' else 'u'), x.value.bits }),
-                inline .adt, .fn_def, .closure, .coroutine, .coroutine_closure, .alias => |x| try p.path(x.def, p.ts.items(x.args)),
+                inline .adt, .fn_def, .closure, .coroutine_closure, .alias => |x| try p.path(x.def, p.ts.items(x.args)),
+                .coroutine => |x| {
+                    try p.path(x.def, p.ts.items(x.args));
+                    if (p.deferred(x.def)) try w.writeAll("::{{closure}}");
+                },
                 .foreign => |x| try p.path(x.def, &.{}),
                 .ref => |x| {
                     try w.writeByte('&');

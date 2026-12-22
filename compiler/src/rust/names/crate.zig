@@ -652,7 +652,8 @@ pub const Crate = struct {
         const marked = std.fmt.bufPrint(&buf, "{s} {d}", .{ word, @backingInt(ctx) }) catch return c.intern(try std.fmt.allocPrint(c.a, "{s} {d}", .{ word, @backingInt(ctx) }));
         return c.intern(marked);
     }
-    pub fn resolvePath(c: *Crate, owner: Def, p: Place, ns: defs.Namespace, first: ?defs.Res) !defs.Partial {
+    /// `begin` is what `start` says, or `useStart` where the path stands as one in a `use` does.
+    pub fn resolvePath(c: *Crate, owner: Def, p: Place, begin: imports.Start, ns: defs.Namespace, first: ?defs.Res) !defs.Partial {
         try c.owners.put(c.work, p, c.ast(p.buffer).len(), owner);
         const t = c.ast(p.buffer);
         const q = t.as(.path, p.node);
@@ -662,7 +663,6 @@ pub const Crate = struct {
         if (q.qself != .none and q.trait_len == 0) {
             return .{ .res = .{ .qualified = .{ .buffer = p.buffer, .node = q.qself } }, .unresolved = q.segments.len };
         }
-        const begin = c.start(p);
         const global = begin != .scope;
         var scope_id = c.scope(owner);
         const tok = t.token(t.list(q.segments)[0]);
@@ -1129,6 +1129,7 @@ test "rust.names a path begins where the edition of the macro that wrote it says
             \\#[macro_export] macro_rules! use_dep { () => { mod ud { use m::X; fn f(_: X) {} } } }
             \\#[macro_export] macro_rules! use_own { () => { mod uo { use Own; fn f(_: Own) {} } } }
             \\#[macro_export] macro_rules! near { () => { mod n { mod k { pub struct N; } use k::N; fn f(_: N) {} } } }
+            \\#[macro_export] macro_rules! own_in { () => { mod v { pub mod w { pub(in inner::v) struct N; } fn f(_: w::N) {} } } }
             ;
         }
     };
@@ -1139,6 +1140,7 @@ test "rust.names a path begins where the edition of the macro that wrote it says
         .{ "own", .{ .neither = false, .caller = false, .macro = true, .both = true } },
         .{ "use_dep", .{ .neither = true, .caller = true, .macro = true, .both = false } },
         .{ "use_own", .{ .neither = false, .caller = false, .macro = true, .both = true } },
+        .{ "own_in", .{ .neither = false, .caller = false, .macro = true, .both = true } },
         .{ "near", .{ .neither = true, .caller = true, .macro = false, .both = false } },
     }) |row| inline for (comptime std.enums.values(Old)) |old| {
         var arena = std.heap.ArenaAllocator.init(t.allocator);

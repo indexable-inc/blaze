@@ -941,7 +941,7 @@ pub fn Solver(comptime Q: type) type {
             if (items.len == 0) return error.MissingSelf;
             const t = items[0].term();
             if (ts.tag(t) == .infer) {
-                if (kind == .is_trait and s.q.langOf(kind.is_trait.trait) != null) {
+                if (kind == .is_trait and (ts.field(t, .infer, .kind) == .general and s.q.langOf(kind.is_trait.trait) != null or supplies(s.q.langOf(kind.is_trait.trait)))) {
                     if (!ts.flags(args).has_alias) if (try s.integers(kind.is_trait, items, g)) |r| return r;
                     return (try builtin.evaluate(s, g)) orelse ambiguous;
                 }
@@ -1085,7 +1085,7 @@ pub fn Solver(comptime Q: type) type {
             }
             // Every impl and builtin rule refused the goal as it stands. What inference
             // still learns only narrows it, unless the self type itself is open.
-            if (openSelf(ts, t, s.q.langOf(tr) != null)) return ambiguous;
+            if (openSelf(ts, t, s.q.langOf(tr))) return ambiguous;
             return refused orelse no(g);
         }
         /// Whether the only impl that can still apply gives another value whatever the variables are:
@@ -1371,10 +1371,17 @@ pub fn Solver(comptime Q: type) type {
             if (status == .ambiguous) return ambiguous;
             return if ((status == .yes) == (p.polarity == .positive)) yes else no(g);
         }
-        fn openSelf(ts: ty.Types, t: Term, lang: bool) bool {
+        /// Whether a number can have the trait without an impl in the index: the language supplies some. Of those named
+        /// here it supplies none. In `Left(2).as_ref()`, the variable of `2` never makes `Either` a pointer.
+        fn supplies(lang: ?query.LangItem) bool {
+            return switch (lang orelse return false) {
+                .deref, .deref_mut, .index, .index_mut, .@"fn", .fn_mut, .fn_once, .iterator => false,
+                else => true,
+            };
+        }
+        fn openSelf(ts: ty.Types, t: Term, lang: ?query.LangItem) bool {
             return switch (ts.get(t)) {
-                // The index lists every impl for a number, except those that the language supplies.
-                .infer => |v| v.kind == .general or lang,
+                .infer => |v| v.kind == .general or supplies(lang),
                 // The goal's aliases are rewritten by now, so a projection
                 // without variables is one that nothing here defines. Its bounds
                 // are all that anyone but its own function knows of an opaque
@@ -1659,7 +1666,7 @@ pub fn Solver(comptime Q: type) type {
                     .unsize, .index, .index_mut => {},
                     // Of these only a coroutine has it without an impl.
                     .iterator => if (tag == .coroutine or tag == .coroutine_closure) return null,
-                    .deref, .eq, .partial_ord, .add, .sub, .mul, .div, .rem, .bitand, .bitor, .bitxor, .shl, .shr => if (tag != .ref and !((lang == .eq or lang == .partial_ord) and (tag == .array or tag == .slice))) return null,
+                    .deref, .eq, .partial_ord, .add, .sub, .mul, .div, .rem, .bitand, .bitor, .bitxor, .shl, .shr => if (tag != .ref and !((lang == .eq or lang == .partial_ord) and (tag == .array or tag == .slice or tag == .tuple))) return null,
                     .add_assign, .sub_assign, .mul_assign, .div_assign, .rem_assign, .bitand_assign, .bitor_assign, .bitxor_assign, .shl_assign, .shr_assign => if (tag != .ref) return null,
                     else => return null,
                 },
