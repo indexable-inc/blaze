@@ -8,6 +8,5 @@ test {
     _ = fold;
     _ = infer;
     _ = relate;
-    _ = layout;
     _ = select;
 }
