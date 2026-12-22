@@ -216,14 +216,6 @@ pub inline fn clrex() u32 {
     return 0xD503_3F5F;
 }
 
-pub inline fn isbSy() u32 {
-    return 0xD503_3FDF;
-}
-
-pub inline fn dmbIsh() u32 {
-    return 0xD503_3BBF;
-}
-
 pub inline fn movReg(rd: u5, rm: u5) u32 {
     // orr Xd, xzr, Xm
     return 0xAA00_03E0 | (@as(u32, rm) << 16) | rd;

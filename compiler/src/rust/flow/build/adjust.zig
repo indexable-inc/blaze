@@ -13,11 +13,7 @@ pub fn initial(s: anytype, e: h.Expr) anyerror!g.Place {
     if (named(s, e)) return s.rawPlace(e);
     if (try s.promotions.place(s, e)) |p| return p;
     const o = s.h.expr_origins[i];
-    const temp = if (s.extended.get(e)) |l| g.Place.of(l) else if (s.facts.lasting.contains(e)) blk: {
-        const l = try s.local(s.t.expr_ty[i], true, .empty, o);
-        try s.emit(.{ .storage_live = l }, o);
-        break :blk g.Place.of(l);
-    } else {
+    const temp = (if (makes(s, e) == 0) try kept(s, e, s.t.expr_ty[i]) else try lasts(s, e, s.t.expr_ty[i])) orelse {
         const own = try s.temp(s.t.expr_ty[i], o);
         try s.rawValue(e, own);
         try s.settle(own.local, o);
@@ -25,6 +21,26 @@ pub fn initial(s: anytype, e: h.Expr) anyerror!g.Place {
     };
     try s.rawValue(e, temp);
     return temp;
+}
+/// The temporary that a `let` started for `e`, or in a constant one that never ends.
+fn kept(s: anytype, e: h.Expr, t: ty.Ty) !?g.Place {
+    return if (s.extended.get(e)) |l| .of(l) else lasts(s, e, t);
+}
+fn lasts(s: anytype, e: h.Expr, t: ty.Ty) !?g.Place {
+    if (!s.facts.lasting.contains(e)) return null;
+    const o = s.h.expr_origins[@backingInt(e)];
+    const l = try s.local(t, true, .empty, o);
+    try s.emit(.{ .storage_live = l }, o);
+    return .of(l);
+}
+/// How many adjustments of `e` come up to the last that makes a new value. The rest go on from
+/// that value's place.
+fn makes(s: anytype, e: h.Expr) usize {
+    const i = @backingInt(e);
+    const steps = s.t.adjusts[s.t.adjust_at[i]..s.t.adjust_at[i + 1]];
+    var n = steps.len;
+    while (n != 0 and steps[n - 1].kind == .deref) n -= 1;
+    return n;
 }
 /// The expression names a place, so it needs no temporary.
 fn named(s: anytype, e: h.Expr) bool {
@@ -106,11 +122,17 @@ fn dereference(s: anytype, p: g.Place, t: ty.Ty, adj: typed.Adjust, o: h.Origin)
 }
 
 pub fn place(s: anytype, e: h.Expr, steps: []const typed.Adjust) anyerror!g.Place {
-    var p = try initial(s, e);
     const i = @backingInt(e);
-    var t = s.t.expr_ty[i];
-    for (steps) |adj| {
-        if (adj.kind != .deref) return error.GapAdjustedPlace;
+    const n = makes(s, e);
+    var t = if (n == 0) s.t.expr_ty[i] else steps[n - 1].target;
+    var p = if (n == 0) try initial(s, e) else made: {
+        const long = try kept(s, e, t);
+        const own = long orelse try s.temp(t, s.h.expr_origins[i]);
+        try applyTo(s, e, try initial(s, e), own, steps[0..n]);
+        if (long == null) try s.settle(own.local, s.h.expr_origins[i]);
+        break :made own;
+    };
+    for (steps[n..]) |adj| {
         p = try dereference(s, p, t, adj, s.h.expr_origins[i]);
         t = adj.target;
     }
@@ -182,8 +204,8 @@ pub fn cast(s: anytype, value: h.Expr, d: g.Place, t: ty.Ty, o: h.Origin) anyerr
     // A coercion already made the value, so the cast changes no more than regions.
     // From one raw pointer to another it is still a cast: the two lifetimes need not agree.
     if (from != .ptr and try fold.erase(s.ts, s.result(value)) == try fold.erase(s.ts, t)) {
-        // `r as &mut T` borrows from `r` again and does not move it.
-        if (from == .ref and from.ref.mutability == .mut) return borrow(s, .{ .raw = false, .mutability = from.ref.mutability }, try s.project(try s.place(value), .deref), d, o);
+        // `r as &mut T` borrows from `r` again and does not move it. An adjusted `r` is new already.
+        if (makes(s, value) == 0 and from == .ref and from.ref.mutability == .mut) return borrow(s, .{ .raw = false, .mutability = from.ref.mutability }, try s.project(try s.place(value), .deref), d, o);
         return s.assign(d, .{ .use = try s.operand(value) }, o);
     }
     const k: g.CastKind = if (to == .ptr) switch (from) {
@@ -249,8 +271,9 @@ fn hold(s: anytype, e: h.Expr, depth: usize) anyerror!void {
         .unary => |u| if (u.op == .deref) try hold(s, u.value, depth + 1),
         else => {},
     }
-    if (!named(s, e) and !s.facts.promoted.base.contains(e) and !s.extended.contains(e))
-        try s.extended.put(s.a, e, (try s.temp(s.t.expr_ty[i], s.h.expr_origins[i])).local);
+    const n = makes(s, e);
+    if ((n != 0 or (!named(s, e) and !s.facts.promoted.base.contains(e))) and !s.extended.contains(e))
+        try s.extended.put(s.a, e, (try s.temp(if (n == 0) s.t.expr_ty[i] else s.t.adjusts[s.t.adjust_at[i] + n - 1].target, s.h.expr_origins[i])).local);
 }
 
 /// The initializer of a `super let`.
