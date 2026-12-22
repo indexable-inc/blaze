@@ -209,13 +209,12 @@ const Lane = struct {
         var mark: ledger.Mark = .wrong;
         const reason = one(&fault, l.scratch.allocator(), ts, &l.q, target.def, &l.cache, r, target.x, target.is_fn, flow) catch |err| switch (err) {
             error.OutOfMemory => return err,
-            // Without a fault of its own, the query met something that was refused before.
-            error.Reported, error.Cycle => if (l.q.faults.items.len > prior) blk: {
-                mark = .of(l.q.faults.items[prior].state);
-                break :blk l.q.faults.items[prior].reason;
-            } else blk: {
-                mark = .blocked;
-                break :blk try keys.waits(l.scratch.allocator(), l.q.why);
+            // Which body meets an item's fault first is chance, so all that need the item have the same row.
+            // It is no `.blocked` row, because a score need not measure the items themselves.
+            error.Reported, error.Cycle => blk: {
+                const why = if (l.q.faults.items.len > prior) l.q.faults.items[prior] else l.q.why;
+                mark = if (why) |f| .of(f.state) else .blocked;
+                break :blk try keys.waits(l.scratch.allocator(), why);
             },
             else => blk: {
                 mark = .of(.of(err));
@@ -449,7 +448,7 @@ test "rust.body rust.session a row that waits for a refused item says why" {
         try t.expect(!std.mem.eql(u8, row.reason, @import("keys.zig").unexplained));
         if (row.rung != .bodies or !std.mem.startsWith(u8, row.reason, "blocked by items: ")) continue;
         waiting += 1;
-        try t.expectEqual(.blocked, row.mark);
+        try t.expectEqual(.wrong, row.mark);
         try t.expectEqualStrings("blocked by items: E0107 (field/field)", row.reason);
     }
     try t.expectEqual(4, waiting);
