@@ -92,7 +92,9 @@ const Paths = struct {
     }
 };
 
+const Destructors = @import("../build/facts.zig").Destructors;
 const Analysis = struct {
+    destructors: Destructors,
     body: *const g.Body,
     paths: Paths,
     inputs: []Word,
@@ -259,6 +261,18 @@ const Analysis = struct {
                         return;
                     }
                 }
+                if (self.destructors.count() != 0) {
+                    var parent = self.body.locals[@backingInt(p.local)].ty;
+                    for (path) |step| {
+                        if (step == .downcast) continue;
+                        if (step != .field) break;
+                        if (self.destructors.contains(parent)) {
+                            if (self.fault == null) self.fault = .{ .origin = self.origin, .code = .destructor_move };
+                            return;
+                        }
+                        parent = step.field.ty;
+                    }
+                }
                 try self.consume(p);
             },
         }
@@ -388,7 +402,7 @@ const Analysis = struct {
     }
 };
 
-pub fn check(a: std.mem.Allocator, b: *const g.Body) !?Fault {
+pub fn check(a: std.mem.Allocator, b: *const g.Body, destructors: Destructors) !?Fault {
     const n = b.blocks.len;
     var paths: Paths = .{};
     defer paths.ids.deinit(a);
@@ -419,6 +433,7 @@ pub fn check(a: std.mem.Allocator, b: *const g.Body) !?Fault {
     var analysis: Analysis = .{
         .body = b,
         .paths = paths,
+        .destructors = destructors,
         .inputs = inputs,
         .state = state,
         .queue = queue,
@@ -485,11 +500,11 @@ test "rust.flow initialization at joins and loop backedges across bitset words" 
         .asms = &.{},
         .annotations = &.{},
     };
-    try t.expect((try check(t.allocator, &body)).?.code == .uninitialized);
+    try t.expect((try check(t.allocator, &body, .empty)).?.code == .uninitialized);
     blocks[0].terminator = .{ .goto = init };
-    try t.expect(try check(t.allocator, &body) == null);
+    try t.expect(try check(t.allocator, &body, .empty) == null);
     blocks[1].terminator = .{ .goto = init };
-    try t.expect((try check(t.allocator, &body)).?.code == .immutable);
+    try t.expect((try check(t.allocator, &body, .empty)).?.code == .immutable);
 }
 
 test "rust.flow nested field moves keep siblings available and reinitialize across edges" {
@@ -526,14 +541,14 @@ test "rust.flow nested field moves keep siblings available and reinitialize acro
         .asms = &.{},
         .annotations = &.{},
     };
-    try t.expect(try check(t.allocator, &body) == null);
+    try t.expect(try check(t.allocator, &body, .empty) == null);
     for ([_]g.Place{ field, parent, .of(arg) }) |partial| {
         stmts[1].fake_read.place = partial;
-        try t.expect((try check(t.allocator, &body)).?.code == .moved);
+        try t.expect((try check(t.allocator, &body, .empty)).?.code == .moved);
     }
     stmts[1].fake_read.place = sibling;
     stmts[2].assign.place = sibling;
-    try t.expect((try check(t.allocator, &body)).?.code == .moved);
+    try t.expect((try check(t.allocator, &body, .empty)).?.code == .moved);
     stmts[2].assign.place = parent;
-    try t.expect(try check(t.allocator, &body) == null);
+    try t.expect(try check(t.allocator, &body, .empty) == null);
 }

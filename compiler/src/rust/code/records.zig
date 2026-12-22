@@ -63,7 +63,7 @@ pub fn pair(ts: ty.Types, table: ?*const Table, t: ty.Ty, c: bool) !Record {
     if (record.compact()) {
         if (info.offsets.len != record.fields.len or info.offsets[0] != 0 or info.metadata != .none) return error.GapRecordLayout;
         for (record.fields, info.offsets) |field, offset| {
-            const size = if (record.singles()) @as(u8, 4) else @max(1, (try lower.Integer.of(ts, field)).bits / 8);
+            const size = if (record.singles()) @as(u8, 4) else if (@import("places.zig").pointer(ts, field)) try @import("places.zig").width(ts, field) else @max(1, (try lower.Integer.of(ts, field)).bits / 8);
             if ((size > 4 and record.fields.len != 1) or size > info.size or offset > info.size - size or offset % size != 0 or info.alignment < size) return error.GapRecordField;
         }
         return record;
@@ -235,7 +235,7 @@ pub fn check(comptime abi: lower.calls.Target, ts: ty.Types, target_address: usi
     const id = try module.addFunction(a, try lower.lowerWith(a, ts, &body, .{ .records = &table, .c_abi = symbol, .target = abi }));
     var code = try native.publishAbi(a, &module, abi);
     defer code.deinit();
-    const cc: std.lang.CallingConvention = if (abi == .win64) .{ .x86_64_win = .{} } else .c;
+    const cc = comptime native.callerConvention(abi);
     const run = try code.getFn(*const fn (usize, u64, u64) callconv(cc) u64, id);
     var random = std.Random.DefaultPrng.init(n);
     const rng = random.random();
@@ -420,13 +420,25 @@ test "rust.code C small records enter through registers and stack" {
         const st = try a.dupe(g.Statement, body.statements);
         body.statements = st;
         st[0].assign.value = .{ .aggregate = .{ .kind = .{ .adt = .{ .def = ts.get(small).adt.def, .variant = 0, .args = .no_args } }, .fields = .{ .len = 2 } } };
-        const host = @import("builtin").cpu.arch;
-        inline for (if (host == .aarch64) [_]lower.calls.Target{ .apple_arm64, .aapcs64 } else [_]lower.calls.Target{ .sysv, .win64 }) |target| {
+        // Eight words precede the last record. Any host can check where x86 code looks for it.
+        if (!fp) for ([_]lower.calls.Target{ .sysv, .win64 }, [_]u8{ 0, 32 }, [_]u8{ 2, 4 }) |target, shadow, word| {
+            var module: ssa.Module = .{};
+            const id = try module.addFunction(a, try lower.lowerWith(a, ts, &body, .{ .records = &table, .export_c = true, .target = target }));
+            const image = try @import("../../codegen/x86_64.zig").compileModule(a, &module, if (target == .win64) .native_win64 else .native);
+            const code = image.functionBytes(id);
+            const sub = std.mem.find(u8, code, "\x48\x83\xec") orelse return error.MissingFrame;
+            const lea = "\x4c\x8d\x54\x24"; // lea r10, [rsp + disp8]
+            const args = std.mem.findLast(u8, code, lea) orelse return error.MissingStackArguments;
+            // The return address and the saved frame pointer sit between the frame and the arguments.
+            try std.testing.expectEqual(code[sub + 3] + 16 + shadow, code[args + lea.len]);
+            try std.testing.expectEqualSlices(u8, &.{ 0x49, 0x8b, 0x42, 8 * word }, code[args + lea.len + 1 ..][0..4]);
+        };
+        inline for (comptime native.callable) |target| {
             var module: ssa.Module = .{};
             const id = try module.addFunction(a, try lower.lowerWith(a, ts, &body, .{ .records = &table, .export_c = true, .target = target }));
             var code = try native.publishAbi(a, &module, target);
             defer code.deinit();
-            const cc: std.lang.CallingConvention = if (target == .win64) .{ .x86_64_win = .{} } else .c;
+            const cc = comptime native.callerConvention(target);
             const run = try code.getFn(*const fn (Small, Fill, Fill, Fill, Fill, Fill, Fill, Fill, Small) callconv(cc) Small, id);
             var random = std.Random.DefaultPrng.init(100);
             const rng = random.random();
@@ -491,4 +503,40 @@ test "rust.code tuple assignments read aliased fields before writing" {
     st[3].assign.value.binary.lhs.copy.path.len = 1;
     st[3].assign.value.binary.rhs.copy.path = .{ .start = 1, .len = 1 };
     try native.runCases(ts, &body, false);
+}
+
+test "rust.code borrowed captures dereference the projected pointer field" {
+    const native = @import("native_test.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const global = try a.create(ty.Global);
+    try global.init(a);
+    defer global.deinit();
+    const ts: ty.Types = .{ .global = global };
+    const ptr = try ts.make(.{ .ptr = .{ .ty = .i32, .mutability = .not } });
+    var table: Table = .{};
+    const rec = try sample(a, ts, &table, @splat(ptr));
+    var body = try native.parse(a, "2 i32 i32 i32 u64 u64 u64 u64; 3 copy 1; 4 copy 2; 5 copy 3; 6 copy 5; 0 add 6 6; ret");
+    const locals = try a.dupe(g.LocalInfo, body.locals);
+    body.locals = locals;
+    locals[3].ty = ptr;
+    locals[4].ty = ptr;
+    locals[5].ty = rec;
+    locals[6].ty = try ts.make(.{ .ptr = .{ .ty = rec, .mutability = .not } });
+    const stmts = try a.dupe(g.Statement, body.statements);
+    body.statements = stmts;
+    for ([_]u32{ 1, 2, 5 }, [_]usize{ 0, 1, 3 }) |id, i| stmts[i].assign.value = .{ .raw_ref = .{ .mutability = .not, .place = .of(@fromBackingInt(id)) } };
+    stmts[2].assign.value = .{ .aggregate = .{ .kind = .{ .adt = .{ .def = ts.get(rec).adt.def, .variant = 0, .args = .no_args } }, .fields = .{ .len = 2 } } };
+    body.operands = &.{ .{ .copy = .of(@fromBackingInt(3)) }, .{ .copy = .of(@fromBackingInt(4)) } };
+    body.projections = &.{ .deref, .{ .field = .{ .index = 0, .ty = ptr } }, .deref, .deref, .{ .field = .{ .index = 1, .ty = ptr } }, .deref };
+    stmts[4].assign.value.binary.lhs.copy.path.len = 3;
+    stmts[4].assign.value.binary.rhs.copy.path = .{ .start = 3, .len = 3 };
+    var module: @import("../../ir/ssa/mod.zig").Module = .{};
+    const id = try module.addFunction(a, try lower.lowerWith(a, ts, &body, .{ .records = &table }));
+    var code = try native.publish(a, &module);
+    defer code.deinit();
+    const run = try code.getFn(*const fn (u64, u64) callconv(.c) u64, id);
+    try std.testing.expectEqual(@as(u64, 37), run(34, 3));
+    try std.testing.expectEqual(@as(u128, 37), try lower.evaluator.program(a, ts, &body, &.{ 34, 3 }, &.{}, 100, .{ .table = &table }));
 }

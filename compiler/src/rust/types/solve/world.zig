@@ -413,8 +413,9 @@ test "rust.types adapter chain throughput and recursion limits" {
     try std.testing.expectEqual(nested, again);
     try std.testing.expectEqual(builds, cache.normalizations.load(.monotonic));
     const x = try table.fresh(.ty, .general);
-    try std.testing.expect((try s.require(id('X'), x)).status == .yes);
-    try std.testing.expectEqual(try w.parse("b"), try table.resolve(x));
+    // Even an only impl does not choose a type for its variable (E0283).
+    try std.testing.expect((try s.require(id('X'), x)).status == .ambiguous);
+    try std.testing.expectEqual(x, try table.resolve(x));
     const y = try table.fresh(.ty, .general);
     try std.testing.expect((try s.require(id('I'), y)).status == .ambiguous);
     try std.testing.expectEqual(y, try table.resolve(y));
