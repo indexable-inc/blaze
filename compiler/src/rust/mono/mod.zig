@@ -146,7 +146,7 @@ const Reveal = struct {
 };
 
 /// What item queries ask of the parts above them.
-pub const above: DB.Above = .{ .closures = &@import("../body/closures.zig").closures, .constant = &constantOf };
+pub const above: DB.Above = .{ .closures = &@import("../body/closures.zig").closures, .constant = &constantOf, .inert = &@import("../flow/build/promote.zig").inertConstant };
 
 fn constantOf(q: *DB.Worker, d: Def, args: T) A.Error!Answer {
     return (Queue.evaluator(q) catch return error.OutOfMemory).constant(d, args);
@@ -657,6 +657,14 @@ pub const Queue = struct {
             if (!keep) {
                 block.* = .{ .origin = block.origin, .statements = .{}, .terminator = .unreachable_ };
                 continue;
+            }
+            switch (block.terminator) {
+                // The type alone says which function runs, so the value may come from anywhere: `twice(&g)()`.
+                inline .call, .tail_call => |*c| if (c.callee != .constant) {
+                    const item = try cfg.operandType(self.ts, body.locals, body.projections, c.callee);
+                    if (self.ts.tag(item) == .fn_def) c.callee = .{ .constant = .{ .ty = item, .value = .zero_sized } };
+                },
+                else => {},
             }
             block.* = try self.visit(block.*, args, depth, body);
             const range = block.statements;

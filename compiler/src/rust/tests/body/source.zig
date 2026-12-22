@@ -75,10 +75,10 @@ test "rust.body source to erased columns and rustc UI codes" {
         .{ "fn f(x:fn())->*mut () {x as *mut ()}", null },
         .{ "fn f()->fn(u8)->u8 { (|x:u8| x) as fn(u8)->u8 }", null },
         // The pointer that a later use asks for says what the function's own argument is.
-        .{ "fn f()->fn(u8)->u8{g as _} fn g<T>(x:T)->T{x}", null },
-        .{ "fn f()->S{let p=g as _; S{p}} struct S{p:fn(u8)->u8} fn g<T>(x:T)->T{x}", null },
+        .{ "fn f()->fn(u8)->u8{g as _} fn g<T>(x:T)->T{x} #[lang=\"sized\"] trait Z{}", null },
+        .{ "fn f()->S{let p=g as _; S{p}} struct S{p:fn(u8)->u8} fn g<T>(x:T)->T{x} #[lang=\"sized\"] trait Z{}", null },
         .{ "fn f()->S{let p=(|x| x) as _; S{p}} struct S{p:fn(u8)->u8}", null },
-        .{ "fn f()->S{let p=g as _; S{p}} struct S{p:fn(u8)->u16} fn g<T>(x:T)->T{x}", .mismatched_types },
+        .{ "fn f()->S{let p=g as _; S{p}} struct S{p:fn(u8)->u16} fn g<T>(x:T)->T{x} #[lang=\"sized\"] trait Z{}", .mismatched_types },
         .{ "fn f(){let p=g as _;} fn g(){}", .type_annotations_needed },
         .{ "fn f()->[u8;2*2]{[1,2,3,4]}", null },
         .{ "fn f()->[u8;2*2]{[1,2,3]}", .mismatched_types },

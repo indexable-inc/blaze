@@ -95,6 +95,8 @@ pub fn Database(comptime Names: type) type {
             closures: *const fn (*Worker, Def) Error![]const @import("signature.zig").Closure,
             /// The value of a constant that a type names, for arguments without regions and inference variables.
             constant: *const fn (*Worker, Def, ty.Term) A.Error!query.Answer,
+            /// Whether a constant's value owes no drop and no shared reference can write to it.
+            inert: *const fn (*Worker, Def) Error!bool,
         };
 
         pub const Worker = struct {
@@ -180,6 +182,13 @@ pub fn Database(comptime Names: type) type {
             }
             pub fn unsizedTail(q: *Q, d: Def) Error!bool {
                 return (try cache.ask(q, d, .unsizedTail, bool, @import("tail.zig").unsizedTail)).*;
+            }
+            pub fn inert(q: *Q, d: Def) Error!bool {
+                return (try cache.ask(q, d, .inert, bool, readInert)).*;
+            }
+            fn readInert(q: *Q, d: Def) Error!bool {
+                const above = q.db.above orelse return q.gap(d, "constant without its body");
+                return above.inert(q, d);
             }
             pub fn trait(q: *Q, d: Def) Error!*const query.Trait {
                 return (try cache.ask(q, d, .trait, query.Trait, @import("data.zig").trait));
