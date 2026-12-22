@@ -46,6 +46,8 @@ test "rust.body source to erased columns and rustc UI codes" {
         .{ "fn f()->u8 { GLOBAL } static mut GLOBAL:u8=1;", .needs_unsafe },
         .{ "fn f(p:*const u8)->u8 { let g=||unsafe{*p}; g() }", null },
         .{ "fn f(x: V)->u32 { x.read() } struct V; trait A { fn read(self)->u32; } impl A for V { fn read(self)->u32 {1} }", null },
+        .{ "fn f()->u32 { <V>::read() } struct V; impl V { fn read()->u32 {1} }", null },
+        .{ "fn f()->u32 { <V as A>::read() } struct V; trait A { fn read()->u32; } impl A for V { fn read()->u32 {1} }", null },
         .{ "fn f()->i32 {true}", .mismatched_types },
         .{ "fn f(){f(1);}", .argument_count },
         .{ "fn f(x:bool)->bool {x+x}", .invalid_operand },

@@ -191,8 +191,28 @@ fn Builder(comptime Names: type) type {
         pub fn path(b: *B, i: I, res: defs.Partial) Error!*const h.Path {
             const tr = b.tree();
             const x = tr.as(.path, i);
-            if (x.qself != .none) return error.QualifiedPath;
             const segs = tr.list(x.segments);
+            var base: @FieldType(h.Path, "base") = .{ .res = res.res };
+            var unresolved: usize = res.unresolved;
+            if (x.qself != .none) {
+                if (x.trait_len >= segs.len) return error.QualifiedPath;
+                const subject = try b.tyNode(x.qself);
+                unresolved = segs.len - x.trait_len;
+                if (x.trait_len == 0) {
+                    base = .{ .ty = subject };
+                } else {
+                    if (res.res != .def) return error.QualifiedPath;
+                    const d = res.res.def;
+                    const row = b.names.row(d);
+                    const parent = switch (row.kind) {
+                        .trait => d,
+                        .assoc_fn, .assoc_const, .assoc_type => row.parent,
+                        else => return error.QualifiedPath,
+                    };
+                    if (b.names.row(parent).kind != .trait) return error.QualifiedPath;
+                    base = .{ .qualified = .{ .self = subject, .trait = parent } };
+                }
+            }
             if (res.unresolved > segs.len) return error.UnresolvedPath;
             var args: []const h.Path.Args = &.{};
             for (segs, 0..) |seg, j| {
@@ -201,9 +221,9 @@ fn Builder(comptime Names: type) type {
                 if (j + 1 != segs.len) return error.GenericArguments;
                 args = try b.genericArgs(suffix, @intCast(j));
             }
-            const rest = try b.a.alloc(ids.Symbol, res.unresolved);
+            const rest = try b.a.alloc(ids.Symbol, unresolved);
             for (segs[segs.len - rest.len ..], rest) |seg, *dest| dest.* = b.text(tr.token(seg));
-            return b.pathStore(.{ .base = .{ .res = res.res }, .args = args, .rest = rest });
+            return b.pathStore(.{ .base = base, .args = args, .rest = rest });
         }
         fn genericArgs(b: *B, suffix: I, segment: u32) Error![]const h.Path.Args {
             const tr = b.tree();
