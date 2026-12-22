@@ -241,7 +241,7 @@ test "rust.session a procedural macro crate sees the proc_macro library, another
     const t = std.testing;
     const Source = struct {
         fn read(_: A, file: Str) !Str {
-            return if (std.mem.eql(u8, file, "library")) "#![no_core] pub struct TokenStream;" else "#![no_core] use proc_macro::TokenStream; fn f(_: TokenStream) {}";
+            return if (std.mem.eql(u8, file, "library")) "#![feature(no_core)] #![no_core] pub struct TokenStream;" else "#![feature(no_core)] #![no_core] use proc_macro::TokenStream; fn f(_: TokenStream) {}";
         }
     };
     for ([_]bool{ true, false }) |macros| {
