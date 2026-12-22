@@ -64,6 +64,11 @@ fn finish(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, q: anytype, fact
     const body = try @import("drops/mod.zig").elaborateWithFacts(a, ts, b, facts);
     try validate(&body);
     if (body.phase == .checked) return .{ .body = try coroutine.transform(a, ts, &body) };
+    if (comptime @TypeOf(q) != @TypeOf(null)) {
+        const expanded = try @import("drops/glue.zig").expand(a, ts, q, &body);
+        if (expanded.blocks.ptr != body.blocks.ptr) try validate(&expanded);
+        return .{ .body = expanded };
+    }
     return .{ .body = body };
 }
 test {

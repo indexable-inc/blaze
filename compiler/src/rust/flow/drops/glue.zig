@@ -1,0 +1,366 @@
+//! A destructor gets the intact value. Its fields follow it in declaration
+//! order, including when a destructor panics. A second panic terminates.
+const std = @import("std");
+const g = @import("../graph.zig");
+const ty = @import("../../types/ty.zig");
+const types = @import("../../types/mod.zig");
+const Origin = @import("../../body/hir.zig").Origin;
+const Def = @import("../../ids.zig").Def;
+const A = std.mem.Allocator;
+
+pub fn expand(a: A, ts: ty.Types, q: anytype, b: *const g.Body) !g.Body {
+    if (b.phase != .lowered) return error.ExpectedLoweredDropGlue;
+    for (b.blocks) |block| {
+        if (block.terminator != .drop) continue;
+        var table = types.infer.Table.init(a, ts);
+        var cache: types.solve.Cache = .{};
+        var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, &cache, .no_args);
+        return apply(a, ts, &solver, b);
+    }
+    return b.*;
+}
+
+const Action = struct { place: g.Place, callee: ty.Ty, receiver: ty.Ty };
+const Field = struct { projection: g.Projection, t: ty.Ty };
+const Plan = struct {
+    method: ?struct { callee: ty.Ty, receiver: ty.Ty } = null,
+    fields: g.Range = .{},
+    calls: u32 = 0,
+    height: usize = 0,
+    fn empty(p: Plan) bool {
+        return p.method == null and p.fields.len == 0;
+    }
+};
+
+const Glue = struct {
+    a: A,
+    ts: ty.Types,
+    plans: std.AutoHashMapUnmanaged(ty.Ty, ?Plan) = .empty,
+    fields: std.ArrayList(Field) = .empty,
+    actions: std.ArrayList(Action) = .empty,
+    locals: std.ArrayList(g.LocalInfo) = .empty,
+    blocks: std.ArrayList(g.BlockInfo) = .empty,
+    projections: std.ArrayList(g.Projection) = .empty,
+    operands: std.ArrayList(g.Operand) = .empty,
+    statements: std.ArrayList(g.Statement) = .empty,
+    origins: std.ArrayList(Origin) = .empty,
+    unit: ?g.Local = null,
+
+    fn destructor(s: *Glue, solver: anytype, t: ty.Ty) !?ty.Ty {
+        const tr = solver.q.lang(.drop) orelse return error.GapDropLangItem;
+        const args = try s.ts.list(&.{.of(.ty, t)});
+        if (try solver.selectImpl(tr, args) == null) return null;
+        var method: ?Def = null;
+        for ((try solver.q.trait(tr)).items) |item| {
+            if (solver.q.kind(item) != .assoc_fn) continue;
+            if (method != null) return error.GapAmbiguousDestructor;
+            method = item;
+        }
+        const id = method orelse return error.GapMissingDestructor;
+        const inst = try types.select.resolveInstance(solver, id, args);
+        if (inst.def == id) return error.GapMissingDestructorImpl;
+        return try s.ts.make(.{ .fn_def = .{ .def = inst.def, .args = inst.args } });
+    }
+
+    fn reserve(s: *Glue, n: usize) !g.Range {
+        const start = s.fields.items.len;
+        if (n > std.math.maxInt(u32) - start) return error.TooManyDropFields;
+        try s.fields.resize(s.a, start + n);
+        return .{ .start = @intCast(start) };
+    }
+
+    fn field(s: *Glue, solver: anytype, p: *Plan, index: usize, t: ty.Ty, depth: usize) !void {
+        if ((try s.plan(solver, t, depth + 1)).empty()) return;
+        s.fields.items[p.fields.start + p.fields.len] = .{ .projection = .{ .field = .{ .index = @intCast(index), .ty = t } }, .t = t };
+        p.fields.len += 1;
+    }
+
+    fn plan(s: *Glue, solver: anytype, t: ty.Ty, depth: usize) anyerror!Plan {
+        if (depth >= 96) return error.GapDropGlueDepth;
+        const entry = try s.plans.getOrPut(s.a, t);
+        if (entry.found_existing) return entry.value_ptr.* orelse return error.RecursiveDropType;
+        entry.value_ptr.* = null;
+        var p: Plan = .{};
+        switch (s.ts.get(t)) {
+            .prim, .ref, .ptr, .fn_ptr, .fn_def, .foreign => {},
+            .tuple => |tuple| {
+                const fields = s.ts.items(tuple.elems);
+                p.fields = try s.reserve(fields.len);
+                for (fields, 0..) |arg, i| try s.field(solver, &p, i, arg.term(), depth);
+            },
+            .array => |array| {
+                const n = s.ts.get(array.len);
+                if (n != .ct_int) return error.GapDropArrayLength;
+                const count = n.ct_int;
+                if (count.w0 | count.w1 | count.w2 | count.w3 != 0 and !(try s.plan(solver, array.elem, depth + 1)).empty()) {
+                    if (count.w1 | count.w2 | count.w3 != 0 or count.w0 > 1024) return error.GapArrayDropLoop;
+                    p.fields = try s.reserve(count.w0);
+                    p.fields.len = count.w0;
+                    for (0..count.w0) |i| s.fields.items[p.fields.start + i] = .{
+                        .projection = .{ .constant_index = .{ .offset = @intCast(i), .min_len = count.w0, .from_end = false } },
+                        .t = array.elem,
+                    };
+                }
+            },
+            .adt => |adt| blk: {
+                const info = try solver.q.adt(adt.def);
+                if (info.flags.manually_drop) break :blk;
+                if (info.flags.owned_box) return error.GapOwnedPointeeDrop;
+                if (try s.destructor(solver, t)) |callee| p.method = .{
+                    .callee = callee,
+                    .receiver = try s.ts.make(.{ .ref = .{ .ty = t, .mutability = .mut, .region = .re_erased } }),
+                };
+                if (info.kind == .union_) break :blk;
+                for (info.variants) |variant| {
+                    p.fields = try s.reserve(variant.fields.len);
+                    for (variant.fields, 0..) |id, i| {
+                        const ft = try types.fold.subst(s.ts, try solver.q.typeOf(id), adt.args);
+                        try s.field(solver, &p, i, ft, depth);
+                    }
+                    if (p.fields.len != 0) {
+                        if (info.kind == .enum_) return error.GapEnumDropGlue;
+                        if (info.repr.pack != null) return error.GapUnalignedDropGlue;
+                    }
+                }
+            },
+            else => return error.GapDropGlueType,
+        }
+        // A compact type DAG can describe an exponentially large unrolled
+        // ladder. Bound expansion before reserving any call blocks.
+        p.calls = @intFromBool(p.method != null);
+        for (s.fields.items[p.fields.start..][0..p.fields.len]) |child| {
+            const nested = s.plans.get(child.t).?.?;
+            p.height = @max(p.height, nested.height + 1);
+            if (p.height >= 96) return error.GapDropGlueDepth;
+            p.calls += nested.calls;
+            if (p.calls > 16384) return error.GapDropGlueExpansion;
+        }
+        s.plans.getPtr(t).?.* = p;
+        return p;
+    }
+
+    fn flatten(s: *Glue, t: ty.Ty, l: g.Local, path: *std.ArrayList(g.Projection)) anyerror!void {
+        const p = s.plans.get(t).?.?;
+        if (p.method) |method| {
+            if (path.items.len > std.math.maxInt(u32) - s.projections.items.len) return error.TooManyDropProjections;
+            const r: g.Range = .{ .start = @intCast(s.projections.items.len), .len = @intCast(path.items.len) };
+            try s.projections.appendSlice(s.a, path.items);
+            try s.actions.append(s.a, .{ .place = .{ .local = l, .path = r }, .callee = method.callee, .receiver = method.receiver });
+        }
+        for (s.fields.items[p.fields.start..][0..p.fields.len]) |child| {
+            try path.append(s.a, child.projection);
+            try s.flatten(child.t, l, path);
+            _ = path.pop();
+        }
+    }
+
+    fn temp(s: *Glue, t: ty.Ty, o: Origin) !g.Local {
+        const id = std.math.cast(u32, s.locals.items.len) orelse return error.TooManyGlueLocals;
+        try s.locals.append(s.a, .{ .ty = t, .mutable = true, .origin = o });
+        return @fromBackingInt(id);
+    }
+
+    fn block(s: *Glue, term: g.Terminator, r: g.Range, o: Origin, cleanup: bool) !g.Block {
+        const id = std.math.cast(u32, s.blocks.items.len) orelse return error.TooManyGlueBlocks;
+        try s.blocks.append(s.a, .{ .terminator = term, .statements = r, .origin = o, .cleanup = cleanup });
+        return @fromBackingInt(id);
+    }
+
+    fn call(s: *Glue, action: Action, target: g.Block, unwind: g.Unwind, o: Origin, cleanup: bool) !g.Block {
+        if (s.unit == null) s.unit = try s.temp(.unit, o);
+        const receiver = g.Place.of(try s.temp(action.receiver, o));
+        const r: g.Range = .{ .start = @intCast(s.statements.items.len), .len = 1 };
+        try s.statements.append(s.a, .{ .assign = .{ .place = receiver, .value = .{ .ref = .{ .kind = .mutable, .region = .erased, .place = action.place } } } });
+        try s.origins.append(s.a, o);
+        const args: g.Range = .{ .start = @intCast(s.operands.items.len), .len = 1 };
+        try s.operands.append(s.a, .{ .move = receiver });
+        return s.block(.{ .call = .{
+            .callee = .{ .constant = .{ .ty = action.callee, .value = .zero_sized } },
+            .args = args,
+            .dest = .of(s.unit.?),
+            .target = target,
+            .unwind = unwind,
+        } }, r, o, cleanup);
+    }
+
+    fn ladder(s: *Glue, source: g.BlockInfo) !g.Block {
+        const drop = source.terminator.drop;
+        var target = drop.target;
+        var unwind = drop.unwind;
+        const o = source.origin;
+        while (s.actions.pop()) |action| {
+            target = try s.call(action, target, unwind, o, source.cleanup);
+            if (source.cleanup or s.actions.items.len == 0) continue;
+            const tail = switch (unwind) {
+                .cleanup => |b| b,
+                .resume_ => try s.block(.unwind_resume, .{}, o, true),
+                .terminate, .unreachable_ => continue,
+            };
+            unwind = .{ .cleanup = try s.call(action, tail, .terminate, o, true) };
+        }
+        return target;
+    }
+};
+
+fn apply(a: A, ts: ty.Types, solver: anytype, b: *const g.Body) !g.Body {
+    var s = Glue{ .a = a, .ts = ts };
+    try s.locals.appendSlice(a, b.locals);
+    try s.blocks.appendSlice(a, b.blocks);
+    try s.projections.appendSlice(a, b.projections);
+    try s.operands.appendSlice(a, b.operands);
+    try s.statements.appendSlice(a, b.statements);
+    try s.origins.appendSlice(a, b.statement_origins);
+    var path: std.ArrayList(g.Projection) = .empty;
+    for (b.blocks, 0..) |source, i| {
+        if (source.terminator != .drop) continue;
+        const p = source.terminator.drop.place;
+        var t = b.locals[@backingInt(p.local)].ty;
+        for (b.projection(p)) |step| switch (step) {
+            .field => |f| t = f.ty,
+            .deref => switch (ts.get(t)) {
+                inline .ref, .ptr => |ptr| t = ptr.ty,
+                else => return error.GapDropDeref,
+            },
+            .index, .constant_index => switch (ts.get(t)) {
+                inline .slice, .array => |arr| t = arr.elem,
+                else => return error.GapDropIndex,
+            },
+            .subslice, .downcast => return error.GapDropProjection,
+        };
+        _ = try s.plan(solver, t, 0);
+        path.clearRetainingCapacity();
+        try path.appendSlice(a, b.projection(p));
+        try s.flatten(t, p.local, &path);
+        const target = try s.ladder(source);
+        s.blocks.items[i].terminator = .{ .goto = target };
+    }
+    var out = b.*;
+    out.locals = s.locals.items;
+    out.blocks = s.blocks.items;
+    out.statements = s.statements.items;
+    out.statement_origins = s.origins.items;
+    out.operands = s.operands.items;
+    out.projections = s.projections.items;
+    return out;
+}
+
+const Fixture = struct {
+    const query = @import("../../items/query.zig");
+    const root = Def.fromRaw(1);
+    const leaf = Def.fromRaw(2);
+    const tr = Def.fromRaw(3);
+    const method = Def.fromRaw(4);
+    const outer = Def.fromRaw(5);
+    const inner = Def.fromRaw(6);
+    const parent_impl = Def.fromRaw(7);
+    const leaf_impl = Def.fromRaw(8);
+
+    ts: ty.Types,
+    table: struct { a: A },
+    q: Q,
+
+    pub fn selectImpl(s: *Fixture, _: Def, args: ty.Ty) !?types.select.Instance {
+        const id = s.ts.get(s.ts.items(args)[0].term()).adt.def;
+        return .{ .def = if (id == root) parent_impl else leaf_impl, .args = .no_args };
+    }
+
+    const Q = struct {
+        field_ty: ty.Ty,
+        pub fn lang(_: Q, comptime _: query.LangItem) ?Def {
+            return tr;
+        }
+        pub fn kind(_: Q, id: Def) @import("../../names/defs.zig").Kind {
+            return if (id == tr) .trait else .assoc_fn;
+        }
+        pub fn name(_: Q, _: Def) @import("../../ids.zig").Symbol {
+            return .empty;
+        }
+        pub fn parent(_: Q, _: Def) ?Def {
+            return tr;
+        }
+        pub fn trait(_: Q, _: Def) !*const query.Trait {
+            return comptime &.{ .items = &.{method}, .flags = .{} };
+        }
+        pub fn impl(_: Q, id: Def) !*const query.Impl {
+            if (id == parent_impl) return comptime &.{ .trait = null, .self = .unit, .items = &.{outer}, .has_defaults = false };
+            return comptime &.{ .trait = null, .self = .unit, .items = &.{inner}, .has_defaults = false };
+        }
+        pub fn generics(_: Q, _: Def) !*const query.Generics {
+            return comptime &.{ .parent = null, .own = &.{.{ .sort = .ty, .name = .empty, .def = .none }}, .start = 0, .has_self = true, .late_regions = 0 };
+        }
+        pub fn adt(_: Q, id: Def) !*const query.Adt {
+            if (id == root) return comptime &.{ .kind = .struct_, .variants = &.{.{
+                .def = root,
+                .constructor = null,
+                .shape = .record,
+                .fields = &.{ Def.fromRaw(9), Def.fromRaw(10), Def.fromRaw(11) },
+                .discriminant = .previous_plus_one,
+            }}, .repr = .{} };
+            return comptime &.{ .kind = .struct_, .variants = &.{.{
+                .def = leaf,
+                .constructor = null,
+                .shape = .unit,
+                .fields = &.{},
+                .discriminant = .previous_plus_one,
+            }}, .repr = .{} };
+        }
+        pub fn typeOf(q: Q, id: Def) !ty.Ty {
+            return if (id == Def.fromRaw(10)) .bool else q.field_ty;
+        }
+    };
+};
+
+test "rust.flow destructor resolves impl and drops fields on normal and cleanup paths" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ts: ty.Types = .{ .global = try a.create(ty.Global) };
+    try ts.global.init(a);
+    const root = try ts.make(.{ .adt = .{ .def = Fixture.root, .args = .no_args } });
+    const leaf = try ts.make(.{ .adt = .{ .def = Fixture.leaf, .args = .no_args } });
+    const o: Origin = .{ .place = .{ .buffer = @fromBackingInt(0), .node = @fromBackingInt(0) }, .token = @fromBackingInt(0) };
+    const end: g.Block = @fromBackingInt(1);
+    const b: g.Body = .{
+        .phase = .lowered,
+        .owner = Def.fromRaw(12),
+        .args = 1,
+        .locals = &.{ .{ .ty = .unit, .mutable = true, .origin = o }, .{ .ty = root, .mutable = false, .origin = o } },
+        .blocks = &.{
+            .{ .origin = o, .statements = .{ .len = 1 }, .terminator = .{ .drop = .{ .place = .of(@fromBackingInt(1)), .target = end, .unwind = .resume_ } } },
+            .{ .origin = o, .statements = .{}, .terminator = .return_ },
+        },
+        .statements = &.{.{ .assign = .{ .place = .of(.ret), .value = .{ .use = .{ .constant = .{ .ty = .unit, .value = .zero_sized } } } } }},
+        .statement_origins = &.{o},
+        .targets = &.{},
+        .operands = &.{},
+        .projections = &.{},
+        .promoted = &.{},
+        .asms = &.{},
+        .annotations = &.{},
+    };
+    var solver = Fixture{ .ts = ts, .table = .{ .a = a }, .q = .{ .field_ty = leaf } };
+    const out = try apply(a, ts, &solver, &b);
+    try @import("../validate.zig").validate(&out);
+    for (out.blocks) |bb| try t.expect(bb.terminator != .drop);
+    const first = out.blocks[@backingInt(out.blocks[0].terminator.goto)];
+    const call = first.terminator.call;
+    try t.expectEqual(Fixture.outer, ts.get(call.callee.constant.ty).fn_def.def);
+    try t.expectEqual(0, out.statements[first.statements.start].assign.value.ref.place.path.len);
+    for ([_]g.Block{ call.target.?, call.unwind.cleanup }, [_]bool{ false, true }) |start, cleanup| {
+        var next = start;
+        for ([_]u32{ 0, 2 }) |field| {
+            const bb = out.blocks[@backingInt(next)];
+            try t.expectEqual(cleanup, bb.cleanup);
+            const invoke = bb.terminator.call;
+            try t.expectEqual(Fixture.inner, ts.get(invoke.callee.constant.ty).fn_def.def);
+            if (cleanup) try t.expect(invoke.unwind == .terminate);
+            const borrow = out.statements[bb.statements.start].assign.value.ref;
+            try t.expectEqual(field, out.projection(borrow.place)[0].field.index);
+            next = invoke.target.?;
+        }
+        if (cleanup) try t.expect(out.blocks[@backingInt(next)].terminator == .unwind_resume) else try t.expectEqual(end, next);
+    }
+    solver.q.field_ty = root;
+    try t.expectError(error.RecursiveDropType, apply(a, ts, &solver, &b));
+}
