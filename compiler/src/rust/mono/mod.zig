@@ -658,6 +658,14 @@ pub const Queue = struct {
                 block.* = .{ .origin = block.origin, .statements = .{}, .terminator = .unreachable_ };
                 continue;
             }
+            switch (block.terminator) {
+                // The type alone says which function runs, so the value may come from anywhere: `twice(&g)()`.
+                inline .call, .tail_call => |*c| if (c.callee != .constant) {
+                    const item = try cfg.operandType(self.ts, body.locals, body.projections, c.callee);
+                    if (self.ts.tag(item) == .fn_def) c.callee = .{ .constant = .{ .ty = item, .value = .zero_sized } };
+                },
+                else => {},
+            }
             block.* = try self.visit(block.*, args, depth, body);
             const range = block.statements;
             for (statements[range.start..][0..range.len]) |*stmt| {
