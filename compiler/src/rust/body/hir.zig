@@ -190,7 +190,9 @@ pub const PatNode = union(enum) {
     rest,
     never,
     bind: struct { local: Local, mode: tree.BindingFlags, sub: Opt(Pat) },
-    path: *const Path,
+    /// A unit constructor or a constant. `value` is the same path as an expression, present
+    /// where it can be a constant.
+    path: struct { path: *const Path, value: Opt(Expr) },
     /// A literal or const block.
     value: Expr,
     range: struct { start: Opt(Expr), end: Opt(Expr), closed: bool },
