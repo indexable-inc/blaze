@@ -1,6 +1,6 @@
 //! Per-function identity and the smaller set of facts observable by callers.
 const std = @import("std");
-const cpu_features = @import("../cpu_features.zig");
+const CpuFeatures = @import("../cpu_features.zig").CpuFeatures;
 const ssa = @import("../ir/ssa/mod.zig");
 const Blake3 = std.crypto.hash.Blake3;
 pub const FnValId = [32]u8;
@@ -99,14 +99,12 @@ pub fn summaryHash(s: FnSummary) [32]u8 {
     return finish(&h);
 }
 
-pub fn compiledKey(fn_valid: FnValId, callee_summary_hashes: []const [32]u8, tier: u8, target_tag: []const u8) CompiledKey {
-    return compiledKeyForCpu(fn_valid, callee_summary_hashes, tier, target_tag, cpu_features.nativeMask());
-}
-
-fn compiledKeyForCpu(fn_valid: FnValId, callee_summary_hashes: []const [32]u8, tier: u8, target_tag: []const u8, cpu_mask: u64) CompiledKey {
+/// `cpu` is the feature set that the code was compiled with. The caller hands
+/// the same value to the back end; nothing in store/ asks the machine.
+pub fn compiledKey(fn_valid: FnValId, callee_summary_hashes: []const [32]u8, cpu: CpuFeatures, tier: u8, target_tag: []const u8) CompiledKey {
     var h = Blake3.init(.{});
     var mask: [8]u8 = undefined;
-    std.mem.writeInt(u64, &mask, cpu_mask, .little);
+    std.mem.writeInt(u64, &mask, cpu.mask(), .little);
     h.update(&mask);
     h.update(&fn_valid);
     put(&h, std.mem.sliceAsBytes(callee_summary_hashes));
@@ -115,15 +113,14 @@ fn compiledKeyForCpu(fn_valid: FnValId, callee_summary_hashes: []const [32]u8, t
     return finish(&h);
 }
 
-test "store.store_tests. compiledKey separates cpu_mask even for the same target and tier" {
+test "store.store_tests. compiledKey separates every CPU feature that changes code" {
     const id: FnValId = @splat(7);
-    const tag = "aarch64-macos";
-    const mask = cpu_features.nativeMask();
-    const key = compiledKey(id, &.{}, 1, tag);
-    try std.testing.expectEqual(key, compiledKeyForCpu(id, &.{}, 1, tag, mask));
+    const key = compiledKey(id, &.{}, .{}, 1, "aarch64-macos");
     for (0..64) |bit_index| {
-        const changed = mask ^ (@as(u64, 1) << @intCast(bit_index));
-        try std.testing.expect(!std.meta.eql(key, compiledKeyForCpu(id, &.{}, 1, tag, changed)));
+        const cpu: CpuFeatures = @bitCast(@as(u64, 1) << @intCast(bit_index));
+        const same = std.meta.eql(key, compiledKey(id, &.{}, cpu, 1, "aarch64-macos"));
+        // The upper half holds scheduling facts, which do not change code.
+        try std.testing.expectEqual(bit_index >= 32, same);
     }
 }
 
@@ -193,8 +190,8 @@ test "store.store_tests. fn_summary private body edits preserve caller keys, inl
     f.insts.items(.lhs)[1] = 2;
     const caller = @as(FnValId, @splat(7));
     const tag = "aarch64-macos";
-    const first = compiledKey(caller, &.{summaryHash(small)}, 1, tag);
-    try std.testing.expect(!std.meta.eql(first, compiledKey(caller, &.{summaryHash(summarize(&m, &f, &.{}))}, 1, tag)));
+    const first = compiledKey(caller, &.{summaryHash(small)}, .{}, 1, tag);
+    try std.testing.expect(!std.meta.eql(first, compiledKey(caller, &.{summaryHash(summarize(&m, &f, &.{}))}, .{}, 1, tag)));
 
     while (f.insts.len <= 48) try f.insts.append(a, .{ .op = .nop, .ty = .void });
     const large = summarize(&m, &f, &.{});
@@ -202,13 +199,13 @@ test "store.store_tests. fn_summary private body edits preserve caller keys, inl
     const edited = summarize(&m, &f, &.{});
     try std.testing.expect(!std.meta.eql(large.fn_valid, edited.fn_valid));
     try std.testing.expectEqual(summaryHash(large), summaryHash(edited));
-    const key = compiledKey(caller, &.{summaryHash(large)}, 1, tag);
-    try std.testing.expectEqual(key, compiledKey(caller, &.{summaryHash(edited)}, 1, tag));
+    const key = compiledKey(caller, &.{summaryHash(large)}, .{}, 1, tag);
+    try std.testing.expectEqual(key, compiledKey(caller, &.{summaryHash(edited)}, .{}, 1, tag));
     var changed = edited;
     changed.clobber_mask = 2;
-    try std.testing.expect(!std.meta.eql(key, compiledKey(caller, &.{summaryHash(changed)}, 1, tag)));
-    try std.testing.expect(!std.meta.eql(key, compiledKey(caller, &.{summaryHash(edited)}, 0, tag)));
-    try std.testing.expect(!std.meta.eql(key, compiledKey(caller, &.{summaryHash(edited)}, 1, "aarch64-linux")));
+    try std.testing.expect(!std.meta.eql(key, compiledKey(caller, &.{summaryHash(changed)}, .{}, 1, tag)));
+    try std.testing.expect(!std.meta.eql(key, compiledKey(caller, &.{summaryHash(edited)}, .{}, 0, tag)));
+    try std.testing.expect(!std.meta.eql(key, compiledKey(caller, &.{summaryHash(edited)}, .{}, 1, "aarch64-linux")));
 }
 
 test "store.store_tests. fn_summary A64 destinations across ALU, loads, stores, FP, calls" {

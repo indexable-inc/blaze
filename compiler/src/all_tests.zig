@@ -150,6 +150,7 @@ comptime {
     _ = @import("rust/items/lower.zig");
     _ = @import("rust/items/signature.zig");
     _ = @import("rust/items/tests.zig");
+    _ = @import("rust/items/written_test.zig");
     _ = @import("rust/layout/mod.zig");
     _ = @import("rust/layout/query.zig");
     _ = @import("rust/layout/variants.zig");

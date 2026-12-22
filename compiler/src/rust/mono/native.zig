@@ -162,13 +162,14 @@ fn shard(f: *const ssa.Function) summary.FnValId {
 }
 
 pub fn compile(a: A, io: std.Io, home: []const u8, module: *const ssa.Module, hits: *usize) !Image {
-    const compiler = summary.compiledKey(try artifact.compilerId(io), &.{}, 0, "rust.mono.aarch64-macos.native.v1");
+    const compiler = summary.depKey(try artifact.compilerId(io), "rust.mono.aarch64-macos.native.v1", @splat(0), "", 0);
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const scratch = arena.allocator();
     var cache: dep.Build = .{
         .store = .{ .io = io, .dir = try dep.openDir(io, home) },
         .compiler = compiler,
+        .cpu = .native(),
         .arena = scratch,
         .tier = 0,
     };
@@ -183,7 +184,7 @@ pub fn compile(a: A, io: std.Io, home: []const u8, module: *const ssa.Module, hi
         f.name = "rust.mono";
         try cache.consider(shard(f), &view, i);
     }
-    const image = try arm.compileWithDeps(a, &view, .native(), &cache);
+    const image = try arm.compileWithDeps(a, &view, &cache);
     hits.* = cache.count;
     return image;
 }

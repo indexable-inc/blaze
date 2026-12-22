@@ -67,6 +67,8 @@ fn compileOnDemand(engine: *LazyJitEngine, id: ssa.FnId) callconv(.c) usize {
     };
 }
 
+const CpuFeatures = @import("../cpu_features.zig").CpuFeatures;
+
 pub const LazyJitEngine = struct {
     const Record = struct { summary: ipo.FnSummary, hash: [32]u8, key: ?[32]u8 = null };
     module: ssa.Module,
@@ -74,6 +76,8 @@ pub const LazyJitEngine = struct {
     arena: jit.JitArena,
     table: slots.SlotTableJit,
     entry: ssa.FnId,
+    /// Read by both compiledKey and emit, so a cached body fits its key.
+    cpu: CpuFeatures,
     cache: ?images.Store = null,
     records: std.AutoHashMapUnmanaged(ssa.FnId, Record) = .empty,
     cache_hits: usize = 0,
@@ -94,7 +98,7 @@ pub const LazyJitEngine = struct {
         const n = module.functions.items.len;
         if (entry >= n) return error.InvalidSlot;
         if (n > max_slots) return error.TooManySlots;
-        self.* = .{ .module = module.*, .backend = undefined, .arena = undefined, .table = undefined, .entry = entry, .cache = cache };
+        self.* = .{ .module = module.*, .backend = undefined, .arena = undefined, .table = undefined, .entry = entry, .cpu = .native(), .cache = cache };
         var image = try self.backend.prepare(a, &self.module);
         defer image.deinit(a);
         errdefer self.backend.deinit();
@@ -194,7 +198,7 @@ pub const LazyJitEngine = struct {
             // Calls through the resolver always require the full ABI.
             try hashes.append(a, (try self.record(callee)).hash);
         }
-        const key = ipo.compiledKey(rec.summary.fn_valid, hashes.items, 1, images.target_tag);
+        const key = ipo.compiledKey(rec.summary.fn_valid, hashes.items, self.cpu, 1, images.target_tag);
         self.records.getPtr(id).?.key = key;
         return key;
     }
@@ -257,7 +261,7 @@ pub const LazyJitEngine = struct {
         var constants: std.ArrayList(types.RodataPatch) = .empty;
         var globals: std.ArrayList(types.GlobalPatch) = .empty;
         var externs: std.ArrayList(types.ExternPatch) = .empty;
-        const frame = try @import("../codegen/aarch64/function.zig").compileFunction(a, a, a, if (release) &optimized else original, .native, .native(), &.{}, &words, &calls, &pointers, &constants, &globals, &externs);
+        const frame = try @import("../codegen/aarch64/function.zig").compileFunction(a, a, a, if (release) &optimized else original, .native, self.cpu, &.{}, &words, &calls, &pointers, &constants, &globals, &externs);
         var summary: ipo.FnSummary = .{};
         if (release) {
             summary = initial;

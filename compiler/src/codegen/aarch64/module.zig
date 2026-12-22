@@ -190,8 +190,8 @@ pub fn compileFullAbi(allocator: Allocator, module: *const Module, mode: Codegen
     return emit(false, false, allocator, module, mode, cpu, null, null);
 }
 
-pub fn compileWithDeps(a: Allocator, m: *const Module, cpu: types.CpuFeatures, cache: *DepBuild) !CompiledModule {
-    return emit(false, true, a, m, .native, cpu, null, cache);
+pub fn compileWithDeps(a: Allocator, m: *const Module, cache: *DepBuild) !CompiledModule {
+    return emit(false, true, a, m, .native, cache.cpu, null, cache);
 }
 
 fn emit(comptime fused: bool, comptime ipra: bool, allocator: Allocator, module: *const Module, mode: CodegenMode, cpu: types.CpuFeatures, pending: ?[]bool, cache: anytype) (if (fused or @TypeOf(cache) != @TypeOf(null)) anyerror else CodegenError)!CompiledModule {
@@ -361,7 +361,8 @@ test "store.store_tests. BZFN native leaf splice preserves callers and invalidat
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    for ([_]u64{ 42, 42, 43, 42 }, [_]usize{ 0, 1, 0, 1 }) |value, hits| {
+    const other: types.CpuFeatures = .{ .cssc = true };
+    for ([_]u64{ 42, 42, 43, 42, 42, 42 }, [_]types.CpuFeatures{ .{}, .{}, .{}, .{}, other, other }, [_]usize{ 0, 1, 0, 1, 0, 1 }) |value, cpu, hits| {
         var m: Module = .{};
         var leaf = try ssa.SsaBuilder.init(a, "dep", &.{}, .u64);
         defer leaf.deinit();
@@ -374,13 +375,13 @@ test "store.store_tests. BZFN native leaf splice preserves callers and invalidat
         try caller.ret(try caller.call(id, .u64, &.{}));
         _ = try m.addFunction(a, try caller.finish());
 
-        var cache: DepBuild = .{ .arena = a, .compiler = @splat(1), .tier = 0, .store = .{ .io = t.io, .dir = try dir.dir.openDir(t.io, ".", .{}) } };
+        var cache: DepBuild = .{ .arena = a, .compiler = @splat(1), .cpu = cpu, .tier = 0, .store = .{ .io = t.io, .dir = try dir.dir.openDir(t.io, ".", .{}) } };
         defer cache.deinit();
         try cache.prepare(2);
         for (0..2) |i| try cache.consider(@splat(2), &m, i);
         try t.expect(cache.pending[1]);
-        const expected = try compileModule(a, &m, .native, .native());
-        const actual = try compileWithDeps(a, &m, .native(), &cache);
+        const expected = try compileModule(a, &m, .native, cpu);
+        const actual = try compileWithDeps(a, &m, &cache);
         try t.expectEqual(hits, cache.count);
         try t.expectEqualSlices(u32, expected.words.items, actual.words.items);
         try t.expectEqualSlices(u32, expected.fn_frame_sizes.items, actual.fn_frame_sizes.items);
