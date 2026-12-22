@@ -481,7 +481,6 @@ pub const Lazy = struct {
         body: ?usize = null,
         callers: std.ArrayList(u32) = .empty,
     };
-    lowering: ?struct { ctx: *anyopaque, request: *const fn (*anyopaque, Allocator, FnId) anyerror!void } = null,
     copied: usize = 0,
     vtables: usize = 0,
 
@@ -489,7 +488,7 @@ pub const Lazy = struct {
     module: *const ssa.Module,
     slots: std.ArrayList(*Slot) = .empty,
     // Runtime helpers can be discovered after globals have escaped.
-    global_size: usize = @import("../sema/runtime_helpers/common.zig").ALLOC_BUMP_END_OFF + 64,
+    global_size: usize = @import("runtime.zig").ALLOC_BUMP_END_OFF + 64,
     mem: []u8 = &.{},
     globals: []u8 = &.{},
     externs: []usize = &.{},
@@ -596,7 +595,6 @@ pub const Lazy = struct {
         defer self.lock.unlock();
         const slot = self.slots.items[id];
         if (@atomicLoad(usize, &slot.target, .acquire) != @intFromPtr(&blaze_lazy_enter)) return;
-        if (self.lowering) |l| try l.request(l.ctx, self.allocator, id);
         try self.syncModule();
         var scratch = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
         defer scratch.deinit();

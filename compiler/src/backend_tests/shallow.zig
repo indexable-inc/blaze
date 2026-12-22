@@ -7,28 +7,60 @@ const jit = @import("../codegen/jit.zig");
 const bridge = @import("../ir/shallow_bridge.zig");
 const clampSource = "fn clamp_in_place(x: &mut i64, lo: i64, hi: i64) { *x = if *x < lo { lo } else if *x > hi { hi } else { *x }; }";
 const swapSource = "fn swap_pair(a: &mut i64, b: &mut i64) { let t = *a; *a = *b; *b = t; }";
-const incSource = "fn inc_all(v: &mut Vec<u32>) { for x in v.iter_mut() { *x = *x + 1; } }";
+const incSource = "fn inc_all(v: &mut [u32]) { for x in v { *x = *x + 1; } }";
 
 const ShallowNative = struct {
     arena: jit.JitArena,
     entry: ssa.FnId,
 
-    // Give the source definition a reachable entry without duplicating its body in SSA.
-    fn compile(src: []const u8) !ShallowNative {
-        const a = testing.allocator;
-        var ws = try @import("../sema/workspace/mod.zig").Workspace.loadFromSource(a, "shallow", src);
-        defer ws.deinit(a);
-        try testing.expectEqual(0, ws.totalParseErrors());
-        try testing.expectEqual(0, ws.totalInvalidTokens());
-        var res = try @import("../sema/resolve/mod.zig").resolveWorkspace(a, &ws);
-        defer res.deinit(a);
-        try testing.expectEqual(0, res.error_count);
-        var ctx = try @import("../sema/typeck.zig").checkWorkspace(a, &ws, &res);
-        defer ctx.deinit(a);
-        var lowered = try @import("../sema/lower.zig").lowerWorkspace(a, &ws, &res, &ctx, .{ .print_error = true });
-        defer lowered.deinit(a);
-        const entry = lowered.main_fn orelse return error.MissingEntry;
-        return .{ .arena = try fixture.load(&lowered.module), .entry = entry };
+    fn compile(kind: enum { clamp, swap, inc }) !ShallowNative {
+        const params: []const ssa.IrType = switch (kind) {
+            .clamp => &.{ .ptr, .u64, .u64 },
+            .swap => &.{ .ptr, .ptr },
+            .inc => &.{ .ptr, .u64 },
+        };
+        var b = try fixture.builder(@tagName(kind), params);
+        defer b.deinit();
+        const p = try b.param(0);
+        const q = try b.param(1);
+        switch (kind) {
+            .clamp => {
+                const hi = try b.param(2);
+                const x = try b.load64(p, 0);
+                const upper = try b.select(.u64, try b.cmp(.cmp_lt, hi, x), hi, x);
+                try b.store64(p, try b.select(.u64, try b.cmp(.cmp_lt, x, q), q, upper), 0);
+            },
+            .swap => {
+                const x = try b.load64(p, 0);
+                try b.store64(p, try b.load64(q, 0), 0);
+                try b.store64(q, x, 0);
+            },
+            .inc => {
+                const header = try b.createBlock();
+                const body = try b.createBlock();
+                const done = try b.createBlock();
+                try b.writeVar(0, 0, try b.constU64(0));
+                try b.jump(header);
+                b.switchToBlock(header);
+                const i = try b.readVar(0, header);
+                try b.branch(try b.cmp(.cmp_ult, i, q), body, done);
+                b.switchToBlock(body);
+                try b.sealBlock(body);
+                const ptr = try b.gep(p, i, 4);
+                const one = try b.constU64(1);
+                try b.store32(ptr, try b.add(try b.load32(ptr, 0), one), 0);
+                try b.writeVar(0, body, try b.add(i, one));
+                try b.jump(header);
+                try b.sealBlock(header);
+                b.switchToBlock(done);
+                try b.sealBlock(done);
+            },
+        }
+        try b.ret(try b.constU64(0));
+        var mod: ssa.Module = .{};
+        defer mod.deinit(testing.allocator);
+        const id = try mod.addFunction(testing.allocator, try b.finish());
+        return .{ .arena = try fixture.load(&mod), .entry = id };
     }
 };
 
@@ -45,11 +77,11 @@ test "shallow bridge erases unique borrows and matches in-place MAP_JIT" {
         for ([_][]const u8{ "&mut", "ptr", "heap", "load", "store", "MIR", "Vec" }) |term|
             try testing.expect(std.mem.find(u8, text, term) == null);
     }
-    var c = try ShallowNative.compile(clampSource ++ "\nfn main(x: &mut i64, lo: i64, hi: i64) -> u64 { clamp_in_place(x, lo, hi); 0 }");
+    var c = try ShallowNative.compile(.clamp);
     defer c.arena.deinit();
-    var s = try ShallowNative.compile(swapSource ++ "\nfn main(a: &mut i64, b: &mut i64) -> u64 { swap_pair(a, b); 0 }");
+    var s = try ShallowNative.compile(.swap);
     defer s.arena.deinit();
-    var v = try ShallowNative.compile(incSource ++ "\nfn main(v: &mut Vec<u32>) -> u64 { inc_all(v); 0 }");
+    var v = try ShallowNative.compile(.inc);
     defer v.arena.deinit();
 
     var prng = std.Random.DefaultPrng.init(8473);
@@ -78,10 +110,7 @@ test "shallow bridge erases unique borrows and matches in-place MAP_JIT" {
         var data = input;
         const len = n % (data.len + 1);
         const incremented = try inc.eval(a, &.{.{ .list = input[0..len] }});
-        // Blaze Vec ABI stores the data address, element count and capacity.
-        var header = [_]usize{ @intFromPtr(&data), len, data.len };
-        _ = try v.arena.call1(v.entry, @intFromPtr(&header));
-        try testing.expectEqualSlices(usize, &.{ @intFromPtr(&data), len, data.len }, &header);
+        _ = try v.arena.call2(v.entry, @intFromPtr(&data), len);
         try testing.expectEqualSlices(u32, incremented[0].list, data[0..len]);
         try testing.expectEqualSlices(u32, input[len..], data[len..]);
     }

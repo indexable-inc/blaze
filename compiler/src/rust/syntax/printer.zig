@@ -173,7 +173,7 @@ test "rust.syntax print corpus library roots" {
         };
         errdefer std.debug.print("{s}/src/lib.rs\n", .{name});
         const manifest = try dir.readFileAlloc(io, "Cargo.toml", tmp, .limited(4 << 20));
-        const package = (try @import("../../front/manifest.zig").parse(tmp, manifest)).package;
+        const package = (try @import("../package/manifest.zig").parse(tmp, manifest)).package;
         try roundTrip(tmp, symbols, bytes, if (package.edition.len == 0) .rust2015 else .fromString(package.edition));
         count += 1;
         if (count == 32) return;
