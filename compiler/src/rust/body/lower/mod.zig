@@ -231,6 +231,15 @@ fn Builder(comptime Names: type) type {
             }
             return .{ .path = try b.path(i, p) };
         }
+        /// The owner of the `Self` that `<Self>::X` has in its brackets, so that it is `Self::X`.
+        fn bareSelf(b: *B, ty_: I) Error!?ids.Def {
+            const tr = b.tree();
+            var n = ty_;
+            while (tr.tag(n) == .ty_paren) n = tr.as(.ty_paren, n).ty;
+            if (tr.tag(n) != .ty_path) return null;
+            const p = try b.lookup(tr.as(.ty_path, n).path);
+            return if (p.unresolved == 0 and p.res == .self_type) p.res.self_type else null;
+        }
         pub fn path(b: *B, i: I, res: defs.Partial) Error!*const h.Path {
             const tr = b.tree();
             const x = tr.as(.path, i);
@@ -239,11 +248,11 @@ fn Builder(comptime Names: type) type {
             var unresolved: usize = res.unresolved;
             if (x.qself != .none) {
                 if (x.trait_len >= segs.len) return error.QualifiedPath;
-                const subject = try b.tyNode(x.qself);
                 unresolved = segs.len - x.trait_len;
                 if (x.trait_len == 0) {
-                    base = .{ .ty = subject };
+                    base = if (try b.bareSelf(x.qself)) |owner| .{ .res = .{ .self_type = owner } } else .{ .ty = try b.tyNode(x.qself) };
                 } else {
+                    const subject = try b.tyNode(x.qself);
                     if (res.res != .def) return error.QualifiedPath;
                     const d = res.res.def;
                     const row = b.names.row(d);
