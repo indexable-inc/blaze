@@ -135,6 +135,9 @@ test "rust.flow coroutine is Send when what it holds across a suspension is" {
         .{ "fn f(n:L) {send(async move {tick().await; use_(n)})}", 0 },
         .{ "fn f(n:L) {send(async move {let r=&n; tick().await; look(r)})}", 277 },
         .{ "fn f(d:V) {send(plain(d))}", 0 },
+        // `Output` is stated by the opaque type of an `async fn` that borrows.
+        .{ "fn f(d:V) {send(async move {let m=Md::F(peek(&d)); tick().await; use_(m)})} enum Md<F:Future>{F(F),D(F::Output)} async fn peek(d:&V)->u8 {tick().await; 1}", 0 },
+        .{ "fn f(d:V) {send(async move {let m=Md::F(peek(&d)); tick().await; use_(m)})} enum Md<F:Future>{F(F),D(F::Output)} async fn peek(d:&V)->N {tick().await; N(1)}", 277 },
         .{ "fn f(d:V) {send(async {plain(d).await; holds().await})}", 277 },
         .{ "fn f(d:V) {let e=async {tick().await; look(&d)}; let g=async {e.await}; send(g)}", 0 },
         .{ "fn f<T>(x:T) {send(async move {tick().await; use_(x)})}", 277 },

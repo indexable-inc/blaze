@@ -1468,7 +1468,8 @@ pub fn Constraints(comptime Q: type) type {
 
         /// A projection declared `?Sized` can have a size for some lifetimes only.
         fn sized(s: *S, t: T, depth: usize) anyerror!void {
-            if (!s.ts.flags(t).has_alias or try s.quiet(t)) return;
+            // The last field of a type without a projection can have one, by an impl that answers for a debt.
+            if (!s.thorough and (!s.ts.flags(t).has_alias or try s.quiet(t))) return;
             if (depth == max_depth) return s.lose(&.{t});
             switch (s.ts.get(t)) {
                 .alias => {
