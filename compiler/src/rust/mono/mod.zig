@@ -38,6 +38,8 @@ pub const Product = struct {
     chain: u32 = 0,
     effects: []const @import("../ext/effects/row.zig").Row = &.{},
     fault: ?S = null,
+    /// The step that refused `fault`; null means code generation itself.
+    step: ?Step = null,
     at: Def = Def.none,
     constant: Def = Def.none,
     bytes: u64 = 0,
@@ -196,6 +198,12 @@ const Queue = struct {
         try self.demand(try self.ts.make(.{ .fn_def = .{ .def = d, .args = T.no_args } }), 1);
     }
 
+    // A constant's body can fail inside another body: the innermost step is the cause.
+    fn refused(self: *Queue, step: Step, err: anyerror) anyerror {
+        if (self.out.step == null) self.out.step = step;
+        return err;
+    }
+
     pub fn graph(self: *Queue, d: Def, args: T) anyerror!Body {
         if (self.closures.items.count() != 0) {
             const key = try self.ts.make(.{ .fn_def = .{ .def = d, .args = args } });
@@ -211,8 +219,8 @@ const Queue = struct {
             _ = self.checked.remove(d);
         };
         if (!answer.found_existing) {
-            const h = try rust.body.lower(self.scratch, home, d, home.symbols);
-            const t = try rust.body.checkCached(self.scratch, self.ts, q, &h, home.options.edition, &self.solve_cache);
+            const h = rust.body.lower(self.scratch, home, d, home.symbols) catch |err| return self.refused(.bodies, err);
+            const t = rust.body.checkCached(self.scratch, self.ts, q, &h, home.options.edition, &self.solve_cache) catch |err| return self.refused(.bodies, err);
             if (t.faults.len != 0) {
                 const f = t.faults[0];
                 var text: std.Io.Writer.Allocating = .init(self.a);
@@ -222,7 +230,7 @@ const Queue = struct {
                     try rust.types.show.write(&text.writer, self.ts, q, f.a);
                 }
                 self.out.fault = text.written();
-                return error.BodyFault;
+                return self.refused(.bodies, error.BodyFault);
             }
             answer.value_ptr.* = .{ .h = h, .t = t };
         }
@@ -239,10 +247,10 @@ const Queue = struct {
             else => return error.GapGraphOwner,
         };
         var children: std.ArrayList(Body) = .empty;
-        const result = try rust.flow.family(self.scratch, self.ts, q, &self.solve_cache, &checked.h, &typed, try self.concrete(output, args), home.options.edition, self.program != null or (q.kind(d) != .fn_ and q.kind(d) != .assoc_fn), &children);
+        const result = rust.flow.family(self.scratch, self.ts, q, &self.solve_cache, &checked.h, &typed, try self.concrete(output, args), home.options.edition, self.program != null or (q.kind(d) != .fn_ and q.kind(d) != .assoc_fn), &children) catch |err| return self.refused(.flow, err);
         if (result == .fault) {
             self.out.fault = @tagName(result.fault.code);
-            return error.FlowFault;
+            return self.refused(.flow, error.FlowFault);
         }
         if (children.items.len != 0) try self.closures.add(self, &typed, children.items);
         return result.body;
@@ -443,6 +451,7 @@ const Queue = struct {
             if (kind != .fn_ and kind != .assoc_fn) continue;
             const d = try Def.init(root.options.id, @intCast(i));
             const prior = self.q.faults.items.len;
+            self.out.step = null;
             self.seedConcrete(d) catch |err| try coverage.failed(self, prior, d, err);
         }
         const lanes = if (workers) |pool| pool.threadCount() else 0;
@@ -458,6 +467,7 @@ const Queue = struct {
             const limit = @min(i + ready.len, self.jobs.items.len);
             while (i < limit) : (i += 1) {
                 const prior = self.q.faults.items.len;
+                self.out.step = null;
                 self.prepare(i) catch |err| {
                     const d = self.ts.get(self.jobs.items[i].key).fn_def.def;
                     try coverage.failed(self, prior, d, err);
@@ -474,6 +484,7 @@ const Queue = struct {
                     self.jobs.items[ready[0]].failure = err;
                 };
             }
+            self.out.step = null;
             for (batch.ids) |idx| {
                 const job = self.jobs.items[idx];
                 if (job.failure) |err| {
@@ -515,16 +526,21 @@ fn retain(a: A, f: *ssa.Function) !void {
     }
 }
 
+pub const Step = enum { items, bodies, flow, code };
+
 pub const Coverage = struct {
     done: usize = 0,
-    failures: std.StringArrayHashMapUnmanaged(struct { count: usize, example: Def }) = .empty,
+    failures: std.EnumArray(Step, std.StringArrayHashMapUnmanaged(struct { count: usize, example: Def })) = .initFill(.empty),
     fn failed(c: *Coverage, q: *Queue, prior: usize, d: Def, err: anyerror) !void {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        const reason = q.out.fault orelse if (q.q.faults.items.len > prior) q.q.faults.items[prior].reason else @errorName(err);
-        const slot = try c.failures.getOrPut(q.a, reason);
+        const query = q.out.fault == null and q.q.faults.items.len > prior;
+        const reason = q.out.fault orelse if (query) q.q.faults.items[prior].reason else @errorName(err);
+        const step = q.out.step orelse if (query) Step.items else .code;
+        const slot = try c.failures.getPtr(step).getOrPut(q.a, reason);
         if (!slot.found_existing) slot.value_ptr.* = .{ .count = 0, .example = d };
         slot.value_ptr.count += 1;
         q.out.fault = null;
+        q.out.step = null;
         q.out.constant = Def.none;
     }
 };
