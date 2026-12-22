@@ -20,7 +20,27 @@ pub fn no(t: Term) Result {
 pub fn overflow(t: Term) Result {
     return .{ .status = .overflow, .failed = t };
 }
+// A contended slot is a miss. Never hold it across a recursive query.
+const Normal = struct {
+    busy: std.atomic.Value(bool) = .init(false),
+    key: u64 = 0,
+    value: Term = .err,
+
+    fn get(slot: *Normal, key: u64) ?Term {
+        if (slot.busy.cmpxchgStrong(false, true, .acquire, .monotonic) != null) return null;
+        defer slot.busy.store(false, .release);
+        return if (slot.key == key) slot.value else null;
+    }
+    fn put(slot: *Normal, key: u64, value: Term) void {
+        if (slot.busy.cmpxchgStrong(false, true, .acquire, .monotonic) != null) return;
+        defer slot.busy.store(false, .release);
+        slot.key = key;
+        slot.value = value;
+    }
+};
 pub const Cache = struct {
+    normalizations: if (@import("builtin").is_test) std.atomic.Value(usize) else void = if (@import("builtin").is_test) .init(0) else {},
+    forms: [1024]Normal = @splat(.{}),
     evaluations: if (@import("builtin").is_test) std.atomic.Value(usize) else void = if (@import("builtin").is_test) .init(0) else {},
     slots: [4096]std.atomic.Value(u64) = @splat(.init(0)),
     fn slot(c: *Cache, k: u64) *std.atomic.Value(u64) {
@@ -67,7 +87,7 @@ const Canonical = struct {
     used: usize = 0,
     count: u32 = 0,
     pub fn visit(c: *Canonical, t: Term) anyerror!Term {
-        if (!t.isLocal()) return t;
+        if (!c.ts.flags(t).has_infer) return t;
         for (c.small[0..c.used]) |pair| if (pair[0] == t) return pair[1];
         if (c.ids.get(t)) |v| return v;
         var k = c.ts.get(t);
@@ -125,7 +145,7 @@ pub fn Solver(comptime Q: type) type {
             const reusable = !s.env.isLocal() and s.table.universe == 0;
             var canonical: Canonical = .{ .ts = s.ts };
             defer canonical.ids.deinit(s.ts.allocator());
-            const key = if (reusable and !global) try canonical.visit(g) else g;
+            const key = if (reusable and s.ts.flags(g).has_infer) try canonical.visit(g) else g;
             const negative = (1 << 61) | (@as(u64, @backingInt(s.env)) << 30) | @backingInt(g);
             if (global and s.cache.slot(negative).load(.monotonic) == negative) return false;
             if (!global and reusable) if (local.get(key)) |hit| return hit;
@@ -149,11 +169,16 @@ pub fn Solver(comptime Q: type) type {
             const g = if (input.isLocal()) try s.table.resolve(input) else input;
             const global = !g.isLocal() and !s.env.isLocal();
             const k = (1 << 62) | (@as(u64, @backingInt(s.env)) << 30) | @backingInt(g);
-            if (global and s.cache.slot(k).load(.monotonic) == k) return yes;
+            const rejected = k | (1 << 63);
+            if (global) {
+                const hit = s.cache.slot(k).load(.monotonic);
+                if (hit == k) return yes;
+                if (hit == rejected) return no(g);
+            }
             if (s.depth == 0) s.remaining = s.goal_limit;
             if (s.depth == s.stack.len or s.remaining == 0) return overflow(g);
             s.remaining -= 1;
-            const key = if (g.isLocal()) blk: {
+            const key = if (s.ts.flags(g).has_infer) blk: {
                 var c: Canonical = .{ .ts = s.ts };
                 defer c.ids.deinit(s.ts.allocator());
                 break :blk try c.visit(g);
@@ -194,6 +219,8 @@ pub fn Solver(comptime Q: type) type {
                 // Only the fixed point at the root can publish provisional successes.
                 if (global and (before == s.cycles or s.depth == 1)) s.cache.slot(k).store(k, .monotonic);
             }
+            if (global and independent and before == s.cycles and result.status == .no and result.failed == g)
+                s.cache.slot(k).store(rejected, .monotonic);
             if ((global and independent) or result.status != .yes) {
                 if (result.failed) |f| {
                     if (f.isLocal()) result.failed = g;
@@ -283,7 +310,18 @@ pub fn Solver(comptime Q: type) type {
         }
         /// Commits the rewritten term only when every nested alias resolves.
         pub fn normalize(s: *Self, t: *Term) anyerror!Result {
-            if (!s.ts.flags(t.*).has_alias) return yes;
+            const flags = s.ts.flags(t.*);
+            if (!flags.has_alias) return yes;
+            const closed = !flags.has_infer and !s.env.isLocal();
+            const k = (1 << 62) | (@as(u64, @backingInt(s.env)) << 30) | @backingInt(t.*);
+            const slot = &s.cache.forms[(k *% 0x9e3779b97f4a7c15) >> 54];
+            if (closed) if (slot.get(k)) |value| {
+                t.* = value;
+                return yes;
+            };
+            const reads = s.closure_reads;
+            const cycles = s.cycles;
+            if (@import("builtin").is_test) _ = s.cache.normalizations.fetchAdd(1, .monotonic);
             const snap = s.table.snapshot();
             var success = false;
             defer if (success) s.table.commit(snap) else s.table.rollback(snap);
@@ -313,6 +351,7 @@ pub fn Solver(comptime Q: type) type {
                 value = try s.table.resolve(value);
                 if (!s.ts.flags(value).has_alias) {
                     success = true;
+                    if (closed and !value.isLocal() and reads == s.closure_reads and cycles == s.cycles) slot.put(k, value);
                     t.* = value;
                     return yes;
                 }
