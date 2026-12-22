@@ -73,7 +73,7 @@ are refused by name until the new front end can serve them.
 | A call, place or constant lowers wrongly | `src/rust/code/` |
 | It compiles, but the program misbehaves | `src/ir/opt`, then `src/codegen/` |
 | A cached result is stale | `src/store/artifact_cache.zig`, `src/store/dep_fn_cache.zig` |
-| A command or its output is wrong | `src/main.zig`, `src/check.zig`, `src/cli/` |
+| A command or its output is wrong | `src/main.zig`, `src/project/`, `src/cli/` |
 
 Prefer making the general path handle a case over adding a special case for one std method.
 

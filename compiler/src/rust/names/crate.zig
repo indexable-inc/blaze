@@ -60,6 +60,19 @@ const Slice = struct { start: usize = 0, len: usize = 0 };
 const Key = struct { owner: Def, name: Symbol };
 const BufferData = struct { tokens: tt.View, src: Str };
 
+pub const Spot = struct {
+    file: Str,
+    bytes: Str,
+    offset: u32,
+    /// Bytes of the token there.
+    len: usize,
+    expanded: bool,
+
+    pub fn line(s: Spot) u32 {
+        return @intCast(1 + std.mem.countScalar(u8, s.bytes[0..s.offset], '\n'));
+    }
+};
+
 pub const Crate = struct {
     a: A,
     /// Both are valid only while the crate is being built.
@@ -228,6 +241,27 @@ pub const Crate = struct {
     }
     pub fn diagnosticItems(c: *const Crate) []const Item {
         return c.diagnostics.items;
+    }
+    /// Where a person finds `place`. What a macro made lies at its outermost call.
+    pub fn find(c: *const Crate, place: Place, first: ?u32) !?Spot {
+        var p = place;
+        var explicit = first;
+        for (0..256) |_| {
+            const i = @backingInt(p.buffer);
+            if (i >= c.sources().len) return null;
+            const src = &c.sources()[i];
+            if (src.from == .call) {
+                explicit = null;
+                p = src.from.call;
+                continue;
+            }
+            const starts = src.tokens.starts orelse return null;
+            const bytes = c.data.items[i].src;
+            const token = explicit orelse if (p.node != .none) @backingInt(src.tree.token(p.node)) else return null;
+            if (token >= starts.len or starts[token] >= bytes.len) return null;
+            return .{ .file = src.from.file, .bytes = bytes, .offset = starts[token], .len = c.view(p.buffer).word(token).len, .expanded = p.buffer != place.buffer };
+        }
+        return error.ExpansionTraceDepth;
     }
     pub fn faults(c: *const Crate) []const defs.Fault {
         return c.issues.items;

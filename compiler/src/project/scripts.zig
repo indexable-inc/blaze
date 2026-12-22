@@ -1,0 +1,43 @@
+//! Outputs of build scripts that ran before, confined.
+const std = @import("std");
+const host = @import("../rust/host/mod.zig");
+const session = @import("../rust/session.zig");
+const files = @import("files.zig");
+const Unit = @import("../rust/package/mod.zig").Unit;
+const Io = std.Io;
+const S = []const u8;
+const A = std.mem.Allocator;
+
+/// Reads outputs of earlier runs. It never compiles or executes.
+pub const Replay = struct {
+    store: host.images.Store,
+    cache: host.Cache,
+
+    pub fn open(a: A, io: Io, home: S) !?Replay {
+        const store = try host.images.Store.open(a, io, try std.fs.path.join(a, &.{ home, "host" })) orelse return null;
+        return .{ .store = store, .cache = try store.cached(a, true) };
+    }
+
+    pub fn close(self: *Replay) void {
+        self.cache.store.?.close(self.store.io);
+    }
+
+    pub fn outputs(self: *Replay, a: A, plan: *session.Session.Plan, from: enum { library, corpus }) !void {
+        var store = self.store;
+        if (from == .corpus) store.library = try store.published(a);
+        const Supply = struct {
+            a: A,
+            store: host.images.Store,
+
+            pub fn image(s: @This(), units: []const Unit, index: usize, id: [32]u8) !?host.Image {
+                if (!try files.hasFile(s.store.io, try s.store.program(s.a, id))) return null;
+                return try s.store.image(s.a, units, index, id);
+            }
+
+            pub fn refused(_: @This(), _: usize, err: anyerror) !void {
+                if (err != error.MissingHostTranscript) return err;
+            }
+        };
+        plan.scripts = try self.cache.collect(a, self.store.compiler, plan.units, plan.needed, Supply{ .a = a, .store = store });
+    }
+};

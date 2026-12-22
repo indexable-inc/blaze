@@ -104,7 +104,7 @@ pub const Report = struct {
 
 /// Without `output` the ledger lies in ~/.blaze, and the one it replaces stays beside it.
 pub fn run(a: A, io: Io, limit: usize, jobs: u32, output: ?S, w: *Io.Writer) !u8 {
-    const corpus = try @import("graph.zig").defaultHome(a);
+    const corpus = try @import("../project/files.zig").corpus(a);
     const home = std.fs.path.dirname(corpus) orelse return error.MissingHome;
     const file = output orelse try std.fs.path.join(a, &.{ home, if (limit == 300) "ladder-300.ledger" else "ladder-5000.ledger" });
     const old = try std.fmt.allocPrint(a, "{s}.before", .{file});
@@ -122,7 +122,7 @@ pub fn run(a: A, io: Io, limit: usize, jobs: u32, output: ?S, w: *Io.Writer) !u8
     } else try w.writeAll("  peak RSS unavailable");
     try w.writeByte('\n');
     const cwd = Io.Dir.cwd();
-    const previous: ?ledger.Table = if (try @import("names.zig").hasFile(io, file)) blk: {
+    const previous: ?ledger.Table = if (try @import("../project/files.zig").hasFile(io, file)) blk: {
         const table = try ledger.load(a, io, file);
         try cwd.rename(file, cwd, old, io);
         break :blk table;

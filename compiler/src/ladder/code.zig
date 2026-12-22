@@ -6,7 +6,8 @@ const compile = @import("../rust/compile.zig");
 const names = @import("names.zig");
 const ledger = @import("ledger.zig");
 const Keys = @import("keys.zig").Keys;
-const library = @import("library.zig");
+const library = @import("../project/library.zig");
+const project = @import("../project/package.zig");
 const arm = @import("../codegen/aarch64.zig");
 const jit = @import("../codegen/jit.zig");
 const work = @import("../fast/work_pool.zig");
@@ -127,13 +128,13 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
             try mono.native.compare(a, io, sample.source, &.{ try std.process.executablePathAlloc(io, a), flag, sample.file }, &image, product.entry);
             try w.print("run: {s} JIT and executable match rustc\n", .{sample.file});
         }
-        const lib = try library.Library.load(a, io);
+        const lib = try library.Library.load(a, a, io, pool);
         for (programs.all) |p| {
             const source = try std.mem.concat(a, u8, &.{ programs.head, p.body, "\n" });
             const start = now();
             var product: mono.Product = .{};
             // One refused program says nothing about the next, so go on and fail at the end.
-            lib.compile(a, source, pool, &product) catch |err| {
+            onLibrary(a, &lib, source, pool, &product) catch |err| {
                 failed += 1;
                 try w.print("run: {s} FAILED {s} at {f}\n", .{ p.name, product.fault orelse @errorName(err), At{ .lib = &lib, .def = product.at } });
                 continue;
@@ -153,7 +154,7 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
             const start = now();
             var product: mono.Product = .{};
             const source = try std.mem.concat(a, u8, &.{ programs.head, programs.put, p.body, "\n" });
-            const unit = lib.compileWith(a, io, p, source, pool, &product) catch |err| {
+            const unit = onPackage(a, io, &lib, p, source, pool, &product) catch |err| {
                 failed += 1;
                 try w.print("run: {s} FAILED {s} at {f}\n", .{ p.package, product.fault orelse @errorName(err), At{ .lib = &lib, .def = product.at } });
                 continue;
@@ -176,6 +177,23 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
         try stats.print(w);
         return @intFromBool(failed != 0);
     }
+}
+
+/// Each program sees only the library, never an earlier program.
+fn onLibrary(a: A, lib: *const library.Library, source: S, workers: ?*work.WorkPool, out: *mono.Product) !void {
+    var front = try lib.program(a);
+    try compile.onTop(a, &front, source, workers, out, .rust2024, &.{});
+}
+
+/// The same with one published crate, which also comes back for the oracle.
+fn onPackage(a: A, io: Io, lib: *const library.Library, p: programs.Packaged, source: S, workers: ?*work.WorkPool, out: *mono.Product) !project.Unit {
+    var cache = try project.registry(a, io);
+    var pkg = try project.Package.open(a, lib, &cache, null, .{ .dir = try std.fs.path.join(a, &.{ cache.src_dir, p.package }), .goal = .library, .pool = workers });
+    const unit = pkg.plan.units[pkg.root];
+    // rustc would run a build script or a macro unconfined.
+    if (unit.build_script != null or unit.dependencies.len != 0) return error.GapPackagedDependencies;
+    try compile.onTop(a, &pkg.front, source, workers, out, .rust2024, &.{.{ .name = p.extern_name, .crate = pkg.plan.built[pkg.root].? }});
+    return unit;
 }
 
 const At = struct {

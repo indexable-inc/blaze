@@ -28,7 +28,7 @@ fn execute(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, 
     const io = init.io;
     if (eq(cmd, "check")) {
         if (args.len > 1 or (args.len == 1 and std.mem.startsWith(u8, args[0], "-"))) return diagnose("usage: blaze check [DIR]", .{});
-        return @import("check.zig").command(a, io, if (args.len == 0) "." else args[0], stderr);
+        return @import("project/commands.zig").check(io, if (args.len == 0) "." else args[0], stderr);
     }
     if (eq(cmd, "mono")) return @import("ladder/code.zig").native(a, io, args, stdout, @import("store/os_fast.zig").lookupEnv(init.minimal.environ, "HOME") orelse return error.MissingHome);
     if (eq(cmd, "know")) return @import("know/mod.zig").command(a, io, .cwd(), args, stdout);

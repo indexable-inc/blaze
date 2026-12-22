@@ -16,40 +16,6 @@ const S = []const u8;
 const A = std.mem.Allocator;
 const path = std.fs.path;
 
-/// Reads outputs of earlier runs. It never compiles or executes.
-pub const Replay = struct {
-    store: host.images.Store,
-    cache: host.Cache,
-
-    pub fn open(a: A, io: Io, home: S) !?Replay {
-        const store = try host.images.Store.open(a, io, try path.join(a, &.{ home, "host" })) orelse return null;
-        return .{ .store = store, .cache = try store.cached(a, true) };
-    }
-
-    pub fn close(self: *Replay) void {
-        self.cache.store.?.close(self.store.io);
-    }
-
-    pub fn outputs(self: *Replay, a: A, plan: *session.Session.Plan, from: enum { library, corpus }) !void {
-        var store = self.store;
-        if (from == .corpus) store.library = try store.published(a);
-        const Supply = struct {
-            a: A,
-            store: host.images.Store,
-
-            pub fn image(s: @This(), units: []const Unit, index: usize, id: [32]u8) !?host.Image {
-                if (!try names.hasFile(s.store.io, try s.store.program(s.a, id))) return null;
-                return try s.store.image(s.a, units, index, id);
-            }
-
-            pub fn refused(_: @This(), _: usize, err: anyerror) !void {
-                if (err != error.MissingHostTranscript) return err;
-            }
-        };
-        plan.scripts = try self.cache.collect(a, self.store.compiler, plan.units, plan.needed, Supply{ .a = a, .store = store });
-    }
-};
-
 /// `plans` counts packages; `last` is the latest one counted.
 const Refusal = struct { script: S, err: anyerror, detail: S, plans: usize = 0, last: ?usize = null };
 const Wanted = struct { script: S, plans: usize = 1, last: usize, ns: u64 = 0, detail: ?S = null };
@@ -218,7 +184,7 @@ pub fn run(gpa: A, io: Io, home: S, limit: usize, top: usize, w: *Io.Writer) !u8
     var failed: usize = 0;
     const base = try session.pinned(keep);
     {
-        const plan = try names.sysrootPlan(scratch.allocator(), io, base);
+        const plan = try @import("../project/library.zig").plan(scratch.allocator(), io, base);
         const outputs = while (true) {
             const round = try live.replay(scratch.allocator(), std.math.maxInt(usize), &plan);
             if (!round.waits) break round.outputs;

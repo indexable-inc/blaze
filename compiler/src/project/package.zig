@@ -1,0 +1,81 @@
+//! From a directory with a Cargo.toml to its crates, for the commands and for the ladder alike.
+const std = @import("std");
+const graph = @import("../rust/package/mod.zig");
+const session = @import("../rust/session.zig");
+const files = @import("files.zig");
+const Library = @import("library.zig").Library;
+const Replay = @import("scripts.zig").Replay;
+const WorkPool = @import("../fast/work_pool.zig").WorkPool;
+const check = @import("../rust/check.zig");
+const now = @import("../accel/platform.zig").now;
+const A = std.mem.Allocator;
+const S = []const u8;
+const path = std.fs.path;
+
+pub const Unit = graph.Unit;
+
+pub const Options = struct {
+    dir: S,
+    /// Where sources may lie. Without any, in the packages of the plan and in `dir`.
+    roots: []const S = &.{},
+    /// The library alone with what it needs, or every target.
+    goal: enum { library, targets },
+    graph: graph.Options = .{},
+    pool: ?*WorkPool = null,
+};
+
+pub const Package = struct {
+    plan: session.Session.Plan,
+    front: session.Session,
+    /// The library with `Options.goal` `.library`, otherwise the last target.
+    root: usize,
+    graph_ns: u64,
+
+    /// `lib` is null only in tests that have no library.
+    pub fn open(a: A, lib: ?*const Library, cache: *graph.Cache, replay: ?*Replay, o: Options) !Package {
+        const start = now();
+        const units = try graph.plan(a, cache, o.dir, o.graph);
+        if (units.len == 0) return error.NoTargets;
+        const root = switch (o.goal) {
+            .library => try session.libraryUnit(units, o.dir),
+            .targets => units.len - 1,
+        };
+        var plan = try session.Session.Plan.init(a, units, root);
+        if (o.goal == .targets) @memset(plan.needed, true);
+        // A crate without its script's output is built, and `missingOutput` says so.
+        plan.scoring = true;
+        const planned = @max(1, now() - start);
+        var roots: std.ArrayList(S) = .empty;
+        try roots.appendSlice(a, o.roots);
+        if (o.roots.len == 0) {
+            try roots.append(a, o.dir);
+            for (units) |u| {
+                const last = roots.items[roots.items.len - 1];
+                if (std.mem.eql(u8, last, u.package.dir)) continue;
+                try roots.append(a, try std.Io.Dir.cwd().realPathFileAlloc(cache.io, u.package.dir, a));
+            }
+        }
+        if (replay) |r| {
+            try r.outputs(a, &plan, .corpus);
+            try roots.append(a, r.store.home);
+        }
+        var front = if (lib) |l| try l.program(a) else try session.Session.init(a, &.{});
+        try files.build(&plan, &front, .{ .io = cache.io, .roots = roots.items }, o.pool);
+        return .{ .plan = plan, .front = front, .root = root, .graph_ns = planned };
+    }
+
+    /// Every crate of the plan, in build order.
+    pub fn crates(p: *const Package, a: A) ![]const check.Root {
+        var out: std.ArrayList(check.Root) = .empty;
+        for (p.plan.built, 0..) |c, i| if (c) |crate| {
+            try out.append(a, .{ .crate = crate, .whole = !p.plan.missingOutput(i) });
+        };
+        return out.items;
+    }
+};
+
+/// Published sources that were fetched before. Nothing here reaches the network.
+pub fn registry(a: A, io: std.Io) !graph.Cache {
+    const home = try files.corpus(a);
+    return .{ .a = a, .io = io, .src_dir = try path.join(a, &.{ home, "src" }), .index_dir = try path.join(a, &.{ home, "index" }) };
+}
