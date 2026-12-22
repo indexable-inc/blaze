@@ -102,9 +102,22 @@ const Cursor = struct {
         }
     };
 
-    fn wide(cur: *Cursor, target: Target, ts: ty.Types, t: ty.Ty) !Wide {
+    fn wide(cur: *Cursor, target: Target, ts: ty.Types, t: ty.Ty, bank: ssa.IrType) !Wide {
         if (target == .win64) return .{ .indirect = try cur.next(target, ts, .prim(.u64)) };
         const max: u8 = if (target == .sysv) 6 else 8;
+        if (bank != .pair64) {
+            const fp: u8 = if (bank == .pair_ff) 2 else 1;
+            if (cur.fp + fp <= 8 and cur.gp + 2 - fp <= max) {
+                cur.fp += fp;
+                cur.gp += 2 - fp;
+                return .{ .regs = false };
+            }
+            if (target != .sysv) cur.fp = 8;
+            if (cur.bytes > std.math.maxInt(u24) - 24) return error.ArgumentAreaTooLarge;
+            const offset = std.mem.alignForward(u32, cur.bytes, 8);
+            cur.bytes = offset + 16;
+            return .{ .stack = offset };
+        }
         const pad = lower.wide(t) and target == .aapcs64 and cur.gp % 2 != 0;
         if (cur.gp + @as(u8, @intFromBool(pad)) + 2 <= max) {
             cur.gp += 2 + @as(u8, @intFromBool(pad));
@@ -168,7 +181,7 @@ const Plan = struct {
             plan.count = 1;
             plan.output = .u64;
         } else if (result == 2) {
-            plan.output = .pair64;
+            plan.output = if (c) try records_api.banks(ts, opts.records, output, opts.target.?) else .pair64;
             plan.params[0] = .ptr;
             plan.count = 1;
         }
@@ -179,7 +192,13 @@ const Plan = struct {
         if (n == 0 and p.c) return error.GapCUnitArgument;
         if (p.c) {
             if (n == 2) {
-                p.count += (try p.cursor.wide(p.target.?, ts, t)).count();
+                const bank = try records_api.banks(ts, p.records, t, p.target.?);
+                const slot = try p.cursor.wide(p.target.?, ts, t, bank);
+                if (slot == .regs) {
+                    if (bank == .pair_ff or bank == .pair_fi) p.params[p.count] = .f64;
+                    if (bank == .pair_ff or bank == .pair_if) p.params[p.count + 1] = .f64;
+                }
+                p.count += slot.count();
                 return;
             }
             if (try p.cursor.next(p.target.?, ts, t) == null) {
@@ -195,7 +214,7 @@ const Plan = struct {
         }
     }
     pub fn signature(p: *const Plan) ssa.Signature {
-        return .{ .params = p.params[@intFromBool(p.output == .pair64)..@min(p.count, limit)], .result = p.output };
+        return .{ .params = p.params[@intFromBool(p.output.isPair())..@min(p.count, limit)], .result = p.output };
     }
     fn offset(p: *const Plan, i: u32) ?u32 {
         if (p.count <= limit or i < limit - 1) return null;
@@ -233,7 +252,7 @@ pub const Entry = struct {
 
 pub fn parameters(c: *Context, plan: *const Plan) !Entry {
     var args: [limit]V = undefined;
-    const first: u32 = @intFromBool(plan.output == .pair64);
+    const first: u32 = @intFromBool(plan.output.isPair());
     if (first == 1) args[0] = try c.b.stackAlloc(16, 16);
     for (first..@min(plan.count, limit)) |i| args[i] = try c.b.param(@intCast(i - first));
     const area = if (plan.cursor.bytes != 0) try c.b.argumentArea(.incoming, plan.cursor.bytes) else ssa.NONE;
@@ -242,13 +261,13 @@ pub fn parameters(c: *Context, plan: *const Plan) !Entry {
     for (c.body.locals[1..][0..c.body.args], 1..) |local, i| {
         const n = try words(c.ts, local.ty, plan.c, c.records);
         if (plan.c and n == 2) {
-            const w = try cursor.wide(plan.target.?, c.ts, local.ty);
+            const w = try cursor.wide(plan.target.?, c.ts, local.ty, try records_api.banks(c.ts, c.records, local.ty, plan.target.?));
             const id: u32 = @intCast(i * lower.stride);
             switch (w) {
                 .regs => |pad| {
                     const start = index + @as(u32, @intFromBool(pad));
-                    try c.write(id, args[start]);
-                    try c.write(id + 1, args[start + 1]);
+                    try c.write(id, try floats.bits(c.b, args[start], .u64));
+                    try c.write(id + 1, try floats.bits(c.b, args[start + 1], .u64));
                 },
                 .stack => |off| {
                     try c.write(id, try c.b.load64(area, off));
@@ -290,13 +309,13 @@ const Out = struct {
         const b = c.b;
         if (lower.wide(item) or c.ts.tag(item) == .adt) {
             const pair = if (lower.wide(item)) try c.pair(operand) else try records_api.read(c, operand);
-            const w = try o.cursor.wide(o.plan.target.?, c.ts, item);
+            const w = try o.cursor.wide(o.plan.target.?, c.ts, item, try records_api.banks(c.ts, c.records, item, o.plan.target.?));
             switch (w) {
                 .regs => |pad| {
                     if (pad) o.args[o.index] = try b.constU64(0);
                     const start = o.index + @as(u32, @intFromBool(pad));
-                    o.args[start] = pair.lo;
-                    o.args[start + 1] = pair.hi;
+                    o.args[start] = try floats.bits(b, pair.lo, o.plan.params[start]);
+                    o.args[start + 1] = try floats.bits(b, pair.hi, o.plan.params[start + 1]);
                 },
                 .stack => |off| {
                     try b.store64(o.area, pair.lo, off);

@@ -99,7 +99,7 @@ pub const Callee = union(enum) { direct: FnId, indirect: ValueId };
 
 pub const Function = struct {
     pub fn physicalArgs(self: *const Function, i: usize) []const ValueId {
-        return self.callArgsOf(i)[@intFromBool(self.insts.items(.ty)[i] == .pair64)..];
+        return self.callArgsOf(i)[@intFromBool(self.insts.items(.ty)[i].isPair())..];
     }
 
     pub fn pairSlot(self: *const Function, v: ValueId) bool {

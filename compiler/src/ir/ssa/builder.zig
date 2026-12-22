@@ -575,7 +575,7 @@ pub const SsaBuilder = struct {
     }
 
     pub fn invoke(self: *SsaBuilder, callee: ssa.Callee, sig: ssa.Signature, args: []const ValueId) !ValueId {
-        const first: usize = @intFromBool(sig.result == .pair64);
+        const first: usize = @intFromBool(sig.result.isPair());
         if (sig.params.len + first != args.len) return error.CallArity;
         if (first != 0) {
             if (args[0] >= self.insts.len) return error.InvalidPairSlot;

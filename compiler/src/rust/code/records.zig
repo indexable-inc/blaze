@@ -5,6 +5,8 @@ const layout = @import("../layout/mod.zig");
 const lower = @import("lower.zig");
 const C = lower.Context;
 const Slot = @import("places.zig").Slot;
+const ssa = @import("../../ir/ssa/mod.zig");
+const floats = @import("floats.zig");
 const Pair = @import("wide.zig").Pair;
 
 pub const Table = std.AutoHashMapUnmanaged(ty.Ty, Record);
@@ -30,10 +32,20 @@ pub fn pair(ts: ty.Types, table: ?*const Table, t: ty.Ty, c: bool) !Record {
     if (c and !record.c) return error.GapCRepresentation;
     const info = record.info;
     if (info.metadata != .none or info.size != 16 or info.alignment != 8 or record.fields.len != 2 or info.offsets.len != 2 or info.offsets[0] != 0 or info.offsets[1] != 8) return error.GapRecordLayout;
-    for (record.fields) |field| if ((try lower.Integer.of(ts, field)).bits != 64) return error.GapRecordField;
+    for (record.fields) |field| if (field != ty.Ty.prim(.f64) and (try lower.Integer.of(ts, field)).bits != 64) return error.GapRecordField;
     return record;
 }
 
+pub fn banks(ts: ty.Types, table: ?*const Table, t: ty.Ty, target: lower.calls.Target) !ssa.IrType {
+    if (ts.tag(t) != .adt or target == .win64) return .pair64;
+    const fields = (try pair(ts, table, t, true)).fields;
+    const f = ty.Ty.prim(.f64);
+    if (fields[0] == f and fields[1] == f) return .pair_ff;
+    if (target != .sysv) return .pair64;
+    if (fields[0] == f) return .pair_fi;
+    if (fields[1] == f) return .pair_if;
+    return .pair64;
+}
 pub fn read(c: *C, op: g.Operand) !Pair {
     const p = switch (op) {
         .copy, .move => |p| p,
@@ -64,44 +76,46 @@ pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
         },
         else => return error.GapRecordRvalue,
     };
-    try c.write(dest.id, parts.lo);
-    try c.write(dest.id + 1, parts.hi);
+    try c.write(dest.id, try floats.bits(c.b, parts.lo, .u64));
+    try c.write(dest.id + 1, try floats.bits(c.b, parts.hi, .u64));
 }
 
 const Def = @import("../ids.zig").Def;
 const items = @import("../items/query.zig");
 const Database = struct {
     definition: items.Adt,
+    fields: [2]ty.Ty,
     pub fn adt(self: *const Database, _: Def) !*const items.Adt {
         return &self.definition;
     }
-    pub fn typeOf(_: *const Database, _: Def) !ty.Ty {
-        return .prim(.u64);
+    pub fn typeOf(db: *const Database, id: Def) !ty.Ty {
+        return db.fields[id.index];
     }
     pub fn callable(_: *const Database, _: Def) !items.Callable {
         return error.NotCallable;
     }
 };
 
-fn sample(a: std.mem.Allocator, ts: ty.Types, table: *Table) !ty.Ty {
+fn sample(a: std.mem.Allocator, ts: ty.Types, table: *Table, fields: [2]ty.Ty) !ty.Ty {
     const def = Def.fromRaw(3);
     const t = try ts.make(.{ .adt = .{ .def = def, .args = .no_args } });
-    const db: Database = .{ .definition = .{ .kind = .struct_, .repr = .{ .c = true }, .variants = &.{.{ .def = def, .constructor = null, .shape = .record, .fields = &.{ .fromRaw(0), .fromRaw(1) }, .discriminant = .previous_plus_one }} } };
+    const db: Database = .{ .fields = fields, .definition = .{ .kind = .struct_, .repr = .{ .c = true }, .variants = &.{.{ .def = def, .constructor = null, .shape = .record, .fields = &.{ .fromRaw(0), .fromRaw(1) }, .discriminant = .previous_plus_one }} } };
     var cache: layout.Cache(*const Database) = .{ .arena = a, .types = ts, .items = &db };
     try table.put(a, t, try Record.query(&cache, t));
     return t;
 }
 
-pub fn check(comptime abi: lower.calls.Target, ts: ty.Types, address: usize, n: u32) !void {
+pub fn check(comptime abi: lower.calls.Target, ts: ty.Types, address: usize, n: u32, kinds: [2]ty.Prim) !void {
     const native = @import("native_test.zig");
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var table: Table = .{};
-    const rec = try sample(a, ts, &table);
+    const fields = [_]ty.Ty{ .prim(kinds[0]), .prim(kinds[1]) };
+    const rec = try sample(a, ts, &table, fields);
     const word = ty.Ty.prim(.u64);
     const symbol: @import("../ids.zig").Symbol = @fromBackingInt(1);
-    var body = try native.parse(a, "3 u64 u64 u64 u64 u64 u64; 4 copy 2; goto 1; 0 sub 5 5; ret");
+    var body = try native.parse(a, "3 u64 u64 u64 u64 u64 u64 u64 u64 u64 u64; 6 copy 2; 7 copy 3; 4 copy 2; goto 1; 8 copy 5; 9 copy 5; 0 sub 8 9; ret");
     const locals = try a.dupe(g.LocalInfo, body.locals);
     body.locals = locals;
     locals[4].ty = rec;
@@ -114,16 +128,26 @@ pub fn check(comptime abi: lower.calls.Target, ts: ty.Types, address: usize, n: 
     locals[1].ty = try ts.make(.{ .fn_ptr = .{ .sig = sig, .regions = 0 } });
     const stmts = try a.dupe(g.Statement, body.statements);
     body.statements = stmts;
-    stmts[0].assign.value = .{ .aggregate = .{ .kind = .{ .adt = .{ .def = ts.get(rec).adt.def, .variant = 0, .args = .no_args } }, .fields = .{ .len = 2 } } };
-    stmts[1].assign.value.binary.lhs.copy.path.len = 1;
-    stmts[1].assign.value.binary.rhs.copy.path = .{ .start = 1, .len = 1 };
-    body.projections = &.{ .{ .field = .{ .index = 0, .ty = word } }, .{ .field = .{ .index = 1, .ty = word } } };
+    stmts[2].assign.value = .{ .aggregate = .{ .kind = .{ .adt = .{ .def = ts.get(rec).adt.def, .variant = 0, .args = .no_args } }, .fields = .{ .len = 2 } } };
+    for (fields, 0..) |field, k| {
+        locals[6 + k].ty = field;
+        const path: g.Range = .{ .start = @intCast(k), .len = 1 };
+        stmts[3 + k].assign.value.use.copy.path = path;
+        if (field != word) {
+            const input = stmts[k].assign.value.use;
+            const output = stmts[3 + k].assign.value.use;
+            stmts[k].assign.value = .{ .cast = .{ .value = input, .ty = field, .kind = .transmute } };
+            stmts[3 + k].assign.value = .{ .cast = .{ .value = output, .ty = word, .kind = .transmute } };
+        }
+    }
+    body.projections = &.{ .{ .field = .{ .index = 0, .ty = fields[0] } }, .{ .field = .{ .index = 1, .ty = fields[1] } } };
     const operands = try a.alloc(g.Operand, n + 4);
     body.operands = operands;
     @memset(operands, .{ .copy = .of(@fromBackingInt(2)) });
-    operands[1] = .{ .copy = .of(@fromBackingInt(3)) };
+    operands[0] = .{ .copy = .of(@fromBackingInt(6)) };
+    operands[1] = .{ .copy = .of(@fromBackingInt(7)) };
     operands[n + 2] = .{ .copy = .of(@fromBackingInt(4)) };
-    operands[n + 3] = operands[1];
+    operands[n + 3] = .{ .copy = .of(@fromBackingInt(3)) };
     const blocks = try a.dupe(g.BlockInfo, body.blocks);
     body.blocks = blocks;
     blocks[0].terminator = .{ .call = .{ .callee = .{ .copy = .of(@fromBackingInt(1)) }, .args = .{ .start = 2, .len = n + 2 }, .dest = .of(@fromBackingInt(5)), .target = @fromBackingInt(1), .unwind = .unreachable_ } };
@@ -172,7 +196,7 @@ test "rust.code record field projections preserve both words" {
     defer global.deinit();
     const ts: ty.Types = .{ .global = global };
     var table: Table = .{};
-    const rec = try sample(a, ts, &table);
+    const rec = try sample(a, ts, &table, @splat(.prim(.u64)));
     var body = try native.parse(a, "2 u64 u64 u64 u64; 3 copy 1; 0 sub 3 3; ret");
     const locals = try a.dupe(g.LocalInfo, body.locals);
     body.locals = locals;

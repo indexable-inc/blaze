@@ -80,7 +80,7 @@ pub const Target = union(enum) { direct: u32, indirect: ValueId };
 pub fn call(self: Calls, i: ValueId, target: Target, frame_size: u32, scratch: Allocator, fuel_trap_patches: *std.ArrayListUnmanaged(u32), patch_allocator: Allocator, call_patches: *std.ArrayListUnmanaged(CallPatch)) CodegenError!void {
     if (target == .indirect and self.mode.isSfi()) return error.UnsupportedOp;
     const all = self.func.callArgsOf(i);
-    const pair = self.func.insts.items(.ty)[i] == .pair64;
+    const pair = self.func.insts.items(.ty)[i].isPair();
     if (pair and (self.mode.isSfi() or all.len == 0 or !self.func.pairSlot(all[0]))) return error.UnsupportedOp;
     const args = all[@intFromBool(pair)..];
     if (self.mode.isSfi()) {
@@ -122,6 +122,10 @@ pub fn call(self: Calls, i: ValueId, target: Target, frame_size: u32, scratch: A
         },
     }
     if (pair) {
+        if (tys[i] == .pair_ff) {
+            try self.code.append(self.allocator, enc.fmovDToGpr(0, 0));
+            try self.code.append(self.allocator, enc.fmovDToGpr(1, 1));
+        } else if (tys[i] != .pair64) return error.UnsupportedOp;
         const slot = self.locs[all[0]];
         if (slot.tag != .stack_obj) return error.UnsupportedOp;
         try emit.emitStoreMem(self.allocator, self.code, .store64, 0, SP, slot.val);
@@ -161,7 +165,7 @@ pub fn atomic(self: Calls, i: ValueId, op: Atomic) CodegenError!void {
         .u32 => enc.ldaxr32(3, 0),
         .u16 => enc.ldaxrh(3, 0),
         .u8 => enc.ldaxrb(3, 0),
-        .void, .ptr, .i1, .f32, .f64, .u8x8, .u8x16, .u16x4, .u16x8, .u32x2, .u32x4, .u64x1, .u64x2, .f32x2, .f32x4, .f64x1, .f64x2, .pair64 => return error.UnsupportedOp,
+        .void, .ptr, .i1, .f32, .f64, .u8x8, .u8x16, .u16x4, .u16x8, .u32x2, .u32x4, .u64x1, .u64x2, .f32x2, .f32x4, .f64x1, .f64x2, .pair64, .pair_ff, .pair_if, .pair_fi => return error.UnsupportedOp,
     });
     try self.code.append(self.allocator, switch (op) {
         .cas => if (ty == .u64) enc.cmpReg(3, 1) else enc.cmpWReg(3, 1),
@@ -179,7 +183,7 @@ pub fn atomic(self: Calls, i: ValueId, op: Atomic) CodegenError!void {
         .u32 => enc.stlxr32(4, 2, 0),
         .u16 => enc.stlxrh(4, 2, 0),
         .u8 => enc.stlxrb(4, 2, 0),
-        .void, .ptr, .i1, .f32, .f64, .u8x8, .u8x16, .u16x4, .u16x8, .u32x2, .u32x4, .u64x1, .u64x2, .f32x2, .f32x4, .f64x1, .f64x2, .pair64 => unreachable,
+        .void, .ptr, .i1, .f32, .f64, .u8x8, .u8x16, .u16x4, .u16x8, .u32x2, .u32x4, .u64x1, .u64x2, .f32x2, .f32x4, .f64x1, .f64x2, .pair64, .pair_ff, .pair_if, .pair_fi => unreachable,
     });
     try self.code.append(self.allocator, enc.cbnzW(4, -@as(i19, @intCast(self.code.items.len - retry))));
     if (cas) {

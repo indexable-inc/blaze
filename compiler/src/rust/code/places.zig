@@ -87,6 +87,7 @@ pub const Slot = struct {
     id: u32,
     t: ty.Ty,
     derefs: u32 = 0,
+    record_float: bool = false,
     index: ?arrays.Index = null,
     trim: ?@FieldType(g.Projection, "subslice") = null,
 
@@ -108,6 +109,7 @@ pub const Slot = struct {
                     if (field.index >= 2 or record.fields[field.index] != field.ty) return error.InvalidField;
                     s.id += field.index;
                     s.t = field.ty;
+                    s.record_float = s.t == ty.Ty.prim(.f64);
                     continue;
                 }
                 if (s.derefs != 0 or c.ts.tag(s.t) != .tuple) return error.GapProjection;
@@ -166,10 +168,12 @@ pub const Slot = struct {
         return ptr;
     }
     pub fn get(s: Slot, c: *C) !V {
+        if (s.record_float) return floats.bits(c.b, try c.read(s.id), .f64);
         if (s.derefs == 0 and s.index == null) return c.read(s.id);
         return (try Home.init(c.ts, s.t, try s.address(c), 0)).load(c.b);
     }
     pub fn put(s: Slot, c: *C, v: V) !void {
+        if (s.record_float) return c.write(s.id, try floats.bits(c.b, v, .u64));
         if (s.derefs == 0 and s.index == null) return c.write(s.id, v);
         return (try Home.init(c.ts, s.t, try s.address(c), 0)).store(c.b, v);
     }

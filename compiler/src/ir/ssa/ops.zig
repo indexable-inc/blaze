@@ -25,6 +25,13 @@ pub const IrType = enum(u8) {
     // Result only. ret reads two words from its stack object. The first
     // call operand is the destination stack object, never a physical arg.
     pair64,
+    pair_ff,
+    pair_if,
+    pair_fi,
+
+    pub fn isPair(self: IrType) bool {
+        return self == .pair64 or self == .pair_ff or self == .pair_if or self == .pair_fi;
+    }
 
     pub fn isInt(self: IrType) bool {
         return self == .i1 or self == .u8 or self == .u16 or self == .u32 or self == .u64;
@@ -50,7 +57,7 @@ pub const IrType = enum(u8) {
             .u64x1, .u64x2 => .u64,
             .f32x2, .f32x4 => .f32,
             .f64x1, .f64x2 => .f64,
-            .pair64, .void, .ptr, .i1, .u8, .u16, .u32, .u64, .f32, .f64 => self,
+            .pair64, .pair_ff, .pair_if, .pair_fi, .void, .ptr, .i1, .u8, .u16, .u32, .u64, .f32, .f64 => self,
         };
     }
 
@@ -61,7 +68,7 @@ pub const IrType = enum(u8) {
             .u16 => 2,
             .u32, .f32 => 4,
             .u64, .ptr, .f64, .u8x8, .u16x4, .u32x2, .u64x1, .f32x2, .f64x1 => 8,
-            .u8x16, .u16x8, .u32x4, .u64x2, .f32x4, .f64x2, .pair64 => 16,
+            .u8x16, .u16x8, .u32x4, .u64x2, .f32x4, .f64x2, .pair64, .pair_ff, .pair_if, .pair_fi => 16,
         };
     }
 };

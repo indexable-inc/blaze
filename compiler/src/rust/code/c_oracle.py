@@ -40,7 +40,9 @@ def oracle(work, abi):
     widths = [f"{s}{w}" for s in "iu" for w in (8, 16, 32, 64)]
     header.extend(f"typedef {'signed' if t[0]=='i' else 'unsigned'} {base} {t};"
                   for t, base in zip(widths, ["char", "short", "int", "long long"] * 2))
-    header.append("typedef struct { U a,b; } Pair;")
+    pairs = [("u64","u64"),("f64","f64"),("u64","f64"),("f64","u64")]
+    for k,(left,right) in enumerate(pairs):
+        header.append(f"typedef struct {{ {left} a; {right} b; }} Pair{k};")
     c = header.copy()
     declarations = header.copy()
     zig = ['const std = @import("std");', 'const ty = @import("rust/types/ty.zig");',
@@ -90,16 +92,18 @@ def oracle(work, abi):
         c.append("return v; }" if result=="u128" else f"return __builtin_bit_cast({result}, {bits}); }}")
         flags = ",".join("." + t for t in types)
         zig.append(f"try mixed(.{abi},.{{.global=global}},callee({i}),&.{{{flags}}},.{result},{i});")
-    for n in range(14):
-        i = len(names)
-        names.append(f"probe{i}")
-        args = ", ".join([f"U x{j}" for j in range(n)] + ["Pair p", "U y"])
-        signature = f"{attr}Pair probe{i}({args})"
-        declarations.append(signature + ";")
-        c.append(signature + " { U v=1;")
-        c.extend(f"v=v*31+x{j};" for j in range(n))
-        c.append("return (Pair){p.a+v,p.b*3+y}; }")
-        zig.append(f'try @import("rust/code/records.zig").check(.{abi},.{{.global=global}},callee({i}),{n});')
+    for k, (left, right) in enumerate(pairs):
+        for n in range(14):
+            i = len(names)
+            names.append(f"probe{i}")
+            args = ", ".join([f"U x{j}" for j in range(n)] + [f"Pair{k} p", "U y"])
+            signature = f"{attr}Pair{k} probe{i}({args})"
+            declarations.append(signature + ";")
+            c.append(signature + " { U v=1;")
+            c.extend(f"v=v*31+x{j};" for j in range(n))
+            c.append("U a=__builtin_bit_cast(U,p.a)+v, b=__builtin_bit_cast(U,p.b)*3+y;")
+            c.append(f"return (Pair{k}){{__builtin_bit_cast({left},a),__builtin_bit_cast({right},b)}}; }}")
+            zig.append(f'try @import("rust/code/records.zig").check(.{abi},.{{.global=global}},callee({i}),{n},.{{.{left},.{right}}});')
     extra = []
     if abi == "aapcs64":
         extra = aapcs(work, c, names)

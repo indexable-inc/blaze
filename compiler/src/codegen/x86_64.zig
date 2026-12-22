@@ -476,15 +476,20 @@ const Lower = struct {
                         try c.edge(id, x.aux);
                     },
                     .ret => {
-                        if (c.f.ret_type == .pair64) {
+                        if (c.f.ret_type.isPair()) {
                             if (c.strict or !c.f.pairSlot(x.lhs)) return error.UnsupportedOp;
                             const slot = c.loc[x.lhs];
                             if (slot.tag != .stack_obj) return error.UnsupportedOp;
-                            try enc.loadRsp64(b, a, .rax, @intCast(slot.val));
-                            try enc.loadRsp64(b, a, .rdx, @intCast(slot.val + 8));
-                            if (c.mode == .native_win64) {
-                                try scalar.toXmm(c, 0, .f64);
-                                try b.appendSlice(a, "\x66\x48\x0f\x6e\xca\x66\x0f\x6c\xc1");
+                            if (c.f.ret_type != .pair64) {
+                                if (c.mode == .native_win64) return error.UnsupportedOp;
+                                try scalar.returnPair(c, c.f.ret_type, slot.val);
+                            } else {
+                                try enc.loadRsp64(b, a, .rax, @intCast(slot.val));
+                                try enc.loadRsp64(b, a, .rdx, @intCast(slot.val + 8));
+                                if (c.mode == .native_win64) {
+                                    try scalar.toXmm(c, 0, .f64);
+                                    try b.appendSlice(a, "\x66\x48\x0f\x6e\xca\x66\x0f\x6c\xc1");
+                                }
                             }
                         } else if (x.lhs != ssa.NONE) try c.read(x.lhs, .rax);
                         if (c.f.ret_type.isFloat()) try scalar.toXmm(c, 0, c.f.ret_type);
@@ -508,7 +513,7 @@ const Lower = struct {
                     },
                     .call, .call_indirect, .syscall => {
                         const all = c.f.callArgsOf(i);
-                        const pair = x.ty == .pair64;
+                        const pair = x.ty.isPair();
                         if (pair and (x.op == .syscall or all.len == 0 or !c.f.pairSlot(all[0]))) return error.UnsupportedOp;
                         const args = all[@intFromBool(pair)..];
                         if (x.op == .syscall) {
@@ -542,6 +547,11 @@ const Lower = struct {
                         if (pair) {
                             const slot = c.loc[all[0]];
                             if (slot.tag != .stack_obj) return error.UnsupportedOp;
+                            if (x.ty != .pair64) {
+                                if (c.mode == .native_win64) return error.UnsupportedOp;
+                                try scalar.receivePair(c, x.ty, slot.val);
+                                continue;
+                            }
                             if (c.mode == .native_win64) {
                                 try scalar.fromXmm(c, 0, .f64);
                                 try b.appendSlice(a, "\x66\x0f\x73\xd8\x08\x66\x48\x0f\x7e\xc2");
