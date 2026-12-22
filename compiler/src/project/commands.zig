@@ -351,6 +351,7 @@ test "rust.check a single file is a program" {
     try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data = "not a manifest" });
     for ([_]struct { S, S, u8, S }{
         .{ "one-file.rs", "mod part; fn main() { part::f(); }", 0, "" },
+        .{ "target.rs", "#[cfg(not(any(panic = \"abort\", panic = \"unwind\")))] const NONE: u8 = \"\"; fn main() {}", 0, "" },
         .{ "wrong.rs", "fn main() { let x: bool = 1u8; }", 1, " --> wrong.rs:1:27\n" },
         .{ "a.b.rs", "fn main() {}", 2, "FileNameIsNoCrateName" },
     }) |case| {
