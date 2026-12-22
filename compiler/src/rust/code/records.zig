@@ -136,8 +136,9 @@ fn inside(table: *Table, gpa: std.mem.Allocator, cache: anytype, t: ty.Ty) !void
             const tag = ts.tag(p.ty);
             if ((tag != .adt and tag != .tuple) or table.contains(t)) return;
             // A closure's captures are a record that no item declares, so only the table knows it.
-            const known: ?Record = if (table.get(p.ty)) |pointee| if (pointee.fault == null) pointee else null else null;
-            const rec: Record = if (if (known) |k| k.info.metadata else cache.metadata(p.ty)) |m| .{ .fields = &.{}, .info = .{ .metadata = m }, .c = false } else |err| try failed(err);
+            const known = if (table.get(p.ty)) |pointee| if (pointee.fault == null) pointee.info.metadata else null else null;
+            const metadata = if (known) |m| m else cache.metadata(p.ty);
+            const rec: Record = if (metadata) |m| .{ .fields = &.{}, .info = .{ .metadata = m }, .c = false } else |err| try failed(err);
             return table.put(gpa, t, rec);
         },
         .adt, .tuple => {

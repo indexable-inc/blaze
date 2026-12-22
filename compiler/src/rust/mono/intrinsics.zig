@@ -16,6 +16,8 @@ pub const Rule = union(enum) {
     checked: g.BinaryOp,
     /// A compile-time number about the type argument.
     fact: enum { size, alignment, drops },
+    /// The same about the value a pointer names.
+    value_fact: enum { size, alignment },
     check: @FieldType(g.Rvalue, "runtime_check"),
     read,
     write,
@@ -28,8 +30,11 @@ pub const Rule = union(enum) {
     raw_ptr,
     element,
     copy,
+    /// Its library body swaps in chunks, for targets without a typed swap.
+    swap,
     assume,
     unreachable_,
+    abort,
     caller_location,
     /// Calls one of two functions with the first argument spread out.
     select_eval,
@@ -66,6 +71,8 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
     .{ "offset", Rule{ .binary = .offset } },
     .{ "size_of", Rule{ .fact = .size } },
     .{ "align_of", Rule{ .fact = .alignment } },
+    .{ "size_of_val", Rule{ .value_fact = .size } },
+    .{ "align_of_val", Rule{ .value_fact = .alignment } },
     .{ "needs_drop", Rule{ .fact = .drops } },
     .{ "ub_checks", Rule{ .check = .ub } },
     .{ "contract_checks", Rule{ .check = .contracts } },
@@ -83,8 +90,10 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
     .{ "aggregate_raw_ptr", .raw_ptr },
     .{ "slice_get_unchecked", .element },
     .{ "copy_nonoverlapping", .copy },
+    .{ "typed_swap_nonoverlapping", .swap },
     .{ "assume", .assume },
     .{ "unreachable", .unreachable_ },
+    .{ "abort_immediate", .abort },
     .{ "const_eval_select", .select_eval },
     .{ "caller_location", .caller_location },
     .{ "compare_bytes", Rule{ .symbol = "memcmp" } },
@@ -220,25 +229,30 @@ pub const Rewrite = struct {
             block.terminator = .unreachable_;
             return;
         }
+        if (rule == .abort) {
+            block.terminator = .unwind_terminate;
+            return;
+        }
         if (rule == .select_eval) return r.select(queue, block, c, args);
         const dest = try r.placeType(c.dest);
         const arity: usize = switch (rule) {
-            .unreachable_, .select_eval, .symbol, .caller_location => return error.InvalidIntrinsic,
+            .unreachable_, .abort, .select_eval, .symbol, .caller_location => return error.InvalidIntrinsic,
             .bits => |op| op.arity(),
             .fact, .check, .inhabited => 0,
             .skip => args.len,
-            .read, .transmute, .use, .discriminant, .metadata, .assume => 1,
-            .binary, .unchecked, .checked, .write, .raw_ptr, .element => 2,
+            .read, .transmute, .use, .value_fact, .discriminant, .metadata, .assume => 1,
+            .binary, .unchecked, .checked, .write, .raw_ptr, .element, .swap => 2,
             .copy => 3,
         };
         if (args.len != arity) return error.CallArity;
         const value: ?g.Rvalue = switch (rule) {
-            .unreachable_, .select_eval, .symbol, .caller_location => unreachable,
+            .unreachable_, .abort, .select_eval, .symbol, .caller_location => unreachable,
             .bits => |op| try bits.lower(r, block, op, args, generics[0].term(), dest),
             .binary => |op| .{ .binary = .{ .op = op, .lhs = args[0], .rhs = args[1] } },
             .unchecked => |op| .{ .unchecked = .{ .op = op, .lhs = args[0], .rhs = args[1] } },
             .checked => |op| .{ .checked = .{ .op = op, .lhs = args[0], .rhs = args[1] } },
             .fact => |kind| try r.fact(queue, kind, generics[0].term(), dest),
+            .value_fact => |kind| try r.valueFact(queue, block, if (kind == .size) .size else .alignment, args[0], generics[0].term(), dest),
             // Constant evaluation always looks for undefined behaviour. The run tier has every check off.
             .check => |kind| try number(r.ts, .bool, if (queue.program == null) 0 else if (kind == .ub) 1 else return error.GapConstantCheck),
             .use => .{ .use = args[0] },
@@ -279,6 +293,17 @@ pub const Rewrite = struct {
             },
             .copy => {
                 try r.push(block, .{ .copy_nonoverlapping = .{ .from = args[0], .to = args[1], .count = args[2] } });
+                return r.jump(block, c);
+            },
+            .swap => {
+                var places: [2]g.Place = undefined;
+                var held: [2]g.Place = undefined;
+                for (&places, &held, args) |*p, *old, arg| {
+                    p.* = try r.extend(try r.home(block, arg), &.{.deref});
+                    if (generics[0].term() != T.unit) old.* = try r.temporary(block, try r.placeType(p.*), .{ .use = .{ .copy = p.* } });
+                }
+                if (generics[0].term() != T.unit) for (places, 0..) |p, i|
+                    try r.push(block, .{ .assign = .{ .place = p, .value = .{ .use = .{ .move = held[1 - i] } } } });
                 return r.jump(block, c);
             },
             .assume => {
@@ -339,6 +364,22 @@ pub const Rewrite = struct {
         const l = try queue.layout.get(try queue.closures.physical(r.ts, t));
         if (l.metadata != .none) return error.UnsizedLayoutQuery;
         return number(r.ts, dest, if (kind == .size) l.size else l.alignment);
+    }
+
+    fn valueFact(r: *Rewrite, queue: anytype, block: *g.BlockInfo, kind: @FieldType(Rule, "fact"), pointer: g.Operand, t: T, dest: T) !g.Rvalue {
+        const l = try queue.layout.get(try queue.closures.physical(r.ts, t));
+        if (l.metadata == .none) return r.fact(queue, kind, t, dest);
+        const elem: T = switch (r.ts.get(t)) {
+            .slice => |x| x.elem,
+            .prim => |x| if (x == .str) try r.ts.make(.{ .prim = .u8 }) else return error.InvalidIntrinsic,
+            // A trait object keeps both in its vtable; a record adds its tail to its head.
+            else => return error.GapUnsizedValueLayout,
+        };
+        const each = try r.fact(queue, kind, elem, dest);
+        if (kind == .alignment) return each;
+        const len = try r.temporary(block, dest, .{ .unary = .{ .op = .ptr_metadata, .value = pointer } });
+        // The size of a value that exists fits in isize.
+        return .{ .unchecked = .{ .op = .mul, .lhs = .{ .copy = len }, .rhs = each.use } };
     }
 
     fn select(r: *Rewrite, queue: anytype, block: *g.BlockInfo, c: Call, args: []const g.Operand) !void {

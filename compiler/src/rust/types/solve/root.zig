@@ -44,7 +44,28 @@ const Normal = struct {
         slot.value = value;
     }
 };
+/// How each nominal type uses its parameters, two bits each.
+const Variance = struct {
+    const Slot = struct { busy: std.atomic.Value(bool) = .init(false), key: u32 = std.math.maxInt(u32), bits: u64 = 0 };
+    slots: [512]Slot = @splat(.{}),
+    fn take(v: *Variance, def: u32) ?*Slot {
+        const slot = &v.slots[(def *% 0x9e3779b9) >> 23];
+        return if (slot.busy.cmpxchgStrong(false, true, .acquire, .monotonic) == null) slot else null;
+    }
+    pub fn get(v: *Variance, def: u32) ?u64 {
+        const slot = v.take(def) orelse return null;
+        defer slot.busy.store(false, .release);
+        return if (slot.key == def) slot.bits else null;
+    }
+    pub fn put(v: *Variance, def: u32, bits: u64) void {
+        const slot = v.take(def) orelse return;
+        defer slot.busy.store(false, .release);
+        slot.key = def;
+        slot.bits = bits;
+    }
+};
 pub const Cache = struct {
+    variance: Variance = .{},
     normalizations: if (@import("builtin").is_test) std.atomic.Value(usize) else void = if (@import("builtin").is_test) .init(0) else {},
     forms: [1024]Normal = @splat(.{}),
     evaluations: if (@import("builtin").is_test) std.atomic.Value(usize) else void = if (@import("builtin").is_test) .init(0) else {},
@@ -402,7 +423,7 @@ pub fn Solver(comptime Q: type) type {
                 const imp = try s.q.impl(inst.def);
                 const item = imp.provides(s.q, p.def);
                 if (item == null and (try s.q.trait(tr)).flags.specialization) return error.InheritedSpecializedItem;
-                if (imp.has_defaults and ts.flags(args).has_param) return ambiguous;
+                if (ts.flags(args).has_param and !imp.settles(s.q, inst.def, item)) return ambiguous;
                 const subst = if (item != null) try concat(ts, ts.items(inst.args), items[n..]) else args;
                 var value = try s.asCompared(try fold.subst(ts, try s.q.typeOf(item orelse p.def), subst));
                 var expected = p.term.term();
@@ -633,7 +654,7 @@ pub fn Solver(comptime Q: type) type {
             }
             const id = only orelse return null;
             const imp = try s.q.impl(id);
-            if (imp.has_defaults) return null;
+            if (kind == .is_projection and !imp.settles(s.q, id, imp.provides(s.q, kind.is_projection.def))) return null;
             if (comptime witness.known(Q)) if (receiver and witness.direct(s.q, id, imp) and !try witness.agrees(s, id, tr, args)) return null;
             const vars = try s.instance(id, args) orelse return null;
             try s.oweHeader(id, imp.trait.?.args, vars);

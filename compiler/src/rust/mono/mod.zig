@@ -103,7 +103,7 @@ pub const Queue = struct {
     c: rust.ids.Symbol,
     jobs: std.ArrayList(Job) = .empty,
     ids: calls.Instances = .empty,
-    globals: adapters.Globals = .{},
+    locations: @import("locations.zig").Locations = .{},
     promotions: adapters.Promotions = .{},
     dispatch: adapters.Dispatch = .{},
     closures: adapters.Family = .{},
@@ -382,11 +382,14 @@ pub const Queue = struct {
         const flow: Flow = .{ .queue = self, .home = home, .output = try self.concrete(output, args), .overflow = self.program != null or (q.kind(d) != .fn_ and q.kind(d) != .assoc_fn) };
         var children: std.ArrayList(Body) = .empty;
         if (checked.h.unrolled == 0) {
-            const typed = if (args == T.no_args) checked.t else try self.visit(checked.t, args, 0, null);
+            var typed = if (args == T.no_args) checked.t else try self.visit(checked.t, args, 0, null);
+            typed.args = args;
             return flow.body(&checked.h, &typed, &children);
         }
         const base = (try q.generics(d)).count();
-        const typed = try self.visit(checked.t, try unrolling.arguments(self.scratch, self.ts, args, base, checked.h.unrolled), 0, null);
+        const instance = try unrolling.arguments(self.scratch, self.ts, args, base, checked.h.unrolled);
+        var typed = try self.visit(checked.t, instance, 0, null);
+        typed.args = instance;
         const all = try unrolling.unroll(self, self.scratch, &checked.h, &typed, base, std.math.maxInt(u32));
         return flow.body(&all.h, &all.t, &children) catch |err| {
             if (err != error.FlowFault) return err;
@@ -544,7 +547,7 @@ pub const Queue = struct {
                         out.value = .{ .static = try self.promotions.put(self, parent orelse return error.InvalidPromotion, out.ty, key, args) };
                     } else try self.evaluate(key);
                 },
-                .static => |d| try self.globals.bind(self, d, depth),
+                .static => |d| try adapters.bind(self, d, depth),
                 .bytes => |lit| if (!self.pool.literals.contains(lit)) try self.pool.literal(lit, self.q.text(lit.text)),
                 .term, .zero_sized => {},
             }
@@ -552,10 +555,8 @@ pub const Queue = struct {
         return out;
     }
 
-    fn lower(self: *Queue, i: usize, a: A) !ssa.Function {
-        const job = self.jobs.items[i];
-        if (job.bounds) |target| return adapters.bounds(a, target);
-        const opts: calls.Options = .{
+    fn options(self: *Queue, job: Job) calls.Options {
+        return .{
             .assertions = job.assertions,
             .instances = &self.ids,
             .vtables = &self.dispatch.vtables,
@@ -567,10 +568,14 @@ pub const Queue = struct {
             .export_c = job.c,
             .target = ssa.convention.host,
         };
+    }
+
+    fn lower(self: *Queue, i: usize, a: A) !ssa.Function {
+        const job = self.jobs.items[i];
+        if (job.bounds) |target| return adapters.bounds(a, target, self.ids.get(job.key).?.location);
+        const opts = self.options(job);
         if (job.shim != null) return calls.shim(a, self.ts, self.ids.get(job.key).?, adapters.definitionSite(self.q, self.ts.get(job.key).fn_def.def), opts);
-        var f = if (job.external) |symbol| try adapters.thunk(a, self.ts, job.foreign, symbol, opts) else try rust.code.lowerWith(a, self.ts, &job.body, opts);
-        self.globals.relocate(&f);
-        return f;
+        return if (job.external) |symbol| try adapters.thunk(a, self.ts, job.foreign, symbol, opts) else try rust.code.lowerWith(a, self.ts, &job.body, opts);
     }
 
     fn seedConcrete(self: *Queue, d: Def) !void {
@@ -589,6 +594,9 @@ pub const Queue = struct {
             const assertions = try adapters.assertions(self, g, job.depth);
             self.jobs.items[i].assertions = assertions;
             self.jobs.items[i].body = g;
+            try self.locations.body(self, &g, self.options(self.jobs.items[i]));
+        } else if (job.shim != null) {
+            try self.locations.at(self, adapters.definitionSite(self.q, self.ts.get(job.key).fn_def.def));
         }
     }
 
@@ -743,6 +751,10 @@ pub fn compile(a: A, crates: []const *const rust.names.Crate, root: *const rust.
 pub fn fromDatabase(a: A, db: *DB, root: *const rust.names.Crate, workers: ?*work.WorkPool, out: *Product, measurement: ?struct { backing: A, coverage: *Coverage }) !void {
     var q = db.worker(db.types.allocator(), 0);
     q.current = root.options.id;
+    // A query reports its own reason and returns only that it did.
+    errdefer if (out.fault == null and q.faults.items.len != 0) {
+        out.fault = q.faults.items[q.faults.items.len - 1].reason;
+    };
     if (!db.indexed) try q.buildIndex();
     const local = try a.create(rust.ty.Types.Local);
     try local.init(a);
@@ -815,16 +827,10 @@ pub fn fromDatabase(a: A, db: *DB, root: *const rust.names.Crate, workers: ?*wor
         }
     }
     try queue.finish(workers);
-    if (wrap or queue.globals.end != 0) {
+    if (wrap) {
         var b = try ssa.SsaBuilder.init(a, "", &.{ .u64, .u64 }, .u64);
         defer b.deinit();
         b.switchToBlock(try b.createBlock());
-        try queue.globals.initialize(&b);
-        if (!wrap) {
-            try b.ret(try b.call(0, .u64, &.{}));
-            out.entry = try out.module.addFunction(a, try b.finish());
-            return;
-        }
         const shift = try b.constU64(32);
         const argc = try b.asr(try b.shl(try b.param(0), shift), shift);
         // Darwin passes argc as a C int. The default Unix SIGPIPE mode is zero.

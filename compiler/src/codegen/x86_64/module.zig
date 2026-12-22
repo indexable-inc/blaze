@@ -85,6 +85,7 @@ pub fn compile(a: Allocator, m: *const ssa.Module, mode: CodegenMode, lower: Com
     out.owned_globals = try a.dupe(u8, m.globals.items);
     out.globals = out.owned_globals;
     out.globals_alignment = m.globals_alignment;
+    if (m.data_pointers.items.len != 0) return error.GapDataPointer;
     try out.extern_syms.ensureTotalCapacity(a, m.extern_syms.items.len);
     for (m.extern_syms.items) |name| out.extern_syms.appendAssumeCapacity(try a.dupe(u8, name));
     const count = m.functions.items.len;

@@ -48,7 +48,7 @@ pub fn check(queue: anytype) !void {
             names[i] = queue.q.text(queue.q.name(d));
             allowed[i] = try row.declared(queue.q, d, job.external != null);
             if (queue.q.langOf(d)) |lang| {
-                inline for (.{ .panic, .panic_fmt, .panic_nounwind, .panic_bounds_check, .panic_misaligned_pointer_dereference, .panic_cannot_unwind, .panic_in_cleanup, .panic_impl }) |item| {
+                inline for (.{ .panic, .panic_fmt, .panic_nounwind, .panic_bounds_check, .panic_misaligned_pointer_dereference, .panic_null_pointer_dereference, .panic_const_add_overflow, .panic_const_sub_overflow, .panic_const_mul_overflow, .panic_const_div_overflow, .panic_const_rem_overflow, .panic_const_neg_overflow, .panic_const_shr_overflow, .panic_const_shl_overflow, .panic_const_div_by_zero, .panic_const_rem_by_zero, .panic_cannot_unwind, .panic_in_cleanup, .panic_impl }) |item| {
                     if (lang == item) sink.seed(.panic);
                 }
             }

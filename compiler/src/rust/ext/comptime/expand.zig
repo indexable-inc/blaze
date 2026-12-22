@@ -328,7 +328,7 @@ const Unroller = struct {
 
 comptime {
     // A new column must be copied too, or named here as one that is not.
-    const skipped = .{ "owner", "ty_nodes", "params", "value", "unrolled", "closures", "opaque_defs", "faults" };
+    const skipped = .{ "owner", "ty_nodes", "params", "value", "unrolled", "args", "closures", "opaque_defs", "faults" };
     @setEvalBranchQuota(20000);
     const known = blk: {
         var names: []const []const u8 = &.{};
