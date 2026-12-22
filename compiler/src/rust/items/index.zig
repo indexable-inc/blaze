@@ -1,5 +1,5 @@
-//! Frozen before selection. The solver cannot distinguish an empty bucket
-//! from an incomplete one, so a failed header prevents publication.
+//! Retain failed headers in candidate lists so selection reports the cached
+//! failure only for goals whose trait and outer self constructor could match.
 const std = @import("std");
 const ids = @import("../ids.zig");
 const query = @import("query.zig");
@@ -27,6 +27,14 @@ const Key = struct {
         return .{ .owner = tr.raw(), .tag = 256, .payload = 0 };
     }
 
+    fn unknown(k: Key) Key {
+        return .{ .owner = Def.none.raw(), .tag = k.tag + 512, .payload = k.payload };
+    }
+
+    fn failed(sym: ids.Symbol) Key {
+        return .{ .owner = Def.none.raw(), .tag = 258, .payload = @backingInt(sym) };
+    }
+
     fn member(sym: ids.Symbol) Key {
         return .{ .owner = Def.none.raw(), .tag = 257, .payload = @backingInt(sym) };
     }
@@ -38,12 +46,18 @@ pub const ImplIterator = struct {
     exact: []const Def,
     blanket: []const Def = &.{},
 
+    unknown: []const Def = &.{},
+    unknown_blanket: []const Def = &.{},
+
     pub fn next(it: *ImplIterator) ?Def {
-        if (it.exact.len == 0) {
+        while (it.exact.len == 0) {
+            if (it.blanket.len + it.unknown.len + it.unknown_blanket.len == 0) return null;
             it.exact = it.blanket;
-            it.blanket = &.{};
+            it.blanket = it.unknown;
+            it.unknown = it.unknown_blanket;
+            it.unknown_blanket = &.{};
         }
-        if (it.exact.len == 0) return null;
+
         const result = it.exact[0];
         it.exact = it.exact[1..];
         return result;
@@ -60,18 +74,30 @@ pub const Index = struct {
         var b: Builder = .{ .a = q.a, .scratch = scratch.allocator() };
         for (defs) |d| switch (q.kind(d)) {
             .impl => {
-                const im = try q.impl(d);
+                const im = q.impl(d) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    error.Reported, error.Cycle => {
+                        try b.failedHeader(q, d);
+                        continue;
+                    },
+                };
                 const k = SelfKey.of(q.types, im.self);
                 const tr = if (im.trait) |t| t.def else Def.none;
                 // Eligibility is checked by coherence. In particular, primitive
                 // impls may be declared outside the crate defining the lang items.
-                if (tr == Def.none and k == .any) return q.fail(d, "unresolved inherent impl self type");
+                if (tr == Def.none and k == .any) {
+                    if (q.fail(d, "unresolved inherent impl self type") == error.OutOfMemory) return error.OutOfMemory;
+                    try b.failedHeader(q, d);
+                    continue;
+                }
                 try b.add(.keyed(tr, k), d);
                 try b.add(.all(tr), d);
             },
             .trait => {
-                const tr = try q.trait(d);
-                for (tr.items) |item| try b.add(.member(q.name(item)), d);
+                for (q.children(d)) |item| switch (q.kind(item)) {
+                    .assoc_fn, .assoc_type, .assoc_const => try b.add(.member(q.name(item)), d),
+                    else => continue,
+                };
             },
             .module, .struct_, .union_, .enum_, .variant, .constructor, .trait_alias, .type_alias, .foreign_type, .fn_, .const_, .static, .assoc_type, .assoc_fn, .assoc_const, .field, .param_type, .param_const, .param_lifetime, .closure, .anon_const, .opaque_type, .param_impl, .use, .extern_crate, .foreign_mod, .global_asm, .macro => {},
         };
@@ -84,8 +110,12 @@ pub const Index = struct {
     }
 
     pub fn implsOf(self: *const Index, tr: Def, k: SelfKey) ImplIterator {
-        if (k == .any) return .{ .exact = self.get(.all(tr)) };
-        return .{ .exact = self.get(.keyed(tr, k)), .blanket = self.get(.keyed(tr, .any)) };
+        if (k == .any) return .{ .exact = self.get(.all(tr)), .unknown = self.get(.unknown(.all(tr))) };
+        return .{ .exact = self.get(.keyed(tr, k)), .blanket = self.get(.keyed(tr, .any)), .unknown = self.get(.unknown(.keyed(tr, k))), .unknown_blanket = self.get(.unknown(.keyed(tr, .any))) };
+    }
+
+    pub fn failedInherent(self: *const Index, sym: ids.Symbol) []const Def {
+        return self.get(.failed(sym));
     }
 
     pub fn inherentImpls(self: *const Index, k: SelfKey) []const Def {
@@ -104,6 +134,49 @@ const Builder = struct {
     links: std.ArrayList(Link) = .empty,
 
     const Link = struct { prev: u32, def: Def };
+
+    fn failedHeader(b: *Builder, q: anytype, d: Def) query.Error!void {
+        const x = q.node(d).item_impl;
+        const k = if (q.typeOf(d)) |t| SelfKey.of(q.types, t) else |err| switch (err) {
+            error.OutOfMemory => return err,
+            error.Cycle, error.Reported => outer: {
+                const node = q.source(d).tree.get(x.self);
+                const key: SelfKey = switch (node) {
+                    .ty_slice => .slice,
+                    .ty_array => .array,
+                    .ty_ref => |r| .{ .ref = if (r.mutability == .mut) .mut else .not },
+                    .ty_ptr => |r| .{ .ptr = if (r.mutability == .mut) .mut else .not },
+                    .ty_tuple => |t| .{ .tuple = t.elems.len },
+                    .ty_path => |p| path: {
+                        const r = q.path(d, p.path) orelse break :path .any;
+                        if (r.unresolved != 0) break :path .any;
+                        if (r.res == .prim) break :path .{ .prim = r.res.prim };
+                        if (r.res == .def) switch (q.kind(r.res.def)) {
+                            .struct_, .enum_, .union_, .foreign_type => break :path .{ .def = r.res.def },
+                            else => {},
+                        };
+                        break :path .any;
+                    },
+                    else => .any,
+                };
+                break :outer key;
+            },
+        };
+        var tr = Def.none;
+        if (x.trait != .none) {
+            if (q.path(d, x.trait)) |r| {
+                if (r.unresolved == 0 and r.res == .def and q.kind(r.res.def) == .trait) tr = r.res.def;
+            }
+            if (tr == Def.none) {
+                try b.add(.unknown(.keyed(tr, k)), d);
+                return b.add(.unknown(.all(tr)), d);
+            }
+        } else if (k == .any) {
+            for (q.children(d)) |item| try b.add(.failed(q.name(item)), d);
+        }
+        try b.add(.keyed(tr, k), d);
+        try b.add(.all(tr), d);
+    }
 
     fn add(b: *Builder, key: Key, d: Def) A.Error!void {
         const entry = try b.index.ranges.getOrPut(b.a, key);
@@ -170,4 +243,27 @@ test "rust.items cross-crate candidate buckets isolate constructors and include 
         try t.expectEqual(second, it.next().?);
         try t.expect(it.next() == null);
     }
+}
+
+test "rust.items failed header stays visible only to matching goals" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const fixture = @import("fixture.zig");
+    var symbols: @import("../symbols.zig").Symbols = undefined;
+    try symbols.init(a);
+    var global: @import("../types/ty.zig").Global = undefined;
+    try global.init(a);
+    var c = try fixture.parse(a, &symbols, "trait A {} trait B {} impl A for [Missing] {} impl B for u8 {}");
+    var db = try @import("mod.zig").Database(fixture.Crate).init(a, &symbols, &global, &.{&c}, &.{c.count()}, 1);
+    var q = db.worker(a, 0);
+    try q.buildIndex();
+    var bad = q.implsOf(c.named("A"), .slice);
+    try t.expectError(error.Reported, q.impl(bad.next().?));
+    var empty = q.implsOf(c.named("A"), .{ .prim = .u8 });
+    try t.expect(empty.next() == null);
+    var other = q.implsOf(c.named("B"), .any);
+    _ = try q.impl(other.next().?);
+    try t.expect(other.next() == null);
 }
