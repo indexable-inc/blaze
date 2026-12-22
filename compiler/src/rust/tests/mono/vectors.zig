@@ -23,7 +23,7 @@ test "rust.code vector lanes, instructions and the evaluator agree" {
     // Ordinary numbers for floats: exact, so both sides round alike.
     const floats = [2][]const u8{ "3.5,-2.0,0.0,1024.0,-0.0,7.0,100.0,-9.25", "0.5,-2.0,4.0,-3.0,8.0,7.0,-1.0,2.0" };
     var failed: usize = 0;
-    const Case = struct { ops: []const u8, types: []const u8, sizes: []const u32 = &.{ 8, 16, 32 }, form: enum { two, one, mask, count } = .two };
+    const Case = struct { ops: []const u8, types: []const u8, sizes: []const u32 = &.{ 8, 16, 32 }, form: enum { three, two, one, mask, count } = .two };
     for ([_]Case{
         .{ .ops = "add sub mul and or xor saturating_add saturating_sub", .types = "u8 i8 u16 i16 u32 i32 u64 i64" },
         .{ .ops = "eq ne lt le gt ge", .types = "u8 i8 u16 i16 u32 i32 u64 i64", .form = .mask },
@@ -32,6 +32,9 @@ test "rust.code vector lanes, instructions and the evaluator agree" {
         .{ .ops = "add sub mul div", .types = "f32 f64" },
         .{ .ops = "eq ne lt le gt ge", .types = "f32 f64", .form = .mask, .sizes = &.{16} },
         .{ .ops = "neg fabs", .types = "f32 f64", .form = .one },
+        .{ .ops = "trunc floor ceil round round_ties_even", .types = "f32 f64", .form = .one },
+        .{ .ops = "fma", .types = "f32", .form = .three },
+        .{ .ops = "relaxed_fma", .types = "f32 f64", .form = .three },
         .{ .ops = "bitmask", .types = "i8 u8", .form = .count, .sizes = &.{ 8, 16 } },
     }) |case| {
         var types = std.mem.tokenizeScalar(u8, case.types, ' ');
@@ -49,13 +52,14 @@ test "rust.code vector lanes, instructions and the evaluator agree" {
                 const mask = try std.fmt.allocPrint(a, "S<i{d},{d}>", .{ width * 8, n });
                 const vector = try std.fmt.allocPrint(a, "S<{s},{d}>", .{ t, n });
                 switch (case.form) {
+                    .three => try w.print("#[rustc_intrinsic] const unsafe fn simd_{s}<T>(x:T,y:T,z:T)->T;", .{op}),
                     .two => try w.print("#[rustc_intrinsic] const unsafe fn simd_{s}<T>(x:T,y:T)->T;", .{op}),
                     .one => try w.print("#[rustc_intrinsic] const unsafe fn simd_{s}<T>(x:T)->T;", .{op}),
                     .mask => try w.print("#[rustc_intrinsic] const unsafe fn simd_{s}<T,U>(x:T,y:T)->U;", .{op}),
                     .count => try w.print("#[rustc_intrinsic] const unsafe fn simd_{s}<T,U>(x:T)->U;", .{op}),
                 }
                 const digest = if (size == 8) "one" else if (size == 16) "two" else "four";
-                const args = if (case.form == .two or case.form == .mask) "x,y" else "x";
+                const args = if (case.form == .three) "x,y,x" else if (case.form == .two or case.form == .mask) "x,y" else "x";
                 if (case.form == .count)
                     try body.writer.print("let v:u{d}=unsafe{{simd_{s}::<{s},u{d}>(x)}}; h=(h<<7)^(h>>57)^(v as u64);", .{ n, op, vector, n })
                 else
@@ -138,6 +142,40 @@ test "rust.code vector shuffles, casts and lane access" {
         "(size_of::<S<u8,3>>()+align_of::<S<u32,3>>()+size_of::<S<u64,2>>()) as i32+1",
         "struct H{n:u8,v:S<u32,8>} let h=H{n:1,v:simd_splat(18u32)}; let g=h.v; let p=&g; (p.0[7]+h.v.0[0]) as i32+h.n as i32",
     }) |case| dispatch.expectSource(try std.mem.concat(a, u8, &.{ prelude, "const fn run()->i32{unsafe{", case, "}} const K:i32=run(); fn f()->i32{if K==37 {run()} else {K+1000}} " }), 37) catch |err| {
+        std.debug.print("vector case {t}: {s}\n", .{ err, case });
+        failed += 1;
+    };
+    try std.testing.expectEqual(0, failed);
+}
+
+test "rust.code vector square roots, fused sums and rounding at the edges" {
+    const dispatch = @import("../programs.zig");
+    const prelude =
+        \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {} #[lang="panic_bounds_check"] fn bounds(i:usize,n:usize)->!{loop{}}
+        \\#[rustc_intrinsic] const unsafe fn transmute<T,U>(x:T)->U;
+        \\#[rustc_intrinsic] unsafe fn simd_fsqrt<T>(x:T)->T;
+        \\#[rustc_intrinsic] const unsafe fn simd_fma<T>(x:T,y:T,z:T)->T;
+        \\#[rustc_intrinsic] const unsafe fn simd_floor<T>(x:T)->T; #[rustc_intrinsic] const unsafe fn simd_ceil<T>(x:T)->T;
+        \\#[rustc_intrinsic] const unsafe fn simd_round<T>(x:T)->T; #[rustc_intrinsic] const unsafe fn simd_round_ties_even<T>(x:T)->T;
+        \\#[repr(simd)] struct S<E,const N:usize>([E;N]); impl<E,const N:usize> Duplicable for S<E,N> {}
+        \\
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Each value is 37.
+    var failed: usize = 0;
+    for ([_][]const u8{
+        "let v:S<f64,2> =simd_fsqrt(S([1225.0,4.0])); (v.0[0]+v.0[1]) as i32",
+        "let v:S<f32,3> =simd_fsqrt(S([1024.0,16.0,1.0])); (v.0[0]+v.0[1]+v.0[2]) as i32",
+        // Rounding the product and then the sum gives 33554432.
+        "let v:S<f32,2> =simd_fma(S([1.2441319227218628,2.0]),S([1.6075465679168701,3.0]),S([33554432.0,1.0])); (v.0[0]-33554432.0) as i32*8+(v.0[1] as i32-2)",
+        // Zeros keep a sign; halves go away from zero, or to the even side.
+        "let v:S<f64,2> =simd_ceil(S([-0.5,36.5])); if transmute::<f64,u64>(v.0[0])==1<<63 {v.0[1] as i32} else {0}",
+        "let v:S<f64,4> =simd_floor(S([-0.5,4503599627370497.0,38.5,-0.0])); if v.0[1]==4503599627370497.0&&transmute::<f64,u64>(v.0[3])==1<<63 {(v.0[0]+v.0[2]) as i32} else {0}",
+        "let x:S<f32,4> =S([2.5,-2.5,3.5,0.49999997]); let v=simd_round(x); let w=simd_round_ties_even(x); v.0[0] as i32*9+w.0[0] as i32*4+(v.0[1]+w.0[1]) as i32+v.0[2] as i32+w.0[2] as i32+v.0[3] as i32-1",
+        "let n=transmute::<u32,f32>(0x7fc00001); let v:S<f32,4> =simd_floor(S([n,1.0e30,-1.0e30,37.9])); if transmute::<f32,u32>(v.0[0])==0x7fc00001&&v.0[1]==1.0e30&&v.0[2]== -1.0e30 {v.0[3] as i32} else {0}",
+    }) |case| dispatch.expectSource(try std.mem.concat(a, u8, &.{ prelude, "fn f()->i32{unsafe{", case, "}}" }), 37) catch |err| {
         std.debug.print("vector case {t}: {s}\n", .{ err, case });
         failed += 1;
     };

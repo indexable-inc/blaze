@@ -71,6 +71,8 @@ fn select(op: Op, size: u32, width: u32, elem: Kind) ?Native {
     if (elem == .other) return null;
     const bitwise = op == .binary and elem != .float and (op.binary == .bit_and or op.binary == .bit_or or op.binary == .bit_xor);
     if (bitwise and size == 8) return .{ .size = size, .lane = width, .kind = .{ .word = op.binary } };
+    // A lane has the instruction even where a whole vector is short.
+    if (op == .sqrt and elem == .float and (width == 4 or width == 8)) return .{ .size = size, .lane = width, .kind = .sqrt };
     if (size % 16 != 0) return null;
     const kind: Native.Kind = switch (op) {
         .splat => if (width > 8) return null else .splat,
@@ -105,7 +107,9 @@ fn select(op: Op, size: u32, width: u32, elem: Kind) ?Native {
             } };
         },
         .bitmask => if (size == 16 and width == 1 and elem != .float) .{ .direct = .vmask_u8x16 } else return null,
-        .neg, .abs, .cast, .shuffle, .extract, .insert, .select, .fold => return null,
+        // The baseline of x86-64 has no fused instruction.
+        .fused => |f| if (f == .exact and elem == .float and width == 8 and @import("builtin").cpu.arch == .aarch64) .fused else return null,
+        .neg, .abs, .round, .sqrt, .cast, .shuffle, .extract, .insert, .select, .fold => return null,
     };
     return .{ .size = size, .lane = width, .kind = kind };
 }
@@ -185,6 +189,64 @@ fn Lanes(comptime R: type) type {
             } });
         }
 
+        fn float(l: L, s: Shape) !struct { word: T, count: T, digits: u7, one: u128 } {
+            if (kindOf(l.r.ts, s.elem) != .float) return error.InvalidVector;
+            return switch (s.width) {
+                4 => .{ .word = .prim(.u32), .count = .prim(.i32), .digits = 23, .one = @as(u32, @bitCast(@as(f32, 1))) },
+                8 => .{ .word = .prim(.u64), .count = .prim(.i64), .digits = 52, .one = @as(u64, @bitCast(@as(f64, 1))) },
+                else => error.GapVectorRounding,
+            };
+        }
+        /// From `2^digits` on, every float is whole, and a NaN is not below it: such a lane stays as it is.
+        /// The sign is put back last, because -0.5 rounds to -0.0.
+        fn round(l: L, op: Op.Round, s: Shape, x: V) !V {
+            const t = s.elem;
+            const f = try l.float(s);
+            const top = @as(u128, 1) << @intCast(s.width * 8 - 1);
+            const word = try l.same(f.word, x);
+            const sign = try l.bin(f.word, .bit_and, word, try l.lit(f.word, top));
+            const size = try l.same(t, try l.bin(f.word, .bit_and, word, try l.lit(f.word, top - 1)));
+            const limit = try l.same(t, try l.lit(f.word, f.one + (@as(u128, f.digits) << f.digits)));
+            const whole = try l.cast(f.count, t, try l.cast(t, f.count, size));
+            const up: ?V = switch (op) {
+                .trunc, .even => null,
+                .away => try l.bin(T.bool, .le, try l.same(t, try l.lit(f.word, f.one - (@as(u128, 1) << f.digits))), try l.bin(t, .sub, size, whole)),
+                .floor, .ceil => try l.bin(T.bool, .bit_and, try l.bin(T.bool, .lt, whole, size), try l.bin(T.bool, if (op == .floor) .ne else .eq, sign, try l.lit(f.word, 0))),
+            };
+            const near = if (op == .even)
+                try l.bin(t, .sub, try l.bin(t, .add, size, limit), limit)
+            else if (up) |c|
+                try l.bin(t, .add, whole, try l.same(t, try l.bin(f.word, .bit_and, try l.mask(f.word, c), try l.lit(f.word, f.one))))
+            else
+                whole;
+            const kept = try l.choose(t, s.width, try l.bin(T.bool, .lt, size, limit), near, size);
+            return l.same(t, try l.bin(f.word, .bit_or, try l.same(f.word, kept), sign));
+        }
+        /// `x * y + z`. The product of two singles is exact in a double. The sum there is rounded to odd, so
+        /// that rounding it to a single gives what one rounding of the exact value would.
+        fn fused(l: L, exact: bool, s: Shape, x: V, y: V, z: V) !V {
+            _ = try l.float(s);
+            if (!exact) return l.bin(s.elem, .add, try l.bin(s.elem, .mul, x, y), z);
+            if (s.width != 4) return error.GapVectorFused;
+            const d: T = .prim(.f64);
+            const w: T = .prim(.u64);
+            const zero = try l.same(d, try l.lit(w, 0));
+            const p = try l.bin(d, .mul, try l.cast(s.elem, d, x), try l.cast(s.elem, d, y));
+            const q = try l.cast(s.elem, d, z);
+            const sum = try l.bin(d, .add, p, q);
+            // What the sum lost, exactly. It is a NaN, and neither above nor below zero, for an infinite sum.
+            const b = try l.bin(d, .sub, sum, p);
+            const lost = try l.bin(d, .add, try l.bin(d, .sub, p, try l.bin(d, .sub, sum, b)), try l.bin(d, .sub, q, b));
+            const above = try l.bin(T.bool, .lt, zero, lost);
+            const inexact = try l.bin(T.bool, .bit_or, above, try l.bin(T.bool, .lt, lost, zero));
+            const word = try l.same(w, sum);
+            const even = try l.bin(T.bool, .eq, try l.bin(w, .bit_and, word, try l.lit(w, 1)), try l.lit(w, 0));
+            const outward = try l.bin(T.bool, .eq, above, try l.bin(T.bool, .lt, zero, sum));
+            const step = try l.choose(w, 8, outward, try l.lit(w, 1), try l.lit(w, std.math.maxInt(u64)));
+            const change = try l.bin(w, .bit_and, step, try l.mask(w, try l.bin(T.bool, .bit_and, inexact, even)));
+            return l.cast(d, s.elem, try l.same(d, try l.bin(w, .add, word, change)));
+        }
+
         fn one(l: L, op: Op, s: Shape, out: Shape, x: V, y: ?V) !V {
             const kind = kindOf(l.r.ts, s.elem);
             switch (op) {
@@ -202,8 +264,10 @@ fn Lanes(comptime R: type) type {
                     const sign = @as(u128, 1) << @intCast(s.width * 8 - 1);
                     return l.same(s.elem, try l.bin(word, .bit_and, try l.same(word, x), try l.lit(word, sign - 1)));
                 },
+                .round => |f| return l.round(f, s, x),
+                .sqrt => return error.GapVectorSqrt,
                 .cast => return l.cast(s.elem, out.elem, x),
-                .shuffle, .splat, .extract, .insert, .select, .bitmask, .fold => unreachable,
+                .shuffle, .splat, .extract, .insert, .select, .bitmask, .fold, .fused => unreachable,
             }
         }
 
@@ -281,12 +345,14 @@ pub fn lower(r: anytype, queue: anytype, block: *g.BlockInfo, op: Op, args: []co
         return l.build(out, place, lanes);
     }
     if (s.len != out.len) return error.InvalidVector;
-    const z = if (op == .select) try r.home(block, args[2]) else x;
+    const z = if (args.len == 3) try r.home(block, args[2]) else x;
     for (lanes, 0..) |*v, i| {
         const first = try l.lane(s, x, i);
         const second = if (args.len > 1) try l.lane(if (op == .select) out else s, y, i) else null;
         v.* = if (op == .select)
             try l.choose(out.elem, out.width, try l.bin(T.bool, .ne, first, try l.lit(s.elem, 0)), second.?, try l.lane(out, z, i))
+        else if (op == .fused)
+            try l.fused(op.fused == .exact, s, first, second.?, try l.lane(s, z, i))
         else
             try l.one(op, s, out, first, second);
     }
