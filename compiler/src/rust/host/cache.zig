@@ -46,6 +46,28 @@ const Entry = struct {
         return std.mem.lessThan(u8, l.path, r.path);
     }
 };
+/// How the same script fails again with the same inputs and compiler. A limit, or a machine that was busy, is not here.
+pub const Final = enum {
+    HostGuestFailed,
+    BuildScriptDiagnostic,
+    MissingSystemLibrary,
+    UnansweredCompilerProbe,
+
+    pub fn of(err: anyerror) ?Final {
+        return std.meta.stringToEnum(Final, @errorName(err));
+    }
+
+    fn raise(f: Final) error{ HostGuestFailed, BuildScriptDiagnostic, MissingSystemLibrary, UnansweredCompilerProbe } {
+        return switch (f) {
+            .HostGuestFailed => error.HostGuestFailed,
+            .BuildScriptDiagnostic => error.BuildScriptDiagnostic,
+            .MissingSystemLibrary => error.MissingSystemLibrary,
+            .UnansweredCompilerProbe => error.UnansweredCompilerProbe,
+        };
+    }
+};
+const Refused = struct { err: Final, said: S };
+
 /// Names what a script or a macro can read below `path`. What it made itself holds no link.
 pub fn snapshot(a: A, io: std.Io, path: S, of: enum { package, made }) !Digest {
     var dir = try Dir.cwd().openDir(io, path, .{ .iterate = true, .follow_symlinks = false });
@@ -309,6 +331,29 @@ pub const Cache = struct {
         }
         const ofScript = @import("environment.zig").ofScript;
         const env = try ofScript(a, units[index], image.runtime, metadata);
+        const probes = self.runner.probes;
+        const dir = self.store;
+        if (self.replay or probes == null or dir == null) return self.decided(a, units, index, image, env, metadata);
+        const by = std.fmt.bytesToHex(probes.?.by, .lower);
+        const name = try beside(a, try self.keyOf(a, image, env, &.{}), try std.mem.concat(a, u8, &.{ ".refused-", by[0..16] }));
+        if (dir.?.readFileAlloc(self.runner.io, name, a, .limited(8 << 20))) |text| {
+            const old = std.json.parseFromSliceLeaky(Refused, a, text, .{}) catch return error.CorruptHostStore;
+            self.runner.diagnostic = try self.arena.dupe(u8, old.said);
+            return old.err.raise();
+        } else |err| if (err != error.FileNotFound) return err;
+        return self.decided(a, units, index, image, env, metadata) catch |err| {
+            if (Final.of(err)) |final| {
+                var file = try dir.?.createFileAtomic(self.runner.io, name, .{ .replace = true });
+                defer file.deinit(self.runner.io);
+                try file.file.writeStreamingAll(self.runner.io, try std.json.Stringify.valueAlloc(a, Refused{ .err = final, .said = self.runner.diagnostic }, .{}));
+                try file.replace(self.runner.io);
+            }
+            return err;
+        };
+    }
+
+    fn decided(self: *Cache, a: A, units: []const Unit, index: usize, image: Image, env: []const Env, metadata: []const ?[]const Env) !host.Output {
+        const ofScript = @import("environment.zig").ofScript;
         var without: []const S = undefined;
         if (self.script(image, env, &.{})) |whole| return whole else |err| switch (err) {
             error.MissingSystemLibrary => without = self.runner.missing,
