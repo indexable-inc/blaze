@@ -462,16 +462,20 @@ pub fn Image(comptime T: type, comptime Errors: type, comptime layer: comptime_i
     return struct {
         memory: []align(std.heap.page_size_min) u8,
         root: *T,
+        /// Has a shared lock while the image is open, so that nobody removes it.
+        file: Io.File,
+        io: Io,
 
         /// Null when there is none. An error names what is wrong with the one there is.
         /// `a` stands where the saved values held an allocator.
         pub fn open(io: Io, dir: Io.Dir, name: []const u8, key: Key, a: A) !?@This() {
             if (builtin.os.tag == .windows) return error.GapImageMapping;
-            const file = dir.openFile(io, name, .{}) catch |err| switch (err) {
-                error.FileNotFound => return null,
+            const file = dir.openFile(io, name, .{ .lock = .shared, .lock_nonblocking = true }) catch |err| switch (err) {
+                // Somebody who has it alone is removing it.
+                error.FileNotFound, error.WouldBlock => return null,
                 else => return err,
             };
-            defer file.close(io);
+            errdefer file.close(io);
             const size = std.math.cast(usize, try file.length(io)) orelse return error.TornImage;
             if (size < page or size % page != 0) return error.TornImage;
             // A hint: the system never replaces a mapping that is there.
@@ -488,7 +492,7 @@ pub fn Image(comptime T: type, comptime Errors: type, comptime layer: comptime_i
             const sites = @as([*]const u64, @ptrCast(@alignCast(memory.ptr + head.allocators)))[0..head.allocators_len];
             for (sites) |at| @as(*A, @ptrCast(@alignCast(memory.ptr + at))).* = a;
             try renumber(memory, head, numbers(Errors));
-            return .{ .memory = memory, .root = @ptrCast(@alignCast(memory.ptr + head.root)) };
+            return .{ .memory = memory, .root = @ptrCast(@alignCast(memory.ptr + head.root)), .file = file, .io = io };
         }
 
         /// Of the bytes in the file, for the key of an image on this one.
@@ -517,6 +521,7 @@ pub fn Image(comptime T: type, comptime Errors: type, comptime layer: comptime_i
             // `open` makes none there.
             if (builtin.os.tag == .windows) return;
             std.posix.munmap(self.memory);
+            self.file.close(self.io);
         }
 
         /// A reader sees the old file or the whole new one, whatever ends this process. Returns the size.

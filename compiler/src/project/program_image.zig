@@ -37,8 +37,6 @@ pub const Root = struct {
 pub const Image = heap_image.Image(Root, sources.library_errors || library_names.usual_errors, 3);
 /// So many bodies that differ from the image cost more than a new one.
 const most = 32;
-/// One package needs one.
-const kept = 8;
 
 pub const Program = struct {
     /// The key of the record of this check.
@@ -79,10 +77,7 @@ pub const Program = struct {
     pub fn put(p: *Program, a: A, backing: A, l: *const Library, plan: *session.Plan, front: *session.Session, reader: files.Reader, lanes: usize) !bool {
         const compared = p.compared orelse return false;
         const place = p.placeOf(l, lanes) orelse return false;
-        const dir = try place.open();
-        defer dir.close(place.io);
-        var buf: Place.Name = .{};
-        const image = Image.open(place.io, dir, place.name(&buf), place.key, a) catch |err| {
+        const image = place.map(Image, a) catch |err| {
             p.refused = err;
             return false;
         } orelse return false;
@@ -203,7 +198,7 @@ pub const Program = struct {
         var strange: ?anyerror = null;
         const below = [_][]const u8{ l.names.?.memory, if (l.dependencies) |d| d.image.?.memory else &.{} };
         _ = try Image.save(library_image.Above{ .bodies = true }, &strange, &below, backing, place.io, dir, place.name(&buf), place.key, &root, 0);
-        try library_names.prune(place.io, dir, ".program", kept);
+        try @import("image_room.zig").trim(backing, place.io, dir, place.name(&buf), place.owner);
     }
 };
 

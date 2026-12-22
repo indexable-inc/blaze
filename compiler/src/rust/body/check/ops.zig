@@ -54,7 +54,7 @@ fn unsizes(c: anytype, e: E, from: T, to: T) !bool {
     const y = c.ts.get(b);
     const structural = x == .adt and y == .adt and x.adt.def == y.adt.def;
     // Relating `K<T>` to `K<?P>` would choose `?P`, which a goal can already say is `T::P`.
-    if (comptime @hasField(@TypeOf(c.*), "waits")) if (structural and (c.ts.flags(try c.table.resolve(a)).has_infer or c.ts.flags(try c.table.resolve(b)).has_infer)) try calls.solve(c, false);
+    if (comptime @hasField(@TypeOf(c.*), "waits")) if (structural and ((try c.table.holds(a)).has_infer or (try c.table.holds(b)).has_infer)) try calls.solve(c, false);
     if (structural and try eq(&c.table, a, b)) return false;
     // `&1` is a `&dyn Debug` whichever integer it turns out to be, and so is `&e` once `e` is known to have a size.
     if ((y == .dynamic or structural or x == .param) and !(x == .infer and x.infer.kind == .general and !(y == .dynamic and hasSize(c, e, a))) and y != .infer and a != b) {
@@ -98,8 +98,7 @@ pub fn outer(c: anytype, term: T) !T {
 fn settle(c: anytype, e: E, a: *T, b: *T) !bool {
     // A variable inside can be bound to an alias, which only the resolved type shows.
     for ([_]*T{ a, b }) |t| if (t.*.isLocal()) {
-        const known = try c.table.resolve(t.*);
-        if (c.ts.flags(known).has_alias) t.* = known;
+        if ((try c.table.holds(t.*)).has_alias) t.* = try c.table.resolve(t.*);
     };
     if (!c.ts.flags(a.*).has_alias and !c.ts.flags(b.*).has_alias) return true;
     if (comptime !@hasField(@TypeOf(c.q.*), "db")) return false;
@@ -141,7 +140,7 @@ pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
     // Relating `P<?T>` to `P<[u8]>` would choose `?T`, which a goal can already say is `[u8; 1]`.
     // `Rc<?T>` can already be the `Rc<dyn Tr>` that the source unsizes to.
     if (a != b and c.ts.tag(a) == .adt and c.ts.tag(b) == .adt and c.ts.field(a, .adt, .def) == c.ts.field(b, .adt, .def) and
-        (c.ts.flags(try c.table.resolve(a)).has_infer or c.ts.flags(try c.table.resolve(b)).has_infer))
+        ((try c.table.holds(a)).has_infer or (try c.table.holds(b)).has_infer))
         try calls.solve(c, false);
     // `Hp<{ LEN }>` and `Hp<32>` are one type, and not one that unsizes to the other.
     const settled = a == b or try settle(c, e, &a, &b);

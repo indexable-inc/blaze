@@ -67,7 +67,7 @@ pub const From = enum {
     verdicts,
 };
 
-fn load(a: A, io: Io, shared: ?*const Library, given: S, target: Target, workers: *pool.WorkPool, w: *Io.Writer, from: From) !Loaded {
+fn load(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *pool.WorkPool, w: *Io.Writer, from: From) !Loaded {
     const backing = general;
     const start = now();
     const real = try Io.Dir.cwd().realPathFileAlloc(io, given, a);
@@ -114,8 +114,10 @@ fn load(a: A, io: Io, shared: ?*const Library, given: S, target: Target, workers
         };
         if (lib.?.refused) |err| try w.print("the library is read again, because its image is refused: {t}\n", .{err});
     }
+    // The caller keeps what a shared one learns, and calls `leave` before `a` ends.
+    const all = lib orelse shared;
     var above = o;
-    if (lib) |l| {
+    if (all) |l| {
         above.kept = .{ .library = l, .published = cache.src_dir };
         if (settling) |s| {
             const image = try a.create(ProgramImage);
@@ -123,13 +125,13 @@ fn load(a: A, io: Io, shared: ?*const Library, given: S, target: Target, workers
             above.program = image;
         }
     }
-    var p = try ready.open(a, shared orelse lib, io, above, if (settling != null) witness else null);
+    var p = try ready.open(a, all, io, above, if (settling != null) witness else null);
     errdefer p.release();
     if (p.plan.macros) |m| if (m.sawAll()) {
         settling = null;
     };
-    if (lib) |l| if (l.dependencies) |d| if (d.refused) |err| try w.print("the dependencies are read again, because their image is refused: {t}\n", .{err});
-    if (lib) |l| if (l.dependencies) |d| for (d.bodies.refused, d.db.crates) |refused, c| if (refused) |err| try w.print("the bodies of {s} are checked again, because their file is refused: {t}\n", .{ c.options.name, err });
+    if (all) |l| if (l.dependencies) |d| if (d.refused) |err| try w.print("the dependencies are read again, because their image is refused: {t}\n", .{err});
+    if (all) |l| if (l.dependencies) |d| for (d.bodies.refused, d.db.crates) |refused, c| if (refused) |err| try w.print("the bodies of {s} are checked again, because their file is refused: {t}\n", .{ c.options.name, err });
     const mapped = if (above.program) |x| x.db else null;
     if (above.program) |x| if (x.refused) |err| try w.print("the package is read again, because its image is refused: {t}\n", .{err});
     const db = mapped orelse blk: {
@@ -138,7 +140,7 @@ fn load(a: A, io: Io, shared: ?*const Library, given: S, target: Target, workers
         break :blk db;
     };
     const built = now();
-    const at: ?verdicts.At = if (from == .fresh) null else if (lib) |l| (if (l.place) |place| .{ .home = place.home, .base = place.key, .contents = if (l.dependencies) |d| d.contents else &.{} } else null) else null;
+    const at: ?verdicts.At = if (from == .fresh) null else if (all) |l| (if (l.place) |place| .{ .home = place.home, .base = place.key, .contents = if (l.dependencies) |d| d.contents else &.{} } else null) else null;
     const found = try verdicts.judge(a, backing, io, db, try p.crates(a), &p.plan, p.keys, at, if (above.program) |x| &x.own else null, .{ .pool = workers });
     const whole = now() - built;
     const share = @as(f64, @floatFromInt(found.flow_ns)) / @as(f64, @floatFromInt(@max(1, found.typed_ns + found.flow_ns)));
@@ -287,7 +289,7 @@ fn store(o: BuildOptions) !S {
 }
 
 /// `home` holds the machine code of earlier builds. Without `lib`, for this machine, it loads the library.
-pub fn make(a: A, io: Io, home: S, lib: ?*const Library, o: BuildOptions, workers: *pool.WorkPool, w: *Io.Writer) !Made {
+pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *pool.WorkPool, w: *Io.Writer) !Made {
     const target = o.target orelse Target.host orelse return error.GapNativeTarget;
     const l = load(a, io, lib, o.dir, target, workers, w, .verdicts) catch |err| {
         try w.print("not built: {s}: {t}\n", .{ o.dir, err });

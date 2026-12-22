@@ -66,7 +66,7 @@ pub const Repeats = struct {
     args: []const ty.Arg = &.{},
     seen: std.AutoHashMapUnmanaged(Term, void) = .empty,
     sensitive: bool = false,
-    pub fn visit(w: *Repeats, t: Term) anyerror!Term {
+    pub fn visit(w: *Repeats, t: Term) ty.Error!Term {
         switch (w.ts.tag(t)) {
             .re_static => w.sensitive = true,
             .re_param, .param => |tag| if (tag == .param and w.args.len != 0 and !mentions(w.ts, w.args[w.ts.field(t, .param, .index)].term())) {
@@ -79,6 +79,14 @@ pub const Repeats = struct {
         return t;
     }
 };
+
+/// Whether an impl whose header has these arguments takes any lifetimes. What its conditions ignore, they say themselves.
+pub fn takesAny(ts: ty.Types, args: ty.List) ty.Error!bool {
+    var walk: Repeats = .{ .ts = ts };
+    defer walk.seen.deinit(ts.allocator());
+    _ = try walk.visit(args);
+    return !walk.sensitive;
+}
 
 /// `open`: an inference variable still hides the answer.
 pub const Verdict = enum { proved, open, owed };
