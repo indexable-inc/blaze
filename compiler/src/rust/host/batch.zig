@@ -74,6 +74,7 @@ pub fn encode(a: A, requests: []const Request, source: S, out_dir: ?S, reads: []
             try field(&out, a, u32, @backingInt(loc.source));
             for ([_]u64{ loc.start, loc.end, loc.line, loc.column }) |v| try field(&out, a, u64, v);
             try field(&out, a, u32, loc.context);
+            try field(&out, a, u64, loc.call);
         }
         try optional(&out, a, request.attribute);
         try blob(&out, a, request.input);
@@ -101,7 +102,9 @@ pub fn serve(a: A, registry: []const Registration, packet: S) !S {
         const name = try r.text();
         try base.env.put(a, name, try r.text());
     }
-    const scratch = try a.alloc(u8, 4 << 20);
+    // Not `alloc`, which writes to every page in a safe build.
+    const scratch = (std.heap.page_allocator.rawAlloc(b.most_message, .fromByteUnits(std.heap.page_size_min), @returnAddress()) orelse return error.OutOfMemory)[0..b.most_message];
+    defer std.heap.page_allocator.rawFree(scratch, .fromByteUnits(std.heap.page_size_min), @returnAddress());
     for (0..count) |_| {
         var tmp = std.heap.ArenaAllocator.init(a);
         defer tmp.deinit();
@@ -113,7 +116,7 @@ pub fn serve(a: A, registry: []const Registration, packet: S) !S {
         for (&globals) |*span| span.* = try r.handle(b.Span);
         const n = try r.number(u32);
         const placed = try r.flag();
-        if (placed and n > r.rest.len / 54) return error.TruncatedBridgeFrame;
+        if (placed and n > r.rest.len / 62) return error.TruncatedBridgeFrame;
         const spans = try mem.alloc(api.Location, if (placed) n else 0);
         for (spans) |*loc| {
             loc.file = try r.text();
@@ -128,6 +131,7 @@ pub fn serve(a: A, registry: []const Registration, packet: S) !S {
             loc.line = try r.number(u64);
             loc.column = try r.number(u64);
             loc.context = try r.number(u32);
+            loc.call = try r.number(u64);
         }
         var s = api.Server{ .a = mem, .spans = spans, .unplaced = n, .roots = base.roots, .env = base.env };
         const attr = !try r.flag();
@@ -154,7 +158,7 @@ pub fn serve(a: A, registry: []const Registration, packet: S) !S {
             },
             .failed => |err| if (err == error.MacroNeedsPositions) try out.append(a, @backingInt(Status.positions)) else try refuse(&out, a, s.refused, err),
         }
-        if (out.items.len > 4 << 20) return error.MacroBatchTooLarge;
+        if (out.items.len > b.most_output) return error.MacroBatchTooLarge;
     }
     if (r.rest.len != 0) return error.TrailingBridgeData;
     return out.items;
