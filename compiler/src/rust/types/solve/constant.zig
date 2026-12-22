@@ -71,6 +71,8 @@ test "rust.types.solve a constant in a type has the value its checked body retur
         .{ "fn f()->[u8;<u8 as Q>::N]{[0;1]}", .mismatched_types },
         .{ "fn f()->[u8;{bytes::<u32>()/bytes::<u16>()}]{[0;2]}", null },
         .{ "fn f()->[u8;W::<u64>::L]{[0;4]}", null },
+        // Every level is a new instance, so a body is made only when its call runs.
+        .{ "const fn grow<T>(n:usize)->usize{if n==0{0}else{1+grow::<W<T>>(n-1)}} fn f()->[u8;{grow::<u8>(3)}]{[0;3]}", null },
         // Needs no argument, so it has a value where `T` is still open.
         .{ "fn f<T>(x:&T)->[u8;{M+70000}]{[0;70006]}", null },
     };

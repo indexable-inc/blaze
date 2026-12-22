@@ -34,9 +34,19 @@ const Subject = struct {
         const q = try s.project(p, .deref);
         return .{ .t = inner, .value = if (s.ts.tag(inner) == .adt or s.ts.tag(inner) == .slice) .{ .move = q } else try s.read(inner, q) };
     }
-    fn adjusted(self: Subject, s: anytype, p: hir.Pat) anyerror!Subject {
+    // `miss` is where an error union that holds another member goes.
+    fn adjusted(self: Subject, s: anytype, p: hir.Pat, miss: ?g.Block) anyerror!Subject {
         var current = self;
         for (s.t.pat_derefs[@backingInt(p)]) |ref| {
+            if (s.ts.tag(ref) == .adt) {
+                const place = switch (current.value) {
+                    .copy, .move => |v| v,
+                    .constant => return error.GapConstantProjection,
+                };
+                const value = try @import("../../ext/types/unions_flow.zig").enter(s, place, ref, p, miss);
+                current = .{ .t = s.t.pat_ty[@backingInt(p)], .value = value };
+                continue;
+            }
             if (s.ts.tag(ref) != .ref) return error.InvalidPatternAdjustment;
             current = try current.through(s, s.ts.get(ref).ref.ty);
         }
@@ -45,7 +55,7 @@ const Subject = struct {
     fn bind(raw: Subject, s: anytype, p: hir.Pat, tested: bool, depth: usize) anyerror!void {
         if (depth >= 128) return error.GapPatternDepth;
         const i = @backingInt(p);
-        const self = try raw.adjusted(s, p);
+        const self = try raw.adjusted(s, p, null);
         switch (s.h.pats[i]) {
             .bind => {
                 const value = if (self.value == .move and s.t.pat_mode[i] == .move) try s.read(self.t, self.value.move) else self.value;
@@ -59,14 +69,91 @@ const Subject = struct {
                     try field.subject.bind(s, field.pat, tested, depth + 1);
                 }
             },
-            .range, .value, .or_ => if (!tested) return error.GapUntestedLetPattern,
+            .range, .value => if (!tested) return error.GapUntestedLetPattern,
+            .or_ => |r| {
+                if (!tested) return error.GapUntestedLetPattern;
+                try discharge(self, s, s.h.list(r), s.h.pat_origins[i], depth + 1);
+            },
             .path, .tuple_struct, .struct_, .slice => {
+                try self.destructured(s, p);
                 // The body checker proves irrefutability at let and parameter sites.
                 var fields = try Fields.aggregate(s, self, p, null);
                 while (try fields.next(s)) |field| try field.subject.bind(s, field.pat, tested, depth + 1);
             },
             .guard, .deref, .box, .rest, .never, .err => return error.GapDestructuringBinding,
         }
+    }
+
+    /// A struct pattern that names every field, or any variant pattern, ends
+    /// the mark of the value itself. Its fields stay owed.
+    fn destructured(self: Subject, s: anytype, p: hir.Pat) anyerror!void {
+        if (self.value == .constant or !s.facts.linear.marked(self.t)) return;
+        const i = @backingInt(p);
+        const res = s.t.pat_resolution[i];
+        if (res != .variant) return;
+        const info = s.facts.variants.get(.{ .t = self.t, .index = res.variant }) orelse return;
+        if (info.tag == null) switch (s.h.pats[i]) {
+            .struct_ => |x| if (x.rest) return,
+            .tuple_struct => |x| for (s.h.list(x.elems)) |e| {
+                if (s.h.pats[@backingInt(e)] == .rest) return;
+            },
+            else => {},
+        };
+        const place = switch (self.value) {
+            .copy, .move => |v| v,
+            .constant => unreachable,
+        };
+        try s.emit(.{ .fake_read = .{ .cause = .destructure, .place = place } }, s.h.pat_origins[i]);
+    }
+
+    /// The alternatives have joined, so a mark ends only where each one that
+    /// could have matched names it. Alternatives of other variants could not.
+    fn discharge(self: Subject, s: anytype, alts: []const hir.Pat, o: hir.Origin, depth: usize) anyerror!void {
+        if (depth >= 128) return error.GapPatternDepth;
+        if (self.value == .constant or !s.facts.linear.holds(self.t)) return;
+        var flat: @import("std").ArrayList(hir.Pat) = .empty;
+        try flat.appendSlice(s.a, alts);
+        var n: usize = 0;
+        while (n < flat.items.len) switch (s.h.pats[@backingInt(flat.items[n])]) {
+            .or_ => |r| {
+                _ = flat.swapRemove(n);
+                try flat.appendSlice(s.a, s.h.list(r));
+            },
+            .tuple, .path, .tuple_struct, .struct_ => n += 1,
+            else => return,
+        };
+        const std = @import("std");
+        if (s.h.pats[@backingInt(flat.items[0])] != .tuple) {
+            // One place takes one marker; each alternative must earn it.
+            const before = s.statements.items.len;
+            for (flat.items) |p| {
+                const at = s.statements.items.len;
+                try self.destructured(s, p);
+                if (s.statements.items.len == at) {
+                    s.statements.shrinkRetainingCapacity(before);
+                    s.origins.shrinkRetainingCapacity(before);
+                    break;
+                }
+            }
+        }
+        const Column = struct { subject: Subject, pats: std.ArrayList(hir.Pat) = .empty };
+        const Group = struct { count: usize = 0, columns: std.AutoArrayHashMapUnmanaged(usize, Column) = .empty };
+        var groups: std.AutoArrayHashMapUnmanaged(u32, Group) = .empty;
+        for (flat.items) |p| {
+            const tuple = s.h.pats[@backingInt(p)] == .tuple;
+            const slot = try groups.getOrPut(s.a, if (tuple) 0 else s.t.pat_resolution[@backingInt(p)].variant);
+            if (!slot.found_existing) slot.value_ptr.* = .{};
+            slot.value_ptr.count += 1;
+            var fields = if (tuple) try Fields.init(s, self, s.h.pats[@backingInt(p)].tuple) else try Fields.aggregate(s, self, p, null);
+            while (try fields.next(s)) |field| {
+                const column = try slot.value_ptr.columns.getOrPut(s.a, field.index);
+                if (!column.found_existing) column.value_ptr.* = .{ .subject = field.subject };
+                try column.value_ptr.pats.append(s.a, field.pat);
+            }
+        }
+        for (groups.values()) |group| for (group.columns.values()) |column| {
+            if (column.pats.items.len == group.count) try column.subject.discharge(s, column.pats.items, o, depth + 1);
+        };
     }
 
     fn compare(self: Subject, s: anytype, o: hir.Origin, op: g.BinaryOp, e: hir.Expr, yes: g.Block, no: g.Block) anyerror!void {
@@ -89,7 +176,9 @@ const Subject = struct {
         if (depth == 128) return error.GapPatternDepth;
         const i = @backingInt(p);
         const o = s.h.pat_origins[i];
-        const self = try raw.adjusted(s, p);
+        // A plain binding fails on nothing, and may move the value it takes.
+        const plain = s.h.pats[i] == .bind and s.h.pats[i].bind.sub == .none;
+        const self = if (plain) raw else try raw.adjusted(s, p, no);
         switch (s.h.pats[i]) {
             .wild => s.finish(.{ .goto = yes }, o),
             .bind => |b| {
@@ -154,7 +243,7 @@ const Fields = struct {
     index: usize = 0,
     rest: bool = false,
 
-    const Field = struct { pat: hir.Pat, subject: Subject };
+    const Field = struct { pat: hir.Pat, subject: Subject, index: usize };
 
     fn init(s: anytype, parent: Subject, r: hir.Range(hir.Pat)) !Fields {
         const kind = s.ts.get(parent.t);
@@ -265,7 +354,7 @@ const Fields = struct {
                 };
                 const offset = if (it.rest) it.pats.len - it.pos + 1 else it.pos - 1;
                 const field = try s.project(base, .{ .constant_index = .{ .offset = @intCast(offset), .min_len = seq.min, .from_end = it.rest } });
-                return .{ .pat = p, .subject = .{ .t = seq.elem, .value = try s.read(seq.elem, field) } };
+                return .{ .pat = p, .index = offset, .subject = .{ .t = seq.elem, .value = try s.read(seq.elem, field) } };
             }
             if (node == .rest) {
                 const tail = it.pats.len - it.pos;
@@ -291,7 +380,7 @@ const Fields = struct {
             .constant => return error.GapTupleConstantProjection,
         };
         const field = try s.project(place, .{ .field = .{ .index = @intCast(i), .ty = t } });
-        return .{ .pat = p, .subject = .{ .t = t, .value = try s.read(t, field) } };
+        return .{ .pat = p, .index = i, .subject = .{ .t = t, .value = try s.read(t, field) } };
     }
 };
 
@@ -469,7 +558,8 @@ test "rust.flow tuple bindings retain both locals and select the declared fields
     const h = try rust.body.lower(a, &names, names.children(names.table.root)[0], symbols);
     const checked = try rust.body.check(a, ts, &q, &h, .rust2024);
     try t.expectEqual(0, checked.faults.len);
-    const result = try rust.flow.runWithItems(a, ts, &q, &h, &checked, .prim(.u8), .rust2024, true);
+    var cache: rust.flow.Cache = .{};
+    const result = try rust.flow.runWithItems(a, ts, &q, &cache, &h, &checked, .prim(.u8), .rust2024, true);
     try t.expect(result == .body);
     var fields: usize = 0;
     for (result.body.statements) |stmt| {
@@ -525,7 +615,8 @@ test "rust.flow for head and question mark branch through language items" {
         try t.expectEqual(0, checked.faults.len);
         const sig = try q.signature(owner);
         const terms = ts.items(ts.get(sig.sig).sig.tys);
-        const result = try rust.flow.runWithItems(a, ts, &q, &h, &checked, terms[terms.len - 1].term(), .rust2024, true);
+        var cache: rust.flow.Cache = .{};
+        const result = try rust.flow.runWithItems(a, ts, &q, &cache, &h, &checked, terms[terms.len - 1].term(), .rust2024, true);
         try t.expect(result == .body);
         var calls: usize = 0;
         for (result.body.blocks) |block| {

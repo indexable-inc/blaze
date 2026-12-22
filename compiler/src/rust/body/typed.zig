@@ -8,6 +8,9 @@ const Def = ids.Def;
 /// Applied to an expression in order, after it is evaluated.
 pub const Adjust = struct { kind: Kind, target: ty.Ty };
 pub const Kind = union(enum) {
+    union_widen: Def,
+    /// Between `T` and `T via W`, also inside references, arrays, slices and tuples.
+    witness,
     never_to_any,
     /// `*`; with `via` through `Deref` or `DerefMut`.
     deref: ?ty.Mutability,
@@ -58,6 +61,23 @@ pub const BindingMode = union(enum) { move, ref: ty.Mutability };
 
 pub const Opaque = struct { def: Def, ty: ty.Ty };
 
+/// Predicate `predicate` of `def` at `args`, needed at `at`. Coercions to
+/// `dyn` are not listed: `Adjust.unsize` already has their place and type.
+pub const Outlives = struct {
+    /// The call, path, method, literal or coercion that needs it.
+    at: hir.Expr,
+    /// Fn, impl, trait or type. For an opaque type, `predicate` indexes its `itemBounds`.
+    def: Def,
+    /// Null: no predicate, but a `'static` in the header of impl `def`.
+    predicate: ?u32,
+    /// All arguments of `def`, regions erased.
+    args: ty.List,
+    /// The instantiated left side: a type or a region, erased.
+    subject: ty.Term,
+    /// `re_static` when declared so. `re_erased`: read the declaration for its identity.
+    bound: ty.Region,
+};
+
 pub const Typed = struct {
     expr_ty: []const ty.Ty,
     /// Range of `adjusts` for expression i is `adjust_at[i]..adjust_at[i + 1]`.
@@ -65,7 +85,8 @@ pub const Typed = struct {
     adjusts: []const Adjust,
     resolution: []const Resolution,
     pat_ty: []const ty.Ty,
-    /// Implicit dereferences before the pattern, outermost first.
+    /// Implicit dereferences before the pattern, outermost first. An error union can come
+    /// last: the pattern then applies to the member, or smaller union, `pat_ty` names.
     pat_derefs: []const []const ty.Ty,
     pat_resolution: []const Resolution,
     /// For `bind` patterns.
@@ -76,6 +97,8 @@ pub const Typed = struct {
     opaque_defs: []const Opaque = &.{},
     /// Type annotations with their regions kept, for the borrow checker.
     annotations: []const Annotation,
+    /// What types could not decide. A stage that accepts the body has to prove each.
+    outlives: []const Outlives = &.{},
     /// The body is unusable for later stages when any is present.
     faults: []const Fault,
 
@@ -114,8 +137,11 @@ pub const Code = enum(u16) {
     expected_sequence = 529,
     thin_to_wide = 607,
     invalid_operand = 369,
+    integer_out_of_range = 10001,
     invalid_place = 70,
     needs_unsafe = 133,
+    // blaze edition rules have no rustc number.
+    wildcard_enum_arm = 60001,
     not_const = 15,
     other = 1,
 };

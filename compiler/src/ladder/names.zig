@@ -20,7 +20,7 @@ const names = @import("../rust/names/crate.zig");
 const Session = @import("../rust/session.zig").Session;
 const items = @import("items.zig");
 const Team = @import("team.zig").Team;
-const Reader = struct {
+pub const Reader = struct {
     io: Io,
     base: []const u8,
 
@@ -37,7 +37,7 @@ const Reader = struct {
         return real;
     }
 
-    fn read(a: A, file: []const u8) anyerror![]const u8 {
+    pub fn read(a: A, file: []const u8) anyerror![]const u8 {
         const self = current orelse return error.NoSourceRoot;
         const real = try self.canonical(a, file);
         const cwd = Io.Dir.cwd();
@@ -50,6 +50,12 @@ const Reader = struct {
 // The file callback has no context parameter. One synchronous build owns
 // the callback on a worker, and no result retains it.
 threadlocal var current: ?Reader = null;
+
+/// Sets the root for `Reader.read` on this thread and returns the previous one.
+pub fn enter(reader: ?Reader) ?Reader {
+    defer current = reader;
+    return current;
+}
 
 pub const Package = struct {
     root: []const u8,
@@ -409,7 +415,8 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
         var plan = try Session.sysroot(a, io, dir, Reader.read);
         plan.scoring = true;
         const graph_ns = now() - started;
-        var front: Session = .{ .a = a, .symbols = shared, .libraries = &.{} };
+        var front: Session = .{ .a = a, .symbols = shared, .libraries = &.{}, .scratch = .init(backing) };
+        defer front.scratch.deinit();
         var requested: std.StringHashMapUnmanaged(void) = .empty;
         var all = corpus != null;
         if (vendored) for (explicit) |root| {

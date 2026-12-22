@@ -68,7 +68,11 @@ fn Reveal(comptime C: type) type {
             // first so all occurrences (including nested projections) agree.
             try w.cache.put(c.a, t, hidden);
             try c.hidden.append(c.a, .{ .def = a.def, .ty = hidden });
-            for (try c.q.itemBounds(a.def)) |bound| {
+            for (try c.q.itemBounds(a.def), 0..) |bound, i| {
+                if (@import("../../types/outlives.zig").is(c.ts, bound)) {
+                    try c.table.owed.append(c.table.a, .{ .at = c.b.value, .def = a.def, .predicate = @intCast(i), .args = a.args });
+                    continue;
+                }
                 const p = try fold.eraseFree(c.ts, try fold.subst(c.ts, bound, a.args));
                 const goal = try w.visit(p);
                 try c.pending.append(c.a, .{ .at = c.b.value, .pred = goal });

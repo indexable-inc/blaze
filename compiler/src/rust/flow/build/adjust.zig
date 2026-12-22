@@ -102,14 +102,24 @@ pub fn apply(s: anytype, e: h.Expr, d: g.Place, steps: []const typed.Adjust) any
                 try s.assign(dst, .{ .ref = .{ .place = p, .region = @fromBackingInt(s.region), .kind = if (b.two_phase) .two_phase else if (b.mutability == .mut) .mutable else .shared } }, o);
             },
             .borrow_raw => |mut| try s.assign(dst, .{ .raw_ref = .{ .mutability = mut, .place = p } }, o),
+            .union_widen => |def| {
+                const args = try s.ts.list(&.{ .of(.ty, t), .of(.ty, adj.target) });
+                const ft = try s.ts.make(.{ .fn_def = .{ .def = def, .args = args } });
+                const at = @import("std").math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
+                try s.operands.append(s.a, try s.read(t, p));
+                const next = try s.block();
+                s.finish(.{ .call = .{ .callee = .{ .constant = .{ .ty = ft, .value = .zero_sized } }, .args = .{ .start = at, .len = 1 }, .dest = dst, .target = next, .unwind = s.unwind(s.active.items.len) } }, o);
+                s.start(next);
+            },
             .never_to_any => return error.GapNeverAdjustment,
             .deref => unreachable,
-            inline .reify_fn, .unsafe_fn, .closure_fn, .unsize, .mut_to_const_ptr, .array_to_ptr => |_, k| {
+            inline .reify_fn, .unsafe_fn, .closure_fn, .unsize, .mut_to_const_ptr, .array_to_ptr, .witness => |_, k| {
                 const cast_kind: g.CastKind = switch (k) {
                     .reify_fn => .reify_fn,
                     .unsafe_fn => .unsafe_fn,
                     .closure_fn => .closure_fn,
                     .unsize => .unsize,
+                    .witness => .witness,
                     .mut_to_const_ptr, .array_to_ptr => .ptr_to_ptr,
                     else => unreachable,
                 };
@@ -304,7 +314,8 @@ test "rust.flow implicit dereference borrows through the trait method" {
     try q.buildIndex();
     const body = try rust.body.lower(a, &names, names.children(names.table.root)[0], symbols);
     const t = try rust.body.check(a, ts, &q, &body, .rust2024);
-    const result = try rust.flow.runWithItems(a, ts, &q, &body, &t, .prim(.u32), .rust2024, true);
+    var cache: rust.flow.Cache = .{};
+    const result = try rust.flow.runWithItems(a, ts, &q, &cache, &body, &t, .prim(.u32), .rust2024, true);
     try std.testing.expect(result == .body);
     const call = result.body.blocks[0].terminator.call;
     try std.testing.expectEqual(try method(ts, &q, .not), ts.get(call.callee.constant.ty).fn_def.def);

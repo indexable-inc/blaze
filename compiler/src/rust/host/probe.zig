@@ -175,6 +175,9 @@ pub fn run(a: A, args: []const S, context: Context) !Result {
     try local.init(a);
     defer local.deinit();
     const types: ty.Types = .{ .global = db.types.global, .local = local };
+    const cache = try a.create(flow.Cache);
+    defer a.destroy(cache);
+    cache.* = .{};
     for (root.rows.items(.kind), 0..) |kind, i| {
         const d = try ids.Def.init(root.options.id, @intCast(i));
         try q.answer(d);
@@ -190,11 +193,11 @@ pub fn run(a: A, args: []const S, context: Context) !Result {
             .module, .struct_, .union_, .enum_, .variant, .constructor, .trait, .trait_alias, .type_alias, .impl, .assoc_type, .field, .param_type, .param_const, .param_lifetime, .opaque_type, .param_impl, .use, .extern_crate, .macro => continue,
         };
         const h = try body.lower(mem, root, d, root.symbols);
-        const typed = try body.check(mem, types, &q, &h, opts.edition);
+        const typed = try body.checkCached(mem, types, &q, &h, opts.edition, cache);
         for (typed.faults) |fault| if (fault.code == .gap) return error.GapProbeBody;
         if (typed.faults.len != 0) return .{ .rejected = @tagName(typed.faults[0].code) };
         const erased = try @import("../types/mod.zig").fold.erase(types, output);
-        const checked = try flow.runWithItems(mem, types, &q, &h, &typed, erased, opts.edition, true);
+        const checked = try flow.runWithItems(mem, types, &q, cache, &h, &typed, erased, opts.edition, true);
         if (checked == .fault) return .{ .rejected = @tagName(checked.fault.code) };
     }
     if (q.faults.items.len != 0) return error.GapProbeItem;

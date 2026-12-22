@@ -28,6 +28,11 @@ pub const Value = struct { bits: u128, t: ty.Ty };
 const Shape = struct { size: u64, alignment: u32, elements: u64 = 0, offsets: [2]i64 = .{ 0, 0 } };
 
 pub const Bodies = std.AutoHashMapUnmanaged(ty.Ty, *const graph.Body);
+/// Makes the body of a call when the call runs, so that a branch not taken needs none.
+pub const Source = struct {
+    context: *anyopaque,
+    load: *const fn (*anyopaque, ty.Ty) anyerror!*const graph.Body,
+};
 
 pub const Frame = struct {
     a: A,
@@ -45,6 +50,7 @@ pub const Frame = struct {
     intrinsics: ?*const @import("intrinsics.zig").Table = null,
     checks: ?@import("calls.zig").Checks,
     fuel: *u64,
+    source: ?Source = null,
     elements: std.ArrayList(u128) = .empty,
 
     const Array = struct {
@@ -87,6 +93,10 @@ pub const Frame = struct {
             else => return error.GapPointerType,
         };
         if (slices.fat(self.ts, t)) return elem;
+        if (self.ts.tag(elem) == .tuple and elem != ty.Ty.unit) {
+            if (!@import("values.zig").registerTuple(self.ts, elem) and (try records.lookup(self.table, elem)).info.metadata != .none) return error.GapMetadata;
+            return elem;
+        }
         if (self.ts.tag(elem) == .adt) {
             if ((try records.lookup(self.table, elem)).info.metadata != .none) return error.GapMetadata;
             return elem;
@@ -98,13 +108,17 @@ pub const Frame = struct {
         return elem;
     }
 
+    fn tuple(self: *Frame, t: ty.Ty) ?records.Record {
+        return if (self.table) |table| table.get(t) else null;
+    }
+
     pub fn shape(self: *Frame, t: ty.Ty) !Shape {
         if (self.ts.tag(t) == .adt) {
             const rec = try records.lookup(self.table, t);
             if (rec.emptyRecord()) return .{ .size = 0, .alignment = rec.info.alignment };
             if (rec.enumeration) |e| return .{ .size = e.info.size, .alignment = e.info.alignment };
-            const info = if (try records.large(self.ts, self.table, t)) (try records.lookup(self.table, t)).info else (try records.pair(self.ts, self.table, t, false)).info;
-            return .{ .size = info.size, .alignment = info.alignment, .offsets = .{ 0, 8 } };
+            if (rec.info.metadata != .none) return error.GapMetadata;
+            return .{ .size = rec.info.size, .alignment = rec.info.alignment };
         }
         if (self.ts.tag(t) == .fn_ptr) return .{ .size = 8, .alignment = 8 };
         if (slices.fat(self.ts, t)) return .{ .size = 16, .alignment = 8 };
@@ -116,6 +130,7 @@ pub const Frame = struct {
         }
         if (self.ts.tag(t) == .tuple) {
             const fields = self.ts.items(self.ts.get(t).tuple.elems);
+            if (self.tuple(t)) |rec| return .{ .size = rec.info.size, .alignment = rec.info.alignment, .offsets = if (fields.len == 2) .{ @intCast(rec.info.offsets[0]), @intCast(rec.info.offsets[1]) } else .{ 0, 0 } };
             if (fields.len != 2) return error.GapTupleLayout;
             var info: [2]layout.Layout = undefined;
             for (fields, 0..) |f, i| {
@@ -166,8 +181,7 @@ pub const Frame = struct {
                 if (self.ts.tag(slot.t) == .adt) {
                     const rec = try records.lookup(self.table, slot.t);
                     if (rec.enumeration) |e| {
-                        _ = try e.field(slot.variant, f);
-                        slot.address = try self.mem.offset(slot.address, @intCast(e.offset()));
+                        slot.address = try self.mem.offset(slot.address, @intCast(try e.fieldOffset(slot.variant, f)));
                         slot.t = f.ty;
                         slot.variant = null;
                         continue;
@@ -180,7 +194,8 @@ pub const Frame = struct {
                 if (self.ts.tag(slot.t) != .tuple) return error.InvalidField;
                 const fields = self.ts.items(self.ts.get(slot.t).tuple.elems);
                 if (f.index >= fields.len or f.ty != fields[f.index].term()) return error.InvalidField;
-                slot.address = try self.mem.offset(slot.address, (try self.shape(slot.t)).offsets[f.index]);
+                const off = if (self.tuple(slot.t)) |rec| @as(i64, @intCast(rec.info.offsets[f.index])) else (try self.shape(slot.t)).offsets[f.index];
+                slot.address = try self.mem.offset(slot.address, off);
                 slot.t = f.ty;
             },
             .index => |local| {
@@ -260,7 +275,7 @@ pub const Frame = struct {
     pub fn consume(self: *Frame, op: graph.Operand, s: Slot) !void {
         if (op == .move) try self.mem.uninit(s.address, (try self.shape(s.t)).size);
     }
-    fn assign(self: *Frame, dst: Slot, rv: graph.Rvalue) !void {
+    pub fn assign(self: *Frame, dst: Slot, rv: graph.Rvalue) anyerror!void {
         switch (rv) {
             .use => |op| switch (op) {
                 .copy, .move => |p| {
@@ -347,7 +362,7 @@ pub const Frame = struct {
                         if ((try Int.storage(self.ts, v.t)).bytes != (try Int.storage(self.ts, dst.t)).bytes) return error.InvalidTransmuteSize;
                         break :blk v.bits;
                     },
-                    .ptr_to_ptr, .fn_ptr_to_ptr, .expose_address, .with_exposed_provenance, .reify_fn, .unsafe_fn, .closure_fn, .unsize, .dyn_star => return error.GapNonIntegerCast,
+                    .ptr_to_ptr, .fn_ptr_to_ptr, .expose_address, .with_exposed_provenance, .reify_fn, .unsafe_fn, .closure_fn, .unsize, .dyn_star, .witness => return error.GapNonIntegerCast,
                 };
                 try self.write(dst, bits);
             },
@@ -428,6 +443,12 @@ pub const Frame = struct {
         return true;
     }
 
+    fn bodyOf(self: *Frame, bodies: *const Bodies, item: ty.Ty) !*const graph.Body {
+        if (bodies.get(item)) |found| return found;
+        const source = self.source orelse return error.GapInstance;
+        return source.load(source.context, item);
+    }
+
     fn invoke(self: *Frame, call: @FieldType(graph.Terminator, "call"), bodies: *const Bodies, fuel: *u64, depth: u8) anyerror!graph.Block {
         if (call.unwind != .unreachable_) return error.GapCallUnwind;
         const item = try self.functions.callee(self, call.callee);
@@ -438,7 +459,7 @@ pub const Frame = struct {
             return call.target orelse error.InvalidDivergingCall;
         };
         const resolved = if (try virtual.method(self.vtables.registry, item)) |m| try self.vtables.resolve(self, m, operands) else null;
-        const callee = bodies.get(if (resolved) |v| v.item else item) orelse return error.GapInstance;
+        const callee = try self.bodyOf(bodies, if (resolved) |v| v.item else item);
         if (operands.len < callee.args or callee.args >= callee.locals.len) return error.CallArity;
         const variadic = if (resolved == null) try self.variadicDefinition(item, callee) else false;
         if (!variadic and operands.len != callee.args) return error.CallArity;
@@ -457,7 +478,7 @@ pub const Frame = struct {
         const glue = try dispatch.resolve(self.drops, place_to_drop.t);
         if (glue == .item) {
             if (d.unwind != .unreachable_) return error.GapDropUnwind;
-            const callee = bodies.get(glue.item) orelse return error.GapInstance;
+            const callee = try self.bodyOf(bodies, glue.item);
             if (callee.args != 1 or callee.locals.len < 2 or callee.locals[0].ty != ty.Ty.unit) return error.InvalidDropSignature;
             try dispatch.checkReceiver(self.ts, place_to_drop.t, callee.locals[1].ty);
             try self.callBody(callee, &.{}, null, place_to_drop, false, bodies, fuel, depth);
@@ -472,7 +493,7 @@ pub const Frame = struct {
         const locals = try self.a.alloc(?Pointer, callee.locals.len);
         defer self.a.free(locals);
         @memset(locals, null);
-        var child: Frame = .{ .a = self.a, .ts = self.ts, .body = callee, .locals = locals, .mem = self.mem, .table = self.table, .loaded = self.loaded, .vtables = self.vtables, .drops = self.drops, .instances = self.instances, .intrinsics = self.intrinsics, .checks = self.checks, .functions = self.functions, .fuel = fuel };
+        var child: Frame = .{ .a = self.a, .ts = self.ts, .body = callee, .locals = locals, .mem = self.mem, .table = self.table, .loaded = self.loaded, .vtables = self.vtables, .drops = self.drops, .instances = self.instances, .intrinsics = self.intrinsics, .checks = self.checks, .functions = self.functions, .fuel = fuel, .source = self.source };
         defer child.elements.deinit(self.a);
         for (locals, 0..) |_, i| try child.live(i);
         // Copy provenance with the argument bytes. Allocation identities stay
@@ -551,7 +572,7 @@ pub fn evalProgram(a: A, ts: ty.Types, body: *const graph.Body, args: []const u1
     return program(a, ts, body, args, bodies, fuel, .{});
 }
 
-pub const Options = struct { instances: ?*const @import("abi.zig").Instances = null, varargs: ?[]const Value = null, intrinsics: ?*const @import("intrinsics.zig").Table = null, checks: ?@import("calls.zig").Checks = null, vtables: ?*const virtual.Registry = null, table: ?*const records.Table = null, pool: ?*const constants.Pool = null, drops: ?*const dispatch.Table = null };
+pub const Options = struct { source: ?Source = null, instances: ?*const @import("abi.zig").Instances = null, varargs: ?[]const Value = null, intrinsics: ?*const @import("intrinsics.zig").Table = null, checks: ?@import("calls.zig").Checks = null, vtables: ?*const virtual.Registry = null, table: ?*const records.Table = null, pool: ?*const constants.Pool = null, drops: ?*const dispatch.Table = null };
 pub fn program(a: A, ts: ty.Types, body: *const graph.Body, args: []const u128, bodies: *const Bodies, fuel: u64, opts: Options) !u128 {
     var vtables: virtual.Loaded = .{ .registry = opts.vtables };
     defer vtables.deinit(a);
@@ -569,7 +590,7 @@ pub fn program(a: A, ts: ty.Types, body: *const graph.Body, args: []const u128, 
     const locals = try a.alloc(?Pointer, body.locals.len);
     defer a.free(locals);
     @memset(locals, null);
-    var frame: Frame = .{ .a = a, .ts = ts, .body = body, .locals = locals, .fuel = &remaining, .mem = &mem, .table = opts.table, .loaded = &loaded, .vtables = &vtables, .drops = opts.drops, .instances = opts.instances, .varargs = opts.varargs, .intrinsics = opts.intrinsics, .checks = opts.checks, .functions = &functions };
+    var frame: Frame = .{ .a = a, .ts = ts, .body = body, .locals = locals, .fuel = &remaining, .mem = &mem, .table = opts.table, .loaded = &loaded, .vtables = &vtables, .drops = opts.drops, .instances = opts.instances, .varargs = opts.varargs, .intrinsics = opts.intrinsics, .checks = opts.checks, .functions = &functions, .source = opts.source };
     defer frame.elements.deinit(a);
 
     for (locals, 0..) |_, i| try frame.live(i);

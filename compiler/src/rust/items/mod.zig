@@ -4,7 +4,7 @@ const defs = @import("../names/defs.zig");
 const tree = @import("../syntax/tree.zig");
 const ty = @import("../types/ty.zig");
 const Symbols = @import("../symbols.zig").Symbols;
-const query = @import("query.zig");
+pub const query = @import("query.zig");
 const idx = @import("index.zig");
 const Def = ids.Def;
 const A = std.mem.Allocator;
@@ -28,6 +28,8 @@ pub fn Database(comptime Names: type) type {
         reverse: std.AutoHashMapUnmanaged(Def, query.LangItem) = .empty,
         index: idx.Index = .{},
         indexed: bool = false,
+        /// Off in a program without linear types, which then pays nothing for them.
+        obligations: bool = false,
 
         pub fn init(a: A, symbols: *Symbols, global: *ty.Global, crates: []const *const Names, counts: []const usize, lanes: u32) !DB {
             return initWithBase(a, symbols, global, crates, counts, lanes, null);
@@ -57,6 +59,7 @@ pub fn Database(comptime Names: type) type {
                 @memcpy(db.definitions[0..b.definitions.len], b.definitions);
             }
             for (crates, counts, 0..) |cr, n, i| {
+                if (@hasField(Names, "obligations") and cr.obligations) db.obligations = true;
                 if (base == null or i >= base.?.crates.len) for (0..n) |j| {
                     const d = try Def.init(@fromBackingInt(@as(u32, @intCast(i))), @intCast(j));
                     db.definitions[offsets[i] + j] = d;
@@ -93,6 +96,7 @@ pub fn Database(comptime Names: type) type {
             expansion: ?struct { owner: Def, depth: usize, buffer: ids.Buffer } = null,
             projection: ?*const @import("paths.zig").Projection = null,
             evaluator: ?*@import("../mono/mod.zig").Queue = null,
+            holding: @import("../ext/effects/holding.zig").Holding = .{},
 
             pub fn fail(q: *Q, d: Def, reason: []const u8) Error {
                 q.faults.append(q.a, .{ .def = d, .reason = reason }) catch return error.OutOfMemory;
@@ -318,4 +322,5 @@ pub fn Database(comptime Names: type) type {
 }
 test {
     _ = @import("tests.zig");
+    _ = @import("../ext/types/unions.zig");
 }

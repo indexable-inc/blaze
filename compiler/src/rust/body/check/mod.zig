@@ -35,13 +35,15 @@ pub fn checkCached(a: A, ts: ty.Types, q: anytype, b: *const h.Body, edition: id
 fn initContext(a: A, ts: ty.Types, q: anytype, b: *const h.Body, edition: ids.Edition, cache: *types.solve.Cache) !Context(@TypeOf(q)) {
     const n = b.exprs.len;
     const m = b.pats.len;
+    var table: types.infer.Table = .init(a, ts);
+    table.erased = true;
     return .{
         .a = a,
         .ts = ts,
         .q = q,
         .b = b,
         .edition = edition,
-        .table = .init(a, ts),
+        .table = table,
         .cache = cache,
         .expr_ty = try fill(a, T, n, .err),
         .pat_ty = try fill(a, T, m, .err),
@@ -85,9 +87,12 @@ fn columns(c: anytype) anyerror!t.Typed {
         .annotations = c.annotations.items,
         .closures = c.lambda.closures.items,
         .opaque_defs = c.hidden.items,
+        .outlives = try calls.owed(c),
         .faults = &.{},
     };
+    const listed = c.table.owed.items.len;
     if (try @import("../passes/mod.zig").checked(c, &result)) |f| return rejected(a, f);
+    if (c.table.owed.items.len != listed) return error.OutlivesUnplaced;
     return result;
 }
 
@@ -137,6 +142,8 @@ pub fn Context(comptime Q: type) type {
         hidden: std.ArrayList(t.Opaque) = .empty,
         lambda: @import("closure.zig").State = .{},
         depth: u32 = 0,
+        /// Some pattern met an error union, so a match has members to narrow.
+        union_patterns: bool = false,
 
         pub const Refused = @import("../../types/infer.zig").Error || error{Reported};
         pub fn fault(c: *C, e: E, code: t.Code, left: T, right: T) Refused {
@@ -245,6 +252,8 @@ pub fn Context(comptime Q: type) type {
                     };
                     return err;
                 };
+                if (column == 0 and c.ts.tag(v.*) == .arbitrary_int)
+                    try @import("../../ext/types/integers.zig").checkLiteral(c, @fromBackingInt(@as(u32, @intCast(i))), v.*);
             };
             for (c.changes.items) |*ch| ch.adjustment.target = try c.finish(ch.adjustment.target);
             for (c.pat_derefs) |ds| for (@constCast(ds)) |*v| {
@@ -398,8 +407,10 @@ pub fn Context(comptime Q: type) type {
                     const v = try c.expr(x.value, null);
                     var target: T = expected orelse .never;
                     const arms = c.b.list(x.arms);
+                    var covered: @import("../../ext/types/unions.zig").Covered = .{};
                     for (arms) |arm| {
                         try pattern(c, arm.pat, v, .move);
+                        if (c.union_patterns) try covered.arm(c, arm);
                         if (arm.guard.unwrap()) |guard| _ = try c.expr(guard, .bool);
                         const value = try c.expr(arm.body, expected);
                         if (expected == null) target = try ops.join(c, arm.body, target, value);

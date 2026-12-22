@@ -27,8 +27,8 @@ records marker digits at drop sites and routes overflow to the cleanup entry.
 The normal result encodes the return value followed by both digits. The panic
 result contains just the digits.
 
-Use `runWithItems` with a per-body arena, the item worker and the erased
-signature output. The root expression can diverge. Its type alone cannot
+Use `runWithItems` with a per-body arena, the item worker, the thread's solver
+cache and the erased signature output. The root expression can diverge. Its type alone cannot
 supply the return place. `run` is for fixtures without nominal type queries.
 Use `family` with an output list to collect graphs for closure bodies.
 A diagnostic carries a Rust code and the offending origin. A gap propagates
@@ -46,7 +46,20 @@ and graph validation. It excludes parsing and type checking.
 
 ## Limits
 
-The move analysis tracks locals and field paths. Loan liveness runs backwards.
+The move analysis tracks locals and field paths. The borrow check has two
+steps. `check/loans.zig` gives each local the set of loans it could hold and
+accepts a body when no access overlaps a live loan. A call relates its
+arguments and result through the lifetimes and type parameters of the declared
+signature (`check/tokens.zig`). Otherwise `check/borrow.zig` decides with exact
+origins. If it finds no fault but a callee could store or keep a loan, the
+answer is `GapCallStoresLoan`.
+
+Two lifetime errors are not found yet. A nominal result that carries a
+lifetime is not compared with the signature. A trait argument fixed by an
+impl, as in `impl P<'static> for S`, does not lengthen a loan passed to it. A
+lifetime named by the caller's own bound does.
+
+In `check/borrow.zig` loan liveness runs backwards.
 When assignments give a reference multiple origins, a forward pass records
 the loans reaching each block exit and each overwrite. This pass handles up
 to 64 direct loans. Combinations with reborrows, reservations or captures

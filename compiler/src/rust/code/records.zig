@@ -10,6 +10,15 @@ const ssa = @import("../../ir/ssa/mod.zig");
 const floats = @import("floats.zig");
 const Pair = @import("wide.zig").Pair;
 
+const values = @import("values.zig");
+fn registerWidth(ts: ty.Types, t: ty.Ty) u8 {
+    const int = lower.Integer.of(ts, t) catch return 8;
+    return @max(1, int.bits / 8);
+}
+fn wordField(ts: ty.Types, t: ty.Ty) bool {
+    return values.registerField(ts, t) and registerWidth(ts, t) == 8;
+}
+
 pub const Table = std.AutoHashMapUnmanaged(ty.Ty, Record);
 pub const Record = struct {
     fields: []const ty.Ty,
@@ -18,7 +27,24 @@ pub const Record = struct {
     enumeration: ?enums.Enum = null,
 
     pub fn emptyRecord(rec: Record) bool {
-        return rec.enumeration == null and rec.fields.len == 0 and rec.info.size == 0 and rec.info.metadata == .none;
+        if (rec.enumeration) |e| return e.info.size == 0 and e.payload == null and !e.memory;
+        return rec.fields.len == 0 and rec.info.size == 0 and rec.info.metadata == .none;
+    }
+    /// One or two scalar fields that fill registers without a memory copy.
+    pub fn scalars(rec: Record, ts: ty.Types) bool {
+        const info = rec.info;
+        if (rec.enumeration != null or info.metadata != .none or info.offsets.len != rec.fields.len) return false;
+        if (!rec.compact()) {
+            if (info.size != 16 or info.alignment != 8 or rec.fields.len != 2 or info.offsets[0] != 0 or info.offsets[1] != 8) return false;
+            for (rec.fields) |field| if (field != ty.Ty.prim(.f64) and !wordField(ts, field)) return false;
+            return true;
+        }
+        if (info.offsets[0] != 0) return false;
+        for (rec.fields, info.offsets) |field, offset| {
+            const size = if (rec.singles()) @as(u8, 4) else if (values.registerField(ts, field)) registerWidth(ts, field) else return false;
+            if ((size > 4 and rec.fields.len != 1) or size > info.size or offset > info.size - size or offset % size != 0 or info.alignment < size) return false;
+        }
+        return true;
     }
     pub fn compact(rec: Record) bool {
         return rec.enumeration == null and (rec.fields.len == 1 or rec.fields.len == 2) and (rec.info.size == 1 or rec.info.size == 2 or rec.info.size == 4 or rec.info.size == 8);
@@ -38,10 +64,17 @@ pub const Record = struct {
             const int = if (field == ty.Ty.prim(.f32)) lower.Integer{ .bits = 32 } else try lower.Integer.of(c.ts, field);
             parts[i] = try int.narrow(c.b, try c.b.lsr(v, try c.b.constU64(off * 8)));
         }
-        try store(c, dest, rec, .{ .lo = parts[0], .hi = parts[1] });
+        try values.put(c, dest, if (rec.fields.len == 1) .{ .word = parts[0] } else .{ .pair = .{ .lo = parts[0], .hi = parts[1] } });
     }
     pub fn query(cache: anytype, t: ty.Ty) !Record {
-        if (cache.types.tag(t) != .adt) return error.ExpectedRecord;
+        const ts: ty.Types = cache.types;
+        if (ts.tag(t) == .tuple) {
+            const elems = ts.items(ts.get(t).tuple.elems);
+            const fields = try cache.arena.alloc(ty.Ty, elems.len);
+            for (elems, fields) |elem, *field| field.* = elem.term();
+            return .{ .fields = fields, .info = try cache.get(t), .c = false };
+        }
+        if (ts.tag(t) != .adt) return error.ExpectedRecord;
         const a = cache.types.get(t).adt;
         const adt = try cache.items.adt(a.def);
         if (adt.kind == .enum_) {
@@ -51,29 +84,16 @@ pub const Record = struct {
         if (adt.kind != .struct_ or adt.variants.len != 1 or adt.repr.simd) return error.GapRecordKind;
         const ids = adt.variants[0].fields;
         const fields = try cache.arena.alloc(ty.Ty, ids.len);
-        for (ids, fields) |id, *field| field.* = try cache.fieldType(id, a.args);
+        for (ids, fields) |id, *field| field.* = try @import("../types/fold.zig").erase(ts, try cache.fieldType(id, a.args));
         return .{ .fields = fields, .info = try cache.get(t), .c = adt.repr.c };
     }
 };
 
+/// A record whose fields travel as scalar words.
 pub fn pair(ts: ty.Types, table: ?*const Table, t: ty.Ty, c: bool) !Record {
-    const record = (table orelse return error.GapRecordLayout).get(t) orelse return error.GapRecordLayout;
+    const record = try lookup(table, t);
     if (c and !record.c) return error.GapCRepresentation;
-    const info = record.info;
-    if (record.compact()) {
-        if (info.offsets.len != record.fields.len or info.offsets[0] != 0 or info.metadata != .none) return error.GapRecordLayout;
-        for (record.fields, info.offsets) |field, offset| {
-            const size = if (record.singles()) @as(u8, 4) else if (@import("places.zig").pointer(ts, field)) try @import("places.zig").width(ts, field) else @max(1, (try lower.Integer.of(ts, field)).bits / 8);
-            if ((size > 4 and record.fields.len != 1) or size > info.size or offset > info.size - size or offset % size != 0 or info.alignment < size) return error.GapRecordField;
-        }
-        return record;
-    }
-    if (info.metadata != .none or info.size != 16 or info.alignment != 8 or record.fields.len != 2 or info.offsets.len != 2 or info.offsets[0] != 0 or info.offsets[1] != 8) return error.GapRecordLayout;
-    for (record.fields) |field| {
-        if (@import("places.zig").pointer(ts, field)) {
-            try @import("places.zig").thinWith(ts, field, table);
-        } else if (field != ty.Ty.prim(.f64) and (try lower.Integer.of(ts, field)).bits != 64) return error.GapRecordField;
-    }
+    if (!record.scalars(ts)) return if (c) error.GapCAggregate else error.ExpectedScalarRecord;
     return record;
 }
 
@@ -90,69 +110,42 @@ pub fn banks(ts: ty.Types, table: ?*const Table, t: ty.Ty, target: lower.calls.T
     return .pair64;
 }
 pub fn read(c: *C, op: g.Operand) !Pair {
-    const p = switch (op) {
-        .copy, .move => |p| p,
-        .constant => return error.GapRecordConstant,
+    return switch (try values.read(c, op)) {
+        .word => |v| .{ .lo = v, .hi = ssa.NONE },
+        .pair => |p| p,
+        .none, .memory => error.ExpectedScalarRecord,
     };
-    const s = try c.slot(p);
-    const rec = try pair(c.ts, c.records, s.t, false);
-    if (s.derefs == 0 and s.offset == null and s.index == null) return .{ .lo = try c.read(s.id), .hi = if (rec.fields.len == 1) ssa.NONE else try c.read(s.id + 1) };
-    const base = try s.address(c);
-    return .{ .lo = try (try fieldHome(c, rec, base, 0)).load(c.b), .hi = if (rec.fields.len == 1) ssa.NONE else try (try fieldHome(c, rec, base, 1)).load(c.b) };
 }
 
 pub fn fieldHome(c: *C, rec: Record, base: V, index: usize) !@import("places.zig").Home {
-    return .{ .base = base, .offset = @intCast(rec.info.offsets[index]), .size = if (rec.compact()) try @import("places.zig").width(c.ts, rec.fields[index]) else 8 };
-}
-
-pub fn store(c: *C, dest: Slot, rec: Record, parts: Pair) !void {
-    if (dest.derefs == 0 and dest.offset == null and dest.index == null) {
-        try c.write(dest.id, parts.lo);
-        if (rec.fields.len == 2) try c.write(dest.id + 1, parts.hi);
-        return;
-    }
-    const base = try dest.address(c);
-    try (try fieldHome(c, rec, base, 0)).store(c.b, parts.lo);
-    if (rec.fields.len == 2) try (try fieldHome(c, rec, base, 1)).store(c.b, parts.hi);
+    return .{ .base = base, .offset = @intCast(rec.info.offsets[index]), .size = if (rec.compact()) try @import("places.zig").width(c.ts, rec.fields[index], c.records) else 8 };
 }
 
 pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
-    const desc = try lookup(c.records, dest.t);
-    if (desc.enumeration) |e| return enums.assign(c, dest, e, r);
-    if (desc.emptyRecord()) {
-        switch (r) {
-            .use => |op| {
-                if (try c.operandType(op) != dest.t or (op == .constant and op.constant.value != .zero_sized)) return error.InvalidRecord;
-            },
-            .aggregate => |ag| {
-                if (ag.kind != .adt or ag.fields.len != 0) return error.InvalidRecord;
-                const adt = ag.kind.adt;
-                const def = c.ts.get(dest.t).adt;
-                if (adt.def != def.def or adt.args != def.args or adt.variant != 0 or adt.active_field != null) return error.InvalidRecord;
-            },
-            else => return error.GapRecordRvalue,
-        }
-        return;
-    }
-    if ((try lookup(c.records, dest.t)).info.size > 16) return assignLarge(c, dest, r);
-    const rec = try pair(c.ts, c.records, dest.t, false);
-    const parts: Pair = switch (r) {
-        .use => |op| blk: {
+    const rec = try lookup(c.records, dest.t);
+    if (rec.enumeration) |e| return enums.assign(c, dest, e, r);
+    switch (r) {
+        .use => |op| {
             if (try c.operandType(op) != dest.t) return error.InvalidAssignment;
-            break :blk try read(c, op);
+            try values.put(c, dest, try values.read(c, op));
         },
-        .aggregate => |ag| blk: {
+        .aggregate => |ag| {
             if (ag.kind != .adt or ag.fields.len != rec.fields.len) return error.InvalidRecord;
             const adt = ag.kind.adt;
             const def = c.ts.get(dest.t).adt;
             if (adt.def != def.def or adt.args != def.args or adt.variant != 0 or adt.active_field != null) return error.InvalidRecord;
             const fields = try lower.range(g.Operand, c.body.operands, ag.fields);
-            for (fields, rec.fields) |op, t| if (try c.operandType(op) != t) return error.InvalidField;
-            break :blk .{ .lo = try c.operand(fields[0]), .hi = if (fields.len == 1) ssa.NONE else try c.operand(fields[1]) };
+            if (rec.emptyRecord()) return;
+            if (!rec.scalars(c.ts)) return values.aggregate(c, dest, fields, rec.fields, rec.info.offsets);
+            var parts: [2]V = @splat(ssa.NONE);
+            for (fields, rec.fields, parts[0..fields.len]) |op, t, *v| {
+                if (try c.operandType(op) != t) return error.InvalidField;
+                v.* = try floats.bits(c.b, try c.operand(op), .u64);
+            }
+            try values.put(c, dest, if (fields.len == 1) .{ .word = parts[0] } else .{ .pair = .{ .lo = parts[0], .hi = parts[1] } });
         },
         else => return error.GapRecordRvalue,
-    };
-    try store(c, dest, rec, .{ .lo = try floats.bits(c.b, parts.lo, .u64), .hi = if (rec.fields.len == 2) try floats.bits(c.b, parts.hi, .u64) else ssa.NONE });
+    }
 }
 
 const Def = @import("../ids.zig").Def;
@@ -259,31 +252,23 @@ const eval = @import("eval.zig");
 pub fn evalAggregate(self: *eval.Frame, dst: eval.Slot, ag: @FieldType(g.Rvalue, "aggregate")) !void {
     const rec = try lookup(self.table, dst.t);
     if (rec.enumeration) |e| return enums.evalAggregate(self, dst, e, ag);
-    if (ag.fields.len != rec.fields.len) return error.InvalidRecord;
     const adt = ag.kind.adt;
     const def = self.ts.get(dst.t).adt;
     if (adt.def != def.def or adt.args != def.args or adt.variant != 0 or adt.active_field != null) return error.InvalidRecord;
-    const fields = try lower.range(g.Operand, self.body.operands, ag.fields);
-    try self.elements.resize(self.a, rec.fields.len);
-    const bits = self.elements.items;
-    var pointers: [2]?@import("memory.zig").Pointer = @splat(null);
-    for (fields, rec.fields, bits, 0..) |op, t, *v, i| {
-        if (@import("places.zig").pointer(self.ts, t)) {
-            if (i >= pointers.len) return error.GapRecordField;
-            const src = try self.pointerOperand(op);
-            if (src.t != t) return error.InvalidField;
-            pointers[i] = try self.mem.readPointer(src.address, 8);
-            try self.consume(op, src);
-            continue;
-        }
-        const val = try self.operand(op);
-        if (val.t != t) return error.InvalidField;
-        v.* = val.bits;
+    try evalFields(self, dst, ag.fields, rec.fields, rec.info.offsets);
+}
+/// An operand may read the destination, so build the value beside it.
+pub fn evalFields(self: *eval.Frame, dst: eval.Slot, ops: g.Range, fields: []const ty.Ty, offsets: []const u64) !void {
+    const operands = try lower.range(g.Operand, self.body.operands, ops);
+    if (operands.len != fields.len) return error.InvalidRecord;
+    const info = try self.shape(dst.t);
+    const temp = try self.mem.alloc(self.a, info.size, info.alignment);
+    for (operands, fields, offsets) |op, t, off| {
+        if (op == .constant and op.constant.ty != t) return error.InvalidField;
+        try self.assign(.{ .t = t, .address = try self.mem.offset(temp, @intCast(off)) }, .{ .use = op });
     }
-    for (rec.fields, rec.info.offsets, 0..) |t, offset, i| {
-        const addr = try self.mem.offset(dst.address, @intCast(offset));
-        if (i < pointers.len and pointers[i] != null) try self.mem.writePointer(addr, 8, pointers[i].?) else try self.write(.{ .address = addr, .t = t }, bits[i]);
-    }
+    try self.mem.copy(dst.address, temp, info.size, info.alignment, true);
+    try self.mem.free(temp);
 }
 
 test "rust.code record field projections preserve both words" {
@@ -337,55 +322,15 @@ pub fn lookup(table: ?*const Table, t: ty.Ty) !Record {
     return (table orelse return error.GapRecordLayout).get(t) orelse error.GapRecordLayout;
 }
 
-pub fn large(ts: ty.Types, table: ?*const Table, t: ty.Ty) !bool {
-    if (ts.tag(t) != .adt) return false;
-    const rec = try lookup(table, t);
-    const info = rec.info;
-    if (rec.enumeration != null or info.size <= 16) return false;
-    if (info.metadata != .none or info.alignment != 8 or info.size != rec.fields.len * 8 or info.size > std.math.maxInt(u24) or rec.fields.len != info.offsets.len) return error.GapRecordLayout;
-    for (rec.fields, info.offsets, 0..) |field, offset, i| {
-        if (offset != 8 * i or (try lower.Integer.of(ts, field)).bits != 64) return error.GapRecordField;
-    }
+/// Every C convention here passes these records by the same rules. Float
+/// members and narrower tails change them per target.
+pub fn wordsOnly(ts: ty.Types, rec: Record) bool {
+    if (rec.info.size != rec.fields.len * 8) return false;
+    for (rec.fields) |field| if (!wordField(ts, field)) return false;
     return true;
 }
 
-pub fn local(c: *C, t: ty.Ty) !V {
-    const info = (try lookup(c.records, t)).info;
-    return c.b.stackAlloc(@intCast(info.size), info.alignment);
-}
 const V = ssa.ValueId;
-pub fn address(c: *C, op: g.Operand) !V {
-    const p = switch (op) {
-        .copy, .move => |p| p,
-        .constant => return error.GapRecordConstant,
-    };
-    return (try c.slot(p)).address(c);
-}
-
-pub fn assignLarge(c: *C, dest: Slot, r: g.Rvalue) !void {
-    const rec = try lookup(c.records, dest.t);
-    const base = try dest.address(c);
-    switch (r) {
-        .use => |op| {
-            if (try c.operandType(op) != dest.t) return error.InvalidAssignment;
-            try @import("arrays.zig").copy(c, dest.t, base, try address(c, op));
-        },
-        .aggregate => |ag| {
-            if (ag.kind != .adt or ag.fields.len != rec.fields.len) return error.InvalidRecord;
-            const adt = ag.kind.adt;
-            const def = c.ts.get(dest.t).adt;
-            if (adt.def != def.def or adt.args != def.args or adt.variant != 0 or adt.active_field != null) return error.InvalidRecord;
-            const fields = try lower.range(g.Operand, c.body.operands, ag.fields);
-            try c.scratch.resize(c.b.allocator, fields.len);
-            for (fields, rec.fields, c.scratch.items) |op, t, *v| {
-                if (try c.operandType(op) != t) return error.InvalidField;
-                v.* = try c.operand(op);
-            }
-            for (c.scratch.items, rec.info.offsets) |v, off| try c.b.store64(base, v, @intCast(off));
-        },
-        else => return error.GapRecordRvalue,
-    }
-}
 test {
     _ = @import("large_oracle.zig");
 }
@@ -433,8 +378,7 @@ test "rust.code C small records enter through registers and stack" {
             try std.testing.expectEqual(code[sub + 3] + 16 + shadow, code[args + lea.len]);
             try std.testing.expectEqualSlices(u8, &.{ 0x49, 0x8b, 0x42, 8 * word }, code[args + lea.len + 1 ..][0..4]);
         };
-        const host = @import("builtin").cpu.arch;
-        inline for (if (host == .aarch64) [_]lower.calls.Target{ .apple_arm64, .aapcs64 } else [_]lower.calls.Target{ .sysv, .win64 }) |target| {
+        inline for (comptime native.callable) |target| {
             var module: ssa.Module = .{};
             const id = try module.addFunction(a, try lower.lowerWith(a, ts, &body, .{ .records = &table, .export_c = true, .target = target }));
             var code = try native.publishAbi(a, &module, target);
@@ -466,18 +410,12 @@ test "rust.code scalar record arguments and returns preserve the field" {
 
 pub fn evalTuple(frame: *eval.Frame, dst: eval.Slot, fields: g.Range) !void {
     if (frame.ts.tag(dst.t) != .tuple) return error.InvalidAssignment;
-    const args = try lower.range(g.Operand, frame.body.operands, fields);
-    const types = frame.ts.items(frame.ts.get(dst.t).tuple.elems);
-    if (args.len != types.len) return error.InvalidAssignment;
-    if (dst.t == ty.Ty.unit) return;
+    if (dst.t == ty.Ty.unit) return if (fields.len == 0) {} else error.InvalidAssignment;
+    const elems = frame.ts.items(frame.ts.get(dst.t).tuple.elems);
+    if (frame.table) |table| if (table.get(dst.t)) |rec| return evalFields(frame, dst, fields, rec.fields, rec.info.offsets);
+    if (elems.len != 2) return error.GapTupleLayout;
     const info = try frame.shape(dst.t);
-    var bits: [2]u128 = undefined;
-    for (args, types, 0..) |op, t, i| {
-        const v = try frame.operand(op);
-        if (v.t != t.term()) return error.InvalidField;
-        bits[i] = v.bits;
-    }
-    for (types, info.offsets, bits) |t, off, v| try frame.write(.{ .address = try frame.mem.offset(dst.address, off), .t = t.term() }, v);
+    try evalFields(frame, dst, fields, &.{ elems[0].term(), elems[1].term() }, &.{ @intCast(info.offsets[0]), @intCast(info.offsets[1]) });
 }
 
 test "rust.code tuple assignments read aliased fields before writing" {

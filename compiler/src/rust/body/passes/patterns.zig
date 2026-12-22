@@ -4,6 +4,7 @@ const std = @import("std");
 const hir = @import("../hir.zig");
 const typed = @import("../typed.zig");
 const ty = @import("../../types/ty.zig");
+const unions = @import("../../ext/types/unions.zig");
 const A = std.mem.Allocator;
 const Error = A.Error || error{
     PatternDepth,
@@ -234,6 +235,7 @@ pub fn flat(m: *Matrix, ts: ty.Types, t: *const typed.Typed, p: hir.Pat, i: usiz
     if (depth > 256) return error.PatternDepth;
     const b = m.b;
     const index = @backingInt(p);
+    if (unions.tested(b, ts, t, p) != null) return error.PatternProduct;
     switch (b.pats[index]) {
         .ref => |x| return flat(m, ts, t, x.pat, i, depth + 1),
         .bind => |x| if (x.sub.unwrap()) |s| return flat(m, ts, t, s, i, depth + 1),
