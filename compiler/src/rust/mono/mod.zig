@@ -229,6 +229,8 @@ pub const Queue = struct {
     records: code.records_api.Table = .empty,
     /// What `represent` answered. The instances with one list of arguments ask the same again and again.
     represented: IdMap(Question, T) = .empty,
+    /// Whether no panic leaves a function, whatever its arguments.
+    quieted: IdMap(Def, bool) = .empty,
     bodies: instancing.Bodies = .{},
     layout: layouts.Cache(*DB.Worker),
 
@@ -522,7 +524,15 @@ pub const Queue = struct {
     pub fn represent(self: *Queue, term: T, args: T) anyerror!T {
         const key: Question = .{ .term = term, .args = if (self.ts.flags(term).has_param) args else T.no_args };
         if (self.represented.get(key)) |known| return known;
-        const t = try self.settled(try witness.represent(self.ts, try self.concrete(term, args)));
+        if (key.args == T.no_args) {
+            const t = try self.settled(try witness.represent(self.ts, try self.concrete(term, T.no_args)));
+            try self.represented.put(self.a, key, t);
+            return t;
+        }
+        // Many bodies and arguments come to one type, and only that type decides the rest.
+        const closed = try fold.subst(self.ts, term, args);
+        if (self.ts.flags(closed).has_param) return error.GapOpenInstance;
+        const t = try self.represent(closed, T.no_args);
         try self.represented.put(self.a, key, t);
         return t;
     }
@@ -1158,12 +1168,14 @@ pub const Queue = struct {
     pub fn quiet(self: *Queue, callee: T) !bool {
         const sig = switch (self.ts.get(callee)) {
             .fn_ptr => |p| p.sig,
-            .fn_def => |f| blk: {
+            .fn_def => |f| {
                 if (f.def.crate >= self.q.db.crates.len) return false;
+                if (self.quieted.get(f.def)) |known| return known;
                 const kind = self.q.kind(f.def);
-                if (kind != .fn_ and kind != .assoc_fn) return false;
-                if (has(self.q, f.def, "rustc_nounwind")) return true;
-                break :blk (try self.q.signature(f.def)).sig;
+                const held = (kind == .fn_ or kind == .assoc_fn) and
+                    (has(self.q, f.def, "rustc_nounwind") or self.c.holds(self.ts.get((try self.q.signature(f.def)).sig).sig.abi));
+                try self.quieted.put(self.a, f.def, held);
+                return held;
             },
             else => return false,
         };
