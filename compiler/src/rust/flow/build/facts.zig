@@ -9,7 +9,9 @@ const g = @import("../graph.zig");
 pub const Behavior = enum { copy, move, drop };
 pub const Variant = struct { def: ids.Def, tag: ?ty.Ty, elems: ty.List };
 const Constructor = struct { index: u32, count: usize, owner: ids.Def };
+pub const Destructors = std.AutoHashMapUnmanaged(ty.Ty, void);
 pub const Facts = struct {
+    destructors: Destructors = .empty,
     deref: [2]?ids.Def = .{ null, null },
     projected: std.AutoHashMapUnmanaged(ids.Def, ty.Mutability) = .empty,
     context: ?ty.Ty = null,
@@ -128,7 +130,9 @@ pub const Facts = struct {
                 if (needs) {
                     const adt = ts.get(v).adt;
                     const info = try solver.q.adt(adt.def);
-                    if (info.kind == .struct_ and !info.flags.owned_box and !info.flags.manually_drop and try solver.selectImpl(solver.q.lang(.drop).?, args) == null) {
+                    if (!info.flags.owned_box and try solver.selectImpl(solver.q.lang(.drop).?, args) != null) {
+                        try f.destructors.put(solver.table.a, v, {});
+                    } else if (info.kind == .struct_ and !info.flags.owned_box and !info.flags.manually_drop) {
                         const fields = info.variants[0].fields;
                         const elems = try solver.table.a.alloc(ty.Arg, fields.len);
                         for (fields, elems) |field, *elem| {

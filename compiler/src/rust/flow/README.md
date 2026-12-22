@@ -70,7 +70,10 @@ The instance builder reruns flow with concrete arguments. Ownership gaps
 distinguish missing language items, unresolved projections and unknown
 generic copy bounds so the ladder can report each cause separately.
 
-Tuple drop flags guard individual leaves. Glue expands supported destructors
+Drop flags guard individual leaves of tuples, structural records and closure
+environments. A consuming call moves the environment into the child graph.
+Moving a field out of a concrete type with a destructor reports E0509.
+Glue expands supported destructors
 and fields on normal and unwind paths. Enums with consecutive implicit
 discriminants switch to the active fields. Array loops share the next index
 with their unwind path. Explicit discriminants and owned pointees remain open.
@@ -80,7 +83,7 @@ and cancellation graphs in that order. The last resume input replaces the
 task context on each poll. The item fixture supplies the opaque definition
 required by the signature query. The names pass and native instance builder
 still need to support that path. Block tests use a closure definition for
-each generator or async block until the names pass supplies those children. Dropping suspended owned values, nested
-futures and loans live across suspension report gaps.
+each generator or async block until the names pass supplies those children.
+Dropping suspended owned values, nested futures and loans live across suspension report gaps.
 Structural validation checks references, ranges, phase and cleanup invariants.
 It cannot prove the semantics of a graph.

@@ -501,6 +501,9 @@ test "rust.flow consuming capture and partial struct move use field drop flags" 
         fn read(_: A, _: []const u8) anyerror![]const u8 {
             return
             \\fn f(x:Pair)->R {let take=move || x; let y=take(); y.0}
+            \\fn invalid(x:Locked)->R {x.0}
+            \\struct Locked(R);
+            \\impl D for Locked {fn release(&mut self){}}
             \\#[lang="sized"] trait S {}
             \\#[lang="copy"] trait C {}
             \\#[lang="drop"] trait D {fn release(&mut self);}
@@ -536,4 +539,9 @@ test "rust.flow consuming capture and partial struct move use field drop flags" 
         }
         try std.testing.expect(calls >= 2);
     }
+    const bad = try rust.body.lower(a, &names, names.children(names.table.root)[1], symbols);
+    const typed = try rust.body.check(a, ts, &q, &bad, .rust2024);
+    const rejected = try rust.flow.runWithItems(a, ts, &q, &bad, &typed, typed.expr_ty[@backingInt(bad.value)], .rust2024, true);
+    try std.testing.expect(rejected == .fault);
+    try std.testing.expectEqual(509, @backingInt(rejected.fault.code));
 }
