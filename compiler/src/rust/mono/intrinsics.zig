@@ -192,6 +192,7 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
     .{ "atomic_fence", Rule{ .atomic = .fence } },
     .{ "atomic_singlethreadfence", Rule{ .atomic = .compiler_fence } },
     .{ "three_way_compare", .three_way },
+    .{ "breakpoint", Rule{ .barrier = .breakpoint } },
     .{ "compare_bytes", Rule{ .symbol = "memcmp" } },
     .{ "arith_offset", Rule{ .binary = .offset } },
     .{ "simd_add", Rule{ .vector = .{ .binary = .add } } },
@@ -257,8 +258,10 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
 /// Operations of one processor, which its vendor's headers and the library declare under these link names.
 const vendor = std.StaticStringMap(Rule).initComptime(rows: {
     const Barrier = @import("../../ir/ssa/mod.zig").Barrier;
-    var out: [Barrier.rows.len]struct { []const u8, Rule } = undefined;
-    for (Barrier.rows, &out) |row, *o| o.* = .{ row.link, .{ .barrier = row.kind } };
+    var out: []const struct { []const u8, Rule } = &.{};
+    for (Barrier.rows) |row| if (row.link) |link| {
+        out = out ++ .{.{ link, Rule{ .barrier = row.kind } }};
+    };
     break :rows out;
 });
 
