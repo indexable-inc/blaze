@@ -1458,6 +1458,15 @@ test "rust.flow a binding around others takes the whole after they have their pa
     });
 }
 
+test "rust.flow a record literal and pattern can number the fields of a tuple struct" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(s:V)->P {P{1:2,0:s}} struct P(V,i32); struct V;", 0 },
+        .{ "fn f(s:V)->(P,V) {(P{1:2,0:s},s)} struct P(V,i32); struct V;", 382 },
+        .{ "fn f(p:P)->V {match p {P{1:2,0:s}=>s,P{0:s,..}=>s}} struct P(V,i32); struct V;", 0 },
+        .{ "fn f(p:P)->V {let P{0:s,1:_}=p; s} struct P(V,i32); struct V;", 0 },
+    });
+}
+
 test "rust.flow a borrowed constant lives forever" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f()->&'static [i32] {const S:&[i32]=&[1,-2]; S}", 0 },
