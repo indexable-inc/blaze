@@ -333,8 +333,10 @@ const Builder = struct {
     pub fn dispatch(s: *Builder, i: usize, d: P, args: g.Range) anyerror!void {
         const item = s.t.resolution[i].item;
         const ft = try s.ts.make(.{ .fn_def = .{ .def = item.def, .args = item.args } });
+        const diverges = s.t.expr_ty[i] == T.never and !s.facts.projected.contains(item.def);
+        const dest = if (diverges) try s.temp(T.never, s.h.expr_origins[i]) else d;
         const next = try s.block();
-        s.finish(.{ .call = .{ .callee = .{ .constant = .{ .ty = ft, .value = .zero_sized } }, .args = args, .dest = d, .target = if (s.t.expr_ty[i] == T.never and !s.facts.projected.contains(item.def)) null else next, .unwind = s.unwind(s.active.items.len) } }, s.h.expr_origins[i]);
+        s.finish(.{ .call = .{ .callee = .{ .constant = .{ .ty = ft, .value = .zero_sized } }, .args = args, .dest = dest, .target = if (diverges) null else next, .unwind = s.unwind(s.active.items.len) } }, s.h.expr_origins[i]);
         s.start(next);
     }
     pub fn rawValue(s: *Builder, e: E, d: P) anyerror!void {
@@ -425,8 +427,10 @@ const Builder = struct {
                     },
                     else => try nominal.indirect(s, v.callee, v.args, r, o),
                 };
+                // The coerced type belongs to the code after the call, which never runs.
+                const dest = if (t == T.never) try s.temp(t, o) else d;
                 const next = try s.block();
-                s.finish(.{ .call = .{ .callee = callee, .args = args, .dest = d, .target = if (t == T.never) null else next, .unwind = s.unwind(s.active.items.len) } }, o);
+                s.finish(.{ .call = .{ .callee = callee, .args = args, .dest = dest, .target = if (t == T.never) null else next, .unwind = s.unwind(s.active.items.len) } }, o);
                 s.start(next);
             },
             .array, .tuple => |v| {

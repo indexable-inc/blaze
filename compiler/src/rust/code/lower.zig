@@ -245,6 +245,7 @@ pub const Context = struct {
     fn assign(c: *Context, p: graph.Place, r: graph.Rvalue) !void {
         const dest = try c.slot(p);
         const b = c.b;
+        if (r == .cast and (r.cast.kind == .transmute or r.cast.kind == .witness)) return values.transmute(c, dest, r.cast.value);
         if (c.ts.tag(dest.t) == .adt) return records_api.assign(c, dest, r);
         if (c.ts.tag(dest.t) == .array) return arrays.assign(c, dest, r);
         if (dest.t != ty.Ty.unit and c.ts.tag(dest.t) == .tuple and r == .use) {
