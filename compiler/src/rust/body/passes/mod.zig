@@ -258,7 +258,7 @@ fn privacy(ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Typed) 
     return null;
 }
 
-pub fn run(a: A, ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Typed) !?Fault {
+fn run(a: A, ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Typed) !?Fault {
     return checked(&.{ .a = a, .ts = ts, .q = q, .b = b }, t);
 }
 
