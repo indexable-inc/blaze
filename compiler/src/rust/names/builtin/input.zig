@@ -12,7 +12,9 @@ const Tokens = tokens.Tokens;
 const A = std.mem.Allocator;
 const Input = union(enum) { format: format.Input, assembly: assembly.Input };
 pub const Included = struct { file: Str, source: Str };
+const Diagnostic = struct { owner: ids.Crate, name: ids.Symbol };
 pub const State = struct {
+    legacy: std.AutoHashMapUnmanaged(Diagnostic, ids.Def) = .empty,
     attributes: @import("attributes.zig").State = .{},
     lines: std.AutoHashMapUnmanaged(ids.Buffer, []const u32) = .empty,
     files: std.AutoHashMapUnmanaged(ids.Buffer, Included) = .empty,
@@ -94,6 +96,20 @@ pub fn lang(c: *const Crate, h: *const Crate, word: []const u8) ?ids.Def {
     return null;
 }
 
+fn legacyPanic(c: *Crate, h: *const Crate, v: tt.View, key: []const u8, start: u32, end: u32) !Tokens {
+    const name = try c.intern(key);
+    const id: Diagnostic = .{ .owner = h.options.id, .name = name };
+    const d = c.builtins.legacy.get(id) orelse blk: {
+        for (h.diagnosticItems()) |item| {
+            if (item.name != name or h.row(item.def).kind != .macro) continue;
+            try c.builtins.legacy.put(c.a, id, item.def);
+            break :blk item.def;
+        }
+        return error.MissingEditionPanic;
+    };
+    return @import("../collect.zig").declarative(c, d, v, start, end);
+}
+
 pub fn expand(c: *Crate, h: *const Crate, scope: ids.Def, p: Place, key: anytype, start: u32, end: u32, target: ids.Buffer) !Tokens {
     const v = c.view(p.buffer);
     var b: Builder = .{ .c = c, .v = v, .target = target };
@@ -111,6 +127,18 @@ pub fn expand(c: *Crate, h: *const Crate, scope: ids.Def, p: Place, key: anytype
         },
         .format_args, .format_args_nl, .const_format_args => try b.input(start, .{ .format = try formatted(c, scope, v, start, end, key == .format_args_nl) }),
         .assert, .core_panic, .std_panic, .unreachable_ => {
+            // Use the invocation's edition, even when the message tokens
+            // were forwarded from a different edition by a macro.
+            const edition = v.tokens.editionAt(@backingInt(c.ast(p.buffer).token(p.node)));
+            if (edition == .rust2015 or edition == .rust2018) {
+                const diagnostic: ?Str = switch (key) {
+                    .core_panic => "core_panic_2015_macro",
+                    .std_panic => "std_panic_2015_macro",
+                    .unreachable_ => "unreachable_2015_macro",
+                    else => null,
+                };
+                if (diagnostic) |item| return legacyPanic(c, h, v, item, start, end);
+            }
             var msg = start;
             if (key == .assert) {
                 if (start >= end) return error.MissingPredicate;
@@ -379,4 +407,29 @@ pub fn location(c: *Crate, buf: ids.Buffer, at: u32, name: Str) !Str {
     }
     const n = if (std.mem.eql(u8, name, "line")) lo else 1 + try std.unicode.utf8CountCodepoints(loc.source[indices[lo - 1]..byte_pos]);
     return std.fmt.allocPrint(c.a, "{d}", .{n});
+}
+
+test "rust.builtin panic payloads obey the call edition and diagnostic identity" {
+    const fixture = struct {
+        fn read(_: A, _: Str) anyerror!Str {
+            return
+            \\#[rustc_builtin_macro(std_panic)] pub macro stop($t:tt){}
+            \\#[rustc_diagnostic_item="std_panic_2015_macro"] pub macro old($x:expr){$x}
+            \\#[lang="panic_fmt"] fn report(x:&str)->!{loop{}}
+            \\fn f(s:&str){stop!(s);stop!("literal {absent}");}
+            ;
+        }
+    };
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const syms = try a.create(tt.Symbols);
+    try syms.init(a);
+    defer syms.deinit();
+    for ([_]ids.Edition{ .rust2018, .rust2021 }) |edition| {
+        const c = try @import("../crate.zig").build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = "lib.rs", .read = fixture.read, .edition = edition });
+        try t.expectEqual(@as(usize, if (edition == .rust2018) 0 else 2), c.faults().len);
+        try t.expectEqual(@as(usize, if (edition == .rust2018) 0 else 1), c.builtins.inputs.count());
+    }
 }
