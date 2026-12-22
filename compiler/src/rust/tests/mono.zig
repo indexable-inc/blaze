@@ -90,6 +90,7 @@ test "rust.mono recursion, repeated demands, scalar data and named failures" {
         .{ "const fn value()->i32{21} const fn nested()->i32{value()} const K:i32=nested(); fn leaf()->i32{ K }", 2 },
         .{ "fn length(_: &str)->i32{37} fn leaf()->i32{length(\"a\\nb\")}", 3 },
         .{ "mod local { #[unsafe(no_mangle)] pub extern \"C\" fn handle(x:i32)->i32{x} } unsafe extern \"C\" { #[link_name=\"handle\"] fn request(x:i32)->i32; } fn leaf()->i32 { unsafe { request(37) } }", 3 },
+        .{ "mod local { #[unsafe(no_mangle)] pub extern \"C\" fn handle(x:i32)->i32{x} } unsafe extern \"C\" { fn handle(x:i32)->i32; } fn leaf()->i32 { let f = handle as unsafe extern \"C\" fn(i32)->i32; unsafe { f(37) } }", 3 },
         .{ "mod local { #[unsafe(no_mangle)] #[unsafe(export_name=\"handle\")] pub extern \"C\" fn other(x:i32)->i32{x} } unsafe extern \"C\" { #[link_name=\"handle\"] fn request(x:i32)->i32; } fn leaf()->i32 { unsafe { request(37) } }", 3 },
         .{ "mod provider { #[rustc_std_internal_symbol] pub unsafe fn work(x:i32)->i32{x} } unsafe extern \"Rust\" { #[rustc_std_internal_symbol] fn work(x:i32)->i32; } fn leaf()->i32 { unsafe { work(37) } }", 3 },
         .{ "#[lang=\"drop\"] trait D{} #[lang=\"drop_glue\"] fn drop_glue<T>(_: &mut T) {} #[lang=\"copy\"] trait C{} struct One(i32); mod provider { #[rustc_std_internal_symbol] pub unsafe extern \"C\" fn __rdl_work(x:i32)->i32{x} } unsafe extern \"Rust\" { #[rustc_std_internal_symbol] fn __rust_work(x:One)->i32; } fn leaf()->i32 { unsafe { __rust_work(One(37)) } }", 4 },

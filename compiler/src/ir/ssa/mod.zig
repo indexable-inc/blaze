@@ -248,6 +248,7 @@ pub const Function = struct {
 pub const VtableEntry = struct { rodata_offset: u32, callee: FnId };
 
 /// An external symbol is spelled `library!name`, or `name` for the platform's own libraries.
+/// A name that has a `!` itself is spelled `!name`.
 /// `?` at the end marks one that may be absent: its address is then zero.
 /// Both are part of the spelling so that interning, cache keys and images cannot lose it.
 pub const Import = struct {
@@ -260,8 +261,8 @@ pub const Import = struct {
         if (text.len == 0 or std.mem.findScalar(u8, text, 0) != null) return error.InvalidSymbol;
         const weak = text.len != symbol.len;
         const at = std.mem.findScalar(u8, text, '!') orelse return .{ .name = text, .weak = weak };
-        if (at == 0 or at + 1 == text.len) return error.InvalidSymbol;
-        return .{ .library = text[0..at], .name = text[at + 1 ..], .weak = weak };
+        if (at + 1 == text.len) return error.InvalidSymbol;
+        return .{ .library = if (at == 0) null else text[0..at], .name = text[at + 1 ..], .weak = weak };
     }
 
     /// A bare name stands for a library that nobody found. Code can call it, and no macOS image can load it.
@@ -338,7 +339,7 @@ pub const Section = struct {
     }
 
     /// Mach-O's numbers.
-    pub const Kind = enum(u8) { regular = 0, cstring_literals = 2, @"4byte_literals" = 3, @"8byte_literals" = 4, literal_pointers = 5, @"16byte_literals" = 14, coalesced = 11 };
+    pub const Kind = enum(u8) { regular = 0, cstring_literals = 2, @"4byte_literals" = 3, @"8byte_literals" = 4, literal_pointers = 5, mod_term_funcs = 10, @"16byte_literals" = 14, coalesced = 11 };
 };
 
 /// What each thread's copy of a thread-local starts as.

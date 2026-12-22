@@ -58,10 +58,13 @@ fn parse(os: Os, text: S) error{GapLinkSection}!Spec {
                 return .{ .start = .{} };
             }
             const text_segment = std.mem.eql(u8, segment, "__TEXT");
-            if (!text_segment and !std.mem.eql(u8, segment, "__DATA")) return error.GapLinkSection;
+            // The other segments with such names are the system's.
+            if (!text_segment and !std.mem.eql(u8, segment, "__DATA") and std.mem.startsWith(u8, segment, "__")) return error.GapLinkSection;
             // Sections that the compiler or the loader fills, and code.
-            for ([_]S{ "__text", "__data", "__bss", "__got", "__mod_term_func", "__thread_vars", "__thread_data", "__thread_bss", "__unwind_info", "__eh_frame" }) |own| if (std.mem.eql(u8, name, own)) return error.GapLinkSection;
-            return .{ .data = .{ .segment = segment, .name = name, .kind = if (kind.len == 0) .regular else std.meta.stringToEnum(Kind, kind) orelse return error.GapLinkSection } };
+            for ([_]S{ "__text", "__data", "__bss", "__got", "__thread_vars", "__thread_data", "__thread_bss", "__unwind_info", "__eh_frame" }) |own| if (std.mem.eql(u8, name, own)) return error.GapLinkSection;
+            // The loader of macOS 27 calls none of these on arm64, also for rustc's programs: they are data.
+            const usual: Kind = if (std.mem.eql(u8, name, "__mod_term_func")) .mod_term_funcs else .regular;
+            return .{ .data = .{ .segment = segment, .name = name, .kind = if (kind.len == 0) usual else std.meta.stringToEnum(Kind, kind) orelse return error.GapLinkSection } };
         },
         .linux => {
             const init = ".init_array";
@@ -364,7 +367,9 @@ test "rust.mono sections are read as each system's linker reads them" {
         .{ .os = .macos, .text = "__DATA,__mod_init_func,mod_init_funcs", .name = "" },
         .{ .os = .macos, .text = "__DATA, __list , regular , no_dead_strip", .name = "__list" },
         .{ .os = .macos, .text = "__DATA,__list,mod_init_funcs", .name = null },
-        .{ .os = .macos, .text = "__DATA,__mod_term_func", .name = null },
+        .{ .os = .macos, .text = "__DATA,__mod_term_func", .name = "__mod_term_func" },
+        .{ .os = .macos, .text = ".defmt,end.VERSION", .name = "end.VERSION" },
+        .{ .os = .macos, .text = "__DATA_CONST,__list", .name = null },
         .{ .os = .macos, .text = "__DATA,a_name_with_17_ch", .name = null },
         .{ .os = .macos, .text = "__TEXT,__text", .name = null },
         .{ .os = .macos, .text = ".init_array", .name = null },

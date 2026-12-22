@@ -54,6 +54,21 @@ pub fn expectProgramIn(edition: @import("../ids.zig").Edition, prefix: []const u
     try std.testing.expectEqual(expected, run());
 }
 
+/// `src` uses the crate `dep`.
+pub fn expectAcross(dep: []const u8, src: []const u8, editions: [2]@import("../ids.zig").Edition, expected: i32) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var s = try @import("../session.zig").Session.init(a, &.{});
+    var product: mono.Product = .{ .cfg = &.{.{ .key = "target_has_atomic", .value = "128" }} };
+    errdefer std.debug.print("{t} {t}: {s} fault {?s}\n", .{ editions[0], editions[1], src, product.fault });
+    const macros = try compile.add(&s, dep, &product, editions[0], &.{});
+    try compile.onTop(a, &s, src, null, &product, editions[1], &.{.{ .name = "dep", .crate = macros }});
+    var code = try @import("../code/native_test.zig").publish(a, &product.module);
+    defer code.deinit();
+    try std.testing.expectEqual(expected, (try code.getFn(*const fn () callconv(.c) i32, 0))());
+}
+
 test "rust.code reify a function item from a lowered source program" {
     try expectSource("fn leaf()->i32 {37} fn f()->i32{let p:fn()->i32=leaf; p()}", 37);
     try expectSource("#[lang=\"copy\"] trait Duplicable {} #[lang=\"drop\"] trait Dispose {} struct Table{call:unsafe fn()->i32,at:*const ()} fn leaf()->i32{37} const T:Table=Table{call:leaf,at:leaf as fn()->i32 as *const ()}; fn f()->i32{let t=&T; let p=leaf as fn()->i32 as *const (); if t.at==p {unsafe{(t.call)()}} else {0}}", 37);
@@ -333,7 +348,9 @@ test "rust.code statics lie in the sections they name, and start functions run b
         .{ asm_ ++ "global_asm!(\".weak _other\"); unsafe fn run()->i32{ 0 }", 0, error.GapAssembly },
         .{ "#[used] #[unsafe(link_section=\"__TEXT,__words\")] static A: (i32, i32) = (30, 7); unsafe fn run()->i32{ A.0 + A.1 }", 37, null },
         .{ "#[used] #[unsafe(link_section=\"__TEXT,__words\")] static A: &i32 = &7; unsafe fn run()->i32{ 0 }", 0, error.GapLinkSection },
-        .{ "#[used] #[unsafe(link_section=\"__DATA,__mod_term_func\")] static A: fn() = a; fn a() {} unsafe fn run()->i32{ 0 }", 0, error.GapLinkSection },
+        // rustc's program does not call it either.
+        .{ "static mut N: i32 = 37; #[used] #[unsafe(link_section=\"__DATA,__mod_term_func\")] static A: fn() = a; fn a() { unsafe { N = 0; } } unsafe fn run()->i32{ N }", 37, null },
+        .{ "#[unsafe(link_section=\".own,end.X\")] static mut A: i32 = 30; #[unsafe(link_section=\".own,end.X\")] static B: i32 = 7; unsafe extern \"C\" { #[link_name=\"\\x01section$start$.own$end.X\"] static FIRST: i32; } unsafe fn run()->i32{ A = A + 0; if &raw const FIRST as usize == &raw const A as usize { A + B } else { 0 } }", 37, null },
         .{ "#[unsafe(link_section=\"__DATA,__code\")] fn a() {} unsafe fn run()->i32{ a(); 0 }", 0, error.GapLinkSection },
     }) |case| {
         var arena = std.heap.ArenaAllocator.init(t.allocator);
