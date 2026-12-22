@@ -13,11 +13,11 @@ library=$HOME/.blaze/library/$(sed -nE 's/.*"library", "([0-9a-f]{64})".*/\1/p' 
 jobs=--jobs=${JOBS:-6}
 export PATH="$here/tools/bin:$HOME/.local/zig:$PATH"
 rm -rf "$out/before"; mkdir "$out/before"
-for f in score names items bodies flow; do [ ! -f "$out/$f" ] || mv "$out/$f" "$out/before/"; done
+for f in score names items bodies flow code; do [ ! -f "$out/$f" ] || mv "$out/$f" "$out/before/"; done
 cd "$here/compiler"
-{ git log -1 --format='%h %cd %s'; zig build ladder -- --score ${ALL:+--all} "$jobs" 2>&1; } | tee "$out/score"
-ladder=$(ls -t .zig-cache/o/*/blaze-ladder | head -1)
-for rung in names items bodies flow; do
+{ git log -1 --format='%h %cd %s'; zig build ladder-score 2>&1; zig-out/bin/blaze-ladder --score ${ALL:+--all} "$jobs" 2>&1; } | tee "$out/score"
+ladder=zig-out/bin/blaze-ladder
+for rung in names items bodies flow code; do
     code=0
     "$ladder" "$library" --rung=$rung "$jobs" --top=400 > "$out/$rung" 2>&1 || code=$?
     [ $code -le 1 ] || { echo "$rung stopped with exit $code:"; tail -3 "$out/$rung"; } | tee -a "$out/score"

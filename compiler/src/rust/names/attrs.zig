@@ -45,19 +45,20 @@ pub fn read(c: *Crate, place: Place, list: tree.List) !?Attrs {
 
 pub fn readIn(c: *Crate, place: Place, list: tree.List, scope: ?ids.Def, gate: ?*?builtin_attrs.Gate) !?Attrs {
     if (list.len == 0) return Attrs{};
+    const mark = c.scratch.mark();
+    defer c.scratch.rewind(mark);
+    const temp = c.scratch.allocator();
     const t = &c.buffers.items[@backingInt(place.buffer)].tree;
     const v = c.view(place.buffer);
     var places: std.ArrayList(Place) = .empty;
-    defer places.deinit(c.a);
-    try places.ensureTotalCapacityPrecise(c.a, list.len);
+    try places.ensureTotalCapacity(temp, list.len);
     var ranges: std.ArrayList(cfg.Range) = .empty;
-    defer ranges.deinit(c.a);
     for (0..list.len) |i| {
         // Re-fetch extra after each insertion of generated nodes.
         const n = t.list(list)[i];
         const at: Place = .{ .buffer = place.buffer, .node = n };
         if (t.tag(n) == .doc) {
-            try places.append(c.a, at);
+            try places.append(temp, at);
             continue;
         }
         if (t.tag(n) != .attr) {
@@ -71,7 +72,7 @@ pub fn readIn(c: *Crate, place: Place, list: tree.List, scope: ?ids.Def, gate: ?
             const name = v.word(start);
             if (eq(name, "cfg") or eq(name, "cfg_attr")) {
                 ranges.clearRetainingCapacity();
-                const keep = cfg.appendActive(c.a, v, start, @backingInt(attr.args.end), c.options.cfg, &ranges) catch |err| {
+                const keep = cfg.appendActive(temp, v, start, @backingInt(attr.args.end), c.options.cfg, &ranges) catch |err| {
                     switch (err) {
                         error.OutOfMemory => return error.OutOfMemory,
                         error.InvalidCfg, error.InvalidCfgVersion => try c.fault(at, .invalid_attribute, name),
@@ -90,30 +91,28 @@ pub fn readIn(c: *Crate, place: Place, list: tree.List, scope: ?ids.Def, gate: ?
                                 continue;
                             },
                         };
-                        try places.append(c.a, .{ .buffer = place.buffer, .node = node });
+                        try places.append(temp, .{ .buffer = place.buffer, .node = node });
                     }
                     continue;
                 }
             }
         }
-        try places.append(c.a, at);
+        try places.append(temp, at);
     }
     // Resolve once, but delay attribute effects until all guards hold.
     var small: [8]?builtin_attrs.Resolved = undefined;
-    const resolved = if (places.items.len <= small.len) small[0..places.items.len] else try c.a.alloc(?builtin_attrs.Resolved, places.items.len);
-    defer if (resolved.len > small.len) c.a.free(resolved);
+    const resolved = if (places.items.len <= small.len) small[0..places.items.len] else try temp.alloc(?builtin_attrs.Resolved, places.items.len);
     if (gate) |out_gate| {
         out_gate.* = try builtin_attrs.guard(c, scope.?, places.items, resolved);
         if (out_gate.* != null) return null;
     }
     var helpers: std.AutoHashMapUnmanaged(ids.Symbol, void) = .empty;
-    defer helpers.deinit(c.a);
     var out: Attrs = .{};
     for (places.items, 0..) |at, i| {
         if (t.tag(at.node) == .doc) continue;
         if (c.provided.count() != 0) {
             if (c.provided.get(at)) |proc| {
-                if (proc.derive_helpers) |names| for (names) |name| try helpers.put(c.a, name, {});
+                if (proc.derive_helpers) |names| for (names) |name| try helpers.put(temp, name, {});
                 continue;
             }
             if (helpers.count() != 0) {
@@ -128,8 +127,23 @@ pub fn readIn(c: *Crate, place: Place, list: tree.List, scope: ?ids.Def, gate: ?
         };
         try inspect(c, t, v, place, at, &out);
     }
-    out.places = try places.toOwnedSlice(c.a);
+    out.places = try c.a.dupe(Place, places.items);
     return out;
+}
+
+/// About how many attributes `synthetic` can add to this tree: a reservation, not a limit.
+pub fn conditional(t: *const tree.Tree, v: tt.View) usize {
+    var n: usize = 0;
+    const tags = t.rows.items(.tag);
+    var at: usize = 0;
+    while (std.mem.findScalarPos(tree.Tag, tags, at, .attr)) |i| {
+        at = i + 1;
+        const x = t.as(.attr, @fromBackingInt(@as(u32, @intCast(i))));
+        const path = t.as(.path, x.path);
+        if (path.segments.len != 1 or !eq(v.word(@backingInt(t.token(t.list(path.segments)[0]))), "cfg_attr")) continue;
+        n += std.mem.countScalar(@import("../syntax/tokens.zig").Tag, v.tokens.tags[@backingInt(x.args.start)..@backingInt(x.args.end)], .comma);
+    }
+    return n;
 }
 
 fn synthetic(a: A, t: *tree.Tree, v: tt.View, inner: @FieldType(Attr, "inner"), r: cfg.Range) !Index {
@@ -472,7 +486,7 @@ test "rust.names forwarded meta and literal fragments in conditional attributes"
 // Macro imports need the completed item scope. Literal attributes remain
 // available during collection, including for builtins used by item macros.
 pub fn finish(c: *Crate, d: ids.Def) !void {
-    const m = &c.metadata.items[d.index];
+    const m = c.metadata.items[d.index];
     if (!m.deferred) return;
     m.deferred = false;
     for (m.places) |at| {
