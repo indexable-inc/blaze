@@ -228,6 +228,46 @@ test "rust.code a type's identity does not depend on what else a build holds" {
     try std.testing.expectEqual(ids[0], ids[1]);
 }
 
+test "rust.code places of fields, counts, masks, boxes and caught panics" {
+    const dispatch = @import("../programs.zig");
+    const prelude =
+        \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {}
+        \\#[rustc_intrinsic] #[lang="offset_of"] const fn offset_of<T:PointeeSized>(variant:u32,field:u32)->usize;
+        \\#[rustc_intrinsic] const fn variant_count<T>()->usize;
+        \\#[rustc_intrinsic] const fn blaze_int_cast<S,D>(x:S)->D;
+        \\#[rustc_intrinsic] fn ptr_mask<T>(p:*const T,mask:usize)->*const T;
+        \\#[rustc_intrinsic] unsafe fn nontemporal_store<T>(p:*mut T,v:T);
+        \\#[rustc_intrinsic] unsafe fn fadd_fast<T>(a:T,b:T)->T;
+        \\#[rustc_intrinsic] unsafe fn catch_unwind<D>(f:unsafe fn(*mut D),d:*mut D,c:unsafe fn(*mut D,*mut u8))->bool;
+        \\struct Hold<T>(*mut T); #[rustc_intrinsic] fn write_box_via_move<T>(b:Hold<T>,x:T)->Hold<T>;
+        \\#[repr(C)] struct In{a:u8,b:(u32,)} #[repr(C)] struct Out<T>{x:u16,y:T,z:In} union Any{a:u8,b:u64} enum Three{A,B(u8),C} enum Void{} struct Trio(u64,u64,i32);
+        \\const fn at<T>()->usize{const{builtin # offset_of(Out<T>,z)}}
+        \\unsafe fn run(p:*mut i32){unsafe{*p=37;}} unsafe fn caught(p:*mut i32,_:*mut u8){unsafe{*p=1;}}
+        \\
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var failed: usize = 0;
+    for ([_][]const u8{
+        "if (builtin # offset_of(Out<u64>,y))==8&&(builtin # offset_of(Out<u64>,z.b.0))==20&&(builtin # offset_of(Any,b))==0 {37} else {0}",
+        "const K:usize=at::<u64>()*10+at::<u8>(); (K-127) as i32",
+        "if variant_count::<Three>()==3&&variant_count::<Void>()==0&&variant_count::<Trio>()==1&&variant_count::<u8>()==0 {37} else {0}",
+        "if blaze_int_cast::<i8,u32>(-1)==0xffffffff&&blaze_int_cast::<u64,u8>(0x125)==37&&blaze_int_cast::<i32,i128>(-2)== -2 {37} else {0}",
+        "let x=37u64; let p=(&raw const x as usize+3) as *const u8; *(ptr_mask(p,!7) as *const u64) as i32",
+        "let mut x=0; nontemporal_store(&raw mut x,37); x",
+        "fadd_fast(30.5f64,6.5) as i32",
+        "let mut t=Trio(0,0,0); let b=write_box_via_move(Hold(&raw mut t),Trio(1,2,37)); (*b.0).2",
+        "let mut n=0; if catch_unwind(run,&raw mut n,caught) {0} else {n}",
+    }) |case| {
+        dispatch.expectSource(try std.mem.concat(a, u8, &.{ prelude, "fn f()->i32{unsafe{", case, "}}" }), 37) catch |err| {
+            std.debug.print("case {t}: {s}\n", .{ err, case });
+            failed += 1;
+        };
+    }
+    try std.testing.expectEqual(0, failed);
+}
+
 test "rust.code refuses the filled values that rustc refuses" {
     const mono = @import("../../mono/mod.zig");
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
