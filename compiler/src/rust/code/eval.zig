@@ -545,8 +545,10 @@ pub const Frame = struct {
                 .switch_int => |s| blk: {
                     const v = try self.operand(s.value);
                     const int = try Int.of(self.ts, s.ty);
+                    const names: ?enums.Enum = if (s.names == .variants) try enums.get(self.table, (try self.place(try enums.subject(self.body, block, s.value))).t) else null;
                     for (try range(graph.Target, self.body.targets, s.targets)) |target| {
-                        if (v.bits == (target.value & int.mask())) break :blk target.block;
+                        const value = if (names) |e| try e.value(target.value) else target.value;
+                        if (v.bits == (value & int.mask())) break :blk target.block;
                     }
                     break :blk s.otherwise orelse return error.UnreachableExecuted;
                 },
