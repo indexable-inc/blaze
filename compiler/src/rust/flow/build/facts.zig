@@ -59,7 +59,13 @@ pub const Facts = struct {
                     break :blk try f.classify(solver, concrete, depth + 1) orelse return null;
                 if (alias.kind != .projection or !ts.flags(v).has_param) return null;
                 const copy = solver.q.lang(.copy) orelse return null;
-                break :blk switch ((try solver.require(copy, v)).status) {
+                // A projection on an abstract receiver can only be copied
+                // using evidence from the caller or associated item bounds.
+                const args = ts.items(alias.args);
+                if (args.len == 0 or ts.tag(args[0].term()) != .param) return null;
+                const goal = try solver.traitGoal(copy, try ts.list(&.{.of(.ty, v)}));
+                const proof = try @import("../../types/solve/bounds.zig").search(solver, goal, v) orelse break :blk .drop;
+                break :blk switch (proof.status) {
                     .yes => .copy,
                     .no => .drop,
                     .ambiguous, .overflow => return null,
