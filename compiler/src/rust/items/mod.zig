@@ -119,6 +119,7 @@ pub fn Database(comptime Names: type) type {
         pub const Above = struct {
             checked: *const fn (*Worker, Def) Error!query.Stored,
             closures: *const fn (*Worker, Def) Error![]const @import("signature.zig").Closure,
+            revealed: *const fn (*Worker, Def) Error!ty.Ty,
             /// The value of a constant that a type names, for arguments without regions and inference variables.
             constant: *const fn (*Worker, Def, ty.Term) A.Error!query.Answer,
             /// Whether a constant's value owes no drop and no shared reference can write to it.
@@ -302,6 +303,9 @@ pub fn Database(comptime Names: type) type {
             }
             pub fn held(q: *Q, d: Def) Error!ty.List {
                 return (try cache.ask(q, d, .held, ty.List, @import("signature.zig").held)).*;
+            }
+            pub fn revealed(q: *Q, d: Def) Error!ty.Ty {
+                return (try cache.ask(q, d, .revealed, ty.Ty, @import("signature.zig").revealed)).*;
             }
             pub fn adt(q: *Q, d: Def) Error!*const query.Adt {
                 return (try cache.ask(q, d, .adt, query.Adt, @import("data.zig").adt));

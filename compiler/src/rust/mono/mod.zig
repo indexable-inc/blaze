@@ -137,53 +137,21 @@ const Reveal = struct {
         const query = @import("../types/query.zig");
         const owner = query.definer(s.q, alias.def) orelse return error.GapOpaqueDefinition;
         if (s.q.kind(owner) == .type_alias) {
-            var known: ?T = null;
-            for (s.q.opaqueOwners(owner)) |d| {
-                const value = try self.visit(try self.aliased(d, alias.def, alias.args));
-                if (known) |k| if (k != value) return error.GapOpaqueInstantiation;
-                known = value;
-            }
-            return known orelse error.GapOpaqueDefinition;
-        }
-        // The impl that `Self` selects declares its own.
-        if (s.q.parent(owner)) |p| if (s.q.kind(p) == .trait) return error.GapTraitOpaque;
-        switch (s.q.kind(owner)) {
-            .fn_, .assoc_fn => {},
+            for (s.q.opaqueOwners(owner)) |d| _ = try s.checkedBody(d);
+        } else switch (s.q.kind(owner)) {
+            // The impl that `Self` selects declares its own.
+            .fn_, .assoc_fn => {
+                if (s.q.parent(owner)) |p| if (s.q.kind(p) == .trait) return error.GapTraitOpaque;
+                _ = try s.checkedBody(owner);
+            },
             else => return error.GapOpaqueDefinition,
         }
-        return self.visit(try fold.subst(s.ts, (try valueOf(s, owner, alias.def)).ty, alias.args));
-    }
-
-    fn valueOf(s: *Queue, owner: Def, def: Def) !typed_tree.Opaque {
-        for ((try s.checkedBody(owner)).body.t.opaque_defs) |found| if (found.def == def) return found;
-        return error.GapOpaqueDefinition;
-    }
-
-    /// The value that `owner` gives the opaque type `def` of an alias. It is in the parameters of `owner`,
-    /// and the names that `owner` gave the alias's own say which of `args` each is.
-    fn aliased(self: *Reveal, owner: Def, def: Def, args: tys.List) !T {
-        const s = self.queue;
-        const found = try valueOf(s, owner, def);
-        const named = s.ts.items(found.args orelse return error.GapOpaqueDefinition);
-        const given = s.ts.items(args);
-        if (named.len != given.len) return error.GapOpaqueDefinition;
-        const generics = try s.q.generics(owner);
-        const own = s.ts.items(try s.q.identity(owner));
-        if (own.len != generics.count()) return error.GapOpaqueDefinition;
-        const out = try s.a.alloc(tys.Arg, own.len);
-        for (out, own) |*slot, param| {
-            // The body's check refused a value with a parameter that the alias does not name, so this one is not in it.
-            slot.* = if (param.sort == .region) .of(.region, .re_erased) else param;
-            if (param.sort != .region) for (named, given) |name, arg| if (name.term() == param.term()) {
-                slot.* = arg;
-            };
-        }
-        return fold.subst(s.ts, found.ty, try s.ts.list(out));
+        return self.visit(try fold.subst(s.ts, try bodies.stored.reveal(s.q, alias.def), alias.args));
     }
 };
 
 /// What item queries ask of the parts above them.
-pub const above: DB.Above = .{ .checked = &bodies.stored.compute, .closures = &bodies.stored.closures, .constant = &constantOf, .inert = &@import("../flow/build/promote.zig").inertConstant };
+pub const above: DB.Above = .{ .checked = &bodies.stored.compute, .closures = &bodies.stored.closures, .revealed = &bodies.stored.revealed, .constant = &constantOf, .inert = &@import("../flow/build/promote.zig").inertConstant };
 
 fn constantOf(q: *DB.Worker, d: Def, args: T) A.Error!Answer {
     return (Queue.evaluator(q) catch return error.OutOfMemory).constant(d, args);
