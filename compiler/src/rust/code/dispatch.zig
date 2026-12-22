@@ -195,7 +195,7 @@ pub fn assertion(c: *lower.Context, block: g.Block, check: @FieldType(g.Terminat
         .bounds => |x| &.{ x.len, x.index },
         .misaligned => |x| &.{ x.required, x.found },
         .invalid_enum => |x| &.{x},
-        .overflow, .overflow_neg, .div_by_zero, .rem_by_zero, .null_pointer, .resumed_after_return, .resumed_after_panic, .resumed_after_drop => &.{},
+        .overflow, .overflow_neg, .div_by_zero, .rem_by_zero, .null_pointer, .resumed => &.{},
     };
     if (sig.abi != .empty or sig.flags.variadic or types.len != args.len + 1 or types[args.len].sort != .ty or types[args.len].term() != ty.Ty.never) return error.InvalidAssertSignature;
     if (try c.operandType(check.cond) != ty.Ty.bool) return error.InvalidAssertCondition;

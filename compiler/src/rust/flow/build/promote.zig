@@ -359,7 +359,7 @@ fn Search(comptime S: type) type {
                     break :blk try w.adjusted(b.tail.unwrap() orelse break :blk false, next);
                 },
                 .closure => |cl| ts.tag(w.t.expr_ty[i]) == .closure and w.t.closures[w.facts.closures.get(cl.def) orelse return error.GapClosureInfo].captures.len == 0,
-                .local, .assign, .assign_op, .assign_pat, .if_, .let_, .match, .loop, .break_, .continue_, .return_, .become_, .pin_mut, .task_context, .yield_, .format, .asm_, .use_temp, .inline_for, .member, .downcast, .zero_sized, .err => false,
+                .local, .assign, .assign_op, .assign_pat, .if_, .let_, .match, .loop, .break_, .continue_, .return_, .become_, .pin_mut, .task_context, .yield_, .suspend_, .format, .asm_, .use_temp, .inline_for, .member, .downcast, .zero_sized, .err => false,
             };
         }
 

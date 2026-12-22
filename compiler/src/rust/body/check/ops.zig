@@ -206,6 +206,7 @@ pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
         while (c.ts.tag(inner) == .ref) inner = c.table.shallow(c.ts.get(inner).ref.ty);
         switch (c.ts.tag(inner)) {
             .adt, .param, .dynamic => return operator.coerceReference(c, e, a, b),
+            .alias => if (settled) return operator.coerceReference(c, e, a, b),
             else => if (c.ts.tag(c.table.shallow(y.ref.ty)) == .adt) return operator.coerceReference(c, e, a, b),
         }
     }
@@ -241,6 +242,13 @@ pub fn place(c: anytype, e: E) !void {
         else => {},
     }
     return c.fault(e, .invalid_place, .err, .err);
+}
+
+fn element(hint: ?ty.Kind) ?T {
+    return switch (hint orelse return null) {
+        inline .array, .slice => |r| r.elem,
+        else => null,
+    };
 }
 
 fn array(ts: ty.Types, elem: T, n: u32) !T {
@@ -317,22 +325,11 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
                     else => {},
                 }
             }
-            const expected_array: ?T = blk: {
-                if (child != .array or hint == null or x.raw) break :blk null;
-                const target = switch (hint.?) {
-                    .ref => |r| r.ty,
-                    .ptr => |p| p.ty,
-                    else => break :blk null,
-                };
-                const k = c.ts.get(c.table.shallow(target));
-                const elem = switch (k) {
-                    inline .array, .slice => |r| r.elem,
-                    else => break :blk null,
-                };
-                break :blk try array(c.ts, elem, child.array.len);
-            };
-            const inner = if (hint != null and hint.? == .ref and omitted(c.b, x.value)) hint.?.ref.ty else expected_array;
-            const v = try c.expr(x.value, inner);
+            const expected_array: ?T = if ((child == .array or child == .repeat) and hint != null and !x.raw) switch (hint.?) {
+                inline .ref, .ptr => |r| if (element(c.ts.get(c.table.shallow(r.ty)))) |elem| try c.ts.make(.{ .slice = .{ .elem = elem } }) else null,
+                else => null,
+            } else null;
+            const v = if (expected_array) |some| try c.hinted(x.value, some) else try c.expr(x.value, if (hint != null and hint.? == .ref and omitted(c.b, x.value)) hint.?.ref.ty else null);
             if (x.raw) return pointer(c.ts, v, x.mutability);
             return reference(c.ts, v, x.mutability);
         },
@@ -346,8 +343,7 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
         },
         .array => |r| {
             const children = c.b.list(r);
-            if (hint != null and hint.? == .array) {
-                const elem = hint.?.array.elem;
+            if (element(hint)) |elem| {
                 for (children) |child| _ = try c.expr(child, elem);
                 return array(c.ts, elem, r.len);
             }
@@ -365,9 +361,9 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
         .member => |x| return @import("comptime.zig").member(c, e, x),
         .field => |x| return operator.field(c, e, x, try c.expr(x.value, null)),
         .index => |x| return operator.index(c, e, x, try c.expr(x.value, null), try c.expr(x.index, null)),
-        .use_temp => |child| return c.expr(child, expected),
+        .use_temp => |child| return c.part(child, expected, try c.demand(expected)),
         .assign_pat => return error.DestructuringAssignment,
-        .const_block => |d| return c.anonymous(d, expected),
+        .const_block => |d| return c.anonymous(d, try c.demand(expected)),
         .become_ => return error.TailCall,
         .pin_mut => |child| {
             const d = c.q.lang(.pin) orelse return error.MissingPin;
@@ -385,7 +381,7 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
             const args = try calls.freshArgs(c, d);
             return reference(c.ts, try c.ts.make(.{ .adt = .{ .def = d, .args = args } }), .mut);
         },
-        .yield_, .inline_for, .downcast, .zero_sized => return error.BodyExpressionDispatch,
+        .yield_, .suspend_, .inline_for, .downcast, .zero_sized => return error.BodyExpressionDispatch,
         .closure => return error.BodyExpressionDispatch,
         .repeat => |x| {
             const place_ = c.q.row(x.len).place;
@@ -399,7 +395,7 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
                 break :blk try @import("../../items/lower.zig").constant(c.q, c.b.owner, &context, place_.node, .usize);
             };
             const len = try @import("opaque.zig").declared(c, raw);
-            const elem = try c.expr(x.value, if (hint != null and hint.? == .array) hint.?.array.elem else null);
+            const elem = try c.expr(x.value, element(hint));
             return c.ts.make(.{ .array = .{ .elem = elem, .len = len } });
         },
         .struct_ => return error.RecordConstruction,

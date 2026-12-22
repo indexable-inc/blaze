@@ -7,10 +7,78 @@ const g = @import("../flow/graph.zig");
 const ty = @import("../types/ty.zig");
 const typing = @import("../types/mod.zig");
 const adapters = @import("dispatch.zig");
+const layouts = @import("../layout/query.zig");
 const T = ty.Ty;
 
 /// A body that has no item of its own, and its type.
 pub const Made = struct { body: g.Body, signature: T };
+
+/// A coroutine's own functions come with its owner's graph too: `poll` or `next`, and what ends it.
+/// The name of each is that of the coroutine, with the function that it is as one argument more.
+pub fn resumed(queue: anytype, key: T) anyerror!?T {
+    const q = queue.q;
+    const ts = queue.ts;
+    const f = ts.get(key).fn_def;
+    if (f.def.crate >= q.db.crates.len or f.args == T.no_args) return null;
+    const entry: @FieldType(g.Frame, "entry") = switch (q.langOf(f.def) orelse return null) {
+        .drop_glue => .drop,
+        .poll, .next => .resume_,
+        else => return null,
+    };
+    const params = ts.items(f.args);
+    if (params[0].sort != .ty or ts.tag(params[0].term()) != .coroutine) return null;
+    if (entry == .drop and params.len != 1) return error.InvalidBoxShell;
+    const c = ts.get(params[0].term()).coroutine;
+    const own = ts.items(c.args);
+    const args = try queue.scratch.alloc(ty.Arg, own.len + 1);
+    @memcpy(args[0..own.len], own);
+    args[own.len] = .of(.ty, key);
+    const name = try ts.make(.{ .fn_def = .{ .def = c.def, .args = try ts.list(args) } });
+    if (queue.made.contains(name)) return name;
+    const found = try machine(queue, params[0].term(), entry);
+    try queue.made.put(queue.a, name, .{ .body = found.*, .signature = try signature(queue, found, c.args, .{}) });
+    return name;
+}
+
+/// The function `entry` of a coroutine type, in the parameters of the type's arguments.
+fn machine(queue: anytype, t: T, entry: @FieldType(g.Frame, "entry")) anyerror!*const g.Body {
+    const ts = queue.ts;
+    const c = ts.get(t).coroutine;
+    var owner = c.def;
+    while (queue.q.kind(owner) == .closure) owner = queue.q.parent(owner) orelse return error.GapClosureOwner;
+    const args = try query.front(queue.q, ts, owner, c.args);
+    const family = try queue.graph(try .complete(queue, owner, args));
+    for (family.children) |*child| if (child.owner == c.def) {
+        const shape = child.frame orelse continue;
+        if (shape.entry != entry) continue;
+        const own = try receiverOf(ts, child);
+        if (try queue.normalized(own.args, args) != c.args) continue;
+        return child;
+    };
+    return error.GapCoroutineBody;
+}
+
+/// The coroutine that a function of one takes: `&mut C`, pinned or not.
+fn receiverOf(ts: ty.Types, b: *const g.Body) !@FieldType(ty.Kind, "coroutine") {
+    var t = b.locals[1].ty;
+    if (ts.tag(t) == .adt) t = ts.items(ts.get(t).adt.args)[0].term();
+    if (ts.tag(t) != .ref or ts.tag(ts.get(t).ref.ty) != .coroutine) return error.InvalidClosureReceiver;
+    return ts.get(ts.get(t).ref.ty).coroutine;
+}
+
+/// What a coroutine type is in memory.
+pub fn frame(queue: anytype, t: T) anyerror!layouts.Frame {
+    const ts = queue.ts;
+    // A coroutine runs only in the program, so what a constant checks is no part of it.
+    const program = queue.program;
+    queue.program = null;
+    defer queue.program = program;
+    const made = (try machine(queue, t, .resume_)).frame.?;
+    const list = ts.items(made.fields);
+    const fields = try queue.a.alloc(T, list.len);
+    for (list, fields) |part, *field| field.* = try queue.unrecorded(part.term(), ts.get(t).coroutine.args);
+    return .{ .fields = fields, .states = made.states };
+}
 
 /// Adds the body of `key` when it is one of these. A closure's own body comes with its owner's graph.
 pub fn find(queue: anytype, key: T) anyerror!bool {
@@ -43,8 +111,6 @@ pub fn find(queue: anytype, key: T) anyerror!bool {
             var b = try start(queue, key);
             _ = try b.local(.unit);
             const value = args[0].term();
-            // The drop body of its machine, which nothing lays out yet.
-            if (ts.tag(value) == .coroutine) return error.GapCoroutineState;
             const self = try b.local(try ts.make(.{ .ref = .{ .ty = value, .mutability = .mut, .region = .re_erased } }));
             try b.end(.{ .drop = .{ .place = try b.project(self, .deref), .target = @fromBackingInt(1), .unwind = b.unwind } });
             try b.end(.return_);
