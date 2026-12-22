@@ -593,5 +593,9 @@ test {
 
 test {
     _ = @import("intrinsics_test.zig");
+    _ = @import("atomic_test.zig");
+    _ = @import("constants.zig");
+    _ = @import("records.zig");
+    _ = @import("../../codegen/macho.zig");
     _ = @import("../../codegen/elf64.zig");
 }

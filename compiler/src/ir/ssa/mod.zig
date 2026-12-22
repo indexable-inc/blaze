@@ -199,6 +199,8 @@ pub const Module = struct {
     vtable_entries: std.ArrayListUnmanaged(VtableEntry) = .empty,
     rodata: std.ArrayListUnmanaged(u8) = .empty,
     rodata_alignment: u32 = 1,
+    globals: std.ArrayListUnmanaged(u8) = .empty,
+    globals_alignment: u32 = 1,
     extern_syms: std.ArrayListUnmanaged([]u8) = .empty,
     extern_sym_map: std.StringHashMapUnmanaged(u32) = .empty,
 
@@ -208,6 +210,7 @@ pub const Module = struct {
         }
         self.functions.deinit(allocator);
         self.rodata.deinit(allocator);
+        self.globals.deinit(allocator);
         self.vtable_entries.deinit(allocator);
         self.extern_sym_map.deinit(allocator);
         for (self.extern_syms.items) |name| allocator.free(name);
@@ -223,6 +226,28 @@ pub const Module = struct {
         try self.extern_sym_map.put(allocator, owned, id);
         self.extern_syms.appendAssumeCapacity(owned);
         return id;
+    }
+
+    // The runtime addresses its own state by fixed offsets, even in functions
+    // compiled after the first user static has escaped.
+    pub const runtime_globals_size = 1032;
+    pub const max_global_alignment = 4096;
+
+    pub fn validGlobalAlignment(alignment: u32) bool {
+        return alignment != 0 and alignment <= max_global_alignment and std.math.isPowerOfTwo(alignment);
+    }
+
+    pub fn addGlobal(self: *Module, allocator: Allocator, bytes: []const u8, alignment: u32) !u32 {
+        if (!validGlobalAlignment(alignment)) return error.InvalidGlobalAlignment;
+        const old = self.globals.items.len;
+        const start = std.mem.alignForward(u64, @max(runtime_globals_size, old), alignment);
+        if (start >= NONE or bytes.len > NONE - start) return error.GlobalsTooLarge;
+        const offset: u32 = @intCast(start);
+        try self.globals.resize(allocator, offset + bytes.len);
+        @memset(self.globals.items[old..offset], 0);
+        @memcpy(self.globals.items[offset..], bytes);
+        self.globals_alignment = @max(alignment, self.globals_alignment);
+        return offset;
     }
 
     pub fn addRodata(self: *Module, allocator: Allocator, bytes: []const u8) !u32 {
