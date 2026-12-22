@@ -1,7 +1,6 @@
-//! Capture arguments when constructing the future. The final hidden argument
-//! belongs to the current poll, so both initial entry and resume replace it.
+//! A coroutine's body is built as that of a closure that is called by value. Its last
+//! argument belongs to the current poll, so both the first entry and each resume replace it.
 const std = @import("std");
-const flow = @import("../mod.zig");
 const g = @import("../graph.zig");
 const hir = @import("../../body/hir.zig");
 const typed = @import("../../body/typed.zig");
@@ -9,35 +8,24 @@ const ty = @import("../../types/ty.zig");
 const ids = @import("../../ids.zig");
 const A = std.mem.Allocator;
 const T = ty.Ty;
-const safe = @import("../range/mod.zig");
-
-pub fn family(a: A, ts: ty.Types, q: anytype, cache: *flow.Cache, h: *const hir.Body, t: *const typed.Typed, declared: T, edition: ids.Edition, checks: bool, children: ?*std.ArrayList(g.Body), part: @import("facts.zig").Part, paid: ?*@import("../check/constrain.zig").Paid) anyerror!flow.Result {
-    const record = t.closures[0];
-    const overflow = checks or safe.proves(q, h.owner, edition);
-    if (t.closures.len != 1 or t.opaque_defs.len != 1) return error.GapNestedFuture;
-    const def = t.opaque_defs[0];
-    const result = ts.get(declared);
-    if (result != .alias or result.alias.def != def.def or ts.tag(def.ty) != .coroutine) return error.GapFutureDefinition;
-    if (ts.tag(record.return_ty) == .ref or t.annotations.len != 0) return error.GapFutureRegions;
-    var facts = try @import("facts.zig").collect(a, ts, q, cache, h, t, record.return_ty);
-    facts.paid = paid;
-    if (part == .instance) facts.part = part;
-    try facts.linear.deferred(record.captures);
-    try configure(a, ts, q, &facts);
-    const b = try @import("mod.zig").withFacts(a, ts, h, t, record.return_ty, edition, overflow, facts);
-    const proved = try safe.guard(a, ts, q, h.owner, edition, &b);
-    if (proved == .fault) return .{ .fault = proved.fault };
-    const checked = try flow.finish(a, ts, &proved.body, q, facts);
-    if (checked == .fault) return checked;
-    const machines = try flow.coroutine.future(a, ts, &checked.body);
-    const parent = try constructor(a, ts, &b, def.ty, record.captures);
-    if (children) |list| try list.appendSlice(a, &.{ machines.resume_body, machines.drop_body });
-    return parent;
-}
-
+const query = @import("../../types/query.zig");
+const closures = @import("closure.zig");
 const Facts = @import("facts.zig").Facts;
 
-fn configure(a: A, ts: ty.Types, q: anytype, facts: *Facts) !void {
+/// What a coroutine captured, in its own body.
+pub fn state(a: A, ts: ty.Types, captures: []const typed.Capture) !T {
+    const elems = try a.alloc(ty.Arg, captures.len);
+    for (elems, captures) |*elem, cap| elem.* = .of(.ty, cap.ty);
+    return ts.make(.{ .tuple = .{ .elems = try ts.list(elems) } });
+}
+
+fn configure(a: A, ts: ty.Types, q: anytype, facts: *Facts, kind: query.Coroutine.Kind, t: T) !void {
+    facts.coroutine = .{ .kind = kind, .ty = t };
+    switch (kind) {
+        .future => {},
+        .gen => return,
+        .async_gen, .plain => return error.GapCoroutineKind,
+    }
     const context_def = q.lang(.Context) orelse return error.GapTaskContextType;
     const params = try q.generics(context_def);
     const args = try a.alloc(ty.Arg, params.count());
@@ -56,66 +44,42 @@ fn configure(a: A, ts: ty.Types, q: anytype, facts: *Facts) !void {
     }
 }
 
-pub fn capture(s: anytype, o: hir.Origin) !void {
-    for (s.facts.captured) |c| {
-        const i = @backingInt(c.local);
-        if (c.mode != .by_value or c.path.len != 0 or c.ty != s.t.local_ty[i]) return error.GapBlockCapture;
-        switch (s.ts.tag(c.ty)) {
-            .prim, .fn_def, .fn_ptr, .ptr => {},
-            else => return error.GapBlockCaptureDrop,
-        }
-        s.map[i] = try s.local(c.ty, s.facts.mutable[i], s.h.locals[i].name, s.h.locals[i].origin);
-    }
-    if (s.facts.context) |ctx| s.context = try s.local(ctx, true, .empty, o);
-}
-
-pub fn block(a: A, ts: ty.Types, q: anytype, h: *const hir.Body, t: *const typed.Typed, cl: *const hir.Closure, edition: ids.Edition, checks: bool, parent: Facts, children: ?*std.ArrayList(g.Body)) anyerror!?flow.Fault {
-    var facts = parent;
-    const overflow = checks or safe.proves(q, h.owner, edition);
-    const record = t.closures[facts.closures.get(cl.def) orelse return error.GapClosureInfo];
-    if (cl.params.len != 0 or record.resume_ty != T.unit) return error.GapBlockParameters;
-    if (ts.tag(record.return_ty) == .ref or t.annotations.len != 0) return error.GapFutureRegions;
-    facts.captured = record.captures;
-    switch (cl.kind) {
-        .gen_block => facts.generator = true,
-        .async_block => try configure(a, ts, q, &facts),
-        else => return error.GapCoroutineKind,
-    }
+/// The body of a coroutine, over the tuple of what it captured. `value` is what it runs. The
+/// coroutine of an `async fn` captured the parameters, and its body binds them.
+pub fn body(a: A, ts: ty.Types, q: anytype, h: *const hir.Body, t: *const typed.Typed, record: *const typed.Closure, at: T, output: T, value: hir.Expr, edition: ids.Edition, overflow: bool, facts: *Facts) !g.Body {
+    try facts.linear.deferred(record.captures);
+    try configure(a, ts, q, facts, record.coroutine orelse return error.GapCoroutineKind, at);
     var view = h.*;
-    view.owner = cl.def;
+    view.owner = record.def;
     view.params = &.{};
-    view.value = cl.body;
-    const b = try @import("mod.zig").withFacts(a, ts, &view, t, record.return_ty, edition, overflow, facts);
-    // Destruction of the enclosing value requires a cancellation entry.
-    for (b.blocks) |bb| if (bb.terminator == .drop) return error.GapBlockDrop;
-    const proved = try safe.guard(a, ts, q, h.owner, edition, &b);
-    if (proved == .fault) return proved.fault;
-    const checked = try flow.finish(a, ts, &proved.body, q, facts);
-    if (checked == .fault) return checked.fault;
-    const machines = if (facts.generator) try flow.coroutine.generator(a, ts, &checked.body, record.yield_ty) else try flow.coroutine.future(a, ts, &checked.body);
-    if (children) |list| try list.appendSlice(a, &.{ machines.resume_body, machines.drop_body });
-    return null;
+    view.value = value;
+    var env = try closures.Environment.init(a, ts, record, try state(a, ts, record.captures));
+    env.binds = record.def == h.owner;
+    var out = try @import("mod.zig").inner(a, ts, &view, t, output, edition, overflow, facts.*, &env);
+    if (!env.binds) out.frozen = try closures.frozen(a, record, facts);
+    return out;
 }
 
-fn constructor(a: A, ts: ty.Types, b: *const g.Body, t: T, captures: []const typed.Capture) !flow.Result {
-    const o = b.blocks[0].origin;
-    if (b.args != captures.len + 1) return error.GapAsyncCaptureCount;
-    const locals = try a.dupe(g.LocalInfo, b.locals[0..b.args]);
-    locals[0].ty = t;
-    const operands = try a.alloc(g.Operand, captures.len);
-    for (operands, captures, 1..) |*op, cap, i| {
-        if (cap.mode != .by_value or cap.ty != locals[i].ty or cap.path.len != 0) return error.GapAsyncCapture;
+/// What an `async fn` itself does.
+pub fn constructor(a: A, ts: ty.Types, h: *const hir.Body, record: *const typed.Closure, at: T) !g.Body {
+    const o = h.expr_origins[@backingInt(h.value)];
+    const locals = try a.alloc(g.LocalInfo, record.captures.len + 1);
+    const operands = try a.alloc(g.Operand, record.captures.len);
+    locals[0] = .{ .ty = at, .mutable = true, .origin = o };
+    for (operands, record.captures, locals[1..], 1..) |*op, cap, *local, i| {
+        const from = h.locals[@backingInt(cap.local)];
+        local.* = .{ .ty = cap.ty, .mutable = false, .name = from.name, .origin = from.origin };
         op.* = .{ .move = .of(@fromBackingInt(@as(u32, @intCast(i)))) };
     }
-    const c = ts.get(t).coroutine;
-    const r: g.Rvalue = .{ .aggregate = .{ .kind = .{ .coroutine = .{ .def = c.def, .args = c.args } }, .fields = .{ .len = @intCast(operands.len) } } };
-    const graph: g.Body = .{
+    const c = ts.get(at).coroutine;
+    const value: g.Rvalue = .{ .aggregate = .{ .kind = .{ .coroutine = .{ .def = c.def, .args = c.args } }, .fields = .{ .len = @intCast(operands.len) } } };
+    return .{
         .phase = .built,
-        .owner = b.owner,
+        .owner = h.owner,
         .args = @intCast(operands.len),
         .locals = locals,
         .blocks = try a.dupe(g.BlockInfo, &.{.{ .origin = o, .statements = .{ .len = 1 }, .terminator = .return_ }}),
-        .statements = try a.dupe(g.Statement, &.{.{ .assign = .{ .place = .of(.ret), .value = r } }}),
+        .statements = try a.dupe(g.Statement, &.{.{ .assign = .{ .place = .of(.ret), .value = value } }}),
         .statement_origins = try a.dupe(hir.Origin, &.{o}),
         .operands = operands,
         .projections = &.{},
@@ -124,7 +88,6 @@ fn constructor(a: A, ts: ty.Types, b: *const g.Body, t: T, captures: []const typ
         .asms = &.{},
         .annotations = &.{},
     };
-    return flow.lower(a, ts, &graph);
 }
 
 pub fn context(s: anytype, d: g.Place, t: T, o: hir.Origin) anyerror!void {

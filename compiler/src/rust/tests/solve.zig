@@ -458,11 +458,22 @@ test "rust.body a parameter that `cfg` removes is no parameter" {
     try table.end();
 }
 
-test "rust.body what a method returns is `Send` where its trait says so" {
-    var table: Table = .{ .after = " #[lang=\"sized\"] trait Sized{} auto trait Send{} impl<X:?Sized> !Send for *const X{} trait P{} struct O<X>(X); trait T{fn m(&self)->O<impl P+Send>;} struct Q; impl P for Q{} struct R(*const u8); impl P for R{}" };
-    // Every verdict is rustc's.
-    table.row("impl T for u8{fn m(&self)->O<impl P>{O(Q)}}", null);
-    table.row("impl T for u8{fn m(&self)->O<impl P>{O(R(loop{}))}}", .unsatisfied_bound);
+test "rust.body the type behind an `impl Trait` is `Send` where its body says so" {
+    var table: Table = .{ .after = " #[lang=\"sized\"] trait Sized{} auto trait Send{} impl<X:?Sized> !Send for *const X{} trait P{} struct O<X>(X); struct Q; impl P for Q{} struct R(*const u8); impl P for R{} fn need<X:Send>(_:X){} trait T{fn m(&self)->O<impl P+Send>;}" };
+    // Every verdict is rustc's. For what a trait's method hides it takes the impl's type: `GapTraitOpaque`.
+    table.row("fn f(){need(g())} fn g()->impl P{Q}", null);
+    table.row("fn f(){need(g())} fn g()->impl P{R(loop{})}", .unsatisfied_bound);
+    table.row("fn f(){need(g())} fn g()->impl P{h()} fn h()->impl P{R(loop{})}", .unsatisfied_bound);
+    table.row("fn f(){need(O(g()))} fn g()->O<impl P>{O(Q)}", null);
+    table.row("fn f<X:P+Send>(x:X){need(g(x))} fn g<X:P>(x:X)->impl P{x}", null);
+    table.row("fn f<X:P>(x:X){need(g(x))} fn g<X:P>(x:X)->impl P{x}", .unsatisfied_bound);
+    table.row("fn f<A:P,B:P+Send>(b:B,a:A){need(g(a,b))} fn g<A:P,B:P>(_:A,b:B)->impl P{let _x=1u8; b}", null);
+    table.row("fn f<'a>(x:&'a u8){need(g(x))} struct B<'a>(&'a u8); impl<'a> P for B<'a>{} fn g<'a>(x:&'a u8)->impl P+'a{B(x)}", null);
+    table.row("fn f(){need(Q.g())} trait G{fn g(&self)->impl P;} impl G for Q{fn g(&self)->impl P{Q}}", error.Reported);
+    table.row("fn f<X:G>(x:X){need(x.g())} trait G{fn g(&self)->impl P;}", error.Reported);
+    table.row("fn f<X:G>(x:X){need(x.g())} trait G{fn g(&self)->impl P+Send;}", null);
+    table.items("impl T for u8{fn m(&self)->O<impl P>{O(Q)}}", null);
+    table.items("impl T for u8{fn m(&self)->O<impl P>{O(R(loop{}))}}", "E0277");
     try table.end();
 }
 
@@ -722,10 +733,10 @@ test "rust.body an inherent impl that failed is in doubt only for types its crat
     var table: Table = .{ .in = .{ .dep = dep } };
     table.row("fn f(x:&M)->u8{x.a()} struct M; impl M{fn a(&self)->u8{0}}", null);
     table.row("fn f(x:&u8)->u8{x.a()} trait T{fn a(&self)->u8;} impl T for u8{fn a(&self)->u8{0}}", null);
-    table.row("fn f(x:&dep::H)->u8{x.a()}", error.IncompleteInherentImpl);
+    table.row("fn f(x:&dep::H)->u8{x.a()}", error.Reported);
     // With variables: the type is only in this body's own arena.
     table.row("fn f()->W<u8>{W::a(0)} struct W<T>(T); impl<T> W<T>{fn a(t:T)->W<T>{W(t)}}", null);
-    table.row("fn f()->u8{dep::J::a(0)}", error.IncompleteInherentImpl);
+    table.row("fn f()->u8{dep::J::a(0)}", error.Reported);
     try table.end();
 }
 
@@ -775,6 +786,7 @@ test "rust.items impls are apart only when a condition fails" {
     const dep = "#[lang=\"sized\"] pub trait Z{} #[lang=\"tuple_trait\"] pub trait Tu{} #[lang=\"fn_once\"] #[fundamental] #[rustc_paren_sugar] pub trait FnOnce<A>{#[lang=\"fn_once_output\"] type Output;}" ++
         " #[lang=\"fn_mut\"] #[fundamental] #[rustc_paren_sugar] pub trait FnMut<A>:FnOnce<A>{} pub trait Er{} impl !Er for &str{} pub trait It{type I;} pub struct In<T>(T); impl<T> It for In<T>{type I=T;} #[fundamental] pub struct Bx<T>(T);";
     const calls = "use dep::*; trait M<A>{} struct N; impl<A,F:FnMut(&A)->bool> M<A> for F{} ";
+    const grows = "use dep::*; trait G{} trait Num{} impl Num for u8{} trait Up{} struct W<T>(T); struct L<T>(T); impl<T> Up for W<T> where W<L<T>>:Up{} ";
     const denies = "#![feature(negative_impls,with_negative_coherence)] use dep::*; trait T{} trait G{} ";
     const special = "#![feature(specialization)] use dep::*; trait L:It{} trait E<I>{fn e(&self,_:I);} struct V<T>(T); ";
     const cases = [_]struct { []const u8, ?[]const u8 }{
@@ -782,6 +794,9 @@ test "rust.items impls are apart only when a condition fails" {
         .{ calls ++ "impl<A> M<A> for N{}", null },
         .{ calls ++ "impl<A> M<A> for u8{}", null },
         .{ calls ++ "impl<A> M<A> for fn(&A)->bool{}", "E0119" },
+        // Every step of `Up` asks about a longer type. The other condition decides alone, if it can.
+        .{ grows ++ "impl<T> G for W<T> where W<T>:Up{} impl<T:Num> G for T{}", null },
+        .{ grows ++ "impl<T> G for W<T> where W<T>:Up{} impl<T:Up> G for T{}", "OverlapOverflow" },
         // Another crate may make a `Bx` of its own type callable.
         .{ calls ++ "impl<A,X> M<A> for Bx<X>{}", "IntercrateOverlap" },
         .{ "use dep::*; trait M<A>{} struct N; impl<A:It,F:FnMut(&A::I)->bool> M<A> for F{} impl<A:It> M<A> for N{}", null },
@@ -1196,5 +1211,48 @@ test "rust.body a parameter unsizes to a slice only by a bound and else derefs" 
     t.row("fn f<B:Bs>(b:&B)->&[u8]{b}", null);
     t.row("fn f<B>(b:&B)->&[u8]{b}", .mismatched_types);
     t.row("fn f<B:U<[u8]>>(b:&B)->&[u8]{b}", null);
+    try t.end();
+}
+
+test "rust.body a path through an inferred type finds a trait's item" {
+    var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} trait D{fn mk()->Self; const N:u8;} impl D for u8{fn mk()->u8{1} const N:u8=1;} struct S; impl S{fn own()->S{S}} trait F{fn both()->u8;} trait G{fn both()->u8;} fn is<T>(t:T,u:T){}" };
+    t.row("fn f()->u8{<_>::mk()}", null);
+    t.row("fn f<T:D>()->T{<_>::mk()}", null);
+    t.row("fn f<T:D>(t:T){let x=<_>::mk(); is(x,t)}", null);
+    t.row("fn f()->S{<_>::mk()}", .unsatisfied_bound);
+    t.row("fn f(){let x=<_>::mk();}", .type_annotations_needed);
+    t.row("fn f()->S{<_>::own()}", .no_method);
+    t.row("fn f()->u8{<_>::both()}", .ambiguous_method);
+    try t.end();
+}
+
+test "rust.body the work of a chain of adapters does not double with each" {
+    // Each adapter asks for the inner item in several conditions.
+    var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} #[lang=\"fn_once\"] #[rustc_paren_sugar] trait FnOnce<A>{#[lang=\"fn_once_output\"] type Output;} #[lang=\"fn_mut\"] #[rustc_paren_sugar] trait FnMut<A>:FnOnce<A>{}" ++
+        " trait It{type I; fn next(&mut self)->Self::I; fn map<B,F:FnMut(Self::I)->B>(self,f:F)->Map<Self,F> where Self:Z{loop{}} fn keep<F:FnMut(&Self::I)->bool>(self,f:F)->Keep<Self,F> where Self:Z{loop{}}} struct Map<S,F>(S,F); struct Keep<S,F>(S,F);" ++
+        " impl<S:It,B,F:FnMut(S::I)->B> It for Map<S,F>{type I=B; fn next(&mut self)->B{loop{}}} impl<S:It,F:FnMut(&S::I)->bool> It for Keep<S,F>{type I=S::I; fn next(&mut self)->S::I{loop{}}} struct N; impl It for N{type I=u8; fn next(&mut self)->u8{1}}" };
+    const some = ".map(|x|(x,1u8)).keep(|x|x.1==1).map(|x|x.0)";
+    const chain = some ++ some ++ some ++ some;
+    t.row("fn f()->u8{N" ++ chain ++ ".next()}", null);
+    t.row("fn f()->u16{N" ++ chain ++ ".next()}", .mismatched_types);
+    try t.end();
+}
+
+test "rust.body an associated type's value is read through another's bound" {
+    var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} trait Va{} trait In{type A; type V:Va;} impl<A,V:Va> In for (A,V){type A=A; type V=V;} struct P<I>(I); impl<I> P<I>{fn un<J:In<A=I::A,V=I::V>>(self)->P<J> where I:In{loop{}} fn an<V:Va>(self)->P<(I::A,V)> where I:In{loop{}} fn al(self)->P<(I::A,I::V)> where I:In{loop{}}}" };
+    t.row("fn f<I:In>(p:P<I>)->P<I>{let t=p.an::<_>(); t.un()}", null);
+    t.row("fn f<I:In>(p:P<I>)->P<I>{let t=p.an::<_>(); let t=t.al(); t.un()}", null);
+    t.row("fn f<I:In>(p:P<I>){let t=p.an::<_>(); let t=t.al();}", .type_annotations_needed);
+    try t.end();
+}
+
+test "rust.body a raw pointer cast keeps the metadata of an associated type" {
+    var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} trait K{type M:?Z; type N:?Z;} struct W<T:?Z+K>(u8,T::M); struct X<T:?Z+K>(u8,T::N); struct S; impl K for S{type M=[u8]; type N=u8;}" };
+    t.row("fn f<T:?Z+K>(p:*mut W<T>)->*mut T::M{p as *mut T::M}", null);
+    t.row("fn f<T:?Z+K>(p:*mut T::M)->*const W<T>{p as *const W<T>}", null);
+    t.row("fn f<T:?Z+K>(p:*mut X<T>)->*mut T::M{p as *mut T::M}", .invalid_cast);
+    t.row("fn f(p:*mut W<S>)->*mut [u8]{p as *mut [u8]}", null);
+    t.row("fn f(p:*mut X<S>)->*mut [u8]{p as *mut [u8]}", .thin_to_wide);
+    t.row("fn f<T:?Z+K>(p:*mut T::M)->*mut [u8]{p as *mut [u8]}", .invalid_cast);
     try t.end();
 }

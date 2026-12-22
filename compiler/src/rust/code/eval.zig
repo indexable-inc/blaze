@@ -556,7 +556,7 @@ pub const Frame = struct {
 
     fn drop(self: *Frame, d: @FieldType(graph.Terminator, "drop"), bodies: *const Bodies, fuel: *u64, depth: u8) anyerror!graph.Block {
         const place_to_drop = try self.place(d.place);
-        const glue = try dispatch.resolve(self.drops, place_to_drop.t);
+        const glue = try dispatch.resolve(self.drops, place_to_drop.t, d);
         if (glue == .item) {
             if (d.unwind != .unreachable_) return error.GapDropUnwind;
             const callee = try self.bodyOf(bodies, glue.item);
@@ -636,7 +636,7 @@ pub const Frame = struct {
                 .drop => |d| try self.drop(d, bodies, fuel, depth),
                 .unwind_terminate => return error.ConstantAborted,
                 .unwind_resume => return error.GapUnwind,
-                .yield, .false_edge, .false_unwind => return error.NotLowered,
+                .yield, .canceled, .false_edge, .false_unwind => return error.NotLowered,
             };
         }
         return error.EvalLimit;

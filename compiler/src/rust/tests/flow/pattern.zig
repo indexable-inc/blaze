@@ -52,7 +52,7 @@ test "rust.flow for head and question mark branch through language items" {
             \\fn route(x:u32)->(u8,u8){(try { x? },0)}
             \\#[lang="sized"] trait S {}
             \\#[lang="copy"] trait C {}
-            \\#[lang="drop"] trait D {}
+            \\#[lang="drop"] trait D {} #[lang="drop_glue"] fn drop_glue<T>(_: &mut T) {}
             \\enum Step { #[lang="Some"] More(u32), #[lang="None"] End }
             \\#[lang="into_iter"] fn start(x:u32)->u32{x}
             \\#[lang="next"] fn advance(x:&mut u32)->Step{loop{}}

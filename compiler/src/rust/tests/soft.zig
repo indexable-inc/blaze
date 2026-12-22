@@ -66,7 +66,7 @@ const Bench = struct {
         var routines: soft.Routines = .{};
         var it = set.iterator();
         while (it.next()) |routine| routines.put(routine, self.routines.getAssertContains(routine));
-        var f = try lower.lowerWith(a, self.ts, body, .{ .target = target, .export_c = true, .routines = &routines });
+        var f = try lower.lowerWith(a, self.ts, body, .{ .target = target, .export_c = target, .routines = &routines });
         // The linker's part.
         for (f.insts.items(.op), f.insts.items(.lhs), f.insts.items(.rhs)) |*op, *lo, *hi| if (op.* == .extern_addr) {
             const at = address(target, @fromBackingInt(@as(@typeInfo(soft.Routine).@"enum".tag_type, @intCast(lo.*))));
