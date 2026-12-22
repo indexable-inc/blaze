@@ -45,7 +45,7 @@ test "backend IXTV1 emission from SSA passes strict verifyPacket" {
     defer pre_fn.deinit(gpa);
     _ = try opt.optimizeModule(gpa, module);
     try opt.validateModule(gpa, module);
-    var compiled = try aarch64.compileModule(gpa, module, .sc_sfi_guard4g);
+    var compiled = try aarch64.compileModule(gpa, module, .sc_sfi_guard4g, .native());
     defer compiled.deinit(gpa);
     const fn_words = compiled.words.items[compiled.fn_byte_offsets.items[0] / 4 .. compiled.code_words];
     const verified = try @import("sandbox.zig").verifyScSfiGuard4gWords(fn_words);

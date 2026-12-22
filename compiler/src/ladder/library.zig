@@ -1,6 +1,7 @@
 //! The pinned library as the base of one-file programs, for the run rung.
 const std = @import("std");
 const mono = @import("../rust/mono/mod.zig");
+const single = @import("../rust/compile.zig");
 const programs = @import("../rust/mono/programs.zig");
 const session = @import("../rust/session.zig");
 const names = @import("names.zig");
@@ -35,7 +36,7 @@ pub const Library = struct {
     pub fn compile(l: *const Library, a: A, source: S, workers: ?*work.WorkPool, out: *mono.Product) !void {
         var front = try session.Session.init(a, l.front.crates.items);
         front.base = l.db;
-        try mono.onTop(a, &front, source, workers, out, .rust2024, &.{});
+        try single.onTop(a, &front, source, workers, out, .rust2024, &.{});
     }
 
     /// The same with one published crate, which also comes back for the oracle.
@@ -55,7 +56,7 @@ pub const Library = struct {
         defer _ = names.enter(previous);
         var plan = try session.Session.Plan.init(a, units, root);
         const c = try plan.next(&front, names.Reader.read) orelse return error.InvalidBuildOrder;
-        try mono.onTop(a, &front, source, workers, out, .rust2024, &.{.{ .name = p.extern_name, .crate = c }});
+        try single.onTop(a, &front, source, workers, out, .rust2024, &.{.{ .name = p.extern_name, .crate = c }});
         return unit;
     }
 };

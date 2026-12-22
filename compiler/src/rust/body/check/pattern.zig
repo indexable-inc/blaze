@@ -5,8 +5,9 @@ const IdMap = @import("../../map.zig").Map;
 const h = @import("../hir.zig");
 const typed = @import("../typed.zig");
 const ty = @import("../../types/ty.zig");
+const fold = @import("../../types/fold.zig");
 const eq = @import("../../types/relate.zig").eq;
-const unions = @import("../../ext/types/unions.zig");
+const unions = @import("../../types/unions.zig");
 const T = ty.Term;
 const Mode = typed.BindingMode;
 
@@ -45,6 +46,11 @@ fn visit(c: anytype, p: h.Pat, input: T, inherited: Mode, depth: u32) anyerror!v
     if (depth >= 256) return error.PatternDepth;
     const index = @backingInt(p);
     const node = c.b.pats[index];
+    if (node == .path) if (node.path.value.unwrap()) |e| {
+        if (try isConstant(c, node.path.path)) return constant(c, p, input, e);
+        c.expr_ty[@backingInt(e)] = .unit;
+        c.resolution[@backingInt(e)] = .builtin;
+    };
     // Only these say nothing about the type that they match.
     const open = node == .wild or node == .bind or node == .rest or node == .or_ or node == .guard;
     var t = if (open) c.table.shallow(input) else try calls.known(c, input);
@@ -111,7 +117,7 @@ fn visit(c: anytype, p: h.Pat, input: T, inherited: Mode, depth: u32) anyerror!v
         },
         .never => if (t != ty.Term.never) return error.UninhabitedPattern,
         .rest => return error.UnexpectedPatternRest,
-        .path => |path| try constructor(c, p, t, mode, path, depth + 1),
+        .path => |x| try constructor(c, p, t, mode, x.path, depth + 1),
         .deref => return error.DerefPattern,
         .box => return error.BoxPattern,
         .slice => |r| try sequence(c, p, t, mode, c.b.list(r), depth + 1),
@@ -163,12 +169,67 @@ const fieldType = @import("mod.zig").fieldType;
 fn named(c: anytype, pat: h.Pat) !?*const h.Path {
     var p = pat;
     for (0..256) |_| switch (c.b.pats[@backingInt(p)]) {
-        .path => |path| return path,
-        inline .tuple_struct, .struct_ => |x| return x.path,
+        inline .path, .tuple_struct, .struct_ => |x| return x.path,
         .bind => |x| p = x.sub.unwrap() orelse return null,
         else => return null,
     };
     return error.PatternDepth;
+}
+
+/// Whether a path without fields names a constant. A variant hides an associated constant.
+fn isConstant(c: anytype, path: *const h.Path) !bool {
+    const owner: Def = switch (path.base) {
+        .res => |r| switch (r) {
+            .def => |d| switch (c.q.kind(d)) {
+                .const_, .assoc_const, .param_const, .trait, .param_type, .param_impl => return true,
+                .enum_, .struct_, .union_ => d,
+                .type_alias => blk: {
+                    const t = c.ts.get(try c.q.typeOf(d));
+                    break :blk if (t == .adt) t.adt.def else return true;
+                },
+                else => return false,
+            },
+            .self_type, .self_constructor => |d| blk: {
+                if (c.q.kind(d) != .impl) return true;
+                const t = c.ts.get(try c.q.typeOf(d));
+                break :blk if (t == .adt) t.adt.def else return true;
+            },
+            .prim => return true,
+            else => return false,
+        },
+        .ty, .qualified => return true,
+        .lang, .expected => return false,
+    };
+    if (path.rest.len != 1) return path.rest.len != 0;
+    return (try c.q.adt(owner)).kind != .enum_ or try variantIndex(c, owner, path.rest[0]) == null;
+}
+
+/// No implicit dereference applies: a constant can itself be a reference.
+fn constant(c: anytype, p: h.Pat, input: T, e: h.Expr) !void {
+    const i = @backingInt(p);
+    const t = try calls.known(c, input);
+    c.pat_ty[i] = t;
+    c.pat_mode[i] = .move;
+    const found = try c.hinted(e, t);
+    try expect(c, p, t, found);
+    c.pat_resolution[i] = c.resolution[@backingInt(e)];
+    switch (c.pat_resolution[i]) {
+        .item => |x| if (c.q.kind(x.def) != .const_ and c.q.kind(x.def) != .assoc_const) return error.PatternKind,
+        .const_param => return report(c, p, .open_constant, t, .err),
+        else => return error.PatternResolution,
+    }
+    // Matching compares structure, so the type has to promise that `==` does too.
+    if (c.ts.tag(c.table.shallow(found)) != .adt) return;
+    const marker = c.q.lang(.structural_peq) orelse return error.MissingLangItem;
+    const goal = try c.ts.make(.{ .is_trait = .{ .trait = marker, .args = try c.ts.list(&.{.of(.ty, found)}), .regions = 0, .polarity = .positive, .constness = .not } });
+    try c.pending.append(c.a, .{ .at = e, .pred = goal });
+}
+
+fn variantIndex(c: anytype, owner: Def, name: @import("../../ids.zig").Symbol) !?u32 {
+    if (!(try c.indexed.getOrPut(c.a, owner)).found_existing) {
+        for ((try c.q.adt(owner)).variants, 0..) |v, j| try c.field_index.put(c.a, .{ .owner = owner, .name = c.q.name(v.def) }, @intCast(j));
+    }
+    return c.field_index.get(.{ .owner = owner, .name = name });
 }
 
 const Target = struct { variant: Def, owner: Def, fixed: ?T };
@@ -180,10 +241,15 @@ fn target(c: anytype, p: h.Pat, t: T, path: *const h.Path) !Target {
     var fixed: ?T = null;
     const d: Def = switch (path.base) {
         .res => |r| switch (r) {
-            .def => |item| item,
+            .def => |item| if (q.kind(item) != .type_alias) item else blk: {
+                const aliased = try fold.erase(c.ts, try fold.subst(c.ts, try q.typeOf(item), try calls.freshArgs(c, item)));
+                if (c.ts.tag(aliased) != .adt) return error.PatternKind;
+                fixed = aliased;
+                break :blk c.ts.get(aliased).adt.def;
+            },
             .self_type, .self_constructor => |item| blk: {
                 if (q.kind(item) != .impl) return error.AbstractSelfPattern;
-                const self = try @import("../../types/fold.zig").erase(c.ts, try q.typeOf(item));
+                const self = try fold.erase(c.ts, try q.typeOf(item));
                 if (c.ts.tag(self) != .adt) return error.NonAdtSelfPattern;
                 fixed = self;
                 break :blk c.ts.get(self).adt.def;
@@ -204,7 +270,6 @@ fn target(c: anytype, p: h.Pat, t: T, path: *const h.Path) !Target {
         .variant => q.parent(variant) orelse return error.VariantParent,
         .struct_, .enum_ => variant,
         .union_ => return error.UnionPatternSafety,
-        .const_, .assoc_const, .param_const => return error.ConstantPattern,
         else => return error.PatternKind,
     };
     return .{ .variant = variant, .owner = owner, .fixed = fixed };
@@ -222,11 +287,8 @@ fn constructor(c: anytype, p: h.Pat, t: T, mode: Mode, path: *const h.Path, dept
     try expect(c, p, t, wanted);
     try calls.bounds(c, c.b.value, owner, args);
     const i: u32 = if (adt.kind == .enum_) blk: {
-        if (!(try c.indexed.getOrPut(c.a, owner)).found_existing) {
-            for (adt.variants, 0..) |v, j| try c.field_index.put(c.a, .{ .owner = owner, .name = q.name(v.def) }, @intCast(j));
-        }
         const name = if (path.rest.len == 1 and variant == owner) path.rest[0] else if (path.rest.len == 0 and variant != owner) q.name(variant) else return error.EnumPatternPath;
-        break :blk c.field_index.get(.{ .owner = owner, .name = name }) orelse return error.PatternVariant;
+        break :blk try variantIndex(c, owner, name) orelse return error.PatternVariant;
     } else if (path.rest.len == 0) 0 else return error.AssociatedPattern;
     const v = adt.variants[i];
     c.pat_resolution[@backingInt(p)] = .{ .variant = i };
@@ -315,44 +377,4 @@ fn sequence(c: anytype, p: h.Pat, t: T, mode: Mode, children: []const h.Pat, dep
             if (child != inner.?) try visit(c, child, middle, mode, depth);
         } else try visit(c, child, elem, mode, depth);
     }
-}
-
-test "rust.body source patterns bind borrowed payloads, records and slice prefixes" {
-    const rust = @import("../../mod.zig");
-    const t = std.testing;
-    const fixture = struct {
-        fn read(_: std.mem.Allocator, _: []const u8) anyerror![]const u8 {
-            return
-            \\enum Choice { A(bool), B }
-            \\struct Point { a:u8,b:u8 }
-            \\fn payload(x:&Choice)->bool { match x { Choice::A(v)=>*v, Choice::B=>false } }
-            \\fn point(p:Point)->u8 { let Point { a, .. }=p; a }
-            \\fn head(x:&[u8])->u8 { match x { []=>0, [a,..]=>*a } }
-            \\fn pair(x:[u8;2])->u8 { let [a,b]=x; a+b }
-            ;
-        }
-    };
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const symbols = try a.create(@import("../../symbols.zig").Symbols);
-    try symbols.init(a);
-    const ts: ty.Types = .{ .global = try a.create(ty.Global), .local = try a.create(ty.Types.Local) };
-    try ts.global.init(a);
-    try ts.local.?.init(a);
-    const names = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "sample", .file = "lib.rs", .read = fixture.read, .edition = .rust2024 });
-    try t.expectEqual(0, names.faults().len);
-    var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{&names}, &.{names.rows.len}, 1);
-    var q = db.worker(a, 0);
-    try q.buildIndex();
-    var checked: usize = 0;
-    for (db.definitions) |d| {
-        if (q.kind(d) != .fn_) continue;
-        errdefer std.debug.print("pattern fixture function {d}\n", .{checked});
-        const b = try @import("../lower/mod.zig").lower(a, &names, d, symbols);
-        const result = try @import("mod.zig").check(a, ts, &q, &b, .rust2024);
-        try t.expectEqual(0, result.faults.len);
-        checked += 1;
-    }
-    try t.expectEqual(4, checked);
 }

@@ -29,15 +29,16 @@ pub fn family(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: 
     const out = try members(a, ts, q, cache, h, t, declared, edition, checks, children, if (t.outlives.len == 0) null else &paid);
     if (out == .fault) return out;
     for (t.outlives) |o| {
-        if (paid.contains(.{ .def = o.def, .predicate = o.predicate, .args = o.args })) continue;
+        if (paid.contains(.{ .def = o.def, .need = o.need, .args = o.args })) continue;
         // An instance of a body can leave projections that the constraints resolve.
         const types = @import("../types/mod.zig");
         var table = types.infer.Table.init(a, ts);
         table.erased = true;
         var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, cache, .no_args);
         var args = o.args;
-        const status = (try solver.normalize(&args)).status;
-        if (status != .yes or !paid.contains(.{ .def = o.def, .predicate = o.predicate, .args = args })) return error.GapOutlives;
+        var need = o.need;
+        const status = (try solver.normalize(if (need == .goal) &need.goal else &args)).status;
+        if (status != .yes or !paid.contains(.{ .def = o.def, .need = need, .args = args })) return error.GapOutlives;
     }
     return out;
 }
@@ -154,7 +155,6 @@ pub fn finish(a: std.mem.Allocator, ts: ty.Types, built: *const g.Body, q: anyty
     return .{ .body = body };
 }
 test {
-    _ = @import("test.zig");
     _ = @import("unions.zig");
     _ = @import("drops/coroutine.zig");
 }

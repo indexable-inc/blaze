@@ -284,13 +284,6 @@ pub const Store = struct {
         if (!std.mem.eql(u8, &entry.compiled_key, &key)) return error.Corrupt;
         return entry;
     }
-    pub fn saveImage(self: Store, a: Allocator, key: [32]u8, image: Image) !void {
-        try self.save(&(std.fmt.bytesToHex(key, .lower) ++ ".bzjit".*), key, try encode(a, image));
-    }
-    pub fn loadImage(self: Store, a: Allocator, key: [32]u8, tier: u8) !?Image {
-        const image = try decode(a, try self.load(a, &(std.fmt.bytesToHex(key, .lower) ++ ".bzjit".*), key) orelse return null);
-        return if (image.opt_tier == tier and std.mem.eql(u8, image.target_tag, target_tag)) image else null;
-    }
 };
 
 test "store.store_tests. BZJIT02 function publication, collision, replacement and corruption" {

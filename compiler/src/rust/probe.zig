@@ -1,15 +1,15 @@
 //! Status-only compiler requests. The broker supplies a restricted reader for
 //! stdin and declared sources. No path or tool from argv is ever opened here.
 const std = @import("std");
-const ids = @import("../ids.zig");
-const names = @import("../names/crate.zig");
-const defs = @import("../names/defs.zig");
-const Session = @import("../session.zig").Session;
-const ty = @import("../types/ty.zig");
-const body = @import("../body/mod.zig");
-const flow = @import("../flow/mod.zig");
-const data = @import("../items/data.zig");
-const tree = @import("../syntax/tree.zig");
+const ids = @import("ids.zig");
+const names = @import("names/crate.zig");
+const defs = @import("names/defs.zig");
+const Session = @import("session.zig").Session;
+const ty = @import("types/ty.zig");
+const body = @import("body/mod.zig");
+const flow = @import("flow/mod.zig");
+const data = @import("items/data.zig");
+const tree = @import("syntax/tree.zig");
 const S = []const u8;
 const A = std.mem.Allocator;
 const release = "1.102.0-nightly";
@@ -22,9 +22,9 @@ pub const Context = struct {
     sysroot: ?S = null,
     target: S,
     out_dir: S,
-    read: @import("../names/modules.zig").Read,
+    read: @import("names/modules.zig").Read,
     libraries: []const *const names.Crate = &.{},
-    cfg: @import("../names/cfg.zig").Set = .{},
+    cfg: @import("names/cfg.zig").Set = .{},
 };
 
 /// A rejected probe is a Rust error. A gap is Rust that this front end cannot
@@ -187,8 +187,8 @@ fn parse(a: A, args: []const S, ctx: Context) !Options {
 /// architecture, and verify.sh compares both files with that compiler.
 fn targetFeatures(triple: S) !S {
     const arch = triple[0 .. std.mem.findScalar(u8, triple, '-') orelse return error.UnsupportedProbeTarget];
-    if (eql(arch, "aarch64")) return @embedFile("target_features/aarch64.txt");
-    if (eql(arch, "x86_64") or eql(arch, "i686")) return @embedFile("target_features/x86.txt");
+    if (eql(arch, "aarch64")) return @embedFile("host/target_features/aarch64.txt");
+    if (eql(arch, "x86_64") or eql(arch, "i686")) return @embedFile("host/target_features/x86.txt");
     return error.UnsupportedProbeTarget;
 }
 
@@ -294,8 +294,8 @@ pub fn run(a: A, args: []const S, context: Context) !Result {
     return verdict.result(a);
 }
 
-const gates = @import("../names/gates.zig");
-const stability = @import("../names/stability.zig");
+const gates = @import("names/gates.zig");
+const stability = @import("names/stability.zig");
 
 fn unstable(verdict: *Verdict, root: *const names.Crate, d: ids.Def, at: defs.Place, token: tree.Token, feature: ids.Symbol) !void {
     if (stability.allowed(root, at, token, feature)) return;
@@ -317,7 +317,7 @@ fn implements(q: anytype, root: *const names.Crate, d: ids.Def, verdict: *Verdic
 }
 
 /// The uses that only types reveal. `stability.uses` has those a path names.
-fn features(mem: A, types: ty.Types, q: anytype, root: *const names.Crate, h: *const body.hir.Body, typed: *const body.typed.Typed, verdict: *Verdict) !void {
+fn features(mem: A, types: ty.Types, q: anytype, root: *const names.Crate, h: *const body.hir.Body, typed: *const @import("body/typed.zig").Typed, verdict: *Verdict) !void {
     const constant = switch (q.kind(h.owner)) {
         .fn_, .assoc_fn => (try q.signature(h.owner)).constness == .const_,
         else => true,
@@ -394,7 +394,7 @@ fn judge(mem: A, types: ty.Types, q: anytype, cache: *flow.Cache, root: *const n
     }
     if (typed.faults.len != 0) return;
     try features(mem, types, q, root, &h, &typed, verdict);
-    const erased = try @import("../types/mod.zig").fold.erase(types, output);
+    const erased = try @import("types/mod.zig").fold.erase(types, output);
     switch (try flow.runWithItems(mem, types, q, cache, &h, &typed, erased, edition, true)) {
         .body => {},
         .fault => |fault| try verdict.note(@backingInt(fault.code) < 9000, @tagName(fault.code), d, fault.origin.place, @backingInt(fault.origin.token)),

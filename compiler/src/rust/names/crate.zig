@@ -1,8 +1,6 @@
 test {
     _ = @import("../scratch.zig");
     _ = @import("tt.zig");
-    _ = @import("../body/check/integers.zig");
-    _ = @import("../ext/types/witness.zig");
     _ = @import("imports.zig");
     _ = @import("modules.zig");
     _ = @import("cfg.zig");
@@ -302,7 +300,7 @@ pub const Crate = struct {
         }
         if (c.table.resolve(d, ns, &.{name}, false)) |r| return r.res;
         if (ns == .types and !std.mem.eql(u8, c.text(name), "never")) {
-            if (std.meta.stringToEnum(@import("../types/ty.zig").Prim, c.text(name))) |prim| return .{ .prim = prim };
+            if (std.meta.stringToEnum(@import("defs.zig").Prim, c.text(name))) |prim| return .{ .prim = prim };
             return defs.integerName(c.text(name));
         }
         return null;
@@ -359,7 +357,7 @@ pub const Crate = struct {
         if (c.table.resolve(scope_id, ns, seg, global)) |r| return r;
         const problem = c.table.problem(scope_id, ns, seg, global);
         if (problem == null and !global and seg.len > 1 and ns != .macros) {
-            if (std.meta.stringToEnum(@import("../types/ty.zig").Prim, c.text(seg[0]))) |prim| if (prim != .never) return .{ .res = .{ .prim = prim }, .unresolved = @intCast(seg.len - 1) };
+            if (std.meta.stringToEnum(@import("defs.zig").Prim, c.text(seg[0]))) |prim| if (prim != .never) return .{ .res = .{ .prim = prim }, .unresolved = @intCast(seg.len - 1) };
         }
         try c.fault(p, problem orelse .unresolved_path, c.text(seg[0]));
         return .{ .res = .err };
