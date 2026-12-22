@@ -94,6 +94,8 @@ fn compiler(a: A, mode: S, call: Call, r: Request, why: *S) Refused![]const S {
         }
     }
     why.* = target;
+    // With a target alone Zig prints it and then builds a program in the package.
+    for (r.args) |arg| if (std.mem.eql(u8, arg, "--version")) return a.dupe(S, &.{ mode, "-target", try zigTarget(a, target, version), "--version", "-E" });
     var args: std.ArrayList(S) = .empty;
     try args.appendSlice(a, &.{
         mode,
@@ -162,6 +164,7 @@ test "rust.host native tool passes known flags in Zig's words and refuses the re
         .{ "clang++", "-arch arm64 -std=c++17 -E x.cc", "c++ -target aarch64-macos " ++ head ++ " -std=c++17 -E x.cc" },
         .{ "cc", "--target=x86_64-apple-macosx10.12 -c a.c", "cc -target x86_64-macos.10.12 " ++ head ++ " -c a.c" },
         .{ "cc", "-c a.c -o /dev/null", "cc -target aarch64-macos " ++ head ++ " -c a.c -o /n" },
+        .{ "cc", "--version", "cc -target aarch64-macos --version -E" },
         .{ "ar", "cqD /o/liba.a /o/a.o", "ar cqD /o/liba.a /o/a.o" },
         .{ "ranlib", "/o/liba.a", "ranlib /o/liba.a" },
     };

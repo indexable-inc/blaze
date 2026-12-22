@@ -253,10 +253,10 @@ test "rust.host a confined script compiles C, twice with the same bytes" {
         for (files, [_]S{ "t.o", "libt.a" }) |*file, name| file.* = try Dir.cwd().readFileAlloc(testing.io, try join(a, &.{ dir, name }), a, .limited(1 << 20));
         try testing.expect(files[0].len > 0 and std.mem.find(u8, files[0], f.root) == null);
     }
-    for ([_]S{ "flags", "null" }) |case| try testing.expectEqualStrings("cc=0\n", (f.script(case) catch |err| {
+    for ([_]S{ "flags", "null", "version" }) |case| try testing.expectStringEndsWith((f.script(case) catch |err| {
         std.debug.print("{s}: {s}\n", .{ case, f.runner.diagnostic });
         return err;
-    })[1].stdout);
+    })[1].stdout, "cc=0\n");
     for (made[0], made[1]) |one, two| try testing.expectEqualStrings(one, two);
 }
 
