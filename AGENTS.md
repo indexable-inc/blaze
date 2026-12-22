@@ -31,7 +31,6 @@ Future agents inherit your tools, not your effort. Spend now so that they do not
 | `zig build ladder -- DIR --rung=R` (in `compiler/`) | score the new front end over real crates; clusters failures |
 | `export PATH=<checkout>/tools/bin:$PATH` | `zig` that runs at most two heavy builds on this Mac at a time (`HEAVY=n`); the rest wait |
 | `tools/round.sh OUT` | one scoring round over all merged branches: every stage, library + top 300 (`ALL=1`: 5,000), regressions, blockers with places |
-| `tools/worker.sh BRIEF.md SLOT [rounds]` | Codex worker, resumed until its brief is done or blocked |
 | `tools/ci.sh [branch\|run\|job] [regex]` | CI state; clean log tail of each failed job, or lines matching regex |
 
 ## Map
@@ -50,6 +49,7 @@ Future agents inherit your tools, not your effort. Spend now so that they do not
 - Decide, act, say why. Best long-term design. Break our own APIs; move every caller in the same change.
 - Done = a real command uses it and the old path is deleted.
 - Bug → why did the design allow it? Fix there: type > lint/simulation > test > written rule.
+- Workers = the harness's own subagents (Agent tool, default model). Never launch another agent CLI from a shell.
 - Parallel = rounds. Workers only write: each owns its files, reads the failure lists, fixes causes, runs `zig build check` and one filtered test, commits. One coordinator merges every branch, runs `tools/round.sh OUT` (build once, score everything once), lands, hands `OUT` back. Workers never score everything, run the gate or the full suite: N workers doing that is N times the CPU for one answer.
 - Warm checkouts `/tmp/blaze-slot-1`..`8`: one worker each, own `.zig-cache`. Merge at least hourly; branches that agree alone still break each other's tests.
 - One fix per branch. Land: `tools/land.sh "Title" body.md` (merge main in, full gate, PR, admin squash). Never push `main`.
