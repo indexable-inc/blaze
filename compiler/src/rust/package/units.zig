@@ -122,7 +122,11 @@ const Plan = struct {
     opts: m.Options,
     state: []const State,
     units: std.ArrayList(Unit) = .empty,
+    /// By root file: the libraries and scripts that `add` made.
+    made: std.StringHashMapUnmanaged(std.ArrayList(usize)) = .empty,
 
+    /// The unit for `t`. A package that scripts or macros use and the program too has two nodes. Where both compile the
+    /// same they are one crate, as for cargo: a second one costs a second check, and its key names no crate alone.
     fn add(self: *Plan, n: m.Node, t: m.Target, script: ?usize, own_lib: ?usize, harness: bool) !usize {
         const a = self.a;
         const build = t.kind == .build;
@@ -157,8 +161,7 @@ const Plan = struct {
         if (t.kind == .proc_macro) try flags.append(a, "proc_macro");
         if (harness) try flags.append(a, "test");
         for (n.features) |feature| try flags.append(a, try std.fmt.allocPrint(a, "feature=\"{s}\"", .{feature}));
-        const id = self.units.items.len;
-        try self.units.append(a, .{
+        const unit: Unit = .{
             .package = n.pkg,
             .target = t,
             .crate_name = name,
@@ -173,10 +176,49 @@ const Plan = struct {
             .build_script = script,
             .host = host,
             .harness = harness,
-        });
+        };
+        const id = self.units.items.len;
+        if (t.kind != .bin and !harness) {
+            const slot = try self.made.getOrPut(a, unit.root);
+            if (!slot.found_existing) slot.value_ptr.* = .empty;
+            for (slot.value_ptr.items) |i| if (alike(self.units.items[i], unit)) {
+                // `host/modules.zig` names what macros and scripts are compiled from as units for the host.
+                self.units.items[i].host = self.units.items[i].host or host;
+                return i;
+            };
+            try slot.value_ptr.append(a, id);
+        }
+        try self.units.append(a, unit);
         return id;
     }
 };
+
+/// Everything but `host`. What that decides is in the cfgs and in what a script is told.
+fn alike(x: Unit, y: Unit) bool {
+    inline for (comptime std.meta.fieldNames(Unit)) |name| {
+        if (comptime std.mem.eql(u8, name, "host")) continue;
+        if (comptime std.mem.eql(u8, name, "package")) {
+            if (!std.mem.eql(u8, x.package.dir, y.package.dir)) return false;
+        } else if (!equal(@FieldType(Unit, name), @field(x, name), @field(y, name))) return false;
+    }
+    return true;
+}
+
+fn equal(comptime T: type, x: T, y: T) bool {
+    switch (@typeInfo(T)) {
+        .pointer => |p| {
+            if (p.child == u8) return std.mem.eql(u8, x, y);
+            if (x.len != y.len) return false;
+            for (x, y) |a, b| if (!equal(p.child, a, b)) return false;
+        },
+        .@"struct" => inline for (comptime std.meta.fieldNames(T)) |name| {
+            if (!equal(@FieldType(T, name), @field(x, name), @field(y, name))) return false;
+        },
+        .optional => |o| return if (x) |a| if (y) |b| equal(o.child, a, b) else false else y == null,
+        else => return x == y,
+    }
+    return true;
+}
 
 pub fn debug(units: []const Unit, w: *std.Io.Writer) !void {
     for (units, 0..) |u, i| {
@@ -302,5 +344,28 @@ test "rust.package scripts compile for host and query target" {
     for ([_][]const Unit{ try emit(arena.allocator(), &nodes, released), try emit(arena.allocator(), &unchecked, opts) }) |other| {
         try std.testing.expectEqualDeep(result[0], other[0]);
         try std.testing.expectEqual(result[1].cfgs.len - 3, other[1].cfgs.len);
+    }
+}
+
+test "rust.package a package for the host and the program is one crate where both compile the same" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const lib: m.Target = .{ .kind = .lib, .name = "both", .path = "src/lib.rs" };
+    const both: m.Package = .{ .name = "both", .version = "1.0.0", .dir = "both", .targets = &.{ lib, .{ .kind = .build, .name = "build-script-build", .path = "build.rs" } } };
+    const app: m.Package = .{ .name = "app", .version = "1.0.0", .dir = "app", .deps = &.{ .{ .name = "both", .package = "both" }, .{ .name = "both", .package = "both", .kind = .build } }, .targets = &.{ .{ .kind = .lib, .name = "app", .path = "src/lib.rs" }, .{ .kind = .build, .name = "build-script-build", .path = "build.rs" } } };
+    for ([_][]const S{ &.{}, &.{"more"} }, [_]usize{ 4, 6 }) |features, count| {
+        const nodes = [_]m.Node{
+            .{ .pkg = app, .root = true, .host = false, .features = &.{}, .edges = &.{ .{ .dep = 0, .node = 1 }, .{ .dep = 1, .node = 2 } } },
+            .{ .pkg = both, .root = false, .host = false, .features = &.{}, .edges = &.{} },
+            .{ .pkg = both, .root = false, .host = true, .features = features, .edges = &.{} },
+        };
+        const units = try emit(a, &nodes, .{});
+        try std.testing.expectEqual(count, units.len);
+        const app_lib = units[units.len - 1];
+        const own = app_lib.dependencies[0].unit;
+        // The name of a compiled script or macro stays the same when the program uses its crates too.
+        try std.testing.expectEqual(features.len == 0, units[own].host);
+        try std.testing.expectEqual(features.len == 0, units[app_lib.build_script.?].dependencies[0].unit == own);
     }
 }
