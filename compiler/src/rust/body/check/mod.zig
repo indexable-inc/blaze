@@ -241,10 +241,10 @@ pub fn Context(comptime Q: type) type {
                     else => continue,
                 };
                 // `&[] as *const [u8]` unsizes, so the elements are of one type. Two pointees
-                // that differ make another kind of cast, which writeback judges.
+                // that differ make another kind of cast, `&[] as *const u8` one to an element, which writeback judges.
                 const x = c.ts.get(c.table.shallow(from));
                 const y = c.ts.get(c.table.shallow(to));
-                _ = if (x == .array and y == .slice) try types.relate.eq(&c.table, x.array.elem, y.slice.elem) else try types.relate.eq(&c.table, from, to);
+                _ = if (x == .array and y != .array and y != .infer) try types.relate.eq(&c.table, x.array.elem, if (y == .slice) y.slice.elem else to) else try types.relate.eq(&c.table, from, to);
             }
             try c.lateCasts();
             try c.writeback();
@@ -255,7 +255,7 @@ pub fn Context(comptime Q: type) type {
             for (c.late_casts.items) |x| {
                 const from = c.table.shallow(x.source);
                 const to = c.table.shallow(x.target);
-                if (castCoerces(c.ts.get(from), c.ts.get(to))) _ = try ops.coerce(c, x.value, from, to);
+                if (coerces(c.ts.get(to))) _ = try ops.coerce(c, x.value, from, to);
             }
             for (c.nested.items) |child| {
                 c.lend(child);
@@ -266,10 +266,13 @@ pub fn Context(comptime Q: type) type {
                 try child.lateCasts();
             }
         }
-        /// Whether a cast between these types is a coercion, which can still teach a variable.
-        fn castCoerces(from: ty.Kind, to: ty.Kind) bool {
-            return (to == .fn_ptr and (from == .fn_def or from == .closure or from == .fn_ptr)) or
-                (from == .adt and to == .adt and from.adt.def == to.adt.def);
+        /// Whether a cast to this type is always a coercion: `x.as_ref() as &str` says what `as_ref` gives.
+        fn coerces(to: ty.Kind) bool {
+            return switch (to) {
+                .ref, .fn_ptr, .adt, .array, .tuple, .param => true,
+                .alias => |a| a.kind == .projection,
+                else => false,
+            };
         }
 
         /// An inline constant shares its parent's variables. What it owes names its own
@@ -515,12 +518,19 @@ pub fn Context(comptime Q: type) type {
                 .method => |x| return calls.method(c, e, x, expected),
                 .cast => |x| {
                     const target = try c.written(x.ty, .{ .expr = e });
-                    const pointee = c.ts.tag(c.table.shallow(target)) == .fn_ptr;
-                    const source = try c.part(x.value, if (pointee) target else null, null);
+                    if (coerces(c.ts.get(try calls.known(c, target)))) {
+                        const value = try c.hinted(x.value, target);
+                        return ops.coerce(c, x.value, value, target) catch |err| {
+                            if (c.failure) |*f| if (f.code == .mismatched_types) {
+                                f.code = .non_primitive_cast;
+                            };
+                            return err;
+                        };
+                    }
+                    const source = try c.expr(x.value, null);
                     const left = c.ts.get(c.table.shallow(source));
                     const right = c.ts.get(c.table.shallow(target));
                     if (right == .ptr and (c.ts.flags(target).has_infer or c.ts.flags(source).has_infer)) try c.casts.append(c.a, .{ source, target });
-                    if (castCoerces(left, right)) return ops.coerce(c, x.value, source, target);
                     if (left == .infer or right == .infer) try c.late_casts.append(c.a, .{ .value = x.value, .source = source, .target = target });
                     return target;
                 },
@@ -764,7 +774,8 @@ fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anye
         .value => |base| {
             var original = try calls.known(c, try c.hinted(base, result));
             // `..Default::default()` says nothing about its own type.
-            if (c.ts.tag(original) == .infer and try types.relate.eq(&c.table, original, result)) original = c.table.shallow(result);
+            // `..BitPtr::DANGLING` has parameters that only the result decides.
+            if (c.ts.flags(try c.table.resolve(original)).has_infer and try types.relate.eq(&c.table, original, result)) original = c.table.shallow(result);
             const k = c.ts.get(original);
             if (k != .adt or k.adt.def != d) return c.fault(base, .mismatched_types, original, result);
             for (fs, seen) |f, explicit| {
