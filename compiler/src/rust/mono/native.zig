@@ -274,7 +274,7 @@ test "rust.mono code rung scores shared demands once in a package" {
     out = std.Io.Writer.Allocating.init(a);
     try t.expectEqual(1, try ladder.command(a, t.io, &.{ root, "--rung=code", "--jobs=1", "--failures" }, &out.writer));
     try t.expect(std.mem.indexOf(u8, out.written(), "4 demands, 3 instances") != null);
-    try t.expect(std.mem.indexOf(u8, out.written(), "broken token") != null);
+    try t.expect(std.mem.indexOf(u8, out.written(), "sample::broken  root.rs:1: fn broken()") != null);
     // The body rung refused it, so it is not a failure of this one.
     try t.expect(std.mem.indexOf(u8, out.written(), "0 failed here, 1 blocked (items 0, bodies 1, flow 0)") != null);
     try t.expect(std.mem.indexOf(u8, out.written(), "blocked by bodies: ") != null);
@@ -479,11 +479,10 @@ test "rust.mono bounded parallel scoring retains only reached instances" {
     var out: Product = .{};
     var coverage: mono.Coverage = .{ .root = root.options.id };
     try mono.fromDatabase(a, &db, root, lease.pool, &out, .{ .backing = t.allocator, .coverage = &coverage });
-    errdefer for (std.meta.tags(mono.Step)) |step| for (coverage.failures.get(step).keys()) |reason| std.debug.print("failure {s} {s}\n", .{ @tagName(step), reason });
-    try t.expectEqual(11, coverage.done);
-    var causes: usize = 0;
-    for (coverage.failures.values) |found| causes += found.count();
-    try t.expectEqual(1, causes);
+    errdefer for (coverage.failures.items) |f| std.debug.print("failure {t} {s}\n", .{ f.step, f.reason });
+    try t.expectEqual(11, coverage.done.items.len);
+    for (coverage.failures.items) |f| try t.expectEqualStrings(coverage.failures.items[0].reason, f.reason);
+    try t.expect(coverage.failures.items.len != 0);
     try t.expectEqual(2, out.chain);
 }
 pub fn tests(self: anytype, root: anytype, workers: ?*work.WorkPool) !void {

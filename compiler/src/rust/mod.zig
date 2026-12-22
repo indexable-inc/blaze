@@ -1,6 +1,7 @@
 //! See README.md.
 const std = @import("std");
 pub const ids = @import("ids.zig");
+pub const state = @import("state.zig");
 pub const syntax = @import("syntax/parse.zig");
 pub const tokens = @import("syntax/tokens.zig");
 pub const tree = @import("syntax/tree.zig");
@@ -21,10 +22,13 @@ pub const code = @import("code/lower.zig");
 
 test {
     _ = ids;
+    _ = state;
     _ = flow;
     _ = body;
     _ = @import("body/check/calls.zig");
     _ = @import("types/outlives.zig");
+    _ = @import("ext/types/scope.zig");
+    _ = @import("ext/types/given.zig");
     _ = @import("body/check/associated.zig");
     _ = @import("body/check/operator.zig");
     _ = layout;

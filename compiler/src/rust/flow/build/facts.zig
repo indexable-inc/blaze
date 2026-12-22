@@ -392,6 +392,16 @@ pub fn operands(s: anytype, r: hir.Range(hir.Expr), receiver: ?hir.Expr) anyerro
     return evaluate(s, s.h.list(r), receiver);
 }
 
+/// The operands of `call`, then the ones it takes from its scope.
+pub fn taking(s: anytype, call: hir.Expr, r: hir.Range(hir.Expr), receiver: ?hir.Expr) anyerror!g.Range {
+    const rows = @import("../../ext/types/given.zig").of(s.t.given, call);
+    if (rows.len == 0) return operands(s, r, receiver);
+    const all = try s.a.alloc(hir.Expr, r.len + rows.len);
+    @memcpy(all[0..r.len], s.h.list(r));
+    for (all[r.len..], rows) |*value, row| value.* = row.value;
+    return evaluate(s, all, receiver);
+}
+
 /// A closure takes its arguments as they are written. A method of the
 /// `Fn` family takes them in one tuple.
 pub fn indirect(s: anytype, callee: hir.Expr, args: hir.Range(hir.Expr), res: typed.Resolution, o: hir.Origin) anyerror!struct { g.Operand, g.Range } {

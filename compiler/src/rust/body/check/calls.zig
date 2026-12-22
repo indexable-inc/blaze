@@ -10,6 +10,8 @@ const fold = @import("../../types/fold.zig");
 const eq = @import("../../types/relate.zig").eq;
 const solver = @import("../../types/solve/root.zig");
 const outlives = @import("../../types/outlives.zig");
+const scope = @import("../../ext/types/scope.zig");
+const given = @import("../../ext/types/given.zig");
 const T = ty.Term;
 const Def = ids.Def;
 const Expr = hir.Expr;
@@ -183,7 +185,7 @@ pub const Waits = struct {
     }
 
     /// New goals, then the ones whose variables moved.
-    fn refill(w: *Waits, c: anytype) !void {
+    pub fn refill(w: *Waits, c: anytype) !void {
         const before = w.seen;
         const journal = c.table.journal.items;
         while (w.seen < journal.len) : (w.seen += 1) {
@@ -196,6 +198,7 @@ pub const Waits = struct {
             w.restless.clearRetainingCapacity();
         }
         for (c.pending.items) |goal| {
+            if (comptime scope.supported(@TypeOf(c))) try c.scopes.record(c.a, goal);
             try w.ready.append(c.a, @intCast(w.slots.items.len));
             try w.slots.append(c.a, .{ .goal = goal, .state = .ready });
         }
@@ -346,7 +349,7 @@ fn expand(c: anytype, s: anytype) !void {
 
 // The result variable of one projection can be constrained by another
 // projection from the return type. Compare their values in the same environment.
-fn proveGoal(c: anytype, s: anytype, pred: T) anyerror!solver.Result {
+pub fn proveGoal(c: anytype, s: anytype, pred: T) anyerror!solver.Result {
     const first = try s.prove(pred);
     if (first.status == .yes or first.status == .overflow or c.ts.tag(pred) != .is_projection) return first;
     var goal = c.ts.get(pred).is_projection;
@@ -427,15 +430,16 @@ pub fn deferProjections(c: anytype, at: Expr, term: T) !T {
     return result;
 }
 
-fn arguments(c: anytype, e: Expr, args: hir.Range(Expr), sig: T, receiver: bool, expected: ?T) anyerror!T {
+/// The last `hidden` parameters come from the scope of the call.
+fn arguments(c: anytype, e: Expr, args: hir.Range(Expr), sig: T, receiver: bool, hidden: u32, expected: ?T) anyerror!T {
     const s = c.ts.get(try deferProjections(c, e, sig)).sig;
     if (s.flags.variadic) return error.VariadicArguments;
     const all = c.ts.items(s.tys);
     if (all.len == 0) return error.EmptySignature;
     const out = all[all.len - 1].term();
-    if (all.len - 1 != @as(usize, args.len) + @as(usize, @intFromBool(receiver)))
+    if (all.len - 1 != @as(usize, args.len) + @as(usize, @intFromBool(receiver)) + hidden)
         return c.fault(e, .argument_count, .err, .err);
-    const inputs = all[@intFromBool(receiver) .. all.len - 1];
+    const inputs = all[@intFromBool(receiver) .. all.len - 1 - hidden];
     // The expected result only suggests argument types: the result itself
     // can still coerce, as `Box::new(f)` does for `Box<dyn Fn()>`.
     const hints = try c.a.alloc(T, inputs.len);
@@ -464,13 +468,15 @@ fn arguments(c: anytype, e: Expr, args: hir.Range(Expr), sig: T, receiver: bool,
             try argument(c, a, param.term(), hint);
         };
     }
+    try given.fill(c, e, all[all.len - 1 - hidden .. all.len - 1]);
     return out;
 }
 
 fn argument(c: anytype, a: Expr, param: T, hint: T) !void {
     if (comptime @hasDecl(@TypeOf(c.*), "hinted")) {
         const formal = try c.table.resolve(param);
-        if (try c.table.resolve(hint) != formal) {
+        // A bare variable expects nothing, and would hide the goals on `formal`.
+        if (c.ts.tag(c.table.shallow(hint)) != .infer and try c.table.resolve(hint) != formal) {
             // No argument has an unsized type, so such a hint is not a target.
             if (try unsized(c, hint)) {
                 _ = try @import("ops.zig").coerce(c, a, try c.hinted(a, c.table.shallow(hint)), formal);
@@ -519,18 +525,18 @@ pub fn call(c: anytype, e: Expr, x: @FieldType(hir.Node, "call"), expected: ?T) 
             },
             .fn_def => |f| {
                 c.resolution[@backingInt(e)] = .{ .item = .{ .def = f.def, .args = f.args } };
-                return arguments(c, e, x.args, try signature(c, f.def, f.args), false, expected);
+                return arguments(c, e, x.args, try signature(c, f.def, f.args), false, try given.implicit(c, f.def), expected);
             },
             inline .closure, .coroutine_closure => |cl| {
                 const found = try c.lambda.get(cl.def);
                 const m: ty.Mutability = if (found.kind == .fn_mut) .mut else .not;
                 if (found.kind != .fn_once) try c.adjust(x.callee, .{ .borrow = .{ .mutability = m, .two_phase = m == .mut } }, try reference(c.ts, callee, m));
                 c.resolution[@backingInt(e)] = .{ .item = .{ .def = cl.def, .args = cl.args } };
-                return arguments(c, e, x.args, found.signature.sig, false, expected);
+                return arguments(c, e, x.args, found.signature.sig, false, 0, expected);
             },
             .fn_ptr => |p| {
                 c.resolution[@backingInt(e)] = .builtin;
-                return arguments(c, e, x.args, try fold.erase(c.ts, p.sig), false, expected);
+                return arguments(c, e, x.args, try fold.erase(c.ts, p.sig), false, 0, expected);
             },
             .infer => return error.InferredCallee,
             .prim, .tuple, .array, .slice, .ptr => return c.fault(e, .not_callable, callee, .err),
@@ -602,7 +608,7 @@ fn callable(c: anytype, e: Expr, x: @FieldType(hir.Node, "call"), callee: T, exp
     };
     const all = try solver.concat(c.ts, elems, &.{.of(.ty, out)});
     const sig = try c.ts.make(.{ .sig = .{ .tys = all, .flags = .{}, .abi = .empty } });
-    return try arguments(c, e, x.args, sig, false, expected);
+    return try arguments(c, e, x.args, sig, false, 0, expected);
 }
 
 const Overloaded = struct { kind: ty.ClosureKind, inputs: T, parent: Def };
@@ -631,7 +637,7 @@ pub fn method(c: anytype, e: Expr, x: Method, expected: ?T) anyerror!T {
     if (comptime !@hasDecl(@TypeOf(c.q.*), "inherentImpls")) return error.MethodFacts;
     if (comptime @hasField(@TypeOf(c.q.*), "db")) if (!c.q.db.indexed) return error.MissingImplIndex;
     const sig = try select(c, e, x, try known(c, try c.expr(x.receiver, null)));
-    return arguments(c, e, x.args, sig, true, expected);
+    return arguments(c, e, x.args, sig, true, try given.implicit(c, c.resolution[@backingInt(e)].item.def), expected);
 }
 
 /// The types that dereferencing a receiver gives, found as they are needed.
@@ -754,6 +760,7 @@ fn take(c: anytype, s: anytype, e: Expr, x: Method, chain: []const T, p: Pick) !
         },
         .const_ptr => try c.adjust(x.receiver, .mut_to_const_ptr, p.target),
     }
+    if (m.receiver) |wrapped| try scope.receive(c, x.receiver, p.target, wrapped);
     c.resolution[@backingInt(e)] = .{ .item = .{ .def = p.candidate.item, .args = m.args } };
     return m.sig;
 }

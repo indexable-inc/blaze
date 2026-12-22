@@ -5,13 +5,14 @@ const ty = @import("../../types/ty.zig");
 const fold = @import("../../types/fold.zig");
 const eq = @import("../../types/relate.zig").eq;
 const solver = @import("../../types/solve/root.zig");
+const scope = @import("../../ext/types/scope.zig");
 const T = ty.Term;
 const Def = ids.Def;
 const Expr = hir.Expr;
 
 const calls = @import("calls.zig");
 pub const Candidate = struct { parent: Def, item: Def, is_trait: bool };
-const Match = struct { args: T, sig: T };
+const Match = struct { args: T, sig: T, receiver: ?T = null };
 
 pub fn attempt(c: anytype, s: anytype, at: Expr, target: T, cand: Candidate, dot: bool, commit: bool) anyerror!?Match {
     if (dot and !(try c.q.signature(cand.item)).has_self) return null;
@@ -24,7 +25,7 @@ pub fn attempt(c: anytype, s: anytype, at: Expr, target: T, cand: Candidate, dot
             c.pending.shrinkRetainingCapacity(n);
         }
     }
-    const args = try calls.freshArgs(c, cand.item);
+    var args = try calls.freshArgs(c, cand.item);
 
     var sig: T = .err;
     const required = if (dot) blk: {
@@ -35,7 +36,20 @@ pub fn attempt(c: anytype, s: anytype, at: Expr, target: T, cand: Candidate, dot
     } else if (cand.is_trait) c.ts.items(args)[0].term() else try fold.erase(c.ts, try fold.subst(c.ts, (try c.q.impl(cand.parent)).self, args));
     if (c.ts.flags(required).has_alias) return error.ReceiverAlias;
     if (!try eq(&c.table, target, required)) return null;
+    var receiver: ?T = null;
+    if (commit) {
+        const wrapped = try scope.arguments(c, at, if (cand.is_trait) cand.parent else null, cand.parent, cand.item, args);
+        if (c.ts.flags(wrapped).has_via and wrapped != try c.table.resolve(args)) {
+            args = wrapped;
+            if (dot) {
+                sig = try calls.signature(c, cand.item, args);
+                receiver = c.ts.items(c.ts.get(sig).sig.tys)[0].term();
+            }
+        }
+    }
     if (cand.is_trait) {
+        const scoped = if (commit) null else try scope.mayApply(c, try traitGoal(c, cand.parent, args));
+        if (scoped) |holds| return if (holds) .{ .args = .no_args, .sig = .err } else null;
         if (!commit and !try possibleHead(c, s.env, cand.parent, c.table.shallow(c.ts.items(args)[0].term()))) return null;
         try traitBound(c, at, cand.parent, args);
     }
@@ -59,7 +73,7 @@ pub fn attempt(c: anytype, s: anytype, at: Expr, target: T, cand: Candidate, dot
         .overflow => return error.MethodPredicateOverflow,
     };
     accept = commit;
-    return if (commit) .{ .args = args, .sig = sig } else .{ .args = .no_args, .sig = .err };
+    return if (commit) .{ .args = args, .sig = sig, .receiver = receiver } else .{ .args = .no_args, .sig = .err };
 }
 
 // Probe only the finite numeric family. Arguments and fallback still
@@ -127,9 +141,9 @@ fn inScope(c: anytype, at: Expr, name: ids.Symbol) ![]const Def {
     const parents = c.q.traitsWithMember(name);
     if (parents.len == 0) return parents;
     const traits = if (block.len != 0) block else c.q.traitsInScope(c.q.row(c.b.owner).place);
-    const scope = try c.scope.getOrPut(c.a, traits.ptr);
-    const set = scope.value_ptr;
-    if (!scope.found_existing) {
+    const entry = try c.scope.getOrPut(c.a, traits.ptr);
+    const set = entry.value_ptr;
+    if (!entry.found_existing) {
         set.* = .empty;
         try set.ensureTotalCapacity(c.a, @intCast(traits.len));
         for (traits) |tr| set.putAssumeCapacity(tr, {});
@@ -374,17 +388,20 @@ fn typeBase(c: anytype, e: Expr, p: *const hir.Path) !T {
 }
 
 pub fn traitBound(c: anytype, at: Expr, parent: Def, args: T) !void {
+    try c.pending.append(c.a, .{ .at = at, .pred = try traitGoal(c, parent, args) });
+}
+
+fn traitGoal(c: anytype, parent: Def, args: T) !T {
     const count = (try c.q.generics(parent)).count();
     const all = c.ts.items(args);
     if (count == 0 or count > all.len) return error.TraitMethodArguments;
-    const goal = try c.ts.make(.{ .is_trait = .{
+    return c.ts.make(.{ .is_trait = .{
         .trait = parent,
         .args = try c.ts.list(all[0..count]),
         .regions = 0,
         .polarity = .positive,
         .constness = .not,
     } });
-    try c.pending.append(c.a, .{ .at = at, .pred = goal });
 }
 
 fn direct(c: anytype, e: Expr, def: Def, subject: ?T) !T {

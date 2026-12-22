@@ -439,7 +439,7 @@ const Builder = struct {
                 const callee, const args = switch (s.ts.tag(s.result(v.callee))) {
                     .fn_def, .fn_ptr => blk: {
                         const callee = try s.operand(v.callee);
-                        break :blk .{ callee, try nominal.operands(s, v.args, null) };
+                        break :blk .{ callee, try nominal.taking(s, e, v.args, null) };
                     },
                     else => try nominal.indirect(s, v.callee, v.args, r, o),
                 };
@@ -554,7 +554,7 @@ const Builder = struct {
             .cast => |v| try adjust.cast(s, v.value, d, t, o),
             .method => |v| {
                 if (r != .item) return error.GapMethod;
-                try s.dispatch(i, d, try nominal.operands(s, v.args, v.receiver));
+                try s.dispatch(i, d, try nominal.taking(s, e, v.args, v.receiver));
             },
             .struct_ => return error.GapStruct,
             .let_ => return error.GapLetChain,

@@ -1,52 +1,19 @@
-//! Per-root snapshots survive arena resets between plans. Times are summed
-//! worker durations. File coverage uses the source buffers loaded by names.
+//! Every rung over the pinned library and the most downloaded crates, saved as a ledger.
+//! Times are summed worker durations. File coverage uses the source buffers loaded by names.
 const std = @import("std");
 const builtin = @import("builtin");
+const ledger = @import("ledger.zig");
+const Rung = @import("mod.zig").Rung;
+const now = @import("../accel/platform.zig").now;
 const Io = std.Io;
 const A = std.mem.Allocator;
 const S = []const u8;
-const Rung = @import("mod.zig").Rung;
-const now = @import("../accel/platform.zig").now;
-pub const Group = enum { sysroot, corpus };
 const rungs = [_]Rung{ .graph, .lex, .syntax, .names, .items, .bodies, .flow, .code };
 const units = std.EnumArray(Rung, S).init(.{ .graph = "roots", .lex = "files", .syntax = "files", .names = "paths", .items = "defs", .bodies = "bodies", .flow = "bodies", .code = "instances", .run = "programs" });
 
-const Cell = struct {
-    measured: bool = false,
-    done: usize = 0,
-    total: usize = 0,
-    blocked: bool = false,
-    ns: u64 = 0,
-
-    fn add(c: *Cell, x: Cell) void {
-        c.measured = true;
-        c.done += x.done;
-        c.total += x.total;
-        c.blocked = c.blocked or x.blocked;
-        c.ns += x.ns;
-    }
-
-    fn complete(c: Cell) bool {
-        return c.measured and !c.blocked and c.done == c.total;
-    }
-
-    fn worse(c: Cell, old: Cell) bool {
-        if (!old.measured) return false;
-        if (!c.measured or (old.complete() and !c.complete())) return true;
-        if (c.complete()) return false;
-        // An earlier rung that accepts more hands on more work; failing at new work is not a loss.
-        if (c.done >= old.done) return false;
-        if (c.total == 0 or old.total == 0) return true;
-        return @as(u128, c.done) * old.total < @as(u128, old.done) * c.total;
-    }
-};
-
-const Root = std.EnumArray(Rung, Cell);
-const Roots = std.StringArrayHashMapUnmanaged(Root);
-const Table = std.EnumArray(Group, Roots);
-
 const Blocker = struct {
     rung: Rung,
+    mark: ledger.Mark,
     text: S,
     hits: usize = 0,
     sole: usize = 0,
@@ -61,176 +28,86 @@ const Blocker = struct {
 
 pub const Report = struct {
     a: A,
-    lock: @import("../fast/sync.zig").Lock = .{},
-    table: Table = .initFill(.empty),
-    blockers: std.EnumArray(Rung, std.StringHashMapUnmanaged(Blocker)) = .initFill(.empty),
+    table: ledger.Table = .initFill(.empty),
 
-    pub fn record(report: *Report, group: Group, root: S, rung: Rung, done: usize, total: usize, ns: u64, reasons: []const S) !void {
-        if (done > total) return error.InvalidRungCount;
-        report.lock.lock();
-        defer report.lock.unlock();
+    /// Copies everything, since the caller's arenas end with the run.
+    pub fn record(report: *Report, group: ledger.Group, root: *const ledger.Root) !void {
         const a = report.a;
-        const entry = try report.table.getPtr(group).getOrPut(a, root);
-        if (!entry.found_existing) {
-            if (root.len == 0) return error.InvalidRoot;
-            for (root) |ch| if (ch < 32 or ch == 127) return error.InvalidRoot;
-            entry.key_ptr.* = try a.dupe(u8, root);
-            entry.value_ptr.* = .initFill(.{});
-        }
-        const cell = entry.value_ptr.getPtr(rung);
-        if (cell.measured) return error.DuplicateScore;
-        cell.* = .{ .measured = true, .done = done, .total = total, .ns = ns, .blocked = reasons.len > 0 };
-        for (reasons) |reason| {
-            const e = try report.blockers.getPtr(rung).getOrPut(a, reason);
-            if (!e.found_existing) {
-                e.key_ptr.* = try a.dupe(u8, reason);
-                e.value_ptr.* = .{ .rung = rung, .text = e.key_ptr.* };
-            }
-            e.value_ptr.hits += 1;
-            if (reasons.len == 1) e.value_ptr.sole += 1;
-        }
+        const name = std.fs.path.basename(root.dir);
+        if (name.len == 0) return error.InvalidRoot;
+        for (name) |ch| if (ch < 32 or ch == 127) return error.InvalidRoot;
+        for (root.cells.values) |c| if (c.done > c.total) return error.InvalidRungCount;
+        const slot = try report.table.getPtr(group).getOrPut(a, name);
+        if (slot.found_existing) return error.DuplicateScore;
+        const dir = try a.dupe(u8, root.dir);
+        slot.key_ptr.* = std.fs.path.basename(dir);
+        slot.value_ptr.* = .{ .dir = dir, .cells = root.cells };
+        try slot.value_ptr.rows.copy(a, &root.rows);
+        try slot.value_ptr.rows.settle(std.heap.smp_allocator);
     }
 
-    pub fn source(report: *Report, group: Group, root: S, cr: *const @import("../rust/names/crate.zig").Crate) !void {
-        var files: usize = 0;
-        var lex: usize = 0;
-        var parsed: usize = 0;
-        for (cr.sources()) |src| {
-            if (src.from != .file) continue;
-            files += 1;
-            if (std.mem.indexOfScalar(@import("../rust/syntax/tokens.zig").Tag, src.tokens.tags, .invalid) != null) continue;
-            lex += 1;
-            if (src.tree.errors.items.len == 0) parsed += 1;
-        }
-        try report.record(group, root, .lex, lex, files, 0, if (lex == files) &.{} else &.{"invalid token"});
-        try report.record(group, root, .syntax, parsed, files, 0, if (parsed == files) &.{} else &.{"file syntax"});
-    }
-
-    fn summarize(report: *Report, w: *Io.Writer, previous: *const Table) !void {
-        try w.writeAll("rung    units     sysroot          corpus             clean roots  worker ms  change\n");
-        for (rungs) |rung| {
-            try w.print("{s:<8}{s:<10}", .{ @tagName(rung), units.get(rung) });
-            var clean: i64 = 0;
-            var ns: u64 = 0;
-            var delta: i64 = 0;
-            var compared: usize = 0;
-            var count: usize = 0;
-            for (std.meta.tags(Group)) |group| {
-                const roots = report.table.getPtr(group);
-                count += roots.count();
-                var sum = Cell{};
-                for (roots.keys(), roots.values()) |key, *row| {
-                    const current = row.get(rung);
-                    if (current.measured) sum.add(current);
-                    clean += @intFromBool(current.complete());
-                    if (previous.getPtrConst(group).get(key)) |old| {
-                        const before = old.get(rung);
-                        compared += 1;
-                        delta += @as(i64, @intFromBool(current.complete())) - @as(i64, @intFromBool(before.complete()));
-                    }
+    fn summarize(report: *Report, w: *Io.Writer, previous: ?*const ledger.Table) !void {
+        try w.writeAll("Every crate here compiles with rustc, so each `wrong` is a bug of ours. blocked: something before it failed.\n");
+        try w.print("{s:<8}{s:<10}{s:<8}{s:>9}{s:>8}{s:>8}{s:>9}{s:>10}{s:>9}{s:>11}  clean roots before\n", .{ "rung", "units", "group", "ok", "gap", "wrong", "blocked", "total", "clean", "worker ms" });
+        var blockers: std.StringArrayHashMapUnmanaged(Blocker) = .empty;
+        for (rungs) |rung| for (std.enums.values(ledger.Group)) |group| {
+            const roots = report.table.getPtr(group);
+            var sum: ledger.Cell = .{};
+            var marks: std.EnumArray(ledger.Mark, u64) = .initFill(0);
+            var ok: u64 = 0;
+            var clean: usize = 0;
+            var clean_before: usize = 0;
+            for (roots.keys(), roots.values()) |name, *root| {
+                const cell = root.cells.get(rung);
+                sum.total += cell.total;
+                sum.done += cell.done;
+                sum.ns += cell.ns;
+                ok += root.rows.ok.getPtrConst(rung).items.len;
+                clean += @intFromBool(root.clean(rung));
+                if (previous) |old| if (old.getPtrConst(group).getPtr(name)) |before| {
+                    clean_before += @intFromBool(before.clean(rung));
+                };
+                var reasons: std.StringArrayHashMapUnmanaged(ledger.Mark) = .empty;
+                for (root.rows.bad.items) |row| if (row.rung == rung) {
+                    marks.getPtr(row.mark).* += row.n;
+                    if (row.mark != .blocked) try reasons.put(report.a, row.reason, row.mark);
+                };
+                for (reasons.keys(), reasons.values()) |reason, mark| {
+                    const e = try blockers.getOrPut(report.a, try std.fmt.allocPrint(report.a, "{t} {s}", .{ rung, reason }));
+                    if (!e.found_existing) e.value_ptr.* = .{ .rung = rung, .text = reason, .mark = mark };
+                    e.value_ptr.hits += 1;
+                    e.value_ptr.sole += @intFromBool(reasons.count() == 1);
                 }
-                ns += sum.ns;
-                var buf: [48]u8 = undefined;
-                const totals = if (sum.measured) try std.fmt.bufPrint(&buf, "{d}/{d}", .{ sum.done, sum.total }) else "unmeasured";
-                try w.print("{s:<16} ", .{totals});
             }
-            var clean_buf: [48]u8 = undefined;
-            const clean_text = try std.fmt.bufPrint(&clean_buf, "{d}/{d}", .{ clean, count });
-            try w.print("{s:>12} ", .{clean_text});
-            if (ns != 0) try w.print("{d:>9}  ", .{ns / std.time.ns_per_ms}) else try w.writeAll("        -  ");
-            if (compared != 0) try w.print("{d} roots\n", .{delta}) else try w.writeAll("-\n");
-        }
-        var list: std.ArrayList(Blocker) = .empty;
-        for (rungs) |rung| {
-            var it = report.blockers.getPtr(rung).valueIterator();
-            while (it.next()) |blocker| try list.append(report.a, blocker.*);
-        }
-        std.mem.sortUnstable(Blocker, list.items, {}, Blocker.less);
+            // An item can be answered and still break a rule, so its rows decide, not the answers.
+            const good = switch (rung) {
+                .items, .bodies, .flow => ok,
+                .lex, .syntax, .graph, .names, .code, .run => sum.done,
+            };
+            const known = good + marks.get(.gap) + marks.get(.wrong);
+            const blocked = switch (rung) {
+                .items, .bodies, .flow, .code => sum.total -| known,
+                .lex, .syntax, .graph, .names, .run => marks.get(.blocked),
+            };
+            try w.print("{t:<8}{s:<10}{t:<8}{d:>9}{d:>8}{d:>8}{d:>9}{d:>10}{d:>5}/{d:<3}{d:>11}  ", .{ rung, units.get(rung), group, good, marks.get(.gap), marks.get(.wrong), blocked, sum.total, clean, roots.count(), sum.ns / std.time.ns_per_ms });
+            if (previous != null) try w.print("{d}\n", .{clean_before}) else try w.writeAll("-\n");
+        };
+        std.mem.sortUnstable(Blocker, blockers.values(), {}, Blocker.less);
         try w.writeAll("Top blockers by roots unlocked on that rung (sole / affected)\n");
-        for (list.items[0..@min(5, list.items.len)]) |b| {
-            try w.print("  {d}/{d} {t} ", .{ b.sole, b.hits, b.rung });
+        for (blockers.values()[0..@min(5, blockers.count())]) |b| {
+            try w.print("  {d}/{d} {t} {t} ", .{ b.sole, b.hits, b.mark, b.rung });
             for (b.text[0..@min(100, b.text.len)]) |ch| try w.writeByte(if (ch < 32 or ch == 127) '?' else ch);
             try w.writeByte('\n');
         }
-        var worse: usize = 0;
-        for (std.meta.tags(Group)) |group| {
-            const roots = report.table.getPtr(group);
-            const keys = try report.a.dupe(S, roots.keys());
-            std.mem.sortUnstable(S, keys, {}, struct {
-                fn less(_: void, x: S, y: S) bool {
-                    return std.mem.lessThan(u8, x, y);
-                }
-            }.less);
-            for (keys) |key| {
-                const old = previous.getPtrConst(group).get(key) orelse continue;
-                const current = roots.get(key).?;
-                var printed = false;
-                for (rungs) |rung| {
-                    if (!current.get(rung).worse(old.get(rung))) continue;
-                    if (!printed) {
-                        try w.print("WORSE {t} {s}", .{ group, key });
-                        printed = true;
-                        worse += 1;
-                    }
-                    try w.print(" {t}", .{rung});
-                }
-                if (printed) try w.writeByte('\n');
-            }
-        }
-        if (worse == 0) try w.writeAll(if (previous.getPtrConst(.corpus).count() == 0) "First score\n" else "No worse roots\n");
     }
 };
 
-fn load(a: A, io: Io, file: S) !Table {
-    var table: Table = .initFill(.empty);
-    const bytes = Io.Dir.cwd().readFileAlloc(io, file, a, .limited(16 << 20)) catch |err| switch (err) {
-        error.FileNotFound => return table,
-        else => return err,
-    };
-    var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
-    while (lines.next()) |line| {
-        var fields = std.mem.splitScalar(u8, line, '\t');
-        const group = std.meta.stringToEnum(Group, fields.next() orelse return error.InvalidScore) orelse return error.InvalidScore;
-        const root = fields.next() orelse return error.InvalidScore;
-        const rung = std.meta.stringToEnum(Rung, fields.next() orelse return error.InvalidScore) orelse return error.InvalidScore;
-        const entry = try table.getPtr(group).getOrPut(a, root);
-        if (!entry.found_existing) entry.value_ptr.* = .initFill(.{});
-        const cell = entry.value_ptr.getPtr(rung);
-        if (cell.measured) return error.InvalidScore;
-        cell.* = .{
-            .measured = true,
-            .done = try std.fmt.parseInt(usize, fields.next() orelse return error.InvalidScore, 10),
-            .total = try std.fmt.parseInt(usize, fields.next() orelse return error.InvalidScore, 10),
-            .blocked = try std.fmt.parseInt(u1, fields.next() orelse return error.InvalidScore, 10) != 0,
-        };
-        if (cell.done > cell.total or fields.next() != null) return error.InvalidScore;
-    }
-    return table;
-}
-
-fn save(io: Io, file: S, table: *const Table) !void {
-    var output = try Io.Dir.cwd().createFileAtomic(io, file, .{ .replace = true });
-    defer output.deinit(io);
-    var buf: [8192]u8 = undefined;
-    var writer = output.file.writer(io, &buf);
-    for (std.meta.tags(Group)) |group| {
-        const roots = table.getPtrConst(group);
-        for (roots.keys(), roots.values()) |key, *row| {
-            for (rungs) |rung| {
-                const cell = row.get(rung);
-                if (!cell.measured) continue;
-                try writer.interface.print("{t}\t{s}\t{t}\t{d}\t{d}\t{d}\n", .{ group, key, rung, cell.done, cell.total, @intFromBool(cell.blocked) });
-            }
-        }
-    }
-    try writer.interface.flush();
-    try output.replace(io);
-}
-
-pub fn run(a: A, io: Io, limit: usize, jobs: u32, w: *Io.Writer) !u8 {
+/// Without `output` the ledger lies in ~/.blaze, and the one it replaces stays beside it.
+pub fn run(a: A, io: Io, limit: usize, jobs: u32, output: ?S, w: *Io.Writer) !u8 {
     const corpus = try @import("graph.zig").defaultHome(a);
     const home = std.fs.path.dirname(corpus) orelse return error.MissingHome;
-    const file = try std.fs.path.join(a, &.{ home, if (limit == 300) "ladder-300.tsv" else "ladder-5000.tsv" });
+    const file = output orelse try std.fs.path.join(a, &.{ home, if (limit == 300) "ladder-300.ledger" else "ladder-5000.ledger" });
+    const old = try std.fmt.allocPrint(a, "{s}.before", .{file});
     var report: Report = .{ .a = a };
     const start = now();
     try @import("names.zig").score(a, io, corpus, limit, jobs, &report);
@@ -244,62 +121,42 @@ pub fn run(a: A, io: Io, limit: usize, jobs: u32, w: *Io.Writer) !u8 {
         try w.print("  {d} MiB peak RSS", .{@divTrunc(rss, if (builtin.os.tag == .macos) 1048576 else 1024)});
     } else try w.writeAll("  peak RSS unavailable");
     try w.writeByte('\n');
-    const previous = try load(a, io, file);
-    try report.summarize(w, &previous);
-    try save(io, file, &report.table);
-    try w.print("Files loaded by names. Change counts clean roots in common. Saved to {s}\n", .{file});
+    const cwd = Io.Dir.cwd();
+    const previous: ?ledger.Table = if (try @import("names.zig").hasFile(io, file)) blk: {
+        const table = try ledger.load(a, io, file);
+        try cwd.rename(file, cwd, old, io);
+        break :blk table;
+    } else null;
+    try report.summarize(w, if (previous) |*p| p else null);
+    try ledger.save(a, io, file, &report.table);
+    if (previous) |*p| {
+        _ = try @import("compare.zig").print(a, w, p, &report.table);
+        try w.print("saved {s}; the previous score is {s}\n", .{ file, old });
+    } else try w.print("saved {s}\n", .{file});
     return 0;
 }
 
-test "rust.session score ranks single blockers and lists regressed roots across snapshots" {
+test "rust.session score counts gaps apart from errors and ranks single blockers" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    const file = try std.fs.path.join(a, &.{ try tmp.dir.realPathFileAlloc(t.io, ".", a), "scores" });
     var report: Report = .{ .a = a };
-    try report.record(.corpus, "a", .names, 1, 2, 0, &.{"one"});
-    try report.record(.corpus, "b", .names, 2, 2, 0, &.{});
-    try report.record(.corpus, "c", .names, 1, 2, 0, &.{"one"});
-    try save(t.io, file, &report.table);
-    const previous = try load(a, t.io, file);
-    report = .{ .a = a };
-    try report.record(.corpus, "a", .names, 3, 4, 0, &.{"one"});
-    try report.record(.corpus, "b", .names, 1, 2, 0, &.{ "two", "one" });
-    // More work reached, and all of the new part fails.
-    try report.record(.corpus, "c", .names, 1, 9, 0, &.{"one"});
+    for ([_]S{ "/x/a", "/x/b", "/x/c" }, 0..) |dir, i| {
+        var root: ledger.Root = .{ .dir = dir };
+        root.cells.getPtr(.bodies).* = .{ .measured = true, .done = 1, .total = 4 };
+        try root.rows.ok.getPtr(.bodies).append(a, 1);
+        try root.rows.bad.append(a, .{ .key = 2, .rung = .bodies, .mark = .wrong, .path = "f", .reason = "one" });
+        if (i == 0) try root.rows.bad.append(a, .{ .key = 3, .rung = .bodies, .mark = .gap, .path = "g", .reason = "two" });
+        try report.record(.corpus, &root);
+        try t.expectError(error.DuplicateScore, report.record(.corpus, &root));
+    }
     var out = Io.Writer.Allocating.init(a);
-    try report.summarize(&out.writer, &previous);
-    try t.expect(std.mem.indexOf(u8, out.written(), "2/3 names one") != null);
-    try t.expect(std.mem.indexOf(u8, out.written(), "WORSE corpus b names") != null);
-    try t.expect(std.mem.indexOf(u8, out.written(), "WORSE corpus a") == null);
-    try t.expect(std.mem.indexOf(u8, out.written(), "WORSE corpus c") == null);
-    try save(t.io, file, &report.table);
-}
-
-test "rust.session score keeps coverage and clean-root regressions distinct" {
-    const t = std.testing;
-    const full: Cell = .{ .measured = true, .done = 9, .total = 9 };
-    const failed: Cell = .{ .measured = true, .done = 9, .total = 9, .blocked = true };
-    const missing: Cell = .{};
-    const zero: Cell = .{ .measured = true };
-    const fewer: Cell = .{ .measured = true, .done = 2, .total = 3 };
-    const more: Cell = .{ .measured = true, .done = 3, .total = 4 };
-    for ([_]struct { Cell, Cell, bool }{
-        .{ full, failed, true },
-        .{ failed, full, false },
-        .{ zero, missing, true },
-        .{ missing, zero, false },
-        .{ more, fewer, true },
-        .{ fewer, more, false },
-        .{ full, full, false },
-    }) |case| try t.expectEqual(case[2], case[1].worse(case[0]));
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var out = Io.Writer.Allocating.init(a);
+    try report.summarize(&out.writer, null);
+    errdefer std.debug.print("{s}", .{out.written()});
+    try t.expect(std.mem.indexOf(u8, out.written(), "2/3 wrong bodies one") != null);
+    var fields = std.mem.tokenizeScalar(u8, out.written()[std.mem.indexOf(u8, out.written(), "bodies  bodies    corpus").?..], ' ');
+    for ([_]S{ "bodies", "bodies", "corpus", "3", "1", "3", "5", "12", "0/3" }) |want| try t.expectEqualStrings(want, fields.next().?);
     try t.expectError(error.AllRequiresScore, @import("mod.zig").command(a, t.io, &.{"--all"}, &out.writer));
     try t.expectError(error.ScoreUsesPinnedInputs, @import("mod.zig").command(a, t.io, &.{ "--score", "--rung=items" }, &out.writer));
 }
