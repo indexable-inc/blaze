@@ -94,3 +94,42 @@ pub const Client = struct {
         return request(socket_path, .shutdown, "");
     }
 };
+
+test "store.daemon a request and its response survive the wire" {
+    if (os != .macos and os != .linux) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.posix.PATH_MAX]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(t.io, &buf)];
+    const path = try std.fmt.allocPrint(t.allocator, "{s}/s", .{dir});
+    defer t.allocator.free(path);
+    // The kernel's limit on socket paths, not ours: a deep checkout exceeds it.
+    if (path.len >= @typeInfo(@FieldType(c.sockaddr.un, "path")).array.len) return error.SkipZigTest;
+    const addr = try address(path);
+    const listener = try socket();
+    defer _ = c.close(listener);
+    try t.expectEqual(0, c.bind(listener, @ptrCast(&addr), if (os == .linux) @sizeOf(c.sockaddr.un) else addr.len));
+    try t.expectEqual(0, c.listen(listener, 1));
+    const answer: Response = .{ .status = .not_found, .sig_changed_count = 1, .body_only_changed_count = 2, .total_items = 3, .elapsed_ns = 1 << 40 };
+    const Server = struct {
+        fn run(fd: i32, r: Response, got: *anyerror![8]u8) void {
+            got.* = serve(fd, r);
+        }
+        fn serve(fd: i32, r: Response) anyerror![8]u8 {
+            const peer = c.accept(fd, null, null);
+            if (peer < 0) return error.AcceptFailed;
+            defer _ = c.close(peer);
+            var frame: [8]u8 = undefined;
+            try read(peer, &frame, null);
+            try reply(peer, r);
+            return frame;
+        }
+    };
+    var got: anyerror![8]u8 = error.NotServed;
+    const thread = try std.Thread.spawn(.{}, Server.run, .{ listener, answer, &got });
+    const response = Client.queryFile(path, "abc");
+    thread.join();
+    try t.expectEqualDeep(answer, try response);
+    try t.expectEqualSlices(u8, "\x04\x00\x00\x00\x02abc", &try got);
+}

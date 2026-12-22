@@ -16,7 +16,7 @@ comptime {
     _ = @import("store/store_tests/registry.zig");
     _ = @import("store/store_tests/system.zig");
     _ = @import("store/compact_index.zig");
-    _ = @import("store/cert_store.zig");
+    _ = @import("store/daemon.zig");
     _ = @import("store/gh_fetch.zig");
     _ = @import("codegen/executable_memory.zig");
     _ = @import("tier0/tier0_tests/aarch64.zig");

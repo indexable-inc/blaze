@@ -248,7 +248,7 @@ fn lexImpl(comptime fast: bool, gpa: Allocator, src: []const u8) Allocator.Error
                     if (next == '/') {
                         i = runs.scan(fast, .line, src, i);
                         if (i < n) i += 1;
-                    } else i = rules.blockEnd(fast, src, i, null) orelse n;
+                    } else i = rules.blockEnd(fast, src, i) orelse n;
                     continue;
                 }
             }

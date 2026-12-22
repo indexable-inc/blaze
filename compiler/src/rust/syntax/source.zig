@@ -33,7 +33,7 @@ const Columns = struct {
             i = if (line)
                 start + (std.mem.findScalar(u8, tail, '\n') orelse tail.len)
             else
-                scan.blockEnd(true, bytes, i + 2, null) orelse {
+                scan.blockEnd(true, bytes, i + 2) orelse {
                     c.put(offset + start, .invalid, try syms.intern(tail));
                     return;
                 };

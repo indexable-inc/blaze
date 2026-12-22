@@ -1,10 +1,9 @@
-//! Decode Cargo tables into the public manifest and config models.
+//! Decode Cargo tables into the manifest model.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const model = @import("manifest.zig");
 const Manifest = model.Manifest;
 const Dependency = model.Dependency;
-const CargoConfig = model.CargoConfig;
 const TomlCursor = @import("manifest_toml.zig").TomlCursor;
 const ParseError = @import("manifest_toml.zig").ParseError;
 
@@ -19,16 +18,14 @@ const Section = union(enum) {
     workspace,
     workspace_package,
     patches,
-    source: *model.SourceSpec,
     patch_subtable: *model.PatchSpec,
     target: *model.TargetEntry,
     dep_subtable: *Dependency,
     dependencies: struct { bucket: Bucket, target: ?[]const u8 = null },
 };
 
-fn beginSection(gpa: Allocator, m: *Manifest, config: ?*CargoConfig, header: []const u8, array: bool) Allocator.Error!Section {
+fn beginSection(gpa: Allocator, m: *Manifest, header: []const u8, array: bool) Allocator.Error!Section {
     if (array) {
-        if (config != null) return .other;
         const list = if (std.mem.eql(u8, header, "bin")) &m.bins else if (std.mem.eql(u8, header, "example")) &m.examples else if (std.mem.eql(u8, header, "test")) &m.tests else return .other;
         const entry = try list.addOne(gpa);
         entry.* = .{};
@@ -39,12 +36,6 @@ fn beginSection(gpa: Allocator, m: *Manifest, config: ?*CargoConfig, header: []c
         const patch = try m.patches.addOne(gpa);
         patch.* = .{ .name = name };
         return .{ .patch_subtable = patch };
-    }
-    if (config) |cfg| {
-        if (!std.mem.startsWith(u8, header, "source.")) return .other;
-        const source = try cfg.sources.addOne(gpa);
-        source.* = .{ .name = trimQuotes(header["source.".len..]) };
-        return .{ .source = source };
     }
     if (table_headers.get(header)) |table| {
         if (table == .workspace or table == .workspace_package or table == .workspace_dependencies) m.has_workspace = true;
@@ -144,7 +135,7 @@ const dependency_keys = std.StaticStringMap(enum { features, version, path, pack
     .{ "default_features", .default_features },
 });
 
-pub fn parseDocument(gpa: Allocator, src: []const u8, config: ?*CargoConfig) ParseError!Manifest {
+pub fn parseDocument(gpa: Allocator, src: []const u8) ParseError!Manifest {
     var m = Manifest{};
     errdefer m.deinit(gpa);
 
@@ -162,7 +153,7 @@ pub fn parseDocument(gpa: Allocator, src: []const u8, config: ?*CargoConfig) Par
             cur.pos += close.len;
             const header = std.mem.trim(u8, cur.readUntil(close), " \t\r\n");
             if (cur.startsWith(close)) cur.pos += close.len;
-            section = try beginSection(gpa, &m, config, header, close.len == 2);
+            section = try beginSection(gpa, &m, header, close.len == 2);
             continue;
         }
 
@@ -183,13 +174,6 @@ pub fn parseDocument(gpa: Allocator, src: []const u8, config: ?*CargoConfig) Par
         const key = std.mem.trim(u8, key_raw, " \t");
 
         switch (section) {
-            .source => |source| {
-                if (std.mem.eql(u8, key, "replace-with")) {
-                    source.replace_with = try cur.readStringValue(gpa);
-                } else if (std.mem.eql(u8, key, "directory")) {
-                    source.directory = try cur.readStringValue(gpa);
-                } else cur.skipValue();
-            },
             .patches => {
                 if (cur.peek() == '{') {
                     var dep = Dependency{ .name = trimQuotes(key) };

@@ -7,7 +7,6 @@ const runs = @import("lex_runs.zig");
 const at = runs.at;
 const scan = runs.scan;
 const rune = runs.rune;
-const Masks = @import("../../accel/sme2_512bit.zig").Masks;
 
 inline fn keyword(s: []const u8) Tag {
     return switch (s.len) {
@@ -136,11 +135,11 @@ pub fn isUnicodeWhitespace(src: []const u8, idx: usize) ?usize {
     return null;
 }
 
-pub inline fn blockEnd(comptime f: bool, s: []const u8, start: usize, masks: ?[]const Masks) ?usize {
+pub inline fn blockEnd(comptime f: bool, s: []const u8, start: usize) ?usize {
     var i = start;
     var depth: usize = 1;
     while (depth != 0) {
-        i = if (masks) |ms| nextMarked(ms, .comment, i, s.len) else scan(f, .block, s, i);
+        i = scan(f, .block, s, i);
         if (i == s.len) return null;
         const a = s[i];
         i += 1;
@@ -153,17 +152,6 @@ pub inline fn blockEnd(comptime f: bool, s: []const u8, start: usize, masks: ?[]
         }
     }
     return i;
-}
-pub fn nextMarked(masks: []const Masks, comptime field: enum { comment, newline }, start: usize, end: usize) usize {
-    if (start >= end) return end;
-    var i = start / 64;
-    var bits = @field(masks[i], @tagName(field)) & (@as(u64, std.math.maxInt(u64)) << @as(u6, @truncate(start)));
-    while (bits == 0) {
-        i += 1;
-        if (i == masks.len) return end;
-        bits = @field(masks[i], @tagName(field));
-    }
-    return i * 64 + @ctz(bits);
 }
 
 pub fn Scanner(comptime policy: enum { parser, index }) type {

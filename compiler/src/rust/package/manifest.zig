@@ -71,80 +71,6 @@ pub const PatchSpec = struct {
     path: ?[]const u8 = null,
 };
 
-pub const SourceSpec = struct {
-    name: []const u8,
-    replace_with: ?[]const u8 = null,
-    directory: ?[]const u8 = null,
-};
-
-pub const CargoConfig = struct {
-    sources: std.ArrayListUnmanaged(SourceSpec) = .empty,
-    patches: std.ArrayListUnmanaged(PatchSpec) = .empty,
-    decoded: std.heap.ArenaAllocator.State = .init,
-    owned_src: ?[]u8 = null,
-
-    pub fn deinit(self: *CargoConfig, gpa: Allocator) void {
-        self.sources.deinit(gpa);
-        self.patches.deinit(gpa);
-        self.decoded.promote(gpa).deinit();
-        if (self.owned_src) |src| gpa.free(src);
-        self.* = .{};
-    }
-
-    pub fn vendoredDirectory(self: *const CargoConfig) ?[]const u8 {
-        var name: []const u8 = "crates-io";
-        var seen: [8][]const u8 = undefined;
-        for (0..seen.len + 1) |hop| {
-            for (self.sources.items) |source| {
-                if (!std.mem.eql(u8, name, source.name)) continue;
-                const next = source.replace_with orelse return source.directory;
-                if (hop == seen.len) return null;
-                seen[hop] = name;
-                for (seen[0 .. hop + 1]) |prev| if (std.mem.eql(u8, prev, next)) return null;
-                name = next;
-                break;
-            } else return null;
-        }
-        return null;
-    }
-};
-
-/// Borrows src. Escaped strings and list storage belong to the result.
-pub fn parseCargoConfig(gpa: Allocator, src: []const u8) !CargoConfig {
-    var config = CargoConfig{};
-    errdefer config.deinit(gpa);
-    const parsed = try document.parseDocument(gpa, src, &config);
-    // Config mode only populates patches and decoded strings on the manifest.
-    config.patches = parsed.patches;
-    config.decoded = parsed.decoded;
-    return config;
-}
-
-/// Caller frees config_root separately. The config owns its backing file.
-pub fn loadCargoConfigUpwards(gpa: Allocator, io: std.Io, start_dir: []const u8) !?struct { config_root: []u8, config: CargoConfig } {
-    const cwd = std.Io.Dir.cwd();
-    const start = try cwd.realPathFileAlloc(io, start_dir, gpa);
-    defer gpa.free(start);
-    var dir: []const u8 = start;
-    while (true) {
-        for ([_][]const u8{ "config.toml", "config" }) |file| {
-            const path = try std.fs.path.join(gpa, &.{ dir, ".cargo", file });
-            defer gpa.free(path);
-            const src = cwd.readFileAlloc(io, path, gpa, .limited(32 * 1024 * 1024)) catch |err| switch (err) {
-                error.FileNotFound => continue,
-                else => return err,
-            };
-            errdefer gpa.free(src);
-            const root = try gpa.dupe(u8, dir);
-            errdefer gpa.free(root);
-            var config = try parseCargoConfig(gpa, src);
-            config.owned_src = src;
-            return .{ .config_root = root, .config = config };
-        }
-        dir = std.fs.path.dirname(dir) orelse return null;
-    }
-}
-
 pub const Manifest = struct {
     patches: std.ArrayListUnmanaged(PatchSpec) = .empty,
     decoded: std.heap.ArenaAllocator.State = .init,
@@ -209,18 +135,10 @@ pub const Manifest = struct {
     pub fn findDependency(self: *const Manifest, name: []const u8) ?Dependency {
         return lookup(self.dependencies.items, name);
     }
-
-    pub fn findDevDependency(self: *const Manifest, name: []const u8) ?Dependency {
-        return lookup(self.dev_dependencies.items, name);
-    }
-
-    pub fn findWorkspaceDependency(self: *const Manifest, name: []const u8) ?Dependency {
-        return lookup(self.workspace_dependencies.items, name);
-    }
 };
 
 pub fn parse(gpa: Allocator, src: []const u8) ParseError!Manifest {
-    return document.parseDocument(gpa, src, null);
+    return document.parseDocument(gpa, src);
 }
 
 const lock_keys = std.StaticStringMap(enum { name, version, source, checksum, dependencies }).initComptime(.{
