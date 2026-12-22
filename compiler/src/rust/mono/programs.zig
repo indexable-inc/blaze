@@ -204,7 +204,16 @@ pub const whole = [_]Program{
     \\#[cfg(target_arch = "aarch64")] fn main() { unsafe { vendor::run() } }
     \\#[cfg(not(target_arch = "aarch64"))] fn main() {}
     },
-    // The reference has a niche, so it is first in memory: an address of the pair must agree.
+    // A pattern's constant comes from a trait that only the function's own block imports.
+    .{ .name = "block_trait", .body =
+    \\mod props {
+    \\    pub trait P { const N: &'static [u8]; const M: &'static [u8]; }
+    \\    pub struct A;
+    \\    impl P for A { const N: &'static [u8] = "a".as_bytes(); const M: &'static [u8] = b"bc"; }
+    \\}
+    \\fn find(p: &[u8]) -> Option<u8> { use crate::props::*; Some(match p { A::N | A::M => 1, _ => return None }) }
+    \\fn main() { println!("{:?} {:?} {:?} {}", find(b"a"), find(b"bc"), find(b"b"), 0x7F as char <= 'z'); }
+    },
     .{ .name = "default_const", .body =
     \\struct V<T, P = [u8; { 1 + 1 }], const MIN: usize = { usize::MIN }, const MAX: usize = { usize::MAX - 1 }>(Vec<T>, core::marker::PhantomData<P>);
     \\type W<T, const MIN: usize = 3, const MAX: usize = { u8::MAX as usize }> = V<T, (), MIN, MAX>;
@@ -228,6 +237,7 @@ pub const whole = [_]Program{
     \\type Mark<F, T> = <T as Okay<F>>::Mark;
     \\fn main() { let m = Mark::<&str, &S> { n: 7 }; println!("{}", m.n); }
     },
+    // The reference has a niche, so it is first in memory: an address of the pair must agree.
     .{ .name = "niche_pair", .body =
     \\struct A { n: u64, m: u64 }
     \\#[inline(never)]
