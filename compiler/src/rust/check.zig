@@ -73,6 +73,7 @@ pub const Report = struct {
     }
 };
 
+/// `nodes` are counted when the graph is not kept.
 pub const Cost = struct { body_ns: u64 = 0, body_instructions: u64 = 0, flow_ns: u64 = 0, flow_instructions: u64 = 0, nodes: usize = 0, typed: bool = false };
 pub const Outcome = union(enum) { ok, typed: bodies.stored.Checked.Fault, flow: flows.Fault };
 
@@ -93,15 +94,14 @@ pub fn body(a: A, ts: ty.Types, q: *Database.Worker, cache: *flows.Cache, d: Def
         // Cheap when something else needed this body first.
         break :blk try bodies.stored.checked(q, d);
     };
-    const checked = switch (found.*) {
-        .body => |*b| try b.open(a),
+    const kept = switch (found.*) {
+        .body => |*b| b,
         .fault => |f| return .{ .typed = f },
         .refused => |r| {
             try r.recall(q, prior);
             return r.err;
         },
     };
-    const t = &checked.t;
     cost.typed = true;
     if (depth == .types) return .ok;
     const flowed = now();
@@ -120,9 +120,10 @@ pub fn body(a: A, ts: ty.Types, q: *Database.Worker, cache: *flows.Cache, d: Def
                 return r.err;
             },
         }
-        cost.nodes = t.expr_ty.len + t.pat_ty.len;
         return .ok;
     }
+    const checked = try kept.open(a);
+    const t = &checked.t;
     const output = switch (q.kind(d)) {
         .fn_, .assoc_fn => blk: {
             const args = ts.items(ts.get((try q.signature(d)).sig).sig.tys);
