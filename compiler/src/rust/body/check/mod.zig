@@ -28,7 +28,10 @@ pub fn checkCached(a: A, ts: ty.Types, q: anytype, b: *const h.Body, edition: id
     c.run() catch |err| {
         if (err != error.Reported or c.failure == null) return err;
     };
-    if (c.failure) |f| return rejected(a, f);
+    if (c.failure) |*f| {
+        inline for (.{ &f.a, &f.b }) |v| v.* = try c.table.resolve(v.*);
+        return rejected(a, f.*);
+    }
     return columns(&c);
 }
 
@@ -92,10 +95,7 @@ fn columns(c: anytype) anyerror!t.Typed {
 }
 
 fn rejected(a: A, f: t.Fault) !t.Typed {
-    var clean = f;
-    if (clean.a.isLocal()) clean.a = .err;
-    if (clean.b.isLocal()) clean.b = .err;
-    return .{ .expr_ty = &.{}, .pat_ty = &.{}, .local_ty = &.{}, .ty_nodes = &.{}, .resolution = &.{}, .pat_resolution = &.{}, .pat_mode = &.{}, .pat_derefs = &.{}, .adjust_at = &.{0}, .adjusts = &.{}, .annotations = &.{}, .closures = &.{}, .faults = try a.dupe(t.Fault, &.{clean}) };
+    return .{ .expr_ty = &.{}, .pat_ty = &.{}, .local_ty = &.{}, .ty_nodes = &.{}, .resolution = &.{}, .pat_resolution = &.{}, .pat_mode = &.{}, .pat_derefs = &.{}, .adjust_at = &.{0}, .adjusts = &.{}, .annotations = &.{}, .closures = &.{}, .faults = try a.dupe(t.Fault, &.{f}) };
 }
 
 pub fn Context(comptime Q: type) type {
@@ -164,7 +164,7 @@ pub fn Context(comptime Q: type) type {
             switch (c.q.kind(c.b.owner)) {
                 .const_, .assoc_const, .static, .anon_const => {
                     c.const_context = true;
-                    c.output = try types.fold.erase(c.ts, try c.q.typeOf(c.b.owner));
+                    c.output = try @import("opaque.zig").constants(c, try types.fold.erase(c.ts, try c.q.typeOf(c.b.owner)));
                 },
                 .fn_, .assoc_fn => {
                     const s = try c.q.signature(c.b.owner);
@@ -294,7 +294,16 @@ pub fn Context(comptime Q: type) type {
             c.stack[c.depth] = e;
             c.depth += 1;
             defer c.depth -= 1;
-            const value = try c.infer(e, expected);
+            // An unbound result is the destination of the whole join.
+            // Binding it to the first arm would prevent function reification.
+            const hint = switch (c.b.exprs[@backingInt(e)]) {
+                .if_, .match => if (expected) |v| switch (c.ts.get(c.table.shallow(v))) {
+                    .infer => |x| if (x.kind == .general) null else expected,
+                    else => expected,
+                } else null,
+                else => expected,
+            };
+            const value = try c.infer(e, hint);
             c.expr_ty[@backingInt(e)] = value;
             return value;
         }

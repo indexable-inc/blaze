@@ -21,6 +21,9 @@ test "rust.body source to erased columns and rustc UI codes" {
     try ts.local.?.init(a);
     const cases = [_]struct { []const u8, ?typed.Code }{
         .{ "fn f() {}", null },
+        .{ "static TABLE:[u64;WIDTH*2]=[0,1,2,3]; const WIDTH:usize=2;", null },
+        .{ "const DATA:([u8;N],bool)=([1,2],true); const N:usize=2;", null },
+        .{ "const DATA:[u8;N]=[1,2,3]; const N:usize=2;", .mismatched_types },
         .{ "fn f(x:bool,a:&[u8],b:&[u8;2]){let _=loop{if x{break a}break b};}", null },
         .{ "fn f(x:bool,a:&[u8;2],b:&[u8]){let _=loop{if x{break a}break b};}", .mismatched_types },
         .{ "fn f(x:bool)->u8{let g=loop{if x{break a}break b};g()}fn a()->u8{1}fn b()->u8{2}", .mismatched_types },
@@ -29,6 +32,9 @@ test "rust.body source to erased columns and rustc UI codes" {
         .{ "fn f(){let unknown;}", .type_annotations_needed },
         .{ "fn f(){let empty=[];}", .type_annotations_needed },
         .{ "fn f()->fn(&u8)->u8{|x|*x}", null },
+        .{ "fn f()->fn(&u8)->u8{|x:&u8|->u8{*x}}", null },
+        .{ "fn f()->fn(&u8)->&u8{|x:&u8|->&u8{x}}", null },
+        .{ "fn f()->fn(&u8)->u8{|_:&u16|0}", .mismatched_types },
         .{ "fn f()->for<'a> fn(&'a u8)->&'a u8{|x|x}", null },
         .{ "fn f()->bool{||true}", .mismatched_types },
         .{ "fn f(x:bool,a:*const u8,b:*mut u8){let _=if x{b}else{a};}", null },
@@ -36,6 +42,10 @@ test "rust.body source to erased columns and rustc UI codes" {
         .{ "fn f(x:bool,a:*mut u8,b:&u8){let _=if x{a}else{b};}", .mismatched_types },
         .{ "fn f(x:&[u8;5])->*const [u8]{x as _}", null },
         .{ "fn f(x:*mut [u8;5])->*const [u8]{x as *const [u8]}", null },
+        .{ "fn f(x:&[u8;2])->&[u8]{x as &[u8]}", null },
+        .{ "fn f(x:&mut u8)->&u8{x as &u8}", null },
+        .{ "fn f(x:&u8)->&u16{x as &u16}", .non_primitive_cast },
+        .{ "fn f(x:&u8)->&mut u8{x as &mut u8}", .non_primitive_cast },
         .{ "fn f(x:&u8)->usize{x as usize}", .invalid_cast },
         .{ "fn f(x:&u8)->*mut u8{x as *mut u8}", .invalid_cast },
         .{ "fn f(x:&u8)->*const i8{x as *const i8}", .invalid_cast },
@@ -49,6 +59,7 @@ test "rust.body source to erased columns and rustc UI codes" {
         .{ "fn f(a:&[u8;2],b:&[u8;3]){let _: &[&[u8]]=&[a,b];}", null },
         .{ "fn f()->[u8;6]{macro_rules! a{($n:expr)=>{[1;$n*2]}} a!(3)}", null },
         .{ "fn f()->[u8;2]{macro_rules! a{()=>{[1;3]}} a!()}", .mismatched_types },
+        .{ "fn f(x:bool)->u8{let g:_=if x {a}else{b};g()}fn a()->u8{1}fn b()->u8{2}", null },
         .{ "fn f(x:bool)->u8{let g=if x {|n:u8|n} else {|n:u8|n+1};g(5)}", null },
         .{ "fn f(x:u8)->u8{let g=[a,|n:u8|n+1];g[0](x)} fn a(n:u8)->u8{n}", null },
         .{ "fn f(x:u8){let _=[|n:u8|n+x,|n:u8|n];}", .mismatched_types },
@@ -222,6 +233,9 @@ test "rust.body expanded functions use item signatures" {
             \\    fn run(self, args:Args)->Self::Result;
             \\}
             \\macro_rules! inc { ($x:expr) => { $x + 1 } }
+            \\fn choose<T>(x:T)->T{x}
+            \\fn pick(a:bool)->u32 { let g=choose(if a {add}else{twice}); g(5) }
+            \\fn select(a:bool)->u32 { let g=choose(match a {true=>add,false=>twice}); g(5) }
             \\fn add(x:u32)->u32 { inc!(x) }
             \\fn twice(x:u32)->u32 { add(add(x)) }
             \\struct Pair { x:u32, y:u32 }
@@ -237,6 +251,16 @@ test "rust.body expanded functions use item signatures" {
             \\struct Buffer([u32;4]);
             \\impl Project for Buffer { type View=[u32;4]; fn deref(&self)->&[u32;4] {&self.0} }
             \\fn indexed(x:&Buffer)->u32 {x[0]}
+            \\trait Sequence { type Part; fn parts(&self)->&[Self::Part]; }
+            \\impl<T,const N:usize> Sequence for [T;N] {
+            \\    type Part=T;
+            \\    fn parts(&self)->&[Self::Part] { self }
+            \\}
+            \\trait Count { fn count(self)->usize; }
+            \\struct Wrapped<I> { iter:I }
+            \\impl<I:Count> Count for Wrapped<I> {
+            \\    fn count(self)->usize { self.iter.count() }
+            \\}
             \\trait Assoc { type X; }
             \\fn normalize<T:Assoc<X=u8>>(x:T::X)->u8 { x }
             \\struct Cell<T>(T);
@@ -268,6 +292,18 @@ test "rust.body expanded functions use item signatures" {
             \\impl dyn Parent { fn accepts<T:Parent>(&self)->bool { true } }
             \\fn forward<T:Parent>(x:&(dyn Parent+Marker+'static))->bool { <dyn Parent>::accepts::<T>(x) }
             \\fn qualified()->Pair{ <Pair as Build<u32>>::make(7) }
+            \\trait Items { type Item; fn next(self)->Self::Item; }
+            \\struct Each<'a>(&'a Pair);
+            \\impl<'a> Items for Each<'a> { type Item=&'a Pair; fn next(self)->&'a Pair { self.0 } }
+            \\fn mapped<I:Items,F:Invoke(I::Item)->u32>(i:I,f:F)->u32 { f(i.next()) }
+            \\fn kept<I:Items,F:for<'a> Invoke(&'a I::Item)->u32>(i:I,f:F)->u32 { let x=i.next(); f(&x) }
+            \\fn through(p:&Pair)->u32 { mapped(Each(p),|v| v.x) }
+            \\fn through_ref(p:&Pair)->u32 { kept(Each(p),|v| v.x) }
+            \\fn written(v:&u32)->u32 { borrowed(|x:&u32| *x,v) }
+            \\fn first<I:Items>(i:I)->I::Item { i.next() }
+            \\fn named(p:&Pair)->u32 { apply(first_x,Each(p)) }
+            \\fn first_x(e:Each)-><u32 as Assoc>::X { e.0.x }
+            \\impl Assoc for u32 { type X=u32; }
             ;
         }
     };
@@ -286,7 +322,7 @@ test "rust.body expanded functions use item signatures" {
     try q.buildIndex();
     var checked: usize = 0;
     for (db.definitions) |d| {
-        if (q.kind(d) != .fn_) continue;
+        if (q.kind(d) != .fn_ and !(q.kind(d) == .assoc_fn and q.kind(q.parent(d).?) == .impl)) continue;
         errdefer {
             std.debug.print("body {s}\n", .{q.text(q.name(d))});
             for (q.faults.items) |f| std.debug.print("{s}\n", .{f.reason});
@@ -312,5 +348,5 @@ test "rust.body expanded functions use item signatures" {
         try std.testing.expectEqual(0, result.faults.len);
         checked += 1;
     }
-    try std.testing.expectEqual(23, checked);
+    try std.testing.expectEqual(43, checked);
 }
