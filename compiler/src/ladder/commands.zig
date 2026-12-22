@@ -1,6 +1,6 @@
 //! Whether `blaze check` and `blaze build`, as a person runs them, say what the score says.
 //! Each package is copied, checked twice, checked after one line was added, and built twice when it has a program.
-//! Nothing that is built runs. A copy has no Cargo.lock, since the score takes the newest dependencies too.
+//! No program that is built runs, and scripts run confined. A copy has no Cargo.lock, since the score takes the newest dependencies too.
 const std = @import("std");
 const ledger = @import("ledger.zig");
 const names = @import("names.zig");
@@ -11,7 +11,8 @@ const A = std.mem.Allocator;
 const S = []const u8;
 const path = std.fs.path;
 
-const seconds = "60";
+/// The first check also compiles and runs the scripts and macro crates that nobody ran before.
+const seconds = "600";
 const added = "\n#[allow(dead_code)] fn blaze_added_line() -> u32 { 1 }\n";
 
 const Cost = struct { ms: u64 = 0, instructions: u64 = 0 };
@@ -24,8 +25,6 @@ const Said = struct { places: []const Place = &.{}, whole: ?S = null };
 const Package = struct {
     name: S,
     status: ?u8,
-    /// Its own build script never ran at the copy's place, and `blaze check` runs none, so nothing can be compared.
-    script: bool,
     /// Empty when the ledger has the same places.
     differs: []const S,
     cold: Cost,
@@ -43,6 +42,7 @@ pub fn run(a: A, io: Io, blaze: S, file: S, out: S, corpus: S, ranks: Ranks, w: 
     const src = try path.join(a, &.{ out, "src" });
     try Io.Dir.cwd().createDirPath(io, src);
     const base = try Io.Dir.cwd().realPathFileAlloc(io, src, a);
+    if (try ownPackages(a, io, blaze, base, w) != 0) return 1;
     var all: std.ArrayList(Package) = .empty;
     for (packages.items[ranks.first - 1 ..]) |p| {
         const name = path.basename(p.root);
@@ -66,13 +66,10 @@ fn judge(a: A, io: Io, blaze: S, dir: S, name: S, table: *const ledger.Table) !P
     const cold = try timed(a, io, &.{ blaze, "check", dir });
     const warm = try timed(a, io, &.{ blaze, "check", dir });
     var differs: std.ArrayList(S) = .empty;
-    if (cold.status != warm.status or !std.mem.eql(u8, cold.text, warm.text)) try differs.append(a, "the second check says something else than the first");
+    if (cold.status != warm.status or !std.mem.eql(u8, verdict(cold.text), verdict(warm.text))) try differs.append(a, "the second check says something else than the first");
     const says = try said(a, name, warm);
-    const script = for (says.places) |p| {
-        if (std.mem.eql(u8, p.package, name) and std.mem.indexOf(u8, p.cause, "needs the output of its build script") != null) break true;
-    } else false;
-    if (!script) try compare(a, name, says, table, &differs);
-    var p: Package = .{ .name = name, .status = warm.status, .script = script, .differs = &.{}, .cold = cold.cost, .warm = warm.cost, .edit = null, .build = null };
+    try compare(a, name, says, table, &differs);
+    var p: Package = .{ .name = name, .status = warm.status, .differs = &.{}, .cold = cold.cost, .warm = warm.cost, .edit = null, .build = null };
     if (warm.status == 0) {
         const first = try timed(a, io, &.{ blaze, "build", dir });
         if (std.mem.indexOf(u8, first.text, "has no program to build") == null) {
@@ -116,6 +113,80 @@ fn measured(text: S, status: ?u8) !Ran {
         .text = text[0..line],
         .cost = .{ .ms = @intFromFloat(@round(s * 1000)), .instructions = try std.fmt.parseInt(u64, std.mem.trim(u8, text[from..label], " "), 10) },
     };
+}
+
+/// Without the lines, all of them first, that tell what was compiled and run on the way.
+fn verdict(text: S) S {
+    var rest = text;
+    while (std.mem.startsWith(u8, rest, "  ")) rest = rest[(std.mem.indexOfScalar(u8, rest, '\n') orelse return "") + 1 ..];
+    return rest;
+}
+
+/// Packages of a person, with a script and macros that no store has. `N` is another number each time.
+const owned = [_]struct { name: S, files: []const [2]S, program: bool, first: []const S, status: u8, says: S = "" }{
+    .{ .name = "own-script", .program = true, .first = &.{ "own-script-1.0.0 in ", "ran 1 build script\n" }, .status = 0, .files = &.{
+        .{ "Cargo.toml", "[package]\nname = 'own-script'\nversion = '1.0.0'\nedition = '2021'\n" },
+        .{
+            "build.rs",
+            \\fn main() {
+            \\    println!("cargo:rustc-check-cfg=cfg(from_script)");
+            \\    println!("cargo:rustc-cfg=from_script");
+            \\    let out = std::env::var("OUT_DIR").unwrap();
+            \\    std::fs::write(std::path::Path::new(&out).join("made.rs"), "pub const MADE: u64 = N;").unwrap();
+            \\}
+        },
+        .{
+            "src/main.rs",
+            \\include!(concat!(env!("OUT_DIR"), "/made.rs"));
+            \\#[cfg(from_script)]
+            \\fn flagged() -> u64 { 1 }
+            \\fn main() { println!("{}", MADE + flagged()); }
+        },
+    } },
+    .{ .name = "own-macro", .program = true, .first = &.{"the macros of own-macro-maker-1.0.0 in "}, .status = 0, .files = &.{
+        .{ "Cargo.toml", "[package]\nname = 'own-macro'\nversion = '1.0.0'\nedition = '2021'\n[dependencies]\nown-macro-maker = { path = 'maker' }\n" },
+        .{ "maker/Cargo.toml", "[package]\nname = 'own-macro-maker'\nversion = '1.0.0'\nedition = '2021'\n[lib]\nproc-macro = true\n" },
+        .{ "maker/src/lib.rs", "#[proc_macro] pub fn made(_: proc_macro::TokenStream) -> proc_macro::TokenStream { \"N\".parse().unwrap() }\n" },
+        .{ "src/main.rs", "fn main() { let n: u64 = own_macro_maker::made!(); println!(\"{}\", n); }\n" },
+    } },
+    .{ .name = "own-refused", .program = false, .first = &.{"own-refused-1.0.0 in "}, .status = 2, .says = "own-refused-1.0.0: ", .files = &.{
+        .{ "Cargo.toml", "[package]\nname = 'own-refused'\nversion = '1.0.0'\nedition = '2021'\n" },
+        .{ "build.rs", "fn main() { std::fs::read(\"/etc/passwd\").expect(\"no passwords N\"); }\n" },
+        .{ "src/lib.rs", "pub fn f() {}\n" },
+    } },
+};
+
+/// The number of `owned` packages that a first or a second command got wrong.
+fn ownPackages(a: A, io: Io, blaze: S, base: S, w: *Io.Writer) !usize {
+    const nonce = try std.fmt.allocPrint(a, "{d}", .{Io.Clock.real.now(io).toMilliseconds()});
+    var wrong: usize = 0;
+    for (owned) |p| {
+        const dir = try path.join(a, &.{ base, p.name });
+        try Io.Dir.cwd().deleteTree(io, dir);
+        for (p.files) |f| {
+            const to = try path.join(a, &.{ dir, f[0] });
+            try Io.Dir.cwd().createDirPath(io, path.dirname(to).?);
+            try Io.Dir.cwd().writeFile(io, .{ .sub_path = to, .data = try std.mem.replaceOwned(u8, a, f[1], "N", nonce) });
+        }
+        const cold = try timed(a, io, &.{ blaze, "check", dir });
+        var good = cold.status == p.status and std.mem.indexOf(u8, cold.text, p.says) != null;
+        for (p.first) |text| good = good and std.mem.indexOf(u8, cold.text, text) != null;
+        const commands = [_]S{ "check", "build", "check" };
+        var last = cold;
+        for (commands[0..if (p.program) 3 else 1]) |command| {
+            if (!good) break;
+            last = try timed(a, io, &.{ blaze, command, dir });
+            good = last.status == p.status and std.mem.indexOf(u8, last.text, p.says) != null;
+            // What was made is not made again, and what ran does not run again.
+            for (p.first) |text| good = good and std.mem.indexOf(u8, last.text, text) == null;
+        }
+        if (good) continue;
+        wrong += 1;
+        try w.print("wrong {s}: status {?d}\n{s}", .{ p.name, last.status, last.text });
+    }
+    try w.print("{d} packages of a person's own with a script or macros: {d} wrong\n", .{ owned.len, wrong });
+    try w.flush();
+    return wrong;
 }
 
 fn firstLine(r: Ran) S {
@@ -203,13 +274,11 @@ fn has(root: *const ledger.Root, p: Place) bool {
 }
 
 fn summary(a: A, all: []const Package, w: *Io.Writer) !u8 {
-    var scripts: usize = 0;
     var differ: usize = 0;
     var checked: usize = 0;
     var programs: usize = 0;
     var built: usize = 0;
     for (all) |p| {
-        scripts += @intFromBool(p.script);
         differ += @intFromBool(p.differs.len != 0);
         checked += @intFromBool(p.status == 0);
         if (p.build) |b| {
@@ -218,7 +287,7 @@ fn summary(a: A, all: []const Package, w: *Io.Writer) !u8 {
             if (b.status != 0) try w.print("not built {s}: {s}\n", .{ p.name, b.why });
         }
     }
-    try w.print("{d} packages: {d} differ from the score, {d} have a build script that no command runs; {d} checked in full\n", .{ all.len, differ, scripts, checked });
+    try w.print("{d} packages: {d} differ from the score, {d} are checked in full\n", .{ all.len, differ, checked });
     try w.print("{d} have a program and are checked in full: {d} built\n", .{ programs, built });
     const Column = enum { cold, warm, edit, build, rebuild };
     for (std.enums.values(Column)) |column| {

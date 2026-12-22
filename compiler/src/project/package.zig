@@ -79,7 +79,7 @@ pub const Package = struct {
         }
         if (replay) |r| {
             try r.outputs(a, &plan);
-            try roots.append(a, r.store.home);
+            try roots.appendSlice(a, try r.roots(a));
         }
         var front = if (lib) |l| try l.program(a) else try session.Session.init(a, &.{});
         const keys = try plan.keys(a);
@@ -95,7 +95,8 @@ pub const Package = struct {
     pub fn crates(p: *const Package, a: A, known: ?[]const bool) ![]const check.Root {
         var out: std.ArrayList(check.Root) = .empty;
         for (p.plan.built, 0..) |c, i| if (c) |crate| {
-            try out.append(a, .{ .crate = crate, .whole = !p.plan.missingOutput(i), .known = if (known) |k| k[i] else false });
+            const why = if (p.plan.units[i].build_script) |script| (if (script < p.plan.why.len) p.plan.why[script] else "") else "";
+            try out.append(a, .{ .crate = crate, .whole = !p.plan.missingOutput(i), .why = why, .known = if (known) |k| k[i] else false });
         };
         return out.items;
     }

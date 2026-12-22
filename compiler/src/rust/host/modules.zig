@@ -95,7 +95,7 @@ pub const Planner = struct {
         const path = unit.package.dir;
         if (!std.fs.path.isAbsolute(path) or path.len < 2) return error.MissingHostPackageDirectory;
         const root = try self.roots.getOrPut(self.a, path);
-        if (!root.found_existing) root.value_ptr.* = if (self.cache) |cache| try cache.hashed(self.a, path, .tree) else try @import("cache.zig").snapshot(self.a, self.io, path);
+        if (!root.found_existing) root.value_ptr.* = if (self.cache) |cache| try cache.hashed(self.a, path, .tree) else try @import("cache.zig").snapshot(self.a, self.io, path, .package);
         var sources = root.value_ptr.*;
         const extra = try siblings(self.a, self.io, unit);
         if (extra.len != 0) {
@@ -103,7 +103,7 @@ pub const Planner = struct {
             add(&h, &sources);
             for (extra) |dir| {
                 add(&h, dir);
-                add(&h, &if (self.cache) |cache| try cache.hashed(self.a, dir, .tree) else try @import("cache.zig").snapshot(self.a, self.io, dir));
+                add(&h, &if (self.cache) |cache| try cache.hashed(self.a, dir, .tree) else try @import("cache.zig").snapshot(self.a, self.io, dir, .package));
             }
             sources = finish(&h);
         }

@@ -101,7 +101,7 @@ pub const Store = struct {
     }
 
     /// Null for tools that were installed before scripts had a C compiler.
-    fn toolchain(self: Store, a: A) !?host.tool_broker.Tools {
+    pub fn toolchain(self: Store, a: A) !?host.tool_broker.Tools {
         const raw = Dir.cwd().readFileAlloc(self.io, try self.tool(a, "toolchain"), a, .limited(8192)) catch |err| switch (err) {
             error.FileNotFound => return null,
             else => return err,
@@ -252,7 +252,6 @@ pub fn macroProgram(id: Digest) Digest {
 /// Fills the store. Only the holder of HOME/lock has one.
 pub const Builder = struct {
     store: Store,
-    diagnostic: S = "",
 
     /// Puts the tools beside earlier ones. `Store.commit` makes readers use them. The caller holds HOME/lock.
     /// `zig` is the directory of the pinned toolchain.
@@ -278,8 +277,7 @@ pub const Builder = struct {
     }
 
     /// The stored image with its output directory. Null when nothing compiled it yet.
-    pub fn image(self: *Builder, a: A, units: []const Unit, index: usize, id: Digest) !?cache.Image {
-        self.diagnostic = "";
+    pub fn image(self: *const Builder, a: A, units: []const Unit, index: usize, id: Digest) !?cache.Image {
         const result = try self.store.image(a, units, index, id) orelse return null;
         try Dir.cwd().createDirPath(self.store.io, result.runtime.out_dir);
         return result;
@@ -298,11 +296,6 @@ pub const Builder = struct {
         const to = try self.store.program(a, id, .{ .native = native });
         try Dir.cwd().createDirPath(self.store.io, std.fs.path.dirname(to).?);
         try Dir.cwd().rename(path, Dir.cwd(), to, self.store.io);
-    }
-
-    /// The next attempt needs a fresh directory.
-    pub fn discard(self: *Builder, out_dir: S) !void {
-        try Dir.cwd().deleteTree(self.store.io, out_dir);
     }
 };
 

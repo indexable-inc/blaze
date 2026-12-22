@@ -18,8 +18,8 @@ pub const Compiler = struct {
     library: *const Library,
     /// Keeps the machine code of functions from one program to the next.
     code: S,
-    /// Holds the outputs of the scripts that ran before.
-    stored: S,
+    /// They hold the outputs of the scripts that ran before.
+    stored: []const S,
     workers: ?*WorkPool,
     /// Also writes `to` with `.names` after it: which function is at each address.
     names: bool = false,
@@ -45,7 +45,7 @@ pub const Compiler = struct {
         plan.scripts = scripts;
         plan.macros = macros;
         var roots: std.ArrayList(S) = .empty;
-        try roots.append(a, c.stored);
+        try roots.appendSlice(a, c.stored);
         for (plan.units, plan.needed) |unit, needed| if (needed) {
             try roots.append(a, try Dir.cwd().realPathFileAlloc(c.io, unit.package.dir, a));
             try roots.appendSlice(a, try host.modules.siblings(a, c.io, unit));

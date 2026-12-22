@@ -54,7 +54,8 @@ fn buildBlaze(b: *std.Build) void {
     const score_step = b.step("ladder-score", "Install the optimised, checked ladder that tools/round.sh runs");
     score_step.dependOn(&b.addInstallArtifact(ladder, .{}).step);
     const user = if (target.result.os.tag == .macos) splitTool(b, target, split, "blaze-user", "src/main.zig") else b.addExecutable(.{ .name = "blaze-user", .root_module = b.createModule(.{ .root_source_file = b.path("src/main.zig"), .target = target, .optimize = .safe, .link_libc = true }) });
-    b.step("user", "Install the optimised, checked blaze that tools/commands.sh judges").dependOn(&b.addInstallArtifact(user, .{}).step);
+    const user_step = b.step("user", "Install the optimised, checked blaze that tools/commands.sh judges, with the tools that confine scripts");
+    user_step.dependOn(&b.addInstallArtifact(user, .{}).step);
 
     if (target.result.os.tag == .macos) {
         const worker = b.addExecutable(.{ .name = "blaze-host-worker", .root_module = b.createModule(.{ .target = target, .optimize = .fast, .link_libc = true }) });
@@ -63,11 +64,17 @@ fn buildBlaze(b: *std.Build) void {
         // Runs inside the build-script sandbox; see src/rust/host/README.md.
         // It compiles programs, so an unoptimised one takes minutes for each.
         const shim = b.addExecutable(.{ .name = "blaze-host-tool", .root_module = b.createModule(.{ .root_source_file = b.path("src/host_tool_main.zig"), .target = target, .optimize = .safe, .link_libc = true }) });
-        for ([_]*std.Build.Step.Compile{ ladder, worker, shim }) |tool| tools.dependOn(&b.addInstallArtifact(tool, .{}).step);
-        // Beside the programs, where --scripts looks for all three.
+        tools.dependOn(&b.addInstallArtifact(ladder, .{}).step);
+        for ([_]*std.Build.Step.Compile{ worker, shim }) |tool| {
+            const put = b.addInstallArtifact(tool, .{});
+            tools.dependOn(&put.step);
+            user_step.dependOn(&put.step);
+        }
+        // Beside the programs, where --scripts and blaze look for all three.
         const macros = b.addLibrary(.{ .name = "blaze-macro-host", .linkage = .dynamic, .root_module = b.createModule(.{ .root_source_file = b.path("src/macro_host_main.zig"), .target = target, .optimize = .safe, .link_libc = true }) });
         const beside = b.addInstallArtifact(macros, .{ .dest_dir = .{ .override = .bin } });
         tools.dependOn(&beside.step);
+        user_step.dependOn(&beside.step);
         b.step("host-macros", "Install the library that macro programs open").dependOn(&beside.step);
     }
 

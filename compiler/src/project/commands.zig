@@ -59,6 +59,8 @@ fn load(a: A, io: Io, shared: ?*const Library, given: S, target: Target, workers
     var cache = try project.registry(a, io);
     errdefer if (cache.last_missing) |name| w.print("not found among the fetched sources: {s}\n", .{name}) catch {};
     const options: @import("../rust/package/mod.zig").Options = .{ .host = checked.triple(), .target = target.triple() };
+    var replay: ?Replay = if (builtin.is_test) null else try Replay.command(a, io, try files.corpus(a), try userHome(), workers, w);
+    defer if (replay) |*r| r.close();
     // Tests write packages that need no library.
     const lib: ?*Library = if (builtin.is_test or shared != null) null else blk: {
         const l = try a.create(Library);
@@ -67,8 +69,9 @@ fn load(a: A, io: Io, shared: ?*const Library, given: S, target: Target, workers
         break :blk l;
     };
     errdefer if (lib) |l| keep(l, w);
-    var replay: ?Replay = if (builtin.is_test) null else try Replay.open(a, io, try files.corpus(a));
-    defer if (replay) |*r| r.close();
+    if (replay) |*r| if (target == Target.host) {
+        r.making.?.library = shared orelse lib;
+    };
     var p = try project.Package.open(a, shared orelse lib, &cache, if (replay) |*r| r else null, .{ .dir = dir, .file = file, .goal = .targets, .graph = options, .pool = workers });
     const db = try a.create(session.Database);
     db.* = try p.front.queries(@intCast(workers.threadCount()));
@@ -266,6 +269,8 @@ pub fn make(a: A, io: Io, home: S, lib: ?*const Library, o: BuildOptions, worker
         const out = o.output orelse blk: {
             const dir = try std.fs.path.join(a, &.{ l.dir, "target", "blaze" });
             try Io.Dir.cwd().createDirPath(io, dir);
+            // The package's own scripts and macros do not depend on what is in there.
+            Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ l.dir, "target", "CACHEDIR.TAG" }), .data = "Signature: 8a477f597d28d172789f06886806bc55\n# blaze and cargo can make all of this again.\n", .flags = .{ .exclusive = true } }) catch |err| if (err != error.PathAlreadyExists) return err;
             break :blk try std.fs.path.join(a, &.{ dir, name });
         };
         try p.image.write(a, io, out, p.product.entry, name);

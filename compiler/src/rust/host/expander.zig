@@ -52,6 +52,12 @@ pub const Macros = struct {
     ids: []const ?Digest,
     /// For `ofStore`.
     store: ?images.Store = null,
+    /// Also has programs.
+    published: ?images.Store = null,
+    /// For the units that it marks, in place of this.
+    own: ?struct { macros: *const Macros, units: []const bool } = null,
+    /// By unit: why a macro crate has no program. Empty where nobody tried.
+    why: []const S = &.{},
     twin: ?Twin = null,
 
     /// Runs a second program of the same macro crate on every packet, to compare what two compilers made.
@@ -68,14 +74,15 @@ pub const Macros = struct {
     }
 
     fn ofStore(m: *const Macros, a: A, id: Digest) anyerror!?S {
-        return m.store.?.macrosOf(a, id);
+        if (try m.store.?.macrosOf(a, id)) |file| return file;
+        return if (m.published) |store| store.macrosOf(a, id) else null;
     }
 
     /// For unit `index`, with `env` as its build script left it. What `index`
     /// depends on is built by the time this expander runs.
     pub fn expander(m: *const Macros, a: A, units: []const Unit, built: []const ?*const Crate, index: usize, env: []const Env, output: ?host.Output) !proc.Expander {
         const caller = try a.create(Caller);
-        caller.* = .{ .macros = m, .units = units, .built = built, .index = index, .env = env, .output = output };
+        caller.* = .{ .macros = if (m.own) |own| (if (own.units[index]) own.macros else m) else m, .units = units, .built = built, .index = index, .env = env, .output = output };
         return .{ .context = caller, .run = Caller.run };
     }
 };
@@ -90,6 +97,8 @@ const Caller = struct {
     env: []const Env,
     output: ?host.Output,
     homes: std.AutoHashMapUnmanaged(ids.Crate, Home) = .empty,
+    /// More about the last macro crate that `home` refused.
+    why: S = "",
 
     fn run(context: *anyopaque, c: *Crate, calls: []const proc.Call, answers: []proc.Answer) anyerror!void {
         const self: *Caller = @ptrCast(@alignCast(context));
@@ -103,7 +112,7 @@ const Caller = struct {
         var r: Run = .{ .a = a, .c = c, .caller = self, .calls = calls, .answers = answers, .env = try self.environment(a) };
         for (calls, 0..) |*call, i| {
             const work = r.prepare(call, i) catch |err| {
-                try r.failed(i, err, "");
+                try r.failed(i, err, self.why);
                 continue;
             };
             try r.pending.append(a, work);
@@ -124,9 +133,11 @@ const Caller = struct {
             if (i != self.index) if (self.built[i]) |crate| if (crate.options.id == macro.owner()) break i;
             for (self.units[i].dependencies) |dep| seen[dep.unit] = true;
         } else return error.MacroCrateNotPlanned;
+        self.why = if (unit < self.macros.why.len) self.macros.why[unit] else "";
         const id = self.macros.ids[unit] orelse return error.MacroCrateWaitsForBuildScript;
         const program = try self.macros.program(self.macros, c.a, id) orelse return error.MacroProgramNotCompiled;
         const found: Home = .{ .id = id, .program = program, .list = try macros.registered(c.a, c.home(macro)) };
+        self.why = "";
         try self.homes.put(c.a, macro.owner(), found);
         return found;
     }
@@ -220,7 +231,7 @@ const Run = struct {
         if (slot.*) |g| return g;
         const io = r.caller.macros.io;
         const package = r.caller.units[r.caller.index].package.dir;
-        slot.* = if (wide) .{ .source = package, .digest = try cache.snapshot(r.a, io, package) } else narrow: {
+        slot.* = if (wide) .{ .source = package, .digest = try cache.snapshot(r.a, io, package, .package) } else narrow: {
             const text = Dir.cwd().readFileAlloc(io, try join(r.a, &.{ package, "Cargo.toml" }), r.a, .limited(4 << 20)) catch |err| switch (err) {
                 error.FileNotFound => null,
                 else => return err,

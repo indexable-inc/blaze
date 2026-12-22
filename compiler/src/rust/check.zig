@@ -46,7 +46,7 @@ pub const Fault = struct {
     codes: []const u16 = &.{},
     reason: S,
     at: ?Site,
-    /// The types that `typed` is about.
+    /// The types that `typed` is about, or why a script has no output.
     left: S = "",
     right: S = "",
     /// The program is wrong, whatever blaze does not support yet.
@@ -142,9 +142,9 @@ pub fn hasBody(root: *const Crate, d: Def, kind: defs.Kind) bool {
     };
 }
 
-/// A crate to check. It is not `whole` when a build script's output is missing for it.
+/// A crate to check. It is not `whole` when a build script's output is missing for it, and `why` can say more.
 /// `known` when an earlier check of the same crate on the same crates was `Report.clean`.
-pub const Root = struct { crate: *const Crate, whole: bool = true, known: bool = false };
+pub const Root = struct { crate: *const Crate, whole: bool = true, why: S = "", known: bool = false };
 
 const Lane = struct {
     q: Database.Worker,
@@ -277,6 +277,7 @@ pub fn program(a: A, backing: A, db: *Database, roots: []const Root, team: Team)
             .cause = .script,
             .state = .gap,
             .reason = "build script output",
+            .left = root.why,
             .at = .{ .crate = c, .place = .{ .buffer = @fromBackingInt(0), .node = .none } },
         });
         for (c.options.deps) |dep| {

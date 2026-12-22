@@ -45,19 +45,41 @@ const Entry = struct {
         return std.mem.lessThan(u8, l.path, r.path);
     }
 };
-pub fn snapshot(a: A, io: std.Io, path: S) !Digest {
+/// Names what a script or a macro can read below `path`. What it made itself holds no link.
+pub fn snapshot(a: A, io: std.Io, path: S, of: enum { package, made }) !Digest {
     var dir = try Dir.cwd().openDir(io, path, .{ .iterate = true, .follow_symlinks = false });
     defer dir.close(io);
     var walk = try dir.walk(a);
     defer walk.deinit();
     var entries: std.ArrayList(Entry) = .empty;
+    // Cargo's outputs and ours change with every build. Cargo marks the directory so that tools leave it out.
+    const built = of == .package and if (dir.access(io, "target/CACHEDIR.TAG", .{})) |_| true else |err| switch (err) {
+        error.FileNotFound => false,
+        else => return err,
+    };
     while (try walk.next(io)) |item| {
+        if (built and item.kind == .directory and std.mem.eql(u8, item.path, "target")) {
+            walk.leave(io);
+            continue;
+        }
         if (entries.items.len >= 1 << 20) return error.HostTreeTooLarge;
-        try entries.append(a, .{ .path = try a.dupe(u8, item.path), .digest = switch (item.kind) {
-            .file => try fileHash(io, dir, item.path),
-            .directory => null,
-            else => return error.UnsupportedHostFile,
-        } });
+        try entries.append(a, .{
+            .path = try a.dupe(u8, item.path),
+            .digest = switch (item.kind) {
+                .file => try fileHash(io, dir, item.path),
+                .directory => null,
+                // A script can follow it only to what is hashed here or as another grant.
+                .sym_link => blk: {
+                    if (of == .made) return error.UnsupportedHostFile;
+                    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+                    var h = Hash.init(.{});
+                    add(&h, "link");
+                    add(&h, buffer[0..try dir.readLink(io, item.path, &buffer)]);
+                    break :blk finish(&h);
+                },
+                else => return error.UnsupportedHostFile,
+            },
+        });
     }
     std.mem.sort(Entry, entries.items, {}, Entry.less);
     var h = Hash.init(.{});
@@ -75,6 +97,8 @@ pub const Image = struct {
     source: S,
     runtime: Runtime,
     program: ?host.Program = null,
+    /// Where the script runs and is recorded when it is not the cache's own place.
+    place: ?struct { worker: S, records: Dir, probes: Dir } = null,
 };
 
 /// Identifies an output by what the script said and wrote, never by the tools
@@ -96,6 +120,34 @@ test "rust.host an output is the same whichever tools ran the script" {
     try t.expectEqual(first, said("cargo:root=/h/out-2/x\n", "/h/out-2", &tree));
     try t.expect(!std.mem.eql(u8, &first, &said("cargo:root=/h/out-1/y\n", "/h/out-1", &tree)));
     try t.expect(!std.mem.eql(u8, &first, &said("cargo:root=/h/out-1/x\n", "/h/out-1", &@splat(2))));
+}
+
+test "rust.host a build does not change what a package is, and its files and links do" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    try tmp.dir.createDirPath(t.io, "target");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "target/kept", .data = "1" });
+    const first = try snapshot(a, t.io, base, .package);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "target/kept", .data = "2" });
+    const other = try snapshot(a, t.io, base, .package);
+    try t.expect(!std.mem.eql(u8, &first, &other)); // nothing says that it was built
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "target/CACHEDIR.TAG", .data = "" });
+    const marked = try snapshot(a, t.io, base, .package);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "target/kept", .data = "3" });
+    try t.expectEqual(marked, try snapshot(a, t.io, base, .package));
+    try tmp.dir.symLink(t.io, "a", "link", .{});
+    const linked = try snapshot(a, t.io, base, .package);
+    try t.expect(!std.mem.eql(u8, &marked, &linked));
+    try tmp.dir.deleteFile(t.io, "link");
+    try tmp.dir.symLink(t.io, "b", "link", .{});
+    try t.expect(!std.mem.eql(u8, &linked, &try snapshot(a, t.io, base, .package)));
+    try t.expectError(error.UnsupportedHostFile, snapshot(a, t.io, base, .made));
 }
 
 const Transcript = @import("records.zig").Transcript;
@@ -123,7 +175,7 @@ pub const Cache = struct {
         if (self.immutable) if (self.hashes.get(path)) |digest| return digest;
         const digest = switch (kind) {
             .file => try fileHash(self.runner.io, Dir.cwd(), path),
-            .tree => try snapshot(a, self.runner.io, path),
+            .tree => try snapshot(a, self.runner.io, path, .package),
         };
         if (self.immutable) try self.hashes.put(self.arena, try self.arena.dupe(u8, path), digest);
         return digest;
@@ -168,10 +220,19 @@ pub const Cache = struct {
         const out = image.runtime.out_dir;
         // Grants are per script. The next package must not inherit this one's roots.
         const previous = self.runner.reads;
-        const program = self.runner.program;
+        const runner = self.runner;
+        const store = self.store;
         defer {
             self.runner.reads = previous;
-            self.runner.program = program;
+            self.runner.program = runner.program;
+            self.runner.worker = runner.worker;
+            self.runner.probes = runner.probes;
+            self.store = store;
+        }
+        if (image.place) |place| {
+            self.runner.worker = place.worker;
+            self.store = place.records;
+            if (self.runner.probes) |*probes| probes.dir = place.probes;
         }
         self.runner.reads = image.reads;
         self.runner.program = image.program;
@@ -181,7 +242,7 @@ pub const Cache = struct {
         add(&identity, &try self.inputs(a, image.library, image.source, out, env));
         const key = finish(&identity);
         if (self.records.get(key)) |record| {
-            const generated = try snapshot(a, io, out);
+            const generated = try snapshot(a, io, out, .made);
             if (!std.mem.eql(u8, &generated, &record.generated)) return error.ChangedHostOutput;
             return record.result;
         }
@@ -197,7 +258,7 @@ pub const Cache = struct {
             break :blk try self.runner.run(self.arena, image.library, image.source, out, env);
         };
         result.out_dir = try self.arena.dupe(u8, out);
-        const generated = try snapshot(a, io, out);
+        const generated = try snapshot(a, io, out, .made);
         if (saved) |entry| {
             if (!std.mem.eql(u8, &generated, &entry.generated)) return error.ChangedHostOutput;
         } else if (self.store) |dir| {
