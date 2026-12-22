@@ -163,7 +163,7 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
             stats.add(made.product, start);
             const worker_path = opts.host_worker orelse try std.fs.path.join(a, &.{ try std.process.executableDirPathAlloc(io, a), "blaze-host-worker" });
             const guard = Io.Dir.cwd().realPathFileAlloc(io, worker_path, a) catch |err| {
-                try w.print("no confined worker at {s}: zig build ladder-dev installs it\n", .{worker_path});
+                try w.print("no confined worker at {s}: zig build ladder-dev or ladder-score installs it\n", .{worker_path});
                 return err;
             };
             @import("../rust/host/compare.zig").compareConfined(a, io, guard, p.extern_name, unit, source, &made.image, made.product.entry) catch |err| {

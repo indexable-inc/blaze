@@ -9,6 +9,8 @@ pub fn main(init: std.process.Init) !void {
     var out = std.Io.File.stdout().writerStreaming(init.io, &buffer);
     const code = try @import("ladder/mod.zig").command(a, init.io, args[1..], &out.interface);
     try out.interface.flush();
-    // A score below the top is a result, not a failure. A loss is one, and tools/round.sh stops on it.
-    for (args[1..]) |arg| if (std.mem.eql(u8, arg, "--compare")) std.process.exit(code);
+    // A score below the top is a result, not a failure. A loss is one, and so is a program that does not run as rustc's.
+    for (args[1..]) |arg| for ([_][]const u8{ "--compare", "--rung=run" }) |strict| {
+        if (std.mem.eql(u8, arg, strict)) std.process.exit(code);
+    };
 }
