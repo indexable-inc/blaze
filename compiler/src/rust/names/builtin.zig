@@ -295,28 +295,46 @@ pub fn concat(a: A, v: tt.View, start: u32, end: u32, bytes: bool) ![]const u8 {
     return out.items;
 }
 
+/// As rustc prints tokens, but on one line.
 pub fn stringify(a: A, v: tt.View, start: u32, end: u32) ![]const u8 {
     var out: Bytes = .empty;
-    var i = start;
     const tags = v.tokens.tags;
+    // Invisible delimiters print nothing, so the token before may be further back.
+    var last: ?u32 = null;
+    var i = start;
     while (i < end) : (i += 1) {
         const tag = tags[i];
         if (tag == .open_none or tag == .close_none) continue;
-        if (i > start) {
-            const prev = tags[i - 1];
-            const attached = if (v.tokens.starts) |s| s[i] - s[i - 1] == v.word(i - 1).len + @as(usize, if (prev == .raw_ident) 2 else 0) else v.origin(i - 1).joint or switch (tag) {
-                .r_paren, .r_bracket, .comma, .semi, .dot, .colon_colon, .question => true,
-                .l_paren => @import("../syntax/tokens.zig").isIdentLike(prev) or prev == .bang,
-                else => prev == .l_paren or prev == .l_bracket or prev == .dot or prev == .colon_colon,
-            };
-            if (!attached) try out.append(a, ' ');
-        }
+        if (last) |p| if (spaced(v, p, i)) try out.append(a, ' ');
+        last = i;
         if (tag == .raw_ident) try out.appendSlice(a, "r#");
         const word = v.word(i);
         if (word.len == 0) return error.MissingTokenSpelling;
         try out.appendSlice(a, word);
     }
     return out.items;
+}
+
+/// Whether a space is printed between two tokens that follow each other.
+fn spaced(v: tt.View, p: u32, i: u32) bool {
+    const prev = v.tokens.tags[p];
+    const tag = v.tokens.tags[i];
+    // Inside braces the opening one decides for both ends.
+    if (prev == .l_brace) return tag != .r_brace and v.origin(p).spacing != .joined;
+    if (tag == .r_brace) return v.origin(v.mate[i]).spacing != .joined;
+    if (prev == .l_paren or prev == .l_bracket or tag == .r_paren or tag == .r_bracket) return false;
+    const origin = v.origin(p);
+    if (origin.spacing == .joined) return false;
+    const name = @import("../syntax/tokens.zig").isIdentLike(prev) and
+        (prev != .kw_gen or @backingInt(origin.edition) < @backingInt(@TypeOf(origin.edition).rust2024));
+    if (prev == .dot) return tt.punctuation(tag);
+    return switch (tag) {
+        .comma, .semi, .dot => tt.punctuation(prev),
+        .bang => !name,
+        .l_paren => origin.spacing == .captured or !(name or prev == .kw_fn or prev == .kw_Self or prev == .kw_pub),
+        .l_bracket => prev != .pound,
+        else => prev != .dollar or !tt.ident(tag),
+    };
 }
 
 test "rust.builtin values, selected token origins and expansion context" {

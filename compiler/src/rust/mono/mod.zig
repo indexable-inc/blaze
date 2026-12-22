@@ -1184,6 +1184,12 @@ pub const Queue = struct {
         return true;
     }
 
+    /// The instance of a key that has one. `self.ids.get(try f(self))` would copy the map's header before `f` runs, and
+    /// read freed memory if `f` makes the map grow: here the map is read after its argument.
+    fn instanceOf(self: *const Queue, key: T) calls.Instance {
+        return self.ids.get(key).?;
+    }
+
     /// The number of `need` here. Null where this program gives it another form than the record has.
     fn provide(self: *Queue, need: record.Need, depth: u32) !?Linked.Number {
         switch (need) {
@@ -1206,8 +1212,8 @@ pub const Queue = struct {
                 try if (x.demanded) self.addressed(x.key, depth + 1) else self.pointed(x.key, depth + 1);
                 return .{ .number = try (self.ids.get(x.key) orelse return null).pointer() };
             },
-            .bounds => return .{ .number = self.ids.get(try adapters.boundsCheck(self, depth)).?.id },
-            .machine => |m| return .{ .number = self.ids.get(try assembly.function(self, m.code, m.signature, depth)).?.id },
+            .bounds => return .{ .number = self.instanceOf(try adapters.boundsCheck(self, depth)).id },
+            .machine => |m| return .{ .number = self.instanceOf(try assembly.function(self, m.code, m.signature, depth)).id },
             .table => |t| {
                 try self.dispatch.vtable(self, t.source, t.interface, depth);
                 const found = self.dispatch.vtables.tables.get(.{ .source = t.source, .interface = t.interface }) orelse return error.GapVtable;
