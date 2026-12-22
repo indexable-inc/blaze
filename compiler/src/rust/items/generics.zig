@@ -18,7 +18,20 @@ fn inherits(q: anytype, d: Def) bool {
     };
 }
 
+/// The parameters that a default of `d` can name.
+fn before(q: anytype, d: Def) E!G {
+    const all = try q.generics(q.parent(d) orelse return q.fail(d, "generic owner"));
+    return .{
+        .parent = all.parent,
+        .start = all.start,
+        .own = all.own[0 .. indexOf(all, d) orelse return q.fail(d, "generic parameter")],
+        .has_self = all.has_self,
+        .late_regions = 0,
+    };
+}
+
 pub fn generics(q: anytype, d: Def) E!G {
+    if (q.kind(d) == .param_type or q.kind(d) == .param_const) return before(q, d);
     const parent = if (inherits(q, d)) try q.generics(q.parent(d) orelse return q.fail(d, "generic owner")) else null;
     const has_self = q.kind(d) == .trait or q.kind(d) == .trait_alias;
     var g: G = .{
