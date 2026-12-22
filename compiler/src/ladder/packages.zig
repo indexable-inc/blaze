@@ -231,9 +231,6 @@ fn together(a: A, io: Io, lib: *const Library, oracles: rustc.Oracles, programs:
     }
     const t = made.times;
     try w.print("built {d} programs in {d:.2}s: read {d:.2}, check {d:.2} (borrow {d:.2}), lower {d:.2}, native {d:.2}, write {d:.2}\n", .{ programs.len, seconds(t.total()), seconds(t.read), seconds(t.check), seconds(t.borrow), seconds(t.lower), seconds(t.native), seconds(t.write) });
-    if (steady) |s| {
-        if (!try @import("steady.zig").check(a, io, app, made.programs[0], top, @intCast(pool.threadCount()), w)) s.* = false;
-    }
     const start = now();
     const units = made.plan.?.units;
     const theirs = link(a, made.plan.?, top, app, panic) catch |err| {
@@ -247,27 +244,37 @@ fn together(a: A, io: Io, lib: *const Library, oracles: rustc.Oracles, programs:
     const files = try a.alloc(S, units.len);
     for (units, files) |u, *digest| digest.* = if (std.mem.eql(u8, u.package.dir, app)) "" else try a.dupe(u8, &try snapshot(a, io, u.package.dir, .package, null));
     const runs = try a.alloc(Run, programs.len);
-    var built = false;
+    // Who else is in the package changes no answer, so rustc builds only the programs without one, and their crates.
+    var fresh: std.ArrayList(Program) = .empty;
+    const wanted = try a.alloc(bool, units.len);
+    for (units, wanted) |u, *yes| yes.* = std.mem.eql(u8, u.package.dir, app);
     for (programs, text.modules, runs) |p, source, *r| {
         var inputs: std.ArrayList(S) = .empty;
         var argvs: std.ArrayList([]const S) = .empty;
         try inputs.appendSlice(a, &.{ head, temporary, p.name, source });
         try argvs.append(a, theirs.shared);
-        for (try needed(a, units, p), theirs.commands, files) |yes, argv, digest| if (yes) {
+        const needs = try needed(a, units, p);
+        for (needs, theirs.commands, files) |yes, argv, digest| if (yes) {
             try inputs.append(a, digest);
             if (argv.len != 0) try argvs.append(a, argv);
         };
         r.* = .{ .program = p, .id = try rustc.digest(a, top, argvs.items, inputs.items), .expected = null };
         r.expected = try oracles.load(a, io, r.id);
-        if (r.expected != null or built) continue;
+        if (r.expected != null) continue;
+        try fresh.append(a, p);
+        for (wanted, needs) |*all_of, yes| all_of.* = all_of.* or yes;
+    }
+    if (fresh.items.len != 0) {
         try cwd.createDir(io, try join(a, &.{ top, "rustc" }), .default_dir);
+        const main = try join(a, &.{ app, "src", "main.rs" });
+        try cwd.writeFile(io, .{ .sub_path = main, .data = (try joined(a, fresh.items)).main });
+        defer cwd.writeFile(io, .{ .sub_path = main, .data = text.main }) catch |err| std.debug.panic("restore {s}: {t}", .{ main, err });
         var reads: std.ArrayList(S) = .empty;
         for (units) |u| try reads.append(a, u.package.dir);
         for (made.plan.?.scripts) |script| if (script) |done| try reads.append(a, done.out_dir);
         for (reads.items) |*dir| dir.* = try cwd.realPathFileAlloc(io, dir.*, a);
         const oracle: rustc.Confined = try .init(a, io, top, reads.items);
-        for (theirs.commands) |argv| if (argv.len != 0) try oracle.build(a, io, argv);
-        built = true;
+        for (theirs.commands, wanted) |argv, yes| if (yes and argv.len != 0) try oracle.build(a, io, argv);
     }
     const compared = now();
     const all_runs: Runs = .{ .io = io, .app = app, .ours = made.programs[0], .theirs = theirs.program, .oracles = oracles, .runs = runs };
@@ -280,7 +287,15 @@ fn together(a: A, io: Io, lib: *const Library, oracles: rustc.Oracles, programs:
             matched += @intFromBool(same);
         } else |err| try w.print("run: {s} FAILED {t}\n", .{ r.program.name, err });
     }
-    try w.print("rustc {d:.2}s, runs {d:.2}s\n", .{ seconds(compared - start), seconds(now() - compared) });
+    try w.print("rustc {d:.2}s for {d} programs without a kept answer, runs {d:.2}s\n", .{ seconds(compared - start), fresh.items.len, seconds(now() - compared) });
+    // The programs are built and compared, so an error here is not one of theirs.
+    if (steady) |s| {
+        const same = @import("steady.zig").check(a, io, app, made.programs[0], top, @intCast(pool.threadCount()), w) catch |err| blk: {
+            try w.print("steady: FAILED {t}\n", .{err});
+            break :blk false;
+        };
+        if (!same) s.* = false;
+    }
     return matched;
 }
 
