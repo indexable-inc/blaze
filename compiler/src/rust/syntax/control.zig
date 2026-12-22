@@ -75,7 +75,8 @@ fn optionalLabel(p: *P) t.OptToken {
 }
 
 fn optionalValue(p: *P, restricted: bool) E!t.Index {
-    return if (expr.starts(p, restricted)) expr.rhs(p, restricted, 0) else .none;
+    const omitted = p.tag() == .dot and p.tokens.editionAt(p.pos) == .blaze;
+    return if (omitted or expr.starts(p, restricted)) expr.rhs(p, restricted, 0) else .none;
 }
 
 fn ifExpr(p: *P) E!t.Index {
