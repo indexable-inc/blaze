@@ -43,6 +43,7 @@ test "rust.items signatures and definitions through parser tables" {
     const impl = c.first(.impl);
     try items.check.orphan(&q, impl);
     try items.check.coherence(&q, impl);
+    try items.check.wellFormed(&q, impl);
     try items.check.wellFormed(&q, c.named("B"));
     try t.expectError(error.Reported, q.callable(c.named("f")));
     try t.expectError(error.Reported, q.coroutine(c.named("f")));

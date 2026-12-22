@@ -254,6 +254,21 @@ fn constrained(q: anytype, d: Def, i: *const query.Impl) Error!void {
     }
 }
 
+fn normalizedEqual(q: anytype, left: ty.Term, right: ty.Term) !bool {
+    var local: ty.Types.Local = undefined;
+    const a = q.types.allocator();
+    try local.init(a);
+    defer local.deinit();
+    var table: types.infer.Table = .init(a, .{ .global = q.types.global, .local = &local });
+    defer table.deinit();
+    var cache: types.solve.Cache = .{};
+    var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, &cache, .no_args);
+    var lhs = left;
+    var rhs = right;
+    if ((try solver.normalize(&lhs)).status != .yes or (try solver.normalize(&rhs)).status != .yes) return error.MethodNormalization;
+    return lhs == rhs;
+}
+
 fn checkMethod(q: anytype, member: Def, decl: Def, args: ty.List) Error!void {
     const sig = try q.signature(member);
     const expected = try q.signature(decl);
@@ -275,7 +290,9 @@ fn checkMethod(q: anytype, member: Def, decl: Def, args: ty.List) Error!void {
     if (expected_types == x.tys) return;
     const lhs = q.types.flags(x.tys);
     const rhs = q.types.flags(expected_types);
-    if (lhs.has_alias or rhs.has_alias) return q.fail(member, "method signature normalization");
+    if (lhs.has_alias or rhs.has_alias) {
+        if (normalizedEqual(q, x.tys, expected_types) catch |err| return propagate(q, member, err)) return;
+    }
     if (lhs.has_region or rhs.has_region) return q.fail(member, "method signature variance");
     return q.fail(member, "E0053");
 }
