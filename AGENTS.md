@@ -29,6 +29,7 @@ Future agents inherit your tools, not your effort. Spend now so that they do not
 | `blaze know <path\|words>` | facts about an area |
 | `tools/land.sh "Title" body.md` | merge main in, gate, PR, merge |
 | `zig build ladder -- DIR --rung=R` (in `compiler/`) | score the new front end over real crates; clusters failures |
+| `export PATH=<checkout>/tools/bin:$PATH` | `zig` that runs at most four heavy builds on this Mac at a time (`HEAVY=n`); the rest wait |
 | `tools/worker.sh BRIEF.md SLOT [rounds]` | Codex worker, resumed until its brief is done or blocked |
 | `tools/ci.sh [branch\|run\|job] [regex]` | CI state; clean log tail of each failed job, or lines matching regex |
 
