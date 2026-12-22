@@ -307,15 +307,24 @@ test "rust.body inference learns from every goal that has one answer" {
         \\ trait Iterator{type Item; fn map<B,F:FnMut<(Self::Item,),Output=B>>(self,f:F)->Map<Self,F> where Self:Sized{Map(self,f)} fn collect<B:FromIterator<Self::Item>>(self)->B where Self:Sized{loop{}}}
         \\ struct Map<I,F>(I,F); impl<B,I:Iterator,F:FnMut<(I::Item,),Output=B>> Iterator for Map<I,F>{type Item=B;} struct Bytes; impl Iterator for Bytes{type Item=u8;}
         \\ struct Vec<T>(T); trait FromIterator<A>{} impl<T> FromIterator<T> for Vec<T>{}
+        \\ enum Flow<B,C>{Stop(B),Go(C)} trait Try{type Output;} impl<B,C> Try for Flow<B,C>{type Output=C;} impl<B,C> Flow<B,C>{fn stop(self)->Option<B>{loop{}}}
+        \\ fn drive<I:Iterator,F:FnMut<(I::Item,),Output=R>,R:Try<Output=()>>(i:I,f:F)->R{loop{}}
     ;
     const sound = [_][]const u8{
         // The closure's result holds a variable that the goal does not show.
         "fn f(b:Bytes)->Vec<Option<u8>>{b.map(|_| None).collect()}",
         "fn f(b:Bytes)->Vec<Option<u8>>{b.map(|_| None).collect::<Vec<_>>()}",
+        // An alias that waits for a variable leaves the rest of its goal to teach it.
+        "fn f(b:Bytes)->Vec<u16>{b.map(|x| x.into()).collect()}",
+        "fn f<I:Iterator>(i:I)->Vec<Flow<I::Item,u8>>{let v=i.map(|x| Flow::Stop(x)).collect(); v}",
+        "fn f<I:Iterator>(i:I)->Option<I::Item>{drive(i,|x| Flow::Stop(x)).stop()}",
     };
     const broken = [_][]const u8{
         "fn f(b:Bytes)->Vec<Option<u8>>{b.map(|_| Some(true)).collect()}",
         "fn f(b:Bytes){b.map(|_| None).collect::<Vec<_>>();}",
+        "fn f(b:Bytes)->Vec<bool>{b.map(|x| x.into()).collect()}",
+        "fn f(b:Bytes){b.map(|x| x.into()).collect::<Vec<_>>();}",
+        "fn f(b:Bytes)->Option<u8>{drive(b,|x| Flow::Go(x)).stop()}",
     };
     inline for (.{ sound, broken }, .{ false, true }) |cases, refused| for (cases) |source| {
         const text = try std.mem.concat(std.testing.allocator, u8, &.{ source, decl });

@@ -677,6 +677,7 @@ pub fn Solver(comptime Q: type) type {
         }
         /// Commits to the only impl that can still apply to an undecided goal.
         /// Its header fixes variables now; its conditions become goals.
+        /// Any alias in `input` must be one that nothing here defines.
         pub fn expand(s: *Self, input: Term, goals: *std.ArrayList(Term)) anyerror!?Expansion {
             const ts = s.ts;
             const g = try s.table.resolve(input);
@@ -692,7 +693,6 @@ pub fn Solver(comptime Q: type) type {
                 else => unreachable,
             };
             const items = ts.items(all);
-            if (ts.flags(all).has_alias) return null;
             const self = items[0].term();
             switch (ts.tag(self)) {
                 .infer, .alias, .param, .placeholder, .dynamic => return null,

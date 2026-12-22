@@ -361,7 +361,17 @@ fn expand(c: anytype, s: anytype) !void {
         goals.clearRetainingCapacity();
         const mark = c.table.owed.items.len;
         defer place(c, mark, g.at);
-        const found = try s.expand(g.pred, &goals) orelse continue;
+        const goal = switch (try unstuck(c, s, g)) {
+            .open => |deferred| {
+                slot.state = .done;
+                w.live -= 1;
+                try c.pending.append(c.a, .{ .at = g.at, .pred = deferred });
+                continue;
+            },
+            .rigid => |p| p,
+            .stuck => continue,
+        };
+        const found = try s.expand(goal, &goals) orelse continue;
         slot.state = .done;
         w.live -= 1;
         for (goals.items) |pred| try c.pending.append(c.a, .{ .at = g.at, .pred = try fold.eraseFree(c.ts, pred) });
@@ -369,6 +379,32 @@ fn expand(c: anytype, s: anytype) !void {
         const actual = try deferProjections(c, g.at, try fold.eraseFree(c.ts, value));
         const wanted = try deferProjections(c, g.at, found.expected);
         if (!try eq(&c.table, actual, wanted)) return c.fault(g.at, .projection_mismatch, g.pred, .err);
+    }
+}
+
+/// A stalled goal whose aliases are ones that nothing here defines. Each alias
+/// that waits for a variable becomes a variable and a goal of its own, so that
+/// the rest of the goal can teach it.
+fn unstuck(c: anytype, s: anytype, g: Goal) !union(enum) { rigid: T, open: T, stuck } {
+    const pred = try c.table.resolve(g.pred);
+    var kind = c.ts.get(pred);
+    switch (kind) {
+        inline .is_trait, .is_projection => |*p| {
+            if (!c.ts.flags(p.args).has_alias) return .{ .rigid = pred };
+            // A variable can stand for no lifetime of the goal's binder.
+            if (p.regions != 0 or c.ts.tag(c.table.shallow(c.ts.items(p.args)[0].term())) == .infer) return .stuck;
+            var args = p.args;
+            const answer = try s.normalize(&args);
+            switch (answer.status) {
+                .yes => p.args = try c.table.resolve(args),
+                .ambiguous => p.args = try deferProjections(c, g.at, p.args),
+                .no => return .stuck,
+                .overflow => return error.ObligationOverflow,
+            }
+            const now = try c.ts.make(kind);
+            return if (answer.status == .yes) .{ .rigid = now } else .{ .open = now };
+        },
+        else => return .{ .rigid = pred },
     }
 }
 
