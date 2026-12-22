@@ -304,7 +304,7 @@ pub fn copied(c: anytype, raw: T) anyerror!bool {
 
 const Mode = enum(u8) { shared, unique, mutable, value };
 const Prefix = struct { local: h.Local, parent: ?usize, field: ?u32 };
-const Place = struct { key: Prefix, ty: T, direct: bool = false, mode: Mode = .shared };
+const Place = struct { key: Prefix, ty: T, direct: bool = false, mode: Mode = .shared, shared_deref: ?usize = null };
 
 const Places = struct {
     index: std.AutoHashMapUnmanaged(Prefix, usize) = .empty,
@@ -410,6 +410,20 @@ const Places = struct {
     }
 
     fn emit(p: *Places, c: anytype, outer: ?*Scope) ![]const t.Capture {
+        // Capturing beyond a shared dereference can tie the environment to
+        // the shorter lifetime of a field borrow. Keep the rightmost such
+        // dereference and merge siblings before propagating capture modes.
+        for (p.nodes.items, 0..) |*node, i| {
+            const parent = p.nodes.items[node.key.parent orelse continue];
+            const base = c.ts.get(c.table.shallow(parent.ty));
+            node.shared_deref = if (node.key.field == null and base == .ref and base.ref.mutability == .not) i else parent.shared_deref;
+            if (node.direct and node.mode == .shared) if (node.shared_deref) |target| {
+                if (target != i) {
+                    p.nodes.items[target].direct = true;
+                    node.direct = false;
+                }
+            };
+        }
         // Parents precede children. Strengthen overlapping captures bottom-up,
         // then suppress every descendant of a directly captured prefix.
         var n = p.nodes.items.len;

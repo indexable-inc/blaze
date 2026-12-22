@@ -56,6 +56,7 @@ pub fn lower(a: A, names: anytype, owner: ids.Def, symbols: *Symbols) Error!h.Bo
     var b: Builder(@TypeOf(names)) = .{ .a = a, .names = names, .symbols = symbols, .buffer = place.buffer, .scope = .{ .owner = owner } };
     const tr = b.tree();
     var params: []P = &.{};
+    var deferred: h.Range(h.Stmt) = .{};
     const n = if (row.kind == .anon_const) place.node else switch (tr.get(place.node)) {
         .item_fn => |x| blk: {
             if (x.flags.is_gen) return error.CoroutineFunction;
@@ -68,13 +69,16 @@ pub fn lower(a: A, names: anytype, owner: ids.Def, symbols: *Symbols) Error!h.Bo
                     else => return error.UnknownParameter,
                 };
             }
+            if (x.flags.is_async) deferred = try sugar.asyncParameters(&b, params);
             break :blk x.body;
         },
         .item_static => |x| x.value,
         .item_const => |x| x.value,
         else => return error.BodyOwner,
     };
-    const value = try b.expr(n.unwrap() orelse return error.MissingBody);
+    const body = n.unwrap() orelse return error.MissingBody;
+    const inner = try b.expr(body);
+    const value = if (deferred.len == 0) inner else try b.push(body, .{ .block = .{ .stmts = deferred, .tail = .of(inner), .is_unsafe = false, .labelled = false } });
     return .{ .owner = owner, .params = params, .value = value, .exprs = b.exprs.items, .expr_origins = b.origins.items, .pats = b.pats.items, .pat_origins = b.pat_origins.items, .ty_nodes = b.types.items, .locals = b.locals.items, .arms = b.arms.items, .stmts = b.stmts.items, .field_inits = b.fields.items, .field_pats = b.pattern_fields.items, .extra = b.words.items };
 }
 
