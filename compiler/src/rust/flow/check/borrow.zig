@@ -66,6 +66,7 @@ const Analysis = struct {
     b: *const g.Body,
     ts: ?Types,
     format_elem: ?Ty,
+    pin: ?@import("../../ids.zig").Def,
     owned: @import("regions.zig").OwnedResults = .{},
     regions: bool,
     calls: Calls,
@@ -237,7 +238,7 @@ const Analysis = struct {
             .discriminant => |p| try s.place(p, .read),
             .size_of, .align_of, .runtime_check => {},
             .aggregate => |ag| {
-                const grouped = ag.kind == .closure or (ag.kind == .array and ag.kind.array == s.format_elem);
+                const grouped = ag.kind == .closure or (ag.kind == .adt and ag.kind.adt.def == s.pin) or (ag.kind == .array and ag.kind.array == s.format_elem);
                 if (grouped) {
                     if (dest.path.len != 0) return error.GapProjectedClosure;
                     try s.group(local, ag.fields);
@@ -532,7 +533,7 @@ const Analysis = struct {
     }
 };
 
-pub fn check(a: A, b: *const g.Body, ts: ?Types, regions: bool, calls: Calls, format_elem: ?Ty) !?Fault {
+pub fn check(a: A, b: *const g.Body, ts: ?Types, regions: bool, calls: Calls, format_elem: ?Ty, pin: ?@import("../../ids.zig").Def) !?Fault {
     for (b.statements) |stmt| {
         if (stmt == .assign and stmt.assign.value == .ref) break;
     } else return null;
@@ -542,6 +543,6 @@ pub fn check(a: A, b: *const g.Body, ts: ?Types, regions: bool, calls: Calls, fo
     for (locals[1..][0..b.args]) |*c| c.unknown_source = true;
     const blocks = try a.alloc(Block, b.blocks.len);
     @memset(blocks, .{});
-    var s: Analysis = .{ .format_elem = format_elem, .ts = ts, .regions = regions, .calls = calls, .a = a, .b = b, .blocks = blocks, .locals = locals, .origin = b.blocks[0].origin };
+    var s: Analysis = .{ .format_elem = format_elem, .pin = pin, .ts = ts, .regions = regions, .calls = calls, .a = a, .b = b, .blocks = blocks, .locals = locals, .origin = b.blocks[0].origin };
     return s.run();
 }

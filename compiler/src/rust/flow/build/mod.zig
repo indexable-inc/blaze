@@ -20,6 +20,7 @@ const adjust = @import("adjust.zig");
 const closures = @import("closure.zig");
 const Builder = struct {
     env: ?*const closures.Environment = null,
+    context: ?g.Local = null,
     facts: Facts,
     promotions: adjust.Promotions = .{},
     annotations: adjust.Annotations = .{},
@@ -523,8 +524,9 @@ const Builder = struct {
                 const payload = if (value.unwrap()) |x| try s.operand(x) else unit;
                 if (s.unwind(s.active.items.len) == .cleanup) return error.GapSuspendedCleanup;
                 const next = try s.block();
-                s.finish(.{ .yield = .{ .value = payload, .resume_at = next, .resume_arg = d, .on_drop = null } }, o);
+                s.finish(.{ .yield = .{ .value = payload, .resume_at = next, .resume_arg = if (s.context) |l| .of(l) else d, .on_drop = null } }, o);
                 s.start(next);
+                if (s.context != null) try s.assign(d, .{ .use = unit }, o);
             },
             .cast => |v| try adjust.cast(s, v.value, d, t, o),
             .method => |v| {
@@ -544,7 +546,8 @@ const Builder = struct {
             .format => try @import("format.zig").emit(s, i, d),
             .offset_of => return error.GapOffset,
             .use_temp => return error.GapExtendedLifetime,
-            .pin_mut, .task_context => return error.GapCoroutineContext,
+            .pin_mut => |child| try @import("future.zig").pinMut(s, d, t, child, o),
+            .task_context => try @import("future.zig").context(s, d, t, o),
             .err => return error.GapErrorExpression,
         }
     }
@@ -581,6 +584,7 @@ pub fn inner(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, outp
             else => return error.GapParameterPattern,
         }
     }
+    if (facts.context) |ctx| s.context = try s.local(ctx, true, .empty, o);
     for (1..h.params.len + 1 + offset) |i| {
         const l: g.Local = @fromBackingInt(@as(u32, @intCast(i)));
         if (s.drops(l)) try s.activate(l, s.locals.items[i].origin);
@@ -592,5 +596,5 @@ pub fn inner(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, outp
     try s.into(h.value, .of(.ret));
     try s.end(0, o);
     s.finish(.return_, o);
-    return .{ .phase = .built, .owner = h.owner, .args = @intCast(h.params.len + offset), .locals = s.locals.items, .blocks = s.blocks.items, .statements = s.statements.items, .statement_origins = s.origins.items, .projections = s.projections.items, .operands = s.operands.items, .targets = s.targets.items, .promoted = try s.promotions.finish(&s), .asms = &.{}, .annotations = s.annotations.types.items };
+    return .{ .phase = .built, .owner = h.owner, .args = @intCast(h.params.len + offset + @intFromBool(s.context != null)), .locals = s.locals.items, .blocks = s.blocks.items, .statements = s.statements.items, .statement_origins = s.origins.items, .projections = s.projections.items, .operands = s.operands.items, .targets = s.targets.items, .promoted = try s.promotions.finish(&s), .asms = &.{}, .annotations = s.annotations.types.items };
 }

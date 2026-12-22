@@ -75,6 +75,11 @@ and fields on normal and unwind paths. Enums with consecutive implicit
 discriminants switch to the active fields. Array loops share the next index
 with their unwind path. Explicit discriminants and owned pointees remain open.
 `coroutine.pair` makes resume and cancellation graphs from checked yields.
-Async function construction and task context lowering remain open.
+For an async function, `family` returns the constructor and appends resume
+and cancellation graphs in that order. The last resume input replaces the
+task context on each poll. The item fixture supplies the opaque definition
+required by the signature query. The names pass and native instance builder
+still need to support that path. Dropping suspended owned values, nested
+futures and loans live across suspension report gaps.
 Structural validation checks references, ranges, phase and cleanup invariants.
 It cannot prove the semantics of a graph.

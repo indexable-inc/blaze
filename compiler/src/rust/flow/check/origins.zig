@@ -166,14 +166,14 @@ test "rust.flow direct loans cross blocks through aliases and end on last use" {
             .asms = &.{},
             .annotations = &.{},
         };
-        const result = try check(arena.allocator(), &b, null, false, .{}, null);
+        const result = try check(arena.allocator(), &b, null, false, .{}, null, null);
         try std.testing.expectEqual(case.expected, if (result) |f| @as(?Code, f.code) else null);
         if (case.kind == .shared and !case.reborrow and case.expected == null) {
             var suspended = b;
             const blocks = try arena.allocator().dupe(g.BlockInfo, b.blocks);
             suspended.blocks = blocks;
             blocks[1].terminator = .{ .yield = .{ .value = .{ .constant = .{ .ty = .unit, .value = .zero_sized } }, .resume_at = @fromBackingInt(2), .resume_arg = .of(.ret), .on_drop = null } };
-            const answer = check(arena.allocator(), &suspended, ts, false, .{}, null);
+            const answer = check(arena.allocator(), &suspended, ts, false, .{}, null, null);
             if (case.last_use_first) try std.testing.expect(try answer == null) else try std.testing.expectError(error.SuspendedLoan, answer);
         }
     }
