@@ -666,7 +666,17 @@ pub fn Solver(comptime Q: type) type {
                 if (value == expected) return yes;
                 const answer = try s.normalize(&value);
                 if (answer.status != .yes) return answer;
-                const rhs = try s.normalize(&expected);
+                var rhs = try s.normalize(&expected);
+                if (rhs.status == .ambiguous) {
+                    // `S<B, B::E> == S<?X, ?X::E>`: what is around the alias says what it waits for.
+                    const aliases = &s.table.obligations;
+                    const mark = aliases.items.len;
+                    defer aliases.shrinkRetainingCapacity(mark);
+                    const shape = relate.generalize(s.table, expected, aliases, .refuse) catch |err| return if (err == error.EscapingAliasBinder) rhs else err;
+                    if (!try eq(s.table, value, shape)) return no(g);
+                    expected = try s.table.resolve(expected);
+                    rhs = try s.normalize(&expected);
+                }
                 if (rhs.status != .yes) return rhs;
                 s.uniform = learns;
                 return if (try eq(s.table, value, expected)) yes else no(g);

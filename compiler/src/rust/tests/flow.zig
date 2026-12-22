@@ -1662,6 +1662,15 @@ test "rust.flow a reference has an auto trait for the lifetimes that its target 
     });
 }
 
+test "rust.flow an impl's parameter that only a projection's value names" {
+    const more = " struct P2<P,Q>(P,Q); struct Bx; trait Into<T>{} trait Bd{type E;fn g(&self){}} trait Dc{type I;} struct G<T>(T); struct W<M:Dc>(M); impl<T:Bd> Dc for G<T>{type I=P2<T,T::E>;}" ++
+        " impl<T,M> Bd for W<M> where T:Bd,T::E:Into<Bx>,M:Dc<I=P2<T,T::E>>{type E=u8;} impl<T> Into<Bx> for G<T>{}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a,T:Bd>(x:&'a W<G<T>>)->&'a W<G<T>> where T::E:Into<Bx>{x.g();x}" ++ more, 0 },
+        .{ "fn f<'a,T:Bd>(x:&'a W<G<T>>)->&'static W<G<T>> where T::E:Into<Bx>{x.g();x}" ++ more, 1 },
+    });
+}
+
 test "rust.flow a nested type costs one proof for each level" {
     const m = " struct L<'a>(&'a i32); struct Cn<X,Y>(X,Y); trait It{type I;} impl<'a> It for L<'a>{type I=&'a i32;} impl<X:It,Y:It<I=X::I>> It for Cn<X,Y>{type I=X::I;} fn nx<T:It>(t:T)->T::I{loop{}}";
     const deep = comptime blk: {
