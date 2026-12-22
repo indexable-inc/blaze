@@ -21,6 +21,11 @@ test "rust.body source to erased columns and rustc UI codes" {
     try ts.local.?.init(a);
     const cases = [_]struct { []const u8, ?typed.Code }{
         .{ "fn f() {}", null },
+        .{ "fn f(x:bool,a:&[u8],b:&[u8;2]){let _=loop{if x{break a}break b};}", null },
+        .{ "fn f(x:bool,a:&[u8;2],b:&[u8]){let _=loop{if x{break a}break b};}", .mismatched_types },
+        .{ "fn f(x:bool)->u8{let g=loop{if x{break a}break b};g()}fn a()->u8{1}fn b()->u8{2}", .mismatched_types },
+        .{ "fn f(x:bool)->u8{let g='k:{if x{break 'k a}b};g()}fn a()->u8{1}fn b()->u8{2}", .mismatched_types },
+        .{ "fn f(x:bool){let _=loop{if x{break}break 3u8};}", .mismatched_types },
         .{ "fn f(){let unknown;}", .type_annotations_needed },
         .{ "fn f(){let empty=[];}", .type_annotations_needed },
         .{ "fn f()->fn(&u8)->u8{|x|*x}", null },
