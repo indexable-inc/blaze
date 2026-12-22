@@ -3,8 +3,8 @@ const std = @import("std");
 const session = @import("../rust/session.zig");
 const files = @import("files.zig");
 const graph = @import("../rust/package/mod.zig");
-const Replay = @import("scripts.zig").Replay;
-const Uses = @import("scripts.zig").Uses;
+const Replay = @import("replay.zig").Replay;
+const Uses = @import("replay.zig").Uses;
 const WorkPool = @import("../fast/work_pool.zig").WorkPool;
 const now = @import("../accel/platform.zig").now;
 const Meter = @import("../fast/meter.zig").Meter;
@@ -32,6 +32,8 @@ pub const Library = struct {
     uses: Uses = .{},
     /// Why there is an image, and it was not used.
     refused: ?anyerror = null,
+    /// The error in an answer that kept the image from being written, because no source names it.
+    strange: ?anyerror = null,
     /// Set by `index`.
     db: ?*session.Database = null,
     graph_ns: u64,
@@ -97,7 +99,7 @@ pub const Library = struct {
         }
         const home = std.mem.span(@import("../fast/os_fast.zig").getenv("HOME") orelse return error.MissingHome);
         var refused: ?anyerror = null;
-        const scripts = try @import("scripts.zig").identity(a, io, try files.corpus(a));
+        const scripts = try @import("replay.zig").identity(a, io, try files.corpus(a));
         const place: library_image.Place = try .of(a, io, home, dir, o, scripts);
         const image = place.load(a, backing) catch |err| none: {
             refused = err;
@@ -123,11 +125,14 @@ pub const Library = struct {
         return .{ .front = front, .plan = null, .image = x, .uses = root.uses, .place = place, .db = root.db, .graph_ns = 0, .graph_instructions = 0, .names_instructions = 0 };
     }
 
+    /// Bytes to reserve for a first image. Only those that it fills cost anything, and growing copies all of them again.
+    const usual: usize = if (@import("builtin").is_test) 0 else 640 << 20;
+
     /// Writes what this build found out for the next one. Returns the size of a new image.
     pub fn keep(l: *Library, backing: A) !?usize {
         const place = l.place orelse return null;
         if (l.image != null and l.db.?.memo.bodies.load(.monotonic) == 0) return null;
-        return try place.save(backing, .{ .global = l.front.global.?, .db = l.db.?, .crates = l.front.crates.items, .uses = l.uses }, if (l.image) |x| x.memory.len else 0);
+        return try place.save(&l.strange, backing, .{ .global = l.front.global.?, .db = l.db.?, .crates = l.front.crates.items, .uses = l.uses }, if (l.image) |x| x.memory.len else usual);
     }
 
     /// One image is open at a time. A process that ends anyway saves itself the time that this takes.

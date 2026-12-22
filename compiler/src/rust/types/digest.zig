@@ -1,6 +1,7 @@
 //! A 128-bit identity of a type, for `TypeId`. It is the same in every crate and every build that sees the type:
 //! it hashes structure and names, because the numbers of terms, symbols, crates and definitions belong to one session.
 const std = @import("std");
+const dense = @import("../../store/dense.zig");
 const ty = @import("ty.zig");
 const ids = @import("../ids.zig");
 const IdMap = @import("../map.zig").Map;
@@ -98,11 +99,11 @@ fn bytes(h: *Hash, text: []const u8) void {
 }
 
 fn wide(h: *Hash, n: u128) void {
-    h.update(std.mem.asBytes(&std.mem.nativeToLittle(u128, n)));
+    h.update(dense.one(&std.mem.nativeToLittle(u128, n)));
 }
 
 fn word(h: *Hash, n: u64) void {
-    h.update(std.mem.asBytes(&std.mem.nativeToLittle(u64, n)));
+    h.update(dense.one(&std.mem.nativeToLittle(u64, n)));
 }
 
 fn Walk(comptime Q: type) type {

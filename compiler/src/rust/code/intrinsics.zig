@@ -204,7 +204,11 @@ pub fn evaluate(f: *eval.Frame, binding: Binding, dest: eval.Slot, args: []const
     if (binding == .barrier) return error.GapVendorIntrinsic;
     const op = binding.simple;
     switch (op) {
-        .caller_location => return error.GapCallerLocation,
+        .caller_location => {
+            if (args.len != 0) return error.CallArity;
+            if (!@import("places.zig").pointer(f.ts, dest.t)) return error.InvalidCallerLocation;
+            try f.callerLocation(dest);
+        },
         .catch_panic => return error.NonConstCall,
         .widen_add_pairs, .byte_sign_mask => try evalLanes(f, op, dest, args),
         .pointer_distance => {

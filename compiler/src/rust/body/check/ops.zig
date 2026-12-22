@@ -340,6 +340,7 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
         },
         .unary => |x| {
             const v = try calls.known(c, try c.hinted(x.value, if (x.op == .deref) null else expected));
+            if (x.op == .deref and operator.mutating(c, e)) try operator.mutateValue(c, x.value);
             if (x.op == .deref) return switch (c.ts.get(v)) {
                 .ptr => |r| r.ty,
                 .ref => |r| r.ty,
