@@ -302,15 +302,20 @@ pub fn sound(q: *Worker, owner: Def) query.Error!*const Checked.Body {
     };
 }
 
+fn taken(q: *Worker, captures: []const typed.Capture) !ty.List {
+    const args = try q.a.alloc(ty.Arg, captures.len);
+    defer q.a.free(args);
+    for (captures, args) |cap, *arg| arg.* = .of(.ty, cap.ty);
+    return q.db.types.list(args);
+}
+
 /// What items ask about closures: only the checked body of their owner knows it.
 pub fn closures(q: *Worker, owner: Def) query.Error![]const Closure {
     const body = try sound(q, owner);
     const out = try q.a.alloc(Closure, body.t.closures.len);
     for (body.t.closures, out) |cl, *slot| {
-        const args = try q.a.alloc(ty.Arg, cl.captures.len);
-        defer q.a.free(args);
-        for (cl.captures, args) |cap, *arg| arg.* = .of(.ty, cap.ty);
-        slot.* = .{ .def = cl.def, .value = .{ .kind = cl.kind, .signature = .{ .regions = cl.signature.regions, .sig = cl.signature.sig, .constness = cl.signature.constness, .bound = cl.signature.bound, .has_self = false }, .captures = try q.db.types.list(args) }, .coroutine = if (cl.coroutine) |kind| .{ .kind = kind, .resume_ty = cl.resume_ty, .yield_ty = cl.yield_ty, .output = cl.return_ty } else null };
+        const task = if (cl.task.len != 0) cl.task[0] else cl;
+        slot.* = .{ .def = cl.def, .value = .{ .kind = cl.kind, .signature = .{ .regions = cl.signature.regions, .sig = cl.signature.sig, .constness = cl.signature.constness, .bound = cl.signature.bound, .has_self = false }, .captures = try taken(q, cl.captures), .lends = cl.lends }, .coroutine = if (task.coroutine) |kind| .{ .kind = kind, .resume_ty = task.resume_ty, .yield_ty = task.yield_ty, .output = task.return_ty, .captures = try taken(q, task.captures), .taken = try copy(q.a, cl.taken) } else null };
     }
     std.mem.sortUnstable(Closure, out, {}, Closure.before);
     return out;

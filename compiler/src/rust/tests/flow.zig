@@ -2542,8 +2542,8 @@ fn outcome(comptime execute: bool, a: A, ts: ty.Types, symbols: anytype, text: [
     if (out == .fault) return .{ .fault = @backingInt(out.fault.code) };
     if (execute) return .{ .value = try eval(a, ts, &out.body, &.{}) };
     var made: usize = 0;
-    // The machine of a coroutine is two bodies.
-    for (r.checked.closures) |c| made += if (c.coroutine == null) 1 else 2;
+    // The machine of a coroutine is two bodies. An async closure has the one that makes its future too.
+    for (r.checked.closures) |c| made += (if (c.coroutine == null) @as(usize, 1) else 2) + 2 * c.task.len;
     if (made != r.children.len) return error.MissingChild;
     if (r.children.len != 0 and (r.checked.closures[0].def != r.children[0].owner or r.children[0].phase != .lowered)) return error.WrongChild;
     return .accepted;

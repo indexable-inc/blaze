@@ -408,7 +408,7 @@ pub const Waits = struct {
             if (!v.bodies) return if (v.table.ts.flags(t).has_infer) fold.mapChildren(v.table.ts, t, v) else t;
             if ((try v.seen.getOrPut(v.table.a, t)).found_existing) return t;
             switch (v.table.ts.get(t)) {
-                .closure => |x| if (v.table.closures.get(x.def)) |own| {
+                inline .closure, .coroutine_closure => |x| if (v.table.closures.get(x.def)) |own| {
                     v.named = true;
                     _ = try v.visit(try v.table.resolve(own.signature.sig));
                     _ = try v.visit(try v.table.resolve(own.captures));

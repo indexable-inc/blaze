@@ -792,7 +792,7 @@ fn Analysis(comptime Q: type) type {
                     if (try s.follows(j, got)) continue;
                     if (try s.owe(j, i)) continue;
                     const to: constrain.Rigid = if (i == rigid.len) .{ .node = constrain.static } else rigid[i];
-                    if (!rigid[j].placeholder and !to.placeholder) try s.blame(if (rigid[j].thread) .thread_borrow else .lifetime, rigid[j].node, to.node);
+                    if (rigid[j].placeholder == rigid[j].strict and to.placeholder == to.strict) try s.blame(if (rigid[j].thread) .thread_borrow else .lifetime, rigid[j].node, to.node);
                     return false;
                 }
             }
@@ -812,7 +812,11 @@ fn Analysis(comptime Q: type) type {
                     const bit = loans + next;
                     mask[bit / 64] &= ~(@as(u64, 1) << @truncate(bit));
                 };
-                for (s.set(@intCast(n)), mask) |word, m| if (word & m != 0) return false;
+                for (s.set(@intCast(n)), mask, 0..) |word, m, i| if (word & m != 0) {
+                    const r = rigid[i * 64 + @ctz(word & m) - loans];
+                    if (r.strict) try s.blame(.lifetime, r.node, @intCast(n));
+                    return false;
+                };
             }
             return true;
         }

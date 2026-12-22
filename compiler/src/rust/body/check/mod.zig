@@ -428,16 +428,29 @@ pub fn Context(comptime Q: type) type {
                 cl.signature.sig = try c.finish(cl.signature.sig);
                 // What inference or an annotation made different is not what the bound says.
                 const named = try valued(c, try c.table.resolve(cl.signature.bound));
-                cl.signature.bound = if (try @import("../../types/fold.zig").erase(c.ts, named) == c.ts.get(cl.signature.sig).sig.tys) named else .no_args;
-                for (@constCast(cl.captures)) |*cap| {
-                    cap.ty = try c.finish(cap.ty);
-                    for (@constCast(cap.path)) |*step| if (step.* == .field) {
-                        step.field.ty = try c.finish(step.field.ty);
-                    };
+                var plain = c.ts.get(cl.signature.sig).sig.tys;
+                for (@constCast(cl.task)) |*task| {
+                    task.signature.sig = try c.finish(task.signature.sig);
+                    task.return_ty = try c.finish(task.return_ty);
+                    try c.captured(task.captures);
+                    // A bound on an async closure says what the future gives.
+                    const tys = try c.a.dupe(ty.Arg, c.ts.items(plain));
+                    tys[tys.len - 1] = .of(.ty, task.return_ty);
+                    plain = try c.ts.list(tys);
                 }
+                cl.signature.bound = if (try @import("../../types/fold.zig").erase(c.ts, named) == plain) named else .no_args;
+                try c.captured(cl.captures);
             }
             try ops.validate(c);
             try comptime_check.contained(c);
+        }
+        fn captured(c: *C, captures: []const t.Capture) !void {
+            for (@constCast(captures)) |*cap| {
+                cap.ty = try c.finish(cap.ty);
+                for (@constCast(cap.path)) |*step| if (step.* == .field) {
+                    step.field.ty = try c.finish(step.field.ty);
+                };
+            }
         }
         /// A bound can say `&<I as Iterator>::Item`, whose value can name the binder's lifetimes.
         fn valued(c: *C, bound: T) !T {
