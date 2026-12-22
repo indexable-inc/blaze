@@ -4,6 +4,7 @@ pub const constants = @import("constants.zig");
 pub const records_api = @import("records.zig");
 const slices = @import("slices.zig");
 const enums = @import("enums.zig");
+const virtual = @import("virtual.zig");
 const std = @import("std");
 const layout = @import("../layout/mod.zig");
 const graph = @import("../flow/graph.zig");
@@ -75,7 +76,7 @@ pub fn lowerWith(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body, op
     const direct = if (body.blocks.len == 1) try a.alloc(V, body.locals.len * stride) else null;
     defer if (direct) |d| a.free(d);
     if (direct) |d| @memset(d, ssa.NONE);
-    var c: Context = .{ .ts = ts, .body = body, .b = &b, .direct = direct, .pool = opts.pool, .records = opts.records, .instances = opts.instances };
+    var c: Context = .{ .ts = ts, .body = body, .b = &b, .direct = direct, .pool = opts.pool, .vtables = opts.vtables, .records = opts.records, .instances = opts.instances };
     defer c.scratch.deinit(a);
     defer if (c.homes) |homes| a.free(homes);
     try places.reserve(&c, a, opts.drops);
@@ -138,6 +139,7 @@ pub const Context = struct {
     body: *const graph.Body,
     b: *Builder,
     direct: ?[]V,
+    vtables: ?*const virtual.Registry = null,
     pool: ?*const constants.Pool = null,
     records: ?*const records_api.Table = null,
     scratch: std.ArrayList(V) = .empty,

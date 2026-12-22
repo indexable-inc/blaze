@@ -223,7 +223,7 @@ test "rust.code implicit discriminants and niche variants round trip through pro
             for (0..2048) |_| {
                 defer _ = scratch.reset(.retain_capacity);
                 const x: u64 = if (prim == .bool) rng.int(u1) else if (prim == .char) rng.int(u15) else rng.int(u64);
-                const expected = try eval.evalRecords(scratch.allocator(), ts, &body, &.{x}, &.{}, 64, &table);
+                const expected = try eval.program(scratch.allocator(), ts, &body, &.{x}, &.{}, 64, .{ .table = &table });
                 try std.testing.expectEqual(@as(u128, if (test_case == 1) x else index), expected);
                 try std.testing.expectEqual(expected, @as(u128, run(x)));
             }

@@ -247,7 +247,7 @@ test "rust.code record field projections preserve both words" {
         defer _ = scratch.reset(.retain_capacity);
         const x = rng.int(u64);
         const y = rng.int(u64);
-        const expected = try eval.evalRecords(scratch.allocator(), ts, &body, &.{ x, y }, &.{}, 100, &table);
+        const expected = try eval.program(scratch.allocator(), ts, &body, &.{ x, y }, &.{}, 100, .{ .table = &table });
         try std.testing.expectEqual(@as(u128, x -% y), expected);
         try std.testing.expectEqual(expected, @as(u128, run(x, y)));
     }

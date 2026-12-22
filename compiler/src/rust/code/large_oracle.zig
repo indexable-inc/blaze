@@ -168,7 +168,7 @@ test "rust.code large records pass by value and return through memory" {
                 expected = expected *% 31 +% v;
             }
             expected -%= if (fields % 2 == 0) y else x;
-            const interpreted = try lower.evaluator.evalRecords(scratch.allocator(), ts, &caller.body, &.{ 0, x, y }, &bodies, 1024, &table);
+            const interpreted = try lower.evaluator.program(scratch.allocator(), ts, &caller.body, &.{ 0, x, y }, &bodies, 1024, .{ .table = &table });
             try std.testing.expectEqual(@as(u128, expected), interpreted);
             try std.testing.expectEqual(expected, run(0, x, y));
         }

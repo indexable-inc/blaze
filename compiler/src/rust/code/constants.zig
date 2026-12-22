@@ -164,7 +164,7 @@ test "rust.code immutable static and string addresses relocate with the image" {
     for (0..2048) |_| {
         defer _ = scratch.reset(.retain_capacity);
         const x = rng.int(u64);
-        const expected = try eval.evalWithData(scratch.allocator(), ts, &body, &.{x}, &.{}, 100, null, &pool);
+        const expected = try eval.program(scratch.allocator(), ts, &body, &.{x}, &.{}, 100, .{ .pool = &pool });
         try std.testing.expectEqual(@as(u128, (x +% initial +% text.len) ^ 0xbce1), expected);
         try std.testing.expectEqual(expected, @as(u128, run(x)));
     }

@@ -1,3 +1,4 @@
+const virtual = @import("virtual.zig");
 const std = @import("std");
 const ty = @import("../types/ty.zig");
 const g = @import("../flow/graph.zig");
@@ -14,7 +15,7 @@ pub fn fat(ts: ty.Types, t: ty.Ty) bool {
         inline .ptr, .ref => |r| r.ty,
         else => return false,
     };
-    return ts.tag(p) == .slice or p == ty.Ty.prim(.str);
+    return ts.tag(p) == .dynamic or ts.tag(p) == .slice or p == ty.Ty.prim(.str);
 }
 
 pub fn source(c: *C, op: g.Operand) !Slot {
@@ -30,7 +31,9 @@ pub fn source(c: *C, op: g.Operand) !Slot {
 
 pub fn metadata(c: *C, op: g.Operand) !V {
     if (op == .constant) return (try lower.constants.literalSlice(c, op.constant)).hi;
-    return c.read((try source(c, op)).id + 1);
+    const src = try source(c, op);
+    if (c.ts.tag(try places.pointee(c.ts, src.t)) == .dynamic) return error.GapDynMetadata;
+    return c.read(src.id + 1);
 }
 
 const Slice = struct { data: V, len: V };
@@ -52,6 +55,12 @@ pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
         .cast => |x| blk: {
             const src = try c.operandType(x.value);
             const from = try places.pointee(c.ts, src);
+            if (x.kind == .unsize and c.ts.tag(pointee) == .dynamic) {
+                const t = try virtual.table(c.vtables, from, pointee);
+                const ptr = try b.strPtr(t.offset, @intCast(t.entries.len * 4));
+                break :blk .{ .data = try c.operand(x.value), .len = try b.reinterpret(ptr, .u64) };
+            }
+            if (c.ts.tag(pointee) == .dynamic or c.ts.tag(from) == .dynamic) return error.GapDynCast;
             if (x.kind == .unsize and c.ts.tag(from) == .array and c.ts.tag(pointee) == .slice) {
                 const arr = c.ts.get(from).array;
                 if (arr.elem != c.ts.get(pointee).slice.elem) return error.PointerTypeMismatch;
@@ -69,6 +78,7 @@ pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
             break :blk .{ .data = try s.address(c), .len = try s.length(c) };
         },
         .aggregate => |ag| blk: {
+            if (c.ts.tag(pointee) == .dynamic) return error.GapRawVtable;
             if (ag.kind != .raw_ptr or ag.kind.raw_ptr.pointee != pointee or ag.fields.len != 2) return error.InvalidRawPointer;
             const args = try lower.range(g.Operand, c.body.operands, ag.fields);
             const data = try c.operandType(args[0]);
@@ -90,6 +100,12 @@ pub fn evalCast(self: *eval.Frame, dst: eval.Slot, c: @FieldType(g.Rvalue, "cast
     if (c.kind == .unsize) {
         const from = try self.pointee(src.t);
         const to = try self.pointee(dst.t);
+        if (self.ts.tag(to) == .dynamic) {
+            const meta = try self.vtables.metadata(self, from, to);
+            try self.consume(c.value, src);
+            try self.mem.writePointer(dst.address, 8, ptr);
+            return self.mem.writePointer(try self.mem.offset(dst.address, 8), 8, meta);
+        }
         if (self.ts.tag(from) != .array or self.ts.tag(to) != .slice) return error.GapSliceCast;
         const arr = try self.array(from);
         if (arr.elem != self.ts.get(to).slice.elem) return error.InvalidSlice;
@@ -105,12 +121,14 @@ pub fn evalCast(self: *eval.Frame, dst: eval.Slot, c: @FieldType(g.Rvalue, "cast
 pub fn evalLen(self: *eval.Frame, op: g.Operand) !u128 {
     const src = try self.pointerOperand(op);
     if (!fat(self.ts, src.t)) return error.GapPointerMetadata;
+    if (self.ts.tag(try self.pointee(src.t)) == .dynamic) return error.GapDynMetadata;
     const len = try self.mem.read(try self.mem.offset(src.address, 8), 8, 8);
     try self.consume(op, src);
     return len;
 }
 pub fn evalRaw(self: *eval.Frame, dst: eval.Slot, ag: @FieldType(g.Rvalue, "aggregate")) !void {
     if (!fat(self.ts, dst.t) or ag.kind.raw_ptr.pointee != try self.pointee(dst.t) or ag.fields.len != 2) return error.InvalidRawPointer;
+    if (self.ts.tag(ag.kind.raw_ptr.pointee) == .dynamic) return error.GapRawVtable;
     const args = try lower.range(g.Operand, self.body.operands, ag.fields);
     const src = try self.pointerOperand(args[0]);
     if (self.ts.tag(src.t) != .ptr or fat(self.ts, src.t)) return error.InvalidRawPointer;

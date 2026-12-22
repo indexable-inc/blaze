@@ -2,6 +2,7 @@
 //! Only scalar bit patterns cross the public boundary. Pointers stay in Memory.
 const slices = @import("slices.zig");
 const enums = @import("enums.zig");
+const virtual = @import("virtual.zig");
 const std = @import("std");
 const graph = @import("../flow/graph.zig");
 const ty = @import("../types/ty.zig");
@@ -21,7 +22,7 @@ fn range(comptime T: type, items: []const T, r: graph.Range) ![]const T {
     return items[r.start..][0..r.len];
 }
 
-pub const Slot = struct { address: Pointer, t: ty.Ty, len: ?u64 = null, variant: ?u32 = null };
+pub const Slot = struct { address: Pointer, t: ty.Ty, len: ?u64 = null, vtable: ?Pointer = null, variant: ?u32 = null };
 const Value = struct { bits: u128, t: ty.Ty };
 
 const Shape = struct { size: u64, alignment: u32, elements: u64 = 0, offsets: [2]i64 = .{ 0, 0 } };
@@ -36,6 +37,7 @@ pub const Frame = struct {
     mem: *memory.Memory,
     table: ?*const records.Table,
     loaded: *constants.Loaded,
+    vtables: *virtual.Loaded,
     drops: ?*const dispatch.Table,
     functions: *dispatch.Functions,
     fuel: *u64,
@@ -143,7 +145,9 @@ pub const Frame = struct {
         var slot: Slot = .{ .address = self.locals[i] orelse return error.DeadLocal, .t = self.body.locals[i].ty };
         for (try range(graph.Projection, self.body.projections, p.path)) |proj| switch (proj) {
             .deref => {
-                if (slices.fat(self.ts, slot.t)) slot.len = @intCast(try self.mem.read(try self.mem.offset(slot.address, 8), 8, 8));
+                if (self.ts.tag(try self.pointee(slot.t)) == .dynamic) {
+                    slot.vtable = try self.mem.readPointer(try self.mem.offset(slot.address, 8), 8);
+                } else if (slices.fat(self.ts, slot.t)) slot.len = @intCast(try self.mem.read(try self.mem.offset(slot.address, 8), 8, 8));
                 slot.t = try self.pointee(slot.t);
                 slot.address = try self.mem.readPointer(slot.address, 8);
             },
@@ -330,6 +334,7 @@ pub const Frame = struct {
                 const src = try self.place(r.place);
                 if (try self.pointee(dst.t) != src.t) return error.InvalidReference;
                 try self.mem.writePointer(dst.address, 8, src.address);
+                if (src.vtable) |v| try self.mem.writePointer(try self.mem.offset(dst.address, 8), 8, v);
                 if (src.len) |n| try self.mem.write(try self.mem.offset(dst.address, 8), 8, 8, n);
             },
             .size_of => |t| try self.write(dst, (try self.shape(t)).size),
@@ -388,12 +393,16 @@ pub const Frame = struct {
         const target = call.target orelse return error.GapDivergingCall;
         const item = try self.functions.callee(self, call.callee);
         if (self.ts.tag(item) != .fn_def) return error.GapCallee;
-        const callee = bodies.get(item) orelse return error.GapInstance;
         const operands = try range(graph.Operand, self.body.operands, call.args);
+        const resolved = if (try virtual.method(self.vtables.registry, item)) |m| try self.vtables.resolve(self, m, operands) else null;
+        const callee = bodies.get(if (resolved) |v| v.item else item) orelse return error.GapInstance;
         if (operands.len != callee.args or operands.len >= callee.locals.len) return error.CallArity;
         const dest = try self.place(call.dest);
         if (dest.t != callee.locals[0].ty) return error.CallResultType;
-        try self.callBody(callee, operands, dest, null, bodies, fuel, depth);
+        if (resolved) |v| {
+            if (try self.pointee(callee.locals[1].ty) != v.receiver.t) return error.InvalidVtableReceiver;
+            try self.callBody(callee, operands[1..], dest, v.receiver, bodies, fuel, depth);
+        } else try self.callBody(callee, operands, dest, null, bodies, fuel, depth);
         return target;
     }
 
@@ -417,12 +426,12 @@ pub const Frame = struct {
         const locals = try self.a.alloc(?Pointer, callee.locals.len);
         defer self.a.free(locals);
         @memset(locals, null);
-        var child: Frame = .{ .a = self.a, .ts = self.ts, .body = callee, .locals = locals, .mem = self.mem, .table = self.table, .loaded = self.loaded, .drops = self.drops, .functions = self.functions, .fuel = fuel };
+        var child: Frame = .{ .a = self.a, .ts = self.ts, .body = callee, .locals = locals, .mem = self.mem, .table = self.table, .loaded = self.loaded, .vtables = self.vtables, .drops = self.drops, .functions = self.functions, .fuel = fuel };
         defer child.elements.deinit(self.a);
         for (locals, 0..) |_, i| try child.live(i);
         // Copy provenance with the argument bytes. Allocation identities stay
         // valid across the call, and expire when the owning frame returns.
-        for (operands, 1..) |op, i| {
+        for (operands, (if (receiver == null) @as(usize, 1) else 2)..) |op, i| {
             const dst = try child.place(.of(@fromBackingInt(@as(u32, @intCast(i)))));
             if (op == .constant and op.constant.ty != dst.t) return error.CallArgumentType;
             try self.assign(dst, .{ .use = op });
@@ -482,18 +491,13 @@ pub fn evalWithFuel(a: A, ts: ty.Types, body: *const graph.Body, args: []const u
 }
 
 pub fn evalProgram(a: A, ts: ty.Types, body: *const graph.Body, args: []const u128, bodies: *const Bodies, fuel: u64) !u128 {
-    return evalRecords(a, ts, body, args, bodies, fuel, null);
+    return program(a, ts, body, args, bodies, fuel, .{});
 }
 
-pub fn evalRecords(a: A, ts: ty.Types, body: *const graph.Body, args: []const u128, bodies: *const Bodies, fuel: u64, table: ?*const records.Table) !u128 {
-    return evalWithData(a, ts, body, args, bodies, fuel, table, null);
-}
-
-pub fn evalWithData(a: A, ts: ty.Types, body: *const graph.Body, args: []const u128, bodies: *const Bodies, fuel: u64, table: ?*const records.Table, pool: ?*const constants.Pool) !u128 {
-    return program(a, ts, body, args, bodies, fuel, .{ .table = table, .pool = pool });
-}
-pub const Options = struct { table: ?*const records.Table = null, pool: ?*const constants.Pool = null, drops: ?*const dispatch.Table = null };
+pub const Options = struct { vtables: ?*const virtual.Registry = null, table: ?*const records.Table = null, pool: ?*const constants.Pool = null, drops: ?*const dispatch.Table = null };
 pub fn program(a: A, ts: ty.Types, body: *const graph.Body, args: []const u128, bodies: *const Bodies, fuel: u64, opts: Options) !u128 {
+    var vtables: virtual.Loaded = .{ .registry = opts.vtables };
+    defer vtables.deinit(a);
     var functions: dispatch.Functions = .{};
     defer functions.deinit(a);
     var loaded: constants.Loaded = .{ .pool = opts.pool };
@@ -507,7 +511,7 @@ pub fn program(a: A, ts: ty.Types, body: *const graph.Body, args: []const u128, 
     const locals = try a.alloc(?Pointer, body.locals.len);
     defer a.free(locals);
     @memset(locals, null);
-    var frame: Frame = .{ .a = a, .ts = ts, .body = body, .locals = locals, .fuel = &remaining, .mem = &mem, .table = opts.table, .loaded = &loaded, .drops = opts.drops, .functions = &functions };
+    var frame: Frame = .{ .a = a, .ts = ts, .body = body, .locals = locals, .fuel = &remaining, .mem = &mem, .table = opts.table, .loaded = &loaded, .vtables = &vtables, .drops = opts.drops, .functions = &functions };
     defer frame.elements.deinit(a);
 
     for (locals, 0..) |_, i| try frame.live(i);

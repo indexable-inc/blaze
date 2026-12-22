@@ -3,6 +3,7 @@
 //! the remaining words, so large signatures don't inflate every function.
 pub const records_api = @import("records.zig");
 const slices = @import("slices.zig");
+const virtual = @import("virtual.zig");
 const std = @import("std");
 const ty = @import("../types/ty.zig");
 const g = @import("../flow/graph.zig");
@@ -21,6 +22,7 @@ pub const Instance = struct { id: ssa.FnId, signature: ty.Sig };
 pub const Instances = std.AutoHashMapUnmanaged(ty.Ty, Instance);
 pub const Target = enum { apple_arm64, aapcs64, sysv, win64 };
 pub const Options = struct {
+    vtables: ?*const virtual.Registry = null,
     drops: ?*const @import("dispatch.zig").Table = null,
     pool: ?*const lower.constants.Pool = null,
     records: ?*const records_api.Table = null,
@@ -414,10 +416,16 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
     const target = try c.blockId(call.target orelse return error.GapDivergingCall);
     const dest = try c.slot(call.dest);
     const t = try c.operandType(call.callee);
+    const operands = try lower.range(g.Operand, c.body.operands, call.args);
+    const method = try virtual.method(c.vtables, t);
     var callee: ssa.Callee = undefined;
     const sig_id = switch (c.ts.get(t)) {
         .fn_def => blk: {
             if (call.callee != .constant or call.callee.constant.value != .zero_sized) return error.GapFunctionItem;
+            if (method) |m| {
+                callee = .{ .indirect = try virtual.target(c, m, operands) };
+                break :blk m.signature;
+            }
             const instances = opts.instances orelse return error.GapInstance;
             const instance = instances.get(t) orelse return error.GapInstance;
             callee = .{ .direct = instance.id };
@@ -435,7 +443,7 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
     const is_c = sig.abi != .empty;
     if (is_c and sig.abi != opts.c_abi) return error.GapAbi;
     const types = c.ts.items(sig.tys);
-    const operands = try lower.range(g.Operand, c.body.operands, call.args);
+
     if (types.len == 0) return error.InvalidSignature;
     const fixed = types.len - 1;
     if (fixed > operands.len or (!sig.flags.variadic and fixed != operands.len)) return error.CallArity;
@@ -455,7 +463,7 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
                 else => {},
             } else if (!places.pointer(c.ts, actual)) return error.GapAggregateVararg;
         }
-        try plan.add(c.ts, actual);
+        try plan.add(c.ts, if (method != null and i == 0) ty.Ty.prim(.u64) else actual);
     }
     const b = c.b;
     var out: Out = .{ .plan = &plan };
@@ -474,7 +482,10 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
     for (operands, 0..) |op, i| {
         if (i == fixed) out.cursor.variadic(plan.target.?);
         const item = if (i < fixed) types[i].term() else try c.operandType(op);
-        if (is_c) {
+        if (method != null and i == 0) {
+            const receiver = try slices.source(c, op);
+            try out.push(b, try c.read(receiver.id));
+        } else if (is_c) {
             try out.cArgument(c, item, op);
         } else if (item == ty.Ty.unit) {
             if (op == .constant and op.constant.value != .zero_sized) return error.GapConstant;
