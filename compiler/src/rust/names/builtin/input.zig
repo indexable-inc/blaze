@@ -332,7 +332,10 @@ fn eager(c: *Crate, scope: ids.Def, d: ids.Def, v: tt.View, first: u32, begin: u
     const key = c.home(d).metadata.items[d.index].builtin orelse {
         const out = try @import("../collect.zig").declarative(c, d, v, begin, stop);
         const expanded = try tt.index(c.a, c.symbols, out, v.buffer);
-        return part(c, scope, expanded, 0, @intCast(out.tags.len - 1), depth + 1, scalar);
+        // An expression takes one `;` after what a macro wrote.
+        const end = out.tags.len - 1;
+        const semi = end > 1 and out.tags[end - 1] == .semi;
+        return part(c, scope, expanded, 0, @intCast(end - @intFromBool(semi)), depth + 1, scalar);
     };
     const name = c.text(if (key == .empty) c.row(d).name else key);
     if (std.mem.eql(u8, name, "stringify")) return builtin.stringify(c.a, v, begin, stop);

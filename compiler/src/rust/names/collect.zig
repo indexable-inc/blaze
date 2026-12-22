@@ -63,7 +63,7 @@ fn settle(w: *Walk) anyerror!void {
         if (w.statement(call.ctx)) continue;
         const x = bang(c, call.place);
         try c.record(.{ .buffer = call.place.buffer, .node = x.path }, .{ .res = .err });
-        try c.fault(call.place, .gap, c.text(call.segments[call.segments.len - 1]));
+        try c.fault(call.place, .unresolved_macro, c.text(call.segments[call.segments.len - 1]));
     };
 }
 
@@ -637,7 +637,7 @@ pub fn expandBody(c: *Crate, owner: Def, local: ?Def, p: Place, n: tree.Index, a
         }
         const d = target orelse {
             try c.record(path, .{ .res = .err });
-            return c.fault(p, .gap, c.text(seg[seg.len - 1]));
+            return c.fault(p, .unresolved_macro, c.text(seg[seg.len - 1]));
         };
         try c.record(path, .{ .res = .{ .def = d } });
         break :blk try checked(c, d, p, args, owner) orelse return;

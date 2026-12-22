@@ -265,6 +265,7 @@ const Lane = struct {
             cache.* = .{ .a = l.registry.allocator(), .io = cache.io, .src_dir = cache.src_dir, .index_dir = cache.index_dir };
         }
         const defaults: graph.Options = .{ .use_lock = !l.unlocked };
+        r.show_sites = l.part == null and (l.stage == .items or l.stage == .names);
         try l.attempt(pkg, r, defaults);
         if (!r.compile_error and r.requests.len == 0) return;
         const a = l.scratch.allocator();
@@ -272,7 +273,7 @@ const Lane = struct {
         if (docs == null and r.requests.len == 0) return;
         var opts = docs orelse defaults;
         opts.features = try std.mem.concat(a, S, &.{ opts.features, r.requests });
-        var retry: Result = .{ .docs_retry = true, .slot = r.slot };
+        var retry: Result = .{ .docs_retry = true, .slot = r.slot, .show_sites = r.show_sites };
         const inputs = r.inputs;
         r.docs_retry = true;
         l.unless = 0;
