@@ -45,10 +45,10 @@ fn coverage(q: anytype, ts: ty.Types, d: Def, t: ty.Term, depth: u32) Error!Cove
 }
 
 /// Whether `member` of the inherent impl `d` may belong to `t`, when the type that `d` names is not known.
-pub fn mayOwn(q: anytype, d: Def, member: Def, t: ty.Term) bool {
-    const nominal: ?Def = switch (q.types.get(t)) {
+pub fn mayOwn(q: anytype, ts: ty.Types, d: Def, member: Def, t: ty.Term) bool {
+    const nominal: ?Def = switch (ts.get(t)) {
         inline .adt, .foreign => |a| a.def,
-        .dynamic => query.SelfKey.of(q.types, t).dynamic orelse return true,
+        .dynamic => query.SelfKey.of(ts, t).dynamic orelse return true,
         else => null,
     };
     if (nominal) |owner| if (owner.crate == d.crate) return true;
