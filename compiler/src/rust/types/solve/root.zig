@@ -477,7 +477,6 @@ pub fn Solver(comptime Q: type) type {
             if (comptime @hasField(@TypeOf(s.q.*), "deepest")) s.q.deepest = @max(s.q.deepest, s.depth);
             if (s.depth >= s.limit or s.remaining == 0) return overflow(g);
             s.remaining -= 1;
-            const left = s.remaining;
             const key = if (g.isLocal()) blk: {
                 var c: Canonical = .{ .ts = s.ts };
                 defer c.ids.deinit(s.ts.allocator());
@@ -654,8 +653,7 @@ pub fn Solver(comptime Q: type) type {
             if (regional and s.depth == 1) try s.oweGoal(g, !inner);
             // What every search shares needs no copy here.
             if (global and independent and !indebted and before == s.cycles and (result.status == .yes or result.failed == g)) return result;
-            // An answer that asked nothing else is as cheap to find again.
-            if (again) |k2| if (before == s.cycles and left != s.remaining) {
+            if (again) |k2| if (before == s.cycles) {
                 const status: @FieldType(infer.Answer, "status") = switch (result.status) {
                     .yes => .yes,
                     .no => .no,

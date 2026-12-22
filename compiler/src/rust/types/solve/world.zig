@@ -473,7 +473,8 @@ test "rust.types adapter chain throughput and recursion limits" {
     try std.testing.expect((try other.normalize(&again)).status == .yes);
     try std.testing.expectEqual(nested, again);
     try std.testing.expectEqual(builds, cache.normalizations.load(.monotonic));
-    // A finished closure's proof is kept, in either size of cache. One that this table still infers is asked again.
+    // A finished closure's proof is kept, in either size of cache. One that this table still infers is asked again
+    // when the closure learns something.
     for ([_]struct { bool, bool, usize }{ .{ false, false, 1 }, .{ true, false, 1 }, .{ true, true, 2 } }) |case| {
         const wide, const open, const asked = case;
         var kept: root.Cache = .{};
@@ -483,7 +484,10 @@ test "rust.types adapter chain throughput and recursion limits" {
         defer s.cache = &cache;
         if (open) try table.setClosure(id('h'), try w.callable(id('h')));
         defer _ = table.closures.remove(id('h'));
-        for (0..2) |_| try std.testing.expectEqual(.yes, (try s.prove(try w.goal("Ch"))).status);
+        for (0..2) |_| {
+            for (0..2) |_| try std.testing.expectEqual(.yes, (try s.prove(try w.goal("Ch"))).status);
+            if (open) try table.setClosure(id('h'), try w.callable(id('h')));
+        }
         try std.testing.expectEqual(asked, kept.evaluations.load(.monotonic));
     }
     const x = try table.fresh(.ty, .general);
