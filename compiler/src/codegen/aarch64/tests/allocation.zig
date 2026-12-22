@@ -323,3 +323,28 @@ test "native IPRA propagates x10 through a forward call chain" {
         try std.testing.expectEqual(42, try jit.runJitRaw(image.words.items, 37, 0, 0));
     }
 }
+
+test "native IPRA keeps the result of a call to a function that never returns" {
+    const a = std.testing.allocator;
+    var module: Module = .{};
+    defer module.deinit(a);
+    {
+        var b = try ssa.SsaBuilder.init(a, "never", &.{}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        try b.trap();
+        _ = try module.addFunction(a, try b.finish());
+    }
+    {
+        var b = try ssa.SsaBuilder.init(a, "caller", &.{.u64}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        const x = try b.param(0);
+        const r = try b.call(0, .u64, &.{});
+        try b.ret(try b.add(r, try b.mul(x, r)));
+        _ = try module.addFunction(a, try b.finish());
+    }
+    // The allocation check judges every function that a test compiles.
+    var code = try compileModule(a, &module, .native, .native());
+    code.deinit(a);
+}

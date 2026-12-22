@@ -28,14 +28,14 @@ pub const Result = struct {
     }
 };
 
-const Columns = [13][]const u8;
+const Columns = [14][]const u8;
 
 fn columns(f: *const ssa.Function) Columns {
     // Only dense columns, never struct padding, capacity or allocator state.
     comptime {
         if (@import("builtin").cpu.arch.endian() != .little or
             @sizeOf(ssa.BlockInfo) != 16 or @sizeOf(ssa.PhiIncoming) != 8 or
-            @typeInfo(ssa.Function).@"struct".field_names.len != 12 or
+            @typeInfo(ssa.Function).@"struct".field_names.len != 13 or
             @typeInfo(ssa.Inst).@"struct".field_names.len != 5)
             @compileError("review SSA body key layout");
     }
@@ -45,6 +45,7 @@ fn columns(f: *const ssa.Function) Columns {
         std.mem.asBytes(&f.param_noalias_mask),
         bytes(f.param_types[0..f.param_count]),
         std.mem.asBytes(&f.ret_type),
+        std.mem.asBytes(&f.convention),
         bytes(f.insts.items(.op)),
         bytes(f.insts.items(.ty)),
         bytes(f.insts.items(.lhs)),

@@ -120,7 +120,9 @@ pub fn Database(comptime Names: type) type {
         /// Answers that need a checked body, given by the parts above. Null in tests of items alone.
         pub const Above = struct {
             checked: *const fn (*Worker, Def) Error!query.Stored,
+            graph: *const fn (q: *Worker, d: Def, in_const: bool) Error!query.Stored,
             closures: *const fn (*Worker, Def) Error![]const @import("signature.zig").Closure,
+            revealed: *const fn (*Worker, Def) Error!ty.Ty,
             /// The value of a constant that a type names, for arguments without regions and inference variables.
             constant: *const fn (*Worker, Def, ty.Term) A.Error!query.Answer,
             /// Whether a constant's value owes no drop and no shared reference can write to it.
@@ -295,12 +297,26 @@ pub fn Database(comptime Names: type) type {
             pub fn checked(q: *Q, d: Def) Error!*const anyopaque {
                 return (try cache.ask(q, d, .checked, query.Stored, @import("signature.zig").checked)).body;
             }
+            /// `flow/stored.zig` gives it its type.
+            pub fn graph(q: *Q, d: Def) Error!*const anyopaque {
+                return (try cache.ask(q, d, .graph, query.Stored, @import("signature.zig").graph)).body;
+            }
+            /// The graph of a function where a constant calls it.
+            pub fn graphInConst(q: *Q, d: Def) Error!*const anyopaque {
+                return (try cache.ask(q, d, .graphInConst, query.Stored, @import("signature.zig").graphInConst)).body;
+            }
             pub fn callable(q: *Q, d: Def) Error!query.Callable {
                 if (!q.db.indexed) return q.fail(d, "closure requires impl index");
                 return (try cache.ask(q, d, .callable, query.Callable, @import("signature.zig").callable)).*;
             }
             pub fn coroutine(q: *Q, d: Def) Error!query.Coroutine {
                 return (try cache.ask(q, d, .coroutine, query.Coroutine, @import("signature.zig").coroutine)).*;
+            }
+            pub fn held(q: *Q, d: Def) Error!ty.List {
+                return (try cache.ask(q, d, .held, ty.List, @import("signature.zig").held)).*;
+            }
+            pub fn revealed(q: *Q, d: Def) Error!ty.Ty {
+                return (try cache.ask(q, d, .revealed, ty.Ty, @import("signature.zig").revealed)).*;
             }
             pub fn adt(q: *Q, d: Def) Error!*const query.Adt {
                 return (try cache.ask(q, d, .adt, query.Adt, @import("data.zig").adt));

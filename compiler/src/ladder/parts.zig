@@ -458,7 +458,7 @@ test "rust.session a crate that crashes the scorer or never ends costs only its 
             if (bad) try t.expectEqualStrings("crash", root.rows.bad.items[0].reason);
             if (slow) try t.expectEqualStrings("time", root.rows.bad.items[0].reason);
         }
-        for ([_]S{ "CRASH bad1 in bodies", "CRASH bad3 in bodies", "TIME slow in bodies: more than 20 s of one core; alone: zig-out/bin/blaze-ladder /src/slow --rung=bodies" }) |text|
+        for ([_]S{ "CRASH bad1 in bodies", "CRASH bad3 in bodies", "TIME slow in bodies: more than 20 s of one core; alone: zig-out/bin/blaze-ladder /src" ++ path.sep_str ++ "slow --rung=bodies" }) |text|
             try t.expect(std.mem.indexOf(u8, out.written(), text) != null);
     }
 }

@@ -13,14 +13,17 @@ test "rust.items overlap relies only on impls that no other crate may add" {
             .{ .source = "trait B {} impl<T:dep::A+dep::F> B for T {} impl B for u8 {}" },
             .{ .source = "trait B {} impl<T:dep::A> B for T {} impl B for u8 {}", .fault = "IntercrateOverlap" },
             .{ .source = "trait B {} impl<T:dep::F> B for T {} impl B for u8 {}" },
+            // The crate below cannot tell, but it is not asked.
+            .{ .source = "struct W; struct X; impl dep::E<X> for W {}" },
             // A downstream crate may write `P<Theirs> for W`.
             .{ .source = "trait B<X> {} struct W; impl<X,T:dep::P<X>> B<X> for T {} impl<X> B<X> for W {}", .fault = "IntercrateOverlap" },
             .{ .source = "trait B {} struct W; impl dep::I for W { type O=u8; } impl<T:dep::I<O=u16>> B for T {} impl B for W {}" },
+            .{ .source = "trait B {} struct W; impl<T> B for T where <T as dep::I>::O:B, T:dep::I {} impl B for W {}" },
             .{ .source = "trait B {} impl<T:dep::I<O=u16>> B for T {} impl B for u8 {}", .fault = "IntercrateOverlap" },
         };
         threadlocal var source: []const u8 = "";
         fn read(_: std.mem.Allocator, file: []const u8) ![]const u8 {
-            if (std.mem.eql(u8, file, "a.rs")) return "#[lang=\"sized\"] #[fundamental] pub trait S {} pub trait A {} #[fundamental] pub trait F {} pub trait P<X> {} pub trait I { type O; }";
+            if (std.mem.eql(u8, file, "a.rs")) return "#[lang=\"sized\"] #[fundamental] pub trait S {} pub trait A {} #[fundamental] pub trait F {} pub trait P<X> {} pub trait I { type O; } pub trait E<K> {} impl<Q:A,K> E<K> for Q {}";
             return source;
         }
     };

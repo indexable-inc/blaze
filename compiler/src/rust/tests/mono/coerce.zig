@@ -2,7 +2,7 @@ const std = @import("std");
 
 test "rust.mono boxed objects run, end and measure what their vtable names" {
     var rows: @import("../programs.zig").Rows = .{};
-    const items = "#[lang=\"copy\"] trait Copy {} #[lang=\"drop\"] trait Drop {fn drop(&mut self);} #[lang=\"unsize\"] trait Unsize<T:PointeeSized>:PointeeSized{} #[lang=\"coerce_unsized\"] trait CoerceUnsized<T>{} " ++
+    const items = "#[lang=\"copy\"] trait Copy {} #[lang=\"panic_bounds_check\"] fn bounds(i:usize,n:usize)->!{loop{}} #[lang=\"drop\"] trait Drop {fn drop(&mut self);} #[lang=\"unsize\"] trait Unsize<T:PointeeSized>:PointeeSized{} #[lang=\"coerce_unsized\"] trait CoerceUnsized<T>{} " ++
         "#[lang=\"manually_drop\"] struct M<T>(T); #[lang=\"drop_glue\"] unsafe fn glue<T:PointeeSized>(_:&mut T){} #[lang=\"phantom_data\"] struct Phantom<T:PointeeSized>; " ++
         "#[rustc_intrinsic] unsafe fn size_of_val<T:PointeeSized>(p:*const T)->usize; #[rustc_intrinsic] unsafe fn align_of_val<T:PointeeSized>(p:*const T)->usize; " ++
         "impl<T:PointeeSized> Copy for *mut T{} impl<T:PointeeSized> Copy for *const T{} " ++
@@ -19,6 +19,8 @@ test "rust.mono boxed objects run, end and measure what their vtable names" {
         .{ "fn go(l:*mut i32){let mut d:i32=5; let b:Box<dyn Show>=Box(Unique{p:&mut d,mark:Phantom},l); unsafe{*l=(*b).show();}}", 59 },
         // The call takes the contents and ends them, and what is left of the box ends after it.
         .{ "fn go(l:*mut i32){let mut d=M(D(l,4)); let b:Box<dyn Once>=Box(Unique{p:&mut d.0,mark:Phantom},l); let v=(*b).once(); unsafe{*l=*l*100+v;}}", 4079 },
+        // The length that an index is checked against is in the pointer inside the box, also behind a reference.
+        .{ "fn at(b:&Box<[i32]>,i:usize)->i32{b[i]} fn go(l:*mut i32){let mut d=[5,6,7]; let mut b:Box<[i32]>=Box(Unique{p:&mut d,mark:Phantom},l); b[1]=8; let n=at(&b,1)*10+b[2]; unsafe{*l=n;}}", 879 },
         .{ "fn go(l:*mut i32){let mut d=Wide(1,2); let v:*mut dyn Show=&mut d; unsafe{*l=(size_of_val(v)*100+align_of_val(v)) as i32;}}", 3232 },
         .{ "fn go(l:*mut i32){let t=Tail{head:1,rest:Wide(1,2)}; let v:&Tail<dyn Show>=&t; unsafe{*l=(size_of_val(v)*100+align_of_val(v)) as i32;}}", 6432 },
         .{ "fn go(l:*mut i32){let t=Tail{head:1,rest:[1u8,2,3]}; let v:&Tail<[u8]>=&t; unsafe{*l=(size_of_val(v)*100+align_of_val(v)) as i32;}}", 602 },
@@ -29,12 +31,37 @@ test "rust.mono boxed objects run, end and measure what their vtable names" {
     try rows.end();
 }
 
+test "rust.mono an object is called through a receiver that wraps its pointer" {
+    var rows: @import("../programs.zig").Rows = .{};
+    // A counted value lies behind a header, as in `Rc`, so the pointer leads to a struct that ends in the object.
+    const items = "#[lang=\"copy\"] trait Copy{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} #[lang=\"unsize\"] trait Unsize<T:PointeeSized>:PointeeSized{} #[lang=\"coerce_unsized\"] trait CoerceUnsized<T>{} #[lang=\"dispatch_from_dyn\"] trait Dispatch<T>{} " ++
+        "#[lang=\"manually_drop\"] struct M<T>(T); #[lang=\"drop_glue\"] unsafe fn glue<T:PointeeSized>(_:&mut T){} #[lang=\"phantom_data\"] struct Phantom<T:PointeeSized>; " ++
+        "impl<T:PointeeSized> Copy for *mut T{} impl<T:PointeeSized> Copy for *const T{} impl<T:PointeeSized> Copy for &T{} " ++
+        "impl<'a,T:PointeeSized+Unsize<U>,U:PointeeSized> CoerceUnsized<&'a mut U> for &'a mut T{} impl<'a,T:PointeeSized+Unsize<U>,U:PointeeSized> Dispatch<&'a mut U> for &'a mut T{} " ++
+        "struct Unique<T:PointeeSized>{p:*mut T,mark:Phantom<T>} impl<T:PointeeSized+Unsize<U>,U:PointeeSized> CoerceUnsized<Unique<U>> for Unique<T>{} impl<T:PointeeSized+Unsize<U>,U:PointeeSized> Dispatch<Unique<U>> for Unique<T>{} " ++
+        "#[lang=\"owned_box\"] struct Box<T:PointeeSized>(Unique<T>,()); impl<T:PointeeSized+Unsize<U>,U:PointeeSized> CoerceUnsized<Box<U>> for Box<T>{} impl<T:PointeeSized+Unsize<U>,U:PointeeSized> Dispatch<Box<U>> for Box<T>{} impl<T:PointeeSized> Drop for Box<T>{fn drop(&mut self){}} " ++
+        "#[lang=\"pin\"] struct Pin<P>{p:P} impl<P:CoerceUnsized<U>,U> CoerceUnsized<Pin<U>> for Pin<P>{} impl<P:Dispatch<U>,U> Dispatch<Pin<U>> for Pin<P>{} " ++
+        "struct Counted<T:?Sized>{n:u8,value:T} struct Rc<T:?Sized>{p:*mut Counted<T>,mark:Phantom<T>} impl<T:?Sized+Unsize<U>,U:?Sized> CoerceUnsized<Rc<U>> for Rc<T>{} impl<T:?Sized+Unsize<U>,U:?Sized> Dispatch<Rc<U>> for Rc<T>{} " ++
+        "struct D(*mut i32,i32); impl Drop for D{fn drop(&mut self){unsafe{*self.0=*self.0*10+self.1;}}} fn boxed<T>(p:&mut T)->Box<T>{Box(Unique{p,mark:Phantom},())} ";
+    inline for (.{
+        "trait Go{fn go(self:Box<Self>,k:i32)->i32;} impl Go for i32{fn go(self:Box<Self>,k:i32)->i32{*self+k}} fn f()->i32{let mut x=30; let b:Box<dyn Go>=boxed::<i32>(&mut x); b.go(7)}",
+        // The call takes the box and ends its contents once.
+        "trait Go{fn go(self:Box<Self>);} impl Go for D{fn go(self:Box<Self>){unsafe{*(*self).0=3;}}} fn f()->i32{let mut n=0; let mut d=M(D(&mut n,7)); let b:Box<dyn Go>=boxed::<D>(&mut d.0); b.go(); n}",
+        "trait Go{fn go(self:Pin<&mut Self>,k:i32)->i32;} impl Go for i32{fn go(self:Pin<&mut Self>,k:i32)->i32{*self.p=*self.p+k; *self.p}} fn f()->i32{let mut x=30; let p:Pin<&mut dyn Go>=Pin{p:&mut x}; p.go(3)+x-29}",
+        "trait Go{fn go(self:Pin<Box<Self>>)->i32;} impl Go for i32{fn go(self:Pin<Box<Self>>)->i32{*self.p}} fn f()->i32{let mut x=37; let p:Pin<Box<dyn Go>>=Pin{p:boxed::<i32>(&mut x)}; p.go()}",
+        // Slots of a supertrait, and a body that the trait gives.
+        "trait Up{fn up(self:Box<Self>)->i32;} trait Go:Up{fn go(self:Box<Self>)->i32{7} fn no(&self)->i32{1}} impl Up for i32{fn up(self:Box<Self>)->i32{*self}} impl Go for i32{} fn f()->i32{let mut x=30; let b:Box<dyn Go>=boxed::<i32>(&mut x); let c:Box<dyn Go>=boxed::<i32>(&mut x); let u:Box<dyn Up>=b; u.up()+c.go()}",
+        "trait Go{fn go(self:Rc<Self>)->i32;} #[repr(align(32))] struct W(i32); impl Go for W{fn go(self:Rc<Self>)->i32{unsafe{(*self.p).value.0+(*self.p).n as i32}}} fn f()->i32{let mut c=Counted{n:7,value:W(30)}; let r:Rc<dyn Go>=Rc{p:&mut c,mark:Phantom}; r.go()}",
+    }) |row| rows.check(@import("../programs.zig").expectSource(items ++ row, 37));
+    try rows.end();
+}
+
 test "rust.code unsizing through structs, to slices and to objects" {
     const dispatch = @import("../programs.zig");
     const prelude =
         \\#![feature(no_core,lang_items)] #![no_core] #![no_main]
         \\#[lang="pointee_sized"] trait PointeeSized {} #[lang="meta_sized"] trait MetaSized:PointeeSized {} #[lang="sized"] trait Sized:MetaSized {}
-        \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {fn drop(&mut self);} #[lang="panic_bounds_check"] const fn bounds(i:usize,n:usize)->!{loop{}}
+        \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {fn drop(&mut self);} #[lang="drop_glue"] fn drop_glue<T>(_: &mut T) {} #[lang="panic_bounds_check"] const fn bounds(i:usize,n:usize)->!{loop{}}
         \\#[lang="unsize"] trait Unsize<T:PointeeSized>:PointeeSized {} #[lang="coerce_unsized"] trait CoerceUnsized<T:PointeeSized>:Sized {}
         \\impl<'a,'b:'a,T:PointeeSized+Unsize<U>,U:PointeeSized> CoerceUnsized<&'a U> for &'b T {}
         \\impl<T:PointeeSized+Unsize<U>,U:PointeeSized> CoerceUnsized<*const U> for *const T {}
@@ -75,7 +102,7 @@ test "rust.code unsizing through structs, to slices and to objects" {
 test "rust.code pointers and integers behind a pattern" {
     const dispatch = @import("../programs.zig");
     const prelude =
-        \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {} #[lang="panic_bounds_check"] const fn bounds(i:usize,n:usize)->!{loop{}}
+        \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {} #[lang="drop_glue"] fn drop_glue<T>(_: &mut T) {} #[lang="panic_bounds_check"] const fn bounds(i:usize,n:usize)->!{loop{}}
         \\#[lang="unsize"] trait Unsize<T:PointeeSized>:PointeeSized {} #[lang="coerce_unsized"] trait CoerceUnsized<T:PointeeSized>:Sized {}
         \\impl<'a,'b:'a,T:PointeeSized+Unsize<U>,U:PointeeSized> CoerceUnsized<&'a U> for &'b T {}
         \\impl<T:PointeeSized> Duplicable for *const T {} impl<T:PointeeSized> Duplicable for &T {}
@@ -92,6 +119,10 @@ test "rust.code pointers and integers behind a pattern" {
     var failed: usize = 0;
     for ([_][]const u8{
         "const fn run()->i32{let x=[1,30,7]; let b=many(&x); let s=see(&b); s[1]+s[2]}",
+        // A reference to a value with a pattern is one word.
+        "const fn same(x:&refined!(u32 is 1..))->&refined!(u32 is 1..){x} const fn run()->i32{let x:Pos=unsafe{transmute(37u32)}; let y=*same(&x.0); unsafe{transmute(y)}}",
+        // Both operands of an operator have their types read through the pointer inside a box.
+        "#[lang=\"owned_box\"] struct Own<T:PointeeSized>(Solid<T>,()); struct Held{m:Own<[i32;3]>} const fn run()->i32{let mut x=[1,30,7]; let mut h=Held{m:Own(Solid{p:unsafe{transmute(&mut x)}},())}; h.m[1]+=6; h.m[1]+1}",
         "const fn run()->i32{let x=Inner{a:1,code:37}; let b=solid(&x); let c=b; unsafe{(*transmute::<refined!(*const Inner is !null),&Inner>(c.0.p)).code}}",
         "const fn run()->i32{let x:Pos=unsafe{transmute(37u32)}; let m=Maybe::Yes(x); match m{Maybe::Yes(v)=>unsafe{transmute::<Pos,i32>(v)},Maybe::No=>0}}",
         "const fn run()->i32{let m:Maybe<Pos>=unsafe{transmute(0u32)}; match m{Maybe::Yes(_)=>0,Maybe::No=>37}}",
@@ -105,7 +136,7 @@ test "rust.code pointers and integers behind a pattern" {
 
 test "rust.code a niche of sixteen bytes marks the other variants" {
     const prelude =
-        \\#[lang="copy"] trait Copy{} #[lang="drop"] trait Drop{fn drop(&mut self);} #[rustc_intrinsic] const unsafe fn transmute<T,U>(x:T)->U;
+        \\#[lang="copy"] trait Copy{} #[lang="drop"] trait Drop{fn drop(&mut self);} #[lang="drop_glue"] fn drop_glue<T>(_: &mut T) {} #[rustc_intrinsic] const unsafe fn transmute<T,U>(x:T)->U;
         \\#[rustc_builtin_macro(pattern_type)] macro_rules! refined {($($t:tt)*)=>{}}
         \\struct Pos(refined!(u128 is 1..)); struct Low(refined!(u128 is 0..=0xffff_ffff_ffff_ffff_0000_0000_0000_0000)); struct Neg(refined!(i128 is ..=-1));
         \\enum Maybe<T>{No,Yes(T)} enum Four<T>{A,B,Yes(T),C}
@@ -141,7 +172,7 @@ test "rust.code a type may hold a pointer to an array of itself" {
 
 test "rust.code constants read and write packed fields" {
     const prelude =
-        \\#[lang="copy"] trait Copy {} #[lang="drop"] trait Drop {fn drop(&mut self);} #[lang="panic_bounds_check"] const fn bounds(i:usize,n:usize)->!{loop{}}
+        \\#[lang="copy"] trait Copy {} #[lang="drop"] trait Drop {fn drop(&mut self);} #[lang="drop_glue"] fn drop_glue<T>(_: &mut T) {} #[lang="panic_bounds_check"] const fn bounds(i:usize,n:usize)->!{loop{}}
         \\#[repr(C,packed)] struct P{a:u8,n:u32,w:u64} #[repr(C,packed(2))] struct Two{a:u8,n:u64,s:[u16;2]} #[repr(C,packed)] struct Refs<'a>{a:u8,r:&'a i32,s:&'a [i32]}
         \\#[repr(C)] struct Whole{x:u32,y:u32} #[repr(C,packed)] struct Holds{a:u8,w:Whole,o:Maybe<u32>} enum Maybe<T>{No,Yes(T)}
         \\
@@ -164,7 +195,7 @@ test "rust.code constants read and write packed fields" {
 // The results are the ones of rustc.
 test "rust.code matches constants that hold a pattern type or a raw pointer" {
     const prelude =
-        \\#[lang="copy"] trait Copy{} #[lang="drop"] trait Drop{fn drop(&mut self);} #[lang="structural_peq"] trait Same{} #[rustc_intrinsic] const unsafe fn transmute<T,U>(x:T)->U;
+        \\#[lang="copy"] trait Copy{} #[lang="drop"] trait Drop{fn drop(&mut self);} #[lang="drop_glue"] fn drop_glue<T>(_: &mut T) {} #[lang="structural_peq"] trait Same{} #[rustc_intrinsic] const unsafe fn transmute<T,U>(x:T)->U;
         \\#[rustc_builtin_macro(pattern_type)] macro_rules! refined {($($t:tt)*)=>{}}
         \\struct Inner(refined!(u32 is 1..)); trait Zeroable{type Inner;} impl Zeroable for u32{type Inner=Inner;} struct Nz<T:Zeroable>(T::Inner); struct Fault(Nz<u32>); struct Raw(*const i32,u8);
         \\impl Same for Inner{} impl<T:Zeroable> Same for Nz<T>{} impl Same for Fault{} impl Same for Raw{}

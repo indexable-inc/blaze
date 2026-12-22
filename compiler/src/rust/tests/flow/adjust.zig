@@ -11,7 +11,7 @@ test "rust.flow implicit dereference borrows through the trait method" {
             \\fn project(x:&Wrap)->u32 {x.x}
             \\#[lang="sized"] trait S {}
             \\#[lang="copy"] trait C {}
-            \\#[lang="drop"] trait D {}
+            \\#[lang="drop"] trait D {} #[lang="drop_glue"] fn drop_glue<T>(_: &mut T) {}
             \\#[lang="deref"] trait Project { #[lang="deref_target"] type View; fn deref(&self)->&Self::View; }
             \\struct Pair { x:u32 }
             \\struct Wrap(Pair);

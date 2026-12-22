@@ -124,6 +124,8 @@ pub fn adt(q: anytype, d: Def) Error!Adt {
         var attr = Attribute.get(q, d, p) orelse continue;
         if (attr.is("fundamental")) out.flags.fundamental = true;
         if (attr.is("non_exhaustive")) out.flags.non_exhaustive = true;
+        // Only the processor knows its size.
+        if (attr.is("rustc_scalable_vector")) out.repr.scalable = true;
         if (attr.is("repr")) try attr.representation(q, d, &out.repr, &rust_repr);
     }
     const repr = out.repr;
@@ -202,11 +204,6 @@ const Attribute = struct {
                 repr.transparent = true;
             } else if (std.mem.eql(u8, key, "simd")) {
                 repr.simd = true;
-                if (self.eat(.l_paren)) {
-                    const modifier = self.word(q) orelse return q.fail(d, "SIMD modifier");
-                    if (!std.mem.eql(u8, modifier, "scalable") or !self.eat(.r_paren)) return q.fail(d, "SIMD modifier");
-                    repr.scalable = true;
-                }
             } else {
                 const prim = std.meta.stringToEnum(ty.Prim, key) orelse return q.fail(d, "E0552");
                 switch (prim) {

@@ -56,11 +56,16 @@ fn expectProgramIn(edition: @import("../ids.zig").Edition, prefix: []const u8, s
 
 test "rust.code reify a function item from a lowered source program" {
     try expectSource("fn leaf()->i32 {37} fn f()->i32{let p:fn()->i32=leaf; p()}", 37);
+    try expectSource("#[lang=\"copy\"] trait Duplicable {} #[lang=\"drop\"] trait Dispose {} struct Table{call:unsafe fn()->i32,at:*const ()} fn leaf()->i32{37} const T:Table=Table{call:leaf,at:leaf as fn()->i32 as *const ()}; fn f()->i32{let t=&T; let p=leaf as fn()->i32 as *const (); if t.at==p {unsafe{(t.call)()}} else {0}}", 37);
     try expectSource("fn leaf()->i32 {41} fn pass(p:fn()->i32)->fn()->i32{p} fn f()->i32{pass(leaf)()}", 41);
 }
 
+test "rust.code a place without a value stands for one of any type" {
+    try expectSource("#[lang=\"copy\"] trait Duplicable {} #[lang=\"drop\"] trait Dispose {} enum Way{Known(i32),Gone(!)} struct Big(i64,i64,i64); fn big(x:&!)->Big{*x} fn open(w:&Way)->i32{match w{Way::Known(n)=>*n,Way::Gone(x)=>if big(x).1==0{*x}else{let y: ! = *x;y}}} fn f()->i32{open(&Way::Known(37))}", 37);
+}
+
 test "rust.code scalar record arguments and returns preserve the field" {
-    const traits = "#[lang=\"copy\"] trait Duplicable {} #[lang=\"drop\"] trait Dispose {} ";
+    const traits = "#[lang=\"copy\"] trait Duplicable {} #[lang=\"drop\"] trait Dispose {} #[lang=\"drop_glue\"] fn drop_glue<T>(_: &mut T) {} ";
     inline for (.{
         "struct Number { value:i32 } fn pass(n:Number)->Number { n } fn f()->i32{ pass(Number { value: 37 }).value }",
         "struct Number { value:i32 } fn put(n:&mut Number,v:Number){*n=v;} fn f()->i32{let mut x=Number{value:0}; put(&mut x,Number{value:37});x.value}",
@@ -73,7 +78,7 @@ test "rust.code scalar record arguments and returns preserve the field" {
 test "rust.code aggregates of every layout" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const traits = "#[lang=\"copy\"] trait Duplicable {} #[lang=\"drop\"] trait Dispose {} #[lang=\"panic_bounds_check\"] fn bounds(i:usize,n:usize)->!{loop{}} ";
+    const traits = "#[lang=\"copy\"] trait Duplicable {} #[lang=\"drop\"] trait Dispose {} #[lang=\"drop_glue\"] fn drop_glue<T>(_: &mut T) {} #[lang=\"panic_bounds_check\"] fn bounds(i:usize,n:usize)->!{loop{}} ";
     const turn = "#[rustc_intrinsic] unsafe fn transmute<T,U>(x:T)->U; unsafe fn turn<T,U>(x:T)->U{unsafe{transmute(x)}} ";
     const shape = "enum Shape{Dot,Rect(i32,i32,bool),Ball{r:u64}} ";
     const area_fn = "fn area(s:&Shape)->i32{match s{Shape::Dot=>1,Shape::Rect(w,h,b)=>if *b {*w * *h} else {0},Shape::Ball{r}=>*r as i32}} ";
@@ -164,7 +169,7 @@ test "rust.code aggregates of every layout" {
         std.debug.print("aggregate case {t}: {s}\n", .{ err, source });
         failed += 1;
     };
-    const callable = mono.closure_fixture[0..comptime std.mem.indexOf(u8, mono.closure_fixture, "#[unsafe(no_mangle)]").?] ++ "impl Duplicable for bool {} #[lang=\"drop\"] trait Dispose {} ";
+    const callable = mono.closure_fixture[0..comptime std.mem.indexOf(u8, mono.closure_fixture, "#[unsafe(no_mangle)]").?] ++ "impl Duplicable for bool {} #[lang=\"drop\"] trait Dispose {} #[lang=\"drop_glue\"] fn drop_glue<T>(_: &mut T) {} ";
     for ([_][]const u8{
         // A closure is a record: passed, held in a struct, captured by another.
         "fn go<F:Fn(i32)->i32>(g:F)->i32{g(36)} fn f()->i32{go(|x:i32|x+1)}",

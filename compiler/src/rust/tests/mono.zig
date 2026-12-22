@@ -81,7 +81,7 @@ test "rust.mono recursion, repeated demands, scalar data and named failures" {
         .{ "fn leaf()->i32 { let x=37; let f=|| x; f() }", 3 },
         .{ "fn leaf()->i32 { let x=34; let y=3; let f=move || x+y; f() }", 3 },
         .{ "fn leaf()->i32 { let x=34; let y=3; let f=|| x+y; f() }", 3 },
-        .{ "#[lang=\"drop\"] trait D{} #[lang=\"copy\"] trait C{} struct Own(i32); fn take(x:Own)->Own { let f=move || x; f() } fn leaf()->i32 { take(Own(37)).0 }", 4 },
+        .{ "#[lang=\"drop\"] trait D{} #[lang=\"drop_glue\"] fn drop_glue<T>(_: &mut T) {} #[lang=\"copy\"] trait C{} struct Own(i32); fn take(x:Own)->Own { let f=move || x; f() } fn leaf()->i32 { take(Own(37)).0 }", 4 },
         .{ "fn f()->i32{37} fn leaf()->i32 { let p:fn()->i32=f; p() }", 3 },
         .{ "trait Get { fn get(&self)->i32; } impl Get for i32 { fn get(&self)->i32{37} } fn leaf()->i32{ 3i32.get() }", 3 },
         .{ "#[lang=\"unsize\"] trait Widen<T:PointeeSized>:PointeeSized{} trait Get { fn get(&self)->i32; } impl Get for i32 { fn get(&self)->i32{37} } fn call(x:&dyn Get)->i32{x.get()} fn leaf()->i32{let n=3i32; call(&n)}", 4 },
@@ -91,7 +91,7 @@ test "rust.mono recursion, repeated demands, scalar data and named failures" {
         .{ "fn length(_: &str)->i32{37} fn leaf()->i32{length(\"a\\nb\")}", 3 },
         .{ "mod local { #[unsafe(no_mangle)] pub extern \"C\" fn handle(x:i32)->i32{x} } unsafe extern \"C\" { #[link_name=\"handle\"] fn request(x:i32)->i32; } fn leaf()->i32 { unsafe { request(37) } }", 3 },
         .{ "mod provider { #[rustc_std_internal_symbol] pub unsafe fn work(x:i32)->i32{x} } unsafe extern \"Rust\" { #[rustc_std_internal_symbol] fn work(x:i32)->i32; } fn leaf()->i32 { unsafe { work(37) } }", 3 },
-        .{ "#[lang=\"drop\"] trait D{} #[lang=\"copy\"] trait C{} struct One(i32); mod provider { #[rustc_std_internal_symbol] pub unsafe extern \"C\" fn __rdl_work(x:i32)->i32{x} } unsafe extern \"Rust\" { #[rustc_std_internal_symbol] fn __rust_work(x:One)->i32; } fn leaf()->i32 { unsafe { __rust_work(One(37)) } }", 4 },
+        .{ "#[lang=\"drop\"] trait D{} #[lang=\"drop_glue\"] fn drop_glue<T>(_: &mut T) {} #[lang=\"copy\"] trait C{} struct One(i32); mod provider { #[rustc_std_internal_symbol] pub unsafe extern \"C\" fn __rdl_work(x:i32)->i32{x} } unsafe extern \"Rust\" { #[rustc_std_internal_symbol] fn __rust_work(x:One)->i32; } fn leaf()->i32 { unsafe { __rust_work(One(37)) } }", 4 },
         .{ "mod provider { #[panic_handler] fn stop(x:i32)->i32{x} } unsafe extern \"Rust\" { #[lang=\"panic_impl\"] fn hook(x:i32)->i32; } fn leaf()->i32 { unsafe { hook(37) } }", 3 },
         .{ "#[rustc_intrinsic] fn rotate_left<T>(x:T,n:u32)->T; fn leaf()->i32{rotate_left(1u128,3u32) as i32}", 2 },
         .{ "const K:i32=42; fn leaf()->i32{ K }", 2 },
@@ -128,7 +128,7 @@ test "rust.mono constants and statics keep their memory from evaluation to nativ
         \\#[lang="meta_sized"] pub trait MetaSized: PointeeSized {}
         \\#[lang="sized"] pub trait Sized: MetaSized {}
         \\#[lang="copy"] trait Copy {} impl Copy for i32 {} impl Copy for u8 {} impl Copy for u16 {} impl<T> Copy for &T {}
-        \\#[lang="freeze"] unsafe auto trait Freeze {} #[lang="sync"] unsafe auto trait Sync {} #[lang="drop"] trait Drop { fn drop(&mut self); }
+        \\#[lang="freeze"] unsafe auto trait Freeze {} #[lang="sync"] unsafe auto trait Sync {} #[lang="drop"] trait Drop { fn drop(&mut self); } #[lang="drop_glue"] fn drop_glue<T>(_: &mut T) {}
         \\#[lang="panic_bounds_check"] fn failed(_: usize, _: usize) -> ! { loop {} }
         \\#[lang="unsafe_cell"] struct Cell<T>{v:T}
         \\#[lang="unsize"] trait Unsize<T: PointeeSized>: PointeeSized {} #[lang="coerce_unsized"] trait CoerceUnsized<T> {}
@@ -159,6 +159,8 @@ test "rust.mono constants and statics keep their memory from evaluation to nativ
         // Statics that point at themselves and at each other, by way of a constant and of unnamed memory.
         .{ "enum Go { To(&'static [(i32, Go); 2]), End } const BACK: &[(i32, Go); 2] = &X; static X: [(i32, Go); 2] = [(1, Go::To(&Y)), (2, Go::To(&X))]; static Y: [(i32, Go); 2] = [(3, Go::To(BACK)), (4, Go::To(&[(5, Go::To(&Y)), (6, Go::End)]))]; fn walk(at: &[(i32, Go); 2], i: usize, left: i32) -> i32 { let n = at[i].0; match left { 0 => n, _ => match at[i].1 { Go::End => n, Go::To(next) => n + 10 * walk(next, 1 - i, left - 1) } } } fn run() -> i32 { walk(&X, 0, 4) }", 54541 },
         .{ "static P: (i32, &i32) = (7, &P.0); fn run() -> i32 { *P.1 }", 7 },
+        // An array without bytes, in a record without bytes, is copied, passed, indexed and borrowed.
+        .{ "struct Z; impl Copy for Z {} struct D { at: [Z; 3] } fn own(z: [Z; 3], n: i32) -> i32 { let _y = z[2]; n } fn see(_z: &[Z; 3], n: i32) -> i32 { n } fn make() -> D { D { at: [Z, Z, Z] } } fn run() -> i32 { let d = make(); let e = D { at: d.at }; let _z = e.at[1]; own(e.at, 30) + see(&d.at, 7) }", 37 },
         .{ "static COUNT: fn(i32) -> i32 = count; fn count(n: i32) -> i32 { match n { 0 => 3, _ => COUNT(n - 1) + 1 } } fn run() -> i32 { COUNT(4) }", 7 },
         .{ "macro_rules! fold { ($($n:literal)*) => { 0 $(+ step::<$n>() * 3 + step::<{ $n + 1 }>())* } } fn step<const N: i32>() -> i32 { N } fn run() -> i32 { fold!(1 2) }", 14 },
         .{ "struct W<const M: Mode>; impl<const M: Mode> W<M> { fn get(&self) -> i32 { read(M) } } const L: Mode = Mode::Level(16); fn run() -> i32 { W::<L>.get() * 100 + W::<{ Mode::Pair(1, 2) }>.get() }", 1603 },
@@ -175,12 +177,18 @@ test "rust.mono constants and statics keep their memory from evaluation to nativ
         try t.expectEqual(case[1], run());
     }
     // An address does not need the value behind it. A read does.
-    for ([_]S{ "static N: i32 = *&N;", "static M: i32 = N; static N: i32 = M;", "struct R(&'static R, i32); static M: R = R(&N, N.1); static N: R = R(&M, M.1);" }) |statics| {
+    for ([_]struct { anyerror, S }{
+        .{ error.ConstantCycle, "static N: i32 = *&N; fn run() -> i32 { let _x = &N; 1 }" },
+        .{ error.ConstantCycle, "static M: i32 = N; static N: i32 = M; fn run() -> i32 { let _x = &N; 1 }" },
+        .{ error.ConstantCycle, "struct R(&'static R, i32); static M: R = R(&N, N.1); static N: R = R(&M, M.1); fn run() -> i32 { let _x = &N; 1 }" },
+        // Its size is known only to the processor that runs it, so it is never laid out as the element that it names.
+        .{ error.GapScalableVector, "#[rustc_scalable_vector(4)] struct V(i32); fn lanes(v: V) -> i32 { 1 } fn run() -> i32 { lanes(V(1)) }" },
+    }) |case| {
         var arena = std.heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();
         var out: Product = .{};
-        try t.expectError(error.ConstantCycle, single(a, try std.mem.concat(a, u8, &.{ head, statics, " fn run() -> i32 { let _x = &N; 1 }" }), null, &out));
+        try t.expectError(case[0], single(a, try std.mem.concat(a, u8, &.{ head, case[1] }), null, &out));
     }
 }
 
