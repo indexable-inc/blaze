@@ -418,7 +418,6 @@ pub fn Solver(comptime Q: type) type {
             const r = try s.choose(tr, trait_args, neg, constness, &chosen, &refused);
             if (chosen) |inst| {
                 if (kind == .is_trait) return yes;
-                if (inst.args.isLocal() and !args.isLocal()) return ambiguous;
                 const p = kind.is_projection;
                 const imp = try s.q.impl(inst.def);
                 const own = imp.provides(s.q, p.def);
@@ -426,6 +425,8 @@ pub fn Solver(comptime Q: type) type {
                 const from: ?Instance = if (own) |d| .{ .def = d, .args = inst.args } else s.inherited(tr, trait_args, inst.def, p.def) catch |err| return if (err == error.AmbiguousImpl) ambiguous else err;
                 const subst = if (from) |i| try concat(ts, ts.items(i.args), items[n..]) else args;
                 var value = try s.asCompared(try fold.subst(ts, try s.q.typeOf(if (from) |i| i.def else p.def), subst));
+                // An impl's region that nothing fixes matters only where the value names it.
+                if (value.isLocal() and !args.isLocal()) return ambiguous;
                 var expected = p.term.term();
                 if (value == expected) return yes;
                 const answer = try s.normalize(&value);
@@ -680,6 +681,7 @@ pub fn Solver(comptime Q: type) type {
             const key = query.SelfKey.of(s.ts, s.ts.items(args)[0].term());
             var it = s.q.implsOf(tr, key);
             var found: ?Instance = null;
+            var parent: ?Def = null;
             while (it.next()) |id| {
                 const imp = try s.q.impl(id);
                 if (!imp.has_defaults) continue;
@@ -694,9 +696,13 @@ pub fn Solver(comptime Q: type) type {
                     .overflow => return error.SolverOverflow,
                 }
                 if (found != null) return error.AmbiguousImpl;
-                if (a.args.isLocal() and !args.isLocal()) return error.AmbiguousImpl;
                 found = .{ .def = member, .args = a.args };
+                parent = id;
             }
+            // The variables of the search are gone.
+            if (found) |*f| if (f.args.isLocal()) {
+                f.args = (try s.apply(parent.?, args, .not)).args;
+            };
             return found;
         }
         fn choose(s: *Self, tr: Def, args: Term, neg: bool, constness: ty.Constness, out: *?Instance, refused: *?Result) anyerror!?Result {
