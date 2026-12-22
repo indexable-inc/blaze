@@ -17,6 +17,18 @@ pub fn run(a: A, io: Io, path: S, text: S, w: *Io.Writer) !u8 {
             try w.print("{s}  ", .{name});
             try row.print(w);
         }
+        for (std.enums.values(@import("mod.zig").Rung)) |rung| {
+            // On the rungs after it the same crate stands for nothing new.
+            const on = root.waits.get(rung);
+            if (on.len == 0) continue;
+            const row: ledger.Row = .{ .key = 0, .rung = rung, .mark = .blocked, .reason = try std.fmt.allocPrint(a, "blocked by {s}", .{on}) };
+            if (matches(row, text)) {
+                found += 1;
+                try w.print("{s}  ", .{name});
+                try row.print(w);
+            }
+            break;
+        }
         crates += @intFromBool(found != before);
     };
     try w.print("{d} rows in {d} crates\n", .{ found, crates });

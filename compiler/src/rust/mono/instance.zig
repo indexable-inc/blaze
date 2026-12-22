@@ -131,7 +131,7 @@ pub fn make(queue: *Queue, stored: *const Stored, args: T, depth: u32) anyerror!
         .float => |i| if (row) |r| try routine(queue, r, &g, statements[i], &routines),
     };
 
-    var rewrite: intrinsics.Rewrite = .{ .a = a, .ts = queue.ts, .b = &g, .blocks = blocks, .depth = depth };
+    var rewrite: intrinsics.Rewrite = .{ .a = a, .ts = queue.ts, .b = &g, .blocks = blocks, .depth = depth, .owner = generic.head.owner };
     if (unsized) try @import("coerce.zig").structs(queue, &rewrite, depth);
     for (blocks, 0..) |*block, i| {
         if (block.terminator == .drop) try rewrite.drop(queue, block);

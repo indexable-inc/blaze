@@ -381,6 +381,8 @@ pub const Rewrite = struct {
     blocks: []g.BlockInfo,
     /// Of the instance, in the chain of calls that asked for it.
     depth: u32,
+    /// Whose body it is.
+    owner: ids.Def,
     started: bool = false,
     locals: std.ArrayList(g.LocalInfo) = .empty,
     statements: std.ArrayList(g.Statement) = .empty,

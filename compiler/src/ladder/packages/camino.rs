@@ -1,0 +1,3 @@
+//! camino = "=1.2.6"
+use camino::{Utf8Component, Utf8Path, Utf8PathBuf};
+fn main() { let p = Utf8Path::new("/a/./b/../c.tar.gz"); println!("{:?} {:?} {:?} {:?}", p.file_name(), p.file_stem(), p.extension(), p.parent()); for c in p.components() { print!("{c:?}{} ", matches!(c, Utf8Component::Normal(_))); } println!(); let mut b = Utf8PathBuf::from("x"); b.push("y.txt"); b.set_extension("rs"); println!("{b} {:?} {} {:?}", b.with_file_name("z"), b.starts_with("x"), b.strip_prefix("x")); b.pop(); b.push("/abs"); println!("{b} {:?} {}", b.join("q").ancestors().collect::<Vec<_>>(), Utf8Path::new("a//b") == Utf8Path::new("a/b/")); }
