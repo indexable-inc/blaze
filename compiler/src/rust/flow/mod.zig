@@ -30,9 +30,12 @@ pub fn runWithItems(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cach
 pub fn family(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: *const hir.Body, t: *const typed.Typed, declared: ty.Ty, edition: ids.Edition, checks: bool, children: ?*std.ArrayList(g.Body), part: Part) !Result {
     if (t.faults.len != 0) return error.GapFaultedBody;
     var paid: Paid = .empty;
-    const out = try members(a, ts, q, cache, h, t, declared, edition, checks, children, part, if (t.outlives.len == 0 or part == .instance) null else &paid);
+    const out = try members(a, ts, q, cache, h, t, declared, edition, checks, children, part, if (t.outlives.len == 0 or part == .instance) null else &paid, false);
     if (out == .fault or part == .instance) return out;
-    var debts: @import("debts.zig").Debts(@TypeOf(q)) = .{ .a = a, .ts = ts, .q = q, .cache = cache, .paid = &paid, .generic = t.args == ty.List.no_args, .owner = h.owner };
+    const Debts = @import("debts.zig").Debts(@TypeOf(q));
+    const none: Debts = .{ .a = a, .ts = ts, .q = q, .cache = cache, .paid = &paid, .generic = t.args == ty.List.no_args, .owner = h.owner };
+    var debts = none;
+    var thorough = false;
     for (t.outlives) |o| {
         if (try stalled(ts, q, o.need)) |goal| switch (try sends(a, ts, q, cache, h.owner, t, goal)) {
             // A proof that rests on lifetimes is a debt like others.
@@ -40,7 +43,17 @@ pub fn family(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: 
             .no => return .{ .fault = .{ .code = .bound, .origin = h.expr_origins[@backingInt(o.at)] } },
             .ambiguous, .overflow => return error.GapCoroutineTrait,
         };
-        if (!try debts.settled(.{ .def = o.def, .need = o.need, .args = o.args })) return error.GapOutlives;
+        const debt: @import("check/constrain.zig").Debt = .{ .def = o.def, .need = o.need, .args = o.args };
+        if (try debts.settled(debt)) continue;
+        if (thorough) return error.GapOutlives;
+        // A goal without lifetimes was taken as proved, and an impl that proves it can still ask for one.
+        thorough = true;
+        switch (try members(a, ts, q, cache, h, t, declared, edition, checks, null, part, &paid, true)) {
+            .fault => |f| return .{ .fault = f },
+            .body => {},
+        }
+        debts = none;
+        if (!try debts.settled(debt)) return error.GapOutlives;
     }
     return out;
 }
@@ -116,7 +129,7 @@ pub fn suspended(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.B
     };
     return out.items;
 }
-fn members(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: *const hir.Body, t: *const typed.Typed, declared: ty.Ty, edition: ids.Edition, checks: bool, children: ?*std.ArrayList(g.Body), part: Part, paid: ?*Paid) !Result {
+fn members(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: *const hir.Body, t: *const typed.Typed, declared: ty.Ty, edition: ids.Edition, checks: bool, children: ?*std.ArrayList(g.Body), part: Part, paid: ?*Paid, thorough: bool) !Result {
     // Evaluation never runs a closure, so what a constant checks is no concern of the closures in it.
     const inside = safe.proves(q, h.owner, edition);
     const overflow = checks or inside;
@@ -125,6 +138,7 @@ fn members(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: *co
     const output = try walk.erased(declared);
     var facts = try @import("build/facts.zig").collect(a, ts, q, cache, h, t, output);
     facts.paid = paid;
+    facts.thorough = thorough;
     facts.part = part;
     const b = if (task) |record| try future.constructor(a, ts, h, record, output) else try @import("build/mod.zig").withFacts(a, ts, h, t, output, overflow, facts);
     const proved = switch (try safe.guard(a, ts, q, h.owner, edition, &b)) {

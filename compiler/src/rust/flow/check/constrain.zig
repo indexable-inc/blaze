@@ -74,6 +74,7 @@ pub fn Constraints(comptime Q: type) type {
         /// The arguments that the owner is instantiated with.
         args: ty.List,
         paid: ?*Paid,
+        thorough: bool,
         /// The body is this coroutine: it runs on the tuple of the captures, and then what resumes it.
         coroutine: ?T,
         /// Some type here is `Copy` for some lifetimes only: see `Facts.guarded`.
@@ -840,7 +841,7 @@ pub fn Constraints(comptime Q: type) type {
             if (above == 128) return error.GapRegionDepth;
             // A parameter can stand for a type with lifetimes, and a debt can ask about it.
             const generic = s.paid != null and (s.ts.flags(t).has_param or s.ts.flags(t).has_alias);
-            if (!generic and try s.quiet(t)) return;
+            if (!generic and !s.thorough and try s.quiet(t)) return;
             if (s.ts.tag(t) == .param) return;
             // The language asks nothing about a type that names a binder.
             if (s.ts.flags(t).outer == 0) switch (s.ts.get(t)) {
@@ -1120,7 +1121,7 @@ pub fn Constraints(comptime Q: type) type {
         fn prove(s: *S, pred: T, depth: usize) anyerror!void {
             try s.pay(pred);
             const f = s.ts.flags(pred);
-            if (!f.has_infer and !f.has_param and !f.has_region and try s.quiet(pred)) return;
+            if (!s.thorough and !f.has_infer and !f.has_param and !f.has_region and try s.quiet(pred)) return;
             if ((try s.goals.getOrPut(s.a, pred)).found_existing) return;
             try s.spend();
             const goal = try s.instantiate(pred, .every);

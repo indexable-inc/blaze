@@ -285,7 +285,7 @@ pub fn Solver(comptime Q: type) type {
                 .yes, .overflow => result,
                 .no, .ambiguous => {
                     const other = try @import("../members.zig").prove(s, input) orelse return result;
-                    if (other.status == .yes and s.sensitive(input)) try s.oweGoal(input, true);
+                    if (other.status == .yes and s.sensitive(input)) try s.oweGoal(try s.table.resolve(input), true);
                     return other;
                 },
             };
@@ -428,7 +428,8 @@ pub fn Solver(comptime Q: type) type {
             if (s.depth == 0) try s.oweGoal(g, false);
         }
         /// `goal` holds only if its lifetimes agree, which the table's owner has to show.
-        /// `alone`: no other goal of its proof ignored one.
+        /// `alone`: no other goal of its proof ignored one. A projection's term may only be an
+        /// unbound variable here if the proof gave it its value.
         pub fn oweGoal(s: *Self, goal: Term, alone: bool) !void {
             if (s.table.erased) try s.table.owed.append(s.table.a, .{ .open = alone and !outlives.mentions(s.ts, goal), .def = .none, .need = .{ .goal = goal }, .args = .no_args });
         }
