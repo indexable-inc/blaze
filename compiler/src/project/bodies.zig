@@ -96,13 +96,20 @@ pub const Bodies = struct {
         errdefer m.destroy(b.io);
         // `prune` takes what was not used for longest. A store that cannot be written is still read.
         const now = Io.Clock.real.now(b.io).nanoseconds;
-        if (now - (try file.stat(b.io)).mtime.nanoseconds > std.time.ns_per_day) b.dir.setTimestampsNow(b.io, &name(key), .{}) catch |err| switch (err) {
-            error.AccessDenied, error.PermissionDenied, error.ReadOnlyFileSystem => {},
+        if (now - (try file.stat(b.io)).mtime.nanoseconds > std.time.ns_per_day) setTime(b.io, b.dir, &name(key), .now) catch |err| switch (err) {
+            error.AccessDenied, error.PermissionDenied, error.ReadOnlyFileSystem, error.FileBusy, error.FileNotFound => {},
             else => return err,
         };
         const record = try portable.Record.open(a, @alignCast(m.memory), key, b.db.types, b.db.symbols, numbers);
         b.maps[i] = m;
         return record;
+    }
+
+    /// Through an open file: Zig 0.17.1 panics on Windows when a time is set by path.
+    fn setTime(io: Io, dir: Io.Dir, path: []const u8, time: Io.File.SetTimestamp) !void {
+        const file = try dir.openFile(io, path, .{ .mode = .read_write });
+        defer file.close(io);
+        try file.setTimestamps(io, .{ .modify_timestamp = time });
     }
 
     /// The key of the file of crate `i`: everything that decides its bytes.
@@ -535,7 +542,7 @@ test "rust.portable the store drops what was not used for longest and what kille
     @memset(zeros, 0);
     for (files) |f| {
         try tmp.dir.writeFile(t.io, .{ .sub_path = f.name, .data = zeros[0..f.size] });
-        try tmp.dir.setTimestamps(t.io, f.name, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = now - f.age * second } } });
+        try Bodies.setTime(t.io, tmp.dir, f.name, .{ .new = .{ .nanoseconds = now - f.age * second } });
     }
     var b: Bodies = undefined;
     b.io = t.io;

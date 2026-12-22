@@ -198,6 +198,7 @@ test "rust.mono an image of the library gives later sessions the same programs" 
             .library => placeOf(place, lower),
             .dependencies => unreachable,
         };
+        const lower_sum = lower.identity();
         lower.close();
         var buf: Place.Name = .{};
         const name = at.name(&buf);
@@ -211,8 +212,13 @@ test "rust.mono an image of the library gives later sessions the same programs" 
         const torn = try run(a, home, dir, programs[0]);
         try t.expectEqual(error.TornImage, torn.refused.?);
         try t.expectEqualSlices(u8, cold[0].code, torn.code);
-        // Answers point to addresses of the one file of names that they were made on, not to any other with its key.
-        try t.expect(!torn.mapped);
+        // Answers point into the file of names. They serve again if it was made again with the same bytes, and only then.
+        const other = kind == .library or lower_sum != blk: {
+            const now = (try place.load(a)).?;
+            defer now.close();
+            break :blk now.identity();
+        };
+        try t.expectEqual(other, !torn.mapped);
         try t.expect((try run(a, home, dir, programs[0])).mapped);
     };
     // An item of the same length changes.
