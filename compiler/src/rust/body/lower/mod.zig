@@ -69,6 +69,12 @@ pub fn lower(a: A, names: anytype, owner: ids.Def, symbols: *Symbols) Error!h.Bo
                 };
             }
             if (x.flags.is_async) deferred = try sugar.asyncParameters(&b, params);
+            const hidden = tr.hidden(x);
+            if (hidden != 0) {
+                const values = try a.alloc(h.Local, hidden);
+                for (params[params.len - hidden ..], values) |p, *l| l.* = b.pats.items[@backingInt(p)].bind.local;
+                b.given = .{ .parent = null, .values = values, .depth = 0 };
+            }
             break :blk x.body;
         },
         .item_static => |x| x.value,
@@ -78,7 +84,7 @@ pub fn lower(a: A, names: anytype, owner: ids.Def, symbols: *Symbols) Error!h.Bo
     const body = n.unwrap() orelse return error.MissingBody;
     const inner = try b.expr(body);
     const value = if (deferred.len == 0) inner else try b.push(body, .{ .block = .{ .stmts = deferred, .tail = .of(inner), .is_unsafe = false, .labelled = false } });
-    return .{ .owner = owner, .params = params, .value = value, .exprs = b.exprs.items, .expr_origins = b.origins.items, .pats = b.pats.items, .pat_origins = b.pat_origins.items, .ty_nodes = b.types.items, .locals = b.locals.items, .arms = b.arms.items, .stmts = b.stmts.items, .field_inits = b.fields.items, .field_pats = b.pattern_fields.items, .extra = b.words.items, .unrolled = b.unrolled };
+    return .{ .owner = owner, .params = params, .value = value, .exprs = b.exprs.items, .expr_origins = b.origins.items, .pats = b.pats.items, .pat_origins = b.pat_origins.items, .ty_nodes = b.types.items, .locals = b.locals.items, .arms = b.arms.items, .stmts = b.stmts.items, .field_inits = b.fields.items, .field_pats = b.pattern_fields.items, .extra = b.words.items, .unrolled = b.unrolled, .capabilities = b.capabilities.items };
 }
 
 pub fn reserve(comptime T: type, a: A, items: *List(T), count: u32) Error!u32 {
@@ -90,6 +96,8 @@ pub fn reserve(comptime T: type, a: A, items: *List(T), count: u32) Error!u32 {
 fn Builder(comptime Names: type) type {
     return struct {
         const Scope = struct { owner: ids.Def, target: ?E = null, residual: ?E = null, indexed: bool = false };
+        /// Values that calls take their `using` parameters from.
+        const Given = struct { parent: ?*const Given, values: []const h.Local, depth: u32 };
         const B = @This();
         a: A,
         names: Names,
@@ -114,6 +122,8 @@ fn Builder(comptime Names: type) type {
         children: IdMap(Place, ids.Def) = .empty,
         unrolled: u32 = 0,
         builtins: builtin.State = .{},
+        given: ?Given = null,
+        capabilities: List(h.Capability) = .empty,
         closures: []h.Closure = &.{},
         paths: []h.Path = &.{},
         generics: []h.Path.Args = &.{},
@@ -457,6 +467,44 @@ fn Builder(comptime Names: type) type {
             if (r.res != .label) return error.LoopTarget;
             return b.labels.get(r.res.label) orelse error.LoopTarget;
         }
+        fn call(b: *B, i: I, node: h.Node) Error!E {
+            const e = try b.push(i, node);
+            var scope: ?*const Given = if (b.given) |*s| s else null;
+            while (scope) |s| : (scope = s.parent) for (s.values) |l|
+                try b.capabilities.append(b.a, .{ .call = e, .value = try b.push(i, .{ .local = l }), .scope = s.depth });
+            return e;
+        }
+        fn with(b: *B, i: I, x: @FieldType(t.Node, "expr_with")) Error!E {
+            const tr = b.tree();
+            const nodes = tr.list(x.entries);
+            const scope = try b.a.create(h.With);
+            const witnesses = try b.a.alloc(ids.Def, nodes.len);
+            const values = try b.a.alloc(h.Local, nodes.len);
+            const list = try b.a.alloc(h.Stmt, nodes.len);
+            var n: usize = 0;
+            for (nodes, 0..) |node, j| if (tr.tag(node) == .path) {
+                const r = try b.lookup(node);
+                if (r.unresolved != 0 or r.res != .def) return error.UnresolvedPath;
+                witnesses[j - n] = r.res.def;
+            } else {
+                const s = tr.as(.stmt_let, node);
+                const init = try b.expr(s.init);
+                const pat_ = try b.pat(s.pat, false);
+                // A constant's name is a pattern that binds nothing.
+                if (b.pats.items[@backingInt(pat_)] != .bind) return error.PatternSyntax;
+                values[n] = b.pats.items[@backingInt(pat_)].bind.local;
+                list[n] = .{ .let = .{ .pat = pat_, .ty = .none, .init = .of(init), .else_ = .none } };
+                n += 1;
+            };
+            const outer = b.given;
+            if (n != 0) b.given = .{ .parent = if (outer) |*o| o else null, .values = values[0..n], .depth = if (outer) |o| o.depth + 1 else 0 };
+            const body = try b.expr(x.body);
+            b.given = outer;
+            scope.* = .{ .witnesses = witnesses[0 .. nodes.len - n], .values = values[0..n] };
+            const start = try reserve(h.Stmt, b.a, &b.stmts, @intCast(n));
+            @memcpy(b.stmts.items[start..][0..n], list[0..n]);
+            return b.push(i, .{ .block = .{ .stmts = .{ .start = start, .len = @intCast(n) }, .tail = .of(body), .is_unsafe = false, .labelled = false, .with = scope } });
+        }
         pub fn expr(b: *B, i: I) Error!E {
             if (b.depth >= 256) return error.BodyDepth;
             b.depth += 1;
@@ -485,8 +533,8 @@ fn Builder(comptime Names: type) type {
                 .expr_assign_op => |x| .{ .assign_op = .{ .lhs = try b.expr(x.lhs), .rhs = try b.expr(x.rhs), .op = x.op } },
                 .expr_borrow => |x| .{ .borrow = .{ .value = try b.expr(x.value), .raw = x.raw != .not, .mutability = if (x.raw == .raw_mut or x.mutability == .mut) .mut else .not } },
                 .expr_cast => |x| .{ .cast = .{ .value = try b.expr(x.value), .ty = try b.tyNode(x.ty) } },
-                .expr_call => |x| .{ .call = .{ .callee = try b.expr(x.callee), .args = try b.sequence(E, x.args, false) } },
-                .expr_method => |x| .{ .method = .{ .receiver = try b.expr(x.receiver), .name = b.text(x.name), .args_generic = if (x.generics == .none) null else &(try b.genericArgs(x.generics, 0))[0], .args = try b.sequence(E, x.args, false) } },
+                .expr_call => |x| return b.call(i, .{ .call = .{ .callee = try b.expr(x.callee), .args = try b.sequence(E, x.args, false) } }),
+                .expr_method => |x| return b.call(i, .{ .method = .{ .receiver = try b.expr(x.receiver), .name = b.text(x.name), .args_generic = if (x.generics == .none) null else &(try b.genericArgs(x.generics, 0))[0], .args = try b.sequence(E, x.args, false) } }),
                 .expr_field => |x| .{ .field = .{ .value = try b.expr(x.value), .name = if (x.part == .whole) b.text(x.name) else return error.InvalidField } },
                 .expr_member => |x| .{ .member = .{ .value = try b.expr(x.value), .member = try b.expr(x.member) } },
                 .expr_index => |x| .{ .index = .{ .value = try b.expr(x.value), .index = try b.expr(x.index) } },
@@ -532,7 +580,8 @@ fn Builder(comptime Names: type) type {
                     break :blk .{ .struct_ = .{ .path = try b.named(x.path), .fields = .{ .start = start, .len = @intCast(enabled.len) }, .base = if (x.base != .none) .{ .value = try b.expr(x.base) } else if (x.rest == .yes) .rest else .none } };
                 },
                 .expr_yeet => return error.YeetExpression,
-                .expr_for => |x| if (x.kind == .@"inline") return @import("../../ext/comptime/lower.zig").loop(b, i, x) else try sugar.forLoop(b, i, x),
+                .expr_with => |x| return b.with(i, x),
+                .expr_for => |x| if (x.kind == .@"inline") return @import("comptime.zig").loop(b, i, x) else try sugar.forLoop(b, i, x),
                 .expr_try => |x| try sugar.question(b, i, x.value),
                 .expr_await => |x| try sugar.awaitExpr(b, i, x.value),
                 .expr_builtin => |x| try builtin.lower(b, i, x),

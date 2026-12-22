@@ -3,8 +3,9 @@
 const std = @import("std");
 const ty = @import("../../types/ty.zig");
 const h = @import("../hir.zig");
-const L = @import("../../items/query.zig").LangItem;
+const L = @import("../../types/query.zig").LangItem;
 const calls = @import("calls.zig");
+const scope = @import("scope.zig");
 const ops = @import("ops.zig");
 const T = ty.Term;
 const E = h.Expr;
@@ -32,7 +33,18 @@ const pairs = std.enums.directEnumArrayDefault(h.Op, ?Pair, null, 0, .{
     .shr = .{ .regular = .shr, .assign = .shr_assign },
 });
 
-const Operand = struct { at: E, ty: T };
+const Operand = struct {
+    at: E,
+    ty: T,
+    /// The operand's own type, when a `with` scope gave it a witness.
+    own: ?T = null,
+
+    fn wrap(x: *Operand, c: anytype, t: T) !void {
+        if (t == try c.table.resolve(x.ty)) return;
+        x.own = x.ty;
+        x.ty = t;
+    }
+};
 const Borrow = enum { value, shared, mutable };
 pub const Operator = struct {
     trait: L,
@@ -42,20 +54,32 @@ pub const Operator = struct {
     project: bool = false,
 };
 
-pub fn binary(c: anytype, e: E, x: anytype, left: T, right: T, comptime assign: bool) anyerror!T {
-    const op: Operator = switch (x.op) {
-        .and_, .or_ => return error.LogicalOperator,
+/// `&&` and `||` have no trait.
+pub fn of(op: h.Op, assign: bool) Operator {
+    return switch (op) {
+        .and_, .or_ => unreachable,
         .eq, .ne, .lt, .le, .gt, .ge => .{
-            .trait = if (x.op == .eq or x.op == .ne) .eq else .partial_ord,
-            .method = @tagName(x.op),
+            .trait = if (op == .eq or op == .ne) .eq else .partial_ord,
+            .method = @tagName(op),
             .lhs = .shared,
             .rhs = .shared,
         },
         else => blk: {
-            const pair = pairs[@backingInt(x.op)].?;
+            const pair = pairs[@backingInt(op)].?;
             break :blk .{ .trait = if (assign) pair.assign else pair.regular, .lhs = if (assign) .mutable else .value };
         },
     };
+}
+
+pub fn traitOf(q: anytype, item: L) ?@import("../../ids.zig").Def {
+    return switch (item) {
+        inline .add, .sub, .mul, .div, .rem, .bitand, .bitor, .bitxor, .shl, .shr, .add_assign, .sub_assign, .mul_assign, .div_assign, .rem_assign, .bitand_assign, .bitor_assign, .bitxor_assign, .shl_assign, .shr_assign, .eq, .partial_ord, .index, .index_mut, .neg, .not, .deref, .deref_mut => |tag| q.lang(tag),
+        else => null,
+    };
+}
+
+pub fn binary(c: anytype, e: E, x: anytype, left: T, right: T, comptime assign: bool) anyerror!T {
+    const op = of(x.op, assign);
     return apply(c, e, op, .{ .at = x.lhs, .ty = left }, .{ .at = x.rhs, .ty = right });
 }
 
@@ -133,7 +157,7 @@ pub fn index(c: anytype, e: E, x: @FieldType(h.Node, "index"), base: T, written:
         }
         const next = try deref(c, &s, current) orelse break;
         if (mut) try mutable(c, e, current);
-        try c.adjust(x.value, .{ .deref = if (mut) .mut else .not }, next);
+        try step(c, x.value, mutability(if (mut) .mutable else .shared), current, next);
         current = next;
     } else return error.IndexDerefDepth;
     const op: Operator = if (mut) .{ .trait = .index_mut, .lhs = .mutable, .project = true } else .{ .trait = .index, .lhs = .shared, .project = true };
@@ -160,10 +184,14 @@ pub const Use = struct {
         const operands = [_]struct { ?Operand, Borrow }{ .{ u.lhs, u.op.lhs }, .{ u.rhs, u.op.rhs } };
         for (operands) |entry| {
             const mode = entry[1];
-            if (mode == .value) continue;
-            const input = entry[0].?;
+            const input = entry[0] orelse continue;
+            if (mode == .value) {
+                if (input.own) |own| try scope.receive(c, input.at, own, input.ty);
+                continue;
+            }
             const m = mutability(mode);
-            try c.adjust(input.at, .{ .borrow = .{ .mutability = m, .two_phase = mode == .mutable and !u.op.project } }, try ops.reference(c.ts, input.ty, m));
+            try c.adjust(input.at, .{ .borrow = .{ .mutability = m, .two_phase = mode == .mutable and !u.op.project } }, try ops.reference(c.ts, input.own orelse input.ty, m));
+            if (input.own) |own| try scope.receive(c, input.at, try ops.reference(c.ts, own, m), try ops.reference(c.ts, input.ty, m));
         }
     }
 };
@@ -183,16 +211,21 @@ pub fn decide(c: anytype) !void {
     }
 }
 
-fn apply(c: anytype, e: E, op: Operator, lhs: Operand, rhs: ?Operand) anyerror!T {
-    const d = switch (op.trait) {
-        inline .add, .sub, .mul, .div, .rem, .bitand, .bitor, .bitxor, .shl, .shr, .add_assign, .sub_assign, .mul_assign, .div_assign, .rem_assign, .bitand_assign, .bitor_assign, .bitxor_assign, .shl_assign, .shr_assign, .eq, .partial_ord, .index, .index_mut, .neg, .not, .deref, .deref_mut => |tag| c.q.lang(tag) orelse return error.MissingOperatorTrait,
-        else => return error.OperatorTrait,
-    };
+fn apply(c: anytype, e: E, op: Operator, left: Operand, right: ?Operand) anyerror!T {
+    const d = traitOf(c.q, op.trait) orelse return error.MissingOperatorTrait;
     const name = op.method orelse @tagName(op.trait);
     const item = for ((try c.q.trait(d)).items) |candidate| {
         if (c.q.kind(candidate) == .assoc_fn and std.mem.eql(u8, c.q.text(c.q.name(candidate)), name)) break candidate;
     } else return error.OperatorMethod;
-    const args = try c.ts.list(if (rhs) |r| &.{ ty.Arg.of(.ty, lhs.ty), ty.Arg.of(.ty, r.ty) } else &.{ty.Arg.of(.ty, lhs.ty)});
+    const own = try c.ts.list(if (right) |r| &.{ ty.Arg.of(.ty, left.ty), ty.Arg.of(.ty, r.ty) } else &.{ty.Arg.of(.ty, left.ty)});
+    const args = try scope.arguments(c, e, d, d, item, own);
+    var lhs = left;
+    var rhs = right;
+    if (args != own) {
+        const all = c.ts.items(args);
+        try lhs.wrap(c, all[0].term());
+        if (rhs) |*r| try r.wrap(c, all[1].term());
+    }
     if ((try c.q.generics(item)).count() != c.ts.items(args).len) return error.OperatorGenerics;
     try @import("associated.zig").traitBound(c, e, d, args);
     try calls.bounds(c, e, d, args);
@@ -278,11 +311,25 @@ pub fn deref(c: anytype, s: anytype, base: T) anyerror!?T {
         // non-dereferenceable type. Ask about the input alone before stalling.
         .ambiguous => switch ((try s.require(tr, base)).status) {
             .no => return null,
-            .yes, .ambiguous => return error.AmbiguousDerefTarget,
+            .yes, .ambiguous => {
+                // What `Cow<?B>` derefs to follows from its only impl. Whether that applies is the step's goal.
+                if (comptime !@hasField(@TypeOf(c.q.*), "db")) return error.AmbiguousDerefTarget;
+                var goals: std.ArrayList(T) = .empty;
+                defer goals.deinit(c.a);
+                var to = (try s.expand(goal, &goals) orelse return error.AmbiguousDerefTarget).value.?;
+                if ((try s.normalize(&to)).status != .yes or !try eq(&c.table, next, to)) return error.AmbiguousDerefTarget;
+                return c.table.shallow(next);
+            },
             .overflow => return error.MethodDerefDepth,
         },
         .overflow => return error.MethodDerefDepth,
     }
+}
+
+/// Takes an overloaded deref. A type that inference had not decided must still turn out to have it.
+pub fn step(c: anytype, e: E, m: ty.Mutability, from: T, to: T) !void {
+    try c.adjust(e, .{ .deref = m }, to);
+    if (from.isLocal()) if (c.q.lang(.deref)) |tr| try @import("associated.zig").traitBound(c, e, tr, try c.ts.list(&.{.of(.ty, from)}));
 }
 
 pub fn mutable(c: anytype, e: E, base: T) !void {
@@ -341,7 +388,7 @@ pub fn field(c: anytype, e: E, x: @FieldType(h.Node, "field"), initial: T) anyer
         var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try calls.environment(c));
         const next = try deref(c, &s, base) orelse return c.fault(e, .no_field, base, .err);
         if (mut) try mutable(c, e, base);
-        try c.adjust(x.value, .{ .deref = if (mut) .mut else .not }, next);
+        try step(c, x.value, mutability(if (mut) .mutable else .shared), base, next);
         base = next;
     }
     return error.FieldDerefDepth;
@@ -361,7 +408,7 @@ pub fn coerceReference(c: anytype, e: E, from: T, to: T) anyerror!T {
             .adt, .param, .dynamic => {
                 const next = try deref(c, &s, base) orelse break;
                 if (dest.mutability == .mut) try mutable(c, e, base);
-                try c.adjust(e, .{ .deref = dest.mutability }, next);
+                try step(c, e, dest.mutability, base, next);
                 base = next;
             },
             else => break,

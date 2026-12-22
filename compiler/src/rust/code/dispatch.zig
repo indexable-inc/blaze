@@ -28,7 +28,7 @@ pub fn emit(c: *lower.Context, d: Drop, opts: calls.Options) !void {
         if (d.unwind != .unreachable_) return error.GapDropUnwind;
         const instances = opts.instances orelse return error.GapInstance;
         const instance = instances.get(glue.item) orelse return error.GapInstance;
-        if (instance.location) return error.InvalidDropSignature;
+        if (instance.location or instance.symbol != null) return error.InvalidDropSignature;
         if (c.ts.tag(instance.signature) != .sig) return error.InvalidSignature;
         const sig = c.ts.get(instance.signature).sig;
         const types = c.ts.items(sig.tys);
@@ -201,7 +201,7 @@ pub fn assertion(c: *lower.Context, block: g.Block, check: @FieldType(g.Terminat
     }
     if (instance.location) words[args.len] = try c.callerLocation();
     const n = args.len + @intFromBool(instance.location);
-    _ = try b.invoke(.{ .direct = instance.id }, .{ .params = (&[_]ssa.IrType{ .u64, .u64, .u64 })[0..n], .result = .void }, words[0..n]);
+    _ = try b.invoke(try instance.callee(b), .{ .params = (&[_]ssa.IrType{ .u64, .u64, .u64 })[0..n], .result = .void }, words[0..n]);
     try b.trap();
 }
 
@@ -265,21 +265,18 @@ test "rust.code assert shims and diverging calls have no return edge" {
 /// Add the coordinator's reduced program as a call to expectSource. Supply
 /// an f() -> i32 and any additional declarations its body needs.
 pub fn expectSource(source: []const u8, expected: i32) !void {
-    return expectEdition(source, expected, .rust2024);
+    return expectSourceIn(.rust2024, source, expected);
 }
-
-pub fn expectEdition(source: []const u8, expected: i32, edition: Edition) !void {
+pub fn expectSourceIn(edition: @import("../ids.zig").Edition, source: []const u8, expected: i32) !void {
     const mono = @import("../mono/mod.zig");
-    return expect(mono.fixture[0..comptime std.mem.indexOf(u8, mono.fixture, "fn leaf").?], source, expected, edition);
+    return expectProgramIn(edition, mono.fixture[0..comptime std.mem.indexOf(u8, mono.fixture, "fn leaf").?], source, expected);
 }
 
 /// `prefix` declares the lang items.
 pub fn expectProgram(prefix: []const u8, source: []const u8, expected: i32) !void {
-    return expect(prefix, source, expected, .rust2024);
+    return expectProgramIn(.rust2024, prefix, source, expected);
 }
-
-const Edition = @import("../ids.zig").Edition;
-fn expect(prefix: []const u8, source: []const u8, expected: i32, edition: Edition) !void {
+fn expectProgramIn(edition: @import("../ids.zig").Edition, prefix: []const u8, source: []const u8, expected: i32) !void {
     const mono = @import("../mono/mod.zig");
     const entry = "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{ f() }";
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

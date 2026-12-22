@@ -10,9 +10,11 @@ const Def = rust.ids.Def;
 const bits = @import("bits.zig");
 const machine_ops = @import("../code/intrinsics.zig");
 const atomic = machine_ops.atomic;
+const vectors = @import("vectors.zig");
 
 pub const Rule = union(enum) {
     bits: bits.Op,
+    vector: vectors.Op,
     binary: g.BinaryOp,
     unchecked: g.BinaryOp,
     checked: g.BinaryOp,
@@ -126,6 +128,52 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
     .{ "atomic_fence", Rule{ .atomic = .fence } },
     .{ "atomic_singlethreadfence", Rule{ .atomic = .fence } },
     .{ "compare_bytes", Rule{ .symbol = "memcmp" } },
+    .{ "simd_add", Rule{ .vector = .{ .binary = .add } } },
+    .{ "simd_sub", Rule{ .vector = .{ .binary = .sub } } },
+    .{ "simd_mul", Rule{ .vector = .{ .binary = .mul } } },
+    .{ "simd_div", Rule{ .vector = .{ .binary = .div } } },
+    .{ "simd_rem", Rule{ .vector = .{ .binary = .rem } } },
+    .{ "simd_shl", Rule{ .vector = .{ .binary = .shl } } },
+    .{ "simd_shr", Rule{ .vector = .{ .binary = .shr } } },
+    .{ "simd_and", Rule{ .vector = .{ .binary = .bit_and } } },
+    .{ "simd_or", Rule{ .vector = .{ .binary = .bit_or } } },
+    .{ "simd_xor", Rule{ .vector = .{ .binary = .bit_xor } } },
+    .{ "simd_eq", Rule{ .vector = .{ .compare = .eq } } },
+    .{ "simd_ne", Rule{ .vector = .{ .compare = .ne } } },
+    .{ "simd_lt", Rule{ .vector = .{ .compare = .lt } } },
+    .{ "simd_le", Rule{ .vector = .{ .compare = .le } } },
+    .{ "simd_gt", Rule{ .vector = .{ .compare = .gt } } },
+    .{ "simd_ge", Rule{ .vector = .{ .compare = .ge } } },
+    .{ "simd_bswap", Rule{ .vector = .{ .bits = .swap_bytes } } },
+    .{ "simd_bitreverse", Rule{ .vector = .{ .bits = .reverse_bits } } },
+    .{ "simd_ctlz", Rule{ .vector = .{ .bits = .leading_zeros } } },
+    .{ "simd_cttz", Rule{ .vector = .{ .bits = .trailing_zeros } } },
+    .{ "simd_ctpop", Rule{ .vector = .{ .bits = .count_ones } } },
+    .{ "simd_saturating_add", Rule{ .vector = .{ .bits = .saturating_add } } },
+    .{ "simd_saturating_sub", Rule{ .vector = .{ .bits = .saturating_sub } } },
+    .{ "simd_neg", Rule{ .vector = .neg } },
+    .{ "simd_fabs", Rule{ .vector = .abs } },
+    .{ "simd_cast", Rule{ .vector = .cast } },
+    .{ "simd_as", Rule{ .vector = .cast } },
+    .{ "simd_shuffle", Rule{ .vector = .shuffle } },
+    .{ "simd_splat", Rule{ .vector = .splat } },
+    .{ "simd_extract", Rule{ .vector = .extract } },
+    .{ "simd_extract_dyn", Rule{ .vector = .extract } },
+    .{ "simd_insert", Rule{ .vector = .insert } },
+    .{ "simd_insert_dyn", Rule{ .vector = .insert } },
+    .{ "simd_select", Rule{ .vector = .select } },
+    .{ "simd_bitmask", Rule{ .vector = .bitmask } },
+    .{ "simd_reduce_add_ordered", Rule{ .vector = .{ .fold = .add_ordered } } },
+    .{ "simd_reduce_mul_ordered", Rule{ .vector = .{ .fold = .mul_ordered } } },
+    .{ "simd_reduce_add_unordered", Rule{ .vector = .{ .fold = .add } } },
+    .{ "simd_reduce_mul_unordered", Rule{ .vector = .{ .fold = .mul } } },
+    .{ "simd_reduce_and", Rule{ .vector = .{ .fold = .bit_and } } },
+    .{ "simd_reduce_or", Rule{ .vector = .{ .fold = .bit_or } } },
+    .{ "simd_reduce_xor", Rule{ .vector = .{ .fold = .bit_xor } } },
+    .{ "simd_reduce_min", Rule{ .vector = .{ .fold = .min } } },
+    .{ "simd_reduce_max", Rule{ .vector = .{ .fold = .max } } },
+    .{ "simd_reduce_all", Rule{ .vector = .{ .fold = .all } } },
+    .{ "simd_reduce_any", Rule{ .vector = .{ .fold = .any } } },
 });
 
 /// Null means an ordinary function, including an intrinsic whose library body is its definition.
@@ -137,9 +185,11 @@ pub fn find(q: anytype, d: Def) !?Rule {
 }
 
 /// The back end's own operation for this item, if a rewrite does not cover it.
-pub fn machine(ts: rust.ty.Types, rule: Rule, key: T) !?machine_ops.Binding {
+pub fn machine(queue: anytype, rule: Rule, key: T) !?machine_ops.Binding {
+    const ts = queue.ts;
     const op: machine_ops.Op = switch (rule) {
         .atomic => |kind| return .{ .atomic = try ordered(ts, kind, key) },
+        .vector => |v| return if (try vectors.native(queue, v, key)) |op| .{ .vector = op } else null,
         .caller_location => .caller_location,
         .distance => .pointer_distance,
         .volatile_load => .volatile_load,
@@ -208,7 +258,7 @@ pub const Rewrite = struct {
         };
     }
 
-    fn typeOf(r: *Rewrite, op: g.Operand) !T {
+    pub fn typeOf(r: *Rewrite, op: g.Operand) !T {
         return g.operandType(r.ts, r.locals.items, r.projections.items, op);
     }
 
@@ -216,7 +266,7 @@ pub const Rewrite = struct {
         return g.placeType(r.ts, r.locals.items, r.projections.items, p);
     }
 
-    fn extend(r: *Rewrite, p: g.Place, steps: []const g.Projection) !g.Place {
+    pub fn extend(r: *Rewrite, p: g.Place, steps: []const g.Projection) !g.Place {
         const at: u32 = @intCast(r.projections.items.len);
         try r.projections.ensureUnusedCapacity(r.a, p.path.len + steps.len);
         r.projections.appendSliceAssumeCapacity(r.projections.items[p.path.start..][0..p.path.len]);
@@ -225,7 +275,7 @@ pub const Rewrite = struct {
     }
 
     /// The operand's own place, or a new local that holds a constant.
-    fn home(r: *Rewrite, block: *g.BlockInfo, op: g.Operand) !g.Place {
+    pub fn home(r: *Rewrite, block: *g.BlockInfo, op: g.Operand) !g.Place {
         if (op != .constant) return if (op == .copy) op.copy else op.move;
         return r.temporary(block, op.constant.ty, .{ .use = op });
     }
@@ -241,7 +291,7 @@ pub const Rewrite = struct {
         return constant(r.ts, t, n);
     }
 
-    fn push(r: *Rewrite, block: *g.BlockInfo, st: g.Statement) !void {
+    pub fn push(r: *Rewrite, block: *g.BlockInfo, st: g.Statement) !void {
         const old = block.statements;
         if (old.start + old.len != r.statements.items.len) {
             const at: u32 = @intCast(r.statements.items.len);
@@ -275,7 +325,7 @@ pub const Rewrite = struct {
         const dest = try r.placeType(c.dest);
         const arity: usize = switch (rule) {
             .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance, .volatile_load, .volatile_store, .atomic => return error.InvalidIntrinsic,
-            .bits => |op| op.arity(),
+            inline .bits, .vector => |op| op.arity(),
             .fact, .check, .inhabited => 0,
             .skip => args.len,
             .read, .transmute, .use, .value_fact, .discriminant, .metadata, .assume => 1,
@@ -285,6 +335,10 @@ pub const Rewrite = struct {
         if (args.len != arity) return error.CallArity;
         const value: ?g.Rvalue = switch (rule) {
             .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance, .volatile_load, .volatile_store, .atomic => unreachable,
+            .vector => |op| {
+                try vectors.lower(r, queue, block, op, args, c.dest, dest);
+                return r.jump(block, c);
+            },
             .bits => |op| try bits.lower(r, block, op, args, generics[0].term(), dest),
             .binary => |op| .{ .binary = .{ .op = op, .lhs = args[0], .rhs = args[1] } },
             .unchecked => |op| .{ .unchecked = .{ .op = op, .lhs = args[0], .rhs = args[1] } },
@@ -400,7 +454,7 @@ pub const Rewrite = struct {
             return number(r.ts, dest, @intFromBool(try @import("../flow/drops/glue.zig").needsDrop(&solver, t)));
         }
         if (kind == .variant or kind == .variant_value) {
-            const v = try @import("../ext/comptime/members.zig").variant(r.ts, queue.q, t, .blaze_variant_representing_type) orelse return error.InvalidIntrinsic;
+            const v = try @import("../types/members.zig").variant(r.ts, queue.q, t, .blaze_variant_representing_type) orelse return error.InvalidIntrinsic;
             if (kind == .variant_value) for ((try queue.q.adt(r.ts.get(v.base).adt.def)).variants) |x| {
                 if (x.discriminant == .explicit) return error.GapExplicitDiscriminant;
             };

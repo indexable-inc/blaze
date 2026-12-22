@@ -15,7 +15,6 @@ pub const Counts = struct {
     nodes: usize = 0,
     ns: u64 = 0,
     success_ns: u64 = 0,
-    faults: std.StringArrayHashMapUnmanaged(usize) = .empty,
 
     pub fn total(self: Counts) usize {
         return self.known;
@@ -32,19 +31,6 @@ pub const Counts = struct {
     pub fn print(self: Counts, w: *std.Io.Writer, wall: u64, threads: usize) !void {
         try w.print("flow: {d} known bodies, {d} typed, {d} lowered and validated, {d} nodes, {d:.3} M nodes/s per core on successes\n", .{ self.known, self.typed, self.lowered, self.nodes, ladder.rate(self.nodes, self.success_ns) });
         try w.print("wall {d:.1} ms on {d} threads\n", .{ @as(f64, @floatFromInt(wall)) / 1e6, threads });
-    }
-
-    pub fn note(c: *Counts, keep: A, reason: S) !void {
-        return c.noteMany(keep, reason, 1);
-    }
-
-    fn noteMany(c: *Counts, keep: A, reason: S, many: usize) !void {
-        if (c.faults.getPtr(reason)) |n| n.* += many else try c.faults.put(keep, try keep.dupe(u8, reason), many);
-    }
-
-    pub fn join(c: *Counts, keep: A, part: *const Counts) !void {
-        c.add(part.*);
-        for (part.faults.keys(), part.faults.values()) |key, n| try c.noteMany(keep, key, n);
     }
 
     pub fn lower(c: *Counts, a: A, ts: rust.ty.Types, q: *rust.session.Database.Worker, cache: *rust.flow.Cache, d: rust.ids.Def, h: *const rust.hir.Body, t: *const rust.typed.Typed) !?S {

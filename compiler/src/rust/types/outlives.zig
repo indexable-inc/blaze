@@ -10,9 +10,22 @@ const Def = @import("../ids.zig").Def;
 const Expr = @import("../body/hir.zig").Expr;
 const Term = ty.Term;
 
-/// `predicate` indexes `declared(q, def)`; null: the impl's header wants
-/// `subject` to be `'static`. Null `at`: found inside a proof.
-pub const Owed = struct { at: ?Expr = null, def: Def, predicate: ?u32, args: ty.List, subject: Term = .err };
+/// What a body has to show about lifetimes that it erased.
+pub const Need = union(enum) {
+    /// Indexes `declared(q, def)`.
+    predicate: u32,
+    /// The header of impl `def` wants `subject` to be `'static`.
+    header,
+    /// A trait or projection predicate that holds when its lifetimes agree.
+    /// Everything erased, `def` is none.
+    goal: Term,
+    /// The result type of fn `def` is well formed, which its inputs do not say.
+    result,
+};
+
+/// Null `at`: found inside a proof. `open`: nothing is owed if inference
+/// gives `goal` no lifetime.
+pub const Owed = struct { at: ?Expr = null, def: Def, need: Need, args: ty.List, subject: Term = .err, open: bool = false };
 
 pub fn is(ts: ty.Types, pred: Term) bool {
     return switch (ts.tag(pred)) {
@@ -24,6 +37,43 @@ pub fn is(ts: ty.Types, pred: Term) bool {
 pub fn declared(q: anytype, def: Def) ![]const ty.Pred {
     return if (q.kind(def) == .opaque_type) q.itemBounds(def) else q.predicates(def);
 }
+
+pub fn mentions(ts: ty.Types, t: Term) bool {
+    const f = ts.flags(t);
+    return f.has_region or f.has_hidden;
+}
+
+/// A goal as the records name it.
+pub fn key(ts: ty.Types, goal: Term) !Term {
+    var k = ts.get(try fold.erase(ts, goal));
+    if (k == .is_trait) k.is_trait.constness = .not;
+    return ts.make(k);
+}
+
+/// Same answer for every lifetime.
+pub fn indifferent(lang: anytype) bool {
+    return switch (lang orelse return false) {
+        .sized, .meta_sized, .pointee_sized, .freeze, .destruct, .tuple_trait, .fn_ptr_trait, .discriminant_kind, .pointee_trait, .transmute_trait => true,
+        else => false,
+    };
+}
+
+/// An impl header that fixes a lifetime, or names one twice.
+pub const Repeats = struct {
+    ts: ty.Types,
+    seen: std.AutoHashMapUnmanaged(Term, void) = .empty,
+    sensitive: bool = false,
+    pub fn visit(w: *Repeats, t: Term) anyerror!Term {
+        switch (w.ts.tag(t)) {
+            .re_static => w.sensitive = true,
+            .re_param, .param => if ((try w.seen.getOrPut(w.ts.allocator(), t)).found_existing) {
+                w.sensitive = true;
+            },
+            else => return fold.mapChildren(w.ts, t, w),
+        }
+        return t;
+    }
+};
 
 /// `open`: an inference variable still hides the answer.
 pub const Verdict = enum { proved, open, owed };
@@ -139,12 +189,8 @@ pub fn Evidence(comptime Q: type, comptime fields: bool) type {
             defer w.depth -= 1;
             switch (w.ts.get(t)) {
                 .ref => |r| {
-                    const subject, const bound = switch (w.ts.get(w.pred)) {
-                        .outlives_ty => |p| .{ p.ty, p.region },
-                        .outlives_region => |p| .{ p.a, p.b },
-                        else => return error.UnsupportedPredicate,
-                    };
-                    if (r.region == bound and try component(w.ts, r.ty, subject, 0)) w.found = true;
+                    const x = try read(w.ts, w.pred);
+                    if (!x.binder and r.region == x.bound and try component(w.ts, r.ty, x.subject, 0)) w.found = true;
                 },
                 .adt => |x| {
                     for (try w.q.predicates(x.def)) |p| {
@@ -164,6 +210,89 @@ pub fn Evidence(comptime Q: type, comptime fields: bool) type {
             }
             return fold.mapChildren(w.ts, t, w);
         }
+    };
+}
+
+pub const Bound = struct { subject: Term, bound: Term };
+/// What the result type of fn `def` needs to be well formed and its inputs do
+/// not say, in the terms of its signature. Lifetimes that the signature binds stay bound.
+pub fn formed(ts: ty.Types, q: anytype, def: Def, comptime fields: bool) ![]const Bound {
+    const sig = try q.signature(def);
+    const tys = ts.items(ts.get(sig.sig).sig.tys);
+    const output = tys[tys.len - 1].term();
+    if (!holds(ts, output)) return &.{};
+    var walk: Formed(@TypeOf(q), fields) = .{ .ts = ts, .q = q };
+    defer walk.seen.deinit(ts.allocator());
+    defer walk.found.deinit(ts.allocator());
+    _ = try walk.visit(output);
+    var kept: std.ArrayList(Bound) = .empty;
+    for (walk.found.keys()) |b| {
+        const subject = try fold.shift(ts, b.subject, 1);
+        const bound = try fold.shift(ts, b.bound, 1);
+        const pred = try ts.make(if (ty.isRegion(ts.tag(subject)))
+            .{ .outlives_region = .{ .regions = 0, .a = subject, .b = bound } }
+        else
+            .{ .outlives_ty = .{ .regions = 0, .ty = subject, .region = bound } });
+        if (!try implied(ts, q, def, pred, fields)) try kept.append(ts.allocator(), b);
+    }
+    return kept.toOwnedSlice(ts.allocator());
+}
+
+fn holds(ts: ty.Types, t: Term) bool {
+    const f = ts.flags(t);
+    return f.has_region or f.has_param;
+}
+
+fn Formed(comptime Q: type, comptime fields: bool) type {
+    return struct {
+        ts: ty.Types,
+        q: Q,
+        found: std.array_hash_map.Auto(Bound, void) = .empty,
+        seen: std.AutoHashMapUnmanaged(Term, void) = .empty,
+        depth: u32 = 0,
+
+        pub fn visit(w: *@This(), t: Term) anyerror!Term {
+            if (!holds(w.ts, t)) return t;
+            if ((try w.seen.getOrPut(w.ts.allocator(), t)).found_existing) return t;
+            if (w.depth == 128) return error.FoldOverflow;
+            w.depth += 1;
+            defer w.depth -= 1;
+            switch (w.ts.get(t)) {
+                .ref => |r| try w.need(r.ty, r.region),
+                .adt => |x| {
+                    for (try w.q.predicates(x.def)) |p| if (is(w.ts, p)) {
+                        const i = try instance(w.ts, p, x.args);
+                        if (!i.binder) try w.need(i.subject, i.bound);
+                    };
+                    // Only a bound of `'static` has to be written.
+                    if (fields and w.ts.items(x.args).len > 1 and w.ts.flags(x.args).has_region) for ((try w.q.adt(x.def)).variants) |variant| {
+                        for (variant.fields) |f| _ = try w.visit(try fold.subst(w.ts, try w.q.typeOf(f), x.args));
+                    };
+                },
+                .alias, .fn_ptr, .dynamic => return t,
+                else => {},
+            }
+            return fold.mapChildren(w.ts, t, w);
+        }
+        /// `t: 'r` for each part of `t` that can hold a loan.
+        fn need(w: *@This(), t: Term, r: Term) !void {
+            var parts: Parts = .{ .w = w, .r = r };
+            _ = try parts.visit(t);
+        }
+        const Parts = struct {
+            w: *Self,
+            r: Term,
+            const Self = Formed(Q, fields);
+            pub fn visit(p: *Parts, t: Term) anyerror!Term {
+                if (!holds(p.w.ts, t) or t == Term.re_static or t == p.r) return t;
+                switch (p.w.ts.tag(t)) {
+                    .param, .re_param, .re_bound, .alias, .dynamic, .fn_ptr => try p.w.found.put(p.w.ts.allocator(), .{ .subject = t, .bound = p.r }, {}),
+                    .ct_param => {},
+                    else => return fold.mapChildren(p.w.ts, t, p),
+                }
+                return t;
+            }
+        };
     };
 }
 
@@ -213,12 +342,19 @@ pub const Permanent = struct {
 };
 
 /// What a declared predicate says about these arguments.
-pub fn instance(ts: ty.Types, pred: Term, args: ty.List) !struct { subject: Term, bound: Term, binder: bool } {
-    return switch (ts.get(try fold.subst(ts, pred, args))) {
-        .outlives_ty => |p| .{ .subject = p.ty, .bound = p.region, .binder = p.regions != 0 },
-        .outlives_region => |p| .{ .subject = p.a, .bound = p.b, .binder = p.regions != 0 },
-        else => error.UnsupportedPredicate,
+pub fn instance(ts: ty.Types, pred: Term, args: ty.List) !Said {
+    return read(ts, try fold.subst(ts, pred, args));
+}
+const Said = struct { subject: Term, bound: Term, binder: bool };
+fn read(ts: ty.Types, pred: Term) !Said {
+    const subject, const bound, const regions = switch (ts.get(pred)) {
+        .outlives_ty => |p| .{ p.ty, p.region, p.regions },
+        .outlives_region => |p| .{ p.a, p.b, p.regions },
+        else => return error.UnsupportedPredicate,
     };
+    if (regions != 0) return .{ .subject = subject, .bound = bound, .binder = true };
+    // A binder that binds nothing still shifts what is bound outside of it.
+    return .{ .subject = try fold.open(ts, subject, .no_args), .bound = try fold.open(ts, bound, .no_args), .binder = false };
 }
 
 test "rust.body a declared 'static matches erased types and is owed" {
@@ -247,7 +383,7 @@ fn expectOwed(decl: []const u8, cases: []const Case) !void {
         errdefer std.debug.print("{s}\n", .{case.source});
         var buf: [4096]u8 = undefined;
         const text = try std.fmt.bufPrint(&buf, "{s}{s}", .{ case.source, decl });
-        try std.testing.expectEqual(case.owed, try @import("solve/source_test.zig").owes(text, !case.sound));
+        try std.testing.expectEqual(case.owed, try @import("../tests/solve.zig").owes(text, !case.sound));
     }
 }
 

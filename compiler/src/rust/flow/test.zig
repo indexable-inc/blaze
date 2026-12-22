@@ -238,6 +238,27 @@ test "rust.flow parameters copy through supertraits" {
         .{ " fn f<T:N>(x:&T::V)->T::V {*x} trait N{type V:M;} trait M:C{}", 0 },
         .{ " fn f<T:N<V=u8>>(x:&T::V)->u8 {*x} trait N{type V;}", 0 },
         .{ " fn f<T:N>(x:&R<T>)->R<T> {*x} trait N:C{} struct R<T>(T); impl<T:C> C for R<T>{}", 0 },
+        .{ " fn f<T:N>(x:&O<T::V>)->O<T::V> {*x} trait N{type V:C;} enum O<T>{A(T),B} impl<T:C> C for O<T>{}", 0 },
+        .{ " fn f<T:N>(x:&O<T::V>)->O<T::V> {*x} trait N{type V;} enum O<T>{A(T),B} impl<T:C> C for O<T>{}", 507 },
+        .{ " fn f<T:N>(x:O<T::V>)->(O<T::V>,O<T::V>) {(x,x)} trait N{type V;} enum O<T>{A(T),B}", 382 },
+        .{ " fn f<T:N>(mut i:T)->i32 {match i.next() {O::A(_)=>1,O::B=>0}} trait N{type V; fn next(&mut self)->O<Self::V>;} enum O<T>{A(T),B}", 0 },
+        .{ " trait N:S{type V; fn f(mut self)->O<Self::V>{let x=self.next(); x} fn next(&mut self)->O<Self::V>;} enum O<T>{A(T),B}", 0 },
+    });
+}
+
+test "rust.flow a scrutinee is a place that only a binding moves from" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<T>(x:&O<T>)->bool {match *x {O::A(_)=>true,O::B=>false}} enum O<T>{A(T),B}", 0 },
+        .{ "fn f<T>(x:&O<T>)->O<&T> {match *x {O::A(ref y)=>O::A(y),O::B=>O::B}} enum O<T>{A(T),B}", 0 },
+        .{ "fn f<T>(x:&mut O<T>)->O<&mut T> {match *x {O::A(ref mut y)=>O::A(y),O::B=>O::B}} enum O<T>{A(T),B}", 0 },
+        .{ "fn f<T>(x:&O<T>)->bool {if let O::A(_)=*x {true} else {false}} enum O<T>{A(T),B}", 0 },
+        .{ "fn f<T>(x:&O<T>)->O<T> {match *x {O::A(y)=>O::A(y),O::B=>O::B}} enum O<T>{A(T),B}", 507 },
+        .{ "fn f<T>(x:&(T,i32))->i32 {let (_,n)=*x; n}", 0 },
+        .{ "fn f<T>(x:&(T,i32))->T {let (t,_)=*x; t}", 507 },
+        .{ "fn f<T>(x:&[O<T>],i:usize)->bool {match x[i] {O::A(_)=>true,O::B=>false}} enum O<T>{A(T),B}", 0 },
+        .{ "fn f(x:&[i32])->i32 {match *x {[a,..]=>a,_=>0}}", 0 },
+        .{ "fn f<T>(x:O<T>,n:i32)->i32 {match x {O::A(_) if n==1=>1,O::A(ref y) if n==2=>{y;2},_=>0}} enum O<T>{A(T),B}", 0 },
+        .{ "fn f<T>(x:T)->T {match x {y=>y}}", 0 },
     });
 }
 
@@ -525,6 +546,7 @@ test "rust.flow typed bodies including 4711 continue and 4498 impl outlives" {
         .{ "fn f(x:i32)->i32 {let _n=2.5f32; x}", 0 },
         .{ "fn f(x:i32)->i32 {let _p=&x as *const i32; x}", 0 },
         .{ "fn f(x:Own)->Own {let take=move || x; take()} struct Own(i32);", 0 },
+        .{ "fn f()->O<&'static i32> {O::N::<&'static i32>} enum O<T>{N,Y(T)}", 0 },
         .{ "fn f(x:Own)->Own {let take=move || x; take(); take()} struct Own(i32);", 382 },
         .{ "fn f(t:(i32,i32))->i32 {let add=|x:i32| x+t.1; add(2)}", 0 },
         .{ "fn f(mut x:i32)->i32 {let mut inc=|| {x+=1;}; inc(); x}", 0 },
@@ -542,10 +564,13 @@ const Lowered = struct { checked: typed.Typed, children: []const @import("graph.
 
 /// Runs the first function of a source, or the first method of a leading impl or trait, through flow.
 pub fn lowered(a: A, ts: ty.Types, symbols: anytype, text: []const u8) !Lowered {
+    return loweredIn(.rust2024, a, ts, symbols, text);
+}
+fn loweredIn(edition: @import("../ids.zig").Edition, a: A, ts: ty.Types, symbols: anytype, text: []const u8) !Lowered {
     const rust = @import("../mod.zig");
     Input.source = text;
     const names = try a.create(rust.names.Crate);
-    names.* = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "sample", .file = "flow.rs", .read = Input.read, .edition = .rust2024 });
+    names.* = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "sample", .file = "flow.rs", .read = Input.read, .edition = edition });
     try t.expectEqual(0, names.faults().len);
     var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{names}, &.{names.rows.len}, 1);
     var q = db.worker(a, 0);
@@ -555,14 +580,14 @@ pub fn lowered(a: A, ts: ty.Types, symbols: anytype, text: []const u8) !Lowered 
         if (q.kind(child) == .assoc_fn) break child;
     } else return error.MissingMethod else item;
     const h = try rust.body.lower(a, names, owner, symbols);
-    const checked = try rust.body.check(a, ts, &q, &h, .rust2024);
+    const checked = try rust.body.check(a, ts, &q, &h, edition);
     try t.expectEqual(0, checked.faults.len);
     var children: std.ArrayList(rust.graph.Body) = .empty;
     const sig = try q.signature(h.owner);
     const terms = ts.items(ts.get(sig.sig).sig.tys);
     const output = try rust.types.fold.erase(ts, terms[terms.len - 1].term());
     var cache: flow.Cache = .{};
-    const out = flow.family(a, ts, &q, &cache, &h, &checked, output, .rust2024, true, &children);
+    const out = flow.family(a, ts, &q, &cache, &h, &checked, output, edition, true, &children);
     return .{ .checked = checked, .children = children.items, .out = out };
 }
 
@@ -571,6 +596,54 @@ pub fn single(a: A, text: []const u8) !Lowered {
     const symbols = try a.create(@import("../mod.zig").names.Symbols);
     try symbols.init(a);
     return lowered(a, try types(a), symbols, text);
+}
+
+test "rust.flow tail temporaries outlive the locals of their block before edition 2024" {
+    const items = " #[lang=\"sized\"] trait S {} #[lang=\"copy\"] trait C {} #[lang=\"drop\"] trait D {fn release(&mut self);}" ++
+        " struct Own(i32); impl D for Own {fn release(&mut self){}} struct Held(i32); impl D for Held {fn release(&mut self){}}" ++
+        " fn both(x:&Own,y:&Held)->i32{0}";
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const symbols = try a.create(@import("../mod.zig").names.Symbols);
+    try symbols.init(a);
+    const ts = try types(a);
+    // Compiled by rustc 1.102, 2021 drops Own first and 2024 drops Held first.
+    for ([_]@import("../ids.zig").Edition{ .rust2021, .rust2024 }) |edition| {
+        const b = (try (try loweredIn(edition, a, ts, symbols, "fn f()->i32{let x=Own(1); both(&x,&Held(2))}" ++ items)).out).body;
+        const order = try releases(ts, &b, null);
+        try t.expectEqual(edition == .rust2021, order.defs[0] < order.defs[1]);
+        // The second value is still owned when the first destructor panics.
+        const rest = try releases(ts, &b, order.unwind.cleanup);
+        try t.expectEqual(order.defs[1], rest.defs[0]);
+    }
+}
+
+/// The destructors called on the way from one block, and where the first
+/// unwinds to. Drop flags are set exactly from the one call of two arguments on.
+fn releases(ts: ty.Types, b: *const g.Body, from: ?g.Block) !struct { defs: [2]u32, unwind: g.Unwind } {
+    var defs: [2]u32 = @splat(0);
+    var unwind: g.Unwind = .resume_;
+    var n: usize = 0;
+    var live = from != null;
+    var at: g.Block = from orelse .entry;
+    for (0..b.blocks.len + 1) |_| switch (b.blocks[@backingInt(at)].terminator) {
+        .goto => |next| at = next,
+        .drop => |d| at = d.target,
+        .switch_int => |v| at = if (live) b.targets[v.targets.start].block else v.otherwise.?,
+        .call => |c| {
+            at = c.target.?;
+            if (c.args.len == 2) {
+                live = true;
+                continue;
+            }
+            if (n == 0) unwind = c.unwind;
+            defs[n] = ts.get(c.callee.constant.ty).fn_def.def.raw();
+            n += 1;
+        },
+        else => return .{ .defs = defs, .unwind = unwind },
+    };
+    return error.CyclicDrops;
 }
 
 fn sources(comptime execute: bool, cases: anytype) !void {

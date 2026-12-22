@@ -10,7 +10,7 @@ pub const build = @import("build/mod.zig").build;
 pub const validate = @import("validate.zig").validate;
 pub const Destructors = @import("build/facts.zig").Destructors;
 pub const Fault = @import("fault.zig").Fault;
-const safe = @import("../ext/safe/mod.zig");
+const safe = @import("range/mod.zig");
 /// Answers of the trait solver. One thread keeps it for all of its bodies.
 pub const Cache = @import("../types/mod.zig").solve.Cache;
 const Paid = @import("check/constrain.zig").Paid;
@@ -29,15 +29,16 @@ pub fn family(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: 
     const out = try members(a, ts, q, cache, h, t, declared, edition, checks, children, if (t.outlives.len == 0) null else &paid);
     if (out == .fault) return out;
     for (t.outlives) |o| {
-        if (paid.contains(.{ .def = o.def, .predicate = o.predicate, .args = o.args })) continue;
+        if (paid.contains(.{ .def = o.def, .need = o.need, .args = o.args })) continue;
         // An instance of a body can leave projections that the constraints resolve.
         const types = @import("../types/mod.zig");
         var table = types.infer.Table.init(a, ts);
         table.erased = true;
         var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, cache, .no_args);
         var args = o.args;
-        const status = (try solver.normalize(&args)).status;
-        if (status != .yes or !paid.contains(.{ .def = o.def, .predicate = o.predicate, .args = args })) return error.GapOutlives;
+        var need = o.need;
+        const status = (try solver.normalize(if (need == .goal) &need.goal else &args)).status;
+        if (status != .yes or !paid.contains(.{ .def = o.def, .need = need, .args = args })) return error.GapOutlives;
     }
     return out;
 }
@@ -85,9 +86,9 @@ pub fn lower(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body) !Result {
 }
 pub fn finish(a: std.mem.Allocator, ts: ty.Types, built: *const g.Body, q: anytype, facts: @import("build/facts.zig").Facts) !Result {
     try validate(built);
-    const plan = try @import("../ext/effects/linear.zig").plan(a, ts, built, facts);
-    if (try @import("check/init.zig").check(a, built, plan)) |f| return .{ .fault = f };
-    const settled = try @import("../ext/effects/teardown.zig").settle(a, built, plan.reached);
+    const plan = try @import("linear.zig").plan(a, ts, built, facts);
+    if (try @import("check/init.zig").check(a, ts, built, plan)) |f| return .{ .fault = f };
+    const settled = try @import("teardown.zig").settle(a, built, plan.reached);
     const b = &settled;
     for (b.statements, b.statement_origins) |st, o| {
         if (st != .assign or st.assign.place.path.len == 0) continue;
@@ -142,7 +143,7 @@ pub fn finish(a: std.mem.Allocator, ts: ty.Types, built: *const g.Body, q: anyty
     if (comptime @TypeOf(q) == @TypeOf(null)) {
         if (b.annotations.len != 0) return error.GapRegionSignature;
     }
-    const body = try @import("drops/mod.zig").elaborateWithFacts(a, ts, b, facts);
+    const body = try @import("drops/mod.zig").elaborate(a, ts, q, b, facts);
     try validate(&body);
     if (facts.context != null or facts.generator) return .{ .body = body };
     if (body.phase == .checked) return .{ .body = try coroutine.transform(a, ts, &body) };
@@ -155,7 +156,7 @@ pub fn finish(a: std.mem.Allocator, ts: ty.Types, built: *const g.Body, q: anyty
 }
 test {
     _ = @import("test.zig");
-    _ = @import("../ext/types/unions_flow.zig");
+    _ = @import("unions.zig");
     _ = @import("drops/coroutine.zig");
 }
 

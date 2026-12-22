@@ -71,7 +71,7 @@ fn Reveal(comptime C: type) type {
             try c.hidden.append(c.a, .{ .def = a.def, .ty = hidden });
             for (try c.q.itemBounds(a.def), 0..) |bound, i| {
                 if (@import("../../types/outlives.zig").is(c.ts, bound)) {
-                    try c.table.owed.append(c.table.a, .{ .at = c.b.value, .def = a.def, .predicate = @intCast(i), .args = a.args });
+                    try c.table.owed.append(c.table.a, .{ .at = c.b.value, .def = a.def, .need = .{ .predicate = @intCast(i) }, .args = a.args });
                     continue;
                 }
                 const p = try fold.eraseFree(c.ts, try fold.subst(c.ts, bound, a.args));

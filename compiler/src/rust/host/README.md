@@ -84,4 +84,7 @@ source and header content in artifact identity. The native tool has no live subp
 `zig build host-scripts && zig-out/bin/blaze-ladder-dev --scripts ~/.blaze/corpus` compiles and runs
 the scripts of the top 300 (`--all`: 5,000) into `<corpus>/host/`; the ladder then replays them and
 never runs one. A script it cannot run is refused by name and its crate keeps `gap: build outputs`.
+Each distinct script compiles once, two at a time, first what most crates wait for; a script whose
+dependencies need other outputs waits for a later wave. Scripts that cannot see their own package
+share one package identity, so the older compiler does not prove the library again (30 s) for each.
 Rerun after the compiler changes: probe answers belong to one compiler digest.

@@ -141,6 +141,50 @@ pub fn compare(c: anytype, x: ssa.Inst) !?enc.Cond {
     return cc;
 }
 
+/// `op xmm0, xmm1`, without ModRM.
+fn lanewise(op: ssa.VectorOp) []const u8 {
+    return switch (op) {
+        .vor128 => "\x66\x0f\xeb",
+        .vadd_u8x16 => "\x66\x0f\xfc",
+        .vadd_u16x8 => "\x66\x0f\xfd",
+        .vsub_u8x16 => "\x66\x0f\xf8",
+        .vsub_u16x8 => "\x66\x0f\xf9",
+        .vsub_u32x4 => "\x66\x0f\xfa",
+        .vsub_u64x2 => "\x66\x0f\xfb",
+        .vmul_u16x8 => "\x66\x0f\xd5",
+        .veq_u8x16 => "\x66\x0f\x74",
+        .veq_u16x8 => "\x66\x0f\x75",
+        .veq_u32x4 => "\x66\x0f\x76",
+        .vgt_i8x16 => "\x66\x0f\x64",
+        .vgt_i16x8 => "\x66\x0f\x65",
+        .vgt_i32x4 => "\x66\x0f\x66",
+        .vqadd_u8x16 => "\x66\x0f\xdc",
+        .vqadd_u16x8 => "\x66\x0f\xdd",
+        .vqadd_i8x16 => "\x66\x0f\xec",
+        .vqadd_i16x8 => "\x66\x0f\xed",
+        .vqsub_u8x16 => "\x66\x0f\xd8",
+        .vqsub_u16x8 => "\x66\x0f\xd9",
+        .vqsub_i8x16 => "\x66\x0f\xe8",
+        .vqsub_i16x8 => "\x66\x0f\xe9",
+        .vadd_f32x4 => "\x0f\x58",
+        .vsub_f32x4 => "\x0f\x5c",
+        .vsub_f64x2 => "\x66\x0f\x5c",
+        .vmul_f32x4 => "\x0f\x59",
+        .vmul_f64x2 => "\x66\x0f\x59",
+        .vdiv_f32x4 => "\x0f\x5e",
+        .vdiv_f64x2 => "\x66\x0f\x5e",
+        .vlow_u8x16 => "\x66\x0f\x60",
+        .vlow_u16x8 => "\x66\x0f\x61",
+        .vlow_u32x4 => "\x66\x0f\x62",
+        .vlow_u64x2 => "\x66\x0f\x6c",
+        .vhigh_u8x16 => "\x66\x0f\x68",
+        .vhigh_u16x8 => "\x66\x0f\x69",
+        .vhigh_u32x4 => "\x66\x0f\x6a",
+        .vhigh_u64x2 => "\x66\x0f\x6d",
+        else => unreachable,
+    };
+}
+
 /// Unaligned 128-bit slots. Load all inputs before storing so the result
 /// may alias either source. XMM0..3 are volatile on SysV and Win64.
 pub fn vector(c: anytype, op: ssa.VectorOp, args: []const u32) !void {
@@ -203,7 +247,14 @@ pub fn vector(c: anytype, op: ssa.VectorOp, args: []const u32) !void {
                 else => unreachable,
             });
         },
-        else => return error.UnsupportedOp,
+        else => {
+            if (!op.lanewise()) return error.UnsupportedOp;
+            try b.appendSlice(a, "\xf3\x0f\x6f\x00");
+            try c.read(args[1], .rax);
+            try b.appendSlice(a, "\xf3\x0f\x6f\x08");
+            try b.appendSlice(a, lanewise(op));
+            try b.append(a, 0xc1);
+        },
     }
     try c.read(args[count - 1], .rax);
     try b.appendSlice(a, "\xf3\x0f\x7f\x00");

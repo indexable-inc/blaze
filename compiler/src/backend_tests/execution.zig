@@ -66,7 +66,7 @@ test "JIT acquire/release, atomic RMW and CAS under contention" {
         }
         try testing.expectEqual(order.len, next);
     }
-    var compiled = try aarch64.compileModule(allocator, &mod, .native);
+    var compiled = try aarch64.compileModule(allocator, &mod, .native, .native());
     defer compiled.deinit(allocator);
     try fixture.requireArmJit();
     var arena = try jit.JitArena.load(allocator, &compiled);
@@ -351,7 +351,7 @@ test "3. Live MAP_JIT execution: grep-matcher ByteSet 256-bit stack bitset + mem
     _ = try opt.optimizeModule(allocator, &mod);
     try opt.validateModule(allocator, &mod);
 
-    var compiled = try aarch64.compileModule(allocator, &mod, .native);
+    var compiled = try aarch64.compileModule(allocator, &mod, .native, .native());
     defer compiled.deinit(allocator);
 
     try fixture.requireArmJit();
@@ -407,7 +407,7 @@ test "native loop spills cold outer values but keeps the hot recurrence in regis
     try b.ret(result);
     const id = try mod.addFunction(a, try b.finish());
     try opt.validateModule(a, &mod);
-    var native = try aarch64.compileModule(a, &mod, .native);
+    var native = try aarch64.compileModule(a, &mod, .native, .native());
     defer native.deinit(a);
     const words = native.words.items;
     // The sole backward B delimits the complete header, body and phi copies.
