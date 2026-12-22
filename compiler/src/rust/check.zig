@@ -252,6 +252,22 @@ const Lane = struct {
 };
 const check = @This();
 
+/// Called now and then while bodies are checked. No question runs then, and of each crate with a checked body, all are.
+pub const Pause = struct {
+    of: *anyopaque,
+    call: *const fn (*anyopaque) void,
+
+    /// The lanes wait for each other at a pause, which costs little beside this many bodies.
+    const bodies_between = 2048;
+
+    /// Where the crate ends in which the next pause is due. `defs` go crate by crate.
+    fn after(defs_: []const Def, start: usize) usize {
+        var end = @min(defs_.len, start + bodies_between);
+        while (end < defs_.len and defs_[end].crate == defs_[end - 1].crate) end += 1;
+        return end;
+    }
+};
+
 const Shared = struct {
     db: *Database,
     lanes: []Lane,
@@ -291,13 +307,13 @@ const Shared = struct {
 /// A crate with a name that does not resolve is not checked further, nor is one that uses it: what
 /// followed would only repeat it.
 /// `depth` is `.graph` when code is made next. With `past`, only what reads something that changed since the last check is asked again. The report is the same.
-pub fn program(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past: ?*reuse.Past, depth: Depth) !Report {
-    return either(a, backing, db, roots, team, past, null, depth);
+pub fn program(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past: ?*reuse.Past, depth: Depth, pause: ?Pause) !Report {
+    return either(a, backing, db, roots, team, past, null, depth, pause);
 }
 
 /// The same report for a program that found nothing wrong before an edit of bodies.
 pub fn edited(a: A, backing: A, db: *Database, roots: []const Root, team: Team, edit: reuse.Edit, depth: Depth) !Report {
-    return either(a, backing, db, roots, team, null, edit, depth);
+    return either(a, backing, db, roots, team, null, edit, depth, null);
 }
 
 /// What a check of `db` that found nothing leaves to `edited`, and `report` is what it said. Null when it did not compare
@@ -323,7 +339,7 @@ pub fn base(a: A, backing: A, db: *const Database, past: *const reuse.Past, repo
     return out;
 }
 
-fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past: ?*reuse.Past, edit: ?reuse.Edit, depth: Depth) !Report {
+fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past: ?*reuse.Past, edit: ?reuse.Edit, depth: Depth, pause: ?Pause) !Report {
     var out: std.ArrayList(Fault) = .empty;
     const states = try a.alloc(struct { root: bool = false, whole: bool = true, open: bool = true, lost: bool = false }, db.crates.len);
     @memset(states, .{});
@@ -485,7 +501,16 @@ fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past
             if (wide) l.cache.wide = try .create(a);
             if (keeping) l.cache.sources = try .create(a, if (wide) .wide else .small);
         };
-        if (ask != .rule or db.indexed) team.each(shared.defs.len, &shared, func);
+        const whole = shared.defs;
+        defer shared.defs = whole;
+        var start: usize = 0;
+        while (start != whole.len and (ask != .rule or db.indexed)) {
+            const end = if (ask == .body and pause != null) Pause.after(whole, start) else whole.len;
+            shared.defs = whole[start..end];
+            team.each(shared.defs.len, &shared, func);
+            start = end;
+            if (start != whole.len) pause.?.call(pause.?.of);
+        }
     }
     if (kept) |*k| {
         const all_reads = try a.alloc(*const reads.Reads, lanes.len);
@@ -583,4 +608,19 @@ fn flowCodes(a: A, code: @import("flow/fault.zig").Code) A.Error![]const u16 {
         .lifetime => &.{ lifetime, 521, 621, 700, 310, 309 },
         else => a.dupe(u16, &.{@backingInt(code)}),
     };
+}
+
+test "rust.check a check pauses only where a crate ends" {
+    const t = std.testing;
+    var defs_: [3 * Pause.bodies_between]Def = undefined;
+    // The first ends early, the second goes past the place where a pause is due, and the last two are small.
+    const ends = [_]usize{ 5, Pause.bodies_between + 9, Pause.bodies_between + 12, defs_.len };
+    var crate: u32 = 0;
+    for (&defs_, 0..) |*d, i| {
+        crate += @intFromBool(i == ends[crate]);
+        d.* = try .init(@fromBackingInt(crate), @intCast(i));
+    }
+    try t.expectEqual(ends[1], Pause.after(&defs_, 0));
+    try t.expectEqual(ends[3], Pause.after(&defs_, ends[1]));
+    try t.expectEqual(3, Pause.after(defs_[0..3], 0));
 }

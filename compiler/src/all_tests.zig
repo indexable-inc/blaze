@@ -130,6 +130,7 @@ comptime {
     _ = @import("rust/body/lower/sugar.zig");
     _ = @import("rust/body/passes/mod.zig");
     _ = @import("rust/body/passes/product.zig");
+    _ = @import("rust/check.zig");
     _ = @import("rust/code/arrays.zig");
     _ = @import("rust/code/atomic_test.zig");
     _ = @import("rust/code/bench.zig");

@@ -121,10 +121,11 @@ pub fn compare(s: *Store, a: A, backing: A, p: *Package, name: S, first: usize, 
         var coverage: mono.Coverage = .{ .root = root.options.id, .digests = &run.digests };
         var out: mono.Product = .{ .bytes = root.bytes, .target = try @import("code.zig").convention(target) };
         // As `blaze build` does: check everything, leave memory for the files, then make code. The others check on demand.
-        const settled: Bodies.Kept = if (i == 1) blk: {
-            checked = (try verdicts.judge(arena.allocator(), backing, s.io, &db, try p.crates(a), &p.plan, p.keys, null, null, team, .graph)).status();
-            break :blk try bodies.?.settle(backing, team);
-        } else .{};
+        if (i == 1) {
+            var relief: Bodies.Relief = .{ .b = &bodies.?, .backing = backing, .team = team };
+            checked = (try verdicts.judge(arena.allocator(), backing, s.io, &db, try p.crates(a), &p.plan, p.keys, null, null, team, .graph, relief.pause())).status();
+            _ = try bodies.?.settle(backing, team);
+        }
         mono.fromDatabase(arena.allocator(), &db, root, team.pool, &out, .{ .backing = backing, .coverage = &coverage }) catch |err| {
             if (err == error.OutOfMemory) return err;
             run.err = err;
@@ -137,8 +138,8 @@ pub fn compare(s: *Store, a: A, backing: A, p: *Package, name: S, first: usize, 
         if (bodies) |b| {
             const kept = try b.keep(backing, team);
             if (i == 1) {
-                files = settled.files + kept.files;
-                bytes = settled.bytes + kept.bytes;
+                files = b.past.written.files;
+                bytes = b.past.written.bytes;
             } else if (kept.files != 0) refused = refused orelse error.WroteAgain;
         }
     }

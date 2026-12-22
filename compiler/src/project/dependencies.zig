@@ -176,16 +176,26 @@ pub const Dependencies = struct {
 
     /// Everything is checked. What code needs of it is read from the files from now on.
     pub fn settle(d: *const Dependencies, backing: A) !void {
-        if (d.whole) try d.pruned(backing, try d.bodies.settle(backing, d.team));
+        if (!d.whole) return;
+        _ = try d.bodies.settle(backing, d.team);
+        try d.pruned(backing);
     }
 
-    fn pruned(d: *const Dependencies, backing: A, written: Bodies.Kept) !void {
-        if (written.files != 0) try d.bodies.prune(backing, std.Io.Clock.real.now(d.place.io).nanoseconds, try @import("../store/gc.zig").volume(d.place.io, d.bodies.dir), Bodies.room);
+    /// For the pauses of the check of a program on these. Null when nothing here can be written.
+    pub fn relief(d: *const Dependencies, backing: A) ?Bodies.Relief {
+        return if (d.whole) .{ .b = &d.bodies, .backing = backing, .team = d.team } else null;
+    }
+
+    fn pruned(d: *const Dependencies, backing: A) !void {
+        if (d.bodies.past.written.files == 0) return;
+        d.bodies.past.written = .{};
+        try d.bodies.prune(backing, std.Io.Clock.real.now(d.place.io).nanoseconds, try @import("../store/gc.zig").volume(d.place.io, d.bodies.dir), Bodies.room);
     }
 
     /// `row` is that of the library, whose image has all terms and symbols by now.
     pub fn save(d: *const Dependencies, l: *const Library, strange: *?anyerror, backing: A, row: []const u64) !void {
-        try d.pruned(backing, try d.bodies.keep(backing, d.team));
+        _ = try d.bodies.keep(backing, d.team);
+        try d.pruned(backing);
         const dir = try d.place.open();
         defer dir.close(d.place.io);
         var buf: Place.Name = .{};
@@ -313,7 +323,7 @@ test "rust.mono an image of the dependencies answers as they do" {
             var from = at;
             if (l.dependencies) |d| from.contents = d.contents;
             try t.expectEqualSlices(verdicts.Key, hashed, try verdicts.keys(mem, &p.plan, p.keys, from, team));
-            const report = try checker.program(mem, t.allocator, &db, try p.crates(mem), .{ .pool = pool }, null, .flow);
+            const report = try checker.program(mem, t.allocator, &db, try p.crates(mem), .{ .pool = pool }, null, .flow, null);
             var out: std.Io.Writer.Allocating = .init(a);
             try @import("report.zig").write(mem, &out.writer, root, "app", report);
             to.* = out.written();
