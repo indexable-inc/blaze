@@ -249,3 +249,102 @@ test "rust.session shared allocation budget charges only growth and restores fai
     try t.expectEqual(1, roomy.used());
     a.free(byte);
 }
+
+const Cluster = struct {
+    key: []const u8,
+    example: []const u8,
+    sole: usize = 0,
+    crates: usize = 0,
+    faults: usize = 0,
+
+    fn before(_: void, x: Cluster, y: Cluster) bool {
+        if (x.sole != y.sole) return x.sole > y.sole;
+        if (x.crates != y.crates) return x.crates > y.crates;
+        if (x.faults != y.faults) return x.faults > y.faults;
+        return std.mem.lessThan(u8, x.key, y.key);
+    }
+};
+
+pub fn summarize(a: A, packages: []const ladder.Package, results: []ladder.Result, elapsed: u64, workers: usize, queries: bool, planned: bool, corpus: bool, exceeded: bool, top: usize, failures: bool, w: *Io.Writer) !u8 {
+    var clusters: std.StringArrayHashMapUnmanaged(Cluster) = .empty;
+    var passed: usize = 0;
+    var measured: usize = 0;
+    var sum: ladder.Result = .{};
+    for (packages, results) |pkg, *r| {
+        if (r.failed) |err| try r.count(a, if (err == error.OutOfMemory and exceeded) "CorpusMemoryLimit" else @errorName(err));
+        if (queries) {
+            r.total = r.definitions;
+            r.resolved = r.answered;
+            r.ns = r.query_ns;
+            if (r.ns == 0) r.bytes = 0;
+            if (r.answered != r.definitions and r.counts.count() == 0) try r.count(a, "unreported item failure");
+        }
+        if (failures and r.counts.count() != 0) {
+            try w.print("{s}: {d}/{d}\n", .{ pkg.root, r.resolved, r.total });
+            for (r.counts.keys(), r.counts.values()) |key, n| try w.print("  {d} {s}\n", .{ n, key });
+        }
+        sum.bytes += r.bytes;
+        sum.ns += r.ns;
+        sum.resolved += r.resolved;
+        sum.total += r.total;
+        if (r.ns != 0) measured += 1;
+        if (r.counts.count() == 0) passed += 1;
+        for (r.counts.keys(), r.counts.values()) |key, n| {
+            const e = try clusters.getOrPut(a, key);
+            if (!e.found_existing) e.value_ptr.* = .{ .key = key, .example = pkg.root };
+            e.value_ptr.faults += n;
+            e.value_ptr.crates += 1;
+            if (r.counts.count() == 1) e.value_ptr.sole += 1;
+        }
+    }
+    std.mem.sortUnstable(Cluster, clusters.values(), {}, Cluster.before);
+    if (queries) try w.print("items: {d}/{d} crates complete, {d}/{d} known definitions answered, {d} crates measured\n", .{ passed, results.len, sum.resolved, sum.total, measured }) else try w.print("names: {d}/{d} crates fully expanded and resolved, {d}/{d} paths resolved in {d} measured crates (Apple silicon, {s})\n", .{ passed, results.len, sum.resolved, sum.total, measured, if (planned) "planned features" else "explicit packages" });
+    try w.print("wall {d:.2} ms on {d} workers, {d} bytes", .{ @as(f64, @floatFromInt(elapsed)) / 1e6, workers, sum.bytes });
+    if (sum.ns != 0) {
+        const rate = @as(f64, @floatFromInt(sum.bytes)) * 1000 / @as(f64, @floatFromInt(sum.ns));
+        try w.print(", {d:.2} MB/s per core\n", .{rate});
+    } else try w.writeAll(", throughput unavailable\n");
+    if (corpus) {
+        var retries: usize = 0;
+        var unresolved: usize = 0;
+        for (results) |r| {
+            retries += @intFromBool(r.docs_retry);
+            unresolved += @intFromBool(r.compile_error);
+        }
+        try w.print("docs.rs features: {d} roots retried, {d} still blocked by compile_error\n", .{ retries, unresolved });
+        for (packages, results) |pkg, r| {
+            if (!r.compile_error and !r.docs_retry) continue;
+            const status = if (r.failed) |err| @errorName(err) else if (r.compile_error) "compile_error" else if (r.counts.count() != 0) "other faults" else "resolved";
+            try w.print("    {s} ({s}): {s}\n", .{ path.basename(pkg.root), if (r.docs_retry) "docs.rs" else "defaults", status });
+        }
+    }
+    for (clusters.values()[0..@min(top, clusters.count())]) |c| try w.print("{d} sole, {d} crates, {d} faults: {s}\n    {s}\n", .{ c.sole, c.crates, c.faults, c.key, c.example });
+    return @intFromBool(passed != results.len);
+}
+
+test "rust.names ladder groups inputs missing workspace configuration" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "b", "a" }) |name| {
+        var dir = try tmp.dir.createDirPathOpen(t.io, name, .{});
+        defer dir.close(t.io);
+        try dir.writeFile(t.io, .{
+            .sub_path = "Cargo.toml",
+            .data =
+            \\[package]
+            \\name = "x"
+            \\edition.workspace = true
+            ,
+        });
+    }
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out = Io.Writer.Allocating.init(a);
+    const base = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    try t.expectEqual(1, try ladder.run(a, t.io, &.{base}, 5, null, 1, false, false, &out.writer));
+    try t.expect(std.mem.startsWith(u8, out.written(), "names: 0/2 crates"));
+    try t.expect(std.mem.indexOf(u8, out.written(), "2 sole, 2 crates, 2 faults: WorkspaceEdition") != null);
+    try t.expect(std.mem.endsWith(u8, out.written(), "a\n"));
+}
