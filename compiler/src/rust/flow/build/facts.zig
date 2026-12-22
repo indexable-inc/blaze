@@ -216,36 +216,8 @@ fn copyBounds(facts: *Facts, a: std.mem.Allocator, ts: ty.Types, q: anytype, own
     return ts.list(preds.items);
 }
 
-/// Nobody proves yet that a written type is well formed with its lifetimes, so
-/// one whose declaration asks something of a lifetime is refused.
-fn WrittenBounds(comptime Q: type) type {
-    return struct {
-        ts: ty.Types,
-        q: Q,
-        depth: u32 = 0,
-
-        pub fn visit(w: *@This(), t: ty.Ty) anyerror!ty.Ty {
-            if (!w.ts.flags(t).has_region) return t;
-            if (w.depth == 128) return error.FoldOverflow;
-            w.depth += 1;
-            defer w.depth -= 1;
-            switch (w.ts.get(t)) {
-                .adt => |x| for (try w.q.predicates(x.def)) |p| {
-                    const pred = w.ts.get(p);
-                    if (pred == .is_trait) if (w.q.langOf(pred.is_trait.trait)) |item| if (item == .sized or item == .meta_sized or item == .pointee_sized) continue;
-                    if (w.ts.flags(try types.fold.subst(w.ts, p, x.args)).has_region) return error.GapAnnotationBounds;
-                },
-                else => {},
-            }
-            return types.fold.mapChildren(w.ts, t, w);
-        }
-    };
-}
-
 pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.solve.Cache, h: *const hir.Body, t: *const typed.Typed, output: ty.Ty) !Facts {
     var facts: Facts = .{ .cache = cache, .args = t.args, .missing_index = !q.db.indexed, .missing_copy = q.lang(.copy) == null, .missing_drop = q.lang(.drop) == null };
-    var written: WrittenBounds(@TypeOf(q)) = .{ .ts = ts, .q = q };
-    for (t.annotations) |ann| _ = try written.visit(ann.ty);
     var table = types.infer.Table.init(a, ts);
     table.erased = true;
     var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, cache, .no_args);
