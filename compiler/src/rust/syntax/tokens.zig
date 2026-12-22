@@ -52,6 +52,14 @@ pub const Tokens = struct {
             };
         }
 
+        /// Whether a token here is written so.
+        pub fn has(w: Words, s: ids.Symbol) bool {
+            return std.mem.findScalar(ids.Symbol, switch (w) {
+                .all => |x| x,
+                .few => |x| x.words.values,
+            }, s) != null;
+        }
+
         /// Those from `start`, as many as `out` has.
         pub fn copy(w: Words, out: []ids.Symbol, start: usize) void {
             for (out, start..) |*x, i| x.* = w.at(i);
