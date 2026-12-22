@@ -248,8 +248,7 @@ pub const Queue = struct {
         const f = ts.flags(result);
         if (f.has_err or f.has_infer or f.has_placeholder or f.has_param) return error.GapOpenInstance;
         if (f.has_alias) return error.GapInstanceNormalization;
-        if ((ts.tag(result) == .adt or (ts.tag(result) == .tuple and result != T.unit)) and !self.records.contains(result))
-            try self.records.put(self.a, result, try rust.code.records_api.Record.query(&self.layout, result));
+        try rust.code.records_api.remember(&self.records, self.a, &self.layout, result);
         return result;
     }
 
