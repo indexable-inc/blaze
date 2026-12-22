@@ -159,6 +159,8 @@ test "rust.mono constants and statics keep their memory from evaluation to nativ
         // Statics that point at themselves and at each other, by way of a constant and of unnamed memory.
         .{ "enum Go { To(&'static [(i32, Go); 2]), End } const BACK: &[(i32, Go); 2] = &X; static X: [(i32, Go); 2] = [(1, Go::To(&Y)), (2, Go::To(&X))]; static Y: [(i32, Go); 2] = [(3, Go::To(BACK)), (4, Go::To(&[(5, Go::To(&Y)), (6, Go::End)]))]; fn walk(at: &[(i32, Go); 2], i: usize, left: i32) -> i32 { let n = at[i].0; match left { 0 => n, _ => match at[i].1 { Go::End => n, Go::To(next) => n + 10 * walk(next, 1 - i, left - 1) } } } fn run() -> i32 { walk(&X, 0, 4) }", 54541 },
         .{ "static P: (i32, &i32) = (7, &P.0); fn run() -> i32 { *P.1 }", 7 },
+        // An array without bytes, in a record without bytes, is copied, passed, indexed and borrowed.
+        .{ "struct Z; impl Copy for Z {} struct D { at: [Z; 3] } fn own(z: [Z; 3], n: i32) -> i32 { let _y = z[2]; n } fn see(_z: &[Z; 3], n: i32) -> i32 { n } fn make() -> D { D { at: [Z, Z, Z] } } fn run() -> i32 { let d = make(); let e = D { at: d.at }; let _z = e.at[1]; own(e.at, 30) + see(&d.at, 7) }", 37 },
         .{ "static COUNT: fn(i32) -> i32 = count; fn count(n: i32) -> i32 { match n { 0 => 3, _ => COUNT(n - 1) + 1 } } fn run() -> i32 { COUNT(4) }", 7 },
         .{ "macro_rules! fold { ($($n:literal)*) => { 0 $(+ step::<$n>() * 3 + step::<{ $n + 1 }>())* } } fn step<const N: i32>() -> i32 { N } fn run() -> i32 { fold!(1 2) }", 14 },
         .{ "struct W<const M: Mode>; impl<const M: Mode> W<M> { fn get(&self) -> i32 { read(M) } } const L: Mode = Mode::Level(16); fn run() -> i32 { W::<L>.get() * 100 + W::<{ Mode::Pair(1, 2) }>.get() }", 1603 },
