@@ -93,7 +93,7 @@ fn compileKernel(a: Allocator, source: Bytes, comptime tensor: bool, flags: []co
         }
         const folded = try poly.deduplicateModule(scratch, &mod.module, .{ .roots = roots.items });
         for (bindings.items) |*b| b.callee = folded.aliases[b.callee];
-        return ane.mil.lower(a, &mod.module.functions.items[folded.aliases[0]], inputs, bindings.items);
+        return ane.mil.lowerRust(a, &mod.module.functions.items[folded.aliases[0]], inputs, bindings.items);
     }
     if (f.param_count != 1) return error.UnsupportedGpuControlFlow;
 
