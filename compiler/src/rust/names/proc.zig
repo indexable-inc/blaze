@@ -131,7 +131,7 @@ pub fn mark(c: *Crate, macro: Def) !ids.Context {
 
 pub fn function(c: *Crate, macro: Def, at: Place, args: tree.Range) !Call {
     const v = c.view(at.buffer);
-    const input = try tt.macroInput(c.work, v, @backingInt(args.start), @backingInt(args.end));
+    const input = try tt.macroInput(c.work, v, @backingInt(args.start), @backingInt(args.end), .str);
     return .{
         .macro = macro,
         .kind = .function,
@@ -170,7 +170,7 @@ pub fn attribute(c: *Crate, macro: Def, item: Place, at: Place, places: []const 
         first += 1;
         if (v.tokens.tags[first - 1] != .eq) last -= 1;
     }
-    const args = try tt.macroInput(c.work, v, first, last);
+    const args = try tt.macroInput(c.work, v, first, last, .str);
     return .{
         .macro = macro,
         .kind = .attribute,
@@ -380,7 +380,7 @@ const Writer = struct {
         try w.rows.append(a, .{ .tag = .eof, .text = .empty, .origin = w.v.origin(end) });
         const s = w.rows.slice();
         const v = try tt.index(a, w.v.symbols, .{ .tags = s.items(.tag), .text = s.items(.text), .origin = s.items(.origin), .edition = w.v.tokens.edition }, w.buffer);
-        const input = try tt.macroInput(a, v, 0, n);
+        const input = try tt.macroInput(a, v, 0, n, .str);
         return .{ .view = input.view, .first = input.start, .last = input.end };
     }
 };
