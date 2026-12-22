@@ -1,0 +1,3 @@
+//! serde_yaml = "=0.9.34"
+use serde_yaml::{Mapping, Value, from_str, to_string};
+fn main() { let v: Value = from_str("a: 1\nb:\n  - x\n  - 2.5\n  - ~\n  - {c: true, d: 'q'}\n? [k]\n: |\n  multi\n  line\ne: &x [1, 2]\nf: *x\n").unwrap(); println!("{v:?}\n{}", to_string(&v).unwrap()); println!("{:?} {:?}", v["b"][1].as_f64(), v["f"][1]); for bad in ["a: b: c", "[1, 2", "a: *y", "\t- x"] { println!("{}", from_str::<Value>(bad).unwrap_err()); } println!("{:?} {:?}", from_str::<Vec<i8>>("[1, 300]").map_err(|e| e.to_string()), from_str::<std::collections::BTreeMap<String, u32>>("z: 1\ny: 0x10")); let mut m = Mapping::new(); m.insert("k".into(), Value::from("true")); m.insert("n".into(), Value::Null); println!("{}", to_string(&m).unwrap()); }

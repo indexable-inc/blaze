@@ -1,0 +1,3 @@
+//! prost = { version = "=0.14.6", default-features = false, features = ["std"] }
+use prost::{Message, bytes::BytesMut, encoding::{decode_varint, encode_varint, encoded_len_varint}};
+fn main() { for x in [0u64, 127, 128, 300, 1 << 35, u64::MAX] { let mut b = vec![]; encode_varint(x, &mut b); println!("{b:?} {} {:?}", encoded_len_varint(x), decode_varint(&mut &b[..])); } println!("{:?} {:?}", decode_varint(&mut &[0x80u8][..]).map_err(|e| e.to_string()), "hi".to_string().encode_to_vec()); println!("{:?} {:?}", String::decode(&b"\x0a\x02hi"[..]), 5u32.encode_length_delimited_to_vec()); let mut b = BytesMut::new(); 1.5f64.encode(&mut b).unwrap(); println!("{b:?}"); }
