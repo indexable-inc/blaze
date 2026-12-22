@@ -190,6 +190,10 @@ fn target(c: anytype, path: *const h.Path) !Target {
         .lang => |item| switch (item) {
             inline else => |l| q.lang(l) orelse return error.MissingLangItem,
         },
+        .expected => blk: {
+            fixed = try @import("../../ext/safe/expected.zig").adt(c, c.b.pat_origins[@backingInt(p)], path.rest, t);
+            break :blk c.ts.get(fixed.?).adt.def;
+        },
         else => return error.QualifiedPattern,
     };
     const variant = if (q.kind(d) == .constructor) q.parent(d) orelse return error.ConstructorParent else d;

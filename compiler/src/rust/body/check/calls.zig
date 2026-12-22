@@ -495,7 +495,8 @@ fn unsized(c: anytype, t: T) !bool {
 }
 
 pub fn call(c: anytype, e: Expr, x: @FieldType(hir.Node, "call"), expected: ?T) anyerror!T {
-    var callee = try c.expr(x.callee, null);
+    const omitted = @import("../../ext/safe/expected.zig").omitted(c.b, x.callee);
+    var callee = if (omitted) try c.hinted(x.callee, expected) else try c.expr(x.callee, null);
     const mark = c.table.owed.items.len;
     defer place(c, mark, e);
     for (0..64) |_| {

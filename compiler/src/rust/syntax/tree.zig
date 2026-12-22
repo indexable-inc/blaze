@@ -152,7 +152,8 @@ pub const Node = union(enum(u8)) {
     /// Segments are `segment` nodes. `global` means a leading `::`.
     /// With `qself`, `<qself as a::b>::c` has the segments a, b, c and `trait_len` 2;
     /// `<qself>::c` has `trait_len` 0.
-    path: struct { global: enum(u32) { no, yes }, qself: Index, trait_len: u32, segments: List },
+    /// With `expected`, the type is left out: `.c` has the segment c, `.{ .. }` has none.
+    path: struct { global: enum(u32) { no, yes, expected }, qself: Index, trait_len: u32, segments: List },
     /// The name is the node's token: an identifier, `self`, `Self`, `super`, `crate`,
     /// or `$crate` as the one token `kw_crate` with the macro's context.
     segment: struct { args: Index },
