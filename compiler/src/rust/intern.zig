@@ -56,7 +56,8 @@ pub fn Interner(comptime T: type, comptime id_bits: u5, comptime known: []const 
         pub const Error = A.Error || error{NoNumbers};
         const chunk_bits = 14;
         const chunk_words = 1 << chunk_bits;
-        /// The directory is written whole by `init`, so it has no place that no id reaches.
+        /// Written whole by `init` when shared, so it has no place that no id reaches. A single one leaves it: most live
+        /// for one question, and only a term that exists is looked up.
         pub const max_chunks = 1 << (id_bits - chunk_bits);
         const shard_bits = if (sharing == .shared) 6 else 0;
         const empty = std.math.maxInt(u32);
@@ -93,7 +94,11 @@ pub fn Interner(comptime T: type, comptime id_bits: u5, comptime known: []const 
         chunks: [max_chunks]Atomic(?[*]u32) = @splat(.init(null)),
 
         pub fn init(self: *Self, a: A) A.Error!void {
-            self.* = .{ .arena = .init(a) };
+            self.arena = .init(a);
+            self.beside = if (sharing == .single) .{} else {};
+            self.next_chunk = .init(1);
+            self.shards = @splat(.{});
+            if (sharing == .shared) self.chunks = @splat(.init(null));
             errdefer self.deinit();
             for (known, 0..) |item, i| {
                 const h = hash(item);
