@@ -1846,6 +1846,14 @@ test "rust.body the default of an omitted argument chooses the impl of a path" {
     try t.end();
 }
 
+test "rust.body a goal under a binder names one variable while others stay open" {
+    var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} #[lang=\"tuple_trait\"] trait Tuple{} #[lang=\"fn_once\"] trait FnOnce<A:Tuple>{#[lang=\"fn_once_output\"] type Output; extern \"rust-call\" fn call_once(self,a:A)->Self::Output;} trait Q{type A<'a>; fn m<X>(&self,x:X,a:Self::A<'_>);} impl Q for u16{type A<'a>=(); fn m<X>(&self,x:X,a:()){}} impl<T:Q> Q for &T{type A<'a>=T::A<'a>; fn m<X>(&self,x:X,a:T::A<'_>){}} fn hint<T,X,A,F:FnOnce(&T,X,A)>(f:F)->F{f}" };
+    t.row("fn f(n:&u16){let g=hint::<u16,_,_,_>(Q::m); g(&n,1u8,())}", null);
+    t.row("fn f(n:&u16){let g=hint::<&u16,_,_,_>(Q::m); g(&n,1u8,())}", null);
+    t.row("fn f(n:&u16){let g=hint::<u16,_,_,_>(Q::m); g(&n,1u8,1u8)}", .mismatched_types);
+    try t.end();
+}
+
 test "rust.body a raw pointer cast keeps the metadata of an associated type" {
     var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} trait K{type M:?Z; type N:?Z;} struct W<T:?Z+K>(u8,T::M); struct X<T:?Z+K>(u8,T::N); struct S; impl K for S{type M=[u8]; type N=u8;}" };
     t.row("fn f<T:?Z+K>(p:*mut W<T>)->*mut T::M{p as *mut T::M}", null);
