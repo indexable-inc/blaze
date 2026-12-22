@@ -164,8 +164,7 @@ pub fn declarative(c: *Crate, d: Def, source: tt.View, raw_first: u32, raw_last:
     const scratch = c.scratch.allocator();
     const normalized = try tt.macroInput(scratch, source, raw_first, raw_last);
     const input = normalized.view;
-    const first = normalized.start;
-    const last = normalized.end;
+    var whole: @import("../match.zig").Input = .{ .view = input, .first = normalized.start, .last = normalized.end };
     const v = h.view(r.place.buffer);
     const node = h.ast(r.place.buffer).get(r.place.node);
     const body = switch (node) {
@@ -192,7 +191,7 @@ pub fn declarative(c: *Crate, d: Def, source: tt.View, raw_first: u32, raw_last:
             try c.matchers.put(c.a, key, compiled);
             break :blk compiled;
         };
-        if (try matcher.match(scratch, input, first, last, @import("../../syntax/parse.zig").parse)) |caps| {
+        if (try matcher.matchIn(scratch, &whole, @import("../../syntax/parse.zig").parse)) |caps| {
             try c.contexts.append(c.a, d);
             const context: ids.Context = @fromBackingInt(@as(u32, @intCast(c.contexts.items.len)));
             const mode = transparency(c, d);
