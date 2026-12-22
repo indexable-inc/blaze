@@ -407,6 +407,8 @@ pub const Walk = struct {
                         try w.push(w.key(x.name, .macro), .{ .def = def });
                     }
                     for (c.attrs(def)) |own| if (c.output(own)) |given| try w.declared(given);
+                } else if (c.replaced.get(at)) |places| {
+                    for (places) |own| if (c.output(own)) |given| try w.declared(given);
                 } else for (t.list(x.attrs)) |n| if (c.output(.{ .buffer = at.buffer, .node = n })) |given| try w.declared(given);
             },
         }

@@ -7,8 +7,10 @@ const FnId = ssa.FnId;
 
 /// A slot in the initialized globals that holds an address in the image, in the globals or in an import.
 pub const DataPointer = struct { at: u32, target: union(enum) { image: u32, global: u32, external: ssa.ImportAddress } };
+pub const Part = ssa.Machine.Ref.Part;
 pub const GlobalPatch = struct {
     word_idx: u32,
+    part: Part = .site,
     target: union(enum) {
         /// An offset in the globals.
         global: u32,
@@ -28,6 +30,7 @@ pub const GlobalPatch = struct {
 
 pub const ExternPatch = struct {
     word_idx: u32,
+    part: Part = .site,
     sym_id: u32,
     rd: u5,
 };
@@ -74,6 +77,7 @@ pub const Landing = struct {
 
 pub const FnAddrPatch = struct {
     word_idx: u32,
+    part: Part = .site,
     target_fn: FnId,
     rd: u5,
 };
@@ -82,6 +86,50 @@ pub const RodataPatch = struct {
     word_idx: u32,
     rodata_offset: u32,
     rd: u5,
+};
+
+/// What replaces references to the imports that the module itself defines.
+pub const Settled = struct {
+    /// By import: its number among those that stay, or its definition.
+    places: []const union(enum) { import: u32, code: u32, global: u32 },
+
+    /// Drops the defined ones from `names`. `offsets`: where each function starts.
+    pub fn init(a: Allocator, definitions: []const ssa.Definition, names: *std.ArrayListUnmanaged([]u8), offsets: []const u32) error{ OutOfMemory, UnsupportedOp }!Settled {
+        const places = try a.alloc(std.meta.Elem(@FieldType(Settled, "places")), names.items.len);
+        errdefer a.free(places);
+        @memset(places, .{ .import = 0 });
+        for (definitions) |d| {
+            if (d.sym >= places.len or places[d.sym] != .import) return error.UnsupportedOp;
+            places[d.sym] = switch (d.at) {
+                .global => |offset| .{ .global = offset },
+                .code => |c| if (c.function < offsets.len) .{ .code = offsets[c.function] + c.offset } else return error.UnsupportedOp,
+            };
+        }
+        var kept: u32 = 0;
+        for (places, names.items) |*place, name| switch (place.*) {
+            .import => {
+                place.import = kept;
+                names.items[kept] = name;
+                kept += 1;
+            },
+            .code, .global => a.free(name),
+        };
+        names.items.len = kept;
+        return .{ .places = places };
+    }
+
+    pub fn pointers(s: Settled, list: []DataPointer) void {
+        for (list) |*p| if (p.target == .external) {
+            const to = p.target.external;
+            // It wraps as the loader's addition would.
+            const distance: u32 = @bitCast(to.distance);
+            p.target = switch (s.places[to.sym]) {
+                .import => |n| .{ .external = .{ .sym = n, .distance = to.distance } },
+                .code => |at| .{ .image = at +% distance },
+                .global => |at| .{ .global = at +% distance },
+            };
+        };
+    }
 };
 
 pub const Move = struct {

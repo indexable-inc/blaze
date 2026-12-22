@@ -72,6 +72,9 @@ pub const Options = struct {
     outputs: []const Proc = &.{},
     /// The system libraries that its build script wanted and that are not here: the crate can be checked, not linked.
     without: []const Str = &.{},
+    /// What its build script asked to be linked, and where to look, as it wrote them.
+    links: []const Str = &.{},
+    link_dirs: []const Str = &.{},
     /// Without one, a call of a procedural macro stays a gap.
     expander: ?proc_mod.Expander = null,
     /// Shared by the crates one thread builds in turn. A crate without one makes its own in its arena.
@@ -157,6 +160,8 @@ pub const Crate = struct {
     builtins: builtin.State = .{},
     direct: Map(ids.Span, Def) = .empty,
     outputs: Map(Place, Place) = .empty,
+    /// The attributes of an item that a macro replaced and that had derives, with every `cfg_attr` replaced by what it gave.
+    replaced: Map(Place, []const Place) = .empty,
     provided: Map(Place, *const Proc) = .empty,
     inactive: defs.Inactive = .empty,
     params: Map(Key, Def) = .empty,

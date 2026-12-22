@@ -200,6 +200,27 @@ pub const Cache = struct {
     macros: S = "",
     known: ?*Known = null,
 
+    /// What a supply knows of the units before the one it is asked for. `macros` names their macro crates, and `keys`
+    /// also the one asked for.
+    pub const Before = struct { keys: []const Digest, macros: []const ?Digest, outputs: []const ?host.Output };
+
+    /// For a script or a macro crate with the key `seed` that is made with what macros gave, by what runs those. It finds the
+    /// answers, and `with` them is the key by which the script is stored: another library that gives the same text
+    /// starts nothing again.
+    fn asks(self: *const Cache, seed: Digest) Digest {
+        return pair("asks", &seed, self.macros);
+    }
+
+    pub fn with(seed: Digest, answers: Digest) Digest {
+        return pair("answers", &seed, &answers);
+    }
+
+    fn pair(name: S, x: S, y: S) Digest {
+        var h = Hash.init(.{});
+        for ([_]S{ name, x, y }) |part| add(&h, part);
+        return finish(&h);
+    }
+
     pub fn hashed(self: *Cache, a: A, path: S, kind: enum { file, tree }) !Digest {
         if (self.immutable) if (self.hashes.get(path)) |digest| return digest;
         const digest = switch (kind) {
@@ -482,8 +503,11 @@ pub const Cache = struct {
         if (images.len != units.len) return error.InvalidHostImageCount;
         const Given = struct {
             images: []const ?Image,
-            pub fn image(given: @This(), _: []const Unit, index: usize, _: []const Digest, _: []const ?host.Output) !?Image {
+            pub fn image(given: @This(), _: []const Unit, index: usize, _: Before) !?Image {
                 return given.images[index] orelse error.MissingBuildScriptImage;
+            }
+            pub fn answers(_: @This(), _: []const Unit, _: usize, _: Digest, _: Before) !?Digest {
+                return error.MissingBuildScriptImage;
             }
             pub fn refused(_: @This(), _: usize, err: anyerror) !void {
                 return err;
@@ -496,7 +520,7 @@ pub const Cache = struct {
     }
 
     /// Like execute, for a supply that can only name a script's image once its
-    /// key is known. It gets the keys up to and including the script's. `supply.refused` decides whether a failed script ends the
+    /// key is known. `supply.answers` is asked first where the key needs what macros gave. `supply.refused` decides whether a failed script ends the
     /// run. When it returns, that script and everything that needs its output
     /// stay null.
     pub fn collect(self: *Cache, a: A, units: []const Unit, targets: []const bool, supply: anytype) !Collected {
@@ -524,14 +548,25 @@ pub const Cache = struct {
             } else {
                 ids[index] = try planner.next(unit, ids[0..index], completed);
                 ready[index] = true;
-                if (unit.target.kind == .proc_macro) macros[index] = ids[index];
+                if (unit.target.kind == .proc_macro) macros[index] = if (planner.expands(unit)) self.asks(ids[index]) else ids[index];
             }
             if (!ready[index] or unit.target.kind != .build) continue;
-            scripts[index] = ids[index];
+            const expands = planner.expands(unit);
+            scripts[index] = if (expands) self.asks(ids[index]) else ids[index];
             for (unit.metadata_sources) |src| {
                 if (outputs[src.script] == null) break;
             } else {
-                const result = self.supplied(a, units, index, ids[0 .. index + 1], outputs, metadata, supply) catch |err| {
+                const before: Before = .{ .keys = ids[0 .. index + 1], .macros = macros[0..index], .outputs = outputs };
+                if (expands) {
+                    const answers = supply.answers(units, index, scripts[index].?, before) catch |err| {
+                        if (err == error.OutOfMemory) return error.OutOfMemory;
+                        try supply.refused(index, err);
+                        continue;
+                    } orelse continue;
+                    ids[index] = with(ids[index], answers);
+                    scripts[index] = ids[index];
+                }
+                const result = self.supplied(a, units, index, before, metadata, supply) catch |err| {
                     if (err == error.OutOfMemory) return error.OutOfMemory;
                     try supply.refused(index, err);
                     continue;
@@ -543,10 +578,11 @@ pub const Cache = struct {
         return .{ .outputs = outputs, .macros = macros, .scripts = scripts };
     }
 
-    fn supplied(self: *Cache, a: A, units: []const Unit, index: usize, keys: []const Digest, outputs: []const ?host.Output, metadata: []const ?[]const Env, supply: anytype) !?host.Output {
+    fn supplied(self: *Cache, a: A, units: []const Unit, index: usize, before: Before, metadata: []const ?[]const Env, supply: anytype) !?host.Output {
         const unit = units[index];
-        const image = try supply.image(units, index, keys, outputs) orelse return null;
-        if (!std.mem.eql(u8, &keys[index], &image.module_id)) return error.StaleHostModule;
+        const image = try supply.image(units, index, before) orelse return null;
+        const outputs = before.outputs;
+        if (!std.mem.eql(u8, &before.keys[index], &image.module_id)) return error.StaleHostModule;
         if (!std.mem.eql(u8, unit.package.dir, image.source)) return error.ManifestGrantMismatch;
         var granted = image;
         // It gets these scripts' variables, and they name files that those wrote.
@@ -577,3 +613,55 @@ pub const Cache = struct {
         return result;
     }
 };
+
+test "rust.host a script follows what its macros gave, and not what ran them" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const Supply = struct {
+        /// By unit: what its macros give.
+        given: []const S,
+        asked: usize = 0,
+
+        pub fn image(_: *@This(), _: []const Unit, _: usize, _: Cache.Before) !?Image {
+            return null;
+        }
+        pub fn answers(s: *@This(), _: []const Unit, index: usize, _: Digest, _: Cache.Before) !?Digest {
+            s.asked += 1;
+            var h = Hash.init(.{});
+            add(&h, s.given[index]);
+            return finish(&h);
+        }
+        pub fn refused(_: *@This(), _: usize, err: anyerror) !void {
+            return err;
+        }
+    };
+    // A macro crate, one that calls it, a library that gives the macros on, and three scripts.
+    const kinds = [_]struct { @FieldType(@FieldType(Unit, "target"), "kind"), []const usize }{ .{ .proc_macro, &.{} }, .{ .proc_macro, &.{0} }, .{ .lib, &.{0} }, .{ .build, &.{0} }, .{ .build, &.{2} }, .{ .build, &.{} } };
+    var units: [kinds.len]Unit = undefined;
+    for (&units, kinds, 0..) |*unit, kind, i| {
+        const name = try std.fmt.allocPrint(a, "p{d}", .{i});
+        try tmp.dir.createDirPath(t.io, name);
+        const dir = try tmp.dir.realPathFileAlloc(t.io, name, a);
+        const root = try std.fs.path.join(a, &.{ dir, "root.rs" });
+        try Dir.cwd().writeFile(t.io, .{ .sub_path = root, .data = "" });
+        const deps = try a.alloc(std.meta.Elem(@FieldType(Unit, "dependencies")), kind[1].len);
+        for (deps, kind[1]) |*dep, k| dep.* = .{ .unit = k, .extern_name = "d" };
+        unit.* = .{ .package = .{ .dir = dir, .name = name, .version = "1.0.0" }, .target = .{ .kind = kind[0], .name = name, .path = "root.rs" }, .root = root, .crate_name = name, .edition = .rust2021, .features = &.{}, .cfgs = &.{}, .env = &.{}, .run_env = &.{}, .dependencies = deps, .build_script = null, .host = true, .harness = false };
+    }
+    const same: []const S = &.{ "", "", "", "x", "y", "" };
+    var found: [3]Cache.Collected = undefined;
+    for (&found, [_]S{ "one", "two", "two" }, [_][]const S{ same, same, &.{ "", "", "", "x", "z", "" } }) |*to, library, given| {
+        var c: Cache = .{ .arena = a, .runner = .{ .io = t.io, .worker = "" }, .macros = library };
+        var supply: Supply = .{ .given = given };
+        to.* = try c.collect(a, &units, &@as([kinds.len]bool, @splat(true)), &supply);
+        try t.expectEqual(2, supply.asked);
+    }
+    try t.expectEqualDeep(found[0].scripts, found[1].scripts);
+    for (found[1].scripts, found[2].scripts, 0..) |x, y, i| try t.expectEqual(i != 4, std.meta.eql(x, y));
+    // The program of a macro crate that is itself made with macros is made again.
+    for (found[0].macros, found[1].macros, 0..) |x, y, i| try t.expectEqual(i != 1, std.meta.eql(x, y));
+}

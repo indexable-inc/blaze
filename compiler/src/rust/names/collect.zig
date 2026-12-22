@@ -333,7 +333,10 @@ const Walk = struct {
                 try c.inactive.put(c.a, p, {});
                 const x = found orelse return;
                 try w.calls.append(c.work, .{ .snapshot = c.current, .ctx = ctx, .call = x.call });
-                if (x.derives) |places| try w.replaced.append(c.work, .{ .snapshot = c.current, .scope = ctx.scope, .place = p, .places = places, .by = x.call.at });
+                if (x.derives) |places| {
+                    try w.replaced.append(c.work, .{ .snapshot = c.current, .scope = ctx.scope, .place = p, .places = places, .by = x.call.at });
+                    try c.replaced.put(c.a, p, try c.a.dupe(Place, places));
+                }
                 c.current.end += 1;
                 return;
             },
