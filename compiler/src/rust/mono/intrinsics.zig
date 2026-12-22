@@ -295,7 +295,7 @@ pub fn machine(queue: anytype, rule: Rule, key: T) !?machine_ops.Binding {
         .unaligned_volatile_load => .unaligned_volatile_load,
         .unaligned_volatile_store => .unaligned_volatile_store,
         .transfer => |spec| return .{ .transfer = spec },
-        .value_fact => |fact| switch ((try queue.layout.get(ts.items(ts.get(key).fn_def.args)[0].term())).metadata) {
+        .value_fact => |fact| switch (try queue.layout.metadata(ts.items(ts.get(key).fn_def.args)[0].term())) {
             .none => return null,
             .length, .vtable => if (fact == .size) .value_size else .value_alignment,
             // Nothing says how large a foreign type is.
@@ -477,8 +477,8 @@ pub const Rewrite = struct {
             .fact => |kind| try r.fact(queue, kind, generics[0].term(), dest),
             .field_offset => try number(r.ts, dest, try r.fieldOffset(queue, generics[0].term(), args)),
             .value_fact => |kind| try r.fact(queue, if (kind == .size) .size else .alignment, generics[0].term(), dest),
-            // Constant evaluation always looks for undefined behaviour. The run tier has every check off.
-            .check => |kind| try number(r.ts, .bool, if (queue.program == null) 0 else if (kind == .ub) 1 else return error.GapConstantCheck),
+            // A constant has one value whatever the options of a crate, so there every check is on. The run tier has them off.
+            .check => try number(r.ts, .bool, if (queue.program == null) 0 else 1),
             .three_way => blk: {
                 var sides: [2]g.Operand = undefined;
                 for (&sides, [_]g.BinaryOp{ .gt, .lt }) |*side, op| {
@@ -638,7 +638,7 @@ pub const Rewrite = struct {
             inline .ref, .ptr => |x| x.ty,
             else => return null,
         };
-        return (try queue.layout.get(pointee)).metadata;
+        return try queue.layout.metadata(pointee);
     }
 
     fn panic(r: *Rewrite, queue: anytype, block: *g.BlockInfo, c: Call, text: []const u8) !void {

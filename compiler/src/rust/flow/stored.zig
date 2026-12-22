@@ -43,6 +43,7 @@ pub fn declared(ts: ty.Types, q: *Worker, d: Def) !ty.Ty {
             return list[list.len - 1].term();
         },
         .const_, .assoc_const, .anon_const, .static => try q.typeOf(d),
+        .global_asm => .never,
         else => error.GapGraphOwner,
     };
 }

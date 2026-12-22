@@ -6,6 +6,7 @@ const lower = @import("lower.zig");
 const places = @import("places.zig");
 const arrays = @import("arrays.zig");
 const records = @import("records.zig");
+const floats = @import("floats.zig");
 const values = @import("values.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
 const V = ssa.ValueId;
@@ -53,6 +54,23 @@ pub fn pair(c: *C, op: g.Operand) !lower.Pair {
         .constant => |k| if (fat(c.ts, c.records, k.ty)) return lower.constants.literalSlice(c, k),
     }
     return error.ExpectedSlicePointer;
+}
+
+/// Pointers are ordered by address, then by the word beside it.
+pub fn compare(c: *C, op: g.BinaryOp, x: g.Operand, y: g.Operand) !V {
+    switch (op) {
+        .eq, .ne, .lt, .le, .gt, .ge => {},
+        .add, .sub, .mul, .div, .rem, .bit_xor, .bit_or, .bit_and, .shl, .shr, .cmp, .offset => return error.InvalidPointerComparison,
+    }
+    var ends: [2]lower.Pair = undefined;
+    const wide = fat(c.ts, c.records, try c.operandType(x));
+    for ([_]g.Operand{ x, y }, &ends) |v, *end| {
+        if (wide != fat(c.ts, c.records, try c.operandType(v))) return error.PointerTypeMismatch;
+        const p: lower.Pair = if (wide) try pair(c, v) else .{ .lo = try c.operand(v), .hi = undefined };
+        end.* = .{ .hi = try floats.bits(c.b, p.lo, .u64), .lo = if (wide) try floats.bits(c.b, p.hi, .u64) else undefined };
+    }
+    if (wide) return @import("wide.zig").compare(c.b, op, ends[0], ends[1], false);
+    return lower.binary(c.b, .{ .bits = 64 }, op, ends[0].hi, ends[1].hi);
 }
 
 /// The type of the word beside the address, as `ptr_metadata` gives it and a raw pointer takes it. The

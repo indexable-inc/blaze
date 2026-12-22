@@ -238,9 +238,17 @@ pub fn formed(ts: ty.Types, q: anytype, def: Def, comptime fields: bool) ![]cons
     return kept.toOwnedSlice(ts.allocator());
 }
 
+/// What the regions and parameters of `terms` satisfy if each of them is well formed.
+pub fn granted(ts: ty.Types, q: anytype, terms: []const Term) ![]const Bound {
+    var walk: Formed(@TypeOf(q), true) = .{ .ts = ts, .q = q };
+    defer walk.seen.deinit(ts.allocator());
+    for (terms) |t| _ = try walk.visit(t);
+    return walk.found.keys();
+}
+
 fn holds(ts: ty.Types, t: Term) bool {
     const f = ts.flags(t);
-    return f.has_region or f.has_param;
+    return f.has_region or f.has_param or f.has_placeholder;
 }
 
 fn Formed(comptime Q: type, comptime fields: bool) type {
@@ -286,7 +294,7 @@ fn Formed(comptime Q: type, comptime fields: bool) type {
             pub fn visit(p: *Parts, t: Term) anyerror!Term {
                 if (!holds(p.w.ts, t) or t == Term.re_static or t == p.r) return t;
                 switch (p.w.ts.tag(t)) {
-                    .param, .re_param, .re_bound, .alias, .dynamic, .fn_ptr => try p.w.found.put(p.w.ts.allocator(), .{ .subject = t, .bound = p.r }, {}),
+                    .param, .re_param, .re_bound, .re_placeholder, .placeholder, .alias, .dynamic, .fn_ptr => try p.w.found.put(p.w.ts.allocator(), .{ .subject = t, .bound = p.r }, {}),
                     .ct_param => {},
                     else => return fold.mapChildren(p.w.ts, t, p),
                 }
@@ -345,8 +353,9 @@ pub const Permanent = struct {
 pub fn instance(ts: ty.Types, pred: Term, args: ty.List) !Said {
     return read(ts, try fold.subst(ts, pred, args));
 }
-const Said = struct { subject: Term, bound: Term, binder: bool };
-fn read(ts: ty.Types, pred: Term) !Said {
+pub const Said = struct { subject: Term, bound: Term, binder: bool };
+/// As `instance`, for a predicate in the terms at hand.
+pub fn read(ts: ty.Types, pred: Term) !Said {
     const subject, const bound, const regions = switch (ts.get(pred)) {
         .outlives_ty => |p| .{ p.ty, p.region, p.regions },
         .outlives_region => |p| .{ p.a, p.b, p.regions },

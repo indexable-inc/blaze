@@ -7,12 +7,14 @@ const fold = @import("../../types/fold.zig");
 const query = @import("../../types/query.zig");
 const eq = @import("../../types/relate.zig").eq;
 const Def = @import("../../ids.zig").Def;
+const declared = @import("opaque.zig").declared;
 const T = ty.Term;
+const Kind = query.Coroutine.Kind;
 
 pub const Frame = struct {
     yield_ty: T = .unit,
     resume_ty: T = .unit,
-    kind: enum { future, plain, gen, async_gen },
+    kind: Kind,
     yielded: bool = false,
 };
 
@@ -20,32 +22,34 @@ fn identity(c: anytype) !T {
     return fold.erase(c.ts, try c.q.identity(c.b.owner));
 }
 
-pub fn function(c: anytype, opaque_def: Def, output: T) anyerror!void {
+pub fn function(c: anytype, opaque_def: Def, written: T) anyerror!void {
+    const output = try declared(c, written);
     const owner = c.b.owner;
     const value = try c.ts.make(.{ .coroutine = .{ .def = owner, .args = try identity(c) } });
     try c.hidden.append(c.a, .{ .def = opaque_def, .ty = value });
     const sig = try c.ts.make(.{ .sig = .{
-        .tys = try c.ts.list(&.{ .of(.ty, .unit), .of(.ty, output) }),
+        .tys = try c.ts.list(&.{.of(.ty, output)}),
         .flags = .{},
         .abi = .empty,
     } });
-    const declared = try fold.erase(c.ts, (try c.q.signature(owner)).sig);
-    const inputs = c.ts.items(c.ts.get(declared).sig.tys);
+    const inputs = c.ts.items(c.ts.get(try fold.erase(c.ts, (try c.q.signature(owner)).sig)).sig.tys);
     if (inputs.len != c.b.params.len + 1) return error.BodySignatureArity;
     const captures = try c.a.alloc(typed.Capture, c.b.params.len);
     // Function arguments enter the future by value, even when unused.
     for (captures, c.b.params, inputs[0..captures.len]) |*cap, pat, input| {
         const p = c.b.pats[@backingInt(pat)];
         if (p != .bind or p.bind.mode.by_ref or p.bind.sub != .none) return error.AsyncParameterPattern;
-        cap.* = .{ .local = p.bind.local, .mode = .by_value, .ty = input.term(), .path = &.{} };
+        cap.* = .{ .local = p.bind.local, .mode = .by_value, .ty = try declared(c, input.term()), .path = &.{} };
     }
     try c.lambda.coroutines.put(c.a, owner, .future);
+    try c.table.coroutines.put(c.table.a, owner, .{ .kind = .future, .resume_ty = .unit, .yield_ty = .unit, .output = output });
     try c.lambda.index.put(c.a, owner, c.lambda.closures.items.len);
     try c.lambda.closures.append(c.a, .{
         .def = owner,
         .signature = .{ .regions = 0, .sig = sig },
         .captures = captures,
         .kind = .fn_once,
+        .coroutine = .future,
         .return_ty = output,
     });
     c.suspension = .{ .kind = .future };
@@ -93,12 +97,11 @@ pub fn resultType(c: anytype, x: *const h.Closure, out: *typed.Closure) anyerror
     const subst = try identity(c);
     const state = c.suspension orelse return c.ts.make(.{ .closure = .{ .def = x.def, .args = subst } });
     try c.lambda.coroutines.put(c.a, x.def, state.kind);
+    out.coroutine = state.kind;
     out.resume_ty = state.resume_ty;
     out.yield_ty = if (state.yielded) state.yield_ty else .unit;
     out.return_ty = c.output;
-    try c.table.coroutines.put(c.table.a, x.def, .{ .kind = switch (state.kind) {
-        inline else => |k| @field(@FieldType(query.Coroutine, "kind"), @tagName(k)),
-    }, .resume_ty = out.resume_ty, .yield_ty = out.yield_ty, .output = out.return_ty, .fields = .no_args });
+    try c.table.coroutines.put(c.table.a, x.def, .{ .kind = state.kind, .resume_ty = out.resume_ty, .yield_ty = out.yield_ty, .output = out.return_ty });
     const value = try c.ts.make(.{ .coroutine = .{ .def = x.def, .args = subst } });
     if (x.kind != .async_closure) return value;
     var sig = c.ts.get(out.signature.sig).sig;

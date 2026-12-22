@@ -72,8 +72,10 @@ each answer is stored alone in `HOME/records`. Its key holds the macro crate, th
 environment, Cargo.toml, and what the crate's build script gave. Positions and the other files of the
 package join the key only for a call that asks for the first or fails without the second. A batch
 that crashes or hits a limit is halved, so only the guilty call is a gap. `--scripts` compiles the
-programs; a crate whose macros have none says `MacroProgramNotCompiled`. Functions and derives work.
-Attribute macros and `Span::def_site()` are still refused by name.
+programs; a crate whose macros have none says `MacroProgramNotCompiled`. An
+attribute takes its item once every `cfg` on it holds, and its answer replaces the item. An item whose
+attribute nothing defines waits until no import or call can bring one. Derives in front of an attribute macro
+run on the item as it stood there (`names/replaced.zig`). `Span::def_site()` is still refused by name.
 
 ## Tool grants
 

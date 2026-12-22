@@ -35,7 +35,7 @@ pub fn signature(q: anytype, d: Def) Error!query.Signature {
                 }
             }
             var result = try function(q, d, &c, flags, try convention(q, owner, flags.is_extern, abi), f.params, f.ret);
-            result.implicit = q.source(d).tree.hidden(f);
+            result.implicit = q.source(d).tree.hidden(f, try q.active(d, f.params));
             return result;
         },
         .expr_closure => |f| {
@@ -43,7 +43,7 @@ pub fn signature(q: anytype, d: Def) Error!query.Signature {
             c.binder = f.binder;
             if (f.ret == .none) return (try q.callable(d)).signature;
             const tr = &q.source(d).tree;
-            for (tr.list(f.params)) |n| if (tr.as(.param, n).ty == .none) return (try q.callable(d)).signature;
+            for (try q.active(d, f.params)) |n| if (tr.as(.param, n).ty == .none) return (try q.callable(d)).signature;
             return function(q, d, &c, .{ .is_const = f.flags.is_const, .is_async = f.flags.is_async, .is_gen = f.flags.is_gen }, .empty, f.params, f.ret);
         },
         // An `async` or `gen` block. Its body says what it gives.
@@ -54,7 +54,7 @@ pub fn signature(q: anytype, d: Def) Error!query.Signature {
 
 pub fn pointer(q: anytype, d: Def, c: *Context, n: tree.Index) Error!ty.Ty {
     const f = q.source(d).tree.as(.ty_fn, n);
-    var nested = Context{ .regions = f.binder.len, .binder = f.binder, .depth = c.depth + 1, .generics = c.generics, .holes = c.holes };
+    var nested = Context{ .regions = f.binder.len, .binder = f.binder, .depth = c.depth + 1, .generics = c.generics, .holes = c.holes, .around = c, .shut = true };
     const result = try function(q, d, &nested, f.flags, try convention(q, d, f.flags.is_extern, f.abi), f.params, f.ret);
     return q.types.make(.{ .fn_ptr = .{ .regions = result.regions, .sig = result.sig } });
 }
@@ -73,7 +73,7 @@ fn convention(q: anytype, d: Def, external: bool, abi: tree.OptToken) Error!ids.
 fn function(q: anytype, d: Def, c: *Context, flags: tree.FnFlags, abi: ids.Symbol, list: tree.List, ret: tree.Index) Error!query.Signature {
     if (flags.is_gen) return q.gap(d, "generator signature");
     const tr = &q.source(d).tree;
-    const params = tr.list(list);
+    const params = try q.active(d, list);
     const count = params.len - @as(usize, @intFromBool(flags.variadic));
     var buf: [16]ty.Arg = undefined;
     const args = if (count < buf.len) buf[0 .. count + 1] else try q.a.alloc(ty.Arg, count + 1);
@@ -203,6 +203,7 @@ const Regions = struct {
 pub const Closure = struct {
     def: Def,
     value: query.Callable,
+    coroutine: ?query.Coroutine,
     pub fn before(_: void, l: Closure, r: Closure) bool {
         return l.def.raw() < r.def.raw();
     }
@@ -230,7 +231,20 @@ pub fn graphInConst(q: anytype, d: Def) Error!query.Stored {
 
 pub fn callable(q: anytype, d: Def) Error!query.Callable {
     if (@hasField(@TypeOf(q.*), "bodies")) return q.bodies.callable(d);
-    if (q.kind(d) != .closure) return q.fail(d, "not a closure");
+    return (try closure(q, d)).value;
+}
+
+pub fn coroutine(q: anytype, d: Def) Error!query.Coroutine {
+    if (@hasField(@TypeOf(q.*), "bodies")) return q.bodies.coroutine(d);
+    return (try closure(q, d)).coroutine orelse q.fail(d, "not a coroutine");
+}
+
+pub fn held(q: anytype, d: Def) Error!ty.List {
+    return q.gap(d, "coroutine state requires body inference");
+}
+
+/// The record of a closure, or of the coroutine that an `async fn` makes, which is known by that function.
+fn closure(q: anytype, d: Def) Error!Closure {
     var owner = d;
     while (q.kind(owner) == .closure) owner = q.parent(owner) orelse return q.fail(d, "closure owner");
     const list = try q.closures(owner);
@@ -238,15 +252,10 @@ pub fn callable(q: anytype, d: Def) Error!query.Callable {
     var hi = list.len;
     while (lo < hi) {
         const mid = lo + (hi - lo) / 2;
-        if (list[mid].def == d) return list[mid].value;
+        if (list[mid].def == d) return list[mid];
         if (list[mid].def.raw() < d.raw()) lo = mid + 1 else hi = mid;
     }
     return q.fail(d, "closure absent from checked body");
-}
-
-pub fn coroutine(q: anytype, d: Def) Error!query.Coroutine {
-    if (@hasField(@TypeOf(q.*), "bodies")) return q.bodies.coroutine(d);
-    return q.gap(d, "coroutine state requires body inference");
 }
 
 const SelfBorrow = struct {
@@ -288,7 +297,7 @@ pub fn elidedOutput(q: anytype, d: Def, has_self: bool, inputs: []const ty.Arg) 
         // A by-value self parameter spells no lifetimes, even if expanding
         // Self would expose regions from the enclosing impl.
         const tr = &q.source(d).tree;
-        const first = tr.list(q.node(d).item_fn.params)[0];
+        const first = (try q.active(d, q.node(d).item_fn.params))[0];
         if (tr.tag(tr.as(.param_self, first).ty) == .ty_self_implicit) return outputRegion(q, d, inputs[1..]);
     }
     return outputRegion(q, d, inputs);

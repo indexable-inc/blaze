@@ -47,7 +47,7 @@ pub fn width(ts: ty.Types, t: ty.Ty, table: ?*const records_api.Table) !u8 {
     }
     if (floats.kind(t)) |f| return f.byteWidth();
     const int = try lower.Integer.of(ts, t);
-    return @max(1, int.bits / 8);
+    return int.bytes();
 }
 
 pub const Home = struct {
@@ -292,9 +292,12 @@ pub const Slot = struct {
     }
     fn rootAddress(s: Slot, c: *C, depth: u32) !V {
         if (depth == 0) {
-            const homes = c.homes orelse return error.MissingHome;
-            if (homes[s.id].base == ssa.NONE) return error.MissingHome;
-            return if (s.part) homes[s.id].address(c.b) else homes[s.id].base;
+            if (c.homes) |homes| if (homes[s.id].base != ssa.NONE) return if (s.part) homes[s.id].address(c.b) else homes[s.id].base;
+            // A local without bytes has a home only when it is borrowed. An array in it still goes by address, and
+            // any aligned one does for a copy of nothing.
+            const t = c.body.locals[s.id / lower.stride].ty;
+            if (try values.classify(c.ts, c.records, t) != .none) return error.MissingHome;
+            return c.b.constU64((try values.layoutOf(c.ts, c.records, t)).alignment);
         }
         var ptr = try c.read(s.id);
         for (1..depth) |_| ptr = try c.b.load64(ptr, 0);

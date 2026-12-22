@@ -23,6 +23,31 @@ pub fn check(q: anytype, d: Def) query.Error!void {
     if (c.refused) return error.Reported;
 }
 
+/// An impl is in its trait's crate or in one whose type it names. While a
+/// macro there has not run, that no impl exists is not known.
+pub fn unexpanded(q: anytype, ts: ty.Types, goal: Term) !bool {
+    var walk: struct {
+        q: @TypeOf(q),
+        ts: ty.Types,
+        found: bool = false,
+        fn crate(w: *@This(), d: Def) void {
+            const all = w.q.db.crates;
+            if (comptime !@hasDecl(std.meta.Child(std.meta.Elem(@TypeOf(all))), "faults")) return;
+            for (all[d.crate].faults()) |f| w.found = w.found or f.code == .gap;
+        }
+        pub fn visit(w: *@This(), t: Term) anyerror!Term {
+            switch (w.ts.get(t)) {
+                inline .adt, .alias, .foreign => |x| w.crate(x.def),
+                inline .is_trait, .exists_trait => |x| w.crate(x.trait),
+                else => {},
+            }
+            return fold.mapChildren(w.ts, t, w);
+        }
+    } = .{ .q = q, .ts = ts };
+    _ = try walk.visit(goal);
+    return walk.found;
+}
+
 fn Checker(comptime Q: type) type {
     return struct {
         const Self = @This();
@@ -113,36 +138,12 @@ fn Checker(comptime Q: type) type {
             };
         }
 
-        /// An impl is in its trait's crate or in one whose type it names. While a
-        /// macro there has not run, that no impl exists is not known.
-        fn unexpanded(c: *Self, goal: Term) !bool {
-            var walk: struct {
-                c: *Self,
-                found: bool = false,
-                fn crate(w: *@This(), d: Def) void {
-                    const all = w.c.q.db.crates;
-                    if (comptime !@hasDecl(std.meta.Child(std.meta.Elem(@TypeOf(all))), "faults")) return;
-                    for (all[d.crate].faults()) |f| w.found = w.found or f.code == .gap;
-                }
-                pub fn visit(w: *@This(), t: Term) anyerror!Term {
-                    switch (w.c.ts.get(t)) {
-                        inline .adt, .alias, .foreign => |x| w.crate(x.def),
-                        inline .is_trait, .exists_trait => |x| w.crate(x.trait),
-                        else => {},
-                    }
-                    return fold.mapChildren(w.c.ts, t, w);
-                }
-            } = .{ .c = c };
-            _ = try walk.visit(goal);
-            return walk.found;
-        }
-
         fn mayDrop(c: *Self, t: Term) !bool {
             var table: infer.Table = .init(c.a, c.ts);
             table.erased = true;
             var solver = solve.Solver(Q).init(c.q, &table, try c.q.memory(), c.env);
             return @import("../types/select.zig").needsDrop(&solver, t) catch |err| switch (err) {
-                error.NonConcreteDropType, error.UnnormalizedDropType, error.UnknownArrayLength => true,
+                error.NonConcreteDropType, error.UnnormalizedDropType => true,
                 else => err,
             };
         }
@@ -285,6 +286,11 @@ fn Checker(comptime Q: type) type {
             if ((try c.seen.getOrPut(c.a, t)).found_existing) return t;
             switch (k) {
                 .adt => |x| for (try c.q.predicates(x.def)) |p| try c.declared(p, x.args),
+                .dynamic => if (try @import("object.zig").unusable(c.q, c.ts, t) != null) {
+                    c.refused = true;
+                    const err = c.q.report(c.at, .wrong, "E0038");
+                    return if (err == error.Reported) t else err;
+                },
                 inline .slice, .array => |x| try c.require(.sized, x.elem),
                 .tuple => |x| {
                     const items = c.ts.items(x.elems);
@@ -355,7 +361,7 @@ fn Checker(comptime Q: type) type {
                 const settled = try own.visit(goal);
                 if (settled != goal) answer = try solver.prove(settled);
             }
-            if (answer.status == .no and try c.unexpanded(answer.failed orelse goal)) return error.GapUnexpandedMacro;
+            if (answer.status == .no and try unexpanded(c.q, c.ts, answer.failed orelse goal)) return error.GapUnexpandedMacro;
             const text = switch (answer.status) {
                 .yes => return,
                 .no => switch (c.ts.tag(goal)) {

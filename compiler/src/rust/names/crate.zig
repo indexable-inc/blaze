@@ -127,6 +127,8 @@ pub const Crate = struct {
     foreign: List(?*const Crate) = .empty,
     matchers: Map(Arm, @import("match.zig").Matcher) = .empty,
     emitted: @import("builtin/scope.zig").Emitted = .{},
+    /// Where the walk that expands macros now is, for the macros that a builtin expands in its own arguments.
+    reader: @import("builtin/scope.zig").Reader = .items,
     current: Snapshot = .{},
     frames: List(Frame) = .empty,
     sites: List(Snapshot) = .empty,
@@ -162,6 +164,12 @@ pub const Crate = struct {
         if (other == c.options.id or (i < c.foreign.items.len and c.foreign.items[i] != null)) return true;
         for (c.options.libraries) |lib| if (lib.options.id == other) return true;
         return false;
+    }
+
+    /// Whether rustc would load the crate of `d` here. One session holds the crates of many programs, and their
+    /// impls for `[T]` or `str` are all in one index: a crate without `alloc` has no `to_vec`.
+    pub fn links(c: *const Crate, d: Def) bool {
+        return d.owner() == c.options.id or (d.crate < c.foreign.items.len and c.foreign.items[d.crate] != null);
     }
 
     pub fn externalCrate(c: *Crate, name: Symbol) !?Def {
@@ -321,6 +329,10 @@ pub const Crate = struct {
     /// The type aliases whose `impl Trait` the item at `p` gives a value, as `#[define_opaque]` says.
     pub fn definesOpaque(c: *const Crate, p: Place) []const Def {
         return c.builtins.attributes.opaque_defs.get(p) orelse &.{};
+    }
+    /// The items that give the `impl Trait` of `alias` a value.
+    pub fn opaqueOwners(c: *const Crate, alias: Def) []const Def {
+        return (c.builtins.attributes.opaque_owners.get(alias) orelse return &.{}).items;
     }
     pub fn traitsInScope(c: *const Crate, p: Place) []const Def {
         return c.traits.get(c.scope(c.owners.get(p) orelse return &.{})) orelse &.{};

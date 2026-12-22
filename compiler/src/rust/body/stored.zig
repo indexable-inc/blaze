@@ -293,7 +293,7 @@ pub fn closures(q: *Worker, owner: Def) query.Error![]const Closure {
         const args = try q.a.alloc(ty.Arg, cl.captures.len);
         defer q.a.free(args);
         for (cl.captures, args) |cap, *arg| arg.* = .of(.ty, cap.ty);
-        slot.* = .{ .def = cl.def, .value = .{ .kind = cl.kind, .signature = .{ .regions = cl.signature.regions, .sig = cl.signature.sig, .constness = cl.signature.constness, .bound = cl.signature.bound, .has_self = false }, .captures = try q.db.types.list(args) } };
+        slot.* = .{ .def = cl.def, .value = .{ .kind = cl.kind, .signature = .{ .regions = cl.signature.regions, .sig = cl.signature.sig, .constness = cl.signature.constness, .bound = cl.signature.bound, .has_self = false }, .captures = try q.db.types.list(args) }, .coroutine = if (cl.coroutine) |kind| .{ .kind = kind, .resume_ty = cl.resume_ty, .yield_ty = cl.yield_ty, .output = cl.return_ty } else null };
     }
     std.mem.sortUnstable(Closure, out, {}, Closure.before);
     return out;

@@ -134,7 +134,9 @@ fn bit(field: u32) u32 {
 /// store sources, vector register numbers and XZR/SP are not GPR writes.
 pub fn computeArm64ClobberMask(words: []const u32) u32 {
     var mask: u32 = 0;
+    var returns = false;
     for (words) |w| {
+        returns = returns or w == 0xd65f03c0;
         const group: u4 = @truncate(w >> 25);
         switch (group) {
             8, 9, 5, 13 => { // Data processing, immediate or register.
@@ -175,7 +177,8 @@ pub fn computeArm64ClobberMask(words: []const u32) u32 {
             0, 1, 2, 3 => return abi_mask, // unsupported extension
         }
     }
-    return mask;
+    // A caller takes its result from x0 and x1, even from a function that never writes one.
+    return if (returns) mask else mask | 3;
 }
 
 test "store.store_tests. fn_summary private body edits preserve caller keys, inline edits and clobbers invalidate" {
@@ -227,6 +230,8 @@ test "store.store_tests. fn_summary A64 destinations across ALU, loads, stores, 
     try std.testing.expectEqual(@as(u32, 0x401ff), computeArm64ClobberMask(&words));
     try std.testing.expectEqual(@as(u32, abi_mask), computeArm64ClobberMask(&.{enc.bl(1)}));
     try std.testing.expectEqual(@as(u32, abi_mask), computeArm64ClobberMask(&.{enc.blr(9)}));
+    try std.testing.expectEqual(3, computeArm64ClobberMask(&.{enc.brk(3)}));
+    try std.testing.expectEqual(0, computeArm64ClobberMask(&.{0xd65f03c0}));
 }
 
 test "store.store_tests. fn_summary differing returns and effects never publish an unconditional pure constant" {

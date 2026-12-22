@@ -53,8 +53,9 @@ pub const Constant = struct {
 /// Lifetimes that the source gives to the item of a path. Types erase them. Only the borrow check reads this.
 pub const Written = struct {
     ty: ty.Term,
-    /// `ty` has the first arguments of the item, or is the type before the member of an inherent impl.
-    is: enum { args, owner },
+    /// `ty` has the first arguments of the item, or is the type before the member of an inherent impl or before a constructor.
+    /// Or it has the inputs of a closure and its result.
+    is: enum { args, owner, signature },
 };
 /// The source gives `place` the type `ty`.
 pub const Claim = struct { place: Place, ty: ty.Ty, origin: Origin };
@@ -84,7 +85,7 @@ pub const Aggregate = union(enum) {
     array: ty.Ty,
     tuple,
     adt: struct { def: Def, variant: u32, args: ty.List, active_field: ?u32 = null, written: WrittenRange = .{} },
-    closure: struct { def: Def, args: ty.List },
+    closure: struct { def: Def, args: ty.List, written: WrittenRange = .{} },
     coroutine: struct { def: Def, args: ty.List },
     /// Data pointer and metadata.
     raw_ptr: struct { pointee: ty.Ty, mutability: ty.Mutability },
@@ -122,7 +123,9 @@ pub const Statement = union(enum) {
     assume: Operand,
     copy_nonoverlapping: struct { from: Operand, to: Operand, count: Operand },
     /// The rest exist for the borrow checker and vanish after it.
-    fake_read: struct { cause: enum { match_guard, matched_place, guard_binding, let, index, destructure }, place: Place },
+    /// `indexed` and `matched_place` stand for the slice whose length the next statement takes from
+    /// beside its pointer: an index looks at the length alone, a pattern at the whole slice.
+    fake_read: struct { cause: enum { match_guard, matched_place, indexed, guard_binding, let, index, destructure }, place: Place },
     ascribe: struct { place: Place, annotation: u32, variance: enum { invariant, covariant } },
     /// Uses what the place holds, without reading it.
     mention: Place,
@@ -147,6 +150,8 @@ pub const Terminator = union(enum) {
     unwind_resume,
     unwind_terminate,
     unreachable_,
+    /// The end of the path on which a suspended coroutine is dropped: it returns nothing.
+    canceled,
     /// `shell`: a box whose contents are gone.
     drop: struct { place: Place, target: Block, unwind: Unwind, with: ?Teardown = null, shell: bool = false },
     /// Arguments are in `Body.operands`.

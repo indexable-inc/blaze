@@ -194,7 +194,7 @@ const Graph = struct {
                     x.unwind = s.unwind(x.unwind);
                 },
                 .tail_call, .return_, .unwind_resume, .unwind_terminate, .unreachable_ => {},
-                .yield, .false_edge, .false_unwind => return error.InvalidLoweredTerminator,
+                .yield, .canceled, .false_edge, .false_unwind => return error.InvalidLoweredTerminator,
             }
         }
         return folded;
@@ -291,7 +291,7 @@ const Graph = struct {
                 if (x.unwind == .cleanup) each(state, &x.unwind.cleanup);
             },
             .tail_call, .return_, .unwind_resume, .unwind_terminate, .unreachable_ => {},
-            .yield, .false_edge, .false_unwind => return error.InvalidLoweredTerminator,
+            .yield, .canceled, .false_edge, .false_unwind => return error.InvalidLoweredTerminator,
         }
     }
 };

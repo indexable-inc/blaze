@@ -1,4 +1,4 @@
-//! Programs that panic, run on the SSA itself: images have no unwind tables yet, so no processor can.
+//! Programs that panic, run on the SSA itself, for every system. `caught` in mono/programs.zig runs on the processor.
 //! `Machine` unwinds as the system's unwinder does: a call without an edge is passed over.
 const std = @import("std");
 const mono = @import("../mono/mod.zig");

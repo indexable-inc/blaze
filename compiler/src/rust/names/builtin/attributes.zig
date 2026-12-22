@@ -6,6 +6,7 @@ const tt = @import("../tt.zig");
 const Crate = @import("../crate.zig").Crate;
 const Place = @import("../defs.zig").Place;
 const collect = @import("../collect.zig");
+const proc = @import("../proc.zig");
 const A = std.mem.Allocator;
 const Str = []const u8;
 const Decision = enum { keep, remove, ordinary };
@@ -23,6 +24,8 @@ pub const State = struct {
     defaults: IdMap(Place, Place) = .empty,
     opaque_items: std.ArrayList(Pending) = .empty,
     opaque_defs: IdMap(Place, []const ids.Def) = .empty,
+    /// The same, from the alias: every item that gives it a value.
+    opaque_owners: IdMap(ids.Def, std.ArrayList(ids.Def)) = .empty,
 };
 fn eq(a: Str, b: Str) bool {
     return std.mem.eql(u8, a, b);
@@ -31,8 +34,13 @@ fn testing(c: *const Crate) bool {
     for (c.options.cfg.flags) |flag| if (eq(flag, "test")) return true;
     return false;
 }
-pub const Resolved = struct { kind: Key, path: Place, result: @import("../defs.zig").Partial };
+const Partial = @import("../defs.zig").Partial;
+pub const Resolved = struct { kind: Key, path: Place, result: Partial };
 fn resolve(c: *Crate, scope: ids.Def, at: Place) !?Resolved {
+    return builtin(c, at, try named(c, scope, at) orelse return null);
+}
+/// The macro that an attribute names. Null while nothing has that name.
+fn named(c: *Crate, scope: ids.Def, at: Place) !?Partial {
     if (c.proc(at) != null) return null;
     const t = c.ast(at.buffer);
     const attr = t.as(.attr, at.node);
@@ -44,12 +52,14 @@ fn resolve(c: *Crate, scope: ids.Def, at: Place) !?Resolved {
     const tok = t.token(t.list(q.segments)[0]);
     const site = collect.definition(c, c.view(at.buffer).tokens.context(@backingInt(tok)));
     const res = collect.markedPath(c, scope, site, seg, q.global == .yes) orelse return null;
-    if (res.unresolved != 0 or res.res != .def) return null;
+    return if (res.unresolved != 0 or res.res != .def) null else res;
+}
+fn builtin(c: *const Crate, at: Place, res: Partial) ?Resolved {
     const d = res.res.def;
     const key = c.home(d).metadata.items[d.index].builtin orelse return null;
     const name = c.text(if (key == .empty) c.row(d).name else key);
     const kind = std.meta.stringToEnum(Key, name) orelse return null;
-    return .{ .kind = kind, .path = path, .result = res };
+    return .{ .kind = kind, .path = .{ .buffer = at.buffer, .node = c.ast(at.buffer).as(.attr, at.node).path }, .result = res };
 }
 
 // A module may precede the extern declaration or re-export used in its
@@ -66,7 +76,7 @@ pub fn settleDerive(c: *Crate, scope: ids.Def, item: Place, at: Place) !?bool {
     const t = c.ast(at.buffer);
     const q = t.as(.path, t.as(.attr, at.node).path);
     if (c.options.expander != null and q.segments.len == 1 and q.global == .no) {
-        try @import("../proc.zig").candidate(c, item, at, entry.value);
+        try proc.candidate(c, item, at, entry.value);
     } else try c.fault(at, .gap, entry.value);
     return null;
 }
@@ -149,6 +159,7 @@ test "rust.builtin test collection follows attribute identity and cfg" {
             \\#[sample] fn a(){}
             \\#[measure] fn b(x:&mut u32){}
             \\#[cfg(any())] #[sample] fn c(){}
+            \\macro_rules! typed{($a:ty)=>{#[$a] fn d(){}}} typed!(sample);
             ;
         }
     };
@@ -161,7 +172,7 @@ test "rust.builtin test collection follows attribute identity and cfg" {
     for ([_]bool{ false, true }) |enabled| {
         const c = try @import("../crate.zig").build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = "src/lib.rs", .read = fixture.read, .edition = .rust2024, .cfg = .{ .flags = if (enabled) &.{"test"} else &.{} } });
         try std.testing.expectEqual(0, c.faults().len);
-        try std.testing.expectEqual(@as(usize, if (enabled) 2 else 0), c.builtins.tests.items.len);
+        try std.testing.expectEqual(@as(usize, if (enabled) 3 else 0), c.builtins.tests.items.len);
     }
 }
 
@@ -186,21 +197,25 @@ const Path = struct {
 pub const Gate = struct {
     attr: Place,
     scope: ids.Def,
-    path: Path,
+    /// Of `cfg_accessible`. Null for an attribute whose name nothing defines yet:
+    /// a macro when an import or an expansion brings one, else a helper or an error.
+    path: ?Path,
 
-    pub fn ready(g: Gate, c: *const Crate) bool {
+    pub fn ready(g: Gate, c: *Crate) !bool {
+        const path = g.path orelse return try named(c, g.scope, g.attr) != null;
         for ([_]@import("../defs.zig").Namespace{ .types, .values, .macros }) |ns| {
-            const r = c.table.resolve(g.scope, ns, g.path.segments.items, g.path.global) orelse continue;
+            const r = c.table.resolve(g.scope, ns, path.segments.items, path.global) orelse continue;
             if (r.unresolved == 0) return true;
         }
         return false;
     }
 
     pub fn reject(g: Gate, c: *Crate, p: Place) !void {
-        const seg = g.path.segments.items;
+        const path = g.path orelse return error.UndecidedAttribute;
+        const seg = path.segments.items;
         // Only a known module has a closed set of members after imports settle.
         if (seg.len > 1) {
-            const parent = c.table.resolve(g.scope, .types, seg[0 .. seg.len - 1], g.path.global);
+            const parent = c.table.resolve(g.scope, .types, seg[0 .. seg.len - 1], path.global);
             if (parent) |r| if (r.unresolved == 0 and r.res == .def and c.row(r.res.def).kind == .module and r.res.def != g.scope) {
                 return c.inactive.put(c.a, p, {});
             };
@@ -209,33 +224,75 @@ pub const Gate = struct {
     }
 };
 
-pub fn guard(c: *Crate, scope: ids.Def, places: []const Place, results: []?Resolved) !?Gate {
+/// What the attributes of an item say about when it is declared.
+pub const Verdict = union(enum) {
+    now,
+    wait: Gate,
+    /// The answer of this macro replaces the item. Null: it cannot be called, which is reported.
+    call: ?struct {
+        call: proc.Call,
+        /// The attributes of the item, if a derive among them comes before the macro.
+        derives: ?[]const Place,
+    },
+};
+
+/// Attributes act in order, once every `cfg` among them holds. `last`: a name that is still
+/// unknown stays so.
+pub fn guard(c: *Crate, scope: ids.Def, item: Place, places: []const Place, results: []?Resolved, last: bool) !Verdict {
+    const macros = c.options.expander != null and switch (c.ast(item.buffer).tag(item.node)) {
+        .field, .variant, .param_type, .param_const, .param_lifetime => false,
+        else => true,
+    };
+    var derived = false;
     for (places, results) |at, *slot| {
         const t = c.ast(at.buffer);
         if (t.tag(at.node) != .attr) continue;
-        slot.* = try resolve(c, scope, at);
-        const resolved = slot.* orelse continue;
+        const found = try named(c, scope, at);
+        slot.* = if (found) |r| builtin(c, at, r) else null;
+        const resolved = slot.* orelse {
+            const x = t.as(.attr, at.node);
+            // Without a prelude nothing resolves a derive, and it stays one.
+            const path = t.as(.path, x.path);
+            if (path.segments.len == 1 and path.global == .no and @import("derive.zig").deferred(c.view(at.buffer).word(@backingInt(t.token(t.list(path.segments)[0]))))) derived = true;
+            if (!macros or x.inner == .inner or c.proc(at) != null or @import("../attrs.zig").own(c, at)) continue;
+            const r = found orelse if (last) continue else return .{ .wait = .{ .scope = scope, .attr = at, .path = null } };
+            const d = r.res.def;
+            if (!proc.of(c, d, .attribute)) continue;
+            try c.record(.{ .buffer = at.buffer, .node = x.path }, r);
+            const call = if (derived and !@import("../replaced.zig").derivable(c, item)) error.InvalidDeriveTarget else proc.attribute(c, d, item, at, places);
+            return .{ .call = .{ .derives = if (derived) try c.work.dupe(Place, places) else null, .call = call catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                try c.fault(at, .gap, try std.fmt.allocPrint(c.a, "{s}: {s}", .{ c.text(c.row(d).name), @errorName(err) }));
+                return .{ .call = null };
+            } } };
+        };
+        if (resolved.kind == .derive or resolved.kind == .derive_const) {
+            derived = true;
+            try c.record(resolved.path, resolved.result);
+            try c.builtins.attributes.derives.put(c.a, at, resolved.kind == .derive_const);
+        }
         if (resolved.kind != .cfg_accessible) continue;
         const args = t.as(.attr, at.node).args;
         const v = c.view(at.buffer);
         var i = @backingInt(args.start);
         const end = @backingInt(args.end);
-        var gate: Gate = .{ .scope = scope, .attr = at, .path = .{} };
+        var path: Path = .{};
         if (i < end and v.tokens.tags[i] == .l_paren and v.mate[i] == end - 1) {
             i += 1;
-            gate.path.read(c, v, &i, end - 1) catch |err| {
+            path.read(c, v, &i, end - 1) catch |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
                 try c.fault(at, .invalid_attribute, "cfg_accessible");
                 continue;
             };
             if (i == end - 1) {
-                if (!gate.ready(c)) return gate;
+                const gate: Gate = .{ .scope = scope, .attr = at, .path = path };
+                if (!try gate.ready(c)) return .{ .wait = gate };
                 continue;
             }
         }
         try c.fault(at, .invalid_attribute, "cfg_accessible");
     }
-    return null;
+    return .now;
 }
 
 fn opaqueDefs(c: *Crate, x: Pending) ![]const ids.Def {
@@ -429,7 +486,20 @@ pub fn finish(c: *Crate) !void {
             continue;
         };
         const entry = try state.opaque_defs.getOrPut(c.a, x.item);
-        if (entry.found_existing) try c.fault(x.attr, .duplicate, "define_opaque") else entry.value_ptr.* = defs;
+        if (entry.found_existing) {
+            try c.fault(x.attr, .duplicate, "define_opaque");
+            continue;
+        }
+        entry.value_ptr.* = defs;
+        const owner = c.owners.get(x.item) orelse {
+            try c.fault(x.attr, .gap, "define_opaque item");
+            continue;
+        };
+        for (defs) |alias| {
+            const owners = try state.opaque_owners.getOrPut(c.a, alias);
+            if (!owners.found_existing) owners.value_ptr.* = .empty;
+            if (std.mem.indexOfScalar(ids.Def, owners.value_ptr.items, owner) == null) try owners.value_ptr.append(c.a, owner);
+        }
     }
     state.opaque_items.clearRetainingCapacity();
 }
@@ -445,8 +515,8 @@ test "rust.builtin attributes bind aliases and scope variant helpers to active d
             \\#[crate::later::apply(Build)] struct Early;
             \\#[rustc_builtin_macro(derive)] pub macro apply($t:tt){}
             \\mod later { pub use crate::apply; }
-            \\macro_rules! tagged { ($d:ty)=>{#[crate::apply($d)] enum Value {#[default] A{n:u32=7},B}} }
-            \\tagged!(Build);
+            \\macro_rules! tagged { ($d:ty,$m:ty)=>{#[crate::apply($d)] enum Value {#[$m] A{n:u32=7},B}} }
+            \\tagged!(Build,default);
             \\#[exists(Value)] #[mark(Later)] fn foo(){}
             \\#[exists(Imported)] pub fn kept(){}
             \\#[exists(nested::Missing)] pub fn missing(){}

@@ -862,8 +862,11 @@ fn pick(c: anytype, s: anytype, e: Expr, name: ids.Symbol, chain: *Chain, miss: 
                 else
                     continue,
             };
-            var found = try assoc.probe(c, s, e, name, if (step == .const_ptr) target else base, target, .all, miss);
-            if (found == null or found.?.is_trait) found = try chain.below(c, s, e, name, depth, target, miss) orelse found;
+            const on = if (step == .const_ptr) target else base;
+            // Only when no type owns such a method do the traits in scope compete.
+            const found = try assoc.probe(c, s, e, name, on, target, .own, miss) orelse
+                try chain.below(c, s, e, name, depth, target, miss) orelse
+                try assoc.probe(c, s, e, name, on, target, .scope, miss);
             if (found) |candidate| return .{ .depth = depth, .step = step, .target = target, .candidate = candidate };
         }
         if (chain.items.items.len == depth + 1 and !try chain.grow(c, s)) return null;
@@ -972,6 +975,9 @@ test "rust.body method dereferences, probes, borrows and discharges bounds" {
             return error.Reported;
         }
         pub fn coroutine(_: *Self, _: Def) query.Error!query.Coroutine {
+            return error.Reported;
+        }
+        pub fn held(_: *Self, _: Def) query.Error!T {
             return error.Reported;
         }
         const Iter = struct {

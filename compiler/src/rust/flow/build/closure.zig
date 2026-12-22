@@ -15,10 +15,12 @@ const T = ty.Ty;
 pub const Environment = struct {
     record: *const typed.Closure,
     ty: T,
+    /// The body is the coroutine of an `async fn`: the captures move into bindings of their own.
+    binds: bool = false,
     stand: std.array_hash_map.Auto(hir.Local, ?g.Local) = .empty,
 
     pub fn init(a: std.mem.Allocator, ts: ty.Types, record: *const typed.Closure, t: T) !Environment {
-        var env = Environment{ .record = record, .ty = if (record.kind == .fn_once) t else try ts.make(.{ .ref = .{ .ty = t, .mutability = if (record.kind == .fn_mut) .mut else .not, .region = .re_erased } }) };
+        var env = Environment{ .record = record, .ty = if (consumed(record)) t else try ts.make(.{ .ref = .{ .ty = t, .mutability = if (record.kind == .fn_mut) .mut else .not, .region = .re_erased } }) };
         for (record.captures) |cap| {
             const entry = try env.stand.getOrPut(a, cap.local);
             if (entry.found_existing and cap.path.len == 0) return error.DuplicateCapture;
@@ -26,14 +28,18 @@ pub const Environment = struct {
         }
         return env;
     }
+    /// The body gets the environment itself, not a reference to it.
+    fn consumed(record: *const typed.Closure) bool {
+        return record.kind == .fn_once or record.coroutine != null;
+    }
     fn field(env: *const Environment, s: anytype, idx: usize) !g.Place {
         const place = try env.slot(s, idx);
         return if (env.record.captures[idx].mode == .by_ref) try s.project(place, .deref) else place;
     }
     /// The environment's own field: for a capture by reference, that reference.
-    fn slot(env: *const Environment, s: anytype, idx: usize) !g.Place {
+    pub fn slot(env: *const Environment, s: anytype, idx: usize) !g.Place {
         const receiver = g.Place.of(@fromBackingInt(1));
-        const base = if (env.record.kind == .fn_once) receiver else try s.project(receiver, .deref);
+        const base = if (consumed(env.record)) receiver else try s.project(receiver, .deref);
         return s.project(base, .{ .field = .{ .index = @intCast(idx), .ty = env.record.captures[idx].ty } });
     }
     pub fn lookup(env: *Environment, s: anytype, l: hir.Local) !g.Place {
@@ -114,18 +120,21 @@ fn Rewrite(comptime S: type) type {
             return w.place(p) catch |err| {
                 const local = w.stands.get(p.local) orelse return err;
                 if (err == error.GapCapturePath) for (w.env.record.captures, 0..) |cap, i| {
-                    if (cap.local != local or cap.mode != .by_ref or cap.path.len != p.path.len + 1) continue;
-                    if (cap.path[p.path.len] == .deref and w.along(cap.path[0..p.path.len], p)) return w.env.slot(w.s, i);
+                    if (cap.local != local or cap.mode != .by_ref or cap.path.len <= p.path.len) continue;
+                    if (cap.path[p.path.len] != .deref or !w.along(cap.path[0..p.path.len], p)) continue;
+                    // Of the fields behind the pointer, only its last can be the slice.
+                    const slice = w.s.ts.tag(w.s.ts.get(cap.ty).ref.ty) == .slice;
+                    if (cap.path.len == p.path.len + 1 or slice) return w.env.slot(w.s, i);
                 };
                 return err;
             };
         }
     };
 }
-pub fn emit(s: anytype, t: T, d: g.Place, o: hir.Origin) anyerror!void {
+pub fn emit(s: anytype, e: usize, t: T, d: g.Place, o: hir.Origin) anyerror!void {
     const value = s.ts.get(t);
     const kind: g.Aggregate = switch (value) {
-        .closure => |cl| .{ .closure = .{ .def = cl.def, .args = cl.args } },
+        .closure => |cl| .{ .closure = .{ .def = cl.def, .args = cl.args, .written = s.annotations.of(e) } },
         .coroutine => |cl| .{ .coroutine = .{ .def = cl.def, .args = cl.args } },
         else => return error.GapClosureType,
     };
@@ -170,9 +179,13 @@ pub fn child(a: std.mem.Allocator, ts: ty.Types, h: *const hir.Body, t: *const t
     view.owner = cl.def;
     view.value = cl.body;
     var env = try Environment.init(a, ts, info, t.expr_ty[e]);
-    const frozen = try a.alloc(bool, info.captures.len);
-    for (frozen, info.captures) |*x, cap| x.* = cap.mode == .by_value and !facts.mutable[@backingInt(cap.local)];
     var out = try @import("mod.zig").inner(a, ts, &view, t, output, edition, overflow, facts, &env);
-    out.frozen = frozen;
+    out.frozen = try frozen(a, info, &facts);
+    return out;
+}
+
+pub fn frozen(a: std.mem.Allocator, record: *const typed.Closure, facts: *const Facts) ![]const bool {
+    const out = try a.alloc(bool, record.captures.len);
+    for (out, record.captures) |*x, cap| x.* = cap.mode == .by_value and !facts.mutable[@backingInt(cap.local)];
     return out;
 }

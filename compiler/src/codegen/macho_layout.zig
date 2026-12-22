@@ -651,7 +651,7 @@ test "rust.code a library import runs in the JIT and in an executable" {
     defer a.free(dir);
     const path = try std.fs.path.join(a, &.{ dir, "bound" });
     defer a.free(path);
-    try @import("macho.zig").writeExecutableFile(a, t.io, path, &code, id, "bound");
+    try (@import("executable.zig").Image{ .aarch64_macos = code }).write(a, t.io, path, id, "bound");
     const result = try std.process.run(a, t.io, .{ .argv = &.{path} });
     defer a.free(result.stdout);
     defer a.free(result.stderr);

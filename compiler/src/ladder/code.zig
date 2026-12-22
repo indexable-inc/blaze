@@ -9,6 +9,7 @@ const Keys = @import("keys.zig").Keys;
 const library = @import("../project/library.zig");
 const project = @import("../project/package.zig");
 const commands = @import("../project/commands.zig");
+const Image = @import("../codegen/executable.zig").Image;
 const Session = @import("../rust/session.zig").Session;
 const Dependency = @import("../rust/names/crate.zig").Dependency;
 const arm = @import("../codegen/aarch64.zig");
@@ -74,11 +75,11 @@ pub fn native(a: A, io: Io, argv: []const S, w: *Io.Writer, home: S) !u8 {
         return 1;
     };
     var hits: usize = 0;
-    var image = try mono.native.compile(a, io, home, &out.module, &hits);
+    var image = try mono.native.compile(a, io, home, .aarch64_macos, &out.module, &hits);
     defer image.deinit(a);
     var stats: Stats = .{};
     stats.add(out, start);
-    try @import("../codegen/macho.zig").writeExecutableFile(a, io, args[2], &image, out.entry, "entry");
+    try image.write(a, io, args[2], out.entry, "entry");
     try stats.print(w);
     try w.print("{d} reused native leaves\n", .{hits});
     return 0;
@@ -114,7 +115,9 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
     {
         if (roots.len != 1) return error.GapConfinedRunner;
         var failed: usize = 0;
+        var chosen: usize = 0;
         for (fixtures) |sample| {
+            if (!wanted(opts.only, sample.file, &chosen)) continue;
             const path = try std.fs.path.join(a, &.{ roots[0], sample.file });
             const src = Io.Dir.cwd().readFileAlloc(io, path, a, .limited(sample.source.len + 1)) catch |err| switch (err) {
                 error.FileNotFound, error.StreamTooLong => return error.GapConfinedRunner,
@@ -128,7 +131,7 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
                 try w.print("run: {s} FAILED {s} at definition {d}\n", .{ sample.file, product.fault orelse @errorName(err), product.at.index });
                 continue;
             };
-            var image = try arm.compileModule(a, &product.module, .native, .native());
+            var image: Image = .{ .aarch64_macos = try arm.compileModule(a, &product.module, .native, .native()) };
             defer image.deinit(a);
             stats.add(product, start);
             try mono.native.compare(a, io, sample.source, &.{ try std.process.executablePathAlloc(io, a), flag, sample.file }, &image, product.entry, .abort);
@@ -136,8 +139,9 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
         }
         // The fixtures above have a core of their own, without a panic runtime.
         const panic = try library_cfg.panic();
-        const lib = try library.Library.load(a, a, io, pool);
+        const lib = try library.Library.load(a, a, io, .{}, pool);
         for (programs.whole ++ programs.all, 0..) |p, i| {
+            if (!wanted(opts.only, p.name, &chosen)) continue;
             const source = if (i < programs.whole.len) p.body else try std.mem.concat(a, u8, &.{ programs.head, p.body, "\n" });
             const start = now();
             // One refused program says nothing about the next, so go on and fail at the end.
@@ -156,6 +160,7 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
             try w.print("run: {s} executable matches rustc\n", .{p.name});
         }
         for (programs.packaged) |p| {
+            if (!wanted(opts.only, p.package, &chosen)) continue;
             const start = now();
             const source = try std.mem.concat(a, u8, &.{ programs.head, programs.put, p.body, "\n" });
             var unit: project.Unit = undefined;
@@ -177,9 +182,22 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
             };
             try w.print("run: {s} confined executable matches rustc\n", .{p.package});
         }
+        if (chosen == 0) return error.UnknownProgram;
         try stats.print(w);
         return @intFromBool(failed != 0);
     }
+}
+
+/// `--only=a,b` runs the programs of those names.
+fn wanted(only: ?S, name: S, chosen: *usize) bool {
+    if (only) |text| {
+        var names_ = std.mem.splitScalar(u8, text, ',');
+        while (names_.next()) |n| {
+            if (std.mem.eql(u8, n, name)) break;
+        } else return false;
+    }
+    chosen.* += 1;
+    return true;
 }
 
 /// Each program sees only the library, never an earlier program. Null after `w` says why.
@@ -205,7 +223,7 @@ fn onTop(a: A, io: Io, front: *Session, source: S, deps: []const Dependency, wor
         return null;
     };
     var db = try front.queries(1);
-    return commands.program(a, io, try commands.userHome(), &db, root, workers, w);
+    return commands.program(a, io, try commands.userHome(), .aarch64_macos, &db, root, workers, w);
 }
 
 pub fn isWorker(args: []const S) bool {

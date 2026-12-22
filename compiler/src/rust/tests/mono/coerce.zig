@@ -2,7 +2,7 @@ const std = @import("std");
 
 test "rust.mono boxed objects run, end and measure what their vtable names" {
     var rows: @import("../programs.zig").Rows = .{};
-    const items = "#[lang=\"copy\"] trait Copy {} #[lang=\"drop\"] trait Drop {fn drop(&mut self);} #[lang=\"unsize\"] trait Unsize<T:PointeeSized>:PointeeSized{} #[lang=\"coerce_unsized\"] trait CoerceUnsized<T>{} " ++
+    const items = "#[lang=\"copy\"] trait Copy {} #[lang=\"panic_bounds_check\"] fn bounds(i:usize,n:usize)->!{loop{}} #[lang=\"drop\"] trait Drop {fn drop(&mut self);} #[lang=\"unsize\"] trait Unsize<T:PointeeSized>:PointeeSized{} #[lang=\"coerce_unsized\"] trait CoerceUnsized<T>{} " ++
         "#[lang=\"manually_drop\"] struct M<T>(T); #[lang=\"drop_glue\"] unsafe fn glue<T:PointeeSized>(_:&mut T){} #[lang=\"phantom_data\"] struct Phantom<T:PointeeSized>; " ++
         "#[rustc_intrinsic] unsafe fn size_of_val<T:PointeeSized>(p:*const T)->usize; #[rustc_intrinsic] unsafe fn align_of_val<T:PointeeSized>(p:*const T)->usize; " ++
         "impl<T:PointeeSized> Copy for *mut T{} impl<T:PointeeSized> Copy for *const T{} " ++
@@ -19,6 +19,8 @@ test "rust.mono boxed objects run, end and measure what their vtable names" {
         .{ "fn go(l:*mut i32){let mut d:i32=5; let b:Box<dyn Show>=Box(Unique{p:&mut d,mark:Phantom},l); unsafe{*l=(*b).show();}}", 59 },
         // The call takes the contents and ends them, and what is left of the box ends after it.
         .{ "fn go(l:*mut i32){let mut d=M(D(l,4)); let b:Box<dyn Once>=Box(Unique{p:&mut d.0,mark:Phantom},l); let v=(*b).once(); unsafe{*l=*l*100+v;}}", 4079 },
+        // The length that an index is checked against is in the pointer inside the box, also behind a reference.
+        .{ "fn at(b:&Box<[i32]>,i:usize)->i32{b[i]} fn go(l:*mut i32){let mut d=[5,6,7]; let mut b:Box<[i32]>=Box(Unique{p:&mut d,mark:Phantom},l); b[1]=8; let n=at(&b,1)*10+b[2]; unsafe{*l=n;}}", 879 },
         .{ "fn go(l:*mut i32){let mut d=Wide(1,2); let v:*mut dyn Show=&mut d; unsafe{*l=(size_of_val(v)*100+align_of_val(v)) as i32;}}", 3232 },
         .{ "fn go(l:*mut i32){let t=Tail{head:1,rest:Wide(1,2)}; let v:&Tail<dyn Show>=&t; unsafe{*l=(size_of_val(v)*100+align_of_val(v)) as i32;}}", 6432 },
         .{ "fn go(l:*mut i32){let t=Tail{head:1,rest:[1u8,2,3]}; let v:&Tail<[u8]>=&t; unsafe{*l=(size_of_val(v)*100+align_of_val(v)) as i32;}}", 602 },
@@ -63,6 +65,8 @@ test "rust.code unsizing through structs, to slices and to objects" {
         "impl Get for [u16;3]{fn get(&self)->i32{0}} fn f()->i32{let a=[1u16,2,3]; facts(&a) as i32-25}",
         "impl Get for [u16;3]{fn get(&self)->i32{0}} const K:usize={let a=[1u16,2,3]; facts(&a)}; fn f()->i32{K as i32-25}",
         "const fn g()->usize{let a=5i32; let p:*const dyn Get=aggregate_raw_ptr(&a as *const i32,table(&a)); facts(unsafe{&*p})} const K:usize=g(); fn f()->i32{K as i32-7}",
+        // Only the field of a record names the struct that it points to.
+        "struct Two(usize,usize); fn f()->i32{let a=5i32; let r:Raw<Counted<[i32;2]>>=unsafe{transmute(Raw{p:&a as *const i32})}; let w:Raw<Counted<[i32]>>=r; let t:Two=unsafe{transmute(w)}; t.1 as i32+35}",
     }) |case| dispatch.expectProgram(prelude, case, 37) catch |err| {
         std.debug.print("case {t}: {s}\n", .{ err, case });
         failed += 1;
@@ -129,6 +133,14 @@ test "rust.code a niche of sixteen bytes marks the other variants" {
     try std.testing.expectEqual(0, failed);
 }
 
+test "rust.code a type may hold a pointer to an array of itself" {
+    const prelude = "#![no_main] #[lang=\"pointee_sized\"] trait PointeeSized{} #[lang=\"meta_sized\"] trait MetaSized:PointeeSized{} #[lang=\"sized\"] trait Sized:MetaSized{} #[lang=\"copy\"] trait Copy{} impl<T> Copy for &T{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} #[lang=\"panic_bounds_check\"] fn bounds(_:usize,_:usize)->!{loop{}} #[rustc_intrinsic] const fn size_of<T>()->usize; const N:usize=2*2-1; trait Has{type X;} ";
+    for ([_][]const u8{
+        "struct Leaf<'a,V>{n:i32,vals:[V;N],up:[Opt<&'a Leaf<'a,V>>;N]} enum Opt<T>{No,Yes(T)} enum Value<'a>{Num(i32),Map(Opt<&'a Leaf<'a,Value<'a>>>)} fn f()->i32{let l=Leaf{n:20,vals:[Value::Num(17),Value::Num(2),Value::Map(Opt::No)],up:[Opt::No,Opt::No,Opt::No]}; match &Value::Map(Opt::Yes(&l)){Value::Map(Opt::Yes(l))=>match &l.vals[0]{Value::Num(n)=>l.n+*n,_=>1},_=>2}}",
+        "struct Tail<T:Has>{n:i32,last:T::X} struct Me<'a>(&'a Tail<Me<'a>>,i32); impl<'a> Has for Me<'a>{type X=[Me<'a>;0];} fn f()->i32{let t=Tail::<Me>{n:21,last:[]}; let m=Me(&t,16); m.0.n+m.1+(size_of::<Me>() as i32)-16}",
+    }) |case| try @import("../programs.zig").expectProgram(prelude, case, 37);
+}
+
 test "rust.code constants read and write packed fields" {
     const prelude =
         \\#[lang="copy"] trait Copy {} #[lang="drop"] trait Drop {fn drop(&mut self);} #[lang="drop_glue"] fn drop_glue<T>(_: &mut T) {} #[lang="panic_bounds_check"] const fn bounds(i:usize,n:usize)->!{loop{}}
@@ -170,4 +182,21 @@ test "rust.code matches constants that hold a pattern type or a raw pointer" {
         failed += 1;
     };
     try std.testing.expectEqual(0, failed);
+}
+
+test "rust.code the opaque type of an alias is what its defining items give it" {
+    const prelude = "#![no_main] #[lang=\"pointee_sized\"] trait PointeeSized{} #[lang=\"meta_sized\"] trait MetaSized:PointeeSized{} #[lang=\"sized\"] trait Sized:MetaSized{} #[lang=\"copy\"] trait Copy{} impl<T> Copy for &T{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} " ++
+        "#[rustc_builtin_macro(define_opaque)] macro define_opaque($t:tt){} #[rustc_intrinsic] const fn size_of<T>()->usize; trait Has{fn size(&self)->i32;} impl<T> Has for T{fn size(&self)->i32{size_of::<T>() as i32}} trait Get{fn get(&self)->i32;} impl Get for i32{fn get(&self)->i32{*self}} impl Get for &i32{fn get(&self)->i32{**self}} ";
+    for ([_][]const u8{
+        "type L=impl Get; #[define_opaque(L)] fn m()->L{37i32} fn f()->i32{m().get()}",
+        "type L<'a>=impl Get; #[define_opaque(L)] fn m(x:&i32)->L<'_>{x} fn f()->i32{m(&37).get()}",
+        // The function's parameters are the alias's in another order.
+        "struct P<A,B>(A,[B;2]); type L<A,B>=impl Has; #[define_opaque(L)] fn m<T,U:Copy>(t:T,u:[U;2])->L<U,T>{P(t,u)} fn f()->i32{let x:L<u8,[u8;35]>=m([0u8;35],[1u8,2]); x.size()}",
+        // Another item than the one that defines it holds it.
+        "type L=impl Get; struct Hold{n:i32,l:L} fn f()->i32{let h=Hold{n:30,l:m()}; h.n+h.l.get()} #[define_opaque(L)] fn m()->L{7i32}",
+        "type L=impl Get; #[define_opaque(L)] fn m()->L{30i32} #[define_opaque(L)] fn k()->L{7i32} fn f()->i32{m().get()+k().get()}",
+        "type L=impl Get; #[define_opaque(L)] const C:L=37i32; fn f()->i32{C.get()}",
+    }) |case| try @import("../programs.zig").expectProgram(prelude, case, 37);
+    // Two values of different types have no common layout.
+    try std.testing.expectError(error.GapOpaqueInstantiation, @import("../programs.zig").expectProgram(prelude, "type L=impl Has; #[define_opaque(L)] fn m()->L{1u8} #[define_opaque(L)] fn k()->L{1u16} fn f()->i32{m().size()+k().size()}", 0));
 }

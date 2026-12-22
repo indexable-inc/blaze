@@ -20,6 +20,63 @@ fn table(cases: []const struct { []const u8, ?[]const u8 }) !void {
     }
 }
 
+test "rust.items a method of an impl serves wherever the trait's is called" {
+    const more = "struct Co<'a,T>(&'a T); struct In<'a>(&'a mut &'a u8,fn(&'a u8)->&'a u8); struct W<'a>(&'a u8); trait P{type V;} trait Mk<'a>{type V;} #[lang=\"send\"] unsafe auto trait Send{} enum Option<T>{None,Some(T)} ";
+    // Every verdict is rustc's, and every code but the one for `+'static`, which it calls E0477.
+    const cases = [_]struct { []const u8, ?[]const u8 }{
+        .{ "trait T{fn m(&self)->&W<'_>;} impl T for u8{fn m(&self)->&W<'static>{loop{}}}", null },
+        .{ "trait T{fn m(&self)->&W<'static>;} impl T for u8{fn m(&self)->&W<'_>{loop{}}}", "E0803" },
+        .{ "trait T{fn m<'a>(&self,x:&'a u8)->&'a u8;} impl T for u8{fn m<'a>(&'a self,x:&'a u8)->&'a u8{x}}", "E0803" },
+        .{ "trait T{fn m<'a>(&self,x:&'a u8)->&'a u8;} impl T for u8{fn m<'a,'b>(&'b self,x:&'a u8)->&'b u8{loop{}}}", "E0803" },
+        .{ "trait T{fn m<'a,'b>(x:&'a u8,y:&'b u8)->&'a u8;} impl T for u8{fn m<'a>(x:&'a u8,y:&'a u8)->&'a u8{x}}", "E0803" },
+        .{ "trait T{fn m<'a,'b>(x:&'a u8,y:&'b u8)->In<'a>;} impl T for u8{fn m<'a>(x:&'a u8,y:&'a u8)->In<'a>{loop{}}}", "E0803" },
+        .{ "trait T{fn m<'a,'b>(x:In<'a>,y:In<'b>);} impl T for u8{fn m<'a>(x:In<'a>,y:In<'a>){}}", "E0803" },
+        .{ "trait T{fn m<'a,'b>(x:Co<'a,u8>,y:Co<'b,u8>);} impl T for u8{fn m<'a>(x:Co<'a,u8>,y:Co<'a,u8>){}}", null },
+        .{ "trait T{fn m<'a>(x:&'a u8);} impl T for u8{fn m(x:&'static u8){}}", "E0478" },
+        .{ "trait T{fn m(x:&'static u8);} impl T for u8{fn m<'a>(x:&'a u8){}}", null },
+        .{ "trait T<'i>{fn m(x:&'i u8)->Self;} impl<'a,'i> T<'i> for W<'a> where 'i:'a{fn m(x:&'a u8)->W<'a>{W(x)}}", null },
+        .{ "trait T<'i>{fn m(x:&'i u8)->Self;} impl<'a,'i> T<'i> for W<'a>{fn m(x:&'a u8)->W<'a>{W(x)}}", "E0478" },
+        .{ "trait T<'i>{fn m(x:&'i u8)->Self;} impl<'a,'i> T<'i> for &'a &'i u8{fn m(x:&'a u8)->&'a &'i u8{loop{}}}", null },
+        .{ "trait T{fn m<'a,'b>(z:&'a &'b u8,x:&'b u8);} impl T for u8{fn m<'a>(z:&'a &'a u8,x:&'a u8){}}", null },
+        .{ "trait T<X>{fn m(x:X);} impl<'a,'b> T<&'a &'b u8> for W<'b>{fn m(x:&'a &'a u8){}}", null },
+        .{ "trait T{fn m(f:fn(&'static u8));} impl T for u8{fn m(f:for<'a> fn(&'a u8)){}}", "E0478" },
+        .{ "trait T{fn m(f:for<'a> fn(&'a u8));} impl T for u8{fn m(f:fn(&'static u8)){}}", null },
+        .{ "trait T{fn m(f:for<'a> fn(&'a u8)->&'a u8);} impl T for u8{fn m<'b>(f:fn(&'b u8)->&'b u8){}}", null },
+        .{ "trait T{fn m<'b>(f:fn(&'b u8)->&'b u8);} impl T for u8{fn m(f:for<'a> fn(&'a u8)->&'a u8){}}", "E0478" },
+        .{ "trait T{fn m<V:P>(v:V)->V::V;} impl T for u8{fn m<V:P>(v:V)-><V as P>::V{loop{}}}", null },
+        .{ "trait T<'d>{type E;fn m<V:Mk<'d>>(self,v:V)->(V::V,Self::E);} impl<'d,'a,E> T<'d> for Co<'a,E>{type E=E;fn m<V>(self,v:V)->(V::V,E) where V:Mk<'d>{loop{}}}", null },
+        .{ "trait T<'d>{type E;fn m<V:Mk<'d>>(self,v:V)->(V::V,Self::E);} impl<'d,'a,E> T<'d> for Co<'a,E>{type E=E;fn m<V>(self,v:V)->(V::V,u8) where V:Mk<'d>{loop{}}}", "E0053" },
+        .{ "trait T{fn m(&self)->impl P;} impl T for u8{fn m(&self)->impl P{Q}} struct Q; impl P for Q{type V=u8;}", null },
+        .{ "trait T{fn m(&self)->impl P;} impl T for u8{fn m(&self)->Q{Q}} struct Q; impl P for Q{type V=u8;}", null },
+        .{ "trait T{fn m(&self,x:u8)->Option<impl P>;} impl T for u8{fn m(&self,x:u16)->Option<Q>{loop{}}} struct Q; impl P for Q{type V=u8;}", "E0053" },
+        .{ "trait T{fn m(&self)->Option<impl P>;} impl T for u8{fn m(&self)->Q{Q}} struct Q; impl P for Q{type V=u8;}", "E0053" },
+        .{ "trait T{fn m(x:&mut dyn P<V=u8>);} impl T for u8{fn m<'a>(x:&'a mut (dyn P<V=u8>+'a)){}}", null },
+        .{ "type R<'a>=Co<'a,W<'a>>; trait T{fn m<'a>(&'a self)->R<'a>;} impl<'a> T for R<'a>{fn m(&self)->R<'a>{loop{}}}", null },
+        .{ "trait T{type L:'static;type B<'a>;fn m<'a>(y:&'a W<'a>)->&'a Self::B<'a>;} impl T for u8{type L=W<'static>;type B<'a>=W<'a>;fn m<'a>(y:&'a W<'a>)->&'a Self::B<'a>{y}}", null },
+        .{ "trait T{type B<'a>;fn m<'a>(y:&'a Self::B<'a>)->&'a Self::B<'a>;} impl T for u8{type B<'a>=W<'a>;fn m<'a>(y:&'a W<'a>)->&'a Self::B<'a>{y}}", null },
+        .{ "trait T{type B<'a>;fn m<'a>(y:&'a u8)->Self::B<'a>;} impl T for u8{type B<'a>=W<'a>;fn m<'a>(y:&'a u8)->W<'static>{loop{}}}", null },
+        .{ "trait T{type B<'a>;fn m<'a>(y:&'a u8)->Self::B<'static>;} impl T for u8{type B<'a>=W<'a>;fn m<'a>(y:&'a u8)->W<'a>{loop{}}}", "E0803" },
+        .{ "trait T{fn m(&self)->impl P;} impl T for u8{fn m(&self)->W<'_>{loop{}}}", "E0277" },
+        .{ "trait T{fn m(&self)->impl P<V=u8>;} impl T for u8{fn m(&self)->Q{Q}} struct Q; impl P for Q{type V=u8;} struct Y<'a>(&'a u8); impl<'a> P for Y<'a>{type V=&'a u8;}", null },
+        .{ "trait T{fn m(&self)->impl P<V=u16>;} impl T for u8{fn m(&self)->Q{Q}} struct Q; impl P for Q{type V=u8;} struct Y<'a>(&'a u8); impl<'a> P for Y<'a>{type V=&'a u8;}", "E0271" },
+        .{ "trait T{fn m<'a>(&self,x:&'a u8)->impl P<V=&'a u8>;} impl T for u8{fn m<'a>(&self,x:&'a u8)->Y<'a>{Y(x)}} struct Q; impl P for Q{type V=u8;} struct Y<'a>(&'a u8); impl<'a> P for Y<'a>{type V=&'a u8;}", null },
+        .{ "trait T{fn m<'a>(&self,x:&'a u8)->impl P<V=&'a u8>;} impl T for u8{fn m<'a>(&self,x:&'a u8)->Y<'static>{loop{}}} struct Q; impl P for Q{type V=u8;} struct Y<'a>(&'a u8); impl<'a> P for Y<'a>{type V=&'a u8;}", "E0478" },
+        .{ "trait T{fn m<'a>(&self,x:&'a u8)->impl P<V=&'a u8>;} impl T for u8{fn m<'a>(&self,x:&'a u8)->impl P<V=&'a u8>{Y(x)}} struct Q; impl P for Q{type V=u8;} struct Y<'a>(&'a u8); impl<'a> P for Y<'a>{type V=&'a u8;}", null },
+        .{ "trait T{fn m<'a>(&self,x:&'a u8)->impl P+'a;} impl T for u8{fn m<'a>(&self,x:&'a u8)->Y<'a>{Y(x)}} struct Q; impl P for Q{type V=u8;} struct Y<'a>(&'a u8); impl<'a> P for Y<'a>{type V=&'a u8;}", null },
+        .{ "trait T{fn m<'a>(&self,x:&'a u8)->impl P+'static;} impl T for u8{fn m<'a>(&self,x:&'a u8)->Y<'a>{Y(x)}} struct Q; impl P for Q{type V=u8;} struct Y<'a>(&'a u8); impl<'a> P for Y<'a>{type V=&'a u8;}", "E0803" },
+        .{ "trait T{fn m<X:P>(x:X)->impl P+'static;} impl T for u8{fn m<X:P>(x:X)->X{x}}", "E0310" },
+        .{ "trait T{fn m<X:P>(x:X)->impl P;} impl T for u8{fn m<X:P>(x:X)->X{x}}", null },
+        .{ "trait T{fn m()->impl P<V=impl P>;} impl T for u8{fn m()->Z{Z}} struct Z; impl P for Z{type V=Q;} struct Q; impl P for Q{type V=u8;} struct Y<'a>(&'a u8); impl<'a> P for Y<'a>{type V=&'a u8;}", null },
+        .{ "trait T{fn m()->impl P<V=impl P>;} impl T for u8{fn m()->Q{Q}} struct Q; impl P for Q{type V=u8;} struct Y<'a>(&'a u8); impl<'a> P for Y<'a>{type V=&'a u8;}", "E0277" },
+        .{ "trait T{fn m<'a,X:P+'static,S:P>(&'a self,s:&'a S)->impl P+'a;} impl T for u8{fn m<'a,X:P+'static,S:P>(&'a self,s:&'a S)->impl P+'a{s}} impl<'a,S:P> P for &'a S{type V=u8;}", null },
+        .{ "trait T{fn m<'a,X:P+'static,S:P>(&'a self,s:&'a S)->impl P+'a;} impl T for u8{fn m<'a,X:P+'static,S:P>(&'a self,s:&'a S)->&'a S{s}} impl<'a,S:P> P for &'a S{type V=u8;}", null },
+        .{ "trait T{fn m<'a,S:P>(&'a self,s:S)->impl P+'a;} impl T for u8{fn m<'a,S:P>(&'a self,s:S)->S{s}}", "E0309" },
+        .{ "trait T{fn m(x:&[u8]);} impl T for u8{fn m(x:&[u16]){}}", "E0053" },
+        .{ "trait T{fn m<A,B>(a:A,b:B);} impl T for u8{fn m<A,B>(a:B,b:A){}}", "E0053" },
+    };
+    inline for (cases) |case| try table(&.{.{ more ++ case[0], case[1] }});
+}
+
 test "rust.items a type that holds itself by value has no size" {
     try table(&.{
         .{ "struct S{x:S}", "E0072" },
@@ -103,4 +160,69 @@ test "rust.items an associated type is looked up where its parameter or impl dec
         .{ "trait C<R>{type X; fn f()->Self::X;} struct N<T>(T); impl<T:B> C<N<T>> for T{type X=u8; fn f()->Self::X{loop{}}}", null },
         .{ "trait C{fn f(x:&u8);} impl<T:B> C for T{fn f(x:&Self::X){}}", "E0220" },
     });
+}
+
+test "rust.items an object type names a trait that a vtable can stand for" {
+    const more = "#[lang=\"unsize\"] trait Unsize<T:?Sized>{} #[lang=\"dispatch_from_dyn\"] trait Go<T>{} #[lang=\"send\"] unsafe auto trait Send{} #[lang=\"clone\"] trait Clone:Sized{fn clone(&self)->Self;} struct P<T:?Sized>(*const T); impl<T:?Sized+Unsize<U>,U:?Sized> Go<P<U>> for P<T>{} struct N<T:?Sized>(*const T); trait G<T:?Sized>{} trait Bad{fn f();} trait E{} ";
+    const cases = [_]struct { []const u8, bool }{
+        // Every verdict is rustc's.
+        .{ "trait D{fn f();} fn u(_:&dyn D){}", false },
+        .{ "trait D{fn f() where Self:Sized;} fn u(_:&dyn D){}", true },
+        .{ "trait D{fn f() where Self:Clone;} fn u(_:&dyn D){}", true },
+        .{ "trait D{fn f<X>(&self,x:X);} fn u(_:&dyn D){}", false },
+        .{ "trait D{fn f<X>(&self,x:X) where Self:Sized;} fn u(_:&dyn D){}", true },
+        .{ "trait D{fn f(&self,x:impl E);} fn u(_:&dyn D){}", false },
+        .{ "trait D{fn f<const K:usize>(&self);} fn u(_:&dyn D){}", false },
+        .{ "trait D{fn f<'a>(&'a mut self,x:&'a u8)->&'a dyn D;} fn u(_:&dyn D){}", true },
+        .{ "trait D{fn f(&self)->Self;} fn u(_:&dyn D){}", false },
+        .{ "trait D{fn f(&self,x:&Self);} fn u(_:&dyn D){}", false },
+        .{ "trait D{fn f(&self,x:&dyn G<Self>);} fn u(_:&dyn D){}", false },
+        .{ "trait D{fn f(&self)->impl E;} fn u(_:&dyn D){}", false },
+        .{ "trait D{fn f(self);} fn u(_:&dyn D){}", true },
+        .{ "trait D{fn f(self:P<Self>);} fn u(_:&dyn D){}", true },
+        .{ "trait D{fn f(self:N<Self>);} fn u(_:&dyn D){}", false },
+        .{ "trait D{fn f(self:P<P<Self>>);} fn u(_:&dyn D){}", false },
+        .{ "trait D{fn f(self:&P<Self>);} fn u(_:&dyn D){}", false },
+        .{ "trait D{fn f(self:&&Self);} fn u(_:&dyn D){}", false },
+        .{ "trait D:Sized{} fn u(_:&dyn D){}", false },
+        .{ "trait D where Self:Sized{} fn u(_:&dyn D){}", false },
+        .{ "trait D:Clone{} fn u(_:&dyn D){}", false },
+        .{ "trait D:Bad{} fn u(_:&dyn D){}", false },
+        .{ "trait D:G<Self>{} fn u(_:&dyn D){}", false },
+        .{ "trait C:G<Self>{} trait D:C{} fn u(_:&dyn D){}", false },
+        .{ "trait D:G<u8>+Send{} fn u(_:&dyn D){}", true },
+        .{ "trait D{const K:u8;} fn u(_:&dyn D){}", false },
+        .{ "trait D{type X<'a>;} fn u(_:&dyn D){}", false },
+        .{ "trait D{type X<'a> where Self:Sized;} fn u(_:&dyn D){}", true },
+        .{ "trait D{type X;fn f(&self)->Self::X;} fn u(_:&dyn D<X=u8>){}", true },
+        .{ "trait D:B<X=u8>{fn f(&self)->Self::X;} fn u(_:&dyn D){}", true },
+        .{ "trait D{fn f(&self)->Self::X where Self:B;} fn u(_:&dyn D){}", false },
+        .{ "trait D{type X:G<Self>;} fn u(_:&dyn D<X=u8>){}", false },
+        .{ "trait D{type X:G<Self::Y>;type Y;} fn u(_:&dyn D<X=u8,Y=u8>){}", true },
+        .{ "trait D{fn f(&self) where Self:E;} fn u(_:&dyn D){}", false },
+        .{ "trait D{fn f(&self) where Self:Send;} fn u(_:&dyn D){}", true },
+        .{ "trait D{fn f<'a>(&'a self) where Self:'a;} fn u(_:&dyn D){}", true },
+        .{ "trait D{fn f(&self) where u8:G<Self>;} fn u(_:&dyn D){}", false },
+        // Where it is named.
+        .{ "struct S(P<dyn Bad>);", false },
+        .{ "type T=dyn Bad;", true },
+        .{ "type T=dyn Bad; fn f(_:&T){}", false },
+        .{ "impl E for dyn Bad{}", false },
+        .{ "impl G<dyn Bad> for u8{}", false },
+        .{ "impl dyn Bad{}", false },
+        .{ "fn f(_:fn(&dyn Bad)){}", false },
+        .{ "fn f<X:G<dyn Bad>>(){}", false },
+        .{ "trait Q{type O:?Sized;} impl Q for u8{type O=dyn Bad;}", false },
+        .{ "trait Q{fn m(&self,x:&dyn Bad);}", false },
+        .{ "trait Q{fn f(&self,x:&dyn Q)->Self;}", false },
+    };
+    var wrong: usize = 0;
+    for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        const got = try items(try std.mem.concat(std.heap.page_allocator, u8, &.{ lang, more, case[0] }));
+        if (std.mem.eql(u8, got orelse "", if (case[1]) "" else "E0038")) continue;
+        std.debug.print("{s}: {s}\n", .{ case[0], got orelse "accepted" });
+        wrong += 1;
+    }
+    try std.testing.expectEqual(0, wrong);
 }

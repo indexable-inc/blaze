@@ -39,7 +39,10 @@ pub fn meta(p: *P) E!t.Index {
 fn attribute(p: *P, at: t.Token, inner: bool) E!t.Index {
     const unsafe_ = p.eat(.kw_unsafe);
     if (unsafe_) _ = try p.expect(.l_paren);
+    // `#[$t]`: a type fragment can be a path.
+    const fragment = p.eat(.open_none);
     const path = try paths.path(p, .simple);
+    if (fragment) _ = try p.expect(.close_none);
     const start = p.at();
     switch (p.tag()) {
         .l_brace, .l_bracket, .l_paren => _ = try p.group(),

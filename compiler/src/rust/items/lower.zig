@@ -82,11 +82,16 @@ pub fn lifetime(q: anytype, d: Def, c: *Context, t: tree.OptToken) Error!ty.Regi
         const text = q.text(name);
         if (std.mem.eql(u8, text, "'static")) return .re_static;
         if (!std.mem.eql(u8, text, "'_")) {
-            for (src.tree.list(c.binder), 0..) |param, i| {
+            var at: ?*const Context = c;
+            var depth: u32 = 0;
+            while (at) |inner| : ({
+                at = inner.around;
+                depth += 1;
+            }) for (src.tree.list(inner.binder), 0..) |param, i| {
                 if (src.tree.tag(param) != .param_lifetime) return q.fail(d, "non-region binder");
                 if (src.tokens.text[@backingInt(src.tree.as(.param_lifetime, param).name)] == name)
-                    return q.types.make(.{ .re_bound = .{ .depth = 0, .index = @intCast(i) } });
-            }
+                    return q.types.make(.{ .re_bound = .{ .depth = depth, .index = @intCast(i) } });
+            };
             var g = c.generics orelse try q.generics(d);
             while (true) {
                 for (g.own, 0..) |p, i| {
@@ -118,9 +123,10 @@ pub fn lifetime(q: anytype, d: Def, c: *Context, t: tree.OptToken) Error!ty.Regi
     }
     if (!c.input) {
         if (c.output) |r| return r;
-        const around = c.around orelse return q.fail(d, "E0106");
+        const around = if (c.shut) null else c.around;
+        if (around == null) return q.fail(d, "E0106");
         // The object's binder lies between this place and the elided region's.
-        return fold.shift(q.types, try lifetime(q, d, around, .none), 1) catch |err| switch (err) {
+        return fold.shift(q.types, try lifetime(q, d, around.?, .none), 1) catch |err| switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             else => q.fail(d, "elided region binder"),
         };
@@ -233,7 +239,7 @@ fn endpoint(q: anytype, d: Def, c: *Context, n: Index, base: ty.Ty) Error!ty.Con
     if (tr.tag(n) == .pat_lit) return constant(q, d, c, tr.as(.pat_lit, n).value, base);
     if (tr.tag(n) != .pat_path) return q.gap(d, "range pattern endpoint");
     const path = tr.as(.pat_path, n).path;
-    const p = q.path(d, path) orelse return q.fail(d, "unresolved range pattern endpoint");
+    const p = try paths.resolved(q, d, path, "unresolved range pattern endpoint");
     if (p.unresolved == 0 and p.res == .def and q.kind(p.res.def) == .const_) {
         if (try q.typeOf(p.res.def) != base) return q.fail(d, "E0308");
         return constant(q, d, c, path, base);
@@ -273,7 +279,7 @@ pub fn constant(q: anytype, d: Def, c: *Context, n: Index, expected: ty.Ty) Erro
                 inline .ty_path, .expr_path => |x| x.path,
                 else => value,
             };
-            const partial = q.path(d, p) orelse return q.fail(d, "unresolved const path");
+            const partial = try paths.resolved(q, d, p, "unresolved const path");
             if (partial.unresolved == 0 and partial.res == .def) {
                 const target = partial.res.def;
                 switch (q.kind(target)) {

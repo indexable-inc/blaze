@@ -151,7 +151,11 @@ const Glue = struct {
                 if (info.kind == .union_) return p;
                 var fields: std.ArrayList(Field) = .empty;
                 for (info.variants, 0..) |variant, v| for (variant.fields, 0..) |id, i| {
-                    const ft = try types.fold.subst(ts, try solver.q.typeOf(id), adt.args);
+                    var ft = try types.fold.subst(ts, try solver.q.typeOf(id), adt.args);
+                    // A step into the field reads this type, so it must be the one that the field has.
+                    if (comptime @hasDecl(@TypeOf(solver.*), "normalize")) if (ts.flags(ft).has_alias) {
+                        _ = try solver.normalize(&ft);
+                    };
                     const last = try s.part(solver, ft) orelse continue;
                     try fields.append(s.a, .{ .variant = @intCast(v), .projection = .{ .field = .{ .index = @intCast(i), .ty = ft } }, .end = last });
                 };
@@ -271,12 +275,14 @@ const Glue = struct {
         if (panic) |u| s.blocks.items[@backingInt(u.step)].terminator = .{ .goto = element.unwind.cleanup };
         var init = try s.write(cursor, .{ .use = try s.literal(0) });
         if (size) |dest| {
-            // The length of a slice is beside the pointer that reaches it.
-            const steps = s.path.items;
-            if (steps.len == 0 or steps[steps.len - 1] != .deref) return error.GapUnsizedFieldDrop;
-            s.path.shrinkRetainingCapacity(steps.len - 1);
+            // The length of a slice is beside the pointer that reaches it, or what has it as its last field.
+            const len_of = s.path.items.len;
+            var n = len_of;
+            while (n != 0 and s.path.items[n - 1] == .field) n -= 1;
+            if (n == 0 or s.path.items[n - 1] != .deref) return error.InvalidUnsizedPlace;
+            s.path.items.len = n - 1;
             _ = try s.write(dest, .{ .unary = .{ .op = .ptr_metadata, .value = .{ .copy = try s.place() } } });
-            s.path.appendAssumeCapacity(.deref);
+            s.path.items.len = len_of;
             init.len = 2;
         }
         return .{ .target = try s.block(.{ .goto = main.head }, init, false), .unwind = tail.unwind };

@@ -19,6 +19,7 @@
 //!   signature(def) Error!Signature
 //!   callable(def) Error!Callable
 //!   coroutine(def) Error!Coroutine
+//!   held(def) Error!List                      the types that a coroutine can hold while it is suspended
 //!   adt(def) Error!*const Adt
 //!   trait(def) Error!*const Trait
 //!   impl(def) Error!*const Impl
@@ -75,7 +76,8 @@ pub fn arity(q: anytype, ts: ty.Types, def: Def) !usize {
     return (try q.generics(def)).count();
 }
 
-/// The item whose body gives an opaque type its value. One can be written in a bound of another.
+/// The item that declares an opaque type. Unless it is an alias, its body gives the type its value.
+/// One can be written in a bound of another.
 pub fn definer(q: anytype, def: Def) ?Def {
     var at = q.parent(def) orelse return null;
     while (q.kind(at) == .opaque_type) at = q.parent(at) orelse return null;
@@ -113,7 +115,14 @@ pub const Signature = struct {
 };
 
 pub const Callable = struct { kind: ty.ClosureKind, signature: Signature, captures: ty.List };
-pub const Coroutine = struct { kind: enum { future, gen, async_gen, plain }, resume_ty: ty.Term, yield_ty: ty.Term, output: ty.Term, fields: ty.List };
+pub const Coroutine = struct {
+    kind: Kind,
+    resume_ty: ty.Term,
+    yield_ty: ty.Term,
+    output: ty.Term,
+
+    pub const Kind = enum { future, gen, async_gen, plain };
+};
 
 pub const Adt = struct {
     kind: enum { struct_, union_, enum_ },

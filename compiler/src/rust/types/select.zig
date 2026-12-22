@@ -32,8 +32,9 @@ pub fn resolveInstance(s: anytype, method: Def, args: Term) !Instance {
     const all = ts.items(args);
     const trait_args = try query.front(s.q, ts, parent, args);
     if (trait_args == Term.no_args or all.len != (try s.q.generics(method)).count()) return error.InstanceArity;
-    if (ts.tag(all[0].term()) == .dynamic) return error.VirtualDispatch;
     const chosen = try s.selectImpl(parent, trait_args) orelse {
+        // The object implements the trait itself, so only its vtable knows the body.
+        if (ts.tag(all[0].term()) == .dynamic) return error.VirtualDispatch;
         if (comptime !@hasDecl(std.meta.Child(@TypeOf(s)), "traitGoal")) return error.NoImplementingItem;
         // The language implements the trait, so its own body is the only one.
         const given = switch (s.q.node(method)) {
@@ -180,12 +181,14 @@ fn dropInner(s: anytype, t: Term, seen: *IdMap(Term, bool), depth: usize) anyerr
             // Elements without a destructor settle an array of any length.
             const known = ts.get(arr.len);
             if (known == .ct_int and known.ct_int.w0 | known.ct_int.w1 | known.ct_int.w2 | known.ct_int.w3 == 0) return false;
-            if (!try dropInner(s, arr.elem, seen, depth + 1)) return false;
-            return if (known == .ct_int) true else error.UnknownArrayLength;
+            // One of unknown length may have elements.
+            return dropInner(s, arr.elem, seen, depth + 1);
         },
         .slice => |slice| return dropInner(s, slice.elem, seen, depth + 1),
         inline .pattern, .via => |p| return dropInner(s, p.ty, seen, depth + 1),
-        .tuple, .closure, .coroutine_closure, .coroutine, .adt => {},
+        // Its glue decides by the state that it is in.
+        .coroutine => return true,
+        .tuple, .closure, .coroutine_closure, .adt => {},
         .alias => {
             if (comptime !@hasDecl(@TypeOf(s.*), "normalize")) return error.UnnormalizedDropType;
             var concrete = t;
@@ -223,9 +226,8 @@ fn dropInner(s: anytype, t: Term, seen: *IdMap(Term, bool), depth: usize) anyerr
                 if (try dropInner(s, elem.term(), seen, depth + 1)) return true;
             }
         },
-        inline .closure, .coroutine_closure, .coroutine => |c, tag| {
-            const fields = if (tag == .coroutine) (try s.q.coroutine(c.def)).fields else (try s.q.callable(c.def)).captures;
-            for (ts.items(try fold.subst(ts, fields, c.args))) |field| {
+        inline .closure, .coroutine_closure => |c| {
+            for (ts.items(try fold.subst(ts, (try s.q.callable(c.def)).captures, c.args))) |field| {
                 if (try dropInner(s, field.term(), seen, depth + 1)) return true;
             }
         },
@@ -299,9 +301,6 @@ const Fixture = struct {
         fn callable(_: Q, _: Def) !query.Callable {
             return error.Reported;
         }
-        fn coroutine(_: Q, _: Def) !query.Coroutine {
-            return error.Reported;
-        }
     };
 };
 
@@ -340,5 +339,5 @@ test "rust.types select method suffix, supertrait slots and transitive drop" {
     try t.expect(!try needsDrop(&s, try ts.make(.{ .array = .{ .elem = outer, .len = zero } })));
     const open = try ts.make(.{ .ct_param = .{ .index = 0, .name = .empty } });
     try t.expect(!try needsDrop(&s, try ts.make(.{ .array = .{ .elem = .i32, .len = open } })));
-    try t.expectError(error.UnknownArrayLength, needsDrop(&s, try ts.make(.{ .array = .{ .elem = outer, .len = open } })));
+    try t.expect(try needsDrop(&s, try ts.make(.{ .array = .{ .elem = outer, .len = open } })));
 }

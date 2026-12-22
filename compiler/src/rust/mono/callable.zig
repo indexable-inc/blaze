@@ -43,6 +43,8 @@ pub fn find(queue: anytype, key: T) anyerror!bool {
             var b = try start(queue, key);
             _ = try b.local(.unit);
             const value = args[0].term();
+            // The drop body of its machine, which nothing lays out yet.
+            if (ts.tag(value) == .coroutine) return error.GapCoroutineState;
             const self = try b.local(try ts.make(.{ .ref = .{ .ty = value, .mutability = .mut, .region = .re_erased } }));
             try b.end(.{ .drop = .{ .place = try b.project(self, .deref), .target = @fromBackingInt(1), .unwind = b.unwind } });
             try b.end(.return_);

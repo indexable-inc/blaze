@@ -89,7 +89,12 @@ const Orders = struct {
         slot.finer = finer;
     }
 };
+/// Its answers hold for one view of opaque types, so what looks through them has its own.
 pub const Cache = struct {
+    /// Gives the value of an opaque type, erased. Null where its bounds are all that anyone may know.
+    reveal: ?struct { context: *anyopaque, run: *const fn (*anyopaque, Term) anyerror!Term } = null,
+    /// For the same body once it is proved: the cache that looks through opaque types.
+    proved: ?*Cache = null,
     variance: Variance = .{},
     /// See `flow/check/reach.zig`.
     reach: Variance = .{},
@@ -199,7 +204,7 @@ pub fn Solver(comptime Q: type) type {
             s.closure_reads +%= 1;
             return s.table.closures.get(d) orelse try s.q.callable(d);
         }
-        /// What it yields and returns. What it holds while suspended is `s.q.coroutine`'s to say.
+        /// What it yields and returns. What it holds while suspended is `s.q.held`'s to say.
         pub fn coroutine(s: *Self, d: Def) !query.Coroutine {
             s.closure_reads +%= 1;
             return s.table.coroutines.get(d) orelse try s.q.coroutine(d);
@@ -489,6 +494,7 @@ pub fn Solver(comptime Q: type) type {
             if (ts.flags(args).has_alias) {
                 var normalized = args;
                 const answer = try s.normalize(&normalized);
+                if (answer.status == .ambiguous and kind == .is_trait and kind.is_trait.polarity == .positive and try s.refutes(kind.is_trait)) return no(g);
                 if (answer.status != .yes) return answer;
                 // What is left unchanged are aliases that nothing here defines.
                 if (normalized != try s.table.resolve(args)) {
@@ -666,7 +672,10 @@ pub fn Solver(comptime Q: type) type {
                             var inner = a;
                             const r = try s.normalize(&inner.args);
                             if (r.status != .yes) return r;
-                            try s.table.bind(o.target, try s.ts.make(.{ .alias = inner }));
+                            const written = try s.ts.make(.{ .alias = inner });
+                            const open = s.ts.flags(written);
+                            const seen = if (open.has_infer or open.has_param or open.has_placeholder) null else s.cache.reveal;
+                            try s.table.bind(o.target, if (seen) |r2| try r2.run(r2.context, written) else written);
                         },
                         .inherent => return error.InherentProjection,
                     }
@@ -831,6 +840,21 @@ pub fn Solver(comptime Q: type) type {
             }
             return try s.table.resolve(out);
         }
+        /// Whether a goal holds for no value of the associated types that it names:
+        /// `W<<?S as Tr>::X>: Iterator` is false for a `W` that no impl names.
+        fn refutes(s: *Self, goal: @FieldType(ty.Kind, "is_trait")) anyerror!bool {
+            const snap = s.table.snapshot();
+            defer s.table.rollback(snap);
+            const regional = s.regional;
+            defer s.regional = regional;
+            const aliases = &s.table.obligations;
+            const mark = aliases.items.len;
+            defer aliases.shrinkRetainingCapacity(mark);
+            var open = goal;
+            open.args = relate.generalizeValues(s.table, goal.args, aliases, .refuse) catch |err| return if (err == error.EscapingAliasBinder) false else err;
+            if (aliases.items.len == mark) return false;
+            return (try s.prove(try s.ts.make(.{ .is_trait = open }))).status == .no;
+        }
         fn valued(s: *Self, alias: @FieldType(ty.Kind, "alias"), value: Term) !Term {
             return s.ts.make(.{ .is_projection = .{ .regions = 0, .def = alias.def, .args = alias.args, .term = .of(.ty, value) } });
         }
@@ -872,7 +896,9 @@ pub fn Solver(comptime Q: type) type {
                 return .{ .value = try ts.make(.{ .tuple = .{ .elems = try ts.list(tys[0 .. tys.len - 1]) } }), .expected = items[1].term() };
             };
             switch (ts.tag(self)) {
-                .alias, .param, .placeholder, .dynamic => return null,
+                .param, .placeholder, .dynamic => return null,
+                // Only an impl for all types fits one, and its own bounds come first, below.
+                .alias => if (ts.get(self).alias.kind != .opaque_ or s.q.langOf(tr) != null) return null,
                 .adt => {},
                 // `n + x` with `x: u32` fits one impl, so a literal's `n` is that u32 and not
                 // the default. The language's own impls for `uN` take `uN` alone.
@@ -895,6 +921,8 @@ pub fn Solver(comptime Q: type) type {
                 const probe = s.table.snapshot();
                 defer s.table.rollback(probe);
                 if (try bounds.search(s, g, self) != null) return null;
+                // A bound hides the impl from the trait's items too: see `rigid`.
+                if (kind == .is_projection and try bounds.search(s, try s.traitGoal(tr, try query.front(s.q, ts, tr, all)), self) != null) return null;
             }
             if (s.q.langOf(tr) == .unsize) {
                 const target = ts.get(items[1].term());
