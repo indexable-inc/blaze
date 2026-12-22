@@ -49,20 +49,7 @@ const Report = struct {
 
     /// Runs them all at once. Their failures are one part.
     fn stage(p: *Report, name: S, steps: []const r.Step) !void {
-        const running = try p.d.a.alloc(r.Running, steps.len);
-        var ok = true;
-        var started: usize = 0;
-        for (steps) |step| {
-            running[started] = p.d.start(step) catch |err| if (err == error.StepFailed) {
-                ok = false;
-                continue;
-            } else return err;
-            started += 1;
-        }
-        for (running[0..started]) |*one| p.d.finish(one) catch |err| if (err == error.StepFailed) {
-            ok = false;
-        } else return err;
-        try p.part(ok, name);
+        try p.part(std.mem.findScalar(bool, try p.d.each(steps), false) == null, name);
     }
 
     /// False when it failed, and then that is a part.

@@ -1,10 +1,11 @@
 //! The one place that starts a process, waits for it and reads how it ended, and that prints.
 //! Every way to wait gives an error for an exit code other than 0, and Zig compiles neither `f();` nor `_ = f();` for
-//! a function that can fail: a caller handles the failure or passes it on. `dev lint` refuses `catch {}` and `_ =` here.
+//! a function that can fail: a caller handles the failure or passes it on.
 const std = @import("std");
 const builtin = @import("builtin");
 const S = []const u8;
 
+/// `error.Usage` prints the usage; `error.Refused` is for what has been said already. Both exit 2.
 /// How a command ended when it has said why itself. `fail` for what was asked is no; a step that broke is an error.
 pub const Exit = enum(u8) { ok = 0, fail = 1, usage = 2, running = 3 };
 
@@ -17,6 +18,8 @@ pub const Step = struct {
     log: ?S = null,
     /// Of the log, printed when it fails.
     tail: usize = 0,
+    /// Says nothing when it fails, for a caller that says it better.
+    quiet: bool = false,
     /// Its input. False: nothing.
     input: bool = false,
 };
@@ -65,7 +68,7 @@ pub const Dev = struct {
     pub fn end(d: *Dev, name: S, result: anyerror!Exit) !u8 {
         const code: u8 = if (result) |exit| @backingInt(exit) else |err| switch (err) {
             error.StepFailed => d.code,
-            error.Usage => 2,
+            error.Usage, error.Refused => 2,
             else => code: {
                 try d.note("dev {s}: {t}\n", .{ name, err });
                 break :code 1;
@@ -116,6 +119,20 @@ pub const Dev = struct {
     pub fn run(d: *Dev, step: Step) !void {
         var running = try d.start(step);
         try d.finish(&running);
+    }
+
+    /// Runs them all at once. Which of them passed; each other has said so.
+    pub fn each(d: *Dev, steps: []const Step) ![]const bool {
+        const running = try d.a.alloc(?Running, steps.len);
+        const passed = try d.a.alloc(bool, steps.len);
+        for (running, steps) |*one, step| one.* = d.start(step) catch |err| if (err == error.StepFailed) null else return err;
+        for (running, passed) |*one, *ok| {
+            ok.* = one.* != null;
+            if (one.*) |*started| d.finish(started) catch |err| if (err == error.StepFailed) {
+                ok.* = false;
+            } else return err;
+        }
+        return passed;
     }
 
     /// For a program whose exit code is an answer: one of `codes`. Any other is a failure.
@@ -172,9 +189,10 @@ pub const Dev = struct {
 
     fn failed(d: *Dev, step: Step, code: u8) error{ StepFailed, OutOfMemory, WriteFailed } {
         d.code = if (code == 0) 1 else code;
+        if (step.quiet) return error.StepFailed;
         if (step.log) |log| if (step.tail > 0) {
-            const all = d.read(log) catch "";
-            d.note("{s}\n", .{tail(all, step.tail)}) catch |err| return err;
+            const printed = d.read(log) catch "";
+            d.note("{s}\n", .{tail(printed, step.tail)}) catch |err| return err;
         };
         const command = try std.mem.join(d.a, " ", step.argv[0..@min(step.argv.len, 6)]);
         d.note("dev: exit {d}: {s}{s}{s}\n", .{ code, command, if (step.log == null) "" else "; log: ", step.log orelse "" }) catch |err| return err;
@@ -254,7 +272,7 @@ pub const Dev = struct {
         if (value.len == 0) return null;
         return std.fmt.parseInt(usize, value, 10) catch {
             try d.note("dev: {s} is not a number: {s}\n", .{ name, value });
-            return error.Usage;
+            return error.Refused;
         };
     }
 
@@ -309,6 +327,17 @@ pub fn starts(text: S, prefix: S) bool {
 
 pub fn has(text: S, part: S) bool {
     return std.mem.find(u8, text, part) != null;
+}
+
+/// Those of `all` that are not in `known`.
+pub fn without(a: std.mem.Allocator, all: []const S, known: []const S) ![]S {
+    var left: std.ArrayList(S) = .empty;
+    for (all) |item| {
+        for (known) |same| {
+            if (eql(item, same)) break;
+        } else try left.append(a, item);
+    }
+    return left.items;
 }
 
 /// Sorted, each once.

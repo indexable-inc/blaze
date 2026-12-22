@@ -7,13 +7,22 @@ const Exit = @import("run.zig").Exit;
 const S = []const u8;
 
 const commands = .{
+    .{ "ci", @import("ci.zig") },
     .{ "claim", @import("claim.zig") },
+    .{ "commands", @import("commands.zig") },
     .{ "fast", @import("fast.zig") },
+    .{ "gate", @import("gate.zig") },
+    .{ "join", @import("join.zig") },
     .{ "join-check", @import("join_check.zig") },
+    .{ "land", @import("land.zig") },
     .{ "mains", @import("mains.zig") },
+    .{ "reach", @import("reach.zig") },
+    .{ "round", @import("round.zig") },
+    .{ "rustc", @import("rustc.zig") },
     .{ "trim", @import("trim.zig") },
     .{ "two-modes", @import("two_modes.zig") },
     .{ "zig", @import("slot.zig") },
+    .{ "zig-fast", @import("zig_fast.zig") },
 };
 
 pub fn main(init: std.process.Init) !u8 {
@@ -39,8 +48,8 @@ pub fn main(init: std.process.Init) !u8 {
     inline for (commands) |command| if (std.mem.eql(u8, args[0], command[0])) {
         for (args[1..]) |arg| {
             if (std.mem.eql(u8, arg, "--")) break;
-            // What follows `dev zig` is for Zig.
-            if (std.mem.eql(u8, arg, "--help") and !std.mem.eql(u8, command[0], "zig")) {
+            // What follows `dev zig` or `dev rustc` is for them.
+            if (std.mem.eql(u8, arg, "--help") and !std.mem.eql(u8, command[0], "zig") and !std.mem.eql(u8, command[0], "rustc")) {
                 try d.say("{s}", .{command[1].usage});
                 return 0;
             }

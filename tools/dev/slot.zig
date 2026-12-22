@@ -87,7 +87,7 @@ pub fn real(d: *Dev) !S {
         if (try d.exists(found)) return found;
     }
     try d.note("dev: no zig at {s} and none on PATH\n", .{pinned});
-    return error.Usage;
+    return error.Refused;
 }
 
 const c = struct {

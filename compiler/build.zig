@@ -54,10 +54,10 @@ fn buildBlaze(b: *std.Build) void {
     const lib = zigLib(b, zig_lib);
     // One LLVM thread needs 2 min for it.
     const ladder = if (target.result.os.tag == .macos) splitTool(b, target, digest_file, split, lib, "blaze-ladder", "src/ladder_main.zig") else ladderTool(b, target, sources, "blaze-ladder", .safe, lib);
-    const score_step = b.step("ladder-score", "Install the optimised, checked ladder that tools/round.sh runs");
+    const score_step = b.step("ladder-score", "Install the optimised, checked ladder that dev round runs");
     score_step.dependOn(&b.addInstallArtifact(ladder, .{}).step);
     const user = if (target.result.os.tag == .macos) splitTool(b, target, digest_file, split, lib, "blaze-user", "src/main.zig") else b.addExecutable(.{ .name = "blaze-user", .zig_lib_dir = lib, .root_module = b.createModule(.{ .root_source_file = b.path("src/main.zig"), .imports = &.{sources}, .target = target, .optimize = .safe, .link_libc = true }) });
-    const user_step = b.step("user", "Install the optimised, checked blaze that tools/commands.sh judges, with the tools that confine scripts");
+    const user_step = b.step("user", "Install the optimised, checked blaze that dev commands judges, with the tools that confine scripts");
     user_step.dependOn(&b.addInstallArtifact(user, .{}).step);
 
     if (target.result.os.tag == .macos) {

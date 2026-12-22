@@ -8,7 +8,7 @@
 //! and writes new ones there, in place of ~/.blaze/corpus: for packages of a copy whose src is a link.
 //! zig build ladder -- src/rust/mono --rung=run [--only=hex,regex] [--twice]
 //! Compiles and runs the programs against rustc's. With --twice it also builds them from nothing with 1 and
-//! with --jobs threads and compares every byte. See steady.zig. tools/round.sh does so for a few, with FULL=1 for all.
+//! with --jobs threads and compares every byte. See steady.zig. dev round does so for a few, with FULL=1 for all.
 //! zig build ladder -- --score [CORPUS] [--rung=flow] [--all | --ranks=A-B] [--jobs=4]
 //! Every function of the pinned sysroot and the first 300 roots (all 5,000 with --all) on every
 //! rung: ok, gap (we say we do not support it) or wrong (we report an error, or broke our own rule).

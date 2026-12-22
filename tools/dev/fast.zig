@@ -17,7 +17,7 @@ pub const usage =
     \\dev fast random SECONDS [SEED]        edit a program at random and compare each check with one from nothing
     \\dev fast random SECONDS SEED DIR...   `blaze check` against `blaze check --fresh` on copies of real packages, two
     \\                                      minutes each in turn
-    \\  It needs a Zig of its own, built once per Mac: tools/zig-fast/build.sh
+    \\  It needs a Zig of its own, built once per Mac: dev zig-fast
     \\
 ;
 
@@ -42,9 +42,9 @@ pub fn run(d: *Dev, args: []const S) !r.Exit {
     try std.Io.Dir.cwd().createDirPath(d.io, dir);
     try leftovers(d);
     if (what == .random and rest.len > 2) return packages(d, seconds, rest[1], rest[2..]);
-    const zig = try d.path(&.{ d.home, ".local", "zig-fast", &try hash(d, try d.path(&.{ d.root, "tools", "zig-fast", "zig-0.17.1.patch" })), "zig" });
+    const zig = try @import("zig_fast.zig").place(d);
     if (!try d.exists(zig)) {
-        try d.note("fast: this Mac has no fast Zig for this checkout's patch; build it once with tools/zig-fast/build.sh\n", .{});
+        try d.note("fast: this Mac has no fast Zig for this checkout's patch; build it once with dev zig-fast\n", .{});
         return .usage;
     }
     const sources = try digests(d);
