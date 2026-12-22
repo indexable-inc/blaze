@@ -406,7 +406,7 @@ pub fn expand(c: *Crate, h: *const Crate, scope: ids.Def, name: []const u8, p: P
     var at = p;
     while (c.sources()[@backingInt(at.buffer)].from == .call) at = c.sources()[@backingInt(at.buffer)].from.call;
     const file = c.sources()[@backingInt(at.buffer)];
-    const key = if (std.mem.eql(u8, name, "unreachable")) Key.unreachable_ else std.meta.stringToEnum(Key, name) orelse return error.UnsupportedBuiltin;
+    const key = if (std.mem.eql(u8, name, "unreachable")) Key.unreachable_ else std.meta.stringToEnum(Key, name) orelse return @import("builtin/special.zig").expand(c, p, name, start, end);
     const target: ids.Buffer = @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));
     var options: Options = .{ .cfg = c.options.cfg, .env = c.options.env, .file = file.from.file, .source = c.data.items[@backingInt(at.buffer)].src, .offset = if (file.tokens.starts) |s| s[@backingInt(file.tree.token(at.node))] else null, .read = c.options.read };
     if (key == .module_path) options.module = try moduleName(c, scope);

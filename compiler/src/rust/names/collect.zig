@@ -283,6 +283,7 @@ fn checked(c: *Crate, d: Def, p: Place, args: tree.Range, scope: Def) !?@import(
     };
 }
 fn invoke(c: *Crate, d: Def, p: Place, args: tree.Range, scope: Def) !@import("../syntax/tokens.zig").Tokens {
+    try @import("builtin/special.zig").trace(c, p, d);
     const h = c.home(d);
     const r = c.row(d);
     const m = h.metadata.items[d.index];

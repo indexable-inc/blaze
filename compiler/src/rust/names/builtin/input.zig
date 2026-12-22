@@ -12,6 +12,7 @@ const Tokens = tokens.Tokens;
 const A = std.mem.Allocator;
 const Input = union(enum) { format: format.Input, assembly: assembly.Input };
 pub const State = struct {
+    diagnostics: @import("special.zig").Diagnostics = .{},
     offsets: std.AutoHashMapUnmanaged(Place, Offset) = .empty,
     tests: std.ArrayList(struct { place: Place, kind: enum { unit, bench, case } }) = .empty,
     helpers: std.AutoHashMapUnmanaged(ids.Crate, @import("derive.zig").Helpers) = .empty,
@@ -250,7 +251,7 @@ pub fn pattern(a: A, v: tt.View, start: u32, end: u32) !Tokens {
 
 pub fn expression(c: *Crate, p: Place, x: @FieldType(tree.Node, "expr_builtin")) !?Place {
     const v = c.view(p.buffer);
-    if (c.builtins.inputs.contains(.{ .buffer = p.buffer, .token = @backingInt(x.name) })) {
+    if (c.builtins.diagnostics.direct_constants.contains(.{ .buffer = p.buffer, .token = @backingInt(x.name) }) or c.builtins.inputs.contains(.{ .buffer = p.buffer, .token = @backingInt(x.name) })) {
         const operands = try slice(c.a, v, @backingInt(x.args.start), @backingInt(x.args.end));
         return try c.parse(try tt.index(c.a, c.symbols, operands, p.buffer), "", .{ .call = p }, .whole_expr);
     }
