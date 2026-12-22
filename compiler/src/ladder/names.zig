@@ -1061,6 +1061,12 @@ test "rust.session directory and explicit workspace select the same dependency c
     try t.expectEqual(1, try runStage(a, t.io, &.{root}, .{ .top = 5, .jobs = 1, .failures = true }, .items, &waits.writer));
     for ([_]S{ "unresolved_path: Absent", "blocked items refused name", "blocked names blocked by names: unresolved_path: Absent  leaf  ", "leaf" ++ std.fs.path.sep_str ++ "src" ++ std.fs.path.sep_str ++ "lib.rs:1: pub type T=Absent;" }) |text|
         try t.expect(std.mem.indexOf(u8, waits.written(), text) != null);
+    // An impl for the type or of the trait that is not there waits, too: one cause has one wrong row.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "leaf/src/lib.rs", .data = "impl Absent{} impl Absent for u8{} pub type T=Absent;" });
+    var impls = Io.Writer.Allocating.init(a);
+    errdefer std.debug.print("{s}", .{impls.written()});
+    try t.expectEqual(1, try runStage(a, t.io, &.{root}, .{ .top = 5, .jobs = 1, .failures = true }, .items, &impls.writer));
+    try t.expect(std.mem.indexOf(u8, impls.written(), "wrong items") == null);
     try tmp.dir.writeFile(t.io, .{ .sub_path = "leaf/src/lib.rs", .data = "pub type T=u8;" });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "sysroot/src/lib.rs", .data = "fn bad(_: Missing) {}" });
     // `leaf` has a fault only for want of the output of `extra`, which is the cause named.
