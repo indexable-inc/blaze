@@ -97,6 +97,14 @@ pub fn write(c: *const Crate, p: Place, g: tree.Index, out: *Bytes, bound: Str, 
     if (emitted) try out.append(c.a, '>');
 }
 
+/// Whether it has a type parameter.
+pub fn types(c: *const Crate, p: Place, g: tree.Index) bool {
+    if (g == .none) return false;
+    const t = c.ast(p.buffer);
+    for (t.list(t.as(.generics, g).params)) |n| if (t.tag(n) == .param_type) return true;
+    return false;
+}
+
 pub fn args(c: *const Crate, p: Place, g: tree.Index, out: *Bytes) !void {
     if (g == .none) return;
     const t = c.ast(p.buffer);

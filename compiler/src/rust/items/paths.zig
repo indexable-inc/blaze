@@ -258,6 +258,8 @@ pub fn inferred(q: anytype, d: Def, subject: ty.Ty, name: ids.Symbol, self_owner
     }
     var owner: ?Def = d;
     while (owner) |item| : (owner = q.parent(item)) {
+        // An item in a body has parameters of its own, also under the names of those around it.
+        if (q.kind(item) == .module) break;
         const tr = &q.source(item).tree;
         const g = try q.generics(item);
         if (q.kind(item) == .trait and try lo.selfType(q, item) == subject) try s.visit(q, d, .{ .def = item, .args = try q.identity(item) });
@@ -270,6 +272,8 @@ pub fn inferred(q: anytype, d: Def, subject: ty.Ty, name: ids.Symbol, self_owner
             } else if (trait_node != .none) {
                 var ctx: Context = .{ .impl_region = @import("generics.zig").implSelfRegions(q, item) };
                 try s.bound(q, item, &ctx, trait_node, subject);
+                // In `impl<T: B<Output = T>> B<N<T>> for T` the bounds of T have an Output too. Self means the impl's.
+                return s.found orelse q.fail(d, "E0220");
             }
         }
         for (g.own) |p| {

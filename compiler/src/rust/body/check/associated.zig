@@ -476,7 +476,7 @@ fn direct(c: anytype, e: Expr, def: Def, subject: ?T) !T {
         },
         else => {},
     }
-    try calls.bounds(c, e, def, args);
+    try if (c.q.kind(def) == .fn_) calls.named(c, e, def, args) else calls.bounds(c, e, def, args);
     return resolved(c, e, def, args);
 }
 

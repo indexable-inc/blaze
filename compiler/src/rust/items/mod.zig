@@ -71,7 +71,8 @@ pub fn Database(comptime Names: type) type {
                     const d = try Def.init(@fromBackingInt(@as(u32, @intCast(i))), @intCast(j));
                     db.definitions[offsets[i] + j] = d;
                     const r = cr.row(d);
-                    if (r.kind != .constructor) try db.places.put(a, .{ .crate = d.crate, .place = r.place }, d);
+                    // The future of an `async fn` has the place of the function, which comes first.
+                    if (r.kind != .constructor) _ = try db.places.getOrPutValue(a, .{ .crate = d.crate, .place = r.place }, d);
                 };
                 for (cr.langItems()) |entry| {
                     const lang_item = std.meta.stringToEnum(query.LangItem, symbols.get(entry.name)) orelse continue;
