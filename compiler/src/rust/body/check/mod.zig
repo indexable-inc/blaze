@@ -28,10 +28,7 @@ pub fn checkCached(a: A, ts: ty.Types, q: anytype, b: *const h.Body, edition: id
     c.run() catch |err| {
         if (err != error.Reported or c.failure == null) return err;
     };
-    if (c.failure) |*f| {
-        inline for (.{ &f.a, &f.b }) |v| v.* = try c.table.resolve(v.*);
-        return rejected(a, f.*);
-    }
+    if (c.failure) |f| return rejected(a, f);
     return columns(&c);
 }
 
@@ -141,8 +138,14 @@ pub fn Context(comptime Q: type) type {
         lambda: @import("closure.zig").State = .{},
         depth: u32 = 0,
 
-        pub fn fault(c: *C, e: E, code: t.Code, left: T, right: T) error{Reported} {
-            c.failure = .{ .origin = c.b.expr_origins[@backingInt(e)], .code = code, .a = left, .b = right };
+        pub const Refused = @import("../../types/infer.zig").Error || error{Reported};
+        pub fn fault(c: *C, e: E, code: t.Code, left: T, right: T) Refused {
+            return c.report(c.b.expr_origins[@backingInt(e)], code, left, right);
+        }
+        /// Resolves now: the probe that fails here rolls back the variables it made.
+        pub fn report(c: *C, origin: anytype, code: t.Code, left: T, right: T) Refused {
+            const a = try c.table.resolve(left);
+            c.failure = .{ .origin = origin, .code = code, .a = a, .b = try c.table.resolve(right) };
             return error.Reported;
         }
         pub fn fresh(c: *C, kind: ty.InferKind) !T {
