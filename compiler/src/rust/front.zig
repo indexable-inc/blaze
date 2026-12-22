@@ -116,6 +116,17 @@ pub const ScriptFacts = struct {
 /// What a crate is built from, as a digest.
 pub const Key = [16]u8;
 
+/// The names of a crate, and the features that it uses without asking for them. `o` has a lane.
+fn checked(a: A, o: names.Options) !Crate {
+    var c = try names.build(a, o);
+    // What stands on no library is one itself: `core`, or a test's file with lang items of its own.
+    if (o.libraries.len == 0) return c;
+    const lane = o.lane.?;
+    defer lane.work.reset(0);
+    try @import("names/gates.zig").check(lane.work.allocator(), &c);
+    return c;
+}
+
 /// Crates in the order of their numbers. `Above` has what asks about them: `Database`, `Global`, `Shared` and `queries`. This file
 /// names none of it, so that an edit there does not touch the names of the library.
 pub fn Front(comptime Above: type) type {
@@ -175,7 +186,7 @@ pub fn Front(comptime Above: type) type {
             const c = try s.a.create(Crate);
             var o = options;
             o.lane = &s.lane;
-            c.* = try names.build(s.a, o);
+            c.* = try checked(s.a, o);
             try s.crates.append(s.a, c);
             return c;
         }
@@ -353,7 +364,7 @@ pub const Plan = struct {
         o.cfg = .{ .flags = try texts(a, o.cfg.flags), .values = values, .features = try texts(a, o.cfg.features) };
         o.lane = &s.lane;
         const c = try a.create(Crate);
-        c.* = try names.build(a, o);
+        c.* = try checked(a, o);
         // It is the plan's.
         c.options.expander = null;
         c.options.lane = null;
@@ -419,7 +430,7 @@ pub const Plan = struct {
                 o.lane = lane;
                 o.queue = &x.queue;
                 const c = try x.session.a.create(Crate);
-                c.* = try names.build(x.session.a, o);
+                c.* = try checked(x.session.a, o);
                 x.plan.built[unit] = c;
                 x.plan.ns[unit] = now() - start;
                 x.session.crates.items[id] = c;

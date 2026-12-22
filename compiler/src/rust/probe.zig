@@ -596,7 +596,7 @@ test "rust.host a compiler probe needs the feature of what it uses" {
             if (std.mem.endsWith(u8, path, "outer.rs")) return "#![unstable(feature = \"m\", issue = \"none\")] pub mod leaf {}";
             if (!eql(path, "lib.rs")) return error.FileNotFound;
             return
-            \\#![feature(no_core, lang_items, rustc_attrs, decl_macro, staged_api, m)] #![no_core] #![stable(feature = "s", since = "1")]
+            \\#![feature(no_core, lang_items, rustc_attrs, decl_macro, staged_api, prelude_import, allow_internal_unstable, m)] #![no_core] #![stable(feature = "s", since = "1")]
             \\#[lang = "sized"] #[stable(feature = "s", since = "1")] pub trait Sized {}
             \\#[lang = "copy"] #[stable(feature = "s", since = "1")] pub trait Copy {} impl Copy for u8 {}
             \\#[stable(feature = "s", since = "1")] pub mod prelude { pub mod rust_2021 { pub use crate::{Sized, Copy}; } } #[prelude_import] use prelude::rust_2021::*;
