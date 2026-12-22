@@ -14,10 +14,10 @@ fn minus(b: *Builder, x: Pair, y: Pair) !Pair {
     const borrow = try b.cmp(.cmp_ult, x.lo, y.lo);
     return .{ .lo = try b.sub(x.lo, y.lo), .hi = try b.sub(try b.sub(x.hi, y.hi), borrow) };
 }
-fn choose(b: *Builder, cond: V, x: Pair, y: Pair) !Pair {
+pub fn choose(b: *Builder, cond: V, x: Pair, y: Pair) !Pair {
     return .{ .lo = try b.select(.u64, cond, x.lo, y.lo), .hi = try b.select(.u64, cond, x.hi, y.hi) };
 }
-fn negate(b: *Builder, x: Pair) !Pair {
+pub fn negate(b: *Builder, x: Pair) !Pair {
     const z = try b.constU64(0);
     return minus(b, .{ .lo = z, .hi = z }, x);
 }
@@ -91,6 +91,7 @@ pub fn value(c: *Context, r: graph.Rvalue, signed: bool) !Pair {
             }
         },
         .cast => |x| {
+            if (x.kind == .float_to_int) return @import("floats.zig").toWide(c, x.value, signed);
             if (x.kind != .int_to_int) return error.GapCast;
             if (wide(try c.operandType(x.value))) return c.pair(x.value);
             const from = try c.integer(x.value);
@@ -118,7 +119,7 @@ pub fn value(c: *Context, r: graph.Rvalue, signed: bool) !Pair {
 }
 // Shifting a limb by 64 wraps to zero bits on both targets. Select the
 // cross-limb contribution explicitly at multiples of 64.
-fn shiftPair(b: *Builder, x: Pair, amount: V, right: bool, signed: bool) !Pair {
+pub fn shiftPair(b: *Builder, x: Pair, amount: V, right: bool, signed: bool) !Pair {
     const zero = try b.constU64(0);
     const n = try b.bitAnd(amount, try b.constU64(63));
     const over = try b.cmp(.cmp_ne, try b.bitAnd(amount, try b.constU64(64)), zero);
