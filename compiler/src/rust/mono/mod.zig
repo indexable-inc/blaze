@@ -69,7 +69,33 @@ const Queue = struct {
     records: rust.code.records_api.Table = .empty,
     layout: rust.layout.Cache(*DB.Worker),
 
+    program: ?*Program = null,
     evaluating: std.AutoHashMapUnmanaged(Item, void) = .empty,
+
+    // The evaluator needs a closed graph. Constant-only callees do not take
+    // runtime ids, and nested evaluations must not see half-built graphs.
+    const Program = struct {
+        bodies: rust.code.evaluator.Bodies = .empty,
+        keys: std.ArrayList(T) = .empty,
+    };
+    fn scalar(self: *Queue, generic: Body, args: T, depth: u32) anyerror!u128 {
+        var program: Program = .{};
+        const previous = self.program;
+        defer self.program = previous;
+        self.program = &program;
+        const g = try self.specialize(generic, args, depth);
+        var i: usize = 0;
+        while (i < program.keys.items.len) : (i += 1) {
+            const key = program.keys.items[i];
+            const f = self.ts.get(key).fn_def;
+            if (self.q.kind(f.def) != .fn_ and self.q.kind(f.def) != .assoc_fn) return error.GapConstantShim;
+            if ((try self.q.signature(f.def)).constness != .const_) return error.NonConstCall;
+            const body = try self.a.create(Body);
+            body.* = try self.specialize(try self.graph(f.def, f.args), f.args, depth + 1);
+            program.bodies.getPtr(key).?.* = body;
+        }
+        return rust.code.evaluator.program(self.a, self.ts, &g, &.{}, &program.bodies, 1000000, .{ .pool = &self.pool, .table = &self.records });
+    }
 
     fn evaluate(self: *Queue, key: Item, parent: ?Body) anyerror!void {
         if (self.pool.items.contains(key)) return;
@@ -84,9 +110,8 @@ const Queue = struct {
             if (idx >= body.promoted.len) return error.InvalidPromotion;
             break :blk body.promoted[idx].*;
         } else try self.graph(key.def, key.args);
-        const g = try self.specialize(generic, key.args, self.evaluating.count());
-        const bits = try rust.code.evaluator.program(self.a, self.ts, &g, &.{}, &.{}, 1000000, .{ .pool = &self.pool });
-        try self.pool.scalar(key, g.locals[0].ty, bits);
+        const bits = try self.scalar(generic, key.args, self.evaluating.count());
+        try self.pool.scalar(key, try self.concrete(generic.locals[0].ty, key.args), bits);
     }
 
     fn concrete(self: *Queue, term: T, args: T) anyerror!T {
@@ -171,7 +196,7 @@ const Queue = struct {
             .const_, .assoc_const, .anon_const, .static => try q.typeOf(d),
             else => return error.GapGraphOwner,
         };
-        const result = try rust.flow.runWithItems(self.a, self.ts, q, &checked.h, &typed, try self.concrete(output, args), home.options.edition, q.kind(d) != .fn_ and q.kind(d) != .assoc_fn);
+        const result = try rust.flow.runWithItems(self.a, self.ts, q, &checked.h, &typed, try self.concrete(output, args), home.options.edition, self.program != null or (q.kind(d) != .fn_ and q.kind(d) != .assoc_fn));
         if (result == .fault) {
             self.out.fault = @tagName(result.fault.code);
             return error.FlowFault;
@@ -213,15 +238,22 @@ const Queue = struct {
             else => {},
         }
         if (V == rust.graph.Constant) {
-            if (self.ts.tag(out.ty) == .fn_def) try self.demand(out.ty, depth + 1);
+            if (self.ts.tag(out.ty) == .fn_def) {
+                if (self.program) |p| {
+                    if (!(try p.bodies.getOrPut(self.a, out.ty)).found_existing) {
+                        if (p.keys.items.len >= 65536) return error.ConstantInstanceLimit;
+                        try p.keys.append(self.a, out.ty);
+                    }
+                } else try self.demand(out.ty, depth + 1);
+            }
             switch (out.value) {
                 .item => |key| try self.evaluate(key, parent),
                 .static => |d| if (!self.pool.statics.contains(d)) {
                     if (has(self.q, d, "thread_local")) return error.GapThreadLocal;
                     if (self.q.node(d).item_static.flags.is_mut) return error.GapMutableStatic;
                     if (depth >= 128) return error.ConstantDepth;
-                    const g = try self.specialize(try self.graph(d, T.no_args), T.no_args, depth + 1);
-                    const bits = try rust.code.evaluator.program(self.a, self.ts, &g, &.{}, &.{}, 1000000, .{ .pool = &self.pool });
+                    const g = try self.graph(d, T.no_args);
+                    const bits = try self.scalar(g, T.no_args, depth + 1);
                     const int = try rust.code.Integer.of(self.ts, g.locals[0].ty);
                     const size: u32 = @max(1, int.bits / 8);
                     try self.pool.immutable(d, std.mem.asBytes(&bits)[0..size], size);
@@ -293,18 +325,7 @@ fn retain(a: A, f: *ssa.Function) !void {
     }
 }
 
-fn has(q: *DB.Worker, d: Def, name: S) bool {
-    for (q.attrs(d)) |p| {
-        const src = q.src(d, p);
-        const t = &src.tree;
-        if (t.tag(p.node) != .attr) continue;
-        const path = t.as(.path, t.as(.attr, p.node).path);
-        if (path.segments.len != 1 or path.global == .yes) continue;
-        const token = t.token(t.list(path.segments)[0]);
-        if (std.mem.eql(u8, q.text(src.tokens.text[@backingInt(token)]), name)) return true;
-    }
-    return false;
-}
+const has = @import("../items/data.zig").hasAttribute;
 
 pub fn compile(a: A, crates: []const *const rust.names.Crate, root: *const rust.names.Crate, entry: bool, workers: ?*work.WorkPool, out: *Product) !void {
     for (crates) |c| {
@@ -409,6 +430,7 @@ test "rust.mono recursion, repeated demands, scalar data and named failures" {
         .{ "fn leaf()->i32 { leaf() }", 2 },
         .{ "fn other()->i32{3} fn leaf()->i32{ if true {other()} else {other()} }", 3 },
         .{ "const N:usize=3; #[unsafe(no_mangle)] fn take(x:[u8;N])->i32{7} fn leaf()->i32{1}", 3 },
+        .{ "const fn value()->i32{21} const fn nested()->i32{value()} const K:i32=nested(); fn leaf()->i32{ K }", 2 },
         .{ "const K:i32=42; fn leaf()->i32{ K }", 2 },
         .{ "static N:i32=9; fn leaf()->i32{ N }", 2 },
     };
