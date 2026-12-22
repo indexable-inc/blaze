@@ -777,6 +777,8 @@ pub fn Constraints(comptime Q: type) type {
                     if (v.kind == .projection and (try s.all(t)).len == 0) return s.edge(try s.subject(t), r);
                     try s.outlive(v.args, r, depth);
                 },
+                // A constant holds no loan, whatever computes it.
+                .ct_unevaluated => {},
                 // Generics that no capture mentions do not matter.
                 .closure, .coroutine => try s.outlive(try s.captured(t), r, depth),
                 else => {
@@ -1909,13 +1911,15 @@ pub fn Constraints(comptime Q: type) type {
         fn implied(s: *S, t: T, above: usize) anyerror!void {
             if (above == 128) return error.GapRegionDepth;
             const depth = above + 1;
+            // The language asks nothing about a type that names a binder.
+            const bound = s.ts.flags(t).outer != 0;
             switch (s.ts.get(t)) {
                 .ref => |v| {
-                    try s.promise(v.ty, try s.free(v.region), 0);
+                    if (!bound) try s.promise(v.ty, try s.free(v.region), 0);
                     try s.implied(v.ty, depth);
                 },
                 .adt => |v| {
-                    for (try s.q.predicates(v.def)) |p| switch (s.ts.get(try fold.subst(s.ts, p, v.args))) {
+                    if (!bound) for (try s.q.predicates(v.def)) |p| switch (s.ts.get(try fold.subst(s.ts, p, v.args))) {
                         .outlives_region => |x| if (x.regions == 0) try s.known.append(s.a, .{ .at = s.at, .from = try s.free(x.a), .to = try s.free(x.b) }),
                         .outlives_ty => |x| if (x.regions == 0) try s.promise(x.ty, try s.free(x.region), 0),
                         else => {},
@@ -1932,9 +1936,21 @@ pub fn Constraints(comptime Q: type) type {
                 .alias => |v| try s.implied(v.args, depth),
                 inline .ptr, .pattern, .via => |v| try s.implied(v.ty, depth),
                 inline .slice, .array => |v| try s.implied(v.elem, depth),
+                .fn_ptr, .sig, .dynamic, .exists_trait, .exists_projection => {
+                    var w: Implied = .{ .s = s, .depth = depth };
+                    _ = try fold.mapChildren(s.ts, t, &w);
+                },
                 else => {},
             }
         }
+        const Implied = struct {
+            s: *S,
+            depth: usize,
+            pub fn visit(w: *Implied, t: T) anyerror!T {
+                try w.s.implied(t, w.depth);
+                return t;
+            }
+        };
 
         fn signature(s: *S) !void {
             const ret = s.locals[0];
