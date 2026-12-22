@@ -103,27 +103,14 @@ test "rust.code a place that is borrowed to change it is reached mutably all the
         .{ "fn f()->i32{let mut p=P(V(N(1),N(2)),V(N(3),N(4))); p[0].set(5); p.0.0.0*1000+p.0.1.0*100+p.1.0.0*10+p.1.1.0}", 1235 },
         // The index is only read.
         .{ "fn f()->i32{let w=V(0,1); let mut v=V(N(1),N(2)); v[w[0]].set(5); v.0.0*10+v.1.0}", 15 },
+        // The result of `index_mut` is what the body owes, though the check began with `index`.
+        .{ "fn f()->i32{let mut a=N(1); let mut b=N(2); {let mut v=V(&mut a,&mut b); v[0].set(5);} a.0*10+b.0}", 15 },
+        .{ "fn g(n:&mut N){n.set(5);} fn f()->i32{let mut a=N(1); let mut b=N(2); {let mut p=P(&mut a,&mut b); g(*p);} a.0*10+b.0}", 15 },
+        .{ "fn g(n:&mut N){n.set(5);} struct R<'a>{n:&'a mut N} fn f()->i32{let mut a=N(1); let mut b=N(2); {let mut p=P(R{n:&mut a},R{n:&mut b}); g(p.n);} a.0*10+b.0}", 15 },
         // A reborrow, a pattern and a call borrow a place as a method does.
         .{ "fn f()->i32{let mut p=P(H{n:N(1)},H{n:N(2)}); match *p{H{n:ref mut n}=>n.set(5)} let H{n:ref m}=*p; p.1.n.0*10+m.0}", 51 },
         .{ "#[lang=\"tuple_trait\"] trait Tu{} #[lang=\"fn_once\"] #[rustc_paren_sugar] trait FnOnce<A:Tu>{#[lang=\"fn_once_output\"] type Output; extern \"rust-call\" fn call_once(self,a:A)->Self::Output;} #[lang=\"fn_mut\"] #[rustc_paren_sugar] trait FnMut<A:Tu>:FnOnce<A>{extern \"rust-call\" fn call_mut(&mut self,a:A)->Self::Output;} " ++
             "impl FnOnce<(i32,)> for N{type Output=(); extern \"rust-call\" fn call_once(mut self,a:(i32,)){self.0+=a.0;}} impl FnMut<(i32,)> for N{extern \"rust-call\" fn call_mut(&mut self,a:(i32,)){self.0+=a.0;}} fn f()->i32{let mut p=P(N(1),N(2)); p(5); p.0.0*10+p.1.0}", 17 },
-        .{ "fn g(n:&mut N){n.set(5);} struct R<'a>{n:&'a mut N} fn f()->i32{let mut a=N(1); let mut b=N(2); {let mut p=P(R{n:&mut a},R{n:&mut b}); g(p.n);} a.0*10+b.0}", 15 },
     }) |row| rows.check(@import("../programs.zig").expectSource(prefix ++ row[0], row[1]));
-    var wrong: usize = 0;
-    // Valid, 15. Nothing pays yet what a type that holds `&mut N` owes about the lifetime in its Output.
-    for ([_][]const u8{
-        "fn g(n:&mut N){n.set(5);} fn f()->i32{let mut a=N(1); let mut b=N(2); {let mut p=P(&mut a,&mut b); g(*p);} a.0*10+b.0}",
-        "fn f()->i32{let mut a=N(1); let mut b=N(2); {let mut v=V(&mut a,&mut b); v[0].set(5);} a.0*10+b.0}",
-    }) |row| {
-        const source = try std.mem.concat(std.testing.allocator, u8, &.{ prefix, row });
-        defer std.testing.allocator.free(source);
-        const got = @import("../programs.zig").expectSource(source, 15);
-        if (got) |_| std.debug.print("now runs: {s}\n", .{row}) else |e| {
-            if (e == error.GapOutlives) continue;
-            std.debug.print("{t}: {s}\n", .{ e, row });
-        }
-        wrong += 1;
-    }
-    try std.testing.expectEqual(0, wrong);
     try rows.end();
 }

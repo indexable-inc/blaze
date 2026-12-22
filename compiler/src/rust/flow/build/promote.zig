@@ -14,9 +14,9 @@ const layout = @import("../../layout/mod.zig");
 const Facts = @import("facts.zig").Facts;
 const E = hir.Expr;
 
-/// Whether flow/check follows the lifetimes in `Body.promoted`. While it does not, a value with
-/// bounds that a lifetime could break stays a temporary, where they are checked.
-pub const followed = false;
+/// Whether flow/check follows the lifetimes in `Body.promoted`. If it did not, a value with
+/// bounds that a lifetime could break would stay a temporary, where they are checked.
+pub const followed = true;
 
 /// `traps`: an overflow check in the value still has to run where the borrow stands.
 /// `effects`: so do the statements of a block whose tail is the value.

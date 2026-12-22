@@ -91,6 +91,8 @@ const Orders = struct {
 };
 pub const Cache = struct {
     variance: Variance = .{},
+    /// See `flow/check/reach.zig`.
+    reach: Variance = .{},
     orders: Orders = .{},
     normalizations: if (@import("builtin").is_test) std.atomic.Value(usize) else void = if (@import("builtin").is_test) .init(0) else {},
     forms: [1024]Normal = @splat(.{}),
@@ -500,9 +502,7 @@ pub fn Solver(comptime Q: type) type {
                 .is_projection => |p| s.q.parent(p.def) orelse return error.MissingProjectionParent,
                 else => unreachable,
             };
-            const n = if (kind == .is_projection) (try s.q.generics(tr)).count() else items.len;
-            if (n > items.len) return error.MissingTraitArguments;
-            const trait_args = if (n == items.len) args else try ts.list(items[0..n]);
+            const trait_args = if (kind == .is_projection) try query.front(s.q, ts, tr, args) else args;
             if (kind == .is_projection) if (try s.rigid(g, tr, trait_args)) |answer| return answer;
             const neg = kind == .is_trait and kind.is_trait.polarity == .negative;
             const constness = if (kind == .is_trait) kind.is_trait.constness else .not;
@@ -525,7 +525,7 @@ pub fn Solver(comptime Q: type) type {
                 .refused => return no(g),
                 .fixed => {
                     if (!try witness.agreesAll(s, tr, trait_args)) return no(g);
-                    const bare = try concat(ts, ts.items(try witness.strip(ts, trait_args, t)), items[n..]);
+                    const bare = try concat(ts, ts.items(try witness.strip(ts, trait_args, t)), items[ts.items(trait_args).len..]);
                     switch (kind) {
                         inline .is_trait, .is_projection => |*p| p.args = bare,
                         else => unreachable,
@@ -553,7 +553,7 @@ pub fn Solver(comptime Q: type) type {
                     const giver = if (from) |i| s.q.parent(i.def) orelse return error.MissingImplParent else inst.def;
                     if (!(try s.q.impl(giver)).settles(s.q, giver, if (from) |i| i.def else null)) return ambiguous;
                 }
-                const subst = if (from) |i| try concat(ts, ts.items(i.args), items[n..]) else args;
+                const subst = if (from) |i| try concat(ts, ts.items(i.args), items[ts.items(trait_args).len..]) else args;
                 var value = try s.asCompared(try fold.subst(ts, try s.q.typeOf(if (from) |i| i.def else p.def), subst));
                 // An impl's region that nothing fixes matters only where the value names it.
                 // A closure's signature brings variables of its own.
@@ -904,8 +904,7 @@ pub fn Solver(comptime Q: type) type {
                 for (ts.items(target.dynamic.preds)) |p| try goals.append(s.table.a, try bounds.existential(s, self, p.term(), target.dynamic.regions));
                 return .{};
             }
-            const n = (try s.q.generics(tr)).count();
-            const args = if (n == items.len) all else try ts.list(items[0..n]);
+            const args = try query.front(s.q, ts, tr, all);
             var only: ?Def = null;
             // What all impls that can still apply say of each argument. The right one is among them,
             // whether they specialize one another or not.
@@ -980,7 +979,7 @@ pub fn Solver(comptime Q: type) type {
             if (kind == .is_trait) return .{};
             const p = kind.is_projection;
             const item = imp.provides(s.q, p.def);
-            const subst = if (item != null) try concat(ts, ts.items(vars), items[n..]) else all;
+            const subst = if (item != null) try concat(ts, ts.items(vars), items[ts.items(args).len..]) else all;
             return .{ .value = try fold.subst(ts, try s.q.typeOf(item orelse p.def), subst), .expected = p.term.term() };
         }
         /// The item that `child` leaves out and the impl it specializes has,

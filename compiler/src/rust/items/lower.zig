@@ -41,6 +41,8 @@ pub fn typeOf(q: anytype, d: Def) Error!ty.Ty {
                 const ret = terms[terms.len - 1].term();
                 const k = q.types.get(ret);
                 if (k == .alias and k.alias.def == d) return ret;
+                // `'_` in a bound counts as a capture, as it does where the signature names this type.
+                c.output = try @import("signature.zig").elidedOutput(q, owner, sig.has_self, terms[0 .. terms.len - 1]);
             }
             return opaqueType(q, owner, &c, d);
         },

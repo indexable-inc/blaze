@@ -102,8 +102,6 @@ comptime {
     _ = @import("rust/flow/build/format.zig");
     _ = @import("rust/flow/build/quad.zig");
     _ = @import("rust/flow/check/init.zig");
-    _ = @import("rust/flow/check/origins.zig");
-    _ = @import("rust/flow/check/regions.zig");
     _ = @import("rust/flow/drops/coroutine.zig");
     _ = @import("rust/flow/drops/glue.zig");
     _ = @import("rust/flow/validate.zig");
