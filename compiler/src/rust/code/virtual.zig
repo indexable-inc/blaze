@@ -195,10 +195,24 @@ pub const Registry = struct {
     }
 };
 
+/// A table, seen from `before` bytes in front of it.
+pub const View = struct {
+    table: Table,
+    before: u32,
+
+    pub fn offset(v: View) u32 {
+        return v.table.offset - v.before;
+    }
+    /// Every byte that code can read from here. Upcasts go further back.
+    pub fn span(v: View) struct { offset: u32, len: u32 } {
+        return .{ .offset = v.table.offset - v.table.before, .len = v.table.before + size(v.table.entries.len) };
+    }
+};
 /// The address of a table. Upcasts read the bytes in front of it, so the reference covers them.
-pub fn address(b: *ssa.SsaBuilder, t: Table) !ssa.ValueId {
-    const start = try b.reinterpret(try b.strPtr(t.offset - t.before, t.before + size(t.entries.len)), .u64);
-    return if (t.before == 0) start else b.add(start, try b.constU64(t.before));
+pub fn address(b: *ssa.SsaBuilder, v: View) !ssa.ValueId {
+    const all = v.span();
+    const start = try b.reinterpret(try b.strPtr(all.offset, all.len), .u64);
+    return if (v.offset() == all.offset) start else b.add(start, try b.constU64(v.offset() - all.offset));
 }
 pub fn table(reg: ?*const Registry, source: ty.Ty, interface: ty.Ty) !Table {
     const r = reg orelse return error.GapVtable;
@@ -237,8 +251,6 @@ pub const Loaded = struct {
     registry: ?*const Registry,
     addresses: IdMap(u32, mem.Pointer) = .empty,
     tables: IdMap(u32, View) = .empty,
-    /// A pointer to what lies `before` bytes in front of a table.
-    pub const View = struct { table: Table, before: u32 };
     const Entry = struct { item: ty.Ty, receiver: eval.Slot };
     pub fn deinit(self: *Loaded, a: A) void {
         self.addresses.deinit(a);
@@ -254,8 +266,8 @@ pub const Loaded = struct {
         if (by > v.table.before - v.before) return error.InvalidVtable;
         return self.view(frame, .{ .table = v.table, .before = v.before + by });
     }
-    fn view(self: *Loaded, frame: *eval.Frame, v: View) !mem.Pointer {
-        const entry = try self.addresses.getOrPut(frame.a, v.table.offset - v.before);
+    pub fn view(self: *Loaded, frame: *eval.Frame, v: View) !mem.Pointer {
+        const entry = try self.addresses.getOrPut(frame.a, v.offset());
         if (!entry.found_existing) {
             const ptr = try frame.mem.alloc(frame.a, 0, 4);
             try frame.mem.freeze(ptr);

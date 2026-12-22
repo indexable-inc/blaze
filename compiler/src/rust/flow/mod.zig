@@ -50,7 +50,9 @@ pub fn family(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: 
     return out;
 }
 fn members(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: *const hir.Body, t: *const typed.Typed, declared: ty.Ty, edition: ids.Edition, checks: bool, children: ?*std.ArrayList(g.Body), part: Part, paid: ?*Paid) !Result {
-    const overflow = checks or safe.proves(q, h.owner, edition);
+    // Evaluation never runs a closure, so what a constant checks is no concern of the closures in it.
+    const inside = safe.proves(q, h.owner, edition);
+    const overflow = checks or inside;
     if (t.closures.len != 0 and t.closures[0].def == h.owner) return @import("build/future.zig").family(a, ts, q, cache, h, t, declared, edition, overflow, children, part, paid);
     // A signature can still name its own binder here.
     const erased = try @import("../types/mod.zig").fold.erase(ts, declared);
@@ -75,10 +77,10 @@ fn members(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: *co
     if (parent == .fault or t.closures.len == 0) return parent;
     for (h.exprs, 0..) |node, i| if (node == .closure) {
         if (ts.tag(t.expr_ty[i]) == .coroutine) {
-            if (try @import("build/future.zig").block(a, ts, q, h, t, node.closure, edition, overflow, facts, children)) |fault| return .{ .fault = fault };
+            if (try @import("build/future.zig").block(a, ts, q, h, t, node.closure, edition, inside, facts, children)) |fault| return .{ .fault = fault };
             continue;
         }
-        const child = try @import("build/closure.zig").child(a, ts, h, t, i, edition, overflow, facts);
+        const child = try @import("build/closure.zig").child(a, ts, h, t, i, edition, inside, facts);
         const inner = switch (try safe.guard(a, ts, q, h.owner, edition, &child)) {
             .fault => |f| return .{ .fault = f },
             .body => |x| x,
