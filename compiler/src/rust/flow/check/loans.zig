@@ -1209,7 +1209,7 @@ fn Analysis(comptime Q: type) type {
         }
         fn outlived(s: *S, id: u32) Fault {
             const u = s.used[0];
-            const returned = u != none and s.on.has(u) and s.row(u).has(id);
+            const returned = u != none and s.row(u).has(id);
             return .{ .code = if (returned) .escape else .dangling, .origin = s.loans.items[id].origin };
         }
 

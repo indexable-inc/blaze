@@ -622,7 +622,8 @@ pub const Promotions = struct {
         }
         const p = g.Place.of(@fromBackingInt(1));
         // The value names no local, so the same tables build it in a body of its own.
-        var made = std.meta.Child(@TypeOf(s)){ .forever = true, .facts = s.facts, .promotions = self.*, .a = s.a, .h = s.h, .t = s.t, .ts = s.ts, .overflow = false, .edition = s.edition, .annotations = s.annotations, .map = &.{}, .labels = &.{}, .depth = s.depth };
+        var claims: std.ArrayList(g.Claim) = .empty;
+        var made = std.meta.Child(@TypeOf(s)){ .forever = true, .facts = s.facts, .promotions = self.*, .a = s.a, .h = s.h, .t = s.t, .ts = s.ts, .overflow = false, .edition = s.edition, .annotations = s.annotations, .map = &.{}, .labels = &.{}, .depth = s.depth, .claims = &claims };
         _ = try made.block();
         _ = try made.local(t, true, .empty, o);
         _ = try made.local(pointee, false, .empty, s.h.expr_origins[@backingInt(e)]);
@@ -639,12 +640,11 @@ pub const Promotions = struct {
                 if (!followed and names(v.value)) return error.GapRegionAnnotation;
                 if (v.value == .ref) v.value.ref.region = .erased;
             },
-            .ascribe => return error.GapRegionAnnotation,
             else => {},
         };
         self.* = made.promotions;
         const body = try s.a.create(g.Body);
-        body.* = .{ .phase = .lowered, .owner = s.h.owner, .args = 0, .locals = made.locals.items, .blocks = made.blocks.items, .statements = made.statements.items, .statement_origins = made.origins.items, .projections = made.projections.items, .operands = made.operands.items, .targets = made.targets.items, .promoted = &.{}, .asms = &.{}, .annotations = &.{} };
+        body.* = .{ .phase = .lowered, .owner = s.h.owner, .args = 0, .locals = made.locals.items, .blocks = made.blocks.items, .statements = made.statements.items, .statement_origins = made.origins.items, .projections = made.projections.items, .operands = made.operands.items, .targets = made.targets.items, .promoted = &.{}, .asms = &.{}, .annotations = &.{}, .claims = claims.items };
         const index = std.math.cast(u32, self.entries.items.len) orelse return error.TooManyPromotions;
         try self.entries.append(s.a, body);
         return .{ .constant = .{ .ty = t, .value = .{ .item = .{ .def = s.h.owner, .args = .no_args, .promoted = index } } } };
@@ -679,6 +679,7 @@ pub const Promotions = struct {
             body.* = try columns(a, from.*);
             // The check is over by then, and only it reads them.
             body.written = &.{};
+            body.claims = &.{};
             body.promoted = out;
             to.* = body;
         }

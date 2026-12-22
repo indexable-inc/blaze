@@ -391,8 +391,13 @@ pub fn Context(comptime Q: type) type {
         }
         pub fn written(c: *C, id: h.TyNode, on: @FieldType(t.Typed.Annotation, "on")) !T {
             const raw = try c.lowered(id);
+            const v = c.ty_nodes[@backingInt(id)];
             if (c.ts.tag(raw) != .infer) try c.annotate(raw, on);
-            return c.ty_nodes[@backingInt(id)];
+            // `<i32 as O>::X` names no lifetime, but its value can.
+            const f = c.ts.flags(raw);
+            const typed = on == .pat or on == .expr and c.b.exprs[@backingInt(on.expr)] == .cast;
+            if (typed and f.has_alias and !f.has_region and c.ts.flags(v).has_hidden) try c.annotations.append(c.a, .{ .ty = raw, .on = on });
+            return v;
         }
         /// Keeps the lifetimes that the source gives, which types erase.
         pub fn annotate(c: *C, raw: T, on: @FieldType(t.Typed.Annotation, "on")) !void {
