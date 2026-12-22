@@ -29,6 +29,16 @@ const sources = @import("sources");
 pub const Image = heap_image.Image(Root, sources.library_errors || library_names.usual_errors, 1);
 
 pub const Above = struct {
+    /// The library's own are here. Those of other crates have a file for each crate: see bodies.zig.
+    bodies: bool,
+
+    pub fn keeps(above: Above, kind: query.Stored.Kind, from: *const anyopaque) bool {
+        return above.bodies or switch (kind) {
+            .checked => @as(*const @import("../rust/body/stored.zig").Checked, @ptrCast(@alignCast(from))).* != .body,
+            .graph => @as(*const @import("../rust/flow/stored.zig").Graph, @ptrCast(@alignCast(from))).* != .family,
+        };
+    }
+
     pub fn instances(_: Above, w: anytype, from: *const anyopaque) !usize {
         const Store = @import("../rust/mono/record.zig").Store;
         return w.place(Store, @as([*]const Store, @ptrCast(@alignCast(from)))[0..1]);
@@ -79,7 +89,7 @@ pub fn save(p: Place, below: library_names.Image, strange: *?anyerror, backing: 
     const dir = try p.open();
     defer dir.close(p.io);
     var buf: Place.Name = .{};
-    const size = try Image.save(Above{}, strange, below.memory, backing, p.io, dir, p.name(&buf), p.key, &root, expected);
+    const size = try Image.save(Above{ .bodies = true }, strange, below.memory, backing, p.io, dir, p.name(&buf), p.key, &root, expected);
     try library_names.prune(p.io, dir, ".library", library_names.usual_kept);
     return size;
 }

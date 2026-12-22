@@ -11,6 +11,7 @@ const library_image = @import("library_image.zig");
 const files = @import("files.zig");
 const verdicts = @import("verdicts.zig");
 const Library = @import("library.zig").Library;
+const Bodies = @import("bodies.zig").Bodies;
 const Global = @import("../rust/types/ty.zig").Global;
 const Crate = @import("../rust/names/crate.zig").Crate;
 const below = @import("../rust/paths.zig").below;
@@ -45,6 +46,9 @@ pub const Dependencies = struct {
     whole: bool,
     /// By unit of the plan, of the crates in `db`.
     contents: []const ?verdicts.Key,
+    /// The checked bodies and graphs of these crates.
+    bodies: Bodies,
+    team: Team,
 
     /// Gives `plan` the crates of its published packages and puts `front` on them. Null where there are none, or
     /// where one has an impl that nobody can place: the program that uses it reports that.
@@ -78,7 +82,8 @@ pub const Dependencies = struct {
                 at += 1;
             };
             front.base = db;
-            return .{ .db = db, .place = place, .image = image, .whole = true, .contents = contents };
+            const team: Team = .{ .pool = pool };
+            return .{ .db = db, .place = place, .image = image, .whole = true, .contents = contents, .bodies = try shelf(a, l, plan, keys, part, contents, db, team), .team = team };
         }
         try files.some(plan, front, reader, pool, part);
         const db = try a.create(session.Database);
@@ -111,7 +116,22 @@ pub const Dependencies = struct {
         if (refused) |err| if (err == error.ImageAddressTaken) {
             whole = false;
         };
-        return .{ .db = db, .place = place, .image = null, .refused = refused, .whole = whole, .contents = contents };
+        const team: Team = .{ .pool = pool };
+        return .{ .db = db, .place = place, .image = null, .refused = refused, .whole = whole, .contents = contents, .bodies = try shelf(a, l, plan, keys, part, contents, db, team), .team = team };
+    }
+
+    fn shelf(a: A, l: *const Library, plan: *const session.Plan, keys: []const session.Key, part: []const bool, contents: []const ?verdicts.Key, db: *session.Database, team: Team) !Bodies {
+        const place = l.place.?;
+        const all = try verdicts.keys(a, plan, keys, .{ .home = place.home, .base = place.key, .contents = contents }, team);
+        const first = l.db.?.crates.len;
+        const own = try a.alloc(?verdicts.Key, db.crates.len - first);
+        var at: usize = 0;
+        for (part, all) |in, one| if (in) {
+            own[at] = one;
+            at += 1;
+        };
+        std.debug.assert(at == own.len);
+        return .open(a, place.io, place.home, db, first, place.key, own, team);
     }
 
     fn load(a: A, backing: A, l: *const Library, place: Place, count: usize) !?Image {
@@ -142,6 +162,7 @@ pub const Dependencies = struct {
 
     /// `row` is that of the library, whose image has all terms and symbols by now.
     pub fn save(d: *const Dependencies, l: *const Library, strange: *?anyerror, backing: A, row: []const u64) !void {
+        _ = try d.bodies.keep(backing, d.team);
         const dir = try d.place.open();
         defer dir.close(d.place.io);
         var buf: Place.Name = .{};
@@ -154,7 +175,7 @@ pub const Dependencies = struct {
         };
         std.debug.assert(at == contents.len);
         const root: Root = .{ .contents = contents, .global = d.db.types.global, .db = d.db, .on = row[row.len - 1] };
-        _ = try Image.save(library_image.Above{}, strange, l.names.?.memory, backing, d.place.io, dir, d.place.name(&buf), d.place.key, &root, if (d.image) |x| x.memory.len else 0);
+        _ = try Image.save(library_image.Above{ .bodies = false }, strange, l.names.?.memory, backing, d.place.io, dir, d.place.name(&buf), d.place.key, &root, if (d.image) |x| x.memory.len else 0);
         try library_names.prune(d.place.io, dir, ".dependencies", kept);
     }
 };
@@ -162,7 +183,7 @@ pub const Dependencies = struct {
 /// Of everything that the crates which `part` marks are made from. What the library is made of is in its row.
 fn key(names: heap_image.Key, plan: *const session.Plan, keys: []const session.Key, part: []const bool) heap_image.Key {
     var h = Hash.init(.{});
-    for ([_]S{ "dependencies 2", &sources.library, &names }) |s| text(&h, s);
+    for ([_]S{ "dependencies 3", &sources.library, &names }) |s| text(&h, s);
     for (keys, part) |*unit, in| if (in) text(&h, unit);
     if (plan.macros) |m| for ([_]?*const @TypeOf(m.*){ m, if (m.own) |own| own.macros else null }) |given| {
         const macros = given orelse continue;

@@ -181,6 +181,11 @@ pub const Flags = packed struct(u32) {
 };
 
 const first_other = std.meta.fieldNames(Prim).len;
+/// The terms that have one number in every program come first.
+pub const known_terms = known.len;
+pub fn isKnown(t: Term) bool {
+    return @backingInt(t) < known_terms;
+}
 /// The primitive type `t` is, from its number alone.
 pub fn primOf(t: Term) ?Prim {
     return if (@backingInt(t) < first_other) @fromBackingInt(@intCast(@backingInt(t))) else null;

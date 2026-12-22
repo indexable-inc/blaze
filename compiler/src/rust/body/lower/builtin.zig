@@ -31,8 +31,8 @@ pub fn lower(b: anytype, i: I, x: @FieldType(t.Node, "expr_builtin")) Error!h.No
     if (state.offsets.get(place)) |offset| {
         b.buffer = offset.ty.buffer;
         const count = std.math.cast(u32, offset.fields.len) orelse return error.BodyTooLarge;
-        const start = try mod.reserve(u32, b.a, &b.words, count);
-        for (offset.fields, start..) |name, j| b.words.items[j] = @backingInt(name);
+        const start = try mod.reserve(@TypeOf(offset.fields[0]), b.a, &b.field_names, count);
+        @memcpy(b.field_names.items[start..], offset.fields);
         return .{ .offset_of = .{ .ty = try b.tyNode(offset.ty.node), .fields = .{ .start = start, .len = count } } };
     }
     const input = state.inputs.get(.{ .buffer = b.buffer, .token = @backingInt(x.name) }) orelse return error.BuiltinExpression;

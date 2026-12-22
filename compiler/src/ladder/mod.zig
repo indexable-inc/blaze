@@ -2,6 +2,8 @@
 //! Every file is measured alone, so one missing feature never hides another.
 //! zig build ladder -- DIR --rung=syntax [--all-files] [--failures] [--jobs=1]
 //! zig build ladder -- DIR --rung=code --twice makes each shared instance in its program too: `RecordDiffers` is a bug.
+//! zig build ladder -- DIR.. --rung=code --stored=STORE makes each crate from nothing, from what the crates before it
+//! left in STORE, and from all of it, and refuses other code.
 //! zig build ladder -- src/rust/mono --rung=run [--only=hex,regex] [--twice]
 //! Compiles and runs the programs against rustc's. Without --only, or with --twice, it also builds them from nothing
 //! with 1 and with --jobs threads and compares every byte. See steady.zig.
@@ -131,7 +133,7 @@ const Cluster = struct { kind: []const u8, files: u32 = 0, crates: u32 = 0, sole
 /// The system that crates are scored for when nothing else is said.
 pub const here = (@import("../rust/package/mod.zig").Options{}).target;
 
-pub const Options = struct { rung: Rung = .syntax, top: usize = 25, failures: bool = false, all_files: bool = false, jobs: u32 = 0, oracle: bool = false, unlocked: bool = false, twice: bool = false, names_root: ?[]const u8 = null, target: []const u8 = here, only: ?[]const u8 = null };
+pub const Options = struct { rung: Rung = .syntax, top: usize = 25, failures: bool = false, all_files: bool = false, jobs: u32 = 0, oracle: bool = false, unlocked: bool = false, twice: bool = false, stored: ?[]const u8 = null, names_root: ?[]const u8 = null, target: []const u8 = here, only: ?[]const u8 = null };
 
 pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u8 {
     if (args.len != 0 and std.mem.eql(u8, args[0], "--reduce")) return @import("reduce.zig").command(a, io, args[1..], w);
@@ -218,6 +220,8 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
             _ = try @import("../rust/package/cfg.zig").flags(opts.target, .target);
         } else if (std.mem.eql(u8, arg, "--twice")) {
             opts.twice = true;
+        } else if (std.mem.startsWith(u8, arg, "--stored=")) {
+            opts.stored = arg["--stored=".len..];
         } else if (std.mem.eql(u8, arg, "--oracle")) {
             opts.oracle = true;
         } else if (std.mem.eql(u8, arg, "--unlocked")) {
@@ -235,6 +239,7 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
         } else try roots.append(a, arg);
     }
     opts.top = top orelse opts.top;
+    if (opts.stored != null and (score or opts.rung != .code)) return error.StoredNeedsRungCode;
     if (opts.twice and (score or (opts.rung != .code and opts.rung != .run))) return error.TwiceNeedsRungCodeOrRun;
     // Only score.zig passes this, to a process of its own.
     if (part) |dir| return @import("names.zig").work(a, io, if (roots.items.len == 1) roots.items[0] else return error.ExpectedOneCorpus, dir, opts.jobs, part_stage, opts.target);

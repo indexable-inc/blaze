@@ -5,11 +5,12 @@ date: 2026-12-22
 ---
 # Body store
 
-Nothing here is built. Three records share one key rule:
+Three records share one key rule:
 
-- the verdict of a body: checked, nothing wrong
-- its checked body and graph, squeezed (`fast/squeeze.zig`)
-- a lowered instance (`mono/record.zig`)
+- the verdict of a body: checked, nothing wrong. Built: `project/verdicts.zig`
+- its checked body and graph, squeezed. Built for the crates below a program: `project/bodies.zig` has the files,
+  `rust/types/portable.zig` the format
+- a lowered instance (`mono/record.zig`). Not built
 
 ## Key
 
@@ -33,6 +34,9 @@ An instance: the key and index of its item, the same for each item that its argu
 - panic strategy, target and code options
 - the file names that a `Location` prints, unless the record leaves them open
 - the language items that a crate above can define: panic handler, allocator
+- which crate defines each foreign symbol that it calls: `no_mangle`, linkage names, labels in global assembly, and the
+  panic runtime. An instance can so change with a crate that it never names. `Need.demanded` and `Need.static` in
+  `mono/record.zig` record these reads
 
 ### Impls
 
@@ -59,39 +63,40 @@ that graph as final. The flag is read in `flow/build/facts.zig`, `flow/linear.zi
 
 An instance with an argument of the program's own crate is not stored at first.
 
-## Plan
+## Files of bodies
 
-Today `project/dependencies.zig` maps one image per package: the names, item answers and bodies of all its published
-crates. Its pointers are addresses, and its crates, terms and symbols are numbers of one program, so two images that
-were made apart cannot lie on each other. Bodies move out of it into one file for each crate:
+`project/dependencies.zig` maps one image per package with the names and item answers of its published crates. Bodies
+lie in one file for each crate, in `~/.blaze/store/bodies-1`:
 
-- A file belongs to one crate key. It names other crates by their keys in one table, the library's by number, because
-  its key holds the library.
-- Terms and symbols have numbers of the file, with one table for each. The opener resolves the crate table once. A term
-  or symbol gets its number in the program when the first body needs it, and keeps it in an array beside the file.
-- A body is the squeezed bytes that `fast/squeeze.zig` makes now, with numbers of the file in place of those of the
-  program. It is read from the mapping when an instance opens it. An index by item and topic says where it lies.
-- The image of a package keeps names and item answers. A body then has one home.
+- A file belongs to one crate key and one value of `obligations`. It names other crates by their keys in one table,
+  the library's by number under the library's key.
+- Terms and symbols have numbers of the file. One gets its number in the program when the first body needs it.
+- A body is the squeezed bytes, read from the mapping when an instance opens it.
 - The library keeps its image. It is one set of crates on every program.
-- A file is written beside its place and renamed. Two writers leave one whole file. A build that made bodies which the
-  file lacks writes it again with both.
-- The header holds the key and a sum over the tables; each body has a sum of its own, checked when it is opened. A
-  wrong one counts as absent. Numbers out of range are refused where they are read.
-- Faults and refusals are not stored.
+- A file is written beside its place and renamed. Two writers leave one whole file, the later one's: what only the
+  other found is made again. A build that made bodies which the file lacks writes it again with both.
+- The header has the key and a sum over the tables, and each body a sum of its own, checked when it is looked up. What
+  does not match counts as absent, and the next writer writes the file whole.
+- Faults, refusals and bodies that name a function which the compiler made are not stored.
+- Nobody deletes old files yet.
 
-Traps found in the source:
+Traps:
 
 - `dyn` lists its auto traits in the order of their numbers in the program, so a term is sorted again when it is made.
-- `hir.Body.extra` holds symbols as plain words. They need a column with their type.
-- Bodies of a crate can differ with `obligations`, so it is in the name of the file until it is asked per crate.
+- A check gives the anonymous constants inside a body their types (`expectConst`). That is an effect on the database
+  and no part of the body, so `Kept.expects` holds it and the reader gives it again.
+- An empty list has any address. `squeeze` compares lists by content, or equal bodies have other bytes.
+- Who records what a check read (`q.reads`) has to run the check, so it gets nothing from a file.
 
-A mode of the ladder builds each crate twice, from nothing and from the store, and compares the machine code.
+`blaze-ladder --rung=code --stored=STORE DIR` makes each crate from nothing, with the files that the crates before it
+left, and with all of them, and compares the code.
 
-## Test first
+## Tests
 
-- One crate has the same item indexes in two programs. So far a comment in the source says it.
-- One crate gives the same graphs and instances below two different programs. This finds inputs that the key lacks:
-  the list above comes from reading the code. One of the programs has a type that must be used up, the other has none.
+`rust/tests/portable.zig` and `project/bodies.zig`: one crate has the same bytes below two programs that number it
+differently, and below one with a type that must be used up. A flipped byte or a short file costs only the check.
+
+Not tested: two writers at once, a writer that is killed, one crate's instances below two programs.
 
 ## Is the crate's key too coarse
 
