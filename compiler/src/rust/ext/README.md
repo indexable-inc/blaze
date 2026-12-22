@@ -18,6 +18,7 @@ applicable stages work and link the exact Zig test name to its file.
 | Pattern types | `T is 1..=3` | syntax, names, items (ranges) | [rust.items range pattern endpoints and alternatives](../items/lower.zig) |
 | Variant refinement | `T is T::A` | pending | — |
 | Arbitrary integers | `u1` through `u128`, `5u3`, in every edition | names, items, body, layout; code refuses them | [rust.ext_types integer literals and shadowing](types/integers.zig) |
+| Plain data and zero bytes | `impl Plain for H {}`, `impl Zeroable for H {}` for the traits marked `#[lang = "plain_data"]` and `#[lang = "zeroable"]`, every edition: the impl is safe to write because the layout proves it, or refuses it at the field at fault. Every field has to implement the trait too. A generic struct is plain data only when its fields are all one type; a generic enum is never proved zeroable. A cast between two types is library code over these traits; `TransmuteFrom` is not answered | items, body, flow, code | [rust.ext_safe the layout proves plain data and zero bytes](safe/test.zig) |
 | Packed bits | `#[blaze::bits]` | pending | — |
 | Capability parameters | `fn f() using a: A {}`, every edition; a call takes the value from its scope by type, and as a value (`fn(&A)`) the function shows the parameter | syntax, names, items, body, flow, code | [rust.ext_types a using parameter runs with the value in scope](types/given.zig) |
 | Capability bindings | `with a = value { f() }`, every edition; two values of one type in one scope are refused | syntax, names, body, flow, code | [rust.ext_types a using parameter comes from its scope or is refused](types/given.zig) |
@@ -82,10 +83,10 @@ applicable stages work and link the exact Zig test name to its file.
 | Theorems | `#[blaze::theorem]` | pending | — |
 | Verification clauses | `requires`, `ensures`, `decreases`, `recommends` | pending | — |
 | Contract testing | `#[blaze::contract_test]` | pending | — |
-| Compile-time iteration | `inline for` | pending | — |
-| Computed fields | `x.[f]` | pending | — |
+| Compile-time iteration | `inline for f in fields_of::<T>()`; fields of a struct or tuple | syntax, types, mono | [rust.ext_comptime loops over fields run natively](comptime/test.zig) |
+| Computed fields | `x.[f]` | types, mono | [rust.ext_comptime loops over fields run natively](comptime/test.zig) |
 | Static constants | `const static {}` | pending | — |
-| Reflection | `#[blaze::reflect]` | pending | — |
+| Reflection | `#[blaze::reflect]` opens private fields to `fields_of` | types | [rust.ext_comptime refuses by name and names the field](comptime/test.zig) |
 | Marks | `#[blaze::mark(M)]` | pending | — |
 | Attribute definitions | `#[blaze::attr]` | pending | — |
 | Reflected types | `type_of!(desc)` | pending | — |
@@ -102,7 +103,24 @@ applicable stages work and link the exact Zig test name to its file.
   cannot take one (`GapLinearCapture`).
 - Parts behind an index, a dereference or a `Box` are not tracked one by one.
 - A returned value whose type holds an obligation counts as owed.
-- A struct or tuple that holds a linear field has no derived teardown: it stays
-  `linear_drop` until compile-time derivation exists.
+- An unmarked struct or tuple ends field by field, in declaration order, and each
+  linear field finds its own context. An array, an enum, a struct with a `Drop`
+  and a struct marked linear without a `drop_with` impl do not: they stay
+  `linear_drop`.
 - A teardown is refused when the value or its context holds a loan
   (`GapTeardownBrand`) or when the value also has drop glue (`GapTeardownGlue`).
+
+## Limits of loops over members
+
+The body is checked once: the type of `f` and the type of `x.[f]` are two
+parameters of the body, and a goal about them holds when it holds for each
+member. Each instance then unrolls the loop on typed HIR before flow.
+
+- The domain is `Fields<T>`. Loops over variants, `Fields<T, P>` with a filter
+  (`GapMemberFilter`) and a container that is a type parameter
+  (`GapGenericMembers`) are not lowered yet.
+- A loop inside a closure is `GapMemberLoopScope`. In a loop body, a closure
+  (`GapMemberClosure`), a capture of `x.[f]` (`GapMemberCapture`), an inline
+  constant (`GapMemberConst`) and inline assembly (`GapMemberAssembly`) are not
+  copied yet.
+- The member in `x.[f]` is the binding itself (`GapMemberExpression`).

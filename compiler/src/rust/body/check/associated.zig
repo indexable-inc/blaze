@@ -98,6 +98,7 @@ fn possibleHead(c: anytype, env: T, tr: Def, self: T) !bool {
     if (key == .any) {
         if (comptime @hasField(@TypeOf(c.q.*), "db")) {
             if (c.ts.tag(self) == .param) {
+                if (c.table.loops.owns(self)) return true;
                 var blanket = c.q.db.index.blanketImpls(tr);
                 if (blanket.next() != null) return true;
                 var buf: [2048]u8 = undefined;
@@ -491,7 +492,7 @@ pub fn explicit(c: anytype, e: Expr, def: Def, args: T, syntax: *const hir.Path.
                     if (expected.isLocal()) return error.InferredConstArgumentType;
                     const v = try constant(c, d, expected);
                     if (c.ts.tag(v) != .ct_unevaluated) break :blk v;
-                    break :blk try @import("../../types/solve/constant.zig").literal(c.q, v, c.ts) orelse v;
+                    break :blk try @import("../../types/solve/constant.zig").value(c.q, v, c.ts) orelse v;
                 },
             }
         };

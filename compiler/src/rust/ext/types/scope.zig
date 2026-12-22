@@ -379,6 +379,7 @@ test "rust.ext_types a with scope runs the impl it names" {
         .{ "fn f()->i32{let x=8i32; with N{call(&x)}}", 8 },
         .{ "fn f()->i32{let x=S(5); with W{S::rank(&x)}}", 5 },
         .{ "fn f()->i32{let x=S(5); with W{Rank::rank(&x)}}", 5 },
+        .{ "fn f()->i32{with V{S::N}} trait K{const N:i32;} impl K for S{const N:i32=1;} impl V:K for S{const N:i32=2;}", 2 },
         .{ "fn f()->i32{let x=S(5); with W{let g=|y:&S|y.rank(); g(&x)}}", 5 },
         .{ "fn f()->i32{let a=S(4); let b=S(5); if a==b {1} else {2}}" ++ equal, 2 },
         .{ "fn f()->i32{let a=S(4); let b=S(5); with Always{if a==b {1} else {2}}}" ++ equal, 1 },
