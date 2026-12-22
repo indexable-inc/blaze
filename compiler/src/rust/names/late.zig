@@ -173,6 +173,8 @@ pub const Walk = struct {
         try w.many(f.params);
         w.phase = .output;
         try w.visit(f.ret);
+        // The future that a call returns is a type of its own.
+        if (f.flags.is_async) _ = try w.nested(w.at.node, .opaque_type);
         var next: u32 = 0;
         for (w.regions.items) |*r| {
             if (!r.in_bounds and (r.constrained or !r.returned)) {
@@ -401,6 +403,8 @@ pub const Walk = struct {
         const node = t.get(n);
         const outer = w.enclosing;
         defer w.enclosing = outer;
+        const barrier = w.barrier;
+        defer w.barrier = barrier;
         switch (node) {
             // A block with items has its own traits in scope. Elsewhere the
             // body's owner says which ones are.
@@ -425,9 +429,16 @@ pub const Walk = struct {
                 };
                 w.enclosing = try w.nested(n, if (w.phase == .input) .param_impl else .opaque_type);
             },
-            .block => |x| if (x.kind == .const_ and (outer == null or !std.meta.eql(w.c.row(outer.?).place, w.at))) {
-                w.enclosing = try w.nested(n, .anon_const);
-                w.c.rows.items(.const_context)[w.enclosing.?.index] = .inline_body;
+            .block => |x| switch (x.kind) {
+                .plain, .unsafe_, .try_ => {},
+                .const_ => if (outer == null or !std.meta.eql(w.c.row(outer.?).place, w.at)) {
+                    w.enclosing = try w.nested(n, .anon_const);
+                    w.c.rows.items(.const_context)[w.enclosing.?.index] = .inline_body;
+                },
+                .async_, .async_move, .gen, .gen_move, .async_gen, .async_gen_move => {
+                    w.enclosing = try w.nested(n, .closure);
+                    w.barrier += 1;
+                },
             },
             else => {},
         }

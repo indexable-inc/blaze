@@ -889,3 +889,19 @@ test "rust.body Self::X in an impl for a parameter, and impl Trait inside anothe
     table.row("fn f(){g(A,true)}", true);
     try table.end();
 }
+
+test "rust.body an async function or block gives a future of its result" {
+    var table: Table = .{ .after = " #[lang=\"sized\"] trait Z{} #[lang=\"future_trait\"] trait Fu{#[lang=\"future_output\"] type Output;}" ++
+        " fn h<T:Fu>(t:T,x:T::Output){} async fn unit(){} async fn same(x:&u8)->&u8{x} fn never()->!{loop{}}" };
+    table.row("async fn f()->u8{1}", null);
+    table.row("async fn f()->u8{true}", true);
+    table.row("fn f(){h(unit(),())}", null);
+    table.row("fn f(){h(unit(),1u8)}", true);
+    table.row("async fn f(a:&u8){h(same(a),a)}", null);
+    table.row("fn f(){let y=2u8; h(async move{let z=y; return z;},1u8)}", null);
+    table.row("fn f(){h(async{1u8},true)}", true);
+    table.row("fn f(){let c=||h(async{const{1u8}},1u8); c()}", null);
+    table.row("fn f(){h(async{never()},1u8)}", null);
+    table.row("fn f(){'a:loop{let x=async{break 'a;};}}", error.NameFault);
+    try table.end();
+}
