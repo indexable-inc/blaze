@@ -122,7 +122,7 @@ fn Holds(comptime Q: type, comptime Closures: type) type {
                 .closure => |x| {
                     const known = if (Closures == void) null else w.closures.get(x.def);
                     if (known) |callable| {
-                        _ = try w.visit(callable.captures);
+                        if (callable.known != .all) w.open = true else _ = try w.visit(callable.captures);
                     } else w.loan = true;
                 },
                 .re_erased, .re_param, .re_bound, .re_placeholder, .placeholder, .dynamic, .coroutine, .coroutine_closure => w.loan = true,
