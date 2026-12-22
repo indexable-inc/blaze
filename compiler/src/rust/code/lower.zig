@@ -391,7 +391,7 @@ pub const Context = struct {
         if (values.empty(dest.t)) {
             switch (r) {
                 .aggregate => |ag| if (ag.kind == .tuple and ag.fields.len == 0) return,
-                .use => |v| return if (try c.operandType(v) != dest.t) error.InvalidAssignment,
+                .use => |v| return if (!try interchangeable(c.ts, try c.operandType(v), dest.t)) error.InvalidAssignment,
                 else => {},
             }
             return error.GapUnitValue;

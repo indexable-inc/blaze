@@ -355,6 +355,9 @@ pub fn Database(comptime Names: type) type {
                 if (d.crate < q.db.crates.len and q.kind(d) == .anon_const and q.row(d).const_context == .argument) if (q.expected(d)) |t| return t;
                 return (try cache.ask(q, d, .typeOf, @import("lower.zig").typeOf)).*;
             }
+            pub fn explain(q: *Q, d: Def) void {
+                cache.explain(q, d);
+            }
             pub fn signature(q: *Q, d: Def) Error!query.Signature {
                 if (!q.db.indexed and q.kind(d) == .closure) return q.fail(d, "closure requires impl index");
                 return (try cache.ask(q, d, .signature, @import("signature.zig").signature)).*;

@@ -34,4 +34,4 @@ pub const Request = struct { dep: usize, features: []const S };
 pub const Expansion = struct { features: []const S, requests: []const Request };
 pub const Node = struct { pkg: Package, host: bool, root: bool, features: []const S, edges: []const Edge };
 pub const Edge = struct { dep: usize, node: usize };
-pub const Options = struct { use_lock: bool = true, host: S = "aarch64-apple-darwin", target: S = "aarch64-apple-darwin", testing: bool = false, features: []const S = &.{}, default_features: bool = true };
+pub const Options = struct { use_lock: bool = true, host: S = "aarch64-apple-darwin", target: S = "aarch64-apple-darwin", testing: bool = false, features: []const S = &.{}, default_features: bool = true, profile: @import("cfg.zig").Profile = .dev };
