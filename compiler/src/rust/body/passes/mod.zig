@@ -277,7 +277,9 @@ pub fn checked(c: anytype, t: *const typed.Typed) !?Fault {
         if (c.edition == .blaze) if (try @import("../../ext/safe/arms.zig").check(ts, q, b, t)) |fault| return fault;
     }
     const const_body = if (sig) |s| s.constness == .const_ else owner == .const_ or owner == .assoc_const or owner == .anon_const or owner == .static;
-    if (const_body) {
+    // The attribute marks a body the const evaluator replaces.
+    const replaced = if (comptime @hasDecl(@TypeOf(q.*), "attrs")) @import("../../items/data.zig").hasAttribute(q, b.owner, "rustc_do_not_const_check") else false;
+    if (const_body and !replaced) {
         if (try constness(c, t)) |fault| return fault;
     }
     return privacy(ts, q, b, t);
@@ -296,7 +298,7 @@ test "rust.body call safety, constness and visibility use different facts" {
         sigs: [2]query.Signature,
         public: bool = true,
 
-        fn kind(_: *@This(), _: ids.Def) @import("../../names/defs.zig").Kind {
+        pub fn kind(_: *@This(), _: ids.Def) @import("../../names/defs.zig").Kind {
             return .fn_;
         }
 
