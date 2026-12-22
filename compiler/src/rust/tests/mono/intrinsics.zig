@@ -408,7 +408,7 @@ test "rust.code barriers and hints are the instructions that rustc emits" {
     try programs.expectSource(try std.mem.concat(a, u8, &.{ declared.items, "fn f()->i32{let x=37; unsafe{", calls.items, "} x}" }), 37);
 
     // The library calculates what the instruction holds from its own constant.
-    try programs.expectSource("unsafe extern \"C\"{#[link_name=\"llvm.prefetch.p0\"] fn fetch(p:*const i32,w:i32,near:i32,data:i32);} " ++
+    try programs.expectSource("unsafe extern \"llvm-intrinsic\"{#[link_name=\"llvm.prefetch.p0\"] fn fetch(p:*const i32,w:i32,near:i32,data:i32);} " ++
         "fn hint<const S:i32>(p:*const i32){unsafe{fetch(p,(S>>2)&1,S&3,1)}} fn f()->i32{let x=37; hint::<7>(&raw const x); hint::<0>(&raw const x); x}", 37);
 
     const mono = @import("../../mono/mod.zig");
