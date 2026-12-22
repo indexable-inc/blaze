@@ -55,6 +55,18 @@ fn item(w: W, q: anytype, d: Def) std.Io.Writer.Error!void {
     try w.writeAll(word);
 }
 
+/// Named by the item that it stands in. A number of the definition depends on what else was there before, and
+/// a place moves with every line above, but the text of a refusal is kept for as long as its body is.
+fn unnamed(w: W, q: anytype, kind: ty.Tag, d: Def) std.Io.Writer.Error!void {
+    var at = d;
+    while (q.parent(at)) |up| {
+        at = up;
+        const word = q.text(q.name(at));
+        if (word.len != 0) return w.print("{{{t} in {s}}}", .{ kind, word });
+    }
+    try w.print("{{{t}}}", .{kind});
+}
+
 fn term(w: W, ts: ty.Types, q: anytype, t: Term, depth: u32) std.Io.Writer.Error!void {
     if (depth == 12) return w.writeAll("..");
     const n = depth + 1;
@@ -105,7 +117,7 @@ fn term(w: W, ts: ty.Types, q: anytype, t: Term, depth: u32) std.Io.Writer.Error
             try w.writeAll(" -> ");
             try term(w, ts, q, all[all.len - 1].term(), n);
         },
-        inline .closure, .coroutine, .coroutine_closure => |x, k| if (comptime full(@TypeOf(q))) try item(w, q, x.def) else try w.print("{{{t}#{d}}}", .{ k, x.def.index }),
+        inline .closure, .coroutine, .coroutine_closure => |x, k| if (comptime full(@TypeOf(q))) try item(w, q, x.def) else try unnamed(w, q, k, x.def),
         .dynamic => |x| {
             try w.writeAll("dyn ");
             try binder(w, x.regions);

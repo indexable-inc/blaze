@@ -60,18 +60,21 @@ pub fn Interner(comptime T: type, comptime id_bits: u5, comptime known: []const 
         /// for one question, and only a term that exists is looked up.
         pub const max_chunks = 1 << (id_bits - chunk_bits);
         const shard_bits = if (sharing == .shared) 6 else 0;
-        const empty = std.math.maxInt(u32);
+        const Id = @Int(.unsigned, id_bits);
+        /// Of the slot that has no item.
+        const empty = std.math.maxInt(Id);
+        const Tag = @Int(.unsigned, 32 - @as(u6, id_bits));
         comptime {
             // Chunk 0 is never allocated: its ids are the known items.
             std.debug.assert(known.len < chunk_words);
         }
 
-        const Entry = packed struct(u64) { id: u32 = empty, tag: u32 = 0 };
+        const Entry = packed struct(u32) { id: Id = empty, tag: Tag = std.math.maxInt(Tag) };
         const Table = struct {
-            slots: []Atomic(u64),
+            slots: []Atomic(u32),
             pub const changes = true;
             pub fn imaged(table: *const Table, w: anytype, at: usize) @TypeOf(w.*).Error!void {
-                w.point(at + @offsetOf(Table, "slots"), try w.again(Atomic(u64), table.slots));
+                w.point(at + @offsetOf(Table, "slots"), try w.again(Atomic(u32), table.slots));
             }
         };
         const Shard = struct {
@@ -154,6 +157,8 @@ pub fn Interner(comptime T: type, comptime id_bits: u5, comptime known: []const 
                 s.left -= @intCast(need);
                 break :blk s.next;
             };
+            // Only an empty item fits into the last word of all.
+            if (id == empty) return error.NoNumbers;
             const words = self.placeOf(id);
             words[0] = len;
             @memcpy(@as([*]T, @ptrCast(words + 1))[0..item.len], item);
@@ -178,7 +183,7 @@ pub fn Interner(comptime T: type, comptime id_bits: u5, comptime known: []const 
         pub fn changes(self: *const Self, at: usize) bool {
             if (at -% @intFromPtr(self) < @sizeOf(Self)) return true;
             for (&self.shards) |*s| if (s.shard.table.load(.monotonic)) |table|
-                if (at -% @intFromPtr(table.slots.ptr) < table.slots.len * @sizeOf(u64)) return true;
+                if (at -% @intFromPtr(table.slots.ptr) < table.slots.len * @sizeOf(u32)) return true;
             return false;
         }
 
@@ -221,7 +226,7 @@ pub fn Interner(comptime T: type, comptime id_bits: u5, comptime known: []const 
         fn shardOf(self: *Self, h: u64) *Shard {
             return &self.shards[if (shard_bits == 0) 0 else h >> (64 - shard_bits)].shard;
         }
-        fn tagOf(h: u64) u32 {
+        fn tagOf(h: u64) Tag {
             return @truncate(h >> 26);
         }
         fn same(x: []const T, y: []const T) bool {
@@ -233,11 +238,16 @@ pub fn Interner(comptime T: type, comptime id_bits: u5, comptime known: []const 
         }
         fn find(self: *const Self, s: *const Shard, h: u64, item: []const T) ?u32 {
             const slots = (s.table.load(.acquire) orelse return null).slots;
+            const tag: u32 = @bitCast(Entry{ .id = 0, .tag = tagOf(h) });
             var i = @as(usize, @truncate(h)) & (slots.len - 1);
             while (true) : (i = (i + 1) & (slots.len - 1)) {
-                const e: Entry = @bitCast(slots[i].load(.acquire));
-                if (e.id == empty) return null;
-                if (e.tag == tagOf(h) and same(self.get(e.id), item)) return e.id;
+                const word = slots[i].load(.acquire);
+                // The id alone where the tags agree: one comparison decides on most slots.
+                const id = word ^ tag;
+                if (id <= empty) {
+                    if (id == empty) return null;
+                    if (same(self.get(id), item)) return id;
+                } else if (word == @as(u32, @bitCast(Entry{}))) return null;
             }
         }
         /// Under the lock of the shard.
@@ -246,7 +256,7 @@ pub fn Interner(comptime T: type, comptime id_bits: u5, comptime known: []const 
             if (table == null or (s.used + 1) * 4 > table.?.slots.len * 3) {
                 const a = self.arena.allocator();
                 const bigger = try a.create(Table);
-                bigger.* = .{ .slots = try a.alloc(Atomic(u64), if (table) |old| old.slots.len * 2 else 64) };
+                bigger.* = .{ .slots = try a.alloc(Atomic(u32), if (table) |old| old.slots.len * 2 else 64) };
                 @memset(bigger.slots, .init(@bitCast(Entry{})));
                 if (table) |old| for (old.slots) |*slot| {
                     const e: Entry = @bitCast(slot.load(.monotonic));
@@ -261,7 +271,7 @@ pub fn Interner(comptime T: type, comptime id_bits: u5, comptime known: []const 
         fn place(table: *Table, h: u64, id: u32) void {
             var i = @as(usize, @truncate(h)) & (table.slots.len - 1);
             while (@as(Entry, @bitCast(table.slots[i].load(.monotonic))).id != empty) i = (i + 1) & (table.slots.len - 1);
-            table.slots[i].store(@bitCast(Entry{ .id = id, .tag = tagOf(h) }), .release);
+            table.slots[i].store(@bitCast(Entry{ .id = @intCast(id), .tag = tagOf(h) }), .release);
         }
     };
 }

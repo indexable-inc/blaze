@@ -14,6 +14,8 @@ const Change = enum {
     accused,
     /// It was ok and now waits for something that failed before it.
     waits,
+    /// It is not ok, and the old score did not ask.
+    unknown,
 };
 
 const Example = struct { root: S, dir: S, row: ledger.Row };
@@ -52,6 +54,7 @@ const Cluster = struct {
             .lost => "LOST",
             .accused => "GAP->WRONG",
             .waits => "WAITS",
+            .unknown => "UNKNOWN",
         }, c.rung, c.reason, c.n, c.roots });
         for (c.examples[0..c.shown]) |x| {
             try w.print("    {s} {t}", .{ x.root, x.row.mark });
@@ -71,9 +74,26 @@ const Marks = std.AutoHashMapUnmanaged(Pair, ledger.Mark);
 fn changed(old: *const ledger.Root, marks: *const Marks, row: ledger.Row) ?Change {
     if (marks.get(.{ .rung = row.rung, .key = row.key })) |mark| return if (mark == .gap and row.mark == .wrong) .accused else null;
     // A row about a whole crate or file has no ok mark: without the row it was ok.
-    const ok = if (row.path.len == 0) old.cells.getPtrConst(row.rung).measured else old.rows.has(row.rung, row.key);
+    const ok = if (!old.cells.getPtrConst(row.rung).measured)
+        past(old, marks, row) orelse return if (row.mark == .blocked) null else .unknown
+    else
+        row.path.len == 0 or old.rows.has(row.rung, row.key);
     if (!ok) return null;
     return if (row.mark == .blocked) .waits else .lost;
+}
+
+/// Whether `row` was ok on a rung that the old score did not measure, null where it cannot say. Code is made only of what
+/// all rungs before it let pass, so a rung answers for the earlier ones, and a fault answers for the later ones.
+fn past(old: *const ledger.Root, marks: *const Marks, row: ledger.Row) ?bool {
+    for (std.enums.values(Rung)) |rung| {
+        if (!old.cells.getPtrConst(rung).measured) continue;
+        if (marks.contains(.{ .rung = rung, .key = row.key })) return false;
+        if (@backingInt(rung) < @backingInt(row.rung)) {
+            // Nothing asked a crate that stopped.
+            for (old.rows.bad.items) |bad| if (bad.rung == rung and bad.path.len == 0) return false;
+        } else if (old.rows.has(rung, row.key) or old.answered(rung)) return true;
+    }
+    return null;
 }
 
 /// The first crate that `root` needs and that was answered on a rung in the old score and is not now. This holds for a
@@ -220,6 +240,7 @@ pub fn print(a: A, w: *Io.Writer, old: *const ledger.Table, new: *const ledger.T
         try c.print(w);
     }
     try work(w, old, new);
+    if (totals.get(.unknown) != 0) try w.print("compare: {d} are not ok on a rung that the old score did not measure, and it cannot say whether they were: score the old compiler with the same --rung\n", .{totals.get(.unknown)});
     try w.print("compare: {d} lost, {d} gap->wrong, {d} waiting on those, {d} gone, {d} crates unloaded; {d} newly ok\n", .{ totals.get(.lost), totals.get(.accused), totals.get(.waits), gone, unloaded, gained });
     if (skipped != 0) try w.print("compare: {d} crates were not scored this time, so nothing is known about them; a full score is needed before landing\n", .{skipped});
     return clusters.count() != 0 or gone != 0 or unloaded != 0;
@@ -326,6 +347,48 @@ test "rust.session compare finds no saving in a score that measured other rungs"
         var out = Io.Writer.Allocating.init(a);
         try t.expect(!try print(a, &out.writer, &tables[pair[0]], &tables[pair[1]], false));
         try t.expectEqualStrings(expected, out.written());
+    }
+}
+
+test "rust.session compare asks a later rung about one that the old score did not measure" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Old = struct { rung: Rung = .code, ok: []const u64 = &.{}, bad: ?ledger.Row = null, done: u64 = 1 };
+    const row = struct {
+        fn of(key: u64, rung: Rung, mark: ledger.Mark, path: S) ledger.Row {
+            return .{ .key = key, .rung = rung, .mark = mark, .path = path, .reason = "r" };
+        }
+    }.of;
+    for ([_]struct { Old, ledger.Row, bool, S }{
+        .{ .{ .ok = &.{1}, .done = 0 }, row(1, .flow, .wrong, "f"), true, "1 lost, 0 gap->wrong" },
+        // No code is made of a generic function, but its crate was whole.
+        .{ .{ .ok = &.{2} }, row(1, .flow, .wrong, "f"), true, "1 lost, 0 gap->wrong" },
+        .{ .{ .ok = &.{2} }, row(1, .items, .wrong, ""), true, "1 lost, 0 gap->wrong" },
+        .{ .{ .ok = &.{2} }, row(1, .flow, .blocked, "f"), true, "0 lost, 0 gap->wrong, 1 waiting" },
+        .{ .{ .bad = row(1, .code, .gap, "f") }, row(1, .flow, .wrong, "f"), false, "0 lost" },
+        .{ .{ .bad = row(2, .code, .gap, "g") }, row(1, .flow, .wrong, "f"), true, "UNKNOWN flow r: 1 in 1 crates" },
+        .{ .{ .bad = row(2, .code, .gap, "g") }, row(1, .flow, .wrong, "f"), true, "compare: 1 are not ok on a rung that the old score did not measure" },
+        .{ .{ .bad = row(2, .code, .gap, "g") }, row(1, .flow, .blocked, "f"), false, "0 lost" },
+        // An earlier rung says that it was not ok, or nothing.
+        .{ .{ .rung = .bodies, .ok = &.{1} }, row(1, .flow, .wrong, "f"), true, "UNKNOWN" },
+        .{ .{ .rung = .bodies, .bad = row(1, .bodies, .gap, "f") }, row(1, .flow, .wrong, "f"), false, "0 lost" },
+        .{ .{ .rung = .items, .bad = row(9, .items, .gap, "") }, row(1, .flow, .wrong, "f"), false, "0 lost" },
+    }) |case| {
+        var tables: [2]ledger.Table = @splat(.initFill(.empty));
+        var roots: [2]ledger.Root = @splat(.{ .dir = "/x/c" });
+        for (&roots) |*root| root.cells.getPtr(.names).* = .{ .measured = true };
+        roots[0].cells.getPtr(case[0].rung).* = .{ .measured = true, .done = case[0].done, .total = 1 };
+        try roots[0].rows.ok.getPtr(case[0].rung).appendSlice(a, case[0].ok);
+        if (case[0].bad) |bad| try roots[0].rows.bad.append(a, bad);
+        roots[1].cells.getPtr(case[1].rung).* = .{ .measured = true, .total = 1 };
+        try roots[1].rows.bad.append(a, case[1]);
+        for (&tables, roots) |*table, root| try table.getPtr(.corpus).put(a, "c", root);
+        var out = Io.Writer.Allocating.init(a);
+        errdefer std.debug.print("{s}", .{out.written()});
+        try t.expectEqual(case[2], try print(a, &out.writer, &tables[0], &tables[1], true));
+        try t.expect(std.mem.indexOf(u8, out.written(), case[3]) != null);
     }
 }
 

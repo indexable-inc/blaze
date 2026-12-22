@@ -27,6 +27,9 @@ test "rust.types.solve a constant in a type has the value its checked body retur
         .{ "fn f(x:(K<{E::A}>,u8))->(K<{E::B(0)}>,u8){x} enum E{A,B(usize)} struct K<const M:E>;", .mismatched_types },
         .{ "fn f(x:(K<L>,u8))->(K<{R{b:(2,[3,4]),a:1}}>,u8){x} struct R{a:u8,b:(usize,[u8;2])} struct K<const M:R>; const L:R=R{a:1,b:(2,[3,4])};", null },
         .{ "fn f(x:(K<L>,u8))->(K<{R{b:(2,[3,5]),a:1}}>,u8){x} struct R{a:u8,b:(usize,[u8;2])} struct K<const M:R>; const L:R=R{a:1,b:(2,[3,4])};", .mismatched_types },
+        // A bound may hold a constant that measures a type whose field is found through the bounds in scope.
+        .{ "fn f(a:&A)->u8{all(a)} trait St{type T;} impl St for u8{type T=u8;} struct At<T:St>(T::T); struct A(At<u8>); trait IB{} trait Pad<T,const N:usize>{} impl<T> Pad<T,0> for (){} impl IB for A where ():Pad<Self,{size_of::<A>()-1}>{} fn all<T:IB>(x:&T)->u8{1}", null },
+        .{ "fn f(a:&A)->u8{all(a)} trait St{type T;} impl St for u8{type T=u8;} struct At<T:St>(T::T); struct A(At<u8>); trait IB{} trait Pad<T,const N:usize>{} impl<T> Pad<T,0> for (){} impl IB for A where ():Pad<Self,{size_of::<A>()}>{} fn all<T:IB>(x:&T)->u8{1}", .unsatisfied_bound },
         // Needs no argument, so it has a value where `T` is still open.
         .{ "fn f<T>(x:&T)->[u8;{M+70000}]{[0;70006]}", null },
     };
@@ -35,5 +38,8 @@ test "rust.types.solve a constant in a type has the value its checked body retur
         try t.expectEqual(case[1], try check(case[0] ++ defs));
     }
     try t.expectError(error.Reported, check("fn f()->[u8;M]{[0;1]} const M:usize=1/0;"));
+    // Only `const {}` knows the bounds around it.
+    try t.expectEqual(null, try check("fn f<T>()->usize where W<T>:Q{const{has::<W<T>>()}} const fn has<X:Q>()->usize{X::N}" ++ defs));
+    try t.expectError(error.Reported, check("fn f<T>(x:T)->[u8;{has::<W<u8>>()}] where W<u8>:Q{loop{}} const fn has<X:Q>()->usize{X::N}" ++ defs));
     try t.expectError(error.Cycle, check("fn f()->[u8;M]{[0;1]} const M:usize=M+1;"));
 }

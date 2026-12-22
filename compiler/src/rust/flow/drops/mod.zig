@@ -4,7 +4,9 @@
 //! the node may be live and whether it may be gone. A drop of a node that is
 //! always live runs, one that is never live disappears, and only a node that
 //! can be either has a flag. A destructor consumes its value even when it
-//! unwinds, and a call initializes its destination only on the normal edge.
+//! unwinds, and a call initializes its destination only on the normal edge. After a
+//! `match`, an enum is known not to be in the variants whose tests failed, so a drop
+//! of what holds nothing in the others disappears too.
 const std = @import("std");
 const IdMap = @import("../../map.zig").Map;
 const g = @import("../graph.zig");
@@ -89,7 +91,8 @@ const Node = struct {
     whole: bool = false,
 };
 
-/// May be live, may be gone, and may have been taken without what is around it.
+/// May be live, may be gone, and may have been taken without what is around it. What lies in a variant that the enum
+/// is not in is gone, and its flag stays set: only a test of the variant leads to it.
 const Word = struct {
     live: u64 = 0,
     gone: u64 = 0,
@@ -100,11 +103,13 @@ const Word = struct {
         self.live |= src.live;
         self.gone |= src.gone;
         self.split |= src.split;
-        return old.live != self.live or old.gone != self.gone or old.split != self.split;
+        return !std.meta.eql(old, self.*);
     }
 };
 /// What a run of events does to the words it touches.
 const Effect = struct { touched: u64 = 0, live: u64 = 0, split: u64 = 0 };
+/// A word of the state before some of its parts were ruled out.
+const Was = struct { word: usize, state: Word };
 const Edit = struct { word: u32, effect: Effect };
 
 const Kind = enum { move, write };
@@ -271,6 +276,79 @@ fn Pass(comptime Q: type) type {
             while (it.next()) |m| if (s.states.get(m.word).split & m.bits != 0) return true;
             return false;
         }
+        /// Whether a drop of a part that may be live has something to end.
+        fn owes(s: *S, id: u32) anyerror!bool {
+            const node = s.nodes.items[id];
+            if (!s.bitOf("live", node.bit)) return false;
+            var it: Masks = .{ .at = node.bit, .end = node.end };
+            while (it.next()) |m| {
+                if (~s.states.get(m.word).live & m.bits != 0) break;
+            } else return true;
+            return switch (node.division.?) {
+                .box, .element => true,
+                .field => s.owesField(id, id, 0),
+                .variant => blk: {
+                    if (try s.unnamed(id)) break :blk true;
+                    var child = node.first;
+                    while (child != none) : (child = s.nodes.items[child].next) {
+                        if (s.bitOf("live", s.nodes.items[child].bit) and try s.owesField(child, id, s.variantOf(child))) break :blk true;
+                    }
+                    break :blk false;
+                },
+            };
+        }
+        fn owesField(s: *S, id: u32, owner: u32, variant: u32) !bool {
+            for (try s.fields(s.nodes.items[owner].t, variant), 0..) |f, i| {
+                if (!s.droppable(f.term())) continue;
+                if (try s.owes(s.ids.get(.{ .parent = id, .index = @intCast(i), .kind = .field }) orelse return true)) return true;
+            }
+            return false;
+        }
+        /// Whether a variant that no path takes apart owes a drop.
+        fn unnamed(s: *S, id: u32) !bool {
+            if (comptime Q == @TypeOf(null)) return true;
+            const t = s.nodes.items[id].t;
+            if (s.ts.tag(t) != .adt) return true;
+            for (0..(try s.solver.q.adt(s.ts.get(t).adt.def)).variants.len) |i| {
+                if (s.ids.contains(.{ .parent = id, .index = @intCast(i), .kind = .variant })) continue;
+                for (try s.fields(t, @intCast(i))) |f| if (s.droppable(f.term())) return true;
+            }
+            return false;
+        }
+        /// The enum whose variant the switch at the end of a block tests, when some path takes one apart.
+        fn tested(s: *S, block_info: g.BlockInfo) !?u32 {
+            const x = block_info.terminator.switch_int;
+            const r = block_info.statements;
+            if (x.names != .variants or r.len == 0 or s.roots.len == 0) return null;
+            const last = s.b.statements[r.start + r.len - 1];
+            const tag = switch (x.value) {
+                inline .copy, .move => |p| p,
+                .constant => return null,
+            };
+            if (last != .assign or last.assign.value != .discriminant or tag.path.len != 0 or last.assign.place.path.len != 0 or last.assign.place.local != tag.local) return null;
+            const found = try s.find(last.assign.value.discriminant, false);
+            return if (found.node == none or found.below or s.nodes.items[found.node].division != .variant) null else found.node;
+        }
+        /// Rules out the variants that the enum is not in on one edge of a switch, and says what their parts were. Null:
+        /// the edge that no target names.
+        fn rule(s: *S, id: u32, targets: []const g.Target, value: ?u128, was: *std.ArrayList(Was)) !void {
+            was.clearRetainingCapacity();
+            var child = s.nodes.items[id].first;
+            while (child != none) : (child = s.nodes.items[child].next) {
+                const variant = s.variantOf(child);
+                const here = if (value) |v| v == variant else for (targets) |x| {
+                    if (x.value == variant) break false;
+                } else true;
+                if (here) continue;
+                var it: Masks = .{ .at = s.nodes.items[child].bit, .end = s.nodes.items[child].end };
+                while (it.next()) |m| {
+                    const w = s.states.at(m.word);
+                    try was.append(s.a, .{ .word = m.word, .state = w.* });
+                    w.live &= ~m.bits;
+                    w.gone |= m.bits;
+                }
+            }
+        }
 
         /// The state of a part and of everything below it, and the flags that follow it.
         fn turn(s: *S, id: u32, live: bool, o: Origin) !void {
@@ -306,6 +384,18 @@ fn Pass(comptime Q: type) type {
             const e = &s.effect[word];
             if (e.touched | e.split == 0) try s.touched.append(s.a, @intCast(word));
             return e;
+        }
+
+        /// What borrows a place to change it can put it in any variant.
+        fn lend(s: *S, p: g.Place) !void {
+            if (s.phase == .collect or s.roots.len == 0) return;
+            const found = try s.find(p, false);
+            if (found.node == none) return;
+            const flags = s.flags;
+            defer s.flags = flags;
+            // A flag below is set already.
+            s.flags = 0;
+            try s.turn(found.node, true, undefined);
         }
 
         fn event(s: *S, kind: Kind, p: g.Place, o: Origin) !void {
@@ -380,6 +470,7 @@ fn Pass(comptime Q: type) type {
             };
             const seen = try s.a.alloc(bool, order.blocks.len);
             @memset(seen, false);
+            var was: std.ArrayList(Was) = .empty;
             var queue: Queue = .{ .order = order, .work = try .init(s.a, order.blocks.len, .forward), .seen = seen };
             try queue.flow(s, .entry);
             while (queue.work.pop()) |at| {
@@ -390,8 +481,15 @@ fn Pass(comptime Q: type) type {
                     .false_edge => |x| try queue.flow(s, x.real),
                     .false_unwind => |x| try queue.flow(s, x.real),
                     .switch_int => |x| {
-                        for (s.b.targets[x.targets.start..][0..x.targets.len]) |to| try queue.flow(s, to.block);
-                        if (x.otherwise) |to| try queue.flow(s, to);
+                        const targets = s.b.targets[x.targets.start..][0..x.targets.len];
+                        const id = try s.tested(s.b.blocks[i]);
+                        for (0..targets.len + 1) |k| {
+                            const to = if (k < targets.len) targets[k].block else x.otherwise orelse break;
+                            if (id) |e| try s.rule(e, targets, if (k < targets.len) targets[k].value else null, &was);
+                            try queue.flow(s, to);
+                            // Two variants can share a word.
+                            while (id != null) s.states.at((was.getLastOrNull() orelse break).word).* = was.pop().?.state;
+                        }
                     },
                     .assert => |x| {
                         try queue.flow(s, x.target);
@@ -400,7 +498,7 @@ fn Pass(comptime Q: type) type {
                     .drop => |x| {
                         const found = try s.find(x.place, false);
                         // `end` leaves nothing that could unwind of a value that is gone on every path.
-                        const runs = found.node == none or s.bitOf("live", s.nodes.items[found.node].bit);
+                        const runs = found.node == none or try s.owes(found.node);
                         if (found.node != none) try s.turn(found.node, false, undefined);
                         try queue.flow(s, x.target);
                         if (runs) try queue.unwind(s, x.unwind);
@@ -450,7 +548,7 @@ fn Pass(comptime Q: type) type {
         }
         fn ask(s: *S, id: u32) !void {
             const node = &s.nodes.items[id];
-            if (!s.bitOf("live", node.bit)) return;
+            if (!try s.owes(id)) return;
             if (node.flag == null and s.dynamic(id)) {
                 const l = std.math.cast(u32, s.locals.items.len) orelse return error.TooManyDropFlags;
                 try s.locals.append(s.a, .{ .ty = .bool, .mutable = true, .origin = s.b.locals[@backingInt(node.place.local)].origin });
@@ -464,7 +562,7 @@ fn Pass(comptime Q: type) type {
             var child = node.first;
             while (child != none) : (child = s.nodes.items[child].next) {
                 // The enum's flag speaks for a variant: only fields are taken.
-                if (node.division != .variant) try s.ask(child) else if (s.divided(child)) try s.askParts(child);
+                if (node.division != .variant) try s.ask(child) else if (s.bitOf("live", s.nodes.items[child].bit) and s.divided(child)) try s.askParts(child);
             }
         }
 
@@ -486,7 +584,9 @@ fn Pass(comptime Q: type) type {
                         try s.consume(v.rhs, o);
                     },
                     .aggregate => |v| try s.consumeList(v.fields, o),
-                    .ref, .raw_ref, .thread_local, .discriminant, .size_of, .align_of, .runtime_check => {},
+                    .ref => |v| if (v.kind != .shared and v.kind != .fake) try s.lend(v.place),
+                    .raw_ref => |v| try s.lend(v.place),
+                    .thread_local, .discriminant, .size_of, .align_of, .runtime_check => {},
                 },
                 .assume => |op| try s.consume(op, o),
                 .copy_nonoverlapping => |x| {
@@ -628,7 +728,7 @@ fn Pass(comptime Q: type) type {
         /// that something before it can unwind, and then needs an entry here.
         fn end(s: *S, id: u32, with: ?g.Teardown, exit: Exit, earlier: bool) anyerror!Exit {
             const n = s.nodes.items[id];
-            if (!s.bitOf("live", n.bit)) return exit;
+            if (!try s.owes(id)) return exit;
             const inside = if (s.divided(id)) try s.parts(id, exit, earlier) else try s.leaf(n.place, with, false, exit, earlier);
             const f = if (s.dynamic(id)) n.flag.? else return inside;
             var out = inside;
@@ -707,7 +807,8 @@ fn Pass(comptime Q: type) type {
             const start: u32 = @intCast(s.targets.items.len);
             var count: u32 = 0;
             var child = n.first;
-            while (child != none) : (child = s.nodes.items[child].next) count += @intFromBool(s.divided(child));
+            while (child != none) : (child = s.nodes.items[child].next) count += @intFromBool(s.bitOf("live", s.nodes.items[child].bit) and s.divided(child));
+            if (count == 0) return s.leaf(n.place, null, false, exit, earlier);
             const both = earlier and !s.cleanup;
             const panic = if (both) try s.tail(exit.unwind) else null;
             const copies: u32 = if (panic != null) 2 else 1;
@@ -715,7 +816,7 @@ fn Pass(comptime Q: type) type {
             child = n.first;
             var i: u32 = 0;
             while (child != none) : (child = s.nodes.items[child].next) {
-                if (!s.divided(child)) continue;
+                if (!s.bitOf("live", s.nodes.items[child].bit) or !s.divided(child)) continue;
                 const variant = s.variantOf(child);
                 const entry = try s.ladder(child, id, variant, exit, earlier);
                 s.targets.items[start + i] = .{ .value = variant, .block = entry.target };
@@ -802,7 +903,7 @@ fn Pass(comptime Q: type) type {
         fn solving(s: *S) !*Solver {
             if (s.solver.made) |x| return x;
             const table = try s.a.create(types.infer.Table);
-            table.* = .init(s.a, s.ts);
+            table.* = .init(s.a, s.ts, s.b.owner.owner());
             table.erased = true;
             const x = try s.a.create(Solver);
             x.* = .init(s.solver.q, table, s.facts.cache orelse return error.MissingSolverCache, .no_args);

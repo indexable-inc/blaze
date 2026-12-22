@@ -17,6 +17,9 @@ pub const Text = struct {
     rest: []const u32,
     /// Set once somebody asked for a line or column, so an answer can follow from where a token stands. Null in an image.
     placed: ?*std.atomic.Value(bool) = null,
+    /// For `splice.zig`: no edit can be put in, and what its comments on items say.
+    fixed: bool = false,
+    docs: u64 = 0,
 
     pub fn of(a: A, file: Str, bytes: Str) (A.Error || error{SourceTooLarge})!Text {
         const len = std.math.cast(u32, bytes.len) orelse return error.SourceTooLarge;

@@ -113,9 +113,16 @@ fn compiler(a: A, tool: Tool, call: Call, r: Request, why: *S) Refused![]const S
             const to = if (std.mem.eql(u8, name, "/dev/null")) call.nowhere else name;
             if (to.ptr != call.nowhere.ptr and !try within(a, call.out, r.cwd, to)) return error.NativeOutputOutsideOutDir;
             try out.appendSlice(a, &.{ "-o", to });
-        } else if (equals(arg, &.{ "-I", "-isystem", "-iquote", "-idirafter", "-include", "-imacros", "-x", "-MF", "-MT", "-MQ", "-D", "-U", "-L", "--param" })) {
+        } else if (equals(arg, &.{ "-I", "-isystem", "-iquote", "-idirafter", "-include", "-imacros", "-x", "-MF", "-MT", "-MQ", "-D", "-U", "-L" })) {
             i += 1;
             if (i == r.args.len) return error.InvalidNativeArgument;
+            try out.appendSlice(a, &.{ arg, r.args[i] });
+        } else if (std.mem.eql(u8, arg, "--param")) {
+            i += 1;
+            if (i == r.args.len) return error.InvalidNativeArgument;
+            why.* = r.args[i];
+            // The one that clang reads. It drops the others with a warning, and gcc would obey them.
+            if (starts(r.args[i], &.{"ssp-buffer-size="}) == null) return error.UnsupportedNativeFlag;
             try out.appendSlice(a, &.{ arg, r.args[i] });
         } else if (equals(arg, &.{ "-c", "-E", "-S", "-w", "-pipe", "-pthread", "-nostdinc", "-nostdinc++", "-nostdlibinc", "-nostdlib", "-MD", "-MMD", "-MP", "-MG", "-M", "-MM", "-v", "-?", "--version", "-dumpversion", "-dumpmachine", "-dM", "-P", "-C", "-ansi", "-pedantic", "-pedantic-errors", "-Wa,--noexecstack", "-Wa,-mbranches-within-32B-boundaries", "-static", "-xassembler-with-cpp", "-xc", "-xc++", "-xobjective-c", "-xobjective-c++", "-z relro", "-z now", "-z noexecstack" }) or (arg.len != 0 and arg[0] != '-')) {
             try out.append(a, arg);
@@ -237,8 +244,8 @@ test "rust.host native tool passes known flags in Zig's words and refuses the re
         .{ "x86_64-linux-gnu-gcc", "--target=x86_64-unknown-linux-gnu -c a.c", "cc -target x86_64-linux-gnu " ++ head ++ " -c a.c" },
         .{ "x86_64-linux-gnu-ar", "cq /o/liba.a /o/a.o", "ar cq /o/liba.a /o/a.o" },
         .{ "x86_64-linux-gnu-ranlib", "--version", "ranlib --version" },
-        .{ "x86_64-linux-gnu-gcc", "--param ssp-buffer-size=4 -c a.c", "cc -target x86_64-linux-gnu " ++ head ++ " --param ssp-buffer-size=4 -c a.c" },
         .{ "x86_64-linux-gnu-gcc", "-fsanitize-undefined-strip-path-components=-1 -c a.c", "cc -target x86_64-linux-gnu " ++ head ++ " -fsanitize-undefined-strip-path-components=-1 -c a.c" },
+        .{ "cc", "--param ssp-buffer-size=4 -c a.c", "cc -target aarch64-macos " ++ head ++ " --param ssp-buffer-size=4 -c a.c" },
         .{ "cc", "--version", "cc -target aarch64-macos --version -E" },
         .{ "ar", "cqD /o/liba.a /o/a.o", "ar cqD /o/liba.a /o/a.o" },
         .{ "ranlib", "/o/liba.a", "ranlib /o/liba.a" },
@@ -261,6 +268,8 @@ test "rust.host native tool passes known flags in Zig's words and refuses the re
         .{ "x86_64-linux-gnu-gcc", "-arch x86_64 -c a.c", error.UnsupportedNativeTarget },
         .{ "clang", "--target=x86_64-pc-windows-msvc -c a.c", error.UnsupportedNativeTarget },
         .{ "cc", "--target=x86_64-unknown-linux-gnux32 -c a.c", error.UnsupportedNativeTarget },
+        .{ "cc", "--param inline-unit-growth=9 -c a.c", error.UnsupportedNativeFlag },
+        .{ "cc", "-c a.c --param", error.InvalidNativeArgument },
         .{ "cc", "-c -", error.UnsupportedNativeFlag },
     };
     for (bad) |case| try t.expectError(case[2], argv(a, call, .{ .program = case[0], .cwd = "/s", .args = try words(a, case[1]) }, &why));

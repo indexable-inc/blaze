@@ -63,12 +63,25 @@ pub const Verdicts = struct {
 
 /// Where the verdicts lie, and the key of the library that the crates were checked on.
 /// `contents` has, by unit, that of the crates which come from an image: hashing a crate costs as much as reading it.
-pub const At = struct { home: []const u8, base: Key, contents: []const ?Key = &.{} };
+pub const At = struct {
+    home: []const u8,
+    base: Key,
+    contents: []const ?Key = &.{},
+};
+
+/// Between a check and the image of its crates.
+pub const Own = struct {
+    /// What differs from the image that the crates are from. They hold the old bodies too, so no key can stand for them.
+    edit: ?reuse.Edit = null,
+    /// Of a check that had no image.
+    past: ?reuse.Past = null,
+};
 
 /// Checks what no earlier run found right on the same library. `roots` are all built crates of `plan`, in its order.
 /// Without `at` nothing is stored.
-pub fn judge(a: A, backing: A, io: Io, db: *session.Database, roots: []const check.Root, plan: *const session.Plan, plan_keys: []const session.Key, at: ?At, team: Team) !check.Report {
-    const place = at orelse return check.program(a, backing, db, roots, team, null);
+pub fn judge(a: A, backing: A, io: Io, db: *session.Database, roots: []const check.Root, plan: *const session.Plan, plan_keys: []const session.Key, at: ?At, own: ?*Own, team: Team, depth: check.Depth) !check.Report {
+    if (own) |o| if (o.edit) |edit| return check.edited(a, backing, db, roots, team, edit, depth);
+    const place = at orelse return check.program(a, backing, db, roots, team, null, depth);
     const stored = try Verdicts.open(io, place.home);
     defer stored.close();
     const all = try keys(a, plan, plan_keys, place, team);
@@ -83,9 +96,10 @@ pub fn judge(a: A, backing: A, io: Io, db: *session.Database, roots: []const che
     var bodies: Bodies = try .open(a, io, place, db, plan, plan_keys, all, for (asked) |root| {
         if (!root.known) break true;
     } else false);
-    const found = try check.program(a, backing, db, asked, team, if (bodies.past) |*past| past else null);
+    const found = try check.program(a, backing, db, asked, team, if (bodies.past) |*past| past else null, depth);
     for (mine, asked, found.clean) |key, root, clean| if (clean and !root.known) try stored.put(key);
     try bodies.keep(io);
+    if (own) |o| o.past = bodies.past;
     return found;
 }
 

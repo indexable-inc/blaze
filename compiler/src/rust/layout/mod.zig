@@ -56,6 +56,7 @@ pub const Tag = union(enum) {
 };
 pub const variants_api = @import("variants.zig");
 pub const widths = @import("widths.zig");
+pub const shapes = @import("shapes.zig");
 pub const enumeration = variants_api.enumeration;
 pub const Layout = struct {
     size: u64 = 0,
@@ -67,7 +68,39 @@ pub const Layout = struct {
     offsets: []const u64 = &.{},
     variants: []const Layout = &.{},
     uninhabited: bool = false,
+
+    pub fn extent(l: *const Layout) Extent {
+        return .{ .size = l.size, .alignment = l.alignment, .class = l.class, .metadata = l.metadata };
+    }
 };
+/// What code asks of a value that it only moves or measures.
+pub const Extent = struct {
+    size: u64 = 0,
+    alignment: u32 = 1,
+    class: Class = .aggregate,
+    metadata: Metadata = .none,
+
+    pub fn times(elem: Extent, len: u64) !Extent {
+        if (elem.metadata != .none) return error.UnsizedElement;
+        return .{ .size = try bounded(@as(u128, elem.size) * len), .alignment = elem.alignment };
+    }
+};
+/// For records that a test writes itself, which no cache holds.
+pub fn held(a: std.mem.Allocator, l: Layout) !*const Layout {
+    const own = try a.create(Layout);
+    own.* = l;
+    return own;
+}
+/// Primitives have no entry in a cache, but a layout that others can point at.
+pub fn known(p: ty.Prim) *const Layout {
+    const all = comptime blk: {
+        const prims = std.enums.values(ty.Prim);
+        var out: [prims.len]Layout = undefined;
+        for (prims) |x| out[@backingInt(x)] = primitive(x);
+        break :blk out;
+    };
+    return &all[@backingInt(p)];
+}
 fn scalar(width: u8) Layout {
     return .{ .size = width, .alignment = width, .class = .scalar };
 }
@@ -98,8 +131,8 @@ pub fn round(n: u64, alignment: u32) !u64 {
     return bounded(std.mem.alignForward(u64, n, alignment));
 }
 pub fn array(elem: Layout, len: u64) !Layout {
-    if (elem.metadata != .none) return error.UnsizedElement;
-    return .{ .size = try bounded(@as(u128, elem.size) * len), .alignment = elem.alignment, .niche = if (len == 0) .{} else elem.niche, .uninhabited = len != 0 and elem.uninhabited };
+    const all = try elem.extent().times(len);
+    return .{ .size = all.size, .alignment = all.alignment, .niche = if (len == 0) .{} else elem.niche, .uninhabited = len != 0 and elem.uninhabited };
 }
 /// The size rounds up to a power of two, which is also the alignment.
 /// `packed` keeps the size of the array when its length is no power of two.
@@ -332,6 +365,7 @@ test "rust.layout oracle A through S and overflow" {
     try t.expectError(error.LayoutTooLarge, array(wide, 1 << 60));
 }
 test {
+    _ = shapes;
     _ = @import("query.zig");
     _ = variants_api;
 }

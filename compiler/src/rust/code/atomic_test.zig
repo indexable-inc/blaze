@@ -110,7 +110,7 @@ fn ordered(kind: Kind) !void {
         var cases: std.ArrayList(Case) = .empty;
         var table: intrin.Table = .{};
         var records: lower.calls.records_api.Table = .{};
-        if (lower.wide(ts, word)) try records.put(a, try ts.make(.{ .tuple = .{ .elems = try ts.list(&.{ .of(.ty, word), .of(.ty, .bool) }) } }), .{ .fields = &.{ word, .bool }, .info = .{ .size = 32, .alignment = 16, .offsets = &.{ 0, 16 } }, .c = false });
+        if (lower.wide(ts, word)) try records.put(a, try ts.make(.{ .tuple = .{ .elems = try ts.list(&.{ .of(.ty, word), .of(.ty, .bool) }) } }), .{ .fields = &.{ word, .bool }, .info = &.{ .size = 32, .alignment = 16, .offsets = &.{ 0, 16 } }, .c = false });
         if (barrier(kind) and prim != .u8) continue;
         for (std.enums.values(Order)) |order| {
             if (!legal(kind, order)) continue;

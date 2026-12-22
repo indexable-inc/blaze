@@ -14,9 +14,8 @@ pub fn find(queue: anytype, method: Def, def: Def, args: T) anyerror!T {
     const key = try ts.make(.{ .alias = .{ .kind = .opaque_, .def = def, .args = args } });
     if (queue.hidden.get(key)) |known| return known;
     const own = try query.front(queue.q, ts, method, args);
-    var infer = solving.infer.Table.init(queue.scratch, ts);
+    var infer = solving.infer.Table.codegen(queue.scratch, ts);
     defer infer.deinit();
-    infer.erased = true;
     var solver = solving.solve.Solver(@TypeOf(queue.q)).init(queue.q, &infer, &queue.solve_cache, T.no_args);
     const selected = try @import("dispatch.zig").implementing(queue, &solver, method, own);
     const value = if (selected.def == method) value: {

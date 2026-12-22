@@ -176,8 +176,6 @@ fn group(gpa: A, io: Io, lib: *Library, oracles: rustc.Oracles, programs: []cons
 
 /// The units that a program is built from, beside the one that all share.
 fn needed(a: A, units: []const Unit, p: Program) ![]const bool {
-    const reached = try a.alloc(bool, units.len);
-    @memset(reached, false);
     var needs: std.ArrayList(usize) = .empty;
     var lines = dependencies(p);
     while (lines.next()) |line| {
@@ -185,6 +183,15 @@ fn needed(a: A, units: []const Unit, p: Program) ![]const bool {
         // Each version of it, since only one is this program's own but the plan has no names for that.
         for (units, 0..) |u, n| if (std.mem.eql(u8, u.package.name, name)) try needs.append(a, n);
     }
+    return reach(a, units, needs.items);
+}
+
+/// `from` and all that they are built from.
+pub fn reach(a: A, units: []const Unit, from: []const usize) ![]const bool {
+    const reached = try a.alloc(bool, units.len);
+    @memset(reached, false);
+    var needs: std.ArrayList(usize) = .empty;
+    try needs.appendSlice(a, from);
     while (needs.pop()) |n| {
         if (reached[n]) continue;
         reached[n] = true;
@@ -274,15 +281,13 @@ fn together(a: A, io: Io, lib: *Library, oracles: rustc.Oracles, programs: []con
         const main = try join(a, &.{ app, "src", "main.rs" });
         try cwd.writeFile(io, .{ .sub_path = main, .data = (try joined(a, fresh.items)).main });
         defer cwd.writeFile(io, .{ .sub_path = main, .data = text.main }) catch |err| std.debug.panic("restore {s}: {t}", .{ main, err });
-        var reads: std.ArrayList(S) = .empty;
-        for (units) |u| try reads.append(a, u.package.dir);
-        for (made.plan.?.scripts) |script| if (script) |done| try reads.append(a, done.out_dir);
-        for (reads.items) |*dir| dir.* = try cwd.realPathFileAlloc(io, dir.*, a);
-        const oracle: rustc.Confined = try .init(a, io, top, reads.items);
+        const oracle: rustc.Confined = try .of(a, io, top, made.plan.?);
         for (theirs.commands, wanted) |argv, yes| if (yes and argv.len != 0) try oracle.build(a, io, argv);
     }
     const compared = now();
-    const all_runs: Runs = .{ .io = io, .app = app, .ours = made.programs[0], .theirs = theirs.program, .oracles = oracles, .runs = runs };
+    const all_runs: Runs = .{ .io = io, .app = app, .ours = made.programs[0], .theirs = for (theirs.programs) |p| {
+        if (p.len != 0) break p;
+    } else return error.NoTargets, .oracles = oracles, .runs = runs };
     pool.parallelForSteal(runs.len, &all_runs, Runs.one);
     var matched: usize = 0;
     for (runs) |r| {
@@ -344,11 +349,18 @@ const Runs = struct {
         try cwd.createDirPath(all_runs.io, dir);
         defer cwd.deleteTree(all_runs.io, dir) catch |err| std.log.err("remove {s}: {t}", .{ dir, err });
         try env.put(temporary, dir);
-        return confined.capture(a, all_runs.io, all_runs.app, executable, env);
+        const said = try confined.capture(a, all_runs.io, all_runs.app, executable, &.{}, false, env);
+        return .{ .stdout = said.stdout, .stderr = said.stderr, .term = switch (said.end) {
+            .term => |term| term,
+            .limit => |limit| return switch (limit) {
+                .slow => error.Timeout,
+                .loud => error.StreamTooLong,
+            },
+        } };
     }
 };
 
-fn seconds(ns: u64) f64 {
+pub fn seconds(ns: u64) f64 {
     return @as(f64, @floatFromInt(ns)) / 1e9;
 }
 
@@ -356,46 +368,51 @@ fn seconds(ns: u64) f64 {
 fn verdict(a: A, io: Io, plan: Plan, top: S, app: S, panic: Panic) !S {
     const theirs = link(a, plan, top, app, panic) catch |err| return @errorName(err);
     try Io.Dir.cwd().createDir(io, try join(a, &.{ top, "rustc" }), .default_dir);
-    for (theirs.commands) |argv| if (argv.len != 0) if (try rustc.refusal(a, io, argv)) |text| return text;
+    const oracle: rustc.Confined = try .of(a, io, top, plan);
+    for (theirs.commands) |argv| if (argv.len != 0) if (try oracle.refusal(a, io, argv)) |text| return text;
     return "builds it";
 }
 
 /// How rustc makes the program from the units of our own plan, so that both read the same files with the same cfg.
-/// `commands` has an empty one for a unit that rustc does not build. `shared` is that of the program without its crates.
-fn link(a: A, plan: Plan, top: S, app: S, panic: Panic) !struct { commands: []const []const S, shared: []const S, program: S } {
+/// `commands` has an empty one for a unit that rustc does not build, and `programs` for one that is no program.
+/// `shared` is the command of the last program without its crates.
+pub fn link(a: A, plan: Plan, top: S, app: S, panic: Panic) !struct { commands: []const []const S, shared: []const S, programs: []const S } {
     const libs = try a.alloc(?S, plan.units.len);
     @memset(libs, null);
     const path = try join(a, &.{ top, "rustc" });
     const argvs = try a.alloc([]const S, plan.units.len);
     @memset(argvs, &.{});
     var shared: []const S = &.{};
-    var last: ?S = null;
-    for (plan.units, argvs, libs) |given, *argv, *built| {
+    const programs = try a.alloc(S, plan.units.len);
+    @memset(programs, "");
+    for (plan.units, argvs, libs, programs, 0..) |given, *argv, *built, *made, i| {
         // Build scripts ran confined before, and only their stored output is used.
         if (given.target.kind == .build) continue;
-        const u = if (given.build_script) |script| try (plan.scripts[script] orelse return error.MissingBuildScriptOutput).apply(a, given) else given;
-        const program = u.target.kind == .bin;
-        const macro = u.target.kind == .proc_macro;
+        if (plan.missingOutput(i)) return error.MissingBuildScriptOutput;
+        const u = if (given.build_script) |script| try plan.scripts[script].?.apply(a, given) else given;
+        const program = u.target.kind == .bin or u.harness;
+        const macro = u.target.kind == .proc_macro and !u.harness;
         // A macro and what it needs run in rustc. The program can need the same crate with other features.
-        const form: S, const version = if (u.host) .{ if (macro) "proc-macro" else "rlib", try std.fmt.allocPrint(a, "{s}-host", .{u.package.version}) } else .{ if (program) "bin" else "rlib", u.package.version };
-        const out = try join(a, &.{ path, if (program) "app" else try std.fmt.allocPrint(a, "lib{s}-{s}.{s}", .{ u.crate_name, version, if (macro) "dylib" else "rlib" }) });
+        const form: S, const version = if (u.host) .{ if (macro) "proc-macro" else "rlib", try std.fmt.allocPrint(a, "{s}-host", .{u.package.version}) } else .{ if (program) "bin" else "rlib", if (u.harness) try std.fmt.allocPrint(a, "{s}-{t}-tests", .{ u.package.version, u.target.kind }) else u.package.version };
+        const out = try join(a, &.{ path, if (u.harness) try std.fmt.allocPrint(a, "{s}-{t}-tests", .{ u.crate_name, u.target.kind }) else if (program) "app" else try std.fmt.allocPrint(a, "lib{s}-{s}.{s}", .{ u.crate_name, version, if (macro) "dylib" else "rlib" }) });
         var args: std.ArrayList(S) = .empty;
-        try args.appendSlice(a, &.{ "--cap-lints=allow", try std.fmt.allocPrint(a, "--crate-type={s}", .{form}), "--crate-name", u.crate_name, "--edition", @tagName(u.edition)["rust".len..], u.root, "-o", out, "-L", path });
+        try args.appendSlice(a, &.{ "--cap-lints=allow", if (u.harness) "--test" else try std.fmt.allocPrint(a, "--crate-type={s}", .{form}), "--crate-name", u.crate_name, "--edition", @tagName(u.edition)["rust".len..], u.root, "-o", out, "-L", path });
         try args.append(a, try std.fmt.allocPrint(a, "--remap-path-prefix={s}/=", .{app}));
         // Two versions of one crate need different symbols.
         try args.append(a, try std.fmt.allocPrint(a, "-Cmetadata={s}", .{version}));
-        for (u.cfgs) |cfg| try args.appendSlice(a, &.{ "--cfg", cfg });
+        // rustc refuses `test` beside its own.
+        for (u.cfgs) |cfg| if (!u.harness or !std.mem.eql(u8, cfg, "test")) try args.appendSlice(a, &.{ "--cfg", cfg });
         for (u.features) |feature| try args.appendSlice(a, &.{ "--cfg", try std.fmt.allocPrint(a, "feature=\"{s}\"", .{feature}) });
-        if (macro) try args.appendSlice(a, &.{ "--extern", "proc_macro" });
+        if (u.target.kind == .proc_macro) try args.appendSlice(a, &.{ "--extern", "proc_macro" });
         if (program) shared = try rustc.command(a, panic, args.items, u.env);
         for (u.dependencies) |dep| {
             const lib = libs[dep.unit] orelse return error.UnitOrder;
             try args.appendSlice(a, &.{ "--extern", try std.fmt.allocPrint(a, "{s}={s}", .{ dep.extern_name, lib }) });
         }
         argv.* = try rustc.command(a, if (u.host) .unwind else panic, args.items, u.env);
-        if (program) last = out else built.* = out;
+        if (program) made.* = out else built.* = out;
     }
-    return .{ .commands = argvs, .shared = shared, .program = last orelse return error.NoTargets };
+    return .{ .commands = argvs, .shared = shared, .programs = programs };
 }
 
 test "rust.ladder joined programs are modules, and what one needs the package needs once" {

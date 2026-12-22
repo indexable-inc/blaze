@@ -23,9 +23,11 @@ fn storeOf(a: A, io: Io, home: S) !?host.images.Store {
 pub const Uses = struct {
     programs: []const struct {
         id: [32]u8,
-        by: ?host.images.Compiler,
+        by: ?[32]u8,
         /// It is there, and what it said is not.
         without_output: bool = false,
+        /// Its place in the plan.
+        unit: u32 = 0,
     } = &.{},
     /// Set when a program was there and its output was not: then any later run can bring it.
     unsettled: ?S = null,
@@ -113,6 +115,7 @@ pub const Replay = struct {
 
     pub fn open(a: A, io: Io, home: S, known: ?*host.known.Known) !?Replay {
         var store = try host.images.Store.open(a, io, try path.join(a, &.{ home, "host" })) orelse return null;
+        if (store.library == null) try store.supply(a);
         store.known = known;
         return .{ .store = store, .cache = try store.cached(a, true) };
     }
@@ -154,15 +157,15 @@ pub const Replay = struct {
     fn used(self: *const Replay, a: A, found: host.Cache.Collected) !Uses {
         var programs: std.ArrayList(std.meta.Elem(@FieldType(Uses, "programs"))) = .empty;
         var unsettled = false;
-        for (found.scripts, found.outputs) |script, output| if (script) |id| {
+        for (found.scripts, found.outputs, 0..) |script, output, i| if (script) |id| {
             const by = try self.store.compiled(a, id);
             const without_output = by != null and output == null;
-            try programs.append(a, .{ .id = id, .by = by, .without_output = without_output });
+            try programs.append(a, .{ .id = id, .by = by, .without_output = without_output, .unit = @intCast(i) });
             unsettled = unsettled or without_output;
         };
-        for (found.macros) |crate| if (crate) |digest| {
+        for (found.macros, 0..) |crate, i| if (crate) |digest| {
             const id = host.images.macroProgram(digest);
-            try programs.append(a, .{ .id = id, .by = try self.store.compiled(a, id) });
+            try programs.append(a, .{ .id = id, .by = try self.store.compiled(a, id), .unit = @intCast(i) });
         };
         return .{ .programs = programs.items, .unsettled = if (unsettled) try self.store.readyText(a) else null };
     }
@@ -200,25 +203,24 @@ test "project the library is read again only for programs that it asked for" {
     const store: host.images.Store = .{ .io = t.io, .home = home, .tools = "", .count = 3, .native = native };
     var later = store;
     later.count = 4;
-    const Compiler = host.images.Compiler;
     const Program = std.meta.Elem(@FieldType(Uses, "programs"));
-    const asked = [_]Program{ .{ .id = @splat(1), .by = .{ .native = native } }, .{ .id = @splat(2), .by = null } };
+    const asked = [_]Program{ .{ .id = @splat(1), .by = native }, .{ .id = @splat(2), .by = null } };
     const add = struct {
-        fn add(mem: A, s: host.images.Store, id: [32]u8, by: Compiler) !void {
+        fn add(mem: A, s: host.images.Store, id: [32]u8, by: [32]u8) !void {
             const file = try s.program(mem, id, by);
             try Io.Dir.cwd().createDirPath(s.io, path.dirname(file).?);
             try Io.Dir.cwd().writeFile(s.io, .{ .sub_path = file, .data = "" });
         }
     }.add;
-    try add(a, store, @splat(1), .{ .native = native });
+    try add(a, store, @splat(1), native);
     const settled: Uses = .{ .programs = &asked };
     const waiting: Uses = .{ .programs = &asked, .unsettled = try store.readyText(a) };
     try t.expect(try settled.same(a, store) and try waiting.same(a, store));
     // Another crate's script has run.
-    try add(a, store, @splat(3), .{ .native = native });
+    try add(a, store, @splat(3), native);
     try t.expectEqualStrings(try store.makers(a), try later.makers(a));
     try t.expect(try settled.same(a, later) and !try waiting.same(a, later));
     // One that the library waits for.
-    try add(a, store, @splat(2), .{ .native = native });
+    try add(a, store, @splat(2), native);
     try t.expect(!try settled.same(a, later));
 }
