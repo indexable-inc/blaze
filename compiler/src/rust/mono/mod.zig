@@ -244,7 +244,7 @@ pub const Queue = struct {
     answers: IdMap(Item, Answer) = .empty,
 
     /// The instances that other programs have too.
-    shared: [2]?record.Source = @splat(null),
+    shared: record.Source.All = @splat(null),
     /// Makes every shared instance here as well and refuses a difference.
     compare: bool = false,
     /// In a lane: what the body being prepared asks for. Null while something else runs that a record names whole.
@@ -1016,7 +1016,7 @@ pub const Queue = struct {
     fn adopt(self: *Queue, i: usize) !bool {
         const job = self.jobs.items[i];
         if (!job.plain()) return false;
-        const source = if (self.shared[record.Source.at(job.key) orelse return false]) |*s| s else return false;
+        const source = if (self.shared[tys.layerOf(job.key)]) |*s| s else return false;
         const known = try source.find(self, job.key);
         if (known.result == .private) return false;
         const numbers = try self.a.alloc(Linked.Number, known.needs.len);
@@ -1453,7 +1453,7 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
     queue.attach();
     queue.solve_cache.wide = try .create(a);
     queue.compare = out.compare;
-    queue.shared = try record.Source.all(db, .{ .panic = queue.panic, .target = out.target, .code = measurement == null or out.compare, .obligations = db.obligations }, db.deps.store != null and try queue.type_names.clash(a, a, db.crates));
+    queue.shared = try record.Source.all(db, .{ .panic = queue.panic, .target = out.target, .code = measurement == null or out.compare, .obligations = db.obligations }, db.types.global.own > 1 and try queue.type_names.clash(a, a, db.crates));
     defer for (&queue.shared) |*s| if (s.*) |*source| source.close();
     try queue.assemblies(if (measurement) |m| m.coverage else null, false);
     if (measurement) |m| if (m.from == .crate) {

@@ -147,7 +147,7 @@ pub fn build(plan: *Front.Plan, front: anytype, reader: Reader, pool: ?*WorkPool
     const previous = enter(reader);
     defer current = previous;
     if (pool) |p| {
-        try plan.all(front, p, Reader.read, Entry{ .reader = reader });
+        try plan.all(front, p, Reader.read, Entry{ .reader = reader }, null);
         // This thread took part too, and left with no reader.
         current = reader;
     }
@@ -160,6 +160,13 @@ pub fn build(plan: *Front.Plan, front: anytype, reader: Reader, pool: ?*WorkPool
         ns.* = @max(1, now() - start);
         plan.instructions[plan.cursor - 1] = meter.spent();
     }
+}
+
+/// Builds the units that `part` marks, before the others.
+pub fn some(plan: *Front.Plan, front: anytype, reader: Reader, pool: *WorkPool, part: []const bool) !void {
+    const previous = enter(reader);
+    defer current = previous;
+    try plan.all(front, pool, Reader.read, Entry{ .reader = reader }, part);
 }
 
 pub fn hasFile(io: Io, file: []const u8) !bool {

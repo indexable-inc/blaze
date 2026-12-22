@@ -28,14 +28,17 @@ pub fn Database(comptime Names: type) type {
         a: A,
         /// Backs what workers for programs above use while they compute.
         scratch: A,
-        /// The library this program is built on. It answers what is asked about its crates.
+        /// What this program is built on: the library, or its dependencies, which lie on the library. It answers what is
+        /// asked about its crates and those below.
         base: ?*DB = null,
+        /// Of dependencies: programs above ask it, so it keeps with an answer all faults that were met, like the library.
+        shared: bool = false,
         /// Workers that no program above uses now.
         idle: std.ArrayList(*Worker) = .empty,
         /// The records of instances that programs above share.
         instances: Instances = .{},
-        /// What this program shares with others that have some of its crates.
-        deps: Instances = .{},
+        /// The layer between `base` and this program, if one has no database: see `mono/record.zig`.
+        common: ?*anyopaque = null,
         /// The library's faults that this program has reported. Under `lock`, as is `idle`.
         told: IdMap(Told, void) = .empty,
         lock: Lock = .{},
@@ -59,7 +62,7 @@ pub fn Database(comptime Names: type) type {
         obligations: bool = false,
 
         /// Whoever maps an image sets `scratch` and `above`.
-        pub const unsaved = .{ "base", "deps", "idle", "told", "lock", "above" };
+        pub const unsaved = .{ "base", "common", "idle", "told", "lock", "above" };
         /// `mono/record.zig` gives them their type.
         pub const Instances = struct {
             store: ?*anyopaque = null,
@@ -78,7 +81,7 @@ pub fn Database(comptime Names: type) type {
         /// With a base, `a` and `scratch` of the base serve threads of every program on it, until the last ends.
         pub fn initWithBase(a: A, scratch: A, symbols: *Symbols, global: *ty.Global, crates: []const *const Names, counts: []const usize, lanes: u32, base: ?*DB, above: ?*const Above) !DB {
             if (base) |b| {
-                if (!b.indexed or b.base != null or b.symbols != symbols or b.crates.len > crates.len or !std.mem.eql(*const Names, b.crates, crates[0..b.crates.len])) return error.InvalidLibraryIndex;
+                if (!b.indexed or (if (b.base) |x| x.base != null or !b.shared else false) or b.symbols != symbols or b.crates.len > crates.len or !std.mem.eql(*const Names, b.crates, crates[0..b.crates.len])) return error.InvalidLibraryIndex;
             }
             const offsets = try a.alloc(usize, counts.len);
             var total: usize = 0;
@@ -128,6 +131,16 @@ pub fn Database(comptime Names: type) type {
             return .{ .db = db, .a = a, .types = db.types, .lane = lane, .current = @fromBackingInt(0) };
         }
 
+        /// The database below that the crate of `d` belongs to, or this one.
+        pub fn homeOf(db: *DB, d: Def) *DB {
+            var at = db;
+            while (at.base) |b| : (at = b) if (d.crate >= b.crates.len) break;
+            return at;
+        }
+        pub fn hears(db: *const DB) bool {
+            return db.base == null or db.shared;
+        }
+
         /// The place of a definition of this database's own among them.
         pub fn position(db: *const DB, d: Def) usize {
             return db.offsets[d.crate] + d.index - if (db.base) |b| b.definitions.len else 0;
@@ -174,7 +187,7 @@ pub fn Database(comptime Names: type) type {
             memo: ?*Memo = null,
             /// The worker of the library that this one's questions about it run on.
             lent: ?*Worker = null,
-            /// In a library's database: what the running questions met, new or reported before, in order.
+            /// In a database that hears: what the running questions met, new or reported before, in order.
             trail: std.ArrayList(cache.Fault) = .empty,
             /// Where the innermost question's part of `trail` starts.
             heard: usize = 0,
@@ -214,7 +227,7 @@ pub fn Database(comptime Names: type) type {
                 try q.hear(&.{f});
             }
             pub fn hear(q: *Q, list: []const cache.Fault) A.Error!void {
-                if (q.db.base != null) return;
+                if (!q.db.hears()) return;
                 for (list) |f| if (!among(q.trail.items[q.heard..], f)) try q.trail.append(q.a, f);
             }
             /// Starts a question and returns the place of the one that asks it.
@@ -237,6 +250,7 @@ pub fn Database(comptime Names: type) type {
             }
             pub fn tell(q: *Q, list: []const cache.Fault) A.Error!void {
                 if (list.len == 0) return;
+                try q.hear(list);
                 q.db.lock.lock();
                 defer q.db.lock.unlock();
                 for (list) |f| {
@@ -435,8 +449,7 @@ pub fn Database(comptime Names: type) type {
                 return defs.active(q.a, q.db.crates[d.crate], q.bufferOf(d), q.source(d).tree.list(list));
             }
             pub fn find(q: *Q, d: Def, n: tree.Index) ?Def {
-                const db = if (q.db.base) |b| if (d.crate < b.crates.len) b else q.db else q.db;
-                return db.places.get(.{ .crate = d.crate, .place = .{ .buffer = q.bufferOf(d), .node = n } });
+                return q.db.homeOf(d).places.get(.{ .crate = d.crate, .place = .{ .buffer = q.bufferOf(d), .node = n } });
             }
             pub fn lang(q: *Q, comptime item: query.LangItem) ?Def {
                 return q.db.langs.get(item);
