@@ -262,6 +262,10 @@ pub const Places = struct {
         (try self.ensure(a, p, n)).owner = d;
     }
 
+    pub fn forget(self: *Places, p: Place) void {
+        if (self.slot(p)) |cell| cell.owner = .none;
+    }
+
     fn answer(self: *const Places, id: u32) *Partial {
         const i = id - 1;
         return &self.pages.items[i / page_size][i % page_size];

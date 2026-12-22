@@ -170,6 +170,7 @@ comptime {
     _ = @import("rust/names/match.zig");
     _ = @import("rust/names/modules.zig");
     _ = @import("rust/names/proc.zig");
+    _ = @import("rust/names/replaced.zig");
     _ = @import("rust/names/transcribe.zig");
     _ = @import("rust/names/tt.zig");
     _ = @import("rust/package/build_inputs.zig");

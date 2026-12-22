@@ -33,22 +33,27 @@ pub fn attributes(c: *Crate, walk: anytype) !void {
             try @import("attributes.zig").allocatorShim(c, walk, d);
         if (state.alloc_error) |p| if (std.meta.eql(p, row.place))
             try @import("attributes.zig").failureShim(c, walk, d);
-        var copy = false;
-        for (c.attrs(d)) |at| {
-            const t = c.ast(at.buffer);
-            if (t.tag(at.node) != .attr or c.proc(at) != null) continue;
-            const attr = t.as(.attr, at.node);
-            const derived = state.derives.get(at) orelse try @import("attributes.zig").settleDerive(c, c.scope(d), row.place, at);
-            if (derived) |is_const| {
-                try list(c, walk, d, at, attr.args, is_const, &copy);
-                continue;
-            }
-            const path = t.as(.path, attr.path);
-            if (path.segments.len != 1 or path.global == .yes) continue;
-            const name = c.view(at.buffer).word(@backingInt(t.token(t.list(path.segments)[0])));
-            if (!deferred(name)) continue;
-            try list(c, walk, d, at, attr.args, eq(name, "derive_const"), &copy);
+        try each(c, walk, d, c.attrs(d));
+    }
+}
+
+/// Runs the derives among the attributes `places` on `d`.
+pub fn each(c: *Crate, walk: anytype, d: Def, places: []const Place) !void {
+    var copy = false;
+    for (places) |at| {
+        const t = c.ast(at.buffer);
+        if (t.tag(at.node) != .attr or c.proc(at) != null) continue;
+        const attr = t.as(.attr, at.node);
+        const derived = c.builtins.attributes.derives.get(at) orelse try @import("attributes.zig").settleDerive(c, c.scope(d), c.row(d).place, at);
+        if (derived) |is_const| {
+            try list(c, walk, d, at, attr.args, is_const, &copy);
+            continue;
         }
+        const path = t.as(.path, attr.path);
+        if (path.segments.len != 1 or path.global == .yes) continue;
+        const name = c.view(at.buffer).word(@backingInt(t.token(t.list(path.segments)[0])));
+        if (!deferred(name)) continue;
+        try list(c, walk, d, at, attr.args, eq(name, "derive_const"), &copy);
     }
 }
 
