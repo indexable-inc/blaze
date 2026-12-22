@@ -358,6 +358,31 @@ pub fn Solver(comptime Q: type) type {
             }
             return overflow(t.*);
         }
+        // The orphan rules close a missing impl only if an upstream
+        // crate cannot add it and no downstream crate can own an input.
+        pub fn disjoint(s: *Self, input: Term, owner: Def) anyerror!bool {
+            const goal = s.ts.get(try s.table.resolve(input));
+            if (goal != .is_trait or goal.is_trait.polarity != .positive) return false;
+            const tr = goal.is_trait.trait;
+            if (s.q.kind(tr) != .trait or s.q.langOf(tr) != null or (try s.q.trait(tr)).flags.auto) return false;
+            const args = s.ts.items(goal.is_trait.args);
+            if (args.len == 0 or args[0].sort != .ty) return error.MissingSelf;
+            var local = tr.crate == owner.crate;
+            for (args) |arg| {
+                if (arg.sort != .ty) continue;
+                switch (s.ts.get(arg.term())) {
+                    .adt => |a| {
+                        if ((try s.q.adt(a.def)).flags.fundamental) return false;
+                        local = local or a.def.crate == owner.crate;
+                    },
+                    .prim, .arbitrary_int, .tuple, .array, .slice, .ptr, .fn_ptr => {},
+                    else => return false,
+                }
+            }
+            if (!local or s.q.db.index.unplaced.items.len != 0) return false;
+            var it = s.q.implsOf(tr, query.SelfKey.of(s.ts, args[0].term()));
+            return it.next() == null;
+        }
         pub fn selectImpl(s: *Self, tr: Def, args: Term) anyerror!?Instance {
             var chosen: ?Instance = null;
             if (try s.choose(tr, args, false, .not, &chosen)) |r| switch (r.status) {
