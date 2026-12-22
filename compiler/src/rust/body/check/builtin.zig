@@ -131,24 +131,3 @@ pub fn offset(c: anytype, e: h.Expr, x: @FieldType(h.Node, "offset_of")) anyerro
     }
     return .usize;
 }
-
-// Item type queries address nodes in the owner's buffer. Macro input
-// paths live in their own buffer and must use its resolution instead.
-pub fn expandedType(c: anytype, place: @import("../../names/defs.zig").Place) anyerror!T {
-    const tree = &c.q.src(c.b.owner, place).tree;
-    if (tree.tag(place.node) != .ty_path) return error.ExpandedBodyType;
-    const p = tree.as(.ty_path, place.node).path;
-    const x = tree.as(.path, p);
-    for (tree.list(x.segments)) |segment| if (tree.as(.segment, segment).args != .none) return error.ExpandedTypeArguments;
-    const r = c.q.db.crates[c.b.owner.crate].path(.{ .buffer = place.buffer, .node = p }) orelse return error.UnresolvedExpandedType;
-    if (r.unresolved != 0) return error.ExpandedAssociatedType;
-    return switch (r.res) {
-        .prim => |prim| .prim(prim),
-        .def => |d| switch (c.q.kind(d)) {
-            .param_type => c.q.param(d),
-            .struct_, .enum_, .union_, .type_alias => if ((try c.q.generics(d)).count() == 0) c.q.typeOf(d) else error.ExpandedTypeParameters,
-            else => error.ExpandedTypeItem,
-        },
-        else => error.ExpandedTypePath,
-    };
-}
