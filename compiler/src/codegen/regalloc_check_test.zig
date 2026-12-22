@@ -138,6 +138,10 @@ fn Planter(comptime decode: type) type {
             self.all(in, isa) catch |err| std.debug.panic("planting failed: {t}", .{err});
         }
 
+        fn framed(in: check.Input, s: Step) bool {
+            return s.base == check.SP or (s.base != check.NO and s.base == in.abi.frame);
+        }
+
         fn plant(self: *Self, kind: Plant, in: check.Input, isa: Faulty(Isa)) !void {
             self.tried.getPtr(kind).* += 1;
             var fault: check.Fault = .{};
@@ -157,7 +161,7 @@ fn Planter(comptime decode: type) type {
             var saves: std.AutoArrayHashMapUnmanaged(u8, void) = .empty;
             while (pos < in.end) {
                 const s = isa.decode(pos).?;
-                const frame = s.base == check.SP;
+                const frame = framed(in, s);
                 const kind: ?Plant = switch (s.kind) {
                     .move => .drop_move,
                     .load => if (frame) .drop_reload else null,
@@ -181,7 +185,7 @@ fn Planter(comptime decode: type) type {
                 pos = 0;
                 while (pos < in.end) {
                     const s = isa.decode(pos).?;
-                    if (s.base == check.SP and (if (pos < in.starts[0]) s.a == r or s.b == r else s.rd == r or s.rd2 == r) and
+                    if (framed(in, s) and (if (pos < in.starts[0]) s.a == r or s.b == r else s.rd == r or s.rd2 == r) and
                         (pos < in.starts[0] or pos >= in.marks[in.marks.len - 1].pos)) try dropped.append(a, pos);
                     pos = s.next;
                 }

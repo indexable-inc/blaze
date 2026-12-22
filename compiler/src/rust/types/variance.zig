@@ -3,6 +3,7 @@
 const std = @import("std");
 const ids = @import("../ids.zig");
 const ty = @import("ty.zig");
+const solve = @import("solve/root.zig");
 const T = ty.Term;
 
 /// Bit 0: a longer argument may stand in. Bit 1: a shorter one may.
@@ -39,8 +40,13 @@ pub const Ways = struct {
     }
 };
 
-pub fn of(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *@import("solve/root.zig").Cache, def: ids.Def) !Ways {
-    if (cache.variance.get(def.raw())) |bits| return .{ .bits = bits };
+pub fn of(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *solve.Cache, def: ids.Def) !Ways {
+    if (cache.variance.get(def.raw())) |bits| {
+        cache.met(q, .variance, solve.Variance.at(def.raw()));
+        return .{ .bits = bits };
+    }
+    const making: solve.Making = .start(q, cache);
+    defer making.end();
     var f: Fixpoint(@TypeOf(q)) = .{ .a = a, .ts = ts, .q = q, .cache = cache };
     defer f.open.deinit(a);
     try f.open.put(a, def, 0);
@@ -59,7 +65,10 @@ pub fn of(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *@import("solve
                 try f.visit(try q.typeOf(field), if (info.flags.unsafe_cell) .exact else .co, 0);
         }
     }
-    for (f.open.keys(), f.open.values()) |d, bits| cache.variance.put(d.raw(), bits);
+    for (f.open.keys(), f.open.values()) |d, bits| {
+        cache.variance.put(d.raw(), bits);
+        cache.made(q, .variance, solve.Variance.at(d.raw()));
+    }
     return .{ .bits = f.open.get(def).? };
 }
 
@@ -69,7 +78,7 @@ fn Fixpoint(comptime Q: type) type {
         a: std.mem.Allocator,
         ts: ty.Types,
         q: Q,
-        cache: *@import("solve/root.zig").Cache,
+        cache: *solve.Cache,
         open: std.AutoArrayHashMapUnmanaged(ids.Def, u64) = .empty,
         owner: usize = 0,
         changed: bool = true,
@@ -102,7 +111,9 @@ fn Fixpoint(comptime Q: type) type {
                 inline .pattern, .via => |x| try s.visit(x.ty, w, depth),
                 .tuple => |x| try s.list(x.elems, w, depth),
                 .adt => |x| {
-                    const ways: Ways = .{ .bits = s.cache.variance.get(x.def.raw()) orelse s.open.get(x.def) orelse blk: {
+                    const known = s.cache.variance.get(x.def.raw());
+                    if (known != null) s.cache.met(s.q, .variance, solve.Variance.at(x.def.raw()));
+                    const ways: Ways = .{ .bits = known orelse s.open.get(x.def) orelse blk: {
                         try s.open.put(s.a, x.def, 0);
                         s.changed = true;
                         break :blk 0;

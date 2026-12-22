@@ -41,6 +41,8 @@ test "rust.body source to erased columns and rustc UI codes" {
         .{ "fn f(x:&[u8;5])->*const [u8]{x as _}", null },
         .{ "fn f(x:*mut [u8;5])->*const [u8]{x as *const [u8]}", null },
         .{ "fn f(x:&[u8;2])->&[u8]{x as &[u8]}", null },
+        .{ "fn f(x:&[u8;2])->*const u8{x as &_ as *const u8}", null },
+        .{ "fn f(x:&[u8;2])->*const u16{x as &_ as *const u16}", .invalid_cast },
         .{ "fn f(x:&mut u8)->&u8{x as &u8}", null },
         .{ "fn f(x:&u8)->&u16{x as &u16}", .non_primitive_cast },
         .{ "fn f(x:&u8)->&mut u8{x as &mut u8}", .non_primitive_cast },

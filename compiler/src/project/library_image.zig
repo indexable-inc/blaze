@@ -21,11 +21,14 @@ pub const Root = struct {
     db: *session.Database,
     /// Every name that a program adds goes there too.
     symbols: heap_image.Grown(names.Symbols),
+    /// One number for each image in the row that led to this one. The library only grows in such a row, so what lies on
+    /// one of them lies on this one too; see dependencies.zig.
+    row: []const u64,
 };
 const sources = @import("sources");
 pub const Image = heap_image.Image(Root, sources.library_errors || library_names.usual_errors, 1);
 
-const Above = struct {
+pub const Above = struct {
     pub fn instances(_: Above, w: anytype, from: *const anyopaque) !usize {
         const Store = @import("../rust/mono/record.zig").Store;
         return w.place(Store, @as([*]const Store, @ptrCast(@alignCast(from)))[0..1]);
@@ -47,7 +50,7 @@ const Above = struct {
 /// Where the answers on `below` lie. They point into it, so its bytes are part of their key.
 pub fn placeOf(names_place: Place, below: library_names.Image) Place {
     var h = std.crypto.hash.Blake3.init(.{});
-    h.update("library answers 1");
+    h.update("library answers 2");
     h.update(&sources.library);
     h.update(&names_place.key);
     h.update(dense.one(&below.identity()));
@@ -65,7 +68,7 @@ pub fn load(p: Place, below: library_names.Image, a: A, backing: A) !?Image {
     const image = try Image.open(p.io, dir, p.name(&buf), p.key, a) orelse return null;
     const root = image.root;
     below.root.symbols.* = root.symbols.it.*;
-    root.global.library = &root.global.words;
+    root.global.mount(null);
     root.db.scratch = backing;
     root.db.above = &@import("../rust/mono/mod.zig").above;
     return image;
@@ -77,7 +80,7 @@ pub fn save(p: Place, below: library_names.Image, strange: *?anyerror, backing: 
     defer dir.close(p.io);
     var buf: Place.Name = .{};
     const size = try Image.save(Above{}, strange, below.memory, backing, p.io, dir, p.name(&buf), p.key, &root, expected);
-    try library_names.prune(p.io, dir, ".library");
+    try library_names.prune(p.io, dir, ".library", library_names.usual_kept);
     return size;
 }
 
@@ -176,13 +179,14 @@ test "rust.mono an image of the library gives later sessions the same programs" 
     };
     // An image that is cut short or has a wrong byte is named, and the next one is whole.
     const place: Place = try .of(a, io, home, dir, .{}, "");
-    for (std.enums.values(@FieldType(Place, "kind"))) |kind| for ([_]enum { half, page, byte }{ .half, .page, .byte }) |damage| {
+    for ([_]@FieldType(Place, "kind"){ .names, .library }) |kind| for ([_]enum { half, page, byte }{ .half, .page, .byte }) |damage| {
         const store = try place.open();
         defer store.close(io);
         const lower = (try place.load(a)).?;
         const at = switch (kind) {
             .names => place,
             .library => placeOf(place, lower),
+            .dependencies => unreachable,
         };
         lower.close();
         var buf: Place.Name = .{};

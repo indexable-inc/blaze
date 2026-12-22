@@ -375,8 +375,9 @@ pub const Plan = struct {
     }
 
     /// What `next` builds one by one, on every thread of the pool. Numbers follow the plan, not
-    /// the order in which crates finish. `source.enter()` prepares a thread for `read`.
-    pub fn all(p: *Plan, s: anytype, pool: *WorkPool, read: Read, source: anytype) !void {
+    /// the order in which crates finish. `source.enter()` prepares a thread for `read`. `part` marks the units to build:
+    /// all, or some with everything that they depend on.
+    pub fn all(p: *Plan, s: anytype, pool: *WorkPool, read: Read, source: anytype, part: ?[]const bool) !void {
         const a = s.a;
         const base = s.crates.items.len;
         const n = p.units.len;
@@ -442,17 +443,23 @@ pub const Plan = struct {
         @memset(x.users, .empty);
         if (p.cursor != 0) return error.PlanAlreadyStarted;
         for (p.units, p.needed, 0..) |unit, need, i| {
-            if (!need) continue;
+            if (!need or p.built[i] != null) continue;
+            if (part) |marked| if (!marked[i]) continue;
             x.rank[i] = x.queue.left;
             x.queue.left += 1;
-            x.waits[i] = .init(@intCast(unit.dependencies.len));
+            var waits: u32 = 0;
             for (unit.dependencies) |dep| {
                 if (dep.unit >= i) return error.InvalidBuildOrder;
+                if (p.built[dep.unit] != null) continue;
+                if (part) |marked| if (!marked[dep.unit]) return error.InvalidBuildOrder;
                 try x.users[dep.unit].append(a, @intCast(i));
+                waits += 1;
             }
-            if (unit.dependencies.len == 0) try x.queue.crates.append(a, @intCast(i));
+            x.waits[i] = .init(waits);
+            if (waits == 0) try x.queue.crates.append(a, @intCast(i));
         }
         const total = x.queue.left;
+        if (total == 0) return;
         try s.crates.ensureUnusedCapacity(a, total);
         s.crates.items.len += total;
         errdefer s.crates.items.len = base;
@@ -495,6 +502,13 @@ pub const Plan = struct {
                 try values.append(a, .{ .key = flag[0..eq], .value = std.mem.trim(u8, flag[eq + 1 ..], "\"") });
             } else try flags.append(a, flag);
         }
+        var links: std.ArrayList(Str) = .empty;
+        var link_dirs: std.ArrayList(Str) = .empty;
+        if (given) |o| for (o.ordered) |item| switch (item) {
+            .link_lib => |text| try links.append(a, text),
+            .link_search => |text| try link_dirs.append(a, text),
+            .cfg, .env, .err, .metadata, .rerun_path, .rerun_env, .warning, .check_cfg, .link_arg => {},
+        };
         const env = try a.alloc(@import("names/builtin.zig").Env, u.env.len);
         for (env, u.env) |*out, v| out.* = .{ .key = v.name, .value = v.value };
         return .{
@@ -508,6 +522,8 @@ pub const Plan = struct {
             .cfg = .{ .flags = flags.items, .values = values.items, .features = u.features },
             .deps = deps.items,
             .without = if (given) |o| o.without else &.{},
+            .links = links.items,
+            .link_dirs = link_dirs.items,
             .env = env,
             .expander = if (p.macros) |m| try m.expander(a, p.units, p.built, index, u.env, given) else null,
             .name = u.crate_name,

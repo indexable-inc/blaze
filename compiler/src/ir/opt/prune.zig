@@ -143,6 +143,7 @@ pub fn pruneUnreachableFunctions(allocator: Allocator, module: *Module, roots: [
     if (module.personality) |id| try queue.visit(id);
     // Nothing here follows data, so whatever it names stays.
     for (module.data_pointers.items) |p| if (p.target == .function) try queue.visit(p.target.function);
+    for (module.definitions.items) |d| if (d.at == .code) try queue.visit(d.at.code.function);
 
     const Slot = struct {
         off: u32,
@@ -260,6 +261,9 @@ pub fn pruneUnreachableFunctions(allocator: Allocator, module: *Module, roots: [
     if (module.personality) |*id| id.* = aliases[id.*];
     for (module.data_pointers.items) |*p| if (p.target == .function) {
         p.target.function = aliases[p.target.function];
+    };
+    for (module.definitions.items) |*d| if (d.at == .code) {
+        d.at.code.function = aliases[d.at.code.function];
     };
     return remap;
 }

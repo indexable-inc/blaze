@@ -74,8 +74,7 @@ pub fn path(p: *P, mode: Mode) E!t.Index {
 
 /// The `<` of a fragment `$p:path` or `$t:ty`, which starts arguments wherever the fragment is put.
 pub fn captured(p: *P, ahead: u32) bool {
-    const origin = p.tokens.origin orelse return false;
-    return lt(p.peek(ahead)) and origin[p.pos + ahead].arguments;
+    return lt(p.peek(ahead)) and p.tokens.origin != .file and p.tokens.origin.at(p.pos + ahead).arguments;
 }
 
 fn segments(p: *P, mode: Mode) E!void {
@@ -145,7 +144,7 @@ fn argument(p: *P) E!t.Index {
     // Arguments precede the segment. Discard only its enclosing
     // segment, path and type, including the one-element segment list.
     p.tree.rows.len = @backingInt(segment);
-    p.tree.extra.shrinkRetainingCapacity(prefix.segments.start);
+    p.tree.lists.shrinkRetainingCapacity(prefix.segments.start);
     return assoc(p, at, args);
 }
 

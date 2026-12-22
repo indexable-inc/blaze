@@ -55,8 +55,8 @@ const Library = struct {
     arena: std.heap.ArenaAllocator,
     front: session.Session,
     db: session.Database,
-    /// `middle` and what programs share about it, if they use it.
-    beside: ?*const names.Crate = null,
+    /// The crates that programs use beside the library, `middle` first, and what they share about them.
+    beside: std.ArrayList(*const names.Crate) = .empty,
     common: ?*record.Common = null,
 
     fn init(l: *Library, source: S, lanes: u32) !void {
@@ -75,11 +75,16 @@ const Library = struct {
     }
 
     fn addMiddle(l: *Library, source: S, budget: *Budget, room: usize) !void {
-        var front: session.Session = try .init(l.arena.allocator(), l.front.crates.items);
+        try l.addBeside(source);
+        l.common = try .create(budget, room);
+    }
+
+    fn addBeside(l: *Library, source: S) !void {
+        const a = l.arena.allocator();
+        var front: session.Session = try .init(a, try std.mem.concat(a, *const names.Crate, &.{ l.front.crates.items, l.beside.items }));
         front.base = &l.db;
         var none: mono.Product = .{};
-        l.beside = try compile.add(&front, source, &none, .rust2024, try l.arena.allocator().dupe(names.Dependency, &.{.{ .name = "entry", .crate = l.front.crates.items[0] }}));
-        l.common = try .create(budget, room);
+        try l.beside.append(a, try compile.add(&front, source, &none, .rust2024, try a.dupe(names.Dependency, &.{.{ .name = "entry", .crate = l.front.crates.items[0] }})));
     }
 
     fn deinit(l: *Library) void {
@@ -90,16 +95,21 @@ const Library = struct {
 
     fn program(l: *Library, a: A, source: S, product: *mono.Product) !void {
         const library = l.front.crates.items[0];
-        var crates = [_]*const names.Crate{ library, l.beside orelse library };
-        const n: usize = if (l.beside != null) 2 else 1;
-        var front: session.Session = try .init(a, crates[0..n]);
+        const n = l.beside.items.len;
+        var front: session.Session = try .init(a, try std.mem.concat(a, *const names.Crate, &.{ &.{library}, l.beside.items }));
         front.base = &l.db;
-        if (l.common) |c| {
-            front.common = .{ .of = c, .own = .full };
-            front.common.?.own.unset(1);
+        if (l.common) |of| {
+            front.common = .{ .of = of, .own = .full };
+            for (l.beside.items) |c| front.common.?.own.unset(@backingInt(c.options.id));
         }
-        const text = try std.mem.concat(a, u8, &.{ "#![no_main] use entry::*; ", if (n == 2) "use middle::*; " else "", "struct L(i32); ", source, " #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{ f() }" });
-        return compile.onTop(a, &front, text, null, product, .rust2024, (&[_]names.Dependency{ .{ .name = "entry", .crate = library }, .{ .name = "middle", .crate = crates[1] } })[0..n]);
+        const text = try std.mem.concat(a, u8, &.{ "#![no_main] use entry::*; ", if (n != 0) "use middle::*; " else "", "struct L(i32); ", source, " #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{ f() }" });
+        const root = try compile.add(&front, text, product, .rust2024, (&[_]names.Dependency{ .{ .name = "entry", .crate = library }, .{ .name = "middle", .crate = if (n != 0) l.beside.items[0] else library } })[0..@min(2, n + 1)]);
+        var db = try front.queries(1);
+        var q = db.worker(a, 0);
+        defer bodies.stored.release(&q);
+        // A score goes on without the impls that have no place.
+        q.buildIndex() catch |err| if (err != error.Reported) return err;
+        return mono.fromDatabase(a, &db, root, null, product, null);
     }
 
     fn expect(l: *Library, source: S, expected: i32) !void {
@@ -173,6 +183,23 @@ test "rust.mono programs share the instances of the crates that all of them use,
         try rows.end();
     }
     try t.expectEqual(0, budget.used());
+}
+
+// Reduced from a score of many crates. An impl for a refused type could be one for any type, so a search in a program
+// with such an impl fails, and the record of the failure does not name the crate that has it.
+test "rust.mono what fails in one program is made again in the next" {
+    var budget: Budget = .init(t.allocator, std.math.maxInt(usize));
+    var l: Library = undefined;
+    try l.init(shared, 4);
+    defer l.deinit();
+    try l.addMiddle(middle, &budget, 1 << 30);
+    try l.addBeside("#![no_core] use entry::*; struct G<T>(T); type Bad=G; impl Size for Bad { fn size(&self)->i32 {0} }");
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var product: mono.Product = .{};
+    try t.expectError(error.Reported, l.program(arena.allocator(), "fn f()->i32{middle()}", &product));
+    _ = l.beside.pop();
+    try l.expect("fn f()->i32{middle()}", whole);
 }
 
 // Reduced from tokio's semaphore: the function of a coroutine has the name of the coroutine's owner, and a record can

@@ -40,10 +40,14 @@ const Live = struct {
     keys: std.ArrayList(struct { unit: usize, id: [32]u8 }) = .empty,
     scratch: A = undefined,
 
-    pub fn image(l: *Live, units: []const Unit, index: usize, keys: []const [32]u8, _: []const ?host.Output) !?host.Image {
-        const id = keys[index];
+    pub fn image(l: *Live, units: []const Unit, index: usize, before: host.Cache.Before) !?host.Image {
+        const id = before.keys[index];
         try l.keys.append(l.keep, .{ .unit = index, .id = id });
         return l.replay.store.image(l.scratch, units, index, id);
+    }
+
+    pub fn answers(l: *Live, _: []const Unit, _: usize, asks: [32]u8, _: host.Cache.Before) !?[32]u8 {
+        return l.replay.store.answers(l.scratch, asks);
     }
 
     pub fn refused(_: *Live, _: usize, err: anyerror) !void {
@@ -222,7 +226,7 @@ pub fn run(gpa: A, io: Io, home: S, given: Options, w: *Io.Writer) !u8 {
     try Dir.cwd().createDirPath(io, o.out);
     o.out = try Dir.cwd().realPathFileAlloc(io, o.out, keep);
     const dir = try Dir.cwd().realPathFileAlloc(io, home, keep);
-    var replay = try Replay.open(keep, io, dir) orelse return error.NoOutputsToCompare;
+    var replay = try Replay.open(keep, io, dir, null) orelse return error.NoOutputsToCompare;
     defer replay.close();
     const lease = if (o.jobs == 1) null else try pool.acquirePool(io, o.jobs);
     defer if (lease) |l| l.release();

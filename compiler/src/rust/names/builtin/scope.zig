@@ -205,14 +205,14 @@ pub fn declarative(c: *Crate, d: Def, source: tt.View, raw_first: u32, raw_last:
     const tags = v.tokens.tags;
     const single = node == .item_macro and tags[i] == .l_paren;
     if (node == .item_macro and !single) {
-        end = v.mate[i];
+        end = v.mate(i);
         i += 1;
     }
     while (i < end) {
-        const close = v.mate[i];
+        const close = v.mate(i);
         if (close <= i or close >= end) return error.InvalidMatcher;
         const rhs = close + 1 + @as(u32, if (single) 0 else 1);
-        if (rhs >= end or (!single and tags[close + 1] != .fat_arrow) or v.mate[rhs] <= rhs or v.mate[rhs] >= end) return error.InvalidTemplate;
+        if (rhs >= end or (!single and tags[close + 1] != .fat_arrow) or v.mate(rhs) <= rhs or v.mate(rhs) >= end) return error.InvalidTemplate;
         const key: Crate.Arm = .{ .def = d, .at = i };
         const matcher = c.matchers.get(key) orelse blk: {
             const compiled = try @import("../match.zig").compile(c.a, scratch, v, i + 1, close);
@@ -224,7 +224,7 @@ pub fn declarative(c: *Crate, d: Def, source: tt.View, raw_first: u32, raw_last:
             const context: ids.Context = @fromBackingInt(@as(u32, @intCast(c.contexts.items.len)));
             const mode = transparency(c, d);
             const caller = source.tokens.context(raw_first -| 1);
-            return @import("../transcribe.zig").marked(c.a, scratch, v, rhs + 1, v.mate[rhs], input, caps, .{
+            return @import("../transcribe.zig").marked(c.a, c.work, scratch, v, rhs + 1, v.mate(rhs), input, caps, .{
                 .context = if (mode == .transparent) caller else context,
                 .crate_keyword = if (mode == .@"opaque") context else .root,
                 .dollar_crate = context,
@@ -237,7 +237,7 @@ pub fn declarative(c: *Crate, d: Def, source: tt.View, raw_first: u32, raw_last:
                 },
             });
         }
-        i = v.mate[rhs] + 1;
+        i = v.mate(rhs) + 1;
         if (i < end and (tags[i] == .semi or tags[i] == .comma)) i += 1;
     }
     return error.NoRuleMatched;

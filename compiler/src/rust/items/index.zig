@@ -7,14 +7,16 @@ const query = @import("../types/query.zig");
 const Def = ids.Def;
 const SelfKey = query.SelfKey;
 const Shape = @import("../types/match.zig").Shape;
+const Reads = @import("../types/reads.zig").Reads;
+const impl_topic = @backingInt(@import("../types/cache.zig").Topic.impl);
 const A = std.mem.Allocator;
 
-const Key = struct {
+pub const Key = extern struct {
     owner: u32,
     tag: u32,
     payload: u32,
 
-    fn keyed(tr: Def, k: SelfKey) Key {
+    pub fn keyed(tr: Def, k: SelfKey) Key {
         const payload: u32 = switch (k) {
             .any, .slice, .array => 0,
             inline .prim, .ref, .ptr => |v| @backingInt(v),
@@ -26,19 +28,19 @@ const Key = struct {
         return .{ .owner = tr.raw(), .tag = @backingInt(std.meta.activeTag(k)), .payload = payload };
     }
 
-    fn all(tr: Def) Key {
+    pub fn all(tr: Def) Key {
         return .{ .owner = tr.raw(), .tag = 256, .payload = 0 };
     }
 
-    fn member(sym: ids.Symbol) Key {
+    pub fn member(sym: ids.Symbol) Key {
         return .{ .owner = Def.none.raw(), .tag = 257, .payload = @backingInt(sym) };
     }
 
-    fn witness(parent: Def, sym: ids.Symbol) Key {
+    pub fn witness(parent: Def, sym: ids.Symbol) Key {
         return .{ .owner = parent.raw(), .tag = 259, .payload = @backingInt(sym) };
     }
 
-    fn failed(sym: ids.Symbol) Key {
+    pub fn failed(sym: ids.Symbol) Key {
         return .{ .owner = Def.none.raw(), .tag = 258, .payload = @backingInt(sym) };
     }
 };
@@ -58,11 +60,16 @@ pub const ImplIterator = struct {
     at: usize = 0,
     /// Candidates whose known shape excludes this one are skipped.
     want: Shape = .{},
+    /// A shape is of the impl's header, so to skip one is to read that.
+    reads: ?*Reads = null,
 
     pub fn next(it: *ImplIterator) ?Def {
         while (true) {
             for (it.now.defs[it.at..], it.now.shapes[it.at..], it.at + 1..) |d, *shape, after| {
-                if (it.want.excludes(.{ .lanes = shape.load(.monotonic) })) continue;
+                if (it.want.excludes(.{ .lanes = shape.load(.monotonic) })) {
+                    if (it.reads) |r| r.step(d, impl_topic);
+                    continue;
+                }
                 it.at = after;
                 return d;
             }
@@ -84,6 +91,8 @@ pub const ImplIterator = struct {
 };
 
 pub const Index = struct {
+    /// Whoever maps an image sets it.
+    pub const unsaved = .{"base"};
     base: ?*const Index = null,
     ranges: IdMap(Key, Range) = .empty,
     defs: []const Def = &.{},

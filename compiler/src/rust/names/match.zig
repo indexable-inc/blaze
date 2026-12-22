@@ -130,7 +130,7 @@ const Compile = struct {
             }
             if (tags[i] != .l_paren) return error.InvalidMatcher;
             if (level == max_depth) return error.MatcherTooDeep;
-            const close = self.pat.mate[i];
+            const close = self.pat.mate(i);
             if (close <= i or close >= last - 1) return error.InvalidMatcher;
             var op = close + 1;
             const sep = tags[op] != .plus and tags[op] != .star and tags[op] != .question;
@@ -313,7 +313,7 @@ pub const Matcher = struct {
                         if (b.left != b.right) try ready.append(a, .{ .pc = b.right, .history = state.history });
                     },
                     .literal => |tok| {
-                        if (at < last and pattern.tokens.tags[tok] == (rest orelse input.tokens.tags[at]) and (rest != null or pattern.tokens.text[tok] == input.tokens.text[at]) and
+                        if (at < last and pattern.tokens.tags[tok] == (rest orelse input.tokens.tags[at]) and (rest != null or pattern.tokens.text.at(tok) == input.tokens.text.at(at)) and
                             (pattern.tokens.tags[tok] != .kw_crate or pattern.origin(tok).dollar == input.origin(at).dollar))
                         {
                             try next.append(a, .{ .pc = pc + 1, .history = state.history });
@@ -499,7 +499,7 @@ fn beginsExpr(t: Tag, edition: ids.Edition) bool {
 // distinguish a const argument from a type. Project once per invocation,
 // keeping capture positions in the original buffer.
 pub fn literalGroup(v: View, i: u32) bool {
-    return v.tokens.tags[i] == .open_none and v.mate[i] - i == 2 and isLiteral(v.tokens.tags[i + 1]);
+    return v.tokens.tags[i] == .open_none and v.mate(i) - i == 2 and isLiteral(v.tokens.tags[i + 1]);
 }
 
 /// The input of a macro call. Most arms fail before a fragment parser needs the projection, which
@@ -530,7 +530,7 @@ const Projection = struct {
 
     fn init(a: A, v: View, first: u32, last: u32) !Projection {
         const raw: Projection = .{ .tokens_ = v.tokens };
-        if (v.tokens.origin == null) return raw;
+        if (v.tokens.origin == .file) return raw;
         var i = first;
         while (i < last) : (i += 1) if (literalGroup(v, i) or wrapper(v, i)) break;
         if (i == last) return raw;
@@ -549,7 +549,7 @@ const Projection = struct {
         while (i < last) {
             if (wrapper(v, i)) {
                 forward[i - first] = n;
-                if (v.tokens.tags[i] == .close_none and v.mate[i] >= first and forward[v.mate[i] - first] < n) back[n] = i + 1;
+                if (v.tokens.tags[i] == .close_none and v.mate(i) >= first and forward[v.mate(i) - first] < n) back[n] = i + 1;
                 i += 1;
                 continue;
             }
@@ -559,7 +559,7 @@ const Projection = struct {
             if (end > last) return error.InvalidFragment;
             @memset(forward[i - first .. end - first], n);
             tags[n] = v.tokens.tags[pos];
-            text[n] = v.tokens.text[pos];
+            text[n] = v.tokens.text.at(pos);
             origins[n] = v.origin(pos);
             n += 1;
             back[n] = end;
@@ -569,7 +569,7 @@ const Projection = struct {
         tags[n] = .eof;
         text[n] = .empty;
         origins[n] = v.origin(last);
-        return .{ .first = first, .forward = forward, .back = back[0 .. n + 1], .tokens_ = .{ .tags = tags[0 .. n + 1], .text = text[0 .. n + 1], .origin = origins[0 .. n + 1], .edition = v.tokens.edition } };
+        return .{ .first = first, .forward = forward, .back = back[0 .. n + 1], .tokens_ = .{ .tags = tags[0 .. n + 1], .text = .{ .all = text[0 .. n + 1] }, .origin = .{ .loose = origins[0 .. n + 1] }, .edition = v.tokens.edition } };
     }
 };
 
@@ -579,7 +579,7 @@ fn consume(whole: *Input, a: A, kind: Fragment, edition: ids.Edition, at: u32, l
         return consumePlain(whole, a, kind, edition, at, last, parse);
     if (input.tokens.tags[at] == .open_none) switch (kind) {
         .literal, .vis, .path, .meta, .block, .item, .stmt => {
-            const close = input.mate[at];
+            const close = input.mate(at);
             if (close >= last) return null;
             if (at + 1 == close) return if (kind == .vis) close + 1 else null;
             if (!canStart(kind, input.tokens.tags[at + 1], input, at + 1, edition)) return null;
@@ -597,7 +597,7 @@ fn consumePlain(whole: *Input, a: A, kind: Fragment, edition: ids.Edition, at: u
         .ident, .lifetime => return at + 1,
         .tt => switch (input.tokens.tags[at]) {
             .l_paren, .l_brace, .l_bracket, .open_none => {
-                const close = input.mate[at];
+                const close = input.mate(at);
                 return if (close > at and close < last) close + 1 else null;
             },
             else => return at + 1,

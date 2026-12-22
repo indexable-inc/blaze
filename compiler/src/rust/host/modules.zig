@@ -91,20 +91,24 @@ fn below(file: S, dir: S) ?S {
 
 pub const Planner = struct {
     roots: std.StringHashMapUnmanaged(Digest) = .empty,
-    /// By unit.
-    macro_units: std.AutoHashMapUnmanaged(usize, void) = .empty,
+    /// Macro crates and what depends on one, by unit. A crate can call the macros that its dependency gives on.
+    reaches: std.AutoHashMapUnmanaged(usize, void) = .empty,
     io: std.Io,
     a: A,
     /// The cache may already hold the tree digests of earlier packages.
     cache: ?*@import("cache.zig").Cache = null,
 
+    /// Whether the unit's text can hold what a macro gave. `next` does not say what that was: `Cache.collect` adds it.
+    pub fn expands(self: *const Planner, unit: Unit) bool {
+        for (unit.dependencies) |dep| if (self.reaches.contains(dep.unit)) return true;
+        return false;
+    }
+
     pub fn next(self: *Planner, unit: Unit, earlier: []const Digest, script_result: ?Digest) !Digest {
         const path = unit.package.dir;
         if (!std.fs.path.isAbsolute(path) or path.len < 2) return error.MissingHostPackageDirectory;
         const extra = try siblings(self.a, self.io, unit);
-        const macros = for (unit.dependencies) |dep| {
-            if (self.macro_units.contains(dep.unit)) break true;
-        } else false;
+        const macros = self.expands(unit);
         const reruns = if (self.cache) |cache| (if (cache.reruns) |r| (if (r.owns(unit, extra.len, macros)) r else null) else null) else null;
         const seed = try module(unit, .{ .sources = @splat(0), .script_result = script_result }, earlier);
         const own = if (reruns) |r| try r.tree(self.a, seed) else null;
@@ -115,19 +119,11 @@ pub const Planner = struct {
             add(&h, &sources);
             for (extra) |dir| {
                 add(&h, dir);
-                add(&h, &if (self.cache) |cache| try cache.hashed(self.a, dir, .tree) else try @import("cache.zig").snapshot(self.a, self.io, dir, .package));
+                add(&h, &if (self.cache) |cache| try cache.hashed(self.a, dir, .tree) else try @import("cache.zig").snapshot(self.a, self.io, dir, .package, null));
             }
             sources = finish(&h);
         }
-        // A script is compiled with the text its macros gave, so it follows what ran them.
-        // The macro crate does not: its program is the same whoever starts it.
-        if (unit.target.kind == .build and macros) if (self.cache) |cache| {
-            var h = Hash.init(.{});
-            add(&h, &sources);
-            add(&h, cache.macros);
-            sources = finish(&h);
-        };
-        if (unit.target.kind == .proc_macro) try self.macro_units.put(self.a, earlier.len, {});
+        if (unit.target.kind == .proc_macro or macros) try self.reaches.put(self.a, earlier.len, {});
         const key = try module(unit, .{ .sources = sources, .script_result = script_result }, earlier);
         if (reruns) |r| {
             try r.seen.put(r.a, earlier.len, .{ .seed = seed, .tree = tree });
@@ -138,7 +134,7 @@ pub const Planner = struct {
 
     fn whole(self: *Planner, path: S) !Digest {
         const root = try self.roots.getOrPut(self.a, path);
-        if (!root.found_existing) root.value_ptr.* = if (self.cache) |cache| try cache.hashed(self.a, path, .tree) else try @import("cache.zig").snapshot(self.a, self.io, path, .package);
+        if (!root.found_existing) root.value_ptr.* = if (self.cache) |cache| try cache.hashed(self.a, path, .tree) else try @import("cache.zig").snapshot(self.a, self.io, path, .package, null);
         return root.value_ptr.*;
     }
 };

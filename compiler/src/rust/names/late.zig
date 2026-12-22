@@ -302,7 +302,7 @@ pub const Walk = struct {
         return w.missing(k.name);
     }
     fn expansion(w: *Walk, n: Index, args: tree.Range, kind: @import("../syntax/entry.zig").Entry) anyerror!void {
-        if (w.macro_depth >= (w.c.builtins.attributes.recursion_limit orelse 128)) return w.c.fault(w.at, .recursion_limit, "macro call");
+        if (w.macro_depth >= @import("../recursion.zig").ofCrate(w.c)) return w.c.fault(w.at, .recursion_limit, "macro call");
         w.macro_depth += 1;
         defer w.macro_depth -= 1;
         const walked = w.c.output(w.at) != null;
@@ -346,7 +346,7 @@ pub const Walk = struct {
     fn declares(w: *Walk, list: tree.List) anyerror!bool {
         for (w.ast().list(list)) |n| if (collect.declaration(w.ast().tag(n))) return true;
         // `expansion` reports the limit.
-        if (w.macro_depth >= (w.c.builtins.attributes.recursion_limit orelse 128)) return false;
+        if (w.macro_depth >= @import("../recursion.zig").ofCrate(w.c)) return false;
         w.macro_depth += 1;
         defer w.macro_depth -= 1;
         const prev = w.at;
@@ -407,6 +407,8 @@ pub const Walk = struct {
                         try w.push(w.key(x.name, .macro), .{ .def = def });
                     }
                     for (c.attrs(def)) |own| if (c.output(own)) |given| try w.declared(given);
+                } else if (c.replaced.get(at)) |places| {
+                    for (places) |own| if (c.output(own)) |given| try w.declared(given);
                 } else for (t.list(x.attrs)) |n| if (c.output(.{ .buffer = at.buffer, .node = n })) |given| try w.declared(given);
             },
         }
@@ -463,7 +465,7 @@ pub const Walk = struct {
             .expr_method, .expr_path, .pat_path => {
                 const row = w.c.row(w.owner);
                 if (row.kind == .module and row.name == .empty and w.c.owners.get(w.at) == null)
-                    try w.c.owners.put(w.c.a, w.at, t.rows.len, w.owner);
+                    try w.c.owners.put(w.c.work, w.at, t.len(), w.owner);
             },
             .expr_closure => |x| {
                 const token = t.token(n);

@@ -7,6 +7,11 @@
 //! things would tie its answer to every edit, so it gets them only on demand:
 //! where its tokens stand, when it asks, and the files of the package, when it
 //! did not succeed without them. Each then belongs to the key.
+//!
+//! A macro can remember earlier calls of the crate, since rustc runs them all in one process. A call that changed
+//! the statics of the macro program (statics.zig) joins the key of all calls of that macro crate after it, and runs
+//! again before them where they run. So the answers are those of one process that ran every call once, in the
+//! order in which they were settled. Few macros do this, and for the others an edit still costs only its own call.
 const std = @import("std");
 const dense = @import("../../store/dense.zig");
 const builtin = @import("builtin");
@@ -19,7 +24,6 @@ const expansion = @import("expansion.zig");
 const b = @import("bridge.zig");
 const proc = @import("../names/proc.zig");
 const tt = @import("../names/tt.zig");
-const lineStarts = @import("../names/builtin/input.zig").lineStarts;
 const ids = @import("../ids.zig");
 const Crate = @import("../names/crate.zig").Crate;
 const Env = @import("../package/model.zig").Env;
@@ -63,6 +67,33 @@ pub const Macros = struct {
     /// Set when a macro was given every file of the package that calls it.
     wide: *std.atomic.Value(bool),
     twin: ?Twin = null,
+    /// Collects the answers of the plan.
+    given: ?*Given = null,
+
+    /// What macros gave to the crates of a plan, whoever gave it and in whatever order.
+    pub const Given = struct {
+        a: A,
+        io: std.Io,
+        lock: std.Io.Mutex = .init,
+        list: std.ArrayList(Digest) = .empty,
+
+        fn add(g: *Given, one: Digest) !void {
+            try g.lock.lock(g.io);
+            defer g.lock.unlock(g.io);
+            try g.list.append(g.a, one);
+        }
+
+        pub fn digest(g: *Given) Digest {
+            std.mem.sort(Digest, g.list.items, {}, struct {
+                fn less(_: void, x: Digest, y: Digest) bool {
+                    return std.mem.order(u8, &x, &y) == .lt;
+                }
+            }.less);
+            var h = Hash.init(.{});
+            for (g.list.items) |one| h.update(&one);
+            return cache.finish(&h);
+        }
+    };
 
     /// Runs a second program of the same macro crate on every packet, to compare what two compilers made.
     pub const Twin = struct {
@@ -100,6 +131,21 @@ pub const Macros = struct {
     }
 };
 
+/// What the macros of one crate remember.
+const Memory = struct {
+    /// The keys of `earlier`, chained. Null when it is empty.
+    chain: ?Digest = null,
+    /// The calls that changed something, as they were sent.
+    earlier: std.ArrayList(batch.Request) = .empty,
+
+    fn add(chain: ?Digest, key: Digest) Digest {
+        var h = Hash.init(.{});
+        if (chain) |c| cache.add(&h, &c);
+        cache.add(&h, &key);
+        return cache.finish(&h);
+    }
+};
+
 const Home = struct { id: Digest, program: S, list: []const macros.Registered };
 
 const Caller = struct {
@@ -110,6 +156,8 @@ const Caller = struct {
     env: []const Env,
     output: ?host.Output,
     homes: std.AutoHashMapUnmanaged(ids.Crate, Home) = .empty,
+    /// By `Home.id`.
+    memories: std.AutoHashMapUnmanaged(Digest, Memory) = .empty,
     /// More about the last macro crate that `home` refused.
     why: S = "",
 
@@ -183,13 +231,16 @@ const Work = struct {
     input: S,
     args: ?S,
     places: []const Location = &.{},
+    regions: []const host.server.Region = &.{},
     wide: bool = false,
     /// Why it wants the files of the package.
     why: S = "",
-    key: Digest = undefined,
+    /// Its key while the macro crate remembers nothing.
+    alone: Digest = undefined,
 
-    fn together(x: *const Work, y: *const Work) bool {
-        return x.wide == y.wide and std.mem.eql(u8, &x.home.id, &y.home.id);
+    /// Its key after the calls in `chain`.
+    fn key(w: *const Work, chain: ?Digest) Digest {
+        return if (chain) |c| Memory.add(c, w.alone) else w.alone;
     }
     fn before(_: void, x: Work, y: Work) bool {
         return switch (std.mem.order(u8, &x.home.id, &y.home.id)) {
@@ -215,7 +266,6 @@ const Run = struct {
     env: []const Env,
     pending: std.ArrayList(Work) = .empty,
     grants: [2]?Grant = @splat(null),
-    cursor: Cursor = .{},
 
     fn failed(r: *Run, call: usize, err: anyerror, detail: S) !void {
         if (err == error.OutOfMemory or err == error.Canceled) return err;
@@ -250,7 +300,7 @@ const Run = struct {
         const io = r.caller.macros.io;
         const package = r.caller.units[r.caller.index].package.dir;
         if (wide) r.caller.macros.wide.store(true, .monotonic);
-        slot.* = if (wide) .{ .source = package, .digest = try cache.snapshot(r.a, io, package, .package) } else narrow: {
+        slot.* = if (wide) .{ .source = package, .digest = try cache.snapshot(r.a, io, package, .package, null) } else narrow: {
             const text = Dir.cwd().readFileAlloc(io, try join(r.a, &.{ package, "Cargo.toml" }), r.a, .limited(4 << 20)) catch |err| switch (err) {
                 error.FileNotFound => null,
                 else => return err,
@@ -278,10 +328,12 @@ const Run = struct {
         return slot.*.?;
     }
 
-    fn identify(r: *Run, w: *Work) !void {
+    /// Without `tools` it is the call alone, whoever answers it.
+    fn identify(r: *Run, w: *const Work, tools: ?S) !Digest {
         const g = try r.grant(w.wide);
         var h = Hash.init(.{});
-        for ([_]S{ "expansion-v2", r.caller.macros.tools, macros.program, &w.home.id, std.fs.path.basename(w.home.program), dense.one(&w.index), w.input, if (w.args == null) "" else "attribute", w.args orelse "", if (w.wide) "package" else "manifest", g.source, &g.digest }) |part| cache.add(&h, part);
+        if (tools) |by| for ([_]S{ "expansion-v3", by, macros.program, &w.home.id, std.fs.path.basename(w.home.program) }) |part| cache.add(&h, part);
+        for ([_]S{ dense.one(&w.index), w.input, if (w.args == null) "" else "attribute", w.args orelse "", if (w.wide) "package" else "manifest", g.source, &g.digest }) |part| cache.add(&h, part);
         for (r.env) |v| {
             cache.add(&h, v.name);
             cache.add(&h, v.value);
@@ -290,75 +342,159 @@ const Run = struct {
         for (w.places) |p| {
             cache.add(&h, p.file);
             for ([_]u64{ p.start, p.end, p.line, p.column }) |n| cache.add(&h, dense.one(&n));
-            cache.add(&h, p.text orelse "");
             cache.add(&h, dense.one(&p.context));
             cache.add(&h, dense.one(&p.call));
+        }
+        for (w.regions) |part| {
+            cache.add(&h, part.file);
+            cache.add(&h, dense.one(&part.start));
+            cache.add(&h, part.text);
         }
         // They have numbers too, which the ones that the macro makes come after.
         if (w.variables.len != 0) {
             cache.add(&h, "variables");
             cache.add(&h, std.mem.sliceAsBytes(w.variables));
         }
-        w.key = cache.finish(&h);
+        return cache.finish(&h);
     }
 
-    /// Takes what is stored and runs the rest. A call that needs more joins the next round.
+    /// The macro crate is not in it, but in the key of what is compiled.
+    fn answered(r: *Run, w: *const Work, bytes: S) !void {
+        const given = r.caller.macros.given orelse return;
+        var h = Hash.init(.{});
+        cache.add(&h, dense.one(&@as(u64, r.caller.index)));
+        cache.add(&h, &try r.identify(w, null));
+        cache.add(&h, bytes);
+        try given.add(cache.finish(&h));
+    }
+
+    /// Settles all that is pending. A call that needs more joins the next round.
     fn round(r: *Run) !void {
-        const m = r.caller.macros;
         const now = r.pending.items;
         r.pending = .empty;
-        var missing: std.ArrayList(Work) = .empty;
+        var works: std.ArrayList(Work) = .empty;
         for (now) |*w| {
-            r.identify(w) catch |err| {
+            w.alone = r.identify(w, r.caller.macros.tools) catch |err| {
                 try r.failed(w.call, err, w.why);
                 continue;
             };
-            if (try Transcript.load(r.a, m.records, m.io, w.key)) |record| {
-                var reading: batch.Reading = .{ .bytes = .{ .rest = record.stdout } };
-                const answer = try reading.next(r.a, request(w));
-                try reading.end();
-                try r.settle(w, answer.answer);
-            } else try missing.append(r.a, w.*);
+            try works.append(r.a, w.*);
         }
-        std.mem.sort(Work, missing.items, {}, Work.before);
+        std.mem.sort(Work, works.items, {}, Work.before);
         var first: usize = 0;
-        while (first < missing.items.len) {
+        while (first < works.items.len) {
             var last = first + 1;
-            var bytes = missing.items[first].input.len;
-            while (last < missing.items.len and last - first < most_calls and missing.items[first].together(&missing.items[last])) : (last += 1) {
-                bytes += missing.items[last].input.len;
-                if (bytes > most_input) break;
-            }
-            try r.launch(missing.items[first..last]);
+            while (last < works.items.len and std.mem.eql(u8, &works.items[first].home.id, &works.items[last].home.id)) last += 1;
+            try r.group(works.items[first..last]);
             first = last;
         }
     }
 
-    fn request(w: *const Work) batch.Request {
-        return .{ .index = w.index, .globals = .{ def_site, call_site, mixed_site }, .spans = w.places, .unplaced = @intCast(w.origins.len), .input = w.input, .attribute = w.args };
-    }
+    /// What one run said about a call, and which calls the macro remembered then.
+    const Ran = struct { after: ?Digest, said: union(enum) { answer: batch.Reading.One, failed: struct { err: anyerror, detail: S } } };
 
-    fn launch(r: *Run, works: []const Work) !void {
+    /// The calls of one macro crate, in order. What is not stored runs together, before it is known which calls the
+    /// macro remembers. So an answer counts only if it came after the same calls that are settled by then.
+    fn group(r: *Run, works: []const Work) !void {
         const m = r.caller.macros;
-        var detail: S = "";
-        const done = r.start(works, &detail) catch |err| {
-            // A crash, a limit or a broken answer says nothing about the other calls.
-            if (works.len == 1 or err == error.OutOfMemory or err == error.Canceled) return r.failed(works[0].call, err, detail);
-            try r.launch(works[0 .. works.len / 2]);
-            return r.launch(works[works.len / 2 ..]);
-        };
-        for (works, done) |*w, one| {
-            try (Transcript{ .generated = @splat(0), .stdout = one.bytes, .stderr = "" }).publish(m.records, m.io, w.key);
-            try r.settle(w, one.answer);
+        const slot = try r.caller.memories.getOrPutValue(r.c.a, works[0].home.id, .{});
+        const memory = slot.value_ptr;
+        const ran = try r.a.alloc(?Ran, works.len);
+        @memset(ran, null);
+        for (works, ran, 0..) |*w, *known, i| {
+            const key = w.key(memory.chain);
+            const answer: ?batch.Reading.One = while (true) {
+                if (known.*) |x| if (std.meta.eql(x.after, memory.chain)) switch (x.said) {
+                    .answer => |said| {
+                        try (Transcript{ .generated = @splat(0), .stdout = said.bytes, .stderr = "" }).publish(m.records, m.io, key);
+                        break said;
+                    },
+                    .failed => |why| {
+                        try r.failed(w.call, why.err, why.detail);
+                        break null;
+                    },
+                };
+                if (try r.load(w, key)) |x| break x;
+                try r.runMissing(works[i..], ran[i..], memory);
+            };
+            const one = answer orelse continue;
+            try r.answered(w, one.bytes);
+            // One that is asked again was never here for the macro.
+            if (!try r.settle(w, one.answer) or !one.changed) continue;
+            try memory.earlier.append(r.c.a, try kept(r.c.a, request(w)));
+            memory.chain = Memory.add(memory.chain, key);
         }
     }
 
-    fn start(r: *Run, works: []const Work, detail: *S) ![]const batch.Reading.One {
+    fn load(r: *Run, w: *const Work, key: Digest) !?batch.Reading.One {
+        const record = try Transcript.load(r.a, r.caller.macros.records, r.caller.macros.io, key) orelse return null;
+        var reading: batch.Reading = .{ .bytes = .{ .rest = record.stdout } };
+        const one = try reading.next(r.a, request(w));
+        try reading.end();
+        return one;
+    }
+
+    /// Runs the first call, and with it those after it that have no answer either.
+    fn runMissing(r: *Run, works: []const Work, ran: []?Ran, memory: *const Memory) !void {
+        var together: std.ArrayList(usize) = .empty;
+        var bytes: usize = 0;
+        for (works, 0..) |*w, i| {
+            if (i != 0) {
+                if (w.wide != works[0].wide or together.items.len == most_calls) break;
+                if (try r.load(w, w.key(memory.chain)) != null) continue;
+                if (bytes + w.input.len > most_input) break;
+            }
+            bytes += w.input.len;
+            try together.append(r.a, i);
+        }
+        try r.launch(works, together.items, ran, memory);
+    }
+
+    /// A request that lives as long as the crate.
+    fn kept(a: A, q: batch.Request) !batch.Request {
+        var own = q;
+        own.input = try a.dupe(u8, q.input);
+        if (q.attribute) |x| own.attribute = try a.dupe(u8, x);
+        own.spans = try a.dupe(Location, q.spans);
+        const regions = try a.dupe(host.server.Region, q.regions);
+        for (regions) |*region| region.text = try a.dupe(u8, region.text);
+        own.regions = regions;
+        return own;
+    }
+
+    fn request(w: *const Work) batch.Request {
+        return .{ .index = w.index, .globals = .{ def_site, call_site, mixed_site }, .spans = w.places, .regions = w.regions, .unplaced = @intCast(w.origins.len), .input = w.input, .attribute = w.args };
+    }
+
+    fn launch(r: *Run, works: []const Work, together: []const usize, ran: []?Ran, memory: *const Memory) !void {
+        var detail: S = "";
+        const list = try r.a.alloc(Work, together.len);
+        for (list, together) |*w, i| w.* = works[i];
+        const done = r.start(list, memory.earlier.items, &detail) catch |err| {
+            if (err == error.OutOfMemory or err == error.Canceled) return err;
+            // A crash, a limit or a broken answer says nothing about the other calls.
+            if (list.len == 1) {
+                ran[together[0]] = .{ .after = memory.chain, .said = .{ .failed = .{ .err = err, .detail = detail } } };
+                return;
+            }
+            try r.launch(works, together[0 .. list.len / 2], ran, memory);
+            return r.launch(works, together[list.len / 2 ..], ran, memory);
+        };
+        var chain = memory.chain;
+        for (list, together, done) |*w, i, one| {
+            ran[i] = .{ .after = chain, .said = .{ .answer = one } };
+            if (one.changed) chain = Memory.add(chain, w.key(chain));
+        }
+    }
+
+    /// Runs `works` after `earlier`, and answers for `works`.
+    fn start(r: *Run, works: []const Work, earlier: []const batch.Request, detail: *S) ![]const batch.Reading.One {
         const a = r.a;
         const m = r.caller.macros;
         const g = try r.grant(works[0].wide);
-        const requests = try a.alloc(batch.Request, works.len);
-        for (requests, works) |*q, *w| q.* = request(w);
+        const requests = try a.alloc(batch.Request, earlier.len + works.len);
+        @memcpy(requests[0..earlier.len], earlier);
+        for (requests[earlier.len..], works) |*q, *w| q.* = request(w);
         var name: [16]u8 = undefined;
         m.io.random(&name);
         const out = try join(a, &.{ m.home, "running", &std.fmt.bytesToHex(name, .lower) });
@@ -384,10 +520,10 @@ const Run = struct {
             try twin.compared(twin.context, works[0].home.id, works.len, ran.stdout, other, again.diagnostic);
         };
         var reading: batch.Reading = .{ .bytes = .{ .rest = ran.stdout } };
-        const done = try a.alloc(batch.Reading.One, works.len);
+        const done = try a.alloc(batch.Reading.One, requests.len);
         for (done, requests) |*one, q| one.* = try reading.next(a, q);
         try reading.end();
-        return done;
+        return done[earlier.len..];
     }
 
     /// Only a run over the whole package can ask for the real path of a file, which macro_parents.c starts it again for.
@@ -396,19 +532,25 @@ const Run = struct {
         return std.mem.concat(r.a, Env, &.{ seen, own[0..if (wide) 2 else 1] });
     }
 
-    fn settle(r: *Run, w: *const Work, answer: batch.Answer) !void {
+    /// False when the call is pending again.
+    fn settle(r: *Run, w: *const Work, answer: batch.Answer) !bool {
         const c = r.c;
         const out = &r.answers[w.call];
         var more = w.*;
         switch (answer) {
             .positions => {
-                more.places = r.locate(w) catch |err| return r.failed(w.call, err, "");
-                return r.pending.append(r.a, more);
+                r.locate(&more) catch |err| {
+                    try r.failed(w.call, err, "");
+                    return true;
+                };
+                try r.pending.append(r.a, more);
+                return false;
             },
             .refused, .panicked => |why| if (!w.wide) {
                 more.wide = true;
                 more.why = why;
-                return r.pending.append(r.a, more);
+                try r.pending.append(r.a, more);
+                return false;
             },
             .expanded => {},
         }
@@ -425,21 +567,26 @@ const Run = struct {
                 if (!w.wide and (message != null or std.mem.find(u8, e.frame, "compile_error") != null or std.mem.find(u8, e.frame, (try r.grant(false)).source) != null)) {
                     more.wide = true;
                     more.why = message orelse "";
-                    return r.pending.append(r.a, more);
+                    try r.pending.append(r.a, more);
+                    return false;
                 }
                 if (message) |text| {
                     out.* = .{ .reported = try c.a.dupe(u8, text) };
-                    return;
+                    return true;
                 }
-                out.* = .{ .tokens = r.tokens(w, e) catch |err| return r.failed(w.call, err, "") };
+                out.* = .{ .tokens = r.tokens(w, e) catch |err| {
+                    try r.failed(w.call, err, "");
+                    return true;
+                } };
             },
         }
+        return true;
     }
 
     fn tokens(r: *Run, w: *const Work, e: batch.Expansion) !Tokens {
         const site = w.origins[@backingInt(call_site) - 1];
         var out = try expansion.tokens(r.c.a, r.c.symbols, e.frame, try expansion.allOrigins(r.a, w.origins, e.derived), site);
-        const from = out.origin.?;
+        const from = out.origin.loose;
         for (from, out.tags) |o, tag| {
             if (o.context == unnamed and (tt.ident(tag) or tag == .lifetime)) return error.UnsupportedDefinitionSite;
         }
@@ -448,7 +595,7 @@ const Run = struct {
         for (origins) |*o| if (o.context == unnamed) {
             o.context = site.context;
         };
-        out.origin = origins;
+        out.origin = .{ .loose = origins };
         return out;
     }
 
@@ -469,84 +616,51 @@ const Run = struct {
     }
 
     /// Where each span stands. A token that another macro wrote stands where the call does.
-    fn locate(r: *Run, w: *const Work) ![]const Location {
+    fn locate(r: *Run, w: *Work) !void {
         const at = r.calls[w.call].at;
         const call = try r.c.find(at, null) orelse return error.MacroCallWithoutPlace;
         const list = try r.a.alloc(Location, w.origins.len);
-        const cursor = &r.cursor;
+        const Part = struct { file: S, bytes: S, start: u64, end: u64 };
+        const parts = try r.a.alloc(Part, list.len);
         const number = r.numbered(at);
-        for (list, w.origins, w.until, 1..) |*loc, o, until, own| {
+        for (list, parts, w.origins, w.until, 1..) |*loc, *part, o, until, own| {
             const spot = (if (own > 3 and o.context == .root) try r.c.find(.{ .buffer = o.span.buffer, .node = .none }, o.span.token) else null) orelse call;
             var end = spot.offset + spot.len;
             if (until != own) {
                 const last = w.origins[until - 1];
                 if (last.context == .root) if (try r.c.find(.{ .buffer = last.span.buffer, .node = .none }, last.span.token)) |close| {
-                    if (close.bytes.ptr == spot.bytes.ptr and close.offset >= spot.offset) end = close.offset + @max(1, close.len);
+                    if (close.text == spot.text and close.offset >= spot.offset) end = close.offset + @max(1, close.len);
                 };
             }
-            end = @min(end, spot.bytes.len);
-            try cursor.move(r.a, spot.bytes, spot.offset);
+            end = @min(end, spot.text.len);
+            const stands = spot.text.place(spot.offset);
             const context: u32 = if (own <= host.server.mixed_context) @intCast(own) else if (o.context == .root) 0 else try std.math.add(u32, host.server.mixed_context, @backingInt(o.context));
-            loc.* = .{ .context = context, .call = if (own <= host.server.mixed_context) number else 0, .file = spot.file, .local = spot.file, .start = spot.offset, .end = end, .line = cursor.line, .column = cursor.column, .parent = null, .source = @fromBackingInt(@as(u32, @intCast(own))), .text = spot.bytes[spot.offset..end], .variable = if (w.variables.len != 0) w.variables[own - 1] else 0 };
+            loc.* = .{ .context = context, .call = if (own <= host.server.mixed_context) number else 0, .file = spot.file, .local = spot.file, .start = spot.offset, .end = end, .line = stands.line, .column = stands.column, .parent = null, .source = @fromBackingInt(@as(u32, @intCast(own))), .variable = if (w.variables.len != 0) w.variables[own - 1] else 0 };
+            part.* = .{ .file = spot.file, .bytes = spot.text.bytes.?, .start = spot.offset, .end = end };
         }
-        return list;
-    }
-};
-
-/// Lines and columns from 1; columns count characters. Spans are nearly in order, so most columns are
-/// counted on from the one before. A step to another line costs a search and that line, never the file:
-/// a file can have thousands of calls.
-const Cursor = struct {
-    /// Where each line of a file starts, by the file's first byte.
-    files: std.AutoHashMapUnmanaged([*]const u8, []const u32) = .empty,
-    bytes: S = "",
-    starts: []const u32 = &.{0},
-    at: usize = 0,
-    line: usize = 1,
-    column: u64 = 1,
-
-    fn move(self: *Cursor, a: A, bytes: S, offset: usize) !void {
-        if (bytes.ptr != self.bytes.ptr or bytes.len != self.bytes.len) {
-            const slot = try self.files.getOrPut(a, bytes.ptr);
-            if (!slot.found_existing) {
-                errdefer _ = self.files.remove(bytes.ptr);
-                slot.value_ptr.* = try lineStarts(a, bytes);
+        std.mem.sort(Part, parts, {}, struct {
+            fn before(_: void, x: Part, y: Part) bool {
+                return switch (std.mem.order(u8, x.file, y.file)) {
+                    .lt => true,
+                    .gt => false,
+                    .eq => x.start < y.start,
+                };
             }
-            self.* = .{ .files = self.files, .bytes = bytes, .starts = slot.value_ptr.* };
+        }.before);
+        // Tokens of one call stand together, but what a macro wrote can be anywhere in the file.
+        const most_gap = 1 << 14;
+        var regions: std.ArrayList(host.server.Region) = .empty;
+        var i: usize = 0;
+        while (i < parts.len) {
+            var whole = parts[i];
+            i += 1;
+            while (i < parts.len and parts[i].start <= whole.end + most_gap and std.mem.eql(u8, parts[i].file, whole.file)) : (i += 1) whole.end = @max(whole.end, parts[i].end);
+            try regions.append(r.a, .{ .file = whole.file, .start = whole.start, .text = whole.bytes[@intCast(whole.start)..@intCast(whole.end)] });
         }
-        if (offset < self.at or (self.line < self.starts.len and offset >= self.starts[self.line])) {
-            self.line = std.sort.upperBound(u32, self.starts, offset, struct {
-                fn order(want: usize, start: u32) std.math.Order {
-                    return std.math.order(want, start);
-                }
-            }.order);
-            self.at = self.starts[self.line - 1];
-            self.column = 1;
-        }
-        for (bytes[self.at..offset]) |ch| self.column += @intFromBool(ch & 0xc0 != 0x80);
-        self.at = offset;
+        w.places = list;
+        w.regions = regions.items;
     }
 };
-
-test "rust.host a cursor gives the line and column of any offset in any order" {
-    const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
-    defer arena.deinit();
-    const files = [_]S{ "a\nb\u{e9}c\n\n\u{1f600}d", "\n\nx", "" };
-    var cursor: Cursor = .{};
-    // Forward, backward and from file to file.
-    for (0..2) |back| for (0..16) |n| for (files) |bytes| {
-        const offset = if (back == 0) n else 15 - n;
-        if (offset > bytes.len) continue;
-        try cursor.move(arena.allocator(), bytes, offset);
-        const before = bytes[0..offset];
-        const start = if (std.mem.lastIndexOfScalar(u8, before, '\n')) |i| i + 1 else 0;
-        var column: u64 = 1;
-        for (before[start..]) |ch| column += @intFromBool(ch & 0xc0 != 0x80);
-        try t.expectEqual(1 + std.mem.count(u8, before, "\n"), cursor.line);
-        try t.expectEqual(column, cursor.column);
-    };
-}
 
 /// Numbers the spans of one call from 1, in the order they are added.
 const Spans = struct {
@@ -571,11 +685,11 @@ const Spans = struct {
         for (spans, input.first..) |*span, i| {
             bytes += v.word(@intCast(i)).len;
             span.* = .{ .token = try s.add(v.origin(@intCast(i))) };
-            if (v.mate[i] > i) span.entire = try s.add(v.origin(@intCast(i)));
+            if (v.mate(@intCast(i)) > i) span.entire = try s.add(v.origin(@intCast(i)));
         }
         for (spans, input.first..) |span, i| if (span.entire) |entire| {
-            if (v.mate[i] >= input.last) return error.InvalidMacroRange;
-            s.until.items[@backingInt(entire) - 1] = @backingInt(spans[v.mate[i] - input.first].token);
+            if (v.mate(@intCast(i)) >= input.last) return error.InvalidMacroRange;
+            s.until.items[@backingInt(entire) - 1] = @backingInt(spans[v.mate(@intCast(i)) - input.first].token);
         };
         return expansion.input(try s.a.alloc(u8, 64 + 128 * spans.len + 8 * bytes), v, input.first, spans);
     }
@@ -682,11 +796,25 @@ test "rust.host confined macros answer an ordinary crate, once per input" {
     try Dir.cwd().writeFile(t.io, .{ .sub_path = try join(a, &.{ dir, "notes" }), .data = "Noted" });
     var wide: std.atomic.Value(bool) = .init(false);
     var m: Macros = .{ .wide = &wide, .io = t.io, .home = home, .worker = try join(a, &.{ root, "worker" }), .library = try join(a, &.{ root, "macros.dylib" }), .tools = "", .records = records, .program = Fixture.program, .ids = &.{ @splat(1), null } };
-    const calls = "#[derive(m::Show)] struct A { #[show] a: u8 }\nm::same!{ #[derive(m::Show)] pub struct B; }\n m::placed!{ x } m::reads!{} m::opens!{}\n#[derive(m::Show)] enum E {}\n#[m::beside(Extra)] #[derive(m::Show)] struct F; impl F { #[m::beside()] fn f(&self) {} }\nm::joined!{ x + yz }";
-    const made = [_]S{ "AShown", "B", "BShown", "Line3Column14", "Noted", "Closed", "Extra", "FShown", "Line6Column13To19" };
+    const calls = "#[derive(m::Show)] struct A { #[show] a: u8 }\nm::same!{ #[derive(m::Show)] pub struct B; }\n m::placed!{ x } m::reads!{} m::opens!{}\n#[derive(m::Show)] enum E {}\n#[m::beside(Extra)] #[derive(m::Show)] struct F; impl F { #[m::beside()] fn f(&self) {} }\nm::joined!{ x + yz }\nm::parts!{ ab /* é */ cd }";
+    const made = [_]S{ "AShown", "B", "BShown", "Line3Column14", "Noted", "Closed", "Extra", "FShown", "Line6Column13To19", "Parts" };
     // One crash does not take the calls beside it along.
     try Fixture.check(a, &m, dir, calls ++ " m::crash!{}", &made, &.{ "crash: Host", "Show panicked: only structs" });
     try Fixture.check(a, &m, dir, "m::real!{} m::real!{ x }", &.{"Real"}, &.{"real panicked: no hosts: Os { code: 1, kind: PermissionDenied, message: \"Operation not permitted\" } (the sandbox refused /etc/hosts)"});
+    // Another library that says the same changes nothing that follows from the answers.
+    var said: [3]Digest = undefined;
+    for (&said, [_]S{ "one", "two", "two" }, [_]S{ "A", "A", "Z" }) |*digest, tools, name| {
+        var given: Macros.Given = .{ .a = a, .io = t.io };
+        m.given = &given;
+        m.tools = tools;
+        try Fixture.check(a, &m, dir, try std.fmt.allocPrint(a, "#[derive(m::Show)] struct {s} {{ #[show] a: u8 }} m::same!{{ pub struct B; }}", .{name}), &.{"B"}, &.{});
+        try t.expectEqual(2, given.list.items.len);
+        digest.* = given.digest();
+    }
+    m.given = null;
+    m.tools = "";
+    try t.expectEqual(said[0], said[1]);
+    try t.expect(!std.mem.eql(u8, &said[1], &said[2]));
     // Whose hygiene a join over two macros has. rustc accepts this text.
     try Fixture.check(a, &m, dir,
         \\macro_rules! inner { ($a:ident $b:tt $r:ident) => { m::whose!($a w | w); m::whose!(w $a | w); m::whose!($a $b | $r); m::whose!($b $a | $r); } }
@@ -698,10 +826,19 @@ test "rust.host confined macros answer an ordinary crate, once per input" {
         \\macro_rules! via { () => { bare!(p q); deep!(p); deep!((p)); } }
         \\outer!(r); deep!(r); deep!((r)); pass!(r); via!();
     , &.{}, &.{});
+    // What a macro remembers, also after an edit of what it saw first, and in another round.
+    const remembered = "m::keeps!{ A } m::same!{ m::tells!{ late } } m::keeps!{ B } m::tells!{} m::keeps!{ C }";
+    try Fixture.check(a, &m, dir, remembered, &.{ "ToldAB", "ToldABC" }, &.{});
+    const edited = "m::keeps!{ D } m::same!{ m::tells!{ late } } m::keeps!{ B } m::tells!{} m::keeps!{ C }";
+    try Fixture.check(a, &m, dir, edited, &.{ "ToldDB", "ToldDBC" }, &.{});
     // No worker: every answer is a stored one. A moved call keeps its answer unless it asked for its place.
     m.worker = "/none";
     try Fixture.check(a, &m, dir, "#[derive(m::Show)] struct A { #[show] a: u8 }", &.{"AShown"}, &.{});
     try Fixture.check(a, &m, dir, "\n\n\n#[derive(m::Show)] struct A { #[show] a: u8 }", &.{"AShown"}, &.{});
+    try Fixture.check(a, &m, dir, edited, &.{ "ToldDB", "ToldDBC" }, &.{});
+    try Fixture.check(a, &m, dir, remembered, &.{ "ToldAB", "ToldABC" }, &.{});
+    // It ran after others then, and they changed nothing that it could see.
+    try Fixture.check(a, &m, dir, "#[derive(m::Show)] pub struct B;", &.{"BShown"}, &.{});
     try Fixture.check(a, &m, dir, "\n\n\n\n m::placed!{ x }", &.{}, &.{"placed: "});
     try Fixture.check(a, &m, dir, "#[derive(m::Show)] struct C;", &.{}, &.{"Show: "});
 }

@@ -1,4 +1,5 @@
 //! Calls and deferred obligations for the current body.
+const recursion = @import("../../recursion.zig");
 const std = @import("std");
 const IdMap = @import("../../map.zig").Map;
 const hir = @import("../hir.zig");
@@ -408,7 +409,7 @@ pub const Waits = struct {
             if (!v.bodies) return if (v.table.ts.flags(t).has_infer) fold.mapChildren(v.table.ts, t, v) else t;
             if ((try v.seen.getOrPut(v.table.a, t)).found_existing) return t;
             switch (v.table.ts.get(t)) {
-                .closure => |x| if (v.table.closures.get(x.def)) |own| {
+                inline .closure, .coroutine_closure => |x| if (v.table.closures.get(x.def)) |own| {
                     v.named = true;
                     _ = try v.visit(try v.table.resolve(own.signature.sig));
                     _ = try v.visit(try v.table.resolve(own.captures));
@@ -497,12 +498,7 @@ fn settle(c: anytype, s: anytype, i: u32) !void {
             c.table.owed.shrinkRetainingCapacity(mark);
             // Nobody waits for a variable that this proof made: with its writes, a goal that read a closure
             // would wake itself without end.
-            var kept = moved;
-            for (c.table.journal.items[moved..]) |id| if (id < born) {
-                c.table.journal.items[kept] = id;
-                kept += 1;
-            };
-            c.table.journal.shrinkRetainingCapacity(kept);
+            try c.table.forget(moved, born);
             try c.waits.stall(c, i, special != null or s.closure_reads != reads);
         },
     }
@@ -773,7 +769,7 @@ fn passArgument(c: anytype, a: Expr, param: T, hint: T) !void {
 /// Such a type is only a hint for a value: `Box::new(if b { f } else { g })` for a `Box<dyn Fn()>`.
 pub fn unsized(c: anytype, t: T) !bool {
     var v = c.table.shallow(t);
-    for (0..64) |_| switch (c.ts.get(v)) {
+    for (0..recursion.of(c.q)) |_| switch (c.ts.get(v)) {
         .prim => |p| return p == .str,
         .slice, .dynamic => return true,
         .tuple => |x| {
@@ -797,7 +793,7 @@ pub fn call(c: anytype, e: Expr, x: @FieldType(hir.Node, "call"), expected: ?T) 
     var callee = if (omitted) try c.hinted(x.callee, expected) else try c.expr(x.callee, null);
     const mark = c.table.owed.items.len;
     defer place(c, mark, e);
-    for (0..64) |_| {
+    for (0..recursion.of(c.q)) |_| {
         callee = try known(c, callee);
         switch (c.ts.get(callee)) {
             .ref => |r| {
@@ -989,7 +985,7 @@ const Chain = struct {
     /// With `x: &M`, `x.f()` can be M's `f(&self)`; with `x: Pin<&M>`, its
     /// `f(self: Pin<&Self>)`. Both come before any trait's method.
     fn below(chain: *Chain, c: anytype, s: anytype, e: Expr, name: ids.Symbol, from: usize, target: T, miss: *assoc.Miss) !?assoc.Candidate {
-        for (from + 1..64) |i| {
+        for (from + 1..@max(from + 1, recursion.of(c.q))) |i| {
             if (i == chain.items.items.len and !(chain.grow(c, s) catch |err| switch (err) {
                 // Only a method further down needs to know.
                 error.AmbiguousDerefTarget => return null,
@@ -1031,7 +1027,7 @@ const Step = enum { value, shared, mutable, const_ptr };
 const Pick = struct { depth: usize, step: Step, target: T, candidate: assoc.Candidate };
 
 fn pick(c: anytype, s: anytype, e: Expr, name: ids.Symbol, chain: *Chain, miss: *assoc.Miss) !?Pick {
-    for (0..64) |depth| {
+    for (0..recursion.of(c.q)) |depth| {
         const base = chain.items.items[depth];
         const kind = c.ts.get(base);
         if (kind == .infer and kind.infer.kind == .general) return error.InferredMethodReceiver;

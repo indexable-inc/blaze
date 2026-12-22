@@ -141,7 +141,7 @@ const Oracle = struct {
             const d = try Def.init(c.options.id, @intCast(i));
             const p = c.row(d).place;
             if (@backingInt(p.buffer) != 0 or !rust.check.hasBody(c, d, c.row(d).kind)) continue;
-            if (starts[@backingInt(nameToken(c.ast(p.buffer), p.node).?)] == at) break d;
+            if (starts.at(@backingInt(nameToken(c.ast(p.buffer), p.node).?)) == at) break d;
         } else return v;
         const db = try a.create(session.Database);
         db.* = try front.queries(1);
@@ -225,15 +225,15 @@ const State = struct {
         if (parsed.tree.errors.items.len != 0) return error.PrintedProgramDoesNotParse;
         s.tree = parsed.tree;
         const starts = s.view.tokens.starts.?;
-        s.item = for (1..s.tree.rows.len) |i| {
+        s.item = for (1..s.tree.len()) |i| {
             const n: I = @fromBackingInt(@as(u32, @intCast(i)));
             const name = switch (s.tree.tag(n)) {
                 .item_fn, .item_const, .item_static => nameToken(&s.tree, n).?,
                 else => continue,
             };
-            if (starts[@backingInt(name)] == s.at) break n;
+            if (starts.at(@backingInt(name)) == s.at) break n;
         } else return error.LostItem;
-        s.evaluated = try s.a.alloc(bool, s.tree.rows.len);
+        s.evaluated = try s.a.alloc(bool, s.tree.len());
         @memset(s.evaluated, false);
         s.evaluation(.none, false);
     }
@@ -280,7 +280,7 @@ const State = struct {
             var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
             defer arena.deinit();
             const a = arena.allocator();
-            const edits = try a.alloc(Edit, x.s.tree.rows.len);
+            const edits = try a.alloc(Edit, x.s.tree.len());
             @memset(edits, .keep);
             for (x.units, x.on, 0..) |u, on, k| {
                 if (on or (k >= x.ranges[i][0] and k < x.ranges[i][1])) edits[@backingInt(u.node)] = u.edit;
@@ -356,7 +356,7 @@ const State = struct {
     }
 
     fn commit(s: *State, a: A, units: []const Unit, on: []const bool) !void {
-        const edits = try a.alloc(Edit, s.tree.rows.len);
+        const edits = try a.alloc(Edit, s.tree.len());
         @memset(edits, .keep);
         for (units, on) |u, x| if (x) {
             edits[@backingInt(u.node)] = u.edit;
@@ -503,7 +503,7 @@ const State = struct {
     fn unreached(s: *const State, a: A) ![]const Unit {
         var front: session.Session = undefined;
         const c = s.o.crate(a, s.src, &front) catch return &.{};
-        var reach: Reach = .{ .a = a, .c = c, .tree = &s.tree, .owner = try a.alloc(I, s.tree.rows.len), .keep = try a.alloc(bool, s.tree.rows.len) };
+        var reach: Reach = .{ .a = a, .c = c, .tree = &s.tree, .owner = try a.alloc(I, s.tree.len()), .keep = try a.alloc(bool, s.tree.len()) };
         return reach.run(s.item);
     }
 
@@ -663,7 +663,7 @@ const Whole = struct {
 
     fn load(w: *Whole, a: A, io: Io, lib: *const Library, dir: S) !void {
         var cache = try project.registry(a, io);
-        var replay = try Replay.open(a, io, std.fs.path.dirname(cache.src_dir).?);
+        var replay = try Replay.open(a, io, std.fs.path.dirname(cache.src_dir).?, null);
         defer if (replay) |*r| r.close();
         const p = try project.Package.open(a, lib, &cache, if (replay) |*r| .{ .stored = r } else null, .{ .dir = dir, .backing = std.heap.smp_allocator, .roots = &.{ std.fs.path.dirname(dir) orelse dir, cache.src_dir }, .goal = .main });
         w.front = p.front;
@@ -851,7 +851,7 @@ fn run(io: Io, root: S, item: S, opts: Options, w: *Io.Writer) !u8 {
         const d = try find(a, c, &b, item, w);
         const p = c.row(d).place;
         if (@backingInt(p.buffer) != 0) return error.GapItemInsideMacroOutput;
-        first = .{ .src = src, .at = c.sources()[0].tokens.starts.?[@backingInt(nameToken(c.ast(p.buffer), p.node).?)] };
+        first = .{ .src = src, .at = c.sources()[0].tokens.starts.?.at(@backingInt(nameToken(c.ast(p.buffer), p.node).?)) };
         o.want = try b.reason(d);
         name = try pathOf(a, c, d);
     } else {

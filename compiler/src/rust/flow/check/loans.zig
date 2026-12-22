@@ -197,6 +197,8 @@ fn Analysis(comptime Q: type) type {
         /// Set inclusions by source.
         heads: []u32 = &.{},
         flows: std.ArrayList(Link) = .empty,
+        /// The nodes behind each source that `leads` was asked about, one bit each, until `flows` grows.
+        behind: IdMap(Node, []u64) = .empty,
         places: std.ArrayList(Origin) = .empty,
         sets: []u64 = &.{},
         width: usize = 0,
@@ -206,6 +208,9 @@ fn Analysis(comptime Q: type) type {
         /// What the arguments of each projection hold, by its rigid node.
         named: []std.ArrayList(Part) = &.{},
         fault: ?Fault = null,
+        /// The link that `proven` came by to each node, and the nodes that it met.
+        came: []u32 = &.{},
+        walk: std.ArrayList(Node) = .empty,
 
         // Which loans hold where. A slot is a local that can be used, or one that can be ended.
 
@@ -556,7 +561,7 @@ fn Analysis(comptime Q: type) type {
             const size = try std.math.mul(usize, s.width, s.c.nodes);
             // One loan per word of a large body: refuse before it turns quadratic.
             if (size > 1 << 23) return error.GapLoanCount;
-            s.sets = try s.a.alloc(u64, size);
+            if (s.sets.len != size) s.sets = try s.a.alloc(u64, size);
             @memset(s.sets, 0);
             for (s.loans.items, 0..) |loan, i| if (guesses or loan.region != constrain.unknown) try s.start(loan.region, i);
             for (s.c.rigid.items, s.loans.items.len..) |r, i| try s.start(r.node, i);
@@ -573,6 +578,7 @@ fn Analysis(comptime Q: type) type {
 
         /// Sets only grow, so later constraints continue from the earlier ones.
         fn add(s: *S, edges: []const constrain.Edge) !void {
+            s.behind.clearRetainingCapacity();
             for (edges) |e| {
                 try s.flows.append(s.a, .{ .to = e.to, .next = s.heads[e.from], .guess = e.guess or e.from == constrain.unknown or e.to == constrain.unknown });
                 try s.places.append(s.a, e.at);
@@ -638,23 +644,51 @@ fn Analysis(comptime Q: type) type {
         }
         /// The last link of a way from one node to another that needs no guess.
         fn proven(s: *S, from: Node, to: Node) !?u32 {
-            const by = try s.a.alloc(u32, s.c.nodes);
-            @memset(by, none);
-            var queue: std.ArrayList(Node) = .empty;
-            try queue.append(s.a, from);
+            if (s.came.len == 0) {
+                s.came = try s.a.alloc(u32, s.c.nodes);
+                @memset(s.came, none);
+            }
+            // The next walk needs it as it was, without a look at every node.
+            defer {
+                for (s.walk.items) |n| s.came[n] = none;
+                s.walk.clearRetainingCapacity();
+            }
+            try s.walk.append(s.a, from);
             var i: usize = 0;
-            while (i < queue.items.len) : (i += 1) {
-                const n = queue.items[i];
-                if (n == to and i != 0) return by[n];
+            while (i < s.walk.items.len) : (i += 1) {
+                const n = s.walk.items[i];
+                if (n == to and i != 0) return s.came[n];
                 var next = s.heads[n];
                 while (next != none) : (next = s.flows.items[next].next) {
                     const m = s.flows.items[next].to;
-                    if (m == from or by[m] != none or s.flows.items[next].guess) continue;
-                    by[m] = next;
-                    try queue.append(s.a, m);
+                    if (m == from or s.came[m] != none or s.flows.items[next].guess) continue;
+                    s.came[m] = next;
+                    try s.walk.append(s.a, m);
                 }
             }
             return null;
+        }
+        /// Whether `proven` has an answer. One walk answers for every target.
+        fn leads(s: *S, from: Node, to: Node) !bool {
+            const known = try s.behind.getOrPut(s.a, from);
+            if (!known.found_existing) {
+                const seen = try s.a.alloc(u64, (s.c.nodes + 63) / 64);
+                @memset(seen, 0);
+                known.value_ptr.* = seen;
+                std.debug.assert(s.work.items.len == 0);
+                try s.work.append(s.a, from);
+                while (s.work.pop()) |n| {
+                    var next = s.heads[n];
+                    while (next != none) : (next = s.flows.items[next].next) {
+                        const m = s.flows.items[next].to;
+                        const bit = @as(u64, 1) << @truncate(m);
+                        if (m == from or seen[m / 64] & bit != 0 or s.flows.items[next].guess) continue;
+                        seen[m / 64] |= bit;
+                        try s.work.append(s.a, m);
+                    }
+                }
+            }
+            return known.value_ptr.*[to / 64] >> @truncate(to) & 1 != 0;
         }
         const Part = union(enum) { rigid: usize, node: Node };
         fn promise(s: *S, i: usize) []u64 {
@@ -679,7 +713,7 @@ fn Analysis(comptime Q: type) type {
             const got = s.set(n);
             for (s.c.rigid.items, s.loans.items.len.., 0..) |r, bit, k| {
                 if (r.subject != null or r.args != null or r.placeholder or got[bit / 64] >> @truncate(bit) & 1 == 0) continue;
-                if (try s.outlives(k, i, above + 1) and try s.proven(n, r.node) != null) return true;
+                if (try s.outlives(k, i, above + 1) and try s.leads(n, r.node)) return true;
             }
             return false;
         }
@@ -699,7 +733,7 @@ fn Analysis(comptime Q: type) type {
             if (s.c.own_hidden.len == 0) return false;
             const rigid = s.c.rigid.items;
             const x = try s.outside(from) orelse try s.outside(try s.longest(from) orelse return false) orelse return false;
-            const sure = try s.proven(rigid[from].node, if (to == rigid.len) constrain.static else rigid[to].node) != null;
+            const sure = try s.leads(rigid[from].node, if (to == rigid.len) constrain.static else rigid[to].node);
             if (try s.outside(to)) |y| {
                 try s.needs.put(s.a, .{ .from = x, .to = y, .guess = !sure }, {});
                 return true;
@@ -758,7 +792,7 @@ fn Analysis(comptime Q: type) type {
                 const n = k.re_infer.id;
                 if (n == constrain.static) return .re_static;
                 for (w.s.c.rigid.items, 0..) |r, i| {
-                    if (r.subject != null or r.node != n and (try w.s.proven(n, r.node) == null or try w.s.proven(r.node, n) == null)) continue;
+                    if (r.subject != null or r.node != n and (!try w.s.leads(n, r.node) or !try w.s.leads(r.node, n))) continue;
                     const e = try w.s.outside(i) orelse continue;
                     return w.ts.make(.{ .re_infer = .{ .id = e.code() orelse continue } });
                 }
@@ -792,7 +826,7 @@ fn Analysis(comptime Q: type) type {
                     if (try s.follows(j, got)) continue;
                     if (try s.owe(j, i)) continue;
                     const to: constrain.Rigid = if (i == rigid.len) .{ .node = constrain.static } else rigid[i];
-                    if (!rigid[j].placeholder and !to.placeholder) try s.blame(if (rigid[j].thread) .thread_borrow else .lifetime, rigid[j].node, to.node);
+                    if (rigid[j].placeholder == rigid[j].strict and to.placeholder == to.strict) try s.blame(if (rigid[j].thread) .thread_borrow else .lifetime, rigid[j].node, to.node);
                     return false;
                 }
             }
@@ -812,7 +846,11 @@ fn Analysis(comptime Q: type) type {
                     const bit = loans + next;
                     mask[bit / 64] &= ~(@as(u64, 1) << @truncate(bit));
                 };
-                for (s.set(@intCast(n)), mask) |word, m| if (word & m != 0) return false;
+                for (s.set(@intCast(n)), mask, 0..) |word, m, i| if (word & m != 0) {
+                    const r = rigid[i * 64 + @ctz(word & m) - loans];
+                    if (r.strict) try s.blame(.lifetime, r.node, @intCast(n));
+                    return false;
+                };
             }
             return true;
         }

@@ -69,7 +69,7 @@ const Named = struct {
     fn init(v: tt.View, args: tree.Range) error{InvalidDerive}!Named {
         const start = @backingInt(args.start);
         const end = @backingInt(args.end);
-        if (start >= end or end - start < 2 or v.tokens.tags[start] != .l_paren or v.mate[start] != end - 1) return error.InvalidDerive;
+        if (start >= end or end - start < 2 or v.tokens.tags[start] != .l_paren or v.mate(start) != end - 1) return error.InvalidDerive;
         return .{ .v = v, .i = start + 1, .end = end - 1 };
     }
 
@@ -95,7 +95,7 @@ const Named = struct {
         var open = inner;
         while (open > outer) {
             open -= 1;
-            if (n.v.mate[open] != n.i) return error.InvalidDerivePath;
+            if (n.v.mate(open) != n.i) return error.InvalidDerivePath;
             n.i += 1;
         }
         if (n.i < end and tags[n.i] != .comma) return error.InvalidDeriveSeparator;
@@ -325,7 +325,8 @@ fn derive(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Origin, 
     const zs = try c.intern("__Sized");
     const source = c.view(p.buffer);
     var copied = spans.items;
-    for (v.tokens.text, origins, v.tokens.starts.?, 0..) |s, *o, offset, i| {
+    for (v.tokens.text.all, origins, 0..) |s, *o, i| {
+        const offset = v.tokens.starts.?.at(i);
         // User tokens can spell any of the compiler's private bindings.
         if (copied.len != 0 and copied[0].offset == offset) {
             o.* = source.origin(@backingInt(copied[0].token));
@@ -341,7 +342,7 @@ fn derive(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Origin, 
         try c.direct.put(a, .{ .buffer = target, .token = @intCast(i) }, def);
     }
     if (copied.len != 0) return error.InvalidDeriveSpan;
-    return .{ .tags = v.tokens.tags, .text = v.tokens.text, .origin = origins, .edition = origin.edition };
+    return .{ .tags = v.tokens.tags, .text = v.tokens.text, .origin = .{ .loose = origins }, .edition = origin.edition };
 }
 
 fn stateBound(h: *const Crate, method: Def) !Def {
@@ -406,11 +407,11 @@ test "rust.builtin ten field expansion" {
     const fast = @import("builtin").mode == .fast;
     const n = if (fast) 4096 else 1;
     const warm = try derive(&c, &c, d, "Clone", origin, false, false);
-    try t.expectEqual(10, std.mem.countScalar(ids.Symbol, warm.text, try c.intern("dup")) - 1);
+    try t.expectEqual(10, std.mem.countScalar(ids.Symbol, warm.text.all, try c.intern("dup")) - 1);
     // A type that is Copy is read in one piece. Its fields are only checked, as they are not const in a const impl.
     const whole = try derive(&c, &c, d, "Clone", origin, true, true);
-    try t.expectEqual(1, std.mem.countScalar(ids.Symbol, whole.text, try c.intern("dup")));
-    try t.expectEqual(11, std.mem.countScalar(ids.Symbol, whole.text, try c.intern("__is")));
+    try t.expectEqual(1, std.mem.countScalar(ids.Symbol, whole.text.all, try c.intern("dup")));
+    try t.expectEqual(11, std.mem.countScalar(ids.Symbol, whole.text.all, try c.intern("__is")));
     const start = now();
     for (0..n) |_| {
         const tokens = try derive(&c, &c, d, "Clone", origin, false, false);
