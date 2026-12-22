@@ -308,7 +308,12 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
             };
             try out.push(b, try floats.bits(b, try slot.address(c), .u64));
         } else if (c.ts.tag(item) == .adt) {
-            if ((try records_api.lookup(c.records, item)).enumeration) |e| {
+            const rec = try records_api.lookup(c.records, item);
+            if (rec.emptyRecord()) {
+                if (op == .constant and op.constant.value != .zero_sized) return error.GapRecordConstant;
+                continue;
+            }
+            if (rec.enumeration) |e| {
                 const src = switch (op) {
                     .copy, .move => |p| try c.slot(p),
                     .constant => return error.GapEnumConstant,

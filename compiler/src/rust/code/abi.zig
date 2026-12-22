@@ -47,6 +47,7 @@ pub const Options = struct {
 
 pub fn words(ts: ty.Types, t: ty.Ty, c: bool, records: ?*const records_api.Table) !u2 {
     if (ts.tag(t) == .adt) {
+        if ((try records_api.lookup(records, t)).emptyRecord()) return if (c) error.GapCEmptyRecord else 0;
         if ((try records_api.lookup(records, t)).enumeration) |e| {
             if (c) return error.GapCEnum;
             return e.words();

@@ -17,6 +17,9 @@ pub const Record = struct {
     c: bool,
     enumeration: ?enums.Enum = null,
 
+    pub fn emptyRecord(rec: Record) bool {
+        return rec.enumeration == null and rec.fields.len == 0 and rec.info.size == 0 and rec.info.metadata == .none;
+    }
     pub fn compact(rec: Record) bool {
         return rec.enumeration == null and (rec.fields.len == 1 or rec.fields.len == 2) and (rec.info.size == 1 or rec.info.size == 2 or rec.info.size == 4 or rec.info.size == 8);
     }
@@ -96,7 +99,23 @@ pub fn read(c: *C, op: g.Operand) !Pair {
 }
 
 pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
-    if ((try lookup(c.records, dest.t)).enumeration) |e| return enums.assign(c, dest, e, r);
+    const desc = try lookup(c.records, dest.t);
+    if (desc.enumeration) |e| return enums.assign(c, dest, e, r);
+    if (desc.emptyRecord()) {
+        switch (r) {
+            .use => |op| {
+                if (try c.operandType(op) != dest.t or (op == .constant and op.constant.value != .zero_sized)) return error.InvalidRecord;
+            },
+            .aggregate => |ag| {
+                if (ag.kind != .adt or ag.fields.len != 0) return error.InvalidRecord;
+                const adt = ag.kind.adt;
+                const def = c.ts.get(dest.t).adt;
+                if (adt.def != def.def or adt.args != def.args or adt.variant != 0 or adt.active_field != null) return error.InvalidRecord;
+            },
+            else => return error.GapRecordRvalue,
+        }
+        return;
+    }
     if ((try lookup(c.records, dest.t)).info.size > 16) return assignLarge(c, dest, r);
     const rec = try pair(c.ts, c.records, dest.t, false);
     if (dest.derefs != 0) return error.GapNestedRecord;
@@ -262,33 +281,39 @@ test "rust.code record field projections preserve both words" {
     const ts: ty.Types = .{ .global = global };
     var table: Table = .{};
     const rec = try sample(a, ts, &table, @splat(.prim(.u64)));
-    var body = try native.parse(a, "2 u64 u64 u64 u64; 3 copy 1; 0 sub 3 3; ret");
-    const locals = try a.dupe(g.LocalInfo, body.locals);
-    body.locals = locals;
-    locals[3].ty = rec;
-    const stmts = try a.dupe(g.Statement, body.statements);
-    body.statements = stmts;
-    stmts[0].assign.value = .{ .aggregate = .{ .kind = .{ .adt = .{ .def = ts.get(rec).adt.def, .variant = 0, .args = .no_args } }, .fields = .{ .len = 2 } } };
-    stmts[1].assign.value.binary.lhs.copy.path.len = 1;
-    stmts[1].assign.value.binary.rhs.copy.path = .{ .start = 1, .len = 1 };
-    body.operands = &.{ .{ .copy = .of(@fromBackingInt(1)) }, .{ .copy = .of(@fromBackingInt(2)) } };
-    body.projections = &.{ .{ .field = .{ .index = 0, .ty = .prim(.u64) } }, .{ .field = .{ .index = 1, .ty = .prim(.u64) } } };
-    var module: @import("../../ir/ssa/mod.zig").Module = .{};
-    const id = try module.addFunction(a, try lower.lowerWith(a, ts, &body, .{ .records = &table }));
-    var code = try native.publish(a, &module);
-    defer code.deinit();
-    const run = try code.getFn(*const fn (u64, u64) callconv(.c) u64, id);
-    var random = std.Random.DefaultPrng.init(144);
-    const rng = random.random();
-    var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer scratch.deinit();
-    for (0..2048) |_| {
-        defer _ = scratch.reset(.retain_capacity);
-        const x = rng.int(u64);
-        const y = rng.int(u64);
-        const expected = try eval.program(scratch.allocator(), ts, &body, &.{ x, y }, &.{}, 100, .{ .table = &table });
-        try std.testing.expectEqual(@as(u128, x -% y), expected);
-        try std.testing.expectEqual(expected, @as(u128, run(x, y)));
+    for (1..3) |arity| {
+        if (arity == 1) {
+            const fields = &[_]ty.Ty{.prim(.u64)};
+            try table.put(a, rec, .{ .fields = fields, .c = true, .info = try layout.record(a, &.{layout.primitive(.u64)}, .{ .c = true }) });
+        } else _ = try sample(a, ts, &table, @splat(.prim(.u64)));
+        var body = try native.parse(a, "2 u64 u64 u64 u64; 3 copy 1; 0 sub 3 3; ret");
+        const locals = try a.dupe(g.LocalInfo, body.locals);
+        body.locals = locals;
+        locals[3].ty = rec;
+        const stmts = try a.dupe(g.Statement, body.statements);
+        body.statements = stmts;
+        stmts[0].assign.value = .{ .aggregate = .{ .kind = .{ .adt = .{ .def = ts.get(rec).adt.def, .variant = 0, .args = .no_args } }, .fields = .{ .len = @intCast(arity) } } };
+        stmts[1].assign.value.binary.lhs.copy.path.len = 1;
+        if (arity == 1) stmts[1].assign.value.binary.rhs.copy = .of(@fromBackingInt(2)) else stmts[1].assign.value.binary.rhs.copy.path = .{ .start = 1, .len = 1 };
+        body.operands = &.{ .{ .copy = .of(@fromBackingInt(1)) }, .{ .copy = .of(@fromBackingInt(2)) } };
+        body.projections = &.{ .{ .field = .{ .index = 0, .ty = .prim(.u64) } }, .{ .field = .{ .index = 1, .ty = .prim(.u64) } } };
+        var module: @import("../../ir/ssa/mod.zig").Module = .{};
+        const id = try module.addFunction(a, try lower.lowerWith(a, ts, &body, .{ .records = &table }));
+        var code = try native.publish(a, &module);
+        defer code.deinit();
+        const run = try code.getFn(*const fn (u64, u64) callconv(.c) u64, id);
+        var random = std.Random.DefaultPrng.init(144);
+        const rng = random.random();
+        var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer scratch.deinit();
+        for (0..2048) |_| {
+            defer _ = scratch.reset(.retain_capacity);
+            const x = rng.int(u64);
+            const y = rng.int(u64);
+            const expected = try eval.program(scratch.allocator(), ts, &body, &.{ x, y }, &.{}, 100, .{ .table = &table });
+            try std.testing.expectEqual(@as(u128, x -% y), expected);
+            try std.testing.expectEqual(expected, @as(u128, run(x, y)));
+        }
     }
 }
 
@@ -403,16 +428,21 @@ test "rust.code C small records enter through registers and stack" {
 test "rust.code scalar record arguments and returns preserve the field" {
     const mono = @import("../mono/mod.zig");
     const prefix = mono.fixture[0..comptime std.mem.indexOf(u8, mono.fixture, "fn leaf").?];
-    const entry = "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{ pass(Number { value: 37 }).value }";
-    const source = "#[lang=\"copy\"] trait Duplicable {} #[lang=\"drop\"] trait Dispose {} struct Number { value:i32 } fn pass(n:Number)->Number { n }";
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var product: mono.Product = .{};
-    errdefer std.debug.print("mono fault {?s}\n", .{product.fault});
-    try mono.single(a, prefix ++ source ++ entry, null, &product);
-    var code = try @import("native_test.zig").publish(a, &product.module);
-    defer code.deinit();
-    const run = try code.getFn(*const fn () callconv(.c) i32, 0);
-    try std.testing.expectEqual(@as(i32, 37), run());
+    const entry = "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{ f() }";
+    const traits = "#[lang=\"copy\"] trait Duplicable {} #[lang=\"drop\"] trait Dispose {} ";
+    inline for (.{
+        "struct Number { value:i32 } fn pass(n:Number)->Number { n } fn f()->i32{ pass(Number { value: 37 }).value }",
+        "struct Empty {} fn pass(e:Empty)->Empty { e } fn take(e:Empty,n:i32)->i32{n} fn f()->i32{ take(pass(Empty {}),37) }",
+    }) |source| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var product: mono.Product = .{};
+        errdefer std.debug.print("mono fault {?s}\n", .{product.fault});
+        try mono.single(a, prefix ++ traits ++ source ++ entry, null, &product);
+        var code = try @import("native_test.zig").publish(a, &product.module);
+        defer code.deinit();
+        const run = try code.getFn(*const fn () callconv(.c) i32, 0);
+        try std.testing.expectEqual(@as(i32, 37), run());
+    }
 }

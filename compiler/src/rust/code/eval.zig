@@ -97,7 +97,9 @@ pub const Frame = struct {
 
     pub fn shape(self: *Frame, t: ty.Ty) !Shape {
         if (self.ts.tag(t) == .adt) {
-            if ((try records.lookup(self.table, t)).enumeration) |e| return .{ .size = e.info.size, .alignment = e.info.alignment };
+            const rec = try records.lookup(self.table, t);
+            if (rec.emptyRecord()) return .{ .size = 0, .alignment = rec.info.alignment };
+            if (rec.enumeration) |e| return .{ .size = e.info.size, .alignment = e.info.alignment };
             const info = if (try records.large(self.ts, self.table, t)) (try records.lookup(self.table, t)).info else (try records.pair(self.ts, self.table, t, false)).info;
             return .{ .size = info.size, .alignment = info.alignment, .offsets = .{ 0, 8 } };
         }
@@ -262,6 +264,10 @@ pub const Frame = struct {
                 },
                 .constant => |c| {
                     if (c.value == .static or c.value == .bytes) return self.loaded.assign(self, dst, c);
+                    if (self.ts.tag(dst.t) == .adt and (try records.lookup(self.table, dst.t)).emptyRecord()) {
+                        if (c.ty != dst.t or c.value != .zero_sized) return error.InvalidRecord;
+                        return;
+                    }
                     if (self.ts.tag(dst.t) == .fn_def) {
                         if (c.ty != dst.t or c.value != .zero_sized) return error.InvalidFunctionItem;
                         return;
@@ -526,7 +532,7 @@ pub fn program(a: A, ts: ty.Types, body: *const graph.Body, args: []const u128, 
     for (locals, 0..) |_, i| try frame.live(i);
     for (args, 1..) |value, i| {
         const t = body.locals[i].ty;
-        if (t == ty.Ty.unit or ts.tag(t) == .fn_def) {
+        if ((try frame.shape(t)).size == 0) {
             if (value != 0) return error.InvalidZeroSizedArgument;
             continue;
         }
@@ -534,7 +540,7 @@ pub fn program(a: A, ts: ty.Types, body: *const graph.Body, args: []const u128, 
     }
     try frame.run(&remaining, bodies, 0);
     const ret = try frame.place(.of(.ret));
-    return if (ret.t == ty.Ty.unit or ts.tag(ret.t) == .fn_def) 0 else frame.read(ret);
+    return if ((try frame.shape(ret.t)).size == 0) 0 else frame.read(ret);
 }
 
 test "rust.code.eval checked overflow branches through a reference and respects storage death" {
