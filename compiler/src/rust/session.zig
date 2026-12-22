@@ -236,6 +236,8 @@ pub const Session = struct {
         instructions: []u64,
         cursor: usize = 0,
         scripts: []const ?@import("host/mod.zig").Output = &.{},
+        /// By unit: why a script was refused.
+        why: []const Str = &.{},
         /// Runs the procedural macros that crates call. Without it each call is a gap.
         macros: ?*const @import("host/mod.zig").expander.Macros = null,
         // The ladder goes on without a script's output, and reports that crate as blocked.

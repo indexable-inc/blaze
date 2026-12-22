@@ -21,7 +21,7 @@ const kept = 2;
 pub const Root = struct {
     global: *Global,
     db: *session.Database,
-    uses: @import("scripts.zig").Uses = .{},
+    uses: @import("replay.zig").Uses = .{},
     // The last one is copied first: the others point to parts of crates.
     crates: []const *const names.Crate,
 };

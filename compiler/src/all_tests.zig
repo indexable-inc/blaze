@@ -77,6 +77,7 @@ comptime {
     _ = @import("ladder/blockers.zig");
     _ = @import("ladder/bodies.zig");
     _ = @import("ladder/code.zig");
+    _ = @import("ladder/commands.zig");
     _ = @import("ladder/compare.zig");
     _ = @import("ladder/graph.zig");
     _ = @import("ladder/items.zig");
@@ -98,8 +99,10 @@ comptime {
     _ = @import("project/files.zig");
     _ = @import("project/host_program.zig");
     _ = @import("project/library_image.zig");
+    _ = @import("project/replay.zig");
     _ = @import("project/scripts.zig");
     _ = @import("project/shared.zig");
+    _ = @import("project/verdicts.zig");
     _ = @import("rust/body/check/calls.zig");
     _ = @import("rust/body/check/coroutine.zig");
     _ = @import("rust/body/check/ops.zig");
@@ -151,6 +154,7 @@ comptime {
     _ = @import("rust/host/native_tool.zig");
     _ = @import("rust/host/probes.zig");
     _ = @import("rust/host/records.zig");
+    _ = @import("rust/host/reruns.zig");
     _ = @import("rust/host/server.zig");
     _ = @import("rust/host/spawn.zig");
     _ = @import("rust/host/text.zig");

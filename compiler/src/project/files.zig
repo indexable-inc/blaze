@@ -13,6 +13,10 @@ pub const Reader = struct {
     io: Io,
     /// Directories that sources may lie in. Files that build scripts generated have one too.
     roots: []const S,
+    seen: ?*Seen = null,
+
+    /// The files below `dir` that a build read.
+    pub const Seen = struct { a: A, dir: S, lock: Io.Mutex = .init, files: std.StringArrayHashMapUnmanaged(void) = .empty };
 
     pub fn contains(self: Reader, file: []const u8) bool {
         for (self.roots) |dir| {
@@ -36,6 +40,11 @@ pub const Reader = struct {
         const cwd = Io.Dir.cwd();
         const stat = try cwd.statFile(self.io, real, .{ .follow_symlinks = false });
         if (stat.kind != .file) return error.NotRegularFile;
+        if (self.seen) |seen| if (@import("../rust/paths.zig").below(seen.dir, real) != null) {
+            try seen.lock.lock(self.io);
+            defer seen.lock.unlock(self.io);
+            if (!seen.files.contains(real)) try seen.files.put(seen.a, try seen.a.dupe(u8, real), {});
+        };
         return cwd.readFileAlloc(self.io, real, a, .limited(64 << 20));
     }
 };

@@ -59,9 +59,12 @@ fn buildBlaze(b: *std.Build) void {
     b.step("ladder", "Score the front end over a directory of crates").dependOn(&try_.step);
     const split = b.addExecutable(.{ .name = "split", .root_module = b.createModule(.{ .root_source_file = b.path("tools/split/main.zig"), .target = b.graph.host, .optimize = .safe }) });
     // One LLVM thread needs 2 min for it.
-    const ladder = if (target.result.os.tag == .macos) splitLadder(b, target, digest_file, split) else ladderTool(b, target, sources, "blaze-ladder", .safe);
+    const ladder = if (target.result.os.tag == .macos) splitTool(b, target, digest_file, split, "blaze-ladder", "src/ladder_main.zig") else ladderTool(b, target, sources, "blaze-ladder", .safe);
     const score_step = b.step("ladder-score", "Install the optimised, checked ladder that tools/round.sh runs");
     score_step.dependOn(&b.addInstallArtifact(ladder, .{}).step);
+    const user = if (target.result.os.tag == .macos) splitTool(b, target, digest_file, split, "blaze-user", "src/main.zig") else b.addExecutable(.{ .name = "blaze-user", .root_module = b.createModule(.{ .root_source_file = b.path("src/main.zig"), .imports = &.{sources}, .target = target, .optimize = .safe, .link_libc = true }) });
+    const user_step = b.step("user", "Install the optimised, checked blaze that tools/commands.sh judges, with the tools that confine scripts");
+    user_step.dependOn(&b.addInstallArtifact(user, .{}).step);
 
     if (target.result.os.tag == .macos) {
         const worker = b.addExecutable(.{ .name = "blaze-host-worker", .root_module = b.createModule(.{ .target = target, .optimize = .fast, .link_libc = true }) });
@@ -71,15 +74,23 @@ fn buildBlaze(b: *std.Build) void {
         // It compiles programs, so an unoptimised one takes minutes for each.
         // Its bytes are in the names of all outputs. Symbols have numbers that change with unrelated code.
         const shim = b.addExecutable(.{ .name = "blaze-host-tool", .root_module = b.createModule(.{ .root_source_file = b.path("src/host_tool_main.zig"), .imports = &.{sources}, .target = target, .optimize = .safe, .link_libc = true, .strip = true }) });
-        for ([_]*std.Build.Step.Compile{ ladder, worker, shim }) |tool| tools.dependOn(&b.addInstallArtifact(tool, .{}).step);
-        // Beside the programs, where --scripts looks for them.
+        tools.dependOn(&b.addInstallArtifact(ladder, .{}).step);
+        for ([_]*std.Build.Step.Compile{ worker, shim }) |tool| {
+            const put = b.addInstallArtifact(tool, .{});
+            tools.dependOn(&put.step);
+            user_step.dependOn(&put.step);
+        }
+        // Beside the programs, where --scripts and blaze look for them.
         const macros = b.addLibrary(.{ .name = "blaze-macro-host", .linkage = .dynamic, .root_module = b.createModule(.{ .root_source_file = b.path("src/macro_host_main.zig"), .imports = &.{sources}, .target = target, .optimize = .safe, .link_libc = true }) });
         const beside = b.addInstallArtifact(macros, .{ .dest_dir = .{ .override = .bin } });
         tools.dependOn(&beside.step);
+        user_step.dependOn(&beside.step);
         // Loaded into each script, so it holds nothing but its own four functions.
         const parents = b.addLibrary(.{ .name = "blaze-host-parents", .linkage = .dynamic, .root_module = b.createModule(.{ .target = target, .optimize = .fast, .link_libc = true, .strip = true }) });
         parents.root_module.addCSourceFile(.{ .file = b.path("src/rust/host/parents.c") });
-        tools.dependOn(&b.addInstallArtifact(parents, .{ .dest_dir = .{ .override = .bin } }).step);
+        const loaded = b.addInstallArtifact(parents, .{ .dest_dir = .{ .override = .bin } });
+        tools.dependOn(&loaded.step);
+        user_step.dependOn(&loaded.step);
         b.step("host-macros", "Install the library that macro programs open").dependOn(&beside.step);
     }
 
@@ -189,18 +200,18 @@ fn ladderTool(b: *std.Build, target: std.Build.ResolvedTarget, sources: std.Buil
     return exe;
 }
 
-/// The same program as ladderTool(.safe), with LLVM at work on all parts at once. See tools/split.
-fn splitLadder(b: *std.Build, target: std.Build.ResolvedTarget, digests: std.Build.LazyPath, split: *std.Build.Step.Compile) *std.Build.Step.Compile {
+/// The same program as one of .safe, with LLVM at work on all parts at once. See tools/split.
+fn splitTool(b: *std.Build, target: std.Build.ResolvedTarget, digests: std.Build.LazyPath, split: *std.Build.Step.Compile, name: []const u8, root: []const u8) *std.Build.Step.Compile {
     const triple = target.query.zigTriple(b.allocator) catch @panic("OOM");
     // Without a program to write, Zig stops before LLVM, 5 s in. It writes the module only when its own cache has no
     // answer, so the cache is a new directory each time.
     const front = b.addSystemCommand(&.{ b.graph.zig_exe, "build-exe", "-Osafe", "-lc", "-fno-emit-bin", "-target", triple });
     front.addArgs(&.{ "--dep", "sources" });
-    front.addPrefixedFileArg("-Mroot=", b.path("src/ladder_main.zig"));
+    front.addPrefixedFileArg("-Mroot=", b.path(root));
     front.addPrefixedFileArg("-Msources=", digests);
     front.addArg("--cache-dir");
     _ = front.addOutputDirectoryArg("cache");
-    const whole = front.addPrefixedOutputFileArg("--verbose-llvm-bc=", "ladder.bc");
+    const whole = front.addPrefixedOutputFileArg("--verbose-llvm-bc=", b.fmt("{s}.bc", .{name}));
     // It names one source file of many.
     front.has_side_effects = true;
     const parts = 10;
@@ -208,14 +219,14 @@ fn splitLadder(b: *std.Build, target: std.Build.ResolvedTarget, digests: std.Bui
     run.addFileArg(whole);
     const dir = run.addOutputDirectoryArg("parts");
     run.addArgs(&.{ b.fmt("--parts={d}", .{parts}), "--inline=300" });
-    const exe = b.addExecutable(.{ .name = "blaze-ladder", .root_module = b.createModule(.{ .target = target, .optimize = .safe, .link_libc = true }) });
+    const exe = b.addExecutable(.{ .name = name, .root_module = b.createModule(.{ .target = target, .optimize = .safe, .link_libc = true }) });
     exe.link_gc_sections = true;
     exe.stack_size = stack_bytes;
     for (0..parts) |i| {
         // The module names the processor's features itself.
         const cc = b.addSystemCommand(&.{ b.graph.zig_exe, "cc", "-O3", "-Wno-override-module", "-target", triple, "-c", "-o" });
         cc.setName(b.fmt("optimise part {d}", .{i}));
-        exe.root_module.addObjectFile(cc.addOutputFileArg(b.fmt("ladder{d}.o", .{i})));
+        exe.root_module.addObjectFile(cc.addOutputFileArg(b.fmt("{s}{d}.o", .{ name, i })));
         cc.addFileArg(dir.path(b, b.fmt("{d}.bc", .{i})));
     }
     return exe;
