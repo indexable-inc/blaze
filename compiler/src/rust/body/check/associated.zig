@@ -627,7 +627,11 @@ pub fn isValue(q: anytype, d: Def) bool {
     return q.kind(d) == .assoc_fn or q.kind(d) == .assoc_const;
 }
 
-/// Returns the arguments with the lifetimes that the source gives, at an expression or a pattern.
+fn refuse(c: anytype, at: anytype, code: @import("../typed.zig").Code, found: T, expected: T) anyerror {
+    return if (@TypeOf(at) == hir.Pat) c.report(c.b.pat_origins[@backingInt(at)], code, found, expected) else c.fault(at, code, found, expected);
+}
+
+/// Returns the arguments with the lifetimes that the source gives. `at` is the expression or the pattern that has them.
 pub fn explicit(c: anytype, at: anytype, def: Def, args: T, syntax: *const hir.Path.Args) anyerror!T {
     const g = try c.q.generics(def);
     const all = c.ts.items(args);
@@ -674,12 +678,6 @@ pub fn explicit(c: anytype, at: anytype, def: Def, args: T, syntax: *const hir.P
     }
     if (i != syntax.explicit.len) return refuse(c, at, .wrong_generic_count, .err, .err);
     return c.ts.list(raw);
-}
-
-/// `at` is an expression or a pattern.
-fn refuse(c: anytype, at: anytype, code: @import("../typed.zig").Code, left: T, right: T) anyerror {
-    if (@TypeOf(at) == Expr) return c.fault(at, code, left, right);
-    return c.report(c.b.pat_origins[@backingInt(at)], code, left, right);
 }
 
 fn constant(c: anytype, def: Def, expected: T) !T {

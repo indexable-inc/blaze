@@ -32,16 +32,22 @@ const Marks = struct {
     context: ids.Context,
     crate_keyword: ids.Context,
     dollar_crate: ids.Context,
-    // Contexts are numbered per crate: the template's owner, then the caller.
-    // Null when both are the same crate.
-    foreign: ?struct { from: []const ids.Def, to: *std.ArrayList(ids.Def) } = null,
+    /// Where a template with contexts of its own adds marks. Null: all its tokens get `context`.
+    layers: ?struct {
+        macro: ids.Def,
+        to: *std.ArrayList(ids.Mark),
+        /// A transparent macro's names are the caller's.
+        transparent: bool,
+        /// Contexts are numbered per crate: the marks of the template's crate, when it is another.
+        foreign: ?[]const ids.Mark,
+    } = null,
 };
 /// The tokens live in `keep` at their exact size. `a` is scratch.
 pub fn marked(keep: A, a: A, template: View, start: u32, end: u32, input: View, captures: matching.Captures, marks: Marks) Error!Tokens {
     if (start > end or end >= template.tokens.tags.len) return error.InvalidTemplate;
     var state: State = .{ .keep = keep, .a = a, .template = template, .input = input, .captures = captures, .marks = marks };
     try state.emit(start, end, 0, 0);
-    try state.append(.eof, .empty, state.mark(end));
+    try state.append(.eof, .empty, try state.mark(end));
     return .{
         .tags = try keep.dupe(Tag, state.rows.items(.tag)),
         .text = try keep.dupe(Symbol, state.rows.items(.text)),
@@ -51,7 +57,7 @@ pub fn marked(keep: A, a: A, template: View, start: u32, end: u32, input: View, 
 }
 
 const State = struct {
-    /// Outlives the expansion, as `marks.foreign.to` does.
+    /// Outlives the expansion, as `marks.layers.to` does.
     keep: A,
     a: A,
     template: View,
@@ -62,6 +68,8 @@ const State = struct {
     indices: [128]u32 = undefined,
     lengths: [128]u32 = undefined,
     last_bound: ids.Context = .root,
+    /// Written context to this expansion's.
+    layered: std.AutoHashMapUnmanaged(ids.Context, ids.Context) = .empty,
     // Even an expansion made entirely of ignore expressions must terminate cheaply.
     fuel: usize = 8 << 20,
 
@@ -74,27 +82,39 @@ const State = struct {
         try s.rows.append(s.a, .{ .tag = tag, .text = text, .origin = origin });
     }
 
-    fn mark(s: *State, i: u32) Tokens.Origin {
+    fn mark(s: *State, i: u32) Error!Tokens.Origin {
         var origin = s.template.origin(i);
-        origin.context = s.marks.context;
+        origin.context = try s.layer(origin.context);
         return origin;
+    }
+
+    fn layer(s: *State, written: ids.Context) Error!ids.Context {
+        const l = s.marks.layers orelse return s.marks.context;
+        if (written == .root or l.transparent) return s.marks.context;
+        const slot = try s.layered.getOrPut(s.a, written);
+        if (!slot.found_existing) {
+            try l.to.append(s.keep, .{ .macro = l.macro, .written = if (l.foreign == null) written else .root });
+            slot.value_ptr.* = @fromBackingInt(@as(u32, @intCast(l.to.items.len)));
+        }
+        return slot.value_ptr.*;
     }
 
     // A template written by another macro holds that macro's `$crate`, already
     // bound. It names the same crate however many expansions carry it.
     fn bound(s: *State, context: ids.Context) Error!ids.Context {
-        const foreign = s.marks.foreign orelse return context;
+        const l = s.marks.layers orelse return context;
+        const from = l.foreign orelse return context;
         const i = @backingInt(context) - 1;
-        if (i >= foreign.from.len) return error.InvalidTemplate;
-        const d = foreign.from[i];
-        if (s.last_bound != .root and foreign.to.items[@backingInt(s.last_bound) - 1] == d) return s.last_bound;
-        try foreign.to.append(s.keep, d);
-        s.last_bound = @fromBackingInt(@as(u32, @intCast(foreign.to.items.len)));
+        if (i >= from.len) return error.InvalidTemplate;
+        const d = from[i].macro;
+        if (s.last_bound != .root and l.to.items[@backingInt(s.last_bound) - 1].macro == d) return s.last_bound;
+        try l.to.append(s.keep, .{ .macro = d });
+        s.last_bound = @fromBackingInt(@as(u32, @intCast(l.to.items.len)));
         return s.last_bound;
     }
 
     fn literal(s: *State, i: u32) Error!void {
-        var origin = s.mark(i);
+        var origin = try s.mark(i);
         if (s.template.tokens.tags[i] == .kw_crate) {
             const written = s.template.origin(i).context;
             origin.context = if (written == .root) s.marks.crate_keyword else try s.bound(written);
@@ -129,7 +149,7 @@ const State = struct {
             switch (tags[i]) {
                 .dollar => try s.literal(i),
                 .kw_crate => {
-                    var origin = s.mark(i);
+                    var origin = try s.mark(i);
                     origin.context = s.marks.dollar_crate;
                     try s.append(.kw_crate, s.template.tokens.text[i], origin);
                 },
@@ -199,7 +219,7 @@ const State = struct {
         // A tt capture can relay a nonterminal through arbitrarily many calls.
         // Only the final syntax consumer can discard its forwarding delimiters.
         const grouped = grouping == .syntax or (grouping == .forward and forwarded);
-        var marker = s.mark(i);
+        var marker = try s.mark(i);
         marker.forward_only = grouping == .forward;
         if (grouped) try s.append(.open_none, .empty, marker);
         var k = start;
@@ -243,7 +263,7 @@ const State = struct {
     fn number(s: *State, i: u32, n: u32) Error!void {
         var buf: [10]u8 = undefined;
         const bytes = std.fmt.bufPrint(&buf, "{d}", .{n}) catch unreachable;
-        try s.append(.int_lit, try s.intern(bytes), s.mark(i));
+        try s.append(.int_lit, try s.intern(bytes), try s.mark(i));
     }
 
     fn level(s: *State, first: u32, end: u32) Error!u32 {
@@ -340,7 +360,7 @@ const State = struct {
         if (lexed.tokens.len != 2 or lexed.tokens.items(.len)[0] != bytes.items.len) return error.InvalidConcat;
         const tag: Tag = @fromBackingInt(@backingInt(lexed.tokens.items(.tag)[0]));
         if (!tt.ident(tag) or tag == .raw_ident) return error.InvalidConcat;
-        try s.append(tag, try s.intern(bytes.items), s.mark(open));
+        try s.append(tag, try s.intern(bytes.items), try s.mark(open));
     }
 };
 test "rust.names transcribe nested repetition, counts, identifier construction and contexts" {

@@ -7,6 +7,7 @@ const ty = @import("../types/ty.zig");
 const fold = @import("../types/fold.zig");
 const lo = @import("lower.zig");
 const Context = @import("context.zig").Context;
+const Said = @import("context.zig").Said;
 const Error = @import("../types/query.zig").Error;
 const Def = ids.Def;
 const Index = tree.Index;
@@ -79,10 +80,13 @@ pub fn args(q: anytype, d: Def, c: *Context, target: Def, arguments: Index, pref
         .paren_args => |a| {
             if (g.count() != supplied.len + 1 or !((try q.trait(target)).flags.paren_sugar)) return q.fail(d, "E0658");
             const inputs = try q.a.alloc(ty.Arg, a.inputs.len);
-            const initial = c.regions;
+            var said: Said = .{};
+            c.said = &said;
+            c.said_depth = 0;
             for (tr.list(a.inputs), inputs) |n, *arg| arg.* = .of(.ty, try lo.lower(q, d, c, n));
             c.input = false;
-            c.output = if (c.regions - initial == 1) try q.types.make(.{ .re_bound = .{ .index = initial, .depth = 0 } }) else null;
+            c.said = null;
+            c.output = said.output();
             const tuple = try q.types.make(.{ .tuple = .{ .elems = try q.types.list(inputs) } });
             const all = try q.a.alloc(ty.Arg, g.count());
             @memcpy(all[0..supplied.len], supplied);
@@ -164,21 +168,21 @@ pub fn traitRef(q: anytype, d: Def, c: *Context, n: Index, subject: ty.Ty) Error
     return makeRef(q, d, c, r.res.def, segments[segments.len - 1], subject);
 }
 
-/// `list` without the binder around it, whose lifetimes become erased: an item cannot say which they are,
-/// and a body infers them.
-fn unbound(q: anytype, d: Def, regions: u32, list: ty.List) Error!ty.List {
+/// `list` without the binder around it, whose lifetimes join another binder after its first `into`.
+/// Without one they become erased: an item cannot say which they are, and a body infers them.
+fn unbound(q: anytype, d: Def, regions: u32, list: ty.List, into: ?u32) Error!ty.List {
     if (regions == 0) return list;
-    const erased = try q.a.alloc(ty.Arg, regions);
-    defer q.a.free(erased);
-    @memset(erased, .of(.region, .re_erased));
-    return fold.open(q.types, list, try q.types.list(erased)) catch |e| switch (e) {
+    const opened = try q.a.alloc(ty.Arg, regions);
+    defer q.a.free(opened);
+    for (opened, 0..) |*r, i| r.* = .of(.region, if (into) |n| try q.types.make(.{ .re_bound = .{ .depth = 0, .index = n + @as(u32, @intCast(i)) } }) else .re_erased);
+    return fold.open(q.types, list, try q.types.list(opened)) catch |e| switch (e) {
         error.OutOfMemory => error.OutOfMemory,
         else => q.fail(d, "bound lifetimes of a trait"),
     };
 }
 
 /// Whether a lifetime of `list` is one that `unbound` erased.
-pub fn uninferred(q: anytype, d: Def, list: ty.List) Error!bool {
+fn uninferred(q: anytype, d: Def, list: ty.List) Error!bool {
     var walk: struct {
         ts: ty.Types,
         found: bool = false,
@@ -202,6 +206,11 @@ fn supertrait(q: anytype, tr: Def, pred: ty.Pred) Error!?@FieldType(ty.Kind, "is
 const Search = struct {
     name: ids.Symbol,
     found: ?TraitRef = null,
+    /// The lifetimes of the binder that a constraint is read under. A supertrait's `for<'a>` adds its own to it:
+    /// `T: S<X = u8>` with `S: for<'a> P<'a>` says `for<'a> <T as P<'a>>::X == u8`. Null erases them.
+    binder: ?u32 = null,
+    /// `binder` where the item was found.
+    under: u32 = 0,
     small: [8]u64 = undefined,
     used: usize = 0,
     spill: IdMap(u64, void) = .empty,
@@ -246,7 +255,10 @@ const Search = struct {
             const super = try supertrait(q, r.def, pred) orelse continue;
             // Not for the usual few supertraits, where it would cost more than it saves.
             if (s.used == s.small.len and !try s.leads(q, super.trait)) continue;
-            try s.visit(q, d, .{ .def = super.trait, .args = try subst(q, d, try unbound(q, d, super.regions, super.args), r.args) });
+            const outer = s.binder;
+            defer s.binder = outer;
+            if (outer) |n| s.binder = std.math.add(u32, n, super.regions) catch return q.gap(d, "supertrait expansion limit");
+            try s.visit(q, d, .{ .def = super.trait, .args = try subst(q, d, try unbound(q, d, super.regions, super.args, outer), r.args) });
         }
     }
 
@@ -255,6 +267,7 @@ const Search = struct {
             if (q.kind(item) != .assoc_type or q.name(item) != s.name) continue;
             if (s.found != null) return q.fail(d, "E0221");
             s.found = .{ .def = item, .args = r.args };
+            s.under = s.binder orelse 0;
             return true;
         }
         return false;
@@ -271,7 +284,19 @@ const Search = struct {
         try probe.visit(q, d, .{ .def = target, .args = try q.identity(target) });
         if (probe.found == null) return;
         const written = try traitRef(q, d, c, n, subject);
-        try s.visit(q, d, .{ .def = written.def, .args = try unbound(q, d, c.regions, written.args) });
+        // What a bound that contributes says of its items is part of the answer: `T: Iterator<Item = T::Item>` is a cycle.
+        const tr = &q.source(d).tree;
+        const segments = tr.list(tr.as(.path, n).segments);
+        const given = tr.as(.segment, segments[segments.len - 1]).args;
+        if (given != .none and tr.tag(given) == .angle_args) for (tr.list(tr.as(.angle_args, given).args)) |child| {
+            if (tr.tag(child) != .assoc_eq) continue;
+            const value = tr.as(.assoc_eq, child).value;
+            if (tr.tag(value) == .arg_const) continue;
+            var ctx = c.*;
+            ctx.object = .re_static;
+            _ = try lo.lower(q, d, &ctx, value);
+        };
+        try s.visit(q, d, .{ .def = written.def, .args = try unbound(q, d, c.regions, written.args, null) });
     }
 
     /// `binder`: of the `where` clause around the bounds.
@@ -296,6 +321,13 @@ pub fn member(q: anytype, d: Def, r: TraitRef, name: ids.Symbol) Error!TraitRef 
     var s: Search = .{ .name = name };
     try s.visit(q, d, r);
     return s.found orelse q.fail(d, "E0220");
+}
+
+/// The item under a binder of `binder` lifetimes, and how many the binder needs.
+pub fn constrained(q: anytype, d: Def, r: TraitRef, name: ids.Symbol, binder: u32) Error!struct { item: TraitRef, binder: u32 } {
+    var s: Search = .{ .name = name, .binder = binder };
+    try s.visit(q, d, r);
+    return .{ .item = s.found orelse return q.fail(d, "E0220"), .binder = s.under };
 }
 
 // Projection syntax can refer back to itself while instantiating a bound,
@@ -331,7 +363,7 @@ pub fn inferred(q: anytype, d: Def, subject: ty.Ty, name: ids.Symbol, self_owner
             for (try q.itemBounds(alias.def)) |pred| {
                 const p = q.types.get(pred);
                 if (p != .is_trait or p.is_trait.polarity == .negative) continue;
-                try s.visit(q, d, .{ .def = p.is_trait.trait, .args = try subst(q, d, try unbound(q, d, p.is_trait.regions, p.is_trait.args), alias.args) });
+                try s.visit(q, d, .{ .def = p.is_trait.trait, .args = try subst(q, d, try unbound(q, d, p.is_trait.regions, p.is_trait.args, null), alias.args) });
             }
         }
     }
@@ -342,7 +374,8 @@ pub fn inferred(q: anytype, d: Def, subject: ty.Ty, name: ids.Symbol, self_owner
             const i = try q.impl(item);
             try s.visit(q, d, .{ .def = i.trait.?.def, .args = try @import("../types/witness.zig").wrap(q.types, i.trait.?.args, i.self, item) });
         } else {
-            var ctx: Context = .{ .impl_region = @import("generics.zig").implSelfRegions(q, item) };
+            var header: u32 = @import("generics.zig").implSelfRegions(q, item);
+            var ctx: Context = .{ .impl_region = &header };
             try s.bound(q, item, &ctx, q.node(item).item_impl.trait, subject);
         }
         return s.found orelse q.fail(d, "E0220");

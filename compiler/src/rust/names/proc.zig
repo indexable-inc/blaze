@@ -125,7 +125,7 @@ pub fn judge(c: *Crate) !void {
 /// One call has one mark, however many tokens of its answer carry it.
 pub fn mark(c: *Crate, macro: Def) !ids.Context {
     if (c.contexts.items.len >= std.math.maxInt(u32)) return error.TooManyContexts;
-    try c.contexts.append(c.a, macro);
+    try c.contexts.append(c.a, .{ .macro = macro });
     return @fromBackingInt(@as(u32, @intCast(c.contexts.items.len)));
 }
 
@@ -407,7 +407,7 @@ pub const Fake = struct {
         const f: *Fake = @ptrCast(@alignCast(context));
         f.batches += 1;
         for (calls, answers) |call, *answer| {
-            try std.testing.expectEqual(call.macro, c.contexts.items[@backingInt(call.context) - 1]);
+            try std.testing.expectEqual(call.macro, c.contexts.items[@backingInt(call.context) - 1].macro);
             var text: std.ArrayList(u8) = .empty;
             if (call.args) |x| for (x.first..x.last) |i| try text.print(f.a, "{s} ", .{x.view.word(@intCast(i))});
             if (call.args != null) try text.appendSlice(f.a, "=>");
