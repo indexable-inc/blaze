@@ -8,13 +8,12 @@ const Origin = @import("../../body/hir.zig").Origin;
 const Def = @import("../../ids.zig").Def;
 const A = std.mem.Allocator;
 
-pub fn expand(a: A, ts: ty.Types, q: anytype, b: *const g.Body) !g.Body {
+pub fn expand(a: A, ts: ty.Types, q: anytype, cache: *types.solve.Cache, b: *const g.Body) !g.Body {
     if (b.phase != .lowered) return error.ExpectedLoweredDropGlue;
     for (b.blocks) |block| {
         if (block.terminator != .drop) continue;
         var table = types.infer.Table.init(a, ts);
-        var cache: types.solve.Cache = .{};
-        var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, &cache, .no_args);
+        var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, cache, .no_args);
         return apply(a, ts, &solver, b);
     }
     return b.*;
@@ -103,6 +102,12 @@ const Glue = struct {
         var p: Plan = .{};
         switch (s.ts.get(t)) {
             .prim, .arbitrary_int, .ref, .ptr, .fn_ptr, .fn_def, .foreign => {},
+            // A pattern restricts the values of a type, not its ownership.
+            .pattern => |v| {
+                const nested = try s.plan(solver, v.ty, depth + 1);
+                s.plans.getPtr(t).?.* = nested;
+                return nested;
+            },
             .alias => {
                 if (comptime !@hasDecl(@TypeOf(solver.*), "normalize")) return error.GapDropAlias;
                 var concrete = t;
@@ -582,7 +587,8 @@ test "rust.flow ordinary and default destructor receivers" {
     try q.buildIndex();
     const h = try rust.body.lower(a, &names, names.children(names.table.root)[0], symbols);
     const t = try rust.body.check(a, ts, &q, &h, .rust2024);
-    const result = try rust.flow.runWithItems(a, ts, &q, &h, &t, .unit, .rust2024, true);
+    var cache: rust.flow.Cache = .{};
+    const result = try rust.flow.runWithItems(a, ts, &q, &cache, &h, &t, .unit, .rust2024, true);
     try std.testing.expect(result == .body);
     var kinds: u8 = 0;
     for (result.body.blocks) |bb| {

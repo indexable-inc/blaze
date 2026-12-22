@@ -275,7 +275,8 @@ test "rust.flow format uses the resolved constructor per piece and borrows its i
     } };
     binary.* = .{ .format = &f };
     const checked = try rust.body.check(a, ts, &q, &h, .rust2024);
-    const out = try @import("../mod.zig").runWithItems(a, ts, &q, &h, &checked, .unit, .rust2024, true);
+    var cache: @import("../mod.zig").Cache = .{};
+    const out = try @import("../mod.zig").runWithItems(a, ts, &q, &cache, &h, &checked, .unit, .rust2024, true);
     try std.testing.expect(out == .body);
     var calls: usize = 0;
     for (out.body.blocks) |block| {

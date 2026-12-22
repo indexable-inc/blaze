@@ -304,7 +304,8 @@ test "rust.flow implicit dereference borrows through the trait method" {
     try q.buildIndex();
     const body = try rust.body.lower(a, &names, names.children(names.table.root)[0], symbols);
     const t = try rust.body.check(a, ts, &q, &body, .rust2024);
-    const result = try rust.flow.runWithItems(a, ts, &q, &body, &t, .prim(.u32), .rust2024, true);
+    var cache: rust.flow.Cache = .{};
+    const result = try rust.flow.runWithItems(a, ts, &q, &cache, &body, &t, .prim(.u32), .rust2024, true);
     try std.testing.expect(result == .body);
     const call = result.body.blocks[0].terminator.call;
     try std.testing.expectEqual(try method(ts, &q, .not), ts.get(call.callee.constant.ty).fn_def.def);
