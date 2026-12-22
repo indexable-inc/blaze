@@ -1363,6 +1363,27 @@ test "rust.flow a guard sees what a binding will move through a shared reference
     });
 }
 
+test "rust.flow a guard runs for each alternative that matches" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(p:(i32,i32))->i32 {match p{(x,_)|(_,x) if x>3=>x,_=>0}}", 0 },
+        .{ "fn f(p:(Own,Own))->Own {match p{(x,_)|(_,x) if x.0>3=>x,(a,_)=>a}} struct Own(i32);", 0 },
+        .{ "fn f(p:(Own,Own))->Own {match p{(x,_)|(_,x) if x.0>3=>{t(p.0); x},(a,_)=>a}} struct Own(i32); fn t(x:Own){}", 382 },
+        .{ "fn f(p:(Own,Own)) {match p{(x,_)|(_,x) if k(x)=>{},_=>{}}} struct Own(i32); fn k(x:Own)->bool{true}", 507 },
+        .{ "fn f(p:(i32,i32),o:Own) {match p{(x,_)|(_,x) if k(o)=>{},_=>{}}} struct Own(i32); fn k(x:Own)->bool{true}", 382 },
+        .{ "fn f(p:(O<i32>,O<i32>))->i32 {match p{(O::A(x)|O::B(x),O::A(y)|O::B(y)) if x>y=>x,_=>0}} enum O<T>{A(T),B(T),E}", 0 },
+        .{ "fn f(p:(O<&str>,i32))->&str {match p{(O::A(x)|O::B(x),1|2) if l(x)=>x,_=>\"\"}} enum O<T>{A(T),B(T),E} fn l(x:&str)->bool{true}", 0 },
+    });
+}
+
+test "rust.flow a parameter may be any pattern" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(ref s:Own,ref mut n:i32,x@(a,_):(i32,i32))->i32 {*n=x.1+a; s.0+*n} struct Own(i32);", 0 },
+        .{ "fn f(ref s:Own) {let y=s; t(*y);} struct Own(i32); fn t(x:Own){}", 507 },
+        .{ "fn f(ref s:Own)->&'static Own {s} struct Own(i32);", 515 },
+        .{ "fn f()->i32 {let g=|ref s:Own,x:i32| s.0+x; g(Own(1),2)} struct Own(i32);", 0 },
+    });
+}
+
 test "rust.flow a borrowed constant lives forever" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f()->&'static [i32] {const S:&[i32]=&[1,-2]; S}", 0 },
