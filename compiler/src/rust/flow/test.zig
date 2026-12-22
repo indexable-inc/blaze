@@ -378,6 +378,7 @@ test "rust.flow closure environment and captured loan lifetime" {
         .{ "fn f(x:i32)->&'static i32 {keep(&x)} fn keep(x:&i32)->&i32{x}", 515 },
         .{ "fn f(mut x:i32)->i32 {let p=pair(&x); x=1; p.0+x} fn pair(x:&i32)->(i32,i32){(*x,1)}", 0 },
         .{ "fn f(x:&i32)->i32 {x+2i32}", 0 },
+        .{ "fn f(x:&[i32])->i32 {match x { [a,..,b]=>*a+*b, [a]=>*a, []=>0 }}", 0 },
         .{ "fn f<T>(x:T)->T {x}", 0 },
         .{ "fn f<T>(x:T)->(T,T) {(x,x)}", 382 },
         .{ "fn f(x:bool)->R {R{b:x,a:1}} struct R{a:i32,b:bool}", 0 },
