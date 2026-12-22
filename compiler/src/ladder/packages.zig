@@ -98,7 +98,7 @@ const temporary = "TMPDIR";
 /// in the last run is built alone, so that the others are not built twice. `steady` becomes false when a second build
 /// of what builds gives other bytes; null asks for no second build. That takes two minutes, most of them for the
 /// library, so a program that is alone among others has none: the next run builds it with the rest.
-pub fn run(gpa: A, io: Io, lib: *const Library, oracles: rustc.Oracles, programs: []const Program, panic: Panic, pool: *WorkPool, steady: ?*bool, w: *Io.Writer) !usize {
+pub fn run(gpa: A, io: Io, lib: *Library, oracles: rustc.Oracles, programs: []const Program, panic: Panic, pool: *WorkPool, steady: ?*bool, w: *Io.Writer) !usize {
     var fine: std.ArrayList(Program) = .empty;
     defer fine.deinit(gpa);
     var matched: usize = 0;
@@ -138,7 +138,7 @@ fn batches(a: A, programs: []const Program) ![]const []const Program {
 
 /// One that stops the build of all is built alone, for its reasons, and the others are built without it.
 /// Where no place in one is named, the set is halved instead.
-fn group(gpa: A, io: Io, lib: *const Library, oracles: rustc.Oracles, programs: []const Program, panic: Panic, pool: *WorkPool, steady: ?*bool, w: *Io.Writer) !usize {
+fn group(gpa: A, io: Io, lib: *Library, oracles: rustc.Oracles, programs: []const Program, panic: Panic, pool: *WorkPool, steady: ?*bool, w: *Io.Writer) !usize {
     if (programs.len == 0) return 0;
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
@@ -212,7 +212,7 @@ fn module(a: A, app: S, p: Program) !S {
 }
 
 /// Null after `w` says why the package cannot be built and `stops` the programs that a named place is in.
-fn together(a: A, io: Io, lib: *const Library, oracles: rustc.Oracles, programs: []const Program, panic: Panic, pool: *WorkPool, steady: ?*bool, w: *Io.Writer, stops: []bool) !?usize {
+fn together(a: A, io: Io, lib: *Library, oracles: rustc.Oracles, programs: []const Program, panic: Panic, pool: *WorkPool, steady: ?*bool, w: *Io.Writer, stops: []bool) !?usize {
     const cwd = Io.Dir.cwd();
     const top = try rustc.scratchDir(a, io);
     defer cwd.deleteTree(io, top) catch |err| std.log.err("remove {s}: {t}", .{ top, err });
@@ -222,6 +222,11 @@ fn together(a: A, io: Io, lib: *const Library, oracles: rustc.Oracles, programs:
     try cwd.writeFile(io, .{ .sub_path = try join(a, &.{ app, "Cargo.toml" }), .data = text.manifest });
     try cwd.writeFile(io, .{ .sub_path = try join(a, &.{ app, "src", "main.rs" }), .data = text.main });
     for (programs, text.modules) |p, source| try cwd.writeFile(io, .{ .sub_path = try module(a, app, p), .data = source });
+    // As after `blaze build`, the next build has what this one found out.
+    defer {
+        commands.keep(lib, w);
+        lib.leave();
+    }
     const made = try commands.make(a, io, try commands.userHome(), lib, .{ .dir = app }, pool, w);
     if (made.status != 0) {
         const plan = made.plan orelse return null;

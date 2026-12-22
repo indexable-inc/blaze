@@ -90,7 +90,7 @@ pub fn save(p: Place, below: library_names.Image, strange: *?anyerror, backing: 
     defer dir.close(p.io);
     var buf: Place.Name = .{};
     const size = try Image.save(Above{ .bodies = true }, strange, below.memory, backing, p.io, dir, p.name(&buf), p.key, &root, expected);
-    try library_names.prune(p.io, dir, ".library", library_names.usual_kept);
+    try library_names.trim(backing, p.io, dir, ".library", library_names.room);
     return size;
 }
 

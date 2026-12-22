@@ -18,9 +18,9 @@ const Io = std.Io;
 const A = std.mem.Allocator;
 const S = []const u8;
 
-/// Newest first, of the names and of the library's answers. More than one compiler and target share a home, and each
-/// image is large.
-pub const usual_kept = 2;
+/// Bytes for the images of one kind. Each compiler and target has its own, and every checkout on the machine that is
+/// at work has another compiler: with room for two images, ten checkouts remove each other's all day.
+pub const room = 6 << 30;
 
 pub const Root = struct {
     symbols: *names.Symbols,
@@ -155,7 +155,7 @@ pub const Place = struct {
         var buf: Name = .{};
         const root: Root = .{ .symbols = r.front.symbols, .uses = r.uses, .crates = r.front.crates.items };
         _ = try Image.save({}, strange, &.{}, backing, p.io, dir, p.name(&buf), p.key, &root, if (builtin.is_test) 0 else 192 << 20);
-        try prune(p.io, dir, ".names", usual_kept);
+        try trim(backing, p.io, dir, ".names", room);
     }
 };
 
@@ -205,29 +205,42 @@ pub fn temporary(name: S) bool {
     return true;
 }
 
-/// Keeps the newest `kept` images of one kind, and removes the files that killed builds left.
-pub fn prune(io: Io, dir: Io.Dir, kind: S, comptime kept: usize) !void {
-    const today = Io.Clock.real.now(io).nanoseconds;
-    var times: [kept]i96 = @splat(std.math.minInt(i96));
-    for (0..2) |round| {
-        var it = dir.iterate();
-        while (try it.next(io)) |entry| {
-            const left = round == 0 and temporary(entry.name);
-            if (!left and !std.mem.endsWith(u8, entry.name, kind)) continue;
-            // Another build can remove it first.
-            const stat = dir.statFile(io, entry.name, .{}) catch |err| if (err == error.FileNotFound) continue else return err;
-            const time = stat.mtime.nanoseconds;
-            if (left) {
-                // A younger one can belong to a build that still writes it.
-                if (today - time > std.time.ns_per_hour) dir.deleteFile(io, entry.name) catch |err| if (err != error.FileNotFound) return err;
-            } else if (round == 0) {
-                const oldest = std.mem.findMin(i96, &times);
-                times[oldest] = @max(times[oldest], time);
-            } else if (time < std.mem.min(i96, &times)) {
-                var seal: [256]u8 = undefined;
-                for ([_]S{ entry.name, try std.fmt.bufPrint(&seal, "{s}.seal", .{entry.name}) }) |old| dir.deleteFile(io, old) catch |err| if (err != error.FileNotFound) return err;
-            }
+/// Keeps the newest images of one kind that fit in `bytes`, and at least one, and removes the files that killed builds
+/// left.
+pub fn trim(backing: A, io: Io, dir: Io.Dir, kind: S, bytes: u64) !void {
+    var arena = std.heap.ArenaAllocator.init(backing);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Old = struct {
+        name: S,
+        size: u64,
+        time: i96,
+        fn newer(_: void, x: @This(), y: @This()) bool {
+            return x.time > y.time;
         }
+    };
+    const today = Io.Clock.real.now(io).nanoseconds;
+    var found: std.ArrayList(Old) = .empty;
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        const left = temporary(entry.name);
+        if (!left and !std.mem.endsWith(u8, entry.name, kind)) continue;
+        // Another build can remove it first.
+        const stat = dir.statFile(io, entry.name, .{}) catch |err| if (err == error.FileNotFound) continue else return err;
+        const time = stat.mtime.nanoseconds;
+        if (!left) {
+            try found.append(a, .{ .name = try a.dupe(u8, entry.name), .size = stat.size, .time = time });
+        } else if (today - time > std.time.ns_per_hour) {
+            // A younger one can belong to a build that still writes it.
+            dir.deleteFile(io, entry.name) catch |err| if (err != error.FileNotFound) return err;
+        }
+    }
+    std.mem.sort(Old, found.items, {}, Old.newer);
+    var used: u64 = 0;
+    for (found.items, 0..) |x, i| {
+        used +|= x.size;
+        if (i == 0 or used <= bytes) continue;
+        for ([_]S{ x.name, try std.fmt.allocPrint(a, "{s}.seal", .{x.name}) }) |old| dir.deleteFile(io, old) catch |err| if (err != error.FileNotFound) return err;
     }
 }
 
@@ -292,7 +305,7 @@ test "rust.mono old images of the library are removed" {
     for (0..7) |i| {
         var name: [16]u8 = undefined;
         const file = try std.fmt.bufPrint(&name, "{d}.library", .{i});
-        try tmp.dir.writeFile(t.io, .{ .sub_path = file, .data = "" });
+        try tmp.dir.writeFile(t.io, .{ .sub_path = file, .data = "1234" });
         try tmp.dir.setTimestamps(t.io, file, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = @as(i96, @intCast((i * 5) % 7)) * std.time.ns_per_s } } });
     }
     const today = Io.Clock.real.now(t.io).nanoseconds;
@@ -305,7 +318,7 @@ test "rust.mono old images of the library are removed" {
         try tmp.dir.writeFile(t.io, .{ .sub_path = x[0], .data = "" });
         try tmp.dir.setTimestamps(t.io, x[0], .{ .modify_timestamp = .{ .new = .{ .nanoseconds = today - x[1] * std.time.ns_per_min } } });
     }
-    try prune(t.io, tmp.dir, ".library", 2);
+    try trim(t.allocator, t.io, tmp.dir, ".library", 11);
     for (rest) |x| if (x[2]) try tmp.dir.access(t.io, x[0], .{}) else try t.expectError(error.FileNotFound, tmp.dir.access(t.io, x[0], .{}));
     // The times of the images are 0 5 3 1 6 4 2.
     for (0..7) |i| {
@@ -313,4 +326,8 @@ test "rust.mono old images of the library are removed" {
         const file = try std.fmt.bufPrint(&name, "{d}.library", .{i});
         if (i == 1 or i == 4) try tmp.dir.access(t.io, file, .{}) else try t.expectError(error.FileNotFound, tmp.dir.access(t.io, file, .{}));
     }
+    // The newest is there even when it alone is too large.
+    try trim(t.allocator, t.io, tmp.dir, ".library", 1);
+    try tmp.dir.access(t.io, "4.library", .{});
+    try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "1.library", .{}));
 }

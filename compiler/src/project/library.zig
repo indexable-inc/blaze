@@ -193,14 +193,20 @@ pub const Library = struct {
         return size;
     }
 
-    /// One library is open at a time. A process that ends anyway saves itself the time that this takes.
-    pub fn close(l: *Library) void {
-        const dismiss = @import("../rust/body/mod.zig").stored.dismiss;
+    /// Lets go of the dependencies of the last program. They can be in the memory of its build, which ends first.
+    pub fn leave(l: *Library) void {
         if (l.dependencies) |*d| {
-            dismiss(d.db);
+            @import("../rust/body/mod.zig").stored.dismiss(d.db);
             d.bodies.close();
             if (d.image) |x| x.close();
         }
+        l.dependencies = null;
+    }
+
+    /// One library is open at a time. A process that ends anyway saves itself the time that this takes.
+    pub fn close(l: *Library) void {
+        const dismiss = @import("../rust/body/mod.zig").stored.dismiss;
+        l.leave();
         if (l.db) |db| dismiss(db);
         l.front.lane.deinit();
         if (l.image) |x| x.close();
