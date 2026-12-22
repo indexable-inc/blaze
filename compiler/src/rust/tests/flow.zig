@@ -1885,6 +1885,13 @@ test "rust.flow a branch on a constant owes what the constant asks for" {
     });
 }
 
+test "rust.flow nested combinators cost one proof each" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a>(z:&'a u8)->&'a u8{go(mp(mp(mp(mp(mp(mp(mp(mp(mp(mp(mp(mp(St(z),|x:&'a u8|{let y=z; x}),|x:&'a u8|{let y=z; x}),|x:&'a u8|{let y=z; x}),|x:&'a u8|{let y=z; x}),|x:&'a u8|{let y=z; x}),|x:&'a u8|{let y=z; x}),|x:&'a u8|{let y=z; x}),|x:&'a u8|{let y=z; x}),|x:&'a u8|{let y=z; x}),|x:&'a u8|{let y=z; x}),|x:&'a u8|{let y=z; x}),|x:&'a u8|{let y=z; x}))} trait Fu{type O;} struct St<T>(T); impl<T> Fu for St<T>{type O=T;} trait Ca<A>{type R;} impl<A,F,Q> Ca<A> for F where F:FnOnce(A)->Q{type R=Q;} struct Mp<A,F>(A,F); impl<A:Fu,F,Q> Fu for Mp<A,F> where F:Ca<A::O,R=Q>{type O=Q;} fn mp<A:Fu,F>(a:A,f:F)->Mp<A,F> where F:Ca<A::O>{Mp(a,f)} fn go<A:Fu>(a:A)->A::O{loop{}}", 0 },
+        .{ "fn f<'a,'b>(z:&'a u8)->&'b u8{go(mp(mp(mp(mp(mp(mp(mp(mp(mp(mp(mp(mp(St(z),|x:&'a u8|{let y=z; x}),|x:&'a u8|{let y=z; x}),|x:&'a u8|{let y=z; x}),|x:&'a u8|{let y=z; x}),|x:&'a u8|{let y=z; x}),|x:&'a u8|{let y=z; x}),|x:&'a u8|{let y=z; x}),|x:&'a u8|{let y=z; x}),|x:&'a u8|{let y=z; x}),|x:&'a u8|{let y=z; x}),|x:&'a u8|{let y=z; x}),|x:&'a u8|{let y=z; x}))} trait Fu{type O;} struct St<T>(T); impl<T> Fu for St<T>{type O=T;} trait Ca<A>{type R;} impl<A,F,Q> Ca<A> for F where F:FnOnce(A)->Q{type R=Q;} struct Mp<A,F>(A,F); impl<A:Fu,F,Q> Fu for Mp<A,F> where F:Ca<A::O,R=Q>{type O=Q;} fn mp<A:Fu,F>(a:A,f:F)->Mp<A,F> where F:Ca<A::O>{Mp(a,f)} fn go<A:Fu>(a:A)->A::O{loop{}}", 1 },
+    });
+}
+
 test "rust.flow a borrowed constant lives forever" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f()->&'static [i32] {const S:&[i32]=&[1,-2]; S}", 0 },

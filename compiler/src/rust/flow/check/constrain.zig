@@ -1095,14 +1095,107 @@ pub fn Constraints(comptime Q: type) type {
                 try s.lose(&.{args});
                 return null;
             }
-            const params = try s.land(erased, .fresh);
             const imp = try s.q.impl(inst.def);
+            const params = try s.parameters(inst.def, imp.trait.?.args, args, erased);
             const header = try s.land(try fold.subst(s.ts, imp.trait.?.args, params), .unknown);
             try s.lists(header, args, .exact, header, args, 0);
             if (s.paid) |paid| try paid.put(s.a, .{ .def = inst.def, .need = .header, .args = try s.erase(params) }, {});
             try s.demand(inst.def, params, depth + 1);
             return .{ .def = inst.def, .args = params };
         }
+
+        /// The arguments of an impl's parameters that the goal fixes, or the value of a projection in a
+        /// bound: `F: Fn(A) -> R` gives `R`. New nodes that equal them say the same, but then no two
+        /// proofs of one goal have the same terms, and nested futures take exponential time.
+        fn parameters(s: *S, def: Def, header: T, given: T, erased: T) !T {
+            const wanted = s.ts.items(erased);
+            var fit: Fit = .{ .s = s, .erased = wanted, .found = try s.a.alloc(?Arg, wanted.len) };
+            for (fit.found, wanted) |*slot, arg| {
+                slot.* = if (try s.quiet(arg.term())) arg else null;
+                fit.missing += @intFromBool(slot.* == null);
+            }
+            try fit.pair(header, given, 0);
+            const preds = if (fit.missing == 0) &.{} else try s.q.predicates(def);
+            var before = fit.missing + 1;
+            while (fit.missing != 0 and fit.missing < before) {
+                before = fit.missing;
+                for (preds) |pred| if (s.ts.tag(pred) == .is_projection) {
+                    const p = s.ts.get(pred).is_projection;
+                    if (p.regions != 0 or p.term.sort != .ty or try fit.lacks(p.term.term()) == 0 or try fit.lacks(p.args) != 0) continue;
+                    const known = try s.a.dupe(Arg, wanted);
+                    for (known, fit.found) |*arg, slot| arg.* = slot orelse arg.*;
+                    const of = try s.land(try fold.subst(s.ts, p.args, try s.ts.list(known)), .unknown);
+                    try fit.pair(p.term.term(), try s.project(try s.ts.make(.{ .alias = .{ .kind = .projection, .def = p.def, .args = of } })), 0);
+                };
+            }
+            const out = try s.a.dupe(Arg, wanted);
+            for (out, fit.found) |*arg, slot| arg.* = slot orelse .of(arg.sort, try s.land(arg.term(), .fresh));
+            return s.ts.list(out);
+        }
+        const Fit = struct {
+            s: *S,
+            erased: []const Arg,
+            found: []?Arg,
+            missing: usize = 0,
+
+            fn index(k: ty.Kind) ?u32 {
+                return switch (k) {
+                    inline .param, .re_param, .ct_param => |v| v.index,
+                    else => null,
+                };
+            }
+            fn pair(w: *Fit, pattern: T, value_: T, above: usize) anyerror!void {
+                const s = w.s;
+                if (w.missing == 0 or above == 128 or !s.ts.flags(pattern).has_param or s.ts.flags(value_).outer != 0) return;
+                const p = s.ts.get(pattern);
+                if (index(p)) |i| {
+                    if (w.found[i] != null or try s.erase(value_) != w.erased[i].term()) return;
+                    w.found[i] = .of(w.erased[i].sort, value_);
+                    w.missing -= 1;
+                    return;
+                }
+                const k = s.ts.get(value_);
+                // What a projection is made of does not follow from it.
+                if (p == .alias or std.meta.activeTag(p) != std.meta.activeTag(k)) return;
+                switch (p) {
+                    .list, .prim => {},
+                    inline else => |v| if (@hasField(@TypeOf(v), "regions") and v.regions != 0) return,
+                }
+                var x: Kids = .{ .a = s.a };
+                var y: Kids = .{ .a = s.a };
+                _ = try fold.mapChildren(s.ts, pattern, &x);
+                _ = try fold.mapChildren(s.ts, value_, &y);
+                if (x.list.items.len != y.list.items.len) return;
+                for (x.list.items, y.list.items) |a, b| try w.pair(a, b, above + 1);
+            }
+            /// How many parameters in a term have no argument yet.
+            fn lacks(w: *Fit, t: T) !usize {
+                var names: Names = .{ .w = w };
+                _ = try names.visit(t);
+                return names.count;
+            }
+            const Names = struct {
+                w: *Fit,
+                count: usize = 0,
+                pub fn visit(n: *Names, t: T) anyerror!T {
+                    const ts = n.w.s.ts;
+                    if (!ts.flags(t).has_param) return t;
+                    if (index(ts.get(t))) |i| {
+                        n.count += @intFromBool(n.w.found[i] == null);
+                        return t;
+                    }
+                    return fold.mapChildren(ts, t, n);
+                }
+            };
+            const Kids = struct {
+                a: std.mem.Allocator,
+                list: std.ArrayList(T) = .empty,
+                pub fn visit(w: *Kids, t: T) anyerror!T {
+                    try w.list.append(w.a, t);
+                    return t;
+                }
+            };
+        };
 
         /// The solver may have found an impl for what the owner's bounds say too.
         /// Whoever proved the bound proved what that impl asks.
