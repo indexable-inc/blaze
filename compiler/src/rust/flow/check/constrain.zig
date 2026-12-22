@@ -1425,7 +1425,7 @@ pub fn Constraints(comptime Q: type) type {
             };
             // A bound hides every impl, as it does in the solver's `rigid`: the projection is a type of its own.
             const bare = s.ts.flags(try s.erase(header));
-            if (bare.has_param or bare.has_alias) switch (try s.find(s.env, .is_trait, tr, try s.erase(header))) {
+            if (bare.has_param or bare.has_alias) for (0..2) |i| switch (try s.find(if (i == 0) s.env else if (s.ts.tag(self) == .alias) try s.own(self) else &.{}, .is_trait, tr, try s.erase(header))) {
                 .one => |p| {
                     try s.equate(s.ts.get(p).is_trait.args, header);
                     return t;
@@ -2075,8 +2075,21 @@ pub fn Constraints(comptime Q: type) type {
                 list.items[n] = s.ts.get(p).outlives_ty.region;
                 n += 1;
             };
-            try s.lasting.put(s.a, t, list.items[0..n]);
-            return list.items[0..n];
+            list.items.len = n;
+            // `impl Tr<Out: 'a>` says it of its `Out`.
+            if (v.kind == .projection) {
+                const base = s.ts.items(v.args)[0];
+                if (base.sort == .ty and s.ts.tag(base.term()) == .alias) {
+                    const b = s.ts.get(base.term()).alias;
+                    const base_args = try query.front(s.q, s.ts, b.def, b.args);
+                    for (try s.q.itemBounds(b.def)) |p| if (s.ts.tag(p) == .outlives_ty) if (try s.longest(try fold.subst(s.ts, p, base_args))) |bound| {
+                        const x = s.ts.get(bound).outlives_ty;
+                        if (try s.land(x.ty, .unknown) == t) try list.append(s.a, x.region);
+                    };
+                }
+            }
+            try s.lasting.put(s.a, t, list.items);
+            return list.items;
         }
 
         /// The caller proved that `t` outlives `r`, so each part of it does.
