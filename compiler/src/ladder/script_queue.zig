@@ -61,7 +61,13 @@ pub const Queue = struct {
         @memset(only, false);
         for (units, need, 0..) |unit, wanted, i| {
             if (!wanted) continue;
-            ids[i] = try planner.next(unit, ids[0..i], if (unit.build_script) |script| ids[script] else null);
+            ids[i] = planner.next(unit, ids[0..i], if (unit.build_script) |script| ids[script] else null) catch |err| {
+                if (err == error.OutOfMemory) return err;
+                // Such as a script that the package names and does not contain. It costs this root alone.
+                try q.w.print("not planned {s}: {s}: {t}\n", .{ std.fs.path.basename(root), unit.root, err });
+                q.unplanned += 1;
+                return;
+            };
             if (unit.target.kind != .build and !(macros and unit.target.kind == .proc_macro)) continue;
             const g = try q.items.getOrPut(q.a, ids[i]);
             task[i] = @intCast(g.index);
