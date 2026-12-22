@@ -26,6 +26,7 @@ const fold = types.fold;
 const Body = cfg.Body;
 const adapters = @import("dispatch.zig");
 const intrinsics = @import("intrinsics.zig");
+const assembly = @import("assembly.zig");
 const calls = code.calls;
 const unrolling = @import("expand.zig");
 const places = @import("../code/places.zig");
@@ -67,7 +68,7 @@ pub const Product = struct {
     bytes: u64 = 0,
 };
 
-const Job = struct { forward: ??T = null, bounds: ?ssa.FnId = null, shim: ?ssa.FnId = null, assertions: ?*const adapters.Assertions = null, external: ?u32 = null, foreign: T = .err, key: T, depth: u32, body: Body = undefined, c: bool, failure: ?anyerror = null };
+const Job = struct { forward: ??T = null, bounds: ?ssa.FnId = null, shim: ?ssa.FnId = null, assertions: ?*const adapters.Assertions = null, external: ?u32 = null, machine: ?*const ssa.Machine = null, foreign: T = .err, key: T, depth: u32, body: Body = undefined, c: bool, failure: ?anyerror = null };
 const Checked = struct {
     h: hir.Body,
     t: typed_tree.Typed,
@@ -189,6 +190,7 @@ pub const Queue = struct {
     locations: @import("locations.zig").Locations = .{},
     dispatch: adapters.Dispatch = .{},
     closures: adapters.Family = .{},
+    assembled: assembly.Known = .empty,
     routines: soft.Routines = .{},
     /// Null while the body is being checked. A constant inside it re-enters
     /// `graph` and may grow this map, so a finished body has its own address.
@@ -304,7 +306,7 @@ pub const Queue = struct {
         return code.evaluator.image(self.scratch, self.ts, &g, &program.bodies, 1000000, .{ .source = .{ .context = &program, .load = Program.load }, .pool = &self.pool, .table = &self.records, .vtables = &self.dispatch.vtables, .intrinsics = &self.dispatch.intrinsics }, &self.pool);
     }
 
-    fn evaluate(self: *Queue, key: Item) anyerror!void {
+    pub fn evaluate(self: *Queue, key: Item) anyerror!void {
         if (self.pool.items.contains(key)) return;
         errdefer if (self.out.constant == Def.none) {
             self.out.constant = key.def;
@@ -341,7 +343,7 @@ pub const Queue = struct {
         try self.pool.item(key, try self.represent(inner.locals[0].ty, key.args), image);
     }
 
-    fn bind(self: *Queue, d: Def, depth: u32) anyerror!void {
+    pub fn bind(self: *Queue, d: Def, depth: u32) anyerror!void {
         const thread = has(self.q, d, "thread_local");
         if (thread and self.program != null) return error.ThreadLocalInConstant;
         if (has(self.q, d, "linkage")) return error.GapLinkage;
@@ -744,6 +746,7 @@ pub const Queue = struct {
         try @import("coerce.zig").structs(self, &rewrite, depth);
         for (blocks, 0..) |*block, i| {
             if (block.terminator != .call) continue;
+            if (self.program == null) try assembly.call(self, &rewrite, i, args, depth);
             const rule = try self.dispatch.rule(self, block.terminator.call.callee) orelse continue;
             if (rule == .symbol) continue;
             if (try intrinsics.machine(self, rule, block.terminator.call.callee.constant.ty) == null) try rewrite.call(self, i, rule);
@@ -842,7 +845,7 @@ pub const Queue = struct {
                 },
                 .static => |d| try self.bind(d, depth),
                 .bytes => |lit| try self.hold(lit),
-                .term, .zero_sized => {},
+                .term, .zero_sized, .assembly => {},
             }
             // Functions lower in parallel and cannot add data.
             if (self.program == null) {
@@ -888,6 +891,7 @@ pub const Queue = struct {
 
     fn lower(self: *Queue, i: usize, a: A) !ssa.Function {
         const job = self.jobs.items[i];
+        if (job.machine) |m| return assembly.lower(a, self.ts, m, self.ids.get(job.key).?.signature);
         if (job.bounds) |target| return adapters.bounds(a, target, self.ids.get(job.key).?.location);
         const opts = self.options(job);
         if (job.forward) |to| return adapters.forward(a, self.ts, self.ids.get(job.key).?.signature, job.c, if (to) |target| self.ids.get(target).? else null, opts);
@@ -904,7 +908,7 @@ pub const Queue = struct {
 
     fn prepare(self: *Queue, i: usize) !void {
         const job = self.jobs.items[i];
-        if (job.external == null and job.bounds == null and job.shim == null and job.forward == null) {
+        if (job.external == null and job.machine == null and job.bounds == null and job.shim == null and job.forward == null) {
             const f = self.ts.get(job.key).fn_def;
             self.out.at = f.def;
             self.edges = if (self.panic == .abort) .none else if (try self.quiet(job.key)) .end else .kept;
@@ -1040,7 +1044,7 @@ pub const Queue = struct {
                 if (job.failure) |err| {
                     const d = self.ts.get(self.jobs.items[job.bounds orelse idx].key).fn_def.def;
                     try coverage.failed(self, self.q.faults.items.len, d, err);
-                } else try coverage.done.append(self.a, self.ts.get(job.key).fn_def.def);
+                } else if (job.machine == null) try coverage.done.append(self.a, self.ts.get(job.key).fn_def.def);
             }
         }
     }

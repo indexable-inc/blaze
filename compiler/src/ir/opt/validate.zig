@@ -77,6 +77,14 @@ pub fn validateFunc(allocator: Allocator, func: *const Function, module_opt: ?*c
 pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module_opt: ?*const Module) ValidateError!void {
     const n_insts = func.insts.len;
     const n_blocks = func.blocks.items.len;
+    if (func.machine) |m| {
+        if (n_blocks != 0 or n_insts != 0 or m.code.len == 0) return error.EmptyFunction;
+        for (m.refs) |*r| {
+            if (@as(usize, r.at) + 4 > m.code.len) return error.OperandOutOfBounds;
+            if (module_opt) |module| if (r.target()) |id| if (id.* >= module.functions.items.len) return error.InvalidCallTarget;
+        }
+        return;
+    }
     if (n_blocks == 0 or n_insts == 0) return error.EmptyFunction;
 
     const ops = func.insts.items(.op);

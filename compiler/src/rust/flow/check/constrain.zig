@@ -1392,7 +1392,7 @@ pub fn Constraints(comptime Q: type) type {
                     },
                     else => {},
                 },
-                .term, .bytes => {},
+                .term, .bytes, .assembly => {},
                 .static => |def| try s.address(def, t),
                 .item => |v| if (v.promoted) |index| {
                     try s.sub(try s.promoted(index), t);
@@ -1960,7 +1960,7 @@ pub fn Constraints(comptime Q: type) type {
                         if (s.b.args != 0 and try s.erase(into) == try s.erase(first)) try s.equate(first, into) else try s.lose(&.{into});
                     },
                     // The assembler sees pointers only.
-                    .asm_, .goto, .switch_int, .return_, .unwind_resume, .unwind_terminate, .unreachable_, .assert, .drop, .false_edge, .false_unwind => {},
+                    .goto, .switch_int, .return_, .unwind_resume, .unwind_terminate, .unreachable_, .assert, .drop, .false_edge, .false_unwind => {},
                 }
             }
         }

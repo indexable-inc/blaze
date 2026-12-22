@@ -54,6 +54,7 @@ const Builder = struct {
     projections: List(g.Projection) = .empty,
     operands: List(g.Operand) = .empty,
     targets: List(g.Target) = .empty,
+    asms: std.ArrayList(g.Asm) = .empty,
     active: List(g.Local) = .empty,
     /// Block tails being lowered whose temporaries outlive locals with a destructor: where the tail begins.
     tails: List(usize) = .empty,
@@ -717,7 +718,7 @@ const Builder = struct {
             },
             .assign_pat => return error.GapAssignmentPattern,
             .become_ => return error.GapTailCall,
-            .asm_ => return error.GapAssembly,
+            .asm_ => |v| try @import("assembly.zig").emit(s, v, d, o),
             .format => try @import("format.zig").emit(s, i, d),
             // The sum of one call for each field on the path.
             .offset_of => {
@@ -794,5 +795,5 @@ pub fn inner(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, outp
     s.finish(.return_, o);
     try s.fill();
     if (env) |v| try v.rewrite(&s);
-    return .{ .phase = .built, .owner = h.owner, .args = @intCast(h.params.len + offset + facts.captured.len + @intFromBool(s.context != null)), .locals = s.locals.items, .blocks = s.blocks.items, .statements = s.statements.items, .statement_origins = s.origins.items, .projections = s.projections.items, .operands = s.operands.items, .targets = s.targets.items, .promoted = try s.promotions.finish(s.annotations.written.items), .asms = &.{}, .annotations = s.annotations.types.items, .written = s.annotations.written.items };
+    return .{ .phase = .built, .owner = h.owner, .args = @intCast(h.params.len + offset + facts.captured.len + @intFromBool(s.context != null)), .locals = s.locals.items, .blocks = s.blocks.items, .statements = s.statements.items, .statement_origins = s.origins.items, .projections = s.projections.items, .operands = s.operands.items, .targets = s.targets.items, .promoted = try s.promotions.finish(s.annotations.written.items), .asms = s.asms.items, .annotations = s.annotations.types.items, .written = s.annotations.written.items };
 }

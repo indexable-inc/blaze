@@ -17,14 +17,17 @@ comptime {
     _ = @import("cli/worker/client.zig");
     _ = @import("cli/worker/image.zig");
     _ = @import("cli/worker/protocol.zig");
+    _ = @import("codegen/aarch64/asm.zig");
     _ = @import("codegen/aarch64/enc.zig");
     _ = @import("codegen/aarch64/module.zig");
     _ = @import("codegen/aarch64/tests.zig");
     _ = @import("codegen/aarch64/tests/allocation.zig");
     _ = @import("codegen/aarch64/tests/extensions.zig");
     _ = @import("codegen/aarch64/tests/peephole.zig");
+    _ = @import("codegen/assembler.zig");
     _ = @import("codegen/elf64.zig");
     _ = @import("codegen/executable_memory.zig");
+    _ = @import("codegen/inline_asm.zig");
     _ = @import("codegen/macho.zig");
     _ = @import("codegen/macho_layout.zig");
     _ = @import("codegen/pe_coff_tests.zig");
@@ -32,6 +35,7 @@ comptime {
     _ = @import("codegen/regalloc_check_test.zig");
     _ = @import("codegen/regalloc_decode_test.zig");
     _ = @import("codegen/x86_64.zig");
+    _ = @import("codegen/x86_64/asm.zig");
     _ = @import("codegen/x86_64/jit_data_test.zig");
     _ = @import("codegen/x86_64/scalar.zig");
     _ = @import("codegen/x86_64_tests.zig");
@@ -215,6 +219,7 @@ comptime {
     _ = @import("rust/tests/items/written.zig");
     _ = @import("rust/tests/linear.zig");
     _ = @import("rust/tests/mono.zig");
+    _ = @import("rust/tests/mono/assembly.zig");
     _ = @import("rust/tests/mono/callable.zig");
     _ = @import("rust/tests/mono/coerce.zig");
     _ = @import("rust/tests/mono/dispatch.zig");

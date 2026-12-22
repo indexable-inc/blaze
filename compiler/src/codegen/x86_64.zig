@@ -224,6 +224,19 @@ const Relocation = image.Relocation;
 const patch = image.patch;
 
 fn compileFunction(a: Allocator, f: *const ssa.Function, mode: CodegenMode, result: *image.FunctionCode) CodegenError!u32 {
+    if (f.machine) |m| {
+        if (mode.isSfi()) return error.UnsupportedOp;
+        try result.bytes.appendSlice(a, m.code);
+        for (m.refs) |r| try result.refs.append(a, switch (r.kind) {
+            .call => |id| .{ .call = .{ .word_idx = r.at, .callee = id } },
+            .function => |id| .{ .function = .{ .word_idx = r.at, .target_fn = id, .rd = 0 } },
+            .rodata => |at| .{ .data = .{ .word_idx = r.at, .rodata_offset = at, .rd = 0 } },
+            .global => |at| .{ .global = .{ .word_idx = r.at, .target = .{ .global = at }, .rd = 0 } },
+            // An external address is loaded from a table, which the text does not say.
+            .external => return error.UnsupportedOp,
+        });
+        return m.frame;
+    }
     var scratch = std.heap.ArenaAllocator.init(a);
     defer scratch.deinit();
     var c = Lower{

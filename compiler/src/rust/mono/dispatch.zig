@@ -389,7 +389,6 @@ pub fn reachable(a: std.mem.Allocator, b: g.Body, unwinds: bool) ![]bool {
             .call => |c| if (c.target) |dest| try v.add(dest),
             inline .assert, .drop => |c| try v.add(c.target),
             .unreachable_, .return_, .tail_call => {},
-            .asm_ => return error.GapAssembly,
             .unwind_terminate => {},
             .unwind_resume => if (!unwinds) return error.InvalidLoweredTerminator,
             .yield, .false_edge, .false_unwind => return error.InvalidLoweredTerminator,
@@ -422,10 +421,16 @@ pub const Family = struct {
             parts[child.args] = .of(.ty, try queue.represent(child.locals[0].ty, T.no_args));
             const sig = try ts.make(.{ .sig = .{ .tys = try ts.list(parts), .flags = .{}, .abi = .empty } });
             // A scoring lane drops the parent's arena before visiting the child.
-            if (child.asms.len != 0) return error.GapClosureData;
             const promote = @import("../flow/build/promote.zig");
             var body = try promote.columns(a, child);
             body.promoted = try promote.Promotions.dupe(a, child.promoted);
+            const asms = try a.dupe(g.Asm, child.asms);
+            for (asms) |*x| {
+                x.template = try a.dupe(std.meta.Elem(@TypeOf(x.template)), x.template);
+                x.clobber_abis = try a.dupe(ids.Symbol, x.clobber_abis);
+                x.operands = try a.dupe(g.Asm.Operand, x.operands);
+            }
+            body.asms = asms;
             try self.items.put(a, key, .{ .body = body, .signature = sig });
         }
     }

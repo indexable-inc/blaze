@@ -513,11 +513,6 @@ fn Analysis(comptime Q: type) type {
                     if (v.on_drop) |to| try s.edge(to);
                 },
                 .tail_call => s.refuse(error.GapSuspendedLoan),
-                .asm_ => |v| {
-                    s.refuse(error.GapAssemblyLoan);
-                    for (s.b.targets[v.targets.start..][0..v.targets.len]) |to| try s.edge(to.block);
-                    try s.unwind(v.unwind);
-                },
             }
         }
         /// Whether `to` starts by filling the place again.

@@ -147,7 +147,7 @@ pub const X86 = struct {
     // A RIP-relative load can reach an image slot even when the shared
     // object or writable allocation lies more than 2 GiB away.
     fn indirect(image: []u8, code_len: usize, at: usize, slot: usize, address: usize) Error!void {
-        if (at < 3 or at + 4 > code_len or !std.mem.eql(u8, image[at - 3 .. at], "\x48\x8d\x05")) return error.InvalidInstruction;
+        if (at < 3 or at + 4 > code_len or image[at - 3] & 0xfb != 0x48 or image[at - 2] != 0x8d or image[at - 1] & 0xc7 != 5) return error.InvalidInstruction;
         image[at - 2] = 0x8b;
         try relative(image[at..][0..4], at, 4, slot);
         std.mem.writeInt(u64, image[slot..][0..8], address, .little);
