@@ -48,7 +48,8 @@ fn lower(a: A, ts: ty.Types, b: *const g.Body, facts: ?Facts) !g.Body {
     out.annotations = &.{};
     if (!drops and !rewrite) return out;
 
-    var s = Pass{ .a = a, .b = b };
+    var s = Pass{ .a = a, .b = b, .linear = if (facts) |f| f.linear else .{} };
+    try s.operands.appendSlice(a, b.operands);
     try s.blocks.resize(a, b.blocks.len);
     try s.stmts.ensureTotalCapacity(a, b.statements.len);
     try s.origins.ensureTotalCapacity(a, b.statements.len);
@@ -67,6 +68,7 @@ fn lower(a: A, ts: ty.Types, b: *const g.Body, facts: ?Facts) !g.Body {
     if (drops) {
         out.projections = s.paths_table.projections.items;
         out.targets = s.targets.items;
+        out.operands = s.operands.items;
         out.locals = s.locals.items;
     }
     out.statements = s.stmts.items;
@@ -80,9 +82,9 @@ const Node = struct {
     leaves: g.Range = .{},
     tracked: bool = false,
 };
-const Leaf = struct { place: g.Place, flag: g.Local };
+const Leaf = struct { place: g.Place, flag: g.Local, contextual: bool = false };
 
-/// Each tuple subtree covers a contiguous range of flags in field order.
+/// Each structural subtree covers a contiguous range of flags in field order.
 const Paths = struct {
     nodes: std.ArrayList(Node) = .empty,
     leaves: std.ArrayList(Leaf) = .empty,
@@ -105,9 +107,10 @@ const Paths = struct {
     fn descend(s: *Paths, a: A, ts: ty.Types, facts: ?Facts, base: usize, node: usize, l: g.Local, t: ty.Ty, stack: *[64]g.Projection, depth: usize) anyerror!void {
         const start = s.leaves.items.len;
         var current: Node = .{ .tracked = true };
-        if (facts != null and ts.tag(t) == .tuple) {
-            if (depth >= stack.len) return error.GapTupleDropDepth;
-            const fields = ts.items(ts.get(t).tuple.elems);
+        const elements = if (facts) |f| (if (ts.tag(t) == .tuple) ts.get(t).tuple.elems else f.drop_fields.get(t)) else null;
+        if (elements) |list| {
+            if (depth >= stack.len) return error.GapAggregateDropDepth;
+            const fields = ts.items(list);
             const first = s.nodes.items.len;
             current.children = .{ .start = @intCast(first), .len = @intCast(fields.len) };
             try s.nodes.appendNTimes(a, .{}, fields.len);
@@ -147,6 +150,8 @@ const Paths = struct {
 const Pass = struct {
     a: A,
     b: *const g.Body,
+    linear: Facts.Linear,
+    operands: std.ArrayList(g.Operand) = .empty,
     paths_table: Paths = .{},
     values: [2]g.Operand = undefined,
     locals: std.ArrayList(g.LocalInfo) = .empty,
@@ -168,7 +173,10 @@ const Pass = struct {
             const l = block.terminator.drop.place.local;
             const i = @backingInt(l);
             const o = s.b.locals[i].origin;
-            for (try s.paths_table.track(s.a, ts, s.b, facts, l)) |leaf| {
+            const first = s.paths_table.leaves.items.len;
+            _ = try s.paths_table.track(s.a, ts, s.b, facts, l);
+            for (s.paths_table.leaves.items[first..]) |*leaf| {
+                leaf.contextual = block.terminator.drop.with != null;
                 try s.locals.append(s.a, .{ .ty = .bool, .mutable = true, .origin = o });
                 try s.writeFlag(leaf.flag, i > 0 and i <= s.b.args, o);
             }
@@ -189,11 +197,25 @@ const Pass = struct {
     }
 
     fn set(s: *Pass, p: g.Place, live: bool, o: Origin) !void {
+        if (try s.part(p, live, o)) return;
         for (try s.paths_table.affected(p)) |leaf| try s.writeFlag(leaf.flag, live, o);
     }
 
     fn writeFlag(s: *Pass, f: g.Local, live: bool, o: Origin) !void {
         try s.emit(.{ .assign = .{ .place = .of(f), .value = .{ .use = s.values[@intFromBool(live)] } } }, o);
+    }
+
+    // Initialization proved that a contextual value moved in part is owed nowhere.
+    fn part(s: *Pass, p: g.Place, live: bool, o: Origin) !bool {
+        const node = s.paths_table.nodes.items[@backingInt(p.local)];
+        if (p.path.len == 0 or !node.tracked or node.leaves.len != 1) return false;
+        const leaf = s.paths_table.leaves.items[node.leaves.start];
+        if (!leaf.contextual) return false;
+        const last = s.b.projection(p)[p.path.len - 1];
+        const held = last != .field or s.linear.holds(last.field.ty);
+        if (live == held) return error.GapTeardownPart;
+        if (!live) try s.writeFlag(leaf.flag, false, o);
+        return true;
     }
 
     fn consume(s: *Pass, op: g.Operand, o: Origin) !void {
@@ -207,7 +229,13 @@ const Pass = struct {
     fn statement(s: *Pass, stmt: g.Statement, o: Origin) !void {
         var lowered = stmt;
         switch (lowered) {
-            .ascribe, .mention, .fake_read => return,
+            .fake_read => |x| {
+                if (x.cause != .destructure or s.paths_table.nodes.items.len == 0 or x.place.path.len != 0) return;
+                const node = s.paths_table.nodes.items[@backingInt(x.place.local)];
+                for (s.paths_table.leaves.items[node.leaves.start..][0..node.leaves.len]) |leaf| if (leaf.contextual) try s.writeFlag(leaf.flag, false, o);
+                return;
+            },
+            .ascribe, .mention => return,
             .assign => |*x| if (x.value == .ref) {
                 x.value.ref.region = .erased;
                 if (x.value.ref.kind == .two_phase) x.value.ref.kind = .mutable;
@@ -268,10 +296,29 @@ const Pass = struct {
         return @fromBackingInt(id);
     }
 
-    fn guarded(s: *Pass, leaf: Leaf, target: g.Block, unwind: g.Unwind, o: Origin, cleanup: bool) !g.Terminator {
+    fn fresh(s: *Pass, t: ty.Ty, o: Origin) !g.Place {
+        try s.locals.append(s.a, .{ .ty = t, .mutable = true, .origin = o });
+        return .of(@fromBackingInt(@as(u32, @intCast(s.locals.items.len - 1))));
+    }
+
+    fn teardown(s: *Pass, leaf: Leaf, with: g.Teardown, target: g.Block, unwind: g.Unwind, o: Origin) !g.Terminator {
+        const c = with.call;
+        var context: g.Operand = .{ .copy = c.context };
+        if (c.by) |kind| {
+            const r = try s.fresh(c.ty, o);
+            try s.emit(.{ .assign = .{ .place = r, .value = .{ .ref = .{ .kind = kind, .region = .erased, .place = c.context } } } }, o);
+            context = .{ .move = r };
+        }
+        const start: u32 = @intCast(s.operands.items.len);
+        try s.operands.appendSlice(s.a, &.{ .{ .move = leaf.place }, context });
+        return .{ .call = .{ .callee = .{ .constant = .{ .ty = c.callee, .value = .zero_sized } }, .args = .{ .start = start, .len = 2 }, .dest = try s.fresh(.unit, o), .target = target, .unwind = unwind } };
+    }
+
+    fn guarded(s: *Pass, leaf: Leaf, with: ?g.Teardown, target: g.Block, unwind: g.Unwind, o: Origin, cleanup: bool) !g.Terminator {
         const start = s.cursor();
         try s.writeFlag(leaf.flag, false, o);
-        const block = try s.appendBlock(.{ .drop = .{ .place = leaf.place, .target = target, .unwind = unwind } }, s.since(start), o, cleanup);
+        const end: g.Terminator = if (with) |w| try s.teardown(leaf, w, target, unwind, o) else .{ .drop = .{ .place = leaf.place, .target = target, .unwind = unwind } };
+        const block = try s.appendBlock(end, s.since(start), o, cleanup);
         const i: u32 = @intCast(s.targets.items.len);
         try s.targets.append(s.a, .{ .value = 1, .block = block });
         return .{ .switch_int = .{ .value = .{ .copy = .of(leaf.flag) }, .ty = .bool, .targets = .{ .start = i, .len = 1 }, .otherwise = target } };
@@ -286,11 +333,12 @@ const Pass = struct {
             const leaves = try s.paths_table.affected(t.drop.place);
             var target = t.drop.target;
             var unwind = t.drop.unwind;
+            const with = t.drop.with;
             var i = leaves.len;
             while (i > 0) {
                 i -= 1;
                 const leaf = leaves[i];
-                const branch = try s.guarded(leaf, target, unwind, o, source.cleanup);
+                const branch = try s.guarded(leaf, with, target, unwind, o, source.cleanup);
                 if (i == 0) {
                     t.* = branch;
                     return;
@@ -300,7 +348,7 @@ const Pass = struct {
                 // cleanup suffix across all earlier fields.
                 if (!source.cleanup and (unwind == .cleanup or unwind == .resume_)) {
                     const tail = if (unwind == .cleanup) unwind.cleanup else try s.appendBlock(.unwind_resume, .{}, o, true);
-                    const clean = try s.guarded(leaf, tail, .terminate, o, true);
+                    const clean = try s.guarded(leaf, with, tail, .terminate, o, true);
                     unwind = .{ .cleanup = try s.appendBlock(clean, .{}, o, true) };
                 }
             }
@@ -492,4 +540,56 @@ test "rust.flow partial tuple move clears one flag and panic drops the live suff
     try t.expectEqual(2, replaced.projection(drop.place)[0].field.index);
     try t.expectEqual(1, @backingInt(drop.target));
     try t.expect(out.blocks[@backingInt(unwind)].terminator == .unwind_resume);
+}
+
+test "rust.flow consuming capture and partial struct move use field drop flags" {
+    const rust = @import("../../mod.zig");
+    const Input = struct {
+        fn read(_: A, _: []const u8) anyerror![]const u8 {
+            return
+            \\fn f(x:Pair)->R {let take=move || x; let y=take(); y.0}
+            \\fn invalid(x:Locked)->R {x.0}
+            \\struct Locked(R);
+            \\impl D for Locked {fn release(&mut self){}}
+            \\#[lang="sized"] trait S {}
+            \\#[lang="copy"] trait C {}
+            \\#[lang="drop"] trait D {fn release(&mut self);}
+            \\struct R(i32);
+            \\struct Pair(R,R);
+            \\impl D for R {fn release(&mut self){}}
+            ;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const symbols = try a.create(rust.names.Symbols);
+    try symbols.init(a);
+    const ts: ty.Types = .{ .global = try a.create(ty.Global), .local = try a.create(ty.Types.Local) };
+    try ts.global.init(a);
+    try ts.local.?.init(a);
+    const names = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "sample", .file = "flow.rs", .read = Input.read, .edition = .rust2024 });
+    var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{&names}, &.{names.rows.len}, 1);
+    var q = db.worker(a, 0);
+    try q.buildIndex();
+    const h = try rust.body.lower(a, &names, names.children(names.table.root)[0], symbols);
+    const t = try rust.body.check(a, ts, &q, &h, .rust2024);
+    var children: std.ArrayList(g.Body) = .empty;
+    var cache: rust.flow.Cache = .{};
+    const result = try rust.flow.family(a, ts, &q, &cache, &h, &t, t.expr_ty[@backingInt(h.value)], .rust2024, true, &children);
+    try std.testing.expect(result == .body);
+    try std.testing.expectEqual(1, children.items.len);
+    for ([_]g.Body{ result.body, children.items[0] }) |body| {
+        var calls: usize = 0;
+        for (body.blocks) |bb| {
+            try std.testing.expect(bb.terminator != .drop);
+            if (bb.terminator == .call) calls += 1;
+        }
+        try std.testing.expect(calls >= 2);
+    }
+    const bad = try rust.body.lower(a, &names, names.children(names.table.root)[1], symbols);
+    const typed = try rust.body.check(a, ts, &q, &bad, .rust2024);
+    const rejected = try rust.flow.runWithItems(a, ts, &q, &cache, &bad, &typed, typed.expr_ty[@backingInt(bad.value)], .rust2024, true);
+    try std.testing.expect(rejected == .fault);
+    try std.testing.expectEqual(509, @backingInt(rejected.fault.code));
 }

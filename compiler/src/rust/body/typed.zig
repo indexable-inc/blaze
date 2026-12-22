@@ -82,6 +82,7 @@ pub const Typed = struct {
     pub const Annotation = struct { ty: ty.Ty, on: union(enum) { pat: hir.Pat, expr: hir.Expr } };
 };
 
+/// `a` and `b` can mention inference variables: read them only while the body's interner lives.
 pub const Fault = struct { origin: hir.Origin, code: Code, a: ty.Term = .err, b: ty.Term = .err, name: ids.Symbol = .empty };
 /// rustc's code where one exists. `gap` is legal Rust that blaze does not check yet.
 pub const Code = enum(u16) {

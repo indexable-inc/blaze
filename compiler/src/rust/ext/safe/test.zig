@@ -36,6 +36,7 @@ fn judge(a: std.mem.Allocator, src: []const u8, edition: Edition) !?[]const u8 {
     try q.buildIndex();
     for (0..names.rows.len) |i| @import("../../items/check.zig").wellFormed(&q, .{ .crate = 0, .index = @intCast(i) }) catch {};
     if (q.faults.items.len != 0) return q.faults.items[0].reason;
+    var cache: rust.flow.Cache = .{};
     for (0..names.rows.len) |i| {
         const d: rust.ids.Def = .{ .crate = 0, .index = @intCast(i) };
         if (q.kind(d) != .fn_ and q.kind(d) != .assoc_fn) continue;
@@ -45,7 +46,7 @@ fn judge(a: std.mem.Allocator, src: []const u8, edition: Edition) !?[]const u8 {
         if (typed.faults.len != 0) return @tagName(typed.faults[0].code);
         const sig = try q.signature(d);
         const terms = ts.items(ts.get(sig.sig).sig.tys);
-        const out = try rust.flow.runWithItems(a, ts, &q, &h, &typed, try rust.types.fold.erase(ts, terms[terms.len - 1].term()), edition, false);
+        const out = try rust.flow.runWithItems(a, ts, &q, &cache, &h, &typed, try rust.types.fold.erase(ts, terms[terms.len - 1].term()), edition, false);
         if (out == .fault) return @tagName(out.fault.code);
     }
     return null;

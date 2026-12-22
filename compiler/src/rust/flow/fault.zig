@@ -12,6 +12,7 @@ pub const Fault = struct {
         borrowed_assign = 506,
         borrowed_content = 507,
         indexed_move = 508,
+        destructor_move = 509,
         escape = 515,
         readonly = 594,
         borrow_mut = 596,
@@ -20,6 +21,14 @@ pub const Fault = struct {
         arithmetic_may_overflow = 60002,
         divisor_may_be_zero = 60003,
         index_may_be_outside = 60004,
+        // Obligations of the language's own marks. Not rustc codes.
+        linear_drop = 9001,
+        linear_overwrite = 9002,
+        linear_lost = 9003,
+        linear_suspend = 9004,
+        unhandled = 9005,
+        /// More than one binding could end the value.
+        linear_context = 9006,
     },
     origin: Origin,
 };

@@ -10,8 +10,28 @@ const eval = @import("eval.zig");
 const wide = @import("wide.zig");
 const floats = @import("floats.zig");
 
+pub const atomic = @import("atomic.zig");
 pub const Op = enum { va_arg, widen_add_pairs, byte_sign_mask, rotate_left, rotate_right };
-pub const Table = std.AutoHashMapUnmanaged(Ty, Op);
+const Binding = union(enum) { simple: Op, atomic: atomic.Spec };
+pub const Table = struct {
+    entries: std.AutoHashMapUnmanaged(Ty, Binding) = .empty,
+    pub const empty: Table = .{};
+    pub fn put(self: *Table, a: std.mem.Allocator, t: Ty, op: Op) !void {
+        try self.entries.put(a, t, .{ .simple = op });
+    }
+    pub fn putAtomic(self: *Table, a: std.mem.Allocator, t: Ty, spec: atomic.Spec) !void {
+        try self.entries.put(a, t, .{ .atomic = spec });
+    }
+    pub fn contains(self: *const Table, t: Ty) bool {
+        return self.entries.contains(t);
+    }
+    pub fn get(self: *const Table, t: Ty) ?Binding {
+        return self.entries.get(t);
+    }
+    pub fn deinit(self: *Table, a: std.mem.Allocator) void {
+        self.entries.deinit(a);
+    }
+};
 
 pub fn start(c: *C, plan: *const @import("abi.zig").Plan) !void {
     if (!plan.c) return error.GapVariadicDefinition;
@@ -78,7 +98,9 @@ fn rotation(result: Ty, x: Ty, n: Ty) !void {
     if (result != x or (x != Ty.prim(.u128) and x != Ty.prim(.i128)) or n != Ty.prim(.u32)) return error.InvalidRotation;
 }
 
-pub fn emit(c: *C, op: Op, dest: Slot, args: []const g.Operand) !void {
+pub fn emit(c: *C, binding: Binding, dest: Slot, args: []const g.Operand) !void {
+    if (binding == .atomic) return atomic.emit(c, binding.atomic, dest, args);
+    const op = binding.simple;
     switch (op) {
         .widen_add_pairs, .byte_sign_mask => try lanes(c, op, dest, args),
         .va_arg => {
@@ -98,7 +120,9 @@ pub fn emit(c: *C, op: Op, dest: Slot, args: []const g.Operand) !void {
     }
 }
 
-pub fn evaluate(f: *eval.Frame, op: Op, dest: eval.Slot, args: []const g.Operand) !void {
+pub fn evaluate(f: *eval.Frame, binding: Binding, dest: eval.Slot, args: []const g.Operand) !void {
+    if (binding == .atomic) return atomic.evaluate(f, binding.atomic, dest, args);
+    const op = binding.simple;
     switch (op) {
         .widen_add_pairs, .byte_sign_mask => try evalLanes(f, op, dest, args),
         .va_arg => {

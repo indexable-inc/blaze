@@ -17,8 +17,11 @@ const Sink = struct {
     pub fn call(self: *Sink, op: rust.graph.Operand) !void {
         if (op != .constant) return self.unknown();
         if (self.intrinsics.get(op.constant.ty)) |intrinsic| return switch (intrinsic) {
-            .rotate_left, .rotate_right => {},
-            .va_arg, .widen_add_pairs, .byte_sign_mask => error.GapIntrinsicAbi,
+            .simple => |simple| switch (simple) {
+                .rotate_left, .rotate_right => {},
+                .va_arg, .widen_add_pairs, .byte_sign_mask => error.GapIntrinsicAbi,
+            },
+            .atomic => self.seed(.state),
         };
         const target = self.ids.get(op.constant.ty) orelse return self.unknown();
         try self.edges.append(self.a, target.id);
@@ -87,4 +90,5 @@ pub fn check(queue: anytype) !void {
 }
 test {
     _ = @import("test.zig");
+    _ = @import("linear_test.zig");
 }
