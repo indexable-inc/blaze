@@ -112,6 +112,8 @@ fn Checker(comptime Q: type, comptime Body: type) type {
         /// Whether a `[const]` bound asks for a const impl: only a const impl owes those.
         conditional: bool = false,
         seen: std.AutoHashMapUnmanaged(Term, void) = .empty,
+        /// What the bounds in scope imply. Each goal of an item has a table of its own, and all have these bounds.
+        bounds: @FieldType(infer.Table, "bounds") = .{},
 
         fn item(c: *Self) !void {
             const q = c.q;
@@ -199,7 +201,7 @@ fn Checker(comptime Q: type, comptime Body: type) type {
         }
 
         fn mayDrop(c: *Self, t: Term) !bool {
-            var table: infer.Table = .init(c.a, c.ts);
+            var table: infer.Table = .init(c.a, c.ts, c.owner.owner());
             table.erased = true;
             var solver = solve.Solver(Q).init(c.q, &table, try c.q.memory(), c.env);
             return @import("../types/select.zig").needsDrop(&solver, t) catch |err| switch (err) {
@@ -417,9 +419,13 @@ fn Checker(comptime Q: type, comptime Body: type) type {
             for (c.ts.items(c.env)) |fact| if (fact.term() == goal) return;
             var fresh: infer.Table = undefined;
             if (Body == void) {
-                fresh = .init(c.a, c.ts);
+                fresh = .init(c.a, c.ts, c.owner.owner());
                 fresh.erased = true;
+                fresh.bounds = c.bounds;
             }
+            defer if (Body == void) {
+                c.bounds = fresh.bounds;
+            };
             const table = if (Body == void) &fresh else &c.body.table;
             var solver = solve.Solver(Q).init(c.q, table, if (Body == void) try c.q.memory() else c.body.cache, c.env);
             // A bound compares its value as written, and an impl can write it another way.

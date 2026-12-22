@@ -233,6 +233,7 @@ pub const Body = struct {
     locals: []const LocalInfo,
     blocks: []const BlockInfo,
     statements: []const Statement,
+    /// Empty in a stored body: only the checks of flow read them.
     statement_origins: []const Origin,
     projections: []const Projection,
     operands: []const Operand,
@@ -251,8 +252,8 @@ pub const Body = struct {
     frame: ?Frame = null,
     /// Of `const { .. }`: its value has its type with `'static` everywhere, and not for all lifetimes.
     eternal: bool = false,
-    /// What the columns ask of the arguments. Null where nothing stores the body.
-    questions: ?*const @import("questions.zig").Questions = null,
+    /// Of a constant. See `check/constant.zig`.
+    keeps: @import("../types/query.zig").Keeps = .{},
 
     pub fn projection(self: *const Body, p: Place) []const Projection {
         return self.projections[p.path.start..][0..p.path.len];

@@ -30,6 +30,8 @@ pub const Error = A.Error || error{GapTermSpace};
 
 /// A term. The aliases below say which kinds a field holds; `Arg` carries the sort at run time.
 pub const Term = enum(u32) {
+    /// For `squeeze`: the numbers are large.
+    pub const scattered = {};
     _,
     pub fn isLocal(self: Term) bool {
         return @backingInt(self) >= layer_bits;
@@ -177,7 +179,7 @@ pub const Flags = packed struct(u32) {
     /// One more than the largest depth that escapes the term.
     outer: u15 = 0,
 
-    fn of(first: u32) Flags {
+    pub inline fn of(first: u32) Flags {
         return @bitCast(first & ~@as(u32, 0xff));
     }
     fn join(a: Flags, b: Flags) Flags {

@@ -424,7 +424,7 @@ fn judge(mem: A, types: ty.Types, q: anytype, cache: *flow.Cache, root: *const n
         return;
     }
     const checked = switch ((try body.stored.checked(q, d)).*) {
-        .body => |*x| try x.open(mem),
+        .body => |*x| try x.open(mem, .judge),
         .fault => |fault| {
             // Codes from 60000 are rules of the blaze edition, which no probe selects.
             const real = switch (fault.code) {

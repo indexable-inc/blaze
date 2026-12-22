@@ -237,7 +237,7 @@ const Out = struct {
         const args = o.args[o.index..];
         if (try abi.empty(c.ts, c.records, item)) return;
         if (value == .memory) {
-            const info = (try records_api.lookup(c.records, item)).info;
+            const info = (try records_api.lookup(c.records, item)).info.extent();
             if (passed == .stack) return arrays.copyBytes(c, try b.add(o.area, try b.constU64(passed.stack.offset)), value.memory, info.size);
             if (passed == .registers) {
                 const r = passed.registers;

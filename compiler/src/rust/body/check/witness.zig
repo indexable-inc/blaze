@@ -18,7 +18,7 @@ const Bare = struct {
 /// A variable may already stand for a witness type.
 pub fn mentions(c: anytype, t: Term) !bool {
     const f = c.ts.flags(t);
-    return f.has_via or f.has_infer and c.ts.flags(try c.table.resolve(t)).has_via;
+    return f.has_via or f.has_infer and (try c.table.holds(t)).has_via;
 }
 
 /// Coerces between types that differ only by freely converting witnesses.

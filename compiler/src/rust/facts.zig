@@ -47,7 +47,10 @@ pub const Facts = struct {
             defer arena.deinit();
             var naming: Naming = .{ .a = arena.allocator(), .f = &f, .names = names, .states = try arena.allocator().alloc(Naming.State, count) };
             @memset(naming.states, .new);
-            for (db.definitions[below..]) |d| _ = try naming.name(d);
+            @memset(names, 0);
+            for (db.definitions[below..]) |d| if (d != Def.none) {
+                _ = try naming.name(d);
+            };
         }
         const homes = try backing.alloc(u32, count);
         defer backing.free(homes);
@@ -59,9 +62,17 @@ pub const Facts = struct {
         var shared: Shared = .{ .f = &f, .digests = digests, .homes = homes, .lanes = lanes };
         team.each(count, &shared, Shared.one);
         if (shared.failed.load(.monotonic)) return error.OutOfMemory;
+        try f.inherit(digests, homes, db.definitions[below..]);
+        return f;
+    }
+
+    /// The parts of those in `list`, a rising row, that are no items.
+    fn inherit(f: *const Facts, digests: []u128, homes: []u32, list: []const Def) A.Error!void {
+        const named: Named = .{ .f = f };
         // What no node names, such as a constructor, belongs to what is around it. A parent comes first.
-        for (db.definitions[below..], 0..) |d, i| {
-            const c = db.crates[d.crate];
+        for (list) |d| {
+            const i = f.position(d) orelse continue;
+            const c = f.db.crates[d.crate];
             if (item(c, d)) continue;
             if (homes[i] == none) {
                 const p = c.column(d, .parent);
@@ -69,15 +80,64 @@ pub const Facts = struct {
                 homes[i] = if (item(c, p)) @intCast(at * parts + @backingInt(Part.shell)) else homes[at];
                 var out: Sink = .{};
                 out.wide(digests[homes[i]]);
-                try f.scalars(&out, Named{ .f = &f }, d, d);
+                try f.scalars(&out, named, d, d);
                 digests[homes[i]] = out.end();
             }
         }
-        for (db.definitions[below..], 0..) |d, i| if (!item(db.crates[d.crate], d)) {
+        for (list) |d| if (d != Def.none and !item(f.db.crates[d.crate], d)) {
+            const i = f.position(d).?;
             digests[i * parts + @backingInt(Part.shell)] = digests[homes[i]];
             digests[i * parts + @backingInt(Part.body)] = digests[homes[i]];
         };
-        return f;
+    }
+
+    /// Reads the functions `edited` again, whose bodies are new, with all that lies in them. `digests` are its own. Gives the parts that say something else now, by position times `parts`.
+    pub fn again(f: *const Facts, a: A, backing: A, digests: []u128, edited: []const Def) A.Error![]const u32 {
+        std.debug.assert(f.digests.ptr == digests.ptr);
+        var all: std.ArrayList(Def) = .empty;
+        for (edited) |d| try within(a, f.db.crates[d.crate], d, &all);
+        const nested = all.items;
+        std.mem.sort(Def, nested, {}, struct {
+            fn before(_: void, x: Def, y: Def) bool {
+                return if (x.crate != y.crate) x.crate < y.crate else x.index < y.index;
+            }
+        }.before);
+        const homes = try backing.alloc(u32, f.names.len);
+        defer backing.free(homes);
+        for (nested) |d| homes[f.position(d).?] = none;
+        const old = try a.alloc([parts]u128, edited.len + nested.len);
+        for ([_][]const Def{ edited, nested }, [_]usize{ 0, edited.len }) |list, from| {
+            for (list, old[from..][0..list.len]) |d, *to| to.* = digests[f.position(d).? * parts ..][0..parts].*;
+        }
+        var lane: [1]std.heap.ArenaAllocator = .{.init(backing)};
+        defer lane[0].deinit();
+        var shared: Shared = .{ .f = f, .digests = digests, .homes = homes, .lanes = &lane };
+        for (edited) |d| try shared.read(&lane[0], f.position(d).?);
+        try f.inherit(digests, homes, nested);
+        var out: std.ArrayList(u32) = .empty;
+        for ([_][]const Def{ edited, nested }, [_]usize{ 0, edited.len }) |list, from| for (list, old[from..][0..list.len]) |d, was| {
+            const at = f.position(d).? * parts;
+            for (was, digests[at..][0..parts], at..) |x, y, part| if (x != y) try out.append(a, @intCast(part));
+        };
+        return out.items;
+    }
+
+    /// Names definitions that an edit of bodies added, which have no name of their own and come after all others.
+    /// `names` are its own.
+    pub fn call(f: *const Facts, names: []u128, added: []const Def) void {
+        std.debug.assert(f.names.ptr == names.ptr);
+        for (added) |d| {
+            const c = f.db.crates[d.crate];
+            const row = c.row(d);
+            var before: u32 = 0;
+            for (c.children(row.parent)) |x| {
+                if (x.index >= d.index) break;
+                const other = c.row(x);
+                before += @intFromBool(other.kind == row.kind and other.name == row.name);
+            }
+            var called = under(c, row, f.name(row.parent));
+            names[f.position(d).?] = numbered(called.end(), before);
+        }
     }
 
     pub fn position(f: *const Facts, d: Def) ?usize {
@@ -100,7 +160,7 @@ pub const Facts = struct {
         }
         out.word(@backingInt(std.meta.activeTag(row.const_context)));
         switch (row.const_context) {
-            .argument, .array_length, .condition, .inline_body => {},
+            .argument, .array_length, .repeat_count, .condition, .inline_body => {},
             .parameter => |p| try to.definition(out, around, p),
         }
     }
@@ -142,6 +202,13 @@ pub const Facts = struct {
 
 const none = std.math.maxInt(u32);
 
+fn within(a: A, c: *const Crate, d: Def, out: *std.ArrayList(Def)) A.Error!void {
+    for (c.children(d)) |x| {
+        try out.append(a, x);
+        try within(a, c, x, out);
+    }
+}
+
 fn foreign(d: Def) u128 {
     return @as(u128, 1) << 64 | d.raw();
 }
@@ -155,6 +222,22 @@ fn item(c: *const Crate, d: Def) bool {
         .struct_, .union_, .enum_, .trait, .trait_alias, .type_alias, .foreign_type, .impl, .fn_, .const_, .static, .assoc_type, .assoc_fn, .assoc_const, .use, .extern_crate, .foreign_mod, .global_asm, .macro => true,
         .variant, .constructor, .field, .param_type, .param_const, .param_lifetime, .closure, .anon_const, .opaque_type, .param_impl => false,
     };
+}
+
+/// What a definition in `parent` is called, but for the header of an impl.
+fn under(c: *const Crate, row: defs.Row, parent: u128) Sink {
+    var out: Sink = .{};
+    out.wide(parent);
+    out.word(@backingInt(row.kind));
+    out.bytes(c.symbols.get(row.name));
+    return out;
+}
+/// Tells those apart that are called the same.
+fn numbered(called: u128, before: u32) u128 {
+    var out: Sink = .{};
+    out.wide(called);
+    out.word(before);
+    return out.end();
 }
 
 /// Names the definitions in order. An impl has no name, so its header is it, and those that agree in everything are
@@ -182,9 +265,7 @@ const Naming = struct {
         if (row.parent == Def.none) {
             out.word(d.crate - n.f.crates);
         } else {
-            out.wide(try n.name(row.parent) orelse return null);
-            out.word(@backingInt(row.kind));
-            out.bytes(c.symbols.get(row.name));
+            out = under(c, row, try n.name(row.parent) orelse return null);
             if (row.kind == .impl) {
                 n.states[at] = .open;
                 var walk: Walk(*Naming) = .{ .a = n.a, .f = n.f, .c = c, .d = d, .part = .shell, .to = n };
@@ -194,11 +275,8 @@ const Naming = struct {
         }
         const base = out.end();
         const before = try n.repeats.getOrPutValue(n.a, base, 0);
-        var one: Sink = .{};
-        one.wide(base);
-        one.word(before.value_ptr.*);
+        n.names[at] = numbered(base, before.value_ptr.*);
         before.value_ptr.* += 1;
-        n.names[at] = one.end();
         n.states[at] = .done;
         return n.names[at];
     }
@@ -233,6 +311,7 @@ const Shared = struct {
     }
     fn read(s: *Shared, arena: *std.heap.ArenaAllocator, i: usize) A.Error!void {
         const d = s.f.db.definitions[s.f.below + i];
+        if (d == Def.none) return;
         const c = s.f.db.crates[d.crate];
         const own = s.digests[i * parts ..][0..parts];
         const children = c.children(d);
@@ -528,18 +607,31 @@ fn Walk(comptime To: type) type {
 
 const Small = struct {
     threadlocal var text: []const u8 = "";
+    threadlocal var functions: []const Def = &.{};
+    threadlocal var gone: []const Def = &.{};
     fn read(_: A, _: []const u8) ![]const u8 {
         return text;
     }
     /// `a` keeps all of it.
-    fn facts(a: A, source: []const u8) !Facts {
+    fn facts(a: A, source: []const u8, edited: ?[]const u8) !Facts {
         const Session = @import("session.zig").Session;
         text = source;
         const s = try a.create(Session);
         s.* = try .init(a, &.{});
-        _ = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .name = "small", .file = "file", .read = read, .edition = .rust2021 });
+        const c = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .name = "small", .file = "file", .read = read, .edition = .rust2021, .again = edited != null });
+        if (edited) |after| {
+            const splice = @import("names/splice.zig");
+            try splice.prepare(a, @constCast(c), &.empty);
+            var scratch: @import("scratch.zig").Scratch = .init(a);
+            const out = try splice.into(a, &scratch, @constCast(c), @fromBackingInt(0), after);
+            functions = out.functions;
+            gone = out.gone;
+        }
         const db = try a.create(Database);
         db.* = try s.queries(1);
+        if (edited != null) for (gone) |d| {
+            db.definitions[d.index] = .none;
+        };
         var q = db.worker(a, 0);
         try q.buildIndex();
         return .read(a, std.testing.allocator, db, .{ .pool = null });
@@ -586,10 +678,10 @@ test "rust.facts an edit changes the parts that it is in and nothing else" {
         var arena: std.heap.ArenaAllocator = .init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();
-        const old = try Small.facts(a, base);
+        const old = try Small.facts(a, base, null);
         errdefer std.debug.print("{s} -> {s}\n", .{ case[0], case[1] });
         try t.expectEqual(1, std.mem.count(u8, base, case[0]));
-        const new = try Small.facts(a, try std.mem.replaceOwned(u8, a, base, case[0], case[1]));
+        const new = try Small.facts(a, try std.mem.replaceOwned(u8, a, base, case[0], case[1]), null);
         var out: std.ArrayList(u8) = .empty;
         var at: IdMap(u128, usize) = .empty;
         for (new.names, 0..) |name, i| try t.expect(try at.fetchPut(a, name, i) == null);
@@ -604,5 +696,87 @@ test "rust.facts an edit changes the parts that it is in and nothing else" {
         };
         for (new.names, new.db.definitions) |name, d| if (at.contains(name) and item(new.db.crates[0], d)) try out.print(a, " +{s}", .{try Small.path(a, new.db, d)});
         try t.expectEqualStrings(case[2], std.mem.trim(u8, out.items, " "));
+    }
+}
+
+test "rust.facts a crate with an edited body put in says the same as one that is read again" {
+    const t = std.testing;
+    const base =
+        \\#![no_core]
+        \\#[lang="sized"] trait Sized {} #[lang="copy"] trait Copy {}
+        \\macro_rules! twice { ($e:expr) => { ($e, $e) } }
+        \\mod inner { pub trait T { fn t(&self) -> u8 { 9 } const N: usize; } pub struct S { pub a: u8 } pub fn free() -> u8 { 1 } }
+        \\use inner::T;
+        \\impl T for u8 { fn t(&self) -> u8 { 1 } const N: usize = 3; }
+        \\fn one(a: u8, b: u8) -> (u8, u8) { let c = a; twice!(c) }
+        \\macro_rules! twice { ($e:expr) => { ($e, 1) } }
+        \\fn two<'x, L>(x: &'x L, n: [u8; 2]) -> &'x L { let f = |y: L| y; let g = |z: u8| [z; 4]; x }
+        \\/// Said.
+        \\async fn three(s: inner::S) -> u8 { let S = 1; loop { if S == 1 { break 'a'; } } S }
+        \\fn four() { fn five() {} five() }
+        \\fn six<X: T>(x: X) -> u8 { 6 }
+    ;
+    // The third says whether the edit can be put in.
+    for ([_]struct { []const u8, []const u8, bool }{
+        .{ "let c = a", "\n// said\nlet  c = a", true },
+        .{ "let c = a", "let c = b", true },
+        .{ "let c = a; twice!(c)", "let d = a; (d, twice!(d))", true },
+        .{ "twice!(c) }", "a }", true },
+        .{ "{ 9 }", "{ super::inner::free() }", true },
+        .{ "|z: u8| [z; 4]", "|z: u8| [z; { 4 + 1 }]", true },
+        .{ "|y: L| y", "|y: &'x L| y", true },
+        .{ "let S = 1;", "let S = s.a; let r: &'static u8 = &S;", true },
+        .{ "{ 6 }", "{ let y = &x; y.t() + X::N + <X as T>::N }", true },
+        .{ "// Said.", "// Said now.", true },
+        .{ "let f = |y: L| y;", "", true },
+        .{ "{ 6 }", "{ || 6 }", true },
+        .{ "{ 6 }", "{ missing }", true },
+        .{ "{ 6 }", "{ use inner::S; 6 }", false },
+        .{ "five() }", "five(); }", false },
+        .{ "a: u8, b: u8)", "a: u8, b: u16)", false },
+        .{ "{ 6 }", "{ 6 ) }", false },
+        .{ "{ 6 }", "{ 6 + ; }", false },
+    }) |case| {
+        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        errdefer std.debug.print("{s} -> {s}\n", .{ case[0], case[1] });
+        try t.expectEqual(1, std.mem.count(u8, base, case[0]));
+        const after = try std.mem.replaceOwned(u8, a, base, case[0], case[1]);
+        if (!case[2]) {
+            try t.expectError(error.NotSpliced, Small.facts(a, base, after));
+            continue;
+        }
+        const new = try Small.facts(a, after, null);
+        var put = try Small.facts(a, base, after);
+        const old = try Small.facts(a, base, null);
+        var at: IdMap(u128, usize) = .empty;
+        for (new.names, 0..) |name, i| try t.expect(try at.fetchPut(a, name, i) == null);
+        for (put.names, put.db.definitions, 0..) |name, d, i| if (d != Def.none) {
+            const j = at.fetchRemove(name) orelse return error.UnknownName;
+            try t.expectEqualSlices(u128, new.digests[j.value * parts ..][0..parts], put.digests[i * parts ..][0..parts]);
+        };
+        try t.expectEqual(0, at.count());
+        const c = .{ new.db.crates[0], put.db.crates[0] };
+        try t.expectEqual(c[0].faults().len, c[1].faults().len);
+        // Where definitions came or went, the places differ: `project/program_image.zig` tests how they are filled.
+        if (new.names.len != old.names.len) continue;
+        // Behind them is only room for more.
+        put.names = put.names[0..new.names.len];
+        put.digests = put.digests[0..new.digests.len];
+        try t.expectEqualSlices(u128, new.names, put.names);
+        // The same from those of before.
+        const again: Facts = .{ .db = put.db, .crates = 0, .below = 0, .names = old.names, .digests = try a.dupe(u128, old.digests) };
+        const changed = try again.again(a, t.allocator, @constCast(again.digests), Small.functions);
+        try t.expectEqualSlices(u128, new.digests, again.digests);
+        var count: usize = 0;
+        for (old.digests, new.digests) |x, y| count += @intFromBool(x != y);
+        try t.expectEqual(count, changed.len);
+        for (new.db.definitions) |d| {
+            const x = try c[0].find(c[0].row(d).place, null);
+            const y = try c[1].find(c[1].row(d).place, null);
+            try t.expectEqual(x == null, y == null);
+            if (x) |spot| try t.expectEqual(spot.offset, y.?.offset);
+        }
     }
 }

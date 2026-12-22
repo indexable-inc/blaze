@@ -39,7 +39,7 @@ pub fn mainUnits(a: A, units: []const graph.Unit, dir: []const u8) ![]const usiz
     for (units, 0..) |u, i| if (!u.harness and std.mem.eql(u8, u.package.dir, dir)) switch (u.target.kind) {
         .lib, .proc_macro => return a.dupe(usize, &.{i}),
         .bin => try programs.append(a, i),
-        .build => {},
+        .build, .@"test" => {},
     };
     if (programs.items.len == 0) return error.NoTargets;
     return programs.items;
@@ -257,6 +257,8 @@ pub const Plan = struct {
     scoring: bool = false,
     reviewed: []const ScriptFacts = &.{},
     printed: ?names.Printed = null,
+    /// Whether a later check wants to put an edited body into the crates; see `names/splice.zig`.
+    again: bool = false,
 
     /// Builds the `roots` and all that they depend on.
     pub fn init(a: A, units: []const Unit, roots: []const usize) !Plan {
@@ -528,6 +530,7 @@ pub const Plan = struct {
         return .{
             .id = @fromBackingInt(@as(u32, @intCast(id))),
             .symbols = s.symbols,
+            .again = p.again,
             .libraries = try s.preludes(deps.items),
             .file = u.root,
             .printed = p.printed,
@@ -542,6 +545,7 @@ pub const Plan = struct {
             .env = env,
             .expander = if (p.macros) |m| try m.expander(a, p.units, p.built, index, u.env, given) else null,
             .name = u.crate_name,
+            .harness = u.harness,
         };
     }
 };

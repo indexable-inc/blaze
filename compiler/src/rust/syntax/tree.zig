@@ -313,6 +313,10 @@ pub const Tree = struct {
     lists: std.ArrayList(Index) = .empty,
     /// Messages are static text.
     errors: std.ArrayList(Error) = .empty,
+    /// The functions whose body was replaced after the tree was made, by an edit, and where it is now.
+    bodies: []const Body = &.{},
+
+    pub const Body = struct { function: Index, body: Index };
 
     pub fn deinit(self: *Tree, a: A) void {
         self.rows.deinit(a);
@@ -416,6 +420,15 @@ pub const Tree = struct {
     /// The payload of a node whose tag is known.
     pub fn as(self: *const Tree, comptime t: Tag, n: Index) @FieldType(Node, @tagName(t)) {
         std.debug.assert(self.tag(n) == t);
+        if (t == .item_fn and self.bodies.len != 0) for (self.bodies) |x| if (x.function == n) {
+            var out = self.stored(t, n);
+            out.body = x.body;
+            return out;
+        };
+        return self.stored(t, n);
+    }
+
+    fn stored(self: *const Tree, comptime t: Tag, n: Index) @FieldType(Node, @tagName(t)) {
         const P = @FieldType(Node, @tagName(t));
         const n_words = comptime words(P);
         if (n_words == 0) return decode(P, &.{});

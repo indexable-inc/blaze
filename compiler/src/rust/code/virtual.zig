@@ -349,7 +349,7 @@ test "rust.code virtual methods select signed relative entries and preserve rece
         if (wrapped) for (&receivers, [_]u64{ 8, 16 }) |*t, bytes| {
             const inner = t.*;
             t.* = try ts.make(.{ .adt = .{ .def = wrapper, .args = try ts.list(&.{.of(.ty, inner)}) } });
-            try known.put(a, t.*, .{ .fields = try a.dupe(ty.Ty, &.{inner}), .info = .{ .size = bytes, .alignment = 8, .offsets = &.{0} }, .c = false });
+            try known.put(a, t.*, .{ .fields = try a.dupe(ty.Ty, &.{inner}), .info = try @import("../layout/mod.zig").held(a, .{ .size = bytes, .alignment = 8, .offsets = &.{0} }), .c = false });
         };
         const concrete_sig = try ts.make(.{ .sig = .{ .abi = .empty, .flags = .{}, .tys = try ts.list(&.{ .of(.ty, receivers[0]), .of(.ty, word), .of(.ty, word) }) } });
         const abstract_sig = try ts.make(.{ .sig = .{ .abi = .empty, .flags = .{}, .tys = try ts.list(&.{ .of(.ty, receivers[1]), .of(.ty, word), .of(.ty, word) }) } });

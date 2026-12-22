@@ -42,9 +42,8 @@ pub fn checkCached(a: A, ts: ty.Types, q: anytype, b: *const h.Body, edition: id
 fn initContext(a: A, ts: ty.Types, q: anytype, b: *const h.Body, edition: ids.Edition, cache: *types.solve.Cache) !Context(@TypeOf(q)) {
     const n = b.exprs.len;
     const m = b.pats.len;
-    var table: types.infer.Table = .init(a, ts);
+    var table: types.infer.Table = .init(a, ts, b.owner.owner());
     table.erased = true;
-    table.home = b.owner.owner();
     return .{
         .a = a,
         .ts = ts,
@@ -160,6 +159,8 @@ pub fn Context(comptime Q: type) type {
         diverging: std.ArrayList(T) = .empty,
         /// Casts such as `f as _`, whose kind waits for a type that a later use gives.
         late_casts: std.ArrayList(struct { cast: E, value: E, source: T, target: T }) = .empty,
+        /// The `let PAT;` that says neither type nor value.
+        bare_lets: std.ArrayList(struct { pat: h.Pat, ty: T }) = .empty,
         loops: std.ArrayList(struct { label: E, ty: T, used: bool = false }) = .empty,
         failure: ?t.Fault = null,
         output: T = .err,
@@ -388,8 +389,13 @@ pub fn Context(comptime Q: type) type {
             try @import("operator.zig").decide(c);
             try scope.finish(c);
             // Keep the origin columns cold until a variable escapes writeback.
+            // Nothing is chosen any more, and many expressions have the same type.
+            var finished: IdMap(T, T) = .empty;
             inline for (.{ c.expr_ty, c.pat_ty, c.local_ty, c.ty_nodes }, 0..) |col, column| for (col, 0..) |*v, i| {
-                v.* = c.finish(v.*) catch |err| {
+                const known = if (v.isLocal()) try finished.getOrPut(c.a, v.*) else null;
+                if (known != null and known.?.found_existing) {
+                    v.* = known.?.value_ptr.*;
+                } else v.* = c.finish(v.*) catch |err| {
                     if (c.failure) |*failure| failure.origin = switch (column) {
                         0 => c.b.expr_origins[i],
                         1 => c.b.pat_origins[i],
@@ -399,6 +405,7 @@ pub fn Context(comptime Q: type) type {
                     };
                     return err;
                 };
+                if (known) |k| k.value_ptr.* = v.*;
                 if (column == 0 and c.ts.tag(v.*) == .arbitrary_int)
                     try @import("integers.zig").checkLiteral(c, @fromBackingInt(@as(u32, @intCast(i))), v.*);
             };
@@ -472,7 +479,7 @@ pub fn Context(comptime Q: type) type {
         }
         /// A binding holds its value, so its type has a known size.
         fn sizes(c: *C) !void {
-            const sized = c.q.lang(.sized) orelse return;
+            if (c.q.lang(.sized) == null) return;
             var proven: std.AutoHashMapUnmanaged(T, void) = .empty;
             const mark = c.table.owed.items.len;
             defer calls.place(c, mark, c.b.value);
@@ -485,17 +492,43 @@ pub fn Context(comptime Q: type) type {
                     .ref, .ptr, .array, .fn_ptr, .fn_def, .closure, .arbitrary_int => continue,
                     else => {},
                 }
-                if ((try proven.getOrPut(c.a, v)).found_existing) continue;
-                const goal = try s.traitGoal(sized, try c.ts.list(&.{.of(.ty, v)}));
-                const result = try s.prove(goal);
-                switch (result.status) {
-                    .yes => {},
-                    .no => return c.report(local.origin, .unsatisfied_bound, goal, result.failed orelse .err),
-                    .ambiguous => return error.GapBindingSize,
-                    .overflow => return error.ObligationOverflow,
-                }
+                try c.holds(&s, &proven, local.origin, v);
+            }
+            // Nothing written and no value says that this type exists.
+            for (c.bare_lets.items) |l| {
+                var w: Held = .{ .c = c, .s = &s, .proven = &proven, .at = c.b.pat_origins[@backingInt(l.pat)] };
+                _ = try w.visit(try c.table.resolve(l.ty));
             }
         }
+        fn holds(c: *C, s: anytype, proven: *std.AutoHashMapUnmanaged(T, void), at: h.Origin, v: T) !void {
+            if ((try proven.getOrPut(c.a, v)).found_existing) return;
+            const goal = try s.traitGoal(c.q.lang(.sized).?, try c.ts.list(&.{.of(.ty, v)}));
+            const result = try s.prove(goal);
+            switch (result.status) {
+                .yes => {},
+                .no => return c.report(at, .unsatisfied_bound, goal, result.failed orelse .err),
+                .ambiguous => return error.GapBindingSize,
+                .overflow => return error.ObligationOverflow,
+            }
+        }
+        /// Each part that lies before or beside another has a known size.
+        const Held = struct {
+            c: *C,
+            s: *types.solve.Solver(Q),
+            proven: *std.AutoHashMapUnmanaged(T, void),
+            at: h.Origin,
+            pub fn visit(w: *Held, v: T) anyerror!T {
+                switch (w.c.ts.get(v)) {
+                    inline .array, .slice => |x| try w.c.holds(w.s, w.proven, w.at, x.elem),
+                    .tuple => |x| {
+                        const parts = w.c.ts.items(x.elems);
+                        if (parts.len != 0) for (parts[0 .. parts.len - 1]) |before| try w.c.holds(w.s, w.proven, w.at, before.term());
+                    },
+                    else => {},
+                }
+                return types.fold.mapChildren(w.c.ts, v, w);
+            }
+        };
         pub fn written(c: *C, id: h.TyNode, on: @FieldType(t.Typed.Annotation, "on")) !T {
             return c.noted(id, try c.lowered(id, null), on);
         }
@@ -563,7 +596,7 @@ pub fn Context(comptime Q: type) type {
             // An unbound result is the destination of the whole join.
             // Binding it to the first arm would prevent function reification.
             const hint = switch (c.b.exprs[@backingInt(e)]) {
-                .if_, .match => if (expected) |v| switch (c.ts.get(c.table.shallow(v))) {
+                .if_, .match => if (expected) |v| switch (c.ts.get(try calls.known(c, v))) {
                     .infer => |x| if (x.kind == .general) null else expected,
                     else => expected,
                 } else null,
@@ -632,6 +665,7 @@ pub fn Context(comptime Q: type) type {
                             c.irrefutable = l.else_ == .none;
                             defer c.irrefutable = false;
                             if (l.init.unwrap()) |init| try scrutinee(c, l.pat, init, value) else try pattern(c, l.pat, value, .move);
+                            if (l.init == .none and hint == null) try c.bare_lets.append(c.a, .{ .pat = l.pat, .ty = value });
                             if (c.lambda.scope) |closure| if (l.init.unwrap()) |init| {
                                 try closure.patterns.put(c.a, init, try c.a.dupe(h.Pat, &.{l.pat}));
                             };
@@ -860,7 +894,7 @@ fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anye
     const result = try c.ts.make(.{ .adt = .{ .def = d, .args = args } });
     // A bare variable expects nothing. Tied to it now, `0..3` would meet its `?X: Iterator` before the fields
     // are seen, and a bound in scope such as `Range<T>: Iterator` would choose T.
-    if (expected) |hint| if (c.ts.tag(c.table.shallow(hint)) != .infer) {
+    if (expected) |hint| if (c.ts.tag(c.table.shallow(hint)) != .infer and !try calls.unsized(c, hint)) {
         _ = try types.relate.eq(&c.table, result, hint);
     };
     try calls.bounds(c, e, d, args);
@@ -892,7 +926,7 @@ fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anye
             var original = try calls.known(c, try c.hinted(base, result));
             // `..Default::default()` says nothing about its own type.
             // `..BitPtr::DANGLING` has parameters that only the result decides.
-            if (c.ts.flags(try c.table.resolve(original)).has_infer and try types.relate.eq(&c.table, original, result)) original = c.table.shallow(result);
+            if ((try c.table.holds(original)).has_infer and try types.relate.eq(&c.table, original, result)) original = c.table.shallow(result);
             const k = c.ts.get(original);
             if (k != .adt or k.adt.def != d) return c.fault(base, .mismatched_types, original, result);
             for (fs, seen) |f, explicit| {

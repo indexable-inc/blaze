@@ -24,7 +24,7 @@
 //!   adt(def) Error!*const Adt
 //!   trait(def) Error!*const Trait
 //!   impl(def) Error!*const Impl
-//!   implsOf(trait, SelfKey) ImplIterator       next() ?Def, every impl that may match, blanket ones included
+//!   implsOf(?Crate, trait, SelfKey) ImplIterator  next() ?Def, every impl that may match and that the crate sees, blanket ones included
 //!   inherentImpls(SelfKey) []const Def
 //!   inherentItems(SelfKey, Symbol) []const Def
 //!   traitsWithMember(Symbol) []const Def       to rule out a method name early
@@ -150,6 +150,15 @@ pub const Callable = struct {
     /// A closure in the body being checked can wait for a type to know what it captures, and so its kind.
     pub const Known = enum { signature, kind, all };
 };
+/// What the value of a constant holds, whatever others of its type do: `None` holds nothing.
+pub const Keeps = struct {
+    /// It owes a drop.
+    drop: bool = true,
+    /// It owes one that cannot run while compiling.
+    stuck: bool = true,
+    /// A shared reference can write to it.
+    cell: bool = true,
+};
 pub const Coroutine = struct {
     kind: Kind,
     resume_ty: ty.Term,
@@ -205,7 +214,14 @@ pub const Trait = struct {
 
 pub const Impl = struct {
     /// Null for an inherent impl. `args` start with the self type.
-    trait: ?struct { def: Def, args: ty.List, polarity: ty.Polarity, constness: ty.Constness },
+    trait: ?struct {
+        def: Def,
+        args: ty.List,
+        polarity: ty.Polarity,
+        constness: ty.Constness,
+        /// The header takes any lifetimes: it fixes none and names none twice.
+        any_lifetimes: bool,
+    },
     self: ty.Ty,
     items: []const Def,
     /// `default impl`, or an impl with `default` items.

@@ -132,12 +132,12 @@ pub fn score(s: *rust.session.Session, db: *Database, keep: A, backing: A, targe
     for (targets) |target| if (target) |r| {
         r.item_faults = r.counts.count();
     };
-    if (ladder.covers(stage, .bodies)) try @import("bodies.zig").score(s, db, keep, backing, targets, ladder.covers(stage, .flow), team, &keys);
+    if (ladder.depthOf(stage)) |depth| try @import("bodies.zig").score(s, db, keep, backing, targets, depth, team, &keys);
     if (ladder.covers(stage, .code)) try @import("code.zig").score(db, keep, backing, targets, stage, triple, team.pool, &keys);
 }
 
 pub fn run(comptime _: type, a: A, io: Io, roots: []const Str, opts: Options, w: *Io.Writer) !u8 {
-    return ladder.runStage(a, io, roots, opts.top, opts.names_root, opts.jobs, opts.unlocked, opts.target, .items, opts.failures, w);
+    return ladder.runStage(a, io, roots, opts, .items, w);
 }
 
 fn matches(types: rust.ty.Types, t: rust.ty.Term, s: Str) bool {
@@ -314,7 +314,7 @@ test "rust.names ladder groups packages missing build targets" {
     var out = Io.Writer.Allocating.init(a);
     const base = try tmp.dir.realPathFileAlloc(t.io, ".", a);
     errdefer std.debug.print("{s}", .{out.written()});
-    try t.expectEqual(ladder.nothing_checked, try ladder.run(a, t.io, &.{base}, 5, null, 1, false, @import("mod.zig").here, false, &out.writer));
+    try t.expectEqual(ladder.nothing_checked, try ladder.runStage(a, t.io, &.{base}, .{ .top = 5, .jobs = 1 }, .names, &out.writer));
     try t.expect(std.mem.startsWith(u8, out.written(), "names: 0/2 crates"));
     try t.expect(std.mem.indexOf(u8, out.written(), "2 sole, 2 crates, 2 faults: NoBuildTargets") != null);
     try t.expect(std.mem.endsWith(u8, out.written(), "error: nothing was checked: NoBuildTargets\n"));

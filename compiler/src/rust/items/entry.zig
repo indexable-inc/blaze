@@ -57,7 +57,7 @@ fn refusal(q: anytype, d: Def, own: bool) anyerror!?[]const u8 {
         try local.init(a);
         const own_ts: ty.Types = .{ .global = ts.global, .local = &local };
         const goal = try own_ts.make(.{ .is_trait = .{ .regions = 0, .trait = tr, .args = try own_ts.list(&.{.of(.ty, try types.fold.erase(own_ts, out))}), .constness = .not, .polarity = .positive } });
-        var table = types.infer.Table.init(a, own_ts);
+        var table = types.infer.Table.init(a, own_ts, d.owner());
         table.erased = true;
         const cache = try a.create(types.solve.Cache);
         cache.* = .{};

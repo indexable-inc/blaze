@@ -28,7 +28,7 @@ const unbounded: u64 = 1 << 62;
 /// The impl that ends a value of the nominal type itself.
 pub fn destructor(q: anytype, def: Def) ?Def {
     if (!q.db.indexed) return null;
-    var impls = q.implsOf(q.lang(.drop) orelse return null, .{ .def = def });
+    var impls = q.implsOf(def.owner(), q.lang(.drop) orelse return null, .{ .def = def });
     return impls.next();
 }
 
