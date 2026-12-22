@@ -512,7 +512,7 @@ pub fn thunk(a: std.mem.Allocator, ts: ty.Types, signature: ty.Sig, symbol: u32,
     // Both sides follow one convention, so every register passes through unread.
     var args: [ssa.MAX_PARAMS]ssa.ValueId = undefined;
     const pair = physical.result.isPair();
-    if (pair) args[0] = try b.stackAlloc(16, 16);
+    if (pair) args[0] = try b.stackAlloc(plan.slot(), 16);
     const forwarded = args[@intFromBool(pair)..][0..physical.params.len];
     for (forwarded, 0..) |*arg, i| arg.* = try b.param(@intCast(i));
     // The callee owns its argument area, so it gets a copy and not the caller's.
