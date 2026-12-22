@@ -202,8 +202,10 @@ pub const FsStats = extern struct {
     word: usize,
     tail: [4096]u8,
 };
-pub extern "c" fn statfs([*:0]const u8, *FsStats) c_int;
-pub extern "c" fn fstatfs(c_int, *FsStats) c_int;
+// On x86-64 macOS the plain names fill the older structure, whose type name is elsewhere.
+const stats_suffix = if (@import("builtin").os.tag == .macos and @import("builtin").cpu.arch == .x86_64) "$INODE64" else "";
+pub const statfs = @extern(*const fn ([*:0]const u8, *FsStats) callconv(.c) c_int, .{ .name = "statfs" ++ stats_suffix });
+pub const fstatfs = @extern(*const fn (c_int, *FsStats) callconv(.c) c_int, .{ .name = "fstatfs" ++ stats_suffix });
 pub extern "c" fn renamex_np(a: [*:0]const u8, b: [*:0]const u8, flags: c_uint) c_int;
 extern "c" fn clonefile([*:0]const u8, [*:0]const u8, u32) c_int;
 
