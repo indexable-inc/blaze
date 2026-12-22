@@ -164,4 +164,22 @@ pub const all = [_]Program{
     \\    ((h ^ h >> 8 ^ h >> 16 ^ h >> 24) & 255) as i32
     \\}
     },
+    .{ .name = "supertraits", .body =
+    \\trait Root { fn root(&self) -> i32; fn twice(&self) -> i32 { self.root() * 2 } }
+    \\trait Left: Root { fn left(&self) -> i32 { self.root() + 1 } }
+    \\trait Pick<T> { fn pick(&self, x: T) -> T; }
+    \\trait Leaf: Left + Pick<u8> + Pick<i32> + Root { fn leaf(&self) -> i32; }
+    \\impl Root for i32 { fn root(&self) -> i32 { *self } }
+    \\impl Left for i32 {}
+    \\impl Pick<u8> for i32 { fn pick(&self, x: u8) -> u8 { x ^ *self as u8 } }
+    \\impl Pick<i32> for i32 { fn pick(&self, x: i32) -> i32 { x - *self } }
+    \\impl Leaf for i32 { fn leaf(&self) -> i32 { *self ^ 21 } }
+    \\impl Root for u8 { fn root(&self) -> i32 { 7 } fn twice(&self) -> i32 { *self as i32 } }
+    \\impl Left for u8 { fn left(&self) -> i32 { 3 } }
+    \\impl Pick<u8> for u8 { fn pick(&self, x: u8) -> u8 { x & *self } }
+    \\impl Pick<i32> for u8 { fn pick(&self, x: i32) -> i32 { x | *self as i32 } }
+    \\impl Leaf for u8 { fn leaf(&self) -> i32 { 11 } }
+    \\fn sum(x: &dyn Leaf) -> i32 { x.root() + x.twice() * 3 + x.left() * 5 + x.leaf() * 7 + Pick::<u8>::pick(x, 90) as i32 * 9 + Pick::<i32>::pick(x, 60) * 11 }
+    \\fn run() -> i32 { (sum(&9i32) * 13 + sum(&6u8)) & 255 }
+    },
 };
