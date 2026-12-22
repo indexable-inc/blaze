@@ -105,6 +105,9 @@ pub fn Scalar(comptime release: bool) type {
             lhss[i] = a;
             rhss[i] = b;
 
+            // The word folder interprets floating bits as f64.
+            if (ty == .f32 or (a < orig_n and tys[a] == .f32)) return;
+
             // 1. Constant folding when both operands are constants.
             if (is_const.get(a) and is_const.get(b)) {
                 if (foldBinop(cur_op, const_val[a], const_val[b])) |folded_val| {
@@ -444,6 +447,7 @@ pub fn Scalar(comptime release: bool) type {
             const const_val = self.const_val;
             const a = canonical[lhss[i]];
             lhss[i] = a;
+            if (ty == .f32) return;
             if (is_const.get(a)) {
                 const cv = const_val[a];
                 const folded: ?u64 = switch (op) {

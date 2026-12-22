@@ -141,11 +141,11 @@ fn eraseWriteOnlySlots(a: Allocator, f: *ssa.Function) !void {
     const lhs = f.insts.items(.lhs);
     const scan = @import("opt/store_forward.zig").EscapeScan{ .f = f, .slots = slots, .candidate = candidates, .base = lhs, .canon = null };
     scan.scan(false);
-    for (ops, lhs) |op, addr| if (op == .load8 or op == .load32 or op == .load64) {
+    for (ops, lhs) |op, addr| if (op == .load8 or op == .load16 or op == .load32 or op == .load64) {
         slots.clear(addr);
     };
     for (ops, lhs, 0..) |op, addr, i| {
-        if (slots.get(i) or ((op == .store8 or op == .store32 or op == .store64) and slots.get(addr)))
+        if (slots.get(i) or ((op == .store8 or op == .store16 or op == .store32 or op == .store64) and slots.get(addr)))
             f.insts.set(i, .{ .op = .nop, .ty = .void });
     }
 }
@@ -282,7 +282,7 @@ fn expand(a: Allocator, f: *ssa.Function, x86: bool) !void {
     const ops = f.insts.items(.op);
     for (ops) |op| {
         if (x86 and (op == .umulh or op == .adds_c)) break;
-        if (op == .load8 or op == .load32 or op == .load64 or op == .store8 or op == .store32 or op == .store64) break;
+        if (op == .load8 or op == .load16 or op == .load32 or op == .load64 or op == .store8 or op == .store16 or op == .store32 or op == .store64) break;
     } else return;
     const map = try a.alloc(u32, ops.len);
     defer a.free(map);
@@ -293,6 +293,8 @@ fn expand(a: Allocator, f: *ssa.Function, x86: bool) !void {
             .adds_c => if (x86) 2 else 1,
             .umulh => if (x86) 18 else 1,
             .load8, .store8, .load64, .store64 => 3,
+            .load16 => 9,
+            .store16 => 8,
             .load32 => 21,
             .store32 => 18,
             else => 1,
@@ -306,14 +308,14 @@ fn expand(a: Allocator, f: *ssa.Function, x86: bool) !void {
     for (ops, 0..) |op, i| {
         const x = f.insts.get(i);
         switch (op) {
-            .load8, .load32, .load64, .store8, .store32, .store64 => {
-                const load = op == .load8 or op == .load32 or op == .load64;
+            .load8, .load16, .load32, .load64, .store8, .store16, .store32, .store64 => {
+                const load = op == .load8 or op == .load16 or op == .load32 or op == .load64;
                 const wide = op == .load64 or op == .store64;
                 const offset = if (load) x.rhs else x.aux;
-                // Confined SSA has byte and word operations only. Split u32
-                // into four little-endian accesses, never overread a tail.
+                // Confined SSA has byte and word operations only. Split narrow words
+                // into little-endian accesses, never overread a tail.
                 var value: u32 = undefined;
-                for (0..@as(usize, if (op == .load32 or op == .store32) 4 else 1)) |j| {
+                for (0..@as(usize, if (op == .load32 or op == .store32) 4 else if (op == .load16 or op == .store16) 2 else 1)) |j| {
                     const addr = try b.bin(.add, x.lhs, try b.push(ssa.Inst.makeConst(.u64, @as(u64, offset) + j)));
                     if (load) {
                         const part = try b.push(.{ .op = if (wide) .sfi_load64 else .sfi_load8, .ty = .u64, .lhs = addr });

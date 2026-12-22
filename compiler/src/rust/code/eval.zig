@@ -1,0 +1,407 @@
+//! Interpreter for monomorphic, lowered bodies on little-endian 64-bit targets.
+//! Only integer bit patterns cross the public boundary. Pointers stay in Memory.
+const std = @import("std");
+const graph = @import("../flow/graph.zig");
+const ty = @import("../types/ty.zig");
+const layout = @import("../layout/mod.zig");
+const memory = @import("memory.zig");
+const Pointer = memory.Pointer;
+const A = std.mem.Allocator;
+
+const Int = struct {
+    bytes: u8,
+    signed: bool,
+
+    fn of(ts: ty.Types, t: ty.Ty) !Int {
+        if (ts.tag(t) != .prim) return error.GapNonInteger;
+        const p = ts.get(t).prim;
+        const signed = switch (p) {
+            .bool, .u8, .u16, .char, .u32, .usize, .u64, .u128 => false,
+            .i8, .i16, .i32, .isize, .i64, .i128 => true,
+            .str, .never, .f16, .f32, .f64, .f128 => return error.GapNonInteger,
+        };
+        return .{ .bytes = @intCast(layout.primitive(p).size), .signed = signed };
+    }
+
+    fn mask(self: Int) u128 {
+        return @as(u128, std.math.maxInt(u128)) >> @as(u7, @intCast(128 - self.bytes * 8));
+    }
+
+    fn extend(self: Int, bits: u128) u128 {
+        const high = self.mask() ^ (self.mask() >> 1);
+        return if (self.signed and bits & high != 0) bits | ~self.mask() else bits;
+    }
+
+    fn binary(self: Int, op: graph.BinaryOp, x: u128, y: u128) !Result {
+        switch (self.bytes) {
+            inline 1, 2, 4, 8, 16 => |n| {
+                if (self.signed) return compute(@Int(.signed, 8 * n), op, x, y);
+                return compute(@Int(.unsigned, 8 * n), op, x, y);
+            },
+            else => unreachable,
+        }
+    }
+};
+
+const Result = struct { bits: u128, overflow: bool = false };
+
+fn compute(comptime T: type, op: graph.BinaryOp, x: u128, y: u128) !Result {
+    const width = @bitSizeOf(T);
+    const U = @Int(.unsigned, width);
+    const lhs: T = @bitCast(@as(U, @truncate(x)));
+    const rhs: T = @bitCast(@as(U, @truncate(y)));
+    const shift: std.math.Log2Int(T) = @truncate(y);
+    var overflow = false;
+    const result: T = switch (op) {
+        .add, .sub, .mul => blk: {
+            const r = if (op == .add) @addWithOverflow(lhs, rhs) else if (op == .sub) @subWithOverflow(lhs, rhs) else @mulWithOverflow(lhs, rhs);
+            overflow = r[1] != 0;
+            break :blk r[0];
+        },
+        .div, .rem => blk: {
+            if (rhs == 0) return error.DivisionByZero;
+            if (comptime std.math.minInt(T) < 0) {
+                if (lhs == std.math.minInt(T) and rhs == -1) return error.DivisionOverflow;
+            }
+            break :blk if (op == .div) @divTrunc(lhs, rhs) else @rem(lhs, rhs);
+        },
+        .bit_xor => lhs ^ rhs,
+        .bit_and => lhs & rhs,
+        .bit_or => lhs | rhs,
+        .shl, .shr => blk: {
+            overflow = y >= width;
+            break :blk if (op == .shl) lhs << shift else lhs >> shift;
+        },
+        .eq => @intFromBool(lhs == rhs),
+        .ne => @intFromBool(lhs != rhs),
+        .lt => @intFromBool(lhs < rhs),
+        .gt => @intFromBool(lhs > rhs),
+        .le => @intFromBool(lhs <= rhs),
+        .ge => @intFromBool(lhs >= rhs),
+        .cmp => return error.GapThreeWayComparison,
+        .offset => return error.GapPointerArithmetic,
+    };
+    return .{ .bits = @as(U, @bitCast(result)), .overflow = overflow };
+}
+
+fn range(comptime T: type, items: []const T, r: graph.Range) ![]const T {
+    if (r.start > items.len or r.len > items.len - r.start) return error.InvalidGraphRange;
+    return items[r.start..][0..r.len];
+}
+
+const Slot = struct { address: Pointer, t: ty.Ty };
+const Value = struct { bits: u128, t: ty.Ty };
+
+const Shape = struct { size: u64, alignment: u32, offsets: [2]i64 = .{ 0, 0 } };
+
+const Frame = struct {
+    a: A,
+    ts: ty.Types,
+    body: *const graph.Body,
+    locals: []?Pointer,
+    mem: memory.Memory = .{},
+
+    fn checkedType(self: *Frame, t: ty.Ty) !ty.Ty {
+        if (self.ts.tag(t) != .tuple) return error.GapCheckedTuple;
+        const fields = self.ts.items(self.ts.get(t).tuple.elems);
+        if (fields.len != 2 or fields[1].term() != ty.Ty.bool) return error.GapCheckedTuple;
+        _ = try Int.of(self.ts, fields[0].term());
+        return fields[0].term();
+    }
+
+    fn pointee(self: *Frame, t: ty.Ty) !ty.Ty {
+        const elem = switch (self.ts.get(t)) {
+            inline .ref, .ptr => |p| p.ty,
+            else => return error.GapPointerType,
+        };
+        _ = try Int.of(self.ts, elem);
+        return elem;
+    }
+
+    fn shape(self: *Frame, t: ty.Ty) !Shape {
+        if (t == ty.Ty.unit) return .{ .size = 0, .alignment = 1 };
+        if (self.ts.tag(t) == .ptr or self.ts.tag(t) == .ref) {
+            _ = try self.pointee(t);
+            return .{ .size = 8, .alignment = 8 };
+        }
+        if (self.ts.tag(t) == .tuple) {
+            const elem = try self.checkedType(t);
+            const info = layout.primitive(self.ts.get(elem).prim);
+            var scratch: [64]u8 align(8) = undefined;
+            var stack = std.heap.FixedBufferAllocator.init(&scratch);
+            const pair = try layout.record(stack.allocator(), &.{ info, layout.primitive(.bool) }, .{});
+            return .{ .size = pair.size, .alignment = pair.alignment, .offsets = .{ @intCast(pair.offsets[0]), @intCast(pair.offsets[1]) } };
+        }
+        _ = try Int.of(self.ts, t);
+        const info = layout.primitive(self.ts.get(t).prim);
+        return .{ .size = info.size, .alignment = info.alignment };
+    }
+
+    fn live(self: *Frame, i: usize) !void {
+        if (i >= self.locals.len) return error.InvalidLocal;
+        if (self.locals[i]) |old| try self.mem.free(old);
+        const s = try self.shape(self.body.locals[i].ty);
+        self.locals[i] = try self.mem.alloc(self.a, s.size, s.alignment);
+    }
+
+    fn place(self: *Frame, p: graph.Place) !Slot {
+        const i = @backingInt(p.local);
+        if (i >= self.locals.len) return error.InvalidLocal;
+        var slot: Slot = .{ .address = self.locals[i] orelse return error.DeadLocal, .t = self.body.locals[i].ty };
+        for (try range(graph.Projection, self.body.projections, p.path)) |proj| switch (proj) {
+            .deref => {
+                slot.t = try self.pointee(slot.t);
+                slot.address = try self.mem.readPointer(slot.address, 8);
+            },
+            .field => |f| {
+                const first = try self.checkedType(slot.t);
+                if (f.index > 1 or f.ty != (if (f.index == 0) first else ty.Ty.bool)) return error.InvalidField;
+                slot.address = try self.mem.offset(slot.address, (try self.shape(slot.t)).offsets[f.index]);
+                slot.t = f.ty;
+            },
+            .index, .constant_index, .subslice => return error.GapIndexProjection,
+            .downcast => return error.GapDowncast,
+        };
+        return slot;
+    }
+
+    fn read(self: *Frame, slot: Slot) !u128 {
+        const int = try Int.of(self.ts, slot.t);
+        const bits = try self.mem.read(slot.address, int.bytes, int.bytes);
+        try validate(slot.t, bits);
+        return bits;
+    }
+
+    fn write(self: *Frame, slot: Slot, bits: u128) !void {
+        const int = try Int.of(self.ts, slot.t);
+        const value = bits & int.mask();
+        try validate(slot.t, value);
+        try self.mem.write(slot.address, int.bytes, int.bytes, value);
+    }
+
+    fn validate(t: ty.Ty, value: u128) !void {
+        if (t == ty.Ty.bool and value > 1) return error.InvalidBool;
+        if (t == ty.Ty.prim(.char) and (value > 0x10ffff or (value >= 0xd800 and value <= 0xdfff))) return error.InvalidChar;
+    }
+
+    fn operand(self: *Frame, op: graph.Operand) !Value {
+        switch (op) {
+            .copy, .move => |p| {
+                const src = try self.place(p);
+                const bits = try self.read(src);
+                if (op == .move) try self.mem.uninit(src.address, (try self.shape(src.t)).size);
+                return .{ .bits = bits, .t = src.t };
+            },
+            .constant => |c| {
+                if (c.value != .term) return error.GapConstant;
+                const term = self.ts.get(c.value.term);
+                if (term != .ct_int) return error.GapUnevaluatedConstant;
+                const n = term.ct_int;
+                const bits = @as(u128, n.w0) | @as(u128, n.w1) << 32 | @as(u128, n.w2) << 64 | @as(u128, n.w3) << 96;
+                const truncated = bits & (try Int.of(self.ts, c.ty)).mask();
+                try validate(c.ty, truncated);
+                return .{ .bits = truncated, .t = c.ty };
+            },
+        }
+    }
+
+    fn assign(self: *Frame, dst: Slot, rv: graph.Rvalue) !void {
+        switch (rv) {
+            .use => |op| switch (op) {
+                .copy, .move => |p| {
+                    const src = try self.place(p);
+                    if (dst.t != src.t) return error.InvalidAssignment;
+                    const s = try self.shape(dst.t);
+                    try self.mem.copy(dst.address, src.address, s.size, s.alignment, false);
+                    if (op == .move and !std.meta.eql(src.address, dst.address)) try self.mem.uninit(src.address, s.size);
+                },
+                .constant => |c| {
+                    if (c.value == .zero_sized and dst.t == ty.Ty.unit) return;
+                    try self.write(dst, (try self.operand(op)).bits);
+                },
+            },
+            inline .binary, .unchecked, .checked => |b, kind| {
+                const x = try self.operand(b.lhs);
+                const y = try self.operand(b.rhs);
+                const int = try Int.of(self.ts, x.t);
+                const result = try int.binary(b.op, x.bits, y.bits);
+                if (kind == .unchecked and result.overflow) return error.UncheckedOverflow;
+                if (kind == .checked) {
+                    if (try self.checkedType(dst.t) != x.t) return error.InvalidCheckedType;
+                    const pair = try self.shape(dst.t);
+                    try self.write(.{ .address = try self.mem.offset(dst.address, pair.offsets[0]), .t = x.t }, result.bits);
+                    try self.mem.write(try self.mem.offset(dst.address, pair.offsets[1]), 1, 1, @intFromBool(result.overflow));
+                } else try self.write(dst, result.bits);
+            },
+            .unary => |u| {
+                const v = try self.operand(u.value);
+                try self.write(dst, switch (u.op) {
+                    .neg => 0 -% v.bits,
+                    .not => if (v.t == ty.Ty.bool) v.bits ^ 1 else ~v.bits,
+                    .ptr_metadata => return error.GapPointerMetadata,
+                });
+            },
+            .cast => |c| {
+                if (c.kind != .int_to_int) return error.GapNonIntegerCast;
+                const v = try self.operand(c.value);
+                try self.write(dst, (try Int.of(self.ts, v.t)).extend(v.bits));
+            },
+            inline .ref, .raw_ref => |r| {
+                const src = try self.place(r.place);
+                if (try self.pointee(dst.t) != src.t) return error.InvalidReference;
+                try self.mem.writePointer(dst.address, 8, src.address);
+            },
+            .size_of => |t| try self.write(dst, (try self.shape(t)).size),
+            .align_of => |t| try self.write(dst, (try self.shape(t)).alignment),
+            .repeat => return error.GapArrayRepeat,
+            .thread_local => return error.GapThreadLocal,
+            .discriminant => return error.GapDiscriminant,
+            .aggregate => return error.GapAggregate,
+            .runtime_check => return error.GapRuntimeCheck,
+        }
+    }
+
+    fn execute(self: *Frame, stmt: graph.Statement) !void {
+        switch (stmt) {
+            .assign => |s| try self.assign(try self.place(s.place), s.value),
+            .storage_live => |l| try self.live(@backingInt(l)),
+            .storage_dead => |l| {
+                const i = @backingInt(l);
+                if (i >= self.locals.len) return error.InvalidLocal;
+                if (self.locals[i]) |p| try self.mem.free(p);
+                self.locals[i] = null;
+            },
+            .assume => |op| if ((try self.operand(op)).bits != 1) return error.AssumptionViolated,
+            .set_discriminant => return error.GapDiscriminant,
+            .copy_nonoverlapping => return error.GapCopyNonoverlapping,
+            .fake_read, .ascribe, .mention => return error.NotLowered,
+        }
+    }
+
+    fn run(self: *Frame, fuel: u64) !u128 {
+        var current: graph.Block = .entry;
+        var remaining = fuel;
+        while (remaining != 0) {
+            if (@backingInt(current) >= self.body.blocks.len) return error.InvalidBlock;
+            const block = self.body.blocks[@backingInt(current)];
+            if (block.statements.len >= remaining) return error.EvalLimit;
+            remaining -= @as(u64, block.statements.len) + 1;
+            for (try range(graph.Statement, self.body.statements, block.statements)) |stmt| try self.execute(stmt);
+            current = switch (block.terminator) {
+                .goto => |next| next,
+                .return_ => {
+                    const ret = try self.place(.of(.ret));
+                    if (ret.t == ty.Ty.unit) return 0;
+                    return self.read(ret);
+                },
+                .switch_int => |s| blk: {
+                    const v = try self.operand(s.value);
+                    const int = try Int.of(self.ts, s.ty);
+                    for (try range(graph.Target, self.body.targets, s.targets)) |target| {
+                        if (v.bits == (target.value & int.mask())) break :blk target.block;
+                    }
+                    break :blk s.otherwise orelse return error.UnreachableExecuted;
+                },
+                .assert => |check| blk: {
+                    if ((try self.operand(check.cond)).bits != @intFromBool(check.expected)) return error.AssertionFailed;
+                    break :blk check.target;
+                },
+                .unreachable_ => return error.UnreachableExecuted,
+                .call, .tail_call => return error.GapCall,
+                .drop => return error.GapDrop,
+                .unwind_resume, .unwind_terminate => return error.GapUnwind,
+                .yield, .false_edge, .false_unwind => return error.NotLowered,
+                .asm_ => return error.GapAsm,
+            };
+        }
+        return error.EvalLimit;
+    }
+};
+
+pub fn eval(a: A, ts: ty.Types, body: *const graph.Body, args: []const u128) !u128 {
+    return evalWithFuel(a, ts, body, args, 1_000_000);
+}
+
+pub fn evalWithFuel(a: A, ts: ty.Types, body: *const graph.Body, args: []const u128, fuel: u64) !u128 {
+    if (body.phase != .lowered) return error.NotLowered;
+    if (body.spread) return error.GapSpreadArguments;
+    if (args.len != body.args or args.len >= body.locals.len) return error.InvalidArguments;
+    const locals = try a.alloc(?Pointer, body.locals.len);
+    defer a.free(locals);
+    @memset(locals, null);
+    var frame: Frame = .{ .a = a, .ts = ts, .body = body, .locals = locals };
+    defer frame.mem.deinit(a);
+    for (locals, 0..) |_, i| try frame.live(i);
+    for (args, 1..) |value, i| try frame.write(.{ .address = locals[i].?, .t = body.locals[i].ty }, value);
+    return frame.run(fuel);
+}
+
+test "rust.code.eval integer boundaries, signed shifts and faults" {
+    const t = std.testing;
+    const Case = struct { int: Int, op: graph.BinaryOp, a: u128, b: u128, expected: u128, overflow: bool = false };
+    const byte: Int = .{ .bytes = 1, .signed = true };
+    const wide: Int = .{ .bytes = 16, .signed = false };
+    for ([_]Case{
+        .{ .int = byte, .op = .add, .a = 127, .b = 1, .expected = 128, .overflow = true },
+        .{ .int = byte, .op = .sub, .a = 128, .b = 1, .expected = 127, .overflow = true },
+        .{ .int = byte, .op = .shr, .a = 128, .b = 9, .expected = 192, .overflow = true },
+        .{ .int = byte, .op = .div, .a = 249, .b = 3, .expected = 254 },
+        .{ .int = byte, .op = .rem, .a = 249, .b = 3, .expected = 255 },
+        .{ .int = wide, .op = .mul, .a = 1 << 127, .b = 2, .expected = 0, .overflow = true },
+    }) |c| {
+        const result = try c.int.binary(c.op, c.a, c.b);
+        try t.expectEqual(c.expected, result.bits);
+        try t.expectEqual(c.overflow, result.overflow);
+    }
+    try t.expectError(error.DivisionOverflow, byte.binary(.rem, 128, 255));
+    try t.expectError(error.DivisionByZero, wide.binary(.div, 1, 0));
+}
+
+test "rust.code.eval checked overflow branches through a reference and respects storage death" {
+    const t = std.testing;
+    const g = try t.allocator.create(ty.Global);
+    defer t.allocator.destroy(g);
+    try g.init(t.allocator);
+    defer g.deinit();
+    const ts: ty.Types = .{ .global = g };
+    const pair = try ts.make(.{ .tuple = .{ .elems = try ts.list(&.{ .of(.ty, .i32), .of(.ty, .bool) }) } });
+    const ptr = try ts.make(.{ .ref = .{ .ty = .i32, .region = .re_erased, .mutability = .not } });
+    const origin: @import("../body/hir.zig").Origin = .{ .place = .{ .buffer = @fromBackingInt(0), .node = .none }, .token = @fromBackingInt(0) };
+    var locals: [5]graph.LocalInfo = undefined;
+    for (&locals, [_]ty.Ty{ .i32, .i32, .i32, pair, ptr }) |*local, local_ty| local.* = .{ .ty = local_ty, .mutable = true, .origin = origin };
+    const a: graph.Place = .of(@fromBackingInt(1));
+    const b: graph.Place = .of(@fromBackingInt(2));
+    const c: graph.Place = .of(@fromBackingInt(3));
+    const d: graph.Place = .of(@fromBackingInt(4));
+    const low: graph.Place = .{ .local = c.local, .path = .{ .len = 1 } };
+    const high: graph.Place = .{ .local = c.local, .path = .{ .start = 1, .len = 1 } };
+    const deref: graph.Place = .{ .local = d.local, .path = .{ .start = 2, .len = 1 } };
+    var statements = [_]graph.Statement{
+        .{ .assign = .{ .place = c, .value = .{ .checked = .{ .op = .add, .lhs = .{ .copy = a }, .rhs = .{ .copy = b } } } } },
+        .{ .assign = .{ .place = d, .value = .{ .ref = .{ .region = .erased, .kind = .shared, .place = low } } } },
+        .{ .assume = .{ .copy = high } },
+        .{ .assign = .{ .place = .of(.ret), .value = .{ .use = .{ .copy = deref } } } },
+    };
+    const body: graph.Body = .{
+        .phase = .lowered,
+        .owner = .none,
+        .args = 2,
+        .locals = &locals,
+        .blocks = &.{
+            .{ .origin = origin, .statements = .{ .len = 2 }, .terminator = .{ .switch_int = .{ .value = .{ .copy = high }, .ty = .bool, .targets = .{ .len = 1 }, .otherwise = .entry } } },
+            .{ .origin = origin, .statements = .{ .start = 2, .len = 2 }, .terminator = .return_ },
+        },
+        .statements = &statements,
+        .statement_origins = &@as([4]@TypeOf(origin), @splat(origin)),
+        .projections = &.{ .{ .field = .{ .index = 0, .ty = .i32 } }, .{ .field = .{ .index = 1, .ty = .bool } }, .deref },
+        .targets = &.{.{ .value = 1, .block = @fromBackingInt(1) }},
+        .operands = &.{},
+        .promoted = &.{},
+        .asms = &.{},
+        .annotations = &.{},
+    };
+    try t.expectEqual(0x80000000, try eval(t.allocator, ts, &body, &.{ 0x7fffffff, 1 }));
+    try t.expectError(error.EvalLimit, evalWithFuel(t.allocator, ts, &body, &.{ 0, 0 }, 9));
+    statements[2] = .{ .storage_dead = c.local };
+    try t.expectError(error.DanglingPointer, eval(t.allocator, ts, &body, &.{ 0x7fffffff, 1 }));
+}

@@ -104,12 +104,14 @@ pub fn atomic(self: Calls, i: ValueId, op: Atomic) CodegenError!void {
     const args = [_]ValueId{ self.func.insts.items(.lhs)[i], self.func.insts.items(.rhs)[i], self.func.insts.items(.aux)[i] };
     try self.arguments(args[0..if (cas) @as(usize, 3) else 2], null);
     if (cas and ty == .u8) try self.code.append(self.allocator, enc.andImm(1, 1, comptime enc.LogicalImm64.lowMask(0xff).?));
+    if (cas and ty == .u16) try self.code.append(self.allocator, enc.andImm(1, 1, comptime enc.LogicalImm64.lowMask(0xffff).?));
     const retry = self.code.items.len;
     try self.code.append(self.allocator, switch (ty) {
         .u64 => enc.ldaxr64(3, 0),
         .u32 => enc.ldaxr32(3, 0),
+        .u16 => enc.ldaxrh(3, 0),
         .u8 => enc.ldaxrb(3, 0),
-        .void, .ptr, .i1 => return error.UnsupportedOp,
+        .void, .ptr, .i1, .f32, .f64, .u8x8, .u8x16, .u16x4, .u16x8, .u32x2, .u32x4, .u64x1, .u64x2, .f32x2, .f32x4, .f64x1, .f64x2 => return error.UnsupportedOp,
     });
     try self.code.append(self.allocator, switch (op) {
         .cas => if (ty == .u64) enc.cmpReg(3, 1) else enc.cmpWReg(3, 1),
@@ -125,8 +127,9 @@ pub fn atomic(self: Calls, i: ValueId, op: Atomic) CodegenError!void {
     try self.code.append(self.allocator, switch (ty) {
         .u64 => enc.stlxr64(4, 2, 0),
         .u32 => enc.stlxr32(4, 2, 0),
+        .u16 => enc.stlxrh(4, 2, 0),
         .u8 => enc.stlxrb(4, 2, 0),
-        .void, .ptr, .i1 => unreachable,
+        .void, .ptr, .i1, .f32, .f64, .u8x8, .u8x16, .u16x4, .u16x8, .u32x2, .u32x4, .u64x1, .u64x2, .f32x2, .f32x4, .f64x1, .f64x2 => unreachable,
     });
     try self.code.append(self.allocator, enc.cbnzW(4, -@as(i19, @intCast(self.code.items.len - retry))));
     if (cas) {

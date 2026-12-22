@@ -52,6 +52,10 @@ pub fn compileFunction(
     global_patches: *std.ArrayListUnmanaged(GlobalPatch),
     extern_patches: *std.ArrayListUnmanaged(ExternPatch),
 ) CodegenError!u32 {
+    // Scalar locations cannot preserve vector lanes across spills or calls.
+    if (original.ret_type.isVector()) return error.UnsupportedOp;
+    for (original.param_types[0..original.param_count]) |ty| if (ty.isVector()) return error.UnsupportedOp;
+    for (original.insts.items(.ty)) |ty| if (ty.isVector()) return error.UnsupportedOp;
     // Linux and Darwin share the native register and frame conventions.
     const mode: CodegenMode = if (syscall_target == .linux_jit) .native else syscall_target;
     // The shared optimizer also feeds cross-target and sandbox builds.
@@ -225,8 +229,9 @@ pub fn compileFunction(
                     try code.append(allocator, switch (func.insts.items(.ty)[i]) {
                         .u64 => if (load) enc.ldar64(rt, ptr) else enc.stlr64(rt, ptr),
                         .u32 => if (load) enc.ldar32(rt, ptr) else enc.stlr32(rt, ptr),
+                        .u16 => if (load) enc.ldarh(rt, ptr) else enc.stlrh(rt, ptr),
                         .u8 => if (load) enc.ldarb(rt, ptr) else enc.stlrb(rt, ptr),
-                        .void, .ptr, .i1 => return error.UnsupportedOp,
+                        .void, .ptr, .i1, .f32, .f64, .u8x8, .u8x16, .u16x4, .u16x8, .u32x2, .u32x4, .u64x1, .u64x2, .f32x2, .f32x4, .f64x1, .f64x2 => return error.UnsupportedOp,
                     });
                     if (load and dst.tag != .none) try emitStoreToLoc(allocator, code, dst, rt);
                 },
@@ -327,7 +332,7 @@ pub fn compileFunction(
                     }
                     if (dst.tag != .reg) try emitStoreToLoc(allocator, code, dst, rd);
                 },
-                .load8, .load32, .load64 => {
+                .load8, .load16, .load32, .load64 => {
                     const ptr_loc = locs[lhss[i]];
                     if (mode.isSfi() and ptr_loc.tag != .stack_obj) {
                         return error.UnconfinedMemForbiddenInSfi;
@@ -349,7 +354,7 @@ pub fn compileFunction(
                     try emitLoadMem(allocator, code, op, rd, base_reg, total_off);
                     if (dst.tag != .reg) try emitStoreToLoc(allocator, code, dst, rd);
                 },
-                .store8, .store32, .store64 => {
+                .store8, .store16, .store32, .store64 => {
                     const ptr_loc = locs[lhss[i]];
                     if (mode.isSfi() and ptr_loc.tag != .stack_obj) {
                         return error.UnconfinedMemForbiddenInSfi;
@@ -499,12 +504,13 @@ fn canDelay(func: *const Function, a: regalloc.Allocation, i: u32, u: u32) bool 
             if (lhs[u] != i or a.locs[lhs[i]].tag == .stack_obj) return false;
             const size: u32 = switch (op) {
                 .load8, .store8 => 1,
+                .load16, .store16 => 2,
                 .load32, .store32 => 4,
                 .load64, .store64 => 8,
                 else => return false,
             };
             const off = switch (op) {
-                .load8, .load32, .load64 => rhs[u],
+                .load8, .load16, .load32, .load64 => rhs[u],
                 else => aux[u],
             };
             if (off != 0 or (aux[i] != 1 and aux[i] != size)) return false;

@@ -31,8 +31,8 @@ pub const SsaBuilder = @import("builder.zig").SsaBuilder;
 /// - binary ops (`add`..`cmp_ule`): `lhs` = ValueId, `rhs` = ValueId
 /// - `select`: `lhs` = cond ValueId, `rhs` = true ValueId, `aux` = false ValueId
 /// - `stack_alloc`: `lhs` = byte size, `rhs` = alignment (default 8)
-/// - `load8/32/64`: `lhs` = ptr ValueId, `rhs` = immediate byte offset
-/// - `store8/32/64`: `lhs` = ptr ValueId, `rhs` = val ValueId, `aux` = immediate byte offset
+/// - `load8/16/32/64`: `lhs` = ptr ValueId, `rhs` = immediate byte offset
+/// - `store8/16/32/64`: `lhs` = ptr ValueId, `rhs` = val ValueId, `aux` = immediate byte offset
 /// - `gep`: `lhs` = base ptr ValueId, `rhs` = index ValueId, `aux` = element scale (1,2,4,8...)
 /// - `block`: `aux` = BlockId
 /// - `jump`: `aux` = target BlockId
@@ -83,15 +83,12 @@ pub const BlockInfo = struct {
     preds_len: u32 = 0,
 };
 
-pub fn isColdFunctionName(name: []const u8) bool {
-    for ([_][]const u8{
-        "panic",        "abort",               "unreachable",     "unwrap_failed",     "expect_failed",
-        "bounds_check", "index_out_of_bounds", "slice_end_index", "slice_start_index",
-    }) |needle| {
-        if (std.mem.find(u8, name, needle) != null) return true;
-    }
-    return false;
-}
+pub const Attributes = packed struct(u8) {
+    cold: bool = false,
+    noreturn_: bool = false,
+    inlining: enum(u2) { auto, hint, always, never } = .auto,
+    _: u4 = 0,
+};
 
 pub const MAX_PARAMS: usize = 32;
 
@@ -99,6 +96,7 @@ pub const Function = struct {
     // Bit i certifies that pointer parameter i is exclusive for the call.
     param_noalias_mask: u32 = 0,
     name: []const u8,
+    attrs: Attributes = .{},
     param_types: [MAX_PARAMS]IrType = @splat(.void),
     param_count: u8 = 0,
     ret_type: IrType = .u64,
@@ -126,7 +124,7 @@ pub const Function = struct {
             if (ops[i] == .call) {
                 const module = module_opt orelse continue;
                 const funcs = module.functions.items;
-                if (auxs[i] < funcs.len and isColdFunctionName(funcs[auxs[i]].name)) return true;
+                if (auxs[i] < funcs.len and funcs[auxs[i]].attrs.cold) return true;
             }
         }
         return false;

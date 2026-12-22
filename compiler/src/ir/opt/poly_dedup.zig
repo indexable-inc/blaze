@@ -28,19 +28,20 @@ pub const Result = struct {
     }
 };
 
-const Columns = [12][]const u8;
+const Columns = [13][]const u8;
 
 fn columns(f: *const ssa.Function) Columns {
     // Only dense columns, never struct padding, capacity or allocator state.
     comptime {
         if (@import("builtin").cpu.arch.endian() != .little or
             @sizeOf(ssa.BlockInfo) != 16 or @sizeOf(ssa.PhiIncoming) != 8 or
-            @typeInfo(ssa.Function).@"struct".field_names.len != 10 or
+            @typeInfo(ssa.Function).@"struct".field_names.len != 11 or
             @typeInfo(ssa.Inst).@"struct".field_names.len != 5)
             @compileError("review SSA body key layout");
     }
     const bytes = std.mem.sliceAsBytes;
     return .{
+        std.mem.asBytes(&f.attrs),
         std.mem.asBytes(&f.param_noalias_mask),
         bytes(f.param_types[0..f.param_count]),
         std.mem.asBytes(&f.ret_type),
@@ -58,7 +59,7 @@ fn columns(f: *const ssa.Function) Columns {
 
 pub fn valId(f: *const ssa.Function) ValId {
     var h = std.crypto.hash.Blake3.init(.{});
-    h.update("blaze.ssa.body.v2");
+    h.update("blaze.ssa.body.v3");
     for (columns(f)) |data| {
         const len: u64 = data.len;
         h.update(std.mem.asBytes(&len));
@@ -155,7 +156,7 @@ fn fold(a: Allocator, module: *ssa.Module, pinned: []bool, sizes_opt: ?[]const u
                 aliases[i] = aliases[entry.key_ptr.*];
                 result.folded += 1;
 
-                for (columns(f)[2..]) |data| result.ir_bytes_saved += data.len;
+                for (columns(f)[3..]) |data| result.ir_bytes_saved += data.len;
                 if (sizes_opt) |sizes| {
                     result.code_bytes_saved = try std.math.add(usize, result.code_bytes_saved.?, sizes[i]);
                 }

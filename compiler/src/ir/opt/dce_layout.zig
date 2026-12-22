@@ -158,20 +158,15 @@ pub fn compactAndDce(
     // Keep potential traps observable even when their results are dead.
     for (0..orig_n) |i| {
         const op = ops[i];
-        const store_width: u32 = switch (op) {
-            .store8 => 1,
-            .store32 => 4,
-            .store64 => 8,
-            else => 0,
-        };
+        const store_width: u32 = if (op.isStore()) op.accessWidth() else 0;
         if (store_width != 0 and has_stack_alloc and local.get(lhss[i]) and @as(u64, auxs[i]) + store_width <= lhss[lhss[i]]) {
             links[i] = links[lhss[i]];
             links[lhss[i]] = @intCast(i);
         } else if (op.isSideEffecting() or switch (op) {
             .sfi_load8, .sfi_load64 => true,
-            .load8, .load32, .load64 => blk: {
+            .load8, .load16, .load32, .load64 => blk: {
                 const ptr = canonical[lhss[i]];
-                const width: u32 = if (op == .load8) 1 else if (op == .load32) 4 else 8;
+                const width: u32 = op.accessWidth();
                 break :blk ptr >= orig_n or ops[ptr] != .stack_alloc or @as(u64, rhss[i]) + width > lhss[ptr];
             },
             .udiv, .urem, .sdiv => blk: {
@@ -194,7 +189,7 @@ pub fn compactAndDce(
     while (worklist.items.len > 0) {
         const id = worklist.pop().?;
         if (id >= orig_n) continue; // Hoisted const has no operands.
-        if (ops[id] == .load8 or ops[id] == .load32 or ops[id] == .load64) {
+        if (ops[id] == .load8 or ops[id] == .load16 or ops[id] == .load32 or ops[id] == .load64) {
             const slot = lhss[id];
             if (has_stack_alloc and local.get(slot)) {
                 var store = links[slot];
@@ -236,6 +231,7 @@ pub fn compactAndDce(
             .fcmp_lt,
             .fcmp_le,
             .store8,
+            .store16,
             .store32,
             .store64,
             .gep,
@@ -257,7 +253,7 @@ pub fn compactAndDce(
                 mark(live, &worklist, canonical, rhss[id]);
                 mark(live, &worklist, canonical, auxs[id]);
             },
-            .atomic_load, .load8, .load32, .load64, .sfi_load8, .sfi_load64, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64, .branch, .ret, .copy => {
+            .atomic_load, .load8, .load16, .load32, .load64, .sfi_load8, .sfi_load64, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64, .branch, .ret, .copy => {
                 mark(live, &worklist, canonical, lhss[id]);
             },
             .phi => {
@@ -428,6 +424,7 @@ fn emitCompact(allocator: Allocator, scratch: Allocator, func: *Function, hoiste
             .fcmp_lt,
             .fcmp_le,
             .store8,
+            .store16,
             .store32,
             .store64,
             .gep,
@@ -449,7 +446,7 @@ fn emitCompact(allocator: Allocator, scratch: Allocator, func: *Function, hoiste
                 n_rhss[idx] = resolveNew(canonical, remap, n_rhss[idx]);
                 n_auxs[idx] = resolveNew(canonical, remap, n_auxs[idx]);
             },
-            .atomic_load, .load8, .load32, .load64, .sfi_load8, .sfi_load64, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64, .branch, .ret, .copy => {
+            .atomic_load, .load8, .load16, .load32, .load64, .sfi_load8, .sfi_load64, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64, .branch, .ret, .copy => {
                 n_lhss[idx] = resolveNew(canonical, remap, n_lhss[idx]);
             },
             .phi => {
