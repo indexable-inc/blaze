@@ -301,9 +301,13 @@ pub const Crate = struct {
     }
     /// Where a person wrote a token. An argument of a macro is at its own place, and what a macro
     /// adds is at its call, which another macro can have added in turn.
-    pub fn whence(c: *const Crate, buffer: ids.Buffer, token: u32) error{ InvalidOffset, ExpansionTraceDepth }!ids.Span {
+    pub fn whence(c: *const Crate, buffer: ids.Buffer, token: u32) error{ InvalidOffset, ExpansionTraceOrder }!ids.Span {
         var at: ids.Span = .{ .buffer = buffer, .token = token };
-        for (0..256) |_| {
+        var before: usize = std.math.maxInt(usize);
+        while (true) {
+            // A macro can call itself as deep as `recursion_limit` says. Each buffer comes from an older one, so this ends.
+            if (@backingInt(at.buffer) >= before) return error.ExpansionTraceOrder;
+            before = @backingInt(at.buffer);
             if (@backingInt(at.buffer) >= c.sources().len) return error.InvalidOffset;
             const src = &c.sources()[@backingInt(at.buffer)];
             if (src.from != .call or c.builtins.files.contains(at.buffer)) return at;
@@ -318,7 +322,6 @@ pub const Crate = struct {
             const site = src.from.call;
             at = .{ .buffer = site.buffer, .token = @backingInt(c.ast(site.buffer).token(site.node)) };
         }
-        return error.ExpansionTraceDepth;
     }
 
     /// Where a person finds `place`, or its token `first`.
