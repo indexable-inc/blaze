@@ -576,7 +576,7 @@ const Lack = struct {
 fn missesName(f: defs.Fault) bool {
     return switch (f.code) {
         .unresolved_import, .unresolved_path, .unresolved_unstable, .unresolved_macro => true,
-        .syntax, .outer_parameter, .outer_label, .outer_local, .constant_local, .shadowed, .no_module, .unrelated_module, .dependent_parameter, .no_rule_matched, .ambiguous, .private, .duplicate, .missing_file, .recursion_limit, .invalid_attribute, .compile_error, .feature_gate, .missing_library, .gap => false,
+        .syntax, .outer_parameter, .outer_label, .outer_local, .constant_local, .shadowed, .no_module, .unrelated_module, .dependent_parameter, .lifetime_name, .no_rule_matched, .ambiguous, .private, .duplicate, .missing_file, .recursion_limit, .invalid_attribute, .compile_error, .feature_gate, .missing_library, .gap => false,
     };
 }
 
@@ -685,6 +685,9 @@ pub fn work(a: A, io: Io, corpus: S, dir: S, jobs: u32, stage: Stage, target: S)
     if (part.failed) |err| return err;
     return 0;
 }
+
+/// The exit code when no crate got as far as a plan, so that a run without a verdict cannot look like one.
+pub const nothing_checked: u8 = 2;
 
 /// Whether a score that stops at `stage` measures `rung`.
 pub fn covers(stage: Stage, rung: Rung) bool {

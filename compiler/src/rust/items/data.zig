@@ -291,7 +291,7 @@ pub fn impl(q: anytype, d: Def) Error!query.Impl {
     };
     if (x.trait != .none) {
         var header: u32 = @import("generics.zig").implSelfRegions(q, d);
-        var c: Context = .{ .impl_region = &header };
+        var c: Context = .{ .impl_region = &header, .shown = true };
         const tr = try paths.traitRef(q, d, &c, x.trait, out.self);
         out.trait = .{
             .def = tr.def,

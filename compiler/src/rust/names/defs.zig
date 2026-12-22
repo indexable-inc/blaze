@@ -164,6 +164,8 @@ pub const Code = enum {
     unrelated_module,
     /// E0770: the type of a constant parameter names another parameter.
     dependent_parameter,
+    /// A parameter called `'static` or `'_`.
+    lifetime_name,
     unresolved_macro,
     no_rule_matched,
     ambiguous,
@@ -183,7 +185,7 @@ pub const Code = enum {
     pub fn state(code: Code) @import("../state.zig").State {
         return switch (code) {
             .gap, .missing_library => .gap,
-            .syntax, .unresolved_import, .unresolved_path, .unresolved_unstable, .outer_parameter, .outer_label, .outer_local, .constant_local, .shadowed, .no_module, .unrelated_module, .dependent_parameter, .unresolved_macro, .no_rule_matched, .ambiguous, .private, .duplicate, .missing_file, .recursion_limit, .invalid_attribute, .compile_error, .feature_gate => .wrong,
+            .syntax, .unresolved_import, .unresolved_path, .unresolved_unstable, .outer_parameter, .outer_label, .outer_local, .constant_local, .shadowed, .no_module, .unrelated_module, .dependent_parameter, .lifetime_name, .unresolved_macro, .no_rule_matched, .ambiguous, .private, .duplicate, .missing_file, .recursion_limit, .invalid_attribute, .compile_error, .feature_gate => .wrong,
         };
     }
 };

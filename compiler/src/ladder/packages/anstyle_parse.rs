@@ -1,0 +1,4 @@
+//! anstyle-parse = "=1.0.1"
+use anstyle_parse::{DefaultCharAccumulator, Params, Parser, Perform};
+struct P; impl Perform for P { fn print(&mut self, c: char) { println!("print {c:?}"); } fn execute(&mut self, b: u8) { println!("exec {b}"); } fn csi_dispatch(&mut self, p: &Params, i: &[u8], ig: bool, a: u8) { println!("csi {:?} {i:?} {ig} {}", p.iter().collect::<Vec<_>>(), a as char); } fn osc_dispatch(&mut self, p: &[&[u8]], b: bool) { println!("osc {p:?} {b}"); } fn esc_dispatch(&mut self, i: &[u8], ig: bool, b: u8) { println!("esc {i:?} {ig} {b}"); } fn hook(&mut self, p: &Params, i: &[u8], ig: bool, a: u8) { println!("hook {p:?} {i:?} {ig} {a}"); } fn put(&mut self, b: u8) { println!("put {b}"); } fn unhook(&mut self) { println!("unhook"); } }
+fn main() { let mut m = Parser::<DefaultCharAccumulator>::new(); for b in "aé\x1b[1;38:2:5m\n\x1b]0;ti;x\x07\x1b(B\x1bP1$qm\x1b\\\x1b[?25h".bytes() { m.advance(&mut P, b); } }

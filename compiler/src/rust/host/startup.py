@@ -7,6 +7,7 @@ import time
 
 root = Path(sys.argv[1])
 argv = [str(root / name) for name in ("worker", "script.dylib", "src", "out")]
+argv.insert(1, "5,67108864,5000000000,900000000000,268435456")
 samples = []
 for _ in range(21):
     read, write = os.pipe()

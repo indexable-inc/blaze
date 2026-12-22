@@ -54,6 +54,8 @@ test "rust.items a lifetime of a binder that its result names is one that its in
         .{ "type C=for<'a> fn()->Ty<'a>;", "E0581" },
         .{ "type C=for<'a> fn(Ty<'a>)->&'a u8;", "E0581" },
         .{ "fn f(x:&dyn for<'a> N<u8,O=&'a u8>){}", "E0582" },
+        .{ "fn f(x:&dyn N<u8,O=u8,O=u8>){}", "E0719" },
+        .{ "fn f<T:N<u8,O=u8,O=u8>>(x:impl N<u8,O=u8,O=u8>){}", null },
         .{ "fn f(x:&dyn for<'a> N<&'a u8,O=&'a u8>){}", null },
         .{ "fn f(x:&dyn for<'a> Up<&'a u8>){} trait Up<Y>:N<u8,O=Y>{}", "E0582" },
         .{ "fn f(x:&dyn for<'a> Up<&'a u8>){} trait Mid<Y>:N<u8,O=Y>{} trait Up<Y>:Mid<Y>{}", "E0582" },
@@ -163,6 +165,8 @@ test "rust.items a method of an impl serves wherever the trait's is called" {
         .{ "trait T{fn m<'a>(&self,x:&'a u8)->impl P<V=&'a u8>;} impl T for u8{fn m<'a>(&self,x:&'a u8)->impl P<V=&'a u8>{Y(x)}} struct Q; impl P for Q{type V=u8;} struct Y<'a>(&'a u8); impl<'a> P for Y<'a>{type V=&'a u8;}", null },
         .{ "trait T{fn m<'a>(&self,x:&'a u8)->impl P+'a;} impl T for u8{fn m<'a>(&self,x:&'a u8)->Y<'a>{Y(x)}} struct Q; impl P for Q{type V=u8;} struct Y<'a>(&'a u8); impl<'a> P for Y<'a>{type V=&'a u8;}", null },
         .{ "trait T{fn m<'a>(&self,x:&'a u8)->impl P+'static;} impl T for u8{fn m<'a>(&self,x:&'a u8)->Y<'a>{Y(x)}} struct Q; impl P for Q{type V=u8;} struct Y<'a>(&'a u8); impl<'a> P for Y<'a>{type V=&'a u8;}", "E0803" },
+        // The body is refused for the value that cannot be both.
+        .{ "trait T{fn m()->impl P<V=u8,V=u16>;} impl T for u8{fn m()->impl P<V=u8,V=u16>{Q}} struct Q; impl P for Q{type V=u8;}", null },
         .{ "trait T{fn m<X:P>(x:X)->impl P+'static;} impl T for u8{fn m<X:P>(x:X)->X{x}}", "E0310" },
         .{ "trait T{fn m<X:P>(x:X)->impl P;} impl T for u8{fn m<X:P>(x:X)->X{x}}", null },
         .{ "trait T{fn m()->impl P<V=impl P>;} impl T for u8{fn m()->Z{Z}} struct Z; impl P for Z{type V=Q;} struct Q; impl P for Q{type V=u8;} struct Y<'a>(&'a u8); impl<'a> P for Y<'a>{type V=&'a u8;}", null },

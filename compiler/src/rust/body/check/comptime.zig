@@ -30,7 +30,7 @@ pub fn loop(c: anytype, e: E, x: *const hir.Unroll) anyerror!T {
         if (c.table.shallow(args[1].term()) != T.unit) return error.GapMemberFilter;
     }
     domain = try c.table.resolve(domain);
-    const container = c.ts.items(c.ts.get(domain).adt.args)[0].term();
+    const container = c.ts.items(c.ts.field(domain, .adt, .args))[0].term();
     switch (c.ts.tag(container)) {
         .infer => return c.fault(x.domain, .type_annotations_needed, domain, .err),
         .param, .alias => if (!try c.table.loops.inside(c.ts, container)) return error.GapGenericMembers,
@@ -52,7 +52,7 @@ pub fn member(c: anytype, e: E, x: @FieldType(hir.Node, "member")) anyerror!T {
     if (c.lambda.scope != null) return error.GapMemberCapture;
     const key = c.table.shallow(try c.expr(x.member, null));
     const of = (c.table.loops.find(key) orelse return c.fault(x.member, .no_field, key, .err)).*;
-    if (c.q.lang(.blaze_fields) != c.ts.get(of.domain).adt.def) return c.fault(x.member, .no_field, key, .err);
+    if (c.q.lang(.blaze_fields) != c.ts.field(of.domain, .adt, .def)) return c.fault(x.member, .no_field, key, .err);
     const container = of.container(c.ts);
     if (c.resolution[@backingInt(x.member)] != .local) return error.GapMemberExpression;
     var base = c.table.shallow(try c.expr(x.value, null));
