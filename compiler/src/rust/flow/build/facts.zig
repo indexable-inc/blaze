@@ -85,14 +85,18 @@ pub const Facts = struct {
         };
     }
 
-    /// A parameter, a projection that nothing resolves, or a type made of them:
-    /// what the caller's bounds do not prove copyable moves, and may owe a drop.
+    /// A parameter, a projection that nothing resolves, an opaque type, or a type
+    /// made of them: what the bounds do not prove copyable moves, and may owe a drop.
     fn abstract(solver: anytype, v: ty.Ty) !?Behavior {
         const copy = solver.q.lang(.copy) orelse return null;
+        const debts = solver.table.owed.items.len;
+        // As for `selectImpl` in `classify`.
         return switch ((try solver.require(copy, v)).status) {
-            .yes => .copy,
+            .yes => if (solver.table.owed.items.len == debts) .copy else null,
             .no => .drop,
-            .ambiguous, .overflow => null,
+            // Only the hidden type could still be copyable, and this body may not use that.
+            .ambiguous => if (try namesOpaque(solver.table.a, solver.ts, v)) .drop else null,
+            .overflow => null,
         };
     }
 
@@ -208,7 +212,6 @@ pub const Facts = struct {
         if (f.behavior.get(v)) |mode| return mode;
         if (depth >= 64) return null;
         const ts = solver.ts;
-        const debts = solver.table.owed.items.len;
         const mode: Behavior = switch (ts.get(v)) {
             .prim, .arbitrary_int, .fn_def, .fn_ptr, .ptr => .copy,
             // The bound can come through a supertrait.
@@ -261,13 +264,17 @@ pub const Facts = struct {
                 break :blk if (n.w0 | n.w1 | n.w2 | n.w3 == 0) .move else .drop;
             },
             .alias => |alias| blk: {
-                if (alias.kind == .opaque_ or alias.kind == .inherent) return null;
+                if (alias.kind == .inherent) return null;
                 var concrete = v;
                 if ((try solver.normalize(&concrete)).status != .yes) return null;
                 // The body checker owes for naming the type. Here only a proof of `Copy` counts.
                 solver.table.owed.shrinkRetainingCapacity(debts);
                 if (concrete != v) break :blk try f.classify(solver, concrete, depth + 1) orelse return null;
-                if (alias.kind != .projection or !ts.flags(v).has_param) return null;
+                switch (alias.kind) {
+                    .projection => if (!ts.flags(v).has_param and !try namesOpaque(solver.table.a, ts, v)) return null,
+                    .opaque_ => {},
+                    .inherent, .free => return null,
+                }
                 break :blk try abstract(solver, v) orelse return null;
             },
             .adt => blk: {
@@ -288,7 +295,13 @@ pub const Facts = struct {
                     break :blk if (mode == .drop) try f.generic(solver, v, depth) else mode;
                 }
                 const args = try ts.list(&.{.of(.ty, v)});
-                if (try solver.selectImpl(copy, args) != null) break :blk .copy;
+                // `impl Copy for S<'static>` copies only some of these values. What finding the type itself
+                // owes is not counted: the body's own check has that.
+                const debts = solver.table.owed.items.len;
+                if (try solver.selectImpl(copy, args) != null) {
+                    if (solver.table.owed.items.len != debts) return null;
+                    break :blk .copy;
+                }
                 const needs = try types.select.needsDrop(solver, v);
                 // A struct that owes a teardown for a field ends field by field too.
                 const owes = comptime @hasField(std.meta.Child(@TypeOf(solver.q)), "db");
@@ -305,12 +318,28 @@ pub const Facts = struct {
             },
             else => return null,
         };
-        // `impl Copy for S<'static>` copies only some of these values.
-        if (mode == .copy and solver.table.owed.items.len != debts) return null;
         try f.behavior.put(solver.table.a, v, mode);
         return mode;
     }
 };
+
+fn namesOpaque(a: std.mem.Allocator, ts: ty.Types, t: ty.Ty) !bool {
+    var walk: struct {
+        ts: ty.Types,
+        a: std.mem.Allocator,
+        seen: IdMap(ty.Ty, void) = .empty,
+        found: bool = false,
+
+        pub fn visit(w: *@This(), v: ty.Ty) anyerror!ty.Ty {
+            if (w.found or !w.ts.flags(v).has_alias or (try w.seen.getOrPut(w.a, v)).found_existing) return v;
+            const k = w.ts.get(v);
+            if (k == .alias and k.alias.kind == .opaque_) w.found = true else _ = try types.fold.mapChildren(w.ts, v, w);
+            return v;
+        }
+    } = .{ .ts = ts, .a = a };
+    _ = try walk.visit(t);
+    return walk.found;
+}
 
 // Only an explicit positive bound licenses a copy before monomorphization.
 // Region erasure must not turn a lifetime-specific bound into a blanket one.

@@ -140,16 +140,26 @@ fn outlives(table: *Table, out: *Bounds, a: Term, b: Term) !void {
 
 pub const Deferred = struct { alias: Term, target: Term };
 
+/// What to do with an alias that names a lifetime of a binder around it. A variable cannot stand for its value,
+/// because no variable names a bound lifetime.
+pub const Escaping = union(enum) {
+    refuse,
+    /// Compared as written. Right once `normalize` has left it, or where a difference decides nothing.
+    keep,
+    /// Its lifetimes become placeholders. The caller releases them when the value is known.
+    hold: *fold.Held,
+};
+
 /// Break a potential occurs cycle through aliases. The replacement must
 /// later equal the normalized alias, even if the variable is already bound.
-pub fn generalize(table: *Table, t: Term, obligations: *std.ArrayList(Deferred)) Error!Term {
+pub fn generalize(table: *Table, t: Term, obligations: *std.ArrayList(Deferred), escaping: Escaping) Error!Term {
     const snap = table.snapshot();
     const len = obligations.items.len;
     errdefer {
         table.rollback(snap);
         obligations.shrinkRetainingCapacity(len);
     }
-    var ctx: Generalizer = .{ .table = table, .out = obligations };
+    var ctx: Generalizer = .{ .table = table, .out = obligations, .escaping = escaping };
     defer ctx.seen.deinit(table.a);
     const result = try ctx.visit(try table.resolve(t));
     table.commit(snap);
@@ -157,35 +167,57 @@ pub fn generalize(table: *Table, t: Term, obligations: *std.ArrayList(Deferred))
 }
 
 const Generalizer = struct {
+    /// A term that names an outer binder means something else at another depth.
+    const Key = packed struct(u64) { term: Term, binders: u32 };
     table: *Table,
     out: *std.ArrayList(Deferred),
-    small: [8]struct { Term, Term } = undefined,
+    escaping: Escaping,
+    small: [8]struct { Key, Term } = undefined,
     used: usize = 0,
-    seen: IdMap(Term, Term) = .empty,
+    seen: IdMap(u64, Term) = .empty,
     depth: u32 = 0,
+    binders: u32 = 0,
 
     pub fn visit(self: *Generalizer, t: Term) Error!Term {
         const ts = self.table.ts;
         const flags = ts.flags(t);
         if (!flags.has_alias) return t;
-        for (self.small[0..self.used]) |pair| if (pair[0] == t) return pair[1];
-        if (self.seen.get(t)) |v| return v;
+        const key: Key = .{ .term = t, .binders = if (flags.outer != 0) self.binders else 0 };
+        for (self.small[0..self.used]) |pair| if (pair[0] == key) return pair[1];
+        if (self.seen.get(@bitCast(key))) |v| return v;
         if (self.depth >= 256) return error.RelationOverflow;
         self.depth += 1;
         defer self.depth -= 1;
-        const result = switch (ts.tag(t)) {
-            .alias, .ct_unevaluated => |tag| blk: {
-                if (flags.outer != 0) return error.EscapingAliasBinder;
-                const target = try self.table.fresh(if (tag == .alias) .ty else .const_, .general);
-                try self.out.append(self.table.a, .{ .alias = t, .target = target });
+        const kind = ts.get(t);
+        const result = switch (kind) {
+            .alias, .ct_unevaluated => blk: {
+                const alias = if (flags.outer == 0) t else switch (self.escaping) {
+                    .refuse => return error.EscapingAliasBinder,
+                    .keep => break :blk t,
+                    .hold => |held| opened: {
+                        // Before the target: only a variable of this universe or a later one can name them.
+                        if (held.levels.items.len == 0) held.universe = try self.table.enter();
+                        break :opened try held.hold(ts, t, self.binders);
+                    },
+                };
+                const target = try self.table.fresh(if (kind == .alias) .ty else .const_, .general);
+                try self.out.append(self.table.a, .{ .alias = alias, .target = target });
                 break :blk target;
             },
-            else => try fold.mapChildren(ts, t, self),
+            else => blk: {
+                const enters: u32 = switch (kind) {
+                    .list, .prim => 0,
+                    inline else => |payload| @intFromBool(@hasField(@TypeOf(payload), "regions")),
+                };
+                self.binders += enters;
+                defer self.binders -= enters;
+                break :blk try fold.mapChildren(ts, t, self);
+            },
         };
         if (self.used < self.small.len) {
-            self.small[self.used] = .{ t, result };
+            self.small[self.used] = .{ key, result };
             self.used += 1;
-        } else try self.seen.put(self.table.a, t, result);
+        } else try self.seen.put(self.table.a, @bitCast(key), result);
         return result;
     }
 };
@@ -235,7 +267,37 @@ test "rust.types relations rollback, region variance and alias obligations" {
     defer pending.deinit(a);
     const alias = try ts.make(.{ .alias = .{ .kind = .projection, .def = .fromRaw(3), .args = left } });
     const twice = try ts.list(&.{ .of(.ty, alias), .of(.ty, alias) });
-    const generalized = try generalize(&table, twice, &pending);
+    const generalized = try generalize(&table, twice, &pending, .refuse);
     try testing.expectEqual(1, pending.items.len);
     for (ts.items(generalized)) |arg| try testing.expectEqual(pending.items[0].target, arg.term());
+
+    // `for<'a> fn(&'a bool) -> <.. 'a, 'outer ..>` under one more binder.
+    const near = try ts.make(.{ .re_bound = .{ .depth = 0, .index = 0 } });
+    const outer = try ts.make(.{ .re_bound = .{ .depth = 1, .index = 0 } });
+    const lent = try ts.make(.{ .ref = .{ .region = near, .ty = .bool, .mutability = .not } });
+    const passed = try ts.make(.{ .ref = .{ .region = outer, .ty = .bool, .mutability = .not } });
+    const escaping = try ts.make(.{ .alias = .{ .kind = .projection, .def = .fromRaw(3), .args = try ts.list(&.{ .of(.region, near), .of(.region, outer) }) } });
+    const pointer = struct {
+        fn of(types: ty.Types, x: Term, y: Term) !Term {
+            const tys = try types.list(&.{ .of(.ty, x), .of(.ty, y) });
+            return types.make(.{ .fn_ptr = .{ .sig = try types.make(.{ .sig = .{ .tys = tys, .flags = .{}, .abi = .empty } }), .regions = 1 } });
+        }
+    }.of;
+    const whole = try pointer(ts, lent, escaping);
+    try testing.expectError(error.EscapingAliasBinder, generalize(&table, whole, &pending, .refuse));
+    try testing.expectEqual(whole, try generalize(&table, whole, &pending, .keep));
+    try testing.expectEqual(1, pending.items.len);
+    const early = try table.fresh(.ty, .general);
+    var held: fold.Held = .{};
+    defer held.levels.deinit(ts.allocator());
+    const open = try generalize(&table, whole, &pending, .{ .hold = &held });
+    try testing.expectEqual(0, ts.flags(pending.items[1].alias).outer);
+    for ([_]Term{ lent, passed }) |value| {
+        const snap = table.snapshot();
+        defer table.rollback(snap);
+        const opened = try held.hold(ts, value, 1);
+        try testing.expectError(error.UniverseLeak, table.bind(early, opened));
+        try table.bind(pending.items[1].target, opened);
+        try testing.expectEqual(try pointer(ts, lent, value), try held.release(ts, try table.resolve(open)));
+    }
 }

@@ -370,6 +370,10 @@ test "rust.body an object with for<'a> takes what holds for every lifetime" {
         .{ "fn f(p:fn(&u8,&'static u8)->u8)->u8{two(&p)}", null },
         .{ "fn f(p:fn(&'static u8,&u8)->u8)->u8{two(&p)}", .unsatisfied_bound },
         .{ "fn f(g:fn(&u8,&'static u8)){h(g)} fn h<F:Fn(&u8,&u8)>(f:F){}", .unsatisfied_bound },
+        .{ "fn f(p:fn(&u8)->u8)->fn(&'static u8)->u8{p}", null },
+        .{ "fn f()->fn(&'static u8)->u8{get}", null },
+        .{ "fn f()->fn(&'static u8)->u8{|x:&u8|*x}", null },
+        .{ "fn f(p:fn(&u16)->u8)->fn(&'static u8)->u8{p}", .mismatched_types },
         .{ "fn f(){takes(&U)}", .unsatisfied_bound },
         .{ "fn f<'x>(v:&V<'x>){takes(v)}", .unsatisfied_bound },
         .{ "fn f()->u16{call::<u16>(&get)}", .unsatisfied_bound },
@@ -404,6 +408,30 @@ test "rust.body coerce arms, operands and tuple parts to the type that is wanted
         // An associated type is known by its value, in a parameter and in an argument.
         .{ "fn f(x:&<u8 as I>::X)->u8{x.x}", null },
         .{ "fn f(x:&'static mut u8){two(1u16,(x,1))}", null },
+    };
+    inline for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        try t.expectEqual(case[1], try check(case[0] ++ defs));
+    }
+}
+
+test "rust.body find a method on an opaque type, and behind an associated type in its impl header" {
+    const t = std.testing;
+    const defs = " #[lang=\"sized\"] trait S{} trait P<I>{fn go(&self,_:&I)->u8{0}} trait It{fn go(&self,_:u8)->bool{true}} impl<T:It> It for &T{} struct A<T>(T); impl<T> P<T> for A<T>{} fn a<T>()->A<T>{loop{}}" ++
+        " fn hide<I,F:P<I>>(f:F)->impl P<I>{f} trait Try{type Output;} struct C<B,X>(B,X); impl<R:Try> C<R,R::Output>{fn done(self)->R{loop{}}} impl Try for u8{type Output=bool;}" ++
+        " trait Q<I,O>{fn run(&mut self,i:&mut I)->O;} trait St{type T;} struct V<P,I,O>(P,I,O); impl<P:Q<I,O>,I,O> Q<I,u8> for V<P,I,O>{fn run(&mut self,i:&mut I)->u8{0}} fn val<P:Q<I,O>,I,O>(p:P)->V<P,I,O>{loop{}}" ++
+        " struct L; impl<I:St> Q<I,I::T> for L{fn run(&mut self,i:&mut I)->I::T{loop{}}} fn lit<I:St>()->impl Q<I,<I as St>::T>{L} fn wrap<I,O>(p:impl Q<I,O>)->impl Q<I,O>{p}";
+    const cases = [_]struct { []const u8, ?@import("../body/typed.zig").Code }{
+        // Its bounds are all that is known of an opaque type, so `It` is not a candidate.
+        .{ "fn f(i:&u16)->u8{hide(a()).go(i)}", null },
+        .{ "fn f(c:C<u8,bool>)->u8{c.done()}", null },
+        .{ "fn f<R:Try>(c:C<R,R::Output>)->R{c.done()}", null },
+        .{ "fn f(c:C<u8,u8>)->u8{c.done()}", .no_method },
+        // The only impl or bound names `I::T` before anything says what `I` is.
+        .{ "fn f<I:St>(i:&mut I)->I::T{wrap(L).run(i)}", null },
+        .{ "fn f<I:St>(i:&mut I)->u8{wrap(L).run(i)}", .mismatched_types },
+        .{ "fn f<I:St>(i:&mut I)->u8{val(lit()).run(i)}", null },
+        .{ "fn f<I>(i:&mut I)->u8{val(lit()).run(i)}", .unsatisfied_bound },
     };
     inline for (cases) |case| {
         errdefer std.debug.print("{s}\n", .{case[0]});

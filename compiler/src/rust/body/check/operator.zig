@@ -78,29 +78,6 @@ pub fn traitOf(q: anytype, item: L) ?@import("../../ids.zig").Def {
     };
 }
 
-/// The type the right side coerces to, when one impl can apply to the left side.
-/// `&K: PartialOrd<_>` leaves only another reference, so `&k <= p` takes `p: &mut K`.
-pub fn wanted(c: anytype, left: T, op: h.Op, assign: bool) !?T {
-    if (comptime !@hasField(@TypeOf(c.q.*), "db")) return null;
-    if (c.scopes.now != null) return null;
-    switch (c.ts.tag(left)) {
-        .adt, .ref, .tuple, .array, .slice => {},
-        else => return null,
-    }
-    const d = traitOf(c.q, of(op, assign).trait) orelse return null;
-    const right = try c.table.fresh(.ty, .general);
-    const args = try c.ts.list(&.{ .of(.ty, left), .of(.ty, right) });
-    const goal = try c.ts.make(.{ .is_trait = .{ .trait = d, .args = args, .regions = 0, .constness = .not, .polarity = .positive } });
-    var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try calls.environment(c));
-    var goals: std.ArrayList(T) = .empty;
-    defer goals.deinit(c.a);
-    // `apply` states the goal again, with what it owes.
-    const mark = c.table.owed.items.len;
-    defer c.table.owed.shrinkRetainingCapacity(mark);
-    _ = try s.expand(goal, &goals) orelse return null;
-    return c.table.shallow(right);
-}
-
 pub fn binary(c: anytype, e: E, x: anytype, left: T, right: T, comptime assign: bool) anyerror!T {
     const op = of(x.op, assign);
     return apply(c, e, op, .{ .at = x.lhs, .ty = left }, .{ .at = x.rhs, .ty = right });
@@ -110,7 +87,8 @@ pub fn binary(c: anytype, e: E, x: anytype, left: T, right: T, comptime assign: 
 /// `string + &other` passes a `&str`.
 pub fn takes(c: anytype, op: h.Op, assign: bool, left: T) !?T {
     if (comptime !@hasField(@TypeOf(c.q.*), "db")) return null;
-    if (open(c, left)) return null;
+    // A `with` in scope can supply another impl.
+    if (c.scopes.now != null or open(c, left)) return null;
     const tr = traitOf(c.q, of(op, assign).trait) orelse return error.MissingOperatorTrait;
     const right = try c.table.fresh(.ty, .general);
     const goal = try c.ts.make(.{ .is_trait = .{ .trait = tr, .args = try c.ts.list(&.{ .of(.ty, left), .of(.ty, right) }), .regions = 0, .constness = .not, .polarity = .positive } });
