@@ -7,7 +7,7 @@ pub const EmitOptions = struct {
     slot_table_reg: u5 = 28,
 };
 
-pub const enc = @import("../codegen/aarch64/enc.zig");
+pub const enc = @import("aarch64/enc.zig");
 
 /// Both offsets must use the same 4 KiB-aligned origin.
 pub fn emitAdrpAddWords(rd: u5, pc_byte_off: i64, target_byte_off: i64) ![2]u32 {
@@ -19,7 +19,7 @@ pub fn emitAdrpAddWords(rd: u5, pc_byte_off: i64, target_byte_off: i64) ![2]u32 
     };
 }
 
-const executable = @import("../codegen/executable_memory.zig");
+const executable = @import("executable_memory.zig");
 
 /// The caller owns the whole page-rounded mapping and releases it with os_fast.unmapPages.
 pub fn mapJitSlab(size: usize) ![]align(std.heap.page_size_min) u8 {
@@ -50,7 +50,7 @@ pub fn runJitRaw(code: []const u32, arg0: u64, arg1: u64, arg2: u64) !u64 {
     if (!executable.live) return error.UnsupportedPlatform;
     const bytes = std.mem.sliceAsBytes(code);
     const mem = try loadJitBytes(bytes);
-    defer @import("../store/os_fast.zig").unmapPages(mem);
+    defer @import("../fast/os_fast.zig").unmapPages(mem);
     const entry: *const fn (u64, u64, u64) callconv(.c) u64 = @ptrCast(mem.ptr);
     return entry(arg0, arg1, arg2);
 }

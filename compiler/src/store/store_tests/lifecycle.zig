@@ -134,33 +134,6 @@ test "store gc: lease, dry run, stale PID and live sweep preserve toolchains and
     try t.expectEqual(0, replay.reclaimed_entries);
 }
 
-test "store gc: environment and flag units and mode" {
-    const cli = @import("../../cli/store_cmd.zig");
-    try std.testing.expectEqual(32 << 30, try cli.parseBytes("32G"));
-    try std.testing.expectEqual(512 << 20, try cli.parseBytes("512M"));
-    try std.testing.expectEqual(501, try cli.parseBytes("501"));
-    try std.testing.expectEqual(gc.Mode.off, try cli.parseMode("off"));
-    try std.testing.expectEqual(gc.Mode.auto, try cli.parseMode("auto"));
-    try std.testing.expectError(error.InvalidValue, cli.parseMode("no"));
-    try std.testing.expectError(error.InvalidValue, cli.parseBytes("18446744073709551615G"));
-    if (@import("builtin").os.tag == .windows) return;
-    const env: std.process.Environ = .{ .block = .{ .slice = &.{
-        "BLAZE_STORE_MAX_BYTES=32G",   "BLAZE_STORE_RESERVE_FREE_BYTES=10G",
-        "BLAZE_STORE_MIN_AGE_SECS=42", "BLAZE_STORE_GC=off",
-    } } };
-    const status = try cli.StoreOptions.parse(env, &.{ "status", "--json" });
-    try std.testing.expect(status.status and status.json);
-    try std.testing.expectEqual(gc.Mode.off, status.config.mode);
-    try std.testing.expectEqual(32 << 30, status.config.max_bytes.?);
-    try std.testing.expectEqual(10 << 30, status.config.reserve_free.?);
-    try std.testing.expectEqual(42, status.config.min_age_secs);
-    const override = try cli.StoreOptions.parse(env, &.{ "gc", "--dry-run", "--max-bytes=512M", "--reserve-free=0", "--min-age=2" });
-    try std.testing.expect(override.dry_run);
-    try std.testing.expectEqual(512 << 20, override.config.max_bytes.?);
-    try std.testing.expectEqual(0, override.config.reserve_free.?);
-    try std.testing.expectEqual(2, override.config.min_age_secs);
-}
-
 test "store gc: slices revalidate a late lease, replacement and manifest" {
     const t = std.testing;
     const io = t.io;

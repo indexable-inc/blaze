@@ -462,7 +462,6 @@ const Analysis = struct {
                 self.write(v.resume_arg);
                 self.edge(v.resume_at);
             },
-            .asm_ => return error.AsmInitialization,
         }
     }
 };

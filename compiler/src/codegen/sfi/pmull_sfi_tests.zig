@@ -2,10 +2,10 @@ const std = @import("std");
 const t = std.testing;
 const a = t.allocator;
 const print = std.debug.print;
-const l = @import("pmull_lexer.zig");
-const Builder = @import("inproc_sfi_exec.zig").SfiBuilder;
+const l = @import("../../accel/pmull_lexer.zig");
+const Builder = @import("../../accel/inproc_sfi_exec.zig").SfiBuilder;
 const s = @import("in_daemon_sfi.zig");
-const now = @import("platform.zig").now;
+const now = @import("../../accel/platform.zig").now;
 
 fn f(n: u64) f64 {
     return @floatFromInt(n);

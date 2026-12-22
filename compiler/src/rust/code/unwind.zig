@@ -30,7 +30,7 @@ pub const End = enum {
 /// The edge that the terminator asks for, whether or not it becomes a call.
 pub fn edge(terminator: g.Terminator) g.Unwind {
     return switch (terminator) {
-        inline .call, .assert, .drop, .asm_ => |x| x.unwind,
+        inline .call, .assert, .drop => |x| x.unwind,
         .goto, .switch_int, .return_, .unwind_resume, .unwind_terminate, .unreachable_, .tail_call, .yield, .false_edge, .false_unwind => .unreachable_,
     };
 }
@@ -73,7 +73,6 @@ pub fn entered(c: *Context, a: std.mem.Allocator, opts: Options) !?[]const bool 
             .assert => |x| next = .{ x.target, pad(x.unwind) },
             .return_, .unreachable_, .tail_call, .unwind_resume, .unwind_terminate => {},
             .yield, .false_edge, .false_unwind => return error.InvalidLoweredTerminator,
-            .asm_ => return error.GapAssembly,
         }
         for (0..next.len + more.len) |i| {
             const to = @backingInt((if (i < next.len) next[i] else more[i - next.len].block) orelse continue);

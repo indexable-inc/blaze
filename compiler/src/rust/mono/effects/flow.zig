@@ -49,7 +49,7 @@ fn visit(b: *const g.Body, block: g.BlockInfo, sink: anytype) !void {
             sink.seed(.@"suspend");
         },
         .switch_int => |sw| if (global(sw.value)) sink.seed(.state),
-        .drop, .asm_ => sink.unknown(),
+        .drop => sink.unknown(),
         .goto, .return_, .unwind_resume, .unwind_terminate, .unreachable_, .false_edge, .false_unwind => {},
     }
 }
@@ -62,10 +62,10 @@ fn successor(b: *const g.Body, t: g.Terminator, i: usize) ?g.Block {
     return switch (t) {
         .goto => |dest| if (i == 0) dest else null,
         inline .false_edge, .false_unwind => |x| if (i == 0) x.real else null,
-        inline .switch_int, .asm_ => |x, tag| if (i < x.targets.len)
+        .switch_int => |x| if (i < x.targets.len)
             b.targets[x.targets.start + i].block
         else if (i == x.targets.len)
-            (if (tag == .switch_int) x.otherwise else cleanup(x.unwind))
+            x.otherwise
         else
             null,
         .call => |c| if (i == 0 and c.target != null) c.target else if (i == @intFromBool(c.target != null)) cleanup(c.unwind) else null,

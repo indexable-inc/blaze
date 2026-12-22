@@ -191,7 +191,7 @@ fn registers(row: *const convention.Convention, ts: ty.Types, records: ?*const r
     // All of the vector register's low half, with the rest clear.
     if (t == ty.Ty.prim(.f16)) return .one(.f32);
     if (t == ty.Ty.prim(.f128)) return .{ .len = if (row.quad == .pointer) 0 else 2, .types = .{ .quad_lo, .quad_hi } };
-    if (lower.wideInteger(t)) return .{ .len = if (row.wide == .pointer) 0 else 2 };
+    if (lower.wideInteger(ts, t)) return .{ .len = if (row.wide == .pointer) 0 else 2 };
     if (!records_api.nominal(ts, t)) return .one(.u64);
     if (try values.classify(ts, records, t) == .memory) return .{ .len = 0 };
     const rec = try records_api.lookup(records, t);
@@ -252,11 +252,11 @@ pub const Cursor = struct {
     pub fn next(cur: *Cursor, ts: ty.Types, records: ?*const records_api.Table, t: ty.Ty) !Passed {
         const row = convention.of(cur.target);
         var regs = try registers(row, ts, records, t);
-        if (regs.len == 0 and (row.large == .pointer or lower.wide(t)))
+        if (regs.len == 0 and (row.large == .pointer or lower.wide(ts, t)))
             return .{ .pointer = if (cur.take(.one(.u64))) null else try cur.push(8, 8) };
-        regs.pad = lower.wideInteger(t) and row.wide == .even_pair and cur.gp % 2 != 0;
+        regs.pad = lower.wideInteger(ts, t) and row.wide == .even_pair and cur.gp % 2 != 0;
         if (regs.len != 0 and cur.take(regs)) return .{ .registers = regs };
-        if (lower.wide(t)) return .{ .stack = try cur.push(16, 16) };
+        if (lower.wide(ts, t)) return .{ .stack = try cur.push(16, 16) };
         if (records_api.nominal(ts, t)) {
             const rec = try records_api.lookup(records, t);
             const info = rec.info;
@@ -310,7 +310,7 @@ pub const Plan = struct {
         const row = convention.of(target);
         var start: Cursor = .{ .target = target };
         // A 128-bit integer result has a register rule of its own, which the code generator reads.
-        const regs: Registers = if (result == 0 or lower.wideInteger(output)) .{ .len = result } else try registers(row, ts, opts.records, output);
+        const regs: Registers = if (result == 0 or lower.wideInteger(ts, output)) .{ .len = result } else try registers(row, ts, opts.records, output);
         if (result != 0 and regs.len == 0) {
             plan.indirect = memory;
             plan.indirect_pair = !memory;

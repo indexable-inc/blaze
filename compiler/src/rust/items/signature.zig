@@ -213,6 +213,11 @@ pub fn closures(q: anytype, owner: Def) Error![]const Closure {
     return above.closures(q, owner);
 }
 
+pub fn checked(q: anytype, d: Def) Error!query.Stored {
+    const above = q.db.above orelse return q.fail(d, "body source unavailable");
+    return above.checked(q, d);
+}
+
 pub fn callable(q: anytype, d: Def) Error!query.Callable {
     if (@hasField(@TypeOf(q.*), "bodies")) return q.bodies.callable(d);
     if (q.kind(d) != .closure) return q.fail(d, "not a closure");

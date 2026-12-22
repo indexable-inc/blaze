@@ -11,9 +11,9 @@ pub fn map(size: usize, comptime use: enum { image, slots }) !Pages {
     if (size > std.math.maxInt(usize) - (page - 1)) return error.OutOfMemory;
     const len = if (use == .image) std.mem.alignForward(usize, size, page) else size;
     if (live or (darwin and use == .slots))
-        return @import("../store/os_fast.zig").mmap(null, len, .{ .READ = true, .WRITE = true, .EXEC = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .JIT = true }, -1, 0);
+        return @import("../fast/os_fast.zig").mmap(null, len, .{ .READ = true, .WRITE = true, .EXEC = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .JIT = true }, -1, 0);
     if (use == .slots and builtin.os.tag != .windows)
-        return @import("../store/os_fast.zig").mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+        return @import("../fast/os_fast.zig").mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
     const ptr = std.heap.PageAllocator.map(len, .fromByteUnits(page)) orelse return error.OutOfMemory;
     return @alignCast(ptr[0..len]);
 }
@@ -24,8 +24,8 @@ pub fn seal(image: Pages, populated: usize) !void {
     if (builtin.cpu.arch == .aarch64) flush(image[0..populated]);
 }
 
-const pthread_jit_write_protect_np = @import("../store/os_fast.zig").pthread_jit_write_protect_np;
-const sys_icache_invalidate = @import("../store/os_fast.zig").sys_icache_invalidate;
+const pthread_jit_write_protect_np = @import("../fast/os_fast.zig").pthread_jit_write_protect_np;
+const sys_icache_invalidate = @import("../fast/os_fast.zig").sys_icache_invalidate;
 
 /// The only fork whose child may run generated code. The permission to run
 /// JIT pages belongs to a thread, and on Apple Silicon a forked child now and

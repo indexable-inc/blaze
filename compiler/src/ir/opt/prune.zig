@@ -28,6 +28,12 @@ const Lane = struct {
         const insts = func.insts.slice();
         var refs: std.ArrayListUnmanaged(Ref) = .empty;
         self.addresses.clearRetainingCapacity();
+        if (func.machine) |m| for (m.refs) |r| try refs.append(a, switch (r.kind) {
+            .call => |id| .{ .call = id },
+            .function => |id| .{ .pointer = id },
+            .rodata => |off| .{ .span = .{ .off = off, .width = 1 } },
+            .global, .external => continue,
+        });
         for (insts.items(.op), 0..) |op, i| switch (op) {
             .call, .fn_ptr => try refs.append(a, if (op == .call) .{ .call = insts.items(.aux)[i] } else .{ .pointer = insts.items(.aux)[i] }),
             .str_ptr, .gep, .load8, .load16, .load32, .load64 => {

@@ -23,9 +23,9 @@ const Clobbers = regalloc.Clobbers;
 
 // x18 belongs to the platform. Nothing may keep a value in it across a call.
 const FULL_CALLER_SAVED: u32 = ssa.convention.of(.aapcs64).clobbers.gp | 1 << 18;
-const computeArm64ClobberMask = @import("../../store/fn_summary.zig").computeArm64ClobberMask;
+const computeArm64ClobberMask = @import("../fn_summary.zig").computeArm64ClobberMask;
 
-const DepBuild = @import("../../store/dep_fn_cache.zig").Build;
+const DepBuild = @import("../dep_fn_cache.zig").Build;
 const FnCompiled = struct {
     mapped: ?[]const u32 = null,
     words: std.ArrayListUnmanaged(u32) = .empty,
@@ -94,6 +94,7 @@ const CompileBatch = struct {
         const arena = batch.arenas[id].allocator();
         result.* = .{};
         result.frame = compileFunction(arena, core.allocator(), arena, f, batch.mode, batch.cpu, batch.ipra.callee_clobbers, &result.words, &result.calls, &result.addresses, &result.rodata, &result.globals, &result.externs, &result.unwind);
+        if (f.machine != null) return;
         if (result.unwind.landings.items.len != 0 and (batch.module.personality == null or batch.mode.isSfi())) result.frame = if (result.frame) |_| error.NoUnwindTables else |err| err;
         if (batch.ipra.callee_clobbers) |masks| result.clobber_mask = result.summarize(masks);
     }
@@ -274,7 +275,7 @@ fn emit(comptime fused: bool, comptime ipra: bool, allocator: Allocator, module:
         if (@as(?*DepBuild, cache)) |b| {
             for (results, 0..) |*r, i| {
                 // An entry has no room for the frame that the unwind tables describe.
-                if (r.mapped != null or r.unwind.frame != null or r.calls.items.len + r.addresses.items.len + r.rodata.items.len + r.globals.items.len + r.externs.items.len != 0) continue;
+                if (r.mapped != null or r.unwind.frame != null or module.functions.items[i].machine != null or r.calls.items.len + r.addresses.items.len + r.rodata.items.len + r.globals.items.len + r.externs.items.len != 0) continue;
                 try b.capture(i, module.functions.items[i].name, r.code(), try r.frame, r.clobber_mask);
             }
             try b.publish();

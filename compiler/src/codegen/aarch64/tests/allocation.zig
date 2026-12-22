@@ -4,7 +4,7 @@ const Module = ssa.Module;
 const aarch64 = @import("../../aarch64.zig");
 const compileModule = aarch64.compileModule;
 const enc = aarch64.enc;
-const jit = @import("../../../tier0/tier0_aarch64.zig");
+const jit = @import("../../tier0_aarch64.zig");
 const builtin = @import("builtin");
 
 const regalloc = @import("../regalloc.zig");
@@ -208,13 +208,13 @@ test "native IPRA keeps loop values across BL without spills and excludes a writ
         const target = image.fn_byte_offsets.items[1] / 4;
         const words = image.words.items[0..target];
         const baseline = full.words.items[0 .. full.fn_byte_offsets.items[1] / 4];
-        const mask = @import("../../../store/fn_summary.zig").computeArm64ClobberMask(image.words.items[target..]);
+        const mask = @import("../../fn_summary.zig").computeArm64ClobberMask(image.words.items[target..]);
         try std.testing.expectEqual(@as(u32, if (writes_x9) 0x201 else 1), mask);
         if (!writes_x9) {
             // Exercise a two-register leaf independently of the SSA emitter's
             // preference for x9 as its first temporary.
             const helper = [_]u32{ enc.movz(1, 3, 0), enc.movReg(0, 1), enc.RET };
-            const helper_mask = @import("../../../store/fn_summary.zig").computeArm64ClobberMask(&helper);
+            const helper_mask = @import("../../fn_summary.zig").computeArm64ClobberMask(&helper);
             try std.testing.expectEqual(3, helper_mask);
             const types = @import("../types.zig");
             var arena = std.heap.ArenaAllocator.init(a);

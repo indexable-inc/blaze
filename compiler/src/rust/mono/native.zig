@@ -99,8 +99,8 @@ test "rust.mono runner requires confinement and compares both streams and termin
 }
 
 const ssa = @import("../../ir/ssa/mod.zig");
-const dep = @import("../../store/dep_fn_cache.zig");
-const summary = @import("../../store/fn_summary.zig");
+const dep = @import("../../codegen/dep_fn_cache.zig");
+const summary = @import("../../codegen/fn_summary.zig");
 const artifact = @import("../../store/artifact_cache.zig");
 const arm = @import("../../codegen/aarch64/module.zig");
 const Image = @import("../../codegen/aarch64/types.zig").CompiledModule;

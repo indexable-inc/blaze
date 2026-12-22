@@ -1,7 +1,7 @@
 //! Directory rename publishes immutable entries. GC and selection serialize
 //! on one lock. Hint readers only try a lock when a transition is due.
 const std = @import("std");
-const os_fast = @import("os_fast.zig");
+const os_fast = @import("../fast/os_fast.zig");
 const builtin = @import("builtin");
 const Io = std.Io;
 const cwd = Io.Dir.cwd;

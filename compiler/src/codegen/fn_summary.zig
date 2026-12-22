@@ -210,7 +210,7 @@ test "store.store_tests. fn_summary private body edits preserve caller keys, inl
 }
 
 test "store.store_tests. fn_summary A64 destinations across ALU, loads, stores, FP, calls" {
-    const enc = @import("../codegen/aarch64/enc.zig");
+    const enc = @import("aarch64/enc.zig");
     const words = [_]u32{
         enc.addReg(0, 9, 10), enc.subImm(1, 10, 1, false), enc.movReg(2, 9),
         enc.orrReg(3, 9, 10), enc.ldr64Imm(4, 9, 0),       enc.mulReg(5, 9, 10),

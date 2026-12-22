@@ -45,6 +45,8 @@ pub const Constant = struct {
         /// A `const` item, const block or associated const, evaluated on demand.
         item: struct { def: Def, args: ty.List, promoted: ?u32 = null },
         bytes: struct { text: ids.Symbol, kind: enum { str, byte_str, c_str } },
+        /// The function that a block of `Body.asms` makes. Only ever called.
+        assembly: u32,
     },
     written: WrittenRange = .{},
 };
@@ -155,7 +157,6 @@ pub const Terminator = union(enum) {
     /// For the borrow checker only.
     false_edge: struct { real: Block, imaginary: Block },
     false_unwind: struct { real: Block, unwind: Unwind },
-    asm_: struct { index: u32, targets: Range, unwind: Unwind },
 
     pub const Assert = union(enum) {
         bounds: struct { len: Operand, index: Operand },
@@ -173,6 +174,24 @@ pub const Terminator = union(enum) {
 };
 
 pub const Target = struct { value: u128, block: Block };
+/// A block of inline assembly, called through `Constant.value.assembly`.
+pub const Asm = struct {
+    template: []const written.Part,
+    options: written.Options,
+    clobber_abis: []const ids.Symbol,
+    operands: []const Asm.Operand,
+
+    const written = @import("../names/builtin/asm.zig");
+    pub const Operand = union(enum) {
+        /// `input` counts the arguments, `output` the fields of the result. An output may be thrown away.
+        reg: struct { reg: written.Reg, written: bool, late: bool, input: ?u32, output: ?u32 },
+        const_: union(enum) { item: struct { def: Def, args: ty.List }, term: ty.Term },
+        /// A function or a static.
+        sym: Def,
+        /// Counts the labels.
+        label: u32,
+    };
+};
 pub const LocalInfo = struct { ty: ty.Ty, mutable: bool, name: ids.Symbol = .empty, origin: Origin };
 pub const BlockInfo = struct {
     statements: Range,
@@ -205,7 +224,7 @@ pub const Body = struct {
     operands: []const Operand,
     targets: []const Target,
     promoted: []const *const Body,
-    asms: []const @import("../body/hir.zig").Asm,
+    asms: []const Asm,
     annotations: []const ty.Ty,
     written: []const Written = &.{},
     /// Of a promoted constant, which has no statements that only the borrow check reads.
