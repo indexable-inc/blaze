@@ -135,7 +135,7 @@ fn outlives(table: *Table, out: *Bounds, a: Term, b: Term) !void {
     try out.append(table.a, try table.ts.make(.{ .outlives_region = .{ .regions = 0, .a = a, .b = b } }));
 }
 
-/// Body coercion sites. Reify only when the function identities disagree.
+/// Body coercion sites, where no region is left, bound ones included. Reify only when the function identities disagree.
 pub fn lub(table: *Table, q: anytype, left: Term, right: Term) anyerror!?Term {
     const snap = table.snapshot();
     errdefer table.rollback(snap);
@@ -146,8 +146,8 @@ pub fn lub(table: *Table, q: anytype, left: Term, right: Term) anyerror!?Term {
 
 fn join(table: *Table, q: anytype, left: Term, right: Term) anyerror!?Term {
     const ts = table.ts;
-    const a = try fold.eraseFree(ts, try table.resolve(left));
-    const b = try fold.eraseFree(ts, try table.resolve(right));
+    const a = try fold.erase(ts, try table.resolve(left));
+    const b = try fold.erase(ts, try table.resolve(right));
     if (a == Term.never or a == Term.err) return b;
     if (b == Term.never or b == Term.err) return a;
     if (try eq(table, a, b)) return try table.resolve(a);
@@ -190,7 +190,7 @@ fn reify(ts: ty.Types, q: anytype, t: Term) !?Function {
         .fn_ptr => |p| return .{ .sig = p.sig, .regions = p.regions },
         .fn_def => |p| {
             const s = try q.signature(p.def);
-            return .{ .sig = try fold.eraseFree(ts, try fold.subst(ts, s.sig, p.args)), .regions = s.regions };
+            return .{ .sig = try fold.erase(ts, try fold.subst(ts, s.sig, p.args)), .regions = s.regions };
         },
         else => return null,
     }

@@ -70,14 +70,18 @@ pub fn vtable(s: anytype, object: Term) ![]Slot {
         .dynamic => |d| d,
         else => return error.ExpectedObject,
     };
-    if (d.regions != 0) return error.HigherRankedObject;
     const a = s.table.a;
+    // Every `for<'a>` of the object shares one table.
+    const erased = try a.alloc(ty.Arg, d.regions);
+    defer a.free(erased);
+    @memset(erased, .of(.region, .re_erased));
+    const preds = if (d.regions == 0) d.preds else try fold.open(s.ts, d.preds, try s.ts.list(erased));
     var b: Builder = .{ .a = a };
     defer b.visited.deinit(a);
     errdefer b.slots.deinit(a);
     try b.slots.appendSlice(a, &.{ .drop, .size, .alignment });
     var principal = false;
-    for (s.ts.items(d.preds)) |pred| {
+    for (s.ts.items(preds)) |pred| {
         switch (s.ts.get(pred.term())) {
             .exists_trait => |p| {
                 if (principal) return error.MultiplePrincipalTraits;

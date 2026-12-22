@@ -668,7 +668,7 @@ pub fn Constraints(comptime Q: type) type {
                     for (try s.q.itemBounds(v.def)) |p| try preds.append(s.a, try fold.subst(s.ts, p, args));
                 },
                 .dynamic => |v| for (s.ts.items(try s.open(v.preds, v.regions, false))) |p|
-                    try preds.append(s.a, try evidence.existential(s, t, p.term())),
+                    try preds.append(s.a, try evidence.existential(s, t, p.term(), 0)),
                 else => {},
             }
             const list = try s.rows(preds.items);
@@ -1229,7 +1229,7 @@ pub fn Constraints(comptime Q: type) type {
                     try s.relate(p.dynamic.region, k.dynamic.region, .co, 0);
                 } else try s.outlive(x, try s.free(k.dynamic.region), 0);
                 const preds = try s.open(k.dynamic.preds, k.dynamic.regions, true);
-                for (s.ts.items(preds)) |pred| try s.prove(try evidence.existential(s, x, pred.term()), depth + 1);
+                for (s.ts.items(preds)) |pred| try s.prove(try evidence.existential(s, x, pred.term(), 0), depth + 1);
                 return;
             }
             switch (p) {

@@ -225,22 +225,26 @@ fn inherited(a: A, ts: ty.Types, q: anytype, d: ids.Def) !hazard.Set {
     return .{};
 }
 
-/// Marks what runs only when a closure is called. No constant evaluates it.
-fn deferredBodies(a: A, b: *const hir.Body) ![]const bool {
-    const late = try a.alloc(bool, b.exprs.len);
-    @memset(late, false);
+/// Marks what constant evaluation can reach: the body itself if it is const,
+/// and the body of each `const` closure. Null when that is nothing.
+fn constParts(a: A, b: *const hir.Body, const_body: bool) !?[]const bool {
+    var any = const_body;
+    for (b.exprs) |n| any = any or (n == .closure and n.closure.is_const);
+    if (!any) return null;
+    const parts = try a.alloc(bool, b.exprs.len);
+    errdefer a.free(parts);
+    @memset(parts, const_body);
     var stack: std.ArrayList(Visit) = .empty;
     defer stack.deinit(a);
-    for (b.exprs) |n| if (n == .closure) {
+    for (b.exprs) |n| if (n == .closure and n.closure.is_const != const_body) {
         try stack.append(a, .{ .e = n.closure.body, .grant = .{} });
         while (stack.pop()) |v| {
             const i = @backingInt(v.e);
-            if (late[i]) continue;
-            late[i] = true;
-            try v.children(a, b, &stack, false);
+            parts[i] = n.closure.is_const;
+            if (b.exprs[i] != .closure) try v.children(a, b, &stack, false);
         }
     };
-    return late;
+    return parts;
 }
 
 fn constCall(c: anytype, resolution: typed.Resolution) !bool {
@@ -259,14 +263,14 @@ fn constCall(c: anytype, resolution: typed.Resolution) !bool {
     };
 }
 
-fn constness(c: anytype, t: *const typed.Typed) !?Fault {
+fn constness(c: anytype, t: *const typed.Typed, const_body: bool) !?Fault {
     const ts = c.ts;
     const q = c.q;
     const b = c.b;
-    const late = try deferredBodies(c.a, b);
-    defer c.a.free(late);
-    for (b.exprs, late, 0..) |n, deferred, i| {
-        if (deferred) continue;
+    const parts = try constParts(c.a, b, const_body) orelse return null;
+    defer c.a.free(parts);
+    for (b.exprs, parts, 0..) |n, evaluated, i| {
+        if (!evaluated) continue;
         const fault: Fault = .{ .code = .not_const, .origin = b.expr_origins[i] };
         if (try signature(ts, q, t, n, i)) |sig| switch (sig.constness) {
             .not => if (!try constCall(c, t.resolution[i])) return fault,
@@ -346,9 +350,7 @@ pub fn checked(c: anytype, t: *const typed.Typed) !?Fault {
     const const_body = if (sig) |s| s.constness == .const_ else owner == .const_ or owner == .assoc_const or owner == .anon_const or owner == .static;
     // The attribute marks a body the const evaluator replaces.
     const replaced = if (comptime @hasDecl(@TypeOf(q.*), "attrs")) @import("../../items/data.zig").hasAttribute(q, b.owner, "rustc_do_not_const_check") else false;
-    if (const_body and !replaced) {
-        if (try constness(c, t)) |fault| return fault;
-    }
+    if (!replaced) if (try constness(c, t, const_body)) |fault| return fault;
     return privacy(ts, q, b, t);
 }
 
