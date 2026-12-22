@@ -43,7 +43,8 @@ pub fn typeOf(q: anytype, d: Def) Error!ty.Ty {
             return opaqueType(q, owner, &c, d);
         },
         .static, .const_ => c.output = .re_static,
-        .field, .assoc_const, .param_const, .type_alias, .assoc_type, .impl => {},
+        .impl => c.impl_region = 0,
+        .field, .assoc_const, .param_const, .type_alias, .assoc_type => {},
         else => return q.fail(d, "definition has no declared type"),
     }
     const n = switch (q.node(d)) {
@@ -103,6 +104,12 @@ pub fn lifetime(q: anytype, d: Def, c: *Context, t: tree.OptToken) Error!ty.Regi
             }
             return q.fail(d, "E0261");
         }
+    }
+    if (c.impl_region) |i| {
+        const g = try q.generics(d);
+        if (i >= g.own.len or !g.own[i].synthetic or g.own[i].sort != .region) return q.fail(d, "E0106");
+        c.impl_region = i + 1;
+        return q.types.make(.{ .re_param = .{ .index = i, .name = .empty } });
     }
     if (!c.input) return c.output orelse q.fail(d, "E0106");
     const index = c.regions;

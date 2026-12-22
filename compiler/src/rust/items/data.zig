@@ -281,7 +281,7 @@ pub fn impl(q: anytype, d: Def) Error!query.Impl {
         .has_defaults = x.flags.is_default,
     };
     if (x.trait != .none) {
-        var c: Context = .{};
+        var c: Context = .{ .impl_region = @import("generics.zig").implSelfRegions(q, d) };
         const tr = try paths.traitRef(q, d, &c, x.trait, out.self);
         out.trait = .{
             .def = tr.def,

@@ -43,12 +43,17 @@ pub fn generics(q: anytype, d: Def) E!G {
         },
         else => {},
     };
+    const elided = if (q.kind(d) == .impl) try implRegions(q, d) else 0;
+    count += elided;
     if (count == 0) return g;
     var uses: Uses = .{};
     defer uses.spill.deinit(q.a);
     if (fun and lifetimes != 0) try uses.classify(q, d, lifetimes);
     const params = try q.a.alloc(G.Param, count);
-    var len: usize = 0;
+    // An impl has no signature binder. Each elision instead introduces
+    // a distinct early parameter, owned by the impl before its children.
+    @memset(params[0..elided], .{ .name = .empty, .def = d, .sort = .region, .synthetic = true });
+    var len: usize = elided;
     if (has_self) {
         params[0] = .{ .name = try q.symbol("Self"), .def = d, .sort = .ty };
         len = 1;
@@ -176,8 +181,24 @@ const Use = struct {
     }
 };
 
-const Position = enum { input, output, predicate };
+pub fn implSelfRegions(q: anytype, d: Def) u32 {
+    var uses: Uses = .{ .text = q.source(d).tokens.text, .t = &q.source(d).tree };
+    uses.walk(q.node(d).item_impl.self, .header);
+    return uses.elided;
+}
+
+fn implRegions(q: anytype, d: Def) E!u32 {
+    var uses: Uses = .{ .text = q.source(d).tokens.text, .t = &q.source(d).tree };
+    const header = q.node(d).item_impl;
+    uses.walk(header.self, .header);
+    uses.walk(header.trait, .header);
+    if (uses.elided > 1 << 21) return q.fail(d, "impl lifetime count");
+    return uses.elided;
+}
+
+const Position = enum { input, output, predicate, header };
 const Uses = struct {
+    elided: u32 = 0,
     small: [8]struct { name: ids.Symbol, value: Use } = undefined,
     len: usize = 0,
     spill: std.AutoHashMapUnmanaged(ids.Symbol, Use) = .empty,
@@ -190,11 +211,16 @@ const Uses = struct {
     }
 
     fn mark(self: *Uses, tok: tree.Token, pos: Position) void {
+        if (pos == .header) {
+            if (self.text[@backingInt(tok)] == @import("../symbols.zig").known("'_")) self.elided += 1;
+            return;
+        }
         const value = self.get(self.text[@backingInt(tok)]) orelse return;
         switch (pos) {
             .input => value.input = true,
             .output => value.output = true,
             .predicate => value.predicate = true,
+            .header => return,
         }
     }
 
@@ -248,7 +274,9 @@ const Uses = struct {
             .lifetime => self.mark(self.t.token(n), pos),
             .param => |x| self.walk(x.ty, pos),
             inline .param_self, .ty_ref => |x| {
-                if (x.lifetime.unwrap()) |tok| self.mark(tok, pos);
+                if (x.lifetime.unwrap()) |tok| self.mark(tok, pos) else if (pos == .header) {
+                    self.elided += 1;
+                }
                 self.walk(x.ty, pos);
             },
             inline .ty_unsafe_binder, .ty_pattern, .ty_ptr, .ty_paren => |x| self.walk(x.ty, pos),
@@ -275,10 +303,12 @@ const Uses = struct {
                 self.list(x.bounds, pos);
             },
             .paren_args => |x| {
+                if (pos == .header) return;
                 self.list(x.inputs, pos);
                 self.walk(x.output, pos);
             },
             .ty_fn => |x| {
+                if (pos == .header) return;
                 self.list(x.params, pos);
                 self.walk(x.ret, pos);
             },

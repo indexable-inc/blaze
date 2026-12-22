@@ -170,3 +170,30 @@ test "rust.items concurrent query views export as one relocatable record" {
     try t.expectEqual(@backingInt(try q.typeOf(d)), moved.answer(d.index, .typeOf).?[0]);
     try t.expect(moved.answer(d.index, .signature) == null);
 }
+
+test "rust.items impl elision binds independent early regions across self and trait" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var db = try database(a,
+        \\trait A<T> {}
+        \\struct S<'a, T>(&'a T);
+        \\impl<T> A<&T> for &S<'_, T> {}
+        \\impl A<fn(&u8)> for u8 {}
+    );
+    var q = db.worker(a, 0);
+    const d = db.crates[0].first(.impl);
+    const g = try q.generics(d);
+    try t.expectEqual(4, g.count());
+    const header = try q.impl(d);
+    const self = q.types.get(header.self).ref;
+    const inner = q.types.items(q.types.get(self.ty).adt.args);
+    const arg = q.types.items(header.trait.?.args)[1].term();
+    try t.expectEqual(0, q.types.get(self.region).re_param.index);
+    try t.expectEqual(1, q.types.get(inner[0].term()).re_param.index);
+    try t.expectEqual(2, q.types.get(q.types.get(arg).ref.region).re_param.index);
+    try t.expectEqual(3, q.types.get(inner[1].term()).param.index);
+    for (db.definitions) |other| {
+        if (q.kind(other) == .impl and other != d) try t.expectEqual(0, (try q.generics(other)).count());
+    }
+}
