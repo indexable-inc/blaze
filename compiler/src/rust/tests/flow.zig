@@ -1649,6 +1649,39 @@ test "rust.flow the end of a struct looks at no more of an opaque field than its
     });
 }
 
+test "rust.flow an object lives as long as its traits ask" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(a:&(dyn P+'_))->u8{g(a)} fn g(a:&dyn P)->u8{0} trait P:'static{}", 0 },
+        .{ "fn f(a:&(dyn P+'_))->u8{a.k()} trait P:'static{fn k(&self)->u8;}", 0 },
+        .{ "fn f<'b,'x>(a:&'b mut (dyn P+'x))->&'b mut (dyn P+'static){a} trait P:'static{}", 0 },
+        .{ "fn f<'b,'x>(a:&'b mut (dyn G+'x))->&'b mut (dyn G+'static){a} trait P:'static{} trait G:P{}", 0 },
+        .{ "fn f<'c,'x,'b>(a:&'c mut (dyn P<'b>+'x))->&'c mut (dyn P<'b>+'b){a} trait P<'b>:'b{}", 0 },
+        .{ "fn f<'b,'x>(a:&'b mut (dyn P+'x))->&'b mut (dyn P+'static){a} trait P{}", 1 },
+    });
+}
+
+test "rust.flow the fields of two variants are never one place" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(s:&mut E,c:u8){match s{E::A(r,_) if *r==c=>{*s=E::A(1,O::N);} E::B(O::S(_))=>{} _=>{}}} enum O{N,S(u8)} enum E{A(u8,O),B(O)}", 0 },
+        .{ "fn f(s:&mut E,c:u8){match s{E::A(r) if *r==c=>{*r=2;} E::B(3)=>{} _=>{}}} enum E{A(u8),B(u8)}", 0 },
+        .{ "fn f(s:&mut E){match s{E::A(3) if {*s=E::B(1); true}=>{} _=>{}}} enum E{A(u8),B(u8)}", 510 },
+        .{ "fn f(s:&mut E){if let E::B(a)=s{let x=&mut *a; if let E::B(b)=s{let y=&mut *b; *x=1; *y=1;}}} enum E{A(u8),B(u8)}", 503 },
+        .{ "fn f(s:&mut E){if let E::B(a)=s{*s=E::A(1); *a=1;}} enum E{A(u8),B(u8)}", 506 },
+    });
+}
+
+test "rust.flow a closure captures only the fields that an update takes" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(s:W){let q=s.a; let g=|a| W{a,..s}; g(q);} struct V; struct W{a:V,b:V,c:u8}", 0 },
+        .{ "fn f(s:W){let g=move |a| W{a,..s}; g(s.a);} struct V; struct W{a:V,b:V,c:u8}", 0 },
+        .{ "fn f(s:&mut W){let r=&mut s.a; let g=||W{a:1,..*s}; g(); *r=1;} struct W{a:u8,b:u8}", 0 },
+        .{ "fn f(s:W){let g=|a| W{a,..s}; g(V); s.b;} struct V; struct W{a:V,b:V,c:u8}", 382 },
+        .{ "fn f(s:W){let g=|a| W{a,..s}; g(V); g(V);} struct V; struct W{a:V,b:V,c:u8}", 382 },
+        .{ "fn f(mut s:W){let g=|| W{a:1,..s}; s.b=2; g();} struct W{a:u8,b:u8}", 506 },
+        .{ "fn f(mut s:W){let g=|| W{a:1,..s}; s.a=2; g();} struct W{a:u8,b:u8}", 0 },
+    });
+}
+
 test "rust.flow a borrowed constant lives forever" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f()->&'static [i32] {const S:&[i32]=&[1,-2]; S}", 0 },
