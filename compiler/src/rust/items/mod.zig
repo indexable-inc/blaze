@@ -17,6 +17,7 @@ const portable = @import("../types/portable.zig");
 pub const cache = @import("../types/cache.zig");
 const reads_mod = @import("../types/reads.zig");
 const Reads = reads_mod.Reads;
+const Keeps = reads_mod.Keeps;
 const Memo = @import("../types/solve/root.zig").Cache;
 
 /// The database over real crates; small tests bring a crate of their own.
@@ -30,6 +31,17 @@ pub const CrateDatabase = Database(@import("../names/crate.zig").Crate);
 pub fn Database(comptime Names: type) type {
     return struct {
         const DB = @This();
+        const keeps: Keeps = .{
+            // `index` keeps the shape of an impl's header, `instances` what code generation made, and no check asks for that.
+            .recorded = &.{ "memo", "expected", "index", "base" },
+            // Bodies that earlier programs checked. `body/stored.zig` does not look there while reads are recorded.
+            .unkept = &.{"records"},
+            // From the names, before the first question.
+            .nothing = &.{ "a", "scratch", "shared", "idle", "instances", "common", "told", "replays", "lock", "crates", "symbols", "types", "definitions", "offsets", "checks", "places", "langs", "reverse", "indexed", "above", "obligations", "passing" },
+        };
+        comptime {
+            keeps.names(DB);
+        }
         a: A,
         /// Backs what workers for programs above use while they compute.
         scratch: A,
@@ -51,9 +63,12 @@ pub fn Database(comptime Names: type) type {
         lock: Lock = .{},
         /// By crate, the file with the bodies and graphs that earlier programs made: see `project/bodies.zig`.
         records: []const ?*portable.Record = &.{},
+        /// Null where every body and graph stays, as an image needs it.
+        passing: ?Passing = null,
         crates: []const *const Names,
         symbols: *Symbols,
         types: ty.Types,
+        /// By place. `none` where a crate has room for one that an edit adds, or an edit took one away.
         definitions: []Def,
         offsets: []usize,
         /// Of this database's own definitions, like `expected` and `checks`.
@@ -71,7 +86,18 @@ pub fn Database(comptime Names: type) type {
         obligations: bool = false,
 
         /// Whoever maps an image sets `scratch` and `above`.
-        pub const unsaved = .{ "base", "common", "idle", "told", "lock", "above", "records" };
+        pub const unsaved = .{ "base", "common", "idle", "told", "lock", "above", "records", "passing" };
+        /// Memory for what goes before the database does. All threads use it.
+        pub const Passing = struct {
+            a: A,
+            until: union(enum) {
+                /// Each checked body until the last of its readers has left, for a program that is read once: see `Reader` in
+                /// `body/stored.zig`. By crate, whether `check.body` goes through its bodies.
+                readers: []const bool,
+                /// Checked bodies and graphs until a file has them: see `Bodies.settle` in `project/bodies.zig`.
+                file,
+            },
+        };
         /// `mono/record.zig` gives them their type.
         pub const Instances = struct {
             store: ?*anyopaque = null,
@@ -83,6 +109,7 @@ pub fn Database(comptime Names: type) type {
         };
         const Told = struct { def: u64, state: State, reason: ids.Symbol };
 
+        /// `counts` are how many places each crate has.
         pub fn init(a: A, symbols: *Symbols, global: *ty.Global, crates: []const *const Names, counts: []const usize, lanes: u32, above: ?*const Above) !DB {
             return initWithBase(a, a, symbols, global, crates, counts, lanes, null, above);
         }
@@ -117,6 +144,10 @@ pub fn Database(comptime Names: type) type {
             for (crates, counts, 0..) |cr, n, i| {
                 if (@hasField(Names, "obligations") and cr.obligations) db.obligations = true;
                 if (base == null or i >= base.?.crates.len) for (0..n) |j| {
+                    if (j >= cr.count()) {
+                        db.definitions[offsets[i] + j] = .none;
+                        continue;
+                    }
                     const d = try Def.init(@fromBackingInt(@as(u32, @intCast(i))), @intCast(j));
                     db.definitions[offsets[i] + j] = d;
                     const r = cr.row(d);
@@ -134,6 +165,12 @@ pub fn Database(comptime Names: type) type {
                 }
             }
             return db;
+        }
+
+        /// How many places the crate has.
+        pub fn room(db: *const DB, crate: u32) usize {
+            const end = if (crate + 1 < db.offsets.len) db.offsets[crate + 1] else db.definitions.len;
+            return end - db.offsets[crate];
         }
 
         pub fn worker(db: *DB, a: A, lane: u32) Worker {
@@ -170,12 +207,20 @@ pub fn Database(comptime Names: type) type {
             constant: *const fn (*Worker, Def, ty.Term) A.Error!query.Answer,
             /// Releases `instances` when no program above runs any more.
             dismiss: *const fn (*DB) void,
-            /// Whether a constant's value owes no drop and no shared reference can write to it.
-            inert: *const fn (*Worker, Def) Error!bool,
+            keeps: *const fn (*Worker, Def) Error!query.Keeps,
         };
 
         pub const Worker = struct {
             const Q = @This();
+            const keeps_worker: Keeps = .{
+                // `evaluator` takes all that it ever read for the source of each answer.
+                .recorded = &.{ "memo", "checker", "evaluator", "sans_io", "lent" },
+                .unkept = &.{"holding"},
+                .nothing = &.{ "db", "a", "types", "lane", "current", "program_limit", "deepest", "query_scratch", "faults", "stack", "expansion", "projection", "evaluator_scratch", "cycles", "reads", "trail", "heard", "why" },
+            };
+            comptime {
+                keeps_worker.names(Q);
+            }
             db: *DB,
             a: A,
             types: ty.Types,
@@ -416,12 +461,12 @@ pub fn Database(comptime Names: type) type {
             pub fn unsizedTail(q: *Q, d: Def) Error!bool {
                 return (try cache.ask(q, d, .unsizedTail, @import("tail.zig").unsizedTail)).*;
             }
-            pub fn inert(q: *Q, d: Def) Error!bool {
-                return (try cache.ask(q, d, .inert, readInert)).*;
+            pub fn keeps(q: *Q, d: Def) Error!query.Keeps {
+                return (try cache.ask(q, d, .keeps, readKeeps)).*;
             }
-            fn readInert(q: *Q, d: Def) Error!bool {
+            fn readKeeps(q: *Q, d: Def) Error!query.Keeps {
                 const above = q.db.above orelse return q.gap(d, "constant without its body");
-                return above.inert(q, d);
+                return above.keeps(q, d);
             }
             pub fn trait(q: *Q, d: Def) Error!*const query.Trait {
                 return (try cache.ask(q, d, .trait, @import("data.zig").trait));
@@ -475,6 +520,9 @@ pub fn Database(comptime Names: type) type {
             }
             pub fn links(q: *Q, from: Def, item: Def) bool {
                 return if (comptime @hasDecl(Names, "links")) q.db.crates[from.crate].links(item) else true;
+            }
+            pub fn enables(q: *Q, user: Def, feature: []const u8) A.Error!bool {
+                return if (comptime @hasDecl(Names, "enables")) q.db.crates[user.crate].enables(try q.symbol(feature)) else false;
             }
             pub fn gated(q: *Q, from: Def, item: Def) bool {
                 return q.db.crates[from.crate].gated(item);
@@ -543,19 +591,25 @@ pub fn Database(comptime Names: type) type {
                 return c.traitsInScope(p);
             }
             pub fn buildIndex(q: *Q) Error!void {
+                return q.buildIndexOf(q.db.definitions[if (q.db.base) |b| b.definitions.len else 0..]);
+            }
+            /// The definitions of all crates that somebody is going to ask about, and of those below them.
+            pub fn buildIndexOf(q: *Q, of: []const Def) Error!void {
                 if (!q.db.indexed) {
-                    const start = if (q.db.base) |b| b.definitions.len else 0;
-                    try q.db.index.build(q, q.db.definitions[start..]);
+                    try q.db.index.build(q, of);
                     q.db.indexed = true;
                 }
                 if (q.db.index.unplaced.items.len != 0) return error.Reported;
             }
-            pub fn implsOf(q: *Q, tr: Def, k: query.SelfKey) idx.ImplIterator {
+            /// The impls that the source of crate `home` can rely on; null for all. What is wrong with an impl of a
+            /// crate above says nothing about the ones below it, so nobody gets to ask it anything.
+            pub fn implsOf(q: *Q, home: ?ids.Crate, tr: Def, k: query.SelfKey) idx.ImplIterator {
                 std.debug.assert(q.db.indexed);
                 q.sought(if (k == .any) .all(tr) else .keyed(tr, k));
                 if (k != .any) q.sought(.keyed(tr, .any));
                 var it = q.db.index.implsOf(tr, k);
                 it.reads = q.reads;
+                it.from = q.viewer(home);
                 return it;
             }
             /// Whether `d` stands after `other`, both impls of `tr`. Two buckets can hold them, and no bucket says how
@@ -570,20 +624,22 @@ pub fn Database(comptime Names: type) type {
                 if (q.reads) |r| r.bucket(.{ key.owner, key.tag, key.payload, @backingInt(key.name) });
             }
             /// The impls that take any type.
-            pub fn blanketImpls(q: *Q, tr: Def) idx.ImplIterator {
+            pub fn blanketImpls(q: *Q, home: ?ids.Crate, tr: Def) idx.ImplIterator {
                 q.sought(.keyed(tr, .any));
                 var it = q.db.index.blanketImpls(tr);
                 it.reads = q.reads;
+                it.from = q.viewer(home);
                 return it;
             }
             pub fn witnesses(q: *Q, scope: Def, called: ids.Symbol) []const Def {
                 q.sought(.witness(scope, called));
                 return q.db.index.witnesses(scope, called);
             }
-            pub fn witnessImpls(q: *Q, scope: Def, called: ids.Symbol) idx.ImplIterator {
+            pub fn witnessImpls(q: *Q, home: ?ids.Crate, scope: Def, called: ids.Symbol) idx.ImplIterator {
                 q.sought(.witness(scope, called));
                 var it = q.db.index.witnessImpls(scope, called);
                 it.reads = q.reads;
+                it.from = q.viewer(home);
                 return it;
             }
             pub fn failedInherent(q: *Q, sym: ids.Symbol) []const Def {
@@ -594,9 +650,14 @@ pub fn Database(comptime Names: type) type {
             pub fn keptFromConstants(q: *Q, d: Def) bool {
                 return @import("data.zig").hasAttribute(q, d, .rustc_non_const_trait_method);
             }
-            /// Whether the source of crate `home` can rely on the impl `d`.
-            pub fn sees(q: *Q, home: ids.Crate, d: Def) bool {
-                return if (comptime @hasDecl(Names, "sees")) q.db.crates[@backingInt(home)].sees(d.owner()) else true;
+            fn viewer(q: *Q, home: ?ids.Crate) ?idx.Viewer {
+                if (comptime !@hasDecl(Names, "sees")) return null;
+                const One = struct {
+                    fn sees(crate: *const anyopaque, other: ids.Crate) bool {
+                        return @as(*const Names, @ptrCast(@alignCast(crate))).sees(other);
+                    }
+                };
+                return .{ .crate = q.db.crates[@backingInt(home orelse return null)], .sees = &One.sees };
             }
             pub fn inherentImpls(q: *Q, k: query.SelfKey) []const Def {
                 std.debug.assert(q.db.indexed);

@@ -1944,6 +1944,15 @@ test "rust.flow a lifetime that an object in a closure's parameter leaves out is
     });
 }
 
+test "rust.flow a bound that names a projection whose impl it hides leaves its value to be found" {
+    const items = " trait At:S{} trait Rh:Add{} trait Add{type Out<N:At>:Rh; fn any<N:At>(self,n:N)->Self::Out<N> where Self:S,Self::Out<N>:Rh;} struct In<T>(T); impl<T:Rh> Rh for In<T>{} struct Ir<'a,T>(&'a u8,T); impl<'a,T:Rh> Rh for Ir<'a,T>{}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "impl<T:Rh> Add for In<T>{type Out<N:At>=In<T::Out<N>>; fn any<N:At>(self,n:N)->Self::Out<N> where Self::Out<N>:Rh{In(self.0.any(n))}}" ++ items, 0 },
+        .{ "impl<'a,T:Rh> Add for Ir<'a,T>{type Out<N:At>=Ir<'a,T::Out<N>>; fn any<N:At>(self,n:N)->Self::Out<N> where Self::Out<N>:Rh{Ir(self.0,self.1.any(n))}}" ++ items, 0 },
+        .{ "impl<'a,T:Rh> Add for Ir<'a,T>{type Out<N:At>=Ir<'static,T::Out<N>>; fn any<N:At>(self,n:N)->Self::Out<N> where Self::Out<N>:Rh{Ir(self.0,self.1.any(n))}}" ++ items, 1 },
+    });
+}
+
 test "rust.flow an object serves each lifetime of its binder" {
     const more = " trait G<X>{type O;fn g(&self,_:X)->Self::O;} impl<X,F:G<X>+?S> G<X> for &F{type O=F::O;fn g(&self,x:X)->F::O{(**self).g(x)}} fn go<F>(_:F) where F:for<'x> G<&'x i32,O=&'x i32>{} fn one<'a,F:G<&'a i32,O=&'a i32>>(_:&'a i32,_:F){}";
     try sources(false, [_]struct { []const u8, u16 }{

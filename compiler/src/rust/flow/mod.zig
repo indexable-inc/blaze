@@ -76,7 +76,7 @@ const Sends = union(enum) { yes: bool, no, ambiguous, overflow };
 fn sends(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, owner: ids.Def, t: *const typed.Typed, goal: ty.Term) !Sends {
     if (comptime @TypeOf(q) == @TypeOf(null)) return .ambiguous;
     const types = @import("../types/mod.zig");
-    var table = types.infer.Table.init(a, ts);
+    var table = types.infer.Table.init(a, ts, owner.owner());
     table.erased = true;
     var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, cache, .no_args);
     if (t.args == ty.List.no_args) {
@@ -138,16 +138,10 @@ pub fn suspended(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.B
     };
     return out.items;
 }
-/// Whether the code of `d` stops where the result of `+` and the like does not fit. A function of the library can take
-/// this from the program it is in.
-pub fn overflows(q: anytype, d: ids.Def) bool {
-    if (comptime !@import("../body/written.zig").known(@TypeOf(q))) return false;
-    return q.db.crates[d.crate].options.cfg.overflow() or @import("../items/data.zig").hasAttribute(q, d, .rustc_inherit_overflow_checks);
-}
 fn members(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: *const hir.Body, t: *const typed.Typed, declared: ty.Ty, edition: ids.Edition, checks: bool, children: ?*std.ArrayList(g.Body), part: Part, paid: ?*Paid, thorough: bool) !Result {
     // Evaluation never runs a closure, so what a constant checks is no concern of the closures in it.
     const inside = safe.proves(q, h.owner, edition);
-    const overflow = checks or inside or overflows(q, h.owner);
+    const overflow = checks or inside or @import("../body/written.zig").overflows(q, h.owner);
     const task = taskOf(h, t);
     var walk = try Reveal.of(a, ts, t);
     const output = try walk.erased(declared);
@@ -178,7 +172,7 @@ fn members(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: *co
         const c = &inner[i];
         c.out = child: {
             const result = if (c.record.coroutine == null) ty.Ty.unit else walk.erased(c.record.return_ty) catch |err| break :child err;
-            break :child closure(a, ts, q, h, t, c.*, result, edition, inside or overflows(q, c.record.def), facts);
+            break :child closure(a, ts, q, h, t, c.*, result, edition, inside or @import("../body/written.zig").overflows(q, c.record.def), facts);
         };
         _ = c.out catch |err| if (err == error.OutOfMemory) return err;
     }
@@ -248,8 +242,9 @@ pub fn finish(a: std.mem.Allocator, ts: ty.Types, whole: *const g.Body, q: anyty
     // What the graph drops depends on the values of opaque types, and nothing below is proved of them.
     var facts = proven;
     if (facts.cache) |c| facts.cache = c.proved orelse c;
-    const body = try @import("drops/mod.zig").elaborate(a, ts, q, b, facts);
+    var body = try @import("drops/mod.zig").elaborate(a, ts, q, b, facts);
     try validate(&body);
+    if (comptime @TypeOf(q) != @TypeOf(null)) if (proven.part != .instance) if (try @import("check/constant.zig").check(a, ts, q, proven, &body, .elaborated)) |f| return .{ .fault = f };
     if (facts.coroutine != null) return .{ .body = body };
     if (comptime @TypeOf(q) != @TypeOf(null)) {
         return .{ .body = try expand(a, ts, q, facts, &body) };
@@ -264,6 +259,7 @@ fn judged(ts: ty.Types, q: anytype, f: Fault) !Fault {
 fn checked(a: std.mem.Allocator, ts: ty.Types, b: *g.Body, q: anytype, facts: @import("build/facts.zig").Facts) !?Fault {
     if (try @import("check/access.zig").check(a, ts, b)) |f| return f;
     if (comptime @TypeOf(q) != @TypeOf(null)) {
+        if (try @import("check/constant.zig").check(a, ts, q, facts, b, .built)) |f| return f;
         const prove = @import("check/loans.zig").prove;
         const cache = facts.cache orelse return error.MissingSolverCache;
         var proof = try prove(a, ts, q, cache, b, &facts);

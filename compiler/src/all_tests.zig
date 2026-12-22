@@ -62,6 +62,7 @@ comptime {
     _ = @import("fast/chase_lev.zig");
     _ = @import("fast/general.zig");
     _ = @import("fast/meter.zig");
+    _ = @import("fast/shape.zig");
     _ = @import("fast/squeeze.zig");
     _ = @import("fast/sync.zig");
     _ = @import("fast/system_exports.zig");
@@ -115,6 +116,7 @@ comptime {
     _ = @import("project/image_room.zig");
     _ = @import("project/library_image.zig");
     _ = @import("project/library_names.zig");
+    _ = @import("project/program_image.zig");
     _ = @import("project/replay.zig");
     _ = @import("project/report.zig");
     _ = @import("project/scripts.zig");
@@ -280,6 +282,7 @@ comptime {
     _ = @import("rust/tests/effects.zig");
     _ = @import("rust/tests/flow.zig");
     _ = @import("rust/tests/flow/adjust.zig");
+    _ = @import("rust/tests/flow/constant.zig");
     _ = @import("rust/tests/flow/drops.zig");
     _ = @import("rust/tests/flow/facts.zig");
     _ = @import("rust/tests/flow/format.zig");

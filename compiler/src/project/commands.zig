@@ -12,6 +12,7 @@ const session = @import("../rust/session.zig");
 const names = @import("../rust/names/crate.zig");
 const verdicts = @import("verdicts.zig");
 const Settled = @import("settled.zig").Settled;
+const ProgramImage = @import("program_image.zig").Program;
 const library_names = @import("library_names.zig");
 const Team = @import("../fast/team.zig").Team;
 const ids = @import("../rust/ids.zig");
@@ -27,10 +28,10 @@ const A = std.mem.Allocator;
 const S = []const u8;
 
 /// A package with every body checked.
-const Loaded = struct { dir: S, name: S, alone: bool, package: project.Package, db: *session.Database, report: checker.Report, times: Times, library: ?*Library, settling: ?Settling };
+const Loaded = struct { dir: S, name: S, alone: bool, package: project.Package, db: *session.Database, report: checker.Report, times: Times, library: ?*Library, settling: ?Settling, program: ?*ProgramImage };
 
 /// What makes a check with no fault the last one until something changes.
-const Settling = struct { record: Settled, witness: *const files.Witness };
+const Settling = struct { record: *const Settled, compared: ?Settled.Compared, witness: *const files.Witness };
 
 /// Nanoseconds from the source to a program on disk, one stage after the other.
 pub const Times = struct {
@@ -56,8 +57,19 @@ fn threads() !u32 {
     return n;
 }
 
-/// `for_check` gives `error.Unchanged` when an earlier check found nothing and all is as it was then.
-fn load(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *pool.WorkPool, w: *Io.Writer, for_check: bool, tests: bool) !Loaded {
+/// What a command takes from earlier checks of the package.
+pub const From = enum {
+    /// `error.Unchanged` when an earlier one found nothing and all is as it was then.
+    kept,
+    /// Nothing, and it leaves nothing. The library and the published packages still come from their images.
+    fresh,
+    /// The verdicts on whole crates.
+    verdicts,
+};
+
+/// What `load` does beside loading.
+const How = struct { from: From, depth: checker.Depth, tests: bool = false, stored_macros: bool = false };
+fn load(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *pool.WorkPool, w: *Io.Writer, how: How) !Loaded {
     const backing = general;
     const start = now();
     const real = try Io.Dir.cwd().realPathFileAlloc(io, given, a);
@@ -66,12 +78,13 @@ fn load(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *poo
     var cache = try project.registry(a, io);
     errdefer if (cache.last_missing) |name| w.print("not found among the fetched sources: {s}\n", .{name}) catch {};
     errdefer if (cache.clash.len != 0) w.print("{s}\n", .{cache.clash}) catch {};
-    const options: @import("../rust/package/mod.zig").Options = .{ .host = checked.triple(), .target = target.triple(), .testing = tests };
+    const options: @import("../rust/package/mod.zig").Options = .{ .host = checked.triple(), .target = target.triple(), .testing = how.tests };
     var scripts: ?Scripts = if (builtin.is_test) null else try Scripts.open(a, io, try files.corpus(a), try userHome(), workers, w);
     defer if (scripts) |*s| s.close();
-    if (scripts) |*s| if (target == Target.host) {
-        s.making.library = shared;
-    };
+    if (scripts) |*s| {
+        s.stored_macros = how.stored_macros;
+        if (target == Target.host) s.making.library = shared;
+    }
     var lib: ?*Library = null;
     // A script that ran has loaded it.
     errdefer if (lib orelse if (scripts) |*s| s.making.loaded else null) |l| keep(l, w);
@@ -80,15 +93,20 @@ fn load(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *poo
     var settling: ?Settling = null;
     const witness = try a.create(files.Witness);
     witness.* = .{ .a = a, .io = io };
-    if (for_check and !builtin.is_test) {
+    if (how.from == .kept and !builtin.is_test) {
         const home = try userHome();
         const corpus = try files.corpus(a);
         const below: library_names.Place = try .of(a, io, home, try session.pinned(a), options, try @import("replay.zig").identity(a, io, corpus));
-        var record: Settled = .of(io, home, below.key, try @import("../store/artifact_cache.zig").compilerId(io), &ready, dir, file);
-        if (try record.holds(a, corpus, ready.sources, .{ .pool = workers })) return error.Unchanged;
+        const record = try a.create(Settled);
+        record.* = .of(io, home, below.key, try @import("../store/artifact_cache.zig").compilerId(io), &ready, dir, file);
+        const compared: ?Settled.Compared = switch (try record.holds(a, corpus, ready.sources, .{ .pool = workers })) {
+            .yes => return error.Unchanged,
+            .no => null,
+            .edited => |x| x,
+        };
         // Macros read it.
         for (ready.plan.units) |u| if (file == null) try witness.note(try std.fs.path.join(a, &.{ u.package.dir, "Cargo.toml" }));
-        settling = .{ .record = record, .witness = witness };
+        settling = .{ .record = record, .compared = compared, .witness = witness };
     }
     // Tests write packages that need no library.
     if (!builtin.is_test and shared == null) {
@@ -104,6 +122,11 @@ fn load(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *poo
     var above = o;
     if (all) |l| {
         above.kept = .{ .library = l, .published = cache.src_dir };
+        if (settling) |s| {
+            const image = try a.create(ProgramImage);
+            image.* = .{ .key = s.record.key, .compared = s.compared, .witness = witness };
+            above.program = image;
+        }
     }
     var p = try ready.open(a, all, io, above, if (settling != null) witness else null);
     errdefer p.release();
@@ -112,11 +135,16 @@ fn load(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *poo
     };
     if (all) |l| if (l.dependencies) |d| if (d.refused) |err| try w.print("the dependencies are read again, because their image is refused: {t}\n", .{err});
     if (all) |l| if (l.dependencies) |d| for (d.bodies.refused, d.db.crates) |refused, c| if (refused) |err| try w.print("the bodies of {s} are checked again, because their file is refused: {t}\n", .{ c.options.name, err });
-    const db = try a.create(session.Database);
-    db.* = try p.front.queries(@intCast(workers.threadCount()));
+    const mapped = if (above.program) |x| x.db else null;
+    if (above.program) |x| if (x.refused) |err| try w.print("the package is read again, because its image is refused: {t}\n", .{err});
+    const db = mapped orelse blk: {
+        const db = try a.create(session.Database);
+        db.* = try p.front.queries(@intCast(workers.threadCount()));
+        break :blk db;
+    };
     const built = now();
-    const at: ?verdicts.At = if (all) |l| (if (l.place) |place| .{ .home = place.home, .base = place.key, .contents = if (l.dependencies) |d| d.contents else &.{} } else null) else null;
-    const found = try verdicts.judge(a, backing, io, db, try p.crates(a), &p.plan, p.keys, at, .{ .pool = workers });
+    const at: ?verdicts.At = if (how.from == .fresh) null else if (all) |l| (if (l.place) |place| .{ .home = place.home, .base = place.key, .contents = if (l.dependencies) |d| d.contents else &.{} } else null) else null;
+    const found = try verdicts.judge(a, backing, io, db, try p.crates(a), &p.plan, p.keys, at, if (above.program) |x| &x.own else null, .{ .pool = workers }, how.depth);
     const whole = now() - built;
     const share = @as(f64, @floatFromInt(found.flow_ns)) / @as(f64, @floatFromInt(@max(1, found.typed_ns + found.flow_ns)));
     return .{
@@ -128,12 +156,17 @@ fn load(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *poo
         .report = found,
         .library = lib,
         .settling = settling,
+        .program = if (settling != null) above.program else null,
         .times = .{ .read = built - start, .check = whole, .borrow = @intFromFloat(share * @as(f64, @floatFromInt(whole))) },
     };
 }
 
 /// Leaves the next build what this one found out about the library. The build is done, so a failure only costs time.
 pub fn keep(l: *Library, w: *Io.Writer) void {
+    if (l.dependencies) |d| for (d.db.records, d.db.crates) |record, c| if (record) |r| {
+        const n = r.missed.load(.monotonic);
+        if (n != 0) w.print("{d} bodies of {s} were checked again, because their file does not fit this compiler; it is written again\n", .{ n, c.options.name }) catch {};
+    };
     if (l.keep(general)) |_| {} else |err| w.print("the image of the library is not written: {t}\n", .{err}) catch {};
 }
 
@@ -141,13 +174,13 @@ pub fn keep(l: *Library, w: *Io.Writer) void {
 pub const checked: Target = Target.host orelse .aarch64_macos;
 
 /// 0 when every body was checked, 1 for an error, 2 when something was skipped or a system library is not here.
-pub fn check(io: Io, dir: S, w: *Io.Writer) !u8 {
+pub fn check(io: Io, dir: S, from: From, w: *Io.Writer) !u8 {
     var arena = std.heap.ArenaAllocator.init(general);
     defer arena.deinit();
     const a = arena.allocator();
     const lease = try pool.acquirePool(io, try threads());
     defer lease.release();
-    const l = load(a, io, null, dir, checked, lease.pool, w, true, false) catch |err| {
+    const l = load(a, io, null, dir, checked, lease.pool, w, .{ .from = from, .depth = .flow }) catch |err| {
         if (err == error.Unchanged) return 0;
         try w.print("not checked: {s}: {t}\n", .{ dir, err });
         return 2;
@@ -157,6 +190,11 @@ pub fn check(io: Io, dir: S, w: *Io.Writer) !u8 {
     const lacks = try l.package.without(a);
     try report.without(w, lacks);
     if (l.report.status() == 0 and lacks.len == 0) if (l.settling) |s| s.record.keep(a, l.library.?.uses, s.witness, try l.package.made(a)) catch |err| try w.print("the next check reads all of this again, because its record is not written: {t}\n", .{err});
+    if (l.report.status() == 0 and lacks.len == 0) if (l.program) |p| {
+        try w.flush();
+        var front = l.package.front;
+        p.keep(a, general, l.library.?, &front, l.db, &l.report, lease.pool.threadCount()) catch |err| try w.print("the next check reads the package again, because its image is not written: {t}\n", .{err});
+    };
     try w.flush();
     return if (l.report.status() == 0 and lacks.len != 0) 2 else l.report.status();
 }
@@ -169,6 +207,10 @@ pub const BuildOptions = struct {
     target: ?Target = null,
     /// The programs that run the package's tests, in place of its own.
     tests: bool = false,
+    /// See `scripts.Command`.
+    stored_macros: bool = false,
+    /// Builds each program whose crates are clean also when another has an error, for a score. The status stays.
+    each: bool = false,
 
     /// Null when the words do not fit.
     pub fn parse(args: []const S) ?BuildOptions {
@@ -252,6 +294,10 @@ pub fn runTests(io: Io, given: BuildOptions, args: []const S, w: *Io.Writer) !u8
     defer if (made.library) |l| keep(l, w);
     if (made.status != 0) return made.status;
     var status: u8 = 0;
+    if (made.plan) |plan| for (try ownHarnesses(a, plan.units, o.dir)) |name| {
+        try w.print("not run: `{s}` has its own test harness\n", .{name});
+        status = 2;
+    };
     for (made.programs) |file| {
         try w.print("running {s}\n", .{file});
         try w.flush();
@@ -288,13 +334,14 @@ fn store(o: BuildOptions) !S {
 /// `home` holds the machine code of earlier builds. Without `lib`, for this machine, it loads the library.
 pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *pool.WorkPool, w: *Io.Writer) !Made {
     const target = o.target orelse Target.host orelse return error.GapNativeTarget;
-    const l = load(a, io, lib, o.dir, target, workers, w, false, o.tests) catch |err| {
+    const l = load(a, io, lib, o.dir, target, workers, w, .{ .from = .verdicts, .depth = .graph, .tests = o.tests, .stored_macros = o.stored_macros }) catch |err| {
         try w.print("not built: {s}: {t}\n", .{ o.dir, err });
         return .{ .status = 2 };
     };
     errdefer if (l.library) |x| keep(x, w);
     try report.write(a, w, l.dir, l.name, l.report);
-    if (l.report.status() != 0) return .{ .status = l.report.status(), .stopped = try report.places(a, l.report), .plan = l.package.plan, .library = l.library };
+    if (l.report.status() != 0 and !o.each) return .{ .status = l.report.status(), .stopped = try report.places(a, l.report), .plan = l.package.plan, .library = l.library };
+    const clean = try cleanUnits(a, &l.package.plan, l.report.clean);
     var bins: std.ArrayList(usize) = .empty;
     for (l.package.plan.units, 0..) |u, i| {
         if (u.harness != o.tests or (u.target.kind != .bin and !o.tests)) continue;
@@ -303,17 +350,21 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
     }
     if (bins.items.len == 0) {
         if (o.bin) |name| try w.print("there is no program `{s}` in {s}\n", .{ name, l.dir }) else try w.print("{s} has no {s} to build\n", .{ l.dir, if (o.tests) "tests" else "program" });
-        return .{ .status = 1, .library = l.library };
+        // As for cargo, a package without tests has passed them.
+        const none = o.tests and o.bin == null;
+        return .{ .status = if (none) l.report.status() else 1, .plan = l.package.plan, .library = l.library };
     }
     if (o.output != null and bins.items.len != 1) {
         try w.writeAll("-o names one program, but the package has several: add --bin NAME\n");
         return .{ .status = 1, .library = l.library };
     }
+    if (l.library) |x| if (x.dependencies) |*d| d.settle(general) catch |err| try w.print("the bodies of the dependencies stay in memory: {t}\n", .{err});
     var made: std.ArrayList(S) = .empty;
     var times = l.times;
-    var status: u8 = 0;
+    var status = l.report.status();
     var stopped: std.ArrayList(report.Where) = .empty;
     for (bins.items) |i| {
+        if (o.each and !clean[i]) continue;
         const own = l.package.plan.units[i].target;
         const name = if (o.tests) try testsOf(a, own) else own.name;
         const p = try program(a, io, home, target, l.db, l.package.plan.built[i].?, workers, w, &stopped) orelse {
@@ -337,9 +388,37 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
     return .{ .status = status, .stopped = stopped.items, .dir = l.dir, .alone = l.alone, .programs = made.items, .plan = l.package.plan, .times = times, .library = l.library };
 }
 
+/// The targets of `dir` whose tests their own `main` runs. We build none of them.
+pub fn ownHarnesses(a: A, units: []const @import("../rust/package/units.zig").Unit, dir: S) ![]const S {
+    var out: std.ArrayList(S) = .empty;
+    for (units) |u| next: for (u.package.targets) |t| {
+        // Only the package that is tested has targets of this kind.
+        if (t.tests != .own or (t.kind != .@"test" and !std.mem.eql(u8, u.package.dir, dir))) continue;
+        for (out.items) |name| if (std.mem.eql(u8, name, t.name)) continue :next;
+        try out.append(a, t.name);
+    };
+    return out.items;
+}
+
+/// By unit: whether it and all that it is built from are among the `clean` crates.
+fn cleanUnits(a: A, plan: *const session.Plan, clean: []const bool) ![]const bool {
+    const out = try a.alloc(bool, plan.units.len);
+    var n: usize = 0;
+    for (out, plan.units, plan.built) |*to, u, built| {
+        to.* = built == null or clean[n];
+        n += @intFromBool(built != null);
+        for (u.dependencies) |dep| to.* = to.* and out[dep.unit];
+    }
+    return out;
+}
+
 /// The name of the program that runs the tests of `t`.
 pub fn testsOf(a: A, t: @FieldType(project.Unit, "target")) !S {
-    return std.fmt.allocPrint(a, "{s}{s}-tests", .{ t.name, if (t.kind == .bin) "-bin" else "" });
+    return std.fmt.allocPrint(a, "{s}{s}-tests", .{ t.name, switch (t.kind) {
+        .bin => "-bin",
+        .@"test" => "-test",
+        .lib, .proc_macro, .build => "",
+    } });
 }
 
 /// Its store keeps the machine code of functions from one build to the next.
@@ -488,12 +567,33 @@ test "rust.check workspace checks all targets and dependencies, separating fault
         try tmp.dir.writeFile(t.io, .{ .sub_path = "dep/src/lib.rs", .data = case.src });
         var out = Io.Writer.Allocating.init(a);
         errdefer std.debug.print("{s}", .{out.written()});
-        try t.expectEqual(case.code, try check(t.io, root, &out.writer));
+        try t.expectEqual(case.code, try check(t.io, root, .kept, &out.writer));
         if (case.code != 0) {
             try t.expect(std.mem.indexOf(u8, out.written(), "lib.rs") != null);
             try t.expect(std.mem.indexOf(u8, out.written(), case.text) != null);
         }
     }
+}
+
+test "rust.check an impl that nobody can place hides no fault of a crate that does not use it" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data = "[workspace]\nmembers=['one','two']\n" });
+    inline for (.{ .{ "one", "pub struct A; impl Missing for A {}" }, .{ "two", "pub fn f() -> bool { 1u8 }" } }) |x| {
+        try tmp.dir.createDirPath(t.io, x[0] ++ "/src");
+        try tmp.dir.writeFile(t.io, .{ .sub_path = x[0] ++ "/Cargo.toml", .data = "[package]\nname='" ++ x[0] ++ "'\nversion='1.0.0'\nedition='2021'\n" });
+        try tmp.dir.writeFile(t.io, .{ .sub_path = x[0] ++ "/src/lib.rs", .data = x[1] });
+    }
+    var out = Io.Writer.Allocating.init(a);
+    errdefer std.debug.print("{s}", .{out.written()});
+    try t.expectEqual(1, try check(t.io, root, .kept, &out.writer));
+    for ([_][]const u8{ "cannot find `Missing` here", "error[E0308]", "2 errors" }) |text| try t.expect(std.mem.indexOf(u8, out.written(), text) != null);
+    try t.expect(std.mem.indexOf(u8, out.written(), "not checked") == null);
 }
 
 test "rust.check a crate is checked again when it, a file it includes or a dependency changed" {
@@ -546,7 +646,7 @@ test "rust.check a crate is checked again when it, a file it includes or a depen
         const keys = try verdicts.keys(a, &p.plan, p.keys, at, team);
         try t.expectEqual(2, keys.len);
         for (keys, case[3]) |key, known| try t.expectEqual(known, try stored.has(key));
-        try t.expectEqual(case[4], (try verdicts.judge(a, t.allocator, t.io, &db, try p.crates(a), &p.plan, p.keys, at, team)).status());
+        try t.expectEqual(case[4], (try verdicts.judge(a, t.allocator, t.io, &db, try p.crates(a), &p.plan, p.keys, at, null, team, .flow)).status());
     }
 }
 
@@ -570,7 +670,7 @@ test "rust.check a single file is a program" {
         try tmp.dir.writeFile(t.io, .{ .sub_path = case[0], .data = case[1] });
         var out = Io.Writer.Allocating.init(a);
         errdefer std.debug.print("{s}", .{out.written()});
-        try t.expectEqual(case[2], try check(t.io, try std.fs.path.join(a, &.{ dir, case[0] }), &out.writer));
+        try t.expectEqual(case[2], try check(t.io, try std.fs.path.join(a, &.{ dir, case[0] }), .kept, &out.writer));
         try t.expect(std.mem.indexOf(u8, out.written(), case[3]) != null);
     }
 }

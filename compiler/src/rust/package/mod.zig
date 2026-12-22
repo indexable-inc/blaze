@@ -184,7 +184,16 @@ pub fn snapshot(a: A, c: *Cache, dir: S, opts: Options) !Graph {
 }
 
 pub fn plan(a: A, c: *Cache, dir: S, opts: Options) ![]const Unit {
-    return @import("units.zig").emit(a, try selected(a, c, dir, opts), opts);
+    const nodes = try selected(a, c, dir, opts);
+    if (opts.testing) {
+        const own = try a.dupe(m.Node, nodes);
+        for (own) |*n| if (n.root) {
+            const src = try std.Io.Dir.cwd().readFileAlloc(c.io, try std.fs.path.join(a, &.{ n.pkg.dir, "Cargo.toml" }), a, .limited(32 << 20));
+            n.pkg.targets = try std.mem.concat(a, m.Target, &.{ n.pkg.targets, try @import("targets.zig").integration(a, c.io, try @import("toml.zig").parse(a, src), n.pkg) });
+        };
+        return @import("units.zig").emit(a, own, opts);
+    }
+    return @import("units.zig").emit(a, nodes, opts);
 }
 
 /// `name-version` of every registry source that `plan` would read and that is not on

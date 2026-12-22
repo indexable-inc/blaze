@@ -17,7 +17,7 @@ pub const Made = struct { body: *const Stored, signature: T };
 /// `body` as a function of its own under `key`.
 fn made(queue: anytype, key: T, body: g.Body, flags: ty.SigFlags) !void {
     const stored = try queue.a.create(Stored);
-    stored.* = try .of(queue.a, queue.scratch, body, &.{});
+    stored.* = try .of(queue.a, queue.a, queue.scratch, body, &.{});
     try queue.made.put(queue.a, key, .{ .body = stored, .signature = try signature(queue, &body, T.no_args, flags) });
 }
 
@@ -245,8 +245,6 @@ const Builder = struct {
     }
 
     fn body(b: *Builder, queue: anytype, key: T, args: u32) !g.Body {
-        const origins = try b.a.alloc(@TypeOf(b.origin), b.statements.items.len);
-        @memset(origins, b.origin);
         return .{
             .phase = .lowered,
             .owner = queue.ts.get(key).fn_def.def,
@@ -254,7 +252,7 @@ const Builder = struct {
             .locals = b.locals.items,
             .blocks = b.blocks.items,
             .statements = b.statements.items,
-            .statement_origins = origins,
+            .statement_origins = &.{},
             .projections = b.projections.items,
             .operands = b.operands.items,
             .targets = &.{},

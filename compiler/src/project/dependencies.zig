@@ -89,7 +89,7 @@ pub const Dependencies = struct {
             const db = image.root.db;
             try give(db, a, l, plan, front, part);
             // The keys need the crates that `plan` has by now.
-            return .{ .db = db, .place = place, .image = image, .whole = true, .contents = contents, .bodies = try shelf(long, l, plan, keys, part, contents, db, team), .team = team };
+            return .{ .db = db, .place = place, .image = image, .whole = true, .contents = contents, .bodies = try shelf(long, backing, l, plan, keys, part, contents, db, team), .team = team };
         }
         try files.some(plan, front, reader, pool, part);
         const db = try a.create(session.Database);
@@ -123,10 +123,10 @@ pub const Dependencies = struct {
             whole = false;
         };
         const team: Team = .{ .pool = pool };
-        return .{ .db = db, .place = place, .image = null, .refused = refused, .whole = whole, .contents = contents, .bodies = try shelf(a, l, plan, keys, part, contents, db, team), .team = team };
+        return .{ .db = db, .place = place, .image = null, .refused = refused, .whole = whole, .contents = contents, .bodies = try shelf(a, backing, l, plan, keys, part, contents, db, team), .team = team };
     }
 
-    fn shelf(a: A, l: *const Library, plan: *const session.Plan, keys: []const session.Key, part: []const bool, contents: []const ?verdicts.Key, db: *session.Database, team: Team) !Bodies {
+    fn shelf(a: A, backing: A, l: *const Library, plan: *const session.Plan, keys: []const session.Key, part: []const bool, contents: []const ?verdicts.Key, db: *session.Database, team: Team) !Bodies {
         const place = l.place.?;
         const all = try verdicts.keys(a, plan, keys, .{ .home = place.home, .base = place.key, .contents = contents }, team);
         const first = l.db.?.crates.len;
@@ -137,7 +137,7 @@ pub const Dependencies = struct {
             at += 1;
         };
         std.debug.assert(at == own.len);
-        return .open(a, place.io, place.home, db, first, place.key, own, team);
+        return .open(a, backing, place.io, place.home, db, first, place.key, own, team);
     }
 
     fn give(db: *session.Database, a: A, l: *const Library, plan: *session.Plan, front: *session.Session, part: []const bool) !void {
@@ -174,10 +174,18 @@ pub const Dependencies = struct {
         return d.whole and (d.image == null or d.db.memo.bodies.load(.monotonic) != 0);
     }
 
+    /// Everything is checked. What code needs of it is read from the files from now on.
+    pub fn settle(d: *const Dependencies, backing: A) !void {
+        if (d.whole) try d.pruned(backing, try d.bodies.settle(backing, d.team));
+    }
+
+    fn pruned(d: *const Dependencies, backing: A, written: Bodies.Kept) !void {
+        if (written.files != 0) try d.bodies.prune(backing, std.Io.Clock.real.now(d.place.io).nanoseconds, try @import("../store/gc.zig").volume(d.place.io, d.bodies.dir), Bodies.room);
+    }
+
     /// `row` is that of the library, whose image has all terms and symbols by now.
     pub fn save(d: *const Dependencies, l: *const Library, strange: *?anyerror, backing: A, row: []const u64) !void {
-        const written = try d.bodies.keep(backing, d.team);
-        if (written.files != 0) try d.bodies.prune(backing, std.Io.Clock.real.now(d.place.io).nanoseconds, try @import("../store/gc.zig").volume(d.place.io, d.bodies.dir), Bodies.room);
+        try d.pruned(backing, try d.bodies.keep(backing, d.team));
         const dir = try d.place.open();
         defer dir.close(d.place.io);
         var buf: Place.Name = .{};
@@ -190,7 +198,7 @@ pub const Dependencies = struct {
         };
         std.debug.assert(at == contents.len);
         const root: Root = .{ .contents = contents, .global = d.db.types.global, .db = d.db, .on = row[row.len - 1] };
-        _ = try Image.save(library_image.Above{ .bodies = false }, strange, l.names.?.memory, backing, d.place.io, dir, d.place.name(&buf), d.place.key, &root, if (d.image) |x| x.memory.len else 0);
+        _ = try Image.save(library_image.Above{ .bodies = false }, strange, &.{l.names.?.memory}, backing, d.place.io, dir, d.place.name(&buf), d.place.key, &root, if (d.image) |x| x.memory.len else 0);
         try @import("image_room.zig").trim(backing, d.place.io, dir, d.place.name(&buf), d.place.owner);
     }
 };
@@ -198,7 +206,7 @@ pub const Dependencies = struct {
 /// Of everything that the crates which `part` marks are made from. What the library is made of is in its row.
 fn key(names: heap_image.Key, plan: *const session.Plan, keys: []const session.Key, part: []const bool) heap_image.Key {
     var h = Hash.init(.{});
-    for ([_]S{ "dependencies 3", &sources.library, &names }) |s| text(&h, s);
+    for ([_]S{ "dependencies 3", &sources.library, &names, std.mem.asBytes(&@import("../fast/shape.zig").all(&.{Root})), std.mem.asBytes(&library_image.shaped) }) |s| text(&h, s);
     for (keys, part) |*unit, in| if (in) text(&h, unit);
     if (plan.macros) |m| for ([_]?*const @TypeOf(m.*){ m, if (m.own) |own| own.macros else null }) |given| {
         const macros = given orelse continue;
@@ -305,7 +313,7 @@ test "rust.mono an image of the dependencies answers as they do" {
             var from = at;
             if (l.dependencies) |d| from.contents = d.contents;
             try t.expectEqualSlices(verdicts.Key, hashed, try verdicts.keys(mem, &p.plan, p.keys, from, team));
-            const report = try checker.program(mem, t.allocator, &db, try p.crates(mem), .{ .pool = pool }, null);
+            const report = try checker.program(mem, t.allocator, &db, try p.crates(mem), .{ .pool = pool }, null, .flow);
             var out: std.Io.Writer.Allocating = .init(a);
             try @import("report.zig").write(mem, &out.writer, root, "app", report);
             to.* = out.written();

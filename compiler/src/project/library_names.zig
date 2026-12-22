@@ -90,7 +90,7 @@ pub const Place = struct {
     key: heap_image.Key,
     /// Who takes the room, `image_room.builder`.
     owner: u64,
-    kind: enum { names, library, dependencies } = .names,
+    kind: enum { names, library, dependencies, program } = .names,
 
     /// `scripts` names what makes the outputs of the library's scripts; which there are is in `Root.uses`. Taken
     /// before the library is read, so what changes meanwhile has another key at the next build.
@@ -100,6 +100,7 @@ pub const Place = struct {
         // Not the program: another one with the same sources writes the same image.
         h.update(&sources.names);
         text(&h, heap_image.layout_rules);
+        h.update(dense.one(&@as(u64, @import("../fast/shape.zig").all(&.{Root}))));
         for ([_]S{ dir, scripts }) |s| text(&h, s);
         // Whoever adds an option need not know of this key.
         inline for (@typeInfo(graph.Options).@"struct".field_names) |field| {

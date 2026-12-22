@@ -156,7 +156,7 @@ fn possibleHead(c: anytype, env: T, tr: Def, self: T) !bool {
         if (comptime @hasField(@TypeOf(c.q.*), "db")) {
             if (c.ts.tag(self) == .param) {
                 if (try c.table.loops.inside(c.ts, self)) return true;
-                var blanket = c.q.blanketImpls(tr);
+                var blanket = c.q.blanketImpls(c.table.home, tr);
                 if (blanket.next() != null) return true;
                 for (try boundTraits(c, env, self)) |bound| if (bound == tr) return true;
                 return false;
@@ -172,7 +172,7 @@ fn possibleHead(c: anytype, env: T, tr: Def, self: T) !bool {
 pub fn headed(c: anytype, env: T, tr: Def, self: T) !bool {
     const Key = @import("../../types/query.zig").SelfKey;
     const key = Key.of(c.ts, self);
-    var it = c.q.implsOf(tr, key);
+    var it = c.q.implsOf(c.table.home, tr, key);
     if (it.next() != null) return true;
     // A where clause on a concrete constructor can imply a supertrait.
     for (c.ts.items(env)) |entry| {
@@ -417,7 +417,13 @@ fn instantiate(c: anytype, def: Def, args: T) !T {
     return fold.substErase(c.ts, try c.q.typeOf(def), args);
 }
 
+/// `Drop::drop` runs where a value ends, and only there. The defaults of the trait hand over to each other.
+pub fn destructor(c: anytype, e: Expr, owner: Def) !void {
+    if (c.q.langOf(owner) == .drop and c.q.parent(c.b.owner) != owner) return c.fault(e, .named_destructor, .err, .err);
+}
+
 pub fn resolved(c: anytype, e: Expr, def: Def, args: T) !T {
+    if (c.q.kind(def) == .assoc_fn) if (c.q.parent(def)) |owner| try destructor(c, e, owner);
     c.resolution[@backingInt(e)] = .{ .item = .{ .def = def, .args = args } };
     return switch (c.q.kind(def)) {
         .fn_, .assoc_fn => c.ts.make(.{ .fn_def = .{ .def = def, .args = args } }),

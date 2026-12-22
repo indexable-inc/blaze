@@ -440,7 +440,9 @@ pub fn boundsCheck(queue: anytype, depth: u32) !T {
     const target = queue.ids.get(item).?;
     const n = std.math.cast(u32, queue.jobs.items.len) orelse return error.TooManyInstances;
     try queue.ids.put(queue.a, key, .{ .id = n, .signature = target.signature, .location = target.location });
-    try queue.append(.{ .key = key, .depth = depth + 1, .bounds = target.id });
+    const made = try queue.a.create(@import("mod.zig").Job.Made);
+    made.* = .{ .bounds = target.id };
+    try queue.append(.{ .key = key, .depth = depth + 1, .made = made });
     return key;
 }
 

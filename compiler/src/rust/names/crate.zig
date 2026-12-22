@@ -81,6 +81,8 @@ pub const Options = struct {
     expander: ?proc_mod.Expander = null,
     /// Shared by the crates one thread builds in turn. A crate without one makes its own in its arena.
     lane: ?*Lane = null,
+    /// A later check can replace bodies here; see `splice.zig`.
+    again: bool = false,
 };
 const Item = struct { name: Symbol, def: Def };
 
@@ -129,7 +131,7 @@ pub const Spot = struct {
 };
 
 pub const Crate = struct {
-    pub const unsaved = .{ "scratch", "work", "files", "reader", "raw" };
+    pub const unsaved = .{ "scratch", "work", "files", "reader", "raw", "splice" };
     /// Other crates point to it.
     pub const pointed = .{"table"};
     a: A,
@@ -159,7 +161,8 @@ pub const Crate = struct {
     rows: std.MultiArrayList(defs.Row) = .empty,
     /// Without `places` once the crate is built: those are in `written`. Most definitions share one.
     metadata: List(*attrs_mod.Attrs) = .empty,
-    written: Sparse([]const Place) = .{},
+    written: Sparse(u32) = .{},
+    writings: []const []const Place = &.{},
     langs: List(Item) = .empty,
     diagnostics: List(Item) = .empty,
     issues: List(defs.Fault) = .empty,
@@ -196,6 +199,8 @@ pub const Crate = struct {
     contexts: List(ids.Mark) = .empty,
     /// Valid only while the crate is being built.
     macros: proc_mod.State = .{},
+    /// While the body of a function is replaced in a crate that is done.
+    splice: ?*@import("splice.zig").Splice = null,
 
     const plain: attrs_mod.Attrs = .{};
     pub const Snapshot = struct { end: usize = 0, parent: ?usize = null };
@@ -311,6 +316,9 @@ pub const Crate = struct {
     pub fn home(c: *const Crate, d: Def) *const Crate {
         return if (d.owner() == c.options.id) c else c.foreign.items[d.crate].?;
     }
+    pub fn count(c: *const Crate) usize {
+        return c.rows.len;
+    }
     pub fn row(c: *const Crate, d: Def) defs.Row {
         return c.home(d).rows.get(d.index);
     }
@@ -325,7 +333,7 @@ pub const Crate = struct {
     }
     pub fn attrs(c: *const Crate, d: Def) []const Place {
         const h = c.home(d);
-        return h.written.get(d.index) orelse h.metadata.items[d.index].places;
+        return if (h.written.get(d.index)) |i| h.writings[i] else h.metadata.items[d.index].places;
     }
     pub fn askedOf(c: *const Crate, d: Def) attrs_mod.AskedSet {
         return c.home(d).metadata.items[d.index].asked;
@@ -729,6 +737,7 @@ pub const Crate = struct {
         return .{ .at = 0 };
     }
     pub fn add(c: *Crate, r: defs.Row, m: attrs_mod.Attrs) !Def {
+        if (c.splice) |s| if (try s.next(c, r, m)) |d| return d;
         const d = try Def.init(c.options.id, @intCast(c.rows.len));
         try c.rows.append(c.work, r);
         try c.sites.append(c.work, c.current);
@@ -741,6 +750,7 @@ pub const Crate = struct {
         if (m.lang) |s| try c.langs.append(c.a, .{ .name = s, .def = d });
         if (m.diagnostic) |s| try c.diagnostics.append(c.a, .{ .name = s, .def = d });
         try c.owners.put(c.work, r.place, c.ast(r.place.buffer).len(), d);
+        if (c.splice) |s| try s.added.append(c.work, d);
         return d;
     }
     pub fn parse(c: *Crate, v: tt.View, src: Str, from: @FieldType(defs.Source, "from"), kind: entry.Entry) !Place {
@@ -805,21 +815,32 @@ pub const Crate = struct {
         const all = c.metadata.items;
         var n: usize = 0;
         for (all) |m| n += @intFromBool(m.places.len != 0);
-        var places: Sparse([]const Place).Builder = try .init(c.a, all.len, n);
+        const writings = try c.a.alloc([]const Place, n);
+        var places: Sparse(u32).Builder = try .init(c.a, all.len, n);
         for (all, 0..) |m, i| if (m.places.len != 0) {
-            places.put(@intCast(i), m.places);
+            writings[places.count] = m.places;
+            places.put(@intCast(i), places.count);
             m.asked = attrs_mod.asked(c.buffers.items, m.places);
         };
         c.written = places.finish();
+        c.writings = writings;
         c.metadata = .fromOwnedSlice(try attrs_mod.Attrs.share(c.a, c.work, all));
         c.buffers = .fromOwnedSlice(try c.a.dupe(defs.Source, c.buffers.items));
         c.mates = .fromOwnedSlice(try c.a.dupe(std.meta.Child(@TypeOf(c.mates.items)), c.mates.items));
         c.outputs = try c.outputs.clone(c.a);
         c.params = try c.params.clone(c.a);
         c.matchers = .empty;
-        c.sites = .empty;
-        c.frames = .empty;
-        c.history = .empty;
+        if (c.options.again) {
+            c.sites = .fromOwnedSlice(try c.a.dupe(Snapshot, c.sites.items));
+            c.frames = .fromOwnedSlice(try c.a.dupe(Frame, c.frames.items));
+            c.history = try c.history.clone(c.a);
+            var changes = c.history.valueIterator();
+            while (changes.next()) |x| x.* = .fromOwnedSlice(try c.a.dupe(Change, x.items));
+        } else {
+            c.sites = .empty;
+            c.frames = .empty;
+            c.history = .empty;
+        }
         c.macros = .{};
         c.scratch = undefined;
         c.files = undefined;
@@ -909,9 +930,11 @@ pub fn build(a: A, o: Options) !Crate {
     try files.ask(c.scratch, &first, .root(o.file));
     const p = try c.source(first, .{ .file = o.file });
     const node = c.ast(p.buffer).as(.root, p.node);
-    const m = try attrs_mod.read(&c, p, node.attrs);
-    _ = try c.add(.{ .parent = Def.none, .kind = .module, .name = try c.intern(o.name), .vis = .public, .place = p }, m orelse .{});
-    if (m) |flags| {
+    // A crate that its own `#![cfg]` turns off is an empty one, with the library and a test harness as any other.
+    const on = try attrs_mod.read(&c, p, node.attrs);
+    _ = try c.add(.{ .parent = Def.none, .kind = .module, .name = try c.intern(o.name), .vis = .public, .place = p }, on orelse .{});
+    {
+        const flags = on orelse @as(@typeInfo(@TypeOf(on)).optional.child, .{});
         if (!flags.no_core and !flags.no_implicit_prelude) for (o.libraries) |lib| {
             const meta = lib.metadata.items[0];
             if (flags.no_std and !meta.no_core) continue;
@@ -934,7 +957,7 @@ pub fn build(a: A, o: Options) !Crate {
                 } else try c.fault(p, .gap, "edition prelude");
             }
         };
-        try @import("collect.zig").run(&c, p, node.items);
+        try @import("collect.zig").run(&c, p, if (on == null) .{} else node.items);
     }
     try c.finish();
     try c.settle();

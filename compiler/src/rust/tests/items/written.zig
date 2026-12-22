@@ -7,7 +7,9 @@ const lang = " #[lang=\"sized\"] trait Sized{} #[lang=\"copy\"] trait Copy{} imp
 
 fn expectItems(edition: Edition, text: []const u8, want: ?[]const u8) !void {
     errdefer std.debug.print("{s}\n", .{text});
-    const got = try source.itemsIn(edition, text);
+    try expectVerdict(try source.itemsIn(edition, text), want);
+}
+fn expectVerdict(got: ?[]const u8, want: ?[]const u8) !void {
     if (want) |code| try t.expectEqualStrings(code, got orelse return error.Accepted) else if (got) |code| {
         std.debug.print("{s}\n", .{code});
         return error.Refused;
@@ -31,6 +33,21 @@ test "rust.items a path to a trait is a trait object before edition 2021" {
     try t.expectEqual(null, try source.checkIn(.rust2018, "fn f(x:&dyn E){let y:&E=x;}" ++ defs));
 }
 
+test "rust.items a destructor that runs while compiling needs fields that end there" {
+    const defs = " #[lang=\"pointee_sized\"] trait PointeeSized{} #[lang=\"meta_sized\"] trait MetaSized:PointeeSized{} #[lang=\"sized\"] trait Sized:MetaSized{} #[lang=\"copy\"] trait Copy{} impl Copy for u8{}" ++
+        " #[lang=\"drop\"] const trait Drop{fn drop(&mut self);} #[lang=\"destruct\"] const trait Destruct:PointeeSized{} struct N; impl Drop for N{fn drop(&mut self){}} enum Option<T>{None,Some(T)}";
+    inline for (.{
+        .{ "struct A(N); const impl Drop for A{fn drop(&mut self){}}", "E0367" },
+        .{ "struct A(N); impl Drop for A{fn drop(&mut self){}}", null },
+        .{ "struct A(u8,Option<N>); const impl Drop for A{fn drop(&mut self){}}", "E0367" },
+        .{ "struct A(u8,&'static N); const impl Drop for A{fn drop(&mut self){}}", null },
+        .{ "struct A<T>(T); const impl<T> Drop for A<T>{fn drop(&mut self){}}", "E0367" },
+        .{ "struct A<T>(T); const impl<T:[const] Destruct> Drop for A<T>{fn drop(&mut self){}}", null },
+        .{ "struct A<T:Copy>(T); const impl<T:Copy> Drop for A<T>{fn drop(&mut self){}}", "E0367" },
+        .{ "struct A<T>([T;0]); const impl<T> Drop for A<T>{fn drop(&mut self){}}", "E0367" },
+    }) |case| try expectItems(.rust2024, case[0] ++ defs, case[1]);
+}
+
 test "rust.items a Copy impl needs every field to be Copy" {
     const defs = lang ++ "struct N; ";
     inline for (.{
@@ -44,6 +61,67 @@ test "rust.items a Copy impl needs every field to be Copy" {
         .{ "trait P{type X;} struct A<T:P>(T::X); impl<T:P> Copy for A<T> where T::X:Copy{}", null },
         .{ "trait P{type X;} struct A<T:P>(T::X); impl<T:P> Copy for A<T>{}", "E0204" },
     }) |case| try expectItems(.rust2024, defs ++ case[0], case[1]);
+}
+
+test "rust.items a Drop impl covers a whole type of its crate" {
+    const dep = "#[lang=\"sized\"] pub trait Sized{} #[lang=\"copy\"] pub trait Copy{} impl Copy for u8{} #[lang=\"drop\"] pub trait Drop{fn drop(&mut self);} pub trait Clone{} pub struct V<T>(T); #[fundamental] pub struct Pin<T>(T);";
+    const defs = "use dep::*; struct A; struct N<T>(T); trait Q{type X;} trait Z:Q{} ";
+    // Every verdict is rustc's.
+    for ([_]struct { []const u8, []const u8, ?[]const u8 }{
+        .{ "", "&A", "E0120" },
+        .{ "", "Pin<A>", "E0120" },
+        .{ "", "dyn Q<X=u8>", "E0120" },
+        .{ "", "A", null },
+        .{ "type U=N<u8>;", "U", "E0366" },
+        .{ "", "N<u8>", "E0366" },
+        .{ "struct R<'a,'b>(&'a u8,&'b u8);", "<'a>R<'a,'a>", "E0366" },
+        .{ "struct R<'a>(&'a u8);", "R<'static>", "E0366" },
+        .{ "struct R<'a>(&'a u8);", "R<'_>", null },
+        .{ "struct R<T,U>(T,U);", "<T>R<T,T>", "E0366" },
+        .{ "struct R<T,U:Copy>(T,U);", "<U:Copy,T>R<T,U>", null },
+        .{ "struct R<T,U:Copy>(T,U);", "<U:Copy,T:Copy>R<T,U>", "E0367" },
+        .{ "struct R<const K:usize>;", "R<3>", "E0366" },
+        .{ "struct R<const K:usize>;", "<const J:usize>R<J>", null },
+        .{ "", "<T:Copy>N<T>", "E0367" },
+        .{ "", "<T>N<T> where u8:Copy", null },
+        .{ "struct R<T:?Sized>(*const T);", "<T>R<T>", "E0367" },
+        .{ "struct R<T:?Sized>(*const T);", "<T:?Sized>R<T>", null },
+        .{ "struct R<'a,T>(&'a T);", "<'a,T:'a>R<'a,T>", null },
+        .{ "", "<T:'static>N<T>", "E0367" },
+        .{ "struct R<'a,'b>(&'a u8,&'b u8);", "<'a,'b:'a>R<'a,'b>", "E0367" },
+        .{ "struct R<'a,'b:'a>(&'a u8,&'b u8);", "<'a,'b:'a>R<'a,'b>", null },
+        .{ "struct R<T:Q>(T);", "<T:Q<X=u8>>R<T>", "E0367" },
+        .{ "struct R<T:Z>(T);", "<T:Z+Q>R<T>", null },
+        .{ "struct R<T>(T) where V<T>:Clone;", "<T>R<T> where V<T>:Clone", null },
+    }) |row| {
+        const cut = if (row[1][0] == '<') std.mem.findScalar(u8, row[1], '>').? + 1 else 0;
+        // `<T:Q<X=u8>>` ends one later.
+        const end = if (cut != 0 and row[1][cut] == '>') cut + 1 else cut;
+        const text = try std.mem.concat(t.allocator, u8, &.{ defs, row[0], " impl", row[1][0..end], " Drop for ", row[1][end..], "{fn drop(&mut self){}}" });
+        defer t.allocator.free(text);
+        errdefer std.debug.print("{s}\n", .{text});
+        try expectVerdict(try source.itemsFrom(dep, text), row[2]);
+    }
+    const conditional = "#![feature(const_trait_impl)] use dep::*; #[lang=\"destruct\"] const trait Destruct{} const trait Foo{} ";
+    inline for (.{
+        .{ "struct A<T:Foo>(*const T); const impl<T:[const] Foo> Drop for A<T>", null },
+        .{ "struct A<T>(*const T); const impl<T:[const] Foo> Drop for A<T>", "E0367" },
+        .{ "struct A<T:Foo>(*const T); const impl<T:const Foo> Drop for A<T>", "E0367" },
+        .{ "struct A<T:const Foo>(*const T); const impl<T:const Foo> Drop for A<T>", null },
+        .{ "struct A<T:Foo>(*const T); impl<T:const Foo> Drop for A<T>", "E0367" },
+        .{ "struct A<T>(T); const impl<T:[const] Destruct> Drop for A<T>", null },
+        .{ "struct A<T>(T); impl<T:const Destruct> Drop for A<T>", "E0367" },
+    }) |row| try expectVerdict(try source.itemsFrom(dep, conditional ++ row[0] ++ "{fn drop(&mut self){}}"), row[1]);
+    const twice = "use dep::*; struct A; impl Drop for A{fn drop(&mut self){}} impl Copy for A{}";
+    try expectVerdict(try source.itemsFrom(dep, twice), "E0184");
+    inline for (.{ .{ "", "E0569" }, .{ "unsafe ", null } }) |row| {
+        try expectVerdict(try source.itemsFrom(dep, std.fmt.comptimePrint("use dep::*; struct A<T>(T); {s}impl<#[may_dangle] T> Drop for A<T>{{fn drop(&mut self){{}}}}", .{row[0]})), row[1]);
+    }
+    // A default that is not stable is one to write out.
+    const later = "#[lang=\"sized\"] pub trait Sized{} pub trait D{#[rustc_default_body_unstable(feature=\"later\",issue=\"1\")] fn d(&self){} fn e(&self){}}";
+    try expectVerdict(try source.itemsFrom(later, "struct A; impl dep::D for A{}"), "E0046");
+    try expectVerdict(try source.itemsFrom(later, "struct A; impl dep::D for A{fn d(&self){}}"), null);
+    try expectVerdict(try source.itemsFrom(later, "#![feature(later)] struct A; impl dep::D for A{}"), null);
 }
 
 test "rust.items a declared value beside a variant with fields needs a named tag type" {

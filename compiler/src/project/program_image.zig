@@ -1,0 +1,471 @@
+//! The crates of the program itself, as the last whole check without a fault read them, in one file that the next check
+//! maps. An edit of a body goes into them (`names/splice.zig`), and nothing else of theirs is read again. After any
+//! other edit they are read from their sources as if this file was not there.
+//! It lies on the images of the library and of the dependencies and holds no terms, so only their files are in its key.
+const std = @import("std");
+const dense = @import("../store/dense.zig");
+const heap_image = @import("../store/heap_image.zig");
+const session = @import("../rust/session.zig");
+const names = @import("../rust/names/crate.zig");
+const check = @import("../rust/check.zig");
+const reuse = @import("../rust/reuse.zig");
+const verdicts = @import("verdicts.zig");
+const splice = @import("../rust/names/splice.zig");
+const library_names = @import("library_names.zig");
+const library_image = @import("library_image.zig");
+const files = @import("files.zig");
+const Settled = @import("settled.zig").Settled;
+const Library = @import("library.zig").Library;
+const Scratch = @import("../rust/scratch.zig").Scratch;
+const Global = @import("../rust/types/ty.zig").Global;
+const sources = @import("sources");
+const Place = library_names.Place;
+const A = std.mem.Allocator;
+const S = []const u8;
+
+/// A file that the check read, or did not find.
+const File = struct { path: S, is: ?files.Witness.Identity };
+
+pub const Root = struct {
+    symbols: heap_image.Grown(names.Symbols),
+    global: *Global,
+    /// Nobody asked it anything. It knows where impls are.
+    db: *session.Database,
+    files: []const File,
+    base: reuse.Base,
+};
+pub const Image = heap_image.Image(Root, sources.library_errors || library_names.usual_errors, 3);
+/// So many bodies that differ from the image cost more than a new one.
+const most = 32;
+
+pub const Program = struct {
+    /// The key of the record of this check.
+    key: [32]u8,
+    /// What was edited since the last check without a fault. Null where nobody knows all of it: no image is used then.
+    compared: ?Settled.Compared,
+    witness: *files.Witness,
+    db: ?*session.Database = null,
+    image: ?Image = null,
+    /// Why there is an image, and it was not used, though nothing is wrong with the program.
+    refused: ?anyerror = null,
+    own: verdicts.Own = .{},
+
+    /// Nothing of the program is asked any more.
+    pub fn close(p: *Program) void {
+        if (p.image) |x| x.close();
+        p.image = null;
+    }
+
+    /// Null where the libraries below change with this check.
+    fn placeOf(p: *const Program, l: *const Library, lanes: usize) ?Place {
+        var place = l.place orelse return null;
+        const lower = l.image orelse return null;
+        var h = std.crypto.hash.Blake3.init(.{});
+        h.update("program 1");
+        h.update(&sources.library);
+        h.update(&p.key);
+        h.update(dense.one(&lower.identity()));
+        const above: u64 = if (l.dependencies) |d| (d.image orelse return null).identity() else 0;
+        h.update(dense.one(&above));
+        h.update(dense.one(&@as(u64, lanes)));
+        h.final(&place.key);
+        place.kind = .program;
+        return place;
+    }
+
+    /// Gives `plan` and `front` all crates that they still lack. False where those have to be read.
+    pub fn put(p: *Program, a: A, backing: A, l: *const Library, plan: *session.Plan, front: *session.Session, reader: files.Reader, lanes: usize) !bool {
+        const compared = p.compared orelse return false;
+        const place = p.placeOf(l, lanes) orelse return false;
+        const image = place.map(Image, a) catch |err| {
+            p.refused = err;
+            return false;
+        } orelse return false;
+        const symbols = front.symbols;
+        const before = symbols.*;
+        symbols.* = image.root.symbols.it.*;
+        p.edit(compared, a, backing, image.root, plan, front, reader, lanes) catch |err| {
+            symbols.* = before;
+            image.close();
+            if (err != error.NotSpliced) return err;
+            return false;
+        };
+        p.image = image;
+        p.db = image.root.db;
+        return true;
+    }
+
+    fn edit(p: *Program, compared: Settled.Compared, a: A, backing: A, root: *Root, plan: *session.Plan, front: *session.Session, reader: files.Reader, lanes: usize) !void {
+        const db = root.db;
+        const lower = front.base.?;
+        const own = db.crates[lower.crates.len..];
+        if (root.files.len != compared.files.count()) return error.NotSpliced;
+        var texts: std.StringHashMapUnmanaged(S) = .empty;
+        var witness: files.Witness = .{ .a = a, .io = reader.io };
+        var again = reader;
+        again.witness = &witness;
+        for (root.files) |file| {
+            const row = compared.files.get(file.path) orelse return error.NotSpliced;
+            const is: ?files.Witness.Identity = if (row.kind == 0) null else row.is;
+            if (!compared.edited.contains(file.path) and std.meta.eql(is, file.is)) continue;
+            if (row.kind != 2) return error.NotSpliced;
+            // Whoever checks it reads it again and says why it cannot be read.
+            const text = again.bytes(a, file.path) catch |err| return if (err == error.OutOfMemory) err else error.NotSpliced;
+            try texts.put(a, file.path, text);
+        }
+        var scratch: Scratch = .init(backing);
+        defer scratch.deinit();
+        db.scratch = backing;
+        db.base = lower;
+        db.index.base = &lower.index;
+        db.above = &@import("../rust/mono/mod.zig").above;
+        try db.memo.staff(@intCast(lanes));
+        root.global.mount(lower.types.global);
+        var edited: std.ArrayList(session.Def) = .empty;
+        var added: std.ArrayList(session.Def) = .empty;
+        var gone: std.ArrayList(session.Def) = .empty;
+        var found: usize = 0;
+        if (texts.count() != 0) for (own) |c| {
+            const crate = @constCast(c);
+            var all: std.ArrayList(@import("../rust/ids.zig").Buffer) = .empty;
+            var it = crate.texts.iterator();
+            while (it.next()) |e| if (texts.contains(e.value_ptr.file)) try all.append(a, e.key_ptr.*);
+            for (all.items) |b| {
+                const out = try splice.into(a, &scratch, crate, b, texts.get(crate.texts.get(b).?.file).?);
+                found += 1;
+                try edited.appendSlice(a, out.functions);
+                if (edited.items.len > most) return error.NotSpliced;
+                for (out.gone) |d| db.definitions[db.offsets[d.crate] + d.index] = .none;
+                for (out.added) |d| {
+                    if (d.index >= db.room(d.crate)) return error.NotSpliced;
+                    db.definitions[db.offsets[d.crate] + d.index] = d;
+                }
+                try added.appendSlice(a, out.added);
+                try gone.appendSlice(a, out.gone);
+                for (out.nested) |d| _ = try db.places.getOrPutValue(a, .{ .crate = d.crate, .place = c.row(d).place }, d);
+            }
+        };
+        if (texts.count() != 0 and found == 0) return error.NotSpliced;
+        // Nothing fails from here on but for memory.
+        for (root.files) |file| if (!texts.contains(file.path)) {
+            const row = compared.files.get(file.path).?;
+            try p.witness.files.put(p.witness.a, file.path, if (row.kind == 0) null else row.is);
+        };
+        for (witness.files.keys(), witness.files.values()) |file, is| try p.witness.files.put(p.witness.a, file, is);
+        var at: usize = 0;
+        for (plan.built, plan.needed) |*built, needed| if (needed and built.* == null) {
+            if (at == own.len) return error.InvalidCrateOrder;
+            built.* = own[at];
+            at += 1;
+        };
+        if (at != own.len) return error.InvalidCrateOrder;
+        try front.crates.appendSlice(front.a, own);
+        front.global = root.global;
+        p.own.edit = .{ .base = &root.base, .edited = edited.items, .added = added.items, .gone = gone.items };
+    }
+
+    /// Whether the next check gets more from a new image. Not while those below it are about to change.
+    fn wanted(p: *const Program, l: *const Library) bool {
+        if (p.image != null or l.image == null or l.db.?.memo.bodies.load(.monotonic) != 0) return false;
+        return if (l.dependencies) |d| !d.grown() else true;
+    }
+
+    /// After a check that found and skipped nothing. `db` is what it asked.
+    pub fn keep(p: *const Program, a: A, backing: A, l: *const Library, front: *session.Session, db: *const session.Database, report: *const check.Report, lanes: usize) !void {
+        if (!p.wanted(l) or p.witness.unsure) return;
+        const place = p.placeOf(l, lanes) orelse return;
+        const base = try check.base(a, backing, db, &(p.own.past orelse return), report) orelse return;
+        const own = db.crates[front.base.?.crates.len..];
+        var raw: std.StringHashMapUnmanaged(void) = .empty;
+        for (own) |c| for (c.raw.items) |file| try raw.put(a, file, {});
+        for (own) |c| try splice.prepare(backing, @constCast(c), &raw);
+        // One that has no answers and no terms.
+        front.global = null;
+        const fresh = try a.create(session.Database);
+        fresh.* = try front.queries(@intCast(lanes));
+        fresh.index = db.index;
+        // They come from terms.
+        for (fresh.index.shapes) |*shape| shape.store(0, .monotonic);
+        fresh.indexed = true;
+        // An edited closure stands elsewhere, and growing copies all.
+        try fresh.places.ensureUnusedCapacity(a, 1024);
+        const list = try a.alloc(File, p.witness.files.count());
+        for (list, p.witness.files.keys(), p.witness.files.values()) |*to, file, is| to.* = .{ .path = file, .is = is };
+        const dir = try place.open();
+        defer dir.close(place.io);
+        var buf: Place.Name = .{};
+        const root: Root = .{ .symbols = .{ .it = front.symbols }, .global = front.global.?, .db = fresh, .files = list, .base = base };
+        var strange: ?anyerror = null;
+        const below = [_][]const u8{ l.names.?.memory, if (l.dependencies) |d| d.image.?.memory else &.{} };
+        _ = try Image.save(library_image.Above{ .bodies = true }, &strange, &below, backing, place.io, dir, place.name(&buf), place.key, &root, 0);
+        try @import("image_room.zig").trim(backing, place.io, dir, place.name(&buf), place.owner);
+    }
+};
+
+/// A program over a small library, checked by all that a command does.
+const Rig = struct {
+    const t = std.testing;
+    const project = @import("package.zig");
+    const graph = @import("../rust/package/mod.zig");
+    const Uses = @import("replay.zig").Uses;
+    const WorkPool = @import("../fast/work_pool.zig").WorkPool;
+    const core =
+        \\#![feature(no_core,lang_items)] #![no_core] #[prelude_import] use prelude::rust_2021::*; pub mod prelude { pub mod rust_2021 { pub use crate::{Copy,Sized,Fn,FnMut,FnOnce}; } }
+        \\#[lang="pointee_sized"] pub trait PointeeSized {} #[lang="meta_sized"] pub trait MetaSized: PointeeSized {} #[lang="sized"] pub trait Sized: MetaSized {}
+        \\#[lang="copy"] pub trait Copy {} impl Copy for i32 {} impl Copy for bool {} impl<T> Copy for &T {} #[lang="tuple_trait"] pub trait Tuple {}
+        \\#[lang="fn_once"] #[rustc_paren_sugar] pub trait FnOnce<A:Tuple> { #[lang="fn_once_output"] type Output; extern "rust-call" fn call_once(self,a:A)->Self::Output; }
+        \\#[lang="fn_mut"] #[rustc_paren_sugar] pub trait FnMut<A:Tuple>: FnOnce<A> { extern "rust-call" fn call_mut(&mut self,a:A)->Self::Output; }
+        \\#[lang="fn"] #[rustc_paren_sugar] pub trait Fn<A:Tuple>: FnMut<A> { extern "rust-call" fn call(&self,a:A)->Self::Output; } #[lang="drop"] pub trait Drop { fn drop(&mut self); }
+    ;
+    const Maker = struct {
+        dir: S,
+        pub fn read(m: @This(), memory: A) !library_names.Read {
+            var made = try @import("../rust/front.zig").Names.init(memory, &.{});
+            const before = files.enter(.{ .io = t.io, .roots = &.{m.dir} });
+            defer _ = files.enter(before);
+            _ = try made.add(.{ .id = @fromBackingInt(0), .symbols = made.symbols, .edition = .rust2021, .name = "core", .file = try std.fs.path.join(memory, &.{ m.dir, "lib.rs" }), .read = files.Reader.read });
+            return .{ .front = made, .plan = null };
+        }
+        pub fn current(_: @This(), _: Uses) !bool {
+            return true;
+        }
+    };
+
+    root: S,
+    pool: *WorkPool,
+    lanes: u32,
+
+    fn init(a: A, dir: std.Io.Dir, jobs: u16) !Rig {
+        for ([_]S{ "core", "app/src", "src/dep-1.0.0/src", "home" }) |name| try dir.createDirPath(t.io, name);
+        try dir.writeFile(t.io, .{ .sub_path = "core/lib.rs", .data = core });
+        try dir.writeFile(t.io, .{ .sub_path = "app/Cargo.toml", .data = "[workspace]\n[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n[dependencies]\ndep={path='../src/dep-1.0.0'}\n" });
+        try dir.writeFile(t.io, .{ .sub_path = "src/dep-1.0.0/Cargo.toml", .data = "[package]\nname='dep'\nversion='1.0.0'\nedition='2021'\n" });
+        // From an image of its own.
+        try dir.writeFile(t.io, .{ .sub_path = "src/dep-1.0.0/src/lib.rs", .data = "pub fn one()->i32 {1} pub fn two()->i32 {one()}" });
+        return .{ .root = try dir.realPathFileAlloc(t.io, ".", a), .pool = try WorkPool.initWithArena(t.allocator, t.io, jobs, 0), .lanes = jobs };
+    }
+
+    /// `edited` is null for a check that did not use the image, and `bodies` is how many it asked for.
+    const Said = struct { text: S, faults: bool = true, edited: ?usize = null, refused: ?anyerror = null, bodies: usize = 0, instructions: u64 = 0 };
+
+    /// What is left for the next check, and what an earlier one left, only when `keeping`.
+    fn check(rig: Rig, a: A, keeping: bool) !Said {
+        const meter = @import("../fast/meter.zig").Meter.start(.process);
+        var held = std.heap.ArenaAllocator.init(t.allocator);
+        defer held.deinit();
+        const mem = held.allocator();
+        const dir = try std.fs.path.join(mem, &.{ rig.root, "core" });
+        const place: Place = try .of(mem, t.io, try std.fs.path.join(mem, &.{ rig.root, "home" }), dir, .{}, "");
+        var l: Library = try .on(mem, mem, place, Maker{ .dir = dir }, rig.lanes);
+        defer l.close();
+        var cache: graph.Cache = .{ .a = mem, .io = t.io, .src_dir = try std.fs.path.join(mem, &.{ rig.root, "src" }), .index_dir = rig.root };
+        const app = try std.fs.path.join(mem, &.{ rig.root, "app" });
+        var options: project.Options = .{ .dir = app, .goal = .targets, .backing = t.allocator, .pool = rig.pool, .kept = .{ .library = &l, .published = cache.src_dir } };
+        const ready: project.Ready = try .of(mem, &cache, null, options);
+        var witness: files.Witness = .{ .a = mem, .io = t.io };
+        var record: Settled = .of(t.io, rig.root, @splat(0), @splat(0), &ready, app, null);
+        const compared: ?Settled.Compared = if (keeping) switch (try record.holds(mem, rig.root, ready.sources, .{ .pool = rig.pool })) {
+            .no, .yes => null,
+            .edited => |x| x,
+        } else null;
+        var program: Program = .{ .key = record.key, .compared = compared, .witness = &witness };
+        defer program.close();
+        if (keeping) options.program = &program;
+        var p = ready.open(mem, &l, t.io, options, &witness) catch |err| return .{ .text = @errorName(err), .refused = program.refused };
+        defer p.release();
+        const db = program.db orelse blk: {
+            const db = try mem.create(session.Database);
+            db.* = try p.front.queries(rig.lanes);
+            break :blk db;
+        };
+        // Each can wait for an answer of another.
+        try t.expectEqual(rig.lanes, db.memo.waiting.items.len);
+        const at: ?verdicts.At = if (keeping) .{ .home = rig.root, .base = place.key } else null;
+        const report = try verdicts.judge(mem, t.allocator, t.io, db, try p.crates(mem), &p.plan, p.keys, at, if (keeping) &program.own else null, .{ .pool = rig.pool }, .flow);
+        var out: std.Io.Writer.Allocating = .init(a);
+        try @import("report.zig").write(mem, &out.writer, rig.root, "app", report);
+        const bodies = db.memo.bodies.load(.monotonic);
+        if (keeping) {
+            if (report.status() == 0) {
+                var front = p.front;
+                try record.keep(mem, l.uses, &witness, try p.made(mem));
+                try program.keep(mem, t.allocator, &l, &front, db, &report, rig.lanes);
+            }
+            _ = try l.keep(t.allocator);
+        }
+        return .{ .text = out.written(), .faults = report.status() != 0, .edited = if (program.own.edit) |e| e.edited.len else null, .refused = program.refused, .bodies = bodies, .instructions = meter.spent() };
+    }
+};
+
+test "rust.reuse a check of edited bodies in the image of a program says the same as one from nothing" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const head = "mod part; pub trait Of { fn of(&self)->i32; } pub struct One(pub i32); impl Of for One { fn of(&self)->i32 {self.0} }\npub fn with<F:Fn(i32)->i32>(f:F)->i32 {f(1)} pub fn some()->impl Of {";
+    const tail = "}\npub fn uses()->i32 {some().of()} pub fn takes(x:&'static i32)->&'static i32 {x}\npub fn last()->i32 {";
+    const part = "pub fn inner()->i32 {crate::uses()}";
+    const same = head ++ "One(1)" ++ tail ++ "3}";
+    const main = "use app::Of; fn main() { let _x=app::some().of(); }";
+    const Step = struct { lib: S = same, part: S = part, main: S = main, edited: ?usize };
+    const steps = [_]Step{
+        // The image of the library is written, and then that of the program: a check that knows all crates leaves none.
+        .{ .edited = null },
+        .{ .edited = null },
+        .{ .lib = head ++ "One(1)" ++ tail ++ "with(|x| 2)}", .edited = null },
+        .{ .lib = head ++ "One(1)" ++ tail ++ "with(|x| 4)}", .edited = 1 },
+        .{ .lib = head ++ "One(1)" ++ tail ++ "/* moved */ with(|x| x)}", .edited = 1 },
+        .{ .lib = head ++ "One(1)" ++ tail ++ "with(|x| 2)}", .edited = 0 },
+        // Closures and constants more than the image has, and fewer.
+        .{ .lib = head ++ "One(1)" ++ tail ++ "with(|x| with(|y| x))}", .edited = 1 },
+        .{ .lib = head ++ "One(1)" ++ tail ++ "with(|x| with(|y| const { 1 })) ; let a=[1; 2]; with(|z| 1)}", .edited = 1 },
+        .{ .lib = head ++ "One(1)" ++ tail ++ "with(|x| with(|y| const { true })) ; let a=[1; 2]; with(|z| z.no)}", .edited = 1 },
+        .{ .lib = head ++ "One(1)" ++ tail ++ "3}", .edited = 1 },
+        .{ .lib = head ++ "One(1)" ++ tail ++ "with(|x| 2)}", .part = "pub fn inner()->i32 { let f=|x:i32| x; f(crate::with(f))}", .edited = 1 },
+        .{ .lib = head ++ "One(1)" ++ tail ++ "with(|x| with(|y| y))}", .part = "pub fn inner()->i32 { 7}", .edited = 2 },
+        // Faults, with where they are.
+        .{ .lib = head ++ "One(1)" ++ tail ++ "with(|x| with(|y|\n  true))}", .edited = 1 },
+        // A refusal that names a closure which comes before those of the image: it cannot say the number of a definition.
+        .{ .lib = head ++ "let _n: i32 = |z: i32| z; One(1)" ++ tail ++ "with(|x| 2)}", .edited = 1 },
+        // A name that is not there.
+        .{ .lib = head ++ "One(1)" ++ tail ++ "nothing(); with(|x| with(|y| 1))}", .edited = 1 },
+        // And a wrong type in a crate that uses this one, which nobody looks at then.
+        .{ .lib = head ++ "One(1)" ++ tail ++ "nothing(); with(|x| with(|y| 1))}", .main = "use app::Of; fn main() { let _x: bool=app::some().of(); }", .edited = 2 },
+        .{ .lib = head ++ "One(1)" ++ tail ++ "let z=3; let _y=takes(&z); with(|x| with(|y| 1))}", .main = "use app::Of; fn main() { let _x: bool=app::some().of(); }", .edited = 2 },
+        // The type behind `impl Of` is what others read of this body.
+        .{ .lib = "pub struct Two; impl Of for Two { fn of(&self)->i32 {2} }" ++ head ++ "One(1)" ++ tail ++ "3}", .edited = null },
+        .{ .lib = "pub struct Two; impl Of for Two { fn of(&self)->i32 {2} }" ++ head ++ "Two" ++ tail ++ "3}", .edited = 1 },
+        .{ .lib = "pub struct Two; impl Of for Two { fn of(&self)->i32 {2} }" ++ head ++ "3" ++ tail ++ "3}", .edited = 1 },
+        // More than bodies.
+        .{ .lib = same ++ " pub fn new()->i32 {uses()}", .edited = null },
+        .{ .lib = same ++ " pub fn new()->i32 {part::inner()}", .edited = 1 },
+        .{ .lib = head ++ "One(1)" ++ tail ++ "struct In; 3}", .edited = null },
+        .{ .lib = head ++ "One(1)" ++ tail ++ "3", .edited = null },
+        .{ .edited = null },
+    };
+    const rig: Rig = try .init(a, tmp.dir, 2);
+    defer rig.pool.deinit();
+    for (steps, 0..) |step, n| {
+        for ([_][2]S{ .{ "app/src/lib.rs", step.lib }, .{ "app/src/part.rs", step.part }, .{ "app/src/main.rs", step.main } }) |f|
+            try tmp.dir.writeFile(t.io, .{ .sub_path = f[0], .data = f[1] });
+        const whole = try rig.check(a, false);
+        const kept_ = try rig.check(a, true);
+        errdefer std.debug.print("step {d}: {?t}\n{s}\n", .{ n, kept_.refused, kept_.text });
+        try t.expect(kept_.refused == null);
+        try t.expectEqual(step.edited, kept_.edited);
+        // The rest is not asked again.
+        if (step.edited) |k| try t.expect(kept_.bodies <= k + 4);
+        try t.expectEqualStrings(whole.text, kept_.text);
+    }
+}
+
+test "rust.reuse permanent: a fault is told while a file that is not plain source changed too" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    const lib = "#[rustc_builtin_macro(include_str)] macro_rules! text {()=>{}} mod part; pub fn said()->&'static str {text!(\"said.txt\")} pub fn last()->i32 {";
+    // One that the check looked for and did not find, one that a macro read, and one that is gone.
+    for ([_]struct { S, ?S }{ .{ "app/src/part/mod.rs", "" }, .{ "app/src/said.txt", "other" }, .{ "app/src/said.txt", null } }) |change| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const rig: Rig = try .init(a, tmp.dir, 2);
+        defer rig.pool.deinit();
+        try tmp.dir.createDirPath(t.io, "app/src/part");
+        for ([_][2]S{ .{ "app/src/main.rs", "fn main() {}" }, .{ "app/src/part.rs", "" }, .{ "app/src/said.txt", "said" } }) |x|
+            try tmp.dir.writeFile(t.io, .{ .sub_path = x[0], .data = x[1] });
+        // The library's image, the program's, and one use of it.
+        for ([_]S{ "1}", "2}", "3}" }, 0..) |body, i| {
+            try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = try std.mem.concat(a, u8, &.{ lib, body }) });
+            const said = try rig.check(a, true);
+            errdefer std.debug.print("{s}\n", .{said.text});
+            try t.expect(!said.faults);
+            try t.expectEqual(if (i < 2) null else @as(?usize, 1), said.edited);
+        }
+        if (change[1]) |text| try tmp.dir.writeFile(t.io, .{ .sub_path = change[0], .data = text }) else try tmp.dir.deleteFile(t.io, change[0]);
+        for ([_]S{ "true}", "&1}" }) |body| {
+            try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = try std.mem.concat(a, u8, &.{ lib, body }) });
+            const whole = try rig.check(a, false);
+            const said = try rig.check(a, true);
+            errdefer std.debug.print("{s}: {s}\n", .{ change[0], said.text });
+            try t.expect(whole.faults and said.faults);
+            try t.expectEqual(null, said.edited);
+            try t.expectEqualStrings(whole.text, said.text);
+        }
+    }
+}
+
+test "rust.reuse permanent: 18 jobs wait for each other's answers in the image of a program" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rig: Rig = try .init(a, tmp.dir, 18);
+    defer rig.pool.deinit();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data = "fn main() {}" });
+    // Each body needs the types behind all others, which only those bodies tell.
+    for (0..12) |i| {
+        var lib: std.ArrayList(u8) = .empty;
+        try lib.appendSlice(a, "pub trait Of { fn of(&self)->i32; } impl Of for i32 { fn of(&self)->i32 {*self} }\n");
+        for (0..24) |f| {
+            try lib.print(a, "pub fn f{d}()->impl Of {{", .{f});
+            for (f + 1..24) |g| try lib.print(a, "f{d}().of();", .{g});
+            try lib.print(a, "{d}}}\n", .{i});
+        }
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = lib.items });
+        const said = try rig.check(a, true);
+        errdefer std.debug.print("check {d}: {?t}\n{s}\n", .{ i, said.refused, said.text });
+        try t.expect(!said.faults);
+        try t.expectEqual(if (i < 2) null else @as(?usize, 24), said.edited);
+    }
+}
+
+test "rust.reuse an edit costs the same in a program ten times as large" {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+    const t = std.testing;
+    // Functions and files. The last has ten times the files, each of which is a name to compare.
+    const sizes = [_][2]usize{ .{ 2_000, 20 }, .{ 20_000, 20 }, .{ 2_000, 200 } };
+    var spent: [sizes.len]u64 = @splat(std.math.maxInt(u64));
+    for (sizes, &spent) |size, *least| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const rig: Rig = try .init(a, tmp.dir, 2);
+        defer rig.pool.deinit();
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data = "fn main() {}" });
+        var lib: std.ArrayList(u8) = .empty;
+        for (0..size[1]) |m| {
+            var text: std.ArrayList(u8) = .empty;
+            for (0..size[0] / size[1]) |f| try text.print(a, "pub fn f{d}(x:&i32)->&i32 {{x}}\n", .{f});
+            try tmp.dir.writeFile(t.io, .{ .sub_path = try std.fmt.allocPrint(a, "app/src/m{d}.rs", .{m}), .data = text.items });
+            try lib.print(a, "pub mod m{d};\n", .{m});
+        }
+        try lib.appendSlice(a, "pub fn edited()->i32 {");
+        // The library's image, the program's, and then the least of two edits.
+        for (0..4) |i| {
+            const text = if (i == 0) "" else try std.fmt.allocPrint(a, "{s}{d}}}", .{ lib.items, i });
+            try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/lib.rs", .data = text });
+            const said = try rig.check(a, true);
+            errdefer std.debug.print("{any}, check {d}: {?t}\n{s}\n", .{ size, i, said.refused, said.text });
+            try t.expect(!said.faults);
+            try t.expectEqual(if (i < 2) null else @as(?usize, 1), said.edited);
+            if (i >= 2) least.* = @min(least.*, said.instructions);
+        }
+        // A virtual Mac counts none.
+        if (least.* == 0) return error.SkipZigTest;
+    }
+    errdefer std.debug.print("instructions of an edit: {any}\n", .{spent});
+    try t.expect(spent[1] * 10 <= spent[0] * 12);
+    // For each of 180 more files: its name in one directory, a row to compare and a name in the image. This build takes ten
+    // times the instructions of a release, where it is 40,000.
+    try t.expect(spent[2] -| spent[0] <= 180 * 700_000);
+}

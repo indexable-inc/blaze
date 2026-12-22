@@ -145,7 +145,7 @@ test "rust.body async return and generator suspension have separate outputs" {
     c.q = &q;
     c.ts = ts;
     c.b = &body;
-    c.table = .init(a, ts);
+    c.table = .init(a, ts, null);
     c.lambda = .{};
     c.hidden = .empty;
     c.pending = .empty;

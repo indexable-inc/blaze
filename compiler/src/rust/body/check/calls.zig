@@ -1088,6 +1088,7 @@ fn pick(c: anytype, s: anytype, e: Expr, name: ids.Symbol, chain: *Chain, miss: 
 
 /// Record the steps from the receiver to the method that was found.
 fn take(c: anytype, s: anytype, e: Expr, x: Method, chain: []const T, p: Pick) !T {
+    try assoc.destructor(c, e, p.candidate.parent);
     const base = chain[chain.len - 1];
     const kind = c.ts.get(base);
     const array: ?T = if (chain.len > 1 and c.ts.tag(chain[chain.len - 2]) == .array) chain[chain.len - 2] else null;
@@ -1204,7 +1205,7 @@ test "rust.body method dereferences, probes, borrows and discharges bounds" {
                 return it.remaining;
             }
         };
-        pub fn implsOf(_: *Self, d: Def, _: query.SelfKey) Iter {
+        pub fn implsOf(_: *Self, _: ?ids.Crate, d: Def, _: query.SelfKey) Iter {
             return .{ .remaining = if (d == tr) rule else null };
         }
     };
@@ -1274,7 +1275,7 @@ test "rust.body method dereferences, probes, borrows and discharges bounds" {
     b.fields = &.{};
     b.expr_origins = &.{.{ .place = .{ .node = .none, .buffer = @fromBackingInt(0) }, .token = @fromBackingInt(0) }};
     var cache: solver.Cache = .{};
-    var c: Context = .{ .cache = &cache, .a = a, .ts = ts, .q = &q, .b = &b, .table = .init(a, ts), .input = receiver };
+    var c: Context = .{ .cache = &cache, .a = a, .ts = ts, .q = &q, .b = &b, .table = .init(a, ts, null), .input = receiver };
     defer c.table.deinit();
     defer c.pending.deinit(a);
     defer c.waits.deinit(a);

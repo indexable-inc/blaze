@@ -35,7 +35,7 @@ pub fn collect(solver: anytype, behavior: anytype, held: anytype, bindings: []co
         if (ts.tag(value) != .adt) continue;
         const id = held.find(value) orelse continue;
         if (!held.nodes.items[id].bits().linear) continue;
-        var impls = q.implsOf(tr, query.SelfKey.of(ts, value));
+        var impls = q.implsOf(solver.table.home, tr, query.SelfKey.of(ts, value));
         if (impls.next() == null) continue;
         try ends.put(a, value, {});
         for (bindings) |binding| {
