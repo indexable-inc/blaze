@@ -30,12 +30,57 @@ pub fn address(s: anytype, e: h.Expr) anyerror!g.Place {
     try s.assign(tmp, .{ .use = .{ .constant = .{ .ty = ptr, .value = .{ .static = def } } } }, o);
     return s.project(tmp, .deref);
 }
+pub fn method(ts: ty.Types, q: anytype, mut: ty.Mutability) !@import("../../ids.zig").Def {
+    const tr = (if (mut == .mut) q.lang(.deref_mut) else q.lang(.deref)) orelse return error.GapDerefTrait;
+    var found: ?@import("../../ids.zig").Def = null;
+    for ((try q.trait(tr)).items) |id| {
+        if (q.kind(id) != .assoc_fn) continue;
+        const sig = try q.signature(id);
+        if (!sig.has_self or sig.is_async) continue;
+        const terms = ts.items(ts.get(sig.sig).sig.tys);
+        if (terms.len != 2) continue;
+        const receiver = ts.get(terms[0].term());
+        const result = ts.get(terms[1].term());
+        if (receiver != .ref or result != .ref or receiver.ref.mutability != mut or result.ref.mutability != mut) continue;
+        if (receiver.ref.region != result.ref.region or (try q.generics(id)).count() != 1) continue;
+        if (found != null) return error.GapAmbiguousDerefMethod;
+        found = id;
+    }
+    return found orelse error.GapDerefMethod;
+}
+
+fn dereference(s: anytype, p: g.Place, t: ty.Ty, adj: typed.Adjust, o: h.Origin) anyerror!g.Place {
+    const mut = adj.kind.deref orelse return s.project(p, .deref);
+    const def = s.facts.deref[@backingInt(mut)] orelse return error.GapDerefMethod;
+    const callee = try s.ts.make(.{ .fn_def = .{ .def = def, .args = try s.ts.list(&.{.of(.ty, t)}) } });
+    const receiver = try s.ts.make(.{ .ref = .{ .ty = t, .region = .re_erased, .mutability = mut } });
+    const input = try s.temp(receiver, o);
+    s.region += 1;
+    try s.assign(input, .{ .ref = .{ .place = p, .region = @fromBackingInt(s.region), .kind = if (mut == .mut) .mutable else .shared } }, o);
+    const output = try s.ts.make(.{ .ref = .{ .ty = adj.target, .region = .re_erased, .mutability = mut } });
+    const dest = try s.temp(output, o);
+    const at = @import("std").math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
+    try s.operands.append(s.a, try s.read(receiver, input));
+    const next = try s.block();
+    s.finish(.{ .call = .{
+        .callee = .{ .constant = .{ .ty = callee, .value = .zero_sized } },
+        .args = .{ .start = at, .len = 1 },
+        .dest = dest,
+        .target = next,
+        .unwind = s.unwind(s.active.items.len),
+    } }, o);
+    s.start(next);
+    return s.project(dest, .deref);
+}
+
 pub fn place(s: anytype, e: h.Expr, steps: []const typed.Adjust) anyerror!g.Place {
     var p = try initial(s, e);
+    const i = @backingInt(e);
+    var t = s.t.expr_ty[i];
     for (steps) |adj| {
         if (adj.kind != .deref) return error.GapAdjustedPlace;
-        if (adj.kind.deref != null) return error.GapOverloadedDeref;
-        p = try s.project(p, .deref);
+        p = try dereference(s, p, t, adj, s.h.expr_origins[i]);
+        t = adj.target;
     }
     return p;
 }
@@ -46,8 +91,7 @@ pub fn apply(s: anytype, e: h.Expr, d: g.Place, steps: []const typed.Adjust) any
     var p = try initial(s, e);
     for (steps, 0..) |adj, j| {
         if (adj.kind == .deref) {
-            if (adj.kind.deref != null) return error.GapOverloadedDeref;
-            p = try s.project(p, .deref);
+            p = try dereference(s, p, t, adj, o);
             t = adj.target;
             continue;
         }
@@ -238,3 +282,41 @@ pub const Promotions = struct {
         return list;
     }
 };
+
+test "rust.flow implicit dereference borrows through the trait method" {
+    const std = @import("std");
+    const rust = @import("../../mod.zig");
+    const Input = struct {
+        fn read(_: std.mem.Allocator, _: []const u8) anyerror![]const u8 {
+            return
+            \\fn project(x:&Wrap)->u32 {x.x}
+            \\#[lang="sized"] trait S {}
+            \\#[lang="copy"] trait C {}
+            \\#[lang="drop"] trait D {}
+            \\#[lang="deref"] trait Project { #[lang="deref_target"] type View; fn deref(&self)->&Self::View; }
+            \\struct Pair { x:u32 }
+            \\struct Wrap(Pair);
+            \\impl Project for Wrap { type View=Pair; fn deref(&self)->&Pair {&self.0} }
+            ;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const symbols = try a.create(rust.names.Symbols);
+    try symbols.init(a);
+    const ts: ty.Types = .{ .global = try a.create(ty.Global), .local = try a.create(ty.Types.Local) };
+    try ts.global.init(a);
+    try ts.local.?.init(a);
+    const names = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "sample", .file = "flow.rs", .read = Input.read, .edition = .rust2024 });
+    var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{&names}, &.{names.rows.len}, 1);
+    var q = db.worker(a, 0);
+    try q.buildIndex();
+    const body = try rust.body.lower(a, &names, names.children(names.table.root)[0], symbols);
+    const t = try rust.body.check(a, ts, &q, &body, .rust2024);
+    var cache: rust.flow.Cache = .{};
+    const result = try rust.flow.runWithItems(a, ts, &q, &cache, &body, &t, .prim(.u32), .rust2024, true);
+    try std.testing.expect(result == .body);
+    const call = result.body.blocks[0].terminator.call;
+    try std.testing.expectEqual(try method(ts, &q, .not), ts.get(call.callee.constant.ty).fn_def.def);
+}

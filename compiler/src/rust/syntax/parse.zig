@@ -188,7 +188,9 @@ pub const Parser = struct {
         return p.bump();
     }
     pub fn literal(p: *const Parser) bool {
-        const k = p.tag();
+        return isLiteral(p.tag());
+    }
+    pub fn isLiteral(k: Tag) bool {
         return k == .kw_true or k == .kw_false or (@backingInt(k) >= @backingInt(Tag.int_lit) and @backingInt(k) <= @backingInt(Tag.raw_c_str_lit));
     }
     pub fn add(p: *Parser, start: t.Token, node: t.Node) Error!t.Index {

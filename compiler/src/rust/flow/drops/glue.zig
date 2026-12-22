@@ -8,13 +8,12 @@ const Origin = @import("../../body/hir.zig").Origin;
 const Def = @import("../../ids.zig").Def;
 const A = std.mem.Allocator;
 
-pub fn expand(a: A, ts: ty.Types, q: anytype, b: *const g.Body) !g.Body {
+pub fn expand(a: A, ts: ty.Types, q: anytype, cache: *types.solve.Cache, b: *const g.Body) !g.Body {
     if (b.phase != .lowered) return error.ExpectedLoweredDropGlue;
     for (b.blocks) |block| {
         if (block.terminator != .drop) continue;
         var table = types.infer.Table.init(a, ts);
-        var cache: types.solve.Cache = .{};
-        var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, &cache, .no_args);
+        var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, cache, .no_args);
         return apply(a, ts, &solver, b);
     }
     return b.*;
@@ -60,12 +59,25 @@ const Glue = struct {
         var method: ?Def = null;
         for ((try solver.q.trait(tr)).items) |item| {
             if (solver.q.kind(item) != .assoc_fn) continue;
+            // The trait can also expose a pinned receiver. Glue supplies
+            // a plain mutable reference to the intact value.
+            const sig = try solver.q.signature(item);
+            if (!sig.has_self or sig.is_async) continue;
+            const terms = s.ts.items(s.ts.get(sig.sig).sig.tys);
+            if (terms.len != 2 or terms[1].term() != ty.Ty.unit) continue;
+            const receiver = s.ts.get(terms[0].term());
+            if (receiver != .ref or receiver.ref.mutability != .mut) continue;
+            const target = s.ts.get(receiver.ref.ty);
+            if (target != .param or target.param.index != 0) continue;
             if (method != null) return error.GapAmbiguousDestructor;
             method = item;
         }
         const id = method orelse return error.GapMissingDestructor;
         const inst = try types.select.resolveInstance(solver, id, args);
-        if (inst.def == id) return error.GapMissingDestructorImpl;
+        if (inst.def == id) {
+            const node = solver.q.node(id);
+            if (node != .item_fn or node.item_fn.body == .none) return error.GapMissingDestructorImpl;
+        }
         return try s.ts.make(.{ .fn_def = .{ .def = inst.def, .args = inst.args } });
     }
 
@@ -90,16 +102,18 @@ const Glue = struct {
         var p: Plan = .{};
         switch (s.ts.get(t)) {
             .prim, .arbitrary_int, .ref, .ptr, .fn_ptr, .fn_def, .foreign => {},
+            // A pattern restricts the values of a type, not its ownership.
+            // So does a witness.
+            inline .pattern, .via => |v| {
+                const nested = try s.plan(solver, v.ty, depth + 1);
+                s.plans.getPtr(t).?.* = nested;
+                return nested;
+            },
             .alias => {
                 if (comptime !@hasDecl(@TypeOf(solver.*), "normalize")) return error.GapDropAlias;
                 var concrete = t;
                 if ((try solver.normalize(&concrete)).status != .yes or concrete == t) return error.GapDropAlias;
                 const nested = try s.plan(solver, concrete, depth + 1);
-                s.plans.getPtr(t).?.* = nested;
-                return nested;
-            },
-            .via => |v| {
-                const nested = try s.plan(solver, v.ty, depth + 1);
                 s.plans.getPtr(t).?.* = nested;
                 return nested;
             },
@@ -398,8 +412,19 @@ const Fixture = struct {
     }
 
     const Q = struct {
-        field_ty: ty.Ty,
         variants: bool = false,
+        field_ty: ty.Ty,
+        ts: ty.Types,
+        pub fn node(_: Q, _: Def) @import("../../syntax/tree.zig").Node {
+            return .{ .stmt_empty = .{} };
+        }
+        pub fn signature(q: Q, id: Def) !query.Signature {
+            const self_ty = try q.ts.make(.{ .param = .{ .index = 0, .name = .empty } });
+            const input = if (id == method) try q.ts.make(.{ .ref = .{ .ty = self_ty, .region = .re_erased, .mutability = .mut } }) else q.field_ty;
+            const terms = try q.ts.list(&.{ .of(.ty, input), .of(.ty, .unit) });
+            return .{ .sig = try q.ts.make(.{ .sig = .{ .tys = terms, .flags = .{}, .abi = .empty } }), .regions = 0, .has_self = true, .constness = .not };
+        }
+
         pub fn lang(_: Q, comptime _: query.LangItem) ?Def {
             return tr;
         }
@@ -413,7 +438,7 @@ const Fixture = struct {
             return tr;
         }
         pub fn trait(_: Q, _: Def) !*const query.Trait {
-            return comptime &.{ .items = &.{method}, .flags = .{} };
+            return comptime &.{ .items = &.{ Def.fromRaw(15), method }, .flags = .{} };
         }
         pub fn impl(_: Q, id: Def) !*const query.Impl {
             if (id == parent_impl) return comptime &.{ .trait = null, .self = .unit, .items = &.{outer}, .has_defaults = false };
@@ -477,7 +502,7 @@ test "rust.flow destructor resolves impl and drops fields on normal and cleanup 
         .asms = &.{},
         .annotations = &.{},
     };
-    var solver = Fixture{ .ts = ts, .table = .{ .a = a }, .q = .{ .field_ty = leaf } };
+    var solver = Fixture{ .ts = ts, .table = .{ .a = a }, .q = .{ .ts = ts, .field_ty = leaf } };
     const out = try apply(a, ts, &solver, &b);
     try @import("../validate.zig").validate(&out);
     for (out.blocks) |bb| try t.expect(bb.terminator != .drop);
@@ -531,4 +556,47 @@ test "rust.flow destructor resolves impl and drops fields on normal and cleanup 
     }
     solver.q.field_ty = root;
     try t.expectError(error.RecursiveDropType, apply(a, ts, &solver, &b));
+}
+
+test "rust.flow ordinary and default destructor receivers" {
+    const rust = @import("../../mod.zig");
+    const Input = struct {
+        fn read(_: A, _: []const u8) anyerror![]const u8 {
+            return
+            \\fn f(_x:R,_y:U) {}
+            \\#[lang="sized"] trait S {}
+            \\#[lang="copy"] trait C {}
+            \\#[lang="drop"] trait D {fn alternate(self: &Self){} fn release(&mut self){}}
+            \\struct R;
+            \\struct U;
+            \\impl D for R {fn release(&mut self){}}
+            \\impl D for U {fn alternate(self: &Self){}}
+            ;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const symbols = try a.create(rust.names.Symbols);
+    try symbols.init(a);
+    const ts: ty.Types = .{ .global = try a.create(ty.Global), .local = try a.create(ty.Types.Local) };
+    try ts.global.init(a);
+    try ts.local.?.init(a);
+    const names = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "sample", .file = "flow.rs", .read = Input.read, .edition = .rust2024 });
+    var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{&names}, &.{names.rows.len}, 1);
+    var q = db.worker(a, 0);
+    try q.buildIndex();
+    const h = try rust.body.lower(a, &names, names.children(names.table.root)[0], symbols);
+    const t = try rust.body.check(a, ts, &q, &h, .rust2024);
+    var cache: rust.flow.Cache = .{};
+    const result = try rust.flow.runWithItems(a, ts, &q, &cache, &h, &t, .unit, .rust2024, true);
+    try std.testing.expect(result == .body);
+    var kinds: u8 = 0;
+    for (result.body.blocks) |bb| {
+        if (bb.terminator != .call) continue;
+        const id = ts.get(bb.terminator.call.callee.constant.ty).fn_def.def;
+        try std.testing.expectEqualStrings("release", q.text(q.name(id)));
+        kinds |= if (q.kind(q.parent(id).?) == .trait) @as(u8, 1) else 2;
+    }
+    try std.testing.expectEqual(3, kinds);
 }

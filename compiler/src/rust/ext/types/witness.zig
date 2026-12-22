@@ -293,6 +293,9 @@ test "rust.ext_types witnesses never meet another impl" {
         .{ "fn f(x:S via W){show(x)} impl<X:Ord> Show for X{fn show(&self){}}", null },
         .{ "fn f(x:T via N){show(x)} trait Name{} impl N:Name for T{} impl<X:Name> Show for X{fn show(&self){}}", null },
         .{ "fn f(x:S via W){show(x)} impl Show for S{fn show(&self){}}", null },
+        // An open argument is settled by the witness's only impl, not by T's.
+        .{ "fn f(x:S via P){let v=make();to(&x,&v);low(&v)} fn make<X>()->X{loop{}} fn to<X:To<Y>,Y>(_:&X,_:&Y){} fn low<X:Low>(_:&X){} trait Low{} impl Low for u8{} impl Low for u32{} trait To<Y>{} impl P:To<u8> for S{} impl To<u16> for S{}", null },
+        .{ "fn f(x:S){let v=make();to(&x,&v);low(&v)} fn make<X>()->X{loop{}} fn to<X:To<Y>,Y>(_:&X,_:&Y){} fn low<X:Low>(_:&X){} trait Low{} impl Low for u8{} impl Low for u32{} trait To<Y>{} impl P:To<u8> for S{} impl To<u16> for S{}", .unsatisfied_bound },
         // The index has learned the header's shape, of S, before `S via W` asks.
         .{ "fn f(x:S,y:S via W){show(x);show(y)} impl Show for S{fn show(&self){}}", null },
         .{ "fn f(x:S via W){copy(x)} impl Copy for S{} fn copy<X:Copy>(_:X){}", null },
@@ -365,10 +368,11 @@ test "rust.ext_types witness conversions keep ownership, loans and drops" {
         defer arena.deinit();
         const a = arena.allocator();
         const r = try @import("../../flow/test.zig").single(a, try std.mem.concat(a, u8, &.{ case[0], lib }));
-        try std.testing.expectEqual(case[1], if (r.out == .fault) @backingInt(r.out.fault.code) else 0);
-        if (r.out == .fault) continue;
+        const out = try r.out;
+        try std.testing.expectEqual(case[1], if (out == .fault) @backingInt(out.fault.code) else 0);
+        if (out == .fault) continue;
         var calls: usize = 0;
-        for (r.out.body.blocks) |b| if (b.terminator == .call) {
+        for (out.body.blocks) |b| if (b.terminator == .call) {
             calls += 1;
         };
         try std.testing.expectEqual(case[2], calls);

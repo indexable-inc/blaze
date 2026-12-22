@@ -15,6 +15,23 @@ pub fn length(types: ty.Types, term: ty.Const) !u64 {
     return @as(u64, n.w1) << 32 | n.w0;
 }
 
+pub const Normalizer = struct { context: *anyopaque, run: *const fn (*anyopaque, ty.Term) anyerror!ty.Term };
+
+fn integer(n: anytype) u128 {
+    return @as(u128, n.w3) << 96 | @as(u128, n.w2) << 64 | @as(u128, n.w1) << 32 | n.w0;
+}
+fn signedInteger(n: anytype) !i128 {
+    const shift: u7 = switch (n.ty) {
+        ty.Ty.prim(.i8) => 120,
+        ty.Ty.prim(.i16) => 112,
+        ty.Ty.prim(.i32) => 96,
+        ty.Ty.prim(.i64), ty.Ty.prim(.isize) => 64,
+        ty.Ty.prim(.i128) => 0,
+        else => return std.math.cast(i128, integer(n)) orelse error.GapWideDiscriminant,
+    };
+    return @as(i128, @bitCast(integer(n) << shift)) >> shift;
+}
+
 pub fn Cache(comptime Q: type) type {
     return struct {
         arena: std.mem.Allocator,
@@ -24,6 +41,8 @@ pub fn Cache(comptime Q: type) type {
         tails: std.AutoHashMapUnmanaged(ty.Ty, ?Metadata) = .empty,
         substitutions: std.AutoHashMapUnmanaged(Sub, ty.Term) = .empty,
         depth: u32 = 0,
+        /// Evaluates the constants and aliases left in a field's type.
+        normalizer: ?Normalizer = null,
 
         const Self = @This();
         const Sub = struct { term: ty.Term, args: ty.List };
@@ -83,7 +102,7 @@ pub fn Cache(comptime Q: type) type {
                 .coroutine => return error.GapCoroutineState,
                 .alias => return error.GapUnnormalizedAlias,
                 .arbitrary_int => |v| return @import("../ext/types/widths.zig").integer(v.value.bits, v.value.signed),
-                .pattern => return error.GapPatternNiche,
+                .pattern => return self.pattern(t),
                 .via => |v| return self.get(v.ty),
                 .param, .placeholder, .infer => return error.GapNonMonomorphicLayout,
                 .err => return error.Reported,
@@ -102,22 +121,94 @@ pub fn Cache(comptime Q: type) type {
                 const lanes = self.types.get(field).array;
                 return layout.vector(try self.get(lanes.elem), try length(self.types, lanes.len));
             }
-            const variants = try self.arena.alloc(Layout, if (def.kind == .enum_) def.variants.len else 0);
-            for (def.variants, 0..) |variant, i| {
-                if (variant.discriminant == .explicit) return error.GapExplicitDiscriminant;
-                const fields = try self.arena.alloc(Layout, variant.fields.len);
-                for (variant.fields, fields) |id, *out| out.* = try self.get(try self.fieldType(id, args));
-                switch (def.kind) {
-                    .struct_ => {
-                        var result = try layout.record(self.arena, fields, repr);
-                        if (def.flags.unsafe_cell) result.niche = .{};
-                        return result;
-                    },
-                    .union_ => return layout.unionLayout(fields, repr),
-                    .enum_ => variants[i] = try layout.record(self.arena, fields, .{ .c = repr.c or repr.int != null }),
+            if (def.kind == .enum_) return self.enumLayout(def, args);
+            const fields = try self.fieldLayouts(def.variants[0].fields, args);
+            if (def.kind == .union_) return layout.unionLayout(fields, repr);
+            var result = try layout.record(self.arena, fields, repr);
+            if (def.flags.unsafe_cell) result.niche = .{};
+            return result;
+        }
+
+        fn fieldLayouts(self: *Self, ids: []const Def, args: ty.List) ![]const Layout {
+            const fields = try self.arena.alloc(Layout, ids.len);
+            for (ids, fields) |id, *out| out.* = try self.get(try self.fieldType(id, args));
+            return fields;
+        }
+
+        fn enumLayout(self: *Self, def: *const Adt, args: ty.List) anyerror!Layout {
+            const variants = try self.arena.alloc(layout.variants_api.Variant, def.variants.len);
+            var next: i128 = 0;
+            for (def.variants, variants) |variant, *out| {
+                if (variant.discriminant == .explicit) {
+                    const term = try self.types.make(.{ .ct_unevaluated = .{ .def = variant.discriminant.explicit, .args = .no_args } });
+                    const value = try self.normal(term);
+                    if (self.types.tag(value) != .ct_int) return error.GapExplicitDiscriminant;
+                    next = try signedInteger(self.types.get(value).ct_int);
                 }
+                out.* = .{ .fields = try self.fieldLayouts(variant.fields, args), .discriminant = next };
+                next = try std.math.add(i128, next, 1);
             }
-            return layout.enumeration(self.arena, variants, repr);
+            return layout.enumeration(self.arena, variants, def.repr);
+        }
+
+        fn pattern(self: *Self, t: ty.Ty) anyerror!Layout {
+            const p = self.types.get(t).pattern;
+            var out = try self.get(p.ty);
+            if (p.kind == .non_null) return layout.pointer(true, try self.metadata(self.types.get(p.ty).ptr.ty));
+            if (self.types.tag(p.ty) != .prim or out.size == 0) return error.InvalidPatternBase;
+            const range = if (p.kind == .alternatives) try self.widest(p.alternatives, out) else try self.interval(t, out);
+            out.niche = .{ .width = @intCast(out.size), .start = range.start, .end = range.end };
+            return out;
+        }
+
+        const Range = struct { start: u128, end: u128 };
+
+        fn interval(self: *Self, t: ty.Ty, base: Layout) !Range {
+            const p = self.types.get(t).pattern;
+            const prim = self.types.get(p.ty).prim;
+            const max = layout.mask(@intCast(base.size));
+            const signed = switch (prim) {
+                .i8, .i16, .i32, .i64, .i128, .isize => true,
+                else => false,
+            };
+            const lowest: u128 = if (signed) (max >> 1) + 1 else 0;
+            const highest: u128 = if (signed) max >> 1 else if (prim == .char) 0x10ffff else max;
+            const start = if (p.start == ty.Term.no_args) lowest else try self.bits(p.start) & max;
+            if (p.end == ty.Term.no_args) return .{ .start = start, .end = highest };
+            const end = try self.bits(p.end) & max;
+            return switch (p.kind) {
+                .closed => .{ .start = start, .end = end },
+                .half_open => .{ .start = start, .end = (end -% 1) & max },
+                .non_null, .alternatives => error.InvalidPatternRange,
+            };
+        }
+
+        /// Two ranges leave two gaps. The free values are the larger one.
+        fn widest(self: *Self, list: ty.List, base: Layout) !Range {
+            const alternatives = self.types.items(list);
+            if (alternatives.len != 2) return error.GapPatternAlternatives;
+            const x = try self.interval(alternatives[0].term(), base);
+            const y = try self.interval(alternatives[1].term(), base);
+            const max = layout.mask(@intCast(base.size));
+            const xy = (y.start -% x.end -% 1) & max;
+            const yx = (x.start -% y.end -% 1) & max;
+            // Overlapping ranges would read as a gap of nearly every value.
+            if (xy > max - yx) return error.GapPatternAlternatives;
+            if (xy == yx and xy != 0) return error.GapPatternAlternatives;
+            return if (xy > yx) .{ .start = y.start, .end = x.end } else .{ .start = x.start, .end = y.end };
+        }
+
+        fn bits(self: *Self, term: ty.Const) !u128 {
+            const value = try self.normal(term);
+            if (self.types.tag(value) != .ct_int) return error.GapPatternBound;
+            return integer(self.types.get(value).ct_int);
+        }
+
+        fn normal(self: *Self, t: ty.Term) anyerror!ty.Term {
+            const f = self.types.flags(t);
+            if (!f.has_unevaluated and !f.has_alias) return t;
+            const n = self.normalizer orelse return t;
+            return n.run(n.context, t);
         }
 
         // Only follow the tail. Asking for the full pointee layout breaks recursive lists.
@@ -163,7 +254,7 @@ pub fn Cache(comptime Q: type) type {
         }
 
         pub fn fieldType(self: *Self, id: Def, args: ty.List) anyerror!ty.Ty {
-            return self.substitute(try self.items.typeOf(id), args);
+            return self.normal(try self.substitute(try self.items.typeOf(id), args));
         }
 
         fn substitute(self: *Self, t: ty.Term, args: ty.List) anyerror!ty.Term {
@@ -300,4 +391,63 @@ test "rust.layout generic substitution, recursive pointers and rejected cycles" 
 
 test {
     _ = @import("../ext/types/widths.zig");
+}
+
+test "rust.layout pattern types leave the values outside their ranges free" {
+    const t = std.testing;
+    const global = try t.allocator.create(ty.Global);
+    defer t.allocator.destroy(global);
+    try global.init(t.allocator);
+    defer global.deinit();
+    const ts: ty.Types = .{ .global = global };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const Database = struct {
+        fn callable(_: *const @This(), _: Def) !items_api.Callable {
+            return error.NotCallable;
+        }
+        fn adt(_: *const @This(), _: Def) !*const Adt {
+            return error.NotAnAdt;
+        }
+        fn typeOf(_: *const @This(), _: Def) !ty.Ty {
+            return error.NoType;
+        }
+    };
+    const db: Database = .{};
+    var cache: Cache(*const Database) = .{ .arena = arena.allocator(), .types = ts, .items = &db };
+    const make = struct {
+        fn int(types: ty.Types, p: ty.Prim, v: i32) !ty.Const {
+            // Literals keep the sign in every word.
+            const low: u32 = @bitCast(v);
+            const high: u32 = if (v < 0) 0xffffffff else 0;
+            return types.make(.{ .ct_int = .{ .ty = .prim(p), .w0 = low, .w1 = high, .w2 = high, .w3 = high } });
+        }
+        fn range(types: ty.Types, p: ty.Prim, start: ?i32, end: ?i32, closed: bool) !ty.Ty {
+            return types.make(.{ .pattern = .{
+                .ty = .prim(p),
+                .kind = if (closed) .closed else .half_open,
+                .start = if (start) |v| try int(types, p, v) else .no_args,
+                .end = if (end) |v| try int(types, p, v) else .no_args,
+            } });
+        }
+    };
+    const signed = try ts.make(.{ .pattern = .{ .ty = .i32, .kind = .alternatives, .alternatives = try ts.list(&.{
+        .of(.ty, try make.range(ts, .i32, null, -1, true)),
+        .of(.ty, try make.range(ts, .i32, 1, null, true)),
+    }) } });
+    const address = try ts.make(.{ .ptr = .{ .ty = .i32, .mutability = .not } });
+    const Case = struct { t: ty.Ty, size: u64, free: u128, none: u128 };
+    for ([_]Case{
+        .{ .t = signed, .size = 4, .free = 1, .none = 0 },
+        .{ .t = try make.range(ts, .u128, 1, null, true), .size = 16, .free = 1, .none = 0 },
+        .{ .t = try make.range(ts, .u32, 0, 1_000_000_000, false), .size = 4, .free = (1 << 32) - 1_000_000_000, .none = 0xffffffff },
+        .{ .t = try make.range(ts, .char, 1, null, true), .size = 4, .free = 0xffef0001, .none = 0 },
+        .{ .t = try ts.make(.{ .pattern = .{ .ty = address, .kind = .non_null } }), .size = 8, .free = 1, .none = 0 },
+    }) |c| {
+        const l = try cache.get(c.t);
+        try t.expectEqual(c.size, l.size);
+        try t.expectEqual(layout.Class.scalar, l.class);
+        try t.expectEqual(c.free, l.niche.count());
+        try t.expectEqual(c.none, l.niche.reserve(1).?.value);
+    }
 }

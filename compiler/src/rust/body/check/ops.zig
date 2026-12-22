@@ -499,6 +499,15 @@ pub fn validate(c: anytype) !void {
                     // the target could still constrain generic arguments.
                     if (c.adjust_at[@backingInt(x.value) + 1] != 0 and
                         (right == .fn_ptr or (left == .adt and right == .adt and left.adt.def == right.adt.def))) continue;
+                    if (left == .ref and right == .ref) {
+                        _ = coerce(c, x.value, a, b) catch |err| {
+                            if (err == error.Reported and c.failure.?.code == .mismatched_types)
+                                return c.fault(e, .non_primitive_cast, a, b);
+                            return err;
+                        };
+                        try @import("calls.zig").solve(c, true);
+                        continue;
+                    }
                     if (left == .fn_def and (integer(to) or right == .ptr)) {
                         if (right == .ptr and !try knownThin(c, right.ptr.ty)) return c.fault(e, .invalid_cast, a, b);
                         const sig = try c.q.signature(left.fn_def.def);

@@ -118,8 +118,9 @@ test "rust.ext_types member match reaches the held value" {
         defer arena.deinit();
         const a = arena.allocator();
         const r = try @import("../../flow/test.zig").single(a, try std.mem.concat(a, u8, &.{ case[0], lib }));
-        try std.testing.expect(r.out == .body);
-        const out = r.out.body;
+        const result = try r.out;
+        try std.testing.expect(result == .body);
+        const out = result.body;
         var tags: usize = 0;
         for (out.statements) |st| if (st == .assign and st.assign.value == .discriminant) {
             tags += 1;

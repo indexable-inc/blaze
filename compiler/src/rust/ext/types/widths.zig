@@ -13,24 +13,17 @@ pub fn integer(bits: u8, signed: bool) error{InvalidIntegerWidth}!layout.Layout 
     var out: layout.Layout = .{ .size = bytes, .alignment = bytes, .class = .scalar };
     if (bits == bytes * 8) return out;
 
-    // On little-endian targets a wide value's high word alone distinguishes
-    // all invalid extensions. Keep the niche encoding within one machine word.
-    const offset: u8 = if (bytes == 16) 8 else 0;
-    const width = bytes - offset;
-    const values = @as(u64, 1) << @intCast(bits - 8 * offset);
-    const last = @as(u64, std.math.maxInt(u64)) >> @as(u6, @intCast(64 - 8 * width));
-    out.niche = .{
-        .offset = offset,
-        .width = width,
-        .first = if (signed) values / 2 else values,
-        .count = last - (values - 1),
-    };
+    // Stored values are extended to the storage, so a signed range wraps.
+    const top = @as(u128, 1) << @intCast(bits - @intFromBool(signed));
+    out.niche = .{ .width = bytes, .start = if (signed) (0 -% top) & layout.mask(bytes) else 0, .end = top - 1 };
     return out;
 }
 
 test "rust.ext_types integer storage and enum niches" {
     const t = std.testing;
     for ([_]u8{ 0, 129, 255 }) |bits| try t.expectError(error.InvalidIntegerWidth, integer(bits, false));
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
     for (1..129) |n| {
         const bits: u8 = @intCast(n);
         for ([_]bool{ false, true }) |signed| {
@@ -41,19 +34,19 @@ test "rust.ext_types integer storage and enum niches" {
             try t.expect(std.math.isPowerOfTwo(storage.size));
             const niche = storage.niche;
             if (n == storage.size * 8) {
-                try t.expectEqual(0, niche.count);
+                try t.expectEqual(0, niche.count());
                 continue;
             }
-            const high: u7 = @intCast(niche.offset * 8);
-            try t.expectEqual(@as(u128, 1) << @intCast(n - @as(usize, @intFromBool(signed))), @as(u128, niche.first) << high);
-            const valid_mask = (@as(u128, 1) << @intCast(n)) - 1;
-            const mask = @as(u128, std.math.maxInt(u128)) >> @as(u7, @intCast(128 - storage.size * 8));
-            try t.expectEqual(mask - valid_mask, @as(u128, niche.count) << high);
-            const variants = [_]layout.Layout{ .{}, storage };
-            const option = try layout.enumeration(t.allocator, &variants, .{});
+            const valid = (@as(u128, 1) << @intCast(n)) - 1;
+            try t.expectEqual(layout.mask(@intCast(storage.size)) - valid, niche.count());
+            const variants = [_]@import("../../layout/variants.zig").Variant{ .{ .fields = &.{}, .discriminant = 0 }, .{ .fields = &.{storage}, .discriminant = 1 } };
+            const option = try layout.enumeration(arena.allocator(), &variants, .{});
             try t.expectEqual(storage.size, option.size);
-            try t.expectEqual(niche.first, option.tag.niche.encoding.first);
-            try t.expectEqual(niche.count - 1, option.niche.count);
+            // `None` is a word that no extended value has.
+            const none = option.tag.niche.value;
+            const extended = if (signed) (none & valid ^ (valid + 1) / 2) -% (valid + 1) / 2 else none & valid;
+            try t.expect(none != extended & layout.mask(@intCast(storage.size)));
+            try t.expectEqual(niche.count() - 1, option.niche.count());
         }
     }
 }

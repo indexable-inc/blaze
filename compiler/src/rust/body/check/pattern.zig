@@ -9,9 +9,8 @@ const unions = @import("../../ext/types/unions.zig");
 const T = ty.Term;
 const Mode = typed.BindingMode;
 
-fn report(c: anytype, p: h.Pat, code: typed.Code, found: T, expected: T) error{Reported} {
-    c.failure = .{ .origin = c.b.pat_origins[@backingInt(p)], .code = code, .a = found, .b = expected };
-    return error.Reported;
+fn report(c: anytype, p: h.Pat, code: typed.Code, found: T, expected: T) @TypeOf(c.*).Refused {
+    return c.report(c.b.pat_origins[@backingInt(p)], code, found, expected);
 }
 
 fn expect(c: anytype, p: h.Pat, found: T, expected: T) !void {

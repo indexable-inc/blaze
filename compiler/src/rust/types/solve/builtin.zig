@@ -290,8 +290,15 @@ fn callable(s: anytype, item: query.LangItem, k: ty.Kind, goal: Term, args: []co
     if (raw.flags.is_unsafe or raw.flags.variadic) return check(false, goal);
     const values = s.ts.items(raw.tys);
     if (values.len == 0) return error.InvalidSignature;
-    const input = try s.ts.make(.{ .tuple = .{ .elems = try s.ts.list(values[0 .. values.len - 1]) } });
-    if (!try relate.eq(s.table, args[1].term(), input)) return check(false, goal);
+    var input = try s.ts.make(.{ .tuple = .{ .elems = try s.ts.list(values[0 .. values.len - 1]) } });
+    const written = try s.normalize(&input);
+    if (written.status != .yes) return written;
+    // A closure's signature has no regions left. Its binder says whether
+    // it is general; flow checks the regions themselves.
+    const erased = k == .closure or k == .coroutine_closure;
+    const wanted = if (erased) try fold.erase(s.ts, args[1].term()) else args[1].term();
+    if (erased and sig.regions == 0 and s.ts.flags(args[1].term()).has_placeholder) return error.HigherRankedClosure;
+    if (!try relate.eq(s.table, wanted, input)) return check(false, goal);
     const out = values[values.len - 1].term();
     const p = s.ts.get(goal);
     if (async_call) {
@@ -309,7 +316,14 @@ fn callable(s: anytype, item: query.LangItem, k: ty.Kind, goal: Term, args: []co
             else => return error.UnknownAsyncItem,
         };
     }
-    if (p == .is_projection) return check(try relate.eq(s.table, p.is_projection.term.term(), out), goal);
+    if (p == .is_projection) {
+        // A function's written output can name an associated type.
+        var value = out;
+        const answer = try s.normalize(&value);
+        if (answer.status != .yes) return answer;
+        const target = p.is_projection.term.term();
+        return check(try relate.eq(s.table, if (erased) try fold.erase(s.ts, target) else target, value), goal);
+    }
     return yes;
 }
 

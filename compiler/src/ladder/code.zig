@@ -3,6 +3,7 @@ const std = @import("std");
 const host = @import("builtin");
 const mono = @import("../rust/mono/mod.zig");
 const names = @import("names.zig");
+const library = @import("library.zig");
 const arm = @import("../codegen/aarch64.zig");
 const jit = @import("../codegen/jit.zig");
 const work = @import("../fast/work_pool.zig");
@@ -11,25 +12,36 @@ const now = @import("../accel/platform.zig").now;
 const A = std.mem.Allocator;
 const S = []const u8;
 const Io = std.Io;
+const Def = @import("../rust/ids.zig").Def;
+const programs = @import("../rust/mono/programs.zig").all;
 const supported = host.cpu.arch == .aarch64 and host.os.tag == .macos;
 const flag = "--mono-fixture-worker";
 
 const fixtures = [_]struct { file: S, source: S }{
     .{ .file = "entry.rs", .source = mono.fixture },
     .{ .file = "foreign.rs", .source = mono.foreign_fixture },
+    .{ .file = "mutable.rs", .source = mono.mutable_fixture },
+    .{ .file = "closure.rs", .source = mono.closure_fixture },
     .{ .file = "bounds.rs", .source = mono.bounds_fixture },
     .{ .file = "virtual.rs", .source = mono.virtual_fixture },
     .{ .file = "start.rs", .source = mono.start_fixture },
     .{ .file = "reduced.rs", .source = mono.reduced },
+    .{ .file = "iterator.rs", .source = mono.iterator_fixture },
+    .{ .file = "intrinsics.rs", .source = mono.intrinsic_fixture },
 };
 
-pub fn worker(a: A, file: S) !u8 {
-    const source = for (fixtures) |sample| {
-        if (std.mem.eql(u8, sample.file, file)) break sample.source;
-    } else return error.UnknownFixture;
+pub fn worker(a: A, io: Io, file: S) !u8 {
     if (!supported) return error.GapNativeTarget;
     var product: mono.Product = .{};
-    try mono.single(a, source, null, &product);
+    if (try library.text(a, file)) |source| {
+        const lib = try library.Library.load(a, io);
+        try lib.compile(a, source, null, &product);
+    } else {
+        const source = for (fixtures) |sample| {
+            if (std.mem.eql(u8, sample.file, file)) break sample.source;
+        } else return error.UnknownFixture;
+        try mono.single(a, source, null, &product);
+    }
     var image = try arm.compileModule(a, &product.module, .native);
     defer image.deinit(a);
     var code = try jit.JitArena.loadNamed(a, &image, &product.module);
@@ -112,10 +124,43 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
             try mono.native.compare(a, io, sample.source, &.{ try std.process.executablePathAlloc(io, a), flag, sample.file }, &image, product.entry);
             try w.print("run: {s} JIT and executable match rustc\n", .{sample.file});
         }
+        var failed: usize = 0;
+        const lib = try library.Library.load(a, io);
+        for (programs) |p| {
+            const source = (try library.text(a, p.name)).?;
+            const start = now();
+            var product: mono.Product = .{};
+            // One refused program says nothing about the next, so go on and fail at the end.
+            lib.compile(a, source, pool, &product) catch |err| {
+                failed += 1;
+                try w.print("run: {s} FAILED {s} at {f}\n", .{ p.name, product.fault orelse @errorName(err), At{ .lib = &lib, .def = product.at } });
+                continue;
+            };
+            var image = try arm.compileModule(a, &product.module, .native);
+            defer image.deinit(a);
+            stats.add(product, start);
+            mono.native.compare(a, io, source, &.{ try std.process.executablePathAlloc(io, a), flag, p.name }, &image, product.entry) catch |err| {
+                failed += 1;
+                try w.print("run: {s} FAILED {t}\n", .{ p.name, err });
+                continue;
+            };
+            try w.print("run: {s} JIT and executable match rustc\n", .{p.name});
+        }
         try stats.print(w);
-        return 0;
+        return @intFromBool(failed != 0);
     }
 }
+
+const At = struct {
+    lib: *const library.Library,
+    def: Def,
+    pub fn format(at: At, w: *Io.Writer) !void {
+        if (at.def == Def.none) return w.writeAll("the program");
+        if (at.def.crate >= at.lib.front.crates.items.len) return w.print("program definition {d}", .{at.def.index});
+        const home = at.lib.front.crates.items[at.def.crate];
+        try w.print("{s} {s}", .{ home.options.name, home.text(home.row(at.def).name) });
+    }
+};
 
 pub fn isWorker(args: []const S) bool {
     return args.len == 2 and std.mem.eql(u8, args[0], flag);
