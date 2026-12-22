@@ -42,9 +42,29 @@ fn buildBlaze(b: *std.Build) void {
     score.addPassthruArgs();
     b.step("ladder", "Score the front end over a directory of crates (optimised)").dependOn(&score.step);
 
+    // Run by path inside the build-script sandbox; see src/rust/host/README.md.
+    const probe = b.addExecutable(.{ .name = "blaze-rustc", .root_module = b.createModule(.{
+        .root_source_file = b.path("src/host_rustc_main.zig"),
+        .target = target,
+        .optimize = .fast,
+        .link_libc = true,
+    }) });
+    b.step("host-rustc", "Install the compiler probe that confined build scripts call").dependOn(&b.addInstallArtifact(probe, .{}).step);
+    if (target.result.os.tag == .macos) {
+        const worker = b.addExecutable(.{ .name = "blaze-host-worker", .root_module = b.createModule(.{ .target = target, .optimize = .fast, .link_libc = true }) });
+        worker.root_module.addCSourceFile(.{ .file = b.path("src/rust/host/worker.c") });
+        const scripts = b.addRunArtifact(ladder);
+        scripts.addArg("--scripts");
+        scripts.addPrefixedArtifactArg("--host-worker=", worker);
+        scripts.addPrefixedArtifactArg("--host-rustc=", probe);
+        scripts.addPassthruArgs();
+        b.step("host-scripts", "Compile and run, confined, the build scripts a corpus needs").dependOn(&scripts.step);
+    }
+
     // Compile steps without output consumers use -fno-emit-bin.
     const check = b.step("check", "Typecheck blaze and both test suites without linking");
     check.dependOn(&b.addExecutable(.{ .name = "blaze", .root_module = main }).step);
+    check.dependOn(&b.addExecutable(.{ .name = "blaze-rustc", .root_module = probe.root_module }).step);
     // Everything a change needs before landing, in one parallel run.
     const gate = b.step("gate", "Format check, correctness tests, and Linux and Windows type checks");
     gate.dependOn(&b.addFmt(.{ .check = true, .paths = &.{ b.path("src"), b.path("build.zig"), b.path("test_runner.zig") } }).step);

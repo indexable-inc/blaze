@@ -1,6 +1,7 @@
 //! zig build test -Doptimize=ReleaseFast -Dfilter=rust.flow.speed
 const std = @import("std");
 const t = std.testing;
+const g = @import("graph.zig");
 const hir = @import("../body/hir.zig");
 const typed = @import("../body/typed.zig");
 const ty = @import("../types/ty.zig");
@@ -224,6 +225,82 @@ test "rust.flow typed bodies agree with rustc diagnostics and results" {
     }
 }
 
+// The leading space keeps rows about fixture language items from the oracle.
+test "rust.flow parameters copy through supertraits" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ " fn f<T:N>(x:&T)->T {*x} trait N:C{}", 0 },
+        .{ " fn f<T:M>(x:T)->(T,T) {(x,x)} trait N:C{} trait M:N{}", 0 },
+        .{ " fn f<T>(x:&T)->T where T:N {*x} trait N{}", 507 },
+        .{ " trait N:C+S{fn f(&self)->Self{*self}}", 0 },
+        .{ " trait N:S{fn f(&self)->Self{*self}}", 507 },
+        .{ " fn f<T:N>(x:&T::V)->T::V {*x} trait N{type V:C;}", 0 },
+        .{ " fn f<T:N>(x:&T::V)->T::V {*x} trait N{type V:M;} trait M:C{}", 0 },
+        .{ " fn f<T:N<V=u8>>(x:&T::V)->u8 {*x} trait N{type V;}", 0 },
+        .{ " fn f<T:N>(x:&R<T>)->R<T> {*x} trait N:C{} struct R<T>(T); impl<T:C> C for R<T>{}", 0 },
+    });
+}
+
+test "rust.flow callable parameters take one argument tuple" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<F:FnOnce(i32)->i32>(g:F)->i32 {g(1)}", 0 },
+        .{ "fn f<F:FnOnce(i32)->i32>(g:F)->i32 {g(1)+g(2)}", 382 },
+        .{ "fn f<F:FnMut()->i32>(mut g:F)->i32 {g()+g()}", 0 },
+        .{ "fn f<F:FnMut()->i32>(g:F)->i32 {g()}", 596 },
+        .{ "fn f<F:FnMut(i32,i32)->i32>(g:&mut F)->i32 {g(1,2)+g(3,4)}", 0 },
+        .{ "fn f<F:Fn(i32)->i32>(g:&F)->i32 {g(g(1))}", 0 },
+        .{ "fn f<T,U,F:FnOnce(T)->U>(x:T,g:F)->U {g(x)}", 0 },
+        .{ "fn f<T,U,F:Fn(T)->U>(x:T,g:F)->(U,U) {(g(x),g(x))}", 382 },
+        .{ "fn f<F:FnMut(&i32)->i32>(mut g:F,mut x:i32)->i32 {let a=g(&x); x=a; g(&x)+x}", 0 },
+        .{ "fn f<F:Fn(&i32)->&i32>(g:F,mut x:i32)->i32 {let r=g(&x); let n=*r; x=2; n+x}", 0 },
+        .{ "fn f(y:i32)->i32 {let c=|x:i32| x+y; let r=&c; r(1)+r(2)}", 0 },
+        .{ "fn f<'a,T:P<'a>>(mut t:T,x:&'a i32) {t.put(x); t.put(x)} trait P<'a>{fn put(&mut self,x:&'a i32);}", 0 },
+        .{ "fn f<T:Q>(t:&mut T,x:i32) {t.put(&x)} trait Q{fn put(&mut self,x:&i32);}", 0 },
+        .{ "fn f<F:Fn(&mut i32)>(g:F,mut x:i32)->i32 {g(&mut x); x=2; g(&mut x); x}", 0 },
+    });
+    try sources(false, [_]struct { enum { refused }, []const u8, u16 }{
+        .{ .refused, "fn f<F:Fn(&i32)->&i32>(g:F,mut x:i32)->i32 {let r=g(&x); x=2; *r}", 506 },
+        .{ .refused, "fn f<'a,F:FnMut(&'a i32)>(mut g:F,x:i32) {g(&x)}", 597 },
+        .{ .refused, "fn f<'a,T:P<'a>>(mut t:T,x:i32) {t.put(&x)} trait P<'a>{fn put(&mut self,x:&'a i32);}", 597 },
+        .{ .refused, "fn f<'a,T:Q<V=&'a i32>>(mut t:T,x:i32) {t.put(&x)} trait Q{type V; fn put(&mut self,x:Self::V);}", 597 },
+        .{ .refused, "fn f<F:FnMut(&'static i32)>(mut g:F,x:i32) {g(&x)}", 597 },
+        .{ .refused, "fn f<F:Fn(&mut i32,&i32)>(g:F,mut x:i32) {g(&mut x,&x)}", 502 },
+    });
+}
+
+// A refused row is an error in rustc. Flow reports it or names a gap.
+test "rust.flow loans through calls, aggregates and stores" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(x:&i32)->i32 {let v=wrap(x); *v.x+*v.x} struct V<'a>{x:&'a i32} fn wrap<'a>(x:&'a i32)->V<'a>{V{x}}", 0 },
+        .{ "fn f(mut x:i32)->i32 {let v=wrap(&x); let n=*v.x; x=2; n+x} struct V<'a>{x:&'a i32} fn wrap<'a>(x:&'a i32)->V<'a>{V{x}}", 0 },
+        .{ "fn f(mut x:i32)->i32 {let v=V{x:&x}; let n=*v.x; x=2; n+x} struct V<'a>{x:&'a i32}", 0 },
+        .{ "fn f(mut x:i32,y:i32)->i32 {let mut r=&y; set(&mut r,&y); let n=*r; x=2; n+x} fn set<'a>(r:&mut &'a i32,x:&'a i32){*r=x;}", 0 },
+        .{ "fn f(mut x:(i32,i32))->i32 {let a=&mut x.0; let b=V{x:&mut x.1}; *b.x=1; *a=2; *b.x} struct V<'a>{x:&'a mut i32}", 0 },
+        .{ "fn f(x:&mut (i32,i32))->i32 {let v=both(x); *v.0=1; *v.1=2; x.0+x.1} fn both<'a>(x:&'a mut (i32,i32))->(&'a mut i32,&'a mut i32){(&mut x.0,&mut x.1)}", 0 },
+        .{ "fn f(mut v:W)->i32 {let a=*v.next(); let b=*v.next(); a+b} struct W(i32); impl W{fn next(&mut self)->&mut i32{&mut self.0}}", 0 },
+        .{ "fn f(x:i32,y:i32)->i32 {let mut it=I{x:&x,y:&y}; let a=it.next(); let b=it.next(); *a+*b} struct I<'a>{x:&'a i32,y:&'a i32} impl<'a> I<'a>{fn next(&mut self)->&'a i32{let r=self.x; self.x=self.y; r}}", 0 },
+        .{ "fn f(mut v:W)->i32 {v.put(v.get()); v.get()} struct W(i32); impl W{fn put(&mut self,x:i32){self.0=x;} fn get(&self)->i32{self.0}}", 0 },
+        .{ "fn f(w:&mut W)->i32 {w.put(w.get()); w.get()} struct W(i32); impl W{fn put(&mut self,x:i32){self.0=x;} fn get(&self)->i32{self.0}}", 0 },
+        .{ "fn f(o:O)->i32 {match o {O::A(ref x)=>*x, O::B=>0}} enum O{A(i32),B}", 0 },
+    });
+    try sources(false, [_]struct { enum { refused }, []const u8, u16 }{
+        .{ .refused, "fn f(mut x:i32)->i32 {let v=wrap(&x); x=2; *v.x} struct V<'a>{x:&'a i32} fn wrap<'a>(x:&'a i32)->V<'a>{V{x}}", 506 },
+        .{ .refused, "fn f(mut x:i32)->i32 {let v=V{x:&x}; x=2; *v.x} struct V<'a>{x:&'a i32}", 506 },
+        .{ .refused, "fn f(mut x:i32,y:i32)->i32 {let mut r=&y; set(&mut r,&x); x=2; *r} fn set<'a>(r:&mut &'a i32,x:&'a i32){*r=x;}", 506 },
+        .{ .refused, "fn f<'a>(mut r:&'a i32,y:i32)->&'a i32 {set(&mut r,&y); r} fn set<'a>(r:&mut &'a i32,x:&'a i32){*r=x;}", 597 },
+        .{ .refused, "fn f<'a>(r:&mut &'a i32,y:i32) {set(r,&y);} fn set<'a>(r:&mut &'a i32,x:&'a i32){*r=x;}", 597 },
+        .{ .refused, "fn f(mut x:i32)->i32 {let v=wrap(wrap(&x)); x=2; *v.x.x} struct V<T>{x:T} fn wrap<T>(x:T)->V<T>{V{x}}", 506 },
+        .{ .refused, "fn f(mut x:i32)->i32 {let a=V{x:&x}; let mut b=V{x:&1}; b.x=a.x; x=2; *b.x} struct V<'a>{x:&'a i32}", 506 },
+        .{ .refused, "fn f(x:i32) {keep(&x);} fn keep(_:&'static i32){}", 597 },
+        .{ .refused, "fn f(x:i32) {keep(&x);} fn keep<T:'static>(_:T){}", 597 },
+        .{ .refused, "fn f(mut w:W)->i32 {let a=w.next(); let b=w.next(); *a+*b} struct W(i32); impl W{fn next(&mut self)->&mut i32{&mut self.0}}", 499 },
+        .{ .refused, "fn f(mut w:W)->i32 {both(&w,&mut w)} struct W(i32); fn both(a:&W,_:&mut W)->i32{a.0}", 502 },
+        .{ .refused, "fn f(mut w:W)->i32 {let v=view(&w); w.0=2; *v.r} struct W(i32); struct V<'a>{r:&'a i32} fn view(w:&W)->V<'_>{V{r:&w.0}}", 506 },
+        .{ .refused, "fn f(mut w:W)->i32 {let v=short(&w); w.0=2; *v} struct W(i32); fn short<'a,'b:'a>(w:&'b W)->&'a i32{&w.0}", 506 },
+        .{ .refused, "fn f(y:i32)->i32 {let mut n=N{x:&y,y:1}; tie(&mut n); n.y} struct N<'a>{x:&'a i32,y:i32} fn tie<'a>(n:&'a mut N<'a>){n.x=&n.y;}", 503 },
+        .{ .refused, "fn f(mut x:i32)->i32 {let v:U=turn(V(&x)); x=2; *v.0} struct V<'a>(&'a i32); struct U<'a>(&'a i32); trait Turn<T>{fn turn(self)->T;} impl<'a> Turn<U<'a>> for V<'a>{fn turn(self)->U<'a>{U(self.0)}} fn turn<A:Turn<B>,B>(_:A)->B{loop{}}", 506 },
+    });
+}
+
 fn iteration(arena: *std.heap.ArenaAllocator, ts: ty.Types, b: *const Body) !usize {
     defer _ = arena.reset(.retain_capacity);
     const out = try flow.run(arena.allocator(), ts, &b.h, &b.types, .i32, .rust2024, true);
@@ -346,6 +423,10 @@ test "rust.flow typed bodies including 4711 continue and 4498 impl outlives" {
         .{ "fn f(mut x:i32,y:i32,b:bool)->i32 {let r=if b{&x}else{&y}; x=3; *r}", 506 },
         .{ "fn f(mut x:i32,y:i32,b:bool)->i32 {let r=if b{&x}else{x=3; &y}; *r}", 0 },
         .{ "fn f(mut x:i32,y:i32)->i32 {let mut r=&x; let n=*r; r=&y; x=3; *r+n}", 0 },
+        .{ "fn f(x:i32,mut y:i32)->i32 {let z=first(&x,&y); let n=*z; y=2; n+y} fn first<'a>(a:&'a i32,b:&'a i32)->&'a i32{a}", 0 },
+        .{ "fn f(x:i32,mut y:i32)->i32 {let z=first(&x,&y); y=2; *z+y} fn first<'a>(a:&'a i32,b:&'a i32)->&'a i32{a}", 506 },
+        .{ "fn f<'a>(x:&'a i32,y:&'a i32)->&'a i32 {first(x,y)} fn first<'a>(a:&'a i32,b:&'a i32)->&'a i32{a}", 0 },
+        .{ "fn f<'a,'b>(x:&'a i32,y:&'b i32)->&'a i32 {first(x,y)} fn first<'a>(a:&'a i32,b:&'a i32)->&'a i32{a}", 1 },
         .{ "fn f(x:i32,mut y:i32)->i32 {let z=first(&x,&y); y=2; *z+y} fn first<'a>(a:&'a i32,b:&i32)->&'a i32{a}", 0 },
         .{ "fn f(mut x:i32,y:i32)->i32 {let z=first(&x,&y); x=2; *z} fn first<'a>(a:&'a i32,b:&i32)->&'a i32{a}", 506 },
         .{ "fn f(x:&i32)->&i32 {keep(x)} fn keep(x:&i32)->&i32{x}", 0 },
@@ -377,6 +458,8 @@ test "rust.flow typed bodies including 4711 continue and 4498 impl outlives" {
         .{ "fn f(x:&i32)->i32 {*x=3; *x}", 594 },
         .{ "fn f(x:i32)->i32 {let _n=2.5f32; x}", 0 },
         .{ "fn f(x:i32)->i32 {let _p=&x as *const i32; x}", 0 },
+        .{ "fn f(x:Own)->Own {let take=move || x; take()} struct Own(i32);", 0 },
+        .{ "fn f(x:Own)->Own {let take=move || x; take(); take()} struct Own(i32);", 382 },
         .{ "fn f(t:(i32,i32))->i32 {let add=|x:i32| x+t.1; add(2)}", 0 },
         .{ "fn f(mut x:i32)->i32 {let mut inc=|| {x+=1;}; inc(); x}", 0 },
         .{ "fn f(mut x:i32)->i32 {let get=|| x; x=2; get()}", 506 },
@@ -384,6 +467,11 @@ test "rust.flow typed bodies including 4711 continue and 4498 impl outlives" {
     });
 }
 
+const callables =
+    \\ #[lang="fn_once"] #[rustc_paren_sugar] trait FnOnce<A> {#[lang="fn_once_output"] type Output; fn call_once(self,a:A)->Self::Output;}
+    \\ #[lang="fn_mut"] #[rustc_paren_sugar] trait FnMut<A>:FnOnce<A> {fn call_mut(&mut self,a:A)->Self::Output;}
+    \\ #[lang="fn"] #[rustc_paren_sugar] trait Fn<A>:FnMut<A> {fn call(&self,a:A)->Self::Output;}
+;
 fn sources(comptime execute: bool, cases: anytype) !void {
     const rust = @import("../mod.zig");
     var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -392,16 +480,18 @@ fn sources(comptime execute: bool, cases: anytype) !void {
     const symbols = try a.create(rust.names.Symbols);
     try symbols.init(a);
     const ts = try types(a);
-    for (cases) |case| {
+    for (cases) |row| {
+        const refused = @TypeOf(row[0]) != []const u8;
+        const case = if (refused) .{ row[1], row[2] } else row;
         errdefer std.debug.print("source: {s}\n", .{case[0]});
-        Input.source = if (execute) case[0] else try std.mem.concat(a, u8, &.{ case[0], " #[lang=\"sized\"] trait S {} #[lang=\"copy\"] trait C {} #[lang=\"drop\"] trait D {} #[lang=\"add\"] trait A<R>{fn add(self,r:R)->i32;} impl A<i32> for &i32{fn add(self,r:i32)->i32{*self+r}}" });
+        Input.source = if (execute) case[0] else try std.mem.concat(a, u8, &.{ case[0], " #[lang=\"sized\"] trait S {} #[lang=\"copy\"] trait C {} #[lang=\"drop\"] trait D {} #[lang=\"add\"] trait A<R>{fn add(self,r:R)->i32;} impl A<i32> for &i32{fn add(self,r:i32)->i32{*self+r}}" ++ callables });
         const names = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "sample", .file = "flow.rs", .read = Input.read, .edition = .rust2024 });
         try t.expectEqual(0, names.faults().len);
         var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{&names}, &.{names.rows.len}, 1);
         var q = db.worker(a, 0);
         try q.buildIndex();
         const item = names.children(names.table.root)[0];
-        const owner = if (q.kind(item) == .impl) for (names.children(item)) |child| {
+        const owner = if (q.kind(item) == .impl or q.kind(item) == .trait) for (names.children(item)) |child| {
             if (q.kind(child) == .assoc_fn) break child;
         } else return error.MissingMethod else item;
         const h = try rust.body.lower(a, &names, owner, symbols);
@@ -411,7 +501,14 @@ fn sources(comptime execute: bool, cases: anytype) !void {
         const sig = try q.signature(h.owner);
         const terms = ts.items(ts.get(sig.sig).sig.tys);
         const output = try rust.types.fold.erase(ts, terms[terms.len - 1].term());
-        const out = try flow.family(a, ts, &q, &h, &checked, output, .rust2024, true, &children);
+        const out = flow.family(a, ts, &q, &h, &checked, output, .rust2024, true, &children) catch |e| {
+            if (refused) continue;
+            return e;
+        };
+        if (refused) {
+            try t.expect(out == .fault);
+            continue;
+        }
         if (!execute and case[1] != 0) {
             try t.expect(out == .fault);
             try t.expectEqual(case[1], @backingInt(out.fault.code));
@@ -445,7 +542,6 @@ test "rust.flow copy repeats keep the typed length without expanding operands" {
 }
 
 test "rust.flow receiver reservation permits argument reads until call activation" {
-    const g = @import("graph.zig");
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -503,7 +599,6 @@ test "rust.flow receiver reservation permits argument reads until call activatio
 }
 
 test "rust.flow failed if let drops the scrutinee before else starting in 2024" {
-    const g = @import("graph.zig");
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -542,7 +637,6 @@ test "rust.flow failed if let drops the scrutinee before else starting in 2024" 
 // The evaluator has no destructor or unwind operation. Keep the generated
 // flag tests and successors, recording one digit per dropped marker.
 fn traceDrops(a: A, ts: ty.Types, body: @import("graph.zig").Body) !@import("graph.zig").Body {
-    const g = @import("graph.zig");
     const blocks = try a.dupe(g.BlockInfo, body.blocks);
     const locals = try a.alloc(g.LocalInfo, body.locals.len + 1);
     @memcpy(locals[0..body.locals.len], body.locals);

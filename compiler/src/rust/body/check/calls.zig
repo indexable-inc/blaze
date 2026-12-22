@@ -58,16 +58,10 @@ pub fn solve(c: anytype, final: bool) anyerror!void {
         const before = c.pending.items.len;
         var left: usize = 0;
         for (c.pending.items) |g| {
-            if (comptime @hasField(@TypeOf(c.*), "lambda")) {
-                if (try @import("closure.zig").prove(c, g.pred)) |ok| {
-                    if (!ok) return c.fault(g.at, if (c.ts.tag(g.pred) == .is_projection) .projection_mismatch else .unsatisfied_bound, g.pred, .err);
-                    continue;
-                }
-            }
-            const result = try proveGoal(c, &s, g.pred);
+            const result = try @import("closure.zig").prove(c, &s, g.pred) orelse try proveGoal(c, &s, g.pred);
             switch (result.status) {
                 .yes => {},
-                .no => return c.fault(g.at, if (c.ts.tag(g.pred) == .is_projection) .projection_mismatch else .unsatisfied_bound, g.pred, .err),
+                .no => return c.fault(g.at, if (c.ts.tag(g.pred) == .is_projection) .projection_mismatch else .unsatisfied_bound, g.pred, if (result.failed != null and result.failed.? != g.pred) result.failed.? else .err),
                 .overflow => return error.ObligationOverflow,
                 .ambiguous => {
                     c.pending.items[left] = g;

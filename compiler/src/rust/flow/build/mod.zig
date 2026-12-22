@@ -415,17 +415,13 @@ const Builder = struct {
                 try s.assign(d, .{ .use = unit }, o);
             },
             .call => |v| {
-                const original = s.t.expr_ty[@backingInt(v.callee)];
-                const captured = s.ts.tag(original) == .closure;
-                const callee: g.Operand = if (captured) blk: {
-                    const cl = s.ts.get(original).closure;
-                    const ft = try s.ts.make(.{ .fn_def = .{ .def = cl.def, .args = cl.args } });
-                    break :blk .{ .constant = .{ .ty = ft, .value = .zero_sized } };
-                } else switch (s.ts.tag(s.result(v.callee))) {
-                    .fn_def, .fn_ptr => try s.operand(v.callee),
-                    else => return error.GapIndirectCall,
+                const callee, const args = switch (s.ts.tag(s.result(v.callee))) {
+                    .fn_def, .fn_ptr => blk: {
+                        const callee = try s.operand(v.callee);
+                        break :blk .{ callee, try nominal.operands(s, v.args, null) };
+                    },
+                    else => try nominal.indirect(s, v.callee, v.args, r, o),
                 };
-                const args = try nominal.operands(s, v.args, if (captured) v.callee else null);
                 const next = try s.block();
                 s.finish(.{ .call = .{ .callee = callee, .args = args, .dest = d, .target = if (t == T.never) null else next, .unwind = s.unwind(s.active.items.len) } }, o);
                 s.start(next);

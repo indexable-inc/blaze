@@ -82,7 +82,7 @@ const Node = struct {
 };
 const Leaf = struct { place: g.Place, flag: g.Local };
 
-/// Each tuple subtree covers a contiguous range of flags in field order.
+/// Each structural subtree covers a contiguous range of flags in field order.
 const Paths = struct {
     nodes: std.ArrayList(Node) = .empty,
     leaves: std.ArrayList(Leaf) = .empty,
@@ -105,9 +105,10 @@ const Paths = struct {
     fn descend(s: *Paths, a: A, ts: ty.Types, facts: ?Facts, base: usize, node: usize, l: g.Local, t: ty.Ty, stack: *[64]g.Projection, depth: usize) anyerror!void {
         const start = s.leaves.items.len;
         var current: Node = .{ .tracked = true };
-        if (facts != null and ts.tag(t) == .tuple) {
-            if (depth >= stack.len) return error.GapTupleDropDepth;
-            const fields = ts.items(ts.get(t).tuple.elems);
+        const elements = if (facts) |f| (if (ts.tag(t) == .tuple) ts.get(t).tuple.elems else f.drop_fields.get(t)) else null;
+        if (elements) |list| {
+            if (depth >= stack.len) return error.GapAggregateDropDepth;
+            const fields = ts.items(list);
             const first = s.nodes.items.len;
             current.children = .{ .start = @intCast(first), .len = @intCast(fields.len) };
             try s.nodes.appendNTimes(a, .{}, fields.len);
@@ -492,4 +493,55 @@ test "rust.flow partial tuple move clears one flag and panic drops the live suff
     try t.expectEqual(2, replaced.projection(drop.place)[0].field.index);
     try t.expectEqual(1, @backingInt(drop.target));
     try t.expect(out.blocks[@backingInt(unwind)].terminator == .unwind_resume);
+}
+
+test "rust.flow consuming capture and partial struct move use field drop flags" {
+    const rust = @import("../../mod.zig");
+    const Input = struct {
+        fn read(_: A, _: []const u8) anyerror![]const u8 {
+            return
+            \\fn f(x:Pair)->R {let take=move || x; let y=take(); y.0}
+            \\fn invalid(x:Locked)->R {x.0}
+            \\struct Locked(R);
+            \\impl D for Locked {fn release(&mut self){}}
+            \\#[lang="sized"] trait S {}
+            \\#[lang="copy"] trait C {}
+            \\#[lang="drop"] trait D {fn release(&mut self);}
+            \\struct R(i32);
+            \\struct Pair(R,R);
+            \\impl D for R {fn release(&mut self){}}
+            ;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const symbols = try a.create(rust.names.Symbols);
+    try symbols.init(a);
+    const ts: ty.Types = .{ .global = try a.create(ty.Global), .local = try a.create(ty.Types.Local) };
+    try ts.global.init(a);
+    try ts.local.?.init(a);
+    const names = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "sample", .file = "flow.rs", .read = Input.read, .edition = .rust2024 });
+    var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{&names}, &.{names.rows.len}, 1);
+    var q = db.worker(a, 0);
+    try q.buildIndex();
+    const h = try rust.body.lower(a, &names, names.children(names.table.root)[0], symbols);
+    const t = try rust.body.check(a, ts, &q, &h, .rust2024);
+    var children: std.ArrayList(g.Body) = .empty;
+    const result = try rust.flow.family(a, ts, &q, &h, &t, t.expr_ty[@backingInt(h.value)], .rust2024, true, &children);
+    try std.testing.expect(result == .body);
+    try std.testing.expectEqual(1, children.items.len);
+    for ([_]g.Body{ result.body, children.items[0] }) |body| {
+        var calls: usize = 0;
+        for (body.blocks) |bb| {
+            try std.testing.expect(bb.terminator != .drop);
+            if (bb.terminator == .call) calls += 1;
+        }
+        try std.testing.expect(calls >= 2);
+    }
+    const bad = try rust.body.lower(a, &names, names.children(names.table.root)[1], symbols);
+    const typed = try rust.body.check(a, ts, &q, &bad, .rust2024);
+    const rejected = try rust.flow.runWithItems(a, ts, &q, &bad, &typed, typed.expr_ty[@backingInt(bad.value)], .rust2024, true);
+    try std.testing.expect(rejected == .fault);
+    try std.testing.expectEqual(509, @backingInt(rejected.fault.code));
 }
