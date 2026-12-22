@@ -301,8 +301,17 @@ const Walk = struct {
                 const alias = if (x.rename.unwrap()) |tok| c.symbol(p, tok) else name;
                 try c.table.define(scope, .types, alias, target, vis);
                 if (scope == c.table.root and alias != c.table.underscore) try c.table.external(alias, target);
+                if ((m.macro_use or m.macro_names.items.len != 0) and scope != c.table.root)
+                    return c.fault(p, .invalid_attribute, "macro_use");
+                for (m.macro_names.items) |sym| {
+                    const r = c.lookup(target, .macros, sym) orelse {
+                        try c.fault(p, .unresolved_import, c.text(sym));
+                        continue;
+                    };
+                    try c.table.macro_imports.put(c.a, sym, r.def);
+                }
                 if (m.macro_use) for (c.table.names(target)) |key| {
-                    if (key.ns == .macros) if (c.lookup(target, .macros, key.name)) |r| try c.table.define(scope, .macros, key.name, r.def, .{ .restricted = scope });
+                    if (key.ns == .macros) if (c.lookup(target, .macros, key.name)) |r| try c.table.macro_imports.put(c.a, key.name, r.def);
                 };
             },
             .item_mod => {

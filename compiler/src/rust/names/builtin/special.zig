@@ -241,3 +241,31 @@ test "rust.builtin diagnostic events are ordered and scoped to the invoking crat
     try t.expectEqualStrings("trace_it", c.text(c.row(events[2].value.expansion).name));
     try t.expectEqualStrings("outside", events[3].value.syntax);
 }
+
+test "rust.builtin extern macro prelude is lexical and accepts selected exports" {
+    const fixture = struct {
+        fn read(_: A, file: Str) !Str {
+            if (std.mem.eql(u8, file, "provider")) return
+            \\#[macro_export] macro_rules! leaf { () => { 1 } }
+            \\#[macro_export] macro_rules! extra { () => { 2 } }
+            ;
+            return
+            \\#[macro_use(leaf,)] extern crate provider;
+            \\mod inner { const X:u32=leaf!(); macro_rules! leaf {(local)=>{3}} const Y:u32=leaf!(local); }
+            ;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const syms = try a.create(tt.Symbols);
+    try syms.init(a);
+    defer syms.deinit();
+    const build = @import("../crate.zig").build;
+    const lib = try build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "provider", .file = "provider", .read = fixture.read, .edition = .rust2021 });
+    const c = try build(a, .{ .symbols = syms, .id = @fromBackingInt(1), .name = "client", .file = "client", .read = fixture.read, .edition = .rust2021, .libraries = &.{&lib} });
+    try std.testing.expectEqual(0, c.faults().len);
+    try std.testing.expectEqual(3, c.sources().len);
+    try std.testing.expect(!c.table.macro_imports.contains(try syms.intern("extra")));
+    try std.testing.expect(c.lookup(c.table.root, .macros, try syms.intern("leaf")) == null);
+}
