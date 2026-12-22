@@ -5,6 +5,7 @@ const g = @import("../graph.zig");
 const h = @import("../../body/hir.zig");
 const ty = @import("../../types/ty.zig");
 const typed = @import("../../body/typed.zig");
+const fold = @import("../../types/fold.zig");
 
 fn initial(s: anytype, e: h.Expr) anyerror!g.Place {
     const i = @backingInt(e);
@@ -144,6 +145,9 @@ pub fn cast(s: anytype, value: h.Expr, d: g.Place, t: ty.Ty, o: h.Origin) anyerr
         try s.assign(tag, .{ .discriminant = whole }, o);
         return s.assign(d, .{ .cast = .{ .kind = .int_to_int, .ty = t, .value = .{ .copy = tag } } }, o);
     }
+    // `f as fn()`: a coercion already made the pointer, so the cast changes no more than regions.
+    if (from == .fn_ptr and to == .fn_ptr and try fold.erase(s.ts, s.result(value)) == try fold.erase(s.ts, t))
+        return s.assign(d, .{ .use = try s.operand(value) }, o);
     const k: g.CastKind = if (to == .ptr) switch (from) {
         .ptr, .ref => .ptr_to_ptr,
         .fn_ptr => .fn_ptr_to_ptr,
