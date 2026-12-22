@@ -42,7 +42,9 @@ pub const Printed = struct {
 
     pub fn file(p: Printed, a: A, path: Str) !Str {
         const below = paths.below(p.dir, path) orelse return path;
-        return std.mem.concat(a, u8, &.{ p.as, "/", try paths.slashed(a, below) });
+        const rest = try paths.slashed(a, below);
+        defer a.free(rest);
+        return std.mem.concat(a, u8, &.{ p.as, "/", rest });
     }
 };
 
@@ -147,6 +149,14 @@ pub const Crate = struct {
             c.foreign.items[i] = crate;
         };
         try c.table.borrow(&other.table);
+    }
+
+    /// Whether the impls of `other` count here: it is this crate, one that it uses, or a library.
+    pub fn sees(c: *const Crate, other: ids.Crate) bool {
+        const i = @backingInt(other);
+        if (other == c.options.id or (i < c.foreign.items.len and c.foreign.items[i] != null)) return true;
+        for (c.options.libraries) |lib| if (lib.options.id == other) return true;
+        return false;
     }
 
     pub fn externalCrate(c: *Crate, name: Symbol) !?Def {

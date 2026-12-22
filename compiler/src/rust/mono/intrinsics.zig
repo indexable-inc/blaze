@@ -27,14 +27,14 @@ pub const Rule = union(enum) {
     fact: enum { size, alignment, drops, variant, variant_value, variants },
     /// The same about the value a pointer names, which a wide pointer decides at run time.
     value_fact: @import("../code/measure.zig").Fact,
+    /// Where a field of a variant of the type argument starts.
+    field_offset,
     check: @FieldType(g.Rvalue, "runtime_check"),
     read,
     write,
     transmute,
     use,
     skip,
-    /// The place of a field, both named by constant arguments.
-    field_offset,
     /// Fills a box that has no value yet, and returns it.
     box_write,
     /// Clears bits of an address.
@@ -441,6 +441,7 @@ pub const Rewrite = struct {
             .unchecked => |op| .{ .unchecked = .{ .op = op, .lhs = args[0], .rhs = args[1] } },
             .checked => |op| .{ .checked = .{ .op = op, .lhs = args[0], .rhs = args[1] } },
             .fact => |kind| try r.fact(queue, kind, generics[0].term(), dest),
+            .field_offset => try number(r.ts, dest, try r.fieldOffset(queue, generics[0].term(), args)),
             .value_fact => |kind| try r.fact(queue, if (kind == .size) .size else .alignment, generics[0].term(), dest),
             // Constant evaluation always looks for undefined behaviour. The run tier has every check off.
             .check => |kind| try number(r.ts, .bool, if (queue.program == null) 0 else if (kind == .ub) 1 else return error.GapConstantCheck),
@@ -486,15 +487,6 @@ pub const Rewrite = struct {
             },
             .type_name => .{ .use = try queue.string(try typeName(queue, generics[0].term()), dest) },
             inline .float_to_int, .int_to_int => |_, kind| .{ .cast = .{ .kind = @field(g.CastKind, @tagName(kind)), .value = args[0], .ty = dest } },
-            .field_offset => blk: {
-                const l = try queue.layout.get(generics[0].term());
-                const variant = try argument(r.ts, args[0]);
-                const field = try argument(r.ts, args[1]);
-                // A union and a vector list no places: all their fields start at zero.
-                const places = if (l.variants.len == 0 and variant == 0) l.offsets else if (variant < l.variants.len) l.variants[variant].offsets else return error.InvalidIntrinsic;
-                if (places.len == 0) break :blk try number(r.ts, dest, 0);
-                break :blk try number(r.ts, dest, if (field < places.len) places[field] else return error.InvalidField);
-            },
             .box_write => blk: {
                 const t = generics[0].term();
                 if (t == T.unit) break :blk .{ .use = args[0] };
@@ -615,6 +607,19 @@ pub const Rewrite = struct {
 
     fn jump(_: *Rewrite, block: *g.BlockInfo, c: Call) !void {
         block.terminator = .{ .goto = c.target orelse return error.InvalidDivergingCall };
+    }
+
+    fn fieldOffset(r: *Rewrite, queue: anytype, t: T, args: []const g.Operand) !u64 {
+        // The compiler writes these calls, with the numbers in place.
+        const variant = try argument(r.ts, args[0]);
+        const field = try argument(r.ts, args[1]);
+        const whole = try queue.layout.get(t);
+        const kind = if (r.ts.tag(t) == .adt) (try queue.q.adt(r.ts.get(t).adt.def)).kind else .struct_;
+        if (kind == .union_) return 0;
+        const offsets = if (kind == .enum_) (if (variant < whole.variants.len) whole.variants[variant].offsets else return error.InvalidIntrinsic) else whole.offsets;
+        // A vector lists no places: its only field starts at zero.
+        if (offsets.len == 0 and field == 0) return 0;
+        return if (field < offsets.len) offsets[field] else error.InvalidIntrinsic;
     }
 
     fn fact(r: *Rewrite, queue: anytype, kind: @FieldType(Rule, "fact"), t: T, dest: T) !g.Rvalue {

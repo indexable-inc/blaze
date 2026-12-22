@@ -94,7 +94,7 @@ pub fn evaluate(s: anytype, goal: Term) anyerror!?Result {
             if (k == .infer or dst == .infer) return maybe;
             if (dst == .dynamic) return try s.object(t, to);
             if (k == .array and dst == .slice) return check(try relate.eq(s.table, k.array.elem, dst.slice.elem), goal);
-            if (k == .adt and dst == .adt and k.adt.def == dst.adt.def) return try unsizeStruct(s, tr, k.adt, dst.adt, goal);
+            if (k == .adt and dst == .adt and k.adt.def == dst.adt.def) return if (try unsizeStruct(s, tr, k.adt, dst.adt)) |last| try s.prove(last) else check(false, goal);
             return check(false, goal);
         },
         .@"fn", .fn_mut, .fn_once, .async_fn, .async_fn_mut, .async_fn_once => return callable(s, item, k, goal, args),
@@ -329,7 +329,11 @@ fn constBounds(s: anytype, d: Def, args: Term, condition: ty.Constness) anyerror
 /// item must hold as strongly as the caller needs.
 pub fn constItem(s: anytype, d: Def, args: Term, condition: ty.Constness, goal: Term) anyerror!Result {
     if (s.q.kind(d) == .constructor) return yes;
-    if ((try s.q.signature(d)).constness == .const_) return constBounds(s, d, args, condition);
+    if ((try s.q.signature(d)).constness == .const_) {
+        const answer = try constBounds(s, d, args, condition);
+        if (answer.status != .yes or s.q.kind(d) != .assoc_fn) return answer;
+        return constBounds(s, s.q.parent(d) orelse return error.MissingMethodOwner, args, condition);
+    }
     if (s.q.kind(d) != .assoc_fn) return check(false, goal);
     const parent = s.q.parent(d) orelse return error.MissingMethodOwner;
     const own = s.ts.items(args);
@@ -442,11 +446,12 @@ const TailParams = struct {
     }
 };
 
-fn unsizeStruct(s: anytype, tr: Def, src: @FieldType(ty.Kind, "adt"), dst: @FieldType(ty.Kind, "adt"), goal: Term) anyerror!Result {
+/// The goal for the last fields, once the arguments that may not change agree. Null when they cannot.
+pub fn unsizeStruct(s: anytype, tr: Def, src: @FieldType(ty.Kind, "adt"), dst: @FieldType(ty.Kind, "adt")) anyerror!?Term {
     const adt = try s.q.adt(src.def);
-    if (adt.kind != .struct_) return check(false, goal);
+    if (adt.kind != .struct_) return null;
     const fields = adt.variants[0].fields;
-    if (fields.len == 0) return check(false, goal);
+    if (fields.len == 0) return null;
     const from = s.ts.items(src.args);
     const to = s.ts.items(dst.args);
     if (from.len != to.len) return error.InvalidTraitArguments;
@@ -459,15 +464,15 @@ fn unsizeStruct(s: anytype, tr: Def, src: @FieldType(ty.Kind, "adt"), dst: @Fiel
     scan.last = false;
     for (fields[0 .. fields.len - 1]) |field| _ = try scan.visit(try s.q.typeOf(field));
     for (from, to, allowed) |a, b, change| {
-        if (!change and !try relate.eq(s.table, a.term(), b.term())) return check(false, goal);
+        if (!change and !try relate.eq(s.table, a.term(), b.term())) return null;
     }
     const a = try fold.subst(s.ts, last, src.args);
     const b = try fold.subst(s.ts, last, dst.args);
-    return s.prove(try s.ts.make(.{ .is_trait = .{
+    return try s.ts.make(.{ .is_trait = .{
         .trait = tr,
         .args = try s.ts.list(&.{ .of(.ty, a), .of(.ty, b) }),
         .regions = 0,
         .constness = .not,
         .polarity = .positive,
-    } }));
+    } });
 }

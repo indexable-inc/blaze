@@ -180,7 +180,7 @@ fn borrow(s: anytype, p: g.Place, t: T, o: hir.Origin) anyerror!g.Operand {
     return .{ .copy = dest };
 }
 
-pub fn call(s: anytype, function: T, args: []const g.Operand, d: g.Place, o: hir.Origin) anyerror!void {
+fn call(s: anytype, function: T, args: []const g.Operand, d: g.Place, o: hir.Origin) anyerror!void {
     const start = std.math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
     const len: u32 = @intCast(args.len);
     _ = try std.math.add(u32, start, len);

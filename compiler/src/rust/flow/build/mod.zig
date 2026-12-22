@@ -692,7 +692,22 @@ const Builder = struct {
             .become_ => return error.GapTailCall,
             .asm_ => return error.GapAssembly,
             .format => try @import("format.zig").emit(s, i, d),
-            .offset_of => try @import("offset.zig").emit(s, i, d),
+            // The sum of one call for each field on the path.
+            .offset_of => {
+                const steps = s.t.offsets[r.offset.start..][0..r.offset.len];
+                if (steps.len == 0) return error.GapOffset;
+                const def = s.facts.offset_of orelse return error.GapOffset;
+                for (steps, 0..) |step, n| {
+                    const own = if (n == 0) d else try s.temp(t, o);
+                    const at = std.math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
+                    try s.operands.appendSlice(s.a, &.{ try s.integer(.prim(.u32), step.variant), try s.integer(.prim(.u32), step.field) });
+                    const ft = try s.ts.make(.{ .fn_def = .{ .def = def, .args = try s.ts.list(&.{.of(.ty, step.ty)}) } });
+                    const next = try s.block();
+                    s.finish(.{ .call = .{ .callee = .{ .constant = .{ .ty = ft, .value = .zero_sized } }, .args = .{ .start = at, .len = 2 }, .dest = own, .target = next, .unwind = s.unwind(s.active.items.len) } }, o);
+                    s.start(next);
+                    if (n != 0) try s.assign(d, .{ .binary = .{ .op = .add, .lhs = .{ .copy = d }, .rhs = .{ .copy = own } } }, o);
+                }
+            },
             .use_temp => |child| try s.into(child, d),
             .pin_mut => |child| try @import("future.zig").pinMut(s, d, t, child, o),
             .task_context => try @import("future.zig").context(s, d, t, o),

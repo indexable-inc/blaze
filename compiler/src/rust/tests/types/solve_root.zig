@@ -26,6 +26,14 @@ test "rust.types.solve const trait calls require a const implementation or condi
     try t.expect(try check("const fn f(v:&V)->u8{v.n()}" ++ defs ++ " impl A for V{fn n(&self)->u8{1}}") == .not_const);
     try t.expect(try check("const fn f<T:[const] A>(v:&T)->u8{v.n()}" ++ defs) == null);
     try t.expect(try check("const fn f<T:A>(v:&T)->u8{v.n()}" ++ defs) == .not_const);
+    // An inherent `const impl` makes its functions const, under the bounds of the block.
+    const block = defs ++ " struct P; struct W<T>(T); impl const A for V{fn n(&self)->u8{1}} impl A for P{fn n(&self)->u8{1}} const impl<T:[const] A> W<T>{fn m(v:&T)->u8{v.n()}} impl W<u8>{fn r()->u8{1}}";
+    try t.expectEqual(null, try check("const fn f(v:&V)->u8{W::<V>::m(v)}" ++ block));
+    try t.expectEqual(.unsatisfied_bound, try check("const fn f(v:&P)->u8{W::<P>::m(v)}" ++ block));
+    try t.expectEqual(null, try check("fn f(v:&P)->u8{W::<P>::m(v)}" ++ block));
+    try t.expectEqual(.not_const, try check("const fn f()->u8{W::<u8>::r()}" ++ block));
+    try t.expectEqual(null, try check("const impl<T:[const] A> W<T>{fn m(v:&T)->u8{v.n()}} struct W<T>(T);" ++ defs));
+    try t.expectEqual(.not_const, try check("const impl<T:A> W<T>{fn m(v:&T)->u8{v.n()}} struct W<T>(T);" ++ defs));
 }
 
 test "rust.types.solve a const callable bound asks the signature of the function item" {
