@@ -267,6 +267,28 @@ pub const all = [_]Program{
     \\const EVALUATED: u32 = hash();
     \\fn run() -> i32 { let h = hash(); if h != EVALUATED { return 1; } ((h ^ h >> 8 ^ h >> 16 ^ h >> 24) & 255) as i32 }
     },
+    .{ .name = "raw_equal", .body =
+    \\use core::intrinsics::raw_eq;
+    \\/// Counts the bytes whose change is seen.
+    \\const fn seen<const N: usize>() -> i32 {
+    \\    let (mut x, y) = ([7u8; N], [7u8; N]);
+    \\    let mut n = if unsafe { raw_eq(&x, &y) } { 1 } else { 0 };
+    \\    let mut i = 0;
+    \\    while i < N {
+    \\        x[i] = 9;
+    \\        if unsafe { !raw_eq(&x, &y) } { n += 1; }
+    \\        x[i] = 7;
+    \\        i += 1;
+    \\    }
+    \\    n
+    \\}
+    \\const KNOWN: i32 = seen::<0>() + seen::<7>() + seen::<64>() + seen::<77>();
+    \\fn run() -> i32 {
+    \\    let live = seen::<0>() + seen::<7>() + seen::<64>() + seen::<77>() + seen::<80>();
+    \\    let arrays = [1u32, 2, 3] == [1, 2, 3] && [1u64; 3] != [1, 1, 2];
+    \\    (live ^ KNOWN << 1 ^ arrays as i32) & 127
+    \\}
+    },
     .{ .name = "atomics", .body =
     \\use core::intrinsics::{self as raw, AtomicOrdering as AO};
     \\trait Word: Copy { fn of(n: i32) -> Self; fn bits(self) -> u32; }

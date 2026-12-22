@@ -45,6 +45,7 @@ pub const Rule = union(enum) {
     abort,
     caller_location,
     distance,
+    raw_equal,
     /// An enum of one signed byte: -1, 0 or 1.
     three_way,
     volatile_load,
@@ -119,6 +120,7 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
     .{ "caller_location", .caller_location },
     .{ "ptr_offset_from", .distance },
     .{ "ptr_offset_from_unsigned", .distance },
+    .{ "raw_eq", .raw_equal },
     .{ "volatile_load", .volatile_load },
     .{ "volatile_store", .volatile_store },
     .{ "unaligned_volatile_load", .unaligned_volatile_load },
@@ -215,6 +217,7 @@ pub fn machine(queue: anytype, rule: Rule, key: T) !?machine_ops.Binding {
         .vector => |v| return if (try vectors.native(queue, v, key)) |op| .{ .vector = op } else null,
         .caller_location => .caller_location,
         .distance => .pointer_distance,
+        .raw_equal => .raw_equal,
         .volatile_load => .volatile_load,
         .volatile_store => .volatile_store,
         .unaligned_volatile_load => .unaligned_volatile_load,
@@ -366,7 +369,7 @@ pub const Rewrite = struct {
         if (rule == .select_eval) return r.select(queue, block, c, args);
         const dest = try r.placeType(c.dest);
         const arity: usize = switch (rule) {
-            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .atomic => return error.InvalidIntrinsic,
+            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance, .raw_equal, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .atomic => return error.InvalidIntrinsic,
             inline .bits, .vector => |op| op.arity(),
             .fact, .check, .inhabited => 0,
             .skip => args.len,
@@ -376,7 +379,7 @@ pub const Rewrite = struct {
         };
         if (args.len != arity) return error.CallArity;
         const value: ?g.Rvalue = switch (rule) {
-            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .atomic => unreachable,
+            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance, .raw_equal, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .atomic => unreachable,
             .vector => |op| {
                 try vectors.lower(r, queue, block, op, args, c.dest, dest);
                 return r.jump(block, c);
