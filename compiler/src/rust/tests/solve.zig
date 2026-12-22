@@ -1410,12 +1410,16 @@ test "rust.body a shift through a reference has the type of its left side, and a
     try object.end();
 }
 
-test "rust.body an element that a macro gives with a false cfg is gone" {
+test "rust.body an element or a last expression that a macro gives with a false cfg is gone" {
     const t = std.testing;
     const head = "macro_rules! m { ($(#[$a:meta])* { $e:expr }) => { $(#[$a])* { $e } } } ";
     try t.expect(try accepts(head ++ "fn f() -> [u8; 2] { [m!(#[cfg(any())] { Gone::A }), m!(#[cfg(all())] { 1 }), #[cfg(all())] m!({ 2 }), #[cfg(all())] m!(#[cfg(any())] { Gone::B })] }"));
     try t.expect(try accepts(head ++ "fn f() { g(m!(#[cfg(any())] { Gone::A }), m!({ 1 })) } fn g(_: u8) {}"));
     try t.expect(!try accepts(head ++ "fn f() -> [u8; 2] { [m!(#[cfg(any())] { 1 }), m!(#[cfg(all())] { 1 })] }"));
+    // The last expression of a block is optional too.
+    try t.expect(try accepts(head ++ "macro_rules! n { () => { m!(#[cfg(any())] { Gone::A }) } } fn f(x: u8) { m!(#[cfg(any())] { Gone::A }) } fn g(x: u8) { if true { n!() } }"));
+    try t.expect(try accepts(head ++ "fn f(x: u8) -> u8 { return 1; m!(#[cfg(any())] { Gone::A }) } fn g(x: u8) -> u8 { m!(#[cfg(all())] { 1 }) }"));
+    try t.expect(!try accepts(head ++ "fn f(x: u8) -> u8 { 1u8; m!(#[cfg(any())] { Gone::A }) }"));
 }
 
 test "rust.body a variant behind a written type matches through a reference, and a closure for any lifetime can name one" {
