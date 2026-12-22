@@ -270,6 +270,13 @@ test "rust.flow what a projection owns is what its value owns" {
         .{ "fn f<T:C>(x:<W<&T> as P>::V)->i32 {eat(x); eat(x); 1} struct W<T>(T); impl<'a,T:C> P for W<&'a T>{type V=T;}" ++ tail, 0 },
         .{ "fn f<T>(x:<W<&T> as P>::V)->i32 {eat(x); eat(x); 1} struct W<T>(T); impl<'a,T> P for W<&'a T>{type V=T;}" ++ tail, 382 },
         .{ "impl<T:F> Q<&T> for W<T>{type V=T; fn q(self,o:&T)->Self::V {self.0}} trait Q<R>{type V; fn q(self,o:R)->Self::V;} trait F:C{} struct W<T>(T); impl<T:C> C for W<T>{}" ++ tail, 0 },
+        // A projection that stays as it is compares no lifetimes, so a reference to it copies.
+        .{ "fn f<'a,M:D2>(x:W<&'a <M::S as Y<'a>>::O>)->i32 {eat(x); eat(x); 1} trait Y<'a>{type O;} trait D2{type S:for<'b> Y<'b>;} struct W<T>(T); impl<T:C> C for W<T>{}" ++ tail, 0 },
+        .{ "fn f<'a,M:D2>(x:W<<M::S as Y<'a>>::O>)->i32 {eat(x); eat(x); 1} trait Y<'a>{type O;} trait D2{type S:for<'b> Y<'b>;} struct W<T>(T); impl<T:C> C for W<T>{}" ++ tail, 382 },
+    });
+    // This one copies only for one lifetime.
+    try sources(false, [_]struct { void, []const u8, u16 }{
+        .{ {}, "fn f<'a,M:D2>(x:<M::S as Y<'a>>::O)->i32 where <M::S as Y<'static>>::O:C {eat(x); eat(x); 1} trait Y<'a>{type O;} trait D2{type S:for<'b> Y<'b>;}" ++ tail, 0 },
     });
 }
 
