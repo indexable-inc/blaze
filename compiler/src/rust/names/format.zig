@@ -233,16 +233,41 @@ pub fn parse(a: A, text: []const u8) !Format {
 
 /// Named arguments also have positional indices. Implicit captures do not.
 pub fn validate(a: A, fmt: Format, positional: u32, named: []const []const u8, allow_captures: bool) ![]const []const u8 {
-    var names: std.StringHashMapUnmanaged(?usize) = .empty;
+    return (try bind(a, fmt, positional, named, allow_captures)).captures;
+}
+
+const Bindings = struct {
+    names: std.StringHashMapUnmanaged(u32),
+    captures: []const []const u8,
+
+    fn index(self: Bindings, ref: Ref) u32 {
+        return switch (ref) {
+            .index => |i| i,
+            .name => |name| self.names.get(name).?,
+        };
+    }
+
+    fn count(self: Bindings, c: Count) hir.Format.Count {
+        return switch (c) {
+            .none => .none,
+            .literal => |n| .{ .literal = n },
+            .argument => |ref| .{ .arg = self.index(ref) },
+        };
+    }
+};
+
+fn bind(a: A, fmt: Format, positional: u32, named: []const []const u8, allow_captures: bool) !Bindings {
+    var names: std.StringHashMapUnmanaged(u32) = .empty;
     var captures: std.ArrayList([]const u8) = .empty;
     const total = std.math.add(usize, positional, named.len) catch return error.TooManyFormatArguments;
+    if (total > std.math.maxInt(u32)) return error.TooManyFormatArguments;
     if (total > fmt.fields.len *| 3) return error.UnusedFormatArgument;
     const used = try a.alloc(bool, total);
     @memset(used, false);
     for (named, positional..) |name, i| {
         const slot = try names.getOrPut(a, name);
         if (slot.found_existing) return error.DuplicateFormatArgument;
-        slot.value_ptr.* = i;
+        slot.value_ptr.* = @intCast(i);
     }
     for (fmt.fields) |field| {
         const refs = [_]?Ref{
@@ -260,17 +285,18 @@ pub fn validate(a: A, fmt: Format, positional: u32, named: []const []const u8, a
                     const slot = try names.getOrPut(a, name);
                     if (!slot.found_existing) {
                         if (!allow_captures) return error.MissingFormatArgument;
+                        if (captures.items.len >= std.math.maxInt(u32) - total) return error.TooManyFormatArguments;
+                        slot.value_ptr.* = @intCast(total + captures.items.len);
                         try captures.append(a, name);
-                        slot.value_ptr.* = null;
-                    } else if (slot.value_ptr.*) |i| {
-                        used[i] = true;
+                    } else if (slot.value_ptr.* < total) {
+                        used[slot.value_ptr.*] = true;
                     }
                 },
             }
         }
     }
     if (std.mem.indexOfScalar(bool, used, false) != null) return error.UnusedFormatArgument;
-    return captures.items;
+    return .{ .names = names, .captures = captures.items };
 }
 
 test "rust.names format literals, implicit positions, named counts and captures" {
@@ -317,4 +343,147 @@ test "rust.names format rejects malformed fields" {
         .{ "{a.b}", error.InvalidFormatField },
         .{ "{0:\xff}", error.InvalidFormatUtf8 },
     }) |case| try std.testing.expectError(case[1], parse(arena.allocator(), case[0]));
+}
+
+const tt = @import("tt.zig");
+const ids = @import("../ids.zig");
+const hir = @import("../body/hir.zig");
+
+pub const Arg = union(enum) {
+    expr: struct { start: u32, end: u32 },
+    capture: ids.Symbol,
+};
+
+pub const Input = struct {
+    args: []const Arg,
+    literal: u32,
+    texts: []const ids.Symbol,
+    fields: []const Field,
+    bindings: Bindings,
+
+    /// Call expression once per input in source order, even for repeated references.
+    pub fn lower(self: Input, a: A, callbacks: anytype) !hir.Format {
+        const args = try a.alloc(hir.Expr, self.args.len);
+        for (args, self.args, 0..) |*dest, arg, i| dest.* = try callbacks.expression(@as(u32, @intCast(i)), arg);
+        const Piece = std.meta.Elem(@FieldType(hir.Format, "pieces"));
+        const n = try std.math.mul(usize, 2, self.fields.len);
+        const pieces = try a.alloc(Piece, try std.math.add(usize, n, 1));
+        for (self.fields, 0..) |f, i| {
+            pieces[i * 2] = .{ .text = self.texts[i] };
+            const style: Style = switch (f.style) {
+                .lower_hex_debug, .upper_hex_debug => .debug,
+                .display, .debug, .binary, .octal, .lower_hex, .upper_hex, .lower_exp, .upper_exp, .pointer => f.style,
+            };
+            pieces[i * 2 + 1] = .{ .arg = .{
+                .index = self.bindings.index(f.argument),
+                .trait = try callbacks.formatTrait(style),
+                .options = .{
+                    .fill = f.fill,
+                    .alignment = if (f.alignment) |al| switch (al) {
+                        .left => .left,
+                        .right => .right,
+                        .center => .center,
+                    } else .none,
+                    .plus = f.sign == .plus,
+                    .minus = f.sign == .minus,
+                    .alternate = f.alternate,
+                    .zero = f.zero_pad,
+                    .debug_hex = if (f.style == .lower_hex_debug) .lower else if (f.style == .upper_hex_debug) .upper else .none,
+                    .width = self.bindings.count(f.width),
+                    .precision = self.bindings.count(f.precision),
+                },
+            } };
+        }
+        pieces[n] = .{ .text = self.texts[self.fields.len] };
+        return .{ .args = args, .pieces = pieces };
+    }
+};
+
+pub fn arguments(a: A, v: tt.View, start: u32, end: u32, newline: bool) !Input {
+    const tags = v.tokens.tags;
+    if (start >= end or end >= tags.len) return error.ExpectedFormatLiteral;
+    var lit = start;
+    while (lit < end and tags[lit] == .open_none) lit += 1;
+    if (lit == end or (tags[lit] != .str_lit and tags[lit] != .raw_str_lit)) return error.ExpectedFormatLiteral;
+    var i = lit + 1;
+    for (0..lit - start) |_| {
+        if (i >= end or tags[i] != .close_none) return error.ExpectedFormatLiteral;
+        i += 1;
+    }
+    const text = try @import("../../front/lexer.zig").unescapeStringLit(a, v.word(lit), @fromBackingInt(@backingInt(tags[lit])));
+    return decoded(a, v, lit, i, end, text, newline, true);
+}
+
+pub fn decoded(a: A, v: tt.View, lit: u32, first: u32, end: u32, text: []const u8, newline: bool, captures: bool) !Input {
+    const tags = v.tokens.tags;
+    var i = first;
+    const fmt = try parse(a, text);
+    var args: std.ArrayList(Arg) = .empty;
+    var named: std.ArrayList([]const u8) = .empty;
+    while (i < end) {
+        if (tags[i] != .comma) return error.ExpectedFormatComma;
+        i += 1;
+        if (i == end) break;
+        if (i + 1 < end and tt.ident(tags[i]) and tags[i + 1] == .eq) {
+            try named.append(a, v.word(i));
+            i += 2;
+        } else if (named.items.len != 0) return error.PositionalAfterNamed;
+        if (i >= end) return error.MissingFormatExpression;
+        var parsed = try @import("../syntax/parse.zig").parse(a, &v.tokens, .expr, i);
+        defer parsed.tree.deinit(a);
+        if (parsed.tree.errors.items.len != 0 or parsed.end <= i or parsed.end > end) return error.InvalidFormatExpression;
+        try args.append(a, .{ .expr = .{ .start = i, .end = parsed.end } });
+        i = parsed.end;
+    }
+    const bindings = try bind(a, fmt, @intCast(args.items.len - named.items.len), named.items, captures);
+    for (bindings.captures) |name| try args.append(a, .{ .capture = try v.symbols.intern(name) });
+    const texts = try a.alloc(ids.Symbol, fmt.pieces.len);
+    for (texts, fmt.pieces, 0..) |*sym, piece, j| {
+        sym.* = try v.symbols.intern(if (newline and j == fmt.fields.len) try std.mem.concat(a, u8, &.{ piece, "\n" }) else piece);
+    }
+    return .{ .args = args.items, .literal = lit, .texts = texts, .fields = fmt.fields, .bindings = bindings };
+}
+
+test "rust.builtin format expression boundaries, captures, indices and options" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const symbols = try a.create(tt.Symbols);
+    try symbols.init(a);
+    defer symbols.deinit();
+    const v = try tt.lex(a, symbols,
+        \\"{0:☆^+#0w$.p$x?} {x:?} {0:?} {x:?}", f::<A,B>(1,2), w = 3,
+    , .rust2021);
+    const input = try arguments(a, v, 0, @intCast(v.tokens.tags.len - 1), true);
+    const callbacks = struct {
+        fn expression(_: @This(), i: u32, _: Arg) !hir.Expr {
+            return @fromBackingInt(i);
+        }
+        fn formatTrait(_: @This(), style: Style) !ids.Def {
+            try t.expectEqual(Style.debug, style);
+            return ids.Def.init(@fromBackingInt(0), 17);
+        }
+    }{};
+    const result = try input.lower(a, callbacks);
+    try t.expectEqual(4, result.args.len);
+    try t.expectEqualStrings("p", symbols.get(input.args[2].capture));
+    try t.expectEqualStrings("x", symbols.get(input.args[3].capture));
+    const opts = result.pieces[1].arg.options;
+    try t.expect(opts.alignment == .center and opts.plus and opts.alternate and opts.zero and opts.debug_hex == .lower);
+    try t.expectEqual('☆', opts.fill);
+    try t.expectEqual(1, opts.width.arg);
+    try t.expectEqual(2, opts.precision.arg);
+    try t.expectEqual(3, result.pieces[7].arg.index);
+    try t.expectEqualStrings("\n", symbols.get(result.pieces[8].text));
+    const Case = struct { []const u8, anyerror };
+    for ([_]Case{
+        .{ "\"{}\", a = 0, b", error.PositionalAfterNamed },
+        .{ "\"{x} {1}\", 0", error.MissingFormatArgument },
+        .{ "\"{x}\", x = ", error.MissingFormatExpression },
+        .{ "\"{x}\", x = 0, x = 1", error.DuplicateFormatArgument },
+    }) |case| {
+        const bad = try tt.lex(a, symbols, case[0], .rust2024);
+        try t.expectError(case[1], arguments(a, bad, 0, @intCast(bad.tokens.tags.len - 1), false));
+    }
 }
