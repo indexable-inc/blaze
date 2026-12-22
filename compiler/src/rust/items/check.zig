@@ -292,7 +292,40 @@ fn matchesMethod(q: anytype, left: ty.Term, actual: u32, right: ty.Term, require
     return lhs == rhs or (actual != 0 and try matchesBinder(&table, lhs, actual, rhs, required_count));
 }
 
-fn checkMethod(q: anytype, member: Def, decl: Def, args: ty.List) Error!void {
+// An impl can name its own final associated type even when the global
+// solver cannot select a unique candidate under generic arguments.
+fn MethodTypes(comptime Q: type) type {
+    return struct {
+        q: Q,
+        members: *const Members,
+        trait: Def,
+        args: ty.List,
+        seen: std.AutoHashMapUnmanaged(ty.Term, ty.Term) = .empty,
+        depth: usize = 0,
+
+        pub fn visit(v: *@This(), t: ty.Term) Error!ty.Term {
+            const q = v.q;
+            if (!q.types.flags(t).has_alias) return t;
+            if (v.seen.get(t)) |result| return result;
+            if (v.depth == 256) return q.fail(v.trait, "method projection depth");
+            v.depth += 1;
+            defer v.depth -= 1;
+            if (q.types.tag(t) == .alias) {
+                const p = q.types.get(t).alias;
+                if (p.kind == .projection and p.args == v.args and q.parent(p.def) == v.trait) {
+                    if (v.members.get(Member.key(q, p.def))) |def| {
+                        if (!q.node(def).item_type.flags.is_default and (try q.generics(def)).own.len == 0) return q.typeOf(def);
+                    }
+                }
+            }
+            const result = try types.fold.mapChildren(q.types, t, v);
+            try v.seen.put(q.types.allocator(), t, result);
+            return result;
+        }
+    };
+}
+
+fn checkMethod(q: anytype, member: Def, decl: Def, args: ty.List, projections: anytype) Error!void {
     const sig = try q.signature(member);
     const expected = try q.signature(decl);
     if (sig.has_self != expected.has_self) return q.fail(member, if (sig.has_self) "E0185" else "E0186");
@@ -309,8 +342,12 @@ fn checkMethod(q: anytype, member: Def, decl: Def, args: ty.List) Error!void {
     }
     const own = q.types.items(try q.identity(member))[g.start..];
     const subst = try types.solve.concat(q.types, q.types.items(args), own);
-    const expected_types = types.fold.subst(q.types, y.tys, subst) catch |err| return propagate(q, member, err);
+    var expected_types = types.fold.subst(q.types, y.tys, subst) catch |err| return propagate(q, member, err);
     if (expected_types == x.tys) return;
+    if (q.types.flags(expected_types).has_alias) {
+        expected_types = try projections.visit(expected_types);
+        if (expected_types == x.tys) return;
+    }
     const lhs = q.types.flags(x.tys);
     const rhs = q.types.flags(expected_types);
     if (lhs.has_alias or rhs.has_alias or sig.regions != 0) {
@@ -349,18 +386,20 @@ fn checkImpl(q: anytype, d: Def) Error!void {
         } else return q.fail(d, "E0199");
     }
     if (!unsafe_ and trait.flags.unsafe_) return q.fail(d, "E0200");
+    var projections: MethodTypes(@TypeOf(q)) = .{ .q = q, .trait = tr.def, .args = tr.args, .members = &members };
+    defer projections.seen.deinit(a);
     for (trait.items) |decl| {
-        const pair = members.fetchRemove(Member.key(q, decl)) orelse {
+        const member = members.get(Member.key(q, decl)) orelse {
             if (required(q, decl) and !q.node(d).item_impl.flags.is_default) {
                 if (trait.flags.specialization) return q.fail(d, "inherited specialized member");
                 return q.fail(d, "E0046");
             }
             continue;
         };
-        const member = pair.value;
         if (q.kind(member) != q.kind(decl)) return q.fail(member, if (q.kind(member) == .assoc_fn) "E0324" else "E0323");
-        if (q.kind(member) == .assoc_fn) try checkMethod(q, member, decl, tr.args);
+        if (q.kind(member) == .assoc_fn) try checkMethod(q, member, decl, tr.args, &projections);
     }
+    for (trait.items) |decl| _ = members.remove(Member.key(q, decl));
     var rest = members.valueIterator();
     if (rest.next()) |member| return q.fail(member.*, switch (q.kind(member.*)) {
         .assoc_type => "E0437",

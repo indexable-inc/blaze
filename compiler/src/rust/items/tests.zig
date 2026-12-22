@@ -20,11 +20,11 @@ test "rust.items signatures and definitions through parser tables" {
     const a = arena.allocator();
     var db = try database(a,
         \\#[lang="sized"] trait S {}
-        \\trait A<T> { type X; fn get(&self) -> Self::X; }
+        \\trait A<T> { type X; fn get(&self) -> Self::X; fn pair(&self) -> (Self::X,u8); }
         \\#[repr(C)] struct B<T,U=T>(T,U);
         \\type C = B<u8>;
         \\fn f<'a>(x:&'a u8)->&u8 { x }
-        \\impl A<&u8> for C { type X=u8; fn get(&self)->Self::X {0} }
+        \\impl A<&u8> for C { type X=u8; fn get(&self)->Self::X {0} fn pair(&self)->(u8,u8) {loop{}} }
         \\fn g<T:A<u8>>(x:T)->T::X { x.get() }
     );
     var q = db.worker(a, 0);
