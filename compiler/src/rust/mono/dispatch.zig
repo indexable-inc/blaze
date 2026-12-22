@@ -59,11 +59,9 @@ pub const Dispatch = struct {
         const q = queue.q;
         const f = queue.ts.get(key).fn_def;
         if (!@import("../items/data.zig").hasAttribute(q, f.def, "rustc_intrinsic")) return false;
-        const op = std.meta.stringToEnum(@import("../code/intrinsics.zig").Op, q.text(q.name(f.def))) orelse return error.GapIntrinsic;
-        switch (op) {
-            .rotate_left, .rotate_right => try self.intrinsics.put(queue.a, key, op),
-            .va_arg, .widen_add_pairs, .byte_sign_mask => return error.GapIntrinsicAbi,
-        }
+        const name = q.text(q.name(f.def));
+        const op: @import("../code/intrinsics.zig").Op = if (std.mem.eql(u8, name, "rotate_left")) .rotate_left else if (std.mem.eql(u8, name, "rotate_right")) .rotate_right else return error.GapIntrinsic;
+        try self.intrinsics.put(queue.a, key, op);
         return true;
     }
 
@@ -253,8 +251,8 @@ pub const Family = struct {
         for (children) |child| {
             if (child.args == 0 or child.locals.len <= child.args) return error.InvalidClosureBody;
             const receiver = ts.get(child.locals[1].ty);
-            if (receiver != .ref) return error.GapOwnedClosure;
-            const closure = ts.get(receiver.ref.ty);
+            const closure_ty = if (receiver == .ref) receiver.ref.ty else child.locals[1].ty;
+            const closure = ts.get(closure_ty);
             if (closure != .closure or closure.closure.def != child.owner) return error.InvalidClosureReceiver;
             const key = try ts.make(.{ .fn_def = .{ .def = child.owner, .args = closure.closure.args } });
             if (self.items.contains(key)) continue;
@@ -267,7 +265,6 @@ pub const Family = struct {
                     const layouts = try queue.scratch.alloc(rust.layout.Layout, fields.len);
                     defer queue.scratch.free(layouts);
                     for (fields, types, layouts) |field, *t, *layout| {
-                        if (field.mode != .by_value) return error.GapBorrowedRecordCapture;
                         t.* = try queue.concrete(field.ty, T.no_args);
                         layout.* = try queue.layout.get(t.*);
                     }
@@ -292,12 +289,12 @@ pub const Family = struct {
                         offsets[i] = info.offsets[logical];
                     }
                     info.offsets = offsets;
-                    try self.positions.put(a, receiver.ref.ty, positions);
+                    try self.positions.put(a, closure_ty, positions);
                     try queue.records.put(a, record, .{ .fields = physical_types, .info = info, .c = false });
                     break :blk record;
                 },
             };
-            try self.envs.put(a, receiver.ref.ty, env);
+            try self.envs.put(a, closure_ty, env);
             const parts = try a.alloc(rust.ty.Arg, child.args + 1);
             for (parts[0..child.args], child.locals[1..][0..child.args]) |*arg, local| arg.* = .of(.ty, try self.physical(ts, local.ty));
             parts[child.args] = .of(.ty, try self.physical(ts, child.locals[0].ty));
@@ -309,11 +306,11 @@ pub const Family = struct {
                 const slice = @field(child, field);
                 @field(body, field) = try a.dupe(std.meta.Elem(@TypeOf(slice)), slice);
             }
-            const indices = self.positions.get(receiver.ref.ty) orelse &.{};
-            const paths = try a.alloc(g.Projection, child.projections.len + @max(1, indices.len) * 2);
+            const indices = self.positions.get(closure_ty) orelse &.{};
+            const paths = try a.alloc(g.Projection, child.projections.len + @max(1, indices.len) * 3);
             @memcpy(paths[0..child.projections.len], child.projections);
             @memset(paths[child.projections.len..], .deref);
-            for (indices, 0..) |idx, i| paths[child.projections.len + i * 2 + 1] = .{ .field = .{ .index = idx, .ty = fields[i].ty } };
+            for (indices, 0..) |idx, i| paths[child.projections.len + i * 3 + 1] = .{ .field = .{ .index = idx, .ty = fields[i].ty } };
             body.projections = paths;
             try self.items.put(a, key, .{ .body = body, .signature = sig });
         }
@@ -352,20 +349,25 @@ pub const Family = struct {
     }
 
     pub fn place(self: *Family, ts: rust.ty.Types, b: g.Body, p: g.Place) !g.Place {
-        if (p.path.len < 2 or @backingInt(p.local) != 1 or b.args == 0) return p;
-        const r = ts.get(b.locals[1].ty);
-        if (r != .ref or !self.envs.contains(r.ref.ty)) return p;
-        if (ts.get(r.ref.ty).closure.def != b.owner) return p;
+        if (p.path.len == 0 or @backingInt(p.local) != 1 or b.args == 0) return p;
+        const receiver = b.locals[1].ty;
+        const r = ts.get(receiver);
+        const closure_ty = if (r == .ref) r.ref.ty else receiver;
+        if (!self.envs.contains(closure_ty) or ts.get(closure_ty).closure.def != b.owner) return p;
         const path = b.projection(p);
-        if (self.positions.get(r.ref.ty)) |positions| {
-            if (path.len != 2 or path[0] != .deref or path[1] != .field or path[1].field.index >= positions.len) return error.GapCaptureProjection;
-            const start = b.projections.len - (positions.len - path[1].field.index) * 2;
-            return .{ .local = p.local, .path = .{ .start = @intCast(start), .len = 2 } };
-        }
-        if (path[0] != .deref or path[1] != .field or path[1].field.index != 0) return error.GapCaptureProjection;
+        const first: u32 = @intFromBool(r == .ref);
+        if (first == 1 and path[0] != .deref) return error.GapCaptureProjection;
+        if (path.len == first) return p;
+        if (path[first] != .field) return error.GapCaptureProjection;
+        const field = path[first].field.index;
         var result = p;
-        if (path.len == 2) result.path.len = 1 else if (path[2] == .deref and path.len == 3) {
-            // Keep one dereference for the environment and one for the borrow.
+        if (self.positions.get(closure_ty)) |positions| {
+            if (field >= positions.len or path.len > first + 2 or (path.len == first + 2 and path[first + 1] != .deref)) return error.GapCaptureProjection;
+            result.path.start = @intCast(b.projections.len - (positions.len - field) * 3 + (1 - first));
+        } else if (field != 0) return error.GapCaptureProjection else if (first == 0) {
+            result.path.start += 1;
+            result.path.len -= 1;
+        } else if (path.len == 2) result.path.len = 1 else if (path[2] == .deref and path.len == 3) {
             result.path = .{ .start = @intCast(b.projections.len - 2), .len = 2 };
         } else return error.GapCaptureProjection;
         return result;
