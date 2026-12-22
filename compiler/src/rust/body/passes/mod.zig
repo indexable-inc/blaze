@@ -141,7 +141,7 @@ fn safety(a: A, ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Ty
                 try v.push(a, &stack, x.lhs);
                 try v.push(a, &stack, x.rhs);
             },
-            inline .unary, .cast, .field, .let_, .repeat => |x| try v.push(a, &stack, x.value),
+            inline .unary, .cast, .field, .downcast, .let_, .repeat => |x| try v.push(a, &stack, x.value),
             .index => |x| {
                 try v.push(a, &stack, x.value);
                 try v.push(a, &stack, x.index);

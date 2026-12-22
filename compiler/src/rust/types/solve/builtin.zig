@@ -50,6 +50,12 @@ pub fn evaluate(s: anytype, goal: Term) anyerror!?Result {
         },
         .pointee_sized, .destruct => return yes,
         .blaze_struct => return check(try @import("../../ext/comptime/members.zig").reflectable(s.ts, s.q, t) orelse return if (k == .infer) maybe else null, goal),
+        .blaze_enum => return check(try @import("../../ext/comptime/members.zig").enumerable(s.ts, s.q, t) orelse return if (k == .infer) maybe else null, goal),
+        .blaze_variant => {
+            if (args.len != 2 or args[1].sort != .ty) return error.InvalidTraitArguments;
+            const view: ?Term = if (proj) p.is_projection.term.term() else null;
+            return check(try @import("../../ext/comptime/members.zig").implements(s, t, args[1].term(), view) orelse return if (k == .infer) maybe else null, goal);
+        },
         .sized, .meta_sized => {
             const meta = item == .meta_sized;
             switch (k) {
