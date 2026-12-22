@@ -3,6 +3,31 @@ const ty = @import("../types/ty.zig");
 const query = @import("../types/query.zig");
 const Def = @import("../ids.zig").Def;
 
+/// The lifetimes that the inputs of a function write or elide, for what its output elides. One that only a type's
+/// value shows is not among them: neither those of `Self`, nor of `Self::X`, nor of an alias. Nor is one inside
+/// a function pointer or `Fn(..)`, or bound by a `for<..>`.
+pub const Said = struct {
+    only: ?ty.Region = null,
+    several: bool = false,
+
+    pub fn output(s: Said) ?ty.Region {
+        return if (s.several) null else s.only;
+    }
+    pub fn add(s: *Said, q: anytype, r: ty.Region, depth: u32) !void {
+        var at = r;
+        switch (q.types.get(r)) {
+            .re_bound => |b| {
+                if (b.depth < depth) return;
+                at = try q.types.make(.{ .re_bound = .{ .depth = b.depth - depth, .index = b.index } });
+            },
+            .re_param, .re_static => {},
+            else => return,
+        }
+        s.several = s.several or (s.only != null and s.only.? != at);
+        s.only = at;
+    }
+};
+
 pub const Context = struct {
     regions: u32 = 0,
     input: bool = false,
@@ -16,6 +41,9 @@ pub const Context = struct {
     /// An elided lifetime does not come from `around`, as in the output of `Fn(..)` and `fn(..)`.
     /// Otherwise it does: `&mut dyn Iterator<Item = &T>` elides both alike.
     shut: bool = false,
+    /// Where to note each lifetime, and how many binders lie between.
+    said: ?*Said = null,
+    said_depth: u32 = 0,
     generics: ?*const query.Generics = null,
     /// Where `_` gets its variable. A declaration has none.
     holes: ?*@import("../types/infer.zig").Table = null,

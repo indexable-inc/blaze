@@ -286,8 +286,7 @@ pub fn itemBounds(q: anytype, d: Def) Error![]const ty.Pred {
             var ctx: Context = .{ .depth = 1 };
             if (q.kind(owner) == .fn_ or q.kind(owner) == .assoc_fn) {
                 const sig = try q.signature(owner);
-                const terms = q.types.items(q.types.get(sig.sig).sig.tys);
-                if (try @import("signature.zig").elidedOutput(q, owner, sig.has_self, terms[0 .. terms.len - 1])) |r| {
+                if (sig.elided) |r| {
                     ctx.output = @import("../types/fold.zig").shift(q.types, r, 1) catch |err| switch (err) {
                         error.OutOfMemory => return error.OutOfMemory,
                         else => return q.gap(d, "opaque lifetime binder"),
@@ -376,7 +375,7 @@ pub fn dynamic(q: anytype, d: Def, c: *Context, nodes: []const tree.Index) Error
         }
     }
     var s: Set = .{};
-    const inner: Context = .{ .depth = c.depth + 1, .generics = c.generics, .holes = c.holes, .around = c };
+    const inner: Context = .{ .depth = c.depth + 1, .generics = c.generics, .holes = c.holes, .around = c, .said = c.said, .said_depth = c.said_depth + 1 };
     for (nodes) |node| {
         if (t.tag(node) == .bound_outlives) continue;
         const flags: tree.BoundFlags = switch (t.get(node)) {
@@ -400,7 +399,7 @@ pub fn dynamic(q: anytype, d: Def, c: *Context, nodes: []const tree.Index) Error
                 } else {
                     if (principal != null) return q.fail(d, "E0225");
                     principal = .{ .def = tr.trait, .args = tr.args };
-                    regions = tr.regions;
+                    regions = @max(regions, tr.regions);
                     const tail = try q.types.list(args[1..]);
                     if (q.types.flags(tail).has_placeholder) return q.fail(d, "object default references Self");
                     try out.append(q.a, .of(.ty, try q.types.make(.{ .exists_trait = .{ .trait = tr.trait, .args = tail } })));
@@ -409,6 +408,7 @@ pub fn dynamic(q: anytype, d: Def, c: *Context, nodes: []const tree.Index) Error
             .is_projection => |proj| {
                 const args = q.types.items(proj.args);
                 if (args.len == 0 or args[0].term() != self) return q.gap(d, "object projection");
+                regions = @max(regions, proj.regions);
                 const tail = try q.types.list(args[1..]);
                 if (q.types.flags(tail).has_placeholder) return q.fail(d, "object projection references Self");
                 try out.append(q.a, .of(.ty, try q.types.make(.{ .exists_projection = .{ .def = proj.def, .args = tail, .term = proj.term } })));

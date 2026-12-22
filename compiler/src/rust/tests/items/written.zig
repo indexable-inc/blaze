@@ -116,6 +116,41 @@ test "rust.items an associated type through a higher-ranked bound" {
     try t.expectEqual(null, try source.checkIn(.rust2024, "fn some<A>()->*const A{loop{}} fn f<T:for<'a> P<'a>>(x:&T){let y=some::<T::X>();let z:*const T::X=some();}" ++ defs));
 }
 
+test "rust.items an output elides a lifetime that the inputs write, not one that their types hide" {
+    const defs = lang ++ "trait Tr<'a>{type E;fn g(x:&Self::E)->&u8;} struct W<'a>(&'a u8); trait O<'a>{} type A=&'static u8; type G<'a>=fn(&'a u8); trait M<X>{} ";
+    inline for (.{
+        "impl Tr<'_> for u8{type E=u8;fn g(x:&Self::E)->&u8{loop{}}}",
+        "impl W<'_>{fn f(x:&Self)->&u8{loop{}}}",
+        "fn f(y:&'static u8)->&u8{loop{}}",
+        "fn f(x:&u8,y:A)->&u8{loop{}}",
+        "fn f<'a>(x:fn(&'a u8),y:&u8)->&u8{loop{}}",
+        "fn f<'a>(x:&'a dyn O<'a>)->&u8{loop{}}",
+        "fn f<'a>(x:*const dyn O<'a>)->&u8{loop{}}",
+        "fn f(x:*const dyn O<'_>)->&u8{loop{}}",
+        "fn f(x:&dyn for<'b> O<'b>)->&u8{loop{}}",
+        "fn f(x:W)->&u8{loop{}}",
+        "fn f<'a>(x:impl O<'a>,y:&u8)->&u8{loop{}}",
+        "fn f<'a>(x:*const dyn M<fn(&'a u8)>,y:&u8)->&u8{loop{}}",
+        "fn f<'a>(x:fn(&'a u8)->&u8){}",
+        "impl<'a> W<'a>{fn f(self:Self,x:&u8)->&u8{loop{}}}",
+        "impl<'a> W<'a>{fn f(self:&'a W<'a>,x:&u8)->&u8{loop{}}}",
+        "impl<'a> W<'a>{fn f(self:W<'a>,x:&u8)->&u8{loop{}}}",
+        "struct N;impl N{fn f(self:&&Self,x:&'static u8)->(){loop{}}}",
+    }) |case| try expectItems(.rust2021, defs ++ case, null);
+    inline for (.{
+        "impl<'a> W<'a>{fn f(x:Self)->&u8{loop{}}}",
+        "fn f<'a>(x:&'a u8,y:&'static u8)->&u8{loop{}}",
+        "fn f(y:A)->&u8{loop{}}",
+        "fn f<'a>(x:fn(&'a u8))->&u8{loop{}}",
+        "fn f<'a>(x:G<'a>,y:&u8)->&u8{loop{}}",
+        "fn f<'a>(x:&dyn O<'a>)->&u8{loop{}}",
+        "fn f(x:*const (dyn O<'_>+'_))->&u8{loop{}}",
+        "fn f(x:*const dyn for<'b> O<'b>)->&u8{loop{}}",
+        "fn f(x:&W)->&u8{loop{}}",
+        "impl<'a> W<'a>{fn f(self:W<'a>)->&u8{loop{}}}",
+    }) |case| try expectItems(.rust2021, defs ++ case, "E0106");
+}
+
 test "rust.items an object is its trait where what it lists meets the bounds of the items" {
     const defs = lang ++ " trait Super{type Y:Copy;} trait X:Super{} trait Is{type T;} impl<U> Is for U{type T=U;} trait O{type U:Is<T=Self::V>;type V;} trait L{type W:?Sized;} struct N; fn x<A:X+?Sized>(){} fn s<A:Super+?Sized>(){} fn o<A:O+?Sized>(){} fn l<A:L+?Sized>(){}";
     inline for (.{

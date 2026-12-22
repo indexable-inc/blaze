@@ -43,7 +43,7 @@ pub fn typeOf(q: anytype, d: Def) Error!ty.Ty {
                 const k = q.types.get(ret);
                 if (k == .alias and k.alias.def == d) return ret;
                 // `'_` in a bound counts as a capture, as it does where the signature names this type.
-                c.output = try @import("signature.zig").elidedOutput(q, owner, sig.has_self, terms[0 .. terms.len - 1]);
+                c.output = sig.elided;
             }
             return opaqueType(q, owner, &c, d);
         },
@@ -76,6 +76,12 @@ pub fn selfType(q: anytype, d: Def) Error!ty.Ty {
 }
 
 pub fn lifetime(q: anytype, d: Def, c: *Context, t: tree.OptToken) Error!ty.Region {
+    const r = try resolve(q, d, c, t);
+    if (c.said) |said| try said.add(q, r, c.said_depth);
+    return r;
+}
+
+fn resolve(q: anytype, d: Def, c: *Context, t: tree.OptToken) Error!ty.Region {
     if (t.unwrap()) |tok| {
         const src = q.source(d);
         const name = src.tokens.text[@backingInt(tok)];
