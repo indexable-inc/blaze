@@ -1957,3 +1957,16 @@ test "rust.types a type without variables is told apart from the bounds in scope
     t.row("fn f<P:Pa>()where N9:Mul<P::K> {need::<<N9 as Le>::O>()}", null);
     try t.end();
 }
+
+test "rust.solve path arguments that name no type" {
+    var t: Table = .{ .after = " #[lang=\"sized\"] trait Sized{} struct A<'a,T>(&'a T); impl<'a,T> A<'a,T>{fn new(t:&'a T)->Self{A(t)}} trait Tr<U=u8>{fn g()->u8;} impl Tr for u8{fn g()->u8{1}} impl Tr<u16> for u8{fn g()->u8{1}} trait Need<U>{fn g()->u8;} impl Need<u16> for u8{fn g()->u8{1}} fn id<T>(t:T)->T{t} " };
+    t.row("fn f(x:&u8)->A<'_,u8>{A::<>::new(x)}", null);
+    t.row("fn f(x:&u8)->A<'_,u8>{A::<>(x)}", null);
+    t.row("fn f(x:&u8)->A<'_,u16>{A::<>::new(x)}", .mismatched_types);
+    t.row("fn f()->u8{id::<>(2)}", null);
+    // Two impls fit: only the default of `U` decides.
+    t.row("fn f()->u8{<u8 as Tr<>>::g()}", null);
+    t.row("fn f()->u8{<u8 as Tr>::g()}", null);
+    t.row("fn f()->u8{<u8 as Need<>>::g()}", .wrong_generic_count);
+    try t.end();
+}

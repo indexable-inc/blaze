@@ -495,7 +495,7 @@ fn ownerArgs(p: *const hir.Path) ?*const hir.Path.Args {
 }
 
 /// `<T as Tr>` gives omitted arguments their defaults; `Tr::f` infers them.
-const none: hir.Path.Args = .{ .segment = 0, .on_owner = true, .explicit = &.{}, .inferred_lifetimes = true };
+const none: hir.Path.Args = .{ .segment = 0, .on_owner = true, .explicit = &.{}, .inferred_lifetimes = true, .infers = false };
 
 fn traitPath(c: anytype, e: Expr, tr: Def, name: ids.Symbol, subject: ?T, p: *const hir.Path) !T {
     for ((try c.q.trait(tr)).items) |d| {
@@ -652,10 +652,10 @@ pub fn explicit(c: anytype, at: anytype, def: Def, args: T, syntax: *const hir.P
     const all = c.ts.items(args);
     const raw = try c.a.dupe(ty.Arg, all);
     var i: usize = 0;
-    // `Iter::<'a> { .. }` leaves the types to inference.
+    // `Iter::<'a> { .. }` and `Iter::<>::new` leave the types to inference.
     const open = for (syntax.explicit) |arg| {
         if (arg != .lifetime) break false;
-    } else syntax.explicit.len != 0;
+    } else syntax.infers;
     for (g.own, g.start..) |param, position| {
         if (param.synthetic or (g.has_self and param.def == def)) continue;
         if (open and param.sort != .region) continue;
