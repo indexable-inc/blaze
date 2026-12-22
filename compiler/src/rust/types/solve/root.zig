@@ -675,6 +675,26 @@ pub fn Solver(comptime Q: type) type {
                 else => false,
             };
         }
+        /// Whether `t` has an alias that can stand for another type. An opaque type is only itself.
+        fn computes(ts: ty.Types, t: Term) !bool {
+            const Find = struct {
+                ts: ty.Types,
+                found: bool = false,
+
+                pub fn visit(f: *@This(), x: Term) anyerror!Term {
+                    if (f.found or !f.ts.flags(x).has_alias) return x;
+                    switch (f.ts.get(x)) {
+                        .alias => |v| f.found = v.kind != .opaque_,
+                        .ct_unevaluated => f.found = true,
+                        else => {},
+                    }
+                    return if (f.found) x else fold.mapChildren(f.ts, x, f);
+                }
+            };
+            var find: Find = .{ .ts = ts };
+            _ = try find.visit(t);
+            return find.found;
+        }
         /// Commits to the only impl that can still apply to an undecided goal.
         /// Its header fixes variables now; its conditions become goals.
         pub fn expand(s: *Self, input: Term, goals: *std.ArrayList(Term)) anyerror!?Expansion {
@@ -692,7 +712,7 @@ pub fn Solver(comptime Q: type) type {
                 else => unreachable,
             };
             const items = ts.items(all);
-            if (ts.flags(all).has_alias) return null;
+            if (try computes(ts, all)) return null;
             const self = items[0].term();
             switch (ts.tag(self)) {
                 .alias, .param, .placeholder, .dynamic => return null,
