@@ -150,7 +150,7 @@ pub fn carrier(ts: ty.Types, records: ?*const records_api.Table, t: ty.Ty, c: bo
     }
     switch (ts.tag(at)) {
         .prim, .ref, .ptr, .fn_ptr => {},
-        .adt, .closure, .tuple => if (c or try values.inMemory(ts, records, at)) return t,
+        .adt, .closure, .coroutine, .tuple => if (c or try values.inMemory(ts, records, at)) return t,
         else => return t,
     }
     if (c) {
@@ -195,7 +195,7 @@ pub fn words(ts: ty.Types, whole: ty.Ty, c: bool, records: ?*const records_api.T
     switch (ts.tag(t)) {
         .fn_def => return error.GapCFunctionItem,
         .array, .tuple => return if (t == ty.Ty.unit) 0 else error.GapCAggregate,
-        .adt, .closure => {
+        .adt, .closure, .coroutine => {
             const rec = try records_api.lookup(records, t);
             if (rec.emptyRecord()) return error.GapCEmptyRecord;
             if (rec.enumeration != null) return if (rec.number() != null) 1 else error.GapCEnum;

@@ -1,7 +1,7 @@
 #!/bin/bash
 # zig for many workers on one Mac. A heavy `zig build` waits for a machine-wide slot; everything else runs at once.
 # Pools, so that a short build never waits behind a long one:
-#   test, test-bench, gate: HEAVY slots (default 4)   ladder-dev: 3   ladder-score, host-*, -Doptimize=: 1
+#   test, test-bench, gate: HEAVY slots (default 4)   ladder-dev: 3   ladder-score, host-*, -Doptimize=: 2 (their code generation is one thread each)
 # `ladder` holds its slot while it builds, not while the ladder runs.
 # export PATH=<checkout>/tools/bin:$PATH
 real=${ZIG_REAL:-$HOME/.local/zig/zig}
@@ -10,7 +10,7 @@ if [ "$1" = build ]; then
   for a in "$@"; do
     case $a in
       --) break ;;
-      ladder-score | host-* | -Doptimize=*) pool=optimised n=1 ;;
+      ladder-score | host-* | -Doptimize=*) pool=optimised n=2 ;;
       ladder) [ -n "$pool" ] || pool=ladder ;;
       ladder-dev) pool=build n=3 ;;
       test | test-bench | gate) [ -n "$pool" ] || pool=heavy n=${HEAVY:-4} ;;

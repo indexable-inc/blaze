@@ -113,7 +113,8 @@ pub const Node = union(enum) {
     pin_mut: Expr,
     /// Mutable reference to the task context of the current resume.
     task_context,
-    /// No operand in the pending arm of a lowered await.
+    /// Of an `await` whose future is pending: the next resume continues here, and it brings no value.
+    suspend_,
     yield_: Opt(Expr),
     closure: *const Closure,
     tuple: Range(Expr),

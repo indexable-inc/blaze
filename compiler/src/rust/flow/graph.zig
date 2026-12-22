@@ -172,9 +172,8 @@ pub const Terminator = union(enum) {
         misaligned: struct { required: Operand, found: Operand },
         null_pointer,
         invalid_enum: Operand,
-        resumed_after_return,
-        resumed_after_panic,
-        resumed_after_drop,
+        /// A coroutine that cannot go on. A `gen` that returned is not one: it answers `None` again.
+        resumed: enum { task_returned, task_panicked, gen_panicked },
     };
 };
 
@@ -215,6 +214,16 @@ pub const Phase = enum {
     lowered,
 };
 
+/// What a coroutine is while nobody runs it. See `drops/coroutine.zig`.
+pub const Frame = struct {
+    /// The state, what the coroutine captured, then each local that a suspension keeps. Only the
+    /// state always holds a value.
+    fields: ty.List,
+    states: u32,
+    /// Which function of the coroutine the body is.
+    entry: enum { resume_, drop },
+};
+
 pub const Body = struct {
     phase: Phase,
     owner: Def,
@@ -238,6 +247,8 @@ pub const Body = struct {
     owing: u32 = std.math.maxInt(u32),
     /// Of a closure: the captures held by value whose binding is not `mut`.
     frozen: []const bool = &.{},
+    /// Of a coroutine's two functions, which share it.
+    frame: ?Frame = null,
 
     pub fn projection(self: *const Body, p: Place) []const Projection {
         return self.projections[p.path.start..][0..p.path.len];

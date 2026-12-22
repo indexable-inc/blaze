@@ -939,7 +939,7 @@ pub fn prove(gpa: A, ts: ty.Types, q: anytype, b: *const g.Body, strict: anytype
             .overflow, .overflow_neg => .arithmetic_may_overflow,
             .div_by_zero, .rem_by_zero => if (panics) continue else .divisor_may_be_zero,
             .bounds => if (panics) continue else .index_may_be_outside,
-            .misaligned, .null_pointer, .invalid_enum, .resumed_after_return, .resumed_after_panic, .resumed_after_drop => continue,
+            .misaligned, .null_pointer, .invalid_enum, .resumed => continue,
         };
         if (strict.at(b.blocks[i].origin)) return .{ .fault = .{ .code = code, .origin = b.blocks[i].origin } };
     }

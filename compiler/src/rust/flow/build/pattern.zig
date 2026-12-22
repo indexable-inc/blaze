@@ -87,7 +87,7 @@ const Subject = struct {
                 const l = s.h.pats[i].bind.local;
                 switch (s.binding) {
                     .all => {},
-                    .look => if (moved) return s.looks.put(s.a, l, value.move),
+                    .look => if (moved) return look(s, l, self.t, value.move, s.h.pat_origins[i]),
                     .take => if (moved) {
                         _ = s.looks.remove(l);
                     } else return,
@@ -681,6 +681,14 @@ fn binds(s: anytype, p: hir.Pat) bool {
     return false;
 }
 
+/// A guard sees what a binding will move only through a shared reference, so it can neither move
+/// nor change it.
+fn look(s: anytype, l: hir.Local, t: ty.Ty, from: g.Place, o: hir.Origin) !void {
+    const r = try s.temp(try s.ts.make(.{ .ref = .{ .region = .re_erased, .ty = t, .mutability = .not } }), o);
+    try s.assign(r, .{ .ref = .{ .region = .erased, .kind = .shared, .place = from } }, o);
+    try s.looks.put(s.a, l, try s.project(r, .deref));
+}
+
 /// Every binding copies or borrows shared.
 fn looks(s: anytype, p: hir.Pat, depth: usize) anyerror!bool {
     if (depth >= 128) return error.GapPatternDepth;
@@ -776,7 +784,6 @@ fn literal(s: anytype, t: ty.Ty, e: hir.Expr) !?u128 {
 
 /// Goes on in the current block, with what `p` binds, when it matches and `guard` holds.
 fn guarded(s: anytype, subject: Subject, p: hir.Pat, guard: hir.Expr, fakes: *Fakes, no: g.Block) anyerror!void {
-    const std = @import("std");
     const o = s.h.pat_origins[@backingInt(p)];
     const go = s.h.expr_origins[@backingInt(guard)];
     const mark = s.active.items.len;
@@ -809,22 +816,21 @@ fn guarded(s: anytype, subject: Subject, p: hir.Pat, guard: hir.Expr, fakes: *Fa
         const failure = try s.block();
         const before = s.active.items.len;
         try condition(s, guard, success, failure, null, 0);
-        // What the guard's own `let` binds is left on `active` for the arm, but is gone where it failed.
-        const bound = try s.a.dupe(g.Local, s.active.items[before..]);
+        // What a `let` in the guard binds and borrows lives on in the arm.
+        const kept = try s.a.dupe(g.Local, s.active.items[before..]);
         // Each way would leave its own.
-        if (several and bound.len != 0) return error.GapOrPatternGuard;
+        if (several and kept.len != 0) return error.GapOrPatternGuard;
         s.active.shrinkRetainingCapacity(before);
         s.start(failure);
         try s.deaths(mark, go);
         s.finish(.{ .goto = miss }, go);
-        try s.active.appendSlice(s.a, bound);
         s.start(success);
         try fakes.release(s, .match_guard, go);
         s.binding = .take;
         try subject.bind(s, p, mode, 0);
         s.binding = .all;
-        // The arm's own bindings are declared before the guard runs, so they are dropped after the guard's.
-        std.mem.rotate(g.Local, s.active.items[before..], bound.len);
+        // They end before the bindings of the pattern.
+        for (kept) |l| try s.activate(l, go);
         s.finish(.{ .goto = body }, o);
         if (!more) break;
         s.active.shrinkRetainingCapacity(mark);
@@ -863,6 +869,7 @@ pub fn match(s: anytype, e: hir.Expr, d: g.Place) anyerror!void {
         s.start(next);
     }
     // Exhaustiveness is a precondition of fault-free typed bodies.
+    // The matched value and its temporaries live as long as the statement around the match.
     s.finish(.unreachable_, o);
     s.start(join);
 }
