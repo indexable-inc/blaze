@@ -286,7 +286,7 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
     }
     if (build_scripts) {
         if (roots.items.len != 1) return error.ExpectedOneCorpus;
-        return @import("scripts.zig").run(a, io, roots.items[0], if (all) 5000 else 300, programs, opts.top, systems, w);
+        return @import("scripts.zig").run(a, io, roots.items[0], if (all) 5000 else 300, programs, opts.top, systems, if (opts.jobs == 0) @import("scripts.zig").usual_lanes else opts.jobs, w);
     }
     if (programs != .all) return error.NoMacrosRequiresScripts;
     if (all) return error.AllRequiresScore;
