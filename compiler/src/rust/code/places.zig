@@ -136,9 +136,9 @@ pub const Slot = struct {
                         s.t = field.ty;
                         continue;
                     }
-                    _ = try records_api.pair(c.ts, c.records, s.t, false);
+                    if (!record.emptyRecord()) _ = try records_api.pair(c.ts, c.records, s.t, false);
                     if (field.index >= record.fields.len or record.fields[field.index] != field.ty) return error.InvalidField;
-                    s.id += field.index;
+                    if (!record.emptyRecord()) s.id += field.index;
                     s.t = field.ty;
                     s.record_float = floats.kind(s.t) != null;
                     continue;

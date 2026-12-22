@@ -17,8 +17,9 @@ pub const Record = struct {
     c: bool,
     enumeration: ?enums.Enum = null,
 
+    /// Its fields, if any, hold no bytes either.
     pub fn emptyRecord(rec: Record) bool {
-        return rec.enumeration == null and rec.fields.len == 0 and rec.info.size == 0 and rec.info.metadata == .none;
+        return rec.enumeration == null and rec.info.size == 0 and rec.info.metadata == .none;
     }
     pub fn compact(rec: Record) bool {
         return rec.enumeration == null and (rec.fields.len == 1 or rec.fields.len == 2) and (rec.info.size == 1 or rec.info.size == 2 or rec.info.size == 4 or rec.info.size == 8);
@@ -125,7 +126,8 @@ pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
                 if (try c.operandType(op) != dest.t or (op == .constant and op.constant.value != .zero_sized)) return error.InvalidRecord;
             },
             .aggregate => |ag| {
-                if (ag.kind != .adt or ag.fields.len != 0) return error.InvalidRecord;
+                if (ag.kind != .adt or ag.fields.len != desc.fields.len) return error.InvalidRecord;
+                for (try lower.range(g.Operand, c.body.operands, ag.fields), desc.fields) |op, t| if (try c.operandType(op) != t) return error.InvalidField;
                 const adt = ag.kind.adt;
                 const def = c.ts.get(dest.t).adt;
                 if (adt.def != def.def or adt.args != def.args or adt.variant != 0 or adt.active_field != null) return error.InvalidRecord;
