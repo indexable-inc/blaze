@@ -716,7 +716,7 @@ pub fn match(s: anytype, e: hir.Expr, d: g.Place) anyerror!void {
 
 pub fn scrutinee(s: anytype, e: hir.Expr) anyerror!g.Operand {
     const i = @backingInt(e);
-    if (s.h.exprs[i] != .lit and s.t.adjust_at[i] == s.t.adjust_at[i + 1]) return Subject.view(s, s.t.expr_ty[i], try adjust.initial(s, e));
+    if ((s.h.exprs[i] != .lit or s.facts.promoted.base.contains(e)) and s.t.adjust_at[i] == s.t.adjust_at[i + 1]) return Subject.view(s, s.t.expr_ty[i], try adjust.initial(s, e));
     return s.operand(e);
 }
 
