@@ -93,35 +93,39 @@ pub fn check(queue: anytype) !void {
         sink.bits = 0;
         const d = queue.ts.get(job.key).fn_def.def;
         queue.out.at = d;
-        if (job.bounds != null or job.machine != null or job.shim != null or (if (job.linked) |l| l.code.?.made else queue.made.contains(job.key))) {
-            names[i] = if (job.bounds != null) "<bounds>" else if (job.machine != null) "<assembly>" else if (job.shim != null) "<fn pointer>" else "<closure>";
+        const from = job.origin.code;
+        const made: ?[]const u8 = switch (from) {
+            .bounds => "<bounds>",
+            .machine => "<assembly>",
+            .shim => "<fn pointer>",
+            .body, .forward, .external => if (if (job.linked) |l| l.code.?.made else queue.made.contains(job.key)) "<closure>" else null,
+        };
+        if (made) |name| {
+            names[i] = name;
             allowed[i] = row.all;
         } else {
             names[i] = queue.q.text(queue.q.name(d));
             const said = try declarations.getOrPut(a, d);
-            if (!said.found_existing) said.value_ptr.* = try declaration(queue.q, d, job.external != null);
+            if (!said.found_existing) said.value_ptr.* = try declaration(queue.q, d, from == .external);
             allowed[i] = said.value_ptr.allowed;
             sink.bits |= said.value_ptr.seeds;
         }
-        if (job.forward) |to| {
-            if (to) |target| try sink.edges.append(a, queue.ids.get(target).?.id);
-        } else if (job.machine != null) {
-            sink.unknown();
-        } else if (job.external != null) {
-            sink.bits |= allowed[i];
-        } else if (job.bounds) |target| {
-            sink.seed(.panic);
-            try sink.edges.append(a, target);
-        } else if (job.shim) |target| {
-            try sink.edges.append(a, target);
-        } else {
-            if (job.linked) |linked| {
+        switch (from) {
+            .forward => |to| if (to) |target| try sink.edges.append(a, queue.ids.get(target).?.id),
+            .machine => sink.unknown(),
+            .external => sink.bits |= allowed[i],
+            .bounds => |target| {
+                sink.seed(.panic);
+                try sink.edges.append(a, target);
+            },
+            .shim => |target| try sink.edges.append(a, target),
+            .body => if (job.linked) |linked| {
                 sink.bits |= linked.code.?.effects;
                 for (linked.code.?.calls) |need| {
                     const p = linked.numbers[need];
                     try sink.edges.append(a, if (p.foreign) sink.jobs + p.number else p.number);
                 }
-            } else try sink.body(job);
+            } else try sink.body(job),
         }
         local[i] = sink.bits;
     }

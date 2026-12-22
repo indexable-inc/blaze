@@ -88,20 +88,15 @@ pub const Product = struct {
 };
 
 pub const Job = struct {
-    forward: ??T = null,
-    bounds: ?ssa.FnId = null,
-    shim: ?ssa.FnId = null,
+    /// Behind a pointer, because nearly every job is `Origin.source` and a program has a million.
+    origin: *const Origin = &Origin.source,
     assertions: ?*const adapters.Assertions = null,
-    external: ?u32 = null,
-    machine: ?*const ssa.Machine = null,
-    external_signature: T = .err,
     key: T,
     depth: u32,
     /// The job that was prepared when this one was first asked for. Its own number for what the program starts with.
     parent: u32 = undefined,
     /// Gone when the job is done: scratch has it.
     body: *const Body = undefined,
-    foreign: ?ssa.convention.Target = null,
     failure: ?anyerror = null,
     linked: ?*const Linked = null,
     /// Of its code, where `Coverage.digests` asks.
@@ -109,8 +104,28 @@ pub const Job = struct {
 
     /// Whether the key alone says everything about the job.
     pub fn plain(job: *const Job) bool {
-        return job.forward == null and job.bounds == null and job.shim == null and job.external == null and job.machine == null and job.foreign == null;
+        return job.origin.code == .body and job.origin.foreign == null;
     }
+};
+/// Where the code of a job comes from.
+const Origin = struct {
+    code: Code,
+    /// The convention its callers follow, null for Rust's own.
+    foreign: ?ssa.convention.Target = null,
+
+    const source: Origin = .{ .code = .body };
+
+    const Code = union(enum) {
+        /// The body that its key names.
+        body,
+        /// What the program chose for it, null for nothing.
+        forward: ?T,
+        external: struct { symbol: u32, signature: T },
+        bounds: ssa.FnId,
+        /// The address of an instance that takes its caller's location.
+        shim: ssa.FnId,
+        machine: *const ssa.Machine,
+    };
 };
 /// A record of the library in this program.
 const Linked = struct {
@@ -636,6 +651,12 @@ pub const Queue = struct {
         return result;
     }
 
+    pub fn origin(self: *Queue, from: Origin) !*const Origin {
+        const kept = try self.a.create(Origin);
+        kept.* = from;
+        return kept;
+    }
+
     /// The one way into the queue. Jobs are prepared one after another, so whoever asks first is the same in each run.
     pub fn append(self: *Queue, job: Job) !void {
         const id = std.math.cast(u32, self.jobs.items.len) orelse return error.TooManyInstances;
@@ -733,7 +754,8 @@ pub const Queue = struct {
         }
         const id = std.math.cast(u32, self.jobs.items.len) orelse return error.TooManyInstances;
         try self.ids.put(self.a, key, .{ .id = id, .signature = sig, .location = try self.dispatch.tracks(self, f.def) });
-        try self.append(.{ .external = symbol, .external_signature = c_sig, .key = key, .depth = depth, .foreign = foreign_abi, .forward = forward });
+        const does: Origin.Code = if (forward) |to| .{ .forward = to } else if (symbol) |s| .{ .external = .{ .symbol = s, .signature = c_sig } } else .body;
+        try self.append(.{ .key = key, .depth = depth, .origin = if (does == .body and foreign_abi == null) &Origin.source else try self.origin(.{ .code = does, .foreign = foreign_abi }) });
         if (forward) |to| if (to) |provider| try self.demand(provider, depth + 1);
     }
 
@@ -764,7 +786,7 @@ pub const Queue = struct {
         const instance = self.ids.getPtr(key) orelse return;
         if (!instance.location or instance.address != null) return;
         const id = std.math.cast(u32, self.jobs.items.len) orelse return error.TooManyInstances;
-        try self.append(.{ .key = key, .depth = depth, .shim = instance.id });
+        try self.append(.{ .key = key, .depth = depth, .origin = try self.origin(.{ .code = .{ .shim = instance.id } }) });
         instance.address = id;
     }
 
@@ -1009,7 +1031,7 @@ pub const Queue = struct {
             .routines = &self.routines,
             .unwinding = self.unwinding,
             .location = if (self.ids.get(job.key)) |instance| instance.location else false,
-            .export_c = job.foreign,
+            .export_c = job.origin.foreign,
             .target = self.out.target,
         };
     }
@@ -1022,12 +1044,16 @@ pub const Queue = struct {
     pub fn lower(self: *Queue, i: usize, a: A) !ssa.Function {
         const job = self.jobs.items[i];
         if (job.linked) |l| return record.link(a, l.code.?, l.sites);
-        if (job.machine) |m| return assembly.lower(a, self.ts, m, if (self.sourced(job.key)) null else self.ids.get(job.key).?.signature);
-        if (job.bounds) |target| return adapters.bounds(a, target, self.ids.get(job.key).?.location);
         const opts = self.options(job);
-        if (job.forward) |to| return adapters.forward(a, self.ts, self.ids.get(job.key).?.signature, if (to) |target| self.ids.get(target).? else null, opts);
-        if (job.shim != null) return calls.shim(a, self.ts, self.ids.get(job.key).?, adapters.definitionSite(self.q, self.ts.get(job.key).fn_def.def), opts);
-        return if (job.external) |symbol| try adapters.thunk(a, self.ts, job.external_signature, symbol, opts) else try code.lowerWith(a, self.ts, job.body, opts);
+        const own = self.ids.get(job.key);
+        return switch (job.origin.code) {
+            .body => code.lowerWith(a, self.ts, job.body, opts),
+            .forward => |to| adapters.forward(a, self.ts, own.?.signature, if (to) |target| self.ids.get(target).? else null, opts),
+            .external => |x| adapters.thunk(a, self.ts, x.signature, x.symbol, opts),
+            .bounds => |target| adapters.bounds(a, target, own.?.location),
+            .shim => calls.shim(a, self.ts, own.?, adapters.definitionSite(self.q, self.ts.get(job.key).fn_def.def), opts),
+            .machine => |m| assembly.lower(a, self.ts, m, if (self.sourced(job.key)) null else own.?.signature),
+        };
     }
 
     /// Makes the code of a job and drops it.
@@ -1047,7 +1073,7 @@ pub const Queue = struct {
         self.preparing = @intCast(i);
         defer self.preparing = null;
         const job = self.jobs.items[i];
-        if (job.external == null and job.machine == null and job.bounds == null and job.shim == null and job.forward == null) {
+        if (job.origin.code == .body) {
             const f = self.ts.get(job.key).fn_def;
             self.out.at = f.def;
             if (self.q.db.crates[f.def.crate].metadata.items[f.def.index].link_section) |s| {
@@ -1056,16 +1082,19 @@ pub const Queue = struct {
             if ((try self.dispatch.marksOf(self, f.def)).naked) {
                 if (self.asks != null) self.outside = true;
                 const machine = try assembly.naked(self, &(try self.named(job.key)).head, f.args, job.depth);
-                self.jobs.items[i].machine = machine;
+                const from = try self.origin(.{ .code = .{ .machine = machine }, .foreign = job.origin.foreign });
+                self.jobs.items[i].origin = from;
                 return;
             }
             if (try self.adopt(i)) return if (self.compare) self.confirm(i);
             return self.instantiate(i);
         }
-        if (job.shim != null) try self.locations.at(self, adapters.definitionSite(self.q, self.ts.get(job.key).fn_def.def), false);
+        if (job.origin.code == .shim) try self.locations.at(self, adapters.definitionSite(self.q, self.ts.get(job.key).fn_def.def), false);
         // Only the arguments pass through these, and their caller can be a record, which needs no layouts here.
-        if (job.shim != null or job.forward != null or job.external != null) {
-            for (self.ts.items(self.ts.get(self.ids.get(job.key).?.signature).sig.tys)) |t| try code.records_api.remember(&self.records, self.a, &self.layout, t.term());
+        switch (job.origin.code) {
+            .body, .bounds, .machine => {},
+            .shim, .forward, .external => for (self.ts.items(self.ts.get(self.ids.get(job.key).?.signature).sig.tys)) |t|
+                try code.records_api.remember(&self.records, self.a, &self.layout, t.term()),
         }
     }
 
@@ -1363,8 +1392,8 @@ pub const Queue = struct {
 
     /// Why code for `job` met a type without a layout.
     fn refusal(self: *Queue, job: Job, a: A) A.Error!@FieldType(DB.Worker, "why") {
-        // Only a job for a source body has one.
-        if (job.external != null or job.machine != null or job.bounds != null or job.shim != null or job.forward != null) return null;
+        // No other job has one.
+        if (job.origin.code != .body) return null;
         var seen: IdMap(T, void) = .empty;
         for (job.body.locals) |local| if (try code.records_api.refusal(&self.records, self.ts, local.ty, &seen, a)) |why| return why;
         return null;
@@ -1436,7 +1465,7 @@ pub const Queue = struct {
                 if (coverage.digests) |all| try all.code.append(all.a, job.digest);
                 try coverage.spent.append(self.a, .{ .def = self.ts.get(job.key).fn_def.def, .instructions = price });
                 if (job.failure) |err| {
-                    const d = self.ts.get(self.jobs.items[job.bounds orelse idx].key).fn_def.def;
+                    const d = self.ts.get(self.jobs.items[if (job.origin.code == .bounds) job.origin.code.bounds else idx].key).fn_def.def;
                     self.q.why = if (err == error.Reported) try self.refusal(job, arena.allocator()) else null;
                     try coverage.failed(self, d, err);
                 } else if (self.sourced(job.key)) try coverage.done.append(self.a, self.ts.get(job.key).fn_def.def);
