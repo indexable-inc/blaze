@@ -386,6 +386,14 @@ const Subject = struct {
     }
 };
 
+/// The variant that a constant of the type `t` has. The facts know only the variants that a pattern
+/// or a constant names, so one that is not there says that the parts start with a number.
+fn variantOf(s: anytype, t: ty.Term, parts: []const ty.Arg) error{GapConstantPatternPart}!struct { bool, u32, @TypeOf(s.facts.variants.get(undefined).?) } {
+    if (s.facts.variants.get(.{ .t = t, .index = 0 })) |first| if (first.tag == null) return .{ true, 0, first };
+    const index = s.ts.get(parts[0].term()).ct_int.w0;
+    return .{ false, index, s.facts.variants.get(.{ .t = t, .index = index }) orelse return error.GapConstantPatternPart };
+}
+
 /// What `same` tests, for a guard.
 fn watchConstant(s: anytype, p: g.Place, v: ty.Term, out: *Fakes, depth: usize) anyerror!void {
     if (depth >= 128) return error.GapPatternDepth;
@@ -402,10 +410,7 @@ fn watchConstant(s: anytype, p: g.Place, v: ty.Term, out: *Fakes, depth: usize) 
         .tuple => |x| for (s.ts.items(x.elems), parts, 0..) |elem, item, i|
             try watchConstant(s, try s.project(p, .{ .field = .{ .index = @intCast(i), .ty = elem.term() } }), item.term(), out, depth + 1),
         .adt => {
-            const first = s.facts.variants.get(.{ .t = t, .index = 0 }) orelse return error.GapConstantPatternPart;
-            const whole = first.tag == null;
-            const index: u32 = if (whole) 0 else s.ts.get(parts[0].term()).ct_int.w0;
-            const info = s.facts.variants.get(.{ .t = t, .index = index }) orelse return error.GapConstantPatternPart;
+            const whole, const index, const info = try variantOf(s, t, parts);
             const down = if (whole) p else try s.project(p, .{ .downcast = index });
             for (s.ts.items(info.elems), parts[@intFromBool(!whole)..], 0..) |elem, item, i|
                 try watchConstant(s, try s.project(down, .{ .field = .{ .index = @intCast(i), .ty = elem.term() } }), item.term(), out, depth + 1);
@@ -482,9 +487,7 @@ fn same(s: anytype, o: hir.Origin, p: g.Place, v: ty.Term, no: g.Block, depth: u
         .tuple => |x| for (s.ts.items(x.elems), parts, 0..) |elem, item, i|
             try same(s, o, try s.project(p, .{ .field = .{ .index = @intCast(i), .ty = elem.term() } }), item.term(), no, depth + 1),
         .adt => {
-            const whole = s.facts.variants.contains(.{ .t = t, .index = 0 }) and s.facts.variants.get(.{ .t = t, .index = 0 }).?.tag == null;
-            const index: u32 = if (whole) 0 else s.ts.get(parts[0].term()).ct_int.w0;
-            const info = s.facts.variants.get(.{ .t = t, .index = index }) orelse return error.GapConstantPatternPart;
+            const whole, const index, const info = try variantOf(s, t, parts);
             const down = try within(s, o, p, info, index, no);
             for (s.ts.items(info.elems), parts[@intFromBool(!whole)..], 0..) |elem, item, i|
                 try same(s, o, try s.project(down, .{ .field = .{ .index = @intCast(i), .ty = elem.term() } }), item.term(), no, depth + 1);
