@@ -45,7 +45,12 @@ pub fn expand(a: A, ts: ty.Types, solver: anytype, b: *const g.Body, end: End) !
     return out;
 }
 
-const Callee = struct { item: ty.Ty, receiver: ty.Ty };
+const Callee = struct {
+    item: ty.Ty,
+    receiver: ty.Ty,
+    /// A field of a packed value may lie where no reference may point. It stays a drop: see `intrinsics.Rewrite.drop`.
+    loose: bool = false,
+};
 const Field = struct { variant: u32, projection: g.Projection, end: Callee };
 const Plan = struct {
     method: ?Callee = null,
@@ -156,12 +161,12 @@ const Glue = struct {
                     if (comptime @hasDecl(@TypeOf(solver.*), "normalize")) if (ts.flags(ft).has_alias) {
                         _ = try solver.normalize(&ft);
                     };
-                    const last = try s.part(solver, ft) orelse continue;
+                    var last = try s.part(solver, ft) orelse continue;
+                    last.loose = info.repr.pack != null;
                     try fields.append(s.a, .{ .variant = @intCast(v), .projection = .{ .field = .{ .index = @intCast(i), .ty = ft } }, .end = last });
                 };
                 p.fields = fields.items;
                 if (p.fields.len != 0) {
-                    if (info.repr.pack != null) return error.GapUnalignedDropGlue;
                     if (info.kind == .enum_) p.tag = .prim(info.repr.int orelse .isize);
                 }
                 return p;
@@ -183,6 +188,7 @@ const Glue = struct {
     }
 
     fn call(s: *Glue, p: g.Place, end: Callee, target: g.Block, unwind: g.Unwind, cleanup: bool) !g.Block {
+        if (end.loose) return s.block(.{ .drop = .{ .place = p, .target = target, .unwind = unwind } }, .{}, cleanup);
         if (s.unit == null) s.unit = try s.temp(.unit);
         const receiver = g.Place.of(try s.temp(end.receiver));
         const r = try s.write(receiver, .{ .ref = .{ .kind = .mutable, .region = .erased, .place = p } });

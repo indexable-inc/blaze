@@ -532,6 +532,15 @@ pub fn Solver(comptime Q: type) type {
                     return r;
                 }
             };
+            // An alias answers with the bounds that it declares only where it has no value: in
+            // `type C: Add<Output = Self::U>; type U = <Self::C as Add>::Output` they lead back to U.
+            if (kind == .is_projection and ts.tag(t) == .alias and !ts.flags(t).has_infer) {
+                var value = t;
+                if ((try s.normalize(&value)).status == .yes and value != t) {
+                    kind.is_projection.args = try witness.replace(ts, args, t, value);
+                    return s.prove(try ts.make(kind));
+                }
+            }
             if (try bounds.search(s, g, t)) |r| return r;
             // Only the last field decides a size. The arguments' own values may need it:
             // `struct S(Cell<<*mut S as P>::X>)`, where `impl<T: Sized> P for *mut T`.

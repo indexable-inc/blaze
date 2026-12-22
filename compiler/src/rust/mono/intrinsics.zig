@@ -442,6 +442,26 @@ pub const Rewrite = struct {
         block.statements.len += 1;
     }
 
+    /// A destructor gets a reference, so a value that a packed struct keeps unaligned moves out first.
+    pub fn drop(r: *Rewrite, queue: anytype, block: *g.BlockInfo) !void {
+        const d = &block.terminator.drop;
+        const steps = if (r.started) r.projections.items else r.b.projections;
+        const locals = if (r.started) r.locals.items else r.b.locals;
+        var t = locals[@backingInt(d.place.local)].ty;
+        var most: ?u32 = null;
+        for (try code.range(g.Projection, steps, d.place.path)) |step| {
+            if (step == .deref) most = null;
+            if (step == .field and code.records_api.nominal(r.ts, t)) if ((try code.records_api.lookup(&queue.records, t)).pack) |n| {
+                most = @min(n, most orelse n);
+            };
+            t = try g.stepType(r.ts, t, step);
+        }
+        const packs = most orelse return;
+        if ((try code.values.layoutOf(r.ts, &queue.records, t)).alignment <= packs) return;
+        try r.start();
+        d.place = try r.temporary(block, t, .{ .use = .{ .move = d.place } });
+    }
+
     pub fn call(r: *Rewrite, queue: anytype, index: usize, rule: Rule) !void {
         // The evaluator has no processor.
         if (rule == .vendor) return if (queue.program == null) @import("vendor.zig").call(queue, r, index, r.depth) else error.GapVendorIntrinsic;

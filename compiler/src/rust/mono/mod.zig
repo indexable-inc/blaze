@@ -470,12 +470,12 @@ pub const Queue = struct {
             var table = types.infer.Table.codegen(self.a, ts);
             defer table.deinit();
             var solver = types.solve.Solver(*DB.Worker).init(self.q, &table, &self.solve_cache, T.no_args);
-            if ((try solver.normalize(&result)).status != .yes or result == before) return error.GapInstanceNormalization;
+            if ((try solver.normalize(&result)).status != .yes or result == before) return adapters.missing(self, before, before, error.GapInstanceNormalization);
         }
         result = try fold.eraseAll(ts, result);
         const f = ts.flags(result);
         if (f.has_err or f.has_infer or f.has_placeholder or f.has_param) return error.GapOpenInstance;
-        if (f.has_alias) return error.GapInstanceNormalization;
+        if (f.has_alias) return adapters.missing(self, result, result, error.GapInstanceNormalization);
         return result;
     }
 
@@ -836,6 +836,7 @@ pub const Queue = struct {
         var rewrite: intrinsics.Rewrite = .{ .a = self.scratch, .ts = self.ts, .b = &g, .blocks = blocks, .depth = depth };
         try @import("coerce.zig").structs(self, &rewrite, depth);
         for (blocks, 0..) |*block, i| {
+            if (block.terminator == .drop) try rewrite.drop(self, block);
             if (block.terminator != .call) continue;
             if (self.program == null) try assembly.call(self, &rewrite, i, args, depth);
             const rule = try self.dispatch.rule(self, block.terminator.call.callee) orelse continue;
