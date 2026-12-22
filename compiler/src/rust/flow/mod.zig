@@ -172,8 +172,13 @@ const Reveal = struct {
         w.depth += 1;
         defer w.depth -= 1;
         const result = switch (w.ts.get(t)) {
-            // What another body hides stays hidden here.
-            .alias => |v| if (v.kind != .opaque_) return error.GapOpaqueAlias else if (w.defs.get(v.def)) |own| try w.visit(own) else if (w.ts.flags(t).has_region) return error.GapOpaqueMemberConstraint else t,
+            .alias => |v| blk: {
+                if (v.kind != .opaque_) return error.GapOpaqueAlias;
+                if (w.defs.get(v.def)) |hidden| break :blk try w.visit(hidden);
+                // Another item's opaque type stays closed here. Only its arguments can name a region.
+                if (w.ts.flags(t).has_region) return error.GapOpaqueMemberConstraint;
+                break :blk try @import("../types/fold.zig").mapChildren(w.ts, t, w);
+            },
             .ref, .re_erased, .closure, .coroutine, .coroutine_closure, .param => return error.GapOpaqueMemberConstraint,
             else => if (w.ts.flags(t).has_region) return error.GapOpaqueMemberConstraint else try @import("../types/fold.zig").mapChildren(w.ts, t, w),
         };

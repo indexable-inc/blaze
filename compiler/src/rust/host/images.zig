@@ -1,6 +1,6 @@
 //! Compiled build scripts on disk, one directory per module id:
 //!   HOME/tools                    compiler digest and tool digest, in hex
-//!   HOME/tools-<tools>/{worker,rustc}
+//!   HOME/tools-<tools>/{worker,rustc,macros}
 //!   HOME/library                  pinned library path and outputs digest
 //!   HOME/library-<outputs>/<unit> stdout of each library script
 //!   HOME/<module id>/program
@@ -10,6 +10,7 @@
 const std = @import("std");
 const host = @import("mod.zig");
 const cache = @import("cache.zig");
+const macros = @import("macros.zig");
 const Unit = @import("../package/units.zig").Unit;
 const S = []const u8;
 const A = std.mem.Allocator;
@@ -78,8 +79,11 @@ pub const Store = struct {
 
     /// Opens a cache over the records. Closing `store` is the caller's.
     pub fn cached(self: Store, a: A, replay: bool) !cache.Cache {
+        var h = std.crypto.hash.Blake3.init(.{});
+        for ([_]S{ self.tools, @embedFile("macros.zig") }) |part| cache.add(&h, part);
         return .{
             .arena = a,
+            .tools = try hex(a, cache.finish(&h)),
             .runner = .{ .io = self.io, .worker = try self.tool(a, "worker") },
             .store = try Dir.cwd().openDir(self.io, try join(a, &.{ self.home, "records" }), .{}),
             .replay = replay,
@@ -122,7 +126,8 @@ pub const Store = struct {
     }
 };
 
-/// The script and every library it links, by unit number.
+/// The script and every library it links, by unit number. Its macro crates ran
+/// before it compiles, so it does not link them.
 fn closure(a: A, units: []const Unit, index: usize) ![]const bool {
     const used = try a.alloc(bool, index + 1);
     @memset(used, false);
@@ -132,15 +137,24 @@ fn closure(a: A, units: []const Unit, index: usize) ![]const bool {
         i -= 1;
         if (used[i]) for (units[i].dependencies) |dep| {
             if (dep.unit >= i) return error.InvalidBuildOrder;
+            if (units[i].target.kind == .build and units[dep.unit].target.kind == .proc_macro) continue;
             used[dep.unit] = true;
         };
     }
     return used;
 }
 
+/// The id of the program that runs the macros of one crate.
+pub fn macroProgram(id: Digest) Digest {
+    var h = std.crypto.hash.Blake3.init(.{});
+    cache.add(&h, macros.program);
+    cache.add(&h, &id);
+    return cache.finish(&h);
+}
+
 /// Until the native back end compiles std programs, the installed older
 /// compiler links a script from a package written here. That package has no
-/// macro crate, and its only build scripts are written here too: each prints
+/// macro crate: macros.zig expands the calls first. And its only build scripts are written here too: each prints
 /// what the confined run of a library's own script gave. So compiling it runs
 /// no code of a package. A script that needs more is refused by name.
 pub const Builder = struct {
@@ -149,15 +163,15 @@ pub const Builder = struct {
     diagnostic: S = "",
 
     /// Publishes the compiler and tool digests. The caller holds HOME/lock.
-    pub fn install(a: A, io: std.Io, home: S, blaze: S, worker: S, rustc: S) !Builder {
+    pub fn install(a: A, io: std.Io, home: S, blaze: S, worker: S, rustc: S, library: S) !Builder {
         const cwd = Dir.cwd();
         const compiler = try cwd.realPathFileAlloc(io, blaze, a);
         var h = std.crypto.hash.Blake3.init(.{});
-        for ([_]S{ worker, rustc }) |path| cache.add(&h, &try cache.fileHash(io, cwd, path));
+        for ([_]S{ worker, rustc, library }) |path| cache.add(&h, &try cache.fileHash(io, cwd, path));
         const tools = try hex(a, cache.finish(&h));
         const store = Store{ .io = io, .home = try cwd.realPathFileAlloc(io, home, a), .compiler = try cache.fileHash(io, cwd, compiler), .tools = tools };
         try cwd.createDirPath(io, try join(a, &.{ store.home, "records" }));
-        for ([_]S{ worker, rustc }, [_]S{ "worker", "rustc" }) |from, name| {
+        for ([_]S{ worker, rustc, library }, [_]S{ "worker", "rustc", "macros" }) |from, name| {
             _ = try cwd.updateFile(io, from, cwd, try store.tool(a, name), .{});
         }
         const text = try std.fmt.allocPrint(a, "{s}\n{s}\n", .{ try hex(a, store.compiler), tools });
@@ -208,11 +222,66 @@ pub const Builder = struct {
     }
 
     /// Writes the package that `compile` reads. Later calls need no unit graph.
-    pub fn prepare(self: *Builder, a: A, units: []const Unit, index: usize, id: Digest, outputs: []const ?host.Output) !void {
+    /// The programs of the script's macro crates must exist.
+    pub fn prepare(self: *Builder, a: A, units: []const Unit, index: usize, keys: []const Digest, outputs: []const ?host.Output) !void {
+        const work = try self.store.scratch(a, keys[index]);
+        try Dir.cwd().deleteTree(self.store.io, work);
+        errdefer Dir.cwd().deleteTree(self.store.io, work) catch |err| std.debug.print("{s}: {t}\n", .{ work, err });
+        try self.materialize(a, units, index, work, outputs, keys);
+    }
+
+    /// Writes the package of the program that runs the macros of unit `index`.
+    pub fn prepareMacros(self: *Builder, a: A, units: []const Unit, index: usize, id: Digest, outputs: []const ?host.Output) !void {
         const work = try self.store.scratch(a, id);
         try Dir.cwd().deleteTree(self.store.io, work);
         errdefer Dir.cwd().deleteTree(self.store.io, work) catch |err| std.debug.print("{s}: {t}\n", .{ work, err });
-        try self.materialize(a, units, index, work, outputs);
+        try self.materialize(a, units, index, work, outputs, &.{});
+    }
+
+    /// The text of a script with its macro calls expanded.
+    fn expanded(self: *Builder, a: A, units: []const Unit, index: usize, text: S, outputs: []const ?host.Output, keys: []const Digest) !S {
+        const io = self.store.io;
+        const cwd = Dir.cwd();
+        const unit = units[index];
+        var externs: std.ArrayList(S) = .empty;
+        for (unit.dependencies) |dep| if (units[dep.unit].target.kind == .proc_macro) try externs.append(a, dep.extern_name);
+        if (externs.items.len == 0) return text;
+        const script = try macros.Script.parse(a, unit.root, text, unit.edition, externs.items);
+        const answers = try a.alloc(S, script.calls.len);
+        for (unit.dependencies) |dep| {
+            if (units[dep.unit].target.kind != .proc_macro) continue;
+            const requests = try script.requests(a, dep.extern_name, try defines(a, io, units, dep.unit, outputs));
+            if (requests.len == 0) continue;
+            const id = macroProgram(keys[dep.unit]);
+            const out = try join(a, &.{ self.store.home, try hex(a, id), "expand" });
+            try cwd.deleteTree(io, out);
+            try cwd.createDirPath(io, out);
+            defer cwd.deleteTree(io, out) catch |err| std.debug.print("{s}: {t}\n", .{ out, err });
+            const library = try self.store.tool(a, "macros");
+            var runner = host.Runner{ .io = io, .worker = try self.store.tool(a, "worker"), .program = .{ .library = library } };
+            errdefer self.diagnostic = runner.diagnostic;
+            const env = try std.mem.concat(a, @import("../package/model.zig").Env, &.{ unit.env, &.{.{ .name = "BLAZE_MACRO_HOST", .value = library }} });
+            const packet = try host.batch.encode(a, requests, unit.package.dir, out, &.{}, unit.env);
+            const ran = try runner.expand(a, try self.store.program(a, id), unit.package.dir, out, env, packet);
+            const response = try host.Runner.response(a, ran.stdout, requests);
+            var next: usize = 0;
+            for (script.calls, answers) |call, *answer| {
+                if (!std.mem.eql(u8, call.crate, dep.extern_name)) continue;
+                for (response.diagnostics[next]) |d| if (d.level == .err) {
+                    runner.diagnostic = d.message;
+                    return error.MacroReportedError;
+                };
+                answer.* = try macros.spelled(a, response.frames[next], requests[next].spans.len, unit.edition);
+                next += 1;
+            }
+        }
+        return script.replaced(a, answers);
+    }
+
+    fn defines(a: A, io: std.Io, units: []const Unit, index: usize, outputs: []const ?host.Output) ![]const macros.Macro {
+        const unit = units[index];
+        const script = unit.build_script orelse return macros.defined(a, io, unit);
+        return macros.defined(a, io, try (outputs[script] orelse return error.MissingBuildScriptOutput).apply(a, unit));
     }
 
     /// Compiles one prepared package. The answer is null, or why the script does
@@ -251,21 +320,27 @@ pub const Builder = struct {
         try Dir.cwd().deleteTree(self.store.io, out_dir);
     }
 
-    fn materialize(self: *Builder, a: A, units: []const Unit, index: usize, work: S, outputs: []const ?host.Output) !void {
+    fn materialize(self: *Builder, a: A, units: []const Unit, index: usize, work: S, outputs: []const ?host.Output, keys: []const Digest) !void {
         const io = self.store.io;
         const used = try closure(a, units, index);
         var identity: Identity = .{};
         for (used, 0..) |u, i| {
             if (!u) continue;
             const unit = units[i];
-            if (unit.target.kind == .proc_macro) return error.BuildScriptUsesMacroCrate;
-            const dir = if (i == index) try join(a, &.{ work, "script" }) else try std.fmt.allocPrint(a, "{s}/unit{d}", .{ work, i });
+            self.diagnostic = unit.package.name;
+            const macro = unit.target.kind == .proc_macro;
+            if (macro and i != index) return error.BuildScriptUsesMacroCrate;
+            const dir = if (i == index and !macro) try join(a, &.{ work, "script" }) else try std.fmt.allocPrint(a, "{s}/unit{d}", .{ work, i });
             try copy(a, io, unit.package.dir, try join(a, &.{ dir, "package" }));
             for (try host.modules.siblings(a, io, unit)) |from| {
                 try copy(a, io, from, try join(a, &.{ dir, std.fs.path.basename(from) }));
             }
             const source = try Dir.cwd().readFileAlloc(io, unit.root, a, .limited(16 << 20));
-            const text = if (i == index) try splice(a, io, unit, source) else source;
+            // The crate links as an ordinary library, which cannot name the
+            // macro interface before it asks for it.
+            const text = if (macro)
+                if (std.mem.find(u8, source, "extern crate proc_macro;") != null) source else try std.mem.concat(a, u8, &.{ source, "\nextern crate proc_macro;\n" })
+            else if (i == index) try self.expanded(a, units, index, try splice(a, io, unit, source), outputs, keys) else source;
             if (text.ptr != source.ptr) {
                 if (!std.mem.startsWith(u8, unit.root, unit.package.dir)) return error.OutsideSourceRoot;
                 try Dir.cwd().writeFile(io, .{ .sub_path = try std.mem.concat(a, u8, &.{ dir, "/package", unit.root[unit.package.dir.len..] }), .data = text });
@@ -277,12 +352,18 @@ pub const Builder = struct {
                 if (!std.mem.startsWith(u8, rest, "NAME\"") and !std.mem.startsWith(u8, rest, "VERSION")) return error.UnsupportedScriptVariable;
             }
             if (i == index) identity = .of(text, unit);
-            if (unit.build_script) |script| {
-                self.diagnostic = unit.package.name;
-                const output = outputs[script] orelse return error.MissingBuildScriptOutput;
-                try Dir.cwd().writeFile(io, .{ .sub_path = try join(a, &.{ dir, "outputs.rs" }), .data = try repeat(a, io, output) });
+            if (unit.build_script != null or macro) {
+                const output = if (unit.build_script) |script| outputs[script] orelse return error.MissingBuildScriptOutput else null;
+                try Dir.cwd().writeFile(io, .{ .sub_path = try join(a, &.{ dir, "outputs.rs" }), .data = try repeat(a, io, output, dir, if (macro) "proc_macro" else null) });
             }
             try Dir.cwd().writeFile(io, .{ .sub_path = try join(a, &.{ dir, "Cargo.toml" }), .data = try manifest(a, units, i, null) });
+        }
+        if (units[index].target.kind == .proc_macro) {
+            try Dir.cwd().writeFile(io, .{ .sub_path = try join(a, &.{ work, "main.rs" }), .data = try macros.source(a, try defines(a, io, units, index, outputs)) });
+            var out = std.Io.Writer.Allocating.init(a);
+            try out.writer.writeAll("[package]\nname = \"macro-program\"\nversion = \"0.0.0\"\nedition = \"2024\"\nbuild = false\nautobins = false\n[workspace]\n[[bin]]\nname = \"macro_program\"\npath = \"main.rs\"\n");
+            try dependency(&out.writer, units, .{ .extern_name = "macros", .unit = index }, "");
+            return Dir.cwd().writeFile(io, .{ .sub_path = try join(a, &.{ work, "Cargo.toml" }), .data = out.written() });
         }
         // The program itself is the root package, whose sources sit beside its manifest.
         try Dir.cwd().writeFile(io, .{ .sub_path = try join(a, &.{ work, "Cargo.toml" }), .data = try manifest(a, units, index, identity) });
@@ -290,17 +371,44 @@ pub const Builder = struct {
 };
 
 /// A build script that prints the flags and variables of `output` again. The
-/// written package has another OUT_DIR and links nothing, so files and linker
-/// directives are refused.
-fn repeat(a: A, io: std.Io, output: host.Output) !S {
-    var dir = try Dir.cwd().openDir(io, output.out_dir, .{ .iterate = true });
+/// written package has another OUT_DIR, so its files are copied to `to` under
+/// numbers and written again. It links nothing, so linker directives are refused.
+/// `flag` is one that rustc itself would set.
+fn repeat(a: A, io: std.Io, ran: ?host.Output, to: S, flag: ?S) !S {
+    const own: []const host.directives.Directive = if (flag) |f| &.{.{ .cfg = f }} else &.{};
+    const output = ran orelse return repeated(a, own, &.{});
+    var dir = try Dir.cwd().openDir(io, output.out_dir, .{ .iterate = true, .follow_symlinks = false });
     defer dir.close(io);
-    var it = dir.iterate();
-    if (try it.next(io) != null) return error.BuildScriptDependencyWroteFiles;
+    var walk = try dir.walk(a);
+    defer walk.deinit();
+    var paths: std.ArrayList(S) = .empty;
+    while (try walk.next(io)) |item| switch (item.kind) {
+        .directory => {},
+        .file => try paths.append(a, try a.dupe(u8, item.path)),
+        else => return error.UnsupportedHostFile,
+    };
+    std.mem.sort(S, paths.items, {}, struct {
+        fn less(_: void, x: S, y: S) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.less);
+    for (paths.items, 0..) |path, i| {
+        _ = try dir.updateFile(io, path, Dir.cwd(), try std.fmt.allocPrint(a, "{s}/files/{d}", .{ to, i }), .{});
+    }
+    return repeated(a, try std.mem.concat(a, host.directives.Directive, &.{ own, output.ordered }), paths.items);
+}
+
+fn repeated(a: A, ordered: []const host.directives.Directive, paths: []const S) !S {
     var out = std.Io.Writer.Allocating.init(a);
     const w = &out.writer;
     try w.writeAll("fn main() {\n");
-    for (output.ordered) |item| {
+    if (paths.len != 0) try w.writeAll("    let out = std::path::PathBuf::from(std::env::var_os(\"OUT_DIR\").unwrap());\n");
+    for (paths, 0..) |path, i| {
+        try w.writeAll("    let file = out.join(\"");
+        try quoted(w, path);
+        try w.print("\");\n    std::fs::create_dir_all(file.parent().unwrap()).unwrap();\n    std::fs::write(file, include_bytes!(\"files/{d}\")).unwrap();\n", .{i});
+    }
+    for (ordered) |item| {
         const line = switch (item) {
             .cfg => |flag| try std.mem.concat(a, u8, &.{ "cargo:rustc-cfg=", flag }),
             .env => |v| try std.mem.concat(a, u8, &.{ "cargo:rustc-env=", v.name, "=", v.value }),
@@ -308,17 +416,22 @@ fn repeat(a: A, io: std.Io, output: host.Output) !S {
             .link_arg, .link_lib, .link_search => return error.BuildScriptDependencyLinks,
             .metadata, .rerun_path, .rerun_env, .warning, .check_cfg => continue,
         };
-        if (!std.unicode.utf8ValidateSlice(line)) return error.InvalidUtf8;
         try w.writeAll("    println!(\"{}\", \"");
-        for (line) |c| switch (c) {
-            '"', '\\' => try w.print("\\{c}", .{c}),
-            0...0x1f, 0x7f => try w.print("\\x{x:0>2}", .{c}),
-            else => try w.writeByte(c),
-        };
+        try quoted(w, line);
         try w.writeAll("\");\n");
     }
     try w.writeAll("}\n");
     return out.written();
+}
+
+/// The inside of a Rust string literal.
+fn quoted(w: *std.Io.Writer, text: S) !void {
+    if (!std.unicode.utf8ValidateSlice(text)) return error.InvalidUtf8;
+    for (text) |c| switch (c) {
+        '"', '\\' => try w.print("\\{c}", .{c}),
+        0...0x1f, 0x7f => try w.print("\\x{x:0>2}", .{c}),
+        else => try w.writeByte(c),
+    };
 }
 
 /// What the source of a script can observe of its package at compile time. The
@@ -372,7 +485,7 @@ fn manifest(a: A, units: []const Unit, index: usize, program: ?Identity) !S {
     for ([_]S{ unit.package.name, unit.package.version, file, unit.crate_name }) |v| {
         if (std.mem.findAny(u8, v, "\"\\\r\n") != null) return error.InvalidScriptPackage;
     }
-    try w.print("[package]\nname = \"{s}\"\nversion = \"{s}\"\nedition = \"{s}\"\nbuild = {s}\nautobins = false\nautoexamples = false\nautotests = false\nautobenches = false\n", .{ if (named) unit.package.name else "build-script", if (named) unit.package.version else "0.0.0", unit.edition.name(), if (unit.build_script != null) "\"outputs.rs\"" else "false" });
+    try w.print("[package]\nname = \"{s}\"\nversion = \"{s}\"\nedition = \"{s}\"\nbuild = {s}\nautobins = false\nautoexamples = false\nautotests = false\nautobenches = false\n", .{ if (named) unit.package.name else "build-script", if (named) unit.package.version else "0.0.0", unit.edition.name(), if (unit.build_script != null or unit.target.kind == .proc_macro) "\"outputs.rs\"" else "false" });
     if (root) {
         try w.print("[workspace]\n[[bin]]\nname = \"{s}\"\npath = \"script/package/{s}\"\n", .{ unit.crate_name, file });
     } else try w.print("[lib]\nname = \"{s}\"\npath = \"package/{s}\"\n", .{ unit.crate_name, file });
@@ -384,12 +497,17 @@ fn manifest(a: A, units: []const Unit, index: usize, program: ?Identity) !S {
     }
     for (features) |f| if (!root or !std.mem.eql(u8, f, "default")) try w.print("\"{s}\" = []\n", .{f});
     for (unit.dependencies) |dep| {
-        const d = units[dep.unit];
-        try w.print("[dependencies.{s}]\npackage = \"{s}\"\npath = \"{s}unit{d}\"\ndefault-features = false\nfeatures = [", .{ dep.extern_name, d.package.name, if (root) "" else "../", dep.unit });
-        for (d.features) |f| try w.print("\"{s}\", ", .{f});
-        try w.writeAll("]\n");
+        if (unit.target.kind == .build and units[dep.unit].target.kind == .proc_macro) continue;
+        try dependency(w, units, dep, if (root) "" else "../");
     }
     return out.written();
+}
+
+fn dependency(w: *std.Io.Writer, units: []const Unit, dep: @import("../package/units.zig").Dependency, up: S) !void {
+    const d = units[dep.unit];
+    try w.print("[dependencies.{s}]\npackage = \"{s}\"\npath = \"{s}unit{d}\"\ndefault-features = false\nfeatures = [", .{ dep.extern_name, d.package.name, up, dep.unit });
+    for (d.features) |f| try w.print("\"{s}\", ", .{f});
+    try w.writeAll("]\n");
 }
 
 fn copy(a: A, io: std.Io, from: S, to: S) !void {
@@ -428,7 +546,7 @@ fn reason(text: S) ?S {
     return null;
 }
 
-test "rust.host image packages name every library and refuse macro crates" {
+test "rust.host image packages name every library and no macro crate" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
@@ -452,7 +570,7 @@ test "rust.host image packages name every library and refuse macro crates" {
     const store = Store{ .io = t.io, .home = base, .compiler = @splat(1), .tools = "0" };
     var builder = Builder{ .store = store, .blaze = "" };
     const work = try join(a, &.{ base, "work" });
-    try builder.materialize(a, &units, 1, work, &.{ null, null });
+    try builder.materialize(a, &units, 1, work, &.{ null, null }, &.{});
     const root = try tmp.dir.readFileAlloc(t.io, "work/Cargo.toml", a, .limited(4096));
     for ([_]S{ "path = \"script/package/entry.rs\"", "name = \"app\"\nversion = \"2.0.0\"", "[dependencies.helper]\npackage = \"a-tool\"\npath = \"unit0\"", "features = [\"default\", \"x\", ]", "default = [\"x\", ]", "build = false" }) |part| {
         try t.expect(std.mem.find(u8, root, part) != null);
@@ -470,7 +588,7 @@ test "rust.host image packages name every library and refuse macro crates" {
     }
     try t.expect(!std.mem.eql(u8, &ids[0], &ids[1]));
     try t.expectEqualStrings("shared", std.fs.path.basename((try store.image(a, &units, 1, @splat(2))).reads[0]));
-    try builder.materialize(a, &units, 1, work, &.{ null, null });
+    try builder.materialize(a, &units, 1, work, &.{ null, null }, &.{});
     try tmp.dir.access(t.io, "work/script/shared/configure.rs", .{});
     try t.expect(std.mem.find(u8, try tmp.dir.readFileAlloc(t.io, "work/script/package/entry.rs", a, .limited(4096)), "mod configure;\nfn part() {}\nfn main") != null);
     try tmp.dir.writeFile(t.io, .{ .sub_path = "app/entry.rs", .data = "" });
@@ -486,7 +604,7 @@ test "rust.host image packages name every library and refuse macro crates" {
         .{ "mod other; fn main() {}", true, true },
     }) |case| {
         try tmp.dir.writeFile(t.io, .{ .sub_path = "app/entry.rs", .data = case[0] });
-        try builder.materialize(a, &units, 1, work, &.{ null, null });
+        try builder.materialize(a, &units, 1, work, &.{ null, null }, &.{});
         const text = try tmp.dir.readFileAlloc(t.io, "work/Cargo.toml", a, .limited(4096));
         try t.expectEqual(case[1], std.mem.find(u8, text, "name = \"app\"") != null);
         try t.expectEqual(case[2], std.mem.find(u8, text, "\"x\" = []") != null);
@@ -495,26 +613,47 @@ test "rust.host image packages name every library and refuse macro crates" {
     // A library whose own script ran gets a script that repeats what it printed.
     units[0].build_script = 2;
     try tmp.dir.createDirPath(t.io, "ran");
+    try tmp.dir.createDirPath(t.io, "wrote/sub");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "wrote/sub/g.rs", .data = "made" });
     const empty = try join(a, &.{ base, "ran" });
     for ([_]struct { []const host.directives.Directive, S, anyerror!S }{
         .{ &.{ .{ .cfg = "k=\"v\"" }, .{ .warning = "w" }, .{ .env = .{ .name = "V", .value = "a\\b" } } }, empty, "fn main() {\n    println!(\"{}\", \"cargo:rustc-cfg=k=\\\"v\\\"\");\n    println!(\"{}\", \"cargo:rustc-env=V=a\\\\b\");\n}\n" },
         .{ &.{.{ .link_lib = "z" }}, empty, error.BuildScriptDependencyLinks },
-        .{ &.{}, base, error.BuildScriptDependencyWroteFiles },
+        .{ &.{}, try join(a, &.{ base, "wrote" }), "fn main() {\n    let out = std::path::PathBuf::from(std::env::var_os(\"OUT_DIR\").unwrap());\n    let file = out.join(\"sub/g.rs\");\n    std::fs::create_dir_all(file.parent().unwrap()).unwrap();\n    std::fs::write(file, include_bytes!(\"files/0\")).unwrap();\n}\n" },
     }) |case| {
         const outputs = [_]?host.Output{ null, null, .{ .digest = @splat(0), .out_dir = case[1], .ordered = case[0], .stderr = "", .stdout = "" } };
-        const made_now = builder.materialize(a, &units, 1, work, &outputs);
+        const made_now = builder.materialize(a, &units, 1, work, &outputs, &.{});
         if (case[2]) |text| {
             try made_now;
             try t.expectEqualStrings(text, try tmp.dir.readFileAlloc(t.io, "work/unit0/outputs.rs", a, .limited(4096)));
             try t.expect(std.mem.find(u8, try tmp.dir.readFileAlloc(t.io, "work/unit0/Cargo.toml", a, .limited(4096)), "build = \"outputs.rs\"") != null);
         } else |err| try t.expectError(err, made_now);
     }
-    try t.expectError(error.MissingBuildScriptOutput, builder.materialize(a, &units, 1, work, &.{ null, null, null }));
+    try t.expectError(error.MissingBuildScriptOutput, builder.materialize(a, &units, 1, work, &.{ null, null, null }, &.{}));
     units[0].build_script = null;
+    // A macro crate becomes a program of its own and leaves the script's package.
     units[0].target.kind = .proc_macro;
-    try t.expectError(error.BuildScriptUsesMacroCrate, builder.materialize(a, &units, 1, work, &.{ null, null }));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "tool/entry.rs", .data = "#[proc_macro] pub fn m(i: S) -> S { i }" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/entry.rs", .data = "fn main() {}" });
+    for ([_]struct { usize, S, S, bool }{
+        .{ 1, "Cargo.toml", "dependencies", false },
+        .{ 0, "Cargo.toml", "[dependencies.macros]\npackage = \"a-tool\"\npath = \"unit0\"", true },
+        .{ 0, "main.rs", "macros::r#m", true },
+        .{ 0, "unit0/outputs.rs", "cargo:rustc-cfg=proc_macro", true },
+        .{ 0, "unit0/package/entry.rs", "extern crate proc_macro;", true },
+    }) |case| {
+        try tmp.dir.deleteTree(t.io, "work");
+        try builder.materialize(a, &units, case[0], work, &.{ null, null }, &.{});
+        const text = try tmp.dir.readFileAlloc(t.io, try join(a, &.{ "work", case[1] }), a, .limited(16384));
+        try t.expectEqual(case[3], std.mem.find(u8, text, case[2]) != null);
+    }
+    var user = tool;
+    user.dependencies = script.dependencies;
+    units[1].dependencies = &.{.{ .extern_name = "user", .unit = 1 }};
+    try t.expectError(error.BuildScriptUsesMacroCrate, builder.materialize(a, &.{ units[0], user, units[1] }, 2, work, &.{ null, null, null }, &.{}));
+    units[1].dependencies = script.dependencies;
     units[0] = tool;
     try tmp.dir.writeFile(t.io, .{ .sub_path = "app/entry.rs", .data = "env!(\"CARGO_PKG_AUTHORS\")" });
-    try t.expectError(error.UnsupportedScriptVariable, builder.materialize(a, &units, 1, work, &.{ null, null }));
+    try t.expectError(error.UnsupportedScriptVariable, builder.materialize(a, &units, 1, work, &.{ null, null }, &.{}));
     try t.expect(try Store.open(a, t.io, base) == null);
 }

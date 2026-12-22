@@ -1,7 +1,6 @@
 const ids = @import("../../ids.zig");
 const ty = @import("../../types/ty.zig");
 const solver = @import("../../types/solve/root.zig");
-const T = ty.Term;
 const Def = ids.Def;
 
 test "rust.body method forwarding through fields" {
@@ -40,6 +39,9 @@ test "rust.body method forwarding through fields" {
         .{ fixed ++ "const fn g<T:[const] B>(x:&T){always(x)}", .unsatisfied_bound },
         .{ fixed ++ "fn g<T:const B>(x:&T){always(x)}", null },
         .{ fixed ++ "fn g<T:B>(x:&T){x.a()}", null },
+        // A constant inside a constant still knows the function's bounds.
+        .{ fixed ++ "fn g<T:const B>(x:&T){const{const{const fn h<U:B>()->u8{0} h::<T>()}};}", null },
+        .{ fixed ++ "fn g<T>(x:&T){const{const{const fn h<U:B>()->u8{0} h::<T>()}};}", .unsatisfied_bound },
         .{ copied ++ "fn g(x:C<It<'_>>){other(x)}", .unsatisfied_bound },
         .{ special ++ "fn g(x:&u8)->u16{x.n()}", null },
         .{ special ++ "fn g(x:&u8)->u8{x.n()}", .mismatched_types },
