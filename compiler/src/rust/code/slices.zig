@@ -16,10 +16,10 @@ const Slot = places.Slot;
 /// What a pointer carries beside its address.
 pub fn meta(ts: ty.Types, table: ?*const records.Table, whole: ty.Ty) !@import("../layout/mod.zig").Metadata {
     const t = ts.bare(whole);
-    const p = ts.bare(switch (ts.get(t)) {
+    const p = switch (ts.get(t)) {
         inline .ptr, .ref => |r| r.ty,
         else => return .none,
-    });
+    };
     return switch (ts.tag(p)) {
         .prim => if (p == ty.Ty.prim(.str)) .length else .none,
         .slice => .length,

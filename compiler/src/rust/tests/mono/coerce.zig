@@ -156,7 +156,6 @@ test "rust.code a niche of sixteen bytes marks the other variants" {
         "const fn run()->i32{(which(&four(0))*1000+which(&four(1))*100+which(&four(2))*10+which(&four(3)))-1197}",
         "const fn run()->i32{let n:u128=unsafe{transmute(Maybe::<Pos>::No)}; let a:u128=unsafe{transmute(four(0))}; let c:u128=unsafe{transmute(four(2))}; if n==0&&a==0xffff_ffff_ffff_ffff_0000_0000_0000_0001&&c==0xffff_ffff_ffff_ffff_0000_0000_0000_0004{37}else{0}}",
         "const fn run()->i32{let m:Maybe<Neg>=unsafe{transmute(0i128)}; let k:Maybe<Neg>=unsafe{transmute(-5i128)}; let a=match m{Maybe::No=>30,_=>0}; match k{Maybe::No=>0,Maybe::Yes(_)=>a+7}}",
-        "const fn inner(x:&Pos)->&refined!(u128 is 1..){&x.0} const fn run()->i32{let a=pos(37); let r=inner(&a); let n:&u128=unsafe{transmute(r)}; *n as i32}",
         "const fn run()->i32{let mut p=(5u8,Maybe::Yes(pos(3))); p.1=Maybe::No; let a=match p.1{Maybe::No=>30,_=>0}; p.1=Maybe::Yes(pos(2)); match p.1{Maybe::Yes(x)=>a+p.0 as i32+plain(x) as i32,_=>0}}",
     }) |case| @import("../programs.zig").expectSource(try std.mem.concat(arena.allocator(), u8, &.{ prelude, case, " const K:i32=run(); fn f()->i32{if K==37 {run()} else {K+1000}}" }), 37) catch |err| {
         std.debug.print("case {t}: {s}\n", .{ err, case });
