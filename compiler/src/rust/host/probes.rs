@@ -306,3 +306,15 @@ pub fn f(x: u8) -> u8 { if x == 1 { panic!("a") } if x == 2 { unreachable!() } i
 pub const fn f(x: usize) { assert!(x > 1); assert!(x > 2, "c"); } const _: () = assert!(core::mem::size_of::<u8>() == 1);
 //# feature_of_a_module_file
 #![allow(stable_features)] #![feature(alloc_ffi)] pub fn f() {}
+//# extern_types
+extern "C" { type T; }
+//# foreign_static
+unsafe extern "C" { pub static S: u8; }
+//# foreign_fn
+unsafe extern "C" { pub fn f(x: u8) -> u8; } pub fn g() -> u8 { unsafe { f(1) } }
+//# item_outside_trait
+pub trait T { fn a(); } impl T for u8 { fn a() {} fn b() {} }
+//# type_outside_trait
+pub trait T {} impl T for u8 { type B = u8; }
+//# const_outside_trait
+pub trait T {} impl T for u8 { const B: u8 = 1; }
