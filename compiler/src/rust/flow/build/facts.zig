@@ -399,20 +399,22 @@ pub fn indirect(s: anytype, callee: hir.Expr, args: hir.Range(hir.Expr), res: ty
     const item = res.item;
     const ft = try s.ts.make(.{ .fn_def = .{ .def = item.def, .args = item.args } });
     const method: g.Operand = .{ .constant = .{ .ty = ft, .value = .zero_sized } };
+    // The callee's type cannot tell: an instance knows which closure a parameter stands for.
     const receiver = s.ts.get(s.result(callee));
-    if (receiver == .closure or (receiver == .ref and s.ts.tag(receiver.ref.ty) == .closure))
+    const value = if (receiver == .ref) s.ts.get(receiver.ref.ty) else receiver;
+    if (value == .closure and value.closure.def == item.def)
         return .{ method, try operands(s, args, callee) };
     const at = std.math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
     _ = try s.operands.addManyAsSlice(s.a, 2);
     const self = try s.operand(callee);
     const input = s.ts.items(item.args)[1].term();
-    const value: g.Operand = if (input == ty.Ty.unit) .{ .constant = .{ .ty = .unit, .value = .zero_sized } } else blk: {
+    const packed_args: g.Operand = if (input == ty.Ty.unit) .{ .constant = .{ .ty = .unit, .value = .zero_sized } } else blk: {
         const fields = try operands(s, args, null);
         const tuple = try s.temp(input, o);
         try s.assign(tuple, .{ .aggregate = .{ .kind = .tuple, .fields = fields } }, o);
         break :blk try s.read(input, tuple);
     };
-    s.operands.items[at..][0..2].* = .{ self, value };
+    s.operands.items[at..][0..2].* = .{ self, packed_args };
     return .{ method, .{ .start = at, .len = 2 } };
 }
 

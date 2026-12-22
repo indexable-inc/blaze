@@ -96,7 +96,7 @@ pub const Frame = struct {
             else => return error.GapPointerType,
         };
         if (slices.fat(self.ts, self.table, t)) return elem;
-        if ((self.ts.tag(elem) == .tuple and elem != ty.Ty.unit) or self.ts.tag(elem) == .adt) {
+        if ((self.ts.tag(elem) == .tuple and elem != ty.Ty.unit) or records.nominal(self.ts, elem)) {
             try @import("places.zig").thinWith(self.ts, t, self.table);
             return elem;
         }
@@ -113,7 +113,7 @@ pub const Frame = struct {
     }
 
     pub fn shape(self: *Frame, t: ty.Ty) !Shape {
-        if (self.ts.tag(t) == .adt) {
+        if (records.nominal(self.ts, t)) {
             const rec = try records.lookup(self.table, t);
             if (rec.emptyRecord()) return .{ .size = 0, .alignment = rec.info.alignment };
             if (rec.enumeration) |e| return .{ .size = e.info.size, .alignment = e.info.alignment };
@@ -176,7 +176,7 @@ pub const Frame = struct {
                 slot.address = try self.mem.readPointer(slot.address, 8);
             },
             .field => |f| {
-                if (self.ts.tag(slot.t) == .adt) {
+                if (records.nominal(self.ts, slot.t)) {
                     const rec = try records.lookup(self.table, slot.t);
                     if (rec.enumeration) |e| {
                         slot.address = try self.mem.offset(slot.address, @intCast(try e.fieldOffset(slot.variant, f)));
@@ -292,7 +292,7 @@ pub const Frame = struct {
                 .constant => |c| {
                     if (c.value == .static or c.value == .bytes) return self.loaded.assign(self, dst, c);
                     if (self.ts.tag(dst.t) != .prim and try constants.find(self.loaded.pool, c) != null) return self.loaded.assign(self, dst, c);
-                    if (self.ts.tag(dst.t) == .adt and (try records.lookup(self.table, dst.t)).emptyRecord()) {
+                    if (records.nominal(self.ts, dst.t) and (try records.lookup(self.table, dst.t)).emptyRecord()) {
                         if (c.ty != dst.t or c.value != .zero_sized) return error.InvalidRecord;
                         return;
                     }
@@ -404,7 +404,7 @@ pub const Frame = struct {
             .discriminant => |src| try self.write(dst, try enums.evalDiscriminant(self, try self.place(src))),
             .aggregate => |ag| {
                 if (ag.kind == .tuple) return records.evalTuple(self, dst, ag.fields);
-                if (ag.kind == .adt) return records.evalAggregate(self, dst, ag);
+                if (ag.kind == .adt or ag.kind == .closure) return records.evalAggregate(self, dst, ag);
                 if (ag.kind == .raw_ptr) return slices.evalRaw(self, dst, ag);
                 if (ag.kind != .array) return error.GapAggregate;
                 const arr = try self.array(dst.t);

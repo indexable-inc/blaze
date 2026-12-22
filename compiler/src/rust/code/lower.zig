@@ -259,7 +259,7 @@ pub const Context = struct {
         const dest = try c.slot(p);
         const b = c.b;
         if (r == .cast and (r.cast.kind == .transmute or r.cast.kind == .witness)) return values.transmute(c, dest, r.cast.value);
-        if (c.ts.tag(dest.t) == .adt) return records_api.assign(c, dest, r);
+        if (records_api.nominal(c.ts, dest.t)) return records_api.assign(c, dest, r);
         if (c.ts.tag(dest.t) == .array) return arrays.assign(c, dest, r);
         if (dest.t != ty.Ty.unit and c.ts.tag(dest.t) == .tuple and r == .use) {
             if (try c.operandType(r.use) != dest.t) return error.InvalidAssignment;
@@ -303,10 +303,10 @@ pub const Context = struct {
             if (r != .use or try c.operandType(r.use) != dest.t) return error.InvalidFunctionItem;
             return calls.checkItem(r.use);
         }
-        if (dest.t == ty.Ty.unit) {
+        if (values.empty(dest.t)) {
             switch (r) {
                 .aggregate => |ag| if (ag.kind == .tuple and ag.fields.len == 0) return,
-                .use => |v| if (v == .constant and v.constant.value == .zero_sized and v.constant.ty == ty.Ty.unit) return,
+                .use => |v| return if (try c.operandType(v) != dest.t) error.InvalidAssignment,
                 else => {},
             }
             return error.GapUnitValue;
@@ -352,7 +352,7 @@ pub const Context = struct {
                         try places.thinWith(c.ts, item, c.records);
                         break :blk_ptr layout.primitive(.usize);
                     },
-                    .adt, .tuple => (try records_api.lookup(c.records, item)).info,
+                    .adt, .closure, .tuple => (try records_api.lookup(c.records, item)).info,
                     .array => try arrays.shape(c.ts, c.records, item),
                     else => return error.GapLayoutQuery,
                 };

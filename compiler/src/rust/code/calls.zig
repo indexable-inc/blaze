@@ -38,7 +38,7 @@ pub const Entry = struct {
     pub fn finish(e: Entry, c: *Context) !void {
         if (c.body.locals[0].ty == ty.Ty.never) return error.ReturnFromNever;
         const result = c.body.locals[0].ty;
-        if (e.c_abi and c.ts.tag(result) == .adt) {
+        if (e.c_abi and records_api.nominal(c.ts, result)) {
             const rec = try records_api.lookup(c.records, result);
             if (rec.fields.len == 1 and rec.compact()) return c.b.ret(try c.read(0));
             if (rec.compact() and e.result == null) return c.b.ret(try floats.bits(c.b, try rec.combine(c, .{ .lo = try c.read(0), .hi = try c.read(1) }), c.b.ret_type));
@@ -62,7 +62,7 @@ pub const Entry = struct {
 
 /// Puts one register or stack slot of a C value into its local.
 fn receive(c: *Context, dest: places.Slot, v: V) !void {
-    if (c.ts.tag(dest.t) == .adt) return (try records_api.lookup(c.records, dest.t)).split(c, dest, try floats.bits(c.b, v, .u64));
+    if (records_api.nominal(c.ts, dest.t)) return (try records_api.lookup(c.records, dest.t)).split(c, dest, try floats.bits(c.b, v, .u64));
     if (floats.kind(dest.t)) |f| return c.write(dest.id, try floats.bits(c.b, v, f));
     // The upper bits of a narrow argument are the caller's garbage.
     const word = try floats.bits(c.b, v, .u64);
@@ -156,7 +156,7 @@ pub fn parameters(c: *Context, plan: *const Plan) !Entry {
                 try values.put(c, dest, .{ .memory = v });
                 continue;
             }
-            if (c.ts.tag(local.ty) != .adt or n != 1) {
+            if (!records_api.nominal(c.ts, local.ty) or n != 1) {
                 if (floats.kind(local.ty)) |ft| v = try floats.bits(c.b, v, ft) else if (n == 1 and !places.pointer(c.ts, local.ty)) v = try (try Integer.of(c.ts, local.ty)).narrow(c.b, try floats.bits(c.b, v, .u64));
             }
             try c.write(@intCast(dest.id + j), v);
@@ -184,7 +184,7 @@ const Out = struct {
             try arrays.copyBytes(c, temp, value.memory, info.size);
             return o.address(b, passed.pointer, temp);
         }
-        const adt = c.ts.tag(item) == .adt;
+        const adt = records_api.nominal(c.ts, item);
         const pair: Pair = switch (value) {
             .pair => |p| p,
             .word => |v| .{ .lo = v, .hi = ssa.NONE },
@@ -356,9 +356,9 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
     if (pair_slot != ssa.NONE) {
         const pair = Pair{ .lo = try b.load64(pair_slot, 0), .hi = try b.load64(pair_slot, 8) };
         try values.put(c, dest, .{ .pair = pair });
-    } else if (is_c and !plan.indirect and c.ts.tag(dest.t) == .adt) {
+    } else if (is_c and !plan.indirect and records_api.nominal(c.ts, dest.t)) {
         try (try records_api.lookup(c.records, dest.t)).split(c, dest, try floats.bits(b, v, .u64));
-    } else if (plan.result == 1 and !plan.indirect and c.ts.tag(dest.t) == .adt) {
+    } else if (plan.result == 1 and !plan.indirect and records_api.nominal(c.ts, dest.t)) {
         try values.put(c, dest, .{ .word = v });
     } else if (plan.result == 1 and !plan.indirect) {
         const bits = if (floats.kind(dest.t)) |ft| try floats.bits(b, v, ft) else if (is_c and !places.pointer(c.ts, dest.t)) try (try Integer.of(c.ts, dest.t)).narrow(b, v) else v;

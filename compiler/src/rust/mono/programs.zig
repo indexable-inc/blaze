@@ -30,6 +30,10 @@ pub const packaged = [_]Packaged{
     \\    0
     \\}
     },
+    .{ .package = "either-1.15.0", .extern_name = "either", .body =
+    \\use either::Either;
+    \\fn run() -> i32 { let a: Either<i32, u8> = Either::Left(4); let b: Either<i32, u8> = Either::Right(9); put(a.is_left() as i32); put(a.either(|x| x, |y| y as i32 * 2)); put(b.either(|x| x, |y| y as i32 * 2)); put(b.flip().left_or(0) as i32); 0 }
+    },
 };
 
 /// Std is linked, but only what `main` reaches becomes code.
