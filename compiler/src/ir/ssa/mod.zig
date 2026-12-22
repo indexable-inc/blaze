@@ -248,6 +248,7 @@ pub const Function = struct {
 pub const VtableEntry = struct { rodata_offset: u32, callee: FnId };
 
 /// An external symbol is spelled `library!name`, or `name` for the platform's own libraries.
+/// A name that has a `!` itself is spelled `!name`.
 /// `?` at the end marks one that may be absent: its address is then zero.
 /// Both are part of the spelling so that interning, cache keys and images cannot lose it.
 pub const Import = struct {
@@ -260,14 +261,21 @@ pub const Import = struct {
         if (text.len == 0 or std.mem.findScalar(u8, text, 0) != null) return error.InvalidSymbol;
         const weak = text.len != symbol.len;
         const at = std.mem.findScalar(u8, text, '!') orelse return .{ .name = text, .weak = weak };
-        if (at == 0 or at + 1 == text.len) return error.InvalidSymbol;
-        return .{ .library = text[0..at], .name = text[at + 1 ..], .weak = weak };
+        if (at + 1 == text.len) return error.InvalidSymbol;
+        return .{ .library = if (at == 0) null else text[0..at], .name = text[at + 1 ..], .weak = weak };
     }
 
     /// A bare name stands for a library that nobody found. Code can call it, and no macOS image can load it.
     pub fn found(i: Import) bool {
         return if (i.library) |path| std.mem.findScalar(u8, path, '/') != null else true;
     }
+};
+
+/// An address this many bytes after an import. No loader's record of one holds more than an `i32`.
+pub const ImportAddress = struct {
+    /// Indexes `Module.extern_syms`.
+    sym: u32,
+    distance: i32 = 0,
 };
 
 /// An eight-byte slot in `globals` that holds the address of module data, of a function or of an import.
@@ -278,8 +286,7 @@ pub const DataPointer = struct {
         rodata: u32,
         global: u32,
         function: FnId,
-        /// Indexes `Module.extern_syms`.
-        external: u32,
+        external: ImportAddress,
     },
     /// The vtables that code can read through this address. Pruning keeps their functions.
     tables: struct { offset: u32 = 0, len: u32 = 0 } = .{},
@@ -332,7 +339,7 @@ pub const Section = struct {
     }
 
     /// Mach-O's numbers.
-    pub const Kind = enum(u8) { regular = 0, cstring_literals = 2, @"4byte_literals" = 3, @"8byte_literals" = 4, literal_pointers = 5, @"16byte_literals" = 14, coalesced = 11 };
+    pub const Kind = enum(u8) { regular = 0, cstring_literals = 2, @"4byte_literals" = 3, @"8byte_literals" = 4, literal_pointers = 5, mod_term_funcs = 10, @"16byte_literals" = 14, coalesced = 11 };
 };
 
 /// What each thread's copy of a thread-local starts as.
@@ -491,7 +498,7 @@ pub const Module = struct {
             .global => |offset| if (offset > self.globals.items.len) return error.InvalidDataPointer,
             // Data comes before the functions it names. `validateModule` checks them.
             .function => |id| if (id == NONE) return error.InvalidDataPointer,
-            .external => |sym| if (sym >= self.extern_syms.items.len) return error.InvalidDataPointer,
+            .external => |to| if (to.sym >= self.extern_syms.items.len) return error.InvalidDataPointer,
         }
         try self.data_pointers.append(allocator, pointer);
     }

@@ -123,7 +123,7 @@ pub const CompiledModule = struct {
         for (pointers, module.data_pointers.items) |*to, from| to.* = .{ .at = from.at, .target = switch (from.target) {
             .rodata => |offset| .{ .image = @intCast(rodata_at + offset) },
             .global => |offset| .{ .global = offset },
-            .external => |sym| .{ .external = sym },
+            .external => |place| .{ .external = place },
             .function => |id| .{ .image = if (id < self.fn_byte_offsets.items.len) self.fn_byte_offsets.items[id] else return error.InvalidFunctionReference },
         } };
     }

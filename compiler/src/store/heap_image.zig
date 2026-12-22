@@ -512,6 +512,8 @@ pub fn Image(comptime T: type, comptime Errors: type, comptime layer: comptime_i
         }
 
         pub fn close(self: @This()) void {
+            // `open` makes none there.
+            if (builtin.os.tag == .windows) return;
             std.posix.munmap(self.memory);
         }
 

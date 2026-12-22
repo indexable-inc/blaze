@@ -34,11 +34,13 @@ const Shape = struct {
     }
 };
 
-/// Whether the type can still become an integer. Only a bound, which is asked first, can make a parameter one.
+/// Whether the type can still become an integer. Only a bound, which is asked first, can make a parameter or
+/// an opaque type one.
 fn open(ts: ty.Types, t: ty.Term) bool {
     return switch (ts.get(t)) {
         .infer => true,
-        .alias => |x| x.kind == .opaque_ or ts.flags(t).has_infer,
+        // Outside its own function, where a variable stands for it, an opaque type has its bounds only.
+        .alias => |x| x.kind != .opaque_ and ts.flags(t).has_infer,
         else => false,
     };
 }

@@ -131,6 +131,8 @@ const prelude = mono.closure_fixture[0..std.mem.indexOf(u8, mono.closure_fixture
     \\
 ;
 
+const contextual = "#[blaze::drop_with] trait With<C>{#[blaze::consumes] fn end(self,c:C);} struct H(*mut i32); impl Dispose for H{fn drop(&mut self){log(self.0,5)}} #[blaze::linear] struct Buf(i32); impl With<&mut H> for Buf{fn end(self,h:&mut H){let Buf(n)=self; log(h.0,n)}} fn eat(_h:H){} fn step(p:*mut i32,i:i32){log(p,i); if i==2 {raise()}} ";
+
 test "rust.code a panic runs the cleanups on its way to the frame that catches it" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -159,6 +161,9 @@ test "rust.code a panic runs the cleanups on its way to the frame that catches i
         .{ "extern \"C\" fn wall(p:*mut i32){let a=D(p,1); raise();} fn run(p:*mut i32){wall(p)}", error.Stopped },
         // One catch inside another.
         .{ "fn inner(p:*mut i32){let a=D(p,2); raise()} fn run(p:*mut i32){let a=D(p,1); if unsafe{catch_unwind(inner,p,keep)} {log(p,3)} raise()}", 1000231 },
+        // A value that a binding ends is ended by the panics that find it, and by no other. Only blaze has these.
+        .{ contextual ++ "fn run(p:*mut i32){let mut h=H(p); let b=Buf(4); step(p,2); b.end(&mut h); eat(h); step(p,1);}", 1000245 },
+        .{ contextual ++ "fn run(p:*mut i32){let mut h=H(p); let b=Buf(4); step(p,1); b.end(&mut h); eat(h); step(p,2);}", 1001452 },
     }) |case| for ([_]bool{ false, true }) |optimized| {
         run(a, case[0], case[1], optimized) catch |err| {
             std.debug.print("{t}, optimized {}: {s}\n", .{ err, optimized, case[0] });
@@ -166,6 +171,7 @@ test "rust.code a panic runs the cleanups on its way to the frame that catches i
         };
     };
     try std.testing.expectEqual(0, failed);
+    if (!no_runtime) try @import("../flow/drops/audit.zig").expect(.{ .drop_with = 4 });
 }
 
 fn run(a: std.mem.Allocator, case: []const u8, want: Machine.Error!i32, optimized: bool) !void {
@@ -174,7 +180,11 @@ fn run(a: std.mem.Allocator, case: []const u8, want: Machine.Error!i32, optimize
     var product: mono.Product = .{ .cfg = &.{.{ .key = "panic", .value = "unwind" }} };
     errdefer std.debug.print("fault {?s}\n", .{product.fault});
     const compiled = compile.single(a, try std.mem.concat(a, u8, &.{ prelude, case, entry }), null, &product);
-    if (no_runtime) return std.testing.expectError(error.GapUnwindRuntime, compiled);
+    if (no_runtime) {
+        // How many bodies came before the refusal does not matter.
+        @import("../flow/drops/audit.zig").allow(.drop_with);
+        return std.testing.expectError(error.GapUnwindRuntime, compiled);
+    }
     try compiled;
     try opt.validateModule(a, &product.module);
     if (optimized) {

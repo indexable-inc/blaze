@@ -17,6 +17,7 @@ pub const Growing = struct {
 
     /// `expected` is what the file will hold, if known: growing past it maps all of it again.
     pub fn init(io: Io, dir: Io.Dir, path: []const u8, expected: usize) (Error || Io.Dir.CreateFileAtomicError)!Growing {
+        if (os == .windows) return error.NoPreallocation;
         var self: Growing = .{ .io = io, .atomic = try dir.createFileAtomic(io, path, .{ .replace = true, .permissions = .fromMode(0o600) }) };
         errdefer self.deinit();
         // The one it comes with is only for writing, which a mapping refuses.
@@ -33,7 +34,7 @@ pub const Growing = struct {
     }
 
     fn unmap(self: *Growing) void {
-        if (self.memory.len != 0) std.posix.munmap(self.memory);
+        if (os != .windows and self.memory.len != 0) std.posix.munmap(self.memory);
         self.memory = &.{};
     }
 
@@ -52,6 +53,7 @@ pub const Growing = struct {
     }
 
     fn reserve(self: *Growing, size: usize) Error!void {
+        if (os == .windows) return error.NoPreallocation;
         const old = self.memory.len;
         const new = std.mem.alignForward(usize, size, page);
         // Without its blocks, a full disk would end the process at a write to the memory.
@@ -63,6 +65,7 @@ pub const Growing = struct {
 
     /// Gives the file its name. A reader sees the old one or the whole new one, whatever ends this process or the machine.
     pub fn publish(self: *Growing) !void {
+        if (os == .windows) return error.NoPreallocation;
         // On Darwin a barrier does not take along what only the memory has.
         if (self.memory.len != 0) try std.posix.msync(self.memory, std.posix.MSF.ASYNC);
         self.unmap();

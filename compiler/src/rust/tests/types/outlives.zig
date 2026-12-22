@@ -49,7 +49,8 @@ test "rust.body outlives obligations are proved from types or handed to flow" {
         .{ .owed = 0, .source = "fn f(x:u8){deep::<u8>()} trait Tr{type O;type E;} struct Leaf<T>(T); impl<T:'static> Tr for Leaf<T>{type O=T;type E=u8;} struct Or<A,B>(A,B); impl<A:Tr,B:Tr<O=A::O,E=A::E>> Tr for Or<A,B>{type O=A::O;type E=A::E;} struct By<A>(A); trait Fit{} impl Fit for u8{} impl<A:Tr> Tr for By<A> where A::E:Fit{type O=A::O;type E=A::E;} type Two<A>=By<Or<By<A>,A>>; fn deep<T>() where Two<Two<Two<Two<Two<Two<Leaf<T>>>>>>>:Tr{}" },
         // A goal that waits for its type owes once, at its own place.
         .{ .owed = 1, .source = "fn f(x:&u8){let o=none(); any(get(&o)); put(&o,x)}" },
-        .{ .owed = 2, .source = "fn f(x:&u8){let o=none(); any(get(&o)); any(get(&o)); put(&o,x)}" },
+        // An equal one at another place shares that proof, and owes itself as a goal.
+        .{ .owed = 1, .source = "fn f(x:&u8){let o=none(); any(get(&o)); any(get(&o)); put(&o,x)}" },
         .{ .owed = 0, .source = "fn f(x:u8){let o=none(); any(get(&o)); put(&o,x)}" },
         // So does a dereference on the way to a member.
         .{ .owed = 1, .source = "fn f(x:Ptr<&u8>)->u8{x.a}" },
@@ -69,4 +70,19 @@ test "rust.body outlives obligations are proved from types or handed to flow" {
         .{ .owed = 1, .source = "fn f<'a>(x:&'a u8)->impl Show+'static{Mine(x)} struct Mine<'a>(&'a u8); impl<'a> Show for Mine<'a>{}" },
         .{ .owed = 1, .source = "fn f<'a>(x:&'a u8)->Own<impl Show+'static>{Own(Mine(x))} struct Mine<'a>(&'a u8); impl<'a> Show for Mine<'a>{}" },
     });
+}
+
+// rustc says the same of each. The two goals are equal but for a lifetime, and open until the last call.
+test "rust.body a goal that shares a proof still owes its own lifetimes" {
+    const decl = " #[lang=\"sized\"] trait Sized{} #[lang=\"copy\"] trait Copy{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} impl Copy for u8{} impl<T> Copy for &T{} trait Kind{} impl Kind for u8{} impl Kind for u16{} trait Any{} impl Any for u8{} impl<A:Kind,B:'static> Any for Duo<A,B>{} fn any<T:Any>(_:T){} struct Duo<A,B>(A,B); struct Cell<T>(*mut T); fn none<T>()->Cell<T>{loop{}} fn get<T>(_:&Cell<T>)->T{loop{}} fn put<T>(_:&Cell<T>,_:T){}";
+    inline for (.{
+        .{ true, "fn f(x:&'static u8,y:&'static u8){let o=none(); any(Duo(get(&o),x)); any(Duo(get(&o),y)); put(&o,1u8)}" },
+        .{ false, "fn f(x:&'static u8,y:&u8){let o=none(); any(Duo(get(&o),x)); any(Duo(get(&o),y)); put(&o,1u8)}" },
+        .{ false, "fn f(x:&u8,y:&'static u8){let o=none(); any(Duo(get(&o),x)); any(Duo(get(&o),y)); put(&o,1u8)}" },
+    }) |row| {
+        errdefer std.debug.print("{s}\n", .{row[1]});
+        try std.testing.expectEqual(row[0], try @import("../solve.zig").accepts(row[1] ++ decl));
+        // `flow` proves a call's bounds itself, and refuses a debt that it did not come across.
+        try std.testing.expectEqual(1, try @import("../solve.zig").goals(row[1] ++ decl));
+    }
 }

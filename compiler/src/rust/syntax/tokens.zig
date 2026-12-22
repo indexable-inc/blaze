@@ -88,6 +88,15 @@ pub const Tokens = struct {
         captured,
     };
 
+    pub const Wrap = enum(u2) {
+        /// It holds an operand together: the parser reads it.
+        syntax,
+        /// Only a matcher needs it. Syntax outside of a macro's arguments never has it.
+        forward,
+        /// It ends a statement, after which no `;` has to follow. A matcher sees through it as through `forward`.
+        statement,
+    };
+
     pub const Origin = struct {
         context: ids.Context,
         span: ids.Span,
@@ -97,8 +106,8 @@ pub const Tokens = struct {
         joint: bool = false,
         /// What `stringify!` knows of the space before the next token, of any kind.
         spacing: Spacing = .alone,
-        /// Invisible group required during matching but transparent in parsed output.
-        forward_only: bool = false,
+        /// What an `open_none` or `close_none` is for.
+        wrap: Wrap = .syntax,
         /// A `$crate`. A matcher does not take a written `crate` for it.
         dollar: bool = false,
         /// A `<` in a captured path or type, which starts arguments without a `::` before it, in an expression too.
@@ -174,7 +183,7 @@ pub const Tokens = struct {
                     .past = @intCast(x.span.token - runs.items[last].first),
                     .joint = x.joint,
                     .spacing = x.spacing,
-                    .forward_only = x.forward_only,
+                    .wrap = x.wrap,
                     .dollar = x.dollar,
                     .arguments = x.arguments,
                 };
@@ -196,7 +205,7 @@ pub const Tokens = struct {
                 x.span.token >= r.first and x.span.token - r.first <= std.math.maxInt(@FieldType(Word, "past"));
         }
     };
-    const Word = packed struct(u32) { run: u12, past: u14, joint: bool, spacing: Spacing, forward_only: bool, dollar: bool, arguments: bool };
+    const Word = packed struct(u32) { run: u12, past: u13, joint: bool, spacing: Spacing, wrap: Wrap, dollar: bool, arguments: bool };
     pub const Kept = struct {
         const most = 1 << 12;
         words: []const Word,
@@ -211,7 +220,7 @@ pub const Tokens = struct {
                 .edition = run.edition,
                 .joint = w.joint,
                 .spacing = w.spacing,
-                .forward_only = w.forward_only,
+                .wrap = w.wrap,
                 .dollar = w.dollar,
                 .arguments = w.arguments,
             };
@@ -256,7 +265,7 @@ test "rust.syntax kept origins are the ones that were made" {
             .edition = r.enumValue(ids.Edition),
             .joint = r.boolean(),
             .spacing = r.enumValue(Tokens.Spacing),
-            .forward_only = r.boolean(),
+            .wrap = r.enumValue(Tokens.Wrap),
             .dollar = r.boolean(),
             .arguments = r.boolean(),
         };

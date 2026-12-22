@@ -158,10 +158,8 @@ pub fn Context(comptime Q: type) type {
         operators: std.ArrayList(@import("operator.zig").Use) = .empty,
         defaults: std.ArrayList(T) = .empty,
         diverging: std.ArrayList(T) = .empty,
-        /// Operand and target types of pointer casts that inference has not closed.
-        casts: std.ArrayList(struct { T, T, h.Origin }) = .empty,
         /// Casts such as `f as _`, whose kind waits for a type that a later use gives.
-        late_casts: std.ArrayList(struct { value: E, source: T, target: T }) = .empty,
+        late_casts: std.ArrayList(struct { cast: E, value: E, source: T, target: T }) = .empty,
         loops: std.ArrayList(struct { label: E, ty: T, used: bool = false }) = .empty,
         failure: ?t.Fault = null,
         output: T = .err,
@@ -242,22 +240,6 @@ pub fn Context(comptime Q: type) type {
                 const x = c.table.shallow(v);
                 if (c.ts.get(x) == .infer) try c.table.bind(x, if (c.edition == .rust2024 or c.edition == .blaze) .never else .unit);
             }
-            // `&x as *const _` takes the operand's pointee unless a use chose another.
-            for (c.casts.items) |pair| {
-                const to = c.ts.get(c.table.shallow(pair[1])).ptr.ty;
-                const from = switch (c.ts.get(c.table.shallow(pair[0]))) {
-                    inline .ref, .ptr => |p| p.ty,
-                    else => continue,
-                };
-                // `&[] as *const [u8]` unsizes, so the elements are of one type. Two pointees
-                // that differ make another kind of cast, `&[] as *const u8` one to an element, which writeback judges.
-                const x = c.ts.get(c.table.shallow(from));
-                const y = c.ts.get(c.table.shallow(to));
-                const element = x == .array and y != .array and y != .slice and y != .infer;
-                // `&[] as *const Data` with an unsized `Data`: no array has such elements.
-                if (element and !try ops.knownThin(c, to)) return c.report(pair[2], .invalid_cast, c.table.shallow(pair[0]), c.table.shallow(pair[1]));
-                _ = if (element or y == .slice and x == .array) try types.relate.eq(&c.table, x.array.elem, if (y == .slice) y.slice.elem else to) else try types.relate.eq(&c.table, from, to);
-            }
             try c.lateCasts();
             try c.closeAll();
             try c.writeback();
@@ -284,7 +266,7 @@ pub fn Context(comptime Q: type) type {
                 const k = c.ts.get(to);
                 // Nothing coerces the operand after this, so a target named later would go unchecked.
                 if (k == .infer and k.infer.kind == .general) return c.fault(x.value, .type_annotations_needed, to, .err);
-                if (coerces(k)) _ = try castInto(c, x.value, from, to);
+                if (coerces(k)) _ = try castInto(c, x.value, from, to) else if (k == .ptr) try c.pointee(x.cast, from, to);
             }
             for (c.nested.items) |child| {
                 c.lend(child);
@@ -294,6 +276,22 @@ pub fn Context(comptime Q: type) type {
                 };
                 try child.lateCasts();
             }
+        }
+        /// `&x as *const _` takes the operand's pointee unless a use chose another.
+        fn pointee(c: *C, e: E, source: T, target: T) !void {
+            const to = c.ts.get(target).ptr.ty;
+            const from = switch (c.ts.get(source)) {
+                inline .ref, .ptr => |p| p.ty,
+                else => return,
+            };
+            // `&[] as *const [u8]` unsizes, so the elements are of one type. Two pointees
+            // that differ make another kind of cast, `&[] as *const u8` one to an element, which writeback judges.
+            const x = c.ts.get(c.table.shallow(from));
+            const y = c.ts.get(c.table.shallow(to));
+            const element = x == .array and y != .array and y != .slice and y != .infer;
+            // `&[] as *const Data` with an unsized `Data`: no array has such elements.
+            if (element and !try ops.knownThin(c, to)) return c.fault(e, .invalid_cast, source, target);
+            _ = if (element or y == .slice and x == .array) try types.relate.eq(&c.table, x.array.elem, if (y == .slice) y.slice.elem else to) else try types.relate.eq(&c.table, from, to);
         }
         /// Whether a cast to this type is always a coercion: `x.as_ref() as &str` says what `as_ref` gives.
         /// Such a cast is coerced once, where it is checked or in `lateCasts`; the end judges only the others.
@@ -345,6 +343,7 @@ pub fn Context(comptime Q: type) type {
         // numeric variables must see constraints from later uses in the parent.
         pub fn anonymous(c: *C, d: ids.Def, expected: ?T) anyerror!T {
             if (c.nesting >= 64) return error.NestedConstDepth;
+            c.q.whole(d);
             const b = try c.a.create(h.Body);
             b.* = try @import("../lower/mod.zig").lower(c.a, c.q.db.crates[d.crate], d, c.q.db.symbols);
             const child = try c.a.create(C);
@@ -363,7 +362,6 @@ pub fn Context(comptime Q: type) type {
             try calls.solve(child, false);
             try c.defaults.appendSlice(c.a, child.defaults.items);
             try c.diverging.appendSlice(c.a, child.diverging.items);
-            try c.casts.appendSlice(c.a, child.casts.items);
             try c.nested.append(c.a, child);
             return child.output;
         }
@@ -427,17 +425,31 @@ pub fn Context(comptime Q: type) type {
                 cl.yield_ty = try c.finish(cl.yield_ty);
                 cl.signature.sig = try c.finish(cl.signature.sig);
                 // What inference or an annotation made different is not what the bound says.
-                const named = try valued(c, try c.table.resolve(cl.signature.bound));
-                cl.signature.bound = if (try @import("../../types/fold.zig").erase(c.ts, named) == c.ts.get(cl.signature.sig).sig.tys) named else .no_args;
-                for (@constCast(cl.captures)) |*cap| {
-                    cap.ty = try c.finish(cap.ty);
-                    for (@constCast(cap.path)) |*step| if (step.* == .field) {
-                        step.field.ty = try c.finish(step.field.ty);
-                    };
+                // A variable that is solved later, or an impl's own lifetimes, bring region variables back.
+                const named = try types.fold.eraseFree(c.ts, try valued(c, try c.table.resolve(cl.signature.bound)));
+                var plain = c.ts.get(cl.signature.sig).sig.tys;
+                for (@constCast(cl.task)) |*task| {
+                    task.signature.sig = try c.finish(task.signature.sig);
+                    task.return_ty = try c.finish(task.return_ty);
+                    try c.captured(task.captures);
+                    // A bound on an async closure says what the future gives.
+                    const tys = try c.a.dupe(ty.Arg, c.ts.items(plain));
+                    tys[tys.len - 1] = .of(.ty, task.return_ty);
+                    plain = try c.ts.list(tys);
                 }
+                cl.signature.bound = if (try types.fold.erase(c.ts, named) == plain) named else .no_args;
+                try c.captured(cl.captures);
             }
             try ops.validate(c);
             try comptime_check.contained(c);
+        }
+        fn captured(c: *C, captures: []const t.Capture) !void {
+            for (@constCast(captures)) |*cap| {
+                cap.ty = try c.finish(cap.ty);
+                for (@constCast(cap.path)) |*step| if (step.* == .field) {
+                    step.field.ty = try c.finish(step.field.ty);
+                };
+            }
         }
         /// A bound can say `&<I as Iterator>::Item`, whose value can name the binder's lifetimes.
         fn valued(c: *C, bound: T) !T {
@@ -483,7 +495,10 @@ pub fn Context(comptime Q: type) type {
             }
         }
         pub fn written(c: *C, id: h.TyNode, on: @FieldType(t.Typed.Annotation, "on")) !T {
-            const raw = try c.lowered(id);
+            return c.noted(id, try c.lowered(id, null), on);
+        }
+        /// `raw` is what `id` was lowered to.
+        pub fn noted(c: *C, id: h.TyNode, raw: T, on: @FieldType(t.Typed.Annotation, "on")) !T {
             const v = c.ty_nodes[@backingInt(id)];
             if (c.ts.tag(raw) != .infer) try c.annotate(raw, on);
             // `<i32 as O>::X` names no lifetime, but its value can.
@@ -506,7 +521,8 @@ pub fn Context(comptime Q: type) type {
             return @import("../../items/lower.zig").lifetime(c.q, c.b.owner, &context, @fromBackingInt(@backingInt(token)));
         }
         /// The written type with its lifetimes. `ty_nodes` gets it without them.
-        pub fn lowered(c: *C, id: h.TyNode) !T {
+        /// With `bind`, each lifetime left out is the next one of a binder around the type, not an erased one.
+        pub fn lowered(c: *C, id: h.TyNode, bind: ?*u32) !T {
             const i = @backingInt(id);
             const place = c.b.ty_nodes[i].place;
 
@@ -515,6 +531,13 @@ pub fn Context(comptime Q: type) type {
                 return c.ty_nodes[i];
             }
             var context: @import("../../items/context.zig").Context = .{ .output = .re_erased, .holes = &c.table };
+            if (bind) |next| {
+                context.input = true;
+                context.regions = next.*;
+            }
+            defer if (bind) |next| {
+                next.* = context.regions;
+            };
             const saved = .{ c.q.expansion, c.q.types };
             defer c.q.expansion, c.q.types = saved;
             // A type with `_` in it lives in the body's interner.
@@ -589,15 +612,15 @@ pub fn Context(comptime Q: type) type {
                         const open = c.leaves(target);
                         const source = try c.hinted(x.value, if (own or open) null else target);
                         if (!open) return castInto(c, x.value, source, target);
-                        try c.late_casts.append(c.a, .{ .value = x.value, .source = source, .target = target });
+                        try c.late_casts.append(c.a, .{ .cast = e, .value = x.value, .source = source, .target = target });
                         return target;
                     }
                     const source = try c.expr(x.value, null);
                     const right = c.ts.get(c.table.shallow(target));
                     try ops.castLiteral(c, x.value, source, target);
                     const left = c.ts.get(c.table.shallow(source));
-                    if (right == .ptr and (c.ts.flags(target).has_infer or c.ts.flags(source).has_infer)) try c.casts.append(c.a, .{ source, target, c.b.expr_origins[@backingInt(e)] });
-                    if (left == .infer or right == .infer) try c.late_casts.append(c.a, .{ .value = x.value, .source = source, .target = target });
+                    const open = right == .ptr and (c.ts.flags(target).has_infer or c.ts.flags(source).has_infer);
+                    if (open or left == .infer or right == .infer) try c.late_casts.append(c.a, .{ .cast = e, .value = x.value, .source = source, .target = target });
                     return target;
                 },
                 .block => |x| {
@@ -798,7 +821,7 @@ fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anye
             .def => |item| item,
             .self_type, .self_constructor => |impl| blk: {
                 if (c.q.kind(impl) != .impl) return error.AbstractSelfRecord;
-                fixed = try types.fold.erase(c.ts, try c.q.typeOf(impl));
+                fixed = try associated.selfType(c, impl);
                 if (c.ts.tag(fixed.?) != .adt) return error.NonAdtSelfRecord;
                 try associated.given(c, e, try c.q.typeOf(impl));
                 break :blk c.ts.get(fixed.?).adt.def;

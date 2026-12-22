@@ -78,7 +78,7 @@ pub fn single(p: *P) E!t.Index {
     // A plain identifier might name a constant. Only resolution can decide.
     if (p.ident()) switch (p.peek(1)) {
         .colon_colon, .l_paren, .l_brace, .bang, .dot_dot, .dot_dot_eq, .dot_dot_dot => {},
-        else => return binding(p),
+        else => if (!paths.captured(p, 1)) return binding(p),
     };
     const omitted = p.tag() == .dot;
     const path = if (omitted) try paths.omitted(p) else try paths.path(p, .expr);

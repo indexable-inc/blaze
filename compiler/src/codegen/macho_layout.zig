@@ -215,9 +215,11 @@ pub const Imports = struct {
     /// Bytes of every symbol name and library path, with terminators.
     pool_size: u64,
 
-    pub const Error = error{ InvalidSymbol, ImageTooLarge, TooManyLibraries, TooManySections, UnsupportedLibrary, OutOfMemory };
+    pub const Error = error{ InvalidSymbol, ImageTooLarge, TooManyLibraries, TooManySections, UnsupportedSegment, UnsupportedLibrary, OutOfMemory };
 
     pub fn init(a: std.mem.Allocator, symbols: []const []const u8, initialized: bool, threads: ?ThreadSections, unwinds: bool, sections: []const ssa.Section) Error!Imports {
+        // The linker makes a segment for each other name, and `getsectiondata` finds sections by it.
+        for (sections) |s| if (s.len != 0 and !std.mem.eql(u8, s.segment, if (s.global) "__DATA" else "__TEXT")) return error.UnsupportedSegment;
         // The code starts on the second page.
         const commands = commandSize(symbols.len != 0, initialized, threads, unwinds, sections);
         if (commands > CS_PAGE_SIZE - mach_hdr_size) return error.TooManySections;
@@ -693,12 +695,20 @@ test "rust.code Mach-O imports name the library that holds each symbol" {
         try t.expectEqual(ordinal, value & 0x1ff);
         try t.expectEqualStrings("_shared", std.mem.sliceTo(names[value >> 9 ..], 0));
     }
+    // A name can have the mark that ends a library.
+    const odd = try ssa.Import.parse("!stop! now?");
+    try t.expect(odd.library == null and odd.weak);
+    try t.expectEqualStrings("stop! now", odd.name);
+    // One of the program's own segments, and a static that can change among the code.
+    for ([_][]const u8{ ".own", "__TEXT" }) |segment| {
+        try t.expectError(error.UnsupportedSegment, Imports.init(a, &.{}, true, null, false, &.{.{ .segment = segment, .name = "end", .global = true, .at = 0, .len = 8, .alignment = 8 }}));
+    }
     const long: [CS_PAGE_SIZE / 2]u8 = @splat('x');
     var buf: [3][]u8 = undefined;
     for (&buf, "abc") |*s, c| s.* = try std.fmt.allocPrint(a, "{c}/{s}!f", .{ c, long });
     defer for (buf) |s| a.free(s);
     try t.expectError(error.TooManyLibraries, Imports.init(a, &buf, false, null, false, &.{}));
-    for ([_][]const u8{ "", "?", "!f", "lib!", "lib!?", "a\x00b" }) |bad| try t.expectError(error.InvalidSymbol, Imports.init(a, &.{bad}, false, null, false, &.{}));
+    for ([_][]const u8{ "", "?", "!", "lib!", "lib!?", "a\x00b" }) |bad| try t.expectError(error.InvalidSymbol, Imports.init(a, &.{bad}, false, null, false, &.{}));
 }
 
 test "rust.code a library import runs in the JIT and in an executable" {
@@ -712,14 +722,15 @@ test "rust.code a library import runs in the JIT and in an executable" {
     defer b.deinit();
     b.switchToBlock(try b.createBlock());
     try b.sealBlock(0);
-    // Data holds two more addresses, and zero for a weak symbol that no library has.
-    const at = try m.addGlobal(a, &@as([24]u8, @splat(0)), 8);
-    for ([_][]const u8{ "/usr/lib/libz.1.dylib!compressBound", "/usr/lib/libz.1.dylib!compressBound?", "blaze_no_such_symbol?" }, 0..) |name, i| {
-        try m.addDataPointer(a, .{ .at = at + @as(u32, @intCast(i)) * 8, .target = .{ .external = try m.internExternSym(a, name) } });
+    // Data holds two more addresses, zero for a weak symbol that no library has, and an address before a symbol.
+    const at = try m.addGlobal(a, &@as([32]u8, @splat(0)), 8);
+    for ([_][]const u8{ "/usr/lib/libz.1.dylib!compressBound", "/usr/lib/libz.1.dylib!compressBound?", "blaze_no_such_symbol?", "/usr/lib/libz.1.dylib!compressBound" }, [_]i32{ 0, 0, 0, -300 }, 0..) |name, distance, i| {
+        try m.addDataPointer(a, .{ .at = at + @as(u32, @intCast(i)) * 8, .target = .{ .external = .{ .sym = try m.internExternSym(a, name), .distance = distance } } });
     }
     const slots = try b.globalAddr(at);
     var sum = try b.callIndirect(try b.externAddr(symbol), .u64, &.{try b.constU64(0)});
     for (0..2) |i| sum = try b.add(sum, try b.callIndirect(try b.load64(slots, @intCast(i * 8)), .u64, &.{try b.constU64(0)}));
+    sum = try b.add(sum, try b.sub(try b.load64(slots, 0), try b.load64(slots, 24)));
     try b.ret(try b.add(sum, try b.load64(slots, 16)));
     const id = try m.addFunction(a, try b.finish());
     var code = try @import("aarch64.zig").compileForTest(a, &m);
@@ -727,7 +738,7 @@ test "rust.code a library import runs in the JIT and in an executable" {
     var jit = try @import("jit.zig").JitArena.load(a, &code);
     defer jit.deinit();
     const run = try jit.getFn(*const fn () callconv(.c) u64, id);
-    try t.expectEqual(39, run());
+    try t.expectEqual(339, run());
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
@@ -738,7 +749,7 @@ test "rust.code a library import runs in the JIT and in an executable" {
     const result = try std.process.run(a, t.io, .{ .argv = &.{path} });
     defer a.free(result.stdout);
     defer a.free(result.stderr);
-    try t.expectEqual(std.process.Child.Term{ .exited = 39 }, result.term);
+    try t.expectEqual(std.process.Child.Term{ .exited = 339 % 256 }, result.term);
 }
 
 test "rust.code executables name the sections and functions of the program" {

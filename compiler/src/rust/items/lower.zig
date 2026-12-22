@@ -441,16 +441,21 @@ fn ofTrait(q: anytype, d: Def) bool {
     return q.kind(owner) == .trait or q.kind(owner) == .impl and q.node(owner).item_impl.trait != .none;
 }
 
-pub fn opaqueType(q: anytype, d: Def, c: *Context, target: Def) Error!ty.Ty {
-    const src = q.source(target);
-    const node = q.row(target).place.node;
+/// Whether an `impl Trait` in the header of `d`, without `use<..>`, names every lifetime in scope.
+pub fn capturesAll(q: anytype, d: Def, src: anytype, node: tree.Index) bool {
     const edition = src.tokens.editionAt(@backingInt(src.tree.token(node)));
     // The value of an alias or of an associated type may name each lifetime declared there, in every edition.
-    var all = edition == .rust2024 or edition == .blaze or switch (q.kind(d)) {
+    return edition == .rust2024 or edition == .blaze or switch (q.kind(d)) {
         .type_alias, .assoc_type => true,
         .assoc_fn => ofTrait(q, d),
         else => false,
     };
+}
+
+pub fn opaqueType(q: anytype, d: Def, c: *Context, target: Def) Error!ty.Ty {
+    const src = q.source(target);
+    const node = q.row(target).place.node;
+    var all = capturesAll(q, d, src, node);
     var set: Captures = .{};
     defer set.names.deinit(q.a);
     switch (src.tree.get(node)) {

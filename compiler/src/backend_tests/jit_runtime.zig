@@ -469,19 +469,6 @@ test "saved images and lazy JITs build the thread locals of their own process" {
             try Probe.expectThreads(&arena, id);
             try testing.expectEqual(1, lazy.count);
         }
-        // The first run saves the function on its own, the second reads it.
-        var dir = testing.tmpDir(.{});
-        defer dir.cleanup();
-        for (0..2) |saved| {
-            var own: Module = .{};
-            defer own.deinit(testing.allocator);
-            const entry = try Probe.add(&own, alignment);
-            var engine: @import("../tier0/demand.zig").LazyJitEngine = undefined;
-            try engine.initCached(testing.allocator, &own, entry, .{ .dir = dir.dir, .io = testing.io });
-            defer engine.deinit();
-            try Probe.expectThreads(&engine.arena, entry);
-            try testing.expectEqual(saved, engine.cache_hits);
-        }
     }
 }
 

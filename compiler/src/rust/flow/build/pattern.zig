@@ -109,7 +109,7 @@ const Subject = struct {
                     try look(s, l, self.t, self.where().?, o);
                 } else if (now) {
                     try s.initialize(p, value, o);
-                    if (s.binding == .look) try look(s, l, s.t.local_ty[@backingInt(l)], .of(s.map[@backingInt(l)].?), o);
+                    if (s.binding == .look) try look(s, l, s.t.local_ty[@backingInt(l)], .of(s.map.get(l).?), o);
                 }
                 if (clash) {
                     try self.bind(s, sub.?, mode, depth + 1);
@@ -828,21 +828,21 @@ fn guarded(s: anytype, subject: Subject, p: hir.Pat, guard: hir.Expr, fakes: *Fa
     const mode: Subject.Mode = .{ .tested = true, .declared = several };
     const body = try s.block();
     var own: []const g.Local = &.{};
-    var map: @TypeOf(s.map) = &.{};
+    var map: @TypeOf(s.map) = .empty;
     while (true) {
         const more = ways.next();
         const miss = if (more) try s.block() else no;
         const enter = try s.block();
         try subject.decide(s, p, enter, miss, 0);
         s.start(enter);
-        if (map.len != 0) {
+        if (map.count() != 0) {
             // What the guard declares, it declares again.
-            @memcpy(s.map, map);
+            s.map = try map.clone(s.a);
             for (own) |l| try s.live(l, o);
         } else if (several) {
             try declare(s, p, 0);
             own = try s.a.dupe(g.Local, s.active.items[mark..]);
-            map = try s.a.dupe(?g.Local, s.map);
+            map = try s.map.clone(s.a);
         }
         // A failed guard leaves the value whole, so it looks at what a binding will take where it is, and at a
         // reference to it through another, which allows no change.
@@ -1009,8 +1009,5 @@ pub fn letElse(s: anytype, p: hir.Pat, value: hir.Expr, other: hir.Expr, o: hir.
     const before = s.active.items.len;
     try subject.bind(s, p, .{ .tested = true }, 0);
     // The other temporaries end with the statement, before what comes after it.
-    const bindings = s.active.items[before..];
-    s.active.items.len = before;
-    try s.end(base, o);
-    for (bindings) |id| try s.activate(id, o);
+    try s.endBelow(before, base, o);
 }

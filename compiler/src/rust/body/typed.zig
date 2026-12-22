@@ -64,6 +64,11 @@ pub const Closure = struct {
     yield_ty: ty.Ty = .unit,
     resume_ty: ty.Ty = .unit,
     return_ty: ty.Ty = .unit,
+    /// Of an async closure: the future that a call of it returns, which has the same name. It captured
+    /// the arguments first and then what `taken` says.
+    task: []const Closure = &.{},
+    taken: []const @import("../types/query.zig").Coroutine.Taken = &.{},
+    lends: bool = false,
 
     /// Lets the solver call it.
     pub fn record(cl: Closure, table: *Table) !void {
@@ -71,9 +76,10 @@ pub const Closure = struct {
         const args = if (cl.captures.len <= short.len) short[0..cl.captures.len] else try table.a.alloc(ty.Arg, cl.captures.len);
         defer if (cl.captures.len > short.len) table.a.free(args);
         for (args, cl.captures) |*arg, cap| arg.* = .of(.ty, cap.ty);
-        try table.closures.put(table.a, cl.def, .{
+        try table.setClosure(cl.def, .{
             .kind = cl.kind,
             .known = cl.known,
+            .lends = cl.lends,
             .signature = .{ .regions = cl.signature.regions, .sig = cl.signature.sig, .constness = cl.signature.constness, .bound = cl.signature.bound, .has_self = false },
             .captures = try table.ts.list(args),
         });

@@ -14,12 +14,16 @@ const A = std.mem.Allocator;
 const Error = query.Error;
 pub const check = @import("check.zig");
 pub const cache = @import("../types/cache.zig");
+const reads_mod = @import("../types/reads.zig");
+const Reads = reads_mod.Reads;
 const Memo = @import("../types/solve/root.zig").Cache;
 
 /// The database over real crates; small tests bring a crate of their own.
 /// A definition's number leaves the crate this many.
 pub const most_crates = 1 << 11;
 pub const Fault = cache.Fault;
+/// After the topics of the cache, for `Reads`: the type that a use gives a constant argument.
+pub const expected_topic = cache.Table.width;
 pub const CrateDatabase = Database(@import("../names/crate.zig").Crate);
 
 pub fn Database(comptime Names: type) type {
@@ -28,14 +32,21 @@ pub fn Database(comptime Names: type) type {
         a: A,
         /// Backs what workers for programs above use while they compute.
         scratch: A,
-        /// The library this program is built on. It answers what is asked about its crates.
+        /// What this program is built on: the library, or its dependencies, which lie on the library. It answers what is
+        /// asked about its crates and those below.
         base: ?*DB = null,
+        /// Of dependencies: programs above ask it, so it keeps with an answer all faults that were met, like the library.
+        shared: bool = false,
         /// Workers that no program above uses now.
         idle: std.ArrayList(*Worker) = .empty,
         /// The records of instances that programs above share.
         instances: Instances = .{},
+        /// The layer between `base` and this program, if one has no database: see `mono/record.zig`.
+        common: ?*anyopaque = null,
         /// The library's faults that this program has reported. Under `lock`, as is `idle`.
         told: IdMap(Told, void) = .empty,
+        /// Whoever reads an answer that was refused reports its faults, whoever asked for it first, as for the library's.
+        replays: bool = false,
         lock: Lock = .{},
         crates: []const *const Names,
         symbols: *Symbols,
@@ -57,7 +68,7 @@ pub fn Database(comptime Names: type) type {
         obligations: bool = false,
 
         /// Whoever maps an image sets `scratch` and `above`.
-        pub const unsaved = .{ "base", "idle", "told", "lock", "above" };
+        pub const unsaved = .{ "base", "common", "idle", "told", "lock", "above" };
         /// `mono/record.zig` gives them their type.
         pub const Instances = struct {
             store: ?*anyopaque = null,
@@ -76,7 +87,7 @@ pub fn Database(comptime Names: type) type {
         /// With a base, `a` and `scratch` of the base serve threads of every program on it, until the last ends.
         pub fn initWithBase(a: A, scratch: A, symbols: *Symbols, global: *ty.Global, crates: []const *const Names, counts: []const usize, lanes: u32, base: ?*DB, above: ?*const Above) !DB {
             if (base) |b| {
-                if (!b.indexed or b.base != null or b.symbols != symbols or b.crates.len > crates.len or !std.mem.eql(*const Names, b.crates, crates[0..b.crates.len])) return error.InvalidLibraryIndex;
+                if (!b.indexed or (if (b.base) |x| x.base != null or !b.shared else false) or b.symbols != symbols or b.crates.len > crates.len or !std.mem.eql(*const Names, b.crates, crates[0..b.crates.len])) return error.InvalidLibraryIndex;
             }
             const offsets = try a.alloc(usize, counts.len);
             var total: usize = 0;
@@ -126,6 +137,16 @@ pub fn Database(comptime Names: type) type {
             return .{ .db = db, .a = a, .types = db.types, .lane = lane, .current = @fromBackingInt(0) };
         }
 
+        /// The database below that the crate of `d` belongs to, or this one.
+        pub fn homeOf(db: *DB, d: Def) *DB {
+            var at = db;
+            while (at.base) |b| : (at = b) if (d.crate >= b.crates.len) break;
+            return at;
+        }
+        pub fn hears(db: *const DB) bool {
+            return db.base == null or db.shared or db.replays;
+        }
+
         /// The place of a definition of this database's own among them.
         pub fn position(db: *const DB, d: Def) usize {
             return db.offsets[d.crate] + d.index - if (db.base) |b| b.definitions.len else 0;
@@ -153,6 +174,10 @@ pub fn Database(comptime Names: type) type {
             types: ty.Types,
             lane: u32,
             current: ids.Crate,
+            /// Set while this makes instances: the limit of the program's root. See `recursion.zig`.
+            program_limit: ?usize = null,
+            /// The most goals that were open at once, since who reads it cleared it.
+            deepest: usize = 0,
             query_scratch: ?A = null,
             faults: std.ArrayList(cache.Fault) = .empty,
             stack: std.ArrayList(cache.Step) = .empty,
@@ -170,13 +195,16 @@ pub fn Database(comptime Names: type) type {
             /// Of modules, for `effects.zig`.
             sans_io: IdMap(Def, bool) = .empty,
             memo: ?*Memo = null,
+            /// What the running questions read of the program's own crates, for a check that keeps it.
+            reads: ?*Reads = null,
             /// The worker of the library that this one's questions about it run on.
             lent: ?*Worker = null,
-            /// In a library's database: what the running questions met, new or reported before, in order.
+            /// In a database that hears: what the running questions met, new or reported before, in order.
             trail: std.ArrayList(cache.Fault) = .empty,
             /// Where the innermost question's part of `trail` starts.
             heard: usize = 0,
-            /// The fault behind the last refusal, also one that was reported before. Null when none is known.
+            /// The fault behind the last refusal, also one that was reported before: who reports it first is chance, so
+            /// `faults` does not say what a failure comes from. Null when none is known. Read it with `behind`.
             why: ?cache.Fault = null,
 
             pub fn reader(q: *Q) A.Error!*Worker {
@@ -212,7 +240,7 @@ pub fn Database(comptime Names: type) type {
                 try q.hear(&.{f});
             }
             pub fn hear(q: *Q, list: []const cache.Fault) A.Error!void {
-                if (q.db.base != null) return;
+                if (!q.db.hears()) return;
                 for (list) |f| if (!among(q.trail.items[q.heard..], f)) try q.trail.append(q.a, f);
             }
             /// Starts a question and returns the place of the one that asks it.
@@ -235,6 +263,8 @@ pub fn Database(comptime Names: type) type {
             }
             pub fn tell(q: *Q, list: []const cache.Fault) A.Error!void {
                 if (list.len == 0) return;
+                if (q.reads) |r| r.touch(.faulty);
+                try q.hear(list);
                 q.db.lock.lock();
                 defer q.db.lock.unlock();
                 for (list) |f| {
@@ -247,6 +277,11 @@ pub fn Database(comptime Names: type) type {
             pub fn refuse(q: *Q, list: []const cache.Fault) A.Error!void {
                 try q.tell(list);
                 q.why = if (list.len != 0) list[0] else null;
+            }
+
+            /// What the failure `err` comes from, if that is a refused question.
+            pub fn behind(q: *const Q, err: anyerror) ?cache.Fault {
+                return if (err == error.Reported or err == error.Cycle) q.why else null;
             }
 
             pub const Mark = struct { faults: usize, trail: usize };
@@ -270,7 +305,7 @@ pub fn Database(comptime Names: type) type {
             pub fn memory(q: *Q) std.mem.Allocator.Error!*Memo {
                 if (q.memo) |m| return m;
                 const m = try q.a.create(Memo);
-                m.* = .{};
+                m.* = .{ .sources = if (q.reads != null) try .create(q.a, .small) else null };
                 q.memo = m;
                 return m;
             }
@@ -377,22 +412,35 @@ pub fn Database(comptime Names: type) type {
                 return (try cache.ask(q, d, .impl, @import("data.zig").impl));
             }
             pub inline fn row(q: *Q, d: Def) defs.Row {
+                q.read(d, .shell);
                 return q.db.crates[d.crate].row(d);
             }
+            /// Notes that the answer in the making depends on this part of the source of `d`.
+            pub inline fn read(q: *Q, d: Def, part: reads_mod.Part) void {
+                if (q.reads) |r| r.fact(d, part);
+            }
+            /// Notes that a body is lowered.
+            pub fn whole(q: *Q, d: Def) void {
+                q.read(d, .shell);
+                q.read(d, .body);
+            }
+            // The kind, the parent and the name are part of what a definition is, so to know it is to know them.
             pub fn kind(q: *Q, d: Def) defs.Kind {
-                return q.row(d).kind;
+                return q.db.crates[d.crate].row(d).kind;
             }
             pub fn parent(q: *Q, d: Def) ?Def {
-                const p = q.row(d).parent;
+                const p = q.db.crates[d.crate].row(d).parent;
                 return if (p == Def.none) null else p;
             }
             pub fn name(q: *Q, d: Def) ids.Symbol {
-                return q.row(d).name;
+                return q.db.crates[d.crate].row(d).name;
             }
             pub fn children(q: *Q, d: Def) []const Def {
+                q.read(d, .children);
                 return q.db.crates[d.crate].children(d);
             }
             pub fn attrs(q: *Q, d: Def) []const defs.Place {
+                q.read(d, .shell);
                 return q.db.crates[d.crate].attrs(d);
             }
             pub fn links(q: *Q, from: Def, item: Def) bool {
@@ -405,10 +453,12 @@ pub fn Database(comptime Names: type) type {
                 return @import("effects.zig").attributes(q, d);
             }
             pub fn src(q: *Q, d: Def, p: defs.Place) *const defs.Source {
+                q.read(d, .shell);
                 return &q.db.crates[d.crate].sources()[@backingInt(p.buffer)];
             }
             // Child queries on the same definition start at its declaration.
             pub fn bufferOf(q: *Q, d: Def) ids.Buffer {
+                q.read(d, .shell);
                 if (q.expansion) |e| if (e.owner == d and e.depth == q.stack.items.len) return e.buffer;
                 return q.row(d).place.buffer;
             }
@@ -433,8 +483,7 @@ pub fn Database(comptime Names: type) type {
                 return defs.active(q.a, q.db.crates[d.crate], q.bufferOf(d), q.source(d).tree.list(list));
             }
             pub fn find(q: *Q, d: Def, n: tree.Index) ?Def {
-                const db = if (q.db.base) |b| if (d.crate < b.crates.len) b else q.db else q.db;
-                return db.places.get(.{ .crate = d.crate, .place = .{ .buffer = q.bufferOf(d), .node = n } });
+                return q.db.homeOf(d).places.get(.{ .crate = d.crate, .place = .{ .buffer = q.bufferOf(d), .node = n } });
             }
             pub fn lang(q: *Q, comptime item: query.LangItem) ?Def {
                 return q.db.langs.get(item);
@@ -452,10 +501,16 @@ pub fn Database(comptime Names: type) type {
                 return q.db.crates[d.crate].definesOpaque(q.row(d).place);
             }
             pub fn opaqueOwners(q: *Q, alias: Def) []const Def {
+                q.read(alias, .shell);
                 return q.db.crates[alias.crate].opaqueOwners(alias);
             }
             pub fn traitsInScope(q: *Q, p: defs.Place) []const Def {
-                return q.db.crates[@backingInt(q.current)].traitsInScope(p);
+                const c = q.db.crates[@backingInt(q.current)];
+                if (comptime @hasDecl(Names, "scopeAt")) {
+                    const module = c.scopeAt(p) orelse return &.{};
+                    q.read(module, .scope);
+                }
+                return c.traitsInScope(p);
             }
             pub fn buildIndex(q: *Q) Error!void {
                 if (!q.db.indexed) {
@@ -467,7 +522,43 @@ pub fn Database(comptime Names: type) type {
             }
             pub fn implsOf(q: *Q, tr: Def, k: query.SelfKey) idx.ImplIterator {
                 std.debug.assert(q.db.indexed);
-                return q.db.index.implsOf(tr, k);
+                q.sought(if (k == .any) .all(tr) else .keyed(tr, k));
+                if (k != .any) q.sought(.keyed(tr, .any));
+                var it = q.db.index.implsOf(tr, k);
+                it.reads = q.reads;
+                return it;
+            }
+            /// Whether `d` stands after `other`, both impls of `tr`. Two buckets can hold them, and no bucket says how
+            /// it stands to another, so this reads the one that has all.
+            pub fn implFollows(q: *Q, tr: Def, d: Def, other: Def) bool {
+                if (d.crate != other.crate) return d.crate > other.crate;
+                q.sought(.all(tr));
+                return d.index > other.index;
+            }
+            /// Notes a search of the index, which reads the bucket also when it is empty.
+            inline fn sought(q: *Q, key: idx.Key) void {
+                if (q.reads) |r| r.bucket(.{ key.owner, key.tag, key.payload });
+            }
+            /// The impls that take any type.
+            pub fn blanketImpls(q: *Q, tr: Def) idx.ImplIterator {
+                q.sought(.keyed(tr, .any));
+                var it = q.db.index.blanketImpls(tr);
+                it.reads = q.reads;
+                return it;
+            }
+            pub fn witnesses(q: *Q, scope: Def, called: ids.Symbol) []const Def {
+                q.sought(.witness(scope, called));
+                return q.db.index.witnesses(scope, called);
+            }
+            pub fn witnessImpls(q: *Q, scope: Def, called: ids.Symbol) idx.ImplIterator {
+                q.sought(.witness(scope, called));
+                var it = q.db.index.witnessImpls(scope, called);
+                it.reads = q.reads;
+                return it;
+            }
+            pub fn failedInherent(q: *Q, sym: ids.Symbol) []const Def {
+                q.sought(.failed(sym));
+                return q.db.index.failedInherent(sym);
             }
             /// A const trait keeps this method out of constants, whatever an impl does.
             pub fn keptFromConstants(q: *Q, d: Def) bool {
@@ -479,10 +570,12 @@ pub fn Database(comptime Names: type) type {
             }
             pub fn inherentImpls(q: *Q, k: query.SelfKey) []const Def {
                 std.debug.assert(q.db.indexed);
+                q.sought(if (k == .any) .all(Def.none) else .keyed(Def.none, k));
                 return q.db.index.inherentImpls(k);
             }
             pub fn traitsWithMember(q: *Q, sym: ids.Symbol) []const Def {
                 std.debug.assert(q.db.indexed);
+                q.sought(.member(sym));
                 return q.db.index.traitsWithMember(sym);
             }
 
@@ -493,6 +586,7 @@ pub fn Database(comptime Names: type) type {
                 // The library fills its own when it answers what the constant's type is.
                 if (q.db.base) |b| if (target.crate < b.crates.len) return;
                 const cell = &q.db.expected[q.db.position(target)];
+                if (q.reads) |r| r.give(target, expected_topic);
                 if (cell.cmpxchgStrong(@backingInt(ty.Term.err), @backingInt(t), .release, .monotonic)) |old| {
                     if (old != @backingInt(t)) return q.fail(d, "conflicting constant argument types");
                 }
@@ -502,7 +596,9 @@ pub fn Database(comptime Names: type) type {
             fn expected(q: *Q, d: Def) ?ty.Ty {
                 if (q.db.base) |b| if (d.crate < b.crates.len) return null;
                 const raw = q.db.expected[q.db.position(d)].load(.acquire);
-                return if (raw == @backingInt(ty.Term.err)) null else @fromBackingInt(raw);
+                if (raw == @backingInt(ty.Term.err)) return null;
+                if (q.reads) |r| r.step(d, expected_topic);
+                return @fromBackingInt(raw);
             }
 
             pub fn anonymous(q: *Q, d: Def) Error!ty.Ty {

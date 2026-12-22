@@ -15,11 +15,25 @@ pub fn mismatch(err: anyerror) bool {
 const Owed = @import("outlives.zig").Owed;
 const Row = struct { parent: u32, rank: u8 = 0, universe: u32, value: Term };
 const Undo = struct { id: u32, old: Row };
-pub const Snapshot = struct { level: usize, vars: usize, changes: usize, universe: u32, owed: usize, answers: usize };
+pub const Snapshot = struct { level: usize, vars: usize, changes: usize, universe: u32, owed: usize, answers: usize, version: Version };
+/// `at`: the revision of the closures for which it holds.
+const LocalForm = struct { goal: Term, status: Status, reads: u64, regional: bool, inner: bool, view: View, search: u32 = 0, version: u64 = 0, at: u64 = 0 };
+const Form = struct { status: Status, view: View, search: u32 };
+/// What an answer depends on beside the goal, the variables and the closures. Null where the environment has variables.
+/// The solver that asks says it: one with another environment can search this table while another search runs.
+pub const View = struct { env: ?Term = null, cache: ?*const anyopaque = null };
+/// The bit of a closure in a set of them. Two may share one, and then an answer is only asked for again.
+pub fn bucket(d: @import("../ids.zig").Def) u64 {
+    return @as(u64, 1) << @truncate(d.index);
+}
+/// Of a proof that depends on more than closures.
+pub const unknown: u64 = std.math.maxInt(u64);
+/// Two moments of one search with the same `id` give every variable from before the search the same value.
+const Version = struct { id: u64 = 0, linked: bool = false };
 /// What the solver found for a goal of the search that runs now. `goal` is the goal with what the
 /// answer bound. It holds while its bindings do, so it is undone with them.
 const Status = enum { yes, no, ambiguous };
-pub const Answer = struct { key: Term, goal: Term, failed: ?Term, status: Status, regional: bool, reads: bool, bindings: usize = 0, search: u32 = 0 };
+pub const Answer = struct { key: Term, goal: Term, failed: ?Term, status: Status, regional: bool, reads: u64, bindings: usize = 0, search: u32 = 0 };
 /// `goal` without variables, and in `debts` what its proof owes.
 const Proof = struct { goal: Term, regional: bool, from: usize, len: usize, search: u32 };
 
@@ -33,13 +47,35 @@ pub const Table = struct {
     /// The place in `answers`, which is another goal's once an answer was undone.
     answered: IdMap(Term, u32) = .empty,
     /// The goals whose answer bound nothing, by their form with variables numbered in order. No
-    /// binding can change that, so a trial that is undone leaves them.
-    forms: IdMap(Term, struct { status: Status, search: u32 }) = .empty,
+    /// binding can change that, so a trial that is undone leaves them, and they hold for the whole body.
+    forms: IdMap(Term, Form) = .empty,
+    /// The same for goals that asked about a closure of this body, or whose answer gave a variable its value.
+    /// Such a signature holds variables from before the search, so the key keeps those as they are, and the
+    /// answer stands for one `version`. `goal` is the key with what the answer bound.
+    local_forms: IdMap(Term, LocalForm) = .empty,
+    /// Those that hold for as long as the closures that they read learn nothing. Each goal about a nest of
+    /// adapters asks for all of it, and until the types are known no answer is final.
+    lasting: IdMap(Term, LocalForm) = .empty,
     /// The proofs that owe something. They say nothing of a variable, so a trial that is undone leaves
     /// them too. An impl is tried and then applied: without these, each type around another doubles the work.
     proofs: IdMap(Term, Proof) = .empty,
     debts: std.ArrayList(Owed) = .empty,
     searches: u32 = 0,
+    /// The first variable of the search that runs now.
+    base: u32 = 0,
+    version: Version = .{},
+    versions: u64 = 0,
+    /// The version in which no trial can take back the value of an older variable, or 0.
+    committed: u64 = 0,
+    /// Whether no trial surrounds the search. Else the ids of variables that are older than it are given out again.
+    rooted: bool = false,
+    /// The variables that a closure's signature or captures wait for, with the closures.
+    watched: IdMap(u32, u64) = .empty,
+    /// When a closure of the bucket learned something last.
+    changed: [64]u64 = @splat(0),
+    revision: u64 = 1,
+    /// Position in `journal`.
+    caught: usize = 0,
     closures: IdMap(@import("../ids.zig").Def, @import("query.zig").Callable) = .empty,
     /// The coroutines of this body.
     coroutines: IdMap(@import("../ids.zig").Def, @import("query.zig").Coroutine) = .empty,
@@ -74,6 +110,9 @@ pub const Table = struct {
         self.answers.deinit(self.a);
         self.answered.deinit(self.a);
         self.forms.deinit(self.a);
+        self.local_forms.deinit(self.a);
+        self.lasting.deinit(self.a);
+        self.watched.deinit(self.a);
         self.proofs.deinit(self.a);
         self.debts.deinit(self.a);
         self.closures.deinit(self.a);
@@ -87,7 +126,7 @@ pub const Table = struct {
 
     pub fn snapshot(self: *Table) Snapshot {
         self.level += 1;
-        return .{ .level = self.level, .vars = self.rows.len, .changes = self.log.items.len, .universe = self.universe, .owed = self.owed.items.len, .answers = self.answers.items.len };
+        return .{ .level = self.level, .vars = self.rows.len, .changes = self.log.items.len, .universe = self.universe, .owed = self.owed.items.len, .answers = self.answers.items.len, .version = self.version };
     }
 
     pub fn rollback(self: *Table, s: Snapshot) void {
@@ -98,20 +137,90 @@ pub const Table = struct {
         }
         self.rows.shrinkRetainingCapacity(s.vars);
         self.universe = s.universe;
+        self.version = s.version;
         self.owed.shrinkRetainingCapacity(s.owed);
         self.answers.shrinkRetainingCapacity(s.answers);
         self.level -= 1;
     }
 
-    /// Forgets the answers of the search before: a closure can have changed since.
-    pub fn newSearch(self: *Table) void {
+    /// Forgets the answers that hold for one search.
+    pub fn newSearch(self: *Table) !void {
         self.searches +%= 1;
-        if (self.level != 0) return;
+        self.base = @intCast(self.rows.len);
+        self.moved(false);
+        self.version.linked = false;
+        self.committed = if (self.log.items.len == 0) self.version.id else 0;
+        self.rooted = self.level == 0;
+        try self.catchUp();
+        if (!self.rooted) return;
         self.answers.clearRetainingCapacity();
+        self.local_forms.clearRetainingCapacity();
         self.answered.clearRetainingCapacity();
-        self.forms.clearRetainingCapacity();
         self.proofs.clearRetainingCapacity();
         self.debts.clearRetainingCapacity();
+    }
+    pub fn setClosure(self: *Table, d: @import("../ids.zig").Def, own: @import("query.zig").Callable) !void {
+        try self.closures.put(self.a, d, own);
+        try self.watch(bucket(d), &.{ own.signature.sig, own.signature.bound, own.captures });
+    }
+    pub fn setCoroutine(self: *Table, d: @import("../ids.zig").Def, own: @import("query.zig").Coroutine) !void {
+        try self.coroutines.put(self.a, d, own);
+        try self.watch(bucket(d), &.{ own.resume_ty, own.yield_ty, own.output });
+    }
+    /// The closures of `set` changed, and next do when a variable of `terms` does.
+    fn watch(self: *Table, set: u64, terms: []const Term) !void {
+        // Else it would wait for the variables of a trial.
+        std.debug.assert(self.log.items.len == 0);
+        self.revision += 1;
+        var left = set;
+        while (left != 0) : (left &= left - 1) self.changed[@ctz(left)] = self.revision;
+        var walk: Watch = .{ .table = self, .set = set };
+        defer walk.seen.deinit(self.a);
+        for (terms) |t| _ = try walk.visit(try self.resolve(t));
+    }
+    const Watch = struct {
+        table: *Table,
+        set: u64,
+        seen: IdMap(Term, void) = .empty,
+        pub fn visit(w: *Watch, t: Term) anyerror!Term {
+            const self = w.table;
+            if (!self.ts.flags(t).has_infer or (try w.seen.getOrPut(self.a, t)).found_existing) return t;
+            if (self.root(t)) |id| {
+                const entry = try self.watched.getOrPutValue(self.a, id, 0);
+                entry.value_ptr.* |= w.set;
+                return t;
+            }
+            return fold.mapChildren(self.ts, t, w);
+        }
+    };
+    /// Reads what the closures learned.
+    fn catchUp(self: *Table) !void {
+        if (self.log.items.len != 0) return;
+        while (self.caught < self.journal.items.len) {
+            const id = self.journal.items[self.caught];
+            self.caught += 1;
+            const entry = self.watched.fetchRemove(id) orelse continue;
+            const parents = self.rows.items(.parent);
+            var at = id;
+            while (parents[at] != at) at = parents[at];
+            try self.watch(entry.value, &.{self.rows.items(.value)[at]});
+        }
+    }
+    /// Takes the variables from `born` on out of what the journal says since `from`.
+    pub fn forget(self: *Table, from: usize, born: usize) !void {
+        try self.catchUp();
+        var kept = from;
+        for (self.journal.items[from..]) |id| if (id < born) {
+            self.journal.items[kept] = id;
+            kept += 1;
+        };
+        self.journal.shrinkRetainingCapacity(kept);
+        self.caught = kept;
+    }
+    /// A variable from before the search changed. `linked` if its value names a newer one, whose changes then count too.
+    fn moved(self: *Table, linked: bool) void {
+        self.versions += 1;
+        self.version = .{ .id = self.versions, .linked = self.version.linked or linked };
     }
     /// An open goal's answer can change with any binding, and so stands only where none was added.
     pub fn answer(self: *const Table, key: Term) ?Answer {
@@ -121,12 +230,29 @@ pub const Table = struct {
         if (found.key != key or found.search != self.searches) return null;
         return if (found.status == .yes or found.bindings == self.log.items.len) found else null;
     }
-    pub fn form(self: *const Table, key: Term) ?Status {
+    pub fn form(self: *const Table, key: Term, view: View) ?Status {
         const found = self.forms.get(key) orelse return null;
-        return if (found.search == self.searches) found.status else null;
+        return if (found.search == self.searches or view.env != null and std.meta.eql(view, found.view)) found.status else null;
     }
-    pub fn rememberForm(self: *Table, key: Term, status: Status) !void {
-        try self.forms.put(self.a, key, .{ .status = status, .search = self.searches });
+    pub fn rememberForm(self: *Table, key: Term, status: Status, view: View) !void {
+        try self.forms.put(self.a, key, .{ .status = status, .view = view, .search = self.searches });
+    }
+    pub fn localForm(self: *const Table, key: Term, view: View) ?LocalForm {
+        if (self.local_forms.get(key)) |found| if (found.search == self.searches and found.version == self.version.id) return found;
+        const found = self.lasting.get(key) orelse return null;
+        if (!std.meta.eql(view, found.view)) return null;
+        if (found.reads != 0 and self.version.id != self.committed) return null;
+        var left = found.reads;
+        while (left != 0) : (left &= left - 1) if (self.changed[@ctz(left)] > found.at) return null;
+        return found;
+    }
+    pub fn rememberLocalForm(self: *Table, key: Term, found: LocalForm) !void {
+        var kept = found;
+        kept.search = self.searches;
+        kept.version = self.version.id;
+        kept.at = self.revision;
+        const lasts = found.view.env != null and self.rooted and found.reads != unknown and (found.reads == 0 or self.version.id == self.committed);
+        try (if (lasts) &self.lasting else &self.local_forms).put(self.a, key, kept);
     }
     pub fn proof(self: *const Table, key: Term) ?Proof {
         const found = self.proofs.get(key) orelse return null;
@@ -248,6 +374,12 @@ pub const Table = struct {
                 if (from.infer.kind != .general and to.infer.kind != .general) return error.TypeMismatch;
                 chosen = if (from.infer.kind == .general) other else v;
             }
+            const old = @min(variableId(from), variableId(to));
+            const both = @max(variableId(from), variableId(to)) < self.base;
+            const rows = self.rows.items(.universe);
+            const lowered = rows[id] != rows[right.?];
+            const newer = variableId(self.ts.get(chosen)) >= self.base;
+            if (self.version.linked or both or old < self.base and (lowered or newer)) self.moved(newer);
             try self.join(id, right.?, chosen);
         } else {
             if (from == .infer and !accepts(from.infer.kind, to)) return error.TypeMismatch;
@@ -260,6 +392,7 @@ pub const Table = struct {
                 _ = try walk.visit(other);
             }
             row.value = other;
+            if (self.version.linked or variableId(from) < self.base) self.moved(flags.has_infer);
             try self.write(id, row);
         }
         self.commit(s);

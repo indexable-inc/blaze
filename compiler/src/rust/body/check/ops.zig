@@ -114,7 +114,7 @@ fn settle(c: anytype, e: E, a: *T, b: *T) !bool {
     return true;
 }
 
-fn undecided(c: anytype, t: T) bool {
+pub fn undecided(c: anytype, t: T) bool {
     const p = c.ts.get(t);
     return p == .ref and c.ts.tag(c.table.shallow(p.ref.ty)) == .infer;
 }
@@ -162,7 +162,8 @@ pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
             const r = c.ts.get(v).ref;
             mutable = mutable and r.mutability == .mut;
             if (!mutable and m == .mut) break;
-            v = c.table.shallow(r.ty);
+            // `&unsafe { v.get_unchecked(0) }`: what the index gives is a variable until its goal is solved.
+            v = try calls.known(c, r.ty);
             count += 1;
             // Only the outermost reference unsizes: `&&[u8; 2]` is no `&[u8]`.
             const unsize = count == 1 and try unsizes(c, e, v, target);
@@ -609,7 +610,7 @@ pub fn knownThin(c: anytype, t: T) !bool {
 // its final field, even through layers of transparent newtypes.
 fn metadataTail(c: anytype, start: T) !T {
     var t = start;
-    for (0..128) |_| {
+    for (0..@import("../../recursion.zig").of(c.q)) |_| {
         switch (c.ts.get(t)) {
             .adt => |a| {
                 const info = try c.q.adt(a.def);
