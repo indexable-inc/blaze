@@ -1058,7 +1058,12 @@ pub fn Solver(comptime Q: type) type {
             const owed = s.table.owed.items.len;
             const had = goals.items.len;
             const found = try s.expandOnly(try instantiate(s, written, true), goals) orelse return null;
-            if (found.value) |value| if (!try eq(s.table, found.expected, value)) return null;
+            if (found.value) |value| {
+                // An associated type that waits, as in `fn(&mut C, C::Pixel)`, and every lifetime are for the goal itself, which stays.
+                const expected = try s.spread(try fold.erase(s.ts, found.expected), goals) orelse return null;
+                const actual = try s.spread(try fold.erase(s.ts, value), goals) orelse return null;
+                if (!try eq(s.table, expected, actual)) return null;
+            }
             goals.shrinkRetainingCapacity(had);
             s.table.owed.shrinkRetainingCapacity(owed);
             const now = try s.table.resolve(written);
@@ -1101,7 +1106,10 @@ pub fn Solver(comptime Q: type) type {
                 const f = ts.get(self).fn_def;
                 const sig = try s.q.signature(f.def);
                 // Flow checks the binder's regions.
-                const raw = ts.get(try fold.erase(ts, try fold.subst(ts, sig.sig, f.args))).sig;
+                const any = try s.table.a.alloc(Arg, sig.regions);
+                defer s.table.a.free(any);
+                @memset(any, .of(.region, .re_erased));
+                const raw = ts.get(try fold.open(ts, try fold.erase(ts, try fold.subst(ts, sig.sig, f.args)), try ts.list(any))).sig;
                 if (raw.flags.is_unsafe or raw.flags.variadic) return null;
                 const tys = ts.items(raw.tys);
                 if (tys.len == 0) return error.InvalidSignature;
@@ -1110,7 +1118,9 @@ pub fn Solver(comptime Q: type) type {
                 return .{ .value = try ts.make(.{ .tuple = .{ .elems = try ts.list(tys[0 .. tys.len - 1]) } }), .expected = items[1].term() };
             };
             switch (ts.tag(self)) {
-                .param, .placeholder, .dynamic => return null,
+                .param, .placeholder => return null,
+                // What the object lists comes first, below. Besides, `impl AsRef<A> for dyn Tr` is an impl like any.
+                .dynamic => if (s.q.langOf(tr) != null) return null,
                 // Only an impl for all types fits one, and its own bounds come first, below.
                 .alias => if (ts.get(self).alias.kind != .opaque_ or s.q.langOf(tr) != null and s.q.langOf(tr) != .unsize) return null,
                 .adt => {},

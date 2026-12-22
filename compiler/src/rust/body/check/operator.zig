@@ -333,7 +333,12 @@ pub fn deref(c: anytype, s: anytype, at: E, base: T) anyerror!?T {
                 if (comptime !@hasField(@TypeOf(c.q.*), "db")) return error.AmbiguousDerefTarget;
                 var goals: std.ArrayList(T) = .empty;
                 defer goals.deinit(c.a);
-                var to = (try s.expand(goal, &goals) orelse return error.AmbiguousDerefTarget).value.?;
+                var to = (try s.expand(goal, &goals) orelse {
+                    // Which impl of several it is can wait for a goal: `Matrix<T, <Shape as Same<N, N>>::Rows, ..>`.
+                    try calls.solve(c, false);
+                    const now = try c.table.resolve(base);
+                    return if (now != base) deref(c, s, at, now) else error.AmbiguousDerefTarget;
+                }).value.?;
                 if ((try s.normalize(&to)).status != .yes) {
                     // A field's `ArrayVec<S::Stack>` has a variable for `S::Stack` until its goal is solved.
                     try calls.solve(c, false);
