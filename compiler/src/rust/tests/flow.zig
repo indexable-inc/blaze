@@ -868,6 +868,28 @@ test "rust.flow a loan holds while a live local has it" {
     });
 }
 
+test "rust.flow a body with more loans than one batch takes has the first conflict of all" {
+    // What rustc 1.102 says of each.
+    @setEvalBranchQuota(20_000);
+    const one = " {let n=&mut x; *n=2; look(&y);}";
+    const many = comptime many: {
+        var text: []const u8 = "";
+        for (0..100) |_| text = text ++ one;
+        break :many text;
+    };
+    const items = " fn look<T>(x:&T){} struct P(u8); impl P{fn put(&mut self,x:u8){} fn get(&self)->u8{self.0}}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(){let mut x=1u8; let y=2u8;" ++ many ++ " x=3;}" ++ items, 0 },
+        .{ "fn f(){let mut x=1u8; let mut y=2u8; let r=&y;" ++ many ++ " y=3; look(r);}" ++ items, 506 },
+        .{ "fn f(){let mut x=1u8; let y=2u8;" ++ many ++ " let r=&mut x; let s=&x; look(r); look(s);}" ++ items, 502 },
+        // A two-phase loan of the last batch and what holds one of the first.
+        .{ "fn f(){let mut x=1u8; let y=2u8; let mut p=P(1); let r=&p;" ++ many ++ " p.put(1); look(r);}" ++ items, 502 },
+        .{ "fn f(){let mut x=1u8; let y=2u8; let mut p=P(1); let r=&p;" ++ many ++ " look(r); p.put(p.get());}" ++ items, 0 },
+        // The later batch has the earlier conflict, and the other way around.
+        .{ "fn f(){let mut x=1u8; let mut y=2u8; let r=&y;" ++ many ++ " let s=&mut x; let u=&mut x; look(s); look(u); y=3; look(r);}" ++ items, 499 },
+        .{ "fn f(){let mut x=1u8; let mut y=2u8; let r=&y;" ++ many ++ " y=3; look(r); let s=&mut x; let u=&mut x; look(s); look(u);}" ++ items, 506 },
+    });
+}
 test "rust.flow a closure follows references and a cast borrows again" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f(r:&mut i32)->i32 {let a=r as &mut i32; *a=1; *r}", 0 },

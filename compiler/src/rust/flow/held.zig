@@ -216,6 +216,8 @@ const Scan = struct {
             },
             .aggregate => |x| for (s.b.operands[x.fields.start..][0..x.fields.len]) |op| s.operand(op),
             inline .ref, .raw_ref => |x| {
+                // Nobody reads through a borrow that exists for the check of a match.
+                if (@TypeOf(x) == @FieldType(g.Rvalue, "ref")) if (x.kind == .fake) return;
                 for (s.b.projection(x.place)) |step| if (step == .deref) return;
                 s.row.borrowed.set(@backingInt(x.place.local));
             },
