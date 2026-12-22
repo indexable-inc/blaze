@@ -455,6 +455,8 @@ pub extern "c" fn sandbox_init(profile_text: [*:0]const u8, flags: u64, message:
 /// macOS only.
 pub const counters = struct {
     pub const cpi = 1;
+    /// The kernel's name of a thread. mach_thread_self would count a reference on each call.
+    pub extern "c" fn pthread_mach_thread_np(thread: std.c.pthread_t) std.c.mach_port_t;
     pub extern "c" fn thread_selfcounts(kind: c_int, out: *[2]u64, size: usize) c_int;
     /// rusage_info_v4; v4 is the first with instructions.
     pub const Usage = extern struct { uuid: [16]u8, before: [29]u64, instructions: u64, cycles: u64, after: [4]u64 };
