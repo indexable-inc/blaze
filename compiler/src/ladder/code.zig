@@ -254,7 +254,7 @@ pub const Counts = struct {
         if (c.instructions != 0) try w.print("{d:.3} G instructions retired on this rung\n", .{@as(f64, @floatFromInt(c.instructions)) / 1e9});
         const f = c.failed;
         try w.print("{d} failed here, {d} blocked (items {d}, bodies {d}, flow {d})\n", .{ f.get(.code), f.get(.items) + f.get(.bodies) + f.get(.flow), f.get(.items), f.get(.bodies), f.get(.flow) });
-        if (c.offered != 0) try w.print("{d} functions not scored: they wrap a vendor intrinsic for other crates to use\n", .{c.offered});
+        if (c.offered != 0) try w.print("{d} functions not scored: they offer an operation of one processor to other crates\n", .{c.offered});
     }
 };
 

@@ -42,6 +42,45 @@ pub const head = "#![no_main]\n#![feature(specialization, core_intrinsics, exter
 pub const whole = [_]Program{
     .{ .name = "hello", .body = "fn main() { println!(\"hello\"); }\n" },
     .{ .name = "panics", .body = "fn check(x: usize) { if x == 1 { panic!(\"stopped at {x}\"); } }\nfn main() { println!(\"before\"); check(std::env::args().count()); println!(\"after\"); }\n" },
+    // One of each kind of operand, which only this processor has.
+    .{ .name = "vendor", .body =
+    \\#[cfg(target_arch = "aarch64")] mod vendor {
+    \\    use core::arch::aarch64::*;
+    \\    fn sum(x: uint8x16_t) -> i32 { let b: [u8; 16] = unsafe { core::mem::transmute(x) }; let mut n = 7i32; for v in b { n = n.wrapping_mul(31).wrapping_add(v as i32); } n }
+    \\    #[target_feature(enable = "neon,aes,sha2,crc")]
+    \\    pub unsafe fn run() { unsafe {
+    \\        let bytes: [u8; 64] = core::array::from_fn(|i| (i * 37 + 11) as u8);
+    \\        let (a, b) = (vld1q_u8(bytes.as_ptr()), vld1q_u8(bytes.as_ptr().add(16)));
+    \\        let (h, w, k) = (vreinterpretq_s16_u8(a), vreinterpretq_u32_u8(b), vreinterpretq_u32_u8(a));
+    \\        let f = vcvtq_f32_s32(vreinterpretq_s32_u8(a));
+    \\        let mut all = [0i32; 16];
+    \\        all[0] = sum(vpmaxq_u8(a, b));
+    \\        all[1] = sum(vaeseq_u8(a, b));
+    \\        all[2] = sum(vreinterpretq_u8_u32(vsha1cq_u32(w, 77, k)));
+    \\        all[3] = sum(vreinterpretq_u8_u32(vsha256hq_u32(w, k, w)));
+    \\        all[4] = sum(vreinterpretq_u8_p128(vmull_p64(0x1234_5678_9abc_def0, 0xfedc_ba98_7654_3211)));
+    \\        all[5] = sum(vqrshrun_high_n_s16::<3>(vqrshrun_n_s16::<5>(h), h));
+    \\        all[6] = sum(vsliq_n_u8::<3>(a, b));
+    \\        all[7] = sum(vqtbx2q_u8(a, uint8x16x2_t(b, a), vshrq_n_u8::<2>(b)));
+    \\        all[8] = __crc32cd(__crc32b(5, 9), 0x0102_0304_0506_0708) as i32;
+    \\        all[9] = (vaddlvq_s8(vreinterpretq_s8_u8(b)) as i32) << 8 ^ vaddlvq_u8(a) as i32;
+    \\        all[10] = vmaxnmvq_f32(f) as i32 ^ vcvtns_s32_f32(-2.5) ^ vcvts_n_s32_f32::<4>(vgetq_lane_f32::<1>(f) / 1e6);
+    \\        all[11] = sum(vreinterpretq_u8_f32(vcvtq_n_f32_u32::<7>(w)));
+    \\        let three = vld3q_u8(bytes.as_ptr());
+    \\        all[12] = sum(three.0) ^ sum(three.1).rotate_left(3) ^ sum(three.2).rotate_left(9);
+    \\        let two = vld2q_lane_u32::<2>(bytes.as_ptr().add(8) as *const u32, uint32x4x2_t(w, k));
+    \\        all[13] = sum(vreinterpretq_u8_u32(two.0)) ^ sum(vreinterpretq_u8_u32(two.1)).rotate_left(5);
+    \\        let mut out = [0u8; 64];
+    \\        vst4q_u8(out.as_mut_ptr(), uint8x16x4_t(a, b, three.0, three.1));
+    \\        vst3q_lane_u8::<9>(out.as_mut_ptr().add(20), uint8x16x3_t(a, b, three.0));
+    \\        all[14] = sum(vld1q_u8(out.as_ptr().add(5))) ^ sum(vld1q_u8(out.as_ptr().add(48))).rotate_left(7);
+    \\        all[15] = sum(vreinterpretq_u8_u16(vqshluq_n_s16::<4>(h)));
+    \\        for x in all { println!("{x}"); }
+    \\    } }
+    \\}
+    \\#[cfg(target_arch = "aarch64")] fn main() { unsafe { vendor::run() } }
+    \\#[cfg(not(target_arch = "aarch64"))] fn main() {}
+    },
 };
 pub const all = [_]Program{
     .{ .name = "object_impls", .body =
