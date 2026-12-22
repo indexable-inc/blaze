@@ -34,7 +34,7 @@ const Words = struct {
     }
 };
 
-fn parse(arena: A, input: []const u8) !g.Body {
+pub fn parse(arena: A, input: []const u8) !g.Body {
     const origin: Origin = .{ .token = @fromBackingInt(0), .place = .{ .buffer = @fromBackingInt(0), .node = .none } };
     var lines = std.mem.splitScalar(u8, input, ';');
     var head = Words.init(lines.next() orelse return error.NoHeader);
@@ -216,7 +216,7 @@ fn compare(ts: ty.Types, source: []const u8, division: bool) !void {
     try runCases(ts, &body, division);
 }
 
-fn runCases(ts: ty.Types, body: *const g.Body, division: bool) !void {
+pub fn runCases(ts: ty.Types, body: *const g.Body, division: bool) !void {
     var module: ssa.Module = .{};
     defer module.deinit(t.allocator);
     try module.functions.ensureUnusedCapacity(t.allocator, 1);
@@ -406,7 +406,19 @@ test "rust.code direct calls pass word tails and return both limbs" {
         const id = try module.addFunction(a, try lower(a, ts, &callee));
         var map: api.calls.Instances = .{};
         try map.put(a, item, .{ .id = id, .signature = sig });
-        const entry = try module.addFunction(a, try api.lowerWith(a, ts, &caller, .{ .instances = &map }));
+        var native_caller = caller;
+        if (count == 33) {
+            const ptr = try ts.make(.{ .fn_ptr = .{ .regions = 0, .sig = sig } });
+            const temp: g.Place = .of(@fromBackingInt(3));
+            const blocks = try a.dupe(g.BlockInfo, caller.blocks);
+            native_caller.locals = try std.mem.concat(a, g.LocalInfo, &.{ caller.locals, &.{.{ .ty = ptr, .mutable = false, .origin = origin }} });
+            native_caller.statements = &.{.{ .assign = .{ .place = temp, .value = .{ .cast = .{ .kind = .reify_fn, .value = blocks[0].terminator.call.callee, .ty = ptr } } } }};
+            native_caller.statement_origins = &.{origin};
+            blocks[0].statements.len = 1;
+            blocks[0].terminator.call.callee = .{ .copy = temp };
+            native_caller.blocks = blocks;
+        }
+        const entry = try module.addFunction(a, try api.lowerWith(a, ts, &native_caller, .{ .instances = &map }));
         for (module.functions.items) |*f| try @import("../../ir/opt/validate.zig").validateFunc(a, f, &module);
         var code = try publish(a, &module);
         defer code.deinit();

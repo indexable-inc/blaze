@@ -7,6 +7,7 @@ pub const evaluator = @import("eval.zig");
 pub const eval = evaluator.eval;
 const ty = @import("../types/ty.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
+const places = @import("places.zig");
 const floats = @import("floats.zig");
 const V = ssa.ValueId;
 const Builder = ssa.SsaBuilder;
@@ -67,14 +68,16 @@ pub fn lowerWith(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body, op
     const direct = if (body.blocks.len == 1) try a.alloc(V, body.locals.len * 2) else null;
     defer if (direct) |d| a.free(d);
     if (direct) |d| @memset(d, ssa.NONE);
-    var c: Context = .{ .ts = ts, .body = body, .b = &b, .direct = direct };
+    var c: Context = .{ .ts = ts, .body = body, .b = &b, .direct = direct, .instances = opts.instances };
+    defer if (c.homes) |homes| a.free(homes);
+    try places.reserve(&c, a);
     const entry = try calls.parameters(&c, &plan);
     for (body.blocks, 0..) |block, i| {
         if (block.cleanup) return error.GapCleanup;
         b.switchToBlock(@intCast(i));
         for (try range(graph.Statement, body.statements, block.statements)) |s| switch (s) {
             .assign => |x| try c.assign(x.place, x.value),
-            // No addressable locals, so storage markers emit no instructions.
+            // Stack slots live for the entire frame.
             .storage_dead, .storage_live => {},
             .assume => return error.GapAssume,
             .set_discriminant => return error.GapDiscriminant,
@@ -125,6 +128,8 @@ pub const Context = struct {
     body: *const graph.Body,
     b: *Builder,
     direct: ?[]V,
+    homes: ?[]places.Home = null,
+    instances: ?*const calls.Instances = null,
 
     pub fn blockId(c: *Context, id: graph.Block) !ssa.BlockId {
         if (id == .entry or @backingInt(id) >= c.body.blocks.len) return error.InvalidTarget;
@@ -132,10 +137,12 @@ pub const Context = struct {
     }
 
     pub fn write(c: *Context, id: u32, value: V) !void {
+        if (c.homes) |homes| if (homes[id].base != ssa.NONE) return homes[id].store(c.b, value);
         if (c.direct) |d| d[id] = value else try c.b.writeVar(id, c.b.current_block, value);
     }
 
     pub fn read(c: *Context, id: u32) !V {
+        if (c.homes) |homes| if (homes[id].base != ssa.NONE) return homes[id].load(c.b);
         if (c.direct) |d| {
             if (d[id] == ssa.NONE) return error.UndefinedLocal;
             return d[id];
@@ -143,23 +150,9 @@ pub const Context = struct {
         return c.b.readVar(id, c.b.current_block);
     }
 
-    const Slot = struct { id: u32, t: ty.Ty };
-
-    pub fn slot(c: *Context, p: graph.Place) !Slot {
-        const local = @backingInt(p.local);
-        if (local >= c.body.locals.len) return error.InvalidLocal;
-        const id = local * 2;
-        const t = c.body.locals[local].ty;
-        if (p.path.len == 0) return .{ .id = id, .t = t };
-        if (p.path.len != 1 or c.ts.tag(t) != .tuple) return error.GapProjection;
-        const projection = (try range(graph.Projection, c.body.projections, p.path))[0];
-        if (projection != .field) return error.GapProjection;
-        const fields = c.ts.items(c.ts.get(t).tuple.elems);
-        const i = projection.field.index;
-        if (fields.len != 2 or i >= 2) return error.GapTupleField;
-        return .{ .id = id + i, .t = fields[i].term() };
+    pub fn slot(c: *Context, p: graph.Place) !places.Slot {
+        return places.Slot.of(c, p);
     }
-
     fn integer(c: *Context, op: graph.Operand) !Integer {
         return Integer.of(c.ts, try c.operandType(op));
     }
@@ -174,8 +167,8 @@ pub const Context = struct {
         return switch (op) {
             .copy, .move => |p| blk: {
                 const s = try c.slot(p);
-                if (floats.kind(s.t) == null and c.ts.tag(s.t) != .fn_ptr) _ = try Integer.of(c.ts, s.t);
-                break :blk c.read(s.id);
+                if (floats.kind(s.t) == null and !places.pointer(c.ts, s.t)) _ = try Integer.of(c.ts, s.t);
+                break :blk s.get(c);
             },
             .constant => |k| switch (k.value) {
                 .term => |term| blk: {
@@ -283,7 +276,8 @@ pub const Context = struct {
             try c.write(dest.id, pair_value.lo);
             return c.write(dest.id + 1, pair_value.hi);
         }
-        if (try floats.value(c, dest.t, r)) |v| return c.write(dest.id, v);
+        if (places.pointer(c.ts, dest.t)) return places.assign(c, dest, r);
+        if (try floats.value(c, dest.t, r)) |v| return dest.put(c, v);
         const t = try Integer.of(c.ts, dest.t);
         const value = switch (r) {
             .use => |v| try c.operand(v),
@@ -315,7 +309,7 @@ pub const Context = struct {
             },
             .runtime_check => return error.GapRuntimeCheck,
         };
-        try c.write(dest.id, value);
+        try dest.put(c, value);
     }
 };
 

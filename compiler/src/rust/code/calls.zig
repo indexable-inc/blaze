@@ -9,6 +9,7 @@ const V = ssa.ValueId;
 const Builder = ssa.SsaBuilder;
 const limit: u32 = ssa.MAX_PARAMS;
 const lower = @import("lower.zig");
+const places = @import("places.zig");
 const floats = @import("floats.zig");
 const Integer = lower.Integer;
 const Context = lower.Context;
@@ -25,7 +26,11 @@ pub const Options = struct {
 
 fn words(ts: ty.Types, t: ty.Ty, c: bool) !u2 {
     if (t == ty.Ty.unit) return 0;
-    if (floats.kind(t) != null or ts.tag(t) == .fn_ptr) return 1;
+    if (places.pointer(ts, t)) {
+        try places.thin(ts, t);
+        return 1;
+    }
+    if (floats.kind(t) != null) return 1;
     if (lower.wide(t)) return 2;
     if (ts.tag(t) == .tuple) {
         if (c) return error.GapCAggregate;
@@ -111,7 +116,7 @@ const Cursor = struct {
             counter.* += 1;
             return null;
         }
-        const size: u8 = if (f) |ft| ft.byteWidth() else if (ts.tag(t) == .fn_ptr) 8 else @max(1, (try Integer.of(ts, t)).bits / 8);
+        const size: u8 = if (f) |ft| ft.byteWidth() else if (places.pointer(ts, t)) 8 else @max(1, (try Integer.of(ts, t)).bits / 8);
         const stride = if (target == .apple_arm64) size else @as(u8, 8);
         if (cur.bytes > std.math.maxInt(u24) - 16) return error.ArgumentAreaTooLarge;
         const offset = std.mem.alignForward(u32, cur.bytes, stride);
@@ -187,7 +192,7 @@ pub const Entry = struct {
         if (c.b.ret_type == .void) return c.b.ret(null);
         var v = try c.read(0);
         const t = c.body.locals[0].ty;
-        if (floats.kind(t) != null) v = try floats.bits(c.b, v, c.b.ret_type) else if (e.c_abi and c.ts.tag(t) != .fn_ptr) v = try (try Integer.of(c.ts, t)).extend(c.b, v);
+        if (floats.kind(t) != null) v = try floats.bits(c.b, v, c.b.ret_type) else if (e.c_abi and !places.pointer(c.ts, t)) v = try (try Integer.of(c.ts, t)).extend(c.b, v);
         try c.b.ret(v);
     }
 };
@@ -230,7 +235,7 @@ pub fn parameters(c: *Context, plan: *const Plan) !Entry {
                 defer index += 1;
                 break :blk if (plan.offset(index)) |off| try c.b.load64(args[limit - 1], off) else args[index];
             };
-            if (floats.kind(local.ty)) |ft| v = try floats.bits(c.b, v, ft) else if (n == 1 and c.ts.tag(local.ty) != .fn_ptr) v = try (try Integer.of(c.ts, local.ty)).narrow(c.b, try floats.bits(c.b, v, .u64));
+            if (floats.kind(local.ty)) |ft| v = try floats.bits(c.b, v, ft) else if (n == 1 and !places.pointer(c.ts, local.ty)) v = try (try Integer.of(c.ts, local.ty)).narrow(c.b, try floats.bits(c.b, v, .u64));
             try c.write(@intCast(i * 2 + j), v);
         }
     }
@@ -271,7 +276,7 @@ const Out = struct {
         }
         var v = try c.operand(operand);
         if (try o.cursor.next(o.plan.target.?, c.ts, item)) |slot| return slot.store(b, o.area, try floats.bits(b, v, .u64));
-        if (floats.kind(item) == null and c.ts.tag(item) != .fn_ptr) v = try (try Integer.of(c.ts, item)).extend(b, v);
+        if (floats.kind(item) == null and !places.pointer(c.ts, item)) v = try (try Integer.of(c.ts, item)).extend(b, v);
         o.args[o.index] = try floats.bits(b, v, o.plan.params[o.index]);
         o.index += 1;
     }
@@ -354,8 +359,8 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
         try c.write(dest.id, try b.load64(out.args[0], 0));
         try c.write(dest.id + 1, try b.load64(out.args[0], 8));
     } else if (plan.result == 1) {
-        const bits = if (floats.kind(dest.t)) |ft| try floats.bits(b, v, ft) else if (is_c and c.ts.tag(dest.t) != .fn_ptr) try (try Integer.of(c.ts, dest.t)).narrow(b, v) else v;
-        try c.write(dest.id, bits);
+        const bits = if (floats.kind(dest.t)) |ft| try floats.bits(b, v, ft) else if (is_c and !places.pointer(c.ts, dest.t)) try (try Integer.of(c.ts, dest.t)).narrow(b, v) else v;
+        try dest.put(c, bits);
     }
     try b.jump(target);
 }
