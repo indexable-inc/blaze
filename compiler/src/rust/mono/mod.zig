@@ -1183,7 +1183,7 @@ pub const Step = enum { items, bodies, flow, code };
 pub const Coverage = struct {
     pub const Failure = struct { def: Def, step: Step, state: @import("../state.zig").State, reason: []const u8 };
     root: ids.Crate,
-    /// Functions of `root` itself that wrap a vendor intrinsic. A library offers thousands of them, so
+    /// Functions of `root` itself that wrap a vendor intrinsic or take a scalable vector. A library offers thousands of them, so
     /// one fails only the crate that reaches it from outside.
     offered: usize = 0,
     /// One entry per instance, so a generic function comes back.
@@ -1201,7 +1201,7 @@ pub const Coverage = struct {
 
     fn failed(c: *Coverage, q: *Queue, prior: usize, d: Def, err: anyerror) !void {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        if (err == error.GapVendorIntrinsic) {
+        if (err == error.GapVendorIntrinsic or err == error.GapScalableVector) {
             // One cause, whatever the intrinsic.
             q.out.fault = null;
             if (d.owner() == c.root) {
