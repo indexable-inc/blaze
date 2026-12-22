@@ -28,7 +28,7 @@ pub fn call(queue: anytype, r: *Rewrite, index: usize, args: ty.List, depth: u32
     const x = r.b.asms[c.callee.constant.value.assembly];
     const a = r.a;
     const target = queue.out.target orelse return error.GapAssemblyTarget;
-    if (x.options.att_syntax) return error.GapAttSyntax;
+    if (x.options.att_syntax and target != .sysv and target != .win64) return error.GapAttSyntax;
     // The function made here has no unwind table.
     if (x.options.may_unwind and queue.panic != .abort) return error.GapUnwindingAssembly;
 
@@ -49,6 +49,7 @@ pub fn call(queue: anytype, r: *Rewrite, index: usize, args: ty.List, depth: u32
         .operands = text.operands,
         .abis = abis,
         .noreturn_ = x.options.noreturn,
+        .att = x.options.att_syntax,
         .exit = if (labels) (try slot(queue, out.?, @intCast((try code.records_api.lookup(&queue.records, out.?)).fields.len - 1))).offset else null,
     }) catch |err| return refuse(queue, &text.o, err);
     const refs = try text.refs(queue, text.o.refs.items, depth);
@@ -201,11 +202,11 @@ pub fn naked(queue: anytype, body: *const g.Body, args: ty.List, depth: u32) !*s
 
 fn plain(queue: anytype, a: std.mem.Allocator, x: g.Asm, args: ty.List, global: bool) !Block {
     const target = queue.out.target orelse return error.GapAssemblyTarget;
-    if (x.options.att_syntax) return error.GapAttSyntax;
+    if (x.options.att_syntax and target != .sysv and target != .win64) return error.GapAttSyntax;
     var b: Block = .{ .a = a, .o = .{ .a = a, .underscore = underscored(target) }, .template = undefined, .operands = undefined };
     if (global) b.o.global = .empty;
     try b.read(queue, x, args, null, null);
-    maker.assembleText(&b.o, target, b.template, b.operands) catch |err| return refuse(queue, &b.o, err);
+    maker.assembleText(&b.o, target, .{ .template = b.template, .operands = b.operands, .att = x.options.att_syntax }) catch |err| return refuse(queue, &b.o, err);
     return b;
 }
 
@@ -356,8 +357,7 @@ pub fn register(queue: anytype, m: *const ssa.Machine, sig: T, depth: u32) !T {
     const def = try ids.Def.init(.made, n + 1);
     const key = try queue.ts.make(.{ .fn_def = .{ .def = def, .args = T.no_args } });
     try queue.ids.put(queue.a, key, .{ .id = n, .signature = sig });
-    try queue.jobs.append(queue.a, .{ .key = key, .depth = depth + 1, .machine = m });
-    queue.out.chain = @max(queue.out.chain, depth + 1);
+    try queue.append(.{ .key = key, .depth = depth + 1, .machine = m });
     return key;
 }
 

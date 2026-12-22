@@ -64,7 +64,7 @@ pub const Facts = struct {
             const c = db.crates[d.crate];
             if (item(c, d)) continue;
             if (homes[i] == none) {
-                const p = c.row(d).parent;
+                const p = c.column(d, .parent);
                 const at = f.position(p).?;
                 homes[i] = if (item(c, p)) @intCast(at * parts + @backingInt(Part.shell)) else homes[at];
                 var out: Sink = .{};
@@ -118,8 +118,9 @@ pub const Facts = struct {
         out.word(key[1]);
         const Tag = std.meta.Tag(SelfKey);
         const definition = key[1] == @backingInt(Tag.def) or key[1] == @backingInt(Tag.dynamic);
-        // The tags after those of `SelfKey` are the index's own: all impls of a trait, and three that a name follows.
-        if (definition) out.wide(f.name(.fromRaw(key[2]))) else if (key[1] > 256) out.bytes(f.db.symbols.get(@fromBackingInt(key[2]))) else out.word(key[2]);
+        // The tags after those of `SelfKey` are the index's own: all impls of a trait, and those that only a name tells apart.
+        if (definition) out.wide(f.name(.fromRaw(key[2]))) else out.word(key[2]);
+        out.bytes(f.db.symbols.get(@fromBackingInt(key[3])));
         return out.end();
     }
 
@@ -132,7 +133,7 @@ pub const Facts = struct {
         while (it.next()) |e| {
             var sum: Sink = .{};
             for (index.defs[e.value_ptr.start..][0..e.value_ptr.len]) |d| sum.wide(f.name(d));
-            const key: Bucket = .{ e.key_ptr.owner, e.key_ptr.tag, e.key_ptr.payload };
+            const key: Bucket = .{ e.key_ptr.owner, e.key_ptr.tag, e.key_ptr.payload, @backingInt(e.key_ptr.name) };
             out.putAssumeCapacity(f.bucketName(key), sum.end());
         }
         return out;
@@ -246,7 +247,7 @@ const Shared = struct {
             own[@backingInt(Part.scope)] = out.end();
         }
         if (!item(c, d)) return;
-        _ = arena.reset(.{ .retain_with_limit = 1 << 20 });
+        _ = arena.reset(.{ .retain_with_limit = @import("../fast/arena.zig").scratch_kept });
         var walk: Walk(*Shared) = .{ .a = arena.allocator(), .f = s.f, .c = c, .d = d, .part = .shell, .to = s };
         try walk.shell();
         own[@backingInt(Part.shell)] = walk.out.end();
@@ -298,7 +299,7 @@ fn Walk(comptime To: type) type {
         }
         /// False when there is none.
         fn body(w: *Self) A.Error!bool {
-            const p = w.c.row(w.d).place;
+            const p = w.c.column(w.d, .place);
             const value = switch (w.c.ast(p.buffer).get(p.node)) {
                 .item_fn => |x| x.body,
                 inline .item_const, .item_static => |x| x.value,

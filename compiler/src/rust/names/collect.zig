@@ -231,8 +231,12 @@ const Walk = struct {
     }
     fn noteImports(w: *Walk, ctx: Context, b: ids.Buffer, l: tree.List) !void {
         const t = w.c.ast(b);
-        for (t.list(l)) |n| if (t.tag(n) == .item_use)
-            try @import("builtin/attributes.zig").noteImports(w.c, ctx.scope, .{ .buffer = b, .node = t.as(.item_use, n).tree });
+        const attributes = @import("builtin/attributes.zig");
+        for (t.list(l)) |n| switch (t.tag(n)) {
+            .item_use => try attributes.noteImports(w.c, ctx.scope, .{ .buffer = b, .node = t.as(.item_use, n).tree }),
+            .item_extern_crate => if (ctx.scope == w.c.table.root) try attributes.noteCrate(w.c, w.c.symbol(.{ .buffer = b, .node = n }, t.as(.item_extern_crate, n).name)),
+            else => {},
+        };
     }
     fn statements(w: *Walk, ctx: Context, b: ids.Buffer, l: tree.List) anyerror!void {
         try w.noteImports(ctx, b, l);
@@ -268,12 +272,28 @@ const Walk = struct {
             .public => return .public,
             .crate => return .{ .restricted = c.table.root },
             .self => return .{ .restricted = module },
-            .super => if (module != c.table.root) return .{ .restricted = c.table.enclosingModule(c.scope(c.row(module).parent)) },
+            .super => if (module != c.table.root) return .{ .restricted = c.table.enclosingModule(c.scope(c.column(module, .parent))) },
             .in_path => {
                 const at = Place{ .buffer = p.buffer, .node = vis.path };
                 const r = try c.resolvePath(ctx.parent, at, .types, null);
                 try c.record(at, r);
-                if (r.res == .def and c.row(r.res.def).kind == .module) return .{ .restricted = r.res.def };
+                const around: Vis = .{ .restricted = module };
+                if (r.res == .err) return around;
+                const name = c.text(c.symbol(at, c.ast(p.buffer).token(at.node)));
+                if (r.unresolved != 0) {
+                    try c.fault(at, .unresolved_path, name);
+                    return around;
+                }
+                if (r.res != .def or c.column(r.res.def, .kind) != .module) {
+                    try c.fault(at, .no_module, name);
+                    return around;
+                }
+                var outer = module;
+                while (outer != r.res.def) : (outer = c.column(outer, .parent)) if (outer == c.table.root) {
+                    try c.fault(at, .unrelated_module, name);
+                    return around;
+                };
+                return .{ .restricted = outer };
             },
         }
         try c.fault(p, .private, "invalid visibility");
@@ -409,7 +429,6 @@ const Walk = struct {
                 const loaded = c.files.take(c.scratch, ctx.dir, c.text(name), m.path) catch |err| return c.fault(p, if (err == error.AmbiguousModuleFile) .ambiguous else .missing_file, @errorName(err));
                 sub.dir = loaded.child.dir;
                 const file = try c.source(loaded.parsed catch |err| return c.fault(p, .syntax, @errorName(err)), .{ .file = loaded.child.file.? });
-                if (c.ast(file.buffer).tag(file.node) != .root) return c.fault(p, .syntax, "module root");
                 const root = c.ast(file.buffer).as(.root, file.node);
                 const inner = try attrs.read(c, file, root.attrs) orelse return c.inactive.put(c.a, p, {});
                 m.macro_use = m.macro_use or inner.macro_use;
@@ -441,7 +460,19 @@ const Walk = struct {
                 };
             },
             .assoc_type, .assoc_fn, .assoc_const => if (parent.kind == .trait) try c.table.define(scope, if (kind == .assoc_type) .types else .values, bound, d, vis),
-            .param_lifetime, .param_const, .param_type => try c.params.put(c.work, .{ .owner = ctx.parent, .name = name }, d),
+            .param_lifetime, .param_const, .param_type => {
+                if (kind == .param_lifetime and reserved(c.text(name))) try c.fault(p, .lifetime_name, c.text(name));
+                // The lifetimes of the item around are `late.Walk.unshadowed`'s.
+                if (kind != .param_lifetime) switch (parent.kind) {
+                    .assoc_fn, .assoc_type, .assoc_const => if (c.params.get(.{ .owner = parent.parent, .name = name })) |around| {
+                        if (oneName(c, around, p)) try c.fault(p, .duplicate, c.text(name));
+                    },
+                    else => {},
+                };
+                const slot = try c.params.getOrPut(c.work, .{ .owner = ctx.parent, .name = name });
+                if (slot.found_existing and oneName(c, slot.value_ptr.*, p)) try c.fault(p, .duplicate, c.text(name));
+                slot.value_ptr.* = d;
+            },
             .macro => {
                 if (m.builtin == null) try c.table.sorts.put(c.table.a, d, .call);
                 if (node == .item_macro) try c.table.define(scope, .macros, bound, d, vis) else {
@@ -457,7 +488,7 @@ const Walk = struct {
             // Impls of one name are one witness, reached through the first.
             .impl => if (name != .empty) {
                 const first = c.table.defined(scope, .types, bound);
-                if (first == null or c.row(first.?).kind != .impl) try c.table.define(scope, .types, bound, d, vis);
+                if (first == null or c.column(first.?, .kind) != .impl) try c.table.define(scope, .types, bound, d, vis);
             },
             .use, .extern_crate, .field, .foreign_mod, .global_asm => {},
             .param_impl, .closure, .anon_const, .opaque_type, .constructor => unreachable,
@@ -584,7 +615,7 @@ const Walk = struct {
         const v = tt.index(c.a, c.symbols, tokens, @fromBackingInt(0)) catch |err| return c.fault(p, .syntax, @errorName(err));
         if (statement_call)
             return w.expanded(ctx, try c.parse(v, "", .{ .call = p }, .stmts));
-        const kind = c.row(ctx.parent).kind;
+        const kind = c.column(ctx.parent, .kind);
         const out = try c.parse(v, "", .{ .call = p }, switch (kind) {
             .trait => .trait_items,
             .impl => .impl_items,
@@ -640,7 +671,7 @@ const Walk = struct {
         const c = w.c;
         const input = proc.deriveInput(c, d, at) catch |err| {
             if (err == error.OutOfMemory) return err;
-            return c.fault(at, if (err == error.InvalidDeriveTarget) .invalid_attribute else .gap, try std.fmt.allocPrint(c.a, "{s}: {s}", .{ c.text(c.row(macro).name), @errorName(err) }));
+            return c.fault(at, if (err == error.InvalidDeriveTarget) .invalid_attribute else .gap, try std.fmt.allocPrint(c.a, "{s}: {s}", .{ c.text(c.column(macro, .name)), @errorName(err) }));
         };
         const scope = c.scope(d);
         const from = written(c, at.buffer);
@@ -683,7 +714,7 @@ fn rejected(c: *Crate, d: Def, p: Place, err: anyerror) !void {
         error.Ambiguous => .ambiguous,
         error.NoRuleMatched => .no_rule_matched,
         else => .gap,
-    }, try std.fmt.allocPrint(c.a, "{s}: {s}", .{ c.text(c.row(d).name), @errorName(err) }));
+    }, try std.fmt.allocPrint(c.a, "{s}: {s}", .{ c.text(c.column(d, .name)), @errorName(err) }));
 }
 const invoke = lexical.invoke;
 pub const declarative = lexical.declarative;
@@ -695,6 +726,26 @@ pub const opaqueMark = lexical.opaqueMark;
 const macroPath = lexical.macroPath;
 pub const bangPath = lexical.bangPath;
 pub const markedPath = lexical.markedPath;
+
+/// No parameter has this name.
+pub fn reserved(lifetime: []const u8) bool {
+    return std.mem.eql(u8, lifetime, "'static") or std.mem.eql(u8, lifetime, "'_");
+}
+
+/// Whether the generic parameter at `p` has the name of `other` to its writer too: an opaque macro's own names are apart.
+fn oneName(c: *Crate, other: Def, p: Place) bool {
+    var marks: [2]?Def = undefined;
+    for (&marks, [_]Place{ c.row(other).place, p }) |*mark, at| {
+        const t = c.ast(at.buffer);
+        const token = switch (t.get(at.node)) {
+            inline .param_lifetime, .param_type, .param_const => |x| x.name,
+            else => unreachable,
+        };
+        const from = definition(c, c.view(at.buffer).tokens.context(@backingInt(token)));
+        mark.* = if (opaqueMark(c, from)) from else null;
+    }
+    return marks[0] == marks[1];
+}
 
 pub fn expandBody(c: *Crate, owner: Def, local: ?Def, p: Place, n: tree.Index, args: tree.Range, kind: @import("../syntax/entry.zig").Entry) !void {
     const t = c.ast(p.buffer);

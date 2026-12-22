@@ -1,5 +1,6 @@
 const std = @import("std");
 const general = @import("../../fast/general.zig").general;
+const regalloc_check = @import("../regalloc_check.zig");
 const Allocator = std.mem.Allocator;
 const ssa = @import("../../ir/ssa/mod.zig");
 const work_pool = @import("../../fast/work_pool.zig");
@@ -206,6 +207,7 @@ pub fn compileWithDeps(a: Allocator, m: *const Module, cache: *DepBuild) !Compil
 }
 
 fn emit(comptime fused: bool, comptime ipra: bool, allocator: Allocator, module: *const Module, mode: CodegenMode, cpu: types.CpuFeatures, pending: ?[]bool, cache: anytype) (if (fused or @TypeOf(cache) != @TypeOf(null)) anyerror else CodegenError)!CompiledModule {
+    try regalloc_check.signatures(module);
     var out: CompiledModule = .{};
     errdefer out.deinit(allocator);
 

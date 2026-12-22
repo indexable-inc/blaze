@@ -2,6 +2,10 @@
 //! consumer has interned its strings. The expansion owns handle liveness.
 const std = @import("std");
 
+/// What the macro library reads and writes is said in these. The library holds the text, so a compiler with another one
+/// never takes it.
+pub const text = @embedFile("bridge.zig") ++ @embedFile("batch.zig") ++ @embedFile("server.zig");
+
 pub const Stream = enum(u32) { _ };
 pub const Span = enum(u32) { _ };
 pub const Delimiter = enum(u8) {

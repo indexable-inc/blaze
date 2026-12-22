@@ -171,12 +171,12 @@ pub const SsaBuilder = struct {
         return id;
     }
 
-    fn addPred(self: *SsaBuilder, target: BlockId, pred: BlockId) !void {
+    /// The end of the current block goes to `target`.
+    fn addPred(self: *SsaBuilder, target: BlockId) !void {
         const preds = &self.blocks.items[target].preds;
-        for (preds.items) |p| {
-            if (p == pred) return;
-        }
-        try preds.append(self.allocator, pred);
+        // A block ends once, so only this end can have named it before.
+        if (preds.getLastOrNull() == self.current_block) return;
+        try preds.append(self.allocator, self.current_block);
     }
 
     // --- Braun SSA variable interface ---
@@ -769,7 +769,7 @@ pub const SsaBuilder = struct {
     pub fn jump(self: *SsaBuilder, target: BlockId) !void {
         self.flushPendingStores();
         std.debug.assert(!self.blocks.items[self.current_block].terminated);
-        try self.addPred(target, self.current_block);
+        try self.addPred(target);
         self.blocks.items[self.current_block].terminated = true;
         _ = try self.emitBody(.{ .op = .jump, .ty = .void, .aux = target });
     }
@@ -777,8 +777,8 @@ pub const SsaBuilder = struct {
     pub fn branch(self: *SsaBuilder, cond: ValueId, true_blk: BlockId, false_blk: BlockId) !void {
         self.flushPendingStores();
         std.debug.assert(!self.blocks.items[self.current_block].terminated);
-        try self.addPred(true_blk, self.current_block);
-        try self.addPred(false_blk, self.current_block);
+        try self.addPred(true_blk);
+        try self.addPred(false_blk);
         self.blocks.items[self.current_block].terminated = true;
         _ = try self.emitBody(.{
             .op = .branch,
@@ -796,8 +796,8 @@ pub const SsaBuilder = struct {
         std.debug.assert(!block.terminated and self.pending_store.len == 0);
         const last = self.insts.items(.op)[block.body.items[block.body.items.len - 1]];
         std.debug.assert(last == .call or last == .call_indirect);
-        try self.addPred(normal, self.current_block);
-        try self.addPred(pad, self.current_block);
+        try self.addPred(normal);
+        try self.addPred(pad);
         self.blocks.items[self.current_block].terminated = true;
         _ = try self.emitBody(.{ .op = .unwind, .ty = .void, .rhs = pad, .aux = normal });
     }
@@ -831,6 +831,7 @@ pub const SsaBuilder = struct {
         self.flushPendingStores();
 
         try @import("placement.zig").settle(self);
+        graph.shorten(self);
         return graph.linearize(self);
     }
 };

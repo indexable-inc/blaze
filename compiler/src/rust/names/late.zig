@@ -35,7 +35,7 @@ pub fn resolve(a: A, c: *Crate, owner: ids.Def) !void {
 
 const Space = enum { local, label, lifetime, macro };
 const Key = struct { name: ids.Symbol, context: ids.Context, space: Space };
-const Entry = struct { key: Key, res: Res, prev: ?usize, label_scope: u32, region: usize = 0 };
+const Entry = struct { key: Key, res: Res, prev: ?usize, label_scope: u32, constants: u32, region: usize = 0 };
 const Region = struct {
     def: ids.Def,
     constrained: bool = false,
@@ -61,10 +61,16 @@ pub const Walk = struct {
     /// What `impl Trait` is outside a signature's own types: its own type, one more parameter, or not allowed.
     impls: enum { opaque_, parameter, refused } = .opaque_,
     barrier: u32 = 0,
+    /// How many constants inside the body are around this place.
+    constants: u32 = 0,
+    /// In the type of a constant parameter, which names no other parameter.
+    fixed: bool = false,
     depth: u32 = 0,
     recursion: u32 = 0,
     macro_depth: u32 = 0,
     canonical: ?struct { start: usize, end: usize } = null,
+    /// Where the names of the pattern or parameter list being read begin: each is new there. Null: nothing binds.
+    pattern: ?usize = null,
 
     fn ast(w: *Walk) *const tree.Tree {
         return w.c.ast(w.at.buffer);
@@ -111,11 +117,15 @@ pub const Walk = struct {
         try w.c.fault(w.at, if (w.c.outerParameter(w.owner, name, .types)) .outer_parameter else .unresolved_path, w.c.symbols.get(name));
         try w.set(.err);
     }
+    fn dependent(w: *Walk, name: ids.Symbol) !void {
+        try w.c.fault(w.at, .dependent_parameter, w.c.symbols.get(name));
+        try w.set(.err);
+    }
     fn push(w: *Walk, k: Key, res: Res) !void {
         const slot = try w.heads.getOrPut(w.a, k);
         const prev = if (slot.found_existing) slot.value_ptr.* else null;
         slot.value_ptr.* = w.stack.items.len;
-        try w.stack.append(w.a, .{ .key = k, .prev = prev, .res = res, .label_scope = w.barrier });
+        try w.stack.append(w.a, .{ .key = k, .prev = prev, .res = res, .label_scope = w.barrier, .constants = w.constants });
     }
     fn restore(w: *Walk, n: usize) void {
         while (w.stack.items.len > n) {
@@ -137,6 +147,7 @@ pub const Walk = struct {
                 r.bound_lifetime.depth = w.depth - r.bound_lifetime.depth;
                 return w.set(r);
             }
+            if (w.fixed) return w.dependent(k.name);
             const reg = &w.regions.items[e.region];
             switch (w.phase) {
                 .bounds => reg.in_bounds = true,
@@ -147,7 +158,7 @@ pub const Walk = struct {
             }
             return w.pending.append(w.a, .{ .place = w.at, .region = e.region, .depth = w.depth });
         }
-        if (w.c.candidate(w.owner, k.name, .types)) |r| return w.set(r);
+        if (w.c.candidate(w.owner, k.name, .types)) |r| return if (w.fixed) w.dependent(k.name) else w.set(r);
         return w.missing(k.name);
     }
     fn regionRes(r: Region, depth: u32) Res {
@@ -161,9 +172,14 @@ pub const Walk = struct {
     }
     fn binder(w: *Walk, list: tree.List) !void {
         if (list.len == 0) return;
-        for (w.ast().list(list)) |n| if (w.ast().tag(n) == .param_lifetime) {
+        for (w.ast().list(list), 0..) |n, i| if (w.ast().tag(n) == .param_lifetime) {
             const tok = w.ast().as(.param_lifetime, n).name;
             const k = w.key(tok, .lifetime);
+            if (collect.reserved(w.c.symbols.get(k.name))) try w.c.fault(w.at, .lifetime_name, w.c.symbols.get(k.name));
+            for (w.ast().list(list)[0..i]) |before| if (w.ast().tag(before) == .param_lifetime and std.meta.eql(w.key(w.ast().as(.param_lifetime, before).name, .lifetime), k)) {
+                try w.c.fault(w.at, .duplicate, w.c.symbols.get(k.name));
+                break;
+            };
             // A function's own lifetimes are on the stack too.
             if (w.heads.contains(k)) try w.c.fault(w.at, .duplicate, w.c.symbols.get(k.name)) else try w.unshadowed(tok, w.owner);
         };
@@ -193,7 +209,8 @@ pub const Walk = struct {
         w.phase = .bounds;
         try w.visit(f.generics);
         w.phase = .input;
-        try w.many(f.params);
+        // The names of a function without a body are not read.
+        try w.patterns(f.params, f.body != .none);
         w.phase = .output;
         try w.visit(f.ret);
         // The future that a call returns is a type of its own.
@@ -225,16 +242,26 @@ pub const Walk = struct {
         var first: ?Res = null;
         if (ns == .values and p.global == .no and p.qself == .none and segments.len == 1) {
             const k = w.key(t.token(segments[0]), .local);
-            if (w.lexical(k)) |e| first = e.res;
+            if (w.lexical(k)) |e| {
+                if (e.constants != w.constants) {
+                    try w.c.fault(w.at, .constant_local, w.c.symbols.get(k.name));
+                    return w.set(.err);
+                }
+                first = e.res;
+            }
         }
         var r = try w.c.resolvePath(w.owner, w.at, ns, first);
         // A module shadows a primitive as a prefix, never as a bare type.
-        if (ns == .types and p.global == .no and p.qself == .none and segments.len == 1 and r.res == .def and w.c.row(r.res.def).kind == .module) {
+        if (ns == .types and p.global == .no and p.qself == .none and segments.len == 1 and r.res == .def and w.c.column(r.res.def, .kind) == .module) {
             const word = w.c.text(w.c.symbol(w.at, t.token(segments[0])));
             if (std.meta.stringToEnum(@import("defs.zig").Prim, word)) |prim| {
                 if (prim != .never) r.res = .{ .prim = prim };
             }
         }
+        if (w.fixed and r.res == .def) switch (w.c.row(r.res.def).kind) {
+            .param_type, .param_const => return w.dependent(w.c.symbol(w.at, t.token(segments[0]))),
+            else => {},
+        };
         try w.c.record(w.at, r);
         const old = w.phase;
         defer w.phase = old;
@@ -245,14 +272,20 @@ pub const Walk = struct {
     }
     fn bind(w: *Walk, p: @FieldType(tree.Node, "pat_bind")) anyerror!void {
         const k = w.key(p.name, .local);
-        if (!p.flags.by_ref and !p.flags.is_mut and p.sub == .none) {
-            if (w.c.candidate(w.owner, k.name, .values)) |r| {
-                if (r == .def) {
-                    const row = w.c.row(r.def);
-                    if (row.kind == .const_ or row.kind == .assoc_const or row.kind == .param_const or row.kind == .constructor or row.kind == .variant) return w.set(r);
-                }
+        if (w.c.candidate(w.owner, k.name, .values)) |r| if (r == .def) {
+            const plain = !p.flags.by_ref and !p.flags.is_mut and p.sub == .none;
+            const constant_ = switch (w.c.row(r.def).kind) {
+                .const_, .assoc_const, .param_const, .variant => true,
+                .constructor => w.c.unit(r.def),
+                .static => false,
+                else => null,
+            };
+            if (constant_) |is| {
+                if (is and plain) return w.set(r);
+                // An opaque macro's own names meet none of its caller's.
+                if (w.macroContext(k.context) == .root) try w.c.fault(w.at, .shadowed, w.c.symbols.get(k.name));
             }
-        }
+        };
         var r: Res = .{ .local = w.at };
         // Each nested alternative inherits the first binding transitively.
         if (w.canonical) |range| {
@@ -260,9 +293,28 @@ pub const Walk = struct {
                 if (i >= range.start and i < range.end) r = w.stack.items[i].res;
             }
         }
+        if (r == .local and std.meta.eql(r.local, w.at)) if (w.pattern) |start| if (w.heads.get(k)) |i| if (i >= start) {
+            try w.c.fault(w.at, .duplicate, w.c.symbols.get(k.name));
+            try w.set(w.stack.items[i].res);
+            return w.visit(p.sub);
+        };
         try w.push(k, r);
         try w.set(r);
         try w.visit(p.sub);
+    }
+    fn patterns(w: *Walk, list: tree.List, binds: bool) anyerror!void {
+        const outer = .{ w.pattern, w.canonical };
+        defer w.pattern, w.canonical = outer;
+        w.pattern = if (binds) w.stack.items.len else null;
+        w.canonical = null;
+        try w.many(list);
+    }
+    fn whole(w: *Walk, n: Index) anyerror!void {
+        const outer = .{ w.pattern, w.canonical };
+        defer w.pattern, w.canonical = outer;
+        w.pattern = w.stack.items.len;
+        w.canonical = null;
+        try w.visit(n);
     }
     fn alternatives(w: *Walk, list: tree.List) anyerror!void {
         const alts = w.ast().list(list);
@@ -429,6 +481,8 @@ pub const Walk = struct {
         defer w.enclosing = outer;
         w.enclosing = try w.nested(n, .anon_const);
         w.c.rows.items(.const_context)[w.enclosing.?.index] = context;
+        w.constants += 1;
+        defer w.constants -= 1;
         try w.visit(n);
     }
     /// A constant in a parameter's default belongs to the parameter: it sees only the parameters before it.
@@ -466,6 +520,8 @@ pub const Walk = struct {
         defer w.enclosing = outer;
         const barrier = w.barrier;
         defer w.barrier = barrier;
+        const constants = w.constants;
+        defer w.constants = constants;
         switch (node) {
             // A block with items has its own traits in scope. Elsewhere the
             // body's owner says which ones are.
@@ -492,17 +548,18 @@ pub const Walk = struct {
                 // `impl A<T = impl B>` in an argument declares two parameters of the function, not one inside the other.
                 const parameter = w.phase == .input or w.impls == .parameter;
                 if (parameter) while (w.enclosing) |e| {
-                    if (w.c.row(e).kind != .param_impl) break;
-                    w.enclosing = w.c.row(e).parent;
+                    if (w.c.column(e, .kind) != .param_impl) break;
+                    w.enclosing = w.c.column(e, .parent);
                 };
                 // Without a row, lowering the type refuses it.
                 if (w.impls != .refused) w.enclosing = try w.nested(n, if (parameter) .param_impl else .opaque_type);
             },
             .block => |x| switch (x.kind) {
                 .plain, .unsafe_, .try_ => {},
-                .const_ => if (outer == null or !std.meta.eql(w.c.row(outer.?).place, w.at)) {
+                .const_ => if (outer == null or !std.meta.eql(w.c.column(outer.?, .place), w.at)) {
                     w.enclosing = try w.nested(n, .anon_const);
                     w.c.rows.items(.const_context)[w.enclosing.?.index] = .inline_body;
+                    w.constants += 1;
                 },
                 .async_, .async_move, .gen, .gen_move, .async_gen, .async_gen_move => {
                     w.enclosing = try w.nested(n, .closure);
@@ -560,9 +617,9 @@ pub const Walk = struct {
                 const outer_impls = w.impls;
                 defer w.impls = outer_impls;
                 w.impls = .refused;
-                switch (w.c.row(w.owner).kind) {
+                switch (w.c.column(w.owner, .kind)) {
                     .assoc_fn, .assoc_type, .assoc_const => for (w.ast().list(p.params)) |param| {
-                        if (w.ast().tag(param) == .param_lifetime) try w.unshadowed(w.ast().as(.param_lifetime, param).name, w.c.row(w.owner).parent);
+                        if (w.ast().tag(param) == .param_lifetime) try w.unshadowed(w.ast().as(.param_lifetime, param).name, w.c.column(w.owner, .parent));
                     },
                     else => {},
                 }
@@ -575,7 +632,7 @@ pub const Walk = struct {
                     // `fn f<I: Iterator<Item = impl A>>` and `impl<I: Iterator<Item = impl A>>` declare a parameter too.
                     const outer_impls = w.impls;
                     defer w.impls = outer_impls;
-                    switch (w.c.row(w.owner).kind) {
+                    switch (w.c.column(w.owner, .kind)) {
                         .fn_, .assoc_fn, .impl => w.impls = .parameter,
                         else => {},
                     }
@@ -584,7 +641,12 @@ pub const Walk = struct {
                 try w.default(n, p.default);
             },
             .param_const => |p| {
-                try w.visit(p.ty);
+                {
+                    const free = w.fixed;
+                    defer w.fixed = free;
+                    w.fixed = !w.c.enables(try w.c.symbols.intern("generic_const_parameter_types"));
+                    try w.visit(p.ty);
+                }
                 try w.default(n, p.default);
             },
             .where_bound => |p| {
@@ -606,7 +668,8 @@ pub const Walk = struct {
             .lifetime => try w.lifetime(t.token(n)),
             .param => |p| {
                 try w.visit(p.ty);
-                try w.visit(p.pat);
+                // The names in a signature without a body bind nothing, so they meet no constant either.
+                if (w.pattern != null) try w.visit(p.pat);
             },
             .param_self => |p| {
                 if (p.by_ref == .yes) try w.lifetime(p.lifetime.unwrap());
@@ -662,7 +725,7 @@ pub const Walk = struct {
                 w.barrier += 1;
                 defer w.barrier -= 1;
                 try w.binder(p.binder);
-                try w.many(p.params);
+                try w.patterns(p.params, tag == .expr_closure);
                 try w.visit(p.ret);
                 if (tag == .expr_closure) try w.visit(p.body);
             },
@@ -707,7 +770,7 @@ pub const Walk = struct {
                 try w.visit(p.ty);
                 try w.visit(p.init);
                 try w.visit(p.else_);
-                try w.visit(p.pat);
+                try w.whole(p.pat);
             },
             .block => |p| {
                 defer w.restore(checkpoint);
@@ -780,7 +843,7 @@ pub const Walk = struct {
             },
             .expr_let => |p| {
                 try w.visit(p.value);
-                try w.visit(p.pat);
+                try w.whole(p.pat);
             },
             .expr_match => |p| {
                 try w.visit(p.value);
@@ -788,7 +851,7 @@ pub const Walk = struct {
             },
             .arm => |p| {
                 defer w.restore(checkpoint);
-                try w.visit(p.pat);
+                try w.whole(p.pat);
                 try w.condition(p.guard);
                 try w.visit(p.body);
             },
@@ -797,7 +860,7 @@ pub const Walk = struct {
                 if (tag == .expr_for) try w.visit(p.iter);
                 try w.label(p.label, true);
                 if (tag == .expr_while) try w.condition(p.cond);
-                if (tag == .expr_for) try w.visit(p.pat);
+                if (tag == .expr_for) try w.whole(p.pat);
                 try w.visit(p.body);
             },
             .expr_break => |p| {
@@ -842,6 +905,49 @@ test "rust.names a name of the item around, and a label outside a closure, are r
         .{ "fn f() { fn g(x: T) {} }", .unresolved_path },
         .{ "fn f() { 'a: loop { || { break 'a }; } }", .outer_label },
         .{ "fn f() { 'a: loop {} break 'a; }", .unresolved_path },
+        .{ "fn f(x: u8) { fn g() { x; } }", .outer_local },
+        .{ "fn f() { let x = 1; { struct S; impl S { fn g() { || x; } } } }", .outer_local },
+        .{ "fn f() { { let x = 1; } fn g() { x; } }", .unresolved_path },
+        .{ "fn f() { fn g() { x; } let x = 1; }", .unresolved_path },
+        .{ "fn f() { fn g() { |x: u8| 1; x; } }", .unresolved_path },
+        .{ "fn f() { let x = 1; enum E { A = x } }", .constant_local },
+        .{ "fn f() { let x = 1; const Y: u8 = x; }", .constant_local },
+        .{ "fn f(x: usize) { [0; x]; }", .constant_local },
+        .{ "fn f(x: usize) { const { x }; }", .constant_local },
+        .{ "struct T(u8); fn f() { let T = 1; }", .shadowed },
+        .{ "struct U; fn f() { let ref U = 1; }", .shadowed },
+        .{ "const C: u8 = 1; fn f() { let mut C = 1; }", .shadowed },
+        .{ "static X: u8 = 1; fn f(X: u8) {}", .shadowed },
+        .{ "enum E { A(u8), B } use E::*; fn f() { let A = 1; }", .shadowed },
+        .{ "fn f<const N: usize>() { let mut N = 1; }", .shadowed },
+        .{ "fn f<T, T>() {}", .duplicate },
+        .{ "fn f<'a, 'a>() {}", .duplicate },
+        .{ "struct S<T, const T: usize>;", .duplicate },
+        .{ "trait R<T> { fn f<T>(); }", .duplicate },
+        .{ "trait R<T> { type X<T>; }", .duplicate },
+        .{ "struct S<T>(T); impl<T> S<T> { fn f<const T: u8>() {} }", .duplicate },
+        .{ "macro_rules! m { ($t:ident) => { fn f<T, $t>() {} } } m!(T);", .duplicate },
+        .{ "type F = for<'a, 'a> fn(&'a u8);", .duplicate },
+        .{ "fn f(a: u8, a: u8) {}", .duplicate },
+        .{ "fn f((a, b): (u8, u8), b: u8) {}", .duplicate },
+        .{ "fn f() { |a: u8, a: u8| a; }", .duplicate },
+        .{ "fn f(v: (u8, u8)) { let (a, a) = v; }", .duplicate },
+        .{ "fn f(v: u8) { match v { x @ x => {} } }", .duplicate },
+        .{ "fn f(v: (u8, u8)) { match v { (x, x) | (x, _) => {} } }", .duplicate },
+        .{ "fn f(v: (u8, u8)) { match v { (x, _) | (x, x) => {} } }", .duplicate },
+        .{ "fn f(v: (u8, u8)) { for (x, x) in v {} }", .duplicate },
+        .{ "mod a { pub fn f() {} } mod m { use crate::a::f; use crate::a::f as g; use crate::a::*; use crate::{a::f}; }", .duplicate },
+        .{ "mod m {} use self::m;", .duplicate },
+        .{ "struct S<'static>(u8);", .lifetime_name },
+        .{ "fn f<'_>() {}", .lifetime_name },
+        .{ "type F = for<'_> fn();", .lifetime_name },
+        .{ "struct S<'a, const N: &'a u8>;", .dependent_parameter },
+        .{ "fn f<'a, const N: &'a u8>(x: &'a u8) {}", .dependent_parameter },
+        .{ "struct S<const A: usize, const N: [u8; A]>;", .dependent_parameter },
+        .{ "struct S<T>(T); impl<T> S<T> { fn m<const N: T>() {} }", .dependent_parameter },
+        .{ "enum E {} pub(in crate::E) struct S;", .no_module },
+        .{ "mod m {} pub(in crate::m) struct S;", .unrelated_module },
+        .{ "pub(in crate::none) struct S;", .unresolved_path },
     }) |case| {
         errdefer std.debug.print("{s}\n", .{case[0]});
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -878,6 +984,15 @@ test "rust.names macros written in a loop use its label, given blocks end statem
         .{ "macro weak() { static WORD: () = (); } fn f() { weak!(); &WORD; }", 1 },
         .{ "macro weak($n:ident) { static $n: () = (); } fn f() { weak!(WORD); &WORD; }", 0 },
         .{ "macro weak() { { static WORD: () = (); { fn g() {} &WORD; } } } fn f() { weak!(); weak!(); }", 0 },
+        .{ "macro_rules! m { ($t:ident) => { fn f(a: u8, $t: u8) {} } } m!(a);", 0 },
+        .{ "macro m($t:ident) { fn f<T, $t>(a: T, b: $t) {} } m!(T);", 0 },
+        .{ "trait R { fn f(a: u8, a: u8); } type F = fn(a: u8, a: u8);", 0 },
+        .{ "static X: u8 = 1; struct T(u8); trait R { fn f(X: u8, T: T); } type F = fn(X: u8, T: T) -> T; extern \"C\" { fn g(X: u8, T: T); }", 0 },
+        .{ "static X: u8 = 1; fn f() { |X: u8| 1; }", 1 },
+        .{ "fn f<T>(a: u8) { fn g<T>(a: u8) {} let a = a; let a = |a: u8| a; }", 0 },
+        .{ "fn f(v: (u8, (u8, u8))) { match v { (x, (1, y) | (y, 1)) | (y, (x, _) | (_, x)) => {} (x, _) => {} } }", 0 },
+        .{ "fn f(v: u8) { match v { x if { let x = 1; true } => {} x => { let x = x; } } }", 0 },
+        .{ "mod a { pub fn f() {} pub mod f {} } use a::f; use a::f as g; use a::*;", 0 },
         .{ "fn f() { 'a: loop { macro_rules! next { () => { continue 'a } } next!(); } }", 0 },
         .{ "fn f() { 'a: loop { macro_rules! next { () => { break 'a } } { next!() } } }", 0 },
         .{ "trait T {} fn f<'a, U, const N: usize>(x: &'a U) -> impl T + use<'a, U, N> {}", 0 },

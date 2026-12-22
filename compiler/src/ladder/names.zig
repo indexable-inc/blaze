@@ -120,6 +120,7 @@ pub const Result = struct {
     inputs: u64 = 0,
     /// See `ledger.Root`.
     without: S = "",
+    needs: ledger.Needs = .initFill(&.{}),
     peak: u64 = 0,
     /// Where a scoring worker says which rung it is on.
     slot: ?*parts.Slot = null,
@@ -277,6 +278,7 @@ const Lane = struct {
     scripts: ?Replay = null,
     stage: Stage,
     part: ?*parts.Part = null,
+    store: ?*stored.Store = null,
 
     /// After a crate that got no memory, which can have stopped halfway in any of these.
     fn empty(l: *Lane) void {
@@ -380,7 +382,24 @@ const Lane = struct {
         r.enter(.names);
         r.graph_ns = p.graph_ns;
         r.graph_instructions = p.graph_instructions;
-        for (p.front.libraries) |lib| try r.waits(keep, lib.options.name, lib, null, false);
+        if (l.library) |library| {
+            const plan = &library.plan.?;
+            const starved = try wanting(a, plan);
+            const lacks = try lacking(a, plan);
+            var names_needed: std.ArrayList(S) = .empty;
+            for (plan.units, plan.built, 0..) |unit, built, i| {
+                const c = built orelse continue;
+                // `core` alone for a crate that asks for no more.
+                const loaded = for (p.plan.built) |user| {
+                    if (user) |u| if (u.loads(c.options.id)) break true;
+                } else false;
+                if (!loaded) continue;
+                try names_needed.append(keep, try keep.dupe(u8, path.basename(unit.package.dir)));
+                if (!starved[i]) try r.waits(keep, unit.package.name, c, lacks[i], plan.missingOutput(i));
+            }
+            r.needs.set(.sysroot, names_needed.items);
+        } else for (p.front.libraries) |lib| try r.waits(keep, lib.options.name, lib, null, false);
+        r.needs.set(.corpus, try packagesOf(keep, &p.plan, pkg.root));
         const starved = try wanting(a, &p.plan);
         const lacks = try lacking(a, &p.plan);
         for (p.plan.built, 0..) |built, i| {
@@ -409,6 +428,10 @@ const Lane = struct {
         const targets = try a.alloc(?*Result, p.front.crates.items.len);
         @memset(targets, null);
         for (roots) |c| targets[@backingInt(c.options.id)] = r;
+        if (l.store) |s| {
+            for (roots) |c| try stored.compare(s, a, l.scratch.child_allocator, &p, path.basename(pkg.root), l.library.?.front.crates.items.len, c, l.target, l.team);
+            return;
+        }
         var db = try p.front.queries(l.team.size());
         try items.score(&p.front, &db, keep, l.scratch.child_allocator, targets, l.stage, l.target, l.team, l.keys);
     }
@@ -502,6 +525,18 @@ const Requests = struct {
     }
 };
 
+/// The packages of a plan by the names that they have in a ledger, without the one in `root`.
+fn packagesOf(keep: A, plan: *const Plan, root: S) ![]const S {
+    var found: std.StringArrayHashMapUnmanaged(void) = .empty;
+    const own = path.basename(root);
+    for (plan.units, plan.built) |unit, built| {
+        const name = path.basename(unit.package.dir);
+        if (built == null or std.mem.eql(u8, name, own) or found.contains(name)) continue;
+        try found.put(keep, try keep.dupe(u8, name), {});
+    }
+    return found.keys();
+}
+
 /// The crates that need one without its script's output. Their faults may be for want of it, and
 /// that crate has a row, so they are not named as a cause.
 fn wanting(a: A, plan: *const Plan) ![]const bool {
@@ -540,8 +575,8 @@ const Lack = struct {
 
 fn missesName(f: defs.Fault) bool {
     return switch (f.code) {
-        .unresolved_import, .unresolved_path, .unresolved_macro => true,
-        .syntax, .outer_parameter, .outer_label, .no_rule_matched, .ambiguous, .private, .duplicate, .missing_file, .recursion_limit, .invalid_attribute, .compile_error, .feature_gate, .missing_library, .gap => false,
+        .unresolved_import, .unresolved_path, .unresolved_unstable, .unresolved_macro => true,
+        .syntax, .outer_parameter, .outer_label, .outer_local, .constant_local, .shadowed, .no_module, .unrelated_module, .dependent_parameter, .lifetime_name, .no_rule_matched, .ambiguous, .private, .duplicate, .missing_file, .recursion_limit, .invalid_attribute, .compile_error, .feature_gate, .missing_library, .gap => false,
     };
 }
 
@@ -613,6 +648,7 @@ pub fn run(a: A, io: Io, roots: []const []const u8, top: usize, names_root: ?[]c
 }
 
 const parts = @import("parts.zig");
+const stored = @import("stored.zig");
 const Budget = @import("../fast/budget.zig").Budget;
 const Shared = @import("../project/shared.zig").Shared;
 const session_mod = @import("../rust/session.zig");
@@ -620,12 +656,19 @@ const files = @import("../project/files.zig");
 const Library = @import("../project/library.zig").Library;
 const Replay = @import("../project/replay.zig").Replay;
 const project = @import("../project/package.zig");
-/// `twice` is `code` that also makes every shared instance in its program and refuses a difference.
-pub const Stage = enum { names, items, bodies, flow, code, twice, score };
+/// Where a score stops. Each has all before it: a body that types can stand on an item that is wrong, and code is made
+/// only of what something instantiates. `twice` is `code` that also makes every shared instance in its program and
+/// refuses a difference.
+pub const Stage = enum { names, items, bodies, flow, code, twice };
 const S = []const u8;
 
 pub fn runStage(_: A, io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlocked: bool, target: S, stage: Stage, failures: bool, w: *Io.Writer) !u8 {
-    return execute(io, roots, top, boundary, jobs, unlocked, target, stage, failures, w, null);
+    return execute(io, roots, top, boundary, jobs, unlocked, target, stage, failures, w, null, null);
+}
+
+/// See stored.zig. `store` is the directory with the files, which a second run finds full.
+pub fn runStored(io: Io, roots: []const S, top: usize, jobs: u32, target: S, store: S, w: *Io.Writer) !u8 {
+    return execute(io, roots, top, null, jobs, true, target, .code, false, w, null, store);
 }
 
 /// Scores what a parent asked for in `dir`.
@@ -638,21 +681,25 @@ pub fn work(a: A, io: Io, corpus: S, dir: S, jobs: u32, stage: Stage, target: S)
     }
     var buffer: [512]u8 = undefined;
     var discard = Io.Writer.Discarding.init(&buffer);
-    _ = try execute(io, &.{corpus}, 0, null, jobs, true, target, stage, false, &discard.writer, &part);
+    _ = try execute(io, &.{corpus}, 0, null, jobs, true, target, stage, false, &discard.writer, &part, null);
     if (part.failed) |err| return err;
     return 0;
 }
 
+/// The exit code when no crate got as far as a plan, so that a run without a verdict cannot look like one.
+pub const nothing_checked: u8 = 2;
+
 /// Whether a score that stops at `stage` measures `rung`.
 pub fn covers(stage: Stage, rung: Rung) bool {
-    return switch (rung) {
-        .graph, .lex, .syntax, .names => true,
-        .items => stage == .items or stage == .score,
-        .bodies => stage == .bodies or stage == .flow or stage == .score,
-        .flow => stage == .flow or stage == .score,
-        .code => stage == .code or stage == .twice or stage == .score,
-        .run, .reject => false,
+    const first: Stage = switch (rung) {
+        .graph, .lex, .syntax, .names => .names,
+        .items => .items,
+        .bodies => .bodies,
+        .flow => .flow,
+        .code => .code,
+        .run, .reject => return false,
     };
+    return @backingInt(stage) >= @backingInt(first);
 }
 
 /// Appends the first rows of DIR/top5000.tsv. False when DIR has none.
@@ -675,13 +722,21 @@ pub fn ranked(a: A, io: Io, dir: S, limit: usize, packages: *std.ArrayList(Packa
 
 fn record(a: A, part: *parts.Part, group: ledger.Group, pkg: Package, r: *Result) !void {
     if (r.failed) |err| try r.whole(a, if (r.graph_ns == 0) .graph else .names, .of(.of(err)), @errorName(err));
-    var root: ledger.Root = .{ .dir = pkg.root, .rows = r.rows, .costs = r.costs, .peak = r.peak, .inputs = r.inputs, .without = r.without, .class = r.class };
+    var root: ledger.Root = .{ .dir = pkg.root, .rows = r.rows, .costs = r.costs, .peak = r.peak, .inputs = r.inputs, .without = r.without, .needs = r.needs, .class = r.class };
     if (r.refuses) {
         // A gap can be why the source got there.
         root.class = for (r.rows.bad.items) |row| {
             if (row.mark == .gap and (row.rung == .graph or row.rung == .names)) break r.class;
         } else .source;
     }
+    // Such a name can also be there once a gap is closed or a script has run, and then other rows say so.
+    var toolchain = false;
+    for (r.rows.bad.items) |row| {
+        if (row.rung != .graph and row.rung != .names) continue;
+        toolchain = std.mem.startsWith(u8, row.reason, @tagName(defs.Code.unresolved_unstable) ++ ": ");
+        if (!toolchain) break;
+    }
+    if (toolchain and group == .corpus) root.class = .toolchain;
     root.cells.set(.graph, .{ .measured = true, .done = @intFromBool(r.graph_ns != 0), .total = 1, .ns = r.graph_ns, .instructions = r.graph_instructions });
     if (r.ns != 0) for (std.enums.values(Rung)) |rung| {
         if (!covers(part.stage, rung)) continue;
@@ -703,7 +758,7 @@ fn record(a: A, part: *parts.Part, group: ledger.Group, pkg: Package, r: *Result
     try part.record(group, &root);
 }
 
-fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlocked: bool, target: S, stage: Stage, failures: bool, w: *Io.Writer, part: ?*parts.Part) !u8 {
+fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlocked: bool, target: S, stage: Stage, failures: bool, w: *Io.Writer, part: ?*parts.Part, store: ?S) !u8 {
     if (roots.len == 0) return error.EmptyCorpus;
     var budget = Budget.init(std.heap.smp_allocator, 6_000_000_000);
     const backing = budget.allocator();
@@ -767,14 +822,21 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
         @memset(results, .{});
         // By unit: the crates that are not whole among those it needs, and itself.
         const broken = try a.alloc(std.bit_set.DynamicBitSetUnmanaged, units.len);
+        // By unit: all that it needs, and itself.
+        const reached = try a.alloc(std.bit_set.DynamicBitSetUnmanaged, units.len);
         const starved = try wanting(a, plan);
         const lacks = try lacking(a, plan);
         for (units, 0..) |unit, index| {
             broken[index] = try .initEmpty(a, units.len);
+            reached[index] = try .initEmpty(a, units.len);
             const c = plan.built[index] orelse continue;
             const elapsed = plan.ns[index];
             const missing = plan.missingOutput(index);
-            for (unit.dependencies) |dep| broken[index].setUnion(broken[dep.unit]);
+            for (unit.dependencies) |dep| {
+                broken[index].setUnion(broken[dep.unit]);
+                reached[index].setUnion(reached[dep.unit]);
+            }
+            defer reached[index].set(index);
             broken[index].setValue(index, missing or c.faults().len != 0 or c.total != c.resolved);
             const selected = requested.remove(unit.package.dir);
             if (!all and !selected) continue;
@@ -787,9 +849,13 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
             r.bytes = c.bytes;
             r.resolved = c.resolved;
             r.total = c.total;
+            const needs = try a.alloc(S, reached[index].count());
+            var each = reached[index].iterator(.{});
+            for (needs) |*name| name.* = path.basename(units[each.next().?].package.dir);
+            r.needs.set(.sysroot, needs);
             if (missing) try r.whole(a, .names, .gap, no_outputs);
-            var needs = broken[index].iterator(.{});
-            while (needs.next()) |i| if (i != index and !starved[i]) {
+            var unwhole = broken[index].iterator(.{});
+            while (unwhole.next()) |i| if (i != index and !starved[i]) {
                 try r.waits(a, units[i].package.name, plan.built[i].?, lacks[i], plan.missingOutput(i));
             };
             r.show_sites = part == null and (stage == .items or stage == .names);
@@ -847,9 +913,11 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
         lane.* = .{ .stage = stage, .target = target, .part = part, .budget = b, .scratch = .init(from), .keep = .init(from), .outputs = .init(from), .registry = .init(from) };
     }
     const dir = corpus orelse try files.corpus(a);
-    var shared: ?Shared = if (base_library != null and packages.items.len != 1) try .init(a, io, &base_library.?.front, 6_000_000_000) else null;
+    var shared: ?Shared = if (base_library != null and packages.items.len != 1) try .init(a, io, &base_library.?.front, .within(try @import("../accel/platform.zig").available(io))) else null;
     defer if (shared) |*s| s.deinit();
+    var files_of: ?stored.Store = if (store) |at| try .init(a, io, at, base_library.?.front.crates.items, &budget, w) else null;
     for (lanes, 0..) |*lane, i| {
+        lane.store = if (files_of) |*x| x else null;
         lane.unlocked = unlocked;
         // One package runs on the calling thread, so it may use the pool itself.
         lane.team = if (packages.items.len == 1) whole else .{};
@@ -875,6 +943,10 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
     const elapsed = now() - start;
 
     if (part != null) return 0;
+    if (files_of) |*x| {
+        for (packages.items, results) |pkg, r| if (r.failed) |err| try w.print("stored: {s} was not made: {t}\n", .{ path.basename(pkg.root), err });
+        return x.end();
+    }
     return items.summarize(a, packages.items, results, elapsed, lanes.len, stage, true, corpus != null, budget.exceeded(), top, failures, w);
 }
 

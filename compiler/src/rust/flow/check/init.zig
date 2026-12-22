@@ -10,6 +10,7 @@ const Fault = @import("../fault.zig").Fault;
 const Order = @import("../order.zig").Order;
 const Work = @import("../order.zig").Work;
 const States = @import("../states.zig").States;
+const Masks = @import("../states.zig").Masks;
 
 const Word = struct {
     unavailable: u64 = 0,
@@ -25,20 +26,13 @@ const Word = struct {
     }
 };
 
-// Field ids follow local ids. Only paths that can move need a bit.
-// The active sibling lists are scratch for one transfer, so restoring a
-// subtree visits moved descendants, never every sibling of every assignment.
-const Path = struct {
-    parent: g.Local = .ret,
-    first: g.Local = .ret,
-    next: g.Local = .ret,
-    prev: g.Local = .ret,
-};
+/// Where a path's bit is and where those of the paths below it are. A local has the bit of its number; the other
+/// paths follow in preorder, so what is below one of them is a range. Only paths that can move have a bit.
+const Path = struct { bit: u32, first: u32, end: u32 };
 const Paths = struct {
     ids: IdMap(Key, g.Local) = .empty,
+    /// Locals, then the paths of `ids`. None when there are only locals.
     nodes: []Path = &.{},
-    /// Every node whose links one transfer has set.
-    touched: std.DynamicBitSetUnmanaged = .{},
 
     fn intern(self: *Paths, a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, p: g.Place) !void {
         var id = p.local;
@@ -77,18 +71,34 @@ const Paths = struct {
         }
     }
 
-    fn activate(self: *Paths, start: g.Local, root_count: usize) void {
-        var id = start;
-        while (@backingInt(id) >= root_count) {
-            const node = &self.nodes[@backingInt(id)];
-            const parent = &self.nodes[@backingInt(node.parent)];
-            if (parent.first == id or node.prev != .ret) break;
-            self.touched.set(@backingInt(id));
-            self.touched.set(@backingInt(node.parent));
-            node.next = parent.first;
-            if (parent.first != .ret) self.nodes[@backingInt(parent.first)].prev = id;
-            parent.first = id;
-            id = node.parent;
+    fn number(self: *Paths, a: std.mem.Allocator, locals: usize) !void {
+        const n = locals + self.ids.count();
+        self.nodes = try a.alloc(Path, n);
+        // A path has a higher id than the one around it.
+        const around = try a.alloc(u32, n);
+        defer a.free(around);
+        const size = try a.alloc(u32, n);
+        defer a.free(size);
+        @memset(size, 0);
+        var it = self.ids.iterator();
+        while (it.next()) |entry| around[@backingInt(entry.value_ptr.*)] = entry.key_ptr.parent;
+        var id = n;
+        while (id > locals) {
+            id -= 1;
+            size[around[id]] += size[id] + 1;
+        }
+        var next: u32 = @intCast(locals);
+        for (self.nodes[0..locals], size[0..locals], 0..) |*node, below, l| {
+            node.* = .{ .bit = @intCast(l), .first = next, .end = next + below };
+            next += below;
+        }
+        // `size` says from here on how much of the range is taken.
+        @memset(size[0..locals], 0);
+        for (self.nodes[locals..], around[locals..], size[locals..]) |*node, up, *mine| {
+            const bit = self.nodes[up].first + size[up];
+            size[up] += mine.* + 1;
+            node.* = .{ .bit = bit, .first = bit + 1, .end = bit + 1 + mine.* };
+            mine.* = 0;
         }
     }
 };
@@ -102,7 +112,6 @@ const Analysis = struct {
     paths: Paths,
     /// By block.
     states: *States(Word),
-    state: []Word,
     /// The obligation words before a switch narrows them for one edge.
     saved: []Word,
     order: Order,
@@ -124,11 +133,16 @@ const Analysis = struct {
     }
     /// A canceled path ends no obligation, so it carries none.
     fn abandon(self: *Analysis, target: g.Block) !void {
-        const words = self.state[self.state.len - self.saved.len ..];
-        @memcpy(self.saved, words);
-        @memset(words, .{});
+        self.save();
+        for (0..self.saved.len) |i| self.states.at(self.states.width - self.saved.len + i).* = .{};
         try self.edge(target);
-        @memcpy(words, self.saved);
+        self.restore();
+    }
+    fn save(self: *Analysis) void {
+        for (self.saved, self.states.width - self.saved.len..) |*w, i| w.* = self.states.get(i);
+    }
+    fn restore(self: *Analysis) void {
+        for (self.saved, self.states.width - self.saved.len..) |w, i| self.states.at(i).* = w;
     }
 
     fn unwind(self: *Analysis, action: g.Unwind) !void {
@@ -148,7 +162,7 @@ const Analysis = struct {
         for (ends.drops, ends.key) |d, *state| {
             const drop = self.body.blocks[@backingInt(d)].terminator.drop;
             state.* = .free;
-            if (!self.plan.owed(self.state, .{ .move = drop.place })) continue;
+            if (!self.plan.owed(self.states, .{ .move = drop.place })) continue;
             self.fault = null;
             if (drop.with.? == .call) self.read(drop.with.?.call.context);
             state.* = if (self.fault == null and !self.divided(drop.place)) .owed else .lost;
@@ -156,19 +170,30 @@ const Analysis = struct {
     }
 
     fn word(self: *Analysis, local: g.Local) *Word {
-        return &self.state[@backingInt(local) >> 6];
+        return self.states.at(@backingInt(local) >> 6);
     }
 
     fn bit(local: g.Local) u64 {
         return @as(u64, 1) << @truncate(@backingInt(local));
     }
 
-    fn moved(self: *Analysis, id: g.Local) bool {
-        return self.word(id).moved & bit(id) != 0;
+    fn bitOf(self: *Analysis, id: g.Local) u32 {
+        const i = @backingInt(id);
+        return if (i < self.body.locals.len) i else self.paths.nodes[i].bit;
     }
 
+    fn moved(self: *Analysis, id: g.Local) bool {
+        const i = self.bitOf(id);
+        return self.states.get(i / 64).moved >> @truncate(i) & 1 != 0;
+    }
+
+    /// Something below it moved on its own.
     fn partial(self: *Analysis, id: g.Local) bool {
-        return self.paths.nodes.len != 0 and self.paths.nodes[@backingInt(id)].first != .ret;
+        if (self.paths.nodes.len == 0) return false;
+        const node = self.paths.nodes[@backingInt(id)];
+        var it: Masks = .{ .at = node.first, .end = node.end };
+        while (it.next()) |m| if (self.states.get(m.word).moved & m.bits != 0) return true;
+        return false;
     }
 
     fn divided(self: *Analysis, place: g.Place) bool {
@@ -187,29 +212,15 @@ const Analysis = struct {
         return id;
     }
 
-    fn unlink(self: *Analysis, id: g.Local) g.Local {
-        const node = &self.paths.nodes[@backingInt(id)];
-        if (node.prev != .ret) self.paths.nodes[@backingInt(node.prev)].next = node.next else self.paths.nodes[@backingInt(node.parent)].first = node.next;
-        if (node.next != .ret) self.paths.nodes[@backingInt(node.next)].prev = node.prev;
-        node.prev = .ret;
-        node.next = .ret;
-        return node.parent;
-    }
-
-    fn clear(self: *Analysis, start: g.Local) void {
+    fn clear(self: *Analysis, id: g.Local) void {
         if (self.paths.nodes.len == 0) return;
-        var id = start;
-        while (true) {
-            const node = &self.paths.nodes[@backingInt(id)];
-            if (node.first != .ret) {
-                id = node.first;
-                continue;
-            }
-            self.word(id).moved &= ~bit(id);
-            if (id == start) break;
-            id = self.unlink(id);
+        const node = self.paths.nodes[@backingInt(id)];
+        for ([_]Masks{ .{ .at = node.bit, .end = node.bit + 1 }, .{ .at = node.first, .end = node.end } }) |range| {
+            var it = range;
+            while (it.next()) |m| if (self.states.get(m.word).moved & m.bits != 0) {
+                self.states.at(m.word).moved &= ~m.bits;
+            };
         }
-        while (@backingInt(id) >= self.body.locals.len and !self.partial(id) and !self.moved(id)) id = self.unlink(id);
     }
 
     fn readLocal(self: *Analysis, local: g.Local) void {
@@ -217,7 +228,7 @@ const Analysis = struct {
     }
 
     fn access(self: *Analysis, place: g.Place, writing: bool) ?g.Local {
-        const w = self.word(place.local);
+        const w = self.states.get(@backingInt(place.local) >> 6);
         if (w.unavailable & bit(place.local) != 0 and self.fault == null) self.fault = .{ .origin = self.origin, .code = if (self.moved(place.local)) .moved else .uninitialized, .of = self.body.locals[@backingInt(place.local)].ty };
         var path: ?g.Local = place.local;
         var t = self.body.locals[@backingInt(place.local)].ty;
@@ -253,9 +264,9 @@ const Analysis = struct {
     fn consume(self: *Analysis, place: g.Place) !void {
         const id = self.part(place) orelse return error.PartialMove;
         if (place.path.len == 0) self.word(id).unavailable |= bit(id);
-        self.plan.move(self.state, place);
-        self.word(id).moved |= bit(id);
-        self.paths.activate(id, self.body.locals.len);
+        self.plan.move(self.states, place);
+        const at = self.bitOf(id);
+        self.states.at(at / 64).moved |= @as(u64, 1) << @truncate(at);
     }
 
     fn owe(self: *Analysis, code: ?@FieldType(Fault, "code")) void {
@@ -266,8 +277,6 @@ const Analysis = struct {
 
     fn write(self: *Analysis, place: g.Place) void {
         const local = place.local;
-        const w = self.word(local);
-        const mask = bit(local);
         if (place.path.len != 0) {
             const id = self.access(place, true);
             var t = self.body.locals[@backingInt(local)].ty;
@@ -278,6 +287,8 @@ const Analysis = struct {
             if (id) |field| if (self.moved(field) or self.partial(field)) self.clear(field);
             return;
         }
+        const w = self.word(local);
+        const mask = bit(local);
         if (w.assigned & mask != 0 and !self.body.locals[@backingInt(local)].mutable and self.fault == null) {
             self.fault = .{ .origin = self.origin, .code = .immutable };
         }
@@ -312,6 +323,7 @@ const Analysis = struct {
                     }
                     parent = try g.stepType(self.ts, parent, step);
                 }
+                if (refused == .borrowed_content and self.ts.tag(parent) == .slice) refused = .indexed_move;
                 if (refused) |code| {
                     if (self.fault == null) self.fault = .{ .origin = self.origin, .code = code, .of = parent };
                     return;
@@ -343,17 +355,17 @@ const Analysis = struct {
     fn statement(self: *Analysis, stmt: g.Statement) !void {
         switch (stmt) {
             .storage_live, .storage_dead => |local| {
-                self.owe(self.plan.discard(self.state, .of(local)));
+                self.owe(self.plan.discard(self.states, .of(local)));
                 self.kill(local);
             },
             .assign => |v| {
-                const owed = self.plan.assign(self.state, v.place, v.value);
+                const owed = self.plan.assign(self.states, v.place, v.value);
                 try self.rvalue(v.value);
                 self.write(v.place);
                 self.owe(owed);
             },
             .set_discriminant => return error.VariantInitialization,
-            .fake_read => |v| if (v.cause == .destructure) self.plan.destructure(self.state, v.place) else self.read(v.place),
+            .fake_read => |v| if (v.cause == .destructure) self.plan.destructure(self.states, v.place) else self.read(v.place),
             .assume => |op| try self.operand(op),
             .copy_nonoverlapping => |v| {
                 try self.operand(v.from);
@@ -367,17 +379,6 @@ const Analysis = struct {
 
     fn transfer(self: *Analysis, id: g.Block) !void {
         self.states.load(@backingInt(id));
-        if (self.paths.nodes.len != 0) {
-            var touched = self.paths.touched.iterator(.{});
-            while (touched.next()) |i| self.paths.nodes[i] = .{ .parent = self.paths.nodes[i].parent };
-            self.paths.touched.unsetAll();
-            const first = self.body.locals.len;
-            for (self.state[first >> 6 .. std.math.divCeil(usize, self.paths.nodes.len, 64) catch unreachable], first >> 6..) |w, i| {
-                var bits = w.moved;
-                if (i == first >> 6) bits &= ~@as(u64, 0) << @truncate(first);
-                while (bits != 0) : (bits &= bits - 1) self.paths.activate(@fromBackingInt(@as(u32, @intCast(i * 64 + @ctz(bits)))), first);
-            }
-        }
         const block = &self.body.blocks[@backingInt(id)];
         // A panic may leave obligations open; only a teardown looks at them there.
         self.unwinding = block.cleanup;
@@ -391,7 +392,7 @@ const Analysis = struct {
             .goto => |target| try self.edge(target),
             .return_ => {
                 self.readLocal(.ret);
-                self.owe(self.plan.exit(self.state));
+                self.owe(self.plan.exit(self.states));
             },
             .unwind_resume, .unwind_terminate, .unreachable_, .canceled => {},
             .switch_int => |v| {
@@ -402,38 +403,37 @@ const Analysis = struct {
                     if (v.otherwise) |target| try self.edge(target);
                     return;
                 };
-                const words = self.state[self.state.len - self.saved.len ..];
-                @memcpy(self.saved, words);
+                self.save();
                 for (targets) |t| {
-                    self.plan.is(self.state, subject, t.value);
+                    self.plan.is(self.states, subject, t.value);
                     try self.edge(t.block);
-                    @memcpy(words, self.saved);
+                    self.restore();
                 }
                 if (v.otherwise) |target| {
-                    for (targets) |t| self.plan.not(self.state, subject, t.value);
+                    for (targets) |t| self.plan.not(self.states, subject, t.value);
                     try self.edge(target);
                 }
             },
             .call => |v| {
-                self.owe(self.plan.give(self.state, v.callee, v.args));
+                self.owe(self.plan.give(self.states, v.callee, v.args));
                 try self.operand(v.callee);
                 try self.operands(v.args);
                 try self.unwind(v.unwind);
                 if (v.target) |target| {
                     self.write(v.dest);
-                    self.owe(self.plan.returned(self.state, v.callee, v.dest));
+                    self.owe(self.plan.returned(self.states, v.callee, v.dest));
                     try self.edge(target);
                 }
             },
             .tail_call => |v| {
                 try self.operand(v.callee);
-                self.owe(self.plan.give(self.state, v.callee, v.args));
+                self.owe(self.plan.give(self.states, v.callee, v.args));
                 try self.operands(v.args);
-                self.owe(self.plan.exit(self.state));
+                self.owe(self.plan.exit(self.states));
             },
             .drop => |v| {
                 // Before elaboration a drop of an uninitialized place is conditional.
-                const owed = self.plan.discard(self.state, v.place);
+                const owed = self.plan.discard(self.states, v.place);
                 if (v.with) |with| if (owed != null) switch (with) {
                     .ambiguous => self.owe(.linear_context),
                     .call => |c| {
@@ -475,7 +475,7 @@ const Analysis = struct {
             },
             .yield => |v| {
                 try self.operand(v.value);
-                self.owe(self.plan.suspended(self.state));
+                self.owe(self.plan.suspended(self.states));
                 if (v.on_drop) |target| try self.abandon(target);
                 self.write(v.resume_arg);
                 try self.edge(v.resume_at);
@@ -493,18 +493,11 @@ pub fn examine(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, plan: Plan,
     var paths: Paths = .{};
     defer paths.ids.deinit(a);
     defer a.free(paths.nodes);
-    defer paths.touched.deinit(a);
     if (b.projections.len != 0) {
         for (b.statements) |stmt| try paths.collect(a, ts, b, stmt);
         for (b.blocks) |*block| try paths.collect(a, ts, b, block.terminator);
         for (b.operands) |op| try paths.collect(a, ts, b, op);
-        if (paths.ids.count() != 0) {
-            paths.nodes = try a.alloc(Path, b.locals.len + paths.ids.count());
-            @memset(paths.nodes, .{});
-            paths.touched = try .initEmpty(a, paths.nodes.len);
-            var it = paths.ids.iterator();
-            while (it.next()) |entry| paths.nodes[@backingInt(entry.value_ptr.*)].parent = @fromBackingInt(entry.key_ptr.parent);
-        }
+        if (paths.ids.count() != 0) try paths.number(a, b.locals.len);
     }
     const width = (std.math.divCeil(usize, b.locals.len + paths.ids.count(), 64) catch return error.OutOfMemory) + plan.width();
     var states: States(Word) = try .init(a, n, width);
@@ -516,17 +509,15 @@ pub fn examine(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, plan: Plan,
     @memset(seen, false);
     const work: Work = try .init(a, order.blocks.len, .forward);
     defer work.deinit(a);
-    const state = states.words();
     const saved = try a.alloc(Word, plan.width());
     defer a.free(saved);
-    @memset(state, .{ .unavailable = ~@as(u64, 0) });
+    for (0..width) |i| states.at(i).* = .{ .unavailable = ~@as(u64, 0) };
     var analysis: Analysis = .{
         .plan = plan,
         .ts = ts,
         .body = b,
         .paths = paths,
         .states = &states,
-        .state = state,
         .saved = saved,
         .order = order,
         .seen = seen,
@@ -537,7 +528,7 @@ pub fn examine(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, plan: Plan,
     for (0..b.args) |i| {
         const l: g.Local = @fromBackingInt(@intCast(i + 1));
         analysis.write(.of(l));
-        if (!plan.consumes) plan.arrive(state, l);
+        if (!plan.consumes) plan.arrive(&states, l);
     }
     try analysis.edge(.entry);
     while (analysis.work.pop()) |at| try analysis.transfer(order.blocks[at]);

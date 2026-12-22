@@ -125,7 +125,7 @@ pub const Covered = struct {
             },
             else => return,
         } else return error.PatternDepth;
-        const def = c.ts.get(c.pat_ty[i]).adt.def;
+        const def = c.ts.field(c.pat_ty[i], .adt, .def);
         const adt = try c.q.adt(def);
         if (adt.kind == .enum_) {
             if (adt.flags.non_exhaustive and def.crate != c.b.owner.crate) return;

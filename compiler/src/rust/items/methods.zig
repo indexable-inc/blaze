@@ -36,7 +36,7 @@ pub fn check(q: anytype, member: Def, decl: Def, args: ty.List, projections: any
     }
     if (g.own.len != required_g.own.len) return q.fail(member, "E0049");
     for (g.own, required_g.own) |actual, formal| {
-        if (actual.sort != formal.sort) return q.fail(member, "E0049");
+        if (actual.sort != formal.sort) return q.fail(member, "E0053");
         if (actual.synthetic != formal.synthetic) return q.fail(member, "E0643");
         // No parameter can stand in the type of a constant, so nothing is substituted.
         if (actual.sort == .const_ and try q.typeOf(actual.def) != try q.typeOf(formal.def)) return q.fail(member, "E0053");
@@ -68,8 +68,8 @@ fn Compare(comptime Q: type) type {
             const g = try q.generics(c.member);
             const own = q.types.items(try q.identity(c.member))[g.start..];
             const subst = try types.solve.concat(q.types, q.types.items(c.trait_args), own);
-            var given = q.types.get(sig.sig).sig.tys;
-            var wanted = try types.fold.subst(q.types, q.types.get(declared.sig).sig.tys, subst);
+            var given = q.types.field(sig.sig, .sig, .tys);
+            var wanted = try types.fold.subst(q.types, q.types.field(declared.sig, .sig, .tys), subst);
             if (witness.named(q, c.projections.owner)) {
                 // Only what converts freely may differ from the trait's view, `Self via W`.
                 wanted = try witness.free(q.types, try c.projections.visit(wanted));
@@ -237,7 +237,9 @@ fn Compare(comptime Q: type) type {
                         switch (answer.status) {
                             .yes => {},
                             .no => return if (try @import("wf.zig").unexpanded(v.q, ts, answer.failed orelse pred)) error.GapUnexpandedMacro else "E0277",
-                            .ambiguous, .overflow => return error.GapTraitOpaque,
+                            // `impl It<Item = u8, Item = u16>` gives two answers, and each clause has its own.
+                            .ambiguous => if (term == null or ts.flags(pred).has_region or (try solver.prove(pred)).status != .yes) return error.GapTraitOpaque else continue,
+                            .overflow => return error.GapTraitOpaque,
                         }
                         const wanted = term orelse continue;
                         var t = wanted.term();
@@ -282,8 +284,8 @@ fn Compare(comptime Q: type) type {
                         // The longest that is said to be shorter than `t`.
                         var best: ?ty.Term = null;
                         for (ts.items(p.solver.env)) |fact| if (outlives.is(ts, fact.term())) p.better(&best, t, try outlives.read(ts, fact.term()));
-                        if (ts.tag(t) == .alias) for (try p.solver.q.itemBounds(ts.get(t).alias.def)) |b| if (outlives.is(ts, b))
-                            p.better(&best, t, try outlives.instance(ts, b, ts.get(t).alias.args));
+                        if (ts.tag(t) == .alias) for (try p.solver.q.itemBounds(ts.field(t, .alias, .def))) |b| if (outlives.is(ts, b))
+                            p.better(&best, t, try outlives.instance(ts, b, ts.field(t, .alias, .args)));
                         for (p.granted) |b| p.better(&best, t, .{ .subject = b.subject, .bound = b.bound, .binder = false });
                         if (best) |r| {
                             try p.relation.longer(r, p.bound);
@@ -296,7 +298,7 @@ fn Compare(comptime Q: type) type {
                     },
                     // Lifetimes that it binds itself constrain nothing.
                     .fn_ptr => return error.GapTraitOpaque,
-                    .dynamic => return p.visit(ts.get(t).dynamic.region),
+                    .dynamic => return p.visit(ts.field(t, .dynamic, .region)),
                     else => {},
                 }
                 return types.fold.mapChildren(ts, t, p);
@@ -340,7 +342,7 @@ fn SuperTypes(comptime Q: type) type {
                 error.AmbiguousImpl => return t,
                 else => return err,
             } orelse return t;
-            if (ts.flags(inst.args).has_infer) return t;
+            if (inst.args.isLocal()) return t;
             const imp = try s.q.impl(inst.def);
             const member = imp.provides(s.q, p.def) orelse return t;
             if (s.q.node(member).item_type.flags.is_default or s.q.node(inst.def).item_impl.flags.is_default) return t;

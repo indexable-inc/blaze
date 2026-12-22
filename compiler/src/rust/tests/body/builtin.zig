@@ -116,6 +116,11 @@ test "rust.body resolved assembly aliases, split outputs and local operands" {
         .{ "(x: Raw<V>, y: V)", null },
         .{ "(x: Raw<Pair>, y: Pair)", error.AssemblyOperandType },
         .{ "(x: u64, y: *const u8)", null },
+        // Only a value that is read turns from a reference into a pointer.
+        .{ "(x: &Pair, y: u64)", null },
+        .{ "(x: u64, y: &Pair)", error.AssemblyOperandType },
+        .{ "(x: Raw<&u64>, y: u64)", error.AssemblyOperandType },
+        .{ "(x: &[u8], y: u64)", error.AssemblyPointerMetadata },
         .{ "(x: u64, y: f64)", error.AssemblyRegisterWidth },
         .{ "(x: u128, y: u128)", error.AssemblyRegisterClass },
     }) |case| {

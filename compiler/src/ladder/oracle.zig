@@ -226,15 +226,21 @@ pub fn command(a: A, panic: Panic, args: []const S, env: []const Env) ![]const S
 }
 
 pub fn build(a: A, io: Io, argv: []const S) !void {
+    const text = try refusal(a, io, argv) orelse return;
+    std.log.err("rustc {s}", .{text});
+    return error.OracleCompilationFailed;
+}
+
+/// How rustc ended and what it said, or null when it built what `argv` asks for.
+pub fn refusal(a: A, io: Io, argv: []const S) !?S {
     const done = try std.process.run(a, io, .{
         .argv = argv,
         .timeout = after(io, 120),
         .stdout_limit = .limited(1 << 20),
         .stderr_limit = .limited(1 << 20),
     });
-    if (done.term.success()) return;
-    std.log.err("rustc {f}: {s}", .{ done.term, done.stderr });
-    return error.OracleCompilationFailed;
+    if (done.term.success()) return null;
+    return try std.fmt.allocPrint(a, "{f}: {s}", .{ done.term, done.stderr });
 }
 
 /// rustc for the code of packages. It and their macros read the toolchain, the system and `reads`,

@@ -90,7 +90,7 @@ pub fn lower(a: A, names: anytype, owner: ids.Def, symbols: *Symbols) Error!h.Bo
     const inner = try b.expr(body);
     const value = if (deferred.len == 0) inner else try b.push(body, .{ .block = .{ .stmts = deferred, .tail = .of(inner), .is_unsafe = false, .labelled = false } });
     std.mem.sortUnstable(h.Body.Foreign, b.foreign.items, {}, h.Body.Foreign.before);
-    return .{ .owner = owner, .params = params, .value = value, .exprs = b.exprs.items, .expr_origins = b.origins.items, .pats = b.pats.items, .pat_origins = b.pat_origins.items, .ty_nodes = b.types.items, .locals = b.locals.items, .arms = b.arms.items, .stmts = b.stmts.items, .field_inits = b.fields.items, .field_pats = b.pattern_fields.items, .extra = b.words.items, .unrolled = b.unrolled, .edition = b.edition, .foreign = b.foreign.items, .capabilities = b.capabilities.items };
+    return .{ .owner = owner, .params = params, .value = value, .exprs = b.exprs.items, .expr_origins = b.origins.items, .pats = b.pats.items, .pat_origins = b.pat_origins.items, .ty_nodes = b.types.items, .locals = b.locals.items, .arms = b.arms.items, .stmts = b.stmts.items, .field_inits = b.fields.items, .field_pats = b.pattern_fields.items, .extra = b.words.items, .fields = b.field_names.items, .unrolled = b.unrolled, .edition = b.edition, .foreign = b.foreign.items, .capabilities = b.capabilities.items };
 }
 
 pub fn reserve(comptime T: type, a: A, items: *List(T), count: u32) Error!u32 {
@@ -125,6 +125,7 @@ fn Builder(comptime Names: type) type {
         fields: List(h.FieldInit) = .empty,
         pattern_fields: List(h.FieldPat) = .empty,
         words: List(u32) = .empty,
+        field_names: List(ids.Symbol) = .empty,
         bindings: IdMap(Place, h.Local) = .empty,
         labels: IdMap(Place, E) = .empty,
         children: IdMap(Place, ids.Def) = .empty,
@@ -175,14 +176,14 @@ fn Builder(comptime Names: type) type {
         pub fn child(b: *B, i: I) Error!ids.Def {
             if (!b.scope.indexed) {
                 // The items of a `const {}` block have a module at the place of the constant.
-                for (b.names.children(b.scope.owner)) |d| if (b.names.row(d).kind != .module) try b.children.put(b.a, b.names.row(d).place, d);
+                for (b.names.children(b.scope.owner)) |d| if (b.names.column(d, .kind) != .module) try b.children.put(b.a, b.names.column(d, .place), d);
                 b.scope.indexed = true;
             }
             const place = b.placeOf(i);
             if (b.children.get(place)) |d| return d;
             // A block with declarations has its own module in names.
             if (comptime @TypeOf(b.names.*) == @import("../../names/crate.zig").Crate) {
-                if (b.names.owners.get(place)) |d| if (b.names.row(d).kind != .module or b.tree().tag(i) == .item_mod) return d;
+                if (b.names.owners.get(place)) |d| if (b.names.column(d, .kind) != .module or b.tree().tag(i) == .item_mod) return d;
             }
             return error.MissingDefinition;
         }
@@ -273,7 +274,7 @@ fn Builder(comptime Names: type) type {
                         .assoc_fn, .assoc_const, .assoc_type => row.parent,
                         else => return error.QualifiedPath,
                     };
-                    if (b.names.row(parent).kind != .trait) return error.QualifiedPath;
+                    if (b.names.column(parent, .kind) != .trait) return error.QualifiedPath;
                     base = .{ .qualified = .{ .self = subject, .trait = parent } };
                 }
             }
@@ -325,7 +326,7 @@ fn Builder(comptime Names: type) type {
                         const resolved = try b.lookup(x.path);
                         if (resolved.res == .def and resolved.unresolved == 0) {
                             const d = resolved.res.def;
-                            const kind = b.names.row(d).kind;
+                            const kind = b.names.column(d, .kind);
                             if (kind == .param_const or kind == .const_ or kind == .assoc_const) break :blk .{ .const_ = d };
                         }
                         break :blk .{ .ty = try b.tyNode(n) };
@@ -376,7 +377,7 @@ fn Builder(comptime Names: type) type {
             });
         }
         fn unit(b: *B, i: I, p: *const h.Path) Error!h.PatNode {
-            const constructor = p.rest.len == 0 and p.base == .res and (p.base.res != .def or switch (b.names.row(p.base.res.def).kind) {
+            const constructor = p.rest.len == 0 and p.base == .res and (p.base.res != .def or switch (b.names.column(p.base.res.def, .kind)) {
                 .const_, .assoc_const, .param_const => false,
                 else => true,
             });
@@ -435,7 +436,7 @@ fn Builder(comptime Names: type) type {
         fn block(b: *B, i: I, x: @FieldType(t.Node, "block")) Error!E {
             switch (x.kind) {
                 .plain, .unsafe_ => {},
-                .const_ => if (b.depth != 1 or b.names.row(b.scope.owner).kind != .anon_const) return b.push(i, .{ .const_block = try b.child(i) }),
+                .const_ => if (b.depth != 1 or b.names.column(b.scope.owner, .kind) != .anon_const) return b.push(i, .{ .const_block = try b.child(i) }),
                 .try_ => return sugar.tryBlock(b, i, x),
                 .async_, .async_move, .gen, .gen_move, .async_gen, .async_gen_move => return sugar.coroutine(b, i, x),
             }

@@ -26,6 +26,20 @@ pub fn fixed(q: anytype, t: ty.Ty) bool {
     return !flags.has_param and !flags.has_infer and !flags.has_placeholder and !flags.has_err and flags.outer == 0;
 }
 
+/// Whether each region of `t` is `'static`, erased or bound inside `t`. Any other one is
+/// the enclosing body's, and is lost here.
+pub fn closed(q: anytype, d: Def, t: ty.Ty) Error!bool {
+    const flags = q.types.flags(t);
+    if (!flags.has_region) return true;
+    if (flags.has_infer or flags.has_placeholder or flags.has_err or flags.outer != 0) return false;
+    if (!flags.has_param) return true;
+    const without = fold.eraseFree(q.types, t) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return q.gap(d, "regions of an inline constant"),
+    };
+    return without == t;
+}
+
 fn declared(q: anytype, d: Def, path: Index) Error!?ty.Ty {
     const def = target(q, d, path) orelse return null;
     switch (q.kind(def)) {
@@ -75,7 +89,7 @@ fn resultType(q: anytype, d: Def, call: @FieldType(tree.Node, "expr_call"), allo
         else => return null,
     }
     const sig = try q.signature(def);
-    const terms = q.types.items(q.types.get(sig.sig).sig.tys);
+    const terms = q.types.items(q.types.field(sig.sig, .sig, .tys));
     const result = terms[terms.len - 1].term();
     if (fixed(q, result)) return result;
     const segs = tr.list(tr.as(.path, path).segments);
@@ -138,7 +152,7 @@ pub fn equivalent(q: anytype, lhs: ty.Term, rhs: ty.Term) Error!bool {
     const y = q.types.get(rhs).ct_unevaluated;
     if (x.args != ty.Term.no_args or y.args != ty.Term.no_args) return false;
     if (q.kind(x.def) != .anon_const or q.kind(y.def) != .anon_const) return false;
-    return sameExpr(q, x.def, q.row(x.def).place.node, y.def, q.row(y.def).place.node, 0);
+    return sameExpr(q, x.def, q.column(x.def, .place).node, y.def, q.column(y.def, .place).node, 0);
 }
 
 fn sameExpr(q: anytype, a: Def, left: Index, b: Def, right: Index, depth: usize) Error!bool {
@@ -212,7 +226,7 @@ fn groundArgs(q: anytype, d: Def, def: Def, path: Index) Error!?ty.List {
 
 // Only forms whose type is fixed without contextual body inference.
 pub fn inlineConstant(q: anytype, d: Def) Error!?ty.Ty {
-    return blockType(q, d, q.row(d).place.node, 0);
+    return blockType(q, d, q.column(d, .place).node, 0);
 }
 
 fn expandedType(q: anytype, d: Def, n: Index, depth: u32) Error!?ty.Ty {

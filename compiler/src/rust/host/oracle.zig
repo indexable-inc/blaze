@@ -24,11 +24,11 @@ fn run(single: c.Client, pair: c.Client, generate: c.Client, pair_generate: c.Cl
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
         const a = arena.allocator();
-        var s = Server{ .a = a, .spans = &.{.{ .start = 0, .end = 1, .file = "input", .local = null, .parent = null, .source = span, .line = 1, .column = 1, .context = 0 }} };
+        var s = Server{ .a = a, .lists = a, .spans = &.{.{ .start = 0, .end = 1, .file = "input", .local = null, .parent = null, .source = span, .line = 1, .column = 1, .context = 0 }} };
         const scratch = try a.alloc(u8, 4 << 20);
         if (i == 5) {
             var statics: @import("statics.zig").Statics = try .of(a, @ptrCast(&exercise));
-            const frame = try @import("batch.zig").serve(a, &.{ .{ .entry = generate, .attribute = false }, .{ .entry = pair_generate, .attribute = true } }, packet, null, &statics, quiet);
+            const frame = try @import("batch.zig").serve(a, std.heap.c_allocator, &.{ .{ .entry = generate, .attribute = false }, .{ .entry = pair_generate, .attribute = true } }, packet, null, &statics, quiet);
             if (std.c.write(1, frame.ptr, frame.len) != frame.len) return error.WriteFailed;
             return;
         }

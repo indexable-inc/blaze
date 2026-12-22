@@ -33,6 +33,12 @@ pub fn family(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: 
     var paid: Paid = .empty;
     const out = try members(a, ts, q, cache, h, t, declared, edition, checks, children, part, if (t.outlives.len == 0 or part == .instance) null else &paid, false);
     if (out == .fault or part == .instance) return out;
+    if (try @import("endless.zig").find(a, ts, q, cache, h.owner, t)) |d| {
+        // A place is one of this crate.
+        const here = if (d.crate == h.owner.crate) d else h.owner;
+        const at = q.row(here).place;
+        return .{ .fault = .{ .code = .endless, .origin = .{ .place = at, .token = q.db.crates[here.crate].ast(at.buffer).token(at.node) } } };
+    }
     const Debts = @import("debts.zig").Debts(@TypeOf(q));
     const none: Debts = .{ .a = a, .ts = ts, .q = q, .cache = cache, .paid = &paid, .generic = t.args == ty.List.no_args, .owner = h.owner };
     var debts = none;
@@ -136,7 +142,7 @@ pub fn suspended(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.B
 /// this from the program it is in.
 pub fn overflows(q: anytype, d: ids.Def) bool {
     if (comptime !@import("../body/written.zig").known(@TypeOf(q))) return false;
-    return q.db.crates[d.crate].options.cfg.overflow() or @import("../items/data.zig").hasAttribute(q, d, "rustc_inherit_overflow_checks");
+    return q.db.crates[d.crate].options.cfg.overflow() or @import("../items/data.zig").hasAttribute(q, d, .rustc_inherit_overflow_checks);
 }
 fn members(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: *const hir.Body, t: *const typed.Typed, declared: ty.Ty, edition: ids.Edition, checks: bool, children: ?*std.ArrayList(g.Body), part: Part, paid: ?*Paid, thorough: bool) !Result {
     // Evaluation never runs a closure, so what a constant checks is no concern of the closures in it.

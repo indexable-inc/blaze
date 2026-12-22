@@ -160,6 +160,7 @@ pub const Command = struct {
         var self: Command = .{ .published = published, .making = making };
         if (try host.images.Store.open(a, io, try making.directory())) |found| {
             var store = madeBy(found, native);
+            if (store.library == null) try store.bring(a, try self.published.store.macroLibrary(a));
             store.known = known;
             self.own = try .open(a, store);
         }

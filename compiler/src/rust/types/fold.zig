@@ -6,10 +6,22 @@ const Types = ty.Types;
 const Term = ty.Term;
 const Arg = ty.Arg;
 
-pub const Error = error{ OutOfMemory, MissingArgument, WrongArgumentSort, BinderOverflow, FoldOverflow, NotFreeVariable };
+pub const Error = ty.Error || error{ MissingArgument, WrongArgumentSort, BinderOverflow, FoldOverflow, NotFreeVariable };
 
 pub fn subst(ts: Types, t: Term, args: Term) Error!Term {
     var walk: Walk = .{ .ts = ts, .op = .{ .subst = args } };
+    return walk.run(t);
+}
+
+/// `erase(subst(t, args))` in one walk, without the term between them.
+pub fn substErase(ts: Types, t: Term, args: Term) Error!Term {
+    var walk: Walk = .{ .ts = ts, .op = .{ .plain = .{ .args = args, .which = .outer } } };
+    return walk.run(t);
+}
+
+/// `eraseFree(subst(t, args))` in one walk.
+pub fn substEraseFree(ts: Types, t: Term, args: Term) Error!Term {
+    var walk: Walk = .{ .ts = ts, .op = .{ .plain = .{ .args = args, .which = .free } } };
     return walk.run(t);
 }
 
@@ -111,6 +123,7 @@ pub fn replaceFree(ts: Types, t: Term, from: Term, to: Arg) Error!Term {
 const Walk = struct {
     // A shared subterm can occur under different numbers of binders.
     const Key = packed struct(u64) { term: Term, depth: u32 };
+    const Erase = enum { all, outer, free, known, static, vague };
     ts: Types,
     depth: u32 = 0,
     nesting: u32 = 0,
@@ -120,9 +133,10 @@ const Walk = struct {
     spill: IdMap(u64, Term) = .empty,
     op: union(enum) {
         subst: Term,
+        plain: struct { args: Term, which: Erase },
         open: Term,
         shift: u32,
-        erase: enum { all, outer, free, known, static, vague },
+        erase: Erase,
         replace: struct { from: Term, to: Term, facts: ty.Flags },
         hold: struct { held: *Held, binders: u32 },
         release: *const Held,
@@ -134,6 +148,7 @@ const Walk = struct {
             .open, .shift, .hold => f.outer > self.depth,
             .release => f.has_placeholder,
             .erase => f.has_region,
+            .plain => f.has_param or f.has_region,
             .replace => |r| (f.has_infer and r.facts.has_infer) or
                 (f.has_param and r.facts.has_param) or
                 (f.has_placeholder and r.facts.has_placeholder),
@@ -141,16 +156,45 @@ const Walk = struct {
     }
 
     fn argument(self: *Walk, list: Term, index: u32, sort: ty.Sort) Error!Term {
+        return shift(self.ts, try self.given(list, index, sort), self.depth);
+    }
+    fn given(self: *Walk, list: Term, index: u32, sort: ty.Sort) Error!Term {
         const args = self.ts.items(list);
         if (index >= args.len) return error.MissingArgument;
         const arg = args[index];
         if (arg.sort != sort) return error.WrongArgumentSort;
-        return shift(self.ts, arg.term(), self.depth);
+        return arg.term();
+    }
+
+    /// What a region becomes, or null for what is none.
+    fn erased(self: *const Walk, kind: ty.Tag, t: Term, which: Erase) ?Term {
+        const goes = switch (kind) {
+            .re_erased => false,
+            .re_static => which != .vague,
+            .re_param, .re_infer => which != .static,
+            .re_placeholder => which != .known and which != .static,
+            .re_bound => which == .all or ((which == .outer or which == .vague) and self.ts.field(t, .re_bound, .depth) >= self.depth),
+            else => return null,
+        };
+        return if (goes) .re_erased else t;
     }
 
     fn run(self: *Walk, t: Term) Error!Term {
         defer self.spill.deinit(self.ts.allocator());
-        return self.visit(t);
+        // A body asks for the same few types again and again.
+        const op: u4, const args: Term = switch (self.op) {
+            .subst => |args| .{ 1, args },
+            .erase => |which| .{ 2 + @as(u4, @backingInt(which)), .no_args },
+            .plain => |p| .{ if (p.which == .free) 8 else 9, p.args },
+            .open, .shift, .replace, .hold, .release => return self.visit(t),
+        };
+        if (!self.relevant(self.ts.flags(t))) return t;
+        // One look at the arguments is as cheap.
+        if (Types.parts(self.ts.tag(t)) == 0 and self.ts.tag(t) != .list) return self.visit(t);
+        if (self.ts.kept(op, t, args)) |known| return known;
+        const result = try self.visit(t);
+        try self.ts.keep(op, t, args, result);
+        return result;
     }
 
     pub fn visit(self: *Walk, t: Term) Error!Term {
@@ -158,49 +202,51 @@ const Walk = struct {
         if (self.nesting == 256) return error.FoldOverflow;
         self.nesting += 1;
         defer self.nesting -= 1;
-        const kind = self.ts.get(t);
+        const kind = self.ts.tag(t);
         switch (self.op) {
             .subst => |args| switch (kind) {
-                .param => |p| return self.argument(args, p.index, .ty),
-                .re_param => |p| return self.argument(args, p.index, .region),
-                .ct_param => |p| return self.argument(args, p.index, .const_),
+                .param => return self.argument(args, self.ts.field(t, .param, .index), .ty),
+                .re_param => return self.argument(args, self.ts.field(t, .re_param, .index), .region),
+                .ct_param => return self.argument(args, self.ts.field(t, .ct_param, .index), .const_),
                 else => {},
             },
             .shift => |amount| if (kind == .re_bound) {
-                const b = kind.re_bound;
+                const b = self.ts.get(t).re_bound;
                 // The summary stores depth + 1 in a u15.
                 if (amount >= std.math.maxInt(u15) - b.depth) return error.BinderOverflow;
                 return self.ts.make(.{ .re_bound = .{ .depth = b.depth + amount, .index = b.index } });
             },
             .open => |args| if (kind == .re_bound) {
-                const b = kind.re_bound;
+                const b = self.ts.get(t).re_bound;
                 if (b.depth == self.depth) return self.argument(args, b.index, .region);
                 return self.ts.make(.{ .re_bound = .{ .depth = b.depth - 1, .index = b.index } });
             },
-            .erase => |which| switch (kind) {
-                .re_static => return if (which == .vague) t else .re_erased,
-                .re_param, .re_infer => return if (which == .static) t else .re_erased,
-                .re_placeholder => return if (which == .known or which == .static) t else .re_erased,
-                .re_bound => |b| return if (which == .all or ((which == .outer or which == .vague) and b.depth >= self.depth)) .re_erased else t,
-                else => {},
+            .plain => |p| {
+                const arg = switch (kind) {
+                    .param => try self.given(p.args, self.ts.field(t, .param, .index), .ty),
+                    .re_param => try self.given(p.args, self.ts.field(t, .re_param, .index), .region),
+                    .ct_param => try self.given(p.args, self.ts.field(t, .ct_param, .index), .const_),
+                    else => null,
+                };
+                // Erased where it stood, before the binders around `t`.
+                if (arg) |x| return shift(self.ts, if (p.which == .free) try eraseFree(self.ts, x) else try erase(self.ts, x), self.depth);
+                if (self.erased(kind, t, p.which)) |x| return x;
             },
+            .erase => |which| if (self.erased(kind, t, which)) |x| return x,
             .replace => |r| if (t == r.from) return shift(self.ts, r.to, self.depth),
             .hold => |h| if (kind == .re_bound) {
-                const b = kind.re_bound;
+                const b = self.ts.get(t).re_bound;
                 return h.held.placeholder(self.ts, .{
                     .binder = @as(i32, @intCast(h.binders + self.depth)) - 1 - @as(i32, @intCast(b.depth)),
                     .index = b.index,
                 });
             },
-            .release => |held| if (kind == .re_placeholder and kind.re_placeholder.universe == held.universe) {
-                const level = held.levels.items[kind.re_placeholder.index];
+            .release => |held| if (kind == .re_placeholder and self.ts.field(t, .re_placeholder, .universe) == held.universe) {
+                const level = held.levels.items[self.ts.field(t, .re_placeholder, .index)];
                 return self.ts.make(.{ .re_bound = .{ .depth = @intCast(@as(i32, @intCast(self.depth)) - 1 - level.binder), .index = level.index } });
             },
         }
-        const enters: u32 = switch (kind) {
-            .list, .prim => 0,
-            inline else => |payload| @intFromBool(@hasField(@TypeOf(payload), "regions")),
-        };
+        const enters: u32 = @intFromBool(Types.binds(kind));
         const key: Key = .{ .term = t, .depth = self.depth };
         for (self.keys[0..self.used], 0..) |k, i| {
             if (k == key) return self.outputs[i];
@@ -220,33 +266,34 @@ const Walk = struct {
 
 fn Result(comptime C: type) type {
     const R = @TypeOf(@as(C, undefined).visit(@as(Term, undefined)));
-    return (std.mem.Allocator.Error || @typeInfo(R).error_union.error_set)!Term;
+    return (ty.Error || @typeInfo(R).error_union.error_set)!Term;
+}
+
+fn skips(ctx: anytype, t: Term) bool {
+    const C = @TypeOf(ctx);
+    return if (comptime @hasDecl(if (@typeInfo(C) == .pointer) std.meta.Child(C) else C, "skips")) ctx.skips(t) else false;
 }
 
 /// The visitor controls recursion. An unchanged subtree never enters the interner.
+/// A part that its `skips` accepts stays as it is, without a visit.
 pub fn mapChildren(ts: Types, t: Term, ctx: anytype) Result(@TypeOf(ctx)) {
-    switch (ts.get(t)) {
-        .prim => return t,
-        .list => |args| return mapList(ts, t, args, ctx),
-        inline else => |payload, tag| {
-            var out = payload;
-            var changed = false;
-            inline for (comptime std.meta.fieldNames(@TypeOf(payload))) |name| {
-                const value = @field(payload, name);
-                const F = @TypeOf(value);
-                if (F == Term or F == Arg) {
-                    const old = if (F == Term) value else value.term();
-                    const new = try ctx.visit(old);
-                    if (old != new) {
-                        changed = true;
-                        @field(out, name) = if (F == Term) new else Arg.of(value.sort, new);
-                    }
-                }
-            }
-            if (!changed) return t;
-            return ts.make(@unionInit(ty.Kind, @tagName(tag), out));
-        },
+    const w = ts.words(t);
+    const kind = ty.tagOf(w[0]);
+    if (kind == .list) return mapList(ts, t, @ptrCast(w[1..]), ctx);
+    var left = Types.parts(kind);
+    var out: [8]u32 = undefined;
+    var changed = false;
+    while (left != 0) : (left &= left - 1) {
+        const at = @ctz(left);
+        const old = w[at];
+        if (skips(ctx, @fromBackingInt(old & ty.id_bits))) continue;
+        const new = @backingInt(try ctx.visit(@as(Term, @fromBackingInt(old & ty.id_bits))));
+        if (new == old & ty.id_bits) continue;
+        if (!changed) @memcpy(out[0..w.len], w);
+        changed = true;
+        out[at] = old & ~ty.id_bits | new;
     }
+    return if (changed) ts.remade(out[0..w.len]) else t;
 }
 
 fn mapList(ts: Types, t: Term, args: []const Arg, ctx: anytype) Result(@TypeOf(ctx)) {
@@ -257,7 +304,7 @@ fn mapList(ts: Types, t: Term, args: []const Arg, ctx: anytype) Result(@TypeOf(c
         if (items.len > buf.len) a.free(items);
     };
     for (args, 0..) |arg, i| {
-        const new = try ctx.visit(arg.term());
+        const new = if (skips(ctx, arg.term())) arg.term() else try ctx.visit(arg.term());
         if (out == null) {
             if (new == arg.term()) continue;
             out = if (args.len <= buf.len) buf[0..args.len] else try a.alloc(Arg, args.len);
@@ -312,6 +359,18 @@ test "rust.types folds distinguish local, escaping and substituted regions" {
     try t.expectEqual(try under(ts, bound, .re_erased), try erase(ts, escaped));
     try t.expectEqual(try under(ts, .re_erased, .re_erased), try eraseAll(ts, instantiated));
     try t.expectEqual(binds, try replaceFree(ts, instantiated, r, .of(.region, p)));
+
+    // One walk gives what the two give, whatever stands for the parameter.
+    const q = try ts.make(.{ .param = .{ .index = 1, .name = .empty } });
+    const own = try ts.make(.{ .fn_ptr = .{ .regions = 1, .sig = try ts.make(.{ .sig = .{ .tys = try ts.list(&.{ .of(.ty, try ts.make(.{ .ref = .{ .region = bound, .ty = .bool, .mutability = .not } })), .of(.ty, .unit) }), .flags = .{}, .abi = .empty } }) } });
+    const both = try ts.make(.{ .outlives_ty = .{ .regions = 1, .ty = try ts.make(.{ .ref = .{ .region = p, .ty = q, .mutability = .not } }), .region = outer } });
+    for ([_]Term{ p, r, bound, outer, .re_static, .re_erased }) |region| for ([_]Term{ q, own, .bool, try ts.make(.{ .ref = .{ .region = bound, .ty = own, .mutability = .not } }) }) |held| {
+        const args = try ts.list(&.{ .of(.region, region), .of(.ty, held) });
+        for ([_]Term{ both, binds, escaped, p, q, own }) |in| {
+            try t.expectEqual(try erase(ts, try subst(ts, in, args)), try substErase(ts, in, args));
+            try t.expectEqual(try eraseFree(ts, try subst(ts, in, args)), try substEraseFree(ts, in, args));
+        }
+    };
 }
 
 test "rust.types substitution checks sorts, traverses projection outputs and handles wide lists" {
@@ -370,9 +429,9 @@ test "rust.types folding shared terms uses the binder depth in the key" {
         pair = try ts.list(&.{ .of(.ty, tuple), .of(.ty, tuple) });
     }
     var result = try subst(ts, pair, try ts.list(&.{.of(.region, bound)}));
-    for (0..32) |_| result = ts.get(ts.items(result)[0].term()).tuple.elems;
+    for (0..32) |_| result = ts.field(ts.items(result)[0].term(), .tuple, .elems);
     const items = ts.items(result);
-    try t.expectEqual(bound, ts.get(items[0].term()).ref.region);
-    const nested = ts.get(ts.get(items[1].term()).fn_ptr.sig).sig.tys;
-    try t.expectEqual(try shift(ts, bound, 1), ts.get(ts.items(nested)[0].term()).ref.region);
+    try t.expectEqual(bound, ts.field(items[0].term(), .ref, .region));
+    const nested = ts.field(ts.field(items[1].term(), .fn_ptr, .sig), .sig, .tys);
+    try t.expectEqual(try shift(ts, bound, 1), ts.field(ts.items(nested)[0].term(), .ref, .region));
 }

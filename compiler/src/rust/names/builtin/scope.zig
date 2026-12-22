@@ -43,7 +43,7 @@ pub const Emitted = struct {
             const size = len & (0 -% len);
             if (size > 1) std.mem.sortUnstable(Def, list.items[len - size ..], c, before);
             if (scope == c.table.root or !c.metadata.items[scope.index].macro_use) break;
-            scope = c.scope(c.row(scope).parent);
+            scope = c.scope(c.column(scope, .parent));
         }
     }
 
@@ -66,8 +66,8 @@ pub const Emitted = struct {
                     end = start_run;
                 }
             }
-            if (scope == c.table.root or c.row(scope).name == .empty) break;
-            scope = c.scope(c.row(scope).parent);
+            if (scope == c.table.root or c.column(scope, .name) == .empty) break;
+            scope = c.scope(c.column(scope, .parent));
         }
         return best;
     }
@@ -84,7 +84,7 @@ pub const Reader = union(enum) {
     pub fn find(r: Reader, c: *const Crate, scope: Def, name: Symbol, context: ids.Context) ?Def {
         return switch (r) {
             // The module's own definition predates what is visible at the call.
-            .items => if (c.row(scope).kind == .module) c.emitted.lookup(c, scope, name, c.current, c.atSite(.none, name, c.current)) else c.textual(scope, name),
+            .items => if (c.column(scope, .kind) == .module) c.emitted.lookup(c, scope, name, c.current, c.atSite(.none, name, c.current)) else c.textual(scope, name),
             .body => |w| w.macroNamed(name, context) orelse c.textual(scope, name),
             .block => |x| c.emitted.lookup(c, scope, name, c.current, c.atSite(x.boundary, name, c.current)) orelse
                 x.around.macroNamed(name, context) orelse c.textual(x.boundary, name),
@@ -130,7 +130,7 @@ pub fn isOpaque(c: *Crate, p: Place, n: tree.Index) bool {
 }
 
 pub fn transparency(c: *const Crate, d: Def) attrs.Transparency {
-    const at = c.row(d).place;
+    const at = c.column(d, .place);
     const h = c.home(d);
     return h.metadata.items[d.index].transparency orelse if (h.ast(at.buffer).tag(at.node) == .item_macro) .@"opaque" else .semiopaque;
 }

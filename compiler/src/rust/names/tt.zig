@@ -14,11 +14,25 @@ pub const View = struct {
     symbols: *Symbols,
     buffer: ids.Buffer,
     /// Where the other end of each delimiter is.
-    mates: Sparse(u32),
+    mates: Mates,
+
+    pub const Mates = struct {
+        /// How far, forward from an opening delimiter and back from a closing one. Zero where that is in `far`.
+        near: Sparse(u16) = .{},
+        /// In the order of `at`.
+        far: *const []const Far = &&.{},
+
+        const Far = struct { at: u32, mate: u32 };
+        fn order(i: u32, x: Far) std.math.Order {
+            return std.math.order(i, x.at);
+        }
+    };
 
     /// The other end of a delimiter; any other token itself.
     pub inline fn mate(self: View, i: u32) u32 {
-        return self.mates.get(i) orelse i;
+        const distance = self.mates.near.get(i) orelse return i;
+        if (distance == 0) return self.mates.far.*[std.sort.binarySearch(Mates.Far, self.mates.far.*, i, Mates.order).?].mate;
+        return if (isClose(self.tokens.tags[i])) i - distance else i + distance;
     }
 
     pub fn word(self: View, i: u32) []const u8 {
@@ -71,31 +85,75 @@ pub fn index(a: A, symbols: *Symbols, tokens: Tokens, buffer: ids.Buffer) !View 
 
     var count: usize = 0;
     for (tokens.tags) |tag| count += @intFromBool(closer(tag) != null or isClose(tag));
-    var mates: Sparse(u32).Builder = try .init(a, n, count);
-    const list = &mates.values;
-    const empty = std.math.maxInt(u32);
-    // The number of the innermost open delimiter among the delimiters. Its value is that of the one around it.
-    var top: u32 = empty;
-    const at = try a.alloc(u32, count);
+    var mates: Sparse(u16).Builder = try .init(a, n, count);
+    // Last, so that an arena takes it back.
+    const at = try a.alloc([2]u32, count);
     defer a.free(at);
+    const empty = std.math.maxInt(u32);
+    // The number of the innermost open delimiter among the delimiters. Its second place holds that of the one around it.
+    var top: u32 = empty;
+    var next: u32 = 0;
     for (tokens.tags, 0..) |tag, pos| {
         const i: u32 = @intCast(pos);
         if (tag == .invalid or (tag == .eof and i + 1 != n)) return error.InvalidToken;
-        const k: u32 = @intCast(list.items.len);
         if (closer(tag) != null) {
-            at[k] = i;
-            mates.put(i, top);
-            top = k;
+            at[next] = .{ i, top };
+            top = next;
         } else if (isClose(tag)) {
-            if (top == empty or closer(tokens.tags[at[top]]) != tag) return error.MismatchedDelimiter;
-            mates.put(i, at[top]);
-            const around = list.items[top];
-            list.items[top] = i;
+            if (top == empty or closer(tokens.tags[at[top][0]]) != tag) return error.MismatchedDelimiter;
+            at[next] = .{ i, at[top][0] };
+            const around = at[top][1];
+            at[top][1] = i;
             top = around;
-        }
+        } else continue;
+        next += 1;
     }
     if (top != empty) return error.UnclosedDelimiter;
-    return .{ .tokens = tokens, .symbols = symbols, .buffer = buffer, .mates = mates.finish() };
+    var far: std.ArrayList(View.Mates.Far) = .empty;
+    for (at) |x| {
+        const distance = if (x[1] > x[0]) x[1] - x[0] else x[0] - x[1];
+        mates.put(x[0], std.math.cast(u16, distance) orelse 0);
+        if (distance > std.math.maxInt(u16)) try far.append(a, .{ .at = x[0], .mate = x[1] });
+    }
+    var out: View.Mates = .{ .near = mates.finish() };
+    if (far.items.len != 0) {
+        const list = try a.create([]const View.Mates.Far);
+        list.* = try far.toOwnedSlice(a);
+        out.far = list;
+    }
+    return .{ .tokens = tokens, .symbols = symbols, .buffer = buffer, .mates = out };
+}
+
+/// What rustc says of a file without a tree, at the bracket that has no partner. Null when nothing here is wrong.
+pub fn broken(tokens: *const Tokens, symbols: *const Symbols) ?@import("../syntax/tree.zig").Error {
+    var open: [256]u32 = undefined;
+    var n: usize = 0;
+    const tags = tokens.tags;
+    for (tags, 0..) |tag, pos| {
+        const i: u32 = @intCast(pos);
+        const text = if (tokens.text.at(i) == .empty) "" else symbols.get(tokens.text.at(i));
+        if (tag == .invalid) return .{ .token = @fromBackingInt(i), .message = if (std.mem.startsWith(u8, text, "/*")) "this comment has no end" else "no token starts with this" };
+        // It reaches to the end of the file, so any bracket behind it is in it.
+        if (i + 2 == tags.len and text.len != 0 and (text[0] == '"' or tag == .str_lit or tag == .byte_str_lit) and (text.len < 2 or text[text.len - 1] != '"'))
+            return .{ .token = @fromBackingInt(i), .message = "this string has no end" };
+    }
+    for (tags, 0..) |tag, pos| {
+        const i: u32 = @intCast(pos);
+        if (closer(tag) != null) {
+            if (n == open.len) return null;
+            open[n] = i;
+            n += 1;
+        } else if (isClose(tag)) {
+            if (n != 0 and closer(tags[open[n - 1]]) == tag) {
+                n -= 1;
+                continue;
+            }
+            // Where a bracket further out waits for this one, the last one that was opened has no partner.
+            for (open[0..n]) |at| if (closer(tags[at]) == tag) return .{ .token = @fromBackingInt(open[n - 1]), .message = "this bracket is never closed" };
+            return .{ .token = @fromBackingInt(i), .message = "this bracket closes nothing" };
+        }
+    }
+    return if (n == 0) null else .{ .token = @fromBackingInt(open[n - 1]), .message = "this bracket is never closed" };
 }
 
 fn closer(tag: Tag) ?Tag {
@@ -192,6 +250,14 @@ test "rust.names token tree indexes both directions and keeps token provenance" 
     try t.expectEqual(v.tokens.text.at(0), v.tokens.text.at(1));
     try t.expect(v.origin(4).joint);
     try t.expectEqual(v.buffer, v.origin(4).span.buffer);
+    for ([_]u32{ 65533, 65534, 65535 }) |commas| {
+        const text = try a.alloc(u8, commas + 4);
+        @memset(text, ',');
+        text[0..2].* = "[(".*;
+        text[commas + 2 ..][0..2].* = ")]".*;
+        const far = try lex(a, syms, text, .rust2021);
+        for ([_][2]u32{ .{ 0, commas + 3 }, .{ 1, commas + 2 }, .{ 2, 2 } }) |x| for (0..2) |i| try t.expectEqual(x[1 - i], far.mate(x[i]));
+    }
     try t.expectError(error.MismatchedDelimiter, lex(a, syms, "([)]", .rust2021));
     try t.expectError(error.UnclosedDelimiter, lex(a, syms, "{[]", .rust2021));
 }

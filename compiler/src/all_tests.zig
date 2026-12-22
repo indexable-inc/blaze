@@ -84,12 +84,14 @@ comptime {
     _ = @import("ladder/code.zig");
     _ = @import("ladder/commands.zig");
     _ = @import("ladder/compare.zig");
+    _ = @import("ladder/edits.zig");
     _ = @import("ladder/graph.zig");
     _ = @import("ladder/items.zig");
     _ = @import("ladder/ledger.zig");
     _ = @import("ladder/mod.zig");
     _ = @import("ladder/names.zig");
     _ = @import("ladder/oracle.zig");
+    _ = @import("ladder/outputs.zig");
     _ = @import("ladder/packages.zig");
     _ = @import("ladder/parts.zig");
     _ = @import("ladder/plan.zig");
@@ -103,11 +105,13 @@ comptime {
     _ = @import("ladder/steady.zig");
     _ = @import("ladder/system.zig");
     _ = @import("project/archives.zig");
+    _ = @import("project/bodies.zig");
     _ = @import("project/commands.zig");
     _ = @import("project/confined.zig");
     _ = @import("project/dependencies.zig");
     _ = @import("project/files.zig");
     _ = @import("project/host_program.zig");
+    _ = @import("project/image_room.zig");
     _ = @import("project/library_image.zig");
     _ = @import("project/library_names.zig");
     _ = @import("project/replay.zig");
@@ -208,6 +212,7 @@ comptime {
     _ = @import("rust/names/cfg.zig");
     _ = @import("rust/names/crate.zig");
     _ = @import("rust/names/defs.zig");
+    _ = @import("rust/names/files.zig");
     _ = @import("rust/names/format.zig");
     _ = @import("rust/names/imports.zig");
     _ = @import("rust/names/late.zig");
@@ -295,6 +300,7 @@ comptime {
     _ = @import("rust/tests/mono/record.zig");
     _ = @import("rust/tests/mono/vectors.zig");
     _ = @import("rust/tests/nesting.zig");
+    _ = @import("rust/tests/portable.zig");
     _ = @import("rust/tests/programs.zig");
     _ = @import("rust/tests/recursion.zig");
     _ = @import("rust/tests/reuse.zig");
@@ -313,6 +319,7 @@ comptime {
     _ = @import("rust/types/cache.zig");
     _ = @import("rust/types/fold.zig");
     _ = @import("rust/types/infer.zig");
+    _ = @import("rust/types/learned.zig");
     _ = @import("rust/types/match.zig");
     _ = @import("rust/types/reads.zig");
     _ = @import("rust/types/relate.zig");

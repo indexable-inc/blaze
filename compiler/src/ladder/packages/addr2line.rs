@@ -1,0 +1,2 @@
+//! addr2line = { version = "=0.27.1", default-features = false }
+fn main() { let e = addr2line::gimli::EndianSlice::new(&[], addr2line::gimli::LittleEndian); let d = addr2line::gimli::Dwarf { debug_info: e.into(), ..Default::default() }; let c = addr2line::Context::from_dwarf(d).unwrap(); println!("{}", c.find_location(5).unwrap().is_none()); println!("{:?}", addr2line::demangle_auto("_x".into(), None)); }

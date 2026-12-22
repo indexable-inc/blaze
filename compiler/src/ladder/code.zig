@@ -105,6 +105,7 @@ const Stats = struct {
 pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) !u8 {
     if (opts.rung == .code) {
         if (opts.oracle or opts.all_files) return error.CodeRequiresPackageRoots;
+        if (opts.stored) |dir| return names.runStored(io, roots, opts.top, opts.jobs, opts.target, dir, w);
         return names.runStage(a, io, roots, opts.top, opts.names_root, opts.jobs, opts.unlocked, opts.target, if (opts.twice) .twice else .code, opts.failures, w);
     }
     if (!supported) return error.GapNativeTarget;
@@ -112,7 +113,7 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
     var chosen: std.ArrayList(packages.Program) = .empty;
     for (programs.whole) |p| if (wanted(opts.only, p.name)) try chosen.append(a, .{ .name = p.name, .source = p.body });
     for (programs.all) |p| if (wanted(opts.only, p.name)) try chosen.append(a, .{ .name = p.name, .source = p.body, .entry = .run });
-    for (packages.all) |p| if (wanted(opts.only, p.name)) try chosen.append(a, p);
+    for (try packages.all(a, io, roots[0])) |p| if (wanted(opts.only, p.name)) try chosen.append(a, p);
     var samples: std.ArrayList(Fixture) = .empty;
     for (fixtures) |f| if (wanted(opts.only, f.file)) try samples.append(a, f);
     const total = samples.items.len + chosen.items.len;
@@ -122,7 +123,6 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
     const start = now();
     const meter = @import("../fast/meter.zig").Meter.start(.process);
     var lib = try library.Library.load(a, std.heap.smp_allocator, io, .{}, lease.pool);
-    defer @import("../project/commands.zig").keep(&lib, w);
     const loaded = now() - start;
     var batch: Batch = .{
         .io = io,
@@ -134,7 +134,7 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
     lease.pool.parallelForSteal(samples.items.len, &batch, Batch.one);
     if (batch.unwritten) |err| return err;
     var steady = true;
-    if (chosen.items.len != 0) batch.matched += try packages.run(std.heap.smp_allocator, io, &lib, batch.oracles, chosen.items, try library_cfg.panic(), lease.pool, if (opts.twice or opts.only == null) &steady else null, w);
+    if (chosen.items.len != 0) batch.matched += try packages.run(std.heap.smp_allocator, io, &lib, batch.oracles, chosen.items, try library_cfg.panic(), lease.pool, if (opts.twice) &steady else null, w);
     try w.print("run: {d}/{d} programs match rustc, {d:.1}s, of which the library {d:.1}s, {d:.0} G instructions\n", .{ batch.matched, total, @as(f64, @floatFromInt(now() - start)) / 1e9, @as(f64, @floatFromInt(loaded)) / 1e9, @as(f64, @floatFromInt(meter.spent())) / 1e9 });
     return @intFromBool(batch.matched != total or !steady);
 }
@@ -297,7 +297,7 @@ pub fn score(db: *@import("../rust/session.zig").Database, keep: A, scratch: A, 
                     .detail = "in a function that the compiler makes",
                 };
             }
-            if (stage != .score) try r.count(keep, reason);
+            try r.count(keep, reason);
         }
         try r.rows.bad.appendSlice(keep, rows.values());
         const ok = r.rows.ok.getPtr(.code);
@@ -386,4 +386,29 @@ test "rust.mono code rung scores shared demands once in a package" {
     // The body rung refused it, so it is not a failure of this one.
     try t.expect(std.mem.indexOf(u8, out.written(), "0 failed here, 1 blocked (items 0, bodies 1, flow 0)") != null);
     try t.expect(std.mem.indexOf(u8, out.written(), "blocked by bodies: ") != null);
+}
+
+test "rust.ladder a rung has the faults of those before it" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data = "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\npath = \"root.rs\"\n" });
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const bodies = [_]S{ "bodies", "flow", "code" };
+    for ([_]struct { S, S, []const S }{
+        // Nothing asks for an instance of it.
+        .{ "pub fn never<T>() -> i32 { false }", "mismatched_types", &bodies },
+        .{ "trait Tr {} pub struct X; impl Tr for X {} impl Tr for X {}", "E0119", &(.{"items"} ++ bodies) },
+    }) |row| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "root.rs", .data = row[0] });
+        for (row[2]) |rung| {
+            var out = std.Io.Writer.Allocating.init(a);
+            errdefer std.debug.print("{s}: {s}", .{ rung, out.written() });
+            try t.expectEqual(1, try @import("mod.zig").command(a, t.io, &.{ root, try std.fmt.allocPrint(a, "--rung={s}", .{rung}), "--jobs=1", "--failures" }, &out.writer));
+            try t.expect(std.mem.indexOf(u8, out.written(), row[1]) != null);
+        }
+    }
 }

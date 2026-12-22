@@ -9,21 +9,25 @@ const body = @import("mod.zig");
 pub fn assembly(c: anytype, x: *const h.Asm) anyerror!T {
     var branches = false;
     for (x.operands) |op| switch (op) {
-        .in => |v| _ = try c.expr(v.value, null),
+        .in => |v| try inputValue(c, v.value),
         .out => |v| if (v.place.unwrap()) |p| {
             try ops.place(c, p);
             _ = try c.expr(p, null);
         },
         .in_out => |v| {
-            _ = try c.expr(v.value, null);
-            if (v.place.unwrap()) |p| {
-                try ops.place(c, p);
-                if (p != v.value) _ = try c.expr(p, null);
+            const p = v.place.unwrap() orelse {
+                try inputValue(c, v.value);
+                continue;
+            };
+            if (p == v.value) _ = try c.expr(p, null) else {
+                try inputValue(c, v.value);
+                _ = try c.expr(p, null);
             }
+            try ops.place(c, p);
         },
         .const_ => |d| {
             const value = if (c.q.kind(d) == .anon_const) c.table.shallow(try c.anonymous(d, null)) else try c.q.typeOf(d);
-            if (c.ts.tag(value) == .infer and c.ts.get(value).infer.kind == .int) continue;
+            if (c.ts.tag(value) == .infer and c.ts.field(value, .infer, .kind) == .int) continue;
             if (!ops.integer(ops.class(c.ts, value))) return error.AssemblyConstantType;
         },
         .sym => |p| {
@@ -43,23 +47,39 @@ pub fn assembly(c: anytype, x: *const h.Asm) anyerror!T {
     return if (x.kind != .inline_ or (x.options.noreturn and !branches)) .never else .unit;
 }
 
+/// A value that is only read: a reference is passed as a pointer, and the name of a function as one to it.
+fn inputValue(c: anytype, e: h.Expr) !void {
+    const from = try @import("calls.zig").known(c, try c.expr(e, null));
+    const to = try passed(c, from);
+    if (to != from) _ = try ops.coerce(c, e, from, to);
+}
+fn passed(c: anytype, v: T) !T {
+    return switch (c.ts.get(v)) {
+        .ref => |r| c.ts.make(.{ .ptr = .{ .ty = r.ty, .mutability = r.mutability } }),
+        .fn_def => |f| @import("calls.zig").pointer(c, f.def, f.args),
+        else => v,
+    };
+}
+
 /// The operands have types that their registers take, and the two halves of a split register agree.
 pub fn validate(c: anytype, x: *const h.Asm) !void {
     for (x.operands) |op| switch (op) {
-        .in => |v| _ = try operand(c, v.reg, v.value),
+        .in => |v| _ = try operand(c, v.reg, v.value, .input),
         .out => |v| if (v.place.unwrap()) |p| {
-            _ = try operand(c, v.reg, p);
+            _ = try operand(c, v.reg, p, .place);
         },
         .in_out => |v| {
-            const a = try operand(c, v.reg, v.value);
-            if (v.place.unwrap()) |p| if (!std.meta.eql(a, try operand(c, v.reg, p))) return error.AssemblyRegisterWidth;
+            const place = v.place.unwrap();
+            const a = try operand(c, v.reg, v.value, if (place == v.value) .place else .input);
+            if (place) |p| if (!std.meta.eql(a, try operand(c, v.reg, p, .place))) return error.AssemblyRegisterWidth;
         },
         .const_, .sym, .label => {},
     };
 }
 
-fn operand(c: anytype, reg: anytype, e: h.Expr) !registers.Value {
-    const v = try registers.value(c, c.expr_ty[@backingInt(e)]);
+fn operand(c: anytype, reg: anytype, e: h.Expr, use: enum { input, place }) !registers.Value {
+    const own = c.expr_ty[@backingInt(e)];
+    const v = try registers.value(c, if (use == .input) try passed(c, own) else own);
     try registers.takes(c.q.text(reg.name), reg.explicit, v);
     return v;
 }
@@ -70,12 +90,10 @@ const ids = @import("../../ids.zig");
 pub fn formatConstructor(q: anytype, name: ids.Symbol) !ids.Def {
     const owner = q.lang(.format_argument) orelse return error.MissingFormatArgument;
     var found: ?ids.Def = null;
-    for (q.inherentImpls(.{ .def = owner })) |parent| {
-        for (q.children(parent)) |item| {
-            if (q.kind(item) != .assoc_fn or q.name(item) != name) continue;
-            if (found != null) return error.AmbiguousFormatConstructor;
-            found = item;
-        }
+    for (q.inherentItems(.{ .def = owner }, name)) |item| {
+        if (q.kind(item) != .assoc_fn) continue;
+        if (found != null) return error.AmbiguousFormatConstructor;
+        found = item;
     }
     return found orelse error.MissingFormatConstructor;
 }
@@ -105,7 +123,7 @@ pub fn format(c: anytype, x: *const h.Format) anyerror!T {
                 const at = x.args[count.arg];
                 // The library's constructor takes a `&usize`, so `width` can be any reference to one.
                 var actual = try calls.known(c, c.expr_ty[@backingInt(at)]);
-                while (c.ts.get(actual) == .ref) actual = try calls.known(c, c.ts.get(actual).ref.ty);
+                while (c.ts.get(actual) == .ref) actual = try calls.known(c, c.ts.field(actual, .ref, .ty));
                 // An overloaded `Deref` coerces too.
                 if (c.ts.tag(actual) == .adt) return error.GapFormatCountDeref;
                 if (!try @import("../../types/relate.zig").eq(&c.table, actual, .usize)) return c.fault(at, .mismatched_types, actual, .usize);

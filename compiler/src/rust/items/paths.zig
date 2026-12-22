@@ -26,14 +26,16 @@ fn segmentArgs(q: anytype, d: Def, seg: Index) Index {
 
 /// The bounds of a type that is a trait object, or null for any other type.
 /// Before 2021 a path to a trait is one without `dyn`. The path's own token
-/// decides, so a macro keeps the edition of the crate that wrote it.
+/// decides, so a macro keeps the edition of the crate that wrote it, also for a path that it is given.
 pub fn object(q: anytype, d: Def, at: *const Index) ?[]const Index {
     const n = at.*;
     const src = q.source(d);
     const tr = &src.tree;
     if (tr.tag(n) == .ty_dyn) return tr.list(tr.as(.ty_dyn, n).bounds);
     if (tr.tag(n) != .ty_path) return null;
-    if (@backingInt(src.tokens.editionAt(@backingInt(tr.token(n)))) >= @backingInt(ids.Edition.rust2021)) return null;
+    const token = @backingInt(tr.token(n));
+    const bare = src.tokens.origin != .file and src.tokens.origin.at(token).wrap == .bare;
+    if (!bare and @backingInt(src.tokens.editionAt(token)) >= @backingInt(ids.Edition.rust2021)) return null;
     const p = tr.as(.ty_path, n).path;
     if (tr.as(.path, p).qself != .none) return null;
     const r = q.path(d, p) orelse return null;
@@ -390,7 +392,7 @@ pub fn inferred(q: anytype, d: Def, subject: ty.Ty, name: ids.Symbol, self_owner
             try s.visit(q, d, .{ .def = i.trait.?.def, .args = try @import("../types/witness.zig").wrap(q.types, i.trait.?.args, i.self, item) });
         } else {
             var header: u32 = @import("generics.zig").implSelfRegions(q, item);
-            var ctx: Context = .{ .impl_region = &header };
+            var ctx: Context = .{ .impl_region = &header, .shown = true };
             try s.bound(q, item, &ctx, q.node(item).item_impl.trait, subject);
         }
         return s.found orelse q.fail(d, "E0220");
