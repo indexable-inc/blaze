@@ -185,7 +185,9 @@ fn fixture(a: A, ts: ty.Types, case: Case, count: usize) !Body {
 fn types(a: A) !ty.Types {
     const global = try a.create(ty.Global);
     try global.init(a);
-    return .{ .global = global };
+    const local = try a.create(ty.Types.Local);
+    try local.init(a);
+    return .{ .global = global, .local = local };
 }
 
 test "rust.flow typed bodies agree with rustc diagnostics and results" {
@@ -272,9 +274,7 @@ test "rust.flow source through lowered graphs" {
     const a = arena.allocator();
     const symbols = try a.create(rust.names.Symbols);
     try symbols.init(a);
-    const ts: ty.Types = .{ .global = try a.create(ty.Global), .local = try a.create(ty.Types.Local) };
-    try ts.global.init(a);
-    try ts.local.?.init(a);
+    const ts = try types(a);
     const cases = [_]struct { []const u8, u128 }{
         .{ "fn f()->i32{let x=7;match x{0=>1,_=>x+3}}", 10 },
         .{ "fn f()->i32{match 5 {x if x<4=>0, x if x==5=>x+1, _=>2}}", 6 },
@@ -335,9 +335,7 @@ test "rust.flow closure environment and captured loan lifetime" {
     const a = arena.allocator();
     const symbols = try a.create(rust.names.Symbols);
     try symbols.init(a);
-    const ts: ty.Types = .{ .global = try a.create(ty.Global), .local = try a.create(ty.Types.Local) };
-    try ts.global.init(a);
-    try ts.local.?.init(a);
+    const ts = try types(a);
     const cases = [_]struct { []const u8, u16 }{
         .{ "fn f(x:&mut i32)->i32 {let y=&*x; let z=&*y; *z}", 0 },
         .{ "fn f(x:&mut i32)->i32 {let y=&*x; *x=3; *y}", 506 },
@@ -368,6 +366,8 @@ test "rust.flow closure environment and captured loan lifetime" {
         .{ "fn f(mut x:i32,y:i32,b:bool)->i32 {let r=if b{&x}else{&y}; x=3; *r}", 506 },
         .{ "fn f(mut x:i32,y:i32,b:bool)->i32 {let r=if b{&x}else{x=3; &y}; *r}", 0 },
         .{ "fn f(mut x:i32,y:i32)->i32 {let mut r=&x; let n=*r; r=&y; x=3; *r+n}", 0 },
+        .{ "fn f(x:i32,mut y:i32)->i32 {let z=first(&x,&y); y=2; *z+y} fn first<'a>(a:&'a i32,b:&i32)->&'a i32{a}", 0 },
+        .{ "fn f(mut x:i32,y:i32)->i32 {let z=first(&x,&y); x=2; *z} fn first<'a>(a:&'a i32,b:&i32)->&'a i32{a}", 506 },
         .{ "fn f(x:&i32)->&i32 {keep(x)} fn keep(x:&i32)->&i32{x}", 0 },
         .{ "fn f(mut x:i32)->i32 {let y=keep(&x); x=3; *y} fn keep(x:&i32)->&i32{x}", 506 },
         .{ "fn f(x:i32)->&'static i32 {keep(&x)} fn keep(x:&i32)->&i32{x}", 515 },
