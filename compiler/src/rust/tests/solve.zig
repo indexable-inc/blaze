@@ -213,14 +213,15 @@ test "rust.types.solve overlap depends on whether downstream impls are possible"
 }
 
 test "rust.types.solve the orphan rule reads the value of a projection" {
-    const dep = "#[lang=\"sized\"] pub trait S{} pub trait Tr<T:?S>{} pub trait P{type X;} impl P for u8{type X=u8;}";
+    const dep = "#[lang=\"sized\"] pub trait S{} pub trait Tr<T:?S>{} pub trait P{type X;} impl P for u8{type X=u8;} pub struct V<T>(T); impl<T> P for V<T>{type X=T;} pub trait R<Z>{type W;}";
     const decl = "use dep::*; pub struct L; pub struct A; pub struct N<T>(T); pub struct U<T>(T); pub trait Q{type Y;} " ++
-        "impl P for L{type X=A;} impl Q for L{type Y=u16;} impl<T> Q for N<T>{type Y=A;} impl<T> Q for U<T>{type Y=N<T>;} impl<T:P> P for N<T>{type X=N<T::X>;} ";
+        "impl P for L{type X=A;} impl Q for L{type Y=u16;} impl<T> Q for N<T>{type Y=A;} impl<T> Q for U<T>{type Y=N<T>;} impl<T:P> P for N<T>{type X=N<T::X>;} " ++
+        "impl<T> Q for &T{type Y=A;} impl<T> Q for V<T>{type Y=A;} impl Q for A{type Y=L;} impl<T,Z> R<Z> for N<T>{type W=A;} ";
     const Row = struct { []const u8, ?[]const u8 };
     var failed: usize = 0;
     for ([_]Row{
         .{ "impl Tr<u8> for <L as P>::X{}", null },
-        .{ "type V<T>=<T as P>::X; impl<D> Tr<D> for V<L> where L:P,u8:P,<u8 as P>::X:P{}", null },
+        .{ "type Of<T>=<T as P>::X; impl<D> Tr<D> for Of<L> where L:P,u8:P,<u8 as P>::X:P{}", null },
         .{ "impl<T:P> Tr<N<T>> for <N<T> as P>::X{}", null },
         .{ "impl<T> Tr<T> for <U<T> as Q>::Y{}", null },
         .{ "impl Tr<u8> for &<L as P>::X{}", null },
@@ -228,6 +229,15 @@ test "rust.types.solve the orphan rule reads the value of a projection" {
         .{ "impl Tr<u8> for <u8 as P>::X{}", "E0117" },
         .{ "impl Tr<u8> for (<L as P>::X,){}", "E0117" },
         .{ "impl<T> Tr<T> for <L as Q>::Y{}", "E0210" },
+        .{ "impl Tr<u8> for <<L as P>::X as Q>::Y{}", null },
+        // Another crate may write the impl that would give the value: `impl Q for &Own`, `impl P for V<Own>`.
+        .{ "impl<T> Tr<T> for <V<T> as Q>::Y{}", null },
+        .{ "impl<T> Tr<N<T>> for <&'static T as Q>::Y{}", null },
+        .{ "impl<T> Tr<T> for <&'static T as Q>::Y{}", "E0210" },
+        .{ "impl<T> Tr<V<T>> for <&'static T as Q>::Y{}", "E0117" },
+        .{ "impl Tr<u8> for <V<A> as P>::X{}", "E0117" },
+        .{ "impl<T> Tr<T> for <N<T> as R<&'static u8>>::W{}", null },
+        .{ "impl<T> Tr<T> for <N<T> as R<T>>::W{}", "E0210" },
     }) |row| {
         const got = try itemsFrom(dep, try std.mem.concat(std.heap.page_allocator, u8, &.{ decl, row[0] }));
         if (std.mem.eql(u8, got orelse "", row[1] orelse "")) continue;
