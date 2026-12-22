@@ -27,7 +27,8 @@ Future agents inherit your tools, not your effort. Spend now so that they do not
 | tool | does |
 |---|---|
 | `blaze know <path\|words>` | facts about an area |
-| `tools/land.sh "Title" body.md` | rebase, gate, PR, merge |
+| `tools/land.sh "Title" body.md` | merge main in, gate, PR, merge |
+| `zig build ladder -- DIR --rung=R` (in `compiler/`) | score the new front end over real crates; clusters failures |
 | `tools/ci.sh [branch\|run\|job] [regex]` | CI state; clean log tail of each failed job, or lines matching regex |
 
 ## Map
@@ -46,7 +47,7 @@ Future agents inherit your tools, not your effort. Spend now so that they do not
 - Decide, act, say why. Best long-term design. Break our own APIs; move every caller in the same change.
 - Done = a real command uses it and the old path is deleted.
 - Bug → why did the design allow it? Fix there: type > lint/simulation > test > written rule.
-- Parallel: one owner per file, exact brief. Writers sharing a tree do not build or touch git; one person builds.
+- Parallel: one owner per file, exact brief. Warm checkouts `/tmp/blaze-slot-1`..`6`: one worker each, own `.zig-cache`, new branch per job. Writers sharing a tree do not build or touch git; one person builds.
 - One fix per branch. Land: `tools/land.sh "Title" body.md` (merge main in, full gate, PR, admin squash). Never push `main`.
 - Not yours → no `git stash`, no deleting unread.
 

@@ -43,6 +43,11 @@ pub fn runSubprocessWithWatchdog(gpa: Allocator, io: Io, argv: []const []const u
 }
 
 pub const Deadline = enum { fixed, per_test };
+/// A started test gets its own full time, however long compiling took, plus
+/// time for its parent to stop it and report its name.
+fn renewed(now: u64, timeout_ms: u64) u64 {
+    return now +| timeout_ms +| 500;
+}
 pub fn watchProcess(gpa: Allocator, io: Io, argv: []const []const u8, timeout_ms: u64, progress: Deadline) !SubprocessResult {
     if (builtin.os.tag == .windows) return watchWindows(gpa, io, argv, timeout_ms, progress);
     var deadline = timeout_ms;
@@ -104,7 +109,7 @@ pub fn watchProcess(gpa: Allocator, io: Io, argv: []const []const u8, timeout_ms
             // Continue consuming beyond the capture limit to avoid backpressure.
             const n = try std.posix.read(fd.fd, &buf);
             if (try capture(gpa, stream, buf[0..n], progress == .per_test and stream == &streams[1]))
-                deadline = watchElapsed(io, start) +| timeout_ms +| 500;
+                deadline = renewed(watchElapsed(io, start), timeout_ms);
             if (n == 0 or (child.id == null and stream.items.len == limit)) fd.fd = -1;
         }
     }
@@ -178,7 +183,7 @@ const WindowsOutput = struct {
             for (&self.streams, 0..) |*stream, i| {
                 const reader = multi.reader(i);
                 if (try capture(self.gpa, stream, reader.buffered(), self.progress == .per_test and i == 1))
-                    self.deadline.store(watchElapsed(self.io, self.start) +| self.timeout_ms +| 500, .release);
+                    self.deadline.store(renewed(watchElapsed(self.io, self.start), self.timeout_ms), .release);
                 reader.tossBuffered();
             }
         }
@@ -235,4 +240,18 @@ fn watchWindows(gpa: Allocator, io: Io, argv: []const []const u8, timeout_ms: u6
         .exit_code = code,
         .signal = null,
     };
+}
+
+test "climb watchdog renews once per start record, wherever reads split it" {
+    const gpa = std.testing.allocator;
+    const text = "a" ++ test_start ++ "b";
+    for (0..text.len + 1) |cut| {
+        var stream: std.ArrayListUnmanaged(u8) = .empty;
+        defer stream.deinit(gpa);
+        const first = try capture(gpa, &stream, text[0..cut], true);
+        const second = try capture(gpa, &stream, text[cut..], true);
+        try std.testing.expect(first != second);
+        try std.testing.expectEqualStrings("ab", stream.items);
+    }
+    try std.testing.expectEqual(1_400, renewed(700, 200));
 }
