@@ -104,6 +104,7 @@ test "rust.code vector shuffles, casts and lane access" {
         \\#[rustc_intrinsic] const unsafe fn simd_reduce_max<T,U>(x:T)->U;
         \\#[rustc_intrinsic] const unsafe fn simd_bitmask<T,U>(x:T)->U;
         \\#[rustc_intrinsic] const unsafe fn simd_reduce_any<T>(x:T)->bool;
+        \\#[rustc_intrinsic] const unsafe fn simd_select_bitmask<M,T>(m:M,x:T,y:T)->T;
         \\#[rustc_intrinsic] const unsafe fn simd_reduce_all<T>(x:T)->bool;
         \\#[repr(simd)] struct S<E,const N:usize>([E;N]); impl<E,const N:usize> Duplicable for S<E,N> {}
         \\#[repr(simd)] struct I<const N:usize>([u32;N]);
@@ -142,6 +143,9 @@ test "rust.code vector shuffles, casts and lane access" {
         "let x:S<f32,2> =S([-3.75,40.5]); let v:S<i16,2> =simd_cast(x); (v.0[0]+v.0[1]) as i32",
         "let v:S<u8,16> =simd_splat(9u8); let w:S<u16,8> =simd_splat(300u16); let u:S<f32,4> =simd_splat(2.0f32); let i:S<i32,4> =simd_cast(u); v.0[15] as i32+w.0[7] as i32+i.0[3]-274",
         "let m:S<i32,4> =S([-1,0,-1,0]); let v:S<i32,4> =simd_splat(39); let r=simd_select(m,v,F); r.0[0]+r.0[1]+r.0[2]-43",
+        // Bit 0 is lane 0, bits past the lanes say nothing, and the result may be an operand.
+        "let v:S<i32,4> =simd_splat(39); let r=simd_select_bitmask(0xf5u8,v,F); r.0[0]+r.0[1]+r.0[2]+(r.0[3]==400) as i32-44",
+        "let mut v=A; v=simd_select_bitmask(0x8001u16,B,v); let z:S<f64,2> =simd_select_bitmask(2u8,S([1.0,2.0]),S([4.0,8.0])); v.0[0] as i32+v.0[1] as i32+v.0[14] as i32+v.0[15] as i32-31+(z.0[0]+z.0[1]) as i32",
         "let v:S<u8,16> =simd_insert(A,const{3},30u8); let x:u8=simd_extract(v,const{3}); let y:u8=simd_extract(v,2); x as i32+y as i32+5",
         "let mut i=5u32; i=i+2; let x:u8=simd_extract_dyn(B,i); x as i32+14",
         "let s:u8=simd_reduce_add_ordered(A,1u8); let m:i32=simd_reduce_max(F); s as i32+m-484",

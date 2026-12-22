@@ -53,7 +53,7 @@ fn kindOf(ts: ty.Types, t: T) Kind {
 /// The one operation native code runs for this call, or null to use the lanes.
 pub fn native(queue: anytype, op: Op, key: T) !?Native {
     // The evaluator reads the lanes. Memory is read and written lane by lane everywhere.
-    if (queue.program != null or op == .memory) return null;
+    if (queue.program != null or op == .memory or op == .select_bits) return null;
     const ts = queue.ts;
     const generics = ts.items(ts.get(key).fn_def.args);
     if (generics.len == 0) return error.InvalidIntrinsic;
@@ -109,7 +109,7 @@ fn select(target: ?Target, op: Op, size: u32, width: u32, elem: Kind) ?Native {
             } };
         },
         .bitmask => if (size == 16 and width == 1 and elem != .float) .{ .direct = .vmask_u8x16 } else return null,
-        .fused, .funnel, .neg, .abs, .round, .number, .sqrt, .cast, .shuffle, .extract, .insert, .select, .memory, .fold => return null,
+        .fused, .funnel, .neg, .abs, .round, .number, .sqrt, .cast, .shuffle, .extract, .insert, .select, .select_bits, .memory, .fold => return null,
     };
     return .{ .size = size, .lane = width, .kind = kind };
 }
@@ -302,7 +302,7 @@ fn Lanes(comptime R: type) type {
                 },
                 .sqrt => return error.GapVectorSqrt,
                 .cast => return l.cast(s.elem, out.elem, x),
-                .shuffle, .splat, .extract, .insert, .select, .bitmask, .memory, .fold, .fused, .funnel => unreachable,
+                .shuffle, .splat, .extract, .insert, .select, .select_bits, .bitmask, .memory, .fold, .fused, .funnel => unreachable,
             }
         }
 
@@ -425,6 +425,20 @@ pub fn lower(r: anytype, queue: anytype, block: *g.BlockInfo, op: Op, args: []co
     defer r.a.free(lanes);
     if (op == .splat) {
         const v = try l.val(out.elem, .{ .use = args[0] });
+    if (op == .select_bits) {
+        const t = try r.typeOf(args[0]);
+        // An array of bytes holds more lanes than a number has bits.
+        if (kindOf(r.ts, t) != .unsigned) return error.GapVectorMask;
+        if (out.len > 8 * (try queue.layout.get(t)).size) return error.InvalidVector;
+        const all = try l.val(t, .{ .use = args[0] });
+        const yes = try r.home(block, args[1]);
+        const no = try r.home(block, args[2]);
+        for (lanes, 0..) |*v, i| {
+            const bit = try l.bin(t, .bit_and, try l.bin(t, .shr, all, try l.lit(t, i)), try l.lit(t, 1));
+            v.* = try l.choose(out.elem, out.width, try l.bin(T.bool, .ne, bit, try l.lit(t, 0)), try l.lane(out, yes, i), try l.lane(out, no, i));
+        }
+        return l.build(out, place, lanes);
+    }
         @memset(lanes, v);
         return l.build(out, place, lanes);
     }

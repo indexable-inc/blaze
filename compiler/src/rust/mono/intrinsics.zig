@@ -243,6 +243,7 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
     .{ "simd_insert", Rule{ .vector = .insert } },
     .{ "simd_insert_dyn", Rule{ .vector = .insert } },
     .{ "simd_select", Rule{ .vector = .select } },
+    .{ "simd_select_bitmask", Rule{ .vector = .select_bits } },
     .{ "simd_masked_load", Rule{ .vector = .{ .memory = .masked_load } } },
     .{ "simd_masked_store", Rule{ .vector = .{ .memory = .masked_store } } },
     .{ "simd_gather", Rule{ .vector = .{ .memory = .gather } } },
