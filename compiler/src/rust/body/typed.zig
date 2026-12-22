@@ -66,10 +66,9 @@ pub const Opaque = struct { def: Def, ty: ty.Ty };
 pub const Outlives = struct {
     /// The call, path, method, literal or coercion that needs it.
     at: hir.Expr,
-    /// Fn, impl, trait or type. For an opaque type, `predicate` indexes its `itemBounds`.
+    /// Fn, impl, trait or type; none for a `goal`. For an opaque type, `predicate` indexes its `itemBounds`.
     def: Def,
-    /// Null: no predicate, but a `'static` in the header of impl `def`.
-    predicate: ?u32,
+    need: @import("../types/outlives.zig").Need,
     /// All arguments of `def`, regions erased.
     args: ty.List,
     /// The instantiated left side: a type or a region, erased.
