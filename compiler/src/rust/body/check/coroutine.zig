@@ -95,13 +95,18 @@ pub fn yieldValue(c: anytype, e: h.Expr, v: h.Opt(h.Expr)) anyerror!T {
 pub fn resultType(c: anytype, x: *const h.Closure, out: *typed.Closure) anyerror!T {
     const subst = try identity(c);
     const state = c.suspension orelse return c.ts.make(.{ .closure = .{ .def = x.def, .args = subst } });
-    out.coroutine = state.kind;
-    out.resume_ty = state.resume_ty;
-    out.yield_ty = if (state.yielded) state.yield_ty else .unit;
-    out.return_ty = c.output;
-    try c.table.coroutines.put(c.table.a, x.def, .{ .kind = state.kind, .resume_ty = out.resume_ty, .yield_ty = out.yield_ty, .output = out.return_ty });
     const value = try c.ts.make(.{ .coroutine = .{ .def = x.def, .args = subst } });
-    if (x.kind != .async_closure) return value;
+    var made: typed.Closure = if (x.kind == .async_closure) .{ .def = x.def, .kind = .fn_once, .signature = .{ .regions = 0, .sig = try c.ts.make(.{ .sig = .{ .tys = try c.ts.list(&.{.of(.ty, c.output)}), .flags = .{}, .abi = .empty } }) }, .captures = &.{} } else out.*;
+    made.coroutine = state.kind;
+    made.resume_ty = state.resume_ty;
+    made.yield_ty = if (state.yielded) state.yield_ty else .unit;
+    made.return_ty = c.output;
+    try c.table.coroutines.put(c.table.a, x.def, .{ .kind = state.kind, .resume_ty = made.resume_ty, .yield_ty = made.yield_ty, .output = made.return_ty });
+    if (x.kind != .async_closure) {
+        out.* = made;
+        return value;
+    }
+    out.task = try c.a.dupe(typed.Closure, &.{made});
     var sig = c.ts.get(out.signature.sig).sig;
     const args = try c.a.dupe(ty.Arg, c.ts.items(sig.tys));
     args[args.len - 1] = .of(.ty, value);

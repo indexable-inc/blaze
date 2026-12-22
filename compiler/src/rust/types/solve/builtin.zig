@@ -425,6 +425,11 @@ fn callable(s: anytype, item: query.LangItem, k: ty.Kind, goal: Term, args: []co
             if (@backingInt(info.kind) > @backingInt(requested)) return check(false, goal);
             params = c.args;
             guess = info.known == .signature;
+            // Only an `AsyncFn*` lets what a call returns borrow from the closure.
+            if (k == .coroutine_closure and !async_call and requested != .fn_once) {
+                if (info.lends) return check(false, goal);
+                guess = info.known != .all;
+            }
             break :blk info.signature;
         },
         else => return null,
