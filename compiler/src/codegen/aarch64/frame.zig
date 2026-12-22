@@ -72,7 +72,19 @@ pub fn prologue(allocator: Allocator, scratch: Allocator, code: *std.ArrayListUn
     for (func.param_types[0..func.param_count], 0..) |ty, i| {
         slots[i] = cursor.next(if (mode.isSfi()) .u64 else ty);
     }
+    var saved_args = false;
     for (0..n_insts) |i| {
+        if (ops[i] == .stack_alloc and auxs[i] != ssa.NONE) {
+            const slot = locs[i];
+            const abi = ssa.RegisterSave.aapcs64;
+            if (mode.isSfi() or saved_args or auxs[i] != @backingInt(abi) or func.insts.items(.lhs)[i] != abi.size() or slot.tag != .stack_obj or slot.val % 16 != 0 or slot.val + abi.size() > frame_size) return error.UnsupportedOp;
+            saved_args = true;
+            try emit.emitAddImmLarge(allocator, code, types.SCR0, SP, slot.val);
+            for (0..8) |j| {
+                try code.append(allocator, enc.str64Imm(@intCast(j), types.SCR0, @intCast(j)));
+                try code.append(allocator, enc.strQ(@intCast(j), types.SCR0, @intCast(4 + j)));
+            }
+        }
         if (ops[i] != .param or locs[i].tag == .none) continue;
         const index = auxs[i];
         if (index >= func.param_count or (mode.isSfi() and index >= 8)) return error.TooManyCallArgs;

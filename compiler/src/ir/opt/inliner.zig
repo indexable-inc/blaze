@@ -63,7 +63,7 @@ pub fn inlineSmallFunctionsTracked(allocator: Allocator, module: *Module, max_in
                     const op = ops[ci];
                     if (op == .stack_alloc) {
                         stack = true;
-                        if (f.insts.items(.aux)[ci] == ssa.SYSV_SAVE) ok = false;
+                        if (f.insts.items(.aux)[ci] != ssa.NONE) ok = false;
                     }
                     if (op == .argument_area or op == .call or op == .call_indirect or op == .syscall or op == .memchr or op == .phi or op == .jump or op == .branch or op == .ret) {
                         ok = false;
@@ -344,7 +344,7 @@ fn classify(f: *ssa.Function, id: usize) ?Graph {
         .argument_area, .syscall, .memchr, .call_indirect => return null,
         .phi => if (i < blocks[0].inst_end) return null,
         .stack_alloc => {
-            if (f.insts.items(.aux)[i] == ssa.SYSV_SAVE) return null;
+            if (f.insts.items(.aux)[i] != ssa.NONE) return null;
             stack = true;
         },
         .call => {

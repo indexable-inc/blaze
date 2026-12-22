@@ -169,6 +169,7 @@ pub const Context = struct {
     b: *Builder,
     direct: ?[]V,
     block_base: u32 = 0,
+    va_target: ?@import("abi.zig").Target = null,
     va_list: V = ssa.NONE,
     checks: ?calls.Checks = null,
     trap_block: ?ssa.BlockId = null,

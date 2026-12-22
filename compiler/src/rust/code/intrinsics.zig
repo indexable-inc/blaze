@@ -14,19 +14,28 @@ pub const Op = enum { va_arg, widen_add_pairs, byte_sign_mask, rotate_left, rota
 pub const Table = std.AutoHashMapUnmanaged(Ty, Op);
 
 pub fn start(c: *C, plan: *const @import("abi.zig").Plan) !void {
-    if (!plan.c or plan.target != .sysv) return error.GapVariadicDefinition;
+    if (!plan.c) return error.GapVariadicDefinition;
+    const target = plan.target orelse return error.GapVariadicAbi;
+    c.va_target = target;
     const b = c.b;
-    const saved = try b.sysvSave();
     const cursor = plan.cursor;
-    const incoming = try b.argumentArea(.incoming, try std.math.add(u32, cursor.bytes, 8));
+    const offset = std.mem.alignForward(u32, cursor.bytes, 8);
+    const incoming = try b.argumentArea(.incoming, try std.math.add(u32, offset, 8));
     c.va_list = try b.stackAlloc(24, 8);
+    try b.store64(c.va_list, try b.add(incoming, try b.constU64(offset)), 8);
+    const saved = switch (target) {
+        .apple_arm64 => return,
+        .sysv => try b.registerSave(.sysv),
+        .win64 => try b.registerSave(.win64),
+        .aapcs64 => try b.registerSave(.aapcs64),
+    };
+    const gp_size: u32 = if (target == .aapcs64) 64 else 48;
     try b.store32(c.va_list, try b.constU64(cursor.gp * 8), 0);
-    try b.store32(c.va_list, try b.constU64(48 + cursor.fp * 16), 4);
-    try b.store64(c.va_list, try b.add(incoming, try b.constU64(cursor.bytes)), 8);
+    if (target != .win64) try b.store32(c.va_list, try b.constU64(gp_size + @as(u32, cursor.fp) * 16), 4);
     try b.store64(c.va_list, saved, 16);
 }
 
-fn variadicSize(t: Ty) !u8 {
+pub fn variadicSize(t: Ty) !u8 {
     if (t == Ty.prim(.i32) or t == Ty.prim(.u32)) return 4;
     if (t == Ty.prim(.f64) or t == Ty.prim(.i64) or t == Ty.prim(.u64)) return 8;
     return error.GapVariadicType;
@@ -38,15 +47,29 @@ fn next(c: *C, dest: Slot) !void {
     if (list == ssa.NONE) return error.MissingVariadicFrame;
     const fp = dest.t == Ty.prim(.f64);
     const small = try variadicSize(dest.t) == 4;
-    const field: u32 = if (fp) 4 else 0;
-    const offset = try b.load32(list, field);
+    const target = c.va_target orelse return error.MissingVariadicFrame;
     const stack = try b.load64(list, 8);
-    const reg = try b.add(try b.load64(list, 16), offset);
-    const fits = try b.cmp(.cmp_ult, offset, try b.constU64(if (fp) 176 else 48));
-    const ptr = try b.select(.u64, fits, reg, stack);
-    const advance = try b.add(offset, try b.constU64(if (fp) 16 else 8));
-    try b.store32(list, try b.select(.u64, fits, advance, offset), field);
-    try b.store64(list, try b.select(.u64, fits, stack, try b.add(stack, try b.constU64(8))), 8);
+    const after = try b.add(stack, try b.constU64(8));
+    const ptr = if (target == .apple_arm64) blk: {
+        try b.store64(list, after, 8);
+        break :blk stack;
+    } else blk: {
+        const xmm = fp and target != .win64;
+        const field: u32 = if (xmm) 4 else 0;
+        const limit: u32 = switch (target) {
+            .apple_arm64 => return error.InvalidVariadicFrame,
+            .sysv => if (xmm) 176 else 48,
+            .aapcs64 => if (xmm) 192 else 64,
+            .win64 => 32,
+        };
+        const offset = try b.load32(list, field);
+        const reg = try b.add(try b.load64(list, 16), offset);
+        const fits = try b.cmp(.cmp_ult, offset, try b.constU64(limit));
+        const advance = try b.add(offset, try b.constU64(if (xmm) 16 else 8));
+        try b.store32(list, try b.select(.u64, fits, advance, offset), field);
+        try b.store64(list, try b.select(.u64, fits, stack, after), 8);
+        break :blk try b.select(.u64, fits, reg, stack);
+    };
     const v = if (small) try b.load32(ptr, 0) else try b.load64(ptr, 0);
     try dest.put(c, if (fp) try floats.bits(b, v, .f64) else v);
 }

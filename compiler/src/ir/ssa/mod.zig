@@ -7,7 +7,19 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
-pub const SYSV_SAVE: u32 = 1;
+pub const RegisterSave = enum(u32) {
+    sysv = 1,
+    win64,
+    aapcs64,
+
+    pub fn size(self: RegisterSave) u32 {
+        return switch (self) {
+            .sysv => 176,
+            .win64 => 32,
+            .aapcs64 => 192,
+        };
+    }
+};
 pub const Area = enum(u32) { incoming, outgoing };
 pub const ValueId = u32;
 pub const BlockId = u32;

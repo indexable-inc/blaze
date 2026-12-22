@@ -383,9 +383,9 @@ pub const SsaBuilder = struct {
         });
     }
 
-    pub fn sysvSave(self: *SsaBuilder) !ValueId {
+    pub fn registerSave(self: *SsaBuilder, abi: ssa.RegisterSave) !ValueId {
         self.flushPendingStores();
-        return self.emitBody(.{ .op = .stack_alloc, .ty = .ptr, .lhs = 176, .rhs = 16, .aux = ssa.SYSV_SAVE });
+        return self.emitBody(.{ .op = .stack_alloc, .ty = .ptr, .lhs = abi.size(), .rhs = 16, .aux = @backingInt(abi) });
     }
 
     pub fn argumentArea(self: *SsaBuilder, area: ssa.Area, size: u32) !ValueId {

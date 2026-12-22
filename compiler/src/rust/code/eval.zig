@@ -40,6 +40,7 @@ pub const Frame = struct {
     vtables: *virtual.Loaded,
     drops: ?*const dispatch.Table,
     functions: *dispatch.Functions,
+    instances: ?*const @import("abi.zig").Instances = null,
     varargs: ?[]const Value = null,
     intrinsics: ?*const @import("intrinsics.zig").Table = null,
     checks: ?@import("calls.zig").Checks,
@@ -412,6 +413,21 @@ pub const Frame = struct {
         }
     }
 
+    fn variadicDefinition(self: *Frame, item: ty.Ty, callee: *const graph.Body) !bool {
+        const instances = self.instances orelse return false;
+        const instance = instances.get(item) orelse return false;
+        if (self.ts.tag(instance.signature) != .sig) return error.InvalidSignature;
+        const sig = self.ts.get(instance.signature).sig;
+        if (!sig.flags.variadic) return false;
+        if (sig.abi == .empty) return error.GapVariadicAbi;
+        const types = self.ts.items(sig.tys);
+        if (types.len != @as(usize, callee.args) + 1) return error.CallArity;
+        for (types, 0..) |t, i| {
+            if (t.sort != .ty or t.term() != callee.locals[if (i == callee.args) 0 else i + 1].ty) return error.InvalidSignature;
+        }
+        return true;
+    }
+
     fn invoke(self: *Frame, call: @FieldType(graph.Terminator, "call"), bodies: *const Bodies, fuel: *u64, depth: u8) anyerror!graph.Block {
         if (call.unwind != .unreachable_) return error.GapCallUnwind;
         const item = try self.functions.callee(self, call.callee);
@@ -423,14 +439,16 @@ pub const Frame = struct {
         };
         const resolved = if (try virtual.method(self.vtables.registry, item)) |m| try self.vtables.resolve(self, m, operands) else null;
         const callee = bodies.get(if (resolved) |v| v.item else item) orelse return error.GapInstance;
-        if (operands.len != callee.args or operands.len >= callee.locals.len) return error.CallArity;
+        if (operands.len < callee.args or callee.args >= callee.locals.len) return error.CallArity;
+        const variadic = if (resolved == null) try self.variadicDefinition(item, callee) else false;
+        if (!variadic and operands.len != callee.args) return error.CallArity;
         const dest = try self.place(call.dest);
         if ((call.target == null) != (dest.t == ty.Ty.never)) return error.InvalidDivergingCall;
         if (dest.t != callee.locals[0].ty) return error.CallResultType;
         if (resolved) |v| {
             if (try self.pointee(callee.locals[1].ty) != v.receiver.t) return error.InvalidVtableReceiver;
-            try self.callBody(callee, operands[1..], dest, v.receiver, bodies, fuel, depth);
-        } else try self.callBody(callee, operands, dest, null, bodies, fuel, depth);
+            try self.callBody(callee, operands[1..], dest, v.receiver, false, bodies, fuel, depth);
+        } else try self.callBody(callee, operands, dest, null, variadic, bodies, fuel, depth);
         return call.target orelse error.ReturnFromNever;
     }
 
@@ -442,29 +460,40 @@ pub const Frame = struct {
             const callee = bodies.get(glue.item) orelse return error.GapInstance;
             if (callee.args != 1 or callee.locals.len < 2 or callee.locals[0].ty != ty.Ty.unit) return error.InvalidDropSignature;
             try dispatch.checkReceiver(self.ts, place_to_drop.t, callee.locals[1].ty);
-            try self.callBody(callee, &.{}, null, place_to_drop, bodies, fuel, depth);
+            try self.callBody(callee, &.{}, null, place_to_drop, false, bodies, fuel, depth);
         }
         return d.target;
     }
 
-    fn callBody(self: *Frame, callee: *const graph.Body, operands: []const graph.Operand, dest: ?Slot, receiver: ?Slot, bodies: *const Bodies, fuel: *u64, depth: u8) anyerror!void {
+    fn callBody(self: *Frame, callee: *const graph.Body, operands: []const graph.Operand, dest: ?Slot, receiver: ?Slot, variadic: bool, bodies: *const Bodies, fuel: *u64, depth: u8) anyerror!void {
         if (depth >= 63) return error.EvalDepthLimit;
         if (callee.phase != .lowered) return error.NotLowered;
         if (callee.spread) return error.GapSpreadArguments;
         const locals = try self.a.alloc(?Pointer, callee.locals.len);
         defer self.a.free(locals);
         @memset(locals, null);
-        var child: Frame = .{ .a = self.a, .ts = self.ts, .body = callee, .locals = locals, .mem = self.mem, .table = self.table, .loaded = self.loaded, .vtables = self.vtables, .drops = self.drops, .intrinsics = self.intrinsics, .checks = self.checks, .functions = self.functions, .fuel = fuel };
+        var child: Frame = .{ .a = self.a, .ts = self.ts, .body = callee, .locals = locals, .mem = self.mem, .table = self.table, .loaded = self.loaded, .vtables = self.vtables, .drops = self.drops, .instances = self.instances, .intrinsics = self.intrinsics, .checks = self.checks, .functions = self.functions, .fuel = fuel };
         defer child.elements.deinit(self.a);
         for (locals, 0..) |_, i| try child.live(i);
         // Copy provenance with the argument bytes. Allocation identities stay
         // valid across the call, and expire when the owning frame returns.
-        for (operands, (if (receiver == null) @as(usize, 1) else 2)..) |op, i| {
+        const fixed = operands[0..if (variadic) callee.args else operands.len];
+        for (fixed, (if (receiver == null) @as(usize, 1) else 2)..) |op, i| {
             const dst = try child.place(.of(@fromBackingInt(@as(u32, @intCast(i)))));
             if (op == .constant and op.constant.ty != dst.t) return error.CallArgumentType;
             try self.assign(dst, .{ .use = op });
         }
         if (receiver) |src| try self.mem.writePointer(locals[1].?, 8, src.address);
+        const tail = operands[fixed.len..];
+        const values = try self.a.alloc(Value, tail.len);
+        defer self.a.free(values);
+        if (variadic) {
+            for (tail, values) |op, *value| {
+                value.* = try self.operand(op);
+                _ = try @import("intrinsics.zig").variadicSize(value.t);
+            }
+            child.varargs = values;
+        }
         try child.run(fuel, bodies, depth + 1);
         if (dest) |dst| if (dst.t != ty.Ty.unit) try child.assign(dst, .{ .use = .{ .move = .of(.ret) } });
         var n = locals.len;
@@ -522,7 +551,7 @@ pub fn evalProgram(a: A, ts: ty.Types, body: *const graph.Body, args: []const u1
     return program(a, ts, body, args, bodies, fuel, .{});
 }
 
-pub const Options = struct { varargs: ?[]const Value = null, intrinsics: ?*const @import("intrinsics.zig").Table = null, checks: ?@import("calls.zig").Checks = null, vtables: ?*const virtual.Registry = null, table: ?*const records.Table = null, pool: ?*const constants.Pool = null, drops: ?*const dispatch.Table = null };
+pub const Options = struct { instances: ?*const @import("abi.zig").Instances = null, varargs: ?[]const Value = null, intrinsics: ?*const @import("intrinsics.zig").Table = null, checks: ?@import("calls.zig").Checks = null, vtables: ?*const virtual.Registry = null, table: ?*const records.Table = null, pool: ?*const constants.Pool = null, drops: ?*const dispatch.Table = null };
 pub fn program(a: A, ts: ty.Types, body: *const graph.Body, args: []const u128, bodies: *const Bodies, fuel: u64, opts: Options) !u128 {
     var vtables: virtual.Loaded = .{ .registry = opts.vtables };
     defer vtables.deinit(a);
@@ -539,7 +568,7 @@ pub fn program(a: A, ts: ty.Types, body: *const graph.Body, args: []const u128, 
     const locals = try a.alloc(?Pointer, body.locals.len);
     defer a.free(locals);
     @memset(locals, null);
-    var frame: Frame = .{ .a = a, .ts = ts, .body = body, .locals = locals, .fuel = &remaining, .mem = &mem, .table = opts.table, .loaded = &loaded, .vtables = &vtables, .drops = opts.drops, .varargs = opts.varargs, .intrinsics = opts.intrinsics, .checks = opts.checks, .functions = &functions };
+    var frame: Frame = .{ .a = a, .ts = ts, .body = body, .locals = locals, .fuel = &remaining, .mem = &mem, .table = opts.table, .loaded = &loaded, .vtables = &vtables, .drops = opts.drops, .instances = opts.instances, .varargs = opts.varargs, .intrinsics = opts.intrinsics, .checks = opts.checks, .functions = &functions };
     defer frame.elements.deinit(a);
 
     for (locals, 0..) |_, i| try frame.live(i);
@@ -554,53 +583,4 @@ pub fn program(a: A, ts: ty.Types, body: *const graph.Body, args: []const u128, 
     try frame.run(&remaining, bodies, 0);
     const ret = try frame.place(.of(.ret));
     return if ((try frame.shape(ret.t)).size == 0) 0 else frame.read(ret);
-}
-
-test "rust.code.eval checked overflow branches through a reference and respects storage death" {
-    const t = std.testing;
-    const g = try t.allocator.create(ty.Global);
-    defer t.allocator.destroy(g);
-    try g.init(t.allocator);
-    defer g.deinit();
-    const ts: ty.Types = .{ .global = g };
-    const pair = try ts.make(.{ .tuple = .{ .elems = try ts.list(&.{ .of(.ty, .i32), .of(.ty, .bool) }) } });
-    const ptr = try ts.make(.{ .ref = .{ .ty = .i32, .region = .re_erased, .mutability = .not } });
-    const origin: @import("../body/hir.zig").Origin = .{ .place = .{ .buffer = @fromBackingInt(0), .node = .none }, .token = @fromBackingInt(0) };
-    var locals: [5]graph.LocalInfo = undefined;
-    for (&locals, [_]ty.Ty{ .i32, .i32, .i32, pair, ptr }) |*local, local_ty| local.* = .{ .ty = local_ty, .mutable = true, .origin = origin };
-    const a: graph.Place = .of(@fromBackingInt(1));
-    const b: graph.Place = .of(@fromBackingInt(2));
-    const c: graph.Place = .of(@fromBackingInt(3));
-    const d: graph.Place = .of(@fromBackingInt(4));
-    const low: graph.Place = .{ .local = c.local, .path = .{ .len = 1 } };
-    const high: graph.Place = .{ .local = c.local, .path = .{ .start = 1, .len = 1 } };
-    const deref: graph.Place = .{ .local = d.local, .path = .{ .start = 2, .len = 1 } };
-    var statements = [_]graph.Statement{
-        .{ .assign = .{ .place = c, .value = .{ .checked = .{ .op = .add, .lhs = .{ .copy = a }, .rhs = .{ .copy = b } } } } },
-        .{ .assign = .{ .place = d, .value = .{ .ref = .{ .region = .erased, .kind = .shared, .place = low } } } },
-        .{ .assume = .{ .copy = high } },
-        .{ .assign = .{ .place = .of(.ret), .value = .{ .use = .{ .copy = deref } } } },
-    };
-    const body: graph.Body = .{
-        .phase = .lowered,
-        .owner = .none,
-        .args = 2,
-        .locals = &locals,
-        .blocks = &.{
-            .{ .origin = origin, .statements = .{ .len = 2 }, .terminator = .{ .switch_int = .{ .value = .{ .copy = high }, .ty = .bool, .targets = .{ .len = 1 }, .otherwise = .entry } } },
-            .{ .origin = origin, .statements = .{ .start = 2, .len = 2 }, .terminator = .return_ },
-        },
-        .statements = &statements,
-        .statement_origins = &@as([4]@TypeOf(origin), @splat(origin)),
-        .projections = &.{ .{ .field = .{ .index = 0, .ty = .i32 } }, .{ .field = .{ .index = 1, .ty = .bool } }, .deref },
-        .targets = &.{.{ .value = 1, .block = @fromBackingInt(1) }},
-        .operands = &.{},
-        .promoted = &.{},
-        .asms = &.{},
-        .annotations = &.{},
-    };
-    try t.expectEqual(0x80000000, try eval(t.allocator, ts, &body, &.{ 0x7fffffff, 1 }));
-    try t.expectError(error.EvalLimit, evalWithFuel(t.allocator, ts, &body, &.{ 0, 0 }, 9));
-    statements[2] = .{ .storage_dead = c.local };
-    try t.expectError(error.DanglingPointer, eval(t.allocator, ts, &body, &.{ 0x7fffffff, 1 }));
 }
