@@ -307,7 +307,6 @@ const Builder = struct {
                 return true;
             },
             .array => |v| return if (try s.copyable(v.elem, depth + 1)) true else error.GapAggregateMove,
-            .closure => return closures.copyable(s, t, depth),
             else => return s.facts.unknown(s.ts, t),
         }
     }
