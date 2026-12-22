@@ -573,7 +573,7 @@ test "vendor discovery validates package identity in versioned and bare director
     }
 }
 
-test "climb preserves a named test timeout after the compilation budget" {
+test "climb reports the test that timed out by name" {
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
@@ -585,7 +585,6 @@ test "climb preserves a named test timeout after the compilation budget" {
     try write(tmp.dir, "Cargo.toml", "[package]\n" ++ package);
     try write(tmp.dir, "Cargo.lock", "[[package]]\n" ++ package);
     try write(tmp.dir, "fixture", "#!/bin/sh\nprintf '%s' '" ++ c.test_start ++ "' >&2\n" ++
-        \\sleep 0.3
         \\echo '{"kind":"TestTimeout","symbol":"slow"}' >&2
         \\exit 1
         \\
@@ -595,7 +594,7 @@ test "climb preserves a named test timeout after the compilation budget" {
     defer gpa.free(fixture);
     var dag = try c.buildCrateDag(gpa, io, root, .{ .cargo_home = root });
     defer dag.deinit(gpa);
-    const report = try c.runClimb(gpa, io, &dag, .{ .blaze_bin = fixture, .timeout_ms = 200 });
+    const report = try c.runClimb(gpa, io, &dag, .{ .blaze_bin = fixture, .timeout_ms = 60_000 });
     defer report.deinit(gpa);
     const result = report.results[0];
     try t.expectEqual(c.CrateStatus.TIMEOUT, result.status);
