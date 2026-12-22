@@ -1,6 +1,7 @@
 //! One arena per plan. Unit numbers include build scripts and unrelated
 //! targets, so assign dense crate numbers only as dependencies become ready.
 const std = @import("std");
+const dense = @import("../store/dense.zig");
 const names = @import("names/crate.zig");
 const files = @import("names/files.zig");
 const WorkPool = @import("../fast/work_pool.zig").WorkPool;
@@ -304,7 +305,7 @@ pub const Session = struct {
                         to.update(s);
                     }
                     fn number(to: *std.crypto.hash.Blake3, n: u64) void {
-                        to.update(std.mem.asBytes(&std.mem.nativeToLittle(u64, n)));
+                        to.update(dense.one(&std.mem.nativeToLittle(u64, n)));
                     }
                 };
                 for ([_]Str{ u.package.dir, u.root, u.crate_name, u.edition.name(), @tagName(u.target.kind) }) |s| put.text(&h, s);

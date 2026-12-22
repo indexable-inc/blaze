@@ -9,14 +9,20 @@
 //! - `pub const pointed = .{"field"}`: other values point to these fields, which stay in place.
 //! An allocator becomes the one that `open` is given.
 //!
-//! The layout is the compiler's own, so the key must hold the compiler's digest.
+//! The layout is the compiler's own, so the key must hold what decides it: `layout_rules` and the sources of the types.
+//! Two programs with the same key can still number their errors differently. The image has the numbers that its writer
+//! used, and another program puts its own in place.
 const std = @import("std");
+const dense = @import("dense.zig");
 const builtin = @import("builtin");
 const publication = @import("publication.zig");
 const Io = std.Io;
 const A = std.mem.Allocator;
 
 pub const Key = [32]u8;
+/// What decides the layout of types beside their own sources. Checked builds give some types of the standard library
+/// more fields.
+pub const layout_rules = std.fmt.comptimePrint("{s} {t} {t} {} {}", .{ builtin.zig_version_string, builtin.cpu.arch, builtin.os.tag, std.debug.runtime_safety, builtin.is_test });
 /// Far from where a system puts programs, stacks and heaps.
 const base: usize = 0x2000_0000_0000;
 const magic: u64 = 0x31676d49_7a616c42;
@@ -33,15 +39,34 @@ const Header = extern struct {
     /// Offsets of the allocators.
     allocators: u64 = 0,
     allocators_len: u64 = 0,
+    /// Offsets of the errors, and the number of each error of the set in the program that wrote them.
+    errors: u64 = 0,
+    errors_len: u64 = 0,
+    numbers: u64 = 0,
 };
 
+const ErrorNumber = @TypeOf(@intFromError(@as(anyerror, error.OutOfMemory)));
+fn numbers(comptime Errors: type) []const ErrorNumber {
+    return comptime blk: {
+        const names = @typeInfo(Errors).error_set.error_names.?;
+        @setEvalBranchQuota(100_000);
+        var all: [names.len]ErrorNumber = undefined;
+        for (names, &all) |name, *n| n.* = @intFromError(@field(Errors, name));
+        const done = all;
+        break :blk &done;
+    };
+}
+
 /// `Above` holds what the values' own files cannot name. `imaged` finds it in `w.above`.
-pub fn Writer(comptime Above: type) type {
+/// `Errors` has every error that a value can hold.
+pub fn Writer(comptime Above: type, comptime Errors: type) type {
     return struct {
         const W = @This();
         pub const Error = A.Error || error{
             /// A pointer to a `pointed` field was met before the value around it.
             ImageOrder,
+            /// A value holds an error that `Errors` does not have. `strange` says which.
+            ImageError,
         };
         const Origin = struct { address: usize, len: usize, type: usize };
         const Task = struct { fix: *const fn (*W, usize) Error!void, at: usize, count: usize, stride: usize };
@@ -52,6 +77,8 @@ pub fn Writer(comptime Above: type) type {
         seen: std.AutoHashMapUnmanaged(Origin, usize) = .empty,
         tasks: std.ArrayList(Task) = .empty,
         allocators: std.ArrayList(u64) = .empty,
+        errors: std.ArrayList(u64) = .empty,
+        strange: ?anyerror = null,
 
         fn address(at: usize) usize {
             return base + at;
@@ -127,6 +154,14 @@ pub fn Writer(comptime Above: type) type {
         fn fix(w: *W, comptime T: type, at: usize) Error!void {
             if (comptime plain(T)) return;
             if (T == A) return w.allocator(at);
+            if (@typeInfo(T) == .error_set) {
+                const err: anyerror = w.view(T, at).*;
+                if (std.mem.findScalar(ErrorNumber, numbers(Errors), @intFromError(err)) == null) {
+                    w.strange = err;
+                    return error.ImageError;
+                }
+                return w.errors.append(w.a, at);
+            }
             if (T == std.heap.ArenaAllocator) {
                 w.view([@sizeOf(T)]u8, at).* = @splat(0);
                 w.view(T, at).* = .init(undefined);
@@ -257,18 +292,22 @@ pub fn Writer(comptime Above: type) type {
         }
 
         /// Everything that `root` reaches, as the bytes of a file. Nothing may change it meanwhile.
-        pub fn image(a: A, above: Above, key: Key, comptime T: type, root: *const T, expected: usize) Error![]align(page) const u8 {
-            var w: W = .{ .a = a, .above = above };
+        pub fn image(w: *W, key: Key, comptime T: type, root: *const T, expected: usize) Error![]align(page) const u8 {
+            const a = w.a;
             try w.bytes.ensureTotalCapacityPrecise(a, expected);
             // Empty slices point to the page after the header, which so exists.
             _ = try w.room(page, page);
             const at = try w.place(T, root[0..1]);
-            while (w.tasks.pop()) |task| for (0..task.count) |i| try task.fix(&w, task.at + i * task.stride);
+            while (w.tasks.pop()) |task| for (0..task.count) |i| try task.fix(w, task.at + i * task.stride);
             const list = try w.room(w.allocators.items.len * 8, 8);
-            @memcpy(w.bytes.items[list..], std.mem.sliceAsBytes(w.allocators.items));
+            @memcpy(w.bytes.items[list..], dense.bytes(w.allocators.items));
+            const errors = try w.room(w.errors.items.len * 8, 8);
+            @memcpy(w.bytes.items[errors..], dense.bytes(w.errors.items));
+            const own = try w.room(numbers(Errors).len * @sizeOf(ErrorNumber), 8);
+            @memcpy(w.bytes.items[own..], dense.bytes(numbers(Errors)));
             // Whole pages, so that reading past the last object cannot leave the file.
             _ = try w.room(0, page);
-            w.view(Header, 0).* = .{ .key = key, .len = w.bytes.items.len, .root = at, .allocators = list, .allocators_len = w.allocators.items.len };
+            w.view(Header, 0).* = .{ .key = key, .len = w.bytes.items.len, .root = at, .allocators = list, .allocators_len = w.allocators.items.len, .errors = errors, .errors_len = w.errors.items.len, .numbers = own };
             w.view(Header, 0).sum = sum(w.bytes.items);
             return w.bytes.items;
         }
@@ -276,7 +315,8 @@ pub fn Writer(comptime Above: type) type {
 }
 
 fn sum(bytes: []const u8) u64 {
-    return std.hash.XxHash3.hash(0, bytes[@sizeOf(u64)..]);
+    // Not XxHash3: the standard library's takes twenty times as long, which was half the cost of writing an image.
+    return std.hash.Wyhash.hash(0, bytes[@sizeOf(u64)..]);
 }
 
 /// Adding up the whole file takes longer than a small build. So the file `NAME.seal` holds the sum of the image that was
@@ -302,7 +342,7 @@ fn sealName(buf: *SealName, name: []const u8) ![]const u8 {
 fn seal(io: Io, dir: Io.Dir, name: []const u8, file: Io.File, right: u64) !void {
     var buf: SealName = .{};
     const it: Seal = try .of(io, file, right);
-    try publication.write(io, dir, try sealName(&buf, name), &.{std.mem.asBytes(&it)}, .{ .kind = .private });
+    try publication.write(io, dir, try sealName(&buf, name), &.{dense.one(&it)}, .{ .kind = .private });
 }
 
 fn sealed(io: Io, dir: Io.Dir, name: []const u8, file: Io.File, right: u64) !bool {
@@ -313,7 +353,7 @@ fn sealed(io: Io, dir: Io.Dir, name: []const u8, file: Io.File, right: u64) !boo
         else => return err,
     };
     const it: Seal = try .of(io, file, right);
-    return std.mem.eql(u8, found, std.mem.asBytes(&it));
+    return std.mem.eql(u8, found, dense.one(&it));
 }
 
 fn container(comptime T: type, comptime name: []const u8) bool {
@@ -373,11 +413,25 @@ fn plain(comptime T: type) bool {
             for (u.field_types) |F| if (!plain(F)) return false;
             return true;
         },
+        // Each program numbers its errors in its own way.
+        .error_set, .error_union => false,
         else => true,
     };
 }
 
-pub fn Image(comptime T: type) type {
+/// Gives the errors of an image that another program wrote the numbers of this one. Almost no image needs it, and one
+/// that does costs a page for each place.
+fn renumber(memory: []align(std.heap.page_size_min) u8, head: *const Header, own: []const ErrorNumber) !void {
+    const theirs = @as([*]const ErrorNumber, @ptrCast(@alignCast(memory.ptr + head.numbers)))[0..own.len];
+    if (std.mem.eql(ErrorNumber, theirs, own)) return;
+    const places = @as([*]const u64, @ptrCast(@alignCast(memory.ptr + head.errors)))[0..head.errors_len];
+    for (places) |at| {
+        const n: *ErrorNumber = @ptrCast(@alignCast(memory.ptr + at));
+        n.* = own[std.mem.findScalar(ErrorNumber, theirs, n.*) orelse return error.TornImage];
+    }
+}
+
+pub fn Image(comptime T: type, comptime Errors: type) type {
     return struct {
         memory: []align(std.heap.page_size_min) u8,
         root: *T,
@@ -406,6 +460,7 @@ pub fn Image(comptime T: type) type {
             }
             const sites = @as([*]const u64, @ptrCast(@alignCast(memory.ptr + head.allocators)))[0..head.allocators_len];
             for (sites) |at| @as(*A, @ptrCast(@alignCast(memory.ptr + at))).* = a;
+            try renumber(memory, head, numbers(Errors));
             return .{ .memory = memory, .root = @ptrCast(@alignCast(memory.ptr + head.root)) };
         }
 
@@ -414,10 +469,14 @@ pub fn Image(comptime T: type) type {
         }
 
         /// A reader sees the old file or the whole new one, whatever ends this process. Returns the size.
-        pub fn save(above: anytype, a: A, io: Io, dir: Io.Dir, name: []const u8, key: Key, root: *const T, expected: usize) !usize {
+        pub fn save(above: anytype, strange: *?anyerror, a: A, io: Io, dir: Io.Dir, name: []const u8, key: Key, root: *const T, expected: usize) !usize {
             var arena = std.heap.ArenaAllocator.init(a);
             defer arena.deinit();
-            const bytes = try Writer(@TypeOf(above)).image(arena.allocator(), above, key, T, root, expected);
+            var w: Writer(@TypeOf(above), Errors) = .{ .a = arena.allocator(), .above = above };
+            const bytes = w.image(key, T, root, expected) catch |err| {
+                strange.* = w.strange;
+                return err;
+            };
             // A power cut cannot leave the name without the bytes, so the seal below stays true.
             try publication.write(io, dir, name, &.{bytes}, .{ .kind = .private, .sync = .file });
             const file = try dir.openFile(io, name, .{});
@@ -464,10 +523,11 @@ test "store.heap_image a mapped copy equals the original and can grow" {
 
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    const It = Image(Root);
+    const It = Image(Root, error{ One, Two });
+    var strange: ?anyerror = null;
     const key: Key = @splat(1);
     try t.expectEqual(null, try It.open(t.io, tmp.dir, "i", key, a));
-    const size = try It.save({}, t.allocator, t.io, tmp.dir, "i", key, &root, 0);
+    const size = try It.save({}, &strange, t.allocator, t.io, tmp.dir, "i", key, &root, 0);
     // The second generation is a copy of the mapped first one.
     for (0..2) |_| {
         const image = (try It.open(t.io, tmp.dir, "i", key, a)).?;
@@ -487,7 +547,7 @@ test "store.heap_image a mapped copy equals the original and can grow" {
         try t.expectEqual(&r.open, r.inner.?);
         // One at a time: every image has the same address.
         try t.expectError(error.ImageAddressTaken, It.open(t.io, tmp.dir, "i", key, a));
-        _ = try It.save({}, t.allocator, t.io, tmp.dir, "i", key, r, 0);
+        _ = try It.save({}, &strange, t.allocator, t.io, tmp.dir, "i", key, r, 0);
     }
     const image = (try It.open(t.io, tmp.dir, "i", key, a)).?;
     try t.expectEqual(3, image.root.open.items.len);
@@ -513,4 +573,136 @@ test "store.heap_image a mapped copy equals the original and can grow" {
         try t.expectError(error.TornImage, It.open(t.io, tmp.dir, "i", key, a));
         whole[i] ^= 1;
     }
+}
+
+/// The system as a process sees it that ends at its write or rename number `left`: a write is torn, and nothing after it
+/// happens, not even the removal of a temporary file.
+const Ending = struct {
+    var left: usize = 0;
+    var under: Io = undefined;
+    var table: Io.VTable = undefined;
+
+    fn io(real: Io, steps: usize) Io {
+        left = steps;
+        under = real;
+        table = real.vtable.*;
+        table.operate = operate;
+        table.dirCreateFileAtomic = create;
+        table.dirRename = rename;
+        table.dirDeleteFile = delete;
+        return .{ .userdata = real.userdata, .vtable = &table };
+    }
+
+    fn over() bool {
+        if (left == 0) return true;
+        left -= 1;
+        return false;
+    }
+
+    fn operate(data: ?*anyopaque, it: Io.Operation) Io.Cancelable!Io.Operation.Result {
+        if (it != .file_write_streaming) return under.vtable.operate(data, it);
+        if (left == 0) return .{ .file_write_streaming = error.NoSpaceLeft };
+        left -= 1;
+        if (left != 0) return under.vtable.operate(data, it);
+        const first = for (it.file_write_streaming.data) |part| {
+            if (part.len != 0) break part;
+        } else it.file_write_streaming.header;
+        const torn = try under.vtable.operate(data, .{ .file_write_streaming = .{ .file = it.file_write_streaming.file, .data = &.{first[0 .. first.len / 2]} } });
+        return .{ .file_write_streaming = if (torn.file_write_streaming) |_| error.NoSpaceLeft else |err| err };
+    }
+
+    fn create(data: ?*anyopaque, dir: Io.Dir, path: []const u8, o: Io.Dir.CreateFileAtomicOptions) Io.Dir.CreateFileAtomicError!Io.File.Atomic {
+        return if (over()) error.NoSpaceLeft else under.vtable.dirCreateFileAtomic(data, dir, path, o);
+    }
+
+    fn rename(data: ?*anyopaque, from: Io.Dir, old: []const u8, to: Io.Dir, new: []const u8) Io.Dir.RenameError!void {
+        return if (over()) error.NoSpaceLeft else under.vtable.dirRename(data, from, old, to, new);
+    }
+
+    fn delete(data: ?*anyopaque, dir: Io.Dir, path: []const u8) Io.Dir.DeleteFileError!void {
+        return if (over()) error.Unexpected else under.vtable.dirDeleteFile(data, dir, path);
+    }
+};
+
+test "store.heap_image a process that ends while it writes leaves the old image or the new one" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    const Root = struct { n: u64, part: []const u32 };
+    const It = Image(Root, error{ One, Two });
+    var strange: ?anyerror = null;
+    const key: Key = @splat(1);
+    const words: [100]u32 = @splat(3);
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]bool{ false, true }) |replaces| {
+        // The new image is found once it has its name, which happens at one step.
+        var found = false;
+        for (0..100) |steps| {
+            var tmp = t.tmpDir(.{});
+            defer tmp.cleanup();
+            const old: Root = .{ .n = 1, .part = &words };
+            if (replaces) _ = try It.save({}, &strange, t.allocator, t.io, tmp.dir, "i", key, &old, 0);
+            var ended = false;
+            {
+                const root: Root = .{ .n = 2, .part = &words };
+                _ = It.save({}, &strange, t.allocator, Ending.io(t.io, steps), tmp.dir, "i", key, &root, 0) catch |err| {
+                    try t.expectEqual(error.NoSpaceLeft, err);
+                    ended = true;
+                };
+            }
+            const image = try It.open(t.io, tmp.dir, "i", key, a);
+            if (image) |x| {
+                defer x.close();
+                try t.expect(x.root.n == 2 or (replaces and x.root.n == 1));
+                try t.expect(!found or x.root.n == 2);
+                found = x.root.n == 2;
+                try t.expectEqualSlices(u32, &words, x.root.part);
+            } else try t.expect(!replaces and !found);
+            // The next build is not in the way of what is left.
+            const next: Root = .{ .n = 3, .part = &words };
+            _ = try It.save({}, &strange, t.allocator, t.io, tmp.dir, "i", key, &next, 0);
+            const last = (try It.open(t.io, tmp.dir, "i", key, a)).?;
+            defer last.close();
+            try t.expectEqual(3, last.root.n);
+            if (!ended) {
+                // Two files, each created, written and renamed.
+                try t.expect(found and steps >= 6);
+                break;
+            }
+        } else return error.NeverEnds;
+    }
+}
+
+test "store.heap_image errors keep their names in a program that numbers them differently" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    const Root = struct { first: ?anyerror, list: []const union(enum) { err: anyerror, n: u32 }, none: ?anyerror = null };
+    const Errors = error{ One, Two };
+    const It = Image(Root, Errors);
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const key: Key = @splat(1);
+    var strange: ?anyerror = null;
+    const root: Root = .{ .first = error.One, .list = &.{ .{ .err = error.Two }, .{ .n = @intFromError(error.One) } } };
+    const size = try It.save({}, &strange, t.allocator, t.io, tmp.dir, "i", key, &root, 0);
+
+    // As a program would have written it that has the numbers of both the other way round.
+    const bytes = try tmp.dir.readFileAllocOptions(t.io, "i", t.allocator, .limited(size + 1), .fromByteUnits(page), null);
+    defer t.allocator.free(bytes);
+    const head: *Header = @ptrCast(bytes.ptr);
+    const theirs: *[2]ErrorNumber = @ptrCast(@alignCast(bytes.ptr + head.numbers));
+    std.mem.swap(ErrorNumber, &theirs[0], &theirs[1]);
+    head.sum = sum(bytes);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "i", .data = bytes });
+    const image = (try It.open(t.io, tmp.dir, "i", key, t.allocator)).?;
+    defer image.close();
+    try t.expectEqual(error.Two, image.root.first.?);
+    try t.expectEqual(error.One, image.root.list[0].err);
+    try t.expectEqual(@as(u32, @intFromError(error.One)), image.root.list[1].n);
+    try t.expectEqual(null, image.root.none);
+
+    const other: Root = .{ .first = error.Three, .list = &.{} };
+    try t.expectError(error.ImageError, It.save({}, &strange, t.allocator, t.io, tmp.dir, "other", key, &other, 0));
+    try t.expectEqual(error.Three, strange.?);
 }

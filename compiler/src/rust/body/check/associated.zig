@@ -603,7 +603,12 @@ fn lookup(c: anytype, e: Expr, p: *const hir.Path, name: ids.Symbol) anyerror!T 
         }
     }
     const written: Base = if (p.rest.len == 1) try typeBase(c, e, p) else try chain(c, e, p, p.rest[0 .. p.rest.len - 1]);
-    const base = try calls.known(c, try calls.deferProjections(c, e, written.ty));
+    var base = try calls.known(c, try calls.deferProjections(c, e, written.ty));
+    // `Matrix::<T, <N as Add<U1>>::Output, <A as Alloc<..>>::Buf<T>>::new`: the values choose among the impls.
+    if (c.ts.flags(written.ty).has_alias and c.ts.flags(base).has_infer) {
+        try calls.solve(c, false);
+        base = try c.table.resolve(base);
+    }
     switch (c.ts.get(base)) {
         .adt => |a| if (c.q.kind(a.def) == .enum_) {
             if (try constructor(c, e, a.def, a.args, name)) |t| {
