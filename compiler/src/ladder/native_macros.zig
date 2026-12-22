@@ -252,7 +252,7 @@ pub fn command(gpa: A, io: Io, args: []const S, w: *Io.Writer) !u8 {
     const lib = try library.Library.load(keep, std.heap.smp_allocator, io, .{}, workers);
     var packages: std.ArrayList(names.Package) = .empty;
     if (o.root) |name| {
-        const src = try path.join(keep, &.{ dir, "src" });
+        const src: S = try Dir.cwd().realPathFileAlloc(io, try path.join(keep, &.{ dir, "src" }), keep);
         try packages.append(keep, .{ .root = try path.resolve(keep, &.{ src, name }), .base = src });
     } else if (!try names.ranked(keep, io, dir, o.limit, &packages)) return error.ExpectedOneCorpus;
     var registry: graph.Cache = .{ .a = keep, .io = io, .src_dir = packages.items[0].base, .index_dir = try path.join(keep, &.{ dir, "index" }) };
