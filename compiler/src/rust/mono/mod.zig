@@ -1575,6 +1575,7 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
     try local.init(a);
     var queue: Queue = .{ .layout = .{ .arena = a, .types = q.types, .items = &q }, .a = a, .scratch = a, .q = &q, .out = out, .c = try .init(root, .intern), .tupled = try root.intern("rust-call"), .ts = .{ .global = db.types.global, .local = local }, .pool = .{ .allocator = a, .module = &out.module }, .panic = try root.options.cfg.panic() };
     queue.attach();
+    queue.solve_cache.wide = try .create(a);
     queue.compare = out.compare;
     queue.shared = try record.Store.open(db, .{ .panic = queue.panic, .target = out.target, .code = measurement == null or out.compare });
     defer if (queue.lane) |lane| queue.shared.?.giveBack(lane);
