@@ -140,13 +140,15 @@ pub const Code = enum {
     recursion_limit,
     invalid_attribute,
     compile_error,
+    /// Syntax that this edition has only behind a feature. `text` names the feature.
+    feature_gate,
     /// Valid Rust that blaze does not handle yet. `text` names the construct.
     gap,
 
     pub fn state(code: Code) @import("../state.zig").State {
         return switch (code) {
             .gap => .gap,
-            .syntax, .unresolved_import, .unresolved_path, .unresolved_macro, .no_rule_matched, .ambiguous, .private, .duplicate, .missing_file, .recursion_limit, .invalid_attribute, .compile_error => .wrong,
+            .syntax, .unresolved_import, .unresolved_path, .unresolved_macro, .no_rule_matched, .ambiguous, .private, .duplicate, .missing_file, .recursion_limit, .invalid_attribute, .compile_error, .feature_gate => .wrong,
         };
     }
 };

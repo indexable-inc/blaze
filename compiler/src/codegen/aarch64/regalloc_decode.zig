@@ -96,7 +96,7 @@ pub fn calls(a: std.mem.Allocator, in: check.Input, words: []const u32) ![]const
             } else {
                 var cursor = check.Cursor{ .abi = &in.abi };
                 for (in.f.physicalArgs(m.inst)) |v| switch (cursor.next(tys[v])) {
-                    .reg => |r| reads |= @as(u64, 1) << @intCast(r),
+                    .reg, .high => |r| reads |= @as(u64, 1) << @intCast(r),
                     .stack => {},
                 };
             }
@@ -111,7 +111,8 @@ pub fn returned(in: check.Input) u64 {
     const ty = in.f.ret_type;
     if (ty == .void) return in.abi.preserved;
     var out = in.abi.preserved;
-    for (0..if (ty.isPair()) 2 else 1) |half| {
+    // One register holds both words of a 128-bit float.
+    for (0..if (ty.isPair() and ty != .pair_quad) 2 else 1) |half| {
         const k: u6 = if (ty.isPair()) check.halfRegister(ty, @intCast(half)) else if (ty.isFloat()) 8 else 0;
         out |= @as(u64, 1) << (if (k >= 8) FP + k - 8 else k);
     }
@@ -344,6 +345,8 @@ fn float(w: u32) ?Step {
     const d = vec(w);
     const n = vec(w >> 5);
     const m = vec(w >> 16);
+    if (w & 0xFFFFFC00 == 0x9EAF0000) return .{ .kind = .op, .rd = d, .a = d, .b = gpr(w >> 5), .order = .arith, .joins = true };
+    if (w & 0xFFFFFC00 == 0x9EAE0000) return .{ .kind = .op, .rd = gpr(w), .a = n, .upper = true };
     if (w & 0x7F20FC00 == 0x1E200000) return switch (w >> 16 & 31) {
         6 => .{ .kind = .move, .rd = gpr(w), .a = n },
         7 => .{ .kind = .move, .rd = d, .a = gpr(w >> 5) },

@@ -92,9 +92,8 @@ fn begin(m: anytype, ts: ty.Types, table: ?*const records.Table, rec: records.Re
 
 pub fn emit(c: *lower.Context, fact: Fact, dest: places.Slot, args: []const g.Operand) !void {
     if (args.len != 1) return error.CallArity;
-    const src = try slices.source(c, args[0]);
     if (dest.t != ty.Ty.prim(.usize)) return error.InvalidIntrinsic;
-    const m = try measure(Native{ .b = c.b, .beside = (try src.readPair(c)).hi }, c.ts, c.records, try places.pointee(c.ts, src.t));
+    const m = try measure(Native{ .b = c.b, .beside = (try slices.pair(c, args[0])).hi }, c.ts, c.records, try places.pointee(c.ts, try c.operandType(args[0])));
     try dest.put(c, if (fact == .size) m.size else m.alignment);
 }
 
@@ -112,7 +111,7 @@ const Evaluated = struct {
         const info = (try m.frame.vtables.of(m.vtable orelse vtable: {
             const held = m.held orelse return error.InvalidVtable;
             break :vtable try m.frame.mem.readPointer(try m.frame.mem.offset(held.address, 8), held.by(8));
-        })).info;
+        })).table.info;
         return if (fact == .size) info.size else info.alignment;
     }
     fn times(m: Evaluated, n: u64) !u64 {

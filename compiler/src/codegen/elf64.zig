@@ -159,7 +159,10 @@ pub const LinkInput = struct {
     global_patches: []const Patch = &.{},
     extern_patches: []const Patch = &.{},
     extern_syms: []const []const u8 = &.{},
+    /// In order of `at`. An image offset counts through `code` and then `rodata`.
+    data_pointers: []const DataPointer = &.{},
 };
+pub const DataPointer = @import("common.zig").DataPointer;
 const interp = "/lib64/ld-linux-x86-64.so.2\x00";
 const libs = "\x00libc.so.6\x00libpthread.so.0\x00libm.so.6\x00";
 const strings = names ++ ".data\x00.interp\x00.dynstr\x00.dynsym\x00.hash\x00.rela.dyn\x00.got\x00.dynamic\x00";
@@ -354,6 +357,15 @@ pub fn emitLinkedExecutable(a: Allocator, input: LinkInput) ![]u8 {
             put(i32, b, o, @intCast(target - (o + 4)));
         }
     }
+    // The image always loads at its base, so the addresses are final.
+    for (input.data_pointers) |p| {
+        const base, const size, const offset = switch (p.target) {
+            .image => |offset| .{ l.text, l.ip - l.text, offset },
+            .global => |offset| .{ l.data, l.ds, offset },
+        };
+        if (@as(u64, p.at) + 8 > l.ds or offset > size) return error.InvalidPatch;
+        put(u64, b, l.data + p.at, BASE_VADDR + base + offset);
+    }
     try metadata(b, l, input.entry_offset);
     // Unmapped trailer covers opaque payload and variable fields too.
     put(u32, b, l.len - 4, std.hash.Crc32.hash(b[0 .. l.len - 4]));
@@ -387,6 +399,44 @@ test "fast.linked ELF64 static and writable globals" {
             try std.testing.expectEqual(4097, info.text_offset + 8 + get(u32, b, info.text_offset + 4));
             try std.testing.expectEqualStrings(data, b[4096..4100]);
         }
+    }
+}
+
+test "fast.linked ELF64 data holds the addresses of functions, literals and globals" {
+    const a = std.testing.allocator;
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    for (0..2) |i| {
+        var b = try ssa.SsaBuilder.init(a, "node", &.{}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        try b.ret(try b.constU64(i));
+        var finished = try b.finish();
+        errdefer finished.deinit(a);
+        _ = try m.addFunction(a, finished);
+    }
+    const text = try m.addAlignedRodata(a, "literal", 1);
+    const at = try m.addGlobal(a, &@as([24]u8, @splat(0)), 8);
+    try m.addDataPointer(a, .{ .at = at, .target = .{ .function = 1 } });
+    try m.addDataPointer(a, .{ .at = at + 8, .target = .{ .rodata = text + 3 } });
+    try m.addDataPointer(a, .{ .at = at + 16, .target = .{ .global = at + 8 } });
+    var c = try x86_64.compileModule(a, &m, .native);
+    defer c.deinit(a);
+    var input: LinkInput = .{ .code = c.bytes.items[0..c.code_len], .rodata = c.bytes.items[c.code_len..], .globals = c.globals, .data_pointers = c.data_pointers };
+    const b = try emitLinkedExecutable(a, input);
+    defer a.free(b);
+    const info = try validateElf64(b);
+    const data = 4096;
+    try std.testing.expectEqual(BASE_VADDR + info.text_offset + c.fn_byte_offsets.items[1], get(u64, b, data + at));
+    try std.testing.expectEqualStrings("eral", b[get(u64, b, data + at + 8) - BASE_VADDR ..][0..4]);
+    try std.testing.expectEqual(BASE_VADDR + data + at + 8, get(u64, b, data + at + 16));
+    for ([_]DataPointer{
+        .{ .at = @intCast(c.globals.len - 7), .target = .{ .image = 0 } },
+        .{ .at = at, .target = .{ .image = @intCast(c.bytes.items.len + 1) } },
+        .{ .at = at, .target = .{ .global = @intCast(c.globals.len + 1) } },
+    }) |wrong| {
+        input.data_pointers = &.{wrong};
+        try std.testing.expectError(error.InvalidPatch, emitLinkedExecutable(a, input));
     }
 }
 

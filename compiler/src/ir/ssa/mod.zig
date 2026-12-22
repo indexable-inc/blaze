@@ -197,9 +197,9 @@ pub const Import = struct {
     }
 };
 
-/// An eight-byte slot in `globals` that holds the address of module data.
+/// An eight-byte slot in `globals` that holds the address of module data or of a function.
 /// Only writable memory can hold one: the loader fills it before the entry runs.
-pub const DataPointer = struct { at: u32, target: union(enum) { rodata: u32, global: u32 } };
+pub const DataPointer = struct { at: u32, target: union(enum) { rodata: u32, global: u32, function: FnId } };
 
 pub const Module = struct {
     functions: std.ArrayListUnmanaged(Function) = .empty,
@@ -265,14 +265,12 @@ pub const Module = struct {
         const list = self.data_pointers.items;
         if (pointer.at % 8 != 0 or @as(u64, pointer.at) + 8 > self.globals.items.len or self.globals_alignment < 8) return error.InvalidDataPointer;
         if (list.len != 0 and list[list.len - 1].at >= pointer.at) return error.InvalidDataPointer;
-        const end = switch (pointer.target) {
-            .rodata => self.rodata.items.len,
-            .global => self.globals.items.len,
-        };
-        const target = switch (pointer.target) {
-            inline else => |offset| offset,
-        };
-        if (target > end) return error.InvalidDataPointer;
+        switch (pointer.target) {
+            .rodata => |offset| if (offset > self.rodata.items.len) return error.InvalidDataPointer,
+            .global => |offset| if (offset > self.globals.items.len) return error.InvalidDataPointer,
+            // Data comes before the functions it names. `validateModule` checks them.
+            .function => |id| if (id == NONE) return error.InvalidDataPointer,
+        }
         try self.data_pointers.append(allocator, pointer);
     }
 

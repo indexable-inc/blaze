@@ -37,6 +37,32 @@ test "pruning walks calls, function pointers and only referenced vtable ranges" 
     try std.testing.expectEqual(table + 4, m.vtable_entries.items[0].rodata_offset);
 }
 
+test "a function whose address is only in data survives pruning and folding" {
+    const a = std.testing.allocator;
+    var m: Module = .{};
+    defer m.deinit(a);
+    // The last three have the same body, and data names two of them.
+    for (0..4) |i| {
+        var b = try ssa.SsaBuilder.init(a, "node", &.{}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        try b.ret(try b.constU64(if (i == 0) 1 else 7));
+        var finished = try b.finish();
+        errdefer finished.deinit(a);
+        _ = try m.addFunction(a, finished);
+    }
+    const at = try m.addGlobal(a, &@as([16]u8, @splat(0)), 8);
+    try m.addDataPointer(a, .{ .at = at, .target = .{ .function = 2 } });
+    try m.addDataPointer(a, .{ .at = at + 8, .target = .{ .function = 3 } });
+    const map = try opt.pruneUnreachableFunctions(a, &m, &.{0});
+    defer a.free(map);
+    try std.testing.expectEqualSlices(ssa.FnId, &.{ 0, NONE, 1, 2 }, map);
+    for (m.data_pointers.items, 1..) |p, id| try std.testing.expectEqual(id, p.target.function);
+    try opt.validateModule(a, &m);
+    m.data_pointers.items[1].target.function = 3;
+    try std.testing.expectError(error.InvalidCallTarget, opt.validateModule(a, &m));
+}
+
 test "dev batch folds arithmetic without inlining" {
     const a = std.testing.allocator;
     var m: Module = .{};

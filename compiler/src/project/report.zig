@@ -159,6 +159,7 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
             .missing_file => return w.print("there is no file for this module ({s})", .{f.reason}),
             .recursion_limit => return w.print("this expands without an end in sight ({s})", .{f.reason}),
             .invalid_attribute => return w.print("this attribute is not valid here ({s})", .{f.reason}),
+            .feature_gate => return w.print("this is not stable: add `#![feature({s})]` to the crate", .{f.reason}),
             .gap => return w.print("blaze does not support this yet ({s})", .{f.reason}),
         },
         .typed => |code| {

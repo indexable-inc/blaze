@@ -70,6 +70,7 @@ comptime {
     _ = @import("ladder/ledger.zig");
     _ = @import("ladder/mod.zig");
     _ = @import("ladder/names.zig");
+    _ = @import("ladder/plan.zig");
     _ = @import("ladder/reject.zig");
     _ = @import("ladder/render.zig");
     _ = @import("ladder/score.zig");
@@ -224,6 +225,7 @@ comptime {
     _ = @import("rust/tests/mono/vectors.zig");
     _ = @import("rust/tests/programs.zig");
     _ = @import("rust/tests/safe.zig");
+    _ = @import("rust/tests/soft.zig");
     _ = @import("rust/tests/solve.zig");
     _ = @import("rust/tests/syntax/printer.zig");
     _ = @import("rust/tests/types/lifetimes.zig");

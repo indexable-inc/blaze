@@ -4,7 +4,7 @@
 # OUT/score: ok, gap and wrong per rung on the library and the crates. OUT/worse: every function the last round had and
 # this one lost, by cause; the round exits 1 when there is any. OUT/reject: rustc's own tests that must not compile,
 # and each error that we accept; one that we refused last round is a loss too. OUT/<rung>: every blocker in the
-# library with places. OUT/run: programs compiled and run against rustc's; one that ran last round and fails now is a
+# library with places. OUT/plan: which causes to fix together, best first, for the most whole crates. OUT/run: programs compiled and run against rustc's; one that ran last round and fails now is a
 # loss. OUT/before/: the last round. Workers read OUT and fix causes; they never score everything.
 set -euo pipefail
 [ $# -eq 1 ] || { sed -n '2,9p' "$0" >&2; exit 2; }
@@ -18,13 +18,15 @@ export PATH="$here/tools/bin:$HOME/.local/zig:$PATH"
 # A round that stopped before its ledger does not replace the last one that has it.
 if [ -f "$out/ledger" ] || [ ! -d "$out/before" ]; then
     rm -rf "$out/before"; mkdir "$out/before"
-    for f in score ledger worse reject reject.ledger names items bodies flow code run; do [ ! -f "$out/$f" ] || mv "$out/$f" "$out/before/"; done
+    for f in score ledger plan worse reject reject.ledger names items bodies flow code run; do [ ! -f "$out/$f" ] || mv "$out/$f" "$out/before/"; done
 fi
 "$here/tools/bin/mains"
 cd "$here/compiler"
 # ZIG_SLOT: every worker waits for this score, so its build does not queue behind theirs.
 { git log -1 --format='%h %cd %s'; ZIG_SLOT=1 zig build ladder-score 2>&1; zig-out/bin/blaze-ladder --score ${ALL:+--all} --ledger="$out/ledger" "$jobs" 2>&1; } | tee "$out/score"
 ladder=zig-out/bin/blaze-ladder
+"$ladder" --plan "$out/ledger" > "$out/plan"
+rg '^[0-9]+\. ' "$out/plan" | head -3 | cut -c1-200
 worse=0
 if [ -f "$out/before/ledger" ]; then
     "$ladder" --compare "$out/before/ledger" "$out/ledger" > "$out/worse" 2>&1 || worse=$?
