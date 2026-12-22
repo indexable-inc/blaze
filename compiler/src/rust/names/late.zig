@@ -356,6 +356,13 @@ const Walk = struct {
         const outer = w.enclosing;
         defer w.enclosing = outer;
         switch (node) {
+            // A block with items has its own traits in scope. Elsewhere the
+            // body's owner says which ones are.
+            .expr_method, .expr_path => {
+                const row = w.c.row(w.owner);
+                if (row.kind == .module and row.name == .empty and w.c.owners.get(w.at) == null)
+                    try w.c.owners.put(w.c.a, w.at, t.rows.len, w.owner);
+            },
             .expr_closure => w.enclosing = try w.nested(n, .closure),
             .ty_impl => w.enclosing = try w.nested(n, if (w.phase == .input) .param_impl else .opaque_type),
             .block => |x| if (x.kind == .const_ and (outer == null or !std.meta.eql(w.c.row(outer.?).place, w.at))) {
