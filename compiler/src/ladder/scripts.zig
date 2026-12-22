@@ -43,6 +43,7 @@ const Task = struct { root: S, unit: usize, target: S };
 const Done = struct { good: bool, ran: []const S, checking: []const S, refused: []const Refusal, compiled: usize, executions: usize, spent: Spent };
 
 fn task(l: *Live, a: A, registry: *graph.Cache, t: Task) !Done {
+    try l.prepare(t.target);
     l.met.clearRetainingCapacity();
     l.ran.clearRetainingCapacity();
     const before: [2]usize = .{ l.compiled, l.cache.executions };
@@ -206,7 +207,7 @@ pub fn run(gpa: A, io: Io, home: S, limit: usize, programs: Programs, top: usize
                     const seen = try met.getOrPut(keep, found);
                     if (!seen.found_existing) {
                         seen.key_ptr.* = try keep.dupe(u8, found);
-                        _ = try live.libraryScriptsFor(.{ .target = seen.key_ptr.* });
+                        try live.prepare(seen.key_ptr.*);
                     }
                     try enqueue(&queue, a, &cache, &registry, pkg.root, .{ .use_lock = false, .target = seen.key_ptr.* }, programs);
                 }

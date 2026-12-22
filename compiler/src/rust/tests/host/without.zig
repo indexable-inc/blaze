@@ -13,6 +13,8 @@ const Case = struct {
     records: Dir,
     said: S = "",
     executions: usize = 0,
+    /// Names the compiler that remembers what it refused.
+    by: ?u8 = null,
 
     fn run(c: *Case, name: S, source: S, libraries: []const host.libraries.Library, replay: bool) !host.Output {
         const a = c.a;
@@ -33,12 +35,15 @@ const Case = struct {
         const keys = try host.modules.plan(a, t.io, units[0..1], &.{null});
         const shims = try join(a, &.{ c.root, "shims" });
         const image = host.Image{ .module_id = keys[0], .library = try join(a, &.{ c.root, "tool_fixture" }), .reads = &.{}, .source = src, .program = .{ .tools = .{ .zig = c.root, .shims = shims, .digest = @splat(0), .libraries = libraries } }, .runtime = .{ .path = shims, .out_dir = out, .cargo = shims, .rustc_probe = shims, .rustdoc = shims, .jobs = 1, .debug_info = true, .opt_level = .@"0", .profile = .debug, .rustflags = &.{} } };
-        var cache = host.Cache{ .arena = a, .replay = replay, .store = c.records, .runner = .{ .io = t.io, .worker = try join(a, &.{ c.root, "worker" }) } };
+        var cache = host.Cache{ .arena = a, .replay = replay, .store = c.records, .runner = .{ .io = t.io, .worker = try join(a, &.{ c.root, "worker" }), .probes = if (c.by) |by| .{ .io = t.io, .dir = c.records, .compiler = .{ .context = c, .answer = silent }, .by = @splat(by) } else null } };
         defer {
             c.said = cache.runner.diagnostic;
             c.executions = cache.executions;
         }
         return (try cache.execute(a, &units, &.{ true, false }, &.{ image, null }))[0].?;
+    }
+    fn silent(_: *anyopaque, _: std.mem.Allocator, _: host.probes.Question) anyerror!host.probes.Answer {
+        return error.UnexpectedProbe;
     }
 };
 
@@ -84,5 +89,13 @@ test "rust.host a script without its system library has an output for checking o
         try t.expect(std.mem.startsWith(u8, c.said, "x >= 2.9: "));
         try t.expect(std.mem.find(u8, c.said, refused[2]) != null);
         try t.expectError(error.MissingHostTranscript, c.run(refused[0], refused[1], &.{}, true));
+        // The same compiler does not start it again, and another one does.
+        for ([_]u8{ 1, 1, 2 }, [_]bool{ true, false, true }) |by, starts| {
+            c.by = by;
+            try t.expectError(error.MissingSystemLibrary, c.run(refused[0], refused[1], &.{}, false));
+            try t.expectEqual(starts, c.executions != 0);
+            try t.expect(std.mem.find(u8, c.said, refused[2]) != null);
+        }
+        c.by = null;
     }
 }
