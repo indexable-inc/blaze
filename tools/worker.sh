@@ -9,9 +9,10 @@ brief=$(realpath "$1") slot=$(realpath "$2") rounds=${3:-4} id=${4:-}
 base=${brief%.*}
 opts=(--yolo -m gpt-6.3-astra -c model_reasoning_effort="${EFFORT:-medium}" -c service_tier=fast)
 cd "$slot"
-next='Continue with the next unfinished step of your brief. Merge origin/main first. Do not stop at
+next='Read your brief again, it may have changed: BRIEF_PATH. Continue with its next unfinished step. Merge origin/main first. Do not stop at
 a milestone: commit and go on. Finish only when every step is done or something outside your files
 blocks all of them. Start the final report with one word: DONE, BLOCKED (say by what) or PARTIAL.'
+next=${next/BRIEF_PATH/$brief}
 for ((i = 1; i <= rounds; i++)); do
     before=$(git rev-parse HEAD)
     if [ -z "$id" ]; then
