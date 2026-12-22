@@ -85,14 +85,13 @@ const State = struct {
         try s.charge(end - first);
         var i = first;
         while (i < end) {
-            if (tags[i] != .dollar) {
+            if (tags[i] != .dollar or matching.terminalDollar(s.template, i, end)) {
                 if (i >= call_end and i > first and tags[i - 1] == .bang and (tags[i] == .l_paren or tags[i] == .l_bracket or tags[i] == .l_brace)) call_end = s.template.mate[i];
                 try s.literal(i);
                 i += 1;
                 continue;
             }
             i += 1;
-            if (i == end) return error.InvalidTemplate;
             switch (tags[i]) {
                 .dollar, .kw_crate => try s.literal(i),
                 .l_brace => {
@@ -185,9 +184,8 @@ const State = struct {
         var count: ?u32 = null;
         var i = first;
         while (i < end) : (i += 1) {
-            if (tags[i] != .dollar) continue;
+            if (tags[i] != .dollar or matching.terminalDollar(s.template, i, end)) continue;
             i += 1;
-            if (i == end) return error.InvalidTemplate;
             if (!tt.ident(tags[i])) continue;
             const v = s.captures.get(try s.nameAt(i), s.indices[0..depth]) orelse continue;
             if (v == .count) {

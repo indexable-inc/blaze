@@ -11,7 +11,7 @@ const E = h.Expr;
 const P = h.Pat;
 const List = std.ArrayList;
 
-pub const Error = A.Error || error{
+pub const Error = @import("builtin.zig").Error || A.Error || error{
     BodyOwner,
     MissingBody,
     LazyBody,
@@ -66,6 +66,7 @@ pub fn lower(a: A, names: anytype, owner: ids.Def, symbols: *Symbols) Error!h.Bo
         },
         .item_static => |x| x.value,
         .item_const => |x| x.value,
+        .expr_builtin => if (names.row(owner).kind == .global_asm) place.node else return error.BodyOwner,
         else => return error.BodyOwner,
     };
     const value = try b.expr(n.unwrap() orelse return error.MissingBody);
@@ -513,7 +514,7 @@ fn Builder(comptime Names: type) type {
                 .expr_for => |x| try b.forLoop(i, x),
                 .expr_try => |x| try b.question(i, x.value),
                 .expr_await => return error.Await,
-                .expr_builtin => return error.BuiltinExpression,
+                .expr_builtin => |x| try @import("builtin.zig").lower(b, i, x.name, B.expr, B.pathExpr, B.tyNode),
                 .expr_infer => return error.AssignmentPattern,
                 .expr_range => |x| try b.rangeExpr(x),
                 .expr_closure => |x| try b.closure(i, x),
