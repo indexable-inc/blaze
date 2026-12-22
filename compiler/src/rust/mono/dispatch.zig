@@ -73,7 +73,7 @@ pub const Dispatch = struct {
 
     pub fn intrinsic(self: *Dispatch, queue: anytype, key: T) !bool {
         const found = try self.rule(queue, .{ .constant = .{ .ty = key, .value = .zero_sized } }) orelse return false;
-        if (found == .op) try self.intrinsics.put(queue.a, key, found.op);
+        if (try intrinsics.machine(queue.ts, found, key)) |op| try self.intrinsics.put(queue.a, key, op);
         return true;
     }
 

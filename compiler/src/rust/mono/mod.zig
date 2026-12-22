@@ -295,7 +295,7 @@ const Queue = struct {
         for (blocks, 0..) |*block, i| {
             if (block.terminator != .call) continue;
             const rule = try self.dispatch.rule(self, block.terminator.call.callee) orelse continue;
-            if (rule != .op) try rewrite.call(self, i, rule);
+            if (try intrinsics.machine(self.ts, rule, block.terminator.call.callee.constant.ty) == null) try rewrite.call(self, i, rule);
         }
         rewrite.finish();
         return g;
@@ -524,18 +524,20 @@ pub const Coverage = struct {
 
 const has = @import("../items/data.zig").hasAttribute;
 
-pub fn compile(a: A, crates: []const *const rust.names.Crate, root: *const rust.names.Crate, workers: ?*work.WorkPool, out: *Product) !void {
-    for (crates) |c| {
-        if (c.faults().len != 0) {
-            out.fault = @tagName(c.faults()[0].code);
-            return error.NameFault;
-        }
-        if (c.resolved != c.total) return error.UnresolvedNames;
-        for (c.sources()) |src| if (src.from == .file) {
-            const starts = src.tokens.starts orelse return error.MissingFileOffsets;
-            out.bytes += starts[starts.len - 1];
-        };
+fn complete(c: *const rust.names.Crate, out: *Product) !void {
+    if (c.faults().len != 0) {
+        out.fault = @tagName(c.faults()[0].code);
+        return error.NameFault;
     }
+    if (c.resolved != c.total) return error.UnresolvedNames;
+    for (c.sources()) |src| if (src.from == .file) {
+        const starts = src.tokens.starts orelse return error.MissingFileOffsets;
+        out.bytes += starts[starts.len - 1];
+    };
+}
+
+pub fn compile(a: A, crates: []const *const rust.names.Crate, root: *const rust.names.Crate, workers: ?*work.WorkPool, out: *Product) !void {
+    for (crates) |c| try complete(c, out);
     var session = try Session.init(a, crates);
     var db = try session.queries(1);
     return fromDatabase(a, &db, root, workers, out, null);
@@ -643,11 +645,18 @@ pub fn single(a: A, src: S, workers: ?*work.WorkPool, out: *Product) !void {
     return singleEdition(a, src, workers, out, .rust2024);
 }
 pub fn singleEdition(a: A, src: S, workers: ?*work.WorkPool, out: *Product, edition: rust.ids.Edition) !void {
+    var s = try Session.init(a, &.{});
+    return onTop(a, &s, src, workers, out, edition);
+}
+
+/// Compiles one file on top of the crates the session already holds.
+pub fn onTop(a: A, s: *Session, src: S, workers: ?*work.WorkPool, out: *Product, edition: rust.ids.Edition) !void {
     source = src;
     defer source = null;
-    var s = try Session.init(a, &.{});
-    const c = try s.add(.{ .id = @fromBackingInt(0), .symbols = s.symbols, .edition = edition, .name = "entry", .file = "entry.rs", .read = read, .cfg = .{ .flags = if (out.test_mode) &.{"test"} else &.{} } });
-    try compile(a, s.crates.items, c, workers, out);
+    const c = try s.add(.{ .id = @fromBackingInt(@as(u32, @intCast(s.crates.items.len))), .symbols = s.symbols, .libraries = s.libraries, .edition = edition, .name = "entry", .file = "entry.rs", .read = read, .cfg = .{ .flags = if (out.test_mode) &.{"test"} else &.{} } });
+    try complete(c, out);
+    var db = try s.queries(1);
+    return fromDatabase(a, &db, c, workers, out, null);
 }
 
 test {

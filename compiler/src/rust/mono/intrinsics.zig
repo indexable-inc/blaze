@@ -7,10 +7,10 @@ const rust = @import("../mod.zig");
 const g = rust.graph;
 const T = rust.ty.Term;
 const Def = rust.ids.Def;
-const Op = @import("../code/intrinsics.zig").Op;
+const bits = @import("bits.zig");
 
 pub const Rule = union(enum) {
-    op: Op,
+    bits: bits.Op,
     binary: g.BinaryOp,
     unchecked: g.BinaryOp,
     checked: g.BinaryOp,
@@ -35,8 +35,17 @@ pub const Rule = union(enum) {
 };
 
 const rules = std.StaticStringMap(Rule).initComptime(.{
-    .{ "rotate_left", Rule{ .op = .rotate_left } },
-    .{ "rotate_right", Rule{ .op = .rotate_right } },
+    .{ "rotate_left", Rule{ .bits = .rotate_left } },
+    .{ "rotate_right", Rule{ .bits = .rotate_right } },
+    .{ "ctpop", Rule{ .bits = .count_ones } },
+    .{ "ctlz", Rule{ .bits = .leading_zeros } },
+    .{ "ctlz_nonzero", Rule{ .bits = .leading_zeros } },
+    .{ "cttz", Rule{ .bits = .trailing_zeros } },
+    .{ "cttz_nonzero", Rule{ .bits = .trailing_zeros } },
+    .{ "bswap", Rule{ .bits = .swap_bytes } },
+    .{ "bitreverse", Rule{ .bits = .reverse_bits } },
+    .{ "saturating_add", Rule{ .bits = .saturating_add } },
+    .{ "saturating_sub", Rule{ .bits = .saturating_sub } },
     .{ "wrapping_add", Rule{ .binary = .add } },
     .{ "wrapping_sub", Rule{ .binary = .sub } },
     .{ "wrapping_mul", Rule{ .binary = .mul } },
@@ -47,6 +56,7 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
     .{ "unchecked_shr", Rule{ .unchecked = .shr } },
     .{ "unchecked_div", Rule{ .binary = .div } },
     .{ "unchecked_rem", Rule{ .binary = .rem } },
+    .{ "exact_div", Rule{ .binary = .div } },
     .{ "add_with_overflow", Rule{ .checked = .add } },
     .{ "sub_with_overflow", Rule{ .checked = .sub } },
     .{ "mul_with_overflow", Rule{ .checked = .mul } },
@@ -83,8 +93,18 @@ pub fn find(q: anytype, d: Def) !?Rule {
     return error.GapIntrinsic;
 }
 
+/// The back end's own operation for this item, if a rewrite does not cover it.
+pub fn machine(ts: rust.ty.Types, rule: Rule, key: T) !?@import("../code/intrinsics.zig").Op {
+    if (rule != .bits or !try bits.wideRotation(ts, rule.bits, ts.items(ts.get(key).fn_def.args)[0].term())) return null;
+    return if (rule.bits == .rotate_left) .rotate_left else .rotate_right;
+}
+
+fn constant(ts: rust.ty.Types, t: T, n: u128) !T {
+    return ts.make(.{ .ct_int = .{ .ty = t, .w0 = @truncate(n), .w1 = @truncate(n >> 32), .w2 = @truncate(n >> 64), .w3 = @truncate(n >> 96) } });
+}
+
 fn number(ts: rust.ty.Types, t: T, n: u64) !g.Rvalue {
-    const term = try ts.make(.{ .ct_int = .{ .ty = t, .w0 = @truncate(n), .w1 = @truncate(n >> 32), .w2 = 0, .w3 = 0 } });
+    const term = try constant(ts, t, n);
     return .{ .use = .{ .constant = .{ .ty = t, .value = .{ .term = term } } } };
 }
 
@@ -154,10 +174,18 @@ pub const Rewrite = struct {
     /// The operand's own place, or a new local that holds a constant.
     fn home(r: *Rewrite, block: *g.BlockInfo, op: g.Operand) !g.Place {
         if (op != .constant) return if (op == .copy) op.copy else op.move;
+        return r.temporary(block, op.constant.ty, .{ .use = op });
+    }
+
+    pub fn temporary(r: *Rewrite, block: *g.BlockInfo, t: T, value: g.Rvalue) !g.Place {
         const p: g.Place = .of(@fromBackingInt(@intCast(r.locals.items.len)));
-        try r.locals.append(r.a, .{ .ty = op.constant.ty, .mutable = false, .origin = block.origin });
-        try r.push(block, .{ .assign = .{ .place = p, .value = .{ .use = op } } });
+        try r.locals.append(r.a, .{ .ty = t, .mutable = false, .origin = block.origin });
+        try r.push(block, .{ .assign = .{ .place = p, .value = value } });
         return p;
+    }
+
+    pub fn integer(r: *Rewrite, t: T, n: u128) !T {
+        return constant(r.ts, t, n);
     }
 
     fn push(r: *Rewrite, block: *g.BlockInfo, st: g.Statement) !void {
@@ -189,7 +217,8 @@ pub const Rewrite = struct {
         if (rule == .select_eval) return r.select(queue, block, c, args);
         const dest = try r.placeType(c.dest);
         const arity: usize = switch (rule) {
-            .op, .unreachable_, .select_eval => return error.InvalidIntrinsic,
+            .unreachable_, .select_eval => return error.InvalidIntrinsic,
+            .bits => |op| op.arity(),
             .fact, .check, .inhabited => 0,
             .skip => args.len,
             .read, .transmute, .use, .discriminant, .metadata, .assume => 1,
@@ -198,7 +227,8 @@ pub const Rewrite = struct {
         };
         if (args.len != arity) return error.CallArity;
         const value: ?g.Rvalue = switch (rule) {
-            .op, .unreachable_, .select_eval => unreachable,
+            .unreachable_, .select_eval => unreachable,
+            .bits => |op| try bits.lower(r, block, op, args, generics[0].term(), dest),
             .binary => |op| .{ .binary = .{ .op = op, .lhs = args[0], .rhs = args[1] } },
             .unchecked => |op| .{ .unchecked = .{ .op = op, .lhs = args[0], .rhs = args[1] } },
             .checked => |op| .{ .checked = .{ .op = op, .lhs = args[0], .rhs = args[1] } },
@@ -233,12 +263,7 @@ pub const Rewrite = struct {
             },
             .element => blk: {
                 var at = try r.home(block, args[1]);
-                if (at.path.len != 0) {
-                    const tmp: g.Place = .of(@fromBackingInt(@intCast(r.locals.items.len)));
-                    try r.locals.append(r.a, .{ .ty = try r.placeType(at), .mutable = false, .origin = block.origin });
-                    try r.push(block, .{ .assign = .{ .place = tmp, .value = .{ .use = args[1] } } });
-                    at = tmp;
-                }
+                if (at.path.len != 0) at = try r.temporary(block, try r.placeType(at), .{ .use = args[1] });
                 const place = try r.extend(try r.home(block, args[0]), &.{ .deref, .{ .index = at.local } });
                 break :blk switch (r.ts.get(dest)) {
                     .ref => |x| .{ .ref = .{ .region = .erased, .kind = if (x.mutability == .mut) .mutable else .shared, .place = place } },
@@ -269,16 +294,16 @@ pub const Rewrite = struct {
         const to = try queue.layout.get(try queue.closures.physical(r.ts, dest));
         if (from.metadata != .none or to.metadata != .none) return error.UnsizedLayoutQuery;
         if (from.size != to.size) return error.InvalidTransmuteSize;
-        const kind: g.CastKind = if (integer(r.ts, src) and integer(r.ts, dest))
+        const kind: g.CastKind = if (isInteger(r.ts, src) and isInteger(r.ts, dest))
             .int_to_int
         else if (try r.metadata(queue, src)) |x|
-            if (try r.metadata(queue, dest)) |y| (if (std.meta.eql(x, y)) .ptr_to_ptr else .transmute) else .transmute
+            if (try r.metadata(queue, dest)) |y| if (x == y) .ptr_to_ptr else .transmute else .transmute
         else
             .transmute;
         return .{ .cast = .{ .kind = kind, .value = value, .ty = dest } };
     }
 
-    fn integer(ts: rust.ty.Types, t: T) bool {
+    fn isInteger(ts: rust.ty.Types, t: T) bool {
         if (ts.tag(t) != .prim) return false;
         return switch (ts.get(t).prim) {
             .u8, .u16, .u32, .u64, .u128, .usize, .i8, .i16, .i32, .i64, .i128, .isize => true,
