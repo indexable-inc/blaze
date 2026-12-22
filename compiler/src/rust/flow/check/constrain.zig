@@ -44,8 +44,9 @@ pub const Rigid = struct { node: Node, placeholder: bool = false, thread: bool =
 pub const Paid = IdMap(struct { def: Def, need: outlives.Need, args: T }, void);
 
 /// A lifetime that a closure body and the body around it both know: `'static`,
-/// a rigid node of their common bounds, a hidden region of the closure's type, or a generic type.
-pub const End = union(enum) { static, shared: u32, hidden: u32, subject: T };
+/// a rigid node of their common bounds, a hidden region of the closure's type, a lifetime
+/// that the signature of the function around both binds, or a generic type.
+pub const End = union(enum) { static, shared: u32, hidden: u32, named: u32, subject: T };
 /// `from` must outlive `to` for the body of a closure to be right.
 /// `guess` as for an `Edge`.
 pub const Need = struct { from: End, to: End, guess: bool };
@@ -101,6 +102,8 @@ pub fn Constraints(comptime Q: type) type {
         borrows: []?Node = &.{},
         generic: ty.List = .no_args,
         late: ty.List = .no_args,
+        /// In a closure, what the function around it calls `late`: made when the body names one.
+        around: ?struct { start: usize, list: ty.List } = null,
         /// The bounds of the body's owner and everything they imply.
         env: []const Row = &.{},
         erased_env: T = .no_args,
@@ -1459,16 +1462,40 @@ pub fn Constraints(comptime Q: type) type {
                 return if (ty.isRegion(ts.tag(t))) .re_erased else fold.mapChildren(ts, t, w);
             }
         };
-        /// The arguments of `def` have the lifetimes that the source gives them.
         /// What the source says inside the body. How a capture relates to a lifetime that a closure
-        /// names from outside is not known, so what it says then is a guess.
+        /// names from outside is for the body around it to prove. A coroutine cannot ask, so what it
+        /// says is a guess.
         fn said(s: *S, t: T) !T {
             if (s.q.kind(s.b.owner) != .closure) return s.declared(t, .fresh);
+            if (s.own_hidden.len != 0) {
+                const inner = try fold.subst(s.ts, t, s.generic);
+                return s.land(if (s.ts.flags(inner).outer == 0) inner else try fold.open(s.ts, inner, try s.namedAround()), .fresh);
+            }
             var keep: OnlyStatic = .{ .s = s };
             const kept = try keep.visit(t);
             if (kept != t) s.guess = true;
             return s.land(kept, .fresh);
         }
+        /// The lifetimes that the signature of the function around a closure binds.
+        fn namedAround(s: *S) !ty.List {
+            if (s.q.kind(s.b.owner) != .closure) return s.late;
+            if (s.around) |x| return x.list;
+            var item = s.b.owner;
+            for (0..64) |_| {
+                item = s.q.parent(item) orelse return error.InvalidAnnotation;
+                if (s.q.kind(item) != .closure) break;
+            } else return error.GapRegionParentDepth;
+            switch (s.q.kind(item)) {
+                .fn_, .assoc_fn => {},
+                else => return error.InvalidAnnotation,
+            }
+            const start = s.rigid.items.len;
+            const list = try s.a.alloc(Arg, (try s.q.signature(item)).regions);
+            for (list) |*arg| arg.* = .of(.region, try s.term(try s.universal()));
+            s.around = .{ .start = start, .list = try s.ts.list(list) };
+            return s.around.?.list;
+        }
+        /// The arguments of `def` have the lifetimes that the source gives them.
         fn follow(s: *S, r: g.WrittenRange, def: Def, args: T) !void {
             if (r.len == 0) return;
             const before = s.guess;
@@ -1675,6 +1702,7 @@ pub fn Constraints(comptime Q: type) type {
                 .static => static,
                 .shared => |i| s.rigid.items[i].node,
                 .hidden => |i| s.free(mine[i].term()),
+                .named => |i| s.free(s.ts.items(try s.namedAround())[i].term()),
                 .subject => |t| s.subject(t),
             };
         }

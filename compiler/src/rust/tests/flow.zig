@@ -1127,6 +1127,25 @@ test "rust.flow a dropped field has the type that its projection stands for, and
     });
 }
 
+test "rust.flow a closure body means the lifetimes of the function around it by their names" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a,'b>(s:&'a i32)->i32 {let c=||{let y:&'b i32=s; *y}; c()}", 1 },
+        .{ "fn f<'a>(s:&'a i32)->i32 {let c=||{let y:&'a i32=s; *y}; c()}", 0 },
+        .{ "fn f<'a:'b,'b>(s:&'a i32,t:&'b i32)->i32 {let c=||{let y:&'b i32=s; *y+*t}; c()}", 0 },
+        .{ "fn f<'a:'b,'b>(s:&'a i32,t:&'b i32)->i32 {let c=||{let y:&'a i32=t; *y+*s}; c()}", 1 },
+        .{ "fn f<'a,'b>(s:&'a i32,t:&'b &'a i32)->i32 {let c=||{let y:&'b i32=s; *y+**t}; c()}", 0 },
+        .{ "fn f<'a,'b>(s:&'a i32,t:&'b i32)->i32 {let c=||{let d=||{let y:&'b i32=s; *y}; d()+*t}; c()}", 1 },
+        .{ "fn f<'a,'b>(s:&'a i32,t:&'b i32)->i32 {let c=||{let d=||{let y:&'b i32=t; *y}; d()+*s}; c()}", 0 },
+        .{ "fn f<'a>(s:&'a i32) {let c=||{let n=1; let y:&'a i32=&n; *y+*s}; c();}", 597 },
+        .{ "fn f<'a>(s:&'a i32) {let c=|y:&'a i32|{*y+*s}; let n=1; c(&n);}", 597 },
+        .{ "fn f<'a,'b>(s:&'a i32,t:&'b i32) {let c=||{g::<&'b i32>(s)}; c(); t;} fn g<T>(t:T){}", 1 },
+        .{ "fn f<'a,'b>(s:&'a i32,t:&'b i32) {let c=||{g::<&'a i32>(s)}; c(); t;} fn g<T>(t:T){}", 0 },
+        .{ "fn f<'a>(s:&'a i32) {let c=||{let y:&'static i32=s; *y}; c();}", 1 },
+        .{ "fn f<'a,T>(s:&'a T)->&'a T {let c=||{let y:&'a T=s; y}; c()}", 0 },
+        .{ "fn f<'x:'x,'a>(s:&'a V<'x>)->&'x i32{let c=||{let y:&'x i32=s.0; y}; c()} struct V<'x>(&'x i32);", 0 },
+    });
+}
+
 test "rust.flow a borrowed constant lives forever" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f()->&'static [i32] {const S:&[i32]=&[1,-2]; S}", 0 },
