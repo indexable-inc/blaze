@@ -235,9 +235,8 @@ pub const Dispatch = struct {
             // No impl may repeat what the object does itself, so `impl Display for dyn Error` is a plain call.
             if (self.vtables.methods.contains(key)) return key;
         }
-        var infer = solving.infer.Table.init(queue.scratch, ts);
+        var infer = solving.infer.Table.codegen(queue.scratch, ts);
         defer infer.deinit();
-        infer.erased = true;
         var solver = Solver.init(queue.q, &infer, &queue.solve_cache, T.no_args);
         const selected = try solving.select.resolveInstance(&solver, f.def, f.args);
         const args = try queue.concrete(selected.args, T.no_args);
@@ -250,9 +249,8 @@ pub const Dispatch = struct {
         const registry = &self.vtables;
         if (registry.interfaces.get(object)) |known| return known;
         const ts = queue.ts;
-        var infer = solving.infer.Table.init(queue.scratch, ts);
+        var infer = solving.infer.Table.codegen(queue.scratch, ts);
         defer infer.deinit();
-        infer.erased = true;
         var solver = Solver.init(queue.q, &infer, &queue.solve_cache, T.no_args);
         const found = try solving.select.vtable(&solver, queue.scratch, object);
         var methods: std.ArrayList(solving.select.Instance) = .empty;

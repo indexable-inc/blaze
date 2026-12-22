@@ -48,9 +48,8 @@ pub fn find(queue: anytype, key: T) anyerror!bool {
             const self = try b.local(try ts.make(.{ .ref = .{ .ty = value, .mutability = .mut, .region = .re_erased } }));
             try b.end(.{ .drop = .{ .place = try b.project(self, .deref), .target = @fromBackingInt(1), .unwind = b.unwind } });
             try b.end(.return_);
-            var table = typing.infer.Table.init(queue.scratch, ts);
+            var table = typing.infer.Table.codegen(queue.scratch, ts);
             defer table.deinit();
-            table.erased = true;
             var solver = typing.solve.Solver(@TypeOf(q)).init(q, &table, &queue.solve_cache, T.no_args);
             const body = try @import("glue.zig").expand(queue.scratch, ts, &solver, &try b.body(queue, key, 1), if (args.len == 2) .shell else .whole);
             try queue.made.put(queue.a, key, .{ .signature = try signature(queue, &body, T.no_args, .{}), .body = try @import("../body/stored.zig").copy(queue.a, body) });
@@ -296,9 +295,8 @@ fn clone(queue: anytype, key: T) !bool {
     var b = try start(queue, key);
     const out = try b.local(t);
     const self = try b.local(try ts.make(.{ .ref = .{ .ty = t, .mutability = .not, .region = .re_erased } }));
-    var table = typing.infer.Table.init(queue.scratch, ts);
+    var table = typing.infer.Table.codegen(queue.scratch, ts);
     defer table.deinit();
-    table.erased = true;
     var solver = typing.solve.Solver(@TypeOf(q)).init(q, &table, &queue.solve_cache, T.no_args);
     const copy = q.lang(.copy) orelse return error.GapCopyTrait;
     if ((try solver.prove(try solver.traitGoal(copy, f.args))).status == .yes) {
