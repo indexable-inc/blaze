@@ -107,9 +107,21 @@ pub fn readIn(c: *Crate, place: Place, list: tree.List, scope: ?ids.Def, gate: ?
         out_gate.* = try builtin_attrs.guard(c, scope.?, places.items, resolved);
         if (out_gate.* != null) return null;
     }
+    var helpers: std.AutoHashMapUnmanaged(ids.Symbol, void) = .empty;
+    defer helpers.deinit(c.a);
     var out: Attrs = .{};
     for (places.items, 0..) |at, i| {
         if (t.tag(at.node) == .doc) continue;
+        if (c.provided.count() != 0) {
+            if (c.provided.get(at)) |proc| {
+                if (proc.derive_helpers) |names| for (names) |name| try helpers.put(c.a, name, {});
+                continue;
+            }
+            if (helpers.count() != 0) {
+                const path = t.as(.path, t.as(.attr, at.node).path);
+                if (path.global == .no and path.segments.len == 1 and helpers.contains(c.symbol(at, t.token(t.list(path.segments)[0])))) continue;
+            }
+        }
         if (scope) |module| switch (try @import("builtin.zig").attribute(c, module, place, at, resolved[i])) {
             .keep => continue,
             .remove => return null,

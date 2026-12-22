@@ -427,3 +427,39 @@ test "rust.builtin foreign block derives wait for the outer attribute output" {
     try t.expectEqual(0, after.faults().len);
     try t.expectEqual(1, std.mem.countScalar(@import("../defs.zig").Kind, after.rows.items(.kind), .impl));
 }
+
+test "rust.builtin 3293 supplied derives allow intervening helpers without replacing the item" {
+    const names = @import("../crate.zig");
+    const fixture = struct {
+        fn read(_: std.mem.Allocator, source: Str) anyerror!Str {
+            return source;
+        }
+    };
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const syms = try a.create(tt.Symbols);
+    try syms.init(a);
+    defer syms.deinit();
+    const left = try tt.lex(a, syms, "pub struct Left;", .rust2024);
+    const right = try tt.lex(a, syms, "pub struct Right;", .rust2024);
+    const helper = try syms.intern("label");
+    for ([_]struct { Str, usize }{
+        .{ "#[derive(a::First)] #[label(key=\"x\")] #[derive(b::Second)] pub struct S;", 0 },
+        .{ "#[derive(a::First)] #[other] #[derive(b::Second)] pub struct S;", 1 },
+        .{ "#[derive(a::First)] #[label] #[derive(b::Second)] pub struct S; #[label] struct T;", 1 },
+    }) |case| {
+        var options: names.Options = .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = case[0], .read = fixture.read, .edition = .rust2024 };
+        const before = try names.build(a, options);
+        const target = before.lookup(before.table.root, .types, try syms.intern("S")).?.def;
+        const attrs = before.attrs(target);
+        options.outputs = &.{
+            .{ .call = attrs[0], .tokens = left.tokens, .derive_helpers = &.{helper} },
+            .{ .call = attrs[2], .tokens = right.tokens, .derive_helpers = &.{} },
+        };
+        const after = try names.build(a, options);
+        try t.expectEqual(case[1], after.faults().len);
+        for ([_]Str{ "Left", "S", "Right" }) |key| try t.expect(after.lookup(after.table.root, .types, try syms.intern(key)) != null);
+    }
+}

@@ -198,6 +198,7 @@ const Walk = struct {
         };
         for (m.places) |at| if (c.proc(at)) |tokens| {
             try w.output(ctx, at, tokens);
+            if (c.provided.get(at).?.derive_helpers != null) continue;
             const tr = c.ast(at.buffer);
             if (tr.tag(at.node) == .attr) {
                 const attr = tr.as(.attr, at.node);
