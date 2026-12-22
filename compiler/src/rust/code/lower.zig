@@ -243,11 +243,26 @@ pub const Context = struct {
         const b = c.b;
         if (c.ts.tag(dest.t) == .adt) return records_api.assign(c, dest, r);
         if (c.ts.tag(dest.t) == .array) return arrays.assign(c, dest, r);
+        if (dest.t != ty.Ty.unit and c.ts.tag(dest.t) == .tuple and r == .use) {
+            const src = switch (r.use) {
+                .copy, .move => |place| try c.slot(place),
+                .constant => return error.GapTupleConstant,
+            };
+            if (src.t != dest.t or src.derefs != 0 or dest.derefs != 0) return error.GapNestedPair;
+            const fields = c.ts.items(c.ts.get(dest.t).tuple.elems);
+            if (fields.len != 2) return error.GapTupleAbi;
+            for (fields) |f| _ = try Integer.of(c.ts, f.term());
+            return dest.writePair(c, try src.readPair(c));
+        }
         if (r == .aggregate and r.aggregate.kind == .tuple and r.aggregate.fields.len == 2) {
             if (p.path.len != 0 or c.ts.tag(dest.t) != .tuple) return error.GapNestedPair;
             const elements = c.ts.items(c.ts.get(dest.t).tuple.elems);
             if (elements.len != 2) return error.InvalidPair;
             const operands = try range(graph.Operand, c.body.operands, r.aggregate.fields);
+            for (elements, operands) |field, op| {
+                if (field.term() != try c.operandType(op)) return error.InvalidField;
+                _ = try places.width(c.ts, field.term());
+            }
             // Either source can alias either destination.
             const first = try c.operand(operands[0]);
             const second = try c.operand(operands[1]);

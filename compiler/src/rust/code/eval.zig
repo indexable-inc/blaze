@@ -112,11 +112,16 @@ pub const Frame = struct {
             return .{ .size = 8, .alignment = 8 };
         }
         if (self.ts.tag(t) == .tuple) {
-            const elem = try self.checkedType(t);
-            const info = layout.primitive(self.ts.get(elem).prim);
+            const fields = self.ts.items(self.ts.get(t).tuple.elems);
+            if (fields.len != 2) return error.GapTupleLayout;
+            var info: [2]layout.Layout = undefined;
+            for (fields, 0..) |f, i| {
+                _ = try Int.storage(self.ts, f.term());
+                info[i] = layout.primitive(self.ts.get(f.term()).prim);
+            }
             var scratch: [64]u8 align(8) = undefined;
             var stack = std.heap.FixedBufferAllocator.init(&scratch);
-            const pair = try layout.record(stack.allocator(), &.{ info, layout.primitive(.bool) }, .{});
+            const pair = try layout.record(stack.allocator(), &info, .{});
             return .{ .size = pair.size, .alignment = pair.alignment, .offsets = .{ @intCast(pair.offsets[0]), @intCast(pair.offsets[1]) } };
         }
         _ = try Int.storage(self.ts, t);
@@ -169,8 +174,9 @@ pub const Frame = struct {
                     slot.t = f.ty;
                     continue;
                 }
-                const first = try self.checkedType(slot.t);
-                if (f.index > 1 or f.ty != (if (f.index == 0) first else ty.Ty.bool)) return error.InvalidField;
+                if (self.ts.tag(slot.t) != .tuple) return error.InvalidField;
+                const fields = self.ts.items(self.ts.get(slot.t).tuple.elems);
+                if (f.index >= fields.len or f.ty != fields[f.index].term()) return error.InvalidField;
                 slot.address = try self.mem.offset(slot.address, (try self.shape(slot.t)).offsets[f.index]);
                 slot.t = f.ty;
             },
@@ -362,6 +368,7 @@ pub const Frame = struct {
             .thread_local => return error.GapThreadLocal,
             .discriminant => |src| try self.write(dst, try enums.evalDiscriminant(self, try self.place(src))),
             .aggregate => |ag| {
+                if (ag.kind == .tuple) return records.evalTuple(self, dst, ag.fields);
                 if (ag.kind == .adt) return records.evalAggregate(self, dst, ag);
                 if (ag.kind == .raw_ptr) return slices.evalRaw(self, dst, ag);
                 if (ag.kind != .array) return error.GapAggregate;

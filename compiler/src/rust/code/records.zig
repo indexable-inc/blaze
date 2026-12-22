@@ -442,25 +442,53 @@ test "rust.code C small records enter through registers and stack" {
 }
 
 test "rust.code scalar record arguments and returns preserve the field" {
-    const mono = @import("../mono/mod.zig");
-    const prefix = mono.fixture[0..comptime std.mem.indexOf(u8, mono.fixture, "fn leaf").?];
-    const entry = "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{ f() }";
     const traits = "#[lang=\"copy\"] trait Duplicable {} #[lang=\"drop\"] trait Dispose {} ";
     inline for (.{
         "struct Number { value:i32 } fn pass(n:Number)->Number { n } fn f()->i32{ pass(Number { value: 37 }).value }",
         "struct Number { value:i32 } fn put(n:&mut Number,v:Number){*n=v;} fn f()->i32{let mut x=Number{value:0}; put(&mut x,Number{value:37});x.value}",
         "struct Number { value:i32 } fn make()->Number{Number{value:37}} fn put(n:&mut Number){*n=make();} fn f()->i32{let mut x=Number{value:0}; put(&mut x);x.value}",
         "struct Empty {} fn pass(e:Empty)->Empty { e } fn take(e:Empty,n:i32)->i32{n} fn f()->i32{ take(pass(Empty {}),37) }",
-    }) |source| {
-        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-        defer arena.deinit();
-        const a = arena.allocator();
-        var product: mono.Product = .{};
-        errdefer std.debug.print("mono fault {?s}\n", .{product.fault});
-        try mono.single(a, prefix ++ traits ++ source ++ entry, null, &product);
-        var code = try @import("native_test.zig").publish(a, &product.module);
-        defer code.deinit();
-        const run = try code.getFn(*const fn () callconv(.c) i32, 0);
-        try std.testing.expectEqual(@as(i32, 37), run());
+    }) |source| try @import("dispatch.zig").expectSource(traits ++ source, 37);
+}
+
+pub fn evalTuple(frame: *eval.Frame, dst: eval.Slot, fields: g.Range) !void {
+    if (frame.ts.tag(dst.t) != .tuple) return error.InvalidAssignment;
+    const args = try lower.range(g.Operand, frame.body.operands, fields);
+    const types = frame.ts.items(frame.ts.get(dst.t).tuple.elems);
+    if (args.len != types.len) return error.InvalidAssignment;
+    if (dst.t == ty.Ty.unit) return;
+    const info = try frame.shape(dst.t);
+    var bits: [2]u128 = undefined;
+    for (args, types, 0..) |op, t, i| {
+        const v = try frame.operand(op);
+        if (v.t != t.term()) return error.InvalidField;
+        bits[i] = v.bits;
     }
+    for (types, info.offsets, bits) |t, off, v| try frame.write(.{ .address = try frame.mem.offset(dst.address, off), .t = t.term() }, v);
+}
+
+test "rust.code tuple assignments read aliased fields before writing" {
+    const native = @import("native_test.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const global = try a.create(ty.Global);
+    try global.init(a);
+    defer global.deinit();
+    const ts: ty.Types = .{ .global = global };
+    const word = ty.Ty.prim(.u64);
+    const pair_t = try ts.make(.{ .tuple = .{ .elems = try ts.list(&.{ .of(.ty, word), .of(.ty, word) }) } });
+    var body = try native.parse(a, "2 u64 u64 u64 u64 u64; 3 copy 1; 3 copy 2; 4 copy 3; 0 sub 4 4; ret");
+    const locals = try a.dupe(g.LocalInfo, body.locals);
+    body.locals = locals;
+    locals[3].ty = pair_t;
+    locals[4].ty = pair_t;
+    const st = try a.dupe(g.Statement, body.statements);
+    body.statements = st;
+    body.projections = &.{ .{ .field = .{ .index = 0, .ty = word } }, .{ .field = .{ .index = 1, .ty = word } } };
+    body.operands = &.{ .{ .copy = .of(@fromBackingInt(1)) }, .{ .copy = .of(@fromBackingInt(2)) }, .{ .copy = .{ .local = @fromBackingInt(3), .path = .{ .start = 1, .len = 1 } } }, .{ .copy = .{ .local = @fromBackingInt(3), .path = .{ .len = 1 } } } };
+    for (st[0..2], 0..) |*s, i| s.assign.value = .{ .aggregate = .{ .kind = .tuple, .fields = .{ .start = @intCast(2 * i), .len = 2 } } };
+    st[3].assign.value.binary.lhs.copy.path.len = 1;
+    st[3].assign.value.binary.rhs.copy.path = .{ .start = 1, .len = 1 };
+    try native.runCases(ts, &body, false);
 }
