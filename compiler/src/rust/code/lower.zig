@@ -78,7 +78,7 @@ pub fn lowerWith(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body, op
     var c: Context = .{ .ts = ts, .body = body, .b = &b, .direct = direct, .pool = opts.pool, .records = opts.records, .instances = opts.instances };
     defer c.scratch.deinit(a);
     defer if (c.homes) |homes| a.free(homes);
-    try places.reserve(&c, a);
+    try places.reserve(&c, a, opts.drops);
     const entry = try calls.parameters(&c, &plan);
     for (body.blocks, 0..) |block, i| {
         if (block.cleanup) return error.GapCleanup;
@@ -112,7 +112,7 @@ pub fn lowerWith(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body, op
             },
             .unwind_resume, .unwind_terminate => return error.GapUnwind,
             .unreachable_ => return error.GapTrap,
-            .drop => return error.GapDrop,
+            .drop => |d| try @import("dispatch.zig").emit(&c, d, opts),
             .call => |call| try calls.emit(&c, call, opts),
             .tail_call => return error.GapTailCall,
             .assert => return error.GapAssert,

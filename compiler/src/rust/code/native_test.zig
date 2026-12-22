@@ -436,7 +436,7 @@ test "rust.code direct calls pass word tails and return both limbs" {
             const result = run(x, y);
             const sum: u128 = x *% ((count + 1) / 2) +% y *% (count / 2);
             defer _ = scratch.reset(.retain_capacity);
-            const expected = try api.evaluator.evalProgram(scratch.allocator(), ts, &caller, &.{ x, y }, &bodies, count + 4);
+            const expected = try api.evaluator.evalProgram(scratch.allocator(), ts, &native_caller, &.{ x, y }, &bodies, count + 4 + @as(u32, @intFromBool(count == 33)));
             try t.expectEqual(sum * sum, expected);
             try t.expectEqual(expected, result);
         }

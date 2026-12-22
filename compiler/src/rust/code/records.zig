@@ -38,7 +38,11 @@ pub fn pair(ts: ty.Types, table: ?*const Table, t: ty.Ty, c: bool) !Record {
     if (c and !record.c) return error.GapCRepresentation;
     const info = record.info;
     if (info.metadata != .none or info.size != 16 or info.alignment != 8 or record.fields.len != 2 or info.offsets.len != 2 or info.offsets[0] != 0 or info.offsets[1] != 8) return error.GapRecordLayout;
-    for (record.fields) |field| if (field != ty.Ty.prim(.f64) and (try lower.Integer.of(ts, field)).bits != 64) return error.GapRecordField;
+    for (record.fields) |field| {
+        if (@import("places.zig").pointer(ts, field)) {
+            try @import("places.zig").thinWith(ts, field, table);
+        } else if (field != ty.Ty.prim(.f64) and (try lower.Integer.of(ts, field)).bits != 64) return error.GapRecordField;
+    }
     return record;
 }
 
@@ -188,12 +192,24 @@ pub fn evalAggregate(self: *eval.Frame, dst: eval.Slot, ag: @FieldType(g.Rvalue,
     const fields = try lower.range(g.Operand, self.body.operands, ag.fields);
     try self.elements.resize(self.a, rec.fields.len);
     const bits = self.elements.items;
-    for (fields, rec.fields, bits) |op, t, *v| {
+    var pointers: [2]?@import("memory.zig").Pointer = @splat(null);
+    for (fields, rec.fields, bits, 0..) |op, t, *v, i| {
+        if (@import("places.zig").pointer(self.ts, t)) {
+            if (i >= pointers.len) return error.GapRecordField;
+            const src = try self.pointerOperand(op);
+            if (src.t != t) return error.InvalidField;
+            pointers[i] = try self.mem.readPointer(src.address, 8);
+            try self.consume(op, src);
+            continue;
+        }
         const val = try self.operand(op);
         if (val.t != t) return error.InvalidField;
         v.* = val.bits;
     }
-    for (rec.fields, rec.info.offsets, bits) |t, offset, v| try self.write(.{ .address = try self.mem.offset(dst.address, @intCast(offset)), .t = t }, v);
+    for (rec.fields, rec.info.offsets, 0..) |t, offset, i| {
+        const addr = try self.mem.offset(dst.address, @intCast(offset));
+        if (i < pointers.len and pointers[i] != null) try self.mem.writePointer(addr, 8, pointers[i].?) else try self.write(.{ .address = addr, .t = t }, bits[i]);
+    }
 }
 
 test "rust.code record field projections preserve both words" {

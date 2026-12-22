@@ -21,6 +21,7 @@ pub const Instance = struct { id: ssa.FnId, signature: ty.Sig };
 pub const Instances = std.AutoHashMapUnmanaged(ty.Ty, Instance);
 pub const Target = enum { apple_arm64, aapcs64, sysv, win64 };
 pub const Options = struct {
+    drops: ?*const @import("dispatch.zig").Table = null,
     pool: ?*const lower.constants.Pool = null,
     records: ?*const records_api.Table = null,
     instances: ?*const Instances = null,
@@ -45,7 +46,7 @@ fn words(ts: ty.Types, t: ty.Ty, c: bool, records: ?*const records_api.Table) !u
     if (t == ty.Ty.unit) return 0;
     if (slices.fat(ts, t)) return if (c) error.GapCAggregate else 2;
     if (places.pointer(ts, t)) {
-        try places.thin(ts, t);
+        try places.thinWith(ts, t, records);
         return 1;
     }
     if (floats.kind(t) != null) return 1;

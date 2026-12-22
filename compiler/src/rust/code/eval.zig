@@ -13,6 +13,7 @@ const Float = @import("scalar_eval.zig").Float;
 const A = std.mem.Allocator;
 
 const Int = @import("scalar_eval.zig").Int;
+const dispatch = @import("dispatch.zig");
 const constants = @import("constants.zig");
 const records = @import("records.zig");
 fn range(comptime T: type, items: []const T, r: graph.Range) ![]const T {
@@ -35,6 +36,8 @@ pub const Frame = struct {
     mem: *memory.Memory,
     table: ?*const records.Table,
     loaded: *constants.Loaded,
+    drops: ?*const dispatch.Table,
+    functions: *dispatch.Functions,
     fuel: *u64,
     elements: std.ArrayList(u128) = .empty,
 
@@ -78,6 +81,11 @@ pub const Frame = struct {
             else => return error.GapPointerType,
         };
         if (slices.fat(self.ts, t)) return elem;
+        if (self.ts.tag(elem) == .adt) {
+            if ((try records.lookup(self.table, elem)).info.metadata != .none) return error.GapMetadata;
+            return elem;
+        }
+        if (self.ts.tag(elem) == .ptr or self.ts.tag(elem) == .ref) return elem;
         if (self.ts.tag(elem) == .array) {
             _ = try self.array(elem);
         } else _ = try Int.storage(self.ts, elem);
@@ -90,6 +98,7 @@ pub const Frame = struct {
             const info = if (try records.large(self.ts, self.table, t)) (try records.lookup(self.table, t)).info else (try records.pair(self.ts, self.table, t, false)).info;
             return .{ .size = info.size, .alignment = info.alignment, .offsets = .{ 0, 8 } };
         }
+        if (self.ts.tag(t) == .fn_ptr) return .{ .size = 8, .alignment = 8 };
         if (slices.fat(self.ts, t)) return .{ .size = 16, .alignment = 8 };
         if (self.ts.tag(t) == .array) return (try self.array(t)).shape;
         if (t == ty.Ty.unit) return .{ .size = 0, .alignment = 1 };
@@ -128,7 +137,7 @@ pub const Frame = struct {
         }
         return self.array(s.t);
     }
-    fn place(self: *Frame, p: graph.Place) !Slot {
+    pub fn place(self: *Frame, p: graph.Place) !Slot {
         const i = @backingInt(p.local);
         if (i >= self.locals.len) return error.InvalidLocal;
         var slot: Slot = .{ .address = self.locals[i] orelse return error.DeadLocal, .t = self.body.locals[i].ty };
@@ -285,6 +294,7 @@ pub const Frame = struct {
             },
             .cast => |c| {
                 if (dst.t != c.ty) return error.InvalidCastTarget;
+                if (c.kind == .reify_fn) return self.functions.reify(self, dst, c.value);
                 if (c.kind == .unsize or c.kind == .ptr_to_ptr) return slices.evalCast(self, dst, c);
                 const v = try self.operand(c.value);
                 const bits = switch (c.kind) {
@@ -376,19 +386,38 @@ pub const Frame = struct {
     fn invoke(self: *Frame, call: @FieldType(graph.Terminator, "call"), bodies: *const Bodies, fuel: *u64, depth: u8) anyerror!graph.Block {
         if (call.unwind != .unreachable_) return error.GapCallUnwind;
         const target = call.target orelse return error.GapDivergingCall;
-        if (call.callee != .constant or call.callee.constant.value != .zero_sized) return error.GapIndirectCall;
-        const item = call.callee.constant.ty;
+        const item = try self.functions.callee(self, call.callee);
         if (self.ts.tag(item) != .fn_def) return error.GapCallee;
         const callee = bodies.get(item) orelse return error.GapInstance;
         const operands = try range(graph.Operand, self.body.operands, call.args);
         if (operands.len != callee.args or operands.len >= callee.locals.len) return error.CallArity;
+        const dest = try self.place(call.dest);
+        if (dest.t != callee.locals[0].ty) return error.CallResultType;
+        try self.callBody(callee, operands, dest, null, bodies, fuel, depth);
+        return target;
+    }
+
+    fn drop(self: *Frame, d: @FieldType(graph.Terminator, "drop"), bodies: *const Bodies, fuel: *u64, depth: u8) anyerror!graph.Block {
+        const place_to_drop = try self.place(d.place);
+        const glue = try dispatch.resolve(self.drops, place_to_drop.t);
+        if (glue == .item) {
+            if (d.unwind != .unreachable_) return error.GapDropUnwind;
+            const callee = bodies.get(glue.item) orelse return error.GapInstance;
+            if (callee.args != 1 or callee.locals.len < 2 or callee.locals[0].ty != ty.Ty.unit) return error.InvalidDropSignature;
+            try dispatch.checkReceiver(self.ts, place_to_drop.t, callee.locals[1].ty);
+            try self.callBody(callee, &.{}, null, place_to_drop, bodies, fuel, depth);
+        }
+        return d.target;
+    }
+
+    fn callBody(self: *Frame, callee: *const graph.Body, operands: []const graph.Operand, dest: ?Slot, receiver: ?Slot, bodies: *const Bodies, fuel: *u64, depth: u8) anyerror!void {
         if (depth >= 63) return error.EvalDepthLimit;
         if (callee.phase != .lowered) return error.NotLowered;
         if (callee.spread) return error.GapSpreadArguments;
         const locals = try self.a.alloc(?Pointer, callee.locals.len);
         defer self.a.free(locals);
         @memset(locals, null);
-        var child: Frame = .{ .a = self.a, .ts = self.ts, .body = callee, .locals = locals, .mem = self.mem, .table = self.table, .loaded = self.loaded, .fuel = fuel };
+        var child: Frame = .{ .a = self.a, .ts = self.ts, .body = callee, .locals = locals, .mem = self.mem, .table = self.table, .loaded = self.loaded, .drops = self.drops, .functions = self.functions, .fuel = fuel };
         defer child.elements.deinit(self.a);
         for (locals, 0..) |_, i| try child.live(i);
         // Copy provenance with the argument bytes. Allocation identities stay
@@ -398,12 +427,14 @@ pub const Frame = struct {
             if (op == .constant and op.constant.ty != dst.t) return error.CallArgumentType;
             try self.assign(dst, .{ .use = op });
         }
-        const dest = try self.place(call.dest);
-        if (dest.t != callee.locals[0].ty) return error.CallResultType;
+        if (receiver) |src| try self.mem.writePointer(locals[1].?, 8, src.address);
         try child.run(fuel, bodies, depth + 1);
-        if (dest.t != ty.Ty.unit) try child.assign(dest, .{ .use = .{ .move = .of(.ret) } });
-        for (locals) |local| if (local) |ptr| try self.mem.free(ptr);
-        return target;
+        if (dest) |dst| if (dst.t != ty.Ty.unit) try child.assign(dst, .{ .use = .{ .move = .of(.ret) } });
+        var n = locals.len;
+        while (n != 0) {
+            n -= 1;
+            if (locals[n]) |ptr| try self.mem.free(ptr);
+        }
     }
 
     fn run(self: *Frame, fuel: *u64, bodies: *const Bodies, depth: u8) !void {
@@ -432,7 +463,7 @@ pub const Frame = struct {
                 .unreachable_ => return error.UnreachableExecuted,
                 .call => |call| try self.invoke(call, bodies, fuel, depth),
                 .tail_call => return error.GapTailCall,
-                .drop => return error.GapDrop,
+                .drop => |d| try self.drop(d, bodies, fuel, depth),
                 .unwind_resume, .unwind_terminate => return error.GapUnwind,
                 .yield, .false_edge, .false_unwind => return error.NotLowered,
                 .asm_ => return error.GapAsm,
@@ -459,7 +490,13 @@ pub fn evalRecords(a: A, ts: ty.Types, body: *const graph.Body, args: []const u1
 }
 
 pub fn evalWithData(a: A, ts: ty.Types, body: *const graph.Body, args: []const u128, bodies: *const Bodies, fuel: u64, table: ?*const records.Table, pool: ?*const constants.Pool) !u128 {
-    var loaded: constants.Loaded = .{ .pool = pool };
+    return program(a, ts, body, args, bodies, fuel, .{ .table = table, .pool = pool });
+}
+pub const Options = struct { table: ?*const records.Table = null, pool: ?*const constants.Pool = null, drops: ?*const dispatch.Table = null };
+pub fn program(a: A, ts: ty.Types, body: *const graph.Body, args: []const u128, bodies: *const Bodies, fuel: u64, opts: Options) !u128 {
+    var functions: dispatch.Functions = .{};
+    defer functions.deinit(a);
+    var loaded: constants.Loaded = .{ .pool = opts.pool };
     defer loaded.pointers.deinit(a);
     var remaining = fuel;
     var mem: memory.Memory = .{};
@@ -470,7 +507,7 @@ pub fn evalWithData(a: A, ts: ty.Types, body: *const graph.Body, args: []const u
     const locals = try a.alloc(?Pointer, body.locals.len);
     defer a.free(locals);
     @memset(locals, null);
-    var frame: Frame = .{ .a = a, .ts = ts, .body = body, .locals = locals, .fuel = &remaining, .mem = &mem, .table = table, .loaded = &loaded };
+    var frame: Frame = .{ .a = a, .ts = ts, .body = body, .locals = locals, .fuel = &remaining, .mem = &mem, .table = opts.table, .loaded = &loaded, .drops = opts.drops, .functions = &functions };
     defer frame.elements.deinit(a);
 
     for (locals, 0..) |_, i| try frame.live(i);
