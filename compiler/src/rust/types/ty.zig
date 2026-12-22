@@ -174,6 +174,11 @@ pub const Flags = packed struct(u32) {
 };
 
 const first_other = std.meta.fieldNames(Prim).len;
+/// The primitive type `t` is, from its number alone.
+pub fn primOf(t: Term) ?Prim {
+    return if (@backingInt(t) < first_other) @fromBackingInt(@intCast(@backingInt(t))) else null;
+}
+
 const known: []const []const u32 = blk: {
     var out: [first_other + 5][]const u32 = undefined;
     for (0..first_other) |i| out[i] = &.{ head(.prim, .{}), i };
