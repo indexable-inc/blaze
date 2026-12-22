@@ -1080,6 +1080,17 @@ test "rust.flow a signature proves what the arguments of its projections need" {
 }
 
 // Every row was run through rustc.
+test "rust.flow a bound that names a projection is a bound by its value" {
+    const m = " trait M<A>{fn m(&self,a:A){}} trait G{type V;} fn need<T:for<'a> M<&'a T>>(t:&T){}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<T:G<V=T>+for<'a> M<&'a <T as G>::V>>(t:&T){need(t)}" ++ m, 0 },
+        .{ "fn f<T:G<V=T>+for<'a> M<&'a <T as G>::V>>(t:&T){t.m(t)}" ++ m, 0 },
+        .{ "fn f<T:'static+G<V=T>+M<&'static <T as G>::V>>(t:&'static T){t.m(t)}" ++ m, 0 },
+        .{ "fn f<'b,T:'static+G<V=T>+M<&'static <T as G>::V>>(t:&'b T){t.m(t)}" ++ m, 1 },
+    });
+}
+
+// Every row was run through rustc.
 test "rust.flow a temporary lives as long as the bindings that the source extends it to" {
     const own = " struct Own(i32); impl D for Own{fn release(&mut self){}} fn g()->Own{Own(1)}";
     try sources(false, [_]struct { []const u8, u16 }{

@@ -119,6 +119,7 @@ pub fn Constraints(comptime Q: type) type {
         sought: IdMap(T, void) = .empty,
         fields: IdMap(Part, T) = .empty,
         sources: IdMap(T, []const Row) = .empty,
+        meanings: IdMap(T, T) = .empty,
         lasting: IdMap(T, []const T) = .empty,
         goals: IdMap(T, void) = .empty,
         autos: IdMap(T, bool) = .empty,
@@ -895,7 +896,27 @@ pub fn Constraints(comptime Q: type) type {
                 if (hit) |p| if (!s.agree(p, row.pred)) return .several;
                 hit = row.pred;
             }
+            // `Field: Group<Scalar = Self> + MulAssign<Self::Scalar>` is a bound by `MulAssign<Self>` too.
+            if (hit == null) for (list) |row| {
+                if (row.def != def or !s.ts.flags(row.erased).has_alias or s.ts.tag(row.pred) != kind) continue;
+                if (try s.meaning(row) != erased) continue;
+                if (hit) |p| if (!s.agree(p, row.pred)) return .several;
+                hit = row.pred;
+            };
             return if (hit) |p| .{ .one = try s.landPred(try s.instantiate(p, .fresh)) } else .nothing;
+        }
+        /// The arguments of a bound with the values of the projections in them, without lifetimes.
+        fn meaning(s: *S, row: Row) !T {
+            const slot = try s.meanings.getOrPut(s.a, row.pred);
+            if (slot.found_existing) return slot.value_ptr.*;
+            // Finding such a value can ask for this bound.
+            slot.value_ptr.* = row.erased;
+            const out = try s.erase(switch (s.ts.get(try s.landPred(try s.instantiate(row.pred, .fresh)))) {
+                inline .is_trait, .is_projection => |v| v.args,
+                else => unreachable,
+            });
+            try s.meanings.put(s.a, row.pred, out);
+            return out;
         }
         /// A projection has one value, so several bounds that give it one all name that one.
         fn joined(s: *S, list: []const Row, def: Def, args: T, erased: T) !T {
