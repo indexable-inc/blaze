@@ -133,25 +133,31 @@ const Analysis = struct {
 
     fn project(s: *Analysis, p: g.Place, access: Access) !Event {
         var e: Event = .{ .origin = s.origin, .local = p.local, .access = access, .path = @backingInt(p.local) };
-        for (s.b.projection(p)) |proj| switch (proj) {
-            .deref => {
-                if (s.ts) |ts| if (ts.tag(try g.placeType(ts, s.b.locals, s.b.projections, .{ .local = p.local, .path = .{ .start = p.path.start, .len = @intCast(index) } })) == .adt) continue;
-                if (access == .move) return error.MoveThroughReference;
-                e.indirect = true;
-                if (access == .write) e.access = .indirect_write;
-            },
-            .field => |field| {
-                const entry = try s.paths.getOrPut(s.a, .{ .prefix = e.path, .field = field.index });
-                if (!entry.found_existing) {
-                    entry.value_ptr.* = s.locals.len + s.parents.items.len;
-                    try s.parents.append(s.a, e.path);
-                }
-                e.path = entry.value_ptr.*;
-            },
-            .index => |l| try s.event(l, .read),
-            .downcast, .constant_index => {},
-            .subslice => return error.IndexedOrVariantLoan,
-        };
+        var t = s.b.locals[@backingInt(p.local)].ty;
+        for (s.b.projection(p)) |proj| {
+            const base = t;
+            if (s.ts) |ts| t = try g.stepType(ts, t, proj);
+            switch (proj) {
+                .deref => {
+                    // The contents of a box are the box's own.
+                    if (s.ts) |ts| if (ts.tag(base) == .adt) continue;
+                    if (access == .move) return error.MoveThroughReference;
+                    e.indirect = true;
+                    if (access == .write) e.access = .indirect_write;
+                },
+                .field => |field| {
+                    const entry = try s.paths.getOrPut(s.a, .{ .prefix = e.path, .field = field.index });
+                    if (!entry.found_existing) {
+                        entry.value_ptr.* = s.locals.len + s.parents.items.len;
+                        try s.parents.append(s.a, e.path);
+                    }
+                    e.path = entry.value_ptr.*;
+                },
+                .index => |l| try s.event(l, .read),
+                .downcast, .constant_index => {},
+                .subslice => return error.IndexedOrVariantLoan,
+            }
+        }
         return e;
     }
 
