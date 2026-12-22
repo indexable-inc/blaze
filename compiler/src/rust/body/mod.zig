@@ -4,6 +4,7 @@ const ty = @import("../types/ty.zig");
 const rust = @import("../mod.zig");
 const Symbols = @import("../symbols.zig").Symbols;
 const typed = @import("typed.zig");
+pub const formatConstructor = @import("check/builtin.zig").formatConstructor;
 pub const lower = @import("lower/mod.zig").lower;
 pub const checkCached = @import("check/mod.zig").checkCached;
 pub const check = @import("check/mod.zig").check;
@@ -20,6 +21,8 @@ test "rust.body source to erased columns and rustc UI codes" {
     try ts.local.?.init(a);
     const cases = [_]struct { []const u8, ?typed.Code }{
         .{ "fn f() {}", null },
+        .{ "fn leaf()->i32{take([1,2,3])} const N:usize=3; fn take(x:[u8;N])->i32{7}", null },
+        .{ "fn leaf()->i32{take([1,2])} const N:usize=3; fn take(x:[u8;N])->i32{7}", .mismatched_types },
         .{ "fn f(p:P)-><Q as A>::X{p.get()} trait A{type X;fn get(self)->Self::X;} struct P;struct Q;impl A for P{type X=u8;fn get(self)->u8{1}} impl A for Q{type X=u8;fn get(self)->u8{2}}", null },
         .{ "fn f()->u8 {macro_rules! val { () => {{ let v:(u8,bool)=(7,true); v.0 }} } val!()}", null },
         .{ "fn f(shared:&(u8,u8))->u8 {let g=||shared.0+shared.1;g()}", null },

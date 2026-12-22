@@ -229,7 +229,6 @@ pub fn Solver(comptime Q: type) type {
             }
             if (r) |answer| return answer;
             if (neg) return no(g);
-            if (constness != .not) return error.ConstBuiltinGoal;
             if (try builtin.evaluate(s, g)) |answer| return answer;
             return if (g.isLocal()) ambiguous else no(g);
         }
@@ -246,7 +245,11 @@ pub fn Solver(comptime Q: type) type {
                 obligations.clearRetainingCapacity();
                 value = try relate.generalize(s.table, value, &obligations);
                 for (obligations.items) |o| {
-                    if (s.ts.tag(o.alias) == .ct_unevaluated) return error.UnevaluatedConstant;
+                    if (s.ts.tag(o.alias) == .ct_unevaluated) {
+                        const literal = try @import("constant.zig").literal(s.q, o.alias, s.ts) orelse return error.UnevaluatedConstant;
+                        try s.table.bind(o.target, literal);
+                        continue;
+                    }
                     const a = s.ts.get(o.alias).alias;
                     switch (a.kind) {
                         .free => try s.table.bind(o.target, try fold.subst(s.ts, try s.q.typeOf(a.def), a.args)),
@@ -289,7 +292,7 @@ pub fn Solver(comptime Q: type) type {
                 if (constness != .not and header.constness != .const_) continue;
                 const probe = s.table.snapshot();
                 defer s.table.rollback(probe);
-                const a = try s.apply(id, args);
+                const a = try s.apply(id, args, constness);
                 switch (a.result.status) {
                     .no => {
                         if (a.result.failed != null) failure = a.result;
@@ -317,14 +320,14 @@ pub fn Solver(comptime Q: type) type {
             if (uncertain) return ambiguous;
             var inst = best orelse return failure;
             if (args.isLocal() or inst.args.isLocal() or s.env.isLocal()) {
-                const a = try s.apply(inst.def, args);
+                const a = try s.apply(inst.def, args, constness);
                 if (a.result.status != .yes) return a.result;
                 inst.args = a.args;
             }
             out.* = inst;
             return yes;
         }
-        fn apply(s: *Self, id: Def, args: Term) anyerror!Attempt {
+        fn apply(s: *Self, id: Def, args: Term, constness: ty.Constness) anyerror!Attempt {
             const imp = try s.q.impl(id);
             const gen = try s.q.generics(id);
             var small: [16]Arg = undefined;
@@ -348,7 +351,13 @@ pub fn Solver(comptime Q: type) type {
             while (goals.len != 0) {
                 var stalled: usize = 0;
                 for (goals) |p| {
-                    const r = try s.prove(try fold.subst(s.ts, p, try s.table.resolve(vars)));
+                    var goal = try fold.subst(s.ts, p, try s.table.resolve(vars));
+                    var k = s.ts.get(goal);
+                    if (k == .is_trait and k.is_trait.constness == .maybe) {
+                        k.is_trait.constness = constness;
+                        goal = try s.ts.make(k);
+                    }
+                    const r = try s.prove(goal);
                     switch (r.status) {
                         .yes => {},
                         .ambiguous => {

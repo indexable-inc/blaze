@@ -37,8 +37,6 @@ pub const Error = A.Error || error{
     StaticAssembly,
     AssemblyConstant,
     AssemblySymbol,
-    MissingFormatTrait,
-    AmbiguousFormatTrait,
     YeetExpression,
     ForAwait,
     LoopTarget,

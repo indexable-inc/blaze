@@ -185,7 +185,9 @@ fn fixture(a: A, ts: ty.Types, case: Case, count: usize) !Body {
 fn types(a: A) !ty.Types {
     const global = try a.create(ty.Global);
     try global.init(a);
-    return .{ .global = global };
+    const local = try a.create(ty.Types.Local);
+    try local.init(a);
+    return .{ .global = global, .local = local };
 }
 
 test "rust.flow typed bodies agree with rustc diagnostics and results" {
@@ -258,22 +260,21 @@ test "rust.flow.speed straight line scaling" {
     }
 }
 
+const Input = struct {
+    threadlocal var source: []const u8 = "";
+    fn read(_: A, _: []const u8) anyerror![]const u8 {
+        return source;
+    }
+};
+
 test "rust.flow source through lowered graphs" {
     const rust = @import("../mod.zig");
-    const Input = struct {
-        threadlocal var source: []const u8 = "";
-        fn read(_: A, _: []const u8) anyerror![]const u8 {
-            return source;
-        }
-    };
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const symbols = try a.create(rust.names.Symbols);
     try symbols.init(a);
-    const ts: ty.Types = .{ .global = try a.create(ty.Global), .local = try a.create(ty.Types.Local) };
-    try ts.global.init(a);
-    try ts.local.?.init(a);
+    const ts = try types(a);
     const cases = [_]struct { []const u8, u128 }{
         .{ "fn f()->i32{let x=7;match x{0=>1,_=>x+3}}", 10 },
         .{ "fn f()->i32{match 5 {x if x<4=>0, x if x==5=>x+1, _=>2}}", 6 },
@@ -329,21 +330,14 @@ test "rust.flow parameter cleanup shares suffix and unwinds in reverse order" {
 
 test "rust.flow closure environment and captured loan lifetime" {
     const rust = @import("../mod.zig");
-    const Input = struct {
-        threadlocal var source: []const u8 = "";
-        fn read(_: A, _: []const u8) anyerror![]const u8 {
-            return source;
-        }
-    };
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const symbols = try a.create(rust.names.Symbols);
     try symbols.init(a);
-    const ts: ty.Types = .{ .global = try a.create(ty.Global), .local = try a.create(ty.Types.Local) };
-    try ts.global.init(a);
-    try ts.local.?.init(a);
+    const ts = try types(a);
     const cases = [_]struct { []const u8, u16 }{
+        .{ "fn f(x:&&i32)->i32 {let y=&1i32; **x+*y}", 0 },
         .{ "fn f(x:&mut i32)->i32 {let y=&*x; let z=&*y; *z}", 0 },
         .{ "fn f(x:&mut i32)->i32 {let y=&*x; *x=3; *y}", 506 },
         .{ "fn f(x:&mut i32)->i32 {let y=&mut *x; *y=3; *x}", 0 },
@@ -373,15 +367,26 @@ test "rust.flow closure environment and captured loan lifetime" {
         .{ "fn f(mut x:i32,y:i32,b:bool)->i32 {let r=if b{&x}else{&y}; x=3; *r}", 506 },
         .{ "fn f(mut x:i32,y:i32,b:bool)->i32 {let r=if b{&x}else{x=3; &y}; *r}", 0 },
         .{ "fn f(mut x:i32,y:i32)->i32 {let mut r=&x; let n=*r; r=&y; x=3; *r+n}", 0 },
+        .{ "fn f(x:i32,mut y:i32)->i32 {let z=first(&x,&y); y=2; *z+y} fn first<'a>(a:&'a i32,b:&i32)->&'a i32{a}", 0 },
+        .{ "fn f(mut x:i32,y:i32)->i32 {let z=first(&x,&y); x=2; *z} fn first<'a>(a:&'a i32,b:&i32)->&'a i32{a}", 506 },
         .{ "fn f(x:&i32)->&i32 {keep(x)} fn keep(x:&i32)->&i32{x}", 0 },
         .{ "fn f(mut x:i32)->i32 {let y=keep(&x); x=3; *y} fn keep(x:&i32)->&i32{x}", 506 },
         .{ "fn f(x:i32)->&'static i32 {keep(&x)} fn keep(x:&i32)->&i32{x}", 515 },
         .{ "fn f(mut x:i32)->i32 {let p=pair(&x); x=1; p.0+x} fn pair(x:&i32)->(i32,i32){(*x,1)}", 0 },
         .{ "fn f(x:&i32)->i32 {x+2i32}", 0 },
+        .{ "fn f(x:&[i32])->i32 {match x { [a,..,b]=>*a+*b, [a]=>*a, []=>0 }}", 0 },
+        .{ "fn f<T:Q>(x:T::V)->T::V {x} trait Q{type V;}", 0 },
+        .{ "fn f(x:R)->R {x} type U=i32; struct R(U);", 0 },
+        .{ "fn f<T,const N:usize>(x:[T;N])->[T;N] {x}", 0 },
+        .{ "fn f<T>(x:R<T>)->R<T> {x} struct R<T>(T);", 0 },
+        .{ "fn f<T>(x:T)->T {x}", 0 },
+        .{ "fn f<T>(x:T)->(T,T) {(x,x)}", 382 },
         .{ "fn f(x:bool)->R {R{b:x,a:1}} struct R{a:i32,b:bool}", 0 },
         .{ "fn f(x:bool)->E {if x {E::A(3)} else {E::B}} enum E{A(i32),B}", 0 },
         .{ "fn f(x:bool)->impl M {x} trait M {} impl M for bool {}", 0 },
         .{ "fn f(x:bool)->(impl M,u8) {(x,0)} trait M {} impl M for bool {}", 0 },
+        .{ "fn f(R{b,..}:&R)->i32 {*b} struct R{a:bool,b:i32}", 0 },
+        .{ "fn f(x:R)->i32 {let R(_,b)=x; b} struct R(bool,i32);", 0 },
         .{ "fn f(x:&R)->i32 {match x {R{b:y,..}=>*y}} struct R{a:bool,b:i32}", 0 },
         .{ "fn f(x:&E)->i32 {match x {E::A(y)=>*y, E::B=>0}} enum E {A(i32),B}", 0 },
         .{ "fn f(x:&i32)->i32 {*x=3; *x}", 594 },
