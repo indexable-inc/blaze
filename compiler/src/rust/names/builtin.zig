@@ -411,8 +411,15 @@ pub fn moduleName(c: *const Crate, scope: ids.Def) ![]const u8 {
 
 pub fn expand(c: *Crate, h: *const Crate, scope: ids.Def, name: []const u8, p: Place, start: u32, end: u32) !Tokens {
     return expandInner(c, h, scope, name, p, start, end) catch |err| {
-        if (err != error.EagerRecursionLimit) return err;
-        try c.fault(p, .recursion_limit, name);
+        switch (err) {
+            error.EagerRecursionLimit => try c.fault(p, .recursion_limit, name),
+            // The script ran for checking only, and that can skip what it makes for the crate.
+            error.FileNotFound, error.UndefinedEnvironmentVariable => {
+                if (c.options.without.len == 0) return err;
+                try c.fault(p, .missing_library, try std.mem.join(c.a, ", ", c.options.without));
+            },
+            else => return err,
+        }
         return error.BuiltinReported;
     };
 }
@@ -458,6 +465,7 @@ fn expandInner(c: *Crate, h: *const Crate, scope: ids.Def, name: []const u8, p: 
         const resolved = try input.variable(c, scope, p, v, start, end, 0, key == .option_env);
         if (key == .env) {
             if (resolved.value) |value| return string(c.a, v, start, value, false);
+            if (c.options.without.len != 0) return error.UndefinedEnvironmentVariable;
             const diagnostic = resolved.diagnostic orelse try std.fmt.allocPrint(c.a, "UndefinedEnvironmentVariable: {s}", .{resolved.key});
             try c.fault(p, .gap, diagnostic);
             return error.BuiltinReported;

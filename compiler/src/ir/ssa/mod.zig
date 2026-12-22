@@ -259,6 +259,11 @@ pub const Import = struct {
         if (at == 0 or at + 1 == symbol.len) return error.InvalidSymbol;
         return .{ .library = symbol[0..at], .name = symbol[at + 1 ..] };
     }
+
+    /// A bare name stands for a library that nobody found. Code can call it, and no macOS image can load it.
+    pub fn found(i: Import) bool {
+        return if (i.library) |path| std.mem.findScalar(u8, path, '/') != null else true;
+    }
 };
 
 /// An eight-byte slot in `globals` that holds the address of module data or of a function.
