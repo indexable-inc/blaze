@@ -52,6 +52,7 @@ test "rust.mono every constant and static has a value, used or not" {
         // An address is no value.
         .{ &.{}, "struct N(&'static N); static A: N = N(&B); static B: N = N(&A);" },
         .{ &.{80}, "#[rustc_intrinsic] const unsafe fn transmute<A, B>(a: A) -> B; const A: ! = unsafe { transmute(()) };" },
+        .{ &.{}, "#[rustc_intrinsic] const fn mul_with_overflow<T: Copy>(a: T, b: T) -> (T, bool); const fn m(a: usize, b: usize) -> (usize, bool) { let (x, y) = mul_with_overflow(a as usize, b as usize); (x as usize, y) } const A: (usize, bool) = m(3, 4);" },
         .{ &.{}, "const A: u8 = if false { 255 + 1 } else { 0 };" },
         .{ &.{80}, "const A: u8 = if true { 255 + 1 } else { 0 };" },
     }) |case| {
