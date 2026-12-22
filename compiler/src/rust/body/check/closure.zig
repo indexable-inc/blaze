@@ -163,6 +163,16 @@ fn capture(c: anytype, s: *Scope, x: *const h.Closure, out: *t.Closure) anyerror
     out.captures = try places.emit(c, s.outer);
 }
 
+fn annotation(c: anytype, node: h.TyNode, on: @FieldType(t.Typed.Annotation, "on"), regions: u32) !T {
+    const before = c.annotations.items.len;
+    const value = try c.written(node, on);
+    // Elisions inherit the expected binder. Explicit regions need a
+    // higher-ranked relation before erasure can discard their identity.
+    if (regions != 0 and c.annotations.items.len > before and c.ts.flags(c.annotations.items[before].ty).has_region)
+        return error.HigherRankedClosureAnnotation;
+    return value;
+}
+
 pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
     var scope: Scope = .{ .outer = c.lambda.scope, .start = c.changes.items.len };
     if (scope.outer) |outer| try outer.adjustments(c);
@@ -174,13 +184,7 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
     var regions: u32 = 0;
     const expected: []const ty.Arg = if (hint) |v| switch (c.ts.get(c.table.shallow(v))) {
         .fn_ptr => |p| blk: {
-            // Inferred parameters inherit the binder of the expected signature.
-            // Written lifetimes require a separate higher-ranked relation.
-            if (p.regions != 0) {
-                for (x.params) |param| if (param.ty != .none) return error.HigherRankedClosureAnnotation;
-                if (x.ret != .none) return error.HigherRankedClosureAnnotation;
-                regions = p.regions;
-            }
+            regions = p.regions;
             break :blk c.ts.items(c.ts.get(p.sig).sig.tys);
         },
         .infer => try expectations(c, c.table.shallow(v)),
@@ -191,13 +195,13 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
     if (expected.len != 0 and expected.len != x.params.len + 1) return c.fault(e, .mismatched_types, .err, hint.?);
     const args = try c.a.alloc(ty.Arg, x.params.len + 1);
     for (x.params, 0..) |p, i| {
-        const v = if (p.ty.unwrap()) |node| try c.written(node, .{ .pat = p.pat }) else if (expected.len != 0) expected[i].term() else try c.fresh(.general);
+        const v = if (p.ty.unwrap()) |node| try annotation(c, node, .{ .pat = p.pat }, regions) else if (expected.len != 0) expected[i].term() else try c.fresh(.general);
         args[i] = .of(.ty, v);
         try pattern(c, p.pat, v, .move);
     }
     const saved = c.output;
     defer c.output = saved;
-    c.output = if (x.ret.unwrap()) |node| try c.written(node, .{ .expr = e }) else if (expected.len != 0) expected[x.params.len].term() else try c.fresh(.general);
+    c.output = if (x.ret.unwrap()) |node| try annotation(c, node, .{ .expr = e }, regions) else if (expected.len != 0) expected[x.params.len].term() else try c.fresh(.general);
     const saved_frame = c.suspension;
     defer c.suspension = saved_frame;
     c.suspension = try @import("coroutine.zig").begin(c, x, args);
