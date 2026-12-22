@@ -82,6 +82,7 @@ const words = blk: {
         "rustc_macro_transparency",
         "rustc_non_const_trait_method",
         "rustc_nounwind",
+        "rustc_deprecated_safe_2024",
         "rustc_paren_sugar",
         "rustc_promotable",
         "rustc_reallocator",
