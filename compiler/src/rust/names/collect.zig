@@ -49,7 +49,8 @@ fn settle(w: *Walk) anyerror!void {
         }
         if (!progress) break;
     }
-    try @import("builtin.zig").attributes(c, &w);
+    for (c.builtins.checked..c.rows.len) |i| try attrs.finish(c, try Def.init(c.options.id, @intCast(i)));
+    try @import("builtin.zig").attributes(c, w);
     for (w.pending.items) |opt| if (opt) |call| {
         const x = c.ast(call.place.buffer).as(.item_macro_call, call.place.node);
         try c.record(.{ .buffer = call.place.buffer, .node = x.path }, .{ .res = .err });
@@ -356,13 +357,7 @@ fn invoke(c: *Crate, d: Def, p: Place, args: tree.Range, scope: Def) !@import(".
     if (m.builtin) |key| {
         const builtin = @import("builtin.zig");
         const name = c.text(if (key == .empty) r.name else key);
-        return builtin.expand(c, h, c.table.enclosingModule(c.scope(scope)), name, p, raw_first, raw_last) catch |err| switch (err) {
-            error.ExpectedLiteral => {
-                const view = try attrs.eager(c, scope, c.view(p.buffer), .{ .start = raw_first, .end = raw_last }, 0);
-                return builtin.run(c.a, name, view, 0, @intCast(view.tokens.tags.len - 1), .{ .cfg = c.options.cfg, .env = c.options.env });
-            },
-            else => return err,
-        };
+        return builtin.expand(c, h, c.table.enclosingModule(c.scope(scope)), name, p, raw_first, raw_last);
     }
     const normalized = try @import("tt.zig").macroInput(c.a, c.view(p.buffer), raw_first, raw_last);
     const input = normalized.view;

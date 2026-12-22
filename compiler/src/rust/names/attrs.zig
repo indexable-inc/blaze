@@ -324,8 +324,8 @@ test "rust.names forwarded meta and literal fragments in conditional attributes"
     const fixture = struct {
         fn source(_: A, _: Str) anyerror!Str {
             return
-            \\#[rustc_builtin_macro(stringify)] macro_rules! spelling { () => {} }
-            \\#[rustc_builtin_macro(concat)] macro_rules! join { () => {} }
+            \\#[rustc_builtin_macro(stringify)] #[macro_export] macro_rules! spelling { () => {} }
+            \\#[rustc_builtin_macro(concat)] #[macro_export] macro_rules! join { () => {} }
             \\macro_rules! prefix { ($s:expr) => { join!("prefix", $s) } }
             \\#[lang = spelling!(example)]
             \\#[rustc_diagnostic_item = join!(spelling!(example), "_tag")]
@@ -369,10 +369,6 @@ test "rust.names forwarded meta and literal fragments in conditional attributes"
     }
 }
 
-const builtin = @import("builtin.zig");
-const Tokens = @import("../syntax/tokens.zig").Tokens;
-const Tag = @import("../syntax/tokens.zig").Tag;
-
 // Macro imports need the completed item scope. Literal attributes remain
 // available during collection, including for builtins used by item macros.
 pub fn finish(c: *Crate, d: ids.Def) !void {
@@ -399,85 +395,14 @@ pub fn finish(c: *Crate, d: ids.Def) !void {
             try c.fault(at, .duplicate, name);
             continue;
         }
-        const result = evaluate(c, d, v, r, 0) catch |err| {
+        const value = @import("builtin/input.zig").message(c, c.scope(d), v, r.start, r.end) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             try c.fault(at, .gap, @errorName(err));
             continue;
-        };
-        if (result.tags.len != 2 or (result.tags[0] != .str_lit and result.tags[0] != .raw_str_lit)) {
-            try c.fault(at, .invalid_attribute, name);
-            continue;
-        }
-        const value = lexer.unescapeStringLit(c.a, c.text(result.text[0]), @fromBackingInt(@backingInt(result.tags[0]))) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.InvalidLiteral => {
-                try c.fault(at, .invalid_attribute, name);
-                continue;
-            },
         };
         const sym = try c.intern(value);
         slot.* = sym;
         const entries = if (lang) &c.langs else &c.diagnostics;
         try entries.append(c.a, .{ .name = sym, .def = d });
     }
-}
-
-fn evaluate(c: *Crate, d: ids.Def, v: tt.View, r: cfg.Range, depth: u32) anyerror!Tokens {
-    if (depth >= 64) return error.AttributeRecursionLimit;
-    const tags = v.tokens.tags;
-    const i = r.start;
-    if (r.end - i < 4 or !tt.ident(tags[i]) or tags[i + 1] != .bang or v.mate[i + 2] != r.end - 1)
-        return error.UnsupportedAttributeExpression;
-    const symbol = v.tokens.text[i];
-    const target = c.textual(d, symbol) orelse blk: {
-        const res = c.table.resolve(c.scope(d), .macros, &.{symbol}, false) orelse return error.UnresolvedAttributeMacro;
-        if (res.unresolved != 0 or res.res != .def) return error.UnresolvedAttributeMacro;
-        break :blk res.res.def;
-    };
-    const key = c.home(target).metadata.items[target.index].builtin orelse return error.NonBuiltinAttributeMacro;
-    const name = c.text(if (key == .empty) c.row(target).name else key);
-    const args = (cfg.Range{ .start = i + 3, .end = r.end - 1 }).ungroup(v);
-    const opts: builtin.Options = .{ .cfg = c.options.cfg, .env = c.options.env };
-    return builtin.run(c.a, name, v, args.start, args.end, opts) catch |err| switch (err) {
-        error.ExpectedLiteral => {
-            const expanded = try eager(c, d, v, args, depth + 1);
-            return builtin.run(c.a, name, expanded, 0, @intCast(expanded.tokens.tags.len - 1), opts);
-        },
-        else => return err,
-    };
-}
-
-// Delay nested expansion until the resolved builtin requests literals.
-// A builtin that consumes raw syntax must see the original token trees.
-pub fn eager(c: *Crate, d: ids.Def, v: tt.View, r: cfg.Range, depth: u32) !tt.View {
-    const len = r.end - r.start + 1;
-    const tags = try c.a.alloc(Tag, len);
-    const text = try c.a.alloc(ids.Symbol, len);
-    var n: u32 = 0;
-    var i = r.start;
-    while (i < r.end) {
-        const start = i;
-        while (i < r.end and v.tokens.tags[i] != .comma) i = v.mate[i] + 1;
-        if (i > r.end or i == start) return error.InvalidAttributeArgument;
-        const arg = (cfg.Range{ .start = start, .end = i }).ungroup(v);
-        if (arg.end - arg.start == 1) {
-            tags[n] = v.tokens.tags[arg.start];
-            text[n] = v.tokens.text[arg.start];
-        } else {
-            const result = try evaluate(c, d, v, arg, depth);
-            if (result.tags.len != 2) return error.InvalidAttributeArgument;
-            tags[n] = result.tags[0];
-            text[n] = result.text[0];
-        }
-        n += 1;
-        if (i < r.end) {
-            tags[n] = .comma;
-            text[n] = .empty;
-            n += 1;
-            i += 1;
-        }
-    }
-    tags[n] = .eof;
-    text[n] = .empty;
-    return tt.index(c.a, c.symbols, .{ .tags = tags[0 .. n + 1], .text = text[0 .. n + 1], .edition = v.tokens.edition }, v.buffer);
 }

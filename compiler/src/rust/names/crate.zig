@@ -331,9 +331,7 @@ pub const Crate = struct {
     fn finish(c: *Crate) !void {
         // Blocks add definitions and imports while their bodies are walked.
         var next: usize = 0;
-        var attrs_done: usize = 0;
         while (next < c.rows.len) : (next += 1) {
-            while (attrs_done < c.rows.len) : (attrs_done += 1) try attrs_mod.finish(c, try Def.init(c.options.id, @intCast(attrs_done)));
             try @import("late.zig").resolve(c.a, c, try Def.init(c.options.id, @intCast(next)));
         }
         try c.table.finish();
