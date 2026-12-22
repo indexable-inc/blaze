@@ -684,7 +684,7 @@ pub fn Solver(comptime Q: type) type {
             }
             // Every impl and builtin rule refused the goal as it stands. What inference
             // still learns only narrows it, unless the self type itself is open.
-            if (openSelf(ts, t)) return ambiguous;
+            if (openSelf(ts, t, s.q.langOf(tr) != null)) return ambiguous;
             return refused orelse no(g);
         }
         /// `T: Tr` alone says nothing about `T::X`, which then equals only itself.
@@ -843,9 +843,10 @@ pub fn Solver(comptime Q: type) type {
             if (status == .ambiguous) return ambiguous;
             return if ((status == .yes) == (p.polarity == .positive)) yes else no(g);
         }
-        fn openSelf(ts: ty.Types, t: Term) bool {
+        fn openSelf(ts: ty.Types, t: Term, lang: bool) bool {
             return switch (ts.get(t)) {
-                .infer => true,
+                // The index lists every impl for a number, except those that the language supplies.
+                .infer => |v| v.kind == .general or lang,
                 // The goal's aliases are rewritten by now, so a projection
                 // without variables is one that nothing here defines. Its bounds
                 // are all that anyone but its own function knows of an opaque

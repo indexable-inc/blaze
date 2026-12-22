@@ -1182,6 +1182,16 @@ test "rust.types a bound of an opaque type may name a projection that waits for 
     try t.end();
 }
 
+test "rust.types a number that no impl takes leaves the other impl" {
+    const P = " #[lang=\"sized\"] trait Z{} struct N<T>(T); trait F<A>{} trait I<A>{} trait Tf<A>{} impl<T> F<T> for T{} impl F<N<u8>> for N<u64>{} impl<A,B:F<A>> I<B> for A{} impl Tf<u64> for N<u64>{} impl<T,U:I<T>> Tf<U> for T{} fn m<A:Tf<B>,B>(b:B)->A{loop{}}";
+    var t: Table = .{ .after = P };
+    t.row("fn f()->N<u64>{m(1)}", null);
+    t.row("fn f()->N<u64>{m(N(1))}", true);
+    t.row("fn f()->N<u64>{m(1u8)}", true);
+    t.row("fn f()->N<u64>{m(1.0)}", true);
+    try t.end();
+}
+
 test "rust.types a bound hides the impl that gives its associated types" {
     const P = "#[lang=\"sized\"] trait Z{} trait J{type Item;} trait K:J{} struct I<T>(T); impl<T> J for I<T>{type Item=T;} fn pair<X:J<Item=Y::Item>,Y:J>(x:X,y:Y){} fn one<X:J<Item=Y>,Y>(x:X){} fn eq<X:J>(x:X,y:X::Item){} ";
     var t: Table = .{ .after = P };
