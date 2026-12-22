@@ -28,18 +28,18 @@ fn execute(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, 
     const a = init.arena.allocator();
     const io = init.io;
     if (eq(cmd, "check")) {
-        if (args.len > 1 or (args.len == 1 and std.mem.startsWith(u8, args[0], "-"))) return diagnose("usage: blaze check [DIR]", .{});
+        if (args.len > 1 or (args.len == 1 and std.mem.startsWith(u8, args[0], "-"))) return diagnose("usage: blaze check [DIR | FILE.rs]", .{});
         return commands.check(io, if (args.len == 0) "." else args[0], stderr);
     }
     if (eq(cmd, "build")) {
-        const o = commands.BuildOptions.parse(args) orelse return diagnose("usage: blaze build [DIR] [--bin NAME] [-o PATH]", .{});
+        const o = commands.BuildOptions.parse(args) orelse return diagnose("usage: blaze build [DIR | FILE.rs] [--bin NAME] [-o PATH]", .{});
         return commands.build(io, o, stderr);
     }
     if (eq(cmd, "run")) {
         const end = for (args, 0..) |arg, i| {
             if (eq(arg, "--")) break i;
         } else args.len;
-        const o = commands.BuildOptions.parse(args[0..end]) orelse return diagnose("usage: blaze run [DIR] [--bin NAME] [-- ARGS]", .{});
+        const o = commands.BuildOptions.parse(args[0..end]) orelse return diagnose("usage: blaze run [DIR | FILE.rs] [--bin NAME] [-- ARGS]", .{});
         return commands.run(io, o, args[@min(end + 1, args.len)..], stderr);
     }
     if (eq(cmd, "mono")) return @import("ladder/code.zig").native(a, io, args, stdout, @import("store/os_fast.zig").lookupEnv(init.minimal.environ, "HOME") orelse return error.MissingHome);
@@ -58,7 +58,7 @@ fn execute(init: std.process.Init, argv: []const Bytes, stdout: *std.Io.Writer, 
         return 0;
     }
     if (eq(cmd, "--help") or eq(cmd, "-h") or eq(cmd, "help")) {
-        try stdout.writeAll("blaze check [DIR]\nblaze build [DIR] [--bin NAME] [-o PATH]\nblaze run [DIR] [--bin NAME] [-- ARGS]\nblaze mono [--test] FILE -o OUT\nblaze know [PATH | WORDS]\nblaze gpu run|emit ...\nblaze deploy --code FILE ...\nblaze toolchain | self | env | store ...\nblaze --version\n");
+        try stdout.writeAll("blaze check [DIR | FILE.rs]\nblaze build [DIR | FILE.rs] [--bin NAME] [-o PATH]\nblaze run [DIR | FILE.rs] [--bin NAME] [-- ARGS]\nblaze mono [--test] FILE -o OUT\nblaze know [PATH | WORDS]\nblaze gpu run|emit ...\nblaze deploy --code FILE ...\nblaze toolchain | self | env | store ...\nblaze --version\n");
         return 0;
     }
     return diagnose("unknown command '{s}', see blaze --help", .{cmd});
