@@ -132,6 +132,11 @@ pub const Crate = struct {
     traits: Map(Def, []const Def) = .empty,
     /// By crate number: the crates whose definitions this one can name.
     foreign: List(?*const Crate) = .empty,
+    /// By crate number: whether a program with this crate holds that one. A crate of procedural macros runs
+    /// while this one is compiled, so neither its impls nor those of what it uses are here.
+    linked: List(bool) = .empty,
+    /// Its functions are procedural macros.
+    procedural: bool = false,
     matchers: Map(Arm, @import("match.zig").Matcher) = .empty,
     emitted: @import("builtin/scope.zig").Emitted = .{},
     /// Where the walk that expands macros now is, for the macros that a builtin expands in its own arguments.
@@ -167,21 +172,28 @@ pub const Crate = struct {
         const id = @backingInt(other.options.id);
         if (id < c.foreign.items.len) if (c.foreign.items[id]) |prev| {
             if (prev != other) return error.InvalidDependency;
-            return;
+            if (c.linked.items[id] or other.procedural) return;
         };
         const len = @max(id + 1, c.foreign.items.len, other.foreign.items.len);
         try c.foreign.appendNTimes(c.a, null, len - c.foreign.items.len);
+        try c.linked.appendNTimes(c.a, false, len - c.linked.items.len);
         c.foreign.items[id] = other;
         for (other.foreign.items, 0..) |x, i| if (x) |crate| {
             c.foreign.items[i] = crate;
         };
+        if (!other.procedural) {
+            c.linked.items[id] = true;
+            for (other.linked.items, 0..) |x, i| if (x) {
+                c.linked.items[i] = true;
+            };
+        }
         try c.table.borrow(&other.table);
     }
 
     /// Whether the impls of `other` count here: it is this crate, one that it uses, or a library.
     pub fn sees(c: *const Crate, other: ids.Crate) bool {
         const i = @backingInt(other);
-        if (other == c.options.id or (i < c.foreign.items.len and c.foreign.items[i] != null)) return true;
+        if (other == c.options.id or (i < c.linked.items.len and c.linked.items[i])) return true;
         for (c.options.libraries) |lib| if (lib.options.id == other) return true;
         return false;
     }
@@ -189,7 +201,7 @@ pub const Crate = struct {
     /// Whether rustc would load the crate of `d` here. One session holds the crates of many programs, and their
     /// impls for `[T]` or `str` are all in one index: a crate without `alloc` has no `to_vec`.
     pub fn links(c: *const Crate, d: Def) bool {
-        return d.owner() == c.options.id or (d.crate < c.foreign.items.len and c.foreign.items[d.crate] != null);
+        return d.owner() == c.options.id or (d.crate < c.linked.items.len and c.linked.items[d.crate]);
     }
 
     pub fn externalCrate(c: *Crate, name: Symbol) !?Def {

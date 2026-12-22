@@ -368,6 +368,7 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
     }
     if (word == known("proc_macro") or word == known("proc_macro_attribute") or word == known("proc_macro_derive")) {
         if (out.procedural != null) return c.fault(at, .duplicate, name);
+        c.procedural = true;
         if (word != known("proc_macro_derive")) {
             if (start != end) return c.fault(at, .invalid_attribute, name);
             out.procedural = if (word == known("proc_macro")) .function else .attribute;
