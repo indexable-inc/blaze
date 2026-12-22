@@ -103,7 +103,48 @@ pub const Input = struct {
     body_end: u32,
     end: u32,
     sfi: bool = false,
+
+    /// Registers that hold nothing usable after this call.
+    pub fn lost(in: Input, i: u32) u64 {
+        const abi = &in.abi;
+        const callee = in.f.insts.items(.aux)[i];
+        switch (in.f.insts.items(.op)[i]) {
+            .syscall => return if (abi.link == NO) abi.volatiles else abi.volatiles & ~(@as(u64, 1) << @intCast(abi.link)),
+            .call => if (in.masks) |masks| if (!abi.x86 and callee < masks.len) return masks[callee] & 0x7ffff | @as(u64, 0xffff_ffff) << FP | abi.linker,
+            else => {},
+        }
+        return abi.volatiles;
+    }
 };
+
+pub const Place = union(enum) { reg: u8, stack: u32 };
+pub const Cursor = struct {
+    abi: *const Abi,
+    gp: usize = 0,
+    fp: usize = 0,
+    stack: u32 = 0,
+    pub fn next(k: *Cursor, ty: ssa.IrType) Place {
+        if (ty == .arm_result) return .{ .reg = k.abi.sret };
+        const float = ty.isFloat();
+        const n = if (k.abi.shared) k.gp + k.fp else if (float) k.fp else k.gp;
+        if (n < if (float and !k.abi.shared) 8 else k.abi.args.len) {
+            if (float) k.fp += 1 else k.gp += 1;
+            return .{ .reg = if (float) @intCast(FP + n) else k.abi.args[n] };
+        }
+        defer k.stack += 8;
+        return .{ .stack = k.stack };
+    }
+};
+
+/// Which result register carries each half of a two-word value.
+pub fn halfRegister(ty: ssa.IrType, half: u1) u4 {
+    return switch (ty) {
+        .pair_ff => 8 + @as(u4, half),
+        .pair_if => if (half == 0) 0 else 8,
+        .pair_fi => if (half == 0) 8 else 0,
+        else => half,
+    };
+}
 
 pub const Fault = struct {
     kind: enum {
@@ -632,7 +673,7 @@ pub fn For(comptime Isa: type) type {
                     if (s.flags_out) c.s.regs[FLAGS] = c.temp(0, 0);
                 },
                 .insert => {
-                    const old = c.s.regs[s.rd];
+                    const old = try c.raw(s.rd);
                     if (old.tag != .constant) return c.fail(.wrong_value, s.rd, NONE, old);
                     c.write(s.rd, try c.constant(c.consts.items[old.val] & s.keep | s.imm));
                 },
@@ -773,25 +814,6 @@ pub fn For(comptime Isa: type) type {
 
         // ---- calls and returns ----
 
-        const Place = union(enum) { reg: u8, stack: u32 };
-        const Cursor = struct {
-            abi: *const Abi,
-            gp: usize = 0,
-            fp: usize = 0,
-            stack: u32 = 0,
-            fn next(k: *Cursor, ty: ssa.IrType) Place {
-                if (ty == .arm_result) return .{ .reg = k.abi.sret };
-                const float = ty.isFloat();
-                const n = if (k.abi.shared) k.gp + k.fp else if (float) k.fp else k.gp;
-                if (n < if (float and !k.abi.shared) 8 else k.abi.args.len) {
-                    if (float) k.fp += 1 else k.gp += 1;
-                    return .{ .reg = if (float) @intCast(FP + n) else k.abi.args[n] };
-                }
-                defer k.stack += 8;
-                return .{ .stack = k.stack };
-            }
-        };
-
         fn call(c: *Self, s: Step) Error!void {
             const i = c.first;
             if (c.s.sp != 0) return c.fail(.stack_pointer, SP, NONE, .junk);
@@ -807,8 +829,7 @@ pub fn For(comptime Isa: type) type {
                     if (k == 3 and c.ops[v] == .const_u64 and cell.tag == .constant and c.consts.items[cell.val] == 0x22) continue;
                     try c.expect(r, id(v), .wrong_argument);
                 }
-                const link = c.in.abi.link;
-                c.clobber(if (link == NO) c.in.abi.volatiles else c.in.abi.volatiles & ~(@as(u64, 1) << @intCast(link)));
+                c.clobber(c.in.lost(i));
                 for (c.in.abi.result, 0..) |r, k| c.write(r, c.res(@intCast(k)));
                 c.s.regs[FLAGS] = c.res(2);
                 return;
@@ -820,10 +841,7 @@ pub fn For(comptime Isa: type) type {
                 .reg => |r| try c.expect(r, id(v), .wrong_argument),
                 .stack => |o| try c.expect(SLOTS + (c.slotOf(o) orelse return c.fail(.wrong_argument, o, v, .junk)), id(v), .wrong_argument),
             };
-            var lost = c.in.abi.volatiles;
-            if (c.in.masks) |masks| if (s.kind == .call and !c.in.abi.x86 and c.aux[i] < masks.len) {
-                lost = masks[c.aux[i]] & 0x7ffff | @as(u64, 0xffff_ffff) << FP | c.in.abi.linker;
-            };
+            const lost = c.in.lost(i);
             c.clobber(lost);
             // The callee owns its argument area.
             var o: u32 = 0;
@@ -844,16 +862,6 @@ pub fn For(comptime Isa: type) type {
             var m = mask;
             while (m != 0) : (m &= m - 1) c.write(@intCast(@ctz(m)), .junk);
             c.s.regs[FLAGS] = .junk;
-        }
-
-        /// Which result register carries each half of a two-word value.
-        fn halfRegister(ty: ssa.IrType, half: u1) u4 {
-            return switch (ty) {
-                .pair_ff => 8 + @as(u4, half),
-                .pair_if => if (half == 0) 0 else 8,
-                .pair_fi => if (half == 0) 8 else 0,
-                else => half,
-            };
         }
 
         fn storeHalf(c: *Self, offset: i64, r: u8) Error!void {
