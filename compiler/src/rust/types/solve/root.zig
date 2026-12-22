@@ -266,7 +266,7 @@ const Attempt = struct { result: Result, args: Term = .no_args };
 const Cycle = enum { fails, passes, holds };
 const Frame = struct { key: Term, cycle: Cycle, above: ?*const Frame };
 /// A goal that holds if the goal at `low` of the stack does, which is not proved to the end yet.
-const Rewriting = struct { alias: Term, up: ?*const Rewriting };
+const Rewriting = struct { alias: Term, depth: usize, up: ?*const Rewriting };
 const Held = struct { low: usize, regional: bool, reads: Set };
 const Trial = struct { value: Term, turns: u128, regional: bool };
 /// A goal that had no answer while the goals at `turns` were open, for one version of the variables.
@@ -652,9 +652,13 @@ pub fn Solver(comptime Q: type) type {
             };
             if (last) if (result.status == .yes) s.table.commit(impls) else {
                 s.table.rollback(impls);
-                if (try bounds.search(s, g, s.table.shallow(try bounds.subject(s, g)))) |found| if (found.status == .yes) {
+                const found = bounds.search(s, g, s.table.shallow(try bounds.subject(s, g))) catch |err| switch (err) {
+                    error.InferenceOverflow, error.FoldOverflow, error.BinderOverflow => overflow(g),
+                    else => return err,
+                };
+                if (found) |f| if (f.status == .yes or f.status == .overflow) {
                     s.uniform = false;
-                    result = found;
+                    result = f;
                 };
             };
             const inner = s.regional;
@@ -1210,7 +1214,9 @@ pub fn Solver(comptime Q: type) type {
                                 // `T: A<X = <T as B>::Y> + B<Y = <T as A>::X>`: neither has a value.
                                 var up = above;
                                 while (up) |one| : (up = one.up) if (one.alias == alone) return overflow(t.*);
-                                const chain: Rewriting = .{ .alias = original, .up = above };
+                                // `T: for<'a> P<'a, X = for<'b> fn(<T as P<'b>>::X)>`: each value names another one.
+                                const chain: Rewriting = .{ .alias = original, .depth = if (above) |one| one.depth + 1 else 1, .up = above };
+                                if (chain.depth > s.limit) return overflow(t.*);
                                 s.rewriting = &chain;
                                 const r = try s.normalize(&alone);
                                 if (r.status != .yes) return r;

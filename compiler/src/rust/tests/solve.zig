@@ -659,10 +659,40 @@ test "rust.body a path on an open type finds the traits in scope" {
     try of.end();
     // The value of either member is the other one.
     var each: Table = .{ .after = " #[lang=\"sized\"] trait Sized{} trait P{type X;} trait Q{type Y;} fn b<T:P>(){}" };
-    each.row("fn f<T:P<X=<T as Q>::Y>+Q<Y=<T as P>::X>>(){b::<T::X>();}", error.MethodPredicateOverflow);
+    each.row("fn f<T:P<X=<T as Q>::Y>+Q<Y=<T as P>::X>>(){b::<T::X>();}", .endless_goal);
     each.row("fn f<T:P<X=<T as Q>::Y>+Q<Y=u8>>(x:T::X)->u8{x}", null);
     try each.end();
+    // Each value names another one.
+    var grows: Table = .{ .after = " #[lang=\"sized\"] trait Sized{} trait P<'a>{type X;} trait M<T>{} fn b<T:P<'static>>(x:T::X){}" };
+    grows.row("fn f<T:for<'a> P<'a,X=for<'b> fn(<T as P<'b>>::X)>>(x:<T as P<'static>>::X){b::<T>(x);}", .endless_goal);
+    try grows.end();
     try table.end();
+}
+
+test "rust.body a closure is no part of its own signature or captures" {
+    var table: Table = .{ .after = " #[lang=\"sized\"] trait Sized{} #[lang=\"fn_once\"] #[rustc_paren_sugar] trait FnOnce<A>{#[lang=\"fn_once_output\"] type Output;} #[lang=\"fn_mut\"] #[rustc_paren_sugar] trait FnMut<A>:FnOnce<A>{} #[lang=\"fn\"] #[rustc_paren_sugar] trait Fn<A>:FnMut<A>{}" ++
+        " enum O<T>{S(T),N} struct A<T:Fn()>{x:O<T>,b:u8} fn g<F:FnOnce(O<F>)>(_:F){} fn h<F:FnOnce(O<G>),G:FnOnce(u8)>(_:F,_:G){} fn u(x:&u8){}" };
+    table.row("fn f(){g(|_|{});}", .closure_in_itself);
+    table.row("fn f(){h(|_|{},|_|{});}", null);
+    table.row("fn f(){let mut p=A{x:O::N,b:4}; let q=||u(&p.b); p.x=O::S(q);}", null);
+    table.row("fn f(){let mut p=A{x:O::N,b:4}; let r=&p; let q=||{let s=r;}; p.x=O::S(q);}", .mismatched_types);
+    table.row("fn f(){let r=5; let q=||u(&r); let p=A{x:O::S(q),b:4};}", null);
+    try table.end();
+}
+
+test "rust.body dereferencing ends at the recursion limit" {
+    const after = " #[lang=\"sized\"] trait Sized{} #[lang=\"deref\"] trait Deref{#[lang=\"deref_target\"] type Target; fn deref(&self)->&Self::Target;} struct W<T>(T); impl<T> Deref for W<T>{type Target=W<W<T>>; fn deref(&self)->&W<W<T>>{loop{}}} struct Z; impl Z{fn m(&self){}}";
+    var table: Table = .{ .after = after };
+    table.row("fn f(w:W<u8>){w.none();}", .endless_deref);
+    table.row("fn f(w:W<u8>){w.none;}", .endless_deref);
+    table.row("fn f(w:W<u8>){w();}", .endless_deref);
+    table.row("fn f(w:&W<u8>)->&Z{w}", .endless_deref);
+    try table.end();
+    // As many steps as the limit are allowed.
+    var four: Table = .{ .before = "#![recursion_limit=\"4\"]", .after = after };
+    four.row("fn f(z:&&&&Z){z.m();}", null);
+    four.row("fn f(z:&&&&&Z){z.m();}", .endless_deref);
+    try four.end();
 }
 
 test "rust.body inference learns from every goal that has one answer" {

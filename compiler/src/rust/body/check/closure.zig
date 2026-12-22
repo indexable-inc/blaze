@@ -467,6 +467,57 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
     return result;
 }
 
+/// The type of a closure stands for its signature and captures without showing them, so inference finds no circle through
+/// it: `g(|_| {})` with `F: FnOnce(Option<F>)`. Whoever reads the body's types goes round without end.
+pub fn finite(c: anytype) !void {
+    if (c.lambda.closures.items.len == 0) return;
+    var w: Circles(@TypeOf(c)) = .{ .c = c };
+    defer w.met.deinit(c.a);
+    for (c.lambda.closures.items) |*cl| try w.inside(cl);
+}
+
+fn Circles(comptime C: type) type {
+    return struct {
+        const W = @This();
+        c: C,
+        /// Whether what a type holds is still being walked.
+        met: IdMap(T, bool) = .empty,
+        /// The closure that the walk is in.
+        now: ?struct { cl: *const t.Closure, code: t.Code } = null,
+
+        fn inside(w: *W, cl: *const t.Closure) anyerror!void {
+            const around = w.now;
+            defer w.now = around;
+            w.now = .{ .cl = cl, .code = .closure_in_itself };
+            for ([_]T{ cl.signature.sig, cl.resume_ty, cl.yield_ty, cl.return_ty }) |x| _ = try w.visit(x);
+            w.now.?.code = .mismatched_types;
+            for (cl.captures) |cap| _ = try w.visit(cap.ty);
+        }
+        pub fn visit(w: *W, x: T) anyerror!T {
+            const seen = try w.met.getOrPut(w.c.a, x);
+            if (seen.found_existing) {
+                if (!seen.value_ptr.*) return x;
+                const now = w.now.?;
+                for (w.c.b.exprs, 0..) |node, e| if (node == .closure and node.closure.def == now.cl.def) return w.c.fault(@fromBackingInt(@as(u32, @intCast(e))), now.code, x, .err);
+                return error.UnknownClosure;
+            }
+            seen.value_ptr.* = true;
+            switch (w.c.ts.get(x)) {
+                inline .closure, .coroutine_closure => |of| if (w.c.lambda.index.get(of.def)) |i| try w.inside(&w.c.lambda.closures.items[i]),
+                // The future of an async closure has the closure's name.
+                .coroutine => |of| if (w.c.lambda.index.get(of.def)) |i| {
+                    const cl = &w.c.lambda.closures.items[i];
+                    try w.inside(if (cl.task.len != 0) &cl.task[0] else cl);
+                },
+                else => {},
+            }
+            _ = try fold.mapChildren(w.c.ts, x, w);
+            w.met.getPtr(x).?.* = false;
+            return x;
+        }
+    };
+}
+
 /// What the closure's place asked for decides its kind, so the use that needs more is wrong, not the closure.
 fn permitted(c: anytype, s: *const Scope, asked: ?ty.ClosureKind, out: *const t.Closure) !void {
     if (@backingInt(out.kind) <= @backingInt(asked orelse return)) return;
@@ -815,7 +866,7 @@ pub fn copied(c: anytype, raw: T) anyerror!bool {
         .yes => true,
         .no => false,
         .ambiguous => if (c.lambda.ended and (try c.table.resolve(value)).isLocal()) false else error.UnresolvedCapture,
-        .overflow => error.ObligationOverflow,
+        .overflow => c.endless(.endless_goal, goal),
     };
 }
 

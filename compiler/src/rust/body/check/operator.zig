@@ -154,7 +154,7 @@ pub fn index(c: anytype, e: E, x: @FieldType(h.Node, "index"), base: T, written:
     var idx = try calls.known(c, written);
     var current = base;
     const mut = mutating(c, e);
-    for (0..recursion.of(c.q)) |_| {
+    for (0..recursion.of(c.q) + 1) |_| {
         current = try calls.known(c, current);
         const k = c.ts.get(current);
         if (k == .array or k == .slice) {
@@ -190,13 +190,13 @@ pub fn index(c: anytype, e: E, x: @FieldType(h.Node, "index"), base: T, written:
                     idx = try ops.coerce(c, x.index, idx, to);
                     break;
                 },
-                .overflow => return error.IndexObligationOverflow,
+                .overflow => return c.fault(e, .endless_goal, try between(c, tr, current, idx), .err),
             }
         }
         const next = try deref(c, &s, e, current) orelse break;
         try step(c, e, x.value, current, next, mutability(if (mut) .mutable else .shared));
         current = next;
-    } else return error.IndexDerefDepth;
+    } else return c.fault(e, .endless_deref, base, .err);
     const op: Operator = if (mut) .{ .trait = .index_mut, .lhs = .mutable, .project = true } else .{ .trait = .index, .lhs = .shared, .project = true };
     return apply(c, e, op, .{ .at = x.value, .ty = current }, .{ .at = x.index, .ty = idx });
 }
@@ -352,9 +352,9 @@ pub fn deref(c: anytype, s: anytype, at: E, base: T) anyerror!?T {
                 taken = true;
                 return c.table.shallow(next);
             },
-            .overflow => return error.MethodDerefDepth,
+            .overflow => return c.fault(at, .endless_goal, goal, .err),
         },
-        .overflow => return error.MethodDerefDepth,
+        .overflow => return c.fault(at, .endless_goal, goal, .err),
     }
 }
 
@@ -462,7 +462,7 @@ pub fn field(c: anytype, e: E, x: @FieldType(h.Node, "field"), initial: T) anyer
     const mut = mutating(c, e);
     // A field that this body may not name does not stand in the way of one behind a deref.
     var hidden: ?T = null;
-    for (0..recursion.of(c.q)) |_| {
+    for (0..recursion.of(c.q) + 1) |_| {
         base = try calls.known(c, base);
         switch (c.ts.get(base)) {
             .tuple => |tuple| {
@@ -497,7 +497,7 @@ pub fn field(c: anytype, e: E, x: @FieldType(h.Node, "field"), initial: T) anyer
         try step(c, e, x.value, base, next, mutability(if (mut) .mutable else .shared));
         base = next;
     }
-    return error.FieldDerefDepth;
+    return c.fault(e, .endless_deref, initial, .err);
 }
 
 fn missing(c: anytype, e: E, last: T, hidden: ?T) !T {
@@ -512,7 +512,7 @@ pub fn reaches(c: anytype, e: E, from: T, to: T) anyerror!bool {
     if (c.ts.tag(target) == .infer) return false;
     var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try calls.environment(c));
     var base = from;
-    for (0..recursion.of(c.q)) |_| {
+    for (0..recursion.of(c.q) + 1) |_| {
         base = switch (c.ts.get(base)) {
             .ref => |r| if (dest.ref.mutability == .mut and r.mutability != .mut) return false else c.table.shallow(r.ty),
             .adt, .param, .dynamic, .alias => try deref(c, &s, e, base) orelse return false,
@@ -522,14 +522,14 @@ pub fn reaches(c: anytype, e: E, from: T, to: T) anyerror!bool {
         if (c.ts.tag(base) == .infer) return false;
         if (try eq(&c.table, base, target)) return true;
     }
-    return error.CoercionDepth;
+    return c.fault(e, .endless_deref, from, .err);
 }
 
 pub fn coerceReference(c: anytype, e: E, from: T, to: T) anyerror!T {
     const dest = c.ts.get(to).ref;
     var base = from;
     var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try calls.environment(c));
-    for (0..recursion.of(c.q)) |_| {
+    for (0..recursion.of(c.q) + 1) |_| {
         switch (c.ts.get(base)) {
             .ref => |r| {
                 if (dest.mutability == .mut and r.mutability != .mut) break;
@@ -549,6 +549,6 @@ pub fn coerceReference(c: anytype, e: E, from: T, to: T) anyerror!T {
             try c.adjust(e, .{ .borrow = .{ .mutability = dest.mutability, .two_phase = false } }, to);
             return to;
         }
-    } else return error.CoercionDepth;
+    } else return c.fault(e, .endless_deref, from, .err);
     return c.fault(e, .mismatched_types, from, to);
 }

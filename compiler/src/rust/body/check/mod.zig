@@ -195,6 +195,10 @@ pub fn Context(comptime Q: type) type {
             c.failure = .{ .origin = origin, .code = code, .a = a, .b = try c.table.resolve(right) };
             return error.Reported;
         }
+        /// Reported at the expression that is being checked.
+        pub fn endless(c: *C, code: t.Code, what: T) Refused {
+            return c.report(c.b.expr_origins[@backingInt(if (c.depth != 0) c.stack[c.depth - 1] else c.b.value)], code, what, .err);
+        }
         pub fn clauses(c: *C, of: @import("../../ids.zig").Def) !T {
             return calls.clauses(c, of);
         }
@@ -450,6 +454,7 @@ pub fn Context(comptime Q: type) type {
                 cl.signature.bound = if (try types.fold.erase(c.ts, named) == plain) named else .no_args;
                 try c.captured(cl.captures);
             }
+            try @import("closure.zig").finite(c);
             try ops.validate(c);
             try comptime_check.contained(c);
         }
@@ -509,7 +514,7 @@ pub fn Context(comptime Q: type) type {
                 .yes => {},
                 .no => return c.report(at, .unsatisfied_bound, goal, result.failed orelse .err),
                 .ambiguous => return error.GapBindingSize,
-                .overflow => return error.ObligationOverflow,
+                .overflow => return c.report(at, .endless_goal, goal, .err),
             }
         }
         /// Each part that lies before or beside another has a known size.

@@ -501,7 +501,7 @@ fn settle(c: anytype, s: anytype, i: u32) !void {
             const missing = (try s.prove(bound)).status == .no;
             return if (missing) c.fault(g.at, .unsatisfied_bound, bound, failed) else c.fault(g.at, .projection_mismatch, g.pred, failed);
         },
-        .overflow => return error.ObligationOverflow,
+        .overflow => return c.fault(g.at, .endless_goal, g.pred, .err),
         .ambiguous => {
             // The next proof owes all of it again.
             c.table.owed.shrinkRetainingCapacity(mark);
@@ -544,7 +544,7 @@ pub fn normalized(c: anytype, t: T) anyerror!T {
         switch ((try s.normalize(&v)).status) {
             .yes => return fold.erase(c.ts, try c.table.resolve(v)),
             .no, .ambiguous => {},
-            .overflow => return error.MethodPredicateOverflow,
+            .overflow => return c.endless(.endless_goal, t),
         }
     };
     return v;
@@ -826,7 +826,7 @@ pub fn call(c: anytype, e: Expr, x: @FieldType(hir.Node, "call"), expected: ?T) 
     var callee = if (omitted) try c.hinted(x.callee, expected) else try c.expr(x.callee, null);
     const mark = c.table.owed.items.len;
     defer place(c, mark, e);
-    for (0..recursion.of(c.q)) |_| {
+    for (0..recursion.of(c.q) + 1) |_| {
         callee = try known(c, callee);
         switch (c.ts.get(callee)) {
             .ref => |r| {
@@ -863,7 +863,7 @@ pub fn call(c: anytype, e: Expr, x: @FieldType(hir.Node, "call"), expected: ?T) 
             else => return error.CallableTrait,
         }
     }
-    return error.CallDerefDepth;
+    return c.fault(e, .endless_deref, callee, .err);
 }
 
 pub fn borrowCallee(c: anytype, e: Expr, callee: Expr, t: T, m: ty.Mutability) !void {
@@ -1018,7 +1018,7 @@ const Chain = struct {
     /// With `x: &M`, `x.f()` can be M's `f(&self)`; with `x: Pin<&M>`, its
     /// `f(self: Pin<&Self>)`. Both come before any trait's method.
     fn below(chain: *Chain, c: anytype, s: anytype, e: Expr, name: ids.Symbol, from: usize, target: T, miss: *assoc.Miss) !?assoc.Candidate {
-        for (from + 1..@max(from + 1, recursion.of(c.q))) |i| {
+        for (from + 1..@max(from + 1, recursion.of(c.q) + 1)) |i| {
             if (i == chain.items.items.len and !(chain.grow(c, s) catch |err| switch (err) {
                 // Only a method further down needs to know.
                 error.AmbiguousDerefTarget => return null,
@@ -1060,7 +1060,8 @@ const Step = enum { value, shared, mutable, const_ptr };
 const Pick = struct { depth: usize, step: Step, target: T, candidate: assoc.Candidate };
 
 fn pick(c: anytype, s: anytype, e: Expr, name: ids.Symbol, chain: *Chain, miss: *assoc.Miss) !?Pick {
-    for (0..recursion.of(c.q)) |depth| {
+    // The type itself, and as many below it as the limit allows.
+    for (0..recursion.of(c.q) + 1) |depth| {
         const base = chain.items.items[depth];
         const kind = c.ts.get(base);
         if (kind == .infer and kind.infer.kind == .general) return error.InferredMethodReceiver;
@@ -1083,7 +1084,7 @@ fn pick(c: anytype, s: anytype, e: Expr, name: ids.Symbol, chain: *Chain, miss: 
         }
         if (chain.items.items.len == depth + 1 and !try chain.grow(c, s)) return null;
     }
-    return error.MethodDerefDepth;
+    return c.fault(e, .endless_deref, chain.items.items[0], .err);
 }
 
 /// Record the steps from the receiver to the method that was found.
@@ -1245,6 +1246,9 @@ test "rust.body method dereferences, probes, borrows and discharges bounds" {
             c.n += 1;
         }
         pub fn fault(_: *@This(), _: Expr, _: typed.Code, _: T, _: T) error{Reported} {
+            return error.Reported;
+        }
+        pub fn endless(_: *@This(), _: typed.Code, _: T) error{Reported} {
             return error.Reported;
         }
     };

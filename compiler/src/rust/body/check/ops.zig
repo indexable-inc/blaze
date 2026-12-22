@@ -620,7 +620,7 @@ pub fn knownThin(c: anytype, t: T) !bool {
         .yes => true,
         .no => false,
         .ambiguous => error.UnknownPointerMetadata,
-        .overflow => error.ObligationOverflow,
+        .overflow => c.endless(.endless_goal, t),
     };
 }
 

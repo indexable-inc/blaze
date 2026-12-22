@@ -96,7 +96,7 @@ pub fn attempt(c: anytype, s: anytype, at: Expr, target: T, cand: Candidate, dot
         switch ((try s.prove(try c.ts.make(k))).status) {
             .no => return null,
             .yes, .ambiguous => {},
-            .overflow => return error.MethodPredicateOverflow,
+            .overflow => return c.endless(.endless_goal, g.pred),
         }
     }
     accept = commit;
