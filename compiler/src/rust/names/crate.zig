@@ -42,7 +42,9 @@ pub const Printed = struct {
 
     pub fn file(p: Printed, a: A, path: Str) !Str {
         const below = paths.below(p.dir, path) orelse return path;
-        return std.mem.concat(a, u8, &.{ p.as, "/", try paths.slashed(a, below) });
+        const rest = try paths.slashed(a, below);
+        defer a.free(rest);
+        return std.mem.concat(a, u8, &.{ p.as, "/", rest });
     }
 };
 

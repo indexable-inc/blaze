@@ -346,11 +346,12 @@ fn beneath(c: anytype, e: E) ?E {
 
 /// The place `top` turned out to be borrowed to change it, so each overloaded step to it must allow that.
 /// A step whose type has no mutable form stays shared, and the access check refuses the borrow.
-/// `from` is where the changes of `top` and of what is below it start.
-pub fn mutate(c: anytype, s: anytype, at: E, top: E, from: usize) !void {
+/// `to` is where the changes of `top` and of what is below it end.
+pub fn mutate(c: anytype, s: anytype, at: E, top: E, to: usize) !void {
     var e = top;
+    const from = c.spans[@backingInt(top)].from;
     // The changes of a place come after those of the places below it.
-    var k = c.changes.items.len;
+    var k = to;
     // The operator that borrows `e`, once it is a mutable one.
     var borrower: ?E = null;
     while (true) {
@@ -398,6 +399,13 @@ pub fn mutate(c: anytype, s: anytype, at: E, top: E, from: usize) !void {
         };
         e = next;
     }
+}
+
+/// The same for a place whose own conversions already allow the change.
+pub fn mutateValue(c: anytype, e: E) !void {
+    if (beneath(c, e) == null) return;
+    var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try calls.environment(c));
+    try mutate(c, &s, e, e, c.spans[@backingInt(e)].to);
 }
 
 fn stepMutable(c: anytype, s: anytype, at: E, base: T, i: usize) !void {

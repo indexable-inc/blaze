@@ -10,6 +10,7 @@ const calls = @import("calls.zig");
 const ops = @import("ops.zig");
 const Join = @import("join.zig").Join;
 const pattern = @import("pattern.zig").pattern;
+const scrutinee = @import("pattern.zig").scrutinee;
 const scope = @import("scope.zig");
 const comptime_check = @import("comptime.zig");
 const A = std.mem.Allocator;
@@ -60,8 +61,12 @@ fn initContext(a: A, ts: ty.Types, q: anytype, b: *const h.Body, edition: ids.Ed
         .pat_mode = try fill(a, t.BindingMode, m, .move),
         .pat_derefs = try fill(a, []const T, m, &.{}),
         .adjust_at = try fill(a, u32, n + 1, 0),
+        .spans = try fill(a, Span, n, .{}),
     };
 }
+
+/// The changes that checking an expression, with all below it, recorded.
+const Span = struct { from: usize = 0, to: usize = 0 };
 
 fn columns(c: anytype) anyerror!t.Typed {
     const a = c.a;
@@ -91,6 +96,7 @@ fn columns(c: anytype) anyerror!t.Typed {
         .ty_nodes = c.ty_nodes,
         .local_ty = c.local_ty,
         .resolution = c.resolution,
+        .offsets = c.offsets.items,
         .pat_resolution = c.pat_resolution,
         .pat_mode = c.pat_mode,
         .pat_derefs = c.pat_derefs,
@@ -138,7 +144,9 @@ pub fn Context(comptime Q: type) type {
         pat_mode: []t.BindingMode,
         pat_derefs: [][]const T,
         adjust_at: []u32,
+        offsets: std.ArrayList(t.Offset) = .empty,
         changes: std.ArrayList(struct { expr: E, adjustment: t.Adjust }) = .empty,
+        spans: []Span,
         annotations: std.ArrayList(t.Typed.Annotation) = .empty,
         /// Goals since the last `calls.solve`; undecided ones move to `waits`.
         pending: std.ArrayList(calls.Goal) = .empty,
@@ -167,6 +175,8 @@ pub fn Context(comptime Q: type) type {
         depth: u32 = 0,
         /// Some pattern met an error union, so a match has members to narrow.
         union_patterns: bool = false,
+        /// The pattern being checked has a `ref mut` binding.
+        ref_mut: bool = false,
 
         pub const Refused = @import("../../types/infer.zig").Error || error{Reported};
         pub fn fault(c: *C, e: E, code: t.Code, left: T, right: T) Refused {
@@ -331,6 +341,7 @@ pub fn Context(comptime Q: type) type {
                 .const_param => |*v| v.* = try c.finish(v.*),
                 else => {},
             };
+            for (c.offsets.items) |*x| x.ty = try c.finish(x.ty);
             for (c.annotations.items) |*ann| {
                 ann.ty = try c.table.resolve(ann.ty);
                 if (ann.ty.isLocal()) return error.UnresolvedAnnotation;
@@ -431,7 +442,9 @@ pub fn Context(comptime Q: type) type {
                 } else null,
                 else => expected,
             };
+            c.spans[@backingInt(e)].from = c.changes.items.len;
             var value = c.table.shallow(try c.infer(e, hint));
+            c.spans[@backingInt(e)].to = c.changes.items.len;
             // A declared type, such as a constant's, can name a projection.
             if (c.ts.tag(value) == .alias) value = try calls.known(c, value);
             c.expr_ty[@backingInt(e)] = value;
@@ -481,7 +494,7 @@ pub fn Context(comptime Q: type) type {
                             const hint = if (l.ty.unwrap()) |id| try c.written(id, .{ .pat = l.pat }) else null;
                             const value = if (l.init.unwrap()) |init| try c.expr(init, hint) else hint orelse try c.fresh(.general);
                             if (l.else_.unwrap()) |alt| _ = try c.expr(alt, .never);
-                            try pattern(c, l.pat, value, .move);
+                            if (l.init.unwrap()) |init| try scrutinee(c, l.pat, init, value) else try pattern(c, l.pat, value, .move);
                             if (c.lambda.scope) |closure| if (l.init.unwrap()) |init| {
                                 try closure.patterns.put(c.a, init, try c.a.dupe(h.Pat, &.{l.pat}));
                             };
@@ -521,7 +534,7 @@ pub fn Context(comptime Q: type) type {
                     return .unit;
                 },
                 .let_ => |x| {
-                    try pattern(c, x.pat, try c.expr(x.value, null), .move);
+                    try scrutinee(c, x.pat, x.value, try c.expr(x.value, null));
                     if (c.lambda.scope) |closure| try closure.patterns.put(c.a, x.value, try c.a.dupe(h.Pat, &.{x.pat}));
                     return .bool;
                 },
@@ -531,7 +544,7 @@ pub fn Context(comptime Q: type) type {
                     const arms = c.b.list(x.arms);
                     var covered: @import("../unions.zig").Covered = .{};
                     for (arms) |arm| {
-                        try pattern(c, arm.pat, v, .move);
+                        try scrutinee(c, arm.pat, x.value, v);
                         if (c.union_patterns) try covered.arm(c, arm);
                         if (arm.guard.unwrap()) |guard| _ = try c.expr(guard, .bool);
                         const value = try c.expr(arm.body, expected);

@@ -71,11 +71,16 @@ pub fn attempt(c: anytype, s: anytype, at: Expr, target: T, cand: Candidate, dot
         if (c.ts.tag(self) == .infer and c.ts.get(self).infer.kind != .general) {
             if (!try numericCandidate(c, s, cand.parent, self, pred)) return null;
         } else if (!try s.mayApply(pred, &c.method_goals)) return null;
-    } else for (c.pending.items[n..]) |g| switch ((try s.prove(g.pred)).status) {
-        .no => return null,
-        .yes, .ambiguous => {},
-        .overflow => return error.MethodPredicateOverflow,
-    };
+    } else for (c.pending.items[n..]) |g| {
+        // A `[const]` bound does not choose the impl: the call reports it once the impl is chosen.
+        var k = c.ts.get(g.pred);
+        if (k == .is_trait and k.is_trait.constness == .maybe) k.is_trait.constness = .not;
+        switch ((try s.prove(try c.ts.make(k))).status) {
+            .no => return null,
+            .yes, .ambiguous => {},
+            .overflow => return error.MethodPredicateOverflow,
+        }
+    }
     accept = commit;
     return if (commit) .{ .args = args, .sig = sig, .receiver = receiver } else .{ .args = .no_args, .sig = .err };
 }

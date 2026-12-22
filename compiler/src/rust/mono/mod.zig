@@ -195,6 +195,7 @@ pub const Queue = struct {
     kept: ?A = null,
     pool: code.constants.Pool,
     solve_cache: types.solve.Cache = .{},
+    type_names: types.digest.Names = .{},
     records: code.records_api.Table = .empty,
     layout: layouts.Cache(*DB.Worker),
 
