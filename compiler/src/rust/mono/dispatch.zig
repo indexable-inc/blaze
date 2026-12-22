@@ -100,6 +100,7 @@ pub const Dispatch = struct {
         }
         var infer = rust.types.infer.Table.init(queue.scratch, ts);
         defer infer.deinit();
+        infer.erased = true;
         var solver = Solver.init(queue.q, &infer, &queue.solve_cache, T.no_args);
         const selected = try rust.types.select.resolveInstance(&solver, f.def, f.args);
         const args = try queue.concrete(selected.args, T.no_args);
@@ -114,6 +115,7 @@ pub const Dispatch = struct {
         const ts = queue.ts;
         var infer = rust.types.infer.Table.init(queue.scratch, ts);
         defer infer.deinit();
+        infer.erased = true;
         var solver = Solver.init(queue.q, &infer, &queue.solve_cache, T.no_args);
         const slots = try rust.types.select.vtable(&solver, object);
         defer queue.scratch.free(slots);
@@ -468,30 +470,36 @@ pub fn thunk(a: std.mem.Allocator, ts: rust.ty.Types, signature: rust.ty.Sig, sy
     const sig = ts.get(signature).sig;
     if (sig.abi == .empty or sig.abi != opts.c_abi) return error.GapAbi;
     if (sig.flags.variadic) return error.GapForeignVariadic;
-    if (opts.target != .apple_arm64) return error.GapForeignTarget;
     const types = ts.items(sig.tys);
     if (types.len == 0) return error.InvalidSignature;
     for (types) |arg| if (arg.sort != .ty) return error.InvalidSignature;
     const result = types[types.len - 1].term();
     var plan = try abi.Plan.init(ts, result, true, opts);
-    if (plan.indirect or plan.output.isPair()) return error.GapForeignReturn;
-    for (types[0 .. types.len - 1]) |param| {
-        try plan.add(ts, param.term());
-        // An incoming argument area belongs to the caller's frame.
-        if (plan.cursor.bytes != 0) return error.GapForeignStack;
-    }
+    for (types[0 .. types.len - 1]) |param| try plan.add(ts, param.term());
     const physical = plan.signature();
     var b = try ssa.SsaBuilder.init(a, "", physical.params, physical.result);
     defer b.deinit();
     b.switchToBlock(try b.createBlock());
+    // Both sides follow one convention, so every register passes through unread.
     var args: [ssa.MAX_PARAMS]ssa.ValueId = undefined;
-    for (physical.params, 0..) |_, i| args[i] = try b.param(@intCast(i));
+    const pair = physical.result.isPair();
+    if (pair) args[0] = try b.stackAlloc(16, 16);
+    const forwarded = args[@intFromBool(pair)..][0..physical.params.len];
+    for (forwarded, 0..) |*arg, i| arg.* = try b.param(@intCast(i));
+    // The callee owns its argument area, so it gets a copy and not the caller's.
+    if (plan.bytes() != 0) {
+        const size = std.mem.alignForward(u32, plan.bytes(), 8);
+        const in = try b.argumentArea(.incoming, size);
+        const out = try b.argumentArea(.outgoing, size);
+        var at: u32 = 0;
+        while (at < size) : (at += 8) try b.store64(out, try b.load64(in, at), at);
+    }
     const address = try b.externAddr(symbol);
-    const value = try b.invoke(.{ .indirect = address }, physical, args[0..physical.params.len]);
+    const value = try b.invoke(.{ .indirect = address }, physical, args[0 .. forwarded.len + @intFromBool(pair)]);
     if (result == rust.ty.Ty.never) {
         try b.trap();
     } else {
-        try b.ret(if (physical.result == .void) null else value);
+        try b.ret(if (physical.result == .void) null else if (pair) args[0] else value);
     }
     return b.finish();
 }

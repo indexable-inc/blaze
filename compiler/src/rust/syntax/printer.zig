@@ -31,6 +31,9 @@ const Printer = struct {
             inline .item_fn, .item_static => |kind| {
                 const item = self.tree.as(kind, n);
                 self.emit(first);
+                if (kind == .item_fn and item.flags.names_hazard) {
+                    for (first..@backingInt(item.name)) |i| if (self.source.tags[i] == .ident) self.emit(i);
+                }
                 if (item.flags.is_safe or (kind == .item_fn and item.flags.is_final)) {
                     for (first..@backingInt(item.name)) |i| {
                         if (self.source.text[i] == known("safe") or self.source.text[i] == known("final")) self.emit(i);
@@ -43,6 +46,14 @@ const Printer = struct {
                 else
                     self.tree.token(self.tree.as(.item_reuse, n).path);
                 self.emit(@backingInt(end) - 1);
+            },
+            .block => {
+                self.emit(first);
+                // The hazards of `unsafe(a | b) {` precede the brace.
+                if (self.tree.as(.block, n).kind == .unsafe_ and self.source.tags[first - 1] == .r_paren) {
+                    var i = first - 2;
+                    while (self.source.tags[i] != .l_paren) : (i -= 1) self.emit(i);
+                }
             },
             .ty_pattern => {
                 self.emit(first);
@@ -133,6 +144,7 @@ test "rust.syntax print includes opaque tokens and rejects a missing item" {
     try roundTrip(a, symbols,
         \\//! doc
         \\pub impl(crate) trait Q { final fn f(&self) {} }
+        \\unsafe(ptr | bounds) fn h() { unsafe(ffi) { g() } }
         \\#[a(b = 0)] fn f<'a>(x: &'a T) { m!(r#let, [1]); x.0.1; }
     , .rust2021);
     const input = try @import("source.zig").lex(a, symbols, "fn f() {}", .rust2021);

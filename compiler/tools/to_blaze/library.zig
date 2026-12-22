@@ -1,0 +1,55 @@
+//! What Zig standard library functions become. `$1`.. are the arguments as written in Zig,
+//! `$0` the value a method is called on. A function not listed here is a gap.
+const std = @import("std");
+
+pub const Rule = struct {
+    text: []const u8,
+    /// The expression binds like a comparison, not like a call.
+    prec: u8 = 20,
+};
+
+/// Keyed by the file below `lib/std` and the name.
+pub const functions = std.StaticStringMap(Rule).initComptime(.{
+    .{ "debug.assert", Rule{ .text = "assert!($1)" } },
+    .{ "mem.eql", Rule{ .text = "$2 == $3", .prec = 11 } },
+    .{ "mem.startsWith", Rule{ .text = "$2.starts_with($3)" } },
+    .{ "mem.endsWith", Rule{ .text = "$2.ends_with($3)" } },
+    .{ "mem.findScalar", Rule{ .text = "$2.iter().position(|x| *x == $3)" } },
+    .{ "mem.indexOfScalar", Rule{ .text = "$2.iter().position(|x| *x == $3)" } },
+    .{ "mem.findScalarLast", Rule{ .text = "$2.iter().rposition(|x| *x == $3)" } },
+    .{ "mem.lastIndexOfScalar", Rule{ .text = "$2.iter().rposition(|x| *x == $3)" } },
+    .{ "mem.lessThan", Rule{ .text = "$2 < $3", .prec = 11 } },
+    .{ "mem.reverse", Rule{ .text = "$2.reverse()" } },
+    .{ "mem.swap", Rule{ .text = "core::mem::swap($2, $3)" } },
+    .{ "math.maxInt", Rule{ .text = "$1::MAX" } },
+    .{ "math.minInt", Rule{ .text = "$1::MIN" } },
+    .{ "math.cast", Rule{ .text = "$1::try_from($2).ok()" } },
+    .{ "math.isPowerOfTwo", Rule{ .text = "$1.is_power_of_two()" } },
+    .{ "math.rotl", Rule{ .text = "$2.rotate_left(($3) as u32)" } },
+    .{ "math.rotr", Rule{ .text = "$2.rotate_right(($3) as u32)" } },
+    .{ "ascii.isDigit", Rule{ .text = "$1.is_ascii_digit()" } },
+    .{ "ascii.isAlphabetic", Rule{ .text = "$1.is_ascii_alphabetic()" } },
+    .{ "ascii.isAlphanumeric", Rule{ .text = "$1.is_ascii_alphanumeric()" } },
+    .{ "ascii.isUpper", Rule{ .text = "$1.is_ascii_uppercase()" } },
+    .{ "ascii.isLower", Rule{ .text = "$1.is_ascii_lowercase()" } },
+    .{ "ascii.isHex", Rule{ .text = "$1.is_ascii_hexdigit()" } },
+    .{ "ascii.toLower", Rule{ .text = "$1.to_ascii_lowercase()" } },
+    .{ "ascii.toUpper", Rule{ .text = "$1.to_ascii_uppercase()" } },
+    .{ "meta.eql", Rule{ .text = "$1 == $2", .prec = 11 } },
+    .{ "testing.expect", Rule{ .text = "assert!($1)" } },
+    .{ "testing.expectEqual", Rule{ .text = "assert_eq!($1, $2)" } },
+    .{ "testing.expectEqualStrings", Rule{ .text = "assert_eq!($1, $2)" } },
+    .{ "testing.expectEqualSlices", Rule{ .text = "assert_eq!($2, $3)" } },
+    .{ "testing.expectError", Rule{ .text = "assert_eq!($2.err(), Some($1))" } },
+    // The unmanaged list: `$1` is the allocator where Zig passes one.
+    .{ "array_list.append", Rule{ .text = "$0.try_push($2).map_err(|_| {oom})" } },
+    .{ "array_list.appendSlice", Rule{ .text = "$0.try_extend_from_slice($2).map_err(|_| {oom})" } },
+    .{ "array_list.ensureUnusedCapacity", Rule{ .text = "$0.try_reserve($2).map_err(|_| {oom})" } },
+    .{ "array_list.appendAssumeCapacity", Rule{ .text = "$0.push($1)" } },
+    .{ "array_list.pop", Rule{ .text = "$0.pop()" } },
+    .{ "array_list.clearRetainingCapacity", Rule{ .text = "$0.clear()" } },
+    .{ "array_list.shrinkRetainingCapacity", Rule{ .text = "$0.truncate($1)" } },
+    .{ "array_list.orderedRemove", Rule{ .text = "$0.remove($1)" } },
+    .{ "array_list.swapRemove", Rule{ .text = "$0.swap_remove($1)" } },
+    .{ "array_list.deinit", Rule{ .text = "$0.free()" } },
+});
