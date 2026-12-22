@@ -306,6 +306,7 @@ comptime {
     _ = @import("store/fn_delta.zig");
     _ = @import("store/fs_caps.zig");
     _ = @import("store/gc.zig");
+    _ = @import("store/growing_file.zig");
     _ = @import("store/heap_image.zig");
     _ = @import("store/journal.zig");
     _ = @import("store/near.zig");

@@ -152,7 +152,7 @@ pub const Place = struct {
         defer dir.close(p.io);
         var buf: Name = .{};
         const root: Root = .{ .symbols = r.front.symbols, .uses = r.uses, .crates = r.front.crates.items };
-        _ = try Image.save({}, strange, &.{}, backing, p.io, dir, p.name(&buf), p.key, &root, if (builtin.is_test) 0 else 512 << 20);
+        _ = try Image.save({}, strange, &.{}, backing, p.io, dir, p.name(&buf), p.key, &root, if (builtin.is_test) 0 else 192 << 20);
         try prune(p.io, dir, ".names");
     }
 };
