@@ -3,7 +3,6 @@
 //! Only a call whose result hides its type can lead a coroutine back to itself, and each checked body lists
 //! those (`Kept.hides`). What is walked by value, in the types that the body gives, are the coroutines from which
 //! that list leads to a circle: few are, and what a coroutine holds takes a graph of its body.
-//! Trap: a crate's coroutine that runs a method of a trait for a type it was given is not followed at the first step.
 const std = @import("std");
 const ty = @import("../types/ty.zig");
 const fold = @import("../types/fold.zig");
@@ -20,7 +19,7 @@ pub fn find(a: A, ts: ty.Types, q: anytype, cache: *solve.Cache, owner: Def, t: 
     if (comptime @TypeOf(q) == @TypeOf(null)) return null;
     if (comptime !@hasDecl(std.meta.Child(@TypeOf(q)), "suspended")) return null;
     if (t.closures.len == 0) return null;
-    var circles: Circles(@TypeOf(q)) = .{ .a = a, .q = q, .crate = owner.crate };
+    var circles: Circles(@TypeOf(q)) = .{ .a = a, .q = q };
     if (!try circles.from(owner)) return null;
     var table = infer.Table.init(a, ts);
     table.erased = true;
@@ -37,14 +36,13 @@ pub fn find(a: A, ts: ty.Types, q: anytype, cache: *solve.Cache, owner: Def, t: 
     return null;
 }
 
-/// Whether calls between the bodies of one crate lead back to one of them. An impl of the crate can be what any
-/// call of its trait's method runs.
+/// Whether calls between bodies lead back to one of them. Any impl can be what a call of its trait's method runs.
+/// Another crate's coroutine leads back here through a method of a type that it was given.
 fn Circles(comptime Q: type) type {
     return struct {
         const S = @This();
         a: A,
         q: Q,
-        crate: @FieldType(Def, "crate"),
         /// Whether the body is one that the walk is in. The others lead to no circle.
         inside: std.AutoHashMapUnmanaged(Def, bool) = .empty,
         depth: u32 = 0,
@@ -68,18 +66,16 @@ fn Circles(comptime Q: type) type {
         fn called(s: *S, hidden: Def) anyerror!bool {
             const owner = query.definer(s.q, hidden) orelse return false;
             if (s.q.kind(owner) == .type_alias) {
-                if (owner.crate == s.crate) for (s.q.opaqueOwners(owner)) |d| if (try s.from(d)) return true;
+                for (s.q.opaqueOwners(owner)) |d| if (try s.from(d)) return true;
                 return false;
             }
             const parent = s.q.parent(owner) orelse return s.own(owner);
             if (s.q.kind(parent) != .trait) return s.own(owner);
             var impls = s.q.implsOf(parent, .any);
-            while (impls.next()) |i| if (i.crate == s.crate)
-                if ((try s.q.impl(i)).provides(s.q, owner)) |d| if (try s.own(d)) return true;
+            while (impls.next()) |i| if ((try s.q.impl(i)).provides(s.q, owner)) |d| if (try s.own(d)) return true;
             return s.own(owner);
         }
         fn own(s: *S, d: Def) anyerror!bool {
-            if (d.crate != s.crate) return false;
             const node = s.q.node(d);
             return (node != .item_fn or node.item_fn.body != .none) and try s.from(d);
         }

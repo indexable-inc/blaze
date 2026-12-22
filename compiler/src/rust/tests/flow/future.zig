@@ -357,3 +357,20 @@ test "rust.flow a coroutine that holds itself has no size" {
         .{ "async fn f(){leaf().await; leaf().await}" ++ tasks ++ more, 0 },
     });
 }
+
+test "rust.flow a coroutine that holds itself through another crate's has no size" {
+    const dep =
+        \\ #[lang="sized"] pub trait S{} #[lang="copy"] pub trait C{} impl<T:?S> C for &T{} #[lang="drop"] pub trait D{fn release(&mut self);}
+        \\ #[lang="drop_glue"] fn glue<T:?S>(x:&mut T){} #[lang="unpin"] pub auto trait Un{} #[lang="freeze"] pub auto trait Fr{}
+        \\ pub enum May<T>{#[lang="Some"] Some(T),#[lang="None"] None}
+        \\ #[lang="pin"] pub struct Pin<P>(P); #[lang="Context"] pub struct Cx<'a>(&'a u8); pub enum Poll<T>{#[lang="Ready"] Ready(T),#[lang="Pending"] Pending}
+        \\ #[lang="future_trait"] pub trait Future{#[lang="future_output"] type Output; #[lang="poll"] fn poll(s:Pin<&mut Self>,c:&mut Cx<'_>)->Poll<Self::Output>;}
+        \\ pub trait Into{type Output; type IntoFuture:Future<Output=Self::Output>; #[lang="into_future"] fn into_future(self)->Self::IntoFuture;}
+        \\ impl<F:Future> Into for F{type Output=F::Output; type IntoFuture=F; fn into_future(self)->F{self}}
+        \\ pub async fn tick(){} pub trait Step{async fn step(self);} pub async fn run<T:Step>(x:T){tick().await; x.step().await}
+    ;
+    const accepts = @import("../solve.zig").acceptsFrom;
+    const step = "async fn f(){run(A).await} use dep::*; struct A; impl Step for A{async fn step(self){";
+    try std.testing.expect(!try accepts(dep, step ++ "run(A).await}}"));
+    try std.testing.expect(try accepts(dep, step ++ "tick().await}}"));
+}
