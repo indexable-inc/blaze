@@ -8,6 +8,44 @@ const ladder = @import("mod.zig");
 const S = []const u8;
 const A = std.mem.Allocator;
 const DB = rust.items.Database(rust.names.Crate);
+const Workspace = struct {
+    io: std.Io,
+    base: S,
+    threadlocal var active: ?Workspace = null;
+
+    fn read(a: A, file: S) anyerror!S {
+        const r = active orelse return error.MissingWorkspace;
+        const cwd = std.Io.Dir.cwd();
+        const real = try cwd.realPathFileAlloc(r.io, file, a);
+        if (real.len <= r.base.len or !std.mem.startsWith(u8, real, r.base) or !std.fs.path.isSep(real[r.base.len])) return error.OutsideSourceRoot;
+        if ((try cwd.statFile(r.io, real, .{ .follow_symlinks = false })).kind != .file) return error.NotRegularFile;
+        return cwd.readFileAlloc(r.io, real, a, .limited(64 << 20));
+    }
+
+    fn load(a: A, io: std.Io, pkg: inputs.Package, unlocked: bool) !inputs.Input {
+        const Session = rust.session.Session;
+        var session = try Session.init(a, &.{});
+        const base = std.fs.path.dirname(pkg.root) orelse return error.MissingWorkspace;
+        if (pkg.corpus != null or !try @import("names.zig").isVendored(a, io, base))
+            return inputs.load(a, io, pkg, session.symbols, unlocked);
+        const old = active;
+        defer active = old;
+        active = .{ .io = io, .base = base };
+        const units = try Session.vendored(a, io, base, pkg.root, read);
+        const index = for (units, 0..) |u, i| {
+            if (!u.harness and (u.target.kind == .lib or u.target.kind == .proc_macro) and std.mem.eql(u8, u.package.dir, pkg.root)) break i;
+        } else return error.MissingLibraryTarget;
+        var plan = try Session.Plan.init(a, units, index);
+        var incomplete: ?S = null;
+        while (try plan.next(&session, read)) |c| {
+            if (units[plan.cursor - 1].build_script != null) incomplete = "gap: build outputs";
+            if (c.table.prelude) |p| if (p.owner() == c.options.id) {
+                session.libraries = try std.mem.concat(a, *const rust.names.Crate, &.{ session.libraries, &.{c} });
+            };
+        }
+        return .{ .crates = session.crates.items, .root = plan.built[index] orelse return error.InvalidBuildOrder, .incomplete = incomplete };
+    }
+};
 const Counts = struct {
     total: usize = 0,
     typed: usize = 0,
@@ -22,9 +60,8 @@ const Counts = struct {
     fn measure(c: *Counts, l: *Lane, io: std.Io, pkg: inputs.Package, unlocked: bool) !void {
         const a = l.arena.allocator();
         const keep = l.keep.allocator();
-        const symbols = try a.create(rust.names.Symbols);
-        try symbols.init(a);
-        const input = try inputs.load(a, io, pkg, symbols, unlocked);
+        const input = try Workspace.load(a, io, pkg, unlocked);
+        const symbols = input.root.symbols;
         if (input.incomplete) |reason| try c.note(keep, reason, 1);
         const sizes = try a.alloc(usize, input.crates.len);
         for (input.crates, sizes) |crate, *size| {
