@@ -611,7 +611,7 @@ pub fn For(comptime Isa: type) type {
         fn object(c: *Self, offset: i64, width: u8) ?u28 {
             for (c.ids[0..c.n], 0..) |v, k| {
                 const base = c.objectAt(v) orelse continue;
-                if (offset < base or (c.ops[v] == .stack_alloc and offset + width > base + c.lhs[v])) continue;
+                if (offset < base or offset + width > base + c.lhs[v]) continue;
                 const bit = @as(u28, 1) << @intCast(k);
                 c.seen |= bit;
                 return bit;
