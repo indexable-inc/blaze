@@ -63,7 +63,7 @@ fn settle(w: *Walk) anyerror!void {
         if (w.statement(call.ctx)) continue;
         const x = bang(c, call.place);
         try c.record(.{ .buffer = call.place.buffer, .node = x.path }, .{ .res = .err });
-        try c.fault(call.place, .gap, c.text(call.segments[call.segments.len - 1]));
+        try c.fault(call.place, .unresolved_macro, c.text(call.segments[call.segments.len - 1]));
     };
 }
 
@@ -137,14 +137,18 @@ fn bang(c: *const Crate, p: Place) struct { path: tree.Index, args: tree.Range }
     };
 }
 
-/// The file around the outermost call that made a buffer, and how many calls deep it is.
+/// The file that a buffer's items are in, which `include!` can have read, and how many calls deep the buffer is.
 fn written(c: *const Crate, buf: ids.Buffer) struct { file: []const u8, depth: u32 } {
     var depth: u32 = 0;
     var source = buf;
+    var included: ?[]const u8 = null;
     while (true) switch (c.sources()[@backingInt(source)].from) {
-        .file => |file| return .{ .file = file, .depth = depth },
+        .file => |file| return .{ .file = included orelse file, .depth = depth },
         .call => |call| {
             depth += 1;
+            if (included == null) if (c.builtins.files.get(source)) |x| {
+                included = x.file;
+            };
             source = call.buffer;
         },
     };
@@ -193,9 +197,16 @@ const Walk = struct {
     }
 
     fn list(w: *Walk, ctx: Context, b: ids.Buffer, l: tree.List) anyerror!void {
+        try w.noteImports(ctx, b, l);
         for (0..l.len) |i| try w.item(ctx, .{ .buffer = b, .node = w.c.ast(b).list(l)[i] });
     }
+    fn noteImports(w: *Walk, ctx: Context, b: ids.Buffer, l: tree.List) !void {
+        const t = w.c.ast(b);
+        for (t.list(l)) |n| if (t.tag(n) == .item_use)
+            try @import("builtin/attributes.zig").noteImports(w.c, ctx.scope, .{ .buffer = b, .node = t.as(.item_use, n).tree });
+    }
     fn statements(w: *Walk, ctx: Context, b: ids.Buffer, l: tree.List) anyerror!void {
+        try w.noteImports(ctx, b, l);
         for (0..l.len) |i| {
             const n = w.c.ast(b).list(l)[i];
             const tag = w.c.ast(b).tag(n);
@@ -518,19 +529,21 @@ const Walk = struct {
         });
         const t = c.ast(out.buffer);
         if (t.tag(out.node) != .root) return c.fault(p, .gap, "item expansion root");
+        try w.list(made(c, ctx, out.buffer), out.buffer, t.as(.root, out.node).items);
+    }
+    /// For the items that a call makes. The modules of an included file are beside it.
+    fn made(c: *const Crate, ctx: Context, buffer: ids.Buffer) Context {
         var sub = ctx;
         sub.depth += 1;
         sub.macro_depth += 1;
-        try w.list(sub, out.buffer, t.as(.root, out.node).items);
+        if (c.builtins.files.get(buffer)) |file| sub.dir = Dir.root(file.file);
+        return sub;
     }
     fn expanded(w: *Walk, ctx: Context, out: Place) anyerror!void {
         const c = w.c;
         if (c.ast(out.buffer).tag(out.node) != .block) return;
         if (ctx.macro_depth >= (c.builtins.attributes.recursion_limit orelse 128)) return;
-        var sub = ctx;
-        sub.depth += 1;
-        sub.macro_depth += 1;
-        try w.statements(sub, out.buffer, c.ast(out.buffer).as(.block, out.node).stmts);
+        try w.statements(made(c, ctx, out.buffer), out.buffer, c.ast(out.buffer).as(.block, out.node).stmts);
     }
     fn expand(w: *Walk, call: Pending, d: Def) anyerror!void {
         const c = w.c;
@@ -624,7 +637,7 @@ pub fn expandBody(c: *Crate, owner: Def, local: ?Def, p: Place, n: tree.Index, a
         }
         const d = target orelse {
             try c.record(path, .{ .res = .err });
-            return c.fault(p, .gap, c.text(seg[seg.len - 1]));
+            return c.fault(p, .unresolved_macro, c.text(seg[seg.len - 1]));
         };
         try c.record(path, .{ .res = .{ .def = d } });
         break :blk try checked(c, d, p, args, owner) orelse return;

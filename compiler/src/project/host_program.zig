@@ -41,7 +41,7 @@ pub const Compiler = struct {
     /// Writes the program of script `index` to `to`. Null, or why there is none. `scripts` and `macros` are what
     /// the script's own libraries need.
     pub fn compile(c: Compiler, a: A, units: []const Unit, index: usize, scripts: []const ?host.Output, macros: *const host.expander.Macros, to: S) !?S {
-        var plan = try session.Session.Plan.init(a, units, index);
+        var plan = try session.Session.Plan.init(a, units, &.{index});
         plan.scripts = scripts;
         plan.macros = macros;
         var roots: std.ArrayList(S) = .empty;
@@ -55,7 +55,7 @@ pub const Compiler = struct {
         const db = try a.create(session.Database);
         db.* = try front.queries(if (c.workers) |p| @intCast(p.threadCount()) else 1);
         var why = Io.Writer.Allocating.init(a);
-        const made = try commands.program(a, c.io, c.code, commands.checked, db, plan.built[index].?, c.workers, &why.writer) orelse return why.written();
+        const made = try commands.program(a, c.io, c.code, commands.checked, db, plan.built[index].?, c.workers, &why.writer, null) orelse return why.written();
         try made.image.write(a, c.io, to, made.product.entry, plan.units[index].crate_name);
         if (c.names) {
             var text = Io.Writer.Allocating.init(a);

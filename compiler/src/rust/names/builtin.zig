@@ -178,9 +178,9 @@ fn select(a: A, v: tt.View, start: u32, end: u32, set: cfg.Set) !Tokens {
         i = arrow + 1;
         const block = tags[i] == .l_brace;
         const close = if (block) v.mate[i] else blk: {
-            var parsed = try @import("../syntax/parse.zig").parse(a, &v.tokens, .expr, i);
+            var parsed = try @import("../syntax/parse.zig").parse(a, &v.tokens, .arm_expr, i);
             defer parsed.tree.deinit(a);
-            if (parsed.tree.errors.items.len != 0 or parsed.end > end or (parsed.end < end and tags[parsed.end] != .comma)) return error.InvalidCfgArmExpression;
+            if (parsed.tree.errors.items.len != 0 or parsed.end > end) return error.InvalidCfgArmExpression;
             break :blk parsed.end;
         };
         if (close <= i or (block and close >= end)) return error.InvalidCfgArm;
@@ -376,6 +376,15 @@ test "rust.builtin values, selected token origins and expansion context" {
         try t.expectEqualStrings(case[2], symbols.get(out.text[0]));
         if (std.mem.eql(u8, case[0], "cfg_select")) try t.expectEqual(view.origin(10), out.origin.?[0]);
     }
+    // An arm that ends with a block needs no comma.
+    for ([_][]const u8{ "any() => if a { b } else { c } _ => d", "any() => match a {} all() => d, _ => e" }) |text| {
+        const view = try tt.lex(a, symbols, text, .rust2021);
+        const out = try run(a, "cfg_select", view, 0, @intCast(view.tokens.tags.len - 1), opts);
+        try t.expectEqual(2, out.tags.len);
+        try t.expectEqualStrings("d", symbols.get(out.text[0]));
+    }
+    const open = try tt.lex(a, symbols, "any() => a _ => d", .rust2021);
+    try t.expectError(error.InvalidCfgArmExpression, run(a, "cfg_select", open, 0, @intCast(open.tokens.tags.len - 1), opts));
     const empty = try tt.lex(a, symbols, "", .rust2024);
     try t.expectError(error.UnsupportedBuiltin, run(a, "unknown", empty, 0, 0, opts));
     const arg = try tt.lex(a, symbols, "\"{}\"", .rust2024);

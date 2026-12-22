@@ -207,6 +207,7 @@ const Lane = struct {
         const ts: ty.Types = .{ .global = db.types.global, .local = &l.local };
         var fault: ?Fault = null;
         var mark: ledger.Mark = .wrong;
+        var refused: ?rust.ids.Def = null;
         const reason = one(&fault, l.scratch.allocator(), ts, &l.q, target.def, &l.cache, r, target.x, target.is_fn, flow) catch |err| switch (err) {
             error.OutOfMemory => return err,
             // Which body meets an item's fault first is chance, so all that need the item have the same row.
@@ -214,6 +215,7 @@ const Lane = struct {
             error.Reported, error.Cycle => blk: {
                 const why = if (l.q.faults.items.len > prior) l.q.faults.items[prior] else l.q.why;
                 mark = if (why) |f| .of(f.state) else .blocked;
+                refused = if (why) |f| f.def else null;
                 break :blk try keys.waits(l.scratch.allocator(), why);
             },
             else => blk: {
@@ -236,6 +238,9 @@ const Lane = struct {
             try r.rows.bad.append(keep, row);
             return;
         }
+        if (refused) |d| if (d != target.def and d.crate < db.crates.len) {
+            row.detail = try std.fmt.allocPrint(keep, "{s} [waits for {s}]", .{ row.detail, try keys.path(l.scratch.allocator(), d) });
+        };
         const place = root.row(target.def).place;
         var sample = if (fault) |f| try excerpt(root, f.origin.place, null, target.x) else if (target.x.line != 0) target.x else try excerpt(root, place, null, target.x);
         if (fault) |f| {
@@ -293,6 +298,7 @@ pub fn score(s: *rust.session.Session, db: *DB, keep: A, backing: A, results: []
         @memset(l.results, .{});
         l.q = db.worker(l.answers.allocator(), @intCast(i));
         l.q.query_scratch = backing;
+        l.cache.wide = try .create(files.allocator());
         try l.local.init(backing);
         ready += 1;
     }
@@ -450,6 +456,9 @@ test "rust.body rust.session a row that waits for a refused item says why" {
         waiting += 1;
         try t.expectEqual(.wrong, row.mark);
         try t.expectEqualStrings("blocked by items: E0107 (field/field)", row.reason);
+        const item = if (std.mem.endsWith(u8, row.path, "first") or std.mem.endsWith(u8, row.path, "second")) "Own" else "Low";
+        const waits = std.mem.indexOf(u8, row.detail, " [waits for ") orelse return error.RefusedItemUnnamed;
+        try t.expect(std.mem.indexOf(u8, row.detail[waits..], item) != null);
     }
     try t.expectEqual(4, waiting);
     // The plan counts one cause because the item's own row has the same words.

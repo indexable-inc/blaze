@@ -88,11 +88,11 @@ pub const Store = struct {
 
     /// Lets readers use this store from now on. The caller holds HOME/lock.
     pub fn commit(self: Store, a: A) !void {
-        try replace(self.io, try join(a, &.{ self.home, try ready(a) }), try self.text(a));
+        try replace(self.io, try join(a, &.{ self.home, try ready(a) }), try self.readyText(a));
     }
 
     /// What `open` reads.
-    pub fn text(self: Store, a: A) !S {
+    pub fn readyText(self: Store, a: A) !S {
         return std.fmt.allocPrint(a, "{s}\n{d}\n{s}\n{d}\n", .{ self.tools, self.count, if (self.native) |digest| try hex(a, digest) else "", self.roots });
     }
 

@@ -90,6 +90,11 @@ pub fn accepts(source: []const u8) !bool {
     return (try told(run(.flow, .{}, source))).accepted;
 }
 
+/// The same for a crate of the 2024 edition and `dep`, of an older one.
+pub fn acceptsFrom(dep: []const u8, source: []const u8) !bool {
+    return (try told(run(.flow, .{ .dep = dep, .older = .rust2021 }, source))).accepted;
+}
+
 /// How many goals the body leaves to `flow` because their proof ignored a lifetime.
 pub fn goals(source: []const u8) !usize {
     const out = try told(run(.body, .{}, source));
@@ -104,7 +109,7 @@ pub fn itemsIn(edition: Edition, source: []const u8) !?[]const u8 {
     return told(run(.coherence, .{ .edition = edition }, source));
 }
 
-const In = struct { dep: []const u8 = "", edition: Edition = .rust2024, upstream: bool = false, library: bool = false };
+const In = struct { dep: []const u8 = "", older: Edition = .rust2024, edition: Edition = .rust2024, upstream: bool = false, library: bool = false };
 fn run(comptime what: enum { body, flow, coherence }, in: In, source: []const u8) !(if (what == .coherence) ?[]const u8 else struct { code: ?typed.Code, outlives: usize, goals: usize, accepted: bool }) {
     said.clearRetainingCapacity();
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -122,7 +127,7 @@ fn run(comptime what: enum { body, flow, coherence }, in: In, source: []const u8
         }
     };
     Input.texts = .{ in.dep, source };
-    const lib = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "dep", .file = "dep.rs", .read = Input.read, .edition = .rust2024 });
+    const lib = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "dep", .file = "dep.rs", .read = Input.read, .edition = in.older });
     try std.testing.expectEqual(0, lib.faults().len);
     const names = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(1), .name = "sample", .file = "ui.rs", .read = Input.read, .edition = in.edition, .deps = if (in.library) &.{} else &.{.{ .name = "dep", .crate = &lib }}, .libraries = if (in.library) &.{&lib} else &.{} });
     for (names.faults()) |f| say("name fault: {t} {s}; ", .{ f.code, f.text });
@@ -504,6 +509,23 @@ test "rust.types the only impl names a goal's variables under a binder, behind a
     try t.end();
 }
 
+test "rust.body a type that a body writes meets the bounds of what it names" {
+    var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} struct N<X:C>(X); trait C{} impl C for u16{} enum O<T>{No,So(T)} fn any<T>()->T{loop{}} fn un<T:?Z>(){} trait Tr{type A; fn m();} impl<T> Tr for T{type A=T; fn m(){}} struct G<T>(T); impl<T> G<T>{const K:u8=0; fn h<U:?Z>(&self){}}" };
+    inline for (.{
+        "let c=|x:N<$>|();",                        "let x:N<$>;",        "let x:O<N<$>>=O::No;", "let x:*const N<$>=any();", "any::<N<$>>();",        "un::<N<$>>();",
+        "let x=any::<*const u8>() as *const N<$>;", "<N<$> as Tr>::m();", "let x=G::<N<$>>::K;",  "G(1u8).h::<N<$>>();",      "let x:fn(N<$>)=any();", "let x:<N<$> as Tr>::A;",
+    }) |body| inline for (.{ "u16", "u8", "T", "P" }, .{ null, @as(?typed.Code, .unsatisfied_bound), .unsatisfied_bound, null }) |with, want| {
+        const at = comptime std.mem.indexOfScalar(u8, body, '$').?;
+        t.row("fn f<T,P:C>(){" ++ body[0..at] ++ with ++ body[at + 1 ..] ++ "}", want);
+    };
+    t.row("fn f(){let x:N<_>; x=any::<N<u16>>();}", null);
+    t.row("fn f(){let c=||->N<u8>{loop{}};}", null);
+    t.row("fn f(){un::<[str]>();}", .unsatisfied_bound);
+    t.row("fn f(){let x:&(str,u8)=any();}", .unsatisfied_bound);
+    t.row("fn f(){let x:&(u8,str)=any();}", null);
+    try t.end();
+}
+
 test "rust.body a path on an open type finds the traits in scope" {
     var table: Table = .{ .after = " #[lang=\"sized\"] trait Sized{} trait D{fn make()->Self;} struct Z; impl D for u8{fn make()->u8{0}} impl D for Z{fn make()->Z{Z}}" };
     // Every verdict is rustc's.
@@ -681,6 +703,10 @@ test "rust.body an object with for<'a> takes what holds for every lifetime" {
         .{ "fn f()->u8{call(&long)}", .unsatisfied_bound },
         .{ "fn f<'x>(p:fn(&'x u8)->u8)->u8{call(&p)}", .unsatisfied_bound },
         .{ "fn f(p:fn(&u8)->u8)->u8{call(&p)}", null },
+        // Two closures meet in a pointer, which keeps what each says of its lifetimes.
+        .{ "fn f(c:u8)->u8{let g=match c{0=>|x:&u8|*x,_=>|x:&u8|1u8}; call(&g)}", null },
+        .{ "fn f(c:u8)->u8{let g=match c{0=>|x:&u8|*x,_=>get}; call(&g)}", null },
+        .{ "fn f(c:u8)->u8{let g=match c{0=>|x:&'static u8|*x,_=>|x:&'static u8|1u8}; call(&g)}", .unsatisfied_bound },
         .{ "fn f()->u8{two(&half)}", null },
         .{ "fn f()->u8{two(&both)}", .unsatisfied_bound },
         .{ "fn f<'x>()->u8{by(&own2::<'x>)}", null },
@@ -1058,6 +1084,7 @@ test "rust.body `[x; _]` takes its length from where it goes" {
     t.row("fn f(x:&u8)->[&u8;1]{[x;_]}", null);
     t.row("fn f(x:&mut u8)->[&mut u8;2]{[x;_]}", true);
     t.row("fn f<const N:usize>()->[u8;N]{[0;_]}", null);
+    t.row("fn f(x:M<3>)->usize{x.l()} struct M<const N:usize>; trait B{} struct I<const N:usize>; impl B for I<3>{} impl<const N:usize> M<{ N }> where I<{ N }>:B{fn l(self)->usize{N}}", null);
     try t.end();
 }
 test "rust.body a value unsizes from what the goals say it is, also where a bound says how" {
@@ -1139,6 +1166,9 @@ test "rust.body the opaque type of an alias has its value where `define_opaque` 
     t.row("#[define_opaque(L)] fn f()->L<3>{1u8} type L<const N:usize>=impl Z;", true);
     t.row("#[define_opaque(L)] fn f(a:&'static u8)->L<'static>{M(a,g)} type L<'a>=impl Z;", true);
     t.row("#[define_opaque(L)] fn f<A>(a:A)->L{||1u8} type L=impl FnOnce()->u8;", true);
+    // Before 2024 the type of a function names what it captures, but an alias captures all.
+    t.in.edition = .rust2021;
+    t.row("#[define_opaque(L)] fn f<'a>(c:&'a u8)->L<'a>{M(c,g)} type L<'a>=M<'a,impl FnOnce()->u8>;", null);
     try t.end();
 }
 
@@ -1434,12 +1464,16 @@ test "rust.body a shift through a reference has the type of its left side, and a
     try object.end();
 }
 
-test "rust.body an element that a macro gives with a false cfg is gone" {
+test "rust.body an element or a last expression that a macro gives with a false cfg is gone" {
     const t = std.testing;
     const head = "macro_rules! m { ($(#[$a:meta])* { $e:expr }) => { $(#[$a])* { $e } } } ";
     try t.expect(try accepts(head ++ "fn f() -> [u8; 2] { [m!(#[cfg(any())] { Gone::A }), m!(#[cfg(all())] { 1 }), #[cfg(all())] m!({ 2 }), #[cfg(all())] m!(#[cfg(any())] { Gone::B })] }"));
     try t.expect(try accepts(head ++ "fn f() { g(m!(#[cfg(any())] { Gone::A }), m!({ 1 })) } fn g(_: u8) {}"));
     try t.expect(!try accepts(head ++ "fn f() -> [u8; 2] { [m!(#[cfg(any())] { 1 }), m!(#[cfg(all())] { 1 })] }"));
+    // The last expression of a block is optional too.
+    try t.expect(try accepts(head ++ "macro_rules! n { () => { m!(#[cfg(any())] { Gone::A }) } } fn f(x: u8) { m!(#[cfg(any())] { Gone::A }) } fn g(x: u8) { if true { n!() } }"));
+    try t.expect(try accepts(head ++ "fn f(x: u8) -> u8 { return 1; m!(#[cfg(any())] { Gone::A }) } fn g(x: u8) -> u8 { m!(#[cfg(all())] { 1 }) }"));
+    try t.expect(!try accepts(head ++ "fn f(x: u8) -> u8 { 1u8; m!(#[cfg(any())] { Gone::A }) }"));
     // An element keeps its `#[cfg]` through `$e:expr`, as in `vec!`.
     try t.expect(try accepts(head ++ "macro_rules! l { ($($e:expr),*) => { [$($e),*] } } fn f() -> [u8; 2] { l!(1, #[cfg(any())] Gone::A, #[cfg(all())] 2) }"));
 }
@@ -1457,4 +1491,51 @@ test "rust.body a variant behind a written type matches through a reference, and
     closure.row("fn f<'a>(s:&'a u8){g(|x:&u8,y:&'a u8|->&'a u8{s})}", null);
     closure.row("fn f<'a>(s:&'a u8){g(|x:&u8,y:&'a u16|->&'a u8{s})}", .unsatisfied_bound);
     try closure.end();
+    var general: Table = .{ .after = " #[lang=\"sized\"] trait Z{} #[lang=\"tuple_trait\"] trait Tu{} #[lang=\"fn_once\"] #[rustc_paren_sugar] trait FnOnce<A:Tu>{#[lang=\"fn_once_output\"] type Output;} #[lang=\"fn_mut\"] #[rustc_paren_sugar] trait FnMut<A:Tu>:FnOnce<A>{} #[lang=\"fn\"] #[rustc_paren_sugar] trait Fn<A:Tu>:FnMut<A>{} struct M<T>(T); trait O<D,A>{} impl<T:FnOnce(A)->u8,A> O<M<A>,(A,)> for T{} impl<T:FnOnce(&A)->u8,A> O<M<&'static A>,(&'static A,u8)> for T{} fn o<D,A,F:O<D,A>>(d:D,f:F){} trait P{} impl<T:FnOnce(&u8)->u8> P for T{} fn p<F:P>(f:F){} fn h<F:FnOnce(&u8)->u8>(f:F){}" };
+    general.row("fn f<A>(d:M<A>){o(d,move|a:A|1u8)}", null);
+    general.row("fn f(){p(|a:&u8|1u8)}", null);
+    general.row("fn f(){p(|a:u8|1u8)}", .unsatisfied_bound);
+    general.row("fn f(){p(|a|1u8)}", .unsatisfied_bound);
+    general.row("fn f<'x>(s:&'x u8){p(|a:&'x u8|1u8)}", .unsatisfied_bound);
+    general.row("fn f(){let g=|a:&u8|1u8; h(g)}", null);
+    general.row("fn f<'x>(s:&'x u8){let g=|a:&'x u8|1u8; h(g)}", .unsatisfied_bound);
+    try general.end();
+}
+
+test "rust.body what a value's own parts say comes before what a bound in scope would choose" {
+    const base = " #[lang=\"sized\"] trait Z{} #[lang=\"copy\"] trait Cp{} impl Cp for u8{} #[lang=\"tuple_trait\"] trait Tu{} #[lang=\"fn_once\"] #[rustc_paren_sugar] trait FnOnce<A:Tu>{#[lang=\"fn_once_output\"] type Output;} #[lang=\"fn_mut\"] #[rustc_paren_sugar] trait FnMut<A:Tu>:FnOnce<A>{} #[lang=\"fn\"] #[rustc_paren_sugar] trait Fn<A:Tu>:FnMut<A>{} ";
+    var record: Table = .{ .after = base ++ "trait It{type I;} trait S{} impl S for u8{} impl S for u16{} struct R<T>{a:T,b:T} impl<A:S> It for R<A>{type I=A;} fn k<X:It>(x:X)->X::I{loop{}}" };
+    record.row("fn f<T>(v:T)->u8 where R<T>:It{k(R{a:1,b:2})}", null);
+    record.row("fn f<T>(v:T)->T where R<T>:It<I=T>{k(R{a:v,b:loop{}})}", null);
+    record.row("fn f<T>(v:T)->bool where R<T>:It{k(R{a:1u8,b:2})}", .mismatched_types);
+    try record.end();
+    var result: Table = .{ .after = base ++ "impl u8{fn n(self)->u8{self}} fn fold<B,F:FnMut(B,bool)->B>(b:B,f:F)->B{b}" };
+    result.row("fn f()->u8{fold(0,|n,c|->u8{n.n()})}", null);
+    result.row("fn f()->u8{fold((0,true),|(n,b),c|->(u8,bool){(n.n(),b)}).0}", null);
+    result.row("fn f(){fold(true,|n,c|->u8{1});}", true);
+    try result.end();
+    var capture: Table = .{ .after = base ++ "#[lang=\"index\"] trait Index<I>{type Output:?Z; fn index(&self,i:I)->&Self::Output;} struct V<T>(T); trait Ix<T>{type O;} impl<T> Ix<T> for usize{type O=T;} impl<T,I:Ix<T>> Index<I> for V<T>{type Output=I::O; fn index(&self,i:I)->&I::O{loop{}}} struct W{v:V<u8>} fn g<F:Fn()->u32>(f:F){}" };
+    capture.row("fn f(w:&W,i:usize){g(||w.v[i] as u32)}", null);
+    capture.row("fn f(w:&W,i:usize){g(||w.v[i])}", true);
+    capture.row("fn f(v:V<u8>,i:usize)->u8{let h=|i|{let n=v[i]; v[i]}; h(i)}", null);
+    capture.row("fn f(v:V<u8>,i:bool)->u8{let h=|i|v[i]; h(i)}", .unsatisfied_bound);
+    try capture.end();
+}
+
+test "rust.types an impl's value for an associated type answers before what the trait declares of it" {
+    var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} struct A; struct B; struct C; trait Ad<R>{type O;} impl Ad<A> for A{type O=B;} impl Ad<A> for B{type O=C;} trait S{type P;} impl S for A{type P=u8;} impl S for B{type P=u8;} impl S for C{type P=u8;} trait M:Z{type C:Ad<Self,O=Self::U>; type U:S;} impl<T:Ad<A>> M for T where T::O:S+Ad<T>,<T::O as Ad<T>>::O:S{type C=T::O; type U=<Self::C as Ad<T>>::O;} trait K{} impl K for u8{} fn k<T:K>(){}" };
+    t.row("fn f(){k::<<<A as M>::U as S>::P>()}", null);
+    t.row("fn f(x:<A as M>::U)->C{x}", null);
+    t.row("fn f(x:<A as M>::U)->B{x}", .mismatched_types);
+    t.row("fn f<T:M>(x:<T::C as Ad<T>>::O)->T::U{x}", null);
+    t.row("fn f<T:M>(x:<T::C as Ad<T>>::O)->T::C{x}", .mismatched_types);
+    try t.end();
+}
+
+// rustc says the same of each: a block ends its tail's temporaries where the edition that wrote it does.
+test "rust.flow a macro's block keeps the edition of the crate that wrote the macro" {
+    const dep = "#[lang=\"sized\"] pub trait Sized{} #[lang=\"copy\"] pub trait Copy{} impl Copy for i32{} #[macro_export] macro_rules! tail{($x:expr)=>{{let n=1; pass(&$x)}}} #[macro_export] macro_rules! same{($x:expr)=>{$x}}";
+    const own = " fn made()->i32{1} fn pass(x:&i32)->&i32{x} fn take(x:&i32)->i32{1}";
+    inline for (.{ .{ "fn f()->i32{take(dep::tail!(made()))}", true }, .{ "fn f()->i32{take(dep::same!({let n=1; pass(&made())}))}", false }, .{ "macro_rules! mine{($x:expr)=>{{let n=1; pass(&$x)}}} fn f()->i32{take(mine!(made()))}", false } }) |row|
+        try std.testing.expectEqual(row[1], try acceptsFrom(dep, row[0] ++ own));
 }

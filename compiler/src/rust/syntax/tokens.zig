@@ -50,6 +50,10 @@ pub const Tokens = struct {
         spacing: Spacing = .alone,
         /// Invisible group required during matching but transparent in parsed output.
         forward_only: bool = false,
+        /// A `$crate`. A matcher does not take a written `crate` for it.
+        dollar: bool = false,
+        /// A `<` in a captured path or type, which starts arguments without a `::` before it, in an expression too.
+        arguments: bool = false,
     };
 
     pub fn context(self: *const Tokens, token: u32) ids.Context {

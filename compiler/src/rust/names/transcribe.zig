@@ -156,6 +156,7 @@ const State = struct {
                 .kw_crate => {
                     var origin = try s.mark(i);
                     origin.context = s.marks.dollar_crate;
+                    origin.dollar = true;
                     try s.append(.kw_crate, s.template.tokens.text[i], origin);
                 },
                 .l_brace => {
@@ -177,7 +178,7 @@ const State = struct {
                     const n = try s.iterations(i + 1, close, depth);
                     switch (tags[op]) {
                         .plus => if (n == 0) return error.InconsistentRepetition,
-                        .question => if (sep != op or n > 1) return error.InconsistentRepetition,
+                        .question => if (sep != op) return error.InconsistentRepetition,
                         .star => {},
                         else => return error.InvalidTemplate,
                     }
@@ -223,12 +224,14 @@ const State = struct {
         }
         // A tt capture can relay a nonterminal through arbitrarily many calls.
         // Only the final syntax consumer can discard its forwarding delimiters.
-        const grouped = grouping == .syntax or (grouping == .forward and forwarded);
+        // A statement keeps its group: no `;` has to follow it.
+        const grouped = grouping == .syntax or (grouping == .forward and (forwarded or f.kind == .stmt));
         var marker = try s.mark(i);
         marker.forward_only = grouping == .forward;
         if (grouped) try s.append(.open_none, .empty, marker);
         var k = start;
         var opaque_until: u32 = 0;
+        var enclosed: u32 = 0;
         while (k < end) : (k += 1) {
             const tags = s.input.tokens.tags;
             if (k >= opaque_until and k > start and tags[k - 1] == .bang and (tags[k] == .l_paren or tags[k] == .l_brace or tags[k] == .l_bracket)) opaque_until = s.input.mate[k];
@@ -241,6 +244,12 @@ const State = struct {
                 continue;
             }
             var origin = s.input.origin(k);
+            // Inside of delimiters `<` can compare.
+            if ((f.kind == .path or f.kind == .ty) and k >= enclosed) switch (tags[k]) {
+                .l_paren, .l_brace, .l_bracket => enclosed = s.input.mate[k],
+                .lt, .shl => origin.arguments = origin.arguments or (k > start and tt.ident(tags[k - 1])),
+                else => {},
+            };
             if (f.kind != .tt and k + 1 == end) origin.spacing = if (f.kind == .ident) .captured else .alone;
             try s.append(s.input.tokens.tags[k], s.input.tokens.text[k], origin);
         }

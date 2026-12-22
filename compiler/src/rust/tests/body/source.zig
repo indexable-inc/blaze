@@ -69,6 +69,10 @@ test "rust.body source to erased columns and rustc UI codes" {
         .{ "fn f(a:&[u8;2],b:&[u8;3]){let _: &[&[u8]]=&[a,b];}", null },
         .{ "fn f()->[u8;6]{macro_rules! a{($n:expr)=>{[1;$n*2]}} a!(3)}", null },
         .{ "fn f()->[u8;2]{macro_rules! a{()=>{[1;3]}} a!()}", .mismatched_types },
+        // A captured statement keeps its value: at the end it is the block's, and before that it must be ().
+        .{ "fn f()->u8{macro_rules! t{($s:stmt)=>{{$s}}} macro_rules! one{()=>{7}} t!(one!())}", null },
+        .{ "fn f(){macro_rules! m{($s:stmt)=>{$s;}} m!(g());} fn g(){}", null },
+        .{ "fn f(){macro_rules! m{($s:stmt)=>{$s;}} m!(g());} fn g()->u8{1}", .mismatched_types },
         .{ "fn f(x:bool)->u8{let g:_=if x {a}else{b};g()}fn a()->u8{1}fn b()->u8{2}", null },
         .{ "fn f(x:bool)->u8{let g=if x {|n:u8|n} else {|n:u8|n+1};g(5)}", null },
         .{ "fn f(x:u8)->u8{let g=[a,|n:u8|n+1];g[0](x)} fn a(n:u8)->u8{n}", null },
@@ -367,6 +371,10 @@ test "rust.body expanded functions use item signatures" {
             \\impl<T:'static> Lasting for T {}
             \\fn lasting<T:Lasting>(x:T)->T { x }
             \\fn lasts()->u32 { lasting(1u32) }
+            \\trait Seg {}
+            \\impl Seg for usize {}
+            \\impl<T:?S+Seg> Seg for &T {}
+            \\fn segments(a:&usize)->[&dyn Seg;2] { [a,&7] }
             ;
         }
     };
@@ -411,5 +419,5 @@ test "rust.body expanded functions use item signatures" {
         try std.testing.expectEqual(0, result.faults.len);
         checked += 1;
     }
-    try std.testing.expectEqual(56, checked);
+    try std.testing.expectEqual(57, checked);
 }

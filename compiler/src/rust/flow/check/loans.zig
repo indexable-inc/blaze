@@ -198,6 +198,8 @@ fn Analysis(comptime Q: type) type {
         queued: []bool = &.{},
         span: usize = 0,
         promised: []u64 = &.{},
+        /// What the arguments of each projection hold, by its rigid node.
+        named: []std.ArrayList(Part) = &.{},
         fault: ?Fault = null,
 
         // Which loans hold where. A slot is a local that can be used, or one that can be ended.
@@ -206,6 +208,8 @@ fn Analysis(comptime Q: type) type {
         nodes: std.ArrayList(Node) = .empty,
         used: []u32 = &.{},
         dropped: []u32 = &.{},
+        /// What the end of each dropped local looks at.
+        ended: std.AutoArrayHashMapUnmanaged(g.Local, []const T) = .empty,
         /// Drop slots start here.
         drops: u32 = 0,
         /// The slots live at the start of each block.
@@ -602,6 +606,14 @@ fn Analysis(comptime Q: type) type {
                 const to = index.get(e.to) orelse continue;
                 if (from != n) s.promise(to)[from / 64] |= @as(u64, 1) << @truncate(from);
             }
+            var named_at: IdMap(Node, usize) = .empty;
+            s.named = try s.a.alloc(std.ArrayList(Part), n);
+            for (s.c.rigid.items, s.named, 0..) |r, *part, i| {
+                part.* = .empty;
+                if (r.args) |args| try named_at.put(s.a, args, i);
+            }
+            if (named_at.count() != 0) for (s.c.hard.items) |e| if (named_at.get(e.to)) |i|
+                try s.named[i].append(s.a, if (index.get(e.from)) |k| .{ .rigid = k } else .{ .node = e.from });
             // Whatever outlives 'static outlives everything.
             for (0..2) |_| {
                 for (0..n) |k| for (0..n + 1) |i| if (s.promise(i)[k / 64] >> @truncate(k) & 1 != 0) {
@@ -637,20 +649,40 @@ fn Analysis(comptime Q: type) type {
             }
             return null;
         }
+        const Part = union(enum) { rigid: usize, node: Node };
         fn promise(s: *S, i: usize) []u64 {
             return s.promised[i * s.span ..][0..s.span];
         }
 
         /// Whether rigid `j` outlives rigid `i`: by a promise, or because all
         /// that the arguments of a projection hold does.
-        fn outlives(s: *S, j: usize, i: usize, above: usize) bool {
+        fn outlives(s: *S, j: usize, i: usize, above: usize) error{OutOfMemory}!bool {
             if (s.promise(i)[j / 64] >> @truncate(j) & 1 != 0) return true;
             if (above == 8) return false;
-            const got = s.set(s.c.rigid.items[j].args orelse return false);
+            if (s.c.rigid.items[j].args == null) return false;
+            for (s.named[j].items) |part| if (!switch (part) {
+                .rigid => |k| k == s.c.rigid.items.len or try s.outlives(k, i, above + 1),
+                .node => |n| try s.contents(n, j, i, above) or try s.sameAs(n, i, above),
+            }) return false;
+            return true;
+        }
+        /// Whether `n` is one of the caller's lifetimes, and that one outlives rigid `i`. What must
+        /// outlive it also reaches it, the projection that holds it included, so `contents` cannot tell.
+        fn sameAs(s: *S, n: Node, i: usize, above: usize) error{OutOfMemory}!bool {
+            const got = s.set(n);
+            for (s.c.rigid.items, s.loans.items.len.., 0..) |r, bit, k| {
+                if (r.subject != null or r.args != null or r.placeholder or got[bit / 64] >> @truncate(bit) & 1 == 0) continue;
+                if (try s.outlives(k, i, above + 1) and try s.proven(n, r.node) != null) return true;
+            }
+            return false;
+        }
+        /// Whether all that reaches `n` outlives rigid `i`. That `j` does is what is asked.
+        fn contents(s: *S, n: Node, j: usize, i: usize, above: usize) error{OutOfMemory}!bool {
+            const got = s.set(n);
             const loans = s.loans.items.len;
             for (0..loans + s.c.rigid.items.len) |bit| {
                 if (got[bit / 64] >> @truncate(bit) & 1 == 0) continue;
-                if (bit < loans or bit == loans + j or !s.outlives(bit - loans, i, above + 1)) return false;
+                if (bit < loans or bit == loans + j or !try s.outlives(bit - loans, i, above + 1)) return false;
             }
             return true;
         }
@@ -668,11 +700,11 @@ fn Analysis(comptime Q: type) type {
             // Only this closure knows `to`, a lifetime of one call. Whatever the body around it can
             // name and is known to outlive `to` is enough: each shortest one.
             var any = false;
-            for (rigid, 0..) |_, i| if (i != to and s.outlives(i, to, 0)) {
+            for (rigid, 0..) |_, i| if (i != to and try s.outlives(i, to, 0)) {
                 const y = s.outside(i) orelse continue;
                 for (rigid, 0..) |_, k| {
                     if (k == i or k == to or s.outside(k) == null) continue;
-                    if (s.outlives(i, k, 0) and s.outlives(k, to, 0) and (k < i or !s.outlives(k, i, 0))) break;
+                    if (try s.outlives(i, k, 0) and try s.outlives(k, to, 0) and (k < i or !try s.outlives(k, i, 0))) break;
                 } else {
                     try s.needs.put(s.a, .{ .from = x, .to = y, .guess = !sure }, {});
                     any = true;
@@ -693,13 +725,13 @@ fn Analysis(comptime Q: type) type {
 
         /// Whether a type outlives a lifetime because it outlives another that has to: `got` holds
         /// that one too, so it is checked on its own. Never the other way, or two could excuse each other.
-        fn follows(s: *S, j: usize, got: []const u64) bool {
+        fn follows(s: *S, j: usize, got: []const u64) !bool {
             const rigid = s.c.rigid.items;
             if (rigid[j].subject == null) return false;
             const loans = s.loans.items.len;
             for (rigid, 0..) |r, k| {
                 const bit = loans + k;
-                if (r.subject == null and got[bit / 64] >> @truncate(bit) & 1 != 0 and s.outlives(j, k, 0)) return true;
+                if (r.subject == null and got[bit / 64] >> @truncate(bit) & 1 != 0 and try s.outlives(j, k, 0)) return true;
             }
             return false;
         }
@@ -713,8 +745,8 @@ fn Analysis(comptime Q: type) type {
                 for (0..rigid.len) |j| {
                     const bit = loans + j;
                     if (got[bit / 64] >> @truncate(bit) & 1 == 0) continue;
-                    if (s.outlives(j, i, 0)) continue;
-                    if (s.follows(j, got)) continue;
+                    if (try s.outlives(j, i, 0)) continue;
+                    if (try s.follows(j, got)) continue;
                     if (try s.owe(j, i)) continue;
                     const to: constrain.Rigid = if (i == rigid.len) .{ .node = constrain.static } else rigid[i];
                     if (!rigid[j].placeholder and !to.placeholder) try s.blame(if (rigid[j].thread) .thread_borrow else .lifetime, rigid[j].node, to.node);
@@ -754,7 +786,7 @@ fn Analysis(comptime Q: type) type {
                 } else if (x.from[i] == constrain.static) rigid.len else continue;
                 for (0..rigid.len) |j| {
                     const bit = loans + j;
-                    if (got[bit / 64] >> @truncate(bit) & 1 == 0 or s.outlives(j, to, 0)) continue;
+                    if (got[bit / 64] >> @truncate(bit) & 1 == 0 or try s.outlives(j, to, 0)) continue;
                     worst = j;
                     continue :next;
                 }
@@ -766,6 +798,16 @@ fn Analysis(comptime Q: type) type {
 
         // Where each local is live.
 
+        fn ends(s: *S) !void {
+            if (s.loans.items.len == 0) return;
+            for (s.events.items) |ev| if (ev.access == .drop and ev.owned) {
+                const entry = try s.ended.getOrPut(s.a, ev.local);
+                if (entry.found_existing) continue;
+                var seen: std.ArrayList(T) = .empty;
+                try reach.local(&s.c, s.c.locals[@backingInt(ev.local)], &seen);
+                entry.value_ptr.* = seen.items;
+            };
+        }
         fn arrange(s: *S) !void {
             s.words = (s.loans.items.len + 63) / 64;
             const n = s.b.locals.len;
@@ -780,18 +822,12 @@ fn Analysis(comptime Q: type) type {
                 try s.slot(&s.used[l], @fromBackingInt(@as(u32, @intCast(l))), from);
             }
             s.drops = @intCast(s.slots.items.len);
-            const asked = try s.a.alloc(bool, n);
-            @memset(asked, false);
-            for (s.events.items) |ev| if (ev.access == .drop and ev.owned) {
-                const l = @backingInt(ev.local);
-                if (asked[l] or s.used[l] == none) continue;
-                asked[l] = true;
-                var seen: std.ArrayList(T) = .empty;
-                try reach.local(&s.c, s.c.locals[l], &seen);
+            for (s.ended.keys(), s.ended.values()) |l, seen| {
+                if (s.used[@backingInt(l)] == none) continue;
                 const from = s.nodes.items.len;
-                for (seen.items) |t| for (try s.c.live(t)) |p| try s.nodes.append(s.a, p.node);
-                try s.slot(&s.dropped[l], ev.local, from);
-            };
+                for (seen) |t| for (try s.c.live(t)) |p| try s.nodes.append(s.a, p.node);
+                try s.slot(&s.dropped[@backingInt(l)], l, from);
+            }
             const states = try std.math.mul(usize, s.blocks.len, 2 * s.words + s.slots.items.len / 64 + 1);
             if (states > 1 << 23 or try std.math.mul(usize, s.slots.items.len, s.words) > 1 << 23) return error.GapLoanCount;
 
@@ -1305,6 +1341,7 @@ fn Analysis(comptime Q: type) type {
                 block.end = @intCast(s.events.items.len);
                 block.edges_end = @intCast(s.edges.items.len);
             }
+            try s.ends();
             try s.prepare();
             try s.promises();
             var proof: Proof = .{};
@@ -1354,7 +1391,7 @@ pub fn prove(a: A, types: ty.Types, q: anytype, cache: *solve.Cache, b: *const g
         .q = q,
         .b = b,
         .shapes = .{ .a = a, .ts = ts, .b = b },
-        .c = .{ .a = a, .ts = ts, .q = q, .cache = cache, .b = b, .at = b.blocks[0].origin, .args = facts.args, .coroutine = if (facts.coroutine) |c| c.ty else null, .guarded = facts.guarded.count() != 0, .paid = facts.paid, .needs = facts.needs, .table = .init(a, ts) },
+        .c = .{ .a = a, .ts = ts, .q = q, .cache = cache, .b = b, .at = b.blocks[0].origin, .args = facts.args, .coroutine = if (facts.coroutine) |c| c.ty else null, .guarded = facts.guarded.count() != 0, .paid = facts.paid, .thorough = facts.thorough, .needs = facts.needs, .table = .init(a, ts) },
         .movable = if (facts.coroutine) |c| c.kind == .gen else false,
         .blocks = blocks,
         .at = b.blocks[0].origin,

@@ -71,10 +71,49 @@ test "rust.flow temporaries of a block tail end where the edition says" {
         .{ "fn go(l:*mut i32,c:bool){let _a=D(l,1); if let E::Two(..)=(if c {E::Two(D(l,2),D(l,3))} else {E::One(D(l,4))}) {peek(&D(l,5));} else {peek(&D(l,6));} peek(&D(l,7));}", .{ 6471, 52371, 4671, 52371 } },
         .{ "fn go(l:*mut i32,c:bool){let _a=D(l,1); let x=if let 8=peek(&D(l,2)) {if c {peek(&D(l,3))} else {4}} else {5}; peek(&D(l,6));}", .{ 261, 3261, 261, 3261 } },
         .{ "fn go(l:*mut i32,c:bool){let _a=D(l,1); if let 9=peek(&D(l,2)) {} else if let 8=peek(&D(l,3)) {if c {return;} peek(&D(l,4));}}", .{ 4312, 312, 2431, 231 } },
+        .{ "fn go(l:*mut i32,c:bool){inner(l,c);} fn inner(l:*mut i32,c:bool)->i32{let _a=D(l,1); two(D(l,2),peek(&D(l,3))+if c {return 5} else {4})} fn two(_:D,n:i32)->i32{n}", .{ 213, 213, 231, 321 } },
     }) |row| {
         inline for (.{ skip, run, skip, run }, [_]@import("../../ids.zig").Edition{ .rust2021, .rust2021, .rust2024, .rust2024 }, row[1]) |end, edition, expected| rows.check(@import("../programs.zig").expectSourceIn(edition, traits ++ row[0] ++ end, expected));
     }
     try rows.end();
+}
+
+// The drops of rustc with the macros in a crate of one edition and the calls in a crate of the other.
+test "rust.flow a block follows the edition of the macro that wrote it" {
+    const Edition = @import("../../ids.zig").Edition;
+    const macros =
+        \\#[lang="sized"] pub trait Sized {} #[lang="copy"] pub trait Copy {} #[lang="drop"] pub trait Drop {fn drop(&mut self);} #[lang="drop_glue"] fn drop_glue<T>(_: &mut T) {}
+        \\pub struct D(pub *mut i32,pub i32); impl Drop for D{fn drop(&mut self){unsafe{*self.0=*self.0*10+self.1;}}} pub fn peek(_:&D)->i32{8}
+        \\#[macro_export] macro_rules! tail{($a:expr,$b:expr)=>{{let _a=$a; $b}}}
+        \\#[macro_export] macro_rules! when{($a:expr,$b:expr,$c:expr)=>{if let 9=$a {$b} else {$c}}}
+        \\#[macro_export] macro_rules! pass{($($t:tt)*)=>{$($t)*}}
+    ;
+    const end = " #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{let mut n=0; go(&mut n); n}";
+    var rows: @import("../programs.zig").Rows = .{};
+    inline for (.{
+        .{ "fn go(l:*mut i32){let x=dep::tail!(D(l,1),peek(&D(l,2))); unsafe{*l=*l*10+x;}}", .{ 128, 128, 218, 218 } },
+        .{ "fn go(l:*mut i32){let x=dep::pass!({let _a=D(l,1); peek(&D(l,2))}); unsafe{*l=*l*10+x;}}", .{ 128, 218, 128, 218 } },
+        .{ "fn go(l:*mut i32){let _a=D(l,1); dep::when!(peek(&D(l,2)),{peek(&D(l,3));},{peek(&D(l,4));}); peek(&D(l,5));}", .{ 4251, 4251, 2451, 2451 } },
+        .{ "fn go(l:*mut i32){let _a=D(l,1); let x=dep::tail!(D(l,2),{let _b=D(l,3); peek(&D(l,4))}); unsafe{*l=*l*10+x;}}", .{ 32481, 43281, 34281, 43281 } },
+        .{ "fn go(l:*mut i32){inner(l);} fn inner(l:*mut i32)->i32{let _g=D(l,1); dep::tail!(D(l,2),peek(&D(l,3)))}", .{ 213, 231, 321, 321 } },
+    }) |row| {
+        for ([_][2]Edition{ .{ .rust2021, .rust2021 }, .{ .rust2021, .rust2024 }, .{ .rust2024, .rust2021 }, .{ .rust2024, .rust2024 } }, @as([4]i32, row[1])) |editions, expected| rows.check(across(macros, "#![no_main] use dep::{D,peek,Drop}; " ++ row[0] ++ end, editions, expected));
+    }
+    try rows.end();
+}
+fn across(dep: []const u8, src: []const u8, editions: [2]@import("../../ids.zig").Edition, expected: i32) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var s = try @import("../../session.zig").Session.init(a, &.{});
+    var product: @import("../../mono/mod.zig").Product = .{ .cfg = &.{.{ .key = "target_has_atomic", .value = "128" }} };
+    errdefer std.debug.print("{t} {t}: {s} fault {?s}\n", .{ editions[0], editions[1], src, product.fault });
+    const compile = @import("../../compile.zig");
+    const macros = try compile.add(&s, dep, &product, editions[0], &.{});
+    try compile.onTop(a, &s, src, null, &product, editions[1], &.{.{ .name = "dep", .crate = macros }});
+    var code = try @import("../../code/native_test.zig").publish(a, &product.module);
+    defer code.deinit();
+    try std.testing.expectEqual(expected, (try code.getFn(*const fn () callconv(.c) i32, 0))());
 }
 
 // Each number is the order of the drops as rustc runs them, one digit each.

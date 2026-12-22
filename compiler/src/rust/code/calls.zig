@@ -295,10 +295,16 @@ const Out = struct {
         if (o.plan.offset(o.index)) |off| {
             try b.store64(o.args[limit - 1], v, off);
         } else {
-            o.args[o.index] = if (b.insts.items(.ty)[v] == .i1) try b.bitAnd(v, try b.constU64(1)) else if (b.insts.items(.ty)[v].isFloat()) try floats.bits(b, v, .u64) else v;
+            o.args[o.index] = try register(b, v);
         }
     }
 };
+
+/// A value in a whole register. A comparison is one bit, also after a cast to an integer.
+pub fn register(b: *Builder, v: V) !V {
+    const t = b.insts.items(.ty)[v];
+    return if (t == .i1) b.bitAnd(v, try b.constU64(1)) else if (t.isFloat()) floats.bits(b, v, .u64) else v;
+}
 
 // A function item carries its instance in its type, including when flow
 // materializes it into a temporary before applying the coercion.
