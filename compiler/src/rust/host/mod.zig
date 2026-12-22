@@ -18,6 +18,9 @@ pub const Output = struct {
     ordered: []const directives.Directive,
     stderr: S,
     stdout: S,
+    /// The system libraries that are not here, of this script and of those whose metadata it read. When there are
+    /// any, the output is for checking only: nothing that needs it can be linked.
+    without: []const S = &.{},
 
     pub fn metadata(self: Output, a: A) ![]const Env {
         var result: std.ArrayList(Env) = .empty;
@@ -61,11 +64,23 @@ pub const Runner = struct {
     probes: ?probes.Records = null,
     /// What the last program asked it.
     asked: []const probes.Asked = &.{},
+    /// The system libraries that it wanted and that are not here.
+    missing: []const S = &.{},
 
     /// Trusted caller supplies canonical, private roots and a fresh output directory.
     pub fn run(self: *Runner, a: A, image: S, source: S, out: S, env: []const Env) !Output {
         const result = try self.spawn(a, image, source, out, env, .none);
-        return self.parse(a, out, result.stdout, result.stderr);
+        return self.parse(a, out, result.stdout, result.stderr) catch |err| {
+            if (err == error.BuildScriptDiagnostic) try self.lacks(a);
+            return err;
+        };
+    }
+
+    /// A script that failed after `pkg-config` named no library failed for want of it, as far as anyone can say.
+    fn lacks(self: *Runner, a: A) !void {
+        if (self.missing.len == 0) return;
+        self.diagnostic = try std.mem.concat(a, u8, &.{ try std.mem.join(a, ", ", self.missing), ": ", self.diagnostic });
+        return error.MissingSystemLibrary;
     }
 
     pub fn parse(self: *Runner, a: A, out: S, stdout: S, stderr: S) !Output {
@@ -94,6 +109,7 @@ pub const Runner = struct {
         if (builtin.os.tag != .macos and builtin.os.tag != .linux and builtin.os.tag != .windows) return error.HostConfinementUnavailable;
         self.diagnostic = "";
         self.asked = &.{};
+        self.missing = &.{};
         var args: std.ArrayList(S) = .empty;
         for ([_]S{ self.worker, image, source, out }) |path| {
             self.diagnostic = path;
@@ -137,10 +153,13 @@ pub const Runner = struct {
         self.diagnostic = self.worker;
         const launch = if (builtin.os.tag == .linux) @import("spawn.zig").run else std.process.run;
         if (broker) |*b| try b.start();
-        const ran = launch(a, self.io, .{ .argv = args.items, .timeout = timeout, .environ_map = &clean, .stdout_limit = .limited(4 << 20), .stderr_limit = .limited(1 << 20) });
+        const ran = launch(a, self.io, .{ .argv = args.items, .timeout = timeout, .environ_map = &clean, .stdout_limit = .limited(@import("bridge.zig").most_output), .stderr_limit = .limited(1 << 20) });
         if (broker) |*b| {
             b.finish();
             self.asked = try a.dupe(probes.Asked, b.asked.items);
+            const missing = try a.alloc(S, b.missing.items.len);
+            for (missing, b.missing.items) |*to, name| to.* = try a.dupe(u8, name);
+            self.missing = missing;
             if (b.failed) |err| {
                 self.diagnostic = try a.dupe(u8, b.why);
                 return err;
@@ -154,10 +173,13 @@ pub const Runner = struct {
         // A script such as those of system-deps names the reason on its last directive.
         self.diagnostic = if (std.mem.trim(u8, result.stderr, " \n").len != 0) result.stderr else result.stdout;
         if (std.mem.trim(u8, self.diagnostic, " \n").len == 0) self.diagnostic = switch (result.term) {
-            .exited => |code| try std.fmt.allocPrint(a, "it said nothing and ended with status {d}{s}", .{ code, if (code > 128) ", which is 128 and a signal" else "" }),
+            .exited => |code| try std.fmt.allocPrint(a, "it said nothing and ended with status {d}", .{code}),
             else => "",
         };
-        try ended(result.term);
+        ended(result.term) catch |err| {
+            if (err == error.HostGuestFailed) try self.lacks(a);
+            return err;
+        };
         return result;
     }
 
@@ -167,7 +189,7 @@ pub const Runner = struct {
             .exited => |code| switch (code) {
                 0 => {},
                 71 => return error.HostSupervisorFailed,
-                73 => return error.HostWallTimeExceeded,
+                73 => return error.HostTimeExceeded,
                 74 => return error.HostMemoryExceeded,
                 // Other work on this machine left no room for the guest's probes. A later run can succeed.
                 75 => return error.HostMachineBusy,
@@ -235,7 +257,11 @@ pub const Cache = @import("cache.zig").Cache;
 pub const Image = @import("cache.zig").Image;
 pub const tool_broker = @import("tool_broker.zig");
 pub const probes = @import("probes.zig");
+pub const libraries = @import("libraries.zig");
+pub const undecided = @import("undecided.zig");
 test {
+    _ = undecided;
+    _ = libraries;
     _ = tool_broker;
     _ = probes;
 }

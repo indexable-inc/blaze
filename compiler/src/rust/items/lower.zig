@@ -175,7 +175,7 @@ pub fn lower(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
         .ty_never => return .never,
         .ty_infer => return c.hole(q, d, .ty),
         .ty_impl => {
-            const target = q.find(d, n) orelse return q.fail(d, "unindexed impl Trait");
+            const target = q.find(d, n) orelse return q.fail(d, "E0562");
             return switch (q.kind(target)) {
                 .param_impl => q.param(target),
                 .opaque_type => blk: {

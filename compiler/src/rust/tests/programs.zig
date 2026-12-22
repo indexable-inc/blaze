@@ -244,11 +244,14 @@ test "rust.code a framework import reaches the library its block names" {
     inline for (.{
         .{ "#[link(name=\"CoreFoundation\", kind=\"framework\")]", null },
         .{ "#[link(kind=\"framework\", name=\"CoreFoundation\",)]", null },
-        .{ "#[link(name=\"z\", modifiers=\"+verbatim\")]", error.GapLinkedLibrary },
+        .{ "#[link(name=\"z\", modifiers=\"+verbatim\")]", "z" },
         .{ "#[link(name=\"c\")] #[link(name=\"CoreFoundation\", kind=\"framework\")]", null },
-        .{ "#[link(name=\"nowhere\")]", error.GapLinkedLibrary },
-        .{ "#[link(name=\"z\")] #[link(name=\"objc\", kind=\"dylib\")]", error.GapLinkedLibrary },
-        .{ "#[link(name=\"CoreFoundation\", kind=\"static\")]", error.GapLinkedLibrary },
+        .{ "#[link(name=\"nowhere\")]", "nowhere" },
+        .{ "#[link(name=\"nowhere\", kind=\"static\")]", "nowhere" },
+        .{ "#[link(wasm_import_module=\"env\")] #[link(name=\"CoreFoundation\", kind=\"framework\")]", null },
+        .{ "#[link(name=\"z\")] #[link(name=\"objc\", kind=\"dylib\")]", "libz.1.dylib or libobjc.A.dylib" },
+        .{ "#[link(name=\"CoreFoundation\", kind=\"static\")]", "CoreFoundation" },
+        .{ "#[link(name=\"z\", kind=\"own\")]", error.GapLinkedLibrary },
         .{ "#[link(kind=\"framework\")]", error.GapLinkedLibrary },
     }) |case| {
         var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -257,11 +260,21 @@ test "rust.code a framework import reaches the library its block names" {
         var out: mono.Product = .{};
         errdefer std.debug.print("{s}: {?s}\n", .{ case[0], out.fault });
         const answer = compile.single(a, head ++ case[0] ++ tail, null, &out);
-        if (@as(?anyerror, case[1])) |fault| {
-            try t.expectError(fault, answer);
+        if (@TypeOf(case[1]) == @TypeOf(error.GapLinkedLibrary)) {
+            try t.expectError(case[1], answer);
             continue;
         }
         try answer;
+        const missing = try @import("../mono/linked.zig").unlinked(out.module.extern_syms.items);
+        if (@as(?[]const u8, case[1])) |library| {
+            // It has code, and no image.
+            try t.expectEqualStrings(library, missing.?.library.?);
+            try t.expectEqualStrings("CFStringConvertEncodingToWindowsCodepage", missing.?.name);
+            var code = try @import("../../codegen/aarch64.zig").compileForTest(a, &out.module);
+            try t.expectError(error.UnresolvedExternSymbol, @import("../../codegen/jit.zig").JitArena.load(a, &code));
+            continue;
+        }
+        try t.expectEqual(null, missing);
         try t.expectEqualStrings("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation!CFStringConvertEncodingToWindowsCodepage", out.module.extern_syms.items[0]);
         var code = try @import("../../codegen/aarch64.zig").compileForTest(a, &out.module);
         var image = try @import("../../codegen/jit.zig").JitArena.load(a, &code);
@@ -294,5 +307,41 @@ test "rust.code a library that a block names is loaded by its own path" {
         defer image.deinit();
         const run = try image.getFn(*const fn () callconv(.c) i32, out.entry);
         try t.expectEqual(37, run());
+    }
+}
+
+test "rust.code statics lie in the sections they name, and start functions run before main" {
+    if (@import("builtin").os.tag != .macos or @import("builtin").cpu.arch != .aarch64) return error.SkipZigTest;
+    const t = std.testing;
+    const start = mono.fixture[0..comptime std.mem.indexOf(u8, mono.fixture, "fn leaf").?];
+    const main = " #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32 { unsafe { run() } }";
+    const list = "#[used] #[unsafe(link_section=\"__DATA,__list\")] static ";
+    const bounds = " unsafe extern \"C\" { #[link_name=\"\\x01section$start$__DATA$__list\"] static FIRST: i32; #[link_name=\"\\x01section$end$__DATA$__list\"] static LAST: i32; } ";
+    inline for (.{
+        // Nothing names either static or the functions.
+        .{ "static mut N: i32 = 1; const _: () = { #[used] #[unsafe(link_section=\"__DATA,__mod_init_func,mod_init_funcs\")] static A: extern \"C\" fn() = { extern \"C\" fn a() { unsafe { N = N * 10; } } a }; }; #[used] #[link_section=\"__DATA,__mod_init_func\"] static B: fn() = b; fn b() { unsafe { N = N + 5; } } unsafe fn run()->i32{N}", 15, null },
+        .{ list ++ "A: i32 = 5; static OTHER: i32 = 100; const _: () = { " ++ list ++ "B: i32 = 32; };" ++ bounds ++ "unsafe fn run()->i32{ let p = &raw const FIRST; let q = &raw const LAST; if q as usize - p as usize == 8 { *p + *((p as usize + 4) as *const i32) } else { OTHER } }", 37, null },
+        .{ bounds ++ "unsafe fn run()->i32{ (&raw const LAST as usize - &raw const FIRST as usize) as i32 }", 0, null },
+        .{ "#[used] #[unsafe(link_section=\"__TEXT,__words\")] static A: (i32, i32) = (30, 7); unsafe fn run()->i32{ A.0 + A.1 }", 37, null },
+        .{ "#[used] #[unsafe(link_section=\"__TEXT,__words\")] static A: &i32 = &7; unsafe fn run()->i32{ 0 }", 0, error.GapLinkSection },
+        .{ "#[used] #[unsafe(link_section=\"__DATA,__mod_term_func\")] static A: fn() = a; fn a() {} unsafe fn run()->i32{ 0 }", 0, error.GapLinkSection },
+        .{ "#[unsafe(link_section=\"__DATA,__code\")] fn a() {} unsafe fn run()->i32{ a(); 0 }", 0, error.GapLinkSection },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var out: mono.Product = .{};
+        errdefer std.debug.print("{s}: {?s}\n", .{ case[0], out.fault });
+        const answer = compile.single(a, start ++ case[0] ++ main, null, &out);
+        if (@as(?anyerror, case[2])) |fault| {
+            try t.expectError(fault, answer);
+            continue;
+        }
+        try answer;
+        var code = try @import("../../codegen/aarch64.zig").compileForTest(a, &out.module);
+        var image = try @import("../../codegen/jit.zig").JitArena.load(a, &code);
+        defer image.deinit();
+        const run = try image.getFn(*const fn (i32, [*]const ?[*:0]const u8) callconv(.c) i32, out.entry);
+        try t.expectEqual(case[1], run(1, &.{ "x", null }));
     }
 }

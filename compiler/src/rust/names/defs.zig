@@ -155,12 +155,14 @@ pub const Code = enum {
     compile_error,
     /// Syntax that this edition has only behind a feature. `text` names the feature.
     feature_gate,
+    /// The crate asks for what its build script makes only with a system library that is not here. `text` names the library.
+    missing_library,
     /// Valid Rust that blaze does not handle yet. `text` names the construct.
     gap,
 
     pub fn state(code: Code) @import("../state.zig").State {
         return switch (code) {
-            .gap => .gap,
+            .gap, .missing_library => .gap,
             .syntax, .unresolved_import, .unresolved_path, .unresolved_macro, .no_rule_matched, .ambiguous, .private, .duplicate, .missing_file, .recursion_limit, .invalid_attribute, .compile_error, .feature_gate => .wrong,
         };
     }

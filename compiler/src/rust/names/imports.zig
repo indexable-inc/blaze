@@ -52,7 +52,7 @@ const Module = struct {
     globs: List(u32) = .empty,
 };
 const Prim = @import("defs.zig").Prim;
-const Binding = struct {
+pub const Binding = struct {
     fn res(b: Binding) defs.Res {
         if (b.primitive) |p| return .{ .prim = p };
         return .{ .def = b.def };
@@ -85,6 +85,8 @@ const Pending = struct {
     queued: bool = false,
 };
 const Event = union(enum) { check: u32, change: Key };
+/// How a macro is called. A name that is one word skips the macros of the other sort.
+pub const Sort = enum { call, attribute };
 const Search = struct {
     anchor: ?Def = null,
     scope: Def,
@@ -92,6 +94,7 @@ const Search = struct {
     global: bool,
     ns: Ns,
     use: ?u32 = null,
+    sort: ?Sort = null,
 };
 const Answer = struct {
     binding: ?Binding = null,
@@ -112,6 +115,8 @@ pub const Table = struct {
     prelude: ?Def = null,
     macro_prelude: ?Def = null,
     macro_imports: Map(Symbol, Def) = .empty,
+    /// Without a row: a macro of the compiler, which says its sort itself.
+    sorts: Map(Def, Sort) = .empty,
     dependencies: Map(ids.Crate, *const Table) = .empty,
     faults: List(defs.Fault) = .empty,
     modules: Map(Def, Module) = .empty,
@@ -235,6 +240,12 @@ pub const Table = struct {
         try t.enqueue(id);
     }
 
+    /// A macro in textual order in front of the import became known after it was read.
+    pub fn emitted(t: *Table, id: u32, textual: Binding) !void {
+        t.uses.items[id].use.textual = textual;
+        try t.enqueue(id);
+    }
+
     fn enqueue(t: *Table, id: u32) !void {
         if (t.uses.items[id].queued) return;
         t.uses.items[id].queued = true;
@@ -252,7 +263,7 @@ pub const Table = struct {
         return false;
     }
 
-    fn wider(t: *const Table, a: Vis, b: Vis) bool {
+    pub fn wider(t: *const Table, a: Vis, b: Vis) bool {
         return a == .public or (b == .restricted and t.visible(a, b.restricted));
     }
 
@@ -371,6 +382,13 @@ pub const Table = struct {
         return t.winner(key);
     }
 
+    fn fits(t: *const Table, q: Search, found: ?Binding) ?Binding {
+        const b = found orelse return null;
+        const sort = q.sort orelse return b;
+        if (q.path.len != 1 or b.problem != null or b.primitive != null or b.def == Def.none) return b;
+        return if ((t.home(b.def).sorts.get(b.def) orelse sort) == sort) b else null;
+    }
+
     fn search(t: *const Table, q: Search) A.Error!Answer {
         if (q.path.len == 0) return .{};
         var i: usize = 0;
@@ -398,27 +416,27 @@ pub const Table = struct {
         while (i < q.path.len) : (i += 1) {
             const ns = if (i + 1 == q.path.len) q.ns else Ns.types;
             var key: Key = .{ .scope = scope, .ns = ns, .name = q.path[i] };
-            var result = try t.read(key, q.use);
+            var result = t.fits(q, try t.read(key, q.use));
             while (result == null and lexical and i == 0) {
                 const m = t.home(key.scope).modules.get(key.scope) orelse break;
                 if (!m.block) break;
                 key.scope = m.parent;
-                result = try t.read(key, q.use);
+                result = t.fits(q, try t.read(key, q.use));
             }
             if (result == null and lexical and i == 0 and ns == .types) {
                 key.scope = .none;
-                result = try t.read(key, q.use);
+                result = t.fits(q, try t.read(key, q.use));
             }
             if (result == null and lexical and i == 0 and ns == .macros and q.use == null) {
-                if (t.macro_imports.get(key.name)) |d| result = .{ .def = d, .vis = .{ .restricted = t.root } };
+                if (t.macro_imports.get(key.name)) |d| result = t.fits(q, .{ .def = d, .vis = .{ .restricted = t.root } });
             }
             if (result == null and lexical and i == 0 and t.prelude != null) {
                 key.scope = t.prelude.?;
-                result = try t.read(key, q.use);
+                result = t.fits(q, try t.read(key, q.use));
             }
             if (result == null and lexical and i == 0 and ns == .macros and t.macro_prelude != null and q.use == null) {
                 key.scope = t.macro_prelude.?;
-                result = try t.read(key, null);
+                result = t.fits(q, try t.read(key, null));
             }
             if (result == null and i == 0 and lexical and ns == .types and q.use != null) {
                 const word = t.symbols.get(first);
@@ -456,6 +474,11 @@ pub const Table = struct {
 
     pub fn resolve(t: *const Table, scope: Def, ns: Ns, path: []const Symbol, global: bool) ?defs.Partial {
         const a = t.query(scope, ns, path, global);
+        return .{ .res = (a.binding orelse return null).res(), .unresolved = a.rest };
+    }
+
+    pub fn macro(t: *const Table, scope: Def, sort: Sort, path: []const Symbol, global: bool) ?defs.Partial {
+        const a = t.search(.{ .scope = scope, .ns = .macros, .path = path, .global = global, .sort = sort }) catch unreachable;
         return .{ .res = (a.binding orelse return null).res(), .unresolved = a.rest };
     }
 
@@ -576,6 +599,7 @@ pub const Table = struct {
         t.externs = try t.externs.clone(keep);
         t.dependencies = try t.dependencies.clone(keep);
         t.macro_imports = try t.macro_imports.clone(keep);
+        t.sorts = try t.sorts.clone(keep);
         t.modules = try t.modules.clone(keep);
         const keys = try keep.alloc(Key, n);
         var used: usize = 0;

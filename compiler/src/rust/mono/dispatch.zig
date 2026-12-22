@@ -555,13 +555,15 @@ pub fn importName(queue: anytype, block: ids.Def, d: ids.Def) ![]const u8 {
     return std.fmt.allocPrint(a, "{s}!{s}", .{ library, name });
 }
 
+/// As the source has it.
+pub fn symbolName(q: *Worker, d: ids.Def) []const u8 {
+    return q.text(q.db.crates[d.crate].metadata.items[d.index].link_name orelse q.name(d));
+}
+
 pub fn linkName(q: *Worker, d: ids.Def) ![]const u8 {
-    const name = q.db.crates[d.crate].metadata.items[d.index].link_name orelse {
-        // An attribute without a string has no name to give.
-        if (has(q, d, "link_name")) return error.GapForeignName;
-        return q.text(q.name(d));
-    };
-    const text = q.text(name);
+    // An attribute without a string has no name to give.
+    if (q.db.crates[d.crate].metadata.items[d.index].link_name == null and has(q, d, "link_name")) return error.GapForeignName;
+    const text = symbolName(q, d);
     if (text.len == 0 or text[0] == 1 or std.mem.findScalar(u8, text, 0) != null) return error.GapForeignName;
     return text;
 }

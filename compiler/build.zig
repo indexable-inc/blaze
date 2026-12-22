@@ -35,6 +35,7 @@ fn buildBlaze(b: *std.Build) void {
         .link_libc = true,
     });
     const exe = b.addExecutable(.{ .name = "blaze", .root_module = main });
+    exe.stack_size = stack_bytes;
     b.installArtifact(exe);
     const run = b.addRunArtifact(exe);
     run.step.dependOn(b.getInstallStep());
@@ -139,6 +140,7 @@ fn buildBlaze(b: *std.Build) void {
             .filters = selected,
             .test_runner = .{ .path = b.path("test_runner.zig"), .mode = .simple },
         });
+        binary.stack_size = stack_bytes;
         const runner = b.addRunArtifact(binary);
         if (correctness) b.step("test-link", "Link the correctness suite without running it").dependOn(&binary.step);
         runner.has_side_effects = true;
@@ -156,13 +158,18 @@ fn buildBlaze(b: *std.Build) void {
     }
 }
 
+/// Of a first thread: src/fast/work_pool.zig says why.
+const stack_bytes = 256 * 1024 * 1024;
+
 fn ladderTool(b: *std.Build, target: std.Build.ResolvedTarget, name: []const u8, optimize: std.builtin.OptimizeMode) *std.Build.Step.Compile {
-    return b.addExecutable(.{ .name = name, .root_module = b.createModule(.{
+    const exe = b.addExecutable(.{ .name = name, .root_module = b.createModule(.{
         .root_source_file = b.path("src/ladder_main.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
     }) });
+    exe.stack_size = stack_bytes;
+    return exe;
 }
 
 /// The same program as ladderTool(.safe), with LLVM at work on all parts at once. See tools/split.
@@ -184,6 +191,7 @@ fn splitLadder(b: *std.Build, target: std.Build.ResolvedTarget, split: *std.Buil
     run.addArgs(&.{ b.fmt("--parts={d}", .{parts}), "--inline=300" });
     const exe = b.addExecutable(.{ .name = "blaze-ladder", .root_module = b.createModule(.{ .target = target, .optimize = .safe, .link_libc = true }) });
     exe.link_gc_sections = true;
+    exe.stack_size = stack_bytes;
     for (0..parts) |i| {
         // The module names the processor's features itself.
         const cc = b.addSystemCommand(&.{ b.graph.zig_exe, "cc", "-O3", "-Wno-override-module", "-target", triple, "-c", "-o" });
