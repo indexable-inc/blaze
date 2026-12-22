@@ -38,7 +38,6 @@ pub const Error = A.Error || error{
     ExpressionSyntax,
     BuiltinExpression,
     BuiltinOperands,
-    StaticAssembly,
     AssemblyConstant,
     AssemblySymbol,
     YeetExpression,
@@ -59,7 +58,7 @@ pub fn lower(a: A, names: anytype, owner: ids.Def, symbols: *Symbols) Error!h.Bo
     const tr = b.tree();
     var params: []P = &.{};
     var deferred: h.Range(h.Stmt) = .{};
-    const n = if (row.kind == .anon_const) place.node else switch (tr.get(place.node)) {
+    const n = if (row.kind == .anon_const or row.kind == .global_asm) place.node else switch (tr.get(place.node)) {
         .item_fn => |x| blk: {
             if (x.flags.is_gen) return error.CoroutineFunction;
             if (x.flags.variadic) return error.VariadicParameter;
@@ -262,6 +261,10 @@ fn Builder(comptime Names: type) type {
             for (segs, 0..) |seg, j| {
                 const suffix = tr.as(.segment, seg).args;
                 if (suffix == .none) continue;
+                if (base == .qualified and j + 1 == x.trait_len) {
+                    base.qualified.args = &(try b.genericArgs(suffix, @intCast(j)))[0];
+                    continue;
+                }
                 if (j + 2 < segs.len) return error.GenericArguments;
                 const owner = j + 1 != segs.len;
                 if (owner and b.generics.len < 2) b.generics = try b.a.alloc(h.Path.Args, 8);

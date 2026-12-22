@@ -82,11 +82,16 @@ pub fn lifetime(q: anytype, d: Def, c: *Context, t: tree.OptToken) Error!ty.Regi
         const text = q.text(name);
         if (std.mem.eql(u8, text, "'static")) return .re_static;
         if (!std.mem.eql(u8, text, "'_")) {
-            for (src.tree.list(c.binder), 0..) |param, i| {
+            var at: ?*const Context = c;
+            var depth: u32 = 0;
+            while (at) |inner| : ({
+                at = inner.around;
+                depth += 1;
+            }) for (src.tree.list(inner.binder), 0..) |param, i| {
                 if (src.tree.tag(param) != .param_lifetime) return q.fail(d, "non-region binder");
                 if (src.tokens.text[@backingInt(src.tree.as(.param_lifetime, param).name)] == name)
-                    return q.types.make(.{ .re_bound = .{ .depth = 0, .index = @intCast(i) } });
-            }
+                    return q.types.make(.{ .re_bound = .{ .depth = depth, .index = @intCast(i) } });
+            };
             var g = c.generics orelse try q.generics(d);
             while (true) {
                 for (g.own, 0..) |p, i| {
@@ -118,9 +123,10 @@ pub fn lifetime(q: anytype, d: Def, c: *Context, t: tree.OptToken) Error!ty.Regi
     }
     if (!c.input) {
         if (c.output) |r| return r;
-        const around = c.around orelse return q.fail(d, "E0106");
+        const around = if (c.shut) null else c.around;
+        if (around == null) return q.fail(d, "E0106");
         // The object's binder lies between this place and the elided region's.
-        return fold.shift(q.types, try lifetime(q, d, around, .none), 1) catch |err| switch (err) {
+        return fold.shift(q.types, try lifetime(q, d, around.?, .none), 1) catch |err| switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             else => q.fail(d, "elided region binder"),
         };

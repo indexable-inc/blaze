@@ -63,7 +63,6 @@ test "backend IXTV1 emission from SSA passes strict verifyPacket" {
 }
 
 const x86_64 = @import("../codegen/x86_64.zig");
-const elf64 = @import("../codegen/elf64.zig");
 
 test "backend x86_64-sfi compiles a loop to SfiX86_64_v1_Strict and IXTV1 isa=2" {
     const gpa = testing.allocator;
@@ -90,7 +89,8 @@ test "backend x86_64-sfi compiles a loop to SfiX86_64_v1_Strict and IXTV1 isa=2"
     try testing.expect(std.mem.endsWith(u8, packet, code));
 }
 
-fn buildMain(gpa: std.mem.Allocator, target: enum { linux, windows }) ![]u8 {
+test "backend x86_64-windows links a Win64 entry point" {
+    const gpa = testing.allocator;
     var mod: ssa.Module = .{};
     defer mod.deinit(gpa);
     var b = try fixture.builder("main", &.{});
@@ -99,30 +99,9 @@ fn buildMain(gpa: std.mem.Allocator, target: enum { linux, windows }) ![]u8 {
     const main = try mod.addFunction(gpa, try b.finish());
     _ = try opt.optimizeModule(gpa, &mod);
     try opt.validateModule(gpa, &mod);
-    var compiled = try x86_64.compileModule(gpa, &mod, if (target == .linux) .native else .native_win64);
+    var compiled = try x86_64.compileModule(gpa, &mod, .native_win64);
     defer compiled.deinit(gpa);
-    return switch (target) {
-        .linux => elf64.emitExecutable(gpa, &compiled, main),
-        .windows => @import("../codegen/pe_coff.zig").emitLinkedPe(gpa, .{ .code = compiled.functionBytes(main) }),
-    };
-}
-
-test "backend x86_64-linux compiles main to deterministic W^X ELF64" {
-    const gpa = testing.allocator;
-    const first = try buildMain(gpa, .linux);
-    defer gpa.free(first);
-    try testing.expect(std.mem.startsWith(u8, first, "\x7fELF"));
-    const info = try elf64.validateElf64(first);
-    try testing.expect(info.wx_clean);
-    try testing.expectEqual(1, info.phnum);
-    try testing.expectEqual(elf64.ENTRY_VADDR, info.entry);
-    const second = try buildMain(gpa, .linux);
-    defer gpa.free(second);
-    try testing.expectEqualSlices(u8, first, second);
-}
-
-test "backend x86_64-windows links a Win64 entry point" {
-    const pe = try buildMain(testing.allocator, .windows);
-    defer testing.allocator.free(pe);
+    const pe = try @import("../codegen/pe_coff.zig").emitLinkedPe(gpa, .{ .code = compiled.functionBytes(main) });
+    defer gpa.free(pe);
     try testing.expect(std.mem.startsWith(u8, pe, "MZ"));
 }

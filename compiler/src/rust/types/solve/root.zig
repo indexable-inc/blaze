@@ -204,7 +204,7 @@ pub fn Solver(comptime Q: type) type {
             s.closure_reads +%= 1;
             return s.table.closures.get(d) orelse try s.q.callable(d);
         }
-        /// What it yields and returns. What it holds while suspended is `s.q.coroutine`'s to say.
+        /// What it yields and returns. What it holds while suspended is `s.q.held`'s to say.
         pub fn coroutine(s: *Self, d: Def) !query.Coroutine {
             s.closure_reads +%= 1;
             return s.table.coroutines.get(d) orelse try s.q.coroutine(d);
@@ -896,7 +896,9 @@ pub fn Solver(comptime Q: type) type {
                 return .{ .value = try ts.make(.{ .tuple = .{ .elems = try ts.list(tys[0 .. tys.len - 1]) } }), .expected = items[1].term() };
             };
             switch (ts.tag(self)) {
-                .alias, .param, .placeholder, .dynamic => return null,
+                .param, .placeholder, .dynamic => return null,
+                // Only an impl for all types fits one, and its own bounds come first, below.
+                .alias => if (ts.get(self).alias.kind != .opaque_ or s.q.langOf(tr) != null) return null,
                 .adt => {},
                 // `n + x` with `x: u32` fits one impl, so a literal's `n` is that u32 and not
                 // the default. The language's own impls for `uN` take `uN` alone.

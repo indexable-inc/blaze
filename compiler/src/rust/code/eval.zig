@@ -149,7 +149,7 @@ pub const Frame = struct {
             var info: [2]layout.Layout = undefined;
             for (fields, 0..) |f, i| {
                 _ = try Int.storage(self.ts, f.term());
-                info[i] = layout.primitive(self.ts.get(self.ts.bare(f.term())).prim);
+                info[i] = try layout.widths.scalar(self.ts, f.term());
             }
             var scratch: [64]u8 align(8) = undefined;
             var stack = std.heap.FixedBufferAllocator.init(&scratch);
@@ -157,7 +157,7 @@ pub const Frame = struct {
             return .{ .size = pair.size, .alignment = pair.alignment, .offsets = .{ @intCast(pair.offsets[0]), @intCast(pair.offsets[1]) } };
         }
         _ = try Int.storage(self.ts, t);
-        const info = layout.primitive(self.ts.get(t).prim);
+        const info = try layout.widths.scalar(self.ts, t);
         return .{ .size = info.size, .alignment = info.alignment };
     }
 
@@ -248,12 +248,13 @@ pub const Frame = struct {
         const int = try Int.storage(self.ts, slot.t);
         const bits = try self.mem.read(slot.address, int.bytes, slot.by(int.bytes));
         try validate(slot.t, bits);
+        if (int.word(bits) != bits) return error.InvalidInteger;
         return bits;
     }
 
     pub fn write(self: *Frame, slot: Slot, bits: u128) !void {
         const int = try Int.storage(self.ts, slot.t);
-        const value = bits & int.mask();
+        const value = int.word(bits);
         try validate(slot.t, value);
         try self.mem.write(slot.address, int.bytes, slot.by(int.bytes), value);
     }
@@ -273,7 +274,7 @@ pub const Frame = struct {
             },
             .constant => |c| {
                 const bits = try constants.bits(self.ts, self.loaded.pool, c);
-                const truncated = bits & (try Int.storage(self.ts, c.ty)).mask();
+                const truncated = (try Int.storage(self.ts, c.ty)).word(bits);
                 try validate(c.ty, truncated);
                 return .{ .bits = truncated, .t = c.ty };
             },
@@ -333,7 +334,9 @@ pub const Frame = struct {
                 }
                 if (Float.of(y.t) != null or Float.of(dst.t) != null) return error.InvalidFloatType;
                 const int = try Int.of(self.ts, x.t);
-                const result = try int.binary(b.op, x.bits, y.bits);
+                // An amount is unsigned at the width of its own type.
+                const right = if (b.op == .shl or b.op == .shr) (try Int.of(self.ts, y.t)).low(y.bits) else y.bits;
+                const result = try int.binary(b.op, x.bits, right);
                 if (kind == .unchecked and result.overflow) return error.UncheckedOverflow;
                 if (kind == .checked) {
                     if (try self.checkedType(dst.t) != x.t) return error.InvalidCheckedType;
@@ -384,7 +387,7 @@ pub const Frame = struct {
                         const from = Float.of(v.t) orelse return error.InvalidFloatType;
                         const to = try Int.of(self.ts, dst.t);
                         if (dst.t == ty.Ty.bool or dst.t == ty.Ty.prim(.char)) return error.InvalidCastTarget;
-                        break :blk try from.toInt(v.bits, to.bytes, to.signed);
+                        break :blk to.clamp(try from.toInt(v.bits, to.bytes, to.signed));
                     },
                     .int_to_float => blk: {
                         const from = try Int.of(self.ts, v.t);
@@ -619,7 +622,7 @@ pub const Frame = struct {
                     const names: ?enums.Enum = if (s.names == .variants) try enums.get(self.table, (try self.place(try enums.subject(self.body, block, s.value))).t) else null;
                     for (try range(graph.Target, self.body.targets, s.targets)) |target| {
                         const value = if (names) |e| try e.value(target.value) else target.value;
-                        if (v.bits == (value & int.mask())) break :blk target.block;
+                        if (v.bits == int.word(value)) break :blk target.block;
                     }
                     break :blk s.otherwise orelse return error.UnreachableExecuted;
                 },
@@ -633,7 +636,7 @@ pub const Frame = struct {
                 .drop => |d| try self.drop(d, bodies, fuel, depth),
                 .unwind_terminate => return error.ConstantAborted,
                 .unwind_resume => return error.GapUnwind,
-                .yield, .false_edge, .false_unwind => return error.NotLowered,
+                .yield, .canceled, .false_edge, .false_unwind => return error.NotLowered,
             };
         }
         return error.EvalLimit;

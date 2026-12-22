@@ -14,6 +14,7 @@ const g = @import("../graph.zig");
 const ty = @import("../../types/ty.zig");
 const Shapes = @import("shapes.zig").Shapes;
 const constrain = @import("constrain.zig");
+const Facts = @import("../build/facts.zig").Facts;
 const reach = @import("reach.zig");
 const solve = @import("../../types/solve/root.zig");
 const fault = @import("../fault.zig");
@@ -47,7 +48,7 @@ const Loan = struct {
     /// The next two-phase loan of the same temporary.
     next: u32 = none,
 };
-const Access = enum { read, peek, move, shared, reserve, exclusive, write, live, dead, drop, use, activate, issue, returned, unwound, suspended };
+const Access = enum { read, peek, length, move, shared, reserve, exclusive, write, live, dead, drop, use, activate, issue, returned, unwound, suspended };
 const Event = struct {
     local: g.Local,
     access: Access,
@@ -73,7 +74,7 @@ const Event = struct {
     }
     fn uses(ev: Event) bool {
         return switch (ev.access) {
-            .read, .peek, .move, .shared, .reserve, .exclusive, .use, .returned => true,
+            .read, .peek, .length, .move, .shared, .reserve, .exclusive, .use, .returned => true,
             .write, .live, .dead, .drop, .activate, .issue, .unwound, .suspended => false,
         };
     }
@@ -88,27 +89,33 @@ const Counts = struct {
     total: u32 = 0,
     exclusive: u32 = 0,
     reserved: u32 = 0,
+    /// Not in `total`.
+    fake: u32 = 0,
 
     fn add(n: *Counts, c: Counts) void {
         n.total += c.total;
         n.exclusive += c.exclusive;
         n.reserved += c.reserved;
+        n.fake += c.fake;
     }
     fn count(c: *Counts, class: Class, plus: bool) void {
         const d: u32 = if (plus) 1 else std.math.maxInt(u32);
-        c.total +%= d;
+        if (class != .fake) c.total +%= d;
         switch (class) {
             .shared => {},
+            .fake => c.fake +%= d,
             .exclusive => c.exclusive +%= d,
             .reserved => c.reserved +%= d,
         }
     }
 };
 /// Until its temporary is used, a two-phase loan only reads.
-const Class = enum { shared, exclusive, reserved };
+/// A fake loan keeps only the value at its own place: it allows any read, a move, which `init`
+/// checks, and a change of a part.
+const Class = enum { shared, exclusive, reserved, fake };
 /// How far below its place an access goes: a write stops at a reference or a
-/// box, the end of a value at a reference that no destructor can use.
-const Depth = enum { deep, shallow, dropped };
+/// box, the end of a value at a reference that no destructor can use, a length at the slice itself.
+const Depth = enum { deep, shallow, dropped, itself };
 const Totals = struct {
     exact: Counts = .{},
     below: std.enums.EnumArray(Depth, Counts) = .initFill(.{}),
@@ -163,6 +170,7 @@ fn Analysis(comptime Q: type) type {
         b: *const g.Body,
         shapes: Shapes,
         c: constrain.Constraints(Q),
+        movable: bool,
         blocks: []Block,
         steps: std.ArrayList(Step) = .empty,
         paths: IdMap(Key, u32) = .empty,
@@ -333,12 +341,13 @@ fn Analysis(comptime Q: type) type {
 
         fn borrow(s: *S, at: usize, dest: g.Place, kind: g.BorrowKind, p: g.Place) !void {
             const to = try s.path(p);
-            _ = try s.append(p, switch (kind) {
-                .shared => .shared,
-                .fake => return error.GapGuardLoan,
-                .two_phase => .reserve,
-                .mutable, .unique_capture => .exclusive,
-            }, to);
+            switch (kind) {
+                .shared => _ = try s.append(p, .shared, to),
+                // Whoever tests the place reads it.
+                .fake => try s.event(p, .use),
+                .two_phase => _ = try s.append(p, .reserve, to),
+                .mutable, .unique_capture => _ = try s.append(p, .exclusive, to),
+            }
             // Below a shared reference nothing can change, and nobody checks a raw pointer.
             var t = s.shapes.local(p.local);
             var free = false;
@@ -380,7 +389,7 @@ fn Analysis(comptime Q: type) type {
                 .size_of, .align_of, .runtime_check, .thread_local => {},
                 .use => |op| try s.read(op),
                 .cast => |v| try s.read(v.value),
-                .unary => |v| try s.read(v.value),
+                .unary => |v| if (v.op == .ptr_metadata and v.value == .copy) try s.touch(v.value.copy, .peek) else try s.read(v.value),
                 .repeat => |v| try s.read(v.value),
                 inline .binary, .checked, .unchecked => |v| {
                     try s.read(v.lhs);
@@ -441,7 +450,11 @@ fn Analysis(comptime Q: type) type {
                         try s.read(v.to);
                         try s.read(v.count);
                     },
-                    .fake_read => |f| try s.event(f.place, .use),
+                    .fake_read => |f| switch (f.cause) {
+                        .indexed => try s.touch(f.place, .length),
+                        .matched_place => try s.touch(f.place, .read),
+                        .match_guard, .guard_binding, .let, .index, .destructure => try s.event(f.place, .use),
+                    },
                     .mention => |p| try s.event(p, .use),
                     .ascribe => {},
                 }
@@ -494,20 +507,12 @@ fn Analysis(comptime Q: type) type {
                     try s.unwind(v.unwind);
                 },
                 .return_ => try s.event(.of(.ret), .returned),
-                .unwind_resume => try s.event(.of(.ret), .unwound),
+                .unwind_resume, .canceled => try s.event(.of(.ret), .unwound),
                 .unwind_terminate, .unreachable_ => {},
                 .yield => |v| {
-                    // The transform stores live locals in the coroutine itself, and
-                    // a scalar cannot take a loan out of it.
-                    switch (v.value) {
-                        .constant => {},
-                        .copy, .move => |p| if (p.path.len != 0) s.refuse(error.GapYieldProjection),
-                    }
-                    const t = try g.operandType(s.ts, s.b.locals, s.b.projections, v.value);
-                    if (t != T.unit and s.ts.tag(t) != .prim) s.refuse(error.GapYieldBorrow);
-                    if (v.resume_arg.path.len != 0) s.refuse(error.GapResumeProjection);
                     try s.read(v.value);
-                    try s.event(.of(.ret), .suspended);
+                    // What holds its locals can move between two of its steps, unless it is pinned.
+                    if (s.movable) try s.event(.of(.ret), .suspended);
                     try s.touch(v.resume_arg, .write);
                     try s.edge(v.resume_at);
                     if (v.on_drop) |to| try s.edge(to);
@@ -1050,7 +1055,7 @@ fn Analysis(comptime Q: type) type {
                     if (ev.access == .suspended) {
                         try s.settle();
                         var it = s.scope.iterate();
-                        while (it.next()) |x| if (s.holders[x] != 0) s.refuse(error.GapSuspendedLoan);
+                        while (it.next()) |x| if (s.holders[x] != 0 and s.class(x) != .fake) s.refuse(error.GapSuspendedLoan);
                     }
                     if (ev.use_ends) try s.off.append(s.a, u);
                     if (d == none) return null;
@@ -1076,14 +1081,19 @@ fn Analysis(comptime Q: type) type {
                 s.scope.put(id, true);
                 s.active.put(id, true);
                 if (held) s.tally(id, true);
-                if (other) |x| return .{ .code = if (s.class(x) == .shared) .conflict else .double_mut, .origin = ev.origin };
+                if (other) |x| return .{ .code = switch (s.class(x)) {
+                    .shared => .conflict,
+                    .fake => .tested,
+                    .exclusive, .reserved => .double_mut,
+                }, .origin = ev.origin };
             }
             return null;
         }
 
         fn class(s: *S, id: u32) Class {
             return switch (s.loans.items[id].kind) {
-                .shared, .fake => .shared,
+                .shared => .shared,
+                .fake => .fake,
                 .mutable, .unique_capture => .exclusive,
                 .two_phase => if (s.active.has(id)) .exclusive else .reserved,
             };
@@ -1101,7 +1111,9 @@ fn Analysis(comptime Q: type) type {
             var at = loan.path;
             var shallow = true;
             var ended = true;
-            totals[at].exact.count(c, plus);
+            // An access below the place leaves the value there.
+            if (c != .fake) totals[at].exact.count(c, plus);
+            totals[at].below.getPtr(.itself).count(c, plus);
             while (at != none) {
                 totals[at].below.getPtr(.deep).count(c, plus);
                 if (shallow) totals[at].below.getPtr(.shallow).count(c, plus);
@@ -1113,7 +1125,7 @@ fn Analysis(comptime Q: type) type {
             }
         }
 
-        const Against = enum { exclusive, writers, any };
+        const Against = enum { exclusive, writers, held, any };
         /// A loan that overlaps an access.
         fn clash(s: *S, p: g.Place, path_: u32, depth: Depth, against: Against) ?u32 {
             const totals = s.totals orelse return null;
@@ -1123,24 +1135,27 @@ fn Analysis(comptime Q: type) type {
             if (switch (against) {
                 .exclusive => n.exclusive,
                 .writers => n.exclusive + n.reserved,
-                .any => n.total,
+                .held => n.total,
+                .any => n.total + n.fake,
             } == 0) return null;
             var link = s.under[@backingInt(p.local)];
             while (link != none) : (link = s.below.items[link].next) {
                 const id = s.below.items[link].to;
                 if (!s.scope.has(id) or s.holders[id] == 0) continue;
                 switch (s.class(id)) {
-                    .shared => if (against != .any) continue,
+                    .shared => if (against != .any and against != .held) continue,
+                    .fake => if (against != .any) continue,
                     .reserved => if (against == .exclusive) continue,
                     .exclusive => {},
                 }
-                if (s.meets(s.loans.items[id].place, p, depth)) return id;
+                const loan = &s.loans.items[id];
+                if (s.meets(loan.place, p, depth, loan.kind == .fake)) return id;
             }
             // Only the parts of a slice are finer than a path.
             std.debug.assert(s.parts);
             return null;
         }
-        fn meets(s: *S, loan: g.Place, access: g.Place, depth: Depth) bool {
+        fn meets(s: *S, loan: g.Place, access: g.Place, depth: Depth, fake: bool) bool {
             const x = s.b.projection(loan);
             const y = s.b.projection(access);
             var t = s.shapes.local(loan.local);
@@ -1149,7 +1164,7 @@ fn Analysis(comptime Q: type) type {
             while (true) {
                 while (i < x.len and x[i] == .downcast) : (i += 1) t = s.shapes.step(t, x[i]) catch return true;
                 while (j < y.len and y[j] == .downcast) j += 1;
-                if (i == x.len) return true;
+                if (i == x.len) return !fake or j == y.len or (s.overlay(t) catch true);
                 const p = x[i];
                 // The path of a union is all of it.
                 if (p == .field and (s.overlay(t) catch return true)) return true;
@@ -1163,6 +1178,7 @@ fn Analysis(comptime Q: type) type {
                 } else switch (depth) {
                     .deep => return true,
                     .shallow => if (p == .deref) return false,
+                    .itself => return false,
                     .dropped => {
                         if (p == .deref and s.ts.tag(t) != .adt) return false;
                         if (p == .field and (s.owner(t) catch return true)) return true;
@@ -1178,16 +1194,19 @@ fn Analysis(comptime Q: type) type {
             const depth: Depth, const against: Against = switch (ev.access) {
                 .read, .shared => .{ .deep, .exclusive },
                 .peek => .{ .shallow, .exclusive },
+                .length => .{ .itself, .exclusive },
                 .reserve => .{ .deep, .writers },
-                .move, .exclusive => .{ .deep, .any },
+                .move => .{ .deep, .held },
+                .exclusive => .{ .deep, .any },
                 .write, .live, .dead => .{ .shallow, .any },
                 .drop => .{ .dropped, .any },
                 .returned, .unwound => return s.leave(ev.access == .unwound),
                 .use, .activate, .issue, .suspended => return null,
             };
             const id = s.clash(ev.place, ev.path, depth, against) orelse return null;
+            if (s.class(id) == .fake) return .{ .code = .tested, .origin = ev.origin };
             const code: fault.Code = switch (ev.access) {
-                .read, .peek => .borrowed_use,
+                .read, .peek, .length => .borrowed_use,
                 .shared => .conflict,
                 .reserve, .exclusive => if (s.class(id) == .shared) .conflict else .double_mut,
                 .move => .borrowed_move,
@@ -1289,9 +1308,9 @@ fn apart(x: g.Projection, y: g.Projection) bool {
     };
 }
 
-/// `args` instantiate the owner; `paid` gets the outlives predicates that the
+/// `facts.args` instantiate the owner; `facts.paid` gets the outlives predicates that the
 /// constraints cover, and is null when the body owes none.
-pub fn prove(a: A, types: ty.Types, q: anytype, cache: *solve.Cache, b: *const g.Body, args: ty.List, coroutine: bool, guarded: bool, paid: ?*constrain.Paid, needs: ?*constrain.Needs) !Proof {
+pub fn prove(a: A, types: ty.Types, q: anytype, cache: *solve.Cache, b: *const g.Body, facts: *const Facts) !Proof {
     var ts = types;
     if (ts.local == null) {
         ts.local = try a.create(ty.Types.Local);
@@ -1305,13 +1324,14 @@ pub fn prove(a: A, types: ty.Types, q: anytype, cache: *solve.Cache, b: *const g
         .q = q,
         .b = b,
         .shapes = .{ .a = a, .ts = ts, .b = b },
-        .c = .{ .a = a, .ts = ts, .q = q, .cache = cache, .b = b, .at = b.blocks[0].origin, .args = args, .coroutine = coroutine, .guarded = guarded, .paid = paid, .needs = needs, .table = .init(a, ts) },
+        .c = .{ .a = a, .ts = ts, .q = q, .cache = cache, .b = b, .at = b.blocks[0].origin, .args = facts.args, .coroutine = if (facts.coroutine) |c| c.ty else null, .guarded = facts.guarded.count() != 0, .paid = facts.paid, .needs = facts.needs, .table = .init(a, ts) },
+        .movable = if (facts.coroutine) |c| c.kind == .gen else false,
         .blocks = blocks,
         .at = b.blocks[0].origin,
     };
     s.c.table.erased = true;
     // Without a region nothing can fail.
-    if (paid == null) for (b.locals) |l| {
+    if (facts.paid == null) for (b.locals) |l| {
         if (!try s.c.quiet(l.ty)) break;
     } else return .{};
     return s.run();

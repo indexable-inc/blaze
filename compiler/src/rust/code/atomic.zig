@@ -50,8 +50,9 @@ pub const Spec = struct {
             return .{ .bits = 64 };
         }
         if (@import("soft.zig").within(ts, table, elem)) return error.GapAtomicType;
-        if (lower.wideInteger(ts, elem)) return .{ .bits = 128, .signed = elem == ty.Ty.prim(.i128) };
-        return lower.Integer.of(ts, elem);
+        const int = try lower.Integer.any(ts, elem);
+        // The machine's operation wraps at the storage.
+        return if (int.full()) int else error.GapAtomicType;
     }
 
     /// Arithmetic on a pointer takes its other operand as an address.
