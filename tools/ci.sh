@@ -4,7 +4,7 @@
 # printed before its error, once. A failed job without failed tests: its build errors, or its last 25 lines.
 # --wait: first wait until every job has ended (50 minutes at most).
 # Regex: matching log lines from every finished job; '^SKIP' lists the tests that each job skipped. BRANCH defaults to the current one and
-# means the newest run of each workflow at its newest commit. Exit: 0 passed, 1 failed, 2 no run,
+# means the newest run of each workflow at its newest commit. Exit: 0 passed, 1 failed or cancelled, 2 no run,
 # 3 still running, whatever has failed so far.
 set -euo pipefail
 if [ "${1:-}" = --wait ]; then
@@ -30,6 +30,8 @@ else
     [ -n "$runs" ] || { echo "ci: no runs for branch $what (GitHub lists a new push after a few seconds)" >&2; exit 2; }
     jobs=$(for r in $runs; do api "actions/runs/$r/jobs?per_page=100" --paginate --jq ".jobs[] | $row"; done)
 fi
+# A run that has just begun lists none, which once read as passed.
+[ -n "$jobs" ] || { echo "ci: the run of $what has no jobs yet" >&2; exit 3; }
 # Drop timestamps, colour, each step's echoed script and everything after the first error.
 log() {
     gh api --allow-escape-sequences "repos/$1/actions/jobs/$2/logs" | cut -c30- | perl -ne '
@@ -77,4 +79,4 @@ else
         [ ! -f "$dir/$id" ] || { rg -- "$regex" "$dir/$id" || true; } | cut -c1-400 | sed "s|^|$name: |"
     done <<< "$jobs"
 fi
-case $jobs in *$'\tqueued\t'* | *$'\tin_progress\t'*) exit 3 ;; *$'\tfailure\t'* | *$'\ttimed_out\t'*) exit 1 ;; esac
+case $jobs in *$'\tqueued\t'* | *$'\tin_progress\t'*) exit 3 ;; *$'\tfailure\t'* | *$'\ttimed_out\t'* | *$'\tcancelled\t'*) exit 1 ;; esac
