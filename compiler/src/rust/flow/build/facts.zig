@@ -74,14 +74,16 @@ pub const Facts = struct {
         };
     }
 
-    /// A parameter, a projection that nothing resolves, or a type made of them:
-    /// what the caller's bounds do not prove copyable moves, and may owe a drop.
+    /// A parameter, a projection that nothing resolves, an opaque type, or a type
+    /// made of them: what the bounds do not prove copyable moves, and may owe a drop.
     fn abstract(solver: anytype, v: ty.Ty) !?Behavior {
         const copy = solver.q.lang(.copy) orelse return null;
         return switch ((try solver.require(copy, v)).status) {
             .yes => .copy,
             .no => .drop,
-            .ambiguous, .overflow => null,
+            // Only the hidden type could still be copyable, and this body may not use that.
+            .ambiguous => if (try namesOpaque(solver.table.a, solver.ts, v)) .drop else null,
+            .overflow => null,
         };
     }
 
@@ -176,11 +178,15 @@ pub const Facts = struct {
                 break :blk if (n.w0 | n.w1 | n.w2 | n.w3 == 0) .move else .drop;
             },
             .alias => |alias| blk: {
-                if (alias.kind == .opaque_ or alias.kind == .inherent) return null;
+                if (alias.kind == .inherent) return null;
                 var concrete = v;
                 if ((try solver.normalize(&concrete)).status != .yes) return null;
                 if (concrete != v) break :blk try f.classify(solver, concrete, depth + 1) orelse return null;
-                if (alias.kind != .projection or !ts.flags(v).has_param) return null;
+                switch (alias.kind) {
+                    .projection => if (!ts.flags(v).has_param and !try namesOpaque(solver.table.a, ts, v)) return null,
+                    .opaque_ => {},
+                    .inherent, .free => return null,
+                }
                 break :blk try abstract(solver, v) orelse return null;
             },
             .adt => blk: {
@@ -223,6 +229,24 @@ pub const Facts = struct {
         return mode;
     }
 };
+
+fn namesOpaque(a: std.mem.Allocator, ts: ty.Types, t: ty.Ty) !bool {
+    var walk: struct {
+        ts: ty.Types,
+        a: std.mem.Allocator,
+        seen: IdMap(ty.Ty, void) = .empty,
+        found: bool = false,
+
+        pub fn visit(w: *@This(), v: ty.Ty) anyerror!ty.Ty {
+            if (w.found or !w.ts.flags(v).has_alias or (try w.seen.getOrPut(w.a, v)).found_existing) return v;
+            const k = w.ts.get(v);
+            if (k == .alias and k.alias.kind == .opaque_) w.found = true else _ = try types.fold.mapChildren(w.ts, v, w);
+            return v;
+        }
+    } = .{ .ts = ts, .a = a };
+    _ = try walk.visit(t);
+    return walk.found;
+}
 
 // Only an explicit positive bound licenses a copy before monomorphization.
 // Region erasure must not turn a lifetime-specific bound into a blanket one.

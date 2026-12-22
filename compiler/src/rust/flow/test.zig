@@ -246,6 +246,21 @@ test "rust.flow parameters copy through supertraits" {
     });
 }
 
+// The hidden type does not count, not even where it is copyable.
+test "rust.flow an opaque type moves unless its bounds copy it" {
+    const tail = " fn g()->impl P {3} fn c()->impl P+C {3} trait P{} impl P for i32{} fn eat<T>(_:T){} struct W<T>(T,i32); struct K(R); struct R; impl D for R{fn release(&mut self){}}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f()->i32 {let x=g(); let y=x; 1}" ++ tail, 0 },
+        .{ "fn f()->i32 {let x=g(); eat(x); eat(x); 1}" ++ tail, 382 },
+        .{ "fn f()->i32 {let x=c(); eat(x); eat(x); 1}" ++ tail, 0 },
+        .{ "fn f(b:bool)->i32 {let x=W(g(),1); if b {eat(x.0);} x.1}" ++ tail, 0 },
+        .{ "fn f()->i32 {let x=W(g(),1); let y=x; x.1}" ++ tail, 382 },
+        .{ "fn f()->i32 {let x=(c(),1); eat(x); eat(x.0); x.1}" ++ tail, 0 },
+        .{ "fn f()->i32 {let mut x=g(); x=x; let y=[W(x,2)]; 1}" ++ tail, 0 },
+        .{ "fn f()->impl P {let x=g(); let y=K(R); x}" ++ tail, 0 },
+    });
+}
+
 test "rust.flow a scrutinee is a place that only a binding moves from" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f<T>(x:&O<T>)->bool {match *x {O::A(_)=>true,O::B=>false}} enum O<T>{A(T),B}", 0 },

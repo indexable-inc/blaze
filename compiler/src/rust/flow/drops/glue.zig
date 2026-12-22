@@ -27,7 +27,8 @@ pub fn expand(a: A, ts: ty.Types, q: anytype, cache: *types.solve.Cache, b: *con
 
 pub fn needsDrop(solver: anytype, t: ty.Ty) !bool {
     var s = Glue{ .a = solver.table.a, .ts = solver.ts };
-    return !(try s.plan(solver, t, 0)).empty();
+    const p = try s.plan(solver, t, 0);
+    return if (p.open) error.GapOpaqueDropGlue else !p.empty();
 }
 
 const Field = struct { variant: u32 = 0, projection: g.Projection, t: ty.Ty };
@@ -41,8 +42,10 @@ const Plan = struct {
     array: ?struct { elem: ty.Ty, len: ?ty.Const } = null,
     calls: u32 = 0,
     height: usize = 0,
+    /// An opaque type below hides what it owes. The instance that names it drops it.
+    open: bool = false,
     fn empty(p: Plan) bool {
-        return p.method == null and p.contents == null and p.fields.len == 0 and p.array == null;
+        return p.method == null and p.contents == null and p.fields.len == 0 and p.array == null and !p.open;
     }
 };
 
@@ -120,7 +123,13 @@ const Glue = struct {
             .alias => {
                 if (comptime !@hasDecl(@TypeOf(solver.*), "normalize")) return error.GapDropAlias;
                 var concrete = t;
-                if ((try solver.normalize(&concrete)).status != .yes or concrete == t) return error.GapDropAlias;
+                if ((try solver.normalize(&concrete)).status != .yes) return error.GapDropAlias;
+                if (concrete == t) {
+                    if (s.ts.get(t).alias.kind != .opaque_) return error.GapDropAlias;
+                    p.open = true;
+                    s.plans.getPtr(t).?.* = p;
+                    return p;
+                }
                 const nested = try s.plan(solver, concrete, depth + 1);
                 s.plans.getPtr(t).?.* = nested;
                 return nested;
@@ -143,12 +152,14 @@ const Glue = struct {
                     if (count.w0 | count.w1 | count.w2 | count.w3 == 0) break :blk;
                     if (count.w2 | count.w3 != 0) return error.GapDropArrayLength;
                     p.array = .{ .elem = array.elem, .len = array.len };
+                    p.open = s.plans.get(array.elem).?.?.open;
                     p.height = s.plans.get(array.elem).?.?.height + 1;
                     if (p.height >= 96) return error.GapDropGlueDepth;
                 }
             },
             .slice => |slice| if (!(try s.plan(solver, slice.elem, depth + 1)).empty()) {
                 p.array = .{ .elem = slice.elem, .len = null };
+                p.open = s.plans.get(slice.elem).?.?.open;
                 p.height = s.plans.get(slice.elem).?.?.height + 1;
                 if (p.height >= 96) return error.GapDropGlueDepth;
             },
@@ -195,6 +206,7 @@ const Glue = struct {
         p.calls = if (p.array) |arr| s.plans.get(arr.elem).?.?.calls else @as(u32, @intFromBool(p.method != null)) + @intFromBool(p.contents != null);
         for (s.fields.items[p.fields.start..][0..p.fields.len]) |child| {
             const nested = s.plans.get(child.t).?.?;
+            p.open = p.open or nested.open;
             p.height = @max(p.height, nested.height + 1);
             if (p.height >= 96) return error.GapDropGlueDepth;
             p.calls += nested.calls;
@@ -406,7 +418,7 @@ fn apply(a: A, ts: ty.Types, solver: anytype, b: *const g.Body) !g.Body {
         const t = try g.placeType(ts, b.locals, b.projections, p);
         // Keep the flag-guarded operation until substitution selects the glue.
         if (ts.flags(t).has_param) continue;
-        _ = try s.plan(solver, t, 0);
+        if ((try s.plan(solver, t, 0)).open) continue;
         path.clearRetainingCapacity();
         try path.appendSlice(a, b.projection(p));
         const drop = source.terminator.drop;
