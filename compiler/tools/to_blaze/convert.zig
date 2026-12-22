@@ -779,7 +779,7 @@ pub const Converter = struct {
         _ = s;
         const w = inner(want);
         if (w == .inst) {
-            if (w.inst.decl.kind != .@"struct" and w.inst.decl.fields.contains(name)) return .{ .text = try self.variant(w.inst, name, node), .ty = w };
+            if (w.inst.decl.has(name)) return .{ .text = try self.variant(w.inst, name, node), .ty = w };
             if (self.isList(w) and std.mem.eql(u8, name, "empty")) {
                 self.uses_vec = true;
                 return .{ .text = "Vec::new()", .ty = w };
@@ -813,7 +813,7 @@ pub const Converter = struct {
                     }
                     return self.memberValue(inst, m, name, node);
                 }
-                if (inst.decl.kind != .@"struct" and inst.decl.fields.contains(name)) return .{ .text = try self.variant(inst, name, node), .ty = bt.meta.* };
+                if (inst.decl.has(name)) return .{ .text = try self.variant(inst, name, node), .ty = bt.meta.* };
                 return self.gap("member not resolved", node);
             },
             .err => return .{ .text = try self.errorValue(name), .ty = bt.meta.* },
@@ -904,10 +904,17 @@ pub const Converter = struct {
     fn targetTest(self: *Converter, s: *Scope, l: Node.Index, r: Node.Index) Error!?[]const u8 {
         const tree = &s.file.tree;
         if (tree.nodeTag(r) != .enum_literal) return null;
-        const left = s.file.text(l);
+        var left = s.file.text(l);
+        // `const os = @import("builtin").os.tag;`
+        if (tree.nodeTag(l) == .identifier) switch (try self.types.lookup(s, left)) {
+            .member => |m| if (m.inst.decl.file.tree.fullVarDecl(m.node)) |v| if (v.ast.init_node.unwrap()) |init| {
+                left = m.inst.decl.file.text(init);
+            },
+            else => {},
+        };
         const name = s.file.token(tree.nodeMainToken(r));
         const ends = std.mem.endsWith;
-        const key: []const u8 = if (ends(u8, left, "builtin.os.tag") or ends(u8, left, "builtin.target.os.tag")) "target_os" else if (ends(u8, left, "builtin.cpu.arch") or ends(u8, left, "builtin.target.cpu.arch")) "target_arch" else return null;
+        const key: []const u8 = if (ends(u8, left, ".os.tag")) "target_os" else if (ends(u8, left, ".cpu.arch")) "target_arch" else return null;
         return try self.print("cfg!({s} = \"{s}\")", .{ key, name });
     }
 
@@ -942,7 +949,8 @@ pub const Converter = struct {
         if (is_union) {
             const v = try self.enumName(s, rn, l.ty.place().inst);
             if (v) |name| return .{ .text = try self.print("{s}matches!({s}, {s} {{ .. }})", .{ if (negate) "!" else "", l.text, try self.variant(l.ty.place().inst, name, node) }), .ty = .bool, .prec = if (negate) Prec.unary else Prec.atom };
-            return self.gap("union compared with a tag held in a variable", node);
+            const tags = (try self.types.tagsOf(l.ty.place().inst)) orelse return self.gap("union compared with a tag held in a variable", node);
+            return .{ .text = try self.print("{s}.tag() {s} {s}", .{ try self.wrap(l, Prec.atom), sign, (try self.expr(s, rn, tags)).text }), .ty = .bool, .prec = Prec.compare };
         }
         // Elsewhere Zig has made sure that the constant fits; a comparison takes any.
         if ((l.konst and l.value == null and r.ty == .int) or (r.konst and r.value == null and l.ty == .int)) return self.gap("comparison with a constant of unknown value", node);
@@ -985,7 +993,7 @@ pub const Converter = struct {
             },
             else => return null,
         };
-        return if (inst.decl.fields.contains(name)) name else null;
+        return if (inst.decl.has(name)) name else null;
     }
     fn bound(self: *Converter, param: []const u8, text: []const u8) Error!void {
         try self.bounds.put(self.a, try self.print("{s}: {s}", .{ param, text }), {});
@@ -2012,6 +2020,10 @@ pub const Converter = struct {
             const v = try self.expr(s, args[2], t);
             return .{ .text = try self.print("{s} = {s}.to_{s}_bytes()", .{ place_text, if (v.ty == .int and std.ascii.isDigit(v.text[0])) try self.print("{s}{s}", .{ v.text, try self.intText(t.int) }) else try self.wrap(v, Prec.atom), end }), .ty = .void, .prec = Prec.jump };
         }
+        if (std.mem.eql(u8, key, "meta.activeTag")) {
+            const x = try self.raw(s, args[0], .unknown);
+            return .{ .text = try self.print("{s}.tag()", .{try self.wrap(x, Prec.atom)}), .ty = back };
+        }
         if (std.mem.eql(u8, key, "heap.ArenaAllocator.init")) {
             if (try self.allocatorArgument(s, args[0])) |x| return x;
             _ = try self.gap("arena over a given allocator", node);
@@ -2628,6 +2640,18 @@ pub const Converter = struct {
                     try out.print(self.a, "pub enum {s}{s} {{\n{s}}}\n\n", .{ name, g, fields.items });
                 }
                 if (d.needs_name or d.needs_from) try self.helpers(inst, name, g, a, backing);
+                if (d.tags) |tags| {
+                    const other = try self.nameOf(tags.decl);
+                    try out.print(self.a, "#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]\npub enum {s} {{\n", .{other});
+                    for (d.fields.keys()) |f| try out.print(self.a, "    {s},\n", .{try names.pascal(self.a, f)});
+                    try out.print(self.a, "}}\n\nimpl{s} {s}{s} {{\n    pub fn tag(&self) -> {s} {{\n        match self {{\n", .{ g, name, a, other });
+                    for (d.fields.keys()) |f| {
+                        const v = try names.pascal(self.a, f);
+                        try out.print(self.a, "            Self::{s}{s} => {s}::{s},\n", .{ v, if ((try self.types.fieldType(inst, f)).? == .void) "" else "(_)", other, v });
+                    }
+                    try out.appendSlice(self.a, "        }\n    }\n}\n\n");
+                    if (tags.decl.needs_name or tags.decl.needs_from) try self.helpers(tags, other, "", "", try self.types.backing(tags.decl, tags.scope));
+                }
             } else {
                 if (copy) try out.appendSlice(self.a, if (d.@"packed") "#[derive(Clone, Copy)]\n" else "#[derive(Clone, Copy, PartialEq, Debug)]\n");
                 if (d.@"packed") try out.appendSlice(self.a, "#[repr(packed)]\n");
