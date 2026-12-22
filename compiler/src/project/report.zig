@@ -2,12 +2,14 @@
 const std = @import("std");
 const check = @import("../rust/check.zig");
 const names = @import("../rust/names/crate.zig");
+const paths = @import("../rust/paths.zig");
 const Io = std.Io;
 const A = std.mem.Allocator;
 const S = []const u8;
 
 const Line = struct {
     fault: *const check.Fault,
+    /// As it is shown.
     file: S,
     spot: ?names.Spot,
 
@@ -43,7 +45,8 @@ pub fn write(a: A, w: *Io.Writer, dir: S, name: S, r: check.Report) !void {
             continue;
         }
         const spot = if (f.at) |at| try at.crate.find(at.place, at.token) else null;
-        const line: Line = .{ .fault = f, .spot = spot, .file = if (spot) |s| s.file else if (f.at) |at| at.crate.options.file else "" };
+        const file = if (spot) |s| s.file else if (f.at) |at| at.crate.options.file else "";
+        const line: Line = .{ .fault = f, .spot = spot, .file = try paths.shown(a, dir, file) };
         try (if (f.certain) &errors else &skipped).append(a, line);
     }
     const wrong = try sorted(errors.items);
@@ -55,13 +58,13 @@ pub fn write(a: A, w: *Io.Writer, dir: S, name: S, r: check.Report) !void {
         try w.writeAll(": ");
         try sentence(w, line.fault.*);
         try w.writeByte('\n');
-        try show(w, dir, line, line.fault.*);
+        try show(w, line, line.fault.*);
     }
     for (open) |line| {
         try w.writeAll("not checked: ");
         try skip(w, line.fault.*);
         try w.writeByte('\n');
-        try show(w, dir, line, null);
+        try show(w, line, null);
     }
     if (wrong.len != 0) {
         try w.print("error: could not compile `{s}` due to {d} error{s}\n", .{ name, wrong.len, if (wrong.len == 1) "" else "s" });
@@ -84,8 +87,8 @@ fn sorted(lines: []Line) ![]Line {
     return lines[0..n];
 }
 
-fn show(w: *Io.Writer, dir: S, line: Line, label: ?check.Fault) !void {
-    const file = if (line.file.len > dir.len and std.mem.startsWith(u8, line.file, dir) and std.fs.path.isSep(line.file[dir.len])) line.file[dir.len + 1 ..] else line.file;
+fn show(w: *Io.Writer, line: Line, label: ?check.Fault) !void {
+    const file = line.file;
     const spot = line.spot orelse return w.print(" --> {s}\n\n", .{file});
     const start = if (std.mem.lastIndexOfScalar(u8, spot.bytes[0..spot.offset], '\n')) |i| i + 1 else 0;
     const rest = spot.bytes[start..];
@@ -194,6 +197,7 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
                 .missing_field => return w.writeAll("a field of this struct is missing"),
                 .array_pattern_length => return w.writeAll("this pattern does not have the length of the array"),
                 .array_pattern_minimum => return w.writeAll("this pattern needs more elements than the array has"),
+                .array_pattern_open => return w.writeAll("a pattern needs an array whose length is known"),
                 .expected_sequence => return if (one) w.print("a slice pattern needs an array or a slice, not `{s}`", .{l}) else w.writeAll("a slice pattern needs an array or a slice"),
                 .open_constant => return w.writeAll("a pattern cannot depend on a generic parameter"),
                 .thin_to_wide => return w.writeAll("a thin pointer cannot be cast to a wide one"),
@@ -211,6 +215,7 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
                 .missing_capability => return w.writeAll("no value in scope has the type of the `using` parameter"),
                 .ambiguous_capability => return w.writeAll("several values in scope have the type of the `using` parameter"),
                 .not_const => return w.writeAll("a constant cannot call a function that is not `const`"),
+                .thread_local_in_constant => return w.writeAll("a constant cannot use a `#[thread_local]` static: each thread has its own"),
                 .member_escapes => return w.writeAll("a type of an `inline for` member is used outside the loop"),
                 .other => return w.writeAll("this expression does not type-check"),
                 .gap => return w.writeAll("blaze does not check this expression yet"),
@@ -233,6 +238,7 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
             .readonly => "this cannot be assigned through a shared reference",
             .borrow_mut => "this cannot be borrowed as `&mut`: it is not mutable",
             .dangling => "this does not live as long as the reference to it",
+            .thread_borrow => "a reference to a thread-local variable outlives the function that made it",
             .arithmetic_may_overflow => "this arithmetic may overflow",
             .divisor_may_be_zero => "this divisor may be zero",
             .index_may_be_outside => "this index may lie outside",

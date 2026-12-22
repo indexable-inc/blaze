@@ -205,8 +205,7 @@ pub fn prove(s: anytype, input: T) anyerror!?solver.Result {
     if (p.regions != 0 or p.term.sort != .ty) return result;
     // Members can disagree on an associated type. Until unrolling it is only itself.
     const tr = s.q.parent(p.def) orelse return error.MissingProjectionParent;
-    const n = (try s.q.generics(tr)).count();
-    const bound = try each(s, try s.traitGoal(tr, try s.ts.list(s.ts.items(p.args)[0..n]))) orelse return result;
+    const bound = try each(s, try s.traitGoal(tr, try query.front(s.q, s.ts, tr, p.args))) orelse return result;
     if (bound.status != .yes) return bound;
     loops.culprit = before;
     return try s.itself(try s.table.resolve(input));

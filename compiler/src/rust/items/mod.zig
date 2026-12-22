@@ -95,6 +95,8 @@ pub fn Database(comptime Names: type) type {
             closures: *const fn (*Worker, Def) Error![]const @import("signature.zig").Closure,
             /// The value of a constant that a type names, for arguments without regions and inference variables.
             constant: *const fn (*Worker, Def, ty.Term) A.Error!query.Answer,
+            /// Whether a constant's value owes no drop and no shared reference can write to it.
+            inert: *const fn (*Worker, Def) Error!bool,
         };
 
         pub const Worker = struct {
@@ -181,6 +183,13 @@ pub fn Database(comptime Names: type) type {
             pub fn unsizedTail(q: *Q, d: Def) Error!bool {
                 return (try cache.ask(q, d, .unsizedTail, bool, @import("tail.zig").unsizedTail)).*;
             }
+            pub fn inert(q: *Q, d: Def) Error!bool {
+                return (try cache.ask(q, d, .inert, bool, readInert)).*;
+            }
+            fn readInert(q: *Q, d: Def) Error!bool {
+                const above = q.db.above orelse return q.gap(d, "constant without its body");
+                return above.inert(q, d);
+            }
             pub fn trait(q: *Q, d: Def) Error!*const query.Trait {
                 return (try cache.ask(q, d, .trait, query.Trait, @import("data.zig").trait));
             }
@@ -266,6 +275,14 @@ pub fn Database(comptime Names: type) type {
             pub fn implsOf(q: *Q, tr: Def, k: query.SelfKey) idx.ImplIterator {
                 std.debug.assert(q.db.indexed);
                 return q.db.index.implsOf(tr, k);
+            }
+            /// A const trait keeps this method out of constants, whatever an impl does.
+            pub fn keptFromConstants(q: *Q, d: Def) bool {
+                return @import("data.zig").hasAttribute(q, d, "rustc_non_const_trait_method");
+            }
+            /// Whether the source of crate `home` can rely on the impl `d`.
+            pub fn sees(q: *Q, home: ids.Crate, d: Def) bool {
+                return if (comptime @hasDecl(Names, "sees")) q.db.crates[@backingInt(home)].sees(d.owner()) else true;
             }
             pub fn inherentImpls(q: *Q, k: query.SelfKey) []const Def {
                 std.debug.assert(q.db.indexed);

@@ -201,11 +201,17 @@ pub const callable: []const Target = switch (host.cpu.arch) {
 pub fn Passed(comptime T: type) type {
     return if (T == f128 and jit.arm_host and host.os.tag.isDarwin()) @Vector(2, u64) else T;
 }
+/// Zig returns an f128 in xmm0 on Win64. LLVM, and so rustc, writes it where a hidden first argument points,
+/// as both do for a record of its size.
+pub fn Returned(comptime T: type, comptime target: Target) type {
+    return if (T == f128 and target == .win64) extern struct { value: f128 } else Passed(T);
+}
 pub fn pass(x: anytype) Passed(@TypeOf(x)) {
     return as(Passed(@TypeOf(x)), x);
 }
 pub fn as(comptime T: type, x: anytype) T {
-    return if (T == @TypeOf(x)) x else @bitCast(x);
+    comptime std.debug.assert(@sizeOf(T) == @sizeOf(@TypeOf(x)));
+    return std.mem.bytesToValue(T, std.mem.asBytes(&x));
 }
 
 // `.c` is the host's convention, so it calls code built for any other target wrongly.

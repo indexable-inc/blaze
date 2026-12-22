@@ -97,13 +97,15 @@ fn Frame(comptime s: Signature) type {
     };
 }
 
-fn Callee(comptime s: Signature, comptime cc: std.lang.CallingConvention) type {
+fn Callee(comptime s: Signature, comptime target: Target) type {
     const k = s.args;
+    const cc = native.callerConvention(target);
+    const Result = native.Returned(Zig(s.result), target);
     return struct {
-        fn run(p: *Frame(s), a0: native.Passed(Zig(k[0])), a1: native.Passed(Zig(k[1])), a2: native.Passed(Zig(k[2])), a3: native.Passed(Zig(k[3])), a4: native.Passed(Zig(k[4])), a5: native.Passed(Zig(k[5])), a6: native.Passed(Zig(k[6])), a7: native.Passed(Zig(k[7])), a8: native.Passed(Zig(k[8])), a9: native.Passed(Zig(k[9])), a10: native.Passed(Zig(k[10])), a11: native.Passed(Zig(k[11]))) callconv(cc) native.Passed(Zig(s.result)) {
+        fn run(p: *Frame(s), a0: native.Passed(Zig(k[0])), a1: native.Passed(Zig(k[1])), a2: native.Passed(Zig(k[2])), a3: native.Passed(Zig(k[3])), a4: native.Passed(Zig(k[4])), a5: native.Passed(Zig(k[5])), a6: native.Passed(Zig(k[6])), a7: native.Passed(Zig(k[7])), a8: native.Passed(Zig(k[8])), a9: native.Passed(Zig(k[9])), a10: native.Passed(Zig(k[10])), a11: native.Passed(Zig(k[11]))) callconv(cc) Result {
             const out = p.seen;
             inline for (0..arity) |i| @field(out, name(i)) = native.as(Zig(k[i]), .{ a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11 }[i]);
-            return native.pass(p.returned);
+            return native.as(Result, p.returned);
         }
     };
 }
@@ -252,7 +254,7 @@ fn Convention(comptime target: Target, comptime s: Signature) type {
         const Caller = *const fn (usize, *F) callconv(cc) void;
 
         fn call(p: *F, callee: usize) void {
-            const run: *const @TypeOf(Callee(s, cc).run) = @ptrFromInt(callee);
+            const run: *const @TypeOf(Callee(s, target).run) = @ptrFromInt(callee);
             p.received = native.as(Zig(s.result), run(p, native.pass(p.a0), native.pass(p.a1), native.pass(p.a2), native.pass(p.a3), native.pass(p.a4), native.pass(p.a5), native.pass(p.a6), native.pass(p.a7), native.pass(p.a8), native.pass(p.a9), native.pass(p.a10), native.pass(p.a11)));
         }
 
@@ -385,6 +387,7 @@ test "rust.code convention rows place arguments and results as their documents s
     inline for ([_]struct { Kind, []const u8 }{
         .{ .u128, "pair64 pair64 pair64 pair64" },
         .{ .f32, "f32 f32 f32 f32" },
+        .{ .f128, "pair_quad pair_quad pair_quad *u64" },
         .{ .Small, "u64 u64 u64 u64" },
         .{ .Singles, "pair_ff pair_ff f64 u64" },
         .{ .Words, "pair64 pair64 pair64 *u64" },
@@ -423,7 +426,7 @@ fn agree(comptime target: Target, comptime s: Signature, a: A, types: *Types, bu
     }
     errdefer std.debug.print("{t} args {any} result {t}\n", .{ target, s.args, s.result });
     const C = Convention(target, s);
-    const zig_callee = @intFromPtr(&Callee(s, C.cc).run);
+    const zig_callee = @intFromPtr(&Callee(s, target).run);
     const opts: abi.Options = .{ .records = &types.table, .c_abi = c_symbol, .target = target };
     var exported = opts;
     exported.export_c = true;
@@ -452,6 +455,8 @@ fn agree(comptime target: Target, comptime s: Signature, a: A, types: *Types, bu
 }
 
 test "rust.code convention calls, exports and thunks agree with Zig in both directions" {
+    // Zig's own x86-64 generator, which tools/fast.sh builds with, does not pass f16 as C does.
+    if (@import("builtin").zig_backend == .stage2_x86_64) return error.SkipZigTest;
     if (native.callable.len == 0) return error.SkipZigTest;
     var random = std.Random.DefaultPrng.init(0x1221);
     const rng = random.random();

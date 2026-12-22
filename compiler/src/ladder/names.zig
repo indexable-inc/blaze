@@ -66,6 +66,16 @@ fn collect(a: A, io: Io, root: []const u8, packages: *std.ArrayList(Package)) !v
     }.before);
 }
 
+const no_outputs = "gap: build outputs";
+
+fn label(buffer: *[256]u8, fault: defs.Fault) !S {
+    const text = try std.fmt.bufPrint(buffer, "{t}: {s}", .{ fault.code, fault.text[0..@min(200, fault.text.len)] });
+    for (text) |*ch| if (ch.* < 32 or ch.* == 127) {
+        ch.* = '?';
+    };
+    return text;
+}
+
 pub const Result = struct {
     graph_ns: u64 = 0,
     graph_instructions: u64 = 0,
@@ -102,17 +112,35 @@ pub const Result = struct {
     }
 
     fn at(self: *Result, keep: A, rung: Rung, mark: ledger.Mark, reason: S, c: *const names.Crate, place: defs.Place, token: ?u32) !void {
+        try self.placed(keep, "", rung, mark, reason, c, place, token);
+    }
+
+    fn placed(self: *Result, keep: A, crate: S, rung: Rung, mark: ledger.Mark, reason: S, c: *const names.Crate, place: defs.Place, token: ?u32) !void {
         const x = try @import("bodies.zig").excerpt(c, place, token, .{ .path = c.options.file });
         const file = try keep.dupe(u8, x.path);
         try self.rows.bad.append(keep, .{
             .key = std.hash.Wyhash.hash(std.hash.Wyhash.hash(0, reason), file),
             .rung = rung,
             .mark = mark,
+            .path = try keep.dupe(u8, crate),
             .reason = try keep.dupe(u8, reason),
             .file = file,
             .line = x.line,
             .detail = try keep.dupe(u8, x.text[0..@min(x.text.len, 120)]),
         });
+    }
+
+    /// A crate that this one needs is not whole. The row has the first cause in the words of that
+    /// crate's own row, so that the plan counts both as one. A crate without a script's output has
+    /// other faults for want of it.
+    fn waits(self: *Result, keep: A, crate: S, c: *const names.Crate, outputs_missing: bool) !void {
+        var buffer: [256]u8 = undefined;
+        const fault: ?defs.Fault = if (outputs_missing or c.faults().len == 0) null else c.faults()[0];
+        const cause = if (outputs_missing) no_outputs else if (fault) |f| try label(&buffer, f) else if (c.total != c.resolved) "gap: a path without a fault" else return;
+        const reason = try std.fmt.allocPrint(keep, "blocked by names: {s}", .{cause});
+        try self.count(keep, reason);
+        const place: defs.Place, const token: ?u32 = if (fault) |f| .{ f.place, @backingInt(f.token) } else .{ .{ .buffer = @fromBackingInt(0), .node = .none }, 0 };
+        try self.placed(keep, crate, .names, .blocked, reason, c, place, token);
     }
 
     fn sourcesOf(self: *Result, keep: A, c: *const names.Crate) !void {
@@ -165,14 +193,10 @@ pub const Result = struct {
         self.definitions = c.rows.len;
         for (c.faults()) |fault| {
             if (fault.code == .compile_error) self.compile_error = true;
-            const code = @tagName(fault.code);
             var buffer: [256]u8 = undefined;
-            const label = try std.fmt.bufPrint(&buffer, "{s}: {s}", .{ code, fault.text[0..@min(200, fault.text.len)] });
-            for (label) |*ch| if (ch.* < 32 or ch.* == 127) {
-                ch.* = '?';
-            };
-            try self.countAt(keep, label, c, fault.place, @backingInt(fault.token));
-            try self.at(keep, .names, .of(fault.code.state()), label, c, fault.place, @backingInt(fault.token));
+            const text = try label(&buffer, fault);
+            try self.countAt(keep, text, c, fault.place, @backingInt(fault.token));
+            try self.at(keep, .names, .of(fault.code.state()), text, c, fault.place, @backingInt(fault.token));
         }
         if (self.counts.count() == 0 and self.total != self.resolved) return error.UnreportedPath;
     }
@@ -219,16 +243,13 @@ const Lane = struct {
         var p = try project.Package.open(a, l.library, &l.cache.?, if (l.scripts) |*s| s else null, .{ .dir = pkg.root, .roots = &.{pkg.base}, .goal = .library, .graph = opts, .pool = l.team.pool });
         r.graph_ns = p.graph_ns;
         r.graph_instructions = p.graph_instructions;
-        for (p.front.libraries) |lib| if (lib.faults().len != 0) {
-            try r.whole(keep, .names, .blocked, "gap: incomplete sysroot");
-            break;
-        };
+        for (p.front.libraries) |lib| try r.waits(keep, lib.options.name, lib, false);
         for (p.plan.built, 0..) |built, i| {
             const c = built orelse continue;
-            if (p.plan.missingOutput(i)) {
-                try r.whole(keep, .names, .gap, "gap: build outputs");
-            }
-            if (i != p.root and (c.faults().len != 0 or c.total != c.resolved)) try r.whole(keep, .names, .blocked, "gap: incomplete dependency");
+            const missing = p.plan.missingOutput(i);
+            if (i != p.root) {
+                try r.waits(keep, std.fs.path.basename(p.plan.units[i].package.dir), c, missing);
+            } else if (missing) try r.whole(keep, .names, .gap, no_outputs);
         }
         const c = p.plan.built[p.root].?;
         r.ns = p.plan.ns[p.root];
@@ -299,10 +320,10 @@ pub fn runStage(_: A, io: Io, roots: []const S, top: usize, boundary: ?S, jobs: 
     return execute(io, roots, top, boundary, jobs, unlocked, stage, failures, w, null, std.math.maxInt(usize));
 }
 
-pub fn score(_: A, io: Io, corpus: S, limit: usize, jobs: u32, report: *scoring.Report) !void {
+pub fn score(_: A, io: Io, corpus: S, limit: usize, jobs: u32, stage: Stage, report: *scoring.Report) !void {
     var buffer: [512]u8 = undefined;
     var discard = Io.Writer.Discarding.init(&buffer);
-    _ = try execute(io, &.{corpus}, 0, null, jobs, true, .score, false, &discard.writer, report, limit);
+    _ = try execute(io, &.{corpus}, 0, null, jobs, true, stage, false, &discard.writer, report, limit);
 }
 
 /// Appends the first rows of DIR/top5000.tsv. False when DIR has none.
@@ -323,7 +344,7 @@ pub fn ranked(a: A, io: Io, dir: S, limit: usize, packages: *std.ArrayList(Packa
     return true;
 }
 
-fn record(out: *scoring.Report, group: ledger.Group, pkg: Package, r: *Result) !void {
+fn record(out: *scoring.Report, group: ledger.Group, stage: Stage, pkg: Package, r: *Result) !void {
     var root: ledger.Root = .{ .dir = pkg.root, .rows = r.rows };
     const planned = r.graph_ns != 0;
     root.cells.set(.graph, .{ .measured = true, .done = @intFromBool(planned), .total = 1, .ns = r.graph_ns, .instructions = r.graph_instructions });
@@ -331,15 +352,12 @@ fn record(out: *scoring.Report, group: ledger.Group, pkg: Package, r: *Result) !
         root.cells.set(.lex, .{ .measured = true, .done = r.lexed, .total = r.sources });
         root.cells.set(.syntax, .{ .measured = true, .done = r.parsed, .total = r.sources });
         root.cells.set(.names, .{ .measured = true, .done = r.resolved, .total = r.total, .ns = r.ns, .instructions = r.instructions });
-        root.cells.set(.items, .{ .measured = true, .done = r.answered, .total = r.definitions, .ns = r.query_ns, .instructions = r.query_instructions });
-        root.cells.set(.bodies, .{ .measured = true, .done = r.bodies.done(), .total = r.bodies.total(), .ns = r.bodies.ns, .instructions = r.bodies.instructions });
-        root.cells.set(.flow, .{ .measured = true, .done = r.flow.done(), .total = r.flow.total(), .ns = r.flow.ns, .instructions = r.flow.instructions });
-        root.cells.set(.code, .{ .measured = true, .done = r.code.stats.count, .total = r.code.total, .ns = r.code.ns, .instructions = r.code.instructions });
+        if (stage == .items or stage == .score) root.cells.set(.items, .{ .measured = true, .done = r.answered, .total = r.definitions, .ns = r.query_ns, .instructions = r.query_instructions });
+        if (stage == .bodies or stage == .flow or stage == .score) root.cells.set(.bodies, .{ .measured = true, .done = r.bodies.done(), .total = r.bodies.total(), .ns = r.bodies.ns, .instructions = r.bodies.instructions });
+        if (stage == .flow or stage == .score) root.cells.set(.flow, .{ .measured = true, .done = r.flow.done(), .total = r.flow.total(), .ns = r.flow.ns, .instructions = r.flow.instructions });
+        if (stage == .code or stage == .score) root.cells.set(.code, .{ .measured = true, .done = r.code.stats.count, .total = r.code.total, .ns = r.code.ns, .instructions = r.code.instructions });
     }
-    const base = pkg.root;
-    for (root.rows.bad.items) |*row| {
-        if (row.file.len > base.len and std.mem.startsWith(u8, row.file, base) and path.isSep(row.file[base.len])) row.file = row.file[base.len + 1 ..];
-    }
+    for (root.rows.bad.items) |*row| row.file = try @import("../rust/paths.zig").shown(out.a, pkg.root, row.file);
     try out.record(group, &root);
 }
 
@@ -393,20 +411,15 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
         const targets = try a.alloc(?*Result, units.len);
         @memset(targets, null);
         @memset(results, .{});
-        const blocked = try a.alloc(bool, units.len);
-        const scripted = try a.alloc(bool, units.len);
-        @memset(blocked, false);
-        @memset(scripted, false);
+        // By unit: the crates that are not whole among those it needs, and itself.
+        const broken = try a.alloc(std.bit_set.DynamicBitSetUnmanaged, units.len);
         for (units, 0..) |unit, index| {
+            broken[index] = try .initEmpty(a, units.len);
             const c = plan.built[index] orelse continue;
             const elapsed = plan.ns[index];
-            scripted[index] = plan.missingOutput(index);
-            for (unit.dependencies) |dep| {
-                blocked[index] = blocked[index] or blocked[dep.unit];
-                scripted[index] = scripted[index] or scripted[dep.unit];
-            }
-            const incomplete = blocked[index];
-            blocked[index] = incomplete or c.faults().len != 0 or c.total != c.resolved;
+            const missing = plan.missingOutput(index);
+            for (unit.dependencies) |dep| broken[index].setUnion(broken[dep.unit]);
+            broken[index].setValue(index, missing or c.faults().len != 0 or c.total != c.resolved);
             const selected = requested.remove(unit.package.dir);
             if (!all and !selected) continue;
             const r = &results[pkgs.items.len];
@@ -417,8 +430,11 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
             r.bytes = c.bytes;
             r.resolved = c.resolved;
             r.total = c.total;
-            if (scripted[index]) try r.whole(a, .names, .gap, "gap: build outputs");
-            if (incomplete) try r.whole(a, .names, .blocked, "gap: incomplete dependency");
+            if (missing) try r.whole(a, .names, .gap, no_outputs);
+            var needs = broken[index].iterator(.{});
+            while (needs.next()) |i| if (i != index) {
+                try r.waits(a, units[i].package.name, plan.built[i].?, plan.missingOutput(i));
+            };
             r.show_sites = report == null and (stage == .items or stage == .names);
             try r.report(a, c);
             r.name_faults = r.counts.count();
@@ -446,7 +462,7 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
             r.graph_instructions = library.graph_instructions / sys.len;
             // Units are read side by side, so only their sum is known.
             r.instructions = library.names_instructions / sys.len;
-            try record(out, .sysroot, pkg, r);
+            try record(out, .sysroot, stage, pkg, r);
         };
         if (vendored and corpus == null) return items.summarize(a, pkgs.items, sys, now() - started, if (stage == .names) 1 else whole.size(), stage, true, false, budget.exceeded(), top, failures, w);
     }
@@ -487,7 +503,7 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
 
     if (report) |out| for (packages.items, results) |pkg, *r| {
         if (r.failed) |err| try r.whole(a, if (r.graph_ns == 0) .graph else .names, .of(.of(err)), @errorName(err));
-        try record(out, .corpus, pkg, r);
+        try record(out, .corpus, stage, pkg, r);
     };
     return items.summarize(a, packages.items, results, elapsed, lanes.len, stage, true, corpus != null, budget.exceeded(), top, failures, w);
 }
@@ -548,6 +564,14 @@ test "rust.session directory and explicit workspace select the same dependency c
         try t.expectEqual(0, try runStage(a, t.io, &.{root}, 5, boundary, 1, false, .items, true, &out.writer));
         try t.expect(std.mem.indexOf(u8, out.written(), "items: 2/2 crates complete, 4/4 known definitions answered") != null);
     }
+    // A crate that waits says for whom and why, in the words of that crate's own row.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "leaf/src/lib.rs", .data = "pub type T=Absent;" });
+    var waits = Io.Writer.Allocating.init(a);
+    errdefer std.debug.print("{s}", .{waits.written()});
+    try t.expectEqual(1, try runStage(a, t.io, &.{root}, 5, null, 1, false, .items, true, &waits.writer));
+    for ([_]S{ "unresolved_path: Absent", "blocked names blocked by names: unresolved_path: Absent  leaf  ", "leaf" ++ std.fs.path.sep_str ++ "src" ++ std.fs.path.sep_str ++ "lib.rs:1: pub type T=Absent;" }) |text|
+        try t.expect(std.mem.indexOf(u8, waits.written(), text) != null);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "leaf/src/lib.rs", .data = "pub type T=u8;" });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "sysroot/src/lib.rs", .data = "fn bad(_: Missing) {}" });
     var bad = Io.Writer.Allocating.init(a);
     try t.expectEqual(1, try runStage(a, t.io, &.{root}, 5, null, 1, false, .names, false, &bad.writer));

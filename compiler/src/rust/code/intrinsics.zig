@@ -16,7 +16,7 @@ pub const atomic = @import("atomic.zig");
 const vectors = @import("vectors.zig");
 pub const transfer = @import("transfer.zig");
 const measure = @import("measure.zig");
-pub const Op = enum { va_arg, widen_add_pairs, byte_sign_mask, rotate_left, rotate_right, caller_location, pointer_distance, raw_equal, volatile_load, volatile_store, unaligned_volatile_load, unaligned_volatile_store, value_size, value_alignment };
+pub const Op = enum { va_arg, widen_add_pairs, byte_sign_mask, rotate_left, rotate_right, caller_location, pointer_distance, raw_equal, volatile_load, volatile_store, unaligned_volatile_load, unaligned_volatile_store, value_size, value_alignment, vtable_size, vtable_alignment };
 pub const Binding = union(enum) { simple: Op, atomic: atomic.Spec, vector: vectors.Op, transfer: transfer.Spec };
 pub const Table = struct {
     entries: IdMap(Ty, Binding) = .empty,
@@ -136,6 +136,7 @@ pub fn emit(c: *C, binding: Binding, dest: Slot, args: []const g.Operand) !void 
         },
         .value_size => try measure.emit(c, .size, dest, args),
         .value_alignment => try measure.emit(c, .alignment, dest, args),
+        .vtable_size, .vtable_alignment => try measure.emitTable(c, if (op == .vtable_size) .size else .alignment, dest, args),
         .va_arg => {
             if (args.len != 0) return error.CallArity;
             try next(c, dest);
@@ -238,6 +239,7 @@ pub fn evaluate(f: *eval.Frame, binding: Binding, dest: eval.Slot, args: []const
         },
         .value_size => try measure.evaluate(f, .size, dest, args),
         .value_alignment => try measure.evaluate(f, .alignment, dest, args),
+        .vtable_size, .vtable_alignment => try measure.evaluateTable(f, if (op == .vtable_size) .size else .alignment, dest, args),
         .va_arg => {
             if (args.len != 0) return error.CallArity;
             const values = f.varargs orelse return error.MissingVariadicFrame;

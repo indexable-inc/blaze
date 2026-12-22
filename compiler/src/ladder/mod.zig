@@ -1,9 +1,10 @@
 //! Scores the front end, one rung at a time, over a directory of crates.
 //! Every file is measured alone, so one missing feature never hides another.
 //! zig build ladder -- DIR --rung=syntax [--all-files] [--failures] [--jobs=1]
-//! zig build ladder -- --score [--all] [--jobs=4]
+//! zig build ladder -- --score [--rung=flow] [--all] [--jobs=4]
 //! Every function of the pinned sysroot and the first 300 roots (all 5,000 with --all) on every
 //! rung: ok, gap (we say we do not support it) or wrong (we report an error, or broke our own rule).
+//! --rung stops there, into ladder-300.flow.ledger: `tools/fast.sh ladder --score --rung=flow` after an edit.
 //! Saved to --ledger=FILE, or ~/.blaze/ladder-{300,5000}.ledger beside the one it replaces.
 //! zig build ladder -- --compare OLD NEW
 //! What was ok in ledger OLD and is not in NEW, by cause, with places. Exit 1 when there is any.
@@ -178,8 +179,16 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
     }
     if (output != null and !score and opts.rung != .reject) return error.LedgerRequiresScore;
     if (score) {
-        if (fetch or explicit_rung or opts.oracle or opts.names_root != null or opts.all_files or roots.items.len != 0) return error.ScoreUsesPinnedInputs;
-        return @import("score.zig").run(a, io, if (all) 5000 else 300, if (opts.jobs == 0) 4 else opts.jobs, output, w);
+        if (fetch or opts.oracle or opts.names_root != null or opts.all_files or roots.items.len != 0) return error.ScoreUsesPinnedInputs;
+        const stage: @import("names.zig").Stage = if (!explicit_rung) .score else switch (opts.rung) {
+            .names => .names,
+            .items => .items,
+            .bodies => .bodies,
+            .flow => .flow,
+            .code => .code,
+            .lex, .syntax, .graph, .run, .reject => return error.RungHasNoScore,
+        };
+        return @import("score.zig").run(a, io, if (all) 5000 else 300, if (opts.jobs == 0) 4 else opts.jobs, stage, output, w);
     }
     if (build_scripts) {
         if (roots.items.len != 1) return error.ExpectedOneCorpus;

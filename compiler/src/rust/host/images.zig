@@ -385,11 +385,7 @@ fn repeat(a: A, io: std.Io, ran: ?host.Output, to: S, flag: ?S) !S {
     while (try walk.next(io)) |item| switch (item.kind) {
         .directory => {},
         // The script is the same text on every system, and rustc takes / on each.
-        .file => {
-            const path = try a.dupe(u8, item.path);
-            if (std.fs.path.sep == '\\') std.mem.replaceScalar(u8, path, '\\', '/');
-            try paths.append(a, path);
-        },
+        .file => try paths.append(a, try @import("../paths.zig").slashed(a, item.path)),
         else => return error.UnsupportedHostFile,
     };
     std.mem.sort(S, paths.items, {}, struct {

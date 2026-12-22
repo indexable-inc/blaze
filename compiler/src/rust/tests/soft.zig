@@ -1,6 +1,7 @@
 //! Every operation and cast of 16-bit and 128-bit floats: native code, the evaluator and Zig agree.
 //! The runtime routines are the ones that Zig links into this test.
 const std = @import("std");
+const host = @import("builtin");
 const ty = @import("../types/ty.zig");
 const g = @import("../flow/graph.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
@@ -23,13 +24,19 @@ fn address(comptime target: abi.Target, routine: soft.Routine) usize {
             const A = Zig(s.args[0]);
             // The linked copy follows the host. The wrapper follows the target.
             const F = if (s.args.len == 1) fn (A) callconv(.c) R else fn (A, A) callconv(.c) R;
-            const linked = @extern(*const F, .{ .name = @tagName(r) });
-            const wrapper = struct {
-                fn one(x: native.Passed(A)) callconv(cc) native.Passed(R) {
-                    return native.pass(linked(native.as(A, x)));
+            const linked = if (r == .__floatuntitf and host.cpu.arch == .x86_64 and host.os.tag == .windows) struct {
+                // Zig's copy takes this one integer as two words there.
+                fn call(x: u128) R {
+                    const halves = @extern(*const fn (u64, u64) callconv(.c) R, .{ .name = @tagName(r) });
+                    return halves(@truncate(x), @intCast(x >> 64));
                 }
-                fn two(x: native.Passed(A), y: native.Passed(A)) callconv(cc) native.Passed(R) {
-                    return native.pass(linked(native.as(A, x), native.as(A, y)));
+            }.call else @extern(*const F, .{ .name = @tagName(r) });
+            const wrapper = struct {
+                fn one(x: native.Passed(A)) callconv(cc) native.Returned(R, target) {
+                    return native.as(native.Returned(R, target), linked(native.as(A, x)));
+                }
+                fn two(x: native.Passed(A), y: native.Passed(A)) callconv(cc) native.Returned(R, target) {
+                    return native.as(native.Returned(R, target), linked(native.as(A, x), native.as(A, y)));
                 }
             };
             return if (s.args.len == 1) @intFromPtr(&wrapper.one) else @intFromPtr(&wrapper.two);
@@ -88,7 +95,7 @@ const Bench = struct {
         var code = try self.build(target, &body);
         defer code.deinit();
         const cc = comptime native.callerConvention(target);
-        const F = if (pair) fn (native.Passed(A), native.Passed(A)) callconv(cc) native.Passed(R) else fn (native.Passed(A)) callconv(cc) native.Passed(R);
+        const F = if (pair) fn (native.Passed(A), native.Passed(A)) callconv(cc) native.Returned(R, target) else fn (native.Passed(A)) callconv(cc) native.Returned(R, target);
         const run = try code.getFn(*const F, 0);
         for (0..1500) |i| {
             const x = value(A, self.rng, i);
@@ -155,6 +162,8 @@ fn value(comptime T: type, rng: std.Random, i: usize) T {
 }
 
 test "rust.code soft floats agree with the evaluator and with Zig" {
+    // As in convention.zig.
+    if (@import("builtin").zig_backend == .stage2_x86_64) return error.SkipZigTest;
     if (native.callable.len == 0) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();

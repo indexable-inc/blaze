@@ -55,7 +55,7 @@ fn Reveal(comptime C: type) type {
             defer w.depth -= 1;
             const k = c.ts.get(t);
             if (k == .ct_unevaluated) return try @import("../../types/solve/constant.zig").value(c.q, t, c.ts) orelse t;
-            if (w.reveal and k == .alias and k.alias.kind == .opaque_ and c.q.parent(k.alias.def) == c.b.owner)
+            if (w.reveal and k == .alias and k.alias.kind == .opaque_ and @import("../../types/query.zig").definer(c.q, k.alias.def) == c.b.owner)
                 return w.define(t, k.alias);
             const v = try fold.mapChildren(c.ts, t, w);
             try w.cache.put(c.a, t, v);
