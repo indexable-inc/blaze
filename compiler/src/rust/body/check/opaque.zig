@@ -36,17 +36,7 @@ pub fn declared(c: anytype, t: T) !T {
     if (!c.ts.flags(t).has_alias) return t;
     var walk: Reveal(@TypeOf(c)) = .{ .c = c, .reveal = false };
     defer walk.cache.deinit(c.a);
-    const calls = @import("calls.zig");
-    var value = try walk.visit(t);
-    var s = @import("../../types/solve/root.zig").Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try calls.environment(c));
-    const mark = c.table.owed.items.len;
-    defer calls.place(c, mark, c.b.value);
-    // What only a bound knows stays an alias.
-    return switch ((try s.normalize(&value)).status) {
-        .yes => fold.erase(c.ts, value),
-        .no, .ambiguous => value,
-        .overflow => error.ObligationOverflow,
-    };
+    return @import("calls.zig").normalized(c, try walk.visit(t));
 }
 
 fn Reveal(comptime C: type) type {

@@ -697,7 +697,9 @@ pub fn Solver(comptime Q: type) type {
                 .adt => {},
                 // The language supplies impls that the index does not list.
                 else => if (s.q.langOf(tr)) |lang| switch (lang) {
-                    .unsize, .index, .index_mut => {},
+                    .unsize, .index, .index_mut, .eq, .partial_ord => {},
+                    .add, .sub, .mul, .div, .rem, .bitand, .bitor, .bitxor, .shl, .shr => {},
+                    .add_assign, .sub_assign, .mul_assign, .div_assign, .rem_assign, .bitand_assign, .bitor_assign, .bitxor_assign, .shl_assign, .shr_assign => {},
                     else => return null,
                 },
             }

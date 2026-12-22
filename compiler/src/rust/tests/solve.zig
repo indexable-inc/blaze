@@ -240,3 +240,30 @@ test "rust.body an object with for<'a> takes what holds for every lifetime" {
         try std.testing.expectEqual(case[1], try check(source));
     }
 }
+
+test "rust.body coerce arms, operands and tuple parts to the type that is wanted there" {
+    const t = std.testing;
+    const defs = " #[lang=\"sized\"] trait S{} #[lang=\"deref\"] trait D{#[lang=\"deref_target\"] type Target;fn deref(&self)->&Self::Target;}" ++
+        " #[lang=\"eq\"] trait Eq<R=Self>{fn eq(&self,r:&R)->bool;fn ne(&self,r:&R)->bool{loop{}}} impl<A:Eq<B>,B> Eq<&B> for &A{fn eq(&self,r:&&B)->bool{loop{}}}" ++
+        " struct V; struct W; impl D for V{type Target=W;fn deref(&self)->&W{loop{}}} fn w(x:&W){} fn a(x:&mut u8){} fn b(x:&mut u8){} fn c(x:&u8){} fn p(f:fn(&mut u8)){}" ++
+        " trait I{type X;} struct H<T>{x:T} impl I for u8{type X=H<u8>;} impl I for u16{type X=(&'static u8,u8);} fn two<T:I>(_:T,_:T::X){}";
+    const cases = [_]struct { []const u8, ?@import("../body/typed.zig").Code }{
+        .{ "fn f(x:bool){p(if x {a} else {b})}", null },
+        .{ "fn f(x:bool,i:&mut u8){(match x {true=>a,false=>b})(i)}", null },
+        .{ "fn f(x:bool){let g=if x {a} else {c};}", .mismatched_types },
+        // Behind any number of references.
+        .{ "fn f(x:&V){w(&x)}", null },
+        .{ "fn f(x:&V){w(&&&x)}", null },
+        .{ "fn f(x:&H<u8>){w(&x)}", .mismatched_types },
+        // The one impl for references says that the right side is a shared one.
+        .{ "fn f<K:Eq>(x:K,y:&mut K)->bool{&x==y}", null },
+        .{ "fn f<K:Eq>(x:K,y:K)->bool{&x==y}", .mismatched_types },
+        // An associated type is known by its value, in a parameter and in an argument.
+        .{ "fn f(x:&<u8 as I>::X)->u8{x.x}", null },
+        .{ "fn f(x:&'static mut u8){two(1u16,(x,1))}", null },
+    };
+    inline for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        try t.expectEqual(case[1], try check(case[0] ++ defs));
+    }
+}
