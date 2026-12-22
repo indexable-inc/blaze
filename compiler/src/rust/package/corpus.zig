@@ -166,9 +166,8 @@ fn relative(key: S, entry: std.tar.Iterator.File) !S {
     return path[key.len + 1 ..];
 }
 
-fn unpack(a: A, io: Io, tmp: S, key: S, bytes: S) !void {
-    const dir = try Io.Dir.cwd().openDir(io, tmp, .{});
-    defer dir.close(io);
+/// Hands each entry of the archive to `to`, and checks the archive to its last byte.
+fn entries(a: A, key: S, bytes: S, to: anytype) !void {
     var input: Io.Reader = .fixed(bytes);
     const window = try a.alloc(u8, flate.max_window_len);
     defer a.free(window);
@@ -190,27 +189,11 @@ fn unpack(a: A, io: Io, tmp: S, key: S, bytes: S) !void {
         switch (entry.kind) {
             .directory => {
                 if (entry.size != 0) return error.InvalidCrateDirectory;
-                if (path.len != 0) try dir.createDirPath(io, path);
+                if (path.len != 0) try to.directory(path);
             },
             .sym_link => return error.CrateLink,
             .file => {
-                const file = dir.createFile(io, path, .{ .exclusive = true }) catch |err| switch (err) {
-                    // On case-folding volumes tar extraction leaves the last spelling’s bytes.
-                    // The private staging tree contains only files and directories we created.
-                    error.PathAlreadyExists => blk: {
-                        std.debug.print("archive path collision {s}/{s}, replacing earlier entry\n", .{ key, path });
-                        break :blk try dir.createFile(io, path, .{});
-                    },
-                    error.FileNotFound => blk: {
-                        try dir.createDirPath(io, std.fs.path.dirname(path) orelse return err);
-                        break :blk try dir.createFile(io, path, .{ .exclusive = true });
-                    },
-                    else => return err,
-                };
-                defer file.close(io);
-                var writer = file.writer(io, &output);
-                try it.streamRemaining(entry, &writer.interface);
-                try writer.interface.flush();
+                try to.file(path, &it, entry, &output);
                 if (std.mem.eql(u8, path, "Cargo.toml")) manifest = true;
             },
         }
@@ -224,6 +207,94 @@ fn unpack(a: A, io: Io, tmp: S, key: S, bytes: S) !void {
     }
     if (input.bufferedLen() != 0) return error.CrateTrailingData;
     if (!manifest) return error.MissingCrateManifest;
+}
+
+const Unpack = struct {
+    io: Io,
+    dir: Io.Dir,
+    key: S,
+
+    fn directory(u: Unpack, path: S) !void {
+        try u.dir.createDirPath(u.io, path);
+    }
+
+    fn file(u: Unpack, path: S, it: *std.tar.Iterator, entry: std.tar.Iterator.File, output: []u8) !void {
+        const dir = u.dir;
+        const io = u.io;
+        const made = dir.createFile(io, path, .{ .exclusive = true }) catch |err| switch (err) {
+            // On case-folding volumes tar extraction leaves the last spelling’s bytes.
+            // The private staging tree contains only files and directories we created.
+            error.PathAlreadyExists => blk: {
+                std.debug.print("archive path collision {s}/{s}, replacing earlier entry\n", .{ u.key, path });
+                break :blk try dir.createFile(io, path, .{});
+            },
+            error.FileNotFound => blk: {
+                try dir.createDirPath(io, std.fs.path.dirname(path) orelse return err);
+                break :blk try dir.createFile(io, path, .{ .exclusive = true });
+            },
+            else => return err,
+        };
+        defer made.close(io);
+        var writer = made.writer(io, output);
+        try it.streamRemaining(entry, &writer.interface);
+        try writer.interface.flush();
+    }
+};
+
+fn unpack(a: A, io: Io, tmp: S, key: S, bytes: S) !void {
+    const dir = try Io.Dir.cwd().openDir(io, tmp, .{});
+    defer dir.close(io);
+    return entries(a, key, bytes, Unpack{ .io = io, .dir = dir, .key = key });
+}
+
+/// What an archive holds, by path.
+const Listed = struct {
+    a: A,
+    files: std.StringHashMapUnmanaged([32]u8) = .empty,
+
+    fn directory(_: *Listed, _: S) !void {}
+
+    fn file(l: *Listed, path: S, it: *std.tar.Iterator, entry: std.tar.Iterator.File, output: []u8) !void {
+        var h: Io.Writer.Hashing(std.crypto.hash.Blake3) = .init(output);
+        try it.streamRemaining(entry, &h.writer);
+        try h.writer.flush();
+        var digest: [32]u8 = undefined;
+        h.hasher.final(&digest);
+        try l.files.put(l.a, try l.a.dupe(u8, path), digest);
+    }
+};
+
+/// Whether `dir`, src/<name>-<version> of a corpus, holds the files of the archive with this checksum and nothing else.
+/// `why` names the file of a refusal.
+pub fn intact(a: A, io: Io, dir: S, checksum: [32]u8, why: *S) !void {
+    const key = std.fs.path.basename(dir);
+    const src = std.fs.path.dirname(dir) orelse return error.UnpublishedPackage;
+    const base = std.fs.path.dirname(src) orelse return error.UnpublishedPackage;
+    why.* = try std.mem.concat(a, u8, &.{ base, "/crates/", key, ".crate" });
+    const bytes = Io.Dir.cwd().readFileAlloc(io, why.*, a, .limited(64 << 20)) catch |err| return switch (err) {
+        error.FileNotFound => error.MissingCrateArchive,
+        else => err,
+    };
+    try verify(bytes, &std.fmt.bytesToHex(checksum, .lower));
+    var listed: Listed = .{ .a = a };
+    try entries(a, key, bytes, &listed);
+    var open = try Io.Dir.cwd().openDir(io, dir, .{ .iterate = true, .follow_symlinks = false });
+    defer open.close(io);
+    var walk = try open.walk(a);
+    defer walk.deinit();
+    var found: usize = 0;
+    while (try walk.next(io)) |entry| {
+        if (entry.kind == .directory) continue;
+        why.* = try std.fs.path.join(a, &.{ dir, entry.path });
+        if (entry.kind != .file) return error.UnlistedPackageFile;
+        const want = listed.files.get(entry.path) orelse return error.UnlistedPackageFile;
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.Blake3.hash(try open.readFileAlloc(io, entry.path, a, .limited(max_expanded)), &digest, .{});
+        if (!std.mem.eql(u8, &digest, &want)) return error.ChangedPackageFile;
+        found += 1;
+    }
+    why.* = dir;
+    if (found != listed.files.count()) return error.MissingPackageFile;
 }
 
 fn publish(a: A, io: Io, src_dir: S, key: S, bytes: S, checksum: S) !void {
@@ -282,4 +353,52 @@ test "rust.package archive verifies before decoding and publishes atomically" {
             try t.expectEqualStrings("data", data);
         }
     }
+}
+
+/// For tests: a corpus in `base` with one package, which has a manifest and include/x.h. Returns its checksum.
+pub fn sample(a: A, io: Io, base: S, key: S) ![32]u8 {
+    var out: Io.Writer.Allocating = try .initCapacity(a, 4096);
+    const window = try a.alloc(u8, flate.max_window_len);
+    var gzip = try flate.Compress.init(&out.writer, window, .gzip, .default);
+    var tar: std.tar.Writer = .{ .underlying_writer = &gzip.writer };
+    for ([_][2]S{ .{ "Cargo.toml", "manifest" }, .{ "include/x.h", "data" } }) |file| try tar.writeFileBytes(try fmt(a, "{s}/{s}", .{ key, file[0] }), file[1], .{});
+    try tar.finishPedantically();
+    try gzip.finish();
+    var checksum: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(out.written(), &checksum, .{});
+    const src = try fmt(a, "{s}/src", .{base});
+    const crates = try fmt(a, "{s}/crates", .{base});
+    for ([_]S{ src, crates }) |dir| try Io.Dir.cwd().createDirPath(io, dir);
+    try publish(a, io, src, key, out.written(), &std.fmt.bytesToHex(checksum, .lower));
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = try fmt(a, "{s}/{s}.crate", .{ crates, key }), .data = out.written() });
+    return checksum;
+}
+
+test "rust.package a package is intact only with the files of its archive" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const key = "sample-1.0.0";
+    const checksum = try sample(a, t.io, base, key);
+    const dir = try std.fs.path.join(a, &.{ base, "src", key });
+    var why: S = "";
+    try intact(a, t.io, dir, checksum, &why);
+    try t.expectError(error.CrateChecksumMismatch, intact(a, t.io, dir, @splat(0), &why));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/" ++ key ++ "/secret", .data = "" });
+    try t.expectError(error.UnlistedPackageFile, intact(a, t.io, dir, checksum, &why));
+    try t.expectEqualStrings("secret", std.fs.path.basename(why));
+    try tmp.dir.deleteFile(t.io, "src/" ++ key ++ "/secret");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/" ++ key ++ "/include/x.h", .data = "date" });
+    try t.expectError(error.ChangedPackageFile, intact(a, t.io, dir, checksum, &why));
+    try tmp.dir.deleteFile(t.io, "src/" ++ key ++ "/include/x.h");
+    try t.expectError(error.MissingPackageFile, intact(a, t.io, dir, checksum, &why));
+    if (@import("builtin").os.tag == .windows) return;
+    try tmp.dir.symLink(t.io, "../Cargo.toml", "src/" ++ key ++ "/include/x.h", .{});
+    try t.expectError(error.UnlistedPackageFile, intact(a, t.io, dir, checksum, &why));
+    try tmp.dir.deleteTree(t.io, "crates");
+    try t.expectError(error.MissingCrateArchive, intact(a, t.io, dir, checksum, &why));
 }
