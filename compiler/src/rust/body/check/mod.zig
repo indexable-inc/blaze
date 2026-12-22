@@ -113,9 +113,10 @@ pub fn Context(comptime Q: type) type {
         table: types.infer.Table,
         cache: *types.solve.Cache,
         env: ?T = null,
-        scope: ?std.AutoHashMapUnmanaged(ids.Def, void) = null,
+        /// Traits in scope, by the list that names give the function or a block.
+        scope: std.AutoHashMapUnmanaged([*]const ids.Def, std.AutoHashMapUnmanaged(ids.Def, void)) = .empty,
         method_goals: std.AutoHashMapUnmanaged(T, bool) = .empty,
-        method_names: std.AutoHashMapUnmanaged(ids.Symbol, []const ids.Def) = .empty,
+        method_names: std.AutoHashMapUnmanaged(struct { scope: ?[*]const ids.Def, name: ids.Symbol }, []const ids.Def) = .empty,
         expr_ty: []T,
         pat_ty: []T,
         local_ty: []T,
