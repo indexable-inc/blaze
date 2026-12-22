@@ -369,7 +369,10 @@ const FieldMap = std.AutoHashMapUnmanaged(FieldKey, u32);
 pub fn fields(c: anytype, d: ids.Def) ![]const ids.Def {
     const adt = try c.q.adt(d);
     if (adt.kind == .enum_) return error.EnumProjection;
-    const fs = adt.variants[0].fields;
+    return indexFields(c, d, adt.variants[0].fields);
+}
+
+pub fn indexFields(c: anytype, d: ids.Def, fs: []const ids.Def) ![]const ids.Def {
     if (!(try c.indexed.getOrPut(c.a, d)).found_existing) {
         for (fs, 0..) |f, i| {
             const key: FieldKey = .{ .owner = d, .name = c.q.name(f) };
@@ -398,32 +401,64 @@ pub fn project(c: anytype, e: E, v: T, name: ids.Symbol) !T {
 fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anyerror!T {
     if (comptime !@hasDecl(@TypeOf(c.q.*), "name")) return error.RecordFacts;
     const path = x.path;
-    if (path.rest.len != 0 or path.args.len != 0) return error.RecordPath;
-    const d = switch (path.base) {
-        .res => |r| if (r == .def) r.def else return error.RecordResolution,
+    if (path.rest.len > 1 or path.args.len > 1) return error.RecordPath;
+    var fixed: ?T = null;
+    const target = switch (path.base) {
+        .res => |r| switch (r) {
+            .def => |item| item,
+            .self_type, .self_constructor => |impl| blk: {
+                if (c.q.kind(impl) != .impl) return error.AbstractSelfRecord;
+                fixed = try types.fold.erase(c.ts, try c.q.typeOf(impl));
+                if (c.ts.tag(fixed.?) != .adt) return error.NonAdtSelfRecord;
+                break :blk c.ts.get(fixed.?).adt.def;
+            },
+            else => return error.RecordResolution,
+        },
         .lang => |item| switch (item) {
             inline else => |l| c.q.lang(l) orelse return error.MissingLangItem,
         },
         else => return error.RecordQualification,
     };
-    if (c.q.kind(d) != .struct_) return error.RecordKind;
+    var d = if (c.q.kind(target) == .variant) c.q.parent(target) orelse return error.VariantParent else target;
+    if (c.q.kind(d) == .type_alias) {
+        const subst = try calls.freshArgs(c, d);
+        if (path.args.len != 0) try @import("associated.zig").explicit(c, e, d, subst, &path.args[0]);
+        try calls.bounds(c, e, d, subst);
+        fixed = try fieldType(c, d, subst);
+        if (c.ts.tag(fixed.?) != .adt) return error.RecordAlias;
+        d = c.ts.get(fixed.?).adt.def;
+    }
+    switch (c.q.kind(d)) {
+        .struct_, .enum_, .union_ => {},
+        else => return error.RecordKind,
+    }
     const adt = try c.q.adt(d);
-    if (adt.flags.non_exhaustive and d.crate != c.b.owner.crate) return error.NonExhaustiveConstruction;
-    const args = try calls.freshArgs(c, d);
+    if (adt.kind != .enum_ and adt.flags.non_exhaustive and d.crate != c.b.owner.crate) return error.NonExhaustiveConstruction;
+    const args = if (fixed) |v| c.ts.get(v).adt.args else try calls.freshArgs(c, d);
+    if (path.args.len != 0 and fixed == null) try @import("associated.zig").explicit(c, e, d, args, &path.args[0]);
     const result = try c.ts.make(.{ .adt = .{ .def = d, .args = args } });
     if (expected) |hint| _ = try types.relate.eq(&c.table, result, hint);
     try calls.bounds(c, e, d, args);
-    c.resolution[@backingInt(e)] = .{ .item = .{ .def = d, .args = args } };
-    const fs = try fields(c, d);
+    const variant = if (adt.kind == .enum_) blk: {
+        const name = if (path.rest.len == 1) path.rest[0] else if (c.q.kind(target) == .variant) c.q.name(target) else return error.RecordVariant;
+        if (!(try c.indexed.getOrPut(c.a, d)).found_existing) {
+            for (adt.variants, 0..) |v, j| try c.field_index.put(c.a, .{ .owner = d, .name = c.q.name(v.def) }, @intCast(j));
+        }
+        break :blk adt.variants[c.field_index.get(.{ .owner = d, .name = name }) orelse return error.RecordVariant];
+    } else if (path.rest.len == 0) adt.variants[0] else return error.RecordAssociated;
+    c.resolution[@backingInt(e)] = .{ .item = .{ .def = variant.def, .args = args } };
+    const fs = try indexFields(c, variant.def, variant.fields);
+    if (adt.kind != .struct_ and x.base != .none) return error.NonStructUpdate;
+    if (adt.kind == .union_ and x.fields.len != 1) return error.UnionFieldCount;
     const seen = try fill(c.a, bool, fs.len, false);
     for (c.b.list(x.fields)) |f| {
-        const index = c.field_index.get(.{ .owner = d, .name = f.name }) orelse return c.fault(f.value, .not_a_struct_field, result, .err);
+        const index = c.field_index.get(.{ .owner = variant.def, .name = f.name }) orelse return c.fault(f.value, .not_a_struct_field, result, .err);
         if (seen[index]) return error.DuplicateFieldInitializer;
         seen[index] = true;
         _ = try c.expr(f.value, try fieldType(c, fs[index], args));
     }
     switch (x.base) {
-        .none => if (x.fields.len != fs.len) return c.fault(e, .missing_field, result, .err),
+        .none => if (adt.kind != .union_ and x.fields.len != fs.len) return c.fault(e, .missing_field, result, .err),
         .rest => return error.DefaultFields,
         .value => |base| {
             const original = try c.expr(base, null);

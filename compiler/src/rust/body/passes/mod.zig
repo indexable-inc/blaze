@@ -191,6 +191,7 @@ fn privacy(ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Typed) 
             },
             .struct_ => {
                 if (r != .item) return error.StructVisibility;
+                if (q.kind(r.item.def) == .variant) continue;
                 const adt = try q.adt(r.item.def);
                 for (adt.variants[0].fields) |field| if (!try @import("../visibility.zig").visible(q, field, b.owner))
                     return .{ .origin = b.expr_origins[i], .code = .private };

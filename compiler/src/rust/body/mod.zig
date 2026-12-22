@@ -38,6 +38,8 @@ test "rust.body source to erased columns and rustc UI codes" {
         .{ "fn f()->u8 { let x = const { 3 }; x }", null },
         .{ "fn f()->[u32;3] { [const { 7 }; 3] }", null },
         .{ "fn f()->u8 { const { true } }", .mismatched_types },
+        .{ "fn f()->E { E::Item { a:3 } } enum E { Item { a:u32 } }", null },
+        .{ "fn f()->R { R { a:3 } } struct R { a:u32, b:u32 }", .missing_field },
         .{ "fn f()->i32 {true}", .mismatched_types },
         .{ "fn f(){f(1);}", .argument_count },
         .{ "fn f(x:bool)->bool {x+x}", .invalid_operand },

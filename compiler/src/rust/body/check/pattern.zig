@@ -220,9 +220,7 @@ fn constructor(c: anytype, p: h.Pat, t: T, mode: Mode, path: *const h.Path, dept
         },
         .struct_ => |x| {
             if (foreign and !x.rest) return error.NonExhaustiveRecordPattern;
-            if (!(try c.indexed.getOrPut(c.a, v.def)).found_existing) {
-                for (v.fields, 0..) |f, j| try c.field_index.put(c.a, .{ .owner = v.def, .name = q.name(f) }, @intCast(j));
-            }
+            _ = try @import("mod.zig").indexFields(c, v.def, v.fields);
             var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
             defer seen.deinit(c.a);
             for (c.b.list(x.fields)) |field| {
