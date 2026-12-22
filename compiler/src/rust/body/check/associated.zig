@@ -308,7 +308,7 @@ pub fn path(c: anytype, e: Expr, p: *const hir.Path) anyerror!T {
         if (resolution != .item) return error.ExplicitPathArguments;
         const def = resolution.item.def;
         const owner = switch (c.q.kind(def)) {
-            .fn_, .assoc_fn => def,
+            .fn_, .assoc_fn, .assoc_const => def,
             .constructor => try constructorOwner(c.q, def),
             else => return error.ExplicitPathArguments,
         };

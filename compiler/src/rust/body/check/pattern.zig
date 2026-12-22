@@ -427,7 +427,14 @@ fn sequence(c: anytype, p: h.Pat, t: T, mode: Mode, children: []const h.Pat, dep
             }
             break :blk arr.elem;
         },
-        .infer => return error.UnknownSlicePattern,
+        // `let [a, b] = x.try_into()?`: a pattern that must match every value can only be an array's.
+        .infer => blk: {
+            if (!c.irrefutable or rest != null) return error.UnknownSlicePattern;
+            const count = try c.ts.make(.{ .ct_int = .{ .ty = .usize, .w0 = @intCast(required), .w1 = 0, .w2 = 0, .w3 = 0 } });
+            const each = try c.fresh(.general);
+            try expect(c, p, t, try c.ts.make(.{ .array = .{ .len = count, .elem = each } }));
+            break :blk each;
+        },
         .alias => return error.UnresolvedSlicePattern,
         else => return report(c, p, .expected_sequence, t, .err),
     };

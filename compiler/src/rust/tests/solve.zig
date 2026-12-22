@@ -1550,6 +1550,15 @@ test "rust.body what a value's own parts say comes before what a bound in scope 
     through.row("fn f()->V<[u16;4]>{let v=V(loop{}); r(&v); v}", true);
     through.row("fn f(){let v=V(1u8); r(&v);}", .type_annotations_needed);
     try through.end();
+    // Only a pattern that must match every value says that an unknown type is an array.
+    var sliced: Table = .{ .after = base ++ "fn mk<T>()->T{loop{}} trait S<const N:usize,X>{const D:Self;} impl<const N:usize,X> S<N,X> for (){const D:()=();} " };
+    sliced.row("fn f()->u8{let [a,b]=mk();let c:u8=a;b}", null);
+    sliced.row("fn f()->u8{let ([a,_],n)=(mk(),1u8);a}", null);
+    sliced.row("fn f(){let [a]=mk();let c:u8=a;let d:[bool;1]=[a];}", true);
+    sliced.row("fn f(){let _:()=S::<3,u8>::D;}", null);
+    sliced.row("fn f(){let _:()=S::<3>::D;}", true);
+    sliced.row("fn f(){let _=<()>::D::<u8>;}", true);
+    try sliced.end();
     // A generated table: each part of the search asks only the arms that can match there.
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(std.testing.allocator);
