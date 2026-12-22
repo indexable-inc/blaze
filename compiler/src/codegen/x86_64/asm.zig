@@ -1,8 +1,9 @@
-//! Encodes the text of x86-64 instructions in Intel syntax, one statement at a time. Forms come from the
+//! Encodes the text of x86-64 instructions, one statement at a time, in Intel syntax or as `att.zig` reads it. Forms come from the
 //! tables below, and for AVX-512 from `evex.zig`; what no row covers is refused.
 const std = @import("std");
 const asmr = @import("../assembler.zig");
 const evex = @import("evex.zig");
+const att = @import("att.zig");
 const Error = asmr.Error;
 const Output = asmr.Output;
 const eql = std.mem.eql;
@@ -22,7 +23,7 @@ pub const Reg = struct {
         return @as(u5, @intFromBool(r.upper)) << 4 | r.n;
     }
 };
-const Memory = struct {
+pub const Memory = struct {
     /// Bytes, or 0 when the text does not say.
     size: u8 = 0,
     segment: ?u8 = null,
@@ -47,7 +48,7 @@ fn need(ok: bool) Error!void {
     if (!ok) return error.InvalidOperands;
 }
 
-fn register(s: []const u8) ?Reg {
+pub fn register(s: []const u8) ?Reg {
     const old = [_][]const u8{ "ax", "cx", "dx", "bx", "sp", "bp", "si", "di" };
     if (s.len == 3 and (s[0] == 'r' or s[0] == 'e')) for (old, 0..) |name, i| if (eql(u8, s[1..], name)) return .{ .n = @intCast(i), .size = if (s[0] == 'r') 8 else 4 };
     if (s.len == 2) {
@@ -77,6 +78,9 @@ fn register(s: []const u8) ?Reg {
     return null;
 }
 
+/// The prefix of each segment register.
+pub const segments = [_]u8{ 0x26, 0x2e, 0x36, 0x3e, 0x64, 0x65 };
+
 /// `text` keeps the case that names of labels have.
 fn operand(low: []const u8, text: []const u8) Error!Operand {
     if (register(low)) |r| return .{ .reg = r };
@@ -95,7 +99,7 @@ fn operand(low: []const u8, text: []const u8) Error!Operand {
         break true;
     } else false;
     if (s.len > 3 and s[2] == ':') if (register(s[0..2])) |r| if (r.class == .segment) {
-        m.segment = ([_]u8{ 0x26, 0x2e, 0x36, 0x3e, 0x64, 0x65 })[r.n];
+        m.segment = segments[r.n];
         s = s[3..];
         t = t[3..];
         memory = true;
@@ -128,7 +132,7 @@ fn operand(low: []const u8, text: []const u8) Error!Operand {
 }
 
 /// Adds the terms of an address.
-fn terms(m: *Memory, low: []const u8, text: []const u8) Error!void {
+pub fn terms(m: *Memory, low: []const u8, text: []const u8) Error!void {
     var at: usize = 0;
     var negative = false;
     while (at < low.len) {
@@ -360,36 +364,40 @@ const conds = [_]struct { []const u8, u4 }{
     .{ "ne", 5 },  .{ "nz", 5 },  .{ "be", 6 }, .{ "na", 6 },   .{ "a", 7 },   .{ "nbe", 7 }, .{ "s", 8 },   .{ "ns", 9 },  .{ "p", 10 }, .{ "pe", 10 },
     .{ "np", 11 }, .{ "po", 11 }, .{ "l", 12 }, .{ "nge", 12 }, .{ "ge", 13 }, .{ "nl", 13 }, .{ "le", 14 }, .{ "ng", 14 }, .{ "g", 15 }, .{ "nle", 15 },
 };
-fn cond(s: []const u8) ?u4 {
+pub fn cond(s: []const u8) ?u4 {
     for (conds) |c| if (eql(u8, s, c[0])) return c[1];
     return null;
 }
 
-fn fixedBytes(name: []const u8) ?[]const u8 {
+pub fn fixedBytes(name: []const u8) ?[]const u8 {
     const Row = struct { []const u8, []const u8 };
     const rows = [_]Row{
-        .{ "nop", "\x90" },                 .{ "pause", "\xf3\x90" },      .{ "ret", "\xc3" },             .{ "retq", "\xc3" },
-        .{ "int3", "\xcc" },                .{ "ud2", "\x0f\x0b" },        .{ "hlt", "\xf4" },             .{ "syscall", "\x0f\x05" },
-        .{ "sysenter", "\x0f\x34" },        .{ "sysret", "\x0f\x07" },     .{ "sysretq", "\x48\x0f\x07" }, .{ "cpuid", "\x0f\xa2" },
-        .{ "rdtsc", "\x0f\x31" },           .{ "rdtscp", "\x0f\x01\xf9" }, .{ "rdpmc", "\x0f\x33" },       .{ "xgetbv", "\x0f\x01\xd0" },
-        .{ "xsetbv", "\x0f\x01\xd1" },      .{ "rdmsr", "\x0f\x32" },      .{ "wrmsr", "\x0f\x30" },       .{ "cli", "\xfa" },
-        .{ "sti", "\xfb" },                 .{ "cld", "\xfc" },            .{ "std", "\xfd" },             .{ "clc", "\xf8" },
-        .{ "stc", "\xf9" },                 .{ "cmc", "\xf5" },            .{ "mfence", "\x0f\xae\xf0" },  .{ "lfence", "\x0f\xae\xe8" },
-        .{ "sfence", "\x0f\xae\xf8" },      .{ "pushfq", "\x9c" },         .{ "pushf", "\x9c" },           .{ "popfq", "\x9d" },
-        .{ "popf", "\x9d" },                .{ "cdq", "\x99" },            .{ "cqo", "\x48\x99" },         .{ "cdqe", "\x48\x98" },
-        .{ "cwde", "\x98" },                .{ "cwd", "\x66\x99" },        .{ "cbw", "\x66\x98" },         .{ "swapgs", "\x0f\x01\xf8" },
-        .{ "iretq", "\x48\xcf" },           .{ "iretd", "\xcf" },          .{ "wbinvd", "\x0f\x09" },      .{ "invd", "\x0f\x08" },
-        .{ "leave", "\xc9" },               .{ "fninit", "\xdb\xe3" },     .{ "fnclex", "\xdb\xe2" },      .{ "emms", "\x0f\x77" },
-        .{ "endbr64", "\xf3\x0f\x1e\xfa" }, .{ "sahf", "\x9e" },           .{ "lahf", "\x9f" },            .{ "vzeroupper", "\xc5\xf8\x77" },
-        .{ "vzeroall", "\xc5\xfc\x77" },    .{ "movsb", "\xa4" },          .{ "movsw", "\x66\xa5" },       .{ "movsd", "\xa5" },
-        .{ "movsq", "\x48\xa5" },           .{ "stosb", "\xaa" },          .{ "stosw", "\x66\xab" },       .{ "stosd", "\xab" },
-        .{ "stosq", "\x48\xab" },           .{ "lodsb", "\xac" },          .{ "lodsw", "\x66\xad" },       .{ "lodsd", "\xad" },
-        .{ "lodsq", "\x48\xad" },           .{ "scasb", "\xae" },          .{ "scasw", "\x66\xaf" },       .{ "scasd", "\xaf" },
-        .{ "scasq", "\x48\xaf" },           .{ "cmpsb", "\xa6" },          .{ "cmpsw", "\x66\xa7" },       .{ "cmpsd", "\xa7" },
-        .{ "cmpsq", "\x48\xa7" },           .{ "insb", "\x6c" },           .{ "insw", "\x66\x6d" },        .{ "insd", "\x6d" },
-        .{ "outsb", "\x6e" },               .{ "outsw", "\x66\x6f" },      .{ "outsd", "\x6f" },           .{ "monitor", "\x0f\x01\xc8" },
-        .{ "mwait", "\x0f\x01\xc9" },       .{ "stac", "\x0f\x01\xcb" },   .{ "clac", "\x0f\x01\xca" },    .{ "clts", "\x0f\x06" },
-        .{ "vmcall", "\x0f\x01\xc1" },      .{ "xend", "\x0f\x01\xd5" },   .{ "xtest", "\x0f\x01\xd6" },   .{ "serialize", "\x0f\x01\xe8" },
+        .{ "nop", "\x90" },                 .{ "pause", "\xf3\x90" },        .{ "ret", "\xc3" },             .{ "retq", "\xc3" },
+        .{ "int3", "\xcc" },                .{ "ud2", "\x0f\x0b" },          .{ "hlt", "\xf4" },             .{ "syscall", "\x0f\x05" },
+        .{ "sysenter", "\x0f\x34" },        .{ "sysret", "\x0f\x07" },       .{ "sysretq", "\x48\x0f\x07" }, .{ "cpuid", "\x0f\xa2" },
+        .{ "rdtsc", "\x0f\x31" },           .{ "rdtscp", "\x0f\x01\xf9" },   .{ "rdpmc", "\x0f\x33" },       .{ "xgetbv", "\x0f\x01\xd0" },
+        .{ "xsetbv", "\x0f\x01\xd1" },      .{ "rdmsr", "\x0f\x32" },        .{ "wrmsr", "\x0f\x30" },       .{ "cli", "\xfa" },
+        .{ "sti", "\xfb" },                 .{ "cld", "\xfc" },              .{ "std", "\xfd" },             .{ "clc", "\xf8" },
+        .{ "stc", "\xf9" },                 .{ "cmc", "\xf5" },              .{ "mfence", "\x0f\xae\xf0" },  .{ "lfence", "\x0f\xae\xe8" },
+        .{ "sfence", "\x0f\xae\xf8" },      .{ "pushfq", "\x9c" },           .{ "pushf", "\x9c" },           .{ "popfq", "\x9d" },
+        .{ "popf", "\x9d" },                .{ "cdq", "\x99" },              .{ "cqo", "\x48\x99" },         .{ "cdqe", "\x48\x98" },
+        .{ "cwde", "\x98" },                .{ "cwd", "\x66\x99" },          .{ "cbw", "\x66\x98" },         .{ "swapgs", "\x0f\x01\xf8" },
+        .{ "iretq", "\x48\xcf" },           .{ "iretd", "\xcf" },            .{ "wbinvd", "\x0f\x09" },      .{ "invd", "\x0f\x08" },
+        .{ "leave", "\xc9" },               .{ "fninit", "\xdb\xe3" },       .{ "fnclex", "\xdb\xe2" },      .{ "emms", "\x0f\x77" },
+        .{ "endbr64", "\xf3\x0f\x1e\xfa" }, .{ "sahf", "\x9e" },             .{ "lahf", "\x9f" },            .{ "vzeroupper", "\xc5\xf8\x77" },
+        .{ "vzeroall", "\xc5\xfc\x77" },    .{ "movsb", "\xa4" },            .{ "movsw", "\x66\xa5" },       .{ "movsd", "\xa5" },
+        .{ "movsq", "\x48\xa5" },           .{ "stosb", "\xaa" },            .{ "stosw", "\x66\xab" },       .{ "stosd", "\xab" },
+        .{ "stosq", "\x48\xab" },           .{ "lodsb", "\xac" },            .{ "lodsw", "\x66\xad" },       .{ "lodsd", "\xad" },
+        .{ "lodsq", "\x48\xad" },           .{ "scasb", "\xae" },            .{ "scasw", "\x66\xaf" },       .{ "scasd", "\xaf" },
+        .{ "scasq", "\x48\xaf" },           .{ "cmpsb", "\xa6" },            .{ "cmpsw", "\x66\xa7" },       .{ "cmpsd", "\xa7" },
+        .{ "cmpsq", "\x48\xa7" },           .{ "insb", "\x6c" },             .{ "insw", "\x66\x6d" },        .{ "insd", "\x6d" },
+        .{ "outsb", "\x6e" },               .{ "outsw", "\x66\x6f" },        .{ "outsd", "\x6f" },           .{ "monitor", "\x0f\x01\xc8" },
+        .{ "mwait", "\x0f\x01\xc9" },       .{ "stac", "\x0f\x01\xcb" },     .{ "clac", "\x0f\x01\xca" },    .{ "clts", "\x0f\x06" },
+        .{ "vmcall", "\x0f\x01\xc1" },      .{ "xend", "\x0f\x01\xd5" },     .{ "xtest", "\x0f\x01\xd6" },   .{ "serialize", "\x0f\x01\xe8" },
+        .{ "vmlaunch", "\x0f\x01\xc2" },    .{ "vmresume", "\x0f\x01\xc3" }, .{ "vmxoff", "\x0f\x01\xc4" },  .{ "vmfunc", "\x0f\x01\xd4" },
+        .{ "vmmcall", "\x0f\x01\xd9" },     .{ "stgi", "\x0f\x01\xdc" },     .{ "clgi", "\x0f\x01\xdd" },    .{ "encls", "\x0f\x01\xcf" },
+        .{ "enclu", "\x0f\x01\xd7" },       .{ "enclv", "\x0f\x01\xc0" },    .{ "retf", "\xcb" },            .{ "retfq", "\x48\xcb" },
+        .{ "rsm", "\x0f\xaa" },             .{ "fnop", "\xd9\xd0" },
     };
     for (rows) |r| if (eql(u8, name, r[0])) return r[1];
     return null;
@@ -425,12 +433,18 @@ pub const Target = struct {
     pub const align_is_power = false;
     pub const nop = "\x90";
     /// The code after them runs only if something goes there.
-    pub const last: []const []const u8 = &.{ "jmp", "ret", "ud2", "hlt", "iretq", "sysretq" };
+    pub const last: []const []const u8 = &.{ "jmp", "jmpq", "ret", "retq", "ud2", "hlt", "iretq", "iretd", "sysretq", "sysret", "retf", "retfq", "lret", "lretq", "lretl" };
     pub const comments: asmr.Comments = .{ .line = &.{ "#", "//" } };
 
-    pub fn directive(_: *Target, _: *Output, name: []const u8, _: []const u8) Error!void {
-        // The syntax is an option of the block.
-        return if (eql(u8, name, ".intel_syntax")) {} else error.UnknownInstruction;
+    /// The syntax is AT&T's.
+    att: bool = false,
+
+    pub fn directive(t: *Target, _: *Output, name: []const u8, args: []const u8) Error!void {
+        if (eql(u8, name, ".intel_syntax") and (args.len == 0 or eql(u8, args, "noprefix"))) {
+            t.att = false;
+        } else if (eql(u8, name, ".att_syntax") and (args.len == 0 or eql(u8, args, "prefix"))) {
+            t.att = true;
+        } else return error.UnknownInstruction;
     }
 
     pub fn instruction(t: *Target, o: *Output, name: []const u8, text: []const u8) Error!void {
@@ -443,6 +457,7 @@ pub const Target = struct {
             if (end == 0) return;
             return t.instruction(o, low[0..end], std.mem.trim(u8, text[end..], " \t"));
         };
+        if (t.att) return att.instruction(o, name, text);
         if (low.len == 0) return o.bytes.appendSlice(o.a, fixedBytes(name) orelse return error.UnknownInstruction);
         var low_parts: [6][]const u8 = undefined;
         var parts: [6][]const u8 = undefined;
@@ -452,8 +467,6 @@ pub const Target = struct {
         var list: [6]Operand = undefined;
         var count: usize = 0;
         var extra: evex.Extra = .{};
-        // Only AVX-512 has these, and nothing else may see them.
-        var wide = false;
         for (lows, names, 0..) |l, n, i| {
             if (evex.Extra.rounding(l)) |q| {
                 try need(extra.quiet == null and i != 0);
@@ -461,27 +474,61 @@ pub const Target = struct {
                 continue;
             }
             const s = if (i == 0) try extra.strip(l) else l;
-            const x = try operand(s, n[0..s.len]);
-            switch (x) {
-                .reg => |r| wide = wide or r.upper or r.class == .mask or (r.class == .vector and r.size == 64),
-                .mem => |m| wide = wide or m.upper or m.times != 0 or m.size == 64 or m.lanes == 64,
-                else => {},
-            }
-            list[count] = x;
+            list[count] = try operand(s, n[0..s.len]);
             count += 1;
         }
-        const v = list[0..count];
-        if (wide or extra.any()) return if (!try evex.encode(o, name, v, extra)) error.UnknownInstruction;
-        const at = o.bytes.items.len;
-        inline for (.{ flow, integer, system, vector }) |group| if (group(o, name, v) catch |err| {
-            // Older forms of an instruction take less than its form with EVEX.
-            if (err != error.InvalidOperands or name[0] != 'v') return err;
-            o.bytes.shrinkRetainingCapacity(at);
-            return if (!(evex.encode(o, name, v, extra) catch return err)) err;
-        }) return;
-        return if (!try evex.encode(o, name, v, extra)) error.UnknownInstruction;
+        return encode(o, name, list[0..count], extra);
     }
 };
+
+/// The comparisons that a name can hold in place of a number. The first eight are those of SSE.
+const predicates = [_][]const u8{
+    "eq",    "lt",    "le",    "unord",   "neq",    "nlt",    "nle",    "ord",   "eq_uq", "nge",    "ngt",    "false",    "neq_oq", "ge",    "gt",    "true",
+    "eq_os", "lt_oq", "le_oq", "unord_s", "neq_us", "nlt_uq", "nle_uq", "ord_s", "eq_us", "nge_uq", "ngt_uq", "false_os", "neq_os", "ge_oq", "gt_oq", "true_us",
+};
+/// `cmpltps` is `cmpps` with 1 at its end, and `vpcmpleud` is `vpcmpud` with 2.
+fn compared(a: std.mem.Allocator, name: []const u8) Error!?struct { []const u8, u8 } {
+    const vex = name[0] == 'v';
+    const lead: []const u8 = if (!vex) "cmp" else if (std.mem.startsWith(u8, name, "vpcmp")) "vpcmp" else "vcmp";
+    if (!std.mem.startsWith(u8, name, lead)) return null;
+    const integers = lead.len == 5;
+    // `vpcmpeqd` and `vpcmpgtd` are instructions of their own.
+    const tails: []const []const u8 = if (integers) &.{ "ub", "uw", "ud", "uq", "b", "w", "d", "q" } else &.{ "ps", "pd", "ss", "sd", "ph", "sh" };
+    for (tails) |tail| if (name.len > lead.len + tail.len and std.mem.endsWith(u8, name, tail)) {
+        const word = name[lead.len .. name.len - tail.len];
+        for (predicates[0..if (vex and !integers) 32 else 8], 0..) |p, i| if (eql(u8, p, word)) {
+            if (integers and (i == 3 or i == 7 or (i == 0 and tail.len == 1))) return null;
+            return .{ try std.mem.concat(a, u8, &.{ lead, tail }), @intCast(i) };
+        };
+    };
+    return null;
+}
+
+/// Encodes one instruction with operands, in the order of Intel's syntax.
+pub fn encode(o: *Output, name: []const u8, v: []const Operand, extra: evex.Extra) Error!void {
+    if (v.len < 6) if (try compared(o.a, name)) |c| {
+        var list: [6]Operand = undefined;
+        @memcpy(list[0..v.len], v);
+        list[v.len] = .{ .imm = c[1] };
+        return encode(o, c[0], list[0 .. v.len + 1], extra);
+    };
+    // Only AVX-512 has these, and nothing else may see them.
+    var wide = false;
+    for (v) |x| switch (x) {
+        .reg => |r| wide = wide or r.upper or r.class == .mask or (r.class == .vector and r.size == 64),
+        .mem => |m| wide = wide or m.upper or m.times != 0 or m.size == 64 or m.lanes == 64,
+        else => {},
+    };
+    if (wide or extra.any()) return if (!try evex.encode(o, name, v, extra)) error.UnknownInstruction;
+    const at = o.bytes.items.len;
+    inline for (.{ flow, integer, system, vector }) |group| if (group(o, name, v) catch |err| {
+        // Older forms of an instruction take less than its form with EVEX.
+        if (err != error.InvalidOperands or name[0] != 'v') return err;
+        o.bytes.shrinkRetainingCapacity(at);
+        return if (!(evex.encode(o, name, v, extra) catch return err)) err;
+    }) return;
+    return if (!try evex.encode(o, name, v, extra)) error.UnknownInstruction;
+}
 
 fn sizeOf(v: Operand) u8 {
     return switch (v) {
@@ -596,6 +643,8 @@ fn integer(o: *Output, name: []const u8, v: []const Operand) Error!bool {
     };
     if (eql(u8, name, "mov") or eql(u8, name, "movabs")) {
         try need(v.len == 2);
+        // `movabs` with an address of eight bytes is another instruction.
+        try need(name.len == 3 or v[1] == .imm);
         if (isReg(v[0], .control) or isReg(v[1], .control) or isReg(v[0], .debug) or isReg(v[1], .debug)) {
             const to = v[0].reg.class != .gp;
             const special = v[if (to) 0 else 1].reg;
@@ -846,7 +895,8 @@ fn system(o: *Output, name: []const u8, v: []const Operand) Error!bool {
         .{ "fnstcw", 0, "\xd9", 7, 4 },          .{ "fnstenv", 0, "\xd9", 6, 4 },           .{ "fldenv", 0, "\xd9", 4, 4 },         .{ "invlpg", 0, "\x0f\x01", 7, 4 },
         .{ "sgdt", 0, "\x0f\x01", 0, 4 },        .{ "sidt", 0, "\x0f\x01", 1, 4 },          .{ "lgdt", 0, "\x0f\x01", 2, 4 },       .{ "lidt", 0, "\x0f\x01", 3, 4 },
         .{ "prefetchnta", 0, "\x0f\x18", 0, 4 }, .{ "prefetcht0", 0, "\x0f\x18", 1, 4 },    .{ "prefetcht1", 0, "\x0f\x18", 2, 4 }, .{ "prefetcht2", 0, "\x0f\x18", 3, 4 },
-        .{ "prefetchw", 0, "\x0f\x0d", 1, 4 },
+        .{ "prefetchw", 0, "\x0f\x0d", 1, 4 },   .{ "vmptrld", 0, "\x0f\xc7", 6, 4 },       .{ "vmptrst", 0, "\x0f\xc7", 7, 4 },    .{ "vmclear", 0x66, "\x0f\xc7", 6, 4 },
+        .{ "vmxon", 0xf3, "\x0f\xc7", 6, 4 },
     }) |r| if (eql(u8, name, r[0])) {
         if (r[2].len == 0) return false;
         try need(v.len == 1 and v[0] == .mem);
@@ -879,11 +929,35 @@ fn system(o: *Output, name: []const u8, v: []const Operand) Error!bool {
         try emit(o, .{ .prefix = r[1], .op = r[2], .size = if (r[4] != 0) r[4] else v[0].reg.size, .reg = r[3], .rm = v[0] });
         return true;
     };
-    for ([_]struct { []const u8, []const u8, u4 }{ .{ "ltr", "\x0f\x00", 3 }, .{ "lldt", "\x0f\x00", 2 } }) |r| if (eql(u8, name, r[0])) {
-        try need(v.len == 1 and sizeOf(v[0]) == 2);
-        try emit(o, .{ .op = r[1], .reg = r[2], .rm = v[0] });
+    // Sixteen bits that the processor keeps. Into a register they fill it, and from one only they count.
+    for ([_]struct { []const u8, []const u8, u4, bool }{ .{ "sldt", "\x0f\x00", 0, true }, .{ "str", "\x0f\x00", 1, true }, .{ "lldt", "\x0f\x00", 2, false }, .{ "ltr", "\x0f\x00", 3, false }, .{ "verr", "\x0f\x00", 4, false }, .{ "verw", "\x0f\x00", 5, false }, .{ "smsw", "\x0f\x01", 4, true }, .{ "lmsw", "\x0f\x01", 6, false } }) |r| if (eql(u8, name, r[0])) {
+        try need(v.len == 1 and (v[0] == .mem or isGp(v[0])));
+        const size = sizeOf(v[0]);
+        try need(size == 2 or (v[0] == .mem and size == 0) or (r[3] and v[0] == .reg and size != 1));
+        try emit(o, .{ .op = r[1], .size = if (r[3] and v[0] == .reg) size else 4, .reg = r[2], .rm = v[0] });
         return true;
     };
+    if (eql(u8, name, "vmread") or eql(u8, name, "vmwrite")) {
+        const read = name.len == 6;
+        try need(v.len == 2);
+        const reg = try gpReg(v[@intFromBool(read)]);
+        const rm = v[@intFromBool(!read)];
+        try need(reg.size == 8 and (rm == .mem or isGp(rm)));
+        try sized(rm, 8);
+        try emit(o, .{ .op = if (read) "\x0f\x78" else "\x0f\x79", .reg = reg.n, .rm = rm });
+        return true;
+    }
+    for ([_]struct { []const u8, u8 }{ .{ "invept", 0x80 }, .{ "invvpid", 0x81 } }) |r| if (eql(u8, name, r[0])) {
+        try need(v.len == 2 and isGp(v[0]) and v[0].reg.size == 8 and v[1] == .mem);
+        try sized(v[1], 16);
+        try emit(o, .{ .prefix = 0x66, .op = &.{ 0x0f, 0x38, r[1] }, .reg = v[0].reg.n, .rm = v[1] });
+        return true;
+    };
+    if (eql(u8, name, "retf")) {
+        try need(v.len == 1 and v[0] == .imm);
+        try emit(o, .{ .op = "\xca", .imm = .{ .value = v[0].imm, .size = 2 } });
+        return true;
+    }
     if (eql(u8, name, "in") or eql(u8, name, "out")) {
         try need(v.len == 2);
         const out = name.len == 3;
@@ -1218,6 +1292,58 @@ fn vector(o: *Output, name: []const u8, v: []const Operand) Error!bool {
 // Each line is what LLVM makes of a text: `tools/asm-cases.py` writes the file.
 test "codegen.x86_64.asm encodes as LLVM does" {
     try asmr.agree(Target, Target.comments, @embedFile("asm_cases.txt"));
+}
+
+test "codegen.x86_64.att encodes as LLVM does" {
+    const Att = struct {
+        t: Target = .{ .att = true },
+        pub const word = Target.word;
+        pub const align_is_power = Target.align_is_power;
+        pub const nop = Target.nop;
+        pub const last = Target.last;
+        pub fn directive(x: *@This(), o: *Output, name: []const u8, args: []const u8) Error!void {
+            return x.t.directive(o, name, args);
+        }
+        pub fn instruction(x: *@This(), o: *Output, name: []const u8, text: []const u8) Error!void {
+            return x.t.instruction(o, name, text);
+        }
+    };
+    try asmr.agree(Att, Target.comments, @embedFile("att_cases.txt"));
+}
+
+test "codegen.x86_64.att branches, symbols and refusals" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The same text in both syntaxes.
+    for ([_][2][]const u8{
+        .{ "2: jne 3f # no\ncallq \x014\ncall \x014@PLT\nmovl $7, 2b(%rip)\nloop 2b\n3: leaq \x015(%rip), %rcx", "2: jne 3f\ncall \x014\ncall \x014\nmov dword ptr [rip + 2b], 7\nloop 2b\n3: lea rcx, [rip + \x015]" },
+        .{ "jmp *%r11\ncall *8(%rax,%rcx,2)\njmpq *(%rdx)\njmp Out\nOut:", "jmp r11\ncall [rax + rcx*2 + 8]\njmp [rdx]\njmp Out\nOut:" },
+        .{ ".intel_syntax noprefix\nmov rax, 5\n.att_syntax\nmov $5, %rax", "mov rax, 5\nmov rax, 5" },
+    }) |both| {
+        var os: [2]Output = undefined;
+        for (&os, both, 0..) |*o, text, i| {
+            o.* = .{ .a = a };
+            var target: Target = .{ .att = i == 0 };
+            try asmr.assemble(o, text, Target.comments, &target);
+            try o.finish();
+        }
+        try t.expectEqualSlices(u8, os[1].bytes.items, os[0].bytes.items);
+        try t.expectEqualSlices(asmr.Ref, os[1].refs.items, os[0].refs.items);
+    }
+    for ([_]struct { []const u8, Error }{
+        .{ "frobnicate %rax", error.UnknownInstruction },      .{ "movl %eax, %rbx", error.InvalidOperands },  .{ "movl %rax, %rbx", error.InvalidOperands },       .{ "mov $5, (%rax)", error.InvalidOperands },
+        .{ "mov rax, rbx", error.InvalidOperands },            .{ "mov %rax, [rbx]", error.InvalidOperands },  .{ "addq $0x80000000, %rax", error.ImmediateRange }, .{ "mov (%rbx,%rsp,2), %rax", error.InvalidOperands },
+        .{ "mov Out, %rax", error.InvalidOperands },           .{ "mov $Out, %rax", error.InvalidExpression }, .{ "mov rax(%rip), %rax", error.InvalidOperands },   .{ "jmp %rax", error.InvalidOperands },
+        .{ "movzbl %ax, %eax", error.InvalidOperands },        .{ "movabsq 8, %rax", error.InvalidOperands },  .{ "stosd", error.UnknownInstruction },              .{ "cdq", error.UnknownInstruction },
+        .{ ".att_syntax noprefix", error.UnknownInstruction }, .{ "movl %eax", error.InvalidOperands },
+    }) |bad| {
+        var o: Output = .{ .a = a };
+        var target: Target = .{ .att = true };
+        errdefer std.debug.print("{s}\n", .{bad[0]});
+        try t.expectError(bad[1], asmr.assemble(&o, bad[0], Target.comments, &target));
+    }
 }
 
 test "codegen.x86_64.asm branches, symbols and refusals" {
