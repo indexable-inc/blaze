@@ -886,7 +886,10 @@ fn leaf(frame: *Frame, s: Slot) anyerror!ty.Term {
     var out: std.ArrayList(ty.Arg) = .empty;
     defer out.deinit(frame.a);
     switch (ts.get(ts.bare(s.t))) {
-        .prim => return number(ts, s.t, try frame.read(s)),
+        .prim => |p| if (p == .str) {
+            const len = std.math.cast(usize, s.len orelse return error.InvalidSlice) orelse return error.GapStructuralConstant;
+            for (0..len) |i| try out.append(frame.a, .of(.const_, try leaf(frame, .{ .t = .prim(.u8), .address = try frame.mem.offset(s.address, @intCast(i)) })));
+        } else return number(ts, s.t, try frame.read(s)),
         // As in rustc, an address that was made from a number is a value, and one of an object is not.
         .ptr => {
             switch (try slices.meta(ts, frame.table, s.t)) {
@@ -917,8 +920,8 @@ fn leaf(frame: *Frame, s: Slot) anyerror!ty.Term {
         },
         // Equal contents are equal values, wherever they are.
         .ref => |r| {
-            if (r.mutability == .mut or r.ty == ty.Ty.prim(.str) or ts.tag(r.ty) == .dynamic) return error.GapStructuralReference;
-            const len: ?u64 = if (ts.tag(r.ty) == .slice) @intCast(try frame.mem.read(try frame.mem.offset(s.address, 8), 8, s.by(8))) else null;
+            if (r.mutability == .mut or ts.tag(r.ty) == .dynamic) return error.GapStructuralReference;
+            const len: ?u64 = if (ts.tag(r.ty) == .slice or r.ty == ty.Ty.prim(.str)) @intCast(try frame.mem.read(try frame.mem.offset(s.address, 8), 8, s.by(8))) else null;
             try out.append(frame.a, .of(.const_, try leaf(frame, .{ .t = r.ty, .address = try frame.mem.readPointer(s.address, s.by(8)), .len = len })));
         },
         else => return error.GapStructuralConstant,

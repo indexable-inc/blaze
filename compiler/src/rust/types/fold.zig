@@ -31,6 +31,12 @@ pub fn erase(ts: Types, t: Term) Error!Term {
     return walk.run(t);
 }
 
+/// As `erase`, but `'static` stays: it is no lifetime of a body.
+pub fn eraseVague(ts: Types, t: Term) Error!Term {
+    var walk: Walk = .{ .ts = ts, .op = .{ .erase = .vague } };
+    return walk.run(t);
+}
+
 /// What machine code is keyed by: no lifetime is left, a binder's own included.
 pub fn eraseAll(ts: Types, t: Term) Error!Term {
     var walk: Walk = .{ .ts = ts, .op = .{ .erase = .all } };
@@ -116,7 +122,7 @@ const Walk = struct {
         subst: Term,
         open: Term,
         shift: u32,
-        erase: enum { all, outer, free, known, static },
+        erase: enum { all, outer, free, known, static, vague },
         replace: struct { from: Term, to: Term, facts: ty.Flags },
         hold: struct { held: *Held, binders: u32 },
         release: *const Held,
@@ -172,10 +178,10 @@ const Walk = struct {
                 return self.ts.make(.{ .re_bound = .{ .depth = b.depth - 1, .index = b.index } });
             },
             .erase => |which| switch (kind) {
-                .re_static => return .re_erased,
+                .re_static => return if (which == .vague) t else .re_erased,
                 .re_param, .re_infer => return if (which == .static) t else .re_erased,
                 .re_placeholder => return if (which == .known or which == .static) t else .re_erased,
-                .re_bound => |b| return if (which == .all or (which == .outer and b.depth >= self.depth)) .re_erased else t,
+                .re_bound => |b| return if (which == .all or ((which == .outer or which == .vague) and b.depth >= self.depth)) .re_erased else t,
                 else => {},
             },
             .replace => |r| if (t == r.from) return shift(self.ts, r.to, self.depth),
