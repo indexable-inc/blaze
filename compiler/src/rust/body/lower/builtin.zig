@@ -261,9 +261,10 @@ test "rust.body resolved assembly aliases, split outputs and local operands" {
     );
     const target = tail(branch).asm_.operands[0].label;
     try testing.expect(branch.exprs[@backingInt(target)] == .block);
-    try testing.expectError(error.AssemblyConstant, fixture(a, declaration ++
+    const literal = try fixture(a, declaration ++
         \\fn example() { emit!("{}",const 7) }
-    ));
+    );
+    try testing.expect(tail(literal).asm_.operands[0].const_.raw() != result.operands[4].const_.raw());
 }
 
 test "rust.body formatting operands retain captures, counts and diagnostic trait identity" {
