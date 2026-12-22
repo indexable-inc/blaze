@@ -95,6 +95,9 @@ pub const Cache = struct {
         }
         add(&h, source);
         add(&h, &try snapshot(a, io, source));
+        var count: [8]u8 = undefined;
+        std.mem.writeInt(u64, &count, self.runner.reads.len, .little);
+        add(&h, &count);
         for (self.runner.reads) |path| {
             add(&h, path);
             add(&h, &try snapshot(a, io, path));
@@ -115,11 +118,26 @@ pub const Cache = struct {
         const packet = try host.batch.encode(a, requests, source, out, self.runner.reads, env);
         var h = Hash.init(.{});
         add(&h, &try self.inputs(a, image, source, out, env, null));
+        add(&h, "macro-batch-v1");
         add(&h, packet);
         const key = finish(&h);
         if (self.batches.get(key)) |frames| return frames;
-        self.executions += 1;
-        const result = try self.runner.expand(self.arena, image, source, out, env, packet, requests);
+        const io = self.runner.io;
+        const saved = if (self.store) |dir| try Transcript.load(self.arena, dir, io, key) else null;
+        const result = if (saved) |record| blk: {
+            const generated = try snapshot(a, io, out);
+            if (!std.mem.eql(u8, &generated, &record.generated)) return error.ChangedHostOutput;
+            break :blk try host.Runner.response(self.arena, record.stdout, requests);
+        } else blk: {
+            self.executions += 1;
+            const raw = try self.runner.expand(self.arena, image, source, out, env, packet);
+            const parsed = try host.Runner.response(self.arena, raw.stdout, requests);
+            if (self.store) |dir| {
+                const transcript = Transcript{ .generated = try snapshot(a, io, out), .stdout = raw.stdout, .stderr = raw.stderr };
+                try transcript.publish(dir, io, key);
+            }
+            break :blk parsed;
+        };
         try self.batches.put(self.arena, key, result);
         return result;
     }
@@ -131,6 +149,7 @@ pub const Cache = struct {
         const io = self.runner.io;
         const out = image.runtime.out_dir;
         var identity = Hash.init(.{});
+        add(&identity, "script-v1");
         add(&identity, &image.module_id);
         add(&identity, &try self.inputs(a, image.library, image.source, out, env, if (image.runtime.native) |native| native.pin else null));
         const key = finish(&identity);

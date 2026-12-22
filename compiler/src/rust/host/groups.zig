@@ -119,3 +119,23 @@ pub fn encode(s: *Server, scratch: []u8, trees: []const b.Tree) !S {
     std.mem.writeInt(u64, scratch[0..8], count, .little);
     return scratch[0 .. scratch.len - w.rest.len];
 }
+
+test "rust.host nested transport round trips group extents and rejects crossing boundaries" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const span: b.Span = @fromBackingInt(1);
+    var s = Server{ .a = arena.allocator(), .spans = &.{.{ .start = 0, .end = 1, .file = "f", .local = null, .parent = null, .source = span, .line = 1, .column = 1, .text = null }} };
+    const inner = b.Tree{ .group = .{ .delimiter = .brace, .open = span, .close = span, .entire = span, .stream = @fromBackingInt(1) } };
+    var outer = inner;
+    outer.group.delimiter = .none;
+    outer.group.stream = @fromBackingInt(2);
+    const item = b.Tree{ .punct = .{ .ch = '+', .joint = false, .span = span } };
+    var src: [256]u8 = undefined;
+    var dst: [256]u8 = undefined;
+    const frame = try b.encode(&src, &.{ outer, inner, item });
+    const id = try input(&s, frame);
+    try t.expectEqualSlices(u8, frame, try encode(&s, &dst, try s.finish(id)));
+    try t.expectError(error.InvalidGroupExtent, validate(try b.encode(&src, &.{ inner, inner, item }), 1));
+    try t.expectError(error.InvalidGroupExtent, validate(try b.encode(&src, &.{inner}), 1));
+}

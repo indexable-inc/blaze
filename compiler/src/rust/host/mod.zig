@@ -69,7 +69,7 @@ pub const Runner = struct {
         return .{ .digest = digest, .ordered = items, .stdout = stdout, .stderr = stderr, .out_dir = out };
     }
 
-    pub fn expand(self: *Runner, a: A, image: S, source: S, out: S, env: []const Env, packet: S, requests: []const batch.Request) !batch.Response {
+    pub fn expand(self: *Runner, a: A, image: S, source: S, out: S, env: []const Env, packet: S) !std.process.RunResult {
         if (builtin.os.tag == .windows) return error.UnsupportedWindowsMacroInput;
 
         var dir = try std.Io.Dir.cwd().openDir(self.io, out, .{ .follow_symlinks = false, .iterate = true });
@@ -77,8 +77,11 @@ pub const Runner = struct {
         var it = dir.iterate();
         if (try it.next(self.io) != null) return error.ExpectedFreshOutput;
         try dir.writeFile(self.io, .{ .sub_path = "requests", .data = packet, .flags = .{ .exclusive = true } });
-        const result = try self.spawn(a, image, source, out, env, .none);
-        var r = bridge.Reader{ .rest = result.stdout };
+        return self.spawn(a, image, source, out, env, .none);
+    }
+
+    pub fn response(a: A, bytes: S, requests: []const batch.Request) !batch.Response {
+        var r = bridge.Reader{ .rest = bytes };
         const frames = try a.alloc(S, requests.len);
         const diagnostics = try a.alloc([]const server.Diagnostic, requests.len);
         for (frames, requests, diagnostics) |*frame, req, *diags| {
@@ -199,6 +202,9 @@ test "rust.host supervised fixture" {
     _ = try cache.expand(client, src, scratch, &.{}, &calls);
     const frames = try cache.expand(client, src, scratch, &.{}, &calls);
     try t.expectEqual(2, cache.executions);
+    const replay = try fresh.expand(client, src, scratch, &.{}, &calls);
+    try t.expectEqualDeep(frames, replay);
+    try t.expectEqual(0, fresh.executions);
     for (frames.diagnostics) |group| {
         try t.expectEqual(2, group.len);
         try t.expectEqualStrings("generated", group[0].message);
