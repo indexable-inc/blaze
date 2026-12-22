@@ -35,7 +35,7 @@ pub const Entry = struct {
         const result = c.body.locals[0].ty;
         if (e.c_abi and c.ts.tag(result) == .adt) {
             const rec = try records_api.lookup(c.records, result);
-            if (rec.compact()) return c.b.ret(try rec.combine(c, .{ .lo = try c.read(0), .hi = try c.read(1) }));
+            if (rec.compact() and e.result == null) return c.b.ret(try floats.bits(c.b, try rec.combine(c, .{ .lo = try c.read(0), .hi = try c.read(1) }), c.b.ret_type));
         }
         if (e.indirect) |ptr| {
             try arrays.copy(c, c.body.locals[0].ty, ptr, c.homes.?[0].base);
@@ -67,11 +67,18 @@ pub fn parameters(c: *Context, plan: *const Plan) !Entry {
         if (plan.c and n == 1 and c.ts.tag(local.ty) == .adt) {
             const rec = try records_api.lookup(c.records, local.ty);
             if (rec.compact()) {
-                const value = if (try cursor.compact(plan.target.?, rec)) |s| try s.load(c.b, area) else blk: {
+                const fp = rec.singles() and plan.target != .win64;
+                const stack = if (fp) try cursor.singles(plan.target.?) else try cursor.compact(plan.target.?, rec);
+                if (fp and stack == null and plan.target != .sysv) {
+                    for (0..2) |k| try c.write(@intCast(i * lower.stride + k), try floats.bits(c.b, args[index + k], .u64));
+                    index += 2;
+                    continue;
+                }
+                const value = if (stack) |s| try s.load(c.b, area) else blk: {
                     defer index += 1;
                     break :blk args[index];
                 };
-                try rec.split(c, @intCast(i * lower.stride), value);
+                try rec.split(c, @intCast(i * lower.stride), try floats.bits(c.b, value, .u64));
                 continue;
             }
             const src = if (try cursor.memory(plan.target.?, c.ts, local.ty, c.records)) |slot|
@@ -150,6 +157,18 @@ const Out = struct {
             if (c.ts.tag(item) == .adt) {
                 const rec = try records_api.lookup(c.records, item);
                 if (rec.compact()) {
+                    if (rec.singles() and o.plan.target != .win64) {
+                        if (try o.cursor.singles(o.plan.target.?)) |s| return s.store(b, o.area, try rec.combine(c, pair));
+                        if (o.plan.target == .sysv) {
+                            o.args[o.index] = try floats.bits(b, try rec.combine(c, pair), .f64);
+                            o.index += 1;
+                        } else {
+                            o.args[o.index] = try floats.bits(b, pair.lo, .f32);
+                            o.args[o.index + 1] = try floats.bits(b, pair.hi, .f32);
+                            o.index += 2;
+                        }
+                        return;
+                    }
                     const value = try rec.combine(c, pair);
                     if (try o.cursor.compact(o.plan.target.?, rec)) |s| return s.store(b, o.area, value);
                     return o.push(b, value);
@@ -326,7 +345,7 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
         try dest.writePair(c, .{ .lo = try b.load64(result_slot, 0), .hi = try b.load64(result_slot, 8) });
     } else if (is_c and !plan.indirect and c.ts.tag(dest.t) == .adt) {
         if (call.dest.path.len != 0) return error.GapNestedRecord;
-        try (try records_api.lookup(c.records, dest.t)).split(c, dest.id, v);
+        try (try records_api.lookup(c.records, dest.t)).split(c, dest.id, try floats.bits(b, v, .u64));
     } else if (plan.result == 1 and !plan.indirect) {
         const bits = if (floats.kind(dest.t)) |ft| try floats.bits(b, v, ft) else if (is_c and !places.pointer(c.ts, dest.t)) try (try Integer.of(c.ts, dest.t)).narrow(b, v) else v;
         try dest.put(c, bits);

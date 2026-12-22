@@ -131,7 +131,7 @@ pub const Slot = struct {
                     if (field.index >= 2 or record.fields[field.index] != field.ty) return error.InvalidField;
                     s.id += field.index;
                     s.t = field.ty;
-                    s.record_float = s.t == ty.Ty.prim(.f64);
+                    s.record_float = floats.kind(s.t) != null;
                     continue;
                 }
                 if (s.derefs != 0 or c.ts.tag(s.t) != .tuple) return error.GapProjection;
@@ -209,7 +209,7 @@ pub const Slot = struct {
         return c.b.store64(base, pair.hi, 8);
     }
     pub fn get(s: Slot, c: *C) !V {
-        if (s.record_float) return floats.bits(c.b, try c.read(s.id), .f64);
+        if (s.record_float) return floats.bits(c.b, try c.read(s.id), floats.kind(s.t).?);
         if (s.derefs == 0 and s.index == null and s.offset == null) return c.read(s.id);
         return (try Home.init(c.ts, s.t, try s.address(c), 0)).load(c.b);
     }
