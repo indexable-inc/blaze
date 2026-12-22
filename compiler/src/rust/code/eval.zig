@@ -94,6 +94,8 @@ const Value = struct { bits: u128, t: ty.Ty };
 
 const Shape = struct { size: u64, alignment: u32, offsets: [2]i64 = .{ 0, 0 } };
 
+pub const Bodies = std.AutoHashMapUnmanaged(ty.Ty, *const graph.Body);
+
 const Frame = struct {
     a: A,
     ts: ty.Types,
@@ -278,14 +280,36 @@ const Frame = struct {
         }
     }
 
-    fn run(self: *Frame, fuel: u64) !u128 {
+    fn invoke(self: *Frame, call: @FieldType(graph.Terminator, "call"), bodies: *const Bodies, fuel: *u64, depth: u8) anyerror!graph.Block {
+        if (call.unwind != .unreachable_) return error.GapCallUnwind;
+        const target = call.target orelse return error.GapDivergingCall;
+        if (call.callee != .constant or call.callee.constant.value != .zero_sized) return error.GapIndirectCall;
+        const item = call.callee.constant.ty;
+        if (self.ts.tag(item) != .fn_def) return error.GapCallee;
+        const callee = bodies.get(item) orelse return error.GapInstance;
+        const operands = try range(graph.Operand, self.body.operands, call.args);
+        if (operands.len != callee.args or operands.len >= callee.locals.len) return error.CallArity;
+        const args = try self.a.alloc(u128, operands.len);
+        defer self.a.free(args);
+        for (operands, args, callee.locals[1..][0..callee.args]) |op, *arg, param| {
+            const value = try self.operand(op);
+            if (value.t != param.ty) return error.CallArgumentType;
+            arg.* = value.bits;
+        }
+        const dest = try self.place(call.dest);
+        if (dest.t != callee.locals[0].ty) return error.CallResultType;
+        const result = try evaluate(self.a, self.ts, callee, args, bodies, fuel, depth + 1);
+        if (dest.t != ty.Ty.unit) try self.write(dest, result);
+        return target;
+    }
+
+    fn run(self: *Frame, fuel: *u64, bodies: *const Bodies, depth: u8) !u128 {
         var current: graph.Block = .entry;
-        var remaining = fuel;
-        while (remaining != 0) {
+        while (fuel.* != 0) {
             if (@backingInt(current) >= self.body.blocks.len) return error.InvalidBlock;
             const block = self.body.blocks[@backingInt(current)];
-            if (block.statements.len >= remaining) return error.EvalLimit;
-            remaining -= @as(u64, block.statements.len) + 1;
+            if (block.statements.len >= fuel.*) return error.EvalLimit;
+            fuel.* -= @as(u64, block.statements.len) + 1;
             for (try range(graph.Statement, self.body.statements, block.statements)) |stmt| try self.execute(stmt);
             current = switch (block.terminator) {
                 .goto => |next| next,
@@ -307,7 +331,8 @@ const Frame = struct {
                     break :blk check.target;
                 },
                 .unreachable_ => return error.UnreachableExecuted,
-                .call, .tail_call => return error.GapCall,
+                .call => |call| try self.invoke(call, bodies, fuel, depth),
+                .tail_call => return error.GapTailCall,
                 .drop => return error.GapDrop,
                 .unwind_resume, .unwind_terminate => return error.GapUnwind,
                 .yield, .false_edge, .false_unwind => return error.NotLowered,
@@ -323,6 +348,16 @@ pub fn eval(a: A, ts: ty.Types, body: *const graph.Body, args: []const u128) !u1
 }
 
 pub fn evalWithFuel(a: A, ts: ty.Types, body: *const graph.Body, args: []const u128, fuel: u64) !u128 {
+    return evalProgram(a, ts, body, args, &.{}, fuel);
+}
+
+pub fn evalProgram(a: A, ts: ty.Types, body: *const graph.Body, args: []const u128, bodies: *const Bodies, fuel: u64) !u128 {
+    var remaining = fuel;
+    return evaluate(a, ts, body, args, bodies, &remaining, 0);
+}
+
+fn evaluate(a: A, ts: ty.Types, body: *const graph.Body, args: []const u128, bodies: *const Bodies, fuel: *u64, depth: u8) !u128 {
+    if (depth >= 64) return error.EvalDepthLimit;
     if (body.phase != .lowered) return error.NotLowered;
     if (body.spread) return error.GapSpreadArguments;
     if (args.len != body.args or args.len >= body.locals.len) return error.InvalidArguments;
@@ -333,7 +368,7 @@ pub fn evalWithFuel(a: A, ts: ty.Types, body: *const graph.Body, args: []const u
     defer frame.mem.deinit(a);
     for (locals, 0..) |_, i| try frame.live(i);
     for (args, 1..) |value, i| try frame.write(.{ .address = locals[i].?, .t = body.locals[i].ty }, value);
-    return frame.run(fuel);
+    return frame.run(fuel, bodies, depth);
 }
 
 test "rust.code.eval integer boundaries, signed shifts and faults" {
