@@ -16,7 +16,6 @@ const now = @import("../accel/platform.zig").now;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
-const bodies = @import("bodies.zig");
 pub const Rung = enum { lex, syntax, graph, names, items, bodies };
 
 const File = struct { crate: u32, edition: Edition, path: []const u8 };
@@ -26,20 +25,18 @@ const Result = struct {
     lines: u32 = 0,
     lex_ns: u64 = 0,
     parse_ns: u64 = 0,
-    isolated: bodies.Result = .{},
-    /// File-level error before checking individual bodies.
+    /// Null when every rung up to the requested one passed.
     fault: ?Fault = null,
 };
 
-pub const Fault = struct {
-    size: u32 = 0,
+const Fault = struct {
     kind: []const u8,
     line: u32 = 0,
     offset: u32 = 0,
     excerpt: []const u8 = "",
 };
 
-const Lane = struct { isolated: *bodies.Lane = undefined, symbols: Symbols = undefined, scratch: std.heap.ArenaAllocator, keep: std.heap.ArenaAllocator };
+const Lane = struct { symbols: Symbols = undefined, scratch: std.heap.ArenaAllocator, keep: std.heap.ArenaAllocator };
 
 const Batch = struct {
     rung: Rung,
@@ -81,10 +78,7 @@ fn measure(rung: Rung, input: File, lane: *Lane) !Result {
     }
     const ast = try parser.parseFull(a, &tokens);
     out.parse_ns = now() - lexed_at;
-    if (ast.tree.errors.items.len == 0) {
-        if (rung == .bodies) out.isolated = try bodies.measure(a, keep, lane.isolated, &lane.symbols, &.{ .tokens = tokens, .tree = ast.tree, .from = .{ .file = input.path } }, src);
-        return out;
-    }
+    if (ast.tree.errors.items.len == 0) return out;
     const err = ast.tree.errors.items[0];
     const at = @backingInt(err.token);
     const before: @import("../rust/syntax/tokens.zig").Tag = if (at == 0) .eof else tokens.tags[at - 1];
@@ -139,6 +133,7 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
 }
 
 pub fn run(a: Allocator, io: Io, roots: []const []const u8, opts: Options, w: *Io.Writer) !u8 {
+    if (opts.rung == .bodies) return @import("bodies.zig").run(a, io, roots, opts, w);
     if (opts.rung == .names) return @import("names.zig").run(a, io, roots, opts.top, opts.names_root, opts.jobs, opts.unlocked, w);
     if (opts.names_root != null) return error.UnknownFlag;
     if (opts.rung == .items) {
@@ -172,17 +167,10 @@ pub fn run(a: Allocator, io: Io, roots: []const []const u8, opts: Options, w: *I
     };
     var initialized: usize = 0;
     defer for (lanes[0..initialized]) |*lane| lane.symbols.deinit();
-    var types_initialized: usize = 0;
-    defer for (lanes[0..types_initialized]) |*lane| lane.isolated.deinit();
-    if (opts.rung == .syntax or opts.rung == .bodies) {
+    if (opts.rung == .syntax) {
         for (lanes) |*lane| {
             try lane.symbols.init(std.heap.smp_allocator);
             initialized += 1;
-            if (opts.rung == .bodies) {
-                lane.isolated = try a.create(bodies.Lane);
-                try lane.isolated.init(std.heap.smp_allocator);
-                types_initialized += 1;
-            }
         }
     }
     const results = try a.alloc(Result, files.items.len);
@@ -203,9 +191,7 @@ pub fn run(a: Allocator, io: Io, roots: []const []const u8, opts: Options, w: *I
     var clusters: std.StringArrayHashMapUnmanaged(Cluster) = .empty;
     for (files.items, results) |file, r| {
         lines += r.lines;
-        sum.isolated.counts.add(r.isolated.counts);
-        const faults: []const Fault = if (r.fault) |fault| &.{fault} else r.isolated.faults;
-        if (faults.len == 0) {
+        const fault = r.fault orelse {
             // A failed parse can stop early. Time only complete files.
             bytes += r.bytes;
             sum.lex_ns += r.lex_ns;
@@ -213,25 +199,19 @@ pub fn run(a: Allocator, io: Io, roots: []const []const u8, opts: Options, w: *I
             timed_lines += r.lines;
             passed += 1;
             continue;
+        };
+        if (opts.failures) try w.print("{s}:{d}:{d}: {s}: {s}\n", .{ file.path, fault.line, fault.offset, fault.kind, fault.excerpt });
+        const entry = try clusters.getOrPut(a, fault.kind);
+        if (!entry.found_existing) entry.value_ptr.* = .{ .kind = fault.kind, .path = file.path, .fault = fault };
+        entry.value_ptr.files += 1;
+        if (entry.value_ptr.last != file.crate) {
+            entry.value_ptr.last = file.crate;
+            entry.value_ptr.crates += 1;
         }
-        for (faults) |fault| {
-            if (opts.failures) try w.print("{s}:{d}:{d}: {s}: {s}\n", .{ file.path, fault.line, fault.offset, fault.kind, fault.excerpt });
-            const entry = try clusters.getOrPut(a, fault.kind);
-            if (!entry.found_existing) entry.value_ptr.* = .{ .kind = fault.kind, .path = file.path, .fault = fault };
-            if (fault.size < entry.value_ptr.fault.size) {
-                entry.value_ptr.fault = fault;
-                entry.value_ptr.path = file.path;
-            }
-            entry.value_ptr.files += 1;
-            if (entry.value_ptr.last != file.crate) {
-                entry.value_ptr.last = file.crate;
-                entry.value_ptr.crates += 1;
-            }
-            const seen = &blockers[file.crate];
-            if (seen.*) |kind| {
-                if (!std.mem.eql(u8, kind, fault.kind)) seen.* = mixed;
-            } else seen.* = fault.kind;
-        }
+        const seen = &blockers[file.crate];
+        if (seen.*) |kind| {
+            if (!std.mem.eql(u8, kind, fault.kind)) seen.* = mixed;
+        } else seen.* = fault.kind;
     }
     var clean: usize = 0;
     for (blockers) |b| if (b) |kind| {
@@ -246,17 +226,12 @@ pub fn run(a: Allocator, io: Io, roots: []const []const u8, opts: Options, w: *I
         }
     }.before);
 
-    if (opts.rung == .bodies) {
-        try sum.isolated.counts.print(w, wall, lanes.len);
-        try w.print("{d}/{d} crates and {d}/{d} files without isolated failures; expanded crate completion unmeasured\n", .{ clean, crates.items.len, passed, files.items.len });
-    } else {
-        try w.print("{t}: {d}/{d} crates, {d}/{d} files, {d} lines\n", .{ opts.rung, clean, crates.items.len, passed, files.items.len, lines });
-        try w.print("wall {d:.0} ms on {d} threads; per core on passed files: lex {d:.0} MB/s", .{ @as(f64, @floatFromInt(wall)) / 1e6, lanes.len, rate(bytes, sum.lex_ns) });
-        if (opts.rung != .lex) try w.print(", parse {d:.1} MB/s, combined {d:.1} MB/s", .{ rate(bytes, sum.parse_ns), rate(bytes, sum.parse_ns + sum.lex_ns) });
-        try w.print(", {d:.2} M lines/s in all\n", .{rate(timed_lines, sum.lex_ns + sum.parse_ns)});
-    }
+    try w.print("{t}: {d}/{d} crates, {d}/{d} files, {d} lines\n", .{ opts.rung, clean, crates.items.len, passed, files.items.len, lines });
+    try w.print("wall {d:.0} ms on {d} threads; per core on passed files: lex {d:.0} MB/s", .{ @as(f64, @floatFromInt(wall)) / 1e6, lanes.len, rate(bytes, sum.lex_ns) });
+    if (opts.rung != .lex) try w.print(", parse {d:.1} MB/s, combined {d:.1} MB/s", .{ rate(bytes, sum.parse_ns), rate(bytes, sum.parse_ns + sum.lex_ns) });
+    try w.print(", {d:.2} M lines/s in all\n", .{rate(timed_lines, sum.lex_ns + sum.parse_ns)});
     for (clusters.values()[0..@min(opts.top, clusters.count())]) |c| {
-        try w.print("{d} sole, {d} crates, {d} {s}: {s}\n    {s}:{d}: {s}\n", .{ c.sole, c.crates, c.files, if (opts.rung == .bodies) @as([]const u8, "failures") else "files", c.kind, c.path, c.fault.line, c.fault.excerpt });
+        try w.print("{d} sole, {d} crates, {d} files: {s}\n    {s}:{d}: {s}\n", .{ c.sole, c.crates, c.files, c.kind, c.path, c.fault.line, c.fault.excerpt });
     }
     return @intFromBool(clean != crates.items.len);
 }
@@ -402,7 +377,9 @@ test "rust.body ladder counts functions and clusters repeated errors once per cr
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "lib.rs", .data =
+    try tmp.dir.createDirPath(t.io, "src");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data = "[package]\nname='sample'\nversion='1.0.0'\nedition='2024'\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "src/lib.rs", .data =
         \\fn ok() -> u8 { 1 }
         \\fn longer() -> bool { 2u8 }
         \\fn x() -> bool { 3u8 }
@@ -412,8 +389,8 @@ test "rust.body ladder counts functions and clusters repeated errors once per cr
     const a = arena.allocator();
     var out = Io.Writer.Allocating.init(a);
     const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
-    try t.expectEqual(1, try run(a, t.io, &.{root}, .{ .rung = .bodies, .all_files = true, .jobs = 1 }, &out.writer));
-    for ([_][]const u8{ "1/3 isolated functions checked", "1 sole, 1 crates, 2 failures: mismatched_types", "fn x() -> bool { 3u8 }" }) |needle| {
+    try t.expectEqual(1, try run(a, t.io, &.{root}, .{ .rung = .bodies, .jobs = 1 }, &out.writer));
+    for ([_][]const u8{ "1/3 known functions checked", "1 sole, 1 crates, 2 failures: mismatched_types", "fn x() -> bool { 3u8 }" }) |needle| {
         try t.expect(std.mem.indexOf(u8, out.written(), needle) != null);
     }
 }

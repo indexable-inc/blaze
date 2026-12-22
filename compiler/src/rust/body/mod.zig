@@ -1,20 +1,11 @@
 //! Pass a fresh arena per body and a local type interner per worker.
 const std = @import("std");
 const ty = @import("../types/ty.zig");
-const defs = @import("../names/defs.zig");
-const tree = @import("../syntax/tree.zig");
+const rust = @import("../mod.zig");
 const Symbols = @import("../symbols.zig").Symbols;
 const typed = @import("typed.zig");
-const Facts = @import("isolated.zig").Facts;
 pub const lower = @import("lower/mod.zig").lower;
 pub const check = @import("check/mod.zig").check;
-
-pub const File = @import("isolated.zig").File;
-pub fn isolated(a: std.mem.Allocator, file: *File, node: tree.Index, ts: ty.Types) !typed.Typed {
-    var facts = try Facts.init(a, file, node);
-    const b = try lower(a, &facts, facts.owner, file.crate.symbols);
-    return check(a, ts, &file.q, &b, file.crate.source.tokens.edition);
-}
 
 test "rust.body source to erased columns and rustc UI codes" {
     const t = std.testing;
@@ -50,13 +41,20 @@ test "rust.body source to erased columns and rustc UI codes" {
     };
     for (cases) |case| {
         errdefer std.debug.print("source: {s}\n", .{case[0]});
-        const tokens = try @import("../syntax/source.zig").lex(a, symbols, case[0], .rust2024);
-        const parsed = try @import("../syntax/parse.zig").parseFull(a, &tokens);
-        try t.expectEqual(0, parsed.tree.errors.items.len);
-        const src: defs.Source = .{ .tokens = tokens, .tree = parsed.tree, .from = .{ .file = "ui.rs" } };
-        const node = parsed.tree.list(parsed.tree.as(.root, .none).items)[0];
-        var file = try File.init(a, &src, symbols, ts.global);
-        const out = try isolated(a, &file, node, ts);
+        const Fixture = struct {
+            threadlocal var text: []const u8 = "";
+            fn read(_: std.mem.Allocator, _: []const u8) anyerror![]const u8 {
+                return text;
+            }
+        };
+        Fixture.text = case[0];
+        const names = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "sample", .file = "ui.rs", .read = Fixture.read, .edition = .rust2024 });
+        try t.expectEqual(0, names.faults().len);
+        var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{&names}, &.{names.rows.len}, 1);
+        var q = db.worker(a, 0);
+        try q.buildIndex();
+        const b = try lower(a, &names, names.children(names.table.root)[0], symbols);
+        const out = try check(a, ts, &q, &b, .rust2024);
         if (case[1]) |code| {
             try t.expectEqual(1, out.faults.len);
             try t.expectEqual(code, out.faults[0].code);
@@ -71,8 +69,6 @@ test "rust.body source to erased columns and rustc UI codes" {
 }
 
 test "rust.body expanded functions use item signatures" {
-    const rust = @import("../mod.zig");
-    if (comptime !@hasDecl(rust, "names") or !@hasDecl(rust, "items")) return error.SkipZigTest;
     const fixture = struct {
         fn read(_: std.mem.Allocator, _: []const u8) anyerror![]const u8 {
             return "macro_rules! inc { ($x:expr) => { $x + 1 } } fn add(x:u32)->u32 { inc!(x) } fn twice(x:u32)->u32 { add(add(x)) } struct Pair { x:u32, y:u32 } fn replace(p:Pair)->Pair { Pair { x:p.y, ..p } }";

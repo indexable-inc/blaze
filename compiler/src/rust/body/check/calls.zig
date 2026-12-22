@@ -244,6 +244,7 @@ const reference = @import("ops.zig").reference;
 
 pub fn method(c: anytype, e: Expr, x: Method, expected: ?T) anyerror!T {
     if (comptime !@hasDecl(@TypeOf(c.q.*), "inherentImpls")) return error.MethodFacts;
+    if (comptime @hasField(@TypeOf(c.q.*), "db")) if (!c.q.db.indexed) return error.MissingImplIndex;
     if (x.args_generic != null) return error.ExplicitMethodArguments;
     const initial = c.table.shallow(try c.expr(x.receiver, null));
     const sig = try select(c, e, x, initial);

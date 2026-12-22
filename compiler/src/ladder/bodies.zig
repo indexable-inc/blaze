@@ -1,5 +1,3 @@
-//! Isolated functions in full syntax trees. Includes inactive cfg branches,
-//! excludes generated items. The denominator cannot certify crate completion.
 const std = @import("std");
 const ty = @import("../rust/types/ty.zig");
 const defs = @import("../rust/names/defs.zig");
@@ -9,25 +7,6 @@ const body = @import("../rust/body/mod.zig");
 const now = @import("../accel/platform.zig").now;
 const A = std.mem.Allocator;
 const ladder = @import("mod.zig");
-
-pub const Lane = struct {
-    global: ty.Global,
-    local: ty.Types.Local,
-    scratch: std.heap.ArenaAllocator,
-
-    pub fn init(self: *Lane, a: A) !void {
-        try self.global.init(a);
-        errdefer self.global.deinit();
-        try self.local.init(a);
-        self.scratch = .init(a);
-    }
-
-    pub fn deinit(self: *Lane) void {
-        self.local.deinit();
-        self.global.deinit();
-        self.scratch.deinit();
-    }
-};
 
 pub const Counts = struct {
     total: u64 = 0,
@@ -43,14 +22,9 @@ pub const Counts = struct {
     }
 
     pub fn print(self: Counts, w: *std.Io.Writer, wall: u64, threads: usize) !void {
-        try w.print("bodies: {d}/{d} isolated functions checked, {d}/{d} without explicit calls\n", .{ self.checked, self.total, self.checked_no_call, self.no_call });
-        try w.print("wall {d:.1} ms on {d} threads; per core on checked functions including signatures: {d:.2} MB/s, {d:.3} M lines/s ({d} bytes, {d} lines)\n", .{ @as(f64, @floatFromInt(wall)) / 1e6, threads, ladder.rate(self.bytes, self.ns), ladder.rate(self.lines, self.ns), self.bytes, self.lines });
+        try w.print("bodies: {d}/{d} known functions checked, {d}/{d} without explicit calls\n", .{ self.checked, self.total, self.checked_no_call, self.no_call });
+        try w.print("wall {d:.1} ms on {d} threads; per core on checked functions including signature queries: {d:.2} MB/s, {d:.3} M lines/s ({d} bytes, {d} lines)\n", .{ @as(f64, @floatFromInt(wall)) / 1e6, threads, ladder.rate(self.bytes, self.ns), ladder.rate(self.lines, self.ns), self.bytes, self.lines });
     }
-};
-
-pub const Result = struct {
-    counts: Counts = .{},
-    faults: []const ladder.Fault = &.{},
 };
 
 // Prefix data makes the measurement independent of the size and nesting
@@ -89,69 +63,225 @@ fn positions(a: A, src: *const defs.Source, bytes: []const u8) ![]Index {
     return pos;
 }
 
-const Fault = @import("../rust/body/typed.zig").Fault;
-const Issues = union(enum) { gap: []const u8, faults: []const Fault };
+const rust = @import("../rust/mod.zig");
+const inputs = @import("body_inputs.zig");
+const pool = @import("../fast/work_pool.zig");
+const Str = []const u8;
+const DB = rust.items.Database(rust.names.Crate);
+const Example = struct { path: Str = "", line: u32 = 0, text: Str = "", lines: u32 = 0, calls: bool = true };
+const Group = struct {
+    example: Example,
+    count: usize = 0,
+    crates: usize = 0,
+    sole: usize = 0,
+    fn replace(g: *Group, x: Example) bool {
+        return x.text.len != 0 and (g.example.text.len == 0 or x.text.len < g.example.text.len);
+    }
+};
+const Groups = std.StringArrayHashMapUnmanaged(Group);
 
-fn check(lane: *Lane, file: *body.File, node: tree.Index) !Issues {
-    _ = lane.scratch.reset(.{ .retain_with_limit = 1024 * 1024 });
-    const ts: ty.Types = .{ .global = &lane.global, .local = &lane.local };
-    const before = file.q.faults.items.len;
-    const result = body.isolated(lane.scratch.allocator(), file, node, ts) catch |err| {
-        if (err == error.OutOfMemory) return error.OutOfMemory;
-        if (file.q.faults.items.len > before) return .{ .gap = file.q.faults.items[before].reason };
-        return .{ .gap = @errorName(err) };
-    };
-    return .{ .faults = result.faults };
+const Result = struct {
+    counts: Counts = .{},
+    issues: Groups = .empty,
+    failed: ?anyerror = null,
+
+    fn note(r: *Result, a: A, reason: Str, x: Example) !void {
+        const g = if (r.issues.getPtr(reason)) |p| p else blk: {
+            const key = try a.dupe(u8, reason);
+            try r.issues.put(a, key, .{ .example = .{} });
+            break :blk r.issues.getPtr(key).?;
+        };
+        g.count += 1;
+        if (g.replace(x)) g.example = .{ .path = try a.dupe(u8, x.path), .line = x.line, .text = try a.dupe(u8, x.text[0..@min(180, x.text.len)]) };
+    }
+
+    fn measure(r: *Result, l: *Lane, io: std.Io, pkg: inputs.Package, unlocked: bool) !void {
+        const a = l.arena.allocator();
+        const keep = l.keep.allocator();
+        const symbols = try a.create(Symbols);
+        try symbols.init(a);
+        const input = try inputs.load(a, io, pkg, symbols, unlocked);
+        const root = input.root;
+        if (input.incomplete) |reason| try r.note(keep, reason, .{});
+        const sizes = try a.alloc(usize, input.crates.len);
+        for (input.crates, sizes) |crate, *size| {
+            size.* = crate.rows.len;
+            for (crate.faults()) |f| try r.note(keep, @tagName(f.code), .{});
+            if (crate.total != crate.resolved and crate.faults().len == 0) try r.note(keep, "incomplete resolution", .{});
+        }
+        const indexes = try a.alloc(?[]Index, root.sources().len);
+        @memset(indexes, null);
+        var functions: std.ArrayList(rust.ids.Def) = .empty;
+        for (root.rows.items(.kind), 0..) |kind, i| {
+            if (kind != .fn_ and kind != .assoc_fn) continue;
+            const d = try rust.ids.Def.init(root.options.id, @intCast(i));
+            const p = root.row(d).place;
+            const tr = root.ast(p.buffer);
+            if (tr.tag(p.node) != .item_fn) {
+                try r.note(keep, "function origin", .{});
+                continue;
+            }
+            if (tr.as(.item_fn, p.node).body == .none) continue;
+            try functions.append(a, d);
+        }
+        r.counts.total = functions.items.len;
+        const global = try a.create(ty.Global);
+        try global.init(a);
+        var db = try DB.init(a, symbols, global, input.crates, sizes, 1);
+        var q = db.worker(a, 0);
+        q.current = root.options.id;
+        q.buildIndex() catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            error.Cycle, error.Reported => try r.note(keep, "incomplete impl index", .{}),
+        };
+        const ts: ty.Types = .{ .global = global, .local = &l.local };
+        for (functions.items) |d| {
+            const p = root.row(d).place;
+            const x = try example(a, root, indexes, p);
+            r.counts.no_call += @intFromBool(!x.calls);
+            _ = l.scratch.reset(.{ .retain_with_limit = 1 << 20 });
+            const before = q.faults.items.len;
+            const start = now();
+            const result = one(l.scratch.allocator(), ts, &q, root, d) catch |err| {
+                if (err == error.OutOfMemory) return err;
+                const reason = if (q.faults.items.len > before) q.faults.items[before].reason else @errorName(err);
+                try r.note(keep, reason, x);
+                continue;
+            };
+            const elapsed = now() - start;
+            if (result.faults.len != 0) {
+                for (result.faults) |f| try r.note(keep, @tagName(f.code), x);
+                continue;
+            }
+            r.counts.checked += 1;
+            r.counts.checked_no_call += @intFromBool(!x.calls);
+            if (x.text.len != 0) {
+                r.counts.ns += elapsed;
+                r.counts.bytes += x.text.len;
+                r.counts.lines += x.lines;
+            }
+        }
+        if (r.issues.count() == 0) {
+            for (db.definitions) |d| {
+                q.answer(d) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    error.Cycle, error.Reported => try r.note(keep, "incomplete item", .{}),
+                };
+            }
+            for (q.faults.items) |f| try r.note(keep, f.reason, .{});
+        }
+    }
+};
+fn one(a: A, ts: ty.Types, q: *DB.Worker, root: *const rust.names.Crate, d: rust.ids.Def) !rust.typed.Typed {
+    const b = try body.lower(a, root, d, root.symbols);
+    return body.check(a, ts, q, &b, root.options.edition);
 }
 
-pub fn measure(a: A, keep: A, lane: *Lane, symbols: *Symbols, src: *const defs.Source, bytes: []const u8) !Result {
+fn example(a: A, c: *const rust.names.Crate, indexes: []?[]Index, p: defs.Place) !Example {
+    const i = @backingInt(p.buffer);
+    const src = &c.sources()[i];
+    if (src.from != .file or src.tokens.starts == null or src.tree.errors.items.len != 0) return .{};
+    const bytes = c.data.items[i].src;
+    if (indexes[i] == null) indexes[i] = try positions(a, src, bytes);
+    const pos = indexes[i].?;
+    const tr = &src.tree;
+    const first = @backingInt(tr.token(p.node));
+    const open = @backingInt(tr.token(tr.as(.item_fn, p.node).body));
+    const close = pos[open].close;
+    if (close <= open) return .{};
     const starts = src.tokens.starts.?;
-    var file = try body.File.init(a, src, symbols, &lane.global);
-    const pos = try positions(a, src, bytes);
-    var counts: Counts = .{};
-    var faults: std.ArrayList(ladder.Fault) = .empty;
-    for (src.tree.rows.items(.tag), 0..) |tag, i| {
-        if (tag != .item_fn) continue;
-        const node: tree.Index = @fromBackingInt(@as(u32, @intCast(i)));
-        const block = src.tree.as(.item_fn, node).body.unwrap() orelse continue;
-        const first = @backingInt(src.tree.token(node));
-        const open = @backingInt(src.tree.token(block));
-        const close = pos[open].close;
-        if (close <= open) return error.MissingBodyBrace;
-        const no_call = pos[close].calls == pos[open].calls;
-        counts.total += 1;
-        counts.no_call += @intFromBool(no_call);
-        const start = now();
-        const problem = try check(lane, &file, node);
-        const elapsed = now() - start;
-        const snippet = bytes[starts[first] .. starts[close] + 1];
-        if (problem == .gap or problem.faults.len != 0) {
-            const excerpt = try keep.dupe(u8, snippet[0..@min(snippet.len, 180)]);
-            const total = if (problem == .gap) 1 else problem.faults.len;
-            for (0..total) |j| {
-                const at = if (problem == .gap) first else @backingInt(problem.faults[j].origin.token);
-                const kind = switch (problem) {
-                    .gap => |name| name,
-                    .faults => |issues| blk: {
-                        const fault = issues[j];
-                        break :blk if (fault.code == .gap and fault.name != .empty) symbols.get(fault.name) else @tagName(fault.code);
-                    },
-                };
-                try faults.append(a, .{
-                    .kind = try keep.dupe(u8, kind),
-                    .offset = starts[at],
-                    .line = pos[at].line,
-                    .size = @intCast(snippet.len),
-                    .excerpt = excerpt,
-                });
-            }
-            continue;
-        }
-        counts.checked += 1;
-        counts.checked_no_call += @intFromBool(no_call);
-        counts.ns += elapsed;
-        counts.bytes += snippet.len;
-        counts.lines += pos[close].line - pos[first].line + 1;
+    return .{ .path = src.from.file, .line = pos[first].line, .text = bytes[starts[first] .. starts[close] + 1], .lines = pos[close].line - pos[first].line + 1, .calls = pos[close].calls != pos[open].calls };
+}
+
+const Lane = struct {
+    arena: std.heap.ArenaAllocator,
+    keep: std.heap.ArenaAllocator,
+    scratch: std.heap.ArenaAllocator,
+    local: ty.Types.Local,
+};
+const Batch = struct {
+    io: std.Io,
+    pkgs: []const inputs.Package,
+    lanes: []Lane,
+    out: []Result,
+    unlocked: bool,
+    fn work(batch: *const Batch, i: usize, worker: *pool.WorkerCtx) void {
+        const lane = &batch.lanes[worker.worker_id];
+        _ = lane.arena.reset(.{ .retain_with_limit = 16 << 20 });
+        const result = &batch.out[i];
+        result.* = .{};
+        result.measure(lane, batch.io, batch.pkgs[i], batch.unlocked) catch |err| {
+            result.failed = err;
+        };
     }
-    return .{ .counts = counts, .faults = try keep.dupe(ladder.Fault, faults.items) };
+};
+
+pub fn run(a: A, io: std.Io, roots: []const Str, opts: ladder.Options, w: *std.Io.Writer) !u8 {
+    if (opts.all_files or opts.names_root != null or opts.oracle) return error.BodiesRequirePackageRoots;
+    const packages = try inputs.collect(a, io, roots);
+    if (packages.len == 0) return error.EmptyCorpus;
+    const lease = try pool.acquirePool(io, opts.jobs);
+    defer lease.release();
+    const lanes = try a.alloc(Lane, lease.pool.threadCount());
+    var ready: usize = 0;
+    defer for (lanes[0..ready]) |*l| {
+        l.arena.deinit();
+        l.scratch.deinit();
+        l.keep.deinit();
+        l.local.deinit();
+    };
+    for (lanes) |*l| {
+        const heap = std.heap.smp_allocator;
+        l.arena = .init(heap);
+        l.scratch = .init(heap);
+        l.keep = .init(heap);
+        try l.local.init(heap);
+        ready += 1;
+    }
+    const results = try a.alloc(Result, packages.len);
+    const batch: Batch = .{ .io = io, .pkgs = packages, .lanes = lanes, .out = results, .unlocked = opts.unlocked };
+    const start = now();
+    lease.pool.parallelForSteal(results.len, &batch, Batch.work);
+    const wall = now() - start;
+    var clusters: Groups = .empty;
+    var sum: Counts = .{};
+    var passed: usize = 0;
+    var failed: usize = 0;
+    for (packages, results) |pkg, *r| {
+        sum.add(r.counts);
+        if (r.failed) |err| {
+            if (err == error.OutOfMemory) return err;
+            try r.note(a, @errorName(err), .{});
+            failed += 1;
+        }
+        if (r.issues.count() == 0 and r.counts.checked == r.counts.total) passed += 1;
+        for (r.issues.keys(), r.issues.values()) |key, g| {
+            const entry = try clusters.getOrPut(a, key);
+            const c = entry.value_ptr;
+            if (!entry.found_existing) c.* = .{ .example = .{ .path = pkg.root } };
+            if (c.replace(g.example)) c.example = g.example;
+            c.count += g.count;
+            c.crates += 1;
+            c.sole += @intFromBool(r.issues.count() == 1);
+            if (opts.failures) try w.print("{s}: {s} ({d}) {s}\n", .{ pkg.root, key, g.count, g.example.text });
+        }
+    }
+    clusters.sort(struct {
+        groups: *Groups,
+        pub fn lessThan(ctx: @This(), i: usize, j: usize) bool {
+            const x = ctx.groups.values()[i];
+            const y = ctx.groups.values()[j];
+            if (x.sole != y.sole) return x.sole > y.sole;
+            if (x.crates != y.crates) return x.crates > y.crates;
+            if (x.count != y.count) return x.count > y.count;
+            return std.mem.lessThan(u8, ctx.groups.keys()[i], ctx.groups.keys()[j]);
+        }
+    }{ .groups = &clusters });
+    try sum.print(w, wall, lanes.len);
+    try w.print("{d}/{d} root crates clear through function bodies, {d} aborted before finishing enumeration\n", .{ passed, packages.len, failed });
+    for (clusters.keys()[0..@min(opts.top, clusters.count())], 0..) |key, i| {
+        const c = clusters.values()[i];
+        try w.print("{d} sole, {d} crates, {d} failures: {s}\n    {s}:{d}: {s}\n", .{ c.sole, c.crates, c.count, key, c.example.path, c.example.line, c.example.text });
+    }
+    return @intFromBool(passed != packages.len);
 }

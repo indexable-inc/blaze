@@ -195,19 +195,30 @@ fn Builder(comptime Names: type) type {
                 b.buffer = out.buffer;
                 return out.node;
             }
-            b.buffer = b.names.expansion(b.placeOf(i)) orelse return error.UnexpandedMacro;
-            const tr = b.tree();
-            // Whole fragments are postorder, after the parser's reserved node.
-            if (tr.rows.len < 2 or tr.errors.items.len != 0 or tr.tag(.none) == .root) return error.ExpansionRoot;
-            return @fromBackingInt(@as(u32, @intCast(tr.rows.len - 1)));
+            return error.ExpansionRoot;
+        }
+        fn active(b: *B, list: t.List) Error![]const I {
+            const nodes = b.tree().list(list);
+            if (comptime !@hasDecl(@TypeOf(b.names.*), "active")) return nodes;
+            for (nodes, 0..) |n, i| {
+                if (b.names.active(b.placeOf(n))) continue;
+                var result: List(I) = .empty;
+                try result.appendSlice(b.a, nodes[0..i]);
+                for (nodes[i + 1 ..]) |entry| if (b.names.active(b.placeOf(entry))) {
+                    try result.append(b.a, entry);
+                };
+                return result.items;
+            }
+            return nodes;
         }
         fn sequence(b: *B, comptime T: type, list: t.List, param: bool) Error!h.Range(T) {
-            const start = try reserve(u32, b.a, &b.words, list.len);
-            for (b.tree().list(list), start..) |n, j| {
+            const nodes = try b.active(list);
+            const start = try reserve(u32, b.a, &b.words, @intCast(nodes.len));
+            for (nodes, start..) |n, j| {
                 const v = if (T == P) try b.pat(n, param) else try b.expr(n);
                 b.words.items[j] = @backingInt(v);
             }
-            return .{ .start = start, .len = list.len };
+            return .{ .start = start, .len = @intCast(nodes.len) };
         }
         fn endpoint(b: *B, i: I) Error!h.Opt(E) {
             if (i == .none) return .none;
@@ -252,13 +263,14 @@ fn Builder(comptime Names: type) type {
                 .pat_guard => |x| .{ .guard = .{ .pat = try b.pat(x.pat, param), .cond = try b.expr(x.cond) } },
                 .pat_tuple_struct => |x| .{ .tuple_struct = .{ .path = try b.path(x.path, try b.lookup(x.path)), .elems = try b.sequence(P, x.elems, param) } },
                 .pat_struct => |x| blk: {
-                    const start = try reserve(h.FieldPat, b.a, &b.pattern_fields, x.fields.len);
-                    for (tr.list(x.fields), start..) |n, j| {
+                    const enabled = try b.active(x.fields);
+                    const start = try reserve(h.FieldPat, b.a, &b.pattern_fields, @intCast(enabled.len));
+                    for (enabled, start..) |n, j| {
                         const f = tr.as(.pat_field, n);
                         const v = try b.pat(f.pat, param);
                         b.pattern_fields.items[j] = .{ .name = b.text(f.name), .pat = v };
                     }
-                    break :blk .{ .struct_ = .{ .path = try b.path(x.path, try b.lookup(x.path)), .fields = .{ .start = start, .len = x.fields.len }, .rest = x.rest == .yes } };
+                    break :blk .{ .struct_ = .{ .path = try b.path(x.path, try b.lookup(x.path)), .fields = .{ .start = start, .len = @intCast(enabled.len) }, .rest = x.rest == .yes } };
                 },
                 else => return error.PatternSyntax,
             };
@@ -275,9 +287,10 @@ fn Builder(comptime Names: type) type {
             const tr = b.tree();
             const id = try b.push(i, .err);
             if (x.label != .none) try b.labels.put(b.a, b.placeOf(i), id);
-            var count = x.stmts.len;
-            for (tr.list(x.stmts), 0..) |n, j| {
-                const last = j + 1 == x.stmts.len;
+            const stmts = try b.active(x.stmts);
+            var count: u32 = @intCast(stmts.len);
+            for (stmts, 0..) |n, j| {
+                const last = j + 1 == stmts.len;
                 const omit = switch (tr.tag(n)) {
                     .stmt_empty => true,
                     .stmt_expr => last and tr.as(.stmt_expr, n).semi == .no,
@@ -289,7 +302,7 @@ fn Builder(comptime Names: type) type {
             const start = try reserve(h.Stmt, b.a, &b.stmts, count);
             var len: u32 = 0;
             var tail: h.Opt(E) = .none;
-            for (tr.list(x.stmts), 0..) |n, j| {
+            for (stmts, 0..) |n, j| {
                 const stmt: h.Stmt = switch (tr.get(n)) {
                     .stmt_empty => continue,
                     .stmt_let => |s| blk: {
@@ -303,7 +316,7 @@ fn Builder(comptime Names: type) type {
                         const is_macro = tr.tag(n) == .stmt_macro;
                         const semi = if (is_macro) tr.as(.stmt_macro, n).semi == .yes else tr.as(.stmt_expr, n).semi == .yes;
                         const v = try b.expr(if (is_macro) n else tr.as(.stmt_expr, n).value);
-                        if (!semi and j + 1 == x.stmts.len) {
+                        if (!semi and j + 1 == stmts.len) {
                             tail = .of(v);
                             continue;
                         }
@@ -459,13 +472,14 @@ fn Builder(comptime Names: type) type {
                 .expr_let => |x| .{ .let_ = .{ .pat = try b.pat(x.pat, false), .value = try b.expr(x.value) } },
                 .expr_match => |x| blk: {
                     const value = try b.expr(x.value);
-                    const start = try reserve(h.Arm, b.a, &b.arms, x.arms.len);
-                    for (tr.list(x.arms), start..) |n, j| {
+                    const enabled = try b.active(x.arms);
+                    const start = try reserve(h.Arm, b.a, &b.arms, @intCast(enabled.len));
+                    for (enabled, start..) |n, j| {
                         const arm = tr.as(.arm, n);
                         const v: h.Arm = .{ .pat = try b.pat(arm.pat, false), .guard = try b.opt(arm.guard), .body = try b.expr(arm.body) };
                         b.arms.items[j] = v;
                     }
-                    break :blk .{ .match = .{ .value = value, .arms = .{ .start = start, .len = x.arms.len }, .source = .match } };
+                    break :blk .{ .match = .{ .value = value, .arms = .{ .start = start, .len = @intCast(enabled.len) }, .source = .match } };
                 },
                 inline .expr_loop, .expr_while => |x, tag| {
                     const id = try b.push(i, .err);
@@ -486,13 +500,14 @@ fn Builder(comptime Names: type) type {
                 .expr_array => |x| .{ .array = try b.sequence(E, x.elems, false) },
                 .expr_repeat => |x| .{ .repeat = .{ .value = try b.expr(x.value), .len = try b.child(x.len) } },
                 .expr_struct => |x| blk: {
-                    const start = try reserve(h.FieldInit, b.a, &b.fields, x.fields.len);
-                    for (tr.list(x.fields), start..) |n, j| {
+                    const enabled = try b.active(x.fields);
+                    const start = try reserve(h.FieldInit, b.a, &b.fields, @intCast(enabled.len));
+                    for (enabled, start..) |n, j| {
                         const f = tr.as(.expr_struct_field, n);
                         const v = try b.expr(f.value);
                         b.fields.items[j] = .{ .name = b.text(f.name), .value = v };
                     }
-                    break :blk .{ .struct_ = .{ .path = try b.path(x.path, try b.lookup(x.path)), .fields = .{ .start = start, .len = x.fields.len }, .base = if (x.base != .none) .{ .value = try b.expr(x.base) } else if (x.rest == .yes) .rest else .none } };
+                    break :blk .{ .struct_ = .{ .path = try b.path(x.path, try b.lookup(x.path)), .fields = .{ .start = start, .len = @intCast(enabled.len) }, .base = if (x.base != .none) .{ .value = try b.expr(x.base) } else if (x.rest == .yes) .rest else .none } };
                 },
                 .expr_yeet => return error.YeetExpression,
                 .expr_for => |x| try b.forLoop(i, x),
