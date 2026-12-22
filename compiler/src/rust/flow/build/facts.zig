@@ -40,6 +40,11 @@ pub const Facts = struct {
     missing_copy: bool = false,
     missing_drop: bool = false,
 
+    /// Parts that are initialized, moved and dropped one by one.
+    pub fn parts(f: *const Facts, ts: ty.Types, t: ty.Ty) ?ty.List {
+        return if (ts.tag(t) == .tuple) ts.get(t).tuple.elems else f.drop_fields.get(t);
+    }
+
     pub fn unknown(f: *const Facts, ts: ty.Types, t: ty.Ty) anyerror {
         const flags = ts.flags(t);
         return switch (ts.tag(t)) {
@@ -143,10 +148,12 @@ pub const Facts = struct {
                     error.UnnormalizedDropType => try @import("../drops/glue.zig").needsDrop(solver, v),
                     else => return err,
                 };
-                if (needs) {
+                // A struct that owes a teardown for a field ends field by field too.
+                const owes = comptime @hasField(std.meta.Child(@TypeOf(solver.q)), "db");
+                if (needs or (owes and solver.q.db.obligations)) {
                     const adt = ts.get(v).adt;
                     const info = try solver.q.adt(adt.def);
-                    if (!info.flags.owned_box and try solver.selectImpl(solver.q.lang(.drop).?, args) != null) {
+                    if (needs and !info.flags.owned_box and try solver.selectImpl(solver.q.lang(.drop).?, args) != null) {
                         try f.destructors.put(solver.table.a, v, {});
                     } else if (info.kind == .struct_ and !info.flags.owned_box and !info.flags.manually_drop) {
                         const fields = info.variants[0].fields;

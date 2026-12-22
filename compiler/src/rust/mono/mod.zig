@@ -15,6 +15,7 @@ const Body = rust.graph.Body;
 const adapters = @import("dispatch.zig");
 const intrinsics = @import("intrinsics.zig");
 const calls = rust.code.calls;
+const unrolling = @import("../ext/comptime/expand.zig");
 const places = @import("../code/places.zig");
 const witness = @import("../ext/types/witness.zig");
 pub const native = @import("native.zig");
@@ -40,6 +41,8 @@ pub const Product = struct {
     chain: u32 = 0,
     effects: []const @import("../ext/effects/row.zig").Row = &.{},
     fault: ?S = null,
+    /// The member of an `inline for` that causes the fault.
+    member: S = "",
     /// The step that refused `fault`; null means code generation itself.
     step: ?Step = null,
     at: Def = Def.none,
@@ -51,6 +54,27 @@ const Job = struct { bounds: ?ssa.FnId = null, assertions: ?*const adapters.Asse
 const Checked = struct { h: rust.hir.Body, t: rust.typed.Typed };
 const Answer = @import("../types/solve/constant.zig").Answer;
 const Item = @FieldType(@FieldType(rust.graph.Constant, "value"), "item");
+
+const Flow = struct {
+    queue: *Queue,
+    home: std.meta.Elem(@FieldType(DB, "crates")),
+    output: T,
+    overflow: bool,
+
+    fn run(f: Flow, h: *const rust.hir.Body, t: *const rust.typed.Typed, children: *std.ArrayList(Body)) !rust.flow.Result {
+        const s = f.queue;
+        return rust.flow.family(s.scratch, s.ts, s.q, &s.solve_cache, h, t, f.output, f.home.options.edition, f.overflow, children);
+    }
+    fn body(f: Flow, h: *const rust.hir.Body, t: *const rust.typed.Typed, children: *std.ArrayList(Body)) !Body {
+        const result = f.run(h, t, children) catch |err| return f.queue.refused(.flow, err);
+        if (result == .fault) {
+            f.queue.out.fault = @tagName(result.fault.code);
+            return f.queue.refused(.flow, error.FlowFault);
+        }
+        if (children.items.len != 0) try f.queue.closures.add(f.queue, t, children.items);
+        return result.body;
+    }
+};
 
 const Constants = struct {
     queue: *Queue,
@@ -328,6 +352,7 @@ pub const Queue = struct {
                     try rust.types.show.write(&text.writer, self.ts, q, f.a);
                 }
                 self.out.fault = text.written();
+                if (f.member) self.out.member = home.symbols.get(f.name);
                 return self.refused(.bodies, error.BodyFault);
             }
             const done = try self.scratch.create(Checked);
@@ -336,7 +361,6 @@ pub const Queue = struct {
             break :checked done;
         };
         // Flow needs concrete ownership facts before it can elaborate drops.
-        const typed = if (args == T.no_args) checked.t else try self.visit(checked.t, args, 0, null);
         const output = switch (q.kind(d)) {
             .fn_, .assoc_fn => blk: {
                 const sig = try q.signature(d);
@@ -346,14 +370,30 @@ pub const Queue = struct {
             .const_, .assoc_const, .anon_const, .static => try q.typeOf(d),
             else => return error.GapGraphOwner,
         };
+        const flow: Flow = .{ .queue = self, .home = home, .output = try self.concrete(output, args), .overflow = self.program != null or (q.kind(d) != .fn_ and q.kind(d) != .assoc_fn) };
         var children: std.ArrayList(Body) = .empty;
-        const result = rust.flow.family(self.scratch, self.ts, q, &self.solve_cache, &checked.h, &typed, try self.concrete(output, args), home.options.edition, self.program != null or (q.kind(d) != .fn_ and q.kind(d) != .assoc_fn), &children) catch |err| return self.refused(.flow, err);
-        if (result == .fault) {
-            self.out.fault = @tagName(result.fault.code);
-            return self.refused(.flow, error.FlowFault);
+        if (checked.h.unrolled == 0) {
+            const typed = if (args == T.no_args) checked.t else try self.visit(checked.t, args, 0, null);
+            return flow.body(&checked.h, &typed, &children);
         }
-        if (children.items.len != 0) try self.closures.add(self, &typed, children.items);
-        return result.body;
+        const base = (try q.generics(d)).count();
+        const typed = try self.visit(checked.t, try unrolling.arguments(self.scratch, self.ts, args, base, checked.h.unrolled), 0, null);
+        const all = try unrolling.unroll(self, self.scratch, &checked.h, &typed, base, std.math.maxInt(u32));
+        return flow.body(&all.h, &all.t, &children) catch |err| {
+            if (err != error.FlowFault) return err;
+            // A fault stays when copies are added, so its first copy is a binary search.
+            const fault = self.out.fault.?;
+            var low: u32 = 0;
+            var high = all.copies;
+            while (low < high) {
+                const most = low + (high - low) / 2;
+                const some = try unrolling.unroll(self, self.scratch, &checked.h, &typed, base, most);
+                const same = if (flow.run(&some.h, &some.t, &children)) |r| r == .fault and std.mem.eql(u8, @tagName(r.fault.code), fault) else |_| false;
+                if (same) high = most else low = most + 1;
+            }
+            self.out.member = home.symbols.get((try unrolling.unroll(self, self.scratch, &checked.h, &typed, base, low)).last);
+            return err;
+        };
     }
 
     // Instantiation never writes into the columns returned by flow.
@@ -802,5 +842,6 @@ pub fn onTop(a: A, s: *Session, src: S, workers: ?*work.WorkPool, out: *Product,
 test {
     _ = native;
     _ = @import("../ext/effects/mod.zig");
+    _ = @import("../ext/comptime/test.zig");
     _ = @import("../ext/safe/mod.zig");
 }

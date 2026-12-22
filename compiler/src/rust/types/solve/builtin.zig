@@ -49,6 +49,7 @@ pub fn evaluate(s: anytype, goal: Term) anyerror!?Result {
             return check(try relate.eq(s.table, p.is_projection.term.term(), out orelse return maybe), goal);
         },
         .pointee_sized, .destruct => return yes,
+        .blaze_struct => return check(try @import("../../ext/comptime/members.zig").reflectable(s.ts, s.q, t) orelse return if (k == .infer) maybe else null, goal),
         .sized, .meta_sized => {
             const meta = item == .meta_sized;
             switch (k) {

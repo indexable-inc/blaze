@@ -115,7 +115,7 @@ fn matchExpr(p: *P) E!t.Index {
     return p.add(at, .{ .expr_attrs = .{ .attrs = inner, .value = node } });
 }
 
-fn loop(p: *P) E!t.Index {
+pub fn loop(p: *P) E!t.Index {
     const at = p.at();
     const label = optionalLabel(p);
     if (label != .none) {
@@ -131,13 +131,15 @@ fn loop(p: *P) E!t.Index {
         const body = try stmts.block(p, .plain, .none);
         return p.add(at, .{ .expr_while = .{ .label = label, .cond = cond, .body = body } });
     }
+    const unrolled = p.word("inline");
+    if (unrolled) _ = p.bump();
     _ = try p.expect(.kw_for);
-    const is_await = p.eat(.kw_await);
+    const is_await = !unrolled and p.eat(.kw_await);
     const pat = try patterns.pat(p);
     _ = try p.expect(.kw_in);
     const iter = try expr.condition(p);
     const body = try stmts.block(p, .plain, .none);
-    return p.add(at, .{ .expr_for = .{ .label = label, .pat = pat, .iter = iter, .body = body, .is_await = if (is_await) .yes else .no } });
+    return p.add(at, .{ .expr_for = .{ .label = label, .pat = pat, .iter = iter, .body = body, .kind = if (unrolled) .@"inline" else if (is_await) .@"await" else .plain } });
 }
 
 fn closureOrBlock(p: *P, restricted: bool) E!t.Index {

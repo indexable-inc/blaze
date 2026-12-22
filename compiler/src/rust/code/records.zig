@@ -30,9 +30,10 @@ pub const Record = struct {
     /// Why this type has no record. Only a use of the layout reports it.
     fault: ?anyerror = null,
 
+    /// Its fields, if any, hold no bytes either.
     pub fn emptyRecord(rec: Record) bool {
         if (rec.enumeration) |e| return e.info.size == 0 and e.payload == null and !e.memory;
-        return rec.fields.len == 0 and rec.info.size == 0 and rec.info.metadata == .none;
+        return rec.info.size == 0 and rec.info.metadata == .none;
     }
     /// One or two scalar fields that fill registers without a memory copy.
     pub fn scalars(rec: Record, ts: ty.Types) bool {
