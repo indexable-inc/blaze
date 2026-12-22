@@ -248,12 +248,12 @@ pub fn finish(c: anytype) !void {
         const status = try prove(c, &t, g.pred);
         if (t.found.items.len != 0) {
             const hit = t.found.items[0];
-            const bare = if (c.ts.tag(hit.ty) == .via) c.ts.get(hit.ty).via.ty else hit.ty;
+            const bare = if (c.ts.tag(hit.ty) == .via) c.ts.field(hit.ty, .via, .ty) else hit.ty;
             return c.fault(g.at, .witness_unreached, g.pred, try c.ts.make(.{ .via = .{ .ty = bare, .witness = hit.witness } }));
         }
         // The witness replaces only part of what the goal rests on.
         if (status != .yes) return c.fault(g.at, .witness_unreached, g.pred, .err);
     }
     // Nothing written would tell a caller of this choice.
-    for (c.hidden.items) |x| if (c.ts.flags(try c.table.resolve(x.ty)).has_via) return c.fault(c.b.value, .witness_escapes, x.ty, .err);
+    for (c.hidden.items) |x| if ((try c.table.holds(x.ty)).has_via) return c.fault(c.b.value, .witness_escapes, x.ty, .err);
 }

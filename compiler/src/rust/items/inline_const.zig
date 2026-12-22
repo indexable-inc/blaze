@@ -89,7 +89,7 @@ fn resultType(q: anytype, d: Def, call: @FieldType(tree.Node, "expr_call"), allo
         else => return null,
     }
     const sig = try q.signature(def);
-    const terms = q.types.items(q.types.get(sig.sig).sig.tys);
+    const terms = q.types.items(q.types.field(sig.sig, .sig, .tys));
     const result = terms[terms.len - 1].term();
     if (fixed(q, result)) return result;
     const segs = tr.list(tr.as(.path, path).segments);

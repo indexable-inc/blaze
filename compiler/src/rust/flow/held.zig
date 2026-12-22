@@ -26,6 +26,7 @@ pub fn compute(q: *Worker, owner: Def) query.Error![]const Held {
 fn examine(q: *Worker, owner: Def) anyerror![]const Held {
     const stored = @import("../body/stored.zig");
     const kept = try stored.sound(q, owner);
+    if (!kept.closures) return &.{};
     var arena = std.heap.ArenaAllocator.init(q.query_scratch orelse q.a);
     defer arena.deinit();
     const a = arena.allocator();

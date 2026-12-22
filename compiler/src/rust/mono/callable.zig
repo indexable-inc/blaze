@@ -245,8 +245,6 @@ const Builder = struct {
     }
 
     fn body(b: *Builder, queue: anytype, key: T, args: u32) !g.Body {
-        const origins = try b.a.alloc(@TypeOf(b.origin), b.statements.items.len);
-        @memset(origins, b.origin);
         return .{
             .phase = .lowered,
             .owner = queue.ts.get(key).fn_def.def,
@@ -254,7 +252,7 @@ const Builder = struct {
             .locals = b.locals.items,
             .blocks = b.blocks.items,
             .statements = b.statements.items,
-            .statement_origins = origins,
+            .statement_origins = &.{},
             .projections = b.projections.items,
             .operands = b.operands.items,
             .targets = &.{},

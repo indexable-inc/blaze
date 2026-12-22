@@ -31,7 +31,7 @@ pub const Family = struct {
 
     /// `Stored` in a file. The columns lie at `at` after the front.
     const Part = struct { head: g.Body, lens: Lens, at: u32, len: u32 };
-    const Lens = struct { projections: u32, operands: u32, statements: u32, blocks: u32 };
+    const Lens = struct { locals: u32, projections: u32, operands: u32, statements: u32, blocks: u32, targets: u32 };
     /// The promoted constants of a body are one list, which each of them holds too.
     const Whole = struct { body: Part, promoted: []const Part };
     const Front = struct { body: Whole, children: []const Whole };
@@ -99,7 +99,8 @@ pub const Family = struct {
 /// A graph as it waits for its instances. Each needs columns of its own to put its answers into, so what they
 /// would copy is kept squeezed, in a tenth of the memory, and opened once per instance.
 pub const Stored = struct {
-    /// Without `promoted` and what `Columns` lists, which are empty here.
+    /// Without `promoted`, `statement_origins` and what `Columns` lists, which are empty here. Only `locals` has its
+    /// start, down to the last argument: that is the signature.
     head: g.Body,
     promoted: []const *const Stored,
     bytes: []const u8,
@@ -109,13 +110,14 @@ pub const Stored = struct {
 
     pub const unsaved = .{"from"};
     const columns = std.meta.fieldNames(Columns);
-    pub const Columns = struct { projections: []g.Projection, operands: []g.Operand, statements: []g.Statement, blocks: []g.BlockInfo };
+    pub const Columns = struct { locals: []g.LocalInfo, projections: []g.Projection, operands: []g.Operand, statements: []g.Statement, blocks: []g.BlockInfo, targets: []g.Target };
 
     /// The body in the memory of `a`.
     pub fn of(a: A, scratch: A, whole: g.Body, promoted: []const *const Stored) !Stored {
         var out: Stored = .{ .head = whole, .promoted = promoted, .bytes = undefined, .lens = undefined };
         out.head.promoted = &.{};
         out.head.questions = null;
+        out.head.statement_origins = &.{};
         var w: squeeze.Writer = .{ .by = {}, .a = scratch };
         inline for (columns, &out.lens) |name, *len| {
             const column = @field(whole, name);
@@ -123,6 +125,7 @@ pub const Stored = struct {
             try w.all(column);
             @field(out.head, name) = &.{};
         }
+        out.head.locals = whole.locals[0..@min(whole.locals.len, whole.args + 1)];
         out.head = try bodies.copy(a, out.head);
         out.bytes = try a.dupe(u8, w.bytes.items);
         return out;
@@ -159,10 +162,14 @@ pub const Stored = struct {
     }
 };
 
-/// `in_const`: with the overflow checks of a constant. Only a function whose own code has none has two graphs. `error.Cycle` when the graph of `d` is what asks.
+/// Whether constants run another graph of `d` than the program does: with the overflow checks that its own code has not.
+fn twice(q: *Worker, d: Def) bool {
+    return (q.kind(d) == .fn_ or q.kind(d) == .assoc_fn) and !flow.overflows(q, d);
+}
+
+/// `in_const`: see `twice`. `error.Cycle` when the graph of `d` is what asks.
 pub fn graph(q: *Worker, d: Def, in_const: bool) query.Error!*const Graph {
-    const both = (q.kind(d) == .fn_ or q.kind(d) == .assoc_fn) and !flow.overflows(q, d);
-    return @ptrCast(@alignCast(if (both and in_const) try q.graphInConst(d) else try q.graph(d)));
+    return @ptrCast(@alignCast(if (in_const and twice(q, d)) try q.graphInConst(d) else try q.graph(d)));
 }
 
 /// What the body of `d` has to produce, as its item declares it.
@@ -208,6 +215,7 @@ pub fn compute(q: *Worker, d: Def, in_const: bool) query.Error!query.Stored {
         out.* = .{ .refused = .{ .err = err, .cause = q.since(mark), .why = q.behind(err) } };
         final = q.cycles == cycles and err != error.Cycle;
     }
+    if (final and !twice(q, d)) bodies.leave(q, d);
     return .{ .kind = .graph, .body = out, .final = final };
 }
 

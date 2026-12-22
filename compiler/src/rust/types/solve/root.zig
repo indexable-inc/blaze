@@ -7,6 +7,7 @@ const scoped = @import("../scoped.zig");
 const Def = @import("../../ids.zig").Def;
 const query = @import("../query.zig");
 const infer = @import("../infer.zig");
+const Set = @import("../learned.zig").Set;
 const fold = @import("../fold.zig");
 const relate = @import("../relate.zig");
 const match = @import("../match.zig");
@@ -254,10 +255,10 @@ const Cycle = enum { fails, passes, holds };
 const Frame = struct { key: Term, cycle: Cycle, above: ?*const Frame };
 /// A goal that holds if the goal at `low` of the stack does, which is not proved to the end yet.
 const Rewriting = struct { alias: Term, up: ?*const Rewriting };
-const Held = struct { low: usize, regional: bool, reads: u64 };
+const Held = struct { low: usize, regional: bool, reads: Set };
 const Trial = struct { value: Term, turns: u128, regional: bool };
 /// A goal that had no answer while the goals at `turns` were open, for one version of the variables.
-const Stuck = struct { turns: u128, version: u64, reads: u64 };
+const Stuck = struct { turns: u128, version: u64, reads: Set };
 const settled = std.math.maxInt(usize);
 const Canonical = struct {
     ts: ty.Types,
@@ -342,7 +343,6 @@ pub fn Solver(comptime Q: type) type {
         /// Whether a goal was given up at `limit` or `goal_limit`. Whoever lowers them reads and clears it.
         cut: bool = false,
         /// Goals that no kept answer of the search settled at once.
-        questions: usize = 0,
         cycles: usize = 0,
         /// The lowest goal of the stack that the proofs since the last goal began rest on.
         low: usize = settled,
@@ -357,8 +357,8 @@ pub fn Solver(comptime Q: type) type {
         /// Without these, types that hold each other are proved again on every path between them.
         held: std.array_hash_map.Auto(Term, Held) = .empty,
         closure_reads: usize = 0,
-        /// The closures of this body that the goal which is proved now asked about, see `infer.bucket`.
-        asked: u64 = 0,
+        /// The closures of this body that the goal which is proved now asked about.
+        asked: Set = .none,
         trace: ?*scoped.Trace = null,
         /// Whether the goals proved so far compared types whose lifetimes this
         /// table does not know. Kept with each cached answer. The root goal
@@ -371,16 +371,16 @@ pub fn Solver(comptime Q: type) type {
         pub fn init(q: Q, table: *infer.Table, cache: *Cache, env: Term) Self {
             return .{ .ts = table.ts, .q = q, .table = table, .cache = cache, .env = env, .limit = recursion.goals(recursion.of(q)) };
         }
-        pub fn askedAbout(s: *Self, set: u64) void {
-            if (set == 0) return;
+        pub fn askedAbout(s: *Self, set: Set) !void {
+            if (set == .none) return;
             s.closure_reads +%= 1;
-            s.asked |= set;
+            s.asked = try s.table.learned.join(s.table.a, s.asked, set);
         }
         pub fn closure(s: *Self, d: Def) !query.Callable {
             // The signature of a closure in the body that this table checks can still hold variables. Any
             // other closure's is final, and so is what depends on it.
             if (s.table.closures.get(d)) |own| {
-                s.askedAbout(infer.bucket(d));
+                try s.askedAbout(try s.table.learned.only(s.table.a, d));
                 return own;
             }
             return s.q.callable(d);
@@ -388,7 +388,7 @@ pub fn Solver(comptime Q: type) type {
         /// What it yields and returns. What it holds while suspended is `s.q.held`'s to say.
         pub fn coroutine(s: *Self, d: Def) !query.Coroutine {
             if (s.table.coroutines.get(d)) |own| {
-                s.askedAbout(infer.bucket(d));
+                try s.askedAbout(try s.table.learned.only(s.table.a, d));
                 return own;
             }
             return s.q.coroutine(d);
@@ -495,7 +495,7 @@ pub fn Solver(comptime Q: type) type {
             };
             if (again) |k2| if (s.table.answer(k2)) |found| {
                 if (found.status != .yes or try s.same(k2, found.goal, g)) {
-                    s.askedAbout(found.reads);
+                    try s.askedAbout(found.reads);
                     s.regional = s.regional or found.regional;
                     return switch (found.status) {
                         .yes => yes,
@@ -509,18 +509,18 @@ pub fn Solver(comptime Q: type) type {
                 s.cut = true;
                 return overflow(g);
             }
-            s.questions +%= 1;
-            const questions = s.questions;
             const key = if (g.isLocal()) blk: {
                 var c: Canonical = .{ .ts = s.ts };
                 defer c.ids.deinit(s.ts.allocator());
                 break :blk try c.visit(g);
             } else g;
             // A placeholder belongs to a binder that ends with the trial.
-            const shared = !global and again != null and !s.ts.flags(g).has_placeholder;
+            const open = again != null and !s.ts.flags(g).has_placeholder;
+            const shared = open and !global;
             // An adapter with a closure asks for the parser inside it once per condition. A trial that is undone
             // forgets `answers`, and without these the work doubles with every adapter.
-            const own = shared and s.table.loops.items.items.len == 0;
+            // One about a closure of this body needs them even without a variable: no search after this one has its answer.
+            const own = open and s.table.loops.items.items.len == 0 and (!global or s.table.closures.count() + s.table.coroutines.count() != 0);
             const view: infer.View = .{ .env = if (s.env.isLocal()) null else s.env, .cache = s.cache };
             const own_key = if (own) try s.ownForm(g, g) else g;
             if (shared) if (s.table.form(key, view)) |status| return switch (status) {
@@ -529,7 +529,7 @@ pub fn Solver(comptime Q: type) type {
                 .ambiguous => ambiguous,
             };
             if (own) if (s.table.localForm(own_key, view)) |found| if (found.goal == own_key or try s.replay(g, found.goal)) {
-                s.askedAbout(found.reads);
+                try s.askedAbout(found.reads);
                 if (found.regional) {
                     s.regional = true;
                     if (s.depth == 0) try s.oweGoal(g, !found.inner);
@@ -544,7 +544,7 @@ pub fn Solver(comptime Q: type) type {
             if (own and s.stuck.count() != 0) if (s.stuck.get(own_key)) |found| if (found.version == version and s.unknownAbove()) {
                 s.cycles +%= 1;
                 s.turns |= found.turns;
-                s.askedAbout(found.reads);
+                try s.askedAbout(found.reads);
                 return ambiguous;
             };
             const cycle: Cycle = switch (s.ts.get(g)) {
@@ -560,8 +560,8 @@ pub fn Solver(comptime Q: type) type {
             // From here up, a cycle back to a goal proves it.
             var proves = s.depth;
             var i = s.depth;
-            var open = s.stack;
-            while (open) |above| : (open = above.above) {
+            var next = s.stack;
+            while (next) |above| : (next = above.above) {
                 i -= 1;
                 all = all and above.cycle != .fails;
                 if (all) proves = i;
@@ -581,7 +581,7 @@ pub fn Solver(comptime Q: type) type {
             if (global and cycle == .holds) if (s.held.get(g)) |known| if (known.low >= proves) {
                 s.cycles +%= 1;
                 s.low = @min(s.low, known.low);
-                s.askedAbout(known.reads);
+                try s.askedAbout(known.reads);
                 s.regional = s.regional or known.regional;
                 return yes;
             };
@@ -592,8 +592,9 @@ pub fn Solver(comptime Q: type) type {
             }
             s.remaining -= 1;
             const above_asked = s.asked;
-            s.asked = 0;
-            defer s.asked |= above_asked;
+            s.asked = .none;
+            // Without room for the set it depends on more than one can say.
+            defer s.asked = s.table.learned.join(s.table.a, s.asked, above_asked) catch .unknown;
             const before = s.cycles;
             const place = s.depth;
             const below = s.low;
@@ -647,7 +648,7 @@ pub fn Solver(comptime Q: type) type {
             const inner = s.regional;
             const regional = result.status == .yes and (inner or (!s.uniform and s.sensitive(g)));
             s.regional = regional;
-            const independent = s.asked == 0;
+            const independent = s.asked == .none;
             // The cache has no room for a debt, so a proof that owes one runs again.
             const indebted = s.table.owed.items.len != snap.owed;
             // An answer may be kept only if it needs no goal that is still open above this one. `low` and `turns` name
@@ -662,7 +663,7 @@ pub fn Solver(comptime Q: type) type {
                 if (s.low >= place) s.low = settled;
             } else if (s.low >= place) {
                 // Nothing below is open, so what rested on this goal holds too.
-                for (s.held.keys()[inside..], s.held.values()[inside..]) |held, by| if (by.reads == 0 and !indebted) {
+                for (s.held.keys()[inside..], s.held.values()[inside..]) |held, by| if (by.reads == .none and !indebted) {
                     const slot = (1 << 62) | (@as(u64, @backingInt(s.env)) << 30) | @backingInt(held);
                     s.store(slot, if (by.regional or regional) slot | regional_bit else slot);
                 };
@@ -705,8 +706,7 @@ pub fn Solver(comptime Q: type) type {
             if (regional and s.depth == 1) try s.oweGoal(g, !inner);
             // What every search shares needs no copy here.
             if (global and independent and !indebted and before == s.cycles and (result.status == .yes or result.failed == g)) return result;
-            // An answer that asked nothing else is as cheap to find again.
-            if (again) |k2| if (before == s.cycles and questions != s.questions) {
+            if (again) |k2| if (before == s.cycles) {
                 const status: @FieldType(infer.Answer, "status") = switch (result.status) {
                     .yes => .yes,
                     .no => .no,
@@ -789,7 +789,7 @@ pub fn Solver(comptime Q: type) type {
         }
         /// Gives `g`, whose answer has the key `k`, the value that `found` has.
         fn same(s: *Self, k: Term, found: Term, g: Term) !bool {
-            return k == g or try eq(s.table, s.ts.get(found).is_projection.term.term(), s.ts.get(g).is_projection.term.term());
+            return k == g or try eq(s.table, s.ts.field(found, .is_projection, .term).term(), s.ts.field(g, .is_projection, .term).term());
         }
         pub fn ignored(s: *Self, g: Term) !void {
             s.regional = true;
@@ -814,13 +814,6 @@ pub fn Solver(comptime Q: type) type {
                 .is_projection => true,
                 else => false,
             };
-        }
-        /// An impl whose header takes any lifetimes. What its conditions ignore, they say themselves.
-        fn takesAny(s: *Self, id: Def) !bool {
-            var seen: outlives.Repeats = .{ .ts = s.ts };
-            defer seen.seen.deinit(s.ts.allocator());
-            _ = try seen.visit((try s.q.impl(id)).trait.?.args);
-            return !seen.sensitive;
         }
         /// Forget a finished proof's variables, but not what it owes.
         fn keepOwed(s: *Self, snap: infer.Snapshot) !void {
@@ -941,7 +934,7 @@ pub fn Solver(comptime Q: type) type {
                     return (try builtin.evaluate(s, g)) orelse ambiguous;
                 }
                 // A bound such as `T: Sized` must not choose T for the variable.
-                if (ts.get(t).infer.kind == .general) return ambiguous;
+                if (ts.field(t, .infer, .kind) == .general) return ambiguous;
             }
             // `<?S as Tr>::X: Sn` waits for S, which a bound on `<T as Tr>::X` must not choose either.
             var of = t;
@@ -949,14 +942,14 @@ pub fn Solver(comptime Q: type) type {
                 const alias = ts.get(of).alias;
                 if (alias.kind != .projection) break;
                 of = s.table.shallow(ts.items(alias.args)[0].term());
-                if (ts.tag(of) == .infer and ts.get(of).infer.kind == .general) return ambiguous;
+                if (ts.tag(of) == .infer and ts.field(of, .infer, .kind) == .general) return ambiguous;
             }
             if (comptime witness.known(Q)) if (s.trace) |trace| if (kind == .is_projection or kind.is_trait.polarity == .positive) {
                 const tr = if (kind == .is_trait) kind.is_trait.trait else s.q.parent(kind.is_projection.def) orelse return error.MissingProjectionParent;
                 const mark = trace.found.items.len;
                 if (try trace.replace(s, tr, t)) |via| {
                     switch (kind) {
-                        inline .is_trait, .is_projection => |*p| p.args = try witness.wrap(ts, args, t, ts.get(via).via.witness),
+                        inline .is_trait, .is_projection => |*p| p.args = try witness.wrap(ts, args, t, ts.field(via, .via, .witness)),
                         else => unreachable,
                     }
                     const r = try s.rewrite(try ts.make(kind));
@@ -1027,7 +1020,7 @@ pub fn Solver(comptime Q: type) type {
                 s.uniform = true;
                 return answer;
             }
-            if (comptime witness.known(Q)) if (ts.tag(t) == .via) switch (try witness.source(s.q, s.table.a, tr, ts.get(t).via.witness)) {
+            if (comptime witness.known(Q)) if (ts.tag(t) == .via) switch (try witness.source(s.q, s.table.a, tr, ts.field(t, .via, .witness))) {
                 .refused => return no(g),
                 .fixed => {
                     if (!try witness.agreesAll(s, tr, trait_args)) return no(g);
@@ -1046,7 +1039,7 @@ pub fn Solver(comptime Q: type) type {
             var sole: ?Def = null;
             const r = try s.choose(tr, trait_args, neg, constness, &chosen, &refused, &sole);
             if (chosen) |inst| {
-                const uniform = !s.sensitive(g) or try s.takesAny(inst.def);
+                const uniform = !s.sensitive(g) or (try s.q.impl(inst.def)).trait.?.any_lifetimes;
                 if (kind == .is_trait) {
                     s.uniform = uniform;
                     return yes;
@@ -1141,7 +1134,8 @@ pub fn Solver(comptime Q: type) type {
             s.rewriting = null;
             const flags = s.ts.flags(t.*);
             if (!flags.has_alias) return yes;
-            const closed = !flags.has_infer and !s.env.isLocal() and s.trace == null;
+            const shared = !s.env.isLocal() and s.trace == null;
+            const closed = shared and !flags.has_infer;
             const k = (1 << 62) | (@as(u64, @backingInt(s.env)) << 30) | @backingInt(t.*);
             const slot = s.cache.form(k);
             if (closed) if (slot.get(k)) |hit| if (!hit.regional or s.depth != 0 or !s.table.erased) {
@@ -1199,7 +1193,7 @@ pub fn Solver(comptime Q: type) type {
                         .free => try s.table.bind(o.target, try s.asCompared(try fold.subst(s.ts, try s.q.typeOf(a.def), a.args))),
                         .projection => {
                             // Alone, it has one answer for all that name it: a goal which found it must not see it open again.
-                            if (closed and o.alias != original and !o.alias.isLocal()) {
+                            if (shared and o.alias != original and !o.alias.isLocal()) {
                                 var alone = o.alias;
                                 // `T: A<X = <T as B>::Y> + B<Y = <T as A>::X>`: neither has a value.
                                 var up = above;
@@ -1632,13 +1626,13 @@ pub fn Solver(comptime Q: type) type {
                 // What the object lists comes first, below. Besides, `impl AsRef<A> for dyn Tr` is an impl like any.
                 .dynamic => if (s.q.langOf(tr) != null) return null,
                 // Only an impl for all types fits one, and its own bounds come first, below.
-                .alias => if (ts.get(self).alias.kind != .opaque_ or s.q.langOf(tr) != null and s.q.langOf(tr) != .unsize) return null,
+                .alias => if (ts.field(self, .alias, .kind) != .opaque_ or s.q.langOf(tr) != null and s.q.langOf(tr) != .unsize) return null,
                 .adt => {},
                 // `n + x` with `x: u32` fits one impl, so a literal's `n` is that u32 and not
                 // the default. The language's own impls for `uN` take `uN` alone. `&0 as &dyn Tr` asks
                 // for `Tr`, which one integer type may have.
                 .infer => {
-                    if (ts.get(self).infer.kind == .general) return null;
+                    if (ts.field(self, .infer, .kind) == .general) return null;
                     if (s.q.langOf(tr)) |lang| if (lang != .unsize and (items.len < 2 or ts.flags(items[1].term()).has_infer or ts.tag(items[1].term()) == .arbitrary_int)) return null;
                 },
                 // The language supplies impls that the index does not list.
@@ -1684,7 +1678,7 @@ pub fn Solver(comptime Q: type) type {
             var it = s.q.implsOf(tr, query.SelfKey.of(ts, self));
             var receiver = false;
             if (comptime witness.known(Q)) if (ts.tag(self) == .via) {
-                const w = ts.get(self).via.witness;
+                const w = ts.field(self, .via, .witness);
                 switch (try witness.source(s.q, s.table.a, tr, w)) {
                     .refused, .fixed => return null,
                     .witness => it = s.q.witnessImpls(s.q.parent(w) orelse .none, s.q.name(w)),
@@ -1736,7 +1730,7 @@ pub fn Solver(comptime Q: type) type {
             const vars = head.args;
             try s.oweHeader(id, imp.trait.?.args, vars);
             // The caller compares a projection's value.
-            if (kind == .is_projection or !try s.takesAny(id)) if (s.sensitive(g)) try s.oweGoal(g, true);
+            if (kind == .is_projection or !(try s.q.impl(id)).trait.?.any_lifetimes) if (s.sensitive(g)) try s.oweGoal(g, true);
             for (try s.q.predicates(id), 0..) |p, i| {
                 if (outlives.is(ts, p)) {
                     try s.owe(id, i, p, vars);
@@ -1822,7 +1816,7 @@ pub fn Solver(comptime Q: type) type {
             const self = s.ts.items(args)[0].term();
             var named: ?Def = null;
             if (comptime witness.known(Q)) if (s.ts.tag(self) == .via) {
-                const w = s.ts.get(self).via.witness;
+                const w = s.ts.field(self, .via, .witness);
                 switch (try witness.source(s.q, s.table.a, tr, w)) {
                     .refused => return no(try s.traitGoal(tr, args)),
                     .fixed => {
@@ -1837,7 +1831,7 @@ pub fn Solver(comptime Q: type) type {
             // self type. Inference variables still need the unrestricted iterator.
             var it = if (comptime @hasField(@TypeOf(s.q.*), "db")) switch (s.ts.tag(self)) {
                 .param, .placeholder, .alias => s.q.blanketImpls(tr),
-                .via => switch (s.ts.tag(s.ts.get(self).via.ty)) {
+                .via => switch (s.ts.tag(s.ts.field(self, .via, .ty))) {
                     // What T gets from a bound may be a blanket impl.
                     .param, .placeholder, .alias => s.q.blanketImpls(tr),
                     else => s.q.implsOf(tr, query.SelfKey.of(s.ts, self)),
@@ -1960,7 +1954,7 @@ pub fn Solver(comptime Q: type) type {
             var pattern = imp.trait.?.args;
             if (comptime witness.known(Q)) {
                 const self = s.ts.items(args)[0].term();
-                if (s.ts.tag(self) == .via and witness.direct(s.q, id, imp)) pattern = try witness.wrap(s.ts, pattern, imp.self, s.ts.get(self).via.witness);
+                if (s.ts.tag(self) == .via and witness.direct(s.q, id, imp)) pattern = try witness.wrap(s.ts, pattern, imp.self, s.ts.field(self, .via, .witness));
             }
             const gen = try s.q.generics(id);
             const n = gen.count();

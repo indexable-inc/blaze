@@ -370,8 +370,8 @@ fn exclusive(solver: anytype, x: ty.Term, y: ty.Term) !bool {
     const ts = solver.ts;
     const a = sealed(solver, x) orelse return false;
     const b = sealed(solver, y) orelse return false;
-    const left = try solver.table.resolve(ts.get(x).is_trait.args);
-    const right = try solver.table.resolve(ts.get(y).is_trait.args);
+    const left = try solver.table.resolve(ts.field(x, .is_trait, .args));
+    const right = try solver.table.resolve(ts.field(y, .is_trait, .args));
     if (a == .int_from) return b == .int_try_from and left == right;
     // A pointer to a function is no integer.
     if (a != .fn_ptr_trait or b == .fn_ptr_trait) return false;
@@ -388,7 +388,7 @@ fn reachable(q: anytype, solver: anytype, d: Def, fact: ty.Term, input: ty.Term,
     if (depth == 4 or goal != .is_trait or goal.is_trait.regions != 0 or goal.is_trait.polarity != .positive) return true;
     const p = goal.is_trait;
     if (p.trait.crate != d.crate or q.kind(p.trait) != .trait or q.langOf(p.trait) != null or (try q.trait(p.trait)).flags.auto) return true;
-    const integers = ts.items(try table.resolve(ts.get(fact).is_trait.args));
+    const integers = ts.items(try table.resolve(ts.field(fact, .is_trait, .args)));
     for (ts.items(p.args)) |arg| if (std.mem.indexOfScalar(ty.Arg, integers, arg) == null) return true;
     var it = q.implsOf(p.trait, query.SelfKey.of(ts, ts.items(p.args)[0].term()));
     each: while (it.next()) |id| {

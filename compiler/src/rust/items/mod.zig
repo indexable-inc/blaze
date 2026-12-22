@@ -51,6 +51,9 @@ pub fn Database(comptime Names: type) type {
         lock: Lock = .{},
         /// By crate, the file with the bodies and graphs that earlier programs made: see `project/bodies.zig`.
         records: []const ?*portable.Record = &.{},
+        /// Has the bytes of each checked body until its graph is there, for a program that is read once: see `leave` in
+        /// `body/stored.zig`. Null where bodies are written to a file or an image afterwards. All threads use it.
+        passing: ?A = null,
         crates: []const *const Names,
         symbols: *Symbols,
         types: ty.Types,
@@ -71,7 +74,7 @@ pub fn Database(comptime Names: type) type {
         obligations: bool = false,
 
         /// Whoever maps an image sets `scratch` and `above`.
-        pub const unsaved = .{ "base", "common", "idle", "told", "lock", "above", "records" };
+        pub const unsaved = .{ "base", "common", "idle", "told", "lock", "above", "records", "passing" };
         /// `mono/record.zig` gives them their type.
         pub const Instances = struct {
             store: ?*anyopaque = null,
@@ -567,7 +570,7 @@ pub fn Database(comptime Names: type) type {
             }
             /// Notes a search of the index, which reads the bucket also when it is empty.
             inline fn sought(q: *Q, key: idx.Key) void {
-                if (q.reads) |r| r.bucket(.{ key.owner, key.tag, key.payload });
+                if (q.reads) |r| r.bucket(.{ key.owner, key.tag, key.payload, @backingInt(key.name) });
             }
             /// The impls that take any type.
             pub fn blanketImpls(q: *Q, tr: Def) idx.ImplIterator {
@@ -602,6 +605,11 @@ pub fn Database(comptime Names: type) type {
                 std.debug.assert(q.db.indexed);
                 q.sought(if (k == .any) .all(Def.none) else .keyed(Def.none, k));
                 return q.db.index.inherentImpls(k);
+            }
+            pub fn inherentItems(q: *Q, k: query.SelfKey, sym: ids.Symbol) []const Def {
+                std.debug.assert(q.db.indexed);
+                q.sought(.own(k, sym));
+                return q.db.index.inherentItems(k, sym);
             }
             pub fn traitsWithMember(q: *Q, sym: ids.Symbol) []const Def {
                 std.debug.assert(q.db.indexed);

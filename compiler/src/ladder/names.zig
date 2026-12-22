@@ -415,6 +415,8 @@ const Lane = struct {
             return;
         }
         var db = try p.front.queries(l.team.size());
+        db.passing = l.scratch.child_allocator;
+        defer @import("../rust/body/stored.zig").empty(&db);
         try items.score(&p.front, &db, keep, l.scratch.child_allocator, targets, l.stage, l.target, l.team, l.keys);
     }
 };

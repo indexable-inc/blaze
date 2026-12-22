@@ -26,6 +26,7 @@
 //!   impl(def) Error!*const Impl
 //!   implsOf(trait, SelfKey) ImplIterator       next() ?Def, every impl that may match, blanket ones included
 //!   inherentImpls(SelfKey) []const Def
+//!   inherentItems(SelfKey, Symbol) []const Def
 //!   traitsWithMember(Symbol) []const Def       to rule out a method name early
 //!   traitsInScope(names.Place) []const Def
 const std = @import("std");
@@ -33,7 +34,7 @@ const ids = @import("../ids.zig");
 const ty = @import("ty.zig");
 const Def = ids.Def;
 
-pub const Error = std.mem.Allocator.Error || error{
+pub const Error = @import("ty.zig").Error || error{
     /// A definition needs its own answer. The implementation recorded where.
     Cycle,
     /// The definition is wrong or uses a construct without support. Recorded.
@@ -92,7 +93,7 @@ pub const Generics = struct {
 /// How many arguments name `def`. An opaque type also takes the lifetimes of its function's
 /// signature that it captures, which no `Generics` lists.
 pub fn arity(q: anytype, ts: ty.Types, def: Def) !usize {
-    if (q.kind(def) == .opaque_type) return ts.items(ts.get(try q.typeOf(def)).alias.args).len;
+    if (q.kind(def) == .opaque_type) return ts.items(ts.field(try q.typeOf(def), .alias, .args)).len;
     return (try q.generics(def)).count();
 }
 
@@ -204,7 +205,14 @@ pub const Trait = struct {
 
 pub const Impl = struct {
     /// Null for an inherent impl. `args` start with the self type.
-    trait: ?struct { def: Def, args: ty.List, polarity: ty.Polarity, constness: ty.Constness },
+    trait: ?struct {
+        def: Def,
+        args: ty.List,
+        polarity: ty.Polarity,
+        constness: ty.Constness,
+        /// The header takes any lifetimes: it fixes none and names none twice.
+        any_lifetimes: bool,
+    },
     self: ty.Ty,
     items: []const Def,
     /// `default impl`, or an impl with `default` items.
@@ -259,7 +267,7 @@ pub const SelfKey = union(enum) {
             .slice => .slice,
             .array => .array,
             .tuple => |x| .{ .tuple = @intCast(types.items(x.elems).len) },
-            .fn_ptr => |x| .{ .fn_ptr = @intCast(types.items(types.get(x.sig).sig.tys).len) },
+            .fn_ptr => |x| .{ .fn_ptr = @intCast(types.items(types.field(x.sig, .sig, .tys)).len) },
             .dynamic => |x| .{ .dynamic = for (types.items(x.preds)) |p| {
                 switch (types.get(p.term())) {
                     .exists_trait => |e| break e.trait,

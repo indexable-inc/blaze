@@ -221,9 +221,9 @@ pub fn Context(comptime Q: type) type {
                 .fn_, .assoc_fn => {
                     const s = try c.q.signature(c.b.owner);
                     c.const_context = if (try @import("../../types/solve/builtin.zig").constBody(c.q, c.b.owner)) .maybe else .not;
-                    const args = c.ts.items(c.ts.get(try types.fold.erase(c.ts, s.sig)).sig.tys);
+                    const args = c.ts.items(c.ts.field(try types.fold.erase(c.ts, s.sig), .sig, .tys));
                     if (args.len != c.b.params.len + 1) return error.BodySignatureArity;
-                    const declared = c.ts.items(c.ts.get(s.sig).sig.tys);
+                    const declared = c.ts.items(c.ts.field(s.sig, .sig, .tys));
                     c.output = try @import("opaque.zig").output(c, declared[declared.len - 1].term(), s.is_async);
                     // `items/wf.zig` sees the future, not what it gives.
                     if (s.is_async and c.ts.tag(c.output) == .dynamic) return c.fault(c.b.value, .object_return, c.output, .err);
@@ -237,7 +237,7 @@ pub fn Context(comptime Q: type) type {
             try calls.solve(c, false);
             for (c.defaults.items) |v| {
                 const x = c.table.shallow(v);
-                if (c.ts.get(x) == .infer) try c.table.bind(x, if (c.ts.get(x).infer.kind == .int) .i32 else .prim(.f64));
+                if (c.ts.get(x) == .infer) try c.table.bind(x, if (c.ts.field(x, .infer, .kind) == .int) .i32 else .prim(.f64));
             }
             for (c.diverging.items) |v| {
                 const x = c.table.shallow(v);
@@ -284,7 +284,7 @@ pub fn Context(comptime Q: type) type {
         }
         /// `&x as *const _` takes the operand's pointee unless a use chose another.
         fn pointee(c: *C, e: E, source: T, target: T) !void {
-            const to = c.ts.get(target).ptr.ty;
+            const to = c.ts.field(target, .ptr, .ty);
             const from = switch (c.ts.get(source)) {
                 inline .ref, .ptr => |p| p.ty,
                 else => return,
@@ -388,8 +388,13 @@ pub fn Context(comptime Q: type) type {
             try @import("operator.zig").decide(c);
             try scope.finish(c);
             // Keep the origin columns cold until a variable escapes writeback.
+            // Nothing is chosen any more, and many expressions have the same type.
+            var finished: IdMap(T, T) = .empty;
             inline for (.{ c.expr_ty, c.pat_ty, c.local_ty, c.ty_nodes }, 0..) |col, column| for (col, 0..) |*v, i| {
-                v.* = c.finish(v.*) catch |err| {
+                const known = if (v.isLocal()) try finished.getOrPut(c.a, v.*) else null;
+                if (known != null and known.?.found_existing) {
+                    v.* = known.?.value_ptr.*;
+                } else v.* = c.finish(v.*) catch |err| {
                     if (c.failure) |*failure| failure.origin = switch (column) {
                         0 => c.b.expr_origins[i],
                         1 => c.b.pat_origins[i],
@@ -399,6 +404,7 @@ pub fn Context(comptime Q: type) type {
                     };
                     return err;
                 };
+                if (known) |k| k.value_ptr.* = v.*;
                 if (column == 0 and c.ts.tag(v.*) == .arbitrary_int)
                     try @import("integers.zig").checkLiteral(c, @fromBackingInt(@as(u32, @intCast(i))), v.*);
             };
@@ -429,7 +435,7 @@ pub fn Context(comptime Q: type) type {
                 // What inference or an annotation made different is not what the bound says.
                 // A variable that is solved later, or an impl's own lifetimes, bring region variables back.
                 const named = try types.fold.eraseFree(c.ts, try valued(c, try c.table.resolve(cl.signature.bound)));
-                var plain = c.ts.get(cl.signature.sig).sig.tys;
+                var plain = c.ts.field(cl.signature.sig, .sig, .tys);
                 for (@constCast(cl.task)) |*task| {
                     task.signature.sig = try c.finish(task.signature.sig);
                     task.return_ty = try c.finish(task.return_ty);
@@ -818,7 +824,7 @@ fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anye
     const associated = @import("associated.zig");
     var fixed: ?T = try associated.record(c, e, path);
     const rest: []const ids.Symbol = if (fixed == null) path.rest else &.{};
-    const target = if (fixed) |v| c.ts.get(v).adt.def else switch (path.base) {
+    const target = if (fixed) |v| c.ts.field(v, .adt, .def) else switch (path.base) {
         .res => |r| switch (r) {
             .def => |item| item,
             .self_type, .self_constructor => |impl| blk: {
@@ -826,7 +832,7 @@ fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anye
                 fixed = try associated.selfType(c, impl);
                 if (c.ts.tag(fixed.?) != .adt) return error.NonAdtSelfRecord;
                 try associated.given(c, e, try c.q.typeOf(impl));
-                break :blk c.ts.get(fixed.?).adt.def;
+                break :blk c.ts.field(fixed.?, .adt, .def);
             },
             else => return error.RecordResolution,
         },
@@ -835,7 +841,7 @@ fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anye
         },
         .expected => blk: {
             fixed = try omitted.adt(c, c.b.expr_origins[@backingInt(e)], rest, expected);
-            break :blk c.ts.get(fixed.?).adt.def;
+            break :blk c.ts.field(fixed.?, .adt, .def);
         },
         else => return error.RecordQualification,
     };
@@ -847,7 +853,7 @@ fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anye
         // `type A<T> = <T as Tr>::B;` names a struct once the impl of `Tr` is known.
         fixed = try c.table.resolve(try calls.known(c, try fieldType(c, d, subst)));
         if (c.ts.tag(fixed.?) != .adt) return error.RecordAlias;
-        d = c.ts.get(fixed.?).adt.def;
+        d = c.ts.field(fixed.?, .adt, .def);
     }
     switch (c.q.kind(d)) {
         .struct_, .enum_, .union_ => {},
@@ -855,7 +861,7 @@ fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anye
     }
     const adt = try c.q.adt(d);
     if (adt.kind != .enum_ and adt.flags.non_exhaustive and d.crate != c.b.owner.crate) return error.NonExhaustiveConstruction;
-    const args = if (fixed) |v| c.ts.get(v).adt.args else try calls.freshArgs(c, d);
+    const args = if (fixed) |v| c.ts.field(v, .adt, .args) else try calls.freshArgs(c, d);
     if (path.args.len != 0 and fixed == null) try c.annotate(try associated.explicit(c, e, d, args, &path.args[0]), .{ .args = e });
     const result = try c.ts.make(.{ .adt = .{ .def = d, .args = args } });
     // A bare variable expects nothing. Tied to it now, `0..3` would meet its `?X: Iterator` before the fields
@@ -892,7 +898,7 @@ fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anye
             var original = try calls.known(c, try c.hinted(base, result));
             // `..Default::default()` says nothing about its own type.
             // `..BitPtr::DANGLING` has parameters that only the result decides.
-            if (c.ts.flags(try c.table.resolve(original)).has_infer and try types.relate.eq(&c.table, original, result)) original = c.table.shallow(result);
+            if ((try c.table.holds(original)).has_infer and try types.relate.eq(&c.table, original, result)) original = c.table.shallow(result);
             const k = c.ts.get(original);
             if (k != .adt or k.adt.def != d) return c.fault(base, .mismatched_types, original, result);
             for (fs, seen) |f, explicit| {

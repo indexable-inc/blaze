@@ -37,7 +37,7 @@ pub fn signature(q: anytype, d: Def) Error!query.Signature {
                 }
             }
             var result = try function(q, d, &c, flags, try convention(q, owner, flags.is_extern, abi), f.params, f.ret);
-            const tys = q.types.items(q.types.get(result.sig).sig.tys);
+            const tys = q.types.items(q.types.field(result.sig, .sig, .tys));
             try constrained.check(q, d, .function, tys[0 .. tys.len - 1], tys[tys.len - 1].term());
             result.implicit = q.source(d).tree.hidden(f, try q.active(d, f.params));
             return result;
@@ -64,7 +64,7 @@ pub fn pointer(q: anytype, d: Def, c: *Context, n: tree.Index) Error!ty.Ty {
     const f = q.source(d).tree.as(.ty_fn, n);
     var nested = Context{ .regions = f.binder.len, .binder = f.binder, .depth = c.depth + 1, .generics = c.generics, .holes = c.holes, .around = c, .shut = true };
     const result = try function(q, d, &nested, f.flags, try convention(q, d, f.flags.is_extern, f.abi), f.params, f.ret);
-    const tys = q.types.items(q.types.get(result.sig).sig.tys);
+    const tys = q.types.items(q.types.field(result.sig, .sig, .tys));
     try constrained.check(q, d, .pointer, tys[0 .. tys.len - 1], tys[tys.len - 1].term());
     return q.types.make(.{ .fn_ptr = .{ .regions = result.regions, .sig = result.sig } });
 }
@@ -235,7 +235,7 @@ const SelfBorrow = struct {
     found: bool = false,
     nesting: u32 = 0,
 
-    pub fn visit(w: *SelfBorrow, t: ty.Term) error{ OutOfMemory, TooDeep }!ty.Term {
+    pub fn visit(w: *SelfBorrow, t: ty.Term) (ty.Error || error{TooDeep})!ty.Term {
         if (t == w.self) {
             w.found = true;
             return t;
@@ -267,7 +267,7 @@ const SelfBorrow = struct {
 fn borrowed(q: anytype, d: Def, receiver: ty.Ty, said: Said) Error!?ty.Region {
     var borrow: SelfBorrow = .{ .ts = q.types, .self = try lower.selfType(q, d) };
     _ = borrow.visit(receiver) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
+        error.OutOfMemory, error.GapTermSpace => |e| return e,
         error.TooDeep => return q.gap(d, "elision nesting"),
     };
     return if (borrow.several) null else borrow.region orelse said.output();

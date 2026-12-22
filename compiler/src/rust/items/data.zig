@@ -298,6 +298,7 @@ pub fn impl(q: anytype, d: Def) Error!query.Impl {
             .args = tr.args,
             .polarity = if (x.flags.is_negative) .negative else .positive,
             .constness = if (x.flags.is_const) .const_ else .not,
+            .any_lifetimes = try @import("../types/outlives.zig").takesAny(q.types, tr.args),
         };
     } else if (x.flags.is_negative) return q.fail(d, "negative inherent impl");
     for (out.items) |member| {
