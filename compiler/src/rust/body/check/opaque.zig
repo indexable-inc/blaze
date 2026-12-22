@@ -95,6 +95,11 @@ test "rust.body opaque signatures stay nominal while hidden types must prove bou
             \\#[lang="into_future"] fn start(x:bool)->bool { x }
             \\#[lang="poll"] fn advance(x: Holder<&mut bool>, t:&mut Task)->Step { loop{} }
             \\fn suspended() { let f = async |x: bool| x.await; }
+            \\enum Route { #[lang="Continue"] Value(u32), #[lang="Break"] Stop(u32) }
+            \\#[lang="branch"] fn branch_out(x:u32)->Route {loop{}}
+            \\#[lang="from_output"] fn done(x:u32)->u8 {loop{}}
+            \\#[lang="from_residual"] fn residual(x:u32)->u8 {loop{}}
+            \\fn routed(x:u32)->(u8,u8) { (try { x? },0) }
             ;
         }
     };
@@ -108,6 +113,12 @@ test "rust.body opaque signatures stay nominal while hidden types must prove bou
         if (q.kind(d) != .fn_ or q.langOf(d) != null) continue;
         const b = try @import("../lower/mod.zig").lower(a, &names, d, symbols);
         const result = try @import("mod.zig").check(a, ts, &q, &b, .rust2024);
+        if (std.mem.eql(u8, q.text(q.name(d)), "routed")) {
+            try t.expectEqual(0, result.faults.len);
+            for (b.exprs) |node| if (node == .return_) return error.ResidualEscapedTryBlock;
+            checked += 1;
+            continue;
+        }
         if (std.mem.eql(u8, q.text(q.name(d)), "suspended")) {
             try t.expectEqual(0, result.faults.len);
             try t.expectEqual(1, result.closures.len);
@@ -133,5 +144,5 @@ test "rust.body opaque signatures stay nominal while hidden types must prove bou
         }
         checked += 1;
     }
-    try t.expectEqual(3, checked);
+    try t.expectEqual(4, checked);
 }

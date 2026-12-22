@@ -40,7 +40,6 @@ pub const Error = A.Error || error{
     MissingFormatTrait,
     AmbiguousFormatTrait,
     YeetExpression,
-    TryBlock,
     ForAwait,
     LoopTarget,
     ClosureBinder,
@@ -87,7 +86,7 @@ pub fn reserve(comptime T: type, a: A, items: *List(T), count: u32) Error!u32 {
 }
 fn Builder(comptime Names: type) type {
     return struct {
-        const Scope = struct { owner: ids.Def, target: ?E = null, indexed: bool = false };
+        const Scope = struct { owner: ids.Def, target: ?E = null, residual: ?E = null, indexed: bool = false };
         const B = @This();
         a: A,
         names: Names,
@@ -367,7 +366,7 @@ fn Builder(comptime Names: type) type {
             switch (x.kind) {
                 .plain, .unsafe_ => {},
                 .const_ => if (b.depth != 1 or b.names.row(b.scope.owner).kind != .anon_const) return b.push(i, .{ .const_block = try b.child(i) }),
-                .try_ => return error.TryBlock,
+                .try_ => return sugar.tryBlock(b, i, x),
                 .async_, .async_move, .gen, .gen_move, .async_gen, .async_gen_move => return sugar.coroutine(b, i, x),
             }
             return b.statements(i, x);

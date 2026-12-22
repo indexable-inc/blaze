@@ -44,10 +44,22 @@ pub fn question(b: anytype, i: I, value: I) Error!h.Node {
     const input = try call(b, i, .branch, try b.expr(value));
     const success = try temp(b, i, false);
     const residual = try temp(b, i, false);
-    const ret = try b.push(i, .{ .return_ = .of(try call(b, i, .from_residual, residual.value)) });
+    const converted = try call(b, i, .from_residual, residual.value);
+    const ret = try b.push(i, if (b.scope.residual) |target| .{ .break_ = .{ .label = target, .value = .of(converted) } } else .{ .return_ = .of(converted) });
     const arms = try twoArms(b, try variant(b, i, .Continue, success.pat_id), success.value, try variant(b, i, .Break, residual.pat_id), ret);
     return .{ .match = .{ .value = input, .arms = arms, .source = .question } };
 }
+pub fn tryBlock(b: anytype, i: I, x: @FieldType(t.Node, "block")) Error!E {
+    const outer = b.scope.residual;
+    defer b.scope.residual = outer;
+    const target = try b.push(i, .err);
+    b.scope.residual = target;
+    const inner = try b.statements(i, x);
+    const value = try call(b, i, .from_output, inner);
+    b.exprs.items[@backingInt(target)] = .{ .block = .{ .stmts = .{}, .tail = .of(value), .is_unsafe = false, .labelled = true } };
+    return target;
+}
+
 pub fn forLoop(b: anytype, i: I, x: @FieldType(t.Node, "expr_for")) Error!h.Node {
     if (x.is_await == .yes) return error.ForAwait;
     const input = try call(b, i, .into_iter, try b.push(i, .{ .use_temp = try b.expr(x.iter) }));
