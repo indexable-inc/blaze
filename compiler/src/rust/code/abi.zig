@@ -18,6 +18,7 @@ const places = @import("places.zig");
 const values = @import("values.zig");
 const floats = @import("floats.zig");
 const soft = @import("soft.zig");
+const aggregate = @import("aggregate.zig");
 const Integer = lower.Integer;
 
 pub const Instance = struct {
@@ -168,7 +169,7 @@ pub fn unwrapped(ts: ty.Types, records: ?*const records_api.Table, t: ty.Ty) !ty
 }
 
 /// The one field that is all the bytes of a record, or of an enum whose other variant is zero.
-fn wrapped(ts: ty.Types, records: ?*const records_api.Table, rec: records_api.Record) !?ty.Ty {
+pub fn wrapped(ts: ty.Types, records: ?*const records_api.Table, rec: records_api.Record) !?ty.Ty {
     if (rec.info.class == .vector) return null;
     const fields, const offsets = if (rec.enumeration) |e| switch (e.info.tag) {
         .niche => |n| if (n.value == 0 and e.count == 2) .{ e.variants[n.payload], e.info.variants[n.payload].offsets } else return null,
@@ -199,11 +200,9 @@ pub fn words(ts: ty.Types, whole: ty.Ty, c: bool, records: ?*const records_api.T
             const rec = try records_api.lookup(records, t);
             if (rec.emptyRecord()) return error.GapCEmptyRecord;
             if (rec.enumeration != null) return if (rec.number() != null) 1 else error.GapCEnum;
-            // One field in one register is passed as the field, whatever the attribute.
-            if (!rec.c and (class != .word or rec.fields.len != 1)) return error.GapCRepresentation;
-            for (rec.fields) |field| if (soft.within(ts, records, field)) return error.GapCAggregate;
-            if (class == .memory) return if (rec.info.size <= 16 or !records_api.holdsInteger(ts, records, t)) error.GapCAggregate else 1;
-            return if (rec.fields.len == 1 or rec.compact()) 1 else 2;
+            // One field that is all of it is passed as the field, whatever the attribute.
+            const inner = if (rec.c) null else try wrapped(ts, records, rec) orelse return error.GapCRepresentation;
+            return if (inner) |field| words(ts, ts.bare(field), c, records) else if (class == .pair and !rec.compact()) 2 else 1;
         },
         else => {},
     }
@@ -211,7 +210,7 @@ pub fn words(ts: ty.Types, whole: ty.Ty, c: bool, records: ?*const records_api.T
     return if (class == .word) 1 else 2;
 }
 
-const Stack = struct {
+pub const Stack = struct {
     offset: u32,
     size: u32,
 
@@ -239,11 +238,13 @@ const Stack = struct {
 pub const Registers = struct {
     /// An unused integer register before the first one.
     pad: bool = false,
-    types: [2]ssa.IrType = @splat(.u64),
-    len: u2,
+    types: [4]ssa.IrType = @splat(.u64),
+    len: u3,
+    /// Of a record: the largest alignment of a scalar in it, which `repr(align)` does not raise.
+    natural: u32 = 0,
 
-    fn one(t: ssa.IrType) Registers {
-        return .{ .len = 1, .types = .{ t, .u64 } };
+    pub fn one(t: ssa.IrType) Registers {
+        return .{ .len = 1, .types = .{ t, .u64, .u64, .u64 } };
     }
     pub fn count(r: Registers) u32 {
         return @as(u32, r.len) + @intFromBool(r.pad);
@@ -252,6 +253,10 @@ pub const Registers = struct {
         var n: u8 = 0;
         for (r.types[0..r.len]) |t| n += @intFromBool(t.isFloat() or t == .quad_lo);
         return n;
+    }
+    /// Bytes of a record in each register.
+    pub fn step(r: Registers) u32 {
+        return if (r.types[0] == .f32) 4 else 8;
     }
     fn quad(r: Registers) bool {
         return r.len == 2 and r.types[0] == .quad_lo;
@@ -279,26 +284,10 @@ fn registers(row: *const convention.Convention, ts: ty.Types, records: ?*const r
     if (floats.kind(t)) |f| return .one(f);
     // All of the vector register's low half, with the rest clear.
     if (t == ty.Ty.prim(.f16)) return .one(.f32);
-    if (t == ty.Ty.prim(.f128)) return .{ .len = if (row.quad == .pointer) 0 else 2, .types = .{ .quad_lo, .quad_hi } };
+    if (t == ty.Ty.prim(.f128)) return .{ .len = if (row.quad == .pointer) 0 else 2, .types = .{ .quad_lo, .quad_hi, .u64, .u64 } };
     if (lower.wideInteger(ts, t)) return .{ .len = if (row.wide == .pointer) 0 else 2 };
     if (!records_api.nominal(ts, t)) return .one(.u64);
-    if (try values.classify(ts, records, t) == .memory) return .{ .len = 0 };
-    const rec = try records_api.lookup(records, t);
-    if (rec.singles()) return switch (row.records) {
-        .homogeneous => .{ .len = 2, .types = @splat(.f32) },
-        .eightbytes => .one(.f64),
-        .integer => .one(.u64),
-    };
-    if (rec.compact() or rec.number() != null) return .one(.u64);
-    if (rec.fields.len != 2) return error.GapCAggregate;
-    const double = ty.Ty.prim(.f64);
-    const left = rec.fields[0] == double;
-    const right = rec.fields[1] == double;
-    return switch (row.records) {
-        .integer => .{ .len = 0 },
-        .homogeneous => .{ .len = 2, .types = @splat(if (left and right) .f64 else .u64) },
-        .eightbytes => .{ .len = 2, .types = .{ if (left) .f64 else .u64, if (right) .f64 else .u64 } },
-    };
+    return aggregate.registers(row, ts, records, t);
 }
 
 // Walk twice so the full signature and frame are known before emitting
@@ -344,7 +333,7 @@ pub const Cursor = struct {
         var regs = try registers(row, ts, records, t);
         if (regs.len == 0 and (row.large == .pointer or lower.wide(ts, t)))
             return .{ .pointer = if (cur.take(.one(.u64))) null else try cur.push(8, 8) };
-        regs.pad = lower.wideInteger(ts, t) and row.wide == .even_pair and cur.gp % 2 != 0;
+        regs.pad = (lower.wideInteger(ts, t) or regs.len == 2 and regs.floats() == 0 and regs.natural == 16) and row.wide == .even_pair and cur.gp % 2 != 0;
         if (regs.len != 0 and cur.take(regs)) return .{ .registers = regs };
         if (lower.wide(ts, t)) return .{ .stack = try cur.push(16, 16) };
         if (records_api.nominal(ts, t)) {
@@ -353,7 +342,9 @@ pub const Cursor = struct {
             if (rec.number() != null) return .{ .stack = try cur.push(info.size, info.alignment) };
             // Only a record of floats packs. Any other one travels as whole words, even on Apple.
             const words_only = regs.len != 0 and regs.floats() == 0;
-            const slot = try cur.push(info.size, if (words_only) @max(8, info.alignment) else info.alignment);
+            // Only AAPCS64 itself ignores `repr(align)` here. Apple and x86-64 follow it.
+            const alignment = if (row.wide == .even_pair and regs.natural != 0) regs.natural else info.alignment;
+            const slot = try cur.push(info.size, if (words_only) @max(8, alignment) else alignment);
             if (words_only) cur.bytes = std.mem.alignForward(u32, cur.bytes, 8);
             return .{ .stack = slot };
         }
@@ -378,6 +369,8 @@ pub const Plan = struct {
     } = null,
     output: ssa.IrType,
     convention: convention.Choice = .system,
+    /// Where a C result travels.
+    registers: Registers = .{ .len = 0 },
     params: [limit]ssa.IrType = @splat(.u64),
 
     /// `foreign` is null for Rust's own convention.
@@ -404,6 +397,7 @@ pub const Plan = struct {
         var start: Cursor = .{ .target = target };
         // A 128-bit integer result has a register rule of its own, which the code generator reads.
         const regs: Registers = if (result == 0 or lower.wideInteger(ts, output)) .{ .len = result } else try registers(row, ts, opts.records, output);
+        plan.registers = regs;
         if (result != 0 and regs.len == 0) {
             plan.indirect = memory;
             plan.indirect_pair = !memory;
@@ -418,6 +412,11 @@ pub const Plan = struct {
                     plan.output = .u64;
                 },
             }
+        } else if (regs.len > 2) {
+            plan.output = if (regs.len == 3) .floats3 else .floats4;
+            plan.result = 2;
+            plan.params[0] = .ptr;
+            plan.count = 1;
         } else if (regs.len == 2) {
             const left = regs.types[0].isFloat();
             const right = regs.types[1].isFloat();
@@ -466,6 +465,10 @@ pub const Plan = struct {
     /// Whether SSA argument 0 is where the result goes, on either side of the call.
     pub fn hidden(p: *const Plan) bool {
         return p.output.isPair() or p.indirect or p.indirect_pair;
+    }
+    /// The bytes that argument 0 points at then, unless it is the result itself.
+    pub fn slot(p: *const Plan) u32 {
+        return if (p.output.isPair()) p.output.byteWidth() else 16;
     }
     pub fn signature(p: *const Plan) ssa.Signature {
         return .{ .params = p.params[@intFromBool(p.output.isPair())..@min(p.count, limit)], .result = p.output, .convention = p.convention };

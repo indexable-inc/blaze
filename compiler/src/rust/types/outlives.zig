@@ -109,7 +109,8 @@ fn Holds(comptime Q: type, comptime Closures: type) type {
         pub fn visit(w: *@This(), t: Term) anyerror!Term {
             if (w.loan) return t;
             switch (w.ts.get(t)) {
-                .prim, .re_static => {},
+                // A constant may name the parameters around it, but its value holds no loan.
+                .prim, .re_static, .ct_unevaluated => {},
                 .infer, .ct_infer, .re_infer => w.open = true,
                 .param, .alias => if (!try w.static(t)) {
                     if (w.ts.tag(t) == .param) w.loan = true else return w.children(t);
@@ -299,7 +300,7 @@ fn Formed(comptime Q: type, comptime fields: bool) type {
                 if (!holds(p.w.ts, t) or t == Term.re_static or t == p.r) return t;
                 switch (p.w.ts.tag(t)) {
                     .param, .re_param, .re_bound, .re_placeholder, .placeholder, .alias, .dynamic, .fn_ptr => try p.w.found.put(p.w.ts.allocator(), .{ .subject = t, .bound = p.r }, {}),
-                    .ct_param => {},
+                    .ct_param, .ct_unevaluated => {},
                     else => return fold.mapChildren(p.w.ts, t, p),
                 }
                 return t;

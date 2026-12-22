@@ -17,7 +17,7 @@ pub fn find(queue: anytype, method: Def, def: Def, args: T) anyerror!T {
     defer infer.deinit();
     infer.erased = true;
     var solver = solving.solve.Solver(@TypeOf(queue.q)).init(queue.q, &infer, &queue.solve_cache, T.no_args);
-    const selected = try solving.select.resolveInstance(&solver, method, own);
+    const selected = try @import("dispatch.zig").implementing(queue, &solver, method, own);
     const value = if (selected.def == method) value: {
         _ = try queue.checkedBody(method);
         break :value try queue.normalized(try @import("../body/stored.zig").hides(queue.q, method, def), args);

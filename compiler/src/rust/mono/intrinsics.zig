@@ -267,6 +267,9 @@ const barriers = std.StaticStringMap(Rule).initComptime(rows: {
     break :rows out;
 });
 
+/// These join and split vectors whose size only the processor knows.
+const scalable = std.StaticStringMap(void).initComptime(.{ .{"sve_tuple_create2"}, .{"sve_tuple_create3"}, .{"sve_tuple_create4"}, .{"sve_tuple_get"}, .{"sve_tuple_set"} });
+
 /// Null means an ordinary function, including an intrinsic whose library body is its definition.
 pub fn find(q: anytype, d: Def) !?Rule {
     if (q.kind(d) == .fn_) if (q.parent(d)) |owner| if (q.kind(owner) == .foreign_mod and std.mem.eql(u8, q.text(q.types.get((try q.signature(d)).sig).sig.abi), "llvm-intrinsic"))
@@ -274,6 +277,7 @@ pub fn find(q: anytype, d: Def) !?Rule {
     if (q.kind(d) != .fn_ or !@import("../items/data.zig").hasAttribute(q, d, "rustc_intrinsic")) return null;
     if (rules.get(q.text(q.name(d)))) |rule| return rule;
     if (q.node(d) == .item_fn and q.node(d).item_fn.body != .none) return null;
+    if (scalable.has(q.text(q.name(d)))) return error.GapScalableVector;
     return error.GapIntrinsic;
 }
 
@@ -356,7 +360,7 @@ fn argument(ts: ty.Types, op: g.Operand) !u32 {
     return ts.get(op.constant.value.term).ct_int.w0;
 }
 
-fn typeName(queue: anytype, t: T) ![]const u8 {
+pub fn typeName(queue: anytype, t: T) ![]const u8 {
     var text: std.Io.Writer.Allocating = .init(queue.scratch);
     types.show.writePaths(&text.writer, queue.ts, queue.q, t) catch return error.OutOfMemory;
     return text.written();
