@@ -421,7 +421,7 @@ const Builder = struct {
                             else => unreachable,
                         };
                         const value = if (F == f128) try @import("quad.zig").parse(text) else try std.fmt.parseFloat(F, text);
-                        if (!std.math.isFinite(value)) return error.GapFloatOverflow;
+                        // One that is too large is infinity. Only a lint objects, which core turns off for `1e16_f16`.
                         break :blk @as(@Int(.unsigned, @bitSizeOf(F)), @bitCast(value));
                     },
                     else => return error.InvalidFloatType,
