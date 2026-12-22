@@ -116,9 +116,10 @@ pub fn Context(comptime Q: type) type {
         table: types.infer.Table,
         cache: *types.solve.Cache,
         env: ?T = null,
-        scope: ?IdMap(ids.Def, void) = null,
+        /// Traits in scope, by the list that names give the function or a block.
+        scope: IdMap([*]const ids.Def, IdMap(ids.Def, void)) = .empty,
         method_goals: IdMap(T, bool) = .empty,
-        method_names: IdMap(ids.Symbol, []const ids.Def) = .empty,
+        method_names: IdMap(struct { scope: ?[*]const ids.Def, name: ids.Symbol }, []const ids.Def) = .empty,
         expr_ty: []T,
         pat_ty: []T,
         local_ty: []T,
@@ -324,7 +325,9 @@ pub fn Context(comptime Q: type) type {
                 } else null,
                 else => expected,
             };
-            const value = try c.infer(e, hint);
+            var value = c.table.shallow(try c.infer(e, hint));
+            // A declared type, such as a constant's, can name a projection.
+            if (c.ts.tag(value) == .alias) value = try calls.known(c, value);
             c.expr_ty[@backingInt(e)] = value;
             return value;
         }

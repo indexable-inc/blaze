@@ -27,6 +27,8 @@ pub const Product = struct {
     scanning: bool = true,
     revisit: bool = false,
     expansions: u32 = 0,
+    /// A tested enum has a variant that no value can have.
+    hollow: bool = false,
 
     const Key = struct { base: u32, variant: u32, field: u64 };
     const Column = struct { prefix: usize = 0, cuts: std.ArrayList(i130) = .empty, pos: usize = 0 };
@@ -104,6 +106,7 @@ pub const Product = struct {
                 const v = z.t.pat_resolution[i].variant;
                 const all = (try bounds(z.ts, z.b, q, t)) orelse return error.PatternDomain;
                 try z.testField(col, all, .{ .lo = v, .end = @as(i130, v) + 1 });
+                if (z.scanning and !z.hollow and z.ts.tag(t) == .adt) z.hollow = try patterns.hides(z.ts, q, z.b.owner, t);
                 if (n == .tuple_struct) {
                     const fields = (try q.adt(z.ts.get(t).adt.def)).variants[v].fields;
                     try z.children(q, col, v, z.b.list(n.tuple_struct.elems), fields.len, fields, depth);
@@ -363,8 +366,8 @@ test "rust.body coverage partitions scalar endpoints and nested enum payloads" {
     var arms: [4]hir.Arm = undefined;
     for (&arms, [_]u32{ 7, 8, 9, 3 }) |*arm, i| arm.* = .{ .pat = @fromBackingInt(i), .body = z, .guard = .none };
     var useful: [4]bool = undefined;
-    try t.expect(try patterns.coverage(t.allocator, ts, &b, &checked, &q, e, &arms, &useful));
+    try t.expect(try patterns.coverage(t.allocator, ts, &b, &checked, &q, e, &arms, &useful, true));
     try t.expectEqualSlices(bool, &.{ true, true, true, false }, &useful);
     arms[1].guard = .of(z);
-    try t.expect(!try patterns.coverage(t.allocator, ts, &b, &checked, &q, e, arms[0..3], useful[0..3]));
+    try t.expect(!try patterns.coverage(t.allocator, ts, &b, &checked, &q, e, arms[0..3], useful[0..3], true));
 }

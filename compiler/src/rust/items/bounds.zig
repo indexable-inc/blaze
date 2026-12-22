@@ -37,54 +37,62 @@ const Set = struct {
     }
 
     fn bounds(s: *Set, q: anytype, d: Def, base: Context, subject: Term, list: tree.List) Error!void {
+        for (q.source(d).tree.list(list)) |n| try s.bound(q, d, base, subject, n);
+    }
+
+    fn bound(s: *Set, q: anytype, d: Def, base: Context, subject: Term, n: tree.Index) Error!void {
         const t = &q.source(d).tree;
-        for (t.list(list)) |n| {
-            var c = base;
-            switch (t.get(n)) {
-                .bound_use => continue, // captures belong to the opaque's generics
-                .bound_outlives => |b| {
-                    const r = try region(q, d, &c, b.lifetime);
-                    try s.add(q, .{ .outlives_ty = .{ .regions = c.regions, .ty = subject, .region = r } });
-                },
-                .bound_trait => |b| {
-                    if (b.binder.len != 0) {
-                        if (c.binder.len != 0) return q.fail(d, "E0316");
-                        c.binder = b.binder;
-                        c.regions = b.binder.len;
-                    }
-                    const segments = t.list(t.as(.path, b.path).segments);
-                    if (segments.len == 0) return q.fail(d, "empty trait path");
-                    const a = t.as(.segment, segments[segments.len - 1]).args;
-                    c.input = a != .none and t.tag(a) == .paren_args;
-                    var tr = try paths.traitRef(q, d, &c, b.path, subject);
-                    if (b.flags.is_async) {
-                        tr.def = switch (q.langOf(tr.def) orelse return q.fail(d, "async bound")) {
-                            .@"fn" => q.lang(.async_fn),
-                            .fn_mut => q.lang(.async_fn_mut),
-                            .fn_once => q.lang(.async_fn_once),
-                            else => null,
-                        } orelse return q.fail(d, "async bound");
-                    }
-                    if (b.flags.maybe) {
-                        if (tr.def != q.lang(.sized)) return q.fail(d, "relaxed non-sized bound");
-                        try s.sizedness.put(q.a, subject, {});
-                        if (q.lang(.meta_sized)) |meta| try s.positive(q, subject, meta);
-                        continue;
-                    }
-                    if (tr.def == q.lang(.sized) or tr.def == q.lang(.meta_sized) or tr.def == q.lang(.pointee_sized))
-                        try s.sizedness.put(q.a, subject, {});
-                    try s.add(q, .{ .is_trait = .{
-                        .regions = c.regions,
-                        .trait = tr.def,
-                        .args = tr.args,
-                        .polarity = if (b.flags.negative) .negative else .positive,
-                        .constness = if (b.flags.is_const) .const_ else if (b.flags.maybe_const) .maybe else .not,
-                    } });
-                    if (a != .none) try s.bindings(q, d, &c, tr, a, b.flags.is_async);
-                },
-                else => return q.fail(d, "invalid bound node"),
-            }
+        var c = base;
+        switch (t.get(n)) {
+            .bound_use => {}, // captures belong to the opaque's generics
+            .bound_outlives => |b| {
+                const r = try region(q, d, &c, b.lifetime);
+                try s.add(q, .{ .outlives_ty = .{ .regions = c.regions, .ty = subject, .region = r } });
+            },
+            .bound_trait => |b| try s.traitBound(q, d, c, subject, b),
+            // An object type written as its trait alone.
+            .ty_path => |x| try s.traitBound(q, d, c, subject, .{ .binder = .{}, .flags = .{}, .path = x.path }),
+            else => return q.fail(d, "invalid bound node"),
         }
+    }
+
+    fn traitBound(s: *Set, q: anytype, d: Def, base: Context, subject: Term, b: @FieldType(tree.Node, "bound_trait")) Error!void {
+        const t = &q.source(d).tree;
+        var c = base;
+        if (b.binder.len != 0) {
+            if (c.binder.len != 0) return q.fail(d, "E0316");
+            c.binder = b.binder;
+            c.regions = b.binder.len;
+        }
+        const segments = t.list(t.as(.path, b.path).segments);
+        if (segments.len == 0) return q.fail(d, "empty trait path");
+        const a = t.as(.segment, segments[segments.len - 1]).args;
+        c.input = a != .none and t.tag(a) == .paren_args;
+        var tr = try paths.traitRef(q, d, &c, b.path, subject);
+        if (b.flags.is_async) {
+            tr.def = switch (q.langOf(tr.def) orelse return q.fail(d, "async bound")) {
+                .@"fn" => q.lang(.async_fn),
+                .fn_mut => q.lang(.async_fn_mut),
+                .fn_once => q.lang(.async_fn_once),
+                else => null,
+            } orelse return q.fail(d, "async bound");
+        }
+        if (b.flags.maybe) {
+            if (tr.def != q.lang(.sized)) return q.fail(d, "relaxed non-sized bound");
+            try s.sizedness.put(q.a, subject, {});
+            if (q.lang(.meta_sized)) |meta| try s.positive(q, subject, meta);
+            return;
+        }
+        if (tr.def == q.lang(.sized) or tr.def == q.lang(.meta_sized) or tr.def == q.lang(.pointee_sized))
+            try s.sizedness.put(q.a, subject, {});
+        try s.add(q, .{ .is_trait = .{
+            .regions = c.regions,
+            .trait = tr.def,
+            .args = tr.args,
+            .polarity = if (b.flags.negative) .negative else .positive,
+            .constness = if (b.flags.is_const) .const_ else if (b.flags.maybe_const) .maybe else .not,
+        } });
+        if (a != .none) try s.bindings(q, d, &c, tr, a, b.flags.is_async);
     }
 
     fn bindings(s: *Set, q: anytype, d: Def, c: *Context, tr: paths.TraitRef, a: tree.Index, is_async: bool) Error!void {
@@ -319,14 +327,15 @@ fn objectDefault(q: anytype, d: Def, tr: Def, args: Term) Error!Term {
     return found orelse .re_static;
 }
 
-pub fn dynamic(q: anytype, d: Def, c: *Context, list: tree.List) Error!Term {
+/// `nodes` are the bounds after `dyn`, or the one path of a bare trait.
+pub fn dynamic(q: anytype, d: Def, c: *Context, nodes: []const tree.Index) Error!Term {
     const t = &q.source(d).tree;
     var explicit: ?Term = null;
     var autos: std.ArrayList(Def) = .empty;
     var out: std.ArrayList(ty.Arg) = .empty;
     var principal: ?paths.TraitRef = null;
     var regions: u32 = 0;
-    for (t.list(list)) |node| {
+    for (nodes) |node| {
         if (t.tag(node) == .bound_outlives) {
             if (explicit != null) return q.fail(d, "E0226");
             explicit = try region(q, d, c, t.as(.bound_outlives, node).lifetime);
@@ -334,16 +343,19 @@ pub fn dynamic(q: anytype, d: Def, c: *Context, list: tree.List) Error!Term {
     }
     var s: Set = .{};
     const inner: Context = .{ .depth = c.depth + 1, .generics = c.generics };
-    for (t.list(list), 0..) |node, i| {
+    for (nodes) |node| {
         if (t.tag(node) == .bound_outlives) continue;
-        if (t.tag(node) != .bound_trait) return q.fail(d, "invalid object bound");
-        const flags = t.as(.bound_trait, node).flags;
+        const flags: tree.BoundFlags = switch (t.get(node)) {
+            .bound_trait => |b| b.flags,
+            .ty_path => .{},
+            else => return q.fail(d, "invalid object bound"),
+        };
         if (flags.maybe or flags.negative or flags.maybe_const or flags.is_const) return q.fail(d, "qualified object bound");
         s.preds.clearRetainingCapacity();
         // Existentials omit argument zero. Use a distinct placeholder while
         // elaborating the principal's associated bindings.
         const self = try q.types.make(.{ .placeholder = .{ .universe = std.math.maxInt(u32), .id = 0 } });
-        try s.bounds(q, d, inner, self, .{ .start = list.start + @as(u32, @intCast(i)), .len = 1 });
+        try s.bound(q, d, inner, self, node);
         for (s.preds.items) |p| switch (q.types.get(p)) {
             .is_trait => |tr| {
                 const args = q.types.items(tr.args);

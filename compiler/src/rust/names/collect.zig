@@ -147,13 +147,15 @@ const Walk = struct {
     }
     fn visibility(w: *Walk, ctx: Context, p: Place, n: tree.Index) !Vis {
         const c = w.c;
-        if (n == .none) return .{ .restricted = ctx.scope };
+        // An item in a block is private to the module around the block.
+        const module = c.table.enclosingModule(ctx.scope);
+        if (n == .none) return .{ .restricted = module };
         const vis = c.ast(p.buffer).as(.visibility, n);
         switch (vis.kind) {
             .public => return .public,
             .crate => return .{ .restricted = c.table.root },
-            .self => return .{ .restricted = ctx.scope },
-            .super => if (ctx.scope != c.table.root) return .{ .restricted = c.scope(c.row(ctx.scope).parent) },
+            .self => return .{ .restricted = module },
+            .super => if (module != c.table.root) return .{ .restricted = c.table.enclosingModule(c.scope(c.row(module).parent)) },
             .in_path => {
                 const at = Place{ .buffer = p.buffer, .node = vis.path };
                 const r = try c.resolvePath(ctx.parent, at, .types, null);
@@ -162,7 +164,7 @@ const Walk = struct {
             },
         }
         try c.fault(p, .private, "invalid visibility");
-        return .{ .restricted = ctx.scope };
+        return .{ .restricted = module };
     }
     fn item(w: *Walk, ctx: Context, p: Place) anyerror!void {
         const c = w.c;

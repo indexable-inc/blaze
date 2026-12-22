@@ -4,6 +4,8 @@ const std = @import("std");
 const hir = @import("../hir.zig");
 const typed = @import("../typed.zig");
 const ty = @import("../../types/ty.zig");
+const fold = @import("../../types/fold.zig");
+const Def = @import("../../ids.zig").Def;
 const unions = @import("../../ext/types/unions.zig");
 const A = std.mem.Allocator;
 const Error = A.Error || error{
@@ -180,29 +182,29 @@ pub fn analyze(a: A, ts: ty.Types, b: *const hir.Body, scrutinee: ty.Ty, arms: [
     return m.solve(arms, useful);
 }
 
-fn binding(a: A, ts: ty.Types, b: *const hir.Body, t: *const typed.Typed, p: hir.Pat, q: anytype) !?typed.Fault {
+fn binding(a: A, ts: ty.Types, b: *const hir.Body, t: *const typed.Typed, p: hir.Pat, q: anytype, valid: bool) !?typed.Fault {
     if (try irrefutable(b, p, 0)) return null;
     var useful: [1]bool = undefined;
-    if (try coverage(a, ts, b, t, q, t.pat_ty[@backingInt(p)], &.{.{ .pat = p, .guard = .none, .body = b.value }}, &useful)) return null;
+    if (try coverage(a, ts, b, t, q, t.pat_ty[@backingInt(p)], &.{.{ .pat = p, .guard = .none, .body = b.value }}, &useful, valid)) return null;
     return .{ .code = .refutable, .origin = b.pat_origins[@backingInt(p)] };
 }
 
 pub fn run(a: A, ts: ty.Types, b: *const hir.Body, t: *const typed.Typed, q: anytype) !?typed.Fault {
-    for (b.params) |p| if (try binding(a, ts, b, t, p, q)) |fault| return fault;
+    for (b.params) |p| if (try binding(a, ts, b, t, p, q, true)) |fault| return fault;
     for (b.stmts) |stmt| {
         if (stmt == .let and stmt.let.else_ == .none) {
-            if (try binding(a, ts, b, t, stmt.let.pat, q)) |fault| return fault;
+            if (try binding(a, ts, b, t, stmt.let.pat, q, if (stmt.let.init.unwrap()) |e| try known(b, ts, t, q, e, 0) else true)) |fault| return fault;
         }
     }
     for (b.exprs, 0..) |node, i| {
         if (node == .closure) {
-            for (node.closure.params) |param| if (try binding(a, ts, b, t, param.pat, q)) |fault| return fault;
+            for (node.closure.params) |param| if (try binding(a, ts, b, t, param.pat, q, true)) |fault| return fault;
         }
         if (node != .match) continue;
         const arms = b.list(node.match.arms);
         const useful = try a.alloc(bool, arms.len);
         defer a.free(useful);
-        if (!try coverage(a, ts, b, t, q, t.expr_ty[@backingInt(node.match.value)], arms, useful))
+        if (!try coverage(a, ts, b, t, q, t.expr_ty[@backingInt(node.match.value)], arms, useful, try known(b, ts, t, q, node.match.value, 0)))
             return .{ .code = .non_exhaustive, .origin = b.expr_origins[i] };
     }
     return null;
@@ -272,14 +274,95 @@ pub fn flat(m: *Matrix, ts: ty.Types, t: *const typed.Typed, p: hir.Pat, i: usiz
     try m.add(p, i, depth);
 }
 
-pub fn coverage(a: A, ts: ty.Types, b: *const hir.Body, t: *const typed.Typed, q: anytype, scrutinee: ty.Ty, arms: []const hir.Arm, useful: []bool) !bool {
+pub fn coverage(a: A, ts: ty.Types, b: *const hir.Body, t: *const typed.Typed, q: anytype, scrutinee: ty.Ty, arms: []const hir.Arm, useful: []bool, valid: bool) !bool {
     var m: Matrix = .{ .a = a, .b = b, .bounds = try bounds(ts, b, q, scrutinee) };
     defer m.pieces.deinit(a);
     defer m.cuts.deinit(a);
     for (arms, 0..) |arm, i| flat(&m, ts, t, arm.pat, i, 0) catch |err| {
         if (err != error.PatternProduct) return err;
         var z: @import("product.zig").Product = .{ .a = a, .ts = ts, .b = b, .t = t, .scratch = .{ .a = a, .b = b, .bounds = null } };
-        return z.solve(q, arms, useful);
+        if (try z.solve(q, arms, useful)) return true;
+        if (valid and z.hollow) return error.EmptyVariantProduct;
+        return false;
     };
-    return m.solve(arms, useful);
+    if (try m.solve(arms, useful)) return true;
+    if (!valid) return false;
+    switch (ts.get(scrutinee)) {
+        .adt => |x| if (m.bounds != null) {
+            const adt = try q.adt(x.def);
+            if (adt.kind == .union_) return false;
+            for (adt.variants, 0..) |v, i| {
+                if (try hollow(ts, q, b.owner, adt.kind == .enum_, v, x.args, 0)) try m.emit(arms.len, .{ .lo = i, .end = @as(i130, i) + 1 });
+            }
+        },
+        .tuple => if (try empty(ts, q, b.owner, scrutinee, 0)) return true,
+        else => return false,
+    }
+    const all = try a.alloc(hir.Arm, arms.len + 1);
+    defer a.free(all);
+    @memcpy(all[0..arms.len], arms);
+    all[arms.len] = .{ .pat = @fromBackingInt(0), .guard = .none, .body = b.value };
+    const seen = try a.alloc(bool, all.len);
+    defer a.free(seen);
+    return m.solve(all, seen);
+}
+
+/// Whether the value at `e` must be valid, so that a variant with an empty payload cannot be there.
+/// Behind a pointer, a reference, a static or a union it may be invalid as long as nothing reads it.
+fn known(b: *const hir.Body, ts: ty.Types, t: *const typed.Typed, q: anytype, e: hir.Expr, depth: u32) !bool {
+    if (depth > 256) return error.PatternDepth;
+    const r = t.resolution[@backingInt(e)];
+    const base = switch (b.exprs[@backingInt(e)]) {
+        .unary => |x| return x.op != .deref,
+        .path => return r != .item or q.kind(r.item.def) != .static,
+        .field => |x| x.value,
+        .index => |x| if (r == .builtin) x.value else return false,
+        else => return true,
+    };
+    const i = @backingInt(base);
+    var at = t.expr_ty[i];
+    for (t.adjusts[t.adjust_at[i]..t.adjust_at[i + 1]]) |adj| {
+        if (adj.kind == .deref) return false;
+        at = adj.target;
+    }
+    if (ts.get(at) == .adt and (try q.adt(ts.get(at).adt.def)).kind == .union_) return false;
+    return known(b, ts, t, q, base, depth + 1);
+}
+
+/// Whether some variant of the enum `t` is visibly empty.
+pub fn hides(ts: ty.Types, q: anytype, owner: Def, t: ty.Ty) !bool {
+    const x = ts.get(t).adt;
+    const adt = try q.adt(x.def);
+    if (adt.kind != .enum_) return false;
+    for (adt.variants) |v| if (try hollow(ts, q, owner, true, v, x.args, 0)) return true;
+    return false;
+}
+
+fn hollow(ts: ty.Types, q: anytype, owner: Def, open: bool, v: anytype, args: ty.List, depth: u32) anyerror!bool {
+    if (comptime !@hasDecl(@TypeOf(q.*), "typeOf")) return false;
+    for (v.fields) |f| {
+        if (!open and !try @import("../visibility.zig").visible(q, f, owner)) continue;
+        if (try empty(ts, q, owner, try fold.subst(ts, try q.typeOf(f), args), depth + 1)) return true;
+    }
+    return false;
+}
+
+/// Whether `owner` can see that `t` has no value. A deep or unresolved type counts as having one.
+pub fn empty(ts: ty.Types, q: anytype, owner: Def, t: ty.Ty, depth: u32) anyerror!bool {
+    if (depth > 32) return false;
+    if (t == ty.Term.never) return true;
+    switch (ts.get(t)) {
+        .tuple => |x| {
+            for (ts.items(x.elems)) |e| if (try empty(ts, q, owner, e.term(), depth + 1)) return true;
+            return false;
+        },
+        .array => |x| return ts.tag(x.len) == .ct_int and ts.get(x.len).ct_int.w0 != 0 and try empty(ts, q, owner, x.elem, depth + 1),
+        .adt => |x| {
+            const adt = try q.adt(x.def);
+            if (adt.kind == .union_ or (adt.flags.non_exhaustive and x.def.crate != owner.crate)) return false;
+            for (adt.variants) |v| if (!try hollow(ts, q, owner, adt.kind == .enum_, v, x.args, depth)) return false;
+            return true;
+        },
+        else => return false,
+    }
 }

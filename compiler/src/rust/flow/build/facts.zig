@@ -20,6 +20,9 @@ pub const Facts = struct {
     projected: IdMap(ids.Def, ty.Mutability) = .empty,
     context: ?ty.Ty = null,
     generator: bool = false,
+    /// See `check/loans.zig`.
+    args: ty.List = .no_args,
+    paid: ?*@import("../check/constrain.zig").Paid = null,
     captured: []const typed.Capture = &.{},
     mutable: []const bool = &.{},
     pin: ?ids.Def = null,
@@ -29,6 +32,8 @@ pub const Facts = struct {
     defaults: IdMap(usize, []const ?g.Operand) = .empty,
     constructors: IdMap(ids.Def, Constructor) = .empty,
     field_index: IdMap(struct { def: ids.Def, name: ids.Symbol }, u32) = .empty,
+    /// The type of an enum's discriminant, for each enum matched or cast.
+    tags: IdMap(ty.Ty, ty.Ty) = .empty,
     variants: IdMap(struct { t: ty.Ty, index: u32 }, Variant) = .empty,
     drop_fields: IdMap(ty.Ty, ty.List) = .empty,
     behavior: IdMap(ty.Ty, Behavior) = .empty,
@@ -70,6 +75,7 @@ pub const Facts = struct {
         if (f.behavior.get(v)) |mode| return mode;
         if (depth >= 64) return null;
         const ts = solver.ts;
+        const debts = solver.table.owed.items.len;
         const mode: Behavior = switch (ts.get(v)) {
             .prim, .arbitrary_int, .fn_def, .fn_ptr, .ptr => .copy,
             // The bound can come through a supertrait.
@@ -171,6 +177,8 @@ pub const Facts = struct {
             },
             else => return null,
         };
+        // `impl Copy for S<'static>` copies only some of these values.
+        if (mode == .copy and solver.table.owed.items.len != debts) return null;
         try f.behavior.put(solver.table.a, v, mode);
         return mode;
     }
@@ -204,8 +212,9 @@ fn copyBounds(facts: *Facts, a: std.mem.Allocator, ts: ty.Types, q: anytype, own
 }
 
 pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.solve.Cache, h: *const hir.Body, t: *const typed.Typed, output: ty.Ty) !Facts {
-    var facts: Facts = .{ .cache = cache, .missing_index = !q.db.indexed, .missing_copy = q.lang(.copy) == null, .missing_drop = q.lang(.drop) == null };
+    var facts: Facts = .{ .cache = cache, .args = t.args, .missing_index = !q.db.indexed, .missing_copy = q.lang(.copy) == null, .missing_drop = q.lang(.drop) == null };
     var table = types.infer.Table.init(a, ts);
+    table.erased = true;
     var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, cache, .no_args);
     const columns = [_][]const ty.Ty{ &.{output}, t.local_ty, t.expr_ty, t.pat_ty };
     scan: for (columns) |col| for (col) |v| {
@@ -297,7 +306,13 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
     for (t.pat_derefs) |chain| for (try facts.unions.collect(a, q, &solver, chain)) |arg| {
         _ = try facts.classify(&solver, arg.term(), 0);
     };
-    var tags: IdMap(ty.Ty, ty.Ty) = .empty;
+    for (h.exprs) |node| {
+        if (node != .cast) continue;
+        const from = t.expr_ty[@backingInt(node.cast.value)];
+        if (ts.tag(from) != .adt) continue;
+        const info = try q.adt(ts.get(from).adt.def);
+        if (info.kind == .enum_) try facts.tags.put(a, from, .prim(info.repr.int orelse .isize));
+    }
     for (t.pat_resolution, t.pat_ty) |res, value| {
         if (res != .variant) continue;
         const k = ts.get(value);
@@ -306,9 +321,8 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
         if (slot.found_existing) continue;
         const info = try q.adt(k.adt.def);
         if (info.kind == .union_ or res.variant >= info.variants.len) return error.GapVariantPattern;
-        const tag = try tags.getOrPut(a, value);
+        const tag = try facts.tags.getOrPut(a, value);
         if (!tag.found_existing) {
-            for (info.variants) |v| if (v.discriminant == .explicit) return error.GapExplicitDiscriminant;
             tag.value_ptr.* = .prim(info.repr.int orelse .isize);
         }
         const variant = info.variants[res.variant];

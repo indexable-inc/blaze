@@ -13,7 +13,7 @@ const floats = @import("floats.zig");
 const convention = @import("../../ir/ssa/convention.zig");
 
 pub const atomic = @import("atomic.zig");
-pub const Op = enum { va_arg, widen_add_pairs, byte_sign_mask, rotate_left, rotate_right };
+pub const Op = enum { va_arg, widen_add_pairs, byte_sign_mask, rotate_left, rotate_right, caller_location };
 const Binding = union(enum) { simple: Op, atomic: atomic.Spec };
 pub const Table = struct {
     entries: IdMap(Ty, Binding) = .empty,
@@ -93,6 +93,11 @@ pub fn emit(c: *C, binding: Binding, dest: Slot, args: []const g.Operand) !void 
     if (binding == .atomic) return atomic.emit(c, binding.atomic, dest, args);
     const op = binding.simple;
     switch (op) {
+        .caller_location => {
+            if (args.len != 0) return error.CallArity;
+            if (!@import("places.zig").pointer(c.ts, dest.t)) return error.InvalidCallerLocation;
+            try dest.put(c, try c.callerLocation());
+        },
         .widen_add_pairs, .byte_sign_mask => try lanes(c, op, dest, args),
         .va_arg => {
             if (args.len != 0) return error.CallArity;
@@ -115,6 +120,7 @@ pub fn evaluate(f: *eval.Frame, binding: Binding, dest: eval.Slot, args: []const
     if (binding == .atomic) return atomic.evaluate(f, binding.atomic, dest, args);
     const op = binding.simple;
     switch (op) {
+        .caller_location => return error.GapCallerLocation,
         .widen_add_pairs, .byte_sign_mask => try evalLanes(f, op, dest, args),
         .va_arg => {
             if (args.len != 0) return error.CallArity;

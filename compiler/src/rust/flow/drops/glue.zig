@@ -14,6 +14,7 @@ pub fn expand(a: A, ts: ty.Types, q: anytype, cache: *types.solve.Cache, b: *con
     for (b.blocks) |block| {
         if (block.terminator != .drop) continue;
         var table = types.infer.Table.init(a, ts);
+        table.erased = true;
         var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, cache, .no_args);
         return apply(a, ts, &solver, b);
     }
@@ -144,11 +145,7 @@ const Glue = struct {
                 };
                 if (info.kind == .union_) break :blk;
                 var count: usize = 0;
-                var explicit = false;
-                for (info.variants) |variant| {
-                    count = try std.math.add(usize, count, variant.fields.len);
-                    if (variant.discriminant == .explicit) explicit = true;
-                }
+                for (info.variants) |variant| count = try std.math.add(usize, count, variant.fields.len);
                 p.fields = try s.reserve(count);
                 for (info.variants, 0..) |variant, v| {
                     for (variant.fields, 0..) |id, i| {
@@ -161,7 +158,6 @@ const Glue = struct {
                 if (p.fields.len != 0) {
                     if (info.repr.pack != null) return error.GapUnalignedDropGlue;
                     if (info.kind == .enum_) {
-                        if (explicit) return error.GapExplicitDiscriminant;
                         p.tag = .prim(info.repr.int orelse .isize);
                     }
                 }
@@ -225,7 +221,7 @@ const Glue = struct {
         const at = s.statements.items.len;
         try s.statements.append(s.a, .{ .assign = .{ .place = d, .value = .{ .discriminant = p } } });
         try s.origins.append(s.a, o);
-        return s.block(.{ .switch_int = .{ .value = .{ .copy = d }, .ty = t, .targets = targets, .otherwise = otherwise } }, .{ .start = @intCast(at), .len = 1 }, o, cleanup);
+        return s.block(.{ .switch_int = .{ .value = .{ .copy = d }, .ty = t, .targets = targets, .otherwise = otherwise, .names = .variants } }, .{ .start = @intCast(at), .len = 1 }, o, cleanup);
     }
 
     fn cleanupTail(s: *Glue, u: g.Unwind, o: Origin) !?g.Block {

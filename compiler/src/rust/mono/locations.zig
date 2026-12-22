@@ -1,0 +1,88 @@
+//! `core::panic::Location` values for calls that report their caller.
+//! A record holds the address of its file name, so it is an initialized global.
+const std = @import("std");
+const IdMap = @import("../map.zig").Map;
+const rust = @import("../mod.zig");
+const constants = rust.code.constants;
+const Def = rust.ids.Def;
+const S = []const u8;
+
+const Data = constants.Data;
+const input = @import("../names/builtin/input.zig");
+const Key = struct { file: u32, line: u32, column: u32 };
+
+pub const Locations = struct {
+    files: std.StringHashMapUnmanaged(Data) = .empty,
+    made: IdMap(Key, Data) = .empty,
+    /// Offsets of line starts, by crate and buffer.
+    lines: IdMap(struct { u32, rust.ids.Buffer }, []const u32) = .empty,
+    offsets: ?[3]u32 = null,
+
+    /// Tells lowering what each block of a prepared body reports.
+    pub fn body(self: *Locations, queue: anytype, b: *const rust.graph.Body, opts: rust.code.calls.Options) !void {
+        for (b.blocks, 0..) |block, i| {
+            if (!rust.code.calls.needsLocation(queue.ts, b, opts, @fromBackingInt(@intCast(i)))) continue;
+            try self.at(queue, .{ .crate = b.owner.crate, .origin = block.origin });
+        }
+    }
+
+    pub fn at(self: *Locations, queue: anytype, site: constants.Site) !void {
+        if (queue.pool.locations.contains(site)) return;
+        const home = queue.q.db.crates[site.crate];
+        const place = site.origin.place;
+        // A method call reports the method's name: the receiver may start lines above.
+        const node = home.ast(place.buffer).get(place.node);
+        const token = if (node == .expr_method) node.expr_method.name else site.origin.token;
+        const found = try input.position(home, place.buffer, @backingInt(token));
+        const lines = try self.lines.getOrPut(queue.a, .{ site.crate, found.buffer });
+        if (!lines.found_existing) {
+            errdefer _ = self.lines.remove(.{ site.crate, found.buffer });
+            lines.value_ptr.* = try input.lineStarts(queue.a, found.source);
+        }
+        const where = try found.lineColumn(lines.value_ptr.*);
+        try queue.pool.locate(site, try self.record(queue, found.file, where.line, where.column));
+    }
+
+    fn record(self: *Locations, queue: anytype, file: S, line: u32, column: u32) !Data {
+        const name = self.files.get(file) orelse blk: {
+            // The library reads one byte past the length: a C string for the same name.
+            var held = try queue.pool.append(try std.mem.concat(queue.a, u8, &.{ file, "\x00" }), 1);
+            held.len -= 1;
+            try self.files.put(queue.a, file, held);
+            break :blk held;
+        };
+        const key: Key = .{ .file = name.offset, .line = line, .column = column };
+        if (self.made.get(key)) |d| return d;
+        const offsets = self.offsets orelse try layout(queue);
+        self.offsets = offsets;
+        var bytes: [size]u8 = @splat(0);
+        std.mem.writeInt(u64, bytes[offsets[0] + 8 ..][0..8], name.len, .little);
+        std.mem.writeInt(u32, bytes[offsets[1]..][0..4], line, .little);
+        std.mem.writeInt(u32, bytes[offsets[2]..][0..4], column, .little);
+        const d = try queue.pool.linked(&bytes, 8, &.{.{ .at = offsets[0], .target = .{ .rodata = name.offset } }});
+        try self.made.put(queue.a, key, d);
+        return d;
+    }
+
+    const size = 24;
+
+    /// Where the library's record keeps its file name, line and column.
+    fn layout(queue: anytype) ![3]u32 {
+        const ts = queue.ts;
+        const def = queue.q.lang(.panic_location) orelse return error.GapPanicRuntime;
+        const t = try ts.make(.{ .adt = .{ .def = def, .args = try ts.list(&.{.of(.region, .re_erased)}) } });
+        const info = try queue.layout.get(try queue.represent(t, .no_args));
+        const names = [_]S{ "filename", "line", "col" };
+        const widths = [_]u32{ 16, 4, 4 };
+        const fields = (try queue.q.adt(def)).variants[0].fields;
+        if (info.size != size or info.alignment != 8 or fields.len != info.offsets.len) return error.GapLocationLayout;
+        var result: [3]u32 = undefined;
+        for (names, widths, &result) |name, width, *offset| {
+            offset.* = for (fields, info.offsets) |f, o| {
+                if (std.mem.eql(u8, queue.q.text(queue.q.name(f)), name)) break std.math.cast(u32, o) orelse return error.GapLocationLayout;
+            } else return error.GapLocationLayout;
+            if (offset.* % @min(width, 8) != 0 or offset.* + width > size) return error.GapLocationLayout;
+        }
+        return result;
+    }
+};

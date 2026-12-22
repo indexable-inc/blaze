@@ -444,7 +444,26 @@ test "rust.builtin nested offset fields and pattern types" {
     try std.testing.expectEqualSlices(ids.Symbol, &.{ try c.intern("0"), try c.intern("1") }, value.fields);
 }
 
-pub fn location(c: *Crate, buf: ids.Buffer, at: u32, name: Str) !Str {
+/// Where a token was written. A token of an expansion counts as its outermost call.
+pub const Position = struct {
+    buffer: ids.Buffer,
+    file: Str,
+    source: Str,
+    byte: u32,
+
+    /// Both from 1; columns count characters.
+    pub fn lineColumn(p: Position, starts: []const u32) !struct { line: u32, column: u32 } {
+        const line = std.sort.upperBound(u32, starts, p.byte, struct {
+            fn order(at: u32, start: u32) std.math.Order {
+                return std.math.order(at, start);
+            }
+        }.order);
+        if (line == 0) return error.InvalidOffset;
+        return .{ .line = @intCast(line), .column = @intCast(1 + try std.unicode.utf8CountCodepoints(p.source[starts[line - 1]..p.byte])) };
+    }
+};
+
+pub fn position(c: *const Crate, buf: ids.Buffer, at: u32) !Position {
     var b = buf;
     var tok = at;
     while (!c.builtins.files.contains(b) and c.sources()[@backingInt(b)].from == .call) {
@@ -454,28 +473,29 @@ pub fn location(c: *Crate, buf: ids.Buffer, at: u32, name: Str) !Str {
     }
     const file = c.sources()[@backingInt(b)];
     const loc = c.builtins.files.get(b) orelse Included{ .file = file.from.file, .source = c.data.items[@backingInt(b)].src };
-    if (std.mem.eql(u8, name, "file")) return loc.file;
     const starts = file.tokens.starts orelse return error.MissingLocation;
     if (tok >= starts.len or starts[tok] > loc.source.len) return error.InvalidOffset;
-    const byte_pos = starts[tok];
-    const lines = try c.builtins.lines.getOrPut(c.a, b);
+    return .{ .buffer = b, .file = loc.file, .source = loc.source, .byte = starts[tok] };
+}
+
+pub fn lineStarts(a: A, source: Str) ![]const u32 {
+    var list: std.ArrayList(u32) = .empty;
+    errdefer list.deinit(a);
+    try list.append(a, 0);
+    for (source, 0..) |ch, i| if (ch == '\n') try list.append(a, @intCast(i + 1));
+    return list.toOwnedSlice(a);
+}
+
+pub fn location(c: *Crate, buf: ids.Buffer, at: u32, name: Str) !Str {
+    const p = try position(c, buf, at);
+    if (std.mem.eql(u8, name, "file")) return p.file;
+    const lines = try c.builtins.lines.getOrPut(c.a, p.buffer);
     if (!lines.found_existing) {
-        var list: std.ArrayList(u32) = .empty;
-        try list.append(c.a, 0);
-        for (loc.source, 0..) |ch, i| if (ch == '\n') {
-            try list.append(c.a, @intCast(i + 1));
-        };
-        lines.value_ptr.* = list.items;
+        errdefer _ = c.builtins.lines.remove(p.buffer);
+        lines.value_ptr.* = try lineStarts(c.a, p.source);
     }
-    const indices = lines.value_ptr.*;
-    var lo: usize = 0;
-    var hi = indices.len;
-    while (lo < hi) {
-        const mid = lo + (hi - lo) / 2;
-        if (indices[mid] <= byte_pos) lo = mid + 1 else hi = mid;
-    }
-    const n = if (std.mem.eql(u8, name, "line")) lo else 1 + try std.unicode.utf8CountCodepoints(loc.source[indices[lo - 1]..byte_pos]);
-    return std.fmt.allocPrint(c.a, "{d}", .{n});
+    const where = try p.lineColumn(lines.value_ptr.*);
+    return std.fmt.allocPrint(c.a, "{d}", .{if (std.mem.eql(u8, name, "line")) where.line else where.column});
 }
 
 test "rust.builtin panic payloads obey the call edition and diagnostic identity" {

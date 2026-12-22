@@ -13,7 +13,13 @@ const places = @import("places.zig");
 const slices = @import("slices.zig");
 const A = std.mem.Allocator;
 const Key = struct { source: ty.Ty, interface: ty.Ty };
-pub const Method = struct { interface: ty.Ty, index: u32, signature: ty.Sig };
+pub const Method = struct {
+    interface: ty.Ty,
+    index: u32,
+    signature: ty.Sig,
+    /// The declaration is `#[track_caller]`, so every implementation is `Instance.location` and its slot takes the argument.
+    location: bool = false,
+};
 pub const Table = struct { offset: u32, entries: []const ty.Ty, key: Key };
 pub const Registry = struct {
     methods: IdMap(ty.Ty, Method) = .empty,
@@ -35,14 +41,16 @@ pub const Registry = struct {
         }
         const ids = try a.alloc(ssa.FnId, entries.len);
         defer a.free(ids);
-        for (entries, ids) |item, *id| {
+        for (entries, slots, ids) |item, slot, *id| {
             const instance = instances.get(item) orelse return error.GapInstance;
             if (instance.id >= module.functions.items.len or ts.tag(item) != .fn_def or ts.tag(instance.signature) != .sig) return error.InvalidVtable;
             const sig = ts.get(instance.signature).sig;
             const types = ts.items(sig.tys);
             for (types) |arg| if (arg.sort != .ty) return error.InvalidVtableSignature;
             if (sig.flags.variadic or sig.abi != .empty or types.len < 2 or try places.pointee(ts, types[0].term()) != concrete) return error.InvalidVtableSignature;
-            id.* = instance.id;
+            const m = self.methods.get(slot) orelse return error.GapVtableMethod;
+            if (m.location and !instance.location) return error.InvalidVtable;
+            id.* = if (m.location) instance.id else try instance.pointer();
         }
         for (slots, 0..) |name, index| {
             const m = self.methods.get(name) orelse return error.GapVtableMethod;

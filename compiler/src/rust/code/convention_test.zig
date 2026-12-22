@@ -399,8 +399,9 @@ test "rust.code convention rows place arguments and results as their documents s
 
 fn agree(comptime target: Target, comptime s: Signature, a: A, types: *Types, built: *const Built, rng: std.Random) !bool {
     const ts = types.ts;
-    if (target == .sysv) {
-        // Zig 0.17.1 gives two floats on the stack 16 bytes. Clang gives them 8, as the rows above do.
+    if (target == .sysv and host.zig_backend == .stage2_llvm) {
+        // Zig 0.17.1 through LLVM gives two floats on the stack 16 bytes. Clang and Zig's own x86
+        // backend give them 8, as the rows above do. Debug builds use LLVM on Windows, not on Linux.
         var cursor: abi.Cursor = .{ .target = target, .gp = if (s.result == .Large or s.result == .Huge) 2 else 1 };
         inline for (s.args) |kind| {
             const passed = try cursor.next(ts, &types.table, try types.of(kind));

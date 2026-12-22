@@ -13,10 +13,13 @@ const floats = @import("floats.zig");
 const eval = @import("eval.zig");
 const memory = @import("memory.zig");
 const A = std.mem.Allocator;
-const Data = struct { offset: u32, len: u32, alignment: u32, writable: bool = false };
+pub const Data = struct { offset: u32, len: u32, alignment: u32, writable: bool = false };
 const Literal = @FieldType(@FieldType(g.Constant, "value"), "bytes");
 const Item = @FieldType(@FieldType(g.Constant, "value"), "item");
 const Scalar = struct { t: ty.Ty, bits: u128 };
+
+/// What a caller location points at. An origin does not name its crate.
+pub const Site = struct { crate: u32, origin: @FieldType(g.BlockInfo, "origin") };
 
 const ThreadLocal = struct { resolver: ssa.FnId, t: ty.Ty, initial: u128 };
 
@@ -27,14 +30,16 @@ pub const Pool = struct {
     statics: IdMap(ids.Def, Data) = .empty,
     literals: IdMap(Literal, Data) = .empty,
     items: IdMap(Item, Scalar) = .empty,
+    locations: IdMap(Site, Data) = .empty,
 
     pub fn deinit(pool: *Pool) void {
         pool.threads.deinit(pool.allocator);
         pool.statics.deinit(pool.allocator);
         pool.literals.deinit(pool.allocator);
         pool.items.deinit(pool.allocator);
+        pool.locations.deinit(pool.allocator);
     }
-    fn append(pool: *Pool, bytes: []const u8, alignment: u32) !Data {
+    pub fn append(pool: *Pool, bytes: []const u8, alignment: u32) !Data {
         if (alignment == 0 or !std.math.isPowerOfTwo(alignment) or alignment > 16) return error.GapStaticAlignment;
         const start = std.mem.alignForward(u64, pool.module.rodata.items.len, alignment);
         if (start > std.math.maxInt(u32) or @max(bytes.len, 1) > std.math.maxInt(u32) - start) return error.RodataTooLarge;
@@ -46,6 +51,15 @@ pub const Pool = struct {
         try pool.statics.ensureUnusedCapacity(pool.allocator, 1);
         const offset = try pool.module.addGlobal(pool.allocator, if (bytes.len == 0) &.{0} else bytes, alignment);
         pool.statics.putAssumeCapacity(def, .{ .offset = offset, .len = @intCast(bytes.len), .alignment = alignment, .writable = true });
+    }
+    /// Bytes that hold addresses. The slots ascend.
+    pub fn linked(pool: *Pool, bytes: []const u8, alignment: u32, slots: []const ssa.DataPointer) !Data {
+        const offset = try pool.module.addGlobal(pool.allocator, bytes, @max(alignment, 8));
+        for (slots) |slot| {
+            if (slot.at > bytes.len) return error.InvalidDataPointer;
+            try pool.module.addDataPointer(pool.allocator, .{ .at = offset + slot.at, .target = slot.target });
+        }
+        return .{ .offset = offset, .len = @intCast(bytes.len), .alignment = alignment, .writable = true };
     }
     pub fn immutable(pool: *Pool, def: ids.Def, bytes: []const u8, alignment: u32) !void {
         if (pool.statics.contains(def) or pool.threads.contains(def)) return error.DuplicateStatic;
@@ -68,11 +82,25 @@ pub const Pool = struct {
         try pool.literals.ensureUnusedCapacity(pool.allocator, 1);
         pool.literals.putAssumeCapacity(key, try pool.append(bytes, 1));
     }
+    /// Sites may share data. The data is a whole `core::panic::Location`.
+    pub fn locate(pool: *Pool, site: Site, at: Data) !void {
+        const slot = try pool.locations.getOrPut(pool.allocator, site);
+        if (slot.found_existing and !std.meta.eql(slot.value_ptr.*, at)) return error.DuplicateLocation;
+        slot.value_ptr.* = at;
+    }
     pub fn scalar(pool: *Pool, key: Item, t: ty.Ty, value: u128) !void {
         if (pool.items.contains(key)) return error.DuplicateConstant;
         try pool.items.put(pool.allocator, key, .{ .t = t, .bits = value });
     }
 };
+
+pub fn located(pool: ?*const Pool, site: Site) !Data {
+    return (pool orelse return error.GapCallerLocation).locations.get(site) orelse error.GapCallerLocation;
+}
+
+pub fn address(b: *ssa.SsaBuilder, d: Data) !ssa.ValueId {
+    return b.reinterpret(if (d.writable) try b.globalAddr(d.offset) else try b.strPtr(d.offset, d.len), .u64);
+}
 
 fn data(pool: ?*const Pool, k: g.Constant) !Data {
     const p = pool orelse return error.GapConstantPool;
@@ -103,9 +131,7 @@ pub fn bits(ts: ty.Types, pool: ?*const Pool, k: g.Constant) !u128 {
 pub fn operand(c: *lower.Context, k: g.Constant) !ssa.ValueId {
     if (places.pointer(c.ts, k.ty)) {
         try places.thinWith(c.ts, k.ty, c.records);
-        const d = try data(c.pool, k);
-        const addr = if (d.writable) try c.b.globalAddr(d.offset) else try c.b.strPtr(d.offset, d.len);
-        return c.b.reinterpret(addr, .u64);
+        return address(c.b, try data(c.pool, k));
     }
     const v = try bits(c.ts, c.pool, k);
     if (floats.kind(k.ty)) |f| return c.b.reinterpret(try c.b.constU64(@truncate(v)), f);
@@ -163,7 +189,7 @@ pub const Loaded = struct {
             if (!d.writable) try frame.mem.freeze(entry.value_ptr.*);
         }
         try frame.mem.writePointer(dst.address, 8, entry.value_ptr.*);
-        if (slices.fat(frame.ts, k.ty)) {
+        if (slices.fat(frame.ts, frame.table, k.ty)) {
             if (k.value != .bytes or k.value.bytes.kind != .str or try places.pointee(frame.ts, k.ty) != ty.Ty.prim(.str)) return error.GapSliceConstant;
             try frame.mem.write(try frame.mem.offset(dst.address, 8), 8, 8, d.len);
         }

@@ -558,6 +558,13 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
         try collect(a, io, root, &packages);
     };
     if (packages.items.len == 0) return error.EmptyCorpus;
+    if (corpus == null) if (dir_scripts) |home| {
+        // A published crate reads its dependencies, which lie beside it.
+        const src = try path.join(a, &.{ home, "src" });
+        for (packages.items) |*pkg| if ((Reader{ .io = io, .base = src }).contains(pkg.root)) {
+            pkg.base = src;
+        };
+    };
     const lanes = try a.alloc(Lane, lease.pool.threadCount());
     for (lanes) |*lane| lane.* = .{ .stage = stage, .report = report, .scratch = .init(backing), .keep = .init(backing), .registry = .init(backing) };
     const dir = corpus orelse try @import("graph.zig").defaultHome(a);
