@@ -148,12 +148,12 @@ fn Fixpoint(comptime Q: type) type {
             return t;
         }
         /// The one lifetime that `alias` outlives by its own declaration.
-        fn lasts(s: *S, alias: T, def: Def, args: T) !?T {
+        fn lasts(s: *S, t: T, def: Def, args: T) !?T {
             var one: ?T = null;
             var several = false;
             for (try s.q.itemBounds(def)) |bound| if (s.ts.tag(bound) == .outlives_ty) {
                 const p = s.ts.get(try fold.subst(s.ts, bound, args)).outlives_ty;
-                if (p.ty != alias) continue;
+                if (p.ty != t) continue;
                 if (p.region == T.re_static) return p.region;
                 several = several or one != null and one.? != p.region;
                 one = p.region;
