@@ -46,8 +46,8 @@ pub const Names = struct {
     };
 };
 
-/// A crate is its name, version, features and what it is built from. One package can be planned twice, for the
-/// host and for the target: those two agree, and no program holds both.
+/// A crate is its package, name, version, features and what it is built from: every build script has one name. One
+/// package can be planned twice, for the host and for the target: those two agree, and no program holds both.
 fn crates(a: std.mem.Allocator, keep: std.mem.Allocator, all: anytype) ![]const Names.Crate {
     const known = try a.alloc(?u128, all.len);
     defer a.free(known);
@@ -71,10 +71,9 @@ fn crate(a: std.mem.Allocator, all: anytype, known: []?u128, i: usize) error{Out
     const options = &all[i].options;
     var h: Strong = .{};
     h.bytes(options.name);
-    const version = for (options.env) |v| {
-        if (std.mem.eql(u8, v.key, "CARGO_PKG_VERSION")) break v.value;
-    } else "";
-    h.bytes(version);
+    for ([_][]const u8{ "CARGO_PKG_NAME", "CARGO_PKG_VERSION" }) |key| h.bytes(for (options.env) |v| {
+        if (std.mem.eql(u8, v.key, key)) break v.value;
+    } else "");
     const parts = try a.alloc(u128, @max(options.cfg.features.len, options.deps.len));
     defer a.free(parts);
     for (options.cfg.features, parts[0..options.cfg.features.len]) |feature, *part| {
@@ -88,6 +87,36 @@ fn crate(a: std.mem.Allocator, all: anytype, known: []?u128, i: usize) error{Out
     set(&h, parts[0..options.deps.len]);
     known[i] = h.end();
     return known[i].?;
+}
+
+test "rust.types two crates have one identity only when nothing but their source differs" {
+    const Fake = struct {
+        const Options = struct {
+            name: []const u8,
+            file: []const u8,
+            env: []const struct { key: []const u8, value: []const u8 },
+            cfg: struct { features: []const []const u8 = &.{} } = .{},
+            deps: []const struct { crate: *const @import("../names/crate.zig").Crate } = &.{},
+        };
+        options: Options,
+        fn of(package: []const u8, version: []const u8, file: []const u8) @This() {
+            return .{ .options = .{ .name = "build_script_build", .file = file, .env = &.{ .{ .key = "CARGO_PKG_NAME", .value = package }, .{ .key = "CARGO_PKG_VERSION", .value = version } } } };
+        }
+    };
+    const t = std.testing;
+    inline for (.{
+        // Reduced from rustversion 1.0.23 and zmij 1.0.23. One such pair stopped all sharing in a program with both.
+        .{ false, .{ "zmij", "1.0.23", "/zmij/build.rs" } },
+        .{ false, .{ "rustversion", "1.0.22", "/older/build.rs" } },
+        .{ false, .{ "rustversion", "1.0.23", "/rustversion/build.rs" } },
+        .{ true, .{ "rustversion", "1.0.23", "/fork/build.rs" } },
+    }) |row| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        var names: Names = .{};
+        const all = [_]Fake{ comptime Fake.of("rustversion", "1.0.23", "/rustversion/build.rs"), comptime @call(.auto, Fake.of, row[1]) };
+        try t.expectEqual(row[0], try names.clash(arena.allocator(), arena.allocator(), &all));
+    }
 }
 
 /// The order in which the parts were found does not count.
