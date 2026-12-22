@@ -35,6 +35,8 @@ pub const Family = struct {
     /// The promoted constants of a body are one list, which each of them holds too.
     const Whole = struct { body: Part, promoted: []const Part };
     const Front = struct { body: Whole, children: []const Whole };
+    /// What the bytes in a file or an image hold.
+    pub const squeezed = [_]type{ Front, Stored.Columns };
 
     pub fn write(f: *const Family, w: *portable.Writer, scratch: A, item: u32, in_const: bool) !void {
         var rest = w.bytes(scratch);
@@ -75,7 +77,19 @@ pub const Family = struct {
         const front = try r.one(a, Front, found.front);
         const children = try a.alloc(Stored, front.children.len);
         for (front.children, children) |*child, *to| to.* = try placedWhole(r, a, child, found.rest);
-        return .{ .body = try placedWhole(r, a, &front.body, found.rest), .children = children };
+        const out: Family = .{ .body = try placedWhole(r, a, &front.body, found.rest), .children = children };
+        if (squeeze.marked) try out.prove(r.ts.allocator());
+        return out;
+    }
+
+    /// Opens everything once, so that later nobody finds that it cannot be read.
+    fn prove(f: *const Family, backing: A) portable.Record.Error!void {
+        var arena = std.heap.ArenaAllocator.init(backing);
+        defer arena.deinit();
+        for ([2][]const Stored{ (&f.body)[0..1], f.children }) |list| for (list) |*s| {
+            _ = try s.open(arena.allocator());
+            for (s.promoted) |x| _ = try x.open(arena.allocator());
+        };
     }
 
     fn placedWhole(r: *portable.Record, a: A, w: *const Whole, bytes: []const u8) portable.Record.Error!Stored {
@@ -130,21 +144,22 @@ pub const Stored = struct {
 
     pub fn open(s: *const Stored, a: A) !Columns {
         if (s.from) |record| {
-            var r = record.reader(s.bytes);
-            const out = try unpack(a, &r, s.lens);
-            try record.sound();
+            var reading: portable.Record.Reading = .{ .of = record };
+            var r = reading.reader(s.bytes);
+            const out = unpack(a, &r, s.lens);
+            try reading.sound();
             return out;
         }
         var r: squeeze.Reader = .{ .by = {}, .bytes = s.bytes };
         return unpack(a, &r, s.lens);
     }
 
-    fn unpack(a: A, r: anytype, lens: [columns.len]u32) A.Error!Columns {
+    fn unpack(a: A, r: anytype, lens: [columns.len]u32) squeeze.Reader.Error!Columns {
         var out: Columns = undefined;
         inline for (columns, lens) |name, len| {
             const V = std.meta.Child(@FieldType(Columns, name));
             const column = try a.alloc(V, len);
-            r.all(V, column);
+            try r.all(V, column);
             @field(out, name) = column;
         }
         return out;
@@ -180,7 +195,7 @@ pub fn declared(ts: ty.Types, q: *Worker, d: Def) !ty.Ty {
 
 /// Computes the answer of the topics `graph` and `graphInConst`.
 pub fn compute(q: *Worker, d: Def, in_const: bool) query.Error!query.Stored {
-    if (q.reads == null) if (q.db.recordOf(d)) |record| if (Family.read(record, q.a, d.index, in_const) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else q.failed(d, err)) |found| {
+    if (q.reads == null) if (q.db.recordOf(d)) |record| if (try record.miss(?Family, Family.read(record, q.a, d.index, in_const))) |found| {
         const out = try q.a.create(Graph);
         out.* = .{ .family = found };
         return .{ .kind = .graph, .body = out, .final = true, .mapped = true };

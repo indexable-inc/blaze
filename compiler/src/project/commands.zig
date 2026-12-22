@@ -160,6 +160,10 @@ fn load(a: A, io: Io, shared: ?*Library, given: S, target: Target, workers: *poo
 
 /// Leaves the next build what this one found out about the library. The build is done, so a failure only costs time.
 pub fn keep(l: *Library, w: *Io.Writer) void {
+    if (l.dependencies) |d| for (d.db.records, d.db.crates) |record, c| if (record) |r| {
+        const n = r.missed.load(.monotonic);
+        if (n != 0) w.print("{d} bodies of {s} were checked again, because their file does not fit this compiler; it is written again\n", .{ n, c.options.name }) catch {};
+    };
     if (l.keep(general)) |_| {} else |err| w.print("the image of the library is not written: {t}\n", .{err}) catch {};
 }
 
