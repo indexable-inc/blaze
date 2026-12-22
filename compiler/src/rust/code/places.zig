@@ -386,7 +386,7 @@ pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
                 const map = c.instances orelse return error.GapInstance;
                 const instance = map.get(src) orelse return error.GapInstance;
                 if (c.ts.get(dest.t).fn_ptr.sig != instance.signature) return error.CallSignatureMismatch;
-                break :blk try c.b.fnPtr(instance.id);
+                break :blk try c.b.fnPtr(try instance.pointer());
             }
             if (x.kind != .ptr_to_ptr and x.kind != .fn_ptr_to_ptr and x.kind != .unsafe_fn) return error.GapPointerCast;
             if (x.kind == .ptr_to_ptr and slices.fat(c.ts, src)) break :blk (try (try slices.source(c, x.value)).readPair(c)).lo;
