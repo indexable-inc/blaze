@@ -79,7 +79,9 @@ const Group = struct {
     crates: usize = 0,
     sole: usize = 0,
     fn replace(g: *Group, x: Example) bool {
-        return x.text.len != 0 and (g.example.text.len == 0 or x.text.len < g.example.text.len);
+        if (x.text.len == 0) return false;
+        if ((g.example.line == 0) != (x.line == 0)) return x.line != 0;
+        return g.example.text.len == 0 or x.text.len < g.example.text.len;
     }
 };
 const Groups = std.StringArrayHashMapUnmanaged(Group);
@@ -192,6 +194,12 @@ const Result = struct {
             error.OutOfMemory => return err,
             error.Cycle, error.Reported => try r.note(keep, "incomplete impl index", .{}),
         };
+        for (q.faults.items) |f| {
+            const p = q.row(f.def).place;
+            const src = q.src(f.def, p);
+            const name = symbols.get(q.name(f.def));
+            try r.note(keep, f.reason, .{ .path = if (src.from == .file) src.from.file else pkg.root, .text = if (name.len == 0) @tagName(q.kind(f.def)) else name });
+        }
         const workers = try a.alloc(DB.Worker, lanes.len);
         for (workers, 0..) |*worker, i| {
             worker.* = db.worker(lanes[i].arena.allocator(), @intCast(i));
@@ -211,7 +219,7 @@ const Result = struct {
                 .ok => |ns| ns,
                 .oom => return error.OutOfMemory,
                 .fault => |reason| {
-                    try r.note(keep, reason, x);
+                    try r.note(keep, reason, if (x.line != 0) x else try excerpt(root, p, x));
                     continue;
                 },
             };
@@ -275,6 +283,28 @@ const Tasks = struct {
 fn one(a: A, ts: ty.Types, q: *DB.Worker, root: *const rust.names.Crate, d: rust.ids.Def, cache: *Cache) !rust.typed.Typed {
     const b = try body.lower(a, root, d, root.symbols);
     return body.checkCached(a, ts, q, &b, root.options.edition, cache);
+}
+
+// Expanded bodies have no source-byte throughput. Report the outer call site
+// without counting the invocation once per generated definition.
+fn excerpt(c: *const rust.names.Crate, place: defs.Place, fallback: Example) !Example {
+    var p = place;
+    for (0..256) |_| {
+        const i = @backingInt(p.buffer);
+        const src = &c.sources()[i];
+        if (src.from == .call) {
+            p = src.from.call;
+            continue;
+        }
+        const starts = src.tokens.starts orelse return fallback;
+        const bytes = c.data.items[i].src;
+        const at = starts[@backingInt(src.tree.token(p.node))];
+        const line = bytes[at..@min(bytes.len, @as(usize, at) + 180)];
+        const text = std.mem.trim(u8, line[0 .. std.mem.indexOfScalar(u8, line, '\n') orelse line.len], " \t\r");
+        if (text.len == 0) return fallback;
+        return .{ .path = src.from.file, .text = text };
+    }
+    return error.ExpansionTraceDepth;
 }
 
 fn example(a: A, c: *const rust.names.Crate, indexes: []?[]Index, p: defs.Place) !Example {

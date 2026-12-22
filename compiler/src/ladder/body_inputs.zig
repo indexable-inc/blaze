@@ -160,7 +160,15 @@ fn fromUnits(session: *Session, units: []const graph.Unit, root: S, confined: ?R
     const a = session.a;
     const last = for (units, 0..) |unit, i| {
         if (std.mem.eql(u8, unit.package.dir, root) and (unit.target.kind == .lib or unit.target.kind == .proc_macro) and !unit.harness) break i;
-    } else return error.MissingLibraryTarget;
+    } else binary: {
+        var sole: ?usize = null;
+        for (units, 0..) |unit, i| {
+            if (!std.mem.eql(u8, unit.package.dir, root) or unit.harness or unit.target.kind != .bin) continue;
+            if (sole != null) return error.MultipleBinaryTargets;
+            sole = i;
+        }
+        break :binary sole orelse return error.MissingBodyTarget;
+    };
     var plan = try Session.Plan.init(a, units, last);
     var incomplete: ?S = null;
     while (plan.cursor <= last) {
