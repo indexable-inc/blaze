@@ -21,6 +21,11 @@ test "rust.code patterns with alternatives, nested bindings and slice rests run"
         .{ "fn g(x:i32,y:i32)->i32{match (x,y){(1,z)|(z,1)=>z,_=>0}} fn f()->i32{g(1,40)+g(2,1)+g(3,3)}", 42 },
         .{ "fn g(x:i32)->i32{match x{-5..=-2=>1,-1=>2,y@(3|4)=>y*10,_=>0}} fn f()->i32{g(-5)+g(-1)+g(4)+g(-6)}", 43 },
         .{ "fn g(x:&[i32])->i32{match x{[a,m@..,b]=>*a+*b+g(m),[a]=>*a*100,[]=>0}} fn f()->i32{g(&[1,2,3,4,5])}", 312 },
+        // Part of an array is a shorter array.
+        .{ "fn f()->i32{let x=[1,2,3,4,5]; let [a,m@..,b]=&x; *a+*b*10+m[1]*100+m[2]*1000}", 4351 },
+        .{ "fn f()->i32{let [_,m@..]=[1,2,3]; m[0]*10+m[1]}", 23 },
+        .{ "fn f()->i32{let x=[[1,2,3],[4,5,6]]; let [_,[_,m@..]]=&x; m[0]*10+m[1]}", 56 },
+        .{ "fn f()->i32{let mut x=[1,2,3]; let [_,m@..]=&mut x; m[1]=7; x[1]*10+x[2]}", 27 },
     }) |row| try @import("../programs.zig").expectSource(prefix ++ row[0], row[1]);
 }
 

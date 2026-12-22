@@ -84,6 +84,11 @@ pub const Home = struct {
     }
 };
 
+fn partOffset(c: *C, t: ty.Ty, sub: @FieldType(g.Projection, "subslice")) !u32 {
+    const size = (try values.layoutOf(c.ts, c.records, c.ts.get(t).array.elem)).size;
+    return std.math.cast(u32, try std.math.mul(u64, sub.from, size)) orelse error.FieldOffsetOverflow;
+}
+
 pub const Slot = struct {
     id: u32,
     t: ty.Ty,
@@ -174,7 +179,16 @@ pub const Slot = struct {
                     else => return error.GapIndexProjection,
                 };
             },
-            .subslice => |sub| {
+            // The part of an array is a place at a known offset, as a field is.
+            .subslice => |sub| if (c.ts.tag(s.t) == .array) {
+                const at = p.path.start + @as(u32, @intCast(i));
+                s.fold(at);
+                if (!s.projected() and !try values.inMemory(c.ts, c.records, s.t)) return error.GapSubslice;
+                const off = try partOffset(c, s.t, sub);
+                if (s.indirect == null) s.indirect = .{ .root = s.t, .path = .{ .start = at, .len = 0 }, .before = s.derefs };
+                s.offset = std.math.add(u32, s.offset orelse 0, off) catch return error.FieldOffsetOverflow;
+                s.t = try g.stepType(c.ts, s.t, proj);
+            } else {
                 if (c.ts.tag(s.t) != .slice or s.trim != null or s.derefs == 0) return error.GapSubslice;
                 if (!sub.from_end and sub.to < sub.from) return error.InvalidSubslice;
                 s.trim = sub;
@@ -259,7 +273,10 @@ pub const Slot = struct {
                 };
                 ptr = try index.address(c, ptr, t, len);
             },
-            .subslice => |sub| {
+            .subslice => |sub| if (c.ts.tag(t) == .array) {
+                ptr = try c.b.add(ptr, try c.b.constU64(try partOffset(c, t, sub)));
+                t = try g.stepType(c.ts, t, proj);
+            } else {
                 if (len.trim != null) return error.GapSubslice;
                 len.trim = sub;
                 ptr = try c.b.add(ptr, try c.b.constU64(@as(u64, sub.from) * (try values.layoutOf(c.ts, c.records, c.ts.get(t).slice.elem)).size));

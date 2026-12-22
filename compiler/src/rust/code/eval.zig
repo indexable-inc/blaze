@@ -206,12 +206,13 @@ pub const Frame = struct {
             },
             .subslice => |sub| {
                 const arr = try self.sequence(slot);
-                if (slot.len == null) return error.GapSubslice;
+                if (slot.len == null and self.ts.tag(slot.t) != .array) return error.GapSubslice;
                 if (sub.to > arr.len) return error.OutOfBounds;
                 const end = if (sub.from_end) arr.len - sub.to else sub.to;
                 if (sub.from > end) return error.OutOfBounds;
                 slot.address = try self.mem.offset(slot.address, @as(i64, sub.from) * @as(i64, @intCast(arr.stride)));
-                slot.len = end - sub.from;
+                if (slot.len != null) slot.len = end - sub.from;
+                slot.t = try graph.stepType(self.ts, slot.t, proj);
             },
             .downcast => |index| {
                 const e = try enums.get(self.table, slot.t);
