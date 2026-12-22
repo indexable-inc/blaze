@@ -12,7 +12,7 @@ const floats = @import("floats.zig");
 const eval = @import("eval.zig");
 const memory = @import("memory.zig");
 const A = std.mem.Allocator;
-const Data = struct { offset: u32, len: u32, alignment: u32 };
+const Data = struct { offset: u32, len: u32, alignment: u32, writable: bool = false };
 const Literal = @FieldType(@FieldType(g.Constant, "value"), "bytes");
 const Item = @FieldType(@FieldType(g.Constant, "value"), "item");
 const Scalar = struct { t: ty.Ty, bits: u128 };
@@ -34,11 +34,17 @@ pub const Pool = struct {
         pool.items.deinit(pool.allocator);
     }
     fn append(pool: *Pool, bytes: []const u8, alignment: u32) !Data {
-        if (!std.math.isPowerOfTwo(alignment) or alignment > 16) return error.GapStaticAlignment;
+        if (alignment == 0 or !std.math.isPowerOfTwo(alignment) or alignment > 16) return error.GapStaticAlignment;
         const start = std.mem.alignForward(u64, pool.module.rodata.items.len, alignment);
         if (start > std.math.maxInt(u32) or @max(bytes.len, 1) > std.math.maxInt(u32) - start) return error.RodataTooLarge;
         const off = try pool.module.addAlignedRodata(pool.allocator, if (bytes.len == 0) &.{0} else bytes, alignment);
         return .{ .offset = off, .len = @intCast(bytes.len), .alignment = alignment };
+    }
+    pub fn mutable(pool: *Pool, def: ids.Def, bytes: []const u8, alignment: u32) !void {
+        if (pool.statics.contains(def) or pool.threads.contains(def)) return error.DuplicateStatic;
+        try pool.statics.ensureUnusedCapacity(pool.allocator, 1);
+        const offset = try pool.module.addGlobal(pool.allocator, if (bytes.len == 0) &.{0} else bytes, alignment);
+        pool.statics.putAssumeCapacity(def, .{ .offset = offset, .len = @intCast(bytes.len), .alignment = alignment, .writable = true });
     }
     pub fn immutable(pool: *Pool, def: ids.Def, bytes: []const u8, alignment: u32) !void {
         if (pool.statics.contains(def) or pool.threads.contains(def)) return error.DuplicateStatic;
@@ -98,7 +104,8 @@ pub fn operand(c: *lower.Context, k: g.Constant) !ssa.ValueId {
     if (places.pointer(c.ts, k.ty)) {
         try places.thin(c.ts, k.ty);
         const d = try data(c.pool, k);
-        return c.b.reinterpret(try c.b.strPtr(d.offset, d.len), .u64);
+        const addr = if (d.writable) try c.b.globalAddr(d.offset) else try c.b.strPtr(d.offset, d.len);
+        return c.b.reinterpret(addr, .u64);
     }
     const v = try bits(c.ts, c.pool, k);
     if (floats.kind(k.ty)) |f| return c.b.reinterpret(try c.b.constU64(@truncate(v)), f);
@@ -132,7 +139,7 @@ pub const Loaded = struct {
     threads: std.AutoHashMapUnmanaged(ids.Def, memory.Pointer) = .empty,
 
     pool: ?*const Pool,
-    pointers: std.AutoHashMapUnmanaged(u32, memory.Pointer) = .empty,
+    pointers: std.AutoHashMapUnmanaged(u64, memory.Pointer) = .empty,
 
     pub fn threadAddressEval(state: *Loaded, frame: *eval.Frame, dst: eval.Slot, def: ids.Def) !void {
         const info = try threadInfo(state.pool, frame.ts, dst.t, def);
@@ -148,10 +155,12 @@ pub const Loaded = struct {
     pub fn assign(state: *Loaded, frame: *eval.Frame, dst: eval.Slot, k: g.Constant) !void {
         if (dst.t != k.ty) return error.ConstantTypeMismatch;
         const d = try data(state.pool, k);
-        const entry = try state.pointers.getOrPut(frame.a, d.offset);
+        const entry = try state.pointers.getOrPut(frame.a, @as(u64, @intFromBool(d.writable)) << 32 | d.offset);
         if (!entry.found_existing) {
-            const bytes = state.pool.?.module.rodata.items[d.offset..][0..d.len];
-            entry.value_ptr.* = try frame.mem.immutable(frame.a, bytes, d.alignment);
+            const module = state.pool.?.module;
+            const section = if (d.writable) module.globals.items else module.rodata.items;
+            entry.value_ptr.* = try frame.mem.initialized(frame.a, section[d.offset..][0..d.len], d.alignment);
+            if (!d.writable) try frame.mem.freeze(entry.value_ptr.*);
         }
         try frame.mem.writePointer(dst.address, 8, entry.value_ptr.*);
         if (slices.fat(frame.ts, k.ty)) {
@@ -275,5 +284,46 @@ test "rust.code thread local addresses are stable per thread and per evaluator r
         Lane.value = 17;
         const expected = try eval.program(scratch.allocator(), ts, &body, &.{i}, &.{}, 64, .{ .pool = &pool });
         try std.testing.expectEqual(expected, @as(u128, run(i)));
+    }
+}
+
+test "rust.code mutable static aliases share writes within one image" {
+    const native = @import("native_test.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const global = try a.create(ty.Global);
+    try global.init(a);
+    defer global.deinit();
+    const ts: ty.Types = .{ .global = global };
+    var module: ssa.Module = .{};
+    var pool = Pool{ .allocator = a, .module = &module };
+    defer pool.deinit();
+    const def = ids.Def.fromRaw(3);
+    const word = ty.Ty.i32;
+    var body = try native.parse(a, "1 i32 i32 u64 u64; 2 copy 1; 2 add 2 1; 3 copy 1; 0 copy 3; ret");
+    const locals = try a.dupe(g.LocalInfo, body.locals);
+    body.locals = locals;
+    locals[2].ty = try ts.make(.{ .ptr = .{ .mutability = .mut, .ty = word } });
+    locals[3].ty = locals[2].ty;
+    const stmts = try a.dupe(g.Statement, body.statements);
+    body.statements = stmts;
+    body.projections = &.{.deref};
+    stmts[0].assign.value = .{ .use = .{ .constant = .{ .ty = locals[2].ty, .value = .{ .static = def } } } };
+    stmts[1].assign.place.path.len = 1;
+    stmts[1].assign.value.binary.lhs.copy.path.len = 1;
+    stmts[2].assign.value = .{ .use = .{ .constant = .{ .ty = locals[2].ty, .value = .{ .static = def } } } };
+    stmts[3].assign.value.use.copy.path.len = 1;
+    const initial: i32 = 2;
+    try pool.mutable(def, std.mem.asBytes(&initial), 4);
+    try std.testing.expectError(error.DuplicateStatic, pool.immutable(def, &.{1}, 1));
+    const id = try module.addFunction(a, try lower.lowerWith(a, ts, &body, .{ .pool = &pool }));
+    for (0..2) |_| {
+        var code = try native.publish(a, &module);
+        defer code.deinit();
+        const run = try code.getFn(*const fn (u64) callconv(.c) u64, id);
+        try std.testing.expectEqual(@as(u64, 4), run(2));
+        try std.testing.expectEqual(@as(u64, 7), run(3));
+        try std.testing.expectEqual(@as(u128, 4), try eval.program(a, ts, &body, &.{2}, &.{}, 64, .{ .pool = &pool }));
     }
 }

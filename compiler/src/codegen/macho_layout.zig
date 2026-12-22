@@ -133,8 +133,11 @@ const main_cmd_size: u32 = 24;
 const codesig_cmd_size: u32 = 16;
 
 const mach_hdr_size: u32 = 32;
-fn commandSize(has_got: bool) u32 {
-    const data_sections: u32 = if (has_got) 2 else 1;
+fn dataSections(has_got: bool, initialized: bool) u32 {
+    return 1 + @as(u32, @intFromBool(has_got)) + @as(u32, @intFromBool(initialized));
+}
+fn commandSize(has_got: bool, initialized: bool) u32 {
+    const data_sections = dataSections(has_got, initialized);
     const fixups_cmd_size: u32 = if (has_got) 16 else 0;
     return seg_cmd_size + // __PAGEZERO
         (seg_cmd_size + sect_size) + // __TEXT + __text
@@ -151,7 +154,10 @@ fn commandSize(has_got: bool) u32 {
         codesig_cmd_size;
 }
 pub fn codeOffset(has_got: bool, alignment: u64) u64 {
-    return alignUp64(mach_hdr_size + commandSize(has_got), alignment);
+    return payloadOffset(has_got, false, alignment);
+}
+pub fn payloadOffset(has_got: bool, initialized: bool, alignment: u64) u64 {
+    return alignUp64(mach_hdr_size + commandSize(has_got, initialized), alignment);
 }
 
 pub const Signature = struct {
@@ -229,11 +235,13 @@ pub const Image = struct {
     text_size: u64,
     entry: u64,
     bss_size: u64,
+    globals_len: u64 = 0,
+    globals_alignment: u32 = 1,
     symbols: usize = 0,
     fixups_size: u64 = 0,
     signature: Signature,
 
-    pub fn bssAddress(self: Image) u64 {
+    pub fn globalsAddress(self: Image) u64 {
         return PAGEZERO_SIZE + self.text_size + alignUp64(self.symbols * 8, PAGE_SIZE);
     }
 
@@ -245,14 +253,16 @@ pub const Image = struct {
         const bss_size = self.bss_size;
         const has_got = self.symbols != 0;
         const got_file_size = alignUp64(self.symbols * 8, PAGE_SIZE);
-        const fixups_off = text_seg_size + got_file_size;
+        const initialized = self.globals_len != 0;
+        const data_file_size = got_file_size + alignUp64(self.globals_len, PAGE_SIZE);
+        const fixups_off = text_seg_size + data_file_size;
         const fixups_size = self.fixups_size;
         const sig_off = self.signature.offset;
         const sig_size = self.signature.size;
         const linkedit_size = sig_off - fixups_off + sig_size;
         const linkedit_vmsize = alignUp64(linkedit_size, PAGE_SIZE);
-        const sizeofcmds = commandSize(has_got);
-        const data_sections: u32 = if (has_got) 2 else 1;
+        const sizeofcmds = commandSize(has_got, initialized);
+        const data_sections = dataSections(has_got, initialized);
         const fixups_cmd_size: u32 = if (has_got) 16 else 0;
         const ncmds: u32 = if (has_got) 13 else 12;
         // 1. mach_header_64 (32 bytes)
@@ -308,13 +318,13 @@ pub const Image = struct {
         // 3b. LC_SEGMENT_64 __DATA (+ zero-fill section __bss for Darwin argc/argv globals)
         const data_vmaddr: u64 = PAGEZERO_SIZE + text_seg_size;
         w.u32Le(LC_SEGMENT_64);
-        const bss_vmaddr = data_vmaddr + got_file_size;
+        const bss_vmaddr = data_vmaddr + data_file_size;
         w.u32Le(seg_cmd_size + data_sections * sect_size);
         w.fixedName("__DATA");
         w.u64Le(data_vmaddr); // vmaddr
-        w.u64Le(std.math.add(u64, got_file_size, bss_size) catch return error.ImageTooLarge);
-        w.u64Le(if (has_got) text_seg_size else 0);
-        w.u64Le(got_file_size);
+        w.u64Le(std.math.add(u64, data_file_size, bss_size) catch return error.ImageTooLarge);
+        w.u64Le(if (data_file_size != 0) text_seg_size else 0);
+        w.u64Le(data_file_size);
         w.u32Le(VM_PROT_READ | VM_PROT_WRITE);
         w.u32Le(VM_PROT_READ | VM_PROT_WRITE);
         w.u32Le(data_sections);
@@ -331,6 +341,16 @@ pub const Image = struct {
             w.u32Le(0); // nreloc
             w.u32Le(S_NON_LAZY_SYMBOL_POINTERS);
             for (0..3) |_| w.u32Le(0); // reserved
+        }
+
+        if (initialized) {
+            w.fixedName("__data");
+            w.fixedName("__DATA");
+            w.u64Le(self.globalsAddress());
+            w.u64Le(self.globals_len);
+            w.u32Le(@intCast(text_seg_size + got_file_size));
+            w.u32Le(@ctz(self.globals_alignment));
+            for (0..6) |_| w.u32Le(0);
         }
 
         // section_64 __bss

@@ -23,6 +23,7 @@ pub const MachOError = error{
     WorkerPoolUnavailable,
     EmptyImage,
     InvalidEntryFn,
+    InvalidGlobalAlignment,
     ImageTooLarge,
     AdrpOutOfRange,
     OutOfMemory,
@@ -133,7 +134,10 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
     const syms = compiled.extern_syms.items;
     const has_got = syms.len != 0;
     // ADRP uses 4 KiB PC pages. Match the page-aligned MAP_JIT base.
-    const code_off: u64 = wire.codeOffset(has_got, 4096);
+    if (!ssa.Module.validGlobalAlignment(compiled.globals_alignment)) return error.InvalidGlobalAlignment;
+    if (compiled.globals.len > std.math.maxInt(u32)) return error.ImageTooLarge;
+    const globals_size = wire.alignUp64(compiled.globals.len, wire.PAGE_SIZE);
+    const code_off = wire.payloadOffset(has_got, compiled.globals.len != 0, 4096);
     const text_seg_size: u64 = wire.alignUp64(code_off + payload.len, wire.PAGE_SIZE);
     if (text_seg_size > std.math.maxInt(u32)) return error.ImageTooLarge;
 
@@ -147,9 +151,10 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
         const needed = std.math.add(u64, gp.offset, 64) catch return error.ImageTooLarge;
         raw_bss = @max(raw_bss, needed);
     }
-    const bss_size = wire.alignUp64Checked(raw_bss, wire.PAGE_SIZE) orelse return error.ImageTooLarge;
+    const bss_size = wire.alignUp64Checked(@max(wire.PAGE_SIZE, raw_bss -| globals_size), wire.PAGE_SIZE) orelse return error.ImageTooLarge;
     const got_pages: u16 = @intCast(got_file_size / wire.PAGE_SIZE);
-    const fixups_off = text_seg_size + got_file_size;
+    const globals_off = text_seg_size + got_file_size;
+    const fixups_off = globals_off + globals_size;
     const starts_offset = 28;
     const segment_offset = 20; // segment count and four offsets
     const segment_size: u32 = 22 + 2 * @as(u32, got_pages);
@@ -177,7 +182,9 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
     errdefer allocator.free(img);
     // The payload copy and page digests overwrite their entire ranges.
     @memset(img[0..@intCast(code_off)], 0);
-    @memset(img[@intCast(code_off + payload.len)..sig_off], 0);
+    @memset(img[@intCast(code_off + payload.len)..globals_off], 0);
+    @memcpy(img[globals_off..][0..compiled.globals.len], compiled.globals);
+    @memset(img[globals_off + compiled.globals.len .. sig_off], 0);
     @memset(img[sig_off .. code_limit + wire.CS_SUPERBLOB_HDR + hash_offset_in_cd], 0);
     @memset(img[code_limit + superblob_len ..], 0);
 
@@ -189,6 +196,8 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
         .text_size = text_seg_size,
         .entry = code_off + entry_rel,
         .bss_size = bss_size,
+        .globals_len = compiled.globals.len,
+        .globals_alignment = compiled.globals_alignment,
         .symbols = syms.len,
         .fixups_size = fixups_size,
         .signature = signature,
@@ -196,7 +205,7 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
     const uuid_pos = try image.write(&w);
     const uuid = img[uuid_pos..][0..16];
     const data_vmaddr = wire.PAGEZERO_SIZE + text_seg_size;
-    const bss_vmaddr = image.bssAddress();
+    const globals_vmaddr = image.globalsAddress();
 
     // Reuse the compiler's team (up to 18 cores). Unpatched images can copy
     // and hash each page together. A relocation can straddle pages, so finish
@@ -227,12 +236,12 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
         pages.payload = &.{};
     }
 
-    // Patch `.global_addr` sites to PIE-safe PC-relative `ADRP + ADD` targeting `__DATA,__bss`
-    // BEFORE SHA-256 CodeDirectory signing!
+    // Globals share a base across initialized data and trailing zero fill.
+    // Relocate before signing so the page digests include the final addresses.
     for (compiled.global_patches.items) |gp| {
         if (@as(u64, gp.word_idx) * 4 + 16 > payload.len) return error.ImageTooLarge;
         const pc_vm: u64 = wire.PAGEZERO_SIZE + code_off + @as(u64, gp.word_idx) * 4;
-        const target_vm = std.math.add(u64, bss_vmaddr, gp.offset) catch return error.ImageTooLarge;
+        const target_vm = std.math.add(u64, globals_vmaddr, gp.offset) catch return error.ImageTooLarge;
         const pc_page: i64 = @intCast(pc_vm >> 12);
         const target_page: i64 = @intCast(target_vm >> 12);
         const page_delta = std.math.cast(i21, target_page - pc_page) orelse return error.AdrpOutOfRange;
@@ -515,4 +524,59 @@ pub fn debugLayout(img: []const u8) error{InvalidMachO}!DebugLayout {
     }
     if (cmds.len != 0) return invalid;
     return .{ .uuid = uuid orelse return invalid, .text_addr = addr orelse return invalid, .text_size = len, .text_offset = offset };
+}
+
+test "rust.code Mach-O initialized writable globals after GOT preserve literals and address patches" {
+    const a = std.testing.allocator;
+    const m = std.macho;
+    for ([_]bool{ false, true }) |got| {
+        var code: CompiledModule = .{};
+        defer code.deinit(a);
+        const initial = try a.alloc(u8, 16404);
+        code.globals = initial;
+        code.globals_alignment = 4096;
+        @memset(initial, 0);
+        @memcpy(initial[16400..], "data");
+        try code.words.appendSlice(a, &.{ 0, 0, 0, 0, 0xd65f03c0, 0x12345678 });
+        code.code_words = 5;
+        try code.fn_byte_offsets.append(a, 0);
+        try code.global_patches.append(a, .{ .word_idx = 0, .offset = 16400, .rd = 0 });
+        if (got) try code.extern_syms.append(a, try a.dupe(u8, "exit"));
+        const image = try emitExecutable(a, &code, 0, "writable");
+        defer a.free(image);
+        const layout = try debugLayout(image);
+        const payload = image[layout.text_offset..];
+        try std.testing.expectEqual(20, layout.text_size);
+        try std.testing.expectEqual(0x12345678, std.mem.readInt(u32, payload[20..24], .little));
+        const header = std.mem.bytesToValue(m.mach_header_64, image[0..32]);
+        var cmds = try m.LoadCommandIterator.init(&header, image[32..]);
+        var found = false;
+        while (try cmds.next()) |cmd| {
+            if (cmd.hdr.cmd != .SEGMENT_64) continue;
+            const seg = cmd.cast(m.segment_command_64).?;
+            if (!std.mem.eql(u8, seg.segName(), "__DATA")) continue;
+            try std.testing.expect(seg.initprot.WRITE and !seg.initprot.EXEC);
+            const sections = cmd.getSections();
+            const data = sections[@intFromBool(got)];
+            try std.testing.expectEqualStrings("__data", data.sectName());
+            try std.testing.expectEqual(12, data.@"align");
+            try std.testing.expectEqual(0, data.addr % 4096);
+            try std.testing.expectEqual(seg.fileoff + @as(u64, if (got) wire.PAGE_SIZE else 0), data.offset);
+            try std.testing.expect(data.offset + data.size <= seg.fileoff + seg.filesize);
+            try std.testing.expectEqualSlices(u8, initial, image[data.offset..][0..data.size]);
+            const bss = sections[sections.len - 1];
+            try std.testing.expect(bss.isZerofill() and bss.addr == seg.vmaddr + seg.filesize);
+            const adrp = std.mem.readInt(u32, payload[0..4], .little);
+            const add = std.mem.readInt(u32, payload[4..8], .little);
+            const pages = ((adrp >> 5) & 0x7ffff) << 2 | ((adrp >> 29) & 3);
+            const target = layout.text_addr + (@as(u64, pages) << 12) + ((add >> 10) & 4095);
+            try std.testing.expectEqual(data.addr + 16400, target);
+            found = true;
+        }
+        try std.testing.expect(found);
+        for ([_]u32{ 0, 3, 8192 }) |invalid| {
+            code.globals_alignment = invalid;
+            try std.testing.expectError(error.InvalidGlobalAlignment, emitExecutable(a, &code, 0, "writable"));
+        }
+    }
 }

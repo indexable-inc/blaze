@@ -193,6 +193,7 @@ pub const JitError = X86.Error || error{
     UnsupportedPlatform,
     TimerFailed,
     EmptyImage,
+    InvalidGlobalAlignment,
     UnresolvedExternSymbol,
     FnOutOfBounds,
     OutOfMemory,
@@ -213,6 +214,7 @@ pub const JitArena = struct {
 
     mem: executable.Pages,
     globals: []u8,
+    globals_alignment: std.mem.Alignment,
     fn_byte_offsets: []u32,
     code_bytes: usize,
     allocator: Allocator,
@@ -274,10 +276,9 @@ pub const JitArena = struct {
         errdefer allocator.free(offsets);
 
         var size: usize = if (lazy) |l| l.global_size else 256;
-        if (x86) size = @max(size, compiled.globals.len);
-        if (!x86 and @hasField(CompiledModule, "globals_size")) {
-            size = @max(size, @as(usize, compiled.globals_size));
-        }
+        const tail: usize = if (lazy != null) 64 else 0;
+        size = @max(size, std.math.add(usize, compiled.globals.len, tail) catch return error.OutOfMemory);
+        if (!ssa.Module.validGlobalAlignment(compiled.globals_alignment)) return error.InvalidGlobalAlignment;
         const gp_list: []const @import("common.zig").GlobalPatch = compiled.global_patches.items;
         const ep_list: []const @import("common.zig").ExternPatch = compiled.extern_patches.items;
         const names: []const []u8 = compiled.extern_syms.items;
@@ -294,10 +295,12 @@ pub const JitArena = struct {
             size = @max(size, needed);
         }
         size = (std.math.add(usize, size, 15) catch return error.OutOfMemory) & ~@as(usize, 15);
-        const globals = try allocator.alloc(u8, size);
-        errdefer allocator.free(globals);
-        @memset(globals, 0);
-        if (x86) @memcpy(globals[0..compiled.globals.len], compiled.globals);
+        const alignment = std.mem.Alignment.fromByteUnits(@max(16, compiled.globals_alignment));
+        const storage = allocator.rawAlloc(size, alignment, @returnAddress()) orelse return error.OutOfMemory;
+        const globals = storage[0..size];
+        errdefer allocator.rawFree(globals, alignment, @returnAddress());
+        @memcpy(globals[0..compiled.globals.len], compiled.globals);
+        @memset(globals[compiled.globals.len..], 0);
 
         // Resolve before disabling write protection so lookup failures never leave JIT pages writable.
         const addresses = try allocator.alloc(usize, names.len);
@@ -328,6 +331,7 @@ pub const JitArena = struct {
             .symbols = .{ .base = @intFromPtr(mem.ptr), .len = code_len, .offsets = offsets, .functions = if (module) |m| m.functions.items else &.{} },
             .mem = mem,
             .globals = globals,
+            .globals_alignment = alignment,
             .fn_byte_offsets = offsets,
             .code_bytes = code_len,
             .allocator = allocator,
@@ -336,7 +340,7 @@ pub const JitArena = struct {
 
     pub fn deinit(self: *JitArena) void {
         if (supported) std.heap.PageAllocator.unmap(self.mem);
-        self.allocator.free(self.globals);
+        if (self.globals.len != 0) self.allocator.rawFree(self.globals, self.globals_alignment, @returnAddress());
         self.allocator.free(self.fn_byte_offsets);
         self.mem = &.{};
         self.globals = &.{};
@@ -489,7 +493,8 @@ pub const Lazy = struct {
     module: *const ssa.Module,
     slots: std.ArrayList(*Slot) = .empty,
     // Runtime helpers can be discovered after globals have escaped.
-    global_size: usize = @import("../sema/runtime_helpers/common.zig").ALLOC_BUMP_END_OFF + 64,
+    global_size: usize = ssa.Module.runtime_globals_size,
+    initial_globals_len: usize = 0,
     mem: []u8 = &.{},
     globals: []u8 = &.{},
     externs: []usize = &.{},
@@ -510,10 +515,12 @@ pub const Lazy = struct {
         if (!supported_host) return error.UnsupportedPlatform;
         const n = m.functions.items.len;
         if (n > data_base / stride) return error.BranchOutOfRange;
-        self.* = .{ .allocator = a, .module = m, .cursor = n * stride };
+        comptime std.debug.assert(ssa.Module.runtime_globals_size >= @import("../sema/runtime_helpers/common.zig").ALLOC_BUMP_END_OFF + 64);
+        self.* = .{ .allocator = a, .module = m, .cursor = n * stride, .initial_globals_len = m.globals.items.len };
         errdefer self.deinit();
         var out: CompiledModule = .{ .code_words = @intCast(self.cursor / 4) };
         errdefer out.deinit(a);
+        try out.copyGlobals(a, m);
         try out.words.resize(a, self.cursor / 4);
         for (m.functions.items, 0..) |_, i| {
             const off = i * stride;
@@ -540,6 +547,8 @@ pub const Lazy = struct {
 
     fn syncModule(self: *Lazy) !void {
         const m = self.module;
+        // Published global pointers prevent moving this allocation.
+        if (m.globals.items.len != self.initial_globals_len) return error.LateGlobalInitializer;
         while (self.slots.items.len < m.functions.items.len) {
             if (self.cursor + stride > data_base) return error.BranchOutOfRange;
             const slot = try self.newSlot(self.cursor);

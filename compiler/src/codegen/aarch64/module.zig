@@ -195,6 +195,7 @@ fn emit(comptime fused: bool, comptime ipra: bool, allocator: Allocator, module:
     var out: CompiledModule = .{};
     errdefer out.deinit(allocator);
 
+    try out.copyGlobals(allocator, module);
     try out.extern_syms.ensureTotalCapacity(allocator, module.extern_syms.items.len);
     for (module.extern_syms.items) |sym| {
         out.extern_syms.appendAssumeCapacity(try allocator.dupe(u8, sym));
