@@ -25,7 +25,12 @@ const Symbol = ids.Symbol;
 const Str = []const u8;
 pub const Symbols = tt.Symbols;
 pub const Dependency = struct { name: Str, crate: *const Crate };
-pub const Proc = struct { call: Place, tokens: Tokens };
+pub const Proc = struct {
+    call: Place,
+    tokens: Tokens,
+    /// Non-null for additive derive outputs. Symbols belong to this session.
+    derive_helpers: ?[]const Symbol = null,
+};
 pub const Options = struct {
     symbols: *Symbols,
     file: Str,
@@ -65,7 +70,7 @@ pub const Crate = struct {
     builtins: builtin.State = .{},
     direct: Map(ids.Span, Def) = .empty,
     outputs: Map(Place, Place) = .empty,
-    provided: Map(Place, Tokens) = .empty,
+    provided: Map(Place, *const Proc) = .empty,
     inactive: Map(Place, void) = .empty,
     params: Map(Key, Def) = .empty,
     owners: defs.Places = .{},
@@ -192,7 +197,7 @@ pub const Crate = struct {
         return c.issues.items;
     }
     pub fn proc(c: *const Crate, p: Place) ?Tokens {
-        return c.provided.get(p);
+        return (c.provided.get(p) orelse return null).tokens;
     }
     pub fn active(c: *const Crate, p: Place) bool {
         return !c.inactive.contains(p);
@@ -432,7 +437,7 @@ pub fn build(a: A, o: Options) !Crate {
         try c.borrow(other);
         try c.table.external(try c.intern(dep.name), other.table.root);
     }
-    for (o.outputs) |out| try c.provided.put(a, out.call, out.tokens);
+    for (o.outputs) |*out| try c.provided.put(a, out.call, out);
     const src = try o.read(a, o.file);
     const v = try tt.lex(a, o.symbols, src, o.edition);
     const p = try c.parse(v, src, .{ .file = o.file }, .file);
