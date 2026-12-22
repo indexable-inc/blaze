@@ -312,7 +312,7 @@ fn Audit(comptime Pass: type) type {
                             try s.to(target);
                         }
                     },
-                    .return_ => try s.end(),
+                    .return_, .canceled => try s.end(),
                     .unwind_resume => try s.end(),
                     .unwind_terminate, .unreachable_ => {},
                     .yield => |x| {

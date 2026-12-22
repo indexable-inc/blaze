@@ -6,10 +6,17 @@
 //! rung: ok, gap (we say we do not support it) or wrong (we report an error, or broke our own rule).
 //! --rung stops there, into ladder-300.flow.ledger: `tools/fast.sh ladder --score --rung=flow` after an edit.
 //! Saved to --ledger=FILE, or ~/.blaze/ladder-{300,5000}.ledger beside the one it replaces.
+//! --since=LEDGER scores only the crates that LEDGER has something against and a tenth of the others, in turn.
+//! The rest is skipped: it keeps an age in the new ledger and counts as nothing.
+//! --seconds=20: a crate that takes more processor time is `gap time`. One that crashes the scorer is `wrong crash`.
 //! zig build ladder -- --compare OLD NEW
 //! What was ok in ledger OLD and is not in NEW, by cause, with places. Exit 1 when there is any.
 //! zig build ladder -- --plan LEDGER [--top=12]
 //! Which causes to fix together, best first, for the most crates that then compile whole. See plan.zig.
+//! zig build ladder -- --blockers LEDGER --rung=R [--top=3]
+//! What stops the library on one rung, by cause, each with its first places. See blockers.zig.
+//! zig build ladder -- --slow LEDGER [--top=20]
+//! The crates and the functions that took the most instructions. See slow.zig.
 //! zig build ladder -- RUSTC/tests/ui --rung=reject [--ledger=FILE]
 //! Programs that rustc refuses: refused with the same code and line, or accepted. See reject.zig.
 //! zig build host-scripts && zig-out/bin/blaze-ladder-dev --scripts ~/.blaze/corpus [--all]
@@ -129,8 +136,16 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
     var all = false;
     var explicit_rung = false;
     var build_scripts = false;
+    var ready = false;
     var compare = false;
     var plan = false;
+    var slow = false;
+    var blockers = false;
+    var top: ?usize = null;
+    var since: ?[]const u8 = null;
+    var seconds: ?u32 = null;
+    var part: ?[]const u8 = null;
+    var part_stage: @import("names.zig").Stage = .score;
     var rows = false;
     var output: ?[]const u8 = null;
     for (args) |arg| {
@@ -145,6 +160,18 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
             compare = true;
         } else if (std.mem.eql(u8, arg, "--plan")) {
             plan = true;
+        } else if (std.mem.eql(u8, arg, "--blockers")) {
+            blockers = true;
+        } else if (std.mem.eql(u8, arg, "--slow")) {
+            slow = true;
+        } else if (std.mem.startsWith(u8, arg, "--since=")) {
+            since = arg["--since=".len..];
+        } else if (std.mem.startsWith(u8, arg, "--seconds=")) {
+            seconds = try std.fmt.parseInt(u32, arg["--seconds=".len..], 10);
+        } else if (std.mem.startsWith(u8, arg, "--part=")) {
+            part = arg["--part=".len..];
+        } else if (std.mem.startsWith(u8, arg, "--stage=")) {
+            part_stage = std.meta.stringToEnum(@import("names.zig").Stage, arg["--stage=".len..]) orelse return error.UnknownRung;
         } else if (std.mem.eql(u8, arg, "--rows")) {
             rows = true;
         } else if (std.mem.eql(u8, arg, "--all")) {
@@ -153,6 +180,8 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
             fetch = true;
         } else if (std.mem.eql(u8, arg, "--scripts")) {
             build_scripts = true;
+        } else if (std.mem.eql(u8, arg, "--ready")) {
+            ready = true;
         } else if (std.mem.startsWith(u8, arg, "--names-root=")) {
             opts.names_root = arg["--names-root=".len..];
         } else if (std.mem.startsWith(u8, arg, "--host-worker=")) {
@@ -164,7 +193,7 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
         } else if (std.mem.eql(u8, arg, "--unlocked")) {
             opts.unlocked = true;
         } else if (std.mem.startsWith(u8, arg, "--top=")) {
-            opts.top = try std.fmt.parseInt(usize, arg["--top=".len..], 10);
+            top = try std.fmt.parseInt(usize, arg["--top=".len..], 10);
         } else if (std.mem.eql(u8, arg, "--failures")) {
             opts.failures = true;
         } else if (std.mem.eql(u8, arg, "--all-files")) {
@@ -175,6 +204,18 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
             return error.UnknownFlag;
         } else try roots.append(a, arg);
     }
+    opts.top = top orelse opts.top;
+    // Only score.zig passes this, to a process of its own.
+    if (part) |dir| return @import("names.zig").work(a, io, try @import("../project/files.zig").corpus(a), dir, opts.jobs, part_stage);
+    if (blockers) {
+        if (score or !explicit_rung or roots.items.len != 1) return error.ExpectedOneLedgerAndRung;
+        return @import("blockers.zig").run(a, io, roots.items[0], opts.rung, top orelse 3, w);
+    }
+    if (slow) {
+        if (score or compare or plan or roots.items.len != 1) return error.ExpectedOneLedger;
+        return @import("slow.zig").run(a, io, roots.items[0], top orelse 20, w);
+    }
+    if ((since != null or seconds != null) and !score) return error.PartialRequiresScore;
     if (compare) {
         if (score or roots.items.len != 2) return error.ExpectedTwoLedgers;
         return @import("compare.zig").run(a, io, roots.items[0], roots.items[1], w);
@@ -198,7 +239,11 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
             .code => .code,
             .lex, .syntax, .graph, .run, .reject => return error.RungHasNoScore,
         };
-        return @import("score.zig").run(a, io, if (all) 5000 else 300, if (opts.jobs == 0) 4 else opts.jobs, stage, output, w);
+        return @import("score.zig").run(a, io, .{ .limit = if (all) 5000 else 300, .jobs = if (opts.jobs == 0) 4 else opts.jobs, .stage = stage, .output = output, .since = since, .seconds = seconds orelse 20 }, w);
+    }
+    if (ready) {
+        if (roots.items.len != 1) return error.ExpectedOneCorpus;
+        return @import("scripts.zig").finished(a, io, roots.items[0], if (all) 5000 else 300, w);
     }
     if (build_scripts) {
         if (roots.items.len != 1) return error.ExpectedOneCorpus;
@@ -443,6 +488,9 @@ test {
     _ = @import("compare.zig");
     _ = @import("rows.zig");
     _ = @import("plan.zig");
+    _ = @import("parts.zig");
+    _ = @import("slow.zig");
+    _ = @import("blockers.zig");
     _ = @import("reject.zig");
     _ = @import("items.zig");
 }

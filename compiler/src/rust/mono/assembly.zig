@@ -203,7 +203,7 @@ pub const Globals = struct {
 
     /// Reads the text of one item. No linker sees it, so anything but functions is refused.
     pub fn add(self: *Globals, queue: anytype, d: ids.Def) !void {
-        const body = try queue.graph(.{ .def = d, .args = T.no_args });
+        const body = &(try queue.graph(.{ .def = d, .args = T.no_args })).body;
         if (body.asms.len != 1) return error.InvalidAsm;
         const b = try plain(queue, queue.a, body.asms[0], T.no_args, true);
         const n: u32 = @intCast(self.blocks.items.len);
