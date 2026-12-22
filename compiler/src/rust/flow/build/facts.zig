@@ -9,7 +9,9 @@ const g = @import("../graph.zig");
 const linear = @import("../../ext/effects/linear.zig");
 pub const Behavior = enum { copy, move, drop };
 pub const Variant = struct { def: ids.Def, tag: ?ty.Ty, elems: ty.List };
-const Constructor = struct { index: u32, count: usize, owner: ids.Def };
+/// `bare`: every field of the type is a parameter itself or mentions none, so
+/// the type is covariant.
+const Constructor = struct { index: u32, count: usize, owner: ids.Def, bare: bool };
 pub const Destructors = std.AutoHashMapUnmanaged(ty.Ty, void);
 pub const Facts = struct {
     pub const Linear = linear.Facts;
@@ -277,8 +279,15 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
         if ((try indexed.getOrPut(a, owner)).found_existing) continue;
         const info = try q.adt(owner);
         if (info.kind == .union_) return error.GapUnionConstruction;
+        const bare = for (info.variants) |v| {
+            const plain = for (v.fields) |field| {
+                const f = try q.typeOf(field);
+                if (ts.flags(f).has_param and ts.tag(f) != .param) break false;
+            } else true;
+            if (!plain) break false;
+        } else true;
         for (info.variants, 0..) |v, n| {
-            const entry: Constructor = .{ .index = @intCast(n), .count = v.fields.len, .owner = owner };
+            const entry: Constructor = .{ .index = @intCast(n), .count = v.fields.len, .owner = owner, .bare = bare };
             try facts.constructors.put(a, v.def, entry);
             if (v.constructor) |ctor| try facts.constructors.put(a, ctor, entry);
             if (v.shape == .record) for (v.fields, 0..) |field, j| {

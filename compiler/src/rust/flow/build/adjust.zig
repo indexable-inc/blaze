@@ -193,7 +193,7 @@ pub const Annotations = struct {
 
     pub fn collect(self: *Annotations, s: anytype) !void {
         for (s.t.annotations) |ann| {
-            if (!s.ts.flags(ann.ty).has_region) continue;
+            if (!s.ts.flags(ann.ty).has_region or unconstrained(s, ann)) continue;
             if (s.t.closures.len != 0 or ann.on != .pat) return error.GapRegionAnnotation;
             const t = s.ts.get(ann.ty);
             if (t != .ref or s.ts.flags(t.ref.ty).has_region) return error.GapNestedAnnotation;
@@ -202,6 +202,18 @@ pub const Annotations = struct {
             try self.patterns.put(s.a, p, @intCast(self.types.items.len));
             try self.types.append(s.a, ann.ty);
         }
+    }
+
+    /// `None::<&'static T>` holds no reference, and a covariant `'static`
+    /// argument fits every region: nothing is left to check.
+    fn unconstrained(s: anytype, ann: anytype) bool {
+        if (ann.on != .expr) return false;
+        const i = @backingInt(ann.on.expr);
+        const t = s.ts.get(ann.ty);
+        if (t != .ref or t.ref.region != ty.Term.re_static or s.ts.flags(t.ref.ty).has_region) return false;
+        if (s.h.exprs[i] != .path or s.t.resolution[i] != .item) return false;
+        const ctor = s.facts.constructors.get(s.t.resolution[i].item.def) orelse return false;
+        return ctor.count == 0 and ctor.bare;
     }
 };
 
