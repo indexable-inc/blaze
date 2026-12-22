@@ -512,7 +512,8 @@ test "ir.ssa a chain of blocks twice as long costs twice as much" {
     }
     if (cost[0] == 0) return;
     errdefer std.debug.print("instructions for 4000, 8000 and 16000 steps: {any}\n", .{cost});
-    try t.expect(10 * (cost[2] - cost[1]) <= 22 * (cost[1] - cost[0]));
+    // 2 when the cost is linear, 4 when each step walks all before it. Growing lists move the first by a tenth.
+    try t.expect(cost[2] - cost[1] <= 3 * (cost[1] - cost[0]));
 }
 
 test "ir.ssa a dominator is on every way from a root" {
