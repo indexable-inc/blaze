@@ -1481,4 +1481,9 @@ test "rust.body what a value's own parts say comes before what a bound in scope 
     record.row("fn f<T>(v:T)->T where R<T>:It<I=T>{k(R{a:v,b:loop{}})}", null);
     record.row("fn f<T>(v:T)->bool where R<T>:It{k(R{a:1u8,b:2})}", .mismatched_types);
     try record.end();
+    var result: Table = .{ .after = base ++ "impl u8{fn n(self)->u8{self}} fn fold<B,F:FnMut(B,bool)->B>(b:B,f:F)->B{b}" };
+    result.row("fn f()->u8{fold(0,|n,c|->u8{n.n()})}", null);
+    result.row("fn f()->u8{fold((0,true),|(n,b),c|->(u8,bool){(n.n(),b)}).0}", null);
+    result.row("fn f(){fold(true,|n,c|->u8{1});}", true);
+    try result.end();
 }
