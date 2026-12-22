@@ -300,6 +300,9 @@ test "rust.flow loans through calls, aggregates and stores" {
         .{ "fn f<'a,'b>(x:&'a V<'b>)->i32 {let c=move|| *x.x; c()} struct V<'a>{x:&'a i32}", 0 },
         .{ "fn f(w:&mut W<'_>) {keep(w.b)} struct W<'b>{b:&'b mut (dyn P+'b)} trait P{} fn keep(_:&mut dyn P){}", 0 },
         .{ "fn f<'a>(x:*mut (dyn P+'a))->*const (dyn P+'a) {x as _} trait P{}", 0 },
+        .{ "fn f<'a>(x:&'a u8) {let y:Wf<&'static u8>=mk();} struct Wf<T:Get<X=&'static u8>>(T); trait Get{type X;} impl<'a> Get for &'a u8{type X=&'a u8;} fn mk<T>()->T{loop{}}", 0 },
+        .{ "fn f<'a>(x:&'a u8) {let y:Own<&'a &'static u8>=mk();} struct Own<T>(T); fn mk<T>()->T{loop{}}", 0 },
+        .{ "fn f<'a>(x:&'a u8) {let y:Wf<&u8>=mk();} struct Wf<T:Get<X=&'static u8>>(T); trait Get{type X;} impl<'a> Get for &'a u8{type X=&'a u8;} fn mk<T>()->T{loop{}}", 0 },
         .{ "fn f(x:&(dyn P+'static)) {x.put();} trait P{} impl dyn P{fn put(&self){}}", 0 },
     });
     try sources(false, [_]struct { enum { refused }, []const u8, u16 }{
@@ -312,6 +315,10 @@ test "rust.flow loans through calls, aggregates and stores" {
         .{ .refused, "fn f<'a,'b>(x:&'a mut (dyn P+'b))->&'a mut (dyn P+'static) {x} trait P{}", 1 },
         .{ .refused, "fn f<'a,'b>(x:&'a mut &'b mut (dyn P+'static))->&'a mut &'b mut (dyn P+'b) {x} trait P{}", 1 },
         .{ .refused, "fn f<'a>(x:*mut (dyn P+'a))->*const (dyn P+'static) {x as _} trait P{}", 1 },
+        .{ .refused, "fn f<'a>(x:&'a u8) {let y:Own<Wf<&'a u8>>=mk();} struct Own<T>(T); struct Wf<T:Get<X=&'static u8>>(T); trait Get{type X;} impl<'a> Get for &'a u8{type X=&'a u8;} fn mk<T>()->T{loop{}}", 1 },
+        .{ .refused, "fn f<'a>(x:&'a u8) {let y:&'static &'a u8=mk();} fn mk<T>()->T{loop{}}", 1 },
+        .{ .refused, "fn f<'a>(x:&'a u8) {let y:fn(Wf<&'a u8>)=mk();} struct Wf<T:Get<X=&'static u8>>(T); trait Get{type X;} impl<'a> Get for &'a u8{type X=&'a u8;} fn mk<T>()->T{loop{}}", 1 },
+        .{ .refused, "fn f<'a>(x:&'a u8) {let y:*const H<&'a u8>=mk();} struct H<T:'static>(T); fn mk<T>()->T{loop{}}", 1 },
         .{ .refused, "fn f(x:i32) {let y:V<'static>=V{x:&x}; y;} struct V<'a>{x:&'a i32}", 597 },
         .{ .refused, "fn f<'a,'b>(x:&'a i32,_:&'b i32) {let y:V<'b>=V{x}; y;} struct V<'a>{x:&'a i32}", 1 },
         .{ .refused, "fn f(x:i32) {let y:&&'static i32=&&x; y;}", 597 },
