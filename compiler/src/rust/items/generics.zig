@@ -368,8 +368,8 @@ fn Uses(comptime Q: type) type {
                 .ty_macro => self.expansion(n, pos),
                 .ty_path => |x| self.walk(x.path, pos),
                 .path => |x| {
-                    // A projection in an input type cannot constrain its arguments.
-                    if (pos == .input and x.qself != .none) return;
+                    // A projection in an input type, `Self::Item<'a>` too, cannot constrain its arguments.
+                    if (pos == .input and (x.qself != .none or (if (self.worker.path(self.owner, n)) |r| r.unresolved != 0 else false))) return;
                     self.walk(x.qself, pos);
                     const segments = self.t.list(x.segments);
                     if (pos == .header) self.elided +|= omitted(self.worker, self.owner, n);
@@ -427,4 +427,25 @@ test "rust.items omitted lifetime slots in nested impl paths" {
     try std.testing.expectEqual(0, q.types.get(self[0].term()).re_param.index);
     try std.testing.expectEqual(2, q.types.get(q.types.get(self[2].term()).ref.region).re_param.index);
     try std.testing.expectEqual(4, q.types.get(args[1].term()).re_param.index);
+}
+
+test "rust.items a lifetime that only a projection has is early, however the projection is written" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const fixture = @import("fixture.zig");
+    const symbols = try a.create(@import("../symbols.zig").Symbols);
+    try symbols.init(a);
+    const global = try a.create(ty.Global);
+    try global.init(a);
+    const crate = try fixture.parse(a, symbols,
+        \\trait F { type Out<'a>; fn short<'a>(x: Self::Out<'a>) -> Self::Out<'a>; fn long<'a>(x: <Self as F>::Out<'a>) -> &'a u8; fn plain<'a>(x: &'a u8, y: Self::Out<'a>) -> &'a u8; }
+    );
+    var db = try @import("mod.zig").Database(fixture.Crate).init(a, symbols, global, &.{&crate}, &.{crate.count()}, 1, null);
+    var q = db.worker(a, 0);
+    for ([_][]const u8{ "short", "long", "plain" }, [_]usize{ 1, 1, 0 }) |name, early| {
+        const g = try q.generics(crate.named(name));
+        try std.testing.expectEqual(early, g.own.len);
+        try std.testing.expectEqual(1 - early, g.late_regions);
+    }
 }
