@@ -293,7 +293,7 @@ const Walk = struct {
     fn enabled(w: *Walk, p: Place, l: tree.List) !bool {
         if (l.len == 0) return true;
         if (try @import("attrs.zig").read(w.c, p, l) != null) return true;
-        try w.c.inactive.put(w.a, p, {});
+        try w.c.inactive.put(w.c.a, p, {});
         return false;
     }
 
