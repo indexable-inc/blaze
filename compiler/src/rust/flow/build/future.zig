@@ -9,7 +9,7 @@ const ty = @import("../../types/ty.zig");
 const ids = @import("../../ids.zig");
 const A = std.mem.Allocator;
 const T = ty.Ty;
-const safe = @import("../../ext/safe/mod.zig");
+const safe = @import("../range/mod.zig");
 
 pub fn family(a: A, ts: ty.Types, q: anytype, cache: *flow.Cache, h: *const hir.Body, t: *const typed.Typed, declared: T, edition: ids.Edition, checks: bool, children: ?*std.ArrayList(g.Body), paid: ?*@import("../check/constrain.zig").Paid) anyerror!flow.Result {
     const record = t.closures[0];

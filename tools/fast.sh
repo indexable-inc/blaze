@@ -7,10 +7,8 @@
 # generation are skipped here, and the ladder's run rung has no target.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
-zig=$HOME/.local/zig-fast/zig
-want=$(shasum -a 256 "$root/tools/zig-fast/zig-0.17.1.patch" | cut -d' ' -f1)
-[ "$(cat "$HOME/.local/zig-fast/patch" 2>/dev/null)" = "$want" ] || {
-    echo "fast: this Mac has no matching fast Zig; build it once with tools/zig-fast/build.sh" >&2; exit 2; }
+zig=$HOME/.local/zig-fast/$(shasum -a 256 "$root/tools/zig-fast/zig-0.17.1.patch" | cut -c1-16)/zig
+[ -x "$zig" ] || { echo "fast: this Mac has no fast Zig for this checkout's patch; build it once with tools/zig-fast/build.sh" >&2; exit 2; }
 export ZIG_LIB_DIR=${ZIG_LIB_DIR:-$HOME/.local/zig/lib}
 what=${1:-}; [ $# -gt 0 ] && shift
 case $what in test | ladder) ;; *) sed -n 2,6p "$0" >&2; exit 2 ;; esac

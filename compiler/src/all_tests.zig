@@ -73,6 +73,7 @@ comptime {
     _ = @import("rust/body/check/associated.zig");
     _ = @import("rust/body/check/calls.zig");
     _ = @import("rust/body/check/coroutine.zig");
+    _ = @import("rust/body/check/integers.zig");
     _ = @import("rust/body/check/opaque.zig");
     _ = @import("rust/body/check/operator.zig");
     _ = @import("rust/body/check/ops.zig");
@@ -103,15 +104,8 @@ comptime {
     _ = @import("rust/code/values.zig");
     _ = @import("rust/code/virtual.zig");
     _ = @import("rust/code/wide.zig");
-    _ = @import("rust/ext/comptime/test.zig");
-    _ = @import("rust/ext/effects/linear_test.zig");
-    _ = @import("rust/ext/effects/test.zig");
-    _ = @import("rust/ext/safe/test.zig");
     _ = @import("rust/ext/types/edition.zig");
-    _ = @import("rust/ext/types/integers.zig");
     _ = @import("rust/ext/types/unions.zig");
-    _ = @import("rust/ext/types/unions_flow.zig");
-    _ = @import("rust/ext/types/widths.zig");
     _ = @import("rust/ext/types/witness.zig");
     _ = @import("rust/flow/build/adjust.zig");
     _ = @import("rust/flow/build/facts.zig");
@@ -126,6 +120,7 @@ comptime {
     _ = @import("rust/flow/drops/glue.zig");
     _ = @import("rust/flow/drops/mod.zig");
     _ = @import("rust/flow/test.zig");
+    _ = @import("rust/flow/unions.zig");
     _ = @import("rust/flow/validate.zig");
     _ = @import("rust/host/bridge.zig");
     _ = @import("rust/host/diagnostics.zig");
@@ -143,7 +138,6 @@ comptime {
     _ = @import("rust/host/text.zig");
     _ = @import("rust/ids.zig");
     _ = @import("rust/intern.zig");
-    _ = @import("rust/items/cache.zig");
     _ = @import("rust/items/check.zig");
     _ = @import("rust/items/generics.zig");
     _ = @import("rust/items/index.zig");
@@ -154,6 +148,7 @@ comptime {
     _ = @import("rust/layout/mod.zig");
     _ = @import("rust/layout/query.zig");
     _ = @import("rust/layout/variants.zig");
+    _ = @import("rust/layout/widths.zig");
     _ = @import("rust/map.zig");
     _ = @import("rust/mod.zig");
     _ = @import("rust/mono/dispatch.zig");
@@ -206,6 +201,12 @@ comptime {
     _ = @import("rust/syntax/source.zig");
     _ = @import("rust/syntax/tree.zig");
     _ = @import("rust/syntax/types.zig");
+    _ = @import("rust/tests/comptime.zig");
+    _ = @import("rust/tests/effects.zig");
+    _ = @import("rust/tests/linear.zig");
+    _ = @import("rust/tests/safe.zig");
+    _ = @import("rust/tests/solve.zig");
+    _ = @import("rust/types/cache.zig");
     _ = @import("rust/types/fold.zig");
     _ = @import("rust/types/infer.zig");
     _ = @import("rust/types/match.zig");
@@ -217,7 +218,6 @@ comptime {
     _ = @import("rust/types/solve/constant.zig");
     _ = @import("rust/types/solve/integer.zig");
     _ = @import("rust/types/solve/root.zig");
-    _ = @import("rust/types/solve/source_test.zig");
     _ = @import("rust/types/solve/world.zig");
     _ = @import("rust/types/ty.zig");
     _ = @import("store/bundle.zig");
