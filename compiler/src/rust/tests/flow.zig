@@ -829,6 +829,7 @@ test "rust.flow typed bodies including 4711 continue and 4498 impl outlives" {
 // The leading space keeps rows with library features from the oracle.
 test "rust.flow a loan holds while a live local has it" {
     const items = " struct N(i32); impl N{fn put(&mut self,n:i32)->i32{self.0=n;n} fn get(&self)->i32{self.0} fn copy(&mut self,n:&i32)->i32{*n}} fn made<T>(_:T)->K<T>{loop{}} struct K<T>(*mut T);";
+    const owned = " trait O{type Owned;} struct W<T>(T); struct Own<T>(T,Z); struct Z; impl D for Z{fn release(&mut self){}} impl<T> O for W<T>{type Owned=Own<T>;} enum Cw<'b,B:O>{B(&'b B),O(B::Owned)} fn own<'b,T>(x:T)->Cw<'b,W<T>>{Cw::O(Own(x,Z))}";
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f()->i32 {let mut x=4; let r=&x; x=7; *r}", 506 },
         .{ "fn f(mut x:N)->i32 {x.put(x.get())} struct N(i32); impl N{fn put(&mut self,n:i32)->i32{self.0=n;n} fn get(&self)->i32{self.0}}", 0 },
@@ -842,6 +843,9 @@ test "rust.flow a loan holds while a live local has it" {
         .{ "fn f(mut x:i32)->i32 {let g=G(&mut x); take(g); x=1; x} struct G<'a>(&'a mut i32); impl<'a> D for G<'a>{fn release(&mut self){}} fn take(_:G){}", 0 },
         .{ " fn f(mut x:i32)->i32 {let k=made(&mut x); x=1; x} impl<T> D for K<T>{fn release(&mut self){}}" ++ items, 506 },
         .{ " fn f(mut x:i32)->i32 {let k=made(&mut x); x=1; x} unsafe impl<#[may_dangle] T> D for K<T>{fn release(&mut self){}}" ++ items, 0 },
+        // What it owns can be named by an alias of its arguments.
+        .{ " fn f(mut x:i32)->i32 {let c=own(&x); x=1; x}" ++ owned, 0 },
+        .{ " fn f(mut x:i32)->i32 {let c=own(E(&x)); x=1; x} struct E<'a>(&'a i32); impl<'a> D for E<'a>{fn release(&mut self){}}" ++ owned, 506 },
         // Parts of a slice, and fields of elements.
         .{ "fn f(x:&mut [i32])->i32 {match x {[a,..,b]=>{*a=1; *b=2; *a+*b},_=>0}}", 0 },
         .{ "fn f(x:&mut [i32])->i32 {match x {[a,r @ ..]=>{r[0]=1; *a=2; *a},_=>0}}", 0 },

@@ -320,7 +320,7 @@ pub fn Constraints(comptime Q: type) type {
         };
 
         /// A body type gets new nodes. A declared one keeps what it names.
-        fn land(s: *S, t: T, erased: Erased) !T {
+        pub fn land(s: *S, t: T, erased: Erased) !T {
             var w: Land = .{ .s = s, .erased = erased };
             return w.visit(t);
         }
