@@ -309,7 +309,9 @@ test "rust.mono reachable function items share dense ids and ignore dead bodies"
         out = .{};
     }
     try single(arena.allocator(), mono.mutable_fixture, null, &out);
-    try std.testing.expectEqual(2, out.entry);
+    // The initial value is data, so nothing runs before `main`.
+    try std.testing.expectEqual(0, out.entry);
+    try std.testing.expectEqual(37, std.mem.readInt(i32, out.module.globals.items[out.module.globals.items.len - 4 ..][0..4], .little));
     out = .{};
     try single(arena.allocator(), mono.closure_fixture, null, &out);
     try std.testing.expectEqual(2, out.module.functions.items.len);
@@ -373,6 +375,52 @@ test "rust.mono recursion, repeated demands, scalar data and named failures" {
     defer arena.deinit();
     var out: Product = .{};
     try t.expectError(error.GapStartRuntime, single(arena.allocator(), "fn main() {}", null, &out));
+}
+
+test "rust.mono constants and statics keep their memory from evaluation to native code" {
+    if (@import("builtin").os.tag != .macos or @import("builtin").cpu.arch != .aarch64) return error.SkipZigTest;
+    const t = std.testing;
+    const head =
+        \\#![feature(no_core,lang_items)]
+        \\#![no_core]
+        \\#![no_main]
+        \\#[lang="pointee_sized"] pub trait PointeeSized {}
+        \\#[lang="meta_sized"] pub trait MetaSized: PointeeSized {}
+        \\#[lang="sized"] pub trait Sized: MetaSized {}
+        \\#[lang="copy"] trait Copy {} impl Copy for i32 {} impl Copy for u8 {} impl Copy for u16 {} impl<T> Copy for &T {}
+        \\#[lang="freeze"] unsafe auto trait Freeze {} #[lang="sync"] unsafe auto trait Sync {} #[lang="drop"] trait Drop { fn drop(&mut self); }
+        \\#[lang="panic_bounds_check"] fn failed(_: usize, _: usize) -> ! { loop {} }
+        \\#[lang="unsafe_cell"] struct Cell<T>{v:T}
+        \\struct Point { a: u8, b: i32, c: [u16; 3] } impl Copy for Point {}
+        \\enum Mode { Off, Level(i32), Pair(u8, i32) } impl Copy for Mode {}
+        \\const fn point(b: i32) -> Point { Point { a: 3, b, c: [4, 5, 6] } }
+        \\const fn read(m: Mode) -> i32 { match m { Mode::Off => 1, Mode::Level(n) => n, Mode::Pair(a, b) => a as i32 + b } }
+        \\#[unsafe(no_mangle)] pub extern "C" fn main() -> i32 { run() }
+        \\
+    ;
+    for ([_]struct { S, i32 }{
+        .{ "const P: Point = point(70000); fn run() -> i32 { P.b + P.a as i32 + P.c[2] as i32 }", 70009 },
+        .{ "const P: Point = point(8); const Q: Point = P; fn b(p: Point) -> i32 { p.b } fn run() -> i32 { b(Q) + read(M) + read(N) } const M: Mode = Mode::Level(16); const N: Mode = Mode::Pair(2, 30);", 56 },
+        .{ "const D: &[u8; 4] = &[7, 8, 9, 10]; const X: i32 = D[3] as i32; fn run() -> i32 { X * 100 + D[1] as i32 }", 1008 },
+        .{ "const P: &Point = &Q; static Q: Point = point(44); fn run() -> i32 { P.b + P.c[0] as i32 }", 48 },
+        .{ "static A: i32 = 5; static B: i32 = 6; static T: (&i32, &i32) = (&B, &A); fn run() -> i32 { *T.0 * 10 + *T.1 }", 65 },
+        .{ "static A: i32 = 5; static T: &i32 = &A; const C: &i32 = &A; fn run() -> i32 { *T * 10 + *C }", 55 },
+        .{ "static A: Cell<i32> = Cell { v: 5 }; fn run() -> i32 { let p = &A.v as *const i32 as *mut i32; unsafe { *p = 9; } A.v }", 9 },
+        .{ "static mut A: (i32, i32) = (5, 6); fn run() -> i32 { unsafe { A.1 = 9; A.0 * 10 + A.1 } }", 59 },
+        .{ "struct W<const M: Mode>; impl<const M: Mode> W<M> { fn get(&self) -> i32 { read(M) } } const L: Mode = Mode::Level(16); fn run() -> i32 { W::<L>.get() * 100 + W::<{ Mode::Pair(1, 2) }>.get() }", 1603 },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var out: Product = .{};
+        errdefer std.debug.print("case {s} fault {?s}\n", .{ case[0], out.fault });
+        try single(a, try std.mem.concat(a, u8, &.{ head, case[0] }), null, &out);
+        var code = try @import("../../codegen/aarch64.zig").compileForTest(a, &out.module);
+        var image = try @import("../../codegen/jit.zig").JitArena.load(a, &code);
+        defer image.deinit();
+        const run = try image.getFn(*const fn () callconv(.c) i32, out.entry);
+        try t.expectEqual(case[1], run());
+    }
 }
 
 test "rust.mono test roots use collected attributes and ignore unrelated functions" {
@@ -460,7 +508,7 @@ pub fn tests(self: anytype, root: anytype, workers: ?*work.WorkPool) !void {
     var b = try ssa.SsaBuilder.init(self.a, "", &.{}, .u64);
     defer b.deinit();
     b.switchToBlock(try b.createBlock());
-    try self.globals.initialize(&b);
+    try self.pool.initialize(&b);
     for (entries.items) |id| _ = try b.call(id, .void, &.{});
     try b.ret(try b.constU64(0));
     self.out.entry = try self.out.module.addFunction(self.a, try b.finish());

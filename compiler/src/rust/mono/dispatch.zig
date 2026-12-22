@@ -312,6 +312,9 @@ pub const Family = struct {
                     info.offsets = offsets;
                     try self.positions.put(a, closure_ty, positions);
                     try queue.records.put(a, record, .{ .fields = physical_types, .info = info, .c = false });
+                    // The item database has no such record: a pointer to one asks for its layout too.
+                    try queue.layout.answers.put(queue.layout.arena, record, info);
+                    try queue.layout.tails.put(queue.layout.arena, record, .none);
                     break :blk record;
                 },
             };
@@ -397,73 +400,6 @@ pub const Family = struct {
 
 const Def = rust.ids.Def;
 const Item = @FieldType(@FieldType(g.Constant, "value"), "item");
-
-pub const Promotions = struct {
-    ids: std.AutoHashMapUnmanaged(Item, Def) = .empty,
-
-    pub fn put(self: *Promotions, q: anytype, body: g.Body, ref: T, item: Item, args: T) anyerror!Def {
-        var key = item;
-        key.args = args;
-        if (self.ids.get(key)) |id| return id;
-        const index = key.promoted orelse return error.InvalidPromotion;
-        if (index >= body.promoted.len or key.def != body.owner) return error.InvalidPromotion;
-        const b = body.promoted[index];
-        if (b.blocks.len != 1 or b.blocks[0].terminator != .return_ or b.statements.len != 2 or b.locals.len != 2) return error.GapPromotionBody;
-        const init = b.statements[0];
-        const ret = b.statements[1];
-        if (init != .assign or ret != .assign or ret.assign.value != .ref or ret.assign.place.local != .ret or ret.assign.place.path.len != 0) return error.GapPromotionBody;
-        const borrow = ret.assign.value.ref;
-        if (borrow.kind != .shared or borrow.place.path.len != 0 or @backingInt(borrow.place.local) != 1 or !std.meta.eql(borrow.place, init.assign.place)) return error.GapPromotionBody;
-        const ty = try q.represent(b.locals[1].ty, args);
-        if (q.ts.tag(ref) != .ref or q.ts.get(ref).ref.ty != ty) return error.InvalidPromotion;
-        const info = try q.layout.get(ty);
-        if (info.metadata != .none or info.size > std.math.maxInt(u32)) return error.GapPromotionLayout;
-        const bytes = try q.scratch.alloc(u8, @intCast(info.size));
-        defer q.scratch.free(bytes);
-        @memset(bytes, 0);
-        switch (init.assign.value) {
-            .use => |op| try write(q, op, bytes, ty),
-            .aggregate => |ag| {
-                const fields = try rust.code.range(g.Operand, b.operands, ag.fields);
-                switch (q.ts.get(ty)) {
-                    .array => |array| {
-                        const stride = (try q.layout.get(array.elem)).size;
-                        if (ag.kind != .array or @as(u128, stride) * fields.len != bytes.len) return error.InvalidPromotion;
-                        for (fields, 0..) |op, i| try write(q, op, bytes[i * stride ..][0..stride], array.elem);
-                    },
-                    .tuple => |tuple| {
-                        const elems = q.ts.items(tuple.elems);
-                        if (ag.kind != .tuple or elems.len != fields.len or info.offsets.len != fields.len) return error.InvalidPromotion;
-                        for (elems, fields, info.offsets) |elem, op, off| {
-                            const len = (try q.layout.get(elem.term())).size;
-                            if (off > bytes.len or len > bytes.len - off) return error.InvalidPromotion;
-                            try write(q, op, bytes[off..][0..len], elem.term());
-                        }
-                    },
-                    else => return error.GapPromotionLayout,
-                }
-            },
-            else => return error.GapPromotionBody,
-        }
-        // This crate index lies outside the closed session and never enters queries.
-        const id = try Def.init(@fromBackingInt(@intCast(q.q.db.crates.len)), self.ids.count());
-        try q.pool.immutable(id, bytes, info.alignment);
-        try self.ids.put(q.a, key, id);
-        return id;
-    }
-
-    fn write(q: anytype, op: g.Operand, bytes: []u8, ty: T) !void {
-        if (op != .constant or op.constant.ty != ty) return error.GapPromotedOperand;
-        if (ty == T.unit and op.constant.value == .zero_sized) return;
-        if (q.ts.tag(ty) != .prim or op.constant.value != .term or bytes.len > 16) return error.GapPromotedRelocation;
-        const term = q.ts.get(op.constant.value.term);
-        if (term != .ct_int or term.ct_int.ty != ty) return error.GapPromotedOperand;
-        var buf: [16]u8 = undefined;
-        const n = term.ct_int;
-        inline for (.{ n.w0, n.w1, n.w2, n.w3 }, 0..) |w, i| std.mem.writeInt(u32, buf[i * 4 ..][0..4], w, .little);
-        @memcpy(bytes, buf[0..bytes.len]);
-    }
-};
 
 pub fn thunk(a: std.mem.Allocator, ts: rust.ty.Types, signature: rust.ty.Sig, symbol: u32, opts: rust.code.calls.Options) !ssa.Function {
     if (ts.tag(signature) != .sig) return error.InvalidSignature;
@@ -611,64 +547,3 @@ test "rust.code a framework import reaches the library its block names" {
         try t.expectEqual(65001, run());
     }
 }
-// Code emits symbolic addresses as pool offsets. Classify them before
-// native caching so writable addresses always carry a global relocation.
-pub const Globals = struct {
-    const Init = struct { offset: u32, size: u32, bits: u64 };
-    entries: std.AutoArrayHashMapUnmanaged(u32, Init) = .empty,
-    end: u32 = 0,
-
-    pub fn bind(self: *Globals, queue: anytype, d: Def, depth: u32) anyerror!void {
-        const has = @import("../items/data.zig").hasAttribute;
-        if (has(queue.q, d, "thread_local")) return error.GapThreadLocal;
-        if (has(queue.q, d, "linkage")) return error.GapLinkage;
-        const node = queue.q.node(d);
-        if (node != .item_static or node.item_static.value == .none) return error.GapForeignStatic;
-        const writable = node.item_static.flags.is_mut;
-        if (writable and queue.program != null) return error.MutableStaticInConstant;
-        if (queue.pool.statics.contains(d)) return;
-        errdefer if (queue.out.constant == Def.none) {
-            queue.out.constant = d;
-        };
-        if (depth >= 128) return error.ConstantDepth;
-        const body = try queue.graph(d, T.no_args);
-        const bits = try queue.scalar(body, T.no_args, depth + 1);
-        const int = try rust.code.Integer.of(queue.ts, body.locals[0].ty);
-        const size: u32 = @max(1, int.bits / 8);
-        var bytes: [16]u8 = undefined;
-        std.mem.writeInt(u128, &bytes, bits, .little);
-        try queue.pool.immutable(d, bytes[0..size], size);
-        if (writable) {
-            const start = std.mem.alignForward(u64, self.end, size);
-            if (start + size > std.math.maxInt(u32)) return error.GlobalsTooLarge;
-            self.end = @intCast(start + size);
-            try self.entries.put(queue.a, queue.pool.statics.get(d).?.offset, .{ .offset = @intCast(start), .size = size, .bits = @truncate(bits) });
-        }
-    }
-
-    pub fn relocate(self: *const Globals, f: *ssa.Function) void {
-        if (self.end == 0) return;
-        for (f.insts.items(.op), f.insts.items(.lhs), f.insts.items(.rhs)) |*op, *lhs, *rhs| {
-            if (op.* != .str_ptr) continue;
-            const entry = self.entries.get(lhs.*) orelse continue;
-            op.* = .global_addr;
-            lhs.* = entry.offset;
-            rhs.* = ssa.NONE;
-        }
-    }
-
-    pub fn initialize(self: *const Globals, b: *ssa.SsaBuilder) !void {
-        for (self.entries.values()) |v| {
-            if (v.bits == 0) continue;
-            const ptr = try b.globalAddr(v.offset);
-            const val = try b.constU64(v.bits);
-            switch (v.size) {
-                1 => try b.store8(ptr, val, 0),
-                2 => try b.store16(ptr, val, 0),
-                4 => try b.store32(ptr, val, 0),
-                8 => try b.store64(ptr, val, 0),
-                else => return error.InvalidGlobalWidth,
-            }
-        }
-    }
-};

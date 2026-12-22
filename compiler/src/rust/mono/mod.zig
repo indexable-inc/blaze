@@ -79,8 +79,6 @@ pub const Queue = struct {
     c: rust.ids.Symbol,
     jobs: std.ArrayList(Job) = .empty,
     ids: calls.Instances = .empty,
-    globals: adapters.Globals = .{},
-    promotions: adapters.Promotions = .{},
     dispatch: adapters.Dispatch = .{},
     closures: adapters.Family = .{},
     /// Null while the body is being checked. A constant inside it re-enters
@@ -145,9 +143,10 @@ pub const Queue = struct {
     fn structural(self: *Queue, key: Item) anyerror!T {
         try self.evaluate(key);
         const value = self.pool.items.get(key).?;
-        if (self.ts.tag(value.t) != .prim) return error.GapStructuralConstant;
-        const bits = value.bits;
-        return self.ts.make(.{ .ct_int = .{ .ty = value.t, .w0 = @truncate(bits), .w1 = @truncate(bits >> 32), .w2 = @truncate(bits >> 64), .w3 = @truncate(bits >> 96) } });
+        const term = try rust.code.evaluator.tree(self.scratch, self.ts, &self.pool, &self.records, value);
+        // Code that names the term gets the image back.
+        if (self.ts.tag(term) == .ct_tree) try self.pool.trees.put(self.a, term, value);
+        return term;
     }
 
     // Constant-only callees do not take runtime ids, and nested evaluations
@@ -178,13 +177,13 @@ pub const Queue = struct {
         return (try rust.types.solve.constItem(&solver, f.def, f.args, .const_, key)).status == .yes;
     }
 
-    pub fn scalar(self: *Queue, generic: Body, args: T, depth: u32) anyerror!u128 {
+    pub fn run(self: *Queue, generic: Body, args: T, depth: u32) anyerror!rust.code.constants.ImageId {
         var program: Program = .{ .queue = self, .depth = depth + 1 };
         const previous = self.program;
         defer self.program = previous;
         self.program = &program;
         const g = try self.specialize(generic, args, depth);
-        return rust.code.evaluator.program(self.scratch, self.ts, &g, &.{}, &program.bodies, 1000000, .{ .source = .{ .context = &program, .load = Program.load }, .pool = &self.pool, .table = &self.records, .intrinsics = &self.dispatch.intrinsics });
+        return rust.code.evaluator.image(self.scratch, self.ts, &g, &program.bodies, 1000000, .{ .source = .{ .context = &program, .load = Program.load }, .pool = &self.pool, .table = &self.records, .intrinsics = &self.dispatch.intrinsics }, &self.pool);
     }
 
     fn evaluate(self: *Queue, key: Item) anyerror!void {
@@ -206,12 +205,54 @@ pub const Queue = struct {
                 const item: Item = .{ .def = found.def, .args = try self.concrete(found.args, T.no_args) };
                 try self.evaluate(item);
                 const value = self.pool.items.get(item).?;
-                return self.pool.scalar(key, value.t, value.bits);
+                return self.pool.item(key, value.t, value.image);
             }
         }
         const generic = try self.graph(key.def, key.args);
-        const bits = try self.scalar(generic, key.args, self.evaluating.count());
-        try self.pool.scalar(key, try self.represent(generic.locals[0].ty, key.args), bits);
+        const image = try self.run(generic, key.args, self.evaluating.count());
+        try self.pool.item(key, try self.represent(generic.locals[0].ty, key.args), image);
+    }
+
+    /// A temporary that outlives its body is a constant of that body.
+    fn promote(self: *Queue, body: Body, key: Item, depth: u32) anyerror!void {
+        if (self.pool.items.contains(key)) return;
+        const index = key.promoted.?;
+        if (index >= body.promoted.len or key.def != body.owner) return error.InvalidPromotion;
+        const inner = body.promoted[index].*;
+        const image = try self.run(inner, key.args, depth);
+        try self.pool.item(key, try self.represent(inner.locals[0].ty, key.args), image);
+    }
+
+    fn bind(self: *Queue, d: Def, depth: u32) anyerror!void {
+        if (has(self.q, d, "thread_local")) return error.GapThreadLocal;
+        if (has(self.q, d, "linkage")) return error.GapLinkage;
+        const node = self.q.node(d);
+        if (node != .item_static or node.item_static.value == .none) return error.GapForeignStatic;
+        const mutable = node.item_static.flags.is_mut;
+        if (mutable and self.program != null) return error.MutableStaticInConstant;
+        if (self.pool.statics.contains(d)) return;
+        errdefer if (self.out.constant == Def.none) {
+            self.out.constant = d;
+        };
+        if (depth >= 128) return error.ConstantDepth;
+        const body = try self.graph(d, T.no_args);
+        const image = try self.run(body, T.no_args, depth + 1);
+        try self.pool.static(d, image, mutable or !try self.frozen(try self.represent(body.locals[0].ty, T.no_args)));
+    }
+
+    /// Whether a shared reference to a value of `t` rules out writes to it.
+    fn frozen(self: *Queue, t: T) !bool {
+        if (self.ts.tag(t) == .prim) return true;
+        const lang = self.q.lang(.freeze) orelse return if (self.q.lang(.unsafe_cell) == null) true else error.GapFreezeTrait;
+        var table = rust.types.infer.Table.init(self.a, self.ts);
+        defer table.deinit();
+        var solver = rust.types.solve.Solver(*DB.Worker).init(self.q, &table, &self.solve_cache, T.no_args);
+        const goal = try self.ts.make(.{ .is_trait = .{ .regions = 0, .polarity = .positive, .constness = .not, .trait = lang, .args = try self.ts.list(&.{.of(.ty, t)}) } });
+        return switch ((try solver.prove(goal)).status) {
+            .yes => true,
+            .no => false,
+            else => error.GapFreezeTrait,
+        };
     }
 
     fn normal(context: *anyopaque, t: T) anyerror!T {
@@ -485,13 +526,19 @@ pub const Queue = struct {
                 .item => |key| {
                     if (key.promoted != null) {
                         errdefer self.out.constant = key.def;
-                        out.value = .{ .static = try self.promotions.put(self, parent orelse return error.InvalidPromotion, out.ty, key, args) };
+                        out.value.item.args = args;
+                        try self.promote(parent orelse return error.InvalidPromotion, out.value.item, depth);
                     } else try self.evaluate(key);
                 },
-                .static => |d| try self.globals.bind(self, d, depth),
-                .bytes => |lit| if (!self.pool.literals.contains(lit)) try self.pool.literal(lit, self.q.text(lit.text)),
+                .static => |d| try self.bind(d, depth),
+                .bytes => |lit| {
+                    const image = self.pool.literals.get(lit) orelse try self.pool.literal(lit, self.q.text(lit.text));
+                    if (self.program == null and self.pool.image(image).home == null) try self.pool.place(image, false);
+                },
                 .term, .zero_sized => {},
             }
+            // Functions lower in parallel and cannot add data.
+            if (self.program == null) try self.pool.reach(self.ts, out);
         }
         return out;
     }
@@ -510,9 +557,7 @@ pub const Queue = struct {
             .export_c = job.c,
             .target = ssa.convention.host,
         };
-        var f = if (job.external) |symbol| try adapters.thunk(a, self.ts, job.foreign, symbol, opts) else try rust.code.lowerWith(a, self.ts, &job.body, opts);
-        self.globals.relocate(&f);
-        return f;
+        return if (job.external) |symbol| try adapters.thunk(a, self.ts, job.foreign, symbol, opts) else try rust.code.lowerWith(a, self.ts, &job.body, opts);
     }
 
     fn seedConcrete(self: *Queue, d: Def) !void {
@@ -708,7 +753,8 @@ pub fn fromDatabase(a: A, db: *DB, root: *const rust.names.Crate, workers: ?*wor
             try queue.seed(d);
             if (queue.jobs.items.len != i + 1) return error.DuplicateRoot;
         }
-        return queue.finish(workers);
+        try queue.finish(workers);
+        return if (queue.pool.linked.items.len != 0) error.GapRootInitializer;
     }
     if (out.test_mode) return native.tests(&queue, root, workers);
     var wrap = false;
@@ -757,11 +803,11 @@ pub fn fromDatabase(a: A, db: *DB, root: *const rust.names.Crate, workers: ?*wor
         }
     }
     try queue.finish(workers);
-    if (wrap or queue.globals.end != 0) {
+    if (wrap or queue.pool.linked.items.len != 0) {
         var b = try ssa.SsaBuilder.init(a, "", &.{ .u64, .u64 }, .u64);
         defer b.deinit();
         b.switchToBlock(try b.createBlock());
-        try queue.globals.initialize(&b);
+        try queue.pool.initialize(&b);
         if (!wrap) {
             try b.ret(try b.call(0, .u64, &.{}));
             out.entry = try out.module.addFunction(a, try b.finish());
