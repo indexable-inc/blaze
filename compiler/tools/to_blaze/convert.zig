@@ -93,9 +93,11 @@ pub const Converter = struct {
     /// Bound around the function's body: a field that every allocating call in it uses.
     alloc_around: []const u8 = "",
     needs_heap: bool = false,
+    /// How often the bound allocator was handed on.
+    hands: usize = 0,
     steps: usize = 0,
     probing: u32 = 0,
-    uses_vec: bool = false,
+    uses: std.EnumSet(Held) = .empty,
     uses_alloc: bool = false,
 
     fn print(self: *Converter, comptime format: []const u8, args: anytype) Error![]const u8 {
@@ -151,10 +153,25 @@ pub const Converter = struct {
         self.alloc_around = x.text;
         return true;
     }
-    fn allocatorArgument(self: *Converter, s: *Scope, arg: Node.Index) Error!?X {
+    /// Null when the allocator in scope is the one passed. `other` takes the text of another
+    /// one, for the caller to bind around the call; without it that is a gap.
+    fn allocatorArgument(self: *Converter, s: *Scope, arg: Node.Index, other: ?*[]const u8) Error!?X {
         const x = try self.raw(s, arg, .unknown);
-        if (try self.handsOn(s, arg, x)) return null;
-        return try self.unresolved(x, "call with a second allocator", arg);
+        if (try self.handsOn(s, arg, x)) {
+            self.hands += 1;
+            return null;
+        }
+        const o = other orelse return try self.unresolved(x, "call with a second allocator", arg);
+        if (std.mem.indexOf(u8, x.text, "compile_error!") != null) return x;
+        if (o.len != 0 and !std.mem.eql(u8, o.*, x.text)) return try self.gap("call with two other allocators", arg);
+        o.* = x.text;
+        return null;
+    }
+    /// `with alloc = scratch { call }`. An argument that allocates too must keep its own allocator.
+    fn bindCall(self: *Converter, x: X, other: []const u8, hands: usize, node: Node.Index) Error!X {
+        if (other.len == 0) return x;
+        if (self.hands != hands) return self.gap("call with a second allocator beside the first", node);
+        return .{ .text = try self.print("with alloc = {s} {{ {s} }}", .{ other, x.text }), .ty = x.ty, .prec = Prec.jump };
     }
     fn unique(self: *Converter, d: *Decl, base: []const u8) Error![]const u8 {
         const slot = try self.used.getOrPut(self.a, d.file);
@@ -201,6 +218,41 @@ pub const Converter = struct {
         const p = t.place();
         return p == .inst and !p.inst.decl.file.ours and p.inst.origin != null and std.mem.eql(u8, self.libraryPath(p.inst.decl), "array_list");
     }
+    const Held = enum {
+        vec,
+        map,
+        set,
+        order_map,
+
+        fn name(self: Held) []const u8 {
+            return switch (self) {
+                .vec => "Vec",
+                .map => "Map",
+                .set => "Set",
+                .order_map => "OrderMap",
+            };
+        }
+    };
+    /// The `std::cap` container a library container becomes: it keeps no allocator either.
+    fn held(self: *Converter, t: Ty) ?Held {
+        const p = t.place();
+        if (p != .inst or p.inst.decl.file.ours or p.inst.origin == null) return null;
+        const path = self.libraryPath(p.inst.decl);
+        if (std.mem.eql(u8, path, "array_list")) return .vec;
+        const ordered = std.mem.eql(u8, path, "array_hash_map");
+        if (!ordered and !std.mem.eql(u8, path, "hash_map")) return null;
+        const args = p.inst.args;
+        // The managed map stores its allocator, and a context of our own hashes its own way.
+        if (args.len < 3 or !args[0].known() or !args[1].known() or p.inst.decl.fields.contains("unmanaged")) return null;
+        if (args[2] != .inst or args[2].inst.decl.file.ours) return null;
+        if (args[1] == .void) return if (ordered) null else .set;
+        return if (ordered) .order_map else .map;
+    }
+    fn empty(self: *Converter, t: Ty) Error!?X {
+        const h = self.held(t) orelse return null;
+        self.uses.insert(h);
+        return .{ .text = try self.print("{s}::new()", .{h.name()}), .ty = t };
+    }
     fn isArena(self: *Converter, t: Ty) bool {
         const p = t.place();
         return p == .inst and !p.inst.decl.file.ours and std.mem.eql(u8, self.libraryPath(p.inst.decl), "heap/ArenaAllocator");
@@ -221,7 +273,7 @@ pub const Converter = struct {
             },
             .inst => |inst| {
                 if (self.isAllocator(t)) return true;
-                if (self.isList(t)) return self.borrows(inst.args[0]);
+                if (self.held(t)) |h| return try self.borrows(inst.args[0]) or (h != .vec and try self.borrows(inst.args[1]));
                 const d = inst.decl;
                 if (!d.file.ours or d.kind == .@"enum") return false;
                 if (d.borrows == .unasked) {
@@ -329,9 +381,10 @@ pub const Converter = struct {
                     self.uses_alloc = true;
                     return self.print("Alloc<{s}>", .{if (life.len == 0) "'_" else life});
                 }
-                if (self.isList(t)) {
-                    self.uses_vec = true;
-                    return self.print("Vec<{s}>", .{try self.tyText(inst.args[0], life, node)});
+                if (self.held(t)) |h| {
+                    self.uses.insert(h);
+                    const first = try self.tyText(inst.args[0], life, node);
+                    return if (h == .vec or h == .set) self.print("{s}<{s}>", .{ h.name(), first }) else self.print("{s}<{s}, {s}>", .{ h.name(), first, try self.tyText(inst.args[1], life, node) });
                 }
                 if (!inst.decl.file.ours) return (try self.gap(try self.print("library type std.{s}.{s}", .{ self.libraryPath(inst.decl), inst.decl.name }), node)).text;
                 if (inst.decl.kind == .@"opaque") return (try self.gap("opaque", node)).text;
@@ -780,10 +833,7 @@ pub const Converter = struct {
         const w = inner(want);
         if (w == .inst) {
             if (w.inst.decl.has(name)) return .{ .text = try self.variant(w.inst, name, node), .ty = w };
-            if (self.isList(w) and std.mem.eql(u8, name, "empty")) {
-                self.uses_vec = true;
-                return .{ .text = "Vec::new()", .ty = w };
-            }
+            if (std.mem.eql(u8, name, "empty")) if (try self.empty(w)) |x| return x;
             if (w.inst.decl.members.get(name)) |m| return self.memberValue(w.inst, m, name, node);
         }
         return self.gap("enum literal of unresolved type", node);
@@ -807,10 +857,7 @@ pub const Converter = struct {
         if (bt == .meta) switch (bt.meta.*) {
             .inst => |inst| {
                 if (inst.decl.members.get(name)) |m| {
-                    if (self.isList(bt.meta.*) and std.mem.eql(u8, name, "empty")) {
-                        self.uses_vec = true;
-                        return .{ .text = "Vec::new()", .ty = bt.meta.* };
-                    }
+                    if (std.mem.eql(u8, name, "empty")) if (try self.empty(bt.meta.*)) |x| return x;
                     return self.memberValue(inst, m, name, node);
                 }
                 if (inst.decl.has(name)) return .{ .text = try self.variant(inst, name, node), .ty = bt.meta.* };
@@ -1399,7 +1446,7 @@ pub const Converter = struct {
         const base, const name = tree.nodeData(c.ast.fn_expr).node_and_token;
         if (!std.mem.eql(u8, s.file.token(name), "deinit") or tree.nodeTag(base) != .identifier) return false;
         return switch (try self.types.lookup(s, s.file.token(tree.nodeMainToken(base)))) {
-            .local => |l| (self.isList(l.ty) or self.isArena(l.ty)) and l.ty != .ptr and !l.is_param,
+            .local => |l| (self.held(l.ty) != null or self.isArena(l.ty)) and l.ty != .ptr and !l.is_param,
             else => false,
         };
     }
@@ -1822,10 +1869,7 @@ pub const Converter = struct {
         const full = tree.fullStructInit(&buffer, node).?;
         const explicit = full.ast.type_expr.unwrap();
         const t = if (explicit) |e| try self.types.eval(s, e) else inner(want);
-        if (self.isList(t) and full.ast.fields.len == 0) {
-            self.uses_vec = true;
-            return .{ .text = "Vec::new()", .ty = t };
-        }
+        if (full.ast.fields.len == 0) if (try self.empty(t)) |x| return x;
         if (t == .array and full.ast.fields.len == 0) return .{ .text = "[]", .ty = t };
         if (t == .void and full.ast.fields.len == 0) return .{ .text = "()", .ty = .void };
         if (t == .ptr and full.ast.fields.len == 0) return .{ .text = "&[]", .ty = t };
@@ -1948,6 +1992,10 @@ pub const Converter = struct {
         var out: std.ArrayList(u8) = .empty;
         const ps = try self.types.params(f.file, f.node);
         const mode = try self.receiverOf(f);
+        var other: []const u8 = "";
+        var hands = self.hands;
+        var hands_own: usize = 0;
+        var seen_alloc = false;
         var i: usize = 0;
         for (ps, 0..) |p, n| {
             if (f.bound and n == 0) continue;
@@ -1966,7 +2014,14 @@ pub const Converter = struct {
                 continue;
             }
             if (self.isAllocator(pt)) {
-                if (try self.allocatorArgument(s, arg)) |x| try out.print(self.a, "{s}{s}", .{ if (out.items.len == 0) "" else ", ", x.text });
+                if (seen_alloc) {
+                    try out.print(self.a, "{s}{s}", .{ if (out.items.len == 0) "" else ", ", (try self.raw(s, arg, .unknown)).text });
+                    continue;
+                }
+                seen_alloc = true;
+                hands_own = self.hands;
+                if (try self.allocatorArgument(s, arg, &other)) |x| try out.print(self.a, "{s}{s}", .{ if (out.items.len == 0) "" else ", ", x.text });
+                hands += self.hands - hands_own;
                 continue;
             }
             if (p.is_any) {
@@ -1989,9 +2044,9 @@ pub const Converter = struct {
             if (mode == .none) return self.gap("method whose first parameter is not its own type", node);
             var left = try self.wrap(r, Prec.atom);
             if (std.mem.startsWith(u8, left, "(*") and std.mem.indexOfAny(u8, left[2 .. left.len - 1], " (*&") == null) left = left[2 .. left.len - 1];
-            return .{ .text = try self.print("{s}.{s}{s}({s})", .{ left, fname, generic, out.items }), .ty = back };
+            return self.bindCall(.{ .text = try self.print("{s}.{s}{s}({s})", .{ left, fname, generic, out.items }), .ty = back }, other, hands, node);
         }
-        return .{ .text = try self.print("{s}{s}({s})", .{ try self.funcPath(f, node), generic, out.items }), .ty = back };
+        return self.bindCall(.{ .text = try self.print("{s}{s}({s})", .{ try self.funcPath(f, node), generic, out.items }), .ty = back }, other, hands, node);
     }
 
     fn site(self: *Converter, f: *Func, index_: usize, t: Ty) Error!void {
@@ -2025,13 +2080,24 @@ pub const Converter = struct {
             return .{ .text = try self.print("{s}.tag()", .{try self.wrap(x, Prec.atom)}), .ty = back };
         }
         if (std.mem.eql(u8, key, "heap.ArenaAllocator.init")) {
-            if (try self.allocatorArgument(s, args[0])) |x| return x;
+            if (try self.allocatorArgument(s, args[0], null)) |x| return x;
             _ = try self.gap("arena over a given allocator", node);
             return .{ .text = try self.print("Arena::new_in({s})", .{self.alloc_name}), .ty = back };
         }
         if (std.mem.eql(u8, key, "heap.ArenaAllocator.allocator")) return .{ .text = try self.print("{s}.alloc()", .{try self.wrap(receiver.?, Prec.atom)}), .ty = back };
-        const rule = library.functions.get(key) orelse return self.gap(try self.print("std.{s}", .{key}), node);
-        if (receiver) |r| if (!self.isList(r.ty) or r.ty == .ptr and r.ty.ptr.is_const) return self.gap(try self.print("std.{s}", .{key}), node);
+        if (receiver) |x| if (std.mem.eql(u8, f.name, "deinit") and args.len == 1) if (try self.empty(x.ty)) |fresh| if (std.mem.indexOfAny(u8, x.text, ".*") != null) {
+            // A field cannot be moved out of, so an empty container takes its place.
+            if (try self.allocatorArgument(s, args[0], null)) |bad| return bad;
+            return .{ .text = try self.print("core::mem::replace(&mut {s}, {s}).free()", .{ x.text, fresh.text }), .ty = .void };
+        };
+        const kind: ?Held = if (receiver) |x| self.held(x.ty) else null;
+        const in_set = if (kind == .set) library.functions.get(try self.print("{s} set", .{key})) else null;
+        const rule = in_set orelse library.functions.get(key) orelse return self.gap(try self.print("std.{s}", .{key}), node);
+        if (kind == .set and in_set == null and !rule.any_kind) return self.gap(try self.print("std.{s} of a set", .{key}), node);
+        if (receiver) |x| if (kind == null or (!rule.reads and x.ty == .ptr and x.ty.ptr.is_const)) return self.gap(try self.print("std.{s}", .{key}), node);
+        if (rule.copies and !(back == .optional and try self.copies(back.optional.*))) return self.gap(try self.print("std.{s} of a value that moves", .{key}), node);
+        var other: []const u8 = "";
+        const hands = self.hands;
         const cs = try self.types.callScope(f, s, args);
         const ps = try self.types.params(f.file, f.node);
         var texts: std.ArrayList(X) = .empty;
@@ -2049,7 +2115,7 @@ pub const Converter = struct {
                 if (args.len == 1) pt = .unknown;
             }
             if (self.isAllocator(pt)) {
-                if (try self.allocatorArgument(s, arg)) |x| return x;
+                if (try self.allocatorArgument(s, arg, &other)) |x| return x;
                 try texts.append(self.a, .{ .text = self.alloc_name });
                 continue;
             }
@@ -2087,7 +2153,7 @@ pub const Converter = struct {
         if (std.mem.eql(u8, key, "math.maxInt") or std.mem.eql(u8, key, "math.minInt")) {
             if (texts.items[0].ty == .meta) return .{ .text = out.items, .ty = texts.items[0].ty.meta.*, .konst = true };
         }
-        return .{ .text = out.items, .ty = back, .prec = rule.prec };
+        return self.bindCall(.{ .text = out.items, .ty = back, .prec = rule.prec }, other, hands, node);
     }
 
     fn builtin(self: *Converter, s: *Scope, node: Node.Index, want: Ty) Error!X {
@@ -2441,8 +2507,8 @@ pub const Converter = struct {
                 try generics.append(self.a, try self.print("const {s}: {s}", .{ l.text orelse "_", g }));
                 continue;
             }
-            if (l.is_allocator) {
-                if (self.alloc_name.len != 0) _ = try self.gap("function with two allocators", node);
+            // Only one can be bound; the others are ordinary values.
+            if (l.is_allocator and using.items.len == 0) {
                 self.uses_alloc = true;
                 self.alloc_name = l.text.?;
                 try using.print(self.a, "using {s}: Alloc<'_> ", .{l.text.?});
@@ -2783,7 +2849,7 @@ pub const Converter = struct {
         self.file = file;
         self.items = .empty;
         self.pending = .empty;
-        self.uses_vec = false;
+        self.uses = .empty;
         self.uses_alloc = false;
         self.steps = 0;
         self.here = null;
@@ -2800,7 +2866,7 @@ pub const Converter = struct {
             if (tag != .container_doc_comment) break;
             try head.print(self.a, "{s}\n", .{std.mem.trimEnd(u8, file.token(@intCast(i)), " \r\n")});
         }
-        if (self.uses_vec) try head.appendSlice(self.a, "use std::cap::Vec;\n");
+        for (std.enums.values(Held)) |h| if (self.uses.contains(h)) try head.print(self.a, "use std::cap::{s};\n", .{h.name()});
         if (std.mem.indexOf(u8, self.items.items, "heap: Heap") != null) try head.appendSlice(self.a, "use std::mem::Heap;\n");
         if (self.uses_alloc) try head.appendSlice(self.a, "use std::mem::Alloc;\n");
         if (head.items.len != 0) try head.append(self.a, '\n');

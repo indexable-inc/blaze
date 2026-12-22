@@ -6,6 +6,12 @@ pub const Rule = struct {
     text: []const u8,
     /// The expression binds like a comparison, not like a call.
     prec: u8 = 20,
+    /// A method that does not write its receiver.
+    reads: bool = false,
+    /// The value is copied out, so it must be one that copies.
+    copies: bool = false,
+    /// The same for a map with no values, which becomes a set.
+    any_kind: bool = false,
 };
 
 /// Keyed by the file below `lib/std` and the name.
@@ -52,4 +58,20 @@ pub const functions = std.StaticStringMap(Rule).initComptime(.{
     .{ "array_list.orderedRemove", Rule{ .text = "$0.remove($1)" } },
     .{ "array_list.swapRemove", Rule{ .text = "$0.swap_remove($1)" } },
     .{ "array_list.deinit", Rule{ .text = "$0.free()" } },
+    // The unmanaged map; "set" is the one whose values are `void`.
+    .{ "hash_map.put", Rule{ .text = "$0.try_insert($2, $3).map(|_| ()).map_err(|_| {oom})" } },
+    .{ "hash_map.put set", Rule{ .text = "$0.try_insert($2).map(|_| ()).map_err(|_| {oom})" } },
+    .{ "hash_map.get", Rule{ .text = "$0.get(&$1).copied()", .reads = true, .copies = true } },
+    .{ "hash_map.getPtr", Rule{ .text = "$0.get_mut(&$1)" } },
+    .{ "hash_map.contains", Rule{ .text = "$0.contains_key(&$1)", .reads = true } },
+    .{ "hash_map.contains set", Rule{ .text = "$0.contains(&$1)", .reads = true } },
+    .{ "hash_map.remove", Rule{ .text = "$0.remove(&$1).is_some()" } },
+    .{ "hash_map.remove set", Rule{ .text = "$0.remove(&$1)" } },
+    .{ "hash_map.count", Rule{ .text = "($0.len() as u32)", .reads = true, .any_kind = true } },
+    .{ "hash_map.clearRetainingCapacity", Rule{ .text = "$0.clear()", .any_kind = true } },
+    .{ "hash_map.ensureUnusedCapacity", Rule{ .text = "$0.try_reserve($2 as usize).map_err(|_| {oom})", .any_kind = true } },
+    .{ "hash_map.putAssumeCapacity", Rule{ .text = "$0.insert($1, $2)" } },
+    .{ "hash_map.deinit", Rule{ .text = "$0.free()", .any_kind = true } },
+    .{ "array_hash_map.count", Rule{ .text = "$0.len()", .reads = true } },
+    .{ "array_hash_map.deinit", Rule{ .text = "$0.free()" } },
 });
