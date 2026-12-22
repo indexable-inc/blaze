@@ -1380,6 +1380,9 @@ test "rust.flow a closure body means the lifetimes of the function around it by 
 test "rust.flow an object can be coerced to itself, and a wrapper goes through its last field" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f<'a,G>(o:&'a dyn Q<G>,g:G)->E<'a,G> {E(g,o)} trait Q<G>{} struct E<'a,G:'a>(G,&'a dyn Q<G>);", 0 },
+        .{ "fn f<'a,'b>(o:&'b (dyn U+'a))->&'b (dyn U+'static) {o} trait U:V{} trait V:'static{}", 0 },
+        .{ "fn f<'a,'b,'l>(o:&'b (dyn L<'l>+'a))->&'b (dyn L<'l>+'l) {o} trait L<'l>:'l{}", 0 },
+        .{ "fn f<'a,'b>(o:&'b (dyn M+'a))->&'b (dyn M+'static) {o} trait M:for<'x> L<'x>{} trait L<'l>:'l{}", 1 },
         .{ "fn f<'a,G>(o:&'a mut (dyn Q<G>+'static))->&'a mut (dyn Q<G>+'a) {o} trait Q<G>{}", 0 },
         .{ "fn f<'a,'b>(o:&'b mut (dyn Q<&'a i32>+'b))->&'b mut (dyn Q<&'b i32>+'b) where 'a:'b {o} trait Q<G>{}", 1 },
         .{ "fn f<'a,'b>(o:&'a (dyn Q<i32>+'a),b:&'b i32)->&'a (dyn Q<i32>+'b) {o} trait Q<G>{}", 1 },

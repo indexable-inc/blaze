@@ -2177,6 +2177,15 @@ pub fn Constraints(comptime Q: type) type {
                 inline .ptr, .pattern, .via => |v| try s.implied(v.ty, depth),
                 inline .slice, .array => |v| try s.implied(v.elem, depth),
                 .fn_ptr, .sig, .dynamic, .exists_trait, .exists_projection => {
+                    // `dyn Tr + 'a` with `trait Tr: 'static` says that `'a` is `'static`.
+                    if (!bound and s.ts.tag(t) == .dynamic) for (try s.own(t)) |row| {
+                        if (s.ts.tag(row.pred) != .is_trait) continue;
+                        for (try s.q.superPredicates(row.def)) |sup| if (s.ts.tag(sup) == .outlives_ty) {
+                            const x = s.ts.get(try fold.subst(s.ts, sup, s.ts.get(row.pred).is_trait.args)).outlives_ty;
+                            // `for<'x> Tr<'x>` with `trait Tr<'l>: 'l` says nothing, to the language.
+                            if (x.ty == t and s.ts.tag(x.region) != .re_bound) try s.known.append(s.a, .{ .at = s.at, .from = try s.free(s.ts.get(t).dynamic.region), .to = try s.free(x.region) });
+                        };
+                    };
                     var w: Implied = .{ .s = s, .depth = depth };
                     _ = try fold.mapChildren(s.ts, t, &w);
                 },
