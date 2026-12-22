@@ -588,6 +588,7 @@ test "rust.body method forwarding through fields" {
     const glob = "struct M; mod m{pub trait B{fn b(&self){}} pub trait C{fn c(&self){}} impl B for super::M{} impl C for super::M{} pub mod p{pub use super::B as _; pub use super::C as _;}} ";
     const rhs = "struct M; trait E<R:?S=Self>{fn e(&self,r:&R);} impl E for M{fn e(&self,r:&M){}} impl E<u8> for M{fn e(&self,r:&u8){}} trait R<X>{fn r(&self)->&X;} impl R<M> for M{fn r(&self)->&M{self}} impl R<u8> for M{fn r(&self)->&u8{loop{}}} ";
     const kind = "#[lang=\"discriminant_kind\"] trait K{type Q;} fn a<X>(x:&X)-><X as K>::Q{loop{}} ";
+    const special = "trait A{type X;fn n(&self)->Self::X;} impl<T> A for T{type X=u16; default fn n(&self)->u16{0}} impl A for u8{fn n(&self)->u16{1}} ";
     const both = "struct M; impl M{fn s(&self)->u8{0} fn m(&mut self)->u8{0}} impl<X> [X]{fn s(&self)->u8{0}} impl<X,const N:usize> [X;N]{fn a(&self)->u8{0}} impl u8{fn v(self)->u8{0}} " ++
         "trait T{fn s(&self)->u16{1} fn m(&self)->u16{1} fn a(&self)->u16{1} fn v(&self)->u16{1}} impl T for M{} impl T for [u8]{} impl T for [u8;3]{} impl T for u8{} ";
     var noise: std.ArrayList(u8) = .empty;
@@ -598,6 +599,11 @@ test "rust.body method forwarding through fields" {
     const cases = [_]struct { []const u8, ?@import("../typed.zig").Code }{
         .{ single, null },
         .{ noise.items, null },
+        .{ special ++ "fn g(x:&u8)->u16{x.n()}", null },
+        .{ special ++ "fn g(x:&u8)->u8{x.n()}", .mismatched_types },
+        .{ special ++ "fn g(x:&u8,y:<u8 as A>::X)->u16{y}", null },
+        .{ special ++ "fn g<T>(x:T)->u16{x.n()}", null },
+        .{ special ++ "impl A for u32{type X=u8; fn n(&self)->u8{0}} fn g(x:u32)->u16{x.n()}", .mismatched_types },
         .{ both ++ "fn g(x:&M)->u8{x.s()}", null },
         .{ both ++ "fn g(x:&&M)->u8{x.s()}", null },
         .{ both ++ "fn g(x:&mut M)->u8{x.m()}", null },

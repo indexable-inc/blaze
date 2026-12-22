@@ -421,11 +421,11 @@ pub fn Solver(comptime Q: type) type {
                 if (inst.args.isLocal() and !args.isLocal()) return ambiguous;
                 const p = kind.is_projection;
                 const imp = try s.q.impl(inst.def);
-                const item = imp.provides(s.q, p.def);
-                if (item == null and (try s.q.trait(tr)).flags.specialization) return error.InheritedSpecializedItem;
-                if (ts.flags(args).has_param and !imp.settles(s.q, inst.def, item)) return ambiguous;
-                const subst = if (item != null) try concat(ts, ts.items(inst.args), items[n..]) else args;
-                var value = try s.asCompared(try fold.subst(ts, try s.q.typeOf(item orelse p.def), subst));
+                const own = imp.provides(s.q, p.def);
+                if (ts.flags(args).has_param and !imp.settles(s.q, inst.def, own)) return ambiguous;
+                const from: ?Instance = if (own) |d| .{ .def = d, .args = inst.args } else s.inherited(tr, trait_args, inst.def, p.def) catch |err| return if (err == error.AmbiguousImpl) ambiguous else err;
+                const subst = if (from) |i| try concat(ts, ts.items(i.args), items[n..]) else args;
+                var value = try s.asCompared(try fold.subst(ts, try s.q.typeOf(if (from) |i| i.def else p.def), subst));
                 var expected = p.term.term();
                 if (value == expected) return yes;
                 const answer = try s.normalize(&value);
@@ -672,6 +672,32 @@ pub fn Solver(comptime Q: type) type {
             const item = imp.provides(s.q, p.def);
             const subst = if (item != null) try concat(ts, ts.items(vars), items[n..]) else all;
             return .{ .value = try fold.subst(ts, try s.q.typeOf(item orelse p.def), subst), .expected = p.term.term() };
+        }
+        /// The item that `child` leaves out and the impl it specializes has,
+        /// with that impl's arguments. It comes before the trait's default.
+        pub fn inherited(s: *Self, tr: Def, args: Term, child: Def, item: Def) anyerror!?Instance {
+            if ((try s.q.impl(child)).has_defaults) return null;
+            const key = query.SelfKey.of(s.ts, s.ts.items(args)[0].term());
+            var it = s.q.implsOf(tr, key);
+            var found: ?Instance = null;
+            while (it.next()) |id| {
+                const imp = try s.q.impl(id);
+                if (!imp.has_defaults) continue;
+                const member = imp.provides(s.q, item) orelse continue;
+                const snap = s.table.snapshot();
+                defer s.table.rollback(snap);
+                const a = try s.apply(id, args, .not);
+                switch (a.result.status) {
+                    .no => continue,
+                    .yes => {},
+                    .ambiguous => return error.AmbiguousImpl,
+                    .overflow => return error.SolverOverflow,
+                }
+                if (found != null) return error.AmbiguousImpl;
+                if (a.args.isLocal() and !args.isLocal()) return error.AmbiguousImpl;
+                found = .{ .def = member, .args = a.args };
+            }
+            return found;
         }
         fn choose(s: *Self, tr: Def, args: Term, neg: bool, constness: ty.Constness, out: *?Instance, refused: *?Result) anyerror!?Result {
             const self = s.ts.items(args)[0].term();
