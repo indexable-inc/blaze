@@ -5,24 +5,7 @@ const rust = @import("../mod.zig");
 const g = rust.graph;
 const T = rust.ty.Term;
 
-pub const Op = enum {
-    count_ones,
-    leading_zeros,
-    trailing_zeros,
-    swap_bytes,
-    reverse_bits,
-    rotate_left,
-    rotate_right,
-    saturating_add,
-    saturating_sub,
-
-    pub fn arity(op: Op) usize {
-        return switch (op) {
-            .count_ones, .leading_zeros, .trailing_zeros, .swap_bytes, .reverse_bits => 1,
-            .rotate_left, .rotate_right, .saturating_add, .saturating_sub => 2,
-        };
-    }
-};
+pub const Op = @import("../code/lanes.zig").Bit;
 
 const Int = struct { bits: u8, signed: bool, unsigned: T };
 fn int(ts: rust.ty.Types, t: T) !Int {

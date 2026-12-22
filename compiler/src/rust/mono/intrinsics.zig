@@ -8,9 +8,12 @@ const g = rust.graph;
 const T = rust.ty.Term;
 const Def = rust.ids.Def;
 const bits = @import("bits.zig");
+const vectors = @import("vectors.zig");
+const atomic = @import("../code/atomic.zig");
 
 pub const Rule = union(enum) {
     bits: bits.Op,
+    vector: vectors.Op,
     binary: g.BinaryOp,
     unchecked: g.BinaryOp,
     checked: g.BinaryOp,
@@ -37,6 +40,8 @@ pub const Rule = union(enum) {
     abort,
     caller_location,
     distance,
+    /// The type argument decides whether `min` and `max` are signed.
+    atomic: atomic.Kind,
     /// Calls one of two functions with the first argument spread out.
     select_eval,
     /// A C library function with this name takes the same arguments.
@@ -102,6 +107,71 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
     .{ "ptr_offset_from", .distance },
     .{ "ptr_offset_from_unsigned", .distance },
     .{ "compare_bytes", Rule{ .symbol = "memcmp" } },
+    .{ "atomic_load", Rule{ .atomic = .load } },
+    .{ "atomic_store", Rule{ .atomic = .store } },
+    .{ "atomic_xchg", Rule{ .atomic = .exchange } },
+    .{ "atomic_cxchg", Rule{ .atomic = .compare_exchange } },
+    .{ "atomic_cxchgweak", Rule{ .atomic = .compare_exchange } },
+    .{ "atomic_xadd", Rule{ .atomic = .add } },
+    .{ "atomic_xsub", Rule{ .atomic = .sub } },
+    .{ "atomic_and", Rule{ .atomic = .bit_and } },
+    .{ "atomic_nand", Rule{ .atomic = .nand } },
+    .{ "atomic_or", Rule{ .atomic = .bit_or } },
+    .{ "atomic_xor", Rule{ .atomic = .bit_xor } },
+    .{ "atomic_max", Rule{ .atomic = .max } },
+    .{ "atomic_min", Rule{ .atomic = .min } },
+    .{ "atomic_umax", Rule{ .atomic = .max } },
+    .{ "atomic_umin", Rule{ .atomic = .min } },
+    .{ "atomic_fence", Rule{ .atomic = .fence } },
+    // A fence of the processor also holds the compiler back.
+    .{ "atomic_singlethreadfence", Rule{ .atomic = .fence } },
+    .{ "arith_offset", Rule{ .binary = .offset } },
+    .{ "simd_add", Rule{ .vector = .{ .binary = .add } } },
+    .{ "simd_sub", Rule{ .vector = .{ .binary = .sub } } },
+    .{ "simd_mul", Rule{ .vector = .{ .binary = .mul } } },
+    .{ "simd_div", Rule{ .vector = .{ .binary = .div } } },
+    .{ "simd_rem", Rule{ .vector = .{ .binary = .rem } } },
+    .{ "simd_shl", Rule{ .vector = .{ .binary = .shl } } },
+    .{ "simd_shr", Rule{ .vector = .{ .binary = .shr } } },
+    .{ "simd_and", Rule{ .vector = .{ .binary = .bit_and } } },
+    .{ "simd_or", Rule{ .vector = .{ .binary = .bit_or } } },
+    .{ "simd_xor", Rule{ .vector = .{ .binary = .bit_xor } } },
+    .{ "simd_eq", Rule{ .vector = .{ .compare = .eq } } },
+    .{ "simd_ne", Rule{ .vector = .{ .compare = .ne } } },
+    .{ "simd_lt", Rule{ .vector = .{ .compare = .lt } } },
+    .{ "simd_le", Rule{ .vector = .{ .compare = .le } } },
+    .{ "simd_gt", Rule{ .vector = .{ .compare = .gt } } },
+    .{ "simd_ge", Rule{ .vector = .{ .compare = .ge } } },
+    .{ "simd_bswap", Rule{ .vector = .{ .bits = .swap_bytes } } },
+    .{ "simd_bitreverse", Rule{ .vector = .{ .bits = .reverse_bits } } },
+    .{ "simd_ctlz", Rule{ .vector = .{ .bits = .leading_zeros } } },
+    .{ "simd_cttz", Rule{ .vector = .{ .bits = .trailing_zeros } } },
+    .{ "simd_ctpop", Rule{ .vector = .{ .bits = .count_ones } } },
+    .{ "simd_saturating_add", Rule{ .vector = .{ .bits = .saturating_add } } },
+    .{ "simd_saturating_sub", Rule{ .vector = .{ .bits = .saturating_sub } } },
+    .{ "simd_neg", Rule{ .vector = .neg } },
+    .{ "simd_fabs", Rule{ .vector = .abs } },
+    .{ "simd_cast", Rule{ .vector = .cast } },
+    .{ "simd_as", Rule{ .vector = .cast } },
+    .{ "simd_shuffle", Rule{ .vector = .shuffle } },
+    .{ "simd_splat", Rule{ .vector = .splat } },
+    .{ "simd_extract", Rule{ .vector = .extract } },
+    .{ "simd_extract_dyn", Rule{ .vector = .extract } },
+    .{ "simd_insert", Rule{ .vector = .insert } },
+    .{ "simd_insert_dyn", Rule{ .vector = .insert } },
+    .{ "simd_select", Rule{ .vector = .select } },
+    .{ "simd_bitmask", Rule{ .vector = .bitmask } },
+    .{ "simd_reduce_add_ordered", Rule{ .vector = .{ .fold = .add_ordered } } },
+    .{ "simd_reduce_mul_ordered", Rule{ .vector = .{ .fold = .mul_ordered } } },
+    .{ "simd_reduce_add_unordered", Rule{ .vector = .{ .fold = .add } } },
+    .{ "simd_reduce_mul_unordered", Rule{ .vector = .{ .fold = .mul } } },
+    .{ "simd_reduce_and", Rule{ .vector = .{ .fold = .bit_and } } },
+    .{ "simd_reduce_or", Rule{ .vector = .{ .fold = .bit_or } } },
+    .{ "simd_reduce_xor", Rule{ .vector = .{ .fold = .bit_xor } } },
+    .{ "simd_reduce_min", Rule{ .vector = .{ .fold = .min } } },
+    .{ "simd_reduce_max", Rule{ .vector = .{ .fold = .max } } },
+    .{ "simd_reduce_all", Rule{ .vector = .{ .fold = .all } } },
+    .{ "simd_reduce_any", Rule{ .vector = .{ .fold = .any } } },
 });
 
 /// Null means an ordinary function, including an intrinsic whose library body is its definition.
@@ -113,11 +183,37 @@ pub fn find(q: anytype, d: Def) !?Rule {
 }
 
 /// The back end's own operation for this item, if a rewrite does not cover it.
-pub fn machine(ts: rust.ty.Types, rule: Rule, key: T) !?@import("../code/intrinsics.zig").Op {
-    if (rule == .caller_location) return .caller_location;
-    if (rule == .distance) return .pointer_distance;
+pub fn machine(queue: anytype, rule: Rule, key: T) !?@import("../code/intrinsics.zig").Binding {
+    const ts = queue.ts;
+    if (rule == .caller_location) return .{ .simple = .caller_location };
+    if (rule == .distance) return .{ .simple = .pointer_distance };
+    if (rule == .atomic) {
+        const args = ts.items(ts.get(key).fn_def.args);
+        var orders: [2]atomic.Order = undefined;
+        var n: usize = 0;
+        for (args) |arg| if (arg.sort == .const_ and n < orders.len and arg.term() != T.err) {
+            // `VOLATILE` follows the orderings, and no access here is ever merged or dropped.
+            if (try order(ts, arg.term())) |o| {
+                orders[n] = o;
+                n += 1;
+            }
+        };
+        if (n != @as(usize, if (rule.atomic == .compare_exchange) 2 else 1)) return error.InvalidAtomicOrder;
+        return .{ .atomic = .{ .kind = rule.atomic, .order = orders[0], .failure = if (n == 2) orders[1] else null } };
+    }
+    if (rule == .vector) return if (try vectors.native(queue, rule.vector, key)) |op| .{ .vector = op } else null;
     if (rule != .bits or !try bits.wideRotation(ts, rule.bits, ts.items(ts.get(key).fn_def.args)[0].term())) return null;
-    return if (rule.bits == .rotate_left) .rotate_left else .rotate_right;
+    return .{ .simple = if (rule.bits == .rotate_left) .rotate_left else .rotate_right };
+}
+
+/// The library declares the orderings in this order. Null for a constant that is no enum.
+fn order(ts: rust.ty.Types, k: T) !?atomic.Order {
+    if (ts.tag(k) != .ct_tree) return null;
+    const fields = ts.items(ts.get(k).ct_tree.fields);
+    if (fields.len != 1 or ts.tag(fields[0].term()) != .ct_int) return error.InvalidAtomicOrder;
+    const all = [_]atomic.Order{ .relaxed, .release, .acquire, .acq_rel, .seq_cst };
+    const n = ts.get(fields[0].term()).ct_int.w0;
+    return if (n < all.len) all[n] else error.InvalidAtomicOrder;
 }
 
 fn constant(ts: rust.ty.Types, t: T, n: u128) !T {
@@ -159,7 +255,7 @@ pub const Rewrite = struct {
         };
     }
 
-    fn typeOf(r: *Rewrite, op: g.Operand) !T {
+    pub fn typeOf(r: *Rewrite, op: g.Operand) !T {
         return g.operandType(r.ts, r.locals.items, r.projections.items, op);
     }
 
@@ -167,7 +263,7 @@ pub const Rewrite = struct {
         return g.placeType(r.ts, r.locals.items, r.projections.items, p);
     }
 
-    fn extend(r: *Rewrite, p: g.Place, steps: []const g.Projection) !g.Place {
+    pub fn extend(r: *Rewrite, p: g.Place, steps: []const g.Projection) !g.Place {
         const at: u32 = @intCast(r.projections.items.len);
         try r.projections.ensureUnusedCapacity(r.a, p.path.len + steps.len);
         r.projections.appendSliceAssumeCapacity(r.projections.items[p.path.start..][0..p.path.len]);
@@ -176,7 +272,7 @@ pub const Rewrite = struct {
     }
 
     /// The operand's own place, or a new local that holds a constant.
-    fn home(r: *Rewrite, block: *g.BlockInfo, op: g.Operand) !g.Place {
+    pub fn home(r: *Rewrite, block: *g.BlockInfo, op: g.Operand) !g.Place {
         if (op != .constant) return if (op == .copy) op.copy else op.move;
         return r.temporary(block, op.constant.ty, .{ .use = op });
     }
@@ -192,7 +288,7 @@ pub const Rewrite = struct {
         return constant(r.ts, t, n);
     }
 
-    fn push(r: *Rewrite, block: *g.BlockInfo, st: g.Statement) !void {
+    pub fn push(r: *Rewrite, block: *g.BlockInfo, st: g.Statement) !void {
         const old = block.statements;
         if (old.start + old.len != r.statements.items.len) {
             const at: u32 = @intCast(r.statements.items.len);
@@ -225,8 +321,8 @@ pub const Rewrite = struct {
         if (rule == .select_eval) return r.select(queue, block, c, args);
         const dest = try r.placeType(c.dest);
         const arity: usize = switch (rule) {
-            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance => return error.InvalidIntrinsic,
-            .bits => |op| op.arity(),
+            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance, .atomic => return error.InvalidIntrinsic,
+            inline .bits, .vector => |op| op.arity(),
             .fact, .check, .inhabited => 0,
             .skip => args.len,
             .read, .transmute, .use, .value_fact, .discriminant, .metadata, .assume => 1,
@@ -235,7 +331,11 @@ pub const Rewrite = struct {
         };
         if (args.len != arity) return error.CallArity;
         const value: ?g.Rvalue = switch (rule) {
-            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance => unreachable,
+            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance, .atomic => unreachable,
+            .vector => |op| {
+                try vectors.lower(r, queue, block, op, args, c.dest, dest);
+                return r.jump(block, c);
+            },
             .bits => |op| try bits.lower(r, block, op, args, generics[0].term(), dest),
             .binary => |op| .{ .binary = .{ .op = op, .lhs = args[0], .rhs = args[1] } },
             .unchecked => |op| .{ .unchecked = .{ .op = op, .lhs = args[0], .rhs = args[1] } },
@@ -401,3 +501,53 @@ pub const Rewrite = struct {
         return if (queue.program == null) 2 else 1;
     }
 };
+
+test "rust.code atomics of every width and pointers, and addresses as numbers" {
+    const dispatch = @import("../code/dispatch.zig");
+    const prelude =
+        \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {} #[lang="panic_bounds_check"] fn bounds(i:usize,n:usize)->!{loop{}}
+        \\enum O{Relaxed,Release,Acquire,AcqRel,SeqCst}
+        \\#[rustc_intrinsic] unsafe fn atomic_load<T,const R:O,const V:bool>(p:*const T)->T;
+        \\#[rustc_intrinsic] unsafe fn atomic_store<T,const R:O,const V:bool>(p:*mut T,v:T);
+        \\#[rustc_intrinsic] unsafe fn atomic_xchg<T,const R:O>(p:*mut T,v:T)->T;
+        \\#[rustc_intrinsic] unsafe fn atomic_cxchg<T,const R:O,const F:O>(p:*mut T,o:T,v:T)->(T,bool);
+        \\#[rustc_intrinsic] unsafe fn atomic_cxchgweak<T,const R:O,const F:O>(p:*mut T,o:T,v:T)->(T,bool);
+        \\#[rustc_intrinsic] unsafe fn atomic_xadd<T,U,const R:O>(p:*mut T,v:U)->T;
+        \\#[rustc_intrinsic] unsafe fn atomic_xsub<T,U,const R:O>(p:*mut T,v:U)->T;
+        \\#[rustc_intrinsic] unsafe fn atomic_and<T,U,const R:O>(p:*mut T,v:U)->T;
+        \\#[rustc_intrinsic] unsafe fn atomic_nand<T,U,const R:O>(p:*mut T,v:U)->T;
+        \\#[rustc_intrinsic] unsafe fn atomic_or<T,U,const R:O>(p:*mut T,v:U)->T;
+        \\#[rustc_intrinsic] unsafe fn atomic_xor<T,U,const R:O>(p:*mut T,v:U)->T;
+        \\#[rustc_intrinsic] unsafe fn atomic_max<T,const R:O>(p:*mut T,v:T)->T;
+        \\#[rustc_intrinsic] unsafe fn atomic_min<T,const R:O>(p:*mut T,v:T)->T;
+        \\#[rustc_intrinsic] unsafe fn atomic_umax<T,const R:O>(p:*mut T,v:T)->T;
+        \\#[rustc_intrinsic] unsafe fn atomic_umin<T,const R:O>(p:*mut T,v:T)->T;
+        \\#[rustc_intrinsic] unsafe fn atomic_fence<const R:O>();
+        \\#[rustc_intrinsic] unsafe fn atomic_singlethreadfence<const R:O>();
+        \\#[rustc_intrinsic] const unsafe fn arith_offset<T>(p:*const T,n:isize)->*const T;
+        \\
+    ;
+    var failed: usize = 0;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{
+        "let mut x=5u8; let p=&raw mut x; atomic_store::<_,{O::Release},false>(p,250u8); let o=atomic_xadd::<_,u8,{O::AcqRel}>(p,9u8); if o==250 {atomic_load::<_,{O::Acquire},false>(p) as i32+34} else {0}",
+        "let mut x=-7i64; let p=&raw mut x; atomic_max::<_,{O::SeqCst}>(p,3i64); atomic_min::<_,{O::Relaxed}>(p,-40i64); atomic_xsub::<_,i64,{O::Release}>(p,-77i64); atomic_load::<_,{O::SeqCst},true>(p) as i32",
+        "let mut x=0xffffu16; let p=&raw mut x; let a=atomic_umin::<_,{O::Acquire}>(p,40u16); let b=atomic_umax::<_,{O::Acquire}>(p,33u16); if a==0xffff && b==40 {x as i32-3} else {0}",
+        "let mut x=0b1100u32; let p=&raw mut x; atomic_and::<_,u32,{O::AcqRel}>(p,0b0110u32); atomic_or::<_,u32,{O::AcqRel}>(p,0b1u32); atomic_xor::<_,u32,{O::AcqRel}>(p,0b100000u32); let o=atomic_nand::<_,u32,{O::AcqRel}>(p,0u32); if x== !0 {o as i32} else {0}",
+        "let mut x=30usize; let p=&raw mut x; let (o,y)=atomic_cxchg::<_,{O::AcqRel},{O::Acquire}>(p,30usize,36usize); let (n,z)=atomic_cxchg::<_,{O::SeqCst},{O::Relaxed}>(p,30usize,99usize); atomic_fence::<{O::SeqCst}>(); atomic_singlethreadfence::<{O::Release}>(); if y && !z && o==30 {n as i32+1} else {0}",
+        // A pointer is exchanged as one, and counted in bytes.
+        "let mut a=[36i32,37]; let mut p=&raw mut a[0]; let q=&raw mut p; let mut d=0i32; let old=atomic_xadd::<*mut i32,usize,{O::AcqRel}>(q,4usize); let r=atomic_load::<*mut i32,{O::Acquire},false>(q); let v=*old+*r; atomic_store::<*mut i32,{O::Release},false>(q,&raw mut d); atomic_xchg::<*mut i32,{O::AcqRel}>(q,r); loop{ let (_,y)=atomic_cxchgweak::<*mut i32,{O::AcqRel},{O::Relaxed}>(q,r,old); if y {break} } v-*p",
+        "let a=[1u32,2,3,37]; let p=arith_offset(&raw const a[0],100); *arith_offset(p,-97) as i32",
+        "let a=[1u16,37]; let n=&raw const a[0] as usize; let p=(n+2) as *const u16; let w=n as u128+2; let q=(&raw const a[0] as u128+2==w) as i32; *p as i32+q-1",
+        "fn g()->i32{37} let f:fn()->i32=g; let n=f as usize; if n!=0 && n as u8==f as u8 {f()} else {0}",
+        "let p=37usize as *const u8; let q=-1i8 as *const u8; let w=(1u128<<64|5) as *const u8; if q as usize==!0 && w as usize==5 {arith_offset(p,5) as usize as i32-5} else {0}",
+    }) |case| {
+        dispatch.expectSource(try std.mem.concat(a, u8, &.{ prelude, "fn f()->i32{unsafe{", case, "}} " }), 37) catch |err| {
+            std.debug.print("case {t}: {s}\n", .{ err, case });
+            failed += 1;
+        };
+    }
+    try std.testing.expectEqual(0, failed);
+}

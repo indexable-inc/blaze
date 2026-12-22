@@ -344,6 +344,9 @@ fn float(w: u32) ?Step {
         24, 25 => .{ .kind = .op, .rd = gpr(w), .a = n },
         else => null,
     };
+    // Fused multiply-add and multiply-subtract, as for the integers above.
+    if (w & 0xFF208000 == 0x1F000000) return .{ .kind = .op, .rd = d, .a = n, .b = m, .c = vec(w >> 10) };
+    if (w & 0xFF208000 == 0x1F008000) return .{ .kind = .op, .rd = d, .a = vec(w >> 10), .b = m, .c = n, .order = .arith };
     if (w & 0xFF20FC1F == 0x1E202000) return .{ .kind = .op, .a = n, .b = m, .order = .compare, .flags_out = true };
     if (w & 0xFF207C00 == 0x1E204000) return .{ .kind = .op, .rd = d, .a = n };
     if (w & 0xFF200C00 == 0x1E200800) return switch (w >> 12 & 15) {
@@ -361,6 +364,7 @@ fn lanes(w: u32) ?Step {
     const m = vec(w >> 16);
     const one = Step{ .kind = .op, .rd = d, .a = n };
     const two = Step{ .kind = .op, .rd = d, .a = n, .b = m };
+    const joined = Step{ .kind = .op, .rd = d, .a = n, .b = m, .order = .arith };
     const onto = Step{ .kind = .op, .rd = d, .a = n, .c = d };
     const accumulate = Step{ .kind = .op, .rd = d, .a = n, .b = m, .c = d };
     if (w & 0xBFE0FC00 == 0x0E000C00) return .{ .kind = .op, .rd = d, .a = gpr(w >> 5) };
@@ -369,11 +373,18 @@ fn lanes(w: u32) ?Step {
     if (w & 0xFFE08400 == 0x6E000400) return onto;
     if (w & 0x9F200400 == 0x0E200400) return switch (w & 0xFFE0FC00) {
         0x4EA09400, 0x4E60CC00 => accumulate,
-        else => two,
+        else => switch (w >> 11 & 31) {
+            // SUB and CMTST share an opcode, as FADD and FSUB, FDIV and FRECPS do.
+            0x05, 0x06, 0x07 => joined,
+            0x10 => if (w >> 29 & 1 == 1) joined else two,
+            0x1A => if (w >> 23 & 1 == 1) joined else two,
+            0x1F => joined,
+            else => two,
+        },
     };
     if (w & 0xBFE0FC00 == 0x2EA08000) return accumulate;
     if (w & 0x9F3E0C00 == 0x0E200800 or w & 0x9F3E0C00 == 0x0E300800 or w & 0xDF3E0C00 == 0x5E300800) return one;
     if (w & 0x9F800400 == 0x0F000400) return if (w >> 11 & 31 == 2) onto else one;
-    if (w & 0xBF208C00 == 0x0E000800 or w & 0xBFE0FC00 == 0x0E000000) return two;
+    if (w & 0xBF208C00 == 0x0E000800 or w & 0xBFE0FC00 == 0x0E000000) return joined;
     return null;
 }

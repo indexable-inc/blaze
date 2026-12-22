@@ -139,6 +139,13 @@ pub const Kind = union(enum(u8)) {
 pub const Tag = std.meta.Tag(Kind);
 
 /// Facts of the whole term, stored in its first word.
+pub fn isRegion(tag: Tag) bool {
+    return switch (tag) {
+        .re_static, .re_erased, .re_param, .re_bound, .re_infer, .re_placeholder => true,
+        else => false,
+    };
+}
+
 pub const Flags = packed struct(u32) {
     tag: u8 = 0,
     has_infer: bool = false,
@@ -149,11 +156,13 @@ pub const Flags = packed struct(u32) {
     has_err: bool = false,
     has_unevaluated: bool = false,
     has_via: bool = false,
+    /// A lifetime that comparing two terms cannot see: erased, or inside a closure.
+    has_hidden: bool = false,
     /// One more than the largest depth that escapes the term.
-    outer: u16 = 0,
+    outer: u15 = 0,
 
     fn join(a: Flags, b: Flags) Flags {
-        const facts = 0xff00;
+        const facts = 0x1ff00;
         var out: Flags = @bitCast(@as(u32, @bitCast(a)) | (@as(u32, @bitCast(b)) & facts));
         out.outer = @max(a.outer, b.outer);
         return out;
@@ -168,7 +177,7 @@ const known: []const []const u32 = blk: {
     out[first_other + 1] = &.{head(.err, .{ .has_err = true })};
     out[first_other + 2] = &.{head(.list, .{})};
     out[first_other + 3] = &.{head(.re_static, .{ .has_region = true })};
-    out[first_other + 4] = &.{head(.re_erased, .{})};
+    out[first_other + 4] = &.{head(.re_erased, .{ .has_hidden = true })};
     const final = out;
     break :blk &final;
 };
@@ -285,6 +294,7 @@ pub const Types = struct {
             .placeholder => .{ .has_placeholder = true },
             .re_placeholder => .{ .has_placeholder = true, .has_region = true },
             .re_static => .{ .has_region = true },
+            .re_erased, .closure, .coroutine, .coroutine_closure => .{ .has_hidden = true },
             .re_bound => |b| .{ .has_region = true, .outer = @intCast(b.depth + 1) },
             .ct_unevaluated => .{ .has_unevaluated = true, .has_alias = true },
             .err => .{ .has_err = true },

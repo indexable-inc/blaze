@@ -566,6 +566,10 @@ pub fn For(comptime Isa: type) type {
                     if (op == .call or !c.inlineCall(i)) return;
                     for (c.in.f.callArgsOf(i)) |v| c.group_deps[i] |= try c.operand(v);
                     c.must |= c.group_deps[i];
+                    if (ssa.VectorOp.decode(c.aux[i])) |v| if (v.ordered()) {
+                        const args = c.in.f.callArgsOf(i);
+                        try c.pair(.arith, try c.operand(args[0]), try c.operand(args[1]));
+                    };
                     return;
                 },
                 .lhs, .pair, .triple => {},

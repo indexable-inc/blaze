@@ -263,6 +263,10 @@ test "env exec maps selected generation, previews without spawning and returns O
     try t.expectEqualStrings("/missing/guest", json.object.get("store_path").?.string);
     try t.expectEqual(5, json.object.get("cap_flags").?.integer);
     try t.expectError(error.UnknownTool, execute(store, store.root, &.{"unknown"}, &out));
+    // A translated parent starts the x86-64 half of a tool, and the profile hides Rosetta's runtime from it.
+    var translated: c_int = 0;
+    var size: usize = @sizeOf(c_int);
+    if (std.c.sysctlbyname("sysctl.proc_translated", &translated, &size, null, 0) == 0 and translated == 1) return error.SkipZigTest;
     try t.expectEqual(1, try execute(store, store.root, &.{"foreign"}, &out));
 }
 
