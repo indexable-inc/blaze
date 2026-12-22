@@ -19,6 +19,7 @@ const Bytes = std.ArrayList(u8);
 pub const Env = struct { key: []const u8, value: []const u8 };
 pub const Options = struct {
     cfg: cfg.Set = .{},
+    needs: *cfg.Needs,
     file: ?[]const u8 = null,
     included: ?*input.Included = null,
     source: ?[]const u8 = null,
@@ -64,10 +65,10 @@ pub fn run(a: A, name: []const u8, v: tt.View, start: u32, end: u32, opts: Optio
     switch (key) {
         .assert, .core_panic, .std_panic, .unreachable_, .@"asm", .naked_asm, .global_asm => return error.RequiresExpansionContext,
         .cfg => {
-            const yes = try cfg.eval(v, start, last, opts.cfg);
+            const yes = try cfg.eval(v, start, last, opts.cfg, opts.needs);
             return literal(a, v, start, if (yes) .kw_true else .kw_false, "");
         },
-        .cfg_select => return select(a, v, start, end, opts.cfg),
+        .cfg_select => return select(a, v, start, end, opts.cfg, opts.needs),
         .concat, .concat_bytes => {
             const bytes = key == .concat_bytes;
             return string(a, v, start, try concat(a, v, start, end, bytes), bytes);
@@ -165,7 +166,7 @@ fn stop(v: tt.View, start: u32, end: u32, needle: Tag) !u32 {
     return i;
 }
 
-fn select(a: A, v: tt.View, start: u32, end: u32, set: cfg.Set) !Tokens {
+fn select(a: A, v: tt.View, start: u32, end: u32, set: cfg.Set, needs: *cfg.Needs) !Tokens {
     const tags = v.tokens.tags;
     var from: ?u32 = null;
     var to: u32 = 0;
@@ -174,7 +175,7 @@ fn select(a: A, v: tt.View, start: u32, end: u32, set: cfg.Set) !Tokens {
         const arrow = try stop(v, i, end, .fat_arrow);
         if (arrow == i or arrow == end or arrow + 1 == end) return error.InvalidCfgArm;
         const wildcard = arrow == i + 1 and std.mem.eql(u8, v.word(i), "_");
-        const active = wildcard or try cfg.eval(v, i, arrow, set);
+        const active = wildcard or try cfg.eval(v, i, arrow, set, needs);
         i = arrow + 1;
         const block = tags[i] == .l_brace;
         const close = if (block) v.mate[i] else blk: {
@@ -345,7 +346,9 @@ test "rust.builtin values, selected token origins and expansion context" {
     const symbols = try a.create(tt.Symbols);
     try symbols.init(a);
     defer symbols.deinit();
+    var needs: cfg.Needs = .{};
     const opts: Options = .{
+        .needs = &needs,
         .source = "x\nβ ",
         .offset = 5,
         .module = "a::b",
@@ -432,7 +435,8 @@ fn expandInner(c: *Crate, h: *const Crate, scope: ids.Def, name: []const u8, p: 
     const loc = c.builtins.files.get(at.buffer) orelse input.Included{ .file = file.from.file, .source = c.data.items[@backingInt(at.buffer)].src };
     const key = if (std.mem.eql(u8, name, "unreachable")) Key.unreachable_ else std.meta.stringToEnum(Key, name) orelse return @import("builtin/special.zig").expand(c, p, name, start, end);
     const target: ids.Buffer = @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));
-    var options: Options = .{ .cfg = c.options.cfg, .file = loc.file, .source = loc.source, .offset = if (file.tokens.starts) |s| s[@backingInt(file.tree.token(at.node))] else null, .read = c.options.read };
+    var needs: cfg.Needs = .{};
+    var options: Options = .{ .cfg = c.options.cfg, .needs = &needs, .file = loc.file, .source = loc.source, .offset = if (file.tokens.starts) |s| s[@backingInt(file.tree.token(at.node))] else null, .read = c.options.read };
     if (key == .module_path) options.module = try moduleName(c, c.table.enclosingModule(c.scope(scope)));
     switch (key) {
         .line, .column => {
@@ -486,7 +490,9 @@ fn expandInner(c: *Crate, h: *const Crate, scope: ids.Def, name: []const u8, p: 
         }
         return error.MissingConstructor;
     }
-    return run(c.a, name, v, start, end, options);
+    const out = try run(c.a, name, v, start, end, options);
+    try c.gate(p, &needs);
+    return out;
 }
 
 test "rust.builtin resolved aliases keep derive methods, user operands and program errors" {
