@@ -46,6 +46,30 @@ const Workspace = struct {
         return .{ .crates = session.crates.items, .root = plan.built[index] orelse return error.InvalidBuildOrder, .incomplete = incomplete };
     }
 };
+// An extern block can declare the same language hook in multiple scopes.
+// Keep all declarations addressable, but only definitions provide a hook.
+fn providers(a: A, crates: []const *const rust.names.Crate) ![]const *const rust.names.Crate {
+    var copy: ?[]*const rust.names.Crate = null;
+    for (crates, 0..) |crate, i| {
+        var view: ?*rust.names.Crate = null;
+        for (crate.langItems(), 0..) |entry, j| {
+            const parent = crate.row(entry.def).parent;
+            if (parent != rust.ids.Def.none and crate.row(parent).kind == .foreign_mod) {
+                if (view == null) {
+                    if (copy == null) copy = try a.dupe(*const rust.names.Crate, crates);
+                    const v = try a.create(rust.names.Crate);
+                    v.* = crate.*;
+                    v.langs = .empty;
+                    try v.langs.appendSlice(a, crate.langItems()[0..j]);
+                    copy.?[i] = v;
+                    view = v;
+                }
+            } else if (view) |v| try v.langs.append(a, entry);
+        }
+    }
+    return copy orelse crates;
+}
+
 const Counts = struct {
     total: usize = 0,
     typed: usize = 0,
@@ -89,10 +113,11 @@ const Counts = struct {
         const ts: rust.ty.Types = .{ .global = try a.create(rust.ty.Global), .local = try a.create(rust.ty.Types.Local) };
         try ts.global.init(a);
         try ts.local.?.init(a);
-        var db = DB.init(a, symbols, ts.global, input.crates, sizes, 1) catch |err| {
+        const indexed = try providers(a, input.crates);
+        var db = DB.init(a, symbols, ts.global, indexed, sizes, 1) catch |err| {
             if (err != error.DuplicateLanguageItem) return err;
             var seen = std.EnumSet(rust.query.LangItem).empty;
-            for (input.crates) |crate| for (crate.langItems()) |entry| {
+            for (indexed) |crate| for (crate.langItems()) |entry| {
                 const item = std.meta.stringToEnum(rust.query.LangItem, symbols.get(entry.name)) orelse continue;
                 if (seen.contains(item)) try c.note(keep, try std.fmt.allocPrint(a, "duplicate lang {s}", .{@tagName(item)}), 1);
                 seen.insert(item);
