@@ -91,10 +91,7 @@ pub const Frame = struct {
     }
 
     pub fn pointee(self: *Frame, t: ty.Ty) !ty.Ty {
-        const elem = switch (self.ts.get(t)) {
-            inline .ref, .ptr => |p| p.ty,
-            else => return error.GapPointerType,
-        };
+        const elem = try @import("places.zig").pointee(self.ts, t);
         if (slices.fat(self.ts, self.table, t)) return elem;
         if ((self.ts.tag(elem) == .tuple and elem != ty.Ty.unit) or records.nominal(self.ts, elem)) {
             try @import("places.zig").thinWith(self.ts, t, self.table);
