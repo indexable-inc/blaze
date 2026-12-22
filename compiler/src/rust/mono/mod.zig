@@ -27,6 +27,7 @@ pub const Product = struct {
     entry: ssa.FnId = 0,
     module: ssa.Module = .{},
     chain: u32 = 0,
+    effects: []const @import("../ext/effects/row.zig").Row = &.{},
     fault: ?S = null,
     at: Def = Def.none,
     constant: Def = Def.none,
@@ -453,6 +454,7 @@ const Queue = struct {
     pub fn finish(self: *Queue, workers: ?*work.WorkPool) !void {
         var i: usize = 0;
         while (i < self.jobs.items.len) : (i += 1) try self.prepare(i);
+        try @import("../ext/effects/mod.zig").check(self);
         const n = self.jobs.items.len;
         try self.out.module.functions.resize(self.a, n);
         if (workers != null and n >= 2) {
@@ -587,13 +589,17 @@ fn read(_: A, file: S) !S {
 }
 
 pub fn single(a: A, src: S, workers: ?*work.WorkPool, out: *Product) !void {
+    return singleEdition(a, src, workers, out, .rust2024);
+}
+pub fn singleEdition(a: A, src: S, workers: ?*work.WorkPool, out: *Product, edition: rust.ids.Edition) !void {
     source = src;
     defer source = null;
     var s = try Session.init(a, &.{});
-    const c = try s.add(.{ .id = @fromBackingInt(0), .symbols = s.symbols, .edition = .rust2024, .name = "entry", .file = "entry.rs", .read = read, .cfg = .{ .flags = if (out.test_mode) &.{"test"} else &.{} } });
+    const c = try s.add(.{ .id = @fromBackingInt(0), .symbols = s.symbols, .edition = edition, .name = "entry", .file = "entry.rs", .read = read, .cfg = .{ .flags = if (out.test_mode) &.{"test"} else &.{} } });
     try compile(a, s.crates.items, c, workers, out);
 }
 
 test {
     _ = native;
+    _ = @import("../ext/effects/mod.zig");
 }
