@@ -24,7 +24,9 @@ const has = items_data.hasAttribute;
 
 /// How `#[linkage]` places a definition. A weak one gives way to another definition of its symbol.
 /// The program is one module that exports no names, so nothing outside can replace it.
-pub fn linkage(q: *Worker, d: Def) enum { external, weak, extern_weak, other } {
+pub const Linkage = enum { external, weak, extern_weak, other };
+
+pub fn linkage(q: *Worker, d: Def) Linkage {
     if (!has(q, d, "linkage")) return .external;
     var space: [512]u8 = undefined;
     var fixed = std.heap.FixedBufferAllocator.init(&space);
@@ -60,7 +62,7 @@ pub fn tracked(q: *Worker, d: Def) !bool {
 
 /// Where a function reports its caller when it is called through a pointer: its own first token after the attributes.
 pub fn definitionSite(q: *Worker, d: Def) code.constants.Site {
-    const place = q.db.crates[d.crate].row(d).place;
+    const place = q.db.crates[d.crate].column(d, .place);
     return .{ .crate = d.crate, .origin = .{ .place = place, .token = q.src(d, place).tree.token(place.node) } };
 }
 
@@ -70,12 +72,30 @@ pub const Dispatch = struct {
 
     intrinsics: @import("../code/intrinsics.zig").Table = .empty,
     rules: IdMap(Def, ?intrinsics.Rule) = .empty,
+    marks: IdMap(Def, Marks) = .empty,
+    trackers: IdMap(Def, bool) = .empty,
     providers: IdMap(Symbol, Provider) = .empty,
     /// Declarations whose provider has another signature, or needs no code (null).
     forwards: IdMap(T, ?T) = .empty,
     /// Foreign declarations of a language item, which another crate defines.
     hooks: IdMap(Def, ids.Symbol) = .empty,
     indexed: bool = false,
+
+    /// What attributes say about every instance of a function.
+    pub const Marks = struct { linkage: Linkage, naked: bool };
+
+    pub fn marksOf(self: *Dispatch, queue: anytype, d: Def) !Marks {
+        const slot = try self.marks.getOrPut(queue.a, d);
+        if (!slot.found_existing) slot.value_ptr.* = .{ .linkage = linkage(queue.q, d), .naked = queue.q.kind(d) != .closure and has(queue.q, d, "naked") };
+        return slot.value_ptr.*;
+    }
+
+    pub fn tracks(self: *Dispatch, queue: anytype, d: Def) !bool {
+        if (self.trackers.get(d)) |known| return known;
+        const answer = try tracked(queue.q, d);
+        try self.trackers.put(queue.a, d, answer);
+        return answer;
+    }
 
     /// The library's own definition of a runtime symbol that the program does not define.
     fn fallback(queue: anytype, wanted: Symbol) !Symbol {
@@ -107,8 +127,8 @@ pub const Dispatch = struct {
             const crate = q.db.crates[n];
             const runtime = try panicRuntime(q, crate, queue.panic);
             for (crate.langItems()) |item| {
-                const parent = crate.row(item.def).parent;
-                if (parent != Def.none and crate.row(parent).kind == .foreign_mod) try self.hooks.put(queue.a, item.def, item.name);
+                const parent = crate.column(item.def, .parent);
+                if (parent != Def.none and crate.column(parent, .kind) == .foreign_mod) try self.hooks.put(queue.a, item.def, item.name);
             }
             for (crate.rows.items(.kind), 0..) |kind, i| {
                 if (kind != .fn_ and kind != .static) continue;
@@ -155,7 +175,7 @@ pub const Dispatch = struct {
         const f = queue.ts.get(key).fn_def;
         if (q.kind(f.def) != .fn_ or q.node(f.def) != .item_fn) return key;
         const replaceable: ?Symbol = if (q.node(f.def).item_fn.body == .none) null else blk: {
-            if (linkage(q, f.def) != .weak) return key;
+            if ((try self.marksOf(queue, f.def)).linkage != .weak) return key;
             break :blk try defined(q, f.def) orelse return key;
         };
         if (replaceable == null) {

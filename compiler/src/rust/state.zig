@@ -450,6 +450,7 @@ pub const Gap = error{
     UnsupportedProbeEmission,
     UnsupportedProbeLintLevel,
     UnsupportedProbeTarget,
+    UnsupportedProfilePackage,
     UnsupportedRegistry,
     UnsupportedResolver,
     UnsupportedSupertrait,

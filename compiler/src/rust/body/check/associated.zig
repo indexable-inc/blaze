@@ -6,6 +6,7 @@ const ty = @import("../../types/ty.zig");
 const fold = @import("../../types/fold.zig");
 const eq = @import("../../types/relate.zig").eq;
 const solver = @import("../../types/solve/root.zig");
+const match = @import("../../types/match.zig");
 const scope = @import("scope.zig");
 const T = ty.Term;
 const Def = ids.Def;
@@ -17,7 +18,13 @@ pub const Candidate = struct { parent: Def, item: Def, is_trait: bool, self: ?T 
 const Match = struct { args: T, sig: T, receiver: ?T = null };
 
 pub fn attempt(c: anytype, s: anytype, at: Expr, target: T, cand: Candidate, dot: bool, commit: bool) anyerror!?Match {
-    if (dot and !(try c.q.signature(cand.item)).has_self) return null;
+    var met: Met = .{};
+    if (dot) {
+        const declared = try c.q.signature(cand.item);
+        if (!declared.has_self) return null;
+        // Most candidates take another form of receiver than the one that is tried, and are refused by what is written.
+        if (!commit and !try met.receiver(c, declared.sig, cand.item, target)) return null;
+    }
     const snap = c.table.snapshot();
     const n = c.pending.items.len;
     var accept = false;
@@ -27,20 +34,22 @@ pub fn attempt(c: anytype, s: anytype, at: Expr, target: T, cand: Candidate, dot
             c.pending.shrinkRetainingCapacity(n);
         }
     }
-    var args = try calls.freshArgs(c, cand.item);
+    var args = try calls.openArgs(c, cand.item, met.found());
 
     var sig: T = .err;
-    const written = if (dot) blk: {
+    const written = if (met.whole) target else if (dot and !commit)
+        try fold.substErase(c.ts, met.pattern, args)
+    else if (dot) blk: {
         sig = try calls.signature(c, cand.item, args);
         const tys = c.ts.items(c.ts.get(sig).sig.tys);
         if (tys.len < 2) return error.MissingReceiver;
         break :blk tys[0].term();
-    } else if (cand.is_trait) c.ts.items(args)[0].term() else try fold.erase(c.ts, try fold.subst(c.ts, (try c.q.impl(cand.parent)).self, args));
+    } else if (cand.is_trait) c.ts.items(args)[0].term() else try fold.substErase(c.ts, (try c.q.impl(cand.parent)).self, args);
     // `impl<R: Try> ControlFlow<R, R::Output>`: a goal of its own compares the associated type.
     const required = try calls.deferProjections(c, at, written);
     const goal = c.pending.items.len;
     if (cand.self) |self| if (!try eq(&c.table, c.ts.items(args)[0].term(), self)) return null;
-    if (!try eq(&c.table, target, required)) return null;
+    if (!met.whole and !try eq(&c.table, target, required)) return null;
     var receiver: ?T = null;
     if (commit) {
         const wrapped = try scope.arguments(c, at, if (cand.is_trait) cand.parent else null, cand.parent, cand.item, args);
@@ -85,6 +94,36 @@ pub fn attempt(c: anytype, s: anytype, at: Expr, target: T, cand: Candidate, dot
     accept = commit;
     return if (commit) .{ .args = args, .sig = sig, .receiver = receiver } else .{ .args = .no_args, .sig = .err };
 }
+
+/// A method's declared receiver against the one that is tried, without making a term or a variable.
+const Met = struct {
+    /// The receiver as it is declared.
+    pattern: T = .err,
+    /// It matches for exactly the arguments in `found`, so nothing is left to unify.
+    whole: bool = false,
+    bound: [16]?ty.Arg = undefined,
+    len: usize = 0,
+
+    fn found(m: *const Met) []const ?ty.Arg {
+        return if (m.whole) m.bound[0..m.len] else &.{};
+    }
+    /// False if no arguments make the two equal.
+    fn receiver(m: *Met, c: anytype, sig: T, item: Def, target: T) !bool {
+        const tys = c.ts.items(c.ts.get(sig).sig.tys);
+        if (tys.len < 2) return error.MissingReceiver;
+        m.pattern = tys[0].term();
+        const n = (try c.q.generics(item)).count();
+        // Only unification knows what a scoped impl stands for.
+        if (n > m.bound.len or c.ts.flags(target).has_via) return true;
+        m.len = n;
+        const bound = m.bound[0..n];
+        @memset(bound, null);
+        m.pattern = try fold.erase(c.ts, m.pattern);
+        const answer = match.header(&c.table, m.pattern, target, bound);
+        m.whole = answer == .yes;
+        return answer != .no;
+    }
+};
 
 // Probe only the finite numeric family. Arguments and fallback still
 // determine the actual width after method selection.
@@ -149,7 +188,7 @@ fn inScope(c: anytype, at: Expr, name: ids.Symbol) ![]const Def {
     cached.value_ptr.* = &.{};
     const parents = c.q.traitsWithMember(name);
     if (parents.len == 0) return parents;
-    const traits = if (block.len != 0) block else c.q.traitsInScope(c.q.row(c.b.owner).place);
+    const traits = if (block.len != 0) block else c.q.traitsInScope(c.q.column(c.b.owner, .place));
     const entry = try c.scope.getOrPut(c.a, traits.ptr);
     const set = entry.value_ptr;
     if (!entry.found_existing) {
@@ -354,7 +393,7 @@ fn value(c: anytype, e: Expr, p: *const hir.Path) anyerror!T {
 }
 
 fn instantiate(c: anytype, def: Def, args: T) !T {
-    return fold.erase(c.ts, try fold.subst(c.ts, try c.q.typeOf(def), args));
+    return fold.substErase(c.ts, try c.q.typeOf(def), args);
 }
 
 pub fn resolved(c: anytype, e: Expr, def: Def, args: T) !T {
@@ -613,7 +652,7 @@ fn lookup(c: anytype, e: Expr, p: *const hir.Path, name: ids.Symbol) anyerror!T 
     const written: Base = if (p.rest.len == 1) try typeBase(c, e, p) else try chain(c, e, p, p.rest[0 .. p.rest.len - 1]);
     var base = try calls.known(c, try calls.deferProjections(c, e, written.ty));
     // `Matrix::<T, <N as Add<U1>>::Output, <A as Alloc<..>>::Buf<T>>::new`: the values choose among the impls.
-    if (c.ts.flags(written.ty).has_alias and c.ts.flags(base).has_infer) {
+    if (c.ts.flags(written.ty).has_alias and base.isLocal()) {
         try calls.solve(c, false);
         base = try c.table.resolve(base);
     }
@@ -670,7 +709,7 @@ fn supplied(c: anytype, at: anytype, def: Def, args: T, syntax: *const hir.Path.
         const variable = all[position].term();
         const said = if (i == syntax.explicit.len) blk: {
             const default = param.default orelse return refuse(c, at, .wrong_generic_count, .err, .err);
-            break :blk try fold.erase(c.ts, try fold.subst(c.ts, default.term(), args));
+            break :blk try fold.substErase(c.ts, default.term(), args);
         } else blk: {
             const arg = syntax.explicit[i];
             i += 1;
@@ -713,7 +752,7 @@ fn constant(c: anytype, def: Def, expected: T) !T {
         .anon_const => {
             // Its owner can be written in another buffer than an argument that a macro expanded to.
             var context: @import("../../items/context.zig").Context = .{};
-            return @import("../../items/lower.zig").constant(c.q, def, &context, c.q.row(def).place.node, expected);
+            return @import("../../items/lower.zig").constant(c.q, def, &context, c.q.column(def, .place).node, expected);
         },
         else => return error.ExplicitConstArgument,
     }

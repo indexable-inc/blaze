@@ -39,7 +39,7 @@ fn coverage(q: anytype, ts: ty.Types, d: Def, t: ty.Term, value: enum { needed, 
             (if (tr.crate == d.crate) Coverage.local else Coverage.foreign)
         else
             .foreign,
-        .alias => if (value == .open or ts.flags(t).has_infer) .uncovered else return q.fail(d, "orphan projection normalization"),
+        .alias => if (value == .open or t.isLocal()) .uncovered else return q.fail(d, "orphan projection normalization"),
         inline .pattern, .via => |p| coverage(q, ts, d, p.ty, value, depth + 1),
         else => .foreign,
     };
@@ -373,7 +373,7 @@ fn reachable(q: anytype, solver: anytype, d: Def, fact: ty.Term, input: ty.Term,
         const vars = try specialize.fresh(q, id, table);
         var aliases: std.ArrayList(types.relate.Deferred) = .empty;
         defer aliases.deinit(table.a);
-        const head = try types.relate.generalize(table, try types.fold.eraseFree(ts, try types.fold.subst(ts, header.args, vars)), &aliases, .refuse);
+        const head = try types.relate.generalize(table, try types.fold.substEraseFree(ts, header.args, vars), &aliases, .refuse);
         if (!try types.relate.eq(table, head, p.args)) continue;
         if ((try solver.prove(fact)).status == .no) continue;
         for (try q.predicates(id)) |bound| {

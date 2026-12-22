@@ -36,6 +36,7 @@ pub const all = blk: {
         "anstyle",
         "arrayvec",
         "async_executor",
+        "async_mix",
         "base64",
         "base64ct",
         "bit_set",
@@ -46,18 +47,25 @@ pub const all = blk: {
         "bumpalo",
         "byteorder",
         "bytes",
+        "chrono",
         "clap_lex",
+        "compact_str",
         "const_oid",
         "convert_case",
         "crc",
         "crc32fast",
+        "crossbeam_channel",
+        "csv",
+        "curves",
         "data_encoding",
+        "derives",
         "either",
         "equivalent",
         "fallible_iterator",
         "fancy_regex",
         "fastrand",
         "fixedbitset",
+        "flume",
         "fnv",
         "foldhash",
         "form_urlencoded",
@@ -92,6 +100,7 @@ pub const all = blk: {
         "nom",
         "once_cell",
         "ordermap",
+        "parking_lot",
         "pem",
         "percent_encoding",
         "petgraph",
@@ -99,9 +108,11 @@ pub const all = blk: {
         "quick_xml",
         "rand_core",
         "rangemap",
+        "rayon",
         "regex",
         "regex_automata",
         "regex_syntax",
+        "roaring",
         "roxmltree",
         "rustc_demangle",
         "rustc_hash",
@@ -111,6 +122,7 @@ pub const all = blk: {
         "semver",
         "serde_json",
         "sha2",
+        "sha3",
         "shlex",
         "simd_adler32",
         "similar",
@@ -118,12 +130,17 @@ pub const all = blk: {
         "slab",
         "smallvec",
         "smol_str",
+        "std_files",
+        "std_pointers",
+        "std_sockets",
+        "std_threads",
         "strsim",
         "subtle",
         "textwrap",
         "time",
         "tinyvec",
         "tokio",
+        "tokio_io",
         "tokio_util",
         "toml_edit",
         "tower",
@@ -137,11 +154,14 @@ pub const all = blk: {
         "unicode_segmentation",
         "unicode_width",
         "unicode_xid",
+        "unwinding",
         "url",
         "utf8parse",
         "uuid",
+        "walkdir",
         "weezl",
         "wildmatch",
+        "winnow",
         "xxhash_rust",
         "zeroize",
     };
@@ -191,6 +211,7 @@ const Dependencies = struct {
 };
 
 const chosen = "BLAZE_PROGRAM";
+const temporary = "TMPDIR";
 
 /// Says for each program whether it does what rustc's does, and returns how many do. One that did not build
 /// in the last run is built alone, so that the others are not built twice. `steady` becomes false when a second build
@@ -233,7 +254,7 @@ fn group(gpa: A, io: Io, lib: *const Library, oracles: rustc.Oracles, programs: 
     var good: std.ArrayList(Program) = .empty;
     for (programs, stops) |p, stop| try (if (stop) &bad else &good).append(a, p);
     if (bad.items.len == 0 or good.items.len == 0) {
-        try w.print("run: {d} programs do not build together ({t}), so each half is built\n", .{ programs.len, why });
+        try w.print("{s}run: {d} programs do not build together ({t}), so each half is built\n", .{ out.written(), programs.len, why });
         try w.flush();
         const half = programs.len / 2;
         return try group(gpa, io, lib, oracles, programs[0..half], panic, pool, steady, w) + try group(gpa, io, lib, oracles, programs[half..], panic, pool, steady, w);
@@ -311,7 +332,7 @@ fn together(a: A, io: Io, lib: *const Library, oracles: rustc.Oracles, programs:
     for (programs, text.modules, runs) |p, source, *r| {
         var inputs: std.ArrayList(S) = .empty;
         var argvs: std.ArrayList([]const S) = .empty;
-        try inputs.appendSlice(a, &.{ head, p.name, source });
+        try inputs.appendSlice(a, &.{ head, temporary, p.name, source });
         try argvs.append(a, theirs.shared);
         for (try needed(a, units, p), theirs.commands, files) |yes, argv, digest| if (yes) {
             try inputs.append(a, digest);
@@ -321,7 +342,12 @@ fn together(a: A, io: Io, lib: *const Library, oracles: rustc.Oracles, programs:
         r.expected = try oracles.load(a, io, r.id);
         if (r.expected != null or built) continue;
         try cwd.createDir(io, try join(a, &.{ top, "rustc" }), .default_dir);
-        for (theirs.commands) |argv| if (argv.len != 0) try rustc.build(a, io, argv);
+        var reads: std.ArrayList(S) = .empty;
+        for (units) |u| try reads.append(a, u.package.dir);
+        for (made.plan.?.scripts) |script| if (script) |done| try reads.append(a, done.out_dir);
+        for (reads.items) |*dir| dir.* = try cwd.realPathFileAlloc(io, dir.*, a);
+        const oracle: rustc.Confined = try .init(a, io, top, reads.items);
+        for (theirs.commands) |argv| if (argv.len != 0) try oracle.build(a, io, argv);
         built = true;
     }
     const compared = now();
@@ -363,13 +389,23 @@ const Runs = struct {
         var env: std.process.Environ.Map = .init(a);
         try env.put(chosen, r.program.name);
         const expected = r.expected orelse blk: {
-            const said = try confined.capture(a, all_runs.io, all_runs.app, all_runs.theirs, &env);
+            const said = try all_runs.capture(a, all_runs.theirs, r.program, &env);
             try all_runs.oracles.keep(a, all_runs.io, r.id, said);
             break :blk said;
         };
         // Silence would match silence, so a program has to say something.
         if (r.program.entry == .main and expected.stdout.len == 0) return error.SaysNothing;
-        return rustc.agree(expected, try confined.capture(a, all_runs.io, all_runs.app, all_runs.ours, &env), w);
+        return rustc.agree(expected, try all_runs.capture(a, all_runs.ours, r.program, &env), w);
+    }
+
+    /// Both sides find the same empty folder for temporary files, the only place a program may write.
+    fn capture(all_runs: *const Runs, a: A, executable: S, p: Program, env: *std.process.Environ.Map) !std.process.RunResult {
+        const cwd = Io.Dir.cwd();
+        const dir = try join(a, &.{ all_runs.app, "tmp", p.name });
+        try cwd.createDirPath(all_runs.io, dir);
+        defer cwd.deleteTree(all_runs.io, dir) catch |err| std.log.err("remove {s}: {t}", .{ dir, err });
+        try env.put(temporary, dir);
+        return confined.capture(a, all_runs.io, all_runs.app, executable, env);
     }
 };
 
@@ -389,24 +425,27 @@ fn link(a: A, plan: Plan, top: S, app: S, panic: Panic) !struct { commands: []co
     var last: ?S = null;
     for (plan.units, argvs, libs) |given, *argv, *built| {
         // Build scripts ran confined before, and only their stored output is used.
-        if (given.host or given.target.kind == .build) continue;
+        if (given.target.kind == .build) continue;
         const u = if (given.build_script) |script| try (plan.scripts[script] orelse return error.MissingBuildScriptOutput).apply(a, given) else given;
         const program = u.target.kind == .bin;
-        const out = try join(a, &.{ path, if (program) "app" else try std.fmt.allocPrint(a, "lib{s}-{s}.rlib", .{ u.crate_name, u.package.version }) });
+        const macro = u.target.kind == .proc_macro;
+        // A macro and what it needs run in rustc. The program can need the same crate with other features.
+        const form: S, const version = if (u.host) .{ if (macro) "proc-macro" else "rlib", try std.fmt.allocPrint(a, "{s}-host", .{u.package.version}) } else .{ if (program) "bin" else "rlib", u.package.version };
+        const out = try join(a, &.{ path, if (program) "app" else try std.fmt.allocPrint(a, "lib{s}-{s}.{s}", .{ u.crate_name, version, if (macro) "dylib" else "rlib" }) });
         var args: std.ArrayList(S) = .empty;
-        try args.appendSlice(a, &.{ "--cap-lints=allow", if (program) "--crate-type=bin" else "--crate-type=rlib", "--crate-name", u.crate_name, "--edition", @tagName(u.edition)["rust".len..], u.root, "-o", out, "-L", path });
+        try args.appendSlice(a, &.{ "--cap-lints=allow", try std.fmt.allocPrint(a, "--crate-type={s}", .{form}), "--crate-name", u.crate_name, "--edition", @tagName(u.edition)["rust".len..], u.root, "-o", out, "-L", path });
         try args.append(a, try std.fmt.allocPrint(a, "--remap-path-prefix={s}/=", .{app}));
         // Two versions of one crate need different symbols.
-        try args.append(a, try std.fmt.allocPrint(a, "-Cmetadata={s}", .{u.package.version}));
+        try args.append(a, try std.fmt.allocPrint(a, "-Cmetadata={s}", .{version}));
         for (u.cfgs) |cfg| try args.appendSlice(a, &.{ "--cfg", cfg });
         for (u.features) |feature| try args.appendSlice(a, &.{ "--cfg", try std.fmt.allocPrint(a, "feature=\"{s}\"", .{feature}) });
+        if (macro) try args.appendSlice(a, &.{ "--extern", "proc_macro" });
         if (program) shared = try rustc.command(a, panic, args.items, u.env);
         for (u.dependencies) |dep| {
-            // rustc would run a macro unconfined.
-            const lib = libs[dep.unit] orelse return error.GapOracleMacro;
+            const lib = libs[dep.unit] orelse return error.UnitOrder;
             try args.appendSlice(a, &.{ "--extern", try std.fmt.allocPrint(a, "{s}={s}", .{ dep.extern_name, lib }) });
         }
-        argv.* = try rustc.command(a, panic, args.items, u.env);
+        argv.* = try rustc.command(a, if (u.host) .unwind else panic, args.items, u.env);
         if (program) last = out else built.* = out;
     }
     return .{ .commands = argvs, .shared = shared, .program = last orelse return error.NoTargets };
@@ -423,4 +462,28 @@ test "rust.ladder joined programs are modules, and what one needs the package ne
     try std.testing.expect(std.mem.endsWith(u8, text.main, "mod program_x;\nmod program_y;\nfn main() -> std::process::ExitCode {\n    match std::env::var(\"BLAZE_PROGRAM\").unwrap().as_str() {\n        \"x\" => program_x::start(),\n        \"y\" => program_y::start(),\n        name => panic!(\"no program {name}\"),\n    }\n}\n"));
     try std.testing.expect(std.mem.startsWith(u8, text.modules[0], "//! a = \"=1.0.0\"\n//! b = \"=2.0.0\"\nfn main() {}\n//! c\npub fn start"));
     try std.testing.expect(std.mem.indexOf(u8, text.modules[1], "from(run() as u8)") != null);
+}
+
+test "rust.ladder programs that share a crate share its version, or one build cannot hold them" {
+    var versions: std.array_hash_map.String(Program) = .empty;
+    defer versions.deinit(std.testing.allocator);
+    for (all) |p| {
+        var lines = dependencies(p);
+        while (lines.next()) |line| {
+            const name = line[0 .. std.mem.indexOf(u8, line, " = ") orelse return error.InvalidDependency];
+            const slot = try versions.getOrPut(std.testing.allocator, name);
+            if (!slot.found_existing) slot.value_ptr.* = p;
+            var other = dependencies(slot.value_ptr.*);
+            const first = while (other.next()) |l| {
+                if (std.mem.startsWith(u8, l, name) and std.mem.startsWith(u8, l[name.len..], " = ")) break l;
+            } else unreachable;
+            errdefer std.debug.print("{s} and {s} name two versions of {s}\n", .{ slot.value_ptr.name, p.name, name });
+            try std.testing.expectEqualStrings(exact(first), exact(line));
+        }
+    }
+}
+
+fn exact(line: S) S {
+    const at = std.mem.indexOf(u8, line, "\"=") orelse return line;
+    return line[at + 2 .. std.mem.indexOfScalarPos(u8, line, at + 2, '"') orelse line.len];
 }

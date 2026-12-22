@@ -17,7 +17,8 @@ const Part = extern struct { live: u32 = 0, known: u32 = none };
 /// A flag's value, or the enum whose discriminant a local holds.
 const Value = extern struct { tag: enum(u32) { unknown, flag, enumeration } = .unknown, v: u32 = 0 };
 
-const max_states = 20_000;
+/// States that one body may take. A test of the cost of a large body sets less.
+pub threadlocal var most: usize = 20_000;
 
 /// Why a body, or the rest of its paths, was not checked.
 pub const Reason = enum { states, drop_with };
@@ -285,7 +286,7 @@ fn Audit(comptime Pass: type) type {
             @memset(s.values, .{});
             for (s.roots, 0..) |root, l| if (root != none) s.set(root, l > 0 and l <= s.b.args);
             try s.to(.entry);
-            for (0..max_states) |_| {
+            for (0..most) |_| {
                 const next = s.work.pop() orelse return;
                 s.load(next.state);
                 const block = s.b.blocks[@backingInt(next.block)];

@@ -162,7 +162,7 @@ pub fn find(queue: anytype, key: T) anyerror!bool {
         .assoc_fn => {
             if (try extra(queue, f)) |source| {
                 const item = try ts.make(.{ .fn_def = .{ .def = f.def, .args = try ts.list(ts.items(f.args)[0 .. ts.items(f.args).len - 1]) } });
-                if (try byValue(queue, item, source) != key) return error.InvalidVtableReceiver;
+                if ((if (source == item) try indirect(queue, item) else try byValue(queue, item, source)) != key) return error.InvalidVtableReceiver;
                 return true;
             }
             const owner = q.parent(f.def) orelse return error.MissingMethodOwner;
@@ -170,6 +170,7 @@ pub fn find(queue: anytype, key: T) anyerror!bool {
             if (lang == .clone) return clone(queue, key);
             if (lang == .fn_ptr_trait) return address(queue, key);
             const kind: ty.ClosureKind = switch (lang) {
+                // An `AsyncFn` call of what is no async closure returns the future that the callee returns.
                 .@"fn", .async_fn => .fn_,
                 .fn_mut, .async_fn_mut => .fn_mut,
                 .fn_once, .async_fn_once => .fn_once,
@@ -188,7 +189,7 @@ pub fn find(queue: anytype, key: T) anyerror!bool {
     }
 }
 
-/// The argument past the item's own, which names a body that `pointed` or `byValue` makes.
+/// The argument past the item's own, which names a body that `pointed`, `byValue` or `indirect` makes.
 fn extra(queue: anytype, f: anytype) !?T {
     const args = queue.ts.items(f.args);
     return if (args.len == (try queue.q.generics(f.def)).count() + 1) args[args.len - 1].term() else null;
@@ -294,6 +295,31 @@ pub fn byValue(queue: anytype, item: T, source: T) !T {
     try b.end(.{ .call = .{ .callee = .{ .constant = .{ .ty = item, .value = .zero_sized } }, .args = .{ .start = 0, .len = n }, .dest = .of(out), .target = if (diverges) null else @fromBackingInt(1), .unwind = b.unwind } });
     if (!diverges) try b.end(.return_);
     try b.finish(queue, key, n);
+    return key;
+}
+
+/// The function that a pointer to a method of an object type calls: the method has code only in the vtable, so this
+/// asks it there. The method, one argument more than it has, makes its key.
+pub fn indirect(queue: anytype, item: T) !T {
+    const ts = queue.ts;
+    const f = ts.get(item).fn_def;
+    const args = ts.items(f.args);
+    const extended = try queue.scratch.alloc(ty.Arg, args.len + 1);
+    @memcpy(extended[0..args.len], args);
+    extended[args.len] = .of(.ty, item);
+    const key = try ts.make(.{ .fn_def = .{ .def = f.def, .args = try ts.list(extended) } });
+    if (queue.made.contains(key)) return key;
+    const sig = ts.get(try queue.concrete((try queue.q.signature(f.def)).sig, f.args)).sig;
+    if (sig.flags.variadic or sig.abi != .empty) return error.GapCallableShim;
+    const types = ts.items(sig.tys);
+    const n: u32 = @intCast(types.len - 1);
+    var b = try start(queue, key);
+    const out = try b.local(types[n].term());
+    for (types[0..n]) |t| try b.operands.append(b.a, .{ .move = .of(try b.local(t.term())) });
+    const diverges = types[n].term() == T.never;
+    try b.end(.{ .call = .{ .callee = .{ .constant = .{ .ty = item, .value = .zero_sized } }, .args = .{ .start = 0, .len = n }, .dest = .of(out), .target = if (diverges) null else @fromBackingInt(1), .unwind = b.unwind } });
+    if (!diverges) try b.end(.return_);
+    try b.finishAs(queue, key, n, sig.flags);
     return key;
 }
 

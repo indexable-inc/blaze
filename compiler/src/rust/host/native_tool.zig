@@ -113,15 +113,17 @@ fn compiler(a: A, tool: Tool, call: Call, r: Request, why: *S) Refused![]const S
             const to = if (std.mem.eql(u8, name, "/dev/null")) call.nowhere else name;
             if (to.ptr != call.nowhere.ptr and !try within(a, call.out, r.cwd, to)) return error.NativeOutputOutsideOutDir;
             try out.appendSlice(a, &.{ "-o", to });
-        } else if (equals(arg, &.{ "-I", "-isystem", "-iquote", "-idirafter", "-include", "-imacros", "-x", "-MF", "-MT", "-MQ", "-D", "-U", "-L" })) {
+        } else if (equals(arg, &.{ "-I", "-isystem", "-iquote", "-idirafter", "-include", "-imacros", "-x", "-MF", "-MT", "-MQ", "-D", "-U", "-L", "--param" })) {
             i += 1;
             if (i == r.args.len) return error.InvalidNativeArgument;
             try out.appendSlice(a, &.{ arg, r.args[i] });
         } else if (equals(arg, &.{ "-c", "-E", "-S", "-w", "-pipe", "-pthread", "-nostdinc", "-nostdinc++", "-nostdlibinc", "-nostdlib", "-MD", "-MMD", "-MP", "-MG", "-M", "-MM", "-v", "-?", "--version", "-dumpversion", "-dumpmachine", "-dM", "-P", "-C", "-ansi", "-pedantic", "-pedantic-errors", "-Wa,--noexecstack", "-Wa,-mbranches-within-32B-boundaries", "-static", "-xassembler-with-cpp", "-xc", "-xc++", "-xobjective-c", "-xobjective-c++", "-z relro", "-z now", "-z noexecstack" }) or (arg.len != 0 and arg[0] != '-')) {
             try out.append(a, arg);
         } else {
+            // It only shortens the paths in what the sanitizer says.
+            const shortens = starts(arg, &.{"-fsanitize-undefined-strip-path-components="}) != null;
             // Each names a program, a plugin, or a second set of flags.
-            if (starts(arg, &.{ "-Wl,", "-Wa,", "-Wp,", "-fplugin", "-fpass-plugin", "-fuse-ld", "-fmodule", "-fprofile", "-fsanitize-", "-fcrash", "-ftrain", "-fembed", "-mllvm", "-mlinker" }) != null) return error.UnsupportedNativeFlag;
+            if (!shortens and starts(arg, &.{ "-Wl,", "-Wa,", "-Wp,", "-fplugin", "-fpass-plugin", "-fuse-ld", "-fmodule", "-fprofile", "-fsanitize-", "-fcrash", "-ftrain", "-fembed", "-mllvm", "-mlinker" }) != null) return error.UnsupportedNativeFlag;
             // The outputs would belong to the machine that built them.
             if (equals(arg, &.{ "-march=native", "-mcpu=native", "-mtune=native" })) return error.UnsupportedNativeFlag;
             if (starts(arg, &.{ "-O", "-W", "-f", "-m", "-g", "-std=", "-stdlib=", "-D", "-U", "-I", "-isystem", "-include", "-l", "-L" }) == null) return error.UnsupportedNativeFlag;
@@ -170,10 +172,10 @@ fn archiver(a: A, mode: S, call: Call, r: Request, why: *S) Refused![]const S {
     var args: std.ArrayList(S) = .empty;
     try args.append(a, mode);
     var files = r.args;
+    if (files.len != 0 and std.mem.eql(u8, files[0], "--version")) return a.dupe(S, &.{ mode, "--version" });
     if (std.mem.eql(u8, mode, "ar")) {
         if (files.len == 0) return error.InvalidNativeArgument;
         why.* = files[0];
-        if (std.mem.eql(u8, files[0], "--version")) return a.dupe(S, &.{ "ar", "--version" });
         for (std.mem.trimStart(u8, files[0], "-")) |c| if (std.mem.findScalar(u8, "rcqsuvDUS", c) == null) return error.UnsupportedNativeFlag;
         try args.append(a, files[0]);
         files = files[1..];
@@ -234,6 +236,9 @@ test "rust.host native tool passes known flags in Zig's words and refuses the re
         .{ "aarch64-linux-musl-g++", "-c a.cc", "c++ -target aarch64-linux-musl " ++ head ++ " -c a.cc" },
         .{ "x86_64-linux-gnu-gcc", "--target=x86_64-unknown-linux-gnu -c a.c", "cc -target x86_64-linux-gnu " ++ head ++ " -c a.c" },
         .{ "x86_64-linux-gnu-ar", "cq /o/liba.a /o/a.o", "ar cq /o/liba.a /o/a.o" },
+        .{ "x86_64-linux-gnu-ranlib", "--version", "ranlib --version" },
+        .{ "x86_64-linux-gnu-gcc", "--param ssp-buffer-size=4 -c a.c", "cc -target x86_64-linux-gnu " ++ head ++ " --param ssp-buffer-size=4 -c a.c" },
+        .{ "x86_64-linux-gnu-gcc", "-fsanitize-undefined-strip-path-components=-1 -c a.c", "cc -target x86_64-linux-gnu " ++ head ++ " -fsanitize-undefined-strip-path-components=-1 -c a.c" },
         .{ "cc", "--version", "cc -target aarch64-macos --version -E" },
         .{ "ar", "cqD /o/liba.a /o/a.o", "ar cqD /o/liba.a /o/a.o" },
         .{ "ranlib", "/o/liba.a", "ranlib /o/liba.a" },

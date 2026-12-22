@@ -295,7 +295,7 @@ fn target(c: anytype, p: h.Pat, t: T, path: *const h.Path) !Target {
                 if (path.args.len != 0 and path.args[0].on_owner != (path.rest.len != 0)) return report(c, p, .other, t, .err);
                 const said = if (path.args.len != 0) try associated.explicit(c, p, item, args, &path.args[0]) else args;
                 raw = try fold.subst(c.ts, try q.typeOf(item), said);
-                const aliased = try calls.normalized(c, try c.table.resolve(try fold.erase(c.ts, try fold.subst(c.ts, try q.typeOf(item), args))));
+                const aliased = try calls.normalized(c, try c.table.resolve(try fold.substErase(c.ts, try q.typeOf(item), args)));
                 if (c.ts.tag(aliased) != .adt) return error.PatternKind;
                 fixed = aliased;
                 break :blk c.ts.get(aliased).adt.def;

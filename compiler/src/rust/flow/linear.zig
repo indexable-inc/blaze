@@ -13,6 +13,7 @@ const flow = @import("mod.zig");
 const g = @import("graph.zig");
 const holding = @import("../items/holding.zig");
 const teardown = @import("teardown.zig");
+const Masks = @import("states.zig").Masks;
 const Def = ids.Def;
 const Ty = ty.Ty;
 const A = std.mem.Allocator;
@@ -119,23 +120,19 @@ pub const Plan = struct {
         return (p.slots.len + 63) / 64;
     }
 
-    fn words(p: *const Plan, state: anytype) @TypeOf(state) {
-        return state[state.len - p.width() ..];
-    }
     fn fill(p: *const Plan, state: anytype, lo: u32, hi: u32, live: bool) void {
-        const w = p.words(state);
-        var it: Masks = .{ .lo = lo, .hi = hi };
-        while (it.next()) |m| if (live) {
-            w[m.word].assigned |= m.bits;
-        } else {
-            w[m.word].assigned &= ~m.bits;
-        };
+        const base = state.width - p.width();
+        var it: Masks = .{ .at = lo, .end = hi };
+        while (it.next()) |m| {
+            const w = state.at(base + m.word);
+            if (live) w.assigned |= m.bits else w.assigned &= ~m.bits;
+        }
     }
     fn first(p: *const Plan, state: anytype, lo: u32, hi: u32) ?u32 {
-        const w = p.words(state);
-        var it: Masks = .{ .lo = lo, .hi = hi };
+        const base = state.width - p.width();
+        var it: Masks = .{ .at = lo, .end = hi };
         while (it.next()) |m| {
-            const live = w[m.word].assigned & m.bits;
+            const live = state.get(base + m.word).assigned & m.bits;
             if (live != 0) return @intCast(m.word * 64 + @ctz(live));
         }
         return null;
@@ -349,19 +346,6 @@ pub const Plan = struct {
     pub fn not(p: *const Plan, state: anytype, id: u32, variant: u128) void {
         const c = p.child(id, .{ .variant = true, .index = @intCast(variant) }) orelse return;
         p.fill(state, p.nodes[c].lo, p.nodes[c].hi, false);
-    }
-};
-
-const Masks = struct {
-    lo: u32,
-    hi: u32,
-    fn next(m: *Masks) ?struct { word: usize, bits: u64 } {
-        if (m.lo >= m.hi) return null;
-        const word = m.lo >> 6;
-        const end = @min(m.hi, (word + 1) * 64);
-        const bits = (~@as(u64, 0) >> @intCast(63 - (end - 1) % 64)) & (~@as(u64, 0) << @truncate(m.lo));
-        m.lo = end;
-        return .{ .word = word, .bits = bits };
     }
 };
 

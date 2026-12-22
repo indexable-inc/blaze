@@ -332,6 +332,8 @@ test "rust.host a confined script compiles C, twice with the same bytes" {
 }
 
 test "rust.host a supervisor that is stopped stops its script" {
+    // A process has no signals there.
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var f: Fixture = undefined;
     try f.init("");
     defer f.arena.deinit();

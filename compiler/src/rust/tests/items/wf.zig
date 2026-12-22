@@ -107,6 +107,18 @@ test "rust.items a type names each lifetime of an associated type" {
     for (cases) |case| try table(&.{.{ try std.mem.concat(std.heap.page_allocator, u8, &.{ more, case[0] }), case[1] }});
 }
 
+// Every row was run through rustc. windows-implement writes `T<>`.
+test "rust.items an empty argument list is none" {
+    try table(&.{
+        .{ "trait Has{type O;} fn f<T:Has<>>(x:T<>,y:u8<>,z:T<>::O<>,w:<T<> as Has<>>::O<>)->u8<>{loop{}}", null },
+        .{ "struct Uu;impl Uu<>{fn f(x:Self<>)->Self<>{x}}", null },
+        .{ "struct Vv<T>(T);fn f(x:Vv<>){}", "E0107" },
+        .{ "fn f<T>(x:T<u8>){}", "E0109" },
+        .{ "fn f(x:u8<'static>){}", "E0109" },
+        .{ "struct Uu;impl Uu{fn f(x:Self<u8>){}}", "E0109" },
+    });
+}
+
 test "rust.items a method of an impl serves wherever the trait's is called" {
     const more = "struct Co<'a,T>(&'a T); struct In<'a>(&'a mut &'a u8,fn(&'a u8)->&'a u8); struct W<'a>(&'a u8); trait P{type V;} trait Mk<'a>{type V;} #[lang=\"send\"] unsafe auto trait Send{} enum Option<T>{None,Some(T)} ";
     // Every verdict is rustc's, and every code but the one for `+'static`, which it calls E0477.

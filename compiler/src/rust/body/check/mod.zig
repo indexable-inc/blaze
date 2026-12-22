@@ -383,7 +383,7 @@ pub fn Context(comptime Q: type) type {
                     c.failure = result.faults[0];
                     return error.Reported;
                 }
-                const p = c.q.row(child.b.owner).place;
+                const p = c.q.column(child.b.owner, .place);
                 try c.q.expectConst(child.b.owner, p.node, try child.finish(child.output));
             }
             try @import("operator.zig").decide(c);
@@ -622,7 +622,7 @@ pub fn Context(comptime Q: type) type {
                     const right = c.ts.get(c.table.shallow(target));
                     try ops.castLiteral(c, x.value, source, target);
                     const left = c.ts.get(c.table.shallow(source));
-                    const open = right == .ptr and (c.ts.flags(target).has_infer or c.ts.flags(source).has_infer);
+                    const open = right == .ptr and (target.isLocal() or source.isLocal());
                     if (open or left == .infer or right == .infer) try c.late_casts.append(c.a, .{ .cast = e, .value = x.value, .source = source, .target = target });
                     return target;
                 },
@@ -804,7 +804,7 @@ pub fn numbered(word: []const u8, count: usize) ?u32 {
 }
 
 pub fn fieldType(c: anytype, d: ids.Def, args: T) !T {
-    const value = try types.fold.erase(c.ts, try types.fold.subst(c.ts, try c.q.typeOf(d), args));
+    const value = try types.fold.substErase(c.ts, try c.q.typeOf(d), args);
     if (c.ts.flags(value).has_alias) return calls.deferProjections(c, c.b.value, value);
     return value;
 }

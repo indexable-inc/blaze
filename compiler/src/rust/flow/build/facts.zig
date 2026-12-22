@@ -404,7 +404,7 @@ pub fn copyBounds(facts: *Facts, a: std.mem.Allocator, ts: ty.Types, q: anytype,
     var d = owner;
     for (0..64) |_| {
         for (try q.predicates(d)) |pred| {
-            try preds.append(a, .of(.ty, try types.fold.eraseFree(ts, pred)));
+            try preds.append(a, .of(.ty, try @import("../../types/outlives.zig").eraseBound(ts, pred)));
             const k = ts.get(pred);
             if (k != .is_trait) continue;
             const bound = k.is_trait;

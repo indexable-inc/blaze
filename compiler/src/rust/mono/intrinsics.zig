@@ -232,6 +232,8 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
     .{ "simd_fsqrt", Rule{ .vector = .sqrt } },
     .{ "simd_fma", Rule{ .vector = .{ .fused = .exact } } },
     .{ "simd_relaxed_fma", Rule{ .vector = .{ .fused = .relaxed } } },
+    .{ "simd_funnel_shl", Rule{ .vector = .{ .funnel = .left } } },
+    .{ "simd_funnel_shr", Rule{ .vector = .{ .funnel = .right } } },
     .{ "simd_cast", Rule{ .vector = .cast } },
     .{ "simd_as", Rule{ .vector = .cast } },
     .{ "simd_shuffle", Rule{ .vector = .shuffle } },
@@ -510,8 +512,9 @@ pub const Rewrite = struct {
             .fact => |kind| try r.fact(queue, kind, generics[0].term(), dest),
             .field_offset => try number(r.ts, dest, try r.fieldOffset(queue, generics[0].term(), args)),
             .value_fact => |kind| try r.fact(queue, if (kind == .size) .size else .alignment, generics[0].term(), dest),
-            // A constant has one value whatever the options of a crate, so there every check is on. The run tier has them off.
-            .check => try number(r.ts, .bool, if (queue.program == null) 0 else 1),
+            // A constant has one value whatever the options of a crate, so there every check is on. A program is built in the
+            // development profile, which checks overflow. Checks for undefined behavior stay off in it.
+            .check => |kind| try number(r.ts, .bool, @intFromBool(queue.program != null or kind == .overflow)),
             .three_way => blk: {
                 var sides: [2]g.Operand = undefined;
                 for (&sides, [_]g.BinaryOp{ .gt, .lt }) |*side, op| {

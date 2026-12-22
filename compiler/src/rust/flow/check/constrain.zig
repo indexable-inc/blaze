@@ -1827,7 +1827,7 @@ pub fn Constraints(comptime Q: type) type {
         fn copied(s: *S, t: T) !void {
             if (!s.guarded) return;
             switch (s.ts.tag(t)) {
-                .adt, .tuple, .array, .closure, .alias, .pattern => {},
+                .adt, .tuple, .array, .closure, .coroutine_closure, .alias, .pattern => {},
                 else => return,
             }
             if (try s.quiet(t)) return;
@@ -2213,7 +2213,7 @@ pub fn Constraints(comptime Q: type) type {
                 }
                 for (try s.q.predicates(d)) |p| {
                     const bound = try fold.subst(s.ts, p, s.generic);
-                    try erased.append(s.a, .of(.ty, try fold.eraseFree(s.ts, p)));
+                    try erased.append(s.a, .of(.ty, try outlives.eraseBound(s.ts, p)));
                     try preds.append(s.a, bound);
                 }
                 if (s.q.kind(d) == .trait) {
@@ -2267,14 +2267,13 @@ pub fn Constraints(comptime Q: type) type {
         /// The lifetimes that the traits of an object ask of it, which its own bound must outlive.
         fn kept(s: *S, t: T) ![]const T {
             var list: std.ArrayList(T) = .empty;
-            const binds = s.ts.get(t).dynamic.regions != 0;
             for (try s.own(t)) |row| {
                 if (s.ts.tag(row.pred) != .is_trait) continue;
                 for (try s.q.superPredicates(row.def)) |sup| if (s.ts.tag(sup) == .outlives_ty) {
-                    const r = s.ts.get(try fold.subst(s.ts, sup, s.ts.get(row.pred).is_trait.args)).outlives_ty.region;
+                    const x = s.ts.get(try fold.subst(s.ts, sup, s.ts.get(row.pred).is_trait.args)).outlives_ty;
                     // `for<'x> Tr<'x>` with `trait Tr<'l>: 'l` asks nothing. Nor does one that the object binds.
-                    if (s.ts.tag(r) == .re_bound or binds and r != T.re_static) continue;
-                    try list.append(s.a, r);
+                    if (x.ty != t or s.ts.tag(x.region) == .re_bound) continue;
+                    try list.append(s.a, x.region);
                 };
             }
             return list.items;

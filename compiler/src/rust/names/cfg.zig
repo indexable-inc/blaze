@@ -40,6 +40,11 @@ pub const Set = struct {
         return .abort;
     }
 
+    /// Whether `+` and the like panic in this crate's code where the result does not fit.
+    pub fn overflow(self: Set) bool {
+        return self.contains(false, "overflow_checks", null);
+    }
+
     fn contains(self: Set, target: bool, key: Str, value: ?Str) bool {
         if (value) |s| {
             if (!target and eq(key, "feature")) {

@@ -141,9 +141,8 @@ pub const Store = struct {
         return join(a, &.{ self.home, try hex(a, id), try by.file(a) });
     }
 
-    /// The compiler whose program for `id` is used: the older one while it has one.
+    /// Which of our compilers made the program for `id` that is used. What the older one left there is only compared.
     pub fn compiled(self: Store, a: A, id: Digest) !?Compiler {
-        if (try exists(self.io, try self.program(a, id, .older))) return .older;
         return self.ours(a, id, self.native orelse return null);
     }
 
@@ -233,7 +232,13 @@ pub const Store = struct {
             cache.add(&h, v.value);
         }
         // The same script over other outputs is another run, and one directory cannot hold what both wrote.
-        for (unit.metadata_sources) |src| cache.add(&h, &(outputs[src.script] orelse return error.MissingScriptOutput).digest);
+        // Two programs of one crate can say the same from two directories, and what is built over them names the directory.
+        for (unit.metadata_sources) |src| {
+            const said = outputs[src.script] orelse return error.MissingScriptOutput;
+            cache.add(&h, &said.digest);
+            cache.add(&h, std.fs.path.basename(std.fs.path.dirname(said.out_dir) orelse ""));
+            cache.add(&h, std.fs.path.basename(said.out_dir));
+        }
         const out = try std.mem.concat(a, u8, &.{ "out-", (try hex(a, cache.finish(&h)))[0..16] });
         const tools = try self.toolchain(a) orelse return error.CorruptHostStore;
         var reads: std.ArrayList(S) = .empty;
@@ -490,7 +495,7 @@ test "rust.host two compilers never share a program or an output directory" {
     try t.expectEqual(5, store.count);
     try t.expectEqualDeep(Compiler{ .native = native }, try store.compiled(a, id));
     try tmp.dir.writeFile(t.io, .{ .sub_path = try join(a, &.{ try hex(a, id), "program" }), .data = "older" });
-    try t.expectEqualDeep(@as(Compiler, .older), try store.compiled(a, id));
+    try t.expectEqualDeep(Compiler{ .native = native }, try store.compiled(a, id));
     // A later compiler that makes the same bytes uses the first one's program, and so does the one after it.
     var later = store;
     var last = native;
@@ -523,6 +528,10 @@ test "rust.host two compilers never share a program or an output directory" {
     var given = [_]?host.Output{ .{ .digest = @splat(1), .out_dir = "", .ordered = &.{}, .stdout = "", .stderr = "" }, null };
     const before = try store.imageBy(a, &fed, 1, id, &given, .older);
     given[0].?.digest = @splat(2);
+    try t.expect(!std.mem.eql(u8, before.runtime.out_dir, (try store.imageBy(a, &fed, 1, id, &given, .older)).runtime.out_dir));
+    given[0].?.digest = @splat(1);
+    try t.expectEqualStrings(before.runtime.out_dir, (try store.imageBy(a, &fed, 1, id, &given, .older)).runtime.out_dir);
+    given[0].?.out_dir = "/home/another/out-1";
     try t.expect(!std.mem.eql(u8, before.runtime.out_dir, (try store.imageBy(a, &fed, 1, id, &given, .older)).runtime.out_dir));
 }
 

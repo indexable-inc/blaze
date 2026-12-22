@@ -50,6 +50,7 @@ comptime {
     _ = @import("codegen/x86_64/asm.zig");
     _ = @import("codegen/x86_64/jit_data_test.zig");
     _ = @import("codegen/x86_64/scalar.zig");
+    _ = @import("codegen/x86_64/vendor.zig");
     _ = @import("codegen/x86_64_tests.zig");
     _ = @import("codegen/x86_64_tests/native.zig");
     _ = @import("cpu_features.zig");
@@ -63,6 +64,7 @@ comptime {
     _ = @import("fast/meter.zig");
     _ = @import("fast/squeeze.zig");
     _ = @import("fast/sync.zig");
+    _ = @import("fast/system_exports.zig");
     _ = @import("fast/team.zig");
     _ = @import("fast/work_pool.zig");
     _ = @import("ir/opt.zig");
@@ -82,12 +84,14 @@ comptime {
     _ = @import("ladder/code.zig");
     _ = @import("ladder/commands.zig");
     _ = @import("ladder/compare.zig");
+    _ = @import("ladder/edits.zig");
     _ = @import("ladder/graph.zig");
     _ = @import("ladder/items.zig");
     _ = @import("ladder/ledger.zig");
     _ = @import("ladder/mod.zig");
     _ = @import("ladder/names.zig");
     _ = @import("ladder/oracle.zig");
+    _ = @import("ladder/outputs.zig");
     _ = @import("ladder/packages.zig");
     _ = @import("ladder/parts.zig");
     _ = @import("ladder/plan.zig");
@@ -204,6 +208,7 @@ comptime {
     _ = @import("rust/names/cfg.zig");
     _ = @import("rust/names/crate.zig");
     _ = @import("rust/names/defs.zig");
+    _ = @import("rust/names/files.zig");
     _ = @import("rust/names/format.zig");
     _ = @import("rust/names/imports.zig");
     _ = @import("rust/names/late.zig");
@@ -226,6 +231,7 @@ comptime {
     _ = @import("rust/package/mod.zig");
     _ = @import("rust/package/oracle.zig");
     _ = @import("rust/package/package_source.zig");
+    _ = @import("rust/package/profile.zig");
     _ = @import("rust/package/semver.zig");
     _ = @import("rust/package/targets.zig");
     _ = @import("rust/package/toml.zig");

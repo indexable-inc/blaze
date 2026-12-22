@@ -50,6 +50,8 @@ pub const Walk = struct {
     c: *Crate,
     owner: ids.Def,
     enclosing: ?ids.Def = null,
+    /// Those before the closure that comes next.
+    attrs: []const Place = &.{},
     at: Place,
     heads: IdMap(Key, usize) = .empty,
     stack: std.ArrayList(Entry) = .empty,
@@ -242,7 +244,7 @@ pub const Walk = struct {
         }
         var r = try w.c.resolvePath(w.owner, w.at, ns, first);
         // A module shadows a primitive as a prefix, never as a bare type.
-        if (ns == .types and p.global == .no and p.qself == .none and segments.len == 1 and r.res == .def and w.c.row(r.res.def).kind == .module) {
+        if (ns == .types and p.global == .no and p.qself == .none and segments.len == 1 and r.res == .def and w.c.column(r.res.def, .kind) == .module) {
             const word = w.c.text(w.c.symbol(w.at, t.token(segments[0])));
             if (std.meta.stringToEnum(@import("defs.zig").Prim, word)) |prim| {
                 if (prim != .never) r.res = .{ .prim = prim };
@@ -441,7 +443,10 @@ pub const Walk = struct {
         }
     }
     fn nested(w: *Walk, n: Index, kind: d.Kind) !ids.Def {
-        return w.c.add(.{ .kind = kind, .name = .empty, .vis = .{ .restricted = w.c.scope(w.owner) }, .parent = w.enclosing orelse w.owner, .place = .{ .buffer = w.at.buffer, .node = n } }, .{});
+        return w.attributed(n, kind, .{});
+    }
+    fn attributed(w: *Walk, n: Index, kind: d.Kind, attrs: @import("attrs.zig").Attrs) !ids.Def {
+        return w.c.add(.{ .kind = kind, .name = .empty, .vis = .{ .restricted = w.c.scope(w.owner) }, .parent = w.enclosing orelse w.owner, .place = .{ .buffer = w.at.buffer, .node = n } }, attrs);
     }
     fn constant(w: *Walk, n: Index, context: d.ConstContext) anyerror!void {
         if (n == .none) return;
@@ -504,7 +509,8 @@ pub const Walk = struct {
                 const feature = known("const_closures");
                 if (x.flags.is_const and old and !w.c.enables(feature) and !@import("stability.zig").allowed(w.c, w.at, token, feature))
                     try w.c.fault(w.at, .feature_gate, "const_closures");
-                w.enclosing = try w.nested(n, .closure);
+                w.enclosing = try w.attributed(n, .closure, .{ .places = w.attrs });
+                w.attrs = &.{};
                 if (x.flags.is_async) {
                     // `call_once` can need a future of its own. The place still finds the closure.
                     _ = try w.nested(n, .closure);
@@ -515,15 +521,15 @@ pub const Walk = struct {
                 // `impl A<T = impl B>` in an argument declares two parameters of the function, not one inside the other.
                 const parameter = w.phase == .input or w.impls == .parameter;
                 if (parameter) while (w.enclosing) |e| {
-                    if (w.c.row(e).kind != .param_impl) break;
-                    w.enclosing = w.c.row(e).parent;
+                    if (w.c.column(e, .kind) != .param_impl) break;
+                    w.enclosing = w.c.column(e, .parent);
                 };
                 // Without a row, lowering the type refuses it.
                 if (w.impls != .refused) w.enclosing = try w.nested(n, if (parameter) .param_impl else .opaque_type);
             },
             .block => |x| switch (x.kind) {
                 .plain, .unsafe_, .try_ => {},
-                .const_ => if (outer == null or !std.meta.eql(w.c.row(outer.?).place, w.at)) {
+                .const_ => if (outer == null or !std.meta.eql(w.c.column(outer.?, .place), w.at)) {
                     w.enclosing = try w.nested(n, .anon_const);
                     w.c.rows.items(.const_context)[w.enclosing.?.index] = .inline_body;
                     w.constants += 1;
@@ -536,7 +542,11 @@ pub const Walk = struct {
             else => {},
         }
         switch (node) {
-            inline .param, .param_self, .stmt_let, .stmt_expr, .stmt_macro, .arm, .pat_field, .expr_struct_field, .expr_attrs, .block => |x| if (!try w.enabled(w.at, x.attrs)) return,
+            inline .param, .param_self, .stmt_let, .stmt_expr, .stmt_macro, .arm, .pat_field, .expr_struct_field, .block => |x| if (!try w.enabled(w.at, x.attrs)) return,
+            .expr_attrs => |x| {
+                const attrs = try @import("attrs.zig").read(w.c, w.at, x.attrs) orelse return w.c.inactive.put(w.c.a, w.at, {});
+                if (t.tag(x.value) == .expr_closure) w.attrs = attrs.places;
+            },
             else => {},
         }
         switch (node) {
@@ -580,9 +590,9 @@ pub const Walk = struct {
                 const outer_impls = w.impls;
                 defer w.impls = outer_impls;
                 w.impls = .refused;
-                switch (w.c.row(w.owner).kind) {
+                switch (w.c.column(w.owner, .kind)) {
                     .assoc_fn, .assoc_type, .assoc_const => for (w.ast().list(p.params)) |param| {
-                        if (w.ast().tag(param) == .param_lifetime) try w.unshadowed(w.ast().as(.param_lifetime, param).name, w.c.row(w.owner).parent);
+                        if (w.ast().tag(param) == .param_lifetime) try w.unshadowed(w.ast().as(.param_lifetime, param).name, w.c.column(w.owner, .parent));
                     },
                     else => {},
                 }
@@ -595,7 +605,7 @@ pub const Walk = struct {
                     // `fn f<I: Iterator<Item = impl A>>` and `impl<I: Iterator<Item = impl A>>` declare a parameter too.
                     const outer_impls = w.impls;
                     defer w.impls = outer_impls;
-                    switch (w.c.row(w.owner).kind) {
+                    switch (w.c.column(w.owner, .kind)) {
                         .fn_, .assoc_fn, .impl => w.impls = .parameter,
                         else => {},
                     }
