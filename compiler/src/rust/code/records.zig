@@ -22,7 +22,10 @@ fn wordField(ts: ty.Types, t: ty.Ty) bool {
 
 /// A type of its own whose fields its declaration gives: a struct, union, enum, closure or coroutine.
 pub fn nominal(ts: ty.Types, t: ty.Ty) bool {
-    return ts.tag(t) == .adt or ts.tag(t) == .closure or ts.tag(t) == .coroutine;
+    return switch (ts.tag(t)) {
+        .adt, .closure, .coroutine => true,
+        else => false,
+    };
 }
 
 pub const Table = IdMap(ty.Ty, Record);
@@ -426,7 +429,11 @@ test "rust.code record field projections preserve both words" {
 }
 
 pub fn lookup(table: ?*const Table, t: ty.Ty) !Record {
-    const rec = (table orelse return error.GapRecordLayout).get(t) orelse return error.GapRecordLayout;
+    return (try find(table, t)).*;
+}
+/// The record in its table, until the table grows.
+pub fn find(table: ?*const Table, t: ty.Ty) !*const Record {
+    const rec = (table orelse return error.GapRecordLayout).getPtr(t) orelse return error.GapRecordLayout;
     if (rec.fault) |err| return err;
     return rec;
 }
