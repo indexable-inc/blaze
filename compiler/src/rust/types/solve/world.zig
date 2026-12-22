@@ -450,7 +450,10 @@ test "rust.types adapter chain throughput and recursion limits" {
         std.debug.print("adapter bytes={d} cold_ns={d} cached_ns={d} samples={d}\n", .{ text.len, cold, elapsed, n });
     }
     try std.testing.expect((try s.prove(try w.goal("Wi"))).status == .ambiguous);
-    try std.testing.expect((try s.prove(try w.goal("I" ++ adapters ++ adapters ++ adapters ++ adapters ++ adapters ++ "b"))).status == .overflow);
+    // rustc goes 128 goals deep. Of a deeper chain nothing is known, whatever its end is.
+    const hundred = adapters ++ adapters ++ adapters ++ adapters ++ adapters;
+    try std.testing.expect((try s.prove(try w.goal("I" ++ hundred ++ adapters ++ adapters ++ "b"))).status == .overflow);
+    try std.testing.expect((try s.prove(try w.goal("I" ++ hundred ++ "b"))).status == .no);
     const actual = try s.selectImpl(id('M'), ts.get(try w.goal("Mi")).is_trait.args);
     try std.testing.expectEqual(id(concrete), actual.?.def);
     var nested = try w.parse("t%m%i");
