@@ -158,7 +158,7 @@ fn capture(c: anytype, e: E, s: *Scope, changes: *Changes, x: *const h.Closure, 
             }
             const child = inner.nodes[inner.id];
             const access = if (child.mode == .value and try copied(c, child.ty)) Mode.shared else child.mode;
-            places.record(id, out, access, x.by_move);
+            try places.record(c, id, out, access, x.by_move);
             continue;
         }
         var i = use.end - 1;
@@ -213,7 +213,7 @@ fn capture(c: anytype, e: E, s: *Scope, changes: *Changes, x: *const h.Closure, 
             base = value;
         }
         if (raw) {
-            places.record(id, out, .shared, x.by_move);
+            try places.record(c, id, out, .shared, x.by_move);
             continue;
         }
         const last = s.chain.items[use.start];
@@ -244,7 +244,7 @@ fn capture(c: anytype, e: E, s: *Scope, changes: *Changes, x: *const h.Closure, 
         }
         if (s.patterns.get(last)) |pats| {
             if (!changes.borrows.contains(last)) {
-                if (pats.len == 0) places.record(id, out, .shared, x.by_move);
+                if (pats.len == 0) try places.record(c, id, out, .shared, x.by_move);
                 for (pats) |pat| try places.destructure(c, id, pat, precise, indirect, x.by_move, out);
                 continue;
             }
@@ -270,7 +270,7 @@ fn capture(c: anytype, e: E, s: *Scope, changes: *Changes, x: *const h.Closure, 
         const moved = !called and borrow == null and !try copied(c, base);
         const write = borrow == .mut;
         const access: Mode = if (moved) .value else if (!write) .shared else if (indirect) .unique else .mutable;
-        places.record(id, out, access, x.by_move);
+        try places.record(c, id, out, access, x.by_move);
     }
     out.captures = try places.emit(c, s.outer, around);
 }
@@ -739,6 +739,14 @@ const Mode = enum(u8) { shared, unique, mutable, value };
 const Prefix = struct { local: h.Local, parent: ?usize, field: ?u32 };
 const Place = struct { key: Prefix, ty: T, direct: bool = false, mode: Mode = .shared, shared_deref: ?usize = null };
 
+fn ends(c: anytype, raw: T) !bool {
+    if (comptime !@hasDecl(@TypeOf(c.q.*), "implsOf")) return false;
+    const v = c.ts.get(c.table.shallow(raw));
+    if (v != .adt) return false;
+    var impls = c.q.implsOf(c.q.lang(.drop) orelse return false, .{ .def = v.adt.def });
+    return impls.next() != null;
+}
+
 const Places = struct {
     index: IdMap(Prefix, usize) = .empty,
     nodes: std.ArrayList(Place) = .empty,
@@ -752,7 +760,7 @@ const Places = struct {
         return entry.value_ptr.*;
     }
 
-    fn record(p: *Places, id: usize, out: *t.Closure, access: Mode, by_move: bool) void {
+    fn record(p: *Places, c: anytype, id: usize, out: *t.Closure, access: Mode, by_move: bool) anyerror!void {
         if (access == .value) out.kind = .fn_once else if (access != .shared and out.kind == .fn_) out.kind = .fn_mut;
         const mode = if (by_move) Mode.value else access;
         var at = id;
@@ -760,6 +768,16 @@ const Places = struct {
         if (mode == .value) {
             var i = id;
             while (p.nodes.items[i].key.parent) |parent| : (i = parent) if (p.nodes.items[i].key.field == null) {
+                at = parent;
+            };
+            // Nor out of a value with a destructor: that moves in whole.
+            const taken = p.nodes.items[at].ty;
+            var whole: ?usize = null;
+            i = at;
+            while (p.nodes.items[i].key.parent) |parent| : (i = parent) if (try ends(c, p.nodes.items[parent].ty)) {
+                whole = parent;
+            };
+            if (whole) |parent| if (!try copied(c, taken)) {
                 at = parent;
             };
         }
@@ -790,7 +808,7 @@ const Places = struct {
             if (skip) continue;
             const value = c.table.shallow(try @import("mod.zig").fieldType(c, f, k.adt.args));
             const id = if (split) try p.intern(c.a, .{ .local = p.nodes.items[base].key.local, .parent = base, .field = @intCast(i) }, value) else base;
-            p.record(id, out, if (try copied(c, value)) .shared else .value, by_move);
+            try p.record(c, id, out, if (try copied(c, value)) .shared else .value, by_move);
         }
     }
 
@@ -806,7 +824,7 @@ const Places = struct {
         for (c.pat_derefs[i]) |ref| {
             if (c.ts.tag(ref) == .adt) {
                 // Which member the union holds is read from the whole value.
-                p.record(id, out, .shared, by_move);
+                try p.record(c, id, out, .shared, by_move);
                 precise = false;
             } else if (precise and !by_move) {
                 id = try p.intern(c.a, .{ .local = local, .parent = id, .field = null }, c.ts.get(ref).ref.ty);
@@ -823,7 +841,7 @@ const Places = struct {
                     .move => if (try copied(c, value)) .shared else .value,
                     .ref => |m| if (m == .not) .shared else if (indirect) .unique else .mutable,
                 };
-                p.record(id, out, mode, by_move);
+                try p.record(c, id, out, mode, by_move);
                 if (b.sub.unwrap()) |child| try p.destructure(c, id, child, precise, indirect, by_move, out);
             },
             .ref => |r| {
@@ -839,7 +857,7 @@ const Places = struct {
                 } else {
                     const adt = try c.q.adt(c.ts.get(value).adt.def);
                     precise = precise and adt.kind == .struct_ and adt.repr.pack == null;
-                    if (adt.kind == .enum_) p.record(id, out, .shared, by_move);
+                    if (adt.kind == .enum_) try p.record(c, id, out, .shared, by_move);
                     const variant = adt.variants[c.pat_resolution[i].variant];
                     count = variant.fields.len;
                     if (node == .struct_) {
@@ -863,10 +881,10 @@ const Places = struct {
             },
             .or_ => |children| for (c.b.list(children)) |child| try p.destructure(c, id, child, precise, indirect, by_move, out),
             .slice => |children| {
-                p.record(id, out, .shared, by_move);
+                try p.record(c, id, out, .shared, by_move);
                 for (c.b.list(children)) |child| try p.destructure(c, id, child, false, indirect, by_move, out);
             },
-            .value, .path, .range, .never => p.record(id, out, .shared, by_move),
+            .value, .path, .range, .never => try p.record(c, id, out, .shared, by_move),
             .guard => |g| try p.destructure(c, id, g.pat, precise, indirect, by_move, out),
             .box, .deref, .err => return error.CapturePattern,
         }

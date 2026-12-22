@@ -2079,6 +2079,24 @@ test "rust.flow a pattern may pass over a field whose type rests on a lifetime" 
     });
 }
 
+test "rust.flow a move closure takes a value with a destructor whole" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(g:G)->u8 {let c=move||{let w=&g.0; w.0}; c()} struct W(u8); struct G(W,u8); impl D for G{fn release(&mut self){}}", 0 },
+        .{ "fn f(g:G)->u8 {let c=move||{let w=&g.0; w.0}; c()+g.1} struct W(u8); struct G(W,u8); impl D for G{fn release(&mut self){}}", 382 },
+        .{ "fn f(g:G)->u8 {let c=move||g.1; c()+g.1} struct W(u8); struct G(W,u8); impl D for G{fn release(&mut self){}}", 0 },
+        .{ "fn f(g:G)->u8 {let c=move||{let w=&g.0; w.0}; c()+g.1} struct W(u8); struct G(W,u8);", 0 },
+        .{ "fn f(p:(G,W))->W {let c=move||{let w=&(p.0).0; w.0}; c(); p.1} struct W(u8); struct G(W,u8); impl D for G{fn release(&mut self){}}", 0 },
+    });
+}
+
+test "rust.flow an object owes the bounds of the items that it lists" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(p:&mut dyn Pa<U=Bx<dyn Un>>)->u8 {p.go()} trait Un:'static{} struct Bx<T:?S>(*const T); impl Un for Bx<dyn Un>{} trait Pa{type U:Un; fn go(&mut self)->u8;}", 0 },
+        .{ "fn f<'a>(p:&mut dyn Pa<U=&'a u8>)->u8 {p.go()} trait Un{} impl<'a> Un for &'a u8{} trait Pa{type U:Un; fn go(&mut self)->u8;}", 0 },
+        .{ "fn f<'a>(p:&mut dyn Pa<U=&'a u8>)->u8 {p.go()} trait Un{} impl Un for &'static u8{} trait Pa{type U:Un; fn go(&mut self)->u8;}", 1 },
+    });
+}
+
 test "rust.flow a borrowed constant lives forever" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f()->&'static [i32] {const S:&[i32]=&[1,-2]; S}", 0 },
