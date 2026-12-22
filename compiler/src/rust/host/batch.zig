@@ -93,11 +93,36 @@ pub fn encode(a: A, requests: []const Request, source: S, out_dir: ?S, reads: []
 }
 
 const groups = @import("groups.zig");
+const Statics = @import("statics.zig").Statics;
 pub const Registration = struct { entry: client.Client, attribute: bool };
 /// Says which path the sandbox refused last, since a macro's own message often does not.
 pub const Refused = *const fn (to: [*]u8, size: usize) callconv(.c) usize;
 
-pub fn serve(a: A, registry: []const Registration, packet: S, refused: ?Refused) !S {
+/// Runs every macro of a batch on no tokens, whatever it says to that.
+const Probe = struct {
+    a: A,
+    registry: []const Registration,
+    used: []const bool,
+    base: *const api.Server,
+    scratch: []u8,
+
+    pub fn run(p: *const Probe) !void {
+        const one: b.Span = @fromBackingInt(1);
+        for (p.registry, p.used) |reg, used| if (used) {
+            var tmp = std.heap.ArenaAllocator.init(p.a);
+            defer tmp.deinit();
+            var s = api.Server{ .a = tmp.allocator(), .spans = &.{}, .unplaced = 1, .roots = p.base.roots, .env = p.base.env };
+            var ids: [2]b.Stream = undefined;
+            const args = ids[if (reg.attribute) @as(usize, 0) else 1..];
+            const nothing: [8]u8 = @splat(0);
+            for (args) |*id| id.* = try groups.input(&s, &nothing);
+            _ = try client.expand(&s, reg.entry, p.scratch, @splat(one), args);
+        };
+    }
+};
+
+/// `quiet` silences the process, once all that the calls themselves had to say is said.
+pub fn serve(a: A, registry: []const Registration, packet: S, refused: ?Refused, statics: *Statics, quiet: *const fn () void) !S {
     var r = b.Reader{ .rest = packet };
     const count = try r.number(u32);
     if (count == 0 or count > 4096) return error.InvalidMacroBatch;
@@ -118,13 +143,17 @@ pub fn serve(a: A, registry: []const Registration, packet: S, refused: ?Refused)
     // Not `alloc`, which writes to every page in a safe build.
     const scratch = (std.heap.page_allocator.rawAlloc(b.most_message, .fromByteUnits(std.heap.page_size_min), @returnAddress()) orelse return error.OutOfMemory)[0..b.most_message];
     defer std.heap.page_allocator.rawFree(scratch, .fromByteUnits(std.heap.page_size_min), @returnAddress());
-    for (0..count) |_| {
+    const used = try a.alloc(bool, registry.len);
+    @memset(used, false);
+    const flags = try a.alloc(usize, count);
+    for (flags, 0..) |*flag, number| {
         var tmp = std.heap.ArenaAllocator.init(a);
         defer tmp.deinit();
         const mem = tmp.allocator();
         const idx = try r.number(u32);
         if (idx >= registry.len) return error.UnknownMacroIndex;
         const reg = registry[idx];
+        used[idx] = true;
         var globals: [3]b.Span = undefined;
         for (&globals) |*span| span.* = try r.handle(b.Span);
         const n = try r.number(u32);
@@ -159,6 +188,8 @@ pub fn serve(a: A, registry: []const Registration, packet: S, refused: ?Refused)
         for (args) |*id| id.* = try groups.input(&s, try r.take(try r.number(u64)));
         // What an earlier call was refused says nothing about this one.
         if (refused) |last| _ = last(&none, 0);
+        flag.* = out.items.len;
+        try out.append(a, 0);
         switch (try client.expand(&s, reg.entry, scratch, globals, args)) {
             .stream => |id| if (response(&s, scratch, id)) |frame| {
                 const diagnostics = try @import("diagnostics.zig").encode(mem, s.diagnostics.items);
@@ -185,8 +216,13 @@ pub fn serve(a: A, registry: []const Registration, packet: S, refused: ?Refused)
             .failed => |err| if (err == error.MacroNeedsPositions) try out.append(a, @backingInt(Status.positions)) else try refuse(&out, a, s.refused, err),
         }
         if (out.items.len > b.most_output) return error.MacroBatchTooLarge;
+        try statics.after(@intCast(number));
     }
     if (r.rest.len != 0) return error.TrailingBridgeData;
+    const changed = try a.alloc(bool, count);
+    quiet();
+    try statics.judge(&Probe{ .a = a, .registry = registry, .used = used, .base = &base, .scratch = scratch }, changed);
+    for (flags, changed) |at, yes| out.items[at] = @intFromBool(yes);
     return out.items;
 }
 
@@ -204,11 +240,17 @@ pub const Reading = struct {
     bytes: b.Reader,
 
     /// `bytes` alone read again as the same answer.
-    pub const One = struct { answer: Answer, bytes: S };
+    pub const One = struct {
+        answer: Answer,
+        bytes: S,
+        /// The macro may remember this call. See statics.zig.
+        changed: bool,
+    };
 
     pub fn next(self: *Reading, a: A, request: Request) !One {
         const r = &self.bytes;
         const start = r.rest;
+        const changed = try r.flag();
         const status = try r.number(u8);
         if (status >= std.meta.fieldNames(Status).len) return error.InvalidBridgeTag;
         const answer: Answer = switch (@as(Status, @fromBackingInt(status))) {
@@ -229,7 +271,7 @@ pub const Reading = struct {
             .refused => .{ .refused = try r.text() },
             .positions => if (request.spans.len != 0) return error.InvalidBridgeTag else .positions,
         };
-        return .{ .answer = answer, .bytes = start[0 .. start.len - r.rest.len] };
+        return .{ .answer = answer, .bytes = start[0 .. start.len - r.rest.len], .changed = changed };
     }
 
     pub fn end(self: *const Reading) !void {
@@ -256,9 +298,9 @@ test "rust.host answers of one batch stay apart, and a torn one is refused" {
     var bytes: [128]u8 = undefined;
     // Handle 3 exists only through the derived span.
     const frame = try b.encode(&bytes, &.{.{ .ident = .{ .symbol = "a", .prefix = .normal, .span = @fromBackingInt(3) } }});
-    try out.append(a, @backingInt(Status.panicked));
+    try out.appendSlice(a, &.{ 0, @backingInt(Status.panicked) });
     try blob(&out, a, "no");
-    try out.append(a, @backingInt(Status.expanded));
+    try out.appendSlice(a, &.{ 1, @backingInt(Status.expanded) });
     try blob(&out, a, frame);
     try field(&out, a, u32, 1);
     try field(&out, a, u32, 2);
@@ -267,8 +309,9 @@ test "rust.host answers of one batch stay apart, and a torn one is refused" {
     try field(&out, a, u32, 0);
     try field(&out, a, u32, 7);
     try blob(&out, a, try @import("diagnostics.zig").encode(a, &.{}));
+    try out.append(a, 0);
     try refuse(&out, a, "span_join", error.UnsupportedBridgeMethod);
-    try out.append(a, @backingInt(Status.positions));
+    try out.appendSlice(a, &.{ 0, @backingInt(Status.positions) });
     const request = Request{ .index = 0, .globals = .{ one, two, one }, .spans = &.{}, .unplaced = 2, .input = "" };
     const requests: [4]Request = @splat(request);
     const got = try answers(a, out.items, &requests);

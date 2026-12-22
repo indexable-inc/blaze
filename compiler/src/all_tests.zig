@@ -169,6 +169,7 @@ comptime {
     _ = @import("rust/host/reruns.zig");
     _ = @import("rust/host/server.zig");
     _ = @import("rust/host/spawn.zig");
+    _ = @import("rust/host/statics.zig");
     _ = @import("rust/host/text.zig");
     _ = @import("rust/host/tool_broker.zig");
     _ = @import("rust/host/undecided.zig");

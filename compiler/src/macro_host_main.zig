@@ -19,10 +19,16 @@ fn serve(entries: []const Entry, packet: []const u8, refused: batch.Refused) !vo
     const a = arena.allocator();
     const registry = try a.alloc(batch.Registration, entries.len);
     for (registry, entries) |*r, e| r.* = .{ .entry = e.client, .attribute = e.attribute != 0 };
-    var rest: []const u8 = try batch.serve(a, registry, packet, refused);
+    var statics: @import("rust/host/statics.zig").Statics = try .of(a, entries.ptr);
+    var rest: []const u8 = try batch.serve(a, registry, packet, refused, &statics, quiet);
     while (rest.len != 0) {
         const n = std.c.write(1, rest.ptr, rest.len);
         if (n <= 0) return error.WriteFailed;
         rest = rest[@intCast(n)..];
     }
+}
+
+/// Macros often panic on no tokens, which says nothing to anybody.
+fn quiet() void {
+    _ = std.c.close(2);
 }

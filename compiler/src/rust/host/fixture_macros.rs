@@ -95,3 +95,17 @@ pub fn real(input: TokenStream) -> TokenStream {
     if !input.is_empty() { std::fs::read("/etc/hosts").expect("no hosts"); }
     unit("Real")
 }
+
+static KEPT: std::sync::LazyLock<std::sync::Mutex<Vec<String>>> = std::sync::LazyLock::new(Default::default);
+
+/// Remembers its input for `tells`, and makes nothing. Without input it only prepares to.
+#[proc_macro]
+pub fn keeps(input: TokenStream) -> TokenStream {
+    let mut kept = KEPT.lock().unwrap();
+    if !input.is_empty() { kept.push(input.to_string()); }
+    TokenStream::new()
+}
+
+/// `struct ToldNAMES;` of all that `keeps` saw in this crate.
+#[proc_macro]
+pub fn tells(_: TokenStream) -> TokenStream { unit(&format!("Told{}", KEPT.lock().unwrap().concat())) }
