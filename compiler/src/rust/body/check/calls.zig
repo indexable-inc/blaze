@@ -267,7 +267,17 @@ fn settle(c: anytype, s: anytype, i: u32) !void {
             c.waits.slots.items[i].state = .done;
             c.waits.live -= 1;
         },
-        .no => return c.fault(g.at, if (c.ts.tag(g.pred) == .is_projection) .projection_mismatch else .unsatisfied_bound, g.pred, if (result.failed != null and result.failed.? != g.pred) result.failed.? else .err),
+        .no => {
+            const failed = if (result.failed != null and result.failed.? != g.pred) result.failed.? else T.err;
+            if (c.ts.tag(g.pred) != .is_projection) return c.fault(g.at, .unsatisfied_bound, g.pred, failed);
+            const p = c.ts.get(g.pred).is_projection;
+            const tr = c.q.parent(p.def) orelse return error.MissingProjectionParent;
+            const n = (try c.q.generics(tr)).count();
+            // Without the trait there is no value to disagree with.
+            const bound = try s.traitGoal(tr, try c.ts.list(c.ts.items(p.args)[0..n]));
+            const missing = p.regions == 0 and (try s.prove(bound)).status == .no;
+            return if (missing) c.fault(g.at, .unsatisfied_bound, bound, failed) else c.fault(g.at, .projection_mismatch, g.pred, failed);
+        },
         .overflow => return error.ObligationOverflow,
         .ambiguous => {
             // The next proof owes all of it again.
@@ -399,7 +409,7 @@ pub fn deferProjections(c: anytype, at: Expr, term: T) !T {
         const alias = switch (c.ts.get(o.alias)) {
             .alias => |a| a,
             .ct_unevaluated => {
-                const literal = try @import("../../types/solve/constant.zig").literal(c.q, o.alias, c.ts);
+                const literal = try @import("../../types/solve/constant.zig").value(c.q, o.alias, c.ts);
                 try c.table.bind(o.target, literal orelse o.alias);
                 continue;
             },

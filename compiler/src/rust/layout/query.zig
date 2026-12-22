@@ -136,6 +136,27 @@ pub fn Cache(comptime Q: type) type {
         }
 
         fn enumLayout(self: *Self, def: *const Adt, args: ty.List) anyerror!Layout {
+            return layout.enumeration(self.arena, try self.variantsOf(def, args), def.repr);
+        }
+
+        /// The first padding byte of a struct or union; see `layout.gap`.
+        pub fn gap(self: *Self, t: ty.Ty) anyerror!?u64 {
+            const a = self.types.get(t).adt;
+            const def = try self.items.adt(a.def);
+            if (def.kind == .enum_) return error.InvalidVariantCount;
+            const whole = try self.get(t);
+            return layout.gap(self.arena, whole, try self.fieldLayouts(def.variants[0].fields, a.args), def.kind == .union_);
+        }
+
+        /// The variant of an enum that zero bytes spell; see `atZero`.
+        pub fn zeroVariant(self: *Self, t: ty.Ty) anyerror!?usize {
+            const a = self.types.get(t).adt;
+            const def = try self.items.adt(a.def);
+            if (def.kind != .enum_) return error.InvalidVariantCount;
+            return layout.variants_api.atZero(try self.get(t), try self.variantsOf(def, a.args));
+        }
+
+        fn variantsOf(self: *Self, def: *const Adt, args: ty.List) anyerror![]const layout.variants_api.Variant {
             const variants = try self.arena.alloc(layout.variants_api.Variant, def.variants.len);
             var next: i128 = 0;
             for (def.variants, variants) |variant, *out| {
@@ -148,7 +169,7 @@ pub fn Cache(comptime Q: type) type {
                 out.* = .{ .fields = try self.fieldLayouts(variant.fields, args), .discriminant = next };
                 next = try std.math.add(i128, next, 1);
             }
-            return layout.enumeration(self.arena, variants, def.repr);
+            return variants;
         }
 
         fn pattern(self: *Self, t: ty.Ty) anyerror!Layout {
@@ -212,7 +233,7 @@ pub fn Cache(comptime Q: type) type {
         }
 
         // Only follow the tail. Asking for the full pointee layout breaks recursive lists.
-        fn metadata(self: *Self, t: ty.Ty) anyerror!Metadata {
+        pub fn metadata(self: *Self, t: ty.Ty) anyerror!Metadata {
             if (self.depth >= 256) return error.GapLayoutDepth;
             const entry = try self.tails.getOrPut(self.arena, t);
             if (entry.found_existing) return entry.value_ptr.* orelse error.RecursiveLayout;

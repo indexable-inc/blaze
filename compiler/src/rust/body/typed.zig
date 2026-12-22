@@ -79,6 +79,8 @@ pub const Outlives = struct {
 };
 
 pub const Typed = struct {
+    /// What an instance replaced the owner's generics with.
+    args: ty.List = .no_args,
     expr_ty: []const ty.Ty,
     /// Range of `adjusts` for expression i is `adjust_at[i]..adjust_at[i + 1]`.
     adjust_at: []const u32,

@@ -38,7 +38,7 @@ pub const Pool = struct {
         pool.items.deinit(pool.allocator);
         pool.locations.deinit(pool.allocator);
     }
-    fn append(pool: *Pool, bytes: []const u8, alignment: u32) !Data {
+    pub fn append(pool: *Pool, bytes: []const u8, alignment: u32) !Data {
         if (alignment == 0 or !std.math.isPowerOfTwo(alignment) or alignment > 16) return error.GapStaticAlignment;
         const start = std.mem.alignForward(u64, pool.module.rodata.items.len, alignment);
         if (start > std.math.maxInt(u32) or @max(bytes.len, 1) > std.math.maxInt(u32) - start) return error.RodataTooLarge;
@@ -50,6 +50,15 @@ pub const Pool = struct {
         try pool.statics.ensureUnusedCapacity(pool.allocator, 1);
         const offset = try pool.module.addGlobal(pool.allocator, if (bytes.len == 0) &.{0} else bytes, alignment);
         pool.statics.putAssumeCapacity(def, .{ .offset = offset, .len = @intCast(bytes.len), .alignment = alignment, .writable = true });
+    }
+    /// Bytes that hold addresses. The slots ascend.
+    pub fn linked(pool: *Pool, bytes: []const u8, alignment: u32, slots: []const ssa.DataPointer) !Data {
+        const offset = try pool.module.addGlobal(pool.allocator, bytes, @max(alignment, 8));
+        for (slots) |slot| {
+            if (slot.at > bytes.len) return error.InvalidDataPointer;
+            try pool.module.addDataPointer(pool.allocator, .{ .at = offset + slot.at, .target = slot.target });
+        }
+        return .{ .offset = offset, .len = @intCast(bytes.len), .alignment = alignment, .writable = true };
     }
     pub fn immutable(pool: *Pool, def: ids.Def, bytes: []const u8, alignment: u32) !void {
         if (pool.statics.contains(def) or pool.threads.contains(def)) return error.DuplicateStatic;
@@ -179,7 +188,7 @@ pub const Loaded = struct {
             if (!d.writable) try frame.mem.freeze(entry.value_ptr.*);
         }
         try frame.mem.writePointer(dst.address, 8, entry.value_ptr.*);
-        if (slices.fat(frame.ts, k.ty)) {
+        if (slices.fat(frame.ts, frame.table, k.ty)) {
             if (k.value != .bytes or k.value.bytes.kind != .str or try places.pointee(frame.ts, k.ty) != ty.Ty.prim(.str)) return error.GapSliceConstant;
             try frame.mem.write(try frame.mem.offset(dst.address, 8), 8, 8, d.len);
         }

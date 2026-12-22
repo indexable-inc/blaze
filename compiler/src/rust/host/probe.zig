@@ -113,6 +113,15 @@ fn parse(a: A, args: []const S, ctx: Context) !Options {
     return opts;
 }
 
+/// Recorded from the pinned compiler. The list depends only on the
+/// architecture, and verify.sh compares both files with that compiler.
+fn targetFeatures(triple: S) !S {
+    const arch = triple[0 .. std.mem.findScalar(u8, triple, '-') orelse return error.UnsupportedProbeTarget];
+    if (eql(arch, "aarch64")) return @embedFile("target_features/aarch64.txt");
+    if (eql(arch, "x86_64") or eql(arch, "i686")) return @embedFile("target_features/x86.txt");
+    return error.UnsupportedProbeTarget;
+}
+
 /// Every other request is answered without source or libraries.
 pub fn compiles(args: []const S) bool {
     for (args) |arg| {
@@ -129,6 +138,8 @@ pub fn run(a: A, args: []const S, context: Context) !Result {
         if (!std.fs.path.isAbsolute(root) or std.mem.findAny(u8, root, "\x00\r\n") != null) return error.InvalidProbeSysroot;
         return .{ .stdout = try std.mem.concat(a, u8, &.{ root, "\n" }) };
     }
+    if (args.len == 4 and eql(args[0], "--print") and eql(args[1], "target-features") and eql(args[2], "--target"))
+        return .{ .stdout = try a.dupe(u8, try targetFeatures(args[3])) };
     var show_version = false;
     var verbose = false;
     for (args) |arg| {
@@ -237,6 +248,10 @@ test "rust.host compiler probe reports pinned identity and checks stdin through 
         defer a.free(actual);
         try t.expectEqualStrings(expected, actual);
     };
+    const listed = (try run(a, &.{ "--print", "target-features", "--target", "aarch64-unknown-linux-gnu" }, ctx)).stdout;
+    defer a.free(listed);
+    try t.expect(std.mem.startsWith(u8, listed, "Features supported by rustc for this target:\n    aes "));
+    try t.expectError(error.UnsupportedProbeTarget, run(a, &.{ "--print", "target-features", "--target", "riscv64gc-unknown-linux-gnu" }, ctx));
     const verbose = (try run(a, &.{"-vV"}, ctx)).stdout;
     defer a.free(verbose);
     try t.expect(std.mem.find(u8, verbose, "host: host\n") != null);

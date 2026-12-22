@@ -4,6 +4,8 @@
 //! zig build ladder -- --score [--all] [--jobs=4]
 //! Compare the pinned sysroot and first 300 roots (all 5,000 with --all)
 //! with the last run of that size in ~/.blaze/ladder-{300,5000}.tsv.
+//! zig build host-scripts && zig-out/bin/blaze-ladder-dev --scripts ~/.blaze/corpus [--all]
+//! Run that first, for build-script outputs. See scripts.zig.
 //! --failures adds path, one-based line and zero-based byte offset per failure.
 //! --all-files walks the entire tree instead of package src directories.
 //! Clusters are ranked by the crates that only they block.
@@ -105,16 +107,17 @@ fn faultAt(a: Allocator, kind: []const u8, src: []const u8, offset: u32) !Fault 
 
 const Cluster = struct { kind: []const u8, files: u32 = 0, crates: u32 = 0, sole: u32 = 0, last: u32 = std.math.maxInt(u32), path: []const u8, fault: Fault };
 
-pub const Options = struct { rung: Rung = .syntax, top: usize = 25, failures: bool = false, all_files: bool = false, jobs: u32 = 0, oracle: bool = false, unlocked: bool = false, names_root: ?[]const u8 = null };
+pub const Options = struct { rung: Rung = .syntax, top: usize = 25, failures: bool = false, all_files: bool = false, jobs: u32 = 0, oracle: bool = false, unlocked: bool = false, names_root: ?[]const u8 = null, host_worker: ?[]const u8 = null };
 
 pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u8 {
-    if (@import("code.zig").isWorker(args)) std.process.exit(try @import("code.zig").worker(a, io, args[1]));
+    if (@import("code.zig").isWorker(args)) std.process.exit(try @import("code.zig").worker(a, args[1]));
     var opts: Options = .{};
     var roots: std.ArrayList([]const u8) = .empty;
     var fetch = false;
     var score = false;
     var all = false;
     var explicit_rung = false;
+    var build_scripts = false;
     for (args) |arg| {
         if (std.mem.startsWith(u8, arg, "--rung=")) {
             explicit_rung = true;
@@ -125,8 +128,12 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
             all = true;
         } else if (std.mem.eql(u8, arg, "--fetch")) {
             fetch = true;
+        } else if (std.mem.eql(u8, arg, "--scripts")) {
+            build_scripts = true;
         } else if (std.mem.startsWith(u8, arg, "--names-root=")) {
             opts.names_root = arg["--names-root=".len..];
+        } else if (std.mem.startsWith(u8, arg, "--host-worker=")) {
+            opts.host_worker = arg["--host-worker=".len..];
         } else if (std.mem.eql(u8, arg, "--oracle")) {
             opts.oracle = true;
         } else if (std.mem.eql(u8, arg, "--unlocked")) {
@@ -146,6 +153,10 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
     if (score) {
         if (fetch or explicit_rung or opts.oracle or opts.names_root != null or opts.all_files or roots.items.len != 0) return error.ScoreUsesPinnedInputs;
         return @import("score.zig").run(a, io, if (all) 5000 else 300, if (opts.jobs == 0) 4 else opts.jobs, w);
+    }
+    if (build_scripts) {
+        if (roots.items.len != 1) return error.ExpectedOneCorpus;
+        return @import("scripts.zig").run(a, io, roots.items[0], if (all) 5000 else 300, opts.top, w);
     }
     if (all) return error.AllRequiresScore;
     if (fetch) {
