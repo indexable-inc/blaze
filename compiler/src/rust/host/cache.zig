@@ -5,6 +5,7 @@ const std = @import("std");
 const dense = @import("../../store/dense.zig");
 const host = @import("mod.zig");
 const Known = @import("known.zig").Known;
+const corpus = @import("../package/corpus.zig");
 const Env = @import("../package/model.zig").Env;
 const Unit = @import("../package/units.zig").Unit;
 const Runtime = @import("environment.zig").Runtime;
@@ -150,17 +151,55 @@ fn inside(a: A, io: std.Io, to: S, directory: S) !?S {
     return if (rest.len == 0 or std.fs.path.isSep(rest[0])) rest else null;
 }
 
+/// The first link in `out` that leads to what the script could not read. A script may still be at work there, so one that
+/// leads nowhere yet does not count, and neither does what is gone in the meantime.
+pub fn escape(a: A, io: std.Io, out: S, grants: []const S) !?S {
+    var dir = try Dir.cwd().openDir(io, out, .{ .iterate = true, .follow_symlinks = false });
+    defer dir.close(io);
+    var walk = try dir.walkSelectively(a);
+    defer walk.deinit();
+    while (try walk.next(io)) |item| switch (item.kind) {
+        .directory => {
+            if (std.mem.eql(u8, item.path, std.fs.path.basename(try @import("environment.zig").temporary(a, out)))) continue;
+            walk.enter(io, item) catch |err| if (err != error.FileNotFound) return err;
+        },
+        .sym_link => _ = link(a, io, dir, item.path, out, grants) catch |err| {
+            if (err != error.UnsupportedHostFile) return err;
+            const to = dir.realPathFileAlloc(io, item.path, a) catch |e| switch (e) {
+                error.FileNotFound, error.SymLinkLoop => continue,
+                else => return e,
+            };
+            return try std.mem.concat(a, u8, &.{ out, "/", item.path, " leads to ", to });
+        },
+        else => {},
+    };
+    return null;
+}
+
+/// The directory of a registry package, which a script may read while it holds what the registry's checksum covers.
+pub const Published = struct { dir: S, checksum: Digest };
+
 pub const Image = struct {
     module_id: Digest,
     /// `modules.run`. Its output directory belongs to no other.
     run: Digest,
     library: S,
     reads: []const S,
+    /// Of the direct dependencies whose metadata it gets. `run` covers them.
+    published: []const Published = &.{},
     source: S,
     runtime: Runtime,
     program: ?host.Program = null,
     /// Where the script runs and is recorded when it is not the cache's own place.
     place: ?struct { worker: S, records: Dir, probes: Dir } = null,
+
+    /// All that the script may read besides its own package.
+    fn readable(self: Image, a: A) ![]const S {
+        const all = try a.alloc(S, self.reads.len + self.published.len);
+        @memcpy(all[0..self.reads.len], self.reads);
+        for (all[self.reads.len..], self.published) |*to, package| to.* = package.dir;
+        return all;
+    }
 };
 
 /// Identifies an output by what the script said and wrote, never by the tools
@@ -380,6 +419,15 @@ pub const Cache = struct {
             if (without.len == 0) if (self.store) |dir| try gone(dir, io, try beside(a, id, ".without"));
             const start = std.Io.Timestamp.now(io, .awake);
             defer self.running += @intCast(start.untilNow(io, .awake).nanoseconds);
+            for (image.published) |package| {
+                var why: S = package.dir;
+                corpus.intact(a, io, package.dir, package.checksum, &why) catch |err| {
+                    self.runner.diagnostic = try self.arena.dupe(u8, why);
+                    return err;
+                };
+            }
+            // Only now: the grants are in the key by their files, and these by their checksums.
+            self.runner.reads = try image.readable(a);
             break :blk try self.runner.run(self.arena, image.library, image.source, out, env);
         };
         result.out_dir = try self.arena.dupe(u8, out);
@@ -399,8 +447,9 @@ pub const Cache = struct {
     }
 
     fn made(self: *Cache, a: A, image: Image, out: S) !Digest {
-        return snapshot(a, self.runner.io, out, .{ .made = try std.mem.concat(a, S, &.{ &.{image.source}, image.reads }) }, self.known) catch |err| {
-            if (err == error.UnsupportedHostFile) self.runner.diagnostic = try std.mem.concat(self.arena, u8, &.{ out, " holds a link to what the script cannot read, or neither a file nor a directory" });
+        const grants = try std.mem.concat(a, S, &.{ &.{image.source}, try image.readable(a) });
+        return snapshot(a, self.runner.io, out, .{ .made = grants }, self.known) catch |err| {
+            if (err == error.UnsupportedHostFile) self.runner.diagnostic = if (try escape(a, self.runner.io, out, grants)) |what| try self.arena.dupe(u8, what) else try std.mem.concat(self.arena, u8, &.{ out, " holds a link to nothing, or neither a file nor a directory" });
             return err;
         };
     }

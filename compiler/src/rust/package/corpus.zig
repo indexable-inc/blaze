@@ -355,6 +355,25 @@ test "rust.package archive verifies before decoding and publishes atomically" {
     }
 }
 
+/// For tests: a corpus in `base` with one package, which has a manifest and include/x.h. Returns its checksum.
+pub fn sample(a: A, io: Io, base: S, key: S) ![32]u8 {
+    var out: Io.Writer.Allocating = try .initCapacity(a, 4096);
+    const window = try a.alloc(u8, flate.max_window_len);
+    var gzip = try flate.Compress.init(&out.writer, window, .gzip, .default);
+    var tar: std.tar.Writer = .{ .underlying_writer = &gzip.writer };
+    for ([_][2]S{ .{ "Cargo.toml", "manifest" }, .{ "include/x.h", "data" } }) |file| try tar.writeFileBytes(try fmt(a, "{s}/{s}", .{ key, file[0] }), file[1], .{});
+    try tar.finishPedantically();
+    try gzip.finish();
+    var checksum: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(out.written(), &checksum, .{});
+    const src = try fmt(a, "{s}/src", .{base});
+    const crates = try fmt(a, "{s}/crates", .{base});
+    for ([_]S{ src, crates }) |dir| try Io.Dir.cwd().createDirPath(io, dir);
+    try publish(a, io, src, key, out.written(), &std.fmt.bytesToHex(checksum, .lower));
+    try Io.Dir.cwd().writeFile(io, .{ .sub_path = try fmt(a, "{s}/{s}.crate", .{ crates, key }), .data = out.written() });
+    return checksum;
+}
+
 test "rust.package a package is intact only with the files of its archive" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -364,24 +383,9 @@ test "rust.package a package is intact only with the files of its archive" {
     defer tmp.cleanup();
     const base = try tmp.dir.realPathFileAlloc(t.io, ".", a);
     const key = "sample-1.0.0";
-    var encoded: [8192]u8 = undefined;
-    var out: Io.Writer = .fixed(&encoded);
-    var window: [flate.max_window_len]u8 = undefined;
-    var gzip = try flate.Compress.init(&out, &window, .gzip, .default);
-    var tar: std.tar.Writer = .{ .underlying_writer = &gzip.writer };
-    try tar.writeFileBytes(key ++ "/Cargo.toml", "manifest", .{});
-    try tar.writeFileBytes(key ++ "/include/x.h", "data", .{});
-    try tar.finishPedantically();
-    try gzip.finish();
-    var checksum: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(out.buffered(), &checksum, .{});
-    try tmp.dir.createDirPath(t.io, "src");
-    try publish(a, t.io, try std.fs.path.join(a, &.{ base, "src" }), key, out.buffered(), &std.fmt.bytesToHex(checksum, .lower));
+    const checksum = try sample(a, t.io, base, key);
     const dir = try std.fs.path.join(a, &.{ base, "src", key });
     var why: S = "";
-    try t.expectError(error.MissingCrateArchive, intact(a, t.io, dir, checksum, &why));
-    try tmp.dir.createDirPath(t.io, "crates");
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "crates/" ++ key ++ ".crate", .data = out.buffered() });
     try intact(a, t.io, dir, checksum, &why);
     try t.expectError(error.CrateChecksumMismatch, intact(a, t.io, dir, @splat(0), &why));
     try tmp.dir.writeFile(t.io, .{ .sub_path = "src/" ++ key ++ "/secret", .data = "" });
@@ -395,4 +399,6 @@ test "rust.package a package is intact only with the files of its archive" {
     if (@import("builtin").os.tag == .windows) return;
     try tmp.dir.symLink(t.io, "../Cargo.toml", "src/" ++ key ++ "/include/x.h", .{});
     try t.expectError(error.UnlistedPackageFile, intact(a, t.io, dir, checksum, &why));
+    try tmp.dir.deleteTree(t.io, "crates");
+    try t.expectError(error.MissingCrateArchive, intact(a, t.io, dir, checksum, &why));
 }

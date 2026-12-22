@@ -102,8 +102,8 @@ pub const Queue = struct {
                 return;
             };
             if (unit.target.kind != .build and !(macros and unit.target.kind == .proc_macro)) continue;
-            const given = try a.alloc([32]u8, unit.metadata_sources.len);
-            for (given, unit.metadata_sources) |*key, src| key.* = q.items.keys()[task[src.script].?];
+            const given = try a.alloc(host.modules.Before, unit.metadata_sources.len);
+            for (given, unit.metadata_sources) |*one, src| one.* = .{ .given = q.items.keys()[task[src.script].?], .package = host.modules.published(units[src.script].package) };
             const g = try q.items.getOrPut(q.a, if (unit.target.kind == .build) host.modules.run(ids[i], unit.run_env, given) else ids[i]);
             task[i] = @intCast(g.index);
             if (!g.found_existing) {

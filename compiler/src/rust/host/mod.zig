@@ -316,6 +316,7 @@ test {}
 pub const Cache = @import("cache.zig").Cache;
 pub const Final = @import("cache.zig").Final;
 pub const Image = @import("cache.zig").Image;
+pub const Published = @import("cache.zig").Published;
 pub const tool_broker = @import("tool_broker.zig");
 pub const probes = @import("probes.zig");
 pub const libraries = @import("libraries.zig");
