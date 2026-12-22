@@ -163,11 +163,50 @@ fn safety(a: A, ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Ty
     return null;
 }
 
-fn constness(ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Typed) !?Fault {
+fn constCall(c: anytype, resolution: typed.Resolution) !bool {
+    if (comptime !@hasField(@TypeOf(c.*), "table")) return false;
+    if (resolution != .item) return false;
+    const item = resolution.item;
+    if (c.q.kind(item.def) != .assoc_fn) return false;
+    const parent = c.q.parent(item.def) orelse return error.MissingMethodOwner;
+    const args = c.ts.items(item.args);
+    const count = (try c.q.generics(parent)).count();
+    if (count > args.len) return error.MissingTraitArguments;
+    const subst = try c.ts.list(args[0..count]);
+    var tr = parent;
+    var trait_args = subst;
+    if (c.q.kind(parent) == .impl) {
+        const header = (try c.q.impl(parent)).trait orelse return false;
+        if (header.constness != .const_) return false;
+        tr = header.def;
+        trait_args = try @import("../../types/fold.zig").subst(c.ts, header.args, subst);
+    }
+    if (c.q.kind(tr) != .trait or !(try c.q.trait(tr)).flags.const_) return false;
+    const goal = try c.ts.make(.{ .is_trait = .{
+        .trait = tr,
+        .args = trait_args,
+        .regions = 0,
+        .polarity = .positive,
+        .constness = if (c.q.kind(c.b.owner) == .fn_ or c.q.kind(c.b.owner) == .assoc_fn) .maybe else .const_,
+    } });
+    const env = try @import("../check/calls.zig").environment(c);
+    var solver = @import("../../types/solve/root.zig").Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, env);
+    return switch ((try solver.prove(goal)).status) {
+        .yes => true,
+        .no => false,
+        .ambiguous => error.ConditionalConst,
+        .overflow => error.ObligationOverflow,
+    };
+}
+
+fn constness(c: anytype, t: *const typed.Typed) !?Fault {
+    const ts = c.ts;
+    const q = c.q;
+    const b = c.b;
     for (b.exprs, 0..) |n, i| {
         const fault: Fault = .{ .code = .not_const, .origin = b.expr_origins[i] };
         if (try signature(ts, q, t, n, i)) |sig| switch (sig.constness) {
-            .not => return fault,
+            .not => if (!try constCall(c, t.resolution[i])) return fault,
             .maybe => return error.ConditionalConst,
             .const_ => {},
         };
@@ -219,7 +258,15 @@ fn privacy(ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Typed) 
     return null;
 }
 
-pub fn run(a: A, ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Typed) !?Fault {
+fn run(a: A, ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Typed) !?Fault {
+    return checked(&.{ .a = a, .ts = ts, .q = q, .b = b }, t);
+}
+
+pub fn checked(c: anytype, t: *const typed.Typed) !?Fault {
+    const a = c.a;
+    const ts = c.ts;
+    const q = c.q;
+    const b = c.b;
     if (try patterns.run(a, ts, b, t, q)) |fault| return fault;
     const owner = q.kind(b.owner);
     const sig = if (owner == .fn_ or owner == .assoc_fn) try q.signature(b.owner) else null;
@@ -227,7 +274,7 @@ pub fn run(a: A, ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.T
     if (try safety(a, ts, q, b, t, unsafe_fn)) |fault| return fault;
     const const_body = if (sig) |s| s.constness == .const_ else owner == .const_ or owner == .assoc_const or owner == .anon_const or owner == .static;
     if (const_body) {
-        if (try constness(ts, q, b, t)) |fault| return fault;
+        if (try constness(c, t)) |fault| return fault;
     }
     return privacy(ts, q, b, t);
 }

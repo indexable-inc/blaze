@@ -252,7 +252,8 @@ fn sequence(c: anytype, p: h.Pat, t: T, mode: Mode, children: []const h.Pat, dep
     const elem = switch (c.ts.get(t)) {
         .slice => |s| s.elem,
         .array => |arr| blk: {
-            const n = c.ts.get(c.table.shallow(arr.len));
+            const length = try c.table.resolve(arr.len);
+            const n = c.ts.get(try @import("opaque.zig").constants(c, length));
             if (n != .ct_int) return error.SymbolicArrayPattern;
             var size = n.ct_int;
             if (size.w1 | size.w2 | size.w3 != 0) return error.LargeArrayPattern;
