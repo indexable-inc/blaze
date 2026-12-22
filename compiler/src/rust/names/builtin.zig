@@ -478,6 +478,8 @@ test "rust.builtin resolved aliases keep derive methods, user operands and progr
             \\#[rustc_builtin_macro(PartialEq)] pub macro Same($t:item){}
             \\#[repr(packed)] #[derive(Dup,Bits,Same)] struct S<T>(T,u8);
             \\#[derive(Dup,Same)] enum E {A=5,B(u32)=1}
+            \\#[derive(Dup,Same)] struct Names {__Packed:u8,__Return:u16}
+            \\#[derive(Dup)] enum Choice {__Fmt,__Disc(u8)}
             \\#[lang="panic"] fn fail(x:&str)->!{loop{}}
             \\#[lang="panic_fmt"] fn report(x:&str)->!{loop{}}
             \\#[rustc_builtin_macro(assert)] macro_rules! check {()=>{}}
@@ -499,7 +501,19 @@ test "rust.builtin resolved aliases keep derive methods, user operands and progr
     try std.testing.expectEqual(1, c.faults().len);
     try std.testing.expectEqualStrings("diagnostic", c.faults()[0].text);
     try std.testing.expectEqual(2, c.builtins.inputs.count());
-    try std.testing.expectEqual(7, std.mem.countScalar(@import("defs.zig").Kind, c.rows.items(.kind), .impl));
+    try std.testing.expectEqual(11, std.mem.countScalar(@import("defs.zig").Kind, c.rows.items(.kind), .impl));
+    const field = try c.intern("__Return");
+    var copies: usize = 0;
+    for (c.sources()) |src| {
+        if (src.from != .call) continue;
+        for (src.tokens.text, 0..) |word, i| {
+            if (word != field) continue;
+            const span = src.tokens.origin.?[i].span;
+            try std.testing.expectEqual(field, c.view(span.buffer).tokens.text[span.token]);
+            copies += 1;
+        }
+    }
+    try std.testing.expectEqual(4, copies);
 }
 
 pub const attribute = @import("builtin/attributes.zig").attribute;

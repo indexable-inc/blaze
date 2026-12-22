@@ -7,20 +7,23 @@ const tt = @import("../tt.zig");
 const Str = []const u8;
 const Kind = enum { clone, default, equal, hash, order, check, debug };
 
-pub fn write(c: *Crate, p: Place, out: *std.ArrayList(u8), kind: Kind, packed_: bool, method: Str) !void {
-    return writeBody(c, p, out, kind, packed_, method, "");
+pub const SourceMap = std.ArrayList(struct { offset: usize, token: tree.Token });
+
+pub fn write(c: *Crate, p: Place, out: *std.ArrayList(u8), spans: *SourceMap, kind: Kind, packed_: bool, method: Str) !void {
+    return writeBody(c, p, out, spans, kind, packed_, method, "");
 }
 
-pub fn writeDebug(c: *Crate, p: Place, out: *std.ArrayList(u8), packed_: bool, record: Str, tuple: Str) !void {
-    return writeBody(c, p, out, .debug, packed_, record, tuple);
+pub fn writeDebug(c: *Crate, p: Place, out: *std.ArrayList(u8), spans: *SourceMap, packed_: bool, record: Str, tuple: Str) !void {
+    return writeBody(c, p, out, spans, .debug, packed_, record, tuple);
 }
 
-fn writeBody(c: *Crate, p: Place, out: *std.ArrayList(u8), kind: Kind, packed_: bool, method: Str, tuple: Str) !void {
+fn writeBody(c: *Crate, p: Place, out: *std.ArrayList(u8), spans: *SourceMap, kind: Kind, packed_: bool, method: Str, tuple: Str) !void {
     const w: Writer = .{
         .c = c,
         .t = c.ast(p.buffer),
         .v = c.view(p.buffer),
         .out = out,
+        .spans = spans,
         .kind = kind,
         .method = method,
         .tuple = tuple,
@@ -46,6 +49,7 @@ const Writer = struct {
     t: *const tree.Tree,
     v: tt.View,
     out: *std.ArrayList(u8),
+    spans: *SourceMap,
     kind: Kind,
     method: Str,
     tuple: Str,
@@ -56,7 +60,12 @@ const Writer = struct {
         try w.out.appendSlice(w.c.a, s);
     }
 
+    fn mark(w: Writer, tok: tree.Token) !void {
+        try w.spans.append(w.c.a, .{ .offset = w.out.items.len, .token = tok });
+    }
+
     fn ident(w: Writer, tok: tree.Token) !void {
+        try w.mark(tok);
         const i = @backingInt(tok);
         if (w.v.tokens.tags[i] == .raw_ident) try w.put("r#");
         try w.put(w.v.word(i));
@@ -173,12 +182,14 @@ const Writer = struct {
         try w.put("__fmt.");
         try w.put(if (record) w.method else w.tuple);
         try w.put("(");
+        try w.mark(tok);
         try w.out.print(w.c.a, "\"{s}\",", .{w.v.word(@backingInt(tok))});
         if (record) {
             try w.put("&[");
             for (data.fields) |n| {
                 if (!w.c.active(w.place(n))) continue;
                 const field = w.t.as(.field, n).name.unwrap() orelse return error.MissingFieldName;
+                try w.mark(field);
                 try w.out.print(w.c.a, "\"{s}\",", .{w.v.word(@backingInt(field))});
             }
             try w.put("],");
@@ -357,7 +368,8 @@ test "rust.builtin packed copies and enum dispatch match expansion oracle" {
     }) |case| {
         const r = c.lookup(c.table.root, .types, try c.intern(case[0])) orelse return error.MissingTarget;
         var out: std.ArrayList(u8) = .empty;
-        if (case[1] == .debug) try writeDebug(&c, c.row(r.def).place, &out, case[2], "named", "positional") else try write(&c, c.row(r.def).place, &out, case[1], case[2], "call");
+        var spans: SourceMap = .empty;
+        if (case[1] == .debug) try writeDebug(&c, c.row(r.def).place, &out, &spans, case[2], "named", "positional") else try write(&c, c.row(r.def).place, &out, &spans, case[1], case[2], "call");
         try t.expectEqualStrings(case[3], out.items);
     }
 }

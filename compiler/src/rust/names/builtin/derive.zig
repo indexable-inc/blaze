@@ -167,6 +167,7 @@ fn derive(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Origin, 
     const is_packed = union_clone or (packedRepr(c, d) and key != .Default and key != .Copy);
     const copy = if (is_packed) lang(c, h, "copy") orelse return error.MissingPackedCopy else Def.none;
     const marker = if (key == .PartialEq) lang(c, h, "structural_peq") orelse return error.MissingStructuralMarker else Def.none;
+    var spans: construct.SourceMap = .empty;
     var out: Bytes = .empty;
     const a = c.a;
     const ty = c.text(c.row(d).name);
@@ -203,7 +204,7 @@ fn derive(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Origin, 
                 .Default => "()->Self {",
                 else => unreachable,
             });
-            try construct.write(c, p, &out, if (key == .Clone) .clone else if (key == .PartialEq) .equal else .default, is_packed, fun);
+            try construct.write(c, p, &out, &spans, if (key == .Clone) .clone else if (key == .PartialEq) .equal else .default, is_packed, fun);
             try out.appendSlice(a, "}");
         },
         .Eq => {
@@ -212,7 +213,7 @@ fn derive(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Origin, 
             } else return error.MissingEqualityCheck;
             const fun = c.text(c.row(method).name);
             try out.print(a, "fn {s}(&self){{if false{{", .{fun});
-            try construct.write(c, p, &out, .check, is_packed, fun);
+            try construct.write(c, p, &out, &spans, .check, is_packed, fun);
             try out.appendSlice(a, "}}");
         },
         .Debug => {
@@ -220,7 +221,7 @@ fn derive(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Origin, 
             helpers = try formatting(c, h, method);
             const fun = c.text(c.row(method).name);
             try out.print(a, "fn {s}(&self,__fmt:&mut __Fmt<'_>)->__Return{{", .{fun});
-            try construct.writeDebug(c, p, &out, is_packed, h.text(h.row(helpers.record).name), h.text(h.row(helpers.tuple).name));
+            try construct.writeDebug(c, p, &out, &spans, is_packed, h.text(h.row(helpers.record).name), h.text(h.row(helpers.tuple).name));
             try out.append(a, '}');
         },
         .Hash => {
@@ -228,7 +229,7 @@ fn derive(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Origin, 
             state = try stateBound(h, method);
             const fun = c.text(c.row(method).name);
             try out.print(a, "fn {s}<__H:__State>(&self,__state:&mut __H){{", .{fun});
-            try construct.write(c, p, &out, .hash, is_packed, fun);
+            try construct.write(c, p, &out, &spans, .hash, is_packed, fun);
             try out.append(a, '}');
         },
         .Ord, .PartialOrd => {
@@ -238,7 +239,7 @@ fn derive(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Origin, 
             if (key == .PartialOrd) option = lang(c, h, "Option") orelse return error.MissingOption;
             try out.print(a, "fn {s}(&self,other:&Self)->", .{fun});
             try out.appendSlice(a, if (key == .PartialOrd) "__Option<__Ordering>{" else "__Ordering{");
-            try construct.write(c, p, &out, .order, is_packed, fun);
+            try construct.write(c, p, &out, &spans, .order, is_packed, fun);
             try out.append(a, '}');
         },
         .CoercePointee, .From, .Reborrow, .CoerceShared => return error.UnsupportedDerive,
@@ -257,7 +258,16 @@ fn derive(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Origin, 
     const ds = try c.intern("__Disc");
     const fs = try c.intern("__Fmt");
     const rs = try c.intern("__Return");
-    for (v.tokens.text, origins, 0..) |s, *o, i| {
+    const source = c.view(p.buffer);
+    var copied = spans.items;
+    for (v.tokens.text, origins, v.tokens.starts.?, 0..) |s, *o, offset, i| {
+        // User tokens can spell any of the compiler's private bindings.
+        if (copied.len != 0 and copied[0].offset == offset) {
+            o.* = source.origin(@backingInt(copied[0].token));
+            o.joint = v.origin(@intCast(i)).joint;
+            copied = copied[1..];
+            continue;
+        }
         o.* = origin;
         o.joint = v.origin(@intCast(i)).joint;
         if (s == .empty or v.tokens.tags[i] == .raw_ident) continue;
@@ -265,6 +275,7 @@ fn derive(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Origin, 
         if (def == Def.none) return error.DeriveBindingCollision;
         try c.direct.put(a, .{ .buffer = target, .token = @intCast(i) }, def);
     }
+    if (copied.len != 0) return error.InvalidDeriveSpan;
     return .{ .tags = v.tokens.tags, .text = v.tokens.text, .origin = origins, .edition = origin.edition };
 }
 
