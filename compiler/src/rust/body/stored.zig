@@ -246,6 +246,7 @@ pub fn compute(q: *Worker, d: Def) query.Error!query.Stored {
 pub fn leave(q: *Worker, d: Def) void {
     const passing = q.db.passing orelse return;
     if (passing.until != .graph) return;
+    const a = passing.a;
     if (q.db.obligations) return;
     const kept = passed(q.db, q.db.position(d)) orelse return;
     if (kept.unrolled != 0) return;
@@ -254,7 +255,7 @@ pub fn leave(q: *Worker, d: Def) void {
         const known = q.db.memo.found(.closures, row) orelse return;
         for (known.*) |cl| if (cl.coroutine != null and q.db.memo.found(.suspended, row) == null) return;
     }
-    passing.a.free(kept.bytes.?);
+    a.free(kept.bytes.?);
     kept.bytes = null;
 }
 

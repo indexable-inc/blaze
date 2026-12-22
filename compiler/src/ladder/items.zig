@@ -133,6 +133,7 @@ pub fn score(s: *rust.session.Session, db: *Database, keep: A, backing: A, targe
         r.item_faults = r.counts.count();
     };
     if (ladder.covers(stage, .bodies)) try @import("bodies.zig").score(s, db, keep, backing, targets, ladder.covers(stage, .flow), team, &keys);
+    if (db.passing) |*p| p.until = .graph;
     if (ladder.covers(stage, .code)) try @import("code.zig").score(db, keep, backing, targets, stage, triple, team.pool, &keys);
 }
 

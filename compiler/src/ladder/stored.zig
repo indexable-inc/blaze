@@ -1,6 +1,7 @@
 //! Whether the files of `project/bodies.zig` change a program. Each crate is made three times: from nothing, from what
-//! the crates before it left in the store, and from a store that has everything. All must give the same
-//! machine code for each function, before the optimiser that sees more than one, and the same data.
+//! the crates before it left in the store, with its own bodies read from the files before any code, and from a store
+//! that has everything. All must give the same machine code for each function, before the optimiser that sees more than
+//! one, and the same data.
 const std = @import("std");
 const rust = @import("../rust/mod.zig");
 const mono = @import("../rust/mono/mod.zig");
@@ -118,6 +119,11 @@ pub fn compare(s: *Store, a: A, backing: A, p: *Package, name: S, first: usize, 
         defer arena.deinit();
         var coverage: mono.Coverage = .{ .root = root.options.id, .digests = &run.digests };
         var out: mono.Product = .{ .bytes = root.bytes, .target = try @import("code.zig").convention(target) };
+        // As `blaze build` does: check everything, leave memory for the files, then make code. The others check on demand.
+        const settled: Bodies.Kept = if (i == 1) blk: {
+            _ = try verdicts.judge(arena.allocator(), backing, s.io, &db, try p.crates(a), &p.plan, p.keys, null, team);
+            break :blk try bodies.?.settle(backing, team);
+        } else .{};
         mono.fromDatabase(arena.allocator(), &db, root, team.pool, &out, .{ .backing = backing, .coverage = &coverage }) catch |err| {
             if (err == error.OutOfMemory) return err;
             run.err = err;
@@ -130,8 +136,8 @@ pub fn compare(s: *Store, a: A, backing: A, p: *Package, name: S, first: usize, 
         if (bodies) |b| {
             const kept = try b.keep(backing, team);
             if (i == 1) {
-                files = kept.files;
-                bytes = kept.bytes;
+                files = settled.files + kept.files;
+                bytes = settled.bytes + kept.bytes;
             } else if (kept.files != 0) refused = refused orelse error.WroteAgain;
         }
     }
