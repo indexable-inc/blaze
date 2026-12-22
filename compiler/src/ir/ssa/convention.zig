@@ -5,14 +5,13 @@ const builtin = @import("builtin");
 
 pub const Target = enum { apple_arm64, aapcs64, sysv, win64 };
 
-/// The convention of C code on the machine that runs this compiler.
+/// The convention of C code on the machine that runs this compiler. An x86-64 Mac runs our tests alone:
+/// its routines between f16 and f32 or f64 take the f16 as a u16, unlike `sysv`, and no program is made for it.
 pub const host: ?Target = switch (builtin.cpu.arch) {
     .aarch64 => if (builtin.os.tag.isDarwin()) .apple_arm64 else if (builtin.os.tag == .windows) null else .aapcs64,
     .x86_64 => if (builtin.os.tag == .windows) .win64 else .sysv,
     else => null,
 };
-/// What a test's code runs with. Only a 16-bit float tells an x86_64 Mac, where `tools/fast.sh` runs, from `sysv`.
-pub const tested: ?Target = host orelse if (builtin.cpu.arch == .x86_64) .sysv else null;
 
 /// The convention of a function or of one call. `system` is what C means on the system that the code is for.
 pub const Choice = enum(u8) {

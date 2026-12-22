@@ -153,6 +153,24 @@ pub const all = [_]Program{
     \\}
     },
     .{ .name = "constant_checks", .body = "const ON: (bool, bool) = (core::intrinsics::overflow_checks(), core::intrinsics::ub_checks()); const HEX: u8 = { let mut n = 0u8; let mut i = 0; while i < 9 { n += i; i += 1; } n }; fn run() -> i32 { ON.0 as i32 + ON.1 as i32 * 2 + HEX as i32 }" },
+    // Loops far past one million statements, and large tables that take no loop at all.
+    .{ .name = "long_constants", .body =
+    \\const fn mix(x: u32) -> u32 { let mut c = x; let mut k = 0; while k < 8 { c = if c & 1 != 0 { c >> 1 ^ 0xEDB88320 } else { c >> 1 }; k += 1; } c }
+    \\static WIDE: [[u32; 256]; 16] = {
+    \\    let mut t = [[0u32; 256]; 16]; let mut i = 0;
+    \\    while i < 256 { t[0][i] = mix(i as u32); i += 1; }
+    \\    let mut j = 1;
+    \\    while j < 16 { let mut i = 0; while i < 256 { let p = t[j - 1][i]; t[j][i] = (p >> 8) ^ t[0][(p & 255) as usize]; i += 1; } j += 1; }
+    \\    t
+    \\};
+    \\static SUM: u64 = { let mut n = 0u64; let mut i = 0u64; while i < 300000 { n = n.wrapping_mul(31).wrapping_add(i ^ (n >> 7)); i += 1; } n };
+    \\static ZERO: [u8; 4 << 20] = [0; 4 << 20];
+    \\static PAIRS: [(u8, u16); 100000] = [(7, 300); 100000];
+    \\fn run() -> i32 {
+    \\    let h = WIDE[15][255] as u64 ^ SUM ^ ZERO[ZERO.len() - 1] as u64 ^ (PAIRS[99999].0 as u64) << 1 ^ PAIRS[50000].1 as u64;
+    \\    ((h ^ h >> 32 ^ h >> 48) & 255) as i32
+    \\}
+    },
     .{ .name = "foreign_types", .body =
     \\unsafe extern "C" { type Opaque; }
     \\#[repr(C)] struct Head { size: i32, rest: Opaque }

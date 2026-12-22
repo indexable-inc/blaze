@@ -42,7 +42,43 @@ pub const Slot = struct {
 };
 pub const Value = struct { bits: u128, t: ty.Ty };
 
-const Shape = struct { size: u64, alignment: u32, elements: u64 = 0, offsets: [2]i64 = .{ 0, 0 } };
+const Shape = struct { size: u64, alignment: u32, offsets: [2]i64 = .{ 0, 0 } };
+
+/// Calls and jumps back that one evaluation may make. rustc gives up on a dependency after as many.
+/// A block costs nothing by itself, since a run without either ends.
+pub const limit: u64 = 2_000_000;
+
+/// What every frame of one evaluation asks again and again.
+const Known = struct {
+    shapes: IdMap(ty.Ty, Shape) = .empty,
+    /// The locals that no storage statement starts, which live as long as the frame.
+    whole: std.AutoHashMapUnmanaged(*const graph.Body, []const u32) = .empty,
+
+    fn deinit(self: *Known, a: A) void {
+        self.shapes.deinit(a);
+        var it = self.whole.valueIterator();
+        while (it.next()) |list| a.free(list.*);
+        self.whole.deinit(a);
+    }
+
+    fn wholeOf(self: *Known, a: A, body: *const graph.Body) ![]const u32 {
+        if (self.whole.get(body)) |list| return list;
+        var started = try std.DynamicBitSetUnmanaged.initEmpty(a, body.locals.len);
+        defer started.deinit(a);
+        for (body.statements) |stmt| if (stmt == .storage_live) {
+            const i = @backingInt(stmt.storage_live);
+            if (i >= body.locals.len) return error.InvalidLocal;
+            if (i > body.args) started.set(i);
+        };
+        var list: std.ArrayList(u32) = .empty;
+        errdefer list.deinit(a);
+        for (0..body.locals.len) |i| if (!started.isSet(i)) try list.append(a, @intCast(i));
+        const out = try list.toOwnedSlice(a);
+        errdefer a.free(out);
+        try self.whole.put(a, body, out);
+        return out;
+    }
+};
 
 pub const Bodies = IdMap(ty.Ty, *const graph.Body);
 /// Makes the body of a call when the call runs, so that a branch not taken needs none.
@@ -67,6 +103,7 @@ pub const Frame = struct {
     intrinsics: ?*const @import("intrinsics.zig").Table = null,
     checks: ?@import("calls.zig").Checks,
     fuel: *u64,
+    known: *Known,
     source: ?Source = null,
     elements: std.ArrayList(u128) = .empty,
 
@@ -90,12 +127,16 @@ pub const Frame = struct {
     fn elementsOf(self: *Frame, t: ty.Ty, len: u64) anyerror!Array {
         const elem = try self.shape(t);
         const info = try layout.array(.{ .size = elem.size, .alignment = elem.alignment }, len);
-        return .{ .elem = t, .len = len, .stride = elem.size, .shape = .{ .elements = len *| @max(1, elem.elements), .size = info.size, .alignment = info.alignment } };
+        return .{ .elem = t, .len = len, .stride = elem.size, .shape = .{ .size = info.size, .alignment = info.alignment } };
     }
 
-    pub fn charge(self: *Frame, len: u64) !void {
-        if (len > self.fuel.*) return error.EvalLimit;
-        self.fuel.* -= len;
+    /// Work on many bytes at once counts as steps of 64 bytes each.
+    pub fn charge(self: *Frame, bytes: u64) !void {
+        return self.step(bytes / 64);
+    }
+    fn step(self: *Frame, n: u64) !void {
+        if (n > self.fuel.*) return error.EvalLimit;
+        self.fuel.* -= n;
     }
 
     fn checkedType(self: *Frame, t: ty.Ty) !ty.Ty {
@@ -126,6 +167,13 @@ pub const Frame = struct {
     }
 
     pub fn shape(self: *Frame, whole: ty.Ty) !Shape {
+        if (self.ts.tag(whole) == .prim) return self.measure(whole);
+        if (self.known.shapes.get(whole)) |known| return known;
+        const s = try self.measure(whole);
+        try self.known.shapes.put(self.a, whole, s);
+        return s;
+    }
+    fn measure(self: *Frame, whole: ty.Ty) anyerror!Shape {
         const t = self.ts.bare(whole);
         if (records.nominal(self.ts, t)) {
             const rec = try records.lookup(self.table, t);
@@ -165,7 +213,7 @@ pub const Frame = struct {
         if (i >= self.locals.len) return error.InvalidLocal;
         if (self.locals[i]) |old| try self.mem.free(old);
         const s = try self.shape(self.body.locals[i].ty);
-        try self.charge(s.elements);
+        try self.charge(s.size);
         self.locals[i] = try self.mem.alloc(self.a, s.size, s.alignment);
     }
 
@@ -292,7 +340,6 @@ pub const Frame = struct {
             .copy, .move => |p| try self.place(p),
             .constant => |c| held: {
                 const s = try self.shape(c.ty);
-                try self.charge(1);
                 const held: Slot = .{ .address = try self.mem.alloc(self.a, s.size, s.alignment), .t = c.ty };
                 try self.assign(held, .{ .use = op });
                 break :held held;
@@ -309,7 +356,7 @@ pub const Frame = struct {
                     const src = try self.place(p);
                     if (dst.t != src.t) return error.InvalidAssignment;
                     const s = try self.shape(dst.t);
-                    try self.charge(s.elements);
+                    try self.charge(s.size);
                     try self.mem.copy(dst.address, src.address, s.size, dst.by(src.by(s.alignment)), false);
                     if (op == .move and !std.meta.eql(src.address, dst.address)) try self.mem.uninit(src.address, s.size);
                 },
@@ -433,18 +480,17 @@ pub const Frame = struct {
             .repeat => |rep| {
                 const arr = try self.array(dst.t);
                 if (try arrays.length(self.ts, rep.len) != arr.len) return error.InvalidArrayLength;
-                try self.charge(arr.len);
-                if (self.ts.tag(arr.elem) != .prim) {
-                    if (arr.len == 0) return;
-                    const first = try arr.at(self.mem, dst, 0);
-                    if (rep.value == .constant and rep.value.constant.ty != first.t) return error.InvalidArrayElement;
-                    try self.assign(first, .{ .use = rep.value });
-                    for (1..arr.len) |i| try self.mem.copy((try arr.at(self.mem, dst, i)).address, first.address, arr.stride, 1, true);
-                    return;
+                try self.charge(arr.shape.size);
+                if (arr.len == 0) return;
+                const first = try arr.at(self.mem, dst, 0);
+                if (rep.value == .constant and rep.value.constant.ty != first.t) return error.InvalidArrayElement;
+                try self.assign(first, .{ .use = rep.value });
+                var done = arr.stride;
+                while (done < arr.shape.size) {
+                    const n = @min(done, arr.shape.size - done);
+                    try self.mem.copy(try self.mem.offset(first.address, @intCast(done)), first.address, n, 1, true);
+                    done += n;
                 }
-                const val = try self.operand(rep.value);
-                if (val.t != arr.elem) return error.InvalidArrayElement;
-                for (0..arr.len) |i| try self.write(try arr.at(self.mem, dst, i), val.bits);
             },
             .thread_local => |def| try self.loaded.threadAddressEval(self, dst, def),
             .discriminant => |src| try self.write(dst, try enums.evalDiscriminant(self, try self.place(src))),
@@ -457,7 +503,7 @@ pub const Frame = struct {
                 if (ag.kind.array != arr.elem) return error.InvalidArrayElement;
                 const fields = try range(graph.Operand, self.body.operands, ag.fields);
                 if (fields.len != arr.len) return error.InvalidArrayLength;
-                try self.charge(arr.len);
+                try self.charge(arr.shape.size);
                 if (self.ts.tag(arr.elem) != .prim) {
                     const types = try self.a.alloc(ty.Ty, fields.len);
                     defer self.a.free(types);
@@ -579,14 +625,15 @@ pub const Frame = struct {
 
     fn callBody(self: *Frame, callee: *const graph.Body, operands: []const graph.Operand, dest: ?Slot, receiver: ?Slot, variadic: bool, bodies: *const Bodies, fuel: *u64, depth: u8) anyerror!void {
         if (depth >= 63) return error.EvalDepthLimit;
+        try self.step(1);
         if (callee.phase != .lowered) return error.NotLowered;
         if (callee.spread) return error.GapSpreadArguments;
         const locals = try self.a.alloc(?Pointer, callee.locals.len);
         defer self.a.free(locals);
         @memset(locals, null);
-        var child: Frame = .{ .a = self.a, .ts = self.ts, .body = callee, .locals = locals, .mem = self.mem, .table = self.table, .loaded = self.loaded, .vtables = self.vtables, .drops = self.drops, .instances = self.instances, .intrinsics = self.intrinsics, .checks = self.checks, .functions = self.functions, .fuel = fuel, .source = self.source };
+        var child: Frame = .{ .a = self.a, .ts = self.ts, .body = callee, .locals = locals, .mem = self.mem, .table = self.table, .loaded = self.loaded, .vtables = self.vtables, .drops = self.drops, .instances = self.instances, .intrinsics = self.intrinsics, .checks = self.checks, .functions = self.functions, .fuel = fuel, .known = self.known, .source = self.source };
         defer child.elements.deinit(self.a);
-        for (locals, 0..) |_, i| try child.live(i);
+        for (try self.known.wholeOf(self.a, callee)) |i| try child.live(i);
         // Copy provenance with the argument bytes. Allocation identities stay
         // valid across the call, and expire when the owning frame returns.
         const fixed = operands[0..if (variadic) callee.args else operands.len];
@@ -617,14 +664,12 @@ pub const Frame = struct {
 
     fn run(self: *Frame, fuel: *u64, bodies: *const Bodies, depth: u8) !void {
         var current: graph.Block = .entry;
-        while (fuel.* != 0) {
+        while (true) {
             if (@backingInt(current) >= self.body.blocks.len) return error.InvalidBlock;
             const block = self.body.blocks[@backingInt(current)];
-            if (block.statements.len >= fuel.*) return error.EvalLimit;
-            fuel.* -= @as(u64, block.statements.len) + 1;
             for (try range(graph.Statement, self.body.statements, block.statements)) |stmt| try self.execute(stmt);
-            current = switch (block.terminator) {
-                .goto => |next| next,
+            const next: graph.Block = switch (block.terminator) {
+                .goto => |target| target,
                 .return_ => return if (self.body.locals[0].ty == ty.Ty.never) error.UnreachableExecuted,
                 .switch_int => |s| blk: {
                     const v = try self.operand(s.value);
@@ -648,13 +693,14 @@ pub const Frame = struct {
                 .unwind_resume => return error.GapUnwind,
                 .yield, .canceled, .false_edge, .false_unwind => return error.NotLowered,
             };
+            if (@backingInt(next) <= @backingInt(current)) try self.step(1);
+            current = next;
         }
-        return error.EvalLimit;
     }
 };
 
 pub fn eval(a: A, ts: ty.Types, body: *const graph.Body, args: []const u128) !u128 {
-    return evalWithFuel(a, ts, body, args, 1_000_000);
+    return evalWithFuel(a, ts, body, args, limit);
 }
 
 pub fn evalWithFuel(a: A, ts: ty.Types, body: *const graph.Body, args: []const u128, fuel: u64) !u128 {
@@ -684,7 +730,9 @@ pub fn tree(a: A, ts: ty.Types, pool: *const constants.Pool, table: *const recor
     var loaded: constants.Loaded = .{ .pool = pool };
     defer loaded.deinit(a);
     var fuel: u64 = std.math.maxInt(u64);
-    var frame: Frame = .{ .a = a, .ts = ts, .body = undefined, .locals = &.{}, .fuel = &fuel, .mem = &mem, .table = table, .loaded = &loaded, .vtables = &vtables, .drops = null, .checks = null, .functions = &functions };
+    var known: Known = .{};
+    defer known.deinit(a);
+    var frame: Frame = .{ .a = a, .ts = ts, .body = undefined, .locals = &.{}, .fuel = &fuel, .known = &known, .mem = &mem, .table = table, .loaded = &loaded, .vtables = &vtables, .drops = null, .checks = null, .functions = &functions };
     return leaf(&frame, .{ .address = try loaded.load(&frame, value.image), .t = value.t });
 }
 fn number(ts: ty.Types, t: ty.Ty, bits: u128) !ty.Term {
@@ -744,6 +792,8 @@ fn start(a: A, ts: ty.Types, body: *const graph.Body, args: []const u128, bodies
     var loaded: constants.Loaded = .{ .pool = opts.pool };
     defer loaded.deinit(a);
     var remaining = fuel;
+    var known: Known = .{};
+    defer known.deinit(a);
     var mem: memory.Memory = .{};
     defer mem.deinit(a);
     if (body.phase != .lowered) return error.NotLowered;
@@ -752,10 +802,10 @@ fn start(a: A, ts: ty.Types, body: *const graph.Body, args: []const u128, bodies
     const locals = try a.alloc(?Pointer, body.locals.len);
     defer a.free(locals);
     @memset(locals, null);
-    var frame: Frame = .{ .a = a, .ts = ts, .body = body, .locals = locals, .fuel = &remaining, .mem = &mem, .table = opts.table, .loaded = &loaded, .vtables = &vtables, .drops = opts.drops, .instances = opts.instances, .varargs = opts.varargs, .intrinsics = opts.intrinsics, .checks = opts.checks, .functions = &functions, .source = opts.source };
+    var frame: Frame = .{ .a = a, .ts = ts, .body = body, .locals = locals, .fuel = &remaining, .known = &known, .mem = &mem, .table = opts.table, .loaded = &loaded, .vtables = &vtables, .drops = opts.drops, .instances = opts.instances, .varargs = opts.varargs, .intrinsics = opts.intrinsics, .checks = opts.checks, .functions = &functions, .source = opts.source };
     defer frame.elements.deinit(a);
 
-    for (locals, 0..) |_, i| try frame.live(i);
+    for (try known.wholeOf(a, body)) |i| try frame.live(i);
     for (args, 1..) |value, i| {
         const t = body.locals[i].ty;
         if ((try frame.shape(t)).size == 0) {
