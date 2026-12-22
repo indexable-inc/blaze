@@ -193,6 +193,12 @@ pub const SsaBuilder = struct {
 
     // --- Instruction builders ---
 
+    /// Null when `val` is not known to be a constant yet.
+    pub fn constantOf(self: *const SsaBuilder, val: ValueId) ?u64 {
+        const v = self.resolve(val);
+        return if (v < self.insts.len and self.insts.items(.op)[v] == .const_u64) self.insts.get(v).constVal() else null;
+    }
+
     pub fn constU64(self: *SsaBuilder, val: u64) !ValueId {
         return self.constTyped(.u64, val);
     }
@@ -468,22 +474,17 @@ pub const SsaBuilder = struct {
     }
 
     pub fn atomicFence(self: *SsaBuilder) !void {
-        self.flushPendingStores();
-        _ = try self.emitBody(.{
-            .op = .atomic_fence,
-            .ty = .void,
-        });
-    }
-
-    pub fn instructionBarrier(self: *SsaBuilder) !void {
-        self.flushPendingStores();
-        _ = try self.emitBody(.{ .op = .atomic_fence, .ty = .void, .aux = ssa.INSTRUCTIONS });
+        return self.barrier(.{});
     }
 
     /// Orders memory for the optimizer alone, as a signal handler on this thread needs.
     pub fn compilerFence(self: *SsaBuilder) !void {
+        return self.barrier(.{ .kind = .compiler });
+    }
+
+    pub fn barrier(self: *SsaBuilder, b: ssa.Barrier) !void {
         self.flushPendingStores();
-        _ = try self.emitBody(.{ .op = .atomic_fence, .ty = .void, .aux = ssa.COMPILER_ONLY });
+        _ = try self.emitBody(.{ .op = .atomic_fence, .ty = .void, .aux = @bitCast(b) });
     }
 
     pub fn load8(self: *SsaBuilder, ptr: ValueId, offset: u32) !ValueId {

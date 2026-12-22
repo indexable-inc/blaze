@@ -126,7 +126,7 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
             const ty = tys[i];
             switch (op) {
                 .block, .nop => {},
-                .atomic_fence => if (ty != .void) return error.TypeMismatch,
+                .atomic_fence => if (ty != .void or ssa.Barrier.decode(auxs[i]) == null) return error.TypeMismatch,
                 .const_u64, .str_ptr, .global_addr, .extern_addr, .thread_addr, .stack_alloc => {},
                 .argument_area => if (ty != .ptr or lhss[i] == 0 or auxs[i] > 1) return error.TypeMismatch,
                 .param => {

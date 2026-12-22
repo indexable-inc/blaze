@@ -129,7 +129,7 @@ const Writer = struct {
                 };
                 try w.line(" {s} %v{d}, %v{d};", .{ op, id, x });
             },
-            .atomic_fence => if (i.aux == ssa.INSTRUCTIONS) return error.UnsupportedGpuOp else try w.line(" fence.sc.gpu;", .{}),
+            .atomic_fence => if (i.aux > @backingInt(ssa.Barrier.Kind.compiler)) return error.UnsupportedGpuOp else try w.line(" fence.sc.gpu;", .{}),
             .atomic_load => try w.line(" ld.acquire.gpu.global.u{d} %v{d}, [%v{d}];", .{ if (i.ty == .u8) @as(u8, 8) else n, id, x }),
             .atomic_store => {
                 try w.operand(y, n, 0);

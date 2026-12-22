@@ -1261,7 +1261,7 @@ pub fn For(comptime Isa: type) type {
             if (until == c.pos) switch (op) {
                 // No code: either nothing to do or folded into a later user.
                 .block, .phi, .param, .argument_area, .stack_alloc, .nop, .const_u64 => return,
-                .atomic_fence => return if (c.aux[first] != ssa.COMPILER_ONLY) c.fail(.operand_not_read, NONE, first, .junk),
+                .atomic_fence => return if (c.aux[first] != @as(u32, @bitCast(ssa.Barrier{ .kind = .compiler }))) c.fail(.operand_not_read, NONE, first, .junk),
                 .copy, .reinterpret, .jump, .branch => {},
                 else => {
                     if (op.isSideEffecting() or last != first + 1) return c.fail(.operand_not_read, NONE, first, .junk);
