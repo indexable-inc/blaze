@@ -92,6 +92,7 @@ comptime {
     _ = @import("ladder/names.zig");
     _ = @import("ladder/oracle.zig");
     _ = @import("ladder/outputs.zig");
+    _ = @import("ladder/own_tests.zig");
     _ = @import("ladder/packages.zig");
     _ = @import("ladder/parts.zig");
     _ = @import("ladder/plan.zig");

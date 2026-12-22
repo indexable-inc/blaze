@@ -313,7 +313,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*const Library, o: BuildOptions, worker
     var stopped: std.ArrayList(report.Where) = .empty;
     for (bins.items) |i| {
         const own = l.package.plan.units[i].target;
-        const name = if (!o.tests) own.name else try std.fmt.allocPrint(a, "{s}{s}-tests", .{ own.name, if (own.kind == .bin) "-bin" else "" });
+        const name = if (o.tests) try testsOf(a, own) else own.name;
         const p = try program(a, io, home, target, l.db, l.package.plan.built[i].?, workers, w, &stopped) orelse {
             status = 2;
             continue;
@@ -333,6 +333,11 @@ pub fn make(a: A, io: Io, home: S, lib: ?*const Library, o: BuildOptions, worker
         try made.append(a, out);
     }
     return .{ .status = status, .stopped = stopped.items, .dir = l.dir, .alone = l.alone, .programs = made.items, .plan = l.package.plan, .times = times, .library = l.library };
+}
+
+/// The name of the program that runs the tests of `t`.
+pub fn testsOf(a: A, t: @FieldType(project.Unit, "target")) !S {
+    return std.fmt.allocPrint(a, "{s}{s}-tests", .{ t.name, if (t.kind == .bin) "-bin" else "" });
 }
 
 /// Its store keeps the machine code of functions from one build to the next.

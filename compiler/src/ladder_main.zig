@@ -46,7 +46,7 @@ pub fn main(init: std.process.Init) !void {
     // A score below the top is a result, not a failure. A loss is one, and so is a program that does not run as rustc's.
     // --ready answers with it.
     if (code == @import("ladder/names.zig").nothing_checked) std.process.exit(code);
-    for (args[1..]) |arg| for ([_][]const u8{ "--compare", "--ready", "--rung=run" }) |strict| {
+    for (args[1..]) |arg| for ([_][]const u8{ "--compare", "--ready", "--rung=run", "--rung=tests" }) |strict| {
         if (std.mem.eql(u8, arg, strict)) std.process.exit(code);
     };
 }
