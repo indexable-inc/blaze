@@ -434,10 +434,12 @@ test "rust.flow loans through calls, aggregates and stores" {
         .{ "fn f<'a>(v:&'a i32){let x=W::<'a>::new(v,2); let y=W::<'_>::new(&3,2);} struct W<'a>{x:&'a i32} impl<'a> W<'a>{fn new<T>(x:&'a i32,y:T)->Self{W{x}}}", 0 },
         .{ "fn f(){let x=0; let y=&x as &i32; let z=Op::<&'static i32>::No; let w:Op<&i32>=Op::<&'static i32>::So(&5);} enum Op<T>{No,So(T)}", 0 },
         .{ "fn f<'a>(v:&'a i32)->i32{let c=||{let y=W::<'a>::new(v,2); *y.x}; c()} struct W<'a>{x:&'a i32} impl<'a> W<'a>{fn new<T>(x:&'a i32,y:T)->Self{Self{x}}}", 0 },
+        .{ "fn f(x:&mut [(i32,i32);2],i:usize)->i32 {let a=&mut x[i].1; *a=2; let [ref mut b,_]=*x; b.1=1; b.1}", 0 },
         .{ "fn f(x:&(dyn P+'static)) {x.put();} trait P{} impl dyn P{fn put(&self){}}", 0 },
     });
     try sources(false, [_]struct { enum { refused }, []const u8, u16 }{
         .{ .refused, "fn f(mut x:i32)->i32 {let v=wrap(&x); x=2; *v.x} struct V<'a>{x:&'a i32} fn wrap<'a>(x:&'a i32)->V<'a>{V{x}}", 506 },
+        .{ .refused, "fn f(x:&mut [(i32,i32);2],i:usize)->i32 {let a=&mut x[i].1; let [ref mut b,_]=*x; *a=2; b.1=1; b.1}", 499 },
         .{ .refused, "fn f(mut x:i32)->i32 {let u=U{b:&x}; x=2; unsafe{*u.b}} union U<'a>{a:u32,b:&'a i32}", 506 },
         .{ .refused, "fn f(e:E)->i32 {if let E::A(x)=e {x;} if let E::A(_)=e {1} else {0}} struct M; enum E{A(M),B(M)}", 382 },
         .{ .refused, "fn f(e:E) {if let E::A(x)=e {x;} e;} struct M; enum E{A(M),B(M)}", 382 },

@@ -40,13 +40,34 @@ const Access = enum { read, move, shared, reserve, exclusive, write, live, dead,
 /// For `issue`, `path` is the loan.
 const Event = struct { local: g.Local, access: Access, path: u32, kill: bool = false };
 
-const Step = struct { parent: u32, reference: bool = false };
-const Key = struct { parent: u32, step: u32 };
+const Step = struct { parent: u32, reference: bool = false, offset: bool = false };
+const Key = struct { parent: u32, step: u32, offset: bool = false };
 const deref_step = std.math.maxInt(u32);
 const element_step = deref_step - 1;
 
-const Counts = struct { total: u32 = 0, exclusive: u32 = 0, reserved: u32 = 0 };
-const Totals = struct { exact: Counts = .{}, deep: Counts = .{}, shallow: Counts = .{} };
+const Counts = struct {
+    total: u32 = 0,
+    exclusive: u32 = 0,
+    reserved: u32 = 0,
+
+    fn add(n: *Counts, c: Counts) void {
+        n.total += c.total;
+        n.exclusive += c.exclusive;
+        n.reserved += c.reserved;
+    }
+    fn take(n: *Counts, c: Counts) void {
+        n.total -= c.total;
+        n.exclusive -= c.exclusive;
+        n.reserved -= c.reserved;
+    }
+};
+const Totals = struct {
+    exact: Counts = .{},
+    deep: Counts = .{},
+    shallow: Counts = .{},
+    /// Below the constant offsets of an element. The rest of `deep` could be at any of them.
+    offsets: Counts = .{},
+};
 const Block = struct { pred: u32 = none, first: u32 = 0, end: u32 = 0, seen: bool = false, queued: bool = false };
 
 fn Analysis(comptime Q: type) type {
@@ -89,10 +110,13 @@ fn Analysis(comptime Q: type) type {
         current: u32 = 0,
 
         fn child(s: *S, parent: u32, step: u32, reference: bool) !u32 {
-            const entry = try s.paths.getOrPut(s.a, .{ .parent = parent, .step = step });
+            return s.under(.{ .parent = parent, .step = step }, reference);
+        }
+        fn under(s: *S, key: Key, reference: bool) !u32 {
+            const entry = try s.paths.getOrPut(s.a, key);
             if (!entry.found_existing) {
                 entry.value_ptr.* = @intCast(s.steps.items.len);
-                try s.steps.append(s.a, .{ .parent = parent, .reference = reference });
+                try s.steps.append(s.a, .{ .parent = key.parent, .reference = reference, .offset = key.offset });
             }
             return entry.value_ptr.*;
         }
@@ -117,7 +141,7 @@ fn Analysis(comptime Q: type) type {
                     },
                     .constant_index => |c| {
                         at = try s.child(at, element_step, false);
-                        if (!c.from_end) at = try s.child(at, c.offset, false);
+                        if (!c.from_end) at = try s.under(.{ .parent = at, .step = c.offset, .offset = true }, false);
                     },
                     .subslice => at = try s.child(at, element_step, false),
                     .downcast => {},
@@ -613,19 +637,26 @@ fn Analysis(comptime Q: type) type {
             while (at != none) {
                 count(&totals[at].deep, exclusive, reserved, plus);
                 if (shallow) count(&totals[at].shallow, exclusive, reserved, plus);
-                if (s.steps.items[at].reference) shallow = false;
-                at = s.steps.items[at].parent;
+                const step = s.steps.items[at];
+                if (step.reference) shallow = false;
+                at = step.parent;
+                if (step.offset) count(&totals[at].offsets, exclusive, reserved, plus);
             }
         }
 
         fn overlap(s: *S, totals: []const Totals, at: u32, shallow: bool) Counts {
             var n = if (shallow) totals[at].shallow else totals[at].deep;
-            var up = s.steps.items[at].parent;
-            while (up != none) : (up = s.steps.items[up].parent) {
-                const c = totals[up].exact;
-                n.total += c.total;
-                n.exclusive += c.exclusive;
-                n.reserved += c.reserved;
+            var step = s.steps.items[at];
+            while (step.parent != none) {
+                const up = totals[step.parent];
+                n.add(up.exact);
+                // `x[i].1` can be a part of `x[0]`.
+                if (step.offset) {
+                    n.add(up.deep);
+                    n.take(up.exact);
+                    n.take(up.offsets);
+                } else n.add(up.offsets);
+                step = s.steps.items[step.parent];
             }
             return n;
         }
