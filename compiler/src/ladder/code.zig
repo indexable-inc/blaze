@@ -138,8 +138,8 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
         // The fixtures above have a core of their own, without a panic runtime.
         const panic = try library_cfg.panic();
         const lib = try library.Library.load(a, a, io, .{}, pool);
-        for ([_]programs.Program{.{ .name = "hello", .body = programs.hello }} ++ programs.all, 0..) |p, i| {
-            const source = if (i == 0) p.body else try std.mem.concat(a, u8, &.{ programs.head, p.body, "\n" });
+        for (programs.whole ++ programs.all, 0..) |p, i| {
+            const source = if (i < programs.whole.len) p.body else try std.mem.concat(a, u8, &.{ programs.head, p.body, "\n" });
             const start = now();
             // One refused program says nothing about the next, so go on and fail at the end.
             const made = try onLibrary(a, io, &lib, source, pool, w) orelse {

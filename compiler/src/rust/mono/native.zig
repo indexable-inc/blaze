@@ -34,7 +34,24 @@ pub const Runner = struct {
 fn match(expected: Result, actual: Result) !void {
     if (!std.meta.eql(expected.term, actual.term)) return error.StatusMismatch;
     if (!std.mem.eql(u8, expected.stdout, actual.stdout)) return error.StdoutMismatch;
-    if (!std.mem.eql(u8, expected.stderr, actual.stderr)) return error.StderrMismatch;
+    if (!samePanics(expected.stderr, actual.stderr)) return error.StderrMismatch;
+}
+
+/// Equal text, but for the number of the thread in each panic message, which every run has anew.
+fn samePanics(expected: S, actual: S) bool {
+    const end = ") panicked at ";
+    var a = std.mem.splitSequence(u8, expected, end);
+    var b = std.mem.splitSequence(u8, actual, end);
+    while (a.next()) |x| {
+        const y = b.next() orelse return false;
+        const last = a.peek() == null;
+        if (last != (b.peek() == null)) return false;
+        if (last) return std.mem.eql(u8, x, y);
+        const i = std.mem.trimEnd(u8, x, "0123456789");
+        const j = std.mem.trimEnd(u8, y, "0123456789");
+        if (i.len == x.len or j.len == y.len or !std.mem.eql(u8, i, j)) return false;
+    }
+    unreachable;
 }
 
 /// The caller supplies a built-in source. An empty worker command skips the
@@ -47,10 +64,10 @@ pub fn compare(a: A, io: Io, source: S, worker_argv: []const S, image: *const Im
     const cwd = Io.Dir.cwd();
     const dir = try scratchDir(tmp, io);
     defer cwd.deleteTree(io, dir) catch |err| std.log.err("remove {s}: {t}", .{ dir, err });
-    const src = try std.fs.path.join(tmp, &.{ dir, "fixture.rs" });
+    const src = try std.fs.path.join(tmp, &.{ dir, "entry.rs" });
     const exe = try std.fs.path.join(tmp, &.{ dir, if (@import("builtin").os.tag == .windows) "oracle.exe" else "oracle" });
     try cwd.writeFile(io, .{ .sub_path = src, .data = source });
-    try rustc(tmp, io, panic, &.{ "--edition=2024", "-lSystem", src, "-o", exe });
+    try rustc(tmp, io, panic, &.{ "--edition=2024", "-lSystem", try std.fmt.allocPrint(tmp, "--remap-path-prefix={s}/=", .{dir}), src, "-o", exe });
     const oracle = try Runner.fixture(tmp, io, &.{exe});
     if (worker_argv.len != 0) try match(oracle, try Runner.fixture(tmp, io, worker_argv));
     const linked = try std.fs.path.join(tmp, &.{ dir, "linked" });
@@ -96,6 +113,15 @@ test "rust.mono runner requires confinement and compares both streams and termin
     changed = original;
     changed.term = .{ .exited = 0 };
     try t.expectError(error.StatusMismatch, match(original, changed));
+    const panic = "\nthread 'main' (71) panicked at entry.rs:1:5:\nno\n";
+    try t.expect(samePanics(panic, "\nthread 'main' (9) panicked at entry.rs:1:5:\nno\n"));
+    for ([_]S{
+        "",
+        "\nthread 'main' (9) panicked at entry.rs:1:6:\nno\n",
+        "\nthread 'work' (71) panicked at entry.rs:1:5:\nno\n",
+        "\nthread 'main' () panicked at entry.rs:1:5:\nno\n",
+        panic ++ panic,
+    }) |other| try t.expect(!samePanics(panic, other));
 }
 
 const ssa = @import("../../ir/ssa/mod.zig");

@@ -78,6 +78,8 @@ pub const Image = struct {
 };
 
 const Transcript = @import("records.zig").Transcript;
+/// Raise it when `Cache.inputs` or `Store.image` puts other parts into a key.
+pub const version = "script-v1";
 const Record = struct { result: host.Output, generated: Digest };
 pub const Cache = struct {
     arena: A,
@@ -93,9 +95,8 @@ pub const Cache = struct {
     immutable: bool = false,
     hashes: std.StringHashMapUnmanaged(Digest) = .empty,
 
-    /// What expands the macro crates of a script, as part of their identity.
-    tools: S = "",
-    batches: std.AutoHashMapUnmanaged(Digest, host.batch.Response) = .empty,
+    /// Names what expands the macros that a script calls.
+    macros: S = "",
 
     pub fn hashed(self: *Cache, a: A, path: S, kind: enum { file, tree }) !Digest {
         if (self.immutable) if (self.hashes.get(path)) |digest| return digest;
@@ -138,37 +139,6 @@ pub const Cache = struct {
         return finish(&h);
     }
 
-    pub fn expand(self: *Cache, image: S, source: S, out: S, env: []const Env, requests: []const host.batch.Request) !host.batch.Response {
-        var tmp = std.heap.ArenaAllocator.init(self.arena);
-        defer tmp.deinit();
-        const a = tmp.allocator();
-        const packet = try host.batch.encode(a, requests, source, out, self.runner.reads, env);
-        var h = Hash.init(.{});
-        add(&h, &try self.inputs(a, image, source, out, env, null));
-        add(&h, "macro-batch-v1");
-        add(&h, packet);
-        const key = finish(&h);
-        if (self.batches.get(key)) |frames| return frames;
-        const io = self.runner.io;
-        const saved = if (self.store) |dir| try Transcript.load(self.arena, dir, io, key) else null;
-        const result = if (saved) |record| blk: {
-            const generated = try snapshot(a, io, out);
-            if (!std.mem.eql(u8, &generated, &record.generated)) return error.ChangedHostOutput;
-            break :blk try host.Runner.response(self.arena, record.stdout, requests);
-        } else blk: {
-            self.executions += 1;
-            const raw = try self.runner.expand(self.arena, image, source, out, env, packet);
-            const parsed = try host.Runner.response(self.arena, raw.stdout, requests);
-            if (self.store) |dir| {
-                const transcript = Transcript{ .generated = try snapshot(a, io, out), .stdout = raw.stdout, .stderr = raw.stderr };
-                try transcript.publish(dir, io, key);
-            }
-            break :blk parsed;
-        };
-        try self.batches.put(self.arena, key, result);
-        return result;
-    }
-
     fn script(self: *Cache, image: Image, env: []const Env) !host.Output {
         var tmp = std.heap.ArenaAllocator.init(self.arena);
         defer tmp.deinit();
@@ -185,7 +155,7 @@ pub const Cache = struct {
         self.runner.reads = image.reads;
         self.runner.program = image.program;
         var identity = Hash.init(.{});
-        add(&identity, "script-v1");
+        add(&identity, version);
         add(&identity, &image.module_id);
         add(&identity, &try self.inputs(a, image.library, image.source, out, env, if (image.runtime.native) |native| native.pin else null));
         const key = finish(&identity);
@@ -221,6 +191,9 @@ pub const Cache = struct {
         return result;
     }
 
+    /// By unit. A macro crate has an identity once the scripts it needs ran.
+    pub const Collected = struct { outputs: []const ?host.Output, macros: []const ?Digest };
+
     /// Script dependencies do not enter the target crate namespace.
     /// Only visit units required to produce the selected targets' build outputs.
     pub fn required(a: A, units: []const Unit, targets: []const bool) ![]bool {
@@ -231,6 +204,8 @@ pub const Cache = struct {
         while (index != 0) {
             index -= 1;
             const unit = units[index];
+            // The crates that call a macro crate need its identity.
+            if (targets[index] and unit.target.kind == .proc_macro) need[index] = true;
             if (!need[index] and !targets[index]) continue;
             if (unit.build_script) |id| {
                 if (id >= index or units[id].target.kind != .build) return error.InvalidBuildOrder;
@@ -265,19 +240,21 @@ pub const Cache = struct {
         for (units, images) |unit, image| {
             if (image != null and unit.target.kind != .build) return error.UnexpectedHostImage;
         }
-        return self.collect(a, compiler, units, targets, Given{ .images = images });
+        return (try self.collect(a, compiler, units, targets, Given{ .images = images })).outputs;
     }
 
     /// Like execute, for a supply that can only name a script's image once its
     /// key is known. It gets the keys up to and including the script's. `supply.refused` decides whether a failed script ends the
     /// run. When it returns, that script and everything that needs its output
     /// stay null.
-    pub fn collect(self: *Cache, a: A, compiler: Digest, units: []const Unit, targets: []const bool, supply: anytype) ![]const ?host.Output {
+    pub fn collect(self: *Cache, a: A, compiler: Digest, units: []const Unit, targets: []const bool, supply: anytype) !Collected {
         const need = try required(a, units, targets);
         const outputs = try a.alloc(?host.Output, units.len);
         const metadata = try a.alloc(?[]const Env, units.len);
         @memset(outputs, null);
         @memset(metadata, null);
+        const macros = try a.alloc(?Digest, units.len);
+        @memset(macros, null);
         var planner = host.modules.Planner{ .a = a, .io = self.runner.io, .compiler = compiler, .cache = self };
         const ids = try a.alloc(Digest, units.len);
         const ready = try a.alloc(bool, units.len);
@@ -293,6 +270,7 @@ pub const Cache = struct {
             } else {
                 ids[index] = try planner.next(unit, ids[0..index], completed);
                 ready[index] = true;
+                if (unit.target.kind == .proc_macro) macros[index] = ids[index];
             }
             if (!ready[index] or unit.target.kind != .build) continue;
             for (unit.metadata_sources) |src| {
@@ -307,7 +285,7 @@ pub const Cache = struct {
                 metadata[index] = try result.metadata(a);
             }
         }
-        return outputs;
+        return .{ .outputs = outputs, .macros = macros };
     }
 
     fn supplied(self: *Cache, a: A, units: []const Unit, index: usize, keys: []const Digest, outputs: []const ?host.Output, metadata: []const ?[]const Env, supply: anytype) !?host.Output {
