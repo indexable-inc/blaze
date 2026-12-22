@@ -909,7 +909,7 @@ pub const Queue = struct {
         const result = flows.family(self.scratch, self.ts, q, if (part == .instance) &self.solve_cache else &self.proof_cache, h, t, output, q.db.crates[d.crate].options.edition, checks, &children, part) catch |err| return self.refused(.flow, err);
         return switch (result) {
             .fault => |f| .{ .fault = f },
-            .body => |b| .{ .family = try flows.stored.keep(self.a, self.scratch, self.ts, q, b, children.items) },
+            .body => |b| .{ .family = try flows.stored.keep(self.a, self.a, self.scratch, self.ts, q, b, children.items) },
         };
     }
 

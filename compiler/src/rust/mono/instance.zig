@@ -188,7 +188,8 @@ fn drained(queue: *Queue, generic: *const Stored, kept: bool, asked: questions.S
     const whole = try generic.body(a);
     const less = try flows.tidy.settle(a, whole, Drained{ .owed = owed, .drops = asked.drops(), .body = &whole, .ts = queue.ts });
     const out = try (if (kept) queue.a else a).create(Stored);
-    out.* = try flows.stored.alone(if (kept) queue.a else a, a, queue.ts, queue.q, less, generic.promoted);
+    const long = if (kept) queue.a else a;
+    out.* = try flows.stored.alone(long, long, a, queue.ts, queue.q, less, generic.promoted);
     if (!kept) return out;
     try queue.bodies.drained.put(queue.a, try queue.a.dupe(u8, name), out);
     return out;

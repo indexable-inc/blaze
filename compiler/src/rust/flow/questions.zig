@@ -86,13 +86,28 @@ pub const Questions = struct {
     /// By `Side`.
     pub const Bytes = [std.enums.values(Side).len][]const u8;
 
-    pub fn of(a: A, scratch: A, x: *const Listed) !Questions {
+    /// The bytes are in the memory of `passing`.
+    pub fn of(a: A, passing: A, scratch: A, x: *const Listed) !Questions {
         var out: Questions = .{ .asked = undefined, .once = undefined, .drops = try a.dupe(Drop, x.drops) };
         for (&x.parts.values, &out.asked, &out.once) |*part, *asked, *once| {
-            asked.* = try pack(a, scratch, Asked, &part.asked);
-            once.* = try pack(a, scratch, Once, &part.once);
+            asked.* = try pack(passing, scratch, Asked, &part.asked);
+            once.* = try pack(passing, scratch, Once, &part.once);
         }
         return out;
+    }
+
+    /// Reads the bytes from a file from now on, or keeps them in the memory of `a`. It stays where it is: programs know
+    /// it by its address.
+    pub fn settle(x: *Questions, a: A, file: ?*const Questions) A.Error!void {
+        if (file) |y| {
+            std.debug.assert(x.drops.len == y.drops.len);
+            x.asked = y.asked;
+            x.once = y.once;
+            x.from = y.from;
+        } else for (&x.asked, &x.once) |*asked, *once| {
+            asked.* = try a.dupe(u8, asked.*);
+            once.* = try a.dupe(u8, once.*);
+        }
     }
 
     fn pack(a: A, scratch: A, comptime V: type, v: *const V) ![]const u8 {

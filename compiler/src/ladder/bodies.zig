@@ -492,7 +492,7 @@ test "rust.body rust.mono scores, closures and instances check each body once" {
     const root = try session.add(.{ .symbols = session.symbols, .id = @fromBackingInt(0), .name = "sample", .file = "lib.rs", .read = Source.read, .edition = .rust2021, .cfg = .{ .flags = &.{"overflow_checks"} } });
     try t.expectEqual(0, root.faults().len);
     var db = try session.queries(1);
-    db.passing = t.allocator;
+    db.passing = .{ .a = t.allocator, .until = .graph };
     defer rust.body.stored.empty(&db);
     var worker = db.worker(a, 0);
     defer rust.body.stored.release(&worker);

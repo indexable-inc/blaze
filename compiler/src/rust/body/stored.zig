@@ -221,7 +221,7 @@ pub fn compute(q: *Worker, d: Def) query.Error!query.Stored {
         if (b.t.faults.len == 0) {
             // The room's interner is emptied, so a term of it must not get out.
             if (!lent(b.t)) {
-                var kept = try pack(q.a, q.db.passing orelse q.a, room.arena.allocator(), ts, b);
+                var kept = try pack(q.a, if (q.db.passing) |p| p.a else q.a, room.arena.allocator(), ts, b);
                 var expects: std.ArrayList(Checked.Kept.Expect) = .empty;
                 try expected(q, room.arena.allocator(), d, &expects);
                 kept.expects = try q.a.dupe(Checked.Kept.Expect, expects.items);
@@ -244,7 +244,8 @@ pub fn compute(q: *Worker, d: Def) query.Error!query.Stored {
 /// Frees the body of `d`, whose graph is there now, if nobody can open it again. One graph serves all
 /// instances, but for an unrolled body and in a program with linear types. A question that has no answer yet opens it.
 pub fn leave(q: *Worker, d: Def) void {
-    const a = q.db.passing orelse return;
+    const passing = q.db.passing orelse return;
+    if (passing.until != .graph) return;
     if (q.db.obligations) return;
     const kept = passed(q.db, q.db.position(d)) orelse return;
     if (kept.unrolled != 0) return;
@@ -253,13 +254,20 @@ pub fn leave(q: *Worker, d: Def) void {
         const known = q.db.memo.found(.closures, row) orelse return;
         for (known.*) |cl| if (cl.coroutine != null and q.db.memo.found(.suspended, row) == null) return;
     }
-    a.free(kept.bytes.?);
+    passing.a.free(kept.bytes.?);
     kept.bytes = null;
+}
+
+/// Reads the body at `row` from its file from now on, or keeps it in memory that stays. `bytes` are those of the file.
+pub fn settle(a: A, db: *CrateDatabase, row: usize, record: ?*portable.Record, bytes: ?[]const u8) A.Error!void {
+    const kept = passed(db, row) orelse return;
+    kept.from = if (bytes != null) record.? else null;
+    kept.bytes = bytes orelse try a.dupe(u8, kept.bytes.?);
 }
 
 /// Frees what `leave` left. Nobody asks `db` any more.
 pub fn empty(db: *CrateDatabase) void {
-    const a = db.passing orelse return;
+    const a = (db.passing orelse return).a;
     for (0..db.memo.rows) |row| if (passed(db, row)) |kept| {
         a.free(kept.bytes.?);
         kept.bytes = null;

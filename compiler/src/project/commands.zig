@@ -281,6 +281,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*Library, o: BuildOptions, workers: *po
         try w.writeAll("-o names one program, but the package has several: add --bin NAME\n");
         return .{ .status = 1, .library = l.library };
     }
+    if (l.library) |x| if (x.dependencies) |*d| d.settle(general) catch |err| try w.print("the bodies of the dependencies stay in memory: {t}\n", .{err});
     var made: std.ArrayList(S) = .empty;
     var times = l.times;
     var status: u8 = 0;

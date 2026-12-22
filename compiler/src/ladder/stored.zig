@@ -109,7 +109,7 @@ pub fn compare(s: *Store, a: A, backing: A, p: *Package, name: S, first: usize, 
         const held = s.budget.used();
         p.front.common = if (i == 1) if (layer) |l| .{ .of = l, .own = shared.?.own } else null else null;
         var db = try p.front.queries(team.size());
-        var bodies: ?Bodies = if (i == 0) null else try .open(a, s.io, s.dir, &db, first, s.base, own, team);
+        var bodies: ?Bodies = if (i == 0) null else try .open(a, backing, s.io, s.dir, &db, first, s.base, own, team);
         defer if (bodies) |*b| b.close();
         if (bodies) |b| for (b.refused) |err| if (err) |e| {
             refused = e;
