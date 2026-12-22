@@ -947,8 +947,10 @@ pub const Queue = struct {
         return self.ts.get(sig).sig.abi == self.c;
     }
 
-    /// Demands the function that tells the unwinder what a landing pad does.
+    /// Demands the function that tells the unwinder what a landing pad does. Every pad asks here first.
     pub fn personality(self: *Queue, depth: u32) !void {
+        // Windows raises structured exceptions, which need funclets in place of pads.
+        if (ssa.convention.host == .win64) return error.GapUnwindRuntime;
         if (self.out.module.personality != null) return;
         const d = self.q.lang(.eh_personality) orelse return;
         const key = try self.ts.make(.{ .fn_def = .{ .def = d, .args = T.no_args } });
@@ -964,8 +966,8 @@ pub const Queue = struct {
                 .resume_, .unreachable_ => {},
             }
             if (block.terminator == .unwind_resume and self.unwinding.@"resume" == null) {
-                // The Itanium interface, which Mach-O and ELF systems share. Windows has no such routine.
-                if (ssa.convention.host != .win64) self.unwinding.@"resume" = try self.out.module.internExternSym(self.a, "_Unwind_Resume");
+                // The Itanium interface, which Mach-O and ELF systems share.
+                self.unwinding.@"resume" = try self.out.module.internExternSym(self.a, "_Unwind_Resume");
             }
             if (code.unwind.edge(block.terminator) != .terminate) continue;
             const end: code.unwind.End = .of(block);
