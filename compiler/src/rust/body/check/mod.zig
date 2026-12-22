@@ -323,7 +323,9 @@ pub fn Context(comptime Q: type) type {
                 } else null,
                 else => expected,
             };
-            const value = try c.infer(e, hint);
+            var value = c.table.shallow(try c.infer(e, hint));
+            // A declared type, such as a constant's, can name a projection.
+            if (c.ts.tag(value) == .alias) value = try calls.known(c, value);
             c.expr_ty[@backingInt(e)] = value;
             return value;
         }

@@ -5,17 +5,41 @@ const g = @import("../flow/graph.zig");
 const lower = @import("lower.zig");
 const places = @import("places.zig");
 const arrays = @import("arrays.zig");
+const records = @import("records.zig");
+const values = @import("values.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
 const V = ssa.ValueId;
 const C = lower.Context;
 const Slot = places.Slot;
 
-pub fn fat(ts: ty.Types, t: ty.Ty) bool {
+/// What a pointer carries beside its address.
+pub fn meta(ts: ty.Types, table: ?*const records.Table, t: ty.Ty) !@import("../layout/mod.zig").Metadata {
     const p = switch (ts.get(t)) {
         inline .ptr, .ref => |r| r.ty,
-        else => return false,
+        else => return .none,
     };
-    return ts.tag(p) == .dynamic or ts.tag(p) == .slice or p == ty.Ty.prim(.str);
+    return switch (ts.tag(p)) {
+        .prim => if (p == ty.Ty.prim(.str)) .length else .none,
+        .slice => .length,
+        .dynamic => .vtable,
+        .foreign => .foreign,
+        .array, .ptr, .ref, .fn_ptr, .fn_def => .none,
+        .adt, .tuple => blk: {
+            if (p == ty.Ty.unit) break :blk .none;
+            const known = table orelse return if (ts.tag(p) == .tuple and values.registerTuple(ts, table, p)) .none else error.GapRecordLayout;
+            if (known.get(p)) |rec| if (rec.fault == null) break :blk rec.info.metadata;
+            // A closure's captures are known only by their own type, a field's pointee only by the pointer.
+            if (known.contains(t)) break :blk (try records.lookup(known, t)).info.metadata;
+            if (ts.tag(p) == .tuple and values.registerTuple(ts, table, p)) break :blk .none;
+            break :blk (try records.lookup(known, p)).info.metadata;
+        },
+        else => error.GapMetadata,
+    };
+}
+/// A pointer whose metadata is unknown is not wide here, and `places.thinWith` names the reason.
+pub fn fat(ts: ty.Types, table: ?*const records.Table, t: ty.Ty) bool {
+    const m = meta(ts, table, t) catch return false;
+    return m == .length or m == .vtable;
 }
 
 pub fn source(c: *C, op: g.Operand) !Slot {
@@ -24,14 +48,14 @@ pub fn source(c: *C, op: g.Operand) !Slot {
         .constant => return error.GapSliceConstant,
     };
     const slot = try c.slot(p);
-    if (!fat(c.ts, slot.t)) return error.ExpectedSlicePointer;
+    if (!fat(c.ts, c.records, slot.t)) return error.ExpectedSlicePointer;
     return slot;
 }
 
 pub fn metadata(c: *C, op: g.Operand) !V {
     if (op == .constant) return (try lower.constants.literalSlice(c, op.constant)).hi;
     const src = try source(c, op);
-    if (c.ts.tag(try places.pointee(c.ts, src.t)) == .dynamic) return error.GapDynMetadata;
+    if (try meta(c.ts, c.records, src.t) == .vtable) return error.GapDynMetadata;
     return (try src.readPair(c)).hi;
 }
 
@@ -59,13 +83,14 @@ pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
                 const ptr = try b.strPtr(t.offset, @intCast(t.entries.len * 4));
                 break :blk .{ .data = try c.operand(x.value), .len = try b.reinterpret(ptr, .u64) };
             }
-            if (c.ts.tag(pointee) == .dynamic or c.ts.tag(from) == .dynamic) return error.GapDynCast;
+            const beside = try meta(c.ts, c.records, src);
+            if (beside == .vtable or try meta(c.ts, c.records, dest.t) == .vtable) return error.GapDynCast;
             if (x.kind == .unsize and c.ts.tag(from) == .array and c.ts.tag(pointee) == .slice) {
                 const arr = c.ts.get(from).array;
                 if (arr.elem != c.ts.get(pointee).slice.elem) return error.PointerTypeMismatch;
                 break :blk .{ .data = try c.operand(x.value), .len = try b.constU64(try arrays.length(c.ts, arr.len)) };
             }
-            if (x.kind == .ptr_to_ptr and fat(c.ts, src)) {
+            if (x.kind == .ptr_to_ptr and beside == .length) {
                 const s = try source(c, x.value);
                 const pair = try s.readPair(c);
                 break :blk .{ .data = pair.lo, .len = pair.hi };
@@ -78,7 +103,7 @@ pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
             break :blk .{ .data = try s.address(c), .len = try s.length(c) };
         },
         .aggregate => |ag| blk: {
-            if (c.ts.tag(pointee) == .dynamic) return error.GapRawVtable;
+            if (try meta(c.ts, c.records, dest.t) == .vtable) return error.GapRawVtable;
             if (ag.kind != .raw_ptr or ag.kind.raw_ptr.pointee != pointee or ag.fields.len != 2) return error.InvalidRawPointer;
             const args = try lower.range(g.Operand, c.body.operands, ag.fields);
             const data = try c.operandType(args[0]);
@@ -100,17 +125,17 @@ pub fn evalCast(self: *eval.Frame, dst: eval.Slot, c: @FieldType(g.Rvalue, "cast
         const from = try self.pointee(src.t);
         const to = try self.pointee(dst.t);
         if (self.ts.tag(to) == .dynamic) {
-            const meta = try self.vtables.metadata(self, from, to);
+            const vtable = try self.vtables.metadata(self, from, to);
             try self.consume(c.value, src);
             try self.mem.writePointer(dst.address, 8, ptr);
-            return self.mem.writePointer(try self.mem.offset(dst.address, 8), 8, meta);
+            return self.mem.writePointer(try self.mem.offset(dst.address, 8), 8, vtable);
         }
         if (self.ts.tag(from) != .array or self.ts.tag(to) != .slice) return error.GapSliceCast;
         const arr = try self.array(from);
         if (arr.elem != self.ts.get(to).slice.elem) return error.InvalidSlice;
         len = arr.len;
-    } else if (fat(self.ts, dst.t)) {
-        if (!fat(self.ts, src.t)) return error.InvalidSlice;
+    } else if (fat(self.ts, self.table, dst.t)) {
+        if (!fat(self.ts, self.table, src.t)) return error.InvalidSlice;
         len = @intCast(try self.mem.read(try self.mem.offset(src.address, 8), 8, 8));
     }
     try self.consume(c.value, src);
@@ -119,18 +144,18 @@ pub fn evalCast(self: *eval.Frame, dst: eval.Slot, c: @FieldType(g.Rvalue, "cast
 }
 pub fn evalLen(self: *eval.Frame, op: g.Operand) !u128 {
     const src = try self.pointerOperand(op);
-    if (!fat(self.ts, src.t)) return error.GapPointerMetadata;
-    if (self.ts.tag(try self.pointee(src.t)) == .dynamic) return error.GapDynMetadata;
+    if (!fat(self.ts, self.table, src.t)) return error.GapPointerMetadata;
+    if (try meta(self.ts, self.table, src.t) == .vtable) return error.GapDynMetadata;
     const len = try self.mem.read(try self.mem.offset(src.address, 8), 8, 8);
     try self.consume(op, src);
     return len;
 }
 pub fn evalRaw(self: *eval.Frame, dst: eval.Slot, ag: @FieldType(g.Rvalue, "aggregate")) !void {
-    if (!fat(self.ts, dst.t) or ag.kind.raw_ptr.pointee != try self.pointee(dst.t) or ag.fields.len != 2) return error.InvalidRawPointer;
-    if (self.ts.tag(ag.kind.raw_ptr.pointee) == .dynamic) return error.GapRawVtable;
+    if (!fat(self.ts, self.table, dst.t) or ag.kind.raw_ptr.pointee != try self.pointee(dst.t) or ag.fields.len != 2) return error.InvalidRawPointer;
+    if (try meta(self.ts, self.table, dst.t) == .vtable) return error.GapRawVtable;
     const args = try lower.range(g.Operand, self.body.operands, ag.fields);
     const src = try self.pointerOperand(args[0]);
-    if (self.ts.tag(src.t) != .ptr or fat(self.ts, src.t)) return error.InvalidRawPointer;
+    if (self.ts.tag(src.t) != .ptr or fat(self.ts, self.table, src.t)) return error.InvalidRawPointer;
     const data = try self.mem.readPointer(src.address, 8);
     try self.consume(args[0], src);
     const len = try self.operand(args[1]);

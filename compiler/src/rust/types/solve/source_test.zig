@@ -49,7 +49,13 @@ fn run(comptime what: enum { body, coherence }, source: []const u8) !(if (what =
         }
         return null;
     }
-    const body = try rust.body.lower(a, &names, names.children(names.table.root)[0], symbols);
+    errdefer for (q.faults.items) |f| std.debug.print("item fault: {s}\n", .{f.reason});
+    // The first item, or the first method of an impl.
+    const first = names.children(names.table.root)[0];
+    const owner = if (q.kind(first) != .impl) first else for (names.children(first)) |d| {
+        if (q.kind(d) == .assoc_fn) break d;
+    } else return error.MissingMethod;
+    const body = try rust.body.lower(a, &names, owner, symbols);
     const out = try rust.body.check(a, ts, &q, &body, .rust2024);
     const accepted = out.faults.len == 0 and out.outlives.len != 0 and blk: {
         const tys = ts.items(ts.get((try q.signature(body.owner)).sig).sig.tys);
@@ -70,4 +76,104 @@ test "rust.types.solve overlap depends on whether downstream impls are possible"
     const decl = " #[lang=\"sized\"] trait S{} trait A{} trait B{} struct V<T>(T); impl<T:A>B for T{} ";
     try t.expect(try run(.coherence, decl ++ "impl<T>B for V<T>{}") == null);
     try t.expectEqualStrings("E0119", (try run(.coherence, decl ++ "impl A for V<u8>{} impl B for V<u8>{}")).?);
+}
+
+test "rust.body an associated type equals its declared value, or only itself" {
+    const decl =
+        \\ #[lang="sized"] trait Sized{} #[lang="copy"] trait Copy{} #[lang="deref"] trait Deref{#[lang="deref_target"] type Target:?Sized; fn deref(&self)->&Self::Target;} #[lang="eq"] trait PartialEq<R:?Sized=Self>{fn eq(&self,o:&R)->bool;}
+        \\ enum Option<T>{Some(T),None} use Option::*; impl<T> Option<T>{fn unwrap(self)->T{loop{}}}
+        \\ #[lang="fn_once"] trait FnOnce<A>{#[lang="fn_once_output"] type Output;} #[lang="fn_mut"] trait FnMut<A>:FnOnce<A>{}
+        \\ trait Iterator{type Item; fn next(&mut self)->Option<Self::Item>; fn fold<B,F:FnMut<(B,Self::Item),Output=B>>(self,b:B,f:F)->B where Self:Sized{loop{}} fn each<F:FnMut<(Self::Item,),Output=()>>(self,f:F) where Self:Sized{} fn last(self)->Option<Self::Item> where Self:Sized{loop{}}}
+        \\ trait IntoIterator{type Item; type IntoIter:Iterator<Item=Self::Item>; fn into_iter(self)->Self::IntoIter;} impl<I:Iterator> IntoIterator for I{type Item=I::Item; type IntoIter=I; fn into_iter(self)->I{self}}
+        \\ struct Bytes; struct OsStr{b:Bytes} struct OsString{b:Bytes} struct Text; impl Deref for OsString{type Target=OsStr; fn deref(&self)->&OsStr{loop{}}} impl Deref for Text{type Target=str; fn deref(&self)->&str{loop{}}}
+        \\ impl PartialEq for OsStr{fn eq(&self,o:&OsStr)->bool{true}} impl PartialEq<str> for OsStr{fn eq(&self,o:&str)->bool{true}} impl PartialEq for str{fn eq(&self,o:&str)->bool{true}}
+        \\ struct Keys<'a,K>(&'a K); impl<'a,K> Iterator for Keys<'a,K>{type Item=&'a K; fn next(&mut self)->Option<&'a K>{loop{}}} struct Pairs<'a,K,V>(&'a K,&'a V); impl<'a,K,V> Iterator for Pairs<'a,K,V>{type Item=(&'a K,&'a V); fn next(&mut self)->Option<(&'a K,&'a V)>{loop{}}}
+        \\ trait Join<S>{type Output; fn join(&self,s:S)->Self::Output;} impl Join<&str> for Text{type Output=Text; fn join(&self,s:&str)->Text{Text}} fn text(_:&str)->u8{1}
+        \\ trait Pattern{type Searcher; fn into(self)->Self::Searcher;} impl<F:FnMut<(char,),Output=bool>> Pattern for F{type Searcher=u8; fn into(self)->u8{1}}
+    ;
+    const sound = [_][]const u8{
+        "fn f<I:Iterator>(mut i:I){let a=[i.next().unwrap(),i.next().unwrap()];}",
+        "fn f<I:Iterator,const N:usize>(a:[I::Item;N])->[I::Item;N]{a}",
+        "fn f(a:&OsString,b:&OsString)->bool{**a==**b}",
+        "fn f(a:&OsString,b:&str)->bool{**a==*b}",
+        "fn f(t:Text){text(&t.join(\"a\"));}",
+        "fn f(t:Text)->u8{let s:&str=&t.join(\"a\"); text(s)}",
+        "fn f(x:Option<&Text>)->&str{match x{Some(s)=>s,None=>\"\"}}",
+        "fn f(b:bool,t:&Text)->&str{if b{\"a\"}else{t}}",
+        "fn f<'a,K,B,F:FnMut<(B,&'a K),Output=B>>(k:Keys<'a,K>,b:B,g:F)->B{k.fold(b,g)}",
+        "fn f<T:IntoIterator<Item=(u8,u16)>>(t:T){t.into_iter().each(|(k,v)|{let a:u8=k;})}",
+        "fn f<C:IntoIterator>(c:C)->Option<C::Item>{c.into_iter().last()}",
+        "fn f<T,I:IntoIterator<Item=T>>(i:I)->Option<T>{i.into_iter().next()}",
+        "fn f<P:Pattern>(p:P)->P::Searcher{p.into()}",
+        "fn f<P:Pattern>(p:P)-><P as Pattern>::Searcher{Pattern::into(p)}",
+        "fn f<P:Pattern>(p:P){let x=Pattern::into(p); let y=x;}",
+        // The value of an alias decides which coercion applies.
+        "fn f<P:Deref>(p:&P)->&P::Target{p}",
+        "fn f<P:Deref<Target=Text>>(p:&P)->&str{p}",
+        "fn f(p:&OsString)->&<OsString as Deref>::Target{p}",
+        "impl<T:Iterator> Iterator for Rep<T>{type Item=T::Item; fn next(&mut self)->Option<T::Item>{self.0.next()}} struct Rep<T>(T);",
+        "impl<I:Iterator> Step<I>{fn go(&mut self)->Option<I::Item>{self.spec()}} struct Step<I>(I); trait By<I>{type Item; fn spec(&mut self)->Option<Self::Item>;} impl<I:Iterator> By<I> for Step<I>{type Item=I::Item; fn spec(&mut self)->Option<I::Item>{loop{}}}",
+    };
+    const broken = [_][]const u8{
+        "fn f<T:IntoIterator<Item=u8>>(t:T)->Option<u16>{t.into_iter().next()}",
+        "fn f<I:Iterator,J:Iterator>(mut i:I)->Option<J::Item>{i.next()}",
+        "fn f<I:Iterator>(mut i:I)->Option<u8>{i.next()}",
+        "fn f<P:Pattern>(p:P)->u8{p.into()}",
+        "fn f<P:Deref,Q:Deref>(p:&P)->&Q::Target{p}",
+        "fn f<P:Pattern>(p:&P)->&P::Searcher{p}",
+        "fn f<'a,K,B,F:FnMut<(B,K),Output=B>>(k:Keys<'a,K>,b:B,g:F)->B{k.fold(b,g)}",
+        "fn f(a:&OsString,b:&Text)->bool{**a==*b}",
+        "fn f(t:Text)->&'static [u8]{let s:&[u8]=&t.join(\"a\"); s}",
+    };
+    inline for (.{ sound, broken }, .{ false, true }) |cases, refused| for (cases) |source| {
+        const text = try std.mem.concat(std.testing.allocator, u8, &.{ source, decl });
+        defer std.testing.allocator.free(text);
+        errdefer std.debug.print("{s}\n", .{source});
+        try std.testing.expectEqual(refused, try check(text) != null);
+    };
+}
+
+test "rust.body a conditionally const bound can be called, and only it in a const fn" {
+    const decl = " #[lang=\"sized\"] trait Sized{} #[lang=\"destruct\"] const trait Destruct{} #[lang=\"tuple_trait\"] trait Tuple{} #[lang=\"fn_once\"] #[rustc_paren_sugar] const trait FnOnce<A:Tuple>{#[lang=\"fn_once_output\"] type Output; extern \"rust-call\" fn call_once(self,a:A)->Self::Output;}";
+    try std.testing.expectEqual(null, try check("const fn f<F:[const] FnOnce(u8)->u8>(g:F)->u8{g(1)}" ++ decl));
+    try std.testing.expectEqual(null, try check("fn f<F:FnOnce(u8)->u8>(g:F)->u8{g(1)}" ++ decl));
+    try std.testing.expectEqual(typed.Code.not_const, try check("const fn f<F:FnOnce(u8)->u8>(g:F)->u8{g(1)}" ++ decl));
+}
+
+test "rust.body an empty payload needs no arm unless the value is behind a pointer" {
+    const decl = " #[lang=\"sized\"] trait Sized{} enum R<T,E>{Ok(T),Err(E)} enum V{} union U{a:R<u8,!>} mod m{pub struct P(!);}";
+    for ([_][]const u8{
+        "fn f(r:R<u8,!>)->u8{match r{R::Ok(x)=>x}}",
+        "fn f(r:R<u8,V>)->u8{let R::Ok(x)=r;x}",
+        "fn f(r:R<u8,(u8,!)>)->u8{match r{R::Ok(x)=>x}}",
+        "fn f(r:(R<u8,!>,u8))->u8{match r.0{R::Ok(x)=>x}}",
+        "fn g()->R<u8,!>{loop{}} fn f()->u8{match g(){R::Ok(x)=>x}}",
+    }) |source| {
+        errdefer std.debug.print("{s}\n", .{source});
+        const text = try std.mem.concat(std.testing.allocator, u8, &.{ source, decl });
+        defer std.testing.allocator.free(text);
+        try std.testing.expectEqual(null, try check(text));
+    }
+    for ([_][]const u8{
+        "fn f(r:&R<u8,!>)->u8{match r{R::Ok(x)=>1}}",
+        "fn f(r:&R<u8,!>)->u8{match *r{R::Ok(x)=>1}}",
+        "fn f(r:&(R<u8,!>,u8))->u8{match r.0{R::Ok(x)=>1}}",
+        "fn f(r:R<u8,&!>)->u8{match r{R::Ok(x)=>x}}",
+        "fn f<E>(r:R<u8,E>)->u8{match r{R::Ok(x)=>x}}",
+        "fn f(r:R<u8,m::P>)->u8{match r{R::Ok(x)=>x}}",
+        "fn f(r:U)->u8{unsafe{match r.a{R::Ok(x)=>1}}}",
+    }) |source| {
+        errdefer std.debug.print("{s}\n", .{source});
+        const text = try std.mem.concat(std.testing.allocator, u8, &.{ source, decl });
+        defer std.testing.allocator.free(text);
+        try std.testing.expectEqual(typed.Code.non_exhaustive, try check(text));
+    }
+}
+
+test "rust.body only a default type leaves its projection open, and the attribute exempts one body" {
+    const decl = " #[lang=\"sized\"] trait Sized{} struct R<A>(A); trait Fast{}";
+    try std.testing.expectEqual(null, try check("fn f<A>(r:R<A>)->A{r.n()} trait M{type I;fn n(self)->Self::I;} impl<A> M for R<A>{type I=A;default fn n(self)->A{loop{}}}" ++ decl));
+    try std.testing.expect(try check("fn f<A>(r:R<A>)->A{r.n()} trait M{type I;fn n(self)->Self::I;} impl<A> M for R<A>{default type I=A;default fn n(self)->Self::I{loop{}}}" ++ decl) != null);
+    try std.testing.expectEqual(null, try check("#[rustc_do_not_const_check] const fn f()->u8{g()} fn g()->u8{1}" ++ decl));
+    try std.testing.expectEqual(typed.Code.not_const, try check("const fn f()->u8{g()} fn g()->u8{1}" ++ decl));
 }

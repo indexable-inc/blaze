@@ -235,6 +235,7 @@ test "rust.body a declared 'static matches erased types and is owed" {
         .{ .owed = 0, .source = "fn f<T:Tab>()->T::Y{<T::Y as From<_>>::from(\"a\")}" },
         .{ .owed = 1, .source = "fn f(x:&dyn Any)->bool{x.is()}" },
         .{ .owed = 1, .source = "fn f(t:bool,x:u8){t.put(&x)}" },
+        .{ .owed = 1, .source = "fn f(x:&u8){Own(1u8).put(x)} trait P<'a>{fn put(&self,x:&'a u8);} impl P<'static> for Own<u8>{fn put(&self,x:&'static u8){}}" },
     });
 }
 
