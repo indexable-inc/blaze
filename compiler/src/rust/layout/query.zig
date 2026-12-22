@@ -118,7 +118,7 @@ pub fn Cache(comptime Q: type) type {
                 const field = try self.fieldType(def.variants[0].fields[0], args);
                 if (self.types.tag(field) != .array) return error.InvalidVector;
                 const lanes = self.types.get(field).array;
-                return layout.vector(try self.get(lanes.elem), try length(self.types, lanes.len));
+                return layout.vector(try self.get(lanes.elem), try length(self.types, lanes.len), repr.pack != null);
             }
             if (def.kind == .enum_) return self.enumLayout(def, args);
             const fields = try self.fieldLayouts(def.variants[0].fields, args);
