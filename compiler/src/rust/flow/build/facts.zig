@@ -144,6 +144,14 @@ pub const Facts = struct {
         };
     }
 
+    /// The type of a field of a value with these arguments, as concrete as the bounds make it.
+    fn held(solver: anytype, field: ids.Def, args: anytype) !ty.Ty {
+        const ts = solver.ts;
+        const written = try types.fold.erase(ts, try types.fold.subst(ts, try solver.q.typeOf(field), args));
+        if (!ts.flags(written).has_alias) return written;
+        var concrete = written;
+        return if ((try solver.normalize(&concrete)).status == .yes) concrete else written;
+    }
     /// Records the fields that end one by one, and returns the most that one owes.
     fn divide(f: *Facts, solver: anytype, v: ty.Ty, info: anytype, depth: usize) anyerror!?Behavior {
         const ts = solver.ts;
@@ -151,11 +159,7 @@ pub const Facts = struct {
         const elems = try solver.table.a.alloc(ty.Arg, fields.len);
         var most: Behavior = .move;
         for (fields, elems) |field, *elem| {
-            var ft = try types.fold.erase(ts, try types.fold.subst(ts, try solver.q.typeOf(field), ts.get(v).adt.args));
-            if (ts.flags(ft).has_alias) {
-                var concrete = ft;
-                if ((try solver.normalize(&concrete)).status == .yes) ft = concrete;
-            }
+            const ft = try held(solver, field, ts.get(v).adt.args);
             const mode = try f.classify(solver, ft, depth + 1) orelse return null;
             if (@backingInt(mode) > @backingInt(most)) most = mode;
             elem.* = .of(.ty, ft);
@@ -186,7 +190,7 @@ pub const Facts = struct {
         }
         const elems = try a.alloc(ty.Arg, row.fields.len);
         for (row.fields, elems) |field, *elem| {
-            const ft = try types.fold.erase(ts, try types.fold.subst(ts, try q.typeOf(field), k.adt.args));
+            const ft = try held(solver, field, k.adt.args);
             _ = try f.classify(solver, ft, 0);
             elem.* = .of(.ty, ft);
         }
@@ -674,6 +678,8 @@ pub fn construct(s: anytype, i: usize, dest: g.Place) anyerror!bool {
     if (res != .item) return false;
     const item = res.item.def;
     const ctor = s.facts.constructors.get(item) orelse return false;
+    // A value that `Deref` makes callable.
+    if (node == .call and s.ts.tag(s.t.expr_ty[index]) != .fn_def) return false;
     const t = s.ts.get(s.t.expr_ty[i]);
     if (t != .adt) return false;
     if (t.adt.def != ctor.owner) return error.GapConstructorOwner;

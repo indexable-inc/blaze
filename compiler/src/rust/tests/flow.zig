@@ -1859,6 +1859,15 @@ test "rust.flow an operand that waits ends before the temporaries of its stateme
     });
 }
 
+test "rust.flow a pattern goes through a field whose type a projection or a constant names, and a deref calls a variant" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(x:&Ex<L>)->u8{match x{Ex::Out(Od::Sp(a,b))=>*a,Ex::Out(Od::Co(c))=>*c,Ex::E=>1}} trait P{type O;} struct L; enum Od{Sp(u8,u8),Co(u8)} impl P for L{type O=Od;} enum Ex<X:P>{Out(X::O),E}", 0 },
+        .{ "fn f(k:&mut Q)->u8{match k{Q::Fe(O::A(x))=>{**x=[1;N];1},Q::Fe(O::B)=>2,Q::Ch(k)=>**k}} const N:usize=4; enum O<T>{A(T),B} enum Q<'a>{Ch(&'a u8),Fe(O<&'a mut [u8;N]>)}", 0 },
+        .{ "fn f(k:&mut Q)->u8{match k{Q::Fe(O::A(x))=>{let y=&**x; **x=[1;N]; y;1},_=>2}} const N:usize=4; enum O<T>{A(T),B} enum Q<'a>{Ch(&'a u8),Fe(O<&'a mut [u8;N]>)}", 506 },
+        .{ "fn f()->u8{W::G()} enum W{G} fn five()->u8{5} static F:fn()->u8=five; impl Deref for W{type Target=fn()->u8; fn deref(&self)->&fn()->u8{&F}}", 0 },
+    });
+}
+
 test "rust.flow a borrowed constant lives forever" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f()->&'static [i32] {const S:&[i32]=&[1,-2]; S}", 0 },
