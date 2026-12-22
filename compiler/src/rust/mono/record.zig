@@ -1,0 +1,598 @@
+//! One instance of the library, made once for every program above it. A program names functions and data
+//! by number, and each program counts its own, so a record holds what it needs by name. `Queue.adopt`
+//! gives each need its number in the program, and `link` writes the numbers into a copy of the code.
+//!
+//! The library owns an instance whose name mentions no crate of a program (`ty.own_bit` is clear). An impl
+//! of such a crate has to name a type or trait of its own, so it answers no question about these. What a
+//! program can still choose is who defines a foreign or weak declaration: `Need.demanded` asks the program.
+const std = @import("std");
+const IdMap = @import("../map.zig").Map;
+const ids = @import("../ids.zig");
+const ty = @import("../types/ty.zig");
+const ssa = @import("../../ir/ssa/mod.zig");
+const code = @import("../code/lower.zig");
+const constants = code.constants;
+const soft = @import("../code/soft.zig");
+const mono = @import("mod.zig");
+const adapters = @import("dispatch.zig");
+const stored = @import("../body/stored.zig");
+const cache = @import("../items/mod.zig").cache;
+const DB = @import("../items/mod.zig").CrateDatabase;
+const Lock = @import("../../fast/sync.zig").Lock;
+const Row = @import("../effect.zig").Row;
+const Panic = @import("../package/cfg.zig").Panic;
+const A = std.mem.Allocator;
+const S = []const u8;
+const T = ty.Term;
+const Queue = mono.Queue;
+const End = code.unwind.End;
+
+const Table = struct { source: T, interface: T };
+/// As `Locations.at` takes them.
+const Place = struct { site: constants.Site, called: bool };
+
+/// What a body asked its queue for, in the order of the questions.
+pub const Ask = union(enum) {
+    function: T,
+    address: T,
+    bounds,
+    /// By the item that the queue made up for it.
+    machine: T,
+    table: Table,
+    routine: soft.Routine,
+    static: ids.Def,
+    personality,
+    @"resume",
+    end: End,
+    site: Place,
+};
+
+pub const Asks = struct {
+    a: A,
+    list: std.AutoArrayHashMapUnmanaged(Ask, void) = .empty,
+    /// The constants that code may address.
+    roots: std.AutoArrayHashMapUnmanaged(constants.ImageId, void) = .empty,
+
+    pub fn add(s: *Asks, ask: Ask) !void {
+        try s.list.put(s.a, ask, {});
+    }
+};
+
+/// A thing that a program has to have before it links the record.
+pub const Need = union(enum) {
+    /// An instance that the library owns too. `key` is what `Dispatch.resolve` found.
+    function: Callee,
+    /// The program finds out what runs under this name. Code depends on the form alone.
+    demanded: struct { callee: Callee, symbol: bool },
+    address: struct { key: T, demanded: bool },
+    bounds,
+    machine: struct { code: ssa.Machine, signature: T },
+    table: Table,
+    routine: struct { name: soft.Routine, symbol: bool },
+    static: struct { def: ids.Def, form: Form },
+    personality,
+    @"resume",
+    end: End,
+    site: Place,
+
+    pub const Callee = struct { key: T, signature: T, location: bool };
+    pub const Form = enum { own, thread, external };
+};
+
+/// The memory of a constant.
+pub const Datum = struct {
+    bytes: S,
+    alignment: u32,
+    undef: @FieldType(constants.Image, "undef"),
+    links: []const Link,
+
+    pub const Link = struct { offset: u32, to: Target };
+    pub const Target = union(enum) {
+        datum: u32,
+        function: T,
+        table: struct { need: u32, before: u32 },
+        /// A static or a caller location.
+        need: u32,
+    };
+};
+
+/// An operand that a program fills in: `aux` of a call or a function's address, else `lhs`.
+pub const Site = struct { at: u32, to: union(enum) { need: u32, datum: u32, symbol: S } };
+
+pub const Code = struct {
+    needs: []const Need,
+    function: ssa.Function,
+    sites: []const Site,
+    data: []const Datum,
+    /// Needs that the body calls, and its own effects, for the program's effect check.
+    calls: []const u32,
+    effects: Row,
+    /// The language makes the body, so no declaration limits its effects.
+    made: bool,
+};
+
+pub const Failure = struct {
+    err: anyerror,
+    step: ?mono.Step,
+    text: ?S,
+    member: S,
+    constant: ids.Def,
+    fault: ?cache.Fault,
+};
+
+pub const Record = struct {
+    needs: []const Need,
+    result: union(enum) {
+        /// Null where nobody keeps code.
+        code: ?Code,
+        failed: Failure,
+        /// The answer is the program's: it makes this instance itself.
+        private,
+    },
+};
+
+/// What changes the code of every instance.
+pub const Options = struct { panic: Panic, target: ?ssa.convention.Target, code: bool };
+
+/// All records of one library.
+pub const Store = struct {
+    pub const unsaved = .{"lock"};
+    lock: Lock = .{},
+    variants: std.ArrayList(*Variant) = .empty,
+
+    /// Null where the library could not answer for the program: a crate above it has language items.
+    pub fn open(db: *DB, options: Options) !?*Variant {
+        const base = db.base orelse return null;
+        for (db.crates[base.crates.len..]) |crate| if (crate.langItems().len != 0) return null;
+        base.lock.lock();
+        const self: *Store = if (base.instances.store) |p| @ptrCast(@alignCast(p)) else blk: {
+            errdefer base.lock.unlock();
+            const new = try base.a.create(Store);
+            new.* = .{};
+            base.instances.store = new;
+            break :blk new;
+        };
+        base.lock.unlock();
+        self.lock.lock();
+        defer self.lock.unlock();
+        for (self.variants.items) |v| if (std.meta.eql(v.options, options)) return v;
+        const v = try base.a.create(Variant);
+        v.* = .{ .db = base, .options = options };
+        try self.variants.append(base.a, v);
+        return v;
+    }
+
+    /// No program above `db` runs any more.
+    pub fn dismiss(db: *DB) void {
+        const self: *Store = @ptrCast(@alignCast(db.instances.store orelse return));
+        for (self.variants.items) |v| for (v.idle.items) |lane| {
+            stored.release(&lane.worker);
+            lane.scratch.deinit();
+            lane.arena.deinit();
+        };
+        db.instances.store = null;
+    }
+};
+
+pub const Variant = struct {
+    pub const unsaved = .{ "lock", "idle" };
+    db: *DB,
+    options: Options,
+    lock: Lock = .{},
+    idle: std.ArrayList(*Lane) = .empty,
+    shards: [64]Shard = @splat(.{}),
+
+    const Shard = struct {
+        pub const unsaved = .{"lock"};
+        lock: Lock = .{},
+        made: IdMap(T, *const Record) = .empty,
+    };
+
+    fn shard(v: *Variant, key: T) *Shard {
+        return &v.shards[std.hash.int(@backingInt(key)) % v.shards.len];
+    }
+
+    pub fn find(v: *Variant, key: T) ?*const Record {
+        const s = v.shard(key);
+        s.lock.lock();
+        defer s.lock.unlock();
+        return s.made.get(key);
+    }
+
+    /// Keeps a copy of `record`. Nobody waits for one that another makes: the first stays, and both are the same.
+    fn publish(v: *Variant, key: T, record: *const Record) !*const Record {
+        const known = v.find(key) orelse new: {
+            const own = try v.db.a.create(Record);
+            own.* = try copy(v.db.a, record.*);
+            const s = v.shard(key);
+            s.lock.lock();
+            defer s.lock.unlock();
+            const slot = try s.made.getOrPut(v.db.a, key);
+            if (!slot.found_existing) {
+                slot.value_ptr.* = own;
+                // The image of the library lacks it.
+                _ = v.db.memo.bodies.fetchAdd(1, .monotonic);
+            }
+            break :new slot.value_ptr.*;
+        };
+        if (std.debug.runtime_safety) std.debug.assert(deep(known.*, record.*));
+        return known;
+    }
+
+    pub fn borrow(v: *Variant) !*Lane {
+        {
+            v.lock.lock();
+            defer v.lock.unlock();
+            if (v.idle.pop()) |lane| return lane;
+        }
+        const lane = try v.db.a.create(Lane);
+        try lane.init(v);
+        return lane;
+    }
+
+    pub fn giveBack(v: *Variant, lane: *Lane) void {
+        v.lock.lock();
+        defer v.lock.unlock();
+        // Without room its records stay, and nobody uses it again.
+        v.idle.append(v.db.a, lane) catch {};
+    }
+};
+
+/// Makes records. It is a program without a root, and only the library's crates.
+pub const Lane = struct {
+    variant: *Variant,
+    arena: std.heap.ArenaAllocator,
+    scratch: std.heap.ArenaAllocator,
+    worker: DB.Worker,
+    out: mono.Product,
+    local: ty.Types.Local,
+    queue: Queue,
+    asks: Asks,
+
+    fn init(l: *Lane, v: *Variant) !void {
+        const db = v.db;
+        l.variant = v;
+        l.arena = .init(db.scratch);
+        l.scratch = .init(db.scratch);
+        l.worker = db.worker(db.a, try db.memo.join());
+        l.worker.query_scratch = db.scratch;
+        l.out = .{ .target = v.options.target };
+        const a = l.arena.allocator();
+        try l.local.init(a);
+        l.asks = .{ .a = a };
+        l.queue = .{ .layout = .{ .arena = a, .types = l.worker.types, .items = &l.worker }, .a = a, .scratch = l.scratch.allocator(), .q = &l.worker, .out = &l.out, .c = try .init(&l.worker, .symbol), .tupled = try l.worker.symbol("rust-call"), .ts = .{ .global = db.types.global, .local = &l.local }, .pool = .{ .allocator = a, .module = &l.out.module, .traced = true }, .panic = v.options.panic };
+        l.queue.attach();
+        // One that no assembler reads defines nothing. What it would have defined is then `demanded` in another form.
+        try l.queue.assemblies(null, true);
+        l.worker.faults.clearRetainingCapacity();
+    }
+
+    /// The record of `key`, an instance that the library owns.
+    pub fn make(l: *Lane, key: T) anyerror!*const Record {
+        const queue = &l.queue;
+        const q = &l.worker;
+        _ = l.scratch.reset(.{ .retain_with_limit = 1 << 20 });
+        l.asks.list.clearRetainingCapacity();
+        l.asks.roots.clearRetainingCapacity();
+        q.faults.clearRetainingCapacity();
+        l.out.fault = null;
+        l.out.step = null;
+        l.out.member = "";
+        l.out.constant = ids.Def.none;
+        queue.outside = false;
+        var made: ?struct { id: u32, function: ssa.Function } = null;
+        const failure: ?anyerror = blk: {
+            queue.demand(key, 1) catch |err| break :blk err;
+            const id = queue.ids.get(key).?.id;
+            if (queue.jobs.items[id].key != key) {
+                queue.outside = true;
+                break :blk null;
+            }
+            queue.asks = &l.asks;
+            defer queue.asks = null;
+            queue.prepare(id) catch |err| break :blk err;
+            if (queue.outside) break :blk null;
+            made = .{ .id = id, .function = queue.lower(id, l.scratch.allocator()) catch |err| break :blk err };
+            break :blk null;
+        };
+        if (failure) |err| if (err == error.OutOfMemory) return error.OutOfMemory;
+        var w: Writer = .{ .a = l.scratch.allocator(), .queue = queue };
+        const record: Record = if (queue.outside) private else blk: {
+            w.collect(&l.asks) catch |err| if (err == error.OutsideRecord) break :blk private else return err;
+            if (failure) |err| break :blk .{ .needs = w.needs.items, .result = .{ .failed = .{
+                .err = err,
+                .step = l.out.step,
+                .text = l.out.fault,
+                .member = l.out.member,
+                .constant = l.out.constant,
+                .fault = if (q.faults.items.len != 0) q.faults.items[0] else if (err == error.Reported and q.trail.items.len != 0) q.trail.items[0] else null,
+            } } };
+            const done = made.?;
+            if (!l.variant.options.code) break :blk .{ .needs = w.needs.items, .result = .{ .code = null } };
+            const written = w.code(done.id, done.function) catch |err| if (err == error.OutsideRecord) break :blk private else return err;
+            break :blk .{ .needs = w.needs.items, .result = .{ .code = written } };
+        };
+        return l.variant.publish(key, &record);
+    }
+    const private: Record = .{ .needs = &.{}, .result = .private };
+};
+
+/// Turns the numbers of a lane into names.
+const Writer = struct {
+    a: A,
+    queue: *Queue,
+    needs: std.ArrayList(Need) = .empty,
+    /// The need behind each number that the lane gave out.
+    functions: IdMap(u32, u32) = .empty,
+    foreign: IdMap(u32, u32) = .empty,
+    keys: IdMap(T, void) = .empty,
+    addresses: IdMap(T, void) = .empty,
+    tables: IdMap(u32, u32) = .empty,
+    /// Images that have a name of their own.
+    named: IdMap(constants.ImageId, u32) = .empty,
+    data: std.ArrayList(Datum) = .empty,
+    known: IdMap(constants.ImageId, u32) = .empty,
+
+    fn need(w: *Writer, n: Need) !u32 {
+        try w.needs.append(w.a, n);
+        return @intCast(w.needs.items.len - 1);
+    }
+
+    fn collect(w: *Writer, asks: *const Asks) !void {
+        const queue = w.queue;
+        for (asks.list.keys()) |ask| switch (ask) {
+            .function => |key| _ = try w.function(key),
+            .address => |key| try w.address(key),
+            .bounds => {
+                const at = try w.need(.bounds);
+                try w.functions.put(w.a, queue.ids.get(try adapters.boundsKey(queue)).?.id, at);
+            },
+            .machine => |key| {
+                const instance = queue.ids.get(key).?;
+                const m = queue.jobs.items[instance.id].machine.?;
+                // Its references are numbers of the lane.
+                if (m.refs.len != 0) return error.OutsideRecord;
+                try w.functions.put(w.a, instance.id, try w.need(.{ .machine = .{ .code = m.*, .signature = instance.signature } }));
+            },
+            .table => |t| try w.table(t),
+            .routine => |name| {
+                const instance = queue.routines.get(name) orelse continue;
+                const at = try w.need(.{ .routine = .{ .name = name, .symbol = instance.symbol != null } });
+                if (instance.symbol == null) try w.functions.put(w.a, instance.id, at);
+            },
+            .static => |d| try w.static(d),
+            .personality => _ = try w.need(.personality),
+            .@"resume" => _ = try w.need(.@"resume"),
+            .end => |end| {
+                const at = try w.need(.{ .end = end });
+                const key = queue.unwinding.ends.get(end) orelse continue;
+                const instance = queue.ids.get(key).?;
+                if (instance.symbol != null) return error.OutsideRecord;
+                try w.functions.put(w.a, instance.id, at);
+            },
+            .site => |site| {
+                const image = queue.pool.locations.get(site.site) orelse continue;
+                const slot = try w.named.getOrPut(w.a, image);
+                if (!slot.found_existing) slot.value_ptr.* = try w.need(.{ .site = site });
+            },
+        };
+        var seen: std.AutoArrayHashMapUnmanaged(constants.ImageId, void) = .empty;
+        for (asks.roots.keys()) |id| try seen.put(w.a, id, {});
+        var i: usize = 0;
+        while (i < seen.count()) : (i += 1) {
+            const id = seen.keys()[i];
+            const image = queue.pool.image(id);
+            if (image.function) |key| {
+                _ = try w.function(key);
+                try w.address(key);
+            } else if (image.vtable) |view| {
+                try w.table(.{ .source = view.table.key.source, .interface = view.table.key.interface });
+            } else if (queue.pool.owners.get(id)) |d| {
+                if (!w.named.contains(id)) try w.static(d);
+            } else for (image.pointers) |p| try seen.put(w.a, p.target, {});
+        }
+    }
+
+    fn function(w: *Writer, key: T) !void {
+        const queue = w.queue;
+        if ((try w.keys.getOrPut(w.a, key)).found_existing) return;
+        // An object finds these in its vtable.
+        if (queue.dispatch.vtables.methods.contains(key)) return;
+        // `prepare` failed at this one.
+        const instance = queue.ids.get(key) orelse return;
+        const chosen = try declared(queue, key);
+        const plain = instance.symbol == null and !chosen and queue.jobs.items[instance.id].plain();
+        if (!plain) {
+            const at = try w.need(.{ .demanded = .{ .callee = .{ .key = key, .signature = instance.signature, .location = instance.location }, .symbol = instance.symbol != null } });
+            return (if (instance.symbol != null) &w.foreign else &w.functions).put(w.a, instance.id, at);
+        }
+        const own = queue.jobs.items[instance.id].key;
+        if (own != key and (try w.keys.getOrPut(w.a, own)).found_existing) return;
+        try w.functions.put(w.a, instance.id, try w.need(.{ .function = .{ .key = own, .signature = instance.signature, .location = instance.location } }));
+    }
+
+    fn address(w: *Writer, key: T) !void {
+        const queue = w.queue;
+        if (queue.dispatch.vtables.methods.contains(key)) return;
+        const instance = queue.ids.get(key) orelse return;
+        if (instance.symbol != null) return;
+        const chosen = try declared(queue, key) or !queue.jobs.items[instance.id].plain();
+        const own = if (chosen) key else queue.jobs.items[instance.id].key;
+        if ((try w.addresses.getOrPut(w.a, own)).found_existing) return;
+        const at = try w.need(.{ .address = .{ .key = own, .demanded = chosen } });
+        const slot = try w.functions.getOrPut(w.a, instance.pointer() catch return);
+        if (!slot.found_existing) slot.value_ptr.* = at;
+    }
+
+    fn table(w: *Writer, t: Table) !void {
+        const found = w.queue.dispatch.vtables.tables.get(.{ .source = t.source, .interface = t.interface }) orelse return;
+        const slot = try w.tables.getOrPut(w.a, found.offset - found.before);
+        if (!slot.found_existing) slot.value_ptr.* = try w.need(.{ .table = t });
+    }
+
+    fn static(w: *Writer, d: ids.Def) !void {
+        const pool = &w.queue.pool;
+        if (pool.threads.contains(d)) {
+            _ = try w.need(.{ .static = .{ .def = d, .form = .thread } });
+            return;
+        }
+        const id = pool.statics.get(d) orelse return;
+        if (w.named.contains(id)) return;
+        try w.named.put(w.a, id, try w.need(.{ .static = .{ .def = d, .form = if (pool.image(id).external != null) .external else .own } }));
+    }
+
+    fn datum(w: *Writer, id: constants.ImageId) anyerror!u32 {
+        if (w.known.get(id)) |at| return at;
+        const image = w.queue.pool.image(id);
+        // Memory that something may write to is one object, so it cannot be copied.
+        if (image.writable or image.static or image.missing != null) return error.OutsideRecord;
+        const links = try w.a.alloc(Datum.Link, image.pointers.len);
+        for (image.pointers, links) |p, *to| to.* = .{ .offset = p.offset, .to = try w.target(p.target) };
+        const at: u32 = @intCast(w.data.items.len);
+        try w.data.append(w.a, .{ .bytes = image.bytes, .alignment = image.alignment, .undef = image.undef, .links = links });
+        try w.known.put(w.a, id, at);
+        return at;
+    }
+
+    fn target(w: *Writer, id: constants.ImageId) !Datum.Target {
+        const image = w.queue.pool.image(id);
+        if (image.function) |key| return .{ .function = key };
+        if (image.vtable) |view| return .{ .table = .{ .need = w.tables.get(view.table.offset - view.table.before) orelse return error.InvalidRecord, .before = view.before } };
+        if (w.named.get(id)) |at| return .{ .need = at };
+        return .{ .datum = try w.datum(id) };
+    }
+
+    fn code(w: *Writer, id: u32, made: ssa.Function) !Code {
+        const queue = w.queue;
+        var f = made;
+        try mono.retain(w.a, &f);
+        const symbols = queue.out.module.extern_syms.items;
+        var sites: std.ArrayList(Site) = .empty;
+        for (f.insts.items(.op), f.insts.items(.lhs), f.insts.items(.aux), 0..) |op, *lhs, *aux, i| {
+            const operand = switch (op) {
+                .call, .fn_ptr => aux,
+                .str_ptr, .global_addr, .extern_addr, .thread_addr => lhs,
+                else => continue,
+            };
+            const n = operand.*;
+            operand.* = 0;
+            try sites.append(w.a, .{ .at = @intCast(i), .to = switch (op) {
+                .call, .fn_ptr => .{ .need = w.functions.get(n) orelse return error.InvalidRecord },
+                .extern_addr => .{ .symbol = symbols[n] },
+                .thread_addr => .{ .need = for (w.needs.items, 0..) |x, at| {
+                    if (x == .static and x.static.form == .thread and queue.pool.threads.get(x.static.def).?.number == n) break @intCast(at);
+                } else return error.InvalidRecord },
+                .str_ptr, .global_addr => if (op == .str_ptr and w.tables.contains(n)) .{ .need = w.tables.get(n).? } else switch (try w.target(queue.pool.homes.get(.{ .offset = n, .global = @intFromBool(op == .global_addr) }) orelse return error.InvalidRecord)) {
+                    .datum => |at| .{ .datum = at },
+                    .need => |at| .{ .need = at },
+                    .function, .table => return error.InvalidRecord,
+                },
+                else => unreachable,
+            } });
+        }
+        const own = try @import("effects/mod.zig").own(queue, id);
+        const edges = try w.a.alloc(u32, own.edges.len);
+        const jobs: u32 = @intCast(queue.jobs.items.len);
+        for (own.edges, edges) |e, *to| to.* = (if (e >= jobs) w.foreign.get(e - jobs) else w.functions.get(e)) orelse return error.InvalidRecord;
+        return .{ .needs = w.needs.items, .function = f, .sites = sites.items, .data = w.data.items, .calls = edges, .effects = own.bits, .made = queue.made.contains(queue.jobs.items[id].key) };
+    }
+};
+
+/// Whether the program says what runs under this name: a foreign declaration, or a definition that gives way.
+fn declared(queue: *Queue, key: T) !bool {
+    const d = queue.ts.get(key).fn_def.def;
+    if (d.crate >= queue.q.db.crates.len or queue.q.kind(d) != .fn_ or queue.q.node(d) != .item_fn) return false;
+    return queue.q.node(d).item_fn.body == .none or adapters.linkage(queue.q, d) != .external;
+}
+
+/// The code with the numbers of a program, one for each site.
+pub fn link(a: A, c: *const Code, numbers: []const u32) !ssa.Function {
+    var f = c.function;
+    try mono.retain(a, &f);
+    const ops = f.insts.items(.op);
+    for (c.sites, numbers) |site, n| switch (ops[site.at]) {
+        .call, .fn_ptr => f.insts.items(.aux)[site.at] = n,
+        else => f.insts.items(.lhs)[site.at] = n,
+    };
+    return f;
+}
+
+/// Equal in content, whatever memory holds it.
+pub fn deep(x: anytype, y: @TypeOf(x)) bool {
+    const V = @TypeOf(x);
+    if (V == ssa.Function) {
+        inline for (comptime std.meta.fieldNames(V)) |name| if (comptime !std.mem.eql(u8, name, "insts") and !std.mem.eql(u8, name, "blocks") and !std.mem.eql(u8, name, "block_preds") and !std.mem.eql(u8, name, "phi_incomings") and !std.mem.eql(u8, name, "call_args")) {
+            if (!deep(@field(x, name), @field(y, name))) return false;
+        } else if (comptime !std.mem.eql(u8, name, "insts")) {
+            if (!deep(@field(x, name).items, @field(y, name).items)) return false;
+        };
+        const p = x.insts.slice();
+        const q = y.insts.slice();
+        inline for (.{ .op, .ty, .lhs, .rhs, .aux }) |field| if (!std.mem.eql(@FieldType(ssa.Inst, @tagName(field)), p.items(field), q.items(field))) return false;
+        return true;
+    }
+    switch (@typeInfo(V)) {
+        .pointer => |p| if (p.size == .slice) {
+            if (x.len != y.len) return false;
+            for (x, y) |m, n| if (!deep(m, n)) return false;
+            return true;
+        } else return x == y or deep(x.*, y.*),
+        .optional => return if (x) |m| if (y) |n| deep(m, n) else false else y == null,
+        .@"union" => {
+            if (std.meta.activeTag(x) != std.meta.activeTag(y)) return false;
+            switch (x) {
+                inline else => |m, tag| return deep(m, @field(y, @tagName(tag))),
+            }
+        },
+        .@"struct" => |s| {
+            if (s.layout == .@"packed") return x == y;
+            inline for (comptime std.meta.fieldNames(V)) |name| if (!deep(@field(x, name), @field(y, name))) return false;
+            return true;
+        },
+        .array => {
+            for (x, y) |m, n| if (!deep(m, n)) return false;
+            return true;
+        },
+        .void => return true,
+        else => return x == y,
+    }
+}
+
+/// `x` with all that it points at in memory of `a`.
+fn copy(a: A, x: anytype) A.Error!@TypeOf(x) {
+    const V = @TypeOf(x);
+    if (V == ssa.Function) {
+        var f = x;
+        try mono.retain(a, &f);
+        f.name = try a.dupe(u8, f.name);
+        f.machine = try copy(a, f.machine);
+        return f;
+    }
+    switch (@typeInfo(V)) {
+        .pointer => |p| {
+            const own = if (p.size == .slice) try a.alloc(p.child, x.len) else try a.create(p.child);
+            if (p.size == .slice) {
+                for (x, own) |from, *to| to.* = try copy(a, from);
+            } else own.* = try copy(a, x.*);
+            return own;
+        },
+        .optional => return if (x) |v| try copy(a, v) else null,
+        .@"union" => switch (x) {
+            inline else => |v, tag| return @unionInit(V, @tagName(tag), try copy(a, v)),
+        },
+        .@"struct" => |s| {
+            if (s.layout == .@"packed") return x;
+            var own: V = x;
+            inline for (comptime std.meta.fieldNames(V)) |name| if (comptime @typeInfo(@FieldType(V, name)) != .error_set) {
+                @field(own, name) = try copy(a, @field(x, name));
+            };
+            return own;
+        },
+        .array => {
+            var own = x;
+            for (&own) |*v| v.* = try copy(a, v.*);
+            return own;
+        },
+        else => return x,
+    }
+}

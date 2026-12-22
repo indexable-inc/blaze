@@ -144,10 +144,12 @@ comptime {
     _ = @import("rust/host/mod.zig");
     _ = @import("rust/host/modules.zig");
     _ = @import("rust/host/native_tool.zig");
+    _ = @import("rust/host/probes.zig");
     _ = @import("rust/host/records.zig");
     _ = @import("rust/host/server.zig");
     _ = @import("rust/host/spawn.zig");
     _ = @import("rust/host/text.zig");
+    _ = @import("rust/host/tool_broker.zig");
     _ = @import("rust/ids.zig");
     _ = @import("rust/intern.zig");
     _ = @import("rust/items/generics.zig");
@@ -253,6 +255,7 @@ comptime {
     _ = @import("rust/tests/mono/coroutine.zig");
     _ = @import("rust/tests/mono/dispatch.zig");
     _ = @import("rust/tests/mono/intrinsics.zig");
+    _ = @import("rust/tests/mono/record.zig");
     _ = @import("rust/tests/mono/vectors.zig");
     _ = @import("rust/tests/programs.zig");
     _ = @import("rust/tests/safe.zig");

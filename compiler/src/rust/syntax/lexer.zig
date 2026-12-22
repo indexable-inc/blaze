@@ -117,6 +117,7 @@ pub const TokenTag = enum(u8) {
     bang_eq, // !=
     lt, // <
     lt_eq, // <=
+    l_arrow, // <-, one token to a macro and no operator
     shl, // <<
     shl_eq, // <<=
     gt, // >

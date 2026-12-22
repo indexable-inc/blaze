@@ -209,7 +209,7 @@ pub fn assertion(c: *lower.Context, block: g.Block, check: @FieldType(g.Terminat
         const t = try c.operandType(arg);
         if (types[i].sort != .ty or types[i].term() != t) return error.InvalidAssertSignature;
         _ = try lower.Integer.of(c.ts, t);
-        words[i] = try c.operand(arg);
+        words[i] = try calls.register(b, try c.operand(arg));
     }
     if (instance.location) words[args.len] = try c.callerLocation();
     const n = args.len + @intFromBool(instance.location);

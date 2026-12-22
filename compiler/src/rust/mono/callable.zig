@@ -89,6 +89,11 @@ pub fn find(queue: anytype, key: T) anyerror!bool {
     if (f.def.crate >= q.db.crates.len) return false;
     switch (q.kind(f.def)) {
         .closure => {
+            if (try extra(queue, f)) |pointer| {
+                const c = try ts.make(.{ .closure = .{ .def = f.def, .args = try ts.list(ts.items(f.args)[0 .. ts.items(f.args).len - 1]) } });
+                if (try pointed(queue, c, pointer) != key) return error.InvalidClosurePointer;
+                return true;
+            }
             var owner = q.parent(f.def) orelse return error.GapClosureOwner;
             while (q.kind(owner) == .closure) owner = q.parent(owner) orelse return error.GapClosureOwner;
             const args = try query.front(q, ts, owner, f.args);
@@ -126,6 +131,11 @@ pub fn find(queue: anytype, key: T) anyerror!bool {
             return true;
         },
         .assoc_fn => {
+            if (try extra(queue, f)) |source| {
+                const item = try ts.make(.{ .fn_def = .{ .def = f.def, .args = try ts.list(ts.items(f.args)[0 .. ts.items(f.args).len - 1]) } });
+                if (try byValue(queue, item, source) != key) return error.InvalidVtableReceiver;
+                return true;
+            }
             const owner = q.parent(f.def) orelse return error.MissingMethodOwner;
             const lang = q.langOf(owner) orelse return false;
             if (lang == .clone) return clone(queue, key);
@@ -147,6 +157,12 @@ pub fn find(queue: anytype, key: T) anyerror!bool {
         },
         else => return false,
     }
+}
+
+/// The argument past the item's own, which names a body that `pointed` or `byValue` makes.
+fn extra(queue: anytype, f: anytype) !?T {
+    const args = queue.ts.items(f.args);
+    return if (args.len == (try queue.q.generics(f.def)).count() + 1) args[args.len - 1].term() else null;
 }
 
 const Builder = struct {

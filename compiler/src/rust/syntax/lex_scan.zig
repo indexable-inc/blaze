@@ -99,7 +99,7 @@ fn punctuation(s: []const u8) Token {
         '@' => tok(.at, 1),
         '~' => tok(.tilde, 1),
         '!' => if (std.mem.startsWith(u8, s, "!=")) tok(.bang_eq, 2) else tok(.bang, 1),
-        '<' => if (std.mem.startsWith(u8, s, "<<=")) tok(.shl_eq, 3) else if (std.mem.startsWith(u8, s, "<<")) tok(.shl, 2) else if (std.mem.startsWith(u8, s, "<=")) tok(.lt_eq, 2) else tok(.lt, 1),
+        '<' => if (std.mem.startsWith(u8, s, "<<=")) tok(.shl_eq, 3) else if (std.mem.startsWith(u8, s, "<<")) tok(.shl, 2) else if (std.mem.startsWith(u8, s, "<=")) tok(.lt_eq, 2) else if (std.mem.startsWith(u8, s, "<-")) tok(.l_arrow, 2) else tok(.lt, 1),
         '>' => if (std.mem.startsWith(u8, s, ">>=")) tok(.shr_eq, 3) else if (std.mem.startsWith(u8, s, ">>")) tok(.shr, 2) else if (std.mem.startsWith(u8, s, ">=")) tok(.gt_eq, 2) else tok(.gt, 1),
         '+' => if (std.mem.startsWith(u8, s, "+=")) tok(.plus_eq, 2) else tok(.plus, 1),
         '*' => if (std.mem.startsWith(u8, s, "*=")) tok(.star_eq, 2) else tok(.star, 1),

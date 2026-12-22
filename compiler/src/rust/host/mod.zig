@@ -47,13 +47,9 @@ pub const Output = struct {
 };
 
 /// The image is an executable, not a library exporting blaze_entry. It may
-/// start one other executable, the compiler probe, under the same confinement,
-/// and open one library.
-pub const Program = struct { rustc: ?S = null, library: ?S = null };
-
-/// The probe leaves the reason here when it cannot answer. A failed exit alone
-/// would read as "the compiler rejects this" and select the wrong branch.
-pub const probe_gap = ".blaze-probe-gap";
+/// open one library. With `tools` it may ask for `rustc` and the pinned C
+/// toolchain, and start nothing else.
+pub const Program = struct { library: ?S = null, tools: ?tool_broker.Tools = null };
 
 pub const Runner = struct {
     io: std.Io,
@@ -61,6 +57,10 @@ pub const Runner = struct {
     diagnostic: S = "",
     reads: []const S = &.{},
     program: ?Program = null,
+    /// Answers `rustc`. Without it that is refused by name.
+    probes: ?probes.Records = null,
+    /// What the last program asked it.
+    asked: []const probes.Asked = &.{},
 
     /// Trusted caller supplies canonical, private roots and a fresh output directory.
     pub fn run(self: *Runner, a: A, image: S, source: S, out: S, env: []const Env) !Output {
@@ -93,6 +93,7 @@ pub const Runner = struct {
     fn spawn(self: *Runner, a: A, image: S, source: S, out: S, env: []const Env, timeout: std.Io.Timeout) !std.process.RunResult {
         if (builtin.os.tag != .macos and builtin.os.tag != .linux and builtin.os.tag != .windows) return error.HostConfinementUnavailable;
         self.diagnostic = "";
+        self.asked = &.{};
         var args: std.ArrayList(S) = .empty;
         for ([_]S{ self.worker, image, source, out }) |path| {
             self.diagnostic = path;
@@ -104,13 +105,15 @@ pub const Runner = struct {
         if (self.program) |program| {
             if (builtin.os.tag != .macos) return error.UnsupportedHostProgram;
             try args.append(a, "+exec");
-            for ([_]S{ "+rustc", "+library" }, [_]?S{ program.rustc, program.library }) |option, grant| {
-                const path = grant orelse continue;
+            if (program.library) |path| {
                 self.diagnostic = path;
                 if (!std.fs.path.isAbsolute(path) or !std.mem.eql(u8, path, try std.Io.Dir.cwd().realPathFileAlloc(self.io, path, a))) return error.NonCanonicalHostPath;
-                try args.appendSlice(a, &.{ option, path });
+                try args.appendSlice(a, &.{ "+library", path });
             }
         }
+        var broker: ?tool_broker.Broker = if (self.program) |program| if (program.tools) |tools| try .init(a, self.io, .{ .worker = self.worker, .tools = tools, .source = source, .out = out, .reads = self.reads, .env = env, .probes = self.probes }) else null else null;
+        defer if (broker) |*b| b.deinit();
+        if (broker) |b| try args.appendSlice(a, &.{ "+tools", b.o.tools.shims, b.dir });
         for ([_]S{ source, image, self.worker }) |path| {
             if (std.mem.eql(u8, path, out) or (std.mem.startsWith(u8, path, out) and std.fs.path.isSep(path[out.len]))) return error.OverlappingHostPaths;
         }
@@ -133,38 +136,68 @@ pub const Runner = struct {
         defer clean.deinit();
         self.diagnostic = self.worker;
         const launch = if (builtin.os.tag == .linux) @import("spawn.zig").run else std.process.run;
-        const result = try launch(a, self.io, .{ .argv = args.items, .timeout = timeout, .environ_map = &clean, .stdout_limit = .limited(4 << 20), .stderr_limit = .limited(1 << 20) });
-        if (self.program != null) {
-            const gap = try std.fs.path.join(a, &.{ out, probe_gap });
-            if (std.Io.Dir.cwd().readFileAlloc(self.io, gap, a, .limited(4096))) |reason| {
-                self.diagnostic = reason;
-                return error.UnansweredCompilerProbe;
-            } else |err| if (err != error.FileNotFound) return err;
+        if (broker) |*b| try b.start();
+        const ran = launch(a, self.io, .{ .argv = args.items, .timeout = timeout, .environ_map = &clean, .stdout_limit = .limited(4 << 20), .stderr_limit = .limited(1 << 20) });
+        if (broker) |*b| {
+            b.finish();
+            self.asked = try a.dupe(probes.Asked, b.asked.items);
+            if (b.failed) |err| {
+                self.diagnostic = try a.dupe(u8, b.why);
+                return err;
+            }
         }
-        self.diagnostic = result.stderr;
-        switch (result.term) {
+        var result = try ran;
+        // cc-rs prints this among its directives, where no refusal looks.
+        if (broker) |b| if (b.said.len != 0 and !std.meta.eql(result.term, .{ .exited = 0 })) {
+            result.stderr = try std.mem.concat(a, u8, &.{ result.stderr, "\n", b.said });
+        };
+        // A script such as those of system-deps names the reason on its last directive.
+        self.diagnostic = if (std.mem.trim(u8, result.stderr, " \n").len != 0) result.stderr else result.stdout;
+        try ended(result.term);
+        return result;
+    }
+
+    /// What the worker's status says about the guest.
+    pub fn ended(term: std.process.Child.Term) !void {
+        switch (term) {
             .exited => |code| switch (code) {
                 0 => {},
                 71 => return error.HostSupervisorFailed,
                 73 => return error.HostWallTimeExceeded,
                 74 => return error.HostMemoryExceeded,
+                // Other work on this machine left no room for the guest's probes. A later run can succeed.
+                75 => return error.HostMachineBusy,
+                76 => return error.HostProcessesExceeded,
+                77 => return error.HostToolKilled,
                 else => return error.HostGuestFailed,
             },
             else => return error.HostSupervisorFailed,
         }
-        return result;
     }
 };
 
-test "rust.host confined program runs only itself and the probe" {
+test "rust.host confined program runs only itself and the shims" {
     const t = std.testing;
     if (builtin.os.tag != .macos) return error.SkipZigTest;
     const root = t.environ.getPosix("BLAZE_HOST_FIXTURE") orelse return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const rustc = try std.fs.path.join(a, &.{ root, "rustc" });
-    var runner = Runner{ .io = t.io, .worker = try std.fs.path.join(a, &.{ root, "worker" }), .program = .{ .rustc = rustc } };
+    const shims = try std.fs.path.join(a, &.{ root, "shims" });
+    const rustc = try std.fs.path.join(a, &.{ shims, "rustc" });
+    const Fake = struct {
+        fn answer(_: *anyopaque, _: A, q: probes.Question) !probes.Answer {
+            if (std.mem.eql(u8, q.args[0], "--version")) return .{ .stdout = "rustc 1.2.3\n" };
+            for (q.files) |f| if (std.mem.eql(u8, f.name, "-") or std.mem.eql(u8, f.name, "/out/probe.rs")) {
+                return if (std.mem.eql(u8, f.text, "good")) .{ .stdout = "" } else .{ .rejected = "E0658" };
+            };
+            return .{ .gap = "no source" };
+        }
+    };
+    var temp = t.tmpDir(.{});
+    defer temp.cleanup();
+    var fake: u8 = 0;
+    var runner = Runner{ .io = t.io, .worker = try std.fs.path.join(a, &.{ root, "worker" }), .program = .{ .tools = .{ .zig = root, .shims = shims, .digest = @splat(0) } }, .probes = .{ .io = t.io, .dir = temp.dir, .compiler = .{ .context = &fake, .answer = Fake.answer }, .by = @splat(0) } };
     const image = try std.fs.path.join(a, &.{ root, "program" });
     const src = try std.fs.path.join(a, &.{ root, "src" });
     const triple = "aarch64-apple-darwin";
@@ -172,6 +205,7 @@ test "rust.host confined program runs only itself and the probe" {
     var outs: [2]S = undefined;
     for (&outs, [_]S{ "program_out", "gap_out" }) |*out, name| {
         out.* = try std.fs.path.join(a, &.{ root, name });
+        try std.Io.Dir.cwd().deleteTree(t.io, out.*);
         try std.Io.Dir.cwd().createDir(t.io, out.*, .default_dir);
     }
     const result = runner.run(a, image, src, outs[0], env[0..3]) catch |err| {
@@ -179,10 +213,12 @@ test "rust.host confined program runs only itself and the probe" {
         return err;
     };
     try t.expectEqual(2, result.ordered.len);
-    try t.expect(std.mem.find(u8, result.stdout, "VERSION=1.102.0-nightly") != null);
+    try t.expect(std.mem.find(u8, result.stdout, "VERSION=1.2.3") != null);
+    // The version, and a source that is good and one that is not.
+    try t.expectEqual(3, runner.asked.len);
     try t.expectError(error.UnansweredCompilerProbe, runner.run(a, image, src, outs[1], &env));
-    try t.expect(std.mem.startsWith(u8, runner.diagnostic, "MissingProbeLibrary"));
-    try t.expectError(error.InvalidScriptVariable, runner.run(a, image, src, outs[0], &.{.{ .name = "DYLD_INSERT_LIBRARIES", .value = rustc }}));
+    try t.expect(std.mem.startsWith(u8, runner.diagnostic, "no source"));
+    try t.expectError(error.InvalidScriptVariable, runner.run(a, image, src, outs[0], &.{ env[1], env[2], .{ .name = "DYLD_INSERT_LIBRARIES", .value = rustc } }));
 }
 
 pub const server = @import("server.zig");
@@ -193,9 +229,11 @@ test {}
 
 pub const Cache = @import("cache.zig").Cache;
 pub const Image = @import("cache.zig").Image;
-pub const native_tool = @import("native_tool.zig");
+pub const tool_broker = @import("tool_broker.zig");
+pub const probes = @import("probes.zig");
 test {
-    _ = native_tool;
+    _ = tool_broker;
+    _ = probes;
 }
 pub const modules = @import("modules.zig");
 pub const images = @import("images.zig");

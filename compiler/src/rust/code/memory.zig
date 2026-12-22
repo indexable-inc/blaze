@@ -25,6 +25,11 @@ pub const Pointer = struct {
     /// Zero denotes an integer address without provenance, including null.
     id: u32 = 0,
     offset: u64 = 0,
+
+    /// Any address: only an access asks whether it is inside the allocation.
+    pub fn wrapping(p: Pointer, delta: i64) Pointer {
+        return .{ .id = p.id, .offset = p.offset +% @as(u64, @bitCast(delta)) };
+    }
 };
 
 const Allocation = struct {
