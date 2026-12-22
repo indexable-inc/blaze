@@ -91,7 +91,8 @@ pub const Queue = struct {
 
     program: ?*Program = null,
     evaluating: std.AutoHashMapUnmanaged(Item, void) = .empty,
-    /// Set when only types ask this queue. Nothing in scratch then outlives the outermost constant.
+    /// Set when only types ask this queue. Nothing in scratch then outlives the outermost constant,
+    /// except checked bodies, which stay in `a`: many constants call the same few functions.
     arena: ?*std.heap.ArenaAllocator = null,
     answers: std.AutoHashMapUnmanaged(Item, Answer) = .empty,
 
@@ -132,7 +133,6 @@ pub const Queue = struct {
         self.out.step = step;
         self.out.constant = at;
         if (self.evaluating.count() == 0) if (self.arena) |arena| {
-            self.checked.clearRetainingCapacity();
             self.closures = .{};
             _ = arena.reset(.{ .retain_with_limit = 1 << 20 });
         };
@@ -358,8 +358,9 @@ pub const Queue = struct {
         const checked = if (self.checked.get(d)) |known| known orelse return self.refused(.bodies, error.BodyNeedsItself) else checked: {
             try self.checked.put(self.a, d, null);
             errdefer _ = self.checked.remove(d);
-            const h = rust.body.lower(self.scratch, home, d, home.symbols) catch |err| return self.refused(.bodies, err);
-            const t = rust.body.checkCached(self.scratch, self.ts, q, &h, home.options.edition, &self.solve_cache) catch |err| return self.refused(.bodies, err);
+            const keep = if (self.arena != null) self.a else self.scratch;
+            const h = rust.body.lower(keep, home, d, home.symbols) catch |err| return self.refused(.bodies, err);
+            const t = rust.body.checkCached(keep, self.ts, q, &h, home.options.edition, &self.solve_cache) catch |err| return self.refused(.bodies, err);
             if (t.faults.len != 0) {
                 const f = t.faults[0];
                 var text: std.Io.Writer.Allocating = .init(self.a);
@@ -371,7 +372,7 @@ pub const Queue = struct {
                 self.out.fault = text.written();
                 return self.refused(.bodies, error.BodyFault);
             }
-            const done = try self.scratch.create(Checked);
+            const done = try keep.create(Checked);
             done.* = .{ .h = h, .t = t };
             self.checked.putAssumeCapacity(d, done);
             break :checked done;
