@@ -9,8 +9,9 @@ const Def = @import("../ids.zig").Def;
 const Expr = @import("../body/hir.zig").Expr;
 const Term = ty.Term;
 
-/// `predicate` indexes `declared(q, def)`. Null `at`: found inside a proof.
-pub const Owed = struct { at: ?Expr = null, def: Def, predicate: u32, args: ty.List };
+/// `predicate` indexes `declared(q, def)`; null: the impl's header wants
+/// `subject` to be `'static`. Null `at`: found inside a proof.
+pub const Owed = struct { at: ?Expr = null, def: Def, predicate: ?u32, args: ty.List, subject: Term = .err };
 
 pub fn is(ts: ty.Types, pred: Term) bool {
     return switch (ts.tag(pred)) {
@@ -185,6 +186,31 @@ fn any(ts: ty.Types, args: Term, part: Term, depth: u32) error{FoldOverflow}!boo
     return false;
 }
 
+/// The smallest types around each `'static` of an impl header. A body cannot
+/// see the region itself, and the whole type being `'static` is enough.
+pub const Permanent = struct {
+    ts: ty.Types,
+    found: std.ArrayList(Term) = .empty,
+    here: bool = false,
+    depth: u32 = 0,
+
+    pub fn visit(w: *Permanent, t: Term) anyerror!Term {
+        if (t == Term.re_static) w.here = true;
+        if (!w.ts.flags(t).has_region) return t;
+        if (w.depth == 128) return error.FoldOverflow;
+        w.depth += 1;
+        defer w.depth -= 1;
+        // An argument list belongs to the type that holds it.
+        if (w.ts.tag(t) == .list) return fold.mapChildren(w.ts, t, w);
+        const outer = w.here;
+        w.here = false;
+        _ = try fold.mapChildren(w.ts, t, w);
+        if (w.here) try w.found.append(w.ts.allocator(), t);
+        w.here = outer;
+        return t;
+    }
+};
+
 /// What a declared predicate says about these arguments.
 pub fn instance(ts: ty.Types, pred: Term, args: ty.List) !struct { subject: Term, bound: Term, binder: bool } {
     return switch (ts.get(try fold.subst(ts, pred, args))) {
@@ -194,12 +220,37 @@ pub fn instance(ts: ty.Types, pred: Term, args: ty.List) !struct { subject: Term
     };
 }
 
+test "rust.body a declared 'static matches erased types and is owed" {
+    const decl = " #[lang=\"sized\"] trait Sized{} trait Say{fn say(&self){}} trait Any{} impl Say for dyn Any+'static {} impl<T:Say> Say for Own<T>{} struct Own<T>(T); struct Ptr<T:?Sized>(*const T); impl<T:?Sized+Say> Say for Ptr<T>{} impl Say for &'static str{} trait From<T>{fn from(t:T)->Self;} impl From<&'static str> for u8{fn from(t:&'static str)->u8{1}} trait Get{type X;fn get(&self)->Self::X;} impl Get for u8{type X=&'static str; fn get(&self)->&'static str{\"a\"}} fn say<T:Say>(_:T){} fn take(_:&str){} fn need<T:Get<X=&'static str>>(_:T){} trait Tab{type Y:From<&'static str>;} impl dyn Any{fn is(&self)->bool{true}}";
+    try expectOwed(decl, &.{
+        .{ .owed = 1, .sound = true, .source = "fn f(p:Ptr<dyn Any>){say(p)}" },
+        .{ .owed = 1, .sound = true, .source = "fn f(){say(\"a\")}" },
+        .{ .owed = 1, .source = "fn f(x:&str){say(x)}" },
+        .{ .owed = 1, .source = "fn f(x:&str){say(Own(x))}" },
+        .{ .owed = 1, .sound = true, .source = "fn f(){let x:u8=From::from(\"a\");}" },
+        .{ .owed = 1, .source = "fn f(a:&str){let x=<u8 as From<_>>::from(a);}" },
+        .{ .owed = 0, .source = "fn f(x:u8){let mut a=\"b\"; a=x.get(); let z=[a,x.get()]; take(z[0])}" },
+        .{ .owed = 0, .source = "fn f(x:u8){need(x)}" },
+        .{ .owed = 0, .source = "fn f<T:From<&'static str>>()->T{T::from(\"a\")}" },
+        .{ .owed = 0, .source = "fn f<T:Tab>()->T::Y{<T::Y as From<_>>::from(\"a\")}" },
+        .{ .owed = 1, .source = "fn f(x:&dyn Any)->bool{x.is()}" },
+    });
+}
+
+// `sound` bodies are valid Rust that only regions can prove.
+const Case = struct { owed: usize, sound: bool = false, source: []const u8 };
+fn expectOwed(decl: []const u8, cases: []const Case) !void {
+    for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{case.source});
+        var buf: [2048]u8 = undefined;
+        const text = try std.fmt.bufPrint(&buf, "{s}{s}", .{ case.source, decl });
+        try std.testing.expectEqual(case.owed, try @import("solve/source_test.zig").owes(text, !case.sound));
+    }
+}
+
 test "rust.body outlives obligations are proved from types or handed to flow" {
-    const owes = @import("solve/source_test.zig").owes;
-    // `sound` bodies are valid Rust that only regions can prove.
-    const Case = struct { owed: usize, sound: bool = false, source: []const u8 };
     const decl = " #[lang=\"sized\"] trait S{} #[lang=\"fn_once\"] trait Once<A>{#[lang=\"fn_once_output\"] type Output;} fn want<T:'static>(_:T){} trait Any{} impl<T:'static> Any for T{} fn any<T:Any>(_:T){} struct Own<T>(T); trait Long:'static{} trait Longer:Long{} struct Held<'a,T:'a>(&'a T); trait Show{} impl<'a,T:'a> Show for Held<'a,T>{} fn show<T:Show>(_:T){} fn near<'a,T:'a>(_:&'a T){} fn far<'a,T:'a>(_:T,_:&'a u8){}";
-    for ([_]Case{
+    try expectOwed(decl, &.{
         // `T: 'static` through a call, directly and through an impl's condition.
         .{ .owed = 1, .source = "fn f(x:&u8){want(x)}" },
         .{ .owed = 1, .source = "fn f<T>(x:T){want(x)}" },
@@ -220,16 +271,5 @@ test "rust.body outlives obligations are proved from types or handed to flow" {
         .{ .owed = 0, .source = "fn f<T>(x:&T){near(x)}" },
         .{ .owed = 1, .sound = true, .source = "fn f<T>(x:T,y:&u8){far(x,y)}" },
         .{ .owed = 1, .source = "fn f<'a>(x:&'a u8)->impl Show+'static{Mine(x)} struct Mine<'a>(&'a u8); impl<'a> Show for Mine<'a>{}" },
-    }) |case| {
-        var buf: [2048]u8 = undefined;
-        const text = try std.fmt.bufPrint(&buf, "{s}{s}", .{ case.source, decl });
-        const n = owes(text, !case.sound) catch |err| {
-            std.debug.print("{t}: {s}\n", .{ err, case.source });
-            return err;
-        };
-        std.testing.expectEqual(case.owed, n) catch |err| {
-            std.debug.print("{s}\n", .{case.source});
-            return err;
-        };
-    }
+    });
 }

@@ -65,7 +65,8 @@ pub const Outlives = struct {
     at: hir.Expr,
     /// Fn, impl, trait or type. For an opaque type, `predicate` indexes its `itemBounds`.
     def: Def,
-    predicate: u32,
+    /// Null: no predicate, but a `'static` in the header of impl `def`.
+    predicate: ?u32,
     /// All arguments of `def`, regions erased.
     args: ty.List,
     /// The instantiated left side: a type or a region, erased.

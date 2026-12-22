@@ -23,15 +23,16 @@ pub fn header(table: *const Table, pattern: Term, goal: Term, bound: []?Arg) Ans
     return visit(table, pattern, goal, bound, 0);
 }
 
-fn visit(table: *const Table, p: Term, right: Term, bound: []?Arg, depth: u32) Answer {
+fn visit(table: *const Table, declared: Term, right: Term, bound: []?Arg, depth: u32) Answer {
     if (depth == 64) return .unsure;
+    const p = if (table.erased and declared == Term.re_static) Term.re_erased else declared;
     const ts = table.ts;
     const g = table.shallow(right);
     const pf = ts.flags(p);
     const gf = ts.flags(g);
     if (!pf.has_param) {
         if (p == g) return .yes;
-        if (!pf.has_err and !gf.has_err and !gf.has_infer) return .no;
+        if (!pf.has_err and !gf.has_err and !gf.has_infer and !(table.erased and pf.has_region and p != Term.re_erased)) return .no;
     }
     // Unification accepts an error without learning from it: a parameter
     // that met only errors stays open.
