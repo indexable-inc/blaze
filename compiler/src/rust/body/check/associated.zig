@@ -74,7 +74,19 @@ fn numericCandidate(c: anytype, s: anytype, tr: Def, self: T, pred: T) !bool {
 fn possibleHead(c: anytype, env: T, tr: Def, self: T) !bool {
     const Key = @import("../../items/query.zig").SelfKey;
     const key = Key.of(c.ts, self);
-    if (key == .any or key == .dynamic or c.q.langOf(tr) != null or (try c.q.trait(tr)).flags.auto) return true;
+    if (key == .dynamic or c.q.langOf(tr) != null or (try c.q.trait(tr)).flags.auto) return true;
+    if (key == .any) {
+        if (comptime @hasField(@TypeOf(c.q.*), "db")) {
+            if (c.ts.tag(self) == .param) {
+                var blanket = c.q.db.index.blanketImpls(tr);
+                if (blanket.next() != null) return true;
+                var buf: [2048]u8 = undefined;
+                for (try boundTraits(c, env, self, &buf)) |bound| if (bound == tr) return true;
+                return false;
+            }
+        }
+        return true;
+    }
     var it = c.q.implsOf(tr, key);
     if (it.next() != null) return true;
     // A where clause on a concrete constructor can imply a supertrait.
@@ -498,6 +510,8 @@ test "rust.body method forwarding through fields" {
     const cases = [_]struct { []const u8, ?@import("../typed.zig").Code }{
         .{ single, null },
         .{ noise.items, null },
+        .{ "trait A{fn pick(self);} impl<T> A for T{fn pick(self){}} fn g<T>(x:T){x.pick()}", null },
+        .{ "trait A{fn pick(self);} impl A for u8{fn pick(self){}} fn g<T>(x:T){x.pick()}", .no_method },
         .{ "struct P;impl P{fn read(&self)->u8{0}} trait A{type X;} fn g<T:A<X=P>>(x:&T::X)->u8{x.read()}", null },
         .{ "struct P;impl P{fn read(&self)->u8{0}} struct Q;trait A{type X;} fn g<T:A<X=Q>>(x:&T::X)->u8{x.read()}", .no_method },
         .{ "struct P;impl P{fn read(&self)->u8{0}} struct W;impl D for W{type T=P;} fn g(x:W)->u8{x.read()}", null },
