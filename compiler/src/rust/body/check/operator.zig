@@ -517,6 +517,7 @@ pub fn reaches(c: anytype, e: E, from: T, to: T) anyerror!bool {
             .adt, .param, .dynamic, .alias => try deref(c, &s, e, base) orelse return false,
             else => return false,
         };
+        base = try calls.known(c, base);
         if (c.ts.tag(base) == .infer) return false;
         if (try eq(&c.table, base, target)) return true;
     }
@@ -541,6 +542,8 @@ pub fn coerceReference(c: anytype, e: E, from: T, to: T) anyerror!T {
             },
             else => break,
         }
+        // `ManuallyDrop<<S as Class>::Inner>`: a projection inside is a variable until its goal is solved.
+        base = try calls.known(c, base);
         if (try eq(&c.table, base, dest.ty)) {
             try c.adjust(e, .{ .borrow = .{ .mutability = dest.mutability, .two_phase = false } }, to);
             return to;

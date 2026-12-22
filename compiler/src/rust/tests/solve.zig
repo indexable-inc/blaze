@@ -1466,12 +1466,16 @@ test "rust.body a negated value and an array's later elements know the type that
 }
 
 test "rust.body a pattern can name its enum through a trait or an alias" {
-    var t: Table = .{ .after = "#[lang=\"sized\"] trait Z{} trait Ent{type C;} trait Mo{type E:Ent;fn g(&self,c:<Self::E as Ent>::C)->u8;} enum Col<T>{Id,Nm,V(T)} struct En; impl Ent for En{type C=Col<u8>;} type Al=<En as Ent>::C;" };
+    var t: Table = .{ .after = "#[lang=\"sized\"] trait Z{} trait Ent{type C;} trait Mo{type E:Ent;fn f(&self,c:<Self::E as Ent>::C)->u8;} enum Col<T>{Id,Nm,V(T)} struct En; impl Ent for En{type C=Col<u8>;} type Al=<En as Ent>::C;" };
     t.row("fn f(c:Col<u8>)->u8{match c{<En as Ent>::C::Id=>1,<En as Ent>::C::Nm=>2,Al::V(x)=>x}}", null);
     t.row("fn f(c:&Col<u8>)->u8{match c{<En as Ent>::C::Id=>1,Al::Nm=>2,_=>3}}", null);
     t.row("fn f(c:Col<u8>)->u8{match c{<En as Ent>::C::Id=>1,Al::V(x)=>x}}", .non_exhaustive);
     t.row("fn f(c:Col<u16>)->u8{match c{<En as Ent>::C::Id=>1,_=>2}}", .mismatched_types);
-    t.row("fn f(){} struct Md; impl Mo for Md{type E=En;fn g(&self,c:<Self::E as Ent>::C)->u8{match c{<Self::E as Ent>::C::Id=>1,_=>3}}}", null);
+    t.row("impl Mo for Md{type E=En;fn f(&self,c:<Self::E as Ent>::C)->u8{match c{<Self::E as Ent>::C::Id=>1,_=>3}}} struct Md;", null);
+    const to = " enum Co{V(u8),W{x:u8},A} enum Pk{V} trait To{type C; fn f(c:Self::C)->u8;}";
+    t.row("impl To for Pk{type C=Co; fn f(c:Self::C)->u8{match c{Self::C::A=>1,Self::C::V(x)=>x,Self::C::W{x}=>x}}}" ++ to, null);
+    t.row("impl To for Pk{type C=Co; fn f(c:Self::C)->u8{match c{Self::C::A=>1}}}" ++ to, true);
+    t.row("impl To for Pk{type C=Co; fn f(c:Self::C)->u8{match c{Self::C::A=>1,Self::C::V(x)=>g(x),_=>2}}} fn g(b:bool)->u8{0}" ++ to, true);
     try t.end();
 }
 
@@ -1911,6 +1915,12 @@ test "rust.body a function's signature names its own associated types, an object
     var deref: Table = .{ .after = base ++ "#[lang=\"deref\"] trait Deref{#[lang=\"deref_target\"] type Target:?Z; fn deref(&self)->&Self::Target;} struct M<R>(R); struct A{x:u8} struct B{y:u8} struct Two; struct Three; impl Deref for M<Two>{type Target=A; fn deref(&self)->&A{loop{}}} impl Deref for M<Three>{type Target=B; fn deref(&self)->&B{loop{}}} struct S; trait Sm<X,Y>{type R;} impl<X> Sm<X,X> for S{type R=X;} fn c<X,Y>(x:&M<X>,y:&M<Y>)->M<<S as Sm<X,Y>>::R> where S:Sm<X,Y>{loop{}}" };
     deref.row("fn f(a:&M<Three>)->u8{let m=c(a,a); m.y}", null);
     deref.row("fn f(a:&M<Three>)->u8{let m=c(a,a); m.x}", .no_field);
+    // The projection inside the pointer is a type of its own on the way to the wanted one.
+    const class = " struct Bx<T>(T); impl<T> Deref for Bx<T>{type Target=T; fn deref(&self)->&T{loop{}}} trait Cl{type S;} struct No(u8); struct Su(No); impl Deref for Su{type Target=No; fn deref(&self)->&No{loop{}}} impl Cl for No{type S=Su;} struct Me{s:Bx<<No as Cl>::S>}";
+    deref.row("fn f(m:&Me)->&No{&m.s}" ++ class, null);
+    deref.row("fn f(m:&Me)->&Su{&m.s}" ++ class, null);
+    deref.row("fn f<'a>(m:&'a Me,n:&'a No,b:bool)->&'a No{let mut r=n; r=match b{true=>n,_=>&m.s}; r}" ++ class, null);
+    deref.row("fn f(m:&Me)->&u8{&m.s}" ++ class, true);
     try deref.end();
 }
 
