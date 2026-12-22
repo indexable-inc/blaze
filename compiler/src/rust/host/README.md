@@ -125,7 +125,7 @@ it says as an output for checking only: `Output.without` names the libraries, al
 the scripts of the top 300 (`--all`: 5,000) into `<corpus>/host/`; the ladder then replays them and
 never runs one. It also compiles the program of each macro crate that a root needs. A script it cannot run is refused by name and its crate keeps `gap: build outputs`.
 The scripts of all roots are collected first (`ladder/script_queue.zig`). Each distinct program compiles
-once, by this compiler, in one of four processes, the one that most roots wait for first. A crash costs its
+once, by this compiler, in one of four processes, the one that most roots wait for first. A crash, or a compile that passes `longest` (`ladder/scripts.zig`), costs its
 own script. A run that stops goes on from there when it is started again.
 Checkouts share the store. A run writes beside what is there and moves readers to its outputs by
 replacing one file, `ready-<scheme>`, never to fewer outputs than they had. The scheme is computed from

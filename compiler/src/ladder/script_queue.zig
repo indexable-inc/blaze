@@ -59,6 +59,9 @@ const Plan = struct {
     second: bool = false,
 };
 
+/// The status of a lane whose compile passed its limit.
+pub const too_long = 73;
+
 pub const Queue = struct {
     a: A,
     io: Io,
@@ -200,7 +203,8 @@ pub const Queue = struct {
             const term = try child.?.wait(q.io);
             child = null;
             const how = try std.fmt.allocPrint(a, "{any}", .{term});
-            try q.finish(i, .{ .good = false, .ran = &.{}, .checking = &.{}, .refused = &.{.{ .id = "", .script = item.name, .err = "CompilerDied", .detail = how }}, .compiled = 0, .executions = 0 });
+            const err: S = if (std.meta.eql(term, .{ .exited = too_long })) "CompileTimeExceeded" else "CompilerDied";
+            try q.finish(i, .{ .good = false, .ran = &.{}, .checking = &.{}, .refused = &.{.{ .id = "", .script = item.name, .err = err, .detail = how }}, .compiled = 0, .executions = 0 });
         }
     }
 
