@@ -121,7 +121,7 @@ pub const Dispatch = struct {
             const method = slot.method;
             const args = try queue.concrete(method.args, T.no_args);
             key.* = try ts.make(.{ .fn_def = .{ .def = method.def, .args = args } });
-            const signature = try queue.concrete((try queue.q.signature(method.def)).sig, args);
+            const signature = try queue.represent((try queue.q.signature(method.def)).sig, args);
             try registry.methods.put(queue.a, key.*, .{ .interface = object, .index = @intCast(i), .signature = signature });
         }
         try registry.interfaces.put(queue.a, object, keys);
@@ -273,13 +273,13 @@ pub const Family = struct {
             const fields = captures.get(child.owner) orelse return error.GapClosureInfo;
             const env = switch (fields.len) {
                 0 => T.unit,
-                1 => fields[0].ty,
+                1 => try queue.represent(fields[0].ty, T.no_args),
                 else => blk: {
                     const types = try a.alloc(T, fields.len);
                     const layouts = try queue.scratch.alloc(rust.layout.Layout, fields.len);
                     defer queue.scratch.free(layouts);
                     for (fields, types, layouts) |field, *t, *layout| {
-                        t.* = try queue.concrete(field.ty, T.no_args);
+                        t.* = try queue.represent(field.ty, T.no_args);
                         layout.* = try queue.layout.get(t.*);
                     }
                     const record = try ts.make(.{ .adt = .{ .def = child.owner, .args = closure.closure.args } });
@@ -310,8 +310,8 @@ pub const Family = struct {
             };
             try self.envs.put(a, closure_ty, env);
             const parts = try a.alloc(rust.ty.Arg, child.args + 1);
-            for (parts[0..child.args], child.locals[1..][0..child.args]) |*arg, local| arg.* = .of(.ty, try self.physical(ts, local.ty));
-            parts[child.args] = .of(.ty, try self.physical(ts, child.locals[0].ty));
+            for (parts[0..child.args], child.locals[1..][0..child.args]) |*arg, local| arg.* = .of(.ty, try queue.represent(try self.physical(ts, local.ty), T.no_args));
+            parts[child.args] = .of(.ty, try queue.represent(try self.physical(ts, child.locals[0].ty), T.no_args));
             const sig = try ts.make(.{ .sig = .{ .tys = try ts.list(parts), .flags = .{}, .abi = .empty } });
             // A scoring lane drops the parent's arena before visiting the child.
             var body = child;
@@ -407,7 +407,7 @@ pub const Promotions = struct {
         if (init != .assign or ret != .assign or ret.assign.value != .ref or ret.assign.place.local != .ret or ret.assign.place.path.len != 0) return error.GapPromotionBody;
         const borrow = ret.assign.value.ref;
         if (borrow.kind != .shared or borrow.place.path.len != 0 or @backingInt(borrow.place.local) != 1 or !std.meta.eql(borrow.place, init.assign.place)) return error.GapPromotionBody;
-        const ty = try q.concrete(b.locals[1].ty, args);
+        const ty = try q.represent(b.locals[1].ty, args);
         if (q.ts.tag(ref) != .ref or q.ts.get(ref).ref.ty != ty) return error.InvalidPromotion;
         const info = try q.layout.get(ty);
         if (info.metadata != .none or info.size > std.math.maxInt(u32)) return error.GapPromotionLayout;
