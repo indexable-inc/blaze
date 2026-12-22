@@ -1,9 +1,10 @@
-//! Resume ABI: (&mut frame, resume argument) -> bool. True yields; false finishes.
-//! The caller pins the frame in place. Field 0 is the u32 state, field i+1
-//! holds original local i (including return slot and preloaded arguments), and
-//! the last field holds the yielded payload. Slots are compiler storage: only
-//! read the payload on true or the return slot on false, before resuming.
-//! State 0 enters, 1 completed, 2 running or poisoned, 3+ suspended.
+//! A coroutine becomes the two functions that others call on it, and the frame that both work on.
+//! Resuming is `Future::poll` or `Iterator::next` itself, with the type the trait gives it, so nothing
+//! stands between a caller and the machine. The other function ends a coroutine, whatever its state.
+//! The frame is the coroutine's own type. Field 0 is the state: 0 has not started, 1 returned,
+//! 2 runs now or was left by a panic, and from 3 on it waits at one suspension each. Field 1 is what
+//! it captured. The rest are the locals that some suspension keeps. Every other local lives in
+//! registers or on the stack of one call, because no resumption reads what it held before.
 const std = @import("std");
 const g = @import("../graph.zig");
 const validate = @import("../validate.zig").validate;
@@ -12,9 +13,14 @@ const Origin = @import("../../body/hir.zig").Origin;
 const A = std.mem.Allocator;
 const List = std.ArrayList;
 const T = ty.Ty;
+const Def = @import("../../ids.zig").Def;
 const state_ty = T.prim(.u32);
+/// What a coroutine captured, in its own body.
+const captured = 1;
+/// States that no suspension owns.
+const fixed = 3;
+
 const frame: g.Local = @fromBackingInt(1);
-const resume_input: g.Local = @fromBackingInt(2);
 
 fn relocated(id: g.Block) g.Block {
     return @fromBackingInt(@backingInt(id) + 1);
@@ -24,56 +30,75 @@ fn index(n: usize) !u32 {
     return std.math.cast(u32, n) orelse error.CoroutineTooLarge;
 }
 
-fn payloadType(ts: ty.Types, b: *const g.Body, p: g.Place) !T {
-    var t = b.locals[@backingInt(p.local)].ty;
-    for (b.projection(p)) |proj| switch (proj) {
-        .field => |f| t = f.ty,
-        .deref => switch (ts.get(t)) {
-            inline .ref, .ptr => |v| t = v.ty,
-            else => return error.GapCoroutineDeref,
-        },
-        .index, .constant_index, .subslice, .downcast => return error.GapCoroutinePayloadProjection,
-    };
-    return t;
-}
+/// Where a local of the body is now.
+const Home = union(enum) { frame: g.Place, local: g.Local };
+/// One variant of the enum that a resumption returns.
+pub const Variant = struct { def: Def, index: u32 };
+/// What a resumption returns: `Ready` and `Pending`, or `Some` and `None`.
+pub const Answer = struct {
+    ty: T,
+    yields: Variant,
+    returns: Variant,
+    /// Whether the yielded value and the returned one are in the answer.
+    carries: struct { yielded: bool, returned: bool },
+    /// The type that a caller passes the frame by, and how it leads there.
+    receiver: T,
+    path: []const g.Projection,
+    /// A task passes its context to every resumption.
+    context: ?T,
+    /// The coroutine in the source, which is where one that cannot go on panics.
+    origin: Origin,
+};
 
 const Machine = struct {
     a: A,
     ts: ty.Types,
     b: *const g.Body,
-    slots: []g.Place,
+    homes: []const Home,
+    state: g.Place,
+    /// To the frame, from the first argument.
+    path: []const g.Projection,
+    /// For an index that lives in the frame, the local that a projection can name.
+    indices: []const g.Local,
+    answer: ?Answer,
     blocks: List(g.BlockInfo) = .empty,
     statements: List(g.Statement) = .empty,
     origins: List(Origin) = .empty,
     projections: List(g.Projection) = .empty,
     targets: List(g.Target) = .empty,
     locals: List(g.LocalInfo) = .empty,
-    operands: []g.Operand,
+    operands: List(g.Operand) = .empty,
     origin: Origin,
 
     fn field(s: *Machine, i: usize, t: T) !g.Place {
         const start = try index(s.projections.items.len);
-        try s.projections.appendSlice(s.a, &.{ .deref, .{ .field = .{ .index = try index(i), .ty = t } } });
-        return .{ .local = frame, .path = .{ .start = start, .len = 2 } };
+        try s.projections.appendSlice(s.a, s.path);
+        try s.projections.append(s.a, .{ .field = .{ .index = try index(i), .ty = t } });
+        return .{ .local = frame, .path = .{ .start = start, .len = @intCast(s.path.len + 1) } };
     }
 
     fn place(s: *Machine, p: g.Place) !g.Place {
-        const slot = s.slots[@backingInt(p.local) + 1];
-        if (p.path.len == 0) return slot;
+        const home = s.homes[@backingInt(p.local)];
+        const root: g.Place = switch (home) {
+            .frame => |slot| slot,
+            .local => |l| .of(l),
+        };
+        if (p.path.len == 0) return root;
         const steps = s.b.projection(p);
-        const indices = try s.a.alloc(g.Local, steps.len);
         // An index has to be a local, not a field of the frame.
-        for (steps, indices) |step, *at| if (step == .index) {
-            at.* = @fromBackingInt(try index(s.locals.items.len));
-            try s.locals.append(s.a, .{ .ty = .usize, .mutable = true, .origin = s.origin });
-            try s.write(.of(at.*), .{ .copy = s.slots[@backingInt(step.index) + 1] }, s.origin);
+        for (steps) |step| if (step == .index) switch (s.homes[@backingInt(step.index)]) {
+            .local => {},
+            .frame => |slot| try s.write(.of(s.indices[@backingInt(step.index)]), .{ .copy = slot }, s.origin),
         };
         const start = try index(s.projections.items.len);
-        const n = try std.math.add(u32, p.path.len, 2);
+        const n = try std.math.add(u32, p.path.len, root.path.len);
         try s.projections.ensureUnusedCapacity(s.a, n);
-        s.projections.appendSliceAssumeCapacity(s.projections.items[slot.path.start..][0..2]);
-        for (steps, indices) |step, at| s.projections.appendAssumeCapacity(if (step == .index) .{ .index = at } else step);
-        return .{ .local = frame, .path = .{ .start = start, .len = n } };
+        s.projections.appendSliceAssumeCapacity(s.projections.items[root.path.start..][0..root.path.len]);
+        for (steps) |step| s.projections.appendAssumeCapacity(if (step != .index) step else .{ .index = switch (s.homes[@backingInt(step.index)]) {
+            .local => |l| l,
+            .frame => s.indices[@backingInt(step.index)],
+        } });
+        return .{ .local = root.local, .path = .{ .start = start, .len = n } };
     }
 
     fn operand(s: *Machine, op: g.Operand) !g.Operand {
@@ -86,7 +111,7 @@ const Machine = struct {
 
     /// Where they are used: to read one can take a statement of its own.
     fn all(s: *Machine, r: g.Range) !void {
-        for (s.b.operands[r.start..][0..r.len], s.operands[r.start..][0..r.len]) |op, *dst| dst.* = try s.operand(op);
+        for (s.b.operands[r.start..][0..r.len], r.start..) |op, i| s.operands.items[i] = try s.operand(op);
     }
 
     fn value(s: *Machine, v: g.Rvalue) !g.Rvalue {
@@ -120,7 +145,10 @@ const Machine = struct {
             .copy_nonoverlapping => |x| try s.emit(.{ .copy_nonoverlapping = .{ .from = try s.operand(x.from), .to = try s.operand(x.to), .count = try s.operand(x.count) } }, o),
             // The frame owns storage across suspensions. Drop flags already
             // encode the initialization changes at each storage boundary.
-            .storage_live, .storage_dead => {},
+            inline .storage_live, .storage_dead => |l, tag| switch (s.homes[@backingInt(l)]) {
+                .frame => {},
+                .local => |to| try s.emit(@unionInit(g.Statement, @tagName(tag), to), o),
+            },
             .fake_read, .ascribe, .mention => return error.BorrowCheckArtifact,
         }
     }
@@ -135,7 +163,16 @@ const Machine = struct {
     }
 
     fn set(s: *Machine, n: u32, o: Origin) !void {
-        try s.write(s.slots[0], try s.number(state_ty, n), o);
+        try s.write(s.state, try s.number(state_ty, n), o);
+    }
+
+    /// Leaves a resumption with one variant of its answer.
+    fn give(s: *Machine, v: Variant, value_: ?g.Operand, o: Origin) !void {
+        const answer = s.answer orelse return error.SuspendingCancellation;
+        const at = try index(s.operands.items.len);
+        if (value_) |x| try s.operands.append(s.a, x);
+        const kind: g.Aggregate = .{ .adt = .{ .def = v.def, .variant = v.index, .args = s.ts.get(answer.ty).adt.args } };
+        try s.emit(.{ .assign = .{ .place = .of(.ret), .value = .{ .aggregate = .{ .kind = kind, .fields = .{ .start = at, .len = @intFromBool(value_ != null) } } } } }, o);
     }
 
     fn relocateUnwind(u: *g.Unwind) void {
@@ -152,14 +189,18 @@ const Machine = struct {
                 if (x.otherwise) |to| x.otherwise = relocated(to);
             },
             .return_, .canceled => {
+                if (s.answer) |answer| {
+                    const value_: ?g.Operand = if (answer.carries.returned) try s.operand(.{ .move = .of(.ret) }) else null;
+                    try s.give(answer.returns, value_, o);
+                }
                 try s.set(1, o);
-                try s.write(.of(.ret), try s.number(.bool, 0), o);
                 return .return_;
             },
             .yield => |x| {
-                try s.write(s.slots[s.slots.len - 1], try s.operand(x.value), o);
+                // The function that ends the coroutine never gets here.
+                const answer = s.answer orelse return .unreachable_;
+                try s.give(answer.yields, if (answer.carries.yielded) try s.operand(x.value) else null, o);
                 try s.set(suspension, o);
-                try s.write(.of(.ret), try s.number(.bool, 1), o);
                 return .return_;
             },
             .drop => |*x| {
@@ -188,7 +229,7 @@ const Machine = struct {
                         m.found = try s.operand(m.found);
                     },
                     .invalid_enum => |*m| m.* = try s.operand(m.*),
-                    .overflow, .overflow_neg, .div_by_zero, .rem_by_zero, .null_pointer, .resumed_after_return, .resumed_after_panic, .resumed_after_drop => {},
+                    .overflow, .overflow_neg, .div_by_zero, .rem_by_zero, .null_pointer, .resumed => {},
                 }
             },
             .tail_call => return error.GapCoroutineTailCall,
@@ -208,20 +249,19 @@ const Machine = struct {
         try s.targets.append(s.a, .{ .value = n, .block = b });
     }
 
-    /// `owned`: a coroutine that never ran still drops the captures, which are its first local.
+    /// The function that ends the coroutine: by its state. One that never ran still has its captures.
     fn cancel(s: *Machine, owned: bool) !void {
         const o = s.b.blocks[0].origin;
         const base = try index(s.targets.items.len);
         var start = try index(s.statements.items.len);
         try s.set(1, o);
-        try s.write(.of(.ret), try s.number(.bool, 0), o);
         const done = try s.finish(start, .return_, o, false);
         const unstarted = if (!owned) done else blk: {
             start = try index(s.statements.items.len);
             try s.set(2, o);
-            break :blk try s.finish(start, .{ .drop = .{ .place = s.slots[2], .target = done, .unwind = .resume_ } }, o, false);
+            break :blk try s.finish(start, .{ .drop = .{ .place = s.homes[captured].frame, .target = done, .unwind = .resume_ } }, o, false);
         };
-        for (0..3) |n| try s.target(try index(n), if (n == 0) unstarted else done);
+        for (0..fixed) |n| try s.target(try index(n), if (n == 0) unstarted else done);
         for (s.b.blocks) |block| {
             if (block.terminator != .yield) continue;
             const n = (try index(s.targets.items.len)) - base;
@@ -231,38 +271,49 @@ const Machine = struct {
                 try s.target(n, try s.finish(start, .{ .goto = relocated(to) }, block.origin, false));
             } else try s.target(n, done);
         }
-        const trap = try s.finish(try index(s.statements.items.len), .unreachable_, o, false);
-        const r: g.Range = .{ .start = base, .len = (try index(s.targets.items.len)) - base };
-        s.blocks.items[0] = .{ .origin = o, .statements = .{}, .terminator = .{ .switch_int = .{ .value = .{ .copy = s.slots[0] }, .ty = state_ty, .targets = r, .otherwise = trap } } };
+        try s.enter(base, o);
     }
 
-    fn dispatch(s: *Machine, task: bool) !void {
+    fn dispatch(s: *Machine) !void {
         const o = s.b.blocks[0].origin;
         const base = try index(s.targets.items.len);
         var start = try index(s.statements.items.len);
         // Mark running before executing any user code. Even an implicit
         // unwind out of a call leaves the frame poisoned.
         try s.set(2, o);
-        if (task) try s.write(s.slots[s.b.args + 1], .{ .move = .of(resume_input) }, o);
         try s.target(0, try s.finish(start, .{ .goto = relocated(.entry) }, o, false));
         start = try index(s.statements.items.len);
-        const trap = try s.finish(start, .unreachable_, o, false);
-        const fail = try s.number(.bool, 0);
-        for ([_]g.Terminator.Assert{ .resumed_after_return, .resumed_after_panic }, 1..) |msg, i| {
-            const id = try s.finish(start, .{ .assert = .{ .cond = fail, .expected = true, .message = msg, .target = trap, .unwind = .resume_ } }, o, false);
-            try s.target(try index(i), id);
-        }
+        if (s.answer.?.carries.yielded) {
+            // An iterator that has ended stays at its end.
+            try s.give(s.answer.?.returns, null, o);
+            try s.target(1, try s.finish(start, .return_, o, false));
+        } else try s.target(1, try s.fail(.{ .resumed = .task_returned }));
+        try s.target(2, try s.fail(.{ .resumed = if (s.answer.?.context == null) .gen_panicked else .task_panicked }));
         for (s.b.blocks) |block| {
             if (block.terminator != .yield) continue;
             const y = block.terminator.yield;
             start = try index(s.statements.items.len);
             try s.set(2, block.origin);
-            try s.write(try s.place(y.resume_arg), .{ .move = .of(resume_input) }, block.origin);
+            // The context is an argument of each call already.
+            if (s.answer.?.context == null) try s.write(try s.place(y.resume_arg), .{ .constant = .{ .ty = .unit, .value = .zero_sized } }, block.origin);
             const id = try s.finish(start, .{ .goto = relocated(y.resume_at) }, block.origin, false);
             try s.target((try index(s.targets.items.len)) - base, id);
         }
+        try s.enter(base, o);
+    }
+
+    fn fail(s: *Machine, message: g.Terminator.Assert) !g.Block {
+        const o = s.answer.?.origin;
+        const start = try index(s.statements.items.len);
+        const trap = try s.finish(start, .unreachable_, o, false);
+        return s.finish(start, .{ .assert = .{ .cond = try s.number(.bool, 0), .expected = true, .message = message, .target = trap, .unwind = .resume_ } }, o, false);
+    }
+
+    /// The first block goes where the state says.
+    fn enter(s: *Machine, base: u32, o: Origin) !void {
+        const trap = try s.finish(try index(s.statements.items.len), .unreachable_, o, false);
         const r: g.Range = .{ .start = base, .len = (try index(s.targets.items.len)) - base };
-        s.blocks.items[0] = .{ .origin = o, .statements = .{}, .terminator = .{ .switch_int = .{ .value = .{ .copy = s.slots[0] }, .ty = state_ty, .targets = r, .otherwise = trap } } };
+        s.blocks.items[0] = .{ .origin = o, .statements = .{}, .terminator = .{ .switch_int = .{ .value = .{ .copy = s.state }, .ty = state_ty, .targets = r, .otherwise = trap } } };
     }
 };
 
@@ -295,86 +346,71 @@ fn checkCancellation(a: A, b: *const g.Body) !void {
 
 pub const Pair = struct { resume_body: g.Body, drop_body: g.Body };
 
-/// The cancellation entry takes only the frame, returning false on success.
-/// Before the first resume it drops the captures when `owned`; later suspensions
-/// use the checked graph's explicit on_drop targets.
-pub fn pair(a: A, ts: ty.Types, b: *const g.Body, owned: bool) !Pair {
-    return buildPair(a, ts, b, .inferred, owned);
-}
-
-pub fn generator(a: A, ts: ty.Types, b: *const g.Body, payload: T, owned: bool) !Pair {
-    return buildPair(a, ts, b, .{ .generator = payload }, owned);
-}
-
-pub fn future(a: A, ts: ty.Types, b: *const g.Body, owned: bool) !Pair {
-    if (b.args == 0 or b.args >= b.locals.len) return error.GapTaskContextType;
-    const ctx = ts.get(b.locals[b.args].ty);
-    if (ctx != .ref or ctx.ref.mutability != .mut) return error.GapTaskContextType;
-    return buildPair(a, ts, b, .task, owned);
-}
-
-const Protocol = union(enum) { inferred, generator: T, task };
-
-fn buildPair(a: A, ts: ty.Types, b: *const g.Body, protocol: Protocol, owned: bool) !Pair {
-    try validate(b);
-    try checkCancellation(a, b);
-    return .{ .resume_body = try lower(a, ts, b, .resume_, protocol, false), .drop_body = try lower(a, ts, b, .cancel, protocol, owned) };
-}
-
-pub fn transform(a: A, ts: ty.Types, b: *const g.Body) !g.Body {
-    return lower(a, ts, b, .standalone, .inferred, false);
-}
-
-fn lower(a: A, ts: ty.Types, b: *const g.Body, mode: enum { standalone, resume_, cancel }, protocol: Protocol, owned: bool) !g.Body {
+/// `b` is the body of the coroutine `self`, its drops in place. `owned`: what it captured owes a drop.
+pub fn machine(a: A, ts: ty.Types, b: *const g.Body, self: T, answer: Answer, owned: bool) !Pair {
     if (b.phase != .checked) return error.ExpectedCheckedCoroutine;
     try validate(b);
+    try checkCancellation(a, b);
     if (b.spread) return error.GapCoroutineSpread;
-    if (b.blocks.len >= std.math.maxInt(u32) - 4 or b.locals.len >= std.math.maxInt(u32) - 2) return error.CoroutineTooLarge;
-    const task = protocol == .task;
-    var input: ?T = switch (protocol) {
-        .inferred => null,
-        .generator => T.unit,
-        .task => b.locals[b.args].ty,
-    };
-    var output: ?T = switch (protocol) {
-        .inferred => null,
-        .generator => |payload| payload,
-        .task => T.unit,
-    };
-    for (b.blocks) |block| {
-        if (block.terminator != .yield) continue;
+    if (b.args != @as(u32, if (answer.context == null) 1 else 2) or b.locals.len <= b.args) return error.InvalidArguments;
+    if (b.blocks.len >= std.math.maxInt(u32) - 4 or b.locals.len >= std.math.maxInt(u32) - 4) return error.CoroutineTooLarge;
+    var states: u32 = fixed;
+    for (b.blocks) |block| if (block.terminator == .yield) {
         const y = block.terminator.yield;
-        if (mode == .standalone and y.on_drop != null) return error.GapCoroutineCancellation;
-        const arg = try payloadType(ts, b, y.resume_arg);
-        const payload = switch (y.value) {
-            .constant => |x| x.ty,
-            .copy, .move => |p| try payloadType(ts, b, p),
-        };
-        if (input != null and (input.? != arg or output.? != payload)) return error.InconsistentSuspensionType;
-        input = arg;
-        output = payload;
-    }
-    const arg = input orelse return error.MissingSuspension;
-    if (!task and arg != T.unit and ts.tag(arg) != .prim) return error.GapCoroutineResumeDrop;
+        states += 1;
+        if (answer.context) |context| {
+            if (y.resume_arg.path.len != 0 or @backingInt(y.resume_arg.local) != b.args or b.locals[b.args].ty != context) return error.InconsistentSuspensionType;
+        } else if (try g.placeType(ts, b.locals, b.projections, y.resume_arg) != T.unit) return error.GapCoroutineResumeDrop;
+    };
+    var kept = try @import("../held.zig").across(a, b);
+    kept.set(captured);
+    // A borrow of the context itself would outlive the call that passed it.
+    if (answer.context != null and kept.isSet(b.args)) return error.GapCoroutineContext;
+    var fields: List(ty.Arg) = .empty;
+    try fields.appendSlice(a, &.{ .of(.ty, state_ty), .of(.ty, b.locals[captured].ty) });
+    for (b.locals, 0..) |info, i| if (i != captured and kept.isSet(i)) try fields.append(a, .of(.ty, info.ty));
+    const shape: g.Frame = .{ .fields = try ts.list(fields.items), .states = states, .entry = .resume_ };
+    return .{
+        .resume_body = try lower(a, ts, b, self, answer, shape, &kept, owned),
+        .drop_body = try lower(a, ts, b, self, null, .{ .fields = shape.fields, .states = states, .entry = .drop }, &kept, owned),
+    };
+}
+
+fn lower(a: A, ts: ty.Types, b: *const g.Body, self: T, answer: ?Answer, shape: g.Frame, kept: *const std.DynamicBitSetUnmanaged, owned: bool) !g.Body {
     const o = b.blocks[0].origin;
-    const slots = try a.alloc(g.Place, b.locals.len + 2);
-    var s = Machine{ .a = a, .ts = ts, .b = b, .slots = slots, .operands = try a.dupe(g.Operand, b.operands), .origin = o };
-    const fields = try a.alloc(ty.Arg, slots.len);
-    for (slots, fields, 0..) |*slot, *f, i| {
-        const t = if (i == 0) state_ty else if (i + 1 == slots.len) output.? else b.locals[i - 1].ty;
-        f.* = .of(.ty, t);
-        slot.* = try s.field(i, t);
+    const homes = try a.alloc(Home, b.locals.len);
+    const indices = try a.alloc(g.Local, b.locals.len);
+    var s = Machine{ .a = a, .ts = ts, .b = b, .homes = homes, .state = undefined, .path = if (answer) |x| x.path else &.{.deref}, .indices = indices, .answer = answer, .origin = o };
+    try s.operands.appendSlice(a, b.operands);
+    s.state = try s.field(0, state_ty);
+    try s.locals.append(a, .{ .ty = if (answer) |x| x.ty else .unit, .mutable = true, .origin = o });
+    const by = if (answer) |x| x.receiver else try ts.make(.{ .ref = .{ .region = .re_erased, .mutability = .mut, .ty = self } });
+    try s.locals.append(a, .{ .ty = by, .mutable = false, .origin = o });
+    const context: usize = if (b.args == 2) b.args else 0;
+    if (answer != null and context != 0) try s.locals.append(a, .{ .ty = b.locals[context].ty, .mutable = false, .origin = o });
+    const args: u32 = @intCast(s.locals.items.len - 1);
+    @memset(indices, .ret);
+    for (b.projections) |step| if (step == .index) {
+        const l = @backingInt(step.index);
+        if (!kept.isSet(l) or indices[l] != .ret) continue;
+        indices[l] = @fromBackingInt(try index(s.locals.items.len));
+        try s.locals.append(a, .{ .ty = .usize, .mutable = true, .origin = o });
+    };
+    var owing: u32 = std.math.maxInt(u32);
+    var next: usize = 2;
+    for (b.locals, homes, 0..) |info, *home, i| {
+        if (i == b.owing) owing = try index(s.locals.items.len);
+        home.* = if (i == captured) .{ .frame = try s.field(1, info.ty) } else if (kept.isSet(i)) slot: {
+            next += 1;
+            break :slot .{ .frame = try s.field(next - 1, info.ty) };
+        } else if (i == context and i != 0 and answer != null) .{ .local = @fromBackingInt(2) } else own: {
+            try s.locals.append(a, info);
+            break :own .{ .local = @fromBackingInt(try index(s.locals.items.len - 1)) };
+        };
     }
-    const storage = try ts.make(.{ .tuple = .{ .elems = try ts.list(fields) } });
-    const ptr = try ts.make(.{ .ref = .{ .region = .re_erased, .mutability = .mut, .ty = storage } });
-    try s.locals.appendSlice(a, &.{
-        .{ .ty = .bool, .mutable = true, .origin = o },
-        .{ .ty = ptr, .mutable = false, .origin = o },
-        .{ .ty = arg, .mutable = false, .origin = o },
-    });
     for (b.targets) |x| try s.targets.append(a, .{ .block = relocated(x.block), .value = x.value });
     _ = try s.blocks.addOne(a);
-    var n: u32 = 3;
+    var n: u32 = fixed;
     for (b.blocks) |block| {
         const start = try index(s.statements.items.len);
         const r = block.statements;
@@ -383,90 +419,19 @@ fn lower(a: A, ts: ty.Types, b: *const g.Body, mode: enum { standalone, resume_,
         if (block.terminator == .yield) n += 1;
         _ = try s.finish(start, t, block.origin, block.cleanup);
     }
-    if (mode == .cancel) try s.cancel(owned) else try s.dispatch(task);
+    if (answer == null) try s.cancel(owned) else try s.dispatch();
     var out = b.*;
     out.phase = .lowered;
-    out.args = if (mode == .cancel) 1 else 2;
+    out.frame = shape;
+    out.args = args;
     out.locals = s.locals.items;
-    // The flags of its drops are fields of the frame now.
-    out.owing = std.math.maxInt(u32);
+    out.owing = owing;
     out.blocks = s.blocks.items;
     out.statements = s.statements.items;
     out.statement_origins = s.origins.items;
     out.projections = s.projections.items;
-    out.operands = s.operands;
+    out.operands = s.operands.items;
     out.targets = s.targets.items;
     try validate(&out);
     return out;
-}
-
-test "rust.flow coroutine frame transfers yields, resume arguments, completion and poison" {
-    const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const ts = ty.Types{ .global = try a.create(ty.Global) };
-    try ts.global.init(a);
-    const o: Origin = .{ .place = .{ .buffer = @fromBackingInt(0), .node = .none }, .token = @fromBackingInt(0) };
-    const x = g.Place.of(@fromBackingInt(1));
-    var blocks = [_]g.BlockInfo{
-        .{ .origin = o, .statements = .{}, .terminator = .{ .yield = .{ .value = .{ .copy = x }, .resume_at = @fromBackingInt(1), .resume_arg = x, .on_drop = null } } },
-        .{ .origin = o, .statements = .{ .len = 1 }, .terminator = .return_ },
-    };
-    const b: g.Body = .{
-        .phase = .checked,
-        .owner = .fromRaw(1),
-        .args = 1,
-        .locals = &.{ .{ .ty = .i32, .mutable = true, .origin = o }, .{ .ty = .i32, .mutable = true, .origin = o } },
-        .blocks = &blocks,
-        .statements = &.{.{ .assign = .{ .place = .of(.ret), .value = .{ .use = .{ .copy = x } } } }},
-        .statement_origins = &.{o},
-        .projections = &.{},
-        .operands = &.{},
-        .targets = &.{},
-        .promoted = &.{},
-        .asms = &.{},
-        .annotations = &.{},
-    };
-    const out = try transform(a, ts, &b);
-    try t.expectEqual(g.Phase.lowered, out.phase);
-    try t.expectEqual(2, out.args);
-    const storage = ts.get(out.locals[1].ty).ref.ty;
-    const fields = ts.items(ts.get(storage).tuple.elems);
-    try t.expectEqual(4, fields.len);
-    try t.expectEqual(state_ty, fields[0].term());
-    const sw = out.blocks[0].terminator.switch_int;
-    try t.expectEqual(4, sw.targets.len);
-    const entries = out.targets[sw.targets.start..][0..sw.targets.len];
-    const first = out.blocks[@backingInt(entries[0].block)];
-    try t.expectEqual(2, ts.get(out.statements[first.statements.start].assign.value.use.constant.value.term).ct_int.w0);
-    const suspended = out.blocks[@backingInt(first.terminator.goto)];
-    try t.expect(suspended.terminator == .return_);
-    const save = out.statements[suspended.statements.start..][0..suspended.statements.len];
-    try t.expectEqual(3, out.projection(save[0].assign.place)[1].field.index);
-    try t.expectEqual(2, out.projection(save[0].assign.value.use.copy)[1].field.index);
-    try t.expectEqual(3, ts.get(save[1].assign.value.use.constant.value.term).ct_int.w0);
-    try t.expectEqual(1, ts.get(save[2].assign.value.use.constant.value.term).ct_int.w0);
-    const resume_block = out.blocks[@backingInt(entries[3].block)];
-    const load = out.statements[resume_block.statements.start + 1].assign;
-    try t.expectEqual(resume_input, load.value.use.move.local);
-    try t.expectEqual(2, out.projection(load.place)[1].field.index);
-    const done = out.blocks[@backingInt(resume_block.terminator.goto)];
-    const finish = out.statements[done.statements.start..][0..done.statements.len];
-    try t.expectEqual(1, out.projection(finish[0].assign.place)[1].field.index);
-    try t.expectEqual(1, ts.get(finish[1].assign.value.use.constant.value.term).ct_int.w0);
-    try t.expectEqual(0, ts.get(finish[2].assign.value.use.constant.value.term).ct_int.w0);
-    try t.expect(out.blocks[@backingInt(entries[1].block)].terminator.assert.message == .resumed_after_return);
-    try t.expect(out.blocks[@backingInt(entries[2].block)].terminator.assert.message == .resumed_after_panic);
-    blocks[0].terminator.yield.on_drop = .entry;
-    try t.expectError(error.SuspendingCancellation, pair(a, ts, &b, false));
-    blocks[0].terminator.yield.on_drop = @fromBackingInt(1);
-    try t.expectError(error.GapCoroutineCancellation, transform(a, ts, &b));
-    const both = try pair(a, ts, &b, false);
-    const drop = both.drop_body;
-    try t.expectEqual(1, drop.args);
-    try t.expectEqual(out.locals[1].ty, drop.locals[1].ty);
-    const dispatch = drop.blocks[0].terminator.switch_int;
-    const cancel = drop.targets[dispatch.targets.start + 3].block;
-    try t.expectEqual(2, @backingInt(drop.blocks[@backingInt(cancel)].terminator.goto));
 }

@@ -249,7 +249,7 @@ pub fn compileFunction(
                         .compiler => {},
                         // All threads of one program are in the inner shareable domain.
                         .full => try code.append(allocator, (ssa.Barrier{ .kind = .dmb, .option = 11 }).aarch64().?),
-                        .dmb, .dsb, .isb, .hint, .pause, .lfence, .mfence, .sfence => try code.append(allocator, fence.aarch64() orelse return error.UnsupportedOp),
+                        .dmb, .dsb, .isb, .hint, .pause, .lfence, .mfence, .sfence, .breakpoint => try code.append(allocator, fence.aarch64() orelse return error.UnsupportedOp),
                     }
                 },
                 .atomic_load, .atomic_store => {

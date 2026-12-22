@@ -428,7 +428,7 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
             const args = try calls.freshArgs(c, d);
             return reference(c.ts, try c.ts.make(.{ .adt = .{ .def = d, .args = args } }), .mut);
         },
-        .yield_, .inline_for, .downcast, .zero_sized => return error.BodyExpressionDispatch,
+        .yield_, .suspend_, .inline_for, .downcast, .zero_sized => return error.BodyExpressionDispatch,
         .closure => return error.BodyExpressionDispatch,
         .repeat => |x| {
             const place_ = c.q.row(x.len).place;
@@ -597,25 +597,12 @@ pub fn validate(c: anytype) !void {
             .cast => |x| {
                 const a = c.expr_ty[@backingInt(x.value)];
                 const b = c.expr_ty[i];
+                if (a == b or @TypeOf(c.*).coerces(c.ts.get(b))) continue;
                 const from = castClass(c.ts, a);
                 const to = castClass(c.ts, b);
-                if (a == b) continue;
                 if (from == .other or to == .other) {
                     const left = c.ts.get(a);
                     const right = c.ts.get(b);
-                    // Explicit coercions were checked before writeback, while
-                    // the target could still constrain generic arguments.
-                    if (c.adjust_at[@backingInt(x.value) + 1] != 0 and
-                        (right == .fn_ptr or (left == .adt and right == .adt and left.adt.def == right.adt.def))) continue;
-                    if (left == .ref and right == .ref) {
-                        _ = coerce(c, x.value, a, b) catch |err| {
-                            if (err == error.Reported and c.failure.?.code == .mismatched_types)
-                                return c.fault(e, .non_primitive_cast, a, b);
-                            return err;
-                        };
-                        try calls.solve(c, true);
-                        continue;
-                    }
                     if (left == .fn_def and (integer(to) or right == .ptr)) {
                         if (right == .ptr and !try knownThin(c, right.ptr.ty)) return c.fault(e, .invalid_cast, a, b);
                         try c.adjust(x.value, .reify_fn, try calls.pointer(c, left.fn_def.def, left.fn_def.args));
@@ -638,8 +625,11 @@ pub fn validate(c: anytype) !void {
                         }
                     }
                     if (try pointerCast(c, a, b)) {
-                        if (left == .ref and right == .ptr and left.ref.ty != right.ptr.ty)
-                            try c.adjust(x.value, .array_to_ptr, b);
+                        // `&mut [T; 2] as *mut T` lends the array as a pointer first.
+                        if (left == .ref and right == .ptr and left.ref.ty != right.ptr.ty) {
+                            try c.adjust(x.value, .{ .deref = null }, left.ref.ty);
+                            try c.adjust(x.value, .{ .borrow_raw = right.ptr.mutability }, try pointer(c.ts, left.ref.ty, right.ptr.mutability));
+                        }
                         continue;
                     }
                     if (left == .ref and (integer(to) or right == .ptr)) return c.fault(e, .invalid_cast, a, b);

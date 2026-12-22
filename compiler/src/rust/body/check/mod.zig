@@ -255,7 +255,7 @@ pub fn Context(comptime Q: type) type {
             for (c.late_casts.items) |x| {
                 const from = c.table.shallow(x.source);
                 const to = c.table.shallow(x.target);
-                if (coerces(c.ts.get(to))) _ = try ops.coerce(c, x.value, from, to);
+                if (coerces(c.ts.get(to))) _ = try castInto(c, x.value, from, to);
             }
             for (c.nested.items) |child| {
                 c.lend(child);
@@ -267,11 +267,21 @@ pub fn Context(comptime Q: type) type {
             }
         }
         /// Whether a cast to this type is always a coercion: `x.as_ref() as &str` says what `as_ref` gives.
-        fn coerces(to: ty.Kind) bool {
+        /// Such a cast is coerced once, where it is checked or in `lateCasts`; the end judges only the others.
+        pub fn coerces(to: ty.Kind) bool {
             return switch (to) {
                 .ref, .fn_ptr, .adt, .array, .tuple, .param => true,
                 .alias => |a| a.kind == .projection,
                 else => false,
+            };
+        }
+
+        fn castInto(c: *C, value: E, from: T, to: T) anyerror!T {
+            return ops.coerce(c, value, from, to) catch |err| {
+                if (c.failure) |*f| if (f.code == .mismatched_types) {
+                    f.code = .non_primitive_cast;
+                };
+                return err;
             };
         }
 
@@ -508,13 +518,8 @@ pub fn Context(comptime Q: type) type {
         fn infer(c: *C, e: E, expected: ?T) anyerror!T {
             const i = @backingInt(e);
             switch (c.b.exprs[i]) {
-                .yield_ => |x| {
-                    if (x == .none and c.depth >= 2) {
-                        const parent = c.b.exprs[@backingInt(c.stack[c.depth - 2])];
-                        if (parent == .match and parent.match.source == .await_) return .unit;
-                    }
-                    return @import("coroutine.zig").yieldValue(c, e, x);
-                },
+                .yield_ => |x| return @import("coroutine.zig").yieldValue(c, e, x),
+                .suspend_ => return .unit,
                 .closure => |x| return @import("closure.zig").infer(c, e, x, expected),
                 .local => |l| {
                     if (c.lambda.scope) |closure| try closure.use(c, l, e);
@@ -530,13 +535,7 @@ pub fn Context(comptime Q: type) type {
                 .cast => |x| {
                     const target = try c.written(x.ty, .{ .expr = e });
                     if (coerces(c.ts.get(try calls.known(c, target)))) {
-                        const value = try c.hinted(x.value, target);
-                        return ops.coerce(c, x.value, value, target) catch |err| {
-                            if (c.failure) |*f| if (f.code == .mismatched_types) {
-                                f.code = .non_primitive_cast;
-                            };
-                            return err;
-                        };
+                        return castInto(c, x.value, try c.hinted(x.value, target), target);
                     }
                     const source = try c.expr(x.value, null);
                     const left = c.ts.get(c.table.shallow(source));

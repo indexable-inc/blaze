@@ -167,7 +167,12 @@ fn capture(c: anytype, s: *Scope, x: *const h.Closure, out: *t.Closure) anyerror
             continue;
         }
         const last = s.chain.items[use.start];
-        for (0..if (s.derefs.get(last)) |d| d.n else 0) |_| {
+        // What a cast does to its operand is settled after the body, but `r as *mut T` always borrows from `*r`.
+        const lent: ?ty.Mutability = if (use.parent != null and c.b.exprs[@backingInt(use.parent.?)] == .cast and !s.borrows.contains(last) and !called and c.ts.tag(base) == .ref) switch (c.ts.get(c.table.shallow(c.expr_ty[@backingInt(use.parent.?)]))) {
+            inline .ptr, .ref => |to| to.mutability,
+            else => null,
+        } else null;
+        for (0..if (lent != null) 1 else if (s.derefs.get(last)) |d| d.n else 0) |_| {
             // A pointer is followed, not borrowed, and no place behind it is captured.
             if (c.ts.tag(base) == .ptr) indirect = true;
             if (c.ts.tag(base) != .ref) break;
@@ -186,7 +191,7 @@ fn capture(c: anytype, s: *Scope, x: *const h.Closure, out: *t.Closure) anyerror
                 continue;
             }
         }
-        var borrow = s.borrows.get(last);
+        var borrow = lent orelse s.borrows.get(last);
         if (use.parent) |parent| switch (c.b.exprs[@backingInt(parent)]) {
             inline .assign, .assign_op => |op| if (op.lhs == last) {
                 borrow = .mut;

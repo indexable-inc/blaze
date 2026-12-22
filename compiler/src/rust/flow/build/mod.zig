@@ -48,6 +48,8 @@ const Builder = struct {
     /// `.look` leaves a value that a binding moves where it is, and `.take` binds only those.
     binding: enum { all, look, take } = .all,
     looks: @import("../../map.zig").Map(hir.Local, P) = .empty,
+    /// The alternative of a `|` that a guard runs for.
+    chosen: @import("../../map.zig").Map(hir.Pat, hir.Pat) = .empty,
     labels: []?Label,
     locals: List(g.LocalInfo) = .empty,
     blocks: List(g.BlockInfo) = .empty,
@@ -148,7 +150,7 @@ const Builder = struct {
         if (n == 0 or s.cleanup.items.len == 0) return .resume_;
         return if (s.cleanup.items[@backingInt(s.active.items[n - 1])]) |b| .{ .cleanup = b } else .resume_;
     }
-    fn activate(s: *Builder, l: g.Local, o: O) !void {
+    pub fn activate(s: *Builder, l: g.Local, o: O) !void {
         if (s.facts.behavior.count() != 0) {
             var whole = [_]teardown.Part{.{ .place = .of(l) }};
             var parts = try teardown.parts(s, l);
@@ -333,7 +335,7 @@ const Builder = struct {
                 try s.assertion(.{ .copy = valid }, true, .{ .bounds = .{ .index = at, .len = len } }, o);
                 return s.project(root, .{ .index = index.local });
             },
-            .lit, .binary, .assign, .assign_op, .assign_pat, .borrow, .cast, .call, .method, .if_, .let_, .match, .loop, .block, .const_block, .break_, .continue_, .return_, .become_, .yield_, .closure, .tuple, .array, .repeat, .struct_, .offset_of, .format, .asm_, .use_temp, .pin_mut, .task_context, .zero_sized, .err => return error.GapTemporaryPlace,
+            .lit, .binary, .assign, .assign_op, .assign_pat, .borrow, .cast, .call, .method, .if_, .let_, .match, .loop, .block, .const_block, .break_, .continue_, .return_, .become_, .yield_, .suspend_, .closure, .tuple, .array, .repeat, .struct_, .offset_of, .format, .asm_, .use_temp, .pin_mut, .task_context, .zero_sized, .err => return error.GapTemporaryPlace,
             .inline_for, .member => return error.GapMemberLoop,
         }
     }
@@ -746,8 +748,8 @@ const Builder = struct {
                 s.start(try s.block());
             },
             .closure => try closures.emit(s, i, t, d, o),
-            .yield_ => |value| {
-                const payload = if (value.unwrap()) |x| try s.operand(x) else unit;
+            .yield_, .suspend_ => {
+                const payload = if (s.h.exprs[i] == .yield_) if (s.h.exprs[i].yield_.unwrap()) |x| try s.operand(x) else unit else unit;
                 const next = try s.block();
                 const dropped: ?g.Block = for (s.active.items) |l| {
                     if (s.drops(l)) break try s.block();
@@ -841,31 +843,28 @@ pub fn inner(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, outp
     if (env) |capture| _ = try s.local(capture.ty, false, .empty, o);
     for (h.params) |p| {
         const i = @backingInt(p);
-        switch (h.pats[i]) {
-            .bind => |b| {
-                if (b.sub != .none or t.pat_mode[i] != .move or t.pat_derefs[i].len != 0) return error.GapParameterPattern;
-                const l = @backingInt(b.local);
-                const into = try s.local(t.local_ty[l], b.mode.is_mut, h.locals[l].name, h.pat_origins[i]);
-                s.map[l] = into;
-                // Of a closure only: what a function's inputs say is in its signature.
-                try s.ascribe(p, .of(into), h.pat_origins[i]);
-            },
-            .wild, .tuple, .ref, .tuple_struct, .struct_, .slice, .path => {
-                const into = try s.local(if (t.pat_derefs[i].len != 0) t.pat_derefs[i][0] else t.pat_ty[i], true, .empty, h.pat_origins[i]);
-                try s.ascribe(p, .of(into), h.pat_origins[i]);
-            },
-            else => return error.GapParameterPattern,
+        if (s.simple(p)) {
+            const b = h.pats[i].bind;
+            const l = @backingInt(b.local);
+            const into = try s.local(t.local_ty[l], b.mode.is_mut, h.locals[l].name, h.pat_origins[i]);
+            s.map[l] = into;
+            // Of a closure only: what a function's inputs say is in its signature.
+            try s.ascribe(p, .of(into), h.pat_origins[i]);
+            continue;
         }
+        const into = try s.local(if (t.pat_derefs[i].len != 0) t.pat_derefs[i][0] else t.pat_ty[i], true, .empty, h.pat_origins[i]);
+        try s.ascribe(p, .of(into), h.pat_origins[i]);
     }
     if (facts.context) |ctx| s.context = try s.local(ctx, true, .empty, o);
     for (1..h.params.len + 1 + offset) |i| {
         const l: g.Local = @fromBackingInt(@as(u32, @intCast(i)));
         if (s.drops(l) or (try teardown.parts(&s, l)).len != 0) try s.activate(l, s.locals.items[i].origin);
-    }
-    for (h.params, 1 + offset..) |p, i| {
+        if (i <= offset) continue;
+        // What a pattern binds ends after the arguments that follow, and before its own.
+        const p = h.params[i - 1 - offset];
         const j = @backingInt(p);
-        const at: g.Place = .of(@fromBackingInt(@as(u32, @intCast(i))));
-        if (h.pats[j] != .bind and h.pats[j] != .wild) try s.bind(p, try s.read(s.locals.items[i].ty, at), h.pat_origins[j]);
+        if (h.pats[j] == .wild or s.simple(p)) continue;
+        try s.bind(p, try s.read(s.locals.items[i].ty, .of(l)), h.pat_origins[j]);
     }
     if (env) |capture| if (capture.binds) for (capture.record.captures, 0..) |cap, i| {
         const from = h.locals[@backingInt(cap.local)];

@@ -2,6 +2,12 @@ const std = @import("std");
 const graph = @import("../flow/graph.zig");
 const ty = @import("../types/ty.zig");
 
+/// Zig's own x86-64 generator reads the f16 of Apple's `__truncdfhf2` from the wrong register. The way through f128 rounds once.
+pub fn cast(comptime To: type, x: anytype) To {
+    if (To == f16 and @TypeOf(x) == f64 and @import("builtin").zig_backend == .stage2_x86_64) return @floatCast(@as(f128, x));
+    return @floatCast(x);
+}
+
 pub const Float = enum {
     half,
     single,
@@ -55,7 +61,7 @@ pub const Float = enum {
         if (self == to) return bits;
         return switch (self) {
             inline else => |f| switch (to) {
-                inline else => |d| encode(@as(d.Of(), @floatCast(decode(f.Of(), bits)))),
+                inline else => |d| encode(cast(d.Of(), decode(f.Of(), bits))),
             },
         };
     }
