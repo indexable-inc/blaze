@@ -42,7 +42,7 @@ const Run = struct {
             try out.print(a, "{t} {s} {s} {s} {any} {d}\n", .{ f.cause, f.reason, f.left, f.right, f.certain, if (at) |x| x.offset else 0 });
         }
         var bodies: std.ArrayList(u8) = .empty;
-        for (past.bodies) |d| if (c.row(d).parent != Def.none) try bodies.print(a, "{s}{s}", .{ if (bodies.items.len == 0) "" else " ", try path(mem, &db, d) });
+        for (past.bodies) |d| if (c.column(d, .parent) != Def.none) try bodies.print(a, "{s}{s}", .{ if (bodies.items.len == 0) "" else " ", try path(mem, &db, d) });
         if (past.left) |x| past.left = try a.dupe(u8, x);
         past.bodies = &.{};
         return .{ .total = found.bodies, .status = found.status(), .report = out.items, .past = past, .bodies = bodies.items };
@@ -52,7 +52,7 @@ const Run = struct {
         const row = c.row(d);
         const own = if (row.name == .empty) @tagName(row.kind) else c.symbols.get(row.name);
         const up = row.parent;
-        return if (c.row(up).parent == Def.none) own else std.fmt.allocPrint(a, "{s}.{s}", .{ try path(a, db, up), own });
+        return if (c.column(up, .parent) == Def.none) own else std.fmt.allocPrint(a, "{s}.{s}", .{ try path(a, db, up), own });
     }
     /// What the next check starts from.
     fn left(r: *const Run, a: A, before: []align(16) const u8) ![]align(16) const u8 {
@@ -153,6 +153,24 @@ test "rust.reuse the order of two impls is read" {
 }
 
 // Which question meets a refused item first is chance, and a check that keeps its reads repeats the reason to all.
+// One lane checks all bodies, so each but the first takes the impl that ends a value from what the solver remembers.
+test "rust.reuse a body reads the impl that was selected for another one" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ends = "impl Drop for Full { fn drop(&mut self) {} }\n";
+    const all = program ++ "struct Full { a: i32 }\n" ++ ends ++ "fn one(x: Full) {}\nfn two(x: Full) {}\nfn three(x: Wide<Full>) {}\nfn four(x: Wide<Full>) {}\n";
+    const before = try (try Run.of(a, all, &.{})).left(a, &.{});
+    for ([_]S{ "", ends ++ ends, "impl Drop for Full { fn drop(&mut self) { let x = 1; } }\n" }) |now| {
+        const source = try std.mem.replaceOwned(u8, a, all, ends, now);
+        const whole: Run = try .of(a, source, null);
+        const again: Run = try .of(a, source, before);
+        try t.expectEqualStrings(whole.report, again.report);
+        if (now.len <= ends.len) try t.expect(std.mem.find(u8, again.bodies, "one two three four") != null);
+    }
+}
+
 test "rust.reuse a definition that uses a refused item says so once in every check" {
     const t = std.testing;
     var arena: std.heap.ArenaAllocator = .init(t.allocator);

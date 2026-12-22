@@ -90,6 +90,7 @@ test "rust.flow coroutine bodies obey the borrow checker across suspensions" {
         .{ "fn f(d:V) {let e; {let n=0u8; e=async {look(&n); tick().await;};} use_(e)}", 597 },
         .{ "fn f<'a>(x:&'a u8)->impl Future<Output=&'a u8>+'a {async move {tick().await; x}}", 0 },
         .{ "fn f<'a>(x:&'a u8,y:&u8)->impl Future<Output=&'a u8> {async move {tick().await; y}}", 1 },
+        .{ "fn f<'s,'p,E:Ep<'s>>(i:&mut Ir<'s,'p,E>) {let e=async {go(i); tick().await;};} trait Ep<'a>{type E:'a;} struct Ir<'s,'p,E:Ep<'s>>(&'p mut E::E,&'s u8); fn go<'s,'p,E:Ep<'s>>(i:&mut Ir<'s,'p,E>){}", 0 },
         .{ "async fn f<'a>(x:&'a u8,y:&u8)->&'a u8 {tick().await; y}", 1 },
         .{ "async fn f<'a>(x:&'a u8,y:&u8)->&'a u8 {tick().await; let z:&'a u8=x; z}", 0 },
         .{ "async fn f(d:V)->&'static u8 {let n=1u8; tick().await; &n}", 515 },
@@ -350,4 +351,56 @@ test "rust.flow coroutine of an async closure borrows from it what the closure o
         .{ {}, "fn f(i:V) {calls(async move||{look(&i);})}" ++ tasks ++ calls, 0 },
         .{ {}, "fn f(mut i:i32) {calls_mut(async||{i=1;})}" ++ tasks ++ calls, 0 },
     });
+}
+
+test "rust.flow a coroutine that holds itself has no size" {
+    const more =
+        \\ struct Bx<T:?S>(*const T); impl<T:Future+?S> Future for Bx<T>{type Output=T::Output; fn poll(s:Pin<&mut Self>,c:&mut Cx<'_>)->Poll<T::Output>{loop{}}}
+        \\ struct Hold<F>(F); impl<F:Future> Future for Hold<F>{type Output=F::Output; fn poll(s:Pin<&mut Self>,c:&mut Cx<'_>)->Poll<F::Output>{loop{}}}
+        \\ async fn other(){f().await} async fn leaf(){tick().await}
+        \\ trait Fst{type Two:Snd; async fn first(self)->Self::Two;} trait Snd{async fn second(self);} struct Aa; struct Bb;
+        \\ impl Fst for Aa{type Two=Aa; async fn first(self)->Aa{Aa}} impl<C:Fst> Snd for C{async fn second(self){self.first().await.second().await;}}
+        \\ impl Fst for Bb{type Two=u8; async fn first(self)->u8{1}} impl Snd for u8{async fn second(self){tick().await}}
+        \\ trait Walk{async fn walk(&self);} impl Walk for u8{async fn walk(&self){tick().await}} impl<T:Walk> Walk for (T,){async fn walk(&self){self.0.walk().await}}
+    ;
+    // What rustc 1.102 says of each, in edition 2024.
+    try @import("../flow.zig").sources(false, [_]struct { []const u8, u16 }{
+        .{ "async fn f(){f().await}" ++ tasks ++ more, 733 },
+        .{ "async fn f(){other().await}" ++ tasks ++ more, 733 },
+        .{ "async fn f(){Hold(f()).await}" ++ tasks ++ more, 733 },
+        .{ "async fn f(){let x=(f(),1u8); tick().await; use_(x)}" ++ tasks ++ more, 733 },
+        .{ "fn f()->impl Future<Output=()> {async {f().await}}" ++ tasks ++ more, 733 },
+        .{ "async fn f(){let g=async {f().await}; g.await}" ++ tasks ++ more, 733 },
+        .{ "fn f(){let x=async {Aa.first().await.second().await;}; use_(x)}" ++ tasks ++ more, 733 },
+        .{ "fn f(){let x=async {Bb.first().await.second().await;}; use_(x)}" ++ tasks ++ more, 0 },
+        .{ "async fn f(){((1u8,),).walk().await}" ++ tasks ++ more, 0 },
+        .{ "async fn f(){Bx(&f() as *const _).await}" ++ tasks ++ more, 733 },
+        .{ "async fn f(){let x=b(f()); x.await} fn b<T>(x:T)->Bx<T>{loop{}}" ++ tasks ++ more, 0 },
+        .{ "async fn f(){use_(f()); leaf().await}" ++ tasks ++ more, 0 },
+        .{ "async fn f(){leaf().await; leaf().await}" ++ tasks ++ more, 0 },
+    });
+}
+
+test "rust.flow a coroutine that holds itself through another crate's has no size" {
+    const dep =
+        \\ #[lang="sized"] pub trait S{} #[lang="copy"] pub trait C{} impl<T:?S> C for &T{} #[lang="drop"] pub trait D{fn release(&mut self);}
+        \\ #[lang="drop_glue"] fn glue<T:?S>(x:&mut T){} #[lang="unpin"] pub auto trait Un{} #[lang="freeze"] pub auto trait Fr{}
+        \\ pub enum May<T>{#[lang="Some"] Some(T),#[lang="None"] None}
+        \\ #[lang="pin"] pub struct Pin<P>(P); #[lang="Context"] pub struct Cx<'a>(&'a u8); pub enum Poll<T>{#[lang="Ready"] Ready(T),#[lang="Pending"] Pending}
+        \\ #[lang="future_trait"] pub trait Future{#[lang="future_output"] type Output; #[lang="poll"] fn poll(s:Pin<&mut Self>,c:&mut Cx<'_>)->Poll<Self::Output>;}
+        \\ pub trait Into{type Output; type IntoFuture:Future<Output=Self::Output>; #[lang="into_future"] fn into_future(self)->Self::IntoFuture;}
+        \\ impl<F:Future> Into for F{type Output=F::Output; type IntoFuture=F; fn into_future(self)->F{self}}
+        \\ pub async fn tick(){} pub trait Step{async fn step(self);} pub async fn run<T:Step>(x:T){tick().await; x.step().await}
+    ;
+    const accepts = @import("../solve.zig").acceptsFrom;
+    const step = "async fn f(){run(A).await} use dep::*; struct A; impl Step for A{async fn step(self){";
+    try std.testing.expect(!try accepts(dep, step ++ "run(A).await}}"));
+    try std.testing.expect(try accepts(dep, step ++ "tick().await}}"));
+    // One opaque type in a bound of another, whose value is in the parameters of who asks.
+    const nested = dep ++ " pub trait It{type Item;} pub struct Ref<'a,A,B>(pub &'a A,pub B); pub struct Own<B>(B); impl<B> It for Own<B>{type Item=B;}" ++
+        " pub trait Ad{fn ad(self)->impl Future<Output=impl It<Item=u8>>;} impl<'a,A,B:It<Item=u8>> Ad for Ref<'a,A,B>{fn ad(self)->impl Future<Output=impl It<Item=u8>>{async move{tick().await; self.1}}}" ++
+        " pub async fn all<X:Ad>(x:X){let _y=x.ad().await; tick().await;}";
+    const outer = "async fn f<P,Q,R:It<Item=u8>>(q:Q,r:R){all(Ref(&q,r)).await; run(A).await} use dep::*; struct A; impl Step for A{async fn step(self){";
+    try std.testing.expect(!try accepts(nested, outer ++ "run(A).await}}"));
+    try std.testing.expect(try accepts(nested, outer ++ "tick().await}}"));
 }

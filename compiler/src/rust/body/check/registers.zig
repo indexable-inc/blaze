@@ -29,7 +29,7 @@ pub fn value(c: anytype, t: T) anyerror!Value {
         if (c.q.lang(.maybe_uninit) != adt.def) return error.AssemblyOperandType;
         const inner = c.ts.items(adt.args)[0].term();
         if (c.ts.tag(inner) != .adt) return scalar(c, inner);
-        if (!(try c.q.adt(c.ts.get(inner).adt.def)).repr.simd) return error.AssemblyOperandType;
+        if (!(try c.q.adt(c.ts.field(inner, .adt, .def))).repr.simd) return error.AssemblyOperandType;
         return value(c, inner);
     }
     if (def.repr.scalable) return error.GapScalableVector;

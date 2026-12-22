@@ -31,8 +31,8 @@ pub fn lower(b: anytype, i: I, x: @FieldType(t.Node, "expr_builtin")) Error!h.No
     if (state.offsets.get(place)) |offset| {
         b.buffer = offset.ty.buffer;
         const count = std.math.cast(u32, offset.fields.len) orelse return error.BodyTooLarge;
-        const start = try mod.reserve(u32, b.a, &b.words, count);
-        for (offset.fields, start..) |name, j| b.words.items[j] = @backingInt(name);
+        const start = try mod.reserve(@TypeOf(offset.fields[0]), b.a, &b.field_names, count);
+        @memcpy(b.field_names.items[start..], offset.fields);
         return .{ .offset_of = .{ .ty = try b.tyNode(offset.ty.node), .fields = .{ .start = start, .len = count } } };
     }
     const input = state.inputs.get(.{ .buffer = b.buffer, .token = @backingInt(x.name) }) orelse return error.BuiltinExpression;
@@ -203,7 +203,7 @@ fn Operands(comptime B: type) type {
                 }
                 const p = try b.lookup(i);
                 if (p.res == .def and p.unresolved == 0) {
-                    const kind = b.names.row(p.res.def).kind;
+                    const kind = b.names.column(p.res.def, .kind);
                     if (kind == .const_ or kind == .param_const) return p.res.def;
                 }
             }
@@ -211,7 +211,7 @@ fn Operands(comptime B: type) type {
                 error.MissingDefinition => return error.AssemblyConstant,
                 else => return err,
             };
-            if (b.names.row(d).kind != .anon_const) return error.AssemblyConstant;
+            if (b.names.column(d, .kind) != .anon_const) return error.AssemblyConstant;
             return d;
         }
         pub fn symbol(self: *Self, range: assembly.Range) Error!*const h.Path {

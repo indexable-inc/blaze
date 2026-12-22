@@ -76,10 +76,13 @@ fi
 for rung in names items bodies flow code; do "$ladder" --blockers "$out/ledger" --rung=$rung > "$out/$rung"; done
 # Exit 1 is a program that failed, or an error that stopped the rung before its last line.
 code=0
-"$ladder" src/rust/mono --rung=run "$jobs" > "$out/run" 2>&1 || code=$?
+"$ladder" src/rust/mono --rung=run ${FULL:+--twice} "$jobs" > "$out/run" 2>&1 || code=$?
+# Order can leak in through threads, macros, tables of methods and generics, and these have all of them.
+[ -n "${FULL:-}" ] || "$ladder" src/rust/mono --rung=run --twice --only=virtual.rs,closure.rs,std_threads,rayon,derives "$jobs" > "$out/steady" 2>&1 || { rg -q '^steady: FAILED' "$out/steady" || tail -3 "$out/steady"; worse=1; }
 { echo "run: $(rg -c '^run: .* rustc$' "$out/run" || echo 0) programs as rustc's"; rg '^run: .* FAILED' "$out/run" || true; } | tee -a "$out/score"
-rg '^steady: ' "$out/run" | tee -a "$out/score" || true
-! rg -q '^steady: FAILED' "$out/run" || worse=1
+twice=$out/steady; [ -z "${FULL:-}" ] || twice=$out/run
+rg '^steady: ' "$twice" | tee -a "$out/score" || true
+! rg -q '^steady: FAILED' "$twice" || worse=1
 rg -q '^run: [0-9]+/[0-9]+ programs' "$out/run" || { worse=1; { echo "run stopped with exit $code:"; tail -3 "$out/run"; } | tee -a "$out/score"; }
 if [ -f "$out/before/run" ]; then
     ran() { sed -nE 's/^run: ([^ ]+) .* rustc$/\1/p' "$1" | sort -u; }

@@ -1179,6 +1179,12 @@ fn vectors(name: []const u8, ops: []const []const u8) Error!?u32 {
             try need(if (signed) p.size < 2 or (x and p.size == 2) else x == (p.size == 3));
             return 0x0e002c00 | @as(u32, if (signed) 0 else 0x1000) | @as(u32, @intFromBool(x)) << 30 | element(p.size, p.index) << 16 | @as(u32, s.n) << 5 | r.n;
         }
+        // One lane into a scalar register.
+        if (r.kind == .fp and s.kind == .part and (eql(u8, name, "mov") or eql(u8, name, "dup"))) {
+            const p = s.kind.part;
+            try need(@backingInt(r.kind.fp) == p.size);
+            return 0x5e000400 | element(p.size, p.index) << 16 | @as(u32, s.n) << 5 | r.n;
+        }
         if (r.kind == .part and (eql(u8, name, "mov") or eql(u8, name, "ins"))) {
             const p = r.kind.part;
             if (s.kind == .gp) {

@@ -13,6 +13,7 @@ const hasAttribute = @import("data.zig").hasAttribute;
 const witness = @import("../types/witness.zig");
 const overlap = @import("coherence.zig");
 const methods = @import("methods.zig");
+const unused = @import("unused.zig");
 pub const orphan = overlap.orphan;
 pub const coherence = overlap.coherence;
 const Member = overlap.Member;
@@ -28,7 +29,7 @@ fn required(q: anytype, d: Def) bool {
     };
 }
 
-const Parameters = struct {
+pub const Parameters = struct {
     ts: ty.Types,
     found: []bool,
     inputs: bool = false,
@@ -71,7 +72,7 @@ fn constrained(q: anytype, d: Def, i: *const query.Impl) Error!void {
     const term = if (i.trait) |tr| tr.args else i.self;
     _ = params.visit(term) catch |err| return propagate(q, d, err);
     for (used[g.start..]) |present| if (!present) {
-        try constrainProjections(q, d, i, &params);
+        try constrainProjections(q, d, if (i.trait) |tr| .{ .def = tr.def, .args = tr.args } else null, &params);
         break;
     };
     var loose = false;
@@ -134,7 +135,8 @@ fn result(q: anytype, d: Def) Error!ty.Term {
     return tys[tys.len - 1].term();
 }
 
-fn constrainProjections(q: anytype, d: Def, i: *const query.Impl, output: *Parameters) Error!void {
+/// Marks what the clauses of `d` decide from what is marked. `own` is the trait that an impl is for.
+pub fn constrainProjections(q: anytype, d: Def, own: ?struct { def: Def, args: ty.List }, output: *Parameters) Error!void {
     const Rule = struct { pending: usize, term: ty.Term };
     const a = q.types.allocator();
     const watchers = try a.alloc(std.ArrayList(usize), output.found.len);
@@ -153,7 +155,7 @@ fn constrainProjections(q: anytype, d: Def, i: *const query.Impl, output: *Param
         if (q.types.tag(pred) != .is_projection) continue;
         const p = q.types.get(pred).is_projection;
         // An impl cannot determine its parameters from its own associated type.
-        if (i.trait) |tr| {
+        if (own) |tr| {
             if (p.args == tr.args and q.parent(p.def) == tr.def) continue;
         }
         inputs.seen.clearRetainingCapacity();
@@ -204,7 +206,7 @@ fn checkImpl(q: anytype, d: Def) Error!void {
     }
     if (unsafe_ and !trait.flags.unsafe_) {
         for (q.children(d)) |child| {
-            if (hasAttribute(q, child, "may_dangle")) break;
+            if (hasAttribute(q, child, .may_dangle)) break;
         } else return q.fail(d, "E0199");
     }
     if (!unsafe_ and trait.flags.unsafe_) return q.fail(d, "E0200");
@@ -276,8 +278,11 @@ pub fn wellFormed(q: anytype, d: Def) Error!void {
         .struct_, .union_, .enum_ => {
             try checkData(q, d);
             // Every later question about a type without a size could run forever.
-            try @import("sizes.zig").check(q, d);
+            const sized = @import("sizes.zig").check(q, d);
+            try unused.data(q, d);
+            try sized;
         },
+        .type_alias => try unused.alias(q, d),
         else => {},
     }
     try @import("wf.zig").check(q, d);

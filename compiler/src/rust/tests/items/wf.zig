@@ -54,6 +54,8 @@ test "rust.items a lifetime of a binder that its result names is one that its in
         .{ "type C=for<'a> fn()->Ty<'a>;", "E0581" },
         .{ "type C=for<'a> fn(Ty<'a>)->&'a u8;", "E0581" },
         .{ "fn f(x:&dyn for<'a> N<u8,O=&'a u8>){}", "E0582" },
+        .{ "fn f(x:&dyn N<u8,O=u8,O=u8>){}", "E0719" },
+        .{ "fn f<T:N<u8,O=u8,O=u8>>(x:impl N<u8,O=u8,O=u8>){}", null },
         .{ "fn f(x:&dyn for<'a> N<&'a u8,O=&'a u8>){}", null },
         .{ "fn f(x:&dyn for<'a> Up<&'a u8>){} trait Up<Y>:N<u8,O=Y>{}", "E0582" },
         .{ "fn f(x:&dyn for<'a> Up<&'a u8>){} trait Mid<Y>:N<u8,O=Y>{} trait Up<Y>:Mid<Y>{}", "E0582" },
@@ -163,6 +165,8 @@ test "rust.items a method of an impl serves wherever the trait's is called" {
         .{ "trait T{fn m<'a>(&self,x:&'a u8)->impl P<V=&'a u8>;} impl T for u8{fn m<'a>(&self,x:&'a u8)->impl P<V=&'a u8>{Y(x)}} struct Q; impl P for Q{type V=u8;} struct Y<'a>(&'a u8); impl<'a> P for Y<'a>{type V=&'a u8;}", null },
         .{ "trait T{fn m<'a>(&self,x:&'a u8)->impl P+'a;} impl T for u8{fn m<'a>(&self,x:&'a u8)->Y<'a>{Y(x)}} struct Q; impl P for Q{type V=u8;} struct Y<'a>(&'a u8); impl<'a> P for Y<'a>{type V=&'a u8;}", null },
         .{ "trait T{fn m<'a>(&self,x:&'a u8)->impl P+'static;} impl T for u8{fn m<'a>(&self,x:&'a u8)->Y<'a>{Y(x)}} struct Q; impl P for Q{type V=u8;} struct Y<'a>(&'a u8); impl<'a> P for Y<'a>{type V=&'a u8;}", "E0803" },
+        // The body is refused for the value that cannot be both.
+        .{ "trait T{fn m()->impl P<V=u8,V=u16>;} impl T for u8{fn m()->impl P<V=u8,V=u16>{Q}} struct Q; impl P for Q{type V=u8;}", null },
         .{ "trait T{fn m<X:P>(x:X)->impl P+'static;} impl T for u8{fn m<X:P>(x:X)->X{x}}", "E0310" },
         .{ "trait T{fn m<X:P>(x:X)->impl P;} impl T for u8{fn m<X:P>(x:X)->X{x}}", null },
         .{ "trait T{fn m()->impl P<V=impl P>;} impl T for u8{fn m()->Z{Z}} struct Z; impl P for Z{type V=Q;} struct Q; impl P for Q{type V=u8;} struct Y<'a>(&'a u8); impl<'a> P for Y<'a>{type V=&'a u8;}", null },
@@ -175,6 +179,9 @@ test "rust.items a method of an impl serves wherever the trait's is called" {
         .{ "trait D{type O;fn m(self)->Self::O;} struct S<X>(X); struct M<'o,X>(&'o mut S<X>); impl<'o,X:'o> D for M<'o,X>{type O=&'o mut S<X>;fn m(self)->&'o mut S<X>{loop{}}}", null },
         .{ "struct C; impl C{const M:usize=1;} struct S<X>{a:&'static [u8;C::M],p:X}", null },
         .{ "struct S<X>{a:&'static [X;1]}", "E0310" },
+        .{ "trait L{type G:'static;} trait Au{type U:Bu;} trait Bu:D{} trait D where Self:'static{} struct Wu<X>(X); impl<X:Au> L for Wu<X>{type G=X::U;}", null },
+        .{ "trait L{type G:'static;} trait Au{type U:Bu;} trait Bu:D{} trait D{} struct Wu<X>(X); impl<X:Au> L for Wu<X>{type G=X::U;}", "E0310" },
+        .{ "trait L<'a>{type G:'a;} trait Au{type U:Bu<'static>;} trait Bu<'b>:'b{} struct Wu<X>(X); impl<'a,X:Au> L<'a> for Wu<X>{type G=X::U;}", null },
         // What the fields of a type need counts for whoever names it, also through types that hold each other.
         .{ "struct S<X>{a:C<'static,X>} struct C<'a,X>{a:E<'a,X>} struct E<'a,X>{a:&'a X}", "E0310" },
         .{ "struct S<X>{a:C<'static,X>} struct C<'a,X>{a:&'a E<'a,X>} struct E<'a,X>{a:&'a C<'a,X>,b:&'a X}", "E0310" },
@@ -189,6 +196,8 @@ test "rust.items a method of an impl serves wherever the trait's is called" {
         .{ "trait T{fn m<A,B>(a:A,b:B);} impl T for u8{fn m<A,B>(a:B,b:A){}}", "E0053" },
         .{ "trait T{fn m<const I:u8>();} impl T for u8{fn m<const I:usize>(){}}", "E0053" },
         .{ "type Byte=u8; trait T{fn m<const I:u8>();} impl T for u8{fn m<const J:Byte>(){}}", null },
+        .{ "trait T{fn m<A>();} impl T for u8{fn m<const I:u8>(){}}", "E0053" },
+        .{ "trait T{} trait U{fn m()->dyn T;} fn m()->dyn T{loop{}}", "E0746" },
     };
     inline for (cases) |case| try table(&.{.{ more ++ case[0], case[1] }});
 }

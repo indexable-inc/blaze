@@ -39,6 +39,7 @@ const Sections = sections.Sections;
 const calls = code.calls;
 const unrolling = @import("expand.zig");
 pub const record = @import("record.zig");
+const digest = @import("digest.zig");
 const recursion = @import("../recursion.zig");
 const places = @import("../code/places.zig");
 const slices = @import("../code/slices.zig");
@@ -96,11 +97,15 @@ pub const Job = struct {
     external_signature: T = .err,
     key: T,
     depth: u32,
+    /// The job that was prepared when this one was first asked for. Its own number for what the program starts with.
+    parent: u32 = undefined,
     /// Gone when the job is done: scratch has it.
     body: *const Body = undefined,
     foreign: ?ssa.convention.Target = null,
     failure: ?anyerror = null,
     linked: ?*const Linked = null,
+    /// Of its code, where `Coverage.digests` asks.
+    digest: u64 = 0,
 
     /// Whether the key alone says everything about the job.
     pub fn plain(job: *const Job) bool {
@@ -214,6 +219,7 @@ pub const Queue = struct {
     /// `extern "rust-call"`. Its last parameter is one tuple here, so it is Rust's own convention.
     tupled: ids.Symbol,
     jobs: std.ArrayList(Job) = .empty,
+    preparing: ?u32 = null,
     /// Functions of other images that code calls or points to. They have no job.
     foreign: std.ArrayList(Def) = .empty,
     ids: calls.Instances = .empty,
@@ -262,6 +268,8 @@ pub const Queue = struct {
     shared: record.Source.All = @splat(null),
     /// Makes every shared instance here as well and refuses a difference.
     compare: bool = false,
+    /// `Coverage.digests` while `measure` runs.
+    digests: ?*Digests = null,
     /// In a lane: what the body being prepared asks for. Null while something else runs that a record names whole.
     asks: ?*record.Asks = null,
     /// In a lane: the instance depends on what only a program knows.
@@ -320,7 +328,7 @@ pub const Queue = struct {
         self.out.step = step;
         self.out.constant = at;
         if (self.evaluating.count() == 0) if (self.arena) |arena| {
-            _ = arena.reset(.{ .retain_with_limit = 1 << 20 });
+            _ = arena.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
         };
         if (answer != .cycle) try self.answers.put(self.a, key, answer);
         return answer;
@@ -448,10 +456,10 @@ pub const Queue = struct {
         if (self.asks) |asks| try asks.add(.{ .static = d });
         const held = self.mute();
         defer self.asks = held;
-        const thread = has(self.q, d, "thread_local");
+        const thread = has(self.q, d, .thread_local);
         if (thread and self.program != null) return error.ThreadLocalInConstant;
         const linkage = adapters.linkage(self.q, d);
-        if (linkage != .extern_weak and has(self.q, d, "linkage")) return error.GapLinkage;
+        if (linkage != .extern_weak and has(self.q, d, .linkage)) return error.GapLinkage;
         const node = self.q.node(d);
         if (node != .item_static) return error.GapBodyOrigin;
         const mutable = node.item_static.flags.is_mut;
@@ -459,7 +467,7 @@ pub const Queue = struct {
         if (self.pool.statics.contains(d) or self.pool.threads.contains(d)) return;
         if (node.item_static.value == .none) {
             const owner = self.q.parent(d) orelse return error.GapExternalSymbol;
-            if (thread or self.q.kind(owner) != .foreign_mod or has(self.q, d, "link_ordinal")) return error.GapForeignStatic;
+            if (thread or self.q.kind(owner) != .foreign_mod or has(self.q, d, .link_ordinal)) return error.GapForeignStatic;
             errdefer self.outside = true;
             if (linkage == .extern_weak) return self.weakStatic(d, owner, depth);
             if (try Sections.bound(self, d.crate, adapters.symbolName(self.q, d))) |home| return self.pool.boundary(d, home);
@@ -635,12 +643,38 @@ pub const Queue = struct {
         return result;
     }
 
+    /// The one way into the queue. Jobs are prepared one after another, so whoever asks first is the same in each run.
+    pub fn append(self: *Queue, job: Job) !void {
+        const id = std.math.cast(u32, self.jobs.items.len) orelse return error.TooManyInstances;
+        var added = job;
+        added.parent = self.preparing orelse id;
+        // Fewer jobs than the limit allows cannot name one function too often.
+        const limit = recursion.of(self.q);
+        if (job.depth > limit and try self.again(job.key, added.parent) > limit) return error.InstanceDepth;
+        try self.jobs.append(self.a, added);
+        self.out.chain = @max(self.out.chain, job.depth);
+    }
+
+    /// How many instances of the function of `key` lie between job `from` and the start of the program. As in rustc, four
+    /// drops count as one, because a value has a drop for each type inside it.
+    fn again(self: *Queue, key: T, from: u32) !usize {
+        const def = self.ts.get(key).fn_def.def;
+        var count: usize = 0;
+        var at = from;
+        while (at < self.jobs.items.len) {
+            const job = self.jobs.items[at];
+            if (self.ts.get(job.key).fn_def.def == def) count += 1;
+            if (job.parent == at) break;
+            at = job.parent;
+        }
+        return if (self.q.lang(.drop_glue) == def) count / 4 else count;
+    }
+
     pub fn demand(self: *Queue, key: T, depth: u32) anyerror!void {
         if (self.asks) |asks| try asks.add(.{ .function = key });
         const asks = self.mute();
         defer self.asks = asks;
         if (self.ids.contains(key)) return;
-        if (depth > 1024) return error.InstanceDepth;
         const target = try self.dispatch.resolve(self, key);
         // `resolve` registers an interface's methods when it first meets one of them.
         if (self.dispatch.vtables.methods.contains(key)) return;
@@ -652,8 +686,7 @@ pub const Queue = struct {
         if (self.made.get(key)) |cl| {
             const id = std.math.cast(u32, self.jobs.items.len) orelse return error.TooManyInstances;
             try self.ids.put(self.a, key, .{ .id = id, .signature = cl.signature });
-            try self.jobs.append(self.a, .{ .key = key, .depth = depth });
-            self.out.chain = @max(self.out.chain, depth);
+            try self.append(.{ .key = key, .depth = depth });
             return;
         }
         const f = self.ts.get(key).fn_def;
@@ -678,7 +711,7 @@ pub const Queue = struct {
             return error.GapVendorIntrinsic;
         }
         var c_sig = sig;
-        if (foreign) if (q.parent(f.def)) |owner| if (q.kind(owner) == .foreign_mod and foreign_abi != null and !has(q, owner, "link")) {
+        if (foreign) if (q.parent(f.def)) |owner| if (q.kind(owner) == .foreign_mod and foreign_abi != null and !has(q, owner, .link)) {
             if (try self.globals.demand(self, try adapters.linkName(q, f.def), depth)) |id| {
                 return self.ids.put(self.a, key, .{ .id = id, .signature = sig });
             }
@@ -697,7 +730,7 @@ pub const Queue = struct {
                 self.out.fault = try std.fmt.allocPrint(self.a, "UndefinedRustSymbol {s}", .{try adapters.linkName(q, f.def)});
                 return error.UndefinedRustSymbol;
             }
-            if (has(q, f.def, "link_ordinal")) return error.GapForeignName;
+            if (has(q, f.def, .link_ordinal)) return error.GapForeignName;
             break :blk try self.out.module.internExternSym(self.a, try adapters.importName(self, owner, f.def));
         } else null;
         if (symbol != null and (foreign_abi != null or try self.dispatch.symbol(self, f.def) == null)) {
@@ -707,9 +740,8 @@ pub const Queue = struct {
         }
         const id = std.math.cast(u32, self.jobs.items.len) orelse return error.TooManyInstances;
         try self.ids.put(self.a, key, .{ .id = id, .signature = sig, .location = try self.dispatch.tracks(self, f.def) });
-        try self.jobs.append(self.a, .{ .external = symbol, .external_signature = c_sig, .key = key, .depth = depth, .foreign = foreign_abi, .forward = forward });
+        try self.append(.{ .external = symbol, .external_signature = c_sig, .key = key, .depth = depth, .foreign = foreign_abi, .forward = forward });
         if (forward) |to| if (to) |provider| try self.demand(provider, depth + 1);
-        self.out.chain = @max(self.out.chain, depth);
     }
 
     /// What a function or a pointer that names `abi` follows here, null where `abi` is Rust's own or has no code.
@@ -739,7 +771,7 @@ pub const Queue = struct {
         const instance = self.ids.getPtr(key) orelse return;
         if (!instance.location or instance.address != null) return;
         const id = std.math.cast(u32, self.jobs.items.len) orelse return error.TooManyInstances;
-        try self.jobs.append(self.a, .{ .key = key, .depth = depth, .shim = instance.id });
+        try self.append(.{ .key = key, .depth = depth, .shim = instance.id });
         instance.address = id;
     }
 
@@ -1005,6 +1037,12 @@ pub const Queue = struct {
         return if (job.external) |symbol| try adapters.thunk(a, self.ts, job.external_signature, symbol, opts) else try code.lowerWith(a, self.ts, job.body, opts);
     }
 
+    /// Makes the code of a job and drops it.
+    fn tryLower(self: *Queue, i: usize, a: A) !void {
+        const f = try self.lower(i, a);
+        if (self.digests) |all| self.jobs.items[i].digest = try all.of(a, &f);
+    }
+
     fn seedConcrete(self: *Queue, d: Def) !void {
         const node = self.q.node(d);
         if (node != .item_fn) return error.GapBodyOrigin;
@@ -1013,6 +1051,8 @@ pub const Queue = struct {
     }
 
     pub fn prepare(self: *Queue, i: usize) !void {
+        self.preparing = @intCast(i);
+        defer self.preparing = null;
         const job = self.jobs.items[i];
         if (job.external == null and job.machine == null and job.bounds == null and job.shim == null and job.forward == null) {
             const f = self.ts.get(job.key).fn_def;
@@ -1064,7 +1104,7 @@ pub const Queue = struct {
         if (known.result == .private) return false;
         // Records are made at the default limit. Below what a goal needed, or where one hit it, the answer can be another.
         const limit = recursion.of(self.q);
-        if (limit != recursion.default and known.deepest >= @min(limit, recursion.default)) return false;
+        if (limit != recursion.default and known.deepest >= recursion.goals(@min(limit, recursion.default))) return false;
         const numbers = try self.a.alloc(Linked.Number, known.needs.len);
         for (known.needs, numbers) |need, *to| to.* = try self.provide(need, job.depth) orelse return false;
         const linked = try self.a.create(Linked);
@@ -1099,11 +1139,9 @@ pub const Queue = struct {
         switch (need) {
             .function => |f| {
                 if (self.ids.get(f.key)) |known| return .{ .number = known.id };
-                if (depth >= 1024) return error.InstanceDepth;
                 const id = std.math.cast(u32, self.jobs.items.len) orelse return error.TooManyInstances;
                 try self.ids.put(self.a, f.key, .{ .id = id, .signature = f.signature, .location = f.location });
-                try self.jobs.append(self.a, .{ .key = f.key, .depth = depth + 1 });
-                self.out.chain = @max(self.out.chain, depth + 1);
+                try self.append(.{ .key = f.key, .depth = depth + 1 });
                 return .{ .number = id };
             },
             .demanded => |x| {
@@ -1213,7 +1251,7 @@ pub const Queue = struct {
                 if (self.quieted.get(f.def)) |known| return known;
                 const kind = self.q.kind(f.def);
                 const held = (kind == .fn_ or kind == .assoc_fn) and
-                    (has(self.q, f.def, "rustc_nounwind") or self.c.holds(self.ts.get((try self.q.signature(f.def)).sig).sig.abi));
+                    (has(self.q, f.def, .rustc_nounwind) or self.c.holds(self.ts.get((try self.q.signature(f.def)).sig).sig.abi));
                 try self.quieted.put(self.a, f.def, held);
                 return held;
             },
@@ -1302,8 +1340,8 @@ pub const Queue = struct {
             const arena = &self.arenas[worker.worker_id];
             const meter = Meter.start(.thread);
             defer self.prices[n] += meter.spent();
-            defer _ = arena.reset(.{ .retain_with_limit = 1 << 20 });
-            _ = self.queue.lower(i, arena.allocator()) catch |err| {
+            defer _ = arena.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
+            self.queue.tryLower(i, arena.allocator()) catch |err| {
                 self.queue.jobs.items[i].failure = err;
             };
         }
@@ -1319,7 +1357,7 @@ pub const Queue = struct {
         for (root.rows.items(.kind), 0..) |kind, i| {
             if (kind != .fn_ and kind != .assoc_fn) continue;
             const d = try Def.init(root.options.id, @intCast(i));
-            if (has(self.q, d, "rustc_comptime")) {
+            if (has(self.q, d, .rustc_comptime)) {
                 if (!coverage.inlined) coverage.compile_time += 1;
                 continue;
             }
@@ -1352,7 +1390,12 @@ pub const Queue = struct {
         const ready = try self.a.alloc(usize, @max(1, lanes * 4));
         const prices = try self.a.alloc(u64, ready.len);
         var i: usize = 0;
+        self.digests = coverage.digests;
+        defer if (coverage.digests) |all| {
+            all.data = digest.data(&self.out.module);
+        };
         if (root) |crate| try self.seedAll(crate, coverage);
+        var meter = Meter.start(.thread);
         while (true) {
             if (i == self.jobs.items.len) {
                 if (root == null or coverage.inlined) break;
@@ -1360,15 +1403,15 @@ pub const Queue = struct {
                 try self.seedAll(root.?, coverage);
                 continue;
             }
-            _ = arena.reset(.{ .retain_with_limit = 1 << 20 });
+            _ = arena.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
             var count: usize = 0;
             const limit = @min(i + ready.len, self.jobs.items.len);
             while (i < limit) : (i += 1) {
                 self.q.why = null;
                 self.out.step = null;
-                const meter = Meter.start(.thread);
                 const prepared = self.prepare(i);
-                prices[count] = meter.spent();
+                // One that is lowered next on this thread takes one reading, after that.
+                prices[count] = if (ready.len == 1 and self.jobs.items[i].linked == null and !std.meta.isError(prepared)) 0 else meter.lap();
                 prepared catch |err| {
                     const d = self.ts.get(self.jobs.items[i].key).fn_def.def;
                     try coverage.spent.append(self.a, .{ .def = d, .instructions = prices[count] });
@@ -1387,16 +1430,17 @@ pub const Queue = struct {
             const batch: Batch = .{ .queue = self, .arenas = arenas, .ids = ready[0..count], .prices = prices };
             if (workers != null and count > 1) {
                 workers.?.parallelFor(count, &batch, Batch.lowerOne);
+                _ = meter.lap();
             } else if (count == 1) {
-                const meter = Meter.start(.thread);
-                defer prices[0] += meter.spent();
-                _ = self.lower(ready[0], self.scratch) catch |err| {
+                defer prices[0] += meter.lap();
+                self.tryLower(ready[0], self.scratch) catch |err| {
                     self.jobs.items[ready[0]].failure = err;
                 };
             }
             self.out.step = null;
             for (batch.ids, prices[0..count]) |idx, price| {
                 const job = self.jobs.items[idx];
+                if (coverage.digests) |all| try all.code.append(all.a, job.digest);
                 try coverage.spent.append(self.a, .{ .def = self.ts.get(job.key).fn_def.def, .instructions = price });
                 if (job.failure) |err| {
                     const d = self.ts.get(self.jobs.items[job.bounds orelse idx].key).fn_def.def;
@@ -1461,6 +1505,9 @@ pub const Step = enum { items, bodies, flow, code };
 
 pub const Shape = struct { size: u64, alignment: u32 };
 
+/// `of` gives the digest of a function. Its memory ends with the call.
+pub const Digests = struct { a: A, of: *const fn (A, *const ssa.Function) A.Error!u64, code: std.ArrayList(u64) = .empty, data: u64 = 0 };
+
 pub const Coverage = struct {
     /// `why`: the fault of the item that is the cause.
     pub const Failure = struct { def: Def, step: Step, state: @import("../state.zig").State, reason: []const u8, why: ?Fault = null };
@@ -1480,6 +1527,8 @@ pub const Coverage = struct {
     done: std.ArrayList(Def) = .empty,
     failures: std.ArrayList(Failure) = .empty,
     texts: std.StringHashMapUnmanaged([]const u8) = .empty,
+    /// Gets the digest of each instance's code, in the order in which they are demanded, and then that of the data.
+    digests: ?*Digests = null,
     /// What each instance took, failed or not.
     spent: std.ArrayList(struct { def: Def, instructions: u64 }) = .empty,
 
@@ -1589,7 +1638,7 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
 
         const params = queue.ts.items(sig.tys);
         if (sig.flags.variadic) return error.GapMainAbi;
-        if (has(&q, root.table.root, "no_main")) {
+        if (has(&q, root.table.root, .no_main)) {
             // The C runtime passes the arguments in any case.
             const plain = switch (params.len) {
                 1 => true,

@@ -39,7 +39,7 @@ pub fn endless(a: A, ts: ty.Types, q: anytype, preds: anytype) !bool {
     defer seen.deinit(a);
     for (preds) |x| {
         const p = if (@TypeOf(x) == ty.Arg) x.term() else x;
-        if (ts.tag(p) == .is_trait and try cyclic(a, ts, q, ts.get(p).is_trait.trait, &seen)) return true;
+        if (ts.tag(p) == .is_trait and try cyclic(a, ts, q, ts.field(p, .is_trait, .trait), &seen)) return true;
     }
     return false;
 }
@@ -49,7 +49,7 @@ pub fn cyclic(a: A, ts: ty.Types, q: anytype, tr: Def, seen: *IdMap(Def, bool)) 
     if (known.found_existing) return known.value_ptr.*;
     known.value_ptr.* = true;
     for (try q.superPredicates(tr)) |sup| {
-        if (ts.tag(sup) == .is_trait and try cyclic(a, ts, q, ts.get(sup).is_trait.trait, seen)) return true;
+        if (ts.tag(sup) == .is_trait and try cyclic(a, ts, q, ts.field(sup, .is_trait, .trait), seen)) return true;
     }
     seen.getPtr(tr).?.* = false;
     return false;
@@ -138,7 +138,7 @@ const Index = struct {
 /// proved from this list has a cache of its own. Found in rounds, each of which compares the bounds that the round
 /// before gave as they are. To take the values where a proof compares them with each `u8: Tr` that it asks for would
 /// find `<T as X>::Y` in the middle of that proof, and could need what is being proved.
-fn settledBounds(s: anytype) anyerror!Term {
+pub fn settledBounds(s: anytype) anyerror!Term {
     const env = s.ts.items(s.env);
     if (env.len == 0 or env[env.len - 1].term() == Term.unit) return s.env;
     const list = try s.table.a.alloc(ty.Arg, env.len + 1);
@@ -227,8 +227,8 @@ const Search = struct {
     choice: ?Term = null,
     form: Index.Form = .written,
     answer: ?Term = null,
-    /// The bounds are those that the alias or object itself declares.
-    own: bool = false,
+    /// The alias or object that declares the bounds.
+    own: ?Term = null,
     /// A projection whose declared value still waits for a variable, and how many there are.
     open: ?Term = null,
     opens: usize = 0,
@@ -243,13 +243,13 @@ const Search = struct {
         // `where <X as Try>::Residual: Residual<B>` over `type Residual: Residual<Self::Output>`.
         if (m.choice != null and (s.ts.tag(t) == .alias or !g.isLocal())) return null;
         if (s.ts.tag(t) == .alias and try defined(s, t)) return null;
-        m.own = true;
         // `type A: Id<This: Copy>` declares the bound of `<A as Id>::This` on A.
         var of = t;
         while (true) {
+            m.own = of;
             if (try m.visit(s, of, g)) |r| return r;
-            if (m.choice != null or s.ts.tag(of) != .alias or s.ts.get(of).alias.kind != .projection) break;
-            of = s.table.shallow(s.ts.items(s.ts.get(of).alias.args)[0].term());
+            if (m.choice != null or s.ts.tag(of) != .alias or s.ts.field(of, .alias, .kind) != .projection) break;
+            of = s.table.shallow(s.ts.items(s.ts.field(of, .alias, .args))[0].term());
             if (s.ts.tag(of) != .alias) break;
         }
         return null;
@@ -284,6 +284,18 @@ const Search = struct {
         return m.probe(s, &idx, g);
     }
 
+    /// `type A: Id<This: Copy>` says that `<A as Id>::This` is Copy. A bound in scope that makes it `A` does not
+    /// turn that into a fact about `A`. For another `<A as Tr>::X` it does: with `Tr: Id<This = Self::X>`, X is Copy.
+    /// rustc asks the same ones (item_self_bounds of the subject, item_non_self_bounds of what it is made from).
+    fn declares(m: *Search, s: anytype, g: Term, pred: Term, candidate: Term) anyerror!bool {
+        const of = m.own orelse return true;
+        const t = s.table.shallow(try subject(s, g));
+        if (of != t) return try subject(s, pred) != of;
+        const snap = s.table.snapshot();
+        defer s.table.rollback(snap);
+        return relate.eq(s.table, t, try subject(s, candidate));
+    }
+
     fn probe(m: *Search, s: anytype, idx: *const Index, g: Term) anyerror!?Result {
         var cursor = idx.heads.get(key(s.ts.get(g)) orelse return error.InvalidBoundGoal);
         const self = settled(s, s.table.shallow(try subject(s, g)));
@@ -292,7 +304,7 @@ const Search = struct {
             cursor = row.next;
             if (m.spelled) {
                 const said = s.ts.get(row.pred).is_projection;
-                if (said.regions != 0 or said.args != s.ts.get(g).is_projection.args) continue;
+                if (said.regions != 0 or said.args != s.ts.field(g, .is_projection, .args)) continue;
                 m.choice = row.pred;
                 return null;
             }
@@ -308,7 +320,7 @@ const Search = struct {
             var snap = s.table.snapshot();
             defer s.table.rollback(snap);
             const regional = s.regional;
-            const related = !m.own or try about(s, g, candidate);
+            const related = try m.declares(s, g, row.pred, candidate);
             var match: Match = if (related) try matches(s, g, candidate, row.form) else .no;
             if (match == .no and related) if (try underBinder(s, g, row.pred, candidate)) |known| {
                 // The choice outlives the trial, and so do its variables.
@@ -370,7 +382,7 @@ fn listed(s: anytype, g: Term, tr: Def, t: Term) anyerror!Result {
     const object_ = s.ts.get(t).dynamic;
     for (s.ts.items(object_.preds)) |p| {
         if (s.ts.tag(p.term()) != .exists_projection) continue;
-        const def = s.ts.get(p.term()).exists_projection.def;
+        const def = s.ts.field(p.term(), .exists_projection, .def);
         if (!try above(s, tr, s.q.parent(def) orelse return error.MissingProjectionParent)) continue;
         const own = s.ts.get(try root.instantiate(s, try existential(s, t, p.term(), object_.regions), true)).is_projection;
         for (try s.q.itemBounds(def)) |bound| {
@@ -470,8 +482,7 @@ fn settled(s: anytype, t: Term) ?Term {
     return if (f.has_infer or f.has_alias or f.has_unevaluated or f.has_err or f.has_region or f.outer != 0) null else t;
 }
 
-/// `type A: Id<This: Copy>` says that `<A as Id>::This` is Copy. A bound in scope that makes
-/// it `A` does not turn that into a fact about `A`.
+/// Whether the two are about one type as they are written.
 fn about(s: anytype, g: Term, candidate: Term) anyerror!bool {
     const snap = s.table.snapshot();
     defer s.table.rollback(snap);
@@ -481,7 +492,7 @@ fn about(s: anytype, g: Term, candidate: Term) anyerror!bool {
 /// Whether an impl gives the projection's value. That value answers then, not what the trait declares: over
 /// `type C: Add<Self, Output = Self::U>; type U = <Self::C as Add<T>>::Output` the declaration leads back to U.
 fn defined(s: anytype, t: Term) anyerror!bool {
-    if (s.ts.get(t).alias.kind != .projection) return false;
+    if (s.ts.field(t, .alias, .kind) != .projection) return false;
     const snap = s.table.snapshot();
     defer s.table.rollback(snap);
     const regional = s.regional;

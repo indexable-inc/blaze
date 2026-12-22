@@ -100,8 +100,9 @@ pub const Report = struct {
     }
 };
 
-/// The goal: crates with nothing against them.
-fn whole(w: *Io.Writer, roots: *const ledger.Roots, stage: Stage) !void {
+/// The goal: crates with nothing against them, and nothing against a crate that they need.
+fn whole(a: A, w: *Io.Writer, table: *const ledger.Table, stage: Stage) !void {
+    const roots = table.getPtrConst(.corpus);
     var scored: usize = 0;
     var clean: std.EnumArray(Rung, usize) = .initFill(0);
     var all: usize = 0;
@@ -109,7 +110,19 @@ fn whole(w: *Io.Writer, roots: *const ledger.Roots, stage: Stage) !void {
     var unharmed: usize = 0;
     var away: usize = 0;
     var classes: std.EnumArray(ledger.Class, usize) = .initFill(0);
+    // By the crate that they wait for, with nothing else against them.
+    var waiting: std.StringArrayHashMapUnmanaged(usize) = .empty;
+    var waits: usize = 0;
+    var old: usize = 0;
+    var unscored: usize = 0;
     for (roots.values()) |*root| {
+        if (!root.class.apart() and passedAlone(root, stage) and !passed(root, stage)) {
+            const first = for (rungs) |rung| {
+                if (names.covers(stage, rung) and root.waits.get(rung).len != 0) break root.waits.get(rung);
+            } else unreachable;
+            (try waiting.getOrPutValue(a, first, 0)).value_ptr.* += 1;
+            if (root.age == 0) waits += 1 else old += 1;
+        }
         if (root.age != 0) continue;
         scored += 1;
         classes.getPtr(root.class).* += 1;
@@ -121,20 +134,52 @@ fn whole(w: *Io.Writer, roots: *const ledger.Roots, stage: Stage) !void {
             continue;
         }
         for (rungs) |rung| clean.getPtr(rung).* += @intFromBool(root.clean(rung));
-        all += @intFromBool(passed(root, stage));
+        if (!passed(root, stage)) continue;
+        all += 1;
+        var needed: ledger.Needed = .{ .table = table, .root = root };
+        while (needed.next()) |_| {}
+        unscored += @intFromBool(needed.unscored != 0);
     }
     try w.print("whole crates of {d} scored:", .{scored});
     for (rungs) |rung| if (names.covers(stage, rung)) try w.print(" {t} {d}", .{ rung, clean.get(rung) });
     try w.print(", on all of these {d}", .{all});
     if (without != 0) try w.print("; apart from those, {d} without a system library of this machine, {d} of them with nothing else against them", .{ without, unharmed });
     if (away != 0) try w.print("; {d} of the scored for another system that they are for", .{away});
-    for ([_]ledger.Class{ .source, .system, .other_features, .script_features }, [_]S{ "refused by its source", "for a system we do not have", "needs other features", "with a build script that refuses its defaults here" }) |class, text| {
+    for ([_]ledger.Class{ .source, .system, .toolchain, .other_features, .script_features }, [_]S{ "refused by its source", "for a system we do not have", "for the library of another nightly", "needs other features", "with a build script that refuses its defaults here" }) |class, text| {
         const n = classes.get(class);
         if (n == 0) continue;
         try w.print("; {d} {s} ({s}):", .{ n, text, if (class.apart()) "not in the counts" else if (class == .script_features) "scored with other features" else "scored with those of docs.rs" });
         for (roots.keys(), roots.values()) |name, *root| if (root.age == 0 and root.class == class) try w.print(" {s}", .{name});
     }
-    if (scored != roots.count()) try w.print("; {d} more were whole when last scored", .{roots.count() - scored});
+    if (scored != roots.count()) try w.print("; {d} more were whole when last scored", .{roots.count() - scored - old});
+    if (unscored != 0) try w.print("; {d} of the whole ones need crates that are not in this score, so of those only what they use is known", .{unscored});
+    if (waiting.count() != 0) {
+        try w.print("; blocked: {d} with nothing against them but a crate that they need:", .{waits + old});
+        const Sort = struct {
+            of: []const usize,
+            pub fn lessThan(s: @This(), x: usize, y: usize) bool {
+                return s.of[x] > s.of[y];
+            }
+        };
+        waiting.sort(Sort{ .of = waiting.values() });
+        for (waiting.keys(), waiting.values(), 0..) |name, n, i| {
+            if (i == 10) {
+                try w.print(" and {d} more crates", .{waiting.count() - i});
+                break;
+            }
+            try w.print("{s} {d} wait for {s}", .{ if (i == 0) "" else ",", n, name });
+        }
+    }
+    try w.writeByte('\n');
+    const library = table.getPtrConst(.sysroot);
+    if (library.count() == 0) return;
+    var good: usize = 0;
+    for (library.values()) |*root| good += @intFromBool(root.without.len == 0 and passed(root, stage));
+    try w.print("whole crates of the library: {d} of {d}", .{ good, library.count() });
+    if (good != library.count()) {
+        try w.writeAll("; not answered themselves:");
+        for (library.keys(), library.values()) |name, *root| if (!passedAlone(root, stage)) try w.print(" {s}", .{name});
+    }
     try w.writeByte('\n');
 }
 
@@ -142,8 +187,14 @@ const Stage = names.Stage;
 
 /// Nothing is against it on any rung that `stage` measures.
 fn passed(root: *const ledger.Root, stage: Stage) bool {
+    for (rungs) |rung| if (names.covers(stage, rung) and root.waits.get(rung).len != 0) return false;
+    return passedAlone(root, stage);
+}
+
+/// The same, whatever is against the crates that it needs. Scoring it again would say no more.
+fn passedAlone(root: *const ledger.Root, stage: Stage) bool {
     if (root.rows.bad.items.len != 0) return false;
-    for (rungs) |rung| if (names.covers(stage, rung) and !root.unharmed(rung)) return false;
+    for (rungs) |rung| if (names.covers(stage, rung) and !root.answered(rung)) return false;
     return true;
 }
 
@@ -162,7 +213,7 @@ fn choose(a: A, since: *const ledger.Table, all: []const S, stage: Stage) !std.S
     var old: std.ArrayList(Old) = .empty;
     for (all) |name| {
         const root = since.getPtrConst(.corpus).getPtr(name) orelse continue;
-        if (root.inputs == 0 or !passed(root, stage)) continue;
+        if (root.inputs == 0 or !passedAlone(root, stage)) continue;
         try old.append(a, .{ .name = name, .inputs = root.inputs, .age = root.age, .hash = std.hash.Wyhash.hash(0, name) });
     }
     std.mem.sortUnstable(Old, old.items, {}, Old.before);
@@ -267,6 +318,41 @@ pub const Ranks = struct {
     }
 };
 
+/// Of `packages` those that `text` names, a line each; `#` begins a comment. A name that is not there is an error.
+fn listed(a: A, packages: []const names.Package, text: S, w: *Io.Writer) ![]const names.Package {
+    var wanted: std.array_hash_map.String(bool) = .empty;
+    var lines = std.mem.tokenizeAny(u8, text, "\r\n");
+    while (lines.next()) |line| if (line[0] != '#') try wanted.put(a, line, false);
+    var out: std.ArrayList(names.Package) = .empty;
+    for (packages) |p| {
+        const found = wanted.getPtr(std.fs.path.basename(p.root)) orelse continue;
+        found.* = true;
+        try out.append(a, p);
+    }
+    for (wanted.keys(), wanted.values()) |name, found| if (!found) {
+        try w.print("{s} is not in the corpus\n", .{name});
+        try w.flush();
+        return error.UnknownCrate;
+    };
+    return if (out.items.len == 0) error.NoCrates else out.items;
+}
+
+test "rust.session a score of listed crates keeps their rank and refuses a name that is not there" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const packages = [_]names.Package{ .{ .root = "/c/a-1", .base = "/c" }, .{ .root = "/c/b-2", .base = "/c" }, .{ .root = "/c/c-3", .base = "/c" } };
+    var out: Io.Writer.Allocating = .init(a);
+    const some = try listed(a, &packages, "# two\nc-3\na-1\n", &out.writer);
+    try t.expectEqual(2, some.len);
+    try t.expectEqualStrings("/c/a-1", some[0].root);
+    try t.expectEqualStrings("/c/c-3", some[1].root);
+    try t.expectError(error.UnknownCrate, listed(a, &packages, "a-1\nd-4\n", &out.writer));
+    try t.expectEqualStrings("d-4 is not in the corpus\n", out.written());
+    try t.expectError(error.NoCrates, listed(a, &packages, "# none\n", &out.writer));
+}
+
 test "rust.session a score of some ranks has a ledger of its own" {
     const t = std.testing;
     const some = try Ranks.parse("301-1000");
@@ -282,8 +368,10 @@ test "rust.session a score of some ranks has a ledger of its own" {
 pub const Options = struct {
     corpus: S,
     ranks: Ranks,
+    /// A file with the names of the crates of these ranks to score; the others are left out.
+    crates: ?S = null,
     jobs: u32,
-    /// With a stage other than `.score` only that stage and what it needs run, into a ledger of its own.
+    /// One before `.code` has a ledger of its own.
     stage: Stage,
     /// What the crates and the library compile for.
     target: S = system.here,
@@ -303,12 +391,13 @@ pub fn run(a: A, io: Io, opts: Options, w: *Io.Writer) !u8 {
     const corpus = opts.corpus;
     const home = std.fs.path.dirname(corpus) orelse return error.MissingHome;
     const own = std.mem.eql(u8, opts.target, system.here);
-    const file = opts.output orelse try std.fmt.allocPrint(a, "{s}/ladder-{s}{s}{s}{s}{s}.ledger", .{ home, try opts.ranks.name(a), if (stage == .score) "" else ".", if (stage == .score) "" else @tagName(stage), if (own) "" else ".", if (own) "" else opts.target });
+    const file = opts.output orelse try std.fmt.allocPrint(a, "{s}/ladder-{s}{s}{s}{s}{s}.ledger", .{ home, try opts.ranks.name(a), if (stage == .code) "" else ".", if (stage == .code) "" else @tagName(stage), if (own) "" else ".", if (own) "" else opts.target });
     const old = try std.fmt.allocPrint(a, "{s}.before", .{file});
     const since: ?ledger.Table = if (opts.since) |from| try ledger.load(a, io, from) else null;
     var packages: std.ArrayList(names.Package) = .empty;
     if (!try names.ranked(a, io, corpus, opts.ranks.last, &packages) or packages.items.len != opts.ranks.last) return error.IncompleteCorpus;
-    const chosen = packages.items[opts.ranks.first - 1 ..];
+    const in_ranks = packages.items[opts.ranks.first - 1 ..];
+    const chosen = if (opts.crates) |list| try listed(a, in_ranks, try Io.Dir.cwd().readFileAlloc(io, list, a, .limited(1 << 20)), w) else in_ranks;
     const all = try a.alloc(S, chosen.len);
     for (all, chosen) |*name, pkg| name.* = std.fs.path.basename(pkg.root);
 
@@ -343,6 +432,7 @@ pub fn run(a: A, io: Io, opts: Options, w: *Io.Writer) !u8 {
     try w.writeByte('\n');
     try workers.spent.print(w);
     if (since) |*s| try carry(&report.table, s, all, w);
+    ledger.settle(&report.table);
     const cwd = Io.Dir.cwd();
     const replaced = try files.hasFile(io, file);
     const previous: ?ledger.Table = since orelse if (replaced) try ledger.load(a, io, file) else null;
@@ -350,10 +440,10 @@ pub fn run(a: A, io: Io, opts: Options, w: *Io.Writer) !u8 {
     try report.summarize(w, if (previous) |*p| p else null);
     try ledger.save(a, io, file, &report.table);
     if (previous) |*p| {
-        _ = try @import("compare.zig").print(a, w, p, &report.table);
+        _ = try @import("compare.zig").print(a, w, p, &report.table, false);
         try w.print("saved {s}; the previous score is {s}\n", .{ file, opts.since orelse old });
     } else try w.print("saved {s}\n", .{file});
-    try whole(w, report.table.getPtrConst(.corpus), stage);
+    try whole(a, w, &report.table, stage);
     workers.remove();
     return 0;
 }
@@ -379,7 +469,7 @@ test "rust.session a partial score runs what failed and a tenth of the rest, the
     }
     var seen: std.StringHashMapUnmanaged(void) = .empty;
     for (0..10) |round| {
-        const same = try choose(a, &since, all.items, .score);
+        const same = try choose(a, &since, all.items, .code);
         // 19 passed, so two of them run; and four that did not or are new.
         try t.expectEqual(17, same.count());
         var next: ledger.Table = .initFill(.empty);
@@ -397,9 +487,9 @@ test "rust.session a partial score runs what failed and a tenth of the rest, the
         try carry(&next, &since, all.items, &out.writer);
         try t.expect(std.mem.indexOf(u8, out.written(), "\n17 crates were skipped.") != null);
         out.clearRetainingCapacity();
-        try whole(&out.writer, next.getPtrConst(.corpus), .flow);
+        try whole(a, &out.writer, &next, .flow);
         try t.expect(std.mem.endsWith(u8, out.written(), "; 17 more were whole when last scored\n"));
-        try t.expect(std.mem.startsWith(u8, out.written(), "whole crates of 6 scored: graph 5 lex 5 syntax 5 names 5 bodies 5 flow 4, "));
+        try t.expect(std.mem.startsWith(u8, out.written(), "whole crates of 6 scored: graph 5 lex 5 syntax 5 names 5 items 5 bodies 5 flow 4, "));
         try t.expectEqual(23, next.getPtr(.corpus).count());
         var report: Report = .{ .a = a, .table = next };
         try report.summarize(&out.writer, &since);
@@ -416,7 +506,8 @@ test "rust.session score counts a crate without its system library apart from th
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    var roots: ledger.Roots = .empty;
+    var table: ledger.Table = .initFill(.empty);
+    const roots = table.getPtr(.corpus);
     for ([_]S{ "", "x >= 2 (x-sys)", "x >= 2 (x-sys)" }, [_]S{ "a", "b", "c" }) |without, name| {
         var root: ledger.Root = .{ .dir = name, .without = without };
         for (rungs) |rung| root.cells.getPtr(rung).* = .{ .measured = true, .done = 1, .total = 1 };
@@ -424,13 +515,53 @@ test "rust.session score counts a crate without its system library apart from th
         try roots.put(a, name, root);
     }
     var out = Io.Writer.Allocating.init(a);
-    try whole(&out.writer, &roots, .flow);
-    try t.expectEqualStrings("whole crates of 3 scored: graph 1 lex 1 syntax 1 names 1 bodies 1 flow 1, on all of these 1; apart from those, 2 without a system library of this machine, 1 of them with nothing else against them\n", out.written());
+    try whole(a, &out.writer, &table, .flow);
+    try t.expectEqualStrings("whole crates of 3 scored: graph 1 lex 1 syntax 1 names 1 items 1 bodies 1 flow 1, on all of these 1; apart from those, 2 without a system library of this machine, 1 of them with nothing else against them\n", out.written());
     // Even one that is empty here is not whole.
     for (roots.values(), [_]ledger.Class{ .other_features, .source, .system }) |*root, class| root.* = .{ .dir = root.dir, .cells = root.cells, .class = class };
     out.clearRetainingCapacity();
-    try whole(&out.writer, &roots, .names);
+    try whole(a, &out.writer, &table, .names);
     try t.expectEqualStrings("whole crates of 3 scored: graph 1 lex 1 syntax 1 names 1, on all of these 1; 1 refused by its source (not in the counts): b; 1 for a system we do not have (not in the counts): c; 1 needs other features (scored with those of docs.rs): a\n", out.written());
+}
+
+test "rust.session score, plan and compare count no crate as whole that waits for another" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tables: [2]ledger.Table = @splat(.initFill(.empty));
+    for (&tables, 0..) |*table, later| {
+        // The library's own crates and one of the corpus lose their build outputs in the second score.
+        for ([_]struct { ledger.Group, S, ledger.Needs }{
+            .{ .sysroot, "libc", .initFill(&.{}) },
+            .{ .sysroot, "std", .init(.{ .sysroot = &.{"libc"}, .corpus = &.{} }) },
+            .{ .corpus, "user", .init(.{ .sysroot = &.{ "libc", "std" }, .corpus = &.{} }) },
+        }) |case| {
+            var root: ledger.Root = .{ .dir = "/x", .needs = case[2] };
+            for (rungs) |rung| root.cells.set(rung, .{ .measured = true, .done = 1, .total = 1 });
+            if (later == 1 and std.mem.eql(u8, case[1], "libc")) try root.rows.bad.append(a, .{ .key = 1, .rung = .names, .mark = .gap, .reason = "gap: build outputs" });
+            try table.getPtr(case[0]).put(a, case[1], root);
+        }
+        ledger.settle(table);
+    }
+    var out = Io.Writer.Allocating.init(a);
+    errdefer std.debug.print("{s}", .{out.written()});
+    try whole(a, &out.writer, &tables[0], .names);
+    try t.expectEqualStrings("whole crates of 1 scored: graph 1 lex 1 syntax 1 names 1, on all of these 1\nwhole crates of the library: 2 of 2\n", out.written());
+    out.clearRetainingCapacity();
+    try whole(a, &out.writer, &tables[1], .names);
+    try t.expectEqualStrings("whole crates of 1 scored: graph 1 lex 1 syntax 1 names 0, on all of these 0; blocked: 1 with nothing against them but a crate that they need: 1 wait for libc\nwhole crates of the library: 0 of 2; not answered themselves: libc\n", out.written());
+    out.clearRetainingCapacity();
+    var lost = Io.Writer.Allocating.init(a);
+    try t.expectEqual(0, try @import("plan.zig").print(a, &out.writer, &lost.writer, &tables[1], 1));
+    for ([_]S{ "0 of 1 crates are whole up to code. 1 causes stop 1, 0 have no cause.", "names gap: build outputs (stops 1)" }) |text| try t.expect(std.mem.indexOf(u8, out.written(), text) != null);
+    out.clearRetainingCapacity();
+    const compare = @import("compare.zig").print;
+    try t.expect(try compare(a, &out.writer, &tables[0], &tables[1], false));
+    for ([_]S{ "LOST names gap: build outputs: 1 in 1 crates", "WAITS names blocked by libc: 2 in 2 crates", "1 lost, 0 gap->wrong, 2 waiting" }) |text| try t.expect(std.mem.indexOf(u8, out.written(), text) != null);
+    out.clearRetainingCapacity();
+    // Nothing new: it waited before.
+    try t.expect(!try compare(a, &out.writer, &tables[1], &tables[1], false));
 }
 
 test "rust.session score counts gaps apart from errors and ranks single blockers" {

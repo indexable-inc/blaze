@@ -113,6 +113,17 @@ pub const Record = struct {
         return a.version.order(b.version) == .gt;
     }
 
+    /// Of the archive. A quote inside a string is escaped, so only the key itself matches.
+    pub fn checksum(self: Record) !?[32]u8 {
+        const key = "\"cksum\":\"";
+        const at = (mem.find(u8, self.line, key) orelse return null) + key.len;
+        const end = mem.findScalarPos(u8, self.line, at, '"') orelse return error.InvalidRegistryChecksum;
+        var out: [32]u8 = undefined;
+        if (end - at != 64) return error.InvalidRegistryChecksum;
+        _ = std.fmt.hexToBytes(&out, self.line[at..end]) catch return error.InvalidRegistryChecksum;
+        return out;
+    }
+
     pub fn package(self: Record, a: A) !m.Package {
         const entry = try std.json.parseFromSliceLeaky(Entry, a, self.line, .{ .ignore_unknown_fields = true });
         if (entry.v != 1 and entry.v != 2) return error.IndexSchemaVersion;
@@ -179,4 +190,17 @@ test "rust.package sparse index sorts versions and decodes schema extensions onl
     try t.expect(p.deps[0].kind == .build and !p.deps[0].default_features);
     try t.expectEqual(2, p.features.len);
     try t.expectEqualStrings("dep:a", p.features[0].values[1]);
+}
+
+test "rust.package the index gives the checksum of an archive" {
+    const t = std.testing;
+    const hex = @as([64]u8, @splat('a'));
+    for ([_]struct { S, ?anyerror, bool }{
+        .{ "{\"cksum\":\"" ++ hex ++ "\"}", null, true },
+        .{ "{\"name\":\"\\\"cksum\\\":\\\"\"}", null, false },
+        .{ "{\"cksum\":\"ab\"}", error.InvalidRegistryChecksum, false },
+    }) |case| {
+        const r: Record = .{ .version = undefined, .text = "", .yanked = false, .line = case[0] };
+        if (case[1]) |err| try t.expectError(err, r.checksum()) else try t.expectEqual(@as(?[32]u8, if (case[2]) @splat(0xaa) else null), try r.checksum());
+    }
 }

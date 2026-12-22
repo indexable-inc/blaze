@@ -180,7 +180,7 @@ fn capture(c: anytype, e: E, s: *Scope, changes: *Changes, x: *const h.Closure, 
             while (c.ts.tag(base) == .ref or (op != .unary and left != 0 and @import("operator.zig").contents(c, base) != null)) {
                 left -|= 1;
                 const boxed = @import("operator.zig").contents(c, base);
-                const target = boxed orelse c.table.shallow(c.ts.get(base).ref.ty);
+                const target = boxed orelse c.table.shallow(c.ts.field(base, .ref, .ty));
                 if (precise and !x.by_move) {
                     id = try places.intern(c.a, .{ .local = use.local, .parent = id, .field = null }, target);
                 } else {
@@ -213,7 +213,7 @@ fn capture(c: anytype, e: E, s: *Scope, changes: *Changes, x: *const h.Closure, 
             if (op == .index) precise = false;
             if (precise and op == .field) {
                 if (c.ts.tag(base) == .adt) {
-                    const adt = try c.q.adt(c.ts.get(base).adt.def);
+                    const adt = try c.q.adt(c.ts.field(base, .adt, .def));
                     precise = adt.kind == .struct_ and adt.repr.pack == null;
                 }
                 if (precise) id = try places.intern(c.a, .{ .local = use.local, .parent = id, .field = c.resolution[idx].field }, value);
@@ -242,7 +242,7 @@ fn capture(c: anytype, e: E, s: *Scope, changes: *Changes, x: *const h.Closure, 
             // A pointer is followed, not borrowed, and no place behind it is captured.
             if (c.ts.tag(base) == .ptr) indirect = true;
             if (c.ts.tag(base) != .ref) break;
-            base = c.table.shallow(c.ts.get(base).ref.ty);
+            base = c.table.shallow(c.ts.field(base, .ref, .ty));
             if (precise and !x.by_move) {
                 id = try places.intern(c.a, .{ .local = use.local, .parent = id, .field = null }, base);
             } else {
@@ -292,7 +292,7 @@ fn suspend_(c: anytype, e: E, s: *Scope, changes: *Changes, x: *const h.Closure,
     var inside = out.*;
     if (out.kind != .fn_once) try capture(c, e, s, changes, &borrowing, &inside, null);
     const captures = try c.a.alloc(t.Capture, x.params.len + inside.captures.len);
-    const inputs = c.ts.items(c.ts.get(out.signature.sig).sig.tys);
+    const inputs = c.ts.items(c.ts.field(out.signature.sig, .sig, .tys));
     for (captures[0..x.params.len], x.params, inputs[0..x.params.len]) |*cap, p, input| {
         const pat = c.b.pats[@backingInt(p.pat)];
         if (pat != .bind) return error.AsyncParameterPattern;
@@ -329,13 +329,13 @@ fn lent(c: anytype, closure: *const h.Closure, out: *t.Closure, place: t.Capture
         // What is behind a shared reference outlives the closure.
         var shared = by_ref and cap.mode.by_ref == .shared;
         var at = c.table.shallow(cap.ty);
-        if (by_ref) at = c.table.shallow(c.ts.get(at).ref.ty);
+        if (by_ref) at = c.table.shallow(c.ts.field(at, .ref, .ty));
         for (rest, path[path.len - rest.len ..]) |step, *slot| switch (step) {
             .deref => {
                 slot.* = .deref;
                 if (c.ts.tag(at) == .ref) {
-                    shared = shared or c.ts.get(at).ref.mutability == .not;
-                    at = c.table.shallow(c.ts.get(at).ref.ty);
+                    shared = shared or c.ts.field(at, .ref, .mutability) == .not;
+                    at = c.table.shallow(c.ts.field(at, .ref, .ty));
                 } else at = c.table.shallow(@import("operator.zig").contents(c, at) orelse return error.CapturedPlace);
             },
             .field => |f| {
@@ -378,8 +378,8 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
     const expected: []const ty.Arg = if (hint) |v| switch (c.ts.get(c.table.shallow(v))) {
         .fn_ptr => |p| blk: {
             regions = p.regions;
-            if (regions != 0) named = c.ts.get(c.ts.get(try fold.eraseFree(c.ts, c.table.shallow(v))).fn_ptr.sig).sig.tys;
-            break :blk c.ts.items(c.ts.get(try fold.erase(c.ts, p.sig)).sig.tys);
+            if (regions != 0) named = c.ts.field(c.ts.field(try fold.eraseFree(c.ts, c.table.shallow(v)), .fn_ptr, .sig), .sig, .tys);
+            break :blk c.ts.items(c.ts.field(try fold.erase(c.ts, p.sig), .sig, .tys));
         },
         .infer => try expectations(c, e, x.kind == .async_closure, c.table.shallow(v), &regions, &asked, &named),
         .dynamic => try objectSignature(c, e, c.table.shallow(v), &regions, &named),
@@ -599,9 +599,9 @@ pub fn prove(c: anytype, s: anytype, pred: T) anyerror!?Result {
 fn attempt(c: anytype, s: anytype, pred: T, quantified: bool) anyerror!?Result {
     var b = try useBound(c, pred) orelse return null;
     if (b.is_async) return null;
-    const cl = try c.lambda.get(c.ts.get(b.self).closure.def);
+    const cl = try c.lambda.get(c.ts.field(b.self, .closure, .def));
     if (@backingInt(cl.kind) > @backingInt(b.kind)) return solve.no(pred);
-    const sig = c.ts.items(c.ts.get(cl.signature.sig).sig.tys);
+    const sig = c.ts.items(c.ts.field(cl.signature.sig, .sig, .tys));
     const input = try c.ts.make(.{ .tuple = .{ .elems = try c.ts.list(sig[0 .. sig.len - 1]) } });
     // Regions are erased here, so generality is a fact of the closure.
     if (quantified and cl.signature.regions == 0 and try erasedRegions(c.ts, input) != 0) return solve.no(pred);
@@ -698,7 +698,7 @@ fn objectSignature(c: anytype, e: E, object: T, regions: *u32, named: *ty.List) 
             const said = try c.ts.list(erased);
             const args = c.ts.items(try fold.open(c.ts, p.args, said));
             if (args.len != 2 or c.ts.tag(args[1].term()) != .tuple or p.term.sort != .ty) return error.CallableObjectSignature;
-            const inputs = c.ts.items(c.ts.get(args[1].term()).tuple.elems);
+            const inputs = c.ts.items(c.ts.field(args[1].term(), .tuple, .elems));
             const values = try c.a.alloc(ty.Arg, inputs.len + 1);
             @memcpy(values[0..inputs.len], inputs);
             values[inputs.len] = .of(.ty, try fold.open(c.ts, p.term.term(), said));
@@ -763,7 +763,7 @@ fn expectations(c: anytype, e: E, is_async: bool, self: T, regions: *u32, kind: 
     const tuple = try calls.deferProjections(c, e, b.input);
     const output = if (b.output) |o| try calls.deferProjections(c, e, o) else try c.fresh(.general);
     if (c.pending.items.len != wanted) try calls.solve(c, false);
-    const input = c.ts.items(c.ts.get(tuple).tuple.elems);
+    const input = c.ts.items(c.ts.field(tuple, .tuple, .elems));
     const values = try c.a.alloc(ty.Arg, input.len + 1);
     for (values[0..input.len], input) |*v, arg| v.* = .of(.ty, try c.table.resolve(arg.term()));
     values[input.len] = .of(.ty, output);
@@ -911,7 +911,7 @@ const Places = struct {
                 try p.record(c, id, out, .shared, by_move);
                 precise = false;
             } else if (precise and !by_move) {
-                id = try p.intern(c.a, .{ .local = local, .parent = id, .field = null }, c.ts.get(ref).ref.ty);
+                id = try p.intern(c.a, .{ .local = local, .parent = id, .field = null }, c.ts.field(ref, .ref, .ty));
             } else {
                 precise = false;
                 indirect = true;
@@ -930,16 +930,16 @@ const Places = struct {
             },
             .ref => |r| {
                 const follow = precise and !by_move;
-                if (follow) id = try p.intern(c.a, .{ .local = local, .parent = id, .field = null }, c.ts.get(value).ref.ty);
+                if (follow) id = try p.intern(c.a, .{ .local = local, .parent = id, .field = null }, c.ts.field(value, .ref, .ty));
                 try p.destructure(c, id, r.pat, follow, indirect or !follow, by_move, out);
             },
             .tuple, .tuple_struct, .struct_ => {
                 var count: usize = 0;
                 if (node == .tuple) {
                     if (c.ts.tag(value) != .tuple) return error.CaptureTupleType;
-                    count = c.ts.items(c.ts.get(value).tuple.elems).len;
+                    count = c.ts.items(c.ts.field(value, .tuple, .elems)).len;
                 } else {
-                    const adt = try c.q.adt(c.ts.get(value).adt.def);
+                    const adt = try c.q.adt(c.ts.field(value, .adt, .def));
                     precise = precise and adt.kind == .struct_ and adt.repr.pack == null;
                     if (adt.kind == .enum_) try p.record(c, id, out, .shared, by_move);
                     const variant = adt.variants[c.pat_resolution[i].variant];

@@ -1,0 +1,3 @@
+//! borsh = { version = "=1.9.0", default-features = false, features = ["std"] }
+use borsh::{BorshDeserialize, from_slice, to_vec};
+fn main() { let v = (1u8, -2i32, "hé".to_string(), Some(vec![1.5f64]), [3u16; 2], std::collections::BTreeMap::from([(1u8, true)])); let b = to_vec(&v).unwrap(); println!("{b:?}"); println!("{:?}", from_slice::<(u8, i32, String, Option<Vec<f64>>, [u16; 2], std::collections::BTreeMap<u8, bool>)>(&b)); println!("{:?} {:?} {:?}", from_slice::<u32>(&[1, 2]).map_err(|e| e.to_string()), from_slice::<bool>(&[2]).map_err(|e| e.to_string()), from_slice::<u8>(&[2, 3]).map_err(|e| e.to_string())); println!("{:?}", String::deserialize(&mut &b"\x02\0\0\0hix"[..])); }

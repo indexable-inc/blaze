@@ -41,6 +41,11 @@ test "rust.code inline assembly runs with every kind of operand" {
             "fn f()->i32{let a=[7i32,37]; let mut r:i32=0; unsafe{asm!(\"ldr w9, [x1, #4] // load\", \"str w9, [{to}]\", to=in(reg) &raw mut r, in(\"x1\") &raw const a, out(\"x9\") _, options(nostack));} r}",
             "fn f()->i32{let a=[7i32,37]; let mut r:i32=0; unsafe{asm!(\"mov eax, dword ptr [rsi + 4] # load\", \"mov [{to}], eax\", to=in(reg) &raw mut r, in(\"rsi\") &raw const a, out(\"eax\") _, options(nostack));} r}",
         },
+        // AT&T syntax, which only one of the two has.
+        .{
+            "fn f()->i32{let r:i32; unsafe{asm!(\"mov {0:w}, #37\", out(reg) r);} r}",
+            "#[unsafe(naked)] extern \"sysv64\" fn n(a:u64)->u64{naked_asm!(\"leaq 1(%rdi,%rdi), %rax\", \"retq\", options(att_syntax))} fn f()->i32{let mut a=[7u64,20]; let p=&raw mut a; let r:u64; unsafe{asm!(\"mov 8({0}), {1}\", \"addq ${2}, {1}\", \"btsq $3, ({0})\", in(reg) p, out(reg) r, const 1+1, options(att_syntax));} (r+n(7)) as i32}",
+        },
         // Many inputs take every register that the caller keeps too, and its values survive.
         .{
             "fn g(a:u64)->u64{let r:u64; unsafe{asm!(\"add {o}, {a}, {b}\", \"add {o}, {o}, {c}\", \"add {o}, {o}, {d}\", \"mov x20, #0\", \"mov x21, #0\", \"mov x28, #0\", a=in(reg) a, b=in(reg) 1u64, c=in(reg) 2u64, d=in(reg) 3u64, o=out(reg) r, out(\"x20\") _, out(\"x21\") _, out(\"x28\") _);} r} fn f()->i32{let mut s=0; let mut i=0; while i<4 {s+=g(i)+i; i+=1;} s as i32+1}",
@@ -207,5 +212,34 @@ test "rust.code inline assembly that cannot be encoded is refused by name" {
         const source = try std.mem.concat(a, u8, &.{ lang, prelude ++ row[0] ++ "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{ f() }" });
         try std.testing.expect(std.meta.isError(compile.singleEdition(a, source, null, &product, .rust2024)));
         try std.testing.expectEqualStrings(row[1], product.fault.?);
+    }
+}
+
+test "rust.code an intrinsic with two encodings takes the one of the function around it" {
+    const lib = "#[lang=\"copy\"] trait Duplicable {} #[lang=\"drop\"] trait Dispose {} #[repr(simd)] struct V([i32;4]); #[repr(simd)] struct B([u8;16]); impl Duplicable for V{} impl Duplicable for B{} unsafe extern \"llvm-intrinsic\"{#[link_name=\"llvm.x86.avx512.vpdpbusd.128\"] fn dot(_:V,_:B,_:B)->V;} ";
+    const vex = [_]u8{ 0xc4, 0xe2, 0x71, 0x50, 0xc2 };
+    const wide = [_]u8{ 0x62, 0xf2, 0x75, 0x08, 0x50, 0xc2 };
+    inline for (.{
+        .{ "#[target_feature(enable=\"avxvnni\")]", &vex, "" },
+        .{ "#[inline] #[target_feature(enable=\"avx512vnni,avx512vl\")]", &wide, "" },
+        .{ "", &wide, "GapVendorIntrinsic llvm.x86.avx512.vpdpbusd.128 without a processor that has it" },
+    }) |row| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var product: mono.Product = .{ .target = .sysv, .cfg = &.{ .{ .key = "target_os", .value = "linux" }, .{ .key = "target_arch", .value = "x86_64" } } };
+        errdefer std.debug.print("{s}: {?s}\n", .{ row[0], product.fault });
+        const source = try std.mem.concat(a, u8, &.{ mono.fixture[0..std.mem.find(u8, mono.fixture, "fn leaf").?], lib ++ row[0] ++ " unsafe fn g(v:V,b:B)->V{unsafe{dot(v,b,b)}} #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{unsafe{g(V([1,2,3,4]),B([1;16]));} 0}" });
+        const made = compile.single(a, source, null, &product);
+        if (row[2].len != 0) {
+            try std.testing.expectError(error.GapVendorIntrinsic, made);
+            try std.testing.expectEqualStrings(row[2], product.fault.?);
+            continue;
+        }
+        try made;
+        const found = for (product.module.functions.items) |f| {
+            if (f.machine) |m| if (std.mem.find(u8, m.code, row[1]) != null) break true;
+        } else false;
+        try std.testing.expect(found);
     }
 }

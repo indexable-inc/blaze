@@ -3,8 +3,12 @@
 extern crate proc_macro;
 use proc_macro::{Ident, Span, TokenStream, TokenTree};
 
+/// What it prints must not reach the answer.
 #[proc_macro]
-pub fn same(input: TokenStream) -> TokenStream { input }
+pub fn same(input: TokenStream) -> TokenStream {
+    println!("same");
+    input
+}
 
 /// Whether anything outside the grant can be read, or the library's path is known.
 #[proc_macro]
@@ -109,3 +113,12 @@ pub fn keeps(input: TokenStream) -> TokenStream {
 /// `struct ToldNAMES;` of all that `keeps` saw in this crate.
 #[proc_macro]
 pub fn tells(_: TokenStream) -> TokenStream { unit(&format!("Told{}", KEPT.lock().unwrap().concat())) }
+
+static COUNTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// `struct CountedNLineL;`: the how many-th call this is, and where. It counts before it asks.
+#[proc_macro]
+pub fn counts(_: TokenStream) -> TokenStream {
+    let n = 1 + COUNTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    unit(&format!("Counted{n}Line{}", Span::call_site().start().line()))
+}

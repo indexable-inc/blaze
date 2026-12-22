@@ -233,8 +233,7 @@ pub const Crate = struct {
 
     /// Whether the impls of `other` count here: it is this crate, one that it uses, or a library.
     pub fn sees(c: *const Crate, other: ids.Crate) bool {
-        const i = @backingInt(other);
-        if (other == c.options.id or (i < c.loaded.items.len and c.loaded.items[i])) return true;
+        if (c.loads(other)) return true;
         for (c.options.libraries) |lib| if (lib.options.id == other) return true;
         return false;
     }
@@ -242,14 +241,19 @@ pub const Crate = struct {
     /// Whether rustc would load the crate of `d` here. One session holds the crates of many programs, and their
     /// impls for `[T]` or `str` are all in one index: a crate without `alloc` has no `to_vec`.
     pub fn links(c: *const Crate, d: Def) bool {
-        return d.owner() == c.options.id or (d.crate < c.loaded.items.len and c.loaded.items[d.crate]);
+        return c.loads(d.owner());
+    }
+
+    pub fn loads(c: *const Crate, other: ids.Crate) bool {
+        const i = @backingInt(other);
+        return other == c.options.id or (i < c.loaded.items.len and c.loaded.items[i]);
     }
 
     pub fn externalCrate(c: *Crate, name: Symbol) !?Def {
         if (name == c.table.self_kw) return c.table.root;
         if (c.table.externs.get(name)) |root| return root;
         for (c.options.libraries) |lib| {
-            if (lib.row(lib.table.root).name != name) continue;
+            if (lib.column(lib.table.root, .name) != name) continue;
             try c.borrow(lib);
             return lib.table.root;
         }
@@ -266,11 +270,11 @@ pub const Crate = struct {
         var pos = owner;
         var scope_id = c.scope(owner);
         while (scope_id != c.table.root) {
-            if (c.row(scope_id).name == .empty) {
+            if (c.column(scope_id, .name) == .empty) {
                 if (c.previous(scope_id, pos, name)) |d| return d;
-                pos = c.row(scope_id).parent;
+                pos = c.column(scope_id, .parent);
             }
-            scope_id = c.scope(c.row(scope_id).parent);
+            scope_id = c.scope(c.column(scope_id, .parent));
         }
         return c.previous(.none, pos, name);
     }
@@ -303,9 +307,12 @@ pub const Crate = struct {
     pub fn home(c: *const Crate, d: Def) *const Crate {
         return if (d.owner() == c.options.id) c else c.foreign.items[d.crate].?;
     }
-    /// Inline, so that a caller which wants one column loads one column.
-    pub inline fn row(c: *const Crate, d: Def) defs.Row {
+    pub fn row(c: *const Crate, d: Def) defs.Row {
         return c.home(d).rows.get(d.index);
+    }
+    /// One field of the row, without a copy of the rest.
+    pub inline fn column(c: *const Crate, d: Def, comptime field: std.meta.FieldEnum(defs.Row)) @FieldType(defs.Row, @tagName(field)) {
+        return c.home(d).rows.items(field)[d.index];
     }
     pub fn children(c: *const Crate, d: Def) []const Def {
         const h = c.home(d);
@@ -316,6 +323,9 @@ pub const Crate = struct {
         const h = c.home(d);
         return h.written.get(d.index) orelse h.metadata.items[d.index].places;
     }
+    pub fn askedOf(c: *const Crate, d: Def) attrs_mod.AskedSet {
+        return c.home(d).metadata.items[d.index].asked;
+    }
     pub fn gated(c: *const Crate, item: Def) bool {
         return c.needs(item) != null;
     }
@@ -325,12 +335,17 @@ pub const Crate = struct {
     /// The feature that this crate must enable to use the item, and has not.
     pub fn needs(c: *const Crate, item: Def) ?Symbol {
         if (item.owner() == c.options.id) return null;
+        const feature = c.unstable(item) orelse return null;
+        return if (c.enables(feature)) null else feature;
+    }
+    /// The feature that the item is behind, enabled or not.
+    fn unstable(c: *const Crate, item: Def) ?Symbol {
         const h = c.home(item);
         var d = item;
-        while (d != Def.none) : (d = h.row(d).parent) switch (h.metadata.items[d.index].stability) {
+        while (d != Def.none) : (d = h.column(d, .parent)) switch (h.metadata.items[d.index].stability) {
             .inherited => {},
             .stable => return null,
-            .unstable => |feature| return if (c.enables(feature)) null else feature,
+            .unstable => |feature| return feature,
         };
         return null;
     }
@@ -602,7 +617,7 @@ pub const Crate = struct {
     }
     /// The expansion that wrote a block's first token.
     fn wrote(c: *const Crate, block: Def) ids.Context {
-        const at = c.row(block).place;
+        const at = c.column(block, .place);
         return c.view(at.buffer).tokens.context(@backingInt(c.ast(at.buffer).token(at.node)));
     }
     /// The name under which `scope` keeps what `token` declares or looks for. A name that an opaque
@@ -646,7 +661,7 @@ pub const Crate = struct {
             if (@import("collect.zig").transparency(c, d) == .@"opaque") {
                 // What this expansion wrote into the blocks around precedes its definition site.
                 var around = scope_id;
-                while (!global and around != c.table.root and c.row(around).name == .empty) : (around = c.scope(c.row(around).parent)) {
+                while (!global and around != c.table.root and c.column(around, .name) == .empty) : (around = c.scope(c.column(around, .parent))) {
                     const written = seg[0];
                     seg[0] = try c.hygienic(around, p, tok);
                     defer seg[0] = written;
@@ -686,8 +701,28 @@ pub const Crate = struct {
             if (in_constant) .constant_local else .outer_local
         else
             .unresolved_path;
+        if (code == .unresolved_path and seg.len > 1 and ns != .macros) {
+            const lost = c.absent(scope_id, seg, begin);
+            if (lost.unstable) {
+                const whole = try c.a.alloc(Str, seg.len);
+                for (whole, seg) |*text_, s| text_.* = c.text(s);
+                try c.fault(p, .unresolved_unstable, try std.mem.join(c.a, "::", whole));
+            } else try c.fault(p, code, c.text(seg[lost.at]));
+            return .{ .res = .err };
+        }
         try c.fault(p, code, c.text(seg[0]));
         return .{ .res = .err };
+    }
+    /// The first segment of an unresolved path that is not there, and whether the module before it is another crate's
+    /// and unstable.
+    fn absent(c: *Crate, scope_id: Def, seg: []const Symbol, begin: imports.Start) struct { at: usize, unstable: bool = false } {
+        var n = seg.len - 1;
+        while (n != 0) : (n -= 1) {
+            const r = c.table.resolve(scope_id, .types, seg[0..n], begin) orelse continue;
+            if (r.unresolved != 0 or r.res != .def) continue;
+            return .{ .at = n, .unstable = r.res.def.owner() != c.options.id and c.unstable(r.res.def) != null };
+        }
+        return .{ .at = 0 };
     }
     pub fn add(c: *Crate, r: defs.Row, m: attrs_mod.Attrs) !Def {
         const d = try Def.init(c.options.id, @intCast(c.rows.len));
@@ -767,13 +802,17 @@ pub const Crate = struct {
         var n: usize = 0;
         for (all) |m| n += @intFromBool(m.places.len != 0);
         var places: Sparse([]const Place).Builder = try .init(c.a, all.len, n);
-        for (all, 0..) |m, i| if (m.places.len != 0) places.put(@intCast(i), m.places);
+        for (all, 0..) |m, i| if (m.places.len != 0) {
+            places.put(@intCast(i), m.places);
+            m.asked = attrs_mod.asked(c.buffers.items, m.places);
+        };
         c.written = places.finish();
         c.metadata = .fromOwnedSlice(try attrs_mod.Attrs.share(c.a, c.work, all));
         c.buffers = .fromOwnedSlice(try c.a.dupe(defs.Source, c.buffers.items));
         c.mates = .fromOwnedSlice(try c.a.dupe(std.meta.Child(@TypeOf(c.mates.items)), c.mates.items));
         c.outputs = try c.outputs.clone(c.a);
         c.params = try c.params.clone(c.a);
+        c.matchers = .empty;
         c.sites = .empty;
         c.frames = .empty;
         c.history = .empty;
@@ -810,7 +849,7 @@ pub const Crate = struct {
                 for (c.table.names(d)) |key| {
                     if (key.ns != .types) continue;
                     const res = c.table.resolve(d, .types, &.{key.name}, .scope) orelse continue;
-                    if (res.res == .def and c.row(res.res.def).kind == .trait) try traits_list.append(c.a, res.res.def);
+                    if (res.res == .def and c.column(res.res.def, .kind) == .trait) try traits_list.append(c.a, res.res.def);
                 }
                 if (i != 0 and c.rows.items(.name)[i] == .empty) {
                     const inherited = c.traits.get(c.scope(parents[i])).?;
@@ -828,7 +867,7 @@ pub const Crate = struct {
                     for (c.table.names(prelude)) |key| {
                         if (key.ns != .types) continue;
                         const res = c.lookup(prelude, .types, key.name) orelse continue;
-                        if (res == .def and c.row(res.def).kind == .trait and std.mem.indexOfScalar(Def, traits_list.items, res.def) == null) try traits_list.append(c.a, res.def);
+                        if (res == .def and c.column(res.def, .kind) == .trait and std.mem.indexOfScalar(Def, traits_list.items, res.def) == null) try traits_list.append(c.a, res.def);
                     }
                 }
                 try c.traits.put(c.a, d, traits_list.items);
@@ -876,13 +915,13 @@ pub fn build(a: A, o: Options) !Crate {
             const prelude_def = lib.table.prelude orelse continue;
             if (prelude_def.owner() != lib.options.id) continue;
             try c.borrow(lib);
-            const provider = lib.row(lib.table.root).name;
+            const provider = lib.column(lib.table.root, .name);
             try c.table.external(provider, lib.table.root);
             // Edition 2015 use paths begin at the injected extern in the root.
             if (o.edition == .rust2015 and flags.no_std == meta.no_core)
                 try c.table.define(root, .types, provider, lib.table.root, .{ .restricted = root });
             {
-                const parent = lib.row(prelude_def).parent;
+                const parent = lib.column(prelude_def, .parent);
                 const edition = try c.intern(try std.mem.concat(a, u8, &.{ "rust_", o.edition.name() }));
                 if (lib.lookup(parent, .types, edition)) |r| {
                     if (r != .def) return error.InvalidPrelude;
@@ -916,8 +955,8 @@ test "rust.names crate resolves an expanded item in a signature and a parameter 
     try std.testing.expectEqual(3, c.children(c.table.root).len);
     try std.testing.expectEqual(5, c.resolved);
     const s = try c.intern("A");
-    try std.testing.expectEqual(defs.Kind.struct_, c.row(c.lookup(c.table.root, .types, s).?.def).kind);
-    try std.testing.expectEqual(defs.Kind.constructor, c.row(c.lookup(c.table.root, .values, s).?.def).kind);
+    try std.testing.expectEqual(defs.Kind.struct_, c.column(c.lookup(c.table.root, .types, s).?.def, .kind));
+    try std.testing.expectEqual(defs.Kind.constructor, c.column(c.lookup(c.table.root, .values, s).?.def, .kind));
 }
 
 test "rust.names prelude, module attributes, opaque expressions and exported constructors" {
@@ -1118,4 +1157,48 @@ test "rust.names a printed path replaces only the directory it stands for" {
     const own = try (Printed{ .dir = "/a/app", .as = "" }).file(t.allocator, "/a/app/src/main.rs");
     defer t.allocator.free(own);
     try t.expectEqualStrings("src/main.rs", own);
+}
+
+test "rust.names an unresolved path names the segment that is not there, and an unstable module of another crate" {
+    const t = std.testing;
+    const fixture = struct {
+        fn read(_: A, file: Str) !Str {
+            if (std.mem.eql(u8, file, "provider")) return "#[unstable(feature = \"inner\", issue = \"none\")] pub mod inner { pub fn here() {} #[stable(feature = \"x\", since = \"1\")] pub mod kept {} } pub mod open {}";
+            return
+            \\#![feature(inner)]
+            \\mod own { pub mod deep {} }
+            \\fn a() { provider::inner::here(); }
+            \\fn b() { provider::inner::gone(); }
+            \\fn c() { provider::inner::kept::gone(); }
+            \\fn d() { provider::open::gone(); }
+            \\fn e() { own::deep::gone(); }
+            \\fn f() { own::lost::gone(); }
+            \\fn g() { lost::gone(); }
+            ;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const syms = try a.create(Symbols);
+    try syms.init(a);
+    const lib = try build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "provider", .file = "provider", .read = fixture.read, .edition = .rust2021 });
+    const c = try build(a, .{ .symbols = syms, .id = @fromBackingInt(1), .name = "client", .file = "client", .read = fixture.read, .edition = .rust2021, .deps = &.{.{ .name = "provider", .crate = &lib }} });
+    const want = [_]struct { defs.Code, Str }{
+        .{ .unresolved_unstable, "provider::inner::gone" },
+        .{ .unresolved_path, "gone" },
+        .{ .unresolved_path, "gone" },
+        .{ .unresolved_path, "gone" },
+        .{ .unresolved_path, "lost" },
+        .{ .unresolved_path, "lost" },
+    };
+    var found: usize = 0;
+    for (c.faults()) |f| {
+        if (f.code != .unresolved_path and f.code != .unresolved_unstable) continue;
+        errdefer std.debug.print("{d}: {t} {s}\n", .{ found, f.code, f.text });
+        try t.expectEqual(want[found][0], f.code);
+        try t.expectEqualStrings(want[found][1], f.text);
+        found += 1;
+    }
+    try t.expectEqual(want.len, found);
 }

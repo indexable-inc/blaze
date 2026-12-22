@@ -1,8 +1,8 @@
 //! hyper = { version = "=1.6.0", default-features = false, features = ["client", "server", "http1", "http2"] }
 //! http-body-util = "=0.1.3"
-//! tokio = { version = "=1.47.1", default-features = false, features = ["rt", "io-util", "sync", "time"] }
+//! tokio = { version = "=1.47.1", features = ["full"] }
 //! bytes = "=1.12.2"
-//! futures-util = { version = "=0.3.31", default-features = false, features = ["std"] }
+//! futures-util = { version = "=0.3.31", default-features = false, features = ["std", "sink", "io"] }
 use bytes::Bytes;
 use futures_util::stream;
 use http_body_util::{BodyExt, Full, StreamBody, combinators::BoxBody};

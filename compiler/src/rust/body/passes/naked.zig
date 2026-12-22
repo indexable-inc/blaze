@@ -14,7 +14,7 @@ const allowed: []const []const u8 = &.{
 
 pub fn check(q: anytype, b: *const hir.Body) !?Fault {
     const kind = q.kind(b.owner);
-    const naked = (kind == .fn_ or kind == .assoc_fn) and data.hasAttribute(q, b.owner, "naked");
+    const naked = (kind == .fn_ or kind == .assoc_fn) and data.hasAttribute(q, b.owner, .naked);
     const only = if (naked) text(b) else null;
     for (b.exprs, 0..) |n, i| {
         if (n != .asm_ or n.asm_.kind == .global) continue;
@@ -33,7 +33,7 @@ pub fn check(q: anytype, b: *const hir.Body) !?Fault {
         return .{ .code = .naked_attribute, .origin = b.expr_origins[@backingInt(b.value)] };
     }
     // The text would rely on a convention that is not written down. rustc wants a feature for it.
-    if (q.types.get((try q.signature(b.owner)).sig).sig.abi == .empty) return error.GapNakedRustAbi;
+    if (q.types.field((try q.signature(b.owner)).sig, .sig, .abi) == .empty) return error.GapNakedRustAbi;
     return null;
 }
 

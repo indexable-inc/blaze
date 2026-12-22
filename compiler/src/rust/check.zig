@@ -129,7 +129,7 @@ pub fn body(a: A, ts: ty.Types, q: *Database.Worker, cache: *flows.Cache, d: Def
 pub const rules = .{ items.check.orphan, items.check.coherence, items.check.wellFormed };
 
 pub fn hasBody(root: *const Crate, d: Def, kind: defs.Kind) bool {
-    const p = root.row(d).place;
+    const p = root.column(d, .place);
     return switch (kind) {
         .fn_, .assoc_fn, .const_, .assoc_const, .static => switch (root.ast(p.buffer).get(p.node)) {
             .item_fn => |x| x.body != .none,
@@ -139,7 +139,7 @@ pub fn hasBody(root: *const Crate, d: Def, kind: defs.Kind) bool {
         },
         .global_asm => true,
         // The default of a field, and `const { .. }`: the body around that one only gives it its types.
-        .anon_const => root.row(d).const_context == .inline_body or root.row(root.row(d).parent).kind == .field,
+        .anon_const => root.column(d, .const_context) == .inline_body or root.column(root.column(d, .parent), .kind) == .field,
         .module, .struct_, .union_, .enum_, .variant, .constructor, .trait, .trait_alias, .type_alias, .impl, .assoc_type, .field, .param_type, .param_const, .param_lifetime, .opaque_type, .param_impl, .closure, .foreign_mod, .foreign_type, .macro, .extern_crate, .use => false,
     };
 }
@@ -174,7 +174,7 @@ const Lane = struct {
     fn refuse(l: *Lane, d: Def, err: anyerror) A.Error!void {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         const c = l.q.db.crates[d.crate];
-        const at: Site = .{ .crate = c, .place = c.row(d).place };
+        const at: Site = .{ .crate = c, .place = c.column(d, .place) };
         try l.queries();
         // The query that failed left its reason, here or where it was asked first. Which one is chance, so `program`
         // drops this where the reason stands at the same place.
@@ -186,7 +186,7 @@ const Lane = struct {
     fn queries(l: *Lane) A.Error!void {
         for (l.q.faults.items[l.taken..]) |f| {
             const c = l.q.db.crates[f.def.crate];
-            try l.faults.append(l.keep, .{ .cause = .item, .state = f.state, .codes = try numbered(l.keep, l.q.text(f.reason)), .reason = l.q.text(f.reason), .at = .{ .crate = c, .place = c.row(f.def).place } });
+            try l.faults.append(l.keep, .{ .cause = .item, .state = f.state, .codes = try numbered(l.keep, l.q.text(f.reason)), .reason = l.q.text(f.reason), .at = .{ .crate = c, .place = c.column(f.def, .place) } });
         }
         l.taken = l.q.faults.items.len;
     }
@@ -194,7 +194,7 @@ const Lane = struct {
     fn body(l: *Lane, d: Def) !void {
         const c = l.q.db.crates[d.crate];
         l.q.current = c.options.id;
-        _ = l.scratch.reset(.{ .retain_with_limit = 1 << 20 });
+        _ = l.scratch.reset(.{ .retain_with_limit = @import("../fast/arena.zig").scratch_kept });
         var cost: Cost = .{};
         defer {
             l.typed_ns += cost.body_ns;
@@ -454,7 +454,7 @@ fn nameCodes(code: defs.Code) []const u16 {
     return switch (code) {
         .syntax, .unresolved_macro, .no_rule_matched, .recursion_limit, .invalid_attribute, .compile_error, .missing_library, .gap => &.{},
         .unresolved_import => &.{ 432, 433, 463 },
-        .unresolved_path => &.{ 261, 405, 408, 411, 412, 416, 423, 424, 425, 426, 433, 531, 532, 573, 574, 576 },
+        .unresolved_path, .unresolved_unstable => &.{ 261, 405, 408, 411, 412, 416, 423, 424, 425, 426, 433, 531, 532, 573, 574, 576 },
         .outer_parameter => &.{401},
         .outer_label => &.{767},
         .outer_local => &.{434},
@@ -462,9 +462,11 @@ fn nameCodes(code: defs.Code) []const u16 {
         .shadowed => &.{530},
         .no_module => &.{577},
         .unrelated_module => &.{742},
+        .dependent_parameter => &.{770},
+        .lifetime_name => &.{ 262, 637 },
         .ambiguous => &.{659},
         .private => &.{ 603, 616, 624, 364, 365 },
-        .duplicate => &.{ 428, 403, 415, 416, 252, 254, 255, 260, 496 },
+        .duplicate => &.{ 428, 403, 415, 416, 252, 254, 255, 259, 260, 496 },
         .missing_file => &.{583},
         .feature_gate => &.{658},
     };

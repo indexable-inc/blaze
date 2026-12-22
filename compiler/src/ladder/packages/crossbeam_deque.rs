@@ -1,0 +1,3 @@
+//! crossbeam-deque = "=0.8.8"
+use crossbeam_deque::{Injector, Steal, Worker};
+fn main() { let w = Worker::new_lifo(); let f = Worker::new_fifo(); for i in 0..100 { w.push(i); f.push(i); } println!("{:?} {:?} {:?}", w.pop(), f.pop(), w.stealer().steal()); println!("{:?} {}", w.stealer().steal_batch_and_pop(&f), f.len()); let q = Injector::new(); for i in 0..1000u64 { q.push(i); } let t: u64 = std::thread::scope(|s| (0..4).map(|_| s.spawn(|| { let l = Worker::new_fifo(); let mut n = 0; loop { while let Some(x) = l.pop() { n += x; } match q.steal_batch_and_pop(&l) { Steal::Success(x) => n += x, Steal::Empty => break n, Steal::Retry => {} } } })).collect::<Vec<_>>().into_iter().map(|h| h.join().unwrap()).sum()); println!("{t} {}", q.is_empty()); }

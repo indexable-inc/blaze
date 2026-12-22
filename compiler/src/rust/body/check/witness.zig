@@ -8,7 +8,7 @@ const Term = ty.Term;
 const Bare = struct {
     ts: ty.Types,
 
-    pub fn visit(b: Bare, t: Term) std.mem.Allocator.Error!Term {
+    pub fn visit(b: Bare, t: Term) ty.Error!Term {
         if (!b.ts.flags(t).has_via) return t;
         const k = b.ts.get(t);
         return if (k == .via) b.visit(k.via.ty) else fold.mapChildren(b.ts, t, b);
@@ -18,7 +18,7 @@ const Bare = struct {
 /// A variable may already stand for a witness type.
 pub fn mentions(c: anytype, t: Term) !bool {
     const f = c.ts.flags(t);
-    return f.has_via or f.has_infer and c.ts.flags(try c.table.resolve(t)).has_via;
+    return f.has_via or f.has_infer and (try c.table.holds(t)).has_via;
 }
 
 /// Coerces between types that differ only by freely converting witnesses.
@@ -36,8 +36,8 @@ pub fn convert(c: anytype, e: anytype, a: Term, b: Term) anyerror!?Term {
     const from = try c.table.resolve(a);
     const to = try c.table.resolve(b);
     if (x == .ref and y == .ref and (x.ref.mutability == .mut or y.ref.mutability == .not)) {
-        const inner = c.ts.get(from).ref.ty;
-        if (try eq(&c.table, try free(c.ts, inner), try free(c.ts, c.ts.get(to).ref.ty))) {
+        const inner = c.ts.field(from, .ref, .ty);
+        if (try eq(&c.table, try free(c.ts, inner), try free(c.ts, c.ts.field(to, .ref, .ty)))) {
             const borrow = try c.ts.make(.{ .ref = .{ .ty = inner, .region = .re_erased, .mutability = y.ref.mutability } });
             try c.adjust(e, .{ .deref = null }, inner);
             try c.adjust(e, .{ .borrow = .{ .mutability = y.ref.mutability, .two_phase = false } }, borrow);
