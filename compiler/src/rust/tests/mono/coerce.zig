@@ -21,6 +21,9 @@ test "rust.mono boxed objects run, end and measure what their vtable names" {
         .{ "fn go(l:*mut i32){let mut d=Wide(1,2); let v:*mut dyn Show=&mut d; unsafe{*l=(size_of_val(v)*100+align_of_val(v)) as i32;}}", 3232 },
         .{ "fn go(l:*mut i32){let t=Tail{head:1,rest:Wide(1,2)}; let v:&Tail<dyn Show>=&t; unsafe{*l=(size_of_val(v)*100+align_of_val(v)) as i32;}}", 6432 },
         .{ "fn go(l:*mut i32){let t=Tail{head:1,rest:[1u8,2,3]}; let v:&Tail<[u8]>=&t; unsafe{*l=(size_of_val(v)*100+align_of_val(v)) as i32;}}", 602 },
+        // The object starts where its own alignment lets it, also inside another struct and behind a second pointer.
+        .{ "fn go(l:*mut i32){let t=Tail{head:1,rest:Wide(1,30)}; let v:&Tail<dyn Show>=&t; let u=Tail{head:1,rest:7i32}; let w:&Tail<dyn Show>=&u; unsafe{*l=v.rest.show()+w.rest.show();}}", 37 },
+        .{ "fn go(l:*mut i32){let t=Tail{head:1,rest:Tail{head:2,rest:Wide(1,30)}}; let v:&Tail<Tail<dyn Show>>=&t; let r=&v; let s=&r.rest.rest; unsafe{*l=s.show()+r.rest.head as i32+5;}}", 37 },
     }) |row| try @import("../programs.zig").expectSource(items ++ row[0], row[1]);
 }
 
@@ -51,6 +54,37 @@ test "rust.code unsizing through structs, to slices and to objects" {
         "fn f()->i32{let c=Counted{n:7,data:[10i32,20]}; let h:Held<Counted<[i32]>,i32>=hold(&c,7); let s=unsafe{&*h.raw.p}; sum(&s.data)+h.tag}",
         "const fn g()->i32{let c=Counted{n:7,data:[10i32,20]}; let h:Raw<Counted<[i32]>>=Raw{p:&c as *const Counted<[i32;2]>}; let s=unsafe{&*h.p}; sum(&s.data)+s.n as i32} const K:i32=g(); fn f()->i32{K}",
     }) |case| dispatch.expectProgram(prelude, case, 37) catch |err| {
+        std.debug.print("case {t}: {s}\n", .{ err, case });
+        failed += 1;
+    };
+    try std.testing.expectEqual(0, failed);
+}
+
+test "rust.code pointers and integers behind a pattern" {
+    const dispatch = @import("../programs.zig");
+    const prelude =
+        \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {} #[lang="panic_bounds_check"] const fn bounds(i:usize,n:usize)->!{loop{}}
+        \\#[lang="unsize"] trait Unsize<T:PointeeSized>:PointeeSized {} #[lang="coerce_unsized"] trait CoerceUnsized<T:PointeeSized>:Sized {}
+        \\impl<'a,'b:'a,T:PointeeSized+Unsize<U>,U:PointeeSized> CoerceUnsized<&'a U> for &'b T {}
+        \\impl<T:PointeeSized> Duplicable for *const T {} impl<T:PointeeSized> Duplicable for &T {}
+        \\#[rustc_builtin_macro(pattern_type)] macro_rules! refined {($($t:tt)*)=>{}} #[rustc_intrinsic] const unsafe fn transmute<T,U>(x:T)->U;
+        \\struct Solid<T:PointeeSized>{p:refined!(*const T is !null)} struct Boxed<T:PointeeSized>(Solid<T>,()); struct Pos(refined!(u32 is 1..)); enum Maybe<T>{No,Yes(T)}
+        \\const fn solid<T>(x:&T)->Boxed<T>{Boxed(Solid{p:unsafe{transmute(x)}},())} const fn many<'a>(x:&'a [i32])->Boxed<[i32]>{Boxed(Solid{p:unsafe{transmute(x)}},())}
+        \\const fn see<'a>(b:&'a Boxed<[i32]>)->&'a [i32]{unsafe{&*transmute::<refined!(*const [i32] is !null),*const [i32]>(b.0.p)}}
+        \\struct Inner{a:u8,code:i32}
+        \\
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var failed: usize = 0;
+    for ([_][]const u8{
+        "const fn run()->i32{let x=[1,30,7]; let b=many(&x); let s=see(&b); s[1]+s[2]}",
+        "const fn run()->i32{let x=Inner{a:1,code:37}; let b=solid(&x); let c=b; unsafe{(*transmute::<refined!(*const Inner is !null),&Inner>(c.0.p)).code}}",
+        "const fn run()->i32{let x:Pos=unsafe{transmute(37u32)}; let m=Maybe::Yes(x); match m{Maybe::Yes(v)=>unsafe{transmute::<Pos,i32>(v)},Maybe::No=>0}}",
+        "const fn run()->i32{let m:Maybe<Pos>=unsafe{transmute(0u32)}; match m{Maybe::Yes(_)=>0,Maybe::No=>37}}",
+        "const fn pass(b:Boxed<[i32]>,n:usize)->Boxed<[i32]>{b} const fn run()->i32{let x=[1,37]; let b=pass(many(&x),2); let m=Maybe::Yes(b); match m{Maybe::Yes(b)=>see(&b)[1],Maybe::No=>0}}",
+    }) |case| dispatch.expectSource(try std.mem.concat(a, u8, &.{ prelude, case, " const K:i32=run(); fn f()->i32{if K==37 {run()} else {K+1000}}" }), 37) catch |err| {
         std.debug.print("case {t}: {s}\n", .{ err, case });
         failed += 1;
     };

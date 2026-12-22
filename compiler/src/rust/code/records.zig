@@ -33,6 +33,7 @@ pub const Record = struct {
     enumeration: ?enums.Enum = null,
     /// A union: every field starts at the first byte.
     overlay: bool = false,
+    pack: ?u32 = null,
     /// Why this type has no record. Only a use of the layout reports it.
     fault: ?anyerror = null,
 
@@ -57,11 +58,11 @@ pub const Record = struct {
         }
         return true;
     }
-    pub fn offset(rec: Record, field: @FieldType(g.Projection, "field")) !u64 {
+    /// Only the vtable knows the alignment of an object, so one starts at the next multiple of it.
+    pub const Start = struct { at: u64, dynamic: bool };
+    pub fn offset(rec: Record, field: @FieldType(g.Projection, "field")) !Start {
         if (field.index >= rec.fields.len or rec.fields[field.index] != field.ty) return error.InvalidField;
-        // Only the vtable knows the alignment of a dynamic tail, and so where it starts.
-        if (rec.info.metadata == .vtable and field.index + 1 == rec.fields.len) return error.GapDynField;
-        return rec.info.offsets[field.index];
+        return .{ .at = rec.info.offsets[field.index], .dynamic = rec.info.metadata == .vtable and field.index + 1 == rec.fields.len };
     }
     /// The fields an aggregate fills: all of a struct's, one of a union's.
     fn written(rec: Record, ts: ty.Types, t: ty.Ty, kind: g.Aggregate) !g.Range {
@@ -126,15 +127,16 @@ pub const Record = struct {
             @memset(offsets, 0);
             info.offsets = offsets;
         }
-        return .{ .fields = fields, .info = info, .c = adt.repr.c, .overlay = overlay };
+        return .{ .fields = fields, .info = info, .c = adt.repr.c, .overlay = overlay, .pack = adt.repr.pack };
     }
 };
 
 /// Record the layouts that code using a value of type `t` can ask for: its own, those of the
 /// fields inside it, and, for a pointer, those of what it points at.
 /// The pointee of a field needs only whether the pointer is thin, or types that grow would never end.
-pub fn remember(table: *Table, gpa: std.mem.Allocator, cache: anytype, t: ty.Ty) !void {
+pub fn remember(table: *Table, gpa: std.mem.Allocator, cache: anytype, whole: ty.Ty) !void {
     const ts: ty.Types = cache.types;
+    const t = ts.bare(whole);
     try inside(table, gpa, cache, t);
     switch (ts.get(t)) {
         inline .ref, .ptr => |p| try inside(table, gpa, cache, p.ty),
@@ -142,8 +144,9 @@ pub fn remember(table: *Table, gpa: std.mem.Allocator, cache: anytype, t: ty.Ty)
         else => {},
     }
 }
-fn inside(table: *Table, gpa: std.mem.Allocator, cache: anytype, t: ty.Ty) !void {
+fn inside(table: *Table, gpa: std.mem.Allocator, cache: anytype, whole: ty.Ty) !void {
     const ts: ty.Types = cache.types;
+    const t = ts.bare(whole);
     switch (ts.get(t)) {
         inline .array, .slice => |s| return inside(table, gpa, cache, s.elem),
         inline .ref, .ptr => |p| {

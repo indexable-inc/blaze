@@ -13,7 +13,8 @@ const C = lower.Context;
 const Slot = places.Slot;
 
 /// What a pointer carries beside its address.
-pub fn meta(ts: ty.Types, table: ?*const records.Table, t: ty.Ty) !@import("../layout/mod.zig").Metadata {
+pub fn meta(ts: ty.Types, table: ?*const records.Table, whole: ty.Ty) !@import("../layout/mod.zig").Metadata {
+    const t = ts.bare(whole);
     const p = switch (ts.get(t)) {
         inline .ptr, .ref => |r| r.ty,
         else => return .none,

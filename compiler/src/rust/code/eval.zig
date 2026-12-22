@@ -109,7 +109,8 @@ pub const Frame = struct {
         return if (table.contains(t)) try records.lookup(table, t) else null;
     }
 
-    pub fn shape(self: *Frame, t: ty.Ty) !Shape {
+    pub fn shape(self: *Frame, whole: ty.Ty) !Shape {
+        const t = self.ts.bare(whole);
         if (records.nominal(self.ts, t)) {
             const rec = try records.lookup(self.table, t);
             if (rec.emptyRecord()) return .{ .size = 0, .alignment = rec.info.alignment };
@@ -132,7 +133,7 @@ pub const Frame = struct {
             var info: [2]layout.Layout = undefined;
             for (fields, 0..) |f, i| {
                 _ = try Int.storage(self.ts, f.term());
-                info[i] = layout.primitive(self.ts.get(f.term()).prim);
+                info[i] = layout.primitive(self.ts.get(self.ts.bare(f.term())).prim);
             }
             var scratch: [64]u8 align(8) = undefined;
             var stack = std.heap.FixedBufferAllocator.init(&scratch);
@@ -181,7 +182,9 @@ pub const Frame = struct {
                         slot.variant = null;
                         continue;
                     }
-                    slot.address = try self.mem.offset(slot.address, @intCast(try rec.offset(f)));
+                    const begin = try rec.offset(f);
+                    const at = if (begin.dynamic) try @import("measure.zig").evaluateTail(self, rec, begin.at, slot.vtable orelse return error.InvalidVtable) else begin.at;
+                    slot.address = try self.mem.offset(slot.address, @intCast(at));
                     slot.t = f.ty;
                     continue;
                 }
@@ -347,6 +350,11 @@ pub const Frame = struct {
                     return self.write(dst, p.offset);
                 }
                 const v = try self.operand(c.value);
+                if (c.kind == .transmute and self.ts.tag(self.ts.bare(dst.t)) != .prim) {
+                    const n = (try Int.storage(self.ts, v.t)).bytes;
+                    if ((try self.shape(dst.t)).size != n) return error.InvalidTransmuteSize;
+                    return self.mem.write(dst.address, n, 1, v.bits);
+                }
                 if (c.kind == .with_exposed_provenance) return self.mem.writePointer(dst.address, 8, .{ .offset = @truncate((try Int.of(self.ts, v.t)).extend(v.bits)) });
                 const bits = switch (c.kind) {
                     .int_to_int => blk: {
