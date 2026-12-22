@@ -1,0 +1,301 @@
+//! The graph of one instance: the generic body with the answers to its questions put in. See
+//! `flow/questions.zig`. Nothing here visits a statement that asks nothing.
+const std = @import("std");
+const cfg = @import("../flow/graph.zig");
+const flows = @import("../flow/mod.zig");
+const questions = @import("../flow/questions.zig");
+const tys = @import("../types/ty.zig");
+const witness = @import("../types/witness.zig");
+const code = @import("../code/lower.zig");
+const places = @import("../code/places.zig");
+const slices = @import("../code/slices.zig");
+const soft = @import("../code/soft.zig");
+const ssa = @import("../../ir/ssa/mod.zig");
+const intrinsics = @import("intrinsics.zig");
+const assembly = @import("assembly.zig");
+const IdMap = @import("../map.zig").Map;
+const Queue = @import("mod.zig").Queue;
+const Body = cfg.Body;
+const T = tys.Term;
+
+/// What this program knows about the stored bodies that it uses.
+pub const Bodies = struct {
+    /// The answers that no argument changes, by body and by whether its cleanups count.
+    fixed: IdMap(Slot, []const Fixed) = .empty,
+    /// The bodies without the drops that end nothing, by body and by which of `Questions.drops` those are.
+    drained: std.StringHashMapUnmanaged(*const Body) = .empty,
+
+    const Slot = struct { asked: usize, cleanup: enum(u64) { dead, live } };
+};
+const Fixed = struct { at: questions.At, term: T };
+
+const Drained = struct {
+    owed: []const bool,
+    drops: []const questions.Drop,
+    body: *const Body,
+    ts: tys.Types,
+
+    pub fn owes(s: Drained, d: @FieldType(cfg.Terminator, "drop")) !bool {
+        const t = try cfg.placeType(s.ts, s.body.locals, s.body.projections, d.place);
+        for (s.drops, s.owed) |x, owed| if (x.ty == t and x.shell == d.shell) return owed;
+        return error.InvalidQuestion;
+    }
+};
+
+pub fn make(queue: *Queue, generic: Body, args: T, depth: u32) anyerror!Body {
+    const a = queue.scratch;
+    var g = generic;
+    // A body that only this instance has is asked here, and not kept.
+    var asked = generic.questions orelse try questions.list(a, a, queue.ts, queue.q, &generic);
+    var ended = try ends(queue, asked, args);
+    for (ended) |key| if (key == null) {
+        const less = try drained(queue, &generic, asked, ended);
+        inline for (.{ "blocks", "targets", "statements", "statement_origins", "locals" }) |name| @field(g, name) = @field(less, name);
+        asked = less.questions.?;
+        ended = try ends(queue, asked, args);
+        break;
+    };
+    const kept = queue.edges == .kept and queue.program == null;
+    const parts: []const questions.Part = if (kept) &.{ asked.always, asked.cleanup } else &.{asked.always};
+
+    const answers = try a.alloc(T, 1 + asked.always.open.len + asked.cleanup.open.len);
+    answers[0] = args;
+    var n: usize = 1;
+    for (parts) |part| for (part.open) |t| {
+        answers[n] = try ask(queue, t, args);
+        n += 1;
+    };
+    const constant = try settled(queue, &g, asked, parts, generic.questions != null);
+
+    const blocks = try a.dupe(cfg.BlockInfo, g.blocks);
+    const statements = try a.dupe(cfg.Statement, g.statements);
+    const operands = try a.dupe(cfg.Operand, g.operands);
+    const locals = try a.dupe(cfg.LocalInfo, g.locals);
+    const projections = try a.dupe(cfg.Projection, g.projections);
+    g.blocks = blocks;
+    g.statements = statements;
+    g.operands = operands;
+    g.locals = locals;
+    g.projections = projections;
+    var starts: [std.enums.values(questions.Column).len][*]u32 = undefined;
+    inline for (.{ locals, projections, operands, statements, blocks }, .{ .locals, .projections, .operands, .statements, .blocks }) |column, name|
+        starts[@backingInt(@as(questions.Column, name))] = @ptrCast(@alignCast(column.ptr));
+    for (parts) |part| for (part.holes) |hole| {
+        hole.at.in(T, &starts).* = answers[hole.answer];
+    };
+    for (constant) |x| x.at.in(T, &starts).* = x.term;
+
+    for (blocks) |*block| {
+        if (block.cleanup and !kept) {
+            block.* = .{ .origin = block.origin, .statements = .{}, .terminator = .unreachable_ };
+            continue;
+        }
+        switch (block.terminator) {
+            inline .call, .assert, .drop => |*x| x.unwind = unwind(queue, x.unwind),
+            else => {},
+        }
+    }
+    var unsized = false;
+    var routines: soft.Set = .empty;
+    const row = if (queue.program == null) if (queue.out.target) |target| ssa.convention.of(target) else null else null;
+    for (parts) |part| for (part.events) |e| switch (e) {
+        .constant => |at| try value(queue, &generic, at.in(cfg.Constant, &starts), args, depth),
+        .thread_local => |d| try queue.bind(d, depth),
+        .callee => |x| switch (blocks[x.block].terminator) {
+            inline .call, .tail_call => |*c, tag| {
+                const t = try queue.represent(x.ty, args);
+                // The type alone says which function runs, so the value may come from anywhere: `twice(&g)()`.
+                if (queue.ts.tag(t) == .fn_def) {
+                    c.callee = .{ .constant = .{ .ty = t, .value = .zero_sized } };
+                    try value(queue, &generic, &c.callee.constant, args, depth);
+                } else if (tag == .call and queue.edges != .none and c.unwind != .unreachable_ and try queue.quiet(t)) c.unwind = .unreachable_;
+            },
+            else => return error.InvalidQuestion,
+        },
+        .drop => |x| if (queue.program == null) try queue.demand(ended[x.ends].?, depth + 1),
+        .choice => |first| {
+            const op = &operands[first + intrinsics.Rewrite.branch(queue)];
+            if (op.* != .constant) continue;
+            op.constant.ty = try queue.represent(op.constant.ty, args);
+            try value(queue, &generic, &op.constant, args, depth);
+        },
+        .witness => |i| {
+            const x = statements[i].assign.value.cast.value;
+            statements[i].assign.value = .{ .use = x };
+        },
+        .cast => |i| try cast(queue, &g, &statements[i].assign.value.cast, depth),
+        .unsize => |x| unsized = try unsize(queue, statements[x.statement].assign.value.cast.ty, x.from, args, depth) or unsized,
+        .float => |i| if (row) |r| try routine(queue, r, &g, statements[i], &routines),
+    };
+
+    var rewrite: intrinsics.Rewrite = .{ .a = a, .ts = queue.ts, .b = &g, .blocks = blocks, .depth = depth };
+    if (unsized) try @import("coerce.zig").structs(queue, &rewrite, depth);
+    for (blocks, 0..) |*block, i| {
+        if (block.terminator == .drop) try rewrite.drop(queue, block);
+        if (block.terminator != .call) continue;
+        const c = &block.terminator.call;
+        if (queue.edges != .none and c.unwind != .unreachable_ and c.callee == .constant and try queue.quiet(c.callee.constant.ty)) c.unwind = .unreachable_;
+        if (queue.program == null) try assembly.call(queue, &rewrite, i, args, depth);
+        const rule = try queue.dispatch.rule(queue, block.terminator.call.callee) orelse continue;
+        if (rule == .symbol) continue;
+        if (try intrinsics.machine(queue, rule, block.terminator.call.callee.constant.ty) == null) try rewrite.call(queue, i, rule);
+    }
+    rewrite.finish();
+    if (row) |r| {
+        // What replaced a call or a cast stands behind the statements of the body.
+        for (g.statements[statements.len..]) |stmt| try routine(queue, r, &g, stmt, &routines);
+        var it = routines.iterator();
+        while (it.next()) |x| try queue.softFloat(x, depth);
+    }
+    return g;
+}
+
+/// A list holds the arguments of an item, which keep their witnesses.
+fn ask(queue: *Queue, t: T, args: T) !T {
+    return if (queue.ts.tag(t) == .list) queue.concrete(t, args) else queue.represent(t, args);
+}
+
+/// What ends each of `drops`, null where nothing does.
+fn ends(queue: *Queue, asked: *const questions.Questions, args: T) ![]const ?T {
+    const out = try queue.scratch.alloc(?T, asked.drops.len);
+    for (asked.drops, out) |d, *to| to.* = switch (try queue.ending(try queue.represent(d.ty, args), if (d.shell) .shell else .whole)) {
+        .item => |key| key,
+        .trivial => null,
+    };
+    return out;
+}
+
+fn drained(queue: *Queue, generic: *const Body, asked: *const questions.Questions, ended: []const ?T) !*const Body {
+    const a = queue.scratch;
+    const name = try a.alloc(u8, @sizeOf(usize) + ended.len);
+    std.mem.writeInt(usize, name[0..@sizeOf(usize)], @intFromPtr(asked), .native);
+    const owed = try a.alloc(bool, ended.len);
+    for (name[@sizeOf(usize)..], owed, ended) |*byte, *yes, key| {
+        yes.* = key != null;
+        byte.* = @intFromBool(yes.*);
+    }
+    const kept = generic.questions != null;
+    if (kept) if (queue.bodies.drained.get(name)) |known| return known;
+    const less = try flows.tidy.settle(a, generic.*, Drained{ .owed = owed, .drops = asked.drops, .body = generic, .ts = queue.ts });
+    const out = try (if (kept) queue.a else a).create(Body);
+    if (!kept) {
+        out.* = less;
+        out.questions = try questions.list(a, a, queue.ts, queue.q, &less);
+        return out;
+    }
+    out.* = try flows.stored.alone(queue.a, a, queue.ts, queue.q, less);
+    try queue.bodies.drained.put(queue.a, try queue.a.dupe(u8, name), out);
+    return out;
+}
+
+fn settled(queue: *Queue, b: *const Body, asked: *const questions.Questions, parts: []const questions.Part, keep: bool) ![]const Fixed {
+    const slot: Bodies.Slot = .{ .asked = @intFromPtr(asked), .cleanup = if (parts.len == 2) .live else .dead };
+    if (keep) if (queue.bodies.fixed.get(slot)) |known| return known;
+    const a = queue.scratch;
+    var terms: std.ArrayList(T) = .empty;
+    var out: std.ArrayList(Fixed) = .empty;
+    for (parts) |part| {
+        for (part.closed) |t| try terms.append(a, try ask(queue, t, T.no_args));
+        for (part.fixed) |hole| {
+            const t = terms.items[hole.answer];
+            if (t != held(b, hole.at)) try out.append(a, .{ .at = hole.at, .term = t });
+        }
+    }
+    if (!keep) return out.items;
+    const own = try queue.a.dupe(Fixed, out.items);
+    try queue.bodies.fixed.put(queue.a, slot, own);
+    return own;
+}
+
+fn held(b: *const Body, at: questions.At) T {
+    return switch (at.column) {
+        inline else => |name| {
+            const words: [*]const u32 = @ptrCast(@alignCast(@field(b, @tagName(name)).ptr));
+            return @fromBackingInt(words[at.word]);
+        },
+    };
+}
+
+fn unwind(queue: *const Queue, v: cfg.Unwind) cfg.Unwind {
+    // A constant that panics is an error, so its evaluation never unwinds.
+    return if (queue.program != null) .unreachable_ else switch (queue.edges) {
+        .none => .unreachable_,
+        .kept => v,
+        .end => if (v == .unreachable_) v else .terminate,
+    };
+}
+
+/// Demands or evaluates what the constant names.
+fn value(queue: *Queue, generic: *const Body, k: *const cfg.Constant, args: T, depth: u32) !void {
+    if (queue.ts.tag(k.ty) == .fn_def) {
+        if (try queue.dispatch.intrinsic(queue, k.ty)) return;
+        if (queue.program == null) try queue.demand(k.ty, depth + 1);
+    }
+    switch (k.value) {
+        .item => |key| if (key.promoted != null) {
+            errdefer queue.out.constant = key.def;
+            std.debug.assert(key.args == args);
+            try queue.promote(generic.*, key, depth);
+        } else try queue.evaluate(key),
+        .static => |d| try queue.bind(d, depth),
+        .bytes => |lit| try queue.hold(lit),
+        // Whoever wrote the name of the instance has the memory of a constant in it.
+        .term => |term| if (queue.asks != null and queue.ts.tag(term) == .ct_tree and !queue.pool.trees.contains(term)) {
+            queue.outside = true;
+        },
+        .zero_sized, .assembly => {},
+    }
+    // Functions lower in parallel and cannot add data.
+    if (queue.program != null) return;
+    if (queue.asks) |asks| if (try code.constants.find(&queue.pool, k.*)) |found| {
+        try asks.roots.put(asks.a, found.image, {});
+    };
+    try queue.pool.reach(queue.ts, k.*);
+    try queue.placed(depth + 1);
+}
+
+fn cast(queue: *Queue, g: *const Body, c: *@FieldType(cfg.Rvalue, "cast"), depth: u32) !void {
+    const ts = queue.ts;
+    const from = try cfg.operandType(ts, g.locals, g.projections, c.value);
+    switch (c.kind) {
+        .closure_fn => {
+            const key = try @import("callable.zig").pointed(queue, from, c.ty);
+            c.kind = .reify_fn;
+            c.value = .{ .constant = .{ .ty = key, .value = .zero_sized } };
+            if (queue.program != null) return;
+            try queue.demand(key, depth + 1);
+            try queue.addressed(key, depth + 1);
+        },
+        .reify_fn => if (queue.program == null) try queue.addressed(from, depth + 1),
+        .ptr_to_ptr => if (slices.fat(ts, &queue.records, c.ty)) {
+            const source = try code.records_api.tail(ts, &queue.records, try places.pointee(ts, from));
+            const object = try code.records_api.tail(ts, &queue.records, try places.pointee(ts, c.ty));
+            if (ts.tag(source) == .dynamic and ts.tag(object) == .dynamic) try queue.dispatch.recast(queue, source, object);
+        },
+        else => return error.InvalidQuestion,
+    }
+}
+
+/// Returns whether the cast changes a struct, which `coerce.structs` takes apart.
+fn unsize(queue: *Queue, to: T, from: T, args: T, depth: u32) !bool {
+    const ts = queue.ts;
+    // The vtable would hold T's impl: a represented type no longer names its witness.
+    const seen = try queue.concrete(from, args);
+    const plain = try witness.represent(ts, seen);
+    if (ts.tag(to) == .adt) return if (seen != plain) error.GapWitnessObject else true;
+    const object = try places.pointee(ts, to);
+    if (ts.tag(object) == .dynamic and seen != plain) return error.GapWitnessObject;
+    try queue.dispatch.vtable(queue, try places.pointee(ts, plain), object, depth);
+    return false;
+}
+
+/// Code calls these routines without naming them. That is no edge for effects: arithmetic has none.
+fn routine(queue: *Queue, row: *const ssa.convention.Convention, g: *const Body, stmt: cfg.Statement, set: *soft.Set) !void {
+    if (stmt != .assign) return;
+    const operand = switch (stmt.assign.value) {
+        .binary => |x| x.lhs,
+        .cast => |x| x.value,
+        else => return,
+    };
+    try soft.needs(queue.ts, row, try cfg.operandType(queue.ts, g.locals, g.projections, operand), stmt.assign.value, set);
+}

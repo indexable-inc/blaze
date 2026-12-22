@@ -144,13 +144,13 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
     const pointers = compiled.data_pointers;
     const unwinds = compiled.unwind.len != 0;
     const has_got = syms.len != 0 or pointers.len != 0;
-    var imports = try wire.Imports.init(allocator, syms, compiled.globals.len != 0, thread_sections, unwinds);
+    var imports = try wire.Imports.init(allocator, syms, compiled.globals.len != 0, thread_sections, unwinds, compiled.sections);
     defer imports.deinit(allocator);
     // ADRP uses 4 KiB PC pages. Match the page-aligned MAP_JIT base.
     if (!ssa.Module.validGlobalAlignment(compiled.globals_alignment)) return error.InvalidGlobalAlignment;
     if (compiled.globals.len > std.math.maxInt(u32)) return error.ImageTooLarge;
     const globals_size = wire.alignUp64(compiled.globals.len, wire.PAGE_SIZE);
-    const code_off = wire.payloadOffset(has_got, compiled.globals.len != 0, thread_sections, unwinds, 4096);
+    const code_off = wire.payloadOffset(has_got, compiled.globals.len != 0, thread_sections, unwinds, compiled.sections, 4096);
     const code_end = code_off + payload.len + if (plan) |p| p.codeSize() else 0;
     const unwind: ?wire.UnwindSections = if (unwinds) .{
         .index = wire.alignUp64(code_end, 4),
@@ -228,6 +228,7 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
         .symbols = syms.len,
         .threads = thread_sections,
         .unwind = unwind,
+        .sections = compiled.sections,
         .imports = &imports,
         .fixups_size = fixups_size,
         .signature = signature,

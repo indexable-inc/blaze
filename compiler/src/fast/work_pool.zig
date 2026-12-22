@@ -3,6 +3,9 @@ const general = @import("general.zig").general;
 const darwin = @import("builtin").os.tag.isDarwin();
 const A = std.mem.Allocator;
 const Atomic = std.atomic.Value;
+/// Source nests deep and each stage recurses over it, see rust/nesting.zig. Only touched pages cost memory.
+/// build.zig and tools/fast.sh give a program's first thread the same.
+pub const stack_bytes = 256 * 1024 * 1024;
 pub const DEFAULT_ARENA_BYTES: usize = 4 * 1024 * 1024;
 
 pub const BumpArena = struct {
@@ -122,7 +125,7 @@ pub const WorkPool = struct {
         var spawned: usize = 0;
         errdefer self.stop(spawned);
         while (spawned < n - 1) : (spawned += 1) {
-            self.threads[spawned] = try std.Thread.spawn(.{}, worker, .{ self, spawned + 1 });
+            self.threads[spawned] = try std.Thread.spawn(.{ .stack_size = stack_bytes }, worker, .{ self, spawned + 1 });
         }
         return self;
     }

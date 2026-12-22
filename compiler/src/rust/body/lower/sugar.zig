@@ -1,4 +1,5 @@
 const std = @import("std");
+const nesting = @import("../../nesting.zig");
 const h = @import("../hir.zig");
 const t = @import("../../syntax/tree.zig");
 const ids = @import("../../ids.zig");
@@ -390,7 +391,7 @@ pub fn assignment(b: anytype, x: @FieldType(t.Node, "expr_assign")) Error!h.Node
     return .{ .block = .{ .stmts = .{ .start = start, .len = @intCast(list.len) }, .tail = .none, .is_unsafe = false, .labelled = false } };
 }
 fn assignee(b: anytype, i: I) Error!P {
-    if (b.depth >= 256) return error.BodyDepth;
+    if (b.depth >= nesting.limit) return error.BodyDepth;
     b.depth += 1;
     defer b.depth -= 1;
     const tr = b.tree();

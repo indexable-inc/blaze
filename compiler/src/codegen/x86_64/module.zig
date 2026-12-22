@@ -19,6 +19,7 @@ pub const CompiledModule = struct {
     globals_alignment: u32 = 1,
     owned_globals: []u8 = &.{},
     threads: ssa.Threads = .{},
+    sections: []const ssa.Section = &.{},
     global_patches: std.ArrayListUnmanaged(common.GlobalPatch) = .empty,
     extern_patches: std.ArrayListUnmanaged(common.ExternPatch) = .empty,
     extern_syms: std.ArrayListUnmanaged([]u8) = .empty,
@@ -27,6 +28,7 @@ pub const CompiledModule = struct {
         a.free(self.owned_globals);
         a.free(self.data_pointers);
         a.free(self.threads.offsets);
+        ssa.Section.free(self.sections, a);
         self.global_patches.deinit(a);
         self.extern_patches.deinit(a);
         for (self.extern_syms.items) |name| a.free(name);
@@ -97,6 +99,7 @@ pub fn compile(a: Allocator, m: *const ssa.Module, mode: CodegenMode, lower: Com
     out.globals = out.owned_globals;
     out.globals_alignment = m.globals_alignment;
     out.threads = try m.threads.dupe(a);
+    out.sections = try ssa.Section.dupe(m.sections.items, a);
     try out.extern_syms.ensureTotalCapacity(a, m.extern_syms.items.len);
     for (m.extern_syms.items) |name| out.extern_syms.appendAssumeCapacity(try a.dupe(u8, name));
     const count = m.functions.items.len;

@@ -24,9 +24,10 @@ pub fn build(self: anytype, root: anytype, workers: ?*work.WorkPool) !void {
     }
     if (self.jobs.items.len == 0) return error.NoTestRoots;
     try self.finish(workers);
-    var b = try ssa.SsaBuilder.init(self.a, "", &.{}, .u64);
+    var b = try ssa.SsaBuilder.init(self.a, "", &.{ .u64, .u64 }, .u64);
     defer b.deinit();
     b.switchToBlock(try b.createBlock());
+    try self.sections.enter(self, &b, try b.param(0), try b.param(1));
     for (entries.items) |id| _ = try b.call(id, .void, &.{});
     try b.ret(try b.constU64(0));
     self.out.entry = try self.out.module.addFunction(self.a, try b.finish());

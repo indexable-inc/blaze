@@ -142,7 +142,10 @@ pub const Cache = struct {
                 add(&h, path);
                 add(&h, &try self.hashed(a, path, .file));
             }
-            if (program.tools) |tools| for ([_]S{ tools.zig, tools.shims, &tools.digest }) |part| add(&h, part);
+            if (program.tools) |tools| {
+                for ([_]S{ tools.zig, tools.shims, &tools.digest }) |part| add(&h, part);
+                for (tools.libraries) |lib| for ([_]S{ lib.name, lib.version, lib.cflags, lib.libs }) |part| add(&h, part);
+            }
         }
         add(&h, source);
         add(&h, &try self.hashed(a, source, .tree));
@@ -161,7 +164,8 @@ pub const Cache = struct {
         return finish(&h);
     }
 
-    fn script(self: *Cache, image: Image, env: []const Env) !host.Output {
+    /// `without` names the libraries that are not here, for the run that is for checking only.
+    fn script(self: *Cache, image: Image, env: []const Env, without: []const S) !host.Output {
         var tmp = std.heap.ArenaAllocator.init(self.arena);
         defer tmp.deinit();
         const a = tmp.allocator();
@@ -176,17 +180,13 @@ pub const Cache = struct {
         }
         self.runner.reads = image.reads;
         self.runner.program = image.program;
-        var identity = Hash.init(.{});
-        add(&identity, version);
-        add(&identity, &image.module_id);
-        add(&identity, &try self.inputs(a, image.library, image.source, out, env));
-        const key = finish(&identity);
-        if (self.records.get(key)) |record| {
+        const id = try self.key(a, image, env, without);
+        if (self.records.get(id)) |record| {
             const generated = try snapshot(a, io, out);
             if (!std.mem.eql(u8, &generated, &record.generated)) return error.ChangedHostOutput;
             return record.result;
         }
-        const saved = if (self.store) |dir| try self.still(a, dir, key, out) else null;
+        const saved = if (self.store) |dir| try self.still(a, dir, id, out) else null;
         var result = if (saved) |entry| try self.runner.parse(self.arena, out, entry.stdout, entry.stderr) else blk: {
             if (self.replay) return error.MissingHostTranscript;
             var root = try Dir.cwd().openDir(io, out, .{ .iterate = true, .follow_symlinks = false });
@@ -195,6 +195,7 @@ pub const Cache = struct {
             // A run that was stopped left these, and no record tells what they are.
             while (try it.next(io)) |left| try root.deleteTree(io, left.name);
             self.executions += 1;
+            if (without.len == 0) if (self.store) |dir| try gone(dir, io, try beside(a, id, ".without"));
             break :blk try self.runner.run(self.arena, image.library, image.source, out, env);
         };
         result.out_dir = try self.arena.dupe(u8, out);
@@ -203,34 +204,122 @@ pub const Cache = struct {
             if (!std.mem.eql(u8, &generated, &entry.generated)) return error.ChangedHostOutput;
         } else if (self.store) |dir| {
             // Before the transcript, which counts only with them.
-            const asked = try questions(a, key);
-            if (self.runner.asked.len == 0) dir.deleteFile(io, asked) catch |err| {
-                if (err != error.FileNotFound) return err;
-            } else try dir.writeFile(io, .{ .sub_path = asked, .data = dense.bytes(self.runner.asked) });
+            const asked = try beside(a, id, ".asked");
+            if (self.runner.asked.len == 0) try gone(dir, io, asked) else try dir.writeFile(io, .{ .sub_path = asked, .data = dense.bytes(self.runner.asked) });
             const transcript = Transcript{ .generated = generated, .stdout = result.stdout, .stderr = result.stderr };
-            try transcript.publish(dir, io, key);
+            try transcript.publish(dir, io, id);
         }
         result.digest = said(result.stdout, out, &generated);
-        try self.records.put(self.arena, key, .{ .result = result, .generated = generated });
+        try self.records.put(self.arena, id, .{ .result = result, .generated = generated });
         return result;
     }
 
-    fn questions(a: A, key: Digest) !S {
-        return std.mem.concat(a, u8, &.{ &std.fmt.bytesToHex(key, .lower), ".asked" });
+    /// The grants of `image` are the runner's.
+    fn key(self: *Cache, a: A, image: Image, env: []const Env, without: []const S) !Digest {
+        var h = Hash.init(.{});
+        add(&h, version);
+        add(&h, &image.module_id);
+        add(&h, &try self.inputs(a, image.library, image.source, image.runtime.out_dir, env));
+        for (without) |name| add(&h, name);
+        return finish(&h);
+    }
+
+    fn beside(a: A, id: Digest, kind: S) !S {
+        return std.mem.concat(a, u8, &.{ &std.fmt.bytesToHex(id, .lower), kind });
+    }
+
+    fn gone(dir: Dir, io: std.Io, name: S) !void {
+        dir.deleteFile(io, name) catch |err| if (err != error.FileNotFound) return err;
+    }
+
+    /// The script's output, or one for checking only where a system library is not here. Then a file beside the
+    /// record that the script would have names those libraries, and they are in the key of the output that it has.
+    /// A run of the script always comes first, so a library that is there again brings the whole output back.
+    fn output(self: *Cache, a: A, units: []const Unit, index: usize, image: Image, metadata: []const ?[]const Env) !host.Output {
+        const ofScript = @import("environment.zig").ofScript;
+        const env = try ofScript(a, units[index], image.runtime, metadata);
+        var without: []const S = undefined;
+        if (self.script(image, env, &.{})) |whole| return whole else |err| switch (err) {
+            error.MissingSystemLibrary => without = self.runner.missing,
+            error.MissingHostTranscript => {
+                const name = try beside(a, try self.keyOf(a, image, env, &.{}), ".without");
+                const text = self.store.?.readFileAlloc(self.runner.io, name, self.arena, .limited(1 << 16)) catch |e| return if (e == error.FileNotFound) err else e;
+                var lines: std.ArrayList(S) = .empty;
+                var it = std.mem.tokenizeScalar(u8, text, '\n');
+                while (it.next()) |line| try lines.append(self.arena, line);
+                without = lines.items;
+            },
+            else => return err,
+        }
+        const io = self.runner.io;
+        const why = self.runner.diagnostic;
+        if (!self.replay) {
+            const source = try Dir.cwd().readFileAlloc(io, units[index].root, a, .limited(16 << 20));
+            // The author's own way to read the crate on a machine that lacks the library, as docs.rs does.
+            if (std.mem.find(u8, source, "\"DOCS_RS\"") == null) return error.MissingSystemLibrary;
+        }
+        var again = image;
+        again.runtime.out_dir = try std.mem.concat(a, u8, &.{ image.runtime.out_dir, "-check" });
+        const other = try std.mem.concat(a, Env, &.{ try ofScript(a, units[index], again.runtime, metadata), &.{.{ .name = "DOCS_RS", .value = "1" }} });
+        if (!self.replay) try Dir.cwd().createDirPath(io, again.runtime.out_dir);
+        var result = self.script(again, other, without) catch |err| switch (err) {
+            error.HostGuestFailed, error.BuildScriptDiagnostic, error.MissingSystemLibrary => return self.undecided(a, again, other, without, why, "with DOCS_RS it fails too"),
+            else => return err,
+        };
+        if (!self.replay) {
+            for (result.ordered) |item| switch (item) {
+                .cfg => |name| return self.undecided(a, again, other, without, why, try std.fmt.allocPrint(self.arena, "with DOCS_RS it sets the cfg `{s}`", .{name})),
+                .env => |v| return self.undecided(a, again, other, without, why, try std.fmt.allocPrint(self.arena, "with DOCS_RS it sets the variable `{s}`", .{v.name})),
+                .rerun_path, .rerun_env, .link_arg, .link_lib, .link_search, .check_cfg, .err, .warning, .metadata => {},
+            };
+            for (units) |unit| {
+                if (unit.build_script != index) continue;
+                if (try host.undecided.cfgOf(a, io, std.fs.path.dirname(unit.root).?)) |name|
+                    return self.undecided(a, again, other, without, why, try std.fmt.allocPrint(self.arena, "the crate reads the cfg `{s}`, which only the script can set", .{name}));
+            }
+            if (self.store) |dir| try dir.writeFile(io, .{ .sub_path = try beside(a, try self.keyOf(a, image, env, &.{}), ".without"), .data = try std.mem.join(a, "\n", without) });
+        }
+        result.without = without;
+        return result;
+    }
+
+    fn undecided(self: *Cache, a: A, image: Image, env: []const Env, without: []const S, why: S, but: S) !host.Output {
+        self.runner.diagnostic = try std.mem.concat(self.arena, u8, &.{ why, "\n", but });
+        // First: no record without its files.
+        const id = try self.keyOf(a, image, env, without);
+        if (self.store) |dir| try gone(dir, self.runner.io, &std.fmt.bytesToHex(id, .lower));
+        _ = self.records.remove(id);
+        try Dir.cwd().deleteTree(self.runner.io, image.runtime.out_dir);
+        return error.MissingSystemLibrary;
+    }
+
+    /// `key`, with the grants of `image`.
+    fn keyOf(self: *Cache, a: A, image: Image, env: []const Env, without: []const S) !Digest {
+        const reads = self.runner.reads;
+        const program = self.runner.program;
+        defer {
+            self.runner.reads = reads;
+            self.runner.program = program;
+        }
+        self.runner.reads = image.reads;
+        self.runner.program = image.program;
+        return self.key(a, image, env, without);
     }
 
     /// The stored run, if `rustc` would answer all that it asked as it did then. Else `out` is emptied for another.
-    fn still(self: *Cache, a: A, dir: Dir, key: Digest, out: S) !?Transcript {
+    fn still(self: *Cache, a: A, dir: Dir, id: Digest, out: S) !?Transcript {
         const io = self.runner.io;
-        const found = try Transcript.load(self.arena, dir, io, key) orelse return null;
+        const found = try Transcript.load(self.arena, dir, io, id) orelse return null;
         // A reader takes what the last run left.
         if (self.replay) return found;
-        const text = dir.readFileAlloc(io, try questions(a, key), a, .limited(1 << 20)) catch |err| switch (err) {
+        const text = dir.readFileAlloc(io, try beside(a, id, ".asked"), a, .limited(1 << 20)) catch |err| switch (err) {
             error.FileNotFound => return found,
             else => return err,
         };
         if (text.len % @sizeOf(host.probes.Asked) != 0) return error.CorruptProbeRecord;
         if (self.runner.probes) |probes| if (try probes.same(a, @ptrCast(text))) return found;
+        // First: a run that then fails leaves no record without its files.
+        try gone(dir, io, &std.fmt.bytesToHex(id, .lower));
         try Dir.cwd().deleteTree(io, out);
         try Dir.cwd().createDirPath(io, out);
         return null;
@@ -352,6 +441,21 @@ pub const Cache = struct {
             } else try reads.append(a, dir);
         }
         granted.reads = reads.items;
-        return try self.script(granted, try @import("environment.zig").ofScript(a, unit, image.runtime, metadata[0..index]));
+        var result = try self.output(a, units, index, granted, metadata[0..index]);
+        var without: std.ArrayList(S) = .empty;
+        try without.appendSlice(self.arena, result.without);
+        for (unit.metadata_sources) |src| for (outputs[src.script].?.without) |name| {
+            for (without.items) |old| {
+                if (std.mem.eql(u8, old, name)) break;
+            } else try without.append(self.arena, name);
+        };
+        if (without.items.len == 0) return result;
+        result.without = without.items;
+        // Whatever is built over it knows, even where the script said what it always says.
+        var h = Hash.init(.{});
+        add(&h, &result.digest);
+        for (without.items) |name| add(&h, name);
+        result.digest = finish(&h);
+        return result;
     }
 };

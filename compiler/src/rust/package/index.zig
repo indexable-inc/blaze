@@ -72,6 +72,7 @@ const Dependency = struct {
         return .{
             .name = d.name,
             .package = d.package orelse d.name,
+            .renamed = d.package != null,
             .req = d.req,
             .features = d.features,
             .optional = d.optional,
@@ -173,6 +174,7 @@ test "rust.package sparse index sorts versions and decodes schema extensions onl
     const p = try rows[1].package(a);
     try t.expectEqualStrings("x", p.links.?);
     try t.expectEqualStrings("part", p.deps[0].package);
+    try t.expect(p.deps[0].renamed);
     try t.expectEqualStrings("cfg(target_os = \"x\")", p.deps[0].target.?);
     try t.expect(p.deps[0].kind == .build and !p.deps[0].default_features);
     try t.expectEqual(2, p.features.len);
