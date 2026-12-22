@@ -7,6 +7,7 @@
 //! zig build host-scripts && zig-out/bin/blaze-ladder-dev --scripts ~/.blaze/corpus [--all]
 //! Run that first, for build-script outputs. See scripts.zig.
 //! --failures adds path, one-based line and zero-based byte offset per failure.
+//! With --rung=bodies it lists every failing body, sorted, to compare two builds.
 //! --all-files walks the entire tree instead of package src directories.
 //! Clusters are ranked by the crates that only they block.
 const std = @import("std");
@@ -106,6 +107,10 @@ fn faultAt(a: Allocator, kind: []const u8, src: []const u8, offset: u32) !Fault 
 }
 
 const Cluster = struct { kind: []const u8, files: u32 = 0, crates: u32 = 0, sole: u32 = 0, last: u32 = std.math.maxInt(u32), path: []const u8, fault: Fault };
+
+pub fn textLess(_: void, x: []const u8, y: []const u8) bool {
+    return std.mem.lessThan(u8, x, y);
+}
 
 pub const Options = struct { rung: Rung = .syntax, top: usize = 25, failures: bool = false, all_files: bool = false, jobs: u32 = 0, oracle: bool = false, unlocked: bool = false, names_root: ?[]const u8 = null };
 
