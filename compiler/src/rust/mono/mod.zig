@@ -1120,6 +1120,15 @@ pub const Queue = struct {
         }
     }
 
+    /// Why code for `job` met a type without a layout.
+    fn refusal(self: *Queue, job: Job, a: A) A.Error!@FieldType(DB.Worker, "why") {
+        // Only a job for a source body has one.
+        if (job.external != null or job.machine != null or job.bounds != null or job.shim != null or job.forward != null) return null;
+        var seen: IdMap(T, void) = .empty;
+        for (job.body.locals) |local| if (try code.records_api.refusal(&self.records, self.ts, local.ty, &seen, a)) |why| return why;
+        return null;
+    }
+
     /// Like `finish`, but goes on after a failure and keeps no code.
     fn measure(self: *Queue, backing: A, coverage: *Coverage, workers: ?*work.WorkPool) !void {
         var arena = std.heap.ArenaAllocator.init(backing);
@@ -1167,6 +1176,7 @@ pub const Queue = struct {
                 try coverage.spent.append(self.a, .{ .def = self.ts.get(job.key).fn_def.def, .instructions = price });
                 if (job.failure) |err| {
                     const d = self.ts.get(self.jobs.items[job.bounds orelse idx].key).fn_def.def;
+                    self.q.why = if (err == error.Reported) try self.refusal(job, arena.allocator()) else null;
                     try coverage.failed(self, self.q.faults.items.len, d, err);
                 } else if (self.sourced(job.key)) try coverage.done.append(self.a, self.ts.get(job.key).fn_def.def);
             }
