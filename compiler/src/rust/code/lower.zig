@@ -192,7 +192,7 @@ pub const Context = struct {
     /// The location that this block's terminator reports as its caller.
     pub fn callerLocation(c: *Context) !V {
         if (c.location != ssa.NONE) return c.location;
-        return constants.address(c.b, try constants.located(c.pool, c.site));
+        return constants.located(c.pool, c.b, c.site);
     }
     fn failure(c: *Context) !ssa.BlockId {
         if (c.trap_block == null) c.trap_block = try c.b.createBlock();

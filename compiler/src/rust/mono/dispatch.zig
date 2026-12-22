@@ -5,7 +5,7 @@ const T = rust.ty.Term;
 const Worker = rust.session.Database.Worker;
 const Solver = rust.types.solve.Solver(*Worker);
 const intrinsics = @import("intrinsics.zig");
-const Symbol = struct { name: rust.ids.Symbol, internal: bool };
+const Symbol = struct { name: rust.ids.Symbol, kind: enum { hook, internal, exported } };
 
 const has = @import("../items/data.zig").hasAttribute;
 
@@ -34,6 +34,8 @@ pub const Dispatch = struct {
     intrinsics: @import("../code/intrinsics.zig").Table = .empty,
     rules: std.AutoHashMapUnmanaged(Def, ?intrinsics.Rule) = .empty,
     providers: std.AutoHashMapUnmanaged(Symbol, Def) = .empty,
+    /// Foreign declarations of a language item, which another crate defines.
+    hooks: std.AutoHashMapUnmanaged(Def, rust.ids.Symbol) = .empty,
     indexed: bool = false,
 
     fn internal(self: *Dispatch, queue: anytype, key: T) anyerror!T {
@@ -42,25 +44,32 @@ pub const Dispatch = struct {
         if (q.kind(f.def) != .fn_ or q.node(f.def) != .item_fn or q.node(f.def).item_fn.body != .none) return key;
         const owner = q.parent(f.def) orelse return key;
         if (q.kind(owner) != .foreign_mod or has(q, owner, "link") or has(q, f.def, "link_ordinal")) return key;
-        const compiler_symbol = has(q, f.def, "rustc_std_internal_symbol");
         if (!self.indexed) {
+            const panic_hook = try q.symbol("panic_impl");
             for (q.db.crates) |crate| {
+                for (crate.langItems()) |item| {
+                    const parent = crate.row(item.def).parent;
+                    if (parent != Def.none and crate.row(parent).kind == .foreign_mod) try self.hooks.put(queue.a, item.def, item.name);
+                }
                 for (crate.rows.items(.kind), 0..) |kind, i| {
                     if (kind != .fn_) continue;
                     const d = try Def.init(crate.options.id, @intCast(i));
                     if (q.node(d) != .item_fn or q.node(d).item_fn.body == .none) continue;
-                    const internal_symbol = has(q, d, "rustc_std_internal_symbol");
-                    if (!internal_symbol and !has(q, d, "no_mangle")) continue;
-                    const slot = try self.providers.getOrPut(queue.a, .{ .name = q.name(d), .internal = internal_symbol });
+                    const found: Symbol = if (has(q, d, "panic_handler")) .{ .name = panic_hook, .kind = .hook } else if (has(q, d, "rustc_std_internal_symbol")) .{ .name = q.name(d), .kind = .internal } else if (has(q, d, "no_mangle")) .{ .name = q.name(d), .kind = .exported } else continue;
+                    const slot = try self.providers.getOrPut(queue.a, found);
                     slot.value_ptr.* = if (slot.found_existing) Def.none else d;
                 }
             }
             self.indexed = true;
         }
-        const name = if (has(q, f.def, "link_name")) try q.symbol(try linkName(queue.scratch, q, f.def)) else q.name(f.def);
-        const d = self.providers.get(.{ .name = name, .internal = compiler_symbol }) orelse {
-            if (compiler_symbol) return error.GapInternalSymbol;
-            return key;
+        const wanted: Symbol = if (self.hooks.get(f.def)) |item| .{ .name = item, .kind = .hook } else .{
+            .name = if (has(q, f.def, "link_name")) try q.symbol(try linkName(queue.scratch, q, f.def)) else q.name(f.def),
+            .kind = if (has(q, f.def, "rustc_std_internal_symbol")) .internal else .exported,
+        };
+        const d = self.providers.get(wanted) orelse return switch (wanted.kind) {
+            .hook => error.GapRuntimeHook,
+            .internal => error.GapInternalSymbol,
+            .exported => key,
         };
         if (d == Def.none) return error.DuplicateInternalSymbol;
         if (f.args != T.no_args or (try q.generics(d)).count() != 0) return error.GapGenericInternalSymbol;
@@ -341,6 +350,9 @@ pub const Family = struct {
                     info.offsets = offsets;
                     try self.positions.put(a, closure_ty, positions);
                     try queue.records.put(a, record, .{ .fields = physical_types, .info = info, .c = false });
+                    // The item database has no such record: a pointer to one asks for its layout too.
+                    try queue.layout.answers.put(queue.layout.arena, record, info);
+                    try queue.layout.tails.put(queue.layout.arena, record, .none);
                     break :blk record;
                 },
             };
@@ -426,73 +438,6 @@ pub const Family = struct {
 
 const Def = rust.ids.Def;
 const Item = @FieldType(@FieldType(g.Constant, "value"), "item");
-
-pub const Promotions = struct {
-    ids: std.AutoHashMapUnmanaged(Item, Def) = .empty,
-
-    pub fn put(self: *Promotions, q: anytype, body: g.Body, ref: T, item: Item, args: T) anyerror!Def {
-        var key = item;
-        key.args = args;
-        if (self.ids.get(key)) |id| return id;
-        const index = key.promoted orelse return error.InvalidPromotion;
-        if (index >= body.promoted.len or key.def != body.owner) return error.InvalidPromotion;
-        const b = body.promoted[index];
-        if (b.blocks.len != 1 or b.blocks[0].terminator != .return_ or b.statements.len != 2 or b.locals.len != 2) return error.GapPromotionBody;
-        const init = b.statements[0];
-        const ret = b.statements[1];
-        if (init != .assign or ret != .assign or ret.assign.value != .ref or ret.assign.place.local != .ret or ret.assign.place.path.len != 0) return error.GapPromotionBody;
-        const borrow = ret.assign.value.ref;
-        if (borrow.kind != .shared or borrow.place.path.len != 0 or @backingInt(borrow.place.local) != 1 or !std.meta.eql(borrow.place, init.assign.place)) return error.GapPromotionBody;
-        const ty = try q.represent(b.locals[1].ty, args);
-        if (q.ts.tag(ref) != .ref or q.ts.get(ref).ref.ty != ty) return error.InvalidPromotion;
-        const info = try q.layout.get(ty);
-        if (info.metadata != .none or info.size > std.math.maxInt(u32)) return error.GapPromotionLayout;
-        const bytes = try q.scratch.alloc(u8, @intCast(info.size));
-        defer q.scratch.free(bytes);
-        @memset(bytes, 0);
-        switch (init.assign.value) {
-            .use => |op| try write(q, op, bytes, ty),
-            .aggregate => |ag| {
-                const fields = try rust.code.range(g.Operand, b.operands, ag.fields);
-                switch (q.ts.get(ty)) {
-                    .array => |array| {
-                        const stride = (try q.layout.get(array.elem)).size;
-                        if (ag.kind != .array or @as(u128, stride) * fields.len != bytes.len) return error.InvalidPromotion;
-                        for (fields, 0..) |op, i| try write(q, op, bytes[i * stride ..][0..stride], array.elem);
-                    },
-                    .tuple => |tuple| {
-                        const elems = q.ts.items(tuple.elems);
-                        if (ag.kind != .tuple or elems.len != fields.len or info.offsets.len != fields.len) return error.InvalidPromotion;
-                        for (elems, fields, info.offsets) |elem, op, off| {
-                            const len = (try q.layout.get(elem.term())).size;
-                            if (off > bytes.len or len > bytes.len - off) return error.InvalidPromotion;
-                            try write(q, op, bytes[off..][0..len], elem.term());
-                        }
-                    },
-                    else => return error.GapPromotionLayout,
-                }
-            },
-            else => return error.GapPromotionBody,
-        }
-        // This crate index lies outside the closed session and never enters queries.
-        const id = try Def.init(@fromBackingInt(@intCast(q.q.db.crates.len)), self.ids.count());
-        try q.pool.immutable(id, bytes, info.alignment);
-        try self.ids.put(q.a, key, id);
-        return id;
-    }
-
-    fn write(q: anytype, op: g.Operand, bytes: []u8, ty: T) !void {
-        if (op != .constant or op.constant.ty != ty) return error.GapPromotedOperand;
-        if (ty == T.unit and op.constant.value == .zero_sized) return;
-        if (q.ts.tag(ty) != .prim or op.constant.value != .term or bytes.len > 16) return error.GapPromotedRelocation;
-        const term = q.ts.get(op.constant.value.term);
-        if (term != .ct_int or term.ct_int.ty != ty) return error.GapPromotedOperand;
-        var buf: [16]u8 = undefined;
-        const n = term.ct_int;
-        inline for (.{ n.w0, n.w1, n.w2, n.w3 }, 0..) |w, i| std.mem.writeInt(u32, buf[i * 4 ..][0..4], w, .little);
-        @memcpy(bytes, buf[0..bytes.len]);
-    }
-};
 
 pub fn thunk(a: std.mem.Allocator, ts: rust.ty.Types, signature: rust.ty.Sig, symbol: u32, opts: rust.code.calls.Options) !ssa.Function {
     if (ts.tag(signature) != .sig) return error.InvalidSignature;
@@ -639,26 +584,4 @@ test "rust.code a framework import reaches the library its block names" {
         const run = try image.getFn(*const fn () callconv(.c) i32, out.entry);
         try t.expectEqual(65001, run());
     }
-}
-
-/// Puts a static's initial bytes in module data.
-pub fn bind(queue: anytype, d: Def, depth: u32) anyerror!void {
-    if (has(queue.q, d, "thread_local")) return error.GapThreadLocal;
-    if (has(queue.q, d, "linkage")) return error.GapLinkage;
-    const node = queue.q.node(d);
-    if (node != .item_static or node.item_static.value == .none) return error.GapForeignStatic;
-    const writable = node.item_static.flags.is_mut;
-    if (writable and queue.program != null) return error.MutableStaticInConstant;
-    if (queue.pool.statics.contains(d)) return;
-    errdefer if (queue.out.constant == Def.none) {
-        queue.out.constant = d;
-    };
-    if (depth >= 128) return error.ConstantDepth;
-    const body = try queue.graph(d, T.no_args);
-    const bits = try queue.scalar(body, T.no_args, depth + 1);
-    const int = try rust.code.Integer.of(queue.ts, body.locals[0].ty);
-    const size: u32 = @max(1, int.bits / 8);
-    var bytes: [16]u8 = undefined;
-    std.mem.writeInt(u128, &bytes, bits, .little);
-    if (writable) try queue.pool.mutable(d, bytes[0..size], size) else try queue.pool.immutable(d, bytes[0..size], size);
 }

@@ -79,7 +79,7 @@ pub fn read(c: *C, op: g.Operand) !Value {
     const t = try c.operandType(op);
     const class = try classify(c.ts, c.records, t);
     if (class == .none) {
-        if (op == .constant and op.constant.value != .zero_sized) return error.GapConstant;
+        if (op == .constant and op.constant.value != .zero_sized and try lower.constants.find(c.pool, op.constant) == null) return error.GapConstant;
         return .none;
     }
     if (!composite(c.ts, t)) {
@@ -90,7 +90,11 @@ pub fn read(c: *C, op: g.Operand) !Value {
     }
     const s = switch (op) {
         .copy, .move => |p| try c.slot(p),
-        .constant => return error.GapAggregateConstant,
+        .constant => |k| {
+            if (class != .memory and threeWords(c.ts, t)) return error.GapWideTuple;
+            const base = try lower.constants.composite(c, k);
+            return if (class == .memory) .{ .memory = base } else load(c, t, base);
+        },
     };
     if (class == .memory) return .{ .memory = try s.address(c) };
     if (threeWords(c.ts, t)) return error.GapWideTuple;
@@ -187,7 +191,7 @@ pub fn aggregate(c: *C, dest: places.Slot, ops: []const g.Operand, fields: []con
         if (v.* != .memory) continue;
         const src = switch (op) {
             .copy, .move => |p| try c.slot(p),
-            .constant => unreachable,
+            .constant => continue,
         };
         if (dest.derefs == 0 and src.derefs == 0 and src.id / lower.stride != dest.id / lower.stride) continue;
         const info = if (c.ts.tag(t) == .array) try arrays.shape(c.ts, c.records, t) else (try records.lookup(c.records, t)).info;

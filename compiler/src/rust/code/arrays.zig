@@ -96,7 +96,10 @@ pub fn assign(c: *C, dest: places.Slot, r: g.Rvalue) !void {
         .use => |op| {
             const src = switch (op) {
                 .copy, .move => |p| try c.slot(p),
-                .constant => return error.GapArrayConstant,
+                .constant => |k| {
+                    if (k.ty != dest.t) return error.InvalidArrayAssignment;
+                    return copyBytes(c, base, try lower.constants.composite(c, k), shape_info.size);
+                },
             };
             if (src.t != dest.t) return error.InvalidArrayAssignment;
             try copyBytes(c, base, try src.address(c), shape_info.size);
