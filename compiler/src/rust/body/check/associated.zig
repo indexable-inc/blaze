@@ -91,8 +91,24 @@ pub fn attempt(c: anytype, s: anytype, at: Expr, target: T, cand: Candidate, dot
             .overflow => return error.MethodPredicateOverflow,
         }
     }
+    if (!commit and !cand.is_trait and !try returns(c, s, cand.item, args)) return null;
     accept = commit;
     return if (commit) .{ .args = args, .sig = sig, .receiver = receiver } else .{ .args = .no_args, .sig = .err };
+}
+
+/// Whether each associated type that an inherent function returns can have a value. As in rustc, one that has none
+/// passes the function over: `Either<Ref<S>, &S>::iter` gives way to `S::iter`. The function's other bounds do not.
+fn returns(c: anytype, s: anytype, item: Def, args: T) !bool {
+    if (c.q.kind(item) != .assoc_fn) return true;
+    const tys = c.ts.items(c.ts.field((try c.q.signature(item)).sig, .sig, .tys));
+    const written = tys[tys.len - 1].term();
+    if (!c.ts.flags(written).has_alias) return true;
+    var output = try fold.substErase(c.ts, written, args);
+    return switch ((try s.normalize(&output)).status) {
+        .no => false,
+        .yes, .ambiguous => true,
+        .overflow => error.MethodPredicateOverflow,
+    };
 }
 
 /// A method's declared receiver against the one that is tried, without making a term or a variable.

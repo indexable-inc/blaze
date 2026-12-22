@@ -1839,6 +1839,19 @@ test "rust.body a struct literal does not have the unsized type hoped for" {
     try t.end();
 }
 
+test "rust.body an inherent method whose return type has no value gives way" {
+    var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} #[lang=\"deref\"] trait De{#[lang=\"deref_target\"] type Target:?Z; fn deref(&self)->&Self::Target;} struct W<T>(T); impl<T> De for W<T>{type Target=T; fn deref(&self)->&T{&self.0}} trait Q{type O;} impl Q for u8{type O=u8;} trait D{type O;} impl<T:Q> D for T{type O=T::O;} struct S; struct V<T:Q>(T); impl S{fn a(&self)->u16{0} fn b(&self)->u16{0} fn c(&self)->u16{0} fn d(&self,x:S)->u16{0}}" ++
+        " impl<T> W<T>{fn a(&self)->(<T as Q>::O,) where T:Q{loop{}} fn b(&self)->V<T> where T:Q{loop{}} fn c(&self)-><T as D>::O where T:D{loop{}} fn d<X>(&self,x:X)-><X as Q>::O where X:Q{loop{}}}" };
+    t.row("fn f(w:&W<S>)->u16{w.a()}", null);
+    t.row("fn f(w:&W<u8>)->(u8,){w.a()}", null);
+    t.row("fn f<T:Q>(w:&W<T>)->(T::O,){w.a()}", null);
+    t.row("fn f(w:&W<S>)->u16{w.c()}", null);
+    // A bound alone does not, and neither does a type that only the arguments say.
+    t.row("fn f(w:&W<S>)->u16{w.b()}", .unsatisfied_bound);
+    t.row("fn f(w:&W<S>)->u16{w.d(S)}", .unsatisfied_bound);
+    try t.end();
+}
+
 test "rust.body the default of an omitted argument chooses the impl of a path" {
     var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} trait R{type N;} struct F<T,N=<T as R>::N>(T,N); impl<T> F<T,u8>{fn n(v:u8)->u8{0}} impl<T> F<T,u16>{fn n(v:u16)->u16{0}} struct A; impl R for A{type N=u16;}" };
     t.row("fn f(){let x:u16=F::<A>::n(1u16);}", null);
