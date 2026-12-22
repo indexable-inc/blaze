@@ -28,7 +28,7 @@ pub const Program = struct {
 
 /// The programs of `packages/`.
 pub const all = blk: {
-    const names = [_]S{ "equivalent", "either", "itoa", "ryu", "memchr", "bitflags", "smallvec", "hashbrown", "indexmap", "once_cell", "aho_corasick", "regex", "base64", "hex", "semver", "sha2", "crc32fast", "regex_syntax", "regex_automata", "bytes", "arrayvec", "fnv", "percent_encoding", "unicode_ident", "rand_core", "serde_json" };
+    const names = [_]S{ "equivalent", "either", "itoa", "ryu", "memchr", "bitflags", "smallvec", "hashbrown", "indexmap", "once_cell", "aho_corasick", "regex", "base64", "hex", "semver", "sha2", "crc32fast", "regex_syntax", "regex_automata", "bytes", "arrayvec", "fnv", "percent_encoding", "unicode_ident", "rand_core", "serde_json", "heck", "itertools", "strsim", "unicode_width", "byteorder", "fastrand", "slab", "scopeguard", "lazy_static", "miniz_oxide", "shlex", "rustc_hash", "foldhash", "tinyvec", "httparse", "nom", "fixedbitset", "unicode_segmentation", "adler2", "form_urlencoded" };
     var out: [names.len]Program = undefined;
     for (&out, names) |*o, name| o.* = .{ .name = name, .source = @embedFile("packages/" ++ name ++ ".rs") };
     break :blk out;
@@ -73,8 +73,8 @@ fn joined(a: A, programs: []const Program) !Joined {
 const chosen = "BLAZE_PROGRAM";
 
 /// Says for each program whether it does what rustc's does, and returns how many do. One that stops the build
-/// of all is built alone, for its reasons, and the others are built without it. Where the checker names no
-/// place, the set is halved instead.
+/// of all is built alone, for its reasons, and the others are built without it. Where no place in
+/// one is named, the set is halved instead.
 pub fn run(gpa: A, io: Io, lib: *const Library, oracles: rustc.Oracles, programs: []const Program, panic: Panic, pool: *WorkPool, w: *Io.Writer) !usize {
     if (programs.len == 0) return 0;
     var arena = std.heap.ArenaAllocator.init(gpa);
@@ -139,7 +139,7 @@ fn blame(a: A, plan: Plan, app: S, starts: []const usize, programs: []const Prog
     }
 }
 
-/// Null after `w` says why the package cannot be built and `stops` the programs that the checker says it of.
+/// Null after `w` says why the package cannot be built and `stops` the programs that a named place is in.
 fn together(a: A, io: Io, lib: *const Library, oracles: rustc.Oracles, programs: []const Program, panic: Panic, pool: *WorkPool, w: *Io.Writer, stops: []bool) !?usize {
     const cwd = Io.Dir.cwd();
     const top = try rustc.scratchDir(a, io);

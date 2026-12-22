@@ -164,7 +164,7 @@ pub fn run(io: Io, o: BuildOptions, args: []const S, w: *Io.Writer) !u8 {
     return confined.run(a, io, if (made.alone) null else made.dir, made.programs[0], args);
 }
 
-/// `stopped`: where the checker says something is wrong or was not checked.
+/// `stopped`: where something is wrong, was not checked or has no machine code.
 pub const Made = struct { status: u8, stopped: []const report.Where = &.{}, dir: S = "", alone: bool = false, programs: []const S = &.{}, plan: ?session.Session.Plan = null, times: Times = .{} };
 
 /// Tests keep machine code beside their own package.
@@ -198,9 +198,10 @@ pub fn make(a: A, io: Io, home: S, lib: ?*const Library, o: BuildOptions, worker
     var made: std.ArrayList(S) = .empty;
     var times = l.times;
     var status: u8 = 0;
+    var stopped: std.ArrayList(report.Where) = .empty;
     for (bins.items) |i| {
         const name = l.package.plan.units[i].target.name;
-        const p = try program(a, io, home, target, l.db, l.package.plan.built[i].?, workers, w) orelse {
+        const p = try program(a, io, home, target, l.db, l.package.plan.built[i].?, workers, w, &stopped) orelse {
             status = 2;
             continue;
         };
@@ -216,7 +217,7 @@ pub fn make(a: A, io: Io, home: S, lib: ?*const Library, o: BuildOptions, worker
         times.write += now() - start;
         try made.append(a, out);
     }
-    return .{ .status = status, .dir = l.dir, .alone = l.alone, .programs = made.items, .plan = l.package.plan, .times = times };
+    return .{ .status = status, .stopped = stopped.items, .dir = l.dir, .alone = l.alone, .programs = made.items, .plan = l.package.plan, .times = times };
 }
 
 /// Its store keeps the machine code of functions from one build to the next.
@@ -226,13 +227,13 @@ pub fn userHome() !S {
 
 pub const Program = struct { image: executable.Image, product: mono.Product, lower_ns: u64, native_ns: u64 };
 
-/// Machine code of everything that `main` reaches, or null after naming each function that has none.
+/// Machine code of everything that `main` reaches, or null after naming each function that has none, also in `stopped`.
 /// The commands and the ladder's run rung both end here.
-pub fn program(a: A, io: Io, home: S, target: Target, db: *session.Database, root: *const names.Crate, workers: ?*pool.WorkPool, w: *Io.Writer) !?Program {
+pub fn program(a: A, io: Io, home: S, target: Target, db: *session.Database, root: *const names.Crate, workers: ?*pool.WorkPool, w: *Io.Writer, stopped: ?*std.ArrayList(report.Where)) !?Program {
     const start = now();
     var product: mono.Product = .{ .target = target.convention() };
     mono.fromDatabase(a, db, root, workers, &product, null) catch |err| {
-        try missing(a, target, db, root, workers, w, product.fault orelse @errorName(err));
+        try missing(a, target, db, root, workers, w, product.fault orelse @errorName(err), stopped);
         return null;
     };
     const lowered = now();
@@ -242,7 +243,7 @@ pub fn program(a: A, io: Io, home: S, target: Target, db: *session.Database, roo
 }
 
 /// One line for each cause, the one that stops most functions first.
-fn missing(a: A, target: Target, db: *session.Database, root: *const names.Crate, workers: ?*pool.WorkPool, w: *Io.Writer, first: S) !void {
+fn missing(a: A, target: Target, db: *session.Database, root: *const names.Crate, workers: ?*pool.WorkPool, w: *Io.Writer, first: S, stopped: ?*std.ArrayList(report.Where)) !void {
     var product: mono.Product = .{ .target = target.convention() };
     var coverage: mono.Coverage = .{ .root = root.options.id };
     mono.fromDatabase(a, db, root, workers, &product, .{ .backing = std.heap.smp_allocator, .coverage = &coverage, .from = .entry }) catch |err| {
@@ -279,6 +280,7 @@ fn missing(a: A, target: Target, db: *session.Database, root: *const names.Crate
             try w.writeAll("    ");
             try path(w, &q, d);
             if (try home.find(home.row(d).place, null)) |at| {
+                if (stopped) |list| try list.append(a, .{ .file = at.file, .line = at.line() });
                 const inside = std.mem.startsWith(u8, at.file, library);
                 try w.print("  {s}:{d}", .{ if (inside) at.file[library.len - "library".len ..] else at.file, at.line() });
             }
