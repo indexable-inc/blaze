@@ -163,6 +163,24 @@ pub const Store = struct {
         return std.mem.concat(a, u8, &.{ file, ".same" });
     }
 
+    /// What the macros gave to the script that asked as `asks`. Null when nothing compiled it yet.
+    pub fn answers(self: Store, a: A, asks: Digest) !?Digest {
+        const text = Dir.cwd().readFileAlloc(self.io, try join(a, &.{ self.home, try hex(a, asks), "answers" }), a, .limited(65)) catch |err| switch (err) {
+            error.FileNotFound => return null,
+            else => return err,
+        };
+        var out: Digest = undefined;
+        if (text.len != 64) return error.CorruptHostStore;
+        _ = std.fmt.hexToBytes(&out, text) catch return error.CorruptHostStore;
+        return out;
+    }
+
+    pub fn answered(self: Store, a: A, asks: Digest, given: Digest) !void {
+        const dir = try join(a, &.{ self.home, try hex(a, asks) });
+        try Dir.cwd().createDirPath(self.io, dir);
+        try replace(self.io, try join(a, &.{ dir, "answers" }), try hex(a, given));
+    }
+
     /// The program that runs the macros of the crate with this identity.
     pub fn macrosOf(self: Store, a: A, crate: Digest) !?S {
         const id = macroProgram(crate);
