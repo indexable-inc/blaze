@@ -106,6 +106,10 @@ test "rust.body an associated type equals its declared value, or only itself" {
         "fn f<P:Pattern>(p:P)->P::Searcher{p.into()}",
         "fn f<P:Pattern>(p:P)-><P as Pattern>::Searcher{Pattern::into(p)}",
         "fn f<P:Pattern>(p:P){let x=Pattern::into(p); let y=x;}",
+        // The value of an alias decides which coercion applies.
+        "fn f<P:Deref>(p:&P)->&P::Target{p}",
+        "fn f<P:Deref<Target=Text>>(p:&P)->&str{p}",
+        "fn f(p:&OsString)->&<OsString as Deref>::Target{p}",
         "impl<T:Iterator> Iterator for Rep<T>{type Item=T::Item; fn next(&mut self)->Option<T::Item>{self.0.next()}} struct Rep<T>(T);",
         "impl<I:Iterator> Step<I>{fn go(&mut self)->Option<I::Item>{self.spec()}} struct Step<I>(I); trait By<I>{type Item; fn spec(&mut self)->Option<Self::Item>;} impl<I:Iterator> By<I> for Step<I>{type Item=I::Item; fn spec(&mut self)->Option<I::Item>{loop{}}}",
     };
@@ -114,6 +118,8 @@ test "rust.body an associated type equals its declared value, or only itself" {
         "fn f<I:Iterator,J:Iterator>(mut i:I)->Option<J::Item>{i.next()}",
         "fn f<I:Iterator>(mut i:I)->Option<u8>{i.next()}",
         "fn f<P:Pattern>(p:P)->u8{p.into()}",
+        "fn f<P:Deref,Q:Deref>(p:&P)->&Q::Target{p}",
+        "fn f<P:Pattern>(p:&P)->&P::Searcher{p}",
         "fn f<'a,K,B,F:FnMut<(B,K),Output=B>>(k:Keys<'a,K>,b:B,g:F)->B{k.fold(b,g)}",
         "fn f(a:&OsString,b:&Text)->bool{**a==*b}",
         "fn f(t:Text)->&'static [u8]{let s:&[u8]=&t.join(\"a\"); s}",
@@ -124,4 +130,11 @@ test "rust.body an associated type equals its declared value, or only itself" {
         errdefer std.debug.print("{s}\n", .{source});
         try std.testing.expectEqual(refused, try check(text) != null);
     };
+}
+
+test "rust.body a conditionally const bound can be called, and only it in a const fn" {
+    const decl = " #[lang=\"sized\"] trait Sized{} #[lang=\"destruct\"] const trait Destruct{} #[lang=\"tuple_trait\"] trait Tuple{} #[lang=\"fn_once\"] #[rustc_paren_sugar] const trait FnOnce<A:Tuple>{#[lang=\"fn_once_output\"] type Output; extern \"rust-call\" fn call_once(self,a:A)->Self::Output;}";
+    try std.testing.expectEqual(null, try check("const fn f<F:[const] FnOnce(u8)->u8>(g:F)->u8{g(1)}" ++ decl));
+    try std.testing.expectEqual(null, try check("fn f<F:FnOnce(u8)->u8>(g:F)->u8{g(1)}" ++ decl));
+    try std.testing.expectEqual(typed.Code.not_const, try check("const fn f<F:FnOnce(u8)->u8>(g:F)->u8{g(1)}" ++ decl));
 }
