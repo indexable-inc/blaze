@@ -3,6 +3,8 @@
 const std = @import("std");
 const g = @import("graph.zig");
 const ty = @import("../types/ty.zig");
+const squeeze = @import("../../fast/squeeze.zig");
+const portable = @import("../types/portable.zig");
 const ids = @import("../ids.zig");
 const IdMap = @import("../map.zig").Map;
 const hasAttribute = @import("../items/data.zig").hasAttribute;
@@ -47,35 +49,97 @@ pub const Event = union(enum) {
 };
 
 /// What the blocks that run while unwinding ask is apart: many instances have none.
-pub const Part = struct {
-    /// The distinct terms that hold a parameter. The answers of both parts count on from 1; 0 is the
+pub const Side = enum { always, cleanup };
+pub const Part = struct { asked: Asked, once: Once };
+/// What each instance answers.
+pub const Asked = struct {
+    /// The distinct terms that hold a parameter. The answers of both sides count on from 1; 0 is the
     /// list of arguments itself.
-    open: []const T = &.{},
-    holes: []const Hole = &.{},
-    /// The distinct terms that do not. A program answers them once. Both parts count on from 0.
-    closed: []const T = &.{},
-    fixed: []const Hole = &.{},
-    events: []const Event = &.{},
+    open: []const T,
+    holes: []const Hole,
+    events: []const Event,
+};
+/// What a program answers once.
+pub const Once = struct {
+    /// The distinct terms that hold no parameter. Both sides count on from 0.
+    closed: []const T,
+    fixed: []const Hole,
 };
 pub const Drop = struct { ty: T, shell: bool };
 
-pub const Questions = struct {
-    always: Part,
-    cleanup: Part,
+/// As `list` finds them.
+pub const Listed = struct {
+    parts: std.enums.EnumArray(Side, Part),
     /// Distinct. Their answers decide which blocks an instance has, so they come first.
     drops: []const Drop,
 };
 
-/// `ts` makes types that live as long as `a`.
-pub fn list(a: A, scratch: A, ts: ty.Types, q: *Worker, b: *const g.Body) !*const Questions {
-    var s: Lister = .{ .a = scratch, .ts = ts, .q = q, .b = b };
+/// As a stored body has them: squeezed, like its columns.
+pub const Questions = struct {
+    asked: Bytes,
+    once: Bytes,
+    drops: []const Drop,
+    /// The file that has the bytes, with numbers of its own. No image has one.
+    from: ?*portable.Record = null,
+
+    pub const unsaved = .{"from"};
+    /// By `Side`.
+    pub const Bytes = [std.enums.values(Side).len][]const u8;
+
+    pub fn of(a: A, scratch: A, x: *const Listed) !Questions {
+        var out: Questions = .{ .asked = undefined, .once = undefined, .drops = try a.dupe(Drop, x.drops) };
+        for (&x.parts.values, &out.asked, &out.once) |*part, *asked, *once| {
+            asked.* = try pack(a, scratch, Asked, &part.asked);
+            once.* = try pack(a, scratch, Once, &part.once);
+        }
+        return out;
+    }
+
+    fn pack(a: A, scratch: A, comptime V: type, v: *const V) ![]const u8 {
+        var w: squeeze.Writer = .{ .by = {}, .a = scratch };
+        try w.one(V, v);
+        return a.dupe(u8, w.bytes.items);
+    }
+
+    /// `V` is `Asked` or `Once`, and `bytes` one of theirs.
+    pub fn unpack(x: *const Questions, a: A, comptime V: type, bytes: []const u8) portable.Record.Error!V {
+        if (x.from) |record| return record.one(a, V, bytes);
+        var r: squeeze.Reader = .{ .by = {}, .bytes = bytes };
+        return r.one(a, V);
+    }
+};
+
+/// The questions of a body that an instance is made of.
+pub const Source = union(enum) {
+    stored: *const Questions,
+    listed: *const Listed,
+
+    pub fn drops(s: Source) []const Drop {
+        return switch (s) {
+            inline else => |x| x.drops,
+        };
+    }
+    pub fn asked(s: Source, a: A, side: Side) !Asked {
+        return switch (s) {
+            .stored => |x| x.unpack(a, Asked, x.asked[@backingInt(side)]),
+            .listed => |x| x.parts.get(side).asked,
+        };
+    }
+    pub fn once(s: Source, a: A, side: Side) !Once {
+        return switch (s) {
+            .stored => |x| x.unpack(a, Once, x.once[@backingInt(side)]),
+            .listed => |x| x.parts.get(side).once,
+        };
+    }
+};
+
+/// In `a`, as are the types that `ts` makes.
+pub fn list(a: A, ts: ty.Types, q: *Worker, b: *const g.Body) !Listed {
+    var s: Lister = .{ .a = a, .ts = ts, .q = q, .b = b };
     for (b.locals) |*local| try s.walk(.locals, &local.ty);
     for (b.projections) |*step| try s.walk(.projections, step);
-    const always = try s.part(a, false);
-    const cleanup = try s.part(a, true);
-    const out = try a.create(Questions);
-    out.* = .{ .always = always, .cleanup = cleanup, .drops = try a.dupe(Drop, s.drops.items) };
-    return out;
+    const always = try s.part(false);
+    return .{ .parts = .init(.{ .always = always, .cleanup = try s.part(true) }), .drops = s.drops.items };
 }
 
 const Lister = struct {
@@ -94,17 +158,12 @@ const Lister = struct {
     events: std.ArrayList(Event) = .empty,
     drops: std.ArrayList(Drop) = .empty,
 
-    fn part(s: *Lister, a: A, cleanup: bool) !Part {
+    fn part(s: *Lister, cleanup: bool) !Part {
         for (s.b.blocks, 0..) |*bb, i| if (bb.cleanup == cleanup) try s.block(@intCast(i), bb);
-        const out: Part = .{
-            .open = try a.dupe(T, s.open.items),
-            .holes = try a.dupe(Hole, s.holes.items),
-            .closed = try a.dupe(T, s.closed.items),
-            .fixed = try a.dupe(Hole, s.fixed.items),
-            .events = try a.dupe(Event, s.events.items),
+        defer inline for (.{ "open", "holes", "closed", "fixed", "events" }) |name| {
+            @field(s, name) = .empty;
         };
-        inline for (.{ "open", "holes", "closed", "fixed", "events" }) |name| @field(s, name).clearRetainingCapacity();
-        return out;
+        return .{ .asked = .{ .open = s.open.items, .holes = s.holes.items, .events = s.events.items }, .once = .{ .closed = s.closed.items, .fixed = s.fixed.items } };
     }
 
     fn block(s: *Lister, i: u32, bb: *const g.BlockInfo) !void {
