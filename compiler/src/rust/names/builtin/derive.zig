@@ -96,6 +96,20 @@ fn list(c: *Crate, walk: anytype, d: Def, at: Place, args: tree.Range, is_const:
             continue;
         };
         const name = c.text(if (key == .empty) c.row(m).name else key);
+        const row = c.row(d);
+        if (row.kind == .foreign_type) {
+            // An outer attribute receives the entire foreign block, including
+            // its derives. Only its output can establish the actual target.
+            const block = c.row(row.parent).place;
+            if (c.builtins.attributes.foreign_attrs.get(block)) |pending| {
+                const tree_at = c.ast(pending.buffer);
+                const path = tree_at.as(.path, tree_at.as(.attr, pending.node).path);
+                const segments_at = tree_at.list(path.segments);
+                const label = c.view(pending.buffer).word(@backingInt(tree_at.token(segments_at[segments_at.len - 1])));
+                try c.fault(at, .gap, try std.fmt.allocPrint(c.a, "{s}: awaiting outer attribute {s}", .{ name, label }));
+            } else try c.fault(at, .invalid_attribute, "derive on foreign type");
+            continue;
+        }
         const result = derive(c, h, d, name, v.origin(tok), is_const) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             try c.fault(at, .gap, try std.fmt.allocPrint(c.a, "{s}: {s}", .{ name, @errorName(err) }));
@@ -382,4 +396,35 @@ fn formatting(c: *Crate, h: *const Crate, method: Def) !Helpers {
     if (result.record == Def.none or result.tuple == Def.none) return error.MissingFormatHelpers;
     try c.builtins.helpers.put(c.a, h.options.id, result);
     return result;
+}
+
+test "rust.builtin foreign block derives wait for the outer attribute output" {
+    const names = @import("../crate.zig");
+    const fixture = struct {
+        fn read(_: std.mem.Allocator, _: Str) anyerror!Str {
+            return
+            \\#[rustc_diagnostic_item="Clone"] trait Duplicate {fn dup(&self)->Self;}
+            \\#[rustc_builtin_macro(Clone)] pub macro CopyValue($t:item){}
+            \\#[transform] extern "C" { #[derive(CopyValue)] pub type Value; }
+            ;
+        }
+    };
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const syms = try a.create(tt.Symbols);
+    try syms.init(a);
+    defer syms.deinit();
+    var options: names.Options = .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = "lib.rs", .read = fixture.read, .edition = .rust2024 };
+    var before = try names.build(a, options);
+    try t.expectEqual(2, before.faults().len);
+    try t.expectEqualStrings("Clone: awaiting outer attribute transform", before.faults()[1].text);
+    var it = before.builtins.attributes.foreign_attrs.valueIterator();
+    const call = (it.next() orelse return error.MissingOuterCall).*;
+    const out = try tt.lex(a, syms, "#[derive(CopyValue)] pub struct Value(u8);", .rust2024);
+    options.outputs = &.{.{ .call = call, .tokens = out.tokens }};
+    const after = try names.build(a, options);
+    try t.expectEqual(0, after.faults().len);
+    try t.expectEqual(1, std.mem.countScalar(@import("../defs.zig").Kind, after.rows.items(.kind), .impl));
 }
