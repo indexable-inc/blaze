@@ -256,6 +256,7 @@ pub const WorkPool = struct {
         self.publish();
         self.execute(job, 0);
         self.completion.wait(self.io);
+        self.job = null;
     }
 
     // Avoid wrapping the cursor on the final unsuccessful claims.
@@ -270,37 +271,52 @@ pub const WorkPool = struct {
 
 var shared_pool_mutex: sync.Lock = .{};
 var shared_pool_instance: ?*WorkPool = null;
+/// The thread that holds the lock. It would wait for itself if it took the lock again.
+var shared_pool_holder: Atomic(std.Thread.Id) = .init(nobody);
+const nobody = std.math.maxInt(std.Thread.Id);
 
 pub const SharedPoolLease = struct {
     pool: *WorkPool,
-    owned: bool,
+    /// `borrowed`: this thread already held the shared pool, and goes on holding it.
+    from: enum { own, shared, borrowed },
 
     pub fn release(self: SharedPoolLease) void {
-        if (self.owned) {
-            self.pool.deinit();
-        } else {
-            shared_pool_mutex.unlock();
+        switch (self.from) {
+            .own => self.pool.deinit(),
+            .shared => {
+                shared_pool_holder.store(nobody, .monotonic);
+                shared_pool_mutex.unlock();
+            },
+            .borrowed => {},
         }
     }
 };
 
 /// Acquires the process-wide persistent six-core `WorkPool` (or creates a temporary pool
-/// when `jobs != 0`). Call `lease.release()` when done.
+/// when `jobs != 0`). Call `lease.release()` when done. A caller further down may acquire it
+/// again, except from inside a job: callbacks must not reenter the pool.
 pub fn acquirePool(io: std.Io, jobs: u32) !SharedPoolLease {
     if (jobs != 0) {
         return .{
             .pool = try WorkPool.initWithArena(std.heap.smp_allocator, io, jobs, 0),
-            .owned = true,
+            .from = .own,
         };
     }
     const parking = std.Io.Threaded.global_single_threaded.io();
+    const me = std.Thread.getCurrentId();
+    // Only this thread ever stores its own id, so a match cannot be stale.
+    if (shared_pool_holder.load(.monotonic) == me) {
+        const pool = shared_pool_instance.?;
+        return if (pool.job != null) error.SharedPoolBusy else .{ .pool = pool, .from = .borrowed };
+    }
     shared_pool_mutex.lock();
     errdefer shared_pool_mutex.unlock();
     if (shared_pool_instance == null) {
         const cpus = std.Thread.getCpuCount() catch 4;
         shared_pool_instance = try WorkPool.initWithArena(std.heap.smp_allocator, parking, @min(6, cpus), 0);
     }
-    return .{ .pool = shared_pool_instance.?, .owned = false };
+    shared_pool_holder.store(me, .monotonic);
+    return .{ .pool = shared_pool_instance.?, .from = .shared };
 }
 
 pub fn acquireSharedPool() !SharedPoolLease {
@@ -470,4 +486,31 @@ test "LPT reserves longest jobs for perflevel0 workers and applies 6+12 QoS" {
         try std.testing.expect(id < team.threadCount());
         if (i < team.fast_count) try std.testing.expectEqual(i, id);
     }
+}
+
+test "work_pool: the holder of the shared pool borrows it again, but not inside a job" {
+    const t = std.testing;
+    const Job = struct {
+        fn nested(seen: *Atomic(u32), _: usize, wc: *WorkerCtx) void {
+            // Only the caller's thread holds the lease. Another would wait until it is released.
+            if (wc.worker_id != 0) return;
+            if (acquireSharedPool()) |lease| lease.release() else |err| {
+                if (err == error.SharedPoolBusy) _ = seen.fetchAdd(1, .monotonic);
+            }
+        }
+    };
+    const outer = try acquireSharedPool();
+    for (0..2) |_| {
+        const inner = try acquireSharedPool();
+        defer inner.release();
+        try t.expectEqual(outer.pool, inner.pool);
+    }
+    var busy: Atomic(u32) = .init(0);
+    const n = outer.pool.threadCount();
+    outer.pool.parallelFor(n, &busy, Job.nested);
+    if (n > 1) try t.expectEqual(1, busy.load(.monotonic));
+    outer.release();
+    const again = try acquireSharedPool();
+    defer again.release();
+    try t.expectEqual(.shared, again.from);
 }
