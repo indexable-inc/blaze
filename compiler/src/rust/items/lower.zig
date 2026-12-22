@@ -459,38 +459,6 @@ fn unparen(tr: *const tree.Tree, n: Index) Index {
     return i;
 }
 
-// Only forms whose type is fixed without contextual body inference.
-pub fn inlineConstant(q: anytype, d: Def) Error!ty.Ty {
-    const tr = &q.source(d).tree;
-    const stmts = tr.list(q.node(d).block.stmts);
-    if (stmts.len == 0) return .unit;
-    const last = stmts[stmts.len - 1];
-    const tail = switch (tr.get(last)) {
-        .stmt_expr => |s| if (s.attrs.len != 0) return q.fail(d, "conditional inline constant tail") else if (s.semi == .yes) return .unit else unparen(tr, s.value),
-        .stmt_macro => |s| if (s.semi == .yes and s.attrs.len == 0) return .unit else return q.fail(d, "inline constant macro tail"),
-        .stmt_empty, .stmt_let => return .unit,
-        else => return q.fail(d, "inline constant requires body inference"),
-    };
-    if (tail == .none) return q.fail(d, "missing inline constant tail");
-    switch (tr.get(tail)) {
-        .expr_cast => |x| {
-            if (tr.tag(x.ty) == .ty_path) {
-                const p = q.path(d, tr.as(.ty_path, x.ty).path) orelse return q.fail(d, "inline cast type");
-                if (p.unresolved == 0 and p.res == .prim) return .prim(p.res.prim);
-            }
-        },
-        .expr_tuple => |x| if (x.elems.len == 0) return .unit,
-        .expr_if => |x| if (x.else_ == .none) return .unit,
-        .expr_binary => |x| switch (x.op) {
-            .eq, .ne, .lt, .le, .gt, .ge, .and_, .or_ => return .bool,
-            .add, .sub, .mul, .div, .rem, .bit_and, .bit_or, .bit_xor, .shl, .shr => {},
-        },
-        else => {},
-    }
-    if (try @import("inline_const.zig").infer(q, d, tail)) |result| return result;
-    return q.fail(d, "inline constant requires body inference");
-}
-
 test "rust.items range pattern endpoints and alternatives" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

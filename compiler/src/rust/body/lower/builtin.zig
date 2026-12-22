@@ -12,7 +12,6 @@ const A = std.mem.Allocator;
 pub const State = struct {
     assemblies: []h.Asm = &.{},
     formats: []h.Format = &.{},
-    traits: ?*Traits = null,
 };
 
 fn alloc(comptime T: type, a: A, pool: *[]T, data: T) Error!*const T {
@@ -118,67 +117,13 @@ fn Operands(comptime B: type) type {
             if (index >= self.nodes.len) return error.BuiltinOperands;
             return self.b.expr(self.nodes[index]);
         }
-        pub fn formatTrait(self: *Self, style: format.Style) Error!ids.Def {
-            const b = self.b;
-            if (b.builtins.traits == null) {
-                const traits = try b.a.create(Traits);
-                traits.* = .{};
-                traits.add(b.names);
-                for (b.names.options.libraries) |lib| traits.add(lib);
-                b.builtins.traits = traits;
-            }
-            return b.builtins.traits.?.get(style);
+        pub fn formatConstructor(self: *Self, style: format.Style) Error!ids.Symbol {
+            return switch (style) {
+                inline else => |v| self.b.symbols.intern("new_" ++ @tagName(v)),
+            };
         }
     };
 }
-
-const Traits = struct {
-    const styles = std.meta.fieldNames(format.Style);
-    const Entry = union(enum) { missing, duplicate, found: ids.Def };
-    entries: [styles.len]Entry = @splat(.missing),
-
-    // Diagnostic keys are PascalCase spellings of styles. A style without
-    // such metadata has no unambiguous trait identity in the input.
-    fn key(comptime style: []const u8) []const u8 {
-        comptime var name: []const u8 = "";
-        comptime var upper = true;
-        inline for (style) |ch| {
-            if (ch == '_') {
-                upper = true;
-            } else {
-                name = name ++ &[_]u8{if (upper) std.ascii.toUpper(ch) else ch};
-                upper = false;
-            }
-        }
-        return name;
-    }
-
-    fn add(self: *Traits, names: anytype) void {
-        for (names.diagnosticItems()) |item| {
-            if (names.row(item.def).kind != .trait) continue;
-            const diagnostic = names.text(item.name);
-            inline for (styles, 0..) |style, i| {
-                if (std.mem.eql(u8, diagnostic, comptime key(style))) {
-                    const entry = &self.entries[i];
-                    switch (entry.*) {
-                        .missing => entry.* = .{ .found = item.def },
-                        .duplicate => {},
-                        .found => |d| if (d.raw() != item.def.raw()) {
-                            entry.* = .duplicate;
-                        },
-                    }
-                }
-            }
-        }
-    }
-    fn get(self: *const Traits, style: format.Style) Error!ids.Def {
-        return switch (self.entries[@backingInt(style)]) {
-            .missing => error.MissingFormatTrait,
-            .duplicate => error.AmbiguousFormatTrait,
-            .found => |d| d,
-        };
-    }
-};
 
 fn fixture(a: A, comptime source: []const u8) !h.Body {
     return inspect(a, source, null);
@@ -267,7 +212,7 @@ test "rust.body resolved assembly aliases, split outputs and local operands" {
     try testing.expect(tail(literal).asm_.operands[0] == .const_);
 }
 
-test "rust.body formatting operands retain captures, counts and diagnostic trait identity" {
+test "rust.body formatting operands retain captures, counts and constructor identity" {
     const testing = std.testing;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -276,9 +221,18 @@ test "rust.body formatting operands retain captures, counts and diagnostic trait
         \\#[rustc_builtin_macro(format_args)] macro_rules! render {()=>{}}
         \\
     ;
-    const diagnostics = comptime "#[rustc_diagnostic_item=\"" ++ Traits.key("display") ++ "\"] trait First {}\n" ++
-        "#[rustc_diagnostic_item=\"" ++ Traits.key("debug") ++ "\"] trait Second {}\n";
-    const body = try fixture(a, declaration ++ diagnostics ++
+    const constructors =
+        \\#[lang="format_argument"] struct Slot<'a>(&'a u8);
+        \\#[lang="sized"] trait Limit {}
+        \\trait First {} trait Second {}
+        \\impl<'a> Slot<'a> {
+        \\    fn new_display<T:First>(x:&T)->Slot<'_>{loop{}}
+        \\    fn new_debug<T:Second>(x:&T)->Slot<'_>{loop{}}
+        \\    fn new_lower_hex<T:Second>(x:&T)->Slot<'_>{loop{}}
+        \\}
+        \\
+    ;
+    const body = try fixture(a, declaration ++ constructors ++
         \\fn example(n:usize, v:u32) {
         \\    render!("{v:n$} {0:x?} {v}", n+1)
         \\}
@@ -290,26 +244,23 @@ test "rust.body formatting operands retain captures, counts and diagnostic trait
     const debug = result.pieces[3].arg;
     const repeat = result.pieces[5].arg;
     try testing.expectEqual(display.index, repeat.index);
-    try testing.expectEqual(display.trait.raw(), repeat.trait.raw());
-    try testing.expect(display.trait.raw() != debug.trait.raw());
+    try testing.expectEqual(display.constructor, repeat.constructor);
+    try testing.expect(display.constructor != debug.constructor);
     try testing.expect(debug.options.debug_hex == .lower);
     try testing.expectEqual(0, debug.index);
     const width = result.args[display.options.width.arg];
     try testing.expect(body.exprs[@backingInt(width)].local != body.exprs[@backingInt(result.args[display.index])].local);
     try testing.expect(body.exprs[@backingInt(result.args[debug.index])] == .binary);
-    _ = try inspect(a, declaration ++ diagnostics ++
+    _ = try inspect(a, declaration ++ constructors ++
         \\#[lang="format_arguments"] struct Packet<'a>(&'a u8);
         \\impl First for u32 {}
         \\impl Second for u32 {}
-        \\fn example(n:usize, v:u32) { render!("{v:n$} {0:?} {v}", v); }
+        \\fn example(n:usize, v:u32) { render!("{v:n$} {0:?} {v:x}", v); }
     , typed);
     const empty = try fixture(a, declaration ++
         \\fn example() { render!("literal") }
     );
     try testing.expectEqual(0, tail(empty).format.args.len);
-    try testing.expectError(error.MissingFormatTrait, fixture(a, declaration ++
-        \\fn example() { render!("{}",0) }
-    ));
     const offset = try inspect(a,
         \\struct R { f: (u8,u8) }
         \\fn example() -> usize { builtin # offset_of(R, f.1) }

@@ -166,6 +166,7 @@ pub const SelfKey = union(enum) {
 /// Definitions the language itself refers to, spelled as in `#[lang = ".."]`.
 /// Add a name when a rule of the language needs it, never for a library's sake.
 pub const LangItem = enum {
+    arbitrary_int,
     sized,
     meta_sized,
     pointee_sized,

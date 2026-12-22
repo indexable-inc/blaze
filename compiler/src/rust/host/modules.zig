@@ -1,0 +1,125 @@
+//! Module identity follows unit edges, never a registry name or repository layout.
+//! Every supplied digest covers an immutable snapshot, including generated files.
+const std = @import("std");
+const Unit = @import("../package/units.zig").Unit;
+const S = []const u8;
+const A = std.mem.Allocator;
+const Digest = [32]u8;
+const Hash = std.crypto.hash.Blake3;
+const add = @import("cache.zig").add;
+const finish = @import("cache.zig").finish;
+
+pub const Inputs = struct {
+    sources: Digest,
+    compiler: Digest,
+    // Ordered directives, generated tree and all probe answers.
+    script_result: ?Digest = null,
+};
+
+pub fn module(unit: Unit, inputs: Inputs, earlier: []const Digest) !Digest {
+    var h = Hash.init(.{});
+    add(&h, "host-module-v1");
+    add(&h, &inputs.compiler);
+    add(&h, &inputs.sources);
+    for ([_]S{ unit.package.dir, unit.package.name, unit.package.version, unit.root, unit.crate_name, @tagName(unit.target.kind), unit.edition.name() }) |v| add(&h, v);
+    h.update(&.{ @intFromBool(unit.host), @intFromBool(unit.harness) });
+    for (unit.cfgs) |v| {
+        h.update("c");
+        add(&h, v);
+    }
+    for (unit.features) |v| {
+        h.update("f");
+        add(&h, v);
+    }
+    for (unit.env) |v| {
+        h.update("e");
+        add(&h, v.name);
+        add(&h, v.value);
+    }
+    for (unit.dependencies) |dep| {
+        if (dep.unit >= earlier.len) return error.InvalidBuildOrder;
+        h.update("d");
+        add(&h, dep.extern_name);
+        add(&h, &earlier[dep.unit]);
+    }
+    if (unit.build_script) |index| {
+        if (index >= earlier.len) return error.InvalidBuildOrder;
+        const result = inputs.script_result orelse return error.MissingBuildScriptOutput;
+        h.update("s");
+        add(&h, &earlier[index]);
+        add(&h, &result);
+    } else if (inputs.script_result != null) return error.UnexpectedBuildScriptOutput;
+    return finish(&h);
+}
+
+pub const Planner = struct {
+    roots: std.StringHashMapUnmanaged(Digest) = .empty,
+    compiler: Digest,
+    io: std.Io,
+    a: A,
+
+    pub fn next(self: *Planner, unit: Unit, earlier: []const Digest, script_result: ?Digest) !Digest {
+        const path = unit.package.dir;
+        if (!std.fs.path.isAbsolute(path) or path.len < 2) return error.MissingHostPackageDirectory;
+        const root = try self.roots.getOrPut(self.a, path);
+        if (!root.found_existing) root.value_ptr.* = try @import("cache.zig").snapshot(self.a, self.io, path);
+        return module(unit, .{ .compiler = self.compiler, .sources = root.value_ptr.*, .script_result = script_result }, earlier);
+    }
+};
+
+pub fn plan(a: A, io: std.Io, units: []const Unit, compiler: Digest, results: []const ?Digest) ![]const Digest {
+    if (results.len != units.len) return error.InvalidHostResultCount;
+    var planner = Planner{ .a = a, .io = io, .compiler = compiler };
+    const keys = try a.alloc(Digest, units.len);
+    for (units, 0..) |unit, index| {
+        const result = if (unit.build_script) |id| blk: {
+            if (id >= index or units[id].target.kind != .build) return error.InvalidBuildOrder;
+            break :blk results[id] orelse return error.MissingBuildScriptOutput;
+        } else null;
+        keys[index] = try planner.next(unit, keys[0..index], result);
+    }
+    return keys;
+}
+
+fn digest(text: S) Digest {
+    var h = Hash.init(.{});
+    add(&h, text);
+    return finish(&h);
+}
+
+test "rust.host 3377 3399 4500 nested host modules follow source and script edits" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var dir = t.tmpDir(.{});
+    defer dir.cleanup();
+    const cases = [_]struct { dir: S, src: S, edited: S, kind: @FieldType(@import("../package/model.zig").Target, "kind"), script: bool }{
+        .{ .dir = "/checkout/nested/macros", .src = "pub fn emit() {}", .edited = "pub fn other() {}", .kind = .proc_macro, .script = false },
+        .{ .dir = "/workspace/helper", .src = "pub fn value()->u8 {1}", .edited = "pub fn value()->u8 {2}", .kind = .lib, .script = false },
+        .{ .dir = "/checkout/derive", .src = "fn main(){println!(\"cargo::rustc-cfg=one\")}", .edited = "fn main(){println!(\"cargo::rustc-cfg=two\")}", .kind = .build, .script = true },
+    };
+    for (cases) |case| {
+        try dir.dir.createDirPath(t.io, case.dir[1..]);
+        const path = try dir.dir.realPathFileAlloc(t.io, case.dir[1..], a);
+        const file = try std.fs.path.join(a, &.{ path, "entry.rs" });
+        const helper = Unit{ .package = .{ .dir = path, .name = "nested", .version = "1.0.0" }, .target = .{ .kind = case.kind, .name = "nested", .path = "entry.rs" }, .root = file, .crate_name = "nested", .edition = .rust2021, .features = &.{}, .cfgs = &.{}, .env = &.{}, .run_env = &.{}, .dependencies = &.{}, .build_script = null, .host = true, .harness = false };
+        var owner = helper;
+        try dir.dir.createDirPath(t.io, "owner");
+        owner.package.dir = try dir.dir.realPathFileAlloc(t.io, "owner", a);
+        owner.root = try std.fs.path.join(a, &.{ owner.package.dir, "owner.rs" });
+        try dir.dir.writeFile(t.io, .{ .sub_path = "owner/owner.rs", .data = "pub struct Generated;" });
+        owner.target.kind = if (case.script) .proc_macro else .build;
+        if (case.script) owner.build_script = 0 else owner.dependencies = &.{.{ .extern_name = "helper", .unit = 0 }};
+        const compiler = digest("toolchain");
+        var before: ?Digest = null;
+        for ([_]S{ case.src, case.edited }, 0..) |source, i| {
+            try std.Io.Dir.cwd().writeFile(t.io, .{ .sub_path = file, .data = source });
+            const pair = [_]Unit{ helper, owner };
+            const results = [_]?Digest{ if (case.script) digest(source) else null, null };
+            const keys = try plan(a, t.io, &pair, compiler, &results);
+            if (i == 0) before = keys[1] else try t.expect(!std.mem.eql(u8, &before.?, &keys[1]));
+            if (case.script) try t.expectError(error.MissingBuildScriptOutput, plan(a, t.io, &pair, compiler, &.{ null, null }));
+        }
+    }
+}

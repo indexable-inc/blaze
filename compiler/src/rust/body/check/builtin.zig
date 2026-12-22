@@ -84,6 +84,21 @@ pub fn validate(c: anytype, x: *const h.Asm) !void {
     };
 }
 
+const ids = @import("../../ids.zig");
+
+pub fn formatConstructor(q: anytype, name: ids.Symbol) !ids.Def {
+    const owner = q.lang(.format_argument) orelse return error.MissingFormatArgument;
+    var found: ?ids.Def = null;
+    for (q.inherentImpls(.{ .def = owner })) |parent| {
+        for (q.children(parent)) |item| {
+            if (q.kind(item) != .assoc_fn or q.name(item) != name) continue;
+            if (found != null) return error.AmbiguousFormatConstructor;
+            found = item;
+        }
+    }
+    return found orelse error.MissingFormatConstructor;
+}
+
 pub fn format(c: anytype, x: *const h.Format) anyerror!T {
     const d = c.q.lang(.format_arguments) orelse return error.MissingFormatArguments;
     for (x.args) |e| _ = try c.expr(e, null);
@@ -93,9 +108,16 @@ pub fn format(c: anytype, x: *const h.Format) anyerror!T {
             if (p.index >= x.args.len) return error.FormatArgumentIndex;
             const e = x.args[p.index];
             const value = c.expr_ty[@backingInt(e)];
-            const args = try c.ts.list(&.{.of(.ty, value)});
-            const pred = try c.ts.make(.{ .is_trait = .{ .trait = p.trait, .args = args, .regions = 0, .constness = .not, .polarity = .positive } });
-            try c.pending.append(c.a, .{ .at = e, .pred = pred });
+            const calls = @import("calls.zig");
+            const ctor = try formatConstructor(c.q, p.constructor);
+            const args = try calls.freshArgs(c, ctor);
+            const sig = c.ts.get(try calls.signature(c, ctor, args)).sig;
+            const terms = c.ts.items(sig.tys);
+            if (terms.len != 2) return error.FormatConstructorSignature;
+            const input = c.ts.get(terms[0].term());
+            if (input != .ref or input.ref.mutability != .not) return error.FormatConstructorSignature;
+            if (!try @import("../../types/relate.zig").eq(&c.table, value, input.ref.ty)) return error.FormatConstructorInput;
+            try calls.bounds(c, e, ctor, args);
             for ([_]h.Format.Count{ p.options.width, p.options.precision }) |count| {
                 if (count != .arg) continue;
                 if (count.arg >= x.args.len) return error.FormatCountIndex;

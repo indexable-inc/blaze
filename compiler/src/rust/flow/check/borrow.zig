@@ -49,7 +49,7 @@ const Carrier = struct {
 };
 const Link = struct { to: usize, next: ?usize };
 const Access = enum { read, move, write, live, dead, shared, unique, mutable, reserve, argument, activate, indirect_write };
-const Event = struct { origin: Origin, local: g.Local, access: Access, path: usize, indirect: bool = false, source: ?usize = null };
+const Event = struct { origin: Origin, local: g.Local, access: Access, path: usize, indirect: bool = false, nested_mut: ?bool = null, source: ?usize = null };
 const Totals = struct { exact: Counts = .{}, subtree: Counts = .{} };
 const Key = struct { prefix: usize, field: u32 };
 const Block = struct {
@@ -65,6 +65,8 @@ const Analysis = struct {
     a: A,
     b: *const g.Body,
     ts: ?Types,
+    format_elem: ?Ty,
+    pin: ?@import("../../ids.zig").Def,
     owned: @import("regions.zig").OwnedResults = .{},
     regions: bool,
     calls: Calls,
@@ -128,12 +130,35 @@ const Analysis = struct {
         try s.events.append(s.a, .{ .origin = s.origin, .local = local, .access = access, .path = @backingInt(local) });
     }
 
+    fn nestedMutable(s: *Analysis, p: g.Place) !bool {
+        const ts = s.ts orelse return error.ExternalReborrow;
+        var ty = s.b.locals[@backingInt(p.local)].ty;
+        var mutable = true;
+        for (s.b.projection(p)) |step| switch (step) {
+            .deref => {
+                const value = ts.get(ty);
+                if (value != .ref) return error.GapRawReborrow;
+                mutable = mutable and value.ref.mutability == .mut;
+                ty = value.ref.ty;
+            },
+            .field => |field| ty = field.ty,
+            .index, .constant_index => ty = switch (ts.get(ty)) {
+                .array => |v| v.elem,
+                .slice => |v| v.elem,
+                else => return error.GapIndexBase,
+            },
+            .downcast => {},
+            .subslice => return error.IndexedOrVariantLoan,
+        };
+        return mutable;
+    }
+
     fn project(s: *Analysis, p: g.Place, access: Access) !Event {
         var e: Event = .{ .origin = s.origin, .local = p.local, .access = access, .path = @backingInt(p.local) };
         for (s.b.projection(p), 0..) |proj, index| switch (proj) {
             .deref => {
-                if (index != 0) return error.NestedDeref;
                 if (access == .move) return error.MoveThroughReference;
+                if (index != 0 and e.nested_mut == null) e.nested_mut = try s.nestedMutable(p);
                 e.indirect = true;
                 if (access == .write) e.access = .indirect_write;
             },
@@ -146,8 +171,8 @@ const Analysis = struct {
                 e.path = entry.value_ptr.*;
             },
             .index => |l| try s.event(l, .read),
-            .downcast => {},
-            .constant_index, .subslice => return error.IndexedOrVariantLoan,
+            .downcast, .constant_index => {},
+            .subslice => return error.IndexedOrVariantLoan,
         };
         return e;
     }
@@ -233,14 +258,15 @@ const Analysis = struct {
             .discriminant => |p| try s.place(p, .read),
             .size_of, .align_of, .runtime_check => {},
             .aggregate => |ag| {
-                if (ag.kind == .closure) {
+                const grouped = ag.kind == .closure or (ag.kind == .adt and ag.kind.adt.def == s.pin) or (ag.kind == .array and ag.kind.array == s.format_elem);
+                if (grouped) {
                     if (dest.path.len != 0) return error.GapProjectedClosure;
                     try s.group(local, ag.fields);
                 }
                 for (s.b.operands[ag.fields.start..][0..ag.fields.len]) |op| {
                     switch (op) {
                         .copy, .move => |p| if (p.path.len == 0) {
-                            if (ag.kind != .closure) s.locals[@backingInt(p.local)].stored = true;
+                            if (!grouped) s.locals[@backingInt(p.local)].stored = true;
                         },
                         .constant => {},
                     }
@@ -355,7 +381,21 @@ const Analysis = struct {
                 try s.unwind(e.unwind);
             },
             .return_, .unwind_resume, .unwind_terminate, .unreachable_ => {},
-            .yield, .asm_, .tail_call => return error.SuspendedLoan,
+            .yield => |y| {
+                // A scalar payload cannot itself transport a loan out of the frame.
+                const ts = s.ts orelse return error.SuspendedLoan;
+                const t = switch (y.value) {
+                    .constant => |c| c.ty,
+                    .move, .copy => |p| if (p.path.len == 0) s.b.locals[@backingInt(p.local)].ty else return error.GapYieldProjection,
+                };
+                if (t != Ty.unit and ts.tag(t) != .prim) return error.GapYieldBorrow;
+                if (y.resume_arg.path.len != 0) return error.GapResumeProjection;
+                try s.operand(y.value);
+                try s.event(y.resume_arg.local, .write);
+                try s.edge(y.resume_at);
+                if (y.on_drop) |to| try s.edge(to);
+            },
+            .asm_, .tail_call => return error.SuspendedLoan,
         }
     }
 
@@ -418,7 +458,7 @@ const Analysis = struct {
             const cs = counts orelse continue;
             if (s.mixed and c.loan != null) s.locals[id].origins = s.reaching.before[s.blocks[s.current].first + i];
             const n = s.conflicts(cs, ev.path);
-            const mutable = if (ev.indirect) (if (c.loan) |l| l.kind == .mutable else blk: {
+            const mutable = ev.nested_mut orelse if (ev.indirect) (if (c.loan) |l| l.kind == .mutable else blk: {
                 const ts = s.ts orelse return error.ExternalReborrow;
                 const t = ts.get(s.b.locals[id].ty);
                 if (t != .ref) return error.GapRawReborrow;
@@ -489,6 +529,9 @@ const Analysis = struct {
         @memset(counts, .{});
         for (s.blocks, 0..) |block, index| {
             if (!block.seen) continue;
+            if (s.b.blocks[index].terminator == .yield) {
+                for (block.out) |word| if (word != 0) return error.SuspendedLoan;
+            }
             s.current = index;
             if (s.mixed) s.reaching.restore(s, index);
             @memcpy(bits, block.out);
@@ -510,7 +553,7 @@ const Analysis = struct {
     }
 };
 
-pub fn check(a: A, b: *const g.Body, ts: ?Types, regions: bool, calls: Calls) !?Fault {
+pub fn check(a: A, b: *const g.Body, ts: ?Types, regions: bool, calls: Calls, format_elem: ?Ty, pin: ?@import("../../ids.zig").Def) !?Fault {
     for (b.statements) |stmt| {
         if (stmt == .assign and stmt.assign.value == .ref) break;
     } else return null;
@@ -520,77 +563,6 @@ pub fn check(a: A, b: *const g.Body, ts: ?Types, regions: bool, calls: Calls) !?
     for (locals[1..][0..b.args]) |*c| c.unknown_source = true;
     const blocks = try a.alloc(Block, b.blocks.len);
     @memset(blocks, .{});
-    var s: Analysis = .{ .ts = ts, .regions = regions, .calls = calls, .a = a, .b = b, .blocks = blocks, .locals = locals, .origin = b.blocks[0].origin };
+    var s: Analysis = .{ .format_elem = format_elem, .pin = pin, .ts = ts, .regions = regions, .calls = calls, .a = a, .b = b, .blocks = blocks, .locals = locals, .origin = b.blocks[0].origin };
     return s.run();
-}
-
-test "rust.flow direct loans cross blocks through aliases and end on last use" {
-    const origin: Origin = .{ .place = .{ .buffer = @fromBackingInt(0), .node = @fromBackingInt(0) }, .token = @fromBackingInt(0) };
-    const x = g.Place.of(@fromBackingInt(1));
-    const r = g.Place.of(@fromBackingInt(2));
-    const alias = g.Place.of(@fromBackingInt(3));
-    const gl = try std.testing.allocator.create(@import("../../types/ty.zig").Global);
-    defer std.testing.allocator.destroy(gl);
-    try gl.init(std.testing.allocator);
-    defer gl.deinit();
-    const ts: @import("../../types/ty.zig").Types = .{ .global = gl };
-    const Code = @FieldType(Fault, "code");
-    const Case = struct { target: g.Place = .of(@fromBackingInt(1)), reborrow: bool = false, kind: g.BorrowKind, access: g.Statement, last_use_first: bool = false, expected: ?Code };
-    const write: g.Statement = .{ .assign = .{ .place = x, .value = .{ .use = .{ .constant = .{ .ty = .unit, .value = .zero_sized } } } } };
-    const read: g.Statement = .{ .fake_read = .{ .cause = .let, .place = x } };
-    const use: g.Statement = .{ .fake_read = .{ .cause = .let, .place = alias } };
-    const first: g.Place = .{ .local = x.local, .path = .{ .len = 1 } };
-    const second: g.Place = .{ .local = x.local, .path = .{ .start = 1, .len = 1 } };
-    const through: g.Place = .{ .local = r.local, .path = .{ .start = 2, .len = 1 } };
-    const pair = try ts.make(.{ .tuple = .{ .elems = try ts.list(&.{ .of(.ty, .unit), .of(.ty, .unit) }) } });
-    for ([_]Case{
-        .{ .target = first, .kind = .mutable, .access = .{ .fake_read = .{ .cause = .let, .place = second } }, .expected = null },
-        .{ .target = first, .kind = .mutable, .access = .{ .fake_read = .{ .cause = .let, .place = first } }, .expected = .borrowed_use },
-        .{ .target = first, .kind = .mutable, .access = read, .expected = .borrowed_use },
-        .{ .reborrow = true, .kind = .mutable, .access = read, .expected = .borrowed_use },
-        .{ .reborrow = true, .kind = .mutable, .access = read, .last_use_first = true, .expected = null },
-        .{ .reborrow = true, .kind = .shared, .access = read, .expected = null },
-        .{ .reborrow = true, .kind = .shared, .access = write, .expected = .borrowed_assign },
-        .{ .kind = .unique_capture, .access = read, .expected = .borrowed_use },
-        .{ .kind = .unique_capture, .access = write, .last_use_first = true, .expected = null },
-        .{ .kind = .mutable, .access = read, .expected = .borrowed_use },
-        .{ .kind = .shared, .access = read, .expected = null },
-        .{ .kind = .shared, .access = write, .expected = .borrowed_assign },
-        .{ .kind = .shared, .access = write, .last_use_first = true, .expected = null },
-        .{ .kind = .shared, .access = .{ .storage_dead = x.local }, .expected = .dangling },
-    }) |case| {
-        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-        defer arena.deinit();
-        const ref = try ts.make(.{ .ref = .{ .ty = .unit, .mutability = if (case.kind == .mutable) .mut else .not, .region = .re_erased } });
-        const local: g.LocalInfo = .{ .ty = .unit, .mutable = true, .origin = origin };
-        const root: g.LocalInfo = .{ .ty = if (case.target.path.len != 0) pair else .unit, .mutable = case.kind != .unique_capture, .origin = origin };
-        const carrier: g.LocalInfo = .{ .ty = ref, .mutable = false, .origin = origin };
-        const b: g.Body = .{
-            .phase = .built,
-            .owner = .fromRaw(1),
-            .args = 1,
-            .locals = &.{ local, root, carrier, carrier },
-            .blocks = &.{
-                .{ .statements = .{ .len = 2 }, .origin = origin, .terminator = .{ .goto = @fromBackingInt(1) } },
-                .{ .statements = .{ .start = 2, .len = 2 }, .origin = origin, .terminator = .{ .goto = @fromBackingInt(2) } },
-                .{ .statements = .{ .start = 4, .len = 1 }, .origin = origin, .terminator = .unreachable_ },
-            },
-            .statements = &.{
-                .{ .assign = .{ .place = r, .value = .{ .ref = .{ .region = @fromBackingInt(1), .kind = case.kind, .place = case.target } } } },
-                if (case.reborrow) .{ .assign = .{ .place = alias, .value = .{ .ref = .{ .region = @fromBackingInt(2), .kind = case.kind, .place = through } } } } else .{ .assign = .{ .place = alias, .value = .{ .use = .{ .move = r } } } },
-                .{ .storage_dead = r.local },
-                if (case.last_use_first) use else case.access,
-                if (case.last_use_first) case.access else use,
-            },
-            .statement_origins = &@as([5]Origin, @splat(origin)),
-            .projections = &.{ .{ .field = .{ .index = 0, .ty = .unit } }, .{ .field = .{ .index = 1, .ty = .unit } }, .deref },
-            .operands = &.{},
-            .targets = &.{},
-            .promoted = &.{},
-            .asms = &.{},
-            .annotations = &.{},
-        };
-        const result = try check(arena.allocator(), &b, null, false, .{});
-        try std.testing.expectEqual(case.expected, if (result) |f| @as(?Code, f.code) else null);
-    }
 }

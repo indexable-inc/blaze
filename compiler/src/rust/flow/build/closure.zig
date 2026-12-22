@@ -60,8 +60,14 @@ pub fn copyable(s: anytype, t: T, depth: u32) anyerror!bool {
     return copy;
 }
 pub fn emit(s: anytype, t: T, d: g.Place, o: hir.Origin) anyerror!void {
-    const cl = s.ts.get(t).closure;
-    const info = s.t.closures[s.facts.closures.get(cl.def) orelse return error.GapClosureInfo];
+    const value = s.ts.get(t);
+    const kind: g.Aggregate = switch (value) {
+        .closure => |cl| .{ .closure = .{ .def = cl.def, .args = cl.args } },
+        .coroutine => |cl| .{ .coroutine = .{ .def = cl.def, .args = cl.args } },
+        else => return error.GapClosureType,
+    };
+    const def = if (value == .closure) value.closure.def else value.coroutine.def;
+    const info = s.t.closures[s.facts.closures.get(def) orelse return error.GapClosureInfo];
     const start = std.math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
     for (info.captures) |cap| {
         const k = try key(cap);
@@ -72,10 +78,10 @@ pub fn emit(s: anytype, t: T, d: g.Place, o: hir.Origin) anyerror!void {
         }
         const v: g.Operand = switch (cap.mode) {
             .by_value => try s.read(cap.ty, p),
-            .by_ref => |kind| blk: {
+            .by_ref => |mode| blk: {
                 const tmp = try s.temp(cap.ty, o);
                 s.region += 1;
-                try s.assign(tmp, .{ .ref = .{ .region = @fromBackingInt(s.region), .kind = switch (kind) {
+                try s.assign(tmp, .{ .ref = .{ .region = @fromBackingInt(s.region), .kind = switch (mode) {
                     .shared => .shared,
                     .mutable => .mutable,
                     .unique_immutable => .unique_capture,
@@ -85,7 +91,7 @@ pub fn emit(s: anytype, t: T, d: g.Place, o: hir.Origin) anyerror!void {
         };
         try s.operands.append(s.a, v);
     }
-    try s.assign(d, .{ .aggregate = .{ .kind = .{ .closure = .{ .def = cl.def, .args = cl.args } }, .fields = .{ .start = start, .len = @intCast(info.captures.len) } } }, o);
+    try s.assign(d, .{ .aggregate = .{ .kind = kind, .fields = .{ .start = start, .len = @intCast(info.captures.len) } } }, o);
 }
 
 pub fn child(a: std.mem.Allocator, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, e: usize, edition: ids.Edition, overflow: bool, facts: Facts) !g.Body {
