@@ -69,12 +69,13 @@ pub fn apply(s: anytype, e: h.Expr, d: g.Place, steps: []const typed.Adjust) any
             },
             .never_to_any => return error.GapNeverAdjustment,
             .deref => unreachable,
-            inline .reify_fn, .unsafe_fn, .closure_fn, .unsize, .mut_to_const_ptr, .array_to_ptr => |_, k| {
+            inline .reify_fn, .unsafe_fn, .closure_fn, .unsize, .mut_to_const_ptr, .array_to_ptr, .witness => |_, k| {
                 const cast_kind: g.CastKind = switch (k) {
                     .reify_fn => .reify_fn,
                     .unsafe_fn => .unsafe_fn,
                     .closure_fn => .closure_fn,
                     .unsize => .unsize,
+                    .witness => .transmute,
                     .mut_to_const_ptr, .array_to_ptr => .ptr_to_ptr,
                     else => unreachable,
                 };

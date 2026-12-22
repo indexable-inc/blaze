@@ -74,7 +74,7 @@ pub const OwnedResults = struct {
         if ((try self.seen.getOrPut(a, t)).found_existing) return;
         const args = switch (ts.get(t)) {
             .prim, .arbitrary_int, .fn_ptr, .fn_def, .ptr => return,
-            .pattern => |v| return self.require(a, ts, v.ty, depth + 1),
+            inline .pattern, .via => |v| return self.require(a, ts, v.ty, depth + 1),
             .array => |arr| return self.require(a, ts, arr.elem, depth + 1),
             .tuple => |v| v.elems,
             .adt => |v| v.args,

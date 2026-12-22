@@ -98,7 +98,8 @@ pub const Node = union(enum(u8)) {
     item_enum: struct { attrs: List, vis: Index, name: Token, generics: Index, variants: List },
     item_trait: struct { impl_vis: Index = .none, attrs: List, vis: Index, name: Token, flags: ItemFlags, generics: Index, bounds: List, items: List },
     item_trait_alias: struct { attrs: List, vis: Index, name: Token, generics: Index, bounds: List },
-    item_impl: struct { attrs: List, vis: Index, flags: ItemFlags, generics: Index, trait: Index, self: Index, items: List },
+    /// A named impl is a witness: `impl W: Trait for T`.
+    item_impl: struct { attrs: List, vis: Index, name: OptToken = .none, flags: ItemFlags, generics: Index, trait: Index, self: Index, items: List },
     /// Also associated types: `bounds` and an absent `ty` occur there.
     item_type: struct { attrs: List, vis: Index, name: Token, flags: ItemFlags, generics: Index, bounds: List, ty: Index },
     /// Also associated constants. The name may be `_`.
@@ -187,6 +188,8 @@ pub const Node = union(enum(u8)) {
     ty_unsafe_binder: struct { binder: List, ty: Index },
     /// `!null` is a pointer validity constraint, not the never pattern.
     ty_pattern: struct { ty: Index, pat: Index, non_null: OptToken = .none },
+    /// `T via W`. `witness` is a `path`.
+    ty_via: struct { ty: Index, witness: Index },
     ty_self_implicit: struct {},
 
     // Patterns

@@ -82,6 +82,8 @@ pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
         try c.adjust(e, .never_to_any, b);
         return b;
     }
+    if (c.ts.flags(a).has_via or c.ts.flags(b).has_via)
+        if (try @import("../../ext/types/witness.zig").convert(c, e, a, b)) |t| return t;
     const x = c.ts.get(a);
     const y = c.ts.get(b);
     if (x == .ref and (y == .ref or y == .ptr)) {

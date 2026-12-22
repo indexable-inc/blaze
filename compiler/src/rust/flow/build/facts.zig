@@ -57,6 +57,7 @@ pub const Facts = struct {
         const mode: Behavior = switch (ts.get(v)) {
             .prim, .arbitrary_int, .fn_def, .fn_ptr, .ptr => .copy,
             .param => .drop,
+            .via => |x| return f.classify(solver, x.ty, depth + 1),
             .ref => |r| if (r.mutability == .mut) .move else .copy,
             .tuple => |tuple| blk: {
                 var result: Behavior = .copy;

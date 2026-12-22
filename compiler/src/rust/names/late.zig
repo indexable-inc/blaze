@@ -466,6 +466,10 @@ const Walk = struct {
                 try w.visit(p.ty);
             },
             inline .ty_ptr, .ty_paren => |p| try w.visit(p.ty),
+            .ty_via => |p| {
+                try w.visit(p.ty);
+                try w.visit(p.witness);
+            },
             .ty_slice => |p| try w.visit(p.elem),
             .ty_array => |p| {
                 try w.visit(p.elem);

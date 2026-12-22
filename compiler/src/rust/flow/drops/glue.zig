@@ -98,6 +98,11 @@ const Glue = struct {
                 s.plans.getPtr(t).?.* = nested;
                 return nested;
             },
+            .via => |v| {
+                const nested = try s.plan(solver, v.ty, depth + 1);
+                s.plans.getPtr(t).?.* = nested;
+                return nested;
+            },
             .tuple => |tuple| {
                 const fields = s.ts.items(tuple.elems);
                 p.fields = try s.reserve(fields.len);

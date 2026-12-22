@@ -167,7 +167,7 @@ pub fn checkBuffer(c: anytype, place: @import("../../names/defs.zig").Place, dep
             const out = c.q.db.crates[c.b.owner.crate].output(place) orelse return error.UnexpandedBodyType;
             try checkBuffer(c, out, depth + 1);
         },
-        inline .bound_use, .bound_trait, .path, .segment, .angle_args, .paren_args, .assoc_eq, .assoc_bound, .ty_path, .ty_ref, .ty_ptr, .ty_slice, .ty_array, .ty_tuple, .ty_union, .ty_paren, .ty_impl, .ty_dyn, .ty_fn, .param => |x, tag| {
+        inline .bound_use, .bound_trait, .path, .segment, .angle_args, .paren_args, .assoc_eq, .assoc_bound, .ty_path, .ty_ref, .ty_ptr, .ty_slice, .ty_array, .ty_tuple, .ty_union, .ty_via, .ty_paren, .ty_impl, .ty_dyn, .ty_fn, .param => |x, tag| {
             if (tag == .path and expanded) {
                 if (x.qself != .none) {
                     if (x.trait_len == 0 or x.segments.len != x.trait_len + 1) return error.ExpandedAssociatedType;

@@ -7,6 +7,11 @@ pub fn check(source: []const u8) !?typed.Code {
     return run(false, source);
 }
 
+/// The reason the first item is refused by its own checks, not its body's.
+pub fn items(source: []const u8) !?[]const u8 {
+    return run(true, source);
+}
+
 fn run(comptime coherence: bool, source: []const u8) !(if (coherence) ?[]const u8 else ?typed.Code) {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -30,8 +35,8 @@ fn run(comptime coherence: bool, source: []const u8) !(if (coherence) ?[]const u
     try q.buildIndex();
     if (coherence) {
         for (db.definitions) |d| {
-            rust.items.check.coherence(&q, d) catch |err| switch (err) {
-                error.Reported => return q.faults.items[q.faults.items.len - 1].reason,
+            inline for (.{ rust.items.check.coherence, rust.items.check.wellFormed }) |pass| pass(&q, d) catch |err| switch (err) {
+                error.Reported => return std.heap.page_allocator.dupe(u8, q.faults.items[q.faults.items.len - 1].reason) catch unreachable,
                 else => return err,
             };
         }

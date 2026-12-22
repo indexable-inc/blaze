@@ -19,8 +19,8 @@ applicable stages work and link the exact Zig test name to its file.
 | Packed bits | `#[blaze::bits]` | pending | — |
 | Capability parameters | `fn f() using a: A {}` | pending | — |
 | Capability bindings | `with a = value { f() }` | pending | — |
-| Named implementations | `impl W: Trait for T {}` | pending | — |
-| Witness types | `T via W` | pending | — |
+| Named implementations | `impl W: Trait for T {}`; impls of one name in one scope form one witness, and supertraits must be written out, not derived | syntax, names, items, body | [rust.ext_types named impls are refused by name](types/witness.zig) |
+| Witness types | `T via W`; inherent methods and fields need a conversion to `T` first | syntax, names, items, body; flow untested | [rust.ext_types witnesses never meet another impl](types/witness.zig) |
 | Scoped selection | `with W { f(x) }` | pending | — |
 | Witness conversion | `#[blaze::converts(T)]` | pending | — |
 | Implementation capabilities | `impl W: Trait for T using log: Log {}` | pending | — |

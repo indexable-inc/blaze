@@ -5,6 +5,7 @@ const query = @import("query.zig");
 const ty = @import("../types/ty.zig");
 const types = @import("../types/mod.zig");
 const Def = ids.Def;
+const witness = @import("../ext/types/witness.zig");
 const Error = query.Error;
 
 const hasAttribute = @import("data.zig").hasAttribute;
@@ -33,7 +34,7 @@ fn coverage(q: anytype, d: Def, t: ty.Term, depth: u32) Error!Coverage {
         else
             .foreign,
         .alias => return q.fail(d, "orphan projection normalization"),
-        .pattern => |p| coverage(q, d, p.ty, depth + 1),
+        inline .pattern, .via => |p| coverage(q, d, p.ty, depth + 1),
         else => .foreign,
     };
 }
@@ -64,7 +65,7 @@ fn inherentOwner(q: anytype, d: Def, i: *const query.Impl) Error!void {
 }
 
 pub fn orphan(q: anytype, d: Def) Error!void {
-    if (q.kind(d) != .impl) return;
+    if (q.kind(d) != .impl or witness.named(q, d)) return;
     const i = try q.impl(d);
     const tr = i.trait orelse return inherentOwner(q, d, i);
     if (tr.def.crate == d.crate) return;
@@ -211,6 +212,16 @@ pub fn coherence(q: anytype, d: Def) Error!void {
     if (q.kind(d) != .impl) return;
     const i = try q.impl(d);
     const key = query.SelfKey.of(q.types, i.self);
+    if (witness.named(q, d)) {
+        for (witness.group(q, d)) |other| {
+            if (other.index >= d.index) continue;
+            const j = try q.impl(other);
+            if (!std.meta.eql(key, query.SelfKey.of(q.types, j.self))) return q.fail(d, "impls of one witness are for different types");
+            if (i.trait.?.def != j.trait.?.def) continue;
+            if (overlaps(q, d, other) catch |err| return propagate(q, d, err)) return q.fail(d, "duplicate named impl");
+        }
+        return;
+    }
     if (i.trait) |tr| {
         const flags = (try q.trait(tr.def)).flags;
         var candidates = q.implsOf(tr.def, key);

@@ -138,6 +138,7 @@ pub fn lower(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
         .ty_slice => |x| return q.types.make(.{ .slice = .{ .elem = try lower(q, d, c, x.elem) } }),
         .ty_array => |x| return q.types.make(.{ .array = .{ .elem = try lower(q, d, c, x.elem), .len = try constant(q, d, c, x.len, .usize) } }),
         .ty_union => |x| return @import("../ext/types/unions.zig").lower(q, d, c, x.elems),
+        .ty_via => |x| return @import("../ext/types/witness.zig").lower(q, d, c, x),
         .ty_tuple => |x| {
             if (x.elems.len == 0) return .unit;
             var buf: [12]ty.Arg = undefined;
@@ -353,7 +354,7 @@ const Captures = struct {
                 if (x.lifetime.unwrap()) |lt| try self.names.put(q.a, src.tokens.text[@backingInt(lt)], {});
                 try self.visit(q, d, x.ty);
             },
-            inline .bound_use, .bound_trait, .path, .segment, .angle_args, .paren_args, .assoc_eq, .assoc_bound, .ty_path, .ty_ptr, .ty_slice, .ty_array, .ty_union, .ty_tuple, .ty_paren, .ty_impl, .ty_dyn, .ty_fn, .param => |x| {
+            inline .bound_use, .bound_trait, .path, .segment, .angle_args, .paren_args, .assoc_eq, .assoc_bound, .ty_path, .ty_ptr, .ty_slice, .ty_array, .ty_union, .ty_via, .ty_tuple, .ty_paren, .ty_impl, .ty_dyn, .ty_fn, .param => |x| {
                 inline for (comptime std.meta.fieldNames(@TypeOf(x))) |field| {
                     const child = @field(x, field);
                     if (@TypeOf(child) == tree.List) {
