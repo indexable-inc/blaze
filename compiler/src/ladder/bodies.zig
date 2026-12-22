@@ -101,39 +101,6 @@ const Result = struct {
         if (g.replace(x)) g.example = .{ .path = try a.dupe(u8, x.path), .line = x.line, .text = try a.dupe(u8, x.text[0..@min(180, x.text.len)]) };
     }
 
-    // A duplicated language item cannot be chosen by input order. Keep the
-    // crate incomplete and let unrelated bodies use unambiguous identities.
-    fn langInputs(r: *Result, a: A, keep: A, crates: []const *const rust.names.Crate) ![]const *const rust.names.Crate {
-        var counts = std.EnumArray(rust.query.LangItem, u32).initFill(0);
-        var duplicates = false;
-        for (crates) |c| for (c.langItems()) |item| {
-            const key = std.meta.stringToEnum(rust.query.LangItem, c.text(item.name)) orelse continue;
-            const n = counts.getPtr(key);
-            n.* += 1;
-            if (n.* == 2) {
-                duplicates = true;
-                const p = c.row(item.def).place;
-                const src = c.sources()[@backingInt(p.buffer)];
-                try r.note(keep, "duplicate language item", .{ .path = if (src.from == .file) src.from.file else c.options.file, .text = c.text(item.name) });
-            }
-        };
-        if (!duplicates) return crates;
-        const views = try a.dupe(*const rust.names.Crate, crates);
-        for (views) |*slot| {
-            const c = slot.*;
-            if (c.langItems().len == 0) continue;
-            const view = try a.create(rust.names.Crate);
-            view.* = c.*;
-            view.langs = .empty;
-            for (c.langItems()) |item| {
-                if (std.meta.stringToEnum(rust.query.LangItem, c.text(item.name))) |key| if (counts.get(key) > 1) continue;
-                try view.langs.append(a, item);
-            }
-            slot.* = view;
-        }
-        return views;
-    }
-
     fn measure(r: *Result, lanes: []Lane, team: ?*pool.WorkPool, io: std.Io, pkg: inputs.Package, unlocked: bool) !void {
         const l = &lanes[0];
         const a = l.arena.allocator();
@@ -145,9 +112,8 @@ const Result = struct {
         const input = try inputs.load(a, io, pkg, symbols, unlocked);
         const root = input.root;
         if (input.incomplete) |reason| try r.note(keep, reason, .{});
-        const sizes = try a.alloc(usize, input.crates.len);
-        for (input.crates, sizes) |crate, *size| {
-            size.* = crate.rows.len;
+        if (pkg.library_faults != 0) try r.note(keep, "incomplete prelude items", .{ .path = pkg.libraries[0].options.file });
+        for (input.crates) |crate| {
             for (crate.faults()) |f| {
                 const reason = if (f.code == .gap) f.text else @tagName(f.code);
                 const src = &crate.sources()[@backingInt(f.place.buffer)];
@@ -186,8 +152,10 @@ const Result = struct {
         const global = try a.create(ty.Global);
         try global.init(shared);
         defer if (team != null) global.deinit();
-        const crates = try r.langInputs(a, keep, input.crates);
-        var db = try DB.init(a, symbols, global, crates, sizes, @intCast(lanes.len));
+        var session = try @import("../rust/session.zig").Session.init(a, input.crates);
+        session.global = global;
+        session.base = pkg.base;
+        var db = try session.queries(@intCast(lanes.len));
         var q = db.worker(a, 0);
         q.current = root.options.id;
         q.buildIndex() catch |err| switch (err) {
@@ -269,6 +237,7 @@ const Tasks = struct {
         const l = &tasks.lanes[lane];
         const q = &tasks.workers[lane];
         _ = l.scratch.reset(.{ .retain_with_limit = 1 << 20 });
+        q.query_scratch = l.scratch.allocator();
         const before = q.faults.items.len;
         const start = now();
         const result = one(l.scratch.allocator(), .{ .global = tasks.global, .local = &l.local }, q, tasks.root, tasks.defs[i], tasks.cache) catch |err| {
@@ -356,6 +325,7 @@ pub fn run(a: A, io: std.Io, roots: []const Str, opts: ladder.Options, w: *std.I
     defer if (shared) |symbols| symbols.deinit();
     const packages = if (opts.names_root) |base| try inputs.withLibraries(a, io, roots, base, shared.?) else try inputs.collect(a, io, roots);
     if (packages.len == 0) return error.EmptyCorpus;
+    if (packages[0].base) |base| try w.print("prelude index: {d} crates, {d} faults, {d} unplaced impls\n", .{ base.crates.len, packages[0].library_faults, base.index.unplaced.items.len });
     const lease = try pool.acquirePool(io, opts.jobs);
     defer lease.release();
     const lanes = try a.alloc(Lane, lease.pool.threadCount());
