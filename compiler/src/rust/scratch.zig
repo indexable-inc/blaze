@@ -72,14 +72,19 @@ pub const Scratch = struct {
 
     fn alloc(ctx: *anyopaque, len: usize, alignment: Alignment, _: usize) ?[*]u8 {
         const s: *Scratch = @ptrCast(@alignCast(ctx));
+        // A failed allocation leaves the mark where it was: the caller frees what it has.
+        const before = s.top;
         while (s.top.chunk < s.chunks.items.len) : (s.top = .{ .chunk = s.top.chunk + 1 }) {
             if (s.take(len, alignment)) |p| return p;
         }
+        const next = s.top;
+        s.top = before;
         const n = s.chunks.items.len;
         const need = std.math.add(usize, len, alignment.toByteUnits()) catch return null;
         const size = @max(first_chunk, need, if (n == 0) 0 else 2 * s.chunks.items[n - 1].len);
         s.chunks.ensureUnusedCapacity(s.child, 1) catch return null;
         s.chunks.appendAssumeCapacity(s.child.alloc(u8, size) catch return null);
+        s.top = next;
         return s.take(len, alignment).?;
     }
 
@@ -131,4 +136,16 @@ test "rust.names scratch nests marks, grows in place and reuses its chunks" {
     try t.expectEqualStrings("kept", outer);
     try t.expect(s.chunks.items.len <= 4);
     try t.expectEqual(outer.len, s.top.used);
+}
+
+test "rust.names scratch can be used after memory ran out" {
+    const t = std.testing;
+    var failing: std.testing.FailingAllocator = .init(t.allocator, .{ .fail_index = 2 });
+    var s: Scratch = .init(failing.allocator());
+    defer s.deinit();
+    const a = s.allocator();
+    const kept = try a.dupe(u8, "kept");
+    try t.expectError(error.OutOfMemory, a.alloc(u8, 1 << 20));
+    a.free(kept);
+    try t.expectEqual(0, s.top.used);
 }

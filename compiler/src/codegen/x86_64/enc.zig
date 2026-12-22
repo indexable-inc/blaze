@@ -256,8 +256,16 @@ pub fn storeBase64(b: Buf, a: Allocator, r: Reg, base: Reg, d: i32) !void {
 pub fn storeRsp64(b: Buf, a: Allocator, r: Reg, d: i32) !void {
     try mem(b, a, 64, 0x89, r, .rsp, d);
 }
-pub fn storeRspXmm(b: Buf, a: Allocator, index: u3, d: i32) !void {
-    try b.appendSlice(a, &.{ 0x0f, 0x11, 0x84 | (@as(u8, index) << 3), 0x24 });
+pub fn storeRspXmm(b: Buf, a: Allocator, index: u4, d: i32) !void {
+    try rspXmm(b, a, index, 0x11, d);
+}
+pub fn loadRspXmm(b: Buf, a: Allocator, index: u4, d: i32) !void {
+    try rspXmm(b, a, index, 0x10, d);
+}
+/// MOVUPS
+fn rspXmm(b: Buf, a: Allocator, index: u4, op: u8, d: i32) !void {
+    if (index >= 8) try b.append(a, 0x44);
+    try b.appendSlice(a, &.{ 0x0f, op, 0x84 | @as(u8, index & 7) << 3, 0x24 });
     try imm(b, a, d);
 }
 pub fn sfiStore64(b: Buf, a: Allocator, idx: Reg, r: Reg) !void {

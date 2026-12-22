@@ -141,7 +141,8 @@ pub fn evaluate(s: anytype, goal: Term) anyerror!?Result {
         .ptr, .ref => return yes,
         else => {},
     };
-    if (lang == .unpin and k == .coroutine) return error.UnknownCoroutineMovability;
+    // Only what never borrows from itself across a suspension can move after it started.
+    if (lang == .unpin and k == .coroutine) return check((try s.coroutine(k.coroutine.def)).kind == .gen, goal);
     return structural(s, .{ .tr = tr }, k);
 }
 fn tail(s: anytype, k: ty.Kind) anyerror!?Term {
@@ -293,14 +294,15 @@ fn structural(s: anytype, req: Requirement, k: ty.Kind) anyerror!?Result {
             return try all(s, req, try s.asCompared(try fold.subst(s.ts, captures, c.args)));
         },
         .coroutine => |c| {
-            const fields = (try s.q.coroutine(c.def)).fields;
+            const fields = try s.q.held(c.def);
             return try all(s, req, try s.asCompared(try fold.subst(s.ts, fields, c.args)));
         },
         inline .ptr, .ref, .pattern => |p| return try req.prove(s, p.ty),
         inline .array, .slice => |a| return try req.prove(s, a.elem),
         .prim, .arbitrary_int, .fn_ptr, .fn_def, .err => return yes,
         .infer => return maybe,
-        .alias => |a| return if (a.kind == .opaque_) error.OpaqueAutoTrait else null,
+        // Whether the type behind an `impl Trait` is `Send` is no secret.
+        .alias => |a| return if (a.kind == .opaque_) try req.prove(s, try s.asCompared(try fold.subst(s.ts, try s.q.revealed(a.def), a.args))) else null,
         .dynamic, .foreign, .param, .placeholder => return null,
         else => return error.InvalidAutoSelf,
     }

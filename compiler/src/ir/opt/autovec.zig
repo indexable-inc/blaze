@@ -467,7 +467,7 @@ fn summand(f: *const F, k: Kernel) ?ssa.Inst {
 }
 
 fn build(a: Allocator, f: *const F, k: Kernel) !F {
-    var b = try Builder.init(a, f.name, f.param_types[0..f.param_count], f.ret_type);
+    var b = try Builder.define(a, f.name, f.signature());
     b.attrs = f.attrs;
     defer b.deinit();
     var prev = try b.createBlock();

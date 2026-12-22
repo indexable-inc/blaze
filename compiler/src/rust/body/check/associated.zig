@@ -236,7 +236,8 @@ pub fn probe(c: anytype, s: anytype, at: Expr, name: ids.Symbol, base: T, receiv
             for (c.q.children(parent)) |item| {
                 if (c.q.name(item) != name or !isValue(c.q, item)) continue;
                 if (receiver != null and c.q.kind(item) != .assoc_fn) continue;
-                if (@import("../../items/coherence.zig").mayOwn(c.q, c.ts, parent, item, base)) return error.IncompleteInherentImpl;
+                // The impl says why it failed.
+                if (@import("../../items/coherence.zig").mayOwn(c.q, c.ts, parent, item, base)) return error.Reported;
             }
         };
     }
@@ -583,7 +584,6 @@ fn lookup(c: anytype, e: Expr, p: *const hir.Path, name: ids.Symbol) anyerror!T 
                 return t;
             }
         },
-        .infer => |x| if (x.kind == .general) return error.InferredPathBase,
         else => {},
     }
     if (comptime @hasField(@TypeOf(c.q.*), "db")) if (!c.q.db.indexed) return error.MissingImplIndex;

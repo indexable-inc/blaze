@@ -249,7 +249,7 @@ test "planted allocation faults are all refused" {
 
 fn plantAll(a: std.mem.Allocator, m: *const ssa.Module, pad: bool) !void {
     inline for (.{ @import("aarch64/regalloc_decode.zig"), @import("x86_64/regalloc_decode.zig") }, 0..) |decode, isa| {
-        const modes = if (isa == 0) .{arm.CodegenMode.native} else .{ x86.CodegenMode.native, x86.CodegenMode.native_win64 };
+        const modes = if (isa == 0) .{arm.CodegenMode.native} else .{ x86.CodegenMode.native, x86.CodegenMode.native_windows };
         inline for (modes) |mode| {
             var planter = Planter(decode){ .a = a };
             decode.witness = &planter.witness;
@@ -335,11 +335,11 @@ test "an incoming argument area survives a realigned stack on x86-64" {
     b.switchToBlock(try b.createBlock());
     try b.sealBlock(0);
     const slot = try b.stackAlloc(64, 64);
-    const area = try b.argumentArea(.incoming, 16);
+    const area = try b.argumentArea(.incoming, 16, .system);
     try b.store64(slot, try b.load64(area, 8), 0);
     try b.ret(try b.sub(try b.load64(slot, 0), try b.param(6)));
     _ = try m.addFunction(a, try b.finish());
-    for ([_]x86.CodegenMode{ .native, .native_win64 }) |mode| {
+    for ([_]x86.CodegenMode{ .native, .native_windows }) |mode| {
         var out = try x86.compileModule(a, &m, mode);
         out.deinit(a);
     }
@@ -419,7 +419,7 @@ fn callForms(a: std.mem.Allocator, callee: ssa.FnId) !void {
     try testing.expectEqualSlices(ssa.Op, &.{ .block, .param, .param, .call, .sub, .ret }, modules[0].functions.items[0].insts.items(.op));
 
     inline for (.{ @import("aarch64/regalloc_decode.zig"), @import("x86_64/regalloc_decode.zig") }, 0..) |decode, isa| {
-        const modes = if (isa == 0) .{arm.CodegenMode.native} else .{ x86.CodegenMode.native, x86.CodegenMode.native_win64 };
+        const modes = if (isa == 0) .{arm.CodegenMode.native} else .{ x86.CodegenMode.native, x86.CodegenMode.native_windows };
         inline for (modes) |mode| {
             var seen: [3]Caller(decode) = @splat(.{ .a = a });
             for (&modules, &seen, std.enums.values(Form)) |*m, *caller, form| {
@@ -458,7 +458,7 @@ test "two equal constants from earlier blocks keep a register each" {
     try b.sealBlock(at[2]);
     try b.ret(try b.add(eight[0], eight[1]));
     _ = try m.addFunction(a, try b.finish());
-    for ([_]x86.CodegenMode{ .native, .native_win64 }) |mode| {
+    for ([_]x86.CodegenMode{ .native, .native_windows }) |mode| {
         var out = try x86.compileModule(a, &m, mode);
         out.deinit(a);
     }

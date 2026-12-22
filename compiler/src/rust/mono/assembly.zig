@@ -203,7 +203,7 @@ pub const Globals = struct {
 
     /// Reads the text of one item. No linker sees it, so anything but functions is refused.
     pub fn add(self: *Globals, queue: anytype, d: ids.Def) !void {
-        const body = try queue.graph(.{ .def = d, .args = T.no_args });
+        const body = &(try queue.graph(.{ .def = d, .args = T.no_args })).body;
         if (body.asms.len != 1) return error.InvalidAsm;
         const b = try plain(queue, queue.a, body.asms[0], T.no_args, true);
         const n: u32 = @intCast(self.blocks.items.len);
@@ -313,7 +313,7 @@ fn register(queue: anytype, m: *const ssa.Machine, sig: T, depth: u32) !T {
     const def = try ids.Def.init(@fromBackingInt(@intCast(queue.q.db.crates.len)), n + 1);
     const key = try queue.ts.make(.{ .fn_def = .{ .def = def, .args = T.no_args } });
     try queue.ids.put(queue.a, key, .{ .id = n, .signature = sig });
-    try queue.jobs.append(queue.a, .{ .key = key, .depth = depth + 1, .machine = m, .c = false });
+    try queue.jobs.append(queue.a, .{ .key = key, .depth = depth + 1, .machine = m });
     queue.out.chain = @max(queue.out.chain, depth + 1);
     return key;
 }
