@@ -202,7 +202,7 @@ fn matchesMethod(q: anytype, owner: Def, left: ty.Term, actual: u32, right: ty.T
         defer table.rollback(snap);
         var obligations: std.ArrayList(types.relate.Deferred) = .empty;
         defer obligations.deinit(a);
-        const shape = try types.relate.generalize(&table, left, &obligations);
+        const shape = try types.relate.generalize(&table, left, &obligations, .keep);
         if (try types.relate.eq(&table, shape, right)) {
             for (obligations.items) |o| {
                 const target = table.shallow(o.target);

@@ -446,7 +446,14 @@ pub fn deferProjections(c: anytype, at: Expr, term: T) !T {
     const relate = @import("../../types/relate.zig");
     var obligations: std.ArrayList(relate.Deferred) = .empty;
     defer obligations.deinit(c.a);
-    const result = try relate.generalize(&c.table, term, &obligations);
+    const result = relate.generalize(&c.table, term, &obligations, .refuse) catch |err| blk: {
+        if (err != error.EscapingAliasBinder) return err;
+        var value = term;
+        var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try environment(c));
+        // A value that still waits for a variable has no place to go to: this stays a named gap.
+        if ((try s.normalize(&value)).status != .yes) return err;
+        break :blk try relate.generalize(&c.table, value, &obligations, .keep);
+    };
     for (obligations.items) |o| {
         const alias = switch (c.ts.get(o.alias)) {
             .alias => |a| a,
