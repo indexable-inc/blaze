@@ -8,6 +8,8 @@ const Session = @import("../session.zig").Session;
 const ty = @import("../types/ty.zig");
 const body = @import("../body/mod.zig");
 const flow = @import("../flow/mod.zig");
+const data = @import("../items/data.zig");
+const tree = @import("../syntax/tree.zig");
 const S = []const u8;
 const A = std.mem.Allocator;
 const release = "1.102.0-nightly";
@@ -253,7 +255,6 @@ pub fn run(a: A, args: []const S, context: Context) !Result {
     try q.buildIndex();
     // Feature detection asks exactly this. A name that the library neither
     // declares nor enables may be a language feature or an error (E0635).
-    const data = @import("../items/data.zig");
     var unknown: data.FeatureSet = .empty;
     try data.enabledFeatures(&q, mem, top, &unknown);
     if (unknown.count() != 0) for (context.libraries) |lib| {
@@ -263,6 +264,9 @@ pub fn run(a: A, args: []const S, context: Context) !Result {
         for (0..lib.rows.len) |i| data.declaredFeatures(&q, try .init(lib.options.id, @intCast(i)), &unknown);
     };
     for (unknown.keys()) |name| try verdict.note(false, try std.fmt.allocPrint(mem, "unknown feature {s}", .{name}), top, null, null);
+    var named: std.ArrayList(stability.Use) = .empty;
+    try stability.uses(mem, root, &named);
+    for (named.items) |use| try verdict.note(true, try std.fmt.allocPrint(mem, "E0658 {s}", .{session.symbols.get(use.feature)}), top, use.place, null);
     const local = try a.create(ty.Types.Local);
     defer a.destroy(local);
     try local.init(a);
@@ -284,8 +288,76 @@ pub fn run(a: A, args: []const S, context: Context) !Result {
     return verdict.result(a);
 }
 
+const stability = @import("../names/stability.zig");
+
+fn unstable(verdict: *Verdict, root: *const names.Crate, d: ids.Def, at: defs.Place, token: tree.Token, feature: ids.Symbol) !void {
+    if (stability.allowed(root, at, token, feature)) return;
+    try verdict.note(true, try std.fmt.allocPrint(verdict.a, "E0658 {s}", .{root.symbols.get(feature)}), d, at, @backingInt(token));
+}
+
+/// Giving a trait's unstable item a value uses that item.
+fn implements(q: anytype, root: *const names.Crate, d: ids.Def, verdict: *Verdict) !void {
+    const kind = q.kind(d);
+    if (kind != .assoc_fn and kind != .assoc_const and kind != .assoc_type) return;
+    const parent = q.parent(d) orelse return;
+    if (q.kind(parent) != .impl) return;
+    const tr = (try q.impl(parent)).trait orelse return;
+    for ((try q.trait(tr.def)).items) |item| {
+        if (q.name(item) != q.name(d) or q.kind(item) != kind) continue;
+        const at = root.row(d).place;
+        if (root.needs(item)) |feature| try unstable(verdict, root, d, at, root.ast(at.buffer).token(at.node), feature);
+    }
+}
+
+/// The uses that only types reveal. `stability.uses` has those a path names.
+fn features(mem: A, types: ty.Types, q: anytype, root: *const names.Crate, h: *const body.hir.Body, typed: *const body.typed.Typed, verdict: *Verdict) !void {
+    const constant = switch (q.kind(h.owner)) {
+        .fn_, .assoc_fn => (try q.signature(h.owner)).constness == .const_,
+        else => true,
+    };
+    const late = try body.passes.deferredBodies(mem, h);
+    for (h.exprs, late, 0..) |node, deferred, i| {
+        const origin = h.expr_origins[i];
+        const item: ?ids.Def = switch (typed.resolution[i]) {
+            .item => |x| x.def,
+            else => null,
+        };
+        const used: ?ids.Def = switch (node) {
+            .method => item,
+            .path => |x| if (x.base != .lang and x.rest.len != 0) item else null,
+            .field => |x| blk: {
+                var base = typed.expr_ty[@backingInt(x.value)];
+                const end = typed.adjust_at[@backingInt(x.value) + 1];
+                if (end != typed.adjust_at[@backingInt(x.value)]) base = typed.adjusts[end - 1].target;
+                if (types.tag(base) != .adt or typed.resolution[i] != .field) break :blk null;
+                break :blk (try q.adt(types.get(base).adt.def)).variants[0].fields[typed.resolution[i].field];
+            },
+            else => null,
+        };
+        if (used) |def| if (root.needs(def)) |feature| try unstable(verdict, root, h.owner, origin.place, origin.token, feature);
+        if (!constant or deferred) continue;
+        const callee = switch (node) {
+            // Naming a function is no call.
+            .path => continue,
+            .call => |x| switch (typed.resolution[@backingInt(x.callee)]) {
+                .item => |target| target.def,
+                else => continue,
+            },
+            else => item orelse continue,
+        };
+        // A trait or an impl states it for all its items.
+        for ([_]?ids.Def{ callee, q.parent(callee) }) |def| {
+            const word = data.constFeature(q, def orelse continue) orelse continue;
+            const feature = try root.symbols.intern(word);
+            if (callee.crate == h.owner.crate or root.enables(feature)) continue;
+            try unstable(verdict, root, h.owner, origin.place, origin.token, feature);
+        }
+    }
+}
+
 fn judge(mem: A, types: ty.Types, q: anytype, cache: *flow.Cache, root: *const names.Crate, d: ids.Def, kind: defs.Kind, edition: ids.Edition, verdict: *Verdict) !void {
     try q.answer(d);
+    try implements(q, root, d, verdict);
     const output = switch (kind) {
         .fn_, .assoc_fn => blk: {
             const sig = try q.signature(d);
@@ -310,6 +382,7 @@ fn judge(mem: A, types: ty.Types, q: anytype, cache: *flow.Cache, root: *const n
         try verdict.note(real, std.mem.trimEnd(u8, reason, " "), d, fault.origin.place, @backingInt(fault.origin.token));
     }
     if (typed.faults.len != 0) return;
+    try features(mem, types, q, root, &h, &typed, verdict);
     const erased = try @import("../types/mod.zig").fold.erase(types, output);
     switch (try flow.runWithItems(mem, types, q, cache, &h, &typed, erased, edition, true)) {
         .body => {},
@@ -436,4 +509,69 @@ test "rust.host 3361 status probes select declared files and cfg branches" {
     }
     try t.expectError(error.UndeclaredProbePath, run(t.allocator, &.{ "--crate-type=lib", "src/else.rs" }, ctx));
     try t.expectError(error.UndeclaredProbeOutput, run(t.allocator, &.{"--out-dir=/out/../escaped"}, ctx));
+}
+
+test "rust.host a compiler probe needs the feature of what it uses" {
+    const t = std.testing;
+    const Files = struct {
+        threadlocal var text: S = "";
+        fn library(_: A, _: S) !S {
+            return
+            \\#![feature(no_core, lang_items, rustc_attrs, decl_macro, staged_api, m)] #![no_core] #![stable(feature = "s", since = "1")]
+            \\#[lang = "sized"] #[stable(feature = "s", since = "1")] pub trait Sized {}
+            \\#[lang = "copy"] #[stable(feature = "s", since = "1")] pub trait Copy {} impl Copy for u8 {}
+            \\#[stable(feature = "s", since = "1")] pub mod prelude { pub mod rust_2021 { pub use crate::{Sized, Copy}; } } #[prelude_import] use prelude::rust_2021::*;
+            \\#[unstable(feature = "m", issue = "none")] pub mod hidden { pub fn inner() {} #[stable(feature = "s", since = "1")] pub fn kept() {} #[stable(feature = "s", since = "1")] #[rustc_allowed_through_unstable_modules] pub fn old() {} }
+            \\#[stable(feature = "s", since = "1")] pub struct A { #[unstable(feature = "f", issue = "none")] pub x: u8 }
+            \\#[stable(feature = "s", since = "1")] impl A { #[unstable(feature = "f", issue = "none")] pub fn new() -> u8 { 1 } #[unstable(feature = "f", issue = "none")] pub fn get(&self) -> u8 { 1 } #[stable(feature = "s", since = "1")] pub fn old(&self) -> u8 { 1 } }
+            \\#[stable(feature = "s", since = "1")] pub trait T { #[unstable(feature = "f", issue = "none")] fn more() {} }
+            \\#[stable(feature = "s", since = "1")] #[rustc_const_unstable(feature = "k", issue = "none")] pub const fn early() -> u8 { 1 }
+            \\#[stable(feature = "s", since = "1")] #[allow_internal_unstable(m)] #[macro_export] macro_rules! open { ($e:expr) => { { $crate::hidden::inner(); $e } } }
+            \\#[stable(feature = "s", since = "1")] #[macro_export] macro_rules! shut { () => { $crate::hidden::inner() } }
+            ;
+        }
+        fn read(_: A, _: S) !S {
+            return text;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var session = try Session.init(a, &.{});
+    const library = try session.add(.{ .symbols = session.symbols, .id = @fromBackingInt(0), .name = "core", .file = "lib.rs", .read = Files.library, .edition = .rust2021 });
+    try t.expectEqual(0, library.faults().len);
+    const ctx = Context{ .host = "host", .target = "target", .out_dir = "/out", .read = Files.read, .libraries = session.crates.items };
+    for ([_]struct { S, ?S }{
+        .{ "pub fn f() { core::hidden::inner() }", "m" },
+        .{ "pub use core::hidden::inner;", "m" },
+        .{ "pub fn f() { core::hidden::kept() }", "m" },
+        .{ "pub use core::{A, hidden::{kept as k}};", "m" },
+        .{ "pub use core::hidden::old as k; pub fn f() { core::hidden::old() }", null },
+        .{ "pub fn f(x: &core::A) -> u8 { x.x }", "f" },
+        .{ "pub fn f(x: &core::A) -> u8 { x.get() }", "f" },
+        .{ "pub fn f(x: &core::A) -> u8 { x.old() }", null },
+        .{ "pub fn f() -> u8 { core::A::new() }", "f" },
+        .{ "pub struct S; impl core::T for S {}", null },
+        .{ "pub struct S; impl core::T for S { fn more() {} }", "f" },
+        .{ "pub fn f() -> u8 { core::early() }", null },
+        .{ "pub const F: fn() -> u8 = core::early;", null },
+        .{ "pub const V: u8 = core::early();", "k" },
+        .{ "pub const fn f() -> u8 { core::early() }", "k" },
+        .{ "pub fn f() -> u8 { core::open!(1u8) }", null },
+        .{ "pub fn f() { core::open!(core::hidden::inner()) }", "m" },
+        .{ "pub fn f() { core::shut!() }", "m" },
+    }) |case| for ([_]bool{ false, true }) |enabled| {
+        Files.text = if (enabled) try std.mem.concat(a, u8, &.{ "#![feature(m, f, k)] ", case[0] }) else case[0];
+        errdefer std.debug.print("{s}\n", .{Files.text});
+        const result = try run(a, &.{ "--crate-type=lib", "--edition=2021", "-" }, ctx);
+        const feature = if (enabled) null else case[1];
+        switch (result) {
+            .stdout => try t.expectEqual(null, feature),
+            .gap => |text| {
+                std.debug.print("{s}\n", .{text});
+                return error.UnexpectedProbeGap;
+            },
+            .rejected => |text| try t.expectStringStartsWith(text, try std.mem.concat(a, u8, &.{ "E0658 ", feature orelse "nothing", " in " })),
+        }
+    };
 }

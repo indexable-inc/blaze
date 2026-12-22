@@ -22,6 +22,7 @@ const words = blk: {
     } ++ [_][]const u8{
         // Attributes and tools the front end compares by identity.
         // One a line, sorted: branches add words all the time.
+        "allow_internal_unstable",
         "blaze",
         "cfg",
         "cfg_attr",
@@ -62,10 +63,12 @@ const words = blk: {
         "rustc_allocator",
         "rustc_allocator_zeroed",
         "rustc_allow_incoherent_impl",
+        "rustc_allowed_through_unstable_modules",
         "rustc_builtin_macro",
         "rustc_coherence_is_core",
         "rustc_coinductive",
         "rustc_comptime",
+        "rustc_const_unstable",
         "rustc_deny_explicit_impl",
         "rustc_diagnostic_item",
         "rustc_do_not_const_check",

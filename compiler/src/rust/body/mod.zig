@@ -3,9 +3,11 @@ const std = @import("std");
 const ty = @import("../types/ty.zig");
 const rust = @import("../mod.zig");
 const Symbols = @import("../symbols.zig").Symbols;
-const typed = @import("typed.zig");
+pub const typed = @import("typed.zig");
 pub const formatConstructor = @import("check/builtin.zig").formatConstructor;
 pub const lower = @import("lower/mod.zig").lower;
+pub const hir = @import("hir.zig");
+pub const passes = @import("passes/mod.zig");
 pub const checkCached = @import("check/mod.zig").checkCached;
 pub const check = @import("check/mod.zig").check;
 

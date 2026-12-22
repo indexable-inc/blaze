@@ -226,7 +226,7 @@ fn inherited(a: A, ts: ty.Types, q: anytype, d: ids.Def) !hazard.Set {
 }
 
 /// Marks what runs only when a closure is called. No constant evaluates it.
-fn deferredBodies(a: A, b: *const hir.Body) ![]const bool {
+pub fn deferredBodies(a: A, b: *const hir.Body) ![]const bool {
     const late = try a.alloc(bool, b.exprs.len);
     @memset(late, false);
     var stack: std.ArrayList(Visit) = .empty;
