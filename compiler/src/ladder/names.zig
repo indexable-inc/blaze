@@ -620,8 +620,10 @@ const files = @import("../project/files.zig");
 const Library = @import("../project/library.zig").Library;
 const Replay = @import("../project/replay.zig").Replay;
 const project = @import("../project/package.zig");
-/// `twice` is `code` that also makes every shared instance in its program and refuses a difference.
-pub const Stage = enum { names, items, bodies, flow, code, twice, score };
+/// Where a score stops. Each has all before it: a body that types can stand on an item that is wrong, and code is made
+/// only of what something instantiates. `twice` is `code` that also makes every shared instance in its program and
+/// refuses a difference.
+pub const Stage = enum { names, items, bodies, flow, code, twice };
 const S = []const u8;
 
 pub fn runStage(_: A, io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlocked: bool, target: S, stage: Stage, failures: bool, w: *Io.Writer) !u8 {
@@ -645,14 +647,15 @@ pub fn work(a: A, io: Io, corpus: S, dir: S, jobs: u32, stage: Stage, target: S)
 
 /// Whether a score that stops at `stage` measures `rung`.
 pub fn covers(stage: Stage, rung: Rung) bool {
-    return switch (rung) {
-        .graph, .lex, .syntax, .names => true,
-        .items => stage == .items or stage == .score,
-        .bodies => stage == .bodies or stage == .flow or stage == .score,
-        .flow => stage == .flow or stage == .score,
-        .code => stage == .code or stage == .twice or stage == .score,
-        .run, .reject => false,
+    const first: Stage = switch (rung) {
+        .graph, .lex, .syntax, .names => .names,
+        .items => .items,
+        .bodies => .bodies,
+        .flow => .flow,
+        .code => .code,
+        .run, .reject => return false,
     };
+    return @backingInt(stage) >= @backingInt(first);
 }
 
 /// Appends the first rows of DIR/top5000.tsv. False when DIR has none.
