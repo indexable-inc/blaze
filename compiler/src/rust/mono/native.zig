@@ -477,7 +477,7 @@ test "rust.mono bounded parallel scoring retains only reached instances" {
     const root = try session.add(.{ .symbols = session.symbols, .name = "sample", .file = "test.rs", .id = @fromBackingInt(0), .edition = .rust2024, .read = inputs.readSource });
     var db = try session.queries(2);
     var out: Product = .{};
-    var coverage: mono.Coverage = .{};
+    var coverage: mono.Coverage = .{ .root = root.options.id };
     try mono.fromDatabase(a, &db, root, lease.pool, &out, .{ .backing = t.allocator, .coverage = &coverage });
     errdefer for (std.meta.tags(mono.Step)) |step| for (coverage.failures.get(step).keys()) |reason| std.debug.print("failure {s} {s}\n", .{ @tagName(step), reason });
     try t.expectEqual(11, coverage.done);

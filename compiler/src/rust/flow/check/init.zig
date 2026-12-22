@@ -315,12 +315,7 @@ const Analysis = struct {
                 try self.operand(v.rhs);
             },
             inline .ref, .raw_ref => |v| self.read(v.place),
-            .discriminant => |p| {
-                // Reading the tag does not read any partially moved payload.
-                if (self.access(p, true)) |id| {
-                    if (self.moved(id) and self.fault == null) self.fault = .{ .origin = self.origin, .code = .moved };
-                }
-            },
+            .discriminant => |p| self.read(p),
             .aggregate => |v| try self.operands(v.fields),
             .thread_local, .size_of, .align_of, .runtime_check => {},
         }
