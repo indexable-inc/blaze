@@ -137,9 +137,8 @@ fn work(w: *Io.Writer, old: *const ledger.Table, new: *const ledger.Table) !void
         while (it.next()) |rung| try w.print(" {t}", .{rung});
         try w.writeByte('\n');
     }
-    try w.print("instructions of all rungs: {d:.1} G -> {d:.1} G", .{ sums[0] / 1e9, sums[1] / 1e9 });
-    if (sums[0] != 0) try ratio(w, sums[0], sums[1]);
-    try w.writeAll("; only this sum compares, because an earlier rung takes work from the later ones\n");
+    // A rung takes some of the work of the later ones and does the rest again, so neither a rung nor the sum compares.
+    try w.print("instructions of all rungs: {d:.1} G -> {d:.1} G, not for the same work\n", .{ sums[0] / 1e9, sums[1] / 1e9 });
 }
 
 fn earliest(set: std.EnumSet(Rung)) usize {
@@ -151,8 +150,8 @@ fn ratio(w: *Io.Writer, from: f64, to: f64) !void {
     try w.print(", {s}{d:.1}%", .{ if (percent >= 0) "+" else "", percent });
 }
 
-/// True when anything got worse.
-pub fn print(a: A, w: *Io.Writer, old: *const ledger.Table, new: *const ledger.Table) !bool {
+/// True when anything got worse. The new score of a `part` was asked about some crates only, and one that it has not is no loss.
+pub fn print(a: A, w: *Io.Writer, old: *const ledger.Table, new: *const ledger.Table, part: bool) !bool {
     var clusters: std.StringArrayHashMapUnmanaged(Cluster) = .empty;
     var gone: usize = 0;
     var gained: usize = 0;
@@ -162,6 +161,7 @@ pub fn print(a: A, w: *Io.Writer, old: *const ledger.Table, new: *const ledger.T
         const now = new.getPtrConst(group);
         for (old.getPtrConst(group).keys(), old.getPtrConst(group).values()) |name, *before| {
             const root = now.getPtr(name) orelse {
+                if (part) continue;
                 unloaded += 1;
                 try w.print("UNLOADED {s}: not in the new score\n", .{name});
                 continue;
@@ -225,10 +225,10 @@ pub fn print(a: A, w: *Io.Writer, old: *const ledger.Table, new: *const ledger.T
     return clusters.count() != 0 or gone != 0 or unloaded != 0;
 }
 
-pub fn run(a: A, io: Io, before: S, after: S, w: *Io.Writer) !u8 {
+pub fn run(a: A, io: Io, before: S, after: S, part: bool, w: *Io.Writer) !u8 {
     const old = try ledger.load(a, io, before);
     const new = try ledger.load(a, io, after);
-    return @intFromBool(try print(a, w, &old, &new));
+    return @intFromBool(try print(a, w, &old, &new, part));
 }
 
 test "rust.session compare names each lost function once and by its cause" {
@@ -262,7 +262,7 @@ test "rust.session compare names each lost function once and by its cause" {
         try tables[1].getPtr(.corpus).put(a, "c", case[0]);
         var out = Io.Writer.Allocating.init(a);
         errdefer std.debug.print("{s}", .{out.written()});
-        try t.expectEqual(case[1], try print(a, &out.writer, &tables[0], &tables[1]));
+        try t.expectEqual(case[1], try print(a, &out.writer, &tables[0], &tables[1], false));
         for (case[2]) |text| try t.expect(std.mem.indexOf(u8, out.written(), text) != null);
         for (case[3]) |text| try t.expect(std.mem.indexOf(u8, out.written(), text) == null);
     }
@@ -287,7 +287,7 @@ test "rust.session compare names a rung that needs more instructions for the sam
             try table.getPtr(.corpus).put(a, "c", root);
         }
         var out = Io.Writer.Allocating.init(a);
-        try t.expect(!try print(a, &out.writer, &tables[0], &tables[1]));
+        try t.expect(!try print(a, &out.writer, &tables[0], &tables[1], false));
         try t.expectEqualStrings(case[2], out.written()[0..std.mem.indexOf(u8, out.written(), "compare: ").?]);
     }
 }
@@ -311,7 +311,7 @@ test "rust.session compare finds no saving in a score that measured other rungs"
         \\instructions flow: 0.0 G -> 3.0 G (0/0 -> 1/1 units)
         \\instructions code: 8.0 G -> 6.0 G
         \\DIFFERENT COVERAGE: only the new score measured flow
-        \\instructions of all rungs: 9.0 G -> 10.0 G, +11.1%; only this sum compares, because an earlier rung takes work from the later ones
+        \\instructions of all rungs: 9.0 G -> 10.0 G, not for the same work
         \\compare: 0 lost, 0 gap->wrong, 0 waiting on those, 0 gone, 0 crates unloaded; 0 newly ok
         \\
         ,
@@ -319,12 +319,27 @@ test "rust.session compare finds no saving in a score that measured other rungs"
         \\instructions flow: 3.0 G -> 0.0 G (1/1 -> 0/0 units)
         \\instructions code: 6.0 G -> 8.0 G
         \\DIFFERENT COVERAGE: only the old score measured flow
-        \\instructions of all rungs: 10.0 G -> 9.0 G, -10.0%; only this sum compares, because an earlier rung takes work from the later ones
+        \\instructions of all rungs: 10.0 G -> 9.0 G, not for the same work
         \\compare: 0 lost, 0 gap->wrong, 0 waiting on those, 0 gone, 0 crates unloaded; 0 newly ok
         \\
     }) |pair, expected| {
         var out = Io.Writer.Allocating.init(a);
-        try t.expect(!try print(a, &out.writer, &tables[pair[0]], &tables[pair[1]]));
+        try t.expect(!try print(a, &out.writer, &tables[pair[0]], &tables[pair[1]], false));
         try t.expectEqualStrings(expected, out.written());
+    }
+}
+
+test "rust.session compare of a part leaves out the crates that it was not asked about" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tables: [2]ledger.Table = @splat(.initFill(.empty));
+    for ([_]S{ "c", "d" }) |name| try tables[0].getPtr(.corpus).put(a, name, .{ .dir = "/x" });
+    try tables[1].getPtr(.corpus).put(a, "c", .{ .dir = "/x" });
+    for ([_]bool{ false, true }) |part| {
+        var out = Io.Writer.Allocating.init(a);
+        try t.expectEqual(!part, try print(a, &out.writer, &tables[0], &tables[1], part));
+        try t.expectEqual(!part, std.mem.indexOf(u8, out.written(), "UNLOADED d: not in the new score") != null);
     }
 }

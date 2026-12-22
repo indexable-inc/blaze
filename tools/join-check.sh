@@ -30,16 +30,15 @@ stage "tests" $fast $tests
 rg --no-filename '^FAIL' "$out/fast" "$out/native" | sort -u | head -20 || true
 zig build ladder-score --prefix "$out/build" > "$out/build.log" 2>&1 || { tail -20 "$out/build.log"; exit 1; }
 ladder=$out/build/bin/blaze-ladder
-crates=(); while read -r c; do crates+=("$HOME/.blaze/corpus/src/$c"); done < <(rg -v '^#' "$here/tools/sample100.txt")
 score() { # NAME ARGS...
     local name=$1; shift
     "$ladder" "$@" --rung="${RUNG:-code}" --ledger="$out/$name.ledger" --jobs="${JOBS:-6}" </dev/null > "$out/$name" 2>&1 || true
     [ -f "$out/$name.ledger" ] || { echo "FAIL $name: no ledger"; tail -5 "$out/$name"; bad=1; return; }
-    if "$ladder" --compare "$base" "$out/$name.ledger" > "$out/$name.worse" 2>&1; then echo "ok   $name"
-    else echo "FAIL $name"; rg '^(LOST|UNLOADED)' -A3 "$out/$name.worse" | cut -c1-200 | head -30; bad=1; fi
+    if "$ladder" --compare-part "$base" "$out/$name.ledger" > "$out/$name.worse" 2>&1; then echo "ok   $name"
+    else echo "FAIL $name"; rg '^(LOST|UNLOADED)' -A3 "$out/$name.worse" | cut -c1-200 | sed -n '1,30p' || true; bad=1; fi
     tail -1 "$out/$name.worse"
 }
-score sample "${crates[@]}"
+score sample --score --crates="$here/tools/sample100.txt"
 score top --score --ranks=1-60
 echo "details: $out"
 exit $bad
