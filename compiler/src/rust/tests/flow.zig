@@ -1019,6 +1019,20 @@ test "rust.flow an auto trait can rest on a bound that names no lifetime" {
 }
 
 // Every row was run through rustc.
+test "rust.flow what a goal without lifetimes rests on is proved with it" {
+    const n = " trait Tr{} struct W<T>(T); struct V<T>(T); impl Tr for &'static u8{} impl<'a> Tr for &'a u16{} impl<T:'static> Tr for W<T> where &'static T:Tr{} impl<T> Tr for V<T> where for<'a> &'a T:Tr{} trait Ex<T>{} struct E; impl<T:Tr> Ex<T> for E{} fn need<T:Tr>(t:T){} fn ex<E:Ex<T>,T>(e:E,t:T){}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(a:W<u8>) {need(a)}" ++ n, 0 },
+        .{ "fn f(a:W<u8>) {ex(E,a)}" ++ n, 0 },
+        .{ "fn f(a:V<u16>) {ex(E,a)}" ++ n, 0 },
+    });
+    try sources(false, [_]struct { void, []const u8, u16 }{
+        .{ {}, "fn f(a:V<u8>) {need(a)}" ++ n, 277 },
+        .{ {}, "fn f(a:V<u8>) {ex(E,a)}" ++ n, 277 },
+    });
+}
+
+// Every row was run through rustc.
 test "rust.flow the signature of a closure proves its own bounds" {
     const n = " fn id<T>(x:&mut T)->&mut T{x} fn d<T,F:FnOnce(&mut T)->&mut T>(f:F){} fn two<T,F:FnOnce(&mut T)->(&mut T,u8)>(f:F){} fn need<'a,T:'a>(x:&'a u8){}";
     try sources(false, [_]struct { []const u8, u16 }{
