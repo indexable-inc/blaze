@@ -3,11 +3,10 @@
 //! is final once its batch settles, so instances share the walk.
 const std = @import("std");
 const IdMap = @import("../map.zig").Map;
-const rust = @import("../mod.zig");
-const row = @import("../effect.zig");
-const ty = rust.ty;
-const fold = rust.types.fold;
-const Def = rust.ids.Def;
+const ids = @import("../ids.zig");
+const ty = @import("../types/ty.zig");
+const fold = @import("../types/fold.zig");
+const Def = ids.Def;
 const A = std.mem.Allocator;
 const Ty = ty.Ty;
 
@@ -33,7 +32,7 @@ const Node = struct {
     /// Of the parts alone.
     held: Bits = .{},
     is_enum: bool = false,
-    parts: rust.graph.Range = .{},
+    parts: struct { start: u32 = 0, len: u32 = 0 } = .{},
     pub fn bits(n: Node) Bits {
         return n.mark.join(n.held);
     }
@@ -94,7 +93,7 @@ pub const Holding = struct {
                 if (n != .ct_int or n.ct_int.w0 | n.ct_int.w1 | n.ct_int.w2 | n.ct_int.w3 != 0) try h.part(solver, v.elem, 0, whole);
             },
             .adt => |v| {
-                const marks = try row.attributes(q, v.def);
+                const marks = try q.marks(v.def);
                 const info = try q.adt(v.def);
                 var mark: Bits = .{ .linear = marks.contains(.linear), .must_handle = marks.contains(.must_handle) };
                 if (mark.any()) {
@@ -133,7 +132,7 @@ pub const Holding = struct {
                     const id = try h.intern(a, t);
                     try h.ids.put(a, entry.key_ptr.*, id);
                 } else {
-                    const marks = try row.attributes(solver.q, solver.ts.get(entry.key_ptr.*).adt.def);
+                    const marks = try solver.q.marks(solver.ts.get(entry.key_ptr.*).adt.def);
                     // A copy is a second value made where nothing moves.
                     if (marks.contains(.linear) or marks.contains(.must_handle)) return error.LinearCopy;
                 }
@@ -192,6 +191,6 @@ pub const Holding = struct {
         if (!foreign and !@import("data.zig").hasAttribute(q, d, "rustc_intrinsic")) return;
         // The author of an unsafe call owes what the pointer's owner owes.
         const f = q.types.get((try q.signature(d)).sig).sig.flags;
-        slot.value_ptr.* = !f.is_unsafe and !(try row.attributes(q, d)).contains(.consumes);
+        slot.value_ptr.* = !f.is_unsafe and !(try q.marks(d)).contains(.consumes);
     }
 };
