@@ -207,7 +207,6 @@ pub const Key = struct {
         return .{ .def = d, .args = args };
     }
 };
-const Question = struct { term: T, args: T };
 const Narrow = struct { key: Key, in_const: bool };
 pub const Queue = struct {
     a: A,
@@ -246,8 +245,8 @@ pub const Queue = struct {
     hidden: IdMap(T, T) = .empty,
     type_names: types.digest.Names = .{},
     records: code.records_api.Table = .empty,
-    /// What `represent` answered. The instances with one list of arguments ask the same again and again.
-    represented: IdMap(Question, T) = .empty,
+    /// What `represent` answered, by the type without parameters.
+    represented: IdMap(T, T) = .empty,
     /// Whether no panic leaves a function, whatever its arguments.
     quieted: IdMap(Def, bool) = .empty,
     bodies: instancing.Bodies = .{},
@@ -556,18 +555,11 @@ pub const Queue = struct {
     /// The type a value has in code. A function item keeps the name the program gives it, wherever it
     /// stands, so that one type has one form. `demand` finds what runs under that name.
     pub fn represent(self: *Queue, term: T, args: T) anyerror!T {
-        const key: Question = .{ .term = term, .args = if (self.ts.flags(term).has_param) args else T.no_args };
-        if (self.represented.get(key)) |known| return known;
-        if (key.args == T.no_args) {
-            const t = try self.settled(try witness.represent(self.ts, try self.concrete(term, T.no_args)));
-            try self.represented.put(self.a, key, t);
-            return t;
-        }
-        // Many bodies and arguments come to one type, and only that type decides the rest.
-        const closed = try fold.subst(self.ts, term, args);
-        if (self.ts.flags(closed).has_param) return error.GapOpenInstance;
-        const t = try self.represent(closed, T.no_args);
-        try self.represented.put(self.a, key, t);
+        // An instance asks for each of its types once, so what matters is the closed type: many bodies come to the same one.
+        const closed = if (args == T.no_args) term else try fold.subst(self.ts, term, args);
+        if (self.represented.get(closed)) |known| return known;
+        const t = try self.settled(try witness.represent(self.ts, try self.concrete(closed, T.no_args)));
+        try self.represented.put(self.a, closed, t);
         return t;
     }
 
@@ -612,6 +604,7 @@ pub const Queue = struct {
         const ts = self.ts;
         var result = if (args == T.no_args) term else try fold.subst(ts, term, args);
         const open = ts.flags(result);
+        if (!(open.has_param or open.has_infer or open.has_placeholder or open.has_unevaluated or open.has_alias or open.has_region or open.has_err)) return result;
         if (open.has_param or open.has_infer or open.has_placeholder) {
             result = try fold.eraseAll(ts, result);
             const left = ts.flags(result);
