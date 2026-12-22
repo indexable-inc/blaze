@@ -52,41 +52,26 @@ pub fn module(unit: Unit, inputs: Inputs, earlier: []const Digest) !Digest {
     return finish(&h);
 }
 
-pub const Expansion = struct {
-    module_id: Digest,
-    caller: Digest,
-    // Covers declared read grants, environment and span table with hygiene.
-    context: Digest,
-    name: S,
-    kind: enum { derive, attribute, bang },
-    tokens: S,
-    attr: ?S = null,
-
-    pub fn key(self: Expansion) !Digest {
-        if ((self.kind == .attribute) != (self.attr != null)) return error.InvalidMacroArity;
-        var h = Hash.init(.{});
-        for ([_]S{ &self.module_id, &self.caller, &self.context, self.name, @tagName(self.kind), self.tokens }) |v| add(&h, v);
-        if (self.attr) |attr| add(&h, attr);
-        return finish(&h);
+/// Compute once per plan in dependency order, including scripts that
+/// generate a macro dependency. The package graph has resolved checkout paths.
+pub fn plan(a: A, io: std.Io, units: []const Unit, compiler: Digest, results: []const ?Digest) ![]const Digest {
+    if (results.len != units.len) return error.InvalidHostResultCount;
+    var roots: std.StringHashMapUnmanaged(Digest) = .empty;
+    defer roots.deinit(a);
+    const keys = try a.alloc(Digest, units.len);
+    for (units, 0..) |unit, index| {
+        const path = unit.package.dir;
+        if (!std.fs.path.isAbsolute(path) or path.len < 2) return error.MissingHostPackageDirectory;
+        const root = try roots.getOrPut(a, path);
+        if (!root.found_existing) root.value_ptr.* = try @import("cache.zig").snapshot(a, io, path);
+        const result = if (unit.build_script) |id| blk: {
+            if (id >= index or units[id].target.kind != .build) return error.InvalidBuildOrder;
+            break :blk results[id] orelse return error.MissingBuildScriptOutput;
+        } else null;
+        keys[index] = try module(unit, .{ .compiler = compiler, .sources = root.value_ptr.*, .script_result = result }, keys[0..index]);
     }
-};
-
-pub const Expansions = struct {
-    arena: A,
-    frames: std.AutoHashMapUnmanaged(Digest, S) = .empty,
-    pub fn get(self: *const Expansions, call: Expansion) !?S {
-        return self.frames.get(try call.key());
-    }
-    /// Publish a complete validated response, diagnostics included.
-    pub fn put(self: *Expansions, call: Expansion, frame: S) !void {
-        const key = try call.key();
-        if (self.frames.get(key)) |old| {
-            if (!std.mem.eql(u8, old, frame)) return error.InconsistentMacroResult;
-            return;
-        }
-        try self.frames.put(self.arena, key, try self.arena.dupe(u8, frame));
-    }
-};
+    return keys;
+}
 
 fn digest(text: S) Digest {
     var h = Hash.init(.{});
@@ -98,28 +83,35 @@ test "rust.host 3377 3399 4500 nested host modules follow source and script edit
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
-    var cache = Expansions{ .arena = arena.allocator() };
+    const a = arena.allocator();
+    var dir = t.tmpDir(.{});
+    defer dir.cleanup();
     const cases = [_]struct { dir: S, src: S, edited: S, kind: @FieldType(@import("../package/model.zig").Target, "kind"), script: bool }{
         .{ .dir = "/checkout/nested/macros", .src = "pub fn emit() {}", .edited = "pub fn other() {}", .kind = .proc_macro, .script = false },
         .{ .dir = "/workspace/helper", .src = "pub fn value()->u8 {1}", .edited = "pub fn value()->u8 {2}", .kind = .lib, .script = false },
         .{ .dir = "/checkout/derive", .src = "fn main(){println!(\"cargo::rustc-cfg=one\")}", .edited = "fn main(){println!(\"cargo::rustc-cfg=two\")}", .kind = .build, .script = true },
     };
     for (cases) |case| {
-        const helper = Unit{ .package = .{ .dir = case.dir, .name = "nested", .version = "1.0.0" }, .target = .{ .kind = case.kind, .name = "nested", .path = "entry.rs" }, .root = "entry.rs", .crate_name = "nested", .edition = .rust2021, .features = &.{}, .cfgs = &.{}, .env = &.{}, .run_env = &.{}, .dependencies = &.{}, .build_script = null, .host = true, .harness = false };
+        try dir.dir.createDirPath(t.io, case.dir[1..]);
+        const path = try dir.dir.realPathFileAlloc(t.io, case.dir[1..], a);
+        const file = try std.fs.path.join(a, &.{ path, "entry.rs" });
+        const helper = Unit{ .package = .{ .dir = path, .name = "nested", .version = "1.0.0" }, .target = .{ .kind = case.kind, .name = "nested", .path = "entry.rs" }, .root = file, .crate_name = "nested", .edition = .rust2021, .features = &.{}, .cfgs = &.{}, .env = &.{}, .run_env = &.{}, .dependencies = &.{}, .build_script = null, .host = true, .harness = false };
         var owner = helper;
+        try dir.dir.createDirPath(t.io, "owner");
+        owner.package.dir = try dir.dir.realPathFileAlloc(t.io, "owner", a);
+        owner.root = try std.fs.path.join(a, &.{ owner.package.dir, "owner.rs" });
+        try dir.dir.writeFile(t.io, .{ .sub_path = "owner/owner.rs", .data = "pub struct Generated;" });
         owner.target.kind = if (case.script) .proc_macro else .build;
         if (case.script) owner.build_script = 0 else owner.dependencies = &.{.{ .extern_name = "helper", .unit = 0 }};
         const compiler = digest("toolchain");
+        var before: ?Digest = null;
         for ([_]S{ case.src, case.edited }, 0..) |source, i| {
-            const id = try module(helper, .{ .sources = digest(source), .compiler = compiler }, &.{});
-            const inputs = Inputs{ .sources = digest("pub struct Generated;"), .compiler = compiler, .script_result = if (case.script) digest(source) else null };
-            const parent = try module(owner, inputs, &.{id});
-            const call = Expansion{ .module_id = parent, .caller = digest("/app"), .context = digest("ctx"), .name = "generate", .kind = .derive, .tokens = "struct Item;" };
-            try t.expect(try cache.get(call) == null);
-            if (i == 0) {
-                try cache.put(call, "pub struct Generated;");
-                try t.expectEqualStrings("pub struct Generated;", (try cache.get(call)).?);
-            }
+            try std.Io.Dir.cwd().writeFile(t.io, .{ .sub_path = file, .data = source });
+            const pair = [_]Unit{ helper, owner };
+            const results = [_]?Digest{ if (case.script) digest(source) else null, null };
+            const keys = try plan(a, t.io, &pair, compiler, &results);
+            if (i == 0) before = keys[1] else try t.expect(!std.mem.eql(u8, &before.?, &keys[1]));
+            if (case.script) try t.expectError(error.MissingBuildScriptOutput, plan(a, t.io, &pair, compiler, &.{ null, null }));
         }
     }
 }

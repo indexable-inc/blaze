@@ -45,7 +45,7 @@ const Entry = struct {
         return std.mem.lessThan(u8, l.path, r.path);
     }
 };
-fn snapshot(a: A, io: std.Io, path: S) !Digest {
+pub fn snapshot(a: A, io: std.Io, path: S) !Digest {
     var dir = try Dir.cwd().openDir(io, path, .{ .iterate = true, .follow_symlinks = false });
     defer dir.close(io);
     var walk = try dir.walk(a);
