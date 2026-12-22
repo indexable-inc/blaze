@@ -34,7 +34,7 @@ fn binary(c: *lower.Context, op: g.BinaryOp, left: g.Operand, right: g.Operand) 
         .le => b.cmp(.fcmp_le, x, y),
         .gt => b.cmp(.fcmp_lt, y, x),
         .ge => b.cmp(.fcmp_le, y, x),
-        .rem => error.GapFloatRemainder,
+        .rem => remainder(c, x, y),
         .cmp => error.GapThreeWayComparison,
         .bit_xor, .bit_or, .bit_and, .shl, .shr, .offset => error.InvalidFloatOperation,
     };
@@ -173,4 +173,69 @@ test "rust.code saturating float casts preserve both integer limbs and sticky bi
             try native.runCases(ts, &body, false);
         }
     }
+}
+
+const Normal = struct {
+    magnitude: V,
+    significand: V,
+    exponent: V,
+    sign: V,
+
+    fn decode(b: *B, value_id: V) !Normal {
+        const raw = try bits(b, try b.convertFloat(value_id, .f64, false), .u64);
+        const magnitude = try b.bitAnd(raw, try b.constU64(0x7fff_ffff_ffff_ffff));
+        const sign = try b.bitXor(raw, magnitude);
+        const implicit = try b.constU64(1 << 52);
+        const sub = try b.cmp(.cmp_ult, magnitude, implicit);
+        // Scaling only the subnormal significands avoids overflow and
+        // gives every finite nonzero input an implicit leading one.
+        const tiny = try bits(b, try b.select(.u64, sub, magnitude, try b.constU64(0)), .f64);
+        const scaled = try b.fmul(tiny, try bits(b, try b.constU64((1023 + 54) << 52), .f64));
+        const normal = try b.select(.u64, sub, try bits(b, scaled, .u64), magnitude);
+        const bias = try b.select(.u64, sub, try b.constU64(0), try b.constU64(54));
+        return .{ .magnitude = magnitude, .sign = sign, .significand = try b.bitOr(try b.bitAnd(normal, try b.constU64((1 << 52) - 1)), implicit), .exponent = try b.add(bias, try b.lsr(normal, try b.constU64(52))) };
+    }
+};
+
+fn remainder(c: *lower.Context, lhs: V, rhs: V) !V {
+    const b = c.b;
+    const format = b.insts.items(.ty)[lhs];
+    const x = try Normal.decode(b, lhs);
+    const y = try Normal.decode(b, rhs);
+    const z = try b.constU64(0);
+    const inf = try b.constU64(0x7ff0_0000_0000_0000);
+    const invalid = try b.bitOr(try b.cmp(.cmp_ule, inf, x.magnitude), try b.bitOr(try b.cmp(.cmp_ult, inf, y.magnitude), try b.cmp(.cmp_eq, y.magnitude, z)));
+    const smaller = try b.cmp(.cmp_ult, x.magnitude, y.magnitude);
+    const skip = try b.bitOr(invalid, smaller);
+    const gap = try b.select(.u64, skip, z, try b.sub(x.exponent, y.exponent));
+    const base: u32 = @intCast(c.body.locals.len * lower.stride);
+    if (base == std.math.maxInt(u32)) return error.TooManyLocals;
+    const head = try b.createBlock();
+    const exit = try b.createBlock();
+    try b.writeVar(base, b.current_block, x.significand);
+    try b.writeVar(base + 1, b.current_block, gap);
+    try b.jump(head);
+    b.switchToBlock(head);
+    const r = try b.readVar(base, head);
+    const n = try b.readVar(base + 1, head);
+    // 53 significand bits leave 11 bits per division without losing
+    // precision, even when the quotient itself overflows a float.
+    const limit = try b.constU64(11);
+    const count = try b.select(.u64, try b.cmp(.cmp_ult, n, limit), n, limit);
+    const reduced = try b.urem(try b.shl(r, count), y.significand);
+    const left = try b.sub(n, count);
+    try b.writeVar(base, head, reduced);
+    try b.writeVar(base + 1, head, left);
+    try b.branch(try b.cmp(.cmp_ne, left, z), head, exit);
+    b.switchToBlock(exit);
+    // Split the scale so neither power of two underflows. The final
+    // product may be subnormal and is still exactly representable.
+    const mid = try b.lsr(y.exponent, try b.constU64(1));
+    const rest = try b.add(try b.sub(y.exponent, mid), try b.constU64(1023 - 54 - 52));
+    const amount = try b.constU64(52);
+    const partial = try b.fmul(try b.convertFloat(reduced, .f64, false), try bits(b, try b.shl(mid, amount), .f64));
+    const result = try b.fmul(partial, try bits(b, try b.shl(rest, amount), .f64));
+    const absolute = try b.select(.u64, smaller, x.magnitude, try bits(b, result, .u64));
+    const output = try b.select(.u64, invalid, try b.constU64(0x7ff8_0000_0000_0000), try b.bitOr(x.sign, absolute));
+    return b.convertFloat(try bits(b, output, .f64), format, false);
 }
