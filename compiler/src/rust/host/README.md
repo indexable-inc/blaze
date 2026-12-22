@@ -19,14 +19,11 @@ its initializers. Commands and arbitrary executables have no grant.
 
 `Image.program` marks an image that is an executable with `main` instead of a
 library. macOS only. The worker applies the same profile, then replaces itself
-with exactly that image. `Program.rustc` is the one other executable the script
-may start, and `Program.library` the one library it may open. Use the binary of `zig build host-rustc`: it inherits the sandbox and
-answers version, target-feature and status-only requests with this front end. When it cannot
-answer, it leaves the reason in the output directory and the run fails with
-`UnansweredCompilerProbe`, because a script reads a failed status as "feature
-missing". The memory limit samples the script process, not its probes. A child
-that leaves the process group can outlive the script, still confined, until its
-CPU limit.
+with exactly that image. `Program.library` is the one library it may open. `Program.tools` lets it start
+our shims, which only ask the driver: see "Programs that a script starts". The memory limit samples the
+script process, not its children. A child that leaves the process group can outlive the script, still
+confined, until its CPU limit. Processor time bounds the script's work; the clock (60 s) only ends one that
+sleeps for ever, so a loaded machine refuses nothing.
 
 Only use these workers with compiler fixtures pending platform validation.
 Windows requires a private copy and does not accept extra read roots.
@@ -77,25 +74,36 @@ attribute takes its item once every `cfg` on it holds, and its answer replaces t
 attribute nothing defines waits until no import or call can bring one. Derives in front of an attribute macro
 run on the item as it stood there (`names/replaced.zig`). `Span::def_site()` is still refused by name.
 
-## Tool grants
+## Programs that a script starts
 
-`probe.run` checks status-only requests using an explicit restricted reader.
-`native_tool.Grant` requires matching expected and measured tool tree digests.
-The pin covers Zig, libraries, sysroot and the two driver proxies. Target
-selection comes from the compiler. The driver owns linker selection.
-A broker must validate requested paths against immutable grants, give Zig
-private scratch and cache directories, run the driver under separate
-confinement and collect the object and dependency file. Normalize header
-keys only after verifying access. Include the pin, target, ordered arguments,
-source and header content in artifact identity. The native tool has no live subprocess broker.
+`tool_broker.zig`. A script finds only our shims by name (`rustc`, `cc`, `c++`, `clang`, `gcc`, `ar`,
+`ranlib`), and can start nothing of the machine's own. A shim writes its command line to the script's
+private directory and waits, and the script's clock stands still meanwhile.
+
+`rustc`: the shim sends the source too, and the driver answers with the library it already holds
+(`project/prober.zig`), or from `HOME/probes` where any crate asked the same before (`probes.zig`). A
+question it cannot answer fails the script with `UnansweredCompilerProbe`, because a script reads a failed
+status as "feature missing". The records name what each script asked. A new compiler answers those
+questions again, and only a script whose answers changed runs again.
+
+The C toolchain: the driver checks the command (`native_tool.zig`) and runs the pinned Zig as a second guest:
+- it reads the package, its dependencies' OUT_DIRs and Zig's library, and writes OUT_DIR and a cache
+  that is deleted with the script. No network, and no program but itself.
+- it has its own limits (`TOOL` in `worker.c`).
+- a flag that `native_tool.zig` does not list, a target Zig has no headers for, and a limit that is hit
+  fail the script by name. A compile error is an answer, and the script sees it.
+The digest of Zig and its library is part of the tool set and of each script's inputs.
+Trap: clang stats the files behind its stdout and stderr, so give a guest pipes. A file outside its
+grants fails every compile without a message.
 
 ## Corpus outputs
 
 `zig build host-scripts && zig-out/bin/blaze-ladder --scripts ~/.blaze/corpus` compiles and runs
 the scripts of the top 300 (`--all`: 5,000) into `<corpus>/host/`; the ladder then replays them and
 never runs one. It also compiles the program of each macro crate that a root needs. A script it cannot run is refused by name and its crate keeps `gap: build outputs`.
-Each distinct program compiles once, by this compiler, in the order of the roots.
-Rerun after the compiler changes: probe answers belong to one compiler digest.
+The scripts of all roots are collected first (`ladder/script_queue.zig`). Each distinct program compiles
+once, by this compiler, in one of four processes, the one that most roots wait for first. A crash costs its
+own script. A run that stops goes on from there when it is started again.
 Checkouts share the store. A run writes beside what is there and moves readers to its outputs by
 replacing one file, `ready-<scheme>`, never to fewer outputs than they had. The scheme is computed from
 the keys this source makes, so a checkout with other keys has its own file.
@@ -107,6 +115,6 @@ runs confined and opens one library, our bridge server (`src/macro_host_main.zig
 are used only where ours does not compile.
 
 A probe answer that is wrong selects the wrong flag without a message. After a change to `probe.zig`,
-`names/gates.zig` or `names/stability.zig`, run `zig build host-rustc && python3 -I
+`names/gates.zig` or `names/stability.zig`, run `zig build ladder-score && python3 -I
 src/rust/host/probes.py`: it gives each source of `probes.rs` to the probe and to rustc. `gap` is a
 refusal by name. `WRONG` is a defect.

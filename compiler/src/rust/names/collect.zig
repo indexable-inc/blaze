@@ -363,6 +363,7 @@ const Walk = struct {
                 const inner = try attrs.read(c, file, root.attrs) orelse return c.inactive.put(c.a, p, {});
                 m.macro_use = m.macro_use or inner.macro_use;
                 if (inner.stability != .inherited) m.stability = inner.stability;
+                if (inner.places.len != 0) m.places = try std.mem.concat(c.a, defs.Place, &.{ m.places, inner.places });
                 module_buf = file.buffer;
                 module_items = root.items;
             }

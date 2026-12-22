@@ -90,6 +90,11 @@ pub fn accepts(source: []const u8) !bool {
     return (try told(run(.flow, .{}, source))).accepted;
 }
 
+/// The same for a crate of the 2024 edition and `dep`, of an older one.
+pub fn acceptsFrom(dep: []const u8, source: []const u8) !bool {
+    return (try told(run(.flow, .{ .dep = dep, .older = .rust2021 }, source))).accepted;
+}
+
 /// How many goals the body leaves to `flow` because their proof ignored a lifetime.
 pub fn goals(source: []const u8) !usize {
     const out = try told(run(.body, .{}, source));
@@ -104,7 +109,7 @@ pub fn itemsIn(edition: Edition, source: []const u8) !?[]const u8 {
     return told(run(.coherence, .{ .edition = edition }, source));
 }
 
-const In = struct { dep: []const u8 = "", edition: Edition = .rust2024, upstream: bool = false, library: bool = false };
+const In = struct { dep: []const u8 = "", older: Edition = .rust2024, edition: Edition = .rust2024, upstream: bool = false, library: bool = false };
 fn run(comptime what: enum { body, flow, coherence }, in: In, source: []const u8) !(if (what == .coherence) ?[]const u8 else struct { code: ?typed.Code, outlives: usize, goals: usize, accepted: bool }) {
     said.clearRetainingCapacity();
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -122,7 +127,7 @@ fn run(comptime what: enum { body, flow, coherence }, in: In, source: []const u8
         }
     };
     Input.texts = .{ in.dep, source };
-    const lib = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "dep", .file = "dep.rs", .read = Input.read, .edition = .rust2024 });
+    const lib = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "dep", .file = "dep.rs", .read = Input.read, .edition = in.older });
     try std.testing.expectEqual(0, lib.faults().len);
     const names = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(1), .name = "sample", .file = "ui.rs", .read = Input.read, .edition = in.edition, .deps = if (in.library) &.{} else &.{.{ .name = "dep", .crate = &lib }}, .libraries = if (in.library) &.{&lib} else &.{} });
     for (names.faults()) |f| say("name fault: {t} {s}; ", .{ f.code, f.text });
@@ -1473,4 +1478,30 @@ test "rust.body a variant behind a written type matches through a reference, and
     closure.row("fn f<'a>(s:&'a u8){g(|x:&u8,y:&'a u8|->&'a u8{s})}", null);
     closure.row("fn f<'a>(s:&'a u8){g(|x:&u8,y:&'a u16|->&'a u8{s})}", .unsatisfied_bound);
     try closure.end();
+}
+
+test "rust.body what a value's own parts say comes before what a bound in scope would choose" {
+    const base = " #[lang=\"sized\"] trait Z{} #[lang=\"copy\"] trait Cp{} impl Cp for u8{} #[lang=\"tuple_trait\"] trait Tu{} #[lang=\"fn_once\"] #[rustc_paren_sugar] trait FnOnce<A:Tu>{#[lang=\"fn_once_output\"] type Output;} #[lang=\"fn_mut\"] #[rustc_paren_sugar] trait FnMut<A:Tu>:FnOnce<A>{} #[lang=\"fn\"] #[rustc_paren_sugar] trait Fn<A:Tu>:FnMut<A>{} ";
+    var record: Table = .{ .after = base ++ "trait It{type I;} trait S{} impl S for u8{} impl S for u16{} struct R<T>{a:T,b:T} impl<A:S> It for R<A>{type I=A;} fn k<X:It>(x:X)->X::I{loop{}}" };
+    record.row("fn f<T>(v:T)->u8 where R<T>:It{k(R{a:1,b:2})}", null);
+    record.row("fn f<T>(v:T)->T where R<T>:It<I=T>{k(R{a:v,b:loop{}})}", null);
+    record.row("fn f<T>(v:T)->bool where R<T>:It{k(R{a:1u8,b:2})}", .mismatched_types);
+    try record.end();
+    var result: Table = .{ .after = base ++ "impl u8{fn n(self)->u8{self}} fn fold<B,F:FnMut(B,bool)->B>(b:B,f:F)->B{b}" };
+    result.row("fn f()->u8{fold(0,|n,c|->u8{n.n()})}", null);
+    result.row("fn f()->u8{fold((0,true),|(n,b),c|->(u8,bool){(n.n(),b)}).0}", null);
+    result.row("fn f(){fold(true,|n,c|->u8{1});}", true);
+    try result.end();
+    var capture: Table = .{ .after = base ++ "#[lang=\"index\"] trait Index<I>{type Output:?Z; fn index(&self,i:I)->&Self::Output;} struct V<T>(T); trait Ix<T>{type O;} impl<T> Ix<T> for usize{type O=T;} impl<T,I:Ix<T>> Index<I> for V<T>{type Output=I::O; fn index(&self,i:I)->&I::O{loop{}}} struct W{v:V<u8>} fn g<F:Fn()->u32>(f:F){}" };
+    capture.row("fn f(w:&W,i:usize){g(||w.v[i] as u32)}", null);
+    capture.row("fn f(w:&W,i:usize){g(||w.v[i])}", true);
+    try capture.end();
+}
+
+// rustc says the same of each: a block ends its tail's temporaries where the edition that wrote it does.
+test "rust.flow a macro's block keeps the edition of the crate that wrote the macro" {
+    const dep = "#[lang=\"sized\"] pub trait Sized{} #[lang=\"copy\"] pub trait Copy{} impl Copy for i32{} #[macro_export] macro_rules! tail{($x:expr)=>{{let n=1; pass(&$x)}}} #[macro_export] macro_rules! same{($x:expr)=>{$x}}";
+    const own = " fn made()->i32{1} fn pass(x:&i32)->&i32{x} fn take(x:&i32)->i32{1}";
+    inline for (.{ .{ "fn f()->i32{take(dep::tail!(made()))}", true }, .{ "fn f()->i32{take(dep::same!({let n=1; pass(&made())}))}", false }, .{ "macro_rules! mine{($x:expr)=>{{let n=1; pass(&$x)}}} fn f()->i32{take(mine!(made()))}", false } }) |row|
+        try std.testing.expectEqual(row[1], try acceptsFrom(dep, row[0] ++ own));
 }

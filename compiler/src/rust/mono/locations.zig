@@ -30,6 +30,7 @@ pub const Locations = struct {
 
     /// `called` when an operator there is a function of its type.
     pub fn at(self: *Locations, queue: anytype, site: constants.Site, called: bool) !void {
+        if (queue.asks) |asks| try asks.add(.{ .site = .{ .site = site, .called = called } });
         if (queue.pool.locations.contains(site)) return;
         const home = queue.q.db.crates[site.crate];
         const found = try input.position(home, site.origin.place.buffer, try reported(home, site.origin, called));

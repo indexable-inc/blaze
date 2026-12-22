@@ -428,6 +428,7 @@ pub const Gap = error{
     UnsupportedMacroInputToken,
     UnsupportedMacroName,
     UnsupportedNativeFlag,
+    UnsupportedNativeTarget,
     UnsupportedPackageTarget,
     UnsupportedPatch,
     UnsupportedPatchRegistry,
