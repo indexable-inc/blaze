@@ -15,7 +15,7 @@ const Target = abi.Target;
 const A = std.mem.Allocator;
 const t = std.testing;
 
-const Kind = enum { u8, i8, u16, i16, u32, i32, u64, i64, u128, f16, f32, f64, f128, Bytes, Small, Singles, Words, Doubles, WordDouble, DoubleWord, Large, Huge, Lone, Three, Plane, Trio, Rect, Nested, Odd, Twelve, Mixed, Wide, Floats };
+const Kind = enum { u8, i8, u16, i16, u32, i32, u64, i64, u128, f16, f32, f64, f128, Bytes, Small, Singles, Words, Doubles, WordDouble, DoubleWord, Large, Huge, Lone, Three, Plane, Trio, Rect, Nested, Odd, Twelve, Mixed, Slice, Wide, Floats, Empty };
 
 const Bytes = extern struct { a: u8, b: u8 };
 const Small = extern struct { a: u8, b: u32 };
@@ -36,6 +36,9 @@ const Odd = extern struct { a: [3]u8 };
 const Twelve = extern struct { a: [3]u32 };
 const Mixed = extern struct { a: f32, b: u32, c: Lone };
 const Wide = extern struct { a: u128 };
+/// `&[u8]` on our side.
+const Slice = extern struct { a: u64, b: u64 };
+const Empty = extern struct {};
 const Huge = extern struct { a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64 };
 
 fn Zig(comptime kind: Kind) type {
@@ -67,10 +70,11 @@ fn all(comptime kind: Kind) Signature {
 // Every kind fills all registers and spills. The rest mix classes so that one bank runs out first.
 const signatures = blk: {
     // On arm64 Zig 0.17.1 passes an array of floats in integer registers, and aligns a record of a u128 to 8 on
-    // the stack. Clang does as the rows below say, so those two kinds are only there.
+    // the stack. Clang does as the rows below say, so those kinds are only there, as is
+    // the empty record, which win64 refuses.
     const every = std.enums.values(Kind);
-    const kinds = every[0 .. every.len - 2];
-    std.debug.assert(every[kinds.len] == .Wide and every[kinds.len + 1] == .Floats);
+    const kinds = every[0 .. every.len - 3];
+    std.debug.assert(every[kinds.len] == .Wide and every[kinds.len + 1] == .Floats and every[kinds.len + 2] == .Empty);
     var out: [kinds.len + 24]Signature = undefined;
     for (kinds, out[0..kinds.len]) |kind, *s| s.* = all(kind);
     var state: u32 = 0x1221;
@@ -148,6 +152,7 @@ const Types = struct {
         return term;
     }
     fn of(self: *Types, comptime kind: Kind) !ty.Ty {
+        if (kind == .Slice) return self.ts.make(.{ .ref = .{ .region = .re_erased, .ty = try self.ts.make(.{ .slice = .{ .elem = .prim(.u8) } }), .mutability = .not } });
         return self.zig(Zig(kind), @as(u32, 100) + 100 * @as(u32, @backingInt(kind)));
     }
     /// `def` and the numbers after it name the record and the records in it.
@@ -318,7 +323,10 @@ fn describe(a: A, ts: ty.Types, table: *const Table, target: Target, args: []con
         if (i != 0) try w.writeByte(' ');
         var gp = cursor.gp;
         var fp = if (positional) cursor.gp else cursor.fp;
-        switch (try cursor.next(ts, table, arg)) {
+        switch (cursor.next(ts, table, arg) catch |err| {
+            try w.writeAll(@errorName(err));
+            continue;
+        }) {
             .registers => |r| {
                 gp += @intFromBool(r.pad);
                 for (r.types[0..r.len], 0..) |part, k| {
@@ -411,6 +419,13 @@ test "rust.code convention rows place arguments and results as their documents s
             .sysv = "g0+g1 g2+g3 g4+g5 [0:16] [16:8] [32:16]",
             .win64 = "*g0 *g1 *g2 *g3 [0:8] *[8]",
         }) },
+        // As rustc 1.102 passes them.
+        .{ .args = &.{ .i32, .Slice, .Empty, .u64, .u64, .u64, .Slice, .i32, .Slice }, .expected = .init(.{
+            .apple_arm64 = "g0 g1+g2  g3 g4 g5 g6+g7 [0:4] [8:16]",
+            .aapcs64 = "g0 g1+g2  g3 g4 g5 g6+g7 [0:4] [8:16]",
+            .sysv = "g0 g1+g2  g3 g4 g5 [0:16] [16:4] [24:16]",
+            .win64 = "g0 *g1 GapCEmptyArgument g2 g3 [0:8] *[8] [16:4] *[24]",
+        }) },
         .{ .args = &.{ .u64, .i32, .f64, .i64 }, .named = 1, .expected = .init(.{
             .apple_arm64 = "g0 [0:4] [8:8] [16:8]",
             .aapcs64 = "g0 g1 v0 g2",
@@ -436,6 +451,8 @@ test "rust.code convention rows place arguments and results as their documents s
         .{ .Small, "u64 u64 u64 u64" },
         .{ .Singles, "pair_ff pair_ff f64 u64" },
         .{ .Words, "pair64 pair64 pair64 *u64" },
+        .{ .Slice, "pair64 pair64 pair64 *u64" },
+        .{ .Empty, "void void void void" },
         .{ .Doubles, "pair_ff pair_ff pair_ff *u64" },
         .{ .WordDouble, "pair64 pair64 pair_if *u64" },
         .{ .DoubleWord, "pair64 pair64 pair_fi *u64" },

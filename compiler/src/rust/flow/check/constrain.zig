@@ -767,16 +767,20 @@ pub fn Constraints(comptime Q: type) type {
             }
             return fold.open(s.ts, t, try s.ts.list(args));
         }
+        /// For a type of the body: a projection in it that named the binder has a value only now.
+        fn unbind(s: *S, t: T, regions: u32, how: Opening) !T {
+            return if (regions == 0) t else s.land(try s.open(t, regions, how), .unknown);
+        }
         /// `from` serves wherever `to` is called.
         fn function(s: *S, from: @FieldType(ty.Kind, "fn_ptr"), to: @FieldType(ty.Kind, "fn_ptr"), x: T, y: T, depth: usize) !void {
-            const wanted = s.ts.items(s.ts.get(try s.open(to.sig, to.regions, .every)).sig.tys);
-            const given = s.ts.items(s.ts.get(try s.open(from.sig, from.regions, .fresh)).sig.tys);
+            const wanted = s.ts.items(s.ts.get(try s.unbind(to.sig, to.regions, .every)).sig.tys);
+            const given = s.ts.items(s.ts.get(try s.unbind(from.sig, from.regions, .fresh)).sig.tys);
             if (wanted.len != given.len) return s.differ(x, y);
             for (given, wanted, 1..) |a, b, i| try s.relate(a.term(), b.term(), if (i == given.len) .co else .contra, depth);
         }
         fn object(s: *S, from: @FieldType(ty.Kind, "dynamic"), to: @FieldType(ty.Kind, "dynamic"), x: T, y: T, depth: usize) !void {
-            const wanted = try s.open(to.preds, to.regions, .every);
-            const given = try s.open(from.preds, from.regions, .fresh);
+            const wanted = try s.unbind(to.preds, to.regions, .every);
+            const given = try s.unbind(from.preds, from.regions, .fresh);
             try s.lists(given, wanted, .exact, x, y, depth);
         }
 
@@ -922,7 +926,7 @@ pub fn Constraints(comptime Q: type) type {
             for (preds) |p| try set.put(s.a, p, {});
             var i: usize = 0;
             while (i < set.count()) : (i += 1) {
-                if (i == 1024) return error.GapBoundCount;
+                if (i == evidence.long and try evidence.endless(s.a, s.ts, s.q, preds)) return error.BoundOverflow;
                 const p = set.keys()[i];
                 const k = s.ts.get(p);
                 const def = switch (k) {
@@ -1095,13 +1099,52 @@ pub fn Constraints(comptime Q: type) type {
                 try s.lose(&.{args});
                 return null;
             }
-            const params = try s.land(erased, .fresh);
             const imp = try s.q.impl(inst.def);
+            const params = try s.meet(imp.trait.?.args, args, erased);
             const header = try s.land(try fold.subst(s.ts, imp.trait.?.args, params), .unknown);
             try s.lists(header, args, .exact, header, args, 0);
             if (s.paid) |paid| try paid.put(s.a, .{ .def = inst.def, .need = .header, .args = try s.erase(params) }, {});
             try s.demand(inst.def, params, depth + 1);
             return .{ .def = inst.def, .args = params };
+        }
+
+        /// The arguments of an impl whose header is `header` and has to be `args`. What the header names
+        /// is the goal's own type and no copy of it: under new lifetimes each goal below would be
+        /// another one, and the proof of a nested type grows by a factor for each level.
+        fn meet(s: *S, header: T, args: T, erased: T) !T {
+            const params = try s.a.dupe(Arg, s.ts.items(erased));
+            const met = try s.a.alloc(bool, params.len);
+            @memset(met, false);
+            try s.match(header, args, params, met);
+            for (params, met) |*arg, done| if (!done) {
+                arg.* = .of(arg.sort, try s.land(arg.term(), .fresh));
+            };
+            return s.ts.list(params);
+        }
+        fn match(s: *S, header: T, t: T, params: []Arg, met: []bool) anyerror!void {
+            if (!s.ts.flags(header).has_param) return;
+            const k = s.ts.get(t);
+            switch (s.ts.get(header)) {
+                inline .param, .re_param, .ct_param => |v| if (!met[v.index] and s.ts.flags(t).outer == 0 and try s.erase(t) == params[v.index].term()) {
+                    params[v.index] = .of(params[v.index].sort, t);
+                    met[v.index] = true;
+                },
+                .ref => |v| if (k == .ref) {
+                    try s.match(v.region, k.ref.region, params, met);
+                    try s.match(v.ty, k.ref.ty, params, met);
+                },
+                .ptr => |v| if (k == .ptr) try s.match(v.ty, k.ptr.ty, params, met),
+                .slice => |v| if (k == .slice) try s.match(v.elem, k.slice.elem, params, met),
+                .array => |v| if (k == .array) {
+                    try s.match(v.elem, k.array.elem, params, met);
+                    try s.match(v.len, k.array.len, params, met);
+                },
+                .tuple => |v| if (k == .tuple) try s.match(v.elems, k.tuple.elems, params, met),
+                .adt => |v| if (k == .adt and v.def == k.adt.def) try s.match(v.args, k.adt.args, params, met),
+                .list => |list| if (k == .list and k.list.len == list.len) for (list, k.list) |x, y| try s.match(x.term(), y.term(), params, met),
+                // The rest meets a copy, which `lists` relates.
+                else => {},
+            }
         }
 
         /// The solver may have found an impl for what the owner's bounds say too.
@@ -1223,9 +1266,20 @@ pub fn Constraints(comptime Q: type) type {
                 .alias, .dynamic => switch (try s.find(try s.own(self), .is_trait, tr, erased)) {
                     .one => |p| {
                         try s.equate(s.ts.get(p).is_trait.args, args);
-                        // An object is an implementor too: it owes what `trait P: 'a` asks of one.
-                        if (s.ts.tag(self) == .dynamic) for (try s.q.superPredicates(tr)) |sup|
-                            if (s.ts.tag(sup) == .outlives_ty) try s.prove(try fold.subst(s.ts, sup, args), depth + 1);
+                        // An object is an implementor too: it owes what `trait P: 'a` and `type I: 'a` ask of one.
+                        if (s.ts.tag(self) == .dynamic) {
+                            for (try s.q.superPredicates(tr)) |sup| switch (s.ts.tag(sup)) {
+                                .outlives_ty, .is_trait => try s.prove(try fold.subst(s.ts, sup, args), depth + 1),
+                                else => {},
+                            };
+                            for (s.ts.items(s.ts.get(self).dynamic.preds)) |entry| {
+                                if (s.ts.tag(entry.term()) != .exists_projection) continue;
+                                const item = s.ts.get(entry.term()).exists_projection.def;
+                                if (s.q.parent(item) != tr) continue;
+                                for (try s.q.itemBounds(item)) |bound|
+                                    if (s.ts.tag(bound) == .outlives_ty) try s.prove(try fold.subst(s.ts, bound, args), depth + 1);
+                            }
+                        }
                         return;
                     },
                     .several => return s.lose(&.{args}),
@@ -1396,6 +1450,8 @@ pub fn Constraints(comptime Q: type) type {
             const r = solver.normalize(&after) catch |err| if (err == error.OutOfMemory) return err else return t;
             if (r.status != .yes or after == before or s.ts.flags(after).has_infer) return t;
             const out = try s.land(after, .fresh);
+            // The metadata of a thin pointer is `()`, whatever the lifetimes in its pointee.
+            if ((try s.all(out)).len == 0) return out;
             // The language's own answer relates nothing but these.
             const mixed = try s.node();
             for ([_]T{ out, args }) |x| try s.tie(x, mixed);
@@ -1414,7 +1470,7 @@ pub fn Constraints(comptime Q: type) type {
         fn callable(s: *S, t: T, use: Use, depth: usize) anyerror!?Sig {
             var hides_all = false;
             const terms = switch (s.ts.get(t)) {
-                .fn_ptr => |v| s.ts.get(try s.open(v.sig, v.regions, .fresh)).sig.tys,
+                .fn_ptr => |v| s.ts.get(try s.unbind(v.sig, v.regions, .fresh)).sig.tys,
                 .fn_def => |v| blk: {
                     try s.demand(v.def, v.args, depth);
                     const sig = try s.q.signature(v.def);
@@ -1709,7 +1765,7 @@ pub fn Constraints(comptime Q: type) type {
                 .reify_fn, .unsafe_fn, .closure_fn => {
                     const to = s.ts.get(into);
                     if (to != .fn_ptr) return s.lose(&.{ from, into });
-                    const wanted = s.ts.items(s.ts.get(try s.open(to.fn_ptr.sig, to.fn_ptr.regions, .every)).sig.tys);
+                    const wanted = s.ts.items(s.ts.get(try s.unbind(to.fn_ptr.sig, to.fn_ptr.regions, .every)).sig.tys);
                     const sig = try s.callable(from, .proven, 0) orelse return s.lose(&.{ from, into });
                     if (wanted.len != sig.inputs.len + 1) return s.lose(&.{ from, into });
                     for (sig.inputs, wanted[0..sig.inputs.len]) |x, y| try s.sub(y.term(), x.term());

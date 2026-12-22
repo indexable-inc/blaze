@@ -1,5 +1,6 @@
 //! Lexical names are temporary. Only the places that introduce and use them survive.
 const std = @import("std");
+const nesting = @import("../nesting.zig");
 const IdMap = @import("../map.zig").Map;
 const ids = @import("../ids.zig");
 const tree = @import("../syntax/tree.zig");
@@ -55,6 +56,8 @@ pub const Walk = struct {
     regions: std.ArrayList(Region) = .empty,
     pending: std.ArrayList(Pending) = .empty,
     phase: enum { bounds, input, projection, output, body } = .body,
+    /// What `impl Trait` is outside a signature's own types: its own type, one more parameter, or not allowed.
+    impls: enum { opaque_, parameter, refused } = .opaque_,
     barrier: u32 = 0,
     depth: u32 = 0,
     recursion: u32 = 0,
@@ -411,7 +414,8 @@ pub const Walk = struct {
         defer w.at = prev;
         w.at.node = n;
         if (!w.c.active(w.at)) return;
-        if (w.recursion >= 512) return w.c.fault(w.at, .recursion_limit, "lexical scopes");
+        // One parser level is up to four of these. A type 128 deep is written by build scripts (typenum).
+        if (w.recursion >= nesting.limit) return w.c.fault(w.at, .gap, "deep nesting");
         w.recursion += 1;
         defer w.recursion -= 1;
         const t = w.ast();
@@ -426,7 +430,7 @@ pub const Walk = struct {
         switch (node) {
             // A block with items has its own traits in scope. Elsewhere the
             // body's owner says which ones are.
-            .expr_method, .expr_path => {
+            .expr_method, .expr_path, .pat_path => {
                 const row = w.c.row(w.owner);
                 if (row.kind == .module and row.name == .empty and w.c.owners.get(w.at) == null)
                     try w.c.owners.put(w.c.a, w.at, t.rows.len, w.owner);
@@ -441,11 +445,13 @@ pub const Walk = struct {
             },
             .ty_impl => {
                 // `impl A<T = impl B>` in an argument declares two parameters of the function, not one inside the other.
-                if (w.phase == .input) while (w.enclosing) |e| {
+                const parameter = w.phase == .input or w.impls == .parameter;
+                if (parameter) while (w.enclosing) |e| {
                     if (w.c.row(e).kind != .param_impl) break;
                     w.enclosing = w.c.row(e).parent;
                 };
-                w.enclosing = try w.nested(n, if (w.phase == .input) .param_impl else .opaque_type);
+                // Without a row, lowering the type refuses it.
+                if (w.impls != .refused) w.enclosing = try w.nested(n, if (parameter) .param_impl else .opaque_type);
             },
             .block => |x| switch (x.kind) {
                 .plain, .unsafe_, .try_ => {},
@@ -502,12 +508,24 @@ pub const Walk = struct {
             },
             .variant => |p| try w.constant(p.discriminant, .argument),
             .generics => |p| {
+                const outer_impls = w.impls;
+                defer w.impls = outer_impls;
+                w.impls = .refused;
                 try w.many(p.params);
                 try w.many(p.where_);
             },
             .param_lifetime => |p| try w.many(p.bounds),
             .param_type => |p| {
-                try w.many(p.bounds);
+                {
+                    // `fn f<I: Iterator<Item = impl A>>` and `impl<I: Iterator<Item = impl A>>` declare a parameter too.
+                    const outer_impls = w.impls;
+                    defer w.impls = outer_impls;
+                    switch (w.c.row(w.owner).kind) {
+                        .fn_, .assoc_fn, .impl => w.impls = .parameter,
+                        else => {},
+                    }
+                    try w.many(p.bounds);
+                }
                 try w.default(n, p.default);
             },
             .param_const => |p| {
@@ -553,6 +571,9 @@ pub const Walk = struct {
                 try w.path(arg, if (w.c.candidate(w.owner, name, .types) != null) .types else .values);
             },
             .paren_args => |p| {
+                const outer_impls = w.impls;
+                defer w.impls = outer_impls;
+                if (w.impls == .parameter) w.impls = .refused;
                 try w.many(p.inputs);
                 try w.visit(p.output);
             },

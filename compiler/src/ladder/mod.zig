@@ -125,7 +125,10 @@ fn faultAt(a: Allocator, kind: []const u8, src: []const u8, offset: u32) !Fault 
 
 const Cluster = struct { kind: []const u8, files: u32 = 0, crates: u32 = 0, sole: u32 = 0, last: u32 = std.math.maxInt(u32), path: []const u8, fault: Fault };
 
-pub const Options = struct { rung: Rung = .syntax, top: usize = 25, failures: bool = false, all_files: bool = false, jobs: u32 = 0, oracle: bool = false, unlocked: bool = false, twice: bool = false, names_root: ?[]const u8 = null, only: ?[]const u8 = null };
+/// The system that crates are scored for when nothing else is said.
+pub const here = (@import("../rust/package/mod.zig").Options{}).target;
+
+pub const Options = struct { rung: Rung = .syntax, top: usize = 25, failures: bool = false, all_files: bool = false, jobs: u32 = 0, oracle: bool = false, unlocked: bool = false, twice: bool = false, names_root: ?[]const u8 = null, target: []const u8 = here, only: ?[]const u8 = null };
 
 pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u8 {
     if (args.len != 0 and std.mem.eql(u8, args[0], "--reduce")) return @import("reduce.zig").command(a, io, args[1..], w);
@@ -199,6 +202,9 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
             opts.names_root = arg["--names-root=".len..];
         } else if (std.mem.startsWith(u8, arg, "--only=")) {
             opts.only = arg["--only=".len..];
+        } else if (std.mem.startsWith(u8, arg, "--target=")) {
+            opts.target = arg["--target=".len..];
+            _ = try @import("../rust/package/cfg.zig").flags(opts.target, .target);
         } else if (std.mem.eql(u8, arg, "--twice")) {
             opts.twice = true;
         } else if (std.mem.eql(u8, arg, "--oracle")) {
@@ -220,7 +226,7 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
     opts.top = top orelse opts.top;
     if (opts.twice and (score or opts.rung != .code)) return error.TwiceNeedsRungCode;
     // Only score.zig passes this, to a process of its own.
-    if (part) |dir| return @import("names.zig").work(a, io, if (roots.items.len == 1) roots.items[0] else return error.ExpectedOneCorpus, dir, opts.jobs, part_stage);
+    if (part) |dir| return @import("names.zig").work(a, io, if (roots.items.len == 1) roots.items[0] else return error.ExpectedOneCorpus, dir, opts.jobs, part_stage, opts.target);
     if (blockers) {
         if (score or !explicit_rung or roots.items.len != 1) return error.ExpectedOneLedgerAndRung;
         return @import("blockers.zig").run(a, io, roots.items[0], opts.rung, top orelse 3, w);
@@ -284,7 +290,7 @@ pub fn run(a: Allocator, io: Io, roots: []const []const u8, opts: Options, w: *I
     if (opts.rung == .code or opts.rung == .run) return @import("code.zig").run(a, io, roots, opts, w);
     if (opts.rung == .bodies) return @import("bodies.zig").run(a, io, roots, opts, w);
     if (opts.rung == .flow) return @import("flow.zig").run(a, io, roots, opts, w);
-    if (opts.rung == .names) return @import("names.zig").run(a, io, roots, opts.top, opts.names_root, opts.jobs, opts.unlocked, opts.failures, w);
+    if (opts.rung == .names) return @import("names.zig").run(a, io, roots, opts.top, opts.names_root, opts.jobs, opts.unlocked, opts.target, opts.failures, w);
     if (opts.rung == .items) {
         if (opts.oracle) {
             if (roots.len != 1) return error.ExpectedOneCorpus;

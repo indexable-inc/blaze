@@ -1,5 +1,5 @@
 //! Which registers the bytes of a C record travel in. Only the scalars at each offset count, however
-//! deep records, arrays and unions nest around them.
+//! deep records, arrays, unions and enums nest around them.
 const std = @import("std");
 const ty = @import("../types/ty.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
@@ -61,7 +61,12 @@ const Shape = struct {
                     for (rec.fields, rec.info.offsets) |field, offset| try s.walk(field, at + offset);
                 } else if (rec.number() != null) {
                     s.leaf(at, info.size, info.alignment, null);
-                } else try s.walk(try abi.wrapped(s.ts, s.table, rec) orelse return error.GapCEnum, at);
+                } else if (try abi.wrapped(s.ts, s.table, rec)) |field| try s.walk(field, at) else {
+                    // Every variant counts at once, as the members of a union do.
+                    const e = rec.enumeration.?;
+                    if (e.tagBytes()) |tag| s.leaf(at + tag.offset, tag.size, tag.size, null);
+                    for (e.variants, e.info.variants) |fields, variant| for (fields, variant.offsets) |field, offset| try s.walk(field, at + offset);
+                }
             },
             .prim => |p| {
                 if (p == .f16 or p == .f128) return error.GapCAggregate;

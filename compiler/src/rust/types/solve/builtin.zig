@@ -318,6 +318,11 @@ fn structural(s: anytype, req: Requirement, k: ty.Kind) anyerror!?Result {
         .alias => |a| {
             if (a.kind != .opaque_) return null;
             const args = try query.front(s.q, s.ts, a.def, a.args);
+            const owner = query.definer(s.q, a.def) orelse return error.MissingOpaqueParent;
+            if (s.q.parent(owner)) |p| if (s.q.kind(p) == .trait) {
+                const value = @import("../hidden.zig").find(s, owner, a.def, args) catch |err| return if (err == error.AmbiguousImpl) maybe else err;
+                return try req.prove(s, try s.asCompared(value orelse return null));
+            };
             return try req.prove(s, try s.asCompared(try fold.subst(s.ts, try s.q.revealed(a.def), args)));
         },
         .dynamic, .foreign, .param, .placeholder => return null,
