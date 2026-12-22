@@ -643,7 +643,7 @@ pub fn Database(comptime Names: type) type {
 
             pub fn anonymous(q: *Q, d: Def) Error!ty.Ty {
                 switch (q.column(d, .const_context)) {
-                    .array_length => return .prim(.usize),
+                    .array_length, .repeat_count => return .prim(.usize),
                     .condition => return .prim(.bool),
                     .inline_body => if (try @import("inline_const.zig").inlineConstant(q, d)) |result| return result,
                     .parameter => |parameter_def| {
