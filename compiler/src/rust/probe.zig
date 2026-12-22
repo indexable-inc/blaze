@@ -463,7 +463,7 @@ fn assembly(mem: A, q: anytype, root: *const names.Crate, h: *const body.hir.Bod
         if (node != .asm_) continue;
         const reason = try refusal(mem, root, node.asm_, triple) orelse continue;
         const real = certain and !node.asm_.options.att_syntax and try foreign(triple, reason.name);
-        try verdict.note(real, try std.fmt.allocPrint(mem, "GapProbeAssembly {s}: {s}", .{ reason.why, reason.name }), h.owner, origin.place, @backingInt(origin.token));
+        try verdict.note(real, try std.fmt.allocPrint(mem, "{s} {s}: {s}", .{ if (real) "no instruction of this processor" else "GapProbeAssembly", reason.why, reason.name }), h.owner, origin.place, @backingInt(origin.token));
     }
 }
 
