@@ -255,6 +255,8 @@ fn Analysis(comptime Q: type) type {
         /// Some place names one element or a part of a slice, which `paths` does not tell apart.
         parts: bool = false,
         loans: std.ArrayList(Loan) = .empty,
+        /// The locals that some loan is of. No path below another local can meet a loan.
+        lent: std.DynamicBitSetUnmanaged = .{},
         /// A construct that this file cannot follow once there is a loan.
         refusal: ?anyerror = null,
         edges: std.ArrayList(Edge) = .empty,
@@ -365,6 +367,10 @@ fn Analysis(comptime Q: type) type {
         /// The path of a place. Reads its indices on the way.
         fn path(s: *S, p: g.Place) !u32 {
             var at: u32 = @backingInt(p.local);
+            if (!s.lent.isSet(at)) {
+                for (s.b.projection(p)) |x| if (x == .index) try s.event(.of(x.index), .read);
+                return at;
+            }
             var t = s.shapes.local(p.local);
             // The fields of a union share their memory, so its path stands for all below it.
             var all = false;
@@ -418,6 +424,7 @@ fn Analysis(comptime Q: type) type {
         /// The place gets a new value, so what was borrowed through the old one is free.
         fn replace(s: *S, p: g.Place) !void {
             try s.touch(p, .write);
+            if (!s.lent.isSet(@backingInt(p.local))) return;
             var t = s.shapes.local(p.local);
             for (s.b.projection(p)) |x| {
                 switch (x) {
@@ -441,6 +448,37 @@ fn Analysis(comptime Q: type) type {
             s.refusal = s.refusal orelse e;
         }
 
+        /// Null when a borrow of `p` needs no loan, else whether a union hides the reference that it goes through.
+        fn lends(s: *S, p: g.Place) !?bool {
+            var t = s.shapes.local(p.local);
+            var shared = false;
+            var hidden = false;
+            for (s.b.projection(p)) |x| {
+                if (x == .field and try s.overlay(t)) shared = true;
+                // Its path would stop at the union, where a write to the reference is not told apart.
+                if (x == .deref and shared) hidden = true;
+                // Below a shared reference nothing can change, and nobody checks a raw pointer.
+                if (x == .deref) switch (s.ts.get(t)) {
+                    .ref => |v| if (v.mutability == .not) return null,
+                    .ptr => return null,
+                    else => {},
+                };
+                t = try s.shapes.step(t, x);
+            }
+            return hidden;
+        }
+        fn lend(s: *S) !bool {
+            s.lent = try .initEmpty(s.a, s.b.locals.len);
+            var any = false;
+            for (s.b.statements) |st| if (st == .assign and st.assign.value == .ref) {
+                const p = st.assign.value.ref.place;
+                if (s.lent.isSet(@backingInt(p.local)) or try s.lends(p) == null) continue;
+                s.lent.set(@backingInt(p.local));
+                any = true;
+            };
+            return any;
+        }
+
         fn borrow(s: *S, at: usize, dest: g.Place, kind: g.BorrowKind, p: g.Place) !void {
             const to = try s.path(p);
             switch (kind) {
@@ -450,23 +488,7 @@ fn Analysis(comptime Q: type) type {
                 .two_phase => _ = try s.append(p, .reserve, to),
                 .mutable, .unique_capture => _ = try s.append(p, .exclusive, to),
             }
-            // Below a shared reference nothing can change, and nobody checks a raw pointer.
-            var t = s.shapes.local(p.local);
-            var free = false;
-            var shared = false;
-            var hidden = false;
-            for (s.b.projection(p)) |x| {
-                if (x == .field and try s.overlay(t)) shared = true;
-                // Its path would stop at the union, where a write to the reference is not told apart.
-                if (x == .deref and shared) hidden = true;
-                if (x == .deref) switch (s.ts.get(t)) {
-                    .ref => |v| free = v.mutability == .not,
-                    .ptr => free = true,
-                    else => {},
-                };
-                if (free) return;
-                t = try s.shapes.step(t, x);
-            }
+            const hidden = try s.lends(p) orelse return;
             if (hidden) s.refuse(error.GapUnionReborrow);
             const id: u32 = @intCast(s.loans.items.len);
             const first = &s.reserved[@backingInt(dest.local)];
@@ -1609,8 +1631,7 @@ fn Analysis(comptime Q: type) type {
             }
         }
 
-        fn run(s: *S) !Proof {
-            try s.c.run();
+        fn trace(s: *S) !void {
             s.reserved = try s.a.alloc(u32, s.b.locals.len);
             @memset(s.reserved, none);
             for (s.b.locals) |_| try s.steps.append(s.a, .{ .parent = none });
@@ -1627,6 +1648,11 @@ fn Analysis(comptime Q: type) type {
             }
             try s.ends();
             try s.layout();
+        }
+
+        fn run(s: *S) !Proof {
+            try s.c.run();
+            if (try s.lend()) try s.trace();
             s.sized = s.c.seal();
             try s.prepare();
             try s.promises();
