@@ -125,6 +125,9 @@ pub const Failure = struct {
 
 pub const Record = struct {
     needs: []const Need,
+    /// The most goals that were open at once while this was made, at `recursion.default`. What the lane knew already
+    /// is not in it, so two that are equal can differ here.
+    deepest: usize = 0,
     result: union(enum) {
         /// Null where nobody keeps code.
         code: ?Code,
@@ -334,7 +337,7 @@ pub const Variant = struct {
             }
             break :new slot.value_ptr.*;
         };
-        if (std.debug.runtime_safety) std.debug.assert(known.result == .private or record.result == .private or deep(known.*, record.*));
+        if (std.debug.runtime_safety) std.debug.assert(known.result == .private or record.result == .private or (deep(known.needs, record.needs) and deep(known.result, record.result)));
         return known;
     }
 
@@ -380,6 +383,7 @@ pub const Lane = struct {
         l.scratch = .init(backing);
         l.worker = db.worker(db.a, try db.memo.join());
         l.worker.query_scratch = backing;
+        l.worker.program_limit = @import("../recursion.zig").default;
         try l.start();
     }
 
@@ -417,6 +421,7 @@ pub const Lane = struct {
         l.asks.list.clearRetainingCapacity();
         l.asks.roots.clearRetainingCapacity();
         q.faults.clearRetainingCapacity();
+        q.deepest = 0;
         l.out.fault = null;
         l.out.step = null;
         l.out.member = "";
@@ -439,7 +444,7 @@ pub const Lane = struct {
         };
         if (failure) |err| if (err == error.OutOfMemory) return error.OutOfMemory;
         var w: Writer = .{ .a = l.scratch.allocator(), .queue = queue };
-        const record: Record = if (queue.outside) private else blk: {
+        var record: Record = if (queue.outside) private else blk: {
             w.collect(&l.asks) catch |err| if (err == error.OutsideRecord) break :blk private else return err;
             if (failure) |err| break :blk .{ .needs = w.needs.items, .result = .{ .failed = .{
                 .err = err,
@@ -454,6 +459,7 @@ pub const Lane = struct {
             const written = w.code(done.id, done.function) catch |err| if (err == error.OutsideRecord) break :blk private else return err;
             break :blk .{ .needs = w.needs.items, .result = .{ .code = written } };
         };
+        record.deepest = q.deepest;
         // An impl for a type that is refused could be one for any type. So a program can fail because of a crate that
         // the next one lacks, and nothing in the record names it.
         const own = l.variant.db == null and (record.result == .failed or !reaches(l.queue.ts.global, record));

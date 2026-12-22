@@ -63,9 +63,7 @@ pub const Tokens = struct {
                 .all => |x| x,
                 .few => return w,
             };
-            var made: Sparse(ids.Symbol).Builder = try .init(a, all.len, all.len - std.mem.countScalar(ids.Symbol, all, .empty));
-            for (all, 0..) |x, i| if (x != .empty) made.put(@intCast(i), x);
-            return .{ .few = .{ .len = @intCast(all.len), .words = made.finish() } };
+            return .{ .few = .{ .len = @intCast(all.len), .words = try .of(a, all, .empty) } };
         }
     };
 

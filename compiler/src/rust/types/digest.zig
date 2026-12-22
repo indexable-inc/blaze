@@ -7,14 +7,13 @@ const ids = @import("../ids.zig");
 const IdMap = @import("../map.zig").Map;
 const Term = ty.Term;
 const Def = ids.Def;
-const Hash = std.crypto.hash.Blake3;
 const Error = error{ OutOfMemory, TypeTooDeep, GapCrateIdentity };
 
 /// Each term is hashed once, from its children's digests, so shared parts cost nothing extra.
 /// `t` has its free lifetimes erased. `q` is the worker of an item query. `names` lives as long as `keep`.
 pub fn of(a: std.mem.Allocator, keep: std.mem.Allocator, ts: ty.Types, q: anytype, names: *Names, t: Term) !u128 {
     try names.fill(a, keep, q.db.crates);
-    var walk: Walk(@TypeOf(q)) = .{ .a = a, .keep = keep, .ts = ts, .q = q, .names = names };
+    var walk: Walk(Strong, Session(@TypeOf(q))) = .{ .a = a, .ts = ts, .text = q.db.symbols, .names = .{ .a = a, .keep = keep, .q = q, .names = names } };
     defer walk.known.deinit(a);
     return walk.term(t);
 }
@@ -70,77 +69,117 @@ fn crates(a: std.mem.Allocator, keep: std.mem.Allocator, all: anytype) ![]const 
 fn crate(a: std.mem.Allocator, all: anytype, known: []?u128, i: usize) error{OutOfMemory}!u128 {
     if (known[i]) |id| return id;
     const options = &all[i].options;
-    var h: Hash = .init(.{});
-    bytes(&h, options.name);
+    var h: Strong = .{};
+    h.bytes(options.name);
     const version = for (options.env) |v| {
         if (std.mem.eql(u8, v.key, "CARGO_PKG_VERSION")) break v.value;
     } else "";
-    bytes(&h, version);
+    h.bytes(version);
     const parts = try a.alloc(u128, @max(options.cfg.features.len, options.deps.len));
     defer a.free(parts);
     for (options.cfg.features, parts[0..options.cfg.features.len]) |feature, *part| {
-        var one: Hash = .init(.{});
-        bytes(&one, feature);
-        part.* = finish(&one);
+        var one: Strong = .{};
+        one.bytes(feature);
+        part.* = one.end();
     }
     set(&h, parts[0..options.cfg.features.len]);
     // Crates depend on earlier ones only, so this ends.
     for (options.deps, parts[0..options.deps.len]) |dep, *part| part.* = try crate(a, all, known, @backingInt(dep.crate.options.id));
     set(&h, parts[0..options.deps.len]);
-    known[i] = finish(&h);
+    known[i] = h.end();
     return known[i].?;
 }
 
 /// The order in which the parts were found does not count.
-fn set(h: *Hash, parts: []u128) void {
+fn set(h: anytype, parts: []u128) void {
     std.mem.sortUnstable(u128, parts, {}, std.sort.asc(u128));
-    word(h, parts.len);
-    for (parts) |part| wide(h, part);
+    h.word(parts.len);
+    for (parts) |part| h.wide(part);
 }
 
-fn finish(h: *Hash) u128 {
-    var out: [16]u8 = undefined;
-    h.final(&out);
-    return std.mem.readInt(u128, &out, .little);
-}
+/// For what a program can see.
+const Strong = struct {
+    hash: std.crypto.hash.Blake3 = .init(.{}),
 
-fn bytes(h: *Hash, text: []const u8) void {
-    word(h, text.len);
-    h.update(text);
-}
+    fn word(h: *Strong, n: u64) void {
+        h.hash.update(dense.one(&std.mem.nativeToLittle(u64, n)));
+    }
+    fn wide(h: *Strong, n: u128) void {
+        h.hash.update(dense.one(&std.mem.nativeToLittle(u128, n)));
+    }
+    fn bytes(h: *Strong, text: []const u8) void {
+        h.word(text.len);
+        h.hash.update(text);
+    }
+    fn end(h: *Strong) u128 {
+        var out: [16]u8 = undefined;
+        h.hash.final(&out);
+        return std.mem.readInt(u128, &out, .little);
+    }
+};
 
-fn wide(h: *Hash, n: u128) void {
-    h.update(dense.one(&std.mem.nativeToLittle(u128, n)));
-}
+/// Several times faster, for what only one machine compares with itself.
+pub const Quick = struct {
+    const Hash = std.crypto.auth.siphash.SipHash128(1, 3);
+    hash: Hash = .init(&@as([16]u8, @splat(0x5b))),
+    held: [32]u64 = undefined,
+    len: usize = 0,
 
-fn word(h: *Hash, n: u64) void {
-    h.update(dense.one(&std.mem.nativeToLittle(u64, n)));
-}
+    pub fn word(h: *Quick, x: u64) void {
+        if (h.len == h.held.len) h.flush();
+        h.held[h.len] = x;
+        h.len += 1;
+    }
+    pub fn wide(h: *Quick, x: u128) void {
+        h.word(@truncate(x));
+        h.word(@truncate(x >> 64));
+    }
+    pub fn bytes(h: *Quick, text: []const u8) void {
+        h.word(text.len);
+        var rest = text;
+        while (rest.len >= 8) : (rest = rest[8..]) h.word(std.mem.readInt(u64, rest[0..8], .little));
+        if (rest.len == 0) return;
+        var last: [8]u8 = @splat(0);
+        @memcpy(last[0..rest.len], rest);
+        h.word(std.mem.readInt(u64, &last, .little));
+    }
+    fn flush(h: *Quick) void {
+        h.hash.update(std.mem.sliceAsBytes(h.held[0..h.len]));
+        h.len = 0;
+    }
+    /// Never zero, which stands for nothing at all.
+    pub fn end(h: *Quick) u128 {
+        h.flush();
+        var out: [16]u8 = undefined;
+        h.hash.final(&out);
+        return @max(1, std.mem.readInt(u128, &out, .little));
+    }
+};
 
-fn Walk(comptime Q: type) type {
+/// Digests of terms, and of whatever holds them. `H` is a hash of this file. `N` names a definition, by `definition`.
+pub fn Walk(comptime H: type, comptime N: type) type {
     return struct {
         a: std.mem.Allocator,
-        keep: std.mem.Allocator,
         ts: ty.Types,
-        q: Q,
-        names: *Names,
+        text: *const @import("../symbols.zig").Symbols,
+        names: N,
         known: IdMap(Term, u128) = .empty,
         depth: u32 = 0,
 
         const Self = @This();
 
-        fn term(s: *Self, t: Term) Error!u128 {
+        pub fn term(s: *Self, t: Term) Error!u128 {
             if (s.known.get(t)) |found| return found;
             if (s.depth == 512) return error.TypeTooDeep;
             s.depth += 1;
             defer s.depth -= 1;
-            var h: Hash = .init(.{});
+            var h: H = .{};
             const kind = s.ts.get(t);
-            word(&h, @backingInt(std.meta.activeTag(kind)));
+            h.word(@backingInt(std.meta.activeTag(kind)));
             switch (kind) {
                 // The traits of an object stand in the order of their numbers in this session.
                 .dynamic => |object| {
-                    word(&h, object.regions);
+                    h.word(object.regions);
                     const preds = s.ts.items(object.preds);
                     const parts = try s.a.alloc(u128, preds.len);
                     defer s.a.free(parts);
@@ -150,34 +189,59 @@ fn Walk(comptime Q: type) type {
                 },
                 inline else => |payload| try s.value(&h, payload),
             }
-            const digest = finish(&h);
+            const digest = h.end();
             try s.known.put(s.a, t, digest);
             return digest;
         }
 
-        fn value(s: *Self, h: *Hash, v: anytype) Error!void {
+        pub fn value(s: *Self, h: *H, v: anytype) Error!void {
             const V = @TypeOf(v);
-            if (V == Term) return wide(h, try s.term(v));
+            if (V == Term) return h.wide(try s.term(v));
             if (V == ty.Arg) {
-                word(h, @backingInt(v.sort));
+                h.word(@backingInt(v.sort));
                 return s.value(h, v.term());
             }
-            if (V == Def) return wide(h, try s.definition(v));
-            if (V == ids.Symbol) return bytes(h, s.q.text(v));
+            if (V == Def) return h.wide(try s.names.definition(v));
+            if (V == ids.Symbol) return h.bytes(s.text.get(v));
             switch (@typeInfo(V)) {
-                .pointer => {
-                    word(h, v.len);
+                .pointer => |info| {
+                    if (info.size == .one) return s.value(h, v.*);
+                    if (info.child == u8) return h.bytes(v);
+                    h.word(v.len);
                     for (v) |x| try s.value(h, x);
                 },
-                .@"struct" => |info| if (info.layout == .@"packed") word(h, @as(info.backing_integer.?, @bitCast(v))) else inline for (comptime std.meta.fieldNames(V)) |name| try s.value(h, @field(v, name)),
-                .@"enum" => word(h, @backingInt(v)),
-                .int => word(h, v),
-                .bool => word(h, @intFromBool(v)),
+                .optional => {
+                    h.word(@intFromBool(v != null));
+                    if (v) |x| try s.value(h, x);
+                },
+                .@"union" => {
+                    h.word(@backingInt(std.meta.activeTag(v)));
+                    switch (v) {
+                        inline else => |x| try s.value(h, x),
+                    }
+                },
+                .@"struct" => |info| if (info.layout == .@"packed") h.word(@as(info.backing_integer.?, @bitCast(v))) else inline for (comptime std.meta.fieldNames(V)) |name| try s.value(h, @field(v, name)),
+                .@"enum" => h.word(@backingInt(v)),
+                .int => h.word(v),
+                .bool => h.word(@intFromBool(v)),
+                .void => {},
                 else => comptime unreachable,
             }
         }
+    };
+}
 
-        fn definition(s: *Self, d: Def) Error!u128 {
+/// Names that hold in every build, by `Names`.
+fn Session(comptime Q: type) type {
+    return struct {
+        a: std.mem.Allocator,
+        keep: std.mem.Allocator,
+        q: Q,
+        names: *Names,
+
+        const Self = @This();
+
+        pub fn definition(s: Self, d: Def) Error!u128 {
             if (s.names.defs.get(d)) |known| return known;
             const parent = s.q.parent(d) orelse {
                 const c = s.names.crates[d.crate];
@@ -185,17 +249,17 @@ fn Walk(comptime Q: type) type {
             };
             const above = try s.definition(parent);
             if (!s.names.counted.contains(parent)) try s.count(parent);
-            var h: Hash = .init(.{});
-            wide(&h, above);
-            word(&h, @backingInt(s.q.kind(d)));
-            bytes(&h, s.q.text(s.q.name(d)));
-            word(&h, s.names.repeats.get(d) orelse 0);
-            const id = finish(&h);
+            var h: Strong = .{};
+            h.wide(above);
+            h.word(@backingInt(s.q.kind(d)));
+            h.bytes(s.q.text(s.q.name(d)));
+            h.word(s.names.repeats.get(d) orelse 0);
+            const id = h.end();
             try s.names.defs.put(s.keep, d, id);
             return id;
         }
 
-        fn count(s: *Self, parent: Def) !void {
+        fn count(s: Self, parent: Def) !void {
             const Key = struct { kind: u32, name: ids.Symbol };
             var found: IdMap(Key, u32) = .empty;
             defer found.deinit(s.a);

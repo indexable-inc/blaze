@@ -42,10 +42,14 @@ const own = std.StaticStringMap(void).initComptime(.{ .{"c"}, .{"m"}, .{"pthread
 
 /// The first import that names a library which is not known here, as one of `kind = "static"`, for which the build
 /// script makes an archive. No image can hold it.
-pub fn unlinked(symbols: anytype) !?Import {
-    for (symbols) |symbol| {
+pub fn unlinked(module: *const @import("../../ir/ssa/mod.zig").Module) !?Import {
+    for (module.extern_syms.items, 0..) |symbol, i| {
         const import = try Import.parse(symbol);
-        if (!import.found()) return import;
+        if (import.found()) continue;
+        // An archive gave it.
+        for (module.definitions.items) |d| {
+            if (d.sym == i) break;
+        } else return import;
     }
     return null;
 }
@@ -100,7 +104,7 @@ pub fn library(a: std.mem.Allocator, q: *Worker, block: ids.Def, target: ?Target
 }
 
 /// Where the library is on the system that runs the program. Null: it is the platform's own.
-fn installed(a: std.mem.Allocator, name: S, framework: bool, target: Target) !?S {
+pub fn installed(a: std.mem.Allocator, name: S, framework: bool, target: Target) !?S {
     switch (target) {
         .apple_arm64 => {
             if (framework) return try std.fmt.allocPrint(a, "/System/Library/Frameworks/{0s}.framework/{0s}", .{name});

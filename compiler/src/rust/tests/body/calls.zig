@@ -27,6 +27,9 @@ test "rust.body inferred receivers and operands wait for the goals that decide t
         .{ "fn f<T:R<u8>>(x:&T)->u8{*x.r()+1}", null },
         .{ "fn f<T:R<u8>>(x:&T)->bool{*x.r()+1}", .mismatched_types },
         .{ "fn f<T:R<L>>(x:&T,y:&L)->bool{*x.r()==*y}", null },
+        // The patterns come before the first guard.
+        .{ "fn f()->u8{match get(&none()){v if v.n()==0=>v.a,L{a}=>a}}", null },
+        .{ "fn f()->u8{match get(&none()){v if v.n()==0=>1,L{a:1}=>1,true=>2,_=>0}}", .mismatched_types },
         // Both operands are open until the statement after the operator.
         .{ "fn f()->u8{let o=none();let n=get(&o)+get(&o);put(&o,1u8);n}", null },
         .{ "fn f()->bool{let o=none();let n=get(&o)==get(&o);put(&o,L{a:0});n}", null },

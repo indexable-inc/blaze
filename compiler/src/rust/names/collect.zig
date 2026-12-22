@@ -188,7 +188,7 @@ pub fn block(c: *Crate, owner: Def, at: Place, list: tree.List, around: *@import
     // A macro can emit another function containing the same invocation.
     // The late queue resets its walk depth at each function.
     const from = written(c, buf);
-    if (from.depth > (c.builtins.attributes.recursion_limit orelse 128)) {
+    if (from.depth > @import("../recursion.zig").ofCrate(c)) {
         try c.fault(at, .recursion_limit, "block item expansion");
         return owner;
     }
@@ -333,7 +333,10 @@ const Walk = struct {
                 try c.inactive.put(c.a, p, {});
                 const x = found orelse return;
                 try w.calls.append(c.work, .{ .snapshot = c.current, .ctx = ctx, .call = x.call });
-                if (x.derives) |places| try w.replaced.append(c.work, .{ .snapshot = c.current, .scope = ctx.scope, .place = p, .places = places, .by = x.call.at });
+                if (x.derives) |places| {
+                    try w.replaced.append(c.work, .{ .snapshot = c.current, .scope = ctx.scope, .place = p, .places = places, .by = x.call.at });
+                    try c.replaced.put(c.a, p, try c.a.dupe(Place, places));
+                }
                 c.current.end += 1;
                 return;
             },
@@ -575,7 +578,7 @@ const Walk = struct {
         const c = w.c;
         const tag = c.ast(p.buffer).tag(p.node);
         const statement_call = w.statement(ctx) and (tag == .stmt_macro or tag == .item_macro_call);
-        if (ctx.macro_depth >= (c.builtins.attributes.recursion_limit orelse 128)) {
+        if (ctx.macro_depth >= @import("../recursion.zig").ofCrate(c)) {
             // The body walk counts the same calls and reports the limit.
             return if (statement_call) {} else c.fault(p, .recursion_limit, "item macro call");
         }
@@ -604,7 +607,7 @@ const Walk = struct {
     fn expanded(w: *Walk, ctx: Context, out: Place) anyerror!void {
         const c = w.c;
         if (c.ast(out.buffer).tag(out.node) != .block) return;
-        if (ctx.macro_depth >= (c.builtins.attributes.recursion_limit orelse 128)) return;
+        if (ctx.macro_depth >= @import("../recursion.zig").ofCrate(c)) return;
         try w.statements(made(c, ctx, out.buffer), out.buffer, c.ast(out.buffer).as(.block, out.node).stmts);
     }
     /// False if the input names a macro that is not known yet.
