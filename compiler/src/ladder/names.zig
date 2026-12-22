@@ -218,7 +218,7 @@ pub const Result = struct {
         self.definitions += c.rows.len;
         for (c.faults()) |fault| {
             if (fault.code == .compile_error) self.compile_error = true;
-            if (lack != null and missesName(fault)) continue;
+            if (lack) |l| if (l.explains(unit, fault)) continue;
             var buffer: [256]u8 = undefined;
             const text = try label(&buffer, fault);
             try self.countAt(keep, text, c, fault.place, @backingInt(fault.token));
@@ -226,7 +226,7 @@ pub const Result = struct {
         }
         // After the rows of the gaps themselves, which show the place to look at.
         if (lack) |l| for (c.faults()) |fault| {
-            if (!missesName(fault)) continue;
+            if (!l.explains(unit, fault)) continue;
             var buffer: [256]u8 = undefined;
             const text = try std.fmt.allocPrint(keep, "blocked by names: {s}", .{if (l.fault) |f| try label(&buffer, f) else no_outputs});
             try self.countAt(keep, text, c, fault.place, @backingInt(fault.token));
@@ -446,7 +446,23 @@ fn wanting(a: A, plan: *const Session.Plan) ![]const bool {
 
 /// Why a crate can miss names: a macro call or an import without a result, or a script without its
 /// output (no `fault`), in the crate itself or else in one that it needs.
-const Lack = struct { unit: usize, crate: S, fault: ?defs.Fault };
+const Lack = struct {
+    unit: usize,
+    crate: S,
+    fault: ?defs.Fault,
+
+    /// Whether `f` of the crate `unit` can be for want of this. A script also gives its own crate variables,
+    /// files, and the cfgs without which it can refuse to build.
+    fn explains(l: Lack, unit: usize, f: defs.Fault) bool {
+        if (missesName(f)) return true;
+        if (l.fault != null or l.unit != unit) return false;
+        return switch (f.code) {
+            .compile_error, .missing_file => true,
+            .gap => std.mem.indexOf(u8, f.text, @errorName(error.UndefinedEnvironmentVariable)) != null,
+            else => false,
+        };
+    }
+};
 
 fn missesName(f: defs.Fault) bool {
     return switch (f.code) {
@@ -856,6 +872,12 @@ test "rust.session directory and explicit workspace select the same dependency c
     try t.expectEqual(1, try runStage(a, t.io, &.{root}, 5, null, 1, false, .names, true, &starved.writer));
     try t.expect(std.mem.indexOf(u8, starved.written(), "blocked by names: gap: build outputs") != null);
     try t.expect(std.mem.indexOf(u8, starved.written(), "blocked by names: unresolved_path") == null);
+    // A script gives its own crate cfgs and variables too.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "extra/src/lib.rs", .data = "#[rustc_builtin_macro(compile_error)] macro_rules! stop {()=>{}} #[rustc_builtin_macro(env)] macro_rules! env {()=>{}} #[cfg(not(made))] stop!(\"no backend\"); const X: &str = env!(\"MADE\");" });
+    var unmade = Io.Writer.Allocating.init(a);
+    errdefer std.debug.print("{s}", .{unmade.written()});
+    try t.expectEqual(1, try runStage(a, t.io, &.{try path.join(a, &.{ root, "extra" })}, 5, null, 1, false, .names, true, &unmade.writer));
+    try t.expect(std.mem.indexOf(u8, unmade.written(), "2 blocked by names: gap: build outputs") != null);
     try tmp.dir.deleteFile(t.io, "extra/build.rs");
     // A macro without output can hold the name that `leaf` or its user does not find. The gap is the cause.
     const made = "#[rustc_builtin_macro(no_such_macro)] macro_rules! make {()=>{}} make!();";
