@@ -3,6 +3,7 @@
 const std = @import("std");
 const ids = @import("../ids.zig");
 const names = @import("../names/crate.zig");
+const defs = @import("../names/defs.zig");
 const Session = @import("../session.zig").Session;
 const ty = @import("../types/ty.zig");
 const body = @import("../body/mod.zig");
@@ -24,9 +25,66 @@ pub const Context = struct {
     cfg: @import("../names/cfg.zig").Set = .{},
 };
 
-/// A rejected probe is a Rust error. Infrastructure failures and missing
-/// language support must escape the caller's feature-detection branch.
-pub const Result = union(enum) { stdout: S, rejected: S };
+/// A rejected probe is a Rust error. A gap is Rust that this front end cannot
+/// judge, and names the item and place: it must never reach the caller's
+/// feature-detection branch. Infrastructure failures are errors.
+pub const Result = union(enum) { stdout: S, rejected: S, gap: S };
+
+/// Collects every fault before answering, since one gap anywhere makes the
+/// real errors beside it doubtful.
+const Verdict = struct {
+    a: A,
+    crates: []const *const names.Crate,
+    root: ids.Crate,
+    gap: ?S = null,
+    rejected: ?S = null,
+
+    /// `real`: the reason is an error that rustc reports too.
+    fn note(v: *Verdict, real: bool, reason: S, d: ids.Def, at: ?defs.Place, token: ?u32) !void {
+        const slot = if (real and d.crate == @backingInt(v.root)) &v.rejected else &v.gap;
+        if (slot.* != null) return;
+        const crate = v.crates[d.crate];
+        const row = crate.row(d);
+        const site = place(crate, at orelse row.place, if (at == null) null else token);
+        slot.* = try std.fmt.allocPrint(v.a, "{s} in {t} {s}::{s} at {s}:{d}: {s}", .{ reason, row.kind, crate.options.name, crate.options.symbols.get(row.name), site.file, site.line, site.text });
+    }
+
+    fn itemFaults(v: *Verdict, faults: anytype) !void {
+        for (faults) |f| try v.note(coded(f.reason), f.reason, f.def, null, null);
+    }
+
+    fn result(v: *const Verdict, a: A) !Result {
+        if (v.gap) |text| return .{ .gap = try a.dupe(u8, text) };
+        if (v.rejected) |text| return .{ .rejected = try a.dupe(u8, text) };
+        return .{ .stdout = "" };
+    }
+};
+
+/// Item queries name a real error by rustc's code and anything else in words.
+fn coded(reason: S) bool {
+    if (reason.len != 5 or reason[0] != 'E') return false;
+    for (reason[1..]) |c| if (!std.ascii.isDigit(c)) return false;
+    return true;
+}
+
+/// The written line behind a place, outside every macro expansion.
+fn place(c: *const names.Crate, start: defs.Place, first: ?u32) struct { file: S, line: usize, text: S } {
+    var p = start;
+    var token = first;
+    while (c.sources()[@backingInt(p.buffer)].from == .call) {
+        p = c.sources()[@backingInt(p.buffer)].from.call;
+        token = null;
+    }
+    const src = &c.sources()[@backingInt(p.buffer)];
+    const bytes = c.data.items[@backingInt(p.buffer)].src;
+    const starts = src.tokens.starts orelse return .{ .file = src.from.file, .line = 0, .text = "" };
+    const index = token orelse if (p.node == .none) 0 else @backingInt(src.tree.token(p.node));
+    if (index >= starts.len or starts[index] > bytes.len) return .{ .file = src.from.file, .line = 0, .text = "" };
+    const at = starts[index];
+    const begin = if (std.mem.findScalarLast(u8, bytes[0..at], '\n')) |j| j + 1 else 0;
+    const end = std.mem.findScalarPos(u8, bytes, at, '\n') orelse bytes.len;
+    return .{ .file = src.from.file, .line = 1 + std.mem.countScalar(u8, bytes[0..at], '\n'), .text = std.mem.trim(u8, bytes[begin..@min(end, begin + 180)], " \t\r") };
+}
 
 fn eql(a: S, b: S) bool {
     return std.mem.eql(u8, a, b);
@@ -113,6 +171,15 @@ fn parse(a: A, args: []const S, ctx: Context) !Options {
     return opts;
 }
 
+/// Recorded from the pinned compiler. The list depends only on the
+/// architecture, and verify.sh compares both files with that compiler.
+fn targetFeatures(triple: S) !S {
+    const arch = triple[0 .. std.mem.findScalar(u8, triple, '-') orelse return error.UnsupportedProbeTarget];
+    if (eql(arch, "aarch64")) return @embedFile("target_features/aarch64.txt");
+    if (eql(arch, "x86_64") or eql(arch, "i686")) return @embedFile("target_features/x86.txt");
+    return error.UnsupportedProbeTarget;
+}
+
 /// Every other request is answered without source or libraries.
 pub fn compiles(args: []const S) bool {
     for (args) |arg| {
@@ -129,6 +196,8 @@ pub fn run(a: A, args: []const S, context: Context) !Result {
         if (!std.fs.path.isAbsolute(root) or std.mem.findAny(u8, root, "\x00\r\n") != null) return error.InvalidProbeSysroot;
         return .{ .stdout = try std.mem.concat(a, u8, &.{ root, "\n" }) };
     }
+    if (args.len == 4 and eql(args[0], "--print") and eql(args[1], "target-features") and eql(args[2], "--target"))
+        return .{ .stdout = try a.dupe(u8, try targetFeatures(args[3])) };
     var show_version = false;
     var verbose = false;
     for (args) |arg| {
@@ -163,8 +232,10 @@ pub fn run(a: A, args: []const S, context: Context) !Result {
         .libraries = context.libraries,
         .cfg = cfg,
     });
-    for (root.faults()) |fault| if (fault.code == .gap) return error.GapProbeNames;
-    if (root.faults().len != 0) return .{ .rejected = @tagName(root.faults()[0].code) };
+    var verdict: Verdict = .{ .a = mem, .crates = session.crates.items, .root = root.options.id };
+    const top = try ids.Def.init(root.options.id, 0);
+    for (root.faults()) |fault| try verdict.note(fault.code != .gap, try std.fmt.allocPrint(mem, "{t} {s}", .{ fault.code, fault.text }), top, fault.place, @backingInt(fault.token));
+    if (root.faults().len != 0) return verdict.result(a);
     var db = try session.queries(1);
     var q = db.worker(mem, 0);
     q.current = root.options.id;
@@ -180,28 +251,48 @@ pub fn run(a: A, args: []const S, context: Context) !Result {
     cache.* = .{};
     for (root.rows.items(.kind), 0..) |kind, i| {
         const d = try ids.Def.init(root.options.id, @intCast(i));
-        try q.answer(d);
-        const output = switch (kind) {
-            .fn_, .assoc_fn => blk: {
-                const sig = try q.signature(d);
-                if (sig.is_async) return error.GapAsyncProbe;
-                const terms = types.items(types.get(sig.sig).sig.tys);
-                break :blk terms[terms.len - 1].term();
-            },
-            .const_, .assoc_const, .static => try q.typeOf(d),
-            .global_asm, .foreign_mod, .foreign_type, .anon_const, .closure => return error.GapProbeDefinition,
-            .module, .struct_, .union_, .enum_, .variant, .constructor, .trait, .trait_alias, .type_alias, .impl, .assoc_type, .field, .param_type, .param_const, .param_lifetime, .opaque_type, .param_impl, .use, .extern_crate, .macro => continue,
+        const faulted = q.faults.items.len;
+        judge(mem, types, &q, cache, root, d, kind, opts.edition, &verdict) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            // The query recorded why. Every other error names a construct.
+            else => if (q.faults.items.len == faulted) try verdict.note(false, @errorName(err), d, null, null),
         };
-        const h = try body.lower(mem, root, d, root.symbols);
-        const typed = try body.checkCached(mem, types, &q, &h, opts.edition, cache);
-        for (typed.faults) |fault| if (fault.code == .gap) return error.GapProbeBody;
-        if (typed.faults.len != 0) return .{ .rejected = @tagName(typed.faults[0].code) };
-        const erased = try @import("../types/mod.zig").fold.erase(types, output);
-        const checked = try flow.runWithItems(mem, types, &q, cache, &h, &typed, erased, opts.edition, true);
-        if (checked == .fault) return .{ .rejected = @tagName(checked.fault.code) };
     }
-    if (q.faults.items.len != 0) return error.GapProbeItem;
-    return .{ .stdout = "" };
+    try verdict.itemFaults(q.faults.items);
+    return verdict.result(a);
+}
+
+fn judge(mem: A, types: ty.Types, q: anytype, cache: *flow.Cache, root: *const names.Crate, d: ids.Def, kind: defs.Kind, edition: ids.Edition, verdict: *Verdict) !void {
+    try q.answer(d);
+    const output = switch (kind) {
+        .fn_, .assoc_fn => blk: {
+            const sig = try q.signature(d);
+            if (sig.is_async) return error.GapAsyncProbe;
+            const terms = types.items(types.get(sig.sig).sig.tys);
+            break :blk terms[terms.len - 1].term();
+        },
+        .const_, .assoc_const, .static => try q.typeOf(d),
+        .global_asm, .foreign_mod, .foreign_type, .anon_const, .closure => return error.GapProbeDefinition,
+        .module, .struct_, .union_, .enum_, .variant, .constructor, .trait, .trait_alias, .type_alias, .impl, .assoc_type, .field, .param_type, .param_const, .param_lifetime, .opaque_type, .param_impl, .use, .extern_crate, .macro => return,
+    };
+    const h = try body.lower(mem, root, d, root.symbols);
+    const typed = try body.checkCached(mem, types, q, &h, edition, cache);
+    // Codes from 60000 are rules of the blaze edition, which no probe selects.
+    for (typed.faults) |fault| {
+        const real = switch (fault.code) {
+            .gap, .other, .wildcard_enum_arm, .write_the_type, .no_such_member => false,
+            else => true,
+        };
+        const word = if (fault.name == .empty) "" else root.symbols.get(fault.name);
+        const reason = try std.fmt.allocPrint(mem, "{t} {s}", .{ fault.code, word });
+        try verdict.note(real, std.mem.trimEnd(u8, reason, " "), d, fault.origin.place, @backingInt(fault.origin.token));
+    }
+    if (typed.faults.len != 0) return;
+    const erased = try @import("../types/mod.zig").fold.erase(types, output);
+    switch (try flow.runWithItems(mem, types, q, cache, &h, &typed, erased, edition, true)) {
+        .body => {},
+        .fault => |fault| try verdict.note(@backingInt(fault.code) < 9000, @tagName(fault.code), d, fault.origin.place, @backingInt(fault.origin.token)),
+    }
 }
 
 test "rust.host compiler probe reports pinned identity and checks stdin through flow" {
@@ -237,6 +328,10 @@ test "rust.host compiler probe reports pinned identity and checks stdin through 
         defer a.free(actual);
         try t.expectEqualStrings(expected, actual);
     };
+    const listed = (try run(a, &.{ "--print", "target-features", "--target", "aarch64-unknown-linux-gnu" }, ctx)).stdout;
+    defer a.free(listed);
+    try t.expect(std.mem.startsWith(u8, listed, "Features supported by rustc for this target:\n    aes "));
+    try t.expectError(error.UnsupportedProbeTarget, run(a, &.{ "--print", "target-features", "--target", "riscv64gc-unknown-linux-gnu" }, ctx));
     const verbose = (try run(a, &.{"-vV"}, ctx)).stdout;
     defer a.free(verbose);
     try t.expect(std.mem.find(u8, verbose, "host: host\n") != null);
@@ -244,10 +339,32 @@ test "rust.host compiler probe reports pinned identity and checks stdin through 
     const args: []const S = &.{ "--crate-name", "p", "--crate-type=lib", "--out-dir", "/out", "--emit=llvm-ir", "--target", "target", "--edition=2021", "-" };
     try t.expect((try run(a, args, ctx)) == .stdout);
     ctx.read = Input.invalid;
-    try t.expect((try run(a, args, ctx)) == .rejected);
+    const refused = (try run(a, args, ctx)).rejected;
+    defer a.free(refused);
     try t.expectError(error.UndeclaredProbeOutput, run(a, &.{ "--out-dir", "/other" }, ctx));
     try t.expectError(error.UnsupportedProbeArgument, run(a, &.{"--version=other"}, ctx));
     try t.expectError(error.InvalidProbeEdition, run(a, &.{"--edition=2050"}, ctx));
+}
+
+test "rust.host a compiler probe with a gap anywhere is never rejected" {
+    const t = std.testing;
+    const Input = struct {
+        fn wrong(_: A, _: S) !S {
+            return "pub fn wrong() -> bool { 42u8 }";
+        }
+        fn both(_: A, _: S) !S {
+            return "pub fn wrong() -> bool { 42u8 }\npub async fn later() {}";
+        }
+    };
+    const args: []const S = &.{ "--crate-type=lib", "--edition=2021", "-" };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ctx = Context{ .host = "host", .target = "target", .out_dir = "/out", .read = Input.wrong };
+    try t.expectEqualStrings("mismatched_types in fn_ probe::wrong at -:1: pub fn wrong() -> bool { 42u8 }", (try run(a, args, ctx)).rejected);
+    ctx.read = Input.both;
+    try t.expectEqualStrings("async opaque definition in fn_ probe::later at -:2: pub async fn later() {}", (try run(a, args, ctx)).gap);
+    try t.expect(coded("E0119") and !coded("incomplete impl index") and !coded("E01") and !coded("Error"));
 }
 
 test "rust.host 3361 status probes select declared files and cfg branches" {
@@ -268,7 +385,9 @@ test "rust.host 3361 status probes select declared files and cfg branches" {
     };
     for (cases) |case| {
         const args: []const S = &.{ case[0], "--edition=2021", "--crate-name=check", "--crate-type=lib", "--cap-lints=allow", "--emit=dep-info,metadata", "--out-dir", "/out/probe", "src/check.rs", "--target", "target" };
-        try t.expectEqual(case[1], (try run(t.allocator, args, ctx)) == .stdout);
+        const answer = try run(t.allocator, args, ctx);
+        defer if (answer == .rejected) t.allocator.free(answer.rejected);
+        try t.expectEqual(case[1], answer == .stdout);
     }
     try t.expectError(error.UndeclaredProbePath, run(t.allocator, &.{ "--crate-type=lib", "src/else.rs" }, ctx));
     try t.expectError(error.UndeclaredProbeOutput, run(t.allocator, &.{"--out-dir=/out/../escaped"}, ctx));

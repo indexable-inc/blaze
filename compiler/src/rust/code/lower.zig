@@ -85,10 +85,12 @@ pub fn lowerWith(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body, op
     defer if (c.homes) |homes| a.free(homes);
     try places.reserve(&c, a, opts.drops);
     const entry = try calls.parameters(&c, &plan);
+    c.location = entry.location;
     if (opts.variadic_definition) try @import("intrinsics.zig").start(&c, &plan);
     if (prologue) try b.jump(1);
     for (body.blocks, 0..) |block, i| {
         if (block.cleanup) return error.GapCleanup;
+        c.site = .{ .crate = body.owner.crate, .origin = block.origin };
         if (i != 0 or prologue) b.switchToBlock(@intCast(i + c.block_base));
         for (try range(graph.Statement, body.statements, block.statements)) |s| switch (s) {
             .assign => |x| try c.assign(x.place, x.value),
@@ -124,8 +126,8 @@ pub fn lowerWith(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body, op
                 }
                 if (targets.len == 0) try b.jump(fallback);
             },
-            .unwind_resume, .unwind_terminate => return error.GapUnwind,
-            .unreachable_ => try b.trap(),
+            .unwind_resume => return error.GapUnwind,
+            .unwind_terminate, .unreachable_ => try b.trap(),
             .drop => |d| try @import("dispatch.zig").emit(&c, d, opts),
             .call => |call| try calls.emit(&c, call, opts),
             .tail_call => return error.GapTailCall,
@@ -182,7 +184,16 @@ pub const Context = struct {
     scratch: std.ArrayList(V) = .empty,
     homes: ?[]places.Home = null,
     instances: ?*const calls.Instances = null,
+    /// The hidden argument of a body that is `Instance.location`.
+    location: V = ssa.NONE,
+    /// The terminator of the block being lowered.
+    site: constants.Site = undefined,
 
+    /// The location that this block's terminator reports as its caller.
+    pub fn callerLocation(c: *Context) !V {
+        if (c.location != ssa.NONE) return c.location;
+        return constants.address(c.b, try constants.located(c.pool, c.site));
+    }
     fn failure(c: *Context) !ssa.BlockId {
         if (c.trap_block == null) c.trap_block = try c.b.createBlock();
         return c.trap_block.?;

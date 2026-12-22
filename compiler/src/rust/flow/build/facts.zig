@@ -19,6 +19,9 @@ pub const Facts = struct {
     projected: std.AutoHashMapUnmanaged(ids.Def, ty.Mutability) = .empty,
     context: ?ty.Ty = null,
     generator: bool = false,
+    /// See `check/loans.zig`.
+    args: ty.List = .no_args,
+    paid: ?*@import("../check/constrain.zig").Paid = null,
     captured: []const typed.Capture = &.{},
     mutable: []const bool = &.{},
     pin: ?ids.Def = null,
@@ -41,6 +44,11 @@ pub const Facts = struct {
     missing_index: bool = false,
     missing_copy: bool = false,
     missing_drop: bool = false,
+
+    /// Parts that are initialized, moved and dropped one by one.
+    pub fn parts(f: *const Facts, ts: ty.Types, t: ty.Ty) ?ty.List {
+        return if (ts.tag(t) == .tuple) ts.get(t).tuple.elems else f.drop_fields.get(t);
+    }
 
     pub fn unknown(f: *const Facts, ts: ty.Types, t: ty.Ty) anyerror {
         const flags = ts.flags(t);
@@ -66,6 +74,7 @@ pub const Facts = struct {
         if (f.behavior.get(v)) |mode| return mode;
         if (depth >= 64) return null;
         const ts = solver.ts;
+        const debts = solver.table.owed.items.len;
         const mode: Behavior = switch (ts.get(v)) {
             .prim, .arbitrary_int, .fn_def, .fn_ptr, .ptr => .copy,
             // The bound can come through a supertrait.
@@ -145,10 +154,12 @@ pub const Facts = struct {
                     error.UnnormalizedDropType => try @import("../drops/glue.zig").needsDrop(solver, v),
                     else => return err,
                 };
-                if (needs) {
+                // A struct that owes a teardown for a field ends field by field too.
+                const owes = comptime @hasField(std.meta.Child(@TypeOf(solver.q)), "db");
+                if (needs or (owes and solver.q.db.obligations)) {
                     const adt = ts.get(v).adt;
                     const info = try solver.q.adt(adt.def);
-                    if (!info.flags.owned_box and try solver.selectImpl(solver.q.lang(.drop).?, args) != null) {
+                    if (needs and !info.flags.owned_box and try solver.selectImpl(solver.q.lang(.drop).?, args) != null) {
                         try f.destructors.put(solver.table.a, v, {});
                     } else if (info.kind == .struct_ and !info.flags.owned_box and !info.flags.manually_drop) {
                         const fields = info.variants[0].fields;
@@ -165,6 +176,8 @@ pub const Facts = struct {
             },
             else => return null,
         };
+        // `impl Copy for S<'static>` copies only some of these values.
+        if (mode == .copy and solver.table.owed.items.len != debts) return null;
         try f.behavior.put(solver.table.a, v, mode);
         return mode;
     }
@@ -198,8 +211,9 @@ fn copyBounds(facts: *Facts, a: std.mem.Allocator, ts: ty.Types, q: anytype, own
 }
 
 pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.solve.Cache, h: *const hir.Body, t: *const typed.Typed, output: ty.Ty) !Facts {
-    var facts: Facts = .{ .cache = cache, .missing_index = !q.db.indexed, .missing_copy = q.lang(.copy) == null, .missing_drop = q.lang(.drop) == null };
+    var facts: Facts = .{ .cache = cache, .args = t.args, .missing_index = !q.db.indexed, .missing_copy = q.lang(.copy) == null, .missing_drop = q.lang(.drop) == null };
     var table = types.infer.Table.init(a, ts);
+    table.erased = true;
     var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, cache, .no_args);
     const columns = [_][]const ty.Ty{ &.{output}, t.local_ty, t.expr_ty, t.pat_ty };
     scan: for (columns) |col| for (col) |v| {

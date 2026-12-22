@@ -22,14 +22,33 @@ fn segmentArgs(q: anytype, d: Def, seg: Index) Index {
     return q.source(d).tree.as(.segment, seg).args;
 }
 
+/// The bounds of a type that is a trait object, or null for any other type.
+/// Before 2021 a path to a trait is one without `dyn`. The path's own token
+/// decides, so a macro keeps the edition of the crate that wrote it.
+pub fn object(q: anytype, d: Def, at: *const Index) ?[]const Index {
+    const n = at.*;
+    const src = q.source(d);
+    const tr = &src.tree;
+    if (tr.tag(n) == .ty_dyn) return tr.list(tr.as(.ty_dyn, n).bounds);
+    if (tr.tag(n) != .ty_path) return null;
+    if (@backingInt(src.tokens.editionAt(@backingInt(tr.token(n)))) >= @backingInt(ids.Edition.rust2021)) return null;
+    const p = tr.as(.ty_path, n).path;
+    if (tr.as(.path, p).qself != .none) return null;
+    const r = q.path(d, p) orelse return null;
+    if (r.unresolved != 0 or r.res != .def) return null;
+    return switch (q.kind(r.res.def)) {
+        .trait, .trait_alias => at[0..1],
+        else => null,
+    };
+}
+
 // A containing parameter's outlives requirement takes precedence over
 // the trait's own object default. Only the immediately enclosing type counts.
 fn objectRegion(q: anytype, d: Def, n: Index, param: Def, prefix: []const ty.Arg) Error!?ty.Region {
     const tr = &q.source(d).tree;
     var node = n;
     while (tr.tag(node) == .ty_paren) node = tr.as(.ty_paren, node).ty;
-    if (tr.tag(node) != .ty_dyn) return null;
-    for (tr.list(tr.as(.ty_dyn, node).bounds)) |b| if (tr.tag(b) == .bound_outlives) return null;
+    for (object(q, d, &node) orelse return null) |b| if (tr.tag(b) == .bound_outlives) return null;
     const owner = q.parent(param) orelse return q.fail(d, "object parameter owner");
     const subject = try q.param(param);
     var answer: ?ty.Region = null;
@@ -209,7 +228,7 @@ pub const Projection = struct {
 
 // Reading predicates here would cycle for T: A<B = T::X>. Read only trait
 // headers with this subject, leaving equality constraints to the predicate query.
-fn inferred(q: anytype, d: Def, subject: ty.Ty, name: ids.Symbol, self_owner: ?Def) Error!TraitRef {
+pub fn inferred(q: anytype, d: Def, subject: ty.Ty, name: ids.Symbol, self_owner: ?Def) Error!TraitRef {
     var s: Search = .{ .name = name };
     var cursor = q.projection;
     while (cursor) |frame| : (cursor = frame.parent) {

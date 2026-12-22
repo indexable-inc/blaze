@@ -121,11 +121,9 @@ pub fn lower(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
     const tr = &q.source(d).tree;
     const object = c.object;
     defer c.object = object;
+    if (paths.object(q, d, &n)) |nodes| return @import("bounds.zig").dynamic(q, d, c, nodes);
     // Only the directly enclosing type contributes an object lifetime.
-    switch (tr.tag(n)) {
-        .ty_dyn, .ty_paren => {},
-        else => c.object = null,
-    }
+    if (tr.tag(n) != .ty_paren) c.object = null;
     switch (tr.get(n)) {
         .ty_path => |x| return paths.path(q, d, c, x.path),
         .ty_self_implicit => return selfType(q, d),
@@ -157,7 +155,7 @@ pub fn lower(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
                 else => q.fail(d, "E0562"),
             };
         },
-        .ty_dyn => |x| return @import("bounds.zig").dynamic(q, d, c, x.bounds),
+        .ty_dyn => unreachable, // `object` answers it
         .ty_fn => return @import("signature.zig").pointer(q, d, c, n),
         .ty_macro => return q.macroType(d, n, c),
         .ty_typeof => return q.fail(d, "E0516"),
@@ -165,7 +163,11 @@ pub fn lower(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
         .ty_pattern => |x| {
             const base = try lower(q, d, c, x.ty);
             if (x.non_null.unwrap() != null) {
-                if (q.types.tag(base) != .ptr) return q.fail(d, "non-null pattern requires pointer");
+                // A parameter gets its pointer from the instance: layout checks it there.
+                switch (q.types.tag(base)) {
+                    .ptr, .param => {},
+                    else => return q.fail(d, "non-null pattern requires pointer"),
+                }
                 return q.types.make(.{ .pattern = .{ .ty = base, .kind = .non_null } });
             }
             return pattern(q, d, c, x.pat, base);
@@ -479,6 +481,8 @@ test "rust.items range pattern endpoints and alternatives" {
         \\type D = char is '\u{1}'..='\u{10ffff}';
         \\type E = u8 is 0..=256;
         \\type F = *const u8 is !null;
+        \\struct G<T>(T is !null);
+        \\type H = u8 is !null;
     );
     var db = try @import("mod.zig").Database(fixture.Crate).init(a, symbols, global, &.{&crate}, &.{crate.count()}, 1);
     var q = db.worker(a, 0);
@@ -503,4 +507,6 @@ test "rust.items range pattern endpoints and alternatives" {
     try std.testing.expectEqual(0x10ffff, ts.get(chars.end).ct_int.w0);
     try std.testing.expectError(error.Reported, q.typeOf(crate.named("E")));
     try std.testing.expectEqual(.non_null, ts.get(try q.typeOf(crate.named("F"))).pattern.kind);
+    try std.testing.expectEqual(.param, ts.tag(ts.get(try q.typeOf(crate.first(.field))).pattern.ty));
+    try std.testing.expectError(error.Reported, q.typeOf(crate.named("H")));
 }

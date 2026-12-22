@@ -82,7 +82,8 @@ const Node = struct {
     leaves: g.Range = .{},
     tracked: bool = false,
 };
-const Leaf = struct { place: g.Place, flag: g.Local, contextual: bool = false };
+/// Without glue only a contextual drop ends it.
+const Leaf = struct { place: g.Place, flag: g.Local, glue: bool, contextual: bool = false };
 
 /// Each structural subtree covers a contiguous range of flags in field order.
 const Paths = struct {
@@ -107,7 +108,9 @@ const Paths = struct {
     fn descend(s: *Paths, a: A, ts: ty.Types, facts: ?Facts, base: usize, node: usize, l: g.Local, t: ty.Ty, stack: *[64]g.Projection, depth: usize) anyerror!void {
         const start = s.leaves.items.len;
         var current: Node = .{ .tracked = true };
-        const elements = if (facts) |f| (if (ts.tag(t) == .tuple) ts.get(t).tuple.elems else f.drop_fields.get(t)) else null;
+        const unit = if (facts) |f| f.linear.unit(t) and f.behavior.get(t) == .move else false;
+        const elements = if (facts) |f| (if (unit) null else f.parts(ts, t)) else null;
+        const glue = elements == null and ((depth == 0 and !unit) or (facts != null and try needsDrop(ts, facts.?, t)));
         if (elements) |list| {
             if (depth >= stack.len) return error.GapAggregateDropDepth;
             const fields = ts.items(list);
@@ -118,11 +121,11 @@ const Paths = struct {
                 stack[depth] = .{ .field = .{ .index = @intCast(index), .ty = field.term() } };
                 try s.descend(a, ts, facts, base, first + index, l, field.term(), stack, depth + 1);
             }
-        } else if (depth == 0 or try needsDrop(ts, facts.?, t)) {
+        } else if (glue or unit) {
             const p: g.Place = .{ .local = l, .path = .{ .start = @intCast(s.projections.items.len), .len = @intCast(depth) } };
             try s.projections.appendSlice(a, stack[0..depth]);
             const flag = std.math.cast(u32, base + start) orelse return error.TooManyDropFlags;
-            try s.leaves.append(a, .{ .place = p, .flag = @fromBackingInt(flag) });
+            try s.leaves.append(a, .{ .place = p, .flag = @fromBackingInt(flag), .glue = glue });
         }
         current.leaves = .{ .start = @intCast(start), .len = @intCast(s.leaves.items.len - start) };
         s.nodes.items[node] = current;
@@ -136,7 +139,19 @@ const Paths = struct {
         }
     }
 
-    fn affected(s: *const Paths, p: g.Place) ![]const Leaf {
+    /// The node of a place, or the leaf that contains it.
+    fn at(s: *const Paths, p: g.Place) struct { tracked: bool, inside: bool, leaves: g.Range, children: g.Range } {
+        var node = s.nodes.items[@backingInt(p.local)];
+        var inside = false;
+        for (s.projections.items[p.path.start..][0..p.path.len]) |projection| {
+            inside = projection != .field or projection.field.index >= node.children.len;
+            if (inside) break;
+            node = s.nodes.items[node.children.start + projection.field.index];
+        }
+        return .{ .tracked = node.tracked, .inside = inside, .leaves = node.leaves, .children = node.children };
+    }
+
+    fn affected(s: *const Paths, p: g.Place) ![]Leaf {
         var node = s.nodes.items[@backingInt(p.local)];
         if (!node.tracked) return &.{};
         for (s.projections.items[p.path.start..][0..p.path.len]) |projection| {
@@ -175,11 +190,13 @@ const Pass = struct {
             const o = s.b.locals[i].origin;
             const first = s.paths_table.leaves.items.len;
             _ = try s.paths_table.track(s.a, ts, s.b, facts, l);
-            for (s.paths_table.leaves.items[first..]) |*leaf| {
-                leaf.contextual = block.terminator.drop.with != null;
+            for (s.paths_table.leaves.items[first..]) |leaf| {
                 try s.locals.append(s.a, .{ .ty = .bool, .mutable = true, .origin = o });
                 try s.writeFlag(leaf.flag, i > 0 and i <= s.b.args, o);
             }
+            if (block.terminator.drop.with != null) for (try s.paths_table.affected(block.terminator.drop.place)) |*leaf| {
+                leaf.contextual = true;
+            };
         }
     }
 
@@ -207,8 +224,9 @@ const Pass = struct {
 
     // Initialization proved that a contextual value moved in part is owed nowhere.
     fn part(s: *Pass, p: g.Place, live: bool, o: Origin) !bool {
-        const node = s.paths_table.nodes.items[@backingInt(p.local)];
-        if (p.path.len == 0 or !node.tracked or node.leaves.len != 1) return false;
+        const node = s.paths_table.at(p);
+        if (!node.tracked or !node.inside) return false;
+        if (node.leaves.len == 0) return true;
         const leaf = s.paths_table.leaves.items[node.leaves.start];
         if (!leaf.contextual) return false;
         const last = s.b.projection(p)[p.path.len - 1];
@@ -230,8 +248,9 @@ const Pass = struct {
         var lowered = stmt;
         switch (lowered) {
             .fake_read => |x| {
-                if (x.cause != .destructure or s.paths_table.nodes.items.len == 0 or x.place.path.len != 0) return;
-                const node = s.paths_table.nodes.items[@backingInt(x.place.local)];
+                if (x.cause != .destructure or s.paths_table.nodes.items.len == 0) return;
+                const node = s.paths_table.at(x.place);
+                if (node.inside or node.children.len != 0) return;
                 for (s.paths_table.leaves.items[node.leaves.start..][0..node.leaves.len]) |leaf| if (leaf.contextual) try s.writeFlag(leaf.flag, false, o);
                 return;
             },
@@ -331,15 +350,19 @@ const Pass = struct {
         var extra = source;
         if (t.* == .drop) {
             const leaves = try s.paths_table.affected(t.drop.place);
+            const with = t.drop.with;
+            var kept: usize = 0;
+            for (leaves) |leaf| kept += @intFromBool(leaf.glue or with != null);
             var target = t.drop.target;
             var unwind = t.drop.unwind;
-            const with = t.drop.with;
             var i = leaves.len;
             while (i > 0) {
                 i -= 1;
                 const leaf = leaves[i];
+                if (!leaf.glue and with == null) continue;
+                kept -= 1;
                 const branch = try s.guarded(leaf, with, target, unwind, o, source.cleanup);
-                if (i == 0) {
+                if (kept == 0) {
                     t.* = branch;
                     return;
                 }

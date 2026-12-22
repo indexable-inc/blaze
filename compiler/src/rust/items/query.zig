@@ -119,6 +119,18 @@ pub const Impl = struct {
         }
         return null;
     }
+
+    /// Whether no more special impl can replace `item`: `default` on a sibling says nothing about it.
+    pub fn settles(self: *const Impl, q: anytype, impl_def: Def, item: ?Def) bool {
+        if (!self.has_defaults) return true;
+        const d = item orelse return false;
+        if (comptime !@hasDecl(std.meta.Child(@TypeOf(q)), "node")) return false;
+        if (q.node(impl_def).item_impl.flags.is_default) return false;
+        return switch (q.node(d)) {
+            inline .item_fn, .item_type, .item_const => |node| !node.flags.is_default,
+            else => false,
+        };
+    }
 };
 
 /// The outermost constructor of a self type. Two types with different keys never unify.
@@ -199,6 +211,8 @@ pub const LangItem = enum {
     structural_peq,
     fn_ptr_trait,
     transmute_trait,
+    plain_data,
+    zeroable,
     add,
     sub,
     mul,
@@ -288,6 +302,17 @@ pub const LangItem = enum {
     panic_nounwind,
     panic_bounds_check,
     panic_misaligned_pointer_dereference,
+    panic_null_pointer_dereference,
+    panic_const_add_overflow,
+    panic_const_sub_overflow,
+    panic_const_mul_overflow,
+    panic_const_div_overflow,
+    panic_const_rem_overflow,
+    panic_const_neg_overflow,
+    panic_const_shr_overflow,
+    panic_const_shl_overflow,
+    panic_const_div_by_zero,
+    panic_const_rem_by_zero,
     panic_cannot_unwind,
     panic_in_cleanup,
     panic_location,
@@ -303,4 +328,8 @@ pub const LangItem = enum {
     va_list,
     type_id,
     dyn_metadata,
+
+    blaze_struct,
+    blaze_fields,
+    field_representing_type,
 };
