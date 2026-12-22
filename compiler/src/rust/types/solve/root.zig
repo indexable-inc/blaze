@@ -607,7 +607,10 @@ pub fn Solver(comptime Q: type) type {
                 .infer, .alias, .param, .placeholder, .dynamic => return null,
                 .adt => {},
                 // The language supplies impls that the index does not list.
-                else => if (s.q.langOf(tr) != null and s.q.langOf(tr) != .unsize) return null,
+                else => if (s.q.langOf(tr)) |lang| switch (lang) {
+                    .unsize, .index, .index_mut => {},
+                    else => return null,
+                },
             }
             const flags = (try s.q.trait(tr)).flags;
             if (flags.auto or flags.specialization or flags.marker) return null;
