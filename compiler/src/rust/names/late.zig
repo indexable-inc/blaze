@@ -749,6 +749,16 @@ test "rust.names macros written in a loop use its label, given blocks end statem
         .{ "macro_rules! e { () => { { 1 } == 1 } } fn f() -> bool { e!() }", 0 },
         .{ "fn g() {} macro_rules! e { () => { g(); } } fn f() { e!() }", 0 },
         .{ "fn g() {} macro_rules! e { () => { g(); g(); } } fn f() { e!() }", 1 },
+        // `$crate` in a matcher takes a `$crate`, and a written `crate` takes only that word.
+        .{ "macro_rules! s { (@p $crate::A) => { $crate::A }; ($($t:tt)*) => { s!(@p $crate::A) }; } struct A; fn f() { s![]; }", 0 },
+        .{ "macro_rules! s { (crate) => { 1 }; ($c:tt) => { nope }; } macro_rules! v { () => { s!($crate) }; } fn f() { v!(); }", 1 },
+        .{ "macro_rules! s { (crate) => { 1 }; ($c:tt) => { nope }; } macro_rules! v { () => { s!(crate) }; } fn f() { v!(); }", 0 },
+        // `?` around a name that repeats more than once writes each.
+        .{ "macro_rules! q { ($($x:ident)*) => { fn f() { $($x();)? } }; } fn a() {} q!(a a);", 0 },
+        // A captured statement needs no `;`, and is no item.
+        .{ "macro_rules! d { ($c:stmt) => { d!($c => 1); }; ($c:stmt => $r:expr) => { $c let _z = $r; }; } fn f(mut x: u8) { d! { x += 1 } }", 0 },
+        .{ "macro_rules! two { ($s:stmt, $t:stmt) => { $s; $t } } fn f(v: u8) { two!(let a = v, a + 1); }", 0 },
+        .{ "macro_rules! m { ($s:stmt) => { $s } } m!(fn a() {});", 2 },
         // An import does not see itself: its path starts at what the name means without it.
         .{ deep ++ "fn f() { use a::a; a::r(); a::a::q(); }", 0 },
         .{ deep ++ "mod m { pub use super::a::a; pub use a::r; pub fn g() { r() } }", 0 },

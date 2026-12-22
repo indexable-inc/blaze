@@ -151,6 +151,7 @@ const State = struct {
                 .kw_crate => {
                     var origin = try s.mark(i);
                     origin.context = s.marks.dollar_crate;
+                    origin.dollar = true;
                     try s.append(.kw_crate, s.template.tokens.text[i], origin);
                 },
                 .l_brace => {
@@ -172,7 +173,7 @@ const State = struct {
                     const n = try s.iterations(i + 1, close, depth);
                     switch (tags[op]) {
                         .plus => if (n == 0) return error.InconsistentRepetition,
-                        .question => if (sep != op or n > 1) return error.InconsistentRepetition,
+                        .question => if (sep != op) return error.InconsistentRepetition,
                         .star => {},
                         else => return error.InvalidTemplate,
                     }
@@ -218,7 +219,8 @@ const State = struct {
         }
         // A tt capture can relay a nonterminal through arbitrarily many calls.
         // Only the final syntax consumer can discard its forwarding delimiters.
-        const grouped = grouping == .syntax or (grouping == .forward and forwarded);
+        // A statement keeps its group: no `;` has to follow it.
+        const grouped = grouping == .syntax or (grouping == .forward and (forwarded or f.kind == .stmt));
         var marker = try s.mark(i);
         marker.forward_only = grouping == .forward;
         if (grouped) try s.append(.open_none, .empty, marker);
