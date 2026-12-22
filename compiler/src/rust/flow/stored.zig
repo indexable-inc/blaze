@@ -32,20 +32,22 @@ pub const Family = struct {
 /// A graph as it waits for its instances. Each needs columns of its own to put its answers into, so what they
 /// would copy is kept squeezed, in a tenth of the memory, and opened once per instance.
 pub const Stored = struct {
-    /// Without `promoted` and what `Columns` lists, which are empty here.
+    /// Without `promoted`, `statement_origins` and what `Columns` lists, which are empty here. Only `locals` has its
+    /// start, down to the last argument: that is the signature.
     head: g.Body,
     promoted: []const *const Stored,
     bytes: []const u8,
     lens: [columns.len]u32,
 
     const columns = std.meta.fieldNames(Columns);
-    pub const Columns = struct { projections: []g.Projection, operands: []g.Operand, statements: []g.Statement, blocks: []g.BlockInfo };
+    pub const Columns = struct { locals: []g.LocalInfo, projections: []g.Projection, operands: []g.Operand, statements: []g.Statement, blocks: []g.BlockInfo, targets: []g.Target };
 
     /// The body in the memory of `a`.
     pub fn of(a: A, scratch: A, whole: g.Body, promoted: []const *const Stored) !Stored {
         var out: Stored = .{ .head = whole, .promoted = promoted, .bytes = undefined, .lens = undefined };
         out.head.promoted = &.{};
         out.head.questions = null;
+        out.head.statement_origins = &.{};
         var w: squeeze.Writer = .{ .a = scratch };
         inline for (columns, &out.lens) |name, *len| {
             const column = @field(whole, name);
@@ -53,6 +55,7 @@ pub const Stored = struct {
             try w.all(column);
             @field(out.head, name) = &.{};
         }
+        out.head.locals = whole.locals[0..@min(whole.locals.len, whole.args + 1)];
         out.head = try bodies.copy(a, out.head);
         out.bytes = try a.dupe(u8, w.bytes.items);
         return out;

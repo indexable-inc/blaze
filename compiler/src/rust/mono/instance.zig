@@ -72,7 +72,8 @@ pub fn make(queue: *Queue, stored: *const Stored, args: T, depth: u32) anyerror!
     const statements = opened.statements;
     const operands = opened.operands;
     const projections = opened.projections;
-    const locals = try a.dupe(cfg.LocalInfo, g.locals);
+    const locals = opened.locals;
+    g.targets = opened.targets;
     g.blocks = blocks;
     g.statements = statements;
     g.operands = operands;

@@ -233,6 +233,7 @@ pub const Body = struct {
     locals: []const LocalInfo,
     blocks: []const BlockInfo,
     statements: []const Statement,
+    /// Empty in a stored body: only the checks of flow read them.
     statement_origins: []const Origin,
     projections: []const Projection,
     operands: []const Operand,

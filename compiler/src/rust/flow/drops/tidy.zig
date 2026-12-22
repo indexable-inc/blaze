@@ -227,9 +227,10 @@ const Graph = struct {
         };
         const blocks = try s.a.alloc(g.BlockInfo, n);
         var statements: std.ArrayList(g.Statement) = .empty;
+        const located = s.b.statement_origins.len != 0;
         var origins: std.ArrayList(std.meta.Elem(@TypeOf(s.b.statement_origins))) = .empty;
         try statements.ensureTotalCapacity(s.a, s.b.statements.len);
-        try origins.ensureTotalCapacity(s.a, s.b.statements.len);
+        try origins.ensureTotalCapacity(s.a, s.b.statement_origins.len);
         var kept: std.ArrayList(g.Target) = try .initCapacity(s.a, targets);
         for (s.live, joined, 0..) |keep, inside, head| {
             if (!keep or inside) continue;
@@ -237,11 +238,11 @@ const Graph = struct {
             var at = head;
             while (true) {
                 const r = s.blocks[at].statements;
-                for (s.b.statements[r.start..][0..r.len], s.b.statement_origins[r.start..][0..r.len]) |stmt, origin| {
+                for (s.b.statements[r.start..][0..r.len], r.start..) |stmt, i| {
                     if (s.dead(stmt)) continue;
                     // A block can only be entered once here, so no statement is written twice.
                     statements.appendAssumeCapacity(stmt);
-                    origins.appendAssumeCapacity(origin);
+                    if (located) origins.appendAssumeCapacity(s.b.statement_origins[i]);
                 }
                 const last = s.blocks[at].terminator;
                 if (last != .goto or !joined[@backingInt(last.goto)]) break;
