@@ -39,7 +39,7 @@ const Batch = struct {
         }
         const start = now();
         const units = p.plan(a, &lane.cache, case.dir, self.opts) catch |err| {
-            self.results[i] = .{ .fault = err, .ns = now() - start, .missing = lane.cache.last_missing };
+            self.results[i] = .{ .fault = err, .ns = now() - start, .lane = worker.worker_id, .missing = lane.cache.last_missing };
             return;
         };
         const elapsed = now() - start;
@@ -109,6 +109,7 @@ const Faults = struct {
 };
 
 fn oracleSample(a: A, lane: *Lane, cases: []const Case, top: usize, w: *Io.Writer) !u8 {
+    var score: p.Comparison = .{};
     var attempts: usize = 0;
     var compared: usize = 0;
     var agreed: usize = 0;
@@ -129,15 +130,17 @@ fn oracleSample(a: A, lane: *Lane, cases: []const Case, top: usize, w: *Io.Write
             try faults.record(a, case.dir, error.NoRegistrySelections);
             continue;
         }
+        score.add(comparison);
         matched += comparison.matched;
         total += comparison.total;
         compared += 1;
         if (comparison.matched == comparison.total) agreed += 1;
-        if (compared == 200) break;
+        if (compared == 1000) break;
     }
     try w.print("graph oracle: {d}/{d} selected registry versions in published locks, all selections matched for {d}/{d} roots ({d} attempted)\n", .{ matched, total, agreed, compared, attempts });
     try faults.report(top, w);
-    return @intFromBool(compared < 200 or matched != total);
+    try score.report(w);
+    return @intFromBool(compared < 1000 or score.unexplained() != 0);
 }
 
 fn ms(ns: u64) f64 {
@@ -233,4 +236,88 @@ test "rust.package graph ladder counts missing roots and repeats a warm plan" {
     try t.expectEqual(1, try run(a, t.io, root, 10, false, false, &out.writer));
     for ([_]S{ "1/2 planned", "largest first-1.2.3: 1 packages", "e.g. second-1.2.3" }) |part|
         try t.expect(std.mem.indexOf(u8, out.written(), part) != null);
+}
+
+pub fn defaultHome(a: A) !S {
+    const home = std.mem.span(@import("../store/os_fast.zig").getenv("HOME") orelse return error.MissingHome);
+    return std.fs.path.join(a, &.{ home, ".blaze", "corpus" });
+}
+pub fn complete(a: A, io: Io, base: S, unlocked: bool, w: *Io.Writer) !void {
+    for ([_]S{ "crates", "src", "index" }) |sub| try Io.Dir.cwd().createDirPath(io, try std.fs.path.join(a, &.{ base, sub }));
+    const guard = try Io.Dir.cwd().createFile(io, try std.fs.path.join(a, &.{ base, "fetch.lock" }), .{ .truncate = false, .lock = .exclusive });
+    defer guard.close(io);
+    try @import("../rust/package/population.zig").ensure(a, io, base);
+    const src = try std.fs.path.join(a, &.{ base, "src" });
+    const index = try std.fs.path.join(a, &.{ base, "index" });
+    const cases = try list(a, io, base, src);
+    try fill(io, base, src, index, cases, .{ .use_lock = !unlocked }, w);
+}
+
+const Set = std.StringArrayHashMapUnmanaged(void);
+fn fill(io: Io, base: S, src: S, index: S, cases: []const Case, opts: p.Options, w: *Io.Writer) !void {
+    const alloc = std.heap.smp_allocator;
+    var keep = Arena.init(alloc);
+    defer keep.deinit();
+    var cache: p.Cache = .{ .io = io, .a = keep.allocator(), .src_dir = src, .index_dir = index };
+    var scratch = Arena.init(alloc);
+    defer scratch.deinit();
+    var pending: Set = .empty;
+    for (cases) |case| try pending.put(cache.a, case.dir, {});
+    var roots = true;
+    while (roots or pending.count() != 0) {
+        var wave = Arena.init(alloc);
+        defer wave.deinit();
+        const a = wave.allocator();
+        var keys: Set = .empty;
+        var names: Set = .empty;
+        if (roots) {
+            for (cases) |case| {
+                const key = std.fs.path.basename(case.dir);
+                const dot = std.mem.indexOfScalar(u8, key, '.') orelse return error.InvalidVersion;
+                const dash = std.mem.lastIndexOfScalar(u8, key[0..dot], '-') orelse return error.InvalidRegistryName;
+                const name = key[0..dash];
+                _ = cache.records(name) catch |err| switch (err) {
+                    error.MissingIndex => try names.put(a, name, {}),
+                    else => return err,
+                };
+                if (case.fault) |err| {
+                    if (err != error.FileNotFound) return err;
+                    try keys.put(a, key, {});
+                }
+            }
+            roots = false;
+        } else {
+            var i: usize = 0;
+            while (i < pending.count()) {
+                const dir = pending.keys()[i];
+                _ = scratch.reset(.retain_capacity);
+                const missing = p.missingSources(scratch.allocator(), &cache, dir, opts) catch |err| switch (err) {
+                    error.MissingIndex => {
+                        try names.put(a, cache.last_missing orelse return error.MissingIndex, {});
+                        i += 1;
+                        continue;
+                    },
+                    else => {
+                        std.debug.print("{s}: {s}\n", .{ dir, @errorName(err) });
+                        return err;
+                    },
+                };
+                if (missing.len == 0) {
+                    pending.swapRemoveAt(i);
+                    continue;
+                }
+                for (missing) |key| if (!keys.contains(key)) {
+                    try keys.put(a, try a.dupe(u8, key), {});
+                };
+                i += 1;
+            }
+        }
+        if (names.count() != 0 or keys.count() != 0) {
+            try w.print("fetch {d} index records, {d} sources\n", .{ names.count(), keys.count() });
+            try w.flush();
+            try p.fetch(alloc, io, index, names.keys());
+            try @import("../rust/package/corpus.zig").install(a, io, base, src, &cache, keys.keys(), w);
+            cache.missing.clearRetainingCapacity();
+        }
+    }
 }

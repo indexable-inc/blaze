@@ -19,6 +19,7 @@ pub const debug = @import("units.zig").debug;
 pub const fetch = @import("fetch.zig").batch;
 test {
     _ = fetch;
+    _ = @import("oracle.zig");
     _ = ws;
     _ = index;
     _ = Lock;
@@ -174,7 +175,7 @@ const Selection = struct {
 };
 
 // The oracle checks version membership only. Index records do not specify target paths.
-const Historical = struct {
+pub const Historical = struct {
     c: *Cache,
     pub fn prepare(_: Historical, _: A, _: []const m.Dep, _: []const m.Request, _: []const m.Dep) !void {}
     pub fn records(h: Historical, name: S) ![]const index.Record {
@@ -191,25 +192,12 @@ const Historical = struct {
         return p;
     }
 };
-const Comparison = struct { matched: usize = 0, total: usize = 0 };
+pub const Comparison = @import("oracle.zig").Comparison;
 pub fn compare(a: A, c: *Cache, dir: S) !Comparison {
     const lock = try readLock(a, c.io, dir);
     if (lock.registry.count() == 0) return error.NoPublishedLock;
-    const root = try ws.single(a, c.io, dir);
-    const date = for (try c.records(root.name)) |r| {
-        if (std.mem.eql(u8, r.text, root.version)) break r.pubtime orelse return error.UnknownPublication;
-    } else return error.UnknownPublication;
-    const nodes = try resolve(a, Historical{ .c = c }, .{ .roots = &.{root}, .cutoff = date });
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
-    var result: Comparison = .{};
-    for (nodes) |n| {
-        if (n.root) continue;
-        const key = try std.fmt.allocPrint(a, "{s}@{s}", .{ n.pkg.name, n.pkg.version });
-        if ((try seen.getOrPut(a, key)).found_existing) continue;
-        result.total += 1;
-        if (lock.contains(n.pkg.name, n.pkg.version)) result.matched += 1;
-    }
-    return result;
+    const root = try published(a, try ws.single(a, c.io, dir));
+    return @import("oracle.zig").compare(a, Historical{ .c = c }, root, lock);
 }
 
 test "rust.package backtrack a compatible selection and split build features" {
