@@ -204,7 +204,11 @@ pub const Cursor = struct {
         if (lower.wide(t)) return .{ .stack = try cur.push(16, 16) };
         if (ts.tag(t) == .adt) {
             const info = (try records_api.lookup(records, t)).info;
-            return .{ .stack = try cur.push(info.size, info.alignment) };
+            // Only a record of floats packs. Any other one travels as whole words, even on Apple.
+            const words_only = regs.len != 0 and regs.floats() == 0;
+            const slot = try cur.push(info.size, if (words_only) @max(8, info.alignment) else info.alignment);
+            if (words_only) cur.bytes = std.mem.alignForward(u32, cur.bytes, 8);
+            return .{ .stack = slot };
         }
         const size: u8 = if (floats.kind(t)) |f| f.byteWidth() else if (places.pointer(ts, t)) 8 else @max(1, (try Integer.of(ts, t)).bits / 8);
         return .{ .stack = try cur.push(size, size) };

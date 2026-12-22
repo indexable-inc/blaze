@@ -611,6 +611,7 @@ test {
 
 test {
     _ = @import("intrinsics_test.zig");
+    _ = @import("convention_test.zig");
     _ = @import("atomic_test.zig");
     _ = @import("constants.zig");
     _ = @import("records.zig");
