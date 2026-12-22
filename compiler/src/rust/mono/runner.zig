@@ -55,7 +55,7 @@ pub fn compare(a: A, io: Io, source: S, worker_argv: []const S, image: *const @i
     const exe = try std.fs.path.join(tmp, &.{ dir, if (windows) "oracle.exe" else "oracle" });
     try cwd.writeFile(io, .{ .sub_path = src, .data = source });
     const build = try Runner.fixture(tmp, io, &.{
-        "rustc", "+nightly-2026-11-15", "--edition=2024", "-Cpanic=abort", "-lSystem", src, "-o", exe,
+        "rustc", "+nightly-2026-11-15", "--edition=2024", "-Cpanic=abort", "-Ccodegen-units=1", "-lSystem", src, "-o", exe,
     });
     if (!build.term.success()) {
         std.log.err("rustc {f}: {s}", .{ build.term, build.stderr });

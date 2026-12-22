@@ -166,8 +166,8 @@ const Queue = struct {
             if (q.kind(owner) != .foreign_mod) return error.GapMethodDispatch;
             if (abi != self.c) return error.GapForeignAbi;
             if (has(q, owner, "link")) return error.GapLinkedLibrary;
-            if (has(q, f.def, "link_name") or has(q, f.def, "link_ordinal")) return error.GapForeignName;
-            break :blk try self.out.module.internExternSym(self.a, q.text(q.name(f.def)));
+            if (has(q, f.def, "link_ordinal")) return error.GapForeignName;
+            break :blk try self.out.module.internExternSym(self.a, try @import("foreign.zig").linkName(self.a, q, f.def));
         } else null;
         const id = std.math.cast(u32, self.jobs.items.len) orelse return error.TooManyInstances;
         try self.ids.put(self.a, key, .{ .id = id, .signature = sig });
@@ -289,7 +289,7 @@ const Queue = struct {
                     const size: u32 = @max(1, int.bits / 8);
                     try self.pool.immutable(d, std.mem.asBytes(&bits)[0..size], size);
                 },
-                .bytes => return error.GapLiteralDecoding,
+                .bytes => |lit| if (!self.pool.literals.contains(lit)) try self.pool.literal(lit, self.q.text(lit.text)),
                 .term, .zero_sized => {},
             }
         }
@@ -554,6 +554,7 @@ test "rust.mono recursion, repeated demands, scalar data and named failures" {
         .{ "fn other()->i32{3} fn leaf()->i32{ if true {other()} else {other()} }", 3 },
         .{ "const N:usize=3; #[unsafe(no_mangle)] fn take(x:[u8;N])->i32{7} fn leaf()->i32{1}", 3 },
         .{ "const fn value()->i32{21} const fn nested()->i32{value()} const K:i32=nested(); fn leaf()->i32{ K }", 2 },
+        .{ "fn length(_: &str)->i32{37} fn leaf()->i32{length(\"a\\nb\")}", 3 },
         .{ "const K:i32=42; fn leaf()->i32{ K }", 2 },
         .{ "static N:i32=9; fn leaf()->i32{ N }", 2 },
     };

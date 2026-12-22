@@ -36,3 +36,23 @@ pub fn thunk(a: std.mem.Allocator, ts: rust.ty.Types, signature: rust.ty.Sig, sy
     }
     return b.finish();
 }
+
+pub fn linkName(a: std.mem.Allocator, q: *rust.session.Database.Worker, d: rust.ids.Def) ![]const u8 {
+    var result: ?[]const u8 = null;
+    for (q.attrs(d)) |place| {
+        const home = q.db.crates[d.crate];
+        const tree = &q.src(d, place).tree;
+        if (tree.tag(place.node) != .attr) continue;
+        const attr = tree.as(.attr, place.node);
+        const segments = tree.list(tree.as(.path, attr.path).segments);
+        if (segments.len != 1) continue;
+        const v = home.view(place.buffer);
+        if (!std.mem.eql(u8, v.word(@backingInt(tree.token(segments[0]))), "link_name")) continue;
+        const i = @backingInt(attr.args.start);
+        if (result != null or @backingInt(attr.args.end) - i != 2 or v.tokens.tags[i] != .eq) return error.GapForeignName;
+        const name = try @import("../names/builtin.zig").decode(a, v, i + 1);
+        if (name.len == 0 or name[0] == 1 or std.mem.indexOfScalar(u8, name, 0) != null) return error.GapForeignName;
+        result = name;
+    }
+    return result orelse q.text(q.name(d));
+}
