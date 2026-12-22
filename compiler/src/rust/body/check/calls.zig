@@ -662,6 +662,12 @@ pub fn signature(c: anytype, def: Def, args: T) !T {
     return fold.substErase(c.ts, s.sig, args);
 }
 
+/// Whether a function item can become a pointer. The compiler writes an intrinsic where it is called, so it is nowhere else.
+pub fn addressed(q: anytype, def: Def) bool {
+    if (comptime !@hasDecl(@TypeOf(q.*), "asked")) return true;
+    return !@import("../../items/data.zig").hasAttribute(q, def, .rustc_intrinsic);
+}
+
 /// The pointer that a function item becomes. It keeps the function's own binder.
 pub fn pointer(c: anytype, def: Def, args: T) !T {
     const s = try c.q.signature(def);
@@ -1048,6 +1054,25 @@ const Chain = struct {
     }
 };
 
+/// Whether the references and pointers from `t` on lead to a type that nothing has said yet. Before the edition of 2018
+/// such a pointer was let through.
+fn unknownBelow(c: anytype, e: Expr, t: T) !bool {
+    var x = c.table.shallow(t);
+    var raw = false;
+    for (0..recursion.of(c.q)) |depth| {
+        x = c.table.shallow(switch (c.ts.get(x)) {
+            .ref => |r| r.ty,
+            .ptr => |p| p: {
+                raw = true;
+                break :p p.ty;
+            },
+            .infer => |v| return depth != 0 and v.kind == .general and !(raw and c.b.editionAt(c.b.expr_origins[@backingInt(e)]) == .rust2015),
+            else => return false,
+        });
+    }
+    return false;
+}
+
 // Keep the solver and its cache off recursive expression frames.
 fn select(c: anytype, e: Expr, x: Method, initial: T) !T {
     const mark = c.table.owed.items.len;
@@ -1058,6 +1083,11 @@ fn select(c: anytype, e: Expr, x: Method, initial: T) !T {
     defer chain.items.deinit(c.a);
     defer chain.debts.deinit(c.a);
     try chain.items.append(c.a, try Chain.settled(c, initial));
+    // `(p as *const _).read()`: the pointee could have a `read` of its own.
+    if (try unknownBelow(c, e, chain.items.items[0])) {
+        try solve(c, false);
+        if (try unknownBelow(c, e, chain.items.items[0])) return c.fault(e, .type_annotations_needed, chain.items.items[0], .err);
+    }
     while (true) {
         if (try pick(c, &s, e, x.name, &chain, &miss)) |found| {
             chain.settle(c, found.depth);

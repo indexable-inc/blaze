@@ -66,6 +66,7 @@ fn visit(c: anytype, p: h.Pat, input: T, inherited: Mode, depth: u32) anyerror!v
     var t = if (open) c.table.shallow(input) else try calls.known(c, input);
     var mode = inherited;
     if (adjusts(c.b, node) and c.ts.tag(t) == .ref) {
+        if (c.assigned) return report(c, p, .mismatched_types, t, .err);
         var chain: std.ArrayList(T) = .empty;
         while (c.ts.tag(t) == .ref) {
             if (chain.items.len >= 256) return error.PatternDerefDepth;

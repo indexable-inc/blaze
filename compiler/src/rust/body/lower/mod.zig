@@ -222,11 +222,11 @@ fn Builder(comptime Names: type) type {
             if (p.res == .err) return error.RefusedName;
             return p;
         }
-        fn omitted(b: *B, i: I) bool {
+        pub fn omitted(b: *B, i: I) bool {
             const tr = b.tree();
             return tr.tag(i) == .path and tr.as(.path, i).global == .expected;
         }
-        fn named(b: *B, i: I) Error!*const h.Path {
+        pub fn named(b: *B, i: I) Error!*const h.Path {
             if (!b.omitted(i)) return b.path(i, try b.lookup(i));
             const tr = b.tree();
             const segs = tr.list(tr.as(.path, i).segments);
@@ -376,7 +376,7 @@ fn Builder(comptime Names: type) type {
                 else => return error.PatternSyntax,
             });
         }
-        fn unit(b: *B, i: I, p: *const h.Path) Error!h.PatNode {
+        pub fn unit(b: *B, i: I, p: *const h.Path) Error!h.PatNode {
             const constructor = p.rest.len == 0 and p.base == .res and (p.base.res != .def or switch (b.names.column(p.base.res.def, .kind)) {
                 .const_, .assoc_const, .param_const => false,
                 else => true,

@@ -41,5 +41,5 @@ test "rust.body inferred receivers and operands wait for the goals that decide t
         var source: [2048]u8 = undefined;
         try t.expectEqual(case[1], try check(try std.fmt.bufPrint(&source, "{s}{s}", .{ case[0], defs })));
     }
-    try t.expectError(error.InferredMethodReceiver, check("fn f<T:R<L>+R<M>>(x:&T)->u8{let s=x.r();s.n()}" ++ defs));
+    try t.expectEqual(.type_annotations_needed, try check("fn f<T:R<L>+R<M>>(x:&T)->u8{let s=x.r();s.n()}" ++ defs));
 }

@@ -308,12 +308,12 @@ pub fn probe(c: anytype, s: anytype, at: Expr, name: ids.Symbol, base: T, receiv
     // carries the module scope shared by its expression buffers.
     const indexed = comptime @hasField(@TypeOf(c.*), "scope") and @hasDecl(@TypeOf(c.q.*), "traitsWithMember");
     const Source = enum { inherent, bound, scope };
+    var chosen: ?Candidate = null;
     for ([_]Source{ .inherent, .bound, .scope }) |source| {
         if (source == .inherent and (kind == .param or kind == .alias or kind == .infer)) continue;
         // A bound on an associated type does not bring its trait into scope.
         if (source == .bound and kind != .param and kind != .dynamic) continue;
         if (from != .all and (source == .scope) != (from == .scope)) continue;
-        var chosen: ?Candidate = null;
         const is_trait = source != .inherent;
         const parents: []const Def = switch (source) {
             // The index has these by name.
@@ -356,9 +356,10 @@ pub fn probe(c: anytype, s: anytype, at: Expr, name: ids.Symbol, base: T, receiv
                 chosen = candidate;
             }
         }
-        if (chosen != null) return chosen;
+        // The methods of `impl dyn Tr` and those of `Tr` both belong to the object.
+        if (chosen != null and (source != .inherent or kind != .dynamic)) return chosen;
     }
-    return null;
+    return chosen;
 }
 
 pub fn path(c: anytype, e: Expr, p: *const hir.Path) anyerror!T {

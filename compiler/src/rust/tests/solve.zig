@@ -548,6 +548,38 @@ test "rust.body a binding has a known size" {
     try table.end();
 }
 
+test "rust.body a receiver is known, an intrinsic has no address, and an assigned pattern looks through nothing" {
+    const decl =
+        \\ #[lang="sized"] trait Sized{} struct U; enum O{N,S(u8)} trait Tr{fn foo(&self);fn bar(&self);} impl dyn Tr{fn foo(&self){} fn baz(&self){}}
+        \\ trait M{fn null(&self)->bool{loop{}}} impl<T> M for *const T{} impl<T> M for &T{} fn any<T>()->T{loop{}}
+        \\ #[rustc_intrinsic] fn size<T>()->usize; #[rustc_intrinsic] fn align<T>()->usize;
+    ;
+    // Every verdict is rustc's.
+    const cases = [_]struct { []const u8, ?typed.Code }{
+        .{ "fn f(p:*const u8){let q=p as *const _; let _:*const u8=q; q.null();}", null },
+        .{ "fn f(p:*const u8){(p as *const _).null();}", .type_annotations_needed },
+        .{ "fn f(p:*const u8){let q=p as *const _; q.null(); let _:*const u8=q;}", .type_annotations_needed },
+        .{ "fn f(){let x=&any(); x.null(); let _:&u8=x;}", .type_annotations_needed },
+        .{ "fn f(){let x=&any(); x[1]; let _:&[u8;2]=x;}", .type_annotations_needed },
+        .{ "fn f(x:bool){let g=size::<u8>; g(); let h=if x{g}else{size::<u8>};}", null },
+        .{ "fn f(){let g:fn()->usize=size::<u8>;}", .mismatched_types },
+        .{ "fn f(x:bool){let g=if x{size::<u8>}else{align::<u8>};}", .mismatched_types },
+        .{ "fn f(){let g=size::<u8> as fn()->usize;}", .invalid_cast },
+        .{ "fn f(){let g=size::<u8> as usize;}", .invalid_cast },
+        .{ "fn f(mut x:u8,mut y:u8){(x,y)=(1,2); U=U;}", null },
+        .{ "fn f(mut x:&u8,mut y:&u8){let (a,b)=&(1,2); (x,(y,_))=(a,(b,1));}", null },
+        .{ "fn f(mut x:&u8,mut y:&u8){(x,y)=&(1,2);}", .mismatched_types },
+        .{ "fn f(mut x:&u8){((x,_),_)=(&(1,2),3);}", .mismatched_types },
+        .{ "fn f(o:O){O::N=o;}", .refutable },
+        .{ "fn f(x:&dyn Tr){x.bar();x.baz();}", null },
+        .{ "fn f(x:&dyn Tr){x.foo();}", .ambiguous_method },
+        .{ "fn f(x:&dyn Tr){<dyn Tr>::foo(x);}", .ambiguous_method },
+    };
+    var table: Table = .{ .after = decl };
+    inline for (cases) |case| table.row(case[0], case[1]);
+    try table.end();
+}
+
 test "rust.body an object type that a body writes names a trait that has objects" {
     const decl =
         \\ #[lang="sized"] trait Sized{} trait D{fn f(&self);} trait N{fn f();} struct S<T:?Sized>(*const T); fn any<T>()->T{loop{}} fn un<T:?Sized>(){}

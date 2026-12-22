@@ -183,6 +183,8 @@ pub fn Context(comptime Q: type) type {
         ref_mut: bool = false,
         /// The pattern is that of a `let` without `else`, so it must match every value.
         irrefutable: bool = false,
+        /// The pattern is the left side of an assignment.
+        assigned: bool = false,
 
         pub const Refused = @import("../../types/infer.zig").Error || error{Reported};
         pub fn fault(c: *C, e: E, code: t.Code, left: T, right: T) anyerror {
@@ -328,7 +330,9 @@ pub fn Context(comptime Q: type) type {
         fn castInto(c: *C, value: E, from: T, to: T) anyerror!T {
             return ops.coerce(c, value, from, to) catch |err| {
                 if (c.failure) |*f| if (f.code == .mismatched_types) {
-                    f.code = .non_primitive_cast;
+                    // rustc gives an intrinsic the code of a cast that no type can have.
+                    const k = c.ts.get(from);
+                    f.code = if (k == .fn_def and !calls.addressed(c.q, k.fn_def.def)) .invalid_cast else .non_primitive_cast;
                 };
                 return err;
             };
@@ -690,6 +694,8 @@ pub fn Context(comptime Q: type) type {
                             if (l.else_.unwrap()) |alt| _ = try c.expr(alt, .never);
                             c.irrefutable = l.else_ == .none;
                             defer c.irrefutable = false;
+                            c.assigned = l.assigned;
+                            defer c.assigned = false;
                             if (l.init.unwrap()) |init| try scrutinee(c, l.pat, init, value) else try pattern(c, l.pat, value, .move);
                             if (l.init == .none and hint == null) try c.bare_lets.append(c.a, .{ .pat = l.pat, .ty = value });
                             if (c.lambda.scope) |closure| if (l.init.unwrap()) |init| {
