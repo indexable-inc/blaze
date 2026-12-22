@@ -140,7 +140,8 @@ const Queue = struct {
         return result;
     }
 
-    fn demand(self: *Queue, key: T, depth: u32) !void {
+    pub fn demand(self: *Queue, key: T, depth: u32) !void {
+        if (self.dispatch.vtables.methods.contains(key)) return;
         if (self.ids.contains(key)) return;
         if (depth > 1024) return error.InstanceDepth;
         if (self.closures.items.get(key)) |cl| {
@@ -231,6 +232,11 @@ const Queue = struct {
             for (src, dest) |v, *p| p.* = try self.visit(v, args, depth, body);
             @field(g, name) = dest;
         }
+        for (g.statements) |stmt| {
+            if (stmt != .assign) continue;
+            const r = stmt.assign.value;
+            if (r == .cast and r.cast.kind == .unsize) try self.dispatch.cast(self, g, r.cast, depth);
+        }
         return g;
     }
 
@@ -305,6 +311,7 @@ const Queue = struct {
         const job = self.jobs.items[i];
         const opts: calls.Options = .{
             .instances = &self.ids,
+            .vtables = &self.dispatch.vtables,
             .records = &self.records,
             .pool = &self.pool,
             .c_abi = self.c,
@@ -553,6 +560,7 @@ test "rust.mono recursion, repeated demands, scalar data and named failures" {
         .{ "fn leaf()->i32 { let x=37; let f=|| x; f() }", 3 },
         .{ "fn f()->i32{37} fn leaf()->i32 { let p:fn()->i32=f; p() }", 3 },
         .{ "trait Get { fn get(&self)->i32; } impl Get for i32 { fn get(&self)->i32{37} } fn leaf()->i32{ 3i32.get() }", 3 },
+        .{ "#[lang=\"unsize\"] trait Widen<T:PointeeSized>:PointeeSized{} trait Get { fn get(&self)->i32; } impl Get for i32 { fn get(&self)->i32{37} } fn call(x:&dyn Get)->i32{x.get()} fn leaf()->i32{let n=3i32; call(&n)}", 4 },
         .{ "fn other()->i32{3} fn leaf()->i32{ if true {other()} else {other()} }", 3 },
         .{ "const N:usize=3; #[unsafe(no_mangle)] fn take(x:[u8;N])->i32{7} fn leaf()->i32{1}", 3 },
         .{ "const fn value()->i32{21} const fn nested()->i32{value()} const K:i32=nested(); fn leaf()->i32{ K }", 2 },
