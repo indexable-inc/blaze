@@ -382,6 +382,8 @@ test "rust.flow closure environment and captured loan lifetime" {
         .{ "fn f(x:bool)->E {if x {E::A(3)} else {E::B}} enum E{A(i32),B}", 0 },
         .{ "fn f(x:bool)->impl M {x} trait M {} impl M for bool {}", 0 },
         .{ "fn f(x:bool)->(impl M,u8) {(x,0)} trait M {} impl M for bool {}", 0 },
+        .{ "fn f(R{b,..}:&R)->i32 {*b} struct R{a:bool,b:i32}", 0 },
+        .{ "fn f(x:R)->i32 {let R(_,b)=x; b} struct R(bool,i32);", 0 },
         .{ "fn f(x:&R)->i32 {match x {R{b:y,..}=>*y}} struct R{a:bool,b:i32}", 0 },
         .{ "fn f(x:&E)->i32 {match x {E::A(y)=>*y, E::B=>0}} enum E {A(i32),B}", 0 },
         .{ "fn f(x:&i32)->i32 {*x=3; *x}", 594 },

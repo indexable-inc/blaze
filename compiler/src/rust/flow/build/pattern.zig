@@ -61,9 +61,9 @@ const Subject = struct {
             },
             .range, .value, .or_ => if (!tested) return error.GapUntestedLetPattern,
             .path, .tuple_struct, .struct_ => {
-                if (!tested) return error.GapUntestedLetPattern;
+                // The body checker proves irrefutability at let and parameter sites.
                 var fields = try Fields.variant(s, self, p, null);
-                while (try fields.next(s)) |field| try field.subject.bind(s, field.pat, true, depth + 1);
+                while (try fields.next(s)) |field| try field.subject.bind(s, field.pat, tested, depth + 1);
             },
             .guard, .deref, .box, .slice, .rest, .never, .err => return error.GapDestructuringBinding,
         }

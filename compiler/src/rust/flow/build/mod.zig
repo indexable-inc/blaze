@@ -238,8 +238,8 @@ const Builder = struct {
                     },
                 };
             },
-            .tuple, .ref => try pattern.destructure(s, p, v orelse return error.GapUninitializedTuple, o),
-            .rest, .never, .path, .value, .range, .deref, .box, .slice, .tuple_struct, .struct_, .or_, .guard, .err => return error.GapDestructuringBinding,
+            .tuple, .ref, .tuple_struct, .struct_, .path => try pattern.destructure(s, p, v orelse return error.GapUninitializedTuple, o),
+            .rest, .never, .value, .range, .deref, .box, .slice, .or_, .guard, .err => return error.GapDestructuringBinding,
         }
     }
     pub fn copyable(s: *Builder, t: T, depth: u32) anyerror!bool {
@@ -578,7 +578,7 @@ pub fn inner(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, outp
                 const l = @backingInt(b.local);
                 s.map[l] = try s.local(t.local_ty[l], b.mode.is_mut, h.locals[l].name, h.pat_origins[i]);
             },
-            .wild, .tuple, .ref => _ = try s.local(if (t.pat_derefs[i].len != 0) t.pat_derefs[i][0] else t.pat_ty[i], false, .empty, h.pat_origins[i]),
+            .wild, .tuple, .ref, .tuple_struct, .struct_, .path => _ = try s.local(if (t.pat_derefs[i].len != 0) t.pat_derefs[i][0] else t.pat_ty[i], false, .empty, h.pat_origins[i]),
             else => return error.GapParameterPattern,
         }
     }
@@ -588,7 +588,7 @@ pub fn inner(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, outp
     }
     for (h.params, 1 + offset..) |p, i| {
         const j = @backingInt(p);
-        if (h.pats[j] == .tuple or h.pats[j] == .ref) try s.bind(p, try s.read(t.pat_ty[j], .of(@fromBackingInt(@as(u32, @intCast(i))))), h.pat_origins[j]);
+        if (h.pats[j] != .bind and h.pats[j] != .wild) try s.bind(p, try s.read(s.locals.items[i].ty, .of(@fromBackingInt(@as(u32, @intCast(i))))), h.pat_origins[j]);
     }
     try s.into(h.value, .of(.ret));
     try s.end(0, o);
