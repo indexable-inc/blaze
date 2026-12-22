@@ -18,6 +18,8 @@ const names = @import("../rust/names/crate.zig");
 const cfg = @import("../rust/names/cfg.zig");
 const Edition = @import("../rust/ids.zig").Edition;
 
+const Session = @import("../rust/session.zig").Session;
+const items = @import("items.zig");
 const Reader = struct {
     io: Io,
     base: []const u8,
@@ -54,7 +56,7 @@ const Package = struct {
     base: []const u8,
 };
 
-fn hasFile(io: Io, file: []const u8) !bool {
+pub fn hasFile(io: Io, file: []const u8) !bool {
     const stat = Io.Dir.cwd().statFile(io, file, .{ .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound => return false,
         else => return err,
@@ -90,7 +92,10 @@ fn collect(a: A, io: Io, root: []const u8, packages: *std.ArrayList(Package)) !v
     }.before);
 }
 
-const Result = struct {
+pub const Result = struct {
+    definitions: usize = 0,
+    answered: usize = 0,
+    query_ns: u64 = 0,
     bytes: usize = 0,
     resolved: usize = 0,
     total: usize = 0,
@@ -98,13 +103,13 @@ const Result = struct {
     counts: std.StringArrayHashMapUnmanaged(usize) = .empty,
     failed: ?anyerror = null,
 
-    fn count(self: *Result, keep: A, key: []const u8) !void {
+    pub fn count(self: *Result, keep: A, key: []const u8) !void {
         if (self.counts.getPtr(key)) |n| {
             n.* += 1;
         } else try self.counts.put(keep, try keep.dupe(u8, key), 1);
     }
 
-    fn measure(self: *Result, a: A, keep: A, io: Io, pkg: Package, session: ?*Session, index: usize) !void {
+    fn measure(self: *Result, a: A, keep: A, io: Io, pkg: Package, session: ?*Ordered, index: usize, queries: bool) !void {
         const previous = current;
         current = .{ .io = io, .base = pkg.base };
         defer current = previous;
@@ -117,7 +122,9 @@ const Result = struct {
         const file = try path.join(a, &.{ pkg.root, m.lib_path orelse "src/lib.rs" });
         const crate_name = try a.dupe(u8, m.lib_name orelse m.package.name);
         std.mem.replaceScalar(u8, crate_name, '-', '_');
-        const syms = if (session) |g| g.symbols else try newSymbols(a);
+        var isolated: Session = undefined;
+        if (session == null) isolated = try Session.init(a, &.{});
+        const frontend = if (session) |g| &g.frontend else &isolated;
         var deps: std.ArrayList(names.Dependency) = .empty;
         if (session) |g| {
             for (m.dependencies.items) |d| {
@@ -139,13 +146,13 @@ const Result = struct {
             try preludes.append(a, dep.crate);
         };
         const start = now();
-        const c = try names.build(a, .{
-            .symbols = syms,
+        const c = try frontend.add(.{
+            .symbols = frontend.symbols,
             .file = file,
             .read = Reader.read,
             .edition = edition,
             .cfg = cfg.appleSilicon,
-            .id = @fromBackingInt(@as(u32, @intCast(if (session != null) index else 0))),
+            .id = @fromBackingInt(@as(u32, @intCast(frontend.crates.items.len))),
             .deps = deps.items,
             .libraries = preludes.items,
             .name = crate_name,
@@ -158,10 +165,12 @@ const Result = struct {
         if (m.dependencies.items.len != deps.items.len) try self.count(keep, "gap: dependency graph");
         const scripted = if (m.package.build) |script| script.len != 0 else try hasFile(io, try path.join(a, &.{ pkg.root, "build.rs" }));
         if (scripted) try self.count(keep, "gap: build outputs");
-        try self.report(keep, &c);
+        try self.report(keep, c);
+        if (queries and session == null) try items.score(frontend, keep, &.{self});
     }
 
     fn report(self: *Result, keep: A, c: *const names.Crate) !void {
+        self.definitions = c.rows.len;
         for (c.faults()) |fault| {
             const code = @tagName(fault.code);
             switch (fault.code) {
@@ -180,25 +189,19 @@ const Result = struct {
     }
 };
 
-fn newSymbols(a: A) !*names.Symbols {
-    const syms = try a.create(names.Symbols);
-    try syms.init(a);
-    return syms;
-}
-
-const Session = struct {
+const Ordered = struct {
     a: A,
     io: Io,
     packages: []const Package,
     results: []Result,
-    symbols: *names.Symbols,
+    frontend: Session,
     indices: std.StringHashMapUnmanaged(usize) = .empty,
-    crates: []?names.Crate,
+    crates: []?*const names.Crate,
     defaults: []bool,
     seen: []bool,
     depth: usize = 0,
 
-    fn visit(g: *Session, i: usize) ?*const names.Crate {
+    fn visit(g: *Ordered, i: usize) ?*const names.Crate {
         if (!g.seen[i]) {
             if (g.depth == 128) return null;
             g.depth += 1;
@@ -206,22 +209,22 @@ const Session = struct {
             g.seen[i] = true;
             const r = &g.results[i];
             r.* = .{};
-            r.measure(g.a, g.a, g.io, g.packages[i], g, i) catch |err| {
+            r.measure(g.a, g.a, g.io, g.packages[i], g, i, false) catch |err| {
                 r.failed = err;
             };
         }
-        return if (g.crates[i]) |*crate| crate else null;
+        return g.crates[i];
     }
 
-    fn runOrdered(a: A, io: Io, packages: []const Package, results: []Result, syms: *names.Symbols) ![]?names.Crate {
+    fn runOrdered(a: A, io: Io, packages: []const Package, results: []Result, queries: bool, symbols: ?*names.Symbols) ![]const *const names.Crate {
         if (packages.len > 2048) return error.TooManyCrates;
-        var g: Session = .{
+        var g: Ordered = .{
             .a = a,
             .io = io,
             .packages = packages,
             .results = results,
-            .symbols = syms,
-            .crates = try a.alloc(?names.Crate, packages.len),
+            .frontend = if (symbols) |syms| .{ .a = a, .symbols = syms, .libraries = &.{} } else try Session.init(a, &.{}),
+            .crates = try a.alloc(?*const names.Crate, packages.len),
             .defaults = try a.alloc(bool, packages.len),
             .seen = try a.alloc(bool, packages.len),
         };
@@ -229,7 +232,15 @@ const Session = struct {
         @memset(g.seen, false);
         for (packages, 0..) |pkg, i| try g.indices.put(a, pkg.root, i);
         for (0..packages.len) |i| _ = g.visit(i);
-        return g.crates;
+        if (queries) {
+            const by_id = try a.alloc(?*Result, g.frontend.crates.items.len);
+            @memset(by_id, null);
+            for (g.crates, results) |opt, *r| if (opt) |c| {
+                by_id[@backingInt(c.options.id)] = r;
+            };
+            try items.score(&g.frontend, a, by_id);
+        }
+        return g.frontend.crates.items;
     }
 };
 
@@ -239,6 +250,7 @@ const Lane = struct {
     cache: ?graph.Cache = null,
     libraries: []const *const names.Crate = &.{},
     unlocked: bool = false,
+    queries: bool = false,
 
     fn planned(l: *Lane, pkg: Package, r: *Result) !void {
         const a = l.scratch.allocator();
@@ -246,48 +258,37 @@ const Lane = struct {
         const cache = &l.cache.?;
         const units = try graph.plan(a, cache, pkg.root, .{ .use_lock = !l.unlocked });
         const root = for (units, 0..) |u, i| {
-            if (std.mem.eql(u8, u.package.dir, pkg.root) and u.target.kind == .lib) break i;
+            if (std.mem.eql(u8, u.package.dir, pkg.root) and (u.target.kind == .lib or u.target.kind == .proc_macro) and !u.harness) break i;
         } else return error.MissingLibraryTarget;
-        const need = try a.alloc(bool, root + 1);
-        @memset(need, false);
-        need[root] = true;
-        var n = root + 1;
-        while (n != 0) {
-            n -= 1;
-            if (!need[n]) continue;
-            for (units[n].dependencies) |dep| {
-                if (dep.unit >= n) return error.InvalidBuildOrder;
-                need[dep.unit] = true;
-            }
-        }
-        const crates = try a.alloc(?names.Crate, need.len);
-        @memset(crates, null);
-        const symbols = if (l.libraries.len == 0) try newSymbols(a) else l.libraries[0].symbols;
+        var plan = try Session.Plan.init(a, units, root);
+        var frontend = try Session.init(a, l.libraries);
         const previous = current;
         defer current = previous;
         current = .{ .io = cache.io, .base = pkg.base };
-        for (units[0..need.len], need, 0..) |u, required, i| {
-            if (!required or u.target.kind == .proc_macro) continue;
-            var deps: std.ArrayList(names.Dependency) = .empty;
-            for (u.dependencies) |dep| {
-                if (crates[dep.unit]) |*other| {
-                    try deps.append(a, .{ .name = dep.extern_name, .crate = other });
-                } else if (i == root) try r.count(keep, "gap: proc macro dependency");
-            }
-            var set = cfg.appleSilicon;
-            set.features = u.features;
-            const env = try a.alloc(@import("../rust/names/builtin.zig").Env, u.env.len);
-            for (env, u.env) |*out, v| out.* = .{ .key = v.name, .value = v.value };
+        for (l.libraries) |lib| if (lib.faults().len != 0) {
+            try r.count(keep, "gap: incomplete sysroot");
+            break;
+        };
+        while (plan.cursor <= root) {
             const start = now();
-            crates[i] = try names.build(a, .{ .id = @fromBackingInt(@as(u32, @intCast(i + l.libraries.len))), .symbols = symbols, .libraries = l.libraries, .file = u.root, .read = Reader.read, .edition = u.edition, .cfg = set, .deps = deps.items, .env = env, .name = u.crate_name });
-            if (i != root) continue;
+            const c = try plan.next(&frontend, Reader.read) orelse return error.InvalidBuildOrder;
+            const i = plan.cursor - 1;
+            if (units[i].build_script != null) try r.count(keep, "gap: build outputs");
+            if (i != root) {
+                if (c.faults().len != 0 or c.total != c.resolved) try r.count(keep, "gap: incomplete dependency");
+                continue;
+            }
             r.ns = now() - start;
-            const c = &crates[i].?;
             r.bytes = c.bytes;
             r.resolved = c.resolved;
             r.total = c.total;
-            if (u.build_script != null) try r.count(keep, "gap: build outputs");
             try r.report(keep, c);
+            if (l.queries) {
+                const targets = try a.alloc(?*Result, frontend.crates.items.len);
+                @memset(targets, null);
+                targets[targets.len - 1] = r;
+                try items.score(&frontend, keep, targets);
+            }
         }
     }
 };
@@ -300,7 +301,7 @@ const Batch = struct {
 
     fn work(self: *const Batch, i: usize, worker: *pool.WorkerCtx) void {
         const lane = &self.lanes[worker.worker_id];
-        _ = lane.scratch.reset(.retain_capacity);
+        _ = lane.scratch.reset(.{ .retain_with_limit = 8 << 20 });
         const result = &self.results[i];
         result.* = .{};
         if (lane.cache != null) {
@@ -309,7 +310,7 @@ const Batch = struct {
             };
             return;
         }
-        result.measure(lane.scratch.allocator(), lane.keep.allocator(), self.io, self.packages[i], null, 0) catch |err| {
+        result.measure(lane.scratch.allocator(), lane.keep.allocator(), self.io, self.packages[i], null, 0, lane.queries) catch |err| {
             result.failed = err;
         };
     }
@@ -331,6 +332,10 @@ const Cluster = struct {
 };
 
 pub fn run(a: A, io: Io, roots: []const []const u8, top: usize, names_root: ?[]const u8, jobs: u32, unlocked: bool, w: *Io.Writer) !u8 {
+    return runStage(a, io, roots, top, names_root, jobs, unlocked, false, false, w);
+}
+
+pub fn runStage(a: A, io: Io, roots: []const []const u8, top: usize, names_root: ?[]const u8, jobs: u32, unlocked: bool, queries: bool, failures: bool, w: *Io.Writer) !u8 {
     var packages: std.ArrayList(Package) = .empty;
     var corpus: ?[]const u8 = null;
     if (roots.len == 1 or names_root != null) {
@@ -338,7 +343,7 @@ pub fn run(a: A, io: Io, roots: []const []const u8, top: usize, names_root: ?[]c
         const tsv = try path.join(a, &.{ dir, "top5000.tsv" });
         if (try hasFile(io, tsv)) {
             corpus = dir;
-            const src = try path.join(a, &.{ dir, "src" });
+            const src = try Io.Dir.cwd().realPathFileAlloc(io, try path.join(a, &.{ dir, "src" }), a);
             const rows = try Io.Dir.cwd().readFileAlloc(io, tsv, a, .limited(16 << 20));
             var lines = std.mem.tokenizeAny(u8, rows, "\r\n");
             while (lines.next()) |line| {
@@ -356,9 +361,9 @@ pub fn run(a: A, io: Io, roots: []const []const u8, top: usize, names_root: ?[]c
     if (packages.items.len == 0) return error.EmptyCorpus;
 
     var lib_packages: std.ArrayList(Package) = .empty;
-    const syms = try a.create(names.Symbols);
-    try syms.init(std.heap.smp_allocator);
-    defer syms.deinit();
+    const shared = try a.create(names.Symbols);
+    try shared.init(std.heap.smp_allocator);
+    defer shared.deinit();
     var libraries: std.ArrayList(*const names.Crate) = .empty;
     const ordered = names_root != null and corpus == null;
     if (names_root) |root| {
@@ -372,11 +377,10 @@ pub fn run(a: A, io: Io, roots: []const []const u8, top: usize, names_root: ?[]c
         }
         if (lib_packages.items.len != 0) {
             const lib_results = try a.alloc(Result, lib_packages.items.len);
-            const libs = try Session.runOrdered(a, io, lib_packages.items, lib_results, syms);
+            const libs = try Ordered.runOrdered(a, io, lib_packages.items, lib_results, false, shared);
             var faults: usize = 0;
-            for (libs, lib_results) |*lib, r| {
-                if (r.failed) |err| return err;
-                const c = if (lib.*) |*crate| crate else return error.LibraryNotLoaded;
+            for (lib_results) |r| if (r.failed) |err| return err;
+            for (libs) |c| {
                 faults += c.faults().len;
                 try libraries.append(a, c);
             }
@@ -386,7 +390,7 @@ pub fn run(a: A, io: Io, roots: []const []const u8, top: usize, names_root: ?[]c
     const lease = try pool.acquirePool(io, jobs);
     defer lease.release();
     const lanes = try a.alloc(Lane, if (ordered) 1 else lease.pool.threadCount());
-    for (lanes) |*lane| lane.* = .{ .scratch = .init(std.heap.smp_allocator), .keep = .init(std.heap.smp_allocator) };
+    for (lanes) |*lane| lane.* = .{ .queries = queries, .scratch = .init(std.heap.smp_allocator), .keep = .init(std.heap.smp_allocator) };
     if (corpus) |dir| for (lanes) |*lane| {
         lane.unlocked = unlocked;
         lane.libraries = libraries.items;
@@ -400,7 +404,7 @@ pub fn run(a: A, io: Io, roots: []const []const u8, top: usize, names_root: ?[]c
     const batch: Batch = .{ .io = io, .packages = packages.items, .results = results, .lanes = lanes };
     const start = now();
     if (ordered) {
-        _ = try Session.runOrdered(lanes[0].scratch.allocator(), io, packages.items, results, syms);
+        _ = try Ordered.runOrdered(lanes[0].scratch.allocator(), io, packages.items, results, queries, null);
     } else lease.pool.parallelForSteal(results.len, &batch, Batch.work);
     const elapsed = now() - start;
 
@@ -410,6 +414,17 @@ pub fn run(a: A, io: Io, roots: []const []const u8, top: usize, names_root: ?[]c
     var sum: Result = .{};
     for (packages.items, results) |pkg, *r| {
         if (r.failed) |err| try r.count(a, @errorName(err));
+        if (queries) {
+            r.total = r.definitions;
+            r.resolved = r.answered;
+            r.ns = r.query_ns;
+            if (r.ns == 0) r.bytes = 0;
+            if (r.answered != r.definitions and r.counts.count() == 0) try r.count(a, "unreported item failure");
+        }
+        if (failures and r.counts.count() != 0) {
+            try w.print("{s}: {d}/{d}\n", .{ pkg.root, r.resolved, r.total });
+            for (r.counts.keys(), r.counts.values()) |key, n| try w.print("  {d} {s}\n", .{ n, key });
+        }
         sum.bytes += r.bytes;
         sum.ns += r.ns;
         sum.resolved += r.resolved;
@@ -425,7 +440,7 @@ pub fn run(a: A, io: Io, roots: []const []const u8, top: usize, names_root: ?[]c
         }
     }
     std.mem.sortUnstable(Cluster, clusters.values(), {}, Cluster.before);
-    try w.print("names: {d}/{d} crates fully expanded and resolved, {d}/{d} paths resolved in {d} measured crates (Apple silicon, {s})\n", .{ passed, results.len, sum.resolved, sum.total, measured, if (corpus != null) "planned features" else "no features" });
+    if (queries) try w.print("items: {d}/{d} crates complete, {d}/{d} known definitions answered, {d} crates measured\n", .{ passed, results.len, sum.resolved, sum.total, measured }) else try w.print("names: {d}/{d} crates fully expanded and resolved, {d}/{d} paths resolved in {d} measured crates (Apple silicon, {s})\n", .{ passed, results.len, sum.resolved, sum.total, measured, if (corpus != null) "planned features" else "no features" });
     try w.print("wall {d:.2} ms on {d} workers, {d} bytes", .{ @as(f64, @floatFromInt(elapsed)) / 1e6, lanes.len, sum.bytes });
     if (sum.ns != 0) {
         const rate = @as(f64, @floatFromInt(sum.bytes)) * 1000 / @as(f64, @floatFromInt(sum.ns));
