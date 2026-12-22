@@ -12,7 +12,7 @@ pub const CodegenMode = enum {
     sfi_aarch64_v1,
     /// `indexable-inc/standard-compute` `sc-sfi-verify` (`GuardPage4GiB`) wire-compatible ARM64 SFI.
     sc_sfi_guard4g,
-    linux_jit,
+    linux,
 
     pub inline fn isSfi(self: CodegenMode) bool {
         return self == .sfi_aarch64_v1 or self == .sc_sfi_guard4g;

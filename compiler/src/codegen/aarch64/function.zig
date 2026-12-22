@@ -59,7 +59,7 @@ pub fn compileFunction(
     for (original.param_types[0..original.param_count]) |ty| if (ty.isVector()) return error.UnsupportedOp;
     for (original.insts.items(.ty)) |ty| if (ty.isVector()) return error.UnsupportedOp;
     // Linux and Darwin share the native register and frame conventions.
-    const mode: CodegenMode = if (syscall_target == .linux_jit) .native else syscall_target;
+    const mode: CodegenMode = if (syscall_target == .linux) .native else syscall_target;
     // The shared optimizer also feeds cross-target and sandbox builds.
     // Materialize native-only instructions in worker-local storage.
     var lowered: ?Function = null;
@@ -523,7 +523,7 @@ pub fn compileFunction(
         .rodata = rodata_patches.items,
         .globals = global_patches.items,
         .externs = extern_patches.items,
-    }, syscall_target == .linux_jit) else {};
+    }, syscall_target == .linux) else {};
     if (check.on) try check.verify(scratch, proved, code.items);
     if (mode != .native) return frame_size;
 

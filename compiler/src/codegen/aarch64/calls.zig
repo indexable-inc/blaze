@@ -248,7 +248,7 @@ pub fn syscall(self: Calls, i: ValueId, vectors: []const u5, sum: Sum, syscall_t
     if (args.len > 6) return error.TooManyCallArgs;
 
     try self.arguments(args, null);
-    if (syscall_target == .linux_jit) {
+    if (syscall_target == .linux) {
         // The runtime helpers express traps in Darwin's numbering. Linux
         // takes the number in x8 and returns negative errors directly in x0.
         const runtime = @import("../runtime.zig");

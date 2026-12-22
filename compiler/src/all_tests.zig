@@ -6,6 +6,7 @@ comptime {
     _ = @import("backend_tests/gpu.zig");
     _ = @import("backend_tests/instructions.zig");
     _ = @import("backend_tests/jit_runtime.zig");
+    _ = @import("backend_tests/linux.zig");
     _ = @import("backend_tests/optimizer.zig");
     _ = @import("backend_tests/parallel.zig");
     _ = @import("backend_tests/pool.zig");
@@ -24,7 +25,6 @@ comptime {
     _ = @import("codegen/aarch64/tests/allocation.zig");
     _ = @import("codegen/aarch64/tests/extensions.zig");
     _ = @import("codegen/aarch64/tests/peephole.zig");
-    _ = @import("codegen/elf64.zig");
     _ = @import("codegen/executable_memory.zig");
     _ = @import("codegen/macho.zig");
     _ = @import("codegen/macho_layout.zig");
