@@ -15,6 +15,15 @@ const A = std.mem.Allocator;
 const Def = ids.Def;
 
 pub const local_bit: u32 = 1 << 29;
+/// Something in the term can become something else: it has a parameter, an alias, a region, a placeholder or an
+/// unevaluated constant. Without this bit substituting, erasing and normalizing leave it as it is. Inference
+/// variables have `local_bit`.
+const moving_bit: u32 = 1 << 25;
+/// The term has an error or a hidden region. Terms with none of the three bits have no flags at all, so a question
+/// about them loads nothing. It is the higher bit: `quiet` in `flow/check/constrain.zig` takes what is below
+/// `re_static` for a term without regions, hidden ones included.
+const marked_bit: u32 = 1 << 26;
+const place_bits: u32 = moving_bit - 1;
 /// The bits of an id that say which of `Global.layers` has the term: the highest one that a part of it is in.
 const layer_shift = 27;
 const layer_bits: u32 = 3 << layer_shift;
@@ -30,15 +39,18 @@ pub const Term = enum(u32) {
     pub fn isLocal(self: Term) bool {
         return @backingInt(self) & local_bit != 0;
     }
+    pub inline fn isMoving(self: Term) bool {
+        return @backingInt(self) & moving_bit != 0;
+    }
     /// The known term of a primitive type.
     pub fn prim(p: Prim) Term {
         return @fromBackingInt(@backingInt(p));
     }
     pub const unit: Term = @fromBackingInt(first_other);
-    pub const err: Term = @fromBackingInt(first_other + 1);
+    pub const err: Term = @fromBackingInt(first_other + 1 | marked_bit);
     pub const no_args: Term = @fromBackingInt(first_other + 2);
-    pub const re_static: Term = @fromBackingInt(first_other + 3);
-    pub const re_erased: Term = @fromBackingInt(first_other + 4);
+    pub const re_static: Term = @fromBackingInt(first_other + 3 | moving_bit);
+    pub const re_erased: Term = @fromBackingInt(first_other + 4 | marked_bit);
     pub const @"i32": Term = prim(.i32);
     pub const @"usize": Term = prim(.usize);
     pub const @"bool": Term = prim(.bool);
@@ -157,8 +169,9 @@ pub fn isRegion(tag: Tag) bool {
     };
 }
 
+/// The first word of a term is its flags with the tag in the low byte.
 pub const Flags = packed struct(u32) {
-    tag: u8 = 0,
+    _: u8 = 0,
     has_infer: bool = false,
     has_param: bool = false,
     has_alias: bool = false,
@@ -172,6 +185,14 @@ pub const Flags = packed struct(u32) {
     /// One more than the largest depth that escapes the term.
     outer: u15 = 0,
 
+    fn of(first: u32) Flags {
+        return @bitCast(first & ~@as(u32, 0xff));
+    }
+    fn bits(f: Flags) u32 {
+        const moving = f.has_param or f.has_alias or f.has_region or f.has_placeholder or f.has_unevaluated or f.has_via or f.outer != 0;
+        const marked = f.has_err or f.has_hidden;
+        return (if (moving) moving_bit else 0) | (if (marked) marked_bit else 0);
+    }
     fn join(a: Flags, b: Flags) Flags {
         const facts = 0x1ff00;
         var out: Flags = @bitCast(@as(u32, @bitCast(a)) | (@as(u32, @bitCast(b)) & facts));
@@ -198,10 +219,33 @@ const known: []const []const u32 = blk: {
     break :blk &final;
 };
 
+/// Where the words of a term name other terms, so that a walk needs no `Kind`. Bit i is word i.
+const Layout = struct { terms: u8 = 0, defs: u8 = 0, binds: bool = false, own: Flags = .{} };
+const layouts: [std.enums.values(Tag).len]Layout = blk: {
+    @setEvalBranchQuota(10_000);
+    var out: [std.enums.values(Tag).len]Layout = @splat(.{});
+    for (std.meta.fieldNames(Kind), 0..) |name, i| {
+        const P = @FieldType(Kind, name);
+        if (@typeInfo(P) != .@"struct") continue;
+        for (std.meta.fieldNames(P), 1..) |field, at| {
+            const F = @FieldType(P, field);
+            if (F == Term or F == Arg) out[i].terms |= 1 << at;
+            if (F == Def) out[i].defs |= 1 << at;
+        }
+        out[i].binds = @hasField(P, "regions");
+        // What it adds itself, whatever its parts are. A `re_bound` has no parts.
+        if (out[i].terms != 0) out[i].own = Types.leaf(@unionInit(Kind, name, undefined));
+    }
+    break :blk out;
+};
+/// The bits of a word that are the term, in a `Term` and in an `Arg`.
+pub const id_bits: u32 = (1 << 30) - 1;
+
 fn head(tag: Tag, flags: Flags) u32 {
-    var f = flags;
-    f.tag = @backingInt(tag);
-    return @bitCast(f);
+    return @as(u32, @bitCast(flags)) | @backingInt(tag);
+}
+pub inline fn tagOf(first: u32) Tag {
+    return @fromBackingInt(@intCast(first & 0xff));
 }
 
 pub const Shared = Interner(u32, known, .shared);
@@ -265,12 +309,12 @@ pub const Global = struct {
         const layer = id >> layer_shift;
         // A lower layer was handed a term of a program above it.
         std.debug.assert(layer <= self.own);
-        return self.layers[layer].get(id & ~layer_bits);
+        return self.layers[layer].get(id & place_bits);
     }
 
     fn intern(self: *Global, at: u32, w: []const u32) A.Error!u32 {
         const id = try self.layers[at >> layer_shift].intern(w);
-        if (id >= 1 << layer_shift) return error.OutOfMemory;
+        if (id > place_bits) return error.OutOfMemory;
         return id | at;
     }
 
@@ -293,13 +337,14 @@ pub const Types = struct {
         return self.global.allocator();
     }
 
-    inline fn words(self: Types, t: Term) []const u32 {
+    pub inline fn words(self: Types, t: Term) []const u32 {
         const id = @backingInt(t);
-        return if (id & local_bit != 0) self.local.?.get(id & ~local_bit) else self.global.get(id);
+        return if (id & local_bit != 0) self.local.?.get(id & place_bits) else self.global.get(id);
     }
 
-    pub fn flags(self: Types, t: Term) Flags {
-        return @bitCast(self.words(t)[0]);
+    pub inline fn flags(self: Types, t: Term) Flags {
+        if (@backingInt(t) & (local_bit | moving_bit | marked_bit) == 0) return .{};
+        return .of(self.words(t)[0]);
     }
 
     /// The type whose bits a value has. A pattern only says which of them occur, and that is in the layout.
@@ -309,12 +354,12 @@ pub const Types = struct {
         return at;
     }
     pub fn tag(self: Types, t: Term) Tag {
-        return @fromBackingInt(self.flags(t).tag);
+        return tagOf(self.words(t)[0]);
     }
 
     pub fn get(self: Types, t: Term) Kind {
         const w = self.words(t);
-        switch (@as(Tag, @fromBackingInt(@as(Flags, @bitCast(w[0])).tag))) {
+        switch (tagOf(w[0])) {
             .list => return .{ .list = @ptrCast(w[1..]) },
             inline else => |k| {
                 const P = @FieldType(Kind, @tagName(k));
@@ -330,7 +375,7 @@ pub const Types = struct {
 
     pub fn items(self: Types, l: List) []const Arg {
         const w = self.words(l);
-        std.debug.assert(@as(Flags, @bitCast(w[0])).tag == @backingInt(Tag.list));
+        std.debug.assert(tagOf(w[0]) == .list);
         return @ptrCast(w[1..]);
     }
 
@@ -382,11 +427,46 @@ pub const Types = struct {
         }
     }
 
+    /// The number of an inference variable, which is its last word.
+    pub inline fn variable(self: Types, t: Term) ?u32 {
+        const w = self.words(t);
+        return switch (tagOf(w[0])) {
+            .infer, .re_infer, .ct_infer => w[w.len - 1],
+            else => null,
+        };
+    }
+    /// The words of `t` that name terms, a bit for each. A list has as many as it is long.
+    pub inline fn parts(kind: Tag) u8 {
+        return layouts[@backingInt(kind)].terms;
+    }
+    pub inline fn binds(kind: Tag) bool {
+        return layouts[@backingInt(kind)].binds;
+    }
+    /// The term with these words, whose parts another term of the same kind had otherwise.
+    pub fn remade(self: Types, w: []u32) A.Error!Term {
+        const kind = tagOf(w[0]);
+        const layout = &layouts[@backingInt(kind)];
+        var f = layout.own;
+        var layer: u32 = 0;
+        var left = layout.terms;
+        while (left != 0) : (left &= left - 1) {
+            const part = w[@ctz(left)] & id_bits;
+            f = f.join(self.flags(@fromBackingInt(part)));
+            layer = @max(layer, part & layer_bits);
+        }
+        left = layout.defs;
+        while (left != 0) : (left &= left - 1)
+            layer = @max(layer, @as(u32, self.global.layerOfDef(@bitCast(w[@ctz(left)]))) << layer_shift);
+        if (layout.binds) f.outer -|= 1;
+        w[0] = head(kind, f);
+        return self.store(f, layer, w);
+    }
+
     fn store(self: Types, f: Flags, layer: u32, w: []const u32) A.Error!Term {
-        if (!f.has_infer) return @fromBackingInt(try self.global.intern(layer, w));
+        if (!f.has_infer) return @fromBackingInt(try self.global.intern(layer, w) | f.bits());
         const id = try self.local.?.intern(w);
-        if (id >= local_bit) return error.OutOfMemory;
-        return @fromBackingInt(id | local_bit);
+        if (id > place_bits) return error.OutOfMemory;
+        return @fromBackingInt(id | local_bit | f.bits());
     }
 
     fn leaf(kind: Kind) Flags {
@@ -443,4 +523,29 @@ test "rust.types terms are unique, carry their facts and stay local with inferen
     try t.expect(!ptr.isLocal());
     var long: [100]Arg = @splat(.of(.ty, ptr));
     try t.expectEqualSlices(Arg, &long, ts.items(try ts.list(&long)));
+
+    // A term made from its words again is the same one, whatever its parts and names are.
+    @setEvalBranchQuota(100_000);
+    for ([_]Term{ ptr, ref, adt, try ts.make(.{ .param = .{ .index = 0, .name = .empty } }) }) |part| inline for (comptime std.meta.fieldNames(Kind)) |name| {
+        const P = @FieldType(Kind, name);
+        if (@typeInfo(P) != .@"struct") continue;
+        var payload: P = std.mem.zeroes(P);
+        inline for (comptime std.meta.fieldNames(P)) |field| {
+            const F = @FieldType(P, field);
+            if (F == Term) @field(payload, field) = part;
+            if (F == Arg) @field(payload, field) = .of(.ty, part);
+            if (F == Def) @field(payload, field) = def;
+        }
+        const made = try ts.make(@unionInit(Kind, name, payload));
+        // Its number says the same as its words.
+        const f: Flags = .of(ts.words(made)[0]);
+        try t.expectEqual(f, ts.flags(made));
+        try t.expectEqual(f.has_infer, made.isLocal());
+        if (f.has_param or f.has_region or f.has_alias or f.has_placeholder) try t.expect(made.isMoving());
+        if (f.has_region or f.has_hidden or f.has_alias) try t.expect(@backingInt(made) >= @backingInt(Term.re_static));
+        var copy: [8]u32 = undefined;
+        const w = ts.words(made);
+        @memcpy(copy[0..w.len], w);
+        if (Types.parts(ts.tag(made)) != 0) try t.expectEqual(made, try ts.remade(copy[0..w.len]));
+    };
 }

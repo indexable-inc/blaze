@@ -35,7 +35,7 @@ pub fn resolve(a: A, c: *Crate, owner: ids.Def) !void {
 
 const Space = enum { local, label, lifetime, macro };
 const Key = struct { name: ids.Symbol, context: ids.Context, space: Space };
-const Entry = struct { key: Key, res: Res, prev: ?usize, label_scope: u32, region: usize = 0 };
+const Entry = struct { key: Key, res: Res, prev: ?usize, label_scope: u32, constants: u32, region: usize = 0 };
 const Region = struct {
     def: ids.Def,
     constrained: bool = false,
@@ -61,6 +61,8 @@ pub const Walk = struct {
     /// What `impl Trait` is outside a signature's own types: its own type, one more parameter, or not allowed.
     impls: enum { opaque_, parameter, refused } = .opaque_,
     barrier: u32 = 0,
+    /// How many constants inside the body are around this place.
+    constants: u32 = 0,
     depth: u32 = 0,
     recursion: u32 = 0,
     macro_depth: u32 = 0,
@@ -115,7 +117,7 @@ pub const Walk = struct {
         const slot = try w.heads.getOrPut(w.a, k);
         const prev = if (slot.found_existing) slot.value_ptr.* else null;
         slot.value_ptr.* = w.stack.items.len;
-        try w.stack.append(w.a, .{ .key = k, .prev = prev, .res = res, .label_scope = w.barrier });
+        try w.stack.append(w.a, .{ .key = k, .prev = prev, .res = res, .label_scope = w.barrier, .constants = w.constants });
     }
     fn restore(w: *Walk, n: usize) void {
         while (w.stack.items.len > n) {
@@ -225,11 +227,17 @@ pub const Walk = struct {
         var first: ?Res = null;
         if (ns == .values and p.global == .no and p.qself == .none and segments.len == 1) {
             const k = w.key(t.token(segments[0]), .local);
-            if (w.lexical(k)) |e| first = e.res;
+            if (w.lexical(k)) |e| {
+                if (e.constants != w.constants) {
+                    try w.c.fault(w.at, .constant_local, w.c.symbols.get(k.name));
+                    return w.set(.err);
+                }
+                first = e.res;
+            }
         }
         var r = try w.c.resolvePath(w.owner, w.at, ns, first);
         // A module shadows a primitive as a prefix, never as a bare type.
-        if (ns == .types and p.global == .no and p.qself == .none and segments.len == 1 and r.res == .def and w.c.row(r.res.def).kind == .module) {
+        if (ns == .types and p.global == .no and p.qself == .none and segments.len == 1 and r.res == .def and w.c.column(r.res.def, .kind) == .module) {
             const word = w.c.text(w.c.symbol(w.at, t.token(segments[0])));
             if (std.meta.stringToEnum(@import("defs.zig").Prim, word)) |prim| {
                 if (prim != .never) r.res = .{ .prim = prim };
@@ -245,14 +253,20 @@ pub const Walk = struct {
     }
     fn bind(w: *Walk, p: @FieldType(tree.Node, "pat_bind")) anyerror!void {
         const k = w.key(p.name, .local);
-        if (!p.flags.by_ref and !p.flags.is_mut and p.sub == .none) {
-            if (w.c.candidate(w.owner, k.name, .values)) |r| {
-                if (r == .def) {
-                    const row = w.c.row(r.def);
-                    if (row.kind == .const_ or row.kind == .assoc_const or row.kind == .param_const or row.kind == .constructor or row.kind == .variant) return w.set(r);
-                }
+        if (w.c.candidate(w.owner, k.name, .values)) |r| if (r == .def) {
+            const plain = !p.flags.by_ref and !p.flags.is_mut and p.sub == .none;
+            const constant_ = switch (w.c.row(r.def).kind) {
+                .const_, .assoc_const, .param_const, .variant => true,
+                .constructor => w.c.unit(r.def),
+                .static => false,
+                else => null,
+            };
+            if (constant_) |is| {
+                if (is and plain) return w.set(r);
+                // An opaque macro's own names meet none of its caller's.
+                if (w.macroContext(k.context) == .root) try w.c.fault(w.at, .shadowed, w.c.symbols.get(k.name));
             }
-        }
+        };
         var r: Res = .{ .local = w.at };
         // Each nested alternative inherits the first binding transitively.
         if (w.canonical) |range| {
@@ -429,6 +443,8 @@ pub const Walk = struct {
         defer w.enclosing = outer;
         w.enclosing = try w.nested(n, .anon_const);
         w.c.rows.items(.const_context)[w.enclosing.?.index] = context;
+        w.constants += 1;
+        defer w.constants -= 1;
         try w.visit(n);
     }
     /// A constant in a parameter's default belongs to the parameter: it sees only the parameters before it.
@@ -466,6 +482,8 @@ pub const Walk = struct {
         defer w.enclosing = outer;
         const barrier = w.barrier;
         defer w.barrier = barrier;
+        const constants = w.constants;
+        defer w.constants = constants;
         switch (node) {
             // A block with items has its own traits in scope. Elsewhere the
             // body's owner says which ones are.
@@ -492,17 +510,18 @@ pub const Walk = struct {
                 // `impl A<T = impl B>` in an argument declares two parameters of the function, not one inside the other.
                 const parameter = w.phase == .input or w.impls == .parameter;
                 if (parameter) while (w.enclosing) |e| {
-                    if (w.c.row(e).kind != .param_impl) break;
-                    w.enclosing = w.c.row(e).parent;
+                    if (w.c.column(e, .kind) != .param_impl) break;
+                    w.enclosing = w.c.column(e, .parent);
                 };
                 // Without a row, lowering the type refuses it.
                 if (w.impls != .refused) w.enclosing = try w.nested(n, if (parameter) .param_impl else .opaque_type);
             },
             .block => |x| switch (x.kind) {
                 .plain, .unsafe_, .try_ => {},
-                .const_ => if (outer == null or !std.meta.eql(w.c.row(outer.?).place, w.at)) {
+                .const_ => if (outer == null or !std.meta.eql(w.c.column(outer.?, .place), w.at)) {
                     w.enclosing = try w.nested(n, .anon_const);
                     w.c.rows.items(.const_context)[w.enclosing.?.index] = .inline_body;
+                    w.constants += 1;
                 },
                 .async_, .async_move, .gen, .gen_move, .async_gen, .async_gen_move => {
                     w.enclosing = try w.nested(n, .closure);
@@ -560,9 +579,9 @@ pub const Walk = struct {
                 const outer_impls = w.impls;
                 defer w.impls = outer_impls;
                 w.impls = .refused;
-                switch (w.c.row(w.owner).kind) {
+                switch (w.c.column(w.owner, .kind)) {
                     .assoc_fn, .assoc_type, .assoc_const => for (w.ast().list(p.params)) |param| {
-                        if (w.ast().tag(param) == .param_lifetime) try w.unshadowed(w.ast().as(.param_lifetime, param).name, w.c.row(w.owner).parent);
+                        if (w.ast().tag(param) == .param_lifetime) try w.unshadowed(w.ast().as(.param_lifetime, param).name, w.c.column(w.owner, .parent));
                     },
                     else => {},
                 }
@@ -575,7 +594,7 @@ pub const Walk = struct {
                     // `fn f<I: Iterator<Item = impl A>>` and `impl<I: Iterator<Item = impl A>>` declare a parameter too.
                     const outer_impls = w.impls;
                     defer w.impls = outer_impls;
-                    switch (w.c.row(w.owner).kind) {
+                    switch (w.c.column(w.owner, .kind)) {
                         .fn_, .assoc_fn, .impl => w.impls = .parameter,
                         else => {},
                     }
@@ -842,6 +861,24 @@ test "rust.names a name of the item around, and a label outside a closure, are r
         .{ "fn f() { fn g(x: T) {} }", .unresolved_path },
         .{ "fn f() { 'a: loop { || { break 'a }; } }", .outer_label },
         .{ "fn f() { 'a: loop {} break 'a; }", .unresolved_path },
+        .{ "fn f(x: u8) { fn g() { x; } }", .outer_local },
+        .{ "fn f() { let x = 1; { struct S; impl S { fn g() { || x; } } } }", .outer_local },
+        .{ "fn f() { { let x = 1; } fn g() { x; } }", .unresolved_path },
+        .{ "fn f() { fn g() { x; } let x = 1; }", .unresolved_path },
+        .{ "fn f() { fn g() { |x: u8| 1; x; } }", .unresolved_path },
+        .{ "fn f() { let x = 1; enum E { A = x } }", .constant_local },
+        .{ "fn f() { let x = 1; const Y: u8 = x; }", .constant_local },
+        .{ "fn f(x: usize) { [0; x]; }", .constant_local },
+        .{ "fn f(x: usize) { const { x }; }", .constant_local },
+        .{ "struct T(u8); fn f() { let T = 1; }", .shadowed },
+        .{ "struct U; fn f() { let ref U = 1; }", .shadowed },
+        .{ "const C: u8 = 1; fn f() { let mut C = 1; }", .shadowed },
+        .{ "static X: u8 = 1; fn f(X: u8) {}", .shadowed },
+        .{ "enum E { A(u8), B } use E::*; fn f() { let A = 1; }", .shadowed },
+        .{ "fn f<const N: usize>() { let mut N = 1; }", .shadowed },
+        .{ "enum E {} pub(in crate::E) struct S;", .no_module },
+        .{ "mod m {} pub(in crate::m) struct S;", .unrelated_module },
+        .{ "pub(in crate::none) struct S;", .unresolved_path },
     }) |case| {
         errdefer std.debug.print("{s}\n", .{case[0]});
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

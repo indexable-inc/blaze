@@ -97,7 +97,7 @@ pub fn outer(c: anytype, term: T) !T {
 /// Rewrites both sides' aliases, or says that one waits for a variable.
 fn settle(c: anytype, e: E, a: *T, b: *T) !bool {
     // A variable inside can be bound to an alias, which only the resolved type shows.
-    for ([_]*T{ a, b }) |t| if (c.ts.flags(t.*).has_infer) {
+    for ([_]*T{ a, b }) |t| if (t.*.isLocal()) {
         const known = try c.table.resolve(t.*);
         if (c.ts.flags(known).has_alias) t.* = known;
     };
@@ -234,7 +234,7 @@ pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
         }
     }
     if (y == .adt and c.q.lang(.error_union) == y.adt.def) {
-        if (c.ts.flags(a).has_infer or c.ts.flags(a).has_param) return error.UnresolvedUnionSource;
+        if (a.isLocal() or c.ts.flags(a).has_param) return error.UnresolvedUnionSource;
         if (try @import("../../types/unions.zig").injection(c.ts, y.adt.def, b, a) == null)
             return c.fault(e, .mismatched_types, a, b);
         const widen = c.q.lang(.error_union_widen) orelse return error.MissingUnionWiden;
@@ -504,7 +504,7 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
         .yield_, .suspend_, .inline_for, .downcast, .zero_sized => return error.BodyExpressionDispatch,
         .closure => return error.BodyExpressionDispatch,
         .repeat => |x| {
-            const place_ = c.q.row(x.len).place;
+            const place_ = c.q.column(x.len, .place);
             const inferred = c.q.node(x.len) == .expr_infer;
             if (!inferred) _ = try c.anonymous(x.len, .usize);
             const raw = if (inferred) try c.table.fresh(.const_, .general) else blk: {
@@ -636,7 +636,7 @@ fn metadataTail(c: anytype, start: T) !T {
                 if (info.kind != .struct_) return t;
                 const fields = info.variants[0].fields;
                 if (fields.len == 0) return t;
-                t = try calls.normalized(c, try fold.erase(c.ts, try fold.subst(c.ts, try c.q.typeOf(fields[fields.len - 1]), a.args)));
+                t = try calls.normalized(c, try fold.substErase(c.ts, try c.q.typeOf(fields[fields.len - 1]), a.args));
             },
             .tuple => |tup| {
                 const fields = c.ts.items(tup.elems);
@@ -742,7 +742,7 @@ pub fn validate(c: anytype) !void {
                             return c.fault(e, .thin_to_wide, a, b);
                         // Nobody knows the metadata of a type that no value replaces, so it is only its own.
                         const start = try metadataTail(c, left.ptr.ty);
-                        const known = !c.ts.flags(start).has_infer and !c.ts.flags(end).has_infer and c.ts.tag(start) != .dynamic;
+                        const known = !start.isLocal() and !end.isLocal() and c.ts.tag(start) != .dynamic;
                         if (known and (rigid or c.ts.tag(start) == .param or c.ts.tag(start) == .alias)) return c.fault(e, .invalid_cast, a, b);
                     }
                     return error.NonScalarCast;

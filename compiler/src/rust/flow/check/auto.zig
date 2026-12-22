@@ -222,7 +222,8 @@ pub fn Auto(comptime Q: type) type {
                 .outlives_ty => |v| {
                     const x = try fold.subst(s.ts, v.ty, args);
                     const flags = s.ts.flags(x);
-                    if (v.regions != 0 or outlives.mentions(s.ts, x) or flags.has_param or flags.has_alias) return .refused;
+                    if (v.regions != 0 or outlives.mentions(s.ts, x)) return .refused;
+                    if ((flags.has_param or flags.has_alias) and try outlives.judge(s.ts, s.q, s.env, {}, x, .re_static) != .proved) return .refused;
                 },
                 else => return .refused,
             };

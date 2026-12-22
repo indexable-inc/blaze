@@ -19,14 +19,17 @@ pub const Sharing = enum { shared, single };
 pub fn Interner(comptime T: type, comptime known: []const []const T, comptime sharing: Sharing) type {
     return struct {
         const Self = @This();
-        const chunk_bits = 14;
-        const chunk_words = 1 << chunk_bits;
+        /// Words by which ids count. Items of words start at even ones, which leaves their owner a bit.
+        const unit = if (T == u32) 2 else 1;
+        const chunk_words = 1 << 14;
+        const chunk_ids = chunk_words / unit;
+        const chunk_bits = std.math.log2_int(u32, chunk_ids);
         const max_chunks = 1 << 15;
         const shard_bits = if (sharing == .shared) 6 else 0;
         const empty = std.math.maxInt(u32);
         comptime {
             // Chunk 0 is never allocated: its ids are the known items.
-            std.debug.assert(known.len < chunk_words);
+            std.debug.assert(known.len < chunk_ids);
         }
 
         const Entry = packed struct(u64) { id: u32 = empty, tag: u32 = 0 };
@@ -43,7 +46,7 @@ pub fn Interner(comptime T: type, comptime known: []const []const T, comptime sh
             table: Atomic(?*Table) = .init(null),
             lock: Lock = .{},
             used: u32 = 0,
-            /// Free words of the current chunk.
+            /// The id of the next item, and the free words after it in its chunk.
             next: u32 = 0,
             left: u32 = 0,
         };
@@ -76,8 +79,12 @@ pub fn Interner(comptime T: type, comptime known: []const []const T, comptime sh
         pub inline fn get(self: *const Self, id: u32) []const T {
             if (id < known.len) return known[id];
             // Whoever handed over the id published the chunk and the item first.
-            const words = self.chunks[id >> chunk_bits].load(.monotonic).? + (id & (chunk_words - 1));
+            const words = self.placeOf(id);
             return @as([*]const T, @ptrCast(words + 1))[0..words[0]];
+        }
+
+        inline fn placeOf(self: *const Self, id: u32) [*]u32 {
+            return self.chunks[id >> chunk_bits].load(.monotonic).? + (id & (chunk_ids - 1)) * unit;
         }
 
         pub fn intern(self: *Self, item: []const T) A.Error!u32 {
@@ -94,7 +101,7 @@ pub fn Interner(comptime T: type, comptime known: []const []const T, comptime sh
 
         fn append(self: *Self, s: *Shard, item: []const T) A.Error!u32 {
             const len = std.math.cast(u32, item.len) orelse return error.OutOfMemory;
-            const need = 1 + (std.math.divCeil(usize, item.len * @sizeOf(T), 4) catch unreachable);
+            const need = std.mem.alignForward(usize, 1 + (std.math.divCeil(usize, item.len * @sizeOf(T), 4) catch unreachable), unit);
             const id = if (need > chunk_words)
                 // Longer than a chunk: neighbouring chunks in one piece, all its own.
                 try self.reserve(std.math.divCeil(usize, need, chunk_words) catch unreachable)
@@ -103,17 +110,17 @@ pub fn Interner(comptime T: type, comptime known: []const []const T, comptime sh
                     s.next = try self.reserve(1);
                     s.left = chunk_words;
                 }
-                defer s.next += @intCast(need);
+                defer s.next += @intCast(need / unit);
                 s.left -= @intCast(need);
                 break :blk s.next;
             };
-            const words = self.chunks[id >> chunk_bits].load(.monotonic).? + (id & (chunk_words - 1));
+            const words = self.placeOf(id);
             words[0] = len;
             @memcpy(@as([*]T, @ptrCast(words + 1))[0..item.len], item);
             return id;
         }
 
-        /// The id of the first word of `n` new chunks.
+        /// The first id of `n` new chunks.
         fn reserve(self: *Self, n: usize) A.Error!u32 {
             if (n >= max_chunks) return error.OutOfMemory;
             const words = try self.arena.allocator().alloc(u32, n * chunk_words);

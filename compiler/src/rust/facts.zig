@@ -64,7 +64,7 @@ pub const Facts = struct {
             const c = db.crates[d.crate];
             if (item(c, d)) continue;
             if (homes[i] == none) {
-                const p = c.row(d).parent;
+                const p = c.column(d, .parent);
                 const at = f.position(p).?;
                 homes[i] = if (item(c, p)) @intCast(at * parts + @backingInt(Part.shell)) else homes[at];
                 var out: Sink = .{};
@@ -298,7 +298,7 @@ fn Walk(comptime To: type) type {
         }
         /// False when there is none.
         fn body(w: *Self) A.Error!bool {
-            const p = w.c.row(w.d).place;
+            const p = w.c.column(w.d, .place);
             const value = switch (w.c.ast(p.buffer).get(p.node)) {
                 .item_fn => |x| x.body,
                 inline .item_const, .item_static => |x| x.value,

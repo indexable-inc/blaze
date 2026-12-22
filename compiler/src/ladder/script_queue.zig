@@ -303,7 +303,6 @@ pub const Queue = struct {
             if (over) try q.w.print("readers keep the {d} outputs of tools {s}: this run has {d}. Run it with the roots of the larger run (--all).\n", .{ b.count, b.tools[0..8], store.count });
             return;
         };
-        if (over) return store.commit(a);
         try store.commit(a);
     }
 

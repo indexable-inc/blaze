@@ -16,6 +16,10 @@ pub const Code = enum(u16) {
     immutable = 384,
     double_mut = 499,
     conflict = 502,
+    /// The second borrow, the first, or both are a closure's exclusive one through a reference.
+    capture_after = 500,
+    before_capture = 501,
+    captured_twice = 524,
     borrowed_use = 503,
     borrowed_move = 505,
     borrowed_assign = 506,
@@ -23,11 +27,15 @@ pub const Code = enum(u16) {
     indexed_move = 508,
     destructor_move = 509,
     tested = 510,
+    /// What a closure captured by reference ends before the closure does.
+    captured_escape = 373,
     escape = 515,
     readonly = 594,
     borrow_mut = 596,
     dangling = 597,
     temporary = 716,
+    /// The destructor of what holds the place could still use it.
+    destroyed = 713,
     thread_borrow = 712,
     // Rules of the blaze edition; rustc has no number for them.
     arithmetic_may_overflow = 60002,

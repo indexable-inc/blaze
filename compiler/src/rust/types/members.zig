@@ -164,7 +164,7 @@ pub const Members = struct {
             .key = try ts.make(.{ .adt = .{ .def = def, .args = try ts.list(&.{ .of(.ty, f.container), .of(.const_, zero), .of(.const_, try number(ts, i)) }) } }),
             .value = switch (f.kind) {
                 .tuple => |elems| ts.items(elems)[i].term(),
-                .fields => |s| try fold.erase(ts, try fold.subst(ts, try q.typeOf(s.defs[i]), s.args)),
+                .fields => |s| try fold.substErase(ts, try q.typeOf(s.defs[i]), s.args),
                 .variants => unreachable,
             },
         };
@@ -186,7 +186,7 @@ pub fn reflectable(ts: ty.Types, q: anytype, t: T) !?bool {
             // A reference to a packed field can be unaligned.
             if (adt.kind != .struct_ or adt.repr.pack != null) return false;
             if ((try q.marks(x.def)).contains(.reflect)) return true;
-            for (adt.variants[0].fields) |f| if (q.row(f).vis != .public) return false;
+            for (adt.variants[0].fields) |f| if (q.column(f, .vis) != .public) return false;
             return true;
         },
         .param, .placeholder, .alias, .infer => return null,

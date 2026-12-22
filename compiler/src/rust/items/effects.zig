@@ -34,7 +34,7 @@ pub fn declared(q: anytype, d: Def, foreign: bool) !Row {
     if (node == .item_fn) {
         const range = node.item_fn.effects;
         if (range.start != range.end) {
-            const v = q.db.crates[d.crate].view(q.row(d).place.buffer);
+            const v = q.db.crates[d.crate].view(q.column(d, .place).buffer);
             var row: Row = 0;
             var i = @backingInt(range.start) + 2;
             while (i < @backingInt(range.end) - 1) : (i += 2) {
