@@ -2,7 +2,7 @@ const std = @import("std");
 
 test "rust.code an assignment inside another value ends the old one first" {
     var rows: @import("../programs.zig").Rows = .{};
-    const prefix = "#[lang=\"copy\"] trait Copy{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} struct R(*mut i32,i32); impl Drop for R{fn drop(&mut self){unsafe{*self.0=*self.0*10+self.1}}} struct W<T>{a:T,b:i32} struct G<T>{a:T} impl<T> Drop for G<T>{fn drop(&mut self){}} ";
+    const prefix = "#[lang=\"copy\"] trait Copy{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} #[lang=\"drop_glue\"] fn drop_glue<T>(_: &mut T) {} struct R(*mut i32,i32); impl Drop for R{fn drop(&mut self){unsafe{*self.0=*self.0*10+self.1}}} struct W<T>{a:T,b:i32} struct G<T>{a:T} impl<T> Drop for G<T>{fn drop(&mut self){}} ";
     inline for (.{
         // Behind a reference, then the owner.
         .{ "fn put<T>(x:&mut T,y:T){*x=y} fn g(n:*mut i32){let mut x=R(n,1); put(&mut x,R(n,2));}", 12 },
@@ -18,7 +18,7 @@ test "rust.code an assignment inside another value ends the old one first" {
 
 test "rust.code patterns with alternatives, nested bindings and slice rests run" {
     var rows: @import("../programs.zig").Rows = .{};
-    const prefix = "#[lang=\"copy\"] trait Copy{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} #[lang=\"panic_bounds_check\"] fn bounds(_:usize,_:usize)->!{loop{}} enum O{A(i32),B(i32),C} ";
+    const prefix = "#[lang=\"copy\"] trait Copy{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} #[lang=\"drop_glue\"] fn drop_glue<T>(_: &mut T) {} #[lang=\"panic_bounds_check\"] fn bounds(_:usize,_:usize)->!{loop{}} enum O{A(i32),B(i32),C} ";
     inline for (.{
         .{ "fn g(x:O)->i32{match x{O::A(y)|O::B(y)=>y,O::C=>5}} fn f()->i32{g(O::A(100))+g(O::B(20))+g(O::C)}", 125 },
         .{ "fn g(x:i32,y:i32)->i32{match (x,y){(1,z)|(z,1)=>z,_=>0}} fn f()->i32{g(1,40)+g(2,1)+g(3,3)}", 42 },
@@ -36,7 +36,7 @@ test "rust.code patterns with alternatives, nested bindings and slice rests run"
 test "rust.code the offset of a nested field, of a variant's field and in a union" {
     var rows: @import("../programs.zig").Rows = .{};
     const prefix = "#![feature(no_core,lang_items,offset_of_enum)] #![no_core] #![no_main] #[lang=\"pointee_sized\"] pub trait PointeeSized {} #[lang=\"meta_sized\"] pub trait MetaSized: PointeeSized {} #[lang=\"sized\"] pub trait Sized: MetaSized {} " ++
-        "#[lang=\"copy\"] trait Copy{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} #[rustc_intrinsic] #[lang=\"offset_of\"] const fn offset_of<T:PointeeSized>(variant:u32,field:u32)->usize; ";
+        "#[lang=\"copy\"] trait Copy{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} #[lang=\"drop_glue\"] fn drop_glue<T>(_: &mut T) {} #[rustc_intrinsic] #[lang=\"offset_of\"] const fn offset_of<T:PointeeSized>(variant:u32,field:u32)->usize; ";
     inline for (.{
         .{ "#[repr(C)] struct B{x:u16,y:i64} #[repr(C)] struct R{a:u8,b:B} fn f()->i32{(builtin # offset_of(R,b.y)) as i32}", 16 },
         .{ "#[repr(C)] struct R<T>(u8,T); fn g<T>()->usize{const{builtin # offset_of(R<T>,1)}} fn f()->i32{(g::<u8>()*100+g::<i64>()) as i32}", 108 },
@@ -48,7 +48,7 @@ test "rust.code the offset of a nested field, of a variant's field and in a unio
 
 test "rust.code closures over parts of a place run" {
     var rows: @import("../programs.zig").Rows = .{};
-    const prefix = "#[lang=\"drop\"] trait Dispose {} struct V{a:i32,b:(i32,i32)} fn once<F:FnOnce()->i32>(f:F)->i32{f()} #[lang=\"unsize\"] trait Unsize<T:PointeeSized>:PointeeSized{} #[lang=\"coerce_unsized\"] trait CoerceUnsized<T:PointeeSized>{} ";
+    const prefix = "#[lang=\"drop\"] trait Dispose {} #[lang=\"drop_glue\"] fn drop_glue<T>(_: &mut T) {} struct V{a:i32,b:(i32,i32)} fn once<F:FnOnce()->i32>(f:F)->i32{f()} #[lang=\"unsize\"] trait Unsize<T:PointeeSized>:PointeeSized{} #[lang=\"coerce_unsized\"] trait CoerceUnsized<T:PointeeSized>{} ";
     const mono = @import("../../mono/mod.zig");
     const callable = mono.closure_fixture[0..comptime std.mem.indexOf(u8, mono.closure_fixture, "#[unsafe(no_mangle)]").?];
     inline for (.{
@@ -68,7 +68,7 @@ test "rust.code closures over parts of a place run" {
 
 test "rust.code borrowed constants, struct updates and repeated constants run" {
     var rows: @import("../programs.zig").Rows = .{};
-    const prefix = "#[lang=\"copy\"] trait Copy{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} #[lang=\"panic_bounds_check\"] fn bounds(_:usize,_:usize)->!{loop{}} struct W(i32); enum E{A,B(i32),C{x:W}} ";
+    const prefix = "#[lang=\"copy\"] trait Copy{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} #[lang=\"drop_glue\"] fn drop_glue<T>(_: &mut T) {} #[lang=\"panic_bounds_check\"] fn bounds(_:usize,_:usize)->!{loop{}} struct W(i32); enum E{A,B(i32),C{x:W}} ";
     inline for (.{
         .{ "fn g()->&'static [E;3]{&[E::A,E::B(3),E::C{x:W(-1)}]} fn v(e:&E)->i32{match e{E::A=>10,E::B(n)=>*n,E::C{x}=>x.0}} fn f()->i32{let [a,b,c]=g(); v(a)+v(b)+v(c)}", 12 },
         .{ "struct P{a:W,b:W,c:i32} fn g(p:P)->P{P{b:W(5),..p}} fn f()->i32{let p=g(P{a:W(1),b:W(20),c:300}); p.a.0+p.b.0+p.c}", 306 },
@@ -89,7 +89,7 @@ test "rust.code borrowed constants, struct updates and repeated constants run" {
 // The shared form of each operator gives the first half and the mutable one the second, so the result says which ran.
 test "rust.code a place that is borrowed to change it is reached mutably all the way down" {
     var rows: @import("../programs.zig").Rows = .{};
-    const prefix = "#[lang=\"copy\"] trait Copy{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} #[lang=\"deref\"] trait Deref{#[lang=\"deref_target\"] type Target:?Sized; fn deref(&self)->&Self::Target;} #[lang=\"deref_mut\"] trait DerefMut:Deref{fn deref_mut(&mut self)->&mut Self::Target;} " ++
+    const prefix = "#[lang=\"copy\"] trait Copy{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} #[lang=\"drop_glue\"] fn drop_glue<T>(_: &mut T) {} #[lang=\"deref\"] trait Deref{#[lang=\"deref_target\"] type Target:?Sized; fn deref(&self)->&Self::Target;} #[lang=\"deref_mut\"] trait DerefMut:Deref{fn deref_mut(&mut self)->&mut Self::Target;} " ++
         "#[lang=\"index\"] trait Index<I>{type Output:?Sized; fn index(&self,i:I)->&Self::Output;} #[lang=\"index_mut\"] trait IndexMut<I>:Index<I>{fn index_mut(&mut self,i:I)->&mut Self::Output;} " ++
         "struct N(i32); impl N{fn set(&mut self,n:i32){self.0=n;} fn get(&self)->i32{self.0}} struct H{n:N} " ++
         "struct V<T>(T,T); impl<T> Index<usize> for V<T>{type Output=T; fn index(&self,_:usize)->&T{&self.0}} impl<T> IndexMut<usize> for V<T>{fn index_mut(&mut self,_:usize)->&mut T{&mut self.1}} " ++

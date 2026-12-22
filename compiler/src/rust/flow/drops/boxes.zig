@@ -7,8 +7,14 @@ const ty = @import("../../types/ty.zig");
 const types = @import("../../types/mod.zig");
 const A = std.mem.Allocator;
 
-pub fn lower(a: A, ts: ty.Types, solver: anytype, b: *const g.Body) !g.Body {
-    var s = Boxes(@TypeOf(solver)){ .a = a, .ts = ts, .solver = solver, .b = b };
+pub fn lower(a: A, ts: ty.Types, q: anytype, cache: *types.solve.Cache, b: *const g.Body) !g.Body {
+    for (b.projections) |step| {
+        if (step == .deref) break;
+    } else return b.*;
+    var table = types.infer.Table.init(a, ts);
+    table.erased = true;
+    var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, cache, .no_args);
+    var s = Boxes(@TypeOf(&solver)){ .a = a, .ts = ts, .solver = &solver, .b = b };
     for (b.statements) |stmt| try s.scan(stmt);
     for (b.operands) |op| try s.scan(op);
     for (b.blocks) |block| try s.scan(block.terminator);
@@ -23,6 +29,24 @@ pub fn lower(a: A, ts: ty.Types, solver: anytype, b: *const g.Body) !g.Body {
     return out;
 }
 
+/// The fields from a box to its pointer.
+pub fn pointer(a: A, ts: ty.Types, solver: anytype, box: ty.Ty) ![]const g.Projection {
+    var out: std.ArrayList(g.Projection) = .empty;
+    var t = box;
+    while (true) switch (ts.get(t)) {
+        .ptr, .pattern => break,
+        .adt => |adt| {
+            const info = try solver.q.adt(adt.def);
+            if (info.kind != .struct_ or info.variants[0].fields.len == 0 or out.items.len == 8) return error.GapBoxPointer;
+            t = try types.fold.erase(ts, try types.fold.subst(ts, try solver.q.typeOf(info.variants[0].fields[0]), adt.args));
+            _ = try solver.normalize(&t);
+            try out.append(a, .{ .field = .{ .index = 0, .ty = t } });
+        },
+        else => return error.GapBoxPointer,
+    };
+    return out.items;
+}
+
 fn Boxes(comptime Solver: type) type {
     return struct {
         a: A,
@@ -33,7 +57,6 @@ fn Boxes(comptime Solver: type) type {
         moved: IdMap(g.Place, g.Range) = .empty,
         /// The path to the pointer inside each box whose length or vtable is read. Elsewhere the same place is the box.
         measured: IdMap(g.Place, g.Range) = .empty,
-        /// The fields from a box to its pointer.
         inside: IdMap(ty.Ty, []const g.Projection) = .empty,
         projections: std.ArrayList(g.Projection) = .empty,
 
@@ -74,31 +97,21 @@ fn Boxes(comptime Solver: type) type {
             const start = std.math.cast(u32, s.projections.items.len) orelse return error.TooManyDropProjections;
             t = s.b.locals[@backingInt(p.local)].ty;
             for (path) |step| {
-                if (step == .deref and s.ts.tag(t) == .adt) try s.projections.appendSlice(s.a, try s.pointer(t));
+                if (step == .deref and s.ts.tag(t) == .adt) try s.projections.appendSlice(s.a, try s.inner(t));
                 try s.projections.append(s.a, step);
                 t = try g.stepType(s.ts, t, step);
             }
-            if (measured and s.ts.tag(t) == .adt) try s.projections.appendSlice(s.a, try s.pointer(t));
+            if (measured and s.ts.tag(t) == .adt) try s.projections.appendSlice(s.a, try s.inner(t));
             try paths.put(s.a, p, .{ .start = start, .len = std.math.cast(u32, s.projections.items.len - start) orelse return error.TooManyDropProjections });
         }
 
-        fn pointer(s: *S, box: ty.Ty) ![]const g.Projection {
-            if (s.inside.get(box)) |known| return known;
-            var out: std.ArrayList(g.Projection) = .empty;
-            var t = box;
-            while (true) switch (s.ts.get(t)) {
-                .ptr, .pattern => break,
-                .adt => |adt| {
-                    const info = try s.solver.q.adt(adt.def);
-                    if (info.kind != .struct_ or info.variants[0].fields.len == 0 or out.items.len == 8) return error.GapBoxPointer;
-                    t = try types.fold.erase(s.ts, try types.fold.subst(s.ts, try s.solver.q.typeOf(info.variants[0].fields[0]), adt.args));
-                    _ = try s.solver.normalize(&t);
-                    try out.append(s.a, .{ .field = .{ .index = 0, .ty = t } });
-                },
-                else => return error.GapBoxPointer,
+        fn inner(s: *S, box: ty.Ty) ![]const g.Projection {
+            const known = try s.inside.getOrPut(s.a, box);
+            if (!known.found_existing) known.value_ptr.* = pointer(s.a, s.ts, s.solver, box) catch |err| {
+                _ = s.inside.remove(box);
+                return err;
             };
-            try s.inside.put(s.a, box, out.items);
-            return out.items;
+            return known.value_ptr.*;
         }
 
         fn copy(s: *S, comptime T: type, items: []const T) ![]const T {

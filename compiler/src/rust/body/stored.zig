@@ -70,13 +70,13 @@ pub fn checked(q: *Worker, d: Def) query.Error!*const Checked {
 
 /// Memory that a worker's checks share. A check can need the value of a constant, whose body is
 /// checked meanwhile, so it is emptied only between outermost checks.
-const Room = struct {
+pub const Room = struct {
     solved: Solved,
     arena: std.heap.ArenaAllocator,
     local: ty.Types.Local,
     depth: u32,
 
-    fn enter(q: *Worker) A.Error!*Room {
+    pub fn enter(q: *Worker) A.Error!*Room {
         const room: *Room = if (q.checker) |known| @ptrCast(@alignCast(known)) else new: {
             const backing = q.query_scratch orelse q.a;
             const room = try q.a.create(Room);
@@ -189,7 +189,7 @@ fn pack(a: A, b: Checked.Body) A.Error!Checked.Body {
 }
 
 /// Whether `v` names a term of the check's own interner.
-fn lent(v: anytype) bool {
+pub fn lent(v: anytype) bool {
     const V = @TypeOf(v);
     if (V == ty.Term) return @backingInt(v) & ty.local_bit != 0;
     switch (@typeInfo(V)) {
@@ -243,7 +243,7 @@ fn points(comptime V: type) bool {
 }
 
 /// The same value in memory of its own, without room to grow.
-fn copy(a: A, v: anytype) A.Error!@TypeOf(v) {
+pub fn copy(a: A, v: anytype) A.Error!@TypeOf(v) {
     const V = @TypeOf(v);
     if (comptime !points(V)) return v;
     switch (@typeInfo(V)) {
@@ -297,4 +297,65 @@ pub fn closures(q: *Worker, owner: Def) query.Error![]const Closure {
     }
     std.mem.sortUnstable(Closure, out, {}, Closure.before);
     return out;
+}
+
+/// The type that a body gives the opaque type `def`, in the parameters that name `def`.
+pub fn revealed(q: *Worker, def: Def) query.Error!ty.Ty {
+    return reveal(q, def) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Cycle => error.Cycle,
+        else => q.failed(def, err),
+    };
+}
+
+/// `revealed` with the name of what failed.
+pub fn reveal(q: *Worker, def: Def) anyerror!ty.Ty {
+    const owner = query.definer(q, def) orelse return error.GapOpaqueDefinition;
+    switch (q.kind(owner)) {
+        .fn_, .assoc_fn => {
+            // The impl that `Self` selects declares its own.
+            if (q.parent(owner)) |p| if (q.kind(p) == .trait) return error.GapTraitOpaque;
+            return (try valueOf(q, owner, def)).ty;
+        },
+        .type_alias => {},
+        else => return error.GapOpaqueDefinition,
+    }
+    var known: ?ty.Ty = null;
+    for (q.opaqueOwners(owner)) |d| {
+        const t = try aliased(q, d, def, try q.identity(owner));
+        if (known) |k| if (k != t) return error.GapOpaqueInstantiation;
+        known = t;
+    }
+    return known orelse error.GapOpaqueDefinition;
+}
+
+fn valueOf(q: *Worker, owner: Def, def: Def) anyerror!typed.Opaque {
+    switch ((try checked(q, owner)).*) {
+        .body => |*b| for (b.t.opaque_defs) |found| if (found.def == def) return found,
+        .fault => |f| return q.report(owner, f.code.state(), @tagName(f.code)),
+        .refused => |r| return q.failed(owner, r.err),
+    }
+    return error.GapOpaqueDefinition;
+}
+
+/// The value that `owner` gives the opaque type `def` of an alias. It is in the parameters of `owner`,
+/// and the names that `owner` gave the alias's own say which of `args` each is.
+fn aliased(q: *Worker, owner: Def, def: Def, args: ty.List) anyerror!ty.Ty {
+    const ts = q.types;
+    const found = try valueOf(q, owner, def);
+    const named = ts.items(found.args orelse return error.GapOpaqueDefinition);
+    const given = ts.items(args);
+    if (named.len != given.len) return error.GapOpaqueDefinition;
+    const own = ts.items(try q.identity(owner));
+    if (own.len != (try q.generics(owner)).count()) return error.GapOpaqueDefinition;
+    const out = try q.a.alloc(ty.Arg, own.len);
+    defer q.a.free(out);
+    for (out, own) |*slot, param| {
+        // The body's check refused a value with a parameter that the alias does not name, so this one is not in it.
+        slot.* = if (param.sort == .region) .of(.region, .re_erased) else param;
+        if (param.sort != .region) for (named, given) |name, arg| if (name.term() == param.term()) {
+            slot.* = arg;
+        };
+    }
+    return @import("../types/fold.zig").subst(ts, found.ty, try ts.list(out));
 }

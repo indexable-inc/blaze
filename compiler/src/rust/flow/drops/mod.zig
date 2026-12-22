@@ -61,6 +61,7 @@ pub fn elaborate(a: A, ts: ty.Types, q: anytype, b: *const g.Body, facts: Facts)
         out.targets = s.targets.items;
         out.operands = s.operands.items;
         out.locals = s.locals.items;
+        out.owing = @intCast(b.locals.len);
     }
     out.statements = s.stmts.items;
     out.statement_origins = s.origins.items;

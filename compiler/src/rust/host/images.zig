@@ -62,6 +62,8 @@ pub const Store = struct {
     published: ?Library = null,
     /// How many scripts have outputs.
     count: usize = 0,
+    /// How many roots, in download order, that run looked at.
+    roots: usize = 0,
     /// Set when readers may use scripts that our own back end compiled.
     native: ?Digest = null,
 
@@ -91,6 +93,8 @@ pub const Store = struct {
             _ = std.fmt.hexToBytes(&digest, native) catch return error.CorruptHostStore;
             store.native = digest;
         }
+        const roots = lines.next() orelse "";
+        if (roots.len != 0) store.roots = std.fmt.parseUnsigned(usize, roots, 10) catch return error.CorruptHostStore;
         return store;
     }
 
@@ -102,7 +106,7 @@ pub const Store = struct {
     /// Lets readers use this store from now on. The caller holds HOME/lock.
     pub fn commit(self: Store, a: A) !void {
         const library = self.published orelse Library{ .root = "", .outputs = "" };
-        const text = try std.fmt.allocPrint(a, "{s}\n{s}\n{d}\n{s}\n{s}\n{s}\n", .{ try hex(a, self.compiler), self.tools, self.count, library.root, if (self.published == null) "" else library.outputs[library.outputs.len - 64 ..], if (self.native) |digest| try hex(a, digest) else "" });
+        const text = try std.fmt.allocPrint(a, "{s}\n{s}\n{d}\n{s}\n{s}\n{s}\n{d}\n", .{ try hex(a, self.compiler), self.tools, self.count, library.root, if (self.published == null) "" else library.outputs[library.outputs.len - 64 ..], if (self.native) |digest| try hex(a, digest) else "", self.roots });
         try replace(self.io, try join(a, &.{ self.home, try ready(a) }), text);
     }
 
@@ -823,7 +827,7 @@ test "rust.host image packages name every library and no macro crate" {
     try t.expect(try Store.open(a, t.io, base) == null);
     var done = store;
     done.tools = &@as([64]u8, @splat('2'));
-    done.count = 3;
+    done.count, done.roots = .{ 3, 300 };
     for ([_]?Library{ null, .{ .root = base, .outputs = try done.recorded(a, &@as([64]u8, @splat('3'))) } }) |library| {
         done.published = library;
         try done.commit(a);
