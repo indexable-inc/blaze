@@ -61,6 +61,8 @@ pub const Walk = struct {
     barrier: u32 = 0,
     /// How many constants inside the body are around this place.
     constants: u32 = 0,
+    /// In the type of a constant parameter, which names no other parameter.
+    fixed: bool = false,
     depth: u32 = 0,
     recursion: u32 = 0,
     macro_depth: u32 = 0,
@@ -111,6 +113,10 @@ pub const Walk = struct {
         try w.c.fault(w.at, if (w.c.outerParameter(w.owner, name, .types)) .outer_parameter else .unresolved_path, w.c.symbols.get(name));
         try w.set(.err);
     }
+    fn dependent(w: *Walk, name: ids.Symbol) !void {
+        try w.c.fault(w.at, .dependent_parameter, w.c.symbols.get(name));
+        try w.set(.err);
+    }
     fn push(w: *Walk, k: Key, res: Res) !void {
         const slot = try w.heads.getOrPut(w.a, k);
         const prev = if (slot.found_existing) slot.value_ptr.* else null;
@@ -137,6 +143,7 @@ pub const Walk = struct {
                 r.bound_lifetime.depth = w.depth - r.bound_lifetime.depth;
                 return w.set(r);
             }
+            if (w.fixed) return w.dependent(k.name);
             const reg = &w.regions.items[e.region];
             switch (w.phase) {
                 .bounds => reg.in_bounds = true,
@@ -147,7 +154,7 @@ pub const Walk = struct {
             }
             return w.pending.append(w.a, .{ .place = w.at, .region = e.region, .depth = w.depth });
         }
-        if (w.c.candidate(w.owner, k.name, .types)) |r| return w.set(r);
+        if (w.c.candidate(w.owner, k.name, .types)) |r| return if (w.fixed) w.dependent(k.name) else w.set(r);
         return w.missing(k.name);
     }
     fn regionRes(r: Region, depth: u32) Res {
@@ -241,6 +248,10 @@ pub const Walk = struct {
                 if (prim != .never) r.res = .{ .prim = prim };
             }
         }
+        if (w.fixed and r.res == .def) switch (w.c.row(r.res.def).kind) {
+            .param_type, .param_const => return w.dependent(w.c.symbol(w.at, t.token(segments[0]))),
+            else => {},
+        };
         try w.c.record(w.at, r);
         const old = w.phase;
         defer w.phase = old;
@@ -593,7 +604,12 @@ pub const Walk = struct {
                 try w.default(n, p.default);
             },
             .param_const => |p| {
-                try w.visit(p.ty);
+                {
+                    const free = w.fixed;
+                    defer w.fixed = free;
+                    w.fixed = !w.c.enables(try w.c.symbols.intern("generic_const_parameter_types"));
+                    try w.visit(p.ty);
+                }
                 try w.default(n, p.default);
             },
             .where_bound => |p| {
@@ -866,6 +882,10 @@ test "rust.names a name of the item around, and a label outside a closure, are r
         .{ "static X: u8 = 1; fn f(X: u8) {}", .shadowed },
         .{ "enum E { A(u8), B } use E::*; fn f() { let A = 1; }", .shadowed },
         .{ "fn f<const N: usize>() { let mut N = 1; }", .shadowed },
+        .{ "struct S<'a, const N: &'a u8>;", .dependent_parameter },
+        .{ "fn f<'a, const N: &'a u8>(x: &'a u8) {}", .dependent_parameter },
+        .{ "struct S<const A: usize, const N: [u8; A]>;", .dependent_parameter },
+        .{ "struct S<T>(T); impl<T> S<T> { fn m<const N: T>() {} }", .dependent_parameter },
         .{ "enum E {} pub(in crate::E) struct S;", .no_module },
         .{ "mod m {} pub(in crate::m) struct S;", .unrelated_module },
         .{ "pub(in crate::none) struct S;", .unresolved_path },

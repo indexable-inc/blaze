@@ -225,6 +225,8 @@ pub fn Context(comptime Q: type) type {
                     if (args.len != c.b.params.len + 1) return error.BodySignatureArity;
                     const declared = c.ts.items(c.ts.get(s.sig).sig.tys);
                     c.output = try @import("opaque.zig").output(c, declared[declared.len - 1].term(), s.is_async);
+                    // `items/wf.zig` sees the future, not what it gives.
+                    if (s.is_async and c.ts.tag(c.output) == .dynamic) return c.fault(c.b.value, .object_return, c.output, .err);
                     for (c.b.params, 0..) |p, i| try pattern(c, p, try @import("opaque.zig").declared(c, args[i].term()), .move);
                 },
                 else => return error.BodyOwner,

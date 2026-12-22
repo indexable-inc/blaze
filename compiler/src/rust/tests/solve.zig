@@ -1127,6 +1127,7 @@ test "rust.body whole methods of axum, clap and hybrid-array" {
         var table: Table = .{ .after = array ++ prelude };
         table.row("impl<T,U:ArraySize> Array<T,U>{fn concat<N>(self,other:Array<T,N>)->Array<T,Sum<U,N>> where N:ArraySize, U:Add<N>, Sum<U,N>:ArraySize{let mut c=Array::uninit(); let (left,right)=c.split_at_mut(self.len()); for (val,dst) in self.into_iter().zip(left){dst.write(val);} for (val,dst) in other.into_iter().zip(right){dst.write(val);} unsafe{c.assume_init()}}}", null);
         table.row("impl<T,U:ArraySize> Array<T,U>{fn concat<N>(self,other:Array<T,N>)->Array<u8,Sum<U,N>> where N:ArraySize, U:Add<N>, Sum<U,N>:ArraySize{let mut c=Array::uninit(); let (left,right)=c.split_at_mut(self.len()); for (val,dst) in self.into_iter().zip(left){dst.write(val);} for (val,dst) in other.into_iter().zip(right){dst.write(val);} unsafe{c.assume_init()}}}", .mismatched_types);
+        table.row("fn f<U:ArraySize>(x:Owned<Option<u8>,U>){for Some(n) in x{}}", .refutable);
         rows.failed += table.rows.failed;
     }
     try rows.end();
@@ -1180,6 +1181,7 @@ test "rust.body an async function or block gives a future of its result" {
         " fn h<T:Fu>(t:T,x:T::Output){} async fn unit(){} async fn same(x:&u8)->&u8{x} fn never()->!{loop{}}" };
     table.row("async fn f()->u8{1}", null);
     table.row("async fn f()->u8{true}", true);
+    table.row("trait Ob{} async fn f()->dyn Ob{loop{}}", .object_return);
     table.row("fn f(){h(unit(),())}", null);
     table.row("fn f(){h(unit(),1u8)}", true);
     table.row("async fn f(a:&u8){h(same(a),a)}", null);
