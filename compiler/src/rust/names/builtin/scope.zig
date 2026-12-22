@@ -196,6 +196,7 @@ pub fn declarative(c: *Crate, d: Def, source: tt.View, raw_first: u32, raw_last:
                 .context = if (mode == .transparent) caller else mark,
                 .crate_keyword = if (mode == .@"opaque") mark else .root,
                 .dollar_crate = mark,
+                .foreign = if (h == c) null else .{ .from = h.contexts.items, .to = &c.contexts },
             });
         }
         i = v.mate[rhs] + 1;
@@ -296,5 +297,35 @@ test "rust.builtin delayed macro definitions respect invocation order, module bo
         const c = try front.build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = case[0], .read = fixture.read, .edition = .rust2021 });
         try std.testing.expectEqual(case[1], c.faults().len);
         for (c.faults()) |fault| try std.testing.expectEqualStrings("fresh", fault.text);
+    }
+}
+
+test "rust.builtin a generated macro keeps the crate its author wrote through later crates" {
+    const front = @import("../crate.zig");
+    const fixture = struct {
+        fn read(_: std.mem.Allocator, file: []const u8) anyerror![]const u8 {
+            if (std.mem.eql(u8, file, "base")) return
+            \\pub fn origin()->u32{1}
+            \\#[macro_export] macro_rules! leaf { ($x:tt) => { $crate::leaf!($x: $x) }; ($x:tt: $y:tt) => { $crate::origin() } }
+            \\#[macro_export] macro_rules! make { ($n:ident) => { #[macro_export] macro_rules! $n { () => { ($crate::leaf!("a"), $crate::origin(), crate::own()) } } } }
+            \\make!(near);
+            ;
+            if (std.mem.eql(u8, file, "middle")) return "extern crate base; base::make!(far); pub fn own()->u32{2} fn f(){far!();}";
+            return "extern crate base; extern crate middle; pub fn own()->u32{3} fn f(){base::near!(); middle::far!(); { use middle::far as again; again!(); }}";
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const syms = try a.create(front.Symbols);
+    try syms.init(a);
+    defer syms.deinit();
+    var crates: [3]*const Crate = undefined;
+    for (&crates, [_][]const u8{ "base", "middle", "client" }, 0..) |*slot, name, i| {
+        const c = try a.create(Crate);
+        c.* = try front.build(a, .{ .symbols = syms, .id = @fromBackingInt(@as(u32, @intCast(i))), .name = name, .file = name, .read = fixture.read, .edition = .rust2021, .libraries = crates[0..i] });
+        for (c.faults()) |f| std.debug.print("{s}: {s} {s}\n", .{ name, @tagName(f.code), f.text });
+        try std.testing.expectEqual(0, c.faults().len);
+        slot.* = c;
     }
 }
