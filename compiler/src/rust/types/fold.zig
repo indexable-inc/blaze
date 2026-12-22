@@ -154,26 +154,27 @@ const Walk = struct {
     }
 
     pub fn visit(self: *Walk, t: Term) Error!Term {
-        if (!self.relevant(self.ts.flags(t))) return t;
+        const facts = self.ts.flags(t);
+        if (!self.relevant(facts)) return t;
         if (self.nesting == 256) return error.FoldOverflow;
         self.nesting += 1;
         defer self.nesting -= 1;
-        const kind = self.ts.get(t);
+        const kind: ty.Tag = @fromBackingInt(facts.tag);
         switch (self.op) {
             .subst => |args| switch (kind) {
-                .param => |p| return self.argument(args, p.index, .ty),
-                .re_param => |p| return self.argument(args, p.index, .region),
-                .ct_param => |p| return self.argument(args, p.index, .const_),
+                .param => return self.argument(args, self.ts.get(t).param.index, .ty),
+                .re_param => return self.argument(args, self.ts.get(t).re_param.index, .region),
+                .ct_param => return self.argument(args, self.ts.get(t).ct_param.index, .const_),
                 else => {},
             },
             .shift => |amount| if (kind == .re_bound) {
-                const b = kind.re_bound;
+                const b = self.ts.get(t).re_bound;
                 // The summary stores depth + 1 in a u15.
                 if (amount >= std.math.maxInt(u15) - b.depth) return error.BinderOverflow;
                 return self.ts.make(.{ .re_bound = .{ .depth = b.depth + amount, .index = b.index } });
             },
             .open => |args| if (kind == .re_bound) {
-                const b = kind.re_bound;
+                const b = self.ts.get(t).re_bound;
                 if (b.depth == self.depth) return self.argument(args, b.index, .region);
                 return self.ts.make(.{ .re_bound = .{ .depth = b.depth - 1, .index = b.index } });
             },
@@ -181,26 +182,23 @@ const Walk = struct {
                 .re_static => return if (which == .vague) t else .re_erased,
                 .re_param, .re_infer => return if (which == .static) t else .re_erased,
                 .re_placeholder => return if (which == .known or which == .static) t else .re_erased,
-                .re_bound => |b| return if (which == .all or ((which == .outer or which == .vague) and b.depth >= self.depth)) .re_erased else t,
+                .re_bound => return if (which == .all or ((which == .outer or which == .vague) and self.ts.get(t).re_bound.depth >= self.depth)) .re_erased else t,
                 else => {},
             },
             .replace => |r| if (t == r.from) return shift(self.ts, r.to, self.depth),
             .hold => |h| if (kind == .re_bound) {
-                const b = kind.re_bound;
+                const b = self.ts.get(t).re_bound;
                 return h.held.placeholder(self.ts, .{
                     .binder = @as(i32, @intCast(h.binders + self.depth)) - 1 - @as(i32, @intCast(b.depth)),
                     .index = b.index,
                 });
             },
-            .release => |held| if (kind == .re_placeholder and kind.re_placeholder.universe == held.universe) {
-                const level = held.levels.items[kind.re_placeholder.index];
+            .release => |held| if (kind == .re_placeholder and self.ts.get(t).re_placeholder.universe == held.universe) {
+                const level = held.levels.items[self.ts.get(t).re_placeholder.index];
                 return self.ts.make(.{ .re_bound = .{ .depth = @intCast(@as(i32, @intCast(self.depth)) - 1 - level.binder), .index = level.index } });
             },
         }
-        const enters: u32 = switch (kind) {
-            .list, .prim => 0,
-            inline else => |payload| @intFromBool(@hasField(@TypeOf(payload), "regions")),
-        };
+        const enters: u32 = @intFromBool(Types.binds(kind));
         const key: Key = .{ .term = t, .depth = self.depth };
         for (self.keys[0..self.used], 0..) |k, i| {
             if (k == key) return self.outputs[i];
@@ -225,28 +223,22 @@ fn Result(comptime C: type) type {
 
 /// The visitor controls recursion. An unchanged subtree never enters the interner.
 pub fn mapChildren(ts: Types, t: Term, ctx: anytype) Result(@TypeOf(ctx)) {
-    switch (ts.get(t)) {
-        .prim => return t,
-        .list => |args| return mapList(ts, t, args, ctx),
-        inline else => |payload, tag| {
-            var out = payload;
-            var changed = false;
-            inline for (comptime std.meta.fieldNames(@TypeOf(payload))) |name| {
-                const value = @field(payload, name);
-                const F = @TypeOf(value);
-                if (F == Term or F == Arg) {
-                    const old = if (F == Term) value else value.term();
-                    const new = try ctx.visit(old);
-                    if (old != new) {
-                        changed = true;
-                        @field(out, name) = if (F == Term) new else Arg.of(value.sort, new);
-                    }
-                }
-            }
-            if (!changed) return t;
-            return ts.make(@unionInit(ty.Kind, @tagName(tag), out));
-        },
+    const w = ts.words(t);
+    const kind: ty.Tag = @fromBackingInt(@as(ty.Flags, @bitCast(w[0])).tag);
+    if (kind == .list) return mapList(ts, t, @ptrCast(w[1..]), ctx);
+    var left = Types.parts(kind);
+    var out: [8]u32 = undefined;
+    var changed = false;
+    while (left != 0) : (left &= left - 1) {
+        const at = @ctz(left);
+        const old = w[at];
+        const new = @backingInt(try ctx.visit(@as(Term, @fromBackingInt(old & ty.id_bits))));
+        if (new == old & ty.id_bits) continue;
+        if (!changed) @memcpy(out[0..w.len], w);
+        changed = true;
+        out[at] = old & ~ty.id_bits | new;
     }
+    return if (changed) ts.remade(out[0..w.len]) else t;
 }
 
 fn mapList(ts: Types, t: Term, args: []const Arg, ctx: anytype) Result(@TypeOf(ctx)) {

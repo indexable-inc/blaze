@@ -109,7 +109,7 @@ fn accepted(c: anytype, tr: Def, left: T) !?T {
     var i: usize = 0;
     while (i < goals.items.len and i < 8 and c.ts.flags(try c.table.resolve(right)).has_infer) : (i += 1) {
         const goal = try c.table.resolve(goals.items[i]);
-        if (c.ts.tag(goal) == .is_trait and c.ts.flags(goal).has_infer) _ = try s.expand(goal, &goals);
+        if (c.ts.tag(goal) == .is_trait and goal.isLocal()) _ = try s.expand(goal, &goals);
     }
     return if (open(c, right)) null else try c.table.resolve(right);
 }

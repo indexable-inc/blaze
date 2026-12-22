@@ -97,7 +97,7 @@ pub fn outer(c: anytype, term: T) !T {
 /// Rewrites both sides' aliases, or says that one waits for a variable.
 fn settle(c: anytype, e: E, a: *T, b: *T) !bool {
     // A variable inside can be bound to an alias, which only the resolved type shows.
-    for ([_]*T{ a, b }) |t| if (c.ts.flags(t.*).has_infer) {
+    for ([_]*T{ a, b }) |t| if (t.*.isLocal()) {
         const known = try c.table.resolve(t.*);
         if (c.ts.flags(known).has_alias) t.* = known;
     };
@@ -234,7 +234,7 @@ pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
         }
     }
     if (y == .adt and c.q.lang(.error_union) == y.adt.def) {
-        if (c.ts.flags(a).has_infer or c.ts.flags(a).has_param) return error.UnresolvedUnionSource;
+        if (a.isLocal() or c.ts.flags(a).has_param) return error.UnresolvedUnionSource;
         if (try @import("../../types/unions.zig").injection(c.ts, y.adt.def, b, a) == null)
             return c.fault(e, .mismatched_types, a, b);
         const widen = c.q.lang(.error_union_widen) orelse return error.MissingUnionWiden;
@@ -742,7 +742,7 @@ pub fn validate(c: anytype) !void {
                             return c.fault(e, .thin_to_wide, a, b);
                         // Nobody knows the metadata of a type that no value replaces, so it is only its own.
                         const start = try metadataTail(c, left.ptr.ty);
-                        const known = !c.ts.flags(start).has_infer and !c.ts.flags(end).has_infer and c.ts.tag(start) != .dynamic;
+                        const known = !start.isLocal() and !end.isLocal() and c.ts.tag(start) != .dynamic;
                         if (known and (rigid or c.ts.tag(start) == .param or c.ts.tag(start) == .alias)) return c.fault(e, .invalid_cast, a, b);
                     }
                     return error.NonScalarCast;
