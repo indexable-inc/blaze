@@ -666,10 +666,11 @@ pub const Lazy = struct {
         try Arm.patchThread(std.mem.sliceAsBytes(words), base, word_idx, self.thunk, try self.module.threads.offset(number));
     }
 
-    fn patch(self: *Lazy, site: usize, target: usize, link: bool) void {
+    fn patch(self: *Lazy, site: usize, target: usize, kind: enum { call, stub }) void {
         const delta: i26 = @intCast(@divExact(@as(i64, @intCast(target)) - @as(i64, @intCast(site)), 4));
         const bytes = self.mem[site..][0..4];
-        executable.patch(@ptrCast(@alignCast(bytes.ptr)), if (link) enc.bl(delta) else enc.b(delta));
+        const word: *u32 = @ptrCast(@alignCast(bytes.ptr));
+        executable.patch(word, if (kind == .stub) enc.b(delta) else enc.relink(word.*, delta));
     }
 
     fn resolve(target: *usize) callconv(.c) usize {
@@ -700,7 +701,7 @@ pub const Lazy = struct {
         var unwind: types.Unwind = .{};
         _ = try @import("aarch64/function.zig").compileFunction(a, a, a, &self.module.functions.items[id], .native, .native(), &.{}, &words, &calls, &pointers, &constants, &globals, &externs, &unwind);
         if (unwind.landings.items.len != 0) return error.NoUnwindTables;
-        const base = self.cursor;
+        const base = std.mem.alignForward(usize, self.cursor, if (self.module.functions.items[id].machine) |m| @max(4, m.alignment) else 4);
         const bytes = std.mem.sliceAsBytes(words.items);
         if (bytes.len > data_base - base) return error.BranchOutOfRange;
         for (globals.items) |p| switch (p.target) {
@@ -714,7 +715,7 @@ pub const Lazy = struct {
                 break :blk callee.stub;
             };
             const delta = @as(i64, @intCast(target / 4)) - @as(i64, @intCast(base / 4)) - p.word_idx;
-            words.items[p.word_idx] = enc.bl(@intCast(delta));
+            words.items[p.word_idx] = enc.relink(words.items[p.word_idx], @intCast(delta));
         }
         for (pointers.items) |p| Arm.address(words.items, base, p.word_idx, p.rd, self.slots.items[p.target_fn].stub);
         for (constants.items) |p| Arm.address(words.items, base, p.word_idx, p.rd, data_base + p.rodata_offset);
@@ -725,13 +726,13 @@ pub const Lazy = struct {
         for (externs.items) |p| Arm.patchAddress(bytes, p.word_idx, p.rd, self.externs[p.sym_id]);
         const dest = self.mem[base..][0..bytes.len];
         executable.publish(dest, bytes);
-        self.cursor += dest.len;
+        self.cursor = base + dest.len;
         self.count += 1;
         slot.body = base;
         // Publish only after I-cache synchronization. Aligned B/BL replacement
         // lets concurrent callers execute either the old resolver or the body.
-        self.patch(slot.stub, base, false);
-        for (slot.callers.items) |site| self.patch(site, base, true);
+        self.patch(slot.stub, base, .stub);
+        for (slot.callers.items) |site| self.patch(site, base, .call);
         slot.callers.clearAndFree(self.allocator);
 
         @atomicStore(usize, &slot.target, @intFromPtr(dest.ptr), .release);

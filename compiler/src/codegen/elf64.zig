@@ -17,7 +17,7 @@ pub const SYS_EXIT_GROUP: u32 = 231;
 pub const Elf64Error = error{ EmptyImage, InvalidEntryFn, ImageTooLarge, OutOfMemory, UnresolvedGlobal, UnresolvedImport };
 pub const Elf64Info = struct { entry: u64, phnum: u16, shnum: u16, text_offset: u64, text_size: u64, wx_clean: bool };
 
-const start = 64 + 56;
+const start = 128; // The headers take 64 + 56. Code is aligned to 16 bytes.
 const names = "\x00.text\x00.rodata\x00.shstrtab\x00";
 const ident = "\x7fELF\x02\x01\x01" ++ "\x00\x00\x00\x00\x00\x00\x00\x00\x00";
 

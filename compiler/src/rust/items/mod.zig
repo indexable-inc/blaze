@@ -352,7 +352,7 @@ pub fn Database(comptime Names: type) type {
                     while (q.kind(root) == .closure or q.kind(root) == .anon_const)
                         root = q.parent(root) orelse return q.fail(d, "anonymous constant enclosing body");
                     switch (q.kind(root)) {
-                        .fn_, .assoc_fn, .const_, .assoc_const, .static => _ = try q.closures(root),
+                        .fn_, .assoc_fn, .const_, .assoc_const, .static, .global_asm => _ = try q.closures(root),
                         else => {},
                     }
                     raw = cell.load(.acquire);

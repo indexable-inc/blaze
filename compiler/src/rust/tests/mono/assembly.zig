@@ -5,7 +5,10 @@ const mono = @import("../../mono/mod.zig");
 const compile = @import("../../compile.zig");
 const programs = @import("../programs.zig");
 
-const prelude = "#[lang=\"copy\"] trait Duplicable {} #[rustc_builtin_macro] macro_rules! asm{()=>{}} ";
+const prelude = "#[lang=\"copy\"] trait Duplicable {} #[rustc_builtin_macro] macro_rules! asm{()=>{}} #[rustc_builtin_macro] macro_rules! naked_asm{()=>{}} #[rustc_builtin_macro] macro_rules! global_asm{()=>{}} ";
+
+/// What the platform puts before the name of a function.
+const us = if (builtin.os.tag.isDarwin()) "_" else "";
 
 fn here(comptime arm: []const u8, comptime x86: []const u8) []const u8 {
     return prelude ++ switch (builtin.cpu.arch) {
@@ -80,11 +83,41 @@ test "rust.code inline assembly runs with every kind of operand" {
     try std.testing.expectEqual(0, failed);
 }
 
+test "rust.code naked functions and global assembly are their text" {
+    var failed: usize = 0;
+    inline for (.{
+        // Arguments and the result go where the C convention puts them. The text takes a constant of the instance.
+        .{
+            "#[unsafe(naked)] extern \"C\" fn add<const N:u64>(a:u64,b:u64)->u64{naked_asm!(\"add x0, x0, x1\", \"add x0, x0, #{n}\", \"ret\", n=const N)} fn f()->i32{(add::<3>(20,10)+add::<4>(0,0)) as i32}",
+            "#[unsafe(naked)] extern \"C\" fn add<const N:u64>(a:u64,b:u64)->u64{naked_asm!(\"lea rax, [rdi + rsi + {n}]\", \"ret\", n=const N)} fn f()->i32{(add::<3>(20,10)+add::<4>(0,0)) as i32}",
+        },
+        // A jump to another function, through a pointer, with comments inside a statement and an aligned start.
+        .{
+            "extern \"C\" fn inc(x:i32)->i32{x+1} #[unsafe(naked)] extern \"C\" fn go(x:i32)->i32{{naked_asm!(\".p2align 4\n .cfi_escape 0x0f, /* expression */ 5\n b {}\", sym inc);}} fn f()->i32{let p:extern \"C\" fn(i32)->i32=go; p(36)}",
+            "extern \"C\" fn inc(x:i32)->i32{x+1} #[unsafe(naked)] extern \"C\" fn go(x:i32)->i32{{naked_asm!(\".p2align 4\n .cfi_escape 0x0f, /* expression */ 5\n jmp {}\", sym inc);}} fn f()->i32{let p:extern \"C\" fn(i32)->i32=go; p(36)}",
+        },
+        // Two functions that call each other's block, one name for a start with another, and a Rust function by its name.
+        .{
+            "global_asm!(\".text\", \".globl " ++ us ++ "one, " ++ us ++ "uno\", \".p2align 2\", \"" ++ us ++ "one:\", \"" ++ us ++ "uno:\", \"add w0, w0, #{}\", \"b " ++ us ++ "two\", \".globl " ++ us ++ "unused\", \"" ++ us ++ "unused:\", \"b " ++ us ++ "nowhere\", const 1+1); global_asm!(\".globl " ++ us ++ "two\", \"" ++ us ++ "two:\", \"cbz w0, 2f\", \"b " ++ us ++ "three\", \"2: ret\"); #[unsafe(no_mangle)] extern \"C\" fn three(x:i32)->i32{x*3} extern \"C\"{fn one(x:i32)->i32; fn uno(x:i32)->i32; safe fn two(x:i32)->i32;} fn f()->i32{unsafe{one(10)+uno(-2)+two(0)+1}}",
+            "global_asm!(\".text\", \".globl " ++ us ++ "one, " ++ us ++ "uno\", \".p2align 4, 0x90\", \"" ++ us ++ "one:\", \"" ++ us ++ "uno:\", \"add edi, {}\", \"jmp " ++ us ++ "two\", \".globl " ++ us ++ "unused\", \"" ++ us ++ "unused:\", \"jmp " ++ us ++ "nowhere\", const 1+1); global_asm!(\".globl " ++ us ++ "two\", \"" ++ us ++ "two:\", \"mov eax, edi\", \"test edi, edi\", \"je 2f\", \"jmp " ++ us ++ "three\", \"2: ret\"); #[unsafe(no_mangle)] extern \"C\" fn three(x:i32)->i32{x*3} extern \"C\"{fn one(x:i32)->i32; fn uno(x:i32)->i32; safe fn two(x:i32)->i32;} fn f()->i32{unsafe{one(10)+uno(-2)+two(0)+1}}",
+        },
+    }, 0..) |row, i| programs.expectSource(here(row[0], row[1]), 37) catch |err| {
+        std.debug.print("row {d}: {t}\n", .{ i, err });
+        failed += 1;
+    };
+    try std.testing.expectEqual(0, failed);
+}
+
 test "rust.code inline assembly that cannot be encoded is refused by name" {
     inline for (.{
         .{ "fn f()->i32{unsafe{asm!(\"frobnicate x0\");} 1}", "GapAssembly UnknownInstruction: frobnicate x0" },
         .{ "fn f()->i32{unsafe{asm!(\"\", in(\"q99\") 1u64);} 1}", "GapAssembly UnknownRegister" },
         .{ "fn f()->i32{unsafe{asm!(\"nop\", clobber_abi(\"other\"));} 1}", "GapAssembly UnknownAbi" },
+        .{ "global_asm!(\"nop\", \".globl " ++ us ++ "g\", \"" ++ us ++ "g: nop\"); fn f()->i32{1}", "GapAssembly FallsIntoLabel: " ++ us ++ "g" },
+        .{ "global_asm!(\".section .init_array\"); fn f()->i32{1}", "GapAssembly UnknownInstruction: .section .init_array" },
+        .{ "global_asm!(\".globl " ++ us ++ "g\", \"" ++ us ++ "g: ret\"); #[unsafe(no_mangle)] extern \"C\" fn g(){} extern \"C\"{#[link_name=\"g\"] fn h();} fn f()->i32{unsafe{h();} 1}", "DuplicateAssemblySymbol g" },
+        // A name of another image.
+        .{ "#[unsafe(naked)] extern \"C\" fn g(){naked_asm!(\"" ++ (if (builtin.cpu.arch == .aarch64) "b " else "jmp ") ++ us ++ "abort\")} fn f()->i32{g(); 1}", "GapExternalAssemblySymbol abort" },
     }) |row| {
         var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena.deinit();
@@ -92,7 +125,7 @@ test "rust.code inline assembly that cannot be encoded is refused by name" {
         var product: mono.Product = .{};
         const lang = mono.fixture[0..std.mem.find(u8, mono.fixture, "fn leaf").?];
         const source = try std.mem.concat(a, u8, &.{ lang, prelude ++ row[0] ++ "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{ f() }" });
-        try std.testing.expectError(error.GapAssembly, compile.singleEdition(a, source, null, &product, .rust2024));
+        try std.testing.expect(std.meta.isError(compile.singleEdition(a, source, null, &product, .rust2024)));
         try std.testing.expectEqualStrings(row[1], product.fault.?);
     }
 }

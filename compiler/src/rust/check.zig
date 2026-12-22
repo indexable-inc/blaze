@@ -107,6 +107,7 @@ pub fn body(a: A, ts: ty.Types, q: *Database.Worker, cache: *flows.Cache, d: Def
             const args = ts.items(ts.get((try q.signature(d)).sig).sig.tys);
             break :blk args[args.len - 1].term();
         },
+        .global_asm => ty.Ty.never,
         else => try q.typeOf(d),
     };
     switch (try flows.runWithItems(a, ts, q, cache, &checked.h, t, try types.fold.erase(ts, output), edition, true)) {
@@ -129,9 +130,10 @@ pub fn hasBody(root: *const Crate, d: Def, kind: defs.Kind) bool {
             // Lowering says what is wrong with it.
             else => true,
         },
+        .global_asm => true,
         // The default of a field.
         .anon_const => root.row(root.row(d).parent).kind == .field,
-        .module, .struct_, .union_, .enum_, .variant, .constructor, .trait, .trait_alias, .type_alias, .impl, .assoc_type, .field, .param_type, .param_const, .param_lifetime, .opaque_type, .param_impl, .closure, .foreign_mod, .foreign_type, .global_asm, .macro, .extern_crate, .use => false,
+        .module, .struct_, .union_, .enum_, .variant, .constructor, .trait, .trait_alias, .type_alias, .impl, .assoc_type, .field, .param_type, .param_const, .param_lifetime, .opaque_type, .param_impl, .closure, .foreign_mod, .foreign_type, .macro, .extern_crate, .use => false,
     };
 }
 

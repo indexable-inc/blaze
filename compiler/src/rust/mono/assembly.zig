@@ -1,6 +1,7 @@
 //! A block of inline assembly in an instance: its registers are chosen, its text is encoded, and the call
 //! that stands for it becomes one of a function of the module. That function takes a pointer to the
 //! inputs and one to the outputs, each only if there are any.
+//! The text of a naked function or of `global_asm!` is code as it stands, in the convention of its caller.
 const std = @import("std");
 const g = @import("../flow/graph.zig");
 const ty = @import("../types/ty.zig");
@@ -37,80 +38,23 @@ pub fn call(queue: anytype, r: *Rewrite, index: usize, args: ty.List, depth: u32
     const result = try r.typeOf(.{ .copy = c.dest });
     const out: ?T = if (result == T.unit or result == T.never) null else result;
 
-    var symbols: std.ArrayList(Symbol) = .empty;
-    const operands = try a.alloc(maker.Operand, x.operands.len);
     var labels = false;
-    for (x.operands, operands) |op, *to| to.* = switch (op) {
-        .reg => |v| .{
-            .reg = .{
-                .name = queue.q.text(v.reg.name),
-                .explicit = v.reg.explicit,
-                .written = v.written,
-                .late = v.late,
-                .in = if (v.input) |i| try slot(queue, in.?, i) else null,
-                .out = if (v.output) |i| try slot(queue, out.?, i) else null,
-            },
-        },
-        .const_ => |k| blk: {
-            const value: g.Constant = switch (k) {
-                .item => |item| made: {
-                    const key: Item = .{ .def = item.def, .args = try queue.concrete(item.args, args) };
-                    try queue.evaluate(key);
-                    break :made .{ .ty = queue.pool.items.get(key).?.t, .value = .{ .item = key } };
-                },
-                .term => |term| made: {
-                    const known = try queue.concrete(term, args);
-                    if (ts.tag(known) != .ct_int) return error.GapAssemblyConstant;
-                    break :made .{ .ty = ts.get(known).ct_int.ty, .value = .{ .term = known } };
-                },
-            };
-            break :blk .{ .text = try digits(a, ts, value.ty, try code.constants.bits(ts, &queue.pool, value)) };
-        },
-        .sym => |d| blk: {
-            try symbols.append(a, try symbol(queue, d, depth));
-            break :blk .{ .symbol = @intCast(symbols.items.len - 1) };
-        },
-        .label => |n| blk: {
-            labels = true;
-            break :blk .{ .label = n };
-        },
-    };
-    const template = try a.alloc(maker.Piece, x.template.len);
-    for (x.template, template) |part, *to| to.* = switch (part) {
-        .text => |s| .{ .text = queue.q.text(s) },
-        .operand => |o| .{ .operand = .{ .index = o.index, .modifier = o.modifier } },
-    };
+    for (x.operands) |op| labels = labels or op == .label;
+    var text: Block = .{ .a = a, .o = .{ .a = a, .underscore = darwin }, .template = undefined, .operands = undefined };
+    try text.read(queue, x, args, in, out);
     const abis = try a.alloc([]const u8, x.clobber_abis.len);
     for (x.clobber_abis, abis) |s, *to| to.* = queue.q.text(s);
 
-    var o: asmr.Output = .{ .a = a };
-    const frame = maker.make(&o, target, .{
-        .template = template,
-        .operands = operands,
+    const frame = maker.make(&text.o, target, .{
+        .template = text.template,
+        .operands = text.operands,
         .abis = abis,
         .noreturn_ = x.options.noreturn,
         .exit = if (labels) (try slot(queue, out.?, @intCast((try code.records_api.lookup(&queue.records, out.?)).fields.len - 1))).offset else null,
-    }) catch |err| {
-        if (err == error.OutOfMemory) return error.OutOfMemory;
-        // The text says which instruction or operand the assembler does not know.
-        queue.out.fault = try std.fmt.allocPrint(queue.a, "GapAssembly {s}{s}{s}", .{ @errorName(err), if (o.fault.len == 0) "" else ": ", o.fault });
-        return error.GapAssembly;
-    };
-
-    const refs = try queue.a.alloc(ssa.Machine.Ref, o.refs.items.len);
-    for (o.refs.items, refs) |ref, *to| {
-        const s = symbols.items[ref.symbol];
-        to.* = .{
-            .at = ref.at,
-            .register = if (ref.kind == .address) ref.kind.address else 0,
-            .kind = switch (s) {
-                .function => |id| if (ref.kind == .call) .{ .call = id } else .{ .function = id },
-                .data => |home| if (ref.kind == .call) return error.GapAssemblySymbol else if (home.global) .{ .global = home.offset } else .{ .rodata = home.offset },
-                // Only an address of another image's function has a place in its table.
-                .external => |id| if (ref.kind == .call or target == .sysv or target == .win64) return error.GapExternalAssemblySymbol else .{ .external = id },
-            },
-        };
-    }
+    }) catch |err| return refuse(queue, &text.o, err);
+    const bytes = text.o.bytes.items;
+    const refs = try text.refs(queue, text.o.refs.items, depth);
+    const alignment = text.o.alignment(0, text.o.here()) catch |err| return refuse(queue, &text.o, err);
 
     // The call.
     var params: [3]ty.Arg = undefined;
@@ -126,7 +70,7 @@ pub fn call(queue: anytype, r: *Rewrite, index: usize, args: ty.List, depth: u32
     const output: T = if (result == T.never) T.never else T.unit;
     params[n] = .of(.ty, output);
     const sig = try ts.make(.{ .sig = .{ .tys = try ts.list(params[0 .. n + 1]), .flags = .{}, .abi = .empty } });
-    const key = try function(queue, o.bytes.items, refs, frame, sig, depth);
+    const key = try function(queue, .{ .code = bytes, .alignment = alignment, .refs = refs, .frame = frame }, sig, depth);
     const at = std.math.cast(u32, r.operands.items.len) orelse return error.TooManyOperands;
     try r.operands.appendSlice(a, given[0..n]);
     const call_ = &block.terminator.call;
@@ -134,6 +78,168 @@ pub fn call(queue: anytype, r: *Rewrite, index: usize, args: ty.List, depth: u32
     call_.args = .{ .start = at, .len = @intCast(n) };
     if (out != null) call_.dest = try r.temporary(block, .unit, null);
 }
+
+const darwin = @import("builtin").os.tag.isDarwin();
+
+/// What the text of a block names, found in the instance.
+const Block = struct {
+    a: std.mem.Allocator,
+    o: asmr.Output,
+    symbols: std.ArrayList(Symbol) = .empty,
+    template: []maker.Piece,
+    operands: []maker.Operand,
+
+    /// `args`: of the instance that the block is in. `in` and `out`: the tuples of its inputs and outputs.
+    fn read(b: *Block, queue: anytype, x: g.Asm, args: ty.List, in: ?T, out: ?T) !void {
+        const ts = queue.ts;
+        b.operands = try b.a.alloc(maker.Operand, x.operands.len);
+        for (x.operands, b.operands) |op, *to| to.* = switch (op) {
+            .reg => |v| .{
+                .reg = .{
+                    .name = queue.q.text(v.reg.name),
+                    .explicit = v.reg.explicit,
+                    .written = v.written,
+                    .late = v.late,
+                    .in = if (v.input) |i| try slot(queue, in.?, i) else null,
+                    .out = if (v.output) |i| try slot(queue, out.?, i) else null,
+                },
+            },
+            .const_ => |k| blk: {
+                const value: g.Constant = switch (k) {
+                    .item => |item| made: {
+                        const key: Item = .{ .def = item.def, .args = try queue.concrete(item.args, args) };
+                        try queue.evaluate(key);
+                        break :made .{ .ty = queue.pool.items.get(key).?.t, .value = .{ .item = key } };
+                    },
+                    .term => |term| made: {
+                        const known = try queue.concrete(term, args);
+                        if (ts.tag(known) != .ct_int) return error.GapAssemblyConstant;
+                        break :made .{ .ty = ts.get(known).ct_int.ty, .value = .{ .term = known } };
+                    },
+                };
+                break :blk .{ .text = try digits(b.a, ts, value.ty, try code.constants.bits(ts, &queue.pool, value)) };
+            },
+            .sym => |d| blk: {
+                try b.symbols.append(b.a, .{ .item = d });
+                break :blk .{ .symbol = @intCast(b.symbols.items.len - 1) };
+            },
+            .label => |n| .{ .label = n },
+        };
+        b.o.symbols = @intCast(b.symbols.items.len);
+        b.template = try b.a.alloc(maker.Piece, x.template.len);
+        for (x.template, b.template) |part, *to| to.* = switch (part) {
+            .text => |s| .{ .text = queue.q.text(s) },
+            .operand => |o| .{ .operand = .{ .index = o.index, .modifier = o.modifier } },
+        };
+    }
+
+    fn refs(b: *Block, queue: anytype, list: []const asmr.Ref, depth: u32) ![]ssa.Machine.Ref {
+        const target = ssa.convention.host.?;
+        const result = try queue.a.alloc(ssa.Machine.Ref, list.len);
+        for (list, result) |ref, *to| {
+            const s: Symbol = if (ref.symbol < b.symbols.items.len) try symbol(queue, b.symbols.items[ref.symbol].item, depth) else outside: {
+                const name = b.o.outside.items[ref.symbol - b.o.symbols];
+                if (try queue.globals.demand(queue, name, depth)) |id| break :outside .{ .function = id };
+                const d = try queue.dispatch.routine(queue, name) orelse {
+                    queue.out.fault = try std.fmt.allocPrint(queue.a, "GapExternalAssemblySymbol {s}", .{name});
+                    return error.GapExternalAssemblySymbol;
+                };
+                break :outside try symbol(queue, d, depth);
+            };
+            to.* = .{
+                .at = ref.at,
+                .register = if (ref.kind == .address) ref.kind.address else 0,
+                .kind = switch (s) {
+                    .item => unreachable,
+                    .function => |id| if (ref.kind == .call) .{ .call = id } else .{ .function = id },
+                    .data => |home| if (ref.kind == .call) return error.GapAssemblySymbol else if (home.global) .{ .global = home.offset } else .{ .rodata = home.offset },
+                    // Only an address of another image's function has a place in its table.
+                    .external => |id| if (ref.kind == .call or target == .sysv or target == .win64) return error.GapExternalAssemblySymbol else .{ .external = id },
+                },
+            };
+        }
+        return result;
+    }
+};
+
+/// The text says which instruction or operand the assembler does not know.
+fn refuse(queue: anytype, o: *const asmr.Output, err: anyerror) anyerror {
+    if (err == error.OutOfMemory) return error.OutOfMemory;
+    queue.out.fault = try std.fmt.allocPrint(queue.a, "GapAssembly {s}{s}{s}", .{ @errorName(err), if (o.fault.len == 0) "" else ": ", o.fault });
+    return error.GapAssembly;
+}
+
+/// The code of a naked function: its text.
+pub fn naked(queue: anytype, body: g.Body, args: ty.List, depth: u32) !*ssa.Machine {
+    // The rules of the body leave one block.
+    if (body.asms.len != 1) return error.InvalidAsm;
+    var b = try plain(queue, queue.a, body.asms[0], args, false);
+    const m = try queue.a.create(ssa.Machine);
+    m.* = .{
+        .code = b.o.bytes.items,
+        .alignment = b.o.alignment(0, b.o.here()) catch |err| return refuse(queue, &b.o, err),
+        .refs = try b.refs(queue, b.o.refs.items, depth),
+        .frame = 0,
+    };
+    return m;
+}
+
+fn plain(queue: anytype, a: std.mem.Allocator, x: g.Asm, args: ty.List, global: bool) !Block {
+    const target = ssa.convention.host orelse return error.GapAssemblyTarget;
+    if (x.options.att_syntax) return error.GapAttSyntax;
+    var b: Block = .{ .a = a, .o = .{ .a = a, .underscore = darwin }, .template = undefined, .operands = undefined };
+    if (global) b.o.global = .empty;
+    try b.read(queue, x, args, null, null);
+    maker.assembleText(&b.o, target, b.template, b.operands) catch |err| return refuse(queue, &b.o, err);
+    return b;
+}
+
+/// The functions that `global_asm!` defines in every crate of the program. One that nothing names is left out.
+pub const Globals = struct {
+    const Home = struct { block: u32, part: u32 };
+    blocks: std.ArrayList(Block) = .empty,
+    names: std.StringHashMapUnmanaged(Home) = .empty,
+    made: std.AutoHashMapUnmanaged(Home, ssa.FnId) = .empty,
+
+    /// Reads the text of one item. No linker sees it, so anything but functions is refused.
+    pub fn add(self: *Globals, queue: anytype, d: ids.Def) !void {
+        const body = try queue.graph(.{ .def = d, .args = T.no_args });
+        if (body.asms.len != 1) return error.InvalidAsm;
+        const b = try plain(queue, queue.a, body.asms[0], T.no_args, true);
+        const n: u32 = @intCast(self.blocks.items.len);
+        try self.blocks.append(queue.a, b);
+        for (b.o.parts.items, 0..) |part, i| for (part.names.items) |name| {
+            const slot_ = try self.names.getOrPut(queue.a, name);
+            if (slot_.found_existing or try queue.dispatch.routine(queue, name) != null) return duplicate(queue, name);
+            slot_.value_ptr.* = .{ .block = n, .part = @intCast(i) };
+        };
+    }
+
+    fn duplicate(queue: anytype, name: []const u8) anyerror {
+        queue.out.fault = try std.fmt.allocPrint(queue.a, "DuplicateAssemblySymbol {s}", .{name});
+        return error.DuplicateAssemblySymbol;
+    }
+
+    pub fn demand(self: *Globals, queue: anytype, name: []const u8, depth: u32) anyerror!?ssa.FnId {
+        const home = self.names.get(name) orelse return null;
+        if (self.made.get(home)) |id| return id;
+        const b = &self.blocks.items[home.block];
+        const part = b.o.parts.items[home.part];
+        const sig = try queue.ts.make(.{ .sig = .{ .tys = try queue.ts.list(&.{.of(.ty, .unit)}), .flags = .{}, .abi = .empty } });
+        const m = try queue.a.create(ssa.Machine);
+        m.* = .{ .code = b.o.bytes.items[part.start..part.end], .alignment = part.alignment, .refs = &.{}, .frame = 0 };
+        const key = try register(queue, m, sig, depth);
+        const id = queue.ids.get(key).?.id;
+        // Its functions can name each other.
+        try self.made.put(queue.a, home, id);
+        var list: std.ArrayList(asmr.Ref) = .empty;
+        for (b.o.refs.items) |ref| if (ref.at >= part.start and ref.at < part.end) {
+            try list.append(queue.a, .{ .at = ref.at - part.start, .symbol = ref.symbol, .kind = ref.kind });
+        };
+        m.refs = try b.refs(queue, list.items, depth + 1);
+        return id;
+    }
+};
 
 fn pointer(r: *Rewrite, block: *g.BlockInfo, p: g.Place, t: T, params: []ty.Arg, given: []g.Operand, n: *usize) !void {
     const to = try r.ts.make(.{ .ptr = .{ .ty = t, .mutability = .mut } });
@@ -164,6 +270,8 @@ fn digits(a: std.mem.Allocator, ts: ty.Types, t: T, bits: u128) ![]const u8 {
 }
 
 const Symbol = union(enum) {
+    /// Not looked up yet.
+    item: ids.Def,
     function: ssa.FnId,
     data: struct { offset: u32, global: bool },
     external: u32,
@@ -183,28 +291,35 @@ fn symbol(queue: anytype, d: ids.Def, depth: u32) !Symbol {
 }
 
 /// The item that names the function with this code.
-fn function(queue: anytype, bytes: []const u8, refs: []ssa.Machine.Ref, frame: u32, sig: T, depth: u32) !T {
+fn function(queue: anytype, machine: ssa.Machine, sig: T, depth: u32) !T {
     var name: ?[]const u8 = null;
-    if (refs.len == 0) {
-        name = try std.mem.concat(queue.a, u8, &.{ std.mem.asBytes(&sig), bytes });
+    if (machine.refs.len == 0) {
+        name = try std.mem.concat(queue.a, u8, &.{ std.mem.asBytes(&sig), std.mem.asBytes(&machine.alignment), machine.code });
         if (queue.assembled.get(name.?)) |known| return known;
     }
-    const n = std.math.cast(u32, queue.jobs.items.len) orelse return error.TooManyInstances;
-    // Item 0 of the crate past the last is the bounds check. The number of a job is unique too.
-    const def = try ids.Def.init(@fromBackingInt(@intCast(queue.q.db.crates.len)), n + 1);
-    const key = try queue.ts.make(.{ .fn_def = .{ .def = def, .args = T.no_args } });
     const m = try queue.a.create(ssa.Machine);
-    m.* = .{ .code = try queue.a.dupe(u8, bytes), .refs = refs, .frame = frame };
-    try queue.ids.put(queue.a, key, .{ .id = n, .signature = sig });
-    try queue.jobs.append(queue.a, .{ .key = key, .depth = depth + 1, .machine = m, .c = false });
-    queue.out.chain = @max(queue.out.chain, depth + 1);
+    m.* = machine;
+    m.code = try queue.a.dupe(u8, machine.code);
+    const key = try register(queue, m, sig, depth);
     if (name) |s| try queue.assembled.put(queue.a, s, key);
     return key;
 }
 
-pub fn lower(a: std.mem.Allocator, ts: ty.Types, m: *const ssa.Machine, sig: T) !ssa.Function {
-    const tys = ts.items(ts.get(sig).sig.tys);
-    var b = try ssa.SsaBuilder.init(a, "", (&[_]ssa.IrType{ .ptr, .ptr })[0 .. tys.len - 1], .void);
+fn register(queue: anytype, m: *const ssa.Machine, sig: T, depth: u32) !T {
+    const n = std.math.cast(u32, queue.jobs.items.len) orelse return error.TooManyInstances;
+    // Item 0 of the crate past the last is the bounds check. The number of a job is unique too.
+    const def = try ids.Def.init(@fromBackingInt(@intCast(queue.q.db.crates.len)), n + 1);
+    const key = try queue.ts.make(.{ .fn_def = .{ .def = def, .args = T.no_args } });
+    try queue.ids.put(queue.a, key, .{ .id = n, .signature = sig });
+    try queue.jobs.append(queue.a, .{ .key = key, .depth = depth + 1, .machine = m, .c = false });
+    queue.out.chain = @max(queue.out.chain, depth + 1);
+    return key;
+}
+
+/// `sig` is null where only the text knows it.
+pub fn lower(a: std.mem.Allocator, ts: ty.Types, m: *const ssa.Machine, sig: ?T) !ssa.Function {
+    const count = if (sig) |s| ts.items(ts.get(s).sig.tys).len - 1 else 0;
+    var b = try ssa.SsaBuilder.init(a, "", (&[_]ssa.IrType{ .ptr, .ptr })[0..count], .void);
     defer b.deinit();
     var f = try b.finish();
     f.machine = m;
