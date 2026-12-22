@@ -445,6 +445,12 @@ const Builder = struct {
     fn inlineConstant(s: *const Builder, t: T, def: @import("../../ids.zig").Def) g.Operand {
         return .{ .constant = .{ .ty = t, .value = .{ .item = .{ .def = def, .args = s.facts.generics } } } };
     }
+    /// The constant item that expression `i` names.
+    fn named(s: *const Builder, i: usize) ?g.Constant {
+        const r = s.t.resolution[i];
+        if (r != .item or !s.facts.constants.contains(r.item.def)) return null;
+        return .{ .ty = s.t.expr_ty[i], .value = .{ .item = .{ .def = r.item.def, .args = r.item.args } }, .written = s.annotations.of(i) };
+    }
     pub fn operand(s: *Builder, e: E) anyerror!g.Operand {
         const i = @backingInt(e);
         const t = s.result(e);
@@ -452,9 +458,10 @@ const Builder = struct {
             // It is passed where it stands. An instance may well know its size.
             if (s.facts.unsized.contains(t)) return .{ .move = try s.rawPlace(e) };
             if (s.h.exprs[i] == .lit) return s.literal(t, s.h.exprs[i].lit);
-            // A shuffle takes its lane numbers from the operand itself.
+            // A shuffle takes its lane numbers from the operand itself, a block or a named constant.
             if (s.h.exprs[i] == .const_block) return s.inlineConstant(t, s.h.exprs[i].const_block);
             if (s.ts.tag(t) == .fn_def and s.h.exprs[i] == .path and s.t.resolution[i] == .item) return .{ .constant = .{ .ty = t, .value = .zero_sized, .written = s.annotations.of(i) } };
+            if (s.h.exprs[i] == .path and !s.facts.guarded.contains(t)) if (s.named(i)) |c| return .{ .constant = c };
         }
         const d = try s.temp(t, s.h.expr_origins[i]);
         try s.into(e, d);
@@ -538,7 +545,7 @@ const Builder = struct {
         switch (s.h.exprs[i]) {
             .lit => |v| try s.assign(d, .{ .use = try s.literal(t, v) }, o),
             .path, .local, .field, .downcast, .index => {
-                if (r == .item and s.facts.constants.contains(r.item.def)) return s.assign(d, .{ .use = .{ .constant = .{ .ty = t, .value = .{ .item = .{ .def = r.item.def, .args = r.item.args } }, .written = s.annotations.of(i) } } }, o);
+                if (s.named(i)) |c| return s.assign(d, .{ .use = .{ .constant = c } }, o);
                 if (r == .const_param) return s.assign(d, .{ .use = .{ .constant = .{ .ty = t, .value = .{ .term = r.const_param } } } }, o);
                 if (r == .item and s.ts.tag(t) == .fn_def) return s.assign(d, .{ .use = .{ .constant = .{ .ty = t, .value = .zero_sized, .written = s.annotations.of(i) } } }, o);
                 try s.readInto(e, t, d, o);
