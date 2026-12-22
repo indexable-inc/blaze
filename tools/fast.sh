@@ -4,6 +4,7 @@
 #   tools/fast.sh test gate                    the whole correctness suite, compiler/gate_tests.txt
 #   tools/fast.sh ladder ROOT --rung=bodies    run the ladder (any arguments of `zig build ladder --`)
 #   tools/fast.sh steady [PROGRAM.rs]          build it twice from nothing, compare every byte (ladder/steady.zig)
+#   tools/fast.sh random SECONDS [SEED]        edit a program at random and compare each check with one from nothing
 # Zig's own x86_64 generator, under Rosetta: programs run 2-3 times slower than native, so score whole rounds with
 # `zig build ladder-dev` and land with `tools/gate.sh`. Tests of aarch64 code
 # generation are skipped here, and the ladder's run rung has no target. The code rung lowers for arm64 macOS as always.
@@ -13,7 +14,7 @@ zig=$HOME/.local/zig-fast/$(shasum -a 256 "$root/tools/zig-fast/zig-0.17.1.patch
 [ -x "$zig" ] || { echo "fast: this Mac has no fast Zig for this checkout's patch; build it once with tools/zig-fast/build.sh" >&2; exit 2; }
 export ZIG_LIB_DIR=${ZIG_LIB_DIR:-$HOME/.local/zig/lib}
 what=${1:-}; [ $# -gt 0 ] && shift
-case $what in test | ladder | steady) ;; *) sed -n 2,8p "$0" >&2; exit 2 ;; esac
+case $what in test | ladder | steady | random) ;; *) sed -n 2,9p "$0" >&2; exit 2 ;; esac
 "$root/tools/bin/mains"
 renice -n 10 -p $$ >/dev/null # The scoring build goes first; see tools/bin/zig.
 cd "$root/compiler"
@@ -46,6 +47,18 @@ elif [ "$what" = ladder ]; then
             set -- "$@" "--jobs=$idle" ;; esac ;;
     esac
     "$out/ladder.$$" "$@"
+elif [ "$what" = random ]; then
+    # For hours beside other work: the lowest priority, and a budget of time, which load cannot turn into a failure.
+    [[ ${1:-} =~ ^[1-9][0-9]*$ ]] || { echo "usage: tools/fast.sh random SECONDS [SEED]" >&2; exit 2; }
+    renice -n 20 -p $$ >/dev/null
+    "$zig" test "${flags[@]}" -Odebug --dep sources -Mroot=src/all_tests.zig "-Msources=$out/sources.zig" --test-filter "rust.reuse after any" --test-runner test_runner.zig --test-no-exec -femit-bin="$out/random.$$"
+    trap 'rm -rf "$out/random.$$" "$out/random.$$.dSYM"' EXIT
+    end=$((SECONDS + $1)); seed=${2:-$(date +%s)}
+    while left=$((end - SECONDS)); [ "$left" -gt 0 ]; do
+        echo "seed $seed"
+        BLAZE_SECONDS=$((left < 40 ? left : 40)) BLAZE_SEED=$seed "$out/random.$$" "--filter=rust.reuse after any"
+        seed=$((seed + 1))
+    done
 else
     [ $# -gt 0 ] || { echo "fast: name at least one test filter, such as rust.mono" >&2; exit 2; }
     # Names hold no spaces, so the file's words are its lines.

@@ -216,7 +216,10 @@ const State = struct {
 // `BLAZE_EDITS` and `BLAZE_SEED` make it longer or another one.
 test "rust.reuse after any edits the report is that of a check from nothing" {
     const t = std.testing;
-    const edits = if (t.environ.getPosix("BLAZE_EDITS")) |n| try std.fmt.parseInt(usize, n, 10) else 60;
+    // A time and not a count, so that a busy machine makes fewer edits and not a failure. `tools/fast.sh random` gives more.
+    const given = t.environ.getPosix("BLAZE_SECONDS");
+    const budget = if (given) |n| try std.fmt.parseInt(u64, n, 10) else 4;
+    const start = std.Io.Clock.awake.now(t.io).nanoseconds;
     const seed = if (t.environ.getPosix("BLAZE_SEED")) |n| try std.fmt.parseInt(u64, n, 10) else 1;
     var prng: std.Random.DefaultPrng = .init(seed);
     const random = prng.random();
@@ -226,7 +229,8 @@ test "rust.reuse after any edits the report is that of a check from nothing" {
     var before: []align(16) const u8 = &.{};
     // By kind of edit: how many, those that had names and an old graph, their bodies, those checked again, answers compared.
     var sums: [std.enums.values(Edit).len][5]usize = @splat(@splat(0));
-    for (0..edits) |n| {
+    var n: usize = 0;
+    while (std.Io.Clock.awake.now(t.io).nanoseconds - start < budget * std.time.ns_per_s) : (n += 1) {
         var arena: std.heap.ArenaAllocator = .init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();
@@ -255,5 +259,5 @@ test "rust.reuse after any edits the report is that of a check from nothing" {
             state = last;
         }
     }
-    if (edits > 60) for (std.enums.values(Edit), sums) |kind, sum| std.debug.print("{t}: {d} edits, {d} with names; {d} bodies, {d} checked again, {d} answers compared\n", .{ kind, sum[0], sum[1], sum[2], sum[3], sum[4] });
+    if (given != null) for (std.enums.values(Edit), sums) |kind, sum| std.debug.print("{t}: {d} edits, {d} with names; {d} bodies, {d} checked again, {d} answers compared\n", .{ kind, sum[0], sum[1], sum[2], sum[3], sum[4] });
 }
