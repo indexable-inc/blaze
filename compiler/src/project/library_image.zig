@@ -86,7 +86,7 @@ pub fn save(p: Place, below: library_names.Image, strange: *?anyerror, backing: 
     const dir = try p.open();
     defer dir.close(p.io);
     var buf: Place.Name = .{};
-    const size = try Image.save(Above{ .bodies = true }, strange, below.memory, backing, p.io, dir, p.name(&buf), p.key, &root, expected);
+    const size = try Image.save(Above{ .bodies = true }, strange, &.{below.memory}, backing, p.io, dir, p.name(&buf), p.key, &root, expected);
     try @import("image_room.zig").trim(backing, p.io, dir, p.name(&buf), p.owner);
     return size;
 }
@@ -193,7 +193,7 @@ test "rust.mono an image of the library gives later sessions the same programs" 
         const at = switch (kind) {
             .names => place,
             .library => placeOf(place, lower),
-            .dependencies => unreachable,
+            .dependencies, .program => unreachable,
         };
         const lower_sum = lower.identity();
         lower.close();

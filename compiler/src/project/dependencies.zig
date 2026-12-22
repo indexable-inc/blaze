@@ -198,7 +198,7 @@ pub const Dependencies = struct {
         };
         std.debug.assert(at == contents.len);
         const root: Root = .{ .contents = contents, .global = d.db.types.global, .db = d.db, .on = row[row.len - 1] };
-        _ = try Image.save(library_image.Above{ .bodies = false }, strange, l.names.?.memory, backing, d.place.io, dir, d.place.name(&buf), d.place.key, &root, if (d.image) |x| x.memory.len else 0);
+        _ = try Image.save(library_image.Above{ .bodies = false }, strange, &.{l.names.?.memory}, backing, d.place.io, dir, d.place.name(&buf), d.place.key, &root, if (d.image) |x| x.memory.len else 0);
         try @import("image_room.zig").trim(backing, d.place.io, dir, d.place.name(&buf), d.place.owner);
     }
 };
@@ -313,7 +313,7 @@ test "rust.mono an image of the dependencies answers as they do" {
             var from = at;
             if (l.dependencies) |d| from.contents = d.contents;
             try t.expectEqualSlices(verdicts.Key, hashed, try verdicts.keys(mem, &p.plan, p.keys, from, team));
-            const report = try checker.program(mem, t.allocator, &db, try p.crates(mem), .{ .pool = pool }, null);
+            const report = try checker.program(mem, t.allocator, &db, try p.crates(mem), .{ .pool = pool }, null, .flow);
             var out: std.Io.Writer.Allocating = .init(a);
             try @import("report.zig").write(mem, &out.writer, root, "app", report);
             to.* = out.written();

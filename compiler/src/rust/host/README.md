@@ -137,10 +137,12 @@ runs confined and opens one library, our bridge server (`src/macro_host_main.zig
 A macro reads the manifest first and, if that fails, the package that calls it and its build output, nothing else.
 `macro_parents.c` then answers `realpath` as `parents.c` does for scripts, and a panic names the path that was refused.
 The program only opens the library, so a change of how macros run compiles none of them again.
+`bridge-<hash of the bridge's text>` in the store names the library that this checkout uses. The scheme does not
+have that text, so a checkout with a changed bridge finds all outputs. If its library is not there, a reader takes
+`libblaze-macro-host.dylib` from its own directory (`zig build host-macros` puts it there; `ladder-score` does too).
+`MissingMacroLibrary`: it is not there either. `MacroLibraryOfAnotherBridge`: it is from an older build.
 A script's key has the digest of what its macros gave (`Cache.asks`, `Cache.with`), not of the library that ran them:
 a new library asks again, and the same answers start no script. `HOST/<asks>/answers` holds that digest.
-`--macros-native` compares its answers with those of the programs that the older compiler left. Those
-are used only where ours does not compile.
 
 A probe answer that is wrong selects the wrong flag without a message. After a change to `probe.zig`,
 `names/gates.zig` or `names/stability.zig`, run `zig build ladder-score && python3 -I

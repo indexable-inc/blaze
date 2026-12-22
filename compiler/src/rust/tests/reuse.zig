@@ -26,6 +26,10 @@ const Run = struct {
     /// One lane, so that the order of the reports is no accident. `a` keeps the answer. Null keeps nothing for a next
     /// check either: that one is the judge of the others.
     fn of(a: A, source: S, before: ?[]align(16) const u8) !Run {
+        return deep(a, source, before, .flow);
+    }
+    /// A build keeps the graphs and a check does not, and each starts from what the other left.
+    fn deep(a: A, source: S, before: ?[]align(16) const u8, depth: check.Depth) !Run {
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         const mem = arena.allocator();
@@ -34,7 +38,7 @@ const Run = struct {
         const c = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .name = "small", .file = "small.rs", .read = read, .edition = .rust2024 });
         var db = try s.queries(1);
         var past: reuse.Past = .{ .key = @splat(7), .bytes = before orelse &.{} };
-        const found = try check.program(mem, std.testing.allocator, &db, &.{.{ .crate = c }}, .{}, if (before == null) null else &past);
+        const found = try check.program(mem, std.testing.allocator, &db, &.{.{ .crate = c }}, .{}, if (before == null) null else &past, depth);
         var out: std.ArrayList(u8) = .empty;
         try out.print(a, "{d} of {d} right\n", .{ found.checked, found.bodies });
         for (found.faults) |f| {
@@ -42,8 +46,12 @@ const Run = struct {
             try out.print(a, "{t} {s} {s} {s} {any} {d}\n", .{ f.cause, f.reason, f.left, f.right, f.certain, if (at) |x| x.offset else 0 });
         }
         var bodies: std.ArrayList(u8) = .empty;
+        if (past.left) |x| {
+            const to = try a.alignedAlloc(u8, .@"16", x.len);
+            @memcpy(to, x);
+            past.left = to;
+        }
         for (past.bodies) |d| if (c.column(d, .parent) != Def.none) try bodies.print(a, "{s}{s}", .{ if (bodies.items.len == 0) "" else " ", try path(mem, &db, d) });
-        if (past.left) |x| past.left = try a.dupe(u8, x);
         past.bodies = &.{};
         return .{ .total = found.bodies, .status = found.status(), .report = out.items, .past = past, .bodies = bodies.items };
     }
@@ -294,7 +302,7 @@ test "rust.reuse after any edits the report is that of a check from nothing" {
         const source = try state.source(a);
         errdefer std.debug.print("edit {d} {t} of\n{s}\nto\n{s}\n", .{ n, kind, last.source(a) catch "", source });
         const whole: Run = try .of(a, source, null);
-        const again: Run = try .of(a, source, before);
+        const again: Run = try .deep(a, source, before, if (random.boolean()) .flow else .graph);
         try t.expectEqualStrings(whole.report, again.report);
         const sum = &sums[@backingInt(kind)];
         sum[0] += 1;
@@ -313,4 +321,29 @@ test "rust.reuse after any edits the report is that of a check from nothing" {
         }
     }
     if (given != null) for (std.enums.values(Edit), sums) |kind, sum| std.debug.print("{t}: {d} edits, {d} with names; {d} bodies, {d} checked again, {d} answers compared\n", .{ kind, sum[0], sum[1], sum[2], sum[3], sum[4] });
+}
+
+fn readTwo(_: A, name: S) !S {
+    return if (std.mem.eql(u8, name, "below.rs"))
+        "#![no_core] " ++ prelude ++ "#[lang=\"copy\"] pub trait Copy {} #[lang=\"drop\"] pub trait Drop { fn drop(&mut self); } pub trait Has { fn has(&self) -> i32; fn more(&self) -> i32 { self.has() } } pub struct Held; impl Has for Held { fn has(&self) -> i32 { 1 } } pub fn held<T: Has>(x: &T) -> i32 { x.has() } pub fn all() -> i32 { held(&Held) } pub struct Ref<'a>(&'a i32); impl<'a> Has for Ref<'a> { fn has(&self) -> i32 { *self.0 } } pub fn one<'a>(x: &'a i32) -> i32 { held(&Ref(x)) } pub trait Two {} impl<T: Has> Two for T {} pub struct Other; impl Two for Other {}"
+    else
+        "pub struct Own<T>(T); impl<T> below::Has for Own<Self> { fn has(&self) -> i32 { 1 } } pub fn above() -> i32 { below::held(&below::Held) }";
+}
+
+// The crate below was checked before anyone wrote the one above, so nothing there can change what is said of it.
+test "rust.check an impl without a header says nothing in a crate that cannot see it" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var s: Session = try .init(a, &.{});
+    const below = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .name = "below", .file = "below.rs", .read = readTwo, .edition = .rust2021 });
+    const above = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(1), .name = "above", .file = "above.rs", .read = readTwo, .edition = .rust2021, .deps = &.{.{ .name = "below", .crate = below }} });
+    var db = try s.queries(1);
+    const found = try check.program(a, t.allocator, &db, &.{ .{ .crate = below }, .{ .crate = above } }, .{}, null, .flow);
+    try t.expect(found.faults.len != 0);
+    for (found.faults) |f| {
+        errdefer std.debug.print("{t} {s}\n", .{ f.cause, f.reason });
+        try t.expectEqual(above, f.at.?.crate);
+    }
 }

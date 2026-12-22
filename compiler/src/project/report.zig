@@ -269,6 +269,7 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
                 .fixed_borrow => return w.writeAll("this cannot be borrowed as `&mut`: what it is reached through gives only shared access"),
                 .fixed_assignment => return w.writeAll("this cannot be assigned: what it is reached through gives only shared access"),
                 .invalid_place, .invalid_changed_place => return w.writeAll("this cannot be assigned to"),
+                .named_destructor => return w.writeAll("a destructor cannot be called or named, because it runs again where the value ends: use `drop(value)`"),
                 .needs_unsafe => return w.writeAll("this needs an `unsafe` block"),
                 .wildcard_enum_arm => return w.writeAll("name every variant of the enum: in the blaze edition `_` does not stand for them"),
                 .write_the_type => return w.writeAll("write the type here: the blaze edition does not guess it"),

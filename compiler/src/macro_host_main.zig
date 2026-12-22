@@ -2,6 +2,9 @@
 //! macro program opens inside its sandbox. See src/rust/host/README.md.
 const std = @import("std");
 const batch = @import("rust/host/batch.zig");
+const text = @import("rust/host/bridge.zig").text;
+/// `Store.bring` looks for it.
+export const blaze_macro_bridge: [text.len]u8 = text.*;
 const Entry = extern struct { client: @FieldType(batch.Registration, "entry"), attribute: u8 };
 
 /// `blaze_macro_run` in macro_parents.c, which programs look up, calls it with the packet that it read.

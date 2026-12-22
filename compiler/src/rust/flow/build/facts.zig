@@ -143,7 +143,7 @@ pub const Facts = struct {
         const info = try solver.q.adt(ts.get(v).adt.def);
         if (info.flags.manually_drop) return .move;
         if (info.flags.owned_box) return .drop;
-        var impls = solver.q.implsOf(solver.q.lang(.drop).?, .of(ts, v));
+        var impls = solver.q.implsOf(solver.table.home, solver.q.lang(.drop).?, .of(ts, v));
         if (impls.next() != null) {
             try f.destructors.put(solver.table.a, v, {});
             return .drop;
@@ -436,7 +436,7 @@ pub fn copyBounds(facts: *Facts, a: std.mem.Allocator, ts: ty.Types, q: anytype,
 
 pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.solve.Cache, h: *const hir.Body, t: *const typed.Typed, output: ty.Ty) !Facts {
     var facts: Facts = .{ .cache = cache, .args = t.args, .missing_index = !q.db.indexed, .missing_copy = q.lang(.copy) == null, .missing_drop = q.lang(.drop) == null, .offset_of = q.lang(.offset_of) };
-    var table = types.infer.Table.init(a, ts);
+    var table = types.infer.Table.init(a, ts, h.owner.owner());
     table.erased = true;
     var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, cache, .no_args);
     const columns = [_][]const ty.Ty{ &.{output}, t.local_ty, t.expr_ty, t.pat_ty };

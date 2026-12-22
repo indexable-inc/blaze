@@ -596,7 +596,7 @@ fn enumCast(c: anytype, d: @import("../../ids.zig").Def) !bool {
     }
     if (c.q.lang(.drop)) |tr| {
         if (comptime @hasField(@TypeOf(c.q.*), "db")) if (!c.q.db.indexed) return error.MissingImplIndex;
-        var it = c.q.implsOf(tr, .{ .def = d });
+        var it = c.q.implsOf(c.table.home, tr, .{ .def = d });
         while (it.next()) |imp| {
             const rule = try c.q.impl(imp);
             const self = c.ts.get(rule.self);
@@ -809,7 +809,7 @@ test "rust.body object unsizing requires both size and trait evidence" {
         env: ?T = .no_args,
         b: *const @import("../hir.zig").Body = undefined,
         pending: std.ArrayList(calls.Goal) = .empty,
-    }{ .a = a, .ts = ts, .q = &q, .table = .init(a, ts), .cache = &cache };
+    }{ .a = a, .ts = ts, .q = &q, .table = .init(a, ts, null), .cache = &cache };
     var solver = solve.Solver(*world.World).init(&q, &ctx.table, &cache, .no_args);
     const target = try q.parse("dI");
     for ([_][]const u8{ "i", "b" }, 0..) |src, i| {

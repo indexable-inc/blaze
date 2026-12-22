@@ -30,7 +30,8 @@ if [ "$pool" = ladder ]; then
   exec zig-out/bin/blaze-ladder-dev "$@"
 fi
 "$(dirname "$0")/mains"
-"$(dirname "$0")/zig-trim"
+# An optimised build leaves 7.5 GB: ten parts of each program, and each part is nearly the whole module.
+if [ "$pool" = optimised ]; then KEEP=${KEEP:-30} "$(dirname "$0")/zig-trim"; else "$(dirname "$0")/zig-trim"; fi
 export ZIG_SLOT=1
 wait=0
 while :; do

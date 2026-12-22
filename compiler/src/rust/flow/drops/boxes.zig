@@ -11,7 +11,7 @@ pub fn lower(a: A, ts: ty.Types, q: anytype, cache: *types.solve.Cache, b: *cons
     for (b.projections) |step| {
         if (step == .deref) break;
     } else return b.*;
-    var table = types.infer.Table.init(a, ts);
+    var table = types.infer.Table.init(a, ts, b.owner.owner());
     table.erased = true;
     var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, cache, .no_args);
     var s = Boxes(@TypeOf(&solver)){ .a = a, .ts = ts, .solver = &solver, .b = b };

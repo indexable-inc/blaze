@@ -1,6 +1,7 @@
 #!/bin/sh
 # Run from compiler/. No inputs from the corpus.
 set -eu
+[ $# -eq 0 ] || { echo "verify: takes no arguments; the stored answers of probes: src/rust/host/probes_stored.py" >&2; exit 2; }
 export PATH="$(git rev-parse --show-toplevel)/tools/bin:$HOME/.local/zig:$PATH"
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
