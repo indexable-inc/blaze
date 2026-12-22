@@ -184,10 +184,39 @@ pub const Cache = struct {
         return result;
     }
 
+    /// Script dependencies do not enter the target crate namespace.
+    /// Only visit units required to produce the selected targets' build outputs.
+    pub fn required(a: A, units: []const Unit, targets: []const bool) ![]bool {
+        if (units.len != targets.len) return error.InvalidHostTargetCount;
+        const need = try a.alloc(bool, units.len);
+        @memset(need, false);
+        var index = units.len;
+        while (index != 0) {
+            index -= 1;
+            const unit = units[index];
+            if (!need[index] and !targets[index]) continue;
+            if (unit.build_script) |id| {
+                if (id >= index or units[id].target.kind != .build) return error.InvalidBuildOrder;
+                need[id] = true;
+            }
+            if (!need[index]) continue;
+            for (unit.dependencies) |dep| {
+                if (dep.unit >= index) return error.InvalidBuildOrder;
+                need[dep.unit] = true;
+            }
+            for (unit.metadata_sources) |src| {
+                if (src.script >= index or units[src.script].target.kind != .build) return error.InvalidBuildOrder;
+                need[src.script] = true;
+            }
+        }
+        return need;
+    }
+
     /// Images are supplied by unit number. Metadata comes only from earlier
     /// scripts, never from a sibling or an ambient environment variable.
-    pub fn execute(self: *Cache, a: A, compiler: Digest, units: []const Unit, images: []const ?Image) ![]const ?host.Output {
+    pub fn execute(self: *Cache, a: A, compiler: Digest, units: []const Unit, targets: []const bool, images: []const ?Image) ![]const ?host.Output {
         if (images.len != units.len) return error.InvalidHostImageCount;
+        const need = try required(a, units, targets);
         const outputs = try a.alloc(?host.Output, units.len);
         const metadata = try a.alloc(?[]const Env, units.len);
         @memset(outputs, null);
@@ -195,6 +224,7 @@ pub const Cache = struct {
         var planner = host.modules.Planner{ .a = a, .io = self.runner.io, .compiler = compiler };
         const ids = try a.alloc(Digest, units.len);
         for (units, images, 0..) |unit, maybe, index| {
+            if (!need[index]) continue;
             const completed = if (unit.build_script) |id| blk: {
                 if (id >= index) return error.InvalidBuildOrder;
                 break :blk (outputs[id] orelse return error.MissingBuildScriptOutput).digest;
