@@ -69,7 +69,7 @@ pub fn words(ts: ty.Types, t: ty.Ty, c: bool, records: ?*const records_api.Table
         },
         else => {},
     }
-    if (slices.fat(ts, t)) return error.GapCAggregate;
+    if (slices.fat(ts, records, t)) return error.GapCAggregate;
     return if (class == .word) 1 else 2;
 }
 

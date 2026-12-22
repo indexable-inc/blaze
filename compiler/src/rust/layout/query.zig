@@ -212,7 +212,7 @@ pub fn Cache(comptime Q: type) type {
         }
 
         // Only follow the tail. Asking for the full pointee layout breaks recursive lists.
-        fn metadata(self: *Self, t: ty.Ty) anyerror!Metadata {
+        pub fn metadata(self: *Self, t: ty.Ty) anyerror!Metadata {
             if (self.depth >= 256) return error.GapLayoutDepth;
             const entry = try self.tails.getOrPut(self.arena, t);
             if (entry.found_existing) return entry.value_ptr.* orelse error.RecursiveLayout;

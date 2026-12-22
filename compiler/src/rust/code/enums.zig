@@ -43,7 +43,7 @@ pub const Enum = struct {
         }
         for (variants, 0..) |types, i| {
             if (types.len == 0) continue;
-            if (types.len != 1 or result.payload != null or !values.registerField(ts, types[0])) {
+            if (types.len != 1 or result.payload != null or !values.registerField(ts, types[0], (try cache.get(types[0])).size)) {
                 result.memory = true;
                 break;
             }
