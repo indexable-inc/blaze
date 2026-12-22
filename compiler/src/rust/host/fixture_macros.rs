@@ -69,3 +69,15 @@ pub fn whose(input: TokenStream) -> TokenStream {
     assert_eq!(context(spans[0].join(spans[n - 3]).unwrap()), context(spans[n - 1]));
     TokenStream::new()
 }
+
+/// Finds the real path of a file of the package that calls it, and may not leave that package.
+#[proc_macro]
+pub fn real(input: TokenStream) -> TokenStream {
+    let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+    let notes = std::path::Path::new(&dir).join("./notes");
+    assert_eq!(notes.canonicalize().unwrap(), std::path::Path::new(&dir).join("notes"));
+    assert!(std::fs::read_dir(&dir).unwrap().count() == 3 && std::fs::read_dir(format!("{dir}/..")).is_err());
+    assert!(std::env::vars().all(|(name, _)| !name.starts_with("DYLD_") && !name.starts_with("BLAZE_")));
+    if !input.is_empty() { std::fs::read("/etc/hosts").expect("no hosts"); }
+    unit("Real")
+}

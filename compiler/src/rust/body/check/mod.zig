@@ -427,8 +427,9 @@ pub fn Context(comptime Q: type) type {
                 cl.yield_ty = try c.finish(cl.yield_ty);
                 cl.signature.sig = try c.finish(cl.signature.sig);
                 // What inference or an annotation made different is not what the bound says.
-                const named = try valued(c, try c.table.resolve(cl.signature.bound));
-                cl.signature.bound = if (try @import("../../types/fold.zig").erase(c.ts, named) == c.ts.get(cl.signature.sig).sig.tys) named else .no_args;
+                // A variable that is solved later, or an impl's own lifetimes, bring region variables back.
+                const named = try types.fold.eraseFree(c.ts, try valued(c, try c.table.resolve(cl.signature.bound)));
+                cl.signature.bound = if (try types.fold.erase(c.ts, named) == c.ts.get(cl.signature.sig).sig.tys) named else .no_args;
                 for (@constCast(cl.captures)) |*cap| {
                     cap.ty = try c.finish(cap.ty);
                     for (@constCast(cap.path)) |*step| if (step.* == .field) {
@@ -483,7 +484,10 @@ pub fn Context(comptime Q: type) type {
             }
         }
         pub fn written(c: *C, id: h.TyNode, on: @FieldType(t.Typed.Annotation, "on")) !T {
-            const raw = try c.lowered(id);
+            return c.noted(id, try c.lowered(id, null), on);
+        }
+        /// `raw` is what `id` was lowered to.
+        pub fn noted(c: *C, id: h.TyNode, raw: T, on: @FieldType(t.Typed.Annotation, "on")) !T {
             const v = c.ty_nodes[@backingInt(id)];
             if (c.ts.tag(raw) != .infer) try c.annotate(raw, on);
             // `<i32 as O>::X` names no lifetime, but its value can.
@@ -506,7 +510,8 @@ pub fn Context(comptime Q: type) type {
             return @import("../../items/lower.zig").lifetime(c.q, c.b.owner, &context, @fromBackingInt(@backingInt(token)));
         }
         /// The written type with its lifetimes. `ty_nodes` gets it without them.
-        pub fn lowered(c: *C, id: h.TyNode) !T {
+        /// With `bind`, each lifetime left out is the next one of a binder around the type, not an erased one.
+        pub fn lowered(c: *C, id: h.TyNode, bind: ?*u32) !T {
             const i = @backingInt(id);
             const place = c.b.ty_nodes[i].place;
 
@@ -515,6 +520,13 @@ pub fn Context(comptime Q: type) type {
                 return c.ty_nodes[i];
             }
             var context: @import("../../items/context.zig").Context = .{ .output = .re_erased, .holes = &c.table };
+            if (bind) |next| {
+                context.input = true;
+                context.regions = next.*;
+            }
+            defer if (bind) |next| {
+                next.* = context.regions;
+            };
             const saved = .{ c.q.expansion, c.q.types };
             defer c.q.expansion, c.q.types = saved;
             // A type with `_` in it lives in the body's interner.
@@ -798,7 +810,7 @@ fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anye
             .def => |item| item,
             .self_type, .self_constructor => |impl| blk: {
                 if (c.q.kind(impl) != .impl) return error.AbstractSelfRecord;
-                fixed = try types.fold.erase(c.ts, try c.q.typeOf(impl));
+                fixed = try associated.selfType(c, impl);
                 if (c.ts.tag(fixed.?) != .adt) return error.NonAdtSelfRecord;
                 try associated.given(c, e, try c.q.typeOf(impl));
                 break :blk c.ts.get(fixed.?).adt.def;
