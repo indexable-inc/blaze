@@ -542,8 +542,8 @@ test "rust.host confined macros answer an ordinary crate, once per input" {
     try Dir.cwd().writeFile(t.io, .{ .sub_path = try join(a, &.{ dir, "Cargo.toml" }), .data = "[package]\n" });
     try Dir.cwd().writeFile(t.io, .{ .sub_path = try join(a, &.{ dir, "notes" }), .data = "Noted" });
     var m: Macros = .{ .io = t.io, .home = home, .worker = try join(a, &.{ root, "worker" }), .library = try join(a, &.{ root, "macros.dylib" }), .tools = "", .records = records, .program = Fixture.program, .ids = &.{ @splat(1), null } };
-    const calls = "#[derive(m::Show)] struct A { #[show] a: u8 }\nm::same!{ #[derive(m::Show)] pub struct B; }\n m::placed!{ x } m::reads!{}\n#[derive(m::Show)] enum E {}";
-    const made = [_]S{ "AShown", "B", "BShown", "Line3Column14", "Noted" };
+    const calls = "#[derive(m::Show)] struct A { #[show] a: u8 }\nm::same!{ #[derive(m::Show)] pub struct B; }\n m::placed!{ x } m::reads!{}\n#[derive(m::Show)] enum E {}\n#[m::beside(Extra)] #[derive(m::Show)] struct F; impl F { #[m::beside()] fn f(&self) {} }";
+    const made = [_]S{ "AShown", "B", "BShown", "Line3Column14", "Noted", "F", "Extra", "FShown" };
     // One crash does not take the calls beside it along.
     try Fixture.check(a, &m, dir, calls ++ " m::crash!{}", &made, &.{ "crash: Host", "Show panicked: only structs" });
     // No worker: every answer is a stored one. A moved call keeps its answer unless it asked for its place.
