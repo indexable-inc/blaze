@@ -2,6 +2,9 @@
 //! Every file is measured alone, so one missing feature never hides another.
 //! zig build ladder -- DIR --rung=syntax [--all-files] [--failures] [--jobs=1]
 //! zig build ladder -- DIR --rung=code --twice makes each shared instance in its program too: `RecordDiffers` is a bug.
+//! zig build ladder -- src/rust/mono --rung=run [--only=hex,regex] [--twice]
+//! Compiles and runs the programs against rustc's. Without --only, or with --twice, it also builds them from nothing
+//! with 1 and with --jobs threads and compares every byte. See steady.zig.
 //! zig build ladder -- --score [CORPUS] [--rung=flow] [--all | --ranks=A-B] [--jobs=4]
 //! Every function of the pinned sysroot and the first 300 roots (all 5,000 with --all) on every
 //! rung: ok, gap (we say we do not support it) or wrong (we report an error, or broke our own rule).
@@ -137,6 +140,8 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
     if (args.len != 0 and std.mem.eql(u8, args[0], "--scripts-lane")) return @import("scripts.zig").lane(a, io, w);
     if (args.len != 0 and std.mem.eql(u8, args[0], "--macros-native")) return @import("native_macros.zig").command(a, io, args[1..], w);
     if (@import("code.zig").isWorker(args)) std.process.exit(try @import("code.zig").worker(a, args[1]));
+    if (@import("steady.zig").isWorker(args)) return @import("steady.zig").worker(a, io, args, w);
+    if (args.len > 1 and std.mem.eql(u8, args[0], "--steady")) return @import("steady.zig").main(a, io, args[1..], w);
     var opts: Options = .{};
     var roots: std.ArrayList([]const u8) = .empty;
     var fetch = false;
@@ -230,7 +235,7 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
         } else try roots.append(a, arg);
     }
     opts.top = top orelse opts.top;
-    if (opts.twice and (score or opts.rung != .code)) return error.TwiceNeedsRungCode;
+    if (opts.twice and (score or (opts.rung != .code and opts.rung != .run))) return error.TwiceNeedsRungCodeOrRun;
     // Only score.zig passes this, to a process of its own.
     if (part) |dir| return @import("names.zig").work(a, io, if (roots.items.len == 1) roots.items[0] else return error.ExpectedOneCorpus, dir, opts.jobs, part_stage, opts.target);
     if (blockers) {

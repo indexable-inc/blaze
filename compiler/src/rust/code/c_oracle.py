@@ -110,7 +110,7 @@ def oracle(work, abi):
                 c.extend(f"v=v*31+__builtin_bit_cast(u32,x{j});" for j in range(n))
                 c.append("u32 a=__builtin_bit_cast(u32,p.a)+v, b=__builtin_bit_cast(u32,p.b)*3+y;")
                 c.append(f"return (Pair{k}){{__builtin_bit_cast(f32,a),__builtin_bit_cast(f32,b)}}; }}")
-                zig.append(f'try @import("rust/code/records.zig").check(.{abi},.{{.global=global}},callee({i}),{n},.{{.f32,.f32}});')
+                zig.append(f'try @import("rust/code/records_check.zig").check(.{abi},.{{.global=global}},callee({i}),{n},.{{.f32,.f32}});')
                 continue
             c.extend(f"v=v*31+x{j};" for j in range(n))
             if left in ("u8", "u16", "u32"):
@@ -118,7 +118,7 @@ def oracle(work, abi):
             else:
                 c.append("U a=__builtin_bit_cast(U,p.a)+v, b=__builtin_bit_cast(U,p.b)*3+y;")
                 c.append(f"return (Pair{k}){{__builtin_bit_cast({left},a),__builtin_bit_cast({right},b)}}; }}")
-            zig.append(f'try @import("rust/code/records.zig").check(.{abi},.{{.global=global}},callee({i}),{n},.{{.{left},.{right}}});')
+            zig.append(f'try @import("rust/code/records_check.zig").check(.{abi},.{{.global=global}},callee({i}),{n},.{{.{left},.{right}}});')
     for width in (3, 4, 7):
         for n in range(12):
             i = len(names)

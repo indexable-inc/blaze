@@ -2,6 +2,7 @@
 //! session on top has unused numbers, which hold an empty crate. What a crate is built from is its identity: sources
 //! are published ones, which never change under one path.
 const std = @import("std");
+const general = @import("../fast/general.zig").general;
 const session = @import("../rust/session.zig");
 const names = @import("../rust/names/crate.zig");
 const Reader = @import("files.zig").Reader;
@@ -47,7 +48,7 @@ pub const Shared = struct {
     pub fn init(a: A, io: Io, library: *const session.Session, room: usize) !Shared {
         const none = try a.create(Crate);
         none.* = try .empty(a, library.symbols);
-        return .{ .io = io, .a = std.heap.smp_allocator, .room = room, .first = library.crates.items.len, .none = none };
+        return .{ .io = io, .a = general, .room = room, .first = library.crates.items.len, .none = none };
     }
 
     pub fn deinit(s: *Shared) void {

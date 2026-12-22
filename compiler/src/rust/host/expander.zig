@@ -8,6 +8,7 @@
 //! where its tokens stand, when it asks, and the files of the package, when it
 //! did not succeed without them. Each then belongs to the key.
 const std = @import("std");
+const dense = @import("../../store/dense.zig");
 const builtin = @import("builtin");
 const host = @import("mod.zig");
 const images = @import("images.zig");
@@ -168,6 +169,8 @@ const Work = struct {
     /// Of each span that was sent. `until` is the span of the token that ends it.
     origins: []const Tokens.Origin,
     until: []const u32,
+    /// The span of the macro variable that a token came through. Empty if none did, else as long as `origins`.
+    variables: []const u32,
     input: S,
     args: ?S,
     places: []const Location = &.{},
@@ -227,7 +230,9 @@ const Run = struct {
         }
         const input = try spans.encode(call.input);
         const args = if (call.args) |x| try spans.encode(x) else null;
-        return .{ .call = at, .home = home, .index = @intCast(index), .origins = spans.origins.items, .until = spans.until.items, .input = input, .args = if (call.kind == .attribute) args orelse try spans.nothing() else null };
+        const empty = if (call.kind == .attribute and args == null) try spans.nothing() else null;
+        const variables = try spans.through(&r.c.macros.variables);
+        return .{ .variables = variables, .call = at, .home = home, .index = @intCast(index), .origins = spans.origins.items, .until = spans.until.items, .input = input, .args = if (call.kind == .attribute) args orelse empty else null };
     }
 
     fn grant(r: *Run, wide: bool) !Grant {
@@ -266,7 +271,7 @@ const Run = struct {
     fn identify(r: *Run, w: *Work) !void {
         const g = try r.grant(w.wide);
         var h = Hash.init(.{});
-        for ([_]S{ "expansion-v2", r.caller.macros.tools, macros.program, &w.home.id, std.fs.path.basename(w.home.program), std.mem.asBytes(&w.index), w.input, if (w.args == null) "" else "attribute", w.args orelse "", if (w.wide) "package" else "manifest", g.source, &g.digest }) |part| cache.add(&h, part);
+        for ([_]S{ "expansion-v2", r.caller.macros.tools, macros.program, &w.home.id, std.fs.path.basename(w.home.program), dense.one(&w.index), w.input, if (w.args == null) "" else "attribute", w.args orelse "", if (w.wide) "package" else "manifest", g.source, &g.digest }) |part| cache.add(&h, part);
         for (r.env) |v| {
             cache.add(&h, v.name);
             cache.add(&h, v.value);
@@ -274,10 +279,15 @@ const Run = struct {
         cache.add(&h, if (r.caller.output) |o| &o.digest else "");
         for (w.places) |p| {
             cache.add(&h, p.file);
-            for ([_]u64{ p.start, p.end, p.line, p.column }) |n| cache.add(&h, std.mem.asBytes(&n));
+            for ([_]u64{ p.start, p.end, p.line, p.column }) |n| cache.add(&h, dense.one(&n));
             cache.add(&h, p.text orelse "");
-            cache.add(&h, std.mem.asBytes(&p.context));
-            cache.add(&h, std.mem.asBytes(&p.call));
+            cache.add(&h, dense.one(&p.context));
+            cache.add(&h, dense.one(&p.call));
+        }
+        // They have numbers too, which the ones that the macro makes come after.
+        if (w.variables.len != 0) {
+            cache.add(&h, "variables");
+            cache.add(&h, std.mem.sliceAsBytes(w.variables));
         }
         w.key = cache.finish(&h);
     }
@@ -432,7 +442,7 @@ const Run = struct {
         var h = std.hash.Wyhash.init(0);
         var at = call;
         while (true) {
-            h.update(std.mem.asBytes(&@backingInt(at.node)));
+            h.update(dense.one(&@backingInt(at.node)));
             at = switch (r.c.sources()[@backingInt(at.buffer)].from) {
                 .file => |file| {
                     h.update(file);
@@ -462,7 +472,7 @@ const Run = struct {
             end = @min(end, spot.bytes.len);
             try cursor.move(r.a, spot.bytes, spot.offset);
             const context: u32 = if (own <= host.server.mixed_context) @intCast(own) else if (o.context == .root) 0 else try std.math.add(u32, host.server.mixed_context, @backingInt(o.context));
-            loc.* = .{ .context = context, .call = if (own <= host.server.mixed_context) number else 0, .file = spot.file, .local = spot.file, .start = spot.offset, .end = end, .line = cursor.line, .column = cursor.column, .parent = null, .source = @fromBackingInt(@as(u32, @intCast(own))), .text = spot.bytes[spot.offset..end] };
+            loc.* = .{ .context = context, .call = if (own <= host.server.mixed_context) number else 0, .file = spot.file, .local = spot.file, .start = spot.offset, .end = end, .line = cursor.line, .column = cursor.column, .parent = null, .source = @fromBackingInt(@as(u32, @intCast(own))), .text = spot.bytes[spot.offset..end], .variable = if (w.variables.len != 0) w.variables[own - 1] else 0 };
         }
         return list;
     }
@@ -525,6 +535,9 @@ test "rust.host a cursor gives the line and column of any offset in any order" {
 
 /// Numbers the spans of one call from 1, in the order they are added.
 const Spans = struct {
+    const Variables = @import("../names/transcribe.zig").Variables;
+    const Written = @import("../names/transcribe.zig").Written;
+
     a: A,
     origins: std.ArrayList(Tokens.Origin) = .empty,
     until: std.ArrayList(u32) = .empty,
@@ -550,6 +563,24 @@ const Spans = struct {
             s.until.items[@backingInt(entire) - 1] = @backingInt(spans[v.mate[i] - input.first].token);
         };
         return expansion.input(try s.a.alloc(u8, 64 + 128 * spans.len + 8 * bytes), v, input.first, spans);
+    }
+
+    /// Adds the variables that the tokens came through, each once.
+    fn through(s: *Spans, known: *const Variables) ![]const u32 {
+        if (known.count() == 0) return &.{};
+        const written = s.origins.items.len;
+        var out: std.ArrayList(u32) = .empty;
+        var added: std.AutoHashMapUnmanaged(Written, u32) = .empty;
+        for (3..written) |i| {
+            const o = s.origins.items[i];
+            const variable = known.get(.{ .span = o.span, .context = o.context }) orelse continue;
+            if (out.items.len == 0) try out.appendNTimes(s.a, 0, written);
+            const slot = try added.getOrPut(s.a, .{ .span = variable.span, .context = variable.context });
+            if (!slot.found_existing) slot.value_ptr.* = @backingInt(try s.add(variable));
+            out.items[i] = slot.value_ptr.*;
+        }
+        if (out.items.len != 0) try out.appendNTimes(s.a, 0, s.origins.items.len - written);
+        return out.items;
     }
 
     /// The input of `#[name]`, which has no tokens.
@@ -638,6 +669,17 @@ test "rust.host confined macros answer an ordinary crate, once per input" {
     const made = [_]S{ "AShown", "B", "BShown", "Line3Column14", "Noted", "Closed", "Extra", "FShown", "Line6Column13To19" };
     // One crash does not take the calls beside it along.
     try Fixture.check(a, &m, dir, calls ++ " m::crash!{}", &made, &.{ "crash: Host", "Show panicked: only structs" });
+    // Whose hygiene a join over two macros has. rustc accepts this text.
+    try Fixture.check(a, &m, dir,
+        \\macro_rules! inner { ($a:ident $b:tt $r:ident) => { m::whose!($a w | w); m::whose!(w $a | w); m::whose!($a $b | $r); m::whose!($b $a | $r); } }
+        \\macro_rules! outer { ($c:ident) => { inner!(p q p); inner!($c q q); inner!(q $c q); } }
+        \\macro_rules! deep { ($a:tt) => { m::whose!($a w | w); m::whose!(w $a | w); } }
+        \\macro_rules! deep2 { ($a:tt $b:tt) => { m::whose!($a $b | w); m::whose!($b $a | w); m::whose!($a z | w); } }
+        \\macro_rules! pass { ($($t:tt)*) => { deep2!($($t)* own); } }
+        \\macro_rules! bare { ($p:ident $($t:tt)*) => { m::whose!($($t)* w | $p); m::whose!(w $($t)* | w); } }
+        \\macro_rules! via { () => { bare!(p q); deep!(p); deep!((p)); } }
+        \\outer!(r); deep!(r); deep!((r)); pass!(r); via!();
+    , &.{}, &.{});
     // No worker: every answer is a stored one. A moved call keeps its answer unless it asked for its place.
     m.worker = "/none";
     try Fixture.check(a, &m, dir, "#[derive(m::Show)] struct A { #[show] a: u8 }", &.{"AShown"}, &.{});

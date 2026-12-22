@@ -4,7 +4,7 @@ const graph = @import("../rust/package/mod.zig");
 const session = @import("../rust/session.zig");
 const files = @import("files.zig");
 const Library = @import("library.zig").Library;
-const Replay = @import("scripts.zig").Replay;
+const Replay = @import("replay.zig").Replay;
 const WorkPool = @import("../fast/work_pool.zig").WorkPool;
 const check = @import("../rust/check.zig");
 const names = @import("../rust/names/crate.zig");
@@ -33,6 +33,9 @@ pub const Options = struct {
     unless: u64 = 0,
 };
 
+/// Where the outputs of build scripts and the programs of macros come from.
+pub const Scripts = union(enum) { stored: *Replay, made: *@import("scripts.zig").Command };
+
 pub const Package = struct {
     plan: session.Session.Plan,
     front: session.Session,
@@ -46,7 +49,7 @@ pub const Package = struct {
     keys: []const session.Key,
 
     /// `lib` is null only in tests that have no library.
-    pub fn open(a: A, lib: ?*const Library, cache: *graph.Cache, replay: ?*Replay, o: Options) !Package {
+    pub fn open(a: A, lib: ?*const Library, cache: *graph.Cache, scripts: ?Scripts, o: Options) !Package {
         const start = now();
         const meter = Meter.start(.thread);
         const units = if (o.file) |name| try a.dupe(Unit, &.{try alone(a, o.dir, name, o.graph.target)}) else try graph.plan(a, cache, o.dir, o.graph);
@@ -78,10 +81,16 @@ pub const Package = struct {
                 try roots.append(a, try std.Io.Dir.cwd().realPathFileAlloc(cache.io, u.package.dir, a));
             }
         }
-        if (replay) |r| {
-            _ = try r.outputs(a, &plan);
-            try roots.appendSlice(a, try r.roots(a));
-        }
+        if (scripts) |from| switch (from) {
+            .stored => |r| {
+                _ = try r.outputs(a, &plan);
+                try roots.append(a, r.store.home);
+            },
+            .made => |c| {
+                try c.outputs(a, &plan);
+                try roots.appendSlice(a, try c.roots(a));
+            },
+        };
         var front = if (lib) |l| try l.program(a) else try session.Session.init(a, &.{});
         const keys = try plan.keys(a);
         var whole = std.hash.Wyhash.init(0);

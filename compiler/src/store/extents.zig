@@ -1,6 +1,7 @@
 // Immutable Zig extents bundle. Publish by replacement only.
 // Seal covers count, sorted directory, padding and blocks.
 const std = @import("std");
+const dense = @import("dense.zig");
 const os_fast = @import("../fast/os_fast.zig");
 const Io = std.Io;
 const A = std.mem.Allocator;
@@ -65,7 +66,7 @@ fn writeWithStrategy(a: A, io: Io, tmp: *Io.File.Atomic, input: Entries, strateg
     defer a.free(rows);
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(a);
-    const index = std.mem.sliceAsBytes(rows);
+    const index = dense.bytes(rows);
     try buf.resize(a, 48 + index.len);
     @memcpy(buf.items[0..8], magic);
     std.mem.writeInt(u64, buf.items[40..48], count, .little);

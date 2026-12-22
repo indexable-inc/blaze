@@ -1,11 +1,12 @@
 //! `blaze check`, `blaze build` and `blaze run` for a package or a single source file on disk.
 const std = @import("std");
+const general = @import("../fast/general.zig").general;
 const builtin = @import("builtin");
 const project = @import("package.zig");
 const files = @import("files.zig");
 const report = @import("report.zig");
 const Library = @import("library.zig").Library;
-const Replay = @import("scripts.zig").Replay;
+const Scripts = @import("scripts.zig").Command;
 const checker = @import("../rust/check.zig");
 const session = @import("../rust/session.zig");
 const names = @import("../rust/names/crate.zig");
@@ -51,7 +52,7 @@ fn threads() !u32 {
 }
 
 fn load(a: A, io: Io, shared: ?*const Library, given: S, target: Target, workers: *pool.WorkPool, w: *Io.Writer) !Loaded {
-    const backing = std.heap.smp_allocator;
+    const backing = general;
     const start = now();
     const real = try Io.Dir.cwd().realPathFileAlloc(io, given, a);
     const file: ?S = if (std.mem.endsWith(u8, real, ".rs") and try files.hasFile(io, real)) std.fs.path.basename(real) else null;
@@ -59,8 +60,8 @@ fn load(a: A, io: Io, shared: ?*const Library, given: S, target: Target, workers
     var cache = try project.registry(a, io);
     errdefer if (cache.last_missing) |name| w.print("not found among the fetched sources: {s}\n", .{name}) catch {};
     const options: @import("../rust/package/mod.zig").Options = .{ .host = checked.triple(), .target = target.triple() };
-    var replay: ?Replay = if (builtin.is_test) null else try Replay.command(a, io, try files.corpus(a), try userHome(), workers, w);
-    defer if (replay) |*r| r.close();
+    var scripts: ?Scripts = if (builtin.is_test) null else try Scripts.open(a, io, try files.corpus(a), try userHome(), workers, w);
+    defer if (scripts) |*s| s.close();
     // Tests write packages that need no library.
     const lib: ?*Library = if (builtin.is_test or shared != null) null else blk: {
         const l = try a.create(Library);
@@ -69,10 +70,10 @@ fn load(a: A, io: Io, shared: ?*const Library, given: S, target: Target, workers
         break :blk l;
     };
     errdefer if (lib) |l| keep(l, w);
-    if (replay) |*r| if (target == Target.host) {
-        r.making.?.library = shared orelse lib;
+    if (scripts) |*s| if (target == Target.host) {
+        s.making.library = shared orelse lib;
     };
-    var p = try project.Package.open(a, shared orelse lib, &cache, if (replay) |*r| r else null, .{ .dir = dir, .file = file, .goal = .targets, .graph = options, .pool = workers });
+    var p = try project.Package.open(a, shared orelse lib, &cache, if (scripts) |*s| .{ .made = s } else null, .{ .dir = dir, .file = file, .goal = .targets, .graph = options, .pool = workers });
     const db = try a.create(session.Database);
     db.* = try p.front.queries(@intCast(workers.threadCount()));
     const built = now();
@@ -110,7 +111,7 @@ fn judge(a: A, backing: A, io: Io, p: *const project.Package, db: *session.Datab
 
 /// Leaves the next build what this one found out about the library. The build is done, so a failure only costs time.
 pub fn keep(l: *Library, w: *Io.Writer) void {
-    if (l.keep(std.heap.smp_allocator)) |_| {} else |err| w.print("the image of the library is not written: {t}\n", .{err}) catch {};
+    if (l.keep(general)) |_| {} else |err| w.print("the image of the library is not written: {t}\n", .{err}) catch {};
 }
 
 /// What `check` checks for. A system without native programs has the answers of Apple silicon, like the ladder.
@@ -118,7 +119,7 @@ pub const checked: Target = Target.host orelse .aarch64_macos;
 
 /// 0 when every body was checked, 1 for an error, 2 when something was skipped or a system library is not here.
 pub fn check(io: Io, dir: S, w: *Io.Writer) !u8 {
-    var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+    var arena = std.heap.ArenaAllocator.init(general);
     defer arena.deinit();
     const a = arena.allocator();
     const lease = try pool.acquirePool(io, try threads());
@@ -171,7 +172,7 @@ pub const BuildOptions = struct {
 
 /// Writes the package's programs, once every body is checked. Statuses are those of `check`.
 pub fn build(io: Io, o: BuildOptions, w: *Io.Writer) !u8 {
-    var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+    var arena = std.heap.ArenaAllocator.init(general);
     defer arena.deinit();
     const a = arena.allocator();
     const lease = try pool.acquirePool(io, try threads());
@@ -185,7 +186,7 @@ pub fn build(io: Io, o: BuildOptions, w: *Io.Writer) !u8 {
 
 /// Builds one program and runs it. After that the status is the program's own.
 pub fn run(io: Io, o: BuildOptions, args: []const S, w: *Io.Writer) !u8 {
-    var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+    var arena = std.heap.ArenaAllocator.init(general);
     defer arena.deinit();
     const a = arena.allocator();
     if (Target.host == null or (o.target orelse Target.host) != Target.host) return error.GapConfinedRunner;
@@ -309,7 +310,7 @@ pub fn program(a: A, io: Io, home: S, target: Target, db: *session.Database, roo
     }
     const lowered = now();
     var hits: usize = 0;
-    const image = try mono.native.compile(a, io, home, target, &product.module, &hits);
+    const image = try @import("../rust/mono/native.zig").compile(a, io, home, target, &product.module, &hits);
     return .{ .image = image, .product = product, .lower_ns = lowered - start, .native_ns = now() - lowered };
 }
 
@@ -328,7 +329,7 @@ pub fn addresses(p: *const Program, db: *session.Database, text: u32, w: *Io.Wri
 fn missing(a: A, target: Target, db: *session.Database, root: *const names.Crate, workers: ?*pool.WorkPool, w: *Io.Writer, first: S, stopped: ?*std.ArrayList(report.Where)) !void {
     var product: mono.Product = .{ .target = target.convention() };
     var coverage: mono.Coverage = .{ .root = root.options.id };
-    mono.fromDatabase(a, db, root, workers, &product, .{ .backing = std.heap.smp_allocator, .coverage = &coverage, .from = .entry }) catch |err| {
+    mono.fromDatabase(a, db, root, workers, &product, .{ .backing = general, .coverage = &coverage, .from = .entry }) catch |err| {
         return w.print("not built: `{s}`: {s}\n", .{ root.options.name, product.fault orelse @errorName(err) });
     };
     if (coverage.failures.items.len == 0) return w.print("not built: `{s}`: {s}\n", .{ root.options.name, first });

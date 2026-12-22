@@ -1,6 +1,7 @@
 //! Instance identity is the interned function item type. Queue order is SSA
 //! function order, so recursive edges need no fixups.
 const std = @import("std");
+const general = @import("../../fast/general.zig").general;
 const IdMap = @import("../map.zig").Map;
 const items = @import("../items/mod.zig");
 const ids = @import("../ids.zig");
@@ -40,7 +41,6 @@ pub const record = @import("record.zig");
 const places = @import("../code/places.zig");
 const slices = @import("../code/slices.zig");
 const witness = @import("../types/witness.zig");
-pub const native = @import("native.zig");
 pub const unlinked = @import("linked.zig").unlinked;
 pub const foreign_fixture = @embedFile("foreign.rs");
 pub const start_fixture = @embedFile("start.rs");
@@ -1358,7 +1358,7 @@ pub const Queue = struct {
         self.out.owners = owners;
         if (workers != null and n >= 2) {
             const arenas = try self.a.alloc(std.heap.ArenaAllocator, workers.?.threadCount());
-            for (arenas) |*arena| arena.* = .init(std.heap.smp_allocator);
+            for (arenas) |*arena| arena.* = .init(general);
             defer for (arenas) |*arena| arena.deinit();
             const batch: Batch = .{ .queue = self, .arenas = arenas };
             workers.?.parallelFor(n, &batch, Batch.emitOne);
@@ -1487,7 +1487,7 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
         if (queue.sections.starts.len != 0) return error.GapLinkSection;
         return;
     }
-    if (out.test_mode) return native.tests(&queue, root, workers);
+    if (out.test_mode) return @import("test_program.zig").build(&queue, root, workers);
     var wrap = false;
     {
         // The entry point can be private. Export lookup hides it.
@@ -1566,6 +1566,5 @@ test {
     _ = @import("vectors.zig");
     _ = @import("intrinsics.zig");
     _ = @import("callable.zig");
-    _ = native;
     _ = @import("effects/mod.zig");
 }
