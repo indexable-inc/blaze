@@ -1302,3 +1302,11 @@ test "rust.body a question mark takes its residual from its own operand before a
     t.row("fn f<S:Ts>(s:&mut S)->Po<Op<R<u8,u8>>> {let y=s.tp()?; loop{}}", .unsatisfied_bound);
     try t.end();
 }
+
+test "rust.body an element that a macro gives with a false cfg is gone" {
+    const t = std.testing;
+    const head = "macro_rules! m { ($(#[$a:meta])* { $e:expr }) => { $(#[$a])* { $e } } } ";
+    try t.expect(try accepts(head ++ "fn f() -> [u8; 2] { [m!(#[cfg(any())] { Gone::A }), m!(#[cfg(all())] { 1 }), #[cfg(all())] m!({ 2 }), #[cfg(all())] m!(#[cfg(any())] { Gone::B })] }"));
+    try t.expect(try accepts(head ++ "fn f() { g(m!(#[cfg(any())] { Gone::A }), m!({ 1 })) } fn g(_: u8) {}"));
+    try t.expect(!try accepts(head ++ "fn f() -> [u8; 2] { [m!(#[cfg(any())] { 1 }), m!(#[cfg(all())] { 1 })] }"));
+}
