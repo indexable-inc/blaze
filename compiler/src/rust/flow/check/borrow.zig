@@ -6,6 +6,7 @@ const g = @import("../graph.zig");
 const Fault = @import("../fault.zig").Fault;
 const Origin = @import("../../body/hir.zig").Origin;
 const Types = @import("../../types/ty.zig").Types;
+const Calls = @import("regions.zig").Calls;
 const Ty = @import("../../types/ty.zig").Ty;
 const A = std.mem.Allocator;
 
@@ -65,6 +66,7 @@ const Analysis = struct {
     b: *const g.Body,
     ts: ?Types,
     regions: bool,
+    calls: Calls,
     locals: []Carrier,
     blocks: []Block,
     events: std.ArrayList(Event) = .empty,
@@ -323,8 +325,16 @@ const Analysis = struct {
                 };
                 if (v.dest.path.len != 0) return error.ProjectedLoanWrite;
                 const ty = s.b.locals[@backingInt(v.dest.local)].ty;
-                if (@backingInt(ty) > @backingInt(Ty.unit)) return error.CallResultRegions;
-                try s.event(v.dest.local, .write);
+                if (s.calls.get(s.current)) |call| switch (call) {
+                    .argument => |op| try s.assign(v.dest, .{ .use = op }),
+                    .permanent => {
+                        s.locals[@backingInt(v.dest.local)].unknown_source = true;
+                        try s.event(v.dest.local, .write);
+                    },
+                } else {
+                    if (@backingInt(ty) > @backingInt(Ty.unit)) return error.CallResultRegions;
+                    try s.event(v.dest.local, .write);
+                }
                 if (v.target) |t| try s.edge(t);
                 try s.unwind(v.unwind);
             },
@@ -497,7 +507,7 @@ const Analysis = struct {
     }
 };
 
-pub fn check(a: A, b: *const g.Body, ts: ?Types, regions: bool) !?Fault {
+pub fn check(a: A, b: *const g.Body, ts: ?Types, regions: bool, calls: Calls) !?Fault {
     for (b.statements) |stmt| {
         if (stmt == .assign and stmt.assign.value == .ref) break;
     } else return null;
@@ -507,7 +517,7 @@ pub fn check(a: A, b: *const g.Body, ts: ?Types, regions: bool) !?Fault {
     for (locals[1..][0..b.args]) |*c| c.unknown_source = true;
     const blocks = try a.alloc(Block, b.blocks.len);
     @memset(blocks, .{});
-    var s: Analysis = .{ .ts = ts, .regions = regions, .a = a, .b = b, .blocks = blocks, .locals = locals, .origin = b.blocks[0].origin };
+    var s: Analysis = .{ .ts = ts, .regions = regions, .calls = calls, .a = a, .b = b, .blocks = blocks, .locals = locals, .origin = b.blocks[0].origin };
     return s.run();
 }
 
@@ -577,7 +587,7 @@ test "rust.flow direct loans cross blocks through aliases and end on last use" {
             .asms = &.{},
             .annotations = &.{},
         };
-        const result = try check(arena.allocator(), &b, null, false);
+        const result = try check(arena.allocator(), &b, null, false, .{});
         try std.testing.expectEqual(case.expected, if (result) |f| @as(?Code, f.code) else null);
     }
 }

@@ -17,7 +17,11 @@ results. It checks receiver reservations against two scalar method calls,
 runs a destructor fixture on normal and panic exits, and compares the order
 of scrutinee destruction and the else branch under Rust 2021 and 2024.
 The Zig tests evaluate scalar graphs and inspect cleanup edges directly.
-The evaluator cannot execute destructor calls with unwind edges.
+The evaluator cannot execute destructor calls with unwind edges. The marker
+test also evaluates an instrumented graph. It keeps the generated flag tests,
+records marker digits at drop sites and routes overflow to the cleanup entry.
+The normal result encodes the return value followed by both digits. The panic
+result contains just the digits.
 
 Use `runWithItems` with a per-body arena, the item worker and the erased
 signature output. The root expression can diverge. Its type alone cannot
@@ -38,11 +42,19 @@ and graph validation. It excludes parsing and type checking.
 
 ## Limits
 
-The move analysis tracks locals and field paths. Loan liveness runs backwards
-over the graph and requires a single loan origin per carrier. Reborrows keep
-their backing loans live. The region pass checks direct reference returns
-and annotated bindings against signature and predicate bounds. Higher-ranked
-closure requirements and opaque member constraints remain open.
+The move analysis tracks locals and field paths. Loan liveness runs backwards.
+When assignments give a reference multiple origins, a forward pass records
+the loans reaching each block exit and each overwrite. This pass handles up
+to 64 direct loans. Combinations with reborrows, reservations or captures
+report gaps. Reborrows with a single origin keep their backing loans live.
+
+The region pass checks reference returns and annotated bindings against
+signature and predicate bounds. It follows nested references through arrays
+and slices, enforcing invariance below mutable references. Direct calls can
+return a static reference or one tied to a single late-bound input. The
+oracle distinguishes rustc's unnumbered lifetime diagnostic from numbered
+errors. Higher-ranked closure requirements and opaque member constraints
+remain open.
 
 Tuple drop flags guard individual leaves. Glue expands supported destructors
 and fields on normal and unwind paths. Enums with consecutive implicit

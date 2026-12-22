@@ -105,7 +105,8 @@ const Fixture = struct {
                 const nominal = try ts.make(.{ .adt = .{ .def = .fromRaw(1), .args = .no_args } });
                 _ = try f.bind(nominal, false, true, null);
                 _ = try f.bind(nominal, false, true, null);
-                return f.expr(.i32, .{ .binary = .{ .op = .add, .lhs = try f.literal(1), .rhs = try f.literal(2) } });
+                const value = try f.bind(.i32, false, true, null);
+                return f.expr(.i32, .{ .binary = .{ .op = .add, .lhs = try f.read(value), .rhs = try f.literal(2) } });
             },
             .rescope => {
                 const nominal = try ts.make(.{ .adt = .{ .def = .fromRaw(1), .args = .no_args } });
@@ -313,6 +314,9 @@ test "rust.flow parameter cleanup shares suffix and unwinds in reverse order" {
     const b = try @import("build/mod.zig").withFacts(a, ts, &input.h, &input.types, .i32, .rust2024, true, facts);
     const checked = try flow.lower(a, ts, &b);
     try t.expect(checked == .body);
+    const traced = try traceDrops(a, ts, checked.body);
+    try t.expectEqual(321, try eval(a, ts, &traced, &.{ 1, 2, 1 }));
+    try t.expectEqual(21, try eval(a, ts, &traced, &.{ 1, 2, std.math.maxInt(i32) }));
     const op = b.blocks[0].terminator.assert;
     const normal = b.blocks[@backingInt(op.target)].terminator.drop;
     const cleanup = b.blocks[@backingInt(op.unwind.cleanup)].terminator.drop;
@@ -369,6 +373,9 @@ test "rust.flow closure environment and captured loan lifetime" {
         .{ "fn f(mut x:i32,y:i32,b:bool)->i32 {let r=if b{&x}else{&y}; x=3; *r}", 506 },
         .{ "fn f(mut x:i32,y:i32,b:bool)->i32 {let r=if b{&x}else{x=3; &y}; *r}", 0 },
         .{ "fn f(mut x:i32,y:i32)->i32 {let mut r=&x; let n=*r; r=&y; x=3; *r+n}", 0 },
+        .{ "fn f(x:&i32)->&i32 {keep(x)} fn keep(x:&i32)->&i32{x}", 0 },
+        .{ "fn f(mut x:i32)->i32 {let y=keep(&x); x=3; *y} fn keep(x:&i32)->&i32{x}", 506 },
+        .{ "fn f(x:i32)->&'static i32 {keep(&x)} fn keep(x:&i32)->&i32{x}", 515 },
         .{ "fn f(x:&i32)->i32 {*x=3; *x}", 594 },
         .{ "fn f(x:i32)->i32 {let _n=2.5f32; x}", 0 },
         .{ "fn f(x:i32)->i32 {let _p=&x as *const i32; x}", 0 },
@@ -517,4 +524,64 @@ test "rust.flow failed if let drops the scrutinee before else starting in 2024" 
         const checked = try flow.lower(a, ts, &b);
         try t.expect(checked == .body);
     }
+}
+
+// The evaluator has no destructor or unwind operation. Keep the generated
+// flag tests and successors, recording one digit per dropped marker.
+fn traceDrops(a: A, ts: ty.Types, body: @import("graph.zig").Body) !@import("graph.zig").Body {
+    const g = @import("graph.zig");
+    const blocks = try a.dupe(g.BlockInfo, body.blocks);
+    const locals = try a.alloc(g.LocalInfo, body.locals.len + 1);
+    @memcpy(locals[0..body.locals.len], body.locals);
+    locals[1].ty = .i32;
+    locals[2].ty = .i32;
+    locals[body.locals.len] = locals[0];
+    const trace = g.Place.of(@fromBackingInt(@as(u32, @intCast(body.locals.len))));
+    var stmts: std.ArrayList(g.Statement) = .empty;
+    var targets: std.ArrayList(g.Target) = .empty;
+    try targets.appendSlice(a, body.targets);
+    var constants: [3]g.Operand = undefined;
+    for (&constants, [_]u32{ 0, 10, 100 }) |*operand, n| {
+        const term = try ts.make(.{ .ct_int = .{ .ty = .i32, .w0 = n, .w1 = 0, .w2 = 0, .w3 = 0 } });
+        operand.* = .{ .constant = .{ .ty = .i32, .value = .{ .term = term } } };
+    }
+    for (blocks, 0..) |*block, i| {
+        const start = stmts.items.len;
+        if (i == 0) try stmts.append(a, .{ .assign = .{ .place = trace, .value = .{ .use = constants[0] } } });
+        const r = block.statements;
+        try stmts.appendSlice(a, body.statements[r.start..][0..r.len]);
+        block.cleanup = false;
+        switch (block.terminator) {
+            .drop => |d| {
+                try stmts.append(a, .{ .assign = .{ .place = trace, .value = .{ .binary = .{ .op = .mul, .lhs = .{ .copy = trace }, .rhs = constants[1] } } } });
+                try stmts.append(a, .{ .assign = .{ .place = trace, .value = .{ .binary = .{ .op = .add, .lhs = .{ .copy = trace }, .rhs = .{ .copy = d.place } } } } });
+                block.terminator = .{ .goto = d.target };
+            },
+            .assert => |op| {
+                const at = targets.items.len;
+                try targets.append(a, .{ .value = @intFromBool(op.expected), .block = op.target });
+                block.terminator = .{ .switch_int = .{ .value = op.cond, .ty = .bool, .targets = .{ .start = @intCast(at), .len = 1 }, .otherwise = op.unwind.cleanup } };
+            },
+            .return_ => {
+                const ret = g.Place.of(.ret);
+                try stmts.append(a, .{ .assign = .{ .place = ret, .value = .{ .binary = .{ .op = .mul, .lhs = .{ .copy = ret }, .rhs = constants[2] } } } });
+                try stmts.append(a, .{ .assign = .{ .place = ret, .value = .{ .binary = .{ .op = .add, .lhs = .{ .copy = ret }, .rhs = .{ .copy = trace } } } } });
+            },
+            .unwind_resume => {
+                try stmts.append(a, .{ .assign = .{ .place = .of(.ret), .value = .{ .use = .{ .copy = trace } } } });
+                block.terminator = .return_;
+            },
+            .switch_int, .goto => {},
+            else => return error.UnexpectedDropFixture,
+        }
+        block.statements = .{ .start = @intCast(start), .len = @intCast(stmts.items.len - start) };
+    }
+    var out = body;
+    out.locals = locals;
+    out.blocks = blocks;
+    out.targets = targets.items;
+    out.statements = stmts.items;
+    out.statement_origins = try fill(a, hir.Origin, stmts.items.len, origin(0));
+    try flow.validate(&out);
+    return out;
 }
