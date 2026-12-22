@@ -195,6 +195,7 @@ pub const Queue = struct {
     kept: ?A = null,
     pool: code.constants.Pool,
     solve_cache: types.solve.Cache = .{},
+    type_names: types.digest.Names = .{},
     records: code.records_api.Table = .empty,
     layout: layouts.Cache(*DB.Worker),
 
@@ -777,8 +778,10 @@ pub const Queue = struct {
             return if (self.ts.tag(v) == .list) self.concrete(v, args) else self.represent(v, args);
         }
         if (V == cfg.Rvalue and v == .cast and v.cast.kind == .witness) return .{ .use = try self.visit(v.cast.value, args, depth, parent) };
-        // This tier and its oracle both use panic=abort.
-        if (V == cfg.Unwind) return .unreachable_;
+        if (V == cfg.Unwind) return switch (@import("../package/cfg.zig").panic) {
+            .abort => .unreachable_,
+            .unwind => @compileError("code/ refuses every unwind edge"),
+        };
         var out = v;
         switch (@typeInfo(V)) {
             .@"struct" => inline for (comptime std.meta.fieldNames(V)) |field| {

@@ -11,6 +11,10 @@ pub fn check(source: []const u8) !?typed.Code {
 pub fn across(dep: []const u8, source: []const u8) !?typed.Code {
     return (try run(.body, .{ .dep = dep }, source)).code;
 }
+/// Checks the first item of the crate `dep`, which `source` uses.
+pub fn within(dep: []const u8, source: []const u8) !?typed.Code {
+    return (try run(.body, .{ .dep = dep, .upstream = true }, source)).code;
+}
 pub fn checkIn(edition: Edition, source: []const u8) !?typed.Code {
     return (try run(.body, .{ .edition = edition }, source)).code;
 }
@@ -46,7 +50,7 @@ pub fn itemsIn(edition: Edition, source: []const u8) !?[]const u8 {
     return run(.coherence, .{ .edition = edition }, source);
 }
 
-const In = struct { dep: []const u8 = "", edition: Edition = .rust2024 };
+const In = struct { dep: []const u8 = "", edition: Edition = .rust2024, upstream: bool = false };
 fn run(comptime what: enum { body, flow, coherence }, in: In, source: []const u8) !(if (what == .coherence) ?[]const u8 else struct { code: ?typed.Code, outlives: usize, goals: usize, accepted: bool }) {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -69,7 +73,8 @@ fn run(comptime what: enum { body, flow, coherence }, in: In, source: []const u8
     try std.testing.expectEqual(0, names.faults().len);
     var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{ &lib, &names }, &.{ lib.rows.len, names.rows.len }, 1, &rust.mono.above);
     var q = db.worker(a, 0);
-    q.current = names.options.id;
+    const home = if (in.upstream) &lib else &names;
+    q.current = home.options.id;
     try q.buildIndex();
     if (what == .coherence) {
         for (db.definitions) |d| {
@@ -81,14 +86,14 @@ fn run(comptime what: enum { body, flow, coherence }, in: In, source: []const u8
         return null;
     }
     errdefer for (q.faults.items) |f| std.debug.print("item fault: {s}\n", .{f.reason});
-    // The first item that is not a macro, or the first method of an impl.
-    const first = for (names.children(names.table.root)) |d| {
+    // The first item that is not a macro, or the first method of an impl or trait.
+    const first = for (home.children(home.table.root)) |d| {
         if (q.kind(d) != .macro) break d;
     } else return error.MissingItem;
-    const owner = if (q.kind(first) != .impl) first else for (names.children(first)) |d| {
+    const owner = if (q.kind(first) != .impl and q.kind(first) != .trait) first else for (home.children(first)) |d| {
         if (q.kind(d) == .assoc_fn) break d;
     } else return error.MissingMethod;
-    const body = try rust.body.lower(a, &names, owner, symbols);
+    const body = try rust.body.lower(a, home, owner, symbols);
     var answers: rust.types.solve.Cache = .{};
     const out = try rust.body.checkCached(a, ts, &q, &body, in.edition, &answers);
     // An answer that another body left in the cache owes what it owed there.
@@ -224,6 +229,12 @@ test "rust.body only a default type leaves its projection open, and the attribut
     try std.testing.expect(try check("fn f<A>(r:R<A>)->A{r.n()} trait M{type I;fn n(self)->Self::I;} impl<A> M for R<A>{default type I=A;default fn n(self)->Self::I{loop{}}}" ++ decl) != null);
     try std.testing.expectEqual(null, try check("#[rustc_do_not_const_check] const fn f()->u8{g()} fn g()->u8{1}" ++ decl));
     try std.testing.expectEqual(typed.Code.not_const, try check("const fn f()->u8{g()} fn g()->u8{1}" ++ decl));
+    // A constant panics with a string or with nothing.
+    const shows = " #[lang=\"panic_display\"] #[rustc_do_not_const_check] const fn show<T>(x:&T)->!{loop{}}" ++ decl;
+    try std.testing.expectEqual(null, try check("const fn f(m:&str)->u8{show(&m)}" ++ shows));
+    try std.testing.expectEqual(null, try check("fn f(m:u8)->u8{show(&m)}" ++ shows));
+    try std.testing.expectEqual(typed.Code.not_const, try check("const fn f(m:u8)->u8{show(&m)}" ++ shows));
+    try std.testing.expectEqual(typed.Code.not_const, try check("const fn f(m:&&str)->u8{show(&m)}" ++ shows));
 }
 
 test "rust.body only code that a constant can run is kept from thread locals" {
@@ -383,6 +394,7 @@ test "rust.body inference learns from every goal that has one answer" {
         \\ trait Prim{type Raw;} impl<T> Prim for Own<T>{type Raw=T;} struct Cell<T>(T); struct Atom<T:Prim>(Cell<T::Raw>); struct Node{next:Atom<Own<Node>>} fn sized<T>(t:&T){}
         \\ fn last<U:Iterator>(l:Option<U::Item>,i:U)->Option<U::Item>{l} fn call<A,F:FnOnce<A>>(f:F,a:A)->F::Output{loop{}}
         \\ fn drive<I:Iterator,F:FnMut<(I::Item,),Output=R>,R:Try<Output=()>>(i:I,f:F)->R{loop{}}
+        \\ fn each<I:Iterator,F:FnMut<(I::Item,),Output=()>>(i:I,f:&mut F){}
     ;
     const sound = [_][]const u8{
         // The closure's result holds a variable that the goal does not show.
@@ -413,6 +425,9 @@ test "rust.body inference learns from every goal that has one answer" {
         "fn f(b:<Vec<u8> as Tag>::B)->u32{b}",
         // A function's signature names an alias of its own open parameter.
         "fn f<I:Iterator>(i:I,a:I::Item)->Option<I::Item>{call(last,(Some(a),i))}",
+        // The bound on what a reference points at types the closure behind it.
+        "fn f<I:Iterator<Item=Bytes>>(i:I){each(i,&mut |x| {x.map(|y| y);})}",
+        "fn f(){own().map(|x| x.map(|y| y));} fn own()->impl Iterator<Item=Bytes>{blank::<Own<Bytes>>()}",
         // A cast to a pointer fixes what its operand leaves open.
         "fn f()->*const [u8]{&[] as *const [u8]}",
         // The type holds itself behind an alias.
@@ -420,6 +435,8 @@ test "rust.body inference learns from every goal that has one answer" {
     };
     const broken = [_][]const u8{
         "fn f(b:Bytes)->Vec<Option<u8>>{b.map(|_| Some(true)).collect()}",
+        "fn f(b:Bytes){each(b,&mut |x| {x.map(|y| y);})}",
+        "fn f(b:Bytes){each(b,&mut |x,y| {})}",
         "fn f(b:Bytes){b.map(|_| None).collect::<Vec<_>>();}",
         "fn f(b:Bytes)->Vec<bool>{b.map(|x| x.into()).collect()}",
         "fn f(b:Bytes){b.map(|x| x.into()).collect::<Vec<_>>();}",
@@ -438,6 +455,16 @@ test "rust.body inference learns from every goal that has one answer" {
     };
     // One of the impls says something else, so the receiver stays unknown.
     try std.testing.expectError(error.InferredMethodReceiver, check("fn f(v:Vec<Flow<u8,u8>>)->(Option<u8>,u8){let u=blank(); let b=odd(v,&u).stop(); (b,u)}" ++ decl));
+}
+
+test "rust.body an impl in a crate that uses this one settles nothing here" {
+    const dep =
+        \\ fn f(x:&u8){x.same(any())} #[lang="sized"] pub trait Sized{} pub fn any<T>()->T{loop{}}
+        \\ pub trait Same<T>{fn same(&self,o:T);} impl Same<u8> for u8{fn same(&self,o:u8){}}
+    ;
+    const user = "fn f(x:&u8){x.same(dep::any())} use dep::Same; struct V; impl Same<V> for u8{fn same(&self,o:V){}}";
+    try std.testing.expectEqual(null, try within(dep, user));
+    try std.testing.expectEqual(.type_annotations_needed, try across(dep, user));
 }
 
 test "rust.body impls that specialize one another settle what they agree on" {
@@ -497,6 +524,7 @@ test "rust.body an object with for<'a> takes what holds for every lifetime" {
         \\ trait Send{} impl Send for u8{} trait P<'a>{fn put(&self,x:&'a u8)->&'a u8;} struct S; impl<'a> P<'a> for S{fn put(&self,x:&'a u8)->&'a u8{x}} fn takes(_:&dyn for<'a> P<'a>){}
         \\ fn two(_:&dyn Fn(&u8,&'static u8)->u8)->u8{0} fn half(_:&u8,_:&'static u8)->u8{0} fn both(_:&'static u8,_:&'static u8)->u8{0}
         \\ fn by<'x>(_:&dyn Fn(&u8,&'x u8)->u8)->u8{0} fn own2<'x:'x>(_:&u8,_:&'x u8)->u8{0} fn own1<'x:'x>(_:&'x u8,_:&'x u8)->u8{0}
+        \\ trait G<T>{} struct No<T>(T); impl<T> G<T> for No<T>{} fn none<T>()->No<T>{loop{}}
         \\ struct U; impl P<'static> for U{fn put(&self,x:&'static u8)->&'static u8{x}} struct V<'v>(&'v u8); impl<'v> P<'v> for V<'v>{fn put(&self,x:&'v u8)->&'v u8{x}}
     ;
     const cases = [_]struct { []const u8, ?typed.Code }{
@@ -506,6 +534,9 @@ test "rust.body an object with for<'a> takes what holds for every lifetime" {
         .{ "fn f(k:u8)->u8{call(&|x|get(x)+k)}", null },
         .{ "fn f()->Own<dyn Fn(&u8)->u8>{own(|x|*x)}", null },
         .{ "fn f<F:Fn(&u8)->u8>(g:F)->Own<dyn Fn(&u8)->u8>{own(g)}", null },
+        // Only the object, behind two structs, says what the value is of.
+        .{ "fn f()->Own<Own<dyn G<u8>>>{own(own(none()))}", null },
+        .{ "fn f()->Own<Own<dyn G<u8>>>{own(own(none::<u16>()))}", .unsatisfied_bound },
         .{ "fn f<'x>(d:&dyn for<'a> P<'a>,x:&'x u8)->&'x u8{takes(d); d.put(x)}", null },
         .{ "fn f(){takes(&S)}", null },
         .{ "fn f()->u8{call(&wide)}", .unsatisfied_bound },
@@ -569,9 +600,43 @@ test "rust.body a macro in a body names an associated type of the function's par
     const macro = "macro_rules! m{($($t:tt)*)=>{$($t)*}} ";
     inline for (.{
         "fn f<A>()->usize where A:Ar{m!(size::<A::I>())}",
-        "struct V<A:Ar>(A); impl<A:Ar> V<A>{fn f()->usize{m!(size::<(A::I,<A::J as Ar>::I)>())}}",
+        "impl<A:Ar> V<A>{fn f()->usize{m!(size::<(A::I,<A::J as Ar>::I)>())}} struct V<A:Ar>(A);",
         "fn f<A:Ar>()->usize{m!(size::<<A as Ar>::J>())}",
     }) |text| try std.testing.expectEqual(null, try check(macro ++ text ++ defs));
+}
+
+test "rust.body the last expression after expansion is the value of the block" {
+    const defs = " struct V; #[lang=\"sized\"] trait S{}";
+    const macros = "macro_rules! id{($($t:tt)*)=>{$($t)*}} macro_rules! no{()=>{}} macro_rules! two{($e:expr)=>{id!{$e} no!{}}} ";
+    inline for (.{
+        .{ "fn f()->V{id!{V} no!{}}", null },
+        .{ "fn f()->u8{let x=1u8; two!{{x}}}", null },
+        .{ "fn f(b:bool)->u8{if b {1} else {2} no!{}}", null },
+        .{ "fn f()->V{id!{V} no!{} ;}", .mismatched_types },
+        .{ "fn f()->V{id!{V} no!();}", .mismatched_types },
+        .{ "fn f()->V{two!{V};}", .mismatched_types },
+        .{ "fn f()->V{id!{V} fn g(){}}", .mismatched_types },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        try std.testing.expectEqual(@as(?typed.Code, case[1]), try check(macros ++ case[0] ++ defs));
+    }
+}
+
+test "rust.body a macro takes the word self from its caller" {
+    const defs = " struct V(u8); #[lang=\"sized\"] trait S{} #[lang=\"copy\"] trait C{} impl C for u8{}";
+    const macro = "macro_rules! m{(&$s:ident=>$e:expr)=>{fn f(&$s)->u8{$e}}; (mut $s:ident=>$e:expr)=>{fn f(mut $s)->u8{$s.0=1;$e}}; ($s:ident=>$e:expr)=>{fn f($s:&Self)->u8{$e}}} ";
+    inline for (.{
+        "impl V{m!{&self=>self.0}}",
+        "impl V{m!{mut self=>self.0}}",
+        "impl V{m!{self=>self.0}}",
+    }) |text| try std.testing.expectEqual(null, try check(macro ++ text ++ defs));
+}
+
+test "rust.body an inherent impl that failed is in doubt only for types its crate may extend" {
+    const dep = "#[lang=\"sized\"] pub trait S{} struct G; impl G<u8>{pub fn a(&self)->u8{0}} pub struct H;";
+    try std.testing.expectEqual(null, try across(dep, "fn f(x:&M)->u8{x.a()} struct M; impl M{fn a(&self)->u8{0}}"));
+    try std.testing.expectEqual(null, try across(dep, "fn f(x:&u8)->u8{x.a()} trait T{fn a(&self)->u8;} impl T for u8{fn a(&self)->u8{0}}"));
+    try std.testing.expectError(error.IncompleteInherentImpl, across(dep, "fn f(x:&dep::H)->u8{x.a()}"));
 }
 
 test "rust.body a deref step that is not taken owes nothing" {
@@ -600,5 +665,19 @@ test "rust.body find a method on an opaque type, and behind an associated type i
     inline for (cases) |case| {
         errdefer std.debug.print("{s}\n", .{case[0]});
         try t.expectEqual(case[1], try check(case[0] ++ defs));
+    }
+}
+
+test "rust.body a trait gives str its operators" {
+    const defs = " #[lang=\"sized\"] trait S{} #[lang=\"eq\"] trait Eq<R:?S=Self>{fn eq(&self,r:&R)->bool;fn ne(&self,r:&R)->bool{loop{}}} impl Eq for str{fn eq(&self,r:&str)->bool{loop{}}}" ++
+        " #[lang=\"partial_ord\"] trait Ord<R:?S=Self>{fn lt(&self,r:&R)->bool;}";
+    inline for (.{
+        .{ "fn f(a:&str,b:&str)->bool{*a==*b}", null },
+        .{ "fn f(a:&&str,b:&str)->bool{**a!=*b}", null },
+        .{ "fn f(a:&str)->bool{*a==1u8}", .mismatched_types },
+        .{ "fn f(a:&str,b:&str)->bool{*a<*b}", .unsatisfied_bound },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        try std.testing.expectEqual(@as(?typed.Code, case[1]), try check(case[0] ++ defs));
     }
 }

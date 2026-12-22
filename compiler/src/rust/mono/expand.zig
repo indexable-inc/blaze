@@ -88,7 +88,7 @@ const columns = .{
     .{ "field_pats", true },      .{ "extra", true },        .{ "expr_ty", false },  .{ "adjust_at", false },
     .{ "adjusts", false },        .{ "resolution", false },  .{ "pat_ty", false },   .{ "pat_derefs", false },
     .{ "pat_resolution", false }, .{ "pat_mode", false },    .{ "local_ty", false }, .{ "annotations", false },
-    .{ "outlives", false },       .{ "given", false },
+    .{ "outlives", false },       .{ "given", false },       .{ "offsets", false },
 };
 
 const Step = struct {
@@ -150,6 +150,7 @@ const Unroller = struct {
     adjust_at: List(u32),
     adjusts: List(typed.Adjust),
     resolution: List(typed.Resolution),
+    offsets: List(typed.Offset),
     pat_ty: List(T),
     pat_derefs: List([]const T),
     pat_resolution: List(typed.Resolution),
@@ -303,6 +304,7 @@ const Unroller = struct {
             hir.Range(hir.Stmt) => return u.rows(s, v, "stmts"),
             hir.Range(hir.FieldInit) => return u.rows(s, v, "field_inits"),
             hir.Range(hir.FieldPat) => return u.rows(s, v, "field_pats"),
+            hir.Range(typed.Offset) => return u.rows(s, v, "offsets"),
             else => {},
         }
         var out = v;

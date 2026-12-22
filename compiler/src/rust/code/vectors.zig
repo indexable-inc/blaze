@@ -25,6 +25,9 @@ pub const Op = struct {
         /// `bias` flips the sign bits, which turns a signed order into the unsigned one.
         compare: struct { op: VectorOp, swap: bool = false, invert: bool = false, bias: bool = false },
         splat,
+        sqrt,
+        /// Two-lane doubles, rounded once.
+        fused,
         /// The number of lanes in each input.
         shuffle: u32,
     };
@@ -67,8 +70,8 @@ pub fn emit(c: *C, op: Op, dest: places.Slot, args: []const g.Operand) !void {
     const arity: usize = switch (op.kind) {
         .direct => |d| if (d.binary()) 2 else 1,
         .word, .compare => 2,
-        .splat => 1,
-        .shuffle => 3,
+        .splat, .sqrt => 1,
+        .shuffle, .fused => 3,
     };
     if (args.len != arity) return error.CallArity;
     if (op.kind == .splat) {
@@ -80,10 +83,32 @@ pub fn emit(c: *C, op: Op, dest: places.Slot, args: []const g.Operand) !void {
     }
     const x = try address(c, args[0]);
     if (op.kind == .direct and !op.kind.direct.vectorResult()) return dest.put(c, try b.vector(op.kind.direct, x, ssa.NONE, ssa.NONE));
+    if (op.kind == .sqrt) {
+        const base = try dest.address(c);
+        const lane: ssa.IrType = if (op.lane == 4) .f32 else .f64;
+        var i: u32 = 0;
+        while (i < op.size) : (i += op.lane) {
+            const home: places.Home = .{ .base = base, .offset = i, .size = @intCast(op.lane), .float = lane };
+            const from: places.Home = .{ .base = x, .offset = i, .size = @intCast(op.lane), .float = lane };
+            try home.store(b, try b.fsqrt(try from.load(b)));
+        }
+        return;
+    }
     const y = try address(c, args[1]);
     const base = try dest.address(c);
     switch (op.kind) {
-        .splat => unreachable,
+        .splat, .sqrt => unreachable,
+        .fused => {
+            const z = try address(c, args[2]);
+            // The instruction adds to its destination, which may be a factor.
+            const sum = try temporary(c);
+            var i: u32 = 0;
+            while (i < op.size) : (i += 16) {
+                _ = try b.vector(.vload128, try at(c, z, i), ssa.NONE, sum);
+                _ = try b.vector(.vmla_f64x2, try at(c, x, i), try at(c, y, i), sum);
+                _ = try b.vector(.vload128, sum, ssa.NONE, try at(c, base, i));
+            }
+        },
         .shuffle => |len| return shuffle(c, op, len, base, x, y, try .of(c.pool orelse return error.GapConstantPool, args[2], op.size / op.lane, 2 * len)),
         .word => |w| try b.store64(base, try lower.binary(b, .{ .bits = 64 }, w, try b.load64(x, 0), try b.load64(y, 0)), 0),
         .direct => |d| {

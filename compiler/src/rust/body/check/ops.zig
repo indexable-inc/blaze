@@ -111,6 +111,7 @@ pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
             const unsize = count == 1 and try unsizes(c, e, v, target);
             if (!unsize and !try eq(&c.table, v, target)) continue;
             if (count == 1 and !unsize and y == .ref and m == .not and x.ref.mutability == .not) return b;
+            if (y == .ref and m == .mut) try operator.mutateValue(c, e);
             var current = a;
             for (0..count) |_| {
                 current = c.table.shallow(c.ts.get(current).ref.ty);
@@ -205,15 +206,15 @@ pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
         }
     }
     const hides = (x == .alias and x.alias.kind == .opaque_) or (y == .alias and y.alias.kind == .opaque_);
-    if (x == .adt or y == .adt or hides) return error.UserCoercion;
-    if (!settled and (c.ts.flags(a).has_alias or c.ts.flags(b).has_alias)) return error.UserCoercion;
+    // `CoerceUnsized` relates only two forms of one struct, so nothing else turns into an `adt`.
+    if (hides or !settled and (c.ts.flags(a).has_alias or c.ts.flags(b).has_alias)) return error.UserCoercion;
     return c.fault(e, .mismatched_types, a, b);
 }
 
 /// Whether the language, not a trait, gives an operand its operators.
 fn builtin(ts: ty.Types, v: T) bool {
     return switch (ts.get(v)) {
-        .prim => true,
+        .prim => |p| p != .str,
         .infer => |x| x.kind != .general,
         else => false,
     };
@@ -301,9 +302,10 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
             const child = c.b.exprs[@backingInt(x.value)];
             if (child == .closure and !x.raw and hint != null and hint.? == .ref) {
                 const target = c.table.shallow(hint.?.ref.ty);
-                if (c.ts.tag(target) == .dynamic) {
-                    const v = try c.hinted(x.value, target);
-                    return reference(c.ts, v, x.mutability);
+                switch (c.ts.tag(target)) {
+                    // `&mut F` with `F: FnMut(A)` says what the closure takes, as `F` does.
+                    .dynamic, .infer, .fn_ptr => return reference(c.ts, try c.hinted(x.value, target), x.mutability),
+                    else => {},
                 }
             }
             const expected_array: ?T = blk: {

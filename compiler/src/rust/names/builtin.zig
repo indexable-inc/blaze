@@ -485,7 +485,9 @@ test "rust.builtin resolved aliases keep derive methods, user operands and progr
             \\#[rustc_builtin_macro(assert)] macro_rules! check {()=>{}}
             \\#[rustc_builtin_macro(core_panic)] macro_rules! abort {()=>{}}
             \\#[rustc_builtin_macro(compile_error)] macro_rules! reject {()=>{}}
-            \\fn f(v:u32){check!(v!=0,"oops {v}");abort!("oops {}",v)}
+            \\fn f(v:u32){check!(v!=0,"oops {v}");abort!("oops {}",v);abort!("{}",v,);check!(v!=0,"{}",g::<u8,u8>(v))}
+            \\fn g<A,B>(v:u32)->u32{v}
+            \\#[lang="panic_display"] fn show(x:&u32)->!{loop{}}
             \\reject!("diagnostic");
             ;
         }

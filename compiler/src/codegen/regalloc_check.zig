@@ -280,6 +280,9 @@ pub fn For(comptime Isa: type) type {
         const_begin: u32 = 0,
         ids: [27]u32 = undefined,
         n: u5 = 0,
+        /// Constants equal to an earlier operand, whose bit they share. Each has a home of its own.
+        twins: [27]struct { v: u32, bit: u28 } = undefined,
+        n_twins: usize = 0,
         const_leaves: u28 = 0,
         must: u28 = 0,
         seen: u28 = 0,
@@ -516,6 +519,11 @@ pub fn For(comptime Isa: type) type {
                         c.s.regs[r] = want;
                         break :blk @as(u28, 1) << @intCast(k);
                     }
+                    if (c.twin(cell.val)) |t| {
+                        try c.need(c.block, cell.val, id(t.v));
+                        c.s.regs[r] = id(t.v);
+                        break :blk t.bit;
+                    }
                     return c.fail(.wrong_value, r, NONE, cell);
                 },
                 .object => c.leaf(cell.val) orelse return c.fail(.wrong_value, r, NONE, cell),
@@ -546,6 +554,12 @@ pub fn For(comptime Isa: type) type {
             return null;
         }
 
+        /// The bit of an equal constant whose home is `loc`, which must hold it.
+        fn twin(c: *const Self, loc: u32) ?@TypeOf(c.twins[0]) {
+            for (c.twins[0..c.n_twins]) |t| if (c.home(t.v) == loc) return t;
+            return null;
+        }
+
         // ---- group description, from SSA only ----
 
         fn operand(c: *Self, v: u32) Error!u28 {
@@ -561,7 +575,14 @@ pub fn For(comptime Isa: type) type {
                 try c.describe(v, l, r, 0);
                 return l | r;
             }
-            if (c.leaf(v)) |bit| return bit;
+            if (c.leaf(v)) |bit| {
+                if (c.ops[v] == .const_u64 and c.twin(c.home(v) orelse return bit) == null) {
+                    if (c.n_twins == c.twins.len) return c.fail(.unsupported, NONE, v, .junk);
+                    c.twins[c.n_twins] = .{ .v = v, .bit = bit };
+                    c.n_twins += 1;
+                }
+                return bit;
+            }
             if (c.n == c.ids.len) return c.fail(.unsupported, NONE, v, .junk);
             c.ids[c.n] = v;
             const bit = @as(u28, 1) << c.n;
@@ -1002,6 +1023,10 @@ pub fn For(comptime Isa: type) type {
                         try c.need(c.block, cell.val, id(v));
                         break :blk @as(u28, 1) << @intCast(k);
                     };
+                    if (c.twin(cell.val)) |t| {
+                        try c.need(c.block, cell.val, id(t.v));
+                        break :blk t.bit;
+                    }
                     break :blk null;
                 },
                 .junk, .joined, .entry, .arg, .undef => null,
@@ -1247,6 +1272,7 @@ pub fn For(comptime Isa: type) type {
             c.begin = c.pos;
             c.const_begin = @intCast(c.consts.items.len);
             c.n = 0;
+            c.n_twins = 0;
             c.const_leaves = 0;
             c.must = 0;
             c.seen = 0;

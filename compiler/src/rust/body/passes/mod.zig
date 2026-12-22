@@ -247,15 +247,47 @@ pub fn constParts(a: A, b: *const hir.Body, const_body: bool) !?[]const bool {
     return parts;
 }
 
+/// A constant can show only a `&str` when it panics.
+fn panicsWithOther(c: anytype, t: *const typed.Typed, n: hir.Node) !bool {
+    if (comptime !@hasField(@TypeOf(c.*), "table")) return false;
+    if (n != .call) return false;
+    const callee = c.ts.get(adjusted(t, n.call.callee));
+    if (callee != .fn_def) return false;
+    const shows = c.q.lang(.panic_display) orelse return false;
+    if (callee.fn_def.def != shows) return false;
+    const shown = c.ts.get(c.ts.items(callee.fn_def.args)[0].term());
+    return shown != .ref or shown.ref.ty != ty.Term.prim(.str);
+}
+
 fn constCall(c: anytype, resolution: typed.Resolution) !bool {
     if (comptime !@hasField(@TypeOf(c.*), "table")) return false;
     if (resolution != .item) return false;
     const item = resolution.item;
-    const condition: ty.Constness = if (c.q.kind(c.b.owner) == .fn_ or c.q.kind(c.b.owner) == .assoc_fn) .maybe else .const_;
-    const env = try @import("../check/calls.zig").environment(c);
-    var solver = @import("../../types/solve/root.zig").Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, env);
-    const rule = @import("../../types/solve/root.zig").constItem;
-    return switch ((try rule(&solver, item.def, item.args, condition, ty.Term.err)).status) {
+    const solve = @import("../../types/solve/root.zig");
+    var solver = solve.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try @import("../check/calls.zig").environment(c));
+    return decided(try solve.constItem(&solver, item.def, item.args, condition(c), ty.Term.err));
+}
+
+/// Whether a constant may take the step from `base` that an impl of `Deref` or `DerefMut` defines.
+fn constDeref(c: anytype, base: ty.Ty, mut: ty.Mutability) !bool {
+    if (comptime !@hasField(@TypeOf(c.*), "table")) return false;
+    const tr = (if (mut == .mut) c.q.lang(.deref_mut) else c.q.lang(.deref)) orelse return error.MissingOperatorTrait;
+    var solver = @import("../../types/solve/root.zig").Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try @import("../check/calls.zig").environment(c));
+    return decided(try solver.prove(try c.ts.make(.{ .is_trait = .{
+        .regions = 0,
+        .trait = tr,
+        .args = try c.ts.list(&.{.of(.ty, base)}),
+        .polarity = .positive,
+        .constness = condition(c),
+    } })));
+}
+
+fn condition(c: anytype) ty.Constness {
+    return if (c.q.kind(c.b.owner) == .fn_ or c.q.kind(c.b.owner) == .assoc_fn) .maybe else .const_;
+}
+
+fn decided(answer: @import("../../types/solve/root.zig").Result) !bool {
+    return switch (answer.status) {
         .yes => true,
         .no => false,
         .ambiguous => error.ConditionalConst,
@@ -275,7 +307,7 @@ fn constness(c: anytype, t: *const typed.Typed, const_body: bool) !?Fault {
         if (try signature(ts, q, t, n, i)) |sig| switch (sig.constness) {
             .not => if (!try constCall(c, t.resolution[i])) return fault,
             .maybe => return error.ConditionalConst,
-            .const_ => {},
+            .const_ => if (try panicsWithOther(c, t, n)) return fault,
         };
         switch (n) {
             .closure => {},
@@ -294,8 +326,10 @@ fn constness(c: anytype, t: *const typed.Typed, const_body: bool) !?Fault {
             .binary => |x| if (ts.tag(adjusted(t, x.lhs)) == .ptr) return error.ConstPointerComparison,
             else => {},
         }
+        var base = t.expr_ty[i];
         for (t.adjusts[t.adjust_at[i]..t.adjust_at[i + 1]]) |adj| {
-            if (adj.kind == .deref and adj.kind.deref != null) return error.ConstDeref;
+            if (adj.kind == .deref) if (adj.kind.deref) |mut| if (!try constDeref(c, base, mut)) return fault;
+            base = adj.target;
         }
     }
     if (comptime @hasDecl(std.meta.Child(@TypeOf(q)), "lang")) for (b.pats, 0..) |n, i| {
@@ -359,7 +393,7 @@ pub fn checked(c: anytype, t: *const typed.Typed) !?Fault {
     if (comptime @hasField(std.meta.Child(@TypeOf(c)), "edition")) {
         if (c.edition == .blaze) if (try @import("arms.zig").check(ts, q, b, t)) |fault| return fault;
     }
-    const const_body = if (sig) |s| s.constness == .const_ else owner == .const_ or owner == .assoc_const or owner == .anon_const or owner == .static;
+    const const_body = if (sig != null) try @import("../../types/solve/builtin.zig").constBody(q, b.owner) else owner == .const_ or owner == .assoc_const or owner == .anon_const or owner == .static;
     // The attribute marks a body the const evaluator replaces.
     const replaced = if (comptime @hasDecl(@TypeOf(q.*), "attrs")) @import("../../items/data.zig").hasAttribute(q, b.owner, "rustc_do_not_const_check") else false;
     if (!replaced) if (try constness(c, t, const_body)) |fault| return fault;
@@ -383,8 +417,20 @@ test "rust.body call safety, constness and visibility use different facts" {
             return .fn_;
         }
 
-        fn signature(f: *@This(), d: ids.Def) query.Error!query.Signature {
+        pub fn signature(f: *@This(), d: ids.Def) query.Error!query.Signature {
             return f.sigs[d.index];
+        }
+
+        pub fn parent(_: *@This(), _: ids.Def) ?ids.Def {
+            return null;
+        }
+
+        pub fn impl(_: *@This(), _: ids.Def) query.Error!*const query.Impl {
+            return error.Reported;
+        }
+
+        pub fn trait(_: *@This(), _: ids.Def) query.Error!*const query.Trait {
+            return error.Reported;
         }
 
         pub fn visible(f: *@This(), _: ids.Def, _: ids.Def) bool {
