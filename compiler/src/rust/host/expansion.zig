@@ -73,20 +73,29 @@ pub fn tokens(a: A, symbols: *tt.Symbols, frame: S, spans: []const Tokens.Origin
 pub fn checkGenerated(a: A, frame: S) !void {
     const t = std.testing;
     const Fixture = struct {
-        fn read(_: A, _: S) !S {
-            return "emit!(); pub fn make() -> Generated { Generated }";
+        fn read(_: A, file: S) !S {
+            return file;
         }
     };
     const syms = try a.create(tt.Symbols);
     try syms.init(a);
-    var opts = names.Options{ .symbols = syms, .id = @fromBackingInt(0), .file = "caller.rs", .name = "caller", .read = Fixture.read, .edition = .rust2021 };
-    const before = try names.build(a, opts);
-    const tree = before.ast(@fromBackingInt(0));
-    const index = std.mem.findScalar(@import("../syntax/tree.zig").Tag, tree.rows.items(.tag), .item_macro_call) orelse return error.MissingMacroCall;
-    const call = @import("../names/defs.zig").Place{ .buffer = @fromBackingInt(0), .node = @fromBackingInt(@as(u32, @intCast(index))) };
-    const origin = before.view(call.buffer).origin(@backingInt(tree.token(call.node)));
-    opts.outputs = &.{.{ .call = call, .tokens = try tokens(a, syms, frame, &.{origin}, origin) }};
-    const after = try names.build(a, opts);
-    try t.expectEqual(0, after.faults().len);
-    try t.expectEqual(1, std.mem.countScalar(@import("../names/defs.zig").Kind, after.rows.items(.kind), .struct_));
+    const Tag = @import("../syntax/tree.zig").Tag;
+    const rows = [_]struct { issue: u16, program: S, site: Tag, structs: usize }{
+        .{ .issue = 3377, .program = "#[derive(Emit)] pub struct Owner; pub fn get()->Generated { Generated }", .site = .attr, .structs = 2 },
+        .{ .issue = 3349, .program = "#[emit] pub struct Owner; pub fn get()->Generated { Generated }", .site = .attr, .structs = 1 },
+        .{ .issue = 4500, .program = "emit!(); pub fn get()->Generated { Generated }", .site = .item_macro_call, .structs = 1 },
+    };
+    for (rows) |row| {
+        var opts = names.Options{ .symbols = syms, .id = @fromBackingInt(0), .file = row.program, .name = "caller", .read = Fixture.read, .edition = .rust2021 };
+        const before = try names.build(a, opts);
+        const tree = before.ast(@fromBackingInt(0));
+        const index = std.mem.findScalar(Tag, tree.rows.items(.tag), row.site) orelse return error.MissingMacroCall;
+        const call = @import("../names/defs.zig").Place{ .buffer = @fromBackingInt(0), .node = @fromBackingInt(@as(u32, @intCast(index))) };
+        const origin = before.view(call.buffer).origin(@backingInt(tree.token(call.node)));
+        opts.outputs = &.{.{ .call = call, .tokens = try tokens(a, syms, frame, &.{origin}, origin) }};
+        const after = try names.build(a, opts);
+        errdefer std.debug.print("issue {d} {any}\n", .{ row.issue, after.faults() });
+        try t.expectEqual(0, after.faults().len);
+        try t.expectEqual(row.structs, std.mem.countScalar(@import("../names/defs.zig").Kind, after.rows.items(.kind), .struct_));
+    }
 }
