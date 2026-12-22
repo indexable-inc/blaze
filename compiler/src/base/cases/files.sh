@@ -16,3 +16,4 @@ ls -d a; ls -a a; ls -1 a | wc -l | tr -d ' '; ls nothing 2>/dev/null; echo $?
 t=`mktemp -d ./tmp.XXXXXX`; test -d "$t"; echo $?; f=$(mktemp ./f.XXXX); test -f $f; echo $?; mktemp -d "./no/x.XXXX" 2>/dev/null; echo $?
 echo x > sp\ ace; cp "sp ace" 't w o'; cat 't w o'; rm -- "sp ace" 't w o'; ls | sort | head -3
 date -u +%Y >/dev/null; echo end
+(uname -X) 2>/dev/null || echo "no system V $?"

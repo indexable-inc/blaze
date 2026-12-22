@@ -1131,7 +1131,11 @@ pub fn uname(t: *Tool) Error!u8 {
         if (x != 'a' and x != 'o') {
             for (parts) |p| {
                 if (p[0] == x) break;
-            } else return t.unsupported("the option -{c}", .{x});
+            } else {
+                // No uname has it, and config.guess asks for one of an old system.
+                t.say("illegal option -- {c}", .{x});
+                return 1;
+            }
         }
     }
     for (parts) |p| {
