@@ -457,7 +457,14 @@ pub fn declarative(c: *Crate, d: Def, source: tt.View, raw_first: u32, raw_last:
         };
         if (try matcher.match(c.a, input, first, last, @import("../syntax/parse.zig").parse)) |caps| {
             try c.contexts.append(c.a, d);
-            return @import("transcribe.zig").run(c.a, v, rhs + 1, v.mate[rhs], input, caps, @fromBackingInt(@as(u32, @intCast(c.contexts.items.len))));
+            const mark: ids.Context = @fromBackingInt(@as(u32, @intCast(c.contexts.items.len)));
+            const mode = transparency(c, d);
+            const caller = source.tokens.context(raw_first -| 1);
+            return @import("transcribe.zig").marked(c.a, v, rhs + 1, v.mate[rhs], input, caps, .{
+                .context = if (mode == .transparent) caller else mark,
+                .crate_keyword = if (mode == .@"opaque") mark else .root,
+                .dollar_crate = mark,
+            });
         }
         i = v.mate[rhs] + 1;
         if (i < end and (tags[i] == .semi or tags[i] == .comma)) i += 1;
@@ -480,11 +487,15 @@ fn isOpaque(c: *Crate, p: Place, n: tree.Index) bool {
     return opaqueMark(c, macroMark(c, p, n));
 }
 
-pub fn opaqueMark(c: *Crate, site: ?Def) bool {
-    const d = site orelse return false;
+pub fn transparency(c: *const Crate, d: Def) attrs.Transparency {
     const at = c.row(d).place;
     const h = c.home(d);
-    return h.metadata.items[d.index].local_inner_macros or h.ast(at.buffer).tag(at.node) == .item_macro;
+    return h.metadata.items[d.index].transparency orelse if (h.ast(at.buffer).tag(at.node) == .item_macro) .@"opaque" else .semiopaque;
+}
+
+pub fn opaqueMark(c: *Crate, site: ?Def) bool {
+    const d = site orelse return false;
+    return c.home(d).metadata.items[d.index].local_inner_macros or transparency(c, d) == .@"opaque";
 }
 
 fn macroPath(c: *Crate, scope: Def, p: Place, n: tree.Index, seg: []const Symbol, global: bool) ?defs.Partial {
@@ -507,8 +518,7 @@ pub fn markedPath(c: *Crate, scope: Def, site: ?Def, seg: []const Symbol, global
     if (site) |d| {
         const h = c.home(d);
         if (seg[0] == c.table.crate_kw) return c.table.fromRoot(scope, h.table.root, .macros, seg);
-        const at = h.row(d).place;
-        if (h.ast(at.buffer).tag(at.node) == .item_macro) return h.table.resolve(h.scope(d), .macros, seg, global);
+        if (transparency(c, d) == .@"opaque") return h.table.resolve(h.scope(d), .macros, seg, global);
     }
     return c.table.resolve(scope, .macros, seg, global);
 }

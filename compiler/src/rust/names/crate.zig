@@ -279,8 +279,7 @@ pub const Crate = struct {
         if (ctx != .root and @backingInt(ctx) <= c.contexts.items.len) {
             const d = c.contexts.items[@backingInt(ctx) - 1];
             const h = c.home(d);
-            const at = h.row(d).place;
-            if (h.ast(at.buffer).tag(at.node) == .item_macro) {
+            if (@import("collect.zig").transparency(c, d) == .@"opaque") {
                 // Local declarations emitted in this expansion precede its definition site.
                 const block = c.row(scope_id);
                 const place = block.place;

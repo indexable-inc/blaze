@@ -25,8 +25,13 @@ const Error = A.Error || error{
 };
 
 pub fn run(a: A, template: View, start: u32, end: u32, input: View, captures: matching.Captures, context: ids.Context) Error!Tokens {
+    return marked(a, template, start, end, input, captures, .{ .context = context, .crate_keyword = context, .dollar_crate = context });
+}
+
+const Marks = struct { context: ids.Context, crate_keyword: ids.Context, dollar_crate: ids.Context };
+pub fn marked(a: A, template: View, start: u32, end: u32, input: View, captures: matching.Captures, marks: Marks) Error!Tokens {
     if (start > end or end >= template.tokens.tags.len) return error.InvalidTemplate;
-    var state: State = .{ .a = a, .template = template, .input = input, .captures = captures, .context = context };
+    var state: State = .{ .a = a, .template = template, .input = input, .captures = captures, .marks = marks };
     try state.emit(start, end, 0, 0);
     try state.append(.eof, .empty, state.mark(end));
     return .{
@@ -42,7 +47,7 @@ const State = struct {
     template: View,
     input: View,
     captures: matching.Captures,
-    context: ids.Context,
+    marks: Marks,
     rows: std.MultiArrayList(Row) = .empty,
     indices: [128]u32 = undefined,
     lengths: [128]u32 = undefined,
@@ -60,12 +65,14 @@ const State = struct {
 
     fn mark(s: *State, i: u32) Tokens.Origin {
         var origin = s.template.origin(i);
-        origin.context = s.context;
+        origin.context = s.marks.context;
         return origin;
     }
 
     fn literal(s: *State, i: u32) Error!void {
-        try s.append(s.template.tokens.tags[i], s.template.tokens.text[i], s.mark(i));
+        var origin = s.mark(i);
+        if (s.template.tokens.tags[i] == .kw_crate) origin.context = s.marks.crate_keyword;
+        try s.append(s.template.tokens.tags[i], s.template.tokens.text[i], origin);
     }
 
     fn intern(s: *State, bytes: []const u8) Error!Symbol {
@@ -93,7 +100,12 @@ const State = struct {
             }
             i += 1;
             switch (tags[i]) {
-                .dollar, .kw_crate => try s.literal(i),
+                .dollar => try s.literal(i),
+                .kw_crate => {
+                    var origin = s.mark(i);
+                    origin.context = s.marks.dollar_crate;
+                    try s.append(.kw_crate, s.template.tokens.text[i], origin);
+                },
                 .l_brace => {
                     const close = s.template.mate[i];
                     if (close >= end) return error.InvalidTemplate;
