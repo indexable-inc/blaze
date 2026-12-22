@@ -347,7 +347,7 @@ test "rust.host a supervisor that is stopped stops its script" {
     } else return error.ScriptDidNotStart;
     try std.posix.kill(worker.id.?, .TERM);
     try testing.expectEqual(std.process.Child.Term{ .exited = 71 }, try worker.wait(io));
-    try testing.expectError(error.ProcessNotFound, std.posix.kill(pid, @enumFromInt(0)));
+    try testing.expectError(error.ProcessNotFound, std.posix.kill(pid, @fromBackingInt(@intCast(0))));
 }
 
 test "rust.host a refused command or a limit fails the script by name" {
