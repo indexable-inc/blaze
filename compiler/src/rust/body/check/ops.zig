@@ -641,14 +641,17 @@ test "rust.body object unsizing requires both size and trait evidence" {
     try ts.local.?.init(a);
     var q = world.World.init(a, ts);
     try q.setup();
+    var cache: solve.Cache = .{};
     var ctx = struct {
         a: std.mem.Allocator,
         ts: ty.Types,
         q: *world.World,
         table: infer_types.Table,
+        cache: *solve.Cache,
+        env: ?T = .no_args,
+        b: *const @import("../hir.zig").Body = undefined,
         pending: std.ArrayList(calls.Goal) = .empty,
-    }{ .a = a, .ts = ts, .q = &q, .table = .init(a, ts) };
-    var cache: solve.Cache = .{};
+    }{ .a = a, .ts = ts, .q = &q, .table = .init(a, ts), .cache = &cache };
     var solver = solve.Solver(*world.World).init(&q, &ctx.table, &cache, .no_args);
     const target = try q.parse("dI");
     for ([_][]const u8{ "i", "b" }, 0..) |src, i| {
