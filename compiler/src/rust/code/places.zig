@@ -129,7 +129,8 @@ pub const Slot = struct {
                 if (s.index != null) return error.GapIndexedField;
                 if (s.projected() or try values.inMemory(c.ts, c.records, s.t)) {
                     const off = try fieldOffset(c, s.t, s.variant, field);
-                    if (s.indirect == null) s.indirect = .{ .root = s.t, .path = .{ .start = p.path.start + @as(u32, @intCast(i)), .len = 0 }, .before = s.derefs };
+                    // The path a later deref replays includes the downcast that names the variant.
+                    if (s.indirect == null) s.indirect = .{ .root = s.t, .path = .{ .start = p.path.start + @as(u32, @intCast(i)) - @intFromBool(s.variant != null), .len = 0 }, .before = s.derefs };
                     s.offset = std.math.add(u32, s.offset orelse 0, off) catch return error.FieldOffsetOverflow;
                     s.t = field.ty;
                     s.variant = null;
@@ -271,8 +272,7 @@ fn fieldOffset(c: *C, t: ty.Ty, variant: ?u32, field: @FieldType(g.Projection, "
     if (c.ts.tag(t) != .adt and c.ts.tag(t) != .tuple) return error.GapProjection;
     const record = try records_api.lookup(c.records, t);
     const off = if (record.enumeration) |e| blk: {
-        _ = try e.field(variant, field);
-        break :blk e.offset();
+        break :blk try e.fieldOffset(variant, field);
     } else blk: {
         if (field.index >= record.fields.len or record.fields[field.index] != field.ty) return error.InvalidField;
         break :blk record.info.offsets[field.index];
@@ -335,8 +335,6 @@ fn reservePlace(c: *C, a: std.mem.Allocator, p: g.Place) !void {
         if (info.enumeration) |e| {
             const base = try values.reserve(c, e.info);
             homes[id] = e.wordHome(base, 0);
-            // The reserved byte lets a value without bytes keep its register protocol.
-            if (e.info.size == 0) homes[id].size = 1;
             if (e.words() == 2) homes[id + 1] = e.wordHome(base, 1);
             return;
         }
