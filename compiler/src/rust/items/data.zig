@@ -23,7 +23,7 @@ const Group = enum {
 };
 
 // Usually a single run in the definitions, even after cfg and expansion.
-fn members(q: anytype, d: Def, group: Group) Error![]const Def {
+pub fn members(q: anytype, d: Def, group: Group) Error![]const Def {
     const children = q.children(d);
     var first: usize = children.len;
     var last: usize = 0;

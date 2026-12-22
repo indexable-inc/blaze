@@ -48,6 +48,9 @@ pub fn Database(comptime Names: type) type {
                 }
                 for (cr.langItems()) |entry| {
                     const lang_item = std.meta.stringToEnum(query.LangItem, symbols.get(entry.name)) orelse continue;
+                    // A foreign declaration requires this hook. Only its provider defines it.
+                    const parent = cr.row(entry.def).parent;
+                    if (parent != Def.none and cr.row(parent).kind == .foreign_mod) continue;
                     if (db.langs.get(lang_item) != null) return error.DuplicateLanguageItem;
                     db.langs.set(lang_item, entry.def);
                     try db.reverse.put(a, entry.def, lang_item);
@@ -164,9 +167,11 @@ pub fn Database(comptime Names: type) type {
                 return q.db.crates[@backingInt(q.current)].traitsInScope(p);
             }
             pub fn buildIndex(q: *Q) Error!void {
-                if (q.db.indexed) return;
-                try q.db.index.build(q, q.db.definitions);
-                q.db.indexed = true;
+                if (!q.db.indexed) {
+                    try q.db.index.build(q, q.db.definitions);
+                    q.db.indexed = true;
+                }
+                if (q.db.index.unplaced.items.len != 0) return error.Reported;
             }
             pub fn implsOf(q: *Q, tr: Def, k: query.SelfKey) idx.ImplIterator {
                 std.debug.assert(q.db.indexed);

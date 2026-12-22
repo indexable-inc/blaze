@@ -66,7 +66,6 @@ pub const Session = struct {
     pub fn queries(s: *Session, lanes: u32) !Database {
         const counts = try s.a.alloc(usize, s.crates.items.len);
         for (s.crates.items, counts) |c, *count| {
-            if (c.faults().len != 0 or c.total != c.resolved) return error.IncompleteNames;
             count.* = c.rows.len;
         }
         if (s.global == null) {
@@ -146,7 +145,7 @@ test "rust.session plans host macros, skips unrelated targets and shares item qu
     const a = arena.allocator();
     const Fixture = struct {
         fn read(_: A, file: Str) !Str {
-            if (std.mem.eql(u8, file, "input")) return "pub struct Marker;";
+            if (std.mem.eql(u8, file, "input")) return "pub struct Marker; fn broken(_: Missing) {} extern \"Rust\" { #[lang=\"copy\"] fn hook(); } extern \"Rust\" { #[lang=\"copy\"] fn again(); }";
             if (std.mem.eql(u8, file, "host")) return "#[cfg(proc_macro)] pub fn build(x: dep::Marker) {}";
             return error.FileNotFound;
         }
@@ -166,7 +165,10 @@ test "rust.session plans host macros, skips unrelated targets and shares item qu
     try t.expectEqual(2, root.rows.len);
     var db = try s.queries(1);
     var q = db.worker(a, 0);
-    for (db.definitions) |d| try q.answer(d);
+    try t.expect(dep.faults().len != 0);
+    try t.expect(q.lang(.copy) == null);
+    try t.expectError(error.Reported, q.answer(dep.children(dep.table.root)[1]));
+    try q.answer(root.children(root.table.root)[0]);
     const sig = try q.signature(root.children(root.table.root)[0]);
     const input = q.types.items(q.types.get(sig.sig).sig.tys)[0].term();
     try t.expectEqual(dep.children(dep.table.root)[0], q.types.get(input).adt.def);

@@ -26,7 +26,10 @@ declarations. It does not measure name resolution, parsing or whole-library spee
   `traitsInScope` calls. Collect faults from every lane, including the one
   that first computed a failed answer.
 * Call `buildIndex` once before sharing the index. Run orphan, coherence and
-  well-formedness checks separately. Failed headers prevent index publication.
+  well-formedness checks separately. Failed arguments remain candidates.
+  `buildIndex` returns `error.Reported` after publication if headers lack
+  a trait or inherent receiver key. Inspect `db.index.unplaced.items` before
+  treating absence as proof that no implementation exists.
 * After workers join, `cache.Record.freeze` exports queried answers as words,
   with a per-definition offset table in topic order. Struct fields follow
   declaration order. Slices start with a length, unions with a tag and optional

@@ -1,5 +1,5 @@
-//! Frozen before selection. The solver cannot distinguish an empty bucket
-//! from an incomplete one, so a failed header prevents publication.
+//! Index by the facts selection needs. A candidate whose arguments failed
+//! still reaches the solver, where asking for its header replays the error.
 const std = @import("std");
 const ids = @import("../ids.zig");
 const query = @import("query.zig");
@@ -53,6 +53,7 @@ pub const ImplIterator = struct {
 pub const Index = struct {
     ranges: std.AutoHashMapUnmanaged(Key, Range) = .empty,
     defs: []const Def = &.{},
+    unplaced: std.ArrayList(Def) = .empty,
 
     pub fn build(self: *Index, q: anytype, defs: []const Def) query.Error!void {
         var scratch = std.heap.ArenaAllocator.init(q.types.allocator());
@@ -60,18 +61,31 @@ pub const Index = struct {
         var b: Builder = .{ .a = q.a, .scratch = scratch.allocator() };
         for (defs) |d| switch (q.kind(d)) {
             .impl => {
-                const im = try q.impl(d);
-                const k = SelfKey.of(q.types, im.self);
-                const tr = if (im.trait) |t| t.def else Def.none;
-                // Eligibility is checked by coherence. In particular, primitive
-                // impls may be declared outside the crate defining the lang items.
-                if (tr == Def.none and k == .any) return q.fail(d, "unresolved inherent impl self type");
+                const path = q.node(d).item_impl.trait;
+                var tr = Def.none;
+                if (path != .none) {
+                    if (q.path(d, path)) |p| {
+                        if (p.unresolved == 0 and p.res == .def and (q.kind(p.res.def) == .trait or q.kind(p.res.def) == .trait_alias)) tr = p.res.def;
+                    }
+                    if (tr == Def.none) {
+                        try b.reject(q, d, "unresolved impl trait");
+                        continue;
+                    }
+                }
+                // A failed self type may match any receiver for this trait.
+                const k: SelfKey = if (q.typeOf(d)) |t| SelfKey.of(q.types, t) else |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    error.Cycle, error.Reported => .any,
+                };
+                if (tr == Def.none and k == .any) {
+                    try b.reject(q, d, "unresolved inherent impl self type");
+                    continue;
+                }
                 try b.add(.keyed(tr, k), d);
                 try b.add(.all(tr), d);
             },
             .trait => {
-                const tr = try q.trait(d);
-                for (tr.items) |item| try b.add(.member(q.name(item)), d);
+                for (try @import("data.zig").members(q, d, .associated)) |item| try b.add(.member(q.name(item)), d);
             },
             .module, .struct_, .union_, .enum_, .variant, .constructor, .trait_alias, .type_alias, .foreign_type, .fn_, .const_, .static, .assoc_type, .assoc_fn, .assoc_const, .field, .param_type, .param_const, .param_lifetime, .closure, .anon_const, .opaque_type, .param_impl, .use, .extern_crate, .foreign_mod, .global_asm, .macro => {},
         };
@@ -104,6 +118,11 @@ const Builder = struct {
     links: std.ArrayList(Link) = .empty,
 
     const Link = struct { prev: u32, def: Def };
+
+    fn reject(b: *Builder, q: anytype, d: Def, reason: []const u8) A.Error!void {
+        try b.index.unplaced.append(b.a, d);
+        if (q.fail(d, reason) == error.OutOfMemory) return error.OutOfMemory;
+    }
 
     fn add(b: *Builder, key: Key, d: Def) A.Error!void {
         const entry = try b.index.ranges.getOrPut(b.a, key);

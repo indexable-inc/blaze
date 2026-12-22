@@ -109,6 +109,30 @@ test "rust.items errors are cached with paths and distinct pass codes" {
     for (q.faults.items[1..], [_][]const u8{ "E0072", "E0119", "E0390" }) |f, code| try t.expectEqualStrings(code, f.reason);
 }
 
+test "rust.items incomplete headers preserve unrelated impl buckets" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var db = try database(a,
+        \\type A=B; type B=A;
+        \\trait Tr {} struct D;
+        \\impl A {} impl Tr for A {} impl Tr for D {} impl D {}
+    );
+    var q = db.worker(a, 0);
+    const c = db.crates[0];
+    try t.expectError(error.Reported, q.buildIndex());
+    try t.expect(db.indexed);
+    try t.expectError(error.Reported, q.buildIndex());
+    try t.expectEqual(1, db.index.unplaced.items.len);
+    try t.expectEqual(c.first(.impl), db.index.unplaced.items[0]);
+    const key = @import("query.zig").SelfKey{ .def = c.named("D") };
+    try t.expectEqual(1, q.inherentImpls(key).len);
+    var it = q.implsOf(c.named("Tr"), key);
+    _ = try q.impl(it.next().?);
+    try t.expectError(error.Cycle, q.impl(it.next().?));
+    try t.expect(it.next() == null);
+}
+
 test "rust.items concurrent query views export as one relocatable record" {
     var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
     defer arena.deinit();
