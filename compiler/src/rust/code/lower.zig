@@ -1,5 +1,6 @@
 //! Scalar Rust ABI. Registers carry zero extended low bits. Signed
 //! operations sign extend at the use, including casts.
+pub const constants = @import("constants.zig");
 pub const records_api = @import("records.zig");
 const slices = @import("slices.zig");
 const enums = @import("enums.zig");
@@ -36,7 +37,7 @@ pub const Integer = struct {
         return .{ .bits = @intCast(layout.primitive(p).size * 8), .signed = signed };
     }
 
-    fn mask(t: Integer) u64 {
+    pub fn mask(t: Integer) u64 {
         return @as(u64, std.math.maxInt(u64)) >> @intCast(64 - t.bits);
     }
 
@@ -74,7 +75,7 @@ pub fn lowerWith(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body, op
     const direct = if (body.blocks.len == 1) try a.alloc(V, body.locals.len * stride) else null;
     defer if (direct) |d| a.free(d);
     if (direct) |d| @memset(d, ssa.NONE);
-    var c: Context = .{ .ts = ts, .body = body, .b = &b, .direct = direct, .records = opts.records, .instances = opts.instances };
+    var c: Context = .{ .ts = ts, .body = body, .b = &b, .direct = direct, .pool = opts.pool, .records = opts.records, .instances = opts.instances };
     defer c.scratch.deinit(a);
     defer if (c.homes) |homes| a.free(homes);
     try places.reserve(&c, a);
@@ -137,6 +138,7 @@ pub const Context = struct {
     body: *const graph.Body,
     b: *Builder,
     direct: ?[]V,
+    pool: ?*const constants.Pool = null,
     records: ?*const records_api.Table = null,
     scratch: std.ArrayList(V) = .empty,
     homes: ?[]places.Home = null,
@@ -182,15 +184,7 @@ pub const Context = struct {
                 if (floats.kind(s.t) == null and !places.pointer(c.ts, s.t)) _ = try Integer.of(c.ts, s.t);
                 break :blk s.get(c);
             },
-            .constant => |k| switch (k.value) {
-                .term => |term| blk: {
-                    const t = try Integer.of(c.ts, k.ty);
-                    if (c.ts.tag(term) != .ct_int) return error.GapConstantTerm;
-                    const n = c.ts.get(term).ct_int;
-                    break :blk c.b.constU64((@as(u64, n.w1) << 32 | n.w0) & t.mask());
-                },
-                .zero_sized, .static, .item, .bytes => error.GapConstant,
-            },
+            .constant => |k| try constants.operand(c, k),
         };
     }
 
@@ -204,9 +198,8 @@ pub const Context = struct {
                 return .{ .lo = try c.read(slot_id), .hi = try c.read(slot_id + 1) };
             },
             .constant => |k| {
-                if (k.value != .term or c.ts.tag(k.value.term) != .ct_int) return error.GapConstantTerm;
-                const n = c.ts.get(k.value.term).ct_int;
-                return .{ .lo = try c.b.constU64(@as(u64, n.w1) << 32 | n.w0), .hi = try c.b.constU64(@as(u64, n.w3) << 32 | n.w2) };
+                const n = try constants.bits(c.ts, c.pool, k);
+                return .{ .lo = try c.b.constU64(@truncate(n)), .hi = try c.b.constU64(@truncate(n >> 64)) };
             },
         }
     }

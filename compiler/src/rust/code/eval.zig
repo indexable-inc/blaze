@@ -13,6 +13,7 @@ const Float = @import("scalar_eval.zig").Float;
 const A = std.mem.Allocator;
 
 const Int = @import("scalar_eval.zig").Int;
+const constants = @import("constants.zig");
 const records = @import("records.zig");
 fn range(comptime T: type, items: []const T, r: graph.Range) ![]const T {
     if (r.start > items.len or r.len > items.len - r.start) return error.InvalidGraphRange;
@@ -33,6 +34,7 @@ pub const Frame = struct {
     locals: []?Pointer,
     mem: *memory.Memory,
     table: ?*const records.Table,
+    loaded: *constants.Loaded,
     fuel: *u64,
     elements: std.ArrayList(u128) = .empty,
 
@@ -214,12 +216,7 @@ pub const Frame = struct {
                 return .{ .bits = bits, .t = src.t };
             },
             .constant => |c| {
-                if (c.value != .term) return error.GapConstant;
-                const term = self.ts.get(c.value.term);
-                if (term != .ct_int) return error.GapUnevaluatedConstant;
-                if (Float.of(c.ty) != null) return error.GapFloatConstant;
-                const n = term.ct_int;
-                const bits = @as(u128, n.w0) | @as(u128, n.w1) << 32 | @as(u128, n.w2) << 64 | @as(u128, n.w3) << 96;
+                const bits = try constants.bits(self.ts, self.loaded.pool, c);
                 const truncated = bits & (try Int.storage(self.ts, c.ty)).mask();
                 try validate(c.ty, truncated);
                 return .{ .bits = truncated, .t = c.ty };
@@ -250,6 +247,7 @@ pub const Frame = struct {
                     if (op == .move and !std.meta.eql(src.address, dst.address)) try self.mem.uninit(src.address, s.size);
                 },
                 .constant => |c| {
+                    if (c.value == .static or c.value == .bytes) return self.loaded.assign(self, dst, c);
                     if (c.value == .zero_sized and dst.t == ty.Ty.unit) return;
                     try self.write(dst, (try self.operand(op)).bits);
                 },
@@ -390,7 +388,7 @@ pub const Frame = struct {
         const locals = try self.a.alloc(?Pointer, callee.locals.len);
         defer self.a.free(locals);
         @memset(locals, null);
-        var child: Frame = .{ .a = self.a, .ts = self.ts, .body = callee, .locals = locals, .mem = self.mem, .table = self.table, .fuel = fuel };
+        var child: Frame = .{ .a = self.a, .ts = self.ts, .body = callee, .locals = locals, .mem = self.mem, .table = self.table, .loaded = self.loaded, .fuel = fuel };
         defer child.elements.deinit(self.a);
         for (locals, 0..) |_, i| try child.live(i);
         // Copy provenance with the argument bytes. Allocation identities stay
@@ -457,6 +455,12 @@ pub fn evalProgram(a: A, ts: ty.Types, body: *const graph.Body, args: []const u1
 }
 
 pub fn evalRecords(a: A, ts: ty.Types, body: *const graph.Body, args: []const u128, bodies: *const Bodies, fuel: u64, table: ?*const records.Table) !u128 {
+    return evalWithData(a, ts, body, args, bodies, fuel, table, null);
+}
+
+pub fn evalWithData(a: A, ts: ty.Types, body: *const graph.Body, args: []const u128, bodies: *const Bodies, fuel: u64, table: ?*const records.Table, pool: ?*const constants.Pool) !u128 {
+    var loaded: constants.Loaded = .{ .pool = pool };
+    defer loaded.pointers.deinit(a);
     var remaining = fuel;
     var mem: memory.Memory = .{};
     defer mem.deinit(a);
@@ -466,7 +470,7 @@ pub fn evalRecords(a: A, ts: ty.Types, body: *const graph.Body, args: []const u1
     const locals = try a.alloc(?Pointer, body.locals.len);
     defer a.free(locals);
     @memset(locals, null);
-    var frame: Frame = .{ .a = a, .ts = ts, .body = body, .locals = locals, .fuel = &remaining, .mem = &mem, .table = table };
+    var frame: Frame = .{ .a = a, .ts = ts, .body = body, .locals = locals, .fuel = &remaining, .mem = &mem, .table = table, .loaded = &loaded };
     defer frame.elements.deinit(a);
 
     for (locals, 0..) |_, i| try frame.live(i);

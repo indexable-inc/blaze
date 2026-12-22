@@ -29,6 +29,7 @@ pub fn source(c: *C, op: g.Operand) !Slot {
 }
 
 pub fn metadata(c: *C, op: g.Operand) !V {
+    if (op == .constant) return (try lower.constants.literalSlice(c, op.constant)).hi;
     return c.read((try source(c, op)).id + 1);
 }
 
@@ -39,6 +40,11 @@ pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
     const pointee = try places.pointee(c.ts, dest.t);
     const parts: Slice = switch (r) {
         .use => |op| blk: {
+            if (op == .constant) {
+                if (op.constant.ty != dest.t) return error.PointerTypeMismatch;
+                const pair = try lower.constants.literalSlice(c, op.constant);
+                break :blk .{ .data = pair.lo, .len = pair.hi };
+            }
             const src = try source(c, op);
             if (src.t != dest.t) return error.PointerTypeMismatch;
             break :blk .{ .data = try c.read(src.id), .len = try c.read(src.id + 1) };

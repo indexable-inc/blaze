@@ -21,6 +21,7 @@ pub const Instance = struct { id: ssa.FnId, signature: ty.Sig };
 pub const Instances = std.AutoHashMapUnmanaged(ty.Ty, Instance);
 pub const Target = enum { apple_arm64, aapcs64, sysv, win64 };
 pub const Options = struct {
+    pool: ?*const lower.constants.Pool = null,
     records: ?*const records_api.Table = null,
     instances: ?*const Instances = null,
     c_abi: ?@import("../ids.zig").Symbol = null,
@@ -497,6 +498,12 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
             try out.push(b, record.lo);
             try out.push(b, record.hi);
         } else if (slices.fat(c.ts, item)) {
+            if (op == .constant) {
+                const pair = try lower.constants.literalSlice(c, op.constant);
+                try out.push(b, pair.lo);
+                try out.push(b, pair.hi);
+                continue;
+            }
             const src = try slices.source(c, op);
             try out.push(b, try c.read(src.id));
             try out.push(b, try c.read(src.id + 1));
