@@ -136,10 +136,34 @@ pub const Node = union(enum) {
     asm_: *const Asm,
     /// Keeps a temporary alive as if it were written in place (`super let`, `for` heads).
     use_temp: Expr,
+    /// `inline for`, once for all members. `ext/comptime` removes it, `member` and
+    /// the labels in its body from each instance before flow.
+    inline_for: *const Unroll,
+    /// `x.[f]`
+    member: struct { value: Expr, member: Expr },
+    /// The enum behind a `VariantOf`, as this variant. Made by unrolling.
+    downcast: struct { value: Expr, variant: u32 },
+    /// The only value of a type without bytes. Made by unrolling.
+    zero_sized,
     /// Reported; has the error type.
     err,
 
     pub const Base = union(enum) { none, rest, value: Expr };
+};
+
+pub const Unroll = struct {
+    /// Counts the unrolled loops of the body.
+    index: u32,
+    pat: Pat,
+    domain: Expr,
+    body: Expr,
+    /// Everything `pat` and `body` own lies between these two in each column.
+    first: Mark,
+    last: Mark,
+    pub const Mark = struct { expr: u32, pat: u32, local: u32 };
+    pub fn holds(x: *const Unroll, e: Expr) bool {
+        return @backingInt(e) >= x.first.expr and @backingInt(e) < x.last.expr;
+    }
 };
 
 pub const MatchSource = enum { match, for_, question, await_, assign };
@@ -231,6 +255,8 @@ pub const Body = struct {
     extra: []const u32,
     params: []const Pat,
     value: Expr,
+    /// How many `inline_for` there are.
+    unrolled: u32 = 0,
 
     pub fn list(self: *const Body, r: anytype) []const @TypeOf(r).Item {
         return switch (@TypeOf(r).Item) {

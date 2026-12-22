@@ -8,6 +8,7 @@ const t = @import("../typed.zig");
 const calls = @import("calls.zig");
 const ops = @import("ops.zig");
 const pattern = @import("pattern.zig").pattern;
+const comptime_check = @import("../../ext/comptime/check.zig");
 const A = std.mem.Allocator;
 const T = ty.Term;
 const E = h.Expr;
@@ -27,6 +28,7 @@ pub fn checkCached(a: A, ts: ty.Types, q: anytype, b: *const h.Body, edition: id
     var c = try initContext(a, ts, q, b, edition, cache);
     c.run() catch |err| {
         if (err != error.Reported or c.failure == null) return err;
+        comptime_check.blame(&c);
     };
     if (c.failure) |f| return rejected(a, f);
     return columns(&c);
@@ -283,6 +285,7 @@ pub fn Context(comptime Q: type) type {
                 for (@constCast(cl.captures)) |*cap| cap.ty = try c.finish(cap.ty);
             }
             try ops.validate(c);
+            try comptime_check.contained(c);
         }
         pub fn written(c: *C, id: h.TyNode, on: @FieldType(t.Typed.Annotation, "on")) !T {
             const i = @backingInt(id);
@@ -445,6 +448,7 @@ pub fn Context(comptime Q: type) type {
                     }
                     return error.UnknownLoop;
                 },
+                .inline_for => |x| return comptime_check.loop(c, e, x),
                 .continue_ => return .never,
                 .return_ => |x| {
                     if (c.nesting != 0 and c.lambda.scope == null) return error.ReturnFromConst;

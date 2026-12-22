@@ -53,12 +53,6 @@ pub fn value(c: *lower.Context, dest: ty.Ty, r: g.Rvalue) !?V {
             const src = try c.operandType(x.value);
             const from = kind(src);
             if (from == null and to == null) return null;
-            if (x.kind == .transmute) {
-                const width = if (from) |f| f.byteWidth() * 8 else (try lower.Integer.of(c.ts, src)).bits;
-                const size = if (to) |f| f.byteWidth() * 8 else (try lower.Integer.of(c.ts, dest)).bits;
-                if (width != size) return error.TransmuteSizeMismatch;
-                return try bits(c.b, try c.operand(x.value), to orelse .u64);
-            }
             const b = c.b;
             if (x.kind == .int_to_float and to != null and lower.wide(src)) return try fromWide(b, try c.pair(x.value), src == ty.Ty.prim(.i128), to.?);
             const v = try c.operand(x.value);

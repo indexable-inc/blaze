@@ -30,6 +30,7 @@ Future agents inherit your tools, not your effort. Spend now so that they do not
 | `tools/land.sh "Title" body.md` | merge main in, gate, PR, merge |
 | `zig build ladder -- DIR --rung=R` (in `compiler/`) | score the front end over real crates and group failures; unoptimised (20 s to build, whole library in 15 s), so use it after every edit |
 | `export PATH=<checkout>/tools/bin:$PATH` | `zig` that queues heavy builds machine-wide: four test builds (`HEAVY=n`), three `ladder` builds, one optimised build (`-Doptimize`) at a time |
+| `tools/join.sh BRANCH...` | merge branches one at a time, all tests after each; one that breaks a test is left out and named |
 | `tools/round.sh OUT` | one scoring round over all merged branches: every stage, library + top 300 (`ALL=1`: 5,000), regressions, blockers with places |
 | `tools/zig-reach.sh [ROOT.zig..]` | Zig files no program or suite imports |
 | `tools/ci.sh [branch\|run\|job] [regex]` | CI state; clean log tail of each failed job, or lines matching regex |
@@ -52,7 +53,7 @@ Future agents inherit your tools, not your effort. Spend now so that they do not
 - Done = a real command uses it and the old path is deleted.
 - Bug → why did the design allow it? Fix there: type > lint/simulation > test > written rule.
 - Workers = the harness's own subagents (Agent tool, default model). Never launch another agent CLI from a shell.
-- Parallel = rounds. Workers only write: each owns its files, reads the failure lists, fixes causes, runs `zig build check` and one filtered test, commits. One coordinator merges every branch, runs `tools/round.sh OUT` (build once, score everything once), lands, hands `OUT` back. Workers never score everything, run the gate or the full suite: N workers doing that is N times the CPU for one answer.
+- Parallel = rounds. Workers only write: each owns its files, reads the failure lists, fixes causes, runs `zig build check` and one filtered test, commits. One coordinator joins the branches with `tools/join.sh`, runs `tools/round.sh OUT` (build once, score everything once), lands, hands `OUT` back. Workers never score everything, run the gate or the full suite: N workers doing that is N times the CPU for one answer.
 - Warm checkouts `/tmp/blaze-slot-1`..`8`: one worker each, own `.zig-cache`. Merge at least hourly; branches that agree alone still break each other's tests.
 - One fix per branch. Land: `tools/land.sh "Title" body.md` (merge main in, full gate, PR, admin squash). Never push `main`.
 - Not yours → no `git stash`, no deleting unread.

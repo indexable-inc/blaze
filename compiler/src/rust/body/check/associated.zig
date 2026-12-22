@@ -84,6 +84,7 @@ fn possibleHead(c: anytype, env: T, tr: Def, self: T) !bool {
     if (key == .any) {
         if (comptime @hasField(@TypeOf(c.q.*), "db")) {
             if (c.ts.tag(self) == .param) {
+                if (try c.table.loops.inside(c.ts, self)) return true;
                 var blanket = c.q.db.index.blanketImpls(tr);
                 if (blanket.next() != null) return true;
                 var buf: [2048]u8 = undefined;
@@ -529,7 +530,7 @@ pub fn explicit(c: anytype, e: Expr, def: Def, args: T, syntax: *const hir.Path.
                     if (expected.isLocal()) return error.InferredConstArgumentType;
                     const v = try constant(c, d, expected);
                     if (c.ts.tag(v) != .ct_unevaluated) break :blk v;
-                    break :blk try @import("../../types/solve/constant.zig").literal(c.q, v, c.ts) orelse v;
+                    break :blk try @import("../../types/solve/constant.zig").value(c.q, v, c.ts) orelse v;
                 },
             }
         };
@@ -582,7 +583,7 @@ test "rust.body method forwarding through fields" {
         .{ "struct P;impl P{fn read(&self)->u8{0}} struct W;impl D for W{type T=P;} fn g(x:W)->u8{x.read()}", null },
         .{ "struct P;impl P{fn read(&self)->u8{0}} struct W;fn g(x:W)->u8{x.read()}", .no_method },
         .{ "trait A<V>{type E;fn make(x:V)->Self::E;} fn g<V,U:A<V>>(x:V)->U::E{U::make(x)}", null },
-        .{ "trait A<V>{type E;fn make(x:V)->Self::E;} fn g<V,U:A<V>>(x:V)->u8{U::make(x)}", .projection_mismatch },
+        .{ "trait A<V>{type E;fn make(x:V)->Self::E;} fn g<V,U:A<V>>(x:V)->u8{U::make(x)}", .mismatched_types },
         .{ "trait A{fn pick(self,v:Self)->Self;} impl A for u8{fn pick(self,v:u8)->u8{v}} impl A for u32{fn pick(self,v:u32)->u32{v}} fn g(v:u8)->u8{let x=1;x.pick(v)}", null },
         .{ "trait A{fn pick(self,v:Self)->Self;} impl A for f32{fn pick(self,v:f32)->f32{v}} fn g(v:f32){let x=1.0;let _=x.pick(v);}", null },
         .{ "trait A{fn pick(self,v:Self)->Self;} impl A for f32{fn pick(self,v:f32)->f32{v}} fn g(v:u8)->u8{let x=1;x.pick(v)}", .no_method },
@@ -591,8 +592,8 @@ test "rust.body method forwarding through fields" {
         .{ "struct X; trait A{fn hit(&self);} trait B{fn hit(&self);} impl A for X{fn hit(&self){}} impl B for X{fn hit(&self){}} fn g(x:X){x.hit()}", .ambiguous_method },
         .{ "trait A{fn f(self)->usize where Self:S;} struct W<I>{it:I} impl<I:A> A for W<I>{fn f(self)->usize{self.it.f()}}", null },
         .{ "trait A{type X;fn f(self)->Self::X;} fn g<T:A>(x:T)->T::X{x.f()}", null },
-        .{ "trait A{type X;fn f(self)->Self::X;} fn g<T:A>(x:T)->u8{x.f()}", .projection_mismatch },
-        .{ "trait A{type X;fn f(self)->Self::X;} fn g<T:A,U:A>(x:T)->U::X{x.f()}", .projection_mismatch },
+        .{ "trait A{type X;fn f(self)->Self::X;} fn g<T:A>(x:T)->u8{x.f()}", .mismatched_types },
+        .{ "trait A{type X;fn f(self)->Self::X;} fn g<T:A,U:A>(x:T)->U::X{x.f()}", .mismatched_types },
         .{ "trait A{type X;fn f(self)->Self::X;} fn g<T:A<X=u8>>(x:T)->u8{x.f()}", null },
         .{ "trait A{type X;fn f(self)->Self::X;} fn g<T:A>(x:T){let _=x.f();}", null },
         .{ "mod m{pub trait B{fn b(self);} pub trait A:B{}} fn g<T:m::A>(x:T){x.b()}", null },
@@ -636,7 +637,7 @@ test "rust.body method forwarding through fields" {
         .{ rhs ++ "fn g(x:&M,y:&u8){<M as E>::e(x,y)}", .mismatched_types },
         .{ rhs ++ "fn g(x:&M,y:&u8){E::e(x,y)}", null },
         .{ kind ++ "fn g<X>(x:&X)-><X as K>::Q{a(x)}", null },
-        .{ kind ++ "fn g<X,Y>(x:&X)-><Y as K>::Q{a(x)}", .projection_mismatch },
+        .{ kind ++ "fn g<X,Y>(x:&X)-><Y as K>::Q{a(x)}", .mismatched_types },
         .{ qualified ++ "impl m::A for Q {fn f(&self)->u8{self.0.f()}}", null },
         .{ qualified ++ "fn g(x:Q)->u8{x.0.f()}", .no_method },
         .{ "struct P; struct Q(P); trait A{fn f(&self);} impl A for Q{fn f(&self){self.0.f()}}", .no_method },
