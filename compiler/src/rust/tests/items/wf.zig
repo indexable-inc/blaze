@@ -54,6 +54,8 @@ test "rust.items a lifetime of a binder that its result names is one that its in
         .{ "type C=for<'a> fn()->Ty<'a>;", "E0581" },
         .{ "type C=for<'a> fn(Ty<'a>)->&'a u8;", "E0581" },
         .{ "fn f(x:&dyn for<'a> N<u8,O=&'a u8>){}", "E0582" },
+        .{ "fn f(x:&dyn N<u8,O=u8,O=u8>){}", "E0719" },
+        .{ "fn f<T:N<u8,O=u8,O=u8>>(x:impl N<u8,O=u8,O=u8>){}", null },
         .{ "fn f(x:&dyn for<'a> N<&'a u8,O=&'a u8>){}", null },
         .{ "fn f(x:&dyn for<'a> Up<&'a u8>){} trait Up<Y>:N<u8,O=Y>{}", "E0582" },
         .{ "fn f(x:&dyn for<'a> Up<&'a u8>){} trait Mid<Y>:N<u8,O=Y>{} trait Up<Y>:Mid<Y>{}", "E0582" },

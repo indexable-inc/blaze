@@ -226,13 +226,9 @@ pub const Table = struct {
     pub fn define(t: *Table, scope: Def, ns: Ns, name: Symbol, def: Def, vis: Vis) !void {
         if (name == t.underscore or name == .empty) return;
         const key: Key = .{ .scope = scope, .name = name, .ns = ns };
-        if (if (t.slots.get(key)) |slot| t.candidate(slot, none) else null) |i| {
-            const old = t.candidates.items[i].binding.?;
-            if (old.def != def) {
-                try t.faults.append(t.a, .{ .place = .{ .buffer = @fromBackingInt(0), .node = .none }, .token = @fromBackingInt(0), .code = .duplicate, .text = t.symbols.get(name) });
-                return;
-            }
-        }
+        // Also when it is the same one: `extern crate std;` twice.
+        if (t.slots.get(key)) |slot| if (t.candidate(slot, none) != null)
+            return t.faults.append(t.a, .{ .place = .{ .buffer = @fromBackingInt(0), .node = .none }, .token = @fromBackingInt(0), .code = .duplicate, .text = t.symbols.get(name) });
         try t.offer(key, none, .{ .def = def, .vis = vis });
     }
 
@@ -301,7 +297,7 @@ pub const Table = struct {
         return entry.value_ptr.*;
     }
 
-    /// The binding that wins among candidates, in any order. A glob's are weak.
+    /// The binding that wins among candidates, in any order. A glob's are weak, and two of those may be one item.
     const Best = struct {
         binding: ?Binding = null,
         weak: bool = true,
@@ -312,7 +308,7 @@ pub const Table = struct {
             if (best.binding == null or best.weak != c.glob) {
                 best.binding = b;
                 best.weak = c.glob;
-            } else if (best.binding.?.def != b.def or best.binding.?.primitive != b.primitive) {
+            } else if (!best.weak or best.binding.?.def != b.def or best.binding.?.primitive != b.primitive) {
                 best.binding.?.problem = if (best.weak) .ambiguous else .duplicate;
             } else if (t.wider(b.vis, best.binding.?.vis)) best.binding.?.vis = b.vis;
         }
@@ -638,18 +634,29 @@ pub const Table = struct {
         t.a = undefined;
     }
 
+    /// Whether `id` names what an item or an import before it has named: the first of two is no mistake.
+    fn follows(t: *const Table, key: Key, id: u32) bool {
+        const at = t.slots.get(key) orelse return false;
+        if (t.candidate(at, id) == null) return false;
+        var i = t.chains.items[at].first;
+        while (i != none) : (i = t.candidates.items[i].next) {
+            const c = t.candidates.items[i];
+            if (!c.glob and c.binding != null and (c.id == none or c.id < id)) return true;
+        }
+        return false;
+    }
+
     pub fn finish(t: *Table) !void {
         try t.solve();
-        for (t.uses.items) |p| {
+        for (t.uses.items, 0..) |p, id| {
             const u = p.use;
             var issue = p.problem;
             if (!u.glob and u.path.len != 0) {
                 const name = u.alias orelse u.path[u.path.len - 1];
                 for (spaces) |ns| {
                     const key: Key = .{ .scope = u.scope, .ns = ns, .name = name };
-                    if (t.winner(key)) |b| {
-                        if (b.problem == .duplicate) issue = .duplicate;
-                    }
+                    const b = t.winner(key) orelse continue;
+                    if (b.problem == .duplicate and t.follows(key, @intCast(id))) issue = .duplicate;
                 }
             }
             if (issue) |code| try t.faults.append(t.a, .{ .place = u.place, .token = u.token, .code = code, .text = if (u.path.len == 0) "empty import" else t.symbols.get(u.path[u.path.len - 1]) });
