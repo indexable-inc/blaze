@@ -2011,6 +2011,18 @@ test "rust.flow nested combinators cost one proof each" {
     });
 }
 
+test "rust.flow uses of one closed function pointer type share its lifetimes" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(i:usize)->fn(&u8)->&u8{static T:[fn(&u8)->&u8;4]=[g,h,g,h]; T[i]} fn g(x:&u8)->&u8{x} fn h(x:&u8)->&u8{let _=x; x}", 0 },
+    });
+}
+
+test "rust.flow a constant in a constant of an impl has the bounds of the impl" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<L:T0,R:T0>()->&'static <Ex<L::Pa,R::Pa> as P>::V{<Ex<L,R> as T0>::V} struct Ex<L,R>{l:L,r:R} trait P{type V:'static;} impl<L:P,R:P> P for Ex<L,R>{type V=Ex<&'static L::V,&'static R::V>;} trait T0{type Pa:P; const V:&'static <Self::Pa as P>::V;} impl<L:T0,R:T0> T0 for Ex<L,R>{type Pa=Ex<L::Pa,R::Pa>; const V:&'static <Self::Pa as P>::V=&const{Ex{l:L::V,r:R::V}};}", 0 },
+    });
+}
+
 test "rust.flow a borrowed constant lives forever" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f()->&'static [i32] {const S:&[i32]=&[1,-2]; S}", 0 },
