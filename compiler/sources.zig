@@ -17,6 +17,7 @@ const Entry = struct {
 };
 const entries = [_]Entry{
     .{ .name = "library", .writer = "project/library.zig", .apart = &.{ "codegen/aarch64/module.zig", "codegen/aarch64/function.zig", "codegen/x86_64.zig", "codegen/executable.zig", "codegen/jit.zig", "ir/opt/", "tier0/", "deploy/", "ladder/", "know/", "cli/", "main.zig" } },
+    .{ .name = "verdicts", .writer = "project/verdicts.zig", .apart = &.{ "codegen/aarch64/module.zig", "codegen/aarch64/function.zig", "codegen/x86_64.zig", "codegen/executable.zig", "codegen/jit.zig", "ir/opt/", "tier0/", "deploy/", "ladder/", "know/", "cli/", "main.zig" } },
     .{ .name = "arm64", .writer = "rust/mono/native.zig", .apart = &.{ "rust/mono/mod.zig", "rust/types/", "rust/items/", "project/", "tier0/", "deploy/", "ladder/", "know/", "cli/", "main.zig" } },
 };
 

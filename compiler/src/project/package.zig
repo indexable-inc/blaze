@@ -108,12 +108,12 @@ pub const Package = struct {
         return names.without(a, built);
     }
 
-    /// Every crate of the plan, in build order. `known`, by unit, says which need no check.
-    pub fn crates(p: *const Package, a: A, known: ?[]const bool) ![]const check.Root {
+    /// Every crate of the plan, in build order.
+    pub fn crates(p: *const Package, a: A) ![]const check.Root {
         var out: std.ArrayList(check.Root) = .empty;
         for (p.plan.built, 0..) |c, i| if (c) |crate| {
             const why = if (p.plan.units[i].build_script) |script| (if (script < p.plan.why.len) p.plan.why[script] else "") else "";
-            try out.append(a, .{ .crate = crate, .whole = !p.plan.missingOutput(i), .why = why, .known = if (known) |k| k[i] else false });
+            try out.append(a, .{ .crate = crate, .whole = !p.plan.missingOutput(i), .why = why });
         };
         return out.items;
     }
