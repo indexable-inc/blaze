@@ -1,0 +1,196 @@
+//! The native module stores signed 32-bit displacements from method slots.
+//! The evaluator keeps vtable provenance separate from integer metadata.
+const std = @import("std");
+const ty = @import("../types/ty.zig");
+const g = @import("../flow/graph.zig");
+const lower = @import("lower.zig");
+const calls = lower.calls;
+const eval = @import("eval.zig");
+const mem = @import("memory.zig");
+const ssa = @import("../../ir/ssa/mod.zig");
+const places = @import("places.zig");
+const slices = @import("slices.zig");
+const A = std.mem.Allocator;
+const Key = struct { source: ty.Ty, interface: ty.Ty };
+pub const Method = struct { interface: ty.Ty, index: u32, signature: ty.Sig };
+pub const Table = struct { offset: u32, entries: []const ty.Ty, key: Key };
+pub const Registry = struct {
+    methods: std.AutoHashMapUnmanaged(ty.Ty, Method) = .empty,
+    interfaces: std.AutoHashMapUnmanaged(ty.Ty, []const ty.Ty) = .empty,
+    tables: std.AutoHashMapUnmanaged(Key, Table) = .empty,
+
+    pub fn deinit(self: *Registry, a: A) void {
+        self.methods.deinit(a);
+        self.interfaces.deinit(a);
+        self.tables.deinit(a);
+    }
+
+    pub fn bind(self: *Registry, a: A, ts: ty.Types, module: *ssa.Module, instances: *const calls.Instances, concrete: ty.Ty, interface: ty.Ty, slots: []const ty.Ty, entries: []const ty.Ty) !void {
+        if (ts.tag(interface) != .dynamic or entries.len == 0 or entries.len != slots.len or entries.len > std.math.maxInt(u30)) return error.InvalidVtable;
+        const key: Key = .{ .source = concrete, .interface = interface };
+        if (self.tables.contains(key)) return error.DuplicateVtable;
+        if (self.interfaces.get(interface)) |previous| {
+            if (!std.mem.eql(ty.Ty, previous, slots)) return error.InvalidVtableSlot;
+        }
+        const ids = try a.alloc(ssa.FnId, entries.len);
+        defer a.free(ids);
+        for (entries, ids) |item, *id| {
+            const instance = instances.get(item) orelse return error.GapInstance;
+            if (instance.id >= module.functions.items.len or ts.tag(item) != .fn_def or ts.tag(instance.signature) != .sig) return error.InvalidVtable;
+            const sig = ts.get(instance.signature).sig;
+            const types = ts.items(sig.tys);
+            for (types) |arg| if (arg.sort != .ty) return error.InvalidVtableSignature;
+            if (sig.flags.variadic or sig.abi != .empty or types.len < 2 or try places.pointee(ts, types[0].term()) != concrete) return error.InvalidVtableSignature;
+            id.* = instance.id;
+        }
+        for (slots, 0..) |name, index| {
+            const m = self.methods.get(name) orelse return error.GapVtableMethod;
+            if (m.interface != interface or m.index != index) return error.InvalidVtableSlot;
+            if (m.index >= entries.len or ts.tag(m.signature) != .sig) return error.InvalidVtableSlot;
+            const declaration = ts.get(m.signature).sig;
+            const signature = instances.get(entries[m.index]).?.signature;
+            const actual = ts.items(ts.get(signature).sig.tys);
+            const expected = ts.items(declaration.tys);
+            for (expected) |arg| if (arg.sort != .ty) return error.InvalidVtableSignature;
+            if (declaration.flags.variadic or declaration.abi != .empty or actual.len != expected.len or try places.pointee(ts, expected[0].term()) != interface) return error.InvalidVtableSignature;
+            for (actual[1..], expected[1..]) |x, y| if (!std.meta.eql(x, y)) return error.InvalidVtableSignature;
+        }
+        try self.tables.ensureUnusedCapacity(a, 1);
+        try self.interfaces.ensureUnusedCapacity(a, 1);
+        const offset = try module.addVtable(a, ids);
+        module.rodata_alignment = @max(module.rodata_alignment, 4);
+        self.interfaces.putAssumeCapacity(interface, slots);
+        self.tables.putAssumeCapacity(key, .{ .key = key, .offset = offset, .entries = entries });
+    }
+};
+
+pub fn table(reg: ?*const Registry, source: ty.Ty, interface: ty.Ty) !Table {
+    const r = reg orelse return error.GapVtable;
+    return r.tables.get(.{ .source = source, .interface = interface }) orelse error.GapVtable;
+}
+pub fn method(reg: ?*const Registry, item: ty.Ty) !?Method {
+    const r = reg orelse return null;
+    const m = r.methods.get(item) orelse return null;
+    const slots = r.interfaces.get(m.interface) orelse return error.GapVtable;
+    if (m.index >= slots.len or slots[m.index] != item) return error.InvalidVtableSlot;
+    return m;
+}
+
+pub fn target(c: *lower.Context, m: Method, args: []const g.Operand) !ssa.ValueId {
+    if (args.len == 0 or m.index > std.math.maxInt(u30)) return error.InvalidVtableSlot;
+    const receiver = try slices.source(c, args[0]);
+    if (try places.pointee(c.ts, receiver.t) != m.interface) return error.InvalidVtableReceiver;
+    const b = c.b;
+    const entry = try b.add(try c.read(receiver.id + 1), try b.constU64(m.index * 4));
+    const offset = try b.load32(entry, 0);
+    const delta = try (lower.Integer{ .bits = 32, .signed = true }).extend(b, offset);
+    return b.add(entry, delta);
+}
+
+pub const Loaded = struct {
+    registry: ?*const Registry,
+    addresses: std.AutoHashMapUnmanaged(u32, mem.Pointer) = .empty,
+    tables: std.AutoHashMapUnmanaged(u32, Table) = .empty,
+    pub fn deinit(self: *Loaded, a: A) void {
+        self.addresses.deinit(a);
+        self.tables.deinit(a);
+    }
+    pub fn metadata(self: *Loaded, frame: *eval.Frame, source: ty.Ty, interface: ty.Ty) !mem.Pointer {
+        const t = try table(self.registry, source, interface);
+        const entry = try self.addresses.getOrPut(frame.a, t.offset);
+        if (!entry.found_existing) {
+            const ptr = try frame.mem.alloc(frame.a, 0, 4);
+            try frame.mem.freeze(ptr);
+            try self.tables.put(frame.a, ptr.id, t);
+            entry.value_ptr.* = ptr;
+        }
+        return entry.value_ptr.*;
+    }
+    pub fn resolve(self: *Loaded, frame: *eval.Frame, m: Method, args: []const g.Operand) !struct { item: ty.Ty, receiver: eval.Slot } {
+        if (args.len == 0) return error.InvalidVtableReceiver;
+        const src = try frame.pointerOperand(args[0]);
+        if (try places.pointee(frame.ts, src.t) != m.interface) return error.InvalidVtableReceiver;
+        const ptr = try frame.mem.readPointer(src.address, 8);
+        const meta = try frame.mem.readPointer(try frame.mem.offset(src.address, 8), 8);
+        const t = self.tables.get(meta.id) orelse return error.InvalidVtable;
+        if (meta.offset != 0 or t.key.interface != m.interface or m.index >= t.entries.len) return error.InvalidVtableSlot;
+        try frame.consume(args[0], src);
+        return .{ .item = t.entries[m.index], .receiver = .{ .address = ptr, .t = t.key.source } };
+    }
+};
+
+test "rust.code virtual methods select signed relative entries and preserve receiver identity" {
+    const native = @import("native_test.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const global = try a.create(ty.Global);
+    try global.init(a);
+    defer global.deinit();
+    const ts: ty.Types = .{ .global = global };
+    const word = ty.Ty.prim(.u64);
+    const interface = try ts.make(.{ .dynamic = .{ .regions = 0, .preds = .no_args, .region = .re_erased } });
+    const ptr = try ts.make(.{ .ref = .{ .ty = word, .region = .re_erased, .mutability = .not } });
+    const object = try ts.make(.{ .ref = .{ .ty = interface, .region = .re_erased, .mutability = .not } });
+    const concrete_sig = try ts.make(.{ .sig = .{ .abi = .empty, .flags = .{}, .tys = try ts.list(&.{ .of(.ty, ptr), .of(.ty, word), .of(.ty, word) }) } });
+    const abstract_sig = try ts.make(.{ .sig = .{ .abi = .empty, .flags = .{}, .tys = try ts.list(&.{ .of(.ty, object), .of(.ty, word), .of(.ty, word) }) } });
+    var registry: Registry = .{};
+    var module: ssa.Module = .{};
+    var instances: calls.Instances = .{};
+    var bodies: eval.Bodies = .{};
+    var methods: [2]ty.Ty = undefined;
+    var impls: [2]ty.Ty = undefined;
+    var functions: [2]g.Body = undefined;
+    for (0..2) |i| {
+        methods[i] = try ts.make(.{ .fn_def = .{ .def = .fromRaw(@intCast(i + 1)), .args = .no_args } });
+        impls[i] = try ts.make(.{ .fn_def = .{ .def = .fromRaw(@intCast(i + 3)), .args = .no_args } });
+        try registry.methods.put(a, methods[i], .{ .interface = interface, .index = @intCast(i), .signature = abstract_sig });
+        const f = &functions[i];
+        f.* = try native.parse(a, if (i == 0) "2 u64 u64 u64; 0 sub 1 2; ret" else "2 u64 u64 u64; 0 add 1 2; ret");
+        const args = try a.dupe(g.LocalInfo, f.locals);
+        f.locals = args;
+        args[1].ty = ptr;
+        const stmt = try a.dupe(g.Statement, f.statements);
+        f.statements = stmt;
+        stmt[0].assign.value.binary.lhs.copy.path.len = 1;
+        f.projections = &.{.deref};
+        const id = try module.addFunction(a, try lower.lower(a, ts, f));
+        try instances.put(a, impls[i], .{ .id = id, .signature = concrete_sig });
+        try bodies.put(a, impls[i], f);
+    }
+    try registry.bind(a, ts, &module, &instances, word, interface, &methods, &impls);
+    var caller = try native.parse(a, "2 u64 u64 u64 u64 u64 u64; 3 copy 1; 4 copy 3; 5 copy 4; goto 1; ret");
+    const locals = try a.dupe(g.LocalInfo, caller.locals);
+    caller.locals = locals;
+    locals[3].ty = ptr;
+    locals[4].ty = object;
+    locals[5].ty = object;
+    const stmts = try a.dupe(g.Statement, caller.statements);
+    caller.statements = stmts;
+    stmts[0].assign.value = .{ .ref = .{ .kind = .shared, .region = .erased, .place = .of(@fromBackingInt(1)) } };
+    stmts[1].assign.value = .{ .cast = .{ .kind = .unsize, .value = .{ .copy = .of(@fromBackingInt(3)) }, .ty = object } };
+    caller.projections = &.{.deref};
+    stmts[2].assign.value = .{ .ref = .{ .kind = .shared, .region = .erased, .place = .{ .local = @fromBackingInt(4), .path = .{ .len = 1 } } } };
+    const blocks = try a.dupe(g.BlockInfo, caller.blocks);
+    caller.blocks = blocks;
+    caller.operands = &.{ .{ .copy = .of(@fromBackingInt(5)) }, .{ .copy = .of(@fromBackingInt(2)) } };
+    var random = std.Random.DefaultPrng.init(199);
+    const rng = random.random();
+    var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer scratch.deinit();
+    for (methods, 0..) |m, i| {
+        blocks[0].terminator = .{ .call = .{ .callee = .{ .constant = .{ .ty = m, .value = .zero_sized } }, .dest = .of(.ret), .args = .{ .len = 2 }, .target = @fromBackingInt(1), .unwind = .unreachable_ } };
+        const id = try module.addFunction(a, try lower.lowerWith(a, ts, &caller, .{ .vtables = &registry }));
+        var code = try native.publish(a, &module);
+        defer code.deinit();
+        const run = try code.getFn(*const fn (u64, u64) callconv(.c) u64, id);
+        for (0..2048) |_| {
+            defer _ = scratch.reset(.retain_capacity);
+            const x = rng.int(u64);
+            const y = rng.int(u64);
+            const expected = try eval.program(scratch.allocator(), ts, &caller, &.{ x, y }, &bodies, 100, .{ .vtables = &registry });
+            try std.testing.expectEqual(@as(u128, if (i == 0) x -% y else x +% y), expected);
+            try std.testing.expectEqual(expected, @as(u128, run(x, y)));
+        }
+    }
+}

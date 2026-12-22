@@ -181,7 +181,7 @@ pub fn For(comptime Config: type) type {
                 const i: u32 = @intCast(idx);
                 uses.ends[i] = if (op.producesValue() and op != .stack_alloc) i else 0;
 
-                if (live.slowClobber(op)) return null;
+                if (op == .argument_area or live.slowClobber(op)) return null;
                 switch (op.operands()) {
                     .none => if (op == .stack_alloc) {
                         locs[i] = try stackObject(&local_bytes, lhs[i], rhs[i]);
@@ -292,7 +292,14 @@ pub fn For(comptime Config: type) type {
             if (func.param_count > max_params or (mode.isSfi() and func.param_count > arg_regs.len)) return error.TooManyCallArgs;
             var outgoing_bytes: u32 = 0;
             var has_calls = false;
+            var has_area = false;
             for (0..n_insts) |i| {
+                if (ops[i] == .argument_area) {
+                    if (mode.isSfi() or func.insts.items(.aux)[i] > 1) return error.UnsupportedOp;
+                    if (lhss[i] > std.math.maxInt(u24)) return error.FrameTooLarge;
+                    has_area = true;
+                    if (func.insts.items(.aux)[i] == @backingInt(ssa.Area.outgoing)) outgoing_bytes = @max(outgoing_bytes, alignUp(lhss[i], 16));
+                }
                 if (ops[i] == .call or ops[i] == .call_indirect) {
                     has_calls = true;
                     const argc = func.callArgsOf(i).len;
@@ -327,7 +334,7 @@ pub fn For(comptime Config: type) type {
                         locs[i] = .{ .tag = .remat, .val = i };
                         continue;
                     }
-                    if (!ops[i].producesValue() or ops[i] == .stack_alloc) continue;
+                    if (!ops[i].producesValue() or ops[i] == .argument_area or ops[i] == .stack_alloc) continue;
                     const cur_start = if (params) 0 else iv_start[i];
 
                     var allowed: [native_regs.len]u5 = undefined;
@@ -418,7 +425,13 @@ pub fn For(comptime Config: type) type {
                 }
             }
 
-            return finish(mode, callee_pool, used_callee_mask, has_calls, outgoing_bytes, local_bytes, spill_count, locs, use_count, single_user, iv_end);
+            const result = try finish(mode, callee_pool, used_callee_mask, has_calls, outgoing_bytes, local_bytes, spill_count, locs, use_count, single_user, iv_end);
+            if (has_area) for (ops, 0..) |op, i| {
+                if (op != .argument_area) continue;
+                const incoming = func.insts.items(.aux)[i] == @backingInt(ssa.Area.incoming);
+                locs[i] = .{ .tag = .stack_obj, .val = if (incoming) result.frame_size else 0 };
+            };
+            return result;
         }
 
         fn finish(mode: CodegenMode, callee_pool: []const u5, used_callee_mask: u32, has_calls: bool, outgoing_bytes: u32, local_bytes: u32, spill_count: u32, locs: []Loc, use_count: []u32, single_user: []u32, iv_end: []u32) CodegenError!Allocation {

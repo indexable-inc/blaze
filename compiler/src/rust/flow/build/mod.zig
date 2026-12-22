@@ -206,7 +206,7 @@ const Builder = struct {
                 try s.assertion(.{ .copy = valid }, true, .{ .bounds = .{ .index = at, .len = len } }, o);
                 return s.project(root, .{ .index = index.local });
             },
-            .lit, .binary, .assign, .assign_op, .assign_pat, .borrow, .cast, .call, .method, .if_, .let_, .match, .loop, .block, .const_block, .break_, .continue_, .return_, .become_, .yield_, .closure, .tuple, .array, .repeat, .struct_, .offset_of, .format, .asm_, .use_temp, .err => return error.GapTemporaryPlace,
+            .lit, .binary, .assign, .assign_op, .assign_pat, .borrow, .cast, .call, .method, .if_, .let_, .match, .loop, .block, .const_block, .break_, .continue_, .return_, .become_, .yield_, .closure, .tuple, .array, .repeat, .struct_, .offset_of, .format, .asm_, .use_temp, .pin_mut, .task_context, .err => return error.GapTemporaryPlace,
         }
     }
 
@@ -549,6 +549,7 @@ const Builder = struct {
             .format => return error.GapFormat,
             .offset_of => return error.GapOffset,
             .use_temp => return error.GapExtendedLifetime,
+            .pin_mut, .task_context => return error.GapCoroutineContext,
             .err => return error.GapErrorExpression,
         }
     }

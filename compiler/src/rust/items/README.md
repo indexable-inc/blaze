@@ -16,17 +16,42 @@ output shapes, constness and safety. It excludes external binders and aliases.
 The rate covers the query table, item answers and index on the generated
 declarations. It does not measure name resolution, parsing or whole-library speed.
 
+## Real roots
+
+For the pinned workspace, pass the aggregate last so both rungs use its plan.
+
+```sh
+zig build ladder -Doptimize=ReleaseFast -- --rung=items "$library"/{core,alloc,std} --failures
+zig build ladder -Doptimize=ReleaseFast -- --rung=items "$library/sysroot" "$subset" --unlocked
+```
+
+For a subset, use a directory with the first 300 rows of the corpus
+`top5000.tsv` and symlinks to its `src` and `index`. Item diagnostics group by
+definition and syntax kind. Missing registry sources include the package
+selected by the planner when available. Answers count completed queries.
+An incomplete index or failed checks still prevent crate completion.
+
 ## Ownership
 
 * Pass immutable crates and their definition counts in crate-id order to
   `Database(Names).init`. Use the session's symbol and type interners with
   thread-safe backing allocators.
+* To share a sysroot, set `session.base` to its indexed database. The
+  exact crate pointers in that database must prefix the new plan. Keep the
+  base alive. Only definition locations and impl buckets cross the boundary.
 * Create one worker per concurrent lane. Its arena and the name tables must
   outlive all users of the answers. Set `worker.current` for crate-relative
   `traitsInScope` calls. Collect faults from every lane, including the one
   that first computed a failed answer.
+* Set `worker.query_scratch` to a reclaiming allocator for body checks and
+  method comparisons. Query results still live in the worker arena.
+* Build the index before asking for inferred closure signatures. The first
+  request checks the owner and caches all sibling closures together.
 * Call `buildIndex` once before sharing the index. Run orphan, coherence and
-  well-formedness checks separately. Failed headers prevent index publication.
+  well-formedness checks separately. Failed arguments remain candidates.
+  `buildIndex` returns `error.Reported` after publication if headers lack
+  a trait or inherent receiver key. Inspect `db.index.unplaced.items` before
+  treating absence as proof that no implementation exists.
 * After workers join, `cache.Record.freeze` exports queried answers as words,
   with a per-definition offset table in topic order. Struct fields follow
   declaration order. Slices start with a length, unions with a tag and optional

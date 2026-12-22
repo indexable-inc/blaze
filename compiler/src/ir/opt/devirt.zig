@@ -60,7 +60,7 @@ pub fn promote(a: Allocator, m: *ssa.Module, id: usize, speculate: bool) !u32 {
         const target = domain.target orelse continue;
         if (target >= m.functions.items.len) continue;
         const callee = &m.functions.items[target];
-        const args = f.callArgsOf(i);
+        const args = f.physicalArgs(i);
         if (callee.param_count != args.len or callee.ret_type != f.insts.items(.ty)[i]) continue;
         for (args, 0..) |arg, j| {
             if (arg >= f.insts.len or f.insts.items(.ty)[arg] != callee.param_types[j]) break;

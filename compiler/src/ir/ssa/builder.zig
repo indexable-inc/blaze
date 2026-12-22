@@ -343,6 +343,20 @@ pub const SsaBuilder = struct {
         return self.emitBody(.{ .op = .fsqrt, .ty = self.floatType(lhs), .lhs = self.resolve(lhs) });
     }
 
+    pub fn reinterpret(self: *SsaBuilder, value: ValueId, to: IrType) !ValueId {
+        return self.emitBody(.{ .op = .reinterpret, .ty = to, .lhs = self.resolve(value) });
+    }
+
+    pub fn convertFloat(self: *SsaBuilder, value: ValueId, to: IrType, signed: bool) !ValueId {
+        const v = self.resolve(value);
+        const from = self.insts.items(.ty)[v];
+        if (from == to) return v;
+        const op: Op = if (from.isFloat())
+            (if (to.isFloat()) .float_resize else if (signed) .f64_to_i64 else .f64_to_u64)
+        else if (signed) .i64_to_f64 else .u64_to_f64;
+        return self.emitBody(.{ .op = op, .ty = to, .lhs = v });
+    }
+
     pub fn u64ToF64(self: *SsaBuilder, lhs: ValueId) !ValueId {
         return self.emitBody(.{ .op = .u64_to_f64, .ty = .u64, .lhs = self.resolve(lhs) });
     }
@@ -367,6 +381,11 @@ pub const SsaBuilder = struct {
             .rhs = self.resolve(true_val),
             .aux = self.resolve(false_val),
         });
+    }
+
+    pub fn argumentArea(self: *SsaBuilder, area: ssa.Area, size: u32) !ValueId {
+        self.flushPendingStores();
+        return self.emitBody(.{ .op = .argument_area, .ty = .ptr, .lhs = size, .aux = @backingInt(area) });
     }
 
     pub fn stackAlloc(self: *SsaBuilder, size_bytes: u32, alignment: u32) !ValueId {
@@ -556,10 +575,26 @@ pub const SsaBuilder = struct {
     }
 
     pub fn invoke(self: *SsaBuilder, callee: ssa.Callee, sig: ssa.Signature, args: []const ValueId) !ValueId {
-        if (sig.params.len != args.len) return error.CallArity;
+        const first: usize = @intFromBool(sig.result.isPair());
+        if (sig.params.len + first != args.len) return error.CallArity;
+        if (first != 0) {
+            if (args[0] >= self.insts.len) return error.InvalidPairSlot;
+            const slot = self.insts.get(args[0]);
+            if (slot.op != .stack_alloc or slot.lhs < 16) return error.InvalidPairSlot;
+        }
         if (args.len > MAX_PARAMS) return error.TooManyCallArgs;
-        for (args, sig.params) |arg, expected| {
+        for (args[first..], sig.params) |arg, expected| {
             if (arg >= self.insts.len or expected == .void or self.insts.items(.ty)[self.resolve(arg)] != expected) return error.CallArgumentType;
+        }
+        if (sig.variadic) {
+            const fnptr = switch (callee) {
+                .direct => |id| try self.fnPtr(id),
+                .indirect => |ptr| ptr,
+            };
+            if (fnptr >= self.insts.len) return error.InvalidCallee;
+            const t = self.insts.items(.ty)[self.resolve(fnptr)];
+            if (t != .ptr and t != .u64) return error.InvalidCallee;
+            return self.callIndirect(try self.reinterpret(fnptr, .variadic_ptr), sig.result, args);
         }
         return switch (callee) {
             .direct => |id| self.call(id, sig.result, args),

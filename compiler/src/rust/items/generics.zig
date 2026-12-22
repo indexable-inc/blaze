@@ -43,12 +43,17 @@ pub fn generics(q: anytype, d: Def) E!G {
         },
         else => {},
     };
+    const elided = if (q.kind(d) == .impl) try implRegions(q, d) else 0;
+    count += elided;
     if (count == 0) return g;
-    var uses: Uses = .{};
+    var uses: Uses(@TypeOf(q)) = .{ .worker = q, .owner = d };
     defer uses.spill.deinit(q.a);
     if (fun and lifetimes != 0) try uses.classify(q, d, lifetimes);
     const params = try q.a.alloc(G.Param, count);
-    var len: usize = 0;
+    // An impl has no signature binder. Each elision instead introduces
+    // a distinct early parameter, owned by the impl before its children.
+    @memset(params[0..elided], .{ .name = .empty, .def = d, .sort = .region, .synthetic = true });
+    var len: usize = elided;
     if (has_self) {
         params[0] = .{ .name = try q.symbol("Self"), .def = d, .sort = .ty };
         len = 1;
@@ -176,113 +181,195 @@ const Use = struct {
     }
 };
 
-const Position = enum { input, output, predicate };
-const Uses = struct {
-    small: [8]struct { name: ids.Symbol, value: Use } = undefined,
-    len: usize = 0,
-    spill: std.AutoHashMapUnmanaged(ids.Symbol, Use) = .empty,
-    text: []const ids.Symbol = undefined,
-    t: *const tree.Tree = undefined,
+pub fn implSelfRegions(q: anytype, d: Def) u32 {
+    var uses: Uses(@TypeOf(q)) = .{ .worker = q, .owner = d, .text = q.source(d).tokens.text, .t = &q.source(d).tree };
+    uses.walk(q.node(d).item_impl.self, .header);
+    return uses.elided;
+}
 
-    fn get(self: *Uses, name: ids.Symbol) ?*Use {
-        for (self.small[0..self.len]) |*slot| if (slot.name == name) return &slot.value;
-        return self.spill.getPtr(name);
-    }
+fn implRegions(q: anytype, d: Def) E!u32 {
+    var uses: Uses(@TypeOf(q)) = .{ .worker = q, .owner = d, .text = q.source(d).tokens.text, .t = &q.source(d).tree };
+    const header = q.node(d).item_impl;
+    uses.walk(header.self, .header);
+    uses.walk(header.trait, .header);
+    if (uses.elided > 1 << 21) return q.fail(d, "impl lifetime count");
+    return uses.elided;
+}
 
-    fn mark(self: *Uses, tok: tree.Token, pos: Position) void {
-        const value = self.get(self.text[@backingInt(tok)]) orelse return;
-        switch (pos) {
-            .input => value.input = true,
-            .output => value.output = true,
-            .predicate => value.predicate = true,
+const Position = enum { input, output, predicate, header };
+fn Uses(comptime Q: type) type {
+    return struct {
+        const Self = @This();
+        worker: Q,
+        owner: Def,
+        elided: u32 = 0,
+        small: [8]struct { name: ids.Symbol, value: Use } = undefined,
+        len: usize = 0,
+        spill: std.AutoHashMapUnmanaged(ids.Symbol, Use) = .empty,
+        text: []const ids.Symbol = undefined,
+        t: *const tree.Tree = undefined,
+
+        fn get(self: *Self, name: ids.Symbol) ?*Use {
+            for (self.small[0..self.len]) |*slot| if (slot.name == name) return &slot.value;
+            return self.spill.getPtr(name);
         }
-    }
 
-    fn classify(self: *Uses, q: anytype, d: Def, count: u32) E!void {
-        self.text = q.source(d).tokens.text;
-        self.t = &q.source(d).tree;
-        if (count > self.small.len) try self.spill.ensureTotalCapacity(q.a, count);
-        for (q.children(d)) |child| {
-            if (q.kind(child) != .param_lifetime) continue;
-            const name = q.name(child);
-            if (self.get(name) != null) return q.fail(child, "E0403");
-            if (count > self.small.len) self.spill.putAssumeCapacity(name, .{}) else {
-                self.small[self.len] = .{ .name = name, .value = .{} };
-                self.len += 1;
+        fn mark(self: *Self, tok: tree.Token, pos: Position) void {
+            if (pos == .header) {
+                if (self.text[@backingInt(tok)] == @import("../symbols.zig").known("'_")) self.elided +|= 1;
+                return;
+            }
+            const value = self.get(self.text[@backingInt(tok)]) orelse return;
+            switch (pos) {
+                .input => value.input = true,
+                .output => value.output = true,
+                .predicate => value.predicate = true,
+                .header => return,
             }
         }
-        const f = q.node(d).item_fn;
-        self.walk(f.generics, .predicate);
-        self.list(f.params, .input);
-        self.walk(f.ret, .output);
-    }
 
-    fn list(self: *Uses, nodes: tree.List, pos: Position) void {
-        for (self.t.list(nodes)) |n| self.walk(n, pos);
-    }
-
-    fn walk(self: *Uses, n: tree.Index, pos: Position) void {
-        if (n == .none) return;
-        switch (self.t.get(n)) {
-            .generics => |x| {
-                self.list(x.params, pos);
-                self.list(x.where_, pos);
-            },
-            .param_lifetime => |x| {
-                if (x.bounds.len != 0) self.mark(x.name, pos);
-                self.list(x.bounds, pos);
-            },
-            .param_type => |x| self.list(x.bounds, pos),
-            .param_const => |x| self.walk(x.ty, pos),
-            .where_bound => |x| {
-                self.walk(x.ty, pos);
-                self.list(x.bounds, pos);
-            },
-            .where_outlives => |x| {
-                self.mark(x.lifetime, pos);
-                self.list(x.bounds, pos);
-            },
-            .bound_outlives => |x| self.mark(x.lifetime, pos),
-            .bound_trait => |x| self.walk(x.path, pos),
-            .bound_use => |x| self.list(x.args, pos),
-            .lifetime => self.mark(self.t.token(n), pos),
-            .param => |x| self.walk(x.ty, pos),
-            inline .param_self, .ty_ref => |x| {
-                if (x.lifetime.unwrap()) |tok| self.mark(tok, pos);
-                self.walk(x.ty, pos);
-            },
-            inline .ty_unsafe_binder, .ty_pattern, .ty_ptr, .ty_paren => |x| self.walk(x.ty, pos),
-            inline .ty_array, .ty_slice => |x| self.walk(x.elem, pos),
-            .ty_tuple => |x| self.list(x.elems, pos),
-            .ty_dyn => |x| self.list(x.bounds, pos),
-            .ty_impl => |x| self.list(x.bounds, if (pos == .input) .predicate else pos),
-            .ty_path => |x| self.walk(x.path, pos),
-            .path => |x| {
-                // A projection in an input type cannot constrain its arguments.
-                if (pos == .input and x.qself != .none) return;
-                self.walk(x.qself, pos);
-                const segments = self.t.list(x.segments);
-                if (pos == .input and segments.len != 0) self.walk(segments[segments.len - 1], pos) else self.list(x.segments, pos);
-            },
-            .segment => |x| self.walk(x.args, pos),
-            .angle_args => |x| self.list(x.args, pos),
-            .assoc_eq => |x| {
-                self.walk(x.args, pos);
-                self.walk(x.value, pos);
-            },
-            .assoc_bound => |x| {
-                self.walk(x.args, pos);
-                self.list(x.bounds, pos);
-            },
-            .paren_args => |x| {
-                self.list(x.inputs, pos);
-                self.walk(x.output, pos);
-            },
-            .ty_fn => |x| {
-                self.list(x.params, pos);
-                self.walk(x.ret, pos);
-            },
-            else => {},
+        fn classify(self: *Self, q: anytype, d: Def, count: u32) E!void {
+            self.text = q.source(d).tokens.text;
+            self.t = &q.source(d).tree;
+            if (count > self.small.len) try self.spill.ensureTotalCapacity(q.a, count);
+            for (q.children(d)) |child| {
+                if (q.kind(child) != .param_lifetime) continue;
+                const name = q.name(child);
+                if (self.get(name) != null) return q.fail(child, "E0403");
+                if (count > self.small.len) self.spill.putAssumeCapacity(name, .{}) else {
+                    self.small[self.len] = .{ .name = name, .value = .{} };
+                    self.len += 1;
+                }
+            }
+            const f = q.node(d).item_fn;
+            self.walk(f.generics, .predicate);
+            self.list(f.params, .input);
+            self.walk(f.ret, .output);
         }
-    }
-};
+
+        fn list(self: *Self, nodes: tree.List, pos: Position) void {
+            for (self.t.list(nodes)) |n| self.walk(n, pos);
+        }
+
+        // Path elision supplies every lifetime or none. Read only the declared
+        // prefix to avoid a query cycle through the target's type defaults.
+        fn omitted(self: *Self, n: tree.Index, segments: []const tree.Index) void {
+            const r = self.worker.path(self.owner, n) orelse return;
+            if (r.res != .def or r.unresolved >= segments.len) return;
+            const target = r.res.def;
+            switch (self.worker.kind(target)) {
+                .struct_, .union_, .enum_, .type_alias, .trait, .trait_alias, .assoc_type => {},
+                else => return,
+            }
+            const seg = segments[segments.len - r.unresolved - 1];
+            const args = self.t.as(.segment, seg).args;
+            if (args != .none) {
+                if (self.t.tag(args) != .angle_args) return;
+                const supplied = self.t.list(self.t.as(.angle_args, args).args);
+                if (supplied.len != 0 and self.t.tag(supplied[0]) == .lifetime) return;
+            }
+            for (self.worker.children(target)) |child| {
+                if (self.worker.kind(child) != .param_lifetime) break;
+                self.elided +|= 1;
+            }
+        }
+
+        fn walk(self: *Self, n: tree.Index, pos: Position) void {
+            if (n == .none) return;
+            switch (self.t.get(n)) {
+                .generics => |x| {
+                    self.list(x.params, pos);
+                    self.list(x.where_, pos);
+                },
+                .param_lifetime => |x| {
+                    if (x.bounds.len != 0) self.mark(x.name, pos);
+                    self.list(x.bounds, pos);
+                },
+                .param_type => |x| self.list(x.bounds, pos),
+                .param_const => |x| self.walk(x.ty, pos),
+                .where_bound => |x| {
+                    self.walk(x.ty, pos);
+                    self.list(x.bounds, pos);
+                },
+                .where_outlives => |x| {
+                    self.mark(x.lifetime, pos);
+                    self.list(x.bounds, pos);
+                },
+                .bound_outlives => |x| self.mark(x.lifetime, pos),
+                .bound_trait => |x| self.walk(x.path, pos),
+                .bound_use => |x| self.list(x.args, pos),
+                .lifetime => self.mark(self.t.token(n), pos),
+                .param => |x| self.walk(x.ty, pos),
+                inline .param_self, .ty_ref => |x| {
+                    if (x.lifetime.unwrap()) |tok| self.mark(tok, pos) else if (pos == .header) {
+                        self.elided +|= 1;
+                    }
+                    self.walk(x.ty, pos);
+                },
+                inline .ty_unsafe_binder, .ty_pattern, .ty_ptr, .ty_paren => |x| self.walk(x.ty, pos),
+                inline .ty_array, .ty_slice => |x| self.walk(x.elem, pos),
+                .ty_tuple => |x| self.list(x.elems, pos),
+                .ty_dyn => |x| self.list(x.bounds, pos),
+                .ty_impl => |x| self.list(x.bounds, if (pos == .input) .predicate else pos),
+                .ty_path => |x| self.walk(x.path, pos),
+                .path => |x| {
+                    // A projection in an input type cannot constrain its arguments.
+                    if (pos == .input and x.qself != .none) return;
+                    self.walk(x.qself, pos);
+                    const segments = self.t.list(x.segments);
+                    if (pos == .header) self.omitted(n, segments);
+                    if (pos == .input and segments.len != 0) self.walk(segments[segments.len - 1], pos) else self.list(x.segments, pos);
+                },
+                .segment => |x| self.walk(x.args, pos),
+                .angle_args => |x| self.list(x.args, pos),
+                .assoc_eq => |x| {
+                    self.walk(x.args, pos);
+                    self.walk(x.value, pos);
+                },
+                .assoc_bound => |x| {
+                    self.walk(x.args, pos);
+                    self.list(x.bounds, pos);
+                },
+                .paren_args => |x| {
+                    if (pos == .header) return;
+                    self.list(x.inputs, pos);
+                    self.walk(x.output, pos);
+                },
+                .ty_fn => |x| {
+                    if (pos == .header) return;
+                    self.list(x.params, pos);
+                    self.walk(x.ret, pos);
+                },
+                else => {},
+            }
+        }
+    };
+}
+
+test "rust.items omitted lifetime slots in nested impl paths" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const fixture = @import("fixture.zig");
+    const symbols = try a.create(@import("../symbols.zig").Symbols);
+    try symbols.init(a);
+    const global = try a.create(ty.Global);
+    try global.init(a);
+    const crate = try fixture.parse(a, symbols,
+        \\trait A<T> {}
+        \\struct S<'a, 'b, T>(&'a T, &'b T);
+        \\impl A<S<u8>> for S<&u8> {}
+    );
+    var db = try @import("mod.zig").Database(fixture.Crate).init(a, symbols, global, &.{&crate}, &.{crate.count()}, 1);
+    var q = db.worker(a, 0);
+    const d = crate.first(.impl);
+    const g = try q.generics(d);
+    try std.testing.expectEqual(5, g.count());
+    const header = try q.impl(d);
+    const self = q.types.items(q.types.get(header.self).adt.args);
+    const tr = q.types.items(header.trait.?.args)[1].term();
+    const args = q.types.items(q.types.get(tr).adt.args);
+    try std.testing.expectEqual(0, q.types.get(self[0].term()).re_param.index);
+    try std.testing.expectEqual(2, q.types.get(q.types.get(self[2].term()).ref.region).re_param.index);
+    try std.testing.expectEqual(4, q.types.get(args[1].term()).re_param.index);
+}

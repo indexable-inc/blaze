@@ -35,6 +35,8 @@ pub const Tokens = struct {
         edition: ids.Edition,
         /// No space before the next punctuation token.
         joint: bool = false,
+        /// Invisible group required during matching but transparent in parsed output.
+        forward_only: bool = false,
     };
 
     pub fn context(self: *const Tokens, token: u32) ids.Context {

@@ -70,6 +70,7 @@ const rust = @import("../rust/mod.zig");
 const inputs = @import("body_inputs.zig");
 const pool = @import("../fast/work_pool.zig");
 const Str = []const u8;
+const Cache = @import("../rust/types/solve/root.zig").Cache;
 const DB = rust.items.Database(rust.names.Crate);
 const Example = struct { path: Str = "", line: u32 = 0, text: Str = "", lines: u32 = 0, calls: bool = true };
 const Group = struct {
@@ -78,7 +79,9 @@ const Group = struct {
     crates: usize = 0,
     sole: usize = 0,
     fn replace(g: *Group, x: Example) bool {
-        return x.text.len != 0 and (g.example.text.len == 0 or x.text.len < g.example.text.len);
+        if (x.text.len == 0) return false;
+        if ((g.example.line == 0) != (x.line == 0)) return x.line != 0;
+        return g.example.text.len == 0 or x.text.len < g.example.text.len;
     }
 };
 const Groups = std.StringArrayHashMapUnmanaged(Group);
@@ -98,14 +101,47 @@ const Result = struct {
         if (g.replace(x)) g.example = .{ .path = try a.dupe(u8, x.path), .line = x.line, .text = try a.dupe(u8, x.text[0..@min(180, x.text.len)]) };
     }
 
+    // A duplicated language item cannot be chosen by input order. Keep the
+    // crate incomplete and let unrelated bodies use unambiguous identities.
+    fn langInputs(r: *Result, a: A, keep: A, crates: []const *const rust.names.Crate) ![]const *const rust.names.Crate {
+        var counts = std.EnumArray(rust.query.LangItem, u32).initFill(0);
+        var duplicates = false;
+        for (crates) |c| for (c.langItems()) |item| {
+            const key = std.meta.stringToEnum(rust.query.LangItem, c.text(item.name)) orelse continue;
+            const n = counts.getPtr(key);
+            n.* += 1;
+            if (n.* == 2) {
+                duplicates = true;
+                const p = c.row(item.def).place;
+                const src = c.sources()[@backingInt(p.buffer)];
+                try r.note(keep, "duplicate language item", .{ .path = if (src.from == .file) src.from.file else c.options.file, .text = c.text(item.name) });
+            }
+        };
+        if (!duplicates) return crates;
+        const views = try a.dupe(*const rust.names.Crate, crates);
+        for (views) |*slot| {
+            const c = slot.*;
+            if (c.langItems().len == 0) continue;
+            const view = try a.create(rust.names.Crate);
+            view.* = c.*;
+            view.langs = .empty;
+            for (c.langItems()) |item| {
+                if (std.meta.stringToEnum(rust.query.LangItem, c.text(item.name))) |key| if (counts.get(key) > 1) continue;
+                try view.langs.append(a, item);
+            }
+            slot.* = view;
+        }
+        return views;
+    }
+
     fn measure(r: *Result, lanes: []Lane, team: ?*pool.WorkPool, io: std.Io, pkg: inputs.Package, unlocked: bool) !void {
         const l = &lanes[0];
         const a = l.arena.allocator();
         const keep = l.keep.allocator();
-        const symbols = try a.create(Symbols);
+        const symbols = if (pkg.libraries.len != 0) pkg.libraries[0].symbols else try a.create(Symbols);
         const shared = if (team != null) std.heap.smp_allocator else a;
-        try symbols.init(shared);
-        defer if (team != null) symbols.deinit();
+        if (pkg.libraries.len == 0) try symbols.init(shared);
+        defer if (team != null and pkg.libraries.len == 0) symbols.deinit();
         const input = try inputs.load(a, io, pkg, symbols, unlocked);
         const root = input.root;
         if (input.incomplete) |reason| try r.note(keep, reason, .{});
@@ -150,19 +186,27 @@ const Result = struct {
         const global = try a.create(ty.Global);
         try global.init(shared);
         defer if (team != null) global.deinit();
-        var db = try DB.init(a, symbols, global, input.crates, sizes, @intCast(lanes.len));
+        const crates = try r.langInputs(a, keep, input.crates);
+        var db = try DB.init(a, symbols, global, crates, sizes, @intCast(lanes.len));
         var q = db.worker(a, 0);
         q.current = root.options.id;
         q.buildIndex() catch |err| switch (err) {
             error.OutOfMemory => return err,
             error.Cycle, error.Reported => try r.note(keep, "incomplete impl index", .{}),
         };
+        for (q.faults.items) |f| {
+            const p = q.row(f.def).place;
+            const src = q.src(f.def, p);
+            const name = symbols.get(q.name(f.def));
+            try r.note(keep, f.reason, .{ .path = if (src.from == .file) src.from.file else pkg.root, .text = if (name.len == 0) @tagName(q.kind(f.def)) else name });
+        }
         const workers = try a.alloc(DB.Worker, lanes.len);
         for (workers, 0..) |*worker, i| {
             worker.* = db.worker(lanes[i].arena.allocator(), @intCast(i));
             worker.current = root.options.id;
         }
-        const tasks: Tasks = .{ .root = root, .global = global, .workers = workers, .lanes = lanes, .defs = functions.items, .out = try a.alloc(Outcome, functions.items.len) };
+        var cache: Cache = .{};
+        const tasks: Tasks = .{ .cache = &cache, .root = root, .global = global, .workers = workers, .lanes = lanes, .defs = functions.items, .out = try a.alloc(Outcome, functions.items.len) };
         if (team) |pool_| pool_.parallelForSteal(tasks.out.len, &tasks, Tasks.work) else {
             for (tasks.out, 0..) |*dest, i| dest.* = tasks.compute(i, 0);
         }
@@ -175,7 +219,7 @@ const Result = struct {
                 .ok => |ns| ns,
                 .oom => return error.OutOfMemory,
                 .fault => |reason| {
-                    try r.note(keep, reason, x);
+                    try r.note(keep, reason, if (x.line != 0) x else try excerpt(root, p, x));
                     continue;
                 },
             };
@@ -211,6 +255,7 @@ const Result = struct {
 };
 const Outcome = union(enum) { ok: u64, fault: Str, oom };
 const Tasks = struct {
+    cache: *Cache,
     root: *const rust.names.Crate,
     global: *ty.Global,
     workers: []DB.Worker,
@@ -226,7 +271,7 @@ const Tasks = struct {
         _ = l.scratch.reset(.{ .retain_with_limit = 1 << 20 });
         const before = q.faults.items.len;
         const start = now();
-        const result = one(l.scratch.allocator(), .{ .global = tasks.global, .local = &l.local }, q, tasks.root, tasks.defs[i]) catch |err| {
+        const result = one(l.scratch.allocator(), .{ .global = tasks.global, .local = &l.local }, q, tasks.root, tasks.defs[i], tasks.cache) catch |err| {
             if (err == error.OutOfMemory) return .oom;
             return .{ .fault = if (q.faults.items.len > before) q.faults.items[before].reason else @errorName(err) };
         };
@@ -235,9 +280,33 @@ const Tasks = struct {
     }
 };
 
-fn one(a: A, ts: ty.Types, q: *DB.Worker, root: *const rust.names.Crate, d: rust.ids.Def) !rust.typed.Typed {
+fn one(a: A, ts: ty.Types, q: *DB.Worker, root: *const rust.names.Crate, d: rust.ids.Def, cache: *Cache) !rust.typed.Typed {
     const b = try body.lower(a, root, d, root.symbols);
-    return body.check(a, ts, q, &b, root.options.edition);
+    return body.checkCached(a, ts, q, &b, root.options.edition, cache);
+}
+
+// Expanded bodies have no source-byte throughput. Report the outer call site
+// without counting the invocation once per generated definition.
+fn excerpt(c: *const rust.names.Crate, place: defs.Place, fallback: Example) !Example {
+    var p = place;
+    for (0..256) |_| {
+        const i = @backingInt(p.buffer);
+        const src = &c.sources()[i];
+        if (src.from == .call) {
+            p = src.from.call;
+            continue;
+        }
+        const starts = src.tokens.starts orelse return fallback;
+        const bytes = c.data.items[i].src;
+        const token = @backingInt(src.tree.token(p.node));
+        if (token >= starts.len or starts[token] >= bytes.len) return fallback;
+        const at = starts[token];
+        const line = bytes[at..@min(bytes.len, @as(usize, at) + 180)];
+        const text = std.mem.trim(u8, line[0 .. std.mem.indexOfScalar(u8, line, '\n') orelse line.len], " \t\r");
+        if (text.len == 0) return fallback;
+        return .{ .path = src.from.file, .text = text };
+    }
+    return error.ExpansionTraceDepth;
 }
 
 fn example(a: A, c: *const rust.names.Crate, indexes: []?[]Index, p: defs.Place) !Example {
@@ -250,6 +319,7 @@ fn example(a: A, c: *const rust.names.Crate, indexes: []?[]Index, p: defs.Place)
     const tr = &src.tree;
     const first = @backingInt(tr.token(p.node));
     const open = @backingInt(tr.token(tr.as(.item_fn, p.node).body));
+    if (first > open or open >= pos.len) return .{};
     const close = pos[open].close;
     if (close <= open) return .{};
     const starts = src.tokens.starts.?;
@@ -280,8 +350,11 @@ const Batch = struct {
 };
 
 pub fn run(a: A, io: std.Io, roots: []const Str, opts: ladder.Options, w: *std.Io.Writer) !u8 {
-    if (opts.all_files or opts.names_root != null or opts.oracle) return error.BodiesRequirePackageRoots;
-    const packages = try inputs.collect(a, io, roots);
+    if (opts.all_files or opts.oracle) return error.BodiesRequirePackageRoots;
+    const shared = if (opts.names_root != null) try a.create(Symbols) else null;
+    if (shared) |symbols| try symbols.init(std.heap.smp_allocator);
+    defer if (shared) |symbols| symbols.deinit();
+    const packages = if (opts.names_root) |base| try inputs.withLibraries(a, io, roots, base, shared.?) else try inputs.collect(a, io, roots);
     if (packages.len == 0) return error.EmptyCorpus;
     const lease = try pool.acquirePool(io, opts.jobs);
     defer lease.release();

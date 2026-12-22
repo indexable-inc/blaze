@@ -19,6 +19,7 @@ pub const Session = struct {
     libraries: []const *const Crate,
     crates: std.ArrayList(*const Crate) = .empty,
     global: ?*Global = null,
+    base: ?*const Database = null,
 
     pub fn init(a: A, libraries: []const *const Crate) !Session {
         const symbols = if (libraries.len != 0) libraries[0].symbols else blk: {
@@ -66,7 +67,6 @@ pub const Session = struct {
     pub fn queries(s: *Session, lanes: u32) !Database {
         const counts = try s.a.alloc(usize, s.crates.items.len);
         for (s.crates.items, counts) |c, *count| {
-            if (c.faults().len != 0 or c.total != c.resolved) return error.IncompleteNames;
             count.* = c.rows.len;
         }
         if (s.global == null) {
@@ -74,7 +74,7 @@ pub const Session = struct {
             try g.init(s.a);
             s.global = g;
         }
-        return Database.init(s.a, s.symbols, s.global.?, s.crates.items, counts, lanes);
+        return Database.initWithBase(s.a, s.symbols, s.global.?, s.crates.items, counts, lanes, s.base);
     }
 
     pub const Plan = struct {
@@ -146,8 +146,8 @@ test "rust.session plans host macros, skips unrelated targets and shares item qu
     const a = arena.allocator();
     const Fixture = struct {
         fn read(_: A, file: Str) !Str {
-            if (std.mem.eql(u8, file, "input")) return "pub struct Marker;";
-            if (std.mem.eql(u8, file, "host")) return "#[cfg(proc_macro)] pub fn build(x: dep::Marker) {}";
+            if (std.mem.eql(u8, file, "input")) return "#![blaze::arbitrary_ints] pub struct Marker; fn broken(_: Missing) {} extern \"Rust\" { #[lang=\"copy\"] fn hook(); } extern \"Rust\" { #[lang=\"copy\"] fn again(); } impl u24 {}";
+            if (std.mem.eql(u8, file, "host")) return "#[cfg(proc_macro)] pub fn build(x: dep::Marker) { let _ = [0; 2]; } mod u8 {} macro_rules! ident { ($t:ty)=>{$t} } fn typed(_:ident!(u8)) {}";
             return error.FileNotFound;
         }
         fn unit(name: Str) Unit {
@@ -161,15 +161,60 @@ test "rust.session plans host macros, skips unrelated targets and shares item qu
     var p = try Session.Plan.init(a, &units, 2);
     var s = try Session.init(a, &.{});
     const dep = (try p.next(&s, Fixture.read)).?;
+    var prefix = try s.queries(1);
+    var previous = prefix.worker(a, 0);
+    try previous.buildIndex();
+    s.base = &prefix;
     const root = (try p.next(&s, Fixture.read)).?;
     try t.expect(try p.next(&s, Fixture.read) == null);
-    try t.expectEqual(2, root.rows.len);
+    try t.expectEqual(6, root.rows.len);
     var db = try s.queries(1);
     var q = db.worker(a, 0);
-    for (db.definitions) |d| try q.answer(d);
+    try t.expect(dep.faults().len != 0);
+    try t.expect(q.lang(.copy) == null);
+    try q.buildIndex();
+    const candidates = q.inherentImpls(.{ .arbitrary_int = .{ .signed = false, .bits = 24 } });
+    try t.expectEqual(1, candidates.len);
+    try t.expectError(error.Reported, q.impl(candidates[0]));
+    try t.expectEqual(0, q.inherentImpls(.{ .arbitrary_int = .{ .signed = true, .bits = 24 } }).len);
+    try t.expectError(error.Reported, q.answer(dep.children(dep.table.root)[1]));
+    try q.answer(root.children(root.table.root)[0]);
+    try q.answer(root.children(root.table.root)[3]);
+    const len = root.children(root.children(root.table.root)[0])[0];
+    try t.expectEqual(@import("types/ty.zig").Term.prim(.usize), try q.typeOf(len));
     const sig = try q.signature(root.children(root.table.root)[0]);
     const input = q.types.items(q.types.get(sig.sig).sig.tys)[0].term();
     try t.expectEqual(dep.children(dep.table.root)[0], q.types.get(input).adt.def);
     units[2].dependencies = &.{.{ .extern_name = "cycle", .unit = 2 }};
     try t.expectError(error.InvalidBuildOrder, Session.Plan.init(a, &units, 2));
+}
+
+test "rust.session sibling closures share an inferred parent signature table" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var s = try Session.init(a, &.{});
+    const fixture = struct {
+        fn read(_: A, _: Str) !Str {
+            return "fn run(y:i32)->i32 { let a=|x:i32| x+y; let b=|x:i32| x+1; b(a(2)) }";
+        }
+    };
+    const cr = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .name = "client", .file = "file", .read = fixture.read, .edition = .rust2021 });
+    const owner = cr.children(cr.table.root)[0];
+    const defs = cr.children(owner);
+    try t.expectEqual(2, defs.len);
+    var db = try s.queries(1);
+    var q = db.worker(a, 0);
+    q.query_scratch = t.allocator;
+    try t.expectError(error.Reported, q.signature(defs[0]));
+    try q.buildIndex();
+    for (defs, 0..) |d, i| {
+        const sig = try q.signature(d);
+        const types = q.types.items(q.types.get(sig.sig).sig.tys);
+        try t.expectEqual(2, types.len);
+        for (types) |arg| try t.expectEqual(@import("types/ty.zig").Term.prim(.i32), arg.term());
+        try t.expectEqual(1 - i, q.types.items((try q.callable(d)).captures).len);
+    }
+    try t.expectEqual((try q.closures(owner)).ptr, (try q.closures(owner)).ptr);
 }

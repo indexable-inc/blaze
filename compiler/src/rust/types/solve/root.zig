@@ -89,6 +89,9 @@ pub fn Solver(comptime Q: type) type {
         env: Term,
         stack: [96]Frame = undefined,
         depth: usize = 0,
+        // Branching searches can exhaust work long before exhausting stack.
+        goal_limit: usize = 8192,
+        remaining: usize = 0,
         cycles: usize = 0,
         pub fn init(q: Q, table: *infer.Table, cache: *Cache, env: Term) Self {
             return .{ .ts = table.ts, .q = q, .table = table, .cache = cache, .env = env };
@@ -107,7 +110,9 @@ pub fn Solver(comptime Q: type) type {
             const global = !g.isLocal() and !s.env.isLocal();
             const k = (1 << 62) | (@as(u64, @backingInt(s.env)) << 30) | @backingInt(g);
             if (global and s.cache.slot(k).load(.monotonic) == k) return yes;
-            if (s.depth == s.stack.len) return overflow(g);
+            if (s.depth == 0) s.remaining = s.goal_limit;
+            if (s.depth == s.stack.len or s.remaining == 0) return overflow(g);
+            s.remaining -= 1;
             const key = if (g.isLocal()) blk: {
                 var c: Canonical = .{ .ts = s.ts };
                 defer c.ids.deinit(s.ts.allocator());
@@ -164,6 +169,18 @@ pub fn Solver(comptime Q: type) type {
                 .const_has_type => |p| return switch (ts.get(p.value)) {
                     inline .ct_int, .ct_tree => |v| if (try eq(s.table, v.ty, p.ty)) yes else no(g),
                     .ct_infer => ambiguous,
+                    .ct_param => blk: {
+                        for (ts.items(s.env)) |entry| {
+                            const fact = ts.get(entry.term());
+                            if (fact == .const_has_type and fact.const_has_type.value == p.value)
+                                break :blk if (try eq(s.table, fact.const_has_type.ty, p.ty)) yes else no(g);
+                        }
+                        return error.ConstTypeUnavailable;
+                    },
+                    .ct_unevaluated => |v| blk: {
+                        const declared = try fold.subst(ts, try s.q.typeOf(v.def), v.args);
+                        break :blk if (try eq(s.table, declared, p.ty)) yes else no(g);
+                    },
                     else => error.ConstTypeUnavailable,
                 },
                 else => return error.UnsupportedPredicate,

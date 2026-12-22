@@ -18,6 +18,8 @@ const Context = struct {
     depth: u32 = 0,
 };
 const Snapshot = Crate.Snapshot;
+const Gate = @import("builtin/attributes.zig").Gate;
+const Guarded = struct { snapshot: Snapshot, ctx: Context, place: Place, gate: Gate };
 const Pending = struct { snapshot: Snapshot, ctx: Context, place: Place, segments: []const Symbol, global: bool };
 const Shadow = struct { name: Symbol, previous: ?Def };
 
@@ -30,6 +32,7 @@ pub fn run(c: *Crate, p: Place, items: tree.List) !void {
 
 fn settle(w: *Walk) anyerror!void {
     const c = w.c;
+    var guard_rounds: u32 = 0;
     while (true) {
         try c.table.solve();
         if (w.prelude) |at| {
@@ -52,8 +55,28 @@ fn settle(w: *Walk) anyerror!void {
             try w.expand(call, res.res.def);
             progress = true;
         }
+        if (progress) continue;
+        // Bound chains of mutually guarded declarations like recursive macro calls.
+        if (guard_rounds == 128) {
+            for (w.guarded.items) |slot| if (slot) |g| try c.fault(g.place, .recursion_limit, "cfg_accessible");
+            w.guarded.clearRetainingCapacity();
+            break;
+        }
+        guard_rounds += 1;
+        const count = w.guarded.items.len;
+        for (0..count) |i| {
+            const g = w.guarded.items[i] orelse continue;
+            if (!g.gate.ready(c)) continue;
+            w.guarded.items[i] = null;
+            const saved = c.current.parent;
+            defer c.current.parent = saved;
+            try c.reopen(g.snapshot);
+            try w.item(g.ctx, g.place);
+            progress = true;
+        }
         if (!progress) break;
     }
+    for (w.guarded.items) |slot| if (slot) |g| try g.gate.reject(c, g.place);
     for (c.builtins.checked..c.rows.len) |i| try attrs.finish(c, try Def.init(c.options.id, @intCast(i)));
     try @import("builtin.zig").attributes(c, w);
     for (w.pending.items) |opt| if (opt) |call| {
@@ -116,6 +139,7 @@ const Walk = struct {
     boundary: Def = .none,
     c: *Crate,
     prelude: ?Place = null,
+    guarded: List(?Guarded) = .empty,
     pending: List(?Pending) = .empty,
     changes: List(Shadow) = .empty,
 
@@ -166,7 +190,11 @@ const Walk = struct {
                 }
             },
         }
-        const m = try attrs.readIn(c, p, attrs_list, ctx.scope) orelse return c.inactive.put(c.a, p, {});
+        var gate: ?Gate = null;
+        const m = try attrs.readIn(c, p, attrs_list, ctx.scope, &gate) orelse {
+            if (gate) |g| return w.guarded.append(c.a, .{ .snapshot = c.current, .ctx = ctx, .place = p, .gate = g });
+            return c.inactive.put(c.a, p, {});
+        };
         for (m.places) |at| if (c.proc(at)) |tokens| {
             try w.output(ctx, at, tokens);
             const tr = c.ast(at.buffer);
@@ -207,7 +235,7 @@ const Walk = struct {
                 if (path.segments.len == 0) return c.fault(p, .syntax, "empty macro path");
                 const seg = c.segments(.{ .buffer = p.buffer, .node = x.path }, try c.a.alloc(Symbol, path.segments.len));
                 const call: Pending = .{ .snapshot = c.current, .ctx = ctx, .place = p, .segments = seg, .global = path.global == .yes };
-                if (seg.len == 1 and !call.global) if (w.lookup(seg[0])) |d| return w.expand(call, d);
+                if (seg.len == 1 and !call.global and !isOpaque(c, p, x.path)) if (w.lookup(seg[0])) |d| return w.expand(call, d);
                 return w.pending.append(c.a, call);
             },
             else => return c.fault(p, .gap, @tagName(node)),
@@ -366,6 +394,7 @@ fn checked(c: *Crate, d: Def, p: Place, args: tree.Range, scope: Def) !?@import(
     };
 }
 fn invoke(c: *Crate, d: Def, p: Place, args: tree.Range, scope: Def) !@import("../syntax/tokens.zig").Tokens {
+    try @import("builtin/special.zig").trace(c, p, d);
     const h = c.home(d);
     const r = c.row(d);
     const m = h.metadata.items[d.index];
@@ -374,9 +403,15 @@ fn invoke(c: *Crate, d: Def, p: Place, args: tree.Range, scope: Def) !@import(".
     if (m.builtin) |key| {
         const builtin = @import("builtin.zig");
         const name = c.text(if (key == .empty) r.name else key);
-        return builtin.expand(c, h, c.table.enclosingModule(c.scope(scope)), name, p, raw_first, raw_last);
+        return builtin.expand(c, h, scope, name, p, raw_first, raw_last);
     }
-    const normalized = try @import("tt.zig").macroInput(c.a, c.view(p.buffer), raw_first, raw_last);
+    return declarative(c, d, c.view(p.buffer), raw_first, raw_last);
+}
+
+pub fn declarative(c: *Crate, d: Def, source: tt.View, raw_first: u32, raw_last: u32) !@import("../syntax/tokens.zig").Tokens {
+    const h = c.home(d);
+    const r = c.row(d);
+    const normalized = try tt.macroInput(c.a, source, raw_first, raw_last);
     const input = normalized.view;
     const first = normalized.start;
     const last = normalized.end;
@@ -416,12 +451,46 @@ fn invoke(c: *Crate, d: Def, p: Place, args: tree.Range, scope: Def) !@import(".
     return error.NoRuleMatched;
 }
 
-fn macroPath(c: *Crate, scope: Def, p: Place, n: tree.Index, seg: []const Symbol, global: bool) ?defs.Partial {
+fn macroMark(c: *Crate, p: Place, n: tree.Index) ?Def {
     const t = c.ast(p.buffer);
     const tok = t.token(t.list(t.as(.path, n).segments)[0]);
-    const ctx = c.view(p.buffer).tokens.context(@backingInt(tok));
-    if (ctx != .root and @backingInt(ctx) <= c.contexts.items.len) {
-        const d = c.contexts.items[@backingInt(ctx) - 1];
+    return definition(c, c.view(p.buffer).tokens.context(@backingInt(tok)));
+}
+
+pub fn definition(c: *Crate, context: ids.Context) ?Def {
+    const ctx = @backingInt(context);
+    return if (ctx != 0 and ctx <= c.contexts.items.len) c.contexts.items[ctx - 1] else null;
+}
+
+fn isOpaque(c: *Crate, p: Place, n: tree.Index) bool {
+    return opaqueMark(c, macroMark(c, p, n));
+}
+
+pub fn opaqueMark(c: *Crate, site: ?Def) bool {
+    const d = site orelse return false;
+    const at = c.row(d).place;
+    const h = c.home(d);
+    return h.metadata.items[d.index].local_inner_macros or h.ast(at.buffer).tag(at.node) == .item_macro;
+}
+
+fn macroPath(c: *Crate, scope: Def, p: Place, n: tree.Index, seg: []const Symbol, global: bool) ?defs.Partial {
+    return bangPath(c, scope, macroMark(c, p, n), seg, global);
+}
+
+// local_inner_macros prefixes only template-authored, unqualified bang calls.
+pub fn bangPath(c: *Crate, scope: Def, site: ?Def, seg: []const Symbol, global: bool) ?defs.Partial {
+    if (!global and seg.len == 1) {
+        if (site) |d| {
+            const h = c.home(d);
+            if (h.metadata.items[d.index].local_inner_macros)
+                return c.table.fromRoot(scope, h.table.root, .macros, &.{ c.table.crate_kw, seg[0] });
+        }
+    }
+    return markedPath(c, scope, site, seg, global);
+}
+
+pub fn markedPath(c: *Crate, scope: Def, site: ?Def, seg: []const Symbol, global: bool) ?defs.Partial {
+    if (site) |d| {
         const h = c.home(d);
         if (seg[0] == c.table.crate_kw) return c.table.fromRoot(scope, h.table.root, .macros, seg);
         const at = h.row(d).place;
@@ -438,7 +507,7 @@ pub fn expandBody(c: *Crate, owner: Def, local: ?Def, p: Place, n: tree.Index, a
     var small: [16]Symbol = undefined;
     const seg = c.segments(path, if (q.segments.len <= small.len) &small else try c.a.alloc(Symbol, q.segments.len));
     const tokens = c.proc(p) orelse blk: {
-        var target: ?Def = if (seg.len == 1 and q.global == .no) local orelse c.textual(owner, seg[0]) else null;
+        var target: ?Def = if (seg.len == 1 and q.global == .no and !isOpaque(c, p, n)) local orelse c.textual(owner, seg[0]) else null;
         if (target == null) {
             if (macroPath(c, c.scope(owner), p, n, seg, q.global == .yes)) |r| {
                 if (r.unresolved == 0) target = r.res.def;
