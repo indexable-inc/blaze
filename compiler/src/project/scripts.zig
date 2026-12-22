@@ -10,6 +10,7 @@ const library = @import("library.zig");
 const pool = @import("../fast/work_pool.zig");
 const Prober = @import("prober.zig").Prober;
 const now = @import("../accel/platform.zig").now;
+const processor = @import("../accel/platform.zig").processor;
 const below = @import("../rust/paths.zig").below;
 const Unit = @import("../rust/package/mod.zig").Unit;
 const Io = std.Io;
@@ -378,6 +379,8 @@ pub const Live = struct {
     /// False leaves out macro crates that have no program yet and that no script calls.
     compiles_macros: bool,
     compiled: usize = 0,
+    /// Nanoseconds that compiling took, and of processor time.
+    compiling: [2]u64 = @splat(0),
     /// The pinned library's directory.
     base: S,
     workers: ?*pool.WorkPool,
@@ -486,6 +489,11 @@ pub const Live = struct {
         const a = arena.allocator();
         if (l.library == null) try l.load(l.outputs);
         const start = now();
+        const used = processor(.own) orelse 0;
+        defer {
+            l.compiling[0] += @intCast(now() - start);
+            l.compiling[1] += (processor(.own) orelse 0) - used;
+        }
         const dir = path.dirname(try store.program(a, id, .older)).?;
         try Io.Dir.cwd().createDirPath(l.io, dir);
         const stored = try expanders(a, l.published, l.own, l.base, units, needed_crates, &.{});

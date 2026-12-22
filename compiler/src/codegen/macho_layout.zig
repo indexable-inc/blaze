@@ -656,7 +656,7 @@ test "rust.code Mach-O imports name the library that holds each symbol" {
     for (&buf, "abc") |*s, c| s.* = try std.fmt.allocPrint(a, "{c}/{s}!f", .{ c, long });
     defer for (buf) |s| a.free(s);
     try t.expectError(error.TooManyLibraries, Imports.init(a, &buf, false, null, false, &.{}));
-    for ([_][]const u8{ "", "!f", "lib!", "a\x00b" }) |bad| try t.expectError(error.InvalidSymbol, Imports.init(a, &.{bad}, false, null, false, &.{}));
+    for ([_][]const u8{ "", "?", "!f", "lib!", "lib!?", "a\x00b" }) |bad| try t.expectError(error.InvalidSymbol, Imports.init(a, &.{bad}, false, null, false, &.{}));
 }
 
 test "rust.code a library import runs in the JIT and in an executable" {
@@ -670,14 +670,22 @@ test "rust.code a library import runs in the JIT and in an executable" {
     defer b.deinit();
     b.switchToBlock(try b.createBlock());
     try b.sealBlock(0);
-    try b.ret(try b.callIndirect(try b.externAddr(symbol), .u64, &.{try b.constU64(0)}));
+    // Data holds two more addresses, and zero for a weak symbol that no library has.
+    const at = try m.addGlobal(a, &@as([24]u8, @splat(0)), 8);
+    for ([_][]const u8{ "/usr/lib/libz.1.dylib!compressBound", "/usr/lib/libz.1.dylib!compressBound?", "blaze_no_such_symbol?" }, 0..) |name, i| {
+        try m.addDataPointer(a, .{ .at = at + @as(u32, @intCast(i)) * 8, .target = .{ .external = try m.internExternSym(a, name) } });
+    }
+    const slots = try b.globalAddr(at);
+    var sum = try b.callIndirect(try b.externAddr(symbol), .u64, &.{try b.constU64(0)});
+    for (0..2) |i| sum = try b.add(sum, try b.callIndirect(try b.load64(slots, @intCast(i * 8)), .u64, &.{try b.constU64(0)}));
+    try b.ret(try b.add(sum, try b.load64(slots, 16)));
     const id = try m.addFunction(a, try b.finish());
     var code = try @import("aarch64.zig").compileForTest(a, &m);
     defer code.deinit(a);
     var jit = try @import("jit.zig").JitArena.load(a, &code);
     defer jit.deinit();
     const run = try jit.getFn(*const fn () callconv(.c) u64, id);
-    try t.expectEqual(13, run());
+    try t.expectEqual(39, run());
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
@@ -688,7 +696,7 @@ test "rust.code a library import runs in the JIT and in an executable" {
     const result = try std.process.run(a, t.io, .{ .argv = &.{path} });
     defer a.free(result.stdout);
     defer a.free(result.stderr);
-    try t.expectEqual(std.process.Child.Term{ .exited = 13 }, result.term);
+    try t.expectEqual(std.process.Child.Term{ .exited = 39 }, result.term);
 }
 
 test "rust.code executables name the sections of the program" {

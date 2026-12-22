@@ -145,6 +145,8 @@ fn readData(a: Allocator, r: *std.Io.Reader, m: *types.CompiledModule) !void {
         const limit, const offset = switch (p.target) {
             .image => |offset| .{ m.words.items.len * 4, offset },
             .global => |offset| .{ m.globals.len, offset },
+            // The names come later, and are checked there.
+            .external => |sym| .{ std.math.maxInt(u32), sym },
         };
         if (@as(u64, p.at) + 8 > m.globals.len or offset > limit) return error.Corrupt;
     }
@@ -273,6 +275,7 @@ fn readBody(comptime T: type, a: Allocator, r: *std.Io.Reader, comptime mapped: 
             .global => {},
             .thread => |number| _ = out.compiled.threads.offset(number) catch return error.Corrupt,
         };
+        for (out.compiled.data_pointers) |p| if (p.target == .external and p.target.external >= symbols) return error.Corrupt;
         out.compiled.extern_syms = .fromOwnedSlice(names);
         out.compiled.global_patches = .fromOwnedSlice(globals);
         out.compiled.extern_patches = .fromOwnedSlice(externs);

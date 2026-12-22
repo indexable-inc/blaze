@@ -17,6 +17,8 @@ const graph = @import("../rust/package/mod.zig");
 const session = @import("../rust/session.zig");
 const names = @import("names.zig");
 const Queue = @import("script_queue.zig").Queue;
+const Spent = @import("script_queue.zig").Spent;
+const platform = @import("../accel/platform.zig");
 const host_program = @import("../project/host_program.zig");
 const pool = @import("../fast/work_pool.zig");
 const Prober = @import("../project/prober.zig").Prober;
@@ -35,12 +37,17 @@ const lanes = 4;
 /// What the parent tells a lane first, and what a lane answers to each task.
 const Setup = struct { home: S, tools: S, library: ?S, earlier: ?[32]u8, by: S, macros: bool };
 const Task = struct { root: S, unit: usize };
-const Done = struct { good: bool, ran: []const S, checking: []const S, refused: []const Refusal, compiled: usize, executions: usize };
+const Done = struct { good: bool, ran: []const S, checking: []const S, refused: []const Refusal, compiled: usize, executions: usize, spent: Spent };
 
 fn task(l: *Live, a: A, registry: *graph.Cache, t: Task) !Done {
     l.met.clearRetainingCapacity();
     l.ran.clearRetainingCapacity();
     const before: [2]usize = .{ l.compiled, l.cache.executions };
+    l.compiling = @splat(0);
+    const start = platform.now();
+    const own = platform.processor(.own).?;
+    const children = platform.processor(.children).?;
+    const running = l.cache.running;
     const units = try graph.plan(a, registry, t.root, .{ .use_lock = false });
     if (t.unit >= units.len) return error.InvalidScriptTask;
     const targets = try a.alloc(bool, units.len);
@@ -53,7 +60,10 @@ fn task(l: *Live, a: A, registry: *graph.Cache, t: Task) !Done {
         .build => found.outputs[t.unit] != null,
         else => found.macros[t.unit] != null and try l.at(units[t.unit]).store.macrosOf(a, found.macros[t.unit].?) != null,
     };
-    return .{ .good = good, .ran = ran[0].items, .checking = ran[1].items, .refused = l.met.items, .compiled = l.compiled - before[0], .executions = l.cache.executions - before[1] };
+    var spent: Spent = .{ .compiling = l.compiling, .running = .{ l.cache.running - running, platform.processor(.children).? - children } };
+    // A script that asks for a probe has it compiled while it runs.
+    spent.other = .{ @as(u64, @intCast(platform.now() - start)) -| (spent.compiling[0] + spent.running[0]), platform.processor(.own).? - own - spent.compiling[1] };
+    return .{ .spent = spent, .good = good, .ran = ran[0].items, .checking = ran[1].items, .refused = l.met.items, .compiled = l.compiled - before[0], .executions = l.cache.executions - before[1] };
 }
 
 /// One process of a run. It reads a `Setup` and then tasks, a line each, and answers each task with a line.

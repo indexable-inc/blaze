@@ -11,7 +11,15 @@ const A = std.mem.Allocator;
 
 /// What a lane answers. `scripts.zig` writes it.
 const Refusal = struct { id: S, script: S, err: S, detail: S };
-const Done = struct { good: bool, ran: []const S, checking: []const S, refused: []const Refusal, compiled: usize, executions: usize };
+const Done = struct { good: bool, ran: []const S, checking: []const S, refused: []const Refusal, compiled: usize, executions: usize, spent: Spent = .{} };
+
+/// Nanoseconds in the lanes, and of processor time: for scripts that of every process that was waited for.
+pub const Spent = struct {
+    compiling: [2]u64 = @splat(0),
+    running: [2]u64 = @splat(0),
+    /// Planning, reading and comparing.
+    other: [2]u64 = @splat(0),
+};
 
 const Item = struct {
     name: S,
@@ -46,6 +54,7 @@ pub const Queue = struct {
     changed: Io.Condition = .init,
     compiled: usize = 0,
     executions: usize = 0,
+    spent: Spent = .{},
     failed: ?anyerror = null,
     settled: usize = 0,
     said: u64 = 0,
@@ -186,6 +195,9 @@ pub const Queue = struct {
         q.settled += 1;
         q.compiled += done.compiled;
         q.executions += done.executions;
+        inline for (comptime std.meta.fieldNames(Spent)) |name| for (&@field(q.spent, name), @field(done.spent, name)) |*sum, n| {
+            sum.* += n;
+        };
         const before = q.ran.count();
         for ([_][]const S{ done.ran, done.checking }, [_]bool{ false, true }) |ids, checking| {
             for (ids) |id| if (!q.ran.contains(id)) try q.ran.put(q.a, try q.a.dupe(u8, id), checking);
@@ -239,6 +251,10 @@ pub const Queue = struct {
             blocked += @intFromBool(item.state == .blocked);
         }
         try q.w.print("build scripts: {d} have outputs, {d} are for checking only, {d} refused, {d} wait for a refused one; {d} compiled and {d} started now\n", .{ q.ran.count() - checking, checking, refused, blocked, q.compiled, q.executions });
+        inline for (comptime std.meta.fieldNames(Spent)) |name| {
+            const wall, const processor = @field(q.spent, name);
+            try q.w.print("{s}: {d} s in the lanes, {d} s of processor\n", .{ name, wall / std.time.ns_per_s, processor / std.time.ns_per_s });
+        }
         try q.w.print("roots: {d} of {d} have all they need, {d} not planned\n", .{ whole, q.plans.items.len, q.unplanned });
         var left = top;
         for (q.order) |i| {
