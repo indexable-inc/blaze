@@ -31,6 +31,10 @@ pub const Attrs = struct {
     macro_use: bool = false,
     macro_names: std.ArrayList(ids.Symbol) = .empty,
     macro_export: bool = false,
+    /// The crate's `#![feature(..)]`.
+    features: std.ArrayList(ids.Symbol) = .empty,
+    /// `#[stable]` ends what an unstable parent hands down.
+    stability: union(enum) { inherited, stable, unstable: ids.Symbol } = .inherited,
     local_inner_macros: bool = false,
     builtin: ?ids.Symbol = null,
 };
@@ -253,6 +257,26 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
     if (eq(name, "prelude_import")) {
         out.prelude_import = true;
         return;
+    }
+    if (eq(name, "stable")) {
+        out.stability = .stable;
+        return;
+    }
+    if (eq(name, "unstable") or eq(name, "feature")) {
+        if (end <= start or tags[start] != .l_paren or v.mate[start] != end - 1) return c.fault(at, .invalid_attribute, name);
+        var i = start + 1;
+        if (eq(name, "feature")) {
+            while (i < end - 1) : (i += 2) {
+                if (!tt.ident(tags[i]) or (i + 1 < end - 1 and tags[i + 1] != .comma)) return c.fault(at, .invalid_attribute, name);
+                try out.features.append(c.a, try c.symbols.intern(v.word(i)));
+            }
+            return;
+        }
+        while (i + 2 < end) : (i += 1) if (eq(v.word(i), "feature") and tags[i + 1] == .eq and tags[i + 2] == .str_lit) {
+            out.stability = .{ .unstable = try c.symbols.intern(std.mem.trim(u8, v.word(i + 2), "\"")) };
+            return;
+        };
+        return c.fault(at, .invalid_attribute, name);
     }
     if (eq(name, "rustc_builtin_macro")) {
         if (start == end) {
