@@ -125,9 +125,9 @@ const outside = .{ "adr", "adrp", "bl", "br", "retReg", "clrex", "stpPre", "ldpP
 fn armUse(comptime name: []const u8) Use {
     // A prefetch from a wrong address changes no result.
     if (named(name, .{"prfm"})) return "";
-    return if (named(name, .{ "ldp64", "ldp" })) "wwr" else if (named(name, .{ "stp64", "stp" }))
+    return if (named(name, .{ "ldp64", "ldp", "ldaxp" })) "wwr" else if (named(name, .{ "stp64", "stp" }))
         "rrr"
-    else if (named(name, .{"strQ"})) "Rr" else if (named(name, .{"ldrQ"})) "Wr" else if (starts(name, .{"stlx"})) "wrr" else if (starts(name, .{ "st", "cmp", "cbz", "cbnz", "blr" }))
+    else if (named(name, .{"strQ"})) "Rr" else if (named(name, .{"ldrQ"})) "Wr" else if (starts(name, .{"stlx"})) "wrrr" else if (starts(name, .{ "st", "cmp", "ccmp", "cbz", "cbnz", "blr" }))
         "rrr"
     else if (named(name, .{"movk"})) "u" else if (named(name, .{ "fmovGprToD", "ucvtfD", "scvtfD", "dup16B" })) "Wr" else if (named(name, .{ "fmovDToGpr", "fcvtzuD", "fcvtzsD", "umovW_B0", "umovX_D1" })) "wR" else if (named(name, .{"fcmpD"})) "RR" else if (name[0] == 'f' or named(name, .{ "orr16B", "eor16B", "cmeq16B", "umaxv16B" })) "WRRR" else "wrrr";
 }
@@ -397,19 +397,23 @@ test "every operation passes the allocation check on the result of every other" 
     try s.all(&.{ .u64, .f64 }, &others);
 }
 
-/// Plants two faults in what the check sees: each ordered lane instruction with its inputs
-/// exchanged, and each instruction unreadable, which shows that the check reads every one.
+/// Plants faults in what the check sees: each ordered lane instruction with its inputs exchanged,
+/// an operation with a shared address at the other of its two addresses, and each instruction unreadable, which shows that the check reads every one.
 fn Planter(comptime D: type) type {
     return struct {
         const Self = @This();
         const Isa = struct {
             isa: D.Decoder,
-            at: u32,
-            hide: bool,
+            at: u32 = std.math.maxInt(u32),
+            hide: bool = false,
+            bases: ?[2]u8 = null,
             pub fn decode(self: @This(), pos: u32) ?Step {
                 var s = self.isa.decode(pos) orelse return null;
                 if (pos == self.at and self.hide) return null;
                 if (pos == self.at) std.mem.swap(u8, &s.a, &s.b);
+                if (self.bases) |p| if (std.mem.indexOfScalar(u8, &p, s.base)) |k| {
+                    s.base = p[1 - k];
+                };
                 return s;
             }
         };
@@ -419,16 +423,24 @@ fn Planter(comptime D: type) type {
         missed: u32 = 0,
         unread: u32 = 0,
 
+        fn plant(self: *Self, in: check.Input, isa: Isa) void {
+            var fault: check.Fault = .{};
+            if (check.For(Isa).run(self.a, in, isa, &fault)) |_| self.missed += 1 else |_| self.refused += 1;
+        }
+
         fn see(w: *D.Witness, in: check.Input, isa: D.Decoder) void {
             const self: *Self = @fieldParentPtr("witness", w);
             var pos: u32 = 0;
+            var private: u8 = check.NO;
             while (pos < in.end) {
                 const s = isa.decode(pos) orelse return;
                 var hidden: check.Fault = .{};
                 if (check.For(Isa).run(self.a, in, .{ .isa = isa, .at = pos, .hide = true }, &hidden)) |_| self.unread += 1 else |_| {}
+                if (s.shared) {
+                    self.plant(in, .{ .isa = isa, .bases = .{ private, s.base } });
+                } else if (s.kind == .load and s.base != check.NO) private = s.base;
                 if (s.order == .arith and s.a >= FP and s.b >= FP and s.a != s.b and s.b < 64) {
-                    var fault: check.Fault = .{};
-                    if (check.For(Isa).run(self.a, in, .{ .isa = isa, .at = pos, .hide = false }, &fault)) |_| self.missed += 1 else |_| self.refused += 1;
+                    self.plant(in, .{ .isa = isa, .at = pos });
                 }
                 pos = s.next;
             }

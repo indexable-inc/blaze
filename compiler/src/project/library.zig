@@ -5,6 +5,7 @@ const files = @import("files.zig");
 const Replay = @import("scripts.zig").Replay;
 const WorkPool = @import("../fast/work_pool.zig").WorkPool;
 const now = @import("../accel/platform.zig").now;
+const Meter = @import("../accel/meter.zig").Meter;
 const A = std.mem.Allocator;
 const S = []const u8;
 
@@ -23,10 +24,14 @@ pub const Library = struct {
     /// Set by `index`.
     db: *session.Database = undefined,
     graph_ns: u64,
+    graph_instructions: u64,
+    /// Of all crates together.
+    names_instructions: u64,
 
     /// Every crate of the library in `dir` with its names. `home` holds outputs of its build scripts.
     pub fn open(a: A, backing: A, io: std.Io, dir: S, home: ?S, pool: ?*WorkPool) !Library {
         const start = now();
+        const meter = Meter.start(.thread);
         var units = try plan(a, io, dir);
         var roots: []const S = &.{dir};
         var replay = if (home) |h| try Replay.open(a, io, h) else null;
@@ -36,11 +41,12 @@ pub const Library = struct {
             roots = try a.dupe(S, &.{ dir, r.store.home });
         }
         const planned = now() - start;
+        const instructions = meter.spent();
         var front = try session.Session.init(a, &.{});
         front.lane = .init(backing);
         errdefer front.lane.deinit();
-        try files.build(&units, &front, .{ .io = io, .roots = roots }, pool);
-        return .{ .front = front, .plan = units, .graph_ns = planned };
+        const built = try files.build(&units, &front, .{ .io = io, .roots = roots }, pool);
+        return .{ .front = front, .plan = units, .graph_ns = planned, .graph_instructions = instructions, .names_instructions = built };
     }
 
     /// Finds the impls of the library. A few that it cannot place do not stop the programs on top.

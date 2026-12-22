@@ -10,6 +10,7 @@ const Options = @import("mod.zig").Options;
 const ladder = @import("names.zig");
 const Keys = @import("keys.zig").Keys;
 
+const Meter = @import("../accel/meter.zig").Meter;
 const Database = rust.session.Database;
 const Team = @import("../fast/team.zig").Team;
 const Lane = struct {
@@ -57,6 +58,7 @@ const Shared = struct {
 
 pub fn score(s: *rust.session.Session, db: *Database, keep: A, backing: A, targets: []const ?*ladder.Result, stage: ladder.Stage, team: Team, known: []const ?[]const u64) !void {
     const start = now();
+    const meter = Meter.start(if (team.pool == null) .thread else .process);
     const lanes = try s.a.alloc(Lane, team.size());
     for (lanes, 0..) |*l, i| {
         l.* = .{ .q = undefined, .answers = .init(s.a), .answered = try s.a.alloc(usize, targets.len) };
@@ -84,12 +86,14 @@ pub fn score(s: *rust.session.Session, db: *Database, keep: A, backing: A, targe
         team.each(end - first, &shared, Shared.answer);
         if (db.indexed) team.each(end - first, &shared, Shared.check);
         const elapsed = now() - start;
+        const instructions = meter.spent();
         var count: usize = 0;
         for (targets) |target| if (target != null) {
             count += 1;
         };
         for (targets) |target| if (target) |r| {
             r.query_ns = elapsed / count;
+            r.query_instructions = instructions / count;
         };
         for (targets, 0..) |target, i| if (target) |r| {
             try r.rows.ok.getPtr(.items).appendSlice(keep, keys.made[i].?);

@@ -200,7 +200,7 @@ test "pruning follows str_ptr left overlap, out-of-range load and scaled gep" {
     const a = testing.allocator;
     var m: Module = .{};
     defer m.deinit(a);
-    const table = try m.addVtable(a, &.{ 1, 2, 3, 4, 5 });
+    const table = try m.addVtable(a, &.{}, &.{ 1, 2, 3, 4, 5 });
     for (0..6) |i| {
         var b = try SsaBuilder.init(a, "slot", &.{}, .u64);
         defer b.deinit();

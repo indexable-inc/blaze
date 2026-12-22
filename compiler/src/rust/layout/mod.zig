@@ -147,32 +147,37 @@ const Order = struct {
 };
 
 pub fn record(a: A, fields: []const Layout, r: Repr) !Layout {
-    return arrange(a, fields, r, null);
+    return arrange(a, fields, r, .sized);
+}
+
+/// A struct whose last field may lose its size. The offsets of the other fields do not depend on it.
+pub fn unsizable(a: A, fields: []const Layout, r: Repr) !Layout {
+    return arrange(a, fields, r, .unsizable);
 }
 
 /// The fields of a variant that follow a tag of `size` bytes.
 pub fn prefixed(a: A, fields: []const Layout, r: Repr, size: u64, alignment: u32) !Layout {
-    return arrange(a, fields, r, .{ .size = size, .alignment = alignment });
+    return arrange(a, fields, r, .{ .prefixed = .{ .size = size, .alignment = alignment } });
 }
 
-const Head = struct { size: u64, alignment: u32 };
-fn arrange(a: A, fields: []const Layout, r: Repr, head: ?Head) !Layout {
+const Kind = union(enum) { sized, unsizable, prefixed: struct { size: u64, alignment: u32 } };
+fn arrange(a: A, fields: []const Layout, r: Repr, kind: Kind) !Layout {
     try validate(r);
-    var by = Order{ .fields = fields, .pack = r.pack, .prefix = head != null };
-    for (fields) |f| {
+    var by = Order{ .fields = fields, .pack = r.pack, .prefix = kind == .prefixed };
+    for (fields[0 .. fields.len - @intFromBool(kind == .unsizable and fields.len != 0)]) |f| {
         by.strongest = @max(by.strongest, f.alignment);
         by.largest = @max(by.largest, f.niche.count());
     }
     const order = try a.alloc(usize, fields.len);
     defer a.free(order);
-    const front = try place(a, order, by, r, head);
-    if (r.c or r.int != null or front.metadata != .none or front.niche.offset == 0) return front;
+    const front = try place(a, order, by, r, kind);
+    if (r.c or r.int != null or kind == .unsizable or front.metadata != .none or front.niche.offset == 0) return front;
     const space = front.size - front.niche.offset - front.niche.width;
     if (space == 0) return front;
     // Prefer the end only when it leaves a larger contiguous area for
     // another variant. Ties keep the niche near the start.
     by.end = true;
-    const back = try place(a, order, by, r, head);
+    const back = try place(a, order, by, r, kind);
     if (back.niche.offset > @max(space, front.niche.offset)) {
         a.free(front.offsets);
         return back;
@@ -181,10 +186,11 @@ fn arrange(a: A, fields: []const Layout, r: Repr, head: ?Head) !Layout {
     return front;
 }
 
-fn place(a: A, order: []usize, by: Order, r: Repr, head: ?Head) !Layout {
+fn place(a: A, order: []usize, by: Order, r: Repr, kind: Kind) !Layout {
     const fields = by.fields;
     var out: Layout = .{ .alignment = r.alignment orelse 1 };
-    if (head) |h| {
+    if (kind == .prefixed) {
+        const h = kind.prefixed;
         out.alignment = @max(out.alignment, h.alignment);
         out.size = try round(h.size, h.alignment);
     }
@@ -193,7 +199,7 @@ fn place(a: A, order: []usize, by: Order, r: Repr, head: ?Head) !Layout {
     out.offsets = offsets;
     for (order, 0..) |*i, k| i.* = k;
     const tail = fields.len > 0 and fields[fields.len - 1].metadata != .none;
-    if (!r.c and r.int == null) std.mem.sort(usize, order[0 .. order.len - @as(usize, @intFromBool(tail))], by, Order.before);
+    if (!r.c and r.int == null) std.mem.sort(usize, order[0 .. order.len - @as(usize, @intFromBool(tail or (kind == .unsizable and fields.len != 0)))], by, Order.before);
     var live: usize = 0;
     var first: Layout = .{};
     var second: Layout = .{};
@@ -218,7 +224,7 @@ fn place(a: A, order: []usize, by: Order, r: Repr, head: ?Head) !Layout {
         }
     }
     out.size = try round(out.size, out.alignment);
-    if (tail or head != null) return out;
+    if (tail or kind == .prefixed) return out;
     if (live == 1 and out.size == first.size and out.alignment == first.alignment and (!r.c or r.transparent or first.class == .pair)) out.class = first.class;
     if (live == 2 and first.class == .scalar and second.class == .scalar and out.alignment == @max(first.alignment, second.alignment) and (r.pack orelse out.alignment) >= out.alignment) out.class = .pair;
     return out;
@@ -302,6 +308,21 @@ test "rust.layout oracle A through S and overflow" {
         .{ .fields = &.{ byte, byte, flag, word }, .offsets = &.{ 4, 5, 6, 0 }, .size = 8, .alignment = 4 },
     }) |example| {
         const result = try record(a, example.fields, .{});
+        try t.expectEqualSlices(u64, example.offsets, result.offsets);
+        try t.expectEqual(example.size, result.size);
+        try t.expectEqual(example.alignment, result.alignment);
+    }
+    const address = pointer(true, .none);
+    // rustc's offsets for `struct S<T: ?Sized> { .., e: T }`.
+    for ([_]Example{
+        .{ .fields = &.{ byte, word, flag, half, wide }, .offsets = &.{ 7, 0, 6, 4, 8 }, .size = 16, .alignment = 8 },
+        .{ .fields = &.{ byte, word, flag, half, byte }, .offsets = &.{ 7, 0, 6, 4, 8 }, .size = 12, .alignment = 4 },
+        .{ .fields = &.{ byte, word }, .offsets = &.{ 0, 4 }, .size = 8, .alignment = 4 },
+        .{ .fields = &.{ byte, flag }, .offsets = &.{ 0, 1 }, .size = 2, .alignment = 1 },
+        .{ .fields = &.{ flag, byte, address, word, flag }, .offsets = &.{ 12, 13, 0, 8, 14 }, .size = 16, .alignment = 8 },
+        .{ .fields = &.{ flag, byte, address, word, primitive(.u128) }, .offsets = &.{ 12, 13, 0, 8, 16 }, .size = 32, .alignment = 16 },
+    }) |example| {
+        const result = try unsizable(a, example.fields, .{});
         try t.expectEqualSlices(u64, example.offsets, result.offsets);
         try t.expectEqual(example.size, result.size);
         try t.expectEqual(example.alignment, result.alignment);

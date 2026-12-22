@@ -1,7 +1,6 @@
 //! Flow consumes each typed body while its scratch arena is still live.
 const std = @import("std");
 const rust = @import("../rust/mod.zig");
-const now = @import("../accel/platform.zig").now;
 const ladder = @import("mod.zig");
 const names = @import("names.zig");
 const S = []const u8;
@@ -14,6 +13,7 @@ pub const Counts = struct {
     lowered: usize = 0,
     nodes: usize = 0,
     ns: u64 = 0,
+    instructions: u64 = 0,
     success_ns: u64 = 0,
 
     pub fn total(self: Counts) usize {
@@ -25,7 +25,7 @@ pub const Counts = struct {
     }
 
     pub fn add(self: *Counts, other: Counts) void {
-        inline for (.{ "known", "typed", "lowered", "nodes", "ns", "success_ns" }) |key| @field(self, key) += @field(other, key);
+        inline for (.{ "known", "typed", "lowered", "nodes", "ns", "instructions", "success_ns" }) |key| @field(self, key) += @field(other, key);
     }
 
     pub fn print(self: Counts, w: *std.Io.Writer, wall: u64, threads: usize) !void {

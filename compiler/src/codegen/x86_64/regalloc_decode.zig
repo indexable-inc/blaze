@@ -393,6 +393,18 @@ fn extended(r: *Reader, prefix: Prefix, lock: bool) ?Step {
                 s.flags_out = true;
                 return s;
             },
+            // cmpxchg16b compares RDX:RAX and stores RCX:RBX.
+            0xc7 => {
+                if (!r.wide or m.reg != 1) return null;
+                var s = m.store(RBX, 8) orelse return null;
+                s.b = RCX;
+                s.shared = true;
+                s.c = RAX;
+                s.rd = RAX;
+                s.rd2 = RDX;
+                s.flags_out = true;
+                return s;
+            },
             else => return null,
         }
     }

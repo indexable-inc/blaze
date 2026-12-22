@@ -363,8 +363,14 @@ const Check = struct {
         const at = if (x.index == check.NO) try c.plus(base, @bitCast(x.disp)) else try c.term(.{ .tag = .index, .a = base, .b = try c.get(s, x.index), .k = w >> 12 & 15 });
         // Acquire, release and exclusive accesses are kept word for word.
         if (w & 0x3F000000 == 0x08000000) {
-            s.memory = try c.term(.{ .tag = .word_memory, .a = s.memory, .b = at, .c = if (x.kind == .store) try c.get(s, x.a) else NONE, .k = w });
-            return set(s, x.rd, try c.term(.{ .tag = .after, .a = s.memory }));
+            var value: u32 = NONE;
+            if (x.kind == .store) {
+                value = try c.get(s, x.a);
+                if (x.b != check.NO) value = try c.term(.{ .tag = .argument, .a = value, .b = try c.get(s, x.b) });
+            }
+            s.memory = try c.term(.{ .tag = .word_memory, .a = s.memory, .b = at, .c = value, .k = w });
+            set(s, x.rd, try c.term(.{ .tag = .after, .a = s.memory }));
+            return set(s, x.rd2, try c.term(.{ .tag = .after, .a = s.memory, .k = 1 }));
         }
         if (x.kind == .store) {
             const v = [2]u32{ try c.get(s, x.a), try c.get(s, x.b) };

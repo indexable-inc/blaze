@@ -9,46 +9,97 @@ const ty = @import("../../types/ty.zig");
 const ids = @import("../../ids.zig");
 const Facts = @import("facts.zig").Facts;
 const T = ty.Ty;
-const Key = struct { local: hir.Local, field: ?u32 };
-const Index = IdMap(Key, u32);
+/// A captured place is built on a stand-in for the variable that it starts
+/// at. `rewrite` then puts the environment's fields in the stand-ins' place.
 pub const Environment = struct {
     record: *const typed.Closure,
     ty: T,
-    index: Index = .empty,
+    stand: std.array_hash_map.Auto(hir.Local, ?g.Local) = .empty,
 
     pub fn init(a: std.mem.Allocator, ts: ty.Types, record: *const typed.Closure, t: T) !Environment {
         var env = Environment{ .record = record, .ty = if (record.kind == .fn_once) t else try ts.make(.{ .ref = .{ .ty = t, .mutability = if (record.kind == .fn_mut) .mut else .not, .region = .re_erased } }) };
-        for (record.captures, 0..) |cap, i| {
-            const entry = try env.index.getOrPut(a, try key(cap));
-            if (entry.found_existing) return error.DuplicateCapture;
-            entry.value_ptr.* = @intCast(i);
+        for (record.captures) |cap| {
+            const entry = try env.stand.getOrPut(a, cap.local);
+            if (entry.found_existing and cap.path.len == 0) return error.DuplicateCapture;
+            entry.value_ptr.* = null;
         }
         return env;
     }
-    pub fn lookup(env: *const Environment, s: anytype, e: hir.Expr) anyerror!?g.Place {
-        const i = @backingInt(e);
-        const k: Key = switch (s.h.exprs[i]) {
-            .local => |l| .{ .local = l, .field = null },
-            .path => if (s.t.resolution[i] == .local) .{ .local = s.t.resolution[i].local, .field = null } else return null,
-            .field => |f| blk: {
-                const res = s.t.resolution[@backingInt(f.value)];
-                if (res != .local or s.t.resolution[i] != .field) return null;
-                break :blk .{ .local = res.local, .field = s.t.resolution[i].field };
-            },
-            else => return null,
-        };
-        const idx = env.index.get(k) orelse return null;
+    fn field(env: *const Environment, s: anytype, idx: usize) !g.Place {
         const cap = env.record.captures[idx];
         const receiver = g.Place.of(@fromBackingInt(1));
         const base = if (env.record.kind == .fn_once) receiver else try s.project(receiver, .deref);
-        const field = try s.project(base, .{ .field = .{ .index = idx, .ty = cap.ty } });
-        return if (cap.mode == .by_ref) try s.project(field, .deref) else field;
+        const place = try s.project(base, .{ .field = .{ .index = @intCast(idx), .ty = cap.ty } });
+        return if (cap.mode == .by_ref) try s.project(place, .deref) else place;
+    }
+    pub fn lookup(env: *Environment, s: anytype, l: hir.Local) !g.Place {
+        const entry = try env.stand.getOrPut(s.a, l);
+        const stand = entry.value_ptr;
+        // Not captured: only a place that `_` looks at is left out.
+        if (!entry.found_existing) stand.* = null;
+        if (stand.* == null) for (env.record.captures, 0..) |cap, i| {
+            if (cap.local == l and cap.path.len == 0) return try env.field(s, i);
+        };
+        if (stand.* == null) stand.* = try s.local(s.t.local_ty[@backingInt(l)], false, s.h.locals[@backingInt(l)].name, s.h.locals[@backingInt(l)].origin);
+        return .of(stand.*.?);
+    }
+
+    pub fn rewrite(env: *Environment, s: anytype) !void {
+        var stands: IdMap(g.Local, hir.Local) = .empty;
+        for (env.stand.keys(), env.stand.values()) |l, stand| if (stand) |v| try stands.put(s.a, v, l);
+        if (stands.count() == 0) return;
+        var w: Rewrite(@TypeOf(s)) = .{ .env = env, .s = s, .stands = stands };
+        for (s.statements.items) |*x| if (x.* == .mention) {
+            // `_` captures nothing.
+            x.mention = w.place(x.mention) catch |e| if (e == error.GapCapturePath) .of(@fromBackingInt(1)) else return e;
+        } else try w.visit(x);
+        for (s.blocks.items) |*x| try w.visit(&x.terminator);
+        for (s.operands.items) |*x| try w.visit(x);
     }
 };
-fn key(cap: typed.Capture) !Key {
-    if (cap.path.len == 0) return .{ .local = cap.local, .field = null };
-    if (cap.path.len != 1 or cap.path[0] != .field or cap.path[0].field.variant != 0) return error.GapCapturePath;
-    return .{ .local = cap.local, .field = cap.path[0].field.index };
+
+fn Rewrite(comptime S: type) type {
+    return struct {
+        env: *const Environment,
+        s: S,
+        stands: IdMap(g.Local, hir.Local),
+        done: IdMap(g.Place, g.Place) = .empty,
+
+        fn visit(w: *@This(), x: anytype) anyerror!void {
+            const V = std.meta.Child(@TypeOf(x));
+            if (V == g.Place) {
+                x.* = try w.place(x.*);
+            } else switch (@typeInfo(V)) {
+                .@"struct" => |info| if (info.layout == .auto) inline for (comptime std.meta.fieldNames(V)) |name| try w.visit(&@field(x, name)),
+                .@"union" => switch (x.*) {
+                    inline else => |*v| if (@TypeOf(v.*) != void) try w.visit(v),
+                },
+                .optional => if (x.*) |*v| try w.visit(v),
+                else => {},
+            }
+        }
+        fn place(w: *@This(), p: g.Place) !g.Place {
+            const local = w.stands.get(p.local) orelse return p;
+            if (w.done.get(p)) |known| return known;
+            for (w.env.record.captures, 0..) |cap, i| {
+                if (cap.local != local or cap.path.len > p.path.len) continue;
+                for (cap.path, p.path.start..) |step, at| {
+                    const have = w.s.projections.items[at];
+                    if (switch (step) {
+                        .deref => have != .deref,
+                        .field => |f| have != .field or have.field.index != f.index,
+                    }) break;
+                } else {
+                    var out = try w.env.field(w.s, i);
+                    for (p.path.start + cap.path.len..p.path.start + p.path.len) |at| out = try w.s.project(out, w.s.projections.items[at]);
+                    try w.done.put(w.s.a, p, out);
+                    return out;
+                }
+            }
+            // Nothing captured covers all of this place.
+            return error.GapCapturePath;
+        }
+    };
 }
 pub fn emit(s: anytype, t: T, d: g.Place, o: hir.Origin) anyerror!void {
     const value = s.ts.get(t);
@@ -61,12 +112,11 @@ pub fn emit(s: anytype, t: T, d: g.Place, o: hir.Origin) anyerror!void {
     const info = s.t.closures[s.facts.closures.get(def) orelse return error.GapClosureInfo];
     const start = std.math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
     for (info.captures) |cap| {
-        const k = try key(cap);
-        var p = g.Place.of(s.map[@backingInt(k.local)] orelse return error.GapCaptureLocal);
-        if (k.field) |idx| {
-            const field_ty = if (cap.mode == .by_ref) s.ts.get(cap.ty).ref.ty else cap.ty;
-            p = try s.project(p, .{ .field = .{ .index = idx, .ty = field_ty } });
-        }
+        var p = try s.bound(cap.local);
+        for (cap.path) |step| p = try s.project(p, switch (step) {
+            .deref => .deref,
+            .field => |f| if (f.variant != 0) return error.GapCapturePath else .{ .field = .{ .index = f.index, .ty = f.ty } },
+        });
         const v: g.Operand = switch (cap.mode) {
             .by_value => try s.read(cap.ty, p),
             .by_ref => |mode| blk: {
@@ -97,6 +147,10 @@ pub fn child(a: std.mem.Allocator, ts: ty.Types, h: *const hir.Body, t: *const t
     view.params = params;
     view.owner = cl.def;
     view.value = cl.body;
-    const env = try Environment.init(a, ts, info, t.expr_ty[e]);
-    return @import("mod.zig").inner(a, ts, &view, t, output, edition, overflow, facts, &env);
+    var env = try Environment.init(a, ts, info, t.expr_ty[e]);
+    const frozen = try a.alloc(bool, info.captures.len);
+    for (frozen, info.captures) |*x, cap| x.* = cap.mode == .by_value and !facts.mutable[@backingInt(cap.local)];
+    var out = try @import("mod.zig").inner(a, ts, &view, t, output, edition, overflow, facts, &env);
+    out.frozen = frozen;
+    return out;
 }

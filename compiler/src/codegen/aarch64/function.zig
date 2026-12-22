@@ -228,7 +228,7 @@ pub fn compileFunction(
                 .block, .phi, .param, .argument_area, .stack_alloc, .nop => {},
                 .atomic_fence => {
                     if (mode == .sc_sfi_guard4g) return error.UnsupportedOp;
-                    try code.append(allocator, enc.dmbIsh());
+                    if (func.insts.items(.aux)[i] != ssa.COMPILER_ONLY) try code.append(allocator, enc.dmbIsh());
                 },
                 .atomic_load, .atomic_store => {
                     if (mode.isSfi()) return error.UnconfinedMemForbiddenInSfi;

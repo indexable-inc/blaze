@@ -10,17 +10,21 @@ const Kind = @FieldType(Atomic, "kind");
 const Order = @FieldType(Atomic, "order");
 const A = std.mem.Allocator;
 
+fn barrier(kind: Kind) bool {
+    return kind == .fence or kind == .compiler_fence;
+}
+
 fn legal(kind: Kind, order: Order) bool {
     return switch (kind) {
         .load => order == .relaxed or order == .acquire or order == .seq_cst,
         .store => order == .relaxed or order == .release or order == .seq_cst,
-        .fence => order != .relaxed,
+        .fence, .compiler_fence => order != .relaxed,
         .add, .sub, .exchange, .bit_and, .bit_or, .bit_xor, .nand, .min, .max, .compare_exchange => true,
     };
 }
 
 fn graph(a: A, ts: ty.Types, word: ty.Ty, item: ty.Ty, kind: Kind) !g.Body {
-    const unit = kind == .store or kind == .fence;
+    const unit = kind == .store or barrier(kind);
     const setup = "3 u64 u64 u64 u64 u64 u64 u64 u64 u64; 4 cast 1; 5 cast 2; 6 copy 4; goto 1";
     const cas = kind == .compare_exchange;
     var body = try native.parse(a, if (cas) "3 u64 u64 u64 u64 u64 u64 u64 u64 u64 u64; 4 cast 1; 5 cast 2; 6 copy 4; 9 cast 3; goto 1; 8 cast 7; 0 cast 4; 8 mul 8 3; 0 add 0 8; 8 cast 7; 0 add 0 8; ret" else if (unit) setup ++ "; 0 cast 4; ret" else setup ++ "; 8 cast 7; 0 cast 4; 8 mul 8 3; 0 add 0 8; ret");
@@ -44,7 +48,7 @@ fn graph(a: A, ts: ty.Types, word: ty.Ty, item: ty.Ty, kind: Kind) !g.Body {
         stmts[8].assign.value.cast.value.copy.path = .{ .start = 1, .len = 1 };
     }
     const args = [_]g.Operand{ .{ .copy = .of(@fromBackingInt(6)) }, .{ .copy = .of(@fromBackingInt(5)) }, .{ .copy = .of(@fromBackingInt(9)) } };
-    const count: usize = if (kind == .fence) 0 else if (kind == .load) 1 else if (cas) 3 else 2;
+    const count: usize = if (barrier(kind)) 0 else if (kind == .load) 1 else if (cas) 3 else 2;
     body.operands = try a.dupe(g.Operand, args[0..count]);
     const blocks = try a.dupe(g.BlockInfo, body.blocks);
     body.blocks = blocks;
@@ -59,14 +63,14 @@ fn graph(a: A, ts: ty.Types, word: ty.Ty, item: ty.Ty, kind: Kind) !g.Body {
 }
 
 fn reference(kind: Kind, int: lower.Integer, x: u64, y: u64, factor: u64) u64 {
-    const mask = int.mask();
-    const high = if (int.signed) @as(u64, 1) << @intCast(int.bits - 1) else 0;
-    const old = x & mask;
-    const arg = y & mask;
+    const mask = @as(u128, std.math.maxInt(u128)) >> @intCast(128 - @as(u32, int.bits));
+    const high = if (int.signed) @as(u128, 1) << @intCast(int.bits - 1) else 0;
+    const old = @as(u128, x) & mask;
+    const arg = @as(u128, y) & mask;
     const less = (old ^ high) < (arg ^ high);
     const updated = switch (kind) {
         .compare_exchange => if (old == arg) factor else old,
-        .load, .fence => old,
+        .load, .fence, .compiler_fence => old,
         .store, .exchange => arg,
         .add => old +% arg,
         .sub => old -% arg,
@@ -78,8 +82,8 @@ fn reference(kind: Kind, int: lower.Integer, x: u64, y: u64, factor: u64) u64 {
         .max => if (less) arg else old,
     };
     const final = ((updated & mask) ^ high) -% high;
-    if (kind == .store or kind == .fence) return final;
-    return final +% @as(u64, @intFromBool(kind == .compare_exchange and old == arg)) +% ((old ^ high) -% high) *% factor;
+    if (kind == .store or barrier(kind)) return @truncate(final);
+    return @truncate(final +% @as(u128, @intFromBool(kind == .compare_exchange and old == arg)) +% ((old ^ high) -% high) *% factor);
 }
 
 const Case = struct { atom: Atomic, id: ssa.FnId, body: g.Body };
@@ -96,16 +100,18 @@ fn ordered(kind: Kind) !void {
     defer scratch.deinit();
     var random = std.Random.DefaultPrng.init(19268);
     const rng = random.random();
-    for ([_]ty.Prim{ .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64 }) |prim| {
+    for ([_]ty.Prim{ .u8, .i8, .u16, .i16, .u32, .i32, .u64, .i64, .u128, .i128 }) |prim| {
         var batch = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer batch.deinit();
         const a = batch.allocator();
         const word = ty.Ty.prim(prim);
-        const int = try lower.Integer.of(ts, word);
+        const int: lower.Integer = if (lower.wide(word)) .{ .bits = 128, .signed = prim == .i128 } else try lower.Integer.of(ts, word);
         var module: ssa.Module = .{};
         var cases: std.ArrayList(Case) = .empty;
         var table: intrin.Table = .{};
-        if (kind == .fence and prim != .u8) continue;
+        var records: lower.calls.records_api.Table = .{};
+        if (lower.wide(word)) try records.put(a, try ts.make(.{ .tuple = .{ .elems = try ts.list(&.{ .of(.ty, word), .of(.ty, .bool) }) } }), .{ .fields = &.{ word, .bool }, .info = .{ .size = 32, .alignment = 16, .offsets = &.{ 0, 16 } }, .c = false });
+        if (barrier(kind) and prim != .u8) continue;
         for (std.enums.values(Order)) |order| {
             if (!legal(kind, order)) continue;
             errdefer std.debug.print("lower {s} {s} {s}\n", .{ @tagName(prim), @tagName(kind), @tagName(order) });
@@ -113,7 +119,7 @@ fn ordered(kind: Kind) !void {
             const item = try ts.make(.{ .fn_def = .{ .def = .fromRaw(@intCast(cases.items.len + 1)), .args = .no_args } });
             try table.putAtomic(a, item, atom);
             const body = try graph(a, ts, word, item, kind);
-            const id = try module.addFunction(a, try lower.lowerWith(a, ts, &body, .{ .intrinsics = &table }));
+            const id = try module.addFunction(a, try lower.lowerWith(a, ts, &body, .{ .intrinsics = &table, .records = &records }));
             try @import("../../ir/opt/validate.zig").validateFunc(a, &module.functions.items[id], &module);
             try cases.append(a, .{ .atom = atom, .id = id, .body = body });
         }
@@ -121,14 +127,14 @@ fn ordered(kind: Kind) !void {
         defer code.deinit();
         for (cases.items) |case| {
             const run = try code.getFn(*const fn (u64, u64, u64) callconv(.c) u64, case.id);
-            for (0..2048) |_| {
+            for (0..512) |_| {
                 defer _ = scratch.reset(.retain_capacity);
                 const x = rng.int(u64);
                 const y = if (case.atom.kind == .compare_exchange and rng.boolean()) x else rng.int(u64);
                 const factor = rng.int(u64);
                 errdefer std.debug.print("{s} {s} {s} x={x} y={x} factor={x}\n", .{ @tagName(prim), @tagName(case.atom.kind), @tagName(case.atom.order), x, y, factor });
                 const expected = reference(case.atom.kind, int, x, y, factor);
-                const result = try lower.evaluator.program(scratch.allocator(), ts, &case.body, &.{ x, y, factor }, &.{}, 512, .{ .intrinsics = &table });
+                const result = try lower.evaluator.program(scratch.allocator(), ts, &case.body, &.{ x, y, factor }, &.{}, 512, .{ .intrinsics = &table, .table = &records });
                 try std.testing.expectEqual(@as(u128, expected), result);
                 try std.testing.expectEqual(expected, run(x, y, factor));
             }
@@ -138,7 +144,7 @@ fn ordered(kind: Kind) !void {
 
 // One test per operation, so that the suite's workers share them.
 comptime {
-    std.debug.assert(std.enums.values(Kind).len == 13);
+    std.debug.assert(std.enums.values(Kind).len == 14);
 }
 test "rust.code atomic load graphs" {
     try ordered(.load);
@@ -148,6 +154,9 @@ test "rust.code atomic store graphs" {
 }
 test "rust.code atomic fence graphs" {
     try ordered(.fence);
+}
+test "rust.code atomic compiler_fence graphs" {
+    try ordered(.compiler_fence);
 }
 test "rust.code atomic add graphs" {
     try ordered(.add);

@@ -29,7 +29,7 @@ pub const Replay = struct {
             a: A,
             store: host.images.Store,
 
-            pub fn image(s: @This(), units: []const Unit, index: usize, id: [32]u8) !?host.Image {
+            pub fn image(s: @This(), units: []const Unit, index: usize, id: [32]u8, _: []const ?host.Output) !?host.Image {
                 if (!try files.hasFile(s.store.io, try s.store.program(s.a, id))) return null;
                 return try s.store.image(s.a, units, index, id);
             }

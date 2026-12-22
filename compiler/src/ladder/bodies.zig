@@ -2,7 +2,6 @@ const std = @import("std");
 const ty = @import("../rust/types/ty.zig");
 const defs = @import("../rust/names/defs.zig");
 const body = @import("../rust/body/mod.zig");
-const now = @import("../accel/platform.zig").now;
 const A = std.mem.Allocator;
 const ladder = @import("mod.zig");
 
@@ -16,6 +15,7 @@ pub const Counts = struct {
     bytes: u64 = 0,
     lines: u64 = 0,
     ns: u64 = 0,
+    instructions: u64 = 0,
     success_ns: u64 = 0,
     faults: std.StringArrayHashMapUnmanaged(usize) = .empty,
     snippets: std.StringArrayHashMapUnmanaged(Example) = .empty,
@@ -59,7 +59,7 @@ pub const Counts = struct {
     }
 
     pub fn add(self: *Counts, other: Counts) void {
-        inline for (.{ "functions", "checked", "no_call", "initializers", "initialized", "checked_no_call", "bytes", "lines", "ns", "success_ns" }) |f| @field(self, f) += @field(other, f);
+        inline for (.{ "functions", "checked", "no_call", "initializers", "initialized", "checked_no_call", "bytes", "lines", "ns", "instructions", "success_ns" }) |f| @field(self, f) += @field(other, f);
     }
 
     pub fn join(self: *Counts, keep: A, part: *const Counts) !void {
@@ -306,6 +306,8 @@ fn one(fault: *?rust.typed.Fault, a: A, ts: ty.Types, q: *DB.Worker, d: rust.ids
     defer {
         r.bodies.ns += cost.body_ns;
         r.flow.ns += cost.flow_ns;
+        r.bodies.instructions += cost.body_instructions;
+        r.flow.instructions += cost.flow_instructions;
         if (cost.typed) {
             if (is_fn) {
                 r.bodies.checked += 1;

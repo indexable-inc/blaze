@@ -1,5 +1,5 @@
 //! Bodies for callable items that no source text defines: a tuple constructor used as a function,
-//! and the `Fn` methods of closures, functions and function pointers. Each is a flow graph, so the
+//! the `Fn` methods of closures, functions and function pointers, and the end of what a box owns. Each is a flow graph, so the
 //! evaluator, both targets and the drop glue read it like any other.
 const std = @import("std");
 const g = @import("../flow/graph.zig");
@@ -23,8 +23,19 @@ pub fn find(queue: anytype, key: T) anyerror!bool {
             const args = ts.items(f.args);
             const n = (try q.generics(owner)).count();
             if (n > args.len) return error.GapClosureOwner;
-            _ = try queue.graph(owner, try ts.list(args[0..n]));
+            _ = try queue.graph(try .complete(queue, owner, try ts.list(args[0..n])));
             if (!queue.closures.items.contains(key)) return error.GapClosureOwner;
+            return true;
+        },
+        .fn_ => {
+            if (q.langOf(f.def) != .drop_glue) return false;
+            var b = try start(queue, key);
+            _ = try b.local(.unit);
+            const value = ts.items(f.args)[0].term();
+            const self = try b.local(try ts.make(.{ .ref = .{ .ty = value, .mutability = .mut, .region = .re_erased } }));
+            try b.end(.{ .drop = .{ .place = try b.project(self, .deref), .target = @fromBackingInt(1), .unwind = .unreachable_ } });
+            try b.end(.return_);
+            try b.finish(queue, key, 1);
             return true;
         },
         .constructor => {
@@ -35,6 +46,7 @@ pub fn find(queue: anytype, key: T) anyerror!bool {
             const owner = q.parent(f.def) orelse return error.MissingMethodOwner;
             const lang = q.langOf(owner) orelse return false;
             if (lang == .clone) return clone(queue, key);
+            if (lang == .fn_ptr_trait) return address(queue, key);
             const kind: ty.ClosureKind = switch (lang) {
                 .@"fn" => .fn_,
                 .fn_mut => .fn_mut,
@@ -160,6 +172,26 @@ fn constructor(queue: anytype, key: T) !void {
     } } } });
     try b.end(.return_);
     try b.finish(queue, key, n);
+}
+
+/// The methods of the function pointer trait that have no body: a pointer to code as an address, and back.
+fn address(queue: anytype, key: T) !bool {
+    const q = queue.q;
+    const ts = queue.ts;
+    const f = ts.get(key).fn_def;
+    if (q.node(f.def) != .item_fn or q.node(f.def).item_fn.body != .none) return false;
+    const types = ts.items(ts.get(try queue.concrete((try q.signature(f.def)).sig, f.args)).sig.tys);
+    if (types.len != 2) return error.InvalidCallArguments;
+    const from = types[0].term();
+    const to = types[1].term();
+    if ((ts.tag(from) == .fn_ptr) == (ts.tag(to) == .fn_ptr)) return error.InvalidCallArguments;
+    var b = try start(queue, key);
+    const out = try b.local(to);
+    const value = try b.local(from);
+    try b.statements.append(b.a, .{ .assign = .{ .place = .of(out), .value = .{ .cast = .{ .kind = .transmute, .ty = to, .value = .{ .move = .of(value) } } } } });
+    try b.end(.return_);
+    try b.finish(queue, key, 1);
+    return true;
 }
 
 /// `clone` of a type whose impl the language supplies. A tuple or closure clones its fields.

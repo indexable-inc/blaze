@@ -15,6 +15,7 @@ const State = @import("state.zig").State;
 const Database = @import("session.zig").Database;
 const Team = @import("../fast/team.zig").Team;
 const now = @import("../accel/platform.zig").now;
+const Meter = @import("../accel/meter.zig").Meter;
 const Crate = names.Crate;
 const A = std.mem.Allocator;
 const S = []const u8;
@@ -66,7 +67,7 @@ pub const Report = struct {
     }
 };
 
-pub const Cost = struct { body_ns: u64 = 0, flow_ns: u64 = 0, nodes: usize = 0, typed: bool = false };
+pub const Cost = struct { body_ns: u64 = 0, body_instructions: u64 = 0, flow_ns: u64 = 0, flow_instructions: u64 = 0, nodes: usize = 0, typed: bool = false };
 pub const Outcome = union(enum) { ok, typed: []const typed_tree.Fault, flow: flows.Fault };
 
 pub const Depth = enum { types, flow };
@@ -76,9 +77,13 @@ pub fn body(a: A, ts: ty.Types, q: *Database.Worker, cache: *flows.Cache, d: Def
     const root = q.db.crates[d.crate];
     const edition = root.options.edition;
     const start = now();
+    const meter = Meter.start(.thread);
     var h: hir.Body = undefined;
     const t = blk: {
-        defer cost.body_ns += now() - start;
+        defer {
+            cost.body_ns += now() - start;
+            cost.body_instructions += meter.spent();
+        }
         h = try bodies.lower(a, root, d, root.symbols);
         break :blk try bodies.checkCached(a, ts, q, &h, edition, cache);
     };
@@ -86,7 +91,11 @@ pub fn body(a: A, ts: ty.Types, q: *Database.Worker, cache: *flows.Cache, d: Def
     cost.typed = true;
     if (depth == .types) return .ok;
     const flowed = now();
-    defer cost.flow_ns += now() - flowed;
+    const flow_meter = Meter.start(.thread);
+    defer {
+        cost.flow_ns += now() - flowed;
+        cost.flow_instructions += flow_meter.spent();
+    }
     const output = switch (q.kind(d)) {
         .fn_, .assoc_fn => blk: {
             const args = ts.items(ts.get((try q.signature(d)).sig).sig.tys);

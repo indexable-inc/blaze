@@ -68,6 +68,7 @@ fn collect(a: A, io: Io, root: []const u8, packages: *std.ArrayList(Package)) !v
 
 pub const Result = struct {
     graph_ns: u64 = 0,
+    graph_instructions: u64 = 0,
     name_faults: usize = 0,
     item_faults: usize = 0,
     source: ?*const names.Crate = null,
@@ -77,10 +78,12 @@ pub const Result = struct {
     definitions: usize = 0,
     answered: usize = 0,
     query_ns: u64 = 0,
+    query_instructions: u64 = 0,
     bytes: usize = 0,
     resolved: usize = 0,
     total: usize = 0,
     ns: u64 = 0,
+    instructions: u64 = 0,
     counts: std.StringArrayHashMapUnmanaged(usize) = .empty,
     failed: ?anyerror = null,
     compile_error: bool = false,
@@ -215,6 +218,7 @@ const Lane = struct {
         const keep = l.keep.allocator();
         var p = try project.Package.open(a, l.library, &l.cache.?, if (l.scripts) |*s| s else null, .{ .dir = pkg.root, .roots = &.{pkg.base}, .goal = .library, .graph = opts, .pool = l.team.pool });
         r.graph_ns = p.graph_ns;
+        r.graph_instructions = p.graph_instructions;
         for (p.front.libraries) |lib| if (lib.faults().len != 0) {
             try r.whole(keep, .names, .blocked, "gap: incomplete sysroot");
             break;
@@ -228,6 +232,7 @@ const Lane = struct {
         }
         const c = p.plan.built[p.root].?;
         r.ns = p.plan.ns[p.root];
+        r.instructions = p.plan.instructions[p.root];
         r.bytes = c.bytes;
         r.resolved = c.resolved;
         r.total = c.total;
@@ -321,15 +326,15 @@ pub fn ranked(a: A, io: Io, dir: S, limit: usize, packages: *std.ArrayList(Packa
 fn record(out: *scoring.Report, group: ledger.Group, pkg: Package, r: *Result) !void {
     var root: ledger.Root = .{ .dir = pkg.root, .rows = r.rows };
     const planned = r.graph_ns != 0;
-    root.cells.set(.graph, .{ .measured = true, .done = @intFromBool(planned), .total = 1, .ns = r.graph_ns });
+    root.cells.set(.graph, .{ .measured = true, .done = @intFromBool(planned), .total = 1, .ns = r.graph_ns, .instructions = r.graph_instructions });
     if (r.ns != 0) {
         root.cells.set(.lex, .{ .measured = true, .done = r.lexed, .total = r.sources });
         root.cells.set(.syntax, .{ .measured = true, .done = r.parsed, .total = r.sources });
-        root.cells.set(.names, .{ .measured = true, .done = r.resolved, .total = r.total, .ns = r.ns });
-        root.cells.set(.items, .{ .measured = true, .done = r.answered, .total = r.definitions, .ns = r.query_ns });
-        root.cells.set(.bodies, .{ .measured = true, .done = r.bodies.done(), .total = r.bodies.total(), .ns = r.bodies.ns });
-        root.cells.set(.flow, .{ .measured = true, .done = r.flow.done(), .total = r.flow.total(), .ns = r.flow.ns });
-        root.cells.set(.code, .{ .measured = true, .done = r.code.stats.count, .total = r.code.total, .ns = r.code.ns });
+        root.cells.set(.names, .{ .measured = true, .done = r.resolved, .total = r.total, .ns = r.ns, .instructions = r.instructions });
+        root.cells.set(.items, .{ .measured = true, .done = r.answered, .total = r.definitions, .ns = r.query_ns, .instructions = r.query_instructions });
+        root.cells.set(.bodies, .{ .measured = true, .done = r.bodies.done(), .total = r.bodies.total(), .ns = r.bodies.ns, .instructions = r.bodies.instructions });
+        root.cells.set(.flow, .{ .measured = true, .done = r.flow.done(), .total = r.flow.total(), .ns = r.flow.ns, .instructions = r.flow.instructions });
+        root.cells.set(.code, .{ .measured = true, .done = r.code.stats.count, .total = r.code.total, .ns = r.code.ns, .instructions = r.code.instructions });
     }
     const base = pkg.root;
     for (root.rows.bad.items) |*row| {
@@ -438,6 +443,9 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
         }
         if (report) |out| for (pkgs.items, sys) |pkg, *r| {
             r.graph_ns = @max(1, graph_ns / sys.len);
+            r.graph_instructions = library.graph_instructions / sys.len;
+            // Units are read side by side, so only their sum is known.
+            r.instructions = library.names_instructions / sys.len;
             try record(out, .sysroot, pkg, r);
         };
         if (vendored and corpus == null) return items.summarize(a, pkgs.items, sys, now() - started, if (stage == .names) 1 else whole.size(), stage, true, false, budget.exceeded(), top, failures, w);
@@ -523,6 +531,7 @@ test "rust.session directory and explicit workspace select the same dependency c
     for ([_]S{ "vendor", "sysroot/src", "leaf/src", "extra/src" }) |dir| try tmp.dir.createDirPath(t.io, dir);
     try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data = "[workspace]\nmembers=['sysroot','leaf','extra']\n" });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.lock", .data = "version = 4\n[[package]]\nname = \"extra\"\nversion = \"1.0.0\"\n[[package]]\nname = \"leaf\"\nversion = \"1.0.0\"\n[[package]]\nname = \"sysroot\"\nversion = \"1.0.0\"\ndependencies = [\"leaf\"]\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "UPSTREAM", .data = "commit c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0\n" });
     inline for (.{ "sysroot", "leaf", "extra" }, 0..) |dir, i| {
         const extra = if (i == 0) "[dependencies]\nleaf={path='../leaf'}\n" else "";
         try tmp.dir.writeFile(t.io, .{ .sub_path = dir ++ "/Cargo.toml", .data = "[package]\nname='" ++ dir ++ "'\nversion='1.0.0'\nedition='2021'\n" ++ extra });

@@ -8,6 +8,7 @@ const Replay = @import("scripts.zig").Replay;
 const WorkPool = @import("../fast/work_pool.zig").WorkPool;
 const check = @import("../rust/check.zig");
 const now = @import("../accel/platform.zig").now;
+const Meter = @import("../accel/meter.zig").Meter;
 const A = std.mem.Allocator;
 const S = []const u8;
 const path = std.fs.path;
@@ -30,10 +31,12 @@ pub const Package = struct {
     /// The library with `Options.goal` `.library`, otherwise the last target.
     root: usize,
     graph_ns: u64,
+    graph_instructions: u64,
 
     /// `lib` is null only in tests that have no library.
     pub fn open(a: A, lib: ?*const Library, cache: *graph.Cache, replay: ?*Replay, o: Options) !Package {
         const start = now();
+        const meter = Meter.start(.thread);
         const units = try graph.plan(a, cache, o.dir, o.graph);
         if (units.len == 0) return error.NoTargets;
         const root = switch (o.goal) {
@@ -45,6 +48,7 @@ pub const Package = struct {
         // A crate without its script's output is built, and `missingOutput` says so.
         plan.scoring = true;
         const planned = @max(1, now() - start);
+        const instructions = meter.spent();
         var roots: std.ArrayList(S) = .empty;
         try roots.appendSlice(a, o.roots);
         if (o.roots.len == 0) {
@@ -60,8 +64,8 @@ pub const Package = struct {
             try roots.append(a, r.store.home);
         }
         var front = if (lib) |l| try l.program(a) else try session.Session.init(a, &.{});
-        try files.build(&plan, &front, .{ .io = cache.io, .roots = roots.items }, o.pool);
-        return .{ .plan = plan, .front = front, .root = root, .graph_ns = planned };
+        _ = try files.build(&plan, &front, .{ .io = cache.io, .roots = roots.items }, o.pool);
+        return .{ .plan = plan, .front = front, .root = root, .graph_ns = planned, .graph_instructions = instructions };
     }
 
     /// Every crate of the plan, in build order.

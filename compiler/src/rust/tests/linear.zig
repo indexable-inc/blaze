@@ -1,5 +1,6 @@
 const std = @import("std");
 const rust = @import("../mod.zig");
+const audit = @import("../flow/drops/audit.zig");
 const mono = rust.mono;
 
 const header = mono.reduced[0..std.mem.indexOf(u8, mono.reduced, "pub const fn identity").?] ++
@@ -229,6 +230,7 @@ test "rust.ext_effects drop_with takes the only binding that provides its contex
     for (&table) |*case| case[1] = try std.mem.concat(std.testing.allocator, u8, &.{ contexts, case[1] });
     defer for (table) |case| std.testing.allocator.free(case[1]);
     try run(&table, false);
+    try audit.expect(.{ .drop_with = 12 });
 }
 test "rust.ext_effects drop_with ends each value once, in reverse order" {
     for (orders) |case| {
@@ -243,6 +245,7 @@ test "rust.ext_effects drop_with ends each value once, in reverse order" {
         const main = try code.getFn(*const fn () callconv(.c) i32, out.entry);
         try std.testing.expectEqual(case[0], main());
     }
+    try audit.expect(.{ .drop_with = 11 });
 }
 test "rust.ext_effects linear obligations are judged in each instance" {
     try run(&instances, true);

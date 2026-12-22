@@ -5,6 +5,7 @@ const A = std.mem.Allocator;
 const S = []const u8;
 const path = std.fs.path;
 const now = @import("../accel/platform.zig").now;
+const Meter = @import("../accel/meter.zig").Meter;
 const Session = @import("../rust/session.zig").Session;
 const WorkPool = @import("../fast/work_pool.zig").WorkPool;
 
@@ -61,7 +62,9 @@ pub fn enter(reader: ?Reader) ?Reader {
 }
 
 /// Builds every crate that the plan needs, in the plan's order when there is no pool.
-pub fn build(plan: *Session.Plan, front: *Session, reader: Reader, pool: ?*WorkPool) !void {
+/// Returns the instructions that took; with a pool, also whatever else the process did meanwhile.
+pub fn build(plan: *Session.Plan, front: *Session, reader: Reader, pool: ?*WorkPool) !u64 {
+    const total = Meter.start(if (pool == null) .thread else .process);
     const previous = enter(reader);
     defer current = previous;
     if (pool) |p| {
@@ -71,9 +74,12 @@ pub fn build(plan: *Session.Plan, front: *Session, reader: Reader, pool: ?*WorkP
     }
     while (true) {
         const start = now();
-        _ = try plan.next(front, Reader.read) orelse return;
+        const meter = Meter.start(.thread);
+        _ = try plan.next(front, Reader.read) orelse return total.spent();
         const ns = &plan.ns[plan.cursor - 1];
-        if (ns.* == 0) ns.* = @max(1, now() - start);
+        if (ns.* != 0) continue;
+        ns.* = @max(1, now() - start);
+        plan.instructions[plan.cursor - 1] = meter.spent();
     }
 }
 
