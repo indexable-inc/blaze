@@ -9,11 +9,13 @@ const session = @import("../rust/session.zig");
 const library_names = @import("library_names.zig");
 const library_image = @import("library_image.zig");
 const files = @import("files.zig");
+const verdicts = @import("verdicts.zig");
 const Library = @import("library.zig").Library;
 const Global = @import("../rust/types/ty.zig").Global;
 const Crate = @import("../rust/names/crate.zig").Crate;
 const below = @import("../rust/paths.zig").below;
 const stored = @import("../rust/body/mod.zig").stored;
+const Team = @import("../fast/team.zig").Team;
 const WorkPool = @import("../fast/work_pool.zig").WorkPool;
 const sources = @import("sources");
 const Place = library_names.Place;
@@ -26,6 +28,8 @@ pub const Root = struct {
     db: *session.Database,
     /// The last number in the row of the library that it lies on.
     on: u64,
+    /// `verdicts.content` of each crate above the library.
+    contents: []const verdicts.Key,
 };
 pub const Image = heap_image.Image(Root, sources.library_errors || library_names.usual_errors, 2);
 /// One package or workspace needs one.
@@ -39,6 +43,8 @@ pub const Dependencies = struct {
     refused: ?anyerror = null,
     /// False where a later run can read more of a crate: a script or a macro is missing.
     whole: bool,
+    /// By unit of the plan, of the crates in `db`.
+    contents: []const ?verdicts.Key,
 
     /// Gives `plan` the crates of its published packages and puts `front` on them. Null where there are none, or
     /// where one has an impl that nobody can place: the program that uses it reports that.
@@ -53,6 +59,8 @@ pub const Dependencies = struct {
             count += @intFromBool(in.*);
         }
         if (count == 0) return null;
+        const contents = try a.alloc(?verdicts.Key, part.len);
+        @memset(contents, null);
         place.kind = .dependencies;
         place.key = key(place.key, plan, keys, part);
         var refused: ?anyerror = null;
@@ -61,14 +69,16 @@ pub const Dependencies = struct {
             break :none null;
         }) |image| {
             const db = image.root.db;
-            var at = l.db.?.crates.len;
-            for (part, 0..) |in, i| if (in) {
-                try front.crates.append(a, db.crates[at]);
-                plan.built[i] = db.crates[at];
+            const mapped = db.crates[l.db.?.crates.len..];
+            var at: usize = 0;
+            for (part, plan.built, contents) |in, *built, *content| if (in) {
+                try front.crates.append(a, mapped[at]);
+                built.* = mapped[at];
+                content.* = image.root.contents[at];
                 at += 1;
             };
             front.base = db;
-            return .{ .db = db, .place = place, .image = image, .whole = true };
+            return .{ .db = db, .place = place, .image = image, .whole = true, .contents = contents };
         }
         try files.some(plan, front, reader, pool, part);
         const db = try a.create(session.Database);
@@ -85,6 +95,14 @@ pub const Dependencies = struct {
         };
         if (q.faults.items.len != 0) return null;
         front.base = db;
+        const Hashing = struct {
+            built: []const ?*const Crate,
+            out: []?verdicts.Key,
+            fn one(s: @This(), _: usize, i: usize) void {
+                if (s.built[i]) |c| s.out[i] = verdicts.content(c);
+            }
+        };
+        (Team{ .pool = pool }).each(part.len, Hashing{ .built = plan.built, .out = contents }, Hashing.one);
         var whole = true;
         for (db.crates[l.db.?.crates.len..]) |c| for (c.faults()) |f| {
             if (f.code.state() == .gap) whole = false;
@@ -93,7 +111,7 @@ pub const Dependencies = struct {
         if (refused) |err| if (err == error.ImageAddressTaken) {
             whole = false;
         };
-        return .{ .db = db, .place = place, .image = null, .refused = refused, .whole = whole };
+        return .{ .db = db, .place = place, .image = null, .refused = refused, .whole = whole, .contents = contents };
     }
 
     fn load(a: A, backing: A, l: *const Library, place: Place, count: usize) !?Image {
@@ -127,7 +145,15 @@ pub const Dependencies = struct {
         const dir = try d.place.open();
         defer dir.close(d.place.io);
         var buf: Place.Name = .{};
-        const root: Root = .{ .global = d.db.types.global, .db = d.db, .on = row[row.len - 1] };
+        const contents = try backing.alloc(verdicts.Key, d.db.crates.len - l.db.?.crates.len);
+        defer backing.free(contents);
+        var at: usize = 0;
+        for (d.contents) |content| if (content) |c| {
+            contents[at] = c;
+            at += 1;
+        };
+        std.debug.assert(at == contents.len);
+        const root: Root = .{ .contents = contents, .global = d.db.types.global, .db = d.db, .on = row[row.len - 1] };
         _ = try Image.save(library_image.Above{}, strange, l.names.?.memory, backing, d.place.io, dir, d.place.name(&buf), d.place.key, &root, if (d.image) |x| x.memory.len else 0);
         try library_names.prune(d.place.io, dir, ".dependencies", kept);
     }
@@ -136,7 +162,7 @@ pub const Dependencies = struct {
 /// Of everything that the crates which `part` marks are made from. What the library is made of is in its row.
 fn key(names: heap_image.Key, plan: *const session.Plan, keys: []const session.Key, part: []const bool) heap_image.Key {
     var h = Hash.init(.{});
-    for ([_]S{ "dependencies 1", &sources.library, &names }) |s| text(&h, s);
+    for ([_]S{ "dependencies 2", &sources.library, &names }) |s| text(&h, s);
     for (keys, part) |*unit, in| if (in) text(&h, unit);
     if (plan.macros) |m| for ([_]?*const @TypeOf(m.*){ m, if (m.own) |own| own.macros else null }) |given| {
         const macros = given orelse continue;
@@ -228,6 +254,12 @@ test "rust.mono an image of the dependencies answers as they do" {
             var cache: graph.Cache = .{ .a = mem, .io = t.io, .src_dir = try std.fs.path.join(mem, &.{ root, "src" }), .index_dir = root };
             var p = try project.Package.open(mem, &l, &cache, null, .{ .dir = try std.fs.path.join(mem, &.{ root, "app" }), .goal = .targets, .pool = pool, .kept = if (kept_apart) .{ .library = &l, .published = cache.src_dir } else null });
             var db = try p.front.queries(2);
+            const team: Team = .{ .pool = pool };
+            const at: verdicts.At = .{ .home = root, .base = place.key };
+            const hashed = try verdicts.keys(mem, &p.plan, p.keys, at, team);
+            var from = at;
+            if (l.dependencies) |d| from.contents = d.contents;
+            try t.expectEqualSlices(verdicts.Key, hashed, try verdicts.keys(mem, &p.plan, p.keys, from, team));
             const report = try checker.program(mem, t.allocator, &db, try p.crates(mem), .{ .pool = pool });
             var out: std.Io.Writer.Allocating = .init(a);
             try @import("report.zig").write(mem, &out.writer, root, "app", report);
