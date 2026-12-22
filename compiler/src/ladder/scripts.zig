@@ -111,14 +111,20 @@ pub fn lane(gpa: A, io: Io, w: *Io.Writer) !u8 {
     return 0;
 }
 
-/// Whether a finished run of this source's keys covered the first `limit` roots. Exit 1 when it did not.
+/// Whether a finished run of this source's keys covered the first `limit` roots, and readers still take each output of
+/// it. Exit 1 when not.
 pub fn finished(a: A, io: Io, home: S, limit: usize, w: *Io.Writer) !u8 {
     const store = try host.images.Store.open(a, io, try path.join(a, &.{ home, "host" })) orelse {
         try w.writeAll("no build script ran with the keys of this source\n");
         return 1;
     };
     try w.print("{d} build scripts have outputs or are for checking only, for the first {d} of {d} crates\n", .{ store.count, store.roots, limit });
-    return @intFromBool(store.roots < limit);
+    const unread = try store.unread(a) orelse {
+        try w.writeAll("the last run did not say which programs gave them: run --scripts\n");
+        return 1;
+    };
+    if (unread != 0) try w.print("{d} of them are from programs that no reader takes any more: run --scripts\n", .{unread});
+    return @intFromBool(store.roots < limit or unread != 0);
 }
 
 pub const Programs = enum { all, scripts, macros };
