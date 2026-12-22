@@ -373,6 +373,8 @@ test "rust.check reading directories tells the same changes as a look at each fi
     try tmp.dir.createDirPath(t.io, "odd");
     const there = [_]S{ "many/a.rs", "many/b.rs", "many/c.rs", "many/Large.rs", "few/a.rs", "odd/a.rs", "odd/\u{e9}.rs", "odd/b.rs" };
     for (there) |f| try tmp.dir.writeFile(t.io, .{ .sub_path = f, .data = f });
+    // Where case tells names apart, `LARGE.rs` is a file that nobody asked for.
+    const folds = if (tmp.dir.access(t.io, "many/LARGE.rs", .{})) true else |err| if (err == error.FileNotFound) false else return err;
     const missing = [_]S{ "many/new.rs", "many/large.rs", "many/inner.rs", "many/inner/mod.rs", "gone/a.rs", "gone/b.rs", "gone/c.rs", "gone/d.rs", "many/a.rs/x.rs", "odd/e\u{301}.rs", "odd/c.rs", "many/inner", "many/lone/mod.rs", "many/lone/deep/mod.rs", "odd/lone/mod.rs", "few/lone/mod.rs" };
     var all: std.ArrayList(Witness.Known) = .empty;
     for (there ++ missing) |f| {
@@ -402,6 +404,12 @@ test "rust.check reading directories tells the same changes as a look at each fi
             changed += @intFromBool(x.changed);
             x.is = try Witness.look(t.io, x.file);
         }
-        try t.expectEqual(step == .none or step == .make, changed == 0);
+        const asked = switch (step) {
+            .none, .make => false,
+            .write, .remove, .replace => |f| folds or for (there ++ missing) |name| {
+                if (std.mem.eql(u8, name, f)) break true;
+            } else false,
+        };
+        try t.expectEqual(asked, changed != 0);
     }
 }
