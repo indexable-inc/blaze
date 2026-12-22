@@ -16,7 +16,7 @@ pub const atomic = @import("atomic.zig");
 const vectors = @import("vectors.zig");
 pub const transfer = @import("transfer.zig");
 const measure = @import("measure.zig");
-pub const Op = enum { va_arg, widen_add_pairs, byte_sign_mask, rotate_left, rotate_right, caller_location, pointer_distance, raw_equal, volatile_load, volatile_store, unaligned_volatile_load, unaligned_volatile_store, value_size, value_alignment, vtable_size, vtable_alignment };
+pub const Op = enum { instruction_barrier, va_arg, widen_add_pairs, byte_sign_mask, rotate_left, rotate_right, caller_location, pointer_distance, raw_equal, volatile_load, volatile_store, unaligned_volatile_load, unaligned_volatile_store, value_size, value_alignment, vtable_size, vtable_alignment };
 pub const Binding = union(enum) { simple: Op, atomic: atomic.Spec, vector: vectors.Op, transfer: transfer.Spec };
 pub const Table = struct {
     entries: IdMap(Ty, Binding) = .empty,
@@ -141,6 +141,11 @@ pub fn emit(c: *C, binding: Binding, dest: Slot, args: []const g.Operand) !void 
             if (args.len != 0) return error.CallArity;
             try next(c, dest);
         },
+        .instruction_barrier => {
+            // The scope: every one but the full system is reserved, and acts as it.
+            if (args.len != 1) return error.CallArity;
+            try c.b.instructionBarrier();
+        },
         .rotate_left, .rotate_right => {
             if (args.len != 2) return error.CallArity;
             try rotation(dest.t, try c.operandType(args[0]), try c.operandType(args[1]));
@@ -249,6 +254,7 @@ pub fn evaluate(f: *eval.Frame, binding: Binding, dest: eval.Slot, args: []const
             try f.write(dest, values[0].bits);
             f.varargs = values[1..];
         },
+        .instruction_barrier => return error.GapVendorIntrinsic,
         .rotate_left, .rotate_right => {
             if (args.len != 2) return error.CallArity;
             const x = try f.operand(args[0]);

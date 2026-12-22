@@ -42,6 +42,7 @@ pub const Entry = struct {
         if (e.c_abi and records_api.nominal(c.ts, result)) {
             const rec = try records_api.lookup(c.records, result);
             if (rec.fields.len == 1 and rec.compact()) return c.b.ret(try c.read(0));
+            if (rec.number() != null) return c.b.ret(try rec.combine(c, .{ .lo = try c.read(0), .hi = ssa.NONE }));
             if (rec.compact() and e.result == null) return c.b.ret(try floats.bits(c.b, try rec.combine(c, .{ .lo = try c.read(0), .hi = try c.read(1) }), c.b.ret_type));
         }
         if (e.indirect) |ptr| {

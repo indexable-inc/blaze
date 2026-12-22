@@ -51,6 +51,8 @@ pub const Product = struct {
     test_mode: bool = false,
     /// What the target declares, for a file compiled on its own.
     cfg: []const @import("../names/cfg.zig").Value = &.{},
+    /// Whose calling convention the module follows. The caller's own machine, unless it only scores.
+    target: ?ssa.convention.Target = ssa.convention.host,
     entry: ssa.FnId = 0,
     module: ssa.Module = .{},
     chain: u32 = 0,
@@ -741,7 +743,7 @@ pub const Queue = struct {
 
     /// Code calls these routines without naming them. That is no edge for effects: arithmetic has none.
     fn softFloats(self: *Queue, g: *const Body, depth: u32) !void {
-        const row = ssa.convention.of(ssa.convention.host orelse return);
+        const row = ssa.convention.of(self.out.target orelse return);
         var set: soft.Set = .empty;
         for (g.blocks) |block| for (try code.range(cfg.Statement, g.statements, block.statements)) |stmt| {
             if (stmt != .assign) continue;
@@ -781,7 +783,11 @@ pub const Queue = struct {
     fn visit(self: *Queue, v: anytype, args: T, depth: u32, parent: ?Body) anyerror!@TypeOf(v) {
         const V = @TypeOf(v);
         if (V == T) {
-            if (parent == null) return fold.subst(self.ts, v, args);
+            // Drops are elaborated from these types, so each names what it owns.
+            if (parent == null) {
+                const t = try fold.subst(self.ts, v, args);
+                return if (self.ts.flags(t).has_alias) self.concrete(t, T.no_args) else t;
+            }
             // A list holds the arguments of an item, which keep their witnesses.
             return if (self.ts.tag(v) == .list) self.concrete(v, args) else self.represent(v, args);
         }
@@ -861,7 +867,7 @@ pub const Queue = struct {
             .routines = &self.routines,
             .location = if (self.ids.get(job.key)) |instance| instance.location else false,
             .export_c = job.c,
-            .target = ssa.convention.host,
+            .target = self.out.target,
         };
     }
 
