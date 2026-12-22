@@ -247,27 +247,36 @@ fn together(a: A, io: Io, lib: *const Library, oracles: rustc.Oracles, programs:
     const files = try a.alloc(S, units.len);
     for (units, files) |u, *digest| digest.* = if (std.mem.eql(u8, u.package.dir, app)) "" else try a.dupe(u8, &try snapshot(a, io, u.package.dir, .package, null));
     const runs = try a.alloc(Run, programs.len);
-    var built = false;
+    // Who else is in the package changes no answer, so rustc builds only the programs without one, and their crates.
+    var fresh: std.ArrayList(Program) = .empty;
+    const wanted = try a.alloc(bool, units.len);
+    for (units, wanted) |u, *yes| yes.* = std.mem.eql(u8, u.package.dir, app);
     for (programs, text.modules, runs) |p, source, *r| {
         var inputs: std.ArrayList(S) = .empty;
         var argvs: std.ArrayList([]const S) = .empty;
         try inputs.appendSlice(a, &.{ head, temporary, p.name, source });
         try argvs.append(a, theirs.shared);
-        for (try needed(a, units, p), theirs.commands, files) |yes, argv, digest| if (yes) {
+        const needs = try needed(a, units, p);
+        for (needs, theirs.commands, files) |yes, argv, digest| if (yes) {
             try inputs.append(a, digest);
             if (argv.len != 0) try argvs.append(a, argv);
         };
         r.* = .{ .program = p, .id = try rustc.digest(a, top, argvs.items, inputs.items), .expected = null };
         r.expected = try oracles.load(a, io, r.id);
-        if (r.expected != null or built) continue;
+        if (r.expected != null) continue;
+        try fresh.append(a, p);
+        for (wanted, needs) |*all_of, yes| all_of.* = all_of.* or yes;
+    }
+    if (fresh.items.len != 0) {
         try cwd.createDir(io, try join(a, &.{ top, "rustc" }), .default_dir);
+        // Ours is built, so nothing else reads this file.
+        try cwd.writeFile(io, .{ .sub_path = try join(a, &.{ app, "src", "main.rs" }), .data = (try joined(a, fresh.items)).main });
         var reads: std.ArrayList(S) = .empty;
         for (units) |u| try reads.append(a, u.package.dir);
         for (made.plan.?.scripts) |script| if (script) |done| try reads.append(a, done.out_dir);
         for (reads.items) |*dir| dir.* = try cwd.realPathFileAlloc(io, dir.*, a);
         const oracle: rustc.Confined = try .init(a, io, top, reads.items);
-        for (theirs.commands) |argv| if (argv.len != 0) try oracle.build(a, io, argv);
-        built = true;
+        for (theirs.commands, wanted) |argv, yes| if (yes and argv.len != 0) try oracle.build(a, io, argv);
     }
     const compared = now();
     const all_runs: Runs = .{ .io = io, .app = app, .ours = made.programs[0], .theirs = theirs.program, .oracles = oracles, .runs = runs };
@@ -280,7 +289,7 @@ fn together(a: A, io: Io, lib: *const Library, oracles: rustc.Oracles, programs:
             matched += @intFromBool(same);
         } else |err| try w.print("run: {s} FAILED {t}\n", .{ r.program.name, err });
     }
-    try w.print("rustc {d:.2}s, runs {d:.2}s\n", .{ seconds(compared - start), seconds(now() - compared) });
+    try w.print("rustc {d:.2}s for {d} programs without a kept answer, runs {d:.2}s\n", .{ seconds(compared - start), fresh.items.len, seconds(now() - compared) });
     return matched;
 }
 

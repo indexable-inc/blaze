@@ -134,7 +134,7 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
     lease.pool.parallelForSteal(samples.items.len, &batch, Batch.one);
     if (batch.unwritten) |err| return err;
     var steady = true;
-    if (chosen.items.len != 0) batch.matched += try packages.run(std.heap.smp_allocator, io, &lib, batch.oracles, chosen.items, try library_cfg.panic(), lease.pool, if (opts.twice or opts.only == null) &steady else null, w);
+    if (chosen.items.len != 0) batch.matched += try packages.run(std.heap.smp_allocator, io, &lib, batch.oracles, chosen.items, try library_cfg.panic(), lease.pool, if (opts.twice) &steady else null, w);
     try w.print("run: {d}/{d} programs match rustc, {d:.1}s, of which the library {d:.1}s, {d:.0} G instructions\n", .{ batch.matched, total, @as(f64, @floatFromInt(now() - start)) / 1e9, @as(f64, @floatFromInt(loaded)) / 1e9, @as(f64, @floatFromInt(meter.spent())) / 1e9 });
     return @intFromBool(batch.matched != total or !steady);
 }
