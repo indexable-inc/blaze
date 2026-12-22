@@ -18,8 +18,6 @@ pub const Destructors = IdMap(ty.Ty, void);
 /// An instance has no lifetimes left to check, so its loans are proved in the generic body.
 pub const Part = enum {
     whole,
-    /// Every check of a generic body, without a graph to run. The graph that comes out is not for use.
-    proof,
     /// The graph of an instance whose generic body has its proof. What its types owe is still checked.
     instance,
 };
@@ -29,14 +27,15 @@ pub const Facts = struct {
     destructors: Destructors = .empty,
     deref: [2]?ids.Def = .{ null, null },
     projected: IdMap(ids.Def, ty.Mutability) = .empty,
+    /// The body is this coroutine. It runs on the tuple of what the coroutine captured, so its parts
+    /// end one by one there, while outside only the state says what a coroutine still holds.
+    coroutine: ?struct { kind: @import("../../types/query.zig").Coroutine.Kind, ty: ty.Ty } = null,
     context: ?ty.Ty = null,
-    generator: bool = false,
     /// See `check/loans.zig`.
     args: ty.List = .no_args,
     paid: ?*@import("../check/constrain.zig").Paid = null,
     needs: ?*@import("../check/constrain.zig").Needs = null,
     part: Part = .whole,
-    captured: []const typed.Capture = &.{},
     mutable: []const bool = &.{},
     pin: ?ids.Def = null,
     formats: @import("format.zig").Plans = .{},
@@ -97,7 +96,7 @@ pub const Facts = struct {
                 .free => error.GapAliasOwnership,
             },
             .slice, .dynamic, .foreign => error.GapUnsizedOwnership,
-            .coroutine, .coroutine_closure => error.GapCoroutineOwnership,
+            .coroutine_closure => error.GapCoroutineOwnership,
             .pattern => error.GapPatternOwnership,
             .param => error.GapParameterOwnership,
             .closure => error.GapCaptureOwnership,
@@ -279,6 +278,7 @@ pub const Facts = struct {
                 if (result == .drop) try f.drop_fields.put(solver.table.a, v, captures);
                 break :blk result;
             },
+            .coroutine => .drop,
             .array => |array| blk: {
                 const elem = try f.within(solver, v, array.elem, depth) orelse return null;
                 if (elem != .drop) break :blk elem;
@@ -407,17 +407,16 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
             break :scan;
         }
     };
-    // The solver asks the closure's own item for any other closure.
-    for (t.closures, 0..) |closure, index| {
-        try facts.closures.put(a, closure.def, index);
-        try closure.record(&table);
-    }
+    // The solver has to ask the closure's own item: in an instance, a type can hold the same closure
+    // with other arguments, as a `map` of a `map` does.
+    for (t.closures, 0..) |closure, index| try facts.closures.put(a, closure.def, index);
     for (columns) |col| for (col) |v| {
         _ = try facts.classify(&solver, v, 0);
     };
-    for (t.closures) |closure| for (closure.captures) |capture| {
-        _ = try facts.classify(&solver, capture.ty, 0);
-    };
+    for (t.closures) |closure| {
+        for (closure.captures) |capture| _ = try facts.classify(&solver, capture.ty, 0);
+        if (closure.coroutine != null) _ = try facts.classify(&solver, try @import("future.zig").state(a, ts, closure.captures), 0);
+    }
     if (t.closures.len != 0) {
         const mutable = try a.alloc(bool, h.locals.len);
         @memset(mutable, false);
@@ -426,14 +425,6 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
         };
         facts.mutable = mutable;
     }
-    for (h.exprs, 0..) |node, i| if (node == .closure and ts.tag(t.expr_ty[i]) == .coroutine) {
-        switch (node.closure.kind) {
-            .async_block, .gen_block => {
-                try facts.behavior.put(a, t.expr_ty[i], .move);
-            },
-            else => return error.GapCoroutineKind,
-        }
-    };
     for (h.exprs, 0..) |node, i| if (node == .format) {
         const plan = try facts.formats.collect(a, ts, q, t, i, node.format);
         _ = try facts.classify(&solver, plan.array, 0);

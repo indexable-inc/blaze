@@ -51,7 +51,9 @@ on the ReleaseFast ladder executable for peak RSS including allocator overhead.
   thread-safe backing allocators.
 * To share a sysroot, set `session.base` to its indexed database. The
   exact crate pointers in that database must prefix the new plan. Keep the
-  base alive. Only definition locations and impl buckets cross the boundary.
+  base alive. Definition locations, impl buckets and the checked bodies and
+  graphs of the library cross the boundary. Such a body is worked out in the
+  library's own database, so it cannot read an impl of the crates above it.
 * Create one worker per concurrent lane. Its arena and the name tables must
   outlive all users of the answers. Set `worker.current` for crate-relative
   `traitsInScope` calls. Collect faults from every lane, including the one

@@ -143,7 +143,8 @@ const Search = struct {
 
     fn visit(m: *Search, s: anytype, source: Term, g: Term) anyerror!?Result {
         const cache = &s.table.bounds;
-        if (cache.entries.getPtr(source)) |idx| return m.probe(s, idx, g);
+        // A copy: a probe may ask for other bounds, and a new entry moves the table.
+        if (cache.entries.get(source)) |idx| return m.probe(s, &idx, g);
         var idx: Index = .{};
         var keep = false;
         defer if (!keep) idx.deinit(s.table.a);

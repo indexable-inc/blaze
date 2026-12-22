@@ -112,7 +112,7 @@ pub fn lowerWith(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body, op
     if (body.locals.len > std.math.maxInt(u32) / stride) return error.TooManyLocals;
     const plan = try calls.definition(ts, body, opts);
     const sig = plan.signature();
-    var b = try Builder.init(a, "", sig.params, sig.result);
+    var b = try Builder.define(a, "", sig);
     defer b.deinit();
     // A branch to the first graph block must not reload the arguments.
     const prologue = needsPrologue(body);
@@ -182,7 +182,7 @@ pub fn lowerWith(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body, op
             .call => |call| try calls.emit(&c, call, opts),
             .tail_call => return error.GapTailCall,
             .assert => |check| try @import("dispatch.zig").assertion(&c, c.block, check, opts),
-            .yield, .false_edge, .false_unwind => return error.InvalidLoweredTerminator,
+            .yield, .canceled, .false_edge, .false_unwind => return error.InvalidLoweredTerminator,
         }
     }
     if (c.trap_block) |id| {

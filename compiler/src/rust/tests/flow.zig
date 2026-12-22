@@ -358,7 +358,7 @@ test "rust.flow alternatives, nested bindings and the rest of a slice bind" {
 // The results are the ones of rustc.
 test "rust.flow a pattern compares with a constant part by part" {
     const run = @import("programs.zig").expectSource;
-    const items = " #[lang=\"copy\"] trait Copy{} impl Copy for E{} impl Copy for P{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} #[lang=\"structural_peq\"] trait Same{} #[lang=\"eq\"] trait Equal<R:?Sized=Self>{fn eq(&self,o:&R)->bool;} " ++
+    const items = " #[lang=\"copy\"] trait Copy{} impl Copy for E{} impl Copy for P{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} #[lang=\"drop_glue\"] fn drop_glue<T>(_: &mut T) {} #[lang=\"structural_peq\"] trait Same{} #[lang=\"eq\"] trait Equal<R:?Sized=Self>{fn eq(&self,o:&R)->bool;} " ++
         "impl Equal for str{fn eq(&self,o:&str)->bool{let a=unsafe{&*(self as *const str as *const [u8])}; let b=unsafe{&*(o as *const str as *const [u8])}; match (a,b){([],[])=>true,([x],[y])=>*x==*y,([x,v],[y,w])=>*x==*y&&*v==*w,_=>false}}} " ++
         "struct P{x:i8,y:(bool,f64)} impl Same for P{} enum E{F,G(u8,i32),H{a:&'static u8}} impl Same for E{} " ++
         "const P0:P=P{x:-3,y:(true,0.5)}; const E0:E=E::G(7,-9); const E1:E=E::H{a:&4}; const S:&[i16]=&[1,2]; const T:&str=\"ab\"; const Z:&u8=&3; const N:f32=-1.5; const A:[E;2]=[E::F,E::G(1,2)]; ";
@@ -973,6 +973,39 @@ test "rust.flow a default method knows that Self has the trait" {
 }
 
 // Every row was run through rustc.
+test "rust.flow the value written in the type of an object hides the one of a supertrait" {
+    const n = " trait It{type I; fn nx(&mut self)->Self::I;} trait M<'a>:It<I=&'a mut u8>{} struct E<'a>(&'a u8); impl<'a> It for E<'a>{type I=&'a mut u8; fn nx(&mut self)->Self::I{loop{}}} impl<'a> M<'a> for E<'a>{}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a>(s:&mut (dyn M<'a,I=&'a mut u8>+'a))->&'a mut u8 {s.nx()}" ++ n, 0 },
+        .{ "fn f<'a>(s:&mut (dyn M<'a>+'a))->&'a mut u8 {s.nx()}" ++ n, 0 },
+        .{ "fn f<'a,'b>(s:&mut (dyn M<'a,I=&'b mut u8>+'a))->&'b mut u8 {s.nx()}" ++ n, 0 },
+        .{ "fn f<'a,'b>(s:&mut (dyn M<'a,I=&'b mut u8>+'a))->&'a mut u8 {s.nx()}" ++ n, 1 },
+        .{ "fn f<'a,'b>(s:&'b mut E<'a>)->&'b mut (dyn M<'a,I=&'a mut u8>+'b) {s}" ++ n, 0 },
+        .{ "fn f<'a,'b>(s:&'b mut E<'a>)->&'b mut (dyn M<'a,I=&'b mut u8>+'b) {s}" ++ n, 1 },
+    });
+}
+
+// Every row was run through rustc.
+test "rust.flow an auto trait can rest on a bound that names no lifetime" {
+    const n = " auto trait Au{} trait Al{} struct G; impl Al for G{} impl<'a> Al for &'a u8{} struct Bx<T,A>(T,A); impl<T:Au,A:Al+Au> Au for Bx<T,A>{} fn need<'a,T:Au>(t:T,o:&'a u8)->&'a u8{o}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a>(b:Bx<&'a u8,G>,o:&'a u8)->&'a u8 {need(b,o)}" ++ n, 0 },
+        .{ "fn f<'a,'b>(b:Bx<&'a u8,G>,o:&'b u8)->&'a u8 {need(b,o)}" ++ n, 1 },
+    });
+}
+
+// Every row was run through rustc.
+test "rust.flow the signature of a closure proves its own bounds" {
+    const n = " fn id<T>(x:&mut T)->&mut T{x} fn d<T,F:FnOnce(&mut T)->&mut T>(f:F){} fn two<T,F:FnOnce(&mut T)->(&mut T,u8)>(f:F){} fn need<'a,T:'a>(x:&'a u8){}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<T>() {d::<T,_>(|x|id(x))}" ++ n, 0 },
+        .{ "fn f<T>() {two::<T,_>(|x|(id(x),1))}" ++ n, 0 },
+        .{ "fn f<T>() {|x:&u8|need::<'_,T>(x);}" ++ n, 0 },
+        .{ "fn f<'a,T>(o:&'a u8) {||need::<'a,T>(o);}" ++ n, 1 },
+    });
+}
+
+// Every row was run through rustc.
 test "rust.flow a signature proves what the arguments of its projections need" {
     const n = " fn need<'a,T:'a>(){} trait Id{type O;} impl<T> Id for T{type O=u8;} trait As<A>{type O;}";
     try sources(false, [_]struct { []const u8, u16 }{
@@ -997,6 +1030,15 @@ test "rust.flow a temporary lives as long as the bindings that the source extend
         .{ "fn f()->i32 {let x=h(&g()); x.0} fn h(x:&Own)->&Own{x}" ++ own, 716 },
         .{ "fn f()->i32 {let x; x=&g(); x.0}" ++ own, 716 },
         .{ "fn f(c:bool)->&'static Own {let x=if c {&g()} else {&g()}; x}" ++ own, 515 },
+    });
+}
+
+test "rust.flow what a matched value lends from lives as long as the statement around the match" {
+    const own = " struct Own(i32); impl D for Own{fn release(&mut self){}} fn g()->Own{Own(1)} enum O<T>{S(T),N} impl Own{fn lend(&self)->O<&i32>{O::S(&self.0)}}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f()->i32{h(match g().lend(){O::S(x)=>x,O::N=>&2})} fn h(x:&i32)->i32{*x}" ++ own, 0 },
+        .{ "fn f()->i32{let x=*match g().lend(){O::S(x)=>x,O::N=>return 0}; x}" ++ own, 0 },
+        .{ "fn f()->i32{let x=match g().lend(){O::S(x)=>x,O::N=>&2}; *x}" ++ own, 716 },
     });
 }
 
@@ -1153,10 +1195,82 @@ test "rust.flow the body around a closure checks the lifetimes that its signatur
 test "rust.flow an object names one type for a member however many bounds name it" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f<'a,T>(s:&mut (dyn J<'a,T,Item=&'a mut T>+'a))->&'a mut T{s.next()} trait I{type Item;fn next(&mut self)->Self::Item;} trait J<'a,T:'a>:I<Item=&'a mut T>{}", 0 },
-        .{ "fn f<'a>(s:B<&'a i32,G>){r(s)} auto trait Send{} fn r<X:Send>(x:X){} struct G; trait Q{} impl Q for G{} struct B<T,X>(*const T,X); impl<T,X:Q> Send for B<T,X>{}", 0 },
     });
     try sources(false, [_]struct { enum { refused }, []const u8, u16 }{
         .{ .refused, "fn f<'a,'b,T>(s:&mut (dyn J<'a,T,Item=&'a mut T>+'a))->&'b mut T{s.next()} trait I{type Item;fn next(&mut self)->Self::Item;} trait J<'a,T:'a>:I<Item=&'a mut T>{}", 521 },
+    });
+}
+
+test "rust.flow a reference in a signature says that all its object or function type names lives as long" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a,G>(g:G)->K<'a,G>{h(g,&1)} fn h<'a,G>(g:G,c:&'a i32)->K<'a,G>{loop{}} struct K<'a,G>{g:G,o:&'a dyn Q<G>} trait Q<G>{}", 0 },
+        .{ "fn f<'a,G>(g:G)->K<'a,G>{h(g,&1)} fn h<'a,G>(g:G,c:&'a i32)->K<'a,G>{loop{}} struct K<'a,G>{g:G,o:&'a fn(G)}", 0 },
+        .{ "fn f<'a,'b>(o:&'a fn(&'b i32),g:&'b i32)->&'a i32{g}", 0 },
+        .{ "fn f<'a,'b>(o:&'a dyn for<'x> Q<&'b i32,&'x i32>,g:&'b i32)->&'a i32{g} trait Q<G,H>{}", 0 },
+        .{ "fn f<'a,'b>(o:&'a fn(&'b i32),g:&'a i32)->&'b i32{g}", 1 },
+    });
+}
+
+test "rust.flow a dropped field has the type that its projection stands for, and an array of unknown length may drop" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(b:V<W>){} struct W; trait L{type S;} impl L for W{type S=O<i32>;} struct V<A:L>{s:A::S} impl<A:L> D for V<A>{fn release(&mut self){}} struct O<T>(T); impl<T> D for O<T>{fn release(&mut self){}}", 0 },
+        .{ "fn f(a:R<P,u8>)->i32{match a{R::A(_)=>1,R::B(_)=>2}} enum R<T,E>{A(T),B(E)} const N:usize=2; struct P{a:[O;N]} struct O; impl D for O{fn release(&mut self){}}", 0 },
+    });
+}
+
+test "rust.flow a closure body means the lifetimes of the function around it by their names" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a,'b>(s:&'a i32)->i32 {let c=||{let y:&'b i32=s; *y}; c()}", 1 },
+        .{ "fn f<'a>(s:&'a i32)->i32 {let c=||{let y:&'a i32=s; *y}; c()}", 0 },
+        .{ "fn f<'a:'b,'b>(s:&'a i32,t:&'b i32)->i32 {let c=||{let y:&'b i32=s; *y+*t}; c()}", 0 },
+        .{ "fn f<'a:'b,'b>(s:&'a i32,t:&'b i32)->i32 {let c=||{let y:&'a i32=t; *y+*s}; c()}", 1 },
+        .{ "fn f<'a,'b>(s:&'a i32,t:&'b &'a i32)->i32 {let c=||{let y:&'b i32=s; *y+**t}; c()}", 0 },
+        .{ "fn f<'a,'b>(s:&'a i32,t:&'b i32)->i32 {let c=||{let d=||{let y:&'b i32=s; *y}; d()+*t}; c()}", 1 },
+        .{ "fn f<'a,'b>(s:&'a i32,t:&'b i32)->i32 {let c=||{let d=||{let y:&'b i32=t; *y}; d()+*s}; c()}", 0 },
+        .{ "fn f<'a>(s:&'a i32) {let c=||{let n=1; let y:&'a i32=&n; *y+*s}; c();}", 597 },
+        .{ "fn f<'a>(s:&'a i32) {let c=|y:&'a i32|{*y+*s}; let n=1; c(&n);}", 597 },
+        .{ "fn f<'a,'b>(s:&'a i32,t:&'b i32) {let c=||{g::<&'b i32>(s)}; c(); t;} fn g<T>(t:T){}", 1 },
+        .{ "fn f<'a,'b>(s:&'a i32,t:&'b i32) {let c=||{g::<&'a i32>(s)}; c(); t;} fn g<T>(t:T){}", 0 },
+        .{ "fn f<'a>(s:&'a i32) {let c=||{let y:&'static i32=s; *y}; c();}", 1 },
+        .{ "fn f<'a,T>(s:&'a T)->&'a T {let c=||{let y:&'a T=s; y}; c()}", 0 },
+        .{ "fn f<'x:'x,'a>(s:&'a V<'x>)->&'x i32{let c=||{let y:&'x i32=s.0; y}; c()} struct V<'x>(&'x i32);", 0 },
+    });
+}
+
+test "rust.flow an object can be coerced to itself, and a wrapper goes through its last field" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a,G>(o:&'a dyn Q<G>,g:G)->E<'a,G> {E(g,o)} trait Q<G>{} struct E<'a,G:'a>(G,&'a dyn Q<G>);", 0 },
+        .{ "fn f<'a,G>(o:&'a mut (dyn Q<G>+'static))->&'a mut (dyn Q<G>+'a) {o} trait Q<G>{}", 0 },
+        .{ "fn f<'a,'b>(o:&'b mut (dyn Q<&'a i32>+'b))->&'b mut (dyn Q<&'b i32>+'b) where 'a:'b {o} trait Q<G>{}", 1 },
+        .{ "fn f<'a,'b>(o:&'a (dyn Q<i32>+'a),b:&'b i32)->&'a (dyn Q<i32>+'b) {o} trait Q<G>{}", 1 },
+        .{ "fn f<'a,T>(o:&'a V<V<N<&'a T>>>)->&'a V<V<dyn Q<&'a T>+'a>> {o} trait Q<G>{} struct V<T:?S>{n:i32,t:T} struct N<T>(T); impl<'a,T> Q<&'a T> for N<&'a T>{}", 0 },
+        .{ "fn f<'a,'b,T>(o:&'a V<V<N<&'a T>>>)->&'a V<V<dyn Q<&'b T>+'a>> {o} trait Q<G>{} struct V<T:?S>{n:i32,t:T} struct N<T>(T); impl<'a,T> Q<&'a T> for N<&'a T>{}", 1 },
+        .{ "fn f<'a,'b,T>(o:&'a W<&'b T,N<T>>)->&'a W<&'a T,dyn Q+'a> where 'b:'a {o} trait Q{} struct W<X,T:?S>{n:fn(X)->X,t:T} struct N<T>(T); impl<T> Q for N<T>{}", 1 },
+        .{ "fn f<'c,C>(s:&'c i32,c:C)->C::R where C:U<<N<&'c i32> as J>::O> {N(s).d(c)} trait K<I>{type R;} trait U<I>:K<I>{} trait J:S{type O; fn d<C>(self,c:C)->C::R where C:U<Self::O>;} struct N<T>(T); impl<'x> J for N<&'x i32>{type O=&'x i32; fn d<C>(self,c:C)->C::R where C:U<Self::O>{loop{}}}", 0 },
+        .{ "fn f<'c,'d,C>(s:&'c i32,c:C)->C::R where C:U<<N<&'d i32> as J>::O> {N(s).d(c)} trait K<I>{type R;} trait U<I>:K<I>{} trait J:S{type O; fn d<C>(self,c:C)->C::R where C:U<Self::O>;} struct N<T>(T); impl<'x> J for N<&'x i32>{type O=&'x i32; fn d<C>(self,c:C)->C::R where C:U<Self::O>{loop{}}}", 1 },
+    });
+}
+
+test "rust.flow an auto trait rests on an impl of another trait that no lifetime changes" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a>(x:&'a i32) {let c=At(&raw const *x); need(c)} fn need<T:Sy>(t:T){} auto trait Sy{} struct At<T>(T); impl<T:Pr> Sy for At<T>{} trait Pr{} impl<T> Pr for *const T{}", 0 },
+        .{ "fn f<'a>(x:&'a i32) {let c=At(W(x)); need(c)} fn need<T:Sy>(t:T){} auto trait Sy{} struct At<T>(T); impl<T:Pr> Sy for At<T>{} trait Pr{} struct W<'x>(&'x i32); impl<'x> Pr for W<'x>{}", 0 },
+        .{ "fn f<'c,I,T>(p:I,v:&'c mut T) where I:It<O=T>{cw(v,|c|p.d(c))} struct Cs<'c,T>(&'c mut T); trait Cn<I>{type R;} impl<'c,T:'c> Cn<T> for Cs<'c,T>{type R=Cs<'c,T>;} trait It{type O; fn d<X:Cn<Self::O>>(self,c:X)->X::R;} fn cw<T,F:FnOnce(Cs<'_,T>)->Cs<'_,T>>(v:&mut T,f:F){}", 0 },
+    });
+    try sources(false, [_]struct { enum { refused }, []const u8, u16 }{
+        .{ .refused, "fn f<'a>(x:&'a i32) {let c=At(W(x)); need(c)} fn need<T:Sy>(t:T){} auto trait Sy{} struct At<T>(T); impl<T:Pr> Sy for At<T>{} trait Pr{} struct W<'x>(&'x i32); impl Pr for W<'static>{}", 1 },
+    });
+}
+
+test "rust.flow a closure's call lifetime is owed to the body around it through what outlives it" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<W:Fn(i32)>(w:W) {sc(|s|sp(s,||w(1)))} struct Sc<'s,'e:'s>(fn(&'s i32)->&'s i32,fn(&'e i32)->&'e i32); fn sc<'e,F,T>(f:F)->T where F:for<'s> FnOnce(&'s Sc<'s,'e>)->T{loop{}} fn sp<'s,'e,F:FnOnce()+'s>(s:&'s Sc<'s,'e>,f:F){}", 0 },
+        .{ "fn f<W:Fn(i32)>(w:W) {sc(|s|sh(|t|sp(s,move||{let x=t;})))} struct Sc<'s,'e:'s>(fn(&'s i32)->&'s i32,fn(&'e i32)->&'e i32); fn sc<'e,F,T>(f:F)->T where F:for<'s> FnOnce(&'s Sc<'s,'e>)->T{loop{}} fn sp<'s,'e,F:FnOnce()+'s>(s:&'s Sc<'s,'e>,f:F){} fn sh<F:FnMut(i32)>(f:F){}", 0 },
+        .{ "fn f(w:&i32) {sc(|s|sh(|t|sp(s,||{let x=w;})))} struct Sc<'s,'e:'s>(fn(&'s i32)->&'s i32,fn(&'e i32)->&'e i32); fn sc<'e,F,T>(f:F)->T where F:for<'s> FnOnce(&'s Sc<'s,'e>)->T{loop{}} fn sp<'s,'e,F:FnOnce()+'s>(s:&'s Sc<'s,'e>,f:F){} fn sh<F:FnMut(i32)>(f:F){}", 0 },
+        .{ "fn f(w:&i32) {sc(|s|{let q=1; sp(s,||{let x=&q;})})} struct Sc<'s,'e:'s>(fn(&'s i32)->&'s i32,fn(&'e i32)->&'e i32); fn sc<'e,F,T>(f:F)->T where F:for<'s> FnOnce(&'s Sc<'s,'e>)->T{loop{}} fn sp<'s,'e,F:FnOnce()+'s>(s:&'s Sc<'s,'e>,f:F){}", 597 },
+        .{ "fn f(w:i32) {sc(|s|sp(s,||{let x=&w;}))} struct Sc<'s,'e:'s>(fn(&'s i32)->&'s i32,fn(&'e i32)->&'e i32); fn sc<F,T>(f:F)->T where F:for<'s> FnOnce(&'s Sc<'s,'static>)->T{loop{}} fn sp<'s,'e,F:FnOnce()+'s>(s:&'s Sc<'s,'e>,f:F){}", 597 },
+        .{ "fn f<'e>(o:&Oo<'e>,w:&'e i32) {let k=1; o.go(|s|sp(s,||{let x=&k;}))} struct Oo<'e>(fn(&'e i32)->&'e i32); impl<'e> Oo<'e>{fn go<F:for<'s> FnOnce(&'s Sc<'s,'e>)>(&self,f:F){}} struct Sc<'s,'e:'s>(fn(&'s i32)->&'s i32,fn(&'e i32)->&'e i32); fn sp<'s,'e,F:FnOnce()+'s>(s:&'s Sc<'s,'e>,f:F){}", 597 },
+        .{ "fn f(w:&i32) {sc(|s|sp(s,||{let x=w;}))} struct Sc<'s>(fn(&'s i32)->&'s i32); fn sc<F:for<'s> FnOnce(&'s Sc<'s>)>(f:F){} fn sp<'s,F:FnOnce()+'s>(s:&'s Sc<'s>,f:F){}", 597 },
     });
 }
 
@@ -1418,6 +1532,8 @@ test "rust.flow the value of an opaque type owes its bounds and has only lifetim
         .{ "fn f<'a,'b>(x:&'a u8,y:&'b u8)->impl M {W{x,y}}" ++ opaques, 0 },
         .{ "fn f<'a,'b:'a>(x:&'a u8,y:&'b u8)->impl M+'a {let mut p=V{x}; p=V{x:y}; p}" ++ opaques, 0 },
         .{ "fn f<'a,'b>(x:&'a i32,y:&'b i32)->impl Fn()->i32 {move|| *x+*y}", 0 },
+        // Beside a projection.
+        .{ "fn f<'a,I:It>(i:I,x:&'a u8)->(I::T,impl M+'a) {(i.t(),V{x})} trait It{type T; fn t(self)->Self::T;}" ++ opaques, 0 },
         // Inside another type, and inside the bound of another opaque type.
         .{ "fn f<'a>(x:&'a u8)->Own<impl M+'a> {Own(V{x})}" ++ opaques, 0 },
         .{ "fn f<'a>(x:&'a u8)->impl It<T=impl M+'a> {J(x)} trait It{type T;} struct J<'a>(&'a u8); impl<'a> It for J<'a>{type T=V<'a>;}" ++ opaques, 0 },
@@ -1448,7 +1564,7 @@ test "rust.flow an opaque type captures an elided lifetime wherever the result n
         .{ false, "fn f(x:&u8)->Own<impl M> {Own(V{x})}" ++ opaques },
     }) |row| {
         errdefer std.debug.print("source: {s}\n", .{row[1]});
-        const r = try loweredIn(.rust2021, .whole, a, ts, symbols, try std.mem.concat(a, u8, &.{ row[1], " #[rustc_coinductive] #[lang=\"sized\"] trait S {} #[lang=\"copy\"] trait C {} #[lang=\"drop\"] trait D {fn release(&mut self);}" }));
+        const r = try loweredIn(.rust2021, .whole, a, ts, symbols, try std.mem.concat(a, u8, &.{ row[1], " #[rustc_coinductive] #[lang=\"sized\"] trait S {} #[lang=\"copy\"] trait C {} #[lang=\"drop\"] trait D {fn release(&mut self);} #[lang=\"drop_glue\"] fn drop_glue<T>(_: &mut T) {}" }));
         if (row[0]) try t.expect(try r.out == .body) else if (r.out) |out| try t.expect(out == .fault) else |e| try t.expectEqual(error.GapRegionConstraint, e);
     }
 }
@@ -1525,7 +1641,7 @@ test "rust.flow an opaque result captures what its edition says, and one with a 
 }
 
 test "rust.flow tail temporaries outlive the locals of their block before edition 2024" {
-    const items = " #[lang=\"sized\"] trait S {} #[lang=\"copy\"] trait C {} #[lang=\"drop\"] trait D {fn release(&mut self);}" ++
+    const items = " #[lang=\"sized\"] trait S {} #[lang=\"copy\"] trait C {} #[lang=\"drop\"] trait D {fn release(&mut self);} #[lang=\"drop_glue\"] fn drop_glue<T>(_: &mut T) {}" ++
         " struct Own(i32); impl D for Own {fn release(&mut self){}} struct Held(i32); impl D for Held {fn release(&mut self){}}" ++
         " fn both(x:&Own,y:&Held)->i32{0}";
     var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -1545,7 +1661,7 @@ test "rust.flow tail temporaries outlive the locals of their block before editio
     }
 }
 
-/// The destructors called on the way from one block, and where the first
+/// The types of the values that end on the way from one block, and where the first
 /// unwinds to. Drop flags are set exactly from the one call of two arguments on.
 fn releases(ts: ty.Types, b: *const g.Body, from: ?g.Block) !struct { defs: [2]u32, unwind: g.Unwind } {
     var defs: [2]u32 = @splat(0);
@@ -1555,27 +1671,26 @@ fn releases(ts: ty.Types, b: *const g.Body, from: ?g.Block) !struct { defs: [2]u
     var at: g.Block = from orelse .entry;
     for (0..b.blocks.len + 1) |_| switch (b.blocks[@backingInt(at)].terminator) {
         .goto => |next| at = next,
-        .drop => |d| at = d.target,
+        .drop => |d| {
+            at = d.target;
+            if (n == 0) unwind = d.unwind;
+            defs[n] = ts.get(b.locals[@backingInt(d.place.local)].ty).adt.def.raw();
+            n += 1;
+        },
         .switch_int => |v| at = if (live) b.targets[v.targets.start].block else v.otherwise.?,
         .call => |c| {
             at = c.target.?;
-            if (c.args.len == 2) {
-                live = true;
-                continue;
-            }
-            if (n == 0) unwind = c.unwind;
-            defs[n] = ts.get(c.callee.constant.ty).fn_def.def.raw();
-            n += 1;
+            live = true;
         },
         else => return .{ .defs = defs, .unwind = unwind },
     };
     return error.CyclicDrops;
 }
 
-const markers = " #[rustc_coinductive] #[lang=\"sized\"] trait S {} #[lang=\"unsize\"] trait Unsize<X:?S> {} #[lang=\"copy\"] trait C {} #[lang=\"drop\"] trait D {fn release(&mut self);} #[lang=\"add\"] trait A<R>{fn add(self,r:R)->i32;} impl A<i32> for &i32{fn add(self,r:i32)->i32{*self+r}} #[lang=\"deref\"] trait Deref{#[lang=\"deref_target\"] type Target:?S; fn deref(&self)->&Self::Target;}" ++ callables;
+const markers = " #[rustc_coinductive] #[lang=\"sized\"] trait S {} #[lang=\"unsize\"] trait Unsize<X:?S> {} #[lang=\"copy\"] trait C {} #[lang=\"drop\"] trait D {fn release(&mut self);} #[lang=\"drop_glue\"] fn drop_glue<T>(_: &mut T) {} #[lang=\"add\"] trait A<R>{fn add(self,r:R)->i32;} impl A<i32> for &i32{fn add(self,r:i32)->i32{*self+r}} #[lang=\"deref\"] trait Deref{#[lang=\"deref_target\"] type Target:?S; fn deref(&self)->&Self::Target;}" ++ callables;
 
 /// Runs every row, and names each one that fails on a line of its own.
-fn sources(comptime execute: bool, cases: anytype) !void {
+pub fn sources(comptime execute: bool, cases: anytype) !void {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1605,7 +1720,10 @@ fn outcome(comptime execute: bool, a: A, ts: ty.Types, symbols: anytype, text: [
     const out = try r.out;
     if (out == .fault) return .{ .fault = @backingInt(out.fault.code) };
     if (execute) return .{ .value = try eval(a, ts, &out.body, &.{}) };
-    if (r.checked.closures.len != r.children.len) return error.MissingChild;
+    var made: usize = 0;
+    // The machine of a coroutine is two bodies.
+    for (r.checked.closures) |c| made += if (c.coroutine == null) 1 else 2;
+    if (made != r.children.len) return error.MissingChild;
     if (r.children.len != 0 and (r.checked.closures[0].def != r.children[0].owner or r.children[0].phase != .lowered)) return error.WrongChild;
     return .accepted;
 }

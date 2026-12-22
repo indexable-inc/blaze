@@ -678,7 +678,7 @@ pub const Rewrite = struct {
             var table = types.infer.Table.init(r.a, r.ts);
             defer table.deinit();
             var solver = types.solve.Solver(@TypeOf(queue.q)).init(queue.q, &table, &queue.solve_cache, T.no_args);
-            return number(r.ts, dest, @intFromBool(try @import("../flow/drops/glue.zig").needsDrop(&solver, t)));
+            return number(r.ts, dest, @intFromBool(try types.select.needsDrop(&solver, t)));
         }
         if (kind == .variants) return number(r.ts, dest, if (r.ts.tag(t) == .adt) (try queue.q.adt(r.ts.get(t).adt.def)).variants.len else 0);
         if (kind == .variant or kind == .variant_value) {

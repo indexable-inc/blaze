@@ -69,7 +69,7 @@ test "rust.code an enum behind pointers and elements that no step names" {
 }
 
 test "rust.code scalar record arguments and returns preserve the field" {
-    const traits = "#[lang=\"copy\"] trait Duplicable {} #[lang=\"drop\"] trait Dispose {} ";
+    const traits = "#[lang=\"copy\"] trait Duplicable {} #[lang=\"drop\"] trait Dispose {} #[lang=\"drop_glue\"] fn drop_glue<T>(_: &mut T) {} ";
     inline for (.{
         "struct Number { value:i32 } fn pass(n:Number)->Number { n } fn f()->i32{ pass(Number { value: 37 }).value }",
         "struct Number { value:i32 } fn put(n:&mut Number,v:Number){*n=v;} fn f()->i32{let mut x=Number{value:0}; put(&mut x,Number{value:37});x.value}",
@@ -82,7 +82,7 @@ test "rust.code scalar record arguments and returns preserve the field" {
 test "rust.code aggregates of every layout" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const traits = "#[lang=\"copy\"] trait Duplicable {} #[lang=\"drop\"] trait Dispose {} #[lang=\"panic_bounds_check\"] fn bounds(i:usize,n:usize)->!{loop{}} ";
+    const traits = "#[lang=\"copy\"] trait Duplicable {} #[lang=\"drop\"] trait Dispose {} #[lang=\"drop_glue\"] fn drop_glue<T>(_: &mut T) {} #[lang=\"panic_bounds_check\"] fn bounds(i:usize,n:usize)->!{loop{}} ";
     const turn = "#[rustc_intrinsic] unsafe fn transmute<T,U>(x:T)->U; unsafe fn turn<T,U>(x:T)->U{unsafe{transmute(x)}} ";
     const shape = "enum Shape{Dot,Rect(i32,i32,bool),Ball{r:u64}} ";
     const area_fn = "fn area(s:&Shape)->i32{match s{Shape::Dot=>1,Shape::Rect(w,h,b)=>if *b {*w * *h} else {0},Shape::Ball{r}=>*r as i32}} ";
@@ -173,7 +173,7 @@ test "rust.code aggregates of every layout" {
         std.debug.print("aggregate case {t}: {s}\n", .{ err, source });
         failed += 1;
     };
-    const callable = mono.closure_fixture[0..comptime std.mem.indexOf(u8, mono.closure_fixture, "#[unsafe(no_mangle)]").?] ++ "impl Duplicable for bool {} #[lang=\"drop\"] trait Dispose {} ";
+    const callable = mono.closure_fixture[0..comptime std.mem.indexOf(u8, mono.closure_fixture, "#[unsafe(no_mangle)]").?] ++ "impl Duplicable for bool {} #[lang=\"drop\"] trait Dispose {} #[lang=\"drop_glue\"] fn drop_glue<T>(_: &mut T) {} ";
     for ([_][]const u8{
         // A closure is a record: passed, held in a struct, captured by another.
         "fn go<F:Fn(i32)->i32>(g:F)->i32{g(36)} fn f()->i32{go(|x:i32|x+1)}",

@@ -88,12 +88,15 @@ test "rust.code inline assembly runs with every kind of operand" {
 }
 
 test "rust.code naked functions and global assembly are their text" {
+    const windows = builtin.os.tag == .windows;
+    const first = if (windows) .{ "rcx", "ecx" } else .{ "rdi", "edi" };
+    const second = if (windows) "rdx" else "rsi";
     var failed: usize = 0;
     inline for (.{
-        // Arguments and the result go where the C convention puts them. The text takes a constant of the instance.
+        // Arguments and the result go where the system's C convention puts them. The text takes a constant of the instance.
         .{
             "#[unsafe(naked)] extern \"C\" fn add<const N:u64>(a:u64,b:u64)->u64{naked_asm!(\"add x0, x0, x1\", \"add x0, x0, #{n}\", \"ret\", n=const N)} fn f()->i32{(add::<3>(20,10)+add::<4>(0,0)) as i32}",
-            "#[unsafe(naked)] extern \"C\" fn add<const N:u64>(a:u64,b:u64)->u64{naked_asm!(\"lea rax, [rdi + rsi + {n}]\", \"ret\", n=const N)} fn f()->i32{(add::<3>(20,10)+add::<4>(0,0)) as i32}",
+            "#[unsafe(naked)] extern \"C\" fn add<const N:u64>(a:u64,b:u64)->u64{naked_asm!(\"lea rax, [" ++ first[0] ++ " + " ++ second ++ " + {n}]\", \"ret\", n=const N)} fn f()->i32{(add::<3>(20,10)+add::<4>(0,0)) as i32}",
         },
         // A jump to another function, through a pointer, with comments inside a statement and an aligned start.
         .{
@@ -103,9 +106,48 @@ test "rust.code naked functions and global assembly are their text" {
         // Two functions that call each other's block, one name for a start with another, and a Rust function by its name.
         .{
             "global_asm!(\".text\", \".globl " ++ us ++ "one, " ++ us ++ "uno\", \".p2align 2\", \"" ++ us ++ "one:\", \"" ++ us ++ "uno:\", \"add w0, w0, #{}\", \"b " ++ us ++ "two\", \".globl " ++ us ++ "unused\", \"" ++ us ++ "unused:\", \"b " ++ us ++ "nowhere\", const 1+1); global_asm!(\".globl " ++ us ++ "two\", \"" ++ us ++ "two:\", \"cbz w0, 2f\", \"b " ++ us ++ "three\", \"2: ret\"); #[unsafe(no_mangle)] extern \"C\" fn three(x:i32)->i32{x*3} extern \"C\"{fn one(x:i32)->i32; fn uno(x:i32)->i32; safe fn two(x:i32)->i32;} fn f()->i32{unsafe{one(10)+uno(-2)+two(0)+1}}",
-            "global_asm!(\".text\", \".globl " ++ us ++ "one, " ++ us ++ "uno\", \".p2align 4, 0x90\", \"" ++ us ++ "one:\", \"" ++ us ++ "uno:\", \"add edi, {}\", \"jmp " ++ us ++ "two\", \".globl " ++ us ++ "unused\", \"" ++ us ++ "unused:\", \"jmp " ++ us ++ "nowhere\", const 1+1); global_asm!(\".globl " ++ us ++ "two\", \"" ++ us ++ "two:\", \"mov eax, edi\", \"test edi, edi\", \"je 2f\", \"jmp " ++ us ++ "three\", \"2: ret\"); #[unsafe(no_mangle)] extern \"C\" fn three(x:i32)->i32{x*3} extern \"C\"{fn one(x:i32)->i32; fn uno(x:i32)->i32; safe fn two(x:i32)->i32;} fn f()->i32{unsafe{one(10)+uno(-2)+two(0)+1}}",
+            "global_asm!(\".text\", \".globl " ++ us ++ "one, " ++ us ++ "uno\", \".p2align 4, 0x90\", \"" ++ us ++ "one:\", \"" ++ us ++ "uno:\", \"add " ++ first[1] ++ ", {}\", \"jmp " ++ us ++ "two\", \".globl " ++ us ++ "unused\", \"" ++ us ++ "unused:\", \"jmp " ++ us ++ "nowhere\", const 1+1); global_asm!(\".globl " ++ us ++ "two\", \"" ++ us ++ "two:\", \"mov eax, " ++ first[1] ++ "\", \"test " ++ first[1] ++ ", " ++ first[1] ++ "\", \"je 2f\", \"jmp " ++ us ++ "three\", \"2: ret\"); #[unsafe(no_mangle)] extern \"C\" fn three(x:i32)->i32{x*3} extern \"C\"{fn one(x:i32)->i32; fn uno(x:i32)->i32; safe fn two(x:i32)->i32;} fn f()->i32{unsafe{one(10)+uno(-2)+two(0)+1}}",
         },
     }, 0..) |row, i| programs.expectSource(here(row[0], row[1]), 37) catch |err| {
+        std.debug.print("row {d}: {t}\n", .{ i, err });
+        failed += 1;
+    };
+    try std.testing.expectEqual(0, failed);
+}
+
+/// Arguments of every class in registers and on the stack, results in registers and in memory, a pointer,
+/// and calls from a function of one convention to one of the other. 37 if every value arrives.
+fn named(comptime a: []const u8, comptime b: []const u8) []const u8 {
+    return prelude ++ "#[lang=\"drop\"] trait Dispose {} #[repr(C)] struct Big{a:u64,b:u64,c:u64} #[repr(C)] struct Mix{a:f64,b:u64} " ++
+        "extern \"" ++ a ++ "\" fn many(a:u8,b:i64,c:f64,d:f32,e:u64,f:i32,g:f64,h:u16,i:u64)->i64{a as i64+b*2+c as i64*4+d as i64*8+e as i64*16+f as i64*32+g as i64*64+h as i64*128+i as i64*256} " ++
+        "extern \"" ++ b ++ "\" fn big(x:Big,y:u128,z:Mix)->Big{Big{a:x.a+y as u64,b:x.b+(y>>64) as u64,c:x.c+z.a as u64+z.b}} " ++
+        "extern \"" ++ a ++ "\" fn wide(x:u128,y:Mix)->u128{let b=big(Big{a:1,b:2,c:3},x,y); (b.a as u128)|((b.b as u128)<<64)|((b.c as u128)<<32)} " ++
+        "extern \"" ++ b ++ "\" fn mix(p:extern \"" ++ a ++ "\" fn(u128,Mix)->u128,x:f32)->Mix{let w=p((7u128<<64)|5,Mix{a:4.0,b:6}); Mix{a:x as f64*2.0,b:(w as u64&0xff)+((w>>32) as u64&0xff)+(w>>64) as u64}} " ++
+        // 6+13+9 and 3.
+        "fn f()->i32{let m=mix(wide,1.5); let n=many(1,-1,1.0,1.0,1,-1,1.0,1,1); if n!=1-2+4+8+16-32+64+128+256 {return 0} m.b as i32+m.a as i32+6}";
+}
+
+test "rust.code a function, a pointer and a call follow the convention that they name" {
+    const intel = builtin.cpu.arch == .x86_64;
+    const Names = []const [2][]const u8;
+    const pairs: Names = if (intel)
+        &.{ .{ "C", "cdecl" }, .{ "C", "sysv64" }, .{ "C", "win64" }, .{ "sysv64", "efiapi" }, .{ "win64", "sysv64-unwind" }, .{ "win64-unwind", "C" } }
+    else
+        &.{ .{ "C", "efiapi" }, .{ "cdecl", "system" }, .{ "efiapi", "cdecl-unwind" } };
+    const text: []const []const u8 = if (!intel) &.{} else &.{
+        // The fifth argument of Win64 is above 32 bytes that belong to the callee. SysV has six in registers.
+        prelude ++ "#[unsafe(naked)] extern \"win64\" fn w(a:u64,b:u64,c:u64,d:u64,e:u64)->u64{naked_asm!(\"lea rax, [rcx + rdx*2]\", \"lea rax, [rax + r8*4]\", \"lea rax, [rax + r9*8]\", \"sub rax, [rsp + 40]\", \"ret\")} #[unsafe(naked)] extern \"sysv64\" fn s(a:u64,b:u64,c:u64,d:u64,e:u64,f:u64,g:u64)->u64{naked_asm!(\"lea rax, [rdi + rsi*2]\", \"lea rax, [rax + rdx*4]\", \"lea rax, [rax + rcx*8]\", \"sub rax, r8\", \"sub rax, r9\", \"sub rax, [rsp + 8]\", \"ret\")} fn f()->i32{(w(1,2,3,4,5)+s(1,1,1,1,1,1,8)-12) as i32}",
+        // A Win64 function keeps rsi, rdi and all of xmm6 to xmm15 for its caller, though it calls a SysV function that does not.
+        prelude ++ "#[unsafe(naked)] extern \"sysv64\" fn trash()->i32{naked_asm!(\"xor esi, esi\", \"xor edi, edi\", \"xorps xmm6, xmm6\", \"xorps xmm15, xmm15\", \"mov eax, 1\", \"ret\")} extern \"win64\" fn inner()->i32{trash()} #[unsafe(naked)] extern \"sysv64\" fn outer()->i32{naked_asm!(\"sub rsp, 56\", \"mov esi, 7\", \"mov edi, 11\", \"mov [rsp + 40], rsi\", \"movhps xmm6, [rsp + 40]\", \"movq xmm15, rdi\", \"call {}\", \"add eax, esi\", \"add eax, edi\", \"movhps [rsp + 40], xmm6\", \"add eax, [rsp + 40]\", \"movq rcx, xmm15\", \"add eax, ecx\", \"add rsp, 56\", \"ret\", sym inner)} fn f()->i32{outer()}",
+        // What a call with unnamed arguments adds: Win64 has a float in both registers, SysV has the number of vector registers in al.
+        prelude ++ "#[lang=\"drop\"] trait Dispose {} union W{f:extern \"win64\" fn(i32,f64)->u64, v:unsafe extern \"win64\" fn(i32,...)->u64} union S{f:extern \"sysv64\" fn(i32,f64)->u64, v:unsafe extern \"sysv64\" fn(i32,...)->u64} #[unsafe(naked)] extern \"win64\" fn w(a:i32,b:f64)->u64{naked_asm!(\"mov rax, rdx\", \"shr rax, 52\", \"ret\")} #[unsafe(naked)] extern \"sysv64\" fn s(a:i32,b:f64)->u64{naked_asm!(\"movzx eax, al\", \"add eax, edi\", \"ret\")} fn f()->i32{unsafe{((W{f:w}.v)(1,2.0f64)-1024) as i32+(S{f:s}.v)(35,2.0f64,3.0f64) as i32}}",
+    };
+    var failed: usize = 0;
+    inline for (pairs) |p| programs.expectSource(comptime named(p[0], p[1]), 37) catch |err| {
+        std.debug.print("{s} and {s}: {t}\n", .{ p[0], p[1], err });
+        failed += 1;
+    };
+    inline for (text, 0..) |source, i| programs.expectSource(source, 37) catch |err| {
         std.debug.print("row {d}: {t}\n", .{ i, err });
         failed += 1;
     };

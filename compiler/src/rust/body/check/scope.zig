@@ -121,7 +121,7 @@ fn prove(c: anytype, t: *Trace, pred: T) !solver.Status {
     defer c.table.rollback(snap);
     var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try calls.environment(c));
     s.trace = t;
-    const r = try @import("closure.zig").prove(c, &s, goal) orelse try calls.proveGoal(c, &s, goal);
+    const r = try @import("closure.zig").prove(c, &s, goal) orelse try s.prove(goal);
     return if (r.status == .overflow) error.ObligationOverflow else r.status;
 }
 

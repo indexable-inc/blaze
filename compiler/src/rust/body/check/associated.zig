@@ -236,7 +236,8 @@ pub fn probe(c: anytype, s: anytype, at: Expr, name: ids.Symbol, base: T, receiv
             for (c.q.children(parent)) |item| {
                 if (c.q.name(item) != name or !isValue(c.q, item)) continue;
                 if (receiver != null and c.q.kind(item) != .assoc_fn) continue;
-                if (@import("../../items/coherence.zig").mayOwn(c.q, c.ts, parent, item, base)) return error.IncompleteInherentImpl;
+                // The impl says why it failed.
+                if (@import("../../items/coherence.zig").mayOwn(c.q, c.ts, parent, item, base)) return error.Reported;
             }
         };
     }
@@ -269,7 +270,10 @@ pub fn probe(c: anytype, s: anytype, at: Expr, name: ids.Symbol, base: T, receiv
                         const args = c.ts.items(kind.adt.args);
                         if (args.len != 0 and c.ts.tag(args[0].term()) == .slice) continue;
                     }
-                } else if (!is_trait) _ = try c.q.impl(parent);
+                } else if (!is_trait) {
+                    if (comptime @hasDecl(@TypeOf(c.q.*), "links")) if (!c.q.links(c.b.owner, item)) continue;
+                    _ = try c.q.impl(parent);
+                }
                 const candidate: Candidate = .{ .item = item, .parent = parent, .is_trait = is_trait, .self = if (source == .bound) base else null };
                 if (try attempt(c, s, at, target, candidate, receiver != null, false) == null) continue;
                 if (!is_trait) {
@@ -502,11 +506,34 @@ fn traitPath(c: anytype, e: Expr, tr: Def, name: ids.Symbol, subject: ?T, p: *co
     return error.TraitValueMember;
 }
 
-/// The type named by all segments of a value path but the last.
-fn chain(c: anytype, e: Expr, p: *const hir.Path) !Base {
+/// The type that `p` names through associated types, as in `Self::Reader { .. }`. Null when its last segment is a variant.
+pub fn record(c: anytype, e: Expr, p: *const hir.Path) !?T {
+    if (p.rest.len == 0) return null;
+    switch (p.base) {
+        .qualified, .ty => {},
+        .res => |r| switch (r) {
+            .self_type => |d| if (c.q.kind(d) == .impl) {
+                const own = c.ts.get(try c.q.typeOf(d));
+                if (own == .adt) for ((try c.q.adt(own.adt.def)).variants) |v| {
+                    if (c.q.kind(v.def) == .variant and c.q.name(v.def) == p.rest[0]) return null;
+                };
+            },
+            .def => |d| if (c.q.kind(d) != .param_type) return null,
+            else => return null,
+        },
+        .lang, .expected => return null,
+    }
+    const found = try chain(c, e, p, p.rest);
+    const known = try calls.known(c, try calls.deferProjections(c, e, found.ty));
+    if (c.ts.tag(known) != .adt) return error.RecordAssociated;
+    try given(c, e, found.raw);
+    return known;
+}
+
+/// The type that `names` lead to from the base of `p`. For a value they are all segments but the last.
+fn chain(c: anytype, e: Expr, p: *const hir.Path, names: []const ids.Symbol) !Base {
     if (comptime !@hasField(@TypeOf(c.q.*), "projection")) return error.ProjectionFacts;
     const paths = @import("../../items/paths.zig");
-    const names = p.rest[0 .. p.rest.len - 1];
     var trait: ?paths.TraitRef = null;
     var self_owner: ?Def = null;
     var named: ?paths.TraitRef = null;
@@ -571,7 +598,7 @@ fn lookup(c: anytype, e: Expr, p: *const hir.Path, name: ids.Symbol) anyerror!T 
             else => return error.ExplicitPathOwner,
         }
     }
-    const written: Base = if (p.rest.len == 1) try typeBase(c, e, p) else try chain(c, e, p);
+    const written: Base = if (p.rest.len == 1) try typeBase(c, e, p) else try chain(c, e, p, p.rest[0 .. p.rest.len - 1]);
     const base = try calls.known(c, try calls.deferProjections(c, e, written.ty));
     switch (c.ts.get(base)) {
         .adt => |a| if (c.q.kind(a.def) == .enum_) {
@@ -580,7 +607,6 @@ fn lookup(c: anytype, e: Expr, p: *const hir.Path, name: ids.Symbol) anyerror!T 
                 return t;
             }
         },
-        .infer => |x| if (x.kind == .general) return error.InferredPathBase,
         else => {},
     }
     if (comptime @hasField(@TypeOf(c.q.*), "db")) if (!c.q.db.indexed) return error.MissingImplIndex;

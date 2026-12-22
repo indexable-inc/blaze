@@ -19,6 +19,7 @@ test "rust.body method forwarding through fields" {
     const object = "struct W<X:?S>(*const X); impl<X:?S> D for W<X>{type T=X;} trait Shown{fn fmt(&self)->u8;} mod m{pub trait Debug{fn fmt(&self)->u16;}} trait Er:Shown+m::Debug{} impl<X:?S+Shown> Shown for W<X>{fn fmt(&self)->u8{0}} ";
     const copied = "trait I{type X;} struct It<'a>(&'a u8); impl<'a> I for It<'a>{type X=&'a u8;} struct C<J>(J); trait P{} impl P for u8{} trait Q{} impl<'a,J,T:'a> I for C<J> where J:I<X=&'a T>,T:P {type X=T;} fn need<J:I>(_:J) where J::X:P{} fn other<J:I>(_:J) where J::X:Q{} ";
     const special = "trait A{type X;fn n(&self)->Self::X;} impl<T> A for T{type X=u16; default fn n(&self)->u16{0}} impl A for u8{fn n(&self)->u16{1}} ";
+    const record = "struct M; struct R<X>{v:X} trait Mk{type O; fn g()->Self::O;} ";
     const both = "struct M; impl M{fn s(&self)->u8{0} fn m(&mut self)->u8{0}} impl<X> [X]{fn s(&self)->u8{0}} impl<X,const N:usize> [X;N]{fn a(&self)->u8{0}} impl u8{fn v(self)->u8{0}} " ++
         "trait T{fn s(&self)->u16{1} fn m(&self)->u16{1} fn a(&self)->u16{1} fn v(&self)->u16{1}} impl T for M{} impl T for [u8]{} impl T for [u8;3]{} impl T for u8{} ";
     var noise: std.ArrayList(u8) = .empty;
@@ -30,6 +31,9 @@ test "rust.body method forwarding through fields" {
         .{ single, null },
         .{ noise.items, null },
         .{ copied ++ "fn g(x:C<It<'_>>){need(x)}", null },
+        .{ record ++ "impl Mk for M{type O=R<u8>; fn g()->R<u8>{Self::O{v:1}}}", null },
+        .{ record ++ "impl Mk for M{type O=R<u8>; fn g()->R<u8>{<M as Mk>::O{v:true}}}", .mismatched_types },
+        .{ record ++ "impl Mk for M{type O=R<u8>; fn g()->R<u8>{loop{}}} fn g<X:Mk<O=R<u8>>>()->R<u8>{X::O{v:1}}", null },
         .{ cow ++ "fn g(m:&M){text(&from(m))}", null },
         .{ cow ++ "fn g(m:&M){loose(&from(m))}", .unsatisfied_bound },
         .{ object ++ "fn g(b:&W<dyn Er>)->u8{b.fmt()}", null },
@@ -196,4 +200,11 @@ test "rust.body method search leaves a gated item for last" {
         errdefer std.debug.print("{s}\n", .{case[0]});
         try std.testing.expectEqual(case[1], try across(dep, source));
     }
+}
+
+test "rust.body a method of a primitive exists where its crate is linked" {
+    const beside = @import("../solve.zig").beside;
+    const dep = "#![rustc_coherence_is_core] #[lang=\"sized\"] pub trait Z{} impl u8{pub fn away(&self)->u8{0}}";
+    try @import("std").testing.expectEqual(null, try beside(dep, "fn g(x:u8)->u8{x.away()} extern crate dep;"));
+    try @import("std").testing.expectEqual(.no_method, try beside(dep, "fn g(x:u8)->u8{x.away()}"));
 }

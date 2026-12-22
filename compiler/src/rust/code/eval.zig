@@ -282,12 +282,12 @@ pub const Frame = struct {
     }
 
     pub fn pointerOperand(self: *Frame, op: graph.Operand) anyerror!Slot {
-        const s = try self.stored(op);
+        const s = try self.slotOperand(op);
         _ = try self.pointee(s.t);
         return s;
     }
     /// Where the operand is, which for a constant is a new place.
-    fn stored(self: *Frame, op: graph.Operand) anyerror!Slot {
+    pub fn slotOperand(self: *Frame, op: graph.Operand) anyerror!Slot {
         return switch (op) {
             .copy, .move => |p| try self.place(p),
             .constant => |c| held: {
@@ -368,7 +368,7 @@ pub const Frame = struct {
                 if (c.kind == .unsize or c.kind == .ptr_to_ptr) return slices.evalCast(self, dst, c);
                 if (c.kind == .transmute or c.kind == .witness) if (try self.reinterpret(dst, c.value)) return;
                 if (c.kind == .unsafe_fn or c.kind == .fn_ptr_to_ptr) {
-                    const src = try self.stored(c.value);
+                    const src = try self.slotOperand(c.value);
                     if (self.ts.tag(src.t) != .fn_ptr) return error.InvalidFunctionItem;
                     try self.mem.writePointer(dst.address, dst.by(8), try self.mem.readPointer(src.address, src.by(8)));
                     return self.consume(c.value, src);
@@ -558,7 +558,7 @@ pub const Frame = struct {
         if (call.target == null and dest.t != ty.Ty.never) return error.InvalidDivergingCall;
         if (dest.t != callee.locals[0].ty) return error.CallResultType;
         if (resolved) |v| {
-            if (try self.pointee(callee.locals[1].ty) != v.receiver.t) return error.InvalidVtableReceiver;
+            if ((try virtual.behind(self.ts, self.table, callee.locals[1].ty, v.declared)).from != v.receiver.t) return error.InvalidVtableReceiver;
             try self.callBody(callee, operands[1..], dest, v.receiver, false, bodies, fuel, depth);
         } else try self.callBody(callee, operands, dest, null, variadic, bodies, fuel, depth);
         return if (dest.t == ty.Ty.never) error.UnreachableExecuted else call.target.?;
@@ -566,7 +566,7 @@ pub const Frame = struct {
 
     fn drop(self: *Frame, d: @FieldType(graph.Terminator, "drop"), bodies: *const Bodies, fuel: *u64, depth: u8) anyerror!graph.Block {
         const place_to_drop = try self.place(d.place);
-        const glue = try dispatch.resolve(self.drops, place_to_drop.t);
+        const glue = try dispatch.resolve(self.drops, place_to_drop.t, d);
         if (glue == .item) {
             if (d.unwind != .unreachable_) return error.GapDropUnwind;
             const callee = try self.bodyOf(bodies, glue.item);
@@ -646,7 +646,7 @@ pub const Frame = struct {
                 .drop => |d| try self.drop(d, bodies, fuel, depth),
                 .unwind_terminate => return error.ConstantAborted,
                 .unwind_resume => return error.GapUnwind,
-                .yield, .false_edge, .false_unwind => return error.NotLowered,
+                .yield, .canceled, .false_edge, .false_unwind => return error.NotLowered,
             };
         }
         return error.EvalLimit;

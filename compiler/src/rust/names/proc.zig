@@ -61,9 +61,12 @@ pub const Expander = struct {
 
 const Candidate = struct { place: Place, at: Place, name: Str };
 const Helper = struct { item: Def, name: Symbol };
+const Given = struct { by: Place, name: Symbol };
 pub const State = struct {
     /// Attributes that the derives of an item claim for the item and its parts.
     helpers: Map(Helper, void) = .empty,
+    /// Attributes that the derives in front of an attribute macro claim in all it answers.
+    given: Map(Given, void) = .empty,
     /// Attributes nothing defines, until the derives of their item are known.
     candidates: std.ArrayList(Candidate) = .empty,
 };
@@ -77,8 +80,27 @@ pub fn claim(c: *Crate, item: Def, names: []const Symbol) !void {
     for (names) |name| try c.macros.helpers.put(c.work, .{ .item = item, .name = name }, {});
 }
 
+/// What the derives before the attribute `by` claim holds in the answer of its macro.
+pub fn give(c: *Crate, by: Place, names: []const Symbol) !void {
+    for (names) |name| try c.macros.given.put(c.work, .{ .by = by, .name = name }, {});
+}
+
+/// The helper attributes of `macro`. Null if it is no derive that this build can run.
+pub fn helpersOf(c: *const Crate, macro: Def) ?[]const Symbol {
+    if (c.options.expander == null or !of(c, macro, .derive)) return null;
+    return c.home(macro).metadata.items[macro.index].procedural.?.derive.helpers;
+}
+
 /// Whether a derive on the item around `place` claims the attribute `name`.
 pub fn claimed(c: *const Crate, place: Place, name: Symbol) bool {
+    if (c.macros.given.count() != 0) {
+        var buffer = place.buffer;
+        while (c.sources()[@backingInt(buffer)].from == .call) {
+            const by = c.sources()[@backingInt(buffer)].from.call;
+            if (c.macros.given.contains(.{ .by = by, .name = name })) return true;
+            buffer = by.buffer;
+        }
+    }
     if (c.macros.helpers.count() == 0) return false;
     var d = c.owners.get(place) orelse return false;
     while (d != Def.none) : (d = c.row(d).parent) switch (c.row(d).kind) {
@@ -121,7 +143,7 @@ pub fn function(c: *Crate, macro: Def, at: Place, args: tree.Range) !Call {
 }
 
 /// The call of the attribute `at` on an item. Its `cfg`s hold, and `places` are its attributes
-/// with every `cfg_attr` replaced by what it gave.
+/// with every `cfg_attr` replaced by what it gave. The derives before `at` have had their turn.
 pub fn attribute(c: *Crate, macro: Def, item: Place, at: Place, places: []const Place) !Call {
     const t = c.ast(item.buffer);
     const list: tree.List = switch (t.get(item.node)) {
@@ -132,12 +154,10 @@ pub fn attribute(c: *Crate, macro: Def, item: Place, at: Place, places: []const 
     while (outer.len != 0 and inside(t, t.list(outer)[outer.len - 1])) outer.len -= 1;
     const head = try w.region(outer) orelse return error.MacroInputItem;
     const end = try extent(c, w.v, head.first);
+    var before = true;
     for (places) |own| {
-        if (std.meta.eql(own, at) or inside(t, own.node)) continue;
-        if (t.tag(own.node) == .attr) {
-            const path = t.as(.path, t.as(.attr, own.node).path);
-            if (path.global == .no and path.segments.len == 1 and c.symbol(own, t.token(t.list(path.segments)[0])) == known("cfg")) continue;
-        }
+        if (std.meta.eql(own, at)) before = false;
+        if (std.meta.eql(own, at) or inside(t, own.node) or word(c, own) == known("cfg") or (before and expanded(c, own))) continue;
         try w.attribute(own.node);
     }
     w.at = head.last;
@@ -223,7 +243,7 @@ pub fn deriveInput(c: *Crate, item: Def, at: Place) !Input {
     return w.finish(end);
 }
 
-fn fields(t: *const tree.Tree, data: tree.Index) tree.List {
+pub fn fields(t: *const tree.Tree, data: tree.Index) tree.List {
     return switch (t.get(data)) {
         inline .data_record, .data_tuple => |x| x.fields,
         else => .{},
@@ -232,13 +252,18 @@ fn fields(t: *const tree.Tree, data: tree.Index) tree.List {
 
 /// Expansion has used these up by the time a later attribute runs.
 fn expanded(c: *const Crate, at: Place) bool {
-    const t = c.ast(at.buffer);
-    if (t.tag(at.node) != .attr) return false;
     if (c.builtins.attributes.derives.contains(at)) return true;
+    const name = word(c, at) orelse return false;
+    return name == known("cfg") or name == known("derive") or name == known("derive_const");
+}
+
+/// The path of an attribute, if that is one word.
+fn word(c: *const Crate, at: Place) ?Symbol {
+    const t = c.ast(at.buffer);
+    if (t.tag(at.node) != .attr) return null;
     const path = t.as(.path, t.as(.attr, at.node).path);
-    if (path.global == .yes or path.segments.len != 1) return false;
-    const word = c.symbol(at, t.token(t.list(path.segments)[0]));
-    return word == known("cfg") or word == known("derive") or word == known("derive_const");
+    if (path.global == .yes or path.segments.len != 1) return null;
+    return c.symbol(at, t.token(t.list(path.segments)[0]));
 }
 
 /// The token after the item that starts, with its attributes, at `first`.
@@ -360,12 +385,13 @@ const Writer = struct {
     }
 };
 
-const Fake = struct {
+/// For tests: a macro crate, and who answers its calls.
+pub const Fake = struct {
     a: A,
     batches: u32 = 0,
     inputs: std.ArrayList(Str) = .empty,
 
-    const macros =
+    pub const macros =
         \\pub struct S;
         \\#[proc_macro] pub fn build(i: S) -> S { i }
         \\#[proc_macro] pub fn again(i: S) -> S { i }
@@ -373,11 +399,11 @@ const Fake = struct {
         \\#[proc_macro_attribute] pub fn wrap(_: S, i: S) -> S { i }
         \\#[proc_macro_derive(Show, attributes(show, default))] pub fn derive_show(i: S) -> S { i }
     ;
-    fn read(_: A, source: Str) anyerror!Str {
+    pub fn read(_: A, source: Str) anyerror!Str {
         return source;
     }
     /// Answers `build!(..)` with its input, `again!(..)` with itself, and a derive with one module.
-    fn run(context: *anyopaque, c: *Crate, calls: []const Call, answers: []Answer) anyerror!void {
+    pub fn run(context: *anyopaque, c: *Crate, calls: []const Call, answers: []Answer) anyerror!void {
         const f: *Fake = @ptrCast(@alignCast(context));
         f.batches += 1;
         for (calls, answers) |call, *answer| {
@@ -427,7 +453,20 @@ test "rust.names procedural macros run in batches, and see their input after cfg
         // A call brings the name of an attribute. A name that nothing brings is a helper or an error.
         .{ "#[late] struct A; m::build!{ use m::wrap as late; }", 2, &.{ "use m :: wrap as late ;", "=> struct A ;" }, &.{} },
         .{ "#[derive(m::Show)] #[show] struct A; #[other] struct B; #[other] fn f() {}", 1, &.{"# [ show ] struct A ;"}, &.{ "other", "other" } },
-        .{ "#[derive(m::Show)] #[m::wrap] struct A;", 0, &.{}, &.{"wrap: DeriveBeforeAttributeMacro"} },
+        // A derive reads the item as it stands in front of an attribute macro, which gets it without that derive.
+        .{
+            "#[allow(x)] #[derive(m::Show)] #[m::wrap(1)] #[show(x)] #[derive(m::Show)] #[m::wrap(2)] struct S<T> { #[cfg(any())] gone: u8, #[show] a: T }",
+            3,
+            &.{
+                "1 => # [ allow ( x ) ] # [ show ( x ) ] # [ derive ( m :: Show ) ] # [ m :: wrap ( 2 ) ] struct S < T > { # [ cfg ( any ( ) ) ] gone : u8 , # [ show ] a : T }",
+                "2 => # [ allow ( x ) ] # [ show ( x ) ] struct S < T > { # [ cfg ( any ( ) ) ] gone : u8 , # [ show ] a : T }",
+                "# [ allow ( x ) ] # [ m :: wrap ( 1 ) ] # [ show ( x ) ] # [ derive ( m :: Show ) ] # [ m :: wrap ( 2 ) ] struct S < T > { # [ show ] a : T }",
+                "# [ allow ( x ) ] # [ show ( x ) ] # [ m :: wrap ( 2 ) ] struct S < T > { # [ show ] a : T }",
+            },
+            &.{},
+        },
+        .{ "fn f() { #[derive(m::Show)] #[m::wrap] enum E { #[show] A, #[default] B } }", 2, &.{ "=> enum E { # [ show ] A , # [ default ] B }", "# [ m :: wrap ] enum E { # [ show ] A , # [ default ] B }" }, &.{} },
+        .{ "#[m::wrap] struct A { #[show] a: u8 }", 1, &.{"=> struct A { # [ show ] a : u8 }"}, &.{"show"} },
         .{ "m::broken!{}", 1, &.{""}, &.{"broken panicked: no"} },
         .{ "#![recursion_limit = \"3\"] m::again!{}", 4, &.{ "", "", "", "" }, &.{"item macro call"} },
     }) |case| {
@@ -451,8 +490,8 @@ test "rust.names procedural macros run in batches, and see their input after cfg
         // What a macro replaced is not left to a walk over the body around it.
         if (std.mem.startsWith(u8, case[0], "fn f() { #[m::wrap]")) {
             var gone: u32 = 0;
-            for (c.inactive.buffers.items) |words| for (words.items) |word| {
-                gone += @popCount(word);
+            for (c.inactive.buffers.items) |words| for (words.items) |bits| {
+                gone += @popCount(bits);
             };
             try t.expectEqual(1, gone);
         }

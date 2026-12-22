@@ -186,7 +186,13 @@ pub const World = struct {
             'p' => .future,
             'c' => .plain,
             else => return error.Reported,
-        }, .resume_ty = .unit, .yield_ty = .i32, .output = .bool, .fields = .no_args };
+        }, .resume_ty = .unit, .yield_ty = .i32, .output = .bool };
+    }
+    pub fn revealed(_: *World, _: Def) q.Error!T {
+        return error.Reported;
+    }
+    pub fn held(_: *World, _: Def) q.Error!ty.List {
+        return .no_args;
     }
     pub fn parent(_: *World, d: Def) ?Def {
         return if (d == id('@')) id('J') else if (d == id('=')) id('Q') else null;

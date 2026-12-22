@@ -44,6 +44,8 @@ const Reach = struct {
 fn reach(s: *Shapes, p: g.Place) !Reach {
     var out: Reach = .{ .declared = s.b.locals[@backingInt(p.local)].mutable };
     var t = s.local(p.local);
+    // Only the first field is a capture.
+    var within = false;
     for (s.b.projection(p)) |x| {
         switch (x) {
             .deref => switch (s.ts.get(t)) {
@@ -51,11 +53,12 @@ fn reach(s: *Shapes, p: g.Place) !Reach {
                 .ptr => |v| out = .{ .declared = true, .shared = v.mutability == .not },
                 else => {},
             },
-            .field => |f| if (s.ts.tag(t) == .closure and @backingInt(p.local) == 1 and f.index < s.b.frozen.len) {
+            .field => |f| if (@backingInt(p.local) == 1 and !within and f.index < s.b.frozen.len) {
                 out.declared = !s.b.frozen[f.index];
             },
             .index, .constant_index, .subslice, .downcast => {},
         }
+        within = within or x != .deref;
         t = try s.step(t, x);
     }
     return out;

@@ -2,46 +2,50 @@
 //! with the pinned sources and with rustc and compares every output.
 pub const Program = struct { name: []const u8, body: []const u8 };
 
-/// Programs that call a published crate. Its code is not ours, so both
-/// executables run confined, print what they find and exit with zero. Printing
-/// avoids checked arithmetic, whose panics need the caller's location.
-pub const Packaged = struct { package: []const u8, extern_name: []const u8, body: []const u8 };
-pub const put =
-    \\unsafe extern "C" { fn putchar(c: i32) -> i32; }
-    \\fn digit(n: i32) { let d = n & 15; unsafe { putchar(if d < 10 { 48i32.wrapping_add(d) } else { 87i32.wrapping_add(d) }); } }
-    \\fn put(mut n: i32) { let mut i = 8; while i != 0 { i = i32::wrapping_sub(i, 1); n = n.rotate_left(4); digit(n); } unsafe { putchar(10); } }
-    \\
-;
-pub const packaged = [_]Packaged{
-    .{ .package = "equivalent-1.0.3", .extern_name = "equivalent", .body =
-    \\use equivalent::Equivalent;
-    \\struct Id(u32);
-    \\struct Row { id: u32, size: i32 }
-    \\impl Equivalent<Row> for Id { fn equivalent(&self, row: &Row) -> bool { self.0 == row.id } }
-    \\fn size<Q: ?Sized + Equivalent<Row>>(q: &Q, a: &Row, b: &Row) -> i32 { if q.equivalent(a) { a.size } else if q.equivalent(b) { b.size } else { 0 } }
-    \\fn same<Q: ?Sized + Equivalent<K>, K: ?Sized>(q: &Q, k: &K) -> i32 { q.equivalent(k) as i32 }
-    \\fn run() -> i32 {
-    \\    let (a, b) = (Row { id: 4, size: 10 }, Row { id: 9, size: 254 });
-    \\    put(size(&Id(4), &a, &b));
-    \\    put(size(&Id(9), &a, &b));
-    \\    put(size(&Id(5), &a, &b));
-    \\    put(same(&7, &7)); put(same(&7, &8));
-    \\    put(same("key", "key")); put(same("key", "kez")); put(same("key", "keys"));
-    \\    0
-    \\}
-    },
-    .{ .package = "either-1.15.0", .extern_name = "either", .body =
-    \\use either::Either;
-    \\fn run() -> i32 { let a: Either<i32, u8> = Either::Left(4); let b: Either<i32, u8> = Either::Right(9); put(a.is_left() as i32); put(a.either(|x| x, |y| y as i32 * 2)); put(b.either(|x| x, |y| y as i32 * 2)); put(b.flip().left_or(0) as i32); 0 }
-    },
-};
-
 /// Std is linked, but only what `main` reaches becomes code.
-pub const head = "#![no_main]\n#![feature(specialization, core_intrinsics, extern_types, ptr_metadata, f16, f128)]\n#![allow(incomplete_features, internal_features)]\n#[unsafe(no_mangle)] pub extern \"C\" fn main(count: i32, _: *const *const u8) -> i32 { run() ^ (count - 1) }\n";
+pub const head = "#![no_main]\n#![feature(specialization, core_intrinsics, extern_types, ptr_metadata, never_type, f16, f128)]\n#![allow(incomplete_features, internal_features)]\n#[unsafe(no_mangle)] pub extern \"C\" fn main(count: i32, _: *const *const u8) -> i32 { run() ^ (count - 1) }\n";
 /// Whole programs as a person writes them, with std's own start.
 pub const whole = [_]Program{
     .{ .name = "hello", .body = "fn main() { println!(\"hello\"); }\n" },
     .{ .name = "panics", .body = "fn check(x: usize) { if x == 1 { panic!(\"stopped at {x}\"); } }\nfn main() { println!(\"before\"); check(std::env::args().count()); println!(\"after\"); }\n" },
+    .{ .name = "guard_let", .body =
+    \\struct Loud(&'static str, u32);
+    \\impl Drop for Loud { fn drop(&mut self) { println!("drop {}", self.0); } }
+    \\impl Loud { fn half(&self) -> Option<Loud> { println!("half {}", self.1); if self.1 % 2 == 0 { Some(Loud("half", self.1 / 2)) } else { None } } }
+    \\fn pick(x: Option<Loud>, y: u32) -> u32 {
+    \\    match x {
+    \\        Some(a) if let Some(h) = a.half() && h.1 > y => { println!("first {} {}", a.1, h.1); h.1 }
+    \\        Some(Loud(name, n)) if let Some(m) = n.checked_sub(y) => { println!("second {name} {m}"); m }
+    \\        Some(b) if b.1 == 1 => 100,
+    \\        None if let Ok(v) = "17".parse::<u32>() && let w @ 1..=40 = v + y => w,
+    \\        _ => 0,
+    \\    }
+    \\}
+    \\fn main() {
+    \\    for (n, y) in [(8, 3), (8, 5), (7, 9), (1, 4)] { println!("= {}", pick(Some(Loud("whole", n)), y)); }
+    \\    println!("= {} {}", pick(None, 5), pick(None, 50));
+    \\}
+    },
+    // What a matched value lends from lives as long as the statement around the match.
+    .{ .name = "match_temporaries", .body =
+    \\struct Loud(&'static str);
+    \\impl Drop for Loud { fn drop(&mut self) { println!("drop {}", self.0); } }
+    \\impl Loud {
+    \\    fn lend(&self) -> Result<&str, u32> { if self.0.len() > 2 { Ok(self.0) } else { Err(3) } }
+    \\    fn part(&self) -> Option<Loud> { Some(Loud("part")) }
+    \\}
+    \\fn note(x: usize, name: &str) -> usize { println!("note {name}"); x }
+    \\fn length(name: &'static str) -> Result<usize, u32> { let n = note(Loud(name).lend()?.len(), "asked"); println!("asked"); Ok(n) }
+    \\fn tail(name: &'static str) -> usize { let _kept = Loud("kept"); match Loud(name).part() { Some(p) if p.0.len() == 4 => p.0.len(), _ => 0 } }
+    \\fn main() {
+    \\    println!("= {:?} {:?}", length("long"), length("no"));
+    \\    let n = note(match Loud("one").lend() { Ok(s) => s, Err(_) => "none" }.len(), "first") + note(match Loud("two").part() { Some(p) => p.0.len(), None => 0 }, "second");
+    \\    println!("= {n} {}", tail("tail"));
+    \\    match Loud("alone").lend() { Ok(s) => println!("arm {s}"), Err(_) => {} }
+    \\    for i in match Loud("range").lend() { Ok(s) => 0..s.len() - 3, Err(_) => 0..1 } { println!("turn {i}"); }
+    \\    if match Loud("test").lend() { Ok(s) => s.len() == 4, Err(_) => false } { println!("then"); }
+    \\}
+    },
     // One of each kind of operand, which only this processor has.
     .{ .name = "vendor", .body =
     \\#[cfg(target_arch = "aarch64")] mod vendor {
@@ -115,6 +119,38 @@ pub const all = [_]Program{
     \\    let second = getopt(3, v.as_ptr(), c"ab".as_ptr().cast());
     \\    (first - 97) + (second - 97) * 2 + *at * 10 + before * 50 + HELD + errors + environ.is_null() as i32
     \\} }
+    },
+    .{ .name = "foreign_carriers", .body =
+    \\use core::num::NonZero;
+    \\#[repr(transparent)] #[derive(Clone, Copy)] struct In<T>(T);
+    \\#[repr(transparent)] #[derive(Clone, Copy)] struct Out<T>((), In<In<T>>);
+    \\fn new<T>(x: T) -> Out<T> { Out((), In(In(x))) }
+    \\#[allow(clashing_extern_declarations)] unsafe extern "C" {
+    \\    fn abs(x: Out<i32>) -> Option<NonZero<i32>>; fn toupper(x: NonZero<i32>) -> Out<i32>; fn fabsf(x: Out<f32>) -> Out<f32>;
+    \\    fn ldexp(x: Out<f64>, n: Out<i32>) -> Out<f64>; fn labs(x: Out<i64>) -> Out<i64>;
+    \\}
+    \\extern "C" fn less(a: In<&i8>, b: In<&i8>) -> Out<i32> { new(*a.0 as i32 - *b.0 as i32) }
+    \\extern "C" fn small(a: Out<i8>, b: Out<u16>, c: Out<bool>, d: Out<f32>) -> NonZero<u32> { NonZero::new((a.1.0.0 as i32 + b.1.0.0 as i32 + c.1.0.0 as i32) as u32 + d.1.0.0 as u32).unwrap() }
+    \\fn run() -> i32 { unsafe {
+    \\    let (x, y) = (-3i8, 4i8);
+    \\    let mut n = abs(new(-20)).unwrap().get() + abs(new(0)).is_none() as i32 + toupper(NonZero::new(97).unwrap()).1.0.0;
+    \\    n += fabsf(new(-2.5)).1.0.0 as i32 + ldexp(new(1.5), new(3)).1.0.0 as i32 + labs(new(-7)).1.0.0 as i32;
+    \\    n + less(In(&x), In(&y)).1.0.0 + small(new(-5), new(40), new(true), new(3.5)).get() as i32
+    \\} }
+    },
+    .{ .name = "never_values", .body =
+    \\trait Report { fn report(self) -> i32; }
+    \\impl Report for ! { fn report(self) -> i32 { self } }
+    \\impl Report for u8 { fn report(self) -> i32 { self as i32 } }
+    \\struct Held(!);
+    \\impl Held { fn join(self) { self.0 } fn text(&self) -> &'static str { self.0 } }
+    \\fn all<T: Report>(x: Result<T, i32>) -> i32 { match x { Ok(v) => v.report(), Err(e) => e } }
+    \\fn either(x: Result<i32, !>) -> i32 { match x { Ok(v) => v, Err(e) => e } }
+    \\fn run() -> i32 {
+    \\    let held: Option<Held> = None; let text = held.as_ref().map_or("abc", Held::text);
+    \\    if let Some(h) = held { h.join(); }
+    \\    all::<!>(Err(30)) + all(Ok(4u8)) + either(Ok(7)) + text.len() as i32
+    \\}
     },
     .{ .name = "constant_checks", .body = "const ON: (bool, bool) = (core::intrinsics::overflow_checks(), core::intrinsics::ub_checks()); const HEX: u8 = { let mut n = 0u8; let mut i = 0; while i < 9 { n += i; i += 1; } n }; fn run() -> i32 { ON.0 as i32 + ON.1 as i32 * 2 + HEX as i32 }" },
     .{ .name = "foreign_types", .body =
