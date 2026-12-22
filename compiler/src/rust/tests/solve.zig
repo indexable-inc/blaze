@@ -1067,3 +1067,16 @@ test "rust.body a negated value and an array's later elements know the type that
     t.row("fn a(c:bool){let x=[loop{},O::S(1u8),O::N];}", null);
     try t.end();
 }
+
+test "rust.body a constant's written type has the values of what it names" {
+    var t: Table = .{ .after = "#[lang=\"sized\"] trait Z{} #[lang=\"clone\"] trait C{} #[lang=\"index\"] trait Ix<I>{type Output:?Z; fn index(&self,i:I)->&Self::Output;} struct R; impl<T,const N:usize> Ix<R> for [T;N]{type Output=[T]; fn index(&self,i:R)->&[T]{loop{}}} const N:usize=4; static K:[u8;N]=[1;N]; const L:[u8;N]=[1;N]; trait H{const A:[u8;N]; type X; const B:&'static [Self::X;N];} impl H for u8{const A:[u8;N]=[1;N]; type X=bool; const B:&'static [bool;N]=&[true;N];} fn e<T,const M:usize>(a:&[T;M],b:&[T;M]){} fn mk<T>()->T{loop{}} " };
+    t.row("fn f()->&'static [u8]{&K[R]}", null);
+    t.row("fn f()->&'static [u8]{&L[R]}", null);
+    t.row("fn f(){e(&K,&[1u8;4])}", null);
+    t.row("fn f(){e(&K,&[1u8;5])}", true);
+    t.row("fn f(){let x:&[bool]=&<u8 as H>::B[R];}", null);
+    t.row("fn f<T:H>(){let x:&[T::X]=&T::B[R];}", null);
+    t.row("fn f<T:H>(){let x:&[bool]=&T::B[R];}", true);
+    t.row("fn f<T:H>(){e(&T::A,&[1u8;4])}", null);
+    try t.end();
+}

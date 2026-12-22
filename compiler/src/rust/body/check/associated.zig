@@ -352,7 +352,9 @@ pub fn resolved(c: anytype, e: Expr, def: Def, args: T) !T {
     c.resolution[@backingInt(e)] = .{ .item = .{ .def = def, .args = args } };
     return switch (c.q.kind(def)) {
         .fn_, .assoc_fn => c.ts.make(.{ .fn_def = .{ .def = def, .args = args } }),
-        .constructor, .static, .const_, .assoc_const => instantiate(c, def, args),
+        .constructor => instantiate(c, def, args),
+        // The written type can name a constant or a projection in any part: `[u8; N]`.
+        .static, .const_, .assoc_const => calls.deferProjections(c, e, try instantiate(c, def, args)),
         else => error.ValueItemKind,
     };
 }
