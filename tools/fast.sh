@@ -22,6 +22,17 @@ flags=(-fno-llvm -target x86_64-macos -mcpu=baseline+f16c -lc --cache-dir .zig-c
 if [ "$what" = ladder ]; then
     "$zig" build-exe "${flags[@]}" -Osafe -Mroot=src/ladder_main.zig -femit-bin="$out/ladder.$$"
     trap 'rm -rf "$out/ladder.$$" "$out/ladder.$$.dSYM"' EXIT
+    # A score of this checkout is compared with its own last one, the first with the machine's, and uses the idle cores.
+    case " $* " in *" --score "*)
+        rung=score; for x in "$@"; do case $x in --rung=*) rung=${x#--rung=} ;; esac; done
+        case " $* " in *" --ledger="*) ;; *)
+            mine=$out/score.$rung.ledger
+            [ -f "$mine" ] || cp "$HOME/.blaze/ladder-300.$rung.ledger" "$mine" 2>/dev/null || :
+            set -- "$@" "--ledger=$mine" ;; esac
+        case " $* " in *" --jobs="*) ;; *)
+            idle=$(sysctl -n hw.ncpu vm.loadavg | awk 'NR==1 {n=$1} NR==2 {n=int(n-$2)} END {print (n < 4 ? 4 : (n > 12 ? 12 : n))}')
+            set -- "$@" "--jobs=$idle" ;; esac ;;
+    esac
     "$out/ladder.$$" "$@"
 else
     [ $# -gt 0 ] || { echo "fast: name at least one test filter, such as rust.mono" >&2; exit 2; }
