@@ -19,7 +19,7 @@ fn adjusted(ts: *const typed.Typed, e: hir.Expr) ty.Ty {
 fn signature(ts: ty.Types, q: anytype, t: *const typed.Typed, node: hir.Node, i: usize) !?query.Signature {
     switch (node) {
         .call => |c| switch (ts.get(adjusted(t, c.callee))) {
-            .ref => |r| if (ts.tag(r.ty) == .closure) return null else return error.CallSafety,
+            .ref => |r| if (ts.tag(r.ty) == .closure or ts.tag(r.ty) == .coroutine_closure) return null else return error.CallSafety,
             .fn_def => |f| {
                 if (q.kind(f.def) == .constructor) return null;
                 return try q.signature(f.def);
@@ -206,7 +206,7 @@ fn privacy(ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Typed) 
 }
 
 pub fn run(a: A, ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Typed) !?Fault {
-    if (try patterns.run(a, ts, b, t)) |fault| return fault;
+    if (try patterns.run(a, ts, b, t, q)) |fault| return fault;
     const owner = q.kind(b.owner);
     const sig = if (owner == .fn_ or owner == .assoc_fn) try q.signature(b.owner) else null;
     const unsafe_fn = if (sig) |s| ts.get(s.sig).sig.flags.is_unsafe else false;
@@ -245,7 +245,7 @@ test "rust.body call safety, constness and visibility use different facts" {
             return f.public;
         }
 
-        fn adt(_: *@This(), _: ids.Def) query.Error!*const query.Adt {
+        pub fn adt(_: *@This(), _: ids.Def) query.Error!*const query.Adt {
             return error.Reported;
         }
     };

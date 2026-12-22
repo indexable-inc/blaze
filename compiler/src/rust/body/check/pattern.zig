@@ -19,7 +19,7 @@ fn expect(c: anytype, p: h.Pat, found: T, expected: T) !void {
 
 fn adjusts(b: *const h.Body, node: h.PatNode) bool {
     return switch (node) {
-        .tuple, .tuple_struct, .slice, .struct_, .range => true,
+        .tuple, .tuple_struct, .slice, .struct_, .range, .path => true,
         .value => |e| switch (b.exprs[@backingInt(e)]) {
             .lit => |l| switch (l) {
                 .str, .byte_str, .c_str => false,
@@ -28,7 +28,7 @@ fn adjusts(b: *const h.Body, node: h.PatNode) bool {
             .unary => true,
             else => false,
         },
-        .wild, .bind, .guard, .rest, .ref, .deref, .box, .or_, .never, .err, .path => false,
+        .wild, .bind, .guard, .rest, .ref, .deref, .box, .or_, .never, .err => false,
     };
 }
 
@@ -74,7 +74,10 @@ fn visit(c: anytype, p: h.Pat, input: T, inherited: Mode, depth: u32) anyerror!v
             if (c.lambda.scope) |scope| try scope.locals.put(c.a, x.local, {});
             c.pat_resolution[index] = .{ .local = x.local };
             c.pat_mode[index] = binding;
-            if (x.sub.unwrap()) |sub| try visit(c, sub, t, mode, depth + 1);
+            if (x.sub.unwrap()) |sub| {
+                if (c.b.pats[@backingInt(sub)] == .rest and c.pat_ty[@backingInt(sub)] != T.err) return;
+                try visit(c, sub, t, mode, depth + 1);
+            }
         },
         .ref => |r| {
             if (strict and mode == .ref) return report(c, p, .other, t, .err);
@@ -95,12 +98,12 @@ fn visit(c: anytype, p: h.Pat, input: T, inherited: Mode, depth: u32) anyerror!v
         },
         .never => if (t != ty.Term.never) return error.UninhabitedPattern,
         .rest => return error.UnexpectedPatternRest,
-        .path => return error.ConstantPattern,
+        .path => |path| try constructor(c, p, t, mode, path, depth + 1),
         .deref => return error.DerefPattern,
         .box => return error.BoxPattern,
-        .slice => return error.SlicePattern,
-        .tuple_struct => return error.TupleConstructorPattern,
-        .struct_ => return error.RecordPattern,
+        .slice => |r| try sequence(c, p, t, mode, c.b.list(r), depth + 1),
+        .tuple_struct => |x| try constructor(c, p, t, mode, x.path, depth + 1),
+        .struct_ => |x| try constructor(c, p, t, mode, x.path, depth + 1),
         .err => return error.InvalidPattern,
     }
 }
@@ -136,4 +139,179 @@ fn tuple(c: anytype, p: h.Pat, t: T, mode: Mode, children: []const h.Pat, depth:
         try visit(c, child, elems[next].term(), mode, depth);
         next += 1;
     }
+}
+
+const Def = @import("../../ids.zig").Def;
+const calls = @import("calls.zig");
+const visible = @import("../visibility.zig").visible;
+const fieldType = @import("mod.zig").fieldType;
+
+fn constructor(c: anytype, p: h.Pat, t: T, mode: Mode, path: *const h.Path, depth: u32) anyerror!void {
+    if (comptime !@hasDecl(@TypeOf(c.q.*), "parent") or !@hasDecl(@TypeOf(c.q.*), "name")) return error.ConstructorFacts;
+    if (path.args.len != 0) return error.ExplicitPatternArguments;
+    const q = c.q;
+    var fixed: ?T = null;
+    const d: Def = switch (path.base) {
+        .res => |r| switch (r) {
+            .def => |item| item,
+            .self_type, .self_constructor => |item| blk: {
+                if (q.kind(item) != .impl) return error.AbstractSelfPattern;
+                const self = try @import("../../types/fold.zig").erase(c.ts, try q.typeOf(item));
+                if (c.ts.tag(self) != .adt) return error.NonAdtSelfPattern;
+                fixed = self;
+                break :blk c.ts.get(self).adt.def;
+            },
+            else => return error.PatternResolution,
+        },
+        .lang => |item| switch (item) {
+            inline else => |l| q.lang(l) orelse return error.MissingLangItem,
+        },
+        else => return error.QualifiedPattern,
+    };
+    const variant = if (q.kind(d) == .constructor) q.parent(d) orelse return error.ConstructorParent else d;
+    const owner = switch (q.kind(variant)) {
+        .variant => q.parent(variant) orelse return error.VariantParent,
+        .struct_, .enum_ => variant,
+        .union_ => return error.UnionPatternSafety,
+        .const_, .assoc_const, .param_const => return error.ConstantPattern,
+        else => return error.PatternKind,
+    };
+    const adt = try q.adt(owner);
+    const args = if (fixed) |v| c.ts.get(v).adt.args else try calls.freshArgs(c, owner);
+    const wanted = try c.ts.make(.{ .adt = .{ .def = owner, .args = args } });
+    try expect(c, p, t, wanted);
+    try calls.bounds(c, c.b.value, owner, args);
+    const i: u32 = if (adt.kind == .enum_) blk: {
+        if (!(try c.indexed.getOrPut(c.a, owner)).found_existing) {
+            for (adt.variants, 0..) |v, j| try c.field_index.put(c.a, .{ .owner = owner, .name = q.name(v.def) }, @intCast(j));
+        }
+        const name = if (path.rest.len == 1 and variant == owner) path.rest[0] else if (path.rest.len == 0 and variant != owner) q.name(variant) else return error.EnumPatternPath;
+        break :blk c.field_index.get(.{ .owner = owner, .name = name }) orelse return error.PatternVariant;
+    } else if (path.rest.len == 0) 0 else return error.AssociatedPattern;
+    const v = adt.variants[i];
+    c.pat_resolution[@backingInt(p)] = .{ .variant = i };
+    const foreign = adt.kind == .struct_ and adt.flags.non_exhaustive and owner.crate != c.b.owner.crate;
+    switch (c.b.pats[@backingInt(p)]) {
+        .path => if (v.shape != .unit or foreign) return error.UnitPatternShape,
+        .tuple_struct => |x| {
+            if (v.shape != .tuple or foreign) return error.TuplePatternShape;
+            const children = c.b.list(x.elems);
+            var rest: ?usize = null;
+            for (children, 0..) |child, j| {
+                if (c.b.pats[@backingInt(child)] != .rest) continue;
+                if (rest != null) return error.MultiplePatternRests;
+                rest = j;
+            }
+            const required = children.len - @intFromBool(rest != null);
+            if (required > v.fields.len or (rest == null and required != v.fields.len)) return error.TuplePatternArity;
+            if (adt.kind == .struct_) for (v.fields) |f| {
+                if (!try visible(q, f, c.b.owner)) return report(c, p, .private, t, .err);
+            };
+            var next: usize = 0;
+            for (children, 0..) |child, j| {
+                if (rest == j) {
+                    c.pat_ty[@backingInt(child)] = .unit;
+                    next += v.fields.len - required;
+                    continue;
+                }
+                try visit(c, child, try fieldType(c, v.fields[next], args), mode, depth);
+                next += 1;
+            }
+        },
+        .struct_ => |x| {
+            if (foreign and !x.rest) return error.NonExhaustiveRecordPattern;
+            if (!(try c.indexed.getOrPut(c.a, v.def)).found_existing) {
+                for (v.fields, 0..) |f, j| try c.field_index.put(c.a, .{ .owner = v.def, .name = q.name(f) }, @intCast(j));
+            }
+            var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
+            defer seen.deinit(c.a);
+            for (c.b.list(x.fields)) |field| {
+                const j = c.field_index.get(.{ .owner = v.def, .name = field.name }) orelse return error.UnknownPatternField;
+                if ((try seen.getOrPut(c.a, j)).found_existing) return error.DuplicatePatternField;
+                const f = v.fields[j];
+                if (adt.kind == .struct_ and !try visible(q, f, c.b.owner)) return report(c, p, .private, t, .err);
+                try visit(c, field.pat, try fieldType(c, f, args), mode, depth);
+            }
+            if (!x.rest and x.fields.len != v.fields.len) return error.MissingPatternFields;
+        },
+        else => unreachable,
+    }
+}
+
+fn sequence(c: anytype, p: h.Pat, t: T, mode: Mode, children: []const h.Pat, depth: u32) anyerror!void {
+    var rest: ?h.Pat = null;
+    var inner: ?h.Pat = null;
+    for (children) |child| {
+        const node = c.b.pats[@backingInt(child)];
+        const sub = if (node == .bind) node.bind.sub.unwrap() orelse continue else child;
+        if (c.b.pats[@backingInt(sub)] != .rest) continue;
+        if (rest != null) return error.MultiplePatternRests;
+        rest = child;
+        inner = sub;
+    }
+    const required = children.len - @intFromBool(rest != null);
+    var middle = t;
+    const elem = switch (c.ts.get(t)) {
+        .slice => |s| s.elem,
+        .array => |arr| blk: {
+            const n = c.ts.get(c.table.shallow(arr.len));
+            if (n != .ct_int) return error.SymbolicArrayPattern;
+            var size = n.ct_int;
+            if (size.w1 | size.w2 | size.w3 != 0) return error.LargeArrayPattern;
+            if (required > size.w0 or (rest == null and required != size.w0)) return error.ArrayPatternArity;
+            if (rest != null) {
+                size.w0 -= @intCast(required);
+                middle = try c.ts.make(.{ .array = .{ .len = try c.ts.make(.{ .ct_int = size }), .elem = arr.elem } });
+            }
+            break :blk arr.elem;
+        },
+        .infer => return error.UnknownSlicePattern,
+        else => return report(c, p, .mismatched_types, t, .err),
+    };
+    for (children) |child| {
+        if (rest == child) {
+            c.pat_ty[@backingInt(inner.?)] = middle;
+            if (child != inner.?) try visit(c, child, middle, mode, depth);
+        } else try visit(c, child, elem, mode, depth);
+    }
+}
+
+test "rust.body source patterns bind borrowed payloads, records and slice prefixes" {
+    const rust = @import("../../mod.zig");
+    const t = std.testing;
+    const fixture = struct {
+        fn read(_: std.mem.Allocator, _: []const u8) anyerror![]const u8 {
+            return
+            \\enum Choice { A(bool), B }
+            \\struct Point { a:u8,b:u8 }
+            \\fn payload(x:&Choice)->bool { match x { Choice::A(v)=>*v, Choice::B=>false } }
+            \\fn point(p:Point)->u8 { let Point { a, .. }=p; a }
+            \\fn head(x:&[u8])->u8 { match x { []=>0, [a,..]=>*a } }
+            \\fn pair(x:[u8;2])->u8 { let [a,b]=x; a+b }
+            ;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const symbols = try a.create(@import("../../symbols.zig").Symbols);
+    try symbols.init(a);
+    const ts: ty.Types = .{ .global = try a.create(ty.Global), .local = try a.create(ty.Types.Local) };
+    try ts.global.init(a);
+    try ts.local.?.init(a);
+    const names = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "sample", .file = "lib.rs", .read = fixture.read, .edition = .rust2024 });
+    try t.expectEqual(0, names.faults().len);
+    var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{&names}, &.{names.rows.len}, 1);
+    var q = db.worker(a, 0);
+    try q.buildIndex();
+    var checked: usize = 0;
+    for (db.definitions) |d| {
+        if (q.kind(d) != .fn_) continue;
+        errdefer std.debug.print("pattern fixture function {d}\n", .{checked});
+        const b = try @import("../lower/mod.zig").lower(a, &names, d, symbols);
+        const result = try @import("mod.zig").check(a, ts, &q, &b, .rust2024);
+        try t.expectEqual(0, result.faults.len);
+        checked += 1;
+    }
+    try t.expectEqual(4, checked);
 }
