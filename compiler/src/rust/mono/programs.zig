@@ -198,6 +198,15 @@ pub const whole = [_]Program{
     \\    println!("{:?} {:?} {}", s.v.say(), s.w.say(), s.v.iter().count() + s.w.iter().count());
     \\}
     },
+    .{ .name = "record_alias", .body =
+    \\trait Okay<F: ?Sized> { type Mark; }
+    \\struct Here { n: u8 }
+    \\struct S;
+    \\impl Okay<str> for S { type Mark = Here; }
+    \\impl<'a, F: ?Sized, T: Okay<F>> Okay<&'a F> for &'a T { type Mark = T::Mark; }
+    \\type Mark<F, T> = <T as Okay<F>>::Mark;
+    \\fn main() { let m = Mark::<&str, &S> { n: 7 }; println!("{}", m.n); }
+    },
     .{ .name = "niche_pair", .body =
     \\struct A { n: u64, m: u64 }
     \\#[inline(never)]
