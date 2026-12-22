@@ -356,14 +356,13 @@ pub fn Solver(comptime Q: type) type {
             const t = items[0].term();
             if (ts.tag(t) == .infer) {
                 if (kind == .is_trait and s.q.langOf(kind.is_trait.trait) != null) {
-                    if (try s.integers(kind.is_trait, items, g)) |r| return r;
+                    if (!ts.flags(args).has_alias) if (try s.integers(kind.is_trait, items, g)) |r| return r;
                     return (try builtin.evaluate(s, g)) orelse ambiguous;
                 }
                 // A bound such as `T: Sized` must not choose T for the variable.
                 if (ts.get(t).infer.kind == .general) return ambiguous;
             }
             if (try bounds.search(s, g, t)) |r| return r;
-            if (kind == .is_trait) if (try s.integers(kind.is_trait, items, g)) |r| return r;
             if (ts.flags(args).has_alias) {
                 var normalized = args;
                 const answer = try s.normalize(&normalized);
@@ -377,6 +376,7 @@ pub fn Solver(comptime Q: type) type {
                     return s.prove(try ts.make(kind));
                 }
             }
+            if (kind == .is_trait) if (try s.integers(kind.is_trait, items, g)) |r| return r;
             const tr = switch (kind) {
                 .is_trait => |p| p.trait,
                 .is_projection => |p| s.q.parent(p.def) orelse return error.MissingProjectionParent,

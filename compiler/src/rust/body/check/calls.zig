@@ -42,7 +42,7 @@ pub fn environment(c: anytype) !T {
                     .trait = parent,
                     .args = try fold.erase(c.ts, try c.q.identity(parent)),
                     .polarity = .positive,
-                    .constness = .not,
+                    .constness = if ((try c.q.trait(parent)).flags.const_) .maybe else .not,
                 } });
                 try list.append(c.a, .of(.ty, pred));
                 d = parent;
@@ -384,7 +384,7 @@ pub fn bounds(c: anytype, at: Expr, def: Def, args: T) !void {
         if (comptime @hasField(@TypeOf(c.*), "const_context")) {
             var k = c.ts.get(goal);
             if (k == .is_trait and k.is_trait.constness == .maybe) {
-                k.is_trait.constness = if (c.const_context) .const_ else .not;
+                k.is_trait.constness = c.const_context;
                 goal = try c.ts.make(k);
             }
         }

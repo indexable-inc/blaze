@@ -144,7 +144,8 @@ pub fn Context(comptime Q: type) type {
         suspension: ?@import("coroutine.zig").Frame = null,
         nested: std.ArrayList(*C) = .empty,
         nesting: u8 = 0,
-        const_context: bool = false,
+        /// What a `[const]` bound asks for here: `maybe` in a const fn, whose own bounds are conditional too.
+        const_context: ty.Constness = .not,
         castable: IdMap(ids.Def, void) = .empty,
         hidden: std.ArrayList(t.Opaque) = .empty,
         lambda: @import("closure.zig").State = .{},
@@ -180,12 +181,12 @@ pub fn Context(comptime Q: type) type {
         fn run(c: *C) !void {
             switch (c.q.kind(c.b.owner)) {
                 .const_, .assoc_const, .static, .anon_const => {
-                    c.const_context = true;
+                    c.const_context = .const_;
                     c.output = try @import("opaque.zig").constants(c, try types.fold.erase(c.ts, try c.q.typeOf(c.b.owner)));
                 },
                 .fn_, .assoc_fn => {
                     const s = try c.q.signature(c.b.owner);
-                    c.const_context = s.constness == .const_;
+                    c.const_context = if (s.constness == .const_) .maybe else .not;
                     const args = c.ts.items(c.ts.get(try types.fold.erase(c.ts, s.sig)).sig.tys);
                     if (args.len != c.b.params.len + 1) return error.BodySignatureArity;
                     c.output = try @import("opaque.zig").output(c, args[args.len - 1].term(), s.is_async);
@@ -215,7 +216,7 @@ pub fn Context(comptime Q: type) type {
             const child = try c.a.create(C);
             child.* = try initContext(c.a, c.ts, c.q, b, c.edition, c.cache);
             child.nesting = c.nesting + 1;
-            child.const_context = true;
+            child.const_context = .const_;
             child.output = expected orelse try c.fresh(.general);
             child.table = c.table;
             child.waits.seen = c.table.journal.items.len;
