@@ -80,12 +80,14 @@ pub fn publish(a: A, io: Io, path: S, bytes: []const u8) !void {
     const tmp_path = try std.fmt.allocPrint(a, "{s}.blaze-tmp.{d}", .{ path, pid });
     defer a.free(tmp_path);
 
+    // `path` can be relative, like the user's `-o`.
+    const cwd = Io.Dir.cwd();
     {
-        const file = try Io.Dir.createFileAbsolute(io, tmp_path, .{
+        const file = try cwd.createFile(io, tmp_path, .{
             .exclusive = true,
             .permissions = if (builtin.os.tag == .windows) .default_file else .fromMode(0o755),
         });
-        errdefer Io.Dir.deleteFileAbsolute(io, tmp_path) catch {};
+        errdefer cwd.deleteFile(io, tmp_path) catch {};
         defer file.close(io);
         try file.writeStreamingAll(io, bytes);
         // Creation normally supplied the final mode. Only change metadata
@@ -93,6 +95,6 @@ pub fn publish(a: A, io: Io, path: S, bytes: []const u8) !void {
         if (builtin.os.tag != .windows and (try file.stat(io)).permissions.toMode() & 0o7777 != 0o755)
             try file.setPermissions(io, .fromMode(0o755));
     }
-    errdefer Io.Dir.deleteFileAbsolute(io, tmp_path) catch {};
-    try Io.Dir.renameAbsolute(tmp_path, path, io);
+    errdefer cwd.deleteFile(io, tmp_path) catch {};
+    try cwd.rename(tmp_path, cwd, path, io);
 }

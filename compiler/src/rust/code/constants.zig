@@ -105,6 +105,8 @@ pub const Pool = struct {
     merged: std.HashMapUnmanaged(ImageId, void, Content, 80) = .empty,
     /// Set where records are made: then these say what each address is, and which static an image is.
     traced: bool = false,
+    /// Whether the loader can write the address of an import into data.
+    binds: bool = true,
     homes: IdMap(Address, ImageId) = .empty,
     owners: IdMap(ImageId, ids.Def) = .empty,
 
@@ -192,8 +194,12 @@ pub const Pool = struct {
         try pool.vtables.put(pool.allocator, view.offset(), id);
         return id;
     }
+    /// What `sym` names, wherever the loader finds it.
+    pub fn imported(pool: *Pool, sym: u32) !ImageId {
+        return pool.add(.{ .bytes = &.{}, .alignment = 1, .writable = true, .external = sym, .home = .{ .offset = 0 } });
+    }
     pub fn foreignStatic(pool: *Pool, def: ids.Def, sym: u32) !void {
-        const id = try pool.add(.{ .bytes = &.{}, .alignment = 1, .writable = true, .external = sym, .home = .{ .offset = 0 } });
+        const id = try pool.imported(sym);
         try pool.statics.put(pool.allocator, def, id);
         if (pool.traced) try pool.owners.put(pool.allocator, id, def);
     }
@@ -268,7 +274,12 @@ pub const Pool = struct {
                     try pool.module.addDataPointer(pool.allocator, .{ .at = it.home.?.offset + p.offset, .target = .{ .function = try instance.pointer() } });
                     continue;
                 }
-                if (pool.image(p.target).external != null) return error.GapForeignStaticPointer;
+                if (pool.image(p.target).external) |sym| {
+                    // Mach-O has eight bits for a distance from an import.
+                    if (try it.word(p.offset) != 0 or !pool.binds) return error.GapForeignStaticPointer;
+                    try pool.module.addDataPointer(pool.allocator, .{ .at = it.home.?.offset + p.offset, .target = .{ .external = sym } });
+                    continue;
+                }
                 const to = pool.image(p.target).home orelse return error.UnplacedConstant;
                 if (pool.image(p.target).vtable) |view| {
                     if (try it.word(p.offset) != 0) return error.InvalidVtable;

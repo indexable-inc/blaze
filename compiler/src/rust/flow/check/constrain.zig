@@ -1429,8 +1429,9 @@ pub fn Constraints(comptime Q: type) type {
                 },
                 else => {},
             };
-            // A bound on a parameter hides every impl, so the projection is a type of its own.
-            if (s.ts.tag(self) == .param) switch (try s.find(s.env, .is_trait, tr, try s.erase(header))) {
+            // A bound hides every impl, as it does in the solver's `rigid`: the projection is a type of its own.
+            const bare = s.ts.flags(try s.erase(header));
+            if (bare.has_param or bare.has_alias) switch (try s.find(s.env, .is_trait, tr, try s.erase(header))) {
                 .one => |p| {
                     try s.equate(s.ts.get(p).is_trait.args, header);
                     return t;
@@ -2144,19 +2145,26 @@ pub fn Constraints(comptime Q: type) type {
                 .adt => |v| {
                     if (!bound) for (try s.q.predicates(v.def)) |p| switch (s.ts.get(try fold.subst(s.ts, p, v.args))) {
                         .outlives_region => |x| if (x.regions == 0) try s.known.append(s.a, .{ .at = s.at, .from = try s.free(x.a), .to = try s.free(x.b) }),
-                        .outlives_ty => |x| if (x.regions == 0) try s.promise(x.ty, try s.free(x.region), 0),
+                        .outlives_ty => |x| if (x.regions == 0) try s.promise(try s.land(x.ty, .unknown), try s.free(x.region), 0),
                         else => {},
                     };
                     for (s.ts.items(v.args)) |arg| try s.implied(arg.term(), depth);
                     // A bound that a field needs is not written, unless it is `'static`.
                     if (s.ts.items(v.args).len < 2 or !s.ts.flags(v.args).has_infer) return;
                     if ((try s.read_fields.getOrPut(s.a, t)).found_existing) return;
-                    for ((try s.q.adt(v.def)).variants) |variant| for (variant.fields) |f|
-                        try s.implied(try fold.subst(s.ts, try s.q.typeOf(f), v.args), depth);
+                    for ((try s.q.adt(v.def)).variants) |variant| for (variant.fields) |f| {
+                        const written = try fold.subst(s.ts, try s.q.typeOf(f), v.args);
+                        try s.implied(written, depth);
+                        const valued = try s.land(written, .unknown);
+                        if (valued != written) try s.implied(valued, depth);
+                    };
                 },
                 .list => |args| for (args) |arg| try s.implied(arg.term(), depth),
                 .tuple => |v| try s.implied(v.elems, depth),
-                .alias => |v| try s.implied(v.args, depth),
+                .alias => |v| {
+                    if (!bound) for (try outlives.behind(s.ts, s.q, v)) |b| try s.promise(try s.land(b.subject, .unknown), try s.free(b.bound), 0);
+                    try s.implied(v.args, depth);
+                },
                 inline .ptr, .pattern, .via => |v| try s.implied(v.ty, depth),
                 inline .slice, .array => |v| try s.implied(v.elem, depth),
                 .fn_ptr, .sig, .dynamic, .exists_trait, .exists_projection => {
@@ -2323,7 +2331,12 @@ pub fn Constraints(comptime Q: type) type {
         }
 
         fn walk(s: *S) !void {
-            for (s.locals) |t| try s.sized(t, 0);
+            const sizes = s.q.lang(.sized);
+            for (s.locals) |t| {
+                try s.sized(t, 0);
+                // Its well-formedness gives the lifetimes that the projections in its fields ask for.
+                if (s.paid != null) if (sizes) |tr| try s.pay(try s.traitGoal(tr, try s.ts.list(&.{.of(.ty, t)})));
+            }
             for (s.b.blocks) |block| {
                 const r = block.statements;
                 for (s.b.statements[r.start..][0..r.len], r.start..) |st, at| {

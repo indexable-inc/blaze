@@ -305,6 +305,20 @@ pub fn Context(comptime Q: type) type {
             };
         }
 
+        /// Whether a cast to `t` leaves what it points at to the uses: `Box::new(f) as Box<_>` can still become a `Box<dyn Read>`.
+        fn leaves(c: *C, target: T) bool {
+            const to = c.table.shallow(target);
+            const inner = switch (c.ts.get(to)) {
+                .ref => |r| r.ty,
+                .adt => |x| for (c.ts.items(x.args)) |arg| {
+                    if (arg.sort == .ty) break arg.term();
+                } else return false,
+                else => return false,
+            };
+            const k = c.ts.get(c.table.shallow(inner));
+            return k == .infer and k.infer.kind == .general;
+        }
+
         fn castInto(c: *C, value: E, from: T, to: T) anyerror!T {
             return ops.coerce(c, value, from, to) catch |err| {
                 if (c.failure) |*f| if (f.code == .mismatched_types) {
@@ -446,6 +460,8 @@ pub fn Context(comptime Q: type) type {
         fn sizes(c: *C) !void {
             const sized = c.q.lang(.sized) orelse return;
             var proven: std.AutoHashMapUnmanaged(T, void) = .empty;
+            const mark = c.table.owed.items.len;
+            defer calls.place(c, mark, c.b.value);
             var s = types.solve.Solver(Q).init(c.q, &c.table, c.cache, try calls.environment(c));
             for (c.b.locals, c.local_ty) |local, v| {
                 // `items/wf.zig` checks a function's, by `unsized_fn_params`. Nothing checks a closure's yet.
@@ -570,7 +586,11 @@ pub fn Context(comptime Q: type) type {
                             .call, .method => !omitted.omitted(c.b, x.value),
                             else => false,
                         };
-                        return castInto(c, x.value, try c.hinted(x.value, if (own) null else target), target);
+                        const open = c.leaves(target);
+                        const source = try c.hinted(x.value, if (own or open) null else target);
+                        if (!open) return castInto(c, x.value, source, target);
+                        try c.late_casts.append(c.a, .{ .value = x.value, .source = source, .target = target });
+                        return target;
                     }
                     const source = try c.expr(x.value, null);
                     const right = c.ts.get(c.table.shallow(target));
@@ -591,7 +611,10 @@ pub fn Context(comptime Q: type) type {
                     for (c.b.list(x.stmts)) |stmt| switch (stmt) {
                         .let => |l| {
                             const hint = if (l.ty.unwrap()) |id| try c.written(id, .{ .pat = l.pat }) else null;
-                            const value = if (l.init.unwrap()) |init| try c.expr(init, hint) else hint orelse try c.fresh(.general);
+                            var value = if (l.init.unwrap()) |init| try c.expr(init, hint) else hint orelse try c.fresh(.general);
+                            // `let m = panic!(); f(&m)`: what is never made has the type that its uses want.
+                            if (hint == null and value == ty.Term.never) value = try ops.coerce(c, l.init.unwrap().?, value, try c.fresh(.general));
+                            if (l.init.unwrap()) |init| diverges = diverges or ends(c, init);
                             if (l.else_.unwrap()) |alt| _ = try c.expr(alt, .never);
                             c.irrefutable = l.else_ == .none;
                             defer c.irrefutable = false;
@@ -602,7 +625,7 @@ pub fn Context(comptime Q: type) type {
                         },
                         .expr => |s| {
                             _ = try c.expr(s.value, if (s.semi) null else .unit);
-                            diverges = diverges or c.expr_ty[@backingInt(s.value)] == ty.Term.never;
+                            diverges = diverges or ends(c, s.value);
                         },
                         .item => |d| try c.q.answer(d),
                     };
@@ -688,6 +711,18 @@ pub fn Context(comptime Q: type) type {
                 },
                 else => return ops.infer(c, e, expected),
             }
+        }
+        /// Whether nothing runs after `e`. An `if` whose both sides return has the type that was asked of it.
+        fn ends(c: *C, e: E) bool {
+            if (c.expr_ty[@backingInt(e)] == ty.Term.never) return true;
+            return switch (c.b.exprs[@backingInt(e)]) {
+                .if_ => |x| if (x.else_.unwrap()) |other| c.ends(x.then) and c.ends(other) else false,
+                .match => |x| for (c.b.list(x.arms)) |arm| {
+                    if (!c.ends(arm.body)) break false;
+                } else true,
+                .block => |x| if (x.labelled) false else if (x.tail.unwrap()) |tail| c.ends(tail) else false,
+                else => false,
+            };
         }
         fn exitValue(c: *C, e: E, v: h.Opt(E), to: T) !void {
             if (v.unwrap()) |value| _ = try c.expr(value, to) else if (!try types.relate.eq(&c.table, to, .unit)) return c.fault(e, .mismatched_types, .unit, to);
@@ -784,6 +819,7 @@ fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anye
         const subst = try calls.freshArgs(c, d);
         const raw = if (path.args.len != 0) try associated.explicit(c, e, d, subst, &path.args[0]) else subst;
         try associated.given(c, e, try types.fold.subst(c.ts, try c.q.typeOf(d), raw));
+        // `type A<T> = <T as Tr>::B;` names a struct once the impl of `Tr` is known.
         fixed = try c.table.resolve(try calls.known(c, try fieldType(c, d, subst)));
         if (c.ts.tag(fixed.?) != .adt) return error.RecordAlias;
         d = c.ts.get(fixed.?).adt.def;
