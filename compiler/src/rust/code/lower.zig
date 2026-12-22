@@ -342,7 +342,7 @@ pub const Context = struct {
                         break :blk_ptr layout.primitive(.usize);
                     },
                     .adt, .tuple => (try records_api.lookup(c.records, item)).info,
-                    .array => try arrays.shape(c.ts, item),
+                    .array => try arrays.shape(c.ts, c.records, item),
                     else => return error.GapLayoutQuery,
                 };
                 if (l.metadata != .none) return error.UnsizedLayoutQuery;

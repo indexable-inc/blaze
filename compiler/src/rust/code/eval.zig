@@ -50,7 +50,7 @@ pub const Frame = struct {
     const Array = struct {
         elem: ty.Ty,
         len: u64,
-        stride: u8,
+        stride: u64,
         shape: Shape,
 
         fn at(arr: Array, mem: *memory.Memory, base: Pointer, index: u64) !Slot {
@@ -62,10 +62,12 @@ pub const Frame = struct {
     pub fn array(self: *Frame, t: ty.Ty) !Array {
         if (self.ts.tag(t) != .array) return error.GapArrayType;
         const arr = self.ts.get(t).array;
-        const elem = try Int.storage(self.ts, arr.elem);
-        const len = try arrays.length(self.ts, arr.len);
-        const info = try layout.array(layout.primitive(self.ts.get(arr.elem).prim), len);
-        return .{ .elem = arr.elem, .len = len, .stride = elem.bytes, .shape = .{ .elements = len, .size = info.size, .alignment = info.alignment } };
+        return self.elementsOf(arr.elem, try arrays.length(self.ts, arr.len));
+    }
+    fn elementsOf(self: *Frame, t: ty.Ty, len: u64) anyerror!Array {
+        const elem = try self.shape(t);
+        const info = try layout.array(.{ .size = elem.size, .alignment = elem.alignment }, len);
+        return .{ .elem = t, .len = len, .stride = elem.size, .shape = .{ .elements = len *| @max(1, elem.elements), .size = info.size, .alignment = info.alignment } };
     }
 
     pub fn charge(self: *Frame, len: u64) !void {
@@ -149,10 +151,7 @@ pub const Frame = struct {
     fn sequence(self: *Frame, s: Slot) !Array {
         if (self.ts.tag(s.t) == .slice) {
             const len = s.len orelse return error.InvalidSlice;
-            const t = self.ts.get(s.t).slice.elem;
-            const elem = try Int.storage(self.ts, t);
-            const info = try layout.array(layout.primitive(self.ts.get(t).prim), len);
-            return .{ .elem = t, .len = len, .stride = elem.bytes, .shape = .{ .elements = len, .size = info.size, .alignment = info.alignment } };
+            return self.elementsOf(self.ts.get(s.t).slice.elem, len);
         }
         return self.array(s.t);
     }
@@ -207,7 +206,7 @@ pub const Frame = struct {
                 if (sub.to > arr.len) return error.OutOfBounds;
                 const end = if (sub.from_end) arr.len - sub.to else sub.to;
                 if (sub.from > end) return error.OutOfBounds;
-                slot.address = try self.mem.offset(slot.address, @as(i64, sub.from) * arr.stride);
+                slot.address = try self.mem.offset(slot.address, @as(i64, sub.from) * @as(i64, @intCast(arr.stride)));
                 slot.len = end - sub.from;
             },
             .downcast => |index| {
@@ -375,6 +374,14 @@ pub const Frame = struct {
                 const arr = try self.array(dst.t);
                 if (try arrays.length(self.ts, rep.len) != arr.len) return error.InvalidArrayLength;
                 try self.charge(arr.len);
+                if (self.ts.tag(arr.elem) != .prim) {
+                    if (arr.len == 0) return;
+                    const first = try arr.at(self.mem, dst.address, 0);
+                    if (rep.value == .constant and rep.value.constant.ty != first.t) return error.InvalidArrayElement;
+                    try self.assign(first, .{ .use = rep.value });
+                    for (1..arr.len) |i| try self.mem.copy((try arr.at(self.mem, dst.address, i)).address, first.address, arr.stride, 1, true);
+                    return;
+                }
                 const val = try self.operand(rep.value);
                 if (val.t != arr.elem) return error.InvalidArrayElement;
                 for (0..arr.len) |i| try self.write(try arr.at(self.mem, dst.address, i), val.bits);
@@ -391,6 +398,17 @@ pub const Frame = struct {
                 const fields = try range(graph.Operand, self.body.operands, ag.fields);
                 if (fields.len != arr.len) return error.InvalidArrayLength;
                 try self.charge(arr.len);
+                if (self.ts.tag(arr.elem) != .prim) {
+                    const types = try self.a.alloc(ty.Ty, fields.len);
+                    defer self.a.free(types);
+                    const offsets = try self.a.alloc(u64, fields.len);
+                    defer self.a.free(offsets);
+                    for (types, offsets, 0..) |*t, *off, i| {
+                        t.* = arr.elem;
+                        off.* = i * arr.stride;
+                    }
+                    return records.evalFields(self, dst, ag.fields, types, offsets);
+                }
                 // A later operand may read the first destination element.
                 try self.elements.resize(self.a, fields.len);
                 for (fields, self.elements.items) |op, *bits| {
