@@ -14,18 +14,18 @@ pub const Binder = enum { function, pointer, bound };
 /// Refuses `d` if `output` names a lifetime of its binder that `inputs` do not decide.
 pub fn check(q: anytype, d: Def, binder: Binder, inputs: []const ty.Arg, output: Term) query.Error!void {
     if (q.types.flags(output).outer == 0) return;
-    walk(q, binder, inputs, output) catch |e| return switch (e) {
+    walk(q, d, binder, inputs, output) catch |e| return switch (e) {
         error.Unconstrained => q.fail(d, if (binder == .bound) "E0582" else "E0581"),
         error.OutOfMemory => error.OutOfMemory,
         else => |other| q.failed(d, other),
     };
 }
 
-fn walk(q: anytype, binder: Binder, inputs: []const ty.Arg, output: Term) anyerror!void {
+fn walk(q: anytype, d: Def, binder: Binder, inputs: []const ty.Arg, output: Term) anyerror!void {
     var decided: Named(@TypeOf(q)) = .{ .q = q, .skip = if (binder == .function) .opaques else .aliases };
     defer decided.deinit();
     for (inputs) |t| _ = try decided.visit(t.term());
-    var named: Named(@TypeOf(q)) = .{ .q = q, .skip = .none };
+    var named: Named(@TypeOf(q)) = .{ .q = q, .skip = .none, .own = if (binder == .function) d else .none };
     defer named.deinit();
     _ = try named.visit(output);
     for (named.found.keys()) |i| if (!decided.found.contains(i)) return error.Unconstrained;
@@ -37,6 +37,8 @@ fn Named(comptime Q: type) type {
         const Self = @This();
         q: Q,
         skip: enum { none, opaques, aliases },
+        /// The function whose result this is. `async fn f<'a>() {}` captures `'a` and names it nowhere.
+        own: Def = .none,
         depth: u32 = 0,
         found: std.AutoArrayHashMapUnmanaged(u32, void) = .empty,
         /// A shared subterm can occur under different numbers of binders.
@@ -60,7 +62,7 @@ fn Named(comptime Q: type) type {
                 .alias => |a| switch (a.kind) {
                     // Its value says what it names.
                     .free => return w.visit(try fold.subst(ts, try w.q.typeOf(a.def), a.args)),
-                    .opaque_ => if (w.skip != .none) return t,
+                    .opaque_ => if (w.skip != .none or (w.own != Def.none and query.definer(w.q, a.def) == w.own)) return t,
                     .projection, .inherent => if (w.skip == .aliases) return t,
                 },
                 .ct_unevaluated => if (w.skip == .aliases) return t,

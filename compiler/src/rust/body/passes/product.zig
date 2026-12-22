@@ -178,6 +178,8 @@ pub const Product = struct {
         }
         if (z.ts.tag(v) != .ct_tree) return error.GapConstantPatternPart;
         const t = z.ts.get(v).ct_tree.ty;
+        // No list of strings covers the type.
+        if (t == ty.Ty.prim(.str)) return z.code.append(z.a, .no);
         var parts = z.ts.items(z.ts.get(v).ct_tree.fields);
         var variant: u32 = 0;
         var fields: ?[]const @import("../../ids.zig").Def = null;

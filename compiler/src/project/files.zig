@@ -6,7 +6,7 @@ const S = []const u8;
 const path = std.fs.path;
 const now = @import("../accel/platform.zig").now;
 const Meter = @import("../fast/meter.zig").Meter;
-const Session = @import("../rust/session.zig").Session;
+const Front = @import("../rust/front.zig");
 const WorkPool = @import("../fast/work_pool.zig").WorkPool;
 
 pub const Reader = struct {
@@ -14,6 +14,7 @@ pub const Reader = struct {
     /// Directories that sources may lie in. Files that build scripts generated have one too.
     roots: []const S,
     seen: ?*Seen = null,
+    witness: ?*Witness = null,
 
     /// The files below `dir` that a build read.
     pub const Seen = struct { a: A, dir: S, lock: Io.Mutex = .init, files: std.StringArrayHashMapUnmanaged(void) = .empty };
@@ -36,10 +37,19 @@ pub const Reader = struct {
 
     pub fn read(a: A, file: []const u8) anyerror![]const u8 {
         const self = current orelse return error.NoSourceRoot;
+        return self.bytes(a, file) catch |err| {
+            if (self.witness) |w| w.refused(file, err);
+            return err;
+        };
+    }
+
+    fn bytes(self: Reader, a: A, file: []const u8) ![]const u8 {
         const real = try self.canonical(a, file);
         const cwd = Io.Dir.cwd();
         const stat = try cwd.statFile(self.io, real, .{ .follow_symlinks = false });
         if (stat.kind != .file) return error.NotRegularFile;
+        // Before the bytes, so that what changes meanwhile differs from what is noted.
+        if (self.witness) |w| try w.found(file, .of(stat));
         if (self.seen) |seen| if (@import("../rust/paths.zig").below(seen.dir, real) != null) {
             try seen.lock.lock(self.io);
             defer seen.lock.unlock(self.io);
@@ -49,11 +59,71 @@ pub const Reader = struct {
     }
 };
 
+/// Every file that a build read or looked for, as it was then. While `holds` says yes, reading again gives the same.
+pub const Witness = struct {
+    a: A,
+    io: Io,
+    lock: Io.Mutex = .init,
+    /// By the path that was asked for. Null where nothing was.
+    files: std.StringArrayHashMapUnmanaged(?Identity) = .empty,
+    /// Something was refused for a reason that a later look cannot confirm.
+    unsure: bool = false,
+
+    /// A file cannot change and keep its `ctime`.
+    pub const Identity = extern struct {
+        size: u64,
+        inode: u64,
+        mtime: [2]u64,
+        ctime: [2]u64,
+
+        fn of(stat: Io.File.Stat) Identity {
+            return .{ .size = stat.size, .inode = @intCast(stat.inode), .mtime = @bitCast(@as(i128, stat.mtime.nanoseconds)), .ctime = @bitCast(@as(i128, stat.ctime.nanoseconds)) };
+        }
+    };
+
+    fn put(w: *Witness, file: S, is: ?Identity) !void {
+        try w.lock.lock(w.io);
+        defer w.lock.unlock(w.io);
+        const slot = try w.files.getOrPut(w.a, file);
+        if (!slot.found_existing) {
+            slot.key_ptr.* = try w.a.dupe(u8, file);
+            slot.value_ptr.* = is;
+        } else if (!std.meta.eql(slot.value_ptr.*, is)) w.unsure = true;
+    }
+
+    fn found(w: *Witness, file: S, is: Identity) !void {
+        return w.put(file, is);
+    }
+
+    fn refused(w: *Witness, file: S, err: anyerror) void {
+        if (missing(err)) w.put(file, null) catch {
+            w.unsure = true;
+        } else w.unsure = true;
+    }
+
+    fn missing(err: anyerror) bool {
+        return err == error.FileNotFound or err == error.NotDir;
+    }
+
+    fn look(io: Io, file: S) !?Identity {
+        return .of(Io.Dir.cwd().statFile(io, file, .{}) catch |err| return if (missing(err)) null else err);
+    }
+
+    /// For a file that something else is going to read.
+    pub fn note(w: *Witness, file: S) !void {
+        return w.put(file, try look(w.io, file));
+    }
+
+    pub fn holds(io: Io, file: S, is: ?Identity) bool {
+        return std.meta.eql(look(io, file) catch return false, is);
+    }
+};
+
 // The file callback has no context parameter. One synchronous build owns
 // the callback on a worker, and no result retains it.
 threadlocal var current: ?Reader = null;
 
-/// Readies a thread of `Session.Plan.all`.
+/// Readies a thread of `Plan.all`.
 const Entry = struct {
     reader: Reader,
     pub fn enter(e: Entry) void {
@@ -72,7 +142,7 @@ pub fn enter(reader: ?Reader) ?Reader {
 
 /// Builds every crate that the plan needs, in the plan's order when there is no pool.
 /// Returns the instructions that took; with a pool, also whatever else the process did meanwhile.
-pub fn build(plan: *Session.Plan, front: *Session, reader: Reader, pool: ?*WorkPool) !u64 {
+pub fn build(plan: *Front.Plan, front: anytype, reader: Reader, pool: ?*WorkPool) !u64 {
     const total = Meter.start(if (pool == null) .thread else .process);
     const previous = enter(reader);
     defer current = previous;

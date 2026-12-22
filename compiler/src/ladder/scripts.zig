@@ -129,7 +129,7 @@ fn enqueue(queue: *Queue, a: A, cache: *host.Cache, registry: *graph.Cache, root
         queue.unplanned += 1;
         return;
     };
-    const plan = try session.Session.Plan.init(a, units, session.mainUnits(a, units, root) catch |err| switch (err) {
+    const plan = try session.Plan.init(a, units, session.mainUnits(a, units, root) catch |err| switch (err) {
         error.OutOfMemory => return err,
         error.NoTargets => {
             queue.unplanned += 1;

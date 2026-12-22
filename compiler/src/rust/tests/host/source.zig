@@ -38,6 +38,7 @@ test "rust.host supervised fixture" {
     const keys = try modules.plan(a, t.io, &units, &.{ null, null });
     const given = [_]?Image{ null, .{ .module_id = keys[1], .library = image, .reads = runner.reads, .source = src, .runtime = .{ .out_dir = out, .cargo = "/tools/build", .rustc_probe = "/tools/probe", .rustdoc = "/tools/docs", .jobs = 1, .debug_info = true, .opt_level = .@"0", .profile = .debug, .rustflags = &.{} } } };
     const Session = @import("../../session.zig").Session;
+    const Plan = @import("../../session.zig").Plan;
     var target = script;
     target.target.kind = .lib;
     target.build_script = 1;
@@ -45,7 +46,7 @@ test "rust.host supervised fixture" {
     unused.package.dir = "undeclared";
     const plan_units = [_]Unit{ helper, build, unused, target };
     const plan_images = [_]?Image{ null, given[1], null, null };
-    var plan = try Session.Plan.init(a, &plan_units, &.{3});
+    var plan = try Plan.init(a, &plan_units, &.{3});
     try plan.prepareHost(a, &cache, &plan_images);
     try plan.prepareHost(a, &cache, &plan_images);
     const result = plan.scripts[1].?;
@@ -64,8 +65,9 @@ test "rust.host supervised fixture" {
     const crate = (try plan.next(&session, Fixture.read)).?;
     try t.expectEqual(1, std.mem.countScalar(@import("../../names/defs.zig").Kind, crate.rows.items(.kind), .struct_));
     try t.expect(try plan.next(&session, Fixture.read) == null);
+    plan = try Plan.init(a, &plan_units, &.{3});
     try t.expectError(error.HostPlanAlreadyStarted, plan.prepareHost(a, &fresh, &plan_images));
-    plan = try Session.Plan.init(a, &plan_units, &.{3});
+    plan = try Plan.init(a, &plan_units, &.{3});
     const span: bridge.Span = @fromBackingInt(1);
     const loc = server.Location{ .start = 0, .end = 1, .file = "caller.rs", .local = null, .parent = null, .source = span, .line = 1, .column = 1, .text = "!", .context = 0 };
     const item = try expansion.fixtureInput(a, "pub struct Owner;");

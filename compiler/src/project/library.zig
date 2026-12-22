@@ -3,74 +3,60 @@ const std = @import("std");
 const session = @import("../rust/session.zig");
 const files = @import("files.zig");
 const graph = @import("../rust/package/mod.zig");
-const Replay = @import("replay.zig").Replay;
 const Uses = @import("replay.zig").Uses;
 const WorkPool = @import("../fast/work_pool.zig").WorkPool;
-const now = @import("../accel/platform.zig").now;
-const Meter = @import("../fast/meter.zig").Meter;
 const library_image = @import("library_image.zig");
+const library_names = @import("library_names.zig");
 const A = std.mem.Allocator;
 const S = []const u8;
-
-/// What the library in `dir` is built from. Its missing script outputs are reported, not refused.
-pub fn plan(a: A, io: std.Io, dir: S, o: graph.Options) !session.Session.Plan {
-    const previous = files.enter(.{ .io = io, .roots = &.{dir} });
-    defer _ = files.enter(previous);
-    var p = try session.Session.sysroot(a, io, dir, o, files.Reader.read);
-    p.scoring = true;
-    return p;
-}
+pub const plan = library_names.plan;
 
 pub const Library = struct {
     front: session.Session,
     /// Null when the library came from an image.
-    plan: ?session.Session.Plan,
+    plan: ?session.Plan,
+    /// The crates, on which `image` lies.
+    names: ?library_names.Image = null,
+    /// The answers of earlier builds.
     image: ?library_image.Image = null,
     /// Where `keep` writes.
-    place: ?library_image.Place = null,
-    /// The outputs of scripts that it was read with.
-    uses: Uses = .{},
+    place: ?library_names.Place = null,
     /// Why there is an image, and it was not used.
     refused: ?anyerror = null,
-    /// The error in an answer that kept the image from being written, because no source names it.
+    /// Why the image of the names was not written.
+    unsaved: ?anyerror = null,
+    /// The error in an answer that kept an image from being written, because no source names it.
     strange: ?anyerror = null,
+    /// The outputs that its scripts have.
+    uses: Uses = .{},
+    /// Of crates that are not in an image.
+    memory: ?*std.heap.ArenaAllocator = null,
     /// Set by `index`.
     db: ?*session.Database = null,
-    graph_ns: u64,
-    graph_instructions: u64,
+    graph_ns: u64 = 0,
+    graph_instructions: u64 = 0,
     /// Of all crates together.
-    names_instructions: u64,
+    names_instructions: u64 = 0,
 
     /// Every crate of the library in `dir` with its names. `home` holds outputs of its build scripts.
     pub fn open(a: A, backing: A, io: std.Io, dir: S, o: graph.Options, home: ?S, pool: ?*WorkPool) !Library {
-        const start = now();
-        const meter = Meter.start(.thread);
-        var units = try plan(a, io, dir, o);
-        var roots: []const S = &.{dir};
-        var uses: Uses = .{};
-        var replay = if (home) |h| try Replay.open(a, io, h) else null;
-        defer if (replay) |*r| r.close();
-        if (replay) |*r| {
-            uses = try r.outputs(a, &units);
-            roots = try a.dupe(S, &.{ dir, r.store.home });
-        }
-        const planned = now() - start;
-        const instructions = meter.spent();
-        var l = try build(a, backing, io, units, roots, pool);
-        l.uses = uses;
-        l.graph_ns = planned;
-        l.graph_instructions = instructions;
-        return l;
+        return of(try library_names.read(a, backing, io, dir, o, home, pool));
     }
 
     /// The library that `units` describes. The outputs of its scripts are below `roots`, as its sources are.
-    pub fn build(a: A, backing: A, io: std.Io, given: session.Session.Plan, roots: []const S, pool: ?*WorkPool) !Library {
-        var units = given;
-        var front = try session.Session.init(a, &.{});
-        front.lane = .init(backing);
-        errdefer front.lane.deinit();
-        const built = try files.build(&units, &front, .{ .io = io, .roots = roots }, pool);
-        return .{ .front = front, .plan = units, .graph_ns = 0, .graph_instructions = 0, .names_instructions = built };
+    pub fn build(a: A, backing: A, io: std.Io, given: session.Plan, roots: []const S, pool: ?*WorkPool) !Library {
+        return of(try library_names.build(a, backing, io, given, roots, pool));
+    }
+
+    fn of(r: library_names.Read) Library {
+        return .{
+            .front = .{ .a = r.front.a, .symbols = r.front.symbols, .libraries = r.front.libraries, .crates = r.front.crates, .lane = r.front.lane },
+            .plan = r.plan,
+            .uses = r.uses,
+            .graph_ns = r.graph_ns,
+            .graph_instructions = r.graph_instructions,
+            .names_instructions = r.instructions,
+        };
     }
 
     /// Finds the impls of the library. A few that it cannot place do not stop the programs on top.
@@ -90,54 +76,122 @@ pub const Library = struct {
 
     /// The library with all that earlier builds of this machine found out about it.
     pub fn load(a: A, backing: A, io: std.Io, o: graph.Options, pool: ?*WorkPool) !Library {
-        const dir = try session.pinned(a);
+        const Maker = struct {
+            backing: A,
+            io: std.Io,
+            dir: S,
+            home: S,
+            o: graph.Options,
+            pool: ?*WorkPool,
+            pub fn read(m: @This(), memory: A) !library_names.Read {
+                return library_names.read(memory, m.backing, m.io, m.dir, m.o, m.home, m.pool);
+            }
+            pub fn current(m: @This(), uses: Uses) !bool {
+                return uses.current(m.backing, m.io, m.home);
+            }
+        };
+        const maker: Maker = .{ .backing = a, .io = io, .dir = try session.pinned(a), .home = try files.corpus(a), .o = o, .pool = pool };
+        const lanes: u32 = if (pool) |p| @intCast(p.threadCount()) else 1;
         // An image is not mapped on Windows yet, so there none is written either.
         if (@import("builtin").os.tag == .windows) {
-            var l = try open(a, backing, io, dir, o, try files.corpus(a), pool);
-            _ = try l.index(a, backing, if (pool) |p| @intCast(p.threadCount()) else 1);
+            var l = of(try maker.read(a));
+            _ = try l.index(a, backing, lanes);
             return l;
         }
         const home = std.mem.span(@import("../fast/os_fast.zig").getenv("HOME") orelse return error.MissingHome);
+        const place: library_names.Place = try .of(a, io, home, maker.dir, o, try @import("replay.zig").identity(a, io, maker.home));
+        return on(a, backing, place, maker, lanes);
+    }
+
+    /// The library whose names lie at `place`. `maker` reads them when none do, or when its scripts have other outputs.
+    pub fn on(a: A, backing: A, place: library_names.Place, maker: anytype, lanes: u32) !Library {
         var refused: ?anyerror = null;
-        const scripts = try @import("replay.zig").identity(a, io, try files.corpus(a));
-        const place: library_image.Place = try .of(a, io, home, dir, o, scripts);
-        const image = place.load(a, backing) catch |err| none: {
+        var names = place.load(a) catch |err| none: {
             refused = err;
             break :none null;
         };
-        if (image) |x| {
-            if (try x.root.uses.current(a, io, try files.corpus(a))) return mapped(a, backing, place, x);
+        if (names) |x| if (!try maker.current(x.root.uses)) {
             x.close();
-        }
-        var l = try open(a, backing, io, dir, o, try files.corpus(a), pool);
-        l.refused = refused;
-        // With the address taken there is a good image, which another library of this process uses.
-        if (refused == null or refused.? != error.ImageAddressTaken) l.place = place;
-        _ = try l.index(a, backing, if (pool) |p| @intCast(p.threadCount()) else 1);
+            names = null;
+        };
+        const lower = names orelse {
+            // Until the image is mapped, which has the same.
+            const memory = try backing.create(std.heap.ArenaAllocator);
+            memory.* = .init(backing);
+            const made = made: {
+                errdefer {
+                    memory.deinit();
+                    backing.destroy(memory);
+                }
+                break :made try maker.read(memory.allocator());
+            };
+            var l = of(made);
+            l.refused = refused;
+            l.memory = memory;
+            // With the address taken there is a good image, which another library of this process uses.
+            if (refused == null or refused.? != error.ImageAddressTaken) {
+                if (l.saved(a, backing, place, &made)) |x| {
+                    const spent = l;
+                    l.close();
+                    var next = try answers(a, backing, place, x, lanes);
+                    next.refused = refused orelse next.refused;
+                    next.graph_ns = spent.graph_ns;
+                    next.graph_instructions = spent.graph_instructions;
+                    next.names_instructions = spent.names_instructions;
+                    return next;
+                } else |err| l.unsaved = err;
+            }
+            _ = try l.index(a, backing, lanes);
+            return l;
+        };
+        return answers(a, backing, place, lower, lanes);
+    }
+
+    fn saved(l: *Library, a: A, backing: A, place: library_names.Place, made: *const library_names.Read) !library_names.Image {
+        l.front.lane.release();
+        try place.save(&l.strange, backing, made);
+        return try place.load(a) orelse error.FileNotFound;
+    }
+
+    /// What is known about the crates in `lower`, or nothing yet.
+    fn answers(a: A, backing: A, names_place: library_names.Place, lower: library_names.Image, lanes: u32) !Library {
+        errdefer lower.close();
+        const place = library_image.placeOf(names_place, lower);
+        var crates: std.ArrayList(*const @import("../rust/names/crate.zig").Crate) = .empty;
+        try crates.appendSlice(a, lower.root.crates);
+        var l: Library = .{ .front = .{ .a = a, .symbols = lower.root.symbols, .libraries = &.{}, .crates = crates, .lane = .init(backing) }, .plan = null, .names = lower, .place = place, .uses = lower.root.uses };
+        l.image = library_image.load(place, lower, a, backing) catch |err| none: {
+            l.refused = err;
+            break :none null;
+        };
+        if (l.image) |x| {
+            l.front.global = x.root.global;
+            l.db = x.root.db;
+        } else _ = try l.index(a, backing, lanes);
         return l;
     }
 
-    pub fn mapped(a: A, backing: A, place: library_image.Place, x: library_image.Image) !Library {
-        const root = x.root;
-        var crates: std.ArrayList(*const @import("../rust/names/crate.zig").Crate) = .empty;
-        try crates.appendSlice(a, root.crates);
-        const front: session.Session = .{ .a = a, .symbols = root.db.symbols, .libraries = &.{}, .crates = crates, .global = root.global, .lane = .init(backing) };
-        return .{ .front = front, .plan = null, .image = x, .uses = root.uses, .place = place, .db = root.db, .graph_ns = 0, .graph_instructions = 0, .names_instructions = 0 };
-    }
-
     /// Bytes to reserve for a first image. Only those that it fills cost anything, and growing copies all of them again.
-    const usual: usize = if (@import("builtin").is_test) 0 else 640 << 20;
+    const usual: usize = if (@import("builtin").is_test) 0 else 256 << 20;
 
     /// Writes what this build found out for the next one. Returns the size of a new image.
     pub fn keep(l: *Library, backing: A) !?usize {
+        if (l.unsaved) |err| return err;
         const place = l.place orelse return null;
         if (l.image != null and l.db.?.memo.bodies.load(.monotonic) == 0) return null;
-        return try place.save(&l.strange, backing, .{ .global = l.front.global.?, .db = l.db.?, .crates = l.front.crates.items, .uses = l.uses }, if (l.image) |x| x.memory.len else usual);
+        return try library_image.save(place, l.names.?, &l.strange, backing, .{ .global = l.front.global.?, .db = l.db.?, .symbols = .{ .it = l.front.symbols } }, if (l.image) |x| x.memory.len else usual);
     }
 
-    /// One image is open at a time. A process that ends anyway saves itself the time that this takes.
+    /// One library is open at a time. A process that ends anyway saves itself the time that this takes.
     pub fn close(l: *Library) void {
+        l.front.lane.deinit();
         if (l.image) |x| x.close();
+        if (l.names) |x| x.close();
+        if (l.memory) |memory| {
+            const backing = memory.child_allocator;
+            memory.deinit();
+            backing.destroy(memory);
+        }
         l.* = undefined;
     }
 

@@ -26,6 +26,7 @@ fn addObject(s: anytype, set: *Set, t: Term) anyerror!void {
 }
 
 const outlives = @import("../outlives.zig");
+const query = @import("../query.zig");
 const Def = @import("../../ids.zig").Def;
 const A = std.mem.Allocator;
 /// A list of bounds with all that their supertraits imply ends, unless a trait is its own supertrait.
@@ -72,7 +73,14 @@ fn key(k: ty.Kind) ?Def {
 
 // Environment lists, aliases and objects have distinct interned ids.
 const Index = struct {
-    const Row = struct { pred: Term, next: ?u32 };
+    const Row = struct {
+        pred: Term,
+        next: ?u32,
+        form: Form = .written,
+    };
+    /// `written`: comparing it takes the values of its aliases. `values`: it has them. `named`: another row
+    /// has them, and this one answers only for the goal that is spelled as it is.
+    const Form = enum { written, values, named };
     heads: IdMap(Def, u32) = .empty,
     rows: std.ArrayList(Row) = .empty,
 
@@ -93,13 +101,22 @@ const Index = struct {
         }
         var i: usize = 0;
         const stable = !source.isLocal();
+        const env: ?Term = if (source == s.env and stable and s.trace == null) try settledBounds(s) else null;
         while (i < set.count()) : (i += 1) {
             if (i == long and try endless(a, s.ts, s.q, set.keys())) return error.BoundOverflow;
             const p = try s.asCompared(set.keys()[i]);
             const k = s.ts.get(p);
             const def = key(k) orelse continue;
             const head = try idx.heads.getOrPut(a, def);
-            try idx.rows.append(a, .{ .pred = p, .next = if (head.found_existing) head.value_ptr.* else null });
+            var form: Index.Form = .written;
+            if (env) |values| if (values == s.env) {
+                // One of the rounds that find the values: a bound is what the round before made of it.
+                if (binderless(k)) form = .values;
+            } else if (try normal(s, values, p)) |own| {
+                form = if (own == p) .values else .named;
+                if (own != p) try set.put(a, own, {});
+            };
+            try idx.rows.append(a, .{ .pred = p, .next = if (head.found_existing) head.value_ptr.* else null, .form = form });
             head.value_ptr.* = @intCast(idx.rows.items.len - 1);
             if (k != .is_trait or k.is_trait.polarity != .positive) continue;
             const supers = try s.q.superPredicates(def);
@@ -112,6 +129,70 @@ const Index = struct {
         return stable;
     }
 };
+
+/// The bounds in scope with the values of their aliases, as a list that ends in `()`: no bound is that, so what is
+/// proved from this list has a cache of its own. Found in rounds, each of which compares the bounds that the round
+/// before gave as they are. To take the values where a proof compares them with each `u8: Tr` that it asks for would
+/// find `<T as X>::Y` in the middle of that proof, and could need what is being proved.
+fn settledBounds(s: anytype) anyerror!Term {
+    const env = s.ts.items(s.env);
+    if (env.len == 0 or env[env.len - 1].term() == Term.unit) return s.env;
+    const list = try s.table.a.alloc(ty.Arg, env.len + 1);
+    defer s.table.a.free(list);
+    @memcpy(list[0..env.len], env);
+    list[env.len] = .of(.ty, .unit);
+    var found = try s.ts.list(list);
+    // A bound's value can give another one its value. Each round that changes something settles at least one.
+    for (0..env.len) |_| {
+        for (list[0..env.len]) |*p| if (key(s.ts.get(p.term())) != null) {
+            if (try normal(s, found, p.term())) |own| p.* = .of(p.sort, own);
+        };
+        const next = try s.ts.list(list);
+        if (next == found) break;
+        found = next;
+    }
+    return found;
+}
+
+fn binderless(k: ty.Kind) bool {
+    return switch (k) {
+        inline .is_trait, .is_projection => |x| x.regions == 0,
+        else => false,
+    };
+}
+
+/// The bound `p` with the values that its aliases have in `env`. Null where that is not known.
+fn normal(s: anytype, env: Term, p: Term) anyerror!?Term {
+    var k = s.ts.get(p);
+    // A value could name a lifetime of the bound's own binder.
+    if (!binderless(k)) return null;
+    if (!s.ts.flags(p).has_alias) return p;
+    const snap = s.table.snapshot();
+    defer s.table.rollback(snap);
+    var solver = @TypeOf(s.*).init(s.q, s.table, s.cache, env);
+    switch (k) {
+        inline .is_trait, .is_projection => |*x| {
+            if (!try valued(&solver, &x.args)) return null;
+            if (comptime @hasField(@TypeOf(x.*), "term")) {
+                var term = x.term.term();
+                if (!try valued(&solver, &term)) return null;
+                x.term = .of(x.term.sort, term);
+            }
+        },
+        else => return error.InvalidBoundGoal,
+    }
+    const own = try s.asCompared(try s.ts.make(k));
+    return if (own.isLocal()) null else own;
+}
+
+fn valued(solver: anytype, t: *Term) anyerror!bool {
+    const r = solver.normalize(t) catch |err| switch (err) {
+        error.UnevaluatedConstant => return false,
+        else => return err,
+    };
+    // Without variables, what has no answer has no value either.
+    return r.status == .yes or r.status == .ambiguous;
+}
 
 // Keep both binders closed until a matching goal is probed. Parent
 // regions follow the supertrait's own regions in the combined binder.
@@ -140,6 +221,7 @@ pub fn implied(ts: ty.Types, parent: @FieldType(ty.Kind, "is_trait"), sup: Term)
 
 const Search = struct {
     choice: ?Term = null,
+    form: Index.Form = .written,
     answer: ?Term = null,
     /// The bounds are those that the alias or object itself declares.
     own: bool = false,
@@ -192,20 +274,26 @@ const Search = struct {
         while (cursor) |i| {
             const row = idx.rows.items[i];
             cursor = row.next;
+            if (row.form == .named and row.pred != g) continue;
             // Most bounds of a trait are about another type.
-            if (self) |x| if (settled(s, try subject(s, row.pred))) |y| if (x != y) continue;
+            if (self) |x| {
+                const of = try subject(s, row.pred);
+                if (settled(s, of)) |y| if (x != y) continue;
+                // An alias that has no value is none of the types.
+                if (row.form == .values and s.ts.tag(of) == .alias and s.ts.tag(x) != .alias) continue;
+            }
             var candidate = try root.instantiate(s, row.pred, false);
             var snap = s.table.snapshot();
             defer s.table.rollback(snap);
             const regional = s.regional;
             const related = !m.own or try about(s, g, candidate);
-            var match: Match = if (related) try matches(s, g, candidate) else .no;
+            var match: Match = if (related) try matches(s, g, candidate, row.form) else .no;
             if (match == .no and related) if (try underBinder(s, g, row.pred, candidate)) |known| {
                 // The choice outlives the trial, and so do its variables.
                 s.table.rollback(snap);
                 candidate = try root.instantiate(s, known, false);
                 snap = s.table.snapshot();
-                match = try matches(s, g, candidate);
+                match = try matches(s, g, candidate, row.form);
             };
             switch (match) {
                 .yes => {},
@@ -225,6 +313,7 @@ const Search = struct {
             if (m.answer != null and m.answer.? != resolved) return root.ambiguous;
             m.answer = resolved;
             m.choice = candidate;
+            m.form = row.form;
             if (!s.ts.flags(g).has_infer) break;
         }
         return null;
@@ -304,7 +393,16 @@ fn lookup(s: anytype, g: Term, t: Term, env: Term) anyerror!?Result {
     if (try m.gather(s, g, t, env)) |r| return r;
     if (m.opens != 0 and (m.choice == null or s.ts.flags(g).has_infer)) return root.ambiguous;
     const selected = m.choice orelse return null;
-    if (try matches(s, g, selected) != .yes) return error.InconsistentBound;
+    // `A: Alloc<N, Buf = B> + Alloc<M>`: the one bound that says a value is not the only one that `Alloc<?X>` can be.
+    const k = s.ts.get(g);
+    if (k == .is_projection and s.ts.flags(k.is_projection.args).has_infer) {
+        const tr = s.q.parent(k.is_projection.def) orelse return error.MissingProjectionParent;
+        const probe = s.table.snapshot();
+        defer s.table.rollback(probe);
+        const holds = try lookup(s, try s.traitGoal(tr, try query.front(s.q, s.ts, tr, k.is_projection.args)), t, env);
+        if (holds != null and holds.?.status == .ambiguous) return holds;
+    }
+    if (try matches(s, g, selected, m.form) != .yes) return error.InconsistentBound;
     commit = true;
     return root.yes;
 }
@@ -329,7 +427,7 @@ fn told(s: anytype, p: Term) ![]const ty.Arg {
     };
 }
 
-fn subject(s: anytype, p: Term) error{InvalidBoundGoal}!Term {
+pub fn subject(s: anytype, p: Term) error{InvalidBoundGoal}!Term {
     return switch (s.ts.get(p)) {
         inline .is_trait, .is_projection => |x| s.ts.items(x.args)[0].term(),
         else => error.InvalidBoundGoal,
@@ -406,8 +504,13 @@ const Written = struct { value: Term, open: bool = false };
 
 const Match = enum { no, open, yes };
 
-fn arguments(s: anytype, goal: Term, candidate: Term) anyerror!Match {
+fn arguments(s: anytype, goal: Term, candidate: Term, form: Index.Form) anyerror!Match {
     if (goal == candidate) return .yes;
+    if (form == .values) {
+        if (try relate.eq(s.table, goal, candidate)) return .yes;
+        if (!s.ts.flags(goal).has_alias) return .no;
+        return if (try relate.eq(s.table, (try written(s, goal)).value, candidate)) .yes else .no;
+    }
     if (!s.ts.flags(candidate).has_alias) return if (try relate.eq(s.table, goal, candidate)) .yes else .no;
     const all = s.ts.items(candidate);
     const own = all[0].term();
@@ -434,24 +537,24 @@ fn fits(s: anytype, goal: Term, declared: Term) anyerror!?bool {
     return try relate.eq(s.table, goal, open);
 }
 
-fn matches(s: anytype, g: Term, candidate: Term) anyerror!Match {
+fn matches(s: anytype, g: Term, candidate: Term, form: Index.Form) anyerror!Match {
     if (g == candidate) return .yes;
     const c = s.ts.get(candidate);
     switch (s.ts.get(g)) {
         .is_trait => |p| {
             if (c != .is_trait or c.is_trait.trait != p.trait or c.is_trait.polarity != p.polarity) return .no;
             if (p.constness != .not and c.is_trait.constness != .const_ and p.constness != c.is_trait.constness) return .no;
-            return arguments(s, p.args, c.is_trait.args);
+            return arguments(s, p.args, c.is_trait.args, form);
         },
         .is_projection => |p| {
             if (c != .is_projection or c.is_projection.def != p.def) return .no;
             const x = c.is_projection;
             if (p.regions != x.regions or p.term.sort != x.term.sort) return .no;
-            const args = try arguments(s, p.args, x.args);
+            const args = try arguments(s, p.args, x.args, form);
             if (args != .yes) return args;
             const wanted = try s.table.resolve(p.term.term());
             if (wanted == x.term.term()) return .yes;
-            const value = try written(s, x.term.term());
+            const value: Written = if (form == .values) .{ .value = x.term.term() } else try written(s, x.term.term());
             // No variable may stand for an alias that can still get a value.
             if (value.open) return .open;
             if (try relate.eq(s.table, wanted, value.value)) return .yes;

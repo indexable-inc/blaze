@@ -11,7 +11,8 @@ const checker = @import("../rust/check.zig");
 const session = @import("../rust/session.zig");
 const names = @import("../rust/names/crate.zig");
 const verdicts = @import("verdicts.zig");
-const Verdicts = verdicts.Verdicts;
+const Settled = @import("settled.zig").Settled;
+const library_names = @import("library_names.zig");
 const Team = @import("../fast/team.zig").Team;
 const ids = @import("../rust/ids.zig");
 const mono = @import("../rust/mono/mod.zig");
@@ -25,7 +26,10 @@ const A = std.mem.Allocator;
 const S = []const u8;
 
 /// A package with every body checked.
-const Loaded = struct { dir: S, name: S, alone: bool, package: project.Package, db: *session.Database, report: checker.Report, times: Times, library: ?*Library };
+const Loaded = struct { dir: S, name: S, alone: bool, package: project.Package, db: *session.Database, report: checker.Report, times: Times, library: ?*Library, settling: ?Settling };
+
+/// What makes a check with no fault the last one until something changes.
+const Settling = struct { record: Settled, witness: *const files.Witness };
 
 /// Nanoseconds from the source to a program on disk, one stage after the other.
 pub const Times = struct {
@@ -51,7 +55,8 @@ fn threads() !u32 {
     return n;
 }
 
-fn load(a: A, io: Io, shared: ?*const Library, given: S, target: Target, workers: *pool.WorkPool, w: *Io.Writer) !Loaded {
+/// `for_check` gives `error.Unchanged` when an earlier check found nothing and all is as it was then.
+fn load(a: A, io: Io, shared: ?*const Library, given: S, target: Target, workers: *pool.WorkPool, w: *Io.Writer, for_check: bool) !Loaded {
     const backing = general;
     const start = now();
     const real = try Io.Dir.cwd().realPathFileAlloc(io, given, a);
@@ -62,22 +67,45 @@ fn load(a: A, io: Io, shared: ?*const Library, given: S, target: Target, workers
     const options: @import("../rust/package/mod.zig").Options = .{ .host = checked.triple(), .target = target.triple() };
     var scripts: ?Scripts = if (builtin.is_test) null else try Scripts.open(a, io, try files.corpus(a), try userHome(), workers, w);
     defer if (scripts) |*s| s.close();
-    // Tests write packages that need no library.
-    const lib: ?*Library = if (builtin.is_test or shared != null) null else blk: {
-        const l = try a.create(Library);
-        l.* = try Library.load(a, backing, io, options, workers);
-        if (l.refused) |err| try w.print("the library is read again, because its image is refused: {t}\n", .{err});
-        break :blk l;
-    };
-    errdefer if (lib) |l| keep(l, w);
     if (scripts) |*s| if (target == Target.host) {
-        s.making.library = shared orelse lib;
+        s.making.library = shared;
     };
-    var p = try project.Package.open(a, shared orelse lib, &cache, if (scripts) |*s| .{ .made = s } else null, .{ .dir = dir, .file = file, .goal = .targets, .graph = options, .pool = workers });
+    var lib: ?*Library = null;
+    // A script that ran has loaded it.
+    errdefer if (lib orelse if (scripts) |*s| s.making.loaded else null) |l| keep(l, w);
+    const o: project.Options = .{ .dir = dir, .file = file, .goal = .targets, .graph = options, .pool = workers };
+    const ready: project.Ready = try .of(a, &cache, if (scripts) |*s| .{ .made = s } else null, o);
+    var settling: ?Settling = null;
+    const witness = try a.create(files.Witness);
+    witness.* = .{ .a = a, .io = io };
+    if (for_check and !builtin.is_test) {
+        const home = try userHome();
+        const corpus = try files.corpus(a);
+        const below: library_names.Place = try .of(a, io, home, try session.pinned(a), options, try @import("replay.zig").identity(a, io, corpus));
+        const record: Settled = .of(io, home, below.key, try @import("../store/artifact_cache.zig").compilerId(io), &ready, dir, file);
+        if (try record.holds(a, corpus, .{ .pool = workers })) return error.Unchanged;
+        // Macros read it.
+        for (ready.plan.units) |u| if (file == null) try witness.note(try std.fs.path.join(a, &.{ u.package.dir, "Cargo.toml" }));
+        settling = .{ .record = record, .witness = witness };
+    }
+    // Tests write packages that need no library.
+    if (!builtin.is_test and shared == null) {
+        lib = (if (scripts) |*s| (if (target == Target.host) s.making.loaded else null) else null) orelse blk: {
+            const l = try a.create(Library);
+            l.* = try Library.load(a, backing, io, options, workers);
+            break :blk l;
+        };
+        if (lib.?.refused) |err| try w.print("the library is read again, because its image is refused: {t}\n", .{err});
+    }
+    var p = try ready.open(a, shared orelse lib, io, o, if (settling != null) witness else null);
+    if (p.plan.macros) |m| if (m.sawAll()) {
+        settling = null;
+    };
     const db = try a.create(session.Database);
     db.* = try p.front.queries(@intCast(workers.threadCount()));
     const built = now();
-    const found = try judge(a, backing, io, &p, db, if (lib) |l| l.place else null, .{ .pool = workers });
+    const at: ?verdicts.At = if (lib) |l| (if (l.place) |place| .{ .home = place.home, .base = place.key } else null) else null;
+    const found = try verdicts.judge(a, backing, io, db, try p.crates(a), &p.plan, p.keys, at, .{ .pool = workers });
     const whole = now() - built;
     const share = @as(f64, @floatFromInt(found.flow_ns)) / @as(f64, @floatFromInt(@max(1, found.typed_ns + found.flow_ns)));
     return .{
@@ -88,25 +116,9 @@ fn load(a: A, io: Io, shared: ?*const Library, given: S, target: Target, workers
         .db = db,
         .report = found,
         .library = lib,
+        .settling = settling,
         .times = .{ .read = built - start, .check = whole, .borrow = @intFromFloat(share * @as(f64, @floatFromInt(whole))) },
     };
-}
-
-/// Checks what no earlier run of this compiler found right on the same library. Without `place` nothing is stored.
-fn judge(a: A, backing: A, io: Io, p: *const project.Package, db: *session.Database, place: ?@import("library_image.zig").Place, team: Team) !checker.Report {
-    const at = place orelse return checker.program(a, backing, db, try p.crates(a, null), team);
-    const stored = try Verdicts.open(io, at.home);
-    defer stored.close();
-    const keys = try verdicts.keys(a, &p.plan, p.keys, at.key, team);
-    const known = try a.alloc(bool, keys.len);
-    for (keys, known) |key, *yes| yes.* = try stored.has(key);
-    const found = try checker.program(a, backing, db, try p.crates(a, known), team);
-    var root: usize = 0;
-    for (p.plan.built, keys, known) |crate, key, yes| if (crate != null) {
-        if (found.clean[root] and !yes) try stored.put(key);
-        root += 1;
-    };
-    return found;
 }
 
 /// Leaves the next build what this one found out about the library. The build is done, so a failure only costs time.
@@ -124,7 +136,8 @@ pub fn check(io: Io, dir: S, w: *Io.Writer) !u8 {
     const a = arena.allocator();
     const lease = try pool.acquirePool(io, try threads());
     defer lease.release();
-    const l = load(a, io, null, dir, checked, lease.pool, w) catch |err| {
+    const l = load(a, io, null, dir, checked, lease.pool, w, true) catch |err| {
+        if (err == error.Unchanged) return 0;
         try w.print("not checked: {s}: {t}\n", .{ dir, err });
         return 2;
     };
@@ -132,6 +145,7 @@ pub fn check(io: Io, dir: S, w: *Io.Writer) !u8 {
     try report.write(a, w, l.dir, l.name, l.report);
     const lacks = try l.package.without(a);
     try report.without(w, lacks);
+    if (l.report.status() == 0 and lacks.len == 0) if (l.settling) |s| s.record.keep(a, l.library.?.uses, s.witness) catch |err| try w.print("the next check reads all of this again, because its record is not written: {t}\n", .{err});
     try w.flush();
     return if (l.report.status() == 0 and lacks.len != 0) 2 else l.report.status();
 }
@@ -215,7 +229,7 @@ pub const Made = struct {
     dir: S = "",
     alone: bool = false,
     programs: []const S = &.{},
-    plan: ?session.Session.Plan = null,
+    plan: ?session.Plan = null,
     times: Times = .{},
     library: ?*Library = null,
 
@@ -235,7 +249,7 @@ fn store(o: BuildOptions) !S {
 /// `home` holds the machine code of earlier builds. Without `lib`, for this machine, it loads the library.
 pub fn make(a: A, io: Io, home: S, lib: ?*const Library, o: BuildOptions, workers: *pool.WorkPool, w: *Io.Writer) !Made {
     const target = o.target orelse Target.host orelse return error.GapNativeTarget;
-    const l = load(a, io, lib, o.dir, target, workers, w) catch |err| {
+    const l = load(a, io, lib, o.dir, target, workers, w, false) catch |err| {
         try w.print("not built: {s}: {t}\n", .{ o.dir, err });
         return .{ .status = 2 };
     };
@@ -467,14 +481,14 @@ test "rust.check a crate is checked again when it, a file it includes or a depen
         var p = try project.Package.open(a, null, &cache, null, .{ .dir = try std.fs.path.join(a, &.{ root, "app" }), .goal = .targets, .pool = lease.pool });
         var db = try p.front.queries(@intCast(lease.pool.threadCount()));
         // The third field stands for another compiler or library.
-        const place: @import("library_image.zig").Place = .{ .io = t.io, .home = root, .key = @splat(case[2]) };
+        const at: verdicts.At = .{ .home = root, .base = @splat(case[2]) };
         const team: Team = .{ .pool = lease.pool };
-        const stored = try Verdicts.open(t.io, root);
+        const stored = try verdicts.Verdicts.open(t.io, root);
         defer stored.close();
-        const keys = try verdicts.keys(a, &p.plan, p.keys, place.key, team);
+        const keys = try verdicts.keys(a, &p.plan, p.keys, at.base, team);
         try t.expectEqual(2, keys.len);
         for (keys, case[3]) |key, known| try t.expectEqual(known, try stored.has(key));
-        try t.expectEqual(case[4], (try judge(a, t.allocator, t.io, &p, &db, place, team)).status());
+        try t.expectEqual(case[4], (try verdicts.judge(a, t.allocator, t.io, &db, try p.crates(a), &p.plan, p.keys, at, team)).status());
     }
 }
 
@@ -642,7 +656,7 @@ test "rust.session a program that needs a system library that is not here is ref
     app.build_script = null;
     app.dependencies = &.{.{ .unit = 2, .extern_name = "above" }};
     const units = [_]Unit{ script, sys, above, app };
-    var plan = try session.Session.Plan.init(a, &units, &.{3});
+    var plan = try session.Plan.init(a, &units, &.{3});
     plan.scripts = &.{.{ .digest = @splat(0), .out_dir = "/out", .ordered = &.{}, .stdout = "", .stderr = "", .without = &.{ "x >= 2", "y" } }};
     var front = try session.Session.init(a, &.{});
     while (try plan.next(&front, Fixture.read)) |_| {}
