@@ -31,7 +31,8 @@ pub const Said = struct {
 pub const Context = struct {
     regions: u32 = 0,
     input: bool = false,
-    impl_region: ?u32 = null,
+    /// The next of the parameters that lifetimes left out in an impl's header, or in an argument's bounds, stand for.
+    impl_region: ?*u32 = null,
     output: ?ty.Region = null,
     object: ?ty.Region = null,
     binder: tree.List = .{},
