@@ -209,6 +209,7 @@ pub const Gap = error{
     GapInitialValue,
     GapInstance,
     GapInstanceNormalization,
+    GapIntegerWidth,
     GapInternalSymbol,
     GapInternalSymbolAbi,
     GapIntrinsic,

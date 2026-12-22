@@ -47,7 +47,7 @@ pub fn width(ts: ty.Types, t: ty.Ty, table: ?*const records_api.Table) !u8 {
     }
     if (floats.kind(t)) |f| return f.byteWidth();
     const int = try lower.Integer.of(ts, t);
-    return @max(1, int.bits / 8);
+    return int.bytes();
 }
 
 pub const Home = struct {
