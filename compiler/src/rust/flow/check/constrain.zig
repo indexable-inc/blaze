@@ -768,8 +768,8 @@ pub fn Constraints(comptime Q: type) type {
                     for (left, right, 0..) |a, b, i| if (a.sort != .const_) try s.relate(a.term(), b.term(), w.of(ways.at(i)), depth);
                 },
                 .fn_ptr => |v| {
-                    if (@backingInt(w) & 1 != 0) try s.function(v, k.fn_ptr, x, y, depth);
-                    if (@backingInt(w) & 2 != 0) try s.function(k.fn_ptr, v, x, y, depth);
+                    if (@backingInt(w) & 1 != 0) try s.function(v, k.fn_ptr, x, y, w == .exact, depth);
+                    if (@backingInt(w) & 2 != 0) try s.function(k.fn_ptr, v, x, y, w == .exact, depth);
                 },
                 .dynamic => |v| {
                     try s.relate(v.region, k.dynamic.region, w, depth);
@@ -909,11 +909,13 @@ pub fn Constraints(comptime Q: type) type {
             return !f.has_infer and !f.has_alias and !f.has_param;
         }
         /// `from` serves wherever `to` is called.
-        fn function(s: *S, from: @FieldType(ty.Kind, "fn_ptr"), to: @FieldType(ty.Kind, "fn_ptr"), x: T, y: T, depth: usize) !void {
+        /// `exact`: `for<'a> fn(&'a u8, &'a u8)` and `for<'a, 'b> fn(&'a u8, &'b u8)` are subtypes of each other and yet
+        /// two types, so equality is asked of every part in both directions.
+        fn function(s: *S, from: @FieldType(ty.Kind, "fn_ptr"), to: @FieldType(ty.Kind, "fn_ptr"), x: T, y: T, exact: bool, depth: usize) !void {
             const wanted = try s.called(to, x);
             const given = s.ts.items(s.ts.get(try s.unbind(from.sig, from.regions, .fresh)).sig.tys);
             if (wanted.len != given.len) return s.differ(x, y);
-            for (given, wanted, 1..) |a, b, i| try s.relate(a.term(), b.term(), if (i == given.len) .co else .contra, depth);
+            for (given, wanted, 1..) |a, b, i| try s.relate(a.term(), b.term(), if (exact) .exact else if (i == given.len) .co else .contra, depth);
         }
         fn object(s: *S, from: @FieldType(ty.Kind, "dynamic"), to: @FieldType(ty.Kind, "dynamic"), x: T, y: T, depth: usize) !void {
             const wanted = try s.unbind(to.preds, to.regions, .every);

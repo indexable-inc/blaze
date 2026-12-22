@@ -1768,8 +1768,14 @@ test "rust.flow function pointers with unlike binders are one where each takes w
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f(x:Hs<for<'a,'b> fn(&'a u8,&'b u8)>)->Hs<for<'a> fn(&'a u8,&'a u8)> {x}" ++ n, 0 },
         .{ "fn f(x:Hs<for<'a> fn(&'a u8,&'a u8)>)->Hs<for<'a,'b> fn(&'a u8,&'b u8)> {x}" ++ n, 0 },
+        // Where the types have to be equal, being subtypes of each other is not enough. The order of a binder is no part of it.
+        .{ "fn f(x:Hc<for<'a> fn(&'a u8,&'a u8)>)->Hc<for<'a> fn(&'a u8,&'a u8)> {x}" ++ n, 0 },
+        .{ "fn f(x:Hc<for<'a,'b> fn(&'a u8,&'b u8)>)->Hc<for<'a,'b> fn(&'b u8,&'a u8)> {x}" ++ n, 0 },
     });
     try sources(false, [_]struct { void, []const u8, u16 }{
+        .{ {}, "fn f(x:Hc<for<'a> fn(&'a u8,&'a u8)>)->Hc<for<'a,'b> fn(&'a u8,&'b u8)> {x}" ++ n, 0 },
+        .{ {}, "fn f(x:Hc<for<'a,'b> fn(&'a u8,&'b u8)>)->Hc<for<'a> fn(&'a u8,&'a u8)> {x}" ++ n, 0 },
+        .{ {}, "fn f(x:Hc<for<'a> fn(&'a u8)>)->Hc<fn(&'static u8)> {x}" ++ n, 0 },
         .{ {}, "fn f(x:Hs<for<'a> fn(&'a u8,&'a u8)->&'a u8>)->Hs<for<'a,'b> fn(&'a u8,&'b u8)->&'a u8> {x}" ++ n, 0 },
         .{ {}, "fn f(x:Hc<for<'a,'b> fn(&'a u8,&'b u8)->&'a u8>)->Hc<for<'a> fn(&'a u8,&'a u8)->&'a u8> {x}" ++ n, 0 },
     });
