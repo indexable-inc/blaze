@@ -126,8 +126,7 @@ pub const Shared = struct {
 
         pub fn release(h: *Held) void {
             const s = h.shared;
-            const unused = if (h.common) |c| s.leave(c) else null;
-            h.common = null;
+            const unused = h.change(null);
             defer if (unused) |c| c.destroy();
             s.lock.lockUncancelable(s.io);
             defer s.lock.unlock(s.io);
@@ -138,6 +137,22 @@ pub const Shared = struct {
             }
             h.entries.clearRetainingCapacity();
         }
+
+        /// The only place where a lane becomes a user of a table, or stops. The caller destroys the result.
+        fn change(h: *Held, next: ?*Common) ?*Common {
+            h.shared.lock.lockUncancelable(h.shared.io);
+            defer h.shared.lock.unlock(h.shared.io);
+            return h.changeLocked(next);
+        }
+
+        fn changeLocked(h: *Held, next: ?*Common) ?*Common {
+            if (next) |c| c.users += 1;
+            defer h.common = next;
+            const c = h.common orelse return null;
+            c.users -= 1;
+            return if (c.users == 0) c else null;
+        }
+
         pub fn deinit(h: *Held) void {
             h.release();
             h.entries.deinit(h.shared.a);
@@ -170,32 +185,22 @@ pub const Shared = struct {
         // Programs seldom have the crates that nobody here depends on.
         var own: session.Common.Numbers = .full;
         for (plan.units, plan.needed) |unit, need| if (need) for (unit.dependencies) |dep| own.unset(mine[dep.unit].?.id);
-        const next = try s.join(held.entries.items, &own);
         // A lane builds a second program for a crate that needs other features. The first one has ended by then.
-        if (held.common) |c| if (s.leave(c)) |unused| unused.destroy();
-        held.common = next;
+        if (try s.join(held, &own)) |unused| unused.destroy();
         front.common = .{ .of = held.common.?, .own = own };
     }
 
-    fn join(s: *Shared, entries: []const *Entry, own: *const Common.Numbers) !*Common {
+    /// The caller destroys the result.
+    fn join(s: *Shared, held: *Held, own: *const Common.Numbers) !?*Common {
         s.lock.lockUncancelable(s.io);
         defer s.lock.unlock(s.io);
         if (s.common) |c| if (c.full()) s.retire();
         const c = s.common orelse try Common.create(s.budget, s.common_room);
         s.common = c;
-        c.users += 1;
-        for (entries) |e| if (!own.isSet(e.id)) {
+        for (held.entries.items) |e| if (!own.isSet(e.id)) {
             e.named = true;
         };
-        return c;
-    }
-
-    /// The caller destroys the result.
-    fn leave(s: *Shared, c: *Common) ?*Common {
-        s.lock.lockUncancelable(s.io);
-        defer s.lock.unlock(s.io);
-        c.users -= 1;
-        return if (c.users == 0) c else null;
+        return held.changeLocked(c);
     }
 
     /// New programs get another one, and other crates the numbers that it named.
