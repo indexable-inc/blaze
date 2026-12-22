@@ -75,14 +75,16 @@ pub const Image = struct {
     runtime: Runtime,
 };
 
+const Transcript = @import("records.zig").Transcript;
 const Record = struct { result: host.Output, generated: Digest };
 pub const Cache = struct {
     arena: A,
     runner: host.Runner,
+    store: ?Dir = null,
     records: std.AutoHashMapUnmanaged(Digest, Record) = .empty,
     executions: usize = 0,
 
-    batches: std.AutoHashMapUnmanaged(Digest, []const S) = .empty,
+    batches: std.AutoHashMapUnmanaged(Digest, host.batch.Response) = .empty,
 
     fn inputs(self: *Cache, a: A, library: S, source: S, out: S, env: []const Env, pin: ?Digest) !Digest {
         const io = self.runner.io;
@@ -106,7 +108,7 @@ pub const Cache = struct {
         return finish(&h);
     }
 
-    pub fn expand(self: *Cache, image: S, source: S, out: S, env: []const Env, requests: []const host.batch.Request) ![]const S {
+    pub fn expand(self: *Cache, image: S, source: S, out: S, env: []const Env, requests: []const host.batch.Request) !host.batch.Response {
         var tmp = std.heap.ArenaAllocator.init(self.arena);
         defer tmp.deinit();
         const a = tmp.allocator();
@@ -137,14 +139,23 @@ pub const Cache = struct {
             if (!std.mem.eql(u8, &generated, &record.generated)) return error.ChangedHostOutput;
             return record.result;
         }
-        var root = try Dir.cwd().openDir(io, out, .{ .iterate = true, .follow_symlinks = false });
-        defer root.close(io);
-        var it = root.iterate();
-        if (try it.next(io) != null) return error.ExpectedFreshOutput;
-        self.executions += 1;
-        var result = try self.runner.run(self.arena, image.library, image.source, out, env);
+        const saved = if (self.store) |dir| try Transcript.load(self.arena, dir, io, key) else null;
+        var result = if (saved) |entry| try self.runner.parse(self.arena, out, entry.stdout, entry.stderr) else blk: {
+            var root = try Dir.cwd().openDir(io, out, .{ .iterate = true, .follow_symlinks = false });
+            defer root.close(io);
+            var it = root.iterate();
+            if (try it.next(io) != null) return error.ExpectedFreshOutput;
+            self.executions += 1;
+            break :blk try self.runner.run(self.arena, image.library, image.source, out, env);
+        };
         result.out_dir = try self.arena.dupe(u8, out);
         const generated = try snapshot(a, io, out);
+        if (saved) |entry| {
+            if (!std.mem.eql(u8, &generated, &entry.generated)) return error.ChangedHostOutput;
+        } else if (self.store) |dir| {
+            const transcript = Transcript{ .generated = generated, .stdout = result.stdout, .stderr = result.stderr };
+            try transcript.publish(dir, io, key);
+        }
         var h = Hash.init(.{});
         add(&h, &result.digest);
         add(&h, &key);

@@ -6,6 +6,7 @@ const client = @import("client.zig");
 const api = @import("server.zig");
 const S = []const u8;
 const A = std.mem.Allocator;
+pub const Response = struct { frames: []const S, diagnostics: []const []const api.Diagnostic };
 pub const Request = struct {
     index: u32,
     globals: [3]b.Span,
@@ -101,12 +102,13 @@ pub fn serve(a: A, registry: []const Registration, packet: S) !S {
         const args = ids[if (attr) @as(usize, 0) else 1..];
         for (args) |*id| id.* = try stream(&s, try r.take(try r.number(u64)));
         const result = try client.expand(&s, reg.entry, scratch, globals, args);
-        if (s.diagnostics.items.len != 0) return error.MacroDiagnosticsRequireTransport;
+        const diagnostics = try @import("diagnostics.zig").encode(mem, s.diagnostics.items);
         const trees = if (result) |id| try s.finish(id) else &.{};
         for (trees) |tree| if (tree == .group and tree.group.stream != null) return error.MissingMacroGroupFrame;
         const response = try b.encode(scratch, trees);
-        if (response.len + 8 + out.items.len > 4 << 20) return error.MacroBatchTooLarge;
+        if (response.len + diagnostics.len + 16 + out.items.len > 4 << 20) return error.MacroBatchTooLarge;
         try blob(&out, a, response);
+        try blob(&out, a, diagnostics);
     }
     if (r.rest.len != 0) return error.TrailingBridgeData;
     return out.items;

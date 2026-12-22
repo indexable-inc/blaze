@@ -15,6 +15,7 @@ fn generate(_: TokenStream) -> TokenStream {
         .join("Cargo.toml");
     assert!(std::fs::read_to_string(manifest).unwrap().contains("caller"));
     let site = proc_macro::Span::call_site();
+    site.warning("generated").note("caller").emit();
     let mut tokens = TokenStream::new();
     for name in ["pub", "struct", "Generated"] {
         tokens.extend([proc_macro::TokenTree::Ident(proc_macro::Ident::new(name, site))]);
