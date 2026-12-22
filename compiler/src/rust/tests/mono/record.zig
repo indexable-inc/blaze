@@ -114,9 +114,9 @@ const Library = struct {
         // As in a score: the program frees what it has read.
         const judged = try a.alloc(bool, db.crates.len);
         @memset(judged, false);
-        db.passing = .{ .a = t.allocator, .until = .{ .readers = .{ .judged = judged, .programs = 1 } } };
-        defer @import("../../flow/stored.zig").empty(&db);
-        defer bodies.stored.empty(&db);
+        var passing: @import("../../../fast/passing.zig") = .init(t.allocator);
+        defer passing.deinit();
+        db.passing = .{ .a = passing.allocator(), .until = .{ .readers = .{ .judged = judged, .programs = 1 } } };
         var q = db.worker(a, 0);
         defer bodies.stored.release(&q);
         // A score goes on without the impls that have no place.

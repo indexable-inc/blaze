@@ -153,8 +153,8 @@ test "rust.code caller location follows direct calls, tracked callers and functi
         var table: calls.intrinsics.Table = .empty;
         try table.put(a, where, .caller_location);
         var instances: calls.Instances = .{};
-        try instances.put(a, leaf, .{ .id = 0, .signature = sig, .location = true });
-        try instances.put(a, middle, .{ .id = 1, .signature = sig, .location = true });
+        try instances.put(a, leaf, .{ .id = 0, .signature = sig, .how = .located(true) });
+        try instances.put(a, middle, .{ .id = 1, .signature = sig, .how = .located(true) });
         var opts: calls.Options = .{ .instances = &instances, .records = &records, .pool = &pool, .intrinsics = &table };
         const entry: g.Block = .entry;
         try t.expect(try calls.needsLocation(ts, &direct_body, opts, entry));
@@ -162,7 +162,7 @@ test "rust.code caller location follows direct calls, tracked callers and functi
         try t.expect(!try calls.needsLocation(ts, &pointer_body, opts, entry));
         try t.expectError(error.GapCallerLocation, lower.lowerWith(a, ts, &direct_body, opts));
         try t.expectError(error.GapLocationShim, lower.lowerWith(a, ts, &pointer_body, opts));
-        instances.getPtr(middle).?.address = 2;
+        instances.getPtr(middle).?.how = try .shimmed(2);
 
         const definition: lower.constants.Site = .{ .crate = 0, .origin = middle_body.blocks[1].origin };
         const sites = [_]lower.constants.Site{ .{ .crate = 0, .origin = direct_body.blocks[0].origin }, definition };

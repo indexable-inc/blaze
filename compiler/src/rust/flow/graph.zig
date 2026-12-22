@@ -260,6 +260,28 @@ pub const Body = struct {
     }
 };
 
+/// What others ask a kept body without opening it. A program holds one for each function, so it names its fields alone.
+pub const Head = struct {
+    phase: Phase,
+    owner: Def,
+    args: u32,
+    spread: bool,
+    eternal: bool,
+    owing: u32,
+    /// Down to the last argument: the signature.
+    locals: []const LocalInfo,
+    asms: []const Asm,
+    frame: ?Frame,
+    keeps: @import("../types/query.zig").Keeps,
+
+    pub fn of(b: *const Body) Head {
+        var out: Head = undefined;
+        inline for (comptime std.meta.fieldNames(Head)) |name| @field(out, name) = @field(b, name);
+        out.locals = b.locals[0..@min(b.locals.len, b.args + 1)];
+        return out;
+    }
+};
+
 /// Works on the parts of a body, so that a pass can ask while it builds them.
 pub fn placeType(ts: ty.Types, locals: []const LocalInfo, projections: []const Projection, p: Place) !ty.Ty {
     var t = locals[@backingInt(p.local)].ty;

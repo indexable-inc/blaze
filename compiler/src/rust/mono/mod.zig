@@ -772,10 +772,10 @@ pub const Queue = struct {
         if (symbol != null and (foreign_abi != null or try self.dispatch.symbol(self, f.def) == null)) {
             const id = std.math.cast(u32, self.foreign.items.len) orelse return error.TooManyInstances;
             try self.foreign.append(self.a, f.def);
-            return self.ids.put(self.a, key, .{ .id = id, .symbol = symbol, .signature = sig });
+            return self.ids.put(self.a, key, .{ .id = id, .signature = sig, .how = try .foreign(symbol.?) });
         }
         const id = std.math.cast(u32, self.jobs.items.len) orelse return error.TooManyInstances;
-        try self.ids.put(self.a, key, .{ .id = id, .signature = sig, .location = try self.dispatch.tracks(self, f.def) });
+        try self.ids.put(self.a, key, .{ .id = id, .signature = sig, .how = .located(try self.dispatch.tracks(self, f.def)) });
         var job: Job = .{ .key = key, .depth = depth };
         if (symbol != null or foreign_abi != null or forward != null) {
             const made = try self.a.create(Job.Made);
@@ -791,7 +791,7 @@ pub const Queue = struct {
         return self.c.follows(abi, self.out.target orelse return null);
     }
 
-    /// Something takes the function's address, so it may need `Instance.address`.
+    /// Something takes the function's address, so an instance with a location needs a shim.
     pub fn addressed(self: *Queue, key: T, depth: u32) anyerror!void {
         if (self.asks) |asks| try asks.add(.{ .address = key });
         const asks = self.mute();
@@ -811,12 +811,12 @@ pub const Queue = struct {
     /// `addressed` for a key that names its own code.
     fn pointed(self: *Queue, key: T, depth: u32) !void {
         const instance = self.ids.getPtr(key) orelse return;
-        if (!instance.location or instance.address != null) return;
+        if (instance.how.kind != .located) return;
         const id = std.math.cast(u32, self.jobs.items.len) orelse return error.TooManyInstances;
         const made = try self.a.create(Job.Made);
         made.* = .{ .shim = instance.id };
         try self.append(.{ .key = key, .depth = depth, .made = made });
-        instance.address = id;
+        instance.how = try .shimmed(id);
     }
 
     fn seed(self: *Queue, d: Def) !void {
@@ -989,7 +989,7 @@ pub const Queue = struct {
             // `core` comes before the crate that defines them. Its position in `foreign` is never read.
             self.routines.put(routine, .{
                 .id = std.math.maxInt(ssa.FnId),
-                .symbol = try self.out.module.internExternSym(self.a, name),
+                .how = try .foreign(try self.out.module.internExternSym(self.a, name)),
                 .signature = try routine.type(self.ts, self.c.c()),
             });
         }
@@ -1059,7 +1059,7 @@ pub const Queue = struct {
             .c_abi = self.c,
             .routines = &self.routines,
             .unwinding = self.unwinding,
-            .location = if (self.ids.get(job.key)) |instance| instance.location else false,
+            .location = if (self.ids.get(job.key)) |instance| instance.location() else false,
             .export_c = job.how().foreign,
             .target = self.out.target,
         };
@@ -1075,7 +1075,7 @@ pub const Queue = struct {
         const made = job.how();
         if (job.work.linked) |l| return record.link(a, l.code.?, l.sites);
         if (made.machine) |m| return assembly.lower(a, self.ts, m, if (self.sourced(job.key)) null else self.ids.get(job.key).?.signature);
-        if (made.bounds) |target| return adapters.bounds(a, target, self.ids.get(job.key).?.location);
+        if (made.bounds) |target| return adapters.bounds(a, target, self.ids.get(job.key).?.location());
         const opts = self.options(job);
         if (made.forward) |to| return adapters.forward(a, self.ts, self.ids.get(job.key).?.signature, if (to) |target| self.ids.get(target).? else null, opts);
         if (made.shim != null) return calls.shim(a, self.ts, self.ids.get(job.key).?, adapters.definitionSite(self.q, self.ts.get(job.key).fn_def.def), opts);
@@ -1197,14 +1197,14 @@ pub const Queue = struct {
             .function => |f| {
                 if (self.ids.get(f.key)) |known| return .{ .number = known.id };
                 const id = std.math.cast(u32, self.jobs.items.len) orelse return error.TooManyInstances;
-                try self.ids.put(self.a, f.key, .{ .id = id, .signature = f.signature, .location = f.location });
+                try self.ids.put(self.a, f.key, .{ .id = id, .signature = f.signature, .how = .located(f.location) });
                 try self.append(.{ .key = f.key, .depth = depth + 1 });
                 return .{ .number = id };
             },
             .demanded => |x| {
                 try self.demand(x.callee.key, depth + 1);
                 const instance = self.ids.get(x.callee.key) orelse return null;
-                if (x.symbol != (instance.symbol != null) or instance.location != x.callee.location or instance.signature != x.callee.signature) return null;
+                if (x.symbol != (instance.symbol() != null) or instance.location() != x.callee.location or instance.signature != x.callee.signature) return null;
                 return .{ .number = instance.id, .foreign = x.symbol };
             },
             .address => |x| {
@@ -1221,7 +1221,7 @@ pub const Queue = struct {
             .routine => |r| {
                 try self.softFloat(r.name, depth);
                 const instance = self.routines.get(r.name).?;
-                if (r.symbol != (instance.symbol != null)) return null;
+                if (r.symbol != (instance.symbol() != null)) return null;
                 return .{ .number = instance.id, .foreign = r.symbol };
             },
             .static => |s| {
@@ -1243,7 +1243,7 @@ pub const Queue = struct {
             .end => |end| {
                 try self.terminates(end, depth);
                 const instance = self.ids.get(self.unwinding.ends.get(end).?) orelse return null;
-                return if (instance.symbol != null) null else .{ .number = instance.id };
+                return if (instance.symbol() != null) null else .{ .number = instance.id };
             },
             // One without code keeps no memory either.
             .site => |site| if ((self.shared[0] orelse self.shared[1].?).variant.options.code) {

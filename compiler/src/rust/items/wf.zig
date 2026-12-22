@@ -273,19 +273,13 @@ fn Checker(comptime Q: type, comptime Body: type) type {
             const foreign = if (c.q.parent(c.owner)) |p| c.q.kind(p) == .foreign_mod else false;
             const body = c.q.node(c.owner).item_fn.body != .none;
             // Without a body nothing passes the values yet.
-            if (body and !hasFeature(c.q, c.root(), "unsized_fn_params")) for (tys[0 .. tys.len - 1]) |t| try c.require(.sized, t.term());
+            if (body and !try c.q.enables(c.owner, "unsized_fn_params")) for (tys[0 .. tys.len - 1]) |t| try c.require(.sized, t.term());
             const output = tys[tys.len - 1].term();
             if (body and c.ts.tag(output) == .dynamic) {
                 c.refused = true;
                 const err = c.q.report(c.at, .wrong, "E0746");
                 if (err != error.Reported) return err;
             } else if (body or foreign) try c.require(.sized, output);
-        }
-
-        fn root(c: *Self) Def {
-            var d = c.owner;
-            while (c.q.parent(d)) |up| d = up;
-            return d;
         }
 
         fn implementation(c: *Self) !void {
