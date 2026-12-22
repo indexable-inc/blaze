@@ -228,6 +228,8 @@ fn word(w: u32, pos: u32) ?Step {
     const at: i64 = pos;
     // Hints and barriers.
     if (w & 0xFFFFF01F == 0xD503201F or w & 0xFFFFF01F == 0xD503301F or w & 0xFFC00000 == 0xF9800000) return .{ .kind = .nop };
+    // A breakpoint, behind which the program may go on.
+    if (w == 0xD43E0000) return .{ .kind = .nop };
     if (w & 0xFFE0001F == 0xD4200000) return .{ .kind = .trap };
     if (w & 0xFFE0001F == 0xD4000001) return .{ .kind = .syscall };
     if (w == 0xD65F03C0) return .{ .kind = .ret };

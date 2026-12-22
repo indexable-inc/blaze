@@ -9,7 +9,11 @@ const Rung = @import("mod.zig").Rung;
 const Io = std.Io;
 const A = std.mem.Allocator;
 const S = []const u8;
+const Fault = rust.items.Fault;
 const hash = std.hash.Wyhash.hash;
+
+/// A refusal whose cause we lost. The plan lists the crates that have one.
+pub const unexplained = "uses a refused item";
 
 /// What one unit cost on one rung.
 pub const Spent = struct { def: Def, rung: Rung, instructions: u64 };
@@ -65,6 +69,23 @@ pub const Keys = struct {
     }
 
     pub const At = struct { place: rust.defs.Place, token: ?u32 = null };
+
+    /// The words of an item's own row. Everything that waits for the item repeats them, so that the plan
+    /// counts one cause.
+    pub fn cause(k: *const Keys, a: A, f: Fault) !S {
+        const c = k.crates[f.def.crate];
+        const item = c.row(f.def);
+        const node = c.ast(item.place.buffer).get(item.place.node);
+        return std.fmt.allocPrint(a, "{s} ({t}/{t})", .{ f.reason, item.kind, std.meta.activeTag(node) });
+    }
+
+    /// What a row says whose item uses one that was refused before. Names have their own rows, in this
+    /// crate and for each one it needs.
+    pub fn waits(k: *const Keys, a: A, why: ?Fault) !S {
+        const f = why orelse return unexplained;
+        if (f.state == .blocked) return a.dupe(u8, f.reason);
+        return std.fmt.allocPrint(a, "blocked by items: {s}", .{try k.cause(a, f)});
+    }
 
     /// `at` is where the reason applies; without it, the item itself.
     pub fn row(k: *Keys, a: A, d: Def, rung: Rung, mark: ledger.Mark, reason: S, at: ?At) !ledger.Row {

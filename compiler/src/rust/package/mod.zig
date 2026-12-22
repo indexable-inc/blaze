@@ -143,6 +143,11 @@ pub const Graph = struct {
     }
 };
 
+/// The directory of the workspace that the package in `dir` is of.
+pub fn workspaceDir(a: A, c: *Cache, dir: S) !S {
+    return (try readWorkspace(a, c, dir)).dir;
+}
+
 fn select(a: A, c: *Cache, dir: S, opts: Options) ![]const m.Node {
     c.last_missing = null;
     const w = try readWorkspace(a, c, dir);

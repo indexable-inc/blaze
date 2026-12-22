@@ -859,11 +859,12 @@ pub fn inner(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, outp
     for (1..h.params.len + 1 + offset) |i| {
         const l: g.Local = @fromBackingInt(@as(u32, @intCast(i)));
         if (s.drops(l) or (try teardown.parts(&s, l)).len != 0) try s.activate(l, s.locals.items[i].origin);
-    }
-    for (h.params, 1 + offset..) |p, i| {
+        if (i <= offset) continue;
+        // What a pattern binds ends after the arguments that follow, and before its own.
+        const p = h.params[i - 1 - offset];
         const j = @backingInt(p);
-        const at: g.Place = .of(@fromBackingInt(@as(u32, @intCast(i))));
-        if (h.pats[j] != .wild and !s.simple(p)) try s.bind(p, try s.read(s.locals.items[i].ty, at), h.pat_origins[j]);
+        if (h.pats[j] == .wild or s.simple(p)) continue;
+        try s.bind(p, try s.read(s.locals.items[i].ty, .of(l)), h.pat_origins[j]);
     }
     if (env) |capture| if (capture.binds) for (capture.record.captures, 0..) |cap, i| {
         const from = h.locals[@backingInt(cap.local)];

@@ -42,12 +42,13 @@ pub const Enum = struct {
         var result: Enum = .{ .count = @intCast(variants.len), .variants = variants, .info = try cache.get(t) };
         if (explicit) result.values = try cache.discriminants(adt);
         switch (result.info.tag) {
-            .direct => |width| if (width > 8) return error.GapEnumTag,
-            // An explicit value beside fields needs a fixed representation, which has no niche.
-            .niche => if (explicit) return error.GapEnumNiche,
+            // Its tag is no register word.
+            .direct => |width| result.memory = width > 8,
+            // E0732: a declared value beside fields needs a fixed representation, which has no niche.
+            .niche => if (explicit) return error.InvalidEnum,
             .single, .none => {},
         }
-        for (variants, 0..) |types, i| {
+        if (!result.memory) for (variants, 0..) |types, i| {
             if (types.len == 0) continue;
             if (types.len != 1 or result.payload != null or !values.registerField(ts, types[0], (try cache.get(types[0])).size)) {
                 result.memory = true;
@@ -55,7 +56,7 @@ pub const Enum = struct {
             }
             result.payload = @intCast(i);
             result.elem_width = @intCast((try cache.get(types[0])).size);
-        }
+        };
         // The payload register doubles as a niche tag, so both must be the same bytes.
         switch (result.info.tag) {
             .direct => {},
@@ -228,31 +229,38 @@ pub fn assign(c: *C, dest: places.Slot, e: Enum, r: g.Rvalue) !void {
         else => return error.GapEnumRvalue,
     }
 }
-pub fn discriminant(c: *C, p: g.Place) !V {
+/// Both words of the declared value. The upper one counts only for a type of sixteen bytes.
+pub fn discriminant(c: *C, p: g.Place) !wide.Pair {
     const s = try c.slot(p);
     const e = try get(c.records, s.t);
     const b = c.b;
     switch (e.info.tag) {
-        .none => return b.constU64(if (e.count == 0) 0 else @truncate(try e.value(0))),
-        .single => |only| return b.constU64(@truncate(try e.value(only))),
-        else => {},
+        .none => return wide.constant(b, if (e.count == 0) 0 else try e.value(0)),
+        .single => |only| return wide.constant(b, try e.value(only)),
+        .direct, .niche => {},
     }
     if (e.tagWidth() == 16) {
-        const n = e.info.tag.niche;
         const halves = e.wideTag(try s.address(c));
-        const first: wide.Pair = .{ .lo = try b.constU64(@truncate(n.value)), .hi = try b.constU64(@intCast(n.value >> 64)) };
-        const delta = try wide.minus(b, .{ .lo = try halves[0].load(b), .hi = try halves[1].load(b) }, first);
-        const other = try wide.compare(b, .le, delta, .{ .lo = try b.constU64(n.last - n.first), .hi = try b.constU64(0) }, false);
-        return b.select(.u64, other, try b.add(delta.lo, try b.constU64(n.first)), try b.constU64(n.payload));
+        const tag: wide.Pair = .{ .lo = try halves[0].load(b), .hi = try halves[1].load(b) };
+        if (e.info.tag == .direct) return tag;
+        const n = e.info.tag.niche;
+        const delta = try wide.minus(b, tag, try wide.constant(b, n.value));
+        const other = try wide.compare(b, .le, delta, try wide.constant(b, n.last - n.first), false);
+        return .{ .lo = try b.select(.u64, other, try b.add(delta.lo, try b.constU64(n.first)), try b.constU64(n.payload)), .hi = try b.constU64(0) };
     }
     const raw = if (e.memory or s.projected()) try e.tagHome(try s.address(c)).load(b) else try c.read(s.id);
+    const zero = try b.constU64(0);
     switch (e.info.tag) {
         .none, .single => unreachable,
-        .direct => |w| return if (e.signed()) (lower.Integer{ .bits = @intCast(@as(u16, w) * 8), .signed = true }).extend(b, raw) else raw,
+        .direct => |w| {
+            if (!e.signed()) return .{ .lo = raw, .hi = zero };
+            const lo = try (lower.Integer{ .bits = @intCast(@as(u16, w) * 8), .signed = true }).extend(b, raw);
+            return .{ .lo = lo, .hi = try b.asr(lo, try b.constU64(63)) };
+        },
         .niche => |n| {
             const delta = try b.bitAnd(try b.sub(raw, try b.constU64(@truncate(n.value))), try b.constU64(@truncate(layout.mask(n.width))));
             const other = try b.cmp(.cmp_ule, delta, try b.constU64(n.last - n.first));
-            return b.select(.u64, other, try b.add(delta, try b.constU64(n.first)), try b.constU64(n.payload));
+            return .{ .lo = try b.select(.u64, other, try b.add(delta, try b.constU64(n.first)), try b.constU64(n.payload)), .hi = zero };
         },
     }
 }

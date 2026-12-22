@@ -36,6 +36,8 @@ const Path = struct {
 const Paths = struct {
     ids: IdMap(Key, g.Local) = .empty,
     nodes: []Path = &.{},
+    /// Every node whose links one transfer has set.
+    touched: std.DynamicBitSetUnmanaged = .{},
 
     fn intern(self: *Paths, a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, p: g.Place) !void {
         var id = p.local;
@@ -74,12 +76,14 @@ const Paths = struct {
         }
     }
 
-    fn activate(self: Paths, start: g.Local, root_count: usize) void {
+    fn activate(self: *Paths, start: g.Local, root_count: usize) void {
         var id = start;
         while (@backingInt(id) >= root_count) {
             const node = &self.nodes[@backingInt(id)];
             const parent = &self.nodes[@backingInt(node.parent)];
             if (parent.first == id or node.prev != .ret) break;
+            self.touched.set(@backingInt(id));
+            self.touched.set(@backingInt(node.parent));
             node.next = parent.first;
             if (parent.first != .ret) self.nodes[@backingInt(parent.first)].prev = id;
             parent.first = id;
@@ -351,10 +355,14 @@ const Analysis = struct {
     fn transfer(self: *Analysis, id: g.Block) !void {
         @memcpy(self.state, self.input(id));
         if (self.paths.nodes.len != 0) {
-            for (self.paths.nodes) |*node| node.* = .{ .parent = node.parent };
-            for (self.body.locals.len..self.paths.nodes.len) |i| {
-                const path: g.Local = @fromBackingInt(@as(u32, @intCast(i)));
-                if (self.moved(path)) self.paths.activate(path, self.body.locals.len);
+            var touched = self.paths.touched.iterator(.{});
+            while (touched.next()) |i| self.paths.nodes[i] = .{ .parent = self.paths.nodes[i].parent };
+            self.paths.touched.unsetAll();
+            const first = self.body.locals.len;
+            for (self.state[first >> 6 .. std.math.divCeil(usize, self.paths.nodes.len, 64) catch unreachable], first >> 6..) |w, i| {
+                var bits = w.moved;
+                if (i == first >> 6) bits &= ~@as(u64, 0) << @truncate(first);
+                while (bits != 0) : (bits &= bits - 1) self.paths.activate(@fromBackingInt(@as(u32, @intCast(i * 64 + @ctz(bits)))), first);
             }
         }
         const block = &self.body.blocks[@backingInt(id)];
@@ -467,6 +475,7 @@ pub fn check(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, plan: Plan) !
     var paths: Paths = .{};
     defer paths.ids.deinit(a);
     defer a.free(paths.nodes);
+    defer paths.touched.deinit(a);
     if (b.projections.len != 0) {
         for (b.statements) |stmt| try paths.collect(a, ts, b, stmt);
         for (b.blocks) |*block| try paths.collect(a, ts, b, block.terminator);
@@ -474,6 +483,7 @@ pub fn check(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body, plan: Plan) !
         if (paths.ids.count() != 0) {
             paths.nodes = try a.alloc(Path, b.locals.len + paths.ids.count());
             @memset(paths.nodes, .{});
+            paths.touched = try .initEmpty(a, paths.nodes.len);
             var it = paths.ids.iterator();
             while (it.next()) |entry| paths.nodes[@backingInt(entry.value_ptr.*)].parent = @fromBackingInt(entry.key_ptr.parent);
         }
