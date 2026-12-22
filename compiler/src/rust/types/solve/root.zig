@@ -742,13 +742,6 @@ pub fn Solver(comptime Q: type) type {
                 else => false,
             };
         }
-        /// An impl whose header takes any lifetimes. What its conditions ignore, they say themselves.
-        fn takesAny(s: *Self, id: Def) !bool {
-            var seen: outlives.Repeats = .{ .ts = s.ts };
-            defer seen.seen.deinit(s.ts.allocator());
-            _ = try seen.visit((try s.q.impl(id)).trait.?.args);
-            return !seen.sensitive;
-        }
         /// Forget a finished proof's variables, but not what it owes.
         fn keepOwed(s: *Self, snap: infer.Snapshot) !void {
             const a = s.table.a;
@@ -967,7 +960,7 @@ pub fn Solver(comptime Q: type) type {
             var sole: ?Def = null;
             const r = try s.choose(tr, trait_args, neg, constness, &chosen, &refused, &sole);
             if (chosen) |inst| {
-                const uniform = !s.sensitive(g) or try s.takesAny(inst.def);
+                const uniform = !s.sensitive(g) or (try s.q.impl(inst.def)).trait.?.any_lifetimes;
                 if (kind == .is_trait) {
                     s.uniform = uniform;
                     return yes;
@@ -1647,7 +1640,7 @@ pub fn Solver(comptime Q: type) type {
             const vars = head.args;
             try s.oweHeader(id, imp.trait.?.args, vars);
             // The caller compares a projection's value.
-            if (kind == .is_projection or !try s.takesAny(id)) if (s.sensitive(g)) try s.oweGoal(g, true);
+            if (kind == .is_projection or !(try s.q.impl(id)).trait.?.any_lifetimes) if (s.sensitive(g)) try s.oweGoal(g, true);
             for (try s.q.predicates(id), 0..) |p, i| {
                 if (outlives.is(ts, p)) {
                     try s.owe(id, i, p, vars);

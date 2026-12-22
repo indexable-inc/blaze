@@ -203,7 +203,14 @@ pub const Trait = struct {
 
 pub const Impl = struct {
     /// Null for an inherent impl. `args` start with the self type.
-    trait: ?struct { def: Def, args: ty.List, polarity: ty.Polarity, constness: ty.Constness },
+    trait: ?struct {
+        def: Def,
+        args: ty.List,
+        polarity: ty.Polarity,
+        constness: ty.Constness,
+        /// The header takes any lifetimes: it fixes none and names none twice.
+        any_lifetimes: bool,
+    },
     self: ty.Ty,
     items: []const Def,
     /// `default impl`, or an impl with `default` items.

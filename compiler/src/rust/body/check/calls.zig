@@ -1249,7 +1249,7 @@ test "rust.body method dereferences, probes, borrows and discharges bounds" {
     const tys = try ts.list(&.{ .of(.ty, receiver), .of(.ty, .bool) });
     var q: Q = .{
         .inherent = .{ .trait = null, .self = .i32, .items = &.{Q.func}, .has_defaults = false },
-        .impl_rule = .{ .trait = .{ .def = Q.tr, .args = args, .polarity = .positive, .constness = .not }, .self = .i32, .items = &.{}, .has_defaults = false },
+        .impl_rule = .{ .trait = .{ .def = Q.tr, .args = args, .polarity = .positive, .constness = .not, .any_lifetimes = true }, .self = .i32, .items = &.{}, .has_defaults = false },
         .sig = try ts.make(.{ .sig = .{ .tys = tys, .flags = .{}, .abi = .empty } }),
         .goals = .{try ts.make(.{ .is_trait = .{ .trait = Q.tr, .args = args, .regions = 0, .polarity = .positive, .constness = .not } })},
     };

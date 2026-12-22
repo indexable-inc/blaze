@@ -80,7 +80,7 @@ pub const World = struct {
         const r = &w.rows[w.end];
         var it = std.mem.tokenizeScalar(u8, rule, ' ');
         const h = w.ts.get(try w.goal(it.next().?)).is_trait;
-        r.im = .{ .trait = .{ .def = h.trait, .args = h.args, .polarity = h.polarity, .constness = h.constness }, .self = w.ts.items(h.args)[0].term(), .items = if (h.trait == id('J')) &.{comptime id('$')} else &.{}, .has_defaults = false };
+        r.im = .{ .trait = .{ .def = h.trait, .args = h.args, .polarity = h.polarity, .constness = h.constness, .any_lifetimes = try @import("../outlives.zig").takesAny(w.ts, h.args) }, .self = w.ts.items(h.args)[0].term(), .items = if (h.trait == id('J')) &.{comptime id('$')} else &.{}, .has_defaults = false };
         for (&r.bound) |*b| b.* = try w.goal(it.next() orelse break);
         if (it.next() != null) return error.BadRule;
         r.g = gens(if (contains(rule, '1')) 2 else if (contains(rule, '0')) 1 else 0);
