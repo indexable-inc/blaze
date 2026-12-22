@@ -527,6 +527,12 @@ test "rust.names procedural macros run in batches, and see their input after cfg
         .{ "#[derive(Clone, X!)] struct A; #[cfg(no)] mod n {} use m::derive; mod k { #[derive()] struct B; }", 1, &.{"Clone , X ! => struct A ;"}, &.{} },
         .{ "#[cfg(no)] use m::derive; #[derive(m::Show)] struct A;", 1, &.{"struct A ;"}, &.{} },
         .{ "mod n { pub use ::m::derive; } mod k { use super::n::derive; #[derive(B!)] #[m::wrap] pub struct A; }", 2, &.{ "B ! => # [ m :: wrap ] pub struct A ;", "=> pub struct A ;" }, &.{} },
+        .{ "mod n { pub use ::m::derive; } use n::*; mod k { use super::*; #[derive(B!)] struct A; }", 1, &.{"B ! => struct A ;"}, &.{} },
+        .{ "use m::*; #[derive(B!)] struct A; mod k { #[derive(::m::Show)] struct A; }", 2, &.{ "B ! => struct A ;", "struct A ;" }, &.{} },
+        // A helper of a derive before it comes before a macro in scope, but not behind it.
+        .{ "use m::wrap as show; #[derive(m::Show)] #[show(x)] struct A;", 1, &.{"# [ show ( x ) ] struct A ;"}, &.{} },
+        .{ "use m::wrap as show; #[show(x)] #[derive(m::Show)] #[show(y)] struct A;", 2, &.{ "x => # [ derive ( m :: Show ) ] # [ show ( y ) ] struct A ;", "# [ show ( y ) ] struct A ;" }, &.{} },
+        .{ "use m::wrap as show; #[derive(Late)] #[show] struct A; m::build!{ use m::Show as Late; }", 2, &.{ "use m :: Show as Late ;", "# [ show ] struct A ;" }, &.{} },
         // `$crate::word` would find nothing: the answer's `word!` is not of the template.
         .{ "macro_rules! word {()=>{struct W;}} #[macro_export(local_inner_macros)] macro_rules! outer {()=>{m::placed!{word!{}}}} outer!{} type T = W;", 1, &.{"word ! { }"}, &.{} },
         .{ "m::broken!{}", 1, &.{""}, &.{"broken panicked: no"} },
