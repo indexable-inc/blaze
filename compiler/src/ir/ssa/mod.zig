@@ -270,6 +270,13 @@ pub const Import = struct {
     }
 };
 
+/// An address this many bytes after an import. No loader's record of one holds more than an `i32`.
+pub const ImportAddress = struct {
+    /// Indexes `Module.extern_syms`.
+    sym: u32,
+    distance: i32 = 0,
+};
+
 /// An eight-byte slot in `globals` that holds the address of module data, of a function or of an import.
 /// Only writable memory can hold one: the loader fills it before the entry runs.
 pub const DataPointer = struct {
@@ -278,8 +285,7 @@ pub const DataPointer = struct {
         rodata: u32,
         global: u32,
         function: FnId,
-        /// Indexes `Module.extern_syms`.
-        external: u32,
+        external: ImportAddress,
     },
     /// The vtables that code can read through this address. Pruning keeps their functions.
     tables: struct { offset: u32 = 0, len: u32 = 0 } = .{},
@@ -491,7 +497,7 @@ pub const Module = struct {
             .global => |offset| if (offset > self.globals.items.len) return error.InvalidDataPointer,
             // Data comes before the functions it names. `validateModule` checks them.
             .function => |id| if (id == NONE) return error.InvalidDataPointer,
-            .external => |sym| if (sym >= self.extern_syms.items.len) return error.InvalidDataPointer,
+            .external => |to| if (to.sym >= self.extern_syms.items.len) return error.InvalidDataPointer,
         }
         try self.data_pointers.append(allocator, pointer);
     }

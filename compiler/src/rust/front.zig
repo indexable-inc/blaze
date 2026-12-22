@@ -116,7 +116,7 @@ pub const ScriptFacts = struct {
 /// What a crate is built from, as a digest.
 pub const Key = [16]u8;
 
-/// Crates in the order of their numbers. `Above` has what asks about them: `Database`, `Global` and `queries`. This file
+/// Crates in the order of their numbers. `Above` has what asks about them: `Database`, `Global`, `Shared` and `queries`. This file
 /// names none of it, so that an edit there does not touch the names of the library.
 pub fn Front(comptime Above: type) type {
     return struct {
@@ -128,6 +128,7 @@ pub fn Front(comptime Above: type) type {
         libraries: []const *const Crate,
         crates: std.ArrayList(*const Crate) = .empty,
         global: ?*Above.Global = null,
+        common: ?Above.Shared = null,
         base: ?*Above.Database = null,
         lane: Lane,
 
@@ -220,6 +221,7 @@ pub fn Front(comptime Above: type) type {
 pub const Names = Front(struct {
     pub const Database = void;
     pub const Global = void;
+    pub const Shared = void;
     pub const queries = {};
 });
 

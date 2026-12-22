@@ -470,6 +470,16 @@ const Builder = struct {
         try s.deaths(mark, o);
         s.active.items.len = mark;
     }
+    /// Ends the temporaries of a `let`, from `mark` to `bindings`. The bindings outlive them, also where the end of one unwinds.
+    pub fn endBelow(s: *Builder, bindings: usize, mark: usize, o: O) !void {
+        const kept = s.active.items.len - bindings;
+        const drop = for (s.active.items[mark..bindings]) |l| {
+            if (s.drops(l)) break true;
+        } else false;
+        std.mem.rotate(g.Local, s.active.items[mark..], bindings - mark);
+        if (drop) try s.rechain(mark, o);
+        try s.end(mark + kept, o);
+    }
     pub fn local(s: *Builder, t: T, mut: bool, name: ids.Symbol, o: O) !g.Local {
         _ = try s.copyable(t, 0);
         const id = std.math.cast(u32, s.locals.items.len) orelse return error.TooManyLocals;
@@ -920,8 +930,8 @@ const Builder = struct {
             .block => |v| {
                 // They run where the constant is borrowed.
                 const stmts = if (s.forever) &.{} else s.h.list(v.stmts);
-                try adjust.outer(s, stmts);
-                const begin = s.active.items.len;
+                try adjust.outer(s, stmts, v.labelled);
+                var begin = s.active.items.len;
                 const exit = if (v.labelled) try s.block() else null;
                 if (exit) |x| s.labels[i] = .{ .exit = x, .head = null, .dest = d, .mark = begin };
                 for (stmts) |st| switch (st) {
@@ -931,11 +941,13 @@ const Builder = struct {
                         const at = s.h.pat_origins[@backingInt(l.pat)];
                         if (adjust.super(s, l)) |init| {
                             const base = s.active.items.len;
-                            var kept = base;
-                            const value = try adjust.initializer(s, l.pat, init, &kept);
-                            if (kept != base) return error.GapSuperLet;
+                            const value = try adjust.taken(s, l.pat, init);
+                            if (s.map[@backingInt(s.h.pats[@backingInt(l.pat)].bind.local)] == null) try s.declare(l.pat, at);
                             try s.initialize(l.pat, value, at);
-                            try s.end(base, at);
+                            if (s.active.items.len == base) continue;
+                            // The temporaries of the initializer belong to what the block is in.
+                            if (base != begin or v.labelled) return error.GapSuperLet;
+                            begin = s.active.items.len;
                             continue;
                         }
                         if (l.else_.unwrap()) |other| {
@@ -965,10 +977,7 @@ const Builder = struct {
                             const before = s.active.items.len;
                             if (value) |x| try s.given(l.pat, x, s.result(l.init.unwrap().?), at);
                             try s.bind(l.pat, value, at);
-                            const bindings = s.active.items[before..];
-                            s.active.items.len = before;
-                            try s.end(base, at);
-                            for (bindings) |id| try s.activate(id, at);
+                            try s.endBelow(before, base, at);
                         }
                     },
                 };
