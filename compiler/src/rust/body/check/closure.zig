@@ -5,6 +5,7 @@ const IdMap = @import("../../map.zig").Map;
 const h = @import("../hir.zig");
 const t = @import("../typed.zig");
 const ids = @import("../../ids.zig");
+const fold = @import("../../types/fold.zig");
 const ty = @import("../../types/ty.zig");
 const T = ty.Term;
 const E = h.Expr;
@@ -207,7 +208,7 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
     const expected: []const ty.Arg = if (hint) |v| switch (c.ts.get(c.table.shallow(v))) {
         .fn_ptr => |p| blk: {
             regions = p.regions;
-            break :blk c.ts.items(c.ts.get(p.sig).sig.tys);
+            break :blk c.ts.items(c.ts.get(try fold.erase(c.ts, p.sig)).sig.tys);
         },
         .infer => try expectations(c, e, c.table.shallow(v), &regions, &kind),
         .dynamic => |obj| try objectSignature(c, obj, &regions),
@@ -263,7 +264,7 @@ pub fn useBound(c: anytype, pred: T) !?Bound {
     };
     if (n == 0) return null;
     const inst = try @import("../../types/solve/root.zig").instantiate(c, pred, false);
-    return bound(c, try @import("../../types/fold.zig").eraseFree(c.ts, inst));
+    return bound(c, try fold.eraseFree(c.ts, inst));
 }
 
 fn bound(c: anytype, pred: T) ?Bound {
@@ -327,7 +328,7 @@ pub fn erasedRegions(ts: ty.Types, v: T) !u32 {
         n: u32 = 0,
         pub fn visit(w: *@This(), x: T) anyerror!T {
             if (x == T.re_erased) w.n += 1;
-            return if (ts_leaf(w.ts, x)) x else @import("../../types/fold.zig").mapChildren(w.ts, x, w);
+            return if (ts_leaf(w.ts, x)) x else fold.mapChildren(w.ts, x, w);
         }
         fn ts_leaf(types: ty.Types, x: T) bool {
             return switch (types.tag(x)) {
@@ -347,7 +348,7 @@ fn objectSignature(c: anytype, obj: @FieldType(ty.Kind, "dynamic"), regions: *u3
     const output = c.q.lang(.fn_once_output) orelse return &.{};
     const erased = try c.a.alloc(ty.Arg, obj.regions);
     @memset(erased, .of(.region, .re_erased));
-    const preds = if (obj.regions == 0) obj.preds else try @import("../../types/fold.zig").open(c.ts, obj.preds, try c.ts.list(erased));
+    const preds = if (obj.regions == 0) obj.preds else try fold.open(c.ts, obj.preds, try c.ts.list(erased));
     for (c.ts.items(preds)) |arg| {
         const k = c.ts.get(arg.term());
         if (k != .exists_projection or k.exists_projection.def != output) continue;

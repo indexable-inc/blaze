@@ -135,14 +135,12 @@ pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
         const target = c.ts.get(y.fn_ptr.sig).sig;
         var actual = c.ts.get(cl.signature.sig).sig;
         actual.flags.is_unsafe = target.flags.is_unsafe;
-        if (y.fn_ptr.regions != cl.signature.regions or !try eq(&c.table, try c.ts.make(.{ .sig = actual }), y.fn_ptr.sig)) return c.fault(e, .mismatched_types, a, b);
+        if (y.fn_ptr.regions != cl.signature.regions or !try eq(&c.table, try c.ts.make(.{ .sig = actual }), try fold.erase(c.ts, y.fn_ptr.sig))) return c.fault(e, .mismatched_types, a, b);
         try c.adjust(e, .{ .closure_fn = .{ .is_unsafe = target.flags.is_unsafe } }, b);
         return b;
     }
     if (x == .fn_def and y == .fn_ptr) {
-        const sig = try c.q.signature(x.fn_def.def);
-        const actual = try fold.erase(c.ts, try fold.subst(c.ts, sig.sig, x.fn_def.args));
-        const reified = try c.ts.make(.{ .fn_ptr = .{ .regions = sig.regions, .sig = actual } });
+        const reified = try calls.pointer(c, x.fn_def.def, x.fn_def.args);
         try c.adjust(e, .reify_fn, reified);
         return coerce(c, e, reified, b);
     }
@@ -552,9 +550,7 @@ pub fn validate(c: anytype) !void {
                     }
                     if (left == .fn_def and (integer(to) or right == .ptr)) {
                         if (right == .ptr and !try knownThin(c, right.ptr.ty)) return c.fault(e, .invalid_cast, a, b);
-                        const sig = try c.q.signature(left.fn_def.def);
-                        const reified = try c.ts.make(.{ .fn_ptr = .{ .regions = sig.regions, .sig = try calls.signature(c, left.fn_def.def, left.fn_def.args) } });
-                        try c.adjust(x.value, .reify_fn, reified);
+                        try c.adjust(x.value, .reify_fn, try calls.pointer(c, left.fn_def.def, left.fn_def.args));
                         continue;
                     }
                     if ((left == .ptr or left == .ref) and right == .ptr) {
