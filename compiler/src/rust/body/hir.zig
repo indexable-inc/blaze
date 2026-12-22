@@ -141,6 +141,8 @@ pub const Node = union(enum) {
     inline_for: *const Unroll,
     /// `x.[f]`
     member: struct { value: Expr, member: Expr },
+    /// The enum behind a `VariantOf`, as this variant. Made by unrolling.
+    downcast: struct { value: Expr, variant: u32 },
     /// The only value of a type without bytes. Made by unrolling.
     zero_sized,
     /// Reported; has the error type.
