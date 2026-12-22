@@ -333,7 +333,7 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
     if (roots.items.len == 0) return error.MissingCorpus;
     if (opts.corpus != null) switch (opts.rung) {
         .names, .items, .bodies, .flow, .code => {},
-        .lex, .syntax, .graph, .run, .reject => return error.CorpusNeedsNamesToCode,
+        .lex, .syntax, .graph, .run, .reject, .tests => return error.CorpusNeedsNamesToCode,
     };
     if (opts.rung == .reject) return @import("reject.zig").run(a, io, roots.items, opts, output, w);
     return run(a, io, roots.items, opts, w);

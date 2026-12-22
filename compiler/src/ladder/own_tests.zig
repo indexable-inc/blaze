@@ -94,7 +94,7 @@ pub fn run(a: A, io: Io, o: Options, w: *Io.Writer) !u8 {
     if (try files.hasFile(io, file)) try Io.Dir.cwd().rename(file, Io.Dir.cwd(), try std.fmt.allocPrint(a, "{s}.before", .{file}), io);
     try ledger.save(a, io, file, &table);
     Io.Dir.cwd().deleteFile(io, part) catch |err| if (err != error.FileNotFound) return err;
-    if (previous) |*p| _ = try @import("compare.zig").print(a, w, p, &table);
+    if (previous) |*p| _ = try @import("compare.zig").print(a, w, p, &table, o.only != null);
     try w.print("saved {s}\n", .{file});
     for (roots.values()) |*root| for (root.rows.bad.items) |row| if (row.mark == .wrong) return 1;
     return 0;
@@ -160,7 +160,7 @@ fn fault(a: A, root: *ledger.Root, mark: ledger.Mark, c: Why) !void {
 
 const Judge = struct {
     io: Io,
-    lib: *const library.Library,
+    lib: *library.Library,
     pool: *work.WorkPool,
     oracles: rustc.Oracles,
     w: *Io.Writer,
@@ -181,6 +181,11 @@ const Judge = struct {
         if (missing.len != 0) return;
 
         var out: Io.Writer.Allocating = .init(a);
+        // As after `blaze test`, the next crate has what this one found out. The dependencies go before `a` does.
+        defer {
+            commands.keep(j.lib, &out.writer);
+            j.lib.leave();
+        }
         const made = try commands.make(a, io, try commands.userHome(), j.lib, .{ .dir = app, .tests = true }, j.pool, &out.writer);
         const reasons = root.rows.bad.items.len;
         if (made.status != 0) try whyNot(a, keep, try std.mem.replaceOwned(u8, a, out.written(), app, name), root);
