@@ -576,6 +576,23 @@ test "rust.body a macro in a body names an associated type of the function's par
     }) |text| try std.testing.expectEqual(null, try check(macro ++ text ++ defs));
 }
 
+test "rust.body the last expression after expansion is the value of the block" {
+    const defs = " struct V; #[lang=\"sized\"] trait S{}";
+    const macros = "macro_rules! id{($($t:tt)*)=>{$($t)*}} macro_rules! no{()=>{}} macro_rules! two{($e:expr)=>{id!{$e} no!{}}} ";
+    inline for (.{
+        .{ "fn f()->V{id!{V} no!{}}", null },
+        .{ "fn f()->u8{let x=1u8; two!{{x}}}", null },
+        .{ "fn f(b:bool)->u8{if b {1} else {2} no!{}}", null },
+        .{ "fn f()->V{id!{V} no!{} ;}", .mismatched_types },
+        .{ "fn f()->V{id!{V} no!();}", .mismatched_types },
+        .{ "fn f()->V{two!{V};}", .mismatched_types },
+        .{ "fn f()->V{id!{V} fn g(){}}", .mismatched_types },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        try std.testing.expectEqual(@as(?typed.Code, case[1]), try check(macros ++ case[0] ++ defs));
+    }
+}
+
 test "rust.body a macro takes the word self from its caller" {
     const defs = " struct V(u8); #[lang=\"sized\"] trait S{} #[lang=\"copy\"] trait C{} impl C for u8{}";
     const macro = "macro_rules! m{(&$s:ident=>$e:expr)=>{fn f(&$s)->u8{$e}}; (mut $s:ident=>$e:expr)=>{fn f(mut $s)->u8{$s.0=1;$e}}; ($s:ident=>$e:expr)=>{fn f($s:&Self)->u8{$e}}} ";

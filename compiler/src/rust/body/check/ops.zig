@@ -206,8 +206,8 @@ pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
         }
     }
     const hides = (x == .alias and x.alias.kind == .opaque_) or (y == .alias and y.alias.kind == .opaque_);
-    if (x == .adt or y == .adt or hides) return error.UserCoercion;
-    if (!settled and (c.ts.flags(a).has_alias or c.ts.flags(b).has_alias)) return error.UserCoercion;
+    // `CoerceUnsized` relates only two forms of one struct, so nothing else turns into an `adt`.
+    if (hides or !settled and (c.ts.flags(a).has_alias or c.ts.flags(b).has_alias)) return error.UserCoercion;
     return c.fault(e, .mismatched_types, a, b);
 }
 
