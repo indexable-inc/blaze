@@ -1100,3 +1100,25 @@ test "rust.body a method's type may hold associated types that wait, and a param
     own.row("fn f(t:&S)->u8{t.r()} trait A{fn r(&self)->u8;}", .ambiguous_method);
     try own.end();
 }
+
+test "rust.body what follows an expression that never ends need not be const" {
+    var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} fn g()->u8{1} fn k(x:u8,y:u8){} const fn die()->!{loop{}}" };
+    const cases = [_]struct { []const u8, ?bool }{
+        .{ "const fn f()->u8{loop{} g()}", null },
+        .{ "const fn f()->u8{if false{loop{} g()}else{1}}", null },
+        .{ "const fn f(b:bool)->u8{if b{return 1}else{return 2}; g()}", null },
+        .{ "const fn f(b:bool)->u8{if b{return 1}; g()}", true },
+        .{ "const fn f()->u8{die(); g()}", null },
+        .{ "const fn f()->u8{let x:u8=return 1; g()}", null },
+        .{ "const fn f(){k(loop{},g())}", null },
+        .{ "const fn f(){k(g(),loop{})}", true },
+        .{ "const fn f(b:bool)->u8{loop{if b{break}} g()}", true },
+        .{ "const fn f()->u8{{loop{} 5}; g()}", null },
+        .{ "const fn f(b:bool)->u8{'a:{if b{break 'a;} return 1;} g()}", true },
+        .{ "const fn f(b:bool)->u8{loop{if b{break} continue; g();} 1}", null },
+        .{ "const fn f(b:u8)->u8{match b{1=>return 1,_=>loop{}} g()}", null },
+        .{ "const fn f(b:u8)->u8{match b{1=>return 1,_=>{}} g()}", true },
+    };
+    for (cases) |case| if (case[1]) |_| t.row(case[0], .not_const) else t.row(case[0], null);
+    try t.end();
+}
