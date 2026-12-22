@@ -13,6 +13,7 @@ const Lock = @import("../../fast/sync.zig").Lock;
 const A = std.mem.Allocator;
 const Error = query.Error;
 pub const check = @import("check.zig");
+const portable = @import("../types/portable.zig");
 pub const cache = @import("../types/cache.zig");
 const reads_mod = @import("../types/reads.zig");
 const Reads = reads_mod.Reads;
@@ -48,6 +49,8 @@ pub fn Database(comptime Names: type) type {
         /// Whoever reads an answer that was refused reports its faults, whoever asked for it first, as for the library's.
         replays: bool = false,
         lock: Lock = .{},
+        /// By crate, the file with the bodies and graphs that earlier programs made: see `project/bodies.zig`.
+        records: []const ?*portable.Record = &.{},
         crates: []const *const Names,
         symbols: *Symbols,
         types: ty.Types,
@@ -68,7 +71,7 @@ pub fn Database(comptime Names: type) type {
         obligations: bool = false,
 
         /// Whoever maps an image sets `scratch` and `above`.
-        pub const unsaved = .{ "base", "common", "idle", "told", "lock", "above" };
+        pub const unsaved = .{ "base", "common", "idle", "told", "lock", "above", "records" };
         /// `mono/record.zig` gives them their type.
         pub const Instances = struct {
             store: ?*anyopaque = null,
@@ -142,6 +145,10 @@ pub fn Database(comptime Names: type) type {
             var at = db;
             while (at.base) |b| : (at = b) if (d.crate >= b.crates.len) break;
             return at;
+        }
+        /// The file with the bodies of the crate of `d`, which is this database's own.
+        pub fn recordOf(db: *const DB, d: Def) ?*portable.Record {
+            return if (d.crate < db.records.len) db.records[d.crate] else null;
         }
         pub fn hears(db: *const DB) bool {
             return db.base == null or db.shared or db.replays;
@@ -606,6 +613,11 @@ pub fn Database(comptime Names: type) type {
             pub fn expectConst(q: *Q, d: Def, n: tree.Index, t: ty.Ty) Error!void {
                 const target = q.find(d, n) orelse return;
                 if (q.kind(target) != .anon_const) return;
+                try q.expectOf(d, target, t);
+            }
+
+            /// `expectConst` for the constant `target`, found from `d`.
+            pub fn expectOf(q: *Q, d: Def, target: Def, t: ty.Ty) Error!void {
                 // The library fills its own when it answers what the constant's type is.
                 if (q.db.base) |b| if (target.crate < b.crates.len) return;
                 const cell = &q.db.expected[q.db.position(target)];

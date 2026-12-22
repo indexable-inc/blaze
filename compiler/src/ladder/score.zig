@@ -283,7 +283,7 @@ pub const Options = struct {
     corpus: S,
     ranks: Ranks,
     jobs: u32,
-    /// With a stage other than `.score` only that stage and what it needs run, into a ledger of its own.
+    /// One before `.code` has a ledger of its own.
     stage: Stage,
     /// What the crates and the library compile for.
     target: S = system.here,
@@ -303,7 +303,7 @@ pub fn run(a: A, io: Io, opts: Options, w: *Io.Writer) !u8 {
     const corpus = opts.corpus;
     const home = std.fs.path.dirname(corpus) orelse return error.MissingHome;
     const own = std.mem.eql(u8, opts.target, system.here);
-    const file = opts.output orelse try std.fmt.allocPrint(a, "{s}/ladder-{s}{s}{s}{s}{s}.ledger", .{ home, try opts.ranks.name(a), if (stage == .score) "" else ".", if (stage == .score) "" else @tagName(stage), if (own) "" else ".", if (own) "" else opts.target });
+    const file = opts.output orelse try std.fmt.allocPrint(a, "{s}/ladder-{s}{s}{s}{s}{s}.ledger", .{ home, try opts.ranks.name(a), if (stage == .code) "" else ".", if (stage == .code) "" else @tagName(stage), if (own) "" else ".", if (own) "" else opts.target });
     const old = try std.fmt.allocPrint(a, "{s}.before", .{file});
     const since: ?ledger.Table = if (opts.since) |from| try ledger.load(a, io, from) else null;
     var packages: std.ArrayList(names.Package) = .empty;
@@ -379,7 +379,7 @@ test "rust.session a partial score runs what failed and a tenth of the rest, the
     }
     var seen: std.StringHashMapUnmanaged(void) = .empty;
     for (0..10) |round| {
-        const same = try choose(a, &since, all.items, .score);
+        const same = try choose(a, &since, all.items, .code);
         // 19 passed, so two of them run; and four that did not or are new.
         try t.expectEqual(17, same.count());
         var next: ledger.Table = .initFill(.empty);
@@ -399,7 +399,7 @@ test "rust.session a partial score runs what failed and a tenth of the rest, the
         out.clearRetainingCapacity();
         try whole(&out.writer, next.getPtrConst(.corpus), .flow);
         try t.expect(std.mem.endsWith(u8, out.written(), "; 17 more were whole when last scored\n"));
-        try t.expect(std.mem.startsWith(u8, out.written(), "whole crates of 6 scored: graph 5 lex 5 syntax 5 names 5 bodies 5 flow 4, "));
+        try t.expect(std.mem.startsWith(u8, out.written(), "whole crates of 6 scored: graph 5 lex 5 syntax 5 names 5 items 5 bodies 5 flow 4, "));
         try t.expectEqual(23, next.getPtr(.corpus).count());
         var report: Report = .{ .a = a, .table = next };
         try report.summarize(&out.writer, &since);
@@ -425,7 +425,7 @@ test "rust.session score counts a crate without its system library apart from th
     }
     var out = Io.Writer.Allocating.init(a);
     try whole(&out.writer, &roots, .flow);
-    try t.expectEqualStrings("whole crates of 3 scored: graph 1 lex 1 syntax 1 names 1 bodies 1 flow 1, on all of these 1; apart from those, 2 without a system library of this machine, 1 of them with nothing else against them\n", out.written());
+    try t.expectEqualStrings("whole crates of 3 scored: graph 1 lex 1 syntax 1 names 1 items 1 bodies 1 flow 1, on all of these 1; apart from those, 2 without a system library of this machine, 1 of them with nothing else against them\n", out.written());
     // Even one that is empty here is not whole.
     for (roots.values(), [_]ledger.Class{ .other_features, .source, .system }) |*root, class| root.* = .{ .dir = root.dir, .cells = root.cells, .class = class };
     out.clearRetainingCapacity();

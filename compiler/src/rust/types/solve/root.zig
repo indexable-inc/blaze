@@ -255,6 +255,8 @@ const Frame = struct { key: Term, cycle: Cycle, above: ?*const Frame };
 /// A goal that holds if the goal at `low` of the stack does, which is not proved to the end yet.
 const Held = struct { low: usize, regional: bool, reads: u64 };
 const Trial = struct { value: Term, turns: u128, regional: bool };
+/// A goal that had no answer while the goals at `turns` were open, for one version of the variables.
+const Stuck = struct { turns: u128, version: u64, reads: u64 };
 const settled = std.math.maxInt(usize);
 const Canonical = struct {
     ts: ty.Types,
@@ -346,6 +348,9 @@ pub fn Solver(comptime Q: type) type {
         /// What an alias is while the goals at `turns` are open. Bounds on many aliases ask for each alias's value
         /// inside every other's, so without these the work is the number of orders to ask them in.
         trials: std.array_hash_map.Auto(Term, Trial) = .empty,
+        /// Types that hold each other around an unknown one give no answer on any path between them. Without these,
+        /// the work is the number of paths.
+        stuck: std.array_hash_map.Auto(Term, Stuck) = .empty,
         /// Without these, types that hold each other are proved again on every path between them.
         held: std.array_hash_map.Auto(Term, Held) = .empty,
         closure_reads: usize = 0,
@@ -533,6 +538,12 @@ pub fn Solver(comptime Q: type) type {
                 };
             };
             const version = s.table.version.id;
+            if (own and s.stuck.count() != 0) if (s.stuck.get(own_key)) |found| if (found.version == version and s.unknownAbove()) {
+                s.cycles +%= 1;
+                s.turns |= found.turns;
+                s.askedAbout(found.reads);
+                return ambiguous;
+            };
             const cycle: Cycle = switch (s.ts.get(g)) {
                 .is_trait => |p| blk: {
                     const f = (try s.q.trait(p.trait)).flags;
@@ -589,6 +600,9 @@ pub fn Solver(comptime Q: type) type {
             s.turns = 0;
             defer s.turns |= others;
             defer if (s.trials.count() != 0) s.finish(place);
+            // What this goal waits for, once it is known to have no answer until then.
+            var waits: ?u128 = null;
+            defer if (s.stuck.count() != 0) s.unstick(place, version, waits);
             const inside = s.held.count();
             errdefer s.held.shrinkRetainingCapacity(inside);
             defer if (place == 0) s.held.clearAndFree(s.table.a);
@@ -663,6 +677,11 @@ pub fn Solver(comptime Q: type) type {
                 }
             }
             s.turns &= ~own_bit;
+            // Without a cycle the table keeps the answer, and what asked can be kept too.
+            if (own and result.status == .ambiguous and s.low == settled and before != s.cycles) {
+                waits = s.turns;
+                try s.stuck.put(s.table.a, own_key, .{ .turns = s.turns, .version = version, .reads = s.asked });
+            }
             // Without an answer nothing is kept: a coinductive goal above may still give one.
             if (closed) switch (result.status) {
                 .yes, .no => s.cycles = before,
@@ -735,6 +754,26 @@ pub fn Solver(comptime Q: type) type {
                 i -= 1;
                 if (s.trials.values()[i].turns & bit(place) != 0) s.trials.swapRemoveAt(i);
             }
+        }
+        /// The goal at `place` ends. Where it has no answer itself, what waited for it waits for what it does.
+        fn unstick(s: *Self, place: usize, version: u64, waits: ?u128) void {
+            if (place == 0) return s.stuck.clearAndFree(s.table.a);
+            var i = s.stuck.count();
+            while (i > 0) {
+                i -= 1;
+                const found = &s.stuck.values()[i];
+                if (found.turns & bit(place) == 0) continue;
+                if (waits != null and found.version == version and place < shared_bit) {
+                    found.turns = (found.turns & ~bit(place)) | waits.?;
+                } else s.stuck.swapRemoveAt(i);
+            }
+        }
+        /// Whether every open goal has a variable. A cycle back to one without any can prove it, and then a goal
+        /// below it that had no answer elsewhere has one here.
+        fn unknownAbove(s: *const Self) bool {
+            var open = s.stack;
+            while (open) |above| : (open = above.above) if (!s.ts.flags(above.key).has_infer) return false;
+            return true;
         }
         /// Who asks for an associated type's value brings a new variable for it each time.
         fn answerKey(s: *Self, g: Term) !Term {

@@ -196,8 +196,9 @@ pub const Library = struct {
     /// One library is open at a time. A process that ends anyway saves itself the time that this takes.
     pub fn close(l: *Library) void {
         const dismiss = @import("../rust/body/mod.zig").stored.dismiss;
-        if (l.dependencies) |d| {
+        if (l.dependencies) |*d| {
             dismiss(d.db);
+            d.bodies.close();
             if (d.image) |x| x.close();
         }
         if (l.db) |db| dismiss(db);

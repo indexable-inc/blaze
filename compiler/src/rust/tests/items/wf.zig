@@ -175,6 +175,9 @@ test "rust.items a method of an impl serves wherever the trait's is called" {
         .{ "trait D{type O;fn m(self)->Self::O;} struct S<X>(X); struct M<'o,X>(&'o mut S<X>); impl<'o,X:'o> D for M<'o,X>{type O=&'o mut S<X>;fn m(self)->&'o mut S<X>{loop{}}}", null },
         .{ "struct C; impl C{const M:usize=1;} struct S<X>{a:&'static [u8;C::M],p:X}", null },
         .{ "struct S<X>{a:&'static [X;1]}", "E0310" },
+        .{ "trait L{type G:'static;} trait Au{type U:Bu;} trait Bu:D{} trait D where Self:'static{} struct Wu<X>(X); impl<X:Au> L for Wu<X>{type G=X::U;}", null },
+        .{ "trait L{type G:'static;} trait Au{type U:Bu;} trait Bu:D{} trait D{} struct Wu<X>(X); impl<X:Au> L for Wu<X>{type G=X::U;}", "E0310" },
+        .{ "trait L<'a>{type G:'a;} trait Au{type U:Bu<'static>;} trait Bu<'b>:'b{} struct Wu<X>(X); impl<'a,X:Au> L<'a> for Wu<X>{type G=X::U;}", null },
         // What the fields of a type need counts for whoever names it, also through types that hold each other.
         .{ "struct S<X>{a:C<'static,X>} struct C<'a,X>{a:E<'a,X>} struct E<'a,X>{a:&'a X}", "E0310" },
         .{ "struct S<X>{a:C<'static,X>} struct C<'a,X>{a:&'a E<'a,X>} struct E<'a,X>{a:&'a C<'a,X>,b:&'a X}", "E0310" },
