@@ -5,7 +5,7 @@
 //! zig build ladder -- DIR.. --rung=code --stored=STORE makes each crate from nothing, from what the crates before it
 //! left in STORE, and from all of it, and refuses other code.
 //! zig build ladder -- src/rust/mono --rung=run [--only=hex,regex] [--twice]
-//! Compiles and runs the programs against rustc's. Without --only, or with --twice, it also builds them from nothing
+//! Compiles and runs the programs against rustc's. With --twice it also builds them from nothing
 //! with 1 and with --jobs threads and compares every byte. See steady.zig.
 //! zig build ladder -- --score [CORPUS] [--rung=flow] [--all | --ranks=A-B] [--jobs=4]
 //! Every function of the pinned sysroot and the first 300 roots (all 5,000 with --all) on every

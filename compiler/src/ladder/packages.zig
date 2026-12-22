@@ -96,8 +96,7 @@ const temporary = "TMPDIR";
 
 /// Says for each program whether it does what rustc's does, and returns how many do. One that did not build
 /// in the last run is built alone, so that the others are not built twice. `steady` becomes false when a second build
-/// of what builds gives other bytes; null asks for no second build. That takes two minutes, most of them for the
-/// library, so a program that is alone among others has none: the next run builds it with the rest.
+/// of what builds gives other bytes; null asks for no second build. That takes minutes, so a program that is alone among others has none: the next run builds it with the rest.
 pub fn run(gpa: A, io: Io, lib: *const Library, oracles: rustc.Oracles, programs: []const Program, panic: Panic, pool: *WorkPool, steady: ?*bool, w: *Io.Writer) !usize {
     var fine: std.ArrayList(Program) = .empty;
     defer fine.deinit(gpa);

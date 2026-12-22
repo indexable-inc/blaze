@@ -3,7 +3,7 @@
 # Usage: tools/round.sh OUT     JOBS=6 threads; ALL=1 scores 5,000 crates in place of the top 300; FULL=1 every crate
 # With the ledger of a last round in OUT it scores the library, the crates that failed, are new or are built from
 # something else now, and a tenth of the rest, so that ten rounds see all. What it skipped is named and counts as
-# nothing. A landing needs FULL=1.
+# nothing. A landing needs FULL=1, which alone also builds the programs of OUT/run twice from nothing.
 # Build scripts that have no outputs for this source run first, in their sandbox.
 # OUT/score: ok, gap and wrong per rung on the library and the crates; whole crates last. OUT/worse: every function the
 # last round had and this one lost, by cause; the round exits 1 when there is any. OUT/reject: rustc's own tests that
@@ -42,8 +42,8 @@ if [ "${SCRIPTS:-1}" != 0 ] && ! "$ladder" --ready "$corpus" ${ALL:+--all}; then
 fi
 without=
 if [ "${SCRIPTS:-1}" = 0 ]; then without=--without-outputs; fi
-since=
-if [ -z "${FULL:-}" ] && [ -f "$out/before/ledger" ]; then since=--since=$out/before/ledger; fi
+since= twice=--twice
+if [ -z "${FULL:-}" ] && [ -f "$out/before/ledger" ]; then since=--since=$out/before/ledger twice=; fi
 { git log -1 --date=iso --format='%h %cd %s'; "$ladder" --score ${ALL:+--all} ${without:+"$without"} ${since:+"$since"} --ledger="$out/ledger" "$jobs" 2>&1; } | tee "$out/score"
 "$ladder" --slow "$out/ledger" > "$out/slow"
 # A cause in the plan may be fixed since: the plan names the commit that was scored.
@@ -76,7 +76,7 @@ fi
 for rung in names items bodies flow code; do "$ladder" --blockers "$out/ledger" --rung=$rung > "$out/$rung"; done
 # Exit 1 is a program that failed, or an error that stopped the rung before its last line.
 code=0
-"$ladder" src/rust/mono --rung=run "$jobs" > "$out/run" 2>&1 || code=$?
+"$ladder" src/rust/mono --rung=run ${twice:+"$twice"} "$jobs" > "$out/run" 2>&1 || code=$?
 { echo "run: $(rg -c '^run: .* rustc$' "$out/run" || echo 0) programs as rustc's"; rg '^run: .* FAILED' "$out/run" || true; } | tee -a "$out/score"
 rg '^steady: ' "$out/run" | tee -a "$out/score" || true
 ! rg -q '^steady: FAILED' "$out/run" || worse=1
