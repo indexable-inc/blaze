@@ -30,7 +30,11 @@ pub const Counts = struct {
 
     pub fn examples(self: *const Counts, w: *std.Io.Writer) !void {
         for (self.snippets.keys(), self.snippets.values()) |key, x| {
-            try w.print("    {s} {s}:{d}: {s}\n", .{ key, x.path, x.line, x.text });
+            try w.print("    {s} {s}:{d}: {s}", .{ key, x.path, x.line, x.text });
+            if (x.left.len != 0) try w.print(" [{s}", .{x.left});
+            if (x.right.len != 0) try w.print(" / {s}", .{x.right});
+            if (x.left.len != 0) try w.writeByte(']');
+            try w.writeByte('\n');
         }
     }
 
@@ -47,7 +51,7 @@ pub const Counts = struct {
         if (self.snippets.get(key)) |old| {
             if (x.line == 0 or (old.line != 0 and old.text.len <= x.text.len)) return;
         }
-        try self.snippets.put(keep, key, .{ .path = try keep.dupe(u8, x.path), .line = x.line, .text = try keep.dupe(u8, x.text[0..@min(x.text.len, 180)]) });
+        try self.snippets.put(keep, key, .{ .path = try keep.dupe(u8, x.path), .line = x.line, .left = try keep.dupe(u8, x.left), .right = try keep.dupe(u8, x.right), .text = try keep.dupe(u8, x.text[0..@min(x.text.len, 180)]) });
     }
 
     pub fn add(self: *Counts, other: Counts) void {
@@ -102,10 +106,22 @@ const names = @import("names.zig");
 const Str = []const u8;
 const Cache = @import("../rust/types/solve/root.zig").Cache;
 const DB = rust.session.Database;
-const Example = struct { path: Str = "", line: u32 = 0, text: Str = "", lines: u32 = 0, calls: bool = true };
+const Example = struct { path: Str = "", line: u32 = 0, text: Str = "", lines: u32 = 0, calls: bool = true, left: Str = "", right: Str = "" };
+
+fn label(ts: ty.Types, q: *DB.Worker, t: ty.Term) Str {
+    const k = ts.get(t);
+    return switch (k) {
+        .prim => |p| @tagName(p),
+        .infer => |v| @tagName(v.kind),
+        inline .adt, .fn_def, .alias, .is_projection => |v| q.text(q.name(v.def)),
+        .is_trait => |v| q.text(q.name(v.trait)),
+        else => @tagName(k),
+    };
+}
+
 // Expanded bodies have no source-byte throughput. Report the outer call site
 // without counting the invocation once per generated definition.
-fn excerpt(c: *const rust.names.Crate, place: defs.Place, fallback: Example) !Example {
+fn excerpt(a: A, c: *const rust.names.Crate, indexes: []?[]Index, place: defs.Place, fallback: Example) !Example {
     var p = place;
     for (0..256) |_| {
         const i = @backingInt(p.buffer);
@@ -119,10 +135,14 @@ fn excerpt(c: *const rust.names.Crate, place: defs.Place, fallback: Example) !Ex
         const token = @backingInt(src.tree.token(p.node));
         if (token >= starts.len or starts[token] >= bytes.len) return fallback;
         const at = starts[token];
-        const line = bytes[at..@min(bytes.len, @as(usize, at) + 180)];
+        if (indexes[i] == null) indexes[i] = try positions(a, src, bytes);
+        const start = at -| 72;
+        const prefix = bytes[start..at];
+        const begin = if (std.mem.lastIndexOfScalar(u8, prefix, '\n')) |j| start + j + 1 else start;
+        const line = bytes[begin..@min(bytes.len, @as(usize, begin) + 180)];
         const text = std.mem.trim(u8, line[0 .. std.mem.indexOfScalar(u8, line, '\n') orelse line.len], " \t\r");
         if (text.len == 0) return fallback;
-        return .{ .path = src.from.file, .text = text };
+        return .{ .path = src.from.file, .line = indexes[i].?[token].line, .text = text };
     }
     return error.ExpansionTraceDepth;
 }
@@ -185,7 +205,8 @@ pub fn score(s: *rust.session.Session, db: *DB, keep: A, scratch: A, targets: []
             _ = arena.reset(.{ .retain_with_limit = 1 << 20 });
             const prior = q.faults.items.len;
             const typed = r.flow.typed;
-            const reason = one(arena.allocator(), ts, &q, root, d, &cache, r, x, is_fn, flow) catch |err| switch (err) {
+            var fault: ?rust.typed.Fault = null;
+            const reason = one(&fault, arena.allocator(), ts, &q, root, d, &cache, r, x, is_fn, flow) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => if (q.faults.items.len > prior) q.faults.items[prior].reason else @errorName(err),
             };
@@ -194,14 +215,19 @@ pub fn score(s: *rust.session.Session, db: *DB, keep: A, scratch: A, targets: []
                 if (r.flow.typed != typed) {
                     try r.flow.note(keep, key);
                 } else {
-                    try r.bodies.note(keep, key, if (x.line != 0) x else try excerpt(root, p, x));
+                    var sample = if (fault) |f| try excerpt(files.allocator(), root, indexes, f.origin.place, x) else if (x.line != 0) x else try excerpt(files.allocator(), root, indexes, p, x);
+                    if (fault) |f| {
+                        if (f.a != ty.Term.err) sample.left = label(ts, &q, f.a);
+                        if (sample.left.len != 0 and f.b != ty.Term.err) sample.right = label(ts, &q, f.b);
+                    }
+                    try r.bodies.note(keep, key, sample);
                 }
             }
         }
     }
 }
 
-fn one(a: A, ts: ty.Types, q: *DB.Worker, root: *const rust.names.Crate, d: rust.ids.Def, cache: *Cache, r: *names.Result, x: Example, is_fn: bool, flow: bool) !?Str {
+fn one(fault: *?rust.typed.Fault, a: A, ts: ty.Types, q: *DB.Worker, root: *const rust.names.Crate, d: rust.ids.Def, cache: *Cache, r: *names.Result, x: Example, is_fn: bool, flow: bool) !?Str {
     const start = now();
     var h: rust.hir.Body = undefined;
     const t = blk: {
@@ -209,7 +235,10 @@ fn one(a: A, ts: ty.Types, q: *DB.Worker, root: *const rust.names.Crate, d: rust
         h = try body.lower(a, root, d, root.symbols);
         break :blk try body.checkCached(a, ts, q, &h, root.options.edition, cache);
     };
-    if (t.faults.len != 0) return @tagName(t.faults[0].code);
+    if (t.faults.len != 0) {
+        fault.* = t.faults[0];
+        return @tagName(t.faults[0].code);
+    }
     if (is_fn) {
         r.bodies.checked += 1;
         r.bodies.checked_no_call += @intFromBool(!x.calls);
@@ -228,7 +257,7 @@ pub fn run(a: A, io: std.Io, roots: []const Str, opts: ladder.Options, w: *std.I
     return names.runStage(a, io, roots, opts.top, opts.names_root, opts.jobs, opts.unlocked, .bodies, opts.failures, w);
 }
 
-test "rust.session body and flow measurements share one database and separate diagnostics" {
+test "rust.body rust.session body and flow measurements share one database and separate diagnostics" {
     const t = std.testing;
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
@@ -237,7 +266,9 @@ test "rust.session body and flow measurements share one database and separate di
         fn read(_: A, _: Str) !Str {
             return
             \\fn id(x: u8) -> u8 { x }
-            \\fn bad() -> bool { 42u8 }
+            \\fn bad() -> bool {
+            \\    42u8
+            \\}
             ;
         }
     };
@@ -258,6 +289,11 @@ test "rust.session body and flow measurements share one database and separate di
     try t.expectEqual(2, r.bodies.total());
     try t.expectEqual(1, r.bodies.done());
     try t.expectEqual(1, r.bodies.faults.count());
+    const sample = r.bodies.snippets.get("mismatched_types") orelse return error.MissingSample;
+    try t.expectEqual(3, sample.line);
+    try t.expectEqualStrings("42u8", sample.text);
+    try t.expectEqualStrings("u8", sample.left);
+    try t.expectEqualStrings("bool", sample.right);
     try t.expectEqual(2, r.flow.total());
     try t.expectEqual(1, r.flow.done());
     try t.expectEqual(0, r.flow.faults.count());
