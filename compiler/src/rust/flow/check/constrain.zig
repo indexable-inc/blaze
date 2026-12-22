@@ -2280,7 +2280,12 @@ pub fn Constraints(comptime Q: type) type {
         }
 
         fn walk(s: *S) !void {
-            for (s.locals) |t| try s.sized(t, 0);
+            const sizes = s.q.lang(.sized);
+            for (s.locals) |t| {
+                try s.sized(t, 0);
+                // Its well-formedness gives the lifetimes that the projections in its fields ask for.
+                if (s.paid != null) if (sizes) |tr| try s.pay(try s.traitGoal(tr, try s.ts.list(&.{.of(.ty, t)})));
+            }
             for (s.b.blocks) |block| {
                 const r = block.statements;
                 for (s.b.statements[r.start..][0..r.len], r.start..) |st, at| {

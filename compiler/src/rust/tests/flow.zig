@@ -1868,6 +1868,16 @@ test "rust.flow a pattern goes through a field whose type a projection or a cons
     });
 }
 
+test "rust.flow the size of a value rests on a projection whose impl asks for a lifetime" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a>(n:&'a Name)->Sh<'a,Name>{let s=Pg::none(&n.inner); Sh(s.0)} trait Pg<'a>{type O; fn none(&'a self)->Sh<'a,Self>;} struct Sh<'a,T:?S+Pg<'a>>(<T as Pg<'a>>::O); trait Mm{type Ta;} struct Sd<T,M:Mm<Ta=T>>(T,M); impl<'a,T:'static,M:Mm<Ta=T>+'static> Pg<'a> for Sd<T,M>{type O=&'a Self; fn none(&'a self)->Sh<'a,Self>{Sh(self)}} struct Fi; struct Km; impl Mm for Km{type Ta=Fi;} struct Name{inner:Sd<Fi,Km>} impl<'a> Pg<'a> for Name{type O=&'a Sd<Fi,Km>; fn none(&'a self)->Sh<'a,Self>{Sh(&self.inner)}}", 0 },
+        .{ "fn f<'a,T:'static>(n:&'a Sd<T>){let s=n.none();} trait Pg<'a>{type O; fn none(&'a self)->Sh<'a,Self>;} struct Sh<'a,T:?S+Pg<'a>>(<T as Pg<'a>>::O); struct Sd<T>(T); impl<'a,T:'static> Pg<'a> for Sd<T>{type O=&'a Self; fn none(&'a self)->Sh<'a,Self>{Sh(self)}}", 0 },
+        .{ "fn f<'a,'b>(n:&'a Sd<&'b u8>){let s=n.none();} trait Pg<'a>{type O; fn none(&'a self)->Sh<'a,Self>;} struct Sh<'a,T:?S+Pg<'a>>(<T as Pg<'a>>::O); struct Sd<T>(T); impl<'a,T:'static> Pg<'a> for Sd<T>{type O=&'a Self; fn none(&'a self)->Sh<'a,Self>{Sh(self)}}", 1 },
+        .{ "fn f<'a,'b>(n:&'a Sd<&'b u8>){let s:Op<Sh<'a,Sd<&'b u8>>>=Op::N;} trait Pg<'a>{type O;} struct Sh<'a,T:?S+Pg<'a>>(<T as Pg<'a>>::O); struct Sd<T>(T); impl<'a,T:'static> Pg<'a> for Sd<T>{type O=&'a Self;} enum Op<T>{N,V(T)}", 1 },
+        .{ "fn f<'a>(n:&'a Sd<&'static u8>){let s=n.none();} trait Pg<'a>{type O; fn none(&'a self)->Sh<'a,Self>;} struct Sh<'a,T:?S+Pg<'a>>(<T as Pg<'a>>::O); struct Sd<T>(T); impl<'a,T:'static> Pg<'a> for Sd<T>{type O=&'a Self; fn none(&'a self)->Sh<'a,Self>{Sh(self)}}", 0 },
+    });
+}
+
 test "rust.flow a borrowed constant lives forever" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f()->&'static [i32] {const S:&[i32]=&[1,-2]; S}", 0 },
