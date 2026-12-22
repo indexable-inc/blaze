@@ -224,7 +224,7 @@ fn constructor(c: anytype, p: h.Pat, t: T, mode: Mode, path: *const h.Path, dept
             var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
             defer seen.deinit(c.a);
             for (c.b.list(x.fields)) |field| {
-                const j = c.field_index.get(.{ .owner = v.def, .name = field.name }) orelse return error.UnknownPatternField;
+                const j = try @import("mod.zig").fieldIndex(c, v.def, v.fields, field.name) orelse return error.UnknownPatternField;
                 if ((try seen.getOrPut(c.a, j)).found_existing) return error.DuplicatePatternField;
                 const f = v.fields[j];
                 if (adt.kind == .struct_ and !try visible(q, f, c.b.owner)) return report(c, p, .private, t, .err);

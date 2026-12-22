@@ -116,7 +116,7 @@ pub fn offset(c: anytype, e: h.Expr, x: @FieldType(h.Node, "offset_of")) anyerro
         switch (c.ts.get(value)) {
             .adt => |a| {
                 const fs = try body.fields(c, a.def);
-                const i = c.field_index.get(.{ .owner = a.def, .name = name }) orelse return c.fault(e, .no_field, value, .err);
+                const i = try body.fieldIndex(c, a.def, fs, name) orelse return c.fault(e, .no_field, value, .err);
                 if (!try @import("../visibility.zig").visible(c.q, fs[i], c.b.owner)) return c.fault(e, .private, value, .err);
                 value = try body.fieldType(c, fs[i], a.args);
             },

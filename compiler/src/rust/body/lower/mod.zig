@@ -28,7 +28,6 @@ pub const Error = A.Error || error{
     GenericArguments,
     UnexpandedMacro,
     ExpansionRoot,
-    StatementExpansion,
     InvalidLiteral,
     UnknownParameter,
     PatternSyntax,
@@ -104,6 +103,7 @@ fn Builder(comptime Names: type) type {
         locals: List(h.LocalInfo) = .empty,
         arms: List(h.Arm) = .empty,
         stmts: List(h.Stmt) = .empty,
+        pending_stmts: List(h.Stmt) = .empty,
         fields: List(h.FieldInit) = .empty,
         pattern_fields: List(h.FieldPat) = .empty,
         words: List(u32) = .empty,
@@ -141,7 +141,13 @@ fn Builder(comptime Names: type) type {
                 for (b.names.children(b.scope.owner)) |d| try b.children.put(b.a, b.names.row(d).place, d);
                 b.scope.indexed = true;
             }
-            return b.children.get(b.placeOf(i)) orelse error.MissingDefinition;
+            const place = b.placeOf(i);
+            if (b.children.get(place)) |d| if (b.names.row(d).kind != .module) return d;
+            // A block with declarations has its own module in names.
+            if (comptime @TypeOf(b.names.*) == @import("../../names/crate.zig").Crate) {
+                if (b.names.owners.get(place)) |d| if (b.names.row(d).kind != .module or b.tree().tag(i) == .item_mod) return d;
+            }
+            return error.MissingDefinition;
         }
         pub fn push(b: *B, i: I, node: h.Node) Error!E {
             const id = try reserve(h.Node, b.a, &b.exprs, 1);
@@ -367,25 +373,28 @@ fn Builder(comptime Names: type) type {
             return b.statements(i, x);
         }
         pub fn statements(b: *B, i: I, x: @FieldType(t.Node, "block")) Error!E {
-            const tr = b.tree();
             const id = try b.push(i, .err);
             if (x.label != .none) try b.labels.put(b.a, b.placeOf(i), id);
-            const stmts = try b.active(x.stmts);
-            var count: u32 = @intCast(stmts.len);
+            const mark = b.pending_stmts.items.len;
+            defer b.pending_stmts.shrinkRetainingCapacity(mark);
+            var tail: h.Opt(E) = .none;
+            try b.splice(x.stmts, &b.pending_stmts, &tail, true, false);
+            const list = b.pending_stmts.items[mark..];
+            const start = try reserve(h.Stmt, b.a, &b.stmts, @intCast(list.len));
+            @memcpy(b.stmts.items[start..], list);
+            b.exprs.items[@backingInt(id)] = .{ .block = .{ .stmts = .{ .start = start, .len = @intCast(list.len) }, .tail = tail, .is_unsafe = x.kind == .unsafe_, .labelled = x.label != .none } };
+            return id;
+        }
+        // The expansion's braces are a parser container, not a lexical scope.
+        // In particular let bindings must remain visible to later statements.
+        fn splice(b: *B, range: t.List, list: *List(h.Stmt), tail: *h.Opt(E), can_tail: bool, terminated: bool) Error!void {
+            if (b.depth >= 256) return error.BodyDepth;
+            b.depth += 1;
+            defer b.depth -= 1;
+            const tr = b.tree();
+            const stmts = try b.active(range);
             for (stmts, 0..) |n, j| {
                 const last = j + 1 == stmts.len;
-                const omit = switch (tr.tag(n)) {
-                    .stmt_empty => true,
-                    .stmt_expr => last and tr.as(.stmt_expr, n).semi == .no,
-                    .stmt_macro => last and tr.as(.stmt_macro, n).semi == .no,
-                    else => false,
-                };
-                count -= @intFromBool(omit);
-            }
-            const start = try reserve(h.Stmt, b.a, &b.stmts, count);
-            var len: u32 = 0;
-            var tail: h.Opt(E) = .none;
-            for (stmts, 0..) |n, j| {
                 const stmt: h.Stmt = switch (tr.get(n)) {
                     .stmt_empty => continue,
                     .stmt_let => |s| blk: {
@@ -397,21 +406,27 @@ fn Builder(comptime Names: type) type {
                     },
                     .stmt_expr, .stmt_macro => blk: {
                         const is_macro = tr.tag(n) == .stmt_macro;
-                        const semi = if (is_macro) tr.as(.stmt_macro, n).semi == .yes else tr.as(.stmt_expr, n).semi == .yes;
-                        const v = try b.expr(if (is_macro) n else tr.as(.stmt_expr, n).value);
-                        if (!semi and j + 1 == stmts.len) {
-                            tail = .of(v);
+                        const semi = (last and terminated) or (if (is_macro) tr.as(.stmt_macro, n).semi == .yes else tr.as(.stmt_expr, n).semi == .yes);
+                        const v = if (is_macro) expanded: {
+                            const saved = b.buffer;
+                            defer b.buffer = saved;
+                            const out = try b.expand(n);
+                            if (b.tree().tag(out) == .block) {
+                                try b.splice(b.tree().as(.block, out).stmts, list, tail, can_tail and last, semi);
+                                continue;
+                            }
+                            break :expanded try b.expr(out);
+                        } else try b.expr(tr.as(.stmt_expr, n).value);
+                        if (!semi and last and can_tail) {
+                            tail.* = .of(v);
                             continue;
                         }
                         break :blk .{ .expr = .{ .value = v, .semi = semi } };
                     },
                     else => .{ .item = try b.child(n) },
                 };
-                b.stmts.items[start + len] = stmt;
-                len += 1;
+                try list.append(b.a, stmt);
             }
-            b.exprs.items[@backingInt(id)] = .{ .block = .{ .stmts = .{ .start = start, .len = len }, .tail = tail, .is_unsafe = x.kind == .unsafe_, .labelled = x.label != .none } };
-            return id;
         }
         fn label(b: *B, i: I, tok: t.OptToken) Error!E {
             if (tok == .none) return b.scope.target orelse error.LoopTarget;
@@ -427,18 +442,10 @@ fn Builder(comptime Names: type) type {
             const node: h.Node = switch (tr.get(i)) {
                 .lazy_body => return error.LazyBody,
                 .block => |x| return b.block(i, x),
-                .expr_macro, .stmt_macro => {
+                .expr_macro => {
                     const saved = b.buffer;
                     defer b.buffer = saved;
-                    const n = try b.expand(i);
-                    if (tr.tag(i) == .stmt_macro and b.tree().tag(n) == .block) {
-                        const stmts = b.tree().list(b.tree().as(.block, n).stmts);
-                        if (stmts.len != 1 or b.tree().tag(stmts[0]) != .stmt_expr) return error.StatementExpansion;
-                        const stmt = b.tree().as(.stmt_expr, stmts[0]);
-                        if (stmt.semi == .yes) return error.StatementExpansion;
-                        return b.expr(stmt.value);
-                    }
-                    return b.expr(n);
+                    return b.expr(try b.expand(i));
                 },
                 .expr_paren => |x| return b.expr(x.value),
                 .expr_attrs => |x| return b.expr(x.value),

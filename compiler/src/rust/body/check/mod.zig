@@ -221,8 +221,7 @@ pub fn Context(comptime Q: type) type {
                     return error.Reported;
                 }
                 const p = c.q.row(child.b.owner).place;
-                if (p.buffer != c.q.row(c.b.owner).place.buffer) return error.ExpandedConstant;
-                try c.q.expectConst(c.b.owner, p.node, try child.finish(child.output));
+                try c.q.expectConst(child.b.owner, p.node, try child.finish(child.output));
             }
             for ([_][]T{ c.expr_ty, c.pat_ty, c.local_ty, c.ty_nodes }) |col| for (col) |*v| {
                 v.* = try c.finish(v.*);
@@ -321,7 +320,7 @@ pub fn Context(comptime Q: type) type {
                             _ = try c.expr(s.value, if (s.semi) null else .unit);
                             diverges = diverges or c.expr_ty[@backingInt(s.value)] == ty.Term.never;
                         },
-                        .item => return error.BlockItem,
+                        .item => |d| try c.q.answer(d),
                     };
                     if (x.tail.unwrap()) |tail| return c.expr(tail, target);
                     if (x.labelled) {
@@ -399,12 +398,22 @@ pub fn fields(c: anytype, d: ids.Def) ![]const ids.Def {
 pub fn indexFields(c: anytype, d: ids.Def, fs: []const ids.Def) ![]const ids.Def {
     if (!(try c.indexed.getOrPut(c.a, d)).found_existing) {
         for (fs, 0..) |f, i| {
+            if (c.q.name(f) == .empty) continue;
             const key: FieldKey = .{ .owner = d, .name = c.q.name(f) };
             if (c.field_index.contains(key)) return error.DuplicateFieldDefinition;
             try c.field_index.put(c.a, key, @intCast(i));
         }
     }
     return fs;
+}
+
+pub fn fieldIndex(c: anytype, d: ids.Def, fs: []const ids.Def, name: ids.Symbol) !?u32 {
+    if (fs.len == 0 or c.q.name(fs[0]) != .empty) return c.field_index.get(.{ .owner = d, .name = name });
+    const word = c.q.text(name);
+    if (word.len == 0 or (word.len > 1 and word[0] == '0')) return null;
+    for (word) |ch| if (!std.ascii.isDigit(ch)) return null;
+    const i = std.fmt.parseUnsigned(u32, word, 10) catch return null;
+    return if (i < fs.len) i else null;
 }
 
 pub fn fieldType(c: anytype, d: ids.Def, args: T) !T {
@@ -417,7 +426,7 @@ pub fn project(c: anytype, e: E, v: T, name: ids.Symbol) !T {
     if (comptime !@hasDecl(@TypeOf(c.q.*), "name")) return error.RecordField;
     const adt = c.ts.get(v).adt;
     const fs = try fields(c, adt.def);
-    const i = c.field_index.get(.{ .owner = adt.def, .name = name }) orelse return error.PossibleDerefField;
+    const i = try fieldIndex(c, adt.def, fs, name) orelse return error.PossibleDerefField;
     c.resolution[@backingInt(e)] = .{ .field = i };
     return fieldType(c, fs[i], adt.args);
 }
@@ -476,7 +485,7 @@ fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anye
     if (adt.kind == .union_ and x.fields.len != 1) return error.UnionFieldCount;
     const seen = try fill(c.a, bool, fs.len, false);
     for (c.b.list(x.fields)) |f| {
-        const index = c.field_index.get(.{ .owner = variant.def, .name = f.name }) orelse return c.fault(f.value, .not_a_struct_field, result, .err);
+        const index = try fieldIndex(c, variant.def, fs, f.name) orelse return c.fault(f.value, .not_a_struct_field, result, .err);
         if (seen[index]) return error.DuplicateFieldInitializer;
         seen[index] = true;
         _ = try c.expr(f.value, try fieldType(c, fs[index], args));
