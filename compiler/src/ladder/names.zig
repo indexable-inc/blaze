@@ -415,8 +415,8 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
         var plan = try Session.sysroot(a, io, dir, Reader.read);
         plan.scoring = true;
         const graph_ns = now() - started;
-        var front: Session = .{ .a = a, .symbols = shared, .libraries = &.{}, .scratch = .init(backing) };
-        defer front.scratch.deinit();
+        var front: Session = .{ .a = a, .symbols = shared, .libraries = &.{}, .lane = .init(backing) };
+        defer front.lane.deinit();
         var requested: std.StringHashMapUnmanaged(void) = .empty;
         var all = corpus != null;
         if (vendored) for (explicit) |root| {

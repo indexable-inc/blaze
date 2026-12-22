@@ -152,7 +152,8 @@ pub const Node = union(enum(u8)) {
     /// Segments are `segment` nodes. `global` means a leading `::`.
     /// With `qself`, `<qself as a::b>::c` has the segments a, b, c and `trait_len` 2;
     /// `<qself>::c` has `trait_len` 0.
-    path: struct { global: enum(u32) { no, yes }, qself: Index, trait_len: u32, segments: List },
+    /// With `expected`, the type is left out: `.c` has the segment c, `.{ .. }` has none.
+    path: struct { global: enum(u32) { no, yes, expected }, qself: Index, trait_len: u32, segments: List },
     /// The name is the node's token: an identifier, `self`, `Self`, `super`, `crate`,
     /// or `$crate` as the one token `kw_crate` with the macro's context.
     segment: struct { args: Index },
@@ -303,6 +304,18 @@ pub const Tree = struct {
         self.extra.deinit(a);
         self.errors.deinit(a);
         self.* = undefined;
+    }
+
+    /// A copy at its exact size, for a tree built in scratch memory, with room for `paths` more
+    /// attributes of one segment.
+    pub fn exact(self: *const Tree, a: A, paths: usize) A.Error!Tree {
+        var extra: std.ArrayList(u32) = try .initCapacity(a, self.extra.items.len + paths * comptime (1 + words(@FieldType(Node, "path")) + words(@FieldType(Node, "attr"))));
+        extra.appendSliceAssumeCapacity(self.extra.items);
+        return .{
+            .rows = try @import("../scratch.zig").exact(Row, a, self.rows, 3 * paths),
+            .extra = extra,
+            .errors = .fromOwnedSlice(try a.dupe(Error, self.errors.items)),
+        };
     }
 
     pub fn tag(self: *const Tree, n: Index) Tag {

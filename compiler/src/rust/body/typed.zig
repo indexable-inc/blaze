@@ -68,7 +68,8 @@ pub const Outlives = struct {
     at: hir.Expr,
     /// Fn, impl, trait or type. For an opaque type, `predicate` indexes its `itemBounds`.
     def: Def,
-    predicate: u32,
+    /// Null: no predicate, but a `'static` in the header of impl `def`.
+    predicate: ?u32,
     /// All arguments of `def`, regions erased.
     args: ty.List,
     /// The instantiated left side: a type or a region, erased.
@@ -141,6 +142,9 @@ pub const Code = enum(u16) {
     needs_unsafe = 133,
     // blaze edition rules have no rustc number.
     wildcard_enum_arm = 60001,
+    // 60002 to 60004 are flow faults.
+    write_the_type = 60005,
+    no_such_member = 60006,
     not_const = 15,
     other = 1,
 };

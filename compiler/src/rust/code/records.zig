@@ -27,7 +27,8 @@ pub const Record = struct {
     enumeration: ?enums.Enum = null,
 
     pub fn emptyRecord(rec: Record) bool {
-        return rec.enumeration == null and rec.fields.len == 0 and rec.info.size == 0 and rec.info.metadata == .none;
+        if (rec.enumeration) |e| return e.info.size == 0 and e.payload == null and !e.memory;
+        return rec.fields.len == 0 and rec.info.size == 0 and rec.info.metadata == .none;
     }
     /// One or two scalar fields that fill registers without a memory copy.
     pub fn scalars(rec: Record, ts: ty.Types) bool {
@@ -113,7 +114,7 @@ pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
             if (adt.def != def.def or adt.args != def.args or adt.variant != 0 or adt.active_field != null) return error.InvalidRecord;
             const fields = try lower.range(g.Operand, c.body.operands, ag.fields);
             if (rec.emptyRecord()) return;
-            if (!rec.scalars(c.ts)) return values.aggregate(c, dest, fields);
+            if (!rec.scalars(c.ts)) return values.aggregate(c, dest, fields, rec.fields, rec.info.offsets);
             var parts: [2]V = @splat(ssa.NONE);
             for (fields, rec.fields, parts[0..fields.len]) |op, t, *v| {
                 if (try c.operandType(op) != t) return error.InvalidField;
@@ -235,7 +236,7 @@ pub fn evalAggregate(self: *eval.Frame, dst: eval.Slot, ag: @FieldType(g.Rvalue,
     try evalFields(self, dst, ag.fields, rec.fields, rec.info.offsets);
 }
 /// An operand may read the destination, so build the value beside it.
-fn evalFields(self: *eval.Frame, dst: eval.Slot, ops: g.Range, fields: []const ty.Ty, offsets: []const u64) !void {
+pub fn evalFields(self: *eval.Frame, dst: eval.Slot, ops: g.Range, fields: []const ty.Ty, offsets: []const u64) !void {
     const operands = try lower.range(g.Operand, self.body.operands, ops);
     if (operands.len != fields.len) return error.InvalidRecord;
     const info = try self.shape(dst.t);
