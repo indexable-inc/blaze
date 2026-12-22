@@ -79,7 +79,7 @@ pub const World = struct {
         const r = &w.rows[w.end];
         var it = std.mem.tokenizeScalar(u8, rule, ' ');
         const h = w.ts.get(try w.goal(it.next().?)).is_trait;
-        r.im = .{ .trait = .{ .def = h.trait, .args = h.args, .polarity = h.polarity, .constness = .not }, .self = w.ts.items(h.args)[0].term(), .items = if (h.trait == id('J')) &.{comptime id('$')} else &.{}, .has_defaults = false };
+        r.im = .{ .trait = .{ .def = h.trait, .args = h.args, .polarity = h.polarity, .constness = h.constness }, .self = w.ts.items(h.args)[0].term(), .items = if (h.trait == id('J')) &.{comptime id('$')} else &.{}, .has_defaults = false };
         if (it.next()) |b| r.bound[0] = try w.goal(b);
         if (it.next() != null) return error.BadRule;
         r.g = gens(if (contains(rule, '1')) 2 else if (contains(rule, '0')) 1 else 0);
@@ -124,7 +124,12 @@ pub const World = struct {
         return out;
     }
     pub fn goal(w: *World, text: []const u8) !T {
-        const pos: usize = @intFromBool(text[0] == '-');
+        const condition: ty.Constness = switch (text[0]) {
+            '+' => .const_,
+            '?' => .maybe,
+            else => .not,
+        };
+        const pos: usize = @intFromBool(text[0] == '-' or condition != .not);
         const c = text[pos];
         var src = text[pos + 1 ..];
         if (src[0] == ' ') src = src[1..];
@@ -141,7 +146,7 @@ pub const World = struct {
         }
         const first = ty.Arg.of(.ty, try w.read(&src));
         const args = if (src.len == 0) try w.ts.list(&.{first}) else try w.ts.list(&.{ first, .of(.ty, try w.parse(src)) });
-        return w.ts.make(.{ .is_trait = .{ .regions = regions, .trait = id(c), .args = args, .polarity = if (pos == 1) .negative else .positive, .constness = .not } });
+        return w.ts.make(.{ .is_trait = .{ .regions = regions, .trait = id(c), .args = args, .polarity = if (text[0] == '-') .negative else .positive, .constness = condition } });
     }
     pub fn lang(w: *World, comptime l: q.LangItem) ?Def {
         for (&w.rows, 0..) |*r, i| if (r.lang == l) return id(@intCast(i));
@@ -247,6 +252,10 @@ test "rust.types trait rules, projections, objects, higher ranked calls and recu
     var w = World.init(a, ts);
     defer w.deinit();
     try w.setup();
+    w.rows['M'].lang = .drop;
+    try w.add("Mb");
+    try w.add("+Mi");
+    try w.add("+K0 ?D0");
     var cache: root.Cache = .{};
     var table = infer.Table.init(a, ts);
     defer table.deinit();
@@ -293,6 +302,11 @@ test "rust.types trait rules, projections, objects, higher ranked calls and recu
             .yes = "Ig Ep Rcu Hjtx Qhtx Qkt'x =htxy =kt'xy Ulxax Ulyay Clx Llx Vx Vr",
             .no = "Ip Eg Rcx Hhtx Hjty Qhty Qkt'y =htxx =kt'xx Ulxay Ulyax Cli Lli",
         },
+        .{
+            .yes = "Kb Kmb +Kx +Ki +Kmi +Dtx +Dl&b +D*b +Dr",
+            .no = "+Kb +Kmb +Dtb +Dlb +Dmb +Db",
+        },
+        .{ .env = "?D0", .yes = "?K0 ?Dm0 K0", .no = "+K0 +Dm0" },
         .{ .env = "Z0", .yes = "Z0 Y0 X0" },
         .{ .env = "I0", .yes = "I0 Im0 J0 Jm0 @00" },
         .{ .env = "J0", .yes = "I%0" },
@@ -315,7 +329,7 @@ test "rust.types trait rules, projections, objects, higher ranked calls and recu
             }
         }
     }
-    try std.testing.expectEqual(270, count);
+    try std.testing.expectEqual(290, count);
 }
 
 // zig build test -Doptimize=ReleaseFast -Dfilter='rust.types adapter'
