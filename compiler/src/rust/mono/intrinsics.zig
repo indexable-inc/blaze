@@ -282,7 +282,7 @@ pub const Rewrite = struct {
 
     const columns = .{ .{ "locals", "locals" }, .{ "statements", "statements" }, .{ "origins", "statement_origins" }, .{ "projections", "projections" }, .{ "operands", "operands" } };
 
-    fn start(r: *Rewrite) !void {
+    pub fn start(r: *Rewrite) !void {
         if (r.started) return;
         r.started = true;
         inline for (columns) |c| try @field(r, c[0]).appendSlice(r.a, @field(r.b, c[1]));

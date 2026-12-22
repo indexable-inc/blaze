@@ -232,18 +232,14 @@ pub const Dispatch = struct {
         return keys;
     }
 
-    pub fn cast(self: *Dispatch, queue: anytype, body: g.Body, cast_value: @FieldType(g.Rvalue, "cast"), depth: u32) anyerror!void {
+    /// Makes the vtable that this cast of a pointer needs. Tells whether it needs one.
+    pub fn cast(self: *Dispatch, queue: anytype, pointers: [2]T, depth: u32) anyerror!bool {
         const ts = queue.ts;
         const places = @import("../code/places.zig");
-        const object = try places.pointee(ts, cast_value.ty);
-        if (ts.tag(object) != .dynamic) return;
-        const pointer = switch (cast_value.value) {
-            .constant => |k| k.ty,
-            .copy, .move => |p| if (p.path.len == 0) body.locals[@backingInt(p.local)].ty else return error.GapProjectedUnsize,
-        };
-        const source = try places.pointee(ts, pointer);
+        const source, const object = try @import("../code/slices.zig").tails(ts, &queue.records, try places.pointee(ts, pointers[0]), try places.pointee(ts, pointers[1]));
+        if (ts.tag(object) != .dynamic) return false;
         if (ts.tag(source) == .dynamic) return error.GapObjectUpcast;
-        if (self.vtables.tables.contains(.{ .interface = object, .source = source })) return;
+        if (self.vtables.tables.contains(.{ .interface = object, .source = source })) return true;
         const keys = try self.interface(queue, object);
         const entries = try queue.a.alloc(T, keys.len);
         for (keys, entries) |key, *entry| {
@@ -262,6 +258,7 @@ pub const Dispatch = struct {
         const module = &queue.out.module;
         try module.functions.resize(queue.a, queue.jobs.items.len);
         try self.vtables.bind(queue.a, ts, module, &queue.ids, source, object, keys, entries);
+        return true;
     }
 };
 

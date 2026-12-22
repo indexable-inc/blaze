@@ -25,6 +25,7 @@ const fold = types.fold;
 const Body = cfg.Body;
 const adapters = @import("dispatch.zig");
 const intrinsics = @import("intrinsics.zig");
+const coerce = @import("coerce.zig");
 const calls = code.calls;
 const unrolling = @import("expand.zig");
 const places = @import("../code/places.zig");
@@ -585,17 +586,15 @@ pub const Queue = struct {
             }
             if (r != .cast or r.cast.kind != .unsize) continue;
             const old = body.statements[i].assign.value.cast;
-            const from = switch (old.value) {
-                .constant => |k| k.ty,
-                .copy, .move => |p| body.locals[@backingInt(p.local)].ty,
-            };
+            const from = try cfg.operandType(self.ts, body.locals, body.projections, old.value);
             // The vtable would hold T's impl: a represented type no longer names its witness.
             const seen = try self.concrete(from, args);
-            if (self.ts.tag(try places.pointee(self.ts, r.cast.ty)) == .dynamic and seen != try witness.represent(self.ts, seen)) return error.GapWitnessObject;
-            try self.dispatch.cast(self, g, r.cast, depth);
+            const plain = try witness.represent(self.ts, seen);
+            if (try self.dispatch.cast(self, try coerce.pointers(self, plain, r.cast.ty), depth) and seen != plain) return error.GapWitnessObject;
         };
         var rewrite: intrinsics.Rewrite = .{ .a = self.scratch, .ts = self.ts, .b = &g, .blocks = blocks };
         for (blocks, 0..) |*block, i| {
+            try coerce.expand(&rewrite, self, block);
             if (block.terminator != .call) continue;
             const rule = try self.dispatch.rule(self, block.terminator.call.callee) orelse continue;
             if (rule == .symbol) continue;
