@@ -1,6 +1,7 @@
 //! zig build ladder -- --rung=names <package|directory of packages>...
 //! Pass the directory containing top5000.tsv to plan each root offline in download order.
 //! --names-root=<dir> permits sibling modules confined to a shared source tree.
+//! Append the corpus after library packages to share their declared preludes.
 //! With that flag, path dependencies between the supplied packages are built
 //! first, sharing symbols. All other dependency edges remain explicit gaps.
 //! The rate includes reading the crate. Discovery and clustering stay off
@@ -207,14 +208,14 @@ const Session = struct {
         return if (g.crates[i]) |*crate| crate else null;
     }
 
-    fn runOrdered(a: A, io: Io, packages: []const Package, results: []Result) !void {
+    fn runOrdered(a: A, io: Io, packages: []const Package, results: []Result, syms: *names.Symbols) ![]?names.Crate {
         if (packages.len > 2048) return error.TooManyCrates;
         var g: Session = .{
             .a = a,
             .io = io,
             .packages = packages,
             .results = results,
-            .symbols = try newSymbols(a),
+            .symbols = syms,
             .crates = try a.alloc(?names.Crate, packages.len),
             .defaults = try a.alloc(bool, packages.len),
             .seen = try a.alloc(bool, packages.len),
@@ -223,6 +224,7 @@ const Session = struct {
         @memset(g.seen, false);
         for (packages, 0..) |pkg, i| try g.indices.put(a, pkg.root, i);
         for (0..packages.len) |i| _ = g.visit(i);
+        return g.crates;
     }
 };
 
@@ -230,12 +232,14 @@ const Lane = struct {
     scratch: std.heap.ArenaAllocator,
     keep: std.heap.ArenaAllocator,
     cache: ?graph.Cache = null,
+    libraries: []const *const names.Crate = &.{},
+    unlocked: bool = false,
 
     fn planned(l: *Lane, pkg: Package, r: *Result) !void {
         const a = l.scratch.allocator();
         const keep = l.keep.allocator();
         const cache = &l.cache.?;
-        const units = try graph.plan(a, cache, pkg.root, .{});
+        const units = try graph.plan(a, cache, pkg.root, .{ .use_lock = !l.unlocked });
         const root = for (units, 0..) |u, i| {
             if (std.mem.eql(u8, u.package.dir, pkg.root) and u.target.kind == .lib) break i;
         } else return error.MissingLibraryTarget;
@@ -253,7 +257,7 @@ const Lane = struct {
         }
         const crates = try a.alloc(?names.Crate, need.len);
         @memset(crates, null);
-        const symbols = try newSymbols(a);
+        const symbols = if (l.libraries.len == 0) try newSymbols(a) else l.libraries[0].symbols;
         const previous = current;
         defer current = previous;
         current = .{ .io = cache.io, .base = pkg.base };
@@ -270,7 +274,7 @@ const Lane = struct {
             const env = try a.alloc(@import("../rust/names/builtin.zig").Env, u.env.len);
             for (env, u.env) |*out, v| out.* = .{ .key = v.name, .value = v.value };
             const start = now();
-            crates[i] = try names.build(a, .{ .id = @fromBackingInt(@as(u32, @intCast(i))), .symbols = symbols, .file = u.root, .read = Reader.read, .edition = u.edition, .cfg = set, .deps = deps.items, .env = env, .name = u.crate_name });
+            crates[i] = try names.build(a, .{ .id = @fromBackingInt(@as(u32, @intCast(i + l.libraries.len))), .symbols = symbols, .libraries = l.libraries, .file = u.root, .read = Reader.read, .edition = u.edition, .cfg = set, .deps = deps.items, .env = env, .name = u.crate_name });
             if (i != root) continue;
             r.ns = now() - start;
             const c = &crates[i].?;
@@ -321,11 +325,11 @@ const Cluster = struct {
     }
 };
 
-pub fn run(a: A, io: Io, roots: []const []const u8, top: usize, names_root: ?[]const u8, jobs: u32, w: *Io.Writer) !u8 {
+pub fn run(a: A, io: Io, roots: []const []const u8, top: usize, names_root: ?[]const u8, jobs: u32, unlocked: bool, w: *Io.Writer) !u8 {
     var packages: std.ArrayList(Package) = .empty;
     var corpus: ?[]const u8 = null;
-    if (roots.len == 1 and names_root == null) {
-        const dir = try Io.Dir.cwd().realPathFileAlloc(io, roots[0], a);
+    if (roots.len == 1 or names_root != null) {
+        const dir = try Io.Dir.cwd().realPathFileAlloc(io, roots[roots.len - 1], a);
         const tsv = try path.join(a, &.{ dir, "top5000.tsv" });
         if (try hasFile(io, tsv)) {
             corpus = dir;
@@ -346,18 +350,41 @@ pub fn run(a: A, io: Io, roots: []const []const u8, top: usize, names_root: ?[]c
     };
     if (packages.items.len == 0) return error.EmptyCorpus;
 
+    var lib_packages: std.ArrayList(Package) = .empty;
+    const syms = try a.create(names.Symbols);
+    try syms.init(std.heap.smp_allocator);
+    defer syms.deinit();
+    var libraries: std.ArrayList(*const names.Crate) = .empty;
+    const ordered = names_root != null and corpus == null;
     if (names_root) |root| {
+        if (corpus != null) for (roots[0 .. roots.len - 1]) |dir| {
+            try collect(a, io, dir, &lib_packages);
+        };
         const reader: Reader = .{ .io = io, .base = try Io.Dir.cwd().realPathFileAlloc(io, root, a) };
-        for (packages.items) |*pkg| {
+        for (if (ordered) packages.items else lib_packages.items) |*pkg| {
             if (!reader.contains(pkg.root) and !std.mem.eql(u8, reader.base, pkg.root)) return error.OutsideSourceRoot;
             pkg.base = reader.base;
+        }
+        if (lib_packages.items.len != 0) {
+            const lib_results = try a.alloc(Result, lib_packages.items.len);
+            const libs = try Session.runOrdered(a, io, lib_packages.items, lib_results, syms);
+            var faults: usize = 0;
+            for (libs, lib_results) |*lib, r| {
+                if (r.failed) |err| return err;
+                const c = if (lib.*) |*crate| crate else return error.LibraryNotLoaded;
+                faults += c.faults().len;
+                try libraries.append(a, c);
+            }
+            try w.print("prelude inputs: {d} libraries with {d} faults outside root counts\n", .{ libs.len, faults });
         }
     }
     const lease = try pool.acquirePool(io, jobs);
     defer lease.release();
-    const lanes = try a.alloc(Lane, if (names_root != null) 1 else lease.pool.threadCount());
+    const lanes = try a.alloc(Lane, if (ordered) 1 else lease.pool.threadCount());
     for (lanes) |*lane| lane.* = .{ .scratch = .init(std.heap.smp_allocator), .keep = .init(std.heap.smp_allocator) };
     if (corpus) |dir| for (lanes) |*lane| {
+        lane.unlocked = unlocked;
+        lane.libraries = libraries.items;
         lane.cache = .{ .a = lane.keep.allocator(), .io = io, .src_dir = packages.items[0].base, .index_dir = try path.join(a, &.{ dir, "index" }) };
     };
     defer for (lanes) |*lane| {
@@ -367,7 +394,9 @@ pub fn run(a: A, io: Io, roots: []const []const u8, top: usize, names_root: ?[]c
     const results = try a.alloc(Result, packages.items.len);
     const batch: Batch = .{ .io = io, .packages = packages.items, .results = results, .lanes = lanes };
     const start = now();
-    if (names_root != null) try Session.runOrdered(lanes[0].scratch.allocator(), io, packages.items, results) else lease.pool.parallelForSteal(results.len, &batch, Batch.work);
+    if (ordered) {
+        _ = try Session.runOrdered(lanes[0].scratch.allocator(), io, packages.items, results, syms);
+    } else lease.pool.parallelForSteal(results.len, &batch, Batch.work);
     const elapsed = now() - start;
 
     var clusters: std.StringArrayHashMapUnmanaged(Cluster) = .empty;
@@ -440,7 +469,7 @@ test "rust.names ladder groups inputs missing workspace configuration" {
     const a = arena.allocator();
     var out = Io.Writer.Allocating.init(a);
     const base = try tmp.dir.realPathFileAlloc(t.io, ".", a);
-    try t.expectEqual(1, try run(a, t.io, &.{base}, 5, null, 1, &out.writer));
+    try t.expectEqual(1, try run(a, t.io, &.{base}, 5, null, 1, false, &out.writer));
     try t.expect(std.mem.startsWith(u8, out.written(), "names: 0/2 crates"));
     try t.expect(std.mem.indexOf(u8, out.written(), "2 sole, 2 crates, 2 faults: WorkspaceEdition") != null);
     try t.expect(std.mem.endsWith(u8, out.written(), "a\n"));

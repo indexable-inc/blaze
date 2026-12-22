@@ -19,6 +19,9 @@ pub const Attrs = struct {
     path: ?Str = null,
     lang: ?ids.Symbol = null,
     diagnostic: ?ids.Symbol = null,
+    no_std: bool = false,
+    no_core: bool = false,
+    no_implicit_prelude: bool = false,
     prelude_import: bool = false,
     macro_use: bool = false,
     macro_export: bool = false,
@@ -171,6 +174,9 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, at: Place, out: *Attrs) !void {
         }
         return;
     }
+    if (eq(name, "no_std")) out.no_std = true;
+    if (eq(name, "no_core")) out.no_core = true;
+    if (eq(name, "no_implicit_prelude")) out.no_implicit_prelude = true;
     if (eq(name, "prelude_import")) {
         out.prelude_import = true;
         return;

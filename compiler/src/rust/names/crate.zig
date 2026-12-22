@@ -35,6 +35,7 @@ pub const Options = struct {
     edition: ids.Edition,
     deps: []const Dependency = &.{},
     prelude: ?Def = null,
+    libraries: []const *const Crate = &.{},
     cfg: @import("cfg.zig").Set = .{},
     env: []const builtin.Env = &.{},
     outputs: []const Proc = &.{},
@@ -223,7 +224,7 @@ pub const Crate = struct {
         }
         if (!global and scope_id == c.scope(owner)) {
             if (first orelse c.candidate(owner, seg[0], if (seg.len > 1) .types else ns)) |r| {
-                if (seg.len == 1 or r != .def or !c.table.modules.contains(r.def)) return .{ .res = r, .unresolved = @intCast(seg.len - 1) };
+                if (seg.len == 1 or r != .def or !c.table.isModule(r.def)) return .{ .res = r, .unresolved = @intCast(seg.len - 1) };
             }
         }
         if (c.table.resolve(scope_id, ns, seg, global)) |r| return r;
@@ -305,7 +306,7 @@ pub fn build(a: A, o: Options) !Crate {
         try c.foreign.put(a, other.options.id, other);
         var it = other.foreign.iterator();
         while (it.next()) |e| try c.foreign.put(a, e.key_ptr.*, e.value_ptr.*);
-        try c.table.copyPublic(&other.table);
+        try c.table.borrow(&other.table);
         try c.table.external(try c.intern(dep.name), other.table.root);
     }
     for (o.outputs) |out| try c.provided.put(a, out.call, out.tokens);
@@ -316,7 +317,27 @@ pub fn build(a: A, o: Options) !Crate {
     const node = c.ast(p.buffer).as(.root, p.node);
     const m = try attrs_mod.read(&c, p, node.attrs);
     _ = try c.add(.{ .parent = Def.none, .kind = .module, .name = try c.intern(o.name), .vis = .public, .place = p }, m orelse .{});
-    if (m != null) try @import("collect.zig").run(&c, p, node.items);
+    if (m) |flags| {
+        if (!flags.no_core and !flags.no_implicit_prelude) for (o.libraries) |lib| {
+            const meta = lib.metadata.items[0];
+            if (flags.no_std and !meta.no_core) continue;
+            if (lib.symbols != o.symbols or lib.options.id == o.id) return error.InvalidDependency;
+            try c.foreign.put(a, lib.options.id, lib);
+            var it = lib.foreign.iterator();
+            while (it.next()) |e| try c.foreign.put(a, e.key_ptr.*, e.value_ptr.*);
+            try c.table.borrow(&lib.table);
+            if (meta.no_core or lib.table.prelude != null) try c.table.external(lib.row(lib.table.root).name, lib.table.root);
+            if (lib.table.prelude) |prelude| {
+                const parent = lib.row(prelude).parent;
+                const edition = try c.intern(try std.mem.concat(a, u8, &.{ "rust_", o.edition.name() }));
+                if (lib.lookup(parent, .types, edition)) |r| {
+                    c.table.prelude = r.def;
+                    c.table.macro_prelude = lib.table.root;
+                } else try c.fault(p, .gap, "edition prelude");
+            }
+        };
+        try @import("collect.zig").run(&c, p, node.items);
+    }
     try c.finish();
     return c;
 }

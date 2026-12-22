@@ -80,6 +80,8 @@ pub const Table = struct {
     super_kw: Symbol,
     underscore: Symbol,
     prelude: ?Def = null,
+    macro_prelude: ?Def = null,
+    dependencies: Map(ids.Crate, *const Table) = .empty,
     faults: List(defs.Fault) = .empty,
     modules: Map(Def, Module) = .empty,
     externs: Map(Symbol, Def) = .empty,
@@ -117,26 +119,25 @@ pub const Table = struct {
         return entry.value_ptr;
     }
 
-    pub fn names(t: *const Table, scope: Def) []const Key {
-        return if (t.modules.get(scope)) |m| m.keys.items else &.{};
+    fn home(t: *const Table, scope: Def) *const Table {
+        return if (scope.owner() == t.root.owner()) t else t.dependencies.get(scope.owner()) orelse t;
     }
-
-    pub fn copyPublic(t: *Table, other: *const Table) !void {
-        var it = other.modules.iterator();
-        while (it.next()) |pair| {
-            const scope = pair.key_ptr.*;
-            if (t.names(scope).len != 0) continue;
-            try t.module(scope, pair.value_ptr.parent);
-            for (pair.value_ptr.keys.items) |key| {
-                const res = other.lookup(scope, key.ns, key.name) orelse continue;
-                try t.define(scope, key.ns, key.name, res.def, .public);
-            }
-        }
+    pub fn isModule(t: *const Table, scope: Def) bool {
+        return t.home(scope).modules.contains(scope);
+    }
+    pub fn names(t: *const Table, scope: Def) []const Key {
+        return if (t.home(scope).modules.get(scope)) |m| m.keys.items else &.{};
+    }
+    // Only the current crate changes. Imported tables require no subscriptions.
+    pub fn borrow(t: *Table, other: *const Table) !void {
+        try t.dependencies.put(t.a, other.root.owner(), other);
+        var it = other.dependencies.iterator();
+        while (it.next()) |e| try t.dependencies.put(t.a, e.key_ptr.*, e.value_ptr.*);
     }
 
     pub fn external(t: *Table, name: Symbol, def: Def) !void {
         try t.externs.put(t.a, name, def);
-        _ = try t.ensureModule(def);
+
         try t.changed(.{ .scope = .none, .name = name, .ns = .types });
     }
 
@@ -241,6 +242,11 @@ pub const Table = struct {
     }
 
     fn read(t: *const Table, key: Key, subscriber: ?u32) A.Error!?Binding {
+        if (key.scope != Def.none and key.scope.owner() != t.root.owner()) {
+            const b = (t.home(key.scope).slots.get(key) orelse return null).winner orelse return null;
+            if (b.vis != .public) return .{ .def = b.def, .vis = b.vis, .problem = .private };
+            return b;
+        }
         if (subscriber) |id| {
             // Only the mutable solver supplies a subscription.
             const table = @constCast(t);
@@ -290,17 +296,21 @@ pub const Table = struct {
                 key.scope = t.prelude.?;
                 result = try t.read(key, null);
             }
+            if (result == null and lexical and i == 0 and ns == .macros and t.macro_prelude != null and q.use == null) {
+                key.scope = t.macro_prelude.?;
+                result = try t.read(key, null);
+            }
             found = result orelse return .{};
             if (found.problem) |issue| return .{ .problem = issue };
             if (!t.visible(found.vis, q.scope)) return .{ .problem = .private };
             scope = found.def;
-            if (i + 1 < q.path.len and !t.modules.contains(scope)) return .{ .binding = found, .rest = @intCast(q.path.len - i - 1) };
+            if (i + 1 < q.path.len and !t.isModule(scope)) return .{ .binding = found, .rest = @intCast(q.path.len - i - 1) };
         }
         return .{ .binding = found };
     }
 
     pub fn lookup(t: *const Table, scope: Def, ns: Ns, name: Symbol) ?defs.Res {
-        const slot = t.slots.get(.{ .scope = scope, .ns = ns, .name = name }) orelse return null;
+        const slot = t.home(scope).slots.get(.{ .scope = scope, .ns = ns, .name = name }) orelse return null;
         const b = slot.winner orelse return null;
         if (b.problem != null or b.vis != .public) return null;
         return .{ .def = b.def };
@@ -329,7 +339,7 @@ pub const Table = struct {
         const pending = t.uses.items[id];
         if (pending.source != key.scope) return;
         const u = pending.use;
-        const b = t.slots.get(key).?.winner;
+        const b = t.home(key.scope).slots.get(key).?.winner;
         var binding: ?Binding = null;
         if (b) |v| {
             if (t.visible(v.vis, u.scope)) {
@@ -359,7 +369,7 @@ pub const Table = struct {
             if (a.binding) |b| {
                 if (a.rest == 0) {
                     if (u.glob) {
-                        if (t.modules.contains(b.def) and b.def != u.scope) p.resolved = b.def;
+                        if (t.isModule(b.def) and b.def != u.scope) p.resolved = b.def;
                     } else {
                         if (p.resolved == null) p.resolved = b.def;
                         imported_binding = .{ .def = b.def, .vis = u.vis };
@@ -379,7 +389,7 @@ pub const Table = struct {
             }
             p.source = p.resolved;
             if (p.source) |src| {
-                try t.modules.getPtr(src).?.globs.append(t.a, id);
+                if (src.owner() == t.root.owner()) try t.modules.getPtr(src).?.globs.append(t.a, id);
                 for (t.names(src)) |key| try t.spread(id, key);
             }
         }
@@ -485,7 +495,7 @@ test "rust.names imports wake late aliases, retract shadowed globs and preserve 
     const dep = try Def.init(@fromBackingInt(2), 0);
     var consumer = try Table.init(a, s, dep, .rust2024);
     try consumer.external(alias, root);
-    try consumer.copyPublic(&t);
+    try consumer.borrow(&t);
     try testing.expectEqual(y, consumer.resolve(dep, .values, &.{ alias, item }, true).?.res.def);
     consumer.prelude = root;
     try testing.expectEqual(x, consumer.resolve(dep, .types, &.{item}, false).?.res.def);
