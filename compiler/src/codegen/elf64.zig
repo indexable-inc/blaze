@@ -483,7 +483,7 @@ test "rust.code ELF allocated sections cover executable and dynamic loader paylo
     defer arena.deinit();
     const a = arena.allocator();
     var product: mono.Product = .{};
-    try mono.single(a, prefix ++ "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32 { 37 }", null, &product);
+    try @import("../rust/compile.zig").single(a, prefix ++ "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32 { 37 }", null, &product);
     var compiled = try x86_64.compileModule(a, &product.module, .native);
     const plain = try emitExecutable(a, &compiled, 0);
     const info = try validateElf64(plain);
@@ -516,7 +516,7 @@ test "rust.code Linux x86 entry passes the compiled return value to exit_group" 
         defer arena.deinit();
         const a = arena.allocator();
         var product: mono.Product = .{};
-        try mono.single(a, try std.mem.concat(a, u8, &.{ prefix, row[0], entry }), null, &product);
+        try @import("../rust/compile.zig").single(a, try std.mem.concat(a, u8, &.{ prefix, row[0], entry }), null, &product);
         const compiled = try x86_64.compileModule(a, &product.module, .native);
         const bytes = try emitExecutable(a, &compiled, 0);
         const info = try validateElf64(bytes);

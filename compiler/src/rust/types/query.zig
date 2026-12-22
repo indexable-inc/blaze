@@ -338,3 +338,12 @@ pub const LangItem = enum {
     blaze_variant_of,
     blaze_variant_representing_type,
 };
+
+/// What evaluating a constant in a type gives.
+pub const Answer = union(enum) {
+    value: ty.Term,
+    /// The body needs a parameter that has no argument yet.
+    open,
+    cycle,
+    fault: @import("../state.zig").Reason,
+};

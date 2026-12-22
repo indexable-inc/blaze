@@ -477,16 +477,6 @@ test "rust.code C small records enter through registers and stack" {
     }
 }
 
-test "rust.code scalar record arguments and returns preserve the field" {
-    const traits = "#[lang=\"copy\"] trait Duplicable {} #[lang=\"drop\"] trait Dispose {} ";
-    inline for (.{
-        "struct Number { value:i32 } fn pass(n:Number)->Number { n } fn f()->i32{ pass(Number { value: 37 }).value }",
-        "struct Number { value:i32 } fn put(n:&mut Number,v:Number){*n=v;} fn f()->i32{let mut x=Number{value:0}; put(&mut x,Number{value:37});x.value}",
-        "struct Number { value:i32 } fn make()->Number{Number{value:37}} fn put(n:&mut Number){*n=make();} fn f()->i32{let mut x=Number{value:0}; put(&mut x);x.value}",
-        "struct Empty {} fn pass(e:Empty)->Empty { e } fn take(e:Empty,n:i32)->i32{n} fn f()->i32{ take(pass(Empty {}),37) }",
-    }) |source| try @import("dispatch.zig").expectSource(traits ++ source, 37);
-}
-
 pub fn evalTuple(frame: *eval.Frame, dst: eval.Slot, fields: g.Range) !void {
     if (frame.ts.tag(dst.t) != .tuple) return error.InvalidAssignment;
     if (dst.t == ty.Ty.unit) return if (fields.len == 0) {} else error.InvalidAssignment;

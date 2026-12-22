@@ -294,9 +294,10 @@ pub const Module = struct {
         return offset;
     }
 
-    /// The bytes of `header`, then the entries. Returns where the header starts, on eight bytes.
+    /// The bytes of `header`, then the entries. Returns where they start: on eight bytes with a header.
     pub fn addVtable(self: *Module, allocator: Allocator, header: []const u8, callees: []const FnId) !u32 {
-        const at = std.mem.alignForward(usize, self.rodata.items.len, 8);
+        const alignment: u32 = if (header.len == 0) 4 else 8;
+        const at = std.mem.alignForward(usize, self.rodata.items.len, alignment);
         const start = std.mem.alignForward(usize, at + header.len, 4);
         if (start > NONE or callees.len > (NONE - start) / 4) return error.RodataTooLarge;
         const end = start + callees.len * 4;
@@ -305,7 +306,7 @@ pub const Module = struct {
         try self.rodata.resize(allocator, end);
         @memset(self.rodata.items[old_len..], 0);
         @memcpy(self.rodata.items[at..][0..header.len], header);
-        self.rodata_alignment = @max(self.rodata_alignment, 8);
+        self.rodata_alignment = @max(self.rodata_alignment, alignment);
         for (callees, 0..) |callee, i| {
             self.vtable_entries.appendAssumeCapacity(.{
                 .rodata_offset = @intCast(start + i * 4),

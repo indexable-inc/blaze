@@ -2,9 +2,10 @@
 //! A record holds the address of its file name, so it is an initialized global.
 const std = @import("std");
 const IdMap = @import("../map.zig").Map;
-const rust = @import("../mod.zig");
-const constants = rust.code.constants;
-const Def = rust.ids.Def;
+const code = @import("../code/lower.zig");
+const ids = @import("../ids.zig");
+const g = @import("../flow/graph.zig");
+const constants = code.constants;
 const S = []const u8;
 
 const ImageId = constants.ImageId;
@@ -15,13 +16,13 @@ pub const Locations = struct {
     files: std.StringHashMapUnmanaged(ImageId) = .empty,
     made: IdMap(Key, ImageId) = .empty,
     /// Offsets of line starts, by crate and buffer.
-    lines: IdMap(struct { u32, rust.ids.Buffer }, []const u32) = .empty,
+    lines: IdMap(struct { u32, ids.Buffer }, []const u32) = .empty,
     offsets: ?[3]u32 = null,
 
     /// Tells lowering what each block of a prepared body reports.
-    pub fn body(self: *Locations, queue: anytype, b: *const rust.graph.Body, opts: rust.code.calls.Options) !void {
+    pub fn body(self: *Locations, queue: anytype, b: *const g.Body, opts: code.calls.Options) !void {
         for (b.blocks, 0..) |block, i| {
-            if (!try rust.code.calls.needsLocation(queue.ts, b, opts, @fromBackingInt(@intCast(i)))) continue;
+            if (!try code.calls.needsLocation(queue.ts, b, opts, @fromBackingInt(@intCast(i)))) continue;
             try self.at(queue, .{ .crate = b.owner.crate, .origin = block.origin });
         }
     }
@@ -43,7 +44,7 @@ pub const Locations = struct {
         try queue.pool.locate(site, try self.record(queue, home.options.printed, found.file, where.line, where.column));
     }
 
-    fn record(self: *Locations, queue: anytype, printed: ?rust.names.Printed, file: S, line: u32, column: u32) !ImageId {
+    fn record(self: *Locations, queue: anytype, printed: ?@import("../names/crate.zig").Printed, file: S, line: u32, column: u32) !ImageId {
         const name = self.files.get(file) orelse blk: {
             // The library may read the byte after the name, so it is there. The length leaves it out.
             const held = try queue.pool.plain(try std.mem.concat(queue.scratch, u8, &.{ if (printed) |p| try p.file(queue.scratch, file) else file, "\x00" }), 1);

@@ -1,5 +1,6 @@
 const std = @import("std");
 const rust = @import("../mod.zig");
+const audit = @import("../flow/drops/audit.zig");
 const mono = rust.mono;
 
 const header = mono.reduced[0..std.mem.indexOf(u8, mono.reduced, "pub const fn identity").?] ++
@@ -207,7 +208,7 @@ fn run(table: []const Case, comptime generic: bool) !void {
         defer source = null;
         var out: mono.Product = .{};
         const actual = if (generic) blk: {
-            break :blk if (mono.single(a, source.?, null, &out)) null else |err| if (err == error.FlowFault) out.fault.? else @errorName(err);
+            break :blk if (rust.compile.single(a, source.?, null, &out)) null else |err| if (err == error.FlowFault) out.fault.? else @errorName(err);
         } else blk: {
             var session = try rust.session.Session.init(a, &.{});
             const c = try session.add(.{ .id = @fromBackingInt(0), .symbols = session.symbols, .edition = .rust2024, .name = "entry", .file = "entry.rs", .read = read });
@@ -229,6 +230,7 @@ test "rust.ext_effects drop_with takes the only binding that provides its contex
     for (&table) |*case| case[1] = try std.mem.concat(std.testing.allocator, u8, &.{ contexts, case[1] });
     defer for (table) |case| std.testing.allocator.free(case[1]);
     try run(&table, false);
+    try audit.expect(.{ .drop_with = 12 });
 }
 test "rust.ext_effects drop_with ends each value once, in reverse order" {
     for (orders) |case| {
@@ -237,12 +239,13 @@ test "rust.ext_effects drop_with ends each value once, in reverse order" {
         const a = arena.allocator();
         var out: mono.Product = .{};
         errdefer std.debug.print("{s}\n{s}\n fault {?s}\n", .{ case[1], case[2], out.fault });
-        try mono.single(a, try std.mem.concat(a, u8, &.{ header, contexts, case[1], "\n", entry, "{ ", case[2], " }" }), null, &out);
+        try rust.compile.single(a, try std.mem.concat(a, u8, &.{ header, contexts, case[1], "\n", entry, "{ ", case[2], " }" }), null, &out);
         var code = try @import("../code/native_test.zig").publish(a, &out.module);
         defer code.deinit();
         const main = try code.getFn(*const fn () callconv(.c) i32, out.entry);
         try std.testing.expectEqual(case[0], main());
     }
+    try audit.expect(.{ .drop_with = 11 });
 }
 test "rust.ext_effects linear obligations are judged in each instance" {
     try run(&instances, true);

@@ -1,43 +1,11 @@
 //! The graph knows package and target facts. The executor owns tools, paths and completed scripts.
 const std = @import("std");
 const m = @import("../package/model.zig");
-const cfg = @import("../package/cfg.zig");
+const units = @import("../package/units.zig");
+const Source = @import("../package/environment.zig").Source;
+const variable = @import("../package/environment.zig").variable;
 const S = m.S;
 const A = std.mem.Allocator;
-const Env = std.ArrayList(m.Env);
-
-fn variable(a: A, comptime prefix: S, name: S) !S {
-    const key = try std.fmt.allocPrint(a, prefix ++ "{s}", .{name});
-    for (key[prefix.len..]) |*c| c.* = if (c.* == '-') '_' else std.ascii.toUpper(c.*);
-    return key;
-}
-
-pub fn planned(a: A, n: m.Node, opts: m.Options) ![]const m.Env {
-    const target = if (n.host) opts.host else opts.target;
-    var out: Env = .empty;
-    try out.appendSlice(a, n.pkg.env);
-    try out.append(a, .{ .name = "HOST", .value = opts.host });
-    try out.append(a, .{ .name = "TARGET", .value = target });
-    if (n.pkg.links) |links| try out.append(a, .{ .name = "CARGO_MANIFEST_LINKS", .value = links });
-    for (n.features) |feature| try out.append(a, .{ .name = try variable(a, "CARGO_FEATURE_", feature), .value = "1" });
-    if (n.features.len != 0) try out.append(a, .{ .name = "CARGO_CFG_FEATURE", .value = try std.mem.join(a, ",", n.features) });
-    var values: std.StringArrayHashMapUnmanaged(std.ArrayList(u8)) = .empty;
-    for (try cfg.flags(target)) |flag| {
-        const end = std.mem.findScalar(u8, flag, '=') orelse flag.len;
-        const key = flag[0..end];
-        if (std.mem.eql(u8, key, "debug_assertions") or std.mem.eql(u8, key, "test")) continue;
-        const slot = try values.getOrPut(a, key);
-        if (!slot.found_existing) slot.value_ptr.* = .empty;
-        if (end < flag.len) {
-            if (slot.value_ptr.items.len > 0) try slot.value_ptr.append(a, ',');
-            try slot.value_ptr.appendSlice(a, std.mem.trim(u8, flag[end + 1 ..], "\""));
-        }
-    }
-    for (values.keys(), values.values()) |key, value| try out.append(a, .{ .name = try variable(a, "CARGO_CFG_", key), .value = value.items });
-    return out.items;
-}
-
-pub const Source = struct { links: S, script: usize };
 
 /// What the compiler probe needs to check source: the pinned library and the
 /// recorded output of each library script, named by unit number.
@@ -127,4 +95,81 @@ pub fn complete(a: A, base: []const m.Env, r: Runtime, sources: []const Source, 
     const result = try a.alloc(m.Env, vars.table.count());
     for (result, vars.table.keys(), vars.table.values()) |*entry, name, value| entry.* = .{ .name = name, .value = value };
     return result;
+}
+
+pub fn ofScript(a: A, unit: units.Unit, r: Runtime, metadata_by_unit: []const ?[]const m.Env) ![]const m.Env {
+    if (unit.target.kind != .build) return error.ExpectedBuildScript;
+    return complete(a, unit.run_env, r, unit.metadata_sources, metadata_by_unit);
+}
+
+test "rust.host script environment carries direct links across a target edge" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const targets = [_]m.Target{
+        .{ .kind = .build, .name = "build", .path = "build.rs" },
+        .{ .kind = .lib, .name = "lib", .path = "src/lib.rs" },
+    };
+    const nodes = [_]m.Node{
+        .{
+            .pkg = .{
+                .name = "app",
+                .version = "1.0.0",
+                .dir = "app",
+                .targets = &targets,
+                .deps = &.{.{ .name = "dep", .package = "dep" }},
+            },
+            .root = true,
+            .host = false,
+            .features = &.{ "a-b", "d" },
+            .edges = &.{.{ .dep = 0, .node = 1 }},
+        },
+        .{
+            .pkg = .{ .name = "dep", .version = "1.0.0", .dir = "dep", .links = "x-y", .targets = &targets },
+            .root = false,
+            .host = false,
+            .features = &.{},
+            .edges = &.{},
+        },
+    };
+    const list = try units.emit(a, &nodes, .{});
+    const dir = if (@import("builtin").os.tag == .windows) "C:\\bin" else "/bin";
+    var runtime = Runtime{
+        .out_dir = dir,
+        .cargo = dir,
+        .rustc_probe = dir,
+        .rustdoc = dir,
+        .jobs = 4,
+        .debug_info = false,
+        .opt_level = .s,
+        .profile = .release,
+        .rustflags = &.{ "-C", "opt-level=s" },
+    };
+    const script = list[2];
+    try std.testing.expectEqual(0, script.dependencies.len);
+    try std.testing.expectError(error.ExpectedBuildScript, ofScript(a, list[3], runtime, &.{}));
+    try std.testing.expectError(error.MissingEffectiveCfg, ofScript(a, script, runtime, &.{}));
+    runtime.effective_cfg = &.{.{ .name = "target_feature", .value = "a,b" }};
+    try std.testing.expectError(error.MissingDependencyMetadata, ofScript(a, script, runtime, &.{null}));
+    const completed = try ofScript(a, script, runtime, &.{&.{.{ .name = "lib-path", .value = "foo" }}});
+    for ([_][2]S{
+        .{ "CARGO_CFG_FEATURE", "a-b,d" },
+        .{ "CARGO_FEATURE_A_B", "1" },
+        .{ "CARGO_CFG_TARGET_FEATURE", "a,b" },
+        .{ "CARGO_ENCODED_RUSTFLAGS", "-C\x1fopt-level=s" },
+        .{ "NUM_JOBS", "4" },
+        .{ "PROFILE", "release" },
+        .{ "DEBUG", "false" },
+        .{ "OPT_LEVEL", "s" },
+        .{ "DEP_X_Y_LIB_PATH", "foo" },
+        .{ "RUSTC", dir },
+    }) |pair| {
+        for (completed) |v| {
+            if (std.mem.eql(u8, v.name, pair[0])) {
+                try std.testing.expectEqualStrings(pair[1], v.value);
+                break;
+            }
+        } else return error.MissingScriptVariable;
+    }
+    try std.testing.expectError(error.InvalidScriptValue, ofScript(a, script, runtime, &.{&.{.{ .name = "data", .value = "bad\x00" }}}));
 }
