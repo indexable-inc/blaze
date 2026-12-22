@@ -157,6 +157,8 @@ test "rust.body method forwarding through fields" {
         .{ kind ++ "fn g<X,Y>(x:&X)-><Y as K>::Q{a(x)}", .mismatched_types },
         .{ qualified ++ "impl m::A for Q {fn f(&self)->u8{self.0.f()}}", null },
         .{ qualified ++ "fn g(x:Q)->u8{x.0.f()}", .no_method },
+        .{ qualified ++ "impl m::A for Q {fn f(&self)->u8{fn inner(x:&P)->u8{x.f()} inner(&self.0)}}", null },
+        .{ qualified ++ "impl Q {fn f(&self)->u8{fn inner(x:&P)->u8{x.f()} inner(&self.0)}}", .no_method },
         .{ "struct P; struct Q(P); trait A{fn f(&self);} impl A for Q{fn f(&self){self.0.f()}}", .no_method },
     };
     var failed = false;
@@ -190,6 +192,10 @@ test "rust.body method forwarding through fields" {
             };
         }
         try t.expect(d != Def.none);
+        // A function of this name inside the last one is the case.
+        for (names.children(d)) |scope| for (names.children(scope)) |item| {
+            if (std.mem.eql(u8, symbols.get(q.name(item)), "inner")) d = item;
+        };
         const b = try rust.body.lower(a, &names, d, symbols);
         var cache: solver.Cache = .{};
         const result = rust.body.checkCached(a, ts, &q, &b, .rust2024, &cache) catch |err| {

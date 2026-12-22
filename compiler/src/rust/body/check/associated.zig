@@ -157,12 +157,13 @@ fn inScope(c: anytype, at: Expr, name: ids.Symbol) ![]const Def {
         set.* = .empty;
         try set.ensureTotalCapacity(c.a, @intCast(traits.len));
         for (traits) |tr| set.putAssumeCapacity(tr, {});
-        // An impl brings its trait into method scope even when
-        // the header names it through a qualified path.
-        if (c.q.parent(c.b.owner)) |owner| {
-            if (c.q.kind(owner) == .impl) {
-                if ((try c.q.impl(owner)).trait) |tr| try set.put(c.a, tr.def, {});
-            }
+        // An impl brings its trait into method scope even when the header names it through a
+        // qualified path, for the items inside its functions too, up to a nearer impl.
+        var outer = c.q.parent(c.b.owner);
+        while (outer) |owner| : (outer = c.q.parent(owner)) {
+            if (c.q.kind(owner) != .impl) continue;
+            if ((try c.q.impl(owner)).trait) |tr| try set.put(c.a, tr.def, {});
+            break;
         }
     }
     var count: usize = 0;
