@@ -52,6 +52,8 @@ pub const Printed = struct {
 };
 
 pub const Options = struct {
+    /// Used only while the crate is built.
+    pub const unsaved = .{ "read", "queue", "expander", "lane" };
     symbols: *Symbols,
     file: Str,
     name: Str,
@@ -94,6 +96,9 @@ pub const Spot = struct {
 };
 
 pub const Crate = struct {
+    pub const unsaved = .{ "scratch", "work", "files", "reader" };
+    /// Other crates point to it.
+    pub const pointed = .{"table"};
     a: A,
     /// Both are valid only while the crate is being built.
     scratch: *@import("../scratch.zig").Scratch,
@@ -135,7 +140,7 @@ pub const Crate = struct {
     frames: List(Frame) = .empty,
     sites: List(Snapshot) = .empty,
     history: Map(Key, List(Change)) = .empty,
-    contexts: List(Def) = .empty,
+    contexts: List(ids.Mark) = .empty,
     /// Valid only while the crate is being built.
     macros: proc_mod.State = .{},
 
@@ -301,9 +306,13 @@ pub const Crate = struct {
     }
     /// Where a person wrote a token. An argument of a macro is at its own place, and what a macro
     /// adds is at its call, which another macro can have added in turn.
-    pub fn whence(c: *const Crate, buffer: ids.Buffer, token: u32) error{ InvalidOffset, ExpansionTraceDepth }!ids.Span {
+    pub fn whence(c: *const Crate, buffer: ids.Buffer, token: u32) error{ InvalidOffset, ExpansionTraceOrder }!ids.Span {
         var at: ids.Span = .{ .buffer = buffer, .token = token };
-        for (0..256) |_| {
+        var before: usize = std.math.maxInt(usize);
+        while (true) {
+            // A macro can call itself as deep as `recursion_limit` says. Each buffer comes from an older one, so this ends.
+            if (@backingInt(at.buffer) >= before) return error.ExpansionTraceOrder;
+            before = @backingInt(at.buffer);
             if (@backingInt(at.buffer) >= c.sources().len) return error.InvalidOffset;
             const src = &c.sources()[@backingInt(at.buffer)];
             if (src.from != .call or c.builtins.files.contains(at.buffer)) return at;
@@ -318,7 +327,6 @@ pub const Crate = struct {
             const site = src.from.call;
             at = .{ .buffer = site.buffer, .token = @backingInt(c.ast(site.buffer).token(site.node)) };
         }
-        return error.ExpansionTraceDepth;
     }
 
     /// Where a person finds `place`, or its token `first`.
@@ -331,7 +339,8 @@ pub const Crate = struct {
         const bytes = c.data.items[@backingInt(at.buffer)].src;
         if (at.token >= starts.len or starts[at.token] >= bytes.len) return null;
         // An argument is where the person wrote it, whatever macro it went through.
-        const added = place.buffer != at.buffer and c.view(place.buffer).origin(token).context != .root;
+        const o = c.view(place.buffer).origin(token);
+        const added = place.buffer != at.buffer and (o.context != .root or o.span.buffer == place.buffer);
         return .{ .file = src.from.file, .bytes = bytes, .offset = starts[at.token], .len = c.view(at.buffer).word(at.token).len, .expanded = added };
     }
     pub fn faults(c: *const Crate) []const defs.Fault {
@@ -444,7 +453,7 @@ pub const Crate = struct {
         if (ctx == .root or @backingInt(ctx) > c.contexts.items.len or scope_id == c.table.root) return name;
         const outer = c.row(scope_id);
         if (outer.kind != .module or outer.name != .empty) return name;
-        if (@import("collect.zig").transparency(c, c.contexts.items[@backingInt(ctx) - 1]) != .@"opaque") return name;
+        if (@import("collect.zig").transparency(c, c.contexts.items[@backingInt(ctx) - 1].macro) != .@"opaque") return name;
         if (c.wrote(scope_id) == ctx) return name;
         var buf: [256]u8 = undefined;
         const word = c.text(name);
@@ -469,7 +478,7 @@ pub const Crate = struct {
         if (c.direct.get(.{ .buffer = p.buffer, .token = @backingInt(tok) })) |target| return .{ .res = .{ .def = target } };
         const ctx = v.tokens.context(@backingInt(tok));
         if (ctx != .root and @backingInt(ctx) <= c.contexts.items.len) {
-            const d = c.contexts.items[@backingInt(ctx) - 1];
+            const d = c.contexts.items[@backingInt(ctx) - 1].macro;
             const h = c.home(d);
             if (@import("collect.zig").transparency(c, d) == .@"opaque") {
                 // What this expansion wrote into the blocks around precedes its definition site.
@@ -490,7 +499,7 @@ pub const Crate = struct {
             }
         }
         if (ctx != .root and @backingInt(ctx) <= c.contexts.items.len and v.tokens.tags[@backingInt(tok)] == .kw_crate) {
-            const root = c.home(c.contexts.items[@backingInt(ctx) - 1]).table.root;
+            const root = c.home(c.contexts.items[@backingInt(ctx) - 1].macro).table.root;
             if (seg.len == 1) return .{ .res = .{ .def = root } };
             if (c.table.fromRoot(scope_id, root, ns, seg)) |r| return r;
             try c.fault(p, .unresolved_path, c.text(seg[1]));

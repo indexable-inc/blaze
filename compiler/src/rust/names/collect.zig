@@ -137,14 +137,18 @@ fn bang(c: *const Crate, p: Place) struct { path: tree.Index, args: tree.Range }
     };
 }
 
-/// The file around the outermost call that made a buffer, and how many calls deep it is.
+/// The file that a buffer's items are in, which `include!` can have read, and how many calls deep the buffer is.
 fn written(c: *const Crate, buf: ids.Buffer) struct { file: []const u8, depth: u32 } {
     var depth: u32 = 0;
     var source = buf;
+    var included: ?[]const u8 = null;
     while (true) switch (c.sources()[@backingInt(source)].from) {
-        .file => |file| return .{ .file = file, .depth = depth },
+        .file => |file| return .{ .file = included orelse file, .depth = depth },
         .call => |call| {
             depth += 1;
+            if (included == null) if (c.builtins.files.get(source)) |x| {
+                included = x.file;
+            };
             source = call.buffer;
         },
     };
@@ -359,6 +363,7 @@ const Walk = struct {
                 const inner = try attrs.read(c, file, root.attrs) orelse return c.inactive.put(c.a, p, {});
                 m.macro_use = m.macro_use or inner.macro_use;
                 if (inner.stability != .inherited) m.stability = inner.stability;
+                if (inner.places.len != 0) m.places = try std.mem.concat(c.a, defs.Place, &.{ m.places, inner.places });
                 module_buf = file.buffer;
                 module_items = root.items;
             }
@@ -517,19 +522,21 @@ const Walk = struct {
         });
         const t = c.ast(out.buffer);
         if (t.tag(out.node) != .root) return c.fault(p, .gap, "item expansion root");
+        try w.list(made(c, ctx, out.buffer), out.buffer, t.as(.root, out.node).items);
+    }
+    /// For the items that a call makes. The modules of an included file are beside it.
+    fn made(c: *const Crate, ctx: Context, buffer: ids.Buffer) Context {
         var sub = ctx;
         sub.depth += 1;
         sub.macro_depth += 1;
-        try w.list(sub, out.buffer, t.as(.root, out.node).items);
+        if (c.builtins.files.get(buffer)) |file| sub.dir = Dir.root(file.file);
+        return sub;
     }
     fn expanded(w: *Walk, ctx: Context, out: Place) anyerror!void {
         const c = w.c;
         if (c.ast(out.buffer).tag(out.node) != .block) return;
         if (ctx.macro_depth >= (c.builtins.attributes.recursion_limit orelse 128)) return;
-        var sub = ctx;
-        sub.depth += 1;
-        sub.macro_depth += 1;
-        try w.statements(sub, out.buffer, c.ast(out.buffer).as(.block, out.node).stmts);
+        try w.statements(made(c, ctx, out.buffer), out.buffer, c.ast(out.buffer).as(.block, out.node).stmts);
     }
     fn expand(w: *Walk, call: Pending, d: Def) anyerror!void {
         const c = w.c;

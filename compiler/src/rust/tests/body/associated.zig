@@ -20,6 +20,7 @@ test "rust.body method forwarding through fields" {
     const copied = "trait I{type X;} struct It<'a>(&'a u8); impl<'a> I for It<'a>{type X=&'a u8;} struct C<J>(J); trait P{} impl P for u8{} trait Q{} impl<'a,J,T:'a> I for C<J> where J:I<X=&'a T>,T:P {type X=T;} fn need<J:I>(_:J) where J::X:P{} fn other<J:I>(_:J) where J::X:Q{} ";
     const special = "trait A{type X;fn n(&self)->Self::X;} impl<T> A for T{type X=u16; default fn n(&self)->u16{0}} impl A for u8{fn n(&self)->u16{1}} ";
     const record = "struct M; struct R<X>{v:X} trait Mk{type O; fn g()->Self::O;} ";
+    const option = "enum O<T>{N,S(T)} type A<T>=O<T>; ";
     const both = "struct M; impl M{fn s(&self)->u8{0} fn m(&mut self)->u8{0}} impl<X> [X]{fn s(&self)->u8{0}} impl<X,const N:usize> [X;N]{fn a(&self)->u8{0}} impl u8{fn v(self)->u8{0}} " ++
         "trait T{fn s(&self)->u16{1} fn m(&self)->u16{1} fn a(&self)->u16{1} fn v(&self)->u16{1}} impl T for M{} impl T for [u8]{} impl T for [u8;3]{} impl T for u8{} ";
     var noise: std.ArrayList(u8) = .empty;
@@ -31,6 +32,24 @@ test "rust.body method forwarding through fields" {
         .{ single, null },
         .{ noise.items, null },
         .{ copied ++ "fn g(x:C<It<'_>>){need(x)}", null },
+        .{ record ++ "type Same<X>=X; fn f()->R<u8>{Same::<R<u8>>{v:1}}", null },
+        .{ record ++ "type Same<X>=X; type Two<X>=Same<X>; fn f()->R<u8>{Two::<R<_>>{v:1}}", null },
+        .{ record ++ "type Same<X>=X; fn f()->R<u8>{Same::<R<u16>>{v:1}}", .mismatched_types },
+        .{ record ++ "type Same<X>=X; fn f(r:R<u8>)->u8{let Same::<R<u8>>{v}=r; v}", null },
+        .{ record ++ "type Same<X>=X; fn f(r:R<u8>)->u8{let Same::<R<_>>{v}=r; v}", null },
+        .{ record ++ "type Same<X>=X; fn f(r:R<u8>)->u8{let Same::<R<u16>>{v}=r; 0}", .mismatched_types },
+        .{ record ++ "fn f(r:R<u8>)->u8{let R::<u8>{v}=r; v}", null },
+        .{ record ++ "fn f(r:R<u8>)->u8{let R::<_>{v}=r; v}", null },
+        .{ record ++ "fn f(r:R<u8>)->u8{let R::<u16>{v}=r; 0}", .mismatched_types },
+        .{ record ++ "fn f(r:R<u8>)->u8{let R::<u8,u8>{v}=r; v}", .wrong_generic_count },
+        .{ option ++ "fn f(s:O<u8>)->u8{match s{O::<u8>::S(x)=>x,O::N::<u8> =>0}}", null },
+        .{ option ++ "fn f(s:O<u8>)->u8{match s{O::S::<u16>(x)=>0,_=>0}}", .mismatched_types },
+        .{ option ++ "fn f(s:O<u8>)->u8{match s{O::<u8>::S::<u8>(x)=>x,_=>0}}", .other },
+        .{ option ++ "fn f(s:O<u8>)->u8{match s{A::<u8>::S(x)=>x,_=>0}}", null },
+        .{ option ++ "fn f(s:O<u8>)->u8{match s{A::<u16>::S(x)=>0,_=>0}}", .mismatched_types },
+        .{ option ++ "fn f(s:O<u8>)->u8{match s{A::<u8>::S::<u8>(x)=>x,_=>0}}", .other },
+        .{ option ++ "fn f(s:O<u8>)->u8{match s{A::S::<u8>(x)=>x,_=>0}}", .other },
+        .{ option ++ "impl O<u8>{fn f(s:O<u8>)->u8{match s{Self::S::<u8>(x)=>x,_=>0}}}", .other },
         .{ record ++ "impl Mk for M{type O=R<u8>; fn g()->R<u8>{Self::O{v:1}}}", null },
         .{ record ++ "impl Mk for M{type O=R<u8>; fn g()->R<u8>{<M as Mk>::O{v:true}}}", .mismatched_types },
         .{ record ++ "impl Mk for M{type O=R<u8>; fn g()->R<u8>{loop{}}} fn g<X:Mk<O=R<u8>>>()->R<u8>{X::O{v:1}}", null },
@@ -99,6 +118,7 @@ test "rust.body method forwarding through fields" {
         .{ "trait B{const N:u8;} trait A{type X;} fn g<T:A>()->u8{T::X::N}", .no_method },
         .{ "trait B{const N:u8;} trait C{type Y:B;} trait A{type X:C;} fn g<T:A>()->u8{T::X::Y::N}", null },
         .{ "trait A{type X;fn a()->u8;} struct W;impl W{const N:u8=0;} impl A for W{type X=W;fn a()->u8{Self::X::N}}", null },
+        .{ "trait A{type X;fn a()->u8;} struct W;impl W{const N:u8=0;} impl A for W{type X=W;fn a()->u8{<Self>::X::N}}", null },
         .{ "trait A{type X;} struct W;impl W{const N:u8=0;} impl A for W{type X=W;} fn g()->u8{<W as A>::X::N}", null },
         .{ "trait A{type X;} struct W;impl W{const N:u8=0;} impl A for W{type X=u8;} fn g()->u8{<W as A>::X::N}", .no_method },
         .{ "trait A{type X;} struct W;impl W{const N:u8=0;} impl A for u8{type X=W;} fn g()->u8{<<u8 as A>::X>::N}", null },

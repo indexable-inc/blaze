@@ -73,7 +73,7 @@ pub fn compute(q: *Worker, d: Def, in_const: bool) query.Error!query.Stored {
         out.* = .{ .refused = .{ .err = err, .cause = q.since(mark), .why = q.why } };
         final = q.cycles == cycles and err != error.Cycle;
     }
-    return .{ .body = out, .final = final };
+    return .{ .kind = .graph, .body = out, .final = final };
 }
 
 fn run(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *flow.Cache, in_const: bool) anyerror!Graph {

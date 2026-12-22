@@ -85,20 +85,28 @@ const Subject = struct {
                 const value = if (self.value == .move and s.t.pat_mode[i] == .move) try s.read(self.t, self.value.move) else self.value;
                 const moved = value == .move and s.t.pat_mode[i] == .move;
                 const l = s.h.pats[i].bind.local;
-                switch (s.binding) {
-                    .all => {},
-                    .look => if (moved) return look(s, l, self.t, value.move, s.h.pat_origins[i]),
-                    .take => if (moved) {
-                        _ = s.looks.remove(l);
-                    } else return,
+                const o = s.h.pat_origins[i];
+                const sub = if (nested(s, p)) |v| if (binds(s, v)) v else null else null;
+                const now = s.binding == .all or moved == (s.binding == .take);
+                if (now and !mode.declared) try s.declare(p, o);
+                // The parts come first, so that `x @ P(y)` copies `y` and then moves the whole. Two that
+                // cannot both have the value are met in the order of the source, and `x` stays in use.
+                const clash = if (sub) |v| try clashes(s, v, if (moved) .owned else switch (s.t.pat_mode[i]) {
+                    .move => .copied,
+                    .ref => |mut| if (mut == .mut) .changed else .lent,
+                }, 0) else false;
+                if (clash and s.binding != .all) return error.GapNestedBinding;
+                if (sub != null and !clash) try self.bind(s, sub.?, mode, depth + 1);
+                if (s.binding == .look and moved) {
+                    try look(s, l, self.t, value.move, o);
+                } else if (now) {
+                    if (s.binding == .take) _ = s.looks.remove(l);
+                    try s.initialize(p, value, o);
                 }
-                if (!mode.declared) try s.declare(p, s.h.pat_origins[i]);
-                try s.initialize(p, value, s.h.pat_origins[i]);
-                const sub = nested(s, p) orelse return;
-                if (!binds(s, sub)) return;
-                // Bindings on both sides may only look at the value.
-                if (moved or !try looks(s, p, 0)) return error.GapNestedBinding;
-                try self.bind(s, sub, mode, depth + 1);
+                if (clash) {
+                    try self.bind(s, sub.?, mode, depth + 1);
+                    if (now) try s.emit(.{ .fake_read = .{ .cause = .let, .place = try s.bound(l) } }, o);
+                }
             },
             .ref => |r| try (try self.through(s, s.t.pat_ty[@backingInt(r.pat)])).bind(s, r.pat, mode, depth + 1),
             .wild => {},
@@ -137,6 +145,7 @@ const Subject = struct {
             .path, .tuple_struct, .struct_, .slice => {
                 // A constant binds nothing.
                 if (constant(s, p) != null) return;
+                if (!mode.tested) try self.ascribe(s, p);
                 try self.destructured(s, p);
                 // The body checker proves irrefutability at let and parameter sites.
                 var fields = try Fields.aggregate(s, self, p, null);
@@ -314,6 +323,12 @@ const Subject = struct {
         };
     }
 
+    /// The path of a constructor pattern says lifetimes too. A test says it once, for the bindings after it.
+    fn ascribe(self: Subject, s: anytype, p: hir.Pat) !void {
+        const index = s.annotations.constructors.get(p) orelse return;
+        try s.emit(.{ .ascribe = .{ .place = self.where() orelse return error.GapPatternAnnotation, .annotation = index, .variance = .covariant } }, s.h.pat_origins[@backingInt(p)]);
+    }
+
     fn decide(raw: Subject, s: anytype, p: hir.Pat, yes: g.Block, no: g.Block, depth: usize) anyerror!void {
         if (depth == 128) return error.GapPatternDepth;
         const i = @backingInt(p);
@@ -354,6 +369,7 @@ const Subject = struct {
             },
             .path, .tuple_struct, .struct_, .slice => {
                 if (constant(s, p)) |e| return self.equal(s, o, e, yes, no);
+                try self.ascribe(s, p);
                 var fields = try Fields.aggregate(s, self, p, no);
                 while (try fields.next(s)) |field| {
                     const pass = try s.block();
@@ -689,17 +705,19 @@ fn look(s: anytype, l: hir.Local, t: ty.Ty, from: g.Place, o: hir.Origin) !void 
     try s.looks.put(s.a, l, try s.project(r, .deref));
 }
 
-/// Every binding copies or borrows shared.
-fn looks(s: anytype, p: hir.Pat, depth: usize) anyerror!bool {
+/// Whether a binding inside `p` cannot have its part while the binding around it has the whole.
+fn clashes(s: anytype, p: hir.Pat, whole: enum { copied, owned, lent, changed }, depth: usize) anyerror!bool {
     if (depth >= 128) return error.GapPatternDepth;
+    if (whole == .copied) return false;
     const at = @backingInt(p);
     if (s.h.pats[at] == .bind) switch (s.t.pat_mode[at]) {
-        .move => if (!try s.copyable(s.t.local_ty[@backingInt(s.h.pats[at].bind.local)], 0)) return false,
-        .ref => |mut| if (mut == .mut) return false,
+        // Two moves are a use after a move already.
+        .move => if (whole != .owned and !try s.copyable(s.t.local_ty[@backingInt(s.h.pats[at].bind.local)], 0)) return true,
+        .ref => |mut| if (whole != .lent or mut == .mut) return true,
     };
     var i: usize = 0;
-    while (part(s, p, i)) |child| : (i += 1) if (!try looks(s, child, depth + 1)) return false;
-    return true;
+    while (part(s, p, i)) |child| : (i += 1) if (try clashes(s, child, whole, depth + 1)) return true;
+    return false;
 }
 
 fn declare(s: anytype, p: hir.Pat, depth: usize) anyerror!void {
@@ -888,8 +906,7 @@ pub fn conditional(s: anytype, e: hir.Expr, d: g.Place) anyerror!void {
     const no = try s.block();
     const join = try s.block();
     const mark = s.active.items.len;
-    const edition = s.h.editionAt(o, s.edition);
-    const legacy = edition != .rust2024 and edition != .blaze;
+    const legacy = s.h.longTemporaries(o);
     var keep = mark;
     try condition(s, v.cond, yes, no, if (legacy) &keep else null, 0);
     s.start(yes);
@@ -958,7 +975,7 @@ pub fn letElse(s: anytype, p: hir.Pat, value: hir.Expr, other: hir.Expr, o: hir.
     s.start(failure);
     const saved = try s.a.dupe(@TypeOf(s.active.items[0]), s.active.items[mark..]);
     try s.end(mark, o);
-    try s.into(other, try s.temp(.unit, o));
+    try s.into(other, try s.temp(s.result(other), o));
     try s.end(mark, o);
     try s.active.appendSlice(s.a, saved);
     s.finish(.unreachable_, o);

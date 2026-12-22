@@ -4,6 +4,8 @@ const ends = @import("../../code/dispatch.zig");
 const g = @import("../../flow/graph.zig");
 const row = @import("../../effect.zig");
 const graph = @import("graph.zig");
+const items = @import("../../items/effects.zig");
+const Def = @import("../../ids.zig").Def;
 const Sink = struct {
     a: std.mem.Allocator,
     ids: *const code.calls.Instances,
@@ -13,6 +15,18 @@ const Sink = struct {
     edges: std.ArrayList(u32) = .empty,
     jobs: u32,
     bits: row.Row = 0,
+    fn of(queue: anytype) Sink {
+        return .{ .a = queue.scratch, .ids = &queue.ids, .intrinsics = &queue.dispatch.intrinsics, .ts = queue.ts, .drops = &queue.drops, .jobs = @intCast(queue.jobs.items.len) };
+    }
+    fn body(self: *Sink, job: anytype) !void {
+        try @import("flow.zig").scan(self.a, &job.body, self);
+        const hooks = job.assertions orelse return;
+        var it = hooks.valueIterator();
+        while (it.next()) |key| {
+            const target = self.ids.get(key.*) orelse return error.GapAssertInstance;
+            try self.edges.append(self.a, if (target.symbol != null) self.jobs + target.id else target.id);
+        }
+    }
     pub fn seed(self: *Sink, e: row.Effect) void {
         self.bits |= row.bit(e);
     }
@@ -42,6 +56,27 @@ const Sink = struct {
     }
 };
 
+/// What the declaration of a function says, the same for each of its instances.
+const Declaration = struct { allowed: row.Row, seeds: row.Row = 0 };
+fn declaration(q: anytype, d: Def, foreign: bool) !Declaration {
+    var out: Declaration = .{ .allowed = try items.declared(q, d, foreign) };
+    if (q.langOf(d)) |lang| switch (lang) {
+        .panic, .panic_fmt, .panic_nounwind, .panic_bounds_check, .panic_misaligned_pointer_dereference, .panic_null_pointer_dereference, .panic_const_add_overflow, .panic_const_sub_overflow, .panic_const_mul_overflow, .panic_const_div_overflow, .panic_const_rem_overflow, .panic_const_neg_overflow, .panic_const_shr_overflow, .panic_const_shl_overflow, .panic_const_div_by_zero, .panic_const_rem_by_zero, .panic_const_async_fn_resumed, .panic_const_async_fn_resumed_panic, .panic_const_gen_fn_none_panic, .panic_cannot_unwind, .panic_in_cleanup, .panic_impl => out.seeds |= row.bit(.panic),
+        else => {},
+    };
+    inline for (.{ "rustc_allocator", "rustc_reallocator", "rustc_allocator_zeroed" }) |name| {
+        if (@import("../../items/data.zig").hasAttribute(q, d, name)) out.seeds |= row.bit(.alloc);
+    }
+    return out;
+}
+
+/// What the prepared body of job `i` calls and does by itself. An edge past the jobs is a foreign function.
+pub fn own(queue: anytype, i: usize) !struct { edges: []const u32, bits: row.Row } {
+    var sink = Sink.of(queue);
+    try sink.body(queue.jobs.items[i]);
+    return .{ .edges = sink.edges.items, .bits = sink.bits };
+}
+
 pub fn check(queue: anytype) !void {
     const jobs = queue.jobs.items;
     const a = queue.scratch;
@@ -51,25 +86,22 @@ pub fn check(queue: anytype) !void {
     const local = try a.alloc(row.Row, n);
     const starts = try a.alloc(usize, n + 1);
     const names = try a.alloc([]const u8, n);
-    var sink: Sink = .{ .a = a, .ids = &queue.ids, .intrinsics = &queue.dispatch.intrinsics, .ts = queue.ts, .drops = &queue.drops, .jobs = @intCast(jobs.len) };
+    var sink = Sink.of(queue);
+    var declarations: @import("../../map.zig").Map(Def, Declaration) = .empty;
     for (jobs, 0..) |job, i| {
         starts[i] = sink.edges.items.len;
         sink.bits = 0;
         const d = queue.ts.get(job.key).fn_def.def;
         queue.out.at = d;
-        if (job.bounds != null or job.machine != null or job.shim != null or queue.made.contains(job.key)) {
+        if (job.bounds != null or job.machine != null or job.shim != null or (if (job.linked) |l| l.code.?.made else queue.made.contains(job.key))) {
             names[i] = if (job.bounds != null) "<bounds>" else if (job.machine != null) "<assembly>" else if (job.shim != null) "<fn pointer>" else "<closure>";
             allowed[i] = row.all;
         } else {
             names[i] = queue.q.text(queue.q.name(d));
-            allowed[i] = try @import("../../items/effects.zig").declared(queue.q, d, job.external != null);
-            if (queue.q.langOf(d)) |lang| {
-                inline for (.{ .panic, .panic_fmt, .panic_nounwind, .panic_bounds_check, .panic_misaligned_pointer_dereference, .panic_null_pointer_dereference, .panic_const_add_overflow, .panic_const_sub_overflow, .panic_const_mul_overflow, .panic_const_div_overflow, .panic_const_rem_overflow, .panic_const_neg_overflow, .panic_const_shr_overflow, .panic_const_shl_overflow, .panic_const_div_by_zero, .panic_const_rem_by_zero, .panic_const_async_fn_resumed, .panic_const_async_fn_resumed_panic, .panic_const_gen_fn_none_panic, .panic_cannot_unwind, .panic_in_cleanup, .panic_impl }) |item| {
-                    if (lang == item) sink.seed(.panic);
-                }
-            }
-            const has = @import("../../items/data.zig").hasAttribute;
-            if (has(queue.q, d, "rustc_allocator") or has(queue.q, d, "rustc_reallocator") or has(queue.q, d, "rustc_allocator_zeroed")) sink.seed(.alloc);
+            const said = try declarations.getOrPut(a, d);
+            if (!said.found_existing) said.value_ptr.* = try declaration(queue.q, d, job.external != null);
+            allowed[i] = said.value_ptr.allowed;
+            sink.bits |= said.value_ptr.seeds;
         }
         if (job.forward) |to| {
             if (to) |target| try sink.edges.append(a, queue.ids.get(target).?.id);
@@ -83,14 +115,13 @@ pub fn check(queue: anytype) !void {
         } else if (job.shim) |target| {
             try sink.edges.append(a, target);
         } else {
-            try @import("flow.zig").scan(a, &job.body, &sink);
-            if (job.assertions) |hooks| {
-                var it = hooks.valueIterator();
-                while (it.next()) |key| {
-                    const target = queue.ids.get(key.*) orelse return error.GapAssertInstance;
-                    try sink.edges.append(a, if (target.symbol != null) sink.jobs + target.id else target.id);
+            if (job.linked) |linked| {
+                sink.bits |= linked.code.?.effects;
+                for (linked.code.?.calls) |need| {
+                    const p = linked.numbers[need];
+                    try sink.edges.append(a, if (p.foreign) sink.jobs + p.number else p.number);
                 }
-            }
+            } else try sink.body(job);
         }
         local[i] = sink.bits;
     }
@@ -98,7 +129,7 @@ pub fn check(queue: anytype) !void {
         queue.out.at = d;
         starts[i] = sink.edges.items.len;
         names[i] = queue.q.text(queue.q.name(d));
-        allowed[i] = try @import("../../items/effects.zig").declared(queue.q, d, true);
+        allowed[i] = try items.declared(queue.q, d, true);
         local[i] = allowed[i];
     }
     starts[n] = sink.edges.items.len;

@@ -36,11 +36,15 @@ const Builder = struct {
     text: std.ArrayList(ids.Symbol) = .empty,
     origins: std.ArrayList(Tokens.Origin) = .empty,
 
+    /// A token of the builtin's own, resolved as the one at `at` is.
     fn one(b: *Builder, tag: tokens.Tag, sym: ids.Symbol, at: u32) !void {
+        const span = b.mark();
         try b.tags.append(b.c.a, tag);
         try b.text.append(b.c.a, sym);
         var o = b.v.origin(at);
         o.joint = false;
+        // Nobody wrote it, so its place is the call and not the argument.
+        o.span = span;
         try b.origins.append(b.c.a, o);
     }
     fn copy(b: *Builder, start: u32, end: u32) !void {
@@ -568,4 +572,46 @@ test "rust.builtin environment arguments expand keys and diagnostics before look
     try t.expectEqualStrings("found", c.faults()[0].text);
     try t.expectEqualStrings("bad key", c.faults()[1].text);
     try t.expectEqual(2, c.direct.count());
+}
+
+test "rust.builtin an included file finds its modules beside itself" {
+    const Fixture = struct {
+        fn read(_: A, path: Str) !Str {
+            const rows = [_]struct { Str, Str }{
+                .{
+                    "src/lib.rs",
+                    \\#[rustc_builtin_macro(include)] macro_rules! include {()=>{}}
+                    \\macro_rules! indirect {()=>{ include!("gen/n.rs"); }}
+                    \\mod proto { include!("gen/m.rs"); mod own; pub use self::one::One; }
+                    \\mod q { indirect!{} }
+                    \\include!("../data/all.rs");
+                    \\fn f() { include!("gen/body.rs"); }
+                    \\use proto::One; use proto::inner::two::Two; use q::three::Three; use q::four::Four; use a::A;
+                },
+                .{ "src/gen/m.rs", "pub mod one; pub mod inner { pub mod two; }" },
+                .{ "src/gen/one.rs", "pub struct One;" },
+                .{ "src/gen/inner/two.rs", "pub struct Two;" },
+                .{ "src/proto/own.rs", "" },
+                .{ "src/gen/n.rs", "pub mod three; #[path=\"x.rs\"] pub mod four;" },
+                .{ "src/gen/three.rs", "pub struct Three;" },
+                .{ "src/gen/x.rs", "pub struct Four;" },
+                .{ "src/../data/all.rs", "#[path=\"macros/a.rs\"] mod a;" },
+                .{ "src/../data/macros/a.rs", "pub struct A;" },
+                .{ "src/gen/body.rs", "#[path=\"x.rs\"] mod local;" },
+            };
+            return for (rows) |row| {
+                if (std.mem.eql(u8, path, row[0])) break row[1];
+            } else error.FileNotFound;
+        }
+    };
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const syms = try a.create(tt.Symbols);
+    try syms.init(a);
+    defer syms.deinit();
+    const c = try @import("../crate.zig").build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = "src/lib.rs", .read = Fixture.read, .edition = .rust2024 });
+    for (c.faults()) |f| std.debug.print("{t}: {s}\n", .{ f.code, f.text });
+    try t.expectEqual(0, c.faults().len);
 }

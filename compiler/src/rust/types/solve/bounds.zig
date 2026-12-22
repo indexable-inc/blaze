@@ -129,6 +129,7 @@ const Search = struct {
         // A bound in scope comes before those that the alias declares, also where the goal has variables:
         // `where <X as Try>::Residual: Residual<B>` over `type Residual: Residual<Self::Output>`.
         if (m.choice != null and (s.ts.tag(t) == .alias or !s.ts.flags(g).has_infer)) return null;
+        if (s.ts.tag(t) == .alias and try defined(s, t)) return null;
         m.own = true;
         // `type A: Id<This: Copy>` declares the bound of `<A as Id>::This` on A.
         var of = t;
@@ -162,9 +163,12 @@ const Search = struct {
 
     fn probe(m: *Search, s: anytype, idx: *const Index, g: Term) anyerror!?Result {
         var cursor = idx.heads.get(key(s.ts.get(g)) orelse return error.InvalidBoundGoal);
+        const self = settled(s, s.table.shallow(try subject(s, g)));
         while (cursor) |i| {
             const row = idx.rows.items[i];
             cursor = row.next;
+            // Most bounds of a trait are about another type.
+            if (self) |x| if (settled(s, try subject(s, row.pred))) |y| if (x != y) continue;
             const candidate = try root.instantiate(s, row.pred, false);
             const snap = s.table.snapshot();
             defer s.table.rollback(snap);
@@ -193,7 +197,59 @@ const Search = struct {
 };
 
 pub fn search(s: anytype, g: Term, t: Term) anyerror!?Result {
-    return lookup(s, g, t, s.env);
+    const found = try lookup(s, g, t, s.env) orelse return null;
+    const k = s.ts.get(g);
+    if (found.status != .yes or k != .is_trait or k.is_trait.polarity != .positive or s.ts.tag(t) != .dynamic) return found;
+    // A bound in scope answers for what it says.
+    if (s.env != Term.no_args) {
+        const snap = s.table.snapshot();
+        defer s.table.rollback(snap);
+        var m: Search = .{};
+        if (try m.visit(s, s.env, g) != null or m.choice != null) return found;
+    }
+    return try listed(s, k.is_trait.trait, t);
+}
+
+/// Whether what an object lists for the items of `tr` and its supertraits meets the bounds declared there:
+/// `dyn X<Y = str>` is no `X` where that has `type Y: Clone`.
+fn listed(s: anytype, tr: Def, t: Term) anyerror!Result {
+    const object_ = s.ts.get(t).dynamic;
+    for (s.ts.items(object_.preds)) |p| {
+        if (s.ts.tag(p.term()) != .exists_projection) continue;
+        const def = s.ts.get(p.term()).exists_projection.def;
+        if (!try above(s, tr, s.q.parent(def) orelse return error.MissingProjectionParent)) continue;
+        const own = s.ts.get(try root.instantiate(s, try existential(s, t, p.term(), object_.regions), true)).is_projection;
+        for (try s.q.itemBounds(def)) |bound| {
+            var k = s.ts.get(try root.instantiate(s, try fold.subst(s.ts, bound, own.args), true));
+            switch (k) {
+                inline .is_trait, .is_projection => |*b| {
+                    // Under its own name the item meets its bounds by declaration.
+                    const before = b.args;
+                    if ((try s.normalize(&b.args)).status != .yes or b.args == before) continue;
+                    if (comptime @hasField(@TypeOf(b.*), "term")) {
+                        var term = b.term.term();
+                        if ((try s.normalize(&term)).status != .yes) continue;
+                        b.term = .of(b.term.sort, term);
+                    }
+                },
+                .outlives_ty => |*b| if ((try s.normalize(&b.ty)).status != .yes) continue,
+                else => continue,
+            }
+            const r = try s.prove(try s.ts.make(k));
+            // A type still to be inferred must not keep the trait from choosing it.
+            if (r.status != .yes and r.status != .ambiguous) return r;
+        }
+    }
+    return root.yes;
+}
+
+fn above(s: anytype, tr: Def, super: Def) anyerror!bool {
+    if (tr == super) return true;
+    for (try s.q.superPredicates(tr)) |pred| {
+        const p = s.ts.get(pred);
+        if (p == .is_trait and p.is_trait.polarity == .positive and p.is_trait.trait != tr and try above(s, p.is_trait.trait, super)) return true;
+    }
+    return false;
 }
 
 fn lookup(s: anytype, g: Term, t: Term, env: Term) anyerror!?Result {
@@ -221,18 +277,36 @@ pub fn pending(s: anytype, g: Term, t: Term) anyerror!?Term {
     return bound.term.term();
 }
 
+fn subject(s: anytype, p: Term) error{InvalidBoundGoal}!Term {
+    return switch (s.ts.get(p)) {
+        inline .is_trait, .is_projection => |x| s.ts.items(x.args)[0].term(),
+        else => error.InvalidBoundGoal,
+    };
+}
+
+/// `t`, where nothing but `t` itself can equal it.
+fn settled(s: anytype, t: Term) ?Term {
+    const f = s.ts.flags(t);
+    return if (f.has_infer or f.has_alias or f.has_unevaluated or f.has_err or f.has_region or f.outer != 0) null else t;
+}
+
 /// `type A: Id<This: Copy>` says that `<A as Id>::This` is Copy. A bound in scope that makes
 /// it `A` does not turn that into a fact about `A`.
 fn about(s: anytype, g: Term, candidate: Term) anyerror!bool {
-    const args = [2]Term{ g, candidate };
-    var self: [2]Term = undefined;
-    for (args, &self) |p, *to| to.* = switch (s.ts.get(p)) {
-        inline .is_trait, .is_projection => |x| s.ts.items(x.args)[0].term(),
-        else => return error.InvalidBoundGoal,
-    };
     const snap = s.table.snapshot();
     defer s.table.rollback(snap);
-    return relate.eq(s.table, self[0], self[1]);
+    return relate.eq(s.table, try subject(s, g), try subject(s, candidate));
+}
+
+/// Whether an impl gives the projection's value. That value answers then, not what the trait declares: over
+/// `type C: Add<Self, Output = Self::U>; type U = <Self::C as Add<T>>::Output` the declaration leads back to U.
+fn defined(s: anytype, t: Term) anyerror!bool {
+    if (s.ts.get(t).alias.kind != .projection) return false;
+    const snap = s.table.snapshot();
+    defer s.table.rollback(snap);
+    const regional = s.regional;
+    defer s.regional = regional;
+    return try s.table.resolve((try written(s, t)).value) != try s.table.resolve(t);
 }
 
 /// A bound can name an alias that another bound defines:

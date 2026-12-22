@@ -159,10 +159,10 @@ pub const Cursor = struct {
     }
 };
 
-/// Which result register carries each half of a two-word value.
-pub fn halfRegister(ty: ssa.IrType, half: u1) u4 {
+/// Which result register carries each word of a value that has more than one.
+pub fn halfRegister(ty: ssa.IrType, half: u2) u4 {
     return switch (ty) {
-        .pair_ff => 8 + @as(u4, half),
+        .pair_ff, .floats3, .floats4 => 8 + @as(u4, half),
         .pair_if => if (half == 0) 0 else 8,
         .pair_fi => if (half == 0) 8 else 0,
         // No register holds the high word alone: it must have been moved out.
@@ -316,7 +316,7 @@ pub fn For(comptime Isa: type) type {
         /// The operand that a shared access goes through, if the operation has two addresses.
         shared: u28 = 0,
         stored: usize = 0,
-        halves: u2 = 0,
+        halves: u4 = 0,
         own_consts: bool = false,
         returned: bool = false,
         /// The bound that a byte fill reads although it is no operand.
@@ -950,6 +950,7 @@ pub fn For(comptime Isa: type) type {
                 if (lost >> @intCast(r) & 1 != 0) c.write(r, c.res(@intCast(k)));
                 c.write(@intCast(FP + k), c.res(@intCast(8 + k)));
             }
+            for (abi.result.len..@max(abi.result.len, tys[i].parts())) |k| c.write(@intCast(FP + k), c.res(@intCast(8 + k)));
         }
 
         /// The edge from a call to its landing pad: what the call left, before its result.
@@ -979,11 +980,11 @@ pub fn For(comptime Isa: type) type {
             const base: i64 = c.in.locs[c.in.f.callArgsOf(c.first)[0]].val;
             const half = @divFloor(offset - base, 8);
             const cell = c.s.regs[r];
-            if (half > 1 or (cell.tag != .res and !(cell.tag == .temp and cell.deps & FROM_CALL != 0)) or
+            if (half < 0 or half >= ty.parts() or (cell.tag != .res and !(cell.tag == .temp and cell.deps & FROM_CALL != 0)) or
                 (cell.tag == .res and cell.val & 15 != if (c.in.choice(c.in.f.callConvention(c.first)).shared and half == 0) 8 else halfRegister(ty, @intCast(half)))) return c.fail(.wrong_argument, r, NONE, cell);
             if (ty == .pair_quad and half == 0 and cell.tag != .res) return c.fail(.wrong_argument, r, NONE, cell);
             _ = try c.read(r);
-            c.halves |= @as(u2, 1) << @intCast(half);
+            c.halves |= @as(u4, 1) << @intCast(half);
         }
 
         fn ret(c: *Self) Error!void {
@@ -999,7 +1000,7 @@ pub fn For(comptime Isa: type) type {
                         const cell = c.word(FP, @intCast(half)) orelse return c.fail(.wrong_return, FP, NONE, c.s.regs[FP]);
                         if (cell.tag != .mem or cell.val != base + 8 * half) return c.fail(.wrong_return, FP, NONE, cell);
                     }
-                } else for (0..2) |half| {
+                } else for (0..ty.parts()) |half| {
                     const k = halfRegister(ty, @intCast(half));
                     const r: u8 = if (k >= 8) FP + @as(u8, k) - 8 else c.in.abi.result[k];
                     const cell = c.s.regs[r];
@@ -1423,7 +1424,7 @@ pub fn For(comptime Isa: type) type {
                 else => {},
             }
             if (!c.s.live or c.s.sp != 0) return c.fail(.stack_pointer, SP, NONE, .junk);
-            if (pair_call) return if (c.halves != 3) c.fail(.result_not_in_home, NONE, c.first, .junk);
+            if (pair_call) return if (@popCount(c.halves) != c.in.f.insts.items(.ty)[c.first].parts()) c.fail(.result_not_in_home, NONE, c.first, .junk);
 
             // Promoted vector slots written by this group.
             var written: u28 = 0;

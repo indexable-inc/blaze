@@ -221,8 +221,8 @@ pub const Body = struct {
     capabilities: []const Capability = &.{},
     /// How many `inline_for` there are.
     unrolled: u32 = 0,
-    /// Of the owner's own tokens. None for a body that no source has.
-    edition: ?ids.Edition = null,
+    /// Of the owner's own tokens.
+    edition: ids.Edition = .rust2024,
     /// Places of another edition: a macro keeps the one of the crate that wrote it. Sorted.
     foreign: []const Foreign = &.{},
 
@@ -239,10 +239,18 @@ pub const Body = struct {
         }
     };
 
-    /// `own` is the edition of the body's crate.
-    pub fn editionAt(self: *const Body, origin: Origin, own: ids.Edition) ids.Edition {
-        const i = std.sort.binarySearch(Foreign, self.foreign, origin.place, Foreign.order) orelse return self.edition orelse own;
+    pub fn editionAt(self: *const Body, origin: Origin) ids.Edition {
+        const i = std.sort.binarySearch(Foreign, self.foreign, origin.place, Foreign.order) orelse return self.edition;
         return self.foreign[i].edition;
+    }
+
+    /// Until edition 2024 what an `if let` made lives through its `else`, and what a block's tail made
+    /// outlives the block's locals.
+    pub fn longTemporaries(self: *const Body, origin: Origin) bool {
+        return switch (self.editionAt(origin)) {
+            .rust2015, .rust2018, .rust2021 => true,
+            .rust2024, .blaze => false,
+        };
     }
 
     pub fn list(self: *const Body, r: anytype) []const @TypeOf(r).Item {

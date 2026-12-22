@@ -24,7 +24,6 @@ const Use = struct {
 pub const State = struct {
     closures: std.ArrayList(t.Closure) = .empty,
     index: IdMap(ids.Def, usize) = .empty,
-    coroutines: IdMap(ids.Def, @import("../../types/query.zig").Coroutine.Kind) = .empty,
     scope: ?*Scope = null,
     mentioned: IdMap(ids.Def, void) = .empty,
     copy_status: IdMap(ids.Def, enum { active, yes, no }) = .empty,
@@ -83,7 +82,7 @@ pub const Scope = struct {
 };
 
 fn capture(c: anytype, e: E, s: *Scope, x: *const h.Closure, out: *t.Closure) anyerror!void {
-    const edition = c.b.editionAt(c.b.expr_origins[@backingInt(e)], c.edition);
+    const edition = c.b.editionAt(c.b.expr_origins[@backingInt(e)]);
     var places: Places = .{};
     try s.adjustments(c);
     var path: std.ArrayList(usize) = .empty;
@@ -282,7 +281,11 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
     var result_raw: ?T = null;
     c.output = if (x.ret.unwrap()) |node| blk: {
         result_raw = try c.lowered(node);
-        break :blk c.ty_nodes[@backingInt(node)];
+        try c.closure_results.append(c.a, node);
+        const said = c.ty_nodes[@backingInt(node)];
+        // `fold(0, |n, c| -> usize { n.f() })`: the bound's result is also the type of an input. A failure is reported where the closure is passed.
+        if (expected.len != 0) _ = try @import("../../types/relate.zig").eq(&c.table, said, expected[x.params.len].term());
+        break :blk said;
     } else if (expected.len != 0) expected[x.params.len].term() else try c.fresh(.general);
     const saved_frame = c.suspension;
     defer c.suspension = saved_frame;
@@ -304,6 +307,8 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
     if (outside or result_raw != null) try c.annotate(try c.ts.list(raw), .{ .signature = e });
     const sig = try c.ts.make(.{ .sig = .{ .tys = try c.ts.list(args), .flags = .{}, .abi = .empty } });
     var out: t.Closure = .{ .def = x.def, .kind = kind, .signature = .{ .regions = if (regions != 0) regions else any, .sig = sig, .constness = if (x.is_const) .const_ else .not, .bound = named }, .captures = &.{} };
+    // Whether a place moves needs its type, which `v[i] as u32` leaves to a goal.
+    try @import("calls.zig").solve(c, false);
     try capture(c, e, &scope, x, &out);
     const result = try @import("coroutine.zig").resultType(c, x, &out);
     try c.lambda.index.put(c.a, x.def, c.lambda.closures.items.len);
@@ -354,7 +359,6 @@ const solve = @import("../../types/solve/root.zig");
 
 pub fn prove(c: anytype, s: anytype, pred: T) anyerror!?Result {
     if (comptime !@hasField(@TypeOf(c.*), "lambda")) return null;
-    if (try @import("coroutine.zig").prove(c, pred)) |ok| return if (ok) solve.yes else solve.no(pred);
     const quantified = switch (c.ts.get(pred)) {
         inline .is_trait, .is_projection => |p| blk: {
             // The solver decides whether a closure is const.
@@ -384,20 +388,44 @@ pub fn prove(c: anytype, s: anytype, pred: T) anyerror!?Result {
 }
 
 /// Counts the lifetimes that a type leaves out, and with `bind` gives each a place in a binder.
-/// Those in a function pointer or an object belong to that type.
+/// Those in a function pointer belong to that type.
 const Elided = struct {
     ts: ty.Types,
     bind: bool,
     n: u32 = 0,
+    /// Binders of objects around this place.
+    depth: u32 = 0,
     pub fn visit(w: *Elided, x: T) anyerror!T {
-        switch (w.ts.tag(x)) {
-            .prim, .infer, .param, .fn_ptr, .dynamic, .err => return x,
+        switch (w.ts.get(x)) {
+            .prim, .infer, .param, .fn_ptr, .err => return x,
             .re_erased => {
                 defer w.n += 1;
-                return if (w.bind) w.ts.make(.{ .re_bound = .{ .depth = 0, .index = w.n } }) else x;
+                return if (w.bind) w.bound(w.n) else x;
+            },
+            .ref => |v| {
+                if (!w.bind or v.region != T.re_erased or w.ts.tag(v.ty) != .dynamic) return fold.mapChildren(w.ts, x, w);
+                var out = v;
+                out.region = try w.visit(v.region);
+                var object = w.ts.get(v.ty).dynamic;
+                // `&dyn P` is `&'a (dyn P + 'a)`: one lifetime, not two.
+                if (object.region == T.re_erased) object.region = out.region;
+                out.ty = try w.visit(try w.ts.make(.{ .dynamic = object }));
+                return w.ts.make(.{ .ref = out });
+            },
+            .dynamic => |v| {
+                if (!w.bind) return x;
+                var out = v;
+                out.region = try w.visit(v.region);
+                w.depth += 1;
+                defer w.depth -= 1;
+                out.preds = try w.visit(v.preds);
+                return w.ts.make(.{ .dynamic = out });
             },
             else => return fold.mapChildren(w.ts, x, w),
         }
+    }
+    fn bound(w: *Elided, index: u32) !T {
+        return w.ts.make(.{ .re_bound = .{ .depth = w.depth, .index = index } });
     }
 };
 pub fn erasedRegions(ts: ty.Types, v: T) !u32 {

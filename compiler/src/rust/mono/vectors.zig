@@ -109,7 +109,7 @@ fn select(target: ?Target, op: Op, size: u32, width: u32, elem: Kind) ?Native {
             } };
         },
         .bitmask => if (size == 16 and width == 1 and elem != .float) .{ .direct = .vmask_u8x16 } else return null,
-        .fused, .neg, .abs, .round, .sqrt, .cast, .shuffle, .extract, .insert, .select, .memory, .fold => return null,
+        .fused, .neg, .abs, .round, .number, .sqrt, .cast, .shuffle, .extract, .insert, .select, .memory, .fold => return null,
     };
     return .{ .size = size, .lane = width, .kind = kind };
 }
@@ -279,6 +279,12 @@ fn Lanes(comptime R: type) type {
                     return l.same(s.elem, try l.bin(word, .bit_and, try l.same(word, x), try l.lit(word, sign - 1)));
                 },
                 .round => |f| return l.round(f, s, x),
+                .number => |n| {
+                    if (kind != .float) return error.InvalidVector;
+                    const nan = try l.bin(T.bool, .ne, y.?, y.?);
+                    const first = try l.bin(T.bool, if (n == .min) .lt else .gt, x, y.?);
+                    return l.choose(s.elem, s.width, try l.bin(T.bool, .bit_or, nan, first), x, y.?);
+                },
                 .sqrt => return error.GapVectorSqrt,
                 .cast => return l.cast(s.elem, out.elem, x),
                 .shuffle, .splat, .extract, .insert, .select, .bitmask, .memory, .fold, .fused => unreachable,

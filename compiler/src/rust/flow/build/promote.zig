@@ -29,7 +29,7 @@ pub fn collect(facts: *Facts, solver: anytype, h: *const hir.Body, t: *const typ
     const a = solver.table.a;
     var w: Search(@TypeOf(solver)) = .{ .facts = facts, .solver = solver, .h = h, .t = t };
     for (t.annotations) |ann| switch (ann.on) {
-        .pat => {},
+        .pat, .constructor => {},
         .args, .owner, .signature => {},
         .expr => |e| if (solver.ts.flags(ann.ty).has_region) try w.annotated.put(a, e, {}),
     };
@@ -575,7 +575,7 @@ pub const Promotions = struct {
         const p = g.Place.of(@fromBackingInt(1));
         // The value names no local, so the same tables build it in a body of its own.
         var claims: std.ArrayList(g.Claim) = .empty;
-        var made = std.meta.Child(@TypeOf(s)){ .forever = true, .facts = s.facts, .promotions = self.*, .a = s.a, .h = s.h, .t = s.t, .ts = s.ts, .overflow = false, .edition = s.edition, .annotations = s.annotations, .map = &.{}, .labels = &.{}, .depth = s.depth, .claims = &claims };
+        var made = std.meta.Child(@TypeOf(s)){ .forever = true, .facts = s.facts, .promotions = self.*, .a = s.a, .h = s.h, .t = s.t, .ts = s.ts, .overflow = false, .annotations = s.annotations, .map = &.{}, .labels = &.{}, .depth = s.depth, .claims = &claims };
         _ = try made.block();
         _ = try made.local(t, true, .empty, o);
         _ = try made.local(pointee, false, .empty, s.h.expr_origins[@backingInt(e)]);

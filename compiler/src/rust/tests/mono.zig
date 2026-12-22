@@ -90,6 +90,7 @@ test "rust.mono recursion, repeated demands, scalar data and named failures" {
         .{ "const fn value()->i32{21} const fn nested()->i32{value()} const K:i32=nested(); fn leaf()->i32{ K }", 2 },
         .{ "fn length(_: &str)->i32{37} fn leaf()->i32{length(\"a\\nb\")}", 3 },
         .{ "mod local { #[unsafe(no_mangle)] pub extern \"C\" fn handle(x:i32)->i32{x} } unsafe extern \"C\" { #[link_name=\"handle\"] fn request(x:i32)->i32; } fn leaf()->i32 { unsafe { request(37) } }", 3 },
+        .{ "mod local { #[unsafe(no_mangle)] #[unsafe(export_name=\"handle\")] pub extern \"C\" fn other(x:i32)->i32{x} } unsafe extern \"C\" { #[link_name=\"handle\"] fn request(x:i32)->i32; } fn leaf()->i32 { unsafe { request(37) } }", 3 },
         .{ "mod provider { #[rustc_std_internal_symbol] pub unsafe fn work(x:i32)->i32{x} } unsafe extern \"Rust\" { #[rustc_std_internal_symbol] fn work(x:i32)->i32; } fn leaf()->i32 { unsafe { work(37) } }", 3 },
         .{ "#[lang=\"drop\"] trait D{} #[lang=\"drop_glue\"] fn drop_glue<T>(_: &mut T) {} #[lang=\"copy\"] trait C{} struct One(i32); mod provider { #[rustc_std_internal_symbol] pub unsafe extern \"C\" fn __rdl_work(x:i32)->i32{x} } unsafe extern \"Rust\" { #[rustc_std_internal_symbol] fn __rust_work(x:One)->i32; } fn leaf()->i32 { unsafe { __rust_work(One(37)) } }", 4 },
         .{ "mod provider { #[panic_handler] fn stop(x:i32)->i32{x} } unsafe extern \"Rust\" { #[lang=\"panic_impl\"] fn hook(x:i32)->i32; } fn leaf()->i32 { unsafe { hook(37) } }", 3 },
@@ -185,6 +186,8 @@ test "rust.mono constants and statics keep their memory from evaluation to nativ
         .{ error.ConstantCycle, "struct R(&'static R, i32); static M: R = R(&N, N.1); static N: R = R(&M, M.1); fn run() -> i32 { let _x = &N; 1 }" },
         // Its size is known only to the processor that runs it, so it is never laid out as the element that it names.
         .{ error.GapScalableVector, "#[rustc_scalable_vector(4)] struct V(i32); fn lanes(v: V) -> i32 { 1 } fn run() -> i32 { lanes(V(1)) }" },
+        .{ error.UndefinedRustSymbol, "unsafe extern \"Rust\" { fn missing(); } fn run() -> i32 { unsafe { missing() } 1 }" },
+        .{ error.GapScalableVector, "#[rustc_intrinsic] unsafe fn sve_tuple_get<T, V, const I: i32>(t: T) -> V; fn run() -> i32 { unsafe { sve_tuple_get::<i32, i32, 0>(1) } }" },
     }) |case| {
         var arena = std.heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
@@ -235,6 +238,9 @@ test "rust.mono bounded parallel scoring retains only reached instances" {
                 \\fn i()->i32{false}
                 \\fn j()->i32{g()}
                 \\fn k()->i32{h()}
+                \\struct Holds<T>{x:T}
+                \\struct Bad{n:i32,x:Holds}
+                \\fn l(b:&Bad)->i32{b.n}
             ;
         }
     };
@@ -251,7 +257,15 @@ test "rust.mono bounded parallel scoring retains only reached instances" {
     try mono.fromDatabase(a, &db, root, lease.pool, &out, .{ .backing = t.allocator, .coverage = &coverage });
     errdefer for (coverage.failures.items) |f| std.debug.print("failure {t} {s}\n", .{ f.step, f.reason });
     try t.expectEqual(11, coverage.done.items.len);
-    for (coverage.failures.items) |f| try t.expectEqualStrings(coverage.failures.items[0].reason, f.reason);
-    try t.expect(coverage.failures.items.len != 0);
+    var refused: usize = 0;
+    for (coverage.failures.items) |f| {
+        if (std.mem.eql(u8, f.reason, @errorName(error.Reported))) {
+            // Its code met the refused field after the queries had run.
+            refused += 1;
+            try t.expectEqualStrings("E0107", f.why.?.reason);
+        } else try t.expectEqualStrings(coverage.failures.items[0].reason, f.reason);
+    }
+    try t.expectEqual(1, refused);
+    try t.expect(coverage.failures.items.len > 1);
     try t.expectEqual(2, out.chain);
 }

@@ -56,6 +56,13 @@ const Shared = struct {
     }
 };
 
+/// The result at `i`, unless an earlier crate of the same package had it.
+pub fn firstOf(targets: []const ?*ladder.Result, i: usize) ?*ladder.Result {
+    const r = targets[i] orelse return null;
+    return if (std.mem.findScalar(?*ladder.Result, targets[0..i], r) == null) r else null;
+}
+
+/// By crate: where its rows go. The programs of one package share a result.
 pub fn score(s: *rust.session.Session, db: *Database, keep: A, backing: A, targets: []const ?*ladder.Result, stage: ladder.Stage, team: Team, known: []const ?[]const u64) !void {
     const start = now();
     const meter = Meter.start(if (team.pool == null) .thread else .process);
@@ -72,7 +79,7 @@ pub fn score(s: *rust.session.Session, db: *Database, keep: A, backing: A, targe
     lanes[0].q.buildIndex() catch |err| switch (err) {
         error.OutOfMemory => return err,
         error.Cycle, error.Reported => {
-            for (targets) |target| if (target) |r| try r.count(keep, "incomplete impl index");
+            for (0..targets.len) |i| if (firstOf(targets, i)) |r| try r.count(keep, "incomplete impl index");
         },
     };
     var keys = try Keys.init(s.a, db.crates, known);
@@ -96,8 +103,8 @@ pub fn score(s: *rust.session.Session, db: *Database, keep: A, backing: A, targe
             count += 1;
         };
         for (targets) |target| if (target) |r| {
-            r.query_ns = elapsed / count;
-            r.query_instructions = instructions / count;
+            r.query_ns += elapsed / count;
+            r.query_instructions += instructions / count;
         };
         for (targets, 0..) |target, i| if (target) |r| {
             try r.rows.ok.getPtr(.items).appendSlice(keep, keys.made[i].?);
@@ -113,11 +120,11 @@ pub fn score(s: *rust.session.Session, db: *Database, keep: A, backing: A, targe
             for (l.q.faults.items) |f| {
                 const key = try keys.cause(keep, f);
                 const row = try keys.row(keep, f.def, .items, .of(f.state), key, null);
-                if (targets[f.def.crate]) |r| try r.rows.bad.append(keep, row) else for (targets) |target| if (target) |r| try r.rows.bad.append(keep, row);
+                if (targets[f.def.crate]) |r| try r.rows.bad.append(keep, row) else for (0..targets.len) |i| if (firstOf(targets, i)) |r| try r.rows.bad.append(keep, row);
                 if (targets[f.def.crate]) |r| {
                     try r.countAt(keep, key, db.crates[f.def.crate], l.q.row(f.def).place, null);
                 } else {
-                    for (targets) |target| if (target) |r| try r.count(keep, key);
+                    for (0..targets.len) |i| if (firstOf(targets, i)) |r| try r.count(keep, key);
                 }
             }
         }
@@ -126,7 +133,7 @@ pub fn score(s: *rust.session.Session, db: *Database, keep: A, backing: A, targe
         r.item_faults = r.counts.count();
     };
     if (stage == .bodies or stage == .flow or stage == .score) try @import("bodies.zig").score(s, db, keep, backing, targets, stage != .bodies, team, &keys);
-    if (stage == .code or stage == .score) try @import("code.zig").score(db, keep, backing, targets, stage == .code, team.pool, &keys);
+    if (stage == .code or stage == .twice or stage == .score) try @import("code.zig").score(db, keep, backing, targets, stage, team.pool, &keys);
 }
 
 pub fn run(comptime _: type, a: A, io: Io, roots: []const Str, opts: Options, w: *Io.Writer) !u8 {
@@ -369,8 +376,9 @@ pub fn summarize(a: A, packages: []const ladder.Package, results: []ladder.Resul
             if (r.counts.count() == 1) e.value_ptr.sole += 1;
         }
     }
-    if (stage == .code) std.mem.sortUnstable(Cluster, clusters.values(), {}, Cluster.instances) else std.mem.sortUnstable(Cluster, clusters.values(), {}, Cluster.before);
-    if (stage == .code) try sum.code.print(passed, results.len, w) else if (stage == .bodies) try sum.bodies.print(w, elapsed, workers) else if (stage == .flow) try sum.flow.print(w, elapsed, workers) else {
+    const code = stage == .code or stage == .twice;
+    if (code) std.mem.sortUnstable(Cluster, clusters.values(), {}, Cluster.instances) else std.mem.sortUnstable(Cluster, clusters.values(), {}, Cluster.before);
+    if (code) try sum.code.print(passed, results.len, w) else if (stage == .bodies) try sum.bodies.print(w, elapsed, workers) else if (stage == .flow) try sum.flow.print(w, elapsed, workers) else {
         if (queries) try w.print("items: {d}/{d} crates complete, {d}/{d} known definitions answered, {d} crates measured\n", .{ passed, results.len, sum.resolved, sum.total, measured }) else try w.print("names: {d}/{d} crates fully expanded and resolved, {d}/{d} paths resolved in {d} measured crates (Apple silicon, {s})\n", .{ passed, results.len, sum.resolved, sum.total, measured, if (planned) "planned features" else "explicit packages" });
         try w.print("wall {d:.2} ms on {d} workers, {d} bytes", .{ @as(f64, @floatFromInt(elapsed)) / 1e6, workers, sum.bytes });
         if (sum.ns != 0) {

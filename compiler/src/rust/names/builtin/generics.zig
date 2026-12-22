@@ -33,7 +33,8 @@ const Emit = struct {
                 },
                 else => try e.token(i),
             }
-            if (!e.v.origin(i).joint) try e.out.append(e.a, ' ');
+            // Whether two tokens touched is known for the place that they were written, not for this one.
+            try e.out.append(e.a, ' ');
         }
     }
 
@@ -45,7 +46,7 @@ const Emit = struct {
             switch (e.v.tokens.tags[i]) {
                 .l_paren, .l_brace, .l_bracket => i = e.v.mate[i],
                 .open_none => i = e.v.mate[i],
-                .lt => angles += 1,
+                .lt, .l_arrow => angles += 1,
                 .shl => angles += 2,
                 .gt, .gt_eq, .shr, .shr_eq => |tag| {
                     const count: usize = if (tag == .gt or tag == .gt_eq) 1 else 2;
@@ -138,7 +139,7 @@ pub fn predicates(c: *const Crate, p: Place, g: tree.Index, out: *Bytes) !void {
     while (i < tags.len) : (i += 1) {
         switch (tags[i]) {
             .l_paren, .l_bracket, .open_none => i = e.v.mate[i],
-            .lt => angles += 1,
+            .lt, .l_arrow => angles += 1,
             .shl => angles += 2,
             .gt => angles -|= 1,
             .shr => angles -|= 2,
@@ -271,7 +272,7 @@ test "rust.builtin derive header preserves nested bounds and excludes defaults" 
     const tt = @import("../tt.zig");
     const fixture = struct {
         fn read(_: std.mem.Allocator, _: Str) anyerror!Str {
-            return "macro_rules! make { ($ty:ty) => {pub struct S<'a, r#type: A<B<C>, X=u8> = Y, const N: usize = 1>(&'a [r#type; N], Wrap<r#type::Member<u8>>, (r#type::X,), <r#type as F>::Y) where r#type: D<'a, $ty>; } } make!(Option<u32>);";
+            return "macro_rules! make { ($v:ident,$ty:ty) => {pub struct S<'a, r#type: A<B<C>, X=u8> = Y, const N: usize = 1>(&'a [r#type; N], Wrap<r#type::Member<u8>>, (r#type::X,), <r#type as F>::Y) where r#type: D<'a, $ty>, <$v as F>::Y: D<u8>; } } make!(X,Option<u32>);";
         }
     };
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -297,7 +298,7 @@ test "rust.builtin derive header preserves nested bounds and excludes defaults" 
     try args(&c, p, g, &out);
     try predicates(&c, p, g, &out);
     try projected(&c, d.def, p, g, &out, "M", "P");
-    const expected = try tt.lex(a, syms, "<'a,r#type:M+P+A<B<C>,X=u8>,const N:usize> M for S<'a,r#type,N> where r#type:D<'a,(Option<u32>)>,r#type::Member<u8>:M+P,r#type::X:M+P", .rust2021);
+    const expected = try tt.lex(a, syms, "<'a,r#type:M+P+A<B<C>,X=u8>,const N:usize> M for S<'a,r#type,N> where r#type:D<'a,(Option<u32>)>,<X as F>::Y:D<u8>,r#type::Member<u8>:M+P,r#type::X:M+P", .rust2021);
     const actual = try tt.lex(a, syms, out.items, .rust2021);
     try std.testing.expectEqualSlices(@import("../../syntax/tokens.zig").Tag, expected.tokens.tags, actual.tokens.tags);
     try std.testing.expectEqualSlices(@import("../../ids.zig").Symbol, expected.tokens.text, actual.tokens.text);

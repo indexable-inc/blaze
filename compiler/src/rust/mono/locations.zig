@@ -30,9 +30,10 @@ pub const Locations = struct {
 
     /// `called` when an operator there is a function of its type.
     pub fn at(self: *Locations, queue: anytype, site: constants.Site, called: bool) !void {
+        if (queue.asks) |asks| try asks.add(.{ .site = .{ .site = site, .called = called } });
         if (queue.pool.locations.contains(site)) return;
         const home = queue.q.db.crates[site.crate];
-        const found = try input.position(home, site.origin.place.buffer, reported(home, site.origin, called));
+        const found = try input.position(home, site.origin.place.buffer, try reported(home, site.origin, called));
         const lines = try self.lines.getOrPut(queue.a, .{ site.crate, found.buffer });
         if (!lines.found_existing) {
             errdefer _ = self.lines.remove(.{ site.crate, found.buffer });
@@ -43,7 +44,7 @@ pub const Locations = struct {
     }
 
     /// The token that stands for an expression.
-    fn reported(home: *const Crate, origin: @FieldType(constants.Site, "origin"), called: bool) u32 {
+    fn reported(home: *const Crate, origin: @FieldType(constants.Site, "origin"), called: bool) error{MissingBracket}!u32 {
         const place = origin.place;
         const tree = home.ast(place.buffer);
         const v = home.view(place.buffer);
@@ -53,10 +54,10 @@ pub const Locations = struct {
             // The receiver of a method may start lines above.
             .expr_method => |x| .{ @backingInt(x.name), @backingInt(x.name) + 1 },
             .expr_index => |x| blk: {
-                const open = before(v, @backingInt(tree.token(x.index)), .l_bracket);
+                const open = try before(v, @backingInt(tree.token(x.index)), .l_bracket);
                 break :blk .{ if (called) open else first, open };
             },
-            .expr_call => |x| .{ first, if (x.args.len != 0) before(v, @backingInt(tree.token(tree.list(x.args)[0])), .l_paren) else after(v, first, .l_paren) },
+            .expr_call => |x| .{ first, if (x.args.len != 0) try before(v, @backingInt(tree.token(tree.list(x.args)[0])), .l_paren) else try after(v, first, .l_paren) },
             inline .expr_binary, .expr_assign_op => |x| .{ first, @backingInt(x.op_token) },
             // A block is found by its brace, and one that makes a coroutine starts at the words before it.
             .block => |x| blk: {
@@ -74,18 +75,18 @@ pub const Locations = struct {
         return if (v.origin(own).context == .root) start else own;
     }
 
-    fn before(v: anytype, from: u32, tag: @TypeOf(v.tokens.tags[0])) u32 {
+    fn before(v: anytype, from: u32, tag: @TypeOf(v.tokens.tags[0])) error{MissingBracket}!u32 {
         var i = from;
         while (i != 0) {
             i -= 1;
             if (v.tokens.tags[i] == tag) return i;
         }
-        return from;
+        return error.MissingBracket;
     }
 
-    fn after(v: anytype, from: u32, tag: @TypeOf(v.tokens.tags[0])) u32 {
+    fn after(v: anytype, from: u32, tag: @TypeOf(v.tokens.tags[0])) error{MissingBracket}!u32 {
         for (v.tokens.tags[from..], from..) |t, i| if (t == tag) return @intCast(i);
-        return from;
+        return error.MissingBracket;
     }
 
     fn record(self: *Locations, queue: anytype, printed: ?@import("../names/crate.zig").Printed, file: S, line: u32, column: u32) !ImageId {

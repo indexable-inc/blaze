@@ -41,7 +41,6 @@ pub fn function(c: anytype, opaque_def: Def, written: T) anyerror!void {
         if (p != .bind or p.bind.mode.by_ref or p.bind.sub != .none) return error.AsyncParameterPattern;
         cap.* = .{ .local = p.bind.local, .mode = .by_value, .ty = try declared(c, input.term()), .path = &.{} };
     }
-    try c.lambda.coroutines.put(c.a, owner, .future);
     try c.table.coroutines.put(c.table.a, owner, .{ .kind = .future, .resume_ty = .unit, .yield_ty = .unit, .output = output });
     try c.lambda.index.put(c.a, owner, c.lambda.closures.items.len);
     try c.lambda.closures.append(c.a, .{
@@ -96,7 +95,6 @@ pub fn yieldValue(c: anytype, e: h.Expr, v: h.Opt(h.Expr)) anyerror!T {
 pub fn resultType(c: anytype, x: *const h.Closure, out: *typed.Closure) anyerror!T {
     const subst = try identity(c);
     const state = c.suspension orelse return c.ts.make(.{ .closure = .{ .def = x.def, .args = subst } });
-    try c.lambda.coroutines.put(c.a, x.def, state.kind);
     out.coroutine = state.kind;
     out.resume_ty = state.resume_ty;
     out.yield_ty = if (state.yielded) state.yield_ty else .unit;
@@ -110,74 +108,6 @@ pub fn resultType(c: anytype, x: *const h.Closure, out: *typed.Closure) anyerror
     sig.tys = try c.ts.list(args);
     out.signature.sig = try c.ts.make(.{ .sig = sig });
     return c.ts.make(.{ .coroutine_closure = .{ .def = x.def, .args = subst } });
-}
-
-// The global item database cannot query the body that is currently inferring
-// these terms. Only dispatch on local definitions known to this checker.
-pub fn prove(c: anytype, pred: T) anyerror!?bool {
-    if (c.lambda.coroutines.count() == 0) return null;
-    const goal = c.ts.get(pred);
-    const args = c.ts.items(switch (goal) {
-        .is_trait => |g| if (g.regions == 0 and g.polarity == .positive and g.constness == .not) g.args else return null,
-        .is_projection => |g| if (g.regions == 0 and g.term.sort == .ty) g.args else return null,
-        else => return null,
-    });
-    if (args.len == 0) return null;
-    const self = c.ts.get(c.table.shallow(args[0].term()));
-    const def = switch (self) {
-        inline .coroutine, .coroutine_closure => |f| f.def,
-        else => return null,
-    };
-    const kind = c.lambda.coroutines.get(def) orelse return null;
-    const closure = try c.lambda.get(def);
-    const projection = goal == .is_projection;
-    const tr = if (projection) c.q.parent(goal.is_projection.def) orelse return null else goal.is_trait.trait;
-    const lang = c.q.langOf(tr) orelse return null;
-    const item = if (projection) c.q.langOf(goal.is_projection.def) else null;
-    if (self == .coroutine_closure) {
-        const requested: ty.ClosureKind = switch (lang) {
-            .async_fn => .fn_,
-            .async_fn_mut => .fn_mut,
-            .async_fn_once => .fn_once,
-            else => return null,
-        };
-        if (item == .call_ref_future) {
-            if (args.len != 3 or args[2].sort != .region) return error.AsyncClosureArguments;
-        } else if (args.len != 2) return error.AsyncClosureArguments;
-        if (@backingInt(closure.kind) > @backingInt(requested)) return false;
-        const sig = c.ts.items(c.ts.get(closure.signature.sig).sig.tys);
-        const input = try c.ts.make(.{ .tuple = .{ .elems = try c.ts.list(sig[0 .. sig.len - 1]) } });
-        if (!try eq(&c.table, args[1].term(), input)) return false;
-        if (!projection) return true;
-        const term = switch (item orelse return error.AsyncClosureProjection) {
-            .async_fn_once_output => closure.return_ty,
-            .call_once_future, .call_ref_future => sig[sig.len - 1].term(),
-            else => return error.AsyncClosureProjection,
-        };
-        return try eq(&c.table, goal.is_projection.term.term(), term);
-    }
-    const expected: @import("../../types/query.zig").LangItem = switch (kind) {
-        .future => .future_trait,
-        .gen => .iterator,
-        .async_gen => .async_iterator,
-        .plain => .coroutine,
-    };
-    if (lang != expected) return null;
-    if (kind == .plain) {
-        if (args.len != 2) return error.CoroutineArguments;
-        if (!try eq(&c.table, args[1].term(), closure.resume_ty)) return false;
-    } else if (args.len != 1) return error.CoroutineArguments;
-    if (!projection) return true;
-    const term = switch (kind) {
-        .future => if (item == .future_output) closure.return_ty else return error.AsyncOutputProjection,
-        .gen, .async_gen => closure.yield_ty,
-        .plain => switch (item orelse return error.CoroutineProjection) {
-            .coroutine_yield => closure.yield_ty,
-            .coroutine_return => closure.return_ty,
-            else => return error.CoroutineProjection,
-        },
-    };
-    return try eq(&c.table, goal.is_projection.term.term(), term);
 }
 
 test "rust.body async return and generator suspension have separate outputs" {
@@ -224,15 +154,7 @@ test "rust.body async return and generator suspension have separate outputs" {
     try t.expectEqual(2, body.exprs[@backingInt(body.value)].block.stmts.len);
     const future = c.hidden.items[0].ty;
     try t.expectEqual(owner, ts.get(future).coroutine.def);
-    const target = try c.fresh(.general);
-    const goal = try ts.make(.{ .is_projection = .{
-        .def = q.lang(.future_output).?,
-        .regions = 0,
-        .args = try ts.list(&.{.of(.ty, future)}),
-        .term = .of(.ty, target),
-    } });
-    try t.expect((try prove(&c, goal)) == true);
-    try t.expectEqual(T.bool, c.table.shallow(target));
+    try t.expectEqual(T.bool, c.table.coroutines.get(owner).?.output);
     const f: h.Closure = .{ .kind = .gen_block, .params = &.{}, .body = body.value, .by_move = false, .ret = .none, .def = Def.fromRaw(90) };
     c.output = try c.fresh(.general);
     c.suspension = try begin(&c, &f, &.{});

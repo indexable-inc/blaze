@@ -207,10 +207,34 @@ test "rust.code constants read and write packed fields" {
 }
 
 // The results are the ones of rustc.
+test "rust.code the fields of a packed value end where a reference may point" {
+    const items = "#[lang=\"copy\"] trait Copy{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} #[lang=\"drop_glue\"] unsafe fn glue<T:PointeeSized>(_:&mut T){} impl<T:PointeeSized> Copy for *mut T{} " ++
+        "struct D(*mut i32,i32); impl Drop for D{fn drop(&mut self){unsafe{if (self as *mut D as usize)&7==0{*self.0=*self.0*10+self.1;}}}} " ++
+        "#[repr(C,packed)] struct P{a:u8,x:D,y:D} #[repr(C,packed(2))] struct Q(u8,D,(D,u8)); #[repr(C,packed)] struct R{a:u8,x:D,y:D} impl Drop for R{fn drop(&mut self){let l=self.x.0; unsafe{*l=*l*10+7;}}} #[repr(C,packed)] struct G<T>(u8,T); fn f()->i32{let mut n=0; go(&mut n); n} ";
+    var rows: @import("../programs.zig").Rows = .{};
+    inline for (.{
+        .{ "fn go(l:*mut i32){let p=P{a:1,x:D(l,1),y:D(l,2)};}", 12 },
+        .{ "fn go(l:*mut i32){let p=Q(1,D(l,1),(D(l,2),3));}", 12 },
+        .{ "fn go(l:*mut i32){let p=R{a:1,x:D(l,1),y:D(l,2)};}", 712 },
+        .{ "fn go(l:*mut i32){let mut p=G(1,D(l,1)); p.1=D(l,2);}", 12 },
+        .{ "fn go(l:*mut i32){let p=P{a:1,x:D(l,1),y:D(l,2)}; let x=p.x; unsafe{*l=3;}}", 312 },
+    }) |row| rows.check(@import("../programs.zig").expectSource(items ++ row[0], row[1]));
+    try rows.end();
+}
+
+// The bound on P says that its sum is U, and the value of U is that sum. The result is the one of rustc.
+test "rust.code a projection of an alias takes the alias's value before the bounds it declares" {
+    try @import("../programs.zig").expectSource("struct A;struct B;struct C;struct One; trait Plus<R>{type Out;} impl Plus<One> for A{type Out=B;} impl Plus<A> for B{type Out=C;} trait Num{const N:i32;} impl Num for C{const N:i32=37;} " ++
+        "trait Size:Sized{type P:Plus<Self,Out=Self::U>;type U;} impl<T> Size for T where T:Plus<One>,<T as Plus<One>>::Out:Plus<T>{type P=<T as Plus<One>>::Out;type U=<Self::P as Plus<T>>::Out;} fn f()->i32{<<A as Size>::U as Num>::N}", 37);
+}
+
+// The results are the ones of rustc.
 test "rust.code a constant comes from an impl for a static lifetime" {
     var failed: usize = 0;
     for ([_][]const u8{
         "struct Name<'a>(&'a i32); trait Kind{const K:i32;} impl Kind for Name<'static>{const K:i32=37;} fn kind<T:Kind>()->i32{T::K} fn f()->i32{kind::<Name<'static>>()}",
+        "#[lang=\"tuple_trait\"] trait Tu{} #[lang=\"fn_once\"] #[rustc_paren_sugar] trait FnOnce<A:Tu>{#[lang=\"fn_once_output\"] type Output; extern \"rust-call\" fn call_once(self,a:A)->Self::Output;} trait Give{type G;} impl<B,F:FnOnce(i32)->B> Give for F{type G=B;} trait Same<T>{fn same(&self)->i32;} impl<I:Give<G=T>,T> Same<T> for I{fn same(&self)->i32{37}} trait Show<'a>{} fn call<I:Give>(i:I)->i32{Same::<I::G>::same(&i)} fn none()->&'static dyn for<'a> Show<'a>{loop{}} fn f()->i32{call(|_:i32|none())}",
+        "trait Size{const N:i32;} trait Show<'a>{} impl Size for &'static dyn for<'a> Show<'a>{const N:i32=30;} impl Size for for<'a> fn(&'a i32){const N:i32=7;} fn n<T:Size>()->i32{T::N} fn f()->i32{n::<&'static dyn for<'a> Show<'a>>()+n::<for<'a> fn(&'a i32)>()}",
         "struct Name<'a>(&'a i32); trait Read{fn read()->i32;} trait Kind:Read{const K:i32;} impl<T:Kind> Read for T{fn read()->i32{Self::K}} impl Kind for Name<'static>{const K:i32=37;} fn f()->i32{Name::read()}",
     }) |case| @import("../programs.zig").expectSource(case, 37) catch |err| {
         std.debug.print("case {t}: {s}\n", .{ err, case });
@@ -268,6 +292,38 @@ test "rust.code a written cast adjusts its operand once" {
         "fn f()->i32{let x=&37; let y=x as _; let z:&i32=y; *z}",
         // The two lifetimes need not agree, also inside a tuple.
         "fn pair<'a>(x:(&'a i32,i32))->(&'a i32,i32){x as (&i32,i32)} fn f()->i32{let p=pair((&30,7)); *p.0+p.1}",
+    }) |row| rows.check(@import("../programs.zig").expectSource(items ++ row, 37));
+    try rows.end();
+}
+
+test "rust.code a comparison as an index fills the register that a failed check passes on" {
+    const items = "#[lang=\"panic_bounds_check\"] fn failed(i:usize,_:usize)->!{while i<9 {} loop{}} ";
+    try @import("../programs.zig").expectSource(items ++ "fn at(b:u16,a:[i32;2])->i32{a[(b==1) as usize]} fn f()->i32{at(1,[5,30])+at(2,[7,5])}", 37);
+}
+
+test "rust.code a whole and copies of its parts are bound together" {
+    var rows: @import("../programs.zig").Rows = .{};
+    const items = "#[lang=\"copy\"] trait Copy {} #[lang=\"panic_bounds_check\"] fn bounds(i:usize,n:usize)->!{loop{}} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} #[lang=\"drop_glue\"] unsafe fn glue<T:?Sized>(_:&mut T){} impl<T:?Sized> Copy for *mut T{} " ++
+        "struct C([i32;3]); struct D(*mut i32,i32); impl Drop for D{fn drop(&mut self){unsafe{*self.0=*self.0*10+self.1;}}} enum O{A(D,i32),B} ";
+    inline for (.{
+        "fn f()->i32{let x@C([_,a,b])=C([1,2,4]); let C([p,q,r])=x; p+q*a+b*r+q*b+r*2}",
+        "fn whole(x@C([a,_,b]):C)->i32{let C([p,q,r])=x; a*10+b+p+q+r} fn f()->i32{whole(C([2,3,6]))}",
+        // The part was copied before the reference changed it.
+        "fn f()->i32{let mut v=C([3,4,5]); let ref mut x@C([a,..])=v; x.0=[34,0,0]; a+v.0[0]}",
+        // The guard sees both, and the value ends once.
+        "fn go(l:*mut i32,o:O)->i32{match o{w@O::A(_,n) if n>7=>{let k=w; n},O::A(_,n)=>n*2,O::B=>0}} fn f()->i32{let mut n=0; let a=go(&mut n,O::A(D(&mut n,2),8)); let b=go(&mut n,O::A(D(&mut n,1),4)); a+b+n}",
+    }) |row| rows.check(@import("../programs.zig").expectSource(items ++ row, 37));
+    try rows.end();
+}
+
+test "rust.code a float literal beyond its type is infinity" {
+    var rows: @import("../programs.zig").Rows = .{};
+    const items = "#[lang=\"neg\"] trait Neg{type Output; fn neg(self)->Self::Output;} fn is(b:bool)->i32{if b{37}else{0}} ";
+    inline for (.{
+        // While compiling: x86-64 compares two f16 with a routine of the library, which a row does not have.
+        "const B:bool={let m=1e+16; let x:f16=65504.0; x<m}; fn f()->i32{is(B)}",
+        "fn f()->i32{let m=1e39_f32; let x:f32=3.4e38; is(x<m && m==m+x)}",
+        "fn f()->i32{let m=1e400_f64; let x:f64=1.7e308; is(x<m && m==m+x)}",
     }) |row| rows.check(@import("../programs.zig").expectSource(items ++ row, 37));
     try rows.end();
 }
