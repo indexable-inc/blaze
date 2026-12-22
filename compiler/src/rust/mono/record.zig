@@ -157,6 +157,7 @@ pub const Common = struct {
     words: ty.Shared,
     arena: std.heap.ArenaAllocator,
     store: Store = .{},
+    proofs: @import("../flow/proofs.zig").Proofs,
     /// Programs, and the owner while new programs get this one.
     users: usize = 1,
 
@@ -165,13 +166,14 @@ pub const Common = struct {
         const a = budget.allocator();
         const c = try a.create(Common);
         errdefer a.destroy(c);
-        c.* = .{ .budget = budget, .room = room, .words = undefined, .arena = .init(a) };
+        c.* = .{ .budget = budget, .room = room, .words = undefined, .arena = .init(a), .proofs = .{ .a = a } };
         try c.words.init(a);
         return c;
     }
 
     pub fn destroy(c: *Common) void {
         c.words.deinit();
+        c.proofs.deinit();
         c.arena.deinit();
         c.budget.allocator().destroy(c);
     }

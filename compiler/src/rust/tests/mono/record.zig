@@ -209,26 +209,31 @@ test "rust.mono what fails in one program is made again in the next" {
     try l.expect("fn f()->i32{middle()}", whole);
 }
 
-// The program that has the crate for its own says what is wrong with it.
-test "rust.mono a program on a shared layer proves its own borrows, and not those of the crates that it shares" {
-    const wrong = "pub fn long<'a>(x:&i32,y:&'a i32)->&'a i32 {x} ";
+// A crate can be a dependency of many programs and the root of none, so a dependent has to say what is wrong with it.
+test "rust.mono programs on a shared layer prove the borrows of a crate once, and each reports what is wrong with it" {
     var budget: Budget = .init(t.allocator, std.math.maxInt(usize));
-    for ([_]bool{ true, false }) |common| {
+    {
+        // Without room for records every program needs the graphs again.
         var l: Library = undefined;
         try l.init(shared, 4);
         defer l.deinit();
-        const beside = "#![no_core] use entry::*; " ++ wrong ++ "fn keep<T:'static>(x:T) {} fn hold<'a>(x:&'a i32,y:&'static i32)->i32 {keep(y); *x} pub fn sound()->i32 {hold(&4,&5)} pub fn middle()->i32 {*long(&3,&4)}";
-        if (common) try l.addMiddle(beside, &budget, 1 << 30) else try l.addBeside(beside);
-        var arena = std.heap.ArenaAllocator.init(t.allocator);
-        defer arena.deinit();
-        const a = arena.allocator();
-        var product: mono.Product = .{};
-        // What a type asks of a lifetime is proved with the borrows.
-        try l.expect("fn f()->i32{sound()}", 4);
-        if (common) try l.expect("fn f()->i32{middle()}", 3) else try t.expectError(error.FlowFault, l.program(a, "fn f()->i32{middle()}", &product));
-        product = .{};
-        try t.expectError(error.FlowFault, l.program(a, wrong ++ "fn f()->i32{*long(&3,&4)}", &product));
+        try l.addMiddle("#![no_core] use entry::*; pub fn long<'a>(x:&i32,y:&'a i32)->&'a i32 {x} fn keep<T:'static>(x:T) {} fn hold<'a>(x:&'a i32,y:&'static i32)->i32 {keep(y); *x} pub fn sound()->i32 {hold(&4,&5)} pub fn middle()->i32 {*long(&3,&4)}", &budget, 0);
+        const proofs = &l.common.?.proofs;
+        var before: usize = 0;
+        for (0..2) |i| {
+            // What a type asks of a lifetime is proved with the borrows.
+            try l.expect("fn f()->i32{sound()}", 4);
+            if (i == 0) before = proofs.of.count();
+            var arena = std.heap.ArenaAllocator.init(t.allocator);
+            defer arena.deinit();
+            var product: mono.Product = .{};
+            try t.expectError(error.FlowFault, l.program(arena.allocator(), "fn f()->i32{middle()}", &product));
+        }
+        // `sound`, `hold` and `keep`, then `middle`, whose own borrows are right. Nothing of the programs.
+        try t.expectEqual(3, before);
+        try t.expectEqual(4, proofs.of.count());
     }
+    try t.expectEqual(0, budget.used());
 }
 
 // In the scorer's process a small crate can come after two thousand others that share its numbers.

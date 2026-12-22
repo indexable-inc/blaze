@@ -39,7 +39,10 @@ fn ask(s: *Session, lanes: u32) !Database {
         s.global = g;
     }
     var db = try Database.initWithBase(s.a, s.lane.scratch.child, s.symbols, s.global.?, s.crates.items, counts, lanes, s.base, &@import("mono/mod.zig").above);
-    if (s.common) |c| db.common = c.of;
+    if (s.common) |c| {
+        db.common = c.of;
+        db.proofs = &c.of.proofs;
+    }
     return db;
 }
 

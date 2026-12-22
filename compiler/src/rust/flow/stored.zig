@@ -3,6 +3,7 @@
 //! - `.drop`: whether the place's type owes anything, and which function ends it;
 //! - a type, a constant, or a callee that names a parameter or a projection;
 //! - the locals from `Body.owing` on, which are dead where no drop they serve is owed.
+//! A graph is only ever of a body whose borrows were proved, here or by a program on the same layer (`proofs.zig`).
 //! What the key of a result has to hold is what `body/stored.zig` lists for its checked body.
 const std = @import("std");
 const g = @import("graph.zig");
@@ -13,6 +14,7 @@ const query = @import("../types/query.zig");
 const squeeze = @import("../../fast/squeeze.zig");
 const bodies = @import("../body/stored.zig");
 const flow = @import("mod.zig");
+const Proofs = @import("proofs.zig").Proofs;
 const Def = ids.Def;
 const Worker = @import("../items/mod.zig").CrateDatabase.Worker;
 const A = std.mem.Allocator;
@@ -135,11 +137,18 @@ fn run(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *flow.Cache, in_const: bo
     const checks = in_const or (q.kind(d) != .fn_ and q.kind(d) != .assoc_fn);
     const output = try types.fold.erase(ts, try declared(ts, q, d));
     var children: std.ArrayList(g.Body) = .empty;
-    // How long the borrows in a constant last is an answer that other bodies read.
-    const elsewhere = q.kind(d) != .anon_const and q.provedElsewhere(d);
-    return switch (try flow.family(a, ts, q, solved, &body.h, &body.t, output, q.db.crates[d.crate].options.edition, checks, &children, if (elsewhere) .graph else .whole)) {
+    // How long the borrows in a constant last is an answer that other bodies read, so each program finds it. A crate in
+    // the layer of the program may have a number that means another crate to others.
+    const shared = if (q.kind(d) != .anon_const and ts.global.layerOfDef(d) != ts.global.own) q.db.proofs else null;
+    const key: Proofs.Key = .{ .def = d, .in_const = in_const, .obligations = q.db.obligations };
+    const proved = if (shared) |p| p.has(key) else false;
+    return switch (try flow.family(a, ts, q, solved, &body.h, &body.t, output, q.db.crates[d.crate].options.edition, checks, &children, if (proved) .graph else .whole)) {
         .fault => |f| .{ .fault = f },
-        .body => |b| .{ .family = try keep(q.a, a, .{ .global = ts.global }, q, b, children.items) },
+        .body => |b| {
+            const kept = try keep(q.a, a, .{ .global = ts.global }, q, b, children.items);
+            if (shared) |p| if (!proved) try p.add(key);
+            return .{ .family = kept };
+        },
     };
 }
 
