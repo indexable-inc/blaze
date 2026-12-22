@@ -221,11 +221,13 @@ pub const Key = struct {
 const Question = struct { term: T, args: T };
 /// Each question has one place, and the last one there stays.
 const Lately = struct {
+    const Of = struct { term: T, form: T };
     asked: [1 << 16]Question = @splat(.{ .term = .err, .args = .err }),
     answers: [1 << 16]T = undefined,
+    closed: [1 << 16]Of = @splat(.{ .term = .err, .form = .err }),
 
-    fn at(key: Question) u16 {
-        return @truncate((@import("../map.zig").Context(Question){}).hash(key));
+    fn at(key: anytype) u16 {
+        return @truncate((@import("../map.zig").Context(@TypeOf(key)){}).hash(key));
     }
 };
 const Narrow = struct { key: Key, in_const: bool };
@@ -266,9 +268,8 @@ pub const Queue = struct {
     hidden: IdMap(T, T) = .empty,
     type_names: types.digest.Names = .{},
     records: code.records_api.Table = .empty,
-    /// What `represent` answered for types without parameters, and lately for others: the instances with one
-    /// list of arguments ask the same again and again.
-    represented: IdMap(T, T) = .empty,
+    /// What `represent` answered lately. A program has more types than are worth a table: the instances with one list
+    /// of arguments ask the same again and again, and others seldom.
     lately: ?*Lately = null,
     /// Whether no panic leaves a function, whatever its arguments.
     quieted: IdMap(Def, bool) = .empty,
@@ -578,18 +579,19 @@ pub const Queue = struct {
     /// The type a value has in code. A function item keeps the name the program gives it, wherever it
     /// stands, so that one type has one form. `demand` finds what runs under that name.
     pub fn represent(self: *Queue, term: T, args: T) anyerror!T {
-        if (!self.ts.flags(term).has_param) {
-            if (self.represented.get(term)) |known| return known;
-            const t = try self.settled(try witness.represent(self.ts, try self.concrete(term, T.no_args)));
-            try self.represented.put(self.a, term, t);
-            return t;
-        }
         const lately = self.lately orelse lately: {
             const made = try self.a.create(Lately);
             made.* = .{};
             self.lately = made;
             break :lately made;
         };
+        if (!self.ts.flags(term).has_param) {
+            const kept = &lately.closed[Lately.at(term)];
+            if (kept.term == term and term != T.err) return kept.form;
+            const t = try self.settled(try witness.represent(self.ts, try self.concrete(term, T.no_args)));
+            kept.* = .{ .term = term, .form = t };
+            return t;
+        }
         const key: Question = .{ .term = term, .args = args };
         const at = Lately.at(key);
         if (lately.asked[at].term == term and lately.asked[at].args == args) return lately.answers[at];
