@@ -146,7 +146,7 @@ test "rust.session plans host macros, skips unrelated targets and shares item qu
     const Fixture = struct {
         fn read(_: A, file: Str) !Str {
             if (std.mem.eql(u8, file, "input")) return "pub struct Marker; fn broken(_: Missing) {} extern \"Rust\" { #[lang=\"copy\"] fn hook(); } extern \"Rust\" { #[lang=\"copy\"] fn again(); }";
-            if (std.mem.eql(u8, file, "host")) return "#[cfg(proc_macro)] pub fn build(x: dep::Marker) { let _ = [0; 2]; } mod u8 {} fn typed(_:u8) {}";
+            if (std.mem.eql(u8, file, "host")) return "#[cfg(proc_macro)] pub fn build(x: dep::Marker) { let _ = [0; 2]; } mod u8 {} macro_rules! ident { ($t:ty)=>{$t} } fn typed(_:ident!(u8)) {}";
             return error.FileNotFound;
         }
         fn unit(name: Str) Unit {
@@ -162,14 +162,14 @@ test "rust.session plans host macros, skips unrelated targets and shares item qu
     const dep = (try p.next(&s, Fixture.read)).?;
     const root = (try p.next(&s, Fixture.read)).?;
     try t.expect(try p.next(&s, Fixture.read) == null);
-    try t.expectEqual(5, root.rows.len);
+    try t.expectEqual(6, root.rows.len);
     var db = try s.queries(1);
     var q = db.worker(a, 0);
     try t.expect(dep.faults().len != 0);
     try t.expect(q.lang(.copy) == null);
     try t.expectError(error.Reported, q.answer(dep.children(dep.table.root)[1]));
     try q.answer(root.children(root.table.root)[0]);
-    try q.answer(root.children(root.table.root)[2]);
+    try q.answer(root.children(root.table.root)[3]);
     const len = root.children(root.children(root.table.root)[0])[0];
     try t.expectEqual(@import("types/ty.zig").Term.prim(.usize), try q.typeOf(len));
     const sig = try q.signature(root.children(root.table.root)[0]);

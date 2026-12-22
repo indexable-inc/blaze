@@ -72,6 +72,7 @@ pub fn Database(comptime Names: type) type {
             current: ids.Crate,
             faults: std.ArrayList(cache.Fault) = .empty,
             stack: std.ArrayList(cache.Step) = .empty,
+            expansion: ?struct { owner: Def, depth: usize, buffer: ids.Buffer } = null,
             projection: ?*const @import("paths.zig").Projection = null,
 
             pub fn fail(q: *Q, d: Def, reason: []const u8) Error {
@@ -139,17 +140,29 @@ pub fn Database(comptime Names: type) type {
             pub fn src(q: *Q, d: Def, p: defs.Place) *const defs.Source {
                 return &q.db.crates[d.crate].sources()[@backingInt(p.buffer)];
             }
+            // Child queries on the same definition start at its declaration.
+            fn bufferOf(q: *Q, d: Def) ids.Buffer {
+                if (q.expansion) |e| if (e.owner == d and e.depth == q.stack.items.len) return e.buffer;
+                return q.row(d).place.buffer;
+            }
+            pub fn macroType(q: *Q, d: Def, n: tree.Index, ctx: *@import("context.zig").Context) Error!ty.Ty {
+                const out = q.db.crates[d.crate].output(.{ .buffer = q.bufferOf(d), .node = n }) orelse return q.fail(d, "unexpanded type macro");
+                const saved = q.expansion;
+                defer q.expansion = saved;
+                q.expansion = .{ .owner = d, .depth = q.stack.items.len, .buffer = out.buffer };
+                return @import("lower.zig").lower(q, d, ctx, out.node);
+            }
             pub fn source(q: *Q, d: Def) *const defs.Source {
-                return q.src(d, q.row(d).place);
+                return &q.db.crates[d.crate].sources()[@backingInt(q.bufferOf(d))];
             }
             pub fn node(q: *Q, d: Def) tree.Node {
-                return q.source(d).tree.get(q.row(d).place.node);
+                return q.src(d, q.row(d).place).tree.get(q.row(d).place.node);
             }
             pub fn path(q: *Q, d: Def, n: tree.Index) ?defs.Partial {
-                return q.db.crates[d.crate].path(.{ .buffer = q.row(d).place.buffer, .node = n });
+                return q.db.crates[d.crate].path(.{ .buffer = q.bufferOf(d), .node = n });
             }
             pub fn find(q: *Q, d: Def, n: tree.Index) ?Def {
-                return q.db.places.get(.{ .crate = d.crate, .place = .{ .buffer = q.row(d).place.buffer, .node = n } });
+                return q.db.places.get(.{ .crate = d.crate, .place = .{ .buffer = q.bufferOf(d), .node = n } });
             }
             pub fn lang(q: *Q, comptime item: query.LangItem) ?Def {
                 return q.db.langs.get(item);

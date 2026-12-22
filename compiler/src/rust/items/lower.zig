@@ -157,7 +157,7 @@ pub fn lower(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
         },
         .ty_dyn => |x| return @import("bounds.zig").dynamic(q, d, c, x.bounds),
         .ty_fn => return @import("signature.zig").pointer(q, d, c, n),
-        .ty_macro => return q.fail(d, "unexpanded type macro"),
+        .ty_macro => return q.macroType(d, n, c),
         .ty_typeof => return q.fail(d, "E0516"),
         .ty_unsafe_binder => return q.fail(d, "unsafe type binder"),
         .ty_pattern => return q.fail(d, "pattern type"),
