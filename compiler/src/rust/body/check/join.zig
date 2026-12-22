@@ -74,7 +74,16 @@ fn fits(c: anytype, from: T, to: T) !?Step {
         },
         .adt => |r| {
             if (y != .adt or r.def != y.adt.def) return null;
-            return if (try proves(c, .coerce_unsized, from, to)) .converts else null;
+            // `Box<Empty<?T>>` is a `Box<dyn Iterator<Item = u8>>`, which says what `?T` is.
+            return switch (try proof(c, .coerce_unsized, from, to)) {
+                .yes => .converts,
+                .ambiguous => for (c.ts.items(r.args), c.ts.items(y.adt.args)) |have, want| {
+                    if (have.sort != .ty) continue;
+                    const v = c.ts.get(c.table.shallow(have.term()));
+                    if (v == .infer or c.ts.tag(c.table.shallow(want.term())) == .infer) break null;
+                } else .converts,
+                else => null,
+            };
         },
         else => return null,
     }
@@ -94,12 +103,16 @@ fn unsizes(c: anytype, source: T, target: T) !bool {
 }
 
 pub fn proves(c: anytype, comptime item: @import("../../types/query.zig").LangItem, from: T, to: T) !bool {
-    const tr = c.q.lang(item) orelse return false;
+    return try proof(c, item, from, to) == .yes;
+}
+
+fn proof(c: anytype, comptime item: @import("../../types/query.zig").LangItem, from: T, to: T) !@FieldType(solver.Result, "status") {
+    const tr = c.q.lang(item) orelse return .no;
     var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try calls.environment(c));
     const snap = c.table.snapshot();
     // `ops.coerce` states this goal again where the value is written.
     defer c.table.rollback(snap);
-    return (try s.prove(try s.traitGoal(tr, try c.ts.list(&.{ .of(.ty, from), .of(.ty, to) })))).status == .yes;
+    return (try s.prove(try s.traitGoal(tr, try c.ts.list(&.{ .of(.ty, from), .of(.ty, to) })))).status;
 }
 
 /// Two different functions share a pointer type at once, an unsafe one if either is unsafe.
@@ -120,7 +133,8 @@ fn functions(c: anytype, a: T, b: T) !?T {
 fn pointer(c: anytype, v: T) !?T {
     switch (c.ts.get(v)) {
         .fn_ptr => return v,
-        .fn_def => |f| return try calls.pointer(c, f.def, f.args),
+        // The length in `fn([u8; size_of::<u32>()])` is not a number yet.
+        .fn_def => |f| return try calls.normalized(c, try calls.pointer(c, f.def, f.args)),
         .closure => |f| {
             const s = try c.lambda.get(f.def);
             if (s.captures.len != 0 or c.lambda.mentioned.contains(f.def)) return null;

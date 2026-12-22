@@ -19,6 +19,7 @@ const Memo = @import("../types/solve/root.zig").Cache;
 /// The database over real crates; small tests bring a crate of their own.
 /// A definition's number leaves the crate this many.
 pub const most_crates = 1 << 11;
+pub const Fault = cache.Fault;
 pub const CrateDatabase = Database(@import("../names/crate.zig").Crate);
 
 pub fn Database(comptime Names: type) type {
@@ -122,6 +123,7 @@ pub fn Database(comptime Names: type) type {
             checked: *const fn (*Worker, Def) Error!query.Stored,
             graph: *const fn (q: *Worker, d: Def, in_const: bool) Error!query.Stored,
             closures: *const fn (*Worker, Def) Error![]const @import("signature.zig").Closure,
+            held: *const fn (*Worker, Def) Error![]const @import("signature.zig").Held,
             revealed: *const fn (*Worker, Def) Error!ty.Ty,
             /// The value of a constant that a type names, for arguments without regions and inference variables.
             constant: *const fn (*Worker, Def, ty.Term) A.Error!query.Answer,
@@ -157,6 +159,8 @@ pub fn Database(comptime Names: type) type {
             trail: std.ArrayList(cache.Fault) = .empty,
             /// Where the innermost question's part of `trail` starts.
             heard: usize = 0,
+            /// The fault behind the last refusal, also one that was reported before. Null when none is known.
+            why: ?cache.Fault = null,
 
             pub fn reader(q: *Q) A.Error!*Worker {
                 if (q.lent) |w| return w;
@@ -186,6 +190,7 @@ pub fn Database(comptime Names: type) type {
             }
 
             pub fn note(q: *Q, f: cache.Fault) A.Error!void {
+                q.why = f;
                 try q.faults.append(q.a, f);
                 try q.hear(&.{f});
             }
@@ -221,6 +226,12 @@ pub fn Database(comptime Names: type) type {
                 }
             }
 
+            /// Like `tell`, for faults that made the library refuse an answer.
+            pub fn refuse(q: *Q, list: []const cache.Fault) A.Error!void {
+                try q.tell(list);
+                q.why = if (list.len != 0) list[0] else null;
+            }
+
             pub const Mark = struct { faults: usize, trail: usize };
             pub fn mark(q: *const Q) Mark {
                 return .{ .faults = q.faults.items.len, .trail = q.trail.items.len };
@@ -233,6 +244,7 @@ pub fn Database(comptime Names: type) type {
             }
             /// Drops the faults since `m`, whose failure the caller has dealt with.
             pub fn forget(q: *Q, m: Mark) void {
+                q.why = null;
                 q.faults.shrinkRetainingCapacity(m.faults);
                 q.trail.shrinkRetainingCapacity(@min(m.trail, q.trail.items.len));
             }
@@ -313,7 +325,11 @@ pub fn Database(comptime Names: type) type {
                 return (try cache.ask(q, d, .coroutine, query.Coroutine, @import("signature.zig").coroutine)).*;
             }
             pub fn held(q: *Q, d: Def) Error!ty.List {
-                return (try cache.ask(q, d, .held, ty.List, @import("signature.zig").held)).*;
+                return @import("signature.zig").held(q, d);
+            }
+            pub fn suspended(q: *Q, d: Def) Error![]const @import("signature.zig").Held {
+                const sig = @import("signature.zig");
+                return (try cache.ask(q, d, .suspended, []const sig.Held, sig.suspended)).*;
             }
             pub fn revealed(q: *Q, d: Def) Error!ty.Ty {
                 return (try cache.ask(q, d, .revealed, ty.Ty, @import("signature.zig").revealed)).*;

@@ -20,9 +20,9 @@ fn wordField(ts: ty.Types, t: ty.Ty) bool {
     return values.registerField(ts, t, 8) and registerWidth(ts, t) == 8;
 }
 
-/// A type of its own whose fields its declaration gives: a struct, union, enum or closure.
+/// A type of its own whose fields its declaration gives: a struct, union, enum, closure or coroutine.
 pub fn nominal(ts: ty.Types, t: ty.Ty) bool {
-    return ts.tag(t) == .adt or ts.tag(t) == .closure;
+    return ts.tag(t) == .adt or ts.tag(t) == .closure or ts.tag(t) == .coroutine;
 }
 
 pub const Table = IdMap(ty.Ty, Record);
@@ -115,6 +115,7 @@ pub const Record = struct {
             return .{ .fields = fields, .info = try cache.get(t), .c = false };
         }
         if (ts.tag(t) == .closure) return .{ .fields = try cache.captures(t), .info = try cache.get(t), .c = false };
+        if (ts.tag(t) == .coroutine) return .{ .fields = (try cache.frame(t)).fields, .info = try cache.get(t), .c = false };
         if (ts.tag(t) != .adt) return error.ExpectedRecord;
         const a = cache.types.get(t).adt;
         const adt = try cache.items.adt(a.def);
@@ -147,7 +148,7 @@ pub fn remember(table: *Table, gpa: std.mem.Allocator, cache: anytype, whole: ty
     const t = ts.bare(whole);
     try inside(table, gpa, cache, t);
     switch (ts.tag(t)) {
-        .adt, .closure, .tuple => if (table.get(t)) |rec| if (rec.fault) |err| return err,
+        .adt, .closure, .coroutine, .tuple => if (table.get(t)) |rec| if (rec.fault) |err| return err,
         else => {},
     }
     var at = t;
@@ -164,13 +165,13 @@ fn inside(table: *Table, gpa: std.mem.Allocator, cache: anytype, whole: ty.Ty) !
         inline .array, .slice => |s| return inside(table, gpa, cache, s.elem),
         inline .ref, .ptr => |p| {
             const tag = ts.tag(p.ty);
-            if ((tag != .adt and tag != .closure and tag != .tuple) or table.contains(t)) return;
+            if ((tag != .adt and tag != .closure and tag != .coroutine and tag != .tuple) or table.contains(t)) return;
             const known = if (table.get(p.ty)) |pointee| if (pointee.fault == null) pointee.info.metadata else null else null;
             const metadata = if (known) |m| m else cache.metadata(p.ty);
             const rec: Record = if (metadata) |m| .{ .fields = &.{}, .info = .{ .metadata = m }, .c = false } else |err| try failed(err);
             return table.put(gpa, t, rec);
         },
-        .adt, .closure, .tuple => {
+        .adt, .closure, .coroutine, .tuple => {
             if (t == ty.Ty.unit or table.contains(t)) return;
             const rec = Record.query(cache, t) catch |err| try failed(err);
             try table.put(gpa, t, rec);
@@ -195,6 +196,26 @@ pub fn fieldHome(c: *C, rec: Record, base: V, index: usize) !@import("places.zig
     return .{ .base = base, .offset = @intCast(rec.info.offsets[index]), .size = if (rec.compact()) try @import("places.zig").width(c.ts, rec.fields[index], c.records) else 8 };
 }
 
+/// What makes a coroutine writes: the state in which nothing ran, and each capture in the tuple of them.
+fn started(a: std.mem.Allocator, ts: ty.Types, table: ?*const Table, t: ty.Ty, ag: @FieldType(g.Rvalue, "aggregate"), pool: []const g.Operand) !struct { operands: []const g.Operand, fields: []const ty.Ty, offsets: []const u64 } {
+    const made = ag.kind.coroutine;
+    if (ts.tag(t) != .coroutine or !std.meta.eql(ts.get(t).coroutine, .{ .def = made.def, .args = made.args })) return error.InvalidRecord;
+    const rec = try lookup(table, t);
+    const own = try lower.range(g.Operand, pool, ag.fields);
+    const held: Record = if (rec.fields[1] == ty.Ty.unit) .{ .fields = &.{}, .info = .{}, .c = false } else try lookup(table, rec.fields[1]);
+    if (own.len != held.fields.len) return error.InvalidRecord;
+    const operands = try a.alloc(g.Operand, own.len + 1);
+    const fields = try a.alloc(ty.Ty, own.len + 1);
+    const offsets = try a.alloc(u64, own.len + 1);
+    @memcpy(operands[1..], own);
+    @memcpy(fields[1..], held.fields);
+    for (offsets[1..], 0..) |*at, i| at.* = rec.info.offsets[1] + held.info.offsets[i];
+    fields[0] = rec.fields[0];
+    offsets[0] = rec.info.offsets[0];
+    operands[0] = .{ .constant = .{ .ty = fields[0], .value = .{ .term = try ts.make(.{ .ct_int = .{ .ty = fields[0], .w0 = 0, .w1 = 0, .w2 = 0, .w3 = 0 } }) } } };
+    return .{ .operands = operands, .fields = fields, .offsets = offsets };
+}
+
 pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
     const rec = try lookup(c.records, dest.t);
     if (rec.enumeration) |e| return enums.assign(c, dest, e, r);
@@ -204,6 +225,10 @@ pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
             try values.put(c, dest, try values.read(c, op));
         },
         .aggregate => |ag| {
+            if (ag.kind == .coroutine) {
+                const s = try started(c.b.allocator, c.ts, c.records, dest.t, ag, c.body.operands);
+                return values.aggregate(c, dest, s.operands, s.fields, s.offsets);
+            }
             const part = try rec.written(c.ts, dest.t, ag.kind);
             if (ag.fields.len != part.len) return error.InvalidRecord;
             const fields = try lower.range(g.Operand, c.body.operands, ag.fields);
@@ -327,12 +352,18 @@ const eval = @import("eval.zig");
 pub fn evalAggregate(self: *eval.Frame, dst: eval.Slot, ag: @FieldType(g.Rvalue, "aggregate")) !void {
     const rec = try lookup(self.table, dst.t);
     if (rec.enumeration) |e| return enums.evalAggregate(self, dst, e, ag);
+    if (ag.kind == .coroutine) {
+        const s = try started(self.a, self.ts, self.table, dst.t, ag, self.body.operands);
+        return evalEach(self, dst, s.operands, s.fields, s.offsets);
+    }
     const part = try rec.written(self.ts, dst.t, ag.kind);
     try evalFields(self, dst, ag.fields, rec.fields[part.start..][0..part.len], rec.info.offsets[part.start..][0..part.len]);
 }
-/// An operand may read the destination, so build the value beside it.
 pub fn evalFields(self: *eval.Frame, dst: eval.Slot, ops: g.Range, fields: []const ty.Ty, offsets: []const u64) !void {
-    const operands = try lower.range(g.Operand, self.body.operands, ops);
+    return evalEach(self, dst, try lower.range(g.Operand, self.body.operands, ops), fields, offsets);
+}
+/// An operand may read the destination, so build the value beside it.
+fn evalEach(self: *eval.Frame, dst: eval.Slot, operands: []const g.Operand, fields: []const ty.Ty, offsets: []const u64) !void {
     if (operands.len != fields.len) return error.InvalidRecord;
     const info = try self.shape(dst.t);
     var temp: eval.Slot = .{ .t = dst.t, .address = try self.mem.alloc(self.a, info.size, info.alignment) };
@@ -433,7 +464,7 @@ pub fn holdsInteger(ts: ty.Types, records: ?*const Table, t: ty.Ty) bool {
         .tuple => for (ts.items(ts.get(t).tuple.elems)) |elem| {
             if (holdsInteger(ts, records, elem.term())) break true;
         } else false,
-        .adt, .closure => fields: {
+        .adt, .closure, .coroutine => fields: {
             const rec = lookup(records, t) catch break :fields false;
             if (rec.info.class == .vector) break :fields false;
             break :fields for (rec.fields) |field| {
