@@ -211,10 +211,11 @@ pub fn scratchDir(a: A, io: Io) !S {
 }
 
 const nightly = "nightly-2026-11-15";
-const triple = @tagName(@import("builtin").cpu.arch) ++ switch (@import("builtin").os.tag) {
-    .macos => "-apple-darwin",
-    .windows => "-pc-windows-msvc",
-    else => "-unknown-linux-gnu",
+/// Under Rosetta this program is an x86_64 one and the toolchain is still the machine's, so its own processor names none.
+const triples: []const S = switch (@import("builtin").os.tag) {
+    .macos => &.{ "aarch64-apple-darwin", "x86_64-apple-darwin" },
+    .windows => &.{@tagName(@import("builtin").cpu.arch) ++ "-pc-windows-msvc"},
+    else => &.{@tagName(@import("builtin").cpu.arch) ++ "-unknown-linux-gnu"},
 };
 
 /// The folder of the pinned toolchain. Nothing here starts rustup: its `rustc` loads a toolchain that it does not find
@@ -234,13 +235,13 @@ pub fn toolchain(a: A, io: Io) !S {
 }
 
 fn installed(a: A, io: Io, homes: []const S) !S {
-    for (homes) |home| {
-        const dir = try std.fs.path.join(a, &.{ home, "toolchains", nightly ++ "-" ++ triple });
+    for (homes) |home| for (triples) |triple| {
+        const dir = try std.fs.path.join(a, &.{ home, "toolchains", try std.mem.concat(a, u8, &.{ nightly, "-", triple }) });
         return Io.Dir.cwd().realPathFileAlloc(io, dir, a) catch |err| switch (err) {
             error.FileNotFound => continue,
             else => |e| return e,
         };
-    }
+    };
     return error.MissingToolchain;
 }
 
@@ -256,8 +257,12 @@ test "rust.ladder a missing toolchain is an error, and no search installs one" {
     try t.expectError(error.MissingToolchain, installed(a, t.io, &.{ home, "/nowhere" }));
     var entries = tmp.dir.iterate();
     try t.expectEqual(null, try entries.next(t.io));
-    try tmp.dir.createDirPath(t.io, "toolchains/" ++ nightly ++ "-" ++ triple);
-    try t.expect(std.mem.startsWith(u8, try installed(a, t.io, &.{ "/nowhere", home }), home));
+    for (triples) |triple| {
+        const dir = try std.fs.path.join(a, &.{ "toolchains", try std.mem.concat(a, u8, &.{ nightly, "-", triple }) });
+        try tmp.dir.createDirPath(t.io, dir);
+        try t.expectEqualStrings(try std.fs.path.join(a, &.{ home, dir }), try installed(a, t.io, &.{ "/nowhere", home }));
+        try tmp.dir.deleteTree(t.io, "toolchains");
+    }
 }
 
 /// Where the words `rustc +nightly` of a `command` are in it.

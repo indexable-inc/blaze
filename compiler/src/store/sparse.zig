@@ -37,6 +37,11 @@ pub fn Sparse(comptime T: type) type {
             return &valuesOf(s.it, s.groups)[here.before + @popCount(here.has & (bit - 1))];
         }
 
+        /// All values, in the order of their numbers.
+        pub fn present(s: Self) []const T {
+            return valuesOf(s.it, s.groups)[0..s.values];
+        }
+
         inline fn valuesOf(it: [*]align(room) const Group, groups: usize) [*]const T {
             return @ptrCast(@alignCast(it + groups));
         }
