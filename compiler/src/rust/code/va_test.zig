@@ -5,13 +5,27 @@ const ty = @import("../types/ty.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
 const native = @import("native_test.zig");
 const lower = @import("lower.zig");
-const x86 = @import("../../codegen/x86_64.zig");
+const Target = @import("abi.zig").Target;
 
 // Exhaust GP registers while XMM registers still have room. The shared
 // overflow area must then advance through i32, f64, i32 and f64 in order.
 const kinds = "ididididididdddid";
 
-test "rust.code SysV variadic definition crosses both register limits" {
+test "rust.code C variadic definitions cross both register limits" {
+    switch (host.cpu.arch) {
+        .x86_64 => {
+            try check(.sysv);
+            try check(.win64);
+        },
+        .aarch64 => {
+            if (host.os.tag.isDarwin()) try check(.apple_arm64);
+            try check(.aapcs64);
+        },
+        else => return error.SkipZigTest,
+    }
+}
+
+fn check(comptime target: Target) !void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -53,19 +67,29 @@ test "rust.code SysV variadic definition crosses both register limits" {
 
     var module: ssa.Module = .{};
     const id = try module.addFunction(a, try lower.lowerWith(a, ts, &body, .{
-        .target = .sysv,
+        .target = target,
         .export_c = true,
         .variadic_definition = true,
         .intrinsics = &intrinsics,
     }));
-    var image = try x86.compileModule(a, &module, .native);
-    defer image.deinit(a);
-    const native_sysv = host.cpu.arch == .x86_64 and host.os.tag != .windows;
     var scratch = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer scratch.deinit();
-    var code: @import("../../codegen/jit.zig").JitArena = if (native_sysv) try @import("../../codegen/jit.zig").JitArena.load(a, &image) else undefined;
-    defer if (native_sysv) code.deinit();
-    const run = if (native_sysv) try code.getFn(*const fn (u64, ...) callconv(.c) u64, id) else undefined;
+    var code = try native.publishAbi(a, &module, target);
+    defer code.deinit();
+    const convention: std.lang.CallingConvention = switch (target) {
+        .apple_arm64 => .{ .aarch64_aapcs_darwin = .{} },
+        .aapcs64 => .{ .aarch64_aapcs = .{} },
+        .sysv => .{ .x86_64_sysv = .{} },
+        .win64 => .{ .x86_64_win = .{} },
+    };
+    // On Darwin Zig cannot issue an AAPCS variadic call. For this row all
+    // integers fit in x0..7 and the only stack arguments are two doubles,
+    // so a fixed prototype gives exactly the AAPCS argument locations.
+    const Caller = if (target == .aapcs64 and host.os.tag.isDarwin())
+        *const fn (u64, i32, f64, i32, f64, i32, f64, i32, f64, i32, f64, i32, f64, f64, f64, f64, i32, f64) callconv(.c) u64
+    else
+        *const fn (u64, ...) callconv(convention) u64;
+    const run = try code.getFn(Caller, id);
     var prng = std.Random.DefaultPrng.init(927);
     const rng = prng.random();
     for (0..2048) |_| {
@@ -92,6 +116,6 @@ test "rust.code SysV variadic definition crosses both register limits" {
         }
         const result = try lower.evaluator.program(scratch.allocator(), ts, &body, &.{seed}, &.{}, 512, .{ .intrinsics = &intrinsics, .varargs = &values });
         try std.testing.expectEqual(@as(u128, expected), result);
-        if (native_sysv) try std.testing.expectEqual(expected, run(seed, i[0], d[0], i[1], d[1], i[2], d[2], i[3], d[3], i[4], d[4], i[5], d[5], d[6], d[7], d[8], i[6], d[9]));
+        try std.testing.expectEqual(expected, run(seed, i[0], d[0], i[1], d[1], i[2], d[2], i[3], d[3], i[4], d[4], i[5], d[5], d[6], d[7], d[8], i[6], d[9]));
     }
 }
