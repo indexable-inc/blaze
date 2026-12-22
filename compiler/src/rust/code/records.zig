@@ -139,17 +139,23 @@ pub const Record = struct {
 };
 
 /// Record the layouts that code using a value of type `t` can ask for: its own, those of the
-/// fields inside it, and, for a pointer, those of what it points at.
+/// fields inside it, and those of all that a place reaches from it by pointers and elements alone:
+/// such a step names no type, so nothing else asks for them.
 /// The pointee of a field needs only whether the pointer is thin, or types that grow would never end.
 pub fn remember(table: *Table, gpa: std.mem.Allocator, cache: anytype, whole: ty.Ty) !void {
     const ts: ty.Types = cache.types;
     const t = ts.bare(whole);
     try inside(table, gpa, cache, t);
-    switch (ts.get(t)) {
-        inline .ref, .ptr => |p| try inside(table, gpa, cache, p.ty),
+    switch (ts.tag(t)) {
         .adt, .closure, .tuple => if (table.get(t)) |rec| if (rec.fault) |err| return err,
         else => {},
     }
+    var at = t;
+    while (true) : (try inside(table, gpa, cache, at)) at = ts.bare(switch (ts.get(at)) {
+        inline .ref, .ptr => |p| p.ty,
+        inline .array, .slice => |s| s.elem,
+        else => return,
+    });
 }
 fn inside(table: *Table, gpa: std.mem.Allocator, cache: anytype, whole: ty.Ty) !void {
     const ts: ty.Types = cache.types;
