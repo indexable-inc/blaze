@@ -16,7 +16,7 @@ const now = @import("../accel/platform.zig").now;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
-pub const Rung = enum { lex, syntax, items };
+pub const Rung = enum { lex, syntax, graph, items };
 
 const File = struct { crate: u32, edition: Edition, path: []const u8 };
 
@@ -102,7 +102,7 @@ fn faultAt(a: Allocator, kind: []const u8, src: []const u8, offset: u32) !Fault 
 
 const Cluster = struct { kind: []const u8, files: u32 = 0, crates: u32 = 0, sole: u32 = 0, last: u32 = std.math.maxInt(u32), path: []const u8, fault: Fault };
 
-pub const Options = struct { rung: Rung = .syntax, top: usize = 25, failures: bool = false, all_files: bool = false, jobs: u32 = 0 };
+pub const Options = struct { rung: Rung = .syntax, top: usize = 25, failures: bool = false, all_files: bool = false, jobs: u32 = 0, oracle: bool = false, unlocked: bool = false };
 
 pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u8 {
     var opts: Options = .{};
@@ -110,6 +110,10 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
     for (args) |arg| {
         if (std.mem.startsWith(u8, arg, "--rung=")) {
             opts.rung = std.meta.stringToEnum(Rung, arg["--rung=".len..]) orelse return error.UnknownRung;
+        } else if (std.mem.eql(u8, arg, "--oracle")) {
+            opts.oracle = true;
+        } else if (std.mem.eql(u8, arg, "--unlocked")) {
+            opts.unlocked = true;
         } else if (std.mem.startsWith(u8, arg, "--top=")) {
             opts.top = try std.fmt.parseInt(usize, arg["--top=".len..], 10);
         } else if (std.mem.eql(u8, arg, "--failures")) {
@@ -133,6 +137,11 @@ pub fn run(a: Allocator, io: Io, roots: []const []const u8, opts: Options, w: *I
         if (!@hasDecl(rust, "names")) return error.NamesUnavailable;
         return @import("items.zig").run(rust.names, a, io, roots, opts, w);
     }
+    if (opts.rung == .graph) {
+        if (roots.len != 1) return error.ExpectedOneCorpus;
+        return @import("graph.zig").run(a, io, roots[0], opts.top, opts.oracle, opts.unlocked, w);
+    }
+    if (opts.oracle or opts.unlocked) return error.RequiresGraph;
     var crates: std.ArrayList([]const u8) = .empty;
     var files: std.ArrayList(File) = .empty;
     for (roots) |root| {
@@ -333,6 +342,7 @@ fn collectAll(a: Allocator, io: Io, root: []const u8, crates: *std.ArrayList([]c
 }
 
 test {
+    _ = @import("graph.zig");
     _ = @import("items.zig");
 }
 
