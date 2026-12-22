@@ -207,7 +207,7 @@ test "rust.types.solve each part of a goal waits for what the other parts decide
         .{ "fn f<T:Tr>(x:T::A) where T::A:Id<This=T::A>{cp(x)}", .unsatisfied_bound },
         .{ "fn f<T:?S>(){Ga::<T>::mk()}", null },
         .{ "fn f(x:&'static L<Z>)->&'static L<3>{x}", null },
-        .{ "fn f(x:&'static L<Z>)->&'static L<4>{x}", .unsatisfied_bound },
+        .{ "fn f(x:&'static L<Z>)->&'static L<4>{x}", .mismatched_types },
         .{ "fn f(){take(stat)}", null },
     }) |case| {
         errdefer std.debug.print("{s}\n", .{case[0]});

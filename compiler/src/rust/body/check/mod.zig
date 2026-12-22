@@ -559,7 +559,12 @@ pub fn Context(comptime Q: type) type {
                 .cast => |x| {
                     const target = try c.written(x.ty, .{ .expr = e });
                     if (coerces(c.ts.get(try calls.known(c, target)))) {
-                        return castInto(c, x.value, try c.hinted(x.value, target), target);
+                        // `Arc::downgrade(a) as Weak<dyn Tr>`: the call gives its own type, which the cast converts.
+                        const own = switch (c.b.exprs[@backingInt(x.value)]) {
+                            .call, .method => !omitted.omitted(c.b, x.value),
+                            else => false,
+                        };
+                        return castInto(c, x.value, try c.hinted(x.value, if (own) null else target), target);
                     }
                     const source = try c.expr(x.value, null);
                     const left = c.ts.get(c.table.shallow(source));
