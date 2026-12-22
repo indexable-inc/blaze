@@ -404,7 +404,7 @@ pub fn assertions(queue: anytype, b: g.Body, depth: u32) !?*Assertions {
 
 /// The item of the function that a failed bounds check calls.
 pub fn boundsKey(queue: anytype) !T {
-    return queue.ts.make(.{ .fn_def = .{ .def = try ids.Def.init(@fromBackingInt(@intCast(queue.q.db.crates.len)), 0), .args = T.no_args } });
+    return queue.ts.make(.{ .fn_def = .{ .def = try ids.Def.init(.made, 0), .args = T.no_args } });
 }
 
 /// The assertion ABI supplies length first. Rust expects index first.

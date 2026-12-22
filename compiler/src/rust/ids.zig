@@ -4,7 +4,12 @@ const std = @import("std");
 /// Interned text. The interner is append-only and shared by the session.
 pub const Symbol = enum(u32) { empty = 0, _ };
 
-pub const Crate = enum(u32) { _ };
+pub const Crate = enum(u32) {
+    /// Owns the functions that the compiler makes itself. The last number, so that no crate of a program has it,
+    /// however many there are: programs share numbers, and one of them gets the highest.
+    made = std.math.maxInt(@FieldType(Def, "crate")),
+    _,
+};
 
 /// A definition anywhere in the session. The crate part gives each crate its
 /// own dense range, so crates number their definitions independently.

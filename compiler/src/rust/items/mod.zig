@@ -20,7 +20,7 @@ const Memo = @import("../types/solve/root.zig").Cache;
 
 /// The database over real crates; small tests bring a crate of their own.
 /// A definition's number leaves the crate this many.
-pub const most_crates = 1 << 11;
+pub const most_crates = @backingInt(ids.Crate.made);
 pub const Fault = cache.Fault;
 /// After the topics of the cache, for `Reads`: the type that a use gives a constant argument.
 pub const expected_topic = cache.Table.width;
