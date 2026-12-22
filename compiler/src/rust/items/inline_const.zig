@@ -211,11 +211,11 @@ fn groundArgs(q: anytype, d: Def, def: Def, path: Index) Error!?ty.List {
 }
 
 // Only forms whose type is fixed without contextual body inference.
-pub fn inlineConstant(q: anytype, d: Def) Error!ty.Ty {
+pub fn inlineConstant(q: anytype, d: Def) Error!?ty.Ty {
     return blockType(q, d, q.row(d).place.node, 0);
 }
 
-fn expandedType(q: anytype, d: Def, n: Index, depth: u32) Error!ty.Ty {
+fn expandedType(q: anytype, d: Def, n: Index, depth: u32) Error!?ty.Ty {
     if (depth >= 128) return q.fail(d, "inline constant expansion depth");
     const out = q.db.crates[d.crate].output(.{ .buffer = q.bufferOf(d), .node = n }) orelse return q.fail(d, "inline constant macro tail");
     const saved = q.expansion;
@@ -224,7 +224,7 @@ fn expandedType(q: anytype, d: Def, n: Index, depth: u32) Error!ty.Ty {
     return tailType(q, d, out.node, depth + 1);
 }
 
-fn blockType(q: anytype, d: Def, n: Index, depth: u32) Error!ty.Ty {
+fn blockType(q: anytype, d: Def, n: Index, depth: u32) Error!?ty.Ty {
     const tr = &q.source(d).tree;
     const stmts = tr.list(tr.as(.block, n).stmts);
     if (stmts.len == 0) return .unit;
@@ -233,12 +233,12 @@ fn blockType(q: anytype, d: Def, n: Index, depth: u32) Error!ty.Ty {
         .stmt_expr => |s| if (s.attrs.len != 0) return q.fail(d, "conditional inline constant tail") else if (s.semi == .yes) return .unit else unparen(tr, s.value),
         .stmt_macro => |s| if (s.attrs.len != 0) return q.fail(d, "conditional inline constant tail") else if (s.semi == .yes) return .unit else return expandedType(q, d, last, depth),
         .stmt_empty, .stmt_let => return .unit,
-        else => return q.fail(d, "inline constant requires body inference"),
+        else => return null,
     };
     return tailType(q, d, tail, depth);
 }
 
-fn tailType(q: anytype, d: Def, n: Index, depth: u32) Error!ty.Ty {
+fn tailType(q: anytype, d: Def, n: Index, depth: u32) Error!?ty.Ty {
     const tr = &q.source(d).tree;
     const tail = unparen(tr, n);
     if (tail == .none) return q.fail(d, "missing inline constant tail");
@@ -270,5 +270,5 @@ fn tailType(q: anytype, d: Def, n: Index, depth: u32) Error!ty.Ty {
         else => {},
     }
     if (try infer(q, d, tail)) |result| return result;
-    return q.fail(d, "inline constant requires body inference");
+    return null;
 }

@@ -240,7 +240,7 @@ pub fn Database(comptime Names: type) type {
                 switch (q.row(d).const_context) {
                     .array_length => return .prim(.usize),
                     .condition => return .prim(.bool),
-                    .inline_body => return @import("inline_const.zig").inlineConstant(q, d),
+                    .inline_body => if (try @import("inline_const.zig").inlineConstant(q, d)) |result| return result,
                     .parameter => |parameter_def| {
                         const declared = try q.typeOf(parameter_def);
                         const flags = q.types.flags(declared);
@@ -254,9 +254,25 @@ pub fn Database(comptime Names: type) type {
                     return .prim((try q.adt(adt_def)).repr.int orelse .isize);
                 }
                 try q.answer(owner);
-                const raw = q.db.expected[q.db.offsets[d.crate] + d.index].load(.acquire);
+                const cell = &q.db.expected[q.db.offsets[d.crate] + d.index];
+                var raw = cell.load(.acquire);
+                if (raw == @backingInt(ty.Term.err) and q.db.indexed) {
+                    // The same checked body supplies closure signatures and
+                    // the types inferred for its anonymous constants.
+                    var root = owner;
+                    while (q.kind(root) == .closure or q.kind(root) == .anon_const)
+                        root = q.parent(root) orelse return q.fail(d, "anonymous constant enclosing body");
+                    switch (q.kind(root)) {
+                        .fn_, .assoc_fn, .const_, .assoc_const, .static => _ = try q.closures(root),
+                        else => {},
+                    }
+                    raw = cell.load(.acquire);
+                }
                 if (raw == @backingInt(ty.Term.err)) return q.fail(d, "anonymous constant expected type");
-                return @fromBackingInt(raw);
+                const result: ty.Ty = @fromBackingInt(raw);
+                if (q.row(d).const_context == .inline_body and q.types.flags(result).has_region)
+                    return q.fail(d, "inline constant erased regions");
+                return result;
             }
 
             pub fn answer(q: *Q, d: Def) Error!void {

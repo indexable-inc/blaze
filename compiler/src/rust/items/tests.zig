@@ -483,3 +483,31 @@ test "rust.items overlap respects upstream ownership after substitution" {
     }
     try t.expectEqual(3, count);
 }
+
+test "rust.items infer inline constant types from the enclosing body" {
+    const Session = @import("../session.zig").Session;
+    const Input = struct {
+        fn read(_: std.mem.Allocator, _: []const u8) ![]const u8 {
+            return "fn f()->u16 { const { 3 } } fn g()->bool { const { 3 } }";
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var s = try Session.init(a, &.{});
+    const root = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .file = "input.rs", .name = "input", .read = Input.read, .edition = .rust2021 });
+    try t.expectEqual(0, root.faults().len);
+    var db = try s.queries(1);
+    var q = db.worker(a, 0);
+    errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{f.reason});
+    try q.buildIndex();
+    var count: usize = 0;
+    for (db.definitions) |d| {
+        if (q.kind(d) != .anon_const) continue;
+        if (count == 0) {
+            try t.expectEqual(ty.Term.prim(.u16), try q.typeOf(d));
+        } else try t.expectError(error.Reported, q.typeOf(d));
+        count += 1;
+    }
+    try t.expectEqual(2, count);
+}
