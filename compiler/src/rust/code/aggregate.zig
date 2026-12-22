@@ -54,7 +54,7 @@ const Shape = struct {
                 const size = (try values.layoutOf(s.ts, s.table, x.elem)).size;
                 for (0..@intCast(info.size / size)) |i| try s.walk(x.elem, at + i * size);
             },
-            .tuple, .adt, .closure, .coroutine => {
+            .tuple, .adt, .closure, .coroutine, .coroutine_closure => {
                 const rec = try records.lookup(s.table, t);
                 if (rec.info.class == .vector) return error.GapCAggregate;
                 if (rec.enumeration == null) {

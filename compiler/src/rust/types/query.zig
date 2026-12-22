@@ -139,6 +139,9 @@ pub const Callable = struct {
     signature: Signature,
     captures: ty.List,
     known: Known = .all,
+    /// Of an async closure: a future of one call can borrow from the closure itself, so no two calls
+    /// need give the same type.
+    lends: bool = false,
 
     /// A closure in the body being checked can wait for a type to know what it captures, and so its kind.
     pub const Known = enum { signature, kind, all };
@@ -148,8 +151,15 @@ pub const Coroutine = struct {
     resume_ty: ty.Term,
     yield_ty: ty.Term,
     output: ty.Term,
+    captures: ty.List = .no_args,
+    /// Of an async closure: where its last captures come from. The first are the arguments of the call.
+    taken: []const Taken = &.{},
 
     pub const Kind = enum { future, gen, async_gen, plain };
+    /// A place in the closure: a capture of it and the way from there. A closure that one call uses up
+    /// gives its captures whole, and any other lends these places.
+    pub const Taken = struct { capture: u32, path: []const Step = &.{} };
+    pub const Step = union(enum) { deref, field: u32 };
 };
 
 pub const Adt = struct {

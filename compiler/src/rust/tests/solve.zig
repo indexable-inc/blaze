@@ -1654,6 +1654,26 @@ test "rust.body undecided goals share a proof, but none is its own" {
     try g.end();
 }
 
+test "rust.body an impl for the integers of every width leaves an opaque type alone" {
+    var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} #[lang=\"arbitrary_int\"] #[rustc_deny_explicit_impl] trait Ai{} trait A{fn go(&self)->u8;} trait B{fn go(&self)->u16;} impl<T:Ai> B for T{fn go(&self)->u16{1}} impl A for u8{fn go(&self)->u8{1}} fn a()->impl A{1u8} fn own<'a>(x:&'a u8)->impl A+'a{*x} fn need<T:B>(t:T){}" };
+    t.row("fn f()->u8{a().go()}", null);
+    t.row("fn f(x:&u8)->u8{own(x).go()}", null);
+    t.row("fn f(){need(a())}", .unsatisfied_bound);
+    try t.end();
+}
+
+test "rust.body calls on a type that is still open share the wait for it" {
+    // The type of the literals is known after the last call: 800^2 proofs without sharing.
+    var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} trait H{} impl H for u8{} impl H for u32{} trait Q<T>{} struct O; impl<T> Q<T> for O{} trait One{} impl<T:H> One for V<T>{} struct V<T>(T); impl<T> V<T>{fn new()->V<T>{loop{}} fn put(&self,t:T) where T:H,O:Q<T>{} fn one(&self) where Self:One{} fn end(self)->T{self.0}}" };
+    const puts: [800][9]u8 = @splat("v.put(1);".*);
+    t.row("fn f()->u8{let v=V::new();" ++ @as(*const [7200]u8, @ptrCast(&puts)) ++ "v.end()}", null);
+    t.row("fn f()->u16{let v=V::new(); v.put(1); v.put(2); v.put(3); v.end()}", .unsatisfied_bound);
+    t.row("fn f(){let v=V::new(); v.one(); v.one(); v.put(1u8); v.one();}", null);
+    t.row("fn f(){let v=V::new(); v.one(); v.one(); let x:u16=v.end();}", .unsatisfied_bound);
+    t.row("fn f(){let v=V::new(); let w=V::new(); v.put(1); w.put(2); v.put(3); w.put(4); v.put(w.end()); let x:u8=v.end();}", null);
+    try t.end();
+}
+
 test "rust.body a raw pointer cast keeps the metadata of an associated type" {
     var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} trait K{type M:?Z; type N:?Z;} struct W<T:?Z+K>(u8,T::M); struct X<T:?Z+K>(u8,T::N); struct S; impl K for S{type M=[u8]; type N=u8;}" };
     t.row("fn f<T:?Z+K>(p:*mut W<T>)->*mut T::M{p as *mut T::M}", null);
@@ -2041,6 +2061,10 @@ test "rust.body a call through an AsyncFn bound returns a future of what the bou
     t.row("fn f(p:fn(N)->dyn Fu<Output=u8>){let x:u8=g(p);}", .unsatisfied_bound);
     t.row("fn f(p:fn(N)->dyn Fu<Output=u8>){q(p);} fn q<F:FnOnce<(N,)>>(f:F){}", .unsatisfied_bound);
     t.row("fn f(p:fn(N)->&'static dyn Fu<Output=u8>){q(p);} fn q<F:FnOnce<(N,)>>(f:F){}", null);
+    // No function returns `dyn Fu`, so its pointer cannot be called.
+    t.row("fn f(c:fn()->dyn Fu<Output=u8>){k(c)} fn k(f:impl AsyncFn()->u8){}", true);
+    t.row("fn f(c:fn()->dyn Fu<Output=u8>){k(c)} fn k<F:Fn<()>>(f:F){}", true);
+    t.row("fn f(c:fn()->&'static dyn Fu<Output=u8>){k(c)} fn k<F:Fn<()>>(f:F){}", null);
     try t.end();
 }
 
@@ -2077,5 +2101,19 @@ test "rust.solve Self of an impl for a projection" {
     t.row("impl Made for <X as Of>::It{fn f()->Self{Self::B(1)}}", null);
     t.row("impl Into for <Y as Of>::It{fn f(self)->Self{let Self(a,b)=self; Self(b,a)}}", null);
     t.row("impl Into for <Y as Of>::It{fn f(self)->Self{let Self{0:a,..}=self; Self{0:a,1:a}}}", null);
+    try t.end();
+}
+
+test "rust.solve the only impl that is left gives another value" {
+    var t: Table = .{ .after = " #[lang=\"sized\"] trait Sized{} trait Of{type It;} struct A(u8); struct M(u8); impl Of for M{type It=A;} struct G<T>(T); struct AG<T>(T); impl<T:Of> Of for G<T>{type It=AG<T>;}" ++
+        " trait De<T>{} impl De<M> for <M as Of>::It{} impl<T:Of> De<G<T>> for <G<T> as Of>::It{} fn de<T>(v:&impl De<T>)->T{loop{}}" ++
+        " struct H<T>(T); impl<T:Of> Of for H<T>{type It=T::It;} struct B(u8); trait Se<T>{} impl Se<M> for <M as Of>::It{} impl<T:Of> Se<H<T>> for <H<T> as Of>::It{} fn se<T>(v:&impl Se<T>)->T{loop{}}" };
+    t.row("fn f(a:&A)->u8{de(a).0}", null);
+    t.row("fn f(a:&A)->u16{de(a).0}", .mismatched_types);
+    t.row("fn f(a:&AG<M>)->u8{let G(m)=de(a); m.0}", null);
+    t.row("fn f(a:&B){de(a);}", .unsatisfied_bound);
+    // `<H<?T> as Of>::It` can be any type.
+    t.row("fn f(a:&A)->M{se(a)}", null);
+    t.row("fn f(a:&A){se(a);}", .type_annotations_needed);
     try t.end();
 }

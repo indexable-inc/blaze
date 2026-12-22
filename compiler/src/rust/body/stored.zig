@@ -47,26 +47,30 @@ pub const Checked = union(enum) {
         err: anyerror,
         /// The first fault that a query reported during the check.
         cause: ?memo.Fault,
-        /// Why, when that was reported before.
+        /// What the failure comes from, reported during the check or before.
         why: ?memo.Fault = null,
+
+        fn blame(r: Refused) ?memo.Fault {
+            return r.why orelse r.cause;
+        }
 
         /// Reports the cause again, unless this read ran the check and so has just reported it.
         /// `prior` is the number of faults before the read.
         pub fn recall(r: Refused, q: *Worker, prior: usize) A.Error!void {
             if (q.faults.items.len == prior) if (r.cause) |f| try q.note(f);
-            if (r.cause == null) q.why = r.why;
+            q.why = r.blame();
         }
 
         /// The refusal of a question about `owner` that its body answers.
         pub fn answer(r: Refused, q: *Worker, owner: Def) query.Error {
             const err = q.failed(owner, r.err);
-            if (r.err == error.Reported) q.why = r.cause orelse r.why;
+            if (r.err == error.Reported) q.why = r.blame();
             return err;
         }
 
         /// For a caller that shows every fault of the worker: the cause is among them once.
         pub fn list(r: Refused, q: *Worker) A.Error!void {
-            q.why = r.cause orelse r.why;
+            q.why = r.blame();
             const cause = r.cause orelse return;
             for (q.faults.items) |f| if (f.def == cause.def and f.state == cause.state and std.mem.eql(u8, f.reason, cause.reason)) return;
             try q.note(cause);
@@ -170,7 +174,7 @@ pub fn compute(q: *Worker, d: Def) query.Error!query.Stored {
         }
     } else |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        out.* = .{ .refused = .{ .err = err, .cause = q.since(mark), .why = q.why } };
+        out.* = .{ .refused = .{ .err = err, .cause = q.since(mark), .why = q.behind(err) } };
         final = q.cycles == cycles and err != error.Cycle;
     }
     // A failure that met a cycle depends on where the cycle was entered, so it is not remembered.
@@ -302,15 +306,20 @@ pub fn sound(q: *Worker, owner: Def) query.Error!*const Checked.Body {
     };
 }
 
+fn taken(q: *Worker, captures: []const typed.Capture) !ty.List {
+    const args = try q.a.alloc(ty.Arg, captures.len);
+    defer q.a.free(args);
+    for (captures, args) |cap, *arg| arg.* = .of(.ty, cap.ty);
+    return q.db.types.list(args);
+}
+
 /// What items ask about closures: only the checked body of their owner knows it.
 pub fn closures(q: *Worker, owner: Def) query.Error![]const Closure {
     const body = try sound(q, owner);
     const out = try q.a.alloc(Closure, body.t.closures.len);
     for (body.t.closures, out) |cl, *slot| {
-        const args = try q.a.alloc(ty.Arg, cl.captures.len);
-        defer q.a.free(args);
-        for (cl.captures, args) |cap, *arg| arg.* = .of(.ty, cap.ty);
-        slot.* = .{ .def = cl.def, .value = .{ .kind = cl.kind, .signature = .{ .regions = cl.signature.regions, .sig = cl.signature.sig, .constness = cl.signature.constness, .bound = cl.signature.bound, .has_self = false }, .captures = try q.db.types.list(args) }, .coroutine = if (cl.coroutine) |kind| .{ .kind = kind, .resume_ty = cl.resume_ty, .yield_ty = cl.yield_ty, .output = cl.return_ty } else null };
+        const task = if (cl.task.len != 0) cl.task[0] else cl;
+        slot.* = .{ .def = cl.def, .value = .{ .kind = cl.kind, .signature = .{ .regions = cl.signature.regions, .sig = cl.signature.sig, .constness = cl.signature.constness, .bound = cl.signature.bound, .has_self = false }, .captures = try taken(q, cl.captures), .lends = cl.lends }, .coroutine = if (task.coroutine) |kind| .{ .kind = kind, .resume_ty = task.resume_ty, .yield_ty = task.yield_ty, .output = task.return_ty, .captures = try taken(q, task.captures), .taken = try copy(q.a, cl.taken) } else null };
     }
     std.mem.sortUnstable(Closure, out, {}, Closure.before);
     return out;

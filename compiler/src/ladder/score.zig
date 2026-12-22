@@ -36,13 +36,13 @@ pub const Report = struct {
     table: ledger.Table = .initFill(.empty),
 
     fn summarize(report: *Report, w: *Io.Writer, previous: ?*const ledger.Table) !void {
-        try w.writeAll("Every crate here compiles with rustc, so each `wrong` is a bug of ours. blocked: something before it failed.\n");
+        try w.writeAll("Every crate counted here compiles with rustc, so each `wrong` is a bug of ours. blocked: something before it failed.\n");
         try w.print("{s:<8}{s:<10}{s:<8}{s:>9}{s:>8}{s:>8}{s:>9}{s:>10}{s:>9}{s:>11}{s:>9}  clean roots before\n", .{ "rung", "units", "group", "ok", "gap", "wrong", "blocked", "total", "clean", "worker ms", "G instr" });
         var blockers: std.StringArrayHashMapUnmanaged(Blocker) = .empty;
         for (rungs) |rung| for (std.enums.values(ledger.Group)) |group| {
             const roots = report.table.getPtr(group);
             const measured = for (roots.values()) |*root| {
-                if (root.age == 0 and root.cells.getPtrConst(rung).measured) break true;
+                if (root.age == 0 and !root.class.apart() and root.cells.getPtrConst(rung).measured) break true;
             } else false;
             if (!measured) continue;
             var sum: ledger.Cell = .{};
@@ -52,7 +52,7 @@ pub const Report = struct {
             var clean_before: usize = 0;
             var scored: usize = 0;
             for (roots.keys(), roots.values()) |name, *root| {
-                if (root.age != 0) continue;
+                if (root.age != 0 or root.class.apart()) continue;
                 scored += 1;
                 const cell = root.cells.get(rung);
                 sum.total += cell.total;
@@ -220,9 +220,10 @@ fn elsewhere(a: A, io: Io, opts: Options, file: S, base: S, w: *Io.Writer, table
     }
     for (roots.values(), asked, refusals) |*root, list, refused| {
         if (root.age != 0 or root.system.len != 0) continue;
-        if (root.class == .source) {
-            if (list.len == 0 or refused != list.len) root.class = .ours;
-        } else if (try system.lacking(a, try manifest(a, io, root), root)) root.class = .system;
+        // Such a crate often refuses the others by a compile_error of its own.
+        if (try system.lacking(a, try manifest(a, io, root), root)) {
+            root.class = .system;
+        } else if (root.class == .source and (list.len == 0 or refused != list.len)) root.class = .ours;
     }
 }
 

@@ -69,7 +69,7 @@ const Named = struct {
     fn init(v: tt.View, args: tree.Range) error{InvalidDerive}!Named {
         const start = @backingInt(args.start);
         const end = @backingInt(args.end);
-        if (start >= end or end - start < 2 or v.tokens.tags[start] != .l_paren or v.mate[start] != end - 1) return error.InvalidDerive;
+        if (start >= end or end - start < 2 or v.tokens.tags[start] != .l_paren or v.mate(start) != end - 1) return error.InvalidDerive;
         return .{ .v = v, .i = start + 1, .end = end - 1 };
     }
 
@@ -95,14 +95,14 @@ const Named = struct {
         var open = inner;
         while (open > outer) {
             open -= 1;
-            if (n.v.mate[open] != n.i) return error.InvalidDerivePath;
+            if (n.v.mate(open) != n.i) return error.InvalidDerivePath;
             n.i += 1;
         }
         if (n.i < end and tags[n.i] != .comma) return error.InvalidDeriveSeparator;
         n.i += 1;
         const collect = @import("../collect.zig");
         const site = collect.definition(c, n.v.tokens.context(inner + @as(u32, @intFromBool(global))));
-        const r = collect.markedPath(c, scope, site, .attribute, n.segments.items, global) orelse return .{ .tok = tok, .found = null };
+        const r = collect.markedPath(c, scope, site, .attribute, n.segments.items, if (global) c.absolute(n.v.tokens.editionAt(inner)) else .scope) orelse return .{ .tok = tok, .found = null };
         return .{ .tok = tok, .found = if (r.res == .def and r.unresolved == 0) r.res.def else null };
     }
 };
@@ -325,7 +325,8 @@ fn derive(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Origin, 
     const zs = try c.intern("__Sized");
     const source = c.view(p.buffer);
     var copied = spans.items;
-    for (v.tokens.text, origins, v.tokens.starts.?, 0..) |s, *o, offset, i| {
+    for (v.tokens.text.all, origins, 0..) |s, *o, i| {
+        const offset = v.tokens.starts.?.at(i);
         // User tokens can spell any of the compiler's private bindings.
         if (copied.len != 0 and copied[0].offset == offset) {
             o.* = source.origin(@backingInt(copied[0].token));
@@ -341,7 +342,7 @@ fn derive(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Origin, 
         try c.direct.put(a, .{ .buffer = target, .token = @intCast(i) }, def);
     }
     if (copied.len != 0) return error.InvalidDeriveSpan;
-    return .{ .tags = v.tokens.tags, .text = v.tokens.text, .origin = origins, .edition = origin.edition };
+    return .{ .tags = v.tokens.tags, .text = v.tokens.text, .origin = .{ .loose = origins }, .edition = origin.edition };
 }
 
 fn stateBound(h: *const Crate, method: Def) !Def {
@@ -358,7 +359,7 @@ fn stateBound(h: *const Crate, method: Def) !Def {
     var buf: [16]ids.Symbol = undefined;
     if (q.segments.len == 0 or q.segments.len > buf.len) return error.HashState;
     const seg = h.segments(.{ .buffer = p.buffer, .node = path }, &buf);
-    const r = h.table.resolve(h.scope(method), .types, seg, q.global == .yes) orelse return error.HashState;
+    const r = h.table.resolve(h.scope(method), .types, seg, h.start(.{ .buffer = p.buffer, .node = path })) orelse return error.HashState;
     if (r.unresolved != 0 or r.res != .def) return error.HashState;
     return r.res.def;
 }
@@ -406,11 +407,11 @@ test "rust.builtin ten field expansion" {
     const fast = @import("builtin").mode == .fast;
     const n = if (fast) 4096 else 1;
     const warm = try derive(&c, &c, d, "Clone", origin, false, false);
-    try t.expectEqual(10, std.mem.countScalar(ids.Symbol, warm.text, try c.intern("dup")) - 1);
+    try t.expectEqual(10, std.mem.countScalar(ids.Symbol, warm.text.all, try c.intern("dup")) - 1);
     // A type that is Copy is read in one piece. Its fields are only checked, as they are not const in a const impl.
     const whole = try derive(&c, &c, d, "Clone", origin, true, true);
-    try t.expectEqual(1, std.mem.countScalar(ids.Symbol, whole.text, try c.intern("dup")));
-    try t.expectEqual(11, std.mem.countScalar(ids.Symbol, whole.text, try c.intern("__is")));
+    try t.expectEqual(1, std.mem.countScalar(ids.Symbol, whole.text.all, try c.intern("dup")));
+    try t.expectEqual(11, std.mem.countScalar(ids.Symbol, whole.text.all, try c.intern("__is")));
     const start = now();
     for (0..n) |_| {
         const tokens = try derive(&c, &c, d, "Clone", origin, false, false);
@@ -432,7 +433,7 @@ fn singlePath(h: *const Crate, owner: Def, p: Place, n: tree.Index) ?Def {
     const q = t.as(.path, n);
     if (q.segments.len != 1 or q.qself != .none) return null;
     const sym = h.symbol(p, t.token(t.list(q.segments)[0]));
-    const r = h.table.resolve(h.scope(owner), .types, &.{sym}, q.global == .yes) orelse return null;
+    const r = h.table.resolve(h.scope(owner), .types, &.{sym}, h.start(.{ .buffer = p.buffer, .node = n })) orelse return null;
     return if (r.res == .def and r.unresolved == 0) r.res.def else null;
 }
 
