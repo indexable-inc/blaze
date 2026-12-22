@@ -1361,7 +1361,7 @@ pub fn Constraints(comptime Q: type) type {
                 .closure => try s.each(tr, try s.captured(self), depth),
                 .tuple => |v| try s.each(tr, v.elems, depth),
                 inline .slice, .array => |v| try s.each(tr, try s.ts.list(&.{.of(.ty, v.elem)}), depth),
-                .pattern => |v| try s.each(tr, try s.ts.list(&.{.of(.ty, v.ty)}), depth),
+                inline .pattern, .ref, .ptr => |v| try s.each(tr, try s.ts.list(&.{.of(.ty, v.ty)}), depth),
                 else => try s.lose(&.{args}),
             }
         }

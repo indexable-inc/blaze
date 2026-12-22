@@ -1654,6 +1654,14 @@ test "rust.flow the type behind an opaque one is well formed on its own" {
     });
 }
 
+test "rust.flow a reference has an auto trait for the lifetimes that its target has it for" {
+    const more = " #[lang=\"sync\"] auto trait Sy{} trait Dt{type Ph<'a>;} fn w<T:Sy>(_:&T){}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a,T:Dt>(x:&'a T::Ph<'a>) where for<'b> T::Ph<'b>:Sy{w(&x)}" ++ more, 0 },
+        .{ "fn f<'a,T:Dt>(x:&'a T::Ph<'a>) where T::Ph<'static>:Sy{w(&x)}" ++ more, 1 },
+    });
+}
+
 test "rust.flow a nested type costs one proof for each level" {
     const m = " struct L<'a>(&'a i32); struct Cn<X,Y>(X,Y); trait It{type I;} impl<'a> It for L<'a>{type I=&'a i32;} impl<X:It,Y:It<I=X::I>> It for Cn<X,Y>{type I=X::I;} fn nx<T:It>(t:T)->T::I{loop{}}";
     const deep = comptime blk: {
