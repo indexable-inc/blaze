@@ -1063,7 +1063,7 @@ test "rust.types.solve settle what only a where clause, a closure or a computed 
         "trait Pat{} impl Pat for u8{} impl<F:O<(u8,),Output=bool>> Pat for F{} fn find<T:Pat>(_:T){} fn eat(_:u8)->bool{true} " ++
         "trait D{fn d()->Self;} trait Never{} impl<T:Never> D for T{fn d()->T{loop{}}} impl D for [u8;4-1]{fn d()->[u8;4-1]{loop{}}} impl D for [u8;4-2]{fn d()->[u8;4-2]{loop{}}} " ++
         "struct Two{a:u8,b:bool} impl D for Two{fn d()->Two{loop{}}} unsafe fn risky()->u8{1} " ++
-        "#[lang=\"copy\"] trait Cp{} #[lang=\"drop\"] trait Dr{fn drop(&mut self);} enum Sign{Up=7,Down=-3} struct Of<const S:Sign>; fn of<const S:Sign>()->Of<S>{Of} ";
+        "#[lang=\"copy\"] trait Cp{} #[lang=\"drop\"] trait Dr{fn drop(&mut self);} enum Sign{Up=7,Down=-3} struct Of<const Which:Sign>; trait Is<T>{} impl<T> Is<T> for T{} fn same<T,U:Is<T>>(){} ";
     const cases = [_]struct { []const u8, ?@import("../../body/typed.zig").Code }{
         .{ "C(R(&1)).map(|x|{let y:u8=x;})", null },
         .{ "C(R(&1)).map(|x|{let y:bool=x;})", .mismatched_types },
@@ -1078,8 +1078,8 @@ test "rust.types.solve settle what only a where clause, a closure or a computed 
         .{ "unsafe{const{risky()};}", .not_const },
         .{ "const{risky()};", .needs_unsafe },
         .{ "const{|x:u8|eat(x)};", null },
-        .{ "let x:Of<{Sign::Down}>=of::<{Sign::Down}>();", null },
-        .{ "let x:Of<{Sign::Down}>=of::<{Sign::Up}>();", .mismatched_types },
+        .{ "same::<Of<{Sign::Down}>,Of<{Sign::Down}>>()", null },
+        .{ "same::<Of<{Sign::Down}>,Of<{Sign::Up}>>()", .unsatisfied_bound },
     };
     inline for (cases) |case| {
         errdefer std.debug.print("{s}\n", .{case[0]});
@@ -1089,7 +1089,7 @@ test "rust.types.solve settle what only a where clause, a closure or a computed 
 
 test "rust.types.solve match an impl header around the associated types in it" {
     const t = std.testing;
-    const check = @import("source_test.zig").check;
+    const check = @import("../../tests/solve.zig").check;
     const defs = "#[lang=\"sized\"] trait S{} trait A{type X;} impl A for u8{type X=u16;} struct M<T>(T); struct H<T>(T); " ++
         "trait D<'a,T>{} impl<T:A> D<'_,H<T>> for M<T::X>{} trait E<T>{} impl<T:A> E<H<T>> for M<T::X>{} " ++
         "fn any<T,V:for<'a> D<'a,H<T>>>(){} fn one<T,V:E<H<T>>>(){} ";
