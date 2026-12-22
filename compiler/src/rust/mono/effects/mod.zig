@@ -22,10 +22,11 @@ const Sink = struct {
             .simple => |simple| switch (simple) {
                 .rotate_left, .rotate_right, .caller_location, .pointer_distance, .raw_equal, .value_size, .value_alignment, .vtable_size, .vtable_alignment => {},
                 .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store => self.seed(.state),
+                .catch_panic => self.unknown(),
                 .va_arg, .widen_add_pairs, .byte_sign_mask => error.GapIntrinsicAbi,
             },
             .vector => {},
-            .atomic, .transfer => self.seed(.state),
+            .atomic, .transfer, .barrier => self.seed(.state),
         };
         const target = self.ids.get(op.constant.ty) orelse return self.unknown();
         try self.edges.append(self.a, if (target.symbol != null) self.jobs + target.id else target.id);

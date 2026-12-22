@@ -135,6 +135,8 @@ pub fn Database(comptime Names: type) type {
                 return q.report(d, .gap, reason);
             }
             pub fn failed(q: *Q, d: Def, err: anyerror) Error {
+                // Its own fault says why already.
+                if (err == error.Reported) return error.Reported;
                 return q.report(d, .of(err), @errorName(err));
             }
             pub fn report(q: *Q, d: Def, state: State, reason: []const u8) Error {
@@ -342,7 +344,7 @@ pub fn Database(comptime Names: type) type {
                 }
                 if (raw == @backingInt(ty.Term.err)) return q.fail(d, "anonymous constant expected type");
                 const result: ty.Ty = @fromBackingInt(raw);
-                if (q.row(d).const_context == .inline_body and q.types.flags(result).has_region)
+                if (q.row(d).const_context == .inline_body and q.types.flags(result).has_region and !@import("inline_const.zig").fixed(q, result))
                     return q.gap(d, "inline constant erased regions");
                 return result;
             }

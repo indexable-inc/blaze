@@ -714,6 +714,11 @@ test "rust.names macros written in a loop use its label, and given blocks end st
         }
     };
     for ([_]struct { Str, usize }{
+        // Names a `macro` writes into its caller's block: its own to see, and not shared by two calls.
+        .{ "macro weak($n:ident) { static WORD: () = (); use inner::part; let $n = (&WORD, part); } mod inner { pub static part: () = (); } fn f() { weak!(a); weak!(b); (a, b); }", 0 },
+        .{ "macro weak() { static WORD: () = (); } fn f() { weak!(); &WORD; }", 1 },
+        .{ "macro weak($n:ident) { static $n: () = (); } fn f() { weak!(WORD); &WORD; }", 0 },
+        .{ "macro weak() { { static WORD: () = (); { fn g() {} &WORD; } } } fn f() { weak!(); weak!(); }", 0 },
         .{ "fn f() { 'a: loop { macro_rules! next { () => { continue 'a } } next!(); } }", 0 },
         .{ "fn f() { 'a: loop { macro_rules! next { () => { break 'a } } { next!() } } }", 0 },
         // Not a label from the call, and not through a closure.

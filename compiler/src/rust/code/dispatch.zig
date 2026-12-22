@@ -25,7 +25,6 @@ pub fn emit(c: *lower.Context, d: Drop, opts: calls.Options) !void {
     const glue = try resolve(opts.drops, s.t);
     const target = try c.blockId(d.target);
     if (glue == .item) {
-        if (d.unwind != .unreachable_) return error.GapDropUnwind;
         const instances = opts.instances orelse return error.GapInstance;
         const instance = instances.get(glue.item) orelse return error.GapInstance;
         if (instance.location or instance.symbol != null) return error.InvalidDropSignature;
@@ -38,6 +37,7 @@ pub fn emit(c: *lower.Context, d: Drop, opts: calls.Options) !void {
         const b = c.b;
         const ptr = try @import("floats.zig").bits(b, try s.address(c), .u64);
         _ = try b.invoke(.{ .direct = instance.id }, .{ .params = &.{.u64}, .result = .void }, &.{ptr});
+        try @import("unwind.zig").leave(c, d.unwind);
     }
     try c.b.jump(target);
 }
@@ -178,7 +178,6 @@ test "rust.code drop glue observes fields and mutates the original pointee" {
 // assertion. Only the dynamic fields have to cross the call boundary.
 pub const Assertions = IdMap(g.Block, ty.Ty);
 pub fn assertion(c: *lower.Context, block: g.Block, check: @FieldType(g.Terminator, "assert"), opts: calls.Options) !void {
-    if (check.unwind != .unreachable_) return error.GapAssertUnwind;
     const shims = opts.assertions orelse return error.GapAssert;
     const item = shims.get(block) orelse return error.GapAssert;
     const instances = opts.instances orelse return error.GapInstance;
@@ -209,6 +208,7 @@ pub fn assertion(c: *lower.Context, block: g.Block, check: @FieldType(g.Terminat
     if (instance.location) words[args.len] = try c.callerLocation();
     const n = args.len + @intFromBool(instance.location);
     _ = try b.invoke(try instance.callee(b), .{ .params = (&[_]ssa.IrType{ .u64, .u64, .u64 })[0..n], .result = .void }, words[0..n]);
+    try @import("unwind.zig").leave(c, check.unwind);
     try b.trap();
 }
 
@@ -228,7 +228,8 @@ test "rust.code assert shims and diverging calls have no return edge" {
     const inputs = try a.dupe(g.LocalInfo, shim.locals);
     shim.locals = inputs;
     inputs[0].ty = ty.Ty.never;
-    try std.testing.expectError(error.ReturnFromNever, lower.lower(a, ts, &shim));
+    // A generic body's return, in the instance for `!`: it traps.
+    _ = try lower.lower(a, ts, &shim);
     const cold = try a.dupe(g.BlockInfo, shim.blocks);
     shim.blocks = cold;
     cold[0].terminator = .unreachable_;

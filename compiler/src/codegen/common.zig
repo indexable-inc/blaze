@@ -51,6 +51,18 @@ pub const CallPatch = struct {
     callee: FnId,
 };
 
+/// A call whose callee may unwind into this function, in code units (words on Arm, bytes on
+/// x86-64). The unwinder looks up the unit before `returns`, the return address.
+pub const Landing = struct {
+    returns: u32,
+    /// First unit of the landing pad. The emitter holds the block here until it has placed it.
+    pad: u32,
+
+    pub fn place(landings: []Landing, starts: anytype) void {
+        for (landings) |*l| l.pad = @intCast(starts[l.pad]);
+    }
+};
+
 pub const FnAddrPatch = struct {
     word_idx: u32,
     target_fn: FnId,
