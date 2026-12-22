@@ -443,6 +443,9 @@ test "rust.flow callable parameters take one argument tuple" {
         .{ "fn f(g:fn(&i32)) {h(g)} fn h<F:Fn(&i32)>(f:F){}", 0 },
         .{ "fn f(p:fn(&i32)->i32)->fn(&'static i32)->i32{p}", 0 },
         .{ "fn f(p:fn(&i32,&'static i32),x:i32){p(&x,&1)}", 0 },
+        // `D` is found after the literal, and the lifetimes of the pointer's binder are still compared.
+        .{ "fn f<D:Has>(g:fn(&mut i32)->D::Of<'_>)->Acc<D>{let a=Acc{g}; a} trait Has{type Of<'a>;} struct My; impl Has for My{type Of<'a> =&'a mut i32;} struct Acc<D:Has>{g:fn(&mut i32)->D::Of<'_>}", 0 },
+        .{ "fn f(g:fn(&mut i32)->&mut i32)->Acc<My>{let a=Acc{g}; a} trait Has{type Of<'a>;} struct My; impl Has for My{type Of<'a> =&'a mut i32;} struct Acc<D:Has>{g:fn(&mut i32)->D::Of<'_>}", 0 },
     });
     try sources(false, [_]struct { enum { refused }, []const u8, u16 }{
         .{ .refused, "fn f()->&'static R {&R{a:1}} struct R{a:i32} impl D for R{fn release(&mut self){}}", 515 },
@@ -454,6 +457,9 @@ test "rust.flow callable parameters take one argument tuple" {
         .{ .refused, "fn f(mut t:U,x:i32) {t.put(&x)} struct U; trait P<'a>{fn put(&mut self,x:&'a i32);} impl P<'static> for U{fn put(&mut self,x:&'static i32){}}", 597 },
         .{ .refused, "fn f(p:fn(&'static i32)->i32)->fn(&i32)->i32{p}", 1 },
         .{ .refused, "fn f(p:fn(&i32,&'static i32),x:i32){p(&1,&x)}", 597 },
+        .{ .refused, "fn f(g:fn(&'static mut i32)->&'static mut i32)->Acc<My>{let a=Acc{g}; a} trait Has{type Of<'a>;} struct My; impl Has for My{type Of<'a> =&'a mut i32;} struct Acc<D:Has>{g:fn(&mut i32)->D::Of<'_>}", 1 },
+        .{ .refused, "fn f<'x>(g:fn(&'x mut i32)->&'x mut i32)->Acc<My>{let a=Acc{g}; a} trait Has{type Of<'a>;} struct My; impl Has for My{type Of<'a> =&'a mut i32;} struct Acc<D:Has>{g:fn(&mut i32)->D::Of<'_>}", 1 },
+        .{ .refused, "fn f<'x,D:Has>(g:fn(&'x mut i32)->D::Of<'x>)->Acc<D>{let a=Acc{g}; a} trait Has{type Of<'a>;} struct My; impl Has for My{type Of<'a> =&'a mut i32;} struct Acc<D:Has>{g:fn(&mut i32)->D::Of<'_>}", 1 },
         .{ .refused, "fn f<F:FnMut(&'static i32)>(mut g:F,x:i32) {g(&x)}", 597 },
         .{ .refused, "fn f<F:Fn(&mut i32,&i32)>(g:F,mut x:i32) {g(&mut x,&x)}", 502 },
     });
