@@ -194,7 +194,7 @@ fn target(c: anytype, p: h.Pat, t: T, path: *const h.Path) !Target {
             inline else => |l| q.lang(l) orelse return error.MissingLangItem,
         },
         .expected => blk: {
-            fixed = try @import("../../ext/safe/expected.zig").adt(c, c.b.pat_origins[@backingInt(p)], path.rest, t);
+            fixed = try @import("expected.zig").adt(c, c.b.pat_origins[@backingInt(p)], path.rest, t);
             break :blk c.ts.get(fixed.?).adt.def;
         },
         else => return error.QualifiedPattern,

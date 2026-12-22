@@ -7,7 +7,7 @@ const typed = @import("../../body/typed.zig");
 const hir = @import("../../body/hir.zig");
 const ids = @import("../../ids.zig");
 const g = @import("../graph.zig");
-const linear = @import("../../ext/effects/linear.zig");
+const linear = @import("../linear.zig");
 pub const Behavior = enum { copy, move, drop };
 pub const Variant = struct { def: ids.Def, tag: ?ty.Ty, elems: ty.List };
 const Constructor = struct { index: u32, count: usize, owner: ids.Def };
@@ -43,7 +43,7 @@ pub const Facts = struct {
     generics: ty.List = .no_args,
     floats: IdMap(ids.Symbol, []const u8) = .empty,
     closures: IdMap(ids.Def, usize) = .empty,
-    unions: @import("../../ext/types/unions_flow.zig").Facts = .{},
+    unions: @import("../unions.zig").Facts = .{},
     missing_index: bool = false,
     missing_copy: bool = false,
     missing_drop: bool = false,
@@ -301,7 +301,7 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
             if (node.struct_.base == .rest) {
                 const fields = (try q.adt(k.adt.def)).variants[0].fields;
                 const row = try a.alloc(?g.Operand, fields.len);
-                for (fields, row) |field, *op| op.* = if (try @import("../../ext/safe/expected.zig").default(q, field)) |d| .{ .constant = .{
+                for (fields, row) |field, *op| op.* = if (try @import("../../body/check/expected.zig").default(q, field)) |d| .{ .constant = .{
                     .ty = try types.fold.erase(ts, try types.fold.subst(ts, try q.typeOf(field), k.adt.args)),
                     .value = .{ .item = .{ .def = d, .args = k.adt.args } },
                 } } else null;

@@ -10,7 +10,7 @@ pub const build = @import("build/mod.zig").build;
 pub const validate = @import("validate.zig").validate;
 pub const Destructors = @import("build/facts.zig").Destructors;
 pub const Fault = @import("fault.zig").Fault;
-const safe = @import("../ext/safe/mod.zig");
+const safe = @import("range/mod.zig");
 /// Answers of the trait solver. One thread keeps it for all of its bodies.
 pub const Cache = @import("../types/mod.zig").solve.Cache;
 const Paid = @import("check/constrain.zig").Paid;
@@ -86,9 +86,9 @@ pub fn lower(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body) !Result {
 }
 pub fn finish(a: std.mem.Allocator, ts: ty.Types, built: *const g.Body, q: anytype, facts: @import("build/facts.zig").Facts) !Result {
     try validate(built);
-    const plan = try @import("../ext/effects/linear.zig").plan(a, ts, built, facts);
+    const plan = try @import("linear.zig").plan(a, ts, built, facts);
     if (try @import("check/init.zig").check(a, built, plan)) |f| return .{ .fault = f };
-    const settled = try @import("../ext/effects/teardown.zig").settle(a, built, plan.reached);
+    const settled = try @import("teardown.zig").settle(a, built, plan.reached);
     const b = &settled;
     for (b.statements, b.statement_origins) |st, o| {
         if (st != .assign or st.assign.place.path.len == 0) continue;
@@ -156,7 +156,7 @@ pub fn finish(a: std.mem.Allocator, ts: ty.Types, built: *const g.Body, q: anyty
 }
 test {
     _ = @import("test.zig");
-    _ = @import("../ext/types/unions_flow.zig");
+    _ = @import("unions.zig");
     _ = @import("drops/coroutine.zig");
 }
 

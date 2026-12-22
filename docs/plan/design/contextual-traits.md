@@ -3,7 +3,7 @@ status: plan
 summary: "The package graph records target editions. Named impls, explicit witnesses and scoped selection remain planned."
 date: 2026-12-21
 phase: partial
-built: [compiler/src/rust/syntax/edition.zig, compiler/src/rust/package/units.zig]
+built: [compiler/src/rust/edition.zig, compiler/src/rust/package/units.zig]
 ---
 
 # Editions and contextual traits
@@ -11,7 +11,7 @@ built: [compiler/src/rust/syntax/edition.zig, compiler/src/rust/package/units.zi
 ## Today
 
 Each [compilation unit](../../../compiler/src/rust/package/units.zig) takes its
-[edition](../../../compiler/src/rust/syntax/edition.zig) from its target or package.
+[edition](../../../compiler/src/rust/edition.zig) from its target or package.
 The rules below describe the proposed language and its compatibility requirements.
 
 ## What an edition may change

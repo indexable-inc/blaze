@@ -351,7 +351,7 @@ pub const Rewrite = struct {
             return number(r.ts, dest, @intFromBool(try @import("../flow/drops/glue.zig").needsDrop(&solver, t)));
         }
         if (kind == .variant or kind == .variant_value) {
-            const v = try @import("../ext/comptime/members.zig").variant(r.ts, queue.q, t, .blaze_variant_representing_type) orelse return error.InvalidIntrinsic;
+            const v = try @import("../types/members.zig").variant(r.ts, queue.q, t, .blaze_variant_representing_type) orelse return error.InvalidIntrinsic;
             if (kind == .variant_value) for ((try queue.q.adt(r.ts.get(v.base).adt.def)).variants) |x| {
                 if (x.discriminant == .explicit) return error.GapExplicitDiscriminant;
             };
