@@ -40,6 +40,8 @@ pub const Entry = struct {
         // `fn f<T>(t: T) -> T { t }` returns in the instance for `!` too, where nothing gets that far.
         if (c.body.locals[0].ty == ty.Ty.never) return c.b.trap();
         const result = c.body.locals[0].ty;
+        const as = try abi.carrier(c.ts, c.records, result, e.c_abi);
+        if (as != result) return e.pass(c, as, try values.load(c, as, c.homes.?[0].base));
         if (e.c_abi and records_api.nominal(c.ts, result)) {
             const rec = try records_api.lookup(c.records, result);
             if (rec.fields.len == 1 and rec.compact()) return c.b.ret(try c.read(0));
@@ -56,8 +58,21 @@ pub const Entry = struct {
             return c.b.ret(ptr);
         }
         if (c.b.ret_type == .void) return c.b.ret(null);
-        var v = try c.read(0);
-        const t = c.body.locals[0].ty;
+        try e.word(c, result, try c.read(0));
+    }
+    fn pass(e: Entry, c: *Context, as: ty.Ty, value: values.Value) !void {
+        switch (value) {
+            .word => |v| try e.word(c, as, v),
+            .pair => |p| {
+                try c.b.store64(e.result.?, p.lo, 0);
+                try c.b.store64(e.result.?, p.hi, 8);
+                try c.b.ret(e.result.?);
+            },
+            .none, .memory => return error.InvalidCarrier,
+        }
+    }
+    fn word(e: Entry, c: *Context, t: ty.Ty, whole: V) !void {
+        var v = whole;
         if (floats.kind(t) != null) v = try floats.bits(c.b, v, c.b.ret_type) else if (e.c_abi and !places.pointer(c.ts, t)) v = try floats.bits(c.b, try (try Integer.of(c.ts, t)).extend(c.b, v), c.b.ret_type);
         try c.b.ret(v);
     }
@@ -135,6 +150,12 @@ pub fn shim(a: std.mem.Allocator, ts: ty.Types, instance: Instance, site: consta
     return b.finish();
 }
 
+/// Writes the words of a `carrier` over the wrapper's bytes.
+fn hold(c: *Context, dest: places.Slot, as: ty.Ty, parts: [2]V, n: u2) !void {
+    const kind: ssa.IrType = floats.kind(as) orelse .u64;
+    try values.store(c, as, try dest.address(c), 0, if (n == 2) .{ .pair = .{ .lo = parts[0], .hi = parts[1] } } else .{ .word = try floats.bits(c.b, parts[0], kind) });
+}
+
 pub fn parameters(c: *Context, plan: *const Plan) !Entry {
     var args: [limit]V = undefined;
     const first: u32 = @intFromBool(plan.output.isPair());
@@ -145,6 +166,25 @@ pub fn parameters(c: *Context, plan: *const Plan) !Entry {
     var index: u32 = @intFromBool(plan.hidden());
     for (c.body.locals[1..][0..c.body.args], 1..) |local, i| {
         const dest: places.Slot = .{ .id = @intCast(i * lower.stride), .t = local.ty };
+        const as = try abi.carrier(c.ts, c.records, local.ty, cursor != null);
+        if (as != local.ty) {
+            const n = try words(c.ts, as, false, c.records);
+            var parts: [2]V = @splat(ssa.NONE);
+            if (cursor) |*cur| {
+                const passed = try cur.next(c.ts, c.records, as);
+                defer index += passed.count();
+                parts[0] = switch (passed) {
+                    .registers => args[index],
+                    .stack => |s| try s.load(c.b, area),
+                    .pointer => return error.InvalidCarrier,
+                };
+            } else for (parts[0..n]) |*part| {
+                part.* = try wordAt(c.b, plan, &args, index);
+                index += 1;
+            }
+            try hold(c, dest, as, parts, n);
+            continue;
+        }
         if (cursor) |*cur| {
             const passed = try cur.next(c.ts, c.records, local.ty);
             defer index += passed.count();
@@ -335,12 +375,13 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
     var cursor = if (plan.c) |p| p.start else null;
     for (operands, 0..) |op, i| {
         if (i == fixed) cursor.?.variadic();
-        const item = if (i < fixed) types[i].term() else try c.operandType(op);
+        const whole = if (i < fixed) types[i].term() else try c.operandType(op);
+        const item = try abi.carrier(c.ts, c.records, whole, is_c);
         if (method != null and i == 0) {
             try out.push(b, (try virtual.receiver(c, method.?, op)).lo);
         } else if (is_c) {
-            try out.cArgument(c, &cursor.?, item, try values.read(c, op));
-        } else switch (try values.read(c, op)) {
+            try out.cArgument(c, &cursor.?, item, try carried(c, op, whole, item));
+        } else switch (try carried(c, op, whole, item)) {
             .none => {},
             .word => |v| try out.push(b, v),
             .memory => |v| try out.push(b, try floats.bits(b, v, .u64)),
@@ -355,7 +396,11 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
     signature.variadic = sig.flags.variadic;
     const v = try b.invoke(callee, signature, out.args[0..@min(plan.count, limit)]);
     try @import("unwind.zig").leave(c, call.unwind);
-    if (pair_slot != ssa.NONE) {
+    const as = try abi.carrier(c.ts, c.records, dest.t, is_c);
+    if (as != dest.t) {
+        const parts: [2]V = if (pair_slot != ssa.NONE) .{ try b.load64(pair_slot, 0), try b.load64(pair_slot, 8) } else .{ v, ssa.NONE };
+        try hold(c, dest, as, parts, plan.result);
+    } else if (pair_slot != ssa.NONE) {
         const pair = Pair{ .lo = try b.load64(pair_slot, 0), .hi = try b.load64(pair_slot, 8) };
         try values.put(c, dest, .{ .pair = pair });
     } else if (is_c and !plan.indirect and records_api.nominal(c.ts, dest.t)) {
@@ -367,6 +412,17 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
         try dest.put(c, bits);
     }
     if (dest.t == ty.Ty.never) try b.trap() else try b.jump(target.?);
+}
+
+/// Whether a call passes the address of the value, not its bits.
+pub fn inMemory(ts: ty.Types, t: ty.Ty, c: bool, opts: Options) !bool {
+    return values.inMemory(ts, opts.records, try abi.carrier(ts, opts.records, t, c));
+}
+
+/// The operand as its `carrier` holds it.
+fn carried(c: *Context, op: g.Operand, whole: ty.Ty, as: ty.Ty) !values.Value {
+    const value = try values.read(c, op);
+    return if (as == whole) value else values.load(c, as, value.memory);
 }
 
 /// Calls a library routine that takes and returns primitives.
