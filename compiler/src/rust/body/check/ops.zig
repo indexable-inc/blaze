@@ -373,7 +373,7 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
             const args = try calls.freshArgs(c, d);
             return reference(c.ts, try c.ts.make(.{ .adt = .{ .def = d, .args = args } }), .mut);
         },
-        .yield_, .inline_for, .zero_sized => return error.BodyExpressionDispatch,
+        .yield_, .inline_for, .downcast, .zero_sized => return error.BodyExpressionDispatch,
         .closure => return error.BodyExpressionDispatch,
         .repeat => |x| {
             const place_ = c.q.row(x.len).place;

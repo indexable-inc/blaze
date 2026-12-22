@@ -1,6 +1,7 @@
 //! Bind relocatable addresses once per module. Offsets survive growth of
 //! the rodata column and both native back ends already relocate str_ptr.
 const std = @import("std");
+const IdMap = @import("../map.zig").Map;
 const ids = @import("../ids.zig");
 const ty = @import("../types/ty.zig");
 const g = @import("../flow/graph.zig");
@@ -59,18 +60,18 @@ pub const Site = struct { crate: u32, origin: @FieldType(g.BlockInfo, "origin") 
 const ThreadLocal = struct { resolver: ssa.FnId, t: ty.Ty, initial: u128 };
 
 pub const Pool = struct {
-    threads: std.AutoHashMapUnmanaged(ids.Def, ThreadLocal) = .empty,
+    threads: IdMap(ids.Def, ThreadLocal) = .empty,
     module: *ssa.Module,
     allocator: A,
     images: std.ArrayList(Image) = .empty,
-    statics: std.AutoHashMapUnmanaged(ids.Def, ImageId) = .empty,
-    literals: std.AutoHashMapUnmanaged(Literal, ImageId) = .empty,
-    items: std.AutoHashMapUnmanaged(Item, Value) = .empty,
+    statics: IdMap(ids.Def, ImageId) = .empty,
+    literals: IdMap(Literal, ImageId) = .empty,
+    items: IdMap(Item, Value) = .empty,
     /// Constants that a type spells out, such as an enum value given to a const parameter.
-    trees: std.AutoHashMapUnmanaged(ty.Term, Value) = .empty,
+    trees: IdMap(ty.Term, Value) = .empty,
     /// The placed images that hold pointers.
     linked: std.ArrayList(ImageId) = .empty,
-    locations: std.AutoHashMapUnmanaged(Site, ImageId) = .empty,
+    locations: IdMap(Site, ImageId) = .empty,
 
     pub fn deinit(pool: *Pool) void {
         for (pool.images.items) |it| {
@@ -280,11 +281,11 @@ pub fn threadAddress(c: *lower.Context, t: ty.Ty, def: ids.Def) !ssa.ValueId {
 }
 
 pub const Loaded = struct {
-    threads: std.AutoHashMapUnmanaged(ids.Def, memory.Pointer) = .empty,
+    threads: IdMap(ids.Def, memory.Pointer) = .empty,
 
     pool: ?*const Pool,
-    images: std.AutoHashMapUnmanaged(ImageId, memory.Pointer) = .empty,
-    sources: std.AutoHashMapUnmanaged(u32, ImageId) = .empty,
+    images: IdMap(ImageId, memory.Pointer) = .empty,
+    sources: IdMap(u32, ImageId) = .empty,
 
     pub fn deinit(state: *Loaded, a: A) void {
         state.threads.deinit(a);

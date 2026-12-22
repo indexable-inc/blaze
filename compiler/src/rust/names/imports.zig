@@ -9,7 +9,7 @@ const Def = ids.Def;
 const Ns = defs.Namespace;
 const Vis = defs.Visibility;
 const A = std.mem.Allocator;
-const Map = std.AutoHashMapUnmanaged;
+const Map = @import("../map.zig").Map;
 const List = std.ArrayList;
 const spaces = [_]Ns{ .types, .values, .macros };
 const none = std.math.maxInt(u32);
@@ -222,7 +222,14 @@ pub const Table = struct {
     pub fn add(t: *Table, use: Use) !void {
         const id: u32 = @intCast(t.uses.items.len);
         try t.positions.put(t.a, use.place, id);
-        try t.uses.append(t.a, .{ .use = use });
+        var kept = use;
+        if (use.alias == t.underscore) {
+            // A name of its own that no source can write: nothing collides with
+            // it, and the trait is in scope here and through a glob.
+            var buf: [48]u8 = undefined;
+            kept.alias = try sym(t.symbols, std.fmt.bufPrint(&buf, "_#{d}.{d}", .{ t.root.raw(), id }) catch unreachable);
+        }
+        try t.uses.append(t.a, .{ .use = kept });
         try t.enqueue(id);
     }
 
@@ -479,7 +486,7 @@ pub const Table = struct {
                     }
                 }
             }
-            if (!u.glob and name != t.underscore) try t.offer(.{ .scope = u.scope, .name = name, .ns = ns }, id, imported_binding);
+            if (!u.glob) try t.offer(.{ .scope = u.scope, .name = name, .ns = ns }, id, imported_binding);
         }
         if (p.resolved == null) p.problem = failure orelse .unresolved_import;
         if (u.glob and p.resolved != p.source) {

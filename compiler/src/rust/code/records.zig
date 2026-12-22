@@ -1,5 +1,6 @@
 const enums = @import("enums.zig");
 const std = @import("std");
+const IdMap = @import("../map.zig").Map;
 const ty = @import("../types/ty.zig");
 const g = @import("../flow/graph.zig");
 const layout = @import("../layout/mod.zig");
@@ -24,7 +25,7 @@ pub fn nominal(ts: ty.Types, t: ty.Ty) bool {
     return ts.tag(t) == .adt or ts.tag(t) == .closure;
 }
 
-pub const Table = std.AutoHashMapUnmanaged(ty.Ty, Record);
+pub const Table = IdMap(ty.Ty, Record);
 pub const Record = struct {
     fields: []const ty.Ty,
     info: layout.Layout,

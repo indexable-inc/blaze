@@ -1,5 +1,6 @@
 const abi = @import("../code/abi.zig");
 const std = @import("std");
+const IdMap = @import("../map.zig").Map;
 const rust = @import("../mod.zig");
 const T = rust.ty.Term;
 const Worker = rust.session.Database.Worker;
@@ -29,13 +30,13 @@ pub fn definitionSite(q: *Worker, d: Def) rust.code.constants.Site {
 
 pub const Dispatch = struct {
     vtables: @import("../code/virtual.zig").Registry = .{},
-    resolved: std.AutoHashMapUnmanaged(T, T) = .empty,
+    resolved: IdMap(T, T) = .empty,
 
     intrinsics: @import("../code/intrinsics.zig").Table = .empty,
-    rules: std.AutoHashMapUnmanaged(Def, ?intrinsics.Rule) = .empty,
-    providers: std.AutoHashMapUnmanaged(Symbol, Def) = .empty,
+    rules: IdMap(Def, ?intrinsics.Rule) = .empty,
+    providers: IdMap(Symbol, Def) = .empty,
     /// Foreign declarations of a language item, which another crate defines.
-    hooks: std.AutoHashMapUnmanaged(Def, rust.ids.Symbol) = .empty,
+    hooks: IdMap(Def, rust.ids.Symbol) = .empty,
     indexed: bool = false,
 
     fn internal(self: *Dispatch, queue: anytype, key: T) anyerror!T {
@@ -299,7 +300,7 @@ const Child = struct { body: g.Body, signature: T };
 
 /// The bodies that flow builds for the closures inside an item, found by the item a call names.
 pub const Family = struct {
-    items: std.AutoHashMapUnmanaged(T, Child) = .empty,
+    items: IdMap(T, Child) = .empty,
 
     pub fn add(self: *Family, queue: anytype, children: []const g.Body) !void {
         const ts = queue.ts;

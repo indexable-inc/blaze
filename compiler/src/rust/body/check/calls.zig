@@ -1,5 +1,6 @@
 //! Calls and deferred obligations for the current body.
 const std = @import("std");
+const IdMap = @import("../../map.zig").Map;
 const hir = @import("../hir.zig");
 const typed = @import("../typed.zig");
 const ids = @import("../../ids.zig");
@@ -62,7 +63,7 @@ pub fn environment(c: anytype) !T {
 fn staticSupers(c: anytype, list: *std.ArrayList(ty.Arg)) !void {
     if (comptime !@hasDecl(@TypeOf(c.q.*), "superPredicates")) return;
     const direct = list.items.len;
-    var seen: std.AutoHashMapUnmanaged(T, void) = .empty;
+    var seen: IdMap(T, void) = .empty;
     defer seen.deinit(c.a);
     var work: std.ArrayList(T) = .empty;
     defer work.deinit(c.a);
@@ -136,7 +137,7 @@ pub fn owed(c: anytype) ![]const typed.Outlives {
 pub const Waits = struct {
     slots: std.ArrayList(Slot) = .empty,
     links: std.ArrayList(struct { slot: u32, next: u32 }) = .empty,
-    heads: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    heads: IdMap(u32, u32) = .empty,
     ready: std.ArrayList(u32) = .empty,
     /// Stalled since the last search for an only impl.
     stalled: std.ArrayList(u32) = .empty,
@@ -614,7 +615,7 @@ fn implemented(c: anytype, count: usize, callee: T) !?Overloaded {
     for (elems) |*v| v.* = .of(.ty, try c.table.fresh(.ty, .general));
     const inputs = try c.ts.make(.{ .tuple = .{ .elems = try c.ts.list(elems) } });
     const args = try c.ts.list(&.{ .of(.ty, callee), .of(.ty, inputs) });
-    var seen: std.AutoHashMapUnmanaged(T, bool) = .empty;
+    var seen: IdMap(T, bool) = .empty;
     inline for (.{ .@"fn", .fn_mut, .fn_once }, .{ ty.ClosureKind.fn_, .fn_mut, .fn_once }) |item, kind| {
         if (c.q.lang(item)) |tr|
             if (try s.mayApply(try s.traitGoal(tr, args), &seen)) return .{ .kind = kind, .inputs = inputs, .parent = tr };
@@ -886,7 +887,7 @@ test "rust.body method dereferences, probes, borrows and discharges bounds" {
     try solve(&c, true);
     try std.testing.expectEqual(Q.func, ts.get(item).fn_def.def);
 
-    var probes: std.AutoHashMapUnmanaged(T, bool) = .empty;
+    var probes: IdMap(T, bool) = .empty;
     defer probes.deinit(a);
     var s = solver.Solver(*Q).init(&q, &c.table, &cache, .no_args);
     const before = cache.evaluations.load(.monotonic);

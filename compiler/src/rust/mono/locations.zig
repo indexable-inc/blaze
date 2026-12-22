@@ -1,6 +1,7 @@
 //! `core::panic::Location` values for calls that report their caller.
 //! A record holds the address of its file name, so it is an initialized global.
 const std = @import("std");
+const IdMap = @import("../map.zig").Map;
 const rust = @import("../mod.zig");
 const constants = rust.code.constants;
 const Def = rust.ids.Def;
@@ -12,9 +13,9 @@ const Key = struct { file: ImageId, line: u32, column: u32 };
 
 pub const Locations = struct {
     files: std.StringHashMapUnmanaged(ImageId) = .empty,
-    made: std.AutoHashMapUnmanaged(Key, ImageId) = .empty,
+    made: IdMap(Key, ImageId) = .empty,
     /// Offsets of line starts, by crate and buffer.
-    lines: std.AutoHashMapUnmanaged(struct { u32, rust.ids.Buffer }, []const u32) = .empty,
+    lines: IdMap(struct { u32, rust.ids.Buffer }, []const u32) = .empty,
     offsets: ?[3]u32 = null,
 
     /// Tells lowering what each block of a prepared body reports.

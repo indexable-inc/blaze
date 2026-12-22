@@ -15,16 +15,24 @@ const words = blk: {
         keywords[i - first] = name[3..];
     }
     break :blk [_][]const u8{""} ++ keywords ++ [_][]const u8{
-        "_",       "'_",        "'static", "abstract",    "become",            "box",              "builtin",  "catch",  "deref",
-        "do",      "final",     "is",      "macro",       "override",          "priv",             "reuse",    "safe",   "typeof",
-        "unsized", "virtual",   "yield",   "yeet",        "contract_requires", "contract_ensures", "null",     "bounds", "ptr",
-        "ffi",     "transmute", "uninit",  "union_field", "inline_asm",        "sync",             "contract", "via",    "inline",
+        "_",                                 "'_",                         "'static",                            "abstract",              "become",                   "box",                                 "builtin",                     "catch",                    "deref",
+        "do",                                "final",                      "is",                                 "macro",                 "override",                 "priv",                                "reuse",                       "safe",                     "typeof",
+        "unsized",                           "virtual",                    "yield",                              "yeet",                  "contract_requires",        "contract_ensures",                    "null",                        "bounds",                   "ptr",
+        "ffi",                               "transmute",                  "uninit",                             "union_field",           "inline_asm",               "sync",                                "contract",                    "via",                      "inline",
+        // Attributes and tools the front end compares by identity.
+        "export_name",                       "ignore",                     "link",                               "link_name",             "link_ordinal",             "linkage",                             "no_main",                     "no_mangle",                "rustc_allocator",
+        "rustc_allocator_zeroed",            "rustc_reallocator",          "rustc_std_internal_symbol",          "should_panic",          "thread_local",             "blaze",                               "cfg",                         "cfg_attr",                 "clippy",
+        "coerce_shared",                     "const_trait",                "derive",                             "derive_const",          "diagnostic",               "feature",                             "fundamental",                 "lang",                     "macro_escape",
+        "macro_export",                      "macro_use",                  "marker",                             "may_dangle",            "miri",                     "no_core",                             "no_implicit_prelude",         "no_std",                   "non_exhaustive",
+        "path",                              "prelude_import",             "recursion_limit",                    "register_tool",         "repr",                     "rust_analyzer",                       "rustc_allow_incoherent_impl", "rustc_builtin_macro",      "rustc_coherence_is_core",
+        "rustc_coinductive",                 "rustc_comptime",             "rustc_deny_explicit_impl",           "rustc_diagnostic_item", "rustc_do_not_const_check", "rustc_has_incoherent_inherent_impls", "rustc_intrinsic",             "rustc_macro_transparency", "rustc_paren_sugar",
+        "rustc_skip_during_method_dispatch", "rustc_specialization_trait", "rustc_unsafe_specialization_marker", "rustdoc",               "rustfmt",                  "test",                                "track_caller",                "panic_handler",
     };
 };
 
-pub fn known(comptime spelling: []const u8) Symbol {
+pub inline fn known(comptime spelling: []const u8) Symbol {
     return comptime blk: {
-        @setEvalBranchQuota(10000);
+        @setEvalBranchQuota(20000);
         for (words, 0..) |word, i| {
             if (std.mem.eql(u8, spelling, word)) break :blk @fromBackingInt(@as(u32, i));
         }

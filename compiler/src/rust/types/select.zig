@@ -1,5 +1,6 @@
 //! Code generation queries. Arguments are interned, including the method's own suffix.
 const std = @import("std");
+const IdMap = @import("../map.zig").Map;
 const ids = @import("../ids.zig");
 const query = @import("../items/query.zig");
 const defs = @import("../names/defs.zig");
@@ -32,7 +33,19 @@ pub fn resolveInstance(s: anytype, method: Def, args: Term) !Instance {
     const all = ts.items(args);
     if (n == 0 or n > all.len or all.len != (try s.q.generics(method)).count()) return error.InstanceArity;
     if (ts.tag(all[0].term()) == .dynamic) return error.VirtualDispatch;
-    const chosen = try s.selectImpl(parent, try ts.list(all[0..n])) orelse return error.NoImplementingItem;
+    const trait_args = try ts.list(all[0..n]);
+    const chosen = try s.selectImpl(parent, trait_args) orelse {
+        if (comptime !@hasDecl(std.meta.Child(@TypeOf(s)), "traitGoal")) return error.NoImplementingItem;
+        // The language implements the trait, so its own body is the only one.
+        const given = switch (s.q.node(method)) {
+            .item_fn => |x| x.body != .none,
+            .item_const => |x| x.value != .none,
+            else => false,
+        };
+        if (!given) return error.NoImplementingItem;
+        if ((try s.prove(try s.traitGoal(parent, trait_args))).status != .yes) return error.NoImplementingItem;
+        return .{ .def = method, .args = args };
+    };
     const impl = try s.q.impl(chosen.def);
     if (impl.provides(s.q, method)) |id| {
         return .{ .def = id, .args = try join(s.table.a, ts, ts.items(chosen.args), all[n..]) };
@@ -81,7 +94,7 @@ pub fn vtable(s: anytype, object: Term) ![]Slot {
 const Builder = struct {
     a: A,
     slots: std.ArrayList(Slot) = .empty,
-    visited: std.AutoHashMapUnmanaged(Instance, bool) = .empty,
+    visited: IdMap(Instance, bool) = .empty,
 
     fn segment(b: *Builder, s: anytype, tr: Instance, vptr: bool, depth: usize) anyerror!void {
         if (depth >= 128) return error.VtableOverflow;
@@ -137,12 +150,12 @@ const Builder = struct {
 };
 
 pub fn needsDrop(s: anytype, t: Term) !bool {
-    var seen: std.AutoHashMapUnmanaged(Term, bool) = .empty;
+    var seen: IdMap(Term, bool) = .empty;
     defer seen.deinit(s.table.a);
     return dropInner(s, t, &seen, 0);
 }
 
-fn dropInner(s: anytype, t: Term, seen: *std.AutoHashMapUnmanaged(Term, bool), depth: usize) anyerror!bool {
+fn dropInner(s: anytype, t: Term, seen: *IdMap(Term, bool), depth: usize) anyerror!bool {
     if (depth >= 128) return error.DropOverflow;
     const ts = s.ts;
     switch (ts.get(t)) {

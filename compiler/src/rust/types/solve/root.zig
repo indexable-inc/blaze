@@ -1,5 +1,6 @@
 //! Share Cache only within one immutable query session.
 const std = @import("std");
+const IdMap = @import("../../map.zig").Map;
 const ty = @import("../ty.zig");
 const witness = @import("../../ext/types/witness.zig");
 const Def = @import("../../ids.zig").Def;
@@ -109,7 +110,7 @@ const Attempt = struct { result: Result, args: Term = .no_args };
 const Frame = struct { key: Term, co: bool };
 const Canonical = struct {
     ts: ty.Types,
-    ids: std.AutoHashMapUnmanaged(Term, Term) = .empty,
+    ids: IdMap(Term, Term) = .empty,
     small: [8]struct { Term, Term } = undefined,
     used: usize = 0,
     count: u32 = 0,
@@ -168,7 +169,7 @@ pub fn Solver(comptime Q: type) type {
             return bounds.object(s, t, target);
         }
         // Only for speculative selection. A hit cannot replay variable bindings.
-        pub fn mayApply(s: *Self, input: Term, local: *std.AutoHashMapUnmanaged(Term, bool)) anyerror!bool {
+        pub fn mayApply(s: *Self, input: Term, local: *IdMap(Term, bool)) anyerror!bool {
             const g = try s.table.resolve(input);
             const global = !g.isLocal() and !s.env.isLocal();
             const reusable = !global and !s.env.isLocal() and s.table.universe == 0;
@@ -367,7 +368,7 @@ pub fn Solver(comptime Q: type) type {
                 var normalized = args;
                 const answer = try s.normalize(&normalized);
                 if (answer.status != .yes) return answer;
-                // What is left are aliases that nothing here defines.
+                // What is left unchanged are aliases that nothing here defines.
                 if (normalized != try s.table.resolve(args)) {
                     switch (kind) {
                         inline .is_trait, .is_projection => |*p| p.args = normalized,
@@ -842,6 +843,14 @@ test "rust.types.solve trait aliases require every bound and associated equality
     try t.expect(try check("fn f(){need(V)}" ++ defs ++ " impl B for V{}") == null);
     try t.expect(try check("fn f(){need(V)}" ++ defs) == .unsatisfied_bound);
     try t.expect(try check("fn f(){need(W)}" ++ defs ++ " struct W; impl B for W{} impl A for W{type X=u16;}") == .unsatisfied_bound);
+}
+test "rust.types.solve a type around an associated type without a value decides" {
+    const t = std.testing;
+    const check = @import("source_test.zig").check;
+    const defs = " #[lang=\"sized\"] trait S{} trait A{type X;} trait B{} impl B for &u8{} trait C{} impl<T> C for &T{} fn need<T:C>(_:T){} fn exact<T:B>(_:T){}";
+    try t.expect(try check("fn f<T:A>(x:&T::X){need(x)}" ++ defs) == null);
+    try t.expect(try check("fn f<T:A>(x:&T::X){exact(x)}" ++ defs) == .unsatisfied_bound);
+    try t.expect(try check("fn f<T:A<X=u8>>(x:&T::X){exact(x)}" ++ defs) == null);
 }
 test "rust.types.solve const trait calls require a const implementation or conditional bound" {
     const t = std.testing;

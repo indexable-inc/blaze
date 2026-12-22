@@ -1,4 +1,5 @@
 const std = @import("std");
+const IdMap = @import("../map.zig").Map;
 const hir = @import("../body/hir.zig");
 const typed = @import("../body/typed.zig");
 const ty = @import("../types/ty.zig");
@@ -43,7 +44,9 @@ pub fn family(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: 
 fn members(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: *const hir.Body, t: *const typed.Typed, declared: ty.Ty, edition: ids.Edition, checks: bool, children: ?*std.ArrayList(g.Body), paid: ?*Paid) !Result {
     const overflow = checks or safe.proves(q, h.owner, edition);
     if (t.closures.len != 0 and t.closures[0].def == h.owner) return @import("build/future.zig").family(a, ts, q, cache, h, t, declared, edition, overflow, children, paid);
-    const output = if (t.opaque_defs.len == 0) declared else blk: {
+    // A signature can still name its own binder here.
+    const erased = try @import("../types/mod.zig").fold.erase(ts, declared);
+    const output = if (t.opaque_defs.len == 0) erased else blk: {
         var walk: Reveal = .{ .a = a, .ts = ts };
         for (t.opaque_defs) |def| {
             const entry = try walk.defs.getOrPut(a, def.def);
@@ -161,8 +164,8 @@ test {
 const Reveal = struct {
     a: std.mem.Allocator,
     ts: ty.Types,
-    defs: std.AutoHashMapUnmanaged(ids.Def, ty.Ty) = .empty,
-    cache: std.AutoHashMapUnmanaged(ty.Ty, ty.Ty) = .empty,
+    defs: IdMap(ids.Def, ty.Ty) = .empty,
+    cache: IdMap(ty.Ty, ty.Ty) = .empty,
     depth: usize = 0,
 
     pub fn visit(w: *Reveal, t: ty.Ty) anyerror!ty.Ty {

@@ -332,4 +332,9 @@ pub const LangItem = enum {
     blaze_struct,
     blaze_fields,
     field_representing_type,
+    blaze_enum,
+    blaze_variants,
+    blaze_variant,
+    blaze_variant_of,
+    blaze_variant_representing_type,
 };

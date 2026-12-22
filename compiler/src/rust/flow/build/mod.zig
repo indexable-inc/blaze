@@ -1,4 +1,5 @@
 const std = @import("std");
+const IdMap = @import("../../map.zig").Map;
 const g = @import("../graph.zig");
 const hir = @import("../../body/hir.zig");
 const typed = @import("../../body/typed.zig");
@@ -26,7 +27,7 @@ const Builder = struct {
     promotions: adjust.Promotions = .{},
     annotations: adjust.Annotations = .{},
     cleanup: List(?g.Block) = .empty,
-    teardowns: std.AutoHashMapUnmanaged(g.Local, []teardown.Part) = .empty,
+    teardowns: IdMap(g.Local, []teardown.Part) = .empty,
     resume_block: ?g.Block = null,
 
     a: A,
@@ -202,6 +203,7 @@ const Builder = struct {
                 if (r != .field) return error.GapUnresolvedField;
                 return s.project(try s.place(f.value), .{ .field = .{ .index = r.field, .ty = s.t.expr_ty[i] } });
             },
+            .downcast => |x| return s.project(try s.project(try s.place(x.value), .{ .field = .{ .index = 0, .ty = s.t.expr_ty[i] } }), .{ .downcast = x.variant }),
             .index => |x| {
                 if (r == .item) return nominal.projectedPlace(s, i, &.{ x.value, x.index });
                 if (r != .builtin) return error.GapOverloadedIndex;
@@ -291,7 +293,7 @@ const Builder = struct {
                             .f128 => f128,
                             else => unreachable,
                         };
-                        const value = try std.fmt.parseFloat(F, text);
+                        const value = if (F == f128) try @import("quad.zig").parse(text) else try std.fmt.parseFloat(F, text);
                         if (!std.math.isFinite(value)) return error.GapFloatOverflow;
                         break :blk @as(@Int(.unsigned, @bitSizeOf(F)), @bitCast(value));
                     },
@@ -362,7 +364,7 @@ const Builder = struct {
         if (s.facts.constructors.count() != 0 and try nominal.construct(s, i, d)) return;
         switch (s.h.exprs[i]) {
             .lit => |v| try s.assign(d, .{ .use = try s.literal(t, v) }, o),
-            .path, .local, .field, .index => {
+            .path, .local, .field, .downcast, .index => {
                 if (r == .item and s.facts.constants.contains(r.item.def)) return s.assign(d, .{ .use = .{ .constant = .{ .ty = t, .value = .{ .item = .{ .def = r.item.def, .args = r.item.args } } } } }, o);
                 if (r == .const_param) return s.assign(d, .{ .use = .{ .constant = .{ .ty = t, .value = .{ .term = r.const_param } } } }, o);
                 if (r == .item and s.ts.tag(t) == .fn_def) return s.assign(d, .{ .use = .{ .constant = .{ .ty = t, .value = .zero_sized } } }, o);
