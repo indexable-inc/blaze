@@ -14,6 +14,11 @@ pub fn owes(source: []const u8, broken: bool) !usize {
     return out.outlives;
 }
 
+/// The reason the first item is refused by its own checks, not its body's.
+pub fn items(source: []const u8) !?[]const u8 {
+    return run(.coherence, source);
+}
+
 fn run(comptime what: enum { body, coherence }, source: []const u8) !(if (what == .coherence) ?[]const u8 else struct { code: ?typed.Code, outlives: usize, accepted: bool }) {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -37,8 +42,8 @@ fn run(comptime what: enum { body, coherence }, source: []const u8) !(if (what =
     try q.buildIndex();
     if (what == .coherence) {
         for (db.definitions) |d| {
-            rust.items.check.coherence(&q, d) catch |err| switch (err) {
-                error.Reported => return q.faults.items[q.faults.items.len - 1].reason,
+            inline for (.{ rust.items.check.coherence, rust.items.check.wellFormed }) |pass| pass(&q, d) catch |err| switch (err) {
+                error.Reported => return std.heap.page_allocator.dupe(u8, q.faults.items[q.faults.items.len - 1].reason) catch unreachable,
                 else => return err,
             };
         }
@@ -55,7 +60,8 @@ fn run(comptime what: enum { body, coherence }, source: []const u8) !(if (what =
     const accepted = out.faults.len == 0 and out.outlives.len != 0 and blk: {
         const tys = ts.items(ts.get((try q.signature(body.owner)).sig).sig.tys);
         const output = try rust.types.fold.erase(ts, tys[tys.len - 1].term());
-        const result = rust.flow.runWithItems(a, ts, &q, &body, &out, output, .rust2024, true) catch |err| switch (err) {
+        var cache: rust.flow.Cache = .{};
+        const result = rust.flow.runWithItems(a, ts, &q, &cache, &body, &out, output, .rust2024, true) catch |err| switch (err) {
             error.GapOutlives => break :blk false,
             else => return err,
         };

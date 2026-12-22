@@ -35,6 +35,13 @@ locs: []const types.Loc,
 // SSA uses GPR homes for the raw bits. SIMD registers are live only
 // between this boundary and the actual call or return.
 pub const Cursor = struct {
+    // Both ARM rows use the same registers. Their differences are settled before SSA.
+    const row = ssa.convention.of(.aapcs64);
+    comptime {
+        const apple = ssa.convention.of(.apple_arm64);
+        if (!std.mem.eql(u5, row.gp, apple.gp) or !std.mem.eql(u5, row.fp, apple.fp) or row.indirect.register != apple.indirect.register) @compileError("the ARM conventions differ in registers");
+        for (row.gp, 0..) |r, i| if (r != i or row.fp[i] != i) @compileError("ARM argument registers are not x0.. and v0..");
+    }
     gp: u5 = 0,
     fp: u5 = 0,
     stack: u32 = 0,
@@ -42,13 +49,13 @@ pub const Cursor = struct {
     pub const Slot = union(enum) { gp: u5, fp: u5, stack: u32 };
 
     pub fn next(self: *Cursor, ty: ssa.IrType) Slot {
-        if (ty == .arm_result) return .{ .gp = 8 };
+        if (ty == .arm_result) return .{ .gp = row.indirect.register };
         if (ty.isFloat()) {
-            if (self.fp < 8) {
+            if (self.fp < row.fp.len) {
                 defer self.fp += 1;
                 return .{ .fp = self.fp };
             }
-        } else if (self.gp < 8) {
+        } else if (self.gp < row.gp.len) {
             defer self.gp += 1;
             return .{ .gp = self.gp };
         }
@@ -68,7 +75,7 @@ fn argumentsWithResult(self: Calls, args: []const ValueId, indirect: ?ValueId, s
     }
     var count = args.len;
     if (sret) |v| {
-        moves[count] = .{ .dst = .{ .tag = .reg, .val = 8 }, .src = self.locs[v] };
+        moves[count] = .{ .dst = .{ .tag = .reg, .val = Cursor.row.indirect.register }, .src = self.locs[v] };
         count += 1;
     }
     if (indirect) |target| {
@@ -108,7 +115,7 @@ pub fn call(self: Calls, i: ValueId, target: Target, frame_size: u32, scratch: A
         const ty = if (self.mode.isSfi()) .u64 else tys[arg];
         switch (cursor.next(ty)) {
             .gp => |r| {
-                if (r == 8) {
+                if (r == Cursor.row.indirect.register) {
                     if (sret != null) return error.UnsupportedOp;
                     sret = arg;
                 } else gp[r] = arg;
@@ -235,7 +242,7 @@ pub fn syscall(self: Calls, i: ValueId, vectors: []const u5, sum: Sum, syscall_t
     if (syscall_target == .linux_jit) {
         // The runtime helpers express traps in Darwin's numbering. Linux
         // takes the number in x8 and returns negative errors directly in x0.
-        const runtime = @import("../../sema/runtime_helpers/common.zig");
+        const runtime = @import("../runtime.zig");
         const linux: std.os.linux.syscalls.Arm64 = switch (number) {
             runtime.DARWIN_SYS_MMAP => blk: {
                 // The only mapping primitive in the guest runtime is

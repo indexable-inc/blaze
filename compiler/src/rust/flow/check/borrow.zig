@@ -40,7 +40,7 @@ const Counts = struct {
 };
 const Carrier = struct {
     loan: ?Loan = null,
-    captures: ?g.Range = null,
+    captures: ?[]const g.Operand = null,
     origins: u64 = 0,
     slot: usize = 0,
     next: ?usize = null,
@@ -84,11 +84,11 @@ const Analysis = struct {
     current: usize = 0,
     origin: Origin,
 
-    fn group(s: *Analysis, local: g.Local, fields: g.Range) !void {
+    fn group(s: *Analysis, local: g.Local, fields: []const g.Operand) !void {
         const c = &s.locals[@backingInt(local)];
         if (c.unknown_source or c.loan != null) return error.MixedLoanOrigins;
         if (c.captures) |old| {
-            if (old.start != fields.start or old.len != fields.len) return error.MixedCaptureOrigins;
+            if (old.ptr != fields.ptr or old.len != fields.len) return error.MixedCaptureOrigins;
             return;
         }
         c.captures = fields;
@@ -106,7 +106,7 @@ const Analysis = struct {
             s.adjust(totals, l, add);
             fields = s.locals[@backingInt(l.root)].captures;
         }
-        if (fields) |r| for (s.b.operands[r.start..][0..r.len]) |op| switch (op) {
+        if (fields) |r| for (r) |op| switch (op) {
             .copy, .move => |p| if (p.path.len == 0) {
                 if (s.locals[@backingInt(p.local)].loan) |l| s.adjust(totals, l, add);
             },
@@ -261,7 +261,7 @@ const Analysis = struct {
                 const grouped = ag.kind == .closure or (ag.kind == .adt and ag.kind.adt.def == s.pin) or (ag.kind == .array and ag.kind.array == s.format_elem);
                 if (grouped) {
                     if (dest.path.len != 0) return error.GapProjectedClosure;
-                    try s.group(local, ag.fields);
+                    try s.group(local, s.b.operands[ag.fields.start..][0..ag.fields.len]);
                 }
                 for (s.b.operands[ag.fields.start..][0..ag.fields.len]) |op| {
                     switch (op) {
@@ -274,7 +274,7 @@ const Analysis = struct {
                 }
             },
             .cast => |v| switch (v.kind) {
-                .unsize => return s.assign(dest, .{ .use = v.value }),
+                .unsize, .witness => return s.assign(dest, .{ .use = v.value }),
                 .transmute, .dyn_star => return error.IndirectLoan,
                 .ptr_to_ptr, .fn_ptr_to_ptr, .expose_address, .with_exposed_provenance, .reify_fn, .unsafe_fn, .closure_fn, .int_to_float, .int_to_int, .float_to_float, .float_to_int => try s.operand(v.value),
             },
@@ -355,6 +355,10 @@ const Analysis = struct {
                 const ty = s.b.locals[@backingInt(v.dest.local)].ty;
                 if (s.calls.get(s.current)) |call| switch (call) {
                     .argument => |op| try s.assign(v.dest, .{ .use = op }),
+                    .shared => |ops| {
+                        try s.group(v.dest.local, ops);
+                        try s.event(v.dest.local, .write);
+                    },
                     .permanent => {
                         s.locals[@backingInt(v.dest.local)].unknown_source = true;
                         try s.event(v.dest.local, .write);
@@ -369,6 +373,7 @@ const Analysis = struct {
             },
             .drop => |v| {
                 try s.place(v.place, .move);
+                if (v.with) |w| if (w == .call) try s.place(w.call.context, if (w.call.by) |kind| (if (kind == .mutable) .mutable else .shared) else .read);
                 try s.edge(v.target);
                 try s.unwind(v.unwind);
             },
@@ -380,7 +385,8 @@ const Analysis = struct {
                 try s.edge(e.real);
                 try s.unwind(e.unwind);
             },
-            .return_, .unwind_resume, .unwind_terminate, .unreachable_ => {},
+            .return_ => try s.event(.ret, .read),
+            .unwind_resume, .unwind_terminate, .unreachable_ => {},
             .yield => |y| {
                 // A scalar payload cannot itself transport a loan out of the frame.
                 const ts = s.ts orelse return error.SuspendedLoan;
@@ -412,7 +418,14 @@ const Analysis = struct {
             }
         }
         for (s.locals) |c| {
-            if (c.captures != null and (c.stored or c.unknown_source)) return error.MixedCaptureOrigins;
+            if (c.captures) |fields| {
+                if (c.stored or c.unknown_source) return error.MixedCaptureOrigins;
+                // Only direct loans of the members are counted.
+                for (fields) |op| switch (op) {
+                    .copy, .move => |p| if (s.locals[@backingInt(p.local)].captures != null) return error.GapNestedCapture,
+                    .constant => {},
+                };
+            }
             if (c.loan) |loan| {
                 if (c.unknown_source) return error.MixedLoanOrigins;
                 if (c.stored) return error.AggregateLoan;
@@ -464,9 +477,11 @@ const Analysis = struct {
                 if (t != .ref) return error.GapRawReborrow;
                 break :blk t.ref.mutability == .mut;
             }) else s.b.locals[id].mutable;
-            if (ev.access == .write and id == 0 and c.captures != null) return error.GapEscapingClosure;
+            if (ev.access == .write and id == 0 and c.captures != null) {
+                if (!s.regions or s.ts.?.tag(s.b.locals[0].ty) != .ref) return error.GapEscapingClosure;
+            }
             const code: ?@FieldType(Fault, "code") = switch (ev.access) {
-                .live, .dead => if (c.loan == null and n.total != 0) .dangling else null,
+                .live, .dead => if (c.loan == null and n.total != 0) (if (s.returns(ev.local, bits)) .escape else .dangling) else null,
                 .write => if (id == 0 and c.loan != null and (!c.loan.?.indirect or !s.regions)) .escape else if (n.total != 0) .borrowed_assign else null,
                 .move => if (n.total != 0) .borrowed_move else null,
                 .read => if (n.exclusive != 0) .borrowed_use else null,
@@ -479,6 +494,19 @@ const Analysis = struct {
             if (code) |v| return .{ .code = v, .origin = ev.origin };
         }
         return null;
+    }
+
+    /// Whether the return place still carries a loan of `dying`, itself or through a reborrow.
+    fn returns(s: *const Analysis, dying: g.Local, bits: []const u64) bool {
+        const ret = s.locals[@backingInt(g.Local.ret)];
+        if (ret.loan == null or bits[ret.slot / 64] & @as(u64, 1) << @as(u6, @truncate(ret.slot)) == 0) return false;
+        var next = ret.loan;
+        for (0..64) |_| {
+            const loan = next orelse return false;
+            if (!loan.indirect) return loan.root == dying;
+            next = s.locals[@backingInt(loan.root)].loan;
+        }
+        return false;
     }
 
     fn run(s: *Analysis) !?Fault {

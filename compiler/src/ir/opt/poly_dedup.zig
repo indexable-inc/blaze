@@ -6,7 +6,7 @@ const std = @import("std");
 const ssa = @import("../ssa/mod.zig");
 const Edges = @import("remap.zig").Edges;
 const Allocator = std.mem.Allocator;
-pub const ValId = @import("../../valid_store.zig").ValId;
+pub const ValId = @import("../../cas.zig").ContentId;
 
 pub const Options = struct {
     /// Any externally referenced symbols whose names must survive.

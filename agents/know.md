@@ -16,13 +16,6 @@ what reading the code would tell you, or how a task went.
     holds: <file> has `<exact text>`
     <why, and what to do>
 
-## `blaze check` in the native compiler checks only some function bodies
-about: compiler/src/sema
-holds: compiler/src/sema/check/run.zig
-It exits 2 and says how many bodies it could not decide, with reasons. On 2026-12-21 that was 9 to 29
-percent decided on ripgrep, nushell, core and blaze-std. Only exit 0 means everything was checked.
-Confirm library changes with a build or a test as well.
-
 ## Zig 0.17.1 on this Mac must use the default backend
 about: compiler
 holds: compiler/build.zig
@@ -33,12 +26,6 @@ Zig is at `~/.local/zig`. Run `zig build` from `compiler/`.
 about: compiler
 seen: 2026-12-21
 Zig prints it for any step that wrote to stderr. Trust the exit code and the "Build Summary" line.
-
-## Macro expansion has one budget for the whole program
-about: compiler/src/front/macro
-holds: compiler/src/front/macro/mod.zig has `max_tokens: usize = 2_000_000`
-Without it a folder of macro-heavy files passed 9 GB in two seconds. Restore only the call
-site and output allocator when an expansion returns, never the counters.
 
 ## All Rust backends compile from LIR through one interface
 about: crates/blaze-emit, crates/blaze-tier
@@ -150,3 +137,9 @@ Tried and reverted: 18.4 s became 22.1 s and a cross-crate `#[track_caller]` clo
 about: crates/blaze-cli
 seen: 2026-11-26
 Tried: `--version` stayed at 3.2 ms. macOS process start alone is about 2 ms.
+
+## Every done extension links to a named Zig test
+about: compiler/src/rust/ext
+holds: compiler/src/rust/ext/README.md tests
+End each completed row with `| done | [exact test name](relative/file.zig) |`.
+Run `blaze know --check` after renaming tests.

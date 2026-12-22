@@ -11,6 +11,34 @@ pub const munmap = std.posix.munmap;
 pub const msync = std.c.msync;
 pub const getenv = std.c.getenv;
 
+const Mapping = []align(std.heap.page_size_min) const u8;
+
+pub fn releaseMapping(mapping: Mapping) void {
+    if (os == .windows) std.heap.page_allocator.free(mapping) else munmap(mapping);
+}
+
+pub fn mapReadOnly(file: std.Io.File, io: std.Io, size: usize) !Mapping {
+    if (os != .windows) return mmap(null, size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, file.handle, 0);
+    const data = try std.heap.page_allocator.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), size);
+    errdefer std.heap.page_allocator.free(data);
+    const n = file.readPositionalAll(io, data, 0) catch return error.IoError;
+    if (n != size) return error.TruncatedObject;
+    return data;
+}
+
+pub fn readSource(dir: Io.Dir, io: Io, alloc: std.mem.Allocator, path: []const u8) ![]u8 {
+    return dir.readFileAlloc(io, path, alloc, .limited(32 * 1024 * 1024));
+}
+
+pub fn lookupEnv(environ: std.process.Environ, comptime name: [:0]const u8) ?[]const u8 {
+    if (os != .windows) return environ.getPosix(name) orelse envVar(name);
+    return envVar(name) orelse if (comptime std.mem.eql(u8, name, "HOME")) envVar("USERPROFILE") else null;
+}
+
+pub fn envVar(name: [*:0]const u8) ?[]const u8 {
+    return std.mem.span(getenv(name) orelse return null);
+}
+
 /// Linux opens non-iterable directories with O_PATH. Such a descriptor
 /// supports relative lookup but fsync returns EBADF. Open the same directory
 /// for reading through the caller's handle, even if it was renamed.
@@ -50,9 +78,9 @@ pub const OsCaps = struct {
     fn probe() error{}!OsCaps {
         var c: OsCaps = .{};
         if (os == .windows) {
-            c.create_io_ring = symbol("kernelbase.dll", "CreateIoRing") != null;
-            c.nt_query = symbol("ntdll.dll", "NtQueryDirectoryFileEx");
-            c.copy_file2 = symbol("kernelbase.dll", "CopyFile2");
+            c.create_io_ring = moduleSymbol("kernelbase.dll", "CreateIoRing") != null;
+            c.nt_query = moduleSymbol("ntdll.dll", "NtQueryDirectoryFileEx");
+            c.copy_file2 = moduleSymbol("kernelbase.dll", "CopyFile2");
         }
         if (os == .linux) linuxProbe(&c);
         return c;
@@ -168,25 +196,6 @@ pub const Win = struct {
     pub extern "kernel32" fn UnmapViewOfFile(address: [*]u8) callconv(.winapi) i32;
 };
 
-pub const Mach = struct {
-    pub const taskSelf = std.c.mach_task_self;
-    pub extern "c" fn mach_vm_allocate(task: u32, address: *u64, size: u64, flags: c_int) c_int;
-    pub extern "c" fn mach_vm_deallocate(task: u32, address: u64, size: u64) c_int;
-    pub extern "c" fn mach_vm_remap(
-        target: u32,
-        address: *u64,
-        size: u64,
-        mask: u64,
-        flags: c_int,
-        source: u32,
-        source_address: u64,
-        copy: c_int,
-        current: *c_int,
-        maximum: *c_int,
-        inheritance: u32,
-    ) c_int;
-};
-
 // Darwin statfs64 has 72 bytes before f_fstypename, Linux starts with
 // a native word. Reserve aligned space for either complete structure.
 pub const FsStats = extern struct {
@@ -195,18 +204,8 @@ pub const FsStats = extern struct {
 };
 pub extern "c" fn statfs([*:0]const u8, *FsStats) c_int;
 pub extern "c" fn fstatfs(c_int, *FsStats) c_int;
-pub extern "c" fn fclonefileat(src: c_int, dst_dir: c_int, dst: [*:0]const u8, flags: u32) c_int;
 pub extern "c" fn renamex_np(a: [*:0]const u8, b: [*:0]const u8, flags: c_uint) c_int;
 extern "c" fn clonefile([*:0]const u8, [*:0]const u8, u32) c_int;
-
-pub fn adviseMapping(mapping: []align(std.heap.page_size_min) const u8) void {
-    if (os == .macos and mapping.len >= 256 * 1024) _ = std.c.madvise(@constCast(mapping.ptr), mapping.len, std.c.MADV.WILLNEED);
-}
-pub fn adviseRead(file: Io.File, size: u64) void {
-    if (os != .macos or size < 256 * 1024) return;
-    const hint = extern struct { offset: i64, count: i32 }{ .offset = 0, .count = @intCast(@min(size, 16 * 1024 * 1024)) };
-    _ = std.c.fcntl(file.handle, 44, &hint);
-}
 
 fn buffered(io: Io, input: Io.File, output: Io.File, offset: u64) !void {
     var pos = offset;
@@ -248,10 +247,10 @@ pub fn cloneOrCopyFileWithStats(io: Io, src: Bytes, dst: Bytes) !bool {
     return false;
 }
 
-fn symbol(comptime dll: Bytes, name: [*:0]const u8) ?*anyopaque {
-    const api = Win;
-    const module = api.GetModuleHandleW(std.unicode.utf8ToUtf16LeStringLiteral(dll)) orelse return null;
-    return api.GetProcAddress(module, name);
+/// Windows only: an export of a module this process has already loaded.
+pub fn moduleSymbol(comptime dll: Bytes, name: [*:0]const u8) ?*anyopaque {
+    const module = Win.GetModuleHandleW(std.unicode.utf8ToUtf16LeStringLiteral(dll)) orelse return null;
+    return Win.GetProcAddress(module, name);
 }
 
 // The iterable directory is synchronous, as required by Io.Threaded.
@@ -468,23 +467,16 @@ pub const IntervalTimer = extern struct {
     it_value: std.c.timeval = .{ .sec = 0, .usec = 0 },
 };
 pub extern "c" fn setitimer(which: c_int, timer: *const IntervalTimer, old: ?*IntervalTimer) c_int;
-pub extern "c" fn dlsym(handle: ?*anyopaque, symbol: [*:0]const u8) ?*anyopaque;
+// Type checks never link, so an undefined import would only show up on a Windows machine.
+pub const dlsym = if (os == .windows) @compileError("Windows has no dlsym; use moduleSymbol") else struct {
+    extern "c" fn dlsym(handle: ?*anyopaque, symbol: [*:0]const u8) ?*anyopaque;
+}.dlsym;
 pub extern "c" fn sysctlbyname(name: [*:0]const u8, oldp: ?*anyopaque, oldlenp: *usize, newp: ?*const anyopaque, newlen: usize) c_int;
 pub extern "c" fn siglongjmp(*[32]u64, c_int) noreturn;
 pub extern "c" fn posix_spawn(pid: *c_int, path: [*:0]const u8, actions: ?*anyopaque, attr: ?*anyopaque, argv: [*]const ?[*:0]const u8, envp: [*]const ?[*:0]const u8) c_int;
 pub extern "c" fn waitpid(pid: c_int, status: *c_int, options: c_int) c_int;
 
 /// A negative NT timeout is a relative interval in 100 ns units.
-pub fn waitWindowsProcess(handle: W.HANDLE, timeout_ms: u64) !bool {
-    const ticks = std.math.cast(i64, timeout_ms *| 10000) orelse return error.Overflow;
-    const timeout = -ticks;
-    return switch (W.ntdll.NtWaitForSingleObject(handle, .FALSE, &timeout)) {
-        .SUCCESS => true,
-        .TIMEOUT => false,
-        else => |status| W.unexpectedStatus(status),
-    };
-}
-
 /// The ARM guest reserves one zero-filled, four-byte word for an unfair
 /// lock. A pthread_mutex_t would overlap the next global on Linux.
 const GuestLock = struct {

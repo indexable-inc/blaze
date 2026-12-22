@@ -1,8 +1,8 @@
 //! Adapt the common lexer. Its trivia gaps are the only places to look for
 //! documentation: a comment in a literal or another comment is never an attr.
 const std = @import("std");
-const lexer = @import("../../front/lexer.zig");
-const scan = @import("../../front/lex_scan.zig");
+const lexer = @import("lexer.zig");
+const scan = @import("lex_scan.zig");
 const ids = @import("../ids.zig");
 const symbols = @import("../symbols.zig");
 const tokens = @import("tokens.zig");
@@ -33,7 +33,7 @@ const Columns = struct {
             i = if (line)
                 start + (std.mem.findScalar(u8, tail, '\n') orelse tail.len)
             else
-                scan.blockEnd(true, bytes, i + 2, null) orelse {
+                scan.blockEnd(true, bytes, i + 2) orelse {
                     c.put(offset + start, .invalid, try syms.intern(tail));
                     return;
                 };
@@ -66,20 +66,24 @@ const Recent = struct {
     }
 };
 
-/// All three returned columns live in the caller's arena.
 pub fn lex(a: A, syms: *symbols.Symbols, bytes: []const u8, edition: ids.Edition) (A.Error || error{SourceTooLarge})!tokens.Tokens {
+    return lexInto(a, a, syms, bytes, edition);
+}
+
+/// The columns live in `keep`, written once. `scratch` holds the raw tokens.
+pub fn lexInto(keep: A, scratch: A, syms: *symbols.Symbols, bytes: []const u8, edition: ids.Edition) (A.Error || error{SourceTooLarge})!tokens.Tokens {
     if (bytes.len >= std.math.maxInt(u32)) return error.SourceTooLarge;
-    var result = try lexer.lex(a, bytes);
-    defer result.deinit(a);
+    var result = try lexer.lex(scratch, bytes);
+    defer result.deinit(scratch);
     const tags = result.tokens.items(.tag);
     const starts = result.tokens.items(.start);
     const lens = result.tokens.items(.len);
     // At most one split per float and one unterminated block comment.
     const cap = tags.len + result.doc_comment_count + std.mem.countScalar(lexer.TokenTag, tags, .float_lit) + 1;
     var c: Columns = .{
-        .tags = try a.alloc(Tag, cap),
-        .text = try a.alloc(ids.Symbol, cap),
-        .starts = try a.alloc(u32, cap),
+        .tags = try keep.alloc(Tag, cap),
+        .text = try keep.alloc(ids.Symbol, cap),
+        .starts = try keep.alloc(u32, cap),
     };
     var end: usize = if (std.mem.startsWith(u8, bytes, "\xef\xbb\xbf")) 3 else 0;
     if (std.mem.startsWith(u8, bytes[end..starts[0]], "#!")) {

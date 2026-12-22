@@ -187,7 +187,7 @@ const Walk = struct {
         }
         var gate: ?Gate = null;
         var m = try attrs.readIn(c, p, attrs_list, ctx.scope, &gate) orelse {
-            if (gate) |g| return w.guarded.append(c.a, .{ .snapshot = c.current, .ctx = ctx, .place = p, .gate = g });
+            if (gate) |g| return w.guarded.append(c.work, .{ .snapshot = c.current, .ctx = ctx, .place = p, .gate = g });
             return c.inactive.put(c.a, p, {});
         };
         for (m.places) |at| if (c.proc(at)) |tokens| {
@@ -229,7 +229,7 @@ const Walk = struct {
                 if (c.proc(p)) |tokens| return w.output(ctx, p, tokens);
                 const path = c.ast(p.buffer).as(.path, x.path);
                 if (path.segments.len == 0) return c.fault(p, .syntax, "empty macro path");
-                const seg = c.segments(.{ .buffer = p.buffer, .node = x.path }, try c.a.alloc(Symbol, path.segments.len));
+                const seg = c.segments(.{ .buffer = p.buffer, .node = x.path }, try c.work.alloc(Symbol, path.segments.len));
                 const call: Pending = .{ .snapshot = c.current, .ctx = ctx, .place = p, .segments = seg, .global = path.global == .yes };
                 if (seg.len == 1 and !call.global and !isOpaque(c, p, x.path)) {
                     if (w.lookup(seg[0])) |d| return w.expand(call, d);
@@ -237,7 +237,7 @@ const Walk = struct {
                     if (w.boundary != Def.none) if (c.textual(w.boundary, seg[0])) |d| return w.expand(call, d);
                 }
                 c.current.end += 1;
-                return w.pending.append(c.a, call);
+                return w.pending.append(c.work, call);
             },
             else => return c.fault(p, .gap, @tagName(node)),
         };
@@ -251,7 +251,7 @@ const Walk = struct {
             sub.dir = child.dir;
 
             if (child.source) |src| {
-                const v = tt.lex(c.a, c.symbols, src, c.options.edition) catch |err| return c.fault(p, .syntax, @errorName(err));
+                const v = tt.lexInto(c.a, c.scratch.allocator(), c.symbols, src, c.options.edition) catch |err| return c.fault(p, .syntax, @errorName(err));
                 const file = try c.parse(v, src, .{ .file = child.file.? }, .file);
                 if (c.ast(file.buffer).tag(file.node) != .root) return c.fault(p, .syntax, "module root");
                 const root = c.ast(file.buffer).as(.root, file.node);
@@ -275,10 +275,10 @@ const Walk = struct {
             .struct_, .union_, .variant, .type_alias, .trait_alias, .foreign_type => try c.table.define(scope, .types, name, d, vis),
             .fn_, .static, .const_ => try c.table.define(scope, .values, name, d, vis),
             .assoc_type, .assoc_fn, .assoc_const => if (parent.kind == .trait) try c.table.define(scope, if (kind == .assoc_type) .types else .values, name, d, vis),
-            .param_lifetime, .param_const, .param_type => try c.params.put(c.a, .{ .owner = ctx.parent, .name = name }, d),
+            .param_lifetime, .param_const, .param_type => try c.params.put(c.work, .{ .owner = ctx.parent, .name = name }, d),
             .macro => {
                 if (node == .item_macro) try c.table.define(scope, .macros, name, d, vis) else {
-                    try w.changes.append(c.a, .{ .name = name, .previous = w.lookup(name) });
+                    try w.changes.append(c.work, .{ .name = name, .previous = w.lookup(name) });
                     try c.mark(w.boundary, name, d);
                     if (c.current.parent != null) {
                         const mark = c.view(p.buffer).tokens.context(@backingInt(node.item_macro_rules.name));
@@ -287,7 +287,12 @@ const Walk = struct {
                     if (m.macro_export) try c.table.define(c.table.root, .macros, name, d, .public);
                 }
             },
-            .use, .extern_crate, .field, .foreign_mod, .impl, .global_asm => {},
+            // Impls of one name are one witness, reached through the first.
+            .impl => if (name != .empty) {
+                const first = c.table.defined(scope, .types, name);
+                if (first == null or c.row(first.?).kind != .impl) try c.table.define(scope, .types, name, d, vis);
+            },
+            .use, .extern_crate, .field, .foreign_mod, .global_asm => {},
             .param_impl, .closure, .anon_const, .opaque_type, .constructor => unreachable,
         }
         if (generics != .none) try w.list(sub, p.buffer, c.ast(p.buffer).as(.generics, generics).params);
@@ -309,10 +314,10 @@ const Walk = struct {
                         try c.fault(p, .unresolved_import, c.text(sym));
                         continue;
                     };
-                    try c.table.macro_imports.put(c.a, sym, r.def);
+                    try c.table.macro_imports.put(c.work, sym, r.def);
                 }
                 if (m.macro_use) for (c.table.names(target)) |key| {
-                    if (key.ns == .macros) if (c.lookup(target, .macros, key.name)) |r| try c.table.macro_imports.put(c.a, key.name, r.def);
+                    if (key.ns == .macros) if (c.lookup(target, .macros, key.name)) |r| try c.table.macro_imports.put(c.work, key.name, r.def);
                 };
             },
             .item_mod => {

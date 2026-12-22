@@ -15,7 +15,15 @@ fn rebuild(input: TokenStream) -> TokenStream {
     let value = proc_macro::Literal::u32_suffixed(42);
     input.into_iter().chain([ident.into(), value.into()]).collect()
 }
-fn generate(_: TokenStream) -> TokenStream {
+fn generate(input: TokenStream) -> TokenStream {
+    assert!(matches!(input.to_string().as_str(), "pub struct Owner ;" | "r#type :: path ([1u8])"));
+    for spelling in ["42u32", "0xf0_u8", "1.2e-4f64", "r#\"raw\"#", "b'a'"] {
+        assert_eq!(spelling.parse::<proc_macro::Literal>().unwrap().to_string(), spelling);
+    }
+    assert!("42 + 3".parse::<proc_macro::Literal>().is_err());
+    assert!("([)]".parse::<TokenStream>().is_err());
+    let parsed = "fn r#type<'a>() { /* nested */ foo::bar(42u32) }".parse::<TokenStream>().unwrap();
+    assert_eq!(parsed.to_string(), "fn r#type < 'a > () { foo :: bar (42u32) }");
     let manifest =
         std::path::PathBuf::from(proc_macro::tracked::env_var("CARGO_MANIFEST_DIR").unwrap())
             .join("Cargo.toml");
@@ -67,7 +75,10 @@ pub extern "C" fn blaze_entry() -> i32 {
                 rebuild(item)
             }),
             Client::expand1(generate),
-            Client::expand2(|_, item| generate(item)),
+            Client::expand2(|attr, item| {
+                assert_eq!(attr.to_string(), "mode = 42u32");
+                generate(item)
+            }),
             packet.as_ptr(),
             packet.len(),
         )

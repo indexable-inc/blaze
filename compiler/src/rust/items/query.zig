@@ -156,7 +156,7 @@ pub const SelfKey = union(enum) {
                     else => {},
                 }
             } else null },
-            .pattern => |x| of(types, x.ty),
+            inline .pattern, .via => |x| of(types, x.ty),
             .infer => .any,
             else => .any,
         };
@@ -167,6 +167,12 @@ pub const SelfKey = union(enum) {
 /// Add a name when a rule of the language needs it, never for a library's sake.
 pub const LangItem = enum {
     arbitrary_int,
+    error_union,
+    error_union_widen,
+    error_union_from,
+    arbitrary_signed,
+    int_from,
+    int_try_from,
     sized,
     meta_sized,
     pointee_sized,
@@ -182,6 +188,7 @@ pub const LangItem = enum {
     pointee_trait,
     drop,
     drop_glue,
+    drop_with,
     manually_drop,
     phantom_data,
     owned_box,

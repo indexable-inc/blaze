@@ -31,6 +31,9 @@ const Printer = struct {
             inline .item_fn, .item_static => |kind| {
                 const item = self.tree.as(kind, n);
                 self.emit(first);
+                if (kind == .item_fn and item.flags.names_hazard) {
+                    for (first..@backingInt(item.name)) |i| if (self.source.tags[i] == .ident) self.emit(i);
+                }
                 if (item.flags.is_safe or (kind == .item_fn and item.flags.is_final)) {
                     for (first..@backingInt(item.name)) |i| {
                         if (self.source.text[i] == known("safe") or self.source.text[i] == known("final")) self.emit(i);
@@ -44,10 +47,22 @@ const Printer = struct {
                     self.tree.token(self.tree.as(.item_reuse, n).path);
                 self.emit(@backingInt(end) - 1);
             },
+            .block => {
+                self.emit(first);
+                // The hazards of `unsafe(a | b) {` precede the brace.
+                if (self.tree.as(.block, n).kind == .unsafe_ and self.source.tags[first - 1] == .r_paren) {
+                    var i = first - 2;
+                    while (self.source.tags[i] != .l_paren) : (i -= 1) self.emit(i);
+                }
+            },
             .ty_pattern => {
                 self.emit(first);
                 const x = self.tree.as(.ty_pattern, n);
                 if (x.non_null.unwrap()) |tok| self.emit(@backingInt(tok) - 2) else self.emit(@backingInt(self.tree.token(x.pat)) - 1);
+            },
+            .ty_via => {
+                self.emit(first);
+                self.emit(@backingInt(self.tree.token(self.tree.as(.ty_via, n).witness)) - 1);
             },
             .pat_deref => {
                 self.emit(first);
@@ -129,6 +144,7 @@ test "rust.syntax print includes opaque tokens and rejects a missing item" {
     try roundTrip(a, symbols,
         \\//! doc
         \\pub impl(crate) trait Q { final fn f(&self) {} }
+        \\unsafe(ptr | bounds) fn h() { unsafe(ffi) { g() } }
         \\#[a(b = 0)] fn f<'a>(x: &'a T) { m!(r#let, [1]); x.0.1; }
     , .rust2021);
     const input = try @import("source.zig").lex(a, symbols, "fn f() {}", .rust2021);
@@ -173,7 +189,7 @@ test "rust.syntax print corpus library roots" {
         };
         errdefer std.debug.print("{s}/src/lib.rs\n", .{name});
         const manifest = try dir.readFileAlloc(io, "Cargo.toml", tmp, .limited(4 << 20));
-        const package = (try @import("../../front/manifest.zig").parse(tmp, manifest)).package;
+        const package = (try @import("../package/manifest.zig").parse(tmp, manifest)).package;
         try roundTrip(tmp, symbols, bytes, if (package.edition.len == 0) .rust2015 else .fromString(package.edition));
         count += 1;
         if (count == 32) return;

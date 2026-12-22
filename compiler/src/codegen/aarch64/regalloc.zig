@@ -6,8 +6,6 @@ const Arm = @import("../regalloc.zig").For(struct {
     pub const CodegenMode = types.CodegenMode;
     pub const CodegenError = types.CodegenError;
     pub const MAX_PARAMS = ssa.MAX_PARAMS;
-    pub const ABI_GPR = 0x3ffff;
-    pub const ABI_FPR = 0xffff00ff;
     pub const LINK_REGISTER = true;
     pub const REMAT_CONSTANTS = true;
     pub const NATIVE_CALLER_REGS = CALLER_REGS ++ ARG_REGS;
@@ -21,9 +19,13 @@ const Arm = @import("../regalloc.zig").For(struct {
 
     pub const MAX_REGS = 32;
     pub const CALLER_REGS: []const u5 = &.{ 9, 10, 11, 12, 13, 14, 15 };
-    pub const ARG_REGS: []const u5 = &.{ 0, 1, 2, 3, 4, 5, 6, 7 };
+    pub const ARG_REGS: []const u5 = ssa.convention.of(.aapcs64).gp;
     pub const CALLEE_REGS_NATIVE: []const u5 = &.{ 19, 20, 21, 22, 23, 24, 25, 26, 27, 28 };
     pub const CALLEE_REGS_SFI: []const u5 = &.{ 19, 20, 21, 22 };
+    comptime {
+        const saved = ssa.convention.set(CALLEE_REGS_NATIVE);
+        if (saved & ssa.convention.of(.aapcs64).clobbers.gp != 0 or ssa.convention.set(CALLER_REGS) & ~ssa.convention.of(.aapcs64).clobbers.gp != 0) @compileError("allocator register sets disagree with the calling convention");
+    }
 });
 
 pub const allocate = Arm.allocate;

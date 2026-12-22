@@ -9,6 +9,7 @@ const Error = query.Error;
 
 const hasAttribute = @import("data.zig").hasAttribute;
 
+const witness = @import("../ext/types/witness.zig");
 const overlap = @import("coherence.zig");
 pub const orphan = overlap.orphan;
 pub const coherence = overlap.coherence;
@@ -266,6 +267,12 @@ fn checkMethod(q: anytype, member: Def, decl: Def, args: ty.List, projections: a
     const y = q.types.get(expected.sig).sig;
     if (q.types.items(x.tys).len != q.types.items(y.tys).len) return q.fail(member, "E0050");
     if (x.flags.is_unsafe != y.flags.is_unsafe or x.abi != y.abi or x.flags.variadic != y.flags.variadic) return q.fail(member, "E0053");
+    // The caller proves the hazards the trait names, and no others.
+    const named = q.node(decl).item_fn;
+    if (named.flags.names_hazard) {
+        const own = q.node(member).item_fn;
+        if (!own.flags.names_hazard or !own.hazards.within(named.hazards)) return q.fail(member, "E0053");
+    }
     const g = try q.generics(member);
     const required_g = try q.generics(decl);
     if (g.own.len != required_g.own.len) return q.fail(member, "E0049");
@@ -276,6 +283,15 @@ fn checkMethod(q: anytype, member: Def, decl: Def, args: ty.List, projections: a
     const own = q.types.items(try q.identity(member))[g.start..];
     const subst = try types.solve.concat(q.types, q.types.items(args), own);
     var expected_types = types.fold.subst(q.types, y.tys, subst) catch |err| return propagate(q, member, err);
+    if (witness.named(q, projections.owner)) {
+        // Only what converts freely may differ from the trait's view, `Self via W`.
+        const wanted = try witness.free(q.types, try projections.visit(expected_types));
+        const found = try witness.free(q.types, try projections.visit(x.tys));
+        if (found == wanted) return;
+        if (!q.types.flags(found).has_alias and !q.types.flags(wanted).has_alias and sig.regions == 0) return q.fail(member, "E0053");
+        if (matchesMethod(q, projections.owner, found, sig.regions, wanted, expected.regions) catch |err| return propagate(q, member, err)) return;
+        return q.fail(member, "E0053");
+    }
     if (expected_types == x.tys) return;
     if (q.types.flags(expected_types).has_alias) {
         expected_types = try projections.visit(expected_types);
@@ -293,6 +309,7 @@ fn checkMethod(q: anytype, member: Def, decl: Def, args: ty.List, projections: a
 fn checkImpl(q: anytype, d: Def) Error!void {
     const i = try q.impl(d);
     const a = q.types.allocator();
+    if (q.types.tag(i.self) == .via) return q.fail(d, "impl for a witness type");
     try constrained(q, d, i);
     var members: Members = .empty;
     defer members.deinit(a);
@@ -319,7 +336,8 @@ fn checkImpl(q: anytype, d: Def) Error!void {
         } else return q.fail(d, "E0199");
     }
     if (!unsafe_ and trait.flags.unsafe_) return q.fail(d, "E0200");
-    var projections: MethodTypes(@TypeOf(q)) = .{ .q = q, .owner = d, .trait = tr.def, .args = tr.args, .members = &members };
+    const args = if (witness.named(q, d)) try witness.header(q, d, i) else tr.args;
+    var projections: MethodTypes(@TypeOf(q)) = .{ .q = q, .owner = d, .trait = tr.def, .args = args, .members = &members };
     defer projections.seen.deinit(a);
     var inherited: Members = .empty;
     defer inherited.deinit(a);
@@ -327,7 +345,7 @@ fn checkImpl(q: anytype, d: Def) Error!void {
     for (trait.items) |decl| {
         const member = members.get(Member.key(q, decl)) orelse {
             if (required(q, decl) and !q.node(d).item_impl.flags.is_default) {
-                if (!searched) {
+                if (!searched and !witness.named(q, d)) {
                     try overlap.inheritedMembers(q, d, i, &inherited);
                     searched = true;
                 }
@@ -338,7 +356,7 @@ fn checkImpl(q: anytype, d: Def) Error!void {
             continue;
         };
         if (q.kind(member) != q.kind(decl)) return q.fail(member, if (q.kind(member) == .assoc_fn) "E0324" else "E0323");
-        if (q.kind(member) == .assoc_fn) try checkMethod(q, member, decl, tr.args, &projections);
+        if (q.kind(member) == .assoc_fn) try checkMethod(q, member, decl, args, &projections);
     }
     for (trait.items) |decl| _ = members.remove(Member.key(q, decl));
     var rest = members.valueIterator();

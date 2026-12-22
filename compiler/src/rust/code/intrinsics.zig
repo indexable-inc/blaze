@@ -9,29 +9,44 @@ const Slot = @import("places.zig").Slot;
 const eval = @import("eval.zig");
 const wide = @import("wide.zig");
 const floats = @import("floats.zig");
+const convention = @import("../../ir/ssa/convention.zig");
 
+pub const atomic = @import("atomic.zig");
 pub const Op = enum { va_arg, widen_add_pairs, byte_sign_mask, rotate_left, rotate_right };
-pub const Table = std.AutoHashMapUnmanaged(Ty, Op);
+const Binding = union(enum) { simple: Op, atomic: atomic.Spec };
+pub const Table = struct {
+    entries: std.AutoHashMapUnmanaged(Ty, Binding) = .empty,
+    pub const empty: Table = .{};
+    pub fn put(self: *Table, a: std.mem.Allocator, t: Ty, op: Op) !void {
+        try self.entries.put(a, t, .{ .simple = op });
+    }
+    pub fn putAtomic(self: *Table, a: std.mem.Allocator, t: Ty, spec: atomic.Spec) !void {
+        try self.entries.put(a, t, .{ .atomic = spec });
+    }
+    pub fn contains(self: *const Table, t: Ty) bool {
+        return self.entries.contains(t);
+    }
+    pub fn get(self: *const Table, t: Ty) ?Binding {
+        return self.entries.get(t);
+    }
+    pub fn deinit(self: *Table, a: std.mem.Allocator) void {
+        self.entries.deinit(a);
+    }
+};
 
 pub fn start(c: *C, plan: *const @import("abi.zig").Plan) !void {
-    if (!plan.c) return error.GapVariadicDefinition;
-    const target = plan.target orelse return error.GapVariadicAbi;
-    c.va_target = target;
+    const cursor = (plan.c orelse return error.GapVariadicDefinition).cursor;
+    const row = convention.of(cursor.target);
+    c.va_target = cursor.target;
     const b = c.b;
-    const cursor = plan.cursor;
     const offset = std.mem.alignForward(u32, cursor.bytes, 8);
     const incoming = try b.argumentArea(.incoming, try std.math.add(u32, offset, 8));
     c.va_list = try b.stackAlloc(24, 8);
     try b.store64(c.va_list, try b.add(incoming, try b.constU64(offset)), 8);
-    const saved = switch (target) {
-        .apple_arm64 => return,
-        .sysv => try b.registerSave(.sysv),
-        .win64 => try b.registerSave(.win64),
-        .aapcs64 => try b.registerSave(.aapcs64),
-    };
-    const gp_size: u32 = if (target == .aapcs64) 64 else 48;
+    if (row.variadic == .stack) return;
+    const saved = try b.registerSave(cursor.target);
     try b.store32(c.va_list, try b.constU64(cursor.gp * 8), 0);
-    if (target != .win64) try b.store32(c.va_list, try b.constU64(gp_size + @as(u32, cursor.fp) * 16), 4);
+    if (!row.positional) try b.store32(c.va_list, try b.constU64(row.savedGp() + @as(u32, cursor.fp) * 16), 4);
     try b.store64(c.va_list, saved, 16);
 }
 
@@ -47,21 +62,16 @@ fn next(c: *C, dest: Slot) !void {
     if (list == ssa.NONE) return error.MissingVariadicFrame;
     const fp = dest.t == Ty.prim(.f64);
     const small = try variadicSize(dest.t) == 4;
-    const target = c.va_target orelse return error.MissingVariadicFrame;
+    const row = convention.of(c.va_target orelse return error.MissingVariadicFrame);
     const stack = try b.load64(list, 8);
     const after = try b.add(stack, try b.constU64(8));
-    const ptr = if (target == .apple_arm64) blk: {
+    const ptr = if (row.variadic == .stack) blk: {
         try b.store64(list, after, 8);
         break :blk stack;
     } else blk: {
-        const xmm = fp and target != .win64;
+        const xmm = fp and !row.positional;
         const field: u32 = if (xmm) 4 else 0;
-        const limit: u32 = switch (target) {
-            .apple_arm64 => return error.InvalidVariadicFrame,
-            .sysv => if (xmm) 176 else 48,
-            .aapcs64 => if (xmm) 192 else 64,
-            .win64 => 32,
-        };
+        const limit = if (xmm) row.saved() else row.savedGp();
         const offset = try b.load32(list, field);
         const reg = try b.add(try b.load64(list, 16), offset);
         const fits = try b.cmp(.cmp_ult, offset, try b.constU64(limit));
@@ -78,7 +88,9 @@ fn rotation(result: Ty, x: Ty, n: Ty) !void {
     if (result != x or (x != Ty.prim(.u128) and x != Ty.prim(.i128)) or n != Ty.prim(.u32)) return error.InvalidRotation;
 }
 
-pub fn emit(c: *C, op: Op, dest: Slot, args: []const g.Operand) !void {
+pub fn emit(c: *C, binding: Binding, dest: Slot, args: []const g.Operand) !void {
+    if (binding == .atomic) return atomic.emit(c, binding.atomic, dest, args);
+    const op = binding.simple;
     switch (op) {
         .widen_add_pairs, .byte_sign_mask => try lanes(c, op, dest, args),
         .va_arg => {
@@ -98,7 +110,9 @@ pub fn emit(c: *C, op: Op, dest: Slot, args: []const g.Operand) !void {
     }
 }
 
-pub fn evaluate(f: *eval.Frame, op: Op, dest: eval.Slot, args: []const g.Operand) !void {
+pub fn evaluate(f: *eval.Frame, binding: Binding, dest: eval.Slot, args: []const g.Operand) !void {
+    if (binding == .atomic) return atomic.evaluate(f, binding.atomic, dest, args);
+    const op = binding.simple;
     switch (op) {
         .widen_add_pairs, .byte_sign_mask => try evalLanes(f, op, dest, args),
         .va_arg => {

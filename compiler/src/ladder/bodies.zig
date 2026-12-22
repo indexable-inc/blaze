@@ -143,6 +143,10 @@ fn label(a: A, ts: ty.Types, q: *DB.Worker, t: ty.Term) !Str {
 // Expanded bodies have no source-byte throughput. Report the outer call site
 // without counting the invocation once per generated definition.
 pub fn excerpt(c: *const rust.names.Crate, place: defs.Place, first: ?u32, fallback: Example) !Example {
+    return excerptAt(c, place, first, fallback, true);
+}
+
+pub fn excerptAt(c: *const rust.names.Crate, place: defs.Place, first: ?u32, fallback: Example, line_number: bool) !Example {
     var p = place;
     var explicit = first;
     for (0..256) |_| {
@@ -165,7 +169,7 @@ pub fn excerpt(c: *const rust.names.Crate, place: defs.Place, first: ?u32, fallb
         const line = bytes[begin..@min(bytes.len, @as(usize, begin) + 180)];
         const text = std.mem.trim(u8, line[0 .. std.mem.indexOfScalar(u8, line, '\n') orelse line.len], " \t\r");
         if (text.len == 0) return fallback;
-        return .{ .path = src.from.file, .offset = at, .line = @intCast(1 + std.mem.countScalar(u8, bytes[0..at], '\n')), .text = text };
+        return .{ .path = src.from.file, .offset = at, .line = if (line_number) @intCast(1 + std.mem.countScalar(u8, bytes[0..at], '\n')) else 0, .text = text };
     }
     return error.ExpansionTraceDepth;
 }
@@ -222,6 +226,13 @@ const Lane = struct {
             error.OutOfMemory => return err,
             else => if (l.q.faults.items.len > prior) l.q.faults.items[prior].reason else @errorName(err),
         } orelse return;
+        if (r.checking) {
+            if (fault == null and r.flow.fault == null or (fault != null and fault.?.code == .gap)) r.incomplete = true;
+            const origin = if (fault) |f| f.origin else if (r.flow.fault) |f| f.origin else null;
+            r.flow.fault = null;
+            try r.countAt(keep, reason, root, if (origin) |o| o.place else root.row(target.def).place, if (origin) |o| @backingInt(o.token) else null);
+            return;
+        }
         try r.count(keep, reason);
         if (r.flow.typed != typed) return r.flow.note(keep, reason);
         const place = root.row(target.def).place;
@@ -245,11 +256,12 @@ pub fn score(s: *rust.session.Session, db: *DB, keep: A, backing: A, results: []
         const indexes = try files.allocator().alloc(?[]Index, root.sources().len);
         @memset(indexes, null);
         for (root.rows.items(.kind), 0..) |kind, i| {
-            if (kind != .fn_ and kind != .assoc_fn and kind != .const_ and kind != .assoc_const and kind != .static) continue;
             const d = try rust.ids.Def.init(root.options.id, @intCast(i));
+            const default = kind == .anon_const and root.row(root.row(d).parent).kind == .field;
+            if (kind != .fn_ and kind != .assoc_fn and kind != .const_ and kind != .assoc_const and kind != .static and !default) continue;
             const p = root.row(d).place;
             const is_fn = kind == .fn_ or kind == .assoc_fn;
-            switch (root.ast(p.buffer).get(p.node)) {
+            if (!default) switch (root.ast(p.buffer).get(p.node)) {
                 .item_fn => |x| if (x.body == .none) continue,
                 inline .item_const, .item_static => |x| if (x.value == .none) continue,
                 else => {
@@ -257,7 +269,7 @@ pub fn score(s: *rust.session.Session, db: *DB, keep: A, backing: A, results: []
                     try r.bodies.note(keep, "unexpected body origin", .{});
                     continue;
                 },
-            }
+            };
             const x = if (is_fn) try example(files.allocator(), root, indexes, p) else Example{ .text = root.text(namer.name(d)), .path = root.options.file };
             if (is_fn) {
                 r.bodies.functions += 1;
@@ -283,6 +295,9 @@ pub fn score(s: *rust.session.Session, db: *DB, keep: A, backing: A, results: []
             .results = try files.allocator().alloc(names.Result, results.len),
         };
         @memset(l.results, .{});
+        for (results, l.results) |target, *part| if (target) |r| {
+            part.checking = r.checking;
+        };
         l.q = db.worker(l.answers.allocator(), @intCast(i));
         l.q.query_scratch = backing;
         try l.local.init(backing);
@@ -317,7 +332,7 @@ fn one(fault: *?rust.typed.Fault, a: A, ts: ty.Types, q: *DB.Worker, root: *cons
             r.bodies.lines += x.lines;
         }
     } else r.bodies.initialized += 1;
-    if (flow) return r.flow.lower(a, ts, q, d, &h, &t);
+    if (flow) return r.flow.lower(a, ts, q, cache, d, &h, &t);
     return null;
 }
 

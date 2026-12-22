@@ -306,9 +306,9 @@ fn Uses(comptime Q: type) type {
                     }
                     self.walk(x.ty, pos);
                 },
-                inline .ty_unsafe_binder, .ty_pattern, .ty_ptr, .ty_paren => |x| self.walk(x.ty, pos),
+                inline .ty_unsafe_binder, .ty_pattern, .ty_via, .ty_ptr, .ty_paren => |x| self.walk(x.ty, pos),
                 inline .ty_array, .ty_slice => |x| self.walk(x.elem, pos),
-                .ty_tuple => |x| self.list(x.elems, pos),
+                inline .ty_union, .ty_tuple => |x| self.list(x.elems, pos),
                 .ty_dyn => |x| self.list(x.bounds, pos),
                 .ty_impl => |x| self.list(x.bounds, if (pos == .input) .predicate else pos),
                 .ty_path => |x| self.walk(x.path, pos),

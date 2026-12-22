@@ -102,6 +102,50 @@ fn visit(table: *const Table, declared: Term, right: Term, bound: []?Arg, depth:
     return out;
 }
 
+/// Whether no arguments for the parameters of two impl headers, each with its
+/// own, can make them equal. Reads terms only. Regions never decide it, and a
+/// repeated parameter, projection or error leaves it to unification.
+pub fn apart(ts: ty.Types, a: Term, b: Term) bool {
+    return differ(ts, a, b, 0);
+}
+
+fn differ(ts: ty.Types, a: Term, b: Term, depth: u32) bool {
+    if (a == b or depth == 64) return false;
+    const x = ts.get(a);
+    const y = ts.get(b);
+    for ([_]ty.Kind{ x, y }) |k| switch (k) {
+        .param, .ct_param, .infer, .ct_infer, .alias, .ct_unevaluated, .err => return false,
+        .re_param, .re_infer, .re_static, .re_erased, .re_bound, .re_placeholder => return false,
+        else => {},
+    };
+    if (std.meta.activeTag(x) != std.meta.activeTag(y)) return true;
+    switch (x) {
+        .prim => return true,
+        .list => |args| {
+            if (args.len != y.list.len) return true;
+            for (args, y.list) |u, v| if (u.sort != v.sort or differ(ts, u.term(), v.term(), depth + 1)) return true;
+        },
+        inline else => |u, k| {
+            const v = @field(y, @tagName(k));
+            const names = comptime std.meta.fieldNames(@TypeOf(u));
+            inline for (names) |name| {
+                const f = @field(u, name);
+                if (@TypeOf(f) != Term and @TypeOf(f) != Arg and !std.meta.eql(f, @field(v, name))) return true;
+            }
+            inline for (names) |name| {
+                const f = @field(u, name);
+                const g = @field(v, name);
+                if (@TypeOf(f) == Term) {
+                    if (differ(ts, f, g, depth + 1)) return true;
+                } else if (@TypeOf(f) == Arg) {
+                    if (f.sort != g.sort or differ(ts, f.term(), g.term(), depth + 1)) return true;
+                }
+            }
+        },
+    }
+    return false;
+}
+
 /// Four 16-bit lanes: the heads of the first three arguments, and of the
 /// first child of the first. A zero lane may be anything.
 pub const Shape = packed struct(u64) {
@@ -200,6 +244,7 @@ test "rust.types.match headers bind like unification and shapes never exclude a 
     const vars = [_]Term{ try table.fresh(.ty, .general), try table.fresh(.ty, .int), try table.fresh(.ty, .float) };
     var seen: [3]usize = @splat(0);
     var excluded: usize = 0;
+    var separate: usize = 0;
     for (0..40_000) |i| {
         const pg: Gen = .{ .ts = ts, .r = r, .vars = &.{}, .params = true };
         const gg: Gen = .{ .ts = ts, .r = r, .vars = if (i % 2 == 0) &.{} else &vars, .params = false };
@@ -218,6 +263,15 @@ test "rust.types.match headers bind like unification and shapes never exclude a 
             excluded += 1;
             try t.expect(!real);
         }
+        const other = try ts.list(&.{ .of(.ty, try pg.make(2)), .of(.ty, try pg.make(1)) });
+        if (apart(ts, pattern, other)) {
+            separate += 1;
+            var theirs: [3]Arg = undefined;
+            for (&theirs) |*v| v.* = .of(.ty, try table.fresh(.ty, .general));
+            const left = try fold.subst(ts, pattern, try ts.list(&theirs));
+            for (&theirs) |*v| v.* = .of(.ty, try table.fresh(.ty, .general));
+            try t.expect(!try relate.eq(&table, left, try fold.subst(ts, other, try ts.list(&theirs))));
+        }
         switch (answer) {
             .unsure => {},
             .no => try t.expect(!real),
@@ -229,4 +283,5 @@ test "rust.types.match headers bind like unification and shapes never exclude a 
     }
     for (seen) |n| try t.expect(n > 100);
     try t.expect(excluded > 1000);
+    try t.expect(separate > 1000);
 }

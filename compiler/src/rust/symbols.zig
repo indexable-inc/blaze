@@ -1,7 +1,7 @@
 //! Lexer keywords occupy one contiguous range in tag order.
 const std = @import("std");
 const Symbol = @import("ids.zig").Symbol;
-const Tag = @import("../front/lexer.zig").TokenTag;
+const Tag = @import("syntax/lexer.zig").TokenTag;
 const A = std.mem.Allocator;
 
 const first = @backingInt(Tag.kw_as);
@@ -15,9 +15,10 @@ const words = blk: {
         keywords[i - first] = name[3..];
     }
     break :blk [_][]const u8{""} ++ keywords ++ [_][]const u8{
-        "_",       "'_",      "'static", "abstract", "become",            "box",              "builtin", "catch", "deref",
-        "do",      "final",   "is",      "macro",    "override",          "priv",             "reuse",   "safe",  "typeof",
-        "unsized", "virtual", "yield",   "yeet",     "contract_requires", "contract_ensures", "null",
+        "_",       "'_",        "'static", "abstract",    "become",            "box",              "builtin",  "catch",  "deref",
+        "do",      "final",     "is",      "macro",       "override",          "priv",             "reuse",    "safe",   "typeof",
+        "unsized", "virtual",   "yield",   "yeet",        "contract_requires", "contract_ensures", "null",     "bounds", "ptr",
+        "ffi",     "transmute", "uninit",  "union_field", "inline_asm",        "sync",             "contract", "via",
     };
 };
 

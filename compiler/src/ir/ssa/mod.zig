@@ -7,19 +7,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
-pub const RegisterSave = enum(u32) {
-    sysv = 1,
-    win64,
-    aapcs64,
-
-    pub fn size(self: RegisterSave) u32 {
-        return switch (self) {
-            .sysv => 176,
-            .win64 => 32,
-            .aapcs64 => 192,
-        };
-    }
-};
+pub const convention = @import("convention.zig");
 pub const Area = enum(u32) { incoming, outgoing };
 pub const ValueId = u32;
 pub const BlockId = u32;
@@ -194,11 +182,27 @@ pub const Function = struct {
 
 pub const VtableEntry = struct { rodata_offset: u32, callee: FnId };
 
+/// An external symbol is spelled `library!name`, or `name` for the platform's own libraries.
+/// The library is part of the spelling so that interning, cache keys and images cannot lose it.
+pub const Import = struct {
+    library: ?[]const u8 = null,
+    name: []const u8,
+
+    pub fn parse(symbol: []const u8) error{InvalidSymbol}!Import {
+        if (symbol.len == 0 or std.mem.findScalar(u8, symbol, 0) != null) return error.InvalidSymbol;
+        const at = std.mem.findScalar(u8, symbol, '!') orelse return .{ .name = symbol };
+        if (at == 0 or at + 1 == symbol.len) return error.InvalidSymbol;
+        return .{ .library = symbol[0..at], .name = symbol[at + 1 ..] };
+    }
+};
+
 pub const Module = struct {
     functions: std.ArrayListUnmanaged(Function) = .empty,
     vtable_entries: std.ArrayListUnmanaged(VtableEntry) = .empty,
     rodata: std.ArrayListUnmanaged(u8) = .empty,
     rodata_alignment: u32 = 1,
+    globals: std.ArrayListUnmanaged(u8) = .empty,
+    globals_alignment: u32 = 1,
     extern_syms: std.ArrayListUnmanaged([]u8) = .empty,
     extern_sym_map: std.StringHashMapUnmanaged(u32) = .empty,
 
@@ -208,6 +212,7 @@ pub const Module = struct {
         }
         self.functions.deinit(allocator);
         self.rodata.deinit(allocator);
+        self.globals.deinit(allocator);
         self.vtable_entries.deinit(allocator);
         self.extern_sym_map.deinit(allocator);
         for (self.extern_syms.items) |name| allocator.free(name);
@@ -223,6 +228,28 @@ pub const Module = struct {
         try self.extern_sym_map.put(allocator, owned, id);
         self.extern_syms.appendAssumeCapacity(owned);
         return id;
+    }
+
+    // The runtime addresses its own state by fixed offsets, even in functions
+    // compiled after the first user static has escaped.
+    pub const runtime_globals_size = 1032;
+    pub const max_global_alignment = 4096;
+
+    pub fn validGlobalAlignment(alignment: u32) bool {
+        return alignment != 0 and alignment <= max_global_alignment and std.math.isPowerOfTwo(alignment);
+    }
+
+    pub fn addGlobal(self: *Module, allocator: Allocator, bytes: []const u8, alignment: u32) !u32 {
+        if (!validGlobalAlignment(alignment)) return error.InvalidGlobalAlignment;
+        const old = self.globals.items.len;
+        const start = std.mem.alignForward(u64, @max(runtime_globals_size, old), alignment);
+        if (start >= NONE or bytes.len > NONE - start) return error.GlobalsTooLarge;
+        const offset: u32 = @intCast(start);
+        try self.globals.resize(allocator, offset + bytes.len);
+        @memset(self.globals.items[old..offset], 0);
+        @memcpy(self.globals.items[offset..], bytes);
+        self.globals_alignment = @max(alignment, self.globals_alignment);
+        return offset;
     }
 
     pub fn addRodata(self: *Module, allocator: Allocator, bytes: []const u8) !u32 {

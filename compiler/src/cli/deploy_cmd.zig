@@ -1,4 +1,4 @@
-//! Build once with strict SFI and bind the verified IXTB1 digest to SCAP.
+//! Sign and send a prebuilt deploy package.
 const std = @import("std");
 const Io = std.Io;
 const Ip = Io.net.IpAddress;
@@ -13,9 +13,12 @@ const transport = @import("../deploy/transport.zig");
 pub fn run(init: std.process.Init, args: []const Bytes, out: *Io.Writer) !u8 {
     const a = init.arena.allocator();
     const io = init.io;
-    const flags = try parse.parse(init, args);
+    const flags = parse.parse(args) catch |err| switch (err) {
+        error.SourceDeployUnsupported => return common.diagnose("deploy from source is not supported by the new compiler yet. Use --code FILE.", .{}),
+        else => return err,
+    };
     const app = flags.app.?;
-    const bytes = try @import("../deploy/artifact.zig").build(init, flags, out);
+    const bytes = try @import("../deploy/artifact.zig").build(init, flags);
     const pkg = try bundle.DeployPackage.decode(bytes);
     const m = pkg.manifest;
     if (flags.out) |dest| {
@@ -78,7 +81,7 @@ fn receiveHttp(server: *Io.net.Server, buf: []u8) anyerror!usize {
     return n;
 }
 
-test "main.deploy signs .bl crate and verifies live HTTP admission" {
+test "deploy signs prebuilt code and verifies live HTTP admission" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -91,17 +94,6 @@ test "main.deploy signs .bl crate and verifies live HTTP admission" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
-    try tmp.dir.createDirPath(io, "src");
-    try tmp.dir.writeFile(io, .{ .sub_path = "src/main.bl", .data = "fn main() {}" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "Cargo.toml", .data =
-        \\[package]
-        \\name = "example"
-        \\version = "0.1.0"
-        \\[package.metadata.blaze.deploy]
-        \\fuel = 42
-        \\memory_mb = 3
-        \\protocols = ["http", "ws"]
-    });
     try tmp.dir.writeFile(io, .{ .sub_path = "seed", .data = &(@as([32]u8, @splat(9))) });
     const key = try std.fs.path.join(a, &.{ dir, "seed" });
     const dest = try std.fs.path.join(a, &.{ dir, "out.scap" });
@@ -114,11 +106,6 @@ test "main.deploy signs .bl crate and verifies live HTTP admission" {
     try testing.expectEqual(bundle.keyedDomainHash("SC01-TV-CERT-v1", &.{&signed.manifest.val_id}), signed.manifest.tv_cert_digest);
     const json = try std.json.parseFromSliceLeaky(struct { publisher_pubkey: Bytes }, a, out.written(), .{ .ignore_unknown_fields = true });
     try testing.expectEqualStrings(&cas.formatHex(signed.manifest.publisher_pubkey), json.publisher_pubkey);
-    try testing.expectError(error.UndeclaredCapability, run(init, &.{ dir, "--dry-run", "--key", key, "--cap-net", "abababababababababababababababababababababababababababababababab" }, &out.writer));
-    try tmp.dir.writeFile(io, .{ .sub_path = "src/main.bl", .data = "fn main(__cap_net: i64) { let net: i64 = __cap_net; }" });
-    try testing.expectError(error.UndeclaredCapability, run(init, &.{ dir, "--dry-run", "--key", key, "--cap-net", "abababababababababababababababababababababababababababababababab" }, &out.writer));
-    try tmp.dir.writeFile(io, .{ .sub_path = "src/main.bl", .data = "fn main() using (net: i64) {}" });
-    try testing.expectEqual(0, try run(init, &.{ dir, "--dry-run", "--key", key, "--cap-net", "abababababababababababababababababababababababababababababababab" }, &out.writer));
     {
         var server = try loopback.listen(io, .{});
         defer server.deinit(io);
@@ -126,7 +113,7 @@ test "main.deploy signs .bl crate and verifies live HTTP admission" {
         const endpoint = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{server.socket.address.getPort()});
         var receiver = try io.concurrent(receiveHttp, .{ &server, &buf });
         defer _ = receiver.cancel(io) catch {};
-        try testing.expectEqual(0, try run(init, &.{ dir, "--key", key, "--out", dest, "--endpoint", endpoint, "--fuel", "123", "--cap-net", "abababababababababababababababababababababababababababababababab", "--json" }, &out.writer));
+        try testing.expectEqual(0, try run(init, &.{ "--code", raw, "--isa", "sfi_x86_64", "--memory-mb", "3", "--protocols", "http,ws", "--key", key, "--out", dest, "--endpoint", endpoint, "--fuel", "123", "--cap-net", "abababababababababababababababababababababababababababababababab", "--json" }, &out.writer));
         const n = try receiver.await(io);
         const received = buf[0..n];
         try testing.expectEqualSlices(u8, try tmp.dir.readFileAlloc(io, "out.scap", a, .limited(buf.len)), received);

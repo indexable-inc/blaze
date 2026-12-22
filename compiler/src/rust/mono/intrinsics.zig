@@ -1,0 +1,363 @@
+//! Most compiler intrinsics already have a graph form. Rewriting the call once
+//! here gives native code and the constant evaluator the same meaning, with no
+//! instance to demand. The rest are operations of the back end.
+//! `#[rustc_intrinsic]` decides; the name only selects among such items.
+const std = @import("std");
+const rust = @import("../mod.zig");
+const g = rust.graph;
+const T = rust.ty.Term;
+const Def = rust.ids.Def;
+const bits = @import("bits.zig");
+
+pub const Rule = union(enum) {
+    bits: bits.Op,
+    binary: g.BinaryOp,
+    unchecked: g.BinaryOp,
+    checked: g.BinaryOp,
+    /// A compile-time number about the type argument.
+    fact: enum { size, alignment, drops },
+    check: @FieldType(g.Rvalue, "runtime_check"),
+    read,
+    write,
+    transmute,
+    use,
+    skip,
+    inhabited,
+    discriminant,
+    metadata,
+    raw_ptr,
+    element,
+    copy,
+    assume,
+    unreachable_,
+    /// Calls one of two functions with the first argument spread out.
+    select_eval,
+    /// A C library function with this name takes the same arguments.
+    symbol: []const u8,
+};
+
+const rules = std.StaticStringMap(Rule).initComptime(.{
+    .{ "rotate_left", Rule{ .bits = .rotate_left } },
+    .{ "rotate_right", Rule{ .bits = .rotate_right } },
+    .{ "ctpop", Rule{ .bits = .count_ones } },
+    .{ "ctlz", Rule{ .bits = .leading_zeros } },
+    .{ "ctlz_nonzero", Rule{ .bits = .leading_zeros } },
+    .{ "cttz", Rule{ .bits = .trailing_zeros } },
+    .{ "cttz_nonzero", Rule{ .bits = .trailing_zeros } },
+    .{ "bswap", Rule{ .bits = .swap_bytes } },
+    .{ "bitreverse", Rule{ .bits = .reverse_bits } },
+    .{ "saturating_add", Rule{ .bits = .saturating_add } },
+    .{ "saturating_sub", Rule{ .bits = .saturating_sub } },
+    .{ "wrapping_add", Rule{ .binary = .add } },
+    .{ "wrapping_sub", Rule{ .binary = .sub } },
+    .{ "wrapping_mul", Rule{ .binary = .mul } },
+    .{ "unchecked_add", Rule{ .unchecked = .add } },
+    .{ "unchecked_sub", Rule{ .unchecked = .sub } },
+    .{ "unchecked_mul", Rule{ .unchecked = .mul } },
+    .{ "unchecked_shl", Rule{ .unchecked = .shl } },
+    .{ "unchecked_shr", Rule{ .unchecked = .shr } },
+    .{ "unchecked_div", Rule{ .binary = .div } },
+    .{ "unchecked_rem", Rule{ .binary = .rem } },
+    .{ "exact_div", Rule{ .binary = .div } },
+    .{ "add_with_overflow", Rule{ .checked = .add } },
+    .{ "sub_with_overflow", Rule{ .checked = .sub } },
+    .{ "mul_with_overflow", Rule{ .checked = .mul } },
+    .{ "offset", Rule{ .binary = .offset } },
+    .{ "size_of", Rule{ .fact = .size } },
+    .{ "align_of", Rule{ .fact = .alignment } },
+    .{ "needs_drop", Rule{ .fact = .drops } },
+    .{ "ub_checks", Rule{ .check = .ub } },
+    .{ "contract_checks", Rule{ .check = .contracts } },
+    .{ "overflow_checks", Rule{ .check = .overflow } },
+    .{ "read_via_copy", .read },
+    .{ "write_via_move", .write },
+    .{ "transmute", .transmute },
+    .{ "transmute_unchecked", .transmute },
+    .{ "black_box", .use },
+    .{ "forget", .skip },
+    .{ "cold_path", .skip },
+    .{ "assert_inhabited", .inhabited },
+    .{ "discriminant_value", .discriminant },
+    .{ "ptr_metadata", .metadata },
+    .{ "aggregate_raw_ptr", .raw_ptr },
+    .{ "slice_get_unchecked", .element },
+    .{ "copy_nonoverlapping", .copy },
+    .{ "assume", .assume },
+    .{ "unreachable", .unreachable_ },
+    .{ "const_eval_select", .select_eval },
+    .{ "compare_bytes", Rule{ .symbol = "memcmp" } },
+});
+
+/// Null means an ordinary function, including an intrinsic whose library body is its definition.
+pub fn find(q: anytype, d: Def) !?Rule {
+    if (q.kind(d) != .fn_ or !@import("../items/data.zig").hasAttribute(q, d, "rustc_intrinsic")) return null;
+    if (rules.get(q.text(q.name(d)))) |rule| return rule;
+    if (q.node(d) == .item_fn and q.node(d).item_fn.body != .none) return null;
+    return error.GapIntrinsic;
+}
+
+/// The back end's own operation for this item, if a rewrite does not cover it.
+pub fn machine(ts: rust.ty.Types, rule: Rule, key: T) !?@import("../code/intrinsics.zig").Op {
+    if (rule != .bits or !try bits.wideRotation(ts, rule.bits, ts.items(ts.get(key).fn_def.args)[0].term())) return null;
+    return if (rule.bits == .rotate_left) .rotate_left else .rotate_right;
+}
+
+fn constant(ts: rust.ty.Types, t: T, n: u128) !T {
+    return ts.make(.{ .ct_int = .{ .ty = t, .w0 = @truncate(n), .w1 = @truncate(n >> 32), .w2 = @truncate(n >> 64), .w3 = @truncate(n >> 96) } });
+}
+
+fn number(ts: rust.ty.Types, t: T, n: u64) !g.Rvalue {
+    const term = try constant(ts, t, n);
+    return .{ .use = .{ .constant = .{ .ty = t, .value = .{ .term = term } } } };
+}
+
+const Call = @FieldType(g.Terminator, "call");
+
+/// Edits one lowered instance. Its columns are copied on the first intrinsic,
+/// and every edited block moves its statements to the end of the new column.
+pub const Rewrite = struct {
+    a: std.mem.Allocator,
+    ts: rust.ty.Types,
+    b: *g.Body,
+    blocks: []g.BlockInfo,
+    started: bool = false,
+    locals: std.ArrayList(g.LocalInfo) = .empty,
+    statements: std.ArrayList(g.Statement) = .empty,
+    origins: std.ArrayList(@import("../body/hir.zig").Origin) = .empty,
+    projections: std.ArrayList(g.Projection) = .empty,
+    operands: std.ArrayList(g.Operand) = .empty,
+
+    const columns = .{ .{ "locals", "locals" }, .{ "statements", "statements" }, .{ "origins", "statement_origins" }, .{ "projections", "projections" }, .{ "operands", "operands" } };
+
+    fn start(r: *Rewrite) !void {
+        if (r.started) return;
+        r.started = true;
+        inline for (columns) |c| try @field(r, c[0]).appendSlice(r.a, @field(r.b, c[1]));
+    }
+
+    pub fn finish(r: *Rewrite) void {
+        if (r.started) inline for (columns) |c| {
+            @field(r.b, c[1]) = @field(r, c[0]).items;
+        };
+    }
+
+    fn typeOf(r: *Rewrite, op: g.Operand) !T {
+        const p = switch (op) {
+            .constant => |k| return k.ty,
+            .copy, .move => |p| p,
+        };
+        return r.placeType(p);
+    }
+
+    fn placeType(r: *Rewrite, p: g.Place) !T {
+        var t = r.locals.items[@backingInt(p.local)].ty;
+        for (r.projections.items[p.path.start..][0..p.path.len]) |step| t = switch (step) {
+            .deref => switch (r.ts.get(t)) {
+                inline .ref, .ptr => |x| x.ty,
+                else => return error.InvalidDeref,
+            },
+            .field => |f| f.ty,
+            .index, .constant_index => switch (r.ts.get(t)) {
+                inline .array, .slice => |x| x.elem,
+                else => return error.InvalidIndexType,
+            },
+            .subslice, .downcast => t,
+        };
+        return t;
+    }
+
+    fn extend(r: *Rewrite, p: g.Place, steps: []const g.Projection) !g.Place {
+        const at: u32 = @intCast(r.projections.items.len);
+        try r.projections.ensureUnusedCapacity(r.a, p.path.len + steps.len);
+        r.projections.appendSliceAssumeCapacity(r.projections.items[p.path.start..][0..p.path.len]);
+        r.projections.appendSliceAssumeCapacity(steps);
+        return .{ .local = p.local, .path = .{ .start = at, .len = p.path.len + @as(u32, @intCast(steps.len)) } };
+    }
+
+    /// The operand's own place, or a new local that holds a constant.
+    fn home(r: *Rewrite, block: *g.BlockInfo, op: g.Operand) !g.Place {
+        if (op != .constant) return if (op == .copy) op.copy else op.move;
+        return r.temporary(block, op.constant.ty, .{ .use = op });
+    }
+
+    pub fn temporary(r: *Rewrite, block: *g.BlockInfo, t: T, value: g.Rvalue) !g.Place {
+        const p: g.Place = .of(@fromBackingInt(@intCast(r.locals.items.len)));
+        try r.locals.append(r.a, .{ .ty = t, .mutable = false, .origin = block.origin });
+        try r.push(block, .{ .assign = .{ .place = p, .value = value } });
+        return p;
+    }
+
+    pub fn integer(r: *Rewrite, t: T, n: u128) !T {
+        return constant(r.ts, t, n);
+    }
+
+    fn push(r: *Rewrite, block: *g.BlockInfo, st: g.Statement) !void {
+        const old = block.statements;
+        if (old.start + old.len != r.statements.items.len) {
+            const at: u32 = @intCast(r.statements.items.len);
+            try r.statements.ensureUnusedCapacity(r.a, old.len + 1);
+            try r.origins.ensureUnusedCapacity(r.a, old.len + 1);
+            r.statements.appendSliceAssumeCapacity(r.statements.items[old.start..][0..old.len]);
+            r.origins.appendSliceAssumeCapacity(r.origins.items[old.start..][0..old.len]);
+            block.statements.start = at;
+        }
+        try r.statements.append(r.a, st);
+        try r.origins.append(r.a, block.origin);
+        block.statements.len += 1;
+    }
+
+    pub fn call(r: *Rewrite, queue: anytype, index: usize, rule: Rule) !void {
+        try r.start();
+        const block = &r.blocks[index];
+        const c: Call = block.terminator.call;
+        const args = try r.a.dupe(g.Operand, try rust.code.range(g.Operand, r.operands.items, c.args));
+        defer r.a.free(args);
+        const generics = r.ts.items(r.ts.get(c.callee.constant.ty).fn_def.args);
+        if (rule == .unreachable_) {
+            block.terminator = .unreachable_;
+            return;
+        }
+        if (rule == .select_eval) return r.select(queue, block, c, args);
+        const dest = try r.placeType(c.dest);
+        const arity: usize = switch (rule) {
+            .unreachable_, .select_eval, .symbol => return error.InvalidIntrinsic,
+            .bits => |op| op.arity(),
+            .fact, .check, .inhabited => 0,
+            .skip => args.len,
+            .read, .transmute, .use, .discriminant, .metadata, .assume => 1,
+            .binary, .unchecked, .checked, .write, .raw_ptr, .element => 2,
+            .copy => 3,
+        };
+        if (args.len != arity) return error.CallArity;
+        const value: ?g.Rvalue = switch (rule) {
+            .unreachable_, .select_eval, .symbol => unreachable,
+            .bits => |op| try bits.lower(r, block, op, args, generics[0].term(), dest),
+            .binary => |op| .{ .binary = .{ .op = op, .lhs = args[0], .rhs = args[1] } },
+            .unchecked => |op| .{ .unchecked = .{ .op = op, .lhs = args[0], .rhs = args[1] } },
+            .checked => |op| .{ .checked = .{ .op = op, .lhs = args[0], .rhs = args[1] } },
+            .fact => |kind| try r.fact(queue, kind, generics[0].term(), dest),
+            // Constant evaluation always looks for undefined behaviour. The run tier has every check off.
+            .check => |kind| try number(r.ts, .bool, if (queue.program == null) 0 else if (kind == .ub) 1 else return error.GapConstantCheck),
+            .use => .{ .use = args[0] },
+            .transmute => try r.transmute(queue, args[0], dest),
+            .read => .{ .use = .{ .copy = try r.extend(try r.home(block, args[0]), &.{.deref}) } },
+            .write => {
+                if (try r.typeOf(args[1]) != T.unit)
+                    try r.push(block, .{ .assign = .{ .place = try r.extend(try r.home(block, args[0]), &.{.deref}), .value = .{ .use = args[1] } } });
+                return r.jump(block, c);
+            },
+            .skip => null,
+            .inhabited => blk: {
+                if ((try queue.layout.get(generics[0].term())).uninhabited) return error.GapInvalidValuePanic;
+                break :blk null;
+            },
+            .discriminant => blk: {
+                const place = try r.extend(try r.home(block, args[0]), &.{.deref});
+                const t = try r.placeType(place);
+                const tagged = r.ts.tag(t) == .adt and (try queue.q.adt(r.ts.get(t).adt.def)).kind == .enum_;
+                break :blk if (tagged) .{ .discriminant = place } else try number(r.ts, dest, 0);
+            },
+            .metadata => .{ .unary = .{ .op = .ptr_metadata, .value = args[0] } },
+            .raw_ptr => blk: {
+                if (r.ts.tag(dest) != .ptr) return error.GapRawPointerKind;
+                const p = r.ts.get(dest).ptr;
+                if (try r.typeOf(args[1]) == T.unit) break :blk .{ .cast = .{ .kind = .ptr_to_ptr, .value = args[0], .ty = dest } };
+                break :blk .{ .aggregate = .{ .kind = .{ .raw_ptr = .{ .pointee = p.ty, .mutability = p.mutability } }, .fields = c.args } };
+            },
+            .element => blk: {
+                var at = try r.home(block, args[1]);
+                if (at.path.len != 0) at = try r.temporary(block, try r.placeType(at), .{ .use = args[1] });
+                const place = try r.extend(try r.home(block, args[0]), &.{ .deref, .{ .index = at.local } });
+                break :blk switch (r.ts.get(dest)) {
+                    .ref => |x| .{ .ref = .{ .region = .erased, .kind = if (x.mutability == .mut) .mutable else .shared, .place = place } },
+                    .ptr => |x| .{ .raw_ref = .{ .mutability = x.mutability, .place = place } },
+                    else => return error.GapElementPointer,
+                };
+            },
+            .copy => {
+                try r.push(block, .{ .copy_nonoverlapping = .{ .from = args[0], .to = args[1], .count = args[2] } });
+                return r.jump(block, c);
+            },
+            .assume => {
+                try r.push(block, .{ .assume = args[0] });
+                return r.jump(block, c);
+            },
+        };
+        // `()` has no storage, so there is nothing to write.
+        if (value) |v| if (dest != T.unit) try r.push(block, .{ .assign = .{ .place = c.dest, .value = v } });
+        return r.jump(block, c);
+    }
+
+    /// Integers of one width and pointers with one kind of metadata keep their
+    /// bits under a plain cast, which both engines already lower.
+    fn transmute(r: *Rewrite, queue: anytype, value: g.Operand, dest: T) !g.Rvalue {
+        const src = try r.typeOf(value);
+        if (src == dest) return .{ .use = value };
+        const from = try queue.layout.get(try queue.closures.physical(r.ts, src));
+        const to = try queue.layout.get(try queue.closures.physical(r.ts, dest));
+        if (from.metadata != .none or to.metadata != .none) return error.UnsizedLayoutQuery;
+        if (from.size != to.size) return error.InvalidTransmuteSize;
+        const kind: g.CastKind = if (isInteger(r.ts, src) and isInteger(r.ts, dest))
+            .int_to_int
+        else if (try r.metadata(queue, src)) |x|
+            if (try r.metadata(queue, dest)) |y| if (x == y) .ptr_to_ptr else .transmute else .transmute
+        else
+            .transmute;
+        return .{ .cast = .{ .kind = kind, .value = value, .ty = dest } };
+    }
+
+    fn isInteger(ts: rust.ty.Types, t: T) bool {
+        if (ts.tag(t) != .prim) return false;
+        return switch (ts.get(t).prim) {
+            .u8, .u16, .u32, .u64, .u128, .usize, .i8, .i16, .i32, .i64, .i128, .isize => true,
+            .bool, .char, .str, .never, .f16, .f32, .f64, .f128 => false,
+        };
+    }
+
+    fn metadata(r: *Rewrite, queue: anytype, t: T) !?@FieldType(rust.layout.Layout, "metadata") {
+        const pointee = switch (r.ts.get(t)) {
+            inline .ref, .ptr => |x| x.ty,
+            else => return null,
+        };
+        return (try queue.layout.get(try queue.closures.physical(r.ts, pointee))).metadata;
+    }
+
+    fn jump(_: *Rewrite, block: *g.BlockInfo, c: Call) !void {
+        block.terminator = .{ .goto = c.target orelse return error.InvalidDivergingCall };
+    }
+
+    fn fact(r: *Rewrite, queue: anytype, kind: @FieldType(Rule, "fact"), t: T, dest: T) !g.Rvalue {
+        if (kind == .drops) {
+            var table = rust.types.infer.Table.init(r.a, r.ts);
+            defer table.deinit();
+            var solver = rust.types.solve.Solver(@TypeOf(queue.q)).init(queue.q, &table, &queue.solve_cache, T.no_args);
+            return number(r.ts, dest, @intFromBool(try @import("../flow/drops/glue.zig").needsDrop(&solver, t)));
+        }
+        const l = try queue.layout.get(try queue.closures.physical(r.ts, t));
+        if (l.metadata != .none) return error.UnsizedLayoutQuery;
+        return number(r.ts, dest, if (kind == .size) l.size else l.alignment);
+    }
+
+    fn select(r: *Rewrite, queue: anytype, block: *g.BlockInfo, c: Call, args: []const g.Operand) !void {
+        if (args.len != 3) return error.CallArity;
+        const callee = args[branch(queue)];
+        if (callee != .constant or r.ts.tag(callee.constant.ty) != .fn_def) return error.GapSelectedClosure;
+        const tuple = try r.typeOf(args[0]);
+        if (r.ts.tag(tuple) != .tuple) return error.InvalidIntrinsic;
+        const fields = r.ts.items(r.ts.get(tuple).tuple.elems);
+        const first: u32 = @intCast(r.operands.items.len);
+        for (fields, 0..) |f, i| {
+            const place = try r.extend(try r.home(block, args[0]), &.{.{ .field = .{ .index = @intCast(i), .ty = f.term() } }});
+            try r.operands.append(r.a, if (args[0] == .copy) .{ .copy = place } else .{ .move = place });
+        }
+        var direct = c;
+        direct.callee = callee;
+        direct.args = .{ .start = first, .len = @intCast(fields.len) };
+        block.terminator = .{ .call = direct };
+    }
+
+    /// The argument that holds the function this mode calls.
+    pub fn branch(queue: anytype) usize {
+        return if (queue.program == null) 2 else 1;
+    }
+};

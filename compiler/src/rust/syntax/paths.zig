@@ -25,6 +25,18 @@ fn segmentName(p: *P) E!t.Token {
     };
 }
 
+/// `.name`, or the `.` of `.{ .. }`: the type is the one expected at that place.
+pub fn omitted(p: *P) E!t.Index {
+    const at = try p.expect(.dot);
+    const mark = p.mark();
+    if (p.tag() != .l_brace) {
+        const name = p.at();
+        _ = try p.name();
+        try p.push(try p.add(name, .{ .segment = .{ .args = .none } }));
+    }
+    return p.add(at, .{ .path = .{ .global = .expected, .qself = .none, .trait_len = 0, .segments = try p.finish(mark) } });
+}
+
 pub fn path(p: *P, mode: Mode) E!t.Index {
     const at = p.at();
     const mark = p.mark();
@@ -129,11 +141,21 @@ fn assoc(p: *P, name: t.Token, args: t.Index) E!t.Index {
 }
 
 fn typeOrConst(p: *P) E!t.Index {
-    if (p.literal() or p.tag() == .minus or p.tag() == .l_brace) return constArgument(p);
-    return types.ty(p);
+    // A captured expression or type keeps its group; its first token tells them apart.
+    var i: u32 = 0;
+    while (p.peek(i) == .open_none) i += 1;
+    return switch (p.peek(i)) {
+        .minus, .l_brace => constArgument(p),
+        else => |tag| if (P.isLiteral(tag)) constArgument(p) else types.ty(p),
+    };
 }
 
 fn constArgument(p: *P) E!t.Index {
+    if (p.eat(.open_none)) {
+        const inner = try constArgument(p);
+        _ = try p.expect(.close_none);
+        return inner;
+    }
     const at = p.at();
     const value = if (p.tag() == .l_brace)
         try @import("stmts.zig").block(p, .plain, .none)
