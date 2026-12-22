@@ -202,6 +202,9 @@ pub fn run(gpa: A, io: Io, home: S, limit: usize, programs: Programs, top: usize
                 const root = table.getPtrConst(.corpus).getPtr(path.basename(pkg.root)) orelse continue;
                 _ = scratch.reset(.{ .retain_with_limit = 64 << 20 });
                 const a = scratch.allocator();
+                // The next score tries those again, and they can bring other crates.
+                const docs = if (root.class == .tried_features) try names.documented(a, &registry, pkg.base, pkg.root, try registry.readPublished(pkg.root), .{ .use_lock = false }) else null;
+                if (docs) |options| try enqueue(&queue, a, &cache, &registry, pkg.root, options, programs);
                 const manifest = try Io.Dir.cwd().readFileAlloc(io, try path.join(a, &.{ pkg.root, "Cargo.toml" }), a, .limited(16 << 20));
                 for (if (root.system.len != 0) &.{root.system} else try system.others(a, manifest, root)) |found| {
                     const seen = try met.getOrPut(keep, found);
@@ -210,6 +213,11 @@ pub fn run(gpa: A, io: Io, home: S, limit: usize, programs: Programs, top: usize
                         try live.prepare(seen.key_ptr.*);
                     }
                     try enqueue(&queue, a, &cache, &registry, pkg.root, .{ .use_lock = false, .target = seen.key_ptr.* }, programs);
+                    if (docs) |options| {
+                        var there = options;
+                        there.target = seen.key_ptr.*;
+                        try enqueue(&queue, a, &cache, &registry, pkg.root, there, programs);
+                    }
                 }
             }
             for (live.ran.keys(), live.ran.values()) |id, r| try queue.ran.put(keep, try std.fmt.allocPrint(keep, "{x}", .{&id}), r.checking);
