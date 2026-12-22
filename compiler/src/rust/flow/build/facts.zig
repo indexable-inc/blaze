@@ -33,6 +33,7 @@ pub const Facts = struct {
     constants: std.AutoHashMapUnmanaged(ids.Def, void) = .empty,
     floats: std.AutoHashMapUnmanaged(ids.Symbol, []const u8) = .empty,
     closures: std.AutoHashMapUnmanaged(ids.Def, usize) = .empty,
+    unions: @import("../../ext/types/unions_flow.zig").Facts = .{},
     missing_index: bool = false,
     missing_copy: bool = false,
     missing_drop: bool = false,
@@ -73,7 +74,7 @@ pub const Facts = struct {
                 };
             },
             .ref => |r| if (r.mutability == .mut) .move else .copy,
-            .pattern => |p| try f.classify(solver, p.ty, depth + 1) orelse return null,
+            inline .pattern, .via => |p| try f.classify(solver, p.ty, depth + 1) orelse return null,
             .tuple => |tuple| blk: {
                 var result: Behavior = .copy;
                 var complete = true;
@@ -274,6 +275,9 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
             };
         }
     }
+    for (t.pat_derefs) |chain| for (try facts.unions.collect(a, q, &solver, chain)) |arg| {
+        _ = try facts.classify(&solver, arg.term(), 0);
+    };
     var tags: std.AutoHashMapUnmanaged(ty.Ty, ty.Ty) = .empty;
     for (t.pat_resolution, t.pat_ty) |res, value| {
         if (res != .variant) continue;

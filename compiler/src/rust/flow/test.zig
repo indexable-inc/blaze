@@ -473,37 +473,54 @@ const callables =
     \\ #[lang="fn_mut"] #[rustc_paren_sugar] trait FnMut<A>:FnOnce<A> {fn call_mut(&mut self,a:A)->Self::Output;}
     \\ #[lang="fn"] #[rustc_paren_sugar] trait Fn<A>:FnMut<A> {fn call(&self,a:A)->Self::Output;}
 ;
-fn sources(comptime execute: bool, cases: anytype) !void {
+const Lowered = struct { checked: typed.Typed, children: []const @import("graph.zig").Body, out: anyerror!flow.Result };
+
+/// Runs the first function of a source, or the first method of a leading impl or trait, through flow.
+pub fn lowered(a: A, ts: ty.Types, symbols: anytype, text: []const u8) !Lowered {
     const rust = @import("../mod.zig");
+    Input.source = text;
+    const names = try a.create(rust.names.Crate);
+    names.* = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "sample", .file = "flow.rs", .read = Input.read, .edition = .rust2024 });
+    try t.expectEqual(0, names.faults().len);
+    var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{names}, &.{names.rows.len}, 1);
+    var q = db.worker(a, 0);
+    try q.buildIndex();
+    const item = names.children(names.table.root)[0];
+    const owner = if (q.kind(item) == .impl or q.kind(item) == .trait) for (names.children(item)) |child| {
+        if (q.kind(child) == .assoc_fn) break child;
+    } else return error.MissingMethod else item;
+    const h = try rust.body.lower(a, names, owner, symbols);
+    const checked = try rust.body.check(a, ts, &q, &h, .rust2024);
+    try t.expectEqual(0, checked.faults.len);
+    var children: std.ArrayList(rust.graph.Body) = .empty;
+    const sig = try q.signature(h.owner);
+    const terms = ts.items(ts.get(sig.sig).sig.tys);
+    const output = try rust.types.fold.erase(ts, terms[terms.len - 1].term());
+    var cache: flow.Cache = .{};
+    const out = flow.family(a, ts, &q, &cache, &h, &checked, output, .rust2024, true, &children);
+    return .{ .checked = checked, .children = children.items, .out = out };
+}
+
+/// One source in tables of its own.
+pub fn single(a: A, text: []const u8) !Lowered {
+    const symbols = try a.create(@import("../mod.zig").names.Symbols);
+    try symbols.init(a);
+    return lowered(a, try types(a), symbols, text);
+}
+
+fn sources(comptime execute: bool, cases: anytype) !void {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const symbols = try a.create(rust.names.Symbols);
+    const symbols = try a.create(@import("../mod.zig").names.Symbols);
     try symbols.init(a);
     const ts = try types(a);
     for (cases) |row| {
         const refused = @TypeOf(row[0]) != []const u8;
         const case = if (refused) .{ row[1], row[2] } else row;
         errdefer std.debug.print("source: {s}\n", .{case[0]});
-        Input.source = if (execute) case[0] else try std.mem.concat(a, u8, &.{ case[0], " #[lang=\"sized\"] trait S {} #[lang=\"copy\"] trait C {} #[lang=\"drop\"] trait D {fn release(&mut self);} #[lang=\"add\"] trait A<R>{fn add(self,r:R)->i32;} impl A<i32> for &i32{fn add(self,r:i32)->i32{*self+r}}" ++ callables });
-        const names = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "sample", .file = "flow.rs", .read = Input.read, .edition = .rust2024 });
-        try t.expectEqual(0, names.faults().len);
-        var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{&names}, &.{names.rows.len}, 1);
-        var q = db.worker(a, 0);
-        try q.buildIndex();
-        const item = names.children(names.table.root)[0];
-        const owner = if (q.kind(item) == .impl or q.kind(item) == .trait) for (names.children(item)) |child| {
-            if (q.kind(child) == .assoc_fn) break child;
-        } else return error.MissingMethod else item;
-        const h = try rust.body.lower(a, &names, owner, symbols);
-        const checked = try rust.body.check(a, ts, &q, &h, .rust2024);
-        try t.expectEqual(0, checked.faults.len);
-        var children: std.ArrayList(rust.graph.Body) = .empty;
-        const sig = try q.signature(h.owner);
-        const terms = ts.items(ts.get(sig.sig).sig.tys);
-        const output = try rust.types.fold.erase(ts, terms[terms.len - 1].term());
-        var cache: flow.Cache = .{};
-        const out = flow.family(a, ts, &q, &cache, &h, &checked, output, .rust2024, true, &children) catch |e| {
+        const r = try lowered(a, ts, symbols, if (execute) case[0] else try std.mem.concat(a, u8, &.{ case[0], " #[lang=\"sized\"] trait S {} #[lang=\"copy\"] trait C {} #[lang=\"drop\"] trait D {fn release(&mut self);} #[lang=\"add\"] trait A<R>{fn add(self,r:R)->i32;} impl A<i32> for &i32{fn add(self,r:i32)->i32{*self+r}}" ++ callables }));
+        const out = r.out catch |e| {
             if (refused) continue;
             return e;
         };
@@ -517,10 +534,10 @@ fn sources(comptime execute: bool, cases: anytype) !void {
         } else {
             try t.expect(out == .body);
             if (execute) try t.expectEqual(case[1], try eval(a, ts, &out.body, &.{}));
-            try t.expectEqual(checked.closures.len, children.items.len);
-            if (children.items.len == 0) continue;
-            try t.expectEqual(checked.closures[0].def, children.items[0].owner);
-            try t.expectEqual(.lowered, children.items[0].phase);
+            try t.expectEqual(r.checked.closures.len, r.children.len);
+            if (r.children.len == 0) continue;
+            try t.expectEqual(r.checked.closures[0].def, r.children[0].owner);
+            try t.expectEqual(.lowered, r.children[0].phase);
         }
     }
 }

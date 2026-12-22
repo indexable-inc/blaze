@@ -1,6 +1,7 @@
 //! Share Cache only within one immutable query session.
 const std = @import("std");
 const ty = @import("../ty.zig");
+const witness = @import("../../ext/types/witness.zig");
 const Def = @import("../../ids.zig").Def;
 const query = @import("../../items/query.zig");
 const infer = @import("../infer.zig");
@@ -327,10 +328,32 @@ pub fn Solver(comptime Q: type) type {
             const trait_args = if (n == items.len) args else try ts.list(items[0..n]);
             const neg = kind == .is_trait and kind.is_trait.polarity == .negative;
             const constness = if (kind == .is_trait) kind.is_trait.constness else .not;
+            if (s.q.langOf(tr) == .error_union_from) {
+                if (items.len != 2 or items[1].sort != .ty) return error.InvalidUnionFrom;
+                const flags = ts.flags(args);
+                if (flags.has_infer or flags.has_param or flags.has_placeholder) return ambiguous;
+                const def = s.q.lang(.error_union) orelse return error.MissingErrorUnion;
+                const path = try @import("../../ext/types/unions.zig").injection(ts, def, t, items[1].term());
+                if (kind == .is_trait) return if ((path != null) != neg) yes else no(g);
+                return if (try eq(s.table, kind.is_projection.term.term(), path orelse return no(g))) yes else no(g);
+            }
             if (s.q.kind(tr) == .trait_alias) {
                 if (neg or kind != .is_trait or constness != .not) return error.UnsupportedTraitAliasGoal;
                 return (try s.conditions(tr, trait_args, constness)).result;
             }
+            if (comptime witness.known(Q)) if (ts.tag(t) == .via) switch (try witness.source(s.q, s.table.a, tr, ts.get(t).via.witness)) {
+                .refused => return no(g),
+                .fixed => {
+                    if (!try witness.agreesAll(s, tr, trait_args)) return no(g);
+                    const bare = try concat(ts, ts.items(try witness.strip(ts, trait_args, t)), items[n..]);
+                    switch (kind) {
+                        inline .is_trait, .is_projection => |*p| p.args = bare,
+                        else => unreachable,
+                    }
+                    return s.prove(try ts.make(kind));
+                },
+                .witness, .receiver => {},
+            };
             var chosen: ?Instance = null;
             var refused: ?Result = null;
             const r = try s.choose(tr, trait_args, neg, constness, &chosen, &refused);
@@ -513,7 +536,16 @@ pub fn Solver(comptime Q: type) type {
             const args = if (n == items.len) all else try ts.list(items[0..n]);
             var only: ?Def = null;
             var it = s.q.implsOf(tr, query.SelfKey.of(ts, self));
-            it.want = .of(s.table, args);
+            var receiver = false;
+            if (comptime witness.known(Q)) if (ts.tag(self) == .via) {
+                const w = ts.get(self).via.witness;
+                switch (try witness.source(s.q, s.table.a, tr, w)) {
+                    .refused, .fixed => return null,
+                    .witness => it = s.q.db.index.witnessImpls(s.q.parent(w) orelse .none, s.q.name(w)),
+                    .receiver => receiver = true,
+                }
+            };
+            if (ts.tag(self) != .via) it.want = .of(s.table, args);
             while (it.next()) |id| {
                 const header = (try s.q.impl(id)).trait orelse return error.InherentInTraitIndex;
                 if (header.def != tr) continue;
@@ -531,6 +563,7 @@ pub fn Solver(comptime Q: type) type {
             const id = only orelse return null;
             const imp = try s.q.impl(id);
             if (imp.has_defaults) return null;
+            if (comptime witness.known(Q)) if (receiver and witness.direct(s.q, id, imp) and !try witness.agrees(s, id, tr, args)) return null;
             const vars = try s.instance(id, args) orelse return null;
             for (try s.q.predicates(id)) |p| {
                 var k = ts.get(try fold.subst(ts, p, vars));
@@ -545,13 +578,35 @@ pub fn Solver(comptime Q: type) type {
         }
         fn choose(s: *Self, tr: Def, args: Term, neg: bool, constness: ty.Constness, out: *?Instance, refused: *?Result) anyerror!?Result {
             const self = s.ts.items(args)[0].term();
+            var named: ?Def = null;
+            if (comptime witness.known(Q)) if (s.ts.tag(self) == .via) {
+                const w = s.ts.get(self).via.witness;
+                switch (try witness.source(s.q, s.table.a, tr, w)) {
+                    .refused => return no(try s.traitGoal(tr, args)),
+                    .fixed => {
+                        if (!try witness.agreesAll(s, tr, args)) return no(try s.traitGoal(tr, args));
+                        return s.choose(tr, try witness.strip(s.ts, args, self), neg, constness, out, refused);
+                    },
+                    .witness => named = w,
+                    .receiver => {},
+                }
+            };
             // A rigid parameter can match only blanket impls. Inference
             // variables still need the unrestricted iterator.
             var it = if (comptime @hasField(@TypeOf(s.q.*), "db")) switch (s.ts.tag(self)) {
                 .param, .placeholder => s.q.db.index.blanketImpls(tr),
+                .via => switch (s.ts.tag(s.ts.get(self).via.ty)) {
+                    // What T gets from a bound may be a blanket impl.
+                    .param, .placeholder => s.q.db.index.blanketImpls(tr),
+                    else => s.q.implsOf(tr, query.SelfKey.of(s.ts, self)),
+                },
                 else => s.q.implsOf(tr, query.SelfKey.of(s.ts, self)),
             } else s.q.implsOf(tr, query.SelfKey.of(s.ts, self));
-            it.want = .of(s.table, args);
+            if (comptime witness.known(Q)) if (named) |w| {
+                it = s.q.db.index.witnessImpls(s.q.parent(w) orelse .none, s.q.name(w));
+            };
+            // Shapes are of headers as written, for T and not for `T via W`.
+            if (s.ts.tag(self) != .via) it.want = .of(s.table, args);
             var best: ?Instance = null;
             var uncertain = false;
             while (it.next()) |id| {
@@ -575,6 +630,9 @@ pub fn Solver(comptime Q: type) type {
                     },
                     .yes => {},
                 }
+                if (comptime witness.known(Q)) if (s.ts.tag(self) == .via and named == null and witness.direct(s.q, id, imp)) {
+                    if (!try witness.agrees(s, id, tr, args)) continue;
+                };
                 if ((header.polarity == .negative) != neg) return if (args.isLocal()) ambiguous else no(try s.traitGoal(tr, args));
                 if (best) |old| {
                     const prev = try s.q.impl(old.def);
@@ -603,7 +661,12 @@ pub fn Solver(comptime Q: type) type {
         }
         /// The impl's arguments once its header matches.
         fn instance(s: *Self, id: Def, args: Term) anyerror!?Term {
-            const pattern = (try s.q.impl(id)).trait.?.args;
+            const imp = try s.q.impl(id);
+            var pattern = imp.trait.?.args;
+            if (comptime witness.known(Q)) {
+                const self = s.ts.items(args)[0].term();
+                if (s.ts.tag(self) == .via and witness.direct(s.q, id, imp)) pattern = try witness.wrap(s.ts, pattern, imp.self, s.ts.get(self).via.witness);
+            }
             const gen = try s.q.generics(id);
             const n = gen.count();
             var small: [16]?Arg = undefined;

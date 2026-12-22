@@ -74,7 +74,7 @@ pub const OwnedResults = struct {
         if ((try self.seen.getOrPut(a, t)).found_existing) return;
         const args = switch (ts.get(t)) {
             .prim, .arbitrary_int, .fn_ptr, .fn_def, .ptr => return,
-            .pattern => |v| return self.require(a, ts, v.ty, depth + 1),
+            inline .pattern, .via => |v| return self.require(a, ts, v.ty, depth + 1),
             .array => |arr| return self.require(a, ts, arr.elem, depth + 1),
             .tuple => |v| v.elems,
             .adt => |v| v.args,
@@ -238,7 +238,7 @@ const Flow = struct {
                 if (self.ts.tag(self.b.locals[@backingInt(r.place.local)].ty) != .ref) break :blk unknown;
                 break :blk self.get(r.place.local);
             },
-            .cast => |c| if (c.kind == .unsize) self.source(.{ .use = c.value }) else unknown,
+            .cast => |c| if (c.kind == .unsize or c.kind == .witness) self.source(.{ .use = c.value }) else unknown,
             .thread_local, .raw_ref, .repeat, .aggregate, .checked, .unchecked, .binary, .unary, .runtime_check, .size_of, .align_of, .discriminant => unknown,
         };
     }

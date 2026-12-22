@@ -8,6 +8,9 @@ const Def = ids.Def;
 /// Applied to an expression in order, after it is evaluated.
 pub const Adjust = struct { kind: Kind, target: ty.Ty };
 pub const Kind = union(enum) {
+    union_widen: Def,
+    /// Between `T` and `T via W`, also inside references, arrays, slices and tuples.
+    witness,
     never_to_any,
     /// `*`; with `via` through `Deref` or `DerefMut`.
     deref: ?ty.Mutability,
@@ -65,7 +68,8 @@ pub const Typed = struct {
     adjusts: []const Adjust,
     resolution: []const Resolution,
     pat_ty: []const ty.Ty,
-    /// Implicit dereferences before the pattern, outermost first.
+    /// Implicit dereferences before the pattern, outermost first. An error union can come
+    /// last: the pattern then applies to the member, or smaller union, `pat_ty` names.
     pat_derefs: []const []const ty.Ty,
     pat_resolution: []const Resolution,
     /// For `bind` patterns.
@@ -114,6 +118,7 @@ pub const Code = enum(u16) {
     expected_sequence = 529,
     thin_to_wide = 607,
     invalid_operand = 369,
+    integer_out_of_range = 10001,
     invalid_place = 70,
     needs_unsafe = 133,
     not_const = 15,

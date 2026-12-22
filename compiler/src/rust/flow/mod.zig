@@ -113,6 +113,7 @@ pub fn finish(a: std.mem.Allocator, ts: ty.Types, built: *const g.Body, q: anyty
 }
 test {
     _ = @import("test.zig");
+    _ = @import("../ext/types/unions_flow.zig");
     _ = @import("drops/coroutine.zig");
 }
 

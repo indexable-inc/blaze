@@ -1,5 +1,7 @@
 test {
     _ = @import("tt.zig");
+    _ = @import("../ext/types/integers.zig");
+    _ = @import("../ext/types/witness.zig");
     _ = @import("imports.zig");
     _ = @import("modules.zig");
     _ = @import("cfg.zig");
@@ -263,7 +265,7 @@ pub const Crate = struct {
         if (c.table.resolve(d, ns, &.{name}, false)) |r| return r.res;
         if (ns == .types and !std.mem.eql(u8, c.text(name), "never")) {
             if (std.meta.stringToEnum(@import("../types/ty.zig").Prim, c.text(name))) |prim| return .{ .prim = prim };
-            if (c.metadata.items[0].arbitrary_ints) return defs.integerName(c.text(name));
+            return defs.integerName(c.text(name));
         }
         return null;
     }

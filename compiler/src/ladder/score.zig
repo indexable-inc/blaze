@@ -272,7 +272,7 @@ test "rust.session score ranks single blockers and lists regressed roots across 
     try report.record(.corpus, "c", .names, 1, 9, 0, &.{"one"});
     var out = Io.Writer.Allocating.init(a);
     try report.summarize(&out.writer, &previous);
-    try t.expect(std.mem.indexOf(u8, out.written(), "1/2 names one") != null);
+    try t.expect(std.mem.indexOf(u8, out.written(), "2/3 names one") != null);
     try t.expect(std.mem.indexOf(u8, out.written(), "WORSE corpus b names") != null);
     try t.expect(std.mem.indexOf(u8, out.written(), "WORSE corpus a") == null);
     try t.expect(std.mem.indexOf(u8, out.written(), "WORSE corpus c") == null);

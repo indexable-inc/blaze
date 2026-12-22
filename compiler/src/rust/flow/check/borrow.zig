@@ -274,7 +274,7 @@ const Analysis = struct {
                 }
             },
             .cast => |v| switch (v.kind) {
-                .unsize => return s.assign(dest, .{ .use = v.value }),
+                .unsize, .witness => return s.assign(dest, .{ .use = v.value }),
                 .transmute, .dyn_star => return error.IndirectLoan,
                 .ptr_to_ptr, .fn_ptr_to_ptr, .expose_address, .with_exposed_provenance, .reify_fn, .unsafe_fn, .closure_fn, .int_to_float, .int_to_int, .float_to_float, .float_to_int => try s.operand(v.value),
             },
