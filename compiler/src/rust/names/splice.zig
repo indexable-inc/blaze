@@ -178,7 +178,10 @@ pub fn into(keep: A, scratch: *Scratch, c: *Crate, b: ids.Buffer, src: Str) !Out
     }
     const kept = &c.buffers.items[@backingInt(b)].tokens;
     kept.* = try kept.keep(keep);
-    if (c.issues.items.len != before.faults or c.raw.items.len != 0 or c.lost or !std.mem.eql(u8, &c.included, &before.included) or c.total - c.resolved != before.open)
+    // A name that is nowhere is a fault as in a new crate. What leaves the crate open says so there.
+    const faults = c.issues.items[before.faults..];
+    for (faults) |f| if (f.code.state() != .wrong) return error.NotSpliced;
+    if (c.raw.items.len != 0 or c.lost or !std.mem.eql(u8, &c.included, &before.included) or (faults.len == 0 and c.total - c.resolved != before.open))
         return error.NotSpliced;
     return .{ .functions = out, .nested = nested.items };
 }

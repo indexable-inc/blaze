@@ -321,7 +321,9 @@ test "rust.reuse a check of edited bodies in the image of a program says the sam
         // Faults, with where they are.
         .{ .lib = head ++ "One(1)" ++ tail ++ "with(|x| with(|y|\n  true))}", .edited = 1 },
         // A name that is not there.
-        .{ .lib = head ++ "One(1)" ++ tail ++ "nothing(); with(|x| with(|y| 1))}", .edited = null },
+        .{ .lib = head ++ "One(1)" ++ tail ++ "nothing(); with(|x| with(|y| 1))}", .edited = 1 },
+        // And a wrong type in a crate that uses this one, which nobody looks at then.
+        .{ .lib = head ++ "One(1)" ++ tail ++ "nothing(); with(|x| with(|y| 1))}", .main = "use app::Of; fn main() { let _x: bool=app::some().of(); }", .edited = 2 },
         .{ .lib = head ++ "One(1)" ++ tail ++ "let z=3; let _y=takes(&z); with(|x| with(|y| 1))}", .main = "use app::Of; fn main() { let _x: bool=app::some().of(); }", .edited = 2 },
         // The type behind `impl Of` is what others read of this body.
         .{ .lib = "pub struct Two; impl Of for Two { fn of(&self)->i32 {2} }" ++ head ++ "One(1)" ++ tail ++ "3}", .edited = null },

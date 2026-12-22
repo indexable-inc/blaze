@@ -301,6 +301,8 @@ fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past
     var all: std.ArrayList(Def) = .empty;
     var total: usize = 0;
     var known: usize = 0;
+    // Of an edited program, the bodies in crates that are not open.
+    var closed: usize = 0;
     for (roots) |root| {
         const c = root.crate;
         const state = &states[@backingInt(c.options.id)];
@@ -336,7 +338,10 @@ fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past
         }
         if (state.open and c.resolved != c.total) return error.UnreportedPath;
         if (edit != null) {
-            if (!state.open or !state.whole) return error.FaultInEditedProgram;
+            if (!state.whole) return error.GapInEditedProgram;
+            if (!state.open) for (c.rows.items(.kind), 0..) |kind, i| {
+                closed += @intFromBool(hasBody(c, try .init(c.options.id, @intCast(i)), kind));
+            };
             continue;
         }
         for (c.rows.items(.kind), 0..) |kind, i| {
@@ -413,7 +418,13 @@ fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past
     }
     const left: ?[3][]const Def = if (edit) |e| blk: {
         var k: reuse.Reuse = try .after(a, backing, db, e);
-        break :blk try k.left(e, workers, team);
+        var asked = try k.left(e, workers, team);
+        if (closed != 0) for (&asked) |*list| {
+            var some: std.ArrayList(Def) = .empty;
+            for (list.*) |d| if (states[d.crate].open) try some.append(a, d);
+            list.* = some.items;
+        };
+        break :blk asked;
     } else null;
     if (kept != null or left != null) {
         // Whoever asks again hears of what went wrong here.
@@ -429,7 +440,7 @@ fn either(a: A, backing: A, db: *Database, roots: []const Root, team: Team, past
             past.?.counts.asked[@backingInt(ask)] = some.items.len;
             break :blk some.items;
         } else every;
-        if (ask == .body) report.checked += (if (edit) |e| e.base.bodies else every.len) - shared.defs.len;
+        if (ask == .body) report.checked += (if (edit) |e| e.base.bodies - closed else every.len) - shared.defs.len;
         // Only bodies ask a lane's solver. Filling its large tables costs more than an edit's few bodies.
         if (ask == .body) for (lanes) |*l| {
             const wide = shared.defs.len > 64 * lanes.len;
