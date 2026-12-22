@@ -1235,6 +1235,21 @@ test "rust.body an object is called through a supertrait whose arguments bind a 
     try t.end();
 }
 
+test "rust.body what never ends takes the type its uses want, and a statement that never ends ends its block" {
+    const P = "#[lang=\"sized\"] trait Z{} struct N(u8); fn r(n:&N)->u8{1} ";
+    var t: Table = .{ .after = P };
+    t.row("fn f()->u8{let n=loop{}; r(&n)}", null);
+    t.row("fn f()->N{let n=loop{}; r(&n); n}", null);
+    t.row("fn f()->u8{let n=loop{}; r(&n); n}", true);
+    t.row("fn f(c:bool)->u8{if c{return q();}else{return 2;} fn q()->u8{1}}", null);
+    t.row("fn f(c:bool)->u8{match c{true=>return 1,_=>{return 2}} fn q(){}}", null);
+    t.row("fn f(c:bool)->u8{{if c{return 1}else{loop{}}} fn q(){}}", null);
+    t.row("fn f()->u8{let y:u8=return 3;}", null);
+    t.row("fn f(c:bool)->u8{if c{return 1;}else{} fn q(){}}", true);
+    t.row("fn f(c:bool)->u8{match c{true=>return 1,_=>{}} fn q(){}}", true);
+    try t.end();
+}
+
 test "rust.types a higher-ranked bound's alias keeps the binder's lifetime in its value" {
     const P = "#[lang=\"sized\"] trait Z{} trait B{type V<'a>;type P;} impl B for u8{type V<'a>=&'a u8;type P=u16;} trait No<T>{} fn need<F:for<'a> No<&'a u8>>(f:F){} fn both<F:for<'a,'b> No<&'b &'a u8>>(f:F){} fn one<F:No<&'static u8>>(f:F){} fn plain<F:for<'a> No<&'a u16>>(f:F){} ";
     var t: Table = .{ .after = P };
