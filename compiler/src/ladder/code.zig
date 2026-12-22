@@ -140,9 +140,13 @@ pub const Counts = struct {
     }
 };
 
-pub fn score(db: *@import("../rust/session.zig").Database, keep: A, scratch: A, targets: []const ?*names.Result, standalone: bool) !void {
+pub fn score(db: *@import("../rust/session.zig").Database, keep: A, scratch: A, targets: []const ?*names.Result, standalone: bool, workers: ?*work.WorkPool) !void {
     for (targets, 0..) |target, i| {
         const r = target orelse continue;
+        if (!db.indexed or db.index.unplaced.items.len != 0) {
+            try r.code.faults.put(keep, "incomplete impl index", 1);
+            if (!db.indexed) continue;
+        }
         const root = db.crates[i];
         var arena = std.heap.ArenaAllocator.init(scratch);
         defer arena.deinit();
@@ -151,7 +155,7 @@ pub fn score(db: *@import("../rust/session.zig").Database, keep: A, scratch: A, 
         defer r.code.ns = now() - start;
         var out: mono.Product = .{ .bytes = root.bytes };
         var coverage: mono.Coverage = .{};
-        try mono.fromDatabase(a, db, root, null, &out, .{ .backing = scratch, .coverage = &coverage });
+        try mono.fromDatabase(a, db, root, workers, &out, .{ .backing = scratch, .coverage = &coverage });
         r.code.stats = .{ .count = coverage.done, .chain = out.chain, .bytes = root.bytes, .ns = now() - start };
         r.code.total = coverage.done;
         for (coverage.failures.keys(), coverage.failures.values()) |reason, f| {

@@ -324,3 +324,67 @@ test "rust.mono test roots use collected attributes and ignore unrelated functio
     };
     try std.testing.expectEqual(2, calls);
 }
+
+test "rust.mono bounded parallel scoring retains only reached instances" {
+    const t = std.testing;
+    const inputs = struct {
+        fn readSource(_: A, _: S) !S {
+            return fixture_source[0..comptime std.mem.indexOf(u8, fixture_source, "fn leaf").?] ++
+                \\fn id<T>(x:T)->T{x}
+                \\fn a()->i32{id(1)}
+                \\fn b()->i32{id(2)}
+                \\fn c()->i32{a()}
+                \\fn d()->i32{b()}
+                \\fn e()->i32{c()}
+                \\fn f()->i32{d()}
+                \\fn g()->i32{e()}
+                \\fn h()->i32{f()}
+                \\fn i()->i32{false}
+                \\fn j()->i32{g()}
+                \\fn k()->i32{h()}
+            ;
+        }
+    };
+    const lease = try work.acquirePool(t.io, 2);
+    defer lease.release();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var session = try @import("../session.zig").Session.init(a, &.{});
+    const root = try session.add(.{ .symbols = session.symbols, .name = "sample", .file = "test.rs", .id = @fromBackingInt(0), .edition = .rust2024, .read = inputs.readSource });
+    var db = try session.queries(2);
+    var out: Product = .{};
+    var coverage: mono.Coverage = .{};
+    try mono.fromDatabase(a, &db, root, lease.pool, &out, .{ .backing = t.allocator, .coverage = &coverage });
+    errdefer for (coverage.failures.keys()) |reason| std.debug.print("failure {s}\n", .{reason});
+    try t.expectEqual(11, coverage.done);
+    try t.expectEqual(1, coverage.failures.count());
+    try t.expectEqual(2, out.chain);
+}
+pub fn tests(self: anytype, root: anytype, workers: ?*work.WorkPool) !void {
+    const has = @import("../items/data.zig").hasAttribute;
+    const T = @import("../mod.zig").ty.Term;
+    var entries: std.ArrayList(ssa.FnId) = .empty;
+    for (root.builtins.tests.items) |case| {
+        if (case.kind != .unit) return error.GapCustomTest;
+        const d = root.owners.get(case.place) orelse return error.MissingTestDefinition;
+        self.out.at = d;
+        if (self.q.kind(d) != .fn_ or (try self.q.generics(d)).count() != 0) return error.InvalidTest;
+        if (has(self.q, d, "should_panic")) return error.GapExpectedPanic;
+        const signature = try self.q.signature(d);
+        const sig = self.ts.get(signature.sig).sig;
+        const params = self.ts.items(sig.tys);
+        if (signature.is_async or sig.flags.is_unsafe or sig.flags.variadic or sig.abi != .empty or params.len != 1 or params[0].term() != T.unit) return error.GapTestSignature;
+        const key = try self.ts.make(.{ .fn_def = .{ .def = d, .args = T.no_args } });
+        try self.demand(key, 1);
+        if (!has(self.q, d, "ignore")) try entries.append(self.a, self.ids.get(key).?.id);
+    }
+    if (self.jobs.items.len == 0) return error.NoTestRoots;
+    try self.finish(workers);
+    var b = try ssa.SsaBuilder.init(self.a, "", &.{}, .u64);
+    defer b.deinit();
+    b.switchToBlock(try b.createBlock());
+    for (entries.items) |id| _ = try b.call(id, .void, &.{});
+    try b.ret(try b.constU64(0));
+    self.out.entry = try self.out.module.addFunction(self.a, try b.finish());
+}
