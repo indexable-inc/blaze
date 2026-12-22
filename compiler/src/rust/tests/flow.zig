@@ -894,6 +894,24 @@ test "rust.flow a live opaque value keeps only the lifetime that it declares" {
 }
 
 // Every row was run through rustc.
+test "rust.flow a closure hands a lifetime that a generic type owes to the body around it" {
+    const n = " struct N<'a,K>(&'a K); impl<'a,K> N<'a,K>{fn kv(&self)->&'a K{self.0}} fn go<X,R,F:Fn(&X)->R>(x:&X,f:F)->R{f(x)} fn keep<T:'static>(_:&T){}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a,K>(n:&N<'a,K>)->&'a K {go(n,|x| x.kv())}" ++ n, 0 },
+        .{ "fn f<'a,K>(n:&N<'a,K>)->&'a K {go(n,|x| go(x,|y| y.kv()))}" ++ n, 0 },
+        .{ "fn f<'a,K:It>(n:&N<'a,K::O>)->&'a K::O {go(n,|x| x.kv())} trait It{type O;}" ++ n, 0 },
+        .{ "fn f<K:It+'static>(k:&K::O) {go(k,|x| keep(x))} trait It{type O;}" ++ n, 0 },
+        .{ "fn f<K:It>(k:&K::O) where K::O:'static {go(k,|x| keep(x))} trait It{type O;}" ++ n, 0 },
+        .{ "fn f<'a,T,F:FnMut(&'a T)->i32>(s:&'a [T],mut f:F)->bool {by(s,|k| f(k))} fn by<'a,T,F:FnMut(&'a T)->i32>(s:&'a [T],mut f:F)->bool{f(&s[0])==0} fn m(x:&[(i32,i32)])->bool{f(x,|p| p.0)}" ++ n, 0 },
+        .{ "fn f<'a,T,F:FnMut(&'a T)>(s:&'a T,mut f:F) {let mut g=|k| f(k); g(s)}" ++ n, 0 },
+        .{ "fn f<K:'static>(k:&K) {go(k,|x| keep(x))}" ++ n, 0 },
+        .{ "fn f<K>(k:&K) {go(k,|x| keep(x))}" ++ n, 1 },
+        .{ "fn f<K>(k:&K) {go(k,|x| go(x,|y| keep(y)))}" ++ n, 1 },
+        .{ "fn f<K:It>(k:&K::O) {go(k,|x| keep(x))} trait It{type O;}" ++ n, 1 },
+    });
+}
+
+// Every row was run through rustc.
 test "rust.flow a temporary lives as long as the bindings that the source extends it to" {
     const own = " struct Own(i32); impl D for Own{fn release(&mut self){}} fn g()->Own{Own(1)}";
     try sources(false, [_]struct { []const u8, u16 }{

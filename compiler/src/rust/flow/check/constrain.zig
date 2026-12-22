@@ -38,13 +38,14 @@ pub const Edge = struct { from: Node, to: Node, guess: bool = false, at: @FieldT
 /// lifetime at once, so nothing made before it can depend on it. A `thread`
 /// one is the address of a thread-local: it outlives nothing but this body.
 /// A projection also outlives what everything that flows into `args` outlives.
-pub const Rigid = struct { node: Node, placeholder: bool = false, thread: bool = false, args: ?Node = null };
+/// `subject`: the erased generic type that the node stands for, when its name holds no lifetime.
+pub const Rigid = struct { node: Node, placeholder: bool = false, thread: bool = false, args: ?Node = null, subject: ?T = null };
 /// The records of `typed.Outlives` whose edges exist.
 pub const Paid = IdMap(struct { def: Def, need: outlives.Need, args: T }, void);
 
 /// A lifetime that a closure body and the body around it both know: `'static`,
-/// a rigid node of their common bounds, or a hidden region of the closure's type.
-pub const End = union(enum) { static, shared: u32, hidden: u32 };
+/// a rigid node of their common bounds, a hidden region of the closure's type, or a generic type.
+pub const End = union(enum) { static, shared: u32, hidden: u32, subject: T };
 /// `from` must outlive `to` for the body of a closure to be right.
 /// `guess` as for an `Edge`.
 pub const Need = struct { from: End, to: End, guess: bool };
@@ -501,6 +502,7 @@ pub fn Constraints(comptime Q: type) type {
             if (s.subjects.get(erased)) |n| return n;
             const n = try s.universal();
             try s.subjects.put(s.a, erased, n);
+            if ((try s.all(erased)).len == 0) s.rigid.items[s.rigid.items.len - 1].subject = erased;
             const k = s.ts.get(t);
             if (k == .alias and k.alias.kind == .projection) {
                 const at = s.rigid.items.len - 1;
@@ -732,6 +734,8 @@ pub fn Constraints(comptime Q: type) type {
                         return s.edge(try s.subject(t), r);
                     };
                     if (own_bounds.len != 0) return s.edge(try s.free(own_bounds[0]), r);
+                    // The body around a closure may know this of the value and not of the arguments.
+                    if (v.kind == .projection and (try s.all(t)).len == 0) return s.edge(try s.subject(t), r);
                     try s.outlive(v.args, r, depth);
                 },
                 // Generics that no capture mentions do not matter.
@@ -1636,6 +1640,7 @@ pub fn Constraints(comptime Q: type) type {
                 .static => static,
                 .shared => |i| s.rigid.items[i].node,
                 .hidden => |i| s.free(mine[i].term()),
+                .subject => |t| s.subject(t),
             };
         }
         /// A closure sees the generics of the item around it as they are.
