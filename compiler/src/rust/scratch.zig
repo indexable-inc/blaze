@@ -24,6 +24,13 @@ pub const Lane = struct {
         return .{ .scratch = .init(child), .work = .init(child) };
     }
 
+    /// Gives the memory back. The lane can be used again.
+    pub fn release(l: *Lane) void {
+        const child = l.scratch.child;
+        l.deinit();
+        l.* = .init(child);
+    }
+
     pub fn deinit(l: *Lane) void {
         l.scratch.deinit();
         l.work.deinit();

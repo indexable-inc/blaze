@@ -5,6 +5,7 @@ pub const records_api = @import("records.zig");
 const slices = @import("slices.zig");
 const virtual = @import("virtual.zig");
 const std = @import("std");
+const IdMap = @import("../map.zig").Map;
 const ty = @import("../types/ty.zig");
 const g = @import("../flow/graph.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
@@ -30,7 +31,7 @@ pub const Instance = struct {
         return self.address orelse if (self.location) error.GapLocationShim else self.id;
     }
 };
-pub const Instances = std.AutoHashMapUnmanaged(ty.Ty, Instance);
+pub const Instances = IdMap(ty.Ty, Instance);
 pub const convention = @import("../../ir/ssa/convention.zig");
 pub const Target = convention.Target;
 pub const Checks = struct {

@@ -1,5 +1,6 @@
 //! Binder contents are entered even for an empty binder, as in Types.make.
 const std = @import("std");
+const IdMap = @import("../map.zig").Map;
 const ty = @import("ty.zig");
 const Types = ty.Types;
 const Term = ty.Term;
@@ -66,7 +67,7 @@ const Walk = struct {
     keys: [16]Key = undefined,
     outputs: [16]Term = undefined,
     used: usize = 0,
-    spill: std.AutoHashMapUnmanaged(u64, Term) = .empty,
+    spill: IdMap(u64, Term) = .empty,
     op: union(enum) {
         subst: Term,
         open: Term,

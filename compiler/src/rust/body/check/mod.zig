@@ -1,5 +1,6 @@
 //! Scratch and results share a body arena. Only the interners survive its reset.
 const std = @import("std");
+const IdMap = @import("../../map.zig").Map;
 const ids = @import("../../ids.zig");
 const types = @import("../../types/mod.zig");
 const ty = @import("../../types/ty.zig");
@@ -105,7 +106,7 @@ fn rejected(a: A, f: t.Fault) !t.Typed {
 pub fn Context(comptime Q: type) type {
     return struct {
         const C = @This();
-        indexed: std.AutoHashMapUnmanaged(ids.Def, void) = .empty,
+        indexed: IdMap(ids.Def, void) = .empty,
         field_index: FieldMap = .empty,
         a: A,
         ts: ty.Types,
@@ -116,9 +117,9 @@ pub fn Context(comptime Q: type) type {
         cache: *types.solve.Cache,
         env: ?T = null,
         /// Traits in scope, by the list that names give the function or a block.
-        scope: std.AutoHashMapUnmanaged([*]const ids.Def, std.AutoHashMapUnmanaged(ids.Def, void)) = .empty,
-        method_goals: std.AutoHashMapUnmanaged(T, bool) = .empty,
-        method_names: std.AutoHashMapUnmanaged(struct { scope: ?[*]const ids.Def, name: ids.Symbol }, []const ids.Def) = .empty,
+        scope: IdMap([*]const ids.Def, IdMap(ids.Def, void)) = .empty,
+        method_goals: IdMap(T, bool) = .empty,
+        method_names: IdMap(struct { scope: ?[*]const ids.Def, name: ids.Symbol }, []const ids.Def) = .empty,
         expr_ty: []T,
         pat_ty: []T,
         local_ty: []T,
@@ -146,7 +147,7 @@ pub fn Context(comptime Q: type) type {
         nested: std.ArrayList(*C) = .empty,
         nesting: u8 = 0,
         const_context: bool = false,
-        castable: std.AutoHashMapUnmanaged(ids.Def, void) = .empty,
+        castable: IdMap(ids.Def, void) = .empty,
         hidden: std.ArrayList(t.Opaque) = .empty,
         lambda: @import("closure.zig").State = .{},
         depth: u32 = 0,
@@ -480,7 +481,7 @@ pub fn Context(comptime Q: type) type {
 }
 
 const FieldKey = struct { owner: ids.Def, name: ids.Symbol };
-const FieldMap = std.AutoHashMapUnmanaged(FieldKey, u32);
+const FieldMap = IdMap(FieldKey, u32);
 
 pub fn fields(c: anytype, d: ids.Def) ![]const ids.Def {
     const adt = try c.q.adt(d);

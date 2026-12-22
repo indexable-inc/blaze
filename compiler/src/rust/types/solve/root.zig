@@ -1,5 +1,6 @@
 //! Share Cache only within one immutable query session.
 const std = @import("std");
+const IdMap = @import("../../map.zig").Map;
 const ty = @import("../ty.zig");
 const witness = @import("../../ext/types/witness.zig");
 const Def = @import("../../ids.zig").Def;
@@ -109,7 +110,7 @@ const Attempt = struct { result: Result, args: Term = .no_args };
 const Frame = struct { key: Term, co: bool };
 const Canonical = struct {
     ts: ty.Types,
-    ids: std.AutoHashMapUnmanaged(Term, Term) = .empty,
+    ids: IdMap(Term, Term) = .empty,
     small: [8]struct { Term, Term } = undefined,
     used: usize = 0,
     count: u32 = 0,
@@ -168,7 +169,7 @@ pub fn Solver(comptime Q: type) type {
             return bounds.object(s, t, target);
         }
         // Only for speculative selection. A hit cannot replay variable bindings.
-        pub fn mayApply(s: *Self, input: Term, local: *std.AutoHashMapUnmanaged(Term, bool)) anyerror!bool {
+        pub fn mayApply(s: *Self, input: Term, local: *IdMap(Term, bool)) anyerror!bool {
             const g = try s.table.resolve(input);
             const global = !g.isLocal() and !s.env.isLocal();
             const reusable = !global and !s.env.isLocal() and s.table.universe == 0;
