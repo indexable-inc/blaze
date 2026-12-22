@@ -829,7 +829,8 @@ pub fn Solver(comptime Q: type) type {
             var chosen: ?Instance = null;
             var refused: ?Result = null;
             const reads = s.closure_reads;
-            const r = try s.choose(tr, trait_args, neg, constness, &chosen, &refused);
+            var sole: ?Def = null;
+            const r = try s.choose(tr, trait_args, neg, constness, &chosen, &refused, &sole);
             if (chosen) |inst| {
                 const uniform = !s.sensitive(g) or try s.takesAny(inst.def);
                 if (kind == .is_trait) {
@@ -854,6 +855,7 @@ pub fn Solver(comptime Q: type) type {
                 s.uniform = learns;
                 return if (try eq(s.table, value, expected)) yes else no(g);
             }
+            if (sole) |id| if (kind == .is_projection and try s.contradicts(id, tr, trait_args, kind.is_projection)) return no(g);
             if (r) |answer| return answer;
             if (neg) return refused orelse no(g);
             // An impl that names a type turns off an auto trait's structural
@@ -869,6 +871,32 @@ pub fn Solver(comptime Q: type) type {
             // still learns only narrows it, unless the self type itself is open.
             if (openSelf(ts, t, s.q.langOf(tr) != null)) return ambiguous;
             return refused orelse no(g);
+        }
+        /// Whether the only impl that can still apply gives another value whatever the variables are:
+        /// `<G<?T> as Tr>::X` is an `A<_>`, not a `B`, before anything says that `?T: Tr`.
+        fn contradicts(s: *Self, id: Def, tr: Def, trait_args: Term, p: @FieldType(ty.Kind, "is_projection")) anyerror!bool {
+            // Without a crate that is checked, as for coherence, another crate may still add an impl.
+            if (p.term.sort != .ty or s.table.home == null or s.ts.tag(s.table.shallow(p.term.term())) == .infer) return false;
+            const imp = try s.q.impl(id);
+            if (!imp.settles(s.q, id, imp.provides(s.q, p.def))) return false;
+            const snap = s.table.snapshot();
+            defer s.table.rollback(snap);
+            const regional = s.regional;
+            defer s.regional = regional;
+            var goals: std.ArrayList(Term) = .empty;
+            defer goals.deinit(s.table.a);
+            const head = try s.instance(id, trait_args, &goals);
+            if (head.result.status != .yes) return false;
+            const from = s.given(tr, trait_args, .{ .def = id, .args = head.args }, p.def, p.args) catch |err| return if (err == error.AmbiguousImpl) false else err;
+            const inst = from orelse return false;
+            const own = s.ts.items(p.args)[s.ts.items(trait_args).len..];
+            const value = try s.asCompared(try fold.subst(s.ts, try s.q.typeOf(inst.def), try concat(s.ts, s.ts.items(inst.args), own)));
+            const aliases = &s.table.obligations;
+            const mark = aliases.items.len;
+            defer aliases.shrinkRetainingCapacity(mark);
+            const both = relate.generalizeValues(s.table, try s.ts.list(&.{ .of(.ty, value), p.term }), aliases, .refuse) catch |err| return if (err == error.EscapingAliasBinder) false else err;
+            const sides = s.ts.items(both);
+            return !try eq(s.table, sides[0].term(), sides[1].term());
         }
         /// `T: Tr` alone says nothing about `T::X`, which then equals only itself.
         /// The bound also hides every impl that could define `T::X`.
@@ -998,6 +1026,7 @@ pub fn Solver(comptime Q: type) type {
         }
         // The orphan rules close a missing impl only if an upstream
         // crate cannot add it and no downstream crate can own an input.
+        // `sole` is the impl that alone keeps the answer open.
         pub fn disjoint(s: *Self, input: Term, owner: Def) anyerror!bool {
             const goal = s.ts.get(try s.table.resolve(input));
             if (goal != .is_trait or goal.is_trait.polarity != .positive) return false;
@@ -1068,7 +1097,8 @@ pub fn Solver(comptime Q: type) type {
         pub fn selectImpl(s: *Self, tr: Def, args: Term) anyerror!?Instance {
             var chosen: ?Instance = null;
             var refused: ?Result = null;
-            if (try s.choose(tr, args, false, .not, &chosen, &refused)) |r| switch (r.status) {
+            var sole: ?Def = null;
+            if (try s.choose(tr, args, false, .not, &chosen, &refused, &sole)) |r| switch (r.status) {
                 .yes, .no => {},
                 .ambiguous => return error.AmbiguousImpl,
                 .overflow => return error.SolverOverflow,
@@ -1465,7 +1495,7 @@ pub fn Solver(comptime Q: type) type {
             defer names.ids.deinit(s.ts.allocator());
             return names.visit(try s.table.resolve(args));
         }
-        fn choose(s: *Self, tr: Def, args: Term, neg: bool, constness: ty.Constness, out: *?Instance, refused: *?Result) anyerror!?Result {
+        fn choose(s: *Self, tr: Def, args: Term, neg: bool, constness: ty.Constness, out: *?Instance, refused: *?Result, sole: *?Def) anyerror!?Result {
             const self = s.ts.items(args)[0].term();
             var named: ?Def = null;
             if (comptime witness.known(Q)) if (s.ts.tag(self) == .via) {
@@ -1474,7 +1504,7 @@ pub fn Solver(comptime Q: type) type {
                     .refused => return no(try s.traitGoal(tr, args)),
                     .fixed => {
                         if (!try witness.agreesAll(s, tr, args)) return no(try s.traitGoal(tr, args));
-                        return s.choose(tr, try witness.strip(s.ts, args, self), neg, constness, out, refused);
+                        return s.choose(tr, try witness.strip(s.ts, args, self), neg, constness, out, refused, sole);
                     },
                     .witness => named = w,
                     .receiver => {},
@@ -1500,6 +1530,8 @@ pub fn Solver(comptime Q: type) type {
             var contested = false;
             var indebted = false;
             var uncertain = false;
+            var open: ?Def = null;
+            var several = false;
             var barred = false;
             const reads = s.closure_reads;
             // The last impl that fits stays applied until another is tried: to try the only one and
@@ -1535,6 +1567,8 @@ pub fn Solver(comptime Q: type) type {
                         // A negative impl never proves the goal. For an auto trait it may turn off the
                         // structural rule.
                         if (!opposed or (try s.q.trait(tr)).flags.auto) uncertain = true;
+                        several = open != null;
+                        open = id;
                         continue;
                     },
                     .yes => {},
@@ -1564,6 +1598,7 @@ pub fn Solver(comptime Q: type) type {
                 keep = !contested;
                 indebted = s.table.owed.items.len != probe.owed;
             }
+            if (uncertain and best == null and !several and !barred) sole.* = open;
             if (uncertain or barred and best != null) return ambiguous;
             var inst = best orelse return null;
             // A variable can still take a value that only the general impl covers.

@@ -2067,3 +2067,17 @@ test "rust.solve Self of an impl for a projection" {
     t.row("impl Into for <Y as Of>::It{fn f(self)->Self{let Self{0:a,..}=self; Self{0:a,1:a}}}", null);
     try t.end();
 }
+
+test "rust.solve the only impl that is left gives another value" {
+    var t: Table = .{ .after = " #[lang=\"sized\"] trait Sized{} trait Of{type It;} struct A(u8); struct M(u8); impl Of for M{type It=A;} struct G<T>(T); struct AG<T>(T); impl<T:Of> Of for G<T>{type It=AG<T>;}" ++
+        " trait De<T>{} impl De<M> for <M as Of>::It{} impl<T:Of> De<G<T>> for <G<T> as Of>::It{} fn de<T>(v:&impl De<T>)->T{loop{}}" ++
+        " struct H<T>(T); impl<T:Of> Of for H<T>{type It=T::It;} struct B(u8); trait Se<T>{} impl Se<M> for <M as Of>::It{} impl<T:Of> Se<H<T>> for <H<T> as Of>::It{} fn se<T>(v:&impl Se<T>)->T{loop{}}" };
+    t.row("fn f(a:&A)->u8{de(a).0}", null);
+    t.row("fn f(a:&A)->u16{de(a).0}", .mismatched_types);
+    t.row("fn f(a:&AG<M>)->u8{let G(m)=de(a); m.0}", null);
+    t.row("fn f(a:&B){de(a);}", .unsatisfied_bound);
+    // `<H<?T> as Of>::It` can be any type.
+    t.row("fn f(a:&A)->M{se(a)}", null);
+    t.row("fn f(a:&A){se(a);}", .type_annotations_needed);
+    try t.end();
+}
