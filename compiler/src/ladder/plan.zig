@@ -26,6 +26,11 @@ pub fn print(a: A, w: *Io.Writer, table: *const ledger.Table, steps: usize) !voi
             if (!(try seen.getOrPut(a, slot.index)).found_existing) slot.value_ptr.crates += 1;
         }
     }
+    // A score that stopped at a rung says who is whole up to there.
+    var last: Rung = .names;
+    for (roots.values()) |*root| for ([_]Rung{ .items, .bodies, .flow, .code }) |rung| {
+        if (root.cells.getPtrConst(rung).measured and @backingInt(rung) > @backingInt(last)) last = rung;
+    };
     var crates: std.ArrayList(Crate) = .empty;
     var whole: usize = 0;
     var silent: usize = 0;
@@ -37,14 +42,14 @@ pub fn print(a: A, w: *Io.Writer, table: *const ledger.Table, steps: usize) !voi
         }
         if (open.count() != 0) {
             try crates.append(a, .{ .name = name, .open = open });
-        } else if (root.clean(.code)) {
+        } else if (root.clean(last)) {
             whole += 1;
         } else {
             silent += 1;
             try w.print("NO CAUSE {s}: not whole, and no row says why\n", .{name});
         }
     }
-    try w.print("{d} of {d} crates are whole. {d} causes stop {d}, {d} have no cause. A fix can show a hidden cause: counts are upper bounds.\n", .{ whole, roots.count(), causes.count(), crates.items.len, silent });
+    try w.print("{d} of {d} crates are whole up to {t}. {d} causes stop {d}, {d} have no cause. A fix can show a hidden cause: counts are upper bounds.\n", .{ whole, roots.count(), last, causes.count(), crates.items.len, silent });
     var fixed: usize = 0;
     for (1..steps + 1) |step| {
         var best: ?usize = null;
@@ -111,7 +116,7 @@ test "rust.session plan takes the causes that finish the most crates" {
     try print(a, &out.writer, &table, 9);
     for ([_]S{
         "NO CAUSE mute",
-        "1 of 7 crates are whole. 6 causes stop 5, 1 have no cause.",
+        "1 of 7 crates are whole up to code. 6 causes stop 5, 1 have no cause.",
         "1. 1 fixes -> +2 crates, 3 whole after 1 fixes: a b\n",
         "wrong flow y (stops 3)",
         "6 whole after 6 fixes",
