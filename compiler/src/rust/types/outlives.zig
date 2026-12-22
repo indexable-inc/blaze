@@ -189,12 +189,8 @@ pub fn Evidence(comptime Q: type, comptime fields: bool) type {
             defer w.depth -= 1;
             switch (w.ts.get(t)) {
                 .ref => |r| {
-                    const subject, const bound = switch (w.ts.get(w.pred)) {
-                        .outlives_ty => |p| .{ p.ty, p.region },
-                        .outlives_region => |p| .{ p.a, p.b },
-                        else => return error.UnsupportedPredicate,
-                    };
-                    if (r.region == bound and try component(w.ts, r.ty, subject, 0)) w.found = true;
+                    const x = try read(w.ts, w.pred);
+                    if (!x.binder and r.region == x.bound and try component(w.ts, r.ty, x.subject, 0)) w.found = true;
                 },
                 .adt => |x| {
                     for (try w.q.predicates(x.def)) |p| {
@@ -231,10 +227,12 @@ pub fn formed(ts: ty.Types, q: anytype, def: Def, comptime fields: bool) ![]cons
     _ = try walk.visit(output);
     var kept: std.ArrayList(Bound) = .empty;
     for (walk.found.keys()) |b| {
-        const pred = try ts.make(if (ty.isRegion(ts.tag(b.subject)))
-            .{ .outlives_region = .{ .regions = 0, .a = b.subject, .b = b.bound } }
+        const subject = try fold.shift(ts, b.subject, 1);
+        const bound = try fold.shift(ts, b.bound, 1);
+        const pred = try ts.make(if (ty.isRegion(ts.tag(subject)))
+            .{ .outlives_region = .{ .regions = 0, .a = subject, .b = bound } }
         else
-            .{ .outlives_ty = .{ .regions = 0, .ty = b.subject, .region = b.bound } });
+            .{ .outlives_ty = .{ .regions = 0, .ty = subject, .region = bound } });
         if (!try implied(ts, q, def, pred, fields)) try kept.append(ts.allocator(), b);
     }
     return kept.toOwnedSlice(ts.allocator());
@@ -344,12 +342,19 @@ pub const Permanent = struct {
 };
 
 /// What a declared predicate says about these arguments.
-pub fn instance(ts: ty.Types, pred: Term, args: ty.List) !struct { subject: Term, bound: Term, binder: bool } {
-    return switch (ts.get(try fold.subst(ts, pred, args))) {
-        .outlives_ty => |p| .{ .subject = p.ty, .bound = p.region, .binder = p.regions != 0 },
-        .outlives_region => |p| .{ .subject = p.a, .bound = p.b, .binder = p.regions != 0 },
-        else => error.UnsupportedPredicate,
+pub fn instance(ts: ty.Types, pred: Term, args: ty.List) !Said {
+    return read(ts, try fold.subst(ts, pred, args));
+}
+const Said = struct { subject: Term, bound: Term, binder: bool };
+fn read(ts: ty.Types, pred: Term) !Said {
+    const subject, const bound, const regions = switch (ts.get(pred)) {
+        .outlives_ty => |p| .{ p.ty, p.region, p.regions },
+        .outlives_region => |p| .{ p.a, p.b, p.regions },
+        else => return error.UnsupportedPredicate,
     };
+    if (regions != 0) return .{ .subject = subject, .bound = bound, .binder = true };
+    // A binder that binds nothing still shifts what is bound outside of it.
+    return .{ .subject = try fold.open(ts, subject, .no_args), .bound = try fold.open(ts, bound, .no_args), .binder = false };
 }
 
 test "rust.body a declared 'static matches erased types and is owed" {
