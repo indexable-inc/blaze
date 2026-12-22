@@ -275,6 +275,8 @@ test "rust.body a box ends in a const fn when its destructor and what it owns do
 
 test "rust.body an empty payload needs no arm unless the value is behind a pointer" {
     const decl = " #[lang=\"sized\"] trait Sized{} enum R<T,E>{Ok(T),Err(E)} enum V{} union U{a:R<u8,!>} mod m{pub struct P(!);} struct H{x:u8} union X{p:H} union W<'a>{n:u8,p:H,w:X2,r:&'a mut H} struct X2{w:X}";
+test "rust.body what unions and empty payloads ask of a match and of a literal" {
+    const decl = " #[lang=\"sized\"] trait Sized{} enum R<T,E>{Ok(T),Err(E)} enum V{} union U{a:R<u8,!>} mod m{pub struct P(!); pub union O{pub a:u8,b:u8}} struct H{x:u8} union X{p:H} union W<'a>{n:u8,p:H,w:X2,r:&'a mut H} struct X2{w:X}";
     var table: Table = .{ .after = decl };
     for ([_][]const u8{
         "fn f(r:R<u8,!>)->u8{match r{R::Ok(x)=>x}}",
@@ -301,6 +303,8 @@ test "rust.body an empty payload needs no arm unless the value is behind a point
         "fn f(r:W){r.r.x=1;}",
     }) |source| table.row(source, .needs_unsafe);
     table.row("fn f(r:W)->u8{unsafe{let W{n,..}=r;n}}", .other);
+    table.row("fn f()->m::O{m::O{a:1}}", null);
+    table.row("fn f()->m::O{m::O{b:1}}", .private);
     table.row("fn f(r:W)->u8{unsafe{let W{n,p}=r;n}}", .other);
     for ([_][]const u8{
         "fn f(r:&R<u8,!>)->u8{match r{R::Ok(x)=>1}}",
