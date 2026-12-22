@@ -16,6 +16,7 @@ pub const Slot = extern struct {
     /// Place in `todo` plus one, or one of the two below.
     crate: u32 align(64) = idle,
     rung: u32 = 0,
+    /// 1: it used more time than the limit. 2: the worker died here.
     over: u32 = 0,
     _: u32 = 0,
     /// The lane's processor time when it began.
@@ -30,6 +31,7 @@ pub const Slot = extern struct {
         s.clock = @bitCast(clock);
         s.from = clock.ns();
         s.over = 0;
+        mine = s;
         s.enter(.graph);
         @atomicStore(u32, &s.crate, crate, .release);
     }
@@ -55,6 +57,15 @@ pub const Slot = extern struct {
         return crate != idle and crate != sysroot;
     }
 };
+
+/// The slot of the lane on this thread.
+threadlocal var mine: ?*Slot = null;
+
+/// The program is about to end because this thread failed. Without this call, as when a stack overflows, the crates
+/// in flight are tried alone.
+pub fn died() void {
+    if (mine) |s| @atomicStore(u32, &s.over, 2, .release);
+}
 
 const max_lanes = 64;
 const slots_size = max_lanes * @sizeOf(Slot);
@@ -195,16 +206,18 @@ pub const Workers = struct {
     /// What of the journal is read.
     end: u64 = 0,
     crates: usize = 0,
+    /// When the last line of progress was printed.
+    said: u64,
 
     pub fn init(a: A, io: Io, dir: S, stage: @import("names.zig").Stage, seconds: u32, total: usize, w: *Io.Writer) !Workers {
         const cwd = Io.Dir.cwd();
         try cwd.createDirPath(io, dir);
-        return .{ .a = a, .io = io, .dir = dir, .stage = stage, .seconds = seconds, .total = total, .w = w, .started = now(), .journal = try cwd.createFile(io, try path.join(a, &.{ dir, "journal" }), .{ .read = true }) };
+        return .{ .a = a, .io = io, .dir = dir, .stage = stage, .seconds = seconds, .total = total, .w = w, .started = now(), .said = now(), .journal = try cwd.createFile(io, try path.join(a, &.{ dir, "journal" }), .{ .read = true }) };
     }
 
     /// Prints a line each 30 s while the worker is at work. Its caller does not write meanwhile.
     const Progress = struct {
-        p: *const Workers,
+        p: *Workers,
         finished: std.atomic.Value(bool) = .init(false),
         at: u64,
         n: usize,
@@ -212,11 +225,10 @@ pub const Workers = struct {
         const every = 30 * std.time.ns_per_s;
 
         fn run(g: *Progress) void {
-            var last = now();
             while (!g.finished.load(.acquire)) {
                 g.p.io.sleep(.fromMilliseconds(100), .awake) catch return;
-                if (now() - last < every) continue;
-                last = now();
+                if (now() - g.p.said < every) continue;
+                g.p.said = now();
                 g.line() catch return;
             }
         }
@@ -320,15 +332,22 @@ pub fn score(a: A, workers: anytype, src: S, all: []const S, jobs: u32, limit_s:
             return error.LibraryNotScored;
         }
         var flight: std.ArrayList(S) = .empty;
+        var known = false;
         for (&end.slots) |*slot| {
             if (!Slot.isCrate(slot.crate)) continue;
             if (slot.crate > part.len) return error.InvalidSlots;
             const name = part[slot.crate - 1];
             // It ended between its last row and the end of the process.
             if (corpus.contains(name)) continue;
-            if (end.how == .over and slot.over != 0) try convict(a, w, corpus, src, name, slot, limit_s) else try flight.append(a, name);
+            if (end.how == .over and slot.over == 1) {
+                try convict(a, w, corpus, src, name, slot, limit_s);
+            } else if (end.how == .crashed and slot.over == 2) {
+                try convict(a, w, corpus, src, name, slot, null);
+                known = true;
+            } else try flight.append(a, name);
         }
-        if (end.how == .crashed and (width == 1 or flight.items.len == 1)) {
+        if (known) flight.clearRetainingCapacity();
+        if (end.how == .crashed and !known and (width == 1 or flight.items.len == 1)) {
             for (&end.slots) |*slot| if (Slot.isCrate(slot.crate) and !corpus.contains(part[slot.crate - 1])) try convict(a, w, corpus, src, part[slot.crate - 1], slot, null);
             flight.clearRetainingCapacity();
         }

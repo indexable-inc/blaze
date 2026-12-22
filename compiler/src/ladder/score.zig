@@ -99,6 +99,24 @@ pub const Report = struct {
     }
 };
 
+/// The goal: crates with nothing against them.
+fn whole(w: *Io.Writer, roots: *const ledger.Roots, stage: Stage) !void {
+    var scored: usize = 0;
+    var clean: std.EnumArray(Rung, usize) = .initFill(0);
+    var all: usize = 0;
+    for (roots.values()) |*root| {
+        if (root.age != 0) continue;
+        scored += 1;
+        for (rungs) |rung| clean.getPtr(rung).* += @intFromBool(root.clean(rung));
+        all += @intFromBool(passed(root, stage));
+    }
+    try w.print("whole crates of {d} scored:", .{scored});
+    for (rungs) |rung| if (names.covers(stage, rung)) try w.print(" {t} {d}", .{ rung, clean.get(rung) });
+    try w.print(", on all of these {d}", .{all});
+    if (scored != roots.count()) try w.print("; {d} more were whole when last scored", .{roots.count() - scored});
+    try w.writeByte('\n');
+}
+
 const Stage = names.Stage;
 
 /// Nothing is against it on any rung that `stage` measures.
@@ -144,9 +162,10 @@ fn carry(a: A, table: *ledger.Table, since: *const ledger.Table, all: []const S,
         root.age += 1;
         try roots.put(a, name, root);
         if (n == 0) try w.writeAll("skipped:");
-        try w.print(" {s}", .{name});
+        if (n < 300) try w.print(" {s}", .{name});
         n += 1;
     }
+    if (n > 300) try w.print(" and {d} more", .{n - 300});
     if (n != 0) try w.print("\n{d} crates were skipped. They passed when last scored and count as nothing below.\n", .{n});
 }
 
@@ -204,6 +223,7 @@ pub fn run(a: A, io: Io, opts: Options, w: *Io.Writer) !u8 {
         _ = try @import("compare.zig").print(a, w, p, &report.table);
         try w.print("saved {s}; the previous score is {s}\n", .{ file, opts.since orelse old });
     } else try w.print("saved {s}\n", .{file});
+    try whole(w, report.table.getPtrConst(.corpus), stage);
     workers.remove();
     return 0;
 }
@@ -242,6 +262,10 @@ test "rust.session a partial score runs what failed and a tenth of the rest, the
         var out = Io.Writer.Allocating.init(a);
         try carry(a, &next, &since, all.items, &out.writer);
         try t.expect(std.mem.indexOf(u8, out.written(), "\n17 crates were skipped.") != null);
+        out.clearRetainingCapacity();
+        try whole(&out.writer, next.getPtrConst(.corpus), .flow);
+        try t.expect(std.mem.endsWith(u8, out.written(), "; 17 more were whole when last scored\n"));
+        try t.expect(std.mem.startsWith(u8, out.written(), "whole crates of 6 scored: graph 5 lex 5 syntax 5 names 5 bodies 5 flow 4, "));
         try t.expectEqual(23, next.getPtr(.corpus).count());
         var report: Report = .{ .a = a, .table = next };
         try report.summarize(&out.writer, &since);
