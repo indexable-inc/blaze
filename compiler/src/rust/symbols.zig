@@ -26,7 +26,8 @@ const words = blk: {
         "macro_export",                      "macro_use",                  "marker",                             "may_dangle",            "miri",                     "no_core",                             "no_implicit_prelude",         "no_std",                   "non_exhaustive",
         "path",                              "prelude_import",             "recursion_limit",                    "register_tool",         "repr",                     "rust_analyzer",                       "rustc_allow_incoherent_impl", "rustc_builtin_macro",      "rustc_coherence_is_core",
         "rustc_coinductive",                 "rustc_comptime",             "rustc_deny_explicit_impl",           "rustc_diagnostic_item", "rustc_do_not_const_check", "rustc_has_incoherent_inherent_impls", "rustc_intrinsic",             "rustc_macro_transparency", "rustc_paren_sugar",
-        "rustc_skip_during_method_dispatch", "rustc_specialization_trait", "rustc_unsafe_specialization_marker", "rustdoc",               "rustfmt",                  "test",                                "track_caller",                "panic_handler",
+        "rustc_skip_during_method_dispatch", "rustc_specialization_trait", "rustc_unsafe_specialization_marker", "rustdoc",               "rustfmt",                  "test",                                "track_caller",                "stable",                   "unstable",
+        "panic_handler",
     };
 };
 

@@ -200,3 +200,28 @@ pub const Body = struct {
         return self.projections[p.path.start..][0..p.path.len];
     }
 };
+
+/// Works on the parts of a body, so that a pass can ask while it builds them.
+pub fn placeType(ts: ty.Types, locals: []const LocalInfo, projections: []const Projection, p: Place) !ty.Ty {
+    var t = locals[@backingInt(p.local)].ty;
+    for (projections[p.path.start..][0..p.path.len]) |step| t = switch (step) {
+        .deref => switch (ts.get(t)) {
+            inline .ref, .ptr => |x| x.ty,
+            else => return error.InvalidDeref,
+        },
+        .field => |f| f.ty,
+        .index, .constant_index => switch (ts.get(t)) {
+            inline .array, .slice => |x| x.elem,
+            else => return error.InvalidIndexType,
+        },
+        .subslice, .downcast => t,
+    };
+    return t;
+}
+
+pub fn operandType(ts: ty.Types, locals: []const LocalInfo, projections: []const Projection, op: Operand) !ty.Ty {
+    return switch (op) {
+        .constant => |k| k.ty,
+        .copy, .move => |p| placeType(ts, locals, projections, p),
+    };
+}

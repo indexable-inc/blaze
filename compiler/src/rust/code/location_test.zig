@@ -157,9 +157,9 @@ test "rust.code caller location follows direct calls, tracked callers and functi
         try instances.put(a, middle, .{ .id = 1, .signature = sig, .location = true });
         var opts: calls.Options = .{ .instances = &instances, .records = &records, .pool = &pool, .intrinsics = &table };
         const entry: g.Block = .entry;
-        try t.expect(calls.needsLocation(ts, &direct_body, opts, entry));
-        try t.expect(calls.needsLocation(ts, &leaf_body, opts, entry));
-        try t.expect(!calls.needsLocation(ts, &pointer_body, opts, entry));
+        try t.expect(try calls.needsLocation(ts, &direct_body, opts, entry));
+        try t.expect(try calls.needsLocation(ts, &leaf_body, opts, entry));
+        try t.expect(!try calls.needsLocation(ts, &pointer_body, opts, entry));
         try t.expectError(error.GapCallerLocation, lower.lowerWith(a, ts, &direct_body, opts));
         try t.expectError(error.GapLocationShim, lower.lowerWith(a, ts, &pointer_body, opts));
         instances.getPtr(middle).?.address = 2;
@@ -175,7 +175,7 @@ test "rust.code caller location follows direct calls, tracked callers and functi
         const other = try pool.plain(&.{0}, 1);
         try t.expectError(error.DuplicateLocation, pool.locate(definition, other));
         opts.location = true;
-        try t.expect(!calls.needsLocation(ts, &leaf_body, opts, entry));
+        try t.expect(!try calls.needsLocation(ts, &leaf_body, opts, entry));
         _ = try module.addFunction(a, try lower.lowerWith(a, ts, &leaf_body, opts));
         _ = try module.addFunction(a, try lower.lowerWith(a, ts, &middle_body, opts));
         _ = try module.addFunction(a, try calls.shim(a, ts, instances.get(middle).?, definition, opts));

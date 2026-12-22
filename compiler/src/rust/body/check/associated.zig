@@ -191,7 +191,20 @@ fn boundTraits(c: anytype, env: T, base: T, buf: []u8) ![]const Def {
     return set.keys();
 }
 
-pub fn probe(c: anytype, s: anytype, at: Expr, name: ids.Symbol, base: T, receiver: ?T, from: enum { all, own }, hidden: *bool) !?Candidate {
+/// What a search passed over.
+pub const Miss = struct {
+    private: bool = false,
+    gated: bool = false,
+    /// Accept a gated item: a search that found nothing else runs again so.
+    open: bool = false,
+
+    pub fn retry(m: *Miss) bool {
+        defer m.open = true;
+        return m.gated and !m.open;
+    }
+};
+
+pub fn probe(c: anytype, s: anytype, at: Expr, name: ids.Symbol, base: T, receiver: ?T, from: enum { all, own }, miss: *Miss) !?Candidate {
     const target = receiver orelse base;
     const kind = c.ts.get(base);
     if (comptime @hasField(@TypeOf(c.q.*), "db")) {
@@ -236,10 +249,15 @@ pub fn probe(c: anytype, s: anytype, at: Expr, name: ids.Symbol, base: T, receiv
                 if (try attempt(c, s, at, target, candidate, receiver != null, false) == null) continue;
                 if (!is_trait) {
                     if (!try @import("../visibility.zig").visible(c.q, item, c.b.owner)) {
-                        hidden.* = true;
+                        miss.private = true;
                         continue;
                     }
                 }
+                // Std may add a method that a crate's own trait already has.
+                if (comptime @hasDecl(@TypeOf(c.q.*), "gated")) if (!miss.open and c.q.gated(c.b.owner, item)) {
+                    miss.gated = true;
+                    continue;
+                };
                 if (chosen) |other| if (other.item != item) return c.fault(at, .ambiguous_method, target, .err);
                 chosen = candidate;
             }
@@ -490,9 +508,11 @@ fn lookup(c: anytype, e: Expr, p: *const hir.Path, name: ids.Symbol) anyerror!T 
     }
     if (comptime @hasField(@TypeOf(c.q.*), "db")) if (!c.q.db.indexed) return error.MissingImplIndex;
     var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try calls.environment(c));
-    var hidden = false;
-    const candidate = try probe(c, &s, e, name, base, null, .all, &hidden) orelse {
-        if (hidden) return error.PrivateAssociatedValue;
+    var miss: Miss = .{};
+    const candidate = while (true) {
+        if (try probe(c, &s, e, name, base, null, .all, &miss)) |found| break found;
+        if (miss.retry()) continue;
+        if (miss.private) return error.PrivateAssociatedValue;
         return c.fault(e, .no_method, base, .err);
     };
     const m = try attempt(c, &s, e, base, candidate, false, true) orelse return error.AssociatedProbeChanged;
@@ -568,6 +588,9 @@ test "rust.body method forwarding through fields" {
     const glob = "struct M; mod m{pub trait B{fn b(&self){}} pub trait C{fn c(&self){}} impl B for super::M{} impl C for super::M{} pub mod p{pub use super::B as _; pub use super::C as _;}} ";
     const rhs = "struct M; trait E<R:?S=Self>{fn e(&self,r:&R);} impl E for M{fn e(&self,r:&M){}} impl E<u8> for M{fn e(&self,r:&u8){}} trait R<X>{fn r(&self)->&X;} impl R<M> for M{fn r(&self)->&M{self}} impl R<u8> for M{fn r(&self)->&u8{loop{}}} ";
     const kind = "#[lang=\"discriminant_kind\"] trait K{type Q;} fn a<X>(x:&X)-><X as K>::Q{loop{}} ";
+    const special = "trait A{type X;fn n(&self)->Self::X;} impl<T> A for T{type X=u16; default fn n(&self)->u16{0}} impl A for u8{fn n(&self)->u16{1}} ";
+    const both = "struct M; impl M{fn s(&self)->u8{0} fn m(&mut self)->u8{0}} impl<X> [X]{fn s(&self)->u8{0}} impl<X,const N:usize> [X;N]{fn a(&self)->u8{0}} impl u8{fn v(self)->u8{0}} " ++
+        "trait T{fn s(&self)->u16{1} fn m(&self)->u16{1} fn a(&self)->u16{1} fn v(&self)->u16{1}} impl T for M{} impl T for [u8]{} impl T for [u8;3]{} impl T for u8{} ";
     var noise: std.ArrayList(u8) = .empty;
     defer noise.deinit(t.allocator);
     for (0..99) |i| try noise.print(t.allocator, "trait N{d}{{fn hit(&self);}} impl N{d} for Y{{fn hit(&self){{}}}} ", .{ i, i });
@@ -576,6 +599,18 @@ test "rust.body method forwarding through fields" {
     const cases = [_]struct { []const u8, ?@import("../typed.zig").Code }{
         .{ single, null },
         .{ noise.items, null },
+        .{ special ++ "fn g(x:&u8)->u16{x.n()}", null },
+        .{ special ++ "fn g(x:&u8)->u8{x.n()}", .mismatched_types },
+        .{ special ++ "fn g(x:&u8,y:<u8 as A>::X)->u16{y}", null },
+        .{ special ++ "fn g<T>(x:T)->u16{x.n()}", null },
+        .{ special ++ "impl A for u32{type X=u8; fn n(&self)->u8{0}} fn g(x:u32)->u16{x.n()}", .mismatched_types },
+        .{ both ++ "fn g(x:&M)->u8{x.s()}", null },
+        .{ both ++ "fn g(x:&&M)->u8{x.s()}", null },
+        .{ both ++ "fn g(x:&mut M)->u8{x.m()}", null },
+        .{ both ++ "fn g(x:&[u8])->u8{x.s()}", null },
+        .{ both ++ "fn g(x:&[u8;3])->u8{x.m()}", .mismatched_types },
+        .{ both ++ "fn g(x:&[u8;3])->u8{x.a()}", null },
+        .{ both ++ "fn g(x:&u8)->u16{x.v()}", null },
         .{ "trait A{fn pick(self);} impl<T> A for T{fn pick(self){}} fn g<T>(x:T){x.pick()}", null },
         .{ "trait A{fn pick(self);} impl A for u8{fn pick(self){}} fn g<T>(x:T){x.pick()}", .no_method },
         .{ "struct P;impl P{fn read(&self)->u8{0}} trait A{type X;} fn g<T:A<X=P>>(x:&T::X)->u8{x.read()}", null },
@@ -687,4 +722,29 @@ test "rust.body method forwarding through fields" {
         }
     }
     try t.expect(!failed);
+}
+
+test "rust.body method search leaves a gated item for last" {
+    const std = @import("std");
+    const across = @import("../../types/solve/source_test.zig").across;
+    const dep = "#[lang=\"sized\"] pub trait Z{} #[stable(feature=\"s\",since=\"1\")] pub struct M; #[unstable(feature=\"gate\",issue=\"none\")] impl M{pub fn a(&self)->u8{0} pub fn u(&self)->u8{0} #[stable(feature=\"s\",since=\"1\")] pub fn s(&self)->u8{0}} " ++
+        "pub trait S{#[unstable(feature=\"gate\",issue=\"none\")] fn b(&self)->u8{2}} impl S for M{}";
+    const mine = " use dep::{M,S}; trait T{fn a(&self)->u16;fn b(&self)->u16;fn s(&self)->u16;} impl T for M{fn a(&self)->u16{1} fn b(&self)->u16{1} fn s(&self)->u16{1}} trait W{fn u(self)->u16;} impl W for &&M{fn u(self)->u16{1}}";
+    const cases = [_]struct { []const u8, ?@import("../typed.zig").Code }{
+        .{ "fn g(x:&M)->u16{x.a()}", null },
+        .{ "fn g(x:&M)->u16{x.b()}", null },
+        .{ "fn g(x:&M)->u16{x.u()}", null },
+        .{ "fn g(x:&M)->u16{M::a(x)}", null },
+        .{ "fn g(x:&M)->u8{x.s()}", null },
+        .{ "fn g(x:&M)->u8{x.a()}", .mismatched_types },
+        .{ "fn g(x:&M)->u8{M::u(x)}", null },
+        .{ "#![feature(other, gate)] fn g(x:&M)->u8{x.a()}", null },
+        .{ "#![feature(gate)] fn g(x:&M){x.b();}", .ambiguous_method },
+    };
+    for (cases) |case| {
+        const source = try std.mem.concat(std.testing.allocator, u8, &.{ case[0], mine });
+        defer std.testing.allocator.free(source);
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        try std.testing.expectEqual(case[1], try across(dep, source));
+    }
 }
