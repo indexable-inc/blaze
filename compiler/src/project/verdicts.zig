@@ -118,7 +118,8 @@ fn content(c: *const Crate) Key {
         const t = source.tokens;
         h.update(std.mem.asBytes(&@as(u64, t.tags.len)));
         h.update(std.mem.sliceAsBytes(t.tags));
-        for (t.text) |symbol| {
+        for (0..t.text.len()) |i| {
+            const symbol = t.text.at(i);
             if (symbol == .empty) continue;
             const text = c.symbols.get(symbol);
             h.update(std.mem.asBytes(&@as(u64, text.len)));

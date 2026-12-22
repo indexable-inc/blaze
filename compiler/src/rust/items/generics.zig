@@ -267,7 +267,7 @@ fn Uses(comptime Q: type) type {
         small: [8]struct { name: ids.Symbol, value: Use } = undefined,
         len: usize = 0,
         spill: IdMap(ids.Symbol, Use) = .empty,
-        text: []const ids.Symbol = undefined,
+        text: @import("../syntax/tokens.zig").Tokens.Words = undefined,
         t: *const tree.Tree = undefined,
 
         fn get(self: *Self, name: ids.Symbol) ?*Use {
@@ -277,10 +277,10 @@ fn Uses(comptime Q: type) type {
 
         fn mark(self: *Self, tok: tree.Token, pos: Position) void {
             if (pos == .header) {
-                if (self.text[@backingInt(tok)] == @import("../symbols.zig").known("'_")) self.elided +|= 1;
+                if (self.text.at(@backingInt(tok)) == @import("../symbols.zig").known("'_")) self.elided +|= 1;
                 return;
             }
-            const value = self.get(self.text[@backingInt(tok)]) orelse return;
+            const value = self.get(self.text.at(@backingInt(tok))) orelse return;
             switch (pos) {
                 .input => value.input = true,
                 .output => value.output = true,

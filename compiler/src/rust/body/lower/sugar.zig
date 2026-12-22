@@ -174,7 +174,7 @@ pub fn coroutine(b: anytype, i: I, x: @FieldType(t.Node, "block")) Error!E {
 pub fn literal(a: A, symbols: *Symbols, src: *const defs.Source, tok: t.Token) Error!h.Lit {
     const lexer = @import("../../syntax/lexer.zig");
     const tag = src.tokens.tags[@backingInt(tok)];
-    const sym = src.tokens.text[@backingInt(tok)];
+    const sym = src.tokens.text.at(@backingInt(tok));
     const raw = symbols.get(sym);
     switch (tag) {
         .kw_true, .kw_false => return .{ .bool = tag == .kw_true },

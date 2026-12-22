@@ -19,6 +19,7 @@ const std = @import("std");
 const dense = @import("dense.zig");
 const builtin = @import("builtin");
 const publication = @import("publication.zig");
+const Growing = @import("growing_file.zig").Growing;
 const Io = std.Io;
 const A = std.mem.Allocator;
 
@@ -67,7 +68,7 @@ fn numbers(comptime Errors: type) []const ErrorNumber {
 pub fn Writer(comptime Above: type, comptime Errors: type, comptime layer: comptime_int) type {
     return struct {
         const W = @This();
-        pub const Error = A.Error || error{
+        pub const Error = A.Error || Growing.Error || error{
             /// A pointer to a `pointed` field was met before the value around it.
             ImageOrder,
             /// A value holds an error that `Errors` does not have. `strange` says which.
@@ -83,7 +84,7 @@ pub fn Writer(comptime Above: type, comptime Errors: type, comptime layer: compt
         above: Above,
         /// The mapped image of the layer below.
         below: []const u8 = &.{},
-        bytes: std.ArrayListAligned(u8, .fromByteUnits(page)) = .empty,
+        file: Growing,
         seen: std.AutoHashMapUnmanaged(Origin, usize) = .empty,
         tasks: std.ArrayList(Task) = .empty,
         allocators: std.ArrayList(u64) = .empty,
@@ -104,14 +105,12 @@ pub fn Writer(comptime Above: type, comptime Errors: type, comptime layer: compt
 
         /// Room for `n` bytes, which are zeros.
         pub fn room(w: *W, n: usize, alignment: usize) Error!usize {
-            const at = std.mem.alignForward(usize, w.bytes.items.len, alignment);
-            try w.bytes.appendNTimes(w.a, 0, at + n - w.bytes.items.len);
-            return at;
+            return w.file.add(n, alignment);
         }
 
         /// Valid until something is added.
         pub fn view(w: *W, comptime T: type, at: usize) *T {
-            return @ptrCast(@alignCast(w.bytes.items[at..][0..@sizeOf(T)]));
+            return @ptrCast(@alignCast(w.file.bytes()[at..][0..@sizeOf(T)]));
         }
 
         pub fn point(w: *W, at: usize, to: usize) void {
@@ -143,12 +142,9 @@ pub fn Writer(comptime Above: type, comptime Errors: type, comptime layer: compt
                 if (slot.found_existing) return slot.value_ptr.*;
                 break :blk slot.value_ptr;
             } else null;
-            const at = std.mem.alignForward(usize, w.bytes.items.len, @alignOf(T));
+            const at = try w.room(n, @alignOf(T));
             if (slot) |s| s.* = at;
-            const have = w.bytes.items.len;
-            try w.bytes.ensureUnusedCapacity(w.a, at - have + n);
-            w.bytes.appendNTimesAssumeCapacity(0, at - have);
-            w.bytes.appendSliceAssumeCapacity(@as([*]const u8, @ptrCast(items.ptr))[0..n]);
+            @memcpy(w.file.bytes()[at..], @as([*]const u8, @ptrCast(items.ptr))[0..n]);
             if (comptime container(T, "pointed")) for (items, 0..) |*x, i| inline for (T.pointed) |name| {
                 const F = @FieldType(T, name);
                 const inner = try w.seen.getOrPut(w.a, .{ .address = @intFromPtr(&@field(x, name)), .len = 1, .type = identity(F) });
@@ -268,7 +264,7 @@ pub fn Writer(comptime Above: type, comptime Errors: type, comptime layer: compt
             std.debug.assert(n == old.capacity());
             const start = try w.room(@sizeOf(Head) + n, @alignOf(Head));
             const metadata = start + @sizeOf(Head);
-            @memcpy(w.bytes.items[metadata..][0..n], @as([*]const u8, @ptrCast(from))[0..n]);
+            @memcpy(w.file.bytes()[metadata..][0..n], @as([*]const u8, @ptrCast(from))[0..n]);
             const keys = try w.column(K, head.keys[0..n], from);
             const values = try w.column(V, head.values[0..n], from);
             w.view(Head, start).capacity = n;
@@ -304,32 +300,31 @@ pub fn Writer(comptime Above: type, comptime Errors: type, comptime layer: compt
                 const F = @TypeOf(old[0]);
                 if (@sizeOf(F) == 0) continue;
                 const here = start + (@intFromPtr(layout.slice().items(field).ptr) - page);
-                @memcpy(w.bytes.items[here..][0 .. n * @sizeOf(F)], std.mem.sliceAsBytes(old));
+                @memcpy(w.file.bytes()[here..][0 .. n * @sizeOf(F)], std.mem.sliceAsBytes(old));
                 try w.later(F, here, n);
             }
             w.view(T, at).* = layout;
             w.point(at + @offsetOf(T, "bytes"), start);
         }
 
-        /// Everything that `root` reaches, as the bytes of a file. Nothing may change it meanwhile.
-        pub fn image(w: *W, key: Key, comptime T: type, root: *const T, expected: usize) Error![]align(page) const u8 {
-            const a = w.a;
-            try w.bytes.ensureTotalCapacityPrecise(a, expected);
+        /// Everything that `root` reaches. Nothing may change it meanwhile. Returns the sum.
+        pub fn image(w: *W, key: Key, comptime T: type, root: *const T) Error!u64 {
             // Empty slices point to the page after the header, which so exists.
             _ = try w.room(page, page);
             const at = try w.place(T, root[0..1]);
             while (w.tasks.pop()) |task| for (0..task.count) |i| try task.fix(w, task.at + i * task.stride);
             const list = try w.room(w.allocators.items.len * 8, 8);
-            @memcpy(w.bytes.items[list..], dense.bytes(w.allocators.items));
+            @memcpy(w.file.bytes()[list..], dense.bytes(w.allocators.items));
             const errors = try w.room(w.errors.items.len * 8, 8);
-            @memcpy(w.bytes.items[errors..], dense.bytes(w.errors.items));
+            @memcpy(w.file.bytes()[errors..], dense.bytes(w.errors.items));
             const own = try w.room(numbers(Errors).len * @sizeOf(ErrorNumber), 8);
-            @memcpy(w.bytes.items[own..], dense.bytes(numbers(Errors)));
+            @memcpy(w.file.bytes()[own..], dense.bytes(numbers(Errors)));
             // Whole pages, so that reading past the last object cannot leave the file.
             _ = try w.room(0, page);
-            w.view(Header, 0).* = .{ .key = key, .len = w.bytes.items.len, .root = at, .allocators = list, .allocators_len = w.allocators.items.len, .errors = errors, .errors_len = w.errors.items.len, .numbers = own };
-            w.view(Header, 0).sum = sum(w.bytes.items);
-            return w.bytes.items;
+            w.view(Header, 0).* = .{ .key = key, .len = w.file.len, .root = at, .allocators = list, .allocators_len = w.allocators.items.len, .errors = errors, .errors_len = w.errors.items.len, .numbers = own };
+            const right = sum(w.file.bytes());
+            w.view(Header, 0).sum = right;
+            return right;
         }
     };
 }
@@ -521,23 +516,24 @@ pub fn Image(comptime T: type, comptime Errors: type, comptime layer: comptime_i
         }
 
         /// A reader sees the old file or the whole new one, whatever ends this process. Returns the size.
+        /// `expected` is the size, if known.
         pub fn save(above: anytype, strange: *?anyerror, below: []const u8, a: A, io: Io, dir: Io.Dir, name: []const u8, key: Key, root: *const T, expected: usize) !usize {
             var arena = std.heap.ArenaAllocator.init(a);
             defer arena.deinit();
-            var w: Writer(@TypeOf(above), Errors, layer) = .{ .a = arena.allocator(), .above = above, .below = below };
-            const bytes = w.image(key, T, root, expected) catch |err| {
+            var w: Writer(@TypeOf(above), Errors, layer) = .{ .a = arena.allocator(), .above = above, .below = below, .file = try .init(io, dir, name, expected) };
+            defer w.file.deinit();
+            const own = w.image(key, T, root) catch |err| {
                 strange.* = w.strange;
                 return err;
             };
             // A power cut cannot leave the name without the bytes, so the seal below stays true.
-            try publication.write(io, dir, name, &.{bytes}, .{ .kind = .private, .sync = .file });
+            try w.file.publish();
             const file = try dir.openFile(io, name, .{});
             defer file.close(io);
             // Another build may have replaced it since. That image is checked by whoever opens it.
             var head: Header = undefined;
-            const own = @as(*const Header, @ptrCast(bytes.ptr)).sum;
             if (try file.readPositionalAll(io, std.mem.asBytes(&head), 0) == @sizeOf(Header) and head.sum == own) try seal(io, dir, name, file, own);
-            return bytes.len;
+            return w.file.len;
         }
     };
 }
@@ -627,8 +623,8 @@ test "store.heap_image a mapped copy equals the original and can grow" {
     }
 }
 
-/// The system as a process sees it that ends at its write or rename number `left`: a write is torn, and nothing after it
-/// happens, not even the removal of a temporary file.
+/// The system as a process sees it that ends at its step number `left`, where a file is made, grows, is written or gets
+/// its name: a write is torn, and nothing after it happens, not even the removal of a temporary file.
 const Ending = struct {
     var left: usize = 0;
     var under: Io = undefined;
@@ -641,6 +637,7 @@ const Ending = struct {
         table.operate = operate;
         table.dirCreateFileAtomic = create;
         table.dirRename = rename;
+        table.fileSetLength = grow;
         table.dirDeleteFile = delete;
         return .{ .userdata = real.userdata, .vtable = &table };
     }
@@ -667,6 +664,10 @@ const Ending = struct {
         return if (over()) error.NoSpaceLeft else under.vtable.dirCreateFileAtomic(data, dir, path, o);
     }
 
+    fn grow(data: ?*anyopaque, file: Io.File, n: u64) Io.File.SetLengthError!void {
+        return if (over()) error.InputOutput else under.vtable.fileSetLength(data, file, n);
+    }
+
     fn rename(data: ?*anyopaque, from: Io.Dir, old: []const u8, to: Io.Dir, new: []const u8) Io.Dir.RenameError!void {
         return if (over()) error.NoSpaceLeft else under.vtable.dirRename(data, from, old, to, new);
     }
@@ -683,7 +684,8 @@ test "store.heap_image a process that ends while it writes leaves the old image 
     const It = Image(Root, error{ One, Two }, 0);
     var strange: ?anyerror = null;
     const key: Key = @splat(1);
-    const words: [100]u32 = @splat(3);
+    // The file grows while it is written.
+    const words: [100_000]u32 = @splat(3);
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -699,7 +701,7 @@ test "store.heap_image a process that ends while it writes leaves the old image 
             {
                 const root: Root = .{ .n = 2, .part = &words };
                 _ = It.save({}, &strange, &.{}, t.allocator, Ending.io(t.io, steps), tmp.dir, "i", key, &root, 0) catch |err| {
-                    try t.expectEqual(error.NoSpaceLeft, err);
+                    try t.expect(err == error.NoSpaceLeft or err == error.InputOutput);
                     ended = true;
                 };
             }
@@ -718,8 +720,8 @@ test "store.heap_image a process that ends while it writes leaves the old image 
             defer last.close();
             try t.expectEqual(3, last.root.n);
             if (!ended) {
-                // Two files, each created, written and renamed.
-                try t.expect(found and steps >= 6);
+                // The image is made, grows twice, is cut and renamed. The seal is made, written and renamed.
+                try t.expect(found and steps >= 8);
                 break;
             }
         } else return error.NeverEnds;

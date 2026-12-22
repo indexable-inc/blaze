@@ -19,7 +19,6 @@ const expansion = @import("expansion.zig");
 const b = @import("bridge.zig");
 const proc = @import("../names/proc.zig");
 const tt = @import("../names/tt.zig");
-const lineStarts = @import("../names/builtin/input.zig").lineStarts;
 const ids = @import("../ids.zig");
 const Crate = @import("../names/crate.zig").Crate;
 const Env = @import("../package/model.zig").Env;
@@ -215,7 +214,6 @@ const Run = struct {
     env: []const Env,
     pending: std.ArrayList(Work) = .empty,
     grants: [2]?Grant = @splat(null),
-    cursor: Cursor = .{},
 
     fn failed(r: *Run, call: usize, err: anyerror, detail: S) !void {
         if (err == error.OutOfMemory or err == error.Canceled) return err;
@@ -439,7 +437,7 @@ const Run = struct {
     fn tokens(r: *Run, w: *const Work, e: batch.Expansion) !Tokens {
         const site = w.origins[@backingInt(call_site) - 1];
         var out = try expansion.tokens(r.c.a, r.c.symbols, e.frame, try expansion.allOrigins(r.a, w.origins, e.derived), site);
-        const from = out.origin.?;
+        const from = out.origin.loose;
         for (from, out.tags) |o, tag| {
             if (o.context == unnamed and (tt.ident(tag) or tag == .lifetime)) return error.UnsupportedDefinitionSite;
         }
@@ -448,7 +446,7 @@ const Run = struct {
         for (origins) |*o| if (o.context == unnamed) {
             o.context = site.context;
         };
-        out.origin = origins;
+        out.origin = .{ .loose = origins };
         return out;
     }
 
@@ -473,7 +471,6 @@ const Run = struct {
         const at = r.calls[w.call].at;
         const call = try r.c.find(at, null) orelse return error.MacroCallWithoutPlace;
         const list = try r.a.alloc(Location, w.origins.len);
-        const cursor = &r.cursor;
         const number = r.numbered(at);
         for (list, w.origins, w.until, 1..) |*loc, o, until, own| {
             const spot = (if (own > 3 and o.context == .root) try r.c.find(.{ .buffer = o.span.buffer, .node = .none }, o.span.token) else null) orelse call;
@@ -481,72 +478,17 @@ const Run = struct {
             if (until != own) {
                 const last = w.origins[until - 1];
                 if (last.context == .root) if (try r.c.find(.{ .buffer = last.span.buffer, .node = .none }, last.span.token)) |close| {
-                    if (close.bytes.ptr == spot.bytes.ptr and close.offset >= spot.offset) end = close.offset + @max(1, close.len);
+                    if (close.text == spot.text and close.offset >= spot.offset) end = close.offset + @max(1, close.len);
                 };
             }
-            end = @min(end, spot.bytes.len);
-            try cursor.move(r.a, spot.bytes, spot.offset);
+            end = @min(end, spot.text.len);
+            const stands = spot.text.place(spot.offset);
             const context: u32 = if (own <= host.server.mixed_context) @intCast(own) else if (o.context == .root) 0 else try std.math.add(u32, host.server.mixed_context, @backingInt(o.context));
-            loc.* = .{ .context = context, .call = if (own <= host.server.mixed_context) number else 0, .file = spot.file, .local = spot.file, .start = spot.offset, .end = end, .line = cursor.line, .column = cursor.column, .parent = null, .source = @fromBackingInt(@as(u32, @intCast(own))), .text = spot.bytes[spot.offset..end], .variable = if (w.variables.len != 0) w.variables[own - 1] else 0 };
+            loc.* = .{ .context = context, .call = if (own <= host.server.mixed_context) number else 0, .file = spot.file, .local = spot.file, .start = spot.offset, .end = end, .line = stands.line, .column = stands.column, .parent = null, .source = @fromBackingInt(@as(u32, @intCast(own))), .text = spot.text.bytes.?[spot.offset..end], .variable = if (w.variables.len != 0) w.variables[own - 1] else 0 };
         }
         return list;
     }
 };
-
-/// Lines and columns from 1; columns count characters. Spans are nearly in order, so most columns are
-/// counted on from the one before. A step to another line costs a search and that line, never the file:
-/// a file can have thousands of calls.
-const Cursor = struct {
-    /// Where each line of a file starts, by the file's first byte.
-    files: std.AutoHashMapUnmanaged([*]const u8, []const u32) = .empty,
-    bytes: S = "",
-    starts: []const u32 = &.{0},
-    at: usize = 0,
-    line: usize = 1,
-    column: u64 = 1,
-
-    fn move(self: *Cursor, a: A, bytes: S, offset: usize) !void {
-        if (bytes.ptr != self.bytes.ptr or bytes.len != self.bytes.len) {
-            const slot = try self.files.getOrPut(a, bytes.ptr);
-            if (!slot.found_existing) {
-                errdefer _ = self.files.remove(bytes.ptr);
-                slot.value_ptr.* = try lineStarts(a, bytes);
-            }
-            self.* = .{ .files = self.files, .bytes = bytes, .starts = slot.value_ptr.* };
-        }
-        if (offset < self.at or (self.line < self.starts.len and offset >= self.starts[self.line])) {
-            self.line = std.sort.upperBound(u32, self.starts, offset, struct {
-                fn order(want: usize, start: u32) std.math.Order {
-                    return std.math.order(want, start);
-                }
-            }.order);
-            self.at = self.starts[self.line - 1];
-            self.column = 1;
-        }
-        for (bytes[self.at..offset]) |ch| self.column += @intFromBool(ch & 0xc0 != 0x80);
-        self.at = offset;
-    }
-};
-
-test "rust.host a cursor gives the line and column of any offset in any order" {
-    const t = std.testing;
-    var arena = std.heap.ArenaAllocator.init(t.allocator);
-    defer arena.deinit();
-    const files = [_]S{ "a\nb\u{e9}c\n\n\u{1f600}d", "\n\nx", "" };
-    var cursor: Cursor = .{};
-    // Forward, backward and from file to file.
-    for (0..2) |back| for (0..16) |n| for (files) |bytes| {
-        const offset = if (back == 0) n else 15 - n;
-        if (offset > bytes.len) continue;
-        try cursor.move(arena.allocator(), bytes, offset);
-        const before = bytes[0..offset];
-        const start = if (std.mem.lastIndexOfScalar(u8, before, '\n')) |i| i + 1 else 0;
-        var column: u64 = 1;
-        for (before[start..]) |ch| column += @intFromBool(ch & 0xc0 != 0x80);
-        try t.expectEqual(1 + std.mem.count(u8, before, "\n"), cursor.line);
-        try t.expectEqual(column, cursor.column);
-    };
-}
 
 /// Numbers the spans of one call from 1, in the order they are added.
 const Spans = struct {
@@ -571,11 +513,11 @@ const Spans = struct {
         for (spans, input.first..) |*span, i| {
             bytes += v.word(@intCast(i)).len;
             span.* = .{ .token = try s.add(v.origin(@intCast(i))) };
-            if (v.mate[i] > i) span.entire = try s.add(v.origin(@intCast(i)));
+            if (v.mate(@intCast(i)) > i) span.entire = try s.add(v.origin(@intCast(i)));
         }
         for (spans, input.first..) |span, i| if (span.entire) |entire| {
-            if (v.mate[i] >= input.last) return error.InvalidMacroRange;
-            s.until.items[@backingInt(entire) - 1] = @backingInt(spans[v.mate[i] - input.first].token);
+            if (v.mate(@intCast(i)) >= input.last) return error.InvalidMacroRange;
+            s.until.items[@backingInt(entire) - 1] = @backingInt(spans[v.mate(@intCast(i)) - input.first].token);
         };
         return expansion.input(try s.a.alloc(u8, 64 + 128 * spans.len + 8 * bytes), v, input.first, spans);
     }
