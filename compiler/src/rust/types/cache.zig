@@ -9,7 +9,7 @@ const parking = std.Io.Threaded.global_single_threaded.io();
 
 pub const Topic = enum { generics, identity, param, predicates, superPredicates, itemBounds, typeOf, signature, callable, coroutine, adt, trait, impl, closures, scalar };
 pub const Step = struct { def: Def, topic: Topic };
-pub const Fault = struct { def: Def, reason: []const u8, path: []const Step = &.{} };
+pub const Fault = struct { def: Def, state: @import("../state.zig").State, reason: []const u8, path: []const Step = &.{} };
 
 const State = std.atomic.Value(u32);
 const vacant = 0;
@@ -109,7 +109,7 @@ pub const Table = struct {
                     if (cursor == q.lane) break;
                 }
                 try path.append(q.a, edge.target);
-                try q.faults.append(q.a, .{ .def = edge.target.def, .reason = "item query cycle", .path = path.items });
+                try q.faults.append(q.a, .{ .def = edge.target.def, .state = .wrong, .reason = "item query cycle", .path = path.items });
                 return error.Cycle;
             }
         }

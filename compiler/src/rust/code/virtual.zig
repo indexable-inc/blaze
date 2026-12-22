@@ -19,6 +19,9 @@ pub const Method = struct {
     signature: ty.Sig,
     /// The declaration is `#[track_caller]`, so every implementation is `Instance.location` and its slot takes the argument.
     location: bool = false,
+    /// `self` is the object itself, as in `FnOnce::call_once`. `signature` and every entry take a pointer
+    /// to it instead, and the entry moves the value out.
+    owned: bool = false,
 };
 pub const Table = struct { offset: u32, entries: []const ty.Ty, key: Key };
 pub const Registry = struct {
@@ -43,7 +46,7 @@ pub const Registry = struct {
         defer a.free(ids);
         for (entries, slots, ids) |item, slot, *id| {
             const instance = instances.get(item) orelse return error.GapInstance;
-            if (instance.id >= module.functions.items.len or ts.tag(item) != .fn_def or ts.tag(instance.signature) != .sig) return error.InvalidVtable;
+            if (instance.symbol != null or instance.id >= module.functions.items.len or ts.tag(item) != .fn_def or ts.tag(instance.signature) != .sig) return error.InvalidVtable;
             const sig = ts.get(instance.signature).sig;
             const types = ts.items(sig.tys);
             for (types) |arg| if (arg.sort != .ty) return error.InvalidVtableSignature;
@@ -87,19 +90,31 @@ pub fn method(reg: ?*const Registry, item: ty.Ty) !?Method {
 
 pub fn target(c: *lower.Context, m: Method, args: []const g.Operand) !ssa.ValueId {
     if (args.len == 0 or m.index > std.math.maxInt(u30)) return error.InvalidVtableSlot;
-    const receiver = try slices.source(c, args[0]);
-    if (try places.pointee(c.ts, receiver.t) != m.interface) return error.InvalidVtableReceiver;
     const b = c.b;
-    const entry = try b.add((try receiver.readPair(c)).hi, try b.constU64(m.index * 4));
+    const entry = try b.add((try receiver(c, m, args[0])).hi, try b.constU64(m.index * 4));
     const offset = try b.load32(entry, 0);
     const delta = try (lower.Integer{ .bits = 32, .signed = true }).extend(b, offset);
     return b.add(entry, delta);
+}
+
+/// The address of the object and its vtable.
+pub fn receiver(c: *lower.Context, m: Method, op: g.Operand) !lower.Pair {
+    if (m.owned) {
+        if (op == .constant) return error.InvalidVtableReceiver;
+        const s = try c.slot(if (op == .copy) op.copy else op.move);
+        if (s.t != m.interface) return error.InvalidVtableReceiver;
+        return .{ .lo = try s.address(c), .hi = try s.length(c) };
+    }
+    const src = try slices.source(c, op);
+    if (try places.pointee(c.ts, src.t) != m.interface) return error.InvalidVtableReceiver;
+    return src.readPair(c);
 }
 
 pub const Loaded = struct {
     registry: ?*const Registry,
     addresses: IdMap(u32, mem.Pointer) = .empty,
     tables: IdMap(u32, Table) = .empty,
+    const Entry = struct { item: ty.Ty, receiver: eval.Slot };
     pub fn deinit(self: *Loaded, a: A) void {
         self.addresses.deinit(a);
         self.tables.deinit(a);
@@ -115,15 +130,25 @@ pub const Loaded = struct {
         }
         return entry.value_ptr.*;
     }
-    pub fn resolve(self: *Loaded, frame: *eval.Frame, m: Method, args: []const g.Operand) !struct { item: ty.Ty, receiver: eval.Slot } {
+    pub fn resolve(self: *Loaded, frame: *eval.Frame, m: Method, args: []const g.Operand) !Entry {
         if (args.len == 0) return error.InvalidVtableReceiver;
+        if (m.owned) {
+            if (args[0] == .constant) return error.InvalidVtableReceiver;
+            const object = try frame.place(if (args[0] == .copy) args[0].copy else args[0].move);
+            if (object.t != m.interface) return error.InvalidVtableReceiver;
+            return self.select(m, object.address, object.vtable orelse return error.InvalidVtable);
+        }
         const src = try frame.pointerOperand(args[0]);
         if (try places.pointee(frame.ts, src.t) != m.interface) return error.InvalidVtableReceiver;
         const ptr = try frame.mem.readPointer(src.address, 8);
         const meta = try frame.mem.readPointer(try frame.mem.offset(src.address, 8), 8);
+        const found = try self.select(m, ptr, meta);
+        try frame.consume(args[0], src);
+        return found;
+    }
+    fn select(self: *Loaded, m: Method, ptr: mem.Pointer, meta: mem.Pointer) !Entry {
         const t = self.tables.get(meta.id) orelse return error.InvalidVtable;
         if (meta.offset != 0 or t.key.interface != m.interface or m.index >= t.entries.len) return error.InvalidVtableSlot;
-        try frame.consume(args[0], src);
         return .{ .item = t.entries[m.index], .receiver = .{ .address = ptr, .t = t.key.source } };
     }
 };

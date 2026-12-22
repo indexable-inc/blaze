@@ -201,9 +201,9 @@ test "native IPRA keeps loop values across BL without spills and excludes a writ
         try leaf.ret(if (writes_x9) try leaf.param(0) else try leaf.constU64(3));
         _ = try module.addFunction(a, try leaf.finish());
 
-        var image = try compileModule(a, &module, .native);
+        var image = try compileModule(a, &module, .native, .native());
         defer image.deinit(a);
-        var full = try @import("../module.zig").compileFullAbi(a, &module, .native);
+        var full = try @import("../module.zig").compileFullAbi(a, &module, .native, .native());
         defer full.deinit(a);
         const target = image.fn_byte_offsets.items[1] / 4;
         const words = image.words.items[0..target];
@@ -226,7 +226,7 @@ test "native IPRA keeps loop values across BL without spills and excludes a writ
             var rodata: std.ArrayListUnmanaged(types.RodataPatch) = .empty;
             var globals: std.ArrayListUnmanaged(types.GlobalPatch) = .empty;
             var externs: std.ArrayListUnmanaged(types.ExternPatch) = .empty;
-            const frame = try @import("../function.zig").compileFunction(tmp, tmp, tmp, &module.functions.items[0], .native, &.{ 0, helper_mask }, &code, &calls, &addresses, &rodata, &globals, &externs);
+            const frame = try @import("../function.zig").compileFunction(tmp, tmp, tmp, &module.functions.items[0], .native, .native(), &.{ 0, helper_mask }, &code, &calls, &addresses, &rodata, &globals, &externs);
             try std.testing.expectEqual(16, frame);
             try std.testing.expectEqual(1, calls.items.len);
             const pc = calls.items[0].word_idx;
@@ -279,9 +279,9 @@ test "native IPRA mutual recursion preserves full ABI on both edges" {
         try b.ret(n);
         _ = try module.addFunction(a, try b.finish());
     }
-    var image = try compileModule(a, &module, .native);
+    var image = try compileModule(a, &module, .native, .native());
     defer image.deinit(a);
-    var full = try @import("../module.zig").compileFullAbi(a, &module, .native);
+    var full = try @import("../module.zig").compileFullAbi(a, &module, .native, .native());
     defer full.deinit(a);
     try std.testing.expectEqualSlices(u32, full.words.items, image.words.items);
     for (image.fn_frame_sizes.items) |size| try std.testing.expectEqual(32, size);
@@ -312,7 +312,7 @@ test "native IPRA propagates x10 through a forward call chain" {
     leaf.switchToBlock(try leaf.createBlock());
     try leaf.ret(try leaf.add(try leaf.param(0), try leaf.param(1)));
     _ = try module.addFunction(a, try leaf.finish());
-    var image = try compileModule(a, &module, .native);
+    var image = try compileModule(a, &module, .native, .native());
     defer image.deinit(a);
     const words = image.words.items[0 .. image.fn_byte_offsets.items[1] / 4];
     // x9 is local to middle, x10 and x11 are written only by leaf.

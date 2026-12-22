@@ -338,7 +338,16 @@ pub const Frame = struct {
                 if (c.kind == .reify_fn) return self.functions.reify(self, dst, c.value);
                 if (c.kind == .unsize or c.kind == .ptr_to_ptr) return slices.evalCast(self, dst, c);
                 if (c.kind == .transmute or c.kind == .witness) if (try self.reinterpret(dst, c.value)) return;
+                if (c.kind == .expose_address) {
+                    const src = try self.pointerOperand(c.value);
+                    const p = try self.mem.readPointer(src.address, 8);
+                    try self.consume(c.value, src);
+                    // An allocation has no address yet.
+                    if (p.id != 0) return error.GapExposedAddress;
+                    return self.write(dst, p.offset);
+                }
                 const v = try self.operand(c.value);
+                if (c.kind == .with_exposed_provenance) return self.mem.writePointer(dst.address, 8, .{ .offset = @truncate((try Int.of(self.ts, v.t)).extend(v.bits)) });
                 const bits = switch (c.kind) {
                     .int_to_int => blk: {
                         _ = try Int.of(self.ts, dst.t);

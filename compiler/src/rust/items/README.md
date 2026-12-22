@@ -30,7 +30,7 @@ zig build ladder -Doptimize=ReleaseFast -- --score --jobs=4
 
 The score includes the pinned sysroot and the first 300 corpus roots. Reserve
 `--score --all` for the final 5,000-root measurement. Each mode replaces its
-own snapshot in `~/.blaze/ladder-{300,5000}.tsv` after comparing common roots.
+own ledger in `~/.blaze/ladder-{300,5000}.ledger` after comparing it with the last one.
 The lex and syntax columns count source files loaded by names. Their time
 is included in names. The top five reasons rank sole blockers on each rung.
 

@@ -10,7 +10,9 @@ const g = @import("../graph.zig");
 const linear = @import("../linear.zig");
 pub const Behavior = enum { copy, move, drop };
 pub const Variant = struct { def: ids.Def, tag: ?ty.Ty, elems: ty.List };
-const Constructor = struct { index: u32, count: usize, owner: ids.Def, overlay: bool };
+/// `bare`: every field of the type is a parameter itself or mentions none, so
+/// the type is covariant.
+const Constructor = struct { index: u32, count: usize, owner: ids.Def, overlay: bool, bare: bool };
 pub const Destructors = IdMap(ty.Ty, void);
 pub const Facts = struct {
     pub const Linear = linear.Facts;
@@ -341,8 +343,15 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
         };
         if ((try indexed.getOrPut(a, owner)).found_existing) continue;
         const info = try q.adt(owner);
+        const bare = for (info.variants) |v| {
+            const plain = for (v.fields) |field| {
+                const f = try q.typeOf(field);
+                if (ts.flags(f).has_param and ts.tag(f) != .param) break false;
+            } else true;
+            if (!plain) break false;
+        } else true;
         for (info.variants, 0..) |v, n| {
-            const entry: Constructor = .{ .index = @intCast(n), .count = v.fields.len, .owner = owner, .overlay = info.kind == .union_ };
+            const entry: Constructor = .{ .index = @intCast(n), .count = v.fields.len, .owner = owner, .overlay = info.kind == .union_, .bare = bare };
             try facts.constructors.put(a, v.def, entry);
             if (v.constructor) |ctor| try facts.constructors.put(a, ctor, entry);
             if (v.shape == .record) for (v.fields, 0..) |field, j| {
@@ -415,6 +424,16 @@ pub fn arguments(s: anytype, exprs: []const hir.Expr) anyerror!g.Range {
 
 pub fn operands(s: anytype, r: hir.Range(hir.Expr), receiver: ?hir.Expr) anyerror!g.Range {
     return evaluate(s, s.h.list(r), receiver);
+}
+
+/// The operands of `call`, then the ones it takes from its scope.
+pub fn taking(s: anytype, call: hir.Expr, r: hir.Range(hir.Expr), receiver: ?hir.Expr) anyerror!g.Range {
+    const rows = @import("../../body/check/given.zig").of(s.t.given, call);
+    if (rows.len == 0) return operands(s, r, receiver);
+    const all = try s.a.alloc(hir.Expr, r.len + rows.len);
+    @memcpy(all[0..r.len], s.h.list(r));
+    for (all[r.len..], rows) |*value, row| value.* = row.value;
+    return evaluate(s, all, receiver);
 }
 
 /// A closure takes its arguments as they are written. A method of the

@@ -52,11 +52,11 @@ pub fn lower(q: anytype, d: ids.Def, c: *Context, elems: tree.List) Error!ty.Ter
         const t = try @import("../../items/lower.zig").lower(q, d, c, child);
         const flags = ts.flags(t);
         if (flags.has_param or flags.has_infer or flags.has_alias or flags.has_region or flags.has_unevaluated)
-            return q.fail(d, "non-ground error union member");
+            return q.gap(d, "non-ground error union member");
         const one = [_]Arg{.of(.ty, t)};
         for (members(ts, def, t) orelse &one) |arg| {
             if (arg.term() == ty.Term.never) continue;
-            const key = order(ts, arg.term()) orelse return q.fail(d, "unsupported error union member shape");
+            const key = order(ts, arg.term()) orelse return q.gap(d, "unsupported error union member shape");
             var i: usize = 0;
             while (i < n and keys[i] < key) i += 1;
             if (i < n and sorted[i].id == arg.id) continue;
@@ -227,7 +227,7 @@ pub const Covered = struct {
         var p = pat;
         const i = for (0..256) |_| switch (c.b.pats[@backingInt(p)]) {
             .bind => |b| p = b.sub.unwrap() orelse return,
-            .path => break @backingInt(p),
+            .path => if (c.pat_resolution[@backingInt(p)] == .variant) break @backingInt(p) else return,
             .tuple_struct => |x| {
                 for (c.b.list(x.elems)) |e| if (!total(c, e)) return;
                 break @backingInt(p);

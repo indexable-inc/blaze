@@ -67,15 +67,29 @@ fn buildBlaze(b: *std.Build) void {
     const check = b.step("check", "Typecheck blaze and both test suites without linking");
     check.dependOn(&b.addExecutable(.{ .name = "blaze", .root_module = main }).step);
     check.dependOn(&b.addExecutable(.{ .name = "blaze-rustc", .root_module = probe.root_module }).step);
+    // Converts Zig to Blaze: `-- convert src --out=DIR`, `-- count src`, `-- compare tools/to_blaze/cases --out=DIR --blaze=PROGRAM`.
+    const to_blaze = b.createModule(.{ .root_source_file = b.path("tools/to_blaze/main.zig"), .target = target, .optimize = optimize });
+    const converted = b.addRunArtifact(b.addExecutable(.{ .name = "to_blaze", .root_module = to_blaze }));
+    converted.addPrefixedFileArg("--zig=", .{ .cwd_relative = b.graph.zig_exe });
+    converted.addPassthruArgs();
+    b.step("to-blaze", "Convert Zig to Blaze").dependOn(&converted.step);
+    const converter_tests = b.addTest(.{ .name = "to_blaze", .root_module = to_blaze });
+    check.dependOn(&converter_tests.step);
     // The order of the front end's parts; it reads the whole tree, so it always runs.
     const layers = b.addRunArtifact(b.addExecutable(.{ .name = "layers", .root_module = b.createModule(.{ .root_source_file = b.path("layers.zig"), .target = b.graph.host }) }));
     layers.addDirectoryArg(b.path("src/rust"));
     layers.has_side_effects = true;
     check.dependOn(&layers.step);
+    const lists = b.addRunArtifact(b.addExecutable(.{ .name = "lists", .root_module = b.createModule(.{ .root_source_file = b.path("lists.zig"), .target = b.graph.host }) }));
+    lists.addDirectoryArg(b.path("src"));
+    lists.has_side_effects = true;
+    check.dependOn(&lists.step);
     // Everything a change needs before landing, in one parallel run.
     const gate = b.step("gate", "Format check, correctness tests, and Linux and Windows type checks");
+    gate.dependOn(&b.addRunArtifact(converter_tests).step);
     gate.dependOn(&layers.step);
-    gate.dependOn(&b.addFmt(.{ .check = true, .paths = &.{ b.path("src"), b.path("build.zig"), b.path("layers.zig"), b.path("test_runner.zig") } }).step);
+    gate.dependOn(&lists.step);
+    gate.dependOn(&b.addFmt(.{ .check = true, .paths = &.{ b.path("src"), b.path("tools/to_blaze"), b.path("build.zig"), b.path("layers.zig"), b.path("lists.zig"), b.path("test_runner.zig") } }).step);
     for ([_]std.Target.Query{
         .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu },
         .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .gnu },
@@ -121,6 +135,7 @@ fn buildBlaze(b: *std.Build) void {
         const runner = b.addRunArtifact(binary);
         if (correctness) b.step("test-link", "Link the correctness suite without running it").dependOn(&binary.step);
         runner.has_side_effects = true;
+        for (selected) |filter| runner.addArg(b.fmt("--filter={s}", .{filter}));
         // Timings need the machine to themselves.
         if (!correctness) runner.setEnvironmentVariable("BLAZE_TEST_JOBS", "1");
         if (correctness) gate.dependOn(&runner.step);

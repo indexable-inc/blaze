@@ -167,7 +167,7 @@ pub fn wide(t: ty.Ty) bool {
     return t == ty.Ty.prim(.u128) or t == ty.Ty.prim(.i128);
 }
 const limbs = @import("wide.zig");
-const Pair = limbs.Pair;
+pub const Pair = limbs.Pair;
 pub const Context = struct {
     ts: ty.Types,
     body: *const graph.Body,
@@ -333,6 +333,10 @@ pub const Context = struct {
                 .ptr_metadata => try slices.metadata(c, x.value),
             },
             .cast => |x| blk: {
+                if (x.kind == .expose_address) {
+                    try places.thinWith(c.ts, try c.operandType(x.value), c.records);
+                    break :blk try t.narrow(b, try floats.bits(b, try c.operand(x.value), .u64));
+                }
                 if (x.kind != .int_to_int) return error.GapCast;
                 if (wide(try c.operandType(x.value))) break :blk try t.narrow(b, (try c.pair(x.value)).lo);
                 const from = try c.integer(x.value);

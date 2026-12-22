@@ -45,7 +45,9 @@ pub fn find(queue: anytype, key: T) anyerror!bool {
         },
         .assoc_fn => {
             const owner = q.parent(f.def) orelse return error.MissingMethodOwner;
-            const kind: ty.ClosureKind = switch (q.langOf(owner) orelse return false) {
+            const lang = q.langOf(owner) orelse return false;
+            if (lang == .clone) return clone(queue, key);
+            const kind: ty.ClosureKind = switch (lang) {
                 .@"fn" => .fn_,
                 .fn_mut => .fn_mut,
                 .fn_once => .fn_once,
@@ -119,6 +121,33 @@ const Builder = struct {
     }
 };
 
+/// The vtable entry of a method that takes `self` by value: it takes a pointer and moves the value out.
+/// One argument more than the method has makes its key, so no written item has the same one.
+pub fn byValue(queue: anytype, item: T, source: T) !T {
+    const ts = queue.ts;
+    const f = ts.get(item).fn_def;
+    const args = ts.items(f.args);
+    const extended = try queue.scratch.alloc(ty.Arg, args.len + 1);
+    @memcpy(extended[0..args.len], args);
+    extended[args.len] = .of(.ty, source);
+    const key = try ts.make(.{ .fn_def = .{ .def = f.def, .args = try ts.list(extended) } });
+    if (queue.closures.items.contains(key)) return key;
+    const written = ts.items(ts.get(try queue.concrete((try queue.q.signature(f.def)).sig, f.args)).sig.tys);
+    const n: u32 = @intCast(written.len - 1);
+    if (n == 0 or written[0].term() != source) return error.InvalidVtableReceiver;
+    var b = try start(queue, key);
+    const out = try b.local(written[n].term());
+    const self = try b.local(try ts.make(.{ .ptr = .{ .ty = source, .mutability = .mut } }));
+    try b.operands.append(b.a, .{ .move = try b.project(self, .deref) });
+    for (written[1..n]) |t| try b.operands.append(b.a, .{ .move = .of(try b.local(t.term())) });
+    const diverges = written[n].term() == T.never;
+    try b.end(.{ .call = .{ .callee = .{ .constant = .{ .ty = item, .value = .zero_sized } }, .args = .{ .start = 0, .len = n }, .dest = .of(out), .target = if (diverges) null else @fromBackingInt(1), .unwind = .unreachable_ } });
+    if (!diverges) try b.end(.return_);
+    try b.finish(queue, key, n);
+    return key;
+}
+
+/// A `#[track_caller]` function called from here reports where the library declares the method, as in rustc.
 fn start(queue: anytype, key: T) !Builder {
     return .{ .a = queue.a, .origin = adapters.definitionSite(queue.q, queue.ts.get(key).fn_def.def).origin };
 }
@@ -145,6 +174,64 @@ fn constructor(queue: anytype, key: T) !void {
     try b.finish(queue, key, n);
 }
 
+/// `clone` of a type whose impl the language supplies. A tuple or closure clones its fields.
+fn clone(queue: anytype, key: T) !bool {
+    const q = queue.q;
+    const ts = queue.ts;
+    const f = ts.get(key).fn_def;
+    // `clone_from` has a body of its own.
+    if (q.node(f.def) != .item_fn or q.node(f.def).item_fn.body != .none) return false;
+    const args = ts.items(f.args);
+    if (args.len != 1) return false;
+    const t = args[0].term();
+    const fields: []const T = switch (ts.get(t)) {
+        .fn_def, .fn_ptr => &.{},
+        .closure => try queue.layout.captures(t),
+        .tuple => |x| blk: {
+            const out = try queue.scratch.alloc(T, ts.items(x.elems).len);
+            for (out, ts.items(x.elems)) |*to, elem| to.* = elem.term();
+            break :blk out;
+        },
+        else => return false,
+    };
+    var b = try start(queue, key);
+    const out = try b.local(t);
+    const self = try b.local(try ts.make(.{ .ref = .{ .ty = t, .mutability = .not, .region = .re_erased } }));
+    var table = rust.types.infer.Table.init(queue.scratch, ts);
+    defer table.deinit();
+    table.erased = true;
+    var solver = rust.types.solve.Solver(@TypeOf(q)).init(q, &table, &queue.solve_cache, T.no_args);
+    const copy = q.lang(.copy) orelse return error.GapCopyTrait;
+    if ((try solver.prove(try solver.traitGoal(copy, f.args))).status == .yes) {
+        const value = try b.project(self, .deref);
+        // `()` and functions have no bytes to copy.
+        if (t != T.unit) try b.statements.append(b.a, .{ .assign = .{ .place = .of(out), .value = .{ .use = .{ .copy = value } } } });
+        try b.end(.return_);
+        try b.finish(queue, key, 1);
+        return true;
+    }
+    const values = try queue.scratch.alloc(g.Operand, fields.len);
+    for (fields, values, 0..) |field, *value, i| {
+        const ref = try b.local(try ts.make(.{ .ref = .{ .ty = field, .mutability = .not, .region = .re_erased } }));
+        const at: u32 = @intCast(b.projections.items.len);
+        try b.projections.appendSlice(b.a, &.{ .deref, .{ .field = .{ .index = @intCast(i), .ty = field } } });
+        try b.statements.append(b.a, .{ .assign = .{ .place = .of(ref), .value = .{ .ref = .{ .region = .erased, .kind = .shared, .place = .{ .local = self, .path = .{ .start = at, .len = 2 } } } } } });
+        const item = try ts.make(.{ .fn_def = .{ .def = f.def, .args = try ts.list(&.{.of(.ty, field)}) } });
+        const new = try b.local(field);
+        value.* = .{ .move = .of(new) };
+        try b.operands.append(b.a, .{ .copy = .of(ref) });
+        try b.end(.{ .call = .{ .callee = .{ .constant = .{ .ty = item, .value = .zero_sized } }, .args = .{ .start = @intCast(i), .len = 1 }, .dest = .of(new), .target = @fromBackingInt(@intCast(i + 1)), .unwind = .unreachable_ } });
+    }
+    try b.operands.appendSlice(b.a, values);
+    try b.statements.append(b.a, .{ .assign = .{ .place = .of(out), .value = .{ .aggregate = .{
+        .kind = if (ts.tag(t) == .tuple) .tuple else .{ .closure = .{ .def = ts.get(t).closure.def, .args = ts.get(t).closure.args } },
+        .fields = .{ .start = @intCast(fields.len), .len = @intCast(fields.len) },
+    } } } });
+    try b.end(.return_);
+    try b.finish(queue, key, 1);
+    return true;
+}
+
 /// `call`, `call_mut` or `call_once` on a value: it takes the arguments as one tuple, and its callee
 /// takes them one by one.
 fn method(queue: anytype, key: T, wanted: ty.ClosureKind, callable: T, tuple: T) !void {
@@ -164,10 +251,7 @@ fn method(queue: anytype, key: T, wanted: ty.ClosureKind, callable: T, tuple: T)
     var owned = false;
     const callee: g.Operand = switch (ts.get(callable)) {
         .fn_ptr => .{ .copy = value },
-        .fn_def => blk: {
-            if (try adapters.tracked(q, ts.get(try queue.dispatch.resolve(queue, callable)).fn_def.def)) return error.GapGenericCallerLocation;
-            break :blk .{ .constant = .{ .ty = callable, .value = .zero_sized } };
-        },
+        .fn_def => .{ .constant = .{ .ty = callable, .value = .zero_sized } },
         .closure => |closure| blk: {
             const target = try ts.make(.{ .fn_def = .{ .def = closure.def, .args = closure.args } });
             const kind = (try q.callable(closure.def)).kind;
@@ -192,4 +276,34 @@ fn method(queue: anytype, key: T, wanted: ty.ClosureKind, callable: T, tuple: T)
         try b.end(.return_);
     }
     try b.finish(queue, key, 2);
+}
+
+test "rust.code clone of tuples, closures and functions" {
+    const dispatch = @import("../code/dispatch.zig");
+    const prelude =
+        \\#[lang="copy"] trait Duplicable:Dup {} #[lang="drop"] trait Dispose {fn drop(&mut self);}
+        \\#[lang="clone"] trait Dup:Sized {fn clone(&self)->Self; fn clone_from(&mut self,o:&Self){*self=o.clone()}}
+        \\impl Dup for i32{fn clone(&self)->i32{*self}} impl Duplicable for i32{}
+        \\struct N(i32); impl Dup for N{fn clone(&self)->N{N(self.0+1)}}
+        \\fn twice<T:Dup>(x:&T)->T{let y=x.clone(); y.clone()}
+        \\fn g()->i32{37}
+        \\
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var failed: usize = 0;
+    for ([_][]const u8{
+        "let t=twice(&(1i32,2i32)); t.0+t.1+34",
+        // Each field runs its own `clone`, also one tuple down.
+        "let t=twice(&(10i32,N(20),(N(1),2i32))); t.0+t.1.0+(t.2).0.0+(t.2).1",
+        "let n=N(33); let c=move||{let m=&n; m.0}; let d=twice(&c); d()+c()-31",
+        "let n=33i32; let c=move|x:i32|n+x; twice(&c)(4)",
+        "let p:fn()->i32=g; twice(&p)()",
+        "twice(&g)()",
+        "twice(&()); let mut t=(N(1),0i32); t.clone_from(&(N(35),1)); t.0.0+t.1",
+    }) |case| dispatch.expectSource(try std.mem.concat(arena.allocator(), u8, &.{ prelude, "fn f()->i32{", case, "} " }), 37) catch |err| {
+        std.debug.print("clone case {t}: {s}\n", .{ err, case });
+        failed += 1;
+    };
+    try std.testing.expectEqual(0, failed);
 }
