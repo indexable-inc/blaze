@@ -321,7 +321,7 @@ fn symbol(queue: anytype, d: ids.Def, depth: u32) !Symbol {
         try queue.bind(d, depth);
         const image = queue.pool.image(queue.pool.statics.get(d) orelse return error.GapAssemblySymbol);
         if (image.external) |s| return .{ .external = s };
-        const home = image.home orelse return error.GapAssemblySymbol;
+        const home = try image.placement();
         return .{ .data = .{ .offset = home.offset, .global = home.global } };
     }
     const key = try queue.ts.make(.{ .fn_def = .{ .def = d, .args = T.no_args } });

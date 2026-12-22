@@ -944,7 +944,7 @@ pub const Queue = struct {
 
     pub fn hold(self: *Queue, lit: @FieldType(@FieldType(cfg.Constant, "value"), "bytes")) !void {
         const image = self.pool.literals.get(lit) orelse try self.pool.literal(lit, self.q.text(lit.text));
-        if (self.program == null and self.pool.image(image).home == null) try self.pool.place(image, false);
+        if (self.program == null and self.pool.image(image).state != .placed) try self.pool.place(image, false);
     }
 
     /// A `&'static str`, of type `t`, that no source spells.
@@ -1115,10 +1115,17 @@ pub const Queue = struct {
             },
             .static => |s| {
                 try self.bind(s.def, depth);
-                if (self.pool.threads.get(s.def)) |t| return if (s.form == .thread) .{ .number = t.number } else null;
-                const image = self.pool.image(self.pool.statics.get(s.def).?);
-                if (image.external) |symbol| return if (s.form == .external) .{ .number = symbol } else null;
-                return if (s.form == .own) .{ .number = image.home.?.offset } else null;
+                return switch (self.pool.standing(s.def) orelse return error.GapStatic) {
+                    .thread => |number| if (s.form == .thread) .{ .number = number } else null,
+                    .external => |symbol| if (s.form == .external) .{ .number = symbol } else null,
+                    // The need for its address has the number.
+                    .function => |key| if (s.form == .function and s.form.function == key) .{} else null,
+                    .own => |state| switch (state) {
+                        .placed => |home| if (s.form == .own) .{ .number = home.offset } else null,
+                        // The program finds out by itself what its value lacks.
+                        .missing, .loose => null,
+                    },
+                };
             },
             .personality => try self.personality(depth),
             .@"resume" => try self.resumes(),
@@ -1130,7 +1137,7 @@ pub const Queue = struct {
             // One without code keeps no memory either.
             .site => |site| if ((self.shared[0] orelse self.shared[1].?).variant.options.code) {
                 try self.locations.at(self, site.site, site.called);
-                return .{ .number = self.pool.image(self.pool.locations.get(site.site).?).home.?.offset };
+                return .{ .number = (try self.pool.image(self.pool.locations.get(site.site).?).placement()).offset };
             },
         }
         return .{};
@@ -1162,7 +1169,7 @@ pub const Queue = struct {
         const out = try self.a.alloc(u32, c.sites.len);
         for (c.sites, out) |site, *to| to.* = switch (site.to) {
             .need => |n| numbers[n].number,
-            .datum => |n| self.pool.image(images[n]).home.?.offset,
+            .datum => |n| (try self.pool.image(images[n]).placement()).offset,
             .symbol => |name| try self.out.module.internExternSym(self.a, name),
         };
         return out;
