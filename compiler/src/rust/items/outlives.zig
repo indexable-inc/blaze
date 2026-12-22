@@ -6,12 +6,13 @@ const IdMap = @import("../map.zig").Map;
 const ty = @import("../types/ty.zig");
 const fold = @import("../types/fold.zig");
 const outlives = @import("../types/outlives.zig");
+const Reason = @import("../state.zig").Reason;
 const query = @import("query.zig");
 const Def = @import("../ids.zig").Def;
 const Term = ty.Term;
 
 /// Null when everything holds; otherwise rustc's code, or what blaze cannot decide.
-pub fn check(q: anytype, d: Def) !?[]const u8 {
+pub fn check(q: anytype, d: Def) !?Reason {
     var c: Checker(@TypeOf(q)) = .{ .q = q, .ts = q.types, .owner = d };
     defer c.facts.deinit(q.types.allocator());
     switch (q.kind(d)) {
@@ -29,9 +30,9 @@ pub fn check(q: anytype, d: Def) !?[]const u8 {
                 for (try q.itemBounds(decl)) |p| {
                     if (!outlives.is(c.ts, p)) continue;
                     // Parameters of a generic associated type need the impl's own numbering.
-                    if ((try q.generics(decl)).own.len != 0) return "outlives bound on a generic associated type";
+                    if ((try q.generics(decl)).own.len != 0) return .{ .state = .gap, .text = "outlives bound on a generic associated type" };
                     const x = try outlives.instance(c.ts, p, tr.args);
-                    if (x.binder) return "quantified outlives bound";
+                    if (x.binder) return .{ .state = .gap, .text = "quantified outlives bound" };
                     const own = c.ts.tag(x.subject) == .alias and c.ts.get(x.subject).alias.def == decl;
                     if (try c.holds(if (own) try q.typeOf(item) else x.subject, x.bound)) |code| return code;
                 }
@@ -58,15 +59,15 @@ fn Checker(comptime Q: type) type {
         built: bool = false,
         facts: std.array_hash_map.Auto(Term, void) = .empty,
 
-        fn declared(c: *Self, p: Term, args: Term) anyerror!?[]const u8 {
+        fn declared(c: *Self, p: Term, args: Term) anyerror!?Reason {
             if (!outlives.is(c.ts, p)) return null;
             const x = try outlives.instance(c.ts, p, args);
-            if (x.binder) return "quantified outlives bound";
+            if (x.binder) return .{ .state = .gap, .text = "quantified outlives bound" };
             return c.holds(x.subject, x.bound);
         }
 
         /// `'static` bounds inside a field are the ones that nothing infers.
-        fn field(c: *Self, t: Term) anyerror!?[]const u8 {
+        fn field(c: *Self, t: Term) anyerror!?Reason {
             var walk: Needs = .{ .c = c };
             defer walk.seen.deinit(c.ts.allocator());
             _ = try walk.visit(t);
@@ -74,7 +75,7 @@ fn Checker(comptime Q: type) type {
         }
         const Needs = struct {
             c: *Self,
-            code: ?[]const u8 = null,
+            code: ?Reason = null,
             depth: u32 = 0,
             seen: IdMap(Term, void) = .empty,
 
@@ -94,7 +95,7 @@ fn Checker(comptime Q: type) type {
                         if (w.code != null or !outlives.is(c.ts, p)) continue;
                         const need = try outlives.instance(c.ts, p, x.args);
                         if (need.bound != Term.re_static) continue;
-                        w.code = if (need.binder) "quantified outlives bound" else try c.holds(need.subject, need.bound);
+                        w.code = if (need.binder) .{ .state = .gap, .text = "quantified outlives bound" } else try c.holds(need.subject, need.bound);
                     },
                     // Regions bound here belong to whoever uses the value.
                     .fn_ptr, .dynamic, .alias => return t,
@@ -105,7 +106,7 @@ fn Checker(comptime Q: type) type {
         };
 
         /// Null when every component of `t` outlives `bound`.
-        fn holds(c: *Self, t: Term, bound: Term) anyerror!?[]const u8 {
+        fn holds(c: *Self, t: Term, bound: Term) anyerror!?Reason {
             var walk: Components = .{ .c = c, .bound = bound };
             defer walk.seen.deinit(c.ts.allocator());
             _ = try walk.visit(t);
@@ -114,7 +115,7 @@ fn Checker(comptime Q: type) type {
         const Components = struct {
             c: *Self,
             bound: Term,
-            code: ?[]const u8 = null,
+            code: ?Reason = null,
             /// Inside a binder of its own; those regions constrain nothing.
             bound_here: bool = false,
             depth: u32 = 0,
@@ -138,7 +139,7 @@ fn Checker(comptime Q: type) type {
                     .alias => {
                         if (try c.atom(t, w.bound) == null) return t;
                         if (k.alias.args == Term.no_args) {
-                            w.code = "outlives bound on a projection";
+                            w.code = .{ .state = .gap, .text = "outlives bound on a projection" };
                             return t;
                         }
                     },
@@ -156,7 +157,7 @@ fn Checker(comptime Q: type) type {
         };
 
         /// A parameter, projection or region that has to outlive `bound`.
-        fn atom(c: *Self, t: Term, bound: Term) anyerror!?[]const u8 {
+        fn atom(c: *Self, t: Term, bound: Term) anyerror!?Reason {
             const a = c.ts.allocator();
             if (!c.built) try c.build();
             // Follow `t: 'x`, `'x: 'y` until the bound appears.
@@ -190,9 +191,9 @@ fn Checker(comptime Q: type) type {
                 if (seen.found) return null;
                 hidden = hidden or seen.hidden;
             }
-            if (hidden) return "outlives evidence behind a projection";
-            if (c.region(t)) return "E0478";
-            return if (bound == Term.re_static) "E0310" else "E0309";
+            if (hidden) return .{ .state = .gap, .text = "outlives evidence behind a projection" };
+            if (c.region(t)) return .{ .state = .wrong, .text = "E0478" };
+            return .{ .state = .wrong, .text = if (bound == Term.re_static) "E0310" else "E0309" };
         }
         fn region(c: *Self, t: Term) bool {
             return switch (c.ts.tag(t)) {

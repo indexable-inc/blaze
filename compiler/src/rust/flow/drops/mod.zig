@@ -734,7 +734,7 @@ test "rust.flow moves out of an enum payload drop the rest once" {
         .{ "fn go(l:*mut i32,c:bool){let mut i=0; while i<2 {let o=E::Two(D(l,1),D(l,2)); if c==(i==0) {if let E::Two(_,b)=o {drop(b);}} i=i+1; unsafe{*l=*l*10+6;}}}", 612261, 261612 },
         .{ "union U{a:u32,b:u8} fn go(l:*mut i32,c:bool){let u=if c {U{b:3}} else {U{a:259}}; unsafe{*l=*l*10+u.b as i32;}}", 3, 3 },
     }) |row| {
-        inline for (.{ skip, run }, .{ row[1], row[2] }) |end, expected| try @import("../../code/dispatch.zig").expectEdition(traits ++ row[0] ++ end, expected, .rust2024);
+        inline for (.{ skip, run }, .{ row[1], row[2] }) |end, expected| try @import("../../code/dispatch.zig").expectSource(traits ++ row[0] ++ end, expected);
     }
 }
 
@@ -750,6 +750,6 @@ test "rust.flow temporaries of a block tail end where the edition says" {
         .{ "fn go(l:*mut i32,c:bool){let a=D(l,1); match if c {E::One(D(l,2))} else {E::No} {E::One(d)=>{peek(&D(l,3)); drop(d)}, E::Two(..)=>{}, E::No=>{}}}", .{ 1, 321, 1, 321 } },
         .{ "fn go(l:*mut i32,c:bool){inner(l,c); unsafe{*l=*l*10+7;}} fn inner(l:*mut i32,c:bool)->i32{let a=D(l,1); peek(&D(l,2))}", .{ 127, 127, 217, 217 } },
     }) |row| {
-        inline for (.{ skip, run, skip, run }, [_]@import("../../ids.zig").Edition{ .rust2021, .rust2021, .rust2024, .rust2024 }, row[1]) |end, edition, expected| try @import("../../code/dispatch.zig").expectEdition(traits ++ row[0] ++ end, expected, edition);
+        inline for (.{ skip, run, skip, run }, [_]@import("../../ids.zig").Edition{ .rust2021, .rust2021, .rust2024, .rust2024 }, row[1]) |end, edition, expected| try @import("../../code/dispatch.zig").expectSourceIn(edition, traits ++ row[0] ++ end, expected);
     }
 }

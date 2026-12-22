@@ -124,9 +124,12 @@ pub fn item(p: *P, outer: L) E!I {
         if (f.is_unsafe and hazards == null) hazards = if (p.tokens.editionAt(@backingInt(at)) == .blaze) return p.fail(hazard.unnamed) else .{ .contract = true };
         const name = try p.name();
         const g = try G.begin(p);
-        const params = try types.parameters(p, &ff, false);
+        var params = try types.parameters(p, &ff, false);
         const ret: I = if (p.eat(.arrow)) try types.ty(p) else .none;
         const generics = try g.finish(p);
+        const using: t.OptToken = if (paths.atUsing(p)) p.opt(p.bump()) else .none;
+        if (using != .none and ff.variadic) return p.fail("a function takes either `...` or `using` parameters");
+        if (using != .none) params = try types.usingParameters(p, params);
         const start_row = p.at();
         if (p.tag() == .slash and p.tokens.editionAt(p.pos) == .blaze) {
             _ = p.bump();
@@ -144,7 +147,7 @@ pub fn item(p: *P, outer: L) E!I {
             _ = try p.group();
             break :blk try p.add(start, .{ .lazy_body = .{ .body = .{ .start = start, .end = p.at() } } });
         };
-        return p.add(at, .{ .item_fn = .{ .attrs = attrs, .vis = vis, .flags = ff, .name = name, .abi = abi, .hazards = hazards orelse .{}, .generics = generics, .params = params, .ret = ret, .effects = .{ .start = start_row, .end = body_row }, .body = body } });
+        return p.add(at, .{ .item_fn = .{ .attrs = attrs, .vis = vis, .flags = ff, .name = name, .abi = abi, .hazards = hazards orelse .{}, .generics = generics, .params = params, .ret = ret, .effects = .{ .start = start_row, .end = body_row }, .using = using, .body = body } });
     }
     if (ff.is_async or ff.is_gen or ff.is_extern) return p.fail("expected function after qualifiers");
     if (p.eat(.kw_mod)) {
@@ -183,6 +186,7 @@ pub fn item(p: *P, outer: L) E!I {
             self = try types.ty(p);
         } else if (name != .none) return p.fail("expected `for` in a named impl");
         const generics = try g.finish(p);
+        if (paths.atUsing(p)) return p.fail("an impl cannot take a capability yet; keep it in a field of the type");
         const list = try members(p, &attrs);
         return p.add(at, .{ .item_impl = .{ .attrs = attrs, .vis = vis, .name = name, .flags = f, .generics = generics, .trait = trait, .self = self, .items = list } });
     }

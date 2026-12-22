@@ -78,6 +78,8 @@ pub const Outlives = struct {
     bound: ty.Region,
 };
 
+pub const Given = struct { call: hir.Expr, value: hir.Expr };
+
 pub const Typed = struct {
     /// What an instance replaced the owner's generics with.
     args: ty.List = .no_args,
@@ -85,6 +87,8 @@ pub const Typed = struct {
     /// Range of `adjusts` for expression i is `adjust_at[i]..adjust_at[i + 1]`.
     adjust_at: []const u32,
     adjusts: []const Adjust,
+    /// Arguments that calls take from their scope; by call, then by parameter.
+    given: []const Given = &.{},
     resolution: []const Resolution,
     pat_ty: []const ty.Ty,
     /// Implicit dereferences before the pattern, outermost first. An error union can come
@@ -147,8 +151,24 @@ pub const Code = enum(u16) {
     // 60002 to 60004 are flow faults.
     write_the_type = 60005,
     no_such_member = 60006,
+    /// A `with` scope names an impl that a goal inside it does not use.
+    witness_unreached = 60007,
+    ambiguous_witness = 60008,
+    /// An opaque result type would hide the choice of a `with` scope.
+    witness_escapes = 60009,
+    not_a_witness = 60010,
+    /// No value in scope has the type of a `using` parameter, or several do.
+    missing_capability = 60011,
+    ambiguous_capability = 60012,
     not_const = 15,
     /// A type that stands for the members of an `inline for` reaches code outside it.
     member_escapes = 2,
     other = 1,
+
+    pub fn state(code: Code) @import("../state.zig").State {
+        return switch (code) {
+            .gap => .gap,
+            .argument_count, .wrong_generic_count, .not_a_struct_field, .unsatisfied_bound, .projection_mismatch, .type_annotations_needed, .mismatched_types, .cast_to_bool, .cast_to_char, .non_primitive_cast, .invalid_cast, .no_field, .no_method, .not_callable, .ambiguous_method, .not_dereferencable, .not_iterable, .private, .non_exhaustive, .refutable, .duplicate_field, .missing_field, .array_pattern_length, .array_pattern_minimum, .expected_sequence, .thin_to_wide, .invalid_operand, .integer_out_of_range, .invalid_place, .needs_unsafe, .wildcard_enum_arm, .write_the_type, .no_such_member, .witness_unreached, .ambiguous_witness, .witness_escapes, .not_a_witness, .missing_capability, .ambiguous_capability, .not_const, .member_escapes, .other => .wrong,
+        };
+    }
 };

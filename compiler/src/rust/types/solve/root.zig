@@ -3,6 +3,7 @@ const std = @import("std");
 const IdMap = @import("../../map.zig").Map;
 const ty = @import("../ty.zig");
 const witness = @import("../../ext/types/witness.zig");
+const scope = @import("../../ext/types/scope.zig");
 const Def = @import("../../ids.zig").Def;
 const query = @import("../../items/query.zig");
 const infer = @import("../infer.zig");
@@ -151,6 +152,7 @@ pub fn Solver(comptime Q: type) type {
         remaining: usize = 0,
         cycles: usize = 0,
         closure_reads: usize = 0,
+        trace: ?*scope.Trace = null,
         pub fn init(q: Q, table: *infer.Table, cache: *Cache, env: Term) Self {
             return .{ .ts = table.ts, .q = q, .table = table, .cache = cache, .env = env };
         }
@@ -209,7 +211,7 @@ pub fn Solver(comptime Q: type) type {
         }
         fn search(s: *Self, input: Term) anyerror!Result {
             const g = if (input.isLocal()) try s.table.resolve(input) else input;
-            const global = !g.isLocal() and !s.env.isLocal();
+            const global = !g.isLocal() and !s.env.isLocal() and s.trace == null;
             const k = (1 << 62) | (@as(u64, @backingInt(s.env)) << 30) | @backingInt(g);
             const rejected = k | (1 << 63);
             if (global) {
@@ -239,7 +241,7 @@ pub fn Solver(comptime Q: type) type {
                 all = all and s.stack[i].co;
                 if (s.stack[i].key == key) {
                     s.cycles +%= 1;
-                    return if (all and global) yes else ambiguous;
+                    return if (all and !g.isLocal() and !s.env.isLocal()) yes else ambiguous;
                 }
             }
             const reads = s.closure_reads;
@@ -362,6 +364,19 @@ pub fn Solver(comptime Q: type) type {
                 // A bound such as `T: Sized` must not choose T for the variable.
                 if (ts.get(t).infer.kind == .general) return ambiguous;
             }
+            if (comptime witness.known(Q)) if (s.trace) |trace| if (kind == .is_projection or kind.is_trait.polarity == .positive) {
+                const tr = if (kind == .is_trait) kind.is_trait.trait else s.q.parent(kind.is_projection.def) orelse return error.MissingProjectionParent;
+                const mark = trace.found.items.len;
+                if (try trace.replace(s, tr, t)) |via| {
+                    switch (kind) {
+                        inline .is_trait, .is_projection => |*p| p.args = try witness.wrap(ts, args, t, ts.get(via).via.witness),
+                        else => unreachable,
+                    }
+                    const r = try s.prove(try ts.make(kind));
+                    if (r.status == .no) trace.found.shrinkRetainingCapacity(mark);
+                    return r;
+                }
+            };
             if (try bounds.search(s, g, t)) |r| return r;
             if (kind == .is_trait) if (try s.integers(kind.is_trait, items, g)) |r| return r;
             if (ts.flags(args).has_alias) {
@@ -474,7 +489,7 @@ pub fn Solver(comptime Q: type) type {
         pub fn normalize(s: *Self, t: *Term) anyerror!Result {
             const flags = s.ts.flags(t.*);
             if (!flags.has_alias) return yes;
-            const closed = !flags.has_infer and !s.env.isLocal();
+            const closed = !flags.has_infer and !s.env.isLocal() and s.trace == null;
             const k = (1 << 62) | (@as(u64, @backingInt(s.env)) << 30) | @backingInt(t.*);
             const slot = &s.cache.forms[(k *% 0x9e3779b97f4a7c15) >> 54];
             if (closed) if (slot.get(k)) |value| {

@@ -265,21 +265,18 @@ test "rust.code assert shims and diverging calls have no return edge" {
 /// Add the coordinator's reduced program as a call to expectSource. Supply
 /// an f() -> i32 and any additional declarations its body needs.
 pub fn expectSource(source: []const u8, expected: i32) !void {
-    return expectEdition(source, expected, .rust2024);
+    return expectSourceIn(.rust2024, source, expected);
 }
-
-pub fn expectEdition(source: []const u8, expected: i32, edition: Edition) !void {
+pub fn expectSourceIn(edition: @import("../ids.zig").Edition, source: []const u8, expected: i32) !void {
     const mono = @import("../mono/mod.zig");
-    return expect(mono.fixture[0..comptime std.mem.indexOf(u8, mono.fixture, "fn leaf").?], source, expected, edition);
+    return expectProgramIn(edition, mono.fixture[0..comptime std.mem.indexOf(u8, mono.fixture, "fn leaf").?], source, expected);
 }
 
 /// `prefix` declares the lang items.
 pub fn expectProgram(prefix: []const u8, source: []const u8, expected: i32) !void {
-    return expect(prefix, source, expected, .rust2024);
+    return expectProgramIn(.rust2024, prefix, source, expected);
 }
-
-const Edition = @import("../ids.zig").Edition;
-fn expect(prefix: []const u8, source: []const u8, expected: i32, edition: Edition) !void {
+fn expectProgramIn(edition: @import("../ids.zig").Edition, prefix: []const u8, source: []const u8, expected: i32) !void {
     const mono = @import("../mono/mod.zig");
     const entry = "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{ f() }";
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

@@ -154,7 +154,7 @@ pub const Queue = struct {
             error.GapOpenInstance => .open,
             // Not remembered: whether there is a cycle depends on where it was entered.
             error.ConstantCycle, error.Cycle, error.BodyNeedsItself => .cycle,
-            else => .{ .fault = if (self.q.faults.items.len > prior) self.q.faults.items[prior].reason else self.out.fault orelse @errorName(err) },
+            else => .{ .fault = if (self.q.faults.items.len > prior) .{ .state = self.q.faults.items[prior].state, .text = self.q.faults.items[prior].reason } else .{ .state = .of(err), .text = self.out.fault orelse @errorName(err) } },
         };
         self.q.faults.shrinkRetainingCapacity(prior);
         self.out.fault = fault;
@@ -469,7 +469,7 @@ pub const Queue = struct {
                 }
                 self.out.fault = text.written();
                 if (f.member) self.out.member = home.symbols.get(f.name);
-                return self.refused(.bodies, error.BodyFault);
+                return self.refused(.bodies, if (f.code.state() == .gap) error.GapBody else error.BodyFault);
             }
             const done = try keep.create(Checked);
             done.* = .{ .h = h, .t = t };
@@ -762,7 +762,7 @@ pub const Queue = struct {
                 if (job.failure) |err| {
                     const d = self.ts.get(self.jobs.items[job.bounds orelse idx].key).fn_def.def;
                     try coverage.failed(self, self.q.faults.items.len, d, err);
-                } else coverage.done += 1;
+                } else try coverage.done.append(self.a, self.ts.get(job.key).fn_def.def);
             }
         }
     }
@@ -802,12 +802,24 @@ fn retain(a: A, f: *ssa.Function) !void {
 pub const Step = enum { items, bodies, flow, code };
 
 pub const Coverage = struct {
+    pub const Failure = struct { def: Def, step: Step, state: rust.state.State, reason: []const u8 };
     root: rust.ids.Crate,
-    done: usize = 0,
     /// Functions of `root` itself that wrap a vendor intrinsic. A library offers thousands of them, so
     /// one fails only the crate that reaches it from outside.
     offered: usize = 0,
-    failures: std.EnumArray(Step, std.StringArrayHashMapUnmanaged(struct { count: usize, example: Def })) = .initFill(.empty),
+    /// One entry per instance, so a generic function comes back.
+    done: std.ArrayList(Def) = .empty,
+    failures: std.ArrayList(Failure) = .empty,
+    texts: std.StringHashMapUnmanaged([]const u8) = .empty,
+
+    /// `reason: blocked by STEP: ...`, the same pointer for the same text.
+    pub fn text(c: *Coverage, a: A, f: Failure) ![]const u8 {
+        const s = if (f.step == .code) f.reason else try std.fmt.allocPrint(a, "blocked by {t}: {s}", .{ f.step, f.reason });
+        const slot = try c.texts.getOrPut(a, s);
+        if (!slot.found_existing) slot.value_ptr.* = s;
+        return slot.value_ptr.*;
+    }
+
     fn failed(c: *Coverage, q: *Queue, prior: usize, d: Def, err: anyerror) !void {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         if (err == error.GapVendorIntrinsic) {
@@ -821,10 +833,10 @@ pub const Coverage = struct {
         }
         const query = q.out.fault == null and q.q.faults.items.len > prior;
         const reason = q.out.fault orelse if (query) q.q.faults.items[prior].reason else @errorName(err);
-        const step = q.out.step orelse if (query) Step.items else .code;
-        const slot = try c.failures.getPtr(step).getOrPut(q.a, reason);
-        if (!slot.found_existing) slot.value_ptr.* = .{ .count = 0, .example = d };
-        slot.value_ptr.count += 1;
+        // Without a fault of its own, the query met something that was refused before.
+        const refused = err == error.Reported or err == error.Cycle;
+        const step = q.out.step orelse if (query or refused) Step.items else .code;
+        try c.failures.append(q.a, .{ .def = d, .step = step, .state = if (query) q.q.faults.items[prior].state else .of(err), .reason = reason });
         q.out.fault = null;
         q.out.step = null;
         q.out.constant = Def.none;
