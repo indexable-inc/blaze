@@ -1,6 +1,7 @@
 //! The process's allocator, which can show what reads memory that nobody wrote: `rest` puts a byte of the caller's
 //! choice into all that it gives out. Two processes with other bytes then differ wherever such a read reaches the
-//! output, and not only when the system happened to give them other pages.
+//! output, and not only when the system happened to give them other pages. For optimised builds: in a debug build
+//! `Allocator` itself fills memory with 0xaa.
 const std = @import("std");
 const A = std.mem.Allocator;
 const smp = std.heap.smp_allocator;
@@ -36,14 +37,15 @@ test "fast general fills all that it gives out" {
     const t = std.testing;
     rest = 0x5a;
     defer rest = null;
+    // The raw calls: a debug build writes 0xaa over what `Allocator.alloc` got.
     for ([_]usize{ 3, 5000, 1 << 20 }) |n| {
-        var list = try general.alloc(u8, n);
-        defer general.free(list);
-        try t.expect(std.mem.allEqual(u8, list, 0x5a));
-        @memset(list, 1);
-        if (general.remap(list, 2 * n)) |more| {
-            list = more;
-            try t.expect(std.mem.allEqual(u8, list[0..n], 1) and std.mem.allEqual(u8, list[n..], 0x5a));
+        var memory = general.rawAlloc(n, .@"8", 0).?[0..n];
+        try t.expect(std.mem.allEqual(u8, memory, 0x5a));
+        @memset(memory, 1);
+        if (general.rawRemap(memory, .@"8", 2 * n, 0)) |more| {
+            memory = more[0 .. 2 * n];
+            try t.expect(std.mem.allEqual(u8, memory[0..n], 1) and std.mem.allEqual(u8, memory[n..], 0x5a));
         }
+        general.rawFree(memory, .@"8", 0);
     }
 }
