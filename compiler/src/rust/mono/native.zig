@@ -301,7 +301,9 @@ test "rust.mono reachable function items share dense ids and ignore dead bodies"
     out = .{};
     if (@import("builtin").os.tag == .macos and @import("builtin").cpu.arch == .aarch64) {
         try single(arena.allocator(), bounds_fixture, null, &out);
-        try std.testing.expectEqual(5, out.module.functions.items.len);
+        // The foreign function is called by its symbol and has no instance.
+        try std.testing.expectEqual(1, out.module.extern_syms.items.len);
+        try std.testing.expectEqual(4, out.module.functions.items.len);
         out = .{};
         try single(arena.allocator(), foreign_fixture, null, &out);
         try std.testing.expectEqual(1, out.module.extern_syms.items.len);
