@@ -889,9 +889,14 @@ fn execute(io: Io, roots: []const S, opts: Options, stage: Stage, w: *Io.Writer,
     };
     if (part) |p| p.slots[0].end();
     if (packages.items.len == 0) return if (part != null) 0 else error.EmptyCorpus;
-    if (corpus == null) if (home) |at| {
+    const dir = home orelse try files.corpus(a);
+    // Where the sources really lie: that is in the keys of their outputs, and a copy of the store links to them.
+    const src = Io.Dir.cwd().realPathFileAlloc(io, try path.join(a, &.{ dir, "src" }), a) catch |err| switch (err) {
+        error.FileNotFound => if (opts.corpus == null) try path.join(a, &.{ dir, "src" }) else return error.CorpusWithoutSources,
+        else => return err,
+    };
+    if (corpus == null) if (home != null) {
         // A published crate reads its dependencies, which lie beside it.
-        const src = try Io.Dir.cwd().realPathFileAlloc(io, try path.join(a, &.{ at, "src" }), a);
         for (packages.items) |*pkg| if ((files.Reader{ .io = io, .roots = &.{src} }).contains(pkg.root)) {
             pkg.base = src;
         };
@@ -906,7 +911,6 @@ fn execute(io: Io, roots: []const S, opts: Options, stage: Stage, w: *Io.Writer,
         const from = if (b) |own| own.allocator() else backing;
         lane.* = .{ .stage = stage, .target = target, .part = part, .budget = b, .scratch = .init(from), .keep = .init(from), .outputs = .init(from), .registry = .init(from) };
     }
-    const dir = home orelse try files.corpus(a);
     var shared: ?Shared = if (base_library != null and packages.items.len != 1) try .init(a, io, &base_library.?.front, .within(try @import("../accel/platform.zig").available(io))) else null;
     defer if (shared) |*s| s.deinit();
     var files_of: ?stored.Store = if (opts.stored) |at| try .init(a, io, at, base_library.?.front.crates.items, &budget, w) else null;
@@ -919,7 +923,7 @@ fn execute(io: Io, roots: []const S, opts: Options, stage: Stage, w: *Io.Writer,
         lane.keys = known;
         if (shared) |*s| lane.held = .{ .shared = s, .wait = if (part) |p| &p.slots[i].wait else null };
         if (home) |at| lane.scripts = try Replay.open(lane.outputs.allocator(), io, at, null);
-        lane.cache = .{ .a = lane.registry.allocator(), .io = io, .src_dir = if (corpus != null) packages.items[0].base else try path.join(a, &.{ dir, "src" }), .index_dir = try path.join(a, &.{ dir, "index" }) };
+        lane.cache = .{ .a = lane.registry.allocator(), .io = io, .src_dir = src, .index_dir = try path.join(a, &.{ dir, "index" }) };
     }
     if (home != null and lanes[0].scripts == null) try w.writeAll("no build script outputs with the keys of this source, so their crates are blocked; run: zig build host-scripts && zig-out/bin/blaze-ladder-dev --scripts ~/.blaze/corpus\n");
     defer for (lanes) |*lane| {
