@@ -185,6 +185,8 @@ pub const Session = struct {
         // The library's one default feature is the panic runtime that unwinds. A program holds one runtime.
         var opts = o;
         opts.default_features = try @import("package/cfg.zig").panic(o.target, .target) == .unwind;
+        // As in the library that rustc ships. Without it a panic does not name RUST_BACKTRACE.
+        if (o.features.len == 0) opts.features = &.{"backtrace"};
         return graph.plan(a, &cache, aggregate, opts);
     }
 
