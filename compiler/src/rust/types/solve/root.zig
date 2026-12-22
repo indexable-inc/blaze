@@ -21,6 +21,7 @@ pub fn overflow(t: Term) Result {
     return .{ .status = .overflow, .failed = t };
 }
 pub const Cache = struct {
+    evaluations: if (@import("builtin").is_test) std.atomic.Value(usize) else void = if (@import("builtin").is_test) .init(0) else {},
     slots: [4096]std.atomic.Value(u64) = @splat(.init(0)),
     fn slot(c: *Cache, k: u64) *std.atomic.Value(u64) {
         return &c.slots[(k *% 0x9e3779b97f4a7c15) >> 52];
@@ -62,9 +63,12 @@ const Frame = struct { key: Term, co: bool };
 const Canonical = struct {
     ts: ty.Types,
     ids: std.AutoHashMapUnmanaged(Term, Term) = .empty,
+    small: [8]struct { Term, Term } = undefined,
+    used: usize = 0,
     count: u32 = 0,
     pub fn visit(c: *Canonical, t: Term) anyerror!Term {
         if (!t.isLocal()) return t;
+        for (c.small[0..c.used]) |pair| if (pair[0] == t) return pair[1];
         if (c.ids.get(t)) |v| return v;
         var k = c.ts.get(t);
         const value = switch (k) {
@@ -75,7 +79,10 @@ const Canonical = struct {
             },
             else => try fold.mapChildren(c.ts, t, c),
         };
-        try c.ids.put(c.ts.allocator(), t, value);
+        if (c.used < c.small.len) {
+            c.small[c.used] = .{ t, value };
+            c.used += 1;
+        } else try c.ids.put(c.ts.allocator(), t, value);
         return value;
     }
 };
@@ -110,6 +117,33 @@ pub fn Solver(comptime Q: type) type {
         }
         pub fn object(s: *Self, t: Term, target: Term) anyerror!Result {
             return bounds.object(s, t, target);
+        }
+        // Only for speculative selection. A hit cannot replay variable bindings.
+        pub fn mayApply(s: *Self, input: Term, local: *std.AutoHashMapUnmanaged(Term, bool)) anyerror!bool {
+            const g = try s.table.resolve(input);
+            const global = !g.isLocal() and !s.env.isLocal();
+            const reusable = !s.env.isLocal() and s.table.universe == 0;
+            var canonical: Canonical = .{ .ts = s.ts };
+            defer canonical.ids.deinit(s.ts.allocator());
+            const key = if (reusable and !global) try canonical.visit(g) else g;
+            const negative = (1 << 61) | (@as(u64, @backingInt(s.env)) << 30) | @backingInt(g);
+            if (global and s.cache.slot(negative).load(.monotonic) == negative) return false;
+            if (!global and reusable) if (local.get(key)) |hit| return hit;
+            const reads = s.closure_reads;
+            const cycles = s.cycles;
+            const result = try s.prove(g);
+            const ok = switch (result.status) {
+                .yes => true,
+                .no => false,
+                .ambiguous => return true,
+                .overflow => return error.MethodPredicateOverflow,
+            };
+            if (reads == s.closure_reads and cycles == s.cycles) {
+                if (global) {
+                    if (!ok) s.cache.slot(negative).store(negative, .monotonic);
+                } else if (reusable) try local.put(s.table.a, key, ok);
+            }
+            return ok;
         }
         pub fn prove(s: *Self, input: Term) anyerror!Result {
             const g = if (input.isLocal()) try s.table.resolve(input) else input;
@@ -148,6 +182,9 @@ pub fn Solver(comptime Q: type) type {
             defer s.depth -= 1;
             const snap = s.table.snapshot();
             errdefer s.table.rollback(snap);
+            if (comptime @import("builtin").is_test) if (s.depth == 1) {
+                _ = s.cache.evaluations.fetchAdd(1, .monotonic);
+            };
             var result = s.evaluate(g) catch |err| switch (err) {
                 error.InferenceOverflow, error.FoldOverflow, error.BinderOverflow => overflow(g),
                 else => return err,
