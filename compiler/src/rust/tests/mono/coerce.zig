@@ -255,3 +255,45 @@ test "rust.code the opaque type of an alias is what its defining items give it" 
     // Two values of different types have no common layout.
     try std.testing.expectError(error.GapOpaqueInstantiation, @import("../programs.zig").expectProgram(prelude, "type L=impl Has; #[define_opaque(L)] fn m()->L{1u8} #[define_opaque(L)] fn k()->L{1u16} fn f()->i32{m().size()+k().size()}", 0));
 }
+
+test "rust.code a written cast adjusts its operand once" {
+    var rows: @import("../programs.zig").Rows = .{};
+    const items = "#[lang=\"copy\"] trait Copy {} #[lang=\"unsize\"] trait Unsize<T:?Sized> {} impl<T:?Sized> Copy for &T {} " ++
+        "trait Show{fn show(&self)->i32;} impl Show for i32{fn show(&self)->i32{*self}} ";
+    inline for (.{
+        "fn wide(x:&[i32;2])->&[i32]{x as &[i32]} fn f()->i32{match wide(&[30,7]){[a,b]=>*a+*b,_=>0}}",
+        "fn wide(x:&mut [i32;2])->&mut [i32]{x as &mut [i32]} fn f()->i32{match wide(&mut [30,7]){[a,b]=>*a+*b,_=>0}}",
+        "fn wide(x:&i32)->&dyn Show{x as &dyn Show} fn f()->i32{wide(&37).show()}",
+        // The target is known only after the cast, or is the type of the value.
+        "fn f()->i32{let x=&37; let y=x as _; let z:&i32=y; *z}",
+        // The two lifetimes need not agree, also inside a tuple.
+        "fn pair<'a>(x:(&'a i32,i32))->(&'a i32,i32){x as (&i32,i32)} fn f()->i32{let p=pair((&30,7)); *p.0+p.1}",
+    }) |row| rows.check(@import("../programs.zig").expectSource(items ++ row, 37));
+    try rows.end();
+}
+
+test "rust.code a whole and copies of its parts are bound together" {
+    var rows: @import("../programs.zig").Rows = .{};
+    const items = "#[lang=\"copy\"] trait Copy {} #[lang=\"panic_bounds_check\"] fn bounds(i:usize,n:usize)->!{loop{}} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} #[lang=\"drop_glue\"] unsafe fn glue<T:?Sized>(_:&mut T){} impl<T:?Sized> Copy for *mut T{} " ++
+        "struct C([i32;3]); struct D(*mut i32,i32); impl Drop for D{fn drop(&mut self){unsafe{*self.0=*self.0*10+self.1;}}} enum O{A(D,i32),B} ";
+    inline for (.{
+        "fn f()->i32{let x@C([_,a,b])=C([1,2,4]); let C([p,q,r])=x; p+q*a+b*r+q*b+r*2}",
+        "fn whole(x@C([a,_,b]):C)->i32{let C([p,q,r])=x; a*10+b+p+q+r} fn f()->i32{whole(C([2,3,6]))}",
+        // The part was copied before the reference changed it.
+        "fn f()->i32{let mut v=C([3,4,5]); let ref mut x@C([a,..])=v; x.0=[34,0,0]; a+v.0[0]}",
+        // The guard sees both, and the value ends once.
+        "fn go(l:*mut i32,o:O)->i32{match o{w@O::A(_,n) if n>7=>{let k=w; n},O::A(_,n)=>n*2,O::B=>0}} fn f()->i32{let mut n=0; let a=go(&mut n,O::A(D(&mut n,2),8)); let b=go(&mut n,O::A(D(&mut n,1),4)); a+b+n}",
+    }) |row| rows.check(@import("../programs.zig").expectSource(items ++ row, 37));
+    try rows.end();
+}
+
+test "rust.code a float literal beyond its type is infinity" {
+    var rows: @import("../programs.zig").Rows = .{};
+    const items = "#[lang=\"neg\"] trait Neg{type Output; fn neg(self)->Self::Output;} fn is(b:bool)->i32{if b{37}else{0}} ";
+    inline for (.{
+        "fn f()->i32{let m=1e+16; let x:f16=65504.0; is(x<m)}",
+        "fn f()->i32{let m=1e39_f32; let x:f32=3.4e38; is(x<m && m==m+x)}",
+        "fn f()->i32{let m=1e400_f64; let x:f64=1.7e308; is(x<m && m==m+x)}",
+    }) |row| rows.check(@import("../programs.zig").expectSource(items ++ row, 37));
+    try rows.end();
+}

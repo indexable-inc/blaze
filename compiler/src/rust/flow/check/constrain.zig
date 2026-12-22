@@ -555,6 +555,7 @@ pub fn Constraints(comptime Q: type) type {
                 try s.relate(p.ref.region, k.ref.region, .co, 0);
                 return s.relate(p.ref.ty, k.ref.ty, .co, 0);
             }
+            if (p == .ptr and k == .ptr and s.ts.tag(p.ptr.ty) == .dynamic and s.ts.tag(k.ptr.ty) == .dynamic) return s.relate(p.ptr.ty, k.ptr.ty, .co, 0);
             // The same through a wrapper that coerces as its pointer does: `Pin<&mut dyn Tr>`.
             if (from != to and p == .adt and k == .adt and p.adt.def == k.adt.def and s.wraps(from, 0)) if (s.q.lang(.coerce_unsized)) |tr|
                 if (try s.select(tr, try s.ts.list(&.{ .of(.ty, from), .of(.ty, to) }), 0) != null) return;
@@ -797,7 +798,8 @@ pub fn Constraints(comptime Q: type) type {
         /// What a type owes for being written: its bounds, and `T: 'r` in `&'r T`.
         fn formed(s: *S, t: T, above: usize) anyerror!void {
             if (above == 128) return error.GapRegionDepth;
-            if (try s.quiet(t)) return;
+            // What a parameter owes, the type checker wrote down.
+            if ((s.paid == null or !s.ts.flags(t).has_param) and try s.quiet(t)) return;
             // The language asks nothing about a type that names a binder.
             if (s.ts.flags(t).outer == 0) switch (s.ts.get(t)) {
                 .ref => |v| try s.outlive(v.ty, try s.free(v.region), 0),
@@ -1023,10 +1025,12 @@ pub fn Constraints(comptime Q: type) type {
                 if (s.q.kind(d) == .trait) {
                     try s.prove(try s.traitGoal(d, try query.front(s.q, s.ts, d, args)), depth);
                 }
-                // The signature names the header's own lifetimes through `Self`.
-                if (s.paid) |paid| if (s.q.kind(d) == .impl and (try s.q.impl(d)).trait == null) {
-                    try paid.put(s.a, .{ .def = d, .need = .header, .args = try s.erase(try query.front(s.q, s.ts, d, args)) }, {});
-                };
+                if (s.q.kind(d) == .impl and (try s.q.impl(d)).trait == null) {
+                    // The signature names the header's own lifetimes through `Self`.
+                    if (s.paid) |paid| try paid.put(s.a, .{ .def = d, .need = .header, .args = try s.erase(try query.front(s.q, s.ts, d, args)) }, {});
+                    // `S::new` names `S`, and the impl need not repeat what `S` asks.
+                    try s.formed(try s.land(try fold.subst(s.ts, (try s.q.impl(d)).self, args), .unknown), depth);
+                }
                 d = s.q.parent(d) orelse return;
                 switch (s.q.kind(d)) {
                     .fn_, .assoc_fn, .impl, .trait, .struct_, .enum_, .union_, .variant, .closure => {},
@@ -1063,6 +1067,10 @@ pub fn Constraints(comptime Q: type) type {
                     if (p.term.sort != .ty) return;
                     const got = try s.project(try s.ts.make(.{ .alias = .{ .kind = .projection, .def = p.def, .args = args } }));
                     try s.equate(got, wanted);
+                    // Whoever has the item has the trait, for the same lifetimes.
+                    const asked = s.ts.get(pred).is_projection;
+                    const tr = s.q.parent(p.def) orelse return error.MissingProjectionParent;
+                    try s.pay(try s.ts.make(.{ .is_trait = .{ .trait = tr, .args = try query.front(s.q, s.ts, tr, asked.args), .regions = asked.regions, .constness = .not, .polarity = .positive } }));
                 },
                 .is_trait => |p| if (p.polarity == .positive) {
                     const args = try s.land(p.args, .unknown);
@@ -1588,7 +1596,7 @@ pub fn Constraints(comptime Q: type) type {
             if (s.paid != null and (p == .ref or p == .adt)) if (s.q.lang(.coerce_unsized)) |tr|
                 if (try s.select(tr, try s.ts.list(&.{ .of(.ty, x), .of(.ty, y) }), depth) != null) return;
             // Below a pointer, only the bound of an object can become shorter.
-            if (p != .ref and try s.erase(x) == try s.erase(y)) return if (depth == 0 or k == .dynamic) s.sub(x, y) else s.equate(x, y);
+            if (p != .ref and p != .ptr and try s.erase(x) == try s.erase(y)) return if (depth == 0 or k == .dynamic) s.sub(x, y) else s.equate(x, y);
             if (k == .dynamic) {
                 if (p == .dynamic) {
                     try s.relate(p.dynamic.region, k.dynamic.region, .co, 0);

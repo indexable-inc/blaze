@@ -1250,6 +1250,16 @@ test "rust.body a path through an inferred type finds a trait's item" {
     try t.end();
 }
 
+test "rust.body a projection's value is known before an argument or an async block's result meets it" {
+    var t: Table = .{ .after = " #[lang=\"copy\"] trait Cp{} #[lang=\"sized\"] trait Z{} #[lang=\"future_trait\"] trait Fu{#[lang=\"future_output\"] type O;} struct Or<X,Y>(X,Y); trait Q{} impl<T,X:Fu<O=T>,Y:Fu<O=T>> Q for Or<X,Y>{} fn need<X:Q>(x:X){} trait Two:Fu{fn two<F:Fu<O=Self::O>>(self,f:F)->Or<Self,F> where Self:Z{loop{}}} impl<F:Fu> Two for F{}" ++
+        " trait D{type G;} struct Pin<P>(P); impl<P:D> Pin<P>{fn set(&mut self,v:P::G) where P::G:Z{loop{}}} struct Bx<T>(T); impl<T> D for Bx<T>{type G=T;} trait Bo<T>{} impl<T> Bo<T> for T{} impl<T> Bo<T> for &T{} struct M<T>(T); struct A<B,T>(B,T); fn new<T,B:Bo<M<T>>>(b:B)->A<B,T>{loop{}}" };
+    t.row("fn f<T,X:Fu<O=T>>(x:X){need(x.two(async{loop{}}))}", null);
+    t.row("fn f<T,X:Fu<O=T>>(x:X,v:T){need(x.two(async move{v}))}", null);
+    t.row("fn f<T,X:Fu<O=T>>(x:X){need(x.two(async{1u8}))}", .projection_mismatch);
+    t.row("fn f<'a,T>(m:&mut &'a M<T>,mut s:Pin<Bx<A<&'a M<T>,T>>>){s.set(new(m))}", null);
+    try t.end();
+}
+
 test "rust.body the work of a chain of adapters does not double with each" {
     // Each adapter asks for the inner item in several conditions.
     var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} #[lang=\"fn_once\"] #[rustc_paren_sugar] trait FnOnce<A>{#[lang=\"fn_once_output\"] type Output;} #[lang=\"fn_mut\"] #[rustc_paren_sugar] trait FnMut<A>:FnOnce<A>{}" ++
@@ -1398,6 +1408,14 @@ test "rust.body a shift through a reference has the type of its left side, and a
     object.row("fn f(b:u8){let a=any(); let d:&dyn D=&a; same(a,b)}", null);
     object.row("fn f(b:N){let a=any(); let d:&dyn D=&a; same(a,b)}", .unsatisfied_bound);
     try object.end();
+}
+
+test "rust.body an element that a macro gives with a false cfg is gone" {
+    const t = std.testing;
+    const head = "macro_rules! m { ($(#[$a:meta])* { $e:expr }) => { $(#[$a])* { $e } } } ";
+    try t.expect(try accepts(head ++ "fn f() -> [u8; 2] { [m!(#[cfg(any())] { Gone::A }), m!(#[cfg(all())] { 1 }), #[cfg(all())] m!({ 2 }), #[cfg(all())] m!(#[cfg(any())] { Gone::B })] }"));
+    try t.expect(try accepts(head ++ "fn f() { g(m!(#[cfg(any())] { Gone::A }), m!({ 1 })) } fn g(_: u8) {}"));
+    try t.expect(!try accepts(head ++ "fn f() -> [u8; 2] { [m!(#[cfg(any())] { 1 }), m!(#[cfg(all())] { 1 })] }"));
 }
 
 test "rust.body a variant behind a written type matches through a reference, and a closure for any lifetime can name one" {

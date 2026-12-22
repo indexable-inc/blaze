@@ -24,7 +24,6 @@ const Use = struct {
 pub const State = struct {
     closures: std.ArrayList(t.Closure) = .empty,
     index: IdMap(ids.Def, usize) = .empty,
-    coroutines: IdMap(ids.Def, @import("../../types/query.zig").Coroutine.Kind) = .empty,
     scope: ?*Scope = null,
     mentioned: IdMap(ids.Def, void) = .empty,
     copy_status: IdMap(ids.Def, enum { active, yes, no }) = .empty,
@@ -167,12 +166,20 @@ fn capture(c: anytype, s: *Scope, x: *const h.Closure, out: *t.Closure) anyerror
             continue;
         }
         const last = s.chain.items[use.start];
-        // What a cast does to its operand is settled after the body, but `r as *mut T` always borrows from `*r`.
-        const lent: ?ty.Mutability = if (use.parent != null and c.b.exprs[@backingInt(use.parent.?)] == .cast and !s.borrows.contains(last) and !called and c.ts.tag(base) == .ref) switch (c.ts.get(c.table.shallow(c.expr_ty[@backingInt(use.parent.?)]))) {
-            inline .ptr, .ref => |to| to.mutability,
-            else => null,
-        } else null;
-        for (0..if (lent != null) 1 else if (s.derefs.get(last)) |d| d.n else 0) |_| {
+        var borrow = s.borrows.get(last);
+        var follows: usize = if (s.derefs.get(last)) |d| d.n else 0;
+        // A cast from a reference to a pointer lends what the reference points at.
+        if (follows == 0 and borrow == null and c.ts.tag(base) == .ref) if (use.parent) |parent| switch (c.b.exprs[@backingInt(parent)]) {
+            .cast => |as| switch (c.ts.get(c.table.shallow(c.expr_ty[@backingInt(parent)]))) {
+                .ptr => |to| if (as.value == last) {
+                    follows = 1;
+                    borrow = to.mutability;
+                },
+                else => {},
+            },
+            else => {},
+        };
+        for (0..follows) |_| {
             // A pointer is followed, not borrowed, and no place behind it is captured.
             if (c.ts.tag(base) == .ptr) indirect = true;
             if (c.ts.tag(base) != .ref) break;
@@ -191,7 +198,6 @@ fn capture(c: anytype, s: *Scope, x: *const h.Closure, out: *t.Closure) anyerror
                 continue;
             }
         }
-        var borrow = lent orelse s.borrows.get(last);
         if (use.parent) |parent| switch (c.b.exprs[@backingInt(parent)]) {
             inline .assign, .assign_op => |op| if (op.lhs == last) {
                 borrow = .mut;
@@ -344,7 +350,6 @@ const solve = @import("../../types/solve/root.zig");
 
 pub fn prove(c: anytype, s: anytype, pred: T) anyerror!?Result {
     if (comptime !@hasField(@TypeOf(c.*), "lambda")) return null;
-    if (try @import("coroutine.zig").prove(c, pred)) |ok| return if (ok) solve.yes else solve.no(pred);
     const quantified = switch (c.ts.get(pred)) {
         inline .is_trait, .is_projection => |p| blk: {
             // The solver decides whether a closure is const.

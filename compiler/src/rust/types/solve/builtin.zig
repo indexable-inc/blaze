@@ -131,7 +131,13 @@ pub fn evaluate(s: anytype, goal: Term) anyerror!?Result {
                 },
                 else => unreachable,
             };
-            return check(try relate.eq(s.table, p.is_projection.term.term(), try fold.subst(s.ts, value, c.args)), goal);
+            var output = try s.asCompared(try fold.subst(s.ts, value, c.args));
+            const answer = try s.normalize(&output);
+            if (answer.status != .yes) return answer;
+            var wanted = p.is_projection.term.term();
+            const rhs = try s.normalize(&wanted);
+            if (rhs.status != .yes) return rhs;
+            return check(try relate.eq(s.table, wanted, output), goal);
         },
         else => {},
     };

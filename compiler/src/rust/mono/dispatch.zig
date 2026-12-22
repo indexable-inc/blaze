@@ -13,6 +13,7 @@ const Solver = solving.solve.Solver(*Worker);
 const intrinsics = @import("intrinsics.zig");
 const Interface = @import("../code/virtual.zig").Interface;
 const callable = @import("callable.zig");
+const linked = @import("linked.zig");
 const Symbol = struct { name: ids.Symbol, kind: enum { hook, internal, exported } };
 
 /// `def` is none when the program defines the symbol twice.
@@ -533,48 +534,12 @@ pub fn thunk(a: std.mem.Allocator, ts: ty.Types, signature: ty.Sig, symbol: u32,
     return b.finish();
 }
 
-/// The import spelling of a foreign item: `library!name` when its block links a framework.
-pub fn importName(a: std.mem.Allocator, q: *items.CrateDatabase.Worker, block: ids.Def, d: ids.Def) ![]const u8 {
+/// The import spelling of a foreign item: `library!name` when its block links a library.
+pub fn importName(a: std.mem.Allocator, q: *Worker, block: ids.Def, d: ids.Def, target: ?linked.Target) ![]const u8 {
     const name = try linkName(q, d);
     if (std.mem.findScalar(u8, name, '!') != null) return error.GapForeignName;
-    const framework = try linkedFramework(a, q, block) orelse return name;
-    return std.fmt.allocPrint(a, "/System/Library/Frameworks/{0s}.framework/{0s}!{1s}", .{ framework, name });
-}
-
-// A framework's install path follows from its name. Every other kind needs a library search.
-fn linkedFramework(a: std.mem.Allocator, q: *items.CrateDatabase.Worker, block: ids.Def) !?[]const u8 {
-    var result: ?[]const u8 = null;
-    for (q.attrs(block)) |place| {
-        const home = q.db.crates[block.crate];
-        const tree = &q.src(block, place).tree;
-        if (tree.tag(place.node) != .attr) continue;
-        const attr = tree.as(.attr, place.node);
-        const segments = tree.list(tree.as(.path, attr.path).segments);
-        if (segments.len != 1) continue;
-        const v = home.view(place.buffer);
-        if (!std.mem.eql(u8, v.word(@backingInt(tree.token(segments[0]))), "link")) continue;
-        var i = @backingInt(attr.args.start);
-        const end = @backingInt(attr.args.end);
-        if (result != null or end - i < 2 or v.tokens.tags[i] != .l_paren or v.mate[i] + 1 != end) return error.GapLinkedLibrary;
-        i += 1;
-        var name: ?[]const u8 = null;
-        var framework = false;
-        while (i + 1 < end) : (i += 4) {
-            if (i + 3 >= end or v.tokens.tags[i + 1] != .eq) return error.GapLinkedLibrary;
-            const value = try @import("../names/builtin.zig").decode(a, v, i + 2);
-            const key = v.word(i);
-            if (std.mem.eql(u8, key, "name")) {
-                name = value;
-            } else if (std.mem.eql(u8, key, "kind") and std.mem.eql(u8, value, "framework")) {
-                framework = true;
-            } else return error.GapLinkedLibrary;
-            if (i + 4 < end and v.tokens.tags[i + 3] != .comma) return error.GapLinkedLibrary;
-        }
-        const found = name orelse return error.GapLinkedLibrary;
-        if (!framework or found.len == 0 or std.mem.findAny(u8, found, "/!\x00") != null) return error.GapLinkedLibrary;
-        result = found;
-    }
-    return result;
+    const library = try linked.library(a, q, block, target) orelse return name;
+    return std.fmt.allocPrint(a, "{s}!{s}", .{ library, name });
 }
 
 pub fn linkName(q: *Worker, d: ids.Def) ![]const u8 {

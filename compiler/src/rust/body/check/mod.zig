@@ -256,9 +256,14 @@ pub fn Context(comptime Q: type) type {
         /// A function's own arguments follow from the pointer that it became.
         fn lateCasts(c: *C) anyerror!void {
             for (c.late_casts.items) |x| {
+                // What the defaults settled can still name the target.
+                if (c.ts.tag(c.table.shallow(x.target)) == .infer) try calls.solve(c, false);
                 const from = c.table.shallow(x.source);
                 const to = c.table.shallow(x.target);
-                if (coerces(c.ts.get(to))) _ = try castInto(c, x.value, from, to);
+                const k = c.ts.get(to);
+                // Nothing coerces the operand after this, so a target named later would go unchecked.
+                if (k == .infer and k.infer.kind == .general) return c.fault(x.value, .type_annotations_needed, to, .err);
+                if (coerces(k)) _ = try castInto(c, x.value, from, to);
             }
             for (c.nested.items) |child| {
                 c.lend(child);
@@ -745,7 +750,7 @@ fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anye
         const subst = try calls.freshArgs(c, d);
         const raw = if (path.args.len != 0) try associated.explicit(c, e, d, subst, &path.args[0]) else subst;
         try associated.given(c, e, try types.fold.subst(c.ts, try c.q.typeOf(d), raw));
-        fixed = try fieldType(c, d, subst);
+        fixed = try c.table.resolve(try fieldType(c, d, subst));
         if (c.ts.tag(fixed.?) != .adt) return error.RecordAlias;
         d = c.ts.get(fixed.?).adt.def;
     }
