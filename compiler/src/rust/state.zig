@@ -215,7 +215,6 @@ pub const Gap = error{
     GapLinkage,
     GapLinkedLibrary,
     GapLiteral,
-    GapLoanCount,
     GapLoanGuess,
     GapLocationAbi,
     GapLocationLayout,
