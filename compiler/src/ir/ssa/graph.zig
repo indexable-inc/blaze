@@ -29,7 +29,7 @@ pub fn readVarRecursive(self: *SsaBuilder, var_id: VarId, blk: BlockId) Allocato
         try self.hold(var_id, blk, v);
         return v;
     }
-    const phi = try self.createPhiNode(blk, self.typeOf(var_id));
+    const phi = try self.createPhiNode(blk, try self.typeOf(var_id));
     // Publish before recursive reads so loop backedges see the phi.
     try self.hold(var_id, blk, phi);
     if (!block.sealed) {

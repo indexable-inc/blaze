@@ -57,8 +57,9 @@ test "rust.mono reachable function items share dense ids and ignore dead bodies"
     try std.testing.expectEqual(8, out.module.rodata_alignment);
     try std.testing.expectEqual(3, std.mem.readInt(u32, out.module.rodata.items[0..4], .little));
     try std.testing.expect(out.module.vtable_entries.items[0].callee < out.module.functions.items.len);
-    try std.testing.expectEqual(2, out.chain);
-    try std.testing.expectEqual(3, out.module.functions.items.len);
+    // `main`, `through` and `call`; then `get`, and the function that asks the table for it.
+    try std.testing.expectEqual(3, out.chain);
+    try std.testing.expectEqual(5, out.module.functions.items.len);
     out = .{};
     try single(arena.allocator(), start_fixture, null, &out);
     try std.testing.expectEqual(2, out.entry);
@@ -281,7 +282,7 @@ test "rust.mono bounded parallel scoring retains only reached instances" {
         if (f.why) |why| {
             // Its code met the refused field after the queries had run.
             refused += 1;
-            try t.expectEqualStrings(if (std.mem.indexOfScalar(u8, "mn", session.symbols.get(root.row(f.def).name)[0]) == null) "E0107" else "refused name", session.symbols.get(why.reason));
+            try t.expectEqualStrings(if (std.mem.indexOfScalar(u8, "mn", session.symbols.get(root.column(f.def, .name))[0]) == null) "E0107" else "refused name", session.symbols.get(why.reason));
         } else if (std.mem.startsWith(u8, f.reason, "ConstantPanics")) {
             panics += 1;
             try t.expect(std.mem.endsWith(u8, f.reason, "::V<u16>"));

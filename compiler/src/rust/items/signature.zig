@@ -18,7 +18,7 @@ pub fn signature(q: anytype, d: Def) Error!query.Signature {
     switch (q.node(d)) {
         .item_fn => |f| {
             var flags = f.flags;
-            if (@import("data.zig").hasAttribute(q, d, "rustc_comptime")) flags.is_const = true;
+            if (@import("data.zig").hasAttribute(q, d, .rustc_comptime)) flags.is_const = true;
             var abi = f.abi;
             var owner = d;
             if (q.parent(d)) |parent| {

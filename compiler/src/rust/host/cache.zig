@@ -69,8 +69,11 @@ pub const Final = enum {
 };
 const Refused = struct { err: Final, said: S };
 
-/// Names what a script or a macro can read below `path`. What it made itself holds no link.
-pub fn snapshot(a: A, io: std.Io, path: S, of: enum { package, made }, known: ?*Known) !Digest {
+/// What is hashed. `made`: what a script wrote, with the directories that it could read, which are in the key of its run.
+pub const Tree = union(enum) { package, made: []const S };
+
+/// Names what a script or a macro can read below `path`.
+pub fn snapshot(a: A, io: std.Io, path: S, of: Tree, known: ?*Known) !Digest {
     var dir = try Dir.cwd().openDir(io, path, .{ .iterate = true, .follow_symlinks = false });
     defer dir.close(io);
     var walk = try dir.walk(a);
@@ -94,7 +97,10 @@ pub fn snapshot(a: A, io: std.Io, path: S, of: enum { package, made }, known: ?*
                 .directory => null,
                 // A script can follow it only to what is hashed here or as another grant.
                 .sym_link => blk: {
-                    if (of == .made) return error.UnsupportedHostFile;
+                    switch (of) {
+                        .package => {},
+                        .made => |grants| break :blk try link(a, io, dir, item.path, path, grants),
+                    }
                     var buffer: [std.fs.max_path_bytes]u8 = undefined;
                     var h = Hash.init(.{});
                     add(&h, "link");
@@ -112,6 +118,36 @@ pub fn snapshot(a: A, io: std.Io, path: S, of: enum { package, made }, known: ?*
         if (item.digest) |d| add(&h, &d) else add(&h, "");
     }
     return finish(&h);
+}
+
+/// A link that a script made. Whoever reads the output follows it without the script's sandbox, so it may only lead to
+/// what the script could read. A place in the output itself counts from there: the directory follows the tools.
+fn link(a: A, io: std.Io, dir: Dir, name: S, out: S, grants: []const S) !Digest {
+    const to = dir.realPathFileAlloc(io, name, a) catch |err| return switch (err) {
+        error.FileNotFound, error.SymLinkLoop => error.UnsupportedHostFile,
+        else => err,
+    };
+    var h = Hash.init(.{});
+    add(&h, "link");
+    if (try inside(a, io, to, out)) |place| {
+        add(&h, "output");
+        add(&h, place);
+        return finish(&h);
+    }
+    for (grants) |grant| if (try inside(a, io, to, grant) != null) {
+        add(&h, "grant");
+        add(&h, to);
+        return finish(&h);
+    };
+    return error.UnsupportedHostFile;
+}
+
+/// The rest of `to` below `directory`.
+fn inside(a: A, io: std.Io, to: S, directory: S) !?S {
+    const real = try Dir.cwd().realPathFileAlloc(io, directory, a);
+    if (!std.mem.startsWith(u8, to, real)) return null;
+    const rest = to[real.len..];
+    return if (rest.len == 0 or std.fs.path.isSep(rest[0])) rest else null;
 }
 
 pub const Image = struct {
@@ -171,7 +207,54 @@ test "rust.host a build does not change what a package is, and its files and lin
     try tmp.dir.deleteFile(t.io, "link");
     try tmp.dir.symLink(t.io, "b", "link", .{});
     try t.expect(!std.mem.eql(u8, &linked, &try snapshot(a, t.io, base, .package, null)));
-    try t.expectError(error.UnsupportedHostFile, snapshot(a, t.io, base, .made, null));
+}
+
+test "rust.host a link in an output leads only to what the script could read" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const at = struct {
+        fn f(b: A, root: S, name: S) !S {
+            return std.fs.path.join(b, &.{ root, name });
+        }
+    }.f;
+    for ([_]S{ "one", "two", "app", "app-secret" }) |name| {
+        try tmp.dir.createDirPath(t.io, name);
+        try tmp.dir.writeFile(t.io, .{ .sub_path = try at(a, name, "file"), .data = "1" });
+    }
+    const grants = [_]S{try at(a, base, "app")};
+    const Case = struct { to: S, good: bool };
+    for ([_]Case{
+        .{ .to = "file", .good = true },
+        .{ .to = "../app/file", .good = true },
+        .{ .to = "../app", .good = true },
+        .{ .to = "../app-secret/file", .good = false },
+        .{ .to = "../app/../app-secret", .good = false },
+        .{ .to = "/", .good = false },
+        .{ .to = "nothing", .good = false },
+        .{ .to = "link", .good = false },
+    }) |case| {
+        var got: [2]Digest = undefined;
+        for ([_]S{ "one", "two" }, &got) |out, *digest| {
+            const name = try at(a, out, "link");
+            try tmp.dir.symLink(t.io, case.to, name, .{});
+            defer tmp.dir.deleteFile(t.io, name) catch {};
+            const answer = snapshot(a, t.io, try at(a, base, out), .{ .made = &grants }, null);
+            if (case.good) digest.* = try answer else try t.expectError(error.UnsupportedHostFile, answer);
+        }
+        if (case.good) try t.expectEqual(got[0], got[1]);
+    }
+    const plain = try snapshot(a, t.io, try at(a, base, "one"), .{ .made = &grants }, null);
+    try tmp.dir.symLink(t.io, try at(a, base, "one/file"), "one/link", .{});
+    const absolute = try snapshot(a, t.io, try at(a, base, "one"), .{ .made = &grants }, null);
+    try t.expect(!std.mem.eql(u8, &plain, &absolute));
+    try tmp.dir.symLink(t.io, "file", "two/link", .{});
+    try t.expectEqual(absolute, try snapshot(a, t.io, try at(a, base, "two"), .{ .made = &grants }, null));
 }
 
 const Transcript = @import("records.zig").Transcript;
@@ -283,8 +366,8 @@ pub const Cache = struct {
         self.runner.program = image.program;
         const id = try self.key(a, image, env, without);
         if (self.records.get(id)) |record| {
-            const generated = try snapshot(a, io, out, .made, self.known);
-            if (!std.mem.eql(u8, &generated, &record.generated)) return error.ChangedHostOutput;
+            const generated = try self.made(a, image, out);
+            if (!std.mem.eql(u8, &generated, &record.generated)) return self.changed(out);
             return record.result;
         }
         const saved = if (self.store) |dir| try self.still(a, dir, id, out) else null;
@@ -302,9 +385,9 @@ pub const Cache = struct {
             break :blk try self.runner.run(self.arena, image.library, image.source, out, env);
         };
         result.out_dir = try self.arena.dupe(u8, out);
-        const generated = try snapshot(a, io, out, .made, self.known);
+        const generated = try self.made(a, image, out);
         if (saved) |entry| {
-            if (!std.mem.eql(u8, &generated, &entry.generated)) return error.ChangedHostOutput;
+            if (!std.mem.eql(u8, &generated, &entry.generated)) return self.changed(out);
         } else if (self.store) |dir| {
             // Before the transcript, which counts only with them.
             const asked = try beside(a, id, ".asked");
@@ -315,6 +398,18 @@ pub const Cache = struct {
         result.digest = said(result.stdout, out, &generated);
         try self.records.put(self.arena, id, .{ .result = result, .generated = generated });
         return result;
+    }
+
+    fn made(self: *Cache, a: A, image: Image, out: S) !Digest {
+        return snapshot(a, self.runner.io, out, .{ .made = try std.mem.concat(a, S, &.{ &.{image.source}, image.reads }) }, self.known) catch |err| {
+            if (err == error.UnsupportedHostFile) self.runner.diagnostic = try std.mem.concat(self.arena, u8, &.{ out, " holds a link to what the script cannot read, or neither a file nor a directory" });
+            return err;
+        };
+    }
+
+    fn changed(self: *Cache, out: S) !host.Output {
+        self.runner.diagnostic = try std.mem.concat(self.arena, u8, &.{ out, " is not as the recorded run left it" });
+        return error.ChangedHostOutput;
     }
 
     /// The grants of `image` are the runner's.

@@ -379,7 +379,7 @@ fn Search(comptime S: type) type {
         /// A function that std lets every body promote, or one that this constant calls in any case.
         fn runs(w: *W, call: E, def: ids.Def) bool {
             if (@import("../../body/check/given.zig").of(w.t.given, call).len != 0) return false;
-            return w.certain.contains(call) or @import("../../items/data.zig").hasAttribute(w.solver.q, def, "rustc_promotable");
+            return w.certain.contains(call) or @import("../../items/data.zig").hasAttribute(w.solver.q, def, .rustc_promotable);
         }
 
         fn arithmetic(w: *W, b: @FieldType(hir.Node, "binary"), depth: usize) anyerror!bool {

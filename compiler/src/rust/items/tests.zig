@@ -258,7 +258,7 @@ test "rust.items inline constants keep their syntactic expectation after expansi
     const expected = [_]?ty.Term{ .unit, .unit, .bool, .unit, .usize, .bool, .usize, null, .bool, .prim(.u32) };
     var count: usize = 0;
     for (db.definitions) |d| {
-        if (q.kind(d) != .anon_const or q.kind(q.row(d).parent) != .fn_ or q.name(q.row(d).parent) != try q.symbol("f")) continue;
+        if (q.kind(d) != .anon_const or q.kind(q.column(d, .parent)) != .fn_ or q.name(q.column(d, .parent)) != try q.symbol("f")) continue;
         if (count >= expected.len) {
             const result = q.types.get(try q.typeOf(d)).adt;
             const n = q.types.items(result.args)[0].term();

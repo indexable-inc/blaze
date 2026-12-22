@@ -267,6 +267,7 @@ const State = struct {
                 continue;
             }
             var origin = s.input.origin(k);
+            if (k == start and (f.kind == .path or f.kind == .ident)) origin.wrap = if (@backingInt(marker.edition) < @backingInt(ids.Edition.rust2021)) .bare else .syntax;
             // Inside of delimiters `<` can compare.
             if ((f.kind == .path or f.kind == .ty) and k >= enclosed) switch (tags[k]) {
                 .l_paren, .l_brace, .l_bracket => enclosed = s.input.mate(k),
@@ -439,6 +440,30 @@ test "rust.names transcribe nested repetition, counts, identifier construction a
     }
     const bad = try tt.lex(a, symbols, "$($x)*", .rust2021);
     try t.expectError(error.MetavariableStillRepeating, run(a, a, bad, 0, @intCast(bad.tokens.tags.len - 1), input, captures, context));
+}
+
+test "rust.names a captured path or name keeps that a macro from before 2021 puts it" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const symbols = try a.create(tt.Symbols);
+    try symbols.init(a);
+    defer symbols.deinit();
+    const parse = @import("../syntax/parse.zig").parse;
+    const input = try tt.lex(a, symbols, "a::B", .rust2021);
+    const name = try tt.lex(a, symbols, "B", .rust2021);
+    // What rustc 1.101 takes for `&$x` of each kind, where the macro's crate is of the edition and `B` is a trait.
+    inline for (.{ .{ "$x:path", .rust2018, true }, .{ "$x:path", .rust2015, true }, .{ "$x:path", .rust2021, false }, .{ "$x:ident", .rust2018, true }, .{ "$x:ident", .rust2024, false }, .{ "$x:ty", .rust2018, false }, .{ "$x:tt", .rust2018, false } }) |case| {
+        const given = if (comptime std.mem.endsWith(u8, case[0], "path") or std.mem.endsWith(u8, case[0], "ty")) input else name;
+        const pattern = try tt.lex(a, symbols, case[0], case[1]);
+        const captures = (try matching.run(a, pattern, 0, @intCast(pattern.tokens.tags.len - 1), given, 0, @intCast(given.tokens.tags.len - 1), parse)).?;
+        const template = try tt.lex(a, symbols, "& $x", case[1]);
+        const got = try run(a, a, template, 0, @intCast(template.tokens.tags.len - 1), given, captures, @fromBackingInt(9));
+        const at = std.mem.indexOfScalar(Tag, got.tags, .ident).?;
+        try t.expectEqual(case[2], got.origin.at(at).wrap == .bare);
+        for (0..got.tags.len) |i| if (i != at) try t.expect(got.origin.at(i).wrap != .bare);
+    }
 }
 
 test "rust.names forward nonterminals and desugar documentation before matching" {

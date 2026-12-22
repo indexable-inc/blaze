@@ -1,4 +1,4 @@
-//! hashbrown = "=0.15.5"
+//! hashbrown = "=0.17.1"
 use hashbrown::{HashMap, HashSet, hash_map::Entry};
 fn main() {
     let mut count: HashMap<&str, usize> = HashMap::new();

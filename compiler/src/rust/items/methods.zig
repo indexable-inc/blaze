@@ -36,7 +36,7 @@ pub fn check(q: anytype, member: Def, decl: Def, args: ty.List, projections: any
     }
     if (g.own.len != required_g.own.len) return q.fail(member, "E0049");
     for (g.own, required_g.own) |actual, formal| {
-        if (actual.sort != formal.sort) return q.fail(member, "E0049");
+        if (actual.sort != formal.sort) return q.fail(member, "E0053");
         if (actual.synthetic != formal.synthetic) return q.fail(member, "E0643");
         // No parameter can stand in the type of a constant, so nothing is substituted.
         if (actual.sort == .const_ and try q.typeOf(actual.def) != try q.typeOf(formal.def)) return q.fail(member, "E0053");
@@ -340,7 +340,7 @@ fn SuperTypes(comptime Q: type) type {
                 error.AmbiguousImpl => return t,
                 else => return err,
             } orelse return t;
-            if (ts.flags(inst.args).has_infer) return t;
+            if (inst.args.isLocal()) return t;
             const imp = try s.q.impl(inst.def);
             const member = imp.provides(s.q, p.def) orelse return t;
             if (s.q.node(member).item_type.flags.is_default or s.q.node(inst.def).item_impl.flags.is_default) return t;
