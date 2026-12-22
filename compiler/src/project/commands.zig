@@ -394,6 +394,8 @@ test "rust.check build writes a program for every target from any machine" {
     try tmp.dir.writeFile(t.io, .{ .sub_path = "app/Cargo.toml", .data = "[package]\nname='app'\nversion='1.0.0'\nedition='2021'\n" });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data =
         \\#![no_main]
+        \\#![feature(lang_items)]
+        \\#[lang = "panic_cannot_unwind"] fn stuck() -> ! { loop {} }
         \\unsafe extern "C" { fn abs(x: i32) -> i32; }
         \\#[cfg(target_os = "macos")] fn system() -> i32 { 1 }
         \\#[cfg(target_os = "linux")] fn system() -> i32 { 2 }
