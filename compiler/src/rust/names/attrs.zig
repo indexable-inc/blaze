@@ -157,10 +157,11 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, at: Place, out: *Attrs) !void {
         return;
     }
     if (eq(name, "path") or eq(name, "lang") or eq(name, "rustc_diagnostic_item")) {
-        if (end < start or end - start != 2 or tags[start] != .eq or
-            (tags[start + 1] != .str_lit and tags[start + 1] != .raw_str_lit))
+        if (end <= start or tags[start] != .eq) return c.fault(at, .invalid_attribute, name);
+        const r = (cfg.Range{ .start = start + 1, .end = end }).ungroup(v);
+        if (r.end - r.start != 1 or (tags[r.start] != .str_lit and tags[r.start] != .raw_str_lit))
             return c.fault(at, .invalid_attribute, name);
-        const value = lexer.unescapeStringLit(c.a, v.word(start + 1), @fromBackingInt(@backingInt(tags[start + 1]))) catch |e| switch (e) {
+        const value = lexer.unescapeStringLit(c.a, v.word(r.start), @fromBackingInt(@backingInt(tags[r.start]))) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             error.InvalidLiteral => return c.fault(at, .invalid_attribute, name),
         };
@@ -319,4 +320,42 @@ test "rust.names generated attributes preserve paths, arguments and safety" {
         try testing.expectEqual(i == 1, attr.args.start == attr.args.end);
         try testing.expect(isInert(name) or isTool(v.word(r.start)));
     }
+}
+
+test "rust.names forwarded meta and literal fragments in conditional attributes" {
+    const fixture = struct {
+        fn source(_: A, _: Str) anyerror!Str {
+            return
+            \\macro_rules! declare {
+            \\    ($pred:meta, $width:literal, $key:literal) => {
+            \\        #[cfg(all($pred, target_pointer_width = $width))]
+            \\        #[cfg_attr($pred, rustc_diagnostic_item = $key)]
+            \\        pub struct Item;
+            \\    }
+            \\}
+            \\declare!(not(windows), "64", "kept");
+            \\declare!(windows, "64", "wrong_platform");
+            \\declare!(unix, "32", "wrong_width");
+            ;
+        }
+    };
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const symbols = try a.create(tt.Symbols);
+    try symbols.init(a);
+    defer symbols.deinit();
+    const c = try @import("crate.zig").build(a, .{
+        .symbols = symbols,
+        .id = @fromBackingInt(0),
+        .name = "sample",
+        .file = "lib.rs",
+        .read = fixture.source,
+        .edition = .rust2021,
+        .cfg = cfg.appleSilicon,
+    });
+    try t.expectEqual(0, c.faults().len);
+    try t.expectEqual(1, c.diagnosticItems().len);
+    try t.expectEqualStrings("kept", c.text(c.diagnosticItems()[0].name));
 }
