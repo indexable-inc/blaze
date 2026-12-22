@@ -165,6 +165,7 @@ comptime {
     _ = @import("rust/mono/glue.zig");
     _ = @import("rust/mono/linked.zig");
     _ = @import("rust/mono/native.zig");
+    _ = @import("rust/mono/sections.zig");
     _ = @import("rust/names/attrs.zig");
     _ = @import("rust/names/builtin.zig");
     _ = @import("rust/names/builtin/asm.zig");

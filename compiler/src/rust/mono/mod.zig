@@ -31,6 +31,8 @@ const Body = cfg.Body;
 const adapters = @import("dispatch.zig");
 const intrinsics = @import("intrinsics.zig");
 const assembly = @import("assembly.zig");
+const sections = @import("sections.zig");
+const Sections = sections.Sections;
 const calls = code.calls;
 const unrolling = @import("expand.zig");
 const record = @import("record.zig");
@@ -209,6 +211,7 @@ pub const Queue = struct {
     /// The graphs that hold for one list of arguments only. See `graph`.
     narrow: IdMap(Narrow, *const Family) = .empty,
     globals: assembly.Globals = .{},
+    sections: Sections = .{},
     /// The crate is measured without the crates that use it, which may define what it declares.
     open: bool = false,
     assembled: assembly.Known = .empty,
@@ -422,6 +425,7 @@ pub const Queue = struct {
                 try self.bind(own, depth);
                 return self.pool.statics.put(self.pool.allocator, d, self.pool.statics.get(own) orelse return error.GapForeignStatic);
             }
+            if (try Sections.bound(self, adapters.symbolName(self.q, d))) |home| return self.pool.boundary(d, home);
             const name = try adapters.importName(self, owner, d);
             return self.pool.foreignStatic(d, try self.out.module.internExternSym(self.a, name));
         }
@@ -429,13 +433,25 @@ pub const Queue = struct {
             self.out.constant = d;
         };
         if (depth >= 128) return error.ConstantDepth;
+        const section = self.q.db.crates[d.crate].metadata.items[d.index].link_section;
+        if (section) |s| {
+            if (thread) return error.GapLinkSection;
+            try sections.check(self.out.target, self.q.text(s));
+        }
         const body = (try self.graph(try .closed(self, d, T.no_args))).body;
         const t = try self.represent(body.locals[0].ty, T.no_args);
         const writable = mutable or !try self.frozen(t);
         if (thread) return self.pool.threadLocal(d, t, try self.run(body, T.no_args, depth + 1), writable);
         const shape = try self.layout.get(t);
         try self.pool.begin(d, shape.size, shape.alignment, writable);
+        self.pool.images.items[@backingInt(self.pool.statics.get(d).?)].reserved = self.sections.reserved.get(d);
         try self.pool.end(d, self.run(body, T.no_args, depth + 1));
+    }
+
+    pub fn staticLayout(self: *Queue, d: Def) !struct { size: u64, alignment: u32 } {
+        const body = (try self.graph(try .closed(self, d, T.no_args))).body;
+        const shape = try self.layout.get(try self.represent(body.locals[0].ty, T.no_args));
+        return .{ .size = shape.size, .alignment = shape.alignment };
     }
 
     /// Whether a shared reference to a value of `t` rules out writes to it.
@@ -1049,7 +1065,7 @@ pub const Queue = struct {
 
     /// Demands the functions that newly placed memory points at. A record names that memory, so the body that
     /// happened to place it does not ask for them.
-    fn placed(self: *Queue, depth: u32) anyerror!void {
+    pub fn placed(self: *Queue, depth: u32) anyerror!void {
         const asks = self.mute();
         defer self.asks = asks;
         while (self.pool.wanted.pop()) |item| {
@@ -1117,6 +1133,9 @@ pub const Queue = struct {
         if (job.external == null and job.machine == null and job.bounds == null and job.shim == null and job.forward == null) {
             const f = self.ts.get(job.key).fn_def;
             self.out.at = f.def;
+            if (self.q.db.crates[f.def.crate].metadata.items[f.def.index].link_section) |s| {
+                if (!sections.plainCode(self.out.target orelse return error.GapLinkSection, self.q.text(s))) return error.GapLinkSection;
+            }
             if (self.q.kind(f.def) != .closure and has(self.q, f.def, "naked")) {
                 if (self.asks != null) self.outside = true;
                 const machine = try assembly.naked(self, try self.named(job.key), f.args, job.depth);
@@ -1425,6 +1444,7 @@ pub const Queue = struct {
         var arena = std.heap.ArenaAllocator.init(backing);
         defer arena.deinit();
         self.scratch = arena.allocator();
+        try self.sections.place(self, coverage);
         const lanes = if (workers) |pool| pool.threadCount() else 0;
         const arenas = try self.a.alloc(std.heap.ArenaAllocator, lanes);
         for (arenas) |*slot| slot.* = .init(backing);
@@ -1481,6 +1501,7 @@ pub const Queue = struct {
     }
 
     pub fn finish(self: *Queue, workers: ?*work.WorkPool) !void {
+        try self.sections.place(self, null);
         var i: usize = 0;
         while (i < self.jobs.items.len) : (i += 1) try self.prepare(i);
         try @import("effects/mod.zig").check(self);
@@ -1548,7 +1569,7 @@ pub const Coverage = struct {
         return slot.value_ptr.*;
     }
 
-    fn failed(c: *Coverage, q: *Queue, prior: usize, d: Def, err: anyerror) !void {
+    pub fn failed(c: *Coverage, q: *Queue, prior: usize, d: Def, err: anyerror) !void {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         if (err == error.GapVendorIntrinsic or err == error.GapScalableVector) {
             // One cause, whatever the intrinsic or the vector.
@@ -1617,6 +1638,8 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
             if (queue.jobs.items.len != i + 1) return error.DuplicateRoot;
         }
         try queue.finish(workers);
+        // Nothing here runs before the roots.
+        if (queue.sections.starts.len != 0) return error.GapLinkSection;
         return;
     }
     if (out.test_mode) return native.tests(&queue, root, workers);
@@ -1673,19 +1696,28 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
     }
     if (measurement) |m| return queue.measure(m.backing, m.coverage, workers);
     try queue.finish(workers);
-    if (wrap) {
+    if (wrap or queue.sections.starts.len != 0) {
         var b = try ssa.SsaBuilder.init(a, "", &.{ .u64, .u64 }, .u64);
         defer b.deinit();
         b.switchToBlock(try b.createBlock());
         const shift = try b.constU64(32);
+        // Darwin passes argc as a C int.
         const argc = try b.asr(try b.shl(try b.param(0), shift), shift);
-        // Darwin passes argc as a C int. The default Unix SIGPIPE mode is zero.
+        try queue.sections.enter(&queue, &b, argc, try b.param(1));
+        if (!wrap) {
+            // Rust or C, the program's `main` keeps the convention of the system.
+            try b.ret(try b.callIndirect(try b.fnPtr(0), .u64, &.{ try b.param(0), try b.param(1) }));
+            out.entry = try out.module.addFunction(a, try b.finish());
+            return;
+        }
+        // The default Unix SIGPIPE mode is zero.
         try b.ret(try b.call(0, .u64, &.{ try b.fnPtr(1), argc, try b.param(1), try b.constU64(0) }));
         out.entry = try out.module.addFunction(a, try b.finish());
     }
 }
 
 test {
+    _ = @import("sections.zig");
     _ = @import("vectors.zig");
     _ = @import("intrinsics.zig");
     _ = @import("callable.zig");

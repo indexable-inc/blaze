@@ -205,6 +205,7 @@ pub const Gap = error{
     GapLinearProjection,
     GapLinearType,
     GapLinearTypeDepth,
+    GapLinkSection,
     GapLinkage,
     GapLinkedLibrary,
     GapLiteral,

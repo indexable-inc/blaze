@@ -30,6 +30,8 @@ pub const Image = struct {
     pointers: []const Link = &.{},
     /// Where the module keeps it. Set when generated code first needs an address.
     home: ?Home = null,
+    /// Where it has to lie: room that the module keeps for it.
+    reserved: ?Home = null,
     /// The program may write to it: a `static mut`, or one with interior mutability.
     writable: bool = false,
     /// The function, as an item type, that this stands for. It has no bytes, and its home only says that `wanted` has had it.
@@ -195,6 +197,11 @@ pub const Pool = struct {
         try pool.statics.put(pool.allocator, def, id);
         if (pool.traced) try pool.owners.put(pool.allocator, id, def);
     }
+    /// A foreign static that stands for an address in the module.
+    pub fn boundary(pool: *Pool, def: ids.Def, home: Image.Home) !void {
+        const id = try pool.add(.{ .bytes = &.{}, .alignment = 1, .writable = true, .static = true, .home = home });
+        try pool.statics.put(pool.allocator, def, id);
+    }
     /// Give an image, and all it points at, an address in the module.
     pub fn place(pool: *Pool, id: ImageId, writable: bool) anyerror!void {
         const it = &pool.images.items[@backingInt(id)];
@@ -221,6 +228,17 @@ pub const Pool = struct {
                 it.home = pool.image(slot.key_ptr.*).home;
                 return;
             }
+        }
+        if (it.reserved) |room| {
+            if (room.offset % alignment != 0) return error.GapStaticAlignment;
+            // Nothing can write to the code's segment, not even the loader.
+            if (!room.global and (it.writable or it.pointers.len != 0)) return error.GapLinkSection;
+            const list = if (room.global) &pool.module.globals else &pool.module.rodata;
+            @memcpy(list.items[room.offset..][0..it.bytes.len], it.bytes);
+            it.home = room;
+            if (it.pointers.len != 0) try pool.linked.append(pool.allocator, id);
+            for (it.pointers) |p| if (pool.image(p.target).home == null) try pool.place(p.target, true);
+            return;
         }
         const start = std.mem.alignForward(u64, pool.module.rodata.items.len, alignment);
         if (start > std.math.maxInt(u32) or bytes.len > std.math.maxInt(u32) - start) return error.RodataTooLarge;
