@@ -140,7 +140,7 @@ pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
     }
     // Relating `P<?T>` to `P<[u8]>` would choose `?T`, which a goal can already say is `[u8; 1]`.
     // `Rc<?T>` can already be the `Rc<dyn Tr>` that the source unsizes to.
-    if (a != b and c.ts.tag(a) == .adt and c.ts.tag(b) == .adt and c.ts.get(a).adt.def == c.ts.get(b).adt.def and
+    if (a != b and c.ts.tag(a) == .adt and c.ts.tag(b) == .adt and c.ts.field(a, .adt, .def) == c.ts.field(b, .adt, .def) and
         (c.ts.flags(try c.table.resolve(a)).has_infer or c.ts.flags(try c.table.resolve(b)).has_infer))
         try calls.solve(c, false);
     // `Hp<{ LEN }>` and `Hp<32>` are one type, and not one that unsizes to the other.
@@ -173,7 +173,7 @@ pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
             if (y == .ref and m == .mut) try operator.mutateValue(c, e);
             var current = a;
             for (0..count) |_| {
-                current = c.table.shallow(c.ts.get(current).ref.ty);
+                current = c.table.shallow(c.ts.field(current, .ref, .ty));
                 try c.adjust(e, .{ .deref = null }, current);
             }
             if (y == .ref) try c.adjust(e, .{ .borrow = .{ .mutability = m, .two_phase = false } }, try reference(c.ts, v, m)) else try c.adjust(e, .{ .borrow_raw = m }, try pointer(c.ts, v, m));
@@ -206,7 +206,7 @@ pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
     }
     if (x == .fn_ptr and y == .fn_ptr) {
         var sig = c.ts.get(try fold.erase(c.ts, x.fn_ptr.sig)).sig;
-        const widens = !sig.flags.is_unsafe and c.ts.get(y.fn_ptr.sig).sig.flags.is_unsafe;
+        const widens = !sig.flags.is_unsafe and c.ts.field(y.fn_ptr.sig, .sig, .flags).is_unsafe;
         // `for<'a> fn(&'a u8)` serves as `fn(&'static u8)`. Flow asks whether the binders allow it.
         if (widens or x.fn_ptr.regions != y.fn_ptr.regions) {
             sig.flags.is_unsafe = sig.flags.is_unsafe or widens;
@@ -258,7 +258,7 @@ pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
     if (x == .ref and y == .ref) {
         // `&&String` reaches `&str` too.
         var inner = c.table.shallow(x.ref.ty);
-        while (c.ts.tag(inner) == .ref) inner = c.table.shallow(c.ts.get(inner).ref.ty);
+        while (c.ts.tag(inner) == .ref) inner = c.table.shallow(c.ts.field(inner, .ref, .ty));
         switch (c.ts.tag(inner)) {
             .adt, .param, .dynamic => return operator.coerceReference(c, e, a, b),
             .alias => if (settled) return operator.coerceReference(c, e, a, b),

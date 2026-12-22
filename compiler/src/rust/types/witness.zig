@@ -93,7 +93,7 @@ pub fn wrap(ts: ty.Types, args: Term, self: Term, w: Def) !Term {
 }
 
 pub fn strip(ts: ty.Types, args: Term, via: Term) !Term {
-    return replace(ts, args, via, ts.get(via).via.ty);
+    return replace(ts, args, via, ts.field(via, .via, .ty));
 }
 
 const Free = struct {
@@ -177,7 +177,7 @@ pub fn itemAgrees(ts: ty.Types, q: anytype, tr: Def, args: Term, item: Def, sign
     if (q.kind(item) == .assoc_type) return predicatesAgree(&v, try q.itemBounds(item), all);
     if (!try predicatesAgree(&v, try q.predicates(item), all)) return false;
     if (!signature) return true;
-    const t = if (q.kind(item) == .assoc_fn) q.types.get((try q.signature(item)).sig).sig.tys else try q.typeOf(item);
+    const t = if (q.kind(item) == .assoc_fn) q.types.field((try q.signature(item)).sig, .sig, .tys) else try q.typeOf(item);
     return !ts.flags(try free(ts, try v.visit(try fold.subst(ts, t, all)))).has_via;
 }
 

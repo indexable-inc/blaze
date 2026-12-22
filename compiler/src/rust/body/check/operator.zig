@@ -158,7 +158,7 @@ pub fn index(c: anytype, e: E, x: @FieldType(h.Node, "index"), base: T, written:
         current = try calls.known(c, current);
         const k = c.ts.get(current);
         if (k == .array or k == .slice) {
-            if (idx == T.usize or (c.ts.tag(idx) == .infer and c.ts.get(idx).infer.kind == .int)) {
+            if (idx == T.usize or (c.ts.tag(idx) == .infer and c.ts.field(idx, .infer, .kind) == .int)) {
                 _ = try ops.coerce(c, x.index, idx, .usize);
                 return if (k == .array) k.array.elem else k.slice.elem;
             }
@@ -277,7 +277,7 @@ fn apply(c: anytype, e: E, op: Operator, left: Operand, right: ?Operand) anyerro
     try calls.bounds(c, e, d, args);
     try calls.bounds(c, e, item, args);
     const sig = try calls.deferProjections(c, e, try calls.signature(c, item, args));
-    const terms = c.ts.items(c.ts.get(sig).sig.tys);
+    const terms = c.ts.items(c.ts.field(sig, .sig, .tys));
     if (terms.len != c.ts.items(args).len + 1) return error.OperatorArity;
     try argument(c, lhs, terms[0].term(), op.lhs);
     if (rhs) |r| try argument(c, r, terms[1].term(), op.rhs);
@@ -403,7 +403,7 @@ pub fn mutate(c: anytype, s: anytype, at: E, top: E, to: usize) !void {
                 },
                 .borrow => |*b| if (borrower != null) {
                     b.mutability = .mut;
-                    change.adjustment.target = try ops.reference(c.ts, c.ts.get(change.adjustment.target).ref.ty, .mut);
+                    change.adjustment.target = try ops.reference(c.ts, c.ts.field(change.adjustment.target, .ref, .ty), .mut);
                     borrower = null;
                 },
                 .witness => if (borrower != null) return error.GapMutableWitnessPlace,

@@ -68,7 +68,7 @@ fn coercion(c: anytype, e: h.Expr, pred: T, failed: T) ?Refusal {
         if (t == failed and c.ts.tag(c.table.shallow(c.ts.items(k.is_trait.args)[0].term())) == .dynamic) continue;
         if (k.is_trait.trait != c.q.lang(.coerce_unsized) and k.is_trait.trait != c.q.lang(.unsize)) return null;
     };
-    const args = c.ts.items(c.ts.get(pred).is_trait.args);
+    const args = c.ts.items(c.ts.field(pred, .is_trait, .args));
     return .{ .code = .mismatched_types, .left = args[0].term(), .right = args[1].term() };
 }
 

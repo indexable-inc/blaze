@@ -459,7 +459,7 @@ test "rust.types adapter chain throughput and recursion limits" {
     s.limit = 20;
     try std.testing.expect((try s.prove(try w.goal("I" ++ adapters ++ adapters ++ "0"))).status == .overflow);
     s.limit = 128;
-    const actual = try s.selectImpl(id('M'), ts.get(try w.goal("Mi")).is_trait.args);
+    const actual = try s.selectImpl(id('M'), ts.field(try w.goal("Mi"), .is_trait, .args));
     try std.testing.expectEqual(id(concrete), actual.?.def);
     var nested = try w.parse("t%m%i");
     const rows = table.rows.len;

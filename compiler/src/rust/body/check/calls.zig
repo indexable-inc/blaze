@@ -123,7 +123,7 @@ pub fn owed(c: anytype) ![]const typed.Outlives {
                 const goal = try outlives.key(c.ts, try c.table.resolve(g));
                 if (goal.isLocal()) return error.OutlivesUndecided;
                 // Who asked for the value of a projection and got the projection itself assumed nothing.
-                if (c.ts.tag(g) == .is_projection and c.ts.tag(c.ts.get(g).is_projection.term.term()) == .infer) {
+                if (c.ts.tag(g) == .is_projection and c.ts.tag(c.ts.field(g, .is_projection, .term).term()) == .infer) {
                     const p = c.ts.get(goal).is_projection;
                     const value = c.ts.get(p.term.term());
                     if (value == .alias and value.alias.def == p.def and value.alias.args == p.args) continue;
@@ -156,8 +156,8 @@ pub fn owed(c: anytype) ![]const typed.Outlives {
         const pred = (try outlives.declared(c.q, o.def))[index];
         const x = try outlives.instance(c.ts, pred, args);
         var subject = try fold.erase(c.ts, x.subject);
-        if (c.ts.tag(subject) == .alias and c.ts.get(subject).alias.kind == .opaque_) {
-            const def = c.ts.get(subject).alias.def;
+        if (c.ts.tag(subject) == .alias and c.ts.field(subject, .alias, .kind) == .opaque_) {
+            const def = c.ts.field(subject, .alias, .def);
             for (c.hidden.items) |h| if (h.def == def) {
                 subject = try fold.erase(c.ts, try c.table.resolve(h.ty));
             };
@@ -279,7 +279,7 @@ pub const Waits = struct {
             return false;
         };
         if (value) |v| {
-            const other = c.ts.get(w.slots.items[by].goal.pred).is_projection.term.term();
+            const other = c.ts.field(w.slots.items[by].goal.pred, .is_projection, .term).term();
             const before = c.table.snapshot();
             // Its own proof says what does not fit.
             if (!try eq(&c.table, other, v)) {
@@ -520,7 +520,7 @@ pub fn known(c: anytype, t: T) anyerror!T {
         v = c.table.shallow(v);
     }
     // Bound-only projections stay: their item bounds are all that is known.
-    return if (c.ts.tag(v) == .alias and c.ts.get(v).alias.kind == .projection) normalized(c, v) else v;
+    return if (c.ts.tag(v) == .alias and c.ts.field(v, .alias, .kind) == .projection) normalized(c, v) else v;
 }
 
 /// Replaces each projection in `t` that has a value.
@@ -684,7 +684,7 @@ fn overloaded(c: anytype, e: Expr) bool {
     const x = c.b.exprs[@backingInt(e)];
     if (x != .call) return false;
     var t = c.table.shallow(c.expr_ty[@backingInt(x.call.callee)]);
-    while (c.ts.tag(t) == .ref) t = c.table.shallow(c.ts.get(t).ref.ty);
+    while (c.ts.tag(t) == .ref) t = c.table.shallow(c.ts.field(t, .ref, .ty));
     return c.ts.tag(t) != .fn_def and c.ts.tag(t) != .fn_ptr;
 }
 
@@ -700,7 +700,7 @@ fn arguments(c: anytype, e: Expr, args: hir.Range(Expr), sig: T, receiver: bool,
     if (if (s.flags.variadic) args.len < inputs.len else args.len != inputs.len)
         return c.fault(e, if (s.flags.variadic) .variadic_argument_count else if (overloaded(c, e)) .closure_argument_count else .argument_count, .err, .err);
     // `Pin::set(value: P::Target)`: an argument can need the type that the projection has already.
-    if (c.ts.flags(sig).has_alias) for (inputs, c.ts.items(c.ts.get(sig).sig.tys)[@intFromBool(receiver)..][0..inputs.len]) |x, declared|
+    if (c.ts.flags(sig).has_alias) for (inputs, c.ts.items(c.ts.field(sig, .sig, .tys))[@intFromBool(receiver)..][0..inputs.len]) |x, declared|
         if (c.ts.tag(declared.term()) == .alias and c.ts.tag(c.table.shallow(x.term())) == .infer) break try solve(c, false);
     // The expected result only suggests argument types: the result itself
     // can still coerce, as `Box::new(f)` does for `Box<dyn Fn()>`.
@@ -878,7 +878,7 @@ fn callable(c: anytype, e: Expr, x: @FieldType(hir.Node, "call"), callee: T, exp
             output = o;
         } else if (best == null or @backingInt(bound.kind) < @backingInt(best.?)) {
             best = bound.kind;
-            parent = c.ts.get(entry.term()).is_trait.trait;
+            parent = c.ts.field(entry.term(), .is_trait, .trait);
         }
     }
     if (best == null and inputs == null) if (try implemented(c, x.args.len, callee)) |found| {
@@ -901,9 +901,9 @@ fn callable(c: anytype, e: Expr, x: @FieldType(hir.Node, "call"), callee: T, exp
     }
     c.resolution[@backingInt(e)] = .{ .item = .{ .def = method_id, .args = args } };
     try bounds(c, e, method_id, args);
-    const elems = c.ts.items(c.ts.get(inputs.?).tuple.elems);
+    const elems = c.ts.items(c.ts.field(inputs.?, .tuple, .elems));
     const out = if (is_async) blk: {
-        const tys = c.ts.items(c.ts.get(try signature(c, method_id, args)).sig.tys);
+        const tys = c.ts.items(c.ts.field(try signature(c, method_id, args), .sig, .tys));
         break :blk try deferProjections(c, e, tys[tys.len - 1].term());
     } else output orelse blk: {
         const target = try c.fresh(.general);
@@ -1266,7 +1266,7 @@ test "rust.body method dereferences, probes, borrows and discharges bounds" {
     const p: hir.Path = .{ .base = .{ .res = .{ .prim = .i32 } }, .args = &.{}, .rest = &.{.empty} };
     const item = try path(&c, e, &p);
     try solve(&c, true);
-    try std.testing.expectEqual(Q.func, ts.get(item).fn_def.def);
+    try std.testing.expectEqual(Q.func, ts.field(item, .fn_def, .def));
 
     var probes: IdMap(T, bool) = .empty;
     defer probes.deinit(a);

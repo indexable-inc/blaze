@@ -132,7 +132,7 @@ pub const Holding = struct {
                     const id = try h.intern(a, t);
                     try h.ids.put(a, entry.key_ptr.*, id);
                 } else {
-                    const marks = try solver.q.marks(solver.ts.get(entry.key_ptr.*).adt.def);
+                    const marks = try solver.q.marks(solver.ts.field(entry.key_ptr.*, .adt, .def));
                     // A copy is a second value made where nothing moves.
                     if (marks.contains(.linear) or marks.contains(.must_handle)) return error.LinearCopy;
                 }
@@ -190,7 +190,7 @@ pub const Holding = struct {
         const foreign = if (q.parent(d)) |p| q.kind(p) == .foreign_mod else false;
         if (!foreign and !@import("data.zig").hasAttribute(q, d, "rustc_intrinsic")) return;
         // The author of an unsafe call owes what the pointer's owner owes.
-        const f = q.types.get((try q.signature(d)).sig).sig.flags;
+        const f = q.types.field((try q.signature(d)).sig, .sig, .flags);
         slot.value_ptr.* = !f.is_unsafe and !(try q.marks(d)).contains(.consumes);
     }
 };

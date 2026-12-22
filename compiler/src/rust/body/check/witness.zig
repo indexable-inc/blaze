@@ -36,8 +36,8 @@ pub fn convert(c: anytype, e: anytype, a: Term, b: Term) anyerror!?Term {
     const from = try c.table.resolve(a);
     const to = try c.table.resolve(b);
     if (x == .ref and y == .ref and (x.ref.mutability == .mut or y.ref.mutability == .not)) {
-        const inner = c.ts.get(from).ref.ty;
-        if (try eq(&c.table, try free(c.ts, inner), try free(c.ts, c.ts.get(to).ref.ty))) {
+        const inner = c.ts.field(from, .ref, .ty);
+        if (try eq(&c.table, try free(c.ts, inner), try free(c.ts, c.ts.field(to, .ref, .ty)))) {
             const borrow = try c.ts.make(.{ .ref = .{ .ty = inner, .region = .re_erased, .mutability = y.ref.mutability } });
             try c.adjust(e, .{ .deref = null }, inner);
             try c.adjust(e, .{ .borrow = .{ .mutability = y.ref.mutability, .two_phase = false } }, borrow);

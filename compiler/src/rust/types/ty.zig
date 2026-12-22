@@ -241,6 +241,40 @@ const layouts: [std.enums.values(Tag).len]Layout = blk: {
 /// The bits of a word that are the term, in a `Term` and in an `Arg`.
 pub const id_bits: u32 = (1 << 30) - 1;
 
+/// Whether the terms with these words can differ only in terms that they name, not in kind, sorts or numbers.
+pub fn alike(a: []const u32, b: []const u32) bool {
+    if (a.len != b.len or tagOf(a[0]) != tagOf(b[0])) return false;
+    const list = tagOf(a[0]) == .list;
+    const terms = Types.parts(tagOf(a[0]));
+    for (a[1..], b[1..], 1..) |x, y, i| {
+        const free: u32 = if (list or terms >> @intCast(i) & 1 != 0) id_bits else 0;
+        if ((x ^ y) & ~free != 0) return false;
+    }
+    return true;
+}
+/// The places of the words that name terms.
+pub const Places = struct {
+    left: u8,
+    at: usize,
+    end: usize,
+    pub inline fn of(w: []const u32) Places {
+        const list = tagOf(w[0]) == .list;
+        return .{ .left = Types.parts(tagOf(w[0])), .at = 1, .end = if (list) w.len else 0 };
+    }
+    pub inline fn next(p: *Places) ?usize {
+        if (p.left != 0) {
+            defer p.left &= p.left - 1;
+            return @ctz(p.left);
+        }
+        if (p.at >= p.end) return null;
+        defer p.at += 1;
+        return p.at;
+    }
+};
+pub inline fn named(word: u32) Term {
+    return @fromBackingInt(word & id_bits);
+}
+
 fn head(tag: Tag, flags: Flags) u32 {
     return @as(u32, @bitCast(flags)) | @backingInt(tag);
 }
@@ -371,6 +405,17 @@ pub const Types = struct {
                 return @unionInit(Kind, @tagName(k), out);
             },
         }
+    }
+
+    /// One field of a term that is known to be a `kind`, without the others.
+    pub inline fn field(self: Types, t: Term, comptime kind: Tag, comptime name: @EnumLiteral()) @FieldType(@FieldType(Kind, @tagName(kind)), @tagName(name)) {
+        const P = @FieldType(Kind, @tagName(kind));
+        const at = comptime for (std.meta.fieldNames(P), 1..) |n, i| {
+            if (std.mem.eql(u8, n, @tagName(name))) break i;
+        } else unreachable;
+        const w = self.words(t);
+        std.debug.assert(tagOf(w[0]) == kind);
+        return @bitCast(@as([1]u32, .{w[at]}));
     }
 
     pub fn items(self: Types, l: List) []const Arg {
@@ -512,7 +557,7 @@ test "rust.types terms are unique, carry their facts and stay local with inferen
     const v = try ts.make(.{ .infer = .{ .kind = .int, .id = 4 } });
     const adt = try ts.make(.{ .adt = .{ .def = def, .args = try ts.list(&.{.of(.ty, v)}) } });
     try t.expect(adt.isLocal() and ts.flags(adt).has_infer);
-    try t.expectEqual(v, ts.items(ts.get(adt).adt.args)[0].term());
+    try t.expectEqual(v, ts.items(ts.field(adt, .adt, .args))[0].term());
 
     const bound = try ts.make(.{ .re_bound = .{ .depth = 0, .index = 0 } });
     const ref = try ts.make(.{ .ref = .{ .region = bound, .ty = .prim(.str), .mutability = .not } });

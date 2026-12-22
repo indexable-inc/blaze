@@ -23,7 +23,7 @@ pub fn assembly(c: anytype, x: *const h.Asm) anyerror!T {
         },
         .const_ => |d| {
             const value = if (c.q.kind(d) == .anon_const) c.table.shallow(try c.anonymous(d, null)) else try c.q.typeOf(d);
-            if (c.ts.tag(value) == .infer and c.ts.get(value).infer.kind == .int) continue;
+            if (c.ts.tag(value) == .infer and c.ts.field(value, .infer, .kind) == .int) continue;
             if (!ops.integer(ops.class(c.ts, value))) return error.AssemblyConstantType;
         },
         .sym => |p| {
@@ -105,7 +105,7 @@ pub fn format(c: anytype, x: *const h.Format) anyerror!T {
                 const at = x.args[count.arg];
                 // The library's constructor takes a `&usize`, so `width` can be any reference to one.
                 var actual = try calls.known(c, c.expr_ty[@backingInt(at)]);
-                while (c.ts.get(actual) == .ref) actual = try calls.known(c, c.ts.get(actual).ref.ty);
+                while (c.ts.get(actual) == .ref) actual = try calls.known(c, c.ts.field(actual, .ref, .ty));
                 // An overloaded `Deref` coerces too.
                 if (c.ts.tag(actual) == .adt) return error.GapFormatCountDeref;
                 if (!try @import("../../types/relate.zig").eq(&c.table, actual, .usize)) return c.fault(at, .mismatched_types, actual, .usize);

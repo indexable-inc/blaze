@@ -83,7 +83,7 @@ pub fn value(c: anytype, e: hir.Expr, rest: []const ids.Symbol, expected: ?T) !T
     const m = try assoc.attempt(c, &s, e, t, item, false, true) orelse return error.AssociatedProbeChanged;
     const v = try assoc.resolved(c, e, item.item, m.args);
     const made = if (c.q.kind(item.item) == .assoc_fn) blk: {
-        const tys = c.ts.items(c.ts.get(try calls.signature(c, item.item, m.args)).sig.tys);
+        const tys = c.ts.items(c.ts.field(try calls.signature(c, item.item, m.args), .sig, .tys));
         break :blk tys[tys.len - 1].term();
     } else v;
     // The member must give this very type: a coercion would hide a wrong one.

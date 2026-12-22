@@ -545,8 +545,8 @@ test "rust.types inference nested probes, numeric constraints and universes" {
     try t.expect(!concrete.isLocal());
     const r = ts.get(concrete).ref;
     try t.expectEqual(Term.re_static, r.region);
-    try t.expectEqual(n, ts.get(r.ty).array.len);
-    try t.expectEqual(Term.bool, ts.get(r.ty).array.elem);
+    try t.expectEqual(n, ts.field(r.ty, .array, .len));
+    try t.expectEqual(Term.bool, ts.field(r.ty, .array, .elem));
     tab.rollback(probe);
 
     const binder = tab.snapshot();

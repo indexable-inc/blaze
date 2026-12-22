@@ -41,7 +41,7 @@ pub fn attempt(c: anytype, s: anytype, at: Expr, target: T, cand: Candidate, dot
         try fold.substErase(c.ts, met.pattern, args)
     else if (dot) blk: {
         sig = try calls.signature(c, cand.item, args);
-        const tys = c.ts.items(c.ts.get(sig).sig.tys);
+        const tys = c.ts.items(c.ts.field(sig, .sig, .tys));
         if (tys.len < 2) return error.MissingReceiver;
         break :blk tys[0].term();
     } else if (cand.is_trait) c.ts.items(args)[0].term() else try fold.substErase(c.ts, (try c.q.impl(cand.parent)).self, args);
@@ -57,7 +57,7 @@ pub fn attempt(c: anytype, s: anytype, at: Expr, target: T, cand: Candidate, dot
             args = wrapped;
             if (dot) {
                 sig = try calls.signature(c, cand.item, args);
-                receiver = c.ts.items(c.ts.get(sig).sig.tys)[0].term();
+                receiver = c.ts.items(c.ts.field(sig, .sig, .tys))[0].term();
             }
         }
     }
@@ -78,7 +78,7 @@ pub fn attempt(c: anytype, s: anytype, at: Expr, target: T, cand: Candidate, dot
     } else if (cand.is_trait and comptime @hasField(@TypeOf(c.*), "method_goals")) {
         const self = c.table.shallow(c.ts.items(args)[0].term());
         const pred = c.pending.items[goal].pred;
-        if (c.ts.tag(self) == .infer and c.ts.get(self).infer.kind != .general) {
+        if (c.ts.tag(self) == .infer and c.ts.field(self, .infer, .kind) != .general) {
             if (!try numericCandidate(c, s, cand.parent, self, pred)) return null;
         } else if (!try s.mayApply(pred, &c.method_goals)) return null;
     } else for (c.pending.items[n..]) |g| {
@@ -109,7 +109,7 @@ const Met = struct {
     }
     /// False if no arguments make the two equal.
     fn receiver(m: *Met, c: anytype, sig: T, item: Def, target: T) !bool {
-        const tys = c.ts.items(c.ts.get(sig).sig.tys);
+        const tys = c.ts.items(c.ts.field(sig, .sig, .tys));
         if (tys.len < 2) return error.MissingReceiver;
         m.pattern = tys[0].term();
         const n = (try c.q.generics(item)).count();
@@ -457,7 +457,7 @@ fn typeBase(c: anytype, e: Expr, p: *const hir.Path) !Base {
                     // `type G<'a, T> = Guard<'a, T>` accepts what Guard does: nothing checks an alias's own bounds.
                     if (c.q.kind(d) != .type_alias) try calls.bounds(c, e, d, args);
                     const t = try instantiate(c, d, args);
-                    if (c.q.kind(d) == .type_alias and c.ts.tag(t) == .adt) try calls.bounds(c, e, c.ts.get(t).adt.def, c.ts.get(t).adt.args);
+                    if (c.q.kind(d) == .type_alias and c.ts.tag(t) == .adt) try calls.bounds(c, e, c.ts.field(t, .adt, .def), c.ts.field(t, .adt, .args));
                     break :blk .{ .ty = t, .raw = try fold.subst(c.ts, try c.q.typeOf(d), raw) };
                 },
                 else => error.PathBaseKind,

@@ -177,7 +177,7 @@ const Walk = struct {
             .re_static => which != .vague,
             .re_param, .re_infer => which != .static,
             .re_placeholder => which != .known and which != .static,
-            .re_bound => which == .all or ((which == .outer or which == .vague) and self.ts.get(t).re_bound.depth >= self.depth),
+            .re_bound => which == .all or ((which == .outer or which == .vague) and self.ts.field(t, .re_bound, .depth) >= self.depth),
             else => return null,
         };
         return if (goes) .re_erased else t;
@@ -196,9 +196,9 @@ const Walk = struct {
         const kind = self.ts.tag(t);
         switch (self.op) {
             .subst => |args| switch (kind) {
-                .param => return self.argument(args, self.ts.get(t).param.index, .ty),
-                .re_param => return self.argument(args, self.ts.get(t).re_param.index, .region),
-                .ct_param => return self.argument(args, self.ts.get(t).ct_param.index, .const_),
+                .param => return self.argument(args, self.ts.field(t, .param, .index), .ty),
+                .re_param => return self.argument(args, self.ts.field(t, .re_param, .index), .region),
+                .ct_param => return self.argument(args, self.ts.field(t, .ct_param, .index), .const_),
                 else => {},
             },
             .shift => |amount| if (kind == .re_bound) {
@@ -214,9 +214,9 @@ const Walk = struct {
             },
             .plain => |p| {
                 const arg = switch (kind) {
-                    .param => try self.given(p.args, self.ts.get(t).param.index, .ty),
-                    .re_param => try self.given(p.args, self.ts.get(t).re_param.index, .region),
-                    .ct_param => try self.given(p.args, self.ts.get(t).ct_param.index, .const_),
+                    .param => try self.given(p.args, self.ts.field(t, .param, .index), .ty),
+                    .re_param => try self.given(p.args, self.ts.field(t, .re_param, .index), .region),
+                    .ct_param => try self.given(p.args, self.ts.field(t, .ct_param, .index), .const_),
                     else => null,
                 };
                 // Erased where it stood, before the binders around `t`.
@@ -232,8 +232,8 @@ const Walk = struct {
                     .index = b.index,
                 });
             },
-            .release => |held| if (kind == .re_placeholder and self.ts.get(t).re_placeholder.universe == held.universe) {
-                const level = held.levels.items[self.ts.get(t).re_placeholder.index];
+            .release => |held| if (kind == .re_placeholder and self.ts.field(t, .re_placeholder, .universe) == held.universe) {
+                const level = held.levels.items[self.ts.field(t, .re_placeholder, .index)];
                 return self.ts.make(.{ .re_bound = .{ .depth = @intCast(@as(i32, @intCast(self.depth)) - 1 - level.binder), .index = level.index } });
             },
         }
@@ -420,9 +420,9 @@ test "rust.types folding shared terms uses the binder depth in the key" {
         pair = try ts.list(&.{ .of(.ty, tuple), .of(.ty, tuple) });
     }
     var result = try subst(ts, pair, try ts.list(&.{.of(.region, bound)}));
-    for (0..32) |_| result = ts.get(ts.items(result)[0].term()).tuple.elems;
+    for (0..32) |_| result = ts.field(ts.items(result)[0].term(), .tuple, .elems);
     const items = ts.items(result);
-    try t.expectEqual(bound, ts.get(items[0].term()).ref.region);
-    const nested = ts.get(ts.get(items[1].term()).fn_ptr.sig).sig.tys;
-    try t.expectEqual(try shift(ts, bound, 1), ts.get(ts.items(nested)[0].term()).ref.region);
+    try t.expectEqual(bound, ts.field(items[0].term(), .ref, .region));
+    const nested = ts.field(ts.field(items[1].term(), .fn_ptr, .sig), .sig, .tys);
+    try t.expectEqual(try shift(ts, bound, 1), ts.field(ts.items(nested)[0].term(), .ref, .region));
 }

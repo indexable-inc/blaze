@@ -121,7 +121,7 @@ fn Fixpoint(comptime Q: type) type {
                     for (s.ts.items(x.args), 0..) |arg, i| try s.visit(arg.term(), w.of(ways.at(i)), depth);
                 },
                 .fn_ptr => |x| {
-                    const tys = s.ts.items(s.ts.get(x.sig).sig.tys);
+                    const tys = s.ts.items(s.ts.field(x.sig, .sig, .tys));
                     for (tys[0 .. tys.len - 1]) |arg| try s.visit(arg.term(), w.flip(), depth);
                     try s.visit(tys[tys.len - 1].term(), w, depth);
                 },

@@ -38,42 +38,25 @@ fn relate(table: *Table, left: Term, right: Term, depth: u32) Error!bool {
     const a = table.shallow(left);
     const b = table.shallow(right);
     if (a == b or a == Term.err or b == Term.err) return true;
-    const tag = ts.tag(a);
-    if (variable(tag) or variable(ts.tag(b))) {
+    const x = ts.words(a);
+    const y = ts.words(b);
+    const tag = ty.tagOf(x[0]);
+    if (variable(tag) or variable(ty.tagOf(y[0]))) {
         table.bind(a, b) catch |err| {
             if (infer.mismatch(err)) return false;
             return err;
         };
         return true;
     }
-    if (tag != ts.tag(b)) return false;
-    const x = ts.get(a);
-    const y = ts.get(b);
     // One pointer type is a subtype of another by its binder. A body leaves that to flow.
-    if (tag == .fn_ptr and table.erased and x.fn_ptr.regions != 0 and y.fn_ptr.regions != 0)
-        return relate(table, try fold.erase(ts, x.fn_ptr.sig), try fold.erase(ts, y.fn_ptr.sig), depth + 1);
-    // Reflection keeps the equality traversal exhaustive when terms gain fields.
-    switch (x) {
-        .prim => return false,
-        .list => |args| {
-            if (args.len != y.list.len) return false;
-            for (args, y.list) |u, v| {
-                if (u.sort != v.sort or !try relate(table, u.term(), v.term(), depth + 1)) return false;
-            }
-        },
-        inline else => |p, k| {
-            const q = @field(y, @tagName(k));
-            inline for (comptime std.meta.fieldNames(@TypeOf(p))) |name| {
-                const u = @field(p, name);
-                const v = @field(q, name);
-                if (@TypeOf(u) == Term) {
-                    if (!try relate(table, u, v, depth + 1)) return false;
-                } else if (@TypeOf(u) == ty.Arg) {
-                    if (u.sort != v.sort or !try relate(table, u.term(), v.term(), depth + 1)) return false;
-                } else if (!std.meta.eql(u, v)) return false;
-            }
-        },
+    if (tag == .fn_ptr and ty.tagOf(y[0]) == .fn_ptr and table.erased) {
+        const p = ts.get(a).fn_ptr;
+        const q = ts.get(b).fn_ptr;
+        if (p.regions != 0 and q.regions != 0) return relate(table, try fold.erase(ts, p.sig), try fold.erase(ts, q.sig), depth + 1);
     }
+    if (!ty.alike(x, y)) return false;
+    var places: ty.Places = .of(x);
+    while (places.next()) |at| if (!try relate(table, ty.named(x[at]), ty.named(y[at]), depth + 1)) return false;
     return true;
 }
 

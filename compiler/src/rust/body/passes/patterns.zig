@@ -83,7 +83,7 @@ pub const Constants = struct {
             if (x.values.contains(e)) continue;
             const t_ = t.expr_ty[@backingInt(e)];
             var inner = t_;
-            while (ts.tag(inner) == .ref) inner = ts.get(inner).ref.ty;
+            while (ts.tag(inner) == .ref) inner = ts.field(inner, .ref, .ty);
             // No list of these covers the type.
             if (ts.tag(inner) == .prim and domain(ts, inner) == null) continue;
             const v = try value(ts, b, t, q, e) orelse return error.GapOpenConstantPattern;
@@ -123,7 +123,7 @@ pub fn compared(b: *const hir.Body, t: *const typed.Typed, i: usize) ?hir.Expr {
 }
 
 pub fn textual(ts: ty.Types, t: ty.Ty) bool {
-    return ts.tag(t) == .ref and ts.get(t).ref.ty == ty.Ty.prim(.str);
+    return ts.tag(t) == .ref and ts.field(t, .ref, .ty) == ty.Ty.prim(.str);
 }
 
 /// Whether a value has a string in it, which only a call compares.
@@ -376,7 +376,7 @@ pub fn bounds(ts: ty.Types, b: *const hir.Body, q: anytype, value: ty.Ty) !Span 
     var t = value;
     var borrowed = false;
     while (ts.tag(t) == .ref) {
-        t = ts.get(t).ref.ty;
+        t = ts.field(t, .ref, .ty);
         borrowed = true;
     }
     if (domain(ts, t)) |s| {
@@ -508,7 +508,7 @@ fn known(b: *const hir.Body, ts: ty.Types, t: *const typed.Typed, q: anytype, e:
         if (adj.kind == .deref) return false;
         at = adj.target;
     }
-    if (ts.get(at) == .adt and (try q.adt(ts.get(at).adt.def)).kind == .union_) return false;
+    if (ts.get(at) == .adt and (try q.adt(ts.field(at, .adt, .def))).kind == .union_) return false;
     return known(b, ts, t, q, base, depth + 1);
 }
 
@@ -538,7 +538,7 @@ pub fn empty(ts: ty.Types, q: anytype, owner: Def, t: ty.Ty, depth: u32) anyerro
             for (ts.items(x.elems)) |e| if (try empty(ts, q, owner, e.term(), depth + 1)) return true;
             return false;
         },
-        .array => |x| return ts.tag(x.len) == .ct_int and ts.get(x.len).ct_int.w0 != 0 and try empty(ts, q, owner, x.elem, depth + 1),
+        .array => |x| return ts.tag(x.len) == .ct_int and ts.field(x.len, .ct_int, .w0) != 0 and try empty(ts, q, owner, x.elem, depth + 1),
         .adt => |x| {
             const adt = try q.adt(x.def);
             if (adt.kind == .union_ or (adt.flags.non_exhaustive and x.def.crate != owner.crate)) return false;

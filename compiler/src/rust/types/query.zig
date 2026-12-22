@@ -90,7 +90,7 @@ pub const Generics = struct {
 /// How many arguments name `def`. An opaque type also takes the lifetimes of its function's
 /// signature that it captures, which no `Generics` lists.
 pub fn arity(q: anytype, ts: ty.Types, def: Def) !usize {
-    if (q.kind(def) == .opaque_type) return ts.items(ts.get(try q.typeOf(def)).alias.args).len;
+    if (q.kind(def) == .opaque_type) return ts.items(ts.field(try q.typeOf(def), .alias, .args)).len;
     return (try q.generics(def)).count();
 }
 
@@ -257,7 +257,7 @@ pub const SelfKey = union(enum) {
             .slice => .slice,
             .array => .array,
             .tuple => |x| .{ .tuple = @intCast(types.items(x.elems).len) },
-            .fn_ptr => |x| .{ .fn_ptr = @intCast(types.items(types.get(x.sig).sig.tys).len) },
+            .fn_ptr => |x| .{ .fn_ptr = @intCast(types.items(types.field(x.sig, .sig, .tys)).len) },
             .dynamic => |x| .{ .dynamic = for (types.items(x.preds)) |p| {
                 switch (types.get(p.term())) {
                     .exists_trait => |e| break e.trait,
