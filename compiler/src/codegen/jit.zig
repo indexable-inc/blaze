@@ -146,8 +146,11 @@ pub const X86 = struct {
 
     // A RIP-relative load can reach an image slot even when the shared
     // object or writable allocation lies more than 2 GiB away.
-    fn indirect(image: []u8, code_len: usize, at: usize, slot: usize, address: usize) Error!void {
-        if (at < 3 or at + 4 > code_len or image[at - 3] & 0xfb != 0x48 or image[at - 2] != 0x8d or image[at - 1] & 0xc7 != 5) return error.InvalidInstruction;
+    // An address of its own is an lea, an import's a load that the image writers keep.
+    const own = 0x8d;
+    const import = 0x8b;
+    fn indirect(op: u8, image: []u8, code_len: usize, at: usize, slot: usize, address: usize) Error!void {
+        if (at < 3 or at + 4 > code_len or image[at - 3] & 0xfb != 0x48 or image[at - 2] != op or image[at - 1] & 0xc7 != 5) return error.InvalidInstruction;
         image[at - 2] = 0x8b;
         try relative(image[at..][0..4], at, 4, slot);
         std.mem.writeInt(u64, image[slot..][0..8], address, .little);
@@ -378,13 +381,13 @@ pub const JitArena = struct {
             if (x86) try X86.apply(mem[0..raw_bytes.len], code_len, globals, patches);
             for (gp_list, 0..) |gp, i| {
                 switch (gp.target) {
-                    .global => |offset| if (x86) try X86.indirect(mem, code_len, gp.word_idx, raw_bytes.len + (i) * 8, @intFromPtr(globals.ptr) + offset) else Arm.patchAddress(mem, gp.word_idx, gp.rd, @intFromPtr(globals.ptr) + offset),
+                    .global => |offset| if (x86) try X86.indirect(X86.own, mem, code_len, gp.word_idx, raw_bytes.len + (i) * 8, @intFromPtr(globals.ptr) + offset) else Arm.patchAddress(mem, gp.word_idx, gp.rd, @intFromPtr(globals.ptr) + offset),
                     .thread => |number| if (x86) try X86.thread(mem, code_len, gp.word_idx, thunk, try threads.offset(number)) else try Arm.patchThread(mem, 0, gp.word_idx, thunk, try threads.offset(number)),
                 }
             }
             if (blocks) |b| try b.thunk(mem[thunk..][0..jit_threads.thunk_len]);
             for (ep_list, 0..) |ep, i| {
-                if (x86) try X86.indirect(mem, code_len, ep.word_idx, raw_bytes.len + (gp_list.len + i) * 8, addresses[ep.sym_id]) else Arm.patchAddress(mem, ep.word_idx, ep.rd, addresses[ep.sym_id]);
+                if (x86) try X86.indirect(X86.import, mem, code_len, ep.word_idx, raw_bytes.len + (gp_list.len + i) * 8, addresses[ep.sym_id]) else Arm.patchAddress(mem, ep.word_idx, ep.rd, addresses[ep.sym_id]);
             }
         }
         try executable.seal(mem, image_size);
@@ -666,10 +669,11 @@ pub const Lazy = struct {
         try Arm.patchThread(std.mem.sliceAsBytes(words), base, word_idx, self.thunk, try self.module.threads.offset(number));
     }
 
-    fn patch(self: *Lazy, site: usize, target: usize, link: bool) void {
+    fn patch(self: *Lazy, site: usize, target: usize, kind: enum { call, stub }) void {
         const delta: i26 = @intCast(@divExact(@as(i64, @intCast(target)) - @as(i64, @intCast(site)), 4));
         const bytes = self.mem[site..][0..4];
-        executable.patch(@ptrCast(@alignCast(bytes.ptr)), if (link) enc.bl(delta) else enc.b(delta));
+        const word: *u32 = @ptrCast(@alignCast(bytes.ptr));
+        executable.patch(word, if (kind == .stub) enc.b(delta) else enc.relink(word.*, delta));
     }
 
     fn resolve(target: *usize) callconv(.c) usize {
@@ -700,7 +704,7 @@ pub const Lazy = struct {
         var unwind: types.Unwind = .{};
         _ = try @import("aarch64/function.zig").compileFunction(a, a, a, &self.module.functions.items[id], .native, .native(), &.{}, &words, &calls, &pointers, &constants, &globals, &externs, &unwind);
         if (unwind.landings.items.len != 0) return error.NoUnwindTables;
-        const base = self.cursor;
+        const base = std.mem.alignForward(usize, self.cursor, if (self.module.functions.items[id].machine) |m| @max(4, m.alignment) else 4);
         const bytes = std.mem.sliceAsBytes(words.items);
         if (bytes.len > data_base - base) return error.BranchOutOfRange;
         for (globals.items) |p| switch (p.target) {
@@ -714,7 +718,7 @@ pub const Lazy = struct {
                 break :blk callee.stub;
             };
             const delta = @as(i64, @intCast(target / 4)) - @as(i64, @intCast(base / 4)) - p.word_idx;
-            words.items[p.word_idx] = enc.bl(@intCast(delta));
+            words.items[p.word_idx] = enc.relink(words.items[p.word_idx], @intCast(delta));
         }
         for (pointers.items) |p| Arm.address(words.items, base, p.word_idx, p.rd, self.slots.items[p.target_fn].stub);
         for (constants.items) |p| Arm.address(words.items, base, p.word_idx, p.rd, data_base + p.rodata_offset);
@@ -725,13 +729,13 @@ pub const Lazy = struct {
         for (externs.items) |p| Arm.patchAddress(bytes, p.word_idx, p.rd, self.externs[p.sym_id]);
         const dest = self.mem[base..][0..bytes.len];
         executable.publish(dest, bytes);
-        self.cursor += dest.len;
+        self.cursor = base + dest.len;
         self.count += 1;
         slot.body = base;
         // Publish only after I-cache synchronization. Aligned B/BL replacement
         // lets concurrent callers execute either the old resolver or the body.
-        self.patch(slot.stub, base, false);
-        for (slot.callers.items) |site| self.patch(site, base, true);
+        self.patch(slot.stub, base, .stub);
+        for (slot.callers.items) |site| self.patch(site, base, .call);
         slot.callers.clearAndFree(self.allocator);
 
         @atomicStore(usize, &slot.target, @intFromPtr(dest.ptr), .release);

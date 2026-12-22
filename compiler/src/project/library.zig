@@ -2,6 +2,7 @@
 const std = @import("std");
 const session = @import("../rust/session.zig");
 const files = @import("files.zig");
+const graph = @import("../rust/package/mod.zig");
 const Replay = @import("scripts.zig").Replay;
 const WorkPool = @import("../fast/work_pool.zig").WorkPool;
 const now = @import("../accel/platform.zig").now;
@@ -10,10 +11,10 @@ const A = std.mem.Allocator;
 const S = []const u8;
 
 /// What the library in `dir` is built from. Its missing script outputs are reported, not refused.
-pub fn plan(a: A, io: std.Io, dir: S) !session.Session.Plan {
+pub fn plan(a: A, io: std.Io, dir: S, o: graph.Options) !session.Session.Plan {
     const previous = files.enter(.{ .io = io, .roots = &.{dir} });
     defer _ = files.enter(previous);
-    var p = try session.Session.sysroot(a, io, dir, files.Reader.read);
+    var p = try session.Session.sysroot(a, io, dir, o, files.Reader.read);
     p.scoring = true;
     return p;
 }
@@ -29,10 +30,10 @@ pub const Library = struct {
     names_instructions: u64,
 
     /// Every crate of the library in `dir` with its names. `home` holds outputs of its build scripts.
-    pub fn open(a: A, backing: A, io: std.Io, dir: S, home: ?S, pool: ?*WorkPool) !Library {
+    pub fn open(a: A, backing: A, io: std.Io, dir: S, o: graph.Options, home: ?S, pool: ?*WorkPool) !Library {
         const start = now();
         const meter = Meter.start(.thread);
-        var units = try plan(a, io, dir);
+        var units = try plan(a, io, dir, o);
         var roots: []const S = &.{dir};
         var replay = if (home) |h| try Replay.open(a, io, h) else null;
         defer if (replay) |*r| r.close();
@@ -64,8 +65,8 @@ pub const Library = struct {
         return q;
     }
 
-    pub fn load(a: A, backing: A, io: std.Io, pool: ?*WorkPool) !Library {
-        var l = try open(a, backing, io, try session.pinned(a), try files.corpus(a), pool);
+    pub fn load(a: A, backing: A, io: std.Io, o: graph.Options, pool: ?*WorkPool) !Library {
+        var l = try open(a, backing, io, try session.pinned(a), o, try files.corpus(a), pool);
         _ = try l.index(a, backing, if (pool) |p| @intCast(p.threadCount()) else 1);
         return l;
     }

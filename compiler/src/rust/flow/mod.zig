@@ -183,10 +183,7 @@ const Reveal = struct {
         defer w.depth -= 1;
         const k = w.ts.get(t);
         const result = blk: {
-            if (k == .alias) {
-                if (k.alias.kind != .opaque_) return error.GapOpaqueAlias;
-                if (w.defs.get(k.alias.def)) |hidden| break :blk try w.visit(hidden);
-            }
+            if (k == .alias) if (w.defs.get(k.alias.def)) |hidden| break :blk try w.visit(hidden);
             break :blk try @import("../types/fold.zig").mapChildren(w.ts, t, w);
         };
         try w.cache.put(w.a, t, result);

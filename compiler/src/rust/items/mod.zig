@@ -342,6 +342,9 @@ pub fn Database(comptime Names: type) type {
             pub fn attrs(q: *Q, d: Def) []const defs.Place {
                 return q.db.crates[d.crate].attrs(d);
             }
+            pub fn links(q: *Q, from: Def, item: Def) bool {
+                return if (comptime @hasDecl(Names, "links")) q.db.crates[from.crate].links(item) else true;
+            }
             pub fn gated(q: *Q, from: Def, item: Def) bool {
                 return q.db.crates[from.crate].gated(item);
             }
@@ -371,6 +374,10 @@ pub fn Database(comptime Names: type) type {
             }
             pub fn path(q: *Q, d: Def, n: tree.Index) ?defs.Partial {
                 return q.db.crates[d.crate].path(.{ .buffer = q.bufferOf(d), .node = n });
+            }
+            /// The ones of `list` that no `cfg` removes.
+            pub fn active(q: *Q, d: Def, list: tree.List) A.Error![]const tree.Index {
+                return defs.active(q.a, q.db.crates[d.crate], q.bufferOf(d), q.source(d).tree.list(list));
             }
             pub fn find(q: *Q, d: Def, n: tree.Index) ?Def {
                 const db = if (q.db.base) |b| if (d.crate < b.crates.len) b else q.db else q.db;
@@ -466,7 +473,7 @@ pub fn Database(comptime Names: type) type {
                     while (q.kind(root) == .closure or q.kind(root) == .anon_const)
                         root = q.parent(root) orelse return q.fail(d, "anonymous constant enclosing body");
                     switch (q.kind(root)) {
-                        .fn_, .assoc_fn, .const_, .assoc_const, .static => _ = try q.closures(root),
+                        .fn_, .assoc_fn, .const_, .assoc_const, .static, .global_asm => _ = try q.closures(root),
                         else => {},
                     }
                     raw = cell.load(.acquire);

@@ -14,7 +14,7 @@ const Pair = @import("wide.zig").Pair;
 const values = @import("values.zig");
 fn registerWidth(ts: ty.Types, t: ty.Ty) u8 {
     const int = lower.Integer.of(ts, t) catch return 8;
-    return @max(1, int.bits / 8);
+    return int.bytes();
 }
 fn wordField(ts: ty.Types, t: ty.Ty) bool {
     return values.registerField(ts, t, 8) and registerWidth(ts, t) == 8;

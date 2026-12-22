@@ -36,6 +36,10 @@ pub const Image = struct {
     function: ?ty.Ty = null,
     /// The vtable that this stands for. The module has it already, so it has its home from the start and no bytes here.
     vtable: ?virtual.View = null,
+    /// It is a static, so `writable` is known from the start, whoever points at it.
+    static: bool = false,
+    /// Why it has no value: a static still being evaluated (`ConstantCycle`), or the fault that ended that.
+    missing: ?anyerror = null,
     /// The foreign static, by its symbol in the module, that this stands for. Another image holds its bytes.
     external: ?u32 = null,
 
@@ -81,6 +85,9 @@ pub const Pool = struct {
     allocator: A,
     images: std.ArrayList(Image) = .empty,
     statics: IdMap(ids.Def, ImageId) = .empty,
+    /// Statics that point at each other are placed together, once all of them have their values.
+    pending: u32 = 0,
+    waiting: std.ArrayList(ids.Def) = .empty,
     literals: IdMap(Literal, ImageId) = .empty,
     items: IdMap(Item, Value) = .empty,
     /// Constants that a type spells out, such as an enum value given to a const parameter.
@@ -103,6 +110,7 @@ pub const Pool = struct {
         pool.threads.deinit(pool.allocator);
         pool.thread_images.deinit(pool.allocator);
         pool.statics.deinit(pool.allocator);
+        pool.waiting.deinit(pool.allocator);
         pool.literals.deinit(pool.allocator);
         pool.items.deinit(pool.allocator);
         pool.locations.deinit(pool.allocator);
@@ -155,7 +163,8 @@ pub const Pool = struct {
             it.home = .{ .offset = 0 };
             return;
         }
-        if (it.home != null) return if (writable and !it.writable) error.GapSharedMutableImage;
+        if (it.missing) |err| return err;
+        if (it.home != null) return if (writable and !it.writable and !it.static) error.GapSharedMutableImage;
         // The loader fills whole words.
         const alignment = if (it.pointers.len != 0) @max(it.alignment, 8) else it.alignment;
         if (!ssa.Module.validGlobalAlignment(alignment)) return error.GapStaticAlignment;
@@ -163,11 +172,13 @@ pub const Pool = struct {
         const start = std.mem.alignForward(u64, pool.module.rodata.items.len, alignment);
         if (start > std.math.maxInt(u32) or bytes.len > std.math.maxInt(u32) - start) return error.RodataTooLarge;
         // Read-only data shares a section whose alignment is 16.
-        const global = writable or it.pointers.len != 0 or alignment > 16;
-        it.writable = writable;
+        if (!it.static) it.writable = writable;
+        const global = it.writable or it.pointers.len != 0 or alignment > 16;
+        // A static can hand out a unique or shared-mutable reference to memory it owns.
+        const inner = writable or it.static;
         it.home = .{ .global = global, .offset = if (global) try pool.module.addGlobal(pool.allocator, bytes, alignment) else try pool.module.addAlignedRodata(pool.allocator, bytes, alignment) };
         if (it.pointers.len != 0) try pool.linked.append(pool.allocator, id);
-        for (it.pointers) |p| if (pool.image(p.target).home == null) try pool.place(p.target, writable);
+        for (it.pointers) |p| if (pool.image(p.target).home == null) try pool.place(p.target, inner);
     }
     /// Hand the module the addresses that placed images hold. Everything has its home, and every function its id, by now.
     pub fn finish(pool: *Pool, instances: *const lower.calls.Instances) !void {
@@ -225,12 +236,55 @@ pub const Pool = struct {
             else => for (pool.image(value.image).pointers) |p| if (pool.image(p.target).home == null) try pool.place(p.target, false),
         }
     }
+    /// A static whose value is known.
     pub fn static(pool: *Pool, def: ids.Def, id: ImageId, writable: bool) !void {
+        const it = pool.image(id);
+        try pool.begin(def, it.bytes.len, it.alignment, writable);
+        try pool.end(def, id);
+    }
+    /// The static has its address from now on, so its value can hold it, by way of other statics or not.
+    pub fn begin(pool: *Pool, def: ids.Def, size: u64, alignment: u32, writable: bool) !void {
         if (pool.statics.contains(def) or pool.threads.contains(def)) return error.DuplicateStatic;
+        try pool.waiting.ensureUnusedCapacity(pool.allocator, 1);
+        const bytes = try pool.allocator.alloc(u8, std.math.cast(usize, size) orelse return error.AllocationTooLarge);
+        errdefer pool.allocator.free(bytes);
+        @memset(bytes, 0);
+        const id = try pool.add(.{ .bytes = bytes, .alignment = alignment, .writable = writable, .static = true, .missing = error.ConstantCycle });
+        errdefer pool.images.items.len -= 1;
         try pool.statics.put(pool.allocator, def, id);
-        // A static can hand out a unique or shared-mutable reference to memory it owns.
-        for (pool.image(id).pointers) |p| if (pool.image(p.target).home == null) try pool.place(p.target, true);
-        try pool.place(id, writable);
+        pool.waiting.appendAssumeCapacity(def);
+        pool.pending += 1;
+    }
+    /// `value` is an image that nothing points at yet, or the fault that `begin` was followed by.
+    pub fn end(pool: *Pool, def: ids.Def, value: anyerror!ImageId) !void {
+        const it = &pool.images.items[@backingInt(pool.statics.get(def).?)];
+        pool.pending -= 1;
+        defer if (pool.pending == 0) pool.waiting.clearRetainingCapacity();
+        // What was evaluated on the way may point at the one that failed. It is evaluated again when it is needed.
+        errdefer if (pool.pending == 0) for (pool.waiting.items) |d| {
+            if (pool.image(pool.statics.get(d).?).home == null) _ = pool.statics.remove(d);
+        };
+        const id = value catch |err| {
+            it.missing = err;
+            return err;
+        };
+        const from = &pool.images.items[@backingInt(id)];
+        if (from.bytes.len != it.bytes.len or from.alignment != it.alignment) {
+            it.missing = error.InvalidConstantImage;
+            return error.InvalidConstantImage;
+        }
+        pool.allocator.free(it.bytes);
+        it.bytes = from.bytes;
+        it.undef = from.undef;
+        it.pointers = from.pointers;
+        it.missing = null;
+        from.* = .{ .bytes = &.{}, .alignment = 1 };
+        if (pool.pending != 0) return;
+        for (pool.waiting.items) |d| {
+            const own = pool.statics.get(d).?;
+            // Its fault stopped only what asked for it.
+            if (pool.image(own).missing != null) _ = pool.statics.remove(d) else try pool.place(own, false);
+        }
     }
     pub fn threadLocal(pool: *Pool, def: ids.Def, t: ty.Ty, id: ImageId, writable: bool) !void {
         if (pool.statics.contains(def) or pool.threads.contains(def)) return error.DuplicateStatic;
@@ -328,7 +382,7 @@ pub fn operand(c: *lower.Context, k: g.Constant) !ssa.ValueId {
     const v = try bits(c.ts, c.pool, k);
     if (floats.kind(k.ty)) |f| return c.b.reinterpret(try c.b.constU64(@truncate(v)), f);
     const int = try lower.Integer.of(c.ts, k.ty);
-    return c.b.constU64(@as(u64, @truncate(v)) & int.mask());
+    return c.b.constU64(int.word(@truncate(v)));
 }
 
 pub fn literalSlice(c: *lower.Context, k: g.Constant) !@import("wide.zig").Pair {
@@ -400,6 +454,12 @@ pub const Loaded = struct {
             return p;
         }
         try frame.charge(it.bytes.len / 8);
+        if (it.missing != null) {
+            const p = try frame.mem.pending(frame.a, it.bytes.len, it.alignment);
+            try state.images.put(frame.a, id, p);
+            try state.sources.put(frame.a, p.id, id);
+            return p;
+        }
         const p = try frame.mem.initialized(frame.a, it.bytes, it.alignment);
         // A static may point at itself.
         try state.images.put(frame.a, id, p);

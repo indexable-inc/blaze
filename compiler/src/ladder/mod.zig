@@ -120,6 +120,7 @@ pub const Options = struct { rung: Rung = .syntax, top: usize = 25, failures: bo
 
 pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u8 {
     if (args.len != 0 and std.mem.eql(u8, args[0], "--reduce")) return @import("reduce.zig").command(a, io, args[1..], w);
+    if (args.len != 0 and std.mem.eql(u8, args[0], "--scripts-native")) return @import("native_scripts.zig").command(a, io, args[1..], w);
     if (@import("code.zig").isWorker(args)) std.process.exit(try @import("code.zig").worker(a, args[1]));
     var opts: Options = .{};
     var roots: std.ArrayList([]const u8) = .empty;
@@ -130,6 +131,7 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
     var build_scripts = false;
     var compare = false;
     var plan = false;
+    var rows = false;
     var output: ?[]const u8 = null;
     for (args) |arg| {
         if (std.mem.startsWith(u8, arg, "--rung=")) {
@@ -143,6 +145,8 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
             compare = true;
         } else if (std.mem.eql(u8, arg, "--plan")) {
             plan = true;
+        } else if (std.mem.eql(u8, arg, "--rows")) {
+            rows = true;
         } else if (std.mem.eql(u8, arg, "--all")) {
             all = true;
         } else if (std.mem.eql(u8, arg, "--fetch")) {
@@ -178,6 +182,10 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
     if (plan) {
         if (score or compare or roots.items.len != 1) return error.ExpectedOneLedger;
         return @import("plan.zig").run(a, io, roots.items[0], opts.top, w);
+    }
+    if (rows) {
+        if (score or roots.items.len != 2) return error.ExpectedLedgerAndText;
+        return @import("rows.zig").run(a, io, roots.items[0], roots.items[1], w);
     }
     if (output != null and !score and opts.rung != .reject) return error.LedgerRequiresScore;
     if (score) {
@@ -433,6 +441,7 @@ test {
     _ = @import("graph.zig");
     _ = @import("score.zig");
     _ = @import("compare.zig");
+    _ = @import("rows.zig");
     _ = @import("plan.zig");
     _ = @import("reject.zig");
     _ = @import("items.zig");

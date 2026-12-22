@@ -52,7 +52,7 @@ pub const Input = struct {
                 .label => .{ .label = try cb.expr(op.value.?) },
             };
         }
-        return .{ .template = self.template, .operands = out, .clobber_abis = self.clobber_abis, .options = self.options };
+        return .{ .kind = self.kind, .template = self.template, .operands = out, .clobber_abis = self.clobber_abis, .options = self.options };
     }
 };
 
@@ -355,6 +355,7 @@ pub const Options = packed struct(u16) { pure: bool = false, nomem: bool = false
 /// `Path`: how the caller resolves the path of a `sym` operand.
 pub fn Asm(comptime Path: type) type {
     return struct {
+        kind: Kind,
         template: []const Part,
         operands: []const Operand,
         clobber_abis: []const ids.Symbol,

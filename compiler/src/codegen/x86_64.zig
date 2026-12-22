@@ -555,7 +555,8 @@ const Lower = struct {
                     .atomic_load, .atomic_store, .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_xchg, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor, .atomic_cas, .memchr => if (c.strict) return error.UnconfinedMemForbiddenInSfi else try ops.emit(c, x),
                     .fn_ptr, .str_ptr, .global_addr, .extern_addr => {
                         if (c.strict) return error.UnsupportedOp;
-                        try enc.leaRipRel32(b, a, .rax, 0);
+                        // The address of an import is in a slot that the loader or the JIT fills.
+                        if (x.op == .extern_addr) try enc.loadRipRel32(b, a, .rax, 0) else try enc.leaRipRel32(b, a, .rax, 0);
                         const at = std.math.cast(u32, b.items.len) orelse return error.RipOutOfRange;
                         try c.refs.append(a, switch (x.op) {
                             .global_addr => .{ .global = .{ .word_idx = at - 4, .target = .{ .global = x.lhs }, .rd = 0 } },

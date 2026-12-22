@@ -21,7 +21,7 @@ one that defines its own `struct u3` or `mod i7`.
 | A pattern type's exact bridge to a width (`u32 is 0..=1073741823` is `u30`) | built: crates/blaze-ty/src/pat_ty.rs |
 | A type for `u3` in the type checker | not built: front2 refuses it as `NoCheckerType` (crates/blaze-ladder/src/front2/types.rs) |
 | The solver's builtin `ArbitraryInt`, `IntFrom`, `IntTryFrom` | not built: listed as not ported in crates/blaze-solve/src/builtin.rs |
-| Layout and niche, literals, the operators' normalization and checks | not built |
+| Layout and niche, casts, counting and saturating intrinsics, overflow flags in the native compiler | built: compiler/src/rust/layout/widths.zig, compiler/src/rust/code/lower.zig `Integer` |
 
 ## The opt-in
 

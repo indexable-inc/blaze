@@ -51,7 +51,7 @@ pub fn emit(s: anytype, x: *const hir.Asm, d: g.Place, o: @TypeOf(s.h.expr_origi
     };
     const many = labels.items.len != 0;
     if (many) try fields.append(s.a, .of(.ty, .prim(.u64)));
-    const never = x.options.noreturn and !many;
+    const never = x.kind != .inline_ or (x.options.noreturn and !many);
     const output: T = if (never) .never else if (fields.items.len == 0) .unit else try s.ts.make(.{ .tuple = .{ .elems = try s.ts.list(fields.items) } });
     try params.append(s.a, .of(.ty, output));
     const sig = try s.ts.make(.{ .sig = .{ .tys = try s.ts.list(params.items), .flags = .{}, .abi = .empty } });

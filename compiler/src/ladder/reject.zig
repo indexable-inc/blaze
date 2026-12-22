@@ -78,7 +78,7 @@ fn judge(want: Want, all: []const Want, faults: []const Fault) struct { verdict:
     var foreign: ?Fault = null;
     var refused = false;
     for (faults) |f| switch (f.state) {
-        .gap => gap = gap orelse f,
+        .gap, .blocked => gap = gap orelse f,
         .wrong => {
             refused = true;
             const same = std.mem.indexOfScalar(u16, f.codes, want.code) != null;
@@ -545,7 +545,7 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, output: ?S, w: 
     for (roots) |root| try corpus.collect(a, io, root);
     const cases = corpus.cases.items;
     if (cases.len == 0) return error.EmptyCorpus;
-    const library = try Library.load(a, a, io, null);
+    const library = try Library.load(a, a, io, .{}, null);
     const base = cases[0].file[0 .. std.mem.indexOf(u8, cases[0].file, "tests").? + "tests".len];
     const answers = try a.alloc([]const Fault, cases.len);
     @memset(answers, &.{});
