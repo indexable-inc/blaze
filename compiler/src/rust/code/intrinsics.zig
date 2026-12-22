@@ -14,19 +14,19 @@ const convention = @import("../../ir/ssa/convention.zig");
 
 pub const atomic = @import("atomic.zig");
 const vectors = @import("vectors.zig");
-pub const Op = enum { va_arg, widen_add_pairs, byte_sign_mask, rotate_left, rotate_right, caller_location, pointer_distance };
+pub const Op = enum { va_arg, widen_add_pairs, byte_sign_mask, rotate_left, rotate_right, caller_location, pointer_distance, volatile_load, volatile_store };
 pub const Binding = union(enum) { simple: Op, atomic: atomic.Spec, vector: vectors.Op };
 pub const Table = struct {
     entries: IdMap(Ty, Binding) = .empty,
     pub const empty: Table = .{};
-    pub fn bind(self: *Table, a: std.mem.Allocator, t: Ty, binding: Binding) !void {
-        try self.entries.put(a, t, binding);
-    }
     pub fn put(self: *Table, a: std.mem.Allocator, t: Ty, op: Op) !void {
         try self.entries.put(a, t, .{ .simple = op });
     }
     pub fn putAtomic(self: *Table, a: std.mem.Allocator, t: Ty, spec: atomic.Spec) !void {
         try self.entries.put(a, t, .{ .atomic = spec });
+    }
+    pub fn bind(self: *Table, a: std.mem.Allocator, t: Ty, binding: Binding) !void {
+        try self.entries.put(a, t, binding);
     }
     pub fn contains(self: *const Table, t: Ty) bool {
         return self.entries.contains(t);
@@ -117,6 +117,13 @@ pub fn emit(c: *C, binding: Binding, dest: Slot, args: []const g.Operand) !void 
                 break :blk if (signed) try b.asr(bytes, by) else try b.lsr(bytes, by);
             } else if (signed) try b.sdiv(bytes, try b.constU64(size)) else try b.udiv(bytes, try b.constU64(size)));
         },
+        .volatile_load, .volatile_store => {
+            const values = @import("values.zig");
+            if (args.len == 0) return error.CallArity;
+            const elem = try accessed(c.ts, c.records, op, dest.t, args.len, try c.operandType(args[0]), if (args.len == 2) try c.operandType(args[1]) else dest.t);
+            const ptr = try c.operand(args[0]);
+            if (op == .volatile_load) try values.readVolatile(c, dest, ptr) else try values.writeVolatile(c, elem, ptr, args[1]);
+        },
         .va_arg => {
             if (args.len != 0) return error.CallArity;
             try next(c, dest);
@@ -140,6 +147,13 @@ fn counted(ts: @import("../types/ty.zig").Types, records: ?*const @import("recor
     return @import("arrays.zig").element(ts, records, x);
 }
 
+fn accessed(ts: @import("../types/ty.zig").Types, records: ?*const @import("records.zig").Table, op: Op, result: Ty, count: usize, pointer: Ty, value: ?Ty) !Ty {
+    if (count != @as(usize, if (op == .volatile_load) 1 else 2)) return error.CallArity;
+    const elem = try @import("arrays.zig").element(ts, records, pointer);
+    if ((value orelse elem) != elem or (op == .volatile_store and (result != Ty.unit or ts.get(pointer).ptr.mutability != .mut))) return error.PointerTypeMismatch;
+    return elem;
+}
+
 pub fn evaluate(f: *eval.Frame, binding: Binding, dest: eval.Slot, args: []const g.Operand) !void {
     if (binding == .atomic) return atomic.evaluate(f, binding.atomic, dest, args);
     // A body for the evaluator has its lanes spelled out.
@@ -160,6 +174,18 @@ pub fn evaluate(f: *eval.Frame, binding: Binding, dest: eval.Slot, args: []const
             if (size == 0 or @rem(bytes, size) != 0 or (bytes < 0 and dest.t == Ty.prim(.usize))) return error.InvalidPointerDistance;
             const n: i64 = @intCast(@divExact(bytes, size));
             try f.write(dest, @as(u64, @bitCast(n)));
+        },
+        .volatile_load, .volatile_store => {
+            if (args.len == 0) return error.CallArity;
+            const x = try f.pointerOperand(args[0]);
+            // An assignment checks the type of a stored value.
+            const elem = try accessed(f.ts, f.table, op, dest.t, args.len, x.t, if (op == .volatile_load) dest.t else null);
+            const at = try f.mem.readPointer(x.address, 8);
+            try f.consume(args[0], x);
+            if (op == .volatile_store) return f.assign(.{ .address = at, .t = elem }, .{ .use = args[1] });
+            const info = try f.shape(elem);
+            try f.charge(info.size);
+            try f.mem.copy(dest.address, at, info.size, info.alignment, false);
         },
         .va_arg => {
             if (args.len != 0) return error.CallArity;

@@ -11,6 +11,7 @@ const places = @import("places.zig");
 const slices = @import("slices.zig");
 const floats = @import("floats.zig");
 const arrays = @import("arrays.zig");
+const atomic = @import("atomic.zig");
 const layout = @import("../layout/mod.zig");
 pub const Pair = @import("wide.zig").Pair;
 const C = lower.Context;
@@ -236,6 +237,72 @@ pub fn transmute(c: *C, dest: places.Slot, op: g.Operand) !void {
         break :blk temp;
     };
     try put(c, dest, if (class == .memory) .{ .memory = base } else try load(c, dest.t, base));
+}
+
+fn unitType(size: u64) !ssa.IrType {
+    return switch (size) {
+        1 => .u8,
+        2 => .u16,
+        4 => .u32,
+        8 => .u64,
+        else => error.InvalidScalarWidth,
+    };
+}
+
+/// Whether one access moves the whole value.
+fn single(c: *C, t: ty.Ty, info: layout.Layout) !bool {
+    return !composite(c.ts, t) and try classify(c.ts, c.records, t) == .word and info.size <= info.alignment;
+}
+
+/// The aligned accesses that together cover a volatile value.
+const Units = struct {
+    size: u32,
+    count: u64,
+    type: ssa.IrType,
+    fn of(info: layout.Layout) !Units {
+        const size = @min(info.alignment, 8);
+        if (info.size / size > 64) return error.GapVolatileSize;
+        return .{ .size = size, .count = info.size / size, .type = try unitType(size) };
+    }
+};
+
+/// An ordered access is the one kind that no pass removes, repeats, splits or merges.
+pub fn readVolatile(c: *C, dest: places.Slot, ptr: V) !void {
+    const info = try layoutOf(c.ts, c.records, dest.t);
+    if (info.size == 0) return;
+    const b = c.b;
+    if (try single(c, dest.t, info)) {
+        const unit = try unitType(info.size);
+        const v = try atomic.widen(b, unit, try b.atomicLoad(unit, ptr));
+        return dest.put(c, try floats.bits(b, v, floats.kind(dest.t) orelse .u64));
+    }
+    const units: Units = try .of(info);
+    const temp = try reserve(c, info);
+    for (0..units.count) |i| {
+        const at: u32 = @intCast(i * units.size);
+        const v = try b.atomicLoad(units.type, try b.add(ptr, try b.constU64(at)));
+        try (places.Home{ .base = temp, .offset = at, .size = @intCast(units.size) }).store(b, v);
+    }
+    try put(c, dest, if (try classify(c.ts, c.records, dest.t) == .memory) .{ .memory = temp } else try load(c, dest.t, temp));
+}
+
+pub fn writeVolatile(c: *C, t: ty.Ty, ptr: V, op: g.Operand) !void {
+    const info = try layoutOf(c.ts, c.records, t);
+    const value = try read(c, op);
+    if (info.size == 0) return;
+    const b = c.b;
+    if (try single(c, t, info)) return b.atomicStore(try unitType(info.size), ptr, if (floats.kind(t) != null) try floats.bits(b, value.word, .u64) else value.word);
+    const units: Units = try .of(info);
+    const base = if (value == .memory) value.memory else blk: {
+        const temp = try reserve(c, info);
+        try store(c, t, temp, 0, value);
+        break :blk temp;
+    };
+    for (0..units.count) |i| {
+        const at: u32 = @intCast(i * units.size);
+        const v = try (places.Home{ .base = base, .offset = at, .size = @intCast(units.size) }).load(b);
+        try b.atomicStore(units.type, try b.add(ptr, try b.constU64(at)), v);
+    }
 }
 
 pub fn reserve(c: *C, info: layout.Layout) !V {
