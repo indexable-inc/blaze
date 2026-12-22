@@ -1575,6 +1575,16 @@ test "rust.flow a closure asks for less than a lifetime of its own call has" {
     });
 }
 
+test "rust.flow a let checks its written type where the pattern keeps no value" {
+    const m = " fn g<'b>(x:&'b i32)->&'b i32{x} enum Q<T>{A(T),B}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a>(x:&'a i32){let _:&'a i32=g(x);}" ++ m, 0 },
+        .{ "fn f<'a>(x:&'a i32){let _:&'static i32=g(x);}" ++ m, 1 },
+        .{ "fn f<'a>(x:Q<&'a i32>){let Q::A(_y):Q<&'a i32>=x else{return};}" ++ m, 0 },
+        .{ "fn f<'a>(x:Q<&'a i32>){let Q::A(_y):Q<&'static i32>=x else{return};}" ++ m, 1 },
+    });
+}
+
 test "rust.flow a nested type costs one proof for each level" {
     const m = " struct L<'a>(&'a i32); struct Cn<X,Y>(X,Y); trait It{type I;} impl<'a> It for L<'a>{type I=&'a i32;} impl<X:It,Y:It<I=X::I>> It for Cn<X,Y>{type I=X::I;} fn nx<T:It>(t:T)->T::I{loop{}}";
     const deep = comptime blk: {

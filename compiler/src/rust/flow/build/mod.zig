@@ -395,6 +395,10 @@ const Builder = struct {
         const index = s.annotations.patterns.get(p) orelse return;
         try s.emit(.{ .ascribe = .{ .place = at orelse return error.GapPatternAnnotation, .annotation = index, .variance = .covariant } }, o);
     }
+    /// `declare` does it for a binding that takes the whole value.
+    pub fn ascribeWhole(s: *Builder, p: hir.Pat, at: ?g.Place, o: O) !void {
+        if (!s.simple(p)) try s.ascribe(p, at, o);
+    }
     pub fn initialize(s: *Builder, p: hir.Pat, value: g.Operand, o: O) !void {
         const i = @backingInt(p);
         const l = s.map[@backingInt(s.h.pats[i].bind.local)] orelse return error.UnboundLocal;
@@ -496,11 +500,12 @@ const Builder = struct {
         try s.assign(d, .{ .use = unit }, o);
     }
     /// `let _ = e`. What the value borrows must still be there.
-    fn ignore(s: *Builder, e: E) anyerror!void {
+    fn ignore(s: *Builder, p: hir.Pat, e: E) anyerror!void {
         const mark = s.active.items.len;
         const o = s.h.expr_origins[@backingInt(e)];
         const value = try s.temp(s.result(e), o);
         try s.into(e, value);
+        try s.ascribe(p, value, s.h.pat_origins[@backingInt(p)]);
         try s.emit(.{ .mention = value }, o);
         try s.end(mark, o);
     }
@@ -689,7 +694,6 @@ const Builder = struct {
                             continue;
                         }
                         if (l.else_.unwrap()) |other| {
-                            if (!s.simple(l.pat)) try s.ascribe(l.pat, null, at);
                             try pattern.letElse(s, l.pat, l.init.unwrap() orelse return error.MissingInitializer, other, at);
                         } else {
                             if (s.h.pats[@backingInt(l.pat)] == .wild) {
@@ -705,17 +709,14 @@ const Builder = struct {
                                         const looked = try s.place(init);
                                         try s.ascribe(l.pat, looked, at);
                                         try s.emit(.{ .mention = looked }, at);
-                                    } else {
-                                        try s.ascribe(l.pat, null, at);
-                                        try s.ignore(init);
-                                    }
+                                    } else try s.ignore(l.pat, init);
                                 }
                                 continue;
                             }
                             var base = s.active.items.len;
                             const value = if (l.init.unwrap()) |init| try adjust.initializer(s, l.pat, init, &base) else null;
                             const before = s.active.items.len;
-                            if (!s.simple(l.pat)) try s.ascribe(l.pat, if (value) |v_| switch (v_) {
+                            try s.ascribeWhole(l.pat, if (value) |v_| switch (v_) {
                                 .copy, .move => |from| from,
                                 .constant => null,
                             } else null, at);

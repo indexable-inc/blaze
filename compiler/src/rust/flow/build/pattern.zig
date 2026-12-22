@@ -969,6 +969,7 @@ pub fn letElse(s: anytype, p: hir.Pat, value: hir.Expr, other: hir.Expr, o: hir.
     const mark = s.active.items.len;
     try @import("adjust.zig").extends(s, p, value);
     const subject = try Subject.evaluate(s, value);
+    try s.ascribeWhole(p, subject.where(), o);
     const enter = try s.block();
     const failure = try s.block();
     try subject.decide(s, p, enter, failure, 0);
