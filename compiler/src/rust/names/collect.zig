@@ -286,12 +286,15 @@ fn invoke(c: *Crate, d: Def, p: Place, args: tree.Range, scope: Def) !@import(".
     const h = c.home(d);
     const r = c.row(d);
     const m = h.metadata.items[d.index];
-    const input = c.view(p.buffer);
-    const first = @backingInt(args.start);
-    const last = @backingInt(args.end);
+    const raw_first = @backingInt(args.start);
+    const raw_last = @backingInt(args.end);
     if (m.builtin) |key| {
-        return @import("builtin.zig").expand(c, h, scope, c.text(if (key == .empty) r.name else key), p, first, last);
+        return @import("builtin.zig").expand(c, h, scope, c.text(if (key == .empty) r.name else key), p, raw_first, raw_last);
     }
+    const normalized = try tt.macroInput(c.a, c.view(p.buffer), raw_first, raw_last);
+    const input = normalized.view;
+    const first = normalized.start;
+    const last = normalized.end;
     const v = h.view(r.place.buffer);
     const node = h.ast(r.place.buffer).get(r.place.node);
     const body = switch (node) {
