@@ -1115,6 +1115,7 @@ test "rust.items impls are apart only when a condition fails" {
         " #[lang=\"fn_mut\"] #[fundamental] #[rustc_paren_sugar] pub trait FnMut<A>:FnOnce<A>{} pub trait Er{} impl !Er for &str{} pub trait Se{} impl<T> !Se for [T]{} impl<T,const N:usize> !Se for [T;N]{} pub trait Sk{} impl<T:Er> !Sk for [T]{} pub trait It{type I;} pub struct In<T>(T); impl<T> It for In<T>{type I=T;} #[fundamental] pub struct Bx<T>(T);";
     const calls = "use dep::*; trait M<A>{} struct N; impl<A,F:FnMut(&A)->bool> M<A> for F{} ";
     const grows = "use dep::*; trait G{} trait Num{} impl Num for u8{} trait Up{} struct W<T>(T); struct L<T>(T); impl<T> Up for W<T> where W<L<T>>:Up{} ";
+    const endless = "use dep::*; trait F<A>{} trait S{type X;} trait Pr{} struct M<T>(T); impl<T:S> S for M<T>{type X=M<T::X>;} ";
     const denies = "#![feature(negative_impls,with_negative_coherence)] use dep::*; trait T{} trait G{} ";
     const special = "#![feature(specialization)] use dep::*; trait L:It{} trait E<I>{fn e(&self,_:I);} struct V<T>(T); ";
     const cases = [_]struct { []const u8, ?[]const u8 }{
@@ -1125,6 +1126,9 @@ test "rust.items impls are apart only when a condition fails" {
         // Every step of `Up` asks about a longer type. The other condition decides alone, if it can.
         .{ grows ++ "impl<T> G for W<T> where W<T>:Up{} impl<T:Num> G for T{}", null },
         .{ grows ++ "impl<T> G for W<T> where W<T>:Up{} impl<T:Up> G for T{}", "OverlapOverflow" },
+        // The headers ask for `T = M<T::X>`, and `M<_>` has an X for ever. Only the condition on T says no.
+        .{ endless ++ "impl<T:S+Pr> F<[M<T::X>;2]> for M<T>{} impl<T> F<[T;2]> for M<T>{}", null },
+        .{ endless ++ "impl<T:S> F<[M<T::X>;2]> for M<T>{} impl<T> F<[T;2]> for M<T>{}", "OverlapOverflow" },
         // Another crate may make a `Bx` of its own type callable.
         .{ calls ++ "impl<A,X> M<A> for Bx<X>{}", "IntercrateOverlap" },
         .{ "use dep::*; trait M<A>{} struct N; impl<A:It,F:FnMut(&A::I)->bool> M<A> for F{} impl<A:It> M<A> for N{}", null },

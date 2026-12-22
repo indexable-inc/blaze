@@ -183,8 +183,16 @@ fn settle(q: anytype, solver: anytype, d: Def, aliases: *std.ArrayList(types.rel
     defer goals.deinit(table.a);
     var left: usize = 0;
     var i: usize = 0;
-    // A value can bring more aliases, which are read in the same pass.
+    // A value can bring more aliases, which are read in the same pass. `wave`: where those begin that the values
+    // of the wave before brought. Each wave can make a type one level deeper, and a table reads 192 levels.
+    var wave = aliases.items.len;
+    var waves: u32 = 0;
     while (i < aliases.items.len) : (i += 1) {
+        if (i == wave) {
+            wave = aliases.items.len;
+            waves += 1;
+            if (waves == 64) return error.OverlapOverflow;
+        }
         const alias = aliases.items[i];
         var value = try table.resolve(alias.alias);
         if (value == try table.resolve(alias.target)) continue;
@@ -209,6 +217,20 @@ fn settle(q: anytype, solver: anytype, d: Def, aliases: *std.ArrayList(types.rel
     }
     aliases.shrinkRetainingCapacity(left);
     return true;
+}
+
+/// `settle`, which leaves the table as it was and drops the aliases when their values have no end.
+fn settleSome(q: anytype, solver: anytype, d: Def, aliases: *std.ArrayList(types.relate.Deferred), endless: *bool) !bool {
+    const before = solver.table.snapshot();
+    const apart = !(settle(q, solver, d, aliases, .any) catch |err| {
+        solver.table.rollback(before);
+        if (err != error.OverlapOverflow) return err;
+        endless.* = true;
+        aliases.clearRetainingCapacity();
+        return true;
+    });
+    solver.table.commit(before);
+    return !apart;
 }
 
 /// Whether no other crate may add the impl that gives the alias `t` its value.
@@ -260,7 +282,10 @@ fn overlaps(q: anytype, first: Def, second: Def) anyerror!bool {
     // Different named regions cannot prove disjointness.
     for (&heads) |*head| head.* = try types.relate.generalize(&table, try types.fold.eraseFree(ts, head.*), &aliases, .refuse);
     if (!try types.relate.eq(&table, heads[0], heads[1])) return false;
-    if (!try settle(q, &solver, first, &aliases, .any)) return false;
+    // `?T = Matrix<<?T as S>::X>` has values without end where `Matrix<_>` has an X. A condition can still keep
+    // the impls apart, so the search goes on without them; unanswered, it ends as an overflow.
+    var overflowed = false;
+    if (!try settleSome(q, &solver, first, &aliases, &overflowed)) return false;
     var goals: std.ArrayList(ty.Term) = .empty;
     defer goals.deinit(a);
     for (defs, substitutions) |d, args| for (try q.predicates(d)) |bound| {
@@ -279,7 +304,6 @@ fn overlaps(q: anytype, first: Def, second: Def) anyerror!bool {
     const given = try a.dupe(ty.Term, goals.items);
     defer a.free(given);
     var unknowable = false;
-    var overflowed = false;
     var passes: u32 = 0;
     // One condition can ask for ever longer types while another tells the impls apart at once. So all get a short
     // search first, and a long one only when that left no answer. One cut short refutes nothing.
@@ -337,7 +361,7 @@ fn overlaps(q: anytype, first: Def, second: Def) anyerror!bool {
             },
         };
         goals.shrinkRetainingCapacity(left);
-        if (!try settle(q, &solver, first, &aliases, .any)) return false;
+        if (!try settleSome(q, &solver, first, &aliases, &overflowed)) return false;
         for (goals.items) |goal| {
             if (try table.resolve(goal) != goal) break;
         } else {
