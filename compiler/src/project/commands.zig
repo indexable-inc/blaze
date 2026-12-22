@@ -274,7 +274,7 @@ pub fn program(a: A, io: Io, home: S, target: Target, db: *session.Database, roo
     };
     const lowered = now();
     var hits: usize = 0;
-    const image = try mono.native.compile(a, io, home, target, &product.module, &hits);
+    const image = try @import("../rust/mono/native.zig").compile(a, io, home, target, &product.module, &hits);
     return .{ .image = image, .product = product, .lower_ns = lowered - start, .native_ns = now() - lowered };
 }
 

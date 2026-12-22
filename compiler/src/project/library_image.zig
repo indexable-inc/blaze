@@ -25,7 +25,11 @@ pub const Root = struct {
     // The last one is copied first: the others point to parts of crates.
     crates: []const *const names.Crate,
 };
-pub const Image = heap_image.Image(Root);
+const sources = @import("sources");
+/// What the library's answers can hold: every error that their makers name, and those of the standard library's
+/// numbers and memory.
+const Errors = sources.library_errors || A.Error || std.fmt.ParseIntError || error{ Overflow, Underflow, DivisionByZero, NegativeDenominator, UnexpectedRemainder };
+pub const Image = heap_image.Image(Root, Errors);
 
 const Above = struct {
     pub fn instances(_: Above, w: anytype, from: *const anyopaque) !usize {
@@ -46,7 +50,7 @@ const Above = struct {
     }
 };
 
-/// Where the image of one library for one compiler lies.
+/// Where the image of one library lies.
 pub const Place = struct {
     io: Io,
     home: S,
@@ -56,8 +60,10 @@ pub const Place = struct {
     /// changes meanwhile has another key at the next build.
     pub fn of(a: A, io: Io, home: S, dir: S, o: Options, scripts: S) !Place {
         var h = std.crypto.hash.Blake3.init(.{});
-        h.update("library image 3");
-        h.update(&try @import("../store/artifact_cache.zig").compilerId(io));
+        h.update("library image 4");
+        // Not the program: another one with the same sources writes the same image.
+        h.update(&sources.library);
+        text(&h, heap_image.layout_rules);
         for ([_]S{ dir, o.host, o.target, scripts }) |s| text(&h, s);
         for (o.features) |s| text(&h, s);
         h.update(&.{ @intFromBool(o.default_features), @intFromBool(o.testing), @intFromBool(o.use_lock) });
@@ -95,12 +101,13 @@ pub const Place = struct {
     }
 
     /// Nobody may ask the library anything meanwhile.
-    pub fn save(p: Place, backing: A, root: Root, expected: usize) !usize {
+    /// `strange` gets the error that an answer holds and `Errors` does not have.
+    pub fn save(p: Place, strange: *?anyerror, backing: A, root: Root, expected: usize) !usize {
         // `load` refuses there too, so that nothing below is part of that compiler.
         if (builtin.os.tag == .windows) return error.GapImageMapping;
         const dir = try p.open();
         defer dir.close(p.io);
-        const size = try Image.save(Above{}, backing, p.io, dir, &p.name(), p.key, &root, expected);
+        const size = try Image.save(Above{}, strange, backing, p.io, dir, &p.name(), p.key, &root, expected);
         try prune(p.io, dir);
         return size;
     }
@@ -206,7 +213,7 @@ test "rust.mono an image of the library gives later sessions the same programs" 
             const text = try std.mem.concat(mem, u8, &.{ "#![feature(no_core)] #![no_core] #![no_main] #[unsafe(no_mangle)] pub extern \"C\" fn main() -> i32 { ", program, " }" });
             try compile.onTop(mem, &front, text, null, &product, .rust2024, &.{.{ .name = "base", .crate = l.front.crates.items[0] }});
             var hits: usize = 0;
-            const made = try mono.native.compile(mem, t.io, root, .aarch64_macos, &product.module, &hits);
+            const made = try @import("../rust/mono/native.zig").compile(mem, t.io, root, .aarch64_macos, &product.module, &hits);
             const file = try std.fs.path.join(mem, &.{ root, "program" });
             try made.write(mem, t.io, file, product.entry, "program");
             out.code = try Io.Dir.cwd().readFileAlloc(t.io, file, mem, .unlimited);

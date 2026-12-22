@@ -75,7 +75,7 @@ pub fn native(a: A, io: Io, argv: []const S, w: *Io.Writer, home: S) !u8 {
         return 1;
     };
     var hits: usize = 0;
-    var image = try mono.native.compile(a, io, home, .aarch64_macos, &out.module, &hits);
+    var image = try @import("../rust/mono/native.zig").compile(a, io, home, .aarch64_macos, &out.module, &hits);
     defer image.deinit(a);
     var stats: Stats = .{};
     stats.add(out, start);

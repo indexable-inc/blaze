@@ -32,6 +32,8 @@ pub const Library = struct {
     uses: Uses = .{},
     /// Why there is an image, and it was not used.
     refused: ?anyerror = null,
+    /// The error in an answer that kept the image from being written, because no source names it.
+    strange: ?anyerror = null,
     /// Set by `index`.
     db: ?*session.Database = null,
     graph_ns: u64,
@@ -130,7 +132,7 @@ pub const Library = struct {
     pub fn keep(l: *Library, backing: A) !?usize {
         const place = l.place orelse return null;
         if (l.image != null and l.db.?.memo.bodies.load(.monotonic) == 0) return null;
-        return try place.save(backing, .{ .global = l.front.global.?, .db = l.db.?, .crates = l.front.crates.items, .uses = l.uses }, if (l.image) |x| x.memory.len else usual);
+        return try place.save(&l.strange, backing, .{ .global = l.front.global.?, .db = l.db.?, .crates = l.front.crates.items, .uses = l.uses }, if (l.image) |x| x.memory.len else usual);
     }
 
     /// One image is open at a time. A process that ends anyway saves itself the time that this takes.

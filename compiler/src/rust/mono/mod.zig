@@ -38,7 +38,6 @@ const record = @import("record.zig");
 const places = @import("../code/places.zig");
 const slices = @import("../code/slices.zig");
 const witness = @import("../types/witness.zig");
-pub const native = @import("native.zig");
 pub const foreign_fixture = @embedFile("foreign.rs");
 pub const start_fixture = @embedFile("start.rs");
 pub const mutable_fixture = @embedFile("mutable.rs");
@@ -1620,7 +1619,7 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
         try queue.finish(workers);
         return;
     }
-    if (out.test_mode) return native.tests(&queue, root, workers);
+    if (out.test_mode) return @import("test_program.zig").build(&queue, root, workers);
     var wrap = false;
     {
         // The entry point can be private. Export lookup hides it.
@@ -1690,6 +1689,5 @@ test {
     _ = @import("vectors.zig");
     _ = @import("intrinsics.zig");
     _ = @import("callable.zig");
-    _ = native;
     _ = @import("effects/mod.zig");
 }
