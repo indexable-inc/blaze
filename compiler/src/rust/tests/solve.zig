@@ -245,18 +245,18 @@ test "rust.body only a default type leaves its projection open, and the attribut
 
 test "rust.body only code that a constant can run is kept from thread locals" {
     const decl = " #[thread_local] static T:i32=4; #[thread_local] static mut M:i32=4; static G:i32=4; struct S; #[lang=\"sized\"] trait Sized{} #[lang=\"copy\"] trait Copy{} impl Copy for i32{}";
-    // Every row was run through rustc.
+    // The first body of a row is checked. Every row was run through rustc.
     for ([_]struct { []const u8, ?typed.Code }{
         .{ "const fn f()->i32{T}", .thread_local_in_constant },
         .{ "const fn f(){let _=T;}", .thread_local_in_constant },
         .{ "const fn f()->*const i32{&raw const T}", .thread_local_in_constant },
         .{ "const fn f()->i32{if false{unsafe{M}}else{0}}", .thread_local_in_constant },
         .{ "impl S{const fn f(&self)->i32{T}}", .thread_local_in_constant },
-        .{ "const trait K{fn k(&self)->i32;} const impl K for S{fn k(&self)->i32{T}}", .thread_local_in_constant },
+        .{ "const impl K for S{fn k(&self)->i32{T}} const trait K{fn k(&self)->i32;}", .thread_local_in_constant },
         .{ "const trait K{fn k(&self)->i32{T}}", .thread_local_in_constant },
-        .{ "trait K{fn k(&self)->i32;} impl K for S{fn k(&self)->i32{T}}", null },
+        .{ "impl K for S{fn k(&self)->i32{T}} trait K{fn k(&self)->i32;}", null },
         .{ "trait K{fn k(&self)->i32{T}}", null },
-        .{ "const trait K{fn k(&self)->i32;} impl K for S{fn k(&self)->i32{T}}", null },
+        .{ "impl K for S{fn k(&self)->i32{T}} const trait K{fn k(&self)->i32;}", null },
         .{ "const F:i32=T;", .thread_local_in_constant },
         .{ "static F:i32=T;", .thread_local_in_constant },
         .{ "const fn f(){let c=||T;}", null },
