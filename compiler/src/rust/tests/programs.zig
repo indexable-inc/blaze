@@ -309,3 +309,39 @@ test "rust.code a library that a block names is loaded by its own path" {
         try t.expectEqual(37, run());
     }
 }
+
+test "rust.code statics lie in the sections they name, and start functions run before main" {
+    if (@import("builtin").os.tag != .macos or @import("builtin").cpu.arch != .aarch64) return error.SkipZigTest;
+    const t = std.testing;
+    const start = mono.fixture[0..comptime std.mem.indexOf(u8, mono.fixture, "fn leaf").?];
+    const main = " #[unsafe(no_mangle)] pub extern \"C\" fn main()->i32 { unsafe { run() } }";
+    const list = "#[used] #[unsafe(link_section=\"__DATA,__list\")] static ";
+    const bounds = " unsafe extern \"C\" { #[link_name=\"\\x01section$start$__DATA$__list\"] static FIRST: i32; #[link_name=\"\\x01section$end$__DATA$__list\"] static LAST: i32; } ";
+    inline for (.{
+        // Nothing names either static or the functions.
+        .{ "static mut N: i32 = 1; const _: () = { #[used] #[unsafe(link_section=\"__DATA,__mod_init_func,mod_init_funcs\")] static A: extern \"C\" fn() = { extern \"C\" fn a() { unsafe { N = N * 10; } } a }; }; #[used] #[link_section=\"__DATA,__mod_init_func\"] static B: fn() = b; fn b() { unsafe { N = N + 5; } } unsafe fn run()->i32{N}", 15, null },
+        .{ list ++ "A: i32 = 5; static OTHER: i32 = 100; const _: () = { " ++ list ++ "B: i32 = 32; };" ++ bounds ++ "unsafe fn run()->i32{ let p = &raw const FIRST; let q = &raw const LAST; if q as usize - p as usize == 8 { *p + *((p as usize + 4) as *const i32) } else { OTHER } }", 37, null },
+        .{ bounds ++ "unsafe fn run()->i32{ (&raw const LAST as usize - &raw const FIRST as usize) as i32 }", 0, null },
+        .{ "#[used] #[unsafe(link_section=\"__TEXT,__words\")] static A: [i32; 2] = [30, 7]; unsafe fn run()->i32{ A[0] + A[1] }", 37, null },
+        .{ "#[used] #[unsafe(link_section=\"__TEXT,__words\")] static A: &i32 = &7; unsafe fn run()->i32{ 0 }", 0, error.GapLinkSection },
+        .{ "#[used] #[unsafe(link_section=\"__DATA,__mod_term_func\")] static A: fn() = a; fn a() {} unsafe fn run()->i32{ 0 }", 0, error.GapLinkSection },
+        .{ "#[unsafe(link_section=\"__DATA,__code\")] fn a() {} unsafe fn run()->i32{ a(); 0 }", 0, error.GapLinkSection },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var out: mono.Product = .{};
+        errdefer std.debug.print("{s}: {?s}\n", .{ case[0], out.fault });
+        const answer = compile.single(a, start ++ case[0] ++ main, null, &out);
+        if (@as(?anyerror, case[2])) |fault| {
+            try t.expectError(fault, answer);
+            continue;
+        }
+        try answer;
+        var code = try @import("../../codegen/aarch64.zig").compileForTest(a, &out.module);
+        var image = try @import("../../codegen/jit.zig").JitArena.load(a, &code);
+        defer image.deinit();
+        const run = try image.getFn(*const fn (i32, [*]const ?[*:0]const u8) callconv(.c) i32, out.entry);
+        try t.expectEqual(case[1], run(1, &.{ "x", null }));
+    }
+}
