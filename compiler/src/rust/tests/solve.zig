@@ -1654,6 +1654,26 @@ test "rust.body undecided goals share a proof, but none is its own" {
     try g.end();
 }
 
+test "rust.body an impl for the integers of every width leaves an opaque type alone" {
+    var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} #[lang=\"arbitrary_int\"] #[rustc_deny_explicit_impl] trait Ai{} trait A{fn go(&self)->u8;} trait B{fn go(&self)->u16;} impl<T:Ai> B for T{fn go(&self)->u16{1}} impl A for u8{fn go(&self)->u8{1}} fn a()->impl A{1u8} fn own<'a>(x:&'a u8)->impl A+'a{*x} fn need<T:B>(t:T){}" };
+    t.row("fn f()->u8{a().go()}", null);
+    t.row("fn f(x:&u8)->u8{own(x).go()}", null);
+    t.row("fn f(){need(a())}", .unsatisfied_bound);
+    try t.end();
+}
+
+test "rust.body calls on a type that is still open share the wait for it" {
+    // The type of the literals is known after the last call: 800^2 proofs without sharing.
+    var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} trait H{} impl H for u8{} impl H for u32{} trait Q<T>{} struct O; impl<T> Q<T> for O{} trait One{} impl<T:H> One for V<T>{} struct V<T>(T); impl<T> V<T>{fn new()->V<T>{loop{}} fn put(&self,t:T) where T:H,O:Q<T>{} fn one(&self) where Self:One{} fn end(self)->T{self.0}}" };
+    const puts: [800][9]u8 = @splat("v.put(1);".*);
+    t.row("fn f()->u8{let v=V::new();" ++ @as(*const [7200]u8, @ptrCast(&puts)) ++ "v.end()}", null);
+    t.row("fn f()->u16{let v=V::new(); v.put(1); v.put(2); v.put(3); v.end()}", .unsatisfied_bound);
+    t.row("fn f(){let v=V::new(); v.one(); v.one(); v.put(1u8); v.one();}", null);
+    t.row("fn f(){let v=V::new(); v.one(); v.one(); let x:u16=v.end();}", .unsatisfied_bound);
+    t.row("fn f(){let v=V::new(); let w=V::new(); v.put(1); w.put(2); v.put(3); w.put(4); v.put(w.end()); let x:u8=v.end();}", null);
+    try t.end();
+}
+
 test "rust.body a raw pointer cast keeps the metadata of an associated type" {
     var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} trait K{type M:?Z; type N:?Z;} struct W<T:?Z+K>(u8,T::M); struct X<T:?Z+K>(u8,T::N); struct S; impl K for S{type M=[u8]; type N=u8;}" };
     t.row("fn f<T:?Z+K>(p:*mut W<T>)->*mut T::M{p as *mut T::M}", null);

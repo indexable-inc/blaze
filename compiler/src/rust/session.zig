@@ -32,15 +32,14 @@ fn ask(s: *Session, lanes: u32) !Database {
     }
     if (s.global == null) {
         const g = try s.a.create(Global);
-        if (s.base) |b| try g.initAbove(s.a, b.types.global, @intCast(b.crates.len)) else try g.init(s.a);
+        if (s.base) |b| try g.initAbove(s.a, b.types.global, b.crates.len) else try g.init(s.a);
         if (s.common) |c| {
-            g.deps = &c.of.words;
-            g.roots = c.own;
+            g.insert(&c.of.words, &c.own);
         }
         s.global = g;
     }
     var db = try Database.initWithBase(s.a, s.lane.scratch.child, s.symbols, s.global.?, s.crates.items, counts, lanes, s.base, &@import("mono/mod.zig").above);
-    if (s.common) |c| db.deps.store = c.of;
+    if (s.common) |c| db.common = c.of;
     return db;
 }
 
@@ -226,7 +225,7 @@ test "rust.session threads build the same crates in the plan's order" {
         var s = try Session.init(a, &.{});
         defer s.lane.deinit();
         var p = try Plan.init(a, &units, &.{4});
-        if (round != 0) try p.all(&s, pool, Source.read, Source{});
+        if (round != 0) try p.all(&s, pool, Source.read, Source{}, null);
         while (try p.next(&s, Source.read)) |_| {}
         try t.expectEqual(4, s.crates.items.len);
         const got = try Source.describe(a, &s);

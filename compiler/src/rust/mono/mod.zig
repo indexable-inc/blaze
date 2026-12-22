@@ -247,7 +247,7 @@ pub const Queue = struct {
     answers: IdMap(Item, Answer) = .empty,
 
     /// The instances that other programs have too.
-    shared: [2]?record.Source = @splat(null),
+    shared: record.Source.All = @splat(null),
     /// Makes every shared instance here as well and refuses a difference.
     compare: bool = false,
     /// In a lane: what the body being prepared asks for. Null while something else runs that a record names whole.
@@ -301,7 +301,7 @@ pub const Queue = struct {
                 self.q.cycles += 1;
                 break :cycle .cycle;
             },
-            else => .{ .fault = if (self.q.since(mark) orelse if (err == error.Reported) self.q.why else null) |f| .{ .state = f.state, .text = f.reason } else .{ .state = .of(err), .text = self.out.fault orelse @errorName(err) } },
+            else => .{ .fault = if (self.q.behind(err)) |f| .{ .state = f.state, .text = f.reason } else .{ .state = .of(err), .text = self.out.fault orelse @errorName(err) } },
         };
         self.q.forget(mark);
         self.out.fault = fault;
@@ -1032,7 +1032,7 @@ pub const Queue = struct {
     fn adopt(self: *Queue, i: usize) !bool {
         const job = self.jobs.items[i];
         if (!job.plain()) return false;
-        const source = if (self.shared[record.Source.at(job.key) orelse return false]) |*s| s else return false;
+        const source = if (self.shared[tys.layerOf(job.key)]) |*s| s else return false;
         const known = try source.find(self, job.key);
         if (known.result == .private) return false;
         const numbers = try self.a.alloc(Linked.Number, known.needs.len);
@@ -1045,7 +1045,7 @@ pub const Queue = struct {
                 self.out.step = f.step;
                 self.out.member = f.member;
                 self.out.constant = f.constant;
-                if (f.fault) |fault| try self.q.faults.append(self.q.a, fault);
+                if (f.fault) |fault| try self.q.note(fault);
                 return f.err;
             },
             .code => |*made| {
@@ -1236,12 +1236,12 @@ pub const Queue = struct {
         for (self.q.db.crates) |crate| for (crate.rows.items(.kind), 0..) |kind, i| {
             if (kind != .global_asm) continue;
             const d = try Def.init(crate.options.id, @intCast(i));
-            const prior = self.q.faults.items.len;
+            self.q.why = null;
             self.out.step = null;
             self.out.at = d;
             self.globals.add(self, d) catch |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
-                if (coverage) |c| try c.failed(self, prior, d, err) else if (!lane) return err;
+                if (coverage) |c| try c.failed(self, d, err) else if (!lane) return err;
             };
         };
     }
@@ -1282,9 +1282,9 @@ pub const Queue = struct {
                 coverage.compile_time += 1;
                 continue;
             }
-            const prior = self.q.faults.items.len;
+            self.q.why = null;
             self.out.step = null;
-            self.seedConcrete(d) catch |err| try coverage.failed(self, prior, d, err);
+            self.seedConcrete(d) catch |err| try coverage.failed(self, d, err);
         }
     }
 
@@ -1315,7 +1315,7 @@ pub const Queue = struct {
             var count: usize = 0;
             const limit = @min(i + ready.len, self.jobs.items.len);
             while (i < limit) : (i += 1) {
-                const prior = self.q.faults.items.len;
+                self.q.why = null;
                 self.out.step = null;
                 const meter = Meter.start(.thread);
                 const prepared = self.prepare(i);
@@ -1323,7 +1323,7 @@ pub const Queue = struct {
                 prepared catch |err| {
                     const d = self.ts.get(self.jobs.items[i].key).fn_def.def;
                     try coverage.spent.append(self.a, .{ .def = d, .instructions = prices[count] });
-                    try coverage.failed(self, prior, d, err);
+                    try coverage.failed(self, d, err);
                     continue;
                 };
                 if (self.jobs.items[i].linked != null) {
@@ -1352,7 +1352,7 @@ pub const Queue = struct {
                 if (job.failure) |err| {
                     const d = self.ts.get(self.jobs.items[job.bounds orelse idx].key).fn_def.def;
                     self.q.why = if (err == error.Reported) try self.refusal(job, arena.allocator()) else null;
-                    try coverage.failed(self, self.q.faults.items.len, d, err);
+                    try coverage.failed(self, d, err);
                 } else if (self.sourced(job.key)) try coverage.done.append(self.a, self.ts.get(job.key).fn_def.def);
             }
         }
@@ -1400,7 +1400,7 @@ pub const Step = enum { items, bodies, flow, code };
 pub const Shape = struct { size: u64, alignment: u32 };
 
 pub const Coverage = struct {
-    /// `why`: the fault of the item that is the cause, now or before.
+    /// `why`: the fault of the item that is the cause.
     pub const Failure = struct { def: Def, step: Step, state: @import("../state.zig").State, reason: []const u8, why: ?Fault = null };
     const Fault = @import("../types/cache.zig").Fault;
     root: ids.Crate,
@@ -1429,7 +1429,7 @@ pub const Coverage = struct {
         return slot.value_ptr.*;
     }
 
-    pub fn failed(c: *Coverage, q: *Queue, prior: usize, d: Def, err: anyerror) !void {
+    pub fn failed(c: *Coverage, q: *Queue, d: Def, err: anyerror) !void {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         if (err == error.GapVendorIntrinsic or err == error.GapScalableVector) {
             // One cause, whatever the intrinsic or the vector.
@@ -1440,12 +1440,10 @@ pub const Coverage = struct {
                 return;
             }
         }
-        const query = q.out.fault == null and q.q.faults.items.len > prior;
-        const reason = q.out.fault orelse if (query) q.q.faults.items[prior].reason else @errorName(err);
-        // Without a fault of its own, the query met something that was refused before.
-        const refused = err == error.Reported or err == error.Cycle;
-        const step = q.out.step orelse if (query or refused) Step.items else .code;
-        try c.failures.append(q.a, .{ .def = d, .step = step, .state = if (query) q.q.faults.items[prior].state else .of(err), .reason = reason, .why = if (query) q.q.faults.items[prior] else if (refused) q.q.why else null });
+        const why = q.q.behind(err);
+        const reason = q.out.fault orelse if (why) |f| f.reason else @errorName(err);
+        const step = q.out.step orelse if (err == error.Reported or err == error.Cycle) Step.items else .code;
+        try c.failures.append(q.a, .{ .def = d, .step = step, .state = if (q.out.fault != null) .of(err) else if (why) |f| f.state else .of(err), .reason = reason, .why = why });
         q.out.fault = null;
         q.out.step = null;
         q.out.constant = Def.none;
@@ -1473,7 +1471,7 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
     queue.attach();
     queue.solve_cache.wide = try .create(a);
     queue.compare = out.compare;
-    queue.shared = try record.Source.all(db, .{ .panic = queue.panic, .target = out.target, .code = measurement == null or out.compare, .obligations = db.obligations }, db.deps.store != null and try queue.type_names.clash(a, a, db.crates));
+    queue.shared = try record.Source.all(db, .{ .panic = queue.panic, .target = out.target, .code = measurement == null or out.compare, .obligations = db.obligations }, db.types.global.own > 1 and try queue.type_names.clash(a, a, db.crates));
     defer for (&queue.shared) |*s| if (s.*) |*source| source.close();
     try queue.assemblies(if (measurement) |m| m.coverage else null, false);
     if (measurement) |m| if (m.from == .crate) {

@@ -248,7 +248,7 @@ const Run = struct {
         const io = r.caller.macros.io;
         const package = r.caller.units[r.caller.index].package.dir;
         if (wide) r.caller.macros.wide.store(true, .monotonic);
-        slot.* = if (wide) .{ .source = package, .digest = try cache.snapshot(r.a, io, package, .package) } else narrow: {
+        slot.* = if (wide) .{ .source = package, .digest = try cache.snapshot(r.a, io, package, .package, null) } else narrow: {
             const text = Dir.cwd().readFileAlloc(io, try join(r.a, &.{ package, "Cargo.toml" }), r.a, .limited(4 << 20)) catch |err| switch (err) {
                 error.FileNotFound => null,
                 else => return err,

@@ -101,6 +101,7 @@ comptime {
     _ = @import("ladder/system.zig");
     _ = @import("project/commands.zig");
     _ = @import("project/confined.zig");
+    _ = @import("project/dependencies.zig");
     _ = @import("project/files.zig");
     _ = @import("project/host_program.zig");
     _ = @import("project/library_image.zig");
@@ -156,6 +157,7 @@ comptime {
     _ = @import("rust/host/expansion.zig");
     _ = @import("rust/host/groups.zig");
     _ = @import("rust/host/images.zig");
+    _ = @import("rust/host/known.zig");
     _ = @import("rust/host/libraries.zig");
     _ = @import("rust/host/macros.zig");
     _ = @import("rust/host/mod.zig");
