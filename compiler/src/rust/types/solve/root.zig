@@ -742,16 +742,28 @@ pub fn Solver(comptime Q: type) type {
         /// one about their values: more than one impl may fit it, while the parts still have one answer.
         /// False when nothing in it waits.
         pub fn split(s: *Self, input: Term, goals: *std.ArrayList(Term)) anyerror!bool {
-            var kind = s.ts.get(try s.table.resolve(input));
+            const before = s.table.snapshot();
+            const had = goals.items.len;
+            const parted = s.splitOnly(try s.table.resolve(input), goals) catch |err| {
+                s.table.rollback(before);
+                return err;
+            };
+            if (parted) {
+                s.table.commit(before);
+            } else {
+                s.table.rollback(before);
+                goals.shrinkRetainingCapacity(had);
+            }
+            return parted;
+        }
+        fn splitOnly(s: *Self, written: Term, goals: *std.ArrayList(Term)) anyerror!bool {
+            var kind = s.ts.get(written);
             const had = goals.items.len;
             switch (kind) {
                 inline .is_trait, .is_projection => |*p| {
                     // A variable can stand for no lifetime of the goal's binder.
                     if (p.regions != 0 or !s.ts.flags(p.args).has_alias) return false;
-                    p.args = try s.spread(p.args, goals) orelse {
-                        goals.shrinkRetainingCapacity(had);
-                        return false;
-                    };
+                    p.args = try s.spread(p.args, goals) orelse return false;
                 },
                 else => return false,
             }
