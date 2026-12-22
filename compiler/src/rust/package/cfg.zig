@@ -1,0 +1,300 @@
+//! Cargo's target grammar is independent of build-script output and crate
+//! features. Preserve parse errors even when the answer is already known.
+const std = @import("std");
+const S = @import("model.zig").S;
+
+pub fn flags(triple: S) ![]const S {
+    for (platforms) |platform| {
+        if (std.mem.eql(u8, triple, platform.triple)) return platform.cfg;
+    }
+    return error.UnsupportedPackageTarget;
+}
+
+pub fn matches(expr: S, triple: S) !bool {
+    const cfg = try flags(triple);
+    const input = std.mem.trim(u8, expr, " \t\n\r");
+    if (!std.mem.startsWith(u8, input, "cfg(")) {
+        if (input.len == 0) return error.InvalidTargetSelector;
+        for (input) |c| switch (c) {
+            'a'...'z', 'A'...'Z', '0'...'9', '_', '-', '.' => {},
+            else => return error.InvalidTargetSelector,
+        };
+        return std.mem.eql(u8, input, triple);
+    }
+    var p: Parser = .{ .rest = input[4..], .cfg = cfg };
+    const yes = try p.predicate(0);
+    if (!p.eat(')') or p.rest.len != 0) return error.InvalidTargetSelector;
+    return yes;
+}
+
+const Parser = struct {
+    rest: S,
+    cfg: []const S,
+
+    fn eat(self: *Parser, c: u8) bool {
+        self.rest = std.mem.trimStart(u8, self.rest, " \t\r\n");
+        if (self.rest.len == 0 or self.rest[0] != c) return false;
+        self.rest = self.rest[1..];
+        return true;
+    }
+
+    fn predicate(self: *Parser, depth: u32) !bool {
+        if (depth == 128) return error.TargetSelectorDepth;
+        self.rest = std.mem.trimStart(u8, self.rest, " \t\r\n");
+        const raw = std.mem.startsWith(u8, self.rest, "r#");
+        if (raw) self.rest = self.rest[2..];
+        const input = self.rest;
+        if (input.len == 0 or std.ascii.isDigit(input[0])) return error.InvalidTargetSelector;
+        var i: usize = 0;
+        while (i < input.len and (std.ascii.isAlphanumeric(input[i]) or input[i] == '_')) i += 1;
+        if (i == 0) return error.InvalidTargetSelector;
+        const key = input[0..i];
+        self.rest = input[i..];
+        if (!raw and self.eat('(')) {
+            if (std.mem.eql(u8, key, "not")) {
+                const value = try self.predicate(depth + 1);
+                if (!self.eat(')')) return error.InvalidTargetSelector;
+                return !value;
+            }
+            const all = std.mem.eql(u8, key, "all");
+            if (!all and !std.mem.eql(u8, key, "any")) return error.UnsupportedTargetPredicate;
+            var result = all;
+            while (!self.eat(')')) {
+                const value = try self.predicate(depth + 1);
+                if (value != all) result = value;
+                if (!self.eat(',')) {
+                    if (!self.eat(')')) return error.InvalidTargetSelector;
+                    break;
+                }
+            }
+            return result;
+        }
+        if (self.eat('=')) {
+            if (!self.eat('"')) return error.InvalidTargetSelector;
+            const end = std.mem.indexOfScalar(u8, self.rest, '"') orelse return error.InvalidTargetSelector;
+            const value = self.rest[0..end];
+            self.rest = self.rest[end + 1 ..];
+            for (self.cfg) |flag| {
+                if (flag.len < key.len + 3 or flag[key.len] != '=' or !std.mem.startsWith(u8, flag, key)) continue;
+                if (std.mem.eql(u8, flag[key.len + 2 .. flag.len - 1], value)) return true;
+            }
+            return false;
+        }
+        for (self.cfg) |flag| {
+            if (std.mem.eql(u8, flag, key)) return true;
+        }
+        return false;
+    }
+};
+
+// Default development profile. Oracle: rustc nightly-2026-11-15 --print cfg --target <triple>.
+const common = [_]S{
+    "debug_assertions",
+    "fmt_debug=\"full\"",
+    "overflow_checks",
+    "target_abi=\"\"",
+    "target_endian=\"little\"",
+    "target_has_atomic",
+    "target_has_atomic=\"16\"",
+    "target_has_atomic=\"32\"",
+    "target_has_atomic=\"64\"",
+    "target_has_atomic=\"8\"",
+    "target_has_atomic=\"ptr\"",
+    "target_has_atomic_load_store",
+    "target_has_atomic_load_store=\"16\"",
+    "target_has_atomic_load_store=\"32\"",
+    "target_has_atomic_load_store=\"64\"",
+    "target_has_atomic_load_store=\"8\"",
+    "target_has_atomic_load_store=\"ptr\"",
+    "target_has_atomic_primitive_alignment=\"16\"",
+    "target_has_atomic_primitive_alignment=\"32\"",
+    "target_has_atomic_primitive_alignment=\"64\"",
+    "target_has_atomic_primitive_alignment=\"8\"",
+    "target_has_atomic_primitive_alignment=\"ptr\"",
+    "target_has_reliable_f128",
+    "target_thread_local",
+    "ub_checks",
+};
+const native = [_]S{
+    "panic=\"unwind\"",
+    "relocation_model=\"pic\"",
+    "target_has_threads",
+    "target_pointer_width=\"64\"",
+};
+const apple = [_]S{
+    "target_env=\"\"",
+    "target_family=\"unix\"",
+    "target_has_atomic=\"128\"",
+    "target_has_atomic_load_store=\"128\"",
+    "target_has_atomic_primitive_alignment=\"128\"",
+    "target_has_reliable_f16",
+    "target_has_reliable_f16_math",
+    "target_object_format=\"mach-o\"",
+    "target_os=\"macos\"",
+    "target_vendor=\"apple\"",
+    "unix",
+};
+const intel = [_]S{
+    "target_arch=\"x86_64\"",
+    "target_feature=\"fxsr\"",
+    "target_feature=\"sse\"",
+    "target_feature=\"sse2\"",
+    "target_feature=\"x87\"",
+};
+const windows = [_]S{
+    "target_family=\"windows\"",
+    "target_feature=\"cmpxchg16b\"",
+    "target_feature=\"lahfsahf\"",
+    "target_feature=\"sse3\"",
+    "target_has_atomic=\"128\"",
+    "target_has_atomic_load_store=\"128\"",
+    "target_has_atomic_primitive_alignment=\"128\"",
+    "target_object_format=\"coff\"",
+    "target_os=\"windows\"",
+    "target_vendor=\"pc\"",
+    "windows",
+};
+const linux = [_]S{
+    "target_family=\"unix\"",
+    "target_has_reliable_f16",
+    "target_has_reliable_f16_math",
+    "target_object_format=\"elf\"",
+    "target_os=\"linux\"",
+    "target_vendor=\"unknown\"",
+    "unix",
+};
+const wasm = [_]S{
+    "panic=\"abort\"",
+    "relocation_model=\"static\"",
+    "target_arch=\"wasm32\"",
+    "target_family=\"wasm\"",
+    "target_feature=\"bulk-memory\"",
+    "target_feature=\"multivalue\"",
+    "target_feature=\"mutable-globals\"",
+    "target_feature=\"nontrapping-fptoint\"",
+    "target_feature=\"reference-types\"",
+    "target_feature=\"sign-ext\"",
+    "target_has_reliable_f16",
+    "target_has_reliable_f16_math",
+    "target_object_format=\"wasm\"",
+    "target_pointer_width=\"32\"",
+    "target_vendor=\"unknown\"",
+};
+const platforms = [_]struct { triple: S, cfg: []const S }{
+    .{ .triple = "aarch64-apple-darwin", .cfg = &(common ++ native ++ apple ++ [_]S{
+        "target_arch=\"aarch64\"",
+        "target_feature=\"aes\"",
+        "target_feature=\"crc\"",
+        "target_feature=\"dit\"",
+        "target_feature=\"dotprod\"",
+        "target_feature=\"dpb\"",
+        "target_feature=\"dpb2\"",
+        "target_feature=\"fcma\"",
+        "target_feature=\"fhm\"",
+        "target_feature=\"flagm\"",
+        "target_feature=\"flagm2\"",
+        "target_feature=\"fp16\"",
+        "target_feature=\"frintts\"",
+        "target_feature=\"jsconv\"",
+        "target_feature=\"lor\"",
+        "target_feature=\"lse\"",
+        "target_feature=\"lse2\"",
+        "target_feature=\"neon\"",
+        "target_feature=\"paca\"",
+        "target_feature=\"pacg\"",
+        "target_feature=\"pan\"",
+        "target_feature=\"pmuv3\"",
+        "target_feature=\"ras\"",
+        "target_feature=\"rcpc\"",
+        "target_feature=\"rcpc2\"",
+        "target_feature=\"rdm\"",
+        "target_feature=\"sb\"",
+        "target_feature=\"sha2\"",
+        "target_feature=\"sha3\"",
+        "target_feature=\"ssbs\"",
+        "target_feature=\"v8.1a\"",
+        "target_feature=\"v8.2a\"",
+        "target_feature=\"v8.3a\"",
+        "target_feature=\"v8.4a\"",
+        "target_feature=\"vh\"",
+        "target_has_reliable_f16b",
+    }) },
+    .{ .triple = "x86_64-apple-darwin", .cfg = &(common ++ native ++ apple ++ intel ++ [_]S{
+        "target_feature=\"cmpxchg16b\"",
+        "target_feature=\"lahfsahf\"",
+        "target_feature=\"sse3\"",
+        "target_feature=\"sse4.1\"",
+        "target_feature=\"ssse3\"",
+    }) },
+    .{ .triple = "aarch64-unknown-linux-gnu", .cfg = &(common ++ native ++ linux ++ [_]S{
+        "target_arch=\"aarch64\"",
+        "target_env=\"gnu\"",
+        "target_feature=\"neon\"",
+        "target_feature=\"outline-atomics\"",
+        "target_has_atomic=\"128\"",
+        "target_has_atomic_load_store=\"128\"",
+        "target_has_atomic_primitive_alignment=\"128\"",
+        "target_has_reliable_f128_math",
+        "target_has_reliable_f16b",
+    }) },
+    .{ .triple = "x86_64-unknown-linux-gnu", .cfg = &(common ++ native ++ intel ++ linux ++ [_]S{
+        "target_env=\"gnu\"",
+        "target_has_reliable_f128_math",
+    }) },
+    .{ .triple = "x86_64-unknown-linux-musl", .cfg = &(common ++ native ++ intel ++ linux ++ [_]S{
+        "target_env=\"musl\"",
+        "target_feature=\"crt-static\"",
+    }) },
+    .{ .triple = "x86_64-pc-windows-msvc", .cfg = &(common ++ native ++ intel ++ windows ++ [_]S{
+        "target_env=\"msvc\"",
+        "target_has_reliable_f16",
+        "target_has_reliable_f16_math",
+    }) },
+    .{ .triple = "x86_64-pc-windows-gnu", .cfg = &(common ++ native ++ intel ++ windows ++ [_]S{
+        "target_env=\"gnu\"",
+    }) },
+    .{ .triple = "wasm32-unknown-unknown", .cfg = &(common ++ wasm ++ [_]S{
+        "target_env=\"\"",
+        "target_os=\"unknown\"",
+    }) },
+    .{ .triple = "wasm32-wasip1", .cfg = &(common ++ wasm ++ [_]S{
+        "target_env=\"p1\"",
+        "target_feature=\"crt-static\"",
+        "target_os=\"wasi\"",
+    }) },
+};
+
+test "rust.package target tables use target facts only" {
+    const mac = "aarch64-apple-darwin";
+    const win = "x86_64-pc-windows-msvc";
+    const wasm_target = "wasm32-wasip1";
+    const cases = [_]struct { S, S, bool }{
+        .{ mac, mac, true },
+        .{ win, mac, false },
+        .{ mac, "cfg(all(unix, any(windows, target_os = \"macos\"), not(target_env=\"gnu\"),))", true },
+        .{ mac, "cfg(all(target_feature=\"neon\",target_has_atomic=\"128\", target_env=\"\"))", true },
+        .{ win, "cfg(all(windows,not(unix),target_env=\"msvc\"))", true },
+        .{ wasm_target, "cfg(all(target_family=\"wasm\", target_os=\"wasi\", target_env=\"p1\"))", true },
+        .{ mac, "cfg(any(test, feature=\"default\",target_os,any()))", false },
+        .{ mac, "cfg(all())", true },
+        .{ mac, "cfg(any())", false },
+    };
+    for (cases) |case| try std.testing.expectEqual(case[2], try matches(case[1], case[0]));
+    for ([_]S{ "cfg(not())", "cfg(any(unix,))x", "cfg(any(unix, =))", "cfg(not(unix, windows))", "cfg(target_os=)" }) |bad| {
+        try std.testing.expectError(error.InvalidTargetSelector, matches(bad, mac));
+    }
+    try std.testing.expectError(error.UnsupportedTargetPredicate, matches("cfg(all(windows, unknown()))", mac));
+    try std.testing.expectError(error.UnsupportedPackageTarget, flags("unlisted"));
+}
+
+test "rust.package every unit cfg round trips through target selection" {
+    var buf: [160]u8 = undefined;
+    for (platforms) |platform| {
+        const cfg = try flags(platform.triple);
+        for (cfg, 0..) |flag, i| {
+            for (cfg[0..i]) |prior| try std.testing.expect(!std.mem.eql(u8, flag, prior));
+            const expr = try std.fmt.bufPrint(&buf, "cfg({s})", .{flag});
+            try std.testing.expect(try matches(expr, platform.triple));
+        }
+    }
+}
