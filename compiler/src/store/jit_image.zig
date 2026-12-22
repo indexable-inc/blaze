@@ -2,8 +2,10 @@
 //! The caller owns a scratch arena. decode and decodeFn own copies. readMappedFn borrows aligned words.
 const std = @import("std");
 const types = @import("../codegen/aarch64/types.zig");
+const DataPointer = @import("../codegen/common.zig").DataPointer;
+const ssa = @import("../ir/ssa/mod.zig");
 const Allocator = std.mem.Allocator;
-const magic = "BZJIT02";
+const magic = "BZJIT03";
 pub const FnSummary = @import("fn_summary.zig").FnSummary;
 const native_tag = target_tag;
 
@@ -59,20 +61,37 @@ fn writePatches(w: *std.Io.Writer, patches: anytype, comptime field: []const u8)
     try put(w, patches.len);
     for (patches) |p| {
         try put(w, p.word_idx);
-        try put(w, if (comptime @TypeOf(p) == types.GlobalPatch) try p.global() else @field(p, field));
+        if (comptime @TypeOf(p) == types.GlobalPatch) try writeTarget(w, p.target) else try put(w, @field(p, field));
         if (@hasField(@TypeOf(p), "rd")) try put(w, p.rd);
     }
 }
 
+/// Which case of the union, then its number.
+fn writeTarget(w: *std.Io.Writer, target: anytype) !void {
+    try put(w, @backingInt(std.meta.activeTag(target)));
+    switch (target) {
+        inline else => |value| try put(w, value),
+    }
+}
+fn readTarget(comptime T: type, r: *std.Io.Reader) !T {
+    const tag = try get(r);
+    const value = try get(r);
+    return switch (std.enums.fromInt(std.meta.Tag(T), tag) orelse return error.Corrupt) {
+        inline else => |t| @unionInit(T, @tagName(t), value),
+    };
+}
+
 fn readPatches(comptime T: type, a: Allocator, r: *std.Io.Reader, words: usize, limit: usize, comptime field: []const u8, comptime width: usize) ![]T {
     const n = try get(r);
-    if (n > r.bufferedLen() / (if (@hasField(T, "rd")) @as(usize, 12) else 8)) return error.Corrupt;
+    if (n > r.bufferedLen() / (if (T == types.GlobalPatch) @as(usize, 16) else if (@hasField(T, "rd")) 12 else 8)) return error.Corrupt;
     const items = try a.alloc(T, n);
     for (items) |*p| {
         p.word_idx = try get(r);
-        const value = try get(r);
-        if (p.word_idx > words or words - p.word_idx < width or value >= limit) return error.Corrupt;
-        if (comptime T == types.GlobalPatch) p.target = .{ .global = value } else @field(p, field) = value;
+        if (p.word_idx > words or words - p.word_idx < width) return error.Corrupt;
+        if (comptime T == types.GlobalPatch) p.target = try readTarget(@TypeOf(p.target), r) else {
+            @field(p, field) = try get(r);
+            if (@field(p, field) >= limit) return error.Corrupt;
+        }
         if (@hasField(T, "rd")) p.rd = std.math.cast(u5, try get(r)) orelse return error.Corrupt;
     }
     return items;
@@ -92,9 +111,47 @@ fn writeRecord(a: Allocator, value: anytype) ![]const u8 {
     return buf.toOwnedSlice();
 }
 
-/// Stream the identical BZJIT02 record directly into a surrounding pack.
+/// Stream the identical BZJIT03 record directly into a surrounding pack.
 pub fn writeFn(w: *std.Io.Writer, entry: FnEntry) !void {
     try writeBody(w, entry);
+}
+
+/// The globals before any address is in them: `JitArena.load` fills in the addresses of its own mapping,
+/// and only then makes the block of each thread from the last bytes.
+fn writeData(w: *std.Io.Writer, m: types.CompiledModule) !void {
+    try writeSlice(w, m.globals);
+    try put(w, m.globals_alignment);
+    try put(w, m.data_pointers.len);
+    for (m.data_pointers) |p| {
+        try put(w, p.at);
+        try writeTarget(w, p.target);
+    }
+    try writeSlice(w, m.threads.offsets);
+    if (m.threads.offsets.len != 0) for ([_]u32{ m.threads.at, m.threads.size, m.threads.alignment }) |value| try put(w, value);
+}
+
+fn readData(a: Allocator, r: *std.Io.Reader, m: *types.CompiledModule) !void {
+    m.globals = try readSlice(u8, a, r);
+    m.globals_alignment = try get(r);
+    if (!ssa.Module.validGlobalAlignment(m.globals_alignment)) return error.Corrupt;
+    const count = try get(r);
+    if (count > r.bufferedLen() / 12) return error.Corrupt;
+    const pointers = try a.alloc(DataPointer, count);
+    m.data_pointers = pointers;
+    for (pointers) |*p| {
+        p.at = try get(r);
+        p.target = try readTarget(@TypeOf(p.target), r);
+        const limit, const offset = switch (p.target) {
+            .image => |offset| .{ m.words.items.len * 4, offset },
+            .global => |offset| .{ m.globals.len, offset },
+        };
+        if (@as(u64, p.at) + 8 > m.globals.len or offset > limit) return error.Corrupt;
+    }
+    const offsets = try readSlice(u32, a, r);
+    if (offsets.len == 0) return;
+    m.threads = .{ .offsets = offsets, .at = try get(r), .size = try get(r), .alignment = try get(r) };
+    _ = m.threads.template(m.globals.len) catch return error.Corrupt;
+    for (offsets) |offset| if (offset > m.threads.size) return error.Corrupt;
 }
 
 fn writeBody(w: *std.Io.Writer, value: anytype) !void {
@@ -120,6 +177,7 @@ fn writeBody(w: *std.Io.Writer, value: anytype) !void {
         try writeSlice(w, m.words.items);
         try writeSlice(w, m.fn_byte_offsets.items);
         try writeSlice(w, m.fn_frame_sizes.items);
+        try writeData(w, m);
     }
     const syms = if (single) value.extern_syms else value.compiled.extern_syms.items;
     try put(w, syms.len);
@@ -194,6 +252,7 @@ fn readBody(comptime T: type, a: Allocator, r: *std.Io.Reader, comptime mapped: 
         const offsets = m.fn_byte_offsets.items;
         if (m.code_words > m.words.items.len or out.main >= offsets.len or offsets.len != m.fn_frame_sizes.items.len or offsets[out.main] / 4 >= m.code_words or (out.summaries.len != 0 and out.summaries.len != offsets.len)) return error.Corrupt;
         for (offsets) |off| if (off % 4 != 0 or off / 4 > m.code_words) return error.Corrupt;
+        try readData(a, r, m);
     }
     const symbols = try get(r);
     if (symbols > r.bufferedLen() / 4) return error.Corrupt;
@@ -207,6 +266,10 @@ fn readBody(comptime T: type, a: Allocator, r: *std.Io.Reader, comptime mapped: 
         out.global_patches = globals;
         out.extern_patches = externs;
     } else {
+        for (globals) |p| switch (p.target) {
+            .global => {},
+            .thread => |number| _ = out.compiled.threads.offset(number) catch return error.Corrupt,
+        };
         out.compiled.extern_syms = .fromOwnedSlice(names);
         out.compiled.global_patches = .fromOwnedSlice(globals);
         out.compiled.extern_patches = .fromOwnedSlice(externs);
@@ -216,7 +279,7 @@ fn readBody(comptime T: type, a: Allocator, r: *std.Io.Reader, comptime mapped: 
 }
 // DISK
 const host = @import("builtin");
-pub const target_tag = "aarch64-" ++ @tagName(host.os.tag) ++ "-" ++ @tagName(host.abi) ++ "/BZJIT02/" ++ @import("toolchain.zig").current_version;
+pub const target_tag = "aarch64-" ++ @tagName(host.os.tag) ++ "-" ++ @tagName(host.abi) ++ "/BZJIT03/" ++ @import("toolchain.zig").current_version;
 
 pub fn openDir(io: std.Io, home: []const u8) !std.Io.Dir {
     const parent = try std.Io.Dir.openDirAbsolute(io, home, .{});
@@ -286,7 +349,7 @@ pub const Store = struct {
     }
 };
 
-test "store.store_tests. BZJIT02 function publication, collision, replacement and corruption" {
+test "store.store_tests. BZJIT03 function publication, collision, replacement and corruption" {
     const t = std.testing;
     var dir = t.tmpDir(.{});
     defer dir.cleanup();
@@ -315,7 +378,7 @@ test "store.store_tests. BZJIT02 function publication, collision, replacement an
     try t.expectError(error.Corrupt, decodeFn(a, try encodeFn(a, entry)));
 }
 
-test "store.store_tests. BZJIT02 module summary table and checked boundaries" {
+test "store.store_tests. BZJIT03 module summary table and checked boundaries" {
     const t = std.testing;
     var scratch = std.heap.ArenaAllocator.init(t.allocator);
     defer scratch.deinit();
@@ -326,7 +389,7 @@ test "store.store_tests. BZJIT02 module summary table and checked boundaries" {
     try m.fn_frame_sizes.append(a, 16);
     const image: Image = .{ .main = 0, .kind = .scalar, .size = 8, .compiled = m, .opt_tier = 1, .summaries = &.{.{ .fn_valid = @splat(7), .clobber_mask = 3, .flags = .{ .has_const_ret = true }, .const_ret = 42 }} };
     const bytes = try encode(a, image);
-    try t.expectEqualStrings("BZJIT02", bytes[0..7]);
+    try t.expectEqualStrings("BZJIT03", bytes[0..7]);
     const hit = try decode(a, bytes);
     try t.expectEqualDeep(image.summaries, hit.summaries);
     try t.expectEqualSlices(u32, m.words.items, hit.compiled.words.items);

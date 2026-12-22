@@ -324,13 +324,7 @@ fn emit(comptime fused: bool, comptime ipra: bool, allocator: Allocator, module:
 
     // All relocations use the padded code length.
     const rodata_base_byte: i64 = @as(i64, out.code_words) * 4;
-    const pointers = try allocator.alloc(common.DataPointer, module.data_pointers.items.len);
-    out.data_pointers = pointers;
-    for (pointers, module.data_pointers.items) |*to, from| to.* = .{ .at = from.at, .target = switch (from.target) {
-        .rodata => |offset| .{ .image = @intCast(rodata_base_byte + offset) },
-        .global => |offset| .{ .global = offset },
-        .function => |id| .{ .image = if (id < out.fn_byte_offsets.items.len) out.fn_byte_offsets.items[id] else return error.InvalidFunctionReference },
-    } };
+    try out.linkData(allocator, module, @intCast(rodata_base_byte));
     if (module.rodata.items.len > 0) {
         const pad_words = (module.rodata.items.len + 3) / 4;
         const old_len = out.words.items.len;

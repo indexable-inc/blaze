@@ -446,6 +446,14 @@ const Probe = struct {
         try b.ret(word);
         return mod.addFunction(a, try b.finish());
     }
+    fn expectThreads(arena: *const jit.JitArena, id: ssa.FnId) !void {
+        const run = try arena.getFn(*const fn (u64) callconv(.c) u64, id);
+        try testing.expectEqual(expected(0), run(3));
+        var others: [2][2]u64 = undefined;
+        for (&others) |*out| (try std.Thread.spawn(.{}, worker, .{ run, out })).join();
+        for (others) |out| try testing.expectEqual([2]u64{ expected(0), expected(1) }, out);
+        try testing.expectEqual(expected(1), run(3));
+    }
     fn worker(run: *const fn (u64) callconv(.c) u64, out: *[2]u64) void {
         for (out) |*x| x.* = run(3);
     }
@@ -458,12 +466,73 @@ test "JIT thread locals start from their image in each thread" {
         const id = try Probe.add(&mod, alignment);
         var arena = try @import("../rust/code/native_test.zig").publish(testing.allocator, &mod);
         defer arena.deinit();
-        const run = try arena.getFn(*const fn (u64) callconv(.c) u64, id);
-        try testing.expectEqual(Probe.expected(0), run(3));
-        var others: [2][2]u64 = undefined;
-        for (&others) |*out| (try std.Thread.spawn(.{}, Probe.worker, .{ run, out })).join();
-        for (others) |out| try testing.expectEqual([2]u64{ Probe.expected(0), Probe.expected(1) }, out);
-        try testing.expectEqual(Probe.expected(1), run(3));
+        try Probe.expectThreads(&arena, id);
+    }
+}
+
+test "saved images and lazy JITs build the thread locals of their own process" {
+    try fixture.requireArmJit();
+    const images = @import("../store/jit_image.zig");
+    var scratch = std.heap.ArenaAllocator.init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    for ([_]u32{ 8, 4096 }) |alignment| {
+        var mod: Module = .{};
+        const id = try Probe.add(&mod, alignment);
+        defer mod.deinit(testing.allocator);
+        const compiled = try fixture.compileNative(a, &mod);
+        const image: images.Image = .{ .compiled = compiled, .main = id, .kind = .scalar, .size = 8 };
+        const bytes = try images.encode(a, image);
+        for (0..2) |_| {
+            var loaded = try images.decode(a, bytes);
+            var arena = try jit.JitArena.loadNamed(testing.allocator, &loaded.compiled, null);
+            defer arena.deinit();
+            try Probe.expectThreads(&arena, id);
+            // Running it put no address into what is saved.
+            try testing.expectEqualSlices(u8, bytes, try images.encode(a, loaded));
+        }
+        if (alignment == 8) for (0..bytes.len) |end| {
+            if (images.decode(a, bytes[0..end])) |_| return error.TruncationAccepted else |err| switch (err) {
+                error.EndOfStream, error.Corrupt => {},
+                else => return err,
+            }
+        };
+        for (0..4) |k| {
+            var wrong = image;
+            const threads = &wrong.compiled.threads;
+            switch (k) {
+                0 => threads.at += 4,
+                1 => threads.alignment = 3,
+                2 => threads.size = 8,
+                else => threads.offsets = threads.offsets[0..1],
+            }
+            try testing.expectError(error.Corrupt, images.decode(a, try images.encode(a, wrong)));
+        }
+
+        if (!jit.Lazy.supported_host) continue;
+        {
+            var lazy: jit.Lazy = undefined;
+            var prepared = try lazy.prepare(testing.allocator, &mod);
+            defer prepared.deinit(testing.allocator);
+            defer lazy.deinit();
+            var arena = try lazy.load(testing.allocator, &prepared);
+            defer arena.deinit();
+            try Probe.expectThreads(&arena, id);
+            try testing.expectEqual(1, lazy.count);
+        }
+        // The first run saves the function on its own, the second reads it.
+        var dir = testing.tmpDir(.{});
+        defer dir.cleanup();
+        for (0..2) |saved| {
+            var own: Module = .{};
+            defer own.deinit(testing.allocator);
+            const entry = try Probe.add(&own, alignment);
+            var engine: @import("../tier0/demand.zig").LazyJitEngine = undefined;
+            try engine.initCached(testing.allocator, &own, entry, .{ .dir = dir.dir, .io = testing.io });
+            defer engine.deinit();
+            try Probe.expectThreads(&engine.arena, entry);
+            try testing.expectEqual(saved, engine.cache_hits);
+        }
     }
 }
 

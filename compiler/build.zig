@@ -152,7 +152,13 @@ fn buildBlaze(b: *std.Build) void {
         // Timings need the machine to themselves.
         if (!correctness) runner.setEnvironmentVariable("BLAZE_TEST_JOBS", "1");
         if (correctness) gate.dependOn(&runner.step);
-        b.step(step, description).dependOn(&runner.step);
+        const run_step = b.step(step, description);
+        run_step.dependOn(&runner.step);
+        // CI runs only this step.
+        if (correctness and filters.len == 0) {
+            run_step.dependOn(&layers.step);
+            run_step.dependOn(&lists.step);
+        }
     }
 }
 

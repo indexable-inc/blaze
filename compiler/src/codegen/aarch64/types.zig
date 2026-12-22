@@ -105,6 +105,18 @@ pub const CompiledModule = struct {
         self.threads = try module.threads.dupe(allocator);
     }
 
+    /// `fn_byte_offsets` are final. `rodata_at` is where the literals lie in the image.
+    pub fn linkData(self: *CompiledModule, allocator: Allocator, module: *const ssa.Module, rodata_at: usize) !void {
+        const pointers = try allocator.alloc(common.DataPointer, module.data_pointers.items.len);
+        allocator.free(self.data_pointers);
+        self.data_pointers = pointers;
+        for (pointers, module.data_pointers.items) |*to, from| to.* = .{ .at = from.at, .target = switch (from.target) {
+            .rodata => |offset| .{ .image = @intCast(rodata_at + offset) },
+            .global => |offset| .{ .global = offset },
+            .function => |id| .{ .image = if (id < self.fn_byte_offsets.items.len) self.fn_byte_offsets.items[id] else return error.InvalidFunctionReference },
+        } };
+    }
+
     pub fn deinit(self: *CompiledModule, allocator: Allocator) void {
         allocator.free(self.globals);
         allocator.free(self.data_pointers);
