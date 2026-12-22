@@ -6,13 +6,13 @@ const constants = rust.code.constants;
 const Def = rust.ids.Def;
 const S = []const u8;
 
-const Data = constants.Data;
+const ImageId = constants.ImageId;
 const input = @import("../names/builtin/input.zig");
-const Key = struct { file: u32, line: u32, column: u32 };
+const Key = struct { file: ImageId, line: u32, column: u32 };
 
 pub const Locations = struct {
-    files: std.StringHashMapUnmanaged(Data) = .empty,
-    made: std.AutoHashMapUnmanaged(Key, Data) = .empty,
+    files: std.StringHashMapUnmanaged(ImageId) = .empty,
+    made: std.AutoHashMapUnmanaged(Key, ImageId) = .empty,
     /// Offsets of line starts, by crate and buffer.
     lines: std.AutoHashMapUnmanaged(struct { u32, rust.ids.Buffer }, []const u32) = .empty,
     offsets: ?[3]u32 = null,
@@ -42,23 +42,23 @@ pub const Locations = struct {
         try queue.pool.locate(site, try self.record(queue, found.file, where.line, where.column));
     }
 
-    fn record(self: *Locations, queue: anytype, file: S, line: u32, column: u32) !Data {
+    fn record(self: *Locations, queue: anytype, file: S, line: u32, column: u32) !ImageId {
         const name = self.files.get(file) orelse blk: {
-            // The library reads one byte past the length: a C string for the same name.
-            var held = try queue.pool.append(try std.mem.concat(queue.a, u8, &.{ file, "\x00" }), 1);
-            held.len -= 1;
+            // The library may read the byte after the name, so it is there. The length leaves it out.
+            const held = try queue.pool.plain(try std.mem.concat(queue.scratch, u8, &.{ file, "\x00" }), 1);
             try self.files.put(queue.a, file, held);
             break :blk held;
         };
-        const key: Key = .{ .file = name.offset, .line = line, .column = column };
+        const key: Key = .{ .file = name, .line = line, .column = column };
         if (self.made.get(key)) |d| return d;
         const offsets = self.offsets orelse try layout(queue);
         self.offsets = offsets;
         var bytes: [size]u8 = @splat(0);
-        std.mem.writeInt(u64, bytes[offsets[0] + 8 ..][0..8], name.len, .little);
+        std.mem.writeInt(u64, bytes[offsets[0] + 8 ..][0..8], file.len, .little);
         std.mem.writeInt(u32, bytes[offsets[1]..][0..4], line, .little);
         std.mem.writeInt(u32, bytes[offsets[2]..][0..4], column, .little);
-        const d = try queue.pool.linked(&bytes, 8, &.{.{ .at = offsets[0], .target = .{ .rodata = name.offset } }});
+        const d = try queue.pool.holding(&bytes, 8, &.{.{ .offset = offsets[0], .target = name }});
+        try queue.pool.place(d, false);
         try self.made.put(queue.a, key, d);
         return d;
     }

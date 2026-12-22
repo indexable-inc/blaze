@@ -122,7 +122,7 @@ pub fn shim(a: std.mem.Allocator, ts: ty.Types, instance: Instance, site: consta
     var out: Out = .{ .plan = &to };
     if (to.count > limit) out.args[limit - 1] = try b.stackAlloc((to.count - (limit - 1)) * 8, 8);
     for (0..from.count) |i| try out.push(&b, try wordAt(&b, &from, &args, @intCast(i)));
-    try out.push(&b, try constants.address(&b, try constants.located(opts.pool, site)));
+    try out.push(&b, try constants.located(opts.pool, &b, site));
     const v = try b.invoke(.{ .direct = instance.id }, to.signature(), out.args[0..@min(to.count, limit)]);
     if (result == ty.Ty.never) {
         try b.trap();
