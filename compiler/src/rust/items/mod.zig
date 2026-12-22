@@ -524,6 +524,13 @@ pub fn Database(comptime Names: type) type {
                 it.reads = q.reads;
                 return it;
             }
+            /// Whether `d` stands after `other`, both impls of `tr`. Two buckets can hold them, and no bucket says how
+            /// it stands to another, so this reads the one that has all.
+            pub fn implFollows(q: *Q, tr: Def, d: Def, other: Def) bool {
+                if (d.crate != other.crate) return d.crate > other.crate;
+                q.sought(.all(tr));
+                return d.index > other.index;
+            }
             /// Notes a search of the index, which reads the bucket also when it is empty.
             inline fn sought(q: *Q, key: idx.Key) void {
                 if (q.reads) |r| r.bucket(.{ key.owner, key.tag, key.payload });

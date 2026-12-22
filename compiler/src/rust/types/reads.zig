@@ -31,8 +31,10 @@ pub const Ref = packed struct(u32) {
 pub const Part = enum(u2) { shell, body, children, scope };
 /// Owner, kind and payload, as the impl index spells its keys.
 pub const Bucket = [3]u32;
-/// What `check.zig` asks about one definition: its answers and rules, or its body.
-pub const Unit = struct { position: u32, body: bool, from: Ref };
+/// What `check.zig` asks about one definition.
+pub const Ask = enum(u2) { answer, rule, body };
+/// A question that found nothing wrong.
+pub const Unit = struct { position: u32, ask: Ask, from: Ref };
 pub const Step = struct { slot: u32, from: Ref };
 pub const Range = struct { start: u32 = 0, len: u32 = 0 };
 
@@ -156,6 +158,13 @@ pub const Reads = struct {
         };
         if (r.pool_node == null) r.pool_node = r.node() orelse return .faulty;
         return .{ .kind = .node, .index = r.pool_node.? };
+    }
+    /// A question about `d` that found nothing wrong. One about a crate below is kept with that crate.
+    pub fn unit(r: *Reads, d: Def, ask: Ask, from_: Ref) void {
+        const at = r.own(d) orelse return;
+        r.units.append(r.a, .{ .position = @intCast(at), .ask = ask, .from = from_ }) catch {
+            r.broken = true;
+        };
     }
     /// After the last question of the lane.
     pub fn finish(r: *Reads) void {
