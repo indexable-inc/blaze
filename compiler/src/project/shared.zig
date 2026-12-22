@@ -7,6 +7,8 @@ const names = @import("../rust/names/crate.zig");
 const Reader = @import("files.zig").Reader;
 const now = @import("../accel/platform.zig").now;
 const Meter = @import("../fast/meter.zig").Meter;
+const Budget = @import("../fast/budget.zig").Budget;
+const Common = session.Common;
 const Crate = names.Crate;
 const Io = std.Io;
 const A = std.mem.Allocator;
@@ -28,6 +30,11 @@ pub const Shared = struct {
     none: *const Crate,
     clock: u64 = 0,
     built: usize = 0,
+    /// What new programs share about these crates. It names crates by number, so it ends when a number gets free.
+    common: ?*Common = null,
+    /// Of every `Common` that some program still uses.
+    budget: *Budget,
+    common_room: usize,
 
     const Entry = struct {
         key: session.Key,
@@ -43,14 +50,20 @@ pub const Shared = struct {
         instructions: u64 = 0,
     };
 
-    /// `a` lives as long as the result.
+    /// `a` lives as long as the result. A quarter of `room` is for what programs learn about the crates.
     pub fn init(a: A, io: Io, library: *const session.Session, room: usize) !Shared {
         const none = try a.create(Crate);
         none.* = try .empty(a, library.symbols);
-        return .{ .io = io, .a = std.heap.smp_allocator, .room = room, .first = library.crates.items.len, .none = none };
+        const budget = try a.create(Budget);
+        budget.* = .init(std.heap.smp_allocator, std.math.maxInt(usize));
+        return .{ .io = io, .a = std.heap.smp_allocator, .room = room - room / 4, .first = library.crates.items.len, .none = none, .budget = budget, .common_room = room / 4 };
     }
 
     pub fn deinit(s: *Shared) void {
+        if (s.common) |c| {
+            std.debug.assert(c.users == 1);
+            c.destroy();
+        }
         for (s.slots.items) |slot| if (slot) |e| s.free(e);
         s.slots.deinit(s.a);
         s.entries.deinit(s.a);
@@ -69,9 +82,13 @@ pub const Shared = struct {
         entries: std.ArrayList(*Entry) = .empty,
         /// Not 0 while this lane waits for another.
         waits: ?*u32 = null,
+        common: ?*Common = null,
 
         pub fn release(h: *Held) void {
             const s = h.shared;
+            const unused = if (h.common) |c| s.leave(c) else null;
+            h.common = null;
+            defer if (unused) |c| c.destroy();
             s.lock.lockUncancelable(s.io);
             defer s.lock.unlock(s.io);
             s.clock += 1;
@@ -110,6 +127,38 @@ pub const Shared = struct {
             plan.instructions[i] = e.instructions;
         }
         plan.cursor = plan.units.len;
+        // Programs seldom have the crates that nobody here depends on.
+        var own: session.Common.Numbers = .full;
+        for (plan.units, plan.needed) |unit, need| if (need) for (unit.dependencies) |dep| own.unset(mine[dep.unit].?.id);
+        // From here on no number of this program can get free.
+        held.common = try s.join();
+        front.common = .{ .of = held.common.?, .own = own };
+    }
+
+    fn join(s: *Shared) !*Common {
+        s.lock.lockUncancelable(s.io);
+        defer s.lock.unlock(s.io);
+        if (s.common) |c| if (c.full()) s.retire();
+        const c = s.common orelse try Common.create(s.budget, s.common_room);
+        s.common = c;
+        c.users += 1;
+        return c;
+    }
+
+    /// The caller destroys the result.
+    fn leave(s: *Shared, c: *Common) ?*Common {
+        s.lock.lockUncancelable(s.io);
+        defer s.lock.unlock(s.io);
+        c.users -= 1;
+        return if (c.users == 0) c else null;
+    }
+
+    /// New programs get another one.
+    fn retire(s: *Shared) void {
+        const c = s.common orelse return;
+        s.common = null;
+        c.users -= 1;
+        if (c.users == 0) c.destroy();
     }
 
     /// Null when the caller has to build it: its entry is then the last one held.
@@ -193,6 +242,7 @@ pub const Shared = struct {
                 const e = slot orelse continue;
                 if (e.users == 0 and e.crate != null and (oldest == null or e.last < oldest.?.last)) oldest = e;
             }
+            s.retire();
             s.drop(oldest orelse return);
         }
     }

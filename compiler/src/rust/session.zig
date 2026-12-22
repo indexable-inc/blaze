@@ -14,6 +14,7 @@ const Str = []const u8;
 const Crate = names.Crate;
 pub const Database = @import("items/mod.zig").CrateDatabase;
 const Global = @import("types/ty.zig").Global;
+pub const Common = @import("mono/record.zig").Common;
 const Read = @import("names/modules.zig").Read;
 const Lane = @import("scratch.zig").Lane;
 
@@ -124,6 +125,8 @@ pub const Session = struct {
     libraries: []const *const Crate,
     crates: std.ArrayList(*const Crate) = .empty,
     global: ?*Global = null,
+    /// Terms and instances for the crates that keep their numbers. `own` are the numbers of the others.
+    common: ?struct { of: *Common, own: Global.Numbers } = null,
     base: ?*Database = null,
     lane: Lane,
 
@@ -220,9 +223,15 @@ pub const Session = struct {
         if (s.global == null) {
             const g = try s.a.create(Global);
             if (s.base) |b| try g.initAbove(s.a, b.types.global, @intCast(b.crates.len)) else try g.init(s.a);
+            if (s.common) |c| {
+                g.deps = &c.of.words;
+                g.roots = c.own;
+            }
             s.global = g;
         }
-        return Database.initWithBase(s.a, s.lane.scratch.child, s.symbols, s.global.?, s.crates.items, counts, lanes, s.base, &@import("mono/mod.zig").above);
+        var db = try Database.initWithBase(s.a, s.lane.scratch.child, s.symbols, s.global.?, s.crates.items, counts, lanes, s.base, &@import("mono/mod.zig").above);
+        if (s.common) |c| db.deps.store = c.of;
+        return db;
     }
 
     pub const Plan = struct {
