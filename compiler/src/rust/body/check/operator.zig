@@ -90,6 +90,8 @@ pub fn takes(c: anytype, op: h.Op, assign: bool, left: T) !?T {
     if (comptime !@hasField(@TypeOf(c.q.*), "db")) return null;
     // A `with` in scope can supply another impl.
     if (c.scopes.now != null or open(c, left)) return null;
+    // `it.next() == Some(b"")` knows the item only after the goals on it.
+    if (c.ts.flags(try c.table.resolve(left)).has_infer) try calls.solve(c, false);
     // Without the trait no impl says what it takes.
     const tr = traitOf(c.q, of(op, assign).trait) orelse return null;
     const right = try c.table.fresh(.ty, .general);

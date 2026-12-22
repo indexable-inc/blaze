@@ -264,6 +264,9 @@ pub fn Database(comptime Names: type) type {
             pub fn symbol(q: *Q, bytes: []const u8) Error!ids.Symbol {
                 return q.db.symbols.intern(bytes);
             }
+            pub fn definesOpaque(q: *Q, d: Def) []const Def {
+                return q.db.crates[d.crate].definesOpaque(q.row(d).place);
+            }
             pub fn traitsInScope(q: *Q, p: defs.Place) []const Def {
                 return q.db.crates[@backingInt(q.current)].traitsInScope(p);
             }

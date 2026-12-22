@@ -241,8 +241,13 @@ pub fn compileFunction(
                 .block, .phi, .param, .argument_area, .stack_alloc, .nop => {},
                 .atomic_fence => {
                     if (mode == .sc_sfi_guard4g) return error.UnsupportedOp;
-                    const kind = func.insts.items(.aux)[i];
-                    if (kind != ssa.COMPILER_ONLY) try code.append(allocator, if (kind == ssa.INSTRUCTIONS) enc.isbSy() else enc.dmbIsh());
+                    const fence = ssa.Barrier.decode(func.insts.items(.aux)[i]) orelse return error.UnsupportedOp;
+                    switch (fence.kind) {
+                        .compiler => {},
+                        // All threads of one program are in the inner shareable domain.
+                        .full => try code.append(allocator, (ssa.Barrier{ .kind = .dmb, .option = 11 }).aarch64().?),
+                        .dmb, .dsb, .isb, .hint, .pause, .lfence, .mfence, .sfence => try code.append(allocator, fence.aarch64() orelse return error.UnsupportedOp),
+                    }
                 },
                 .atomic_load, .atomic_store => {
                     if (mode.isSfi()) return error.UnconfinedMemForbiddenInSfi;

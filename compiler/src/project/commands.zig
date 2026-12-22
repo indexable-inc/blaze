@@ -18,7 +18,7 @@ const A = std.mem.Allocator;
 const S = []const u8;
 
 /// A package with every body checked.
-const Loaded = struct { dir: S, name: S, package: project.Package, db: *session.Database, report: checker.Report };
+const Loaded = struct { dir: S, name: S, alone: bool, package: project.Package, db: *session.Database, report: checker.Report };
 
 fn threads() !u32 {
     if (builtin.is_test) return 2;
@@ -42,7 +42,7 @@ fn load(a: A, io: Io, given: S, workers: *pool.WorkPool, w: *Io.Writer) !Loaded 
     var p = try project.Package.open(a, if (lib) |*l| l else null, &cache, if (replay) |*r| r else null, .{ .dir = dir, .file = file, .goal = .targets, .pool = workers });
     const db = try a.create(session.Database);
     db.* = try p.front.queries(@intCast(workers.threadCount()));
-    return .{ .dir = dir, .name = std.fs.path.stem(real), .package = p, .db = db, .report = try checker.program(a, backing, db, try p.crates(a), .{ .pool = workers }) };
+    return .{ .dir = dir, .name = std.fs.path.stem(real), .alone = file != null, .package = p, .db = db, .report = try checker.program(a, backing, db, try p.crates(a), .{ .pool = workers }) };
 }
 
 /// 0 when every body was checked, 1 for an error, 2 when something was skipped.
@@ -107,10 +107,12 @@ pub fn run(io: Io, o: BuildOptions, args: []const S, w: *Io.Writer) !u8 {
         return 1;
     }
     try w.flush();
-    return confined(a, io, made.dir, made.programs[0], args);
+    // A file alone has no package. What lies beside it, perhaps a whole home directory, is not its own.
+    const program_file = try Io.Dir.cwd().realPathFileAlloc(io, made.programs[0], a);
+    return confined(a, io, if (made.alone) program_file else made.dir, program_file, args);
 }
 
-const Made = struct { status: u8, dir: S = "", programs: []const S = &.{} };
+const Made = struct { status: u8, dir: S = "", alone: bool = false, programs: []const S = &.{} };
 
 fn make(a: A, io: Io, o: BuildOptions, w: *Io.Writer) !Made {
     const lease = try pool.acquirePool(io, try threads());
@@ -151,7 +153,7 @@ fn make(a: A, io: Io, o: BuildOptions, w: *Io.Writer) !Made {
         try @import("../codegen/macho.zig").writeExecutableFile(a, io, out, &p.image, p.product.entry, name);
         try made.append(a, out);
     }
-    return .{ .status = status, .dir = l.dir, .programs = made.items };
+    return .{ .status = status, .dir = l.dir, .alone = l.alone, .programs = made.items };
 }
 
 /// The program reads the system's libraries and its package, writes below its package, and has no network.
@@ -167,9 +169,8 @@ const profile =
     \\(allow signal (target self))
 ;
 
-fn confined(a: A, io: Io, dir: S, file: S, args: []const S) !u8 {
+fn confined(a: A, io: Io, dir: S, real: S, args: []const S) !u8 {
     if (builtin.os.tag != .macos) return error.GapConfinedRunner;
-    const real = try Io.Dir.cwd().realPathFileAlloc(io, file, a);
     const head = [_]S{ "/usr/bin/sandbox-exec", "-D", try std.fmt.allocPrint(a, "PROGRAM={s}", .{real}), "-D", try std.fmt.allocPrint(a, "PACKAGE={s}", .{dir}), "-p", profile, real };
     var child = try std.process.spawn(io, .{ .argv = try std.mem.concat(a, S, &.{ &head, args }) });
     defer child.kill(io);
@@ -335,7 +336,9 @@ test "rust.check run builds a program and confines it" {
     const root = try tmp.dir.realPathFileAlloc(t.io, "app", a);
     const outside = try std.fs.path.join(a, &.{ std.fs.path.dirname(root).?, "outside" });
     const inside = try std.fs.path.join(a, &.{ root, "inside" });
-    for ([_]S{ inside, outside }, [_]u8{ 41, 7 }) |path_, code| {
+    const beside = try std.fs.path.join(a, &.{ root, "src", "beside" });
+    const file = try std.fs.path.join(a, &.{ root, "src", "main.rs" });
+    for ([_]S{ inside, outside, beside }, [_]S{ root, root, file }, [_]u8{ 41, 7, 7 }) |path_, given, code| {
         const src = try std.fmt.allocPrint(a,
             \\#![no_main]
             \\unsafe extern "C" {{ fn creat(p: *const u8, mode: u16) -> i32; }}
@@ -347,8 +350,9 @@ test "rust.check run builds a program and confines it" {
         try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data = src });
         var out = Io.Writer.Allocating.init(a);
         errdefer std.debug.print("{s}", .{out.written()});
-        try t.expectEqual(code, try run(t.io, .{ .dir = root }, &.{}, &out.writer));
+        try t.expectEqual(code, try run(t.io, .{ .dir = given }, &.{}, &out.writer));
     }
     try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "outside", .{}));
+    try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "app/src/beside", .{}));
     try tmp.dir.access(t.io, "app/inside", .{});
 }
