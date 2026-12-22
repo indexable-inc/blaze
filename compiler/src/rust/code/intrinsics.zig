@@ -14,7 +14,7 @@ const convention = @import("../../ir/ssa/convention.zig");
 
 pub const atomic = @import("atomic.zig");
 pub const Op = enum { va_arg, widen_add_pairs, byte_sign_mask, rotate_left, rotate_right, caller_location, pointer_distance, volatile_load, volatile_store };
-const Binding = union(enum) { simple: Op, atomic: atomic.Spec };
+pub const Binding = union(enum) { simple: Op, atomic: atomic.Spec };
 pub const Table = struct {
     entries: IdMap(Ty, Binding) = .empty,
     pub const empty: Table = .{};
@@ -23,6 +23,9 @@ pub const Table = struct {
     }
     pub fn putAtomic(self: *Table, a: std.mem.Allocator, t: Ty, spec: atomic.Spec) !void {
         try self.entries.put(a, t, .{ .atomic = spec });
+    }
+    pub fn bind(self: *Table, a: std.mem.Allocator, t: Ty, binding: Binding) !void {
+        try self.entries.put(a, t, binding);
     }
     pub fn contains(self: *const Table, t: Ty) bool {
         return self.entries.contains(t);

@@ -8,6 +8,8 @@ const g = rust.graph;
 const T = rust.ty.Term;
 const Def = rust.ids.Def;
 const bits = @import("bits.zig");
+const machine_ops = @import("../code/intrinsics.zig");
+const atomic = machine_ops.atomic;
 
 pub const Rule = union(enum) {
     bits: bits.Op,
@@ -39,6 +41,7 @@ pub const Rule = union(enum) {
     distance,
     volatile_load,
     volatile_store,
+    atomic: atomic.Kind,
     /// Calls one of two functions with the first argument spread out.
     select_eval,
     /// A C library function with this name takes the same arguments.
@@ -105,6 +108,23 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
     .{ "ptr_offset_from_unsigned", .distance },
     .{ "volatile_load", .volatile_load },
     .{ "volatile_store", .volatile_store },
+    .{ "atomic_load", Rule{ .atomic = .load } },
+    .{ "atomic_store", Rule{ .atomic = .store } },
+    .{ "atomic_xchg", Rule{ .atomic = .exchange } },
+    .{ "atomic_xadd", Rule{ .atomic = .add } },
+    .{ "atomic_xsub", Rule{ .atomic = .sub } },
+    .{ "atomic_and", Rule{ .atomic = .bit_and } },
+    .{ "atomic_nand", Rule{ .atomic = .nand } },
+    .{ "atomic_or", Rule{ .atomic = .bit_or } },
+    .{ "atomic_xor", Rule{ .atomic = .bit_xor } },
+    .{ "atomic_max", Rule{ .atomic = .max } },
+    .{ "atomic_umax", Rule{ .atomic = .max } },
+    .{ "atomic_min", Rule{ .atomic = .min } },
+    .{ "atomic_umin", Rule{ .atomic = .min } },
+    .{ "atomic_cxchg", Rule{ .atomic = .compare_exchange } },
+    .{ "atomic_cxchgweak", Rule{ .atomic = .compare_exchange } },
+    .{ "atomic_fence", Rule{ .atomic = .fence } },
+    .{ "atomic_singlethreadfence", Rule{ .atomic = .fence } },
     .{ "compare_bytes", Rule{ .symbol = "memcmp" } },
 });
 
@@ -117,13 +137,36 @@ pub fn find(q: anytype, d: Def) !?Rule {
 }
 
 /// The back end's own operation for this item, if a rewrite does not cover it.
-pub fn machine(ts: rust.ty.Types, rule: Rule, key: T) !?@import("../code/intrinsics.zig").Op {
-    if (rule == .caller_location) return .caller_location;
-    if (rule == .distance) return .pointer_distance;
-    if (rule == .volatile_load) return .volatile_load;
-    if (rule == .volatile_store) return .volatile_store;
-    if (rule != .bits or !try bits.wideRotation(ts, rule.bits, ts.items(ts.get(key).fn_def.args)[0].term())) return null;
-    return if (rule.bits == .rotate_left) .rotate_left else .rotate_right;
+pub fn machine(ts: rust.ty.Types, rule: Rule, key: T) !?machine_ops.Binding {
+    const op: machine_ops.Op = switch (rule) {
+        .atomic => |kind| return .{ .atomic = try ordered(ts, kind, key) },
+        .caller_location => .caller_location,
+        .distance => .pointer_distance,
+        .volatile_load => .volatile_load,
+        .volatile_store => .volatile_store,
+        .bits => |b| if (!try bits.wideRotation(ts, b, ts.items(ts.get(key).fn_def.args)[0].term())) return null else if (b == .rotate_left) .rotate_left else .rotate_right,
+        else => return null,
+    };
+    return .{ .simple = op };
+}
+
+/// The orders stand among the generic arguments as `AtomicOrdering` values: success, then failure.
+fn ordered(ts: rust.ty.Types, kind: atomic.Kind, key: T) !atomic.Spec {
+    // The declaration order of the library's `AtomicOrdering`, which the language fixes.
+    const orders = [_]atomic.Order{ .relaxed, .release, .acquire, .acq_rel, .seq_cst };
+    var found: [2]atomic.Order = undefined;
+    var n: usize = 0;
+    for (ts.items(ts.get(key).fn_def.args)) |arg| {
+        if (ts.tag(arg.term()) != .ct_tree) continue;
+        const variant = ts.items(ts.get(arg.term()).ct_tree.fields);
+        if (variant.len != 1 or ts.tag(variant[0].term()) != .ct_int) return error.InvalidAtomicOrder;
+        const i = ts.get(variant[0].term()).ct_int.w0;
+        if (n == found.len or i >= orders.len) return error.InvalidAtomicOrder;
+        found[n] = orders[i];
+        n += 1;
+    }
+    if (n != @as(usize, if (kind == .compare_exchange) 2 else 1)) return error.InvalidAtomicOrder;
+    return .{ .kind = kind, .order = found[0], .failure = if (n == 2) found[1] else null };
 }
 
 fn constant(ts: rust.ty.Types, t: T, n: u128) !T {
@@ -231,7 +274,7 @@ pub const Rewrite = struct {
         if (rule == .select_eval) return r.select(queue, block, c, args);
         const dest = try r.placeType(c.dest);
         const arity: usize = switch (rule) {
-            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance, .volatile_load, .volatile_store => return error.InvalidIntrinsic,
+            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance, .volatile_load, .volatile_store, .atomic => return error.InvalidIntrinsic,
             .bits => |op| op.arity(),
             .fact, .check, .inhabited => 0,
             .skip => args.len,
@@ -241,7 +284,7 @@ pub const Rewrite = struct {
         };
         if (args.len != arity) return error.CallArity;
         const value: ?g.Rvalue = switch (rule) {
-            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance, .volatile_load, .volatile_store => unreachable,
+            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance, .volatile_load, .volatile_store, .atomic => unreachable,
             .bits => |op| try bits.lower(r, block, op, args, generics[0].term(), dest),
             .binary => |op| .{ .binary = .{ .op = op, .lhs = args[0], .rhs = args[1] } },
             .unchecked => |op| .{ .unchecked = .{ .op = op, .lhs = args[0], .rhs = args[1] } },

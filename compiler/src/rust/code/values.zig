@@ -11,6 +11,7 @@ const places = @import("places.zig");
 const slices = @import("slices.zig");
 const floats = @import("floats.zig");
 const arrays = @import("arrays.zig");
+const atomic = @import("atomic.zig");
 const layout = @import("../layout/mod.zig");
 pub const Pair = @import("wide.zig").Pair;
 const C = lower.Context;
@@ -277,8 +278,9 @@ pub fn readVolatile(c: *C, dest: places.Slot, ptr: V) !void {
     if (info.size == 0) return;
     const b = c.b;
     if (try single(c, dest.t, info)) {
-        const v = try b.atomicLoad(try unitType(info.size), ptr);
-        return dest.put(c, try floats.bits(b, v, floats.kind(dest.t) orelse b.insts.items(.ty)[v]));
+        const unit = try unitType(info.size);
+        const v = try atomic.widen(b, unit, try b.atomicLoad(unit, ptr));
+        return dest.put(c, try floats.bits(b, v, floats.kind(dest.t) orelse .u64));
     }
     const units: Units = try .of(info);
     const temp = try reserve(c, info);

@@ -37,7 +37,7 @@ pub const packaged = [_]Packaged{
 };
 
 /// Std is linked, but only what `main` reaches becomes code.
-pub const head = "#![no_main]\n#![feature(specialization)]\n#![allow(incomplete_features)]\n#[unsafe(no_mangle)] pub extern \"C\" fn main() -> i32 { run() }\n";
+pub const head = "#![no_main]\n#![feature(specialization, core_intrinsics)]\n#![allow(incomplete_features, internal_features)]\n#[unsafe(no_mangle)] pub extern \"C\" fn main() -> i32 { run() }\n";
 pub const all = [_]Program{
     .{ .name = "unwrap_or", .body = "fn get(x: Option<i32>) -> i32 { x.unwrap_or(3) } fn run() -> i32 { get(Some(40)) - get(None) }" },
     .{ .name = "wrapping", .body = "fn run() -> i32 { (u32::MAX.wrapping_add(8).wrapping_mul(3) ^ 5u32.wrapping_sub(6)) as i32 & 127 }" },
@@ -112,5 +112,56 @@ pub const all = [_]Program{
     \\const fn hash() -> u32 { let mut h = 7u32; mix!(h: u8, i8, u16, i16, u32, i32, u64, i64, usize, u128, i128); h }
     \\const EVALUATED: u32 = hash();
     \\fn run() -> i32 { let h = hash(); if h != EVALUATED { return 1; } ((h ^ h >> 8 ^ h >> 16 ^ h >> 24) & 255) as i32 }
+    },
+    .{ .name = "atomics", .body =
+    \\use core::intrinsics::{self as raw, AtomicOrdering as AO};
+    \\trait Word: Copy { fn of(n: i32) -> Self; fn bits(self) -> u32; }
+    \\macro_rules! words { ($($t:ty),*) => { $(impl Word for $t { fn of(n: i32) -> $t { n as $t } fn bits(self) -> u32 { self as u32 } })* } }
+    \\words!(u8, i8, u16, i16, u32, i32, u64, isize);
+    \\fn mix<T: Word>(h: &mut u32) {
+    \\    let mut x = T::of(100);
+    \\    let p = &raw mut x;
+    \\    unsafe {
+    \\        *h = h.wrapping_mul(31) ^ raw::atomic_xadd::<T, T, { AO::Relaxed }>(p, T::of(90)).bits();
+    \\        *h = h.wrapping_mul(31) ^ raw::atomic_xsub::<T, T, { AO::Acquire }>(p, T::of(7)).bits();
+    \\        *h = h.wrapping_mul(31) ^ raw::atomic_xor::<T, T, { AO::Release }>(p, T::of(93)).bits();
+    \\        *h = h.wrapping_mul(31) ^ raw::atomic_or::<T, T, { AO::AcqRel }>(p, T::of(8)).bits();
+    \\        *h = h.wrapping_mul(31) ^ raw::atomic_and::<T, T, { AO::SeqCst }>(p, T::of(125)).bits();
+    \\        *h = h.wrapping_mul(31) ^ raw::atomic_nand::<T, T, { AO::SeqCst }>(p, T::of(27)).bits();
+    \\        *h = h.wrapping_mul(31) ^ raw::atomic_load::<T, { AO::SeqCst }, false>(p).bits();
+    \\        raw::atomic_store::<T, { AO::Release }, false>(p, T::of(33));
+    \\        let (old, hit) = raw::atomic_cxchg::<T, { AO::SeqCst }, { AO::Relaxed }>(p, T::of(33), T::of(34));
+    \\        *h = h.wrapping_mul(31) ^ old.bits() ^ (hit as u32) << 9;
+    \\        let (old, hit) = raw::atomic_cxchg::<T, { AO::AcqRel }, { AO::Acquire }>(p, T::of(33), T::of(35));
+    \\        *h = h.wrapping_mul(31) ^ old.bits() ^ (hit as u32) << 9;
+    \\        while !raw::atomic_cxchgweak::<T, { AO::Relaxed }, { AO::Relaxed }>(p, T::of(34), T::of(-36)).1 {}
+    \\        *h = h.wrapping_mul(31) ^ raw::atomic_xchg::<T, { AO::SeqCst }>(p, T::of(37)).bits();
+    \\    }
+    \\    *h = h.wrapping_mul(31) ^ x.bits();
+    \\}
+    \\fn run() -> i32 {
+    \\    let mut h = 7u32;
+    \\    mix::<u8>(&mut h); mix::<i8>(&mut h);
+    \\    mix::<u16>(&mut h); mix::<i16>(&mut h);
+    \\    mix::<u32>(&mut h); mix::<i32>(&mut h);
+    \\    mix::<u64>(&mut h); mix::<isize>(&mut h);
+    \\    let (mut small, mut wide) = (-3i8, 250u8);
+    \\    unsafe {
+    \\        raw::atomic_max::<i8, { AO::Relaxed }>(&raw mut small, -2); raw::atomic_min::<i8, { AO::AcqRel }>(&raw mut small, 4);
+    \\        raw::atomic_umin::<u8, { AO::Relaxed }>(&raw mut wide, 240); raw::atomic_umax::<u8, { AO::SeqCst }>(&raw mut wide, 9);
+    \\    }
+    \\    h = h.wrapping_mul(31) ^ small as u32 ^ (wide as u32) << 8;
+    \\    let row = [3u32, 5, 9];
+    \\    let mut at = &raw const row as *const u32;
+    \\    unsafe {
+    \\        raw::atomic_xadd::<*const u32, usize, { AO::AcqRel }>(&raw mut at, 8);
+    \\        h = h.wrapping_mul(31) ^ *raw::atomic_load::<*const u32, { AO::Acquire }, false>(&raw const at);
+    \\        let (old, hit) = raw::atomic_cxchg::<*const u32, { AO::AcqRel }, { AO::Acquire }>(&raw mut at, at, &raw const row as *const u32);
+    \\        h = h.wrapping_mul(31) ^ *old ^ *at << 8 ^ (hit as u32) << 16;
+    \\        raw::atomic_fence::<{ AO::SeqCst }>();
+    \\        raw::atomic_singlethreadfence::<{ AO::Acquire }>();
+    \\    }
+    \\    ((h ^ h >> 8 ^ h >> 16 ^ h >> 24) & 255) as i32
+    \\}
     },
 };
