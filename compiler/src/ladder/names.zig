@@ -2,8 +2,9 @@
 //! Pass the directory containing top5000.tsv to plan each root offline in download order.
 //! --names-root=<dir> permits sibling modules confined to a shared source tree.
 //! Append the corpus after library packages to share their declared preludes.
-//! With that flag, path dependencies between the supplied packages are built
-//! first, sharing symbols. All other dependency edges remain explicit gaps.
+//! For a locked workspace with vendor/, put the aggregate package last.
+//! Its plan supplies dependencies and features. Otherwise only supplied
+//! path dependencies are available. Append a corpus to reuse this sysroot.
 //! The rate includes reading the crate. Discovery and clustering stay off
 //! the per-core clock. The denominator includes missing inputs.
 const std = @import("std");
@@ -55,6 +56,15 @@ const Package = struct {
     root: []const u8,
     base: []const u8,
 };
+
+pub fn isVendored(a: A, io: Io, base: []const u8) !bool {
+    if (!try hasFile(io, try path.join(a, &.{ base, "Cargo.lock" }))) return false;
+    const info = Io.Dir.cwd().statFile(io, try path.join(a, &.{ base, "vendor" }), .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    return info.kind == .directory;
+}
 
 pub fn hasFile(io: Io, file: []const u8) !bool {
     const stat = Io.Dir.cwd().statFile(io, file, .{ .follow_symlinks = false }) catch |err| switch (err) {
@@ -173,17 +183,12 @@ pub const Result = struct {
         self.definitions = c.rows.len;
         for (c.faults()) |fault| {
             const code = @tagName(fault.code);
-            switch (fault.code) {
-                .unresolved_path, .unresolved_import, .gap, .syntax, .invalid_attribute, .no_rule_matched, .unresolved_macro => {
-                    var buffer: [256]u8 = undefined;
-                    const label = try std.fmt.bufPrint(&buffer, "{s}: {s}", .{ code, fault.text[0..@min(200, fault.text.len)] });
-                    for (label) |*ch| if (ch.* < 32 or ch.* == 127) {
-                        ch.* = '?';
-                    };
-                    try self.count(keep, label);
-                },
-                .private, .duplicate, .ambiguous, .missing_file, .recursion_limit => try self.count(keep, code),
-            }
+            var buffer: [256]u8 = undefined;
+            const label = try std.fmt.bufPrint(&buffer, "{s}: {s}", .{ code, fault.text[0..@min(200, fault.text.len)] });
+            for (label) |*ch| if (ch.* < 32 or ch.* == 127) {
+                ch.* = '?';
+            };
+            try self.count(keep, label);
         }
         if (self.counts.count() == 0 and self.total != self.resolved) return error.UnreportedPath;
     }
@@ -216,6 +221,59 @@ const Ordered = struct {
         return g.crates[i];
     }
 
+    // A vendored workspace carries its registry snapshot beside the lockfile.
+    // Use the requested aggregate's transitive plan, including host libraries.
+    fn vendored(g: *Ordered, queries: bool) ![]const *const names.Crate {
+        const a = g.a;
+        const base = g.packages[0].base;
+        const previous = current;
+        defer current = previous;
+        current = .{ .io = g.io, .base = base };
+        const aggregate = g.packages[g.packages.len - 1].root;
+        const units = try Session.vendored(a, g.io, base, aggregate, Reader.read);
+        const root = try libraryUnit(units, aggregate);
+        var plan = try Session.Plan.init(a, units, root);
+        const targets = try a.alloc(?*Result, units.len);
+        @memset(targets, null);
+        @memset(g.results, .{});
+        const blocked = try a.alloc(bool, units.len);
+        const scripted = try a.alloc(bool, units.len);
+        @memset(blocked, false);
+        @memset(scripted, false);
+        while (plan.cursor <= root) {
+            const start = now();
+            const c = try plan.next(&g.frontend, Reader.read) orelse return error.InvalidBuildOrder;
+            const elapsed = now() - start;
+            const unit = units[plan.cursor - 1];
+            const index = plan.cursor - 1;
+            scripted[index] = unit.build_script != null;
+            for (unit.dependencies) |dep| {
+                blocked[index] = blocked[index] or blocked[dep.unit];
+                scripted[index] = scripted[index] or scripted[dep.unit];
+            }
+            const incomplete = blocked[index];
+            blocked[index] = incomplete or c.faults().len != 0 or c.total != c.resolved;
+            if (c.table.prelude) |prelude| if (prelude.owner() == c.options.id) {
+                g.frontend.libraries = try std.mem.concat(a, *const names.Crate, &.{ g.frontend.libraries, &.{c} });
+            };
+            const i = g.indices.get(unit.package.dir) orelse continue;
+            const r = &g.results[i];
+            targets[@backingInt(c.options.id)] = r;
+            r.ns = elapsed;
+            r.bytes = c.bytes;
+            r.resolved = c.resolved;
+            r.total = c.total;
+            if (scripted[index]) try r.count(a, "gap: build outputs");
+            if (incomplete) try r.count(a, "gap: incomplete dependency");
+            try r.report(a, c);
+        }
+        for (g.results) |*r| if (r.ns == 0) {
+            r.failed = error.OutsideDependencyPlan;
+        };
+        if (queries) try items.score(&g.frontend, a, targets[0..g.frontend.crates.items.len]);
+        return g.frontend.crates.items;
+    }
+
     fn runOrdered(a: A, io: Io, packages: []const Package, results: []Result, queries: bool, symbols: ?*names.Symbols) ![]const *const names.Crate {
         if (packages.len > 2048) return error.TooManyCrates;
         var g: Ordered = .{
@@ -231,6 +289,7 @@ const Ordered = struct {
         @memset(g.crates, null);
         @memset(g.seen, false);
         for (packages, 0..) |pkg, i| try g.indices.put(a, pkg.root, i);
+        if (try isVendored(a, io, packages[0].base)) return g.vendored(queries);
         for (0..packages.len) |i| _ = g.visit(i);
         if (queries) {
             const by_id = try a.alloc(?*Result, g.frontend.crates.items.len);
@@ -243,6 +302,11 @@ const Ordered = struct {
         return g.frontend.crates.items;
     }
 };
+
+fn libraryUnit(units: []const graph.Unit, root: []const u8) !usize {
+    for (units, 0..) |u, i| if (std.mem.eql(u8, u.package.dir, root) and (u.target.kind == .lib or u.target.kind == .proc_macro) and !u.harness) return i;
+    return error.MissingLibraryTarget;
+}
 
 const Lane = struct {
     scratch: std.heap.ArenaAllocator,
@@ -257,9 +321,7 @@ const Lane = struct {
         const keep = l.keep.allocator();
         const cache = &l.cache.?;
         const units = try graph.plan(a, cache, pkg.root, .{ .use_lock = !l.unlocked });
-        const root = for (units, 0..) |u, i| {
-            if (std.mem.eql(u8, u.package.dir, pkg.root) and (u.target.kind == .lib or u.target.kind == .proc_macro) and !u.harness) break i;
-        } else return error.MissingLibraryTarget;
+        const root = try libraryUnit(units, pkg.root);
         var plan = try Session.Plan.init(a, units, root);
         var frontend = try Session.init(a, l.libraries);
         const previous = current;
@@ -366,6 +428,7 @@ pub fn runStage(a: A, io: Io, roots: []const []const u8, top: usize, names_root:
     defer shared.deinit();
     var libraries: std.ArrayList(*const names.Crate) = .empty;
     const ordered = names_root != null and corpus == null;
+    var planned = corpus != null;
     if (names_root) |root| {
         if (corpus != null) for (roots[0 .. roots.len - 1]) |dir| {
             try collect(a, io, dir, &lib_packages);
@@ -404,6 +467,7 @@ pub fn runStage(a: A, io: Io, roots: []const []const u8, top: usize, names_root:
     const batch: Batch = .{ .io = io, .packages = packages.items, .results = results, .lanes = lanes };
     const start = now();
     if (ordered) {
+        planned = try isVendored(a, io, packages.items[0].base);
         _ = try Ordered.runOrdered(lanes[0].scratch.allocator(), io, packages.items, results, queries, null);
     } else lease.pool.parallelForSteal(results.len, &batch, Batch.work);
     const elapsed = now() - start;
@@ -440,7 +504,7 @@ pub fn runStage(a: A, io: Io, roots: []const []const u8, top: usize, names_root:
         }
     }
     std.mem.sortUnstable(Cluster, clusters.values(), {}, Cluster.before);
-    if (queries) try w.print("items: {d}/{d} crates complete, {d}/{d} known definitions answered, {d} crates measured\n", .{ passed, results.len, sum.resolved, sum.total, measured }) else try w.print("names: {d}/{d} crates fully expanded and resolved, {d}/{d} paths resolved in {d} measured crates (Apple silicon, {s})\n", .{ passed, results.len, sum.resolved, sum.total, measured, if (corpus != null) "planned features" else "no features" });
+    if (queries) try w.print("items: {d}/{d} crates complete, {d}/{d} known definitions answered, {d} crates measured\n", .{ passed, results.len, sum.resolved, sum.total, measured }) else try w.print("names: {d}/{d} crates fully expanded and resolved, {d}/{d} paths resolved in {d} measured crates (Apple silicon, {s})\n", .{ passed, results.len, sum.resolved, sum.total, measured, if (planned) "planned features" else "explicit packages" });
     try w.print("wall {d:.2} ms on {d} workers, {d} bytes", .{ @as(f64, @floatFromInt(elapsed)) / 1e6, lanes.len, sum.bytes });
     if (sum.ns != 0) {
         const rate = @as(f64, @floatFromInt(sum.bytes)) * 1000 / @as(f64, @floatFromInt(sum.ns));

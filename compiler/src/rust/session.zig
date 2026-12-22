@@ -3,7 +3,9 @@
 const std = @import("std");
 const names = @import("names/crate.zig");
 const cfg = @import("names/cfg.zig");
-const Unit = @import("package/mod.zig").Unit;
+const graph = @import("package/mod.zig");
+const Unit = graph.Unit;
+const manifest = @import("../front/manifest.zig");
 const A = std.mem.Allocator;
 const Str = []const u8;
 const Crate = names.Crate;
@@ -38,6 +40,27 @@ pub const Session = struct {
         c.* = try names.build(s.a, options);
         try s.crates.append(s.a, c);
         return c;
+    }
+
+    pub fn vendored(a: A, io: std.Io, base: Str, aggregate: Str, read: Read) ![]const Unit {
+        const src = try std.fs.path.join(a, &.{ base, "vendor" });
+        var cache: graph.Cache = .{ .a = a, .io = io, .src_dir = src, .index_dir = src };
+        var dir = try std.Io.Dir.cwd().openDir(io, src, .{ .iterate = true });
+        defer dir.close(io);
+        var it = dir.iterate();
+        const Record = @import("package/index.zig").Record;
+        while (try it.next(io)) |entry| {
+            if (entry.kind != .directory) continue;
+            const root = try std.fs.path.join(a, &.{ src, entry.name });
+            const doc = try read(a, try std.fs.path.join(a, &.{ root, "Cargo.toml" }));
+            const pkg = (try manifest.parse(a, doc)).package;
+            const slot = try cache.headers.getOrPut(a, pkg.name);
+            if (slot.found_existing) return error.MultipleVendoredVersions;
+            const list = try a.alloc(Record, 1);
+            list[0] = .{ .version = try @import("package/semver.zig").Version.parse(pkg.version), .text = pkg.version, .line = doc, .yanked = false };
+            slot.value_ptr.* = list;
+        }
+        return graph.plan(a, &cache, aggregate, .{});
     }
 
     pub fn queries(s: *Session, lanes: u32) !Database {

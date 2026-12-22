@@ -57,10 +57,10 @@ pub fn score(s: *rust.session.Session, keep: A, targets: []const ?*ladder.Result
 
 pub fn run(comptime _: type, a: A, io: Io, roots: []const Str, opts: Options, w: *Io.Writer) !u8 {
     var boundary = opts.names_root;
-    if (boundary == null and roots.len > 1) {
+    if (boundary == null and roots.len != 0) {
         const first = try Io.Dir.cwd().realPathFileAlloc(io, roots[0], a);
         if (path.dirname(first)) |parent| {
-            if (try ladder.hasFile(io, try path.join(a, &.{ parent, "Cargo.toml" }))) boundary = parent;
+            if (try ladder.hasFile(io, try path.join(a, &.{ parent, "Cargo.toml" })) and try ladder.isVendored(a, io, parent)) boundary = parent;
         }
     }
     return ladder.runStage(a, io, roots, opts.top, boundary, opts.jobs, opts.unlocked, true, opts.failures, w);
