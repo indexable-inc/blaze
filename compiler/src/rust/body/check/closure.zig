@@ -155,6 +155,7 @@ fn capture(c: anytype, s: *Scope, x: *const h.Closure, out: *t.Closure) anyerror
                 borrow = .mut;
             },
             .borrow => |op| borrow = op.mutability,
+            .format => borrow = .not,
             .binary => |op| switch (op.op) {
                 .eq, .ne, .lt, .le, .gt, .ge => borrow = .not,
                 else => {},
