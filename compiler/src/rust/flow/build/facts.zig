@@ -267,8 +267,6 @@ pub const Facts = struct {
                 if (alias.kind == .inherent) return null;
                 var concrete = v;
                 if ((try solver.normalize(&concrete)).status != .yes) return null;
-                // The body checker owes for naming the type. Here only a proof of `Copy` counts.
-                solver.table.owed.shrinkRetainingCapacity(debts);
                 if (concrete != v) break :blk try f.classify(solver, concrete, depth + 1) orelse return null;
                 switch (alias.kind) {
                     .projection => if (!ts.flags(v).has_param and !try namesOpaque(solver.table.a, ts, v)) return null,
@@ -284,7 +282,6 @@ pub const Facts = struct {
                 if (flags.has_alias) {
                     var normalized = v;
                     if ((try solver.normalize(&normalized)).status != .yes) return null;
-                    solver.table.owed.shrinkRetainingCapacity(debts);
                     if (normalized != v) break :blk try f.classify(solver, normalized, depth + 1) orelse return null;
                 }
                 if (flags.has_unevaluated) return null;
