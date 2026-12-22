@@ -817,6 +817,19 @@ const Builder = struct {
             .repeat => |v| {
                 const array = s.ts.get(t);
                 if (array != .array) return error.GapNonCopyRepeat;
+                // Few enough elements that none is copied.
+                if (@import("../paths.zig").count(s.ts, t)) |n| if (n < 2 and !try s.copyable(array.array.elem, 0)) {
+                    const at = std.math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
+                    if (n == 0) {
+                        const kept = s.active.items.len;
+                        const value = try s.temp(s.result(v.value), o);
+                        try s.into(v.value, value);
+                        try s.end(kept, o);
+                    }
+                    const one = if (n == 1) try s.operand(v.value) else null;
+                    if (one) |x| try s.operands.append(s.a, x);
+                    return s.assign(d, .{ .aggregate = .{ .kind = .{ .array = array.array.elem }, .fields = .{ .start = at, .len = n } } }, o);
+                };
                 // A constant is made anew for each element.
                 const j = @backingInt(v.value);
                 const made: ?@FieldType(@FieldType(g.Constant, "value"), "item") = if (s.adjustments(v.value).len != 0) null else switch (s.h.exprs[j]) {
