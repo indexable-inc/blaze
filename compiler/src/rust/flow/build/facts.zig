@@ -39,6 +39,8 @@ pub const Facts = struct {
     mutable: []const bool = &.{},
     pin: ?ids.Def = null,
     formats: @import("format.zig").Plans = .{},
+    /// By expression: the fields on the path of an `offset_of!`.
+    offsets: IdMap(usize, []const @import("offset.zig").Step) = .empty,
     linear: linear.Facts = .{},
     /// By expression: the constant for each field that `..` can fill.
     defaults: IdMap(usize, []const ?g.Operand) = .empty,
@@ -420,7 +422,7 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
     for (h.exprs, 0..) |node, i| if (node == .format) {
         const plan = try facts.formats.collect(a, ts, q, t, i, node.format);
         _ = try facts.classify(&solver, plan.array, 0);
-    };
+    } else if (node == .offset_of) try facts.offsets.put(a, i, try @import("offset.zig").collect(a, &solver, h, t, node.offset_of));
     for (t.adjusts) |adj| {
         if (adj.kind != .deref) continue;
         const mut = adj.kind.deref orelse continue;

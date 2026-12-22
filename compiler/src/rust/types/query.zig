@@ -197,6 +197,7 @@ pub const LangItem = enum {
     destruct,
     tuple_trait,
     discriminant_kind,
+    offset_of,
     pointee_trait,
     drop,
     drop_glue,
