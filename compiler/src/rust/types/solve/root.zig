@@ -320,9 +320,13 @@ pub fn Solver(comptime Q: type) type {
             // Each condition of an adapter asks for the inner iterator's item again: without this, the
             // work doubles or worse with every adapter.
             const again: ?Term = if (s.trace != null) null else if (global) g else try s.answerKey(g);
+            if (again) |k2| if (s.table.proof(k2)) |found| if (try s.same(k2, found.goal, g)) {
+                try s.table.oweAgain(found);
+                s.regional = s.regional or found.regional;
+                return yes;
+            };
             if (again) |k2| if (s.table.answer(k2)) |found| {
-                const holds = found.status != .yes or k2 == g or try eq(s.table, s.ts.get(found.goal).is_projection.term.term(), s.ts.get(g).is_projection.term.term());
-                if (holds) {
+                if (found.status != .yes or try s.same(k2, found.goal, g)) {
                     if (found.reads) s.closure_reads +%= 1;
                     s.regional = s.regional or found.regional;
                     return switch (found.status) {
@@ -490,7 +494,7 @@ pub fn Solver(comptime Q: type) type {
                 const goal = if (status == .yes) try s.table.resolve(g) else g;
                 if (shared and independent and !indebted and !regional and goal == g) {
                     try s.table.rememberForm(key, status);
-                } else try s.table.remember(.{ .key = k2, .goal = goal, .failed = result.failed, .status = status, .regional = regional, .reads = !independent });
+                } else if (!(indebted and independent and status == .yes and !s.env.isLocal() and try s.table.rememberProof(k2, goal, regional, snap.owed))) try s.table.remember(.{ .key = k2, .goal = goal, .failed = result.failed, .status = status, .regional = regional, .reads = !independent });
             };
             return result;
         }
@@ -502,6 +506,10 @@ pub fn Solver(comptime Q: type) type {
             if (value != .infer or value.infer.kind != .general) return g;
             k.is_projection.term = .of(.ty, .err);
             return s.ts.make(k);
+        }
+        /// Gives `g`, whose answer has the key `k`, the value that `found` has.
+        fn same(s: *Self, k: Term, found: Term, g: Term) !bool {
+            return k == g or try eq(s.table, s.ts.get(found).is_projection.term.term(), s.ts.get(g).is_projection.term.term());
         }
         pub fn ignored(s: *Self, g: Term) !void {
             s.regional = true;
