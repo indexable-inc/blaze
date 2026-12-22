@@ -1,0 +1,230 @@
+//! zig build test -Doptimize=ReleaseFast -Dfilter=rust.flow.speed
+const std = @import("std");
+const t = std.testing;
+const hir = @import("../body/hir.zig");
+const typed = @import("../body/typed.zig");
+const ty = @import("../types/ty.zig");
+const flow = @import("mod.zig");
+const eval = @import("../code/eval.zig").eval;
+const A = std.mem.Allocator;
+const Case = enum { add, branch, binding, uninitialized, immutable, moved, conflict, nll, speed };
+const Body = struct { h: hir.Body, types: typed.Typed };
+
+fn origin(i: usize) hir.Origin {
+    return .{ .place = .{ .buffer = @fromBackingInt(0), .node = .none }, .token = @fromBackingInt(@as(u32, @intCast(i))) };
+}
+
+fn fill(a: A, comptime T: type, n: usize, value: T) ![]T {
+    const col = try a.alloc(T, n);
+    @memset(col, value);
+    return col;
+}
+
+const Fixture = struct {
+    a: A,
+    nodes: std.ArrayList(hir.Node) = .empty,
+    expr_ty: std.ArrayList(ty.Ty) = .empty,
+    stmts: std.ArrayList(hir.Stmt) = .empty,
+    pats: std.ArrayList(hir.PatNode) = .empty,
+    locals: std.ArrayList(hir.LocalInfo) = .empty,
+    local_ty: std.ArrayList(ty.Ty) = .empty,
+    params: std.ArrayList(hir.Pat) = .empty,
+
+    fn expr(f: *Fixture, kind: ty.Ty, node: hir.Node) !hir.Expr {
+        const id: hir.Expr = @fromBackingInt(@as(u32, @intCast(f.nodes.items.len)));
+        try f.nodes.append(f.a, node);
+        try f.expr_ty.append(f.a, kind);
+        return id;
+    }
+
+    fn literal(f: *Fixture, n: u128) !hir.Expr {
+        return f.expr(.i32, .{ .lit = .{ .int = .{ .value = n, .suffix = null } } });
+    }
+
+    fn read(f: *Fixture, l: hir.Local) !hir.Expr {
+        return f.expr(f.local_ty.items[@backingInt(l)], .{ .local = l });
+    }
+
+    fn bind(f: *Fixture, kind: ty.Ty, mutable: bool, param: bool, init: ?hir.Expr) !hir.Local {
+        const i: u32 = @intCast(f.locals.items.len);
+        const l: hir.Local = @fromBackingInt(i);
+        const p: hir.Pat = @fromBackingInt(i);
+        try f.locals.append(f.a, .{ .name = @fromBackingInt(i + 1), .origin = origin(i), .kind = if (param) .param else .binding });
+        try f.local_ty.append(f.a, kind);
+        try f.pats.append(f.a, .{ .bind = .{ .local = l, .mode = .{ .is_mut = mutable }, .sub = .none } });
+        if (param) {
+            try f.params.append(f.a, p);
+        } else {
+            try f.stmts.append(f.a, .{ .let = .{ .pat = p, .ty = .none, .init = if (init) |e| .of(e) else .none, .else_ = .none } });
+        }
+        return l;
+    }
+
+    fn assign(f: *Fixture, x: hir.Local) !void {
+        const e = try f.expr(.unit, .{ .assign = .{ .lhs = try f.read(x), .rhs = try f.literal(7) } });
+        try f.stmts.append(f.a, .{ .expr = .{ .value = e, .semi = true } });
+    }
+
+    fn tail(f: *Fixture, ts: ty.Types, case: Case, count: usize) !hir.Expr {
+        switch (case) {
+            .add => return f.expr(.i32, .{ .binary = .{ .op = .add, .lhs = try f.literal(4), .rhs = try f.literal(3) } }),
+            .branch => return f.expr(.i32, .{ .if_ = .{
+                .cond = try f.expr(.bool, .{ .lit = .{ .bool = false } }),
+                .then = try f.literal(1),
+                .else_ = .of(try f.literal(2)),
+            } }),
+            .moved => {
+                const ref = try ts.make(.{ .ref = .{ .ty = .i32, .region = .re_erased, .mutability = .mut } });
+                const x = try f.bind(ref, false, true, null);
+                _ = try f.bind(ref, false, false, try f.read(x));
+                _ = try f.bind(ref, false, false, try f.read(x));
+                return f.literal(0);
+            },
+            .binding, .immutable, .uninitialized => {
+                const x = try f.bind(.i32, false, false, if (case == .uninitialized) null else try f.literal(4));
+                if (case == .immutable) try f.assign(x);
+                return f.read(x);
+            },
+            .conflict, .nll => {
+                const x = try f.bind(.i32, true, false, try f.literal(4));
+                const ref = try ts.make(.{ .ref = .{ .ty = .i32, .region = .re_erased, .mutability = .not } });
+                const r = try f.bind(ref, false, false, try f.expr(ref, .{ .borrow = .{ .raw = false, .mutability = .not, .value = try f.read(x) } }));
+                if (case == .conflict) try f.assign(x);
+                const deref = try f.expr(.i32, .{ .unary = .{ .op = .deref, .value = try f.read(r) } });
+                if (case == .conflict) return deref;
+                _ = try f.bind(.i32, false, false, deref);
+                try f.assign(x);
+                return f.read(x);
+            },
+            .speed => {
+                const x = try f.bind(.i32, true, false, try f.literal(4));
+                for (0..count) |_| try f.assign(x);
+                return f.read(x);
+            },
+        }
+    }
+};
+
+fn fixture(a: A, ts: ty.Types, case: Case, count: usize) !Body {
+    var f: Fixture = .{ .a = a };
+    const tail = try f.tail(ts, case, count);
+    const root = try f.expr(.i32, .{ .block = .{ .stmts = .{ .len = @intCast(f.stmts.items.len) }, .tail = .of(tail), .is_unsafe = false, .labelled = false } });
+    const n = f.nodes.items.len;
+    const m = f.pats.items.len;
+    const origins = try a.alloc(hir.Origin, n);
+    const res = try fill(a, typed.Resolution, n, .builtin);
+    for (f.nodes.items, origins, res, 0..) |node, *o, *r, i| {
+        o.* = origin(i);
+        if (node == .local) r.* = .{ .local = node.local };
+    }
+    const pats = try a.alloc(hir.Origin, m);
+    for (pats, 0..) |*o, i| o.* = origin(i);
+    return .{
+        .h = .{
+            .owner = .fromRaw(0),
+            .exprs = f.nodes.items,
+            .expr_origins = origins,
+            .pats = f.pats.items,
+            .pat_origins = pats,
+            .ty_nodes = &.{},
+            .locals = f.locals.items,
+            .arms = &.{},
+            .stmts = f.stmts.items,
+            .field_inits = &.{},
+            .field_pats = &.{},
+            .extra = &.{},
+            .params = f.params.items,
+            .value = root,
+        },
+        .types = .{
+            .expr_ty = f.expr_ty.items,
+            .adjust_at = try fill(a, u32, n + 1, 0),
+            .adjusts = &.{},
+            .resolution = res,
+            .pat_ty = f.local_ty.items,
+            .pat_derefs = try fill(a, []const ty.Ty, m, &.{}),
+            .pat_resolution = try fill(a, typed.Resolution, m, .builtin),
+            .pat_mode = try fill(a, typed.BindingMode, m, .move),
+            .ty_nodes = &.{},
+            .local_ty = f.local_ty.items,
+            .closures = &.{},
+            .annotations = &.{},
+            .faults = &.{},
+        },
+    };
+}
+
+fn types(a: A) !ty.Types {
+    const global = try a.create(ty.Global);
+    try global.init(a);
+    return .{ .global = global };
+}
+
+test "rust.flow typed bodies agree with rustc diagnostics and results" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ts = try types(a);
+    const cases = [_]struct { Case, []const u8, u16, u128 }{
+        .{ .add, "fn f()->i32{4+3}", 0, 7 },
+        .{ .branch, "fn f()->i32{if false {1}else{2}}", 0, 2 },
+        .{ .binding, "fn f()->i32{let x=4;x}", 0, 4 },
+        .{ .uninitialized, "fn f()->i32{let x:i32;x}", 381, 0 },
+        .{ .immutable, "fn f()->i32{let x=4;x=7;x}", 384, 0 },
+        .{ .moved, "fn f(x:&mut i32)->i32{let a=x;let b=x;0}", 382, 0 },
+        .{ .conflict, "fn f()->i32{let mut x=4;let r=&x;x=7;*r}", 506, 0 },
+        .{ .nll, "fn f()->i32{let mut x=4;let r=&x;let y=*r;x=7;x}", 0, 7 },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("source: {s}\n", .{case[1]});
+        const b = try fixture(a, ts, case[0], 0);
+        const out = try flow.run(a, ts, &b.h, &b.types, .i32, .rust2024, true);
+        switch (out) {
+            .body => |body| {
+                try t.expectEqual(0, case[2]);
+                try t.expectEqual(.lowered, body.phase);
+                try t.expectEqual(case[3], try eval(a, ts, &body, &.{}));
+            },
+            .fault => |fault| {
+                try t.expect(case[2] != 0);
+                try t.expectEqual(case[2], @backingInt(fault.code));
+            },
+        }
+    }
+}
+
+fn iteration(arena: *std.heap.ArenaAllocator, ts: ty.Types, b: *const Body) !usize {
+    defer _ = arena.reset(.retain_capacity);
+    const out = try flow.run(arena.allocator(), ts, &b.h, &b.types, .i32, .rust2024, true);
+    if (out != .body) return error.UnexpectedFlowFault;
+    std.mem.doNotOptimizeAway(out.body.statements.ptr);
+    return out.body.statements.len;
+}
+
+test "rust.flow.speed straight line scaling" {
+    var input = std.heap.ArenaAllocator.init(t.allocator);
+    defer input.deinit();
+    var work = std.heap.ArenaAllocator.init(t.allocator);
+    defer work.deinit();
+    const a = input.allocator();
+    const ts = try types(a);
+    for ([_]usize{ 100, 1000 }) |n| {
+        const b = try fixture(a, ts, .speed, n);
+        const size = try iteration(&work, ts, &b);
+        try t.expect(size >= n);
+        if (@import("builtin").mode != .fast) continue;
+        const clock = std.Io.Clock.awake;
+        const start = clock.now(t.io);
+        var reps: usize = 0;
+        const elapsed = while (true) {
+            for (0..16) |_| try t.expectEqual(size, try iteration(&work, ts, &b));
+            reps += 16;
+            const ns = start.durationTo(clock.now(t.io)).nanoseconds;
+            if (ns >= 500 * std.time.ns_per_ms) break ns;
+        };
+        const rate = @as(f64, @floatFromInt(reps)) * 1000 / @as(f64, @floatFromInt(elapsed));
+        const bytes = "fn f()->i32{let mut x=4;x}".len + "x=7;".len * n;
+        const nodes = b.types.expr_ty.len + b.types.pat_ty.len;
+        std.debug.print("rust.flow warm 1 core {d} typed nodes/body {d} bodies {d:.3} M nodes/s {d:.2} source MB/s\n", .{ nodes, reps, rate * @as(f64, @floatFromInt(nodes)), rate * @as(f64, @floatFromInt(bytes)) });
+    }
+}

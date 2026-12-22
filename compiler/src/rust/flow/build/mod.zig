@@ -1,0 +1,429 @@
+const std = @import("std");
+const g = @import("../graph.zig");
+const hir = @import("../../body/hir.zig");
+const typed = @import("../../body/typed.zig");
+const ty = @import("../../types/ty.zig");
+const ids = @import("../../ids.zig");
+const pattern = @import("pattern.zig");
+const math = @import("math.zig");
+const O = hir.Origin;
+const T = ty.Ty;
+const E = hir.Expr;
+const P = g.Place;
+const A = std.mem.Allocator;
+const List = std.ArrayList;
+const Label = struct { exit: g.Block, head: ?g.Block, dest: P, mark: usize };
+const unit: g.Operand = .{ .constant = .{ .ty = .unit, .value = .zero_sized } };
+const Builder = struct {
+    a: A,
+    h: *const hir.Body,
+    t: *const typed.Typed,
+    ts: ty.Types,
+    overflow: bool,
+    edition: ids.Edition,
+    map: []?g.Local,
+    labels: []?Label,
+    locals: List(g.LocalInfo) = .empty,
+    blocks: List(g.BlockInfo) = .empty,
+    statements: List(g.Statement) = .empty,
+    origins: List(O) = .empty,
+    projections: List(g.Projection) = .empty,
+    operands: List(g.Operand) = .empty,
+    targets: List(g.Target) = .empty,
+    active: List(g.Local) = .empty,
+    current: g.Block = .entry,
+    first: u32 = 0,
+    depth: u32 = 0,
+    region: u32 = 0,
+    pub fn block(s: *Builder) !g.Block {
+        const id = std.math.cast(u32, s.blocks.items.len) orelse return error.TooManyBlocks;
+        try s.blocks.append(s.a, undefined);
+        return @fromBackingInt(id);
+    }
+    pub fn start(s: *Builder, b: g.Block) void {
+        s.current = b;
+        s.first = @intCast(s.statements.items.len);
+    }
+    pub fn finish(s: *Builder, term: g.Terminator, o: O) void {
+        s.blocks.items[@backingInt(s.current)] = .{
+            .statements = .{ .start = s.first, .len = @intCast(s.statements.items.len - s.first) },
+            .terminator = term,
+            .origin = o,
+        };
+    }
+    pub fn branch(s: *Builder, value: g.Operand, t: T, bits: u128, yes: g.Block, no: g.Block, o: O) !void {
+        const i = std.math.cast(u32, s.targets.items.len) orelse return error.TooManyTargets;
+        try s.targets.append(s.a, .{ .value = bits, .block = yes });
+        s.finish(.{ .switch_int = .{ .value = value, .ty = t, .targets = .{ .start = i, .len = 1 }, .otherwise = no } }, o);
+    }
+    pub fn assertion(s: *Builder, cond: g.Operand, expected: bool, msg: g.Terminator.Assert, o: O) !void {
+        const next = try s.block();
+        s.finish(.{ .assert = .{ .cond = cond, .expected = expected, .message = msg, .target = next, .unwind = .resume_ } }, o);
+        s.start(next);
+    }
+    pub fn temp(s: *Builder, t: T, o: O) !P {
+        const l = try s.local(t, true, .empty, o);
+        try s.live(l, o);
+        return .of(l);
+    }
+    pub fn assign(s: *Builder, dest: P, value: g.Rvalue, o: O) !void {
+        try s.emit(.{ .assign = .{ .place = dest, .value = value } }, o);
+    }
+    pub fn project(s: *Builder, p: P, step: g.Projection) !P {
+        const old = s.projections.items.len;
+        const count = std.math.add(u32, p.path.len, 1) catch return error.TooManyProjections;
+        const extend = p.path.len != 0 and old - p.path.len == p.path.start;
+        const at = if (extend) p.path.start else old;
+        if (at > std.math.maxInt(u32) - count) return error.TooManyProjections;
+        try s.projections.ensureUnusedCapacity(s.a, if (extend) 1 else count);
+        if (!extend) s.projections.appendSliceAssumeCapacity(s.projections.items[p.path.start..][0..p.path.len]);
+        s.projections.appendAssumeCapacity(step);
+        return .{ .local = p.local, .path = .{ .start = @intCast(at), .len = count } };
+    }
+    pub fn integer(s: *Builder, t: T, bits: u128) !g.Operand {
+        const k = try s.ts.make(.{ .ct_int = .{ .ty = t, .w0 = @truncate(bits), .w1 = @truncate(bits >> 32), .w2 = @truncate(bits >> 64), .w3 = @truncate(bits >> 96) } });
+        return .{ .constant = .{ .ty = t, .value = .{ .term = k } } };
+    }
+    pub fn emit(s: *Builder, stmt: g.Statement, o: O) !void {
+        if (s.statements.items.len >= std.math.maxInt(u32)) return error.TooManyStatements;
+        try s.statements.append(s.a, stmt);
+        try s.origins.append(s.a, o);
+    }
+    pub fn live(s: *Builder, l: g.Local, o: O) !void {
+        try s.emit(.{ .storage_live = l }, o);
+        try s.active.append(s.a, l);
+    }
+    pub fn deaths(s: *Builder, mark: usize, o: O) !void {
+        var i = s.active.items.len;
+        while (i > mark) {
+            i -= 1;
+            try s.emit(.{ .storage_dead = s.active.items[i] }, o);
+        }
+    }
+    pub fn end(s: *Builder, mark: usize, o: O) !void {
+        try s.deaths(mark, o);
+        s.active.items.len = mark;
+    }
+    pub fn local(s: *Builder, t: T, mut: bool, name: ids.Symbol, o: O) !g.Local {
+        _ = try s.copyable(t, 0);
+        const id = std.math.cast(u32, s.locals.items.len) orelse return error.TooManyLocals;
+        try s.locals.append(s.a, .{ .ty = t, .mutable = mut, .name = name, .origin = o });
+        return @fromBackingInt(id);
+    }
+    fn place(s: *Builder, e: E) anyerror!P {
+        if (s.depth >= 256) return error.GapPlaceDepth;
+        s.depth += 1;
+        defer s.depth -= 1;
+        if (s.adjustments(e).len != 0) return error.GapAdjustedPlace;
+        const i = @backingInt(e);
+        const o = s.h.expr_origins[i];
+        const r = s.t.resolution[i];
+        switch (s.h.exprs[i]) {
+            .local => |l| return P.of(s.map[@backingInt(l)] orelse return error.UnboundLocal),
+            .path => {
+                if (r != .local) return error.GapItemPlace;
+                return P.of(s.map[@backingInt(r.local)] orelse return error.UnboundLocal);
+            },
+            .unary => |u| {
+                if (u.op != .deref or r != .builtin) return error.GapDerefPlace;
+                const tag = s.ts.tag(s.result(u.value));
+                if (tag != .ref and tag != .ptr) return error.GapDerefType;
+                return s.project(try s.place(u.value), .deref);
+            },
+            .field => |f| {
+                if (r != .field) return error.GapUnresolvedField;
+                return s.project(try s.place(f.value), .{ .field = .{ .index = r.field, .ty = s.result(e) } });
+            },
+            .index => |x| {
+                if (r != .builtin) return error.GapOverloadedIndex;
+                const base = s.ts.get(s.result(x.value));
+                if (base != .array) return error.GapNonArrayIndex;
+                if (s.result(x.index) != T.usize) return error.GapIndexType;
+                const root = try s.place(x.value);
+                const index = try s.temp(.usize, o);
+                try s.into(x.index, index);
+                const len: g.Operand = .{ .constant = .{ .ty = .usize, .value = .{ .term = base.array.len } } };
+                const at: g.Operand = .{ .copy = index };
+                const valid = try s.temp(.bool, o);
+                try s.assign(valid, .{ .binary = .{ .op = .lt, .lhs = at, .rhs = len } }, o);
+                try s.assertion(.{ .copy = valid }, true, .{ .bounds = .{ .index = at, .len = len } }, o);
+                return s.project(root, .{ .index = index.local });
+            },
+            .lit, .binary, .assign, .assign_op, .assign_pat, .borrow, .cast, .call, .method, .if_, .let_, .match, .loop, .block, .const_block, .break_, .continue_, .return_, .become_, .yield_, .closure, .tuple, .array, .repeat, .struct_, .offset_of, .format, .asm_, .use_temp, .err => return error.GapTemporaryPlace,
+        }
+    }
+
+    pub fn bind(s: *Builder, p: hir.Pat, v: ?g.Operand, o: O) anyerror!void {
+        const i = @backingInt(p);
+        if (s.t.pat_derefs[i].len != 0) return error.GapPatternDeref;
+        switch (s.h.pats[i]) {
+            .wild => {},
+            .bind => |b| {
+                if (b.sub != .none) return error.GapNestedBinding;
+                if (s.t.pat_mode[i] != .move) return error.GapRefBinding;
+                const at = @backingInt(b.local);
+                if (s.map[at] != null) return error.DuplicateBinding;
+                const info = s.h.locals[at];
+                const l = try s.local(s.t.local_ty[at], b.mode.is_mut, info.name, info.origin);
+                s.map[at] = l;
+                try s.live(l, o);
+                if (v) |value| try s.assign(P.of(l), .{ .use = value }, o);
+            },
+            .rest, .never, .path, .value, .range, .ref, .deref, .box, .tuple, .slice, .tuple_struct, .struct_, .or_, .guard, .err => return error.GapDestructuringBinding,
+        }
+    }
+    fn copyable(s: *Builder, t: T, depth: u32) anyerror!bool {
+        if (depth > 64) return error.GapTypeDepth;
+        switch (s.ts.get(t)) {
+            .prim, .ptr, .fn_def, .fn_ptr => return true,
+            .ref => |r| return r.mutability == .not,
+            .tuple => |v| {
+                for (s.ts.items(v.elems)) |item| if (!try s.copyable(item.term(), depth + 1)) return error.GapAggregateMove;
+                return true;
+            },
+            .array => |v| return s.copyable(v.elem, depth + 1),
+            else => return error.GapCopyAndDropQuery,
+        }
+    }
+    fn literal(s: *Builder, t: T, v: hir.Lit) !g.Operand {
+        return s.integer(t, switch (v) {
+            .bool => |x| @intFromBool(x),
+            .char => |x| x,
+            .byte => |x| x,
+            .int => |x| x.value,
+            .float => return error.GapFloatLiteral,
+            inline .str, .byte_str, .c_str => |x, k| return .{ .constant = .{ .ty = t, .value = .{ .bytes = .{ .text = x, .kind = @field(@FieldType(@FieldType(@FieldType(g.Constant, "value"), "bytes"), "kind"), @tagName(k)) } } } },
+        });
+    }
+    fn adjustments(s: *Builder, e: E) []const typed.Adjust {
+        const i = @backingInt(e);
+        return s.t.adjusts[s.t.adjust_at[i]..s.t.adjust_at[i + 1]];
+    }
+    fn result(s: *Builder, e: E) T {
+        const adj = s.adjustments(e);
+        return if (adj.len == 0) s.t.expr_ty[@backingInt(e)] else adj[adj.len - 1].target;
+    }
+    fn read(s: *Builder, t: T, p: P) !g.Operand {
+        return if (try s.copyable(t, 0)) .{ .copy = p } else .{ .move = p };
+    }
+    pub fn operand(s: *Builder, e: E) anyerror!g.Operand {
+        const i = @backingInt(e);
+        const t = s.result(e);
+        if (s.adjustments(e).len == 0) {
+            if (s.h.exprs[i] == .lit) return s.literal(t, s.h.exprs[i].lit);
+            if (s.ts.tag(t) == .fn_def and s.h.exprs[i] == .path and s.t.resolution[i] == .item) return .{ .constant = .{ .ty = t, .value = .zero_sized } };
+        }
+        const d = try s.temp(t, s.h.expr_origins[i]);
+        try s.into(e, d);
+        return s.read(t, d);
+    }
+    fn fields(s: *Builder, r: hir.Range(E)) !g.Range {
+        const at = std.math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
+        _ = try s.operands.addManyAsSlice(s.a, r.len);
+        for (s.h.list(r), at..) |e, i| {
+            const v = try s.operand(e);
+            s.operands.items[i] = v;
+        }
+        return .{ .start = at, .len = r.len };
+    }
+    fn optional(s: *Builder, e: hir.Opt(E), d: P, o: O) anyerror!void {
+        if (e.unwrap()) |v| return s.into(v, d);
+        try s.assign(d, .{ .use = unit }, o);
+    }
+    fn discard(s: *Builder, e: E) anyerror!void {
+        const mark = s.active.items.len;
+        const o = s.h.expr_origins[@backingInt(e)];
+        try s.into(e, try s.temp(s.result(e), o));
+        try s.end(mark, o);
+    }
+    pub fn into(s: *Builder, e: E, d: P) anyerror!void {
+        if (s.depth >= 256) return error.GapExpressionDepth;
+        s.depth += 1;
+        defer s.depth -= 1;
+        const i = @backingInt(e);
+        const o = s.h.expr_origins[i];
+        const t = s.t.expr_ty[i];
+        const r = s.t.resolution[i];
+        const mark = s.active.items.len;
+        const adj = s.adjustments(e);
+        if (adj.len != 0 and !(adj.len == 1 and adj[0].kind == .never_to_any)) return error.GapAdjustment;
+        switch (s.h.exprs[i]) {
+            .lit => |v| try s.assign(d, .{ .use = try s.literal(t, v) }, o),
+            .path, .local, .field, .index => {
+                if (r == .const_param) return s.assign(d, .{ .use = .{ .constant = .{ .ty = t, .value = .{ .term = r.const_param } } } }, o);
+                if (r == .item and s.ts.tag(t) == .fn_def) return s.assign(d, .{ .use = .{ .constant = .{ .ty = t, .value = .zero_sized } } }, o);
+                try s.assign(d, .{ .use = try s.read(t, try s.place(e)) }, o);
+            },
+            .const_block => |def| try s.assign(d, .{ .use = .{ .constant = .{ .ty = t, .value = .{ .item = .{ .def = def, .args = .no_args } } } } }, o),
+            .borrow => |b| {
+                const p = try s.place(b.value);
+                if (b.raw) return s.assign(d, .{ .raw_ref = .{ .mutability = b.mutability, .place = p } }, o);
+                s.region += 1;
+                try s.assign(d, .{ .ref = .{ .kind = if (b.mutability == .mut) .mutable else .shared, .place = p, .region = @fromBackingInt(s.region) } }, o);
+            },
+            .unary => |u| {
+                if (r != .builtin) return error.GapOverloadedUnary;
+                switch (u.op) {
+                    .deref => try s.assign(d, .{ .use = try s.read(t, try s.place(e)) }, o),
+                    .neg => {
+                        const n = s.h.exprs[@backingInt(u.value)];
+                        if (n == .lit and n.lit == .int) return s.assign(d, .{ .use = try s.integer(t, 0 -% n.lit.int.value) }, o);
+                        try math.neg(s, o, d, t, try s.operand(u.value));
+                    },
+                    .not => try s.assign(d, .{ .unary = .{ .op = .not, .value = try s.operand(u.value) } }, o),
+                }
+            },
+            .binary => |b| {
+                if (r != .builtin) return error.GapOverloadedBinary;
+                const lhs = try s.operand(b.lhs);
+                if (b.op == .and_ or b.op == .or_) {
+                    const rhs = try s.block();
+                    const join = try s.block();
+                    try s.assign(d, .{ .use = lhs }, o);
+                    try s.branch(lhs, .bool, @intFromBool(b.op == .and_), rhs, join, o);
+                    s.start(rhs);
+                    const before = s.active.items.len;
+                    try s.into(b.rhs, d);
+                    try s.end(before, o);
+                    s.finish(.{ .goto = join }, o);
+                    s.start(join);
+                } else try math.binary(s, o, d, b.op, s.result(b.lhs), lhs, try s.operand(b.rhs));
+            },
+            .assign => |v| {
+                const rhs = try s.operand(v.rhs);
+                try s.assign(try s.place(v.lhs), .{ .use = rhs }, o);
+                try s.assign(d, .{ .use = unit }, o);
+            },
+            .assign_op => |v| {
+                if (r != .builtin) return error.GapOverloadedAssignment;
+                const rhs = try s.operand(v.rhs);
+                const p = try s.place(v.lhs);
+                try math.binary(s, o, p, v.op, s.result(v.lhs), .{ .copy = p }, rhs);
+                try s.assign(d, .{ .use = unit }, o);
+            },
+            .call => |v| {
+                if (s.ts.tag(s.result(v.callee)) != .fn_def) return error.GapIndirectCall;
+                const callee = try s.operand(v.callee);
+                const args = try s.fields(v.args);
+                const next = try s.block();
+                s.finish(.{ .call = .{ .callee = callee, .args = args, .dest = d, .target = if (t == T.never) null else next, .unwind = .resume_ } }, o);
+                s.start(next);
+            },
+            .array, .tuple => |v| {
+                if (t == T.unit) return s.assign(d, .{ .use = unit }, o);
+                const kind: g.Aggregate = if (s.ts.tag(t) == .array) .{ .array = s.ts.get(t).array.elem } else .tuple;
+                try s.assign(d, .{ .aggregate = .{ .kind = kind, .fields = try s.fields(v) } }, o);
+            },
+            .match => try pattern.match(s, e, d),
+            .if_ => |v| {
+                const yes = try s.block();
+                const no = try s.block();
+                const join = try s.block();
+                try pattern.condition(s, v.cond, yes, no);
+                s.start(yes);
+                try s.into(v.then, d);
+                try s.end(mark, o);
+                s.finish(.{ .goto = join }, o);
+                s.start(no);
+                try s.optional(v.else_, d, o);
+                try s.end(mark, o);
+                s.finish(.{ .goto = join }, o);
+                s.start(join);
+            },
+            .block => |v| {
+                const exit = if (v.labelled) try s.block() else null;
+                if (exit) |x| s.labels[i] = .{ .exit = x, .head = null, .dest = d, .mark = mark };
+                for (s.h.list(v.stmts)) |st| switch (st) {
+                    .expr => |x| try s.discard(x.value),
+                    .item => {},
+                    .let => |l| {
+                        const at = s.h.pat_origins[@backingInt(l.pat)];
+                        if (l.else_.unwrap()) |other| try pattern.letElse(s, l.pat, l.init.unwrap() orelse return error.MissingInitializer, other, at) else try s.bind(l.pat, if (l.init.unwrap()) |init| try s.operand(init) else null, at);
+                    },
+                };
+                const tail = s.active.items.len;
+                try s.optional(v.tail, d, o);
+                if (s.edition == .rust2024 or s.edition == .blaze) try s.end(tail, o);
+                try s.end(mark, o);
+                if (exit) |x| {
+                    s.finish(.{ .goto = x }, o);
+                    s.start(x);
+                    s.labels[i] = null;
+                }
+            },
+            .loop => |v| {
+                const head = try s.block();
+                const exit = try s.block();
+                s.labels[i] = .{ .head = head, .exit = exit, .dest = d, .mark = mark };
+                s.finish(.{ .goto = head }, o);
+                s.start(head);
+                try s.discard(v.body);
+                s.finish(.{ .goto = head }, o);
+                s.start(exit);
+                s.labels[i] = null;
+            },
+            .break_ => |v| {
+                const l = s.labels[@backingInt(v.label)] orelse return error.InvalidBreak;
+                try s.optional(v.value, l.dest, o);
+                try s.deaths(l.mark, o);
+                s.finish(.{ .goto = l.exit }, o);
+                s.start(try s.block());
+            },
+            .continue_ => |v| {
+                const l = s.labels[@backingInt(v)] orelse return error.InvalidContinue;
+                try s.deaths(l.mark, o);
+                s.finish(.{ .goto = l.head orelse return error.InvalidContinue }, o);
+                s.start(try s.block());
+            },
+            .return_ => |v| {
+                try s.optional(v, .of(.ret), o);
+                try s.deaths(0, o);
+                s.finish(.return_, o);
+                s.start(try s.block());
+            },
+            .closure => return error.GapClosure,
+            .yield_ => return error.GapCoroutine,
+            .cast => return error.GapCast,
+            .method => return error.GapMethod,
+            .struct_ => return error.GapStruct,
+            .let_ => return error.GapLetChain,
+            .repeat => return error.GapRepeat,
+            .assign_pat => return error.GapAssignmentPattern,
+            .become_ => return error.GapTailCall,
+            .asm_ => return error.GapAssembly,
+            .format => return error.GapFormat,
+            .offset_of => return error.GapOffset,
+            .use_temp => return error.GapExtendedLifetime,
+            .err => return error.GapErrorExpression,
+        }
+    }
+};
+pub fn build(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, output: T, edition: ids.Edition, overflow: bool) !g.Body {
+    if (t.faults.len != 0) return error.GapFaultedBody;
+    for (t.annotations) |ann| if (ts.flags(ann.ty).has_region) return error.GapRegionAnnotation;
+    const o = h.expr_origins[@backingInt(h.value)];
+    var s = Builder{ .a = a, .h = h, .ts = ts, .t = t, .overflow = overflow, .edition = edition, .map = try a.alloc(?g.Local, h.locals.len), .labels = try a.alloc(?Label, h.exprs.len) };
+    @memset(s.map, null);
+    @memset(s.labels, null);
+    try s.statements.ensureTotalCapacity(a, h.exprs.len);
+    try s.origins.ensureTotalCapacity(a, h.exprs.len);
+    try s.locals.ensureTotalCapacity(a, 1 + h.locals.len);
+    _ = try s.block();
+    _ = try s.local(output, true, .empty, o);
+    for (h.params) |p| {
+        const i = @backingInt(p);
+        switch (h.pats[i]) {
+            .bind => |b| {
+                if (b.sub != .none or t.pat_mode[i] != .move or t.pat_derefs[i].len != 0) return error.GapParameterPattern;
+                const l = @backingInt(b.local);
+                s.map[l] = try s.local(t.local_ty[l], b.mode.is_mut, h.locals[l].name, h.pat_origins[i]);
+            },
+            .wild => _ = try s.local(t.pat_ty[i], false, .empty, h.pat_origins[i]),
+            else => return error.GapParameterPattern,
+        }
+    }
+    try s.into(h.value, .of(.ret));
+    try s.end(0, o);
+    s.finish(.return_, o);
+    return .{ .phase = .built, .owner = h.owner, .args = @intCast(h.params.len), .locals = s.locals.items, .blocks = s.blocks.items, .statements = s.statements.items, .statement_origins = s.origins.items, .projections = s.projections.items, .operands = s.operands.items, .targets = s.targets.items, .promoted = &.{}, .asms = &.{}, .annotations = &.{} };
+}
