@@ -100,8 +100,8 @@ const Maker = struct {
             if (name.len < 2 or name.len > 3) return if (std.mem.eql(u8, name, "ffr")) null else error.UnknownRegister;
             const n = std.fmt.parseInt(u5, name[1..], 10) catch return error.UnknownRegister;
             return switch (name[0]) {
-                // The platform keeps x18, and x29 and sp hold up the frame.
-                'x', 'w' => if (n == 18 or n == 29 or n == 31) error.UnknownRegister else .{ .file = .gp, .n = n },
+                // The platform keeps x18, LLVM x19, and x29 and sp hold up the frame.
+                'x', 'w' => if (n == 18 or n == 19 or n == 29 or n == 31) error.UnknownRegister else .{ .file = .gp, .n = n },
                 'v', 'b', 'h', 's', 'd', 'q' => .{ .file = .vector, .n = n },
                 'p' => null,
                 else => error.UnknownRegister,
@@ -114,7 +114,8 @@ const Maker = struct {
             return if (n > 15) null else .{ .file = .vector, .n = n };
         };
         const r = x86.general(name) orelse return error.UnknownRegister;
-        return if (r.n == 4) error.UnknownRegister else .{ .file = .gp, .n = r.n };
+        // Rust reserves rbx, rsp and rbp.
+        return if (r.n >= 3 and r.n <= 5) error.UnknownRegister else .{ .file = .gp, .n = r.n };
     }
 
     fn choices(m: *const Maker, class: []const u8) Error!struct { File, []const u5 } {
@@ -137,7 +138,8 @@ const Maker = struct {
         for ([_]?Slot{ op.in, op.out }) |slot| {
             const n = (slot orelse continue).size;
             const byte = !m.arm and p.file == .gp and if (op.explicit) x86.general(op.name).?.size == 1 else std.mem.eql(u8, op.name, "reg_byte");
-            const ok = if (p.file == .vector) n <= 16 and (m.arm or n >= 4) else if (m.arm) n <= 8 else if (byte) n == 1 else n >= 2 and n <= 8;
+            const whole = n == 1 or n == 2 or n == 4 or n == 8 or n == 16;
+            const ok = whole and if (p.file == .vector) n <= 16 and (m.arm or n >= 4) else if (m.arm) n <= 8 else if (byte) n == 1 else n >= 2 and n <= 8;
             if (!ok) return error.RegisterOperand;
         }
     }
@@ -428,8 +430,8 @@ test "codegen.inline_asm the registers and the frame of a block" {
         }, .same = "sub sp,sp,#32; str x20,[sp,#8]; str x30,[sp,#16]; str d8,[sp,#24]; ldr x20,[x0,#8]; ldr w0,[x0]; svc #0; ldr x20,[sp,#8]; ldr x30,[sp,#16]; ldr d8,[sp,#24]; add sp,sp,#32; ret" },
         .{ .target = .sysv, .block = .{
             .template = &.{.{ .text = "cpuid" }},
-            .operands = &.{ .{ .reg = .{ .name = "eax", .explicit = true, .written = true, .in = .{ .offset = 0, .size = 4 }, .out = .{ .offset = 0, .size = 4 } } }, .{ .reg = .{ .name = "ecx", .explicit = true, .written = true, .late = true } }, .{ .reg = .{ .name = "ebx", .explicit = true, .written = true, .late = true } } },
-        }, .same = "sub rsp,24; mov [rsp+8],rbx; mov [rsp],rsi; mov eax,[rdi]; cpuid; mov r11,[rsp]; mov [r11],eax; mov rbx,[rsp+8]; add rsp,24; ret" },
+            .operands = &.{ .{ .reg = .{ .name = "eax", .explicit = true, .written = true, .in = .{ .offset = 0, .size = 4 }, .out = .{ .offset = 0, .size = 4 } } }, .{ .reg = .{ .name = "ecx", .explicit = true, .written = true, .late = true } }, .{ .reg = .{ .name = "r12", .explicit = true, .written = true, .late = true } } },
+        }, .same = "sub rsp,24; mov [rsp+8],r12; mov [rsp],rsi; mov eax,[rdi]; cpuid; mov r11,[rsp]; mov [r11],eax; mov r12,[rsp+8]; add rsp,24; ret" },
         // Windows keeps rdi and xmm6.
         .{ .target = .win64, .block = .{ .template = &.{.{ .text = "nop" }}, .operands = &.{}, .abis = &.{"sysv64"} }, .same = "sub rsp,200; mov [rsp+8],rsi; mov [rsp+16],rdi; " ++
             "movups [rsp+32],xmm6; movups [rsp+48],xmm7; movups [rsp+64],xmm8; movups [rsp+80],xmm9; movups [rsp+96],xmm10; movups [rsp+112],xmm11; movups [rsp+128],xmm12; movups [rsp+144],xmm13; movups [rsp+160],xmm14; movups [rsp+176],xmm15; nop; " ++

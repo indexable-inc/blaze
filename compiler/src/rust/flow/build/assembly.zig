@@ -18,12 +18,12 @@ pub fn emit(s: anytype, x: *const hir.Asm, d: g.Place, o: @TypeOf(s.h.expr_origi
     for (x.operands, ops) |op, *out| switch (op) {
         .in => |v| {
             const t = s.result(v.value);
-            out.* = .{ .reg = .{ .reg = v.reg, .late = false, .input = @intCast(args.items.len), .output = null } };
+            out.* = .{ .reg = .{ .reg = v.reg, .written = false, .late = false, .input = @intCast(args.items.len), .output = null } };
             try args.append(s.a, try s.operand(v.value));
             try params.append(s.a, .of(.ty, t));
         },
         .out => |v| {
-            out.* = .{ .reg = .{ .reg = v.reg, .late = v.late, .input = null, .output = null } };
+            out.* = .{ .reg = .{ .reg = v.reg, .written = true, .late = v.late, .input = null, .output = null } };
             const p = v.place.unwrap() orelse continue;
             out.reg.output = @intCast(places.items.len);
             try places.append(s.a, try s.place(p));
@@ -31,7 +31,7 @@ pub fn emit(s: anytype, x: *const hir.Asm, d: g.Place, o: @TypeOf(s.h.expr_origi
         },
         .in_out => |v| {
             const t = s.result(v.value);
-            out.* = .{ .reg = .{ .reg = v.reg, .late = v.late, .input = @intCast(args.items.len), .output = null } };
+            out.* = .{ .reg = .{ .reg = v.reg, .written = true, .late = v.late, .input = @intCast(args.items.len), .output = null } };
             const to = v.place.unwrap();
             // One place that is read and written is looked up once.
             const same: ?g.Place = if (to != null and to.? == v.value) try s.place(v.value) else null;
@@ -42,7 +42,7 @@ pub fn emit(s: anytype, x: *const hir.Asm, d: g.Place, o: @TypeOf(s.h.expr_origi
             try places.append(s.a, same orelse try s.place(p));
             try fields.append(s.a, .of(.ty, s.result(p)));
         },
-        .const_ => |def| out.* = .{ .const_ = .{ .def = def, .args = s.facts.generics } },
+        .const_ => |def| out.* = .{ .const_ = s.facts.assembly.get(def) orelse return error.InvalidConstant },
         .sym => |p| out.* = .{ .sym = p.base.res.def },
         .label => |e| {
             out.* = .{ .label = @intCast(labels.items.len) };

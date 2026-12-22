@@ -182,8 +182,8 @@ pub const Asm = struct {
     const written = @import("../names/builtin/asm.zig");
     pub const Operand = union(enum) {
         /// `input` counts the arguments, `output` the fields of the result. An output may be thrown away.
-        reg: struct { reg: written.Reg, late: bool, input: ?u32, output: ?u32 },
-        const_: struct { def: Def, args: ty.List },
+        reg: struct { reg: written.Reg, written: bool, late: bool, input: ?u32, output: ?u32 },
+        const_: union(enum) { item: struct { def: Def, args: ty.List }, term: ty.Term },
         /// A function or a static.
         sym: Def,
         /// Counts the labels.
