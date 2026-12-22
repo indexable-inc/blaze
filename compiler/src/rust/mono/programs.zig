@@ -487,6 +487,50 @@ pub const all = [_]Program{
     \\    ((out ^ out >> 8 ^ out >> 16 ^ out >> 24) & 255) as i32
     \\}
     },
+    .{ .name = "carriers", .body =
+    \\// The pointer types differ, and Rust promises that each pair is called alike.
+    \\#[repr(transparent)] #[derive(Clone, Copy)] struct In<T>(T);
+    \\#[repr(transparent)] #[derive(Clone, Copy)] struct Out<T>((), In<In<T>>);
+    \\#[repr(u32)] #[derive(Clone, Copy)] enum Kind { One = 1, Many = 0x90000000 }
+    \\fn new<T>(x: T) -> Out<T> { Out((), In(In(x))) }
+    \\fn small(a: Out<i8>, b: Out<i32>, c: Out<bool>) -> Out<i8> { new(a.1.0.0 ^ b.1.0.0 as i8 ^ c.1.0.0 as i8) }
+    \\fn float(a: Out<f32>, b: Out<f64>) -> Out<f64> { new(a.1.0.0 as f64 * b.1.0.0) }
+    \\fn text(a: Out<&'static str>, b: Out<u128>) -> Out<&'static str> { new(&a.1.0.0[b.1.0.0 as usize..]) }
+    \\fn wide(a: Out<u128>) -> Out<u128> { new(a.1.0.0 >> 60) }
+    \\fn boxed(a: Option<Box<u32>>, b: Option<core::ptr::NonNull<u32>>) -> Option<Box<u32>> { a.map(|x| Box::new(*x ^ unsafe { *b.unwrap().as_ptr() })) }
+    \\fn count(a: Option<core::num::NonZeroI32>, b: Out<Option<core::num::NonZeroI32>>) -> Option<core::num::NonZeroI32> { if a.is_none() { b.1.0.0 } else { a } }
+    \\fn kind(a: Out<Kind>) -> Out<Kind> { new(if a.1.0.0 as u32 == 1 { Kind::Many } else { Kind::One }) }
+    \\fn maybe(a: core::mem::MaybeUninit<Out<bool>>, b: core::mem::MaybeUninit<In<u16>>) -> core::mem::MaybeUninit<In<u16>> { if unsafe { a.assume_init() }.1.0.0 { b } else { core::mem::MaybeUninit::new(In(3)) } }
+    \\fn row(a: Out<(u32, bool)>, b: core::mem::MaybeUninit<Out<(u8, u64)>>) -> Out<(u32, bool)> { let b = unsafe { b.assume_init() }.1.0.0; new((a.1.0.0.0 ^ b.0 as u32 ^ b.1 as u32, !a.1.0.0.1)) }
+    \\extern "C" fn far(a: Out<usize>, b: Option<Box<u32>>, _: usize, _: usize, _: usize, _: usize, _: usize, _: usize, c: u8, d: Out<core::ptr::NonNull<u32>>) -> Out<usize> { new(a.1.0.0 ^ b.map_or(0, |x| *x as usize) ^ c as usize ^ unsafe { *d.1.0.0.as_ptr() } as usize) }
+    \\fn run() -> i32 {
+    \\    use core::mem::transmute;
+    \\    let mut h = 0u32;
+    \\    let s: fn(i8, i32, bool) -> i8 = unsafe { transmute(small as fn(Out<i8>, Out<i32>, Out<bool>) -> Out<i8>) };
+    \\    h = h.wrapping_mul(31) ^ s(-5, 300, true) as i32 as u32 ^ small(new(100), new(-7), new(false)).1.0.0 as u32;
+    \\    let f: fn(f32, f64) -> f64 = unsafe { transmute(float as fn(Out<f32>, Out<f64>) -> Out<f64>) };
+    \\    h = h.wrapping_mul(31) ^ f(1.5, -8.0) as i32 as u32;
+    \\    let t: fn(&'static str, u128) -> &'static str = unsafe { transmute(text as fn(Out<&'static str>, Out<u128>) -> Out<&'static str>) };
+    \\    h = h.wrapping_mul(31) ^ t("carrier", 4).len() as u32 ^ (t("carrier", 5).as_bytes()[0] as u32) << 8;
+    \\    let w: fn(u128) -> u128 = unsafe { transmute(wide as fn(Out<u128>) -> Out<u128>) };
+    \\    h = h.wrapping_mul(31) ^ w(0x123456789 << 64) as u32;
+    \\    let mut cell = 77u32;
+    \\    let b: fn(Option<Box<u32>>, *mut u32) -> *mut u32 = unsafe { transmute(boxed as fn(Option<Box<u32>>, Option<core::ptr::NonNull<u32>>) -> Option<Box<u32>>) };
+    \\    let p = b(Some(Box::new(5)), &mut cell);
+    \\    h = h.wrapping_mul(31) ^ *unsafe { Box::from_raw(p) } ^ b(None, core::ptr::null_mut()).is_null() as u32;
+    \\    let c: fn(i32, i32) -> i32 = unsafe { transmute(count as fn(Option<core::num::NonZeroI32>, Out<Option<core::num::NonZeroI32>>) -> Option<core::num::NonZeroI32>) };
+    \\    h = h.wrapping_mul(31) ^ (c(0, -9) as i64 >> 1) as u32 ^ c(6, 0) as u32 ^ c(0, 0) as u32;
+    \\    let k: fn(Kind) -> Kind = unsafe { transmute(kind as fn(Out<Kind>) -> Out<Kind>) };
+    \\    h = h.wrapping_mul(31) ^ k(Kind::One) as u32 ^ k(Kind::Many) as u32;
+    \\    let m: fn(bool, u16) -> u16 = unsafe { transmute(maybe as fn(core::mem::MaybeUninit<Out<bool>>, core::mem::MaybeUninit<In<u16>>) -> core::mem::MaybeUninit<In<u16>>) };
+    \\    h = h.wrapping_mul(31) ^ m(true, 65000) as u32 ^ m(false, 1) as u32;
+    \\    let r: fn((u32, bool), (u8, u64)) -> (u32, bool) = unsafe { transmute(row as fn(Out<(u32, bool)>, core::mem::MaybeUninit<Out<(u8, u64)>>) -> Out<(u32, bool)>) };
+    \\    let (r0, r1) = r((70000, false), (9, 1 << 20)); h = h.wrapping_mul(31) ^ r0 ^ (r1 as u32) << 30;
+    \\    let g: extern "C" fn(usize, *mut u32, usize, usize, usize, usize, usize, usize, u8, *mut u32) -> usize = unsafe { transmute(far as extern "C" fn(Out<usize>, Option<Box<u32>>, usize, usize, usize, usize, usize, usize, u8, Out<core::ptr::NonNull<u32>>) -> Out<usize>) };
+    \\    h = h.wrapping_mul(31) ^ g(1 << 20, Box::into_raw(Box::new(900)), 0, 0, 0, 0, 0, 0, 3, &mut cell) as u32;
+    \\    ((h ^ h >> 8 ^ h >> 16 ^ h >> 24) & 255) as i32
+    \\}
+    },
     .{ .name = "c_enums", .body =
     \\#[repr(i32)] #[derive(Clone, Copy)] enum Order { Less = -1, Same, More }
     \\#[repr(u8)] #[derive(Clone, Copy)] enum Small { Low = 3, High = 250 }
