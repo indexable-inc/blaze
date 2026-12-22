@@ -219,12 +219,6 @@ pub const Stored = struct {
         return out;
     }
 
-    /// With its constants.
-    fn drop(s: *const Stored, a: A) void {
-        if (s.passed) s.free(a);
-        for (s.promoted) |x| if (x.passed) x.free(a);
-    }
-
     fn free(s: *const Stored, a: A) void {
         // A stored answer is read by many and changed only here.
         const it: *Stored = @constCast(s);
@@ -330,19 +324,6 @@ fn constant(q: *Worker, d: Def) !bool {
         .trait => (try q.trait(owner)).flags.const_,
         else => false,
     };
-}
-
-/// Frees the graphs that no instance came for. Nobody asks `db` any more.
-pub fn empty(db: *@import("../items/mod.zig").CrateDatabase) void {
-    const passing = db.passing orelse return;
-    if (passing.until == .file) return;
-    for (0..db.memo.rows) |row| {
-        const answer = db.memo.found(.graph, row) orelse continue;
-        const known: *const Graph = @ptrCast(@alignCast(answer.body));
-        if (known.* != .family) continue;
-        known.family.body.drop(passing.a);
-        for (known.family.children) |*child| child.drop(passing.a);
-    }
 }
 
 /// How long the columns are needed.

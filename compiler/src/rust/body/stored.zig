@@ -322,12 +322,6 @@ fn held(db: *CrateDatabase, row: usize) ?*Checked.Kept {
     return if (known.* == .body and known.body.from == null) &known.body else null;
 }
 
-/// Frees the bodies that some reader never came for. Nobody asks `db` any more.
-pub fn empty(db: *CrateDatabase) void {
-    const passing = db.passing orelse return;
-    for (0..db.memo.rows) |row| if (held(db, row)) |kept| kept.free(passing.a);
-}
-
 fn run(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *Solved) anyerror!Checked.Body {
     const home = q.db.crates[d.crate];
     q.whole(d);
