@@ -720,7 +720,7 @@ pub fn Solver(comptime Q: type) type {
             const aliases = &s.table.obligations;
             const mark = aliases.items.len;
             defer aliases.shrinkRetainingCapacity(mark);
-            const out = relate.generalize(s.table, args, aliases) catch |err| return if (err == error.EscapingAliasBinder) null else err;
+            const out = relate.generalize(s.table, args, aliases, .refuse) catch |err| return if (err == error.EscapingAliasBinder) null else err;
             for (aliases.items[mark..]) |o| {
                 const k = s.ts.get(o.alias);
                 if (k != .alias) return null;

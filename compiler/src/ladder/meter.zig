@@ -1,17 +1,10 @@
 //! Instructions retired: unlike time, the same on an idle and on a loaded machine.
 const std = @import("std");
 const os = @import("builtin").os.tag;
+const counters = @import("../store/os_fast.zig").counters;
 
 /// The process counts every thread, so it is right only while nothing else runs.
 pub const Scope = enum { thread, process };
-
-const mac = struct {
-    const cpi = 1;
-    extern "c" fn thread_selfcounts(kind: c_int, out: *[2]u64, size: usize) c_int;
-    /// rusage_info_v4; v4 is the first with instructions.
-    const Usage = extern struct { uuid: [16]u8, before: [29]u64, instructions: u64, cycles: u64, after: [4]u64 };
-    extern "c" fn proc_pid_rusage(pid: c_int, flavor: c_int, out: *Usage) c_int;
-};
 
 /// Null where the system has no counter.
 fn read(scope: Scope) ?u64 {
@@ -19,11 +12,11 @@ fn read(scope: Scope) ?u64 {
     switch (scope) {
         .thread => {
             var out: [2]u64 = undefined;
-            return if (mac.thread_selfcounts(mac.cpi, &out, @sizeOf(@TypeOf(out))) == 0) out[0] else null;
+            return if (counters.thread_selfcounts(counters.cpi, &out, @sizeOf(@TypeOf(out))) == 0) out[0] else null;
         },
         .process => {
-            var out: mac.Usage = undefined;
-            return if (mac.proc_pid_rusage(std.c.getpid(), 4, &out) == 0) out.instructions else null;
+            var out: counters.Usage = undefined;
+            return if (counters.proc_pid_rusage(std.c.getpid(), 4, &out) == 0) out.instructions else null;
         },
     }
 }
