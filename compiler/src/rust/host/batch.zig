@@ -101,7 +101,9 @@ pub fn serve(a: A, registry: []const Registration, packet: S) !S {
         const name = try r.text();
         try base.env.put(a, name, try r.text());
     }
-    const scratch = try a.alloc(u8, 4 << 20);
+    // Not `alloc`, which writes to every page in a safe build.
+    const scratch = (std.heap.page_allocator.rawAlloc(b.most_message, .fromByteUnits(std.heap.page_size_min), @returnAddress()) orelse return error.OutOfMemory)[0..b.most_message];
+    defer std.heap.page_allocator.rawFree(scratch, .fromByteUnits(std.heap.page_size_min), @returnAddress());
     for (0..count) |_| {
         var tmp = std.heap.ArenaAllocator.init(a);
         defer tmp.deinit();
@@ -154,7 +156,7 @@ pub fn serve(a: A, registry: []const Registration, packet: S) !S {
             },
             .failed => |err| if (err == error.MacroNeedsPositions) try out.append(a, @backingInt(Status.positions)) else try refuse(&out, a, s.refused, err),
         }
-        if (out.items.len > 4 << 20) return error.MacroBatchTooLarge;
+        if (out.items.len > b.most_output) return error.MacroBatchTooLarge;
     }
     if (r.rest.len != 0) return error.TrailingBridgeData;
     return out.items;
