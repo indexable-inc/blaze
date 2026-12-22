@@ -120,6 +120,15 @@ fn visit(c: anytype, p: h.Pat, input: T, inherited: Mode, depth: u32) anyerror!v
         .or_ => |r| for (c.b.list(r)) |child| try visit(c, child, t, mode, depth + 1),
         .value => |e| _ = try c.expr(e, t),
         .range => |r| {
+            const value = c.table.shallow(t);
+            switch (@import("ops.zig").class(c.ts, value)) {
+                .signed, .unsigned, .float, .char => {},
+                .bool => return report(c, p, .unordered_range, value, .err),
+                .other => switch (c.ts.tag(value)) {
+                    .infer, .arbitrary_int, .alias, .pattern, .err => {},
+                    else => return report(c, p, .unordered_range, value, .err),
+                },
+            }
             if (r.start.unwrap()) |e| _ = try c.expr(e, t);
             if (r.end.unwrap()) |e| _ = try c.expr(e, t);
         },

@@ -680,6 +680,14 @@ pub fn Context(comptime Q: type) type {
                         _ = try ops.coerce(c, other, second, both.ty);
                         return both.ty;
                     }
+                    // Only `()` can come of the side that is not written.
+                    if (try c.demand(expected)) |target| {
+                        const known = c.table.shallow(target);
+                        if (known != ty.Term.unit and known != ty.Term.never and c.ts.tag(known) != .infer) {
+                            _ = try c.expr(x.then, known);
+                            return c.fault(e, .missing_else, .unit, known);
+                        }
+                    }
                     _ = try c.expr(x.then, .unit);
                     return .unit;
                 },
@@ -735,6 +743,7 @@ pub fn Context(comptime Q: type) type {
                 .continue_ => return .never,
                 .return_ => |x| {
                     if (c.nesting != 0 and c.lambda.scope == null) return error.ReturnFromConst;
+                    if (x == .none and !try types.relate.eq(&c.table, c.output, .unit)) return c.fault(e, .missing_return_value, .unit, c.output);
                     try c.exitValue(e, x, c.output);
                     return .never;
                 },

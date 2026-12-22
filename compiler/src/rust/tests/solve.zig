@@ -389,6 +389,12 @@ test "rust.body coverage of open domains and constants" {
     inline for ([_]struct { []const u8, ?Code }{
         .{ "fn f(x:usize)->u8{match x{0=>1,1..=9=>2,_=>3}}", null },
         .{ "fn f(x:usize)->u8{match x{0=>1,1..=9=>2}}", .non_exhaustive },
+        .{ "fn f(x:&str)->u8{match x{\"a\"..=\"b\"=>1,_=>2}}", .unordered_range },
+        .{ "fn f(x:bool)->u8{match x{false..=true=>1}}", .unordered_range },
+        .{ "fn f(x:bool)->u8{if x{return 1;}}", .missing_else },
+        .{ "fn f(x:bool)->u8{if x{}}", .mismatched_types },
+        .{ "fn f(x:bool){if x{1}}", .mismatched_types },
+        .{ "fn f()->u8{return;}", .missing_return_value },
         .{ "fn f(x:usize)->u8{match x{0..=9=>1,10.. =>2}}", null },
         .{ "fn f(x:usize)->u8{match x{0..=0xffff_ffff_ffff_ffff=>1}}", .non_exhaustive },
         .{ "fn f(x:isize)->u8{match x{..0=>1,0=>2,1.. =>3}}", null },
