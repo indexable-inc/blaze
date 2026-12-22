@@ -208,7 +208,7 @@ pub const whole = [_]Program{
     .{ .name = "private_constructor", .body =
     \\mod half { #[allow(non_camel_case_types)] #[derive(Clone, Copy, Debug)] pub struct h16(u16); pub fn one() -> h16 { h16(1) } }
     \\mod other { #[allow(non_snake_case)] pub fn h16() -> u8 { 7 } }
-    \\mod user { use crate::half::*; use crate::other::*; #[derive(Debug)] pub enum S { F(h16) } pub fn a(h16: h16) -> S { S::F(h16) } pub fn b() -> u8 { h16() } }
+    \\mod user { use super::half::*; use super::other::*; #[derive(Debug)] pub enum S { F(h16) } pub fn a(h16: h16) -> S { S::F(h16) } pub fn b() -> u8 { h16() } }
     \\fn main() { println!("{:?} {}", user::a(half::one()), user::b()); }
     },
     // The integer of an enum is the type that a macro was given.
@@ -224,7 +224,7 @@ pub const whole = [_]Program{
     \\    pub struct A;
     \\    impl P for A { const N: &'static [u8] = "a".as_bytes(); const M: &'static [u8] = b"bc"; }
     \\}
-    \\fn find(p: &[u8]) -> Option<u8> { use crate::props::*; Some(match p { A::N | A::M => 1, _ => return None }) }
+    \\fn find(p: &[u8]) -> Option<u8> { use self::props::*; Some(match p { A::N | A::M => 1, _ => return None }) }
     \\fn main() { println!("{:?} {:?} {:?} {}", find(b"a"), find(b"bc"), find(b"b"), 0x7F as char <= 'z'); }
     },
     .{ .name = "default_const", .body =
