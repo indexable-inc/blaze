@@ -148,6 +148,7 @@ pub fn Context(comptime Q: type) type {
         changes: std.ArrayList(struct { expr: E, adjustment: t.Adjust }) = .empty,
         spans: []Span,
         annotations: std.ArrayList(t.Typed.Annotation) = .empty,
+        closure_results: std.ArrayList(h.TyNode) = .empty,
         /// Goals since the last `calls.solve`; undecided ones move to `waits`.
         pending: std.ArrayList(calls.Goal) = .empty,
         waits: calls.Waits = .{},
@@ -369,6 +370,7 @@ pub fn Context(comptime Q: type) type {
             };
             try c.sizes();
             try c.objects();
+            if (comptime @hasField(@TypeOf(c.q.*), "db")) try @import("../../items/wf.zig").writtenIn(c, try calls.environment(c));
             for (c.changes.items) |*ch| ch.adjustment.target = try c.finish(ch.adjustment.target);
             for (c.pat_derefs) |ds| for (@constCast(ds)) |*v| {
                 v.* = try c.finish(v.*);
