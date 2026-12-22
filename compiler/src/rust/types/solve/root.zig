@@ -93,8 +93,14 @@ pub fn Solver(comptime Q: type) type {
         goal_limit: usize = 8192,
         remaining: usize = 0,
         cycles: usize = 0,
+        closure_reads: usize = 0,
         pub fn init(q: Q, table: *infer.Table, cache: *Cache, env: Term) Self {
             return .{ .ts = table.ts, .q = q, .table = table, .cache = cache, .env = env };
+        }
+        pub fn closure(s: *Self, d: Def) !query.Callable {
+            // Even a global closure id can hide local inference variables.
+            s.closure_reads +%= 1;
+            return s.table.closures.get(d) orelse try s.q.callable(d);
         }
         pub fn require(s: *Self, tr: Def, t: Term) anyerror!Result {
             return s.prove(try s.traitGoal(tr, try s.ts.list(&.{.of(.ty, t)})));
@@ -135,6 +141,7 @@ pub fn Solver(comptime Q: type) type {
                     return if (all and global) yes else ambiguous;
                 }
             }
+            const reads = s.closure_reads;
             const before = s.cycles;
             s.stack[s.depth] = .{ .key = key, .co = co };
             s.depth += 1;
@@ -145,11 +152,12 @@ pub fn Solver(comptime Q: type) type {
                 error.InferenceOverflow, error.FoldOverflow, error.BinderOverflow => overflow(g),
                 else => return err,
             };
-            if (result.status == .yes) {
+            const independent = reads == s.closure_reads;
+            if (independent and result.status == .yes) {
                 // Only the fixed point at the root can publish provisional successes.
                 if (global and (before == s.cycles or s.depth == 1)) s.cache.slot(k).store(k, .monotonic);
             }
-            if (global or result.status != .yes) {
+            if ((global and independent) or result.status != .yes) {
                 if (result.failed) |f| {
                     if (f.isLocal()) result.failed = g;
                 }
