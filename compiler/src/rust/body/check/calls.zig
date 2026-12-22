@@ -191,6 +191,8 @@ pub const Waits = struct {
     restless: std.ArrayList(u32) = .empty,
     /// Position in the table's journal.
     seen: usize = 0,
+    /// Closures left open now have their captures, which writes no variable.
+    closed: bool = false,
     live: usize = 0,
 
     const end = std.math.maxInt(u32);
@@ -238,7 +240,8 @@ pub const Waits = struct {
             var at = head.value;
             while (at != end) : (at = w.links.items[at].next) try w.wake(c.a, w.links.items[at].slot);
         }
-        if (w.seen != before) {
+        if (w.seen != before or w.closed) {
+            w.closed = false;
             for (w.restless.items) |i| try w.wake(c.a, i);
             w.restless.clearRetainingCapacity();
             // Oldest first: with `E: From<F>` in scope, `E: From<?X>` takes F for ?X, but an earlier goal
@@ -639,7 +642,7 @@ pub fn call(c: anytype, e: Expr, x: @FieldType(hir.Node, "call"), expected: ?T) 
             inline .closure, .coroutine_closure => |cl| {
                 const found = try c.lambda.get(cl.def);
                 const m: ty.Mutability = if (found.kind == .fn_mut) .mut else .not;
-                if (found.kind != .fn_once) try borrowCallee(c, e, x.callee, callee, m);
+                if (found.known != .all) try @import("closure.zig").calledLater(c, cl.def, e, x.callee, callee) else if (found.kind != .fn_once) try borrowCallee(c, e, x.callee, callee, m);
                 c.resolution[@backingInt(e)] = .{ .item = .{ .def = cl.def, .args = cl.args } };
                 return arguments(c, e, x.args, found.signature.sig, false, 0, expected);
             },
@@ -664,7 +667,7 @@ pub fn call(c: anytype, e: Expr, x: @FieldType(hir.Node, "call"), expected: ?T) 
     return error.CallDerefDepth;
 }
 
-fn borrowCallee(c: anytype, e: Expr, callee: Expr, t: T, m: ty.Mutability) !void {
+pub fn borrowCallee(c: anytype, e: Expr, callee: Expr, t: T, m: ty.Mutability) !void {
     if (comptime @hasField(@TypeOf(c.*), "changes") and @hasField(@TypeOf(c.q.*), "db")) if (m == .mut) {
         var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try environment(c));
         try @import("operator.zig").mutate(c, &s, e, callee, c.changes.items.len);
