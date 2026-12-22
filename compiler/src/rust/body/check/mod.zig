@@ -294,7 +294,16 @@ pub fn Context(comptime Q: type) type {
             c.stack[c.depth] = e;
             c.depth += 1;
             defer c.depth -= 1;
-            const value = try c.infer(e, expected);
+            // An unbound result is the destination of the whole join.
+            // Binding it to the first arm would prevent function reification.
+            const hint = switch (c.b.exprs[@backingInt(e)]) {
+                .if_, .match => if (expected) |v| switch (c.ts.get(c.table.shallow(v))) {
+                    .infer => |x| if (x.kind == .general) null else expected,
+                    else => expected,
+                } else null,
+                else => expected,
+            };
+            const value = try c.infer(e, hint);
             c.expr_ty[@backingInt(e)] = value;
             return value;
         }

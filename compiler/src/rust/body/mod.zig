@@ -59,6 +59,7 @@ test "rust.body source to erased columns and rustc UI codes" {
         .{ "fn f(a:&[u8;2],b:&[u8;3]){let _: &[&[u8]]=&[a,b];}", null },
         .{ "fn f()->[u8;6]{macro_rules! a{($n:expr)=>{[1;$n*2]}} a!(3)}", null },
         .{ "fn f()->[u8;2]{macro_rules! a{()=>{[1;3]}} a!()}", .mismatched_types },
+        .{ "fn f(x:bool)->u8{let g:_=if x {a}else{b};g()}fn a()->u8{1}fn b()->u8{2}", null },
         .{ "fn f(x:bool)->u8{let g=if x {|n:u8|n} else {|n:u8|n+1};g(5)}", null },
         .{ "fn f(x:u8)->u8{let g=[a,|n:u8|n+1];g[0](x)} fn a(n:u8)->u8{n}", null },
         .{ "fn f(x:u8){let _=[|n:u8|n+x,|n:u8|n];}", .mismatched_types },
@@ -232,6 +233,9 @@ test "rust.body expanded functions use item signatures" {
             \\    fn run(self, args:Args)->Self::Result;
             \\}
             \\macro_rules! inc { ($x:expr) => { $x + 1 } }
+            \\fn choose<T>(x:T)->T{x}
+            \\fn pick(a:bool)->u32 { let g=choose(if a {add}else{twice}); g(5) }
+            \\fn select(a:bool)->u32 { let g=choose(match a {true=>add,false=>twice}); g(5) }
             \\fn add(x:u32)->u32 { inc!(x) }
             \\fn twice(x:u32)->u32 { add(add(x)) }
             \\struct Pair { x:u32, y:u32 }
@@ -332,5 +336,5 @@ test "rust.body expanded functions use item signatures" {
         try std.testing.expectEqual(0, result.faults.len);
         checked += 1;
     }
-    try std.testing.expectEqual(31, checked);
+    try std.testing.expectEqual(34, checked);
 }
