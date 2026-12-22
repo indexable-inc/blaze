@@ -58,23 +58,16 @@ pub fn index(a: A, symbols: *Symbols, tokens: Tokens, buffer: ids.Buffer) !View 
     if (tokens.starts) |s| if (s.len != n) return error.InvalidTokenBuffer;
 
     const mate = try a.alloc(u32, n);
-    errdefer a.free(mate);
-    try match(tokens.tags, mate);
-    return .{ .tokens = tokens, .symbols = symbols, .buffer = buffer, .mate = mate };
-}
-
-/// Fills `mate`, which has a place for every tag.
-pub fn match(tags: []const Tag, mate: []u32) !void {
     const empty = std.math.maxInt(u32);
     var top: u32 = empty;
-    for (tags, 0..) |tag, pos| {
+    for (tokens.tags, 0..) |tag, pos| {
         const i: u32 = @intCast(pos);
-        if (tag == .invalid or (tag == .eof and i + 1 != tags.len)) return error.InvalidToken;
+        if (tag == .invalid or (tag == .eof and i + 1 != n)) return error.InvalidToken;
         if (closer(tag) != null) {
             mate[i] = top;
             top = i;
         } else if (isClose(tag)) {
-            if (top == empty or closer(tags[top]) != tag) return error.MismatchedDelimiter;
+            if (top == empty or closer(tokens.tags[top]) != tag) return error.MismatchedDelimiter;
             mate[i] = top;
             top = mate[top];
             mate[mate[i]] = i;
@@ -83,6 +76,7 @@ pub fn match(tags: []const Tag, mate: []u32) !void {
         }
     }
     if (top != empty) return error.UnclosedDelimiter;
+    return .{ .tokens = tokens, .symbols = symbols, .buffer = buffer, .mate = mate };
 }
 
 fn closer(tag: Tag) ?Tag {

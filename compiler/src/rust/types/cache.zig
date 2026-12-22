@@ -55,8 +55,8 @@ const Edge = struct {
 
 pub const Table = struct {
     a: A,
-    /// Most definitions are never asked about.
-    rows: []std.atomic.Value(?*Row),
+    states: []State,
+    views: []*const anyopaque,
     lock: Lock = .{},
     /// By lane, under `lock`.
     waiting: std.ArrayList(?Edge),
@@ -64,16 +64,16 @@ pub const Table = struct {
     bodies: std.atomic.Value(u32) = .init(0),
 
     const width = std.meta.fieldNames(Topic).len;
-    const Row = struct { states: [width]State = @splat(.init(vacant)), views: [width]*const anyopaque = undefined };
     const Slot = struct { state: *State, view: **const anyopaque };
 
     pub fn init(a: A, total: usize, lanes: u32) !Table {
         if (lanes > parked - first_owner) return error.OutOfMemory;
-        const rows = try a.alloc(std.atomic.Value(?*Row), total);
-        @memset(rows, .init(null));
+        const n = std.math.mul(usize, total, width) catch return error.OutOfMemory;
+        const states = try a.alloc(State, n);
+        @memset(states, .init(vacant));
         var waiting: std.ArrayList(?Edge) = .empty;
         try waiting.appendNTimes(a, null, lanes);
-        return .{ .a = a, .rows = rows, .waiting = waiting };
+        return .{ .a = a, .states = states, .views = try a.alloc(*const anyopaque, n), .waiting = waiting };
     }
 
     /// The number of one more lane.
@@ -89,47 +89,34 @@ pub const Table = struct {
     /// For `store/heap_image.zig`. No question runs meanwhile.
     pub fn imaged(t: *const Table, w: anytype, at: usize) @TypeOf(w.*).Error!void {
         try w.allocator(at + @offsetOf(Table, "a"));
-        const rows = try w.room(t.rows.len * @sizeOf(usize), @alignOf(usize));
-        for (t.rows, 0..) |*place, i| {
-            const row = place.load(.monotonic) orelse continue;
-            const to = try w.room(@sizeOf(Row), @alignOf(Row));
-            try w.point(rows + i * @sizeOf(usize), to);
-            w.view(@FieldType(Row, "states"), to + @offsetOf(Row, "states")).* = row.states;
-            inline for (comptime std.enums.values(Topic)) |topic| {
-                const view = row.views[@backingInt(topic)];
-                const T = Answer(topic);
-                const answer: ?usize = switch (row.states[@backingInt(topic)].load(.monotonic)) {
-                    vacant => null,
-                    ready => try w.place(T, @as([*]const T, @ptrCast(@alignCast(view)))[0..1]),
-                    noisy => blk: {
-                        const pair: *const Noisy(T) = @alignCast(@fieldParentPtr("value", @as(*const T, @ptrCast(@alignCast(view)))));
-                        break :blk try w.place(Noisy(T), pair[0..1]) + @offsetOf(Noisy(T), "value");
-                    },
-                    reported, cycle => try w.place([]const Fault, @as([*]const []const Fault, @ptrCast(@alignCast(view)))[0..1]),
-                    else => unreachable,
-                };
-                if (answer) |x| try w.point(to + @offsetOf(Row, "views") + @as(usize, @backingInt(topic)) * @sizeOf(usize), x);
-            }
-        }
+        const views = try w.room(t.views.len * @sizeOf(usize), @alignOf(usize));
+        const states = try w.place(State, t.states);
+        for (0..t.states.len / width) |row| inline for (comptime std.enums.values(Topic)) |topic| {
+            const i = row * width + @backingInt(topic);
+            const T = Answer(topic);
+            const state = t.states[i].load(.monotonic);
+            const to: ?usize = switch (state) {
+                vacant => null,
+                ready => try w.place(T, @as([*]const T, @ptrCast(@alignCast(t.views[i])))[0..1]),
+                noisy => blk: {
+                    const pair: *const Noisy(T) = @alignCast(@fieldParentPtr("value", @as(*const T, @ptrCast(@alignCast(t.views[i])))));
+                    break :blk try w.place(Noisy(T), pair[0..1]) + @offsetOf(Noisy(T), "value");
+                },
+                reported, cycle => try w.place([]const Fault, @as([*]const []const Fault, @ptrCast(@alignCast(t.views[i])))[0..1]),
+                else => unreachable,
+            };
+            if (to) |x| w.point(views + i * @sizeOf(usize), x);
+        };
         w.view(Table, at).lock = .{};
         w.view(Table, at).waiting = .empty;
         w.view(Table, at).bodies = .init(0);
-        try w.point(at + @offsetOf(Table, "rows"), rows);
+        w.point(at + @offsetOf(Table, "states"), states);
+        w.point(at + @offsetOf(Table, "views"), views);
     }
 
-    /// Null when nobody asked about the definition yet.
-    fn known(t: *Table, index: usize, topic: Topic) ?Slot {
-        const row = t.rows[index].load(.acquire) orelse return null;
-        return .{ .state = &row.states[@backingInt(topic)], .view = &row.views[@backingInt(topic)] };
-    }
-
-    /// `a` lives as long as the table.
-    fn slot(t: *Table, a: A, index: usize, topic: Topic) A.Error!Slot {
-        if (t.known(index, topic)) |s| return s;
-        const row = try a.create(Row);
-        row.* = .{};
-        if (t.rows[index].cmpxchgStrong(null, row, .acq_rel, .acquire) != null) a.destroy(row);
-        return t.known(index, topic).?;
+    fn slot(t: *Table, index: usize, topic: Topic) Slot {
+        const i = index * width + @backingInt(topic);
+        return .{ .state = &t.states[i], .view = &t.views[i] };
     }
 
     fn connect(t: *Table, q: anytype, edge: Edge) query.Error!bool {
@@ -199,7 +186,7 @@ pub fn ask(q: anytype, d: Def, comptime topic: Topic, comptime compute: anytype)
         return q.fail(if (q.stack.items.len != 0) q.stack.items[q.stack.items.len - 1].def else .{ .crate = @intCast(@backingInt(q.current)), .index = 0 }, "the library asks about a crate above it");
     }
     const table = &q.db.memo;
-    const slot = try table.slot(q.a, q.db.position(d), topic);
+    const slot = table.slot(q.db.position(d), topic);
     const state = slot.state;
     const step: Step = .{ .def = d, .topic = topic };
     while (true) {
@@ -271,9 +258,10 @@ fn refusal(slot: Table.Slot) []const Fault {
 /// reported to the program as if it had computed the answer: each one once.
 fn below(q: anytype, base: anytype, d: Def, comptime topic: Topic, comptime compute: anytype) query.Error!*const Answer(topic) {
     const T = Answer(topic);
+    const slot = base.memo.slot(base.position(d), topic);
     var asked: ?query.Error!*const T = null;
     while (true) {
-        if (base.memo.known(base.position(d), topic)) |slot| switch (slot.state.load(.acquire)) {
+        switch (slot.state.load(.acquire)) {
             ready => return @ptrCast(@alignCast(slot.view.*)),
             noisy => {
                 const view: *const T = @ptrCast(@alignCast(slot.view.*));
@@ -289,7 +277,7 @@ fn below(q: anytype, base: anytype, d: Def, comptime topic: Topic, comptime comp
                 return error.Cycle;
             },
             else => {},
-        };
+        }
         const w = try q.reader();
         // An answer that is not remembered is only known to who computed it.
         if (asked) |answer| {

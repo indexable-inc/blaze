@@ -402,9 +402,9 @@ pub fn expand(c: *Crate, h: *const Crate, scope: ids.Def, name: []const u8, p: P
 fn expandInner(c: *Crate, h: *const Crate, scope: ids.Def, name: []const u8, p: Place, start: u32, end: u32) !Tokens {
     const v = c.view(p.buffer);
     var at = p;
-    while (!c.builtins.files.contains(at.buffer) and c.buffer(at.buffer).from == .call) at = c.buffer(at.buffer).from.call;
-    const file = c.buffer(at.buffer).*;
-    const loc = c.builtins.files.get(at.buffer) orelse input.Included{ .file = file.from.file, .source = c.buffer(at.buffer).src };
+    while (!c.builtins.files.contains(at.buffer) and c.sources()[@backingInt(at.buffer)].from == .call) at = c.sources()[@backingInt(at.buffer)].from.call;
+    const file = c.sources()[@backingInt(at.buffer)];
+    const loc = c.builtins.files.get(at.buffer) orelse input.Included{ .file = file.from.file, .source = c.data.items[@backingInt(at.buffer)].src };
     const key = if (std.mem.eql(u8, name, "unreachable")) Key.unreachable_ else std.meta.stringToEnum(Key, name) orelse return @import("builtin/special.zig").expand(c, p, name, start, end);
     const target: ids.Buffer = @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));
     var options: Options = .{ .cfg = c.options.cfg, .file = loc.file, .source = loc.source, .offset = if (file.tokens.starts) |s| s[@backingInt(file.tree.token(at.node))] else null, .read = c.options.read };
@@ -515,8 +515,7 @@ test "rust.builtin resolved aliases keep derive methods, user operands and progr
     try std.testing.expectEqual(13, std.mem.countScalar(@import("defs.zig").Kind, c.rows.items(.kind), .impl));
     const field = try c.intern("__Packed");
     var copies: usize = 0;
-    for (c.buffers.items, 0..) |*held, buffer| {
-        const src = held.get();
+    for (c.sources(), 0..) |src, buffer| {
         if (src.from != .call) continue;
         for (src.tokens.text, 0..) |word, i| {
             if (word != field or c.direct.contains(.{ .buffer = @fromBackingInt(@as(u32, @intCast(buffer))), .token = @intCast(i) })) continue;

@@ -42,7 +42,7 @@ fn defined(q: *Worker, d: Def) !?Symbol {
 
 /// The symbol that `#[export_name]` gives a definition, or `#[no_mangle]` leaves it.
 pub fn exported(q: *Worker, d: Def) ?ids.Symbol {
-    return q.db.crates[d.crate].metadata.items(.rest)[d.index].export_name orelse if (has(q, d, "no_mangle")) q.name(d) else null;
+    return q.db.crates[d.crate].metadata.items[d.index].export_name orelse if (has(q, d, "no_mangle")) q.name(d) else null;
 }
 
 /// `#[track_caller]`, on the function or on the trait method it implements.
@@ -592,7 +592,7 @@ pub fn importName(queue: anytype, block: ids.Def, d: ids.Def) ![]const u8 {
     const q = queue.q;
     const name = linkName(q, d) catch |err| {
         // `#[link_name = env!("X")]`, where X comes from a build script.
-        if (err != error.GapForeignName or q.db.crates[d.crate].metadata.items(.rest)[d.index].link_name != null or !@import("../items/wf.zig").waits(q, d)) return err;
+        if (err != error.GapForeignName or q.db.crates[d.crate].metadata.items[d.index].link_name != null or !@import("../items/wf.zig").waits(q, d)) return err;
         queue.out.step = .items;
         return error.GapUnexpandedMacro;
     };
@@ -602,7 +602,7 @@ pub fn importName(queue: anytype, block: ids.Def, d: ids.Def) ![]const u8 {
 }
 
 pub fn linkName(q: *Worker, d: ids.Def) ![]const u8 {
-    const name = q.db.crates[d.crate].metadata.items(.rest)[d.index].link_name orelse {
+    const name = q.db.crates[d.crate].metadata.items[d.index].link_name orelse {
         // An attribute without a string has no name to give.
         if (has(q, d, "link_name")) return error.GapForeignName;
         return q.text(q.name(d));

@@ -237,8 +237,7 @@ test "rust.builtin diagnostic events are ordered and scoped to the invoking crat
     });
     try t.expectEqual(0, c.faults().len);
     var hits: [3]usize = @splat(0);
-    for (c.buffers.items) |*held| {
-        const source = held.get();
+    for (c.sources()) |source| {
         const ts = source.tokens;
         if (ts.tags.len != 2 or ts.tags[0] != .int_lit) continue;
         if (std.mem.eql(u8, c.text(ts.text[0]), "11")) hits[0] += 1;
@@ -283,7 +282,7 @@ test "rust.builtin extern macro prelude is lexical and accepts selected exports"
     const lib = try build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "provider", .file = "provider", .read = fixture.read, .edition = .rust2021 });
     const c = try build(a, .{ .symbols = syms, .id = @fromBackingInt(1), .name = "client", .file = "client", .read = fixture.read, .edition = .rust2021, .libraries = &.{&lib} });
     try std.testing.expectEqual(0, c.faults().len);
-    try std.testing.expectEqual(6, c.count());
+    try std.testing.expectEqual(6, c.sources().len);
     try std.testing.expect(!c.table.macro_imports.contains(try syms.intern("extra")));
     try std.testing.expect(c.lookup(c.table.root, .macros, try syms.intern("leaf")) == null);
 }
