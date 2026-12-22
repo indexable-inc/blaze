@@ -9,7 +9,6 @@ const A = std.mem.Allocator;
 const Place = defs.Place;
 const E = h.Expr;
 const P = h.Pat;
-const List = std.ArrayList;
 
 const mod = @import("mod.zig");
 const reserve = mod.reserve;
@@ -223,7 +222,7 @@ test "rust.body loop and question sugar preserve origins and nested ranges" {
     const a = arena.allocator();
     const symbols = try a.create(Symbols);
     try symbols.init(a);
-    const tokens = try @import("../../syntax/source.zig").lex(a, symbols, "fn f() { for _ in 0..3 { while true { break; } } (1?, 0xff_u8) }", .rust2024);
+    const tokens = try @import("../../syntax/source.zig").lex(a, symbols, "fn f() { for _ in 0..3 { while true { break; } } (1?, 0xff_u8, true.g::<_, (bool, u8)>()) }", .rust2024);
     const parsed = try @import("../../syntax/parse.zig").parseFull(a, &tokens);
     const tr = &parsed.tree;
     try testing.expectEqual(0, tr.errors.items.len);
@@ -239,6 +238,15 @@ test "rust.body loop and question sugar preserve origins and nested ranges" {
     const pair = body.list(body.exprs[@backingInt(block.tail.unwrap().?)].tuple);
     try testing.expectEqual(h.MatchSource.question, body.exprs[@backingInt(pair[0])].match.source);
     try testing.expectEqual(255, body.exprs[@backingInt(pair[1])].lit.int.value);
+    const method = body.exprs[@backingInt(pair[2])].method;
+    const generics = method.args_generic.?;
+    try testing.expectEqual(0, generics.segment);
+    try testing.expectEqual(2, generics.explicit.len);
+    try testing.expect(generics.inferred_lifetimes);
+    try testing.expect(generics.explicit[0] == .infer);
+    const ty_node = generics.explicit[1].ty;
+    const ty_origin = body.ty_nodes[@backingInt(ty_node)];
+    try testing.expect(tr.tag(ty_origin.place.node) == .ty_tuple);
 }
 
 fn tail(tr: *const t.Tree, block: I) I {
@@ -261,14 +269,15 @@ test "rust.body coroutine frames own nested const definitions" {
     for ([_]Case{
         .{ .source = "fn f() { async move { const { 9 } } }", .kind = .async_block, .by_move = true },
         .{ .source = "fn f() { gen { const { 9 } } }", .kind = .gen_block, .by_move = false },
-        .{ .source = "fn f() { async gen move { const { 9 } } }", .kind = .async_gen_block, .by_move = true },
+        .{ .source = "fn f() { (async gen move { const { 9 } }) }", .kind = .async_gen_block, .by_move = true },
     }) |case| {
         const tokens = try @import("../../syntax/source.zig").lex(a, symbols, case.source, .rust2024);
         const parsed = try @import("../../syntax/parse.zig").parseFull(a, &tokens);
         const tr = &parsed.tree;
         try testing.expectEqual(0, tr.errors.items.len);
         const root = tr.list(tr.as(.root, .none).items)[0];
-        const frame = tail(tr, tr.as(.item_fn, root).body);
+        const outer_expr = tail(tr, tr.as(.item_fn, root).body);
+        const frame = if (tr.tag(outer_expr) == .expr_paren) tr.as(.expr_paren, outer_expr).value else outer_expr;
         const nested = [_]I{ frame, tail(tr, frame) };
         var names = Fixture{
             .src = .{ .tokens = tokens, .tree = tr.*, .from = .{ .file = "lower.rs" } },

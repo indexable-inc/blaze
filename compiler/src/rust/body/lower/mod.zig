@@ -173,7 +173,11 @@ fn Builder(comptime Names: type) type {
         }
         fn pathExpr(b: *B, i: I) Error!h.Node {
             const p = try b.lookup(i);
-            if (p.res == .local and p.unresolved == 0) return .{ .local = b.bindings.get(p.res.local) orelse return error.MissingBinding };
+            if (p.res == .local and p.unresolved == 0) {
+                const tr = b.tree();
+                for (tr.list(tr.as(.path, i).segments)) |segment| if (tr.as(.segment, segment).args != .none) return error.GenericArguments;
+                return .{ .local = b.bindings.get(p.res.local) orelse return error.MissingBinding };
+            }
             return .{ .path = try b.path(i, p) };
         }
         fn path(b: *B, i: I, res: defs.Partial) Error!*const h.Path {
@@ -203,9 +207,14 @@ fn Builder(comptime Names: type) type {
             b.generics = b.generics[1..];
             const explicit = b.arguments[0..nodes.len];
             b.arguments = b.arguments[nodes.len..];
+            var inferred_lifetimes = true;
             for (nodes, explicit) |n, *arg| {
                 arg.* = switch (tr.get(n)) {
                     .ty_infer => .infer,
+                    .lifetime => blk: {
+                        inferred_lifetimes = false;
+                        break :blk .{ .lifetime = (try b.lookup(n)).res };
+                    },
                     .arg_const => |x| .{ .const_ = try b.child(x.value) },
                     .ty_path => |x| blk: {
                         const resolved = try b.lookup(x.path);
@@ -220,7 +229,7 @@ fn Builder(comptime Names: type) type {
                     else => return error.GenericArguments,
                 };
             }
-            result[0] = .{ .segment = segment, .explicit = explicit, .inferred_lifetimes = true };
+            result[0] = .{ .segment = segment, .explicit = explicit, .inferred_lifetimes = inferred_lifetimes };
             return result;
         }
         pub fn addLocal(b: *B, i: I, name: ids.Symbol, kind: @FieldType(h.LocalInfo, "kind")) Error!h.Local {

@@ -50,13 +50,34 @@ pub fn probe(c: anytype, s: anytype, at: Expr, name: ids.Symbol, base: T, receiv
     const target = receiver orelse base;
     const kind = c.ts.get(base);
     if (comptime @hasField(@TypeOf(c.q.*), "db")) {
-        if (c.q.db.index.failedInherent(name).len != 0) return error.IncompleteInherentImpl;
+        if (kind != .param) for (c.q.db.index.failedInherent(name)) |parent| {
+            for (c.q.children(parent)) |item| {
+                if (c.q.name(item) != name or !isValue(c.q, item)) continue;
+                if (receiver == null or c.q.kind(item) == .assoc_fn) return error.IncompleteInherentImpl;
+            }
+        };
     }
     const origin = c.b.expr_origins[@backingInt(at)];
-    for ([_]bool{ false, true }) |is_trait| {
+    const Source = enum { inherent, bound, scope };
+    for ([_]Source{ .inherent, .bound, .scope }) |source| {
+        if (source == .inherent and kind == .param) continue;
+        if (source == .bound and kind != .param) continue;
         var chosen: ?Candidate = null;
-        const parents = if (is_trait) c.q.traitsInScope(origin.place) else c.q.inherentImpls(.of(c.ts, base));
-        for (parents) |parent| {
+        const is_trait = source != .inherent;
+        const parents: []const Def = switch (source) {
+            .inherent => c.q.inherentImpls(.of(c.ts, base)),
+            .scope => c.q.traitsInScope(origin.place),
+            .bound => &.{},
+        };
+        const env: []const ty.Arg = if (source == .bound) c.ts.items(s.env) else &.{};
+        for (0..parents.len + env.len) |i| {
+            const parent = if (source == .bound) blk: {
+                const pred = c.ts.get(env[i].term());
+                if (pred != .is_trait or pred.is_trait.polarity != .positive) continue;
+                const args = c.ts.items(pred.is_trait.args);
+                if (args.len == 0 or args[0].term() != base) continue;
+                break :blk pred.is_trait.trait;
+            } else parents[i];
             const items = if (comptime @hasDecl(@TypeOf(c.q.*), "children")) c.q.children(parent) else if (is_trait) (try c.q.trait(parent)).items else (try c.q.impl(parent)).items;
             for (items) |item| {
                 if (c.q.name(item) != name or !isValue(c.q, item)) continue;
@@ -87,9 +108,30 @@ pub fn probe(c: anytype, s: anytype, at: Expr, name: ids.Symbol, base: T, receiv
 }
 
 pub fn path(c: anytype, e: Expr, p: *const hir.Path) anyerror!T {
+    if (p.args.len > 1) return error.ExplicitPathArguments;
+    const result = try value(c, e, p);
+    if (p.args.len == 1) {
+        const resolution = c.resolution[@backingInt(e)];
+        if (resolution != .item) return error.ExplicitPathArguments;
+        const def = resolution.item.def;
+        const owner = switch (c.q.kind(def)) {
+            .fn_, .assoc_fn => def,
+            .constructor => try constructorOwner(c.q, def),
+            else => return error.ExplicitPathArguments,
+        };
+        try explicit(c, e, owner, resolution.item.args, &p.args[0]);
+    }
+    return result;
+}
+
+fn constructorOwner(q: anytype, def: Def) !Def {
+    const variant = q.parent(def) orelse return error.ConstructorParent;
+    return if (q.kind(variant) == .variant) q.parent(variant) orelse return error.VariantParent else variant;
+}
+
+fn value(c: anytype, e: Expr, p: *const hir.Path) anyerror!T {
     if (p.rest.len > 1) return error.AssociatedTypeChain;
-    if (p.rest.len == 1 and p.args.len == 0) return lookup(c, e, p, p.rest[0]);
-    if (p.args.len > 1 or (p.args.len == 1 and (p.rest.len > 0 or p.args[0].segment != 0))) return error.ExplicitPathArguments;
+    if (p.rest.len == 1) return lookup(c, e, p, p.rest[0]);
     const def = switch (p.base) {
         .res => |r| switch (r) {
             .def => |d| d,
@@ -106,19 +148,9 @@ pub fn path(c: anytype, e: Expr, p: *const hir.Path) anyerror!T {
         } else return error.LanguageItemFacts,
         else => return error.QualifiedPath,
     };
-    if (p.args.len != 0) {
-        if (c.q.kind(def) != .fn_ and c.q.kind(def) != .constructor) return error.ExplicitPathArguments;
-        const args = try calls.freshArgs(c, def);
-        const owner = if (c.q.kind(def) == .constructor) blk: {
-            const variant = c.q.parent(def) orelse return error.ConstructorParent;
-            break :blk if (c.q.kind(variant) == .variant) c.q.parent(variant) orelse return error.VariantParent else variant;
-        } else def;
-        try explicit(c, e, owner, args, &p.args[0]);
-        try calls.bounds(c, e, owner, args);
-        return resolved(c, e, def, args);
-    }
     return direct(c, e, def, null);
 }
+
 fn instantiate(c: anytype, def: Def, args: T) !T {
     return fold.erase(c.ts, try fold.subst(c.ts, try c.q.typeOf(def), args));
 }
@@ -198,8 +230,7 @@ fn direct(c: anytype, e: Expr, def: Def, subject: ?T) !T {
             try calls.bounds(c, e, parent, args);
         },
         .constructor => {
-            const variant = c.q.parent(def) orelse return error.ConstructorParent;
-            const owner = if (c.q.kind(variant) == .variant) c.q.parent(variant) orelse return error.VariantParent else variant;
+            const owner = try constructorOwner(c.q, def);
             try calls.bounds(c, e, owner, args);
         },
         .variant => {
@@ -264,7 +295,7 @@ pub fn explicit(c: anytype, e: Expr, def: Def, args: T, syntax: *const hir.Path.
         if (param.synthetic) continue;
         if (param.sort == .region and syntax.inferred_lifetimes) continue;
         const variable = all[position].term();
-        const value = if (i == syntax.explicit.len) blk: {
+        const supplied = if (i == syntax.explicit.len) blk: {
             const default = param.default orelse return c.fault(e, .wrong_generic_count, .err, .err);
             break :blk try fold.erase(c.ts, try fold.subst(c.ts, default.term(), args));
         } else blk: {
@@ -277,10 +308,34 @@ pub fn explicit(c: anytype, e: Expr, def: Def, args: T, syntax: *const hir.Path.
                 },
                 .infer => if (param.sort != .region) continue else return error.GenericArgumentSort,
                 .lifetime => if (param.sort == .region) continue else return error.GenericArgumentSort,
-                .const_ => return error.ExplicitConstArgument,
+                .const_ => |d| {
+                    if (param.sort != .const_) return error.GenericArgumentSort;
+                    const expected = try c.table.resolve(try instantiate(c, param.def, args));
+                    if (expected.isLocal()) return error.InferredConstArgumentType;
+                    break :blk try constant(c, d, expected);
+                },
             }
         };
-        if (!try eq(&c.table, variable, value)) return c.fault(e, .mismatched_types, variable, value);
+        if (!try eq(&c.table, variable, supplied)) return c.fault(e, .mismatched_types, variable, supplied);
     }
     if (i != syntax.explicit.len) return c.fault(e, .wrong_generic_count, .err, .err);
+}
+
+fn constant(c: anytype, def: Def, expected: T) !T {
+    if (comptime !@hasDecl(@TypeOf(c.q.*), "expectConst")) return error.ConstArgumentFacts;
+    switch (c.q.kind(def)) {
+        .param_const => return c.q.param(def),
+        .const_ => {
+            if ((try c.q.generics(def)).count() != 0) return error.GenericConstArgument;
+            return c.ts.make(.{ .ct_unevaluated = .{ .def = def, .args = .no_args } });
+        },
+        .anon_const => {
+            const place = c.q.row(def).place;
+            const owner = c.q.parent(def) orelse return error.ConstArgumentParent;
+            if (place.buffer != c.q.row(owner).place.buffer) return error.ExpandedConstArgument;
+            var context: @import("../../items/context.zig").Context = .{};
+            return @import("../../items/lower.zig").constant(c.q, owner, &context, place.node, expected);
+        },
+        else => return error.ExplicitConstArgument,
+    }
 }

@@ -22,7 +22,20 @@ pub fn environment(c: anytype) !T {
         for (try c.q.predicates(d)) |pred| try list.append(c.a, .of(.ty, try fold.eraseFree(c.ts, pred)));
         const parent = c.q.parent(d) orelse break;
         switch (c.q.kind(parent)) {
-            .impl, .trait, .fn_, .assoc_fn => d = parent,
+            .trait => {
+                if (comptime !@hasDecl(@TypeOf(c.q.*), "identity")) return error.TraitIdentityFacts;
+                // The bound on Self in a default body is implicit.
+                const pred = try c.ts.make(.{ .is_trait = .{
+                    .regions = 0,
+                    .trait = parent,
+                    .args = try fold.erase(c.ts, try c.q.identity(parent)),
+                    .polarity = .positive,
+                    .constness = .not,
+                } });
+                try list.append(c.a, .of(.ty, pred));
+                d = parent;
+            },
+            .impl, .fn_, .assoc_fn => d = parent,
             else => break,
         }
     } else return error.PredicateParentDepth;
