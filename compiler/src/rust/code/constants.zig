@@ -99,6 +99,42 @@ pub const Pool = struct {
     vtables: IdMap(u32, ImageId) = .empty,
     /// Functions that placed images point at and that need code. The instance queue empties it.
     wanted: std.ArrayList(ty.Ty) = .empty,
+    /// Read-only images with a home, by content: two that are equal share one.
+    merged: std.HashMapUnmanaged(ImageId, void, Content, 80) = .empty,
+    /// Set where records are made: then these say what each address is, and which static an image is.
+    traced: bool = false,
+    homes: IdMap(Address, ImageId) = .empty,
+    owners: IdMap(ImageId, ids.Def) = .empty,
+
+    pub const Address = struct { offset: u32, global: u32 };
+
+    const Content = struct {
+        pool: *const Pool,
+
+        /// What an address in an image is once the module is laid out.
+        const Place = struct { kind: enum { function, external, global, rodata }, at: u32 };
+        fn place(c: Content, id: ImageId) Place {
+            const it = c.pool.image(id);
+            if (it.function) |f| return .{ .kind = .function, .at = @backingInt(f) };
+            if (it.external) |s| return .{ .kind = .external, .at = s };
+            const home = it.home.?;
+            return .{ .kind = if (home.global) .global else .rodata, .at = home.offset };
+        }
+        pub fn hash(c: Content, id: ImageId) u64 {
+            const it = c.pool.image(id);
+            var h = std.hash.Wyhash.init(it.alignment);
+            h.update(it.bytes);
+            for (it.pointers) |p| std.hash.autoHash(&h, .{ p.offset, c.place(p.target) });
+            return h.final();
+        }
+        pub fn eql(c: Content, x: ImageId, y: ImageId) bool {
+            const m = c.pool.image(x);
+            const n = c.pool.image(y);
+            if (m.alignment != n.alignment or m.pointers.len != n.pointers.len or !std.mem.eql(u8, m.bytes, n.bytes)) return false;
+            for (m.pointers, n.pointers) |p, q| if (p.offset != q.offset or !std.meta.eql(c.place(p.target), c.place(q.target))) return false;
+            return true;
+        }
+    };
 
     pub fn deinit(pool: *Pool) void {
         for (pool.images.items) |it| {
@@ -119,6 +155,9 @@ pub const Pool = struct {
         pool.functions.deinit(pool.allocator);
         pool.vtables.deinit(pool.allocator);
         pool.wanted.deinit(pool.allocator);
+        pool.merged.deinit(pool.allocator);
+        pool.homes.deinit(pool.allocator);
+        pool.owners.deinit(pool.allocator);
     }
     pub fn image(pool: *const Pool, id: ImageId) Image {
         return pool.images.items[@backingInt(id)];
@@ -145,7 +184,7 @@ pub const Pool = struct {
         try pool.functions.put(pool.allocator, function, id);
         return id;
     }
-    fn vtable(pool: *Pool, view: virtual.View) !ImageId {
+    pub fn vtable(pool: *Pool, view: virtual.View) !ImageId {
         if (pool.vtables.get(view.offset())) |known| return known;
         const id = try pool.add(.{ .bytes = &.{}, .alignment = 1, .vtable = view, .home = .{ .offset = view.offset() } });
         try pool.vtables.put(pool.allocator, view.offset(), id);
@@ -154,6 +193,7 @@ pub const Pool = struct {
     pub fn foreignStatic(pool: *Pool, def: ids.Def, sym: u32) !void {
         const id = try pool.add(.{ .bytes = &.{}, .alignment = 1, .writable = true, .external = sym, .home = .{ .offset = 0 } });
         try pool.statics.put(pool.allocator, def, id);
+        if (pool.traced) try pool.owners.put(pool.allocator, id, def);
     }
     /// Give an image, and all it points at, an address in the module.
     pub fn place(pool: *Pool, id: ImageId, writable: bool) anyerror!void {
@@ -169,16 +209,28 @@ pub const Pool = struct {
         const alignment = if (it.pointers.len != 0) @max(it.alignment, 8) else it.alignment;
         if (!ssa.Module.validGlobalAlignment(alignment)) return error.GapStaticAlignment;
         const bytes: []const u8 = if (it.bytes.len == 0) &.{0} else it.bytes;
-        const start = std.mem.alignForward(u64, pool.module.rodata.items.len, alignment);
-        if (start > std.math.maxInt(u32) or bytes.len > std.math.maxInt(u32) - start) return error.RodataTooLarge;
         // Read-only data shares a section whose alignment is 16.
         if (!it.static) it.writable = writable;
+        const shared = !it.static and !writable;
+        if (shared) {
+            for (it.pointers) |p| if (pool.image(p.target).home == null) try pool.place(p.target, false);
+            // A static that this points at can point back.
+            if (it.home != null) return;
+            const slot = try pool.merged.getOrPutContext(pool.allocator, id, .{ .pool = pool });
+            if (slot.found_existing) {
+                it.home = pool.image(slot.key_ptr.*).home;
+                return;
+            }
+        }
+        const start = std.mem.alignForward(u64, pool.module.rodata.items.len, alignment);
+        if (start > std.math.maxInt(u32) or bytes.len > std.math.maxInt(u32) - start) return error.RodataTooLarge;
         const global = it.writable or it.pointers.len != 0 or alignment > 16;
         // A static can hand out a unique or shared-mutable reference to memory it owns.
         const inner = writable or it.static;
         it.home = .{ .global = global, .offset = if (global) try pool.module.addGlobal(pool.allocator, bytes, alignment) else try pool.module.addAlignedRodata(pool.allocator, bytes, alignment) };
+        if (pool.traced) try pool.homes.put(pool.allocator, .{ .offset = it.home.?.offset, .global = @intFromBool(global) }, id);
         if (it.pointers.len != 0) try pool.linked.append(pool.allocator, id);
-        for (it.pointers) |p| if (pool.image(p.target).home == null) try pool.place(p.target, inner);
+        if (!shared) for (it.pointers) |p| if (pool.image(p.target).home == null) try pool.place(p.target, inner);
     }
     /// Hand the module the addresses that placed images hold. Everything has its home, and every function its id, by now.
     pub fn finish(pool: *Pool, instances: *const lower.calls.Instances) !void {
@@ -252,6 +304,7 @@ pub const Pool = struct {
         const id = try pool.add(.{ .bytes = bytes, .alignment = alignment, .writable = writable, .static = true, .missing = error.ConstantCycle });
         errdefer pool.images.items.len -= 1;
         try pool.statics.put(pool.allocator, def, id);
+        if (pool.traced) try pool.owners.put(pool.allocator, id, def);
         pool.waiting.appendAssumeCapacity(def);
         pool.pending += 1;
     }

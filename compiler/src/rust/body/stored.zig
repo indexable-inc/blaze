@@ -124,6 +124,7 @@ pub fn release(q: *Worker) void {
 pub fn dismiss(db: *@import("../items/mod.zig").CrateDatabase) void {
     for (db.idle.items) |w| release(w);
     db.idle = .empty;
+    if (db.above) |above| above.dismiss(db);
 }
 
 /// Computes the answer of the topic `checked`.

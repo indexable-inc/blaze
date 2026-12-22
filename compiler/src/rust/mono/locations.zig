@@ -28,6 +28,7 @@ pub const Locations = struct {
     }
 
     pub fn at(self: *Locations, queue: anytype, site: constants.Site) !void {
+        if (queue.asks) |asks| try asks.add(.{ .site = site });
         if (queue.pool.locations.contains(site)) return;
         const home = queue.q.db.crates[site.crate];
         const place = site.origin.place;

@@ -29,6 +29,8 @@ pub fn Database(comptime Names: type) type {
         base: ?*DB = null,
         /// Workers that no program above uses now.
         idle: std.ArrayList(*Worker) = .empty,
+        /// The records of instances that programs above share. `mono/record.zig` gives it its type.
+        instances: ?*anyopaque = null,
         /// The library's faults that this program has reported. Under `lock`, as is `idle`.
         told: IdMap(Told, void) = .empty,
         lock: Lock = .{},
@@ -123,6 +125,8 @@ pub fn Database(comptime Names: type) type {
             revealed: *const fn (*Worker, Def) Error!ty.Ty,
             /// The value of a constant that a type names, for arguments without regions and inference variables.
             constant: *const fn (*Worker, Def, ty.Term) A.Error!query.Answer,
+            /// Releases `instances` when no program above runs any more.
+            dismiss: *const fn (*DB) void,
             /// Whether a constant's value owes no drop and no shared reference can write to it.
             inert: *const fn (*Worker, Def) Error!bool,
         };
