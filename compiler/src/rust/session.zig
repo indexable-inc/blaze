@@ -183,7 +183,9 @@ pub const Session = struct {
             slot.value_ptr.* = list;
         }
         // The library's one default feature is the panic runtime that unwinds. A program holds one runtime.
-        return graph.plan(a, &cache, aggregate, .{ .default_features = @import("package/cfg.zig").panic == .unwind });
+        var opts: @import("package/model.zig").Options = .{};
+        opts.default_features = try @import("package/cfg.zig").panic(opts.target) == .unwind;
+        return graph.plan(a, &cache, aggregate, opts);
     }
 
     pub fn sysroot(a: A, io: std.Io, base: Str, read: Read) !Plan {

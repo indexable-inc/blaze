@@ -210,6 +210,7 @@ pub const X86 = struct {
 };
 
 pub const JitError = X86.Error || jit_threads.Error || error{
+    NoUnwindTables,
     InvalidThreadLocal,
     UnsupportedPlatform,
     TimerFailed,
@@ -310,6 +311,8 @@ pub const JitArena = struct {
         const code_len: usize = if (x86) compiled.code_len else @as(usize, compiled.code_words) * 4;
         const raw_bytes = compiled.asBytes();
         if (raw_bytes.len == 0) return error.EmptyImage;
+        // No unwinder knows of the mapping.
+        if (!x86 and compiled.unwind.pads) return error.NoUnwindTables;
         if (code_len > raw_bytes.len) return error.FnOutOfBounds;
 
         const slots = if (x86) std.math.add(usize, compiled.global_patches.items.len, compiled.extern_patches.items.len) catch return error.OutOfMemory else 0;
@@ -694,9 +697,9 @@ pub const Lazy = struct {
         var constants: std.ArrayList(types.RodataPatch) = .empty;
         var globals: std.ArrayList(types.GlobalPatch) = .empty;
         var externs: std.ArrayList(types.ExternPatch) = .empty;
-        var landings: std.ArrayList(types.Landing) = .empty;
-        _ = try @import("aarch64/function.zig").compileFunction(a, a, a, &self.module.functions.items[id], .native, .native(), &.{}, &words, &calls, &pointers, &constants, &globals, &externs, &landings);
-        if (landings.items.len != 0) return error.NoUnwindTables;
+        var unwind: types.Unwind = .{};
+        _ = try @import("aarch64/function.zig").compileFunction(a, a, a, &self.module.functions.items[id], .native, .native(), &.{}, &words, &calls, &pointers, &constants, &globals, &externs, &unwind);
+        if (unwind.landings.items.len != 0) return error.NoUnwindTables;
         const base = self.cursor;
         const bytes = std.mem.sliceAsBytes(words.items);
         if (bytes.len > data_base - base) return error.BranchOutOfRange;

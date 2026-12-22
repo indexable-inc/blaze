@@ -169,6 +169,8 @@ fn writeBody(w: *std.Io.Writer, value: anytype) !void {
         try writePatches(w, value.constants, "rodata_offset");
     } else {
         const m = value.compiled;
+        // The entry has no place for the tables, and a loader must know of the pads.
+        if (m.unwind.pads) return error.NoUnwindTables;
         try put(w, value.main);
         try put(w, @backingInt(value.kind));
         try put(w, value.size);

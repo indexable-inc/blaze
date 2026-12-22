@@ -282,7 +282,10 @@ pub fn machine(queue: anytype, rule: Rule, key: T) !?machine_ops.Binding {
         },
         .vector => |v| return if (try vectors.native(queue, v, key)) |op| .{ .vector = op } else null,
         .caller_location => .caller_location,
-        .catch_panic => if (queue.panic == .unwind) .catch_panic else return null,
+        .catch_panic => if (queue.panic == .unwind) blk: {
+            try queue.personality(0);
+            break :blk .catch_panic;
+        } else return null,
         .barrier => |kind| return .{ .barrier = kind },
         .distance => .pointer_distance,
         .raw_equal => .raw_equal,

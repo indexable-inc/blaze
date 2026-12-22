@@ -936,9 +936,22 @@ pub const Queue = struct {
         return self.ts.get(sig).sig.abi == self.c;
     }
 
+    /// Demands the function that tells the unwinder what a landing pad does.
+    pub fn personality(self: *Queue, depth: u32) !void {
+        if (self.out.module.personality != null) return;
+        const d = self.q.lang(.eh_personality) orelse return;
+        const key = try self.ts.make(.{ .fn_def = .{ .def = d, .args = T.no_args } });
+        try self.demand(key, depth + 1);
+        self.out.module.personality = self.ids.get(key).?.id;
+    }
+
     /// Demands what the unwind edges of this body call.
     fn landings(self: *Queue, g: Body, depth: u32) !void {
         for (g.blocks) |block| {
+            switch (code.unwind.edge(block.terminator)) {
+                .cleanup, .terminate => try self.personality(depth),
+                .resume_, .unreachable_ => {},
+            }
             if (block.terminator == .unwind_resume and self.unwinding.@"resume" == null) {
                 // The Itanium interface, which Mach-O and ELF systems share. Windows has no such routine.
                 if (ssa.convention.host != .win64) self.unwinding.@"resume" = try self.out.module.internExternSym(self.a, "_Unwind_Resume");

@@ -31,10 +31,11 @@ pub const Set = struct {
     /// Release used by the language's version predicate.
     version: ?Str = null,
 
-    /// What a panic does in this crate's code. `cfg(panic)` and the code always agree.
+    /// What a panic does in this crate's code. `cfg(panic)` and the code always agree, so a set that does not say
+    /// `unwind` gets none.
     pub fn panic(self: Set) error{InvalidCfg}!package.Panic {
         for (self.values) |v| if (eq(v.key, "panic")) return std.meta.stringToEnum(package.Panic, v.value) orelse error.InvalidCfg;
-        return package.panic;
+        return .abort;
     }
 
     fn contains(self: Set, target: bool, key: Str, value: ?Str) bool {
@@ -69,7 +70,7 @@ pub const appleSilicon: Set = .{
 };
 const base = [_]Value{
     .{ .key = "fmt_debug", .value = "full" },
-    .{ .key = "panic", .value = @tagName(package.panic) },
+    .{ .key = "panic", .value = @tagName(package.panic("aarch64-apple-darwin") catch unreachable) },
     .{ .key = "relocation_model", .value = "pic" },
     .{ .key = "target_abi", .value = "" },
     .{ .key = "target_arch", .value = "aarch64" },

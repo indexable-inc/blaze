@@ -94,6 +94,10 @@ pub fn deduplicateModule(a: Allocator, module: *ssa.Module, options: Options) !R
         if (id >= funcs.len) return error.InvalidFunctionReference;
         pinned[id] = true;
     }
+    if (module.personality) |id| {
+        if (id >= funcs.len) return error.InvalidFunctionReference;
+        pinned[id] = true;
+    }
     for (module.vtable_entries.items) |entry| {
         if (entry.callee >= funcs.len) return error.InvalidFunctionReference;
         pinned[entry.callee] = true;
@@ -116,6 +120,7 @@ pub fn deduplicateModule(a: Allocator, module: *ssa.Module, options: Options) !R
     }
 
     const result = try fold(a, module, pinned, options.code_sizes, null, null, null);
+    if (module.personality) |*id| id.* = result.aliases[id.*];
     for (module.vtable_entries.items) |*entry| entry.callee = result.aliases[entry.callee];
     for (module.data_pointers.items) |*p| if (p.target == .function) {
         p.target.function = result.aliases[p.target.function];
