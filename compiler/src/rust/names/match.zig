@@ -71,7 +71,7 @@ pub const Captures = struct {
                     n -= 1;
                     parent = stack[n];
                 },
-                .capture => |c| try self.values.put(a, .{ .parent = parent, .name = c.name }, .{ .start = e.start, .end = e.end, .kind = c.kind }),
+                .capture => |c| if (c.name != .empty) try self.values.put(a, .{ .parent = parent, .name = c.name }, .{ .start = e.start, .end = e.end, .kind = c.kind }),
                 .literal, .branch, .accept => unreachable,
             }
             next = e.prev;
@@ -119,11 +119,11 @@ const Compile = struct {
             i += 1;
             if (i >= last) return error.InvalidMatcher;
             if (tt.ident(tags[i])) {
-                if (last - i < 3 or tags[i + 1] != .colon or std.mem.eql(u8, self.pat.word(i), "_")) return error.InvalidMatcher;
-                const name: Symbol = try self.pat.symbols.intern(self.pat.word(i));
+                if (last - i < 3 or tags[i + 1] != .colon) return error.InvalidMatcher;
+                const name: Symbol = if (std.mem.eql(u8, self.pat.word(i), "_")) .empty else try self.pat.symbols.intern(self.pat.word(i));
                 const kind = std.meta.stringToEnum(Fragment, self.pat.word(i + 2)) orelse return error.UnknownFragment;
                 if (self.captures.paths.contains(name)) return error.DuplicateBinding;
-                try self.captures.paths.put(self.a, name, try self.a.dupe(u32, self.groups[0..level]));
+                if (name != .empty) try self.captures.paths.put(self.a, name, try self.a.dupe(u32, self.groups[0..level]));
                 try self.emit(.{ .capture = .{ .name = name, .kind = kind, .at = i } });
                 i += 3;
                 if (kind != .vis) nullable = false;

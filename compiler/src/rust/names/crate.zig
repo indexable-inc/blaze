@@ -285,7 +285,30 @@ pub const Crate = struct {
         var tokens = v;
         tokens.buffer = @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));
         const parser = @import("../syntax/parse.zig");
-        const parsed = if (kind == .file or kind == .items or kind == .impl_items or kind == .trait_items or kind == .foreign_items) try parser.parseFull(c.a, &tokens.tokens) else try parser.parse(c.a, &tokens.tokens, kind, 0);
+        var parsed = if (kind == .file or kind == .items or kind == .impl_items or kind == .trait_items or kind == .foreign_items) try parser.parseFull(c.a, &tokens.tokens) else try parser.parse(c.a, &tokens.tokens, kind, 0);
+        // Fragment parsing leaves nested functions as outlines. Complete their
+        // bodies in the same tree so every place keeps its buffer and index.
+        if (kind == .stmts or kind == .whole_expr or kind == .whole_ty or kind == .whole_pat) {
+            for (0..parsed.tree.rows.len) |i| {
+                const n: tree.Index = @fromBackingInt(@as(u32, @intCast(i)));
+                if (parsed.tree.tag(n) != .lazy_body) continue;
+                const range = parsed.tree.as(.lazy_body, n).body;
+                var state: parser.Parser = .{ .a = c.a, .tokens = &tokens.tokens, .tree = parsed.tree, .pos = @backingInt(range.start), .current = .l_brace, .full = true };
+                defer state.scratch.deinit(c.a);
+                const body = @import("../syntax/stmts.zig").block(&state, .plain, .none) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.Syntax => {
+                        try state.tree.errors.append(c.a, .{ .token = state.at(), .message = state.message });
+                        parsed.tree = state.tree;
+                        continue;
+                    },
+                };
+                if (state.pos != @backingInt(range.end)) return error.InvalidBodyRange;
+                state.tree.rows.set(i, state.tree.rows.get(@backingInt(body)));
+                state.tree.rows.len -= 1;
+                parsed.tree = state.tree;
+            }
+        }
         const p: Place = .{ .buffer = tokens.buffer, .node = parsed.node };
         try c.buffers.append(c.a, .{ .tokens = tokens.tokens, .tree = parsed.tree, .from = from });
         try c.data.append(c.a, .{ .tokens = tokens, .src = src });
@@ -520,8 +543,8 @@ test "rust.names explicit sysroot externs and hygienic macro roots preserve visi
             \\extern crate provider as lib;
             \\mod inner {
             \\    fn local() {}
-            \\    macro_rules! call { () => { $crate::inner::local() } }
-            \\    fn check() { call!(); crate::lib::outer!(); }
+            \\    macro_rules! call { ($($_:tt)*) => { fn inside() { $crate::inner::local() } inside(); } }
+            \\    fn check() { call!(1, 2); crate::lib::outer!(); }
             \\}
             ;
         }
