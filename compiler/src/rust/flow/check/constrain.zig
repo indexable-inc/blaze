@@ -366,6 +366,14 @@ pub fn Constraints(comptime Q: type) type {
         // Relations.
 
         pub fn sub(s: *S, from: T, to: T) !void {
+            const p = s.ts.get(from);
+            const k = s.ts.get(to);
+            // Nothing can replace an unsized value, so even behind `&mut` its
+            // bound can shrink: the language coerces it, and erased types hide that.
+            if (p == .ref and k == .ref and p.ref.mutability == k.ref.mutability and s.ts.tag(p.ref.ty) == .dynamic and s.ts.tag(k.ref.ty) == .dynamic) {
+                try s.relate(p.ref.region, k.ref.region, .co, 0);
+                return s.relate(p.ref.ty, k.ref.ty, .co, 0);
+            }
             try s.relate(from, to, .co, 0);
         }
         fn equate(s: *S, x: T, y: T) !void {
@@ -1158,6 +1166,9 @@ pub fn Constraints(comptime Q: type) type {
                 .ptr_to_ptr => {
                     // Pointers may change their pointee, but no vtable may outlive its type.
                     if (try s.erase(from) == try s.erase(into)) return s.sub(from, into);
+                    const p = s.ts.get(from);
+                    const k = s.ts.get(into);
+                    if (p == .ptr and k == .ptr and try s.erase(p.ptr.ty) == try s.erase(k.ptr.ty)) return s.relate(p.ptr.ty, k.ptr.ty, .co, 0);
                     var w: Objects = .{ .s = s };
                     _ = try w.visit(from);
                     if (w.found) try s.lose(&.{ from, into });
@@ -1229,8 +1240,15 @@ pub fn Constraints(comptime Q: type) type {
                     const lump = try s.hidden(s.ts.get(into)) orelse unknown;
                     for (ops) |op| {
                         const t = try s.operand(op);
-                        for (try s.all(t)) |p| try s.edge(p.node, lump);
-                        try s.tie(t, lump);
+                        for (try s.all(t)) |p| {
+                            try s.edge(p.node, lump);
+                            if (p.way == .co) continue;
+                            // The closure can also write there.
+                            const before = s.guess;
+                            defer s.guess = before;
+                            s.guess = true;
+                            try s.edge(lump, p.node);
+                        }
                     }
                 },
                 .raw_ptr => for (ops) |op| try s.lose(&.{ try s.operand(op), into }),

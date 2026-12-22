@@ -2,6 +2,7 @@ body/check/mod.zig -> ext/types/unions.zig
 body/check/ops.zig -> ext/types/unions.zig
 body/check/ops.zig -> ext/types/witness.zig
 body/check/pattern.zig -> ext/types/unions.zig
+body/check/scope.zig -> ext/types/witness.zig
 body/lower/builtin.zig -> mod.zig
 body/mod.zig -> mod.zig
 body/passes/arms.zig -> flow/range/mod.zig
@@ -53,5 +54,6 @@ types/outlives.zig -> body/hir.zig
 types/outlives.zig -> tests/solve.zig
 types/solve/constant.zig -> mono/mod.zig
 types/solve/constant.zig -> session.zig
+types/solve/root.zig -> body/check/scope.zig
 types/solve/root.zig -> ext/types/unions.zig
 types/solve/root.zig -> ext/types/witness.zig

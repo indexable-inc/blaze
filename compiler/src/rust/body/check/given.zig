@@ -5,10 +5,10 @@
 const std = @import("std");
 const ty = @import("../../types/ty.zig");
 const fold = @import("../../types/fold.zig");
-const h = @import("../../body/hir.zig");
+const h = @import("../hir.zig");
 const Def = @import("../../ids.zig").Def;
 const eq = @import("../../types/relate.zig").eq;
-const ops = @import("../../body/check/ops.zig");
+const ops = @import("ops.zig");
 const T = ty.Term;
 
 pub fn supported(comptime C: type) bool {

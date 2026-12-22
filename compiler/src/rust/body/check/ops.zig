@@ -1,6 +1,6 @@
 //! Primitive operators constrain inference now. Legality follows numeric fallback.
 const witness = @import("../../ext/types/witness.zig");
-const scope = @import("../../ext/types/scope.zig");
+const scope = @import("scope.zig");
 const std = @import("std");
 const ty = @import("../../types/ty.zig");
 const fold = @import("../../types/fold.zig");

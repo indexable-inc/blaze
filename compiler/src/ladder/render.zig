@@ -1032,6 +1032,7 @@ pub const Render = struct {
                 try r.opt(" if ", x.guard);
                 try r.wrapped(" => ", x.body, "");
             },
+            .expr_with => return error.UnprintableConstruct,
             .expr_while => |x| {
                 try r.optWord(x.label, ": ");
                 try r.wrapped("while ", x.cond, " ");

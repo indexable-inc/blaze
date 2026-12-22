@@ -6,12 +6,12 @@ const std = @import("std");
 const ty = @import("../../types/ty.zig");
 const fold = @import("../../types/fold.zig");
 const ids = @import("../../ids.zig");
-const h = @import("../../body/hir.zig");
+const h = @import("../hir.zig");
 const query = @import("../../types/query.zig");
 const solver = @import("../../types/solve/root.zig");
 const eq = @import("../../types/relate.zig").eq;
-const witness = @import("witness.zig");
-const calls = @import("../../body/check/calls.zig");
+const witness = @import("../../ext/types/witness.zig");
+const calls = @import("calls.zig");
 const Def = ids.Def;
 const T = ty.Term;
 const E = h.Expr;
@@ -165,7 +165,7 @@ fn prove(c: anytype, t: *Trace, pred: T) !solver.Status {
     defer c.table.rollback(snap);
     var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try calls.environment(c));
     s.trace = t;
-    const r = try @import("../../body/check/closure.zig").prove(c, &s, goal) orelse try calls.proveGoal(c, &s, goal);
+    const r = try @import("closure.zig").prove(c, &s, goal) orelse try calls.proveGoal(c, &s, goal);
     return if (r.status == .overflow) error.ObligationOverflow else r.status;
 }
 
@@ -307,7 +307,7 @@ test "rust.ext_types a with scope replaces an impl everywhere or refuses" {
     const check = @import("../../tests/solve.zig").checkIn;
     const constant = " trait K{const N:u8;} impl K for S{const N:u8=1;} impl V:K for S{const N:u8=2;}";
     const list = " impl<X:Ord> Set<X>{fn new()->Set<X>{loop{}} fn put(&mut self,x:X){}}";
-    const Case = struct { []const u8, ?@import("../../body/typed.zig").Code };
+    const Case = struct { []const u8, ?@import("../typed.zig").Code };
     for ([_]Case{
         .{ "fn f(x:S){with W{need(&x)}}", null },
         .{ "fn f(x:S)->O{with W{x.cmp(&x)}}", null },

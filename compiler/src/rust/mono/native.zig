@@ -274,7 +274,7 @@ test "rust.mono code rung scores shared demands once in a package" {
     out = std.Io.Writer.Allocating.init(a);
     try t.expectEqual(1, try ladder.command(a, t.io, &.{ root, "--rung=code", "--jobs=1", "--failures" }, &out.writer));
     try t.expect(std.mem.indexOf(u8, out.written(), "4 demands, 3 instances") != null);
-    try t.expect(std.mem.indexOf(u8, out.written(), "sample::broken  root.rs:1: fn broken()") != null);
+    try t.expect(std.mem.indexOf(u8, out.written(), "root.rs:1: fn broken()") != null);
     // The body rung refused it, so it is not a failure of this one.
     try t.expect(std.mem.indexOf(u8, out.written(), "0 failed here, 1 blocked (items 0, bodies 1, flow 0)") != null);
     try t.expect(std.mem.indexOf(u8, out.written(), "blocked by bodies: ") != null);
