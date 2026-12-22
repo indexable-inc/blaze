@@ -2751,7 +2751,7 @@ fn loweredAs(name: []const u8, edition: @import("../ids.zig").Edition, part: flo
         if (q.kind(child) == .assoc_fn) break child;
     } else return error.MissingMethod else item;
     const h = try rust.body.lower(a, names, owner, symbols);
-    const checked = try rust.body.check(a, ts, &q, &h, edition);
+    const checked = try rust.body.check(a, ts, &q, &h);
     if (checked.faults.len != 0) {
         std.debug.print("the body check refused it: {t}\n", .{checked.faults[0].code});
         return error.BodyFault;

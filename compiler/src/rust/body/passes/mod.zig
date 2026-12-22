@@ -585,8 +585,8 @@ pub fn checked(c: anytype, t: *const typed.Typed) !?Fault {
         if (around.empty()) return fault;
         if (try safety(a, ts, q, b, t, around)) |inside| return inside;
     }
-    if (comptime @hasField(std.meta.Child(@TypeOf(c)), "edition")) {
-        if (c.edition == .blaze) if (try @import("arms.zig").check(ts, q, b, t)) |fault| return fault;
+    if (comptime @hasDecl(@TypeOf(q.*), "attrs")) {
+        if (b.edition == .blaze) if (try @import("arms.zig").check(ts, q, b, t)) |fault| return fault;
     }
     const const_body = if (sig != null) try @import("../../types/solve/builtin.zig").constBody(q, b.owner) else owner == .const_ or owner == .assoc_const or owner == .anon_const or owner == .static;
     // The attribute marks a body the const evaluator replaces.

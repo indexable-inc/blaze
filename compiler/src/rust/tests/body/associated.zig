@@ -216,7 +216,7 @@ test "rust.body method forwarding through fields" {
         };
         const b = try rust.body.lower(a, &names, d, symbols);
         var cache: solver.Cache = .{};
-        const result = rust.body.checkCached(a, ts, &q, &b, .rust2024, &cache) catch |err| {
+        const result = rust.body.checkCached(a, ts, &q, &b, &cache) catch |err| {
             std.debug.print("{s} {t}\n", .{ case[0], err });
             failed = true;
             continue;

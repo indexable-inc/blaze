@@ -111,7 +111,7 @@ fn examine(q: *Worker, d: ids.Def) anyerror!bool {
     const saved = q.current;
     defer q.current = saved;
     q.current = d.owner();
-    const t = try bodies.check(a, ts, q, &h, home.options.edition);
+    const t = try bodies.check(a, ts, q, &h);
     if (t.faults.len != 0) return q.report(d, t.faults[0].code.state(), @tagName(t.faults[0].code));
     var cache: @import("../../types/mod.zig").solve.Cache = .{};
     return (try @import("facts.zig").collect(a, ts, q, &cache, &h, &t, t.expr_ty[@backingInt(h.value)])).inert;

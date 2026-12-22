@@ -23,7 +23,7 @@ test "rust.flow tuple bindings retain both locals and select the declared fields
     var q = db.worker(a, 0);
     try q.buildIndex();
     const h = try rust.body.lower(a, &names, names.children(names.table.root)[0], symbols);
-    const checked = try rust.body.check(a, ts, &q, &h, .rust2024);
+    const checked = try rust.body.check(a, ts, &q, &h);
     try t.expectEqual(0, checked.faults.len);
     var cache: rust.flow.Cache = .{};
     const result = try rust.flow.runWithItems(a, ts, &q, &cache, &h, &checked, .prim(.u8), .rust2024, true);
@@ -78,7 +78,7 @@ test "rust.flow for head and question mark branch through language items" {
     try q.buildIndex();
     for (names.children(names.table.root)[0..2], [_]usize{ 2, 3 }) |owner, expected| {
         const h = try rust.body.lower(a, &names, owner, symbols);
-        const checked = try rust.body.check(a, ts, &q, &h, .rust2024);
+        const checked = try rust.body.check(a, ts, &q, &h);
         try t.expectEqual(0, checked.faults.len);
         const sig = try q.signature(owner);
         const terms = ts.items(ts.get(sig.sig).sig.tys);

@@ -182,9 +182,9 @@ fn run(comptime what: enum { body, flow, coherence }, in: In, source: []const u8
     } else return error.MissingItem;
     const body = try rust.body.lower(a, home, owner, symbols);
     var answers: rust.types.solve.Cache = .{};
-    const out = try rust.body.checkCached(a, ts, &q, &body, in.edition, &answers);
+    const out = try rust.body.checkCached(a, ts, &q, &body, &answers);
     // An answer that another body left in the cache owes what it owed there.
-    if (what == .flow) try std.testing.expectEqualDeep(out.outlives, (try rust.body.checkCached(a, ts, &q, &body, in.edition, &answers)).outlives);
+    if (what == .flow) try std.testing.expectEqualDeep(out.outlives, (try rust.body.checkCached(a, ts, &q, &body, &answers)).outlives);
     // Each definition of a closure has its answer in the body.
     if (out.faults.len == 0) for (db.definitions) |d| if (d.crate == @backingInt(home.options.id) and q.kind(d) == .closure) try q.answer(d);
     const accepted = out.faults.len == 0 and what == .flow and blk: {

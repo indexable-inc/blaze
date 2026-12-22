@@ -34,7 +34,7 @@ test "rust.flow consuming capture and partial struct move use field drop flags" 
     var q = db.worker(a, 0);
     try q.buildIndex();
     const h = try rust.body.lower(a, &names, names.children(names.table.root)[0], symbols);
-    const t = try rust.body.check(a, ts, &q, &h, .rust2024);
+    const t = try rust.body.check(a, ts, &q, &h);
     var children: std.ArrayList(g.Body) = .empty;
     var cache: rust.flow.Cache = .{};
     const result = try rust.flow.family(a, ts, &q, &cache, &h, &t, t.expr_ty[@backingInt(h.value)], .rust2024, true, &children, .whole);
@@ -50,7 +50,7 @@ test "rust.flow consuming capture and partial struct move use field drop flags" 
         try std.testing.expectEqual(expected, calls);
     }
     const bad = try rust.body.lower(a, &names, names.children(names.table.root)[1], symbols);
-    const typed = try rust.body.check(a, ts, &q, &bad, .rust2024);
+    const typed = try rust.body.check(a, ts, &q, &bad);
     const rejected = try rust.flow.runWithItems(a, ts, &q, &cache, &bad, &typed, typed.expr_ty[@backingInt(bad.value)], .rust2024, true);
     try std.testing.expect(rejected == .fault);
     try std.testing.expectEqual(509, @backingInt(rejected.fault.code));
@@ -196,7 +196,7 @@ test "rust.flow jumps out of n live values share their way down" {
         var q = db.worker(a, 0);
         try q.buildIndex();
         const h = try rust.body.lower(a, &names, names.children(names.table.root)[0], symbols);
-        const t = try rust.body.check(a, ts, &q, &h, .rust2024);
+        const t = try rust.body.check(a, ts, &q, &h);
         var cache: rust.flow.Cache = .{};
         const result = try rust.flow.runWithItems(a, ts, &q, &cache, &h, &t, t.expr_ty[@backingInt(h.value)], .rust2024, true);
         try std.testing.expect(result == .body);

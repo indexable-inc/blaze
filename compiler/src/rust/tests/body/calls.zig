@@ -43,3 +43,19 @@ test "rust.body inferred receivers and operands wait for the goals that decide t
     }
     try t.expectEqual(.type_annotations_needed, try check("fn f<T:R<L>+R<M>>(x:&T)->u8{let s=x.r();s.n()}" ++ defs));
 }
+
+// Every row was run through rustc.
+test "rust.body a type that only diverges is `!`, in every edition" {
+    const defs = " #[lang=\"sized\"] trait Sized{} trait D{fn d()->Self;} impl D for (){fn d(){}} trait Z{} impl Z for !{} impl Z for (){} enum R{A(u8),B} fn d<T:D>()->T{T::d()} fn z<T:Z>()->T{loop{}} fn n<T>()->T{loop{}}";
+    inline for ([_]struct { []const u8, ?typed.Code }{
+        .{ "fn f(r:R){match r{R::A(_)=>d(),R::B=>return};}", .unsatisfied_bound },
+        .{ "fn f(r:R){match r{R::A(_)=>z(),R::B=>return};}", null },
+        .{ "fn f(r:R){match r{R::A(_)=>n(),R::B=>return};}", null },
+        .{ "fn f(r:R){let x=match r{R::A(_)=>d(),R::B=>return};let ():()=x;}", null },
+        .{ "fn f(b:bool){let x=if b{d()}else{return};}", .unsatisfied_bound },
+        .{ "fn f(){let x=return;let y=d();let z=[x,y];}", .unsatisfied_bound },
+    }) |row| for ([_]@import("../../ids.zig").Edition{ .rust2015, .rust2021, .rust2024 }) |edition| {
+        errdefer std.debug.print("row failed {t} {s}\n", .{ edition, row[0] });
+        try std.testing.expectEqual(row[1], try @import("../solve.zig").checkIn(edition, row[0] ++ defs));
+    };
+}

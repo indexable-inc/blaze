@@ -205,7 +205,7 @@ fn judge(rows: *Rows, a: std.mem.Allocator, symbols: *Symbols, ts: ty.Types, sou
     var scratch = std.heap.ArenaAllocator.init(t.allocator);
     defer scratch.deinit();
     const b = try lower(scratch.allocator(), &names, names.children(names.table.root)[0], symbols);
-    const out = try check(scratch.allocator(), ts, &q, &b, .rust2024);
+    const out = try check(scratch.allocator(), ts, &q, &b);
     try t.expect(scratch.queryCapacity() < 1024 * 1024);
     const same = if (want) |code| out.faults.len == 1 and out.faults[0].code == code else out.faults.len == 0;
     if (!same) {
@@ -425,7 +425,7 @@ test "rust.body expanded functions use item signatures" {
             } else return error.MissingHelperCall;
             b.exprs = nodes;
         }
-        const result = try check(a, ts, &q, &b, .rust2024);
+        const result = try check(a, ts, &q, &b);
         try std.testing.expectEqual(0, result.faults.len);
         checked += 1;
     }
