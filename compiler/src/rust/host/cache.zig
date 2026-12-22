@@ -270,7 +270,7 @@ pub const Cache = struct {
 
     /// Images are supplied by unit number. Metadata comes only from earlier
     /// scripts, never from a sibling or an ambient environment variable.
-    pub fn execute(self: *Cache, a: A, compiler: Digest, units: []const Unit, targets: []const bool, images: []const ?Image) ![]const ?host.Output {
+    pub fn execute(self: *Cache, a: A, units: []const Unit, targets: []const bool, images: []const ?Image) ![]const ?host.Output {
         if (images.len != units.len) return error.InvalidHostImageCount;
         const Given = struct {
             images: []const ?Image,
@@ -284,14 +284,14 @@ pub const Cache = struct {
         for (units, images) |unit, image| {
             if (image != null and unit.target.kind != .build) return error.UnexpectedHostImage;
         }
-        return (try self.collect(a, compiler, units, targets, Given{ .images = images })).outputs;
+        return (try self.collect(a, units, targets, Given{ .images = images })).outputs;
     }
 
     /// Like execute, for a supply that can only name a script's image once its
     /// key is known. It gets the keys up to and including the script's. `supply.refused` decides whether a failed script ends the
     /// run. When it returns, that script and everything that needs its output
     /// stay null.
-    pub fn collect(self: *Cache, a: A, compiler: Digest, units: []const Unit, targets: []const bool, supply: anytype) !Collected {
+    pub fn collect(self: *Cache, a: A, units: []const Unit, targets: []const bool, supply: anytype) !Collected {
         const need = try required(a, units, targets);
         const outputs = try a.alloc(?host.Output, units.len);
         const metadata = try a.alloc(?[]const Env, units.len);
@@ -299,7 +299,7 @@ pub const Cache = struct {
         @memset(metadata, null);
         const macros = try a.alloc(?Digest, units.len);
         @memset(macros, null);
-        var planner = host.modules.Planner{ .a = a, .io = self.runner.io, .compiler = compiler, .cache = self };
+        var planner = host.modules.Planner{ .a = a, .io = self.runner.io, .cache = self };
         const ids = try a.alloc(Digest, units.len);
         const ready = try a.alloc(bool, units.len);
         @memset(ready, false);

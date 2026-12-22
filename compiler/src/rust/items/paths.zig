@@ -7,6 +7,7 @@ const ty = @import("../types/ty.zig");
 const fold = @import("../types/fold.zig");
 const lo = @import("lower.zig");
 const Context = @import("context.zig").Context;
+const Said = @import("context.zig").Said;
 const Error = @import("../types/query.zig").Error;
 const Def = ids.Def;
 const Index = tree.Index;
@@ -79,10 +80,13 @@ pub fn args(q: anytype, d: Def, c: *Context, target: Def, arguments: Index, pref
         .paren_args => |a| {
             if (g.count() != supplied.len + 1 or !((try q.trait(target)).flags.paren_sugar)) return q.fail(d, "E0658");
             const inputs = try q.a.alloc(ty.Arg, a.inputs.len);
-            const initial = c.regions;
+            var said: Said = .{};
+            c.said = &said;
+            c.said_depth = 0;
             for (tr.list(a.inputs), inputs) |n, *arg| arg.* = .of(.ty, try lo.lower(q, d, c, n));
             c.input = false;
-            c.output = if (c.regions - initial == 1) try q.types.make(.{ .re_bound = .{ .index = initial, .depth = 0 } }) else null;
+            c.said = null;
+            c.output = said.output();
             const tuple = try q.types.make(.{ .tuple = .{ .elems = try q.types.list(inputs) } });
             const all = try q.a.alloc(ty.Arg, g.count());
             @memcpy(all[0..supplied.len], supplied);
@@ -370,7 +374,8 @@ pub fn inferred(q: anytype, d: Def, subject: ty.Ty, name: ids.Symbol, self_owner
             const i = try q.impl(item);
             try s.visit(q, d, .{ .def = i.trait.?.def, .args = try @import("../types/witness.zig").wrap(q.types, i.trait.?.args, i.self, item) });
         } else {
-            var ctx: Context = .{ .impl_region = @import("generics.zig").implSelfRegions(q, item) };
+            var header: u32 = @import("generics.zig").implSelfRegions(q, item);
+            var ctx: Context = .{ .impl_region = &header };
             try s.bound(q, item, &ctx, q.node(item).item_impl.trait, subject);
         }
         return s.found orelse q.fail(d, "E0220");

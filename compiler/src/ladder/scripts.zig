@@ -1,10 +1,11 @@
-//! zig build host-scripts && zig-out/bin/blaze-ladder --scripts DIR [--all] [--no-macros] [--top=25]
+//! zig build host-scripts && zig-out/bin/blaze-ladder --scripts DIR [--all] [--no-macros | --only-macros] [--top=25]
 //! --ready in place of --scripts only says whether that was done with the keys of this source.
 //! Runs, confined, the build scripts that the pinned sysroot and the first 300
 //! roots of DIR/top5000.tsv need (every root with --all). This compiler compiles
 //! a script that has no program yet, and refuses it by the causes if it cannot.
 //! So it does with the programs that run macro crates, which later rungs start;
-//! --no-macros leaves out those that do not exist yet and that no script calls.
+//! --no-macros leaves out those that do not exist yet and that no script calls. --only-macros makes them, and runs only the
+//! scripts that they need.
 //! Every later rung reads the stored outputs from DIR/host. Work already
 //! stored is not repeated. The scripts of all roots are collected first, and
 //! run in `lanes` processes, those that most roots wait for first: a script that
@@ -35,7 +36,7 @@ const threads = 4;
 const lanes = 4;
 
 /// What the parent tells a lane first, and what a lane answers to each task.
-const Setup = struct { home: S, tools: S, compiler: S, by: S, macros: bool };
+const Setup = struct { home: S, tools: S, by: S, macros: bool };
 const Task = struct { root: S, unit: usize };
 const Done = struct { good: bool, ran: []const S, refused: []const Refusal, compiled: usize, executions: usize };
 
@@ -192,7 +193,7 @@ const Live = struct {
     fn replay(l: *Live, a: A, units: []const Unit, targets: []const bool) !host.Cache.Collected {
         l.a = a;
         defer l.release();
-        const found = try l.cache.collect(a, l.builder.store.compiler, units, targets, l);
+        const found = try l.cache.collect(a, units, targets, l);
         l.release();
         for (found.macros, targets, 0..) |key, target, i| if (target and key != null) try l.macros(units, i, found.macros, found.outputs);
         return found;
@@ -263,8 +264,7 @@ pub fn lane(gpa: A, io: Io, w: *Io.Writer) !u8 {
     const buffer = try keep.alloc(u8, 1 << 20);
     var in = Io.File.stdin().readerStreaming(io, buffer);
     const setup = try std.json.parseFromSliceLeaky(Setup, keep, try in.interface.takeDelimiter('\n') orelse return error.MissingScriptSetup, .{ .allocate = .alloc_always });
-    var store = host.images.Store{ .io = io, .home = setup.home, .tools = setup.tools, .compiler = undefined, .native = try host_program.Compiler.digest(keep) };
-    _ = try std.fmt.hexToBytes(&store.compiler, setup.compiler);
+    const store = host.images.Store{ .io = io, .home = setup.home, .tools = setup.tools, .native = try host_program.Compiler.digest(keep) };
     var log_buffer: [1024]u8 = undefined;
     var log = Io.File.stderr().writerStreaming(io, &log_buffer);
     var live: Live = undefined;
@@ -301,13 +301,16 @@ pub fn finished(a: A, io: Io, home: S, limit: usize, w: *Io.Writer) !u8 {
     return @intFromBool(store.roots < limit);
 }
 
-pub fn run(gpa: A, io: Io, home: S, limit: usize, compiles_macros: bool, top: usize, w: *Io.Writer) !u8 {
+pub const Programs = enum { all, scripts, macros };
+
+pub fn run(gpa: A, io: Io, home: S, limit: usize, programs: Programs, top: usize, w: *Io.Writer) !u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const keep = arena.allocator();
     var scratch = std.heap.ArenaAllocator.init(gpa);
     defer scratch.deinit();
     const dir = try Io.Dir.cwd().realPathFileAlloc(io, home, keep);
+    const compiles_macros = programs != .scripts;
     const store_dir = try path.join(keep, &.{ dir, "host" });
     try Io.Dir.cwd().createDirPath(io, store_dir);
     const lock = try path.join(keep, &.{ store_dir, "lock" });
@@ -322,7 +325,7 @@ pub fn run(gpa: A, io: Io, home: S, limit: usize, compiles_macros: bool, top: us
     defer guard.close(io);
     const user = std.mem.span(@import("../fast/os_fast.zig").getenv("HOME") orelse return error.MissingHome);
     const bin = try std.process.executableDirPathAlloc(io, keep);
-    var builder = try host.images.Builder.install(keep, io, store_dir, try path.join(keep, &.{ user, ".blaze", "bin", "blaze" }), try path.join(keep, &.{ bin, "blaze-host-worker" }), try path.join(keep, &.{ bin, "libblaze-macro-host.dylib" }), try path.join(keep, &.{ bin, "blaze-host-tool" }), try path.join(keep, &.{ user, ".local", "zig" }));
+    var builder = try host.images.Builder.install(keep, io, store_dir, try path.join(keep, &.{ bin, "blaze-host-worker" }), try path.join(keep, &.{ bin, "libblaze-macro-host.dylib" }), try path.join(keep, &.{ bin, "blaze-host-tool" }), try path.join(keep, &.{ user, ".local", "zig" }));
     builder.store.native = try host_program.Compiler.digest(keep);
     try Io.Dir.cwd().createDirPath(io, try path.join(keep, &.{ store_dir, "locks" }));
     // The answers of a probe belong to the front end that is in this very program, and to its library.
@@ -331,7 +334,7 @@ pub fn run(gpa: A, io: Io, home: S, limit: usize, compiles_macros: bool, top: us
     h.update(try session.pinned(keep));
     var by: [32]u8 = undefined;
     h.final(&by);
-    const setup: Setup = .{ .home = builder.store.home, .tools = builder.store.tools, .compiler = try std.fmt.allocPrint(keep, "{x}", .{&builder.store.compiler}), .by = try std.fmt.allocPrint(keep, "{x}", .{&by}), .macros = compiles_macros };
+    const setup: Setup = .{ .home = builder.store.home, .tools = builder.store.tools, .by = try std.fmt.allocPrint(keep, "{x}", .{&by}), .macros = compiles_macros };
     var queue = Queue{ .a = keep, .io = io, .w = w, .store = builder.store, .roots = limit };
     {
         var live: Live = undefined;
@@ -363,6 +366,9 @@ pub fn run(gpa: A, io: Io, home: S, limit: usize, compiles_macros: bool, top: us
                     continue;
                 },
             });
+            if (programs == .macros) for (plan.needed, plan.units) |*needed, unit| {
+                if (unit.target.kind != .proc_macro) needed.* = false;
+            };
             try queue.add(a, &cache, pkg.root, plan.units, plan.needed, compiles_macros);
         }
     }

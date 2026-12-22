@@ -1,10 +1,11 @@
 //! Scores the front end, one rung at a time, over a directory of crates.
 //! Every file is measured alone, so one missing feature never hides another.
 //! zig build ladder -- DIR --rung=syntax [--all-files] [--failures] [--jobs=1]
-//! zig build ladder -- --score [--rung=flow] [--all] [--jobs=4]
+//! zig build ladder -- --score [CORPUS] [--rung=flow] [--all | --ranks=A-B] [--jobs=4]
 //! Every function of the pinned sysroot and the first 300 roots (all 5,000 with --all) on every
 //! rung: ok, gap (we say we do not support it) or wrong (we report an error, or broke our own rule).
 //! --rung stops there, into ladder-300.flow.ledger: `tools/fast.sh ladder --score --rung=flow` after an edit.
+//! --ranks=301-1000 scores those crates alone, so that several checkouts can share the 5,000.
 //! Saved to --ledger=FILE, or ~/.blaze/ladder-{300,5000}.ledger beside the one it replaces.
 //! --since=LEDGER scores only the crates that LEDGER has something against and a tenth of the others, in turn.
 //! The rest is skipped: it keeps an age in the new ledger and counts as nothing.
@@ -19,7 +20,7 @@
 //! The crates and the functions that took the most instructions. See slow.zig.
 //! zig build ladder -- RUSTC/tests/ui --rung=reject [--ledger=FILE]
 //! Programs that rustc refuses: refused with the same code and line, or accepted. See reject.zig.
-//! zig build host-scripts && zig-out/bin/blaze-ladder-dev --scripts ~/.blaze/corpus [--all] [--no-macros]
+//! zig build host-scripts && zig-out/bin/blaze-ladder-dev --scripts ~/.blaze/corpus [--all] [--no-macros | --only-macros]
 //! Run that first, for build-script outputs. See scripts.zig.
 //! --failures adds path, one-based line and zero-based byte offset per failure.
 //! From --rung=items on it lists every failing item: state, rung, reason, path, place, types.
@@ -140,7 +141,7 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
     var explicit_rung = false;
     var build_scripts = false;
     var ready = false;
-    var compiles_macros = true;
+    var programs: @import("scripts.zig").Programs = .all;
     var compare = false;
     var plan = false;
     var slow = false;
@@ -148,6 +149,7 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
     var top: ?usize = null;
     var since: ?[]const u8 = null;
     var seconds: ?u32 = null;
+    var ranks: ?@import("score.zig").Ranks = null;
     var part: ?[]const u8 = null;
     var part_stage: @import("names.zig").Stage = .score;
     var rows = false;
@@ -178,6 +180,8 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
             part_stage = std.meta.stringToEnum(@import("names.zig").Stage, arg["--stage=".len..]) orelse return error.UnknownRung;
         } else if (std.mem.eql(u8, arg, "--rows")) {
             rows = true;
+        } else if (std.mem.startsWith(u8, arg, "--ranks=")) {
+            ranks = try @import("score.zig").Ranks.parse(arg["--ranks=".len..]);
         } else if (std.mem.eql(u8, arg, "--all")) {
             all = true;
         } else if (std.mem.eql(u8, arg, "--fetch")) {
@@ -187,7 +191,9 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
         } else if (std.mem.eql(u8, arg, "--ready")) {
             ready = true;
         } else if (std.mem.eql(u8, arg, "--no-macros")) {
-            compiles_macros = false;
+            programs = .scripts;
+        } else if (std.mem.eql(u8, arg, "--only-macros")) {
+            programs = .macros;
         } else if (std.mem.startsWith(u8, arg, "--names-root=")) {
             opts.names_root = arg["--names-root=".len..];
         } else if (std.mem.startsWith(u8, arg, "--only=")) {
@@ -210,7 +216,7 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
     }
     opts.top = top orelse opts.top;
     // Only score.zig passes this, to a process of its own.
-    if (part) |dir| return @import("names.zig").work(a, io, try @import("../project/files.zig").corpus(a), dir, opts.jobs, part_stage);
+    if (part) |dir| return @import("names.zig").work(a, io, if (roots.items.len == 1) roots.items[0] else return error.ExpectedOneCorpus, dir, opts.jobs, part_stage);
     if (blockers) {
         if (score or !explicit_rung or roots.items.len != 1) return error.ExpectedOneLedgerAndRung;
         return @import("blockers.zig").run(a, io, roots.items[0], opts.rung, top orelse 3, w);
@@ -219,6 +225,7 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
         if (score or compare or plan or roots.items.len != 1) return error.ExpectedOneLedger;
         return @import("slow.zig").run(a, io, roots.items[0], top orelse 20, w);
     }
+    if (ranks != null and (!score or all)) return error.RanksRequireScore;
     if ((since != null or seconds != null) and !score) return error.PartialRequiresScore;
     if (compare) {
         if (score or roots.items.len != 2) return error.ExpectedTwoLedgers;
@@ -234,7 +241,9 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
     }
     if (output != null and !score and opts.rung != .reject) return error.LedgerRequiresScore;
     if (score) {
-        if (fetch or opts.oracle or opts.names_root != null or opts.all_files or roots.items.len != 0) return error.ScoreUsesPinnedInputs;
+        if (fetch or opts.oracle or opts.names_root != null or opts.all_files) return error.ScoreUsesPinnedInputs;
+        if (roots.items.len > 1) return error.ExpectedOneCorpus;
+        const corpus = if (roots.items.len == 1) roots.items[0] else try @import("../project/files.zig").corpus(a);
         const stage: @import("names.zig").Stage = if (!explicit_rung) .score else switch (opts.rung) {
             .names => .names,
             .items => .items,
@@ -243,7 +252,7 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
             .code => .code,
             .lex, .syntax, .graph, .run, .reject => return error.RungHasNoScore,
         };
-        return @import("score.zig").run(a, io, .{ .limit = if (all) 5000 else 300, .jobs = if (opts.jobs == 0) 4 else opts.jobs, .stage = stage, .output = output, .since = since, .seconds = seconds orelse 20 }, w);
+        return @import("score.zig").run(a, io, .{ .corpus = corpus, .ranks = ranks orelse .{ .last = if (all) 5000 else 300 }, .jobs = if (opts.jobs == 0) 4 else opts.jobs, .stage = stage, .output = output, .since = since, .seconds = seconds orelse 20 }, w);
     }
     if (ready) {
         if (roots.items.len != 1) return error.ExpectedOneCorpus;
@@ -251,9 +260,9 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
     }
     if (build_scripts) {
         if (roots.items.len != 1) return error.ExpectedOneCorpus;
-        return @import("scripts.zig").run(a, io, roots.items[0], if (all) 5000 else 300, compiles_macros, opts.top, w);
+        return @import("scripts.zig").run(a, io, roots.items[0], if (all) 5000 else 300, programs, opts.top, w);
     }
-    if (!compiles_macros) return error.NoMacrosRequiresScripts;
+    if (programs != .all) return error.NoMacrosRequiresScripts;
     if (all) return error.AllRequiresScore;
     if (fetch) {
         if (roots.items.len > 1) return error.ExpectedOneCorpus;

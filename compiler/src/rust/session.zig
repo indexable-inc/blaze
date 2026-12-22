@@ -257,9 +257,9 @@ pub const Session = struct {
             return .{ .units = units[0..need.len], .needed = need, .built = built, .ns = ns, .instructions = instructions };
         }
 
-        pub fn prepareHost(p: *Plan, a: A, cache: *@import("host/mod.zig").Cache, compiler: [32]u8, images: []const ?@import("host/mod.zig").Image) !void {
+        pub fn prepareHost(p: *Plan, a: A, cache: *@import("host/mod.zig").Cache, images: []const ?@import("host/mod.zig").Image) !void {
             if (p.cursor != 0) return error.HostPlanAlreadyStarted;
-            p.scripts = try cache.execute(a, compiler, p.units, p.needed, images);
+            p.scripts = try cache.execute(a, p.units, p.needed, images);
         }
 
         pub fn missingOutput(p: *const Plan, index: usize) bool {
