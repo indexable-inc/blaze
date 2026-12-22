@@ -335,14 +335,16 @@ pub const Crate = struct {
         const token = first orelse if (place.node != .none) @backingInt(c.ast(place.buffer).token(place.node)) else return null;
         const at = c.whence(place.buffer, token) catch |err| return if (err == error.InvalidOffset) null else err;
         const src = &c.sources()[@backingInt(at.buffer)];
-        if (src.from == .call) return null;
+        const file, const bytes = if (c.builtins.files.get(at.buffer)) |x| .{ x.file, x.source } else switch (src.from) {
+            .file => |file| .{ file, c.data.items[@backingInt(at.buffer)].src },
+            .call => return null,
+        };
         const starts = src.tokens.starts orelse return null;
-        const bytes = c.data.items[@backingInt(at.buffer)].src;
         if (at.token >= starts.len or starts[at.token] >= bytes.len) return null;
         // An argument is where the person wrote it, whatever macro it went through.
         const o = c.view(place.buffer).origin(token);
         const added = place.buffer != at.buffer and (o.context != .root or o.span.buffer == place.buffer);
-        return .{ .file = src.from.file, .bytes = bytes, .offset = starts[at.token], .len = c.view(at.buffer).word(at.token).len, .expanded = added };
+        return .{ .file = file, .bytes = bytes, .offset = starts[at.token], .len = c.view(at.buffer).word(at.token).len, .expanded = added };
     }
     pub fn faults(c: *const Crate) []const defs.Fault {
         return c.issues.items;

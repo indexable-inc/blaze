@@ -166,6 +166,9 @@ const Attempt = struct { result: Result, args: Term = .no_args };
 /// whose impl needs `S: Sized`.
 const Cycle = enum { fails, passes, holds };
 const Frame = struct { key: Term, cycle: Cycle };
+/// A goal that holds if the goal at `low` of the stack does, which is not proved to the end yet.
+const Held = struct { low: usize, regional: bool, reads: bool };
+const settled = std.math.maxInt(usize);
 const Canonical = struct {
     ts: ty.Types,
     ids: IdMap(Term, Term) = .empty,
@@ -208,6 +211,12 @@ pub fn Solver(comptime Q: type) type {
         goal_limit: usize = 8192,
         remaining: usize = 0,
         cycles: usize = 0,
+        /// The cycles that proved nothing.
+        blind: usize = 0,
+        /// The lowest goal of the stack that the proofs since the last goal began rest on.
+        low: usize = settled,
+        /// Without these, types that hold each other are proved again on every path between them.
+        held: std.array_hash_map.Auto(Term, Held) = .empty,
         closure_reads: usize = 0,
         trace: ?*scoped.Trace = null,
         /// Whether the goals proved so far compared types whose lifetimes this
@@ -306,6 +315,7 @@ pub fn Solver(comptime Q: type) type {
             if (s.depth == 0) {
                 s.remaining = s.goal_limit;
                 s.table.newSearch();
+                s.low = settled;
             }
             // Each condition of an adapter asks for the inner iterator's item again: without this, the
             // work doubles or worse with every adapter.
@@ -347,21 +357,44 @@ pub fn Solver(comptime Q: type) type {
             };
             var all = cycle == .holds;
             var guarded = false;
+            // From here up, a cycle back to a goal proves it.
+            var proves = s.depth;
             var i = s.depth;
             while (i > 0) {
                 i -= 1;
                 const above = s.stack[i];
                 all = all and above.cycle != .fails;
+                if (all) proves = i;
                 if (above.key == key) {
                     // Going round again ends at the trait goal in between.
                     if (cycle == .passes and guarded) break;
                     s.cycles +%= 1;
-                    return if (all and !g.isLocal() and !s.env.isLocal()) yes else ambiguous;
+                    if (all and !g.isLocal() and !s.env.isLocal()) {
+                        s.low = @min(s.low, i);
+                        return yes;
+                    }
+                    s.blind +%= 1;
+                    return ambiguous;
                 }
                 guarded = guarded or above.cycle == .holds;
             }
+            if (global and cycle == .holds) if (s.held.get(g)) |known| if (known.low >= proves) {
+                s.cycles +%= 1;
+                s.low = @min(s.low, known.low);
+                if (known.reads) s.closure_reads +%= 1;
+                s.regional = s.regional or known.regional;
+                return yes;
+            };
             const reads = s.closure_reads;
             const before = s.cycles;
+            const blind = s.blind;
+            const place = s.depth;
+            const below = s.low;
+            s.low = settled;
+            defer s.low = @min(s.low, below);
+            const inside = s.held.count();
+            errdefer s.held.shrinkRetainingCapacity(inside);
+            defer if (place == 0) s.held.clearAndFree(s.table.a);
             s.stack[s.depth] = .{ .key = key, .cycle = cycle };
             s.depth += 1;
             defer s.depth -= 1;
@@ -384,6 +417,30 @@ pub fn Solver(comptime Q: type) type {
             const independent = reads == s.closure_reads;
             // The cache has no room for a debt, so a proof that owes one runs again.
             const indebted = s.table.owed.items.len != snap.owed;
+            if (result.status != .yes) {
+                s.held.shrinkRetainingCapacity(inside);
+                // The next goal at this depth is another one.
+                if (s.low >= place) s.low = settled;
+            } else if (s.low >= place) {
+                // Nothing below is open, so what rested on this goal holds too.
+                for (s.held.keys()[inside..], s.held.values()[inside..]) |held, by| if (!by.reads and !indebted) {
+                    const slot = (1 << 62) | (@as(u64, @backingInt(s.env)) << 30) | @backingInt(held);
+                    s.cache.slot(slot).store(if (by.regional or regional) slot | regional_bit else slot, .monotonic);
+                };
+                s.held.shrinkRetainingCapacity(inside);
+                s.low = settled;
+                if (s.blind == blind) s.cycles = before;
+            } else {
+                for (s.held.values()[inside..]) |*by| {
+                    by.low = @min(by.low, s.low);
+                    by.regional = by.regional or regional;
+                }
+                if (global and cycle == .holds and !indebted) {
+                    // One that is there could not be used here, but still can where it was found.
+                    const kept = try s.held.getOrPut(s.table.a, g);
+                    if (!kept.found_existing) kept.value_ptr.* = .{ .low = s.low, .regional = regional, .reads = !independent };
+                }
+            }
             if (independent and !indebted and result.status == .yes) {
                 // Only the fixed point at the root can publish provisional successes.
                 if (global and (before == s.cycles or s.depth == 1)) s.cache.slot(k).store(if (regional) k | regional_bit else k, .monotonic);
