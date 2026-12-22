@@ -16,7 +16,12 @@ const T = ty.Term;
 const Def = ids.Def;
 const Expr = hir.Expr;
 
-pub const Goal = struct { at: Expr, pred: T };
+pub const Goal = struct {
+    at: Expr,
+    pred: T,
+    /// False where another expression owes the same: what the proof ignored about lifetimes is dropped.
+    owes: bool = true,
+};
 
 pub fn environment(c: anytype) !T {
     if (comptime @hasField(@TypeOf(c.*), "env")) if (c.env) |saved| return saved;
@@ -92,7 +97,9 @@ pub fn owed(c: anytype) ![]const typed.Outlives {
     const env = try environment(c);
     for (list) |o| {
         // A region that is still free may be any region, so erasing it is exact.
-        const args = try fold.erase(c.ts, try c.table.resolve(o.args));
+        var args = try fold.erase(c.ts, try c.table.resolve(o.args));
+        // A method's arguments go on after those of its impl or trait, and only `def`'s own name the debt.
+        if (o.def != Def.none) args = try query.front(c.q, c.ts, o.def, args);
         if (args.isLocal()) return error.OutlivesUndecided;
         const index = switch (o.need) {
             .predicate => |i| i,
@@ -104,9 +111,14 @@ pub fn owed(c: anytype) ![]const typed.Outlives {
                 continue;
             },
             .result => {
-                for (try outlives.formed(c.ts, c.q, o.def, comptime @hasDecl(@TypeOf(c.q.*), "adt"))) |b| {
+                // An operator on a place that is changed calls the mutable method in the end (`operator.mutate`).
+                const def = if (o.at) |at| switch (c.b.exprs[@backingInt(at)]) {
+                    .index, .unary => if (c.resolution[@backingInt(at)] == .item) c.resolution[@backingInt(at)].item.def else o.def,
+                    else => o.def,
+                } else o.def;
+                for (try outlives.formed(c.ts, c.q, def, comptime @hasDecl(@TypeOf(c.q.*), "adt"))) |b| {
                     if (try outlives.judge(c.ts, c.q, env, &c.table.closures, try fold.subst(c.ts, b.subject, args), b.bound) == .proved) continue;
-                    try out.put(c.a, .{ .at = o.at orelse return error.OutlivesUnplaced, .def = o.def, .need = .result, .args = args, .subject = .err, .bound = .re_erased }, {});
+                    try out.put(c.a, .{ .at = o.at orelse return error.OutlivesUnplaced, .def = def, .need = .result, .args = args, .subject = .err, .bound = .re_erased }, {});
                     break;
                 }
                 continue;
@@ -280,7 +292,7 @@ fn settle(c: anytype, s: anytype, i: u32) !void {
     const g = c.waits.slots.items[i].goal;
     // What a proof owes belongs to this goal, however often it is proved.
     const mark = c.table.owed.items.len;
-    defer place(c, mark, g.at);
+    defer if (g.owes) place(c, mark, g.at) else c.table.owed.shrinkRetainingCapacity(mark);
     const reads = s.closure_reads;
     const special = try @import("closure.zig").prove(c, s, g.pred);
     if (special != null and special.?.status == .yes) try s.oweGoal(g.pred, false);
@@ -295,9 +307,8 @@ fn settle(c: anytype, s: anytype, i: u32) !void {
             if (c.ts.tag(g.pred) != .is_projection) return c.fault(g.at, .unsatisfied_bound, g.pred, failed);
             const p = c.ts.get(g.pred).is_projection;
             const tr = c.q.parent(p.def) orelse return error.MissingProjectionParent;
-            const n = (try c.q.generics(tr)).count();
             // Without the trait there is no value to disagree with.
-            var goal = c.ts.get(try s.traitGoal(tr, try c.ts.list(c.ts.items(p.args)[0..n]))).is_trait;
+            var goal = c.ts.get(try s.traitGoal(tr, try query.front(c.q, c.ts, tr, p.args))).is_trait;
             goal.regions = p.regions;
             const bound = try c.ts.make(.{ .is_trait = goal });
             const missing = (try s.prove(bound)).status == .no;
@@ -362,11 +373,11 @@ fn expand(c: anytype, s: anytype) !void {
         const g = slot.goal;
         goals.clearRetainingCapacity();
         const mark = c.table.owed.items.len;
-        defer place(c, mark, g.at);
+        defer if (g.owes) place(c, mark, g.at) else c.table.owed.shrinkRetainingCapacity(mark);
         const found = try s.expand(g.pred, &goals) orelse if (try s.split(g.pred, &goals)) solver.Expansion{} else continue;
         slot.state = .done;
         w.live -= 1;
-        for (goals.items) |pred| try c.pending.append(c.a, .{ .at = g.at, .pred = try fold.eraseFree(c.ts, pred) });
+        for (goals.items) |pred| try c.pending.append(c.a, .{ .at = g.at, .pred = try fold.eraseFree(c.ts, pred), .owes = g.owes });
         const value = found.value orelse continue;
         const actual = try deferProjections(c, g.at, try fold.eraseFree(c.ts, value));
         const wanted = try deferProjections(c, g.at, found.expected);

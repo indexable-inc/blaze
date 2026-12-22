@@ -586,6 +586,10 @@ pub const SsaBuilder = struct {
         return self.emitBody(.{ .op = .global_addr, .ty = .ptr, .lhs = byte_offset });
     }
 
+    pub fn threadAddr(self: *SsaBuilder, number: u32) !ValueId {
+        return self.emitBody(.{ .op = .thread_addr, .ty = .ptr, .lhs = number });
+    }
+
     pub fn externAddr(self: *SsaBuilder, sym_id: u32) !ValueId {
         return self.emitBody(.{ .op = .extern_addr, .ty = .ptr, .lhs = sym_id });
     }

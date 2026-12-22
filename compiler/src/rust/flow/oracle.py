@@ -12,7 +12,8 @@ cases.extend((source, "0", result) if source.startswith("fn f()") and f'"{source
     r'\.\{ "((?:fn f|impl<)(?:[^"\\]|\\.)+)", (\d+) \}', fixtures))
 cases.extend((source, code, None) for source, code in re.findall(
     r'\.\{ \.refused, "((?:fn f)(?:[^"\\]|\\.)+)", (\d+) \}', fixtures))
-rows = [line for line in fixtures.splitlines() if line.lstrip().startswith(".{") and ('"fn f' in line or '"impl<' in line)]
+rows = [line for line in fixtures.splitlines() if line.lstrip().startswith(".{") and ('"fn f' in line or '"impl<' in line)
+        and '" ++ ' not in line]  # The items added to these stand in for the library.
 assert rows and len(cases) == len(rows), "unrecognized flow oracle row"
 # Use the real traits for the drop and receiver-activation fixtures.
 cases.extend([

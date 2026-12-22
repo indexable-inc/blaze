@@ -7,7 +7,8 @@ const fold = @import("../types/fold.zig");
 const paths = @import("paths.zig");
 const params = @import("generics.zig");
 const Context = @import("context.zig").Context;
-const Error = @import("../types/query.zig").Error;
+const query = @import("../types/query.zig");
+const Error = query.Error;
 const Def = ids.Def;
 const Index = tree.Index;
 
@@ -33,7 +34,7 @@ pub fn typeOf(q: anytype, d: Def) Error!ty.Ty {
             };
         },
         .opaque_type => {
-            const owner = q.parent(d) orelse return q.fail(d, "opaque without parent");
+            const owner = query.definer(q, d) orelse return q.fail(d, "opaque without parent");
             if (q.kind(owner) == .fn_ or q.kind(owner) == .assoc_fn) {
                 const sig = try q.signature(owner);
                 c.regions = sig.regions;
@@ -41,6 +42,8 @@ pub fn typeOf(q: anytype, d: Def) Error!ty.Ty {
                 const ret = terms[terms.len - 1].term();
                 const k = q.types.get(ret);
                 if (k == .alias and k.alias.def == d) return ret;
+                // `'_` in a bound counts as a capture, as it does where the signature names this type.
+                c.output = try @import("signature.zig").elidedOutput(q, owner, sig.has_self, terms[0 .. terms.len - 1]);
             }
             return opaqueType(q, owner, &c, d);
         },
@@ -161,7 +164,14 @@ pub fn lower(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
             const target = q.find(d, n) orelse return q.fail(d, "unindexed impl Trait");
             return switch (q.kind(target)) {
                 .param_impl => q.param(target),
-                .opaque_type => opaqueType(q, d, c, target),
+                .opaque_type => blk: {
+                    if (q.kind(d) != .opaque_type) break :blk opaqueType(q, d, c, target);
+                    // One in a bound of another captures from the signature that has both, not from the binder of the bound.
+                    const owner = query.definer(q, target) orelse return q.fail(d, "opaque without parent");
+                    var outer = c.*;
+                    outer.regions = if (q.kind(owner) == .fn_ or q.kind(owner) == .assoc_fn) (try q.signature(owner)).regions else 0;
+                    break :blk opaqueType(q, owner, &outer, target);
+                },
                 else => q.fail(d, "E0562"),
             };
         },

@@ -37,13 +37,20 @@ pub fn evaluate(s: anytype, goal: Term) anyerror!?Result {
             else => return null,
         };
         if (lang != .@"fn" and lang != .fn_once and lang != .fn_mut) return null;
-        const answer = switch (k) {
-            .fn_def => |f| try constItem(s, f.def, f.args, p.is_trait.constness, goal),
-            .closure => |c| if ((try s.closure(c.def)).signature.constness == .const_) try constClosure(s, c.def, c.args, p.is_trait.constness) else return null,
+        switch (k) {
+            .fn_def => {},
+            .closure => |c| if ((try s.closure(c.def)).signature.constness != .const_) return null,
             // A pointer forgets what it points to.
             else => return null,
+        }
+        // The signature comes first: it can say what the item's own arguments are, which its bounds need.
+        const call = try callable(s, lang.?, k, goal, args) orelse return null;
+        if (call.status != .yes) return call;
+        return switch (k) {
+            .fn_def => |f| try constItem(s, f.def, f.args, p.is_trait.constness, goal),
+            .closure => |c| try constClosure(s, c.def, c.args, p.is_trait.constness),
+            else => unreachable,
         };
-        return if (answer.status == .yes) callable(s, lang.?, k, goal, args) else answer;
     }
     if (lang) |item| switch (item) {
         .pointee_trait, .discriminant_kind => {
@@ -209,7 +216,8 @@ fn constDestruct(s: anytype, tr: Def, t: Term, k: ty.Kind, condition: ty.Constne
             if (adt.flags.owned_box) return error.ConstOwnedPointeeDrop;
             const drop = s.q.lang(.drop) orelse return error.MissingDropLangItem;
             const args = try s.ts.list(&.{.of(.ty, t)});
-            if (try s.selectImpl(drop, args) != null) {
+            const custom = s.selectImpl(drop, args) catch |err| return if (err == error.AmbiguousImpl and t.isLocal()) maybe else err;
+            if (custom != null) {
                 const destructor: Requirement = .{ .tr = drop, .constness = condition };
                 const answer = try destructor.prove(s, t);
                 if (answer.status != .yes) return answer;
@@ -311,8 +319,7 @@ fn constClosure(s: anytype, closure: Def, args: Term, condition: ty.Constness) a
     const parent = s.q.parent(item) orelse return error.MissingMethodOwner;
     if (s.q.kind(parent) != .trait) return constBounds(s, parent, args, condition);
     if (!(try s.q.trait(parent)).flags.const_) return yes;
-    const own = s.ts.items(args)[0..(try s.q.generics(parent)).count()];
-    return s.prove(try s.ts.make(.{ .is_trait = .{ .trait = parent, .args = try s.ts.list(own), .regions = 0, .polarity = .positive, .constness = condition } }));
+    return s.prove(try s.ts.make(.{ .is_trait = .{ .trait = parent, .args = try query.front(s.q, s.ts, parent, args), .regions = 0, .polarity = .positive, .constness = condition } }));
 }
 /// The `[const]` bounds of an item, each as strong as the caller needs.
 fn constBounds(s: anytype, d: Def, args: Term, condition: ty.Constness) anyerror!Result {
@@ -325,6 +332,21 @@ fn constBounds(s: anytype, d: Def, args: Term, condition: ty.Constness) anyerror
     }
     return yes;
 }
+/// Whether constant evaluation may run this body, under its `[const]` bounds. The signature does not
+/// say so for a method of a const trait or impl: its callers ask for the impl.
+pub fn constBody(q: anytype, d: Def) !bool {
+    if ((try q.signature(d)).constness == .const_) return true;
+    if (q.kind(d) != .assoc_fn) return false;
+    const parent = q.parent(d) orelse return error.MissingMethodOwner;
+    return switch (q.kind(parent)) {
+        .impl => if ((try q.impl(parent)).trait) |tr| tr.constness == .const_ else false,
+        .trait => (try q.trait(parent)).flags.const_ and !excluded(q, d),
+        else => false,
+    };
+}
+fn excluded(q: anytype, d: Def) bool {
+    return if (comptime @hasDecl(@import("std").meta.Child(@TypeOf(q)), "keptFromConstants")) q.keptFromConstants(d) else false;
+}
 /// Whether constant evaluation may call this item. A `[const]` bound of the
 /// item must hold as strongly as the caller needs.
 pub fn constItem(s: anytype, d: Def, args: Term, condition: ty.Constness, goal: Term) anyerror!Result {
@@ -336,18 +358,20 @@ pub fn constItem(s: anytype, d: Def, args: Term, condition: ty.Constness, goal: 
     }
     if (s.q.kind(d) != .assoc_fn) return check(false, goal);
     const parent = s.q.parent(d) orelse return error.MissingMethodOwner;
-    const own = s.ts.items(args);
-    const count = (try s.q.generics(parent)).count();
-    if (count > own.len) return error.MissingTraitArguments;
     var tr = parent;
-    var trait_args = try s.ts.list(own[0..count]);
+    var trait_args = try query.front(s.q, s.ts, parent, args);
     if (s.q.kind(parent) == .impl) {
         const header = (try s.q.impl(parent)).trait orelse return check(false, goal);
         if (header.constness != .const_) return check(false, goal);
         tr = header.def;
         trait_args = try fold.subst(s.ts, header.args, trait_args);
     }
-    if (s.q.kind(tr) != .trait or !(try s.q.trait(tr)).flags.const_) return check(false, goal);
+    if (s.q.kind(tr) != .trait) return check(false, goal);
+    const facts = try s.q.trait(tr);
+    if (!facts.flags.const_) return check(false, goal);
+    for (facts.items) |item| {
+        if (s.q.kind(item) == .assoc_fn and s.q.name(item) == s.q.name(d) and excluded(s.q, item)) return check(false, goal);
+    }
     return s.prove(try s.ts.make(.{ .is_trait = .{ .trait = tr, .args = trait_args, .regions = 0, .polarity = .positive, .constness = condition } }));
 }
 

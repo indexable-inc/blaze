@@ -132,7 +132,7 @@ const Reveal = struct {
         if (s.ts.tag(x) != .alias) return x;
         const alias = s.ts.get(x).alias;
         if (alias.kind != .opaque_) return x;
-        const owner = s.q.parent(alias.def) orelse return error.GapOpaqueDefinition;
+        const owner = @import("../types/query.zig").definer(s.q, alias.def) orelse return error.GapOpaqueDefinition;
         // The impl that `Self` selects declares its own.
         if (s.q.parent(owner)) |p| if (s.q.kind(p) == .trait) return error.GapTraitOpaque;
         switch (s.q.kind(owner)) {
@@ -146,7 +146,7 @@ const Reveal = struct {
 };
 
 /// What item queries ask of the parts above them.
-pub const above: DB.Above = .{ .closures = &@import("../body/closures.zig").closures, .constant = &constantOf };
+pub const above: DB.Above = .{ .closures = &@import("../body/closures.zig").closures, .constant = &constantOf, .inert = &@import("../flow/build/promote.zig").inertConstant };
 
 fn constantOf(q: *DB.Worker, d: Def, args: T) A.Error!Answer {
     return (Queue.evaluator(q) catch return error.OutOfMemory).constant(d, args);
@@ -335,20 +335,23 @@ pub const Queue = struct {
     }
 
     fn bind(self: *Queue, d: Def, depth: u32) anyerror!void {
-        if (has(self.q, d, "thread_local")) return error.GapThreadLocal;
+        const thread = has(self.q, d, "thread_local");
+        if (thread and self.program != null) return error.ThreadLocalInConstant;
         if (has(self.q, d, "linkage")) return error.GapLinkage;
         const node = self.q.node(d);
         if (node != .item_static or node.item_static.value == .none) return error.GapForeignStatic;
         const mutable = node.item_static.flags.is_mut;
         if (mutable and self.program != null) return error.MutableStaticInConstant;
-        if (self.pool.statics.contains(d)) return;
+        if (self.pool.statics.contains(d) or self.pool.threads.contains(d)) return;
         errdefer if (self.out.constant == Def.none) {
             self.out.constant = d;
         };
         if (depth >= 128) return error.ConstantDepth;
         const body = try self.graph(try .closed(self, d, T.no_args));
         const image = try self.run(body, T.no_args, depth + 1);
-        try self.pool.static(d, image, mutable or !try self.frozen(try self.represent(body.locals[0].ty, T.no_args)));
+        const t = try self.represent(body.locals[0].ty, T.no_args);
+        const writable = mutable or !try self.frozen(t);
+        if (thread) try self.pool.threadLocal(d, t, image, writable) else try self.pool.static(d, image, writable);
     }
 
     /// Whether a shared reference to a value of `t` rules out writes to it.
@@ -655,6 +658,14 @@ pub const Queue = struct {
                 block.* = .{ .origin = block.origin, .statements = .{}, .terminator = .unreachable_ };
                 continue;
             }
+            switch (block.terminator) {
+                // The type alone says which function runs, so the value may come from anywhere: `twice(&g)()`.
+                inline .call, .tail_call => |*c| if (c.callee != .constant) {
+                    const item = try cfg.operandType(self.ts, body.locals, body.projections, c.callee);
+                    if (self.ts.tag(item) == .fn_def) c.callee = .{ .constant = .{ .ty = item, .value = .zero_sized } };
+                },
+                else => {},
+            }
             block.* = try self.visit(block.*, args, depth, body);
             const range = block.statements;
             for (statements[range.start..][0..range.len]) |*stmt| {
@@ -775,8 +786,10 @@ pub const Queue = struct {
             return if (self.ts.tag(v) == .list) self.concrete(v, args) else self.represent(v, args);
         }
         if (V == cfg.Rvalue and v == .cast and v.cast.kind == .witness) return .{ .use = try self.visit(v.cast.value, args, depth, parent) };
-        // This tier and its oracle both use panic=abort.
-        if (V == cfg.Unwind) return .unreachable_;
+        if (V == cfg.Unwind) return switch (@import("../package/cfg.zig").panic) {
+            .abort => .unreachable_,
+            .unwind => @compileError("code/ refuses every unwind edge"),
+        };
         var out = v;
         switch (@typeInfo(V)) {
             .@"struct" => inline for (comptime std.meta.fieldNames(V)) |field| {
@@ -793,6 +806,7 @@ pub const Queue = struct {
             .optional => if (v) |x| return try self.visit(x, args, depth, parent),
             else => {},
         }
+        if (V == cfg.Rvalue and v == .thread_local) try self.bind(v.thread_local, depth);
         if (V == cfg.Constant) {
             if (self.ts.tag(out.ty) == .fn_def) {
                 if (try self.dispatch.intrinsic(self, out.ty)) return out;

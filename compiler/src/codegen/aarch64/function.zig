@@ -282,9 +282,16 @@ pub fn compileFunction(
                     if (op == .extern_addr) {
                         try extern_patches.append(allocator, .{ .word_idx = patch_idx, .sym_id = lhss[i], .rd = rd });
                     } else {
-                        try global_patches.append(allocator, .{ .word_idx = patch_idx, .offset = lhss[i], .rd = rd });
+                        try global_patches.append(allocator, .{ .word_idx = patch_idx, .target = .{ .global = lhss[i] }, .rd = rd });
                     }
                     if (dst.tag != .reg) try emitStoreToLoc(allocator, code, dst, rd);
+                },
+                .thread_addr => {
+                    if (mode.isSfi()) return error.UnconfinedMemForbiddenInSfi;
+                    const patch_idx: u32 = @intCast(code.items.len);
+                    try code.appendSlice(allocator, &.{ enc.NOP, enc.NOP, enc.NOP, enc.NOP });
+                    try global_patches.append(allocator, .{ .word_idx = patch_idx, .target = .{ .thread = lhss[i] }, .rd = 0 });
+                    try emitStoreToLoc(allocator, code, dst, 0);
                 },
                 .copy => {
                     const src_r = try emitLoadFromLoc(allocator, code, func, mode, locs[lhss[i]], SCR0);

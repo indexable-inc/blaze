@@ -92,6 +92,8 @@ fn capture(c: anytype, s: *Scope, x: *const h.Closure, out: *t.Closure) anyerror
         var precise = c.edition == .rust2021 or c.edition == .rust2024 or c.edition == .blaze;
         var indirect = false;
         var raw = false;
+        // An impl of `Deref` or `Index` borrows what it is called on, and gives no place inside it.
+        var called = false;
         if (use.nested) |inner| {
             // Constructing the inner closure consumes its final captures,
             // regardless of how often its body uses the same place.
@@ -115,13 +117,17 @@ fn capture(c: anytype, s: *Scope, x: *const h.Closure, out: *t.Closure) anyerror
             const idx = @backingInt(s.chain.items[i]);
             const value = c.table.shallow(c.expr_ty[idx]);
             const op = c.b.exprs[idx];
-            while (c.ts.tag(base) == .ref) {
-                const target = c.table.shallow(c.ts.get(base).ref.ty);
+            const steps = s.derefs.get(s.chain.items[i + 1]);
+            var left = if (steps) |d| d.n else 0;
+            while (c.ts.tag(base) == .ref or (op != .unary and left != 0 and @import("operator.zig").contents(c, base) != null)) {
+                left -|= 1;
+                const boxed = @import("operator.zig").contents(c, base);
+                const target = boxed orelse c.table.shallow(c.ts.get(base).ref.ty);
                 if (precise and !x.by_move) {
                     id = try places.intern(c.a, .{ .local = use.local, .parent = id, .field = null }, target);
                 } else {
                     precise = false;
-                    indirect = true;
+                    indirect = indirect or boxed == null;
                 }
                 base = target;
                 if (op == .unary) break;
@@ -133,10 +139,19 @@ fn capture(c: anytype, s: *Scope, x: *const h.Closure, out: *t.Closure) anyerror
                     base = value;
                     continue;
                 }
-                if (c.ts.tag(base) != .ptr) return error.TraitDerefCapture;
+                if (c.ts.tag(base) != .ptr) {
+                    precise = false;
+                    called = true;
+                    base = value;
+                    continue;
+                }
                 raw = true;
                 break;
             }
+            if (steps) |d| if (!d.open) {
+                precise = false;
+                called = true;
+            };
             if (op == .index) precise = false;
             if (precise and op == .field) {
                 if (c.ts.tag(base) == .adt) {
@@ -185,7 +200,7 @@ fn capture(c: anytype, s: *Scope, x: *const h.Closure, out: *t.Closure) anyerror
             else => {},
         };
 
-        const moved = borrow == null and !try copied(c, base);
+        const moved = !called and borrow == null and !try copied(c, base);
         const write = borrow == .mut;
         const access: Mode = if (moved) .value else if (!write) .shared else if (indirect) .unique else .mutable;
         places.record(id, out, access, x.by_move);
@@ -214,13 +229,15 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
     }
     var regions: u32 = 0;
     var kind: ty.ClosureKind = .fn_;
+    var named: ty.List = .no_args;
     const expected: []const ty.Arg = if (hint) |v| switch (c.ts.get(c.table.shallow(v))) {
         .fn_ptr => |p| blk: {
             regions = p.regions;
+            if (regions != 0) named = c.ts.get(c.ts.get(try fold.eraseFree(c.ts, c.table.shallow(v))).fn_ptr.sig).sig.tys;
             break :blk c.ts.items(c.ts.get(try fold.erase(c.ts, p.sig)).sig.tys);
         },
-        .infer => try expectations(c, e, c.table.shallow(v), &regions, &kind),
-        .dynamic => |obj| try objectSignature(c, obj, &regions),
+        .infer => try expectations(c, e, c.table.shallow(v), &regions, &kind, &named),
+        .dynamic => |obj| try objectSignature(c, obj, &regions, &named),
         .alias => return error.UnnormalizedClosureExpectation,
         else => &.{},
     } else &.{};
@@ -251,7 +268,7 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
     _ = try c.expr(x.body, c.output);
     args[x.params.len] = .of(.ty, c.output);
     const sig = try c.ts.make(.{ .sig = .{ .tys = try c.ts.list(args), .flags = .{}, .abi = .empty } });
-    var out: t.Closure = .{ .def = x.def, .kind = kind, .signature = .{ .regions = if (regions != 0) regions else elided, .sig = sig, .constness = if (x.is_const) .const_ else .not }, .captures = &.{} };
+    var out: t.Closure = .{ .def = x.def, .kind = kind, .signature = .{ .regions = if (regions != 0) regions else elided, .sig = sig, .constness = if (x.is_const) .const_ else .not, .bound = if (regions != 0) named else .no_args }, .captures = &.{} };
     try capture(c, &scope, x, &out);
     const result = try @import("coroutine.zig").resultType(c, x, &out);
     try c.lambda.index.put(c.a, x.def, c.lambda.closures.items.len);
@@ -353,12 +370,12 @@ pub fn erasedRegions(ts: ty.Types, v: T) !u32 {
 
 // The existential projection omits Self. It supplies an expectation
 // without turning a borrowing closure into a function pointer.
-fn objectSignature(c: anytype, obj: @FieldType(ty.Kind, "dynamic"), regions: *u32) ![]const ty.Arg {
+fn objectSignature(c: anytype, obj: @FieldType(ty.Kind, "dynamic"), regions: *u32, named: *ty.List) ![]const ty.Arg {
     const output = c.q.lang(.fn_once_output) orelse return &.{};
     const erased = try c.a.alloc(ty.Arg, obj.regions);
     @memset(erased, .of(.region, .re_erased));
     const preds = if (obj.regions == 0) obj.preds else try fold.open(c.ts, obj.preds, try c.ts.list(erased));
-    for (c.ts.items(preds)) |arg| {
+    for (c.ts.items(preds), 0..) |arg, i| {
         const k = c.ts.get(arg.term());
         if (k != .exists_projection or k.exists_projection.def != output) continue;
         const p = k.exists_projection;
@@ -369,14 +386,30 @@ fn objectSignature(c: anytype, obj: @FieldType(ty.Kind, "dynamic"), regions: *u3
         @memcpy(values[0..inputs.len], inputs);
         values[inputs.len] = p.term;
         regions.* = obj.regions;
+        if (obj.regions != 0) named.* = try bySelf(c, c.ts.items(obj.preds)[i].term());
         return values;
     }
     return &.{};
 }
 
+/// The inputs and the result that a projection of a callable's output gives, under its binder.
+fn bySelf(c: anytype, pred: T) !ty.List {
+    const args, const output = switch (c.ts.get(pred)) {
+        inline .is_projection, .exists_projection => |p| .{ c.ts.items(p.args), p.term },
+        else => return .no_args,
+    };
+    const tuple = c.ts.get(c.table.shallow(args[args.len - 1].term()));
+    if (tuple != .tuple) return .no_args;
+    const inputs = c.ts.items(tuple.tuple.elems);
+    const all = try c.a.alloc(ty.Arg, inputs.len + 1);
+    @memcpy(all[0..inputs.len], inputs);
+    all[inputs.len] = output;
+    return fold.eraseFree(c.ts, try c.ts.list(all));
+}
+
 /// `kind`: what the bounds ask at most. `F: FnOnce()` makes a closure that one call uses up,
 /// whatever its body does.
-fn expectations(c: anytype, e: E, self: T, regions: *u32, kind: *ty.ClosureKind) ![]const ty.Arg {
+fn expectations(c: anytype, e: E, self: T, regions: *u32, kind: *ty.ClosureKind, named: *ty.List) ![]const ty.Arg {
     var found: ?Bound = null;
     var asked: ?ty.ClosureKind = null;
     const calls = @import("calls.zig");
@@ -388,6 +421,7 @@ fn expectations(c: anytype, e: E, self: T, regions: *u32, kind: *ty.ClosureKind)
         if (c.ts.tag(goal.pred) == .is_trait and (asked == null or @backingInt(b.kind) < @backingInt(asked.?))) asked = b.kind;
         if (found != null and found.?.output != null) continue;
         found = b;
+        named.* = if (b.output != null) try bySelf(c, goal.pred) else .no_args;
         regions.* = @max(regions.*, switch (c.ts.get(goal.pred)) {
             inline .is_trait, .is_projection => |p| p.regions,
             else => unreachable,

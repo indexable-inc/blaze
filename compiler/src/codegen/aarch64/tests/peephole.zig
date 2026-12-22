@@ -329,7 +329,7 @@ test "peephole preserves every module relocation and reserved word" {
     var calls = [_]t.CallPatch{.{ .word_idx = 1, .callee = 8 }};
     var functions = [_]t.FnAddrPatch{.{ .word_idx = 3, .target_fn = 9, .rd = 0 }};
     var rodata = [_]t.RodataPatch{.{ .word_idx = 5, .rodata_offset = 24, .rd = 1 }};
-    var globals = [_]t.GlobalPatch{.{ .word_idx = 7, .offset = 16, .rd = 2 }};
+    var globals = [_]t.GlobalPatch{.{ .word_idx = 7, .target = .{ .global = 16 }, .rd = 2 }};
     var externs = [_]t.ExternPatch{.{ .word_idx = 11, .sym_id = 7, .rd = 3 }};
     var words: [16]u32 = @splat(enc.NOP);
     words[0] = enc.movReg(0, 0);

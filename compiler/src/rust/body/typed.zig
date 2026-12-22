@@ -57,7 +57,7 @@ pub const Capture = struct {
 pub const Closure = struct {
     def: Def,
     kind: ty.ClosureKind,
-    signature: struct { regions: u32, sig: ty.Sig, constness: ty.Constness = .not },
+    signature: struct { regions: u32, sig: ty.Sig, constness: ty.Constness = .not, bound: ty.List = .no_args },
     captures: []const Capture,
     /// For coroutines.
     yield_ty: ty.Ty = .unit,
@@ -72,7 +72,7 @@ pub const Closure = struct {
         for (args, cl.captures) |*arg, cap| arg.* = .of(.ty, cap.ty);
         try table.closures.put(table.a, cl.def, .{
             .kind = cl.kind,
-            .signature = .{ .regions = cl.signature.regions, .sig = cl.signature.sig, .constness = cl.signature.constness, .has_self = false },
+            .signature = .{ .regions = cl.signature.regions, .sig = cl.signature.sig, .constness = cl.signature.constness, .bound = cl.signature.bound, .has_self = false },
             .captures = try table.ts.list(args),
         });
     }
@@ -166,6 +166,8 @@ pub const Code = enum(u16) {
     missing_field = 63,
     array_pattern_length = 527,
     array_pattern_minimum = 528,
+    /// The length depends on a parameter, or a pattern with a rest cannot say what it is.
+    array_pattern_open = 730,
     expected_sequence = 529,
     /// A pattern names a constant whose value depends on a parameter.
     open_constant = 158,
@@ -189,6 +191,7 @@ pub const Code = enum(u16) {
     missing_capability = 60011,
     ambiguous_capability = 60012,
     not_const = 15,
+    thread_local_in_constant = 625,
     /// A type that stands for the members of an `inline for` reaches code outside it.
     member_escapes = 2,
     other = 1,
@@ -196,7 +199,7 @@ pub const Code = enum(u16) {
     pub fn state(code: Code) @import("../state.zig").State {
         return switch (code) {
             .gap => .gap,
-            .argument_count, .variadic_argument_count, .unpromoted_variadic, .wrong_generic_count, .not_a_struct_field, .unsatisfied_bound, .projection_mismatch, .type_annotations_needed, .mismatched_types, .cast_to_bool, .cast_to_char, .non_primitive_cast, .invalid_cast, .no_field, .no_method, .not_callable, .ambiguous_method, .not_dereferencable, .not_iterable, .private, .non_exhaustive, .refutable, .duplicate_field, .missing_field, .array_pattern_length, .array_pattern_minimum, .expected_sequence, .thin_to_wide, .invalid_operand, .integer_out_of_range, .invalid_place, .needs_unsafe, .wildcard_enum_arm, .write_the_type, .no_such_member, .witness_unreached, .ambiguous_witness, .witness_escapes, .not_a_witness, .missing_capability, .ambiguous_capability, .not_const, .member_escapes, .open_constant, .other => .wrong,
+            .argument_count, .variadic_argument_count, .unpromoted_variadic, .wrong_generic_count, .not_a_struct_field, .unsatisfied_bound, .projection_mismatch, .type_annotations_needed, .mismatched_types, .cast_to_bool, .cast_to_char, .non_primitive_cast, .invalid_cast, .no_field, .no_method, .not_callable, .ambiguous_method, .not_dereferencable, .not_iterable, .private, .non_exhaustive, .refutable, .duplicate_field, .missing_field, .array_pattern_length, .array_pattern_minimum, .array_pattern_open, .expected_sequence, .thin_to_wide, .invalid_operand, .integer_out_of_range, .invalid_place, .needs_unsafe, .wildcard_enum_arm, .write_the_type, .no_such_member, .witness_unreached, .ambiguous_witness, .witness_escapes, .not_a_witness, .missing_capability, .ambiguous_capability, .not_const, .member_escapes, .open_constant, .other, .thread_local_in_constant => .wrong,
         };
     }
 };

@@ -7,6 +7,7 @@ const typed = @import("../../body/typed.zig");
 const g = @import("../graph.zig");
 const ty = @import("../../types/ty.zig");
 const ids = @import("../../ids.zig");
+const fold = @import("../../types/fold.zig");
 const Facts = @import("facts.zig").Facts;
 const T = ty.Ty;
 /// A captured place is built on a stand-in for the variable that it starts
@@ -139,8 +140,9 @@ pub fn child(a: std.mem.Allocator, ts: ty.Types, h: *const hir.Body, t: *const t
     const cl = h.exprs[e].closure;
     const info = &t.closures[facts.closures.get(cl.def) orelse return error.GapClosureInfo];
     const sig = ts.items(ts.get(info.signature.sig).sig.tys);
-    const output = sig[sig.len - 1].term();
-    if (ts.tag(output) == .ref) return error.GapClosureReturnRegions;
+    const late = try a.alloc(ty.Arg, info.signature.regions);
+    @memset(late, .of(.region, .re_erased));
+    const output = try fold.erase(ts, try fold.open(ts, sig[sig.len - 1].term(), try ts.list(late)));
     const params = try a.alloc(hir.Pat, cl.params.len);
     for (params, cl.params) |*p, arg| p.* = arg.pat;
     var view = h.*;
