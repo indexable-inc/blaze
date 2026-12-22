@@ -308,7 +308,8 @@ pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
         .cast => |x| blk: {
             const src = try c.operandType(x.value);
             if (x.kind == .reify_fn) {
-                if (c.ts.tag(src) != .fn_def or c.ts.tag(dest.t) != .fn_ptr or x.value != .constant or x.value.constant.value != .zero_sized) return error.GapFunctionItem;
+                if (c.ts.tag(src) != .fn_def or c.ts.tag(dest.t) != .fn_ptr) return error.GapFunctionItem;
+                try lower.calls.checkItem(x.value);
                 const map = c.instances orelse return error.GapInstance;
                 const instance = map.get(src) orelse return error.GapInstance;
                 if (c.ts.get(dest.t).fn_ptr.sig != instance.signature) return error.CallSignatureMismatch;

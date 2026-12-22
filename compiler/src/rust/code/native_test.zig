@@ -594,3 +594,7 @@ test "rust.code native float casts agree with the evaluator" {
         }
     }
 }
+
+test {
+    _ = @import("dispatch.zig");
+}

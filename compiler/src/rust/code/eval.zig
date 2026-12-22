@@ -104,7 +104,7 @@ pub const Frame = struct {
         if (self.ts.tag(t) == .fn_ptr) return .{ .size = 8, .alignment = 8 };
         if (slices.fat(self.ts, t)) return .{ .size = 16, .alignment = 8 };
         if (self.ts.tag(t) == .array) return (try self.array(t)).shape;
-        if (t == ty.Ty.unit or t == ty.Ty.never) return .{ .size = 0, .alignment = 1 };
+        if (t == ty.Ty.unit or t == ty.Ty.never or self.ts.tag(t) == .fn_def) return .{ .size = 0, .alignment = 1 };
         if (self.ts.tag(t) == .ptr or self.ts.tag(t) == .ref) {
             _ = try self.pointee(t);
             return .{ .size = 8, .alignment = 8 };
@@ -262,6 +262,10 @@ pub const Frame = struct {
                 },
                 .constant => |c| {
                     if (c.value == .static or c.value == .bytes) return self.loaded.assign(self, dst, c);
+                    if (self.ts.tag(dst.t) == .fn_def) {
+                        if (c.ty != dst.t or c.value != .zero_sized) return error.InvalidFunctionItem;
+                        return;
+                    }
                     if (c.value == .zero_sized and dst.t == ty.Ty.unit) return;
                     try self.write(dst, (try self.operand(op)).bits);
                 },
@@ -523,7 +527,7 @@ pub fn program(a: A, ts: ty.Types, body: *const graph.Body, args: []const u128, 
     for (args, 1..) |value, i| try frame.write(.{ .address = locals[i].?, .t = body.locals[i].ty }, value);
     try frame.run(&remaining, bodies, 0);
     const ret = try frame.place(.of(.ret));
-    return if (ret.t == ty.Ty.unit) 0 else frame.read(ret);
+    return if (ret.t == ty.Ty.unit or ts.tag(ret.t) == .fn_def) 0 else frame.read(ret);
 }
 
 test "rust.code.eval checked overflow branches through a reference and respects storage death" {

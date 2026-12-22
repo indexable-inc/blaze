@@ -270,6 +270,10 @@ pub const Context = struct {
             try c.write(dest.id, v);
             return c.write(dest.id + 1, overflow);
         }
+        if (c.ts.tag(dest.t) == .fn_def) {
+            if (r != .use or try c.operandType(r.use) != dest.t) return error.InvalidFunctionItem;
+            return calls.checkItem(r.use);
+        }
         if (dest.t == ty.Ty.unit) {
             switch (r) {
                 .aggregate => |ag| if (ag.kind == .tuple and ag.fields.len == 0) return,

@@ -59,6 +59,7 @@ pub fn words(ts: ty.Types, t: ty.Ty, c: bool, records: ?*const records_api.Table
         if (c and rec.compact()) return 1;
         return 2;
     }
+    if (ts.tag(t) == .fn_def) return if (c) error.GapCFunctionItem else 0;
     if (t == ty.Ty.unit) return 0;
     if (slices.fat(ts, t)) return if (c) error.GapCAggregate else 2;
     if (places.pointer(ts, t)) {

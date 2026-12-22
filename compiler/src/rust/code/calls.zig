@@ -213,6 +213,12 @@ const Out = struct {
     }
 };
 
+// A function item carries its instance in its type, including when flow
+// materializes it into a temporary before applying the coercion.
+pub fn checkItem(op: g.Operand) !void {
+    if (op == .constant and op.constant.value != .zero_sized) return error.GapFunctionItem;
+}
+
 pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) !void {
     if (call.unwind != .unreachable_) return error.GapCallUnwind;
     const target = if (call.target) |t| try c.blockId(t) else null;
@@ -224,7 +230,7 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
     var callee: ssa.Callee = undefined;
     const sig_id = switch (c.ts.get(t)) {
         .fn_def => blk: {
-            if (call.callee != .constant or call.callee.constant.value != .zero_sized) return error.GapFunctionItem;
+            try checkItem(call.callee);
             if (method) |m| {
                 callee = .{ .indirect = try virtual.target(c, m, operands) };
                 break :blk m.signature;
@@ -290,6 +296,8 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
             try out.push(b, (try receiver.readPair(c)).lo);
         } else if (is_c) {
             try out.cArgument(c, item, op);
+        } else if (c.ts.tag(item) == .fn_def) {
+            try checkItem(op);
         } else if (item == ty.Ty.unit) {
             if (op == .constant and op.constant.value != .zero_sized) return error.GapConstant;
         } else if (c.ts.tag(item) == .array or (c.ts.tag(item) == .adt and (try records_api.lookup(c.records, item)).info.size > 16)) {
