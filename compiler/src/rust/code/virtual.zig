@@ -117,9 +117,8 @@ pub fn receiver(c: *lower.Context, m: Method, op: g.Operand) !lower.Pair {
         if (s.t != m.interface) return error.InvalidVtableReceiver;
         return .{ .lo = try s.address(c), .hi = try s.length(c) };
     }
-    const src = try slices.source(c, op);
-    if (try places.pointee(c.ts, src.t) != m.interface) return error.InvalidVtableReceiver;
-    return src.readPair(c);
+    if (try places.pointee(c.ts, try c.operandType(op)) != m.interface) return error.InvalidVtableReceiver;
+    return slices.pair(c, op);
 }
 
 pub const Loaded = struct {

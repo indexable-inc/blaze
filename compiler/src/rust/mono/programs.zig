@@ -37,7 +37,7 @@ pub const packaged = [_]Packaged{
 };
 
 /// Std is linked, but only what `main` reaches becomes code.
-pub const head = "#![no_main]\n#![feature(specialization, core_intrinsics)]\n#![allow(incomplete_features, internal_features)]\n#[unsafe(no_mangle)] pub extern \"C\" fn main() -> i32 { run() }\n";
+pub const head = "#![no_main]\n#![feature(specialization, core_intrinsics)]\n#![allow(incomplete_features, internal_features)]\n#[unsafe(no_mangle)] pub extern \"C\" fn main(count: i32, _: *const *const u8) -> i32 { run() ^ (count - 1) }\n";
 pub const all = [_]Program{
     .{ .name = "unwrap_or", .body = "fn get(x: Option<i32>) -> i32 { x.unwrap_or(3) } fn run() -> i32 { get(Some(40)) - get(None) }" },
     .{ .name = "wrapping", .body = "fn run() -> i32 { (u32::MAX.wrapping_add(8).wrapping_mul(3) ^ 5u32.wrapping_sub(6)) as i32 & 127 }" },
@@ -287,6 +287,19 @@ pub const all = [_]Program{
     \\    let live = seen::<0>() + seen::<7>() + seen::<64>() + seen::<77>() + seen::<80>();
     \\    let arrays = [1u32, 2, 3] == [1, 2, 3] && [1u64; 3] != [1, 1, 2];
     \\    (live ^ KNOWN << 1 ^ arrays as i32) & 127
+    \\}
+    },
+    .{ .name = "wide_constants", .body =
+    \\const WORDS: &[u16] = &[300, 5, 70];
+    \\const RAW: *const [u16] = WORDS;
+    \\const SHOWN: &dyn Fn(u32) -> u32 = &twice;
+    \\fn twice(x: u32) -> u32 { x * 2 + 1 }
+    \\fn run() -> i32 {
+    \\    let bytes = "wide" as *const str as *const [u8];
+    \\    let words = WORDS as *const [u16];
+    \\    let thin = WORDS as *const [u16] as *const u16;
+    \\    let sum = unsafe { (&*bytes).len() as u32 ^ (*thin) as u32 ^ (*words)[2] as u32 };
+    \\    ((sum ^ SHOWN(9) ^ (RAW.len() + size_of_val(WORDS)) as u32) & 127) as i32
     \\}
     },
     .{ .name = "hidden", .body =

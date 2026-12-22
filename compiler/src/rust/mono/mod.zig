@@ -1011,12 +1011,18 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
         const sig = queue.ts.get((try q.signature(d)).sig).sig;
 
         const params = queue.ts.items(sig.tys);
-        if (params.len != 1 or sig.flags.variadic) return error.GapMainAbi;
+        if (sig.flags.variadic) return error.GapMainAbi;
         if (has(&q, root.table.root, "no_main")) {
-            if (sig.abi != queue.c or !has(&q, d, "no_mangle") or params[0].term() != T.i32) return error.GapMainAbi;
+            // The C runtime passes the arguments in any case.
+            const plain = switch (params.len) {
+                1 => true,
+                3 => params[0].term() == T.i32 and queue.ts.tag(params[1].term()) == .ptr,
+                else => false,
+            };
+            if (sig.abi != queue.c or !has(&q, d, "no_mangle") or !plain or params[params.len - 1].term() != T.i32) return error.GapMainAbi;
             try queue.seed(d);
         } else {
-            if (sig.abi != .empty or sig.flags.is_unsafe) return error.InvalidMain;
+            if (sig.abi != .empty or sig.flags.is_unsafe or params.len != 1) return error.InvalidMain;
             const hook = q.lang(.start) orelse return error.GapStartRuntime;
             const ty = queue.ts;
             const result = params[0].term();
