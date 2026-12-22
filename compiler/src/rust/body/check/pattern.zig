@@ -1,6 +1,7 @@
 //! Pattern expectations flow from the scrutinee. An inherited shared
 //! borrow stays shared through any number of mutable references.
 const std = @import("std");
+const nesting = @import("../../nesting.zig");
 const IdMap = @import("../../map.zig").Map;
 const h = @import("../hir.zig");
 const typed = @import("../typed.zig");
@@ -52,7 +53,7 @@ pub fn scrutinee(c: anytype, p: h.Pat, e: h.Expr, input: T) anyerror!void {
 }
 
 fn visit(c: anytype, p: h.Pat, input: T, inherited: Mode, depth: u32) anyerror!void {
-    if (depth >= 256) return error.PatternDepth;
+    if (depth >= nesting.limit) return error.PatternDepth;
     const index = @backingInt(p);
     const node = c.b.pats[index];
     if (node == .path) if (node.path.value.unwrap()) |e| {
@@ -427,7 +428,14 @@ fn sequence(c: anytype, p: h.Pat, t: T, mode: Mode, children: []const h.Pat, dep
             }
             break :blk arr.elem;
         },
-        .infer => return error.UnknownSlicePattern,
+        // `let [a, b] = x.try_into()?`: a pattern that must match every value can only be an array's.
+        .infer => blk: {
+            if (!c.irrefutable or rest != null) return error.UnknownSlicePattern;
+            const count = try c.ts.make(.{ .ct_int = .{ .ty = .usize, .w0 = @intCast(required), .w1 = 0, .w2 = 0, .w3 = 0 } });
+            const each = try c.fresh(.general);
+            try expect(c, p, t, try c.ts.make(.{ .array = .{ .len = count, .elem = each } }));
+            break :blk each;
+        },
         .alias => return error.UnresolvedSlicePattern,
         else => return report(c, p, .expected_sequence, t, .err),
     };

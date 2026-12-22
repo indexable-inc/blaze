@@ -415,6 +415,8 @@ fn settle(c: anytype, s: anytype, i: u32) !void {
     // What a proof owes belongs to this goal, however often it is proved.
     const mark = c.table.owed.items.len;
     defer if (g.owes) place(c, mark, g.at) else c.table.owed.shrinkRetainingCapacity(mark);
+    const born = c.table.rows.len;
+    const moved = c.table.journal.items.len;
     const reads = s.closure_reads;
     const special = try @import("closure.zig").prove(c, s, g.pred);
     if (special != null and special.?.status == .yes) try s.oweGoal(try s.table.resolve(g.pred), false);
@@ -440,6 +442,14 @@ fn settle(c: anytype, s: anytype, i: u32) !void {
         .ambiguous => {
             // The next proof owes all of it again.
             c.table.owed.shrinkRetainingCapacity(mark);
+            // Nobody waits for a variable that this proof made: with its writes, a goal that read a closure
+            // would wake itself without end.
+            var kept = moved;
+            for (c.table.journal.items[moved..]) |id| if (id < born) {
+                c.table.journal.items[kept] = id;
+                kept += 1;
+            };
+            c.table.journal.shrinkRetainingCapacity(kept);
             if (try c.waits.repeats(c, i)) {
                 c.waits.slots.items[i].state = .done;
                 c.waits.live -= 1;
@@ -767,7 +777,7 @@ pub fn call(c: anytype, e: Expr, x: @FieldType(hir.Node, "call"), expected: ?T) 
                 if (comptime !@hasField(@TypeOf(c.q.*), "db")) return error.CallableTrait;
                 var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try environment(c));
                 const operator = @import("operator.zig");
-                const next = c.table.shallow(try operator.deref(c, &s, callee) orelse return c.fault(e, .not_callable, callee, .err));
+                const next = c.table.shallow(try operator.deref(c, &s, e, callee) orelse return c.fault(e, .not_callable, callee, .err));
                 try operator.step(c, e, x.callee, callee, next, .not);
                 callee = next;
             },
@@ -875,6 +885,8 @@ pub fn method(c: anytype, e: Expr, x: Method, expected: ?T) anyerror!T {
 
 /// The types that dereferencing a receiver gives, found as they are needed.
 const Chain = struct {
+    /// The method call.
+    at: Expr,
     items: std.ArrayList(T) = .empty,
     /// What each step after the first one owes, as a range of `table.owed`.
     debts: std.ArrayList([2]usize) = .empty,
@@ -896,7 +908,7 @@ const Chain = struct {
         const next = switch (c.ts.get(last)) {
             .ref => |r| r.ty,
             .array => |a| try c.ts.make(.{ .slice = .{ .elem = a.elem } }),
-            .adt, .param, .dynamic, .alias => try @import("operator.zig").deref(c, s, last) orelse return false,
+            .adt, .param, .dynamic, .alias => try @import("operator.zig").deref(c, s, chain.at, last) orelse return false,
             else => return false,
         };
         // Settling solves goals of other expressions, whose debts stay.
@@ -940,7 +952,7 @@ fn select(c: anytype, e: Expr, x: Method, initial: T) !T {
     defer place(c, mark, e);
     var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try environment(c));
     var miss: assoc.Miss = .{};
-    var chain: Chain = .{};
+    var chain: Chain = .{ .at = e };
     defer chain.items.deinit(c.a);
     defer chain.debts.deinit(c.a);
     try chain.items.append(c.a, try Chain.settled(c, initial));

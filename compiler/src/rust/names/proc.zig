@@ -36,6 +36,8 @@ pub const Call = struct {
     at: Place,
     /// Of the token that names the macro: `Span::call_site()`.
     site: Tokens.Origin,
+    /// The context to put back where `site` has one of its own; see `helperSite`.
+    outer: ?ids.Context = null,
     /// What `Span::mixed_site()` marks: this call alone.
     context: ids.Context,
     input: Input,
@@ -129,13 +131,38 @@ pub fn mark(c: *Crate, macro: Def) !ids.Context {
     return @fromBackingInt(@as(u32, @intCast(c.contexts.items.len)));
 }
 
+/// `#[macro_export(local_inner_macros)]` reads each `name!` of its template as `$crate::name!`.
+/// What a procedural macro writes at its call site there is not of that template, so in such a
+/// template the call site has a mark of its own until `accept` has seen the answer.
+fn helperSite(c: *Crate, call: *Call) !void {
+    const by = @import("builtin/scope.zig").definition(c, call.site.context) orelse return;
+    if (!c.home(by).metadata.items[by.index].local_inner_macros) return;
+    call.outer = call.site.context;
+    call.site.context = try mark(c, call.macro);
+}
+
+/// Only the names of macro calls keep the mark: every other name means what it means at the call.
+fn outerSite(c: *Crate, call: Call, tokens: Tokens) !Tokens {
+    const outer = call.outer orelse return tokens;
+    const old = tokens.origin orelse return tokens;
+    const new = try c.a.dupe(Tokens.Origin, old);
+    for (new, 0..) |*x, i| {
+        if (x.context != call.site.context) continue;
+        const helper = tokens.tags[i] == .ident and i + 1 < new.len and tokens.tags[i + 1] == .bang;
+        if (!helper) x.context = outer;
+    }
+    var out = tokens;
+    out.origin = new;
+    return out;
+}
+
 pub fn function(c: *Crate, macro: Def, at: Place, args: tree.Range) !Call {
     return called(c, macro, at, c.view(at.buffer), @backingInt(c.ast(at.buffer).token(at.node)), @backingInt(args.start), @backingInt(args.end));
 }
 
 fn called(c: *Crate, macro: Def, at: Place, v: tt.View, name: u32, start: u32, end: u32) !Call {
     const input = try tt.macroInput(c.work, v, start, end, .str);
-    return .{
+    var call: Call = .{
         .macro = macro,
         .kind = .function,
         .at = at,
@@ -143,6 +170,8 @@ fn called(c: *Crate, macro: Def, at: Place, v: tt.View, name: u32, start: u32, e
         .context = try mark(c, macro),
         .input = .{ .view = input.view, .first = input.start, .last = input.end },
     };
+    try helperSite(c, &call);
+    return call;
 }
 
 /// The call of the attribute `at` on an item. Its `cfg`s hold, and `places` are its attributes
@@ -214,7 +243,7 @@ pub fn accept(c: *Crate, call: Call, answer: Answer) !?Tokens {
     const macro = c.home(call.macro).metadata.items[call.macro.index].procedural orelse return error.MissingMacro;
     const name = c.text(if (macro == .derive) macro.derive.name else c.row(call.macro).name);
     switch (answer) {
-        .tokens => |tokens| return tokens,
+        .tokens => |tokens| return try outerSite(c, call, tokens),
         .panicked => |why| try c.fault(call.at, .compile_error, try std.fmt.allocPrint(c.a, "{s} panicked: {s}", .{ name, why })),
         .reported => |why| try c.fault(call.at, .compile_error, try std.fmt.allocPrint(c.a, "{s}: {s}", .{ name, why })),
         .gap => |why| try c.fault(call.at, .gap, try std.fmt.allocPrint(c.a, "{s}: {s}", .{ name, why })),
@@ -407,6 +436,7 @@ pub const Fake = struct {
         \\#[proc_macro] pub fn build(i: S) -> S { i }
         \\#[proc_macro] pub fn again(i: S) -> S { i }
         \\#[proc_macro] pub fn broken(i: S) -> S { i }
+        \\#[proc_macro] pub fn placed(i: S) -> S { i }
         \\#[proc_macro_attribute] pub fn wrap(_: S, i: S) -> S { i }
         \\#[proc_macro_attribute] pub fn derive(_: S, i: S) -> S { i }
         \\#[proc_macro_derive(Show, attributes(show, default))] pub fn derive_show(i: S) -> S { i }
@@ -437,7 +467,13 @@ pub const Fake = struct {
                 answer.* = .{ .panicked = "no" };
                 continue;
             } else text.items[if (std.mem.find(u8, text.items, "=>")) |i| i + 2 else 0..];
-            answer.* = .{ .tokens = (try tt.lex(f.a, c.symbols, out, .rust2021)).tokens };
+            var tokens = (try tt.lex(f.a, c.symbols, out, .rust2021)).tokens;
+            if (std.mem.eql(u8, name, "placed")) {
+                const origin = try f.a.alloc(Tokens.Origin, tokens.tags.len);
+                @memset(origin, call.site);
+                tokens.origin = origin;
+            }
+            answer.* = .{ .tokens = tokens };
         }
     }
 };
@@ -491,6 +527,8 @@ test "rust.names procedural macros run in batches, and see their input after cfg
         .{ "#[derive(Clone, X!)] struct A; #[cfg(no)] mod n {} use m::derive; mod k { #[derive()] struct B; }", 1, &.{"Clone , X ! => struct A ;"}, &.{} },
         .{ "#[cfg(no)] use m::derive; #[derive(m::Show)] struct A;", 1, &.{"struct A ;"}, &.{} },
         .{ "mod n { pub use ::m::derive; } mod k { use super::n::derive; #[derive(B!)] #[m::wrap] pub struct A; }", 2, &.{ "B ! => # [ m :: wrap ] pub struct A ;", "=> pub struct A ;" }, &.{} },
+        // `$crate::word` would find nothing: the answer's `word!` is not of the template.
+        .{ "macro_rules! word {()=>{struct W;}} #[macro_export(local_inner_macros)] macro_rules! outer {()=>{m::placed!{word!{}}}} outer!{} type T = W;", 1, &.{"word ! { }"}, &.{} },
         .{ "m::broken!{}", 1, &.{""}, &.{"broken panicked: no"} },
         .{ "#![recursion_limit = \"3\"] m::again!{}", 4, &.{ "", "", "", "" }, &.{"item macro call"} },
     }) |case| {

@@ -162,6 +162,14 @@ pub const Store = struct {
         return v;
     }
 
+    /// The records of `db` that this process made. No program above it runs.
+    pub fn fresh(db: *const DB) usize {
+        const self: *const Store = @ptrCast(@alignCast(db.instances.store orelse return 0));
+        var n: usize = 0;
+        for (self.variants.items) |v| n += v.fresh.load(.monotonic);
+        return n;
+    }
+
     /// No program above `db` runs any more.
     pub fn dismiss(db: *DB) void {
         const self: *Store = @ptrCast(@alignCast(db.instances.store orelse return));
@@ -175,11 +183,13 @@ pub const Store = struct {
 };
 
 pub const Variant = struct {
-    pub const unsaved = .{ "lock", "idle" };
+    pub const unsaved = .{ "lock", "idle", "fresh" };
     db: *DB,
     options: Options,
     lock: Lock = .{},
     idle: std.ArrayList(*Lane) = .empty,
+    /// The records that this process made.
+    fresh: std.atomic.Value(u32) = .init(0),
     shards: [64]Shard = @splat(.{}),
 
     const Shard = struct {
@@ -210,6 +220,7 @@ pub const Variant = struct {
             const slot = try s.made.getOrPut(v.db.a, key);
             if (!slot.found_existing) {
                 slot.value_ptr.* = own;
+                _ = v.fresh.fetchAdd(1, .monotonic);
                 // The image of the library lacks it.
                 _ = v.db.memo.bodies.fetchAdd(1, .monotonic);
             }

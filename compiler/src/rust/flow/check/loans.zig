@@ -1210,6 +1210,7 @@ fn Analysis(comptime Q: type) type {
                 .held => n.total,
                 .any => n.total + n.fake,
             } == 0) return null;
+            var tested: ?u32 = null;
             var link = s.under[@backingInt(p.local)];
             while (link != none) : (link = s.below.items[link].next) {
                 const id = s.below.items[link].to;
@@ -1221,8 +1222,12 @@ fn Analysis(comptime Q: type) type {
                     .exclusive => {},
                 }
                 const loan = &s.loans.items[id];
-                if (s.meets(loan.place, p, depth, loan.kind == .fake)) return id;
+                if (!s.meets(loan.place, p, depth, loan.kind == .fake)) continue;
+                // A loan that something holds says more.
+                if (loan.kind != .fake) return id;
+                tested = tested orelse id;
             }
+            if (tested) |id| return id;
             // Only the parts of a slice are finer than a path.
             std.debug.assert(s.parts);
             return null;
@@ -1292,7 +1297,7 @@ fn Analysis(comptime Q: type) type {
                 .live, .dead => return s.outlived(id),
                 .returned, .unwound, .use, .activate, .issue, .suspended => unreachable,
             };
-            return .{ .code = code, .origin = ev.origin };
+            return .{ .code = code, .origin = ev.origin, .of = if (ev.access == .move) g.placeType(s.ts, s.b.locals, s.b.projections, ev.place) catch null else null };
         }
         /// No local survives the body, except in a constant or a static.
         fn leave(s: *S, unwinds: bool) ?Fault {
