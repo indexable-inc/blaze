@@ -212,6 +212,7 @@ comptime {
     _ = @import("rust/symbols.zig");
     _ = @import("rust/syntax/expr.zig");
     _ = @import("rust/syntax/lexer.zig");
+    _ = @import("rust/syntax/nfc.zig");
     _ = @import("rust/syntax/parse.zig");
     _ = @import("rust/syntax/paths.zig");
     _ = @import("rust/syntax/patterns.zig");

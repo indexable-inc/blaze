@@ -422,7 +422,6 @@ pub const Gap = error{
     UnsupportedHostProgram,
     UnsupportedLockHeader,
     UnsupportedLockVersion,
-    UnsupportedMacroDocComment,
     UnsupportedMacroIdentifierNormalization,
     UnsupportedMacroInputCfg,
     UnsupportedMacroInputToken,

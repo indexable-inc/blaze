@@ -2,6 +2,8 @@
 //! Tags follow with_api! in the pinned bridge/mod.rs, in declaration order.
 const std = @import("std");
 const b = @import("bridge.zig");
+const nfc = @import("../syntax/nfc.zig");
+const runs = @import("../syntax/lex_runs.zig");
 const S = []const u8;
 const Trees = std.ArrayList(b.Tree);
 const Map = std.StringHashMapUnmanaged;
@@ -124,10 +126,20 @@ pub const Server = struct {
 
     fn identifier(w: *b.Writer, text: S) !void {
         var valid = text.len != 0;
-        for (text, 0..) |ch, i| {
-            if (ch >= 128) return error.UnsupportedMacroIdentifierNormalization;
-            if (ch != '_' and !std.ascii.isAlphabetic(ch) and !(i != 0 and std.ascii.isDigit(ch))) valid = false;
+        var i: usize = 0;
+        while (i < text.len) {
+            const ch = text[i];
+            const len = if (ch >= 128) wide: {
+                const rune = runs.rune(text[i..]);
+                if (rune.kind != .start and !(i != 0 and rune.kind == .continuation)) valid = false;
+                break :wide rune.len;
+            } else ascii: {
+                if (ch != '_' and !std.ascii.isAlphabetic(ch) and !(i != 0 and std.ascii.isDigit(ch))) valid = false;
+                break :ascii 1;
+            };
+            i += len;
         }
+        if (valid and !try nfc.plain(text)) return error.UnsupportedMacroIdentifierNormalization;
         try w.flag(!valid);
         if (valid) try w.text(text);
     }
