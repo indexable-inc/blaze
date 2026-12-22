@@ -1474,3 +1474,21 @@ test "rust.body a variant behind a written type matches through a reference, and
     closure.row("fn f<'a>(s:&'a u8){g(|x:&u8,y:&'a u16|->&'a u8{s})}", .unsatisfied_bound);
     try closure.end();
 }
+
+test "rust.body what a value's own parts say comes before what a bound in scope would choose" {
+    const base = " #[lang=\"sized\"] trait Z{} #[lang=\"copy\"] trait Cp{} impl Cp for u8{} #[lang=\"tuple_trait\"] trait Tu{} #[lang=\"fn_once\"] #[rustc_paren_sugar] trait FnOnce<A:Tu>{#[lang=\"fn_once_output\"] type Output;} #[lang=\"fn_mut\"] #[rustc_paren_sugar] trait FnMut<A:Tu>:FnOnce<A>{} #[lang=\"fn\"] #[rustc_paren_sugar] trait Fn<A:Tu>:FnMut<A>{} ";
+    var record: Table = .{ .after = base ++ "trait It{type I;} trait S{} impl S for u8{} impl S for u16{} struct R<T>{a:T,b:T} impl<A:S> It for R<A>{type I=A;} fn k<X:It>(x:X)->X::I{loop{}}" };
+    record.row("fn f<T>(v:T)->u8 where R<T>:It{k(R{a:1,b:2})}", null);
+    record.row("fn f<T>(v:T)->T where R<T>:It<I=T>{k(R{a:v,b:loop{}})}", null);
+    record.row("fn f<T>(v:T)->bool where R<T>:It{k(R{a:1u8,b:2})}", .mismatched_types);
+    try record.end();
+    var result: Table = .{ .after = base ++ "impl u8{fn n(self)->u8{self}} fn fold<B,F:FnMut(B,bool)->B>(b:B,f:F)->B{b}" };
+    result.row("fn f()->u8{fold(0,|n,c|->u8{n.n()})}", null);
+    result.row("fn f()->u8{fold((0,true),|(n,b),c|->(u8,bool){(n.n(),b)}).0}", null);
+    result.row("fn f(){fold(true,|n,c|->u8{1});}", true);
+    try result.end();
+    var capture: Table = .{ .after = base ++ "#[lang=\"index\"] trait Index<I>{type Output:?Z; fn index(&self,i:I)->&Self::Output;} struct V<T>(T); trait Ix<T>{type O;} impl<T> Ix<T> for usize{type O=T;} impl<T,I:Ix<T>> Index<I> for V<T>{type Output=I::O; fn index(&self,i:I)->&I::O{loop{}}} struct W{v:V<u8>} fn g<F:Fn()->u32>(f:F){}" };
+    capture.row("fn f(w:&W,i:usize){g(||w.v[i] as u32)}", null);
+    capture.row("fn f(w:&W,i:usize){g(||w.v[i])}", true);
+    try capture.end();
+}
