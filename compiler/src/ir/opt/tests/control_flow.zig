@@ -491,7 +491,7 @@ fn unwinding(a: std.mem.Allocator, callee_calls: bool, guess: bool) !Module {
     b.switchToBlock(normal);
     try b.ret(result);
     b.switchToBlock(pad);
-    _ = try b.caught();
+    _ = try b.caught(.cleanup);
     try b.ret(x);
     _ = try m.addFunction(a, try b.finish());
     for (1..3) |id| {

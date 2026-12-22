@@ -175,7 +175,7 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
                     if (ops[func.blocks.items[pad].inst_start + 1] != .caught) return error.InvalidLandingPad;
                 },
                 .caught => {
-                    if (ty != .ptr) return error.TypeMismatch;
+                    if (ty != .ptr or std.enums.fromInt(Op.Landing, auxs[i]) == null) return error.TypeMismatch;
                     if (i != blk.inst_start + 1) return error.InvalidLandingPad;
                     const preds = func.predsOf(b_idx);
                     if (preds.len != 1) return error.InvalidLandingPad;

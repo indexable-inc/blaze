@@ -117,7 +117,7 @@ fn cleanup(a: std.mem.Allocator) !ssa.Module {
     try b.ret(try b.sub(result, try b.constU64(7)));
     b.switchToBlock(pad);
     try b.sealBlock(pad);
-    var sum = try b.sub(try b.caught(), v[0]);
+    var sum = try b.sub(try b.caught(.cleanup), v[0]);
     for (v[1..]) |one| sum = try b.sub(sum, one);
     try b.ret(sum);
     _ = try m.addFunction(a, try b.finish());
@@ -406,7 +406,7 @@ fn callForms(a: std.mem.Allocator, callee: ssa.FnId) !void {
         try b.ret(try b.sub(result, y));
         if (pad) |block| {
             b.switchToBlock(block);
-            const exception = try b.caught();
+            const exception = try b.caught(.cleanup);
             if (form == .idle_pad) try b.trap() else try b.ret(try b.sub(try b.reinterpret(exception, .u64), x));
         }
         _ = try m.addFunction(a, try b.finish());

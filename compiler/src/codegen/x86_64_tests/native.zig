@@ -93,7 +93,7 @@ test "x86 native module covers every SSA opcode and rebases address patches" {
     caller.switchToBlock(normal);
     try caller.ret(returned);
     caller.switchToBlock(pad);
-    try caller.ret(try caller.reinterpret(try caller.caught(), .u64));
+    try caller.ret(try caller.reinterpret(try caller.caught(.cleanup), .u64));
     _ = try pads.addFunction(a, try caller.finish());
     for (pads.functions.items[0].insts.items(.op)) |op| covered.insert(op);
     try std.testing.expectError(error.NoUnwindTables, x.compileModule(a, &pads, .native));

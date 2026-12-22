@@ -88,9 +88,10 @@ const Parser = struct {
 };
 
 /// What a panic does in native code, for `cfg(panic)`, for the graph of an instance and for the rustc it is
-/// compared with. `unwind` needs an exceptional edge from a call in SSA, landing pads and unwind tables in all
-/// three image formats; until they exist a program must be able to see that no panic is caught.
-pub const panic: enum { abort, unwind } = .abort;
+/// compared with. `unwind` still needs unwind tables in all three image formats; until they exist a program must
+/// be able to see that no panic is caught.
+pub const panic: Panic = .abort;
+pub const Panic = enum { abort, unwind };
 
 // Default development profile. Oracle: rustc nightly-2026-11-15 --print cfg --target <triple>, with
 // -Cpanic= as `panic` says for native targets.

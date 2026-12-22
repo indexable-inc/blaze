@@ -344,9 +344,11 @@ pub const Op = enum(u8) {
     /// returns, `rhs` when it unwinds. The result of the call exists only on the first edge.
     unwind = 82,
     /// The exception pointer. First instruction of a landing pad, the block an `unwind` names in
-    /// `rhs`. A pad has that one predecessor and no phis, so its edge never needs a move.
+    /// `rhs`. A pad has that one predecessor and no phis, so its edge never needs a move. `aux` is a
+    /// `Landing`: the unwinder must know before it unwinds whether the panic stops here.
     caught = 83,
 
+    pub const Landing = enum(u32) { cleanup, catch_all };
     pub const Terminator = enum { jump, branch, unwind, ret, trap };
 
     /// Null for an instruction that does not end a block.

@@ -737,9 +737,9 @@ pub const SsaBuilder = struct {
         _ = try self.emitBody(.{ .op = .unwind, .ty = .void, .rhs = pad, .aux = normal });
     }
 
-    pub fn caught(self: *SsaBuilder) !ValueId {
+    pub fn caught(self: *SsaBuilder, landing: Op.Landing) !ValueId {
         std.debug.assert(self.blocks.items[self.current_block].body.items.len == 0);
-        return self.emitBody(.{ .op = .caught, .ty = .ptr });
+        return self.emitBody(.{ .op = .caught, .ty = .ptr, .aux = @backingInt(landing) });
     }
 
     pub fn trap(self: *SsaBuilder) !void {
