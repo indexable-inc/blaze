@@ -599,6 +599,9 @@ test "rust.flow typed bodies including 4711 continue and 4498 impl outlives" {
 
 test "rust.flow a borrowed constant lives forever" {
     try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f()->&'static [i32] {const S:&[i32]=&[1,-2]; S}", 0 },
+        .{ "fn f()->&'static [i32] {&[1,-2]}", 0 },
+        .{ "fn f()->&'static [(i32,[i32;2])] {const N:i32=-3; &[(N,[1,-2])]}", 0 },
         .{ "fn f()->&'static [E] {&[E::A,E::B(3),E::C{x:-1}]} enum E{A,B(i32),C{x:i32}}", 0 },
         .{ "fn f()->&'static [W;1] {&[W]} struct W;", 0 },
         .{ "fn f()->&'static [(i32,&'static [i32;2]);2] {&[(1,&[2,3]),(4,&[5,6])]}", 0 },
