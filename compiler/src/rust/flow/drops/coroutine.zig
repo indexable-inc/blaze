@@ -388,6 +388,8 @@ fn lower(a: A, ts: ty.Types, b: *const g.Body, mode: enum { standalone, resume_,
     out.phase = .lowered;
     out.args = if (mode == .cancel) 1 else 2;
     out.locals = s.locals.items;
+    // The flags of its drops are fields of the frame now.
+    out.owing = std.math.maxInt(u32);
     out.blocks = s.blocks.items;
     out.statements = s.statements.items;
     out.statement_origins = s.origins.items;

@@ -215,7 +215,7 @@ pub const Dispatch = struct {
 
     pub fn resolve(self: *Dispatch, queue: anytype, key: T) !T {
         const ts = queue.ts;
-        if (ts.tag(key) != .fn_def or queue.closures.items.contains(key)) return key;
+        if (ts.tag(key) != .fn_def or queue.made.contains(key)) return key;
         const f = ts.get(key).fn_def;
         if (self.resolved.get(key)) |t| return t;
         if (queue.q.langOf(f.def) == .drop_glue) {
@@ -434,42 +434,6 @@ pub fn reachable(a: std.mem.Allocator, b: g.Body, unwinds: bool) ![]bool {
 // Empty and single-field environments retain closure identity only in function keys.
 
 const A = std.mem.Allocator;
-const Child = struct { body: g.Body, signature: T };
-
-/// The bodies that flow builds for the closures inside an item, found by the item a call names.
-pub const Family = struct {
-    items: IdMap(T, Child) = .empty,
-
-    pub fn add(self: *Family, queue: anytype, children: []const g.Body) !void {
-        const ts = queue.ts;
-        const a = queue.a;
-        for (children) |child| {
-            if (child.args == 0 or child.locals.len <= child.args) return error.InvalidClosureBody;
-            const receiver = ts.get(child.locals[1].ty);
-            const closure = if (receiver == .ref) ts.get(receiver.ref.ty) else receiver;
-            if (closure != .closure or closure.closure.def != child.owner) return error.InvalidClosureReceiver;
-            const key = try ts.make(.{ .fn_def = .{ .def = child.owner, .args = closure.closure.args } });
-            if (self.items.contains(key)) continue;
-            const parts = try a.alloc(ty.Arg, child.args + 1);
-            for (parts[0..child.args], child.locals[1..][0..child.args]) |*arg, local| arg.* = .of(.ty, try queue.represent(local.ty, T.no_args));
-            parts[child.args] = .of(.ty, try queue.represent(child.locals[0].ty, T.no_args));
-            const sig = try ts.make(.{ .sig = .{ .tys = try ts.list(parts), .flags = .{}, .abi = .empty } });
-            // A scoring lane drops the parent's arena before visiting the child.
-            const promote = @import("../flow/build/promote.zig");
-            var body = try promote.columns(a, child);
-            body.promoted = try promote.Promotions.dupe(a, child.promoted);
-            const asms = try a.dupe(g.Asm, child.asms);
-            for (asms) |*x| {
-                x.template = try a.dupe(std.meta.Elem(@TypeOf(x.template)), x.template);
-                x.clobber_abis = try a.dupe(ids.Symbol, x.clobber_abis);
-                x.operands = try a.dupe(g.Asm.Operand, x.operands);
-            }
-            body.asms = asms;
-            try self.items.put(a, key, .{ .body = body, .signature = sig });
-        }
-    }
-};
-
 const Def = ids.Def;
 
 /// Calls the function that defines a declared symbol. Both sides must use the same registers.

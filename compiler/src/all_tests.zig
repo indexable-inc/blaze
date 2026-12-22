@@ -122,7 +122,6 @@ comptime {
     _ = @import("rust/flow/build/quad.zig");
     _ = @import("rust/flow/check/init.zig");
     _ = @import("rust/flow/drops/coroutine.zig");
-    _ = @import("rust/flow/drops/glue.zig");
     _ = @import("rust/flow/validate.zig");
     _ = @import("rust/host/batch.zig");
     _ = @import("rust/host/bridge.zig");
@@ -153,6 +152,7 @@ comptime {
     _ = @import("rust/layout/variants.zig");
     _ = @import("rust/layout/widths.zig");
     _ = @import("rust/map.zig");
+    _ = @import("rust/mono/glue.zig");
     _ = @import("rust/mono/native.zig");
     _ = @import("rust/names/attrs.zig");
     _ = @import("rust/names/builtin.zig");
@@ -230,8 +230,8 @@ comptime {
     _ = @import("rust/tests/flow/facts.zig");
     _ = @import("rust/tests/flow/format.zig");
     _ = @import("rust/tests/flow/future.zig");
-    _ = @import("rust/tests/flow/glue.zig");
     _ = @import("rust/tests/flow/pattern.zig");
+    _ = @import("rust/tests/flow/tidy.zig");
     _ = @import("rust/tests/flow/unions.zig");
     _ = @import("rust/tests/host/source.zig");
     _ = @import("rust/tests/items/source.zig");
