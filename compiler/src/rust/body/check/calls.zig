@@ -31,6 +31,7 @@ fn environment(c: anytype) !T {
 
 pub fn solve(c: anytype, final: bool) anyerror!void {
     if (c.pending.items.len == 0) return;
+    if (comptime @hasField(@TypeOf(c.q.*), "db")) if (!c.q.db.indexed) return error.MissingImplIndex;
     if (comptime !@hasDecl(@TypeOf(c.q.*), "implsOf")) return error.PredicateFacts;
     var cache: solver.Cache = .{};
     var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, &cache, try environment(c));

@@ -127,8 +127,7 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
             .float => |x| if (x.suffix) |p| .prim(p) else try c.fresh(.float),
             .str => try reference(c.ts, .prim(.str), .not),
             .byte_str => |s| blk: {
-                if (comptime !@hasField(@TypeOf(c.q.*), "symbols")) return error.ByteStringLength;
-                const n = std.math.cast(u32, c.q.symbols.get(s).len) orelse return error.ByteStringLength;
+                const n = std.math.cast(u32, c.q.text(s).len) orelse return error.ByteStringLength;
                 break :blk try reference(c.ts, try array(c.ts, .prim(.u8), n), .not);
             },
             .c_str => error.CStringLanguageItem,
@@ -141,6 +140,7 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
                 .prim => c.fault(e, .not_dereferencable, v, .err),
                 else => error.OverloadedDeref,
             };
+            if (c.ts.tag(v) == .ref) return error.OverloadedUnary;
             return v;
         },
         inline .binary, .assign_op => |x, tag| {
@@ -181,8 +181,8 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
             const v = try autoderef(c, x.value);
             if (c.ts.tag(v) == .adt) return @import("mod.zig").project(c, e, v, x.name);
             if (c.ts.tag(v) != .tuple) return error.RecordField;
-            if (comptime !@hasField(@TypeOf(c.q.*), "symbols")) return error.TupleFieldName;
-            const text = c.q.symbols.get(x.name);
+
+            const text = c.q.text(x.name);
             if (text.len > 1 and text[0] == '0') return c.fault(e, .no_field, v, .err);
             for (text) |d| if (!std.ascii.isDigit(d)) return c.fault(e, .no_field, v, .err);
             const field = std.fmt.parseInt(u32, text, 10) catch return c.fault(e, .no_field, v, .err);

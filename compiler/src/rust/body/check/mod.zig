@@ -166,8 +166,10 @@ pub fn Context(comptime Q: type) type {
         }
         fn written(c: *C, id: h.TyNode, on: @FieldType(t.Typed.Annotation, "on")) !T {
             const i = @backingInt(id);
-            if (!@hasDecl(@TypeOf(c.q.*), "written")) return error.BodyTypeSyntax;
-            const raw = try c.q.written(c.b.ty_nodes[i]);
+            const place = c.b.ty_nodes[i].place;
+            if (place.buffer != c.q.row(c.b.owner).place.buffer) return error.ExpandedBodyType;
+            var context: @import("../../items/context.zig").Context = .{ .output = .re_erased };
+            const raw = try @import("../../items/lower.zig").lower(c.q, c.b.owner, &context, place.node);
             try c.annotations.append(c.a, .{ .ty = raw, .on = on });
             c.ty_nodes[i] = try types.fold.erase(c.ts, raw);
             return c.ty_nodes[i];

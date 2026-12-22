@@ -92,11 +92,13 @@ fn positions(a: A, src: *const defs.Source, bytes: []const u8) ![]Index {
 const Fault = @import("../rust/body/typed.zig").Fault;
 const Issues = union(enum) { gap: []const u8, faults: []const Fault };
 
-fn check(lane: *Lane, symbols: *Symbols, src: *const defs.Source, node: tree.Index) !Issues {
+fn check(lane: *Lane, file: *body.File, node: tree.Index) !Issues {
     _ = lane.scratch.reset(.{ .retain_with_limit = 1024 * 1024 });
     const ts: ty.Types = .{ .global = &lane.global, .local = &lane.local };
-    const result = body.isolated(lane.scratch.allocator(), src, node, symbols, ts) catch |err| {
+    const before = file.q.faults.items.len;
+    const result = body.isolated(lane.scratch.allocator(), file, node, ts) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
+        if (file.q.faults.items.len > before) return .{ .gap = file.q.faults.items[before].reason };
         return .{ .gap = @errorName(err) };
     };
     return .{ .faults = result.faults };
@@ -104,6 +106,7 @@ fn check(lane: *Lane, symbols: *Symbols, src: *const defs.Source, node: tree.Ind
 
 pub fn measure(a: A, keep: A, lane: *Lane, symbols: *Symbols, src: *const defs.Source, bytes: []const u8) !Result {
     const starts = src.tokens.starts.?;
+    var file = try body.File.init(a, src, symbols, &lane.global);
     const pos = try positions(a, src, bytes);
     var counts: Counts = .{};
     var faults: std.ArrayList(ladder.Fault) = .empty;
@@ -119,7 +122,7 @@ pub fn measure(a: A, keep: A, lane: *Lane, symbols: *Symbols, src: *const defs.S
         counts.total += 1;
         counts.no_call += @intFromBool(no_call);
         const start = now();
-        const problem = try check(lane, symbols, src, node);
+        const problem = try check(lane, &file, node);
         const elapsed = now() - start;
         const snippet = bytes[starts[first] .. starts[close] + 1];
         if (problem == .gap or problem.faults.len != 0) {
@@ -135,7 +138,7 @@ pub fn measure(a: A, keep: A, lane: *Lane, symbols: *Symbols, src: *const defs.S
                     },
                 };
                 try faults.append(a, .{
-                    .kind = kind,
+                    .kind = try keep.dupe(u8, kind),
                     .offset = starts[at],
                     .line = pos[at].line,
                     .size = @intCast(snippet.len),

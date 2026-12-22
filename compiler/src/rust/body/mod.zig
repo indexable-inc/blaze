@@ -9,10 +9,11 @@ const Facts = @import("isolated.zig").Facts;
 pub const lower = @import("lower/mod.zig").lower;
 pub const check = @import("check/mod.zig").check;
 
-pub fn isolated(a: std.mem.Allocator, src: *const defs.Source, node: tree.Index, symbols: *Symbols, ts: ty.Types) !typed.Typed {
-    var facts = try Facts.init(a, src, node, symbols, ts);
-    const b = try lower(a, &facts, facts.owner, symbols);
-    return check(a, ts, &facts, &b, src.tokens.edition);
+pub const File = @import("isolated.zig").File;
+pub fn isolated(a: std.mem.Allocator, file: *File, node: tree.Index, ts: ty.Types) !typed.Typed {
+    var facts = try Facts.init(a, file, node);
+    const b = try lower(a, &facts, facts.owner, file.crate.symbols);
+    return check(a, ts, &file.q, &b, file.crate.source.tokens.edition);
 }
 
 test "rust.body source to erased columns and rustc UI codes" {
@@ -54,7 +55,8 @@ test "rust.body source to erased columns and rustc UI codes" {
         try t.expectEqual(0, parsed.tree.errors.items.len);
         const src: defs.Source = .{ .tokens = tokens, .tree = parsed.tree, .from = .{ .file = "ui.rs" } };
         const node = parsed.tree.list(parsed.tree.as(.root, .none).items)[0];
-        const out = try isolated(a, &src, node, symbols, ts);
+        var file = try File.init(a, &src, symbols, ts.global);
+        const out = try isolated(a, &file, node, ts);
         if (case[1]) |code| {
             try t.expectEqual(1, out.faults.len);
             try t.expectEqual(code, out.faults[0].code);
