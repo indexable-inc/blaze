@@ -531,7 +531,8 @@ const Builder = struct {
                 const tail = s.active.items.len;
                 const jumps = s.exits.items.len;
                 try s.optional(v.tail, d, o);
-                if (s.edition == .rust2024 or s.edition == .blaze) {
+                const legacy = s.edition != .rust2024 and s.edition != .blaze;
+                if (!legacy or s.active.items.len == tail) {
                     try s.end(mark, o);
                 } else {
                     // Earlier editions keep tail temporaries in the enclosing statement.
