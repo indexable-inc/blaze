@@ -168,6 +168,8 @@ pub const Root = struct {
     dir: S,
     /// Rounds since it was scored. Above 0 a partial score skipped it, and the rest is what that round said.
     age: u32 = 0,
+    /// What it is built from: sources, configuration, outputs of scripts, dependencies. 0 when that is not known.
+    inputs: u64 = 0,
     costs: std.ArrayList(Cost) = .empty,
     /// The most bytes that its lane held at once. The library that every crate shares is not in it.
     peak: u64 = 0,
@@ -191,7 +193,9 @@ pub const Roots = std.StringArrayHashMapUnmanaged(Root);
 pub const Table = std.EnumArray(Group, Roots);
 
 /// Layout: head, strings (length, bytes), roots. A row names its strings by number.
-const magic = "blaze ledger 4\n";
+const magic = "blaze ledger 5\n";
+/// Without inputs.
+const fourth_magic = "blaze ledger 4\n";
 /// Without ages and costs.
 const third_magic = "blaze ledger 3\n";
 /// Also without instructions.
@@ -236,6 +240,7 @@ pub fn write(a: A, w: *Io.Writer, table: *const Table) !void {
             try w.writeInt(u32, try strings.id(root.dir), .little);
             try w.writeInt(u32, root.age, .little);
             try w.writeInt(u64, root.peak, .little);
+            try w.writeInt(u64, root.inputs, .little);
             for (root.cells.values) |c| {
                 try w.writeByte(@intFromBool(c.measured));
                 inline for (.{ c.done, c.total, c.ns, c.instructions }) |n| try w.writeInt(u64, n, .little);
@@ -290,7 +295,8 @@ const Input = struct {
 
 pub fn parse(a: A, bytes: S) !Table {
     const first = std.mem.startsWith(u8, bytes, first_magic);
-    const aged = std.mem.startsWith(u8, bytes, magic);
+    const newest = std.mem.startsWith(u8, bytes, magic);
+    const aged = newest or std.mem.startsWith(u8, bytes, fourth_magic);
     const counted = aged or std.mem.startsWith(u8, bytes, third_magic);
     if (!first and !counted and !std.mem.startsWith(u8, bytes, second_magic)) return error.InvalidLedger;
     const width = std.enums.values(Rung).len - @intFromBool(first);
@@ -303,7 +309,7 @@ pub fn parse(a: A, bytes: S) !Table {
             const slot = try roots.getOrPut(a, try in.text(strings));
             if (slot.found_existing) return error.InvalidLedger;
             const root = slot.value_ptr;
-            root.* = .{ .dir = try in.text(strings), .age = if (aged) try in.int(u32) else 0, .peak = if (aged) try in.int(u64) else 0 };
+            root.* = .{ .dir = try in.text(strings), .age = if (aged) try in.int(u32) else 0, .peak = if (aged) try in.int(u64) else 0, .inputs = if (newest) try in.int(u64) else 0 };
             for (root.cells.values[0..width]) |*c| c.* = .{ .measured = try in.int(u8) != 0, .done = try in.int(u64), .total = try in.int(u64), .ns = try in.int(u64), .instructions = if (counted) try in.int(u64) else 0 };
             for (root.rows.ok.values[0..width]) |*ok| {
                 const keys = try a.alloc(u64, try in.count(8));
@@ -401,7 +407,7 @@ test "rust.session ledger settles one row per item and survives its file" {
     try t.expectEqual(Mark.wrong, rows.bad.items[0].mark);
     try t.expectEqual(2, rows.bad.items[1].n);
     try t.expect(rows.has(.bodies, 9) and !rows.has(.bodies, 7) and !rows.has(.flow, 9));
-    try table.getPtr(.corpus).put(a, "c-1.0.0", .{ .dir = "/x/c-1.0.0", .age = 3, .rows = rows });
+    try table.getPtr(.corpus).put(a, "c-1.0.0", .{ .dir = "/x/c-1.0.0", .age = 3, .inputs = 8, .rows = rows });
     const costs = [_]Cost{.{ .rung = .code, .path = "c::g", .file = "src/lib.rs", .line = 5, .instructions = 1 << 40, .n = 6 }};
     try table.getPtr(.corpus).getPtr("c-1.0.0").?.costs.appendSlice(a, &costs);
     table.getPtr(.corpus).getPtr("c-1.0.0").?.cells.getPtr(.code).* = .{ .measured = true, .done = 1, .total = 2, .ns = 3, .instructions = 4 };
@@ -411,6 +417,7 @@ test "rust.session ledger settles one row per item and survives its file" {
     try t.expectEqualDeep(rows.bad.items, back.getPtrConst(.corpus).get("c-1.0.0").?.rows.bad.items);
     try t.expectEqual(4, back.getPtrConst(.corpus).get("c-1.0.0").?.cells.get(.code).instructions);
     try t.expectEqual(3, back.getPtrConst(.corpus).get("c-1.0.0").?.age);
+    try t.expectEqual(8, back.getPtrConst(.corpus).get("c-1.0.0").?.inputs);
     try t.expectEqualDeep(&costs, back.getPtrConst(.corpus).get("c-1.0.0").?.costs.items);
     // Every cut of the file is refused.
     for (0..out.written().len) |n| try t.expectError(error.InvalidLedger, parse(a, out.written()[0..n]));

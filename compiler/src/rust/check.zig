@@ -58,6 +58,9 @@ pub const Report = struct {
     bodies: usize = 0,
     /// Bodies with neither a fault nor a skipped part.
     checked: usize = 0,
+    /// Time of all threads together in the types of bodies, and in their moves and borrows.
+    typed_ns: u64 = 0,
+    flow_ns: u64 = 0,
 
     /// 0 when everything was checked, 1 for an error, 2 when something was skipped and nothing is certainly wrong.
     pub fn status(r: Report) u8 {
@@ -131,8 +134,8 @@ pub fn hasBody(root: *const Crate, d: Def, kind: defs.Kind) bool {
             else => true,
         },
         .global_asm => true,
-        // The default of a field.
-        .anon_const => root.row(root.row(d).parent).kind == .field,
+        // The default of a field, and `const { .. }`: the body around that one only gives it its types.
+        .anon_const => root.row(d).const_context == .inline_body or root.row(root.row(d).parent).kind == .field,
         .module, .struct_, .union_, .enum_, .variant, .constructor, .trait, .trait_alias, .type_alias, .impl, .assoc_type, .field, .param_type, .param_const, .param_lifetime, .opaque_type, .param_impl, .closure, .foreign_mod, .foreign_type, .macro, .extern_crate, .use => false,
     };
 }
@@ -150,6 +153,8 @@ const Lane = struct {
     cache: flows.Cache = .{},
     faults: std.ArrayList(Fault) = .empty,
     checked: usize = 0,
+    typed_ns: u64 = 0,
+    flow_ns: u64 = 0,
     /// How many query faults became `faults`.
     taken: usize = 0,
     out_of_memory: bool = false,
@@ -187,6 +192,10 @@ const Lane = struct {
         l.q.current = c.options.id;
         _ = l.scratch.reset(.{ .retain_with_limit = 1 << 20 });
         var cost: Cost = .{};
+        defer {
+            l.typed_ns += cost.body_ns;
+            l.flow_ns += cost.flow_ns;
+        }
         switch (try check.body(l.scratch.allocator(), l.ts, &l.q, &l.cache, d, .flow, &cost)) {
             .ok => l.checked += 1,
             .typed => |f| try l.faults.append(l.keep, .{
@@ -306,13 +315,15 @@ pub fn program(a: A, backing: A, db: *Database, roots: []const Root, team: Team)
     if (db.indexed) team.each(all.items.len, &shared, Shared.rule);
     shared.defs = targets.items;
     team.each(targets.items.len, &shared, Shared.typed);
-    var checked: usize = 0;
+    var report: Report = .{ .bodies = total };
     // A body that two lanes read gives its reason to both.
     var told: std.StringHashMapUnmanaged(void) = .empty;
     for (lanes) |*l| {
         if (l.out_of_memory) return error.OutOfMemory;
         try l.queries();
-        checked += l.checked;
+        report.checked += l.checked;
+        report.typed_ns += l.typed_ns;
+        report.flow_ns += l.flow_ns;
         for (l.faults.items) |f| {
             if (f.cause == .item) {
                 const at = f.at.?;
@@ -330,7 +341,8 @@ pub fn program(a: A, backing: A, db: *Database, roots: []const Root, team: Team)
             try out.append(a, fault);
         }
     }
-    return .{ .faults = out.items, .bodies = total, .checked = checked };
+    report.faults = out.items;
+    return report;
 }
 
 /// Item queries write rustc's code in the reason.

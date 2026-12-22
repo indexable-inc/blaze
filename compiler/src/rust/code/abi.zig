@@ -150,7 +150,7 @@ pub fn carrier(ts: ty.Types, records: ?*const records_api.Table, t: ty.Ty, c: bo
     }
     switch (ts.tag(at)) {
         .prim, .ref, .ptr, .fn_ptr => {},
-        .adt, .closure, .tuple => if (c or try values.inMemory(ts, records, at)) return t,
+        .adt, .closure, .coroutine, .tuple => if (c or try values.inMemory(ts, records, at)) return t,
         else => return t,
     }
     if (c) {
@@ -158,6 +158,13 @@ pub fn carrier(ts: ty.Types, records: ?*const records_api.Table, t: ty.Ty, c: bo
         if (size > 8 or structure and (size != 8 or floats.kind(at) != null)) return t;
     }
     return at;
+}
+
+/// The pointer that a record is once its wrappers are taken off, as `Pin<Box<T>>` is `*const T`. A pointer is itself.
+pub fn unwrapped(ts: ty.Types, records: ?*const records_api.Table, t: ty.Ty) !ty.Ty {
+    var at = t;
+    while (records_api.nominal(ts, at)) at = ts.bare(try wrapped(ts, records, try records_api.lookup(records, at)) orelse return error.GapWrappedPointer);
+    return if (places.pointer(ts, at)) at else error.GapWrappedPointer;
 }
 
 /// The one field that is all the bytes of a record, or of an enum whose other variant is zero.
@@ -188,14 +195,14 @@ pub fn words(ts: ty.Types, whole: ty.Ty, c: bool, records: ?*const records_api.T
     switch (ts.tag(t)) {
         .fn_def => return error.GapCFunctionItem,
         .array, .tuple => return if (t == ty.Ty.unit) 0 else error.GapCAggregate,
-        .adt, .closure => {
+        .adt, .closure, .coroutine => {
             const rec = try records_api.lookup(records, t);
             if (rec.emptyRecord()) return error.GapCEmptyRecord;
             if (rec.enumeration != null) return if (rec.number() != null) 1 else error.GapCEnum;
             // One field in one register is passed as the field, whatever the attribute.
             if (!rec.c and (class != .word or rec.fields.len != 1)) return error.GapCRepresentation;
             for (rec.fields) |field| if (soft.within(ts, records, field)) return error.GapCAggregate;
-            if (class == .memory) return if (rec.info.size <= 16 or !records_api.wordsOnly(ts, rec)) error.GapCAggregate else 1;
+            if (class == .memory) return if (rec.info.size <= 16 or !records_api.holdsInteger(ts, records, t)) error.GapCAggregate else 1;
             return if (rec.fields.len == 1 or rec.compact()) 1 else 2;
         },
         else => {},

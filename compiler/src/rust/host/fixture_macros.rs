@@ -34,6 +34,16 @@ pub fn placed(input: TokenStream) -> TokenStream {
     unit(&format!("Line{}Column{}", span.line(), span.column()))
 }
 
+/// Joins the first and the last token, in either order.
+#[proc_macro]
+pub fn joined(input: TokenStream) -> TokenStream {
+    let spans: Vec<_> = input.into_iter().map(|t| t.span()).collect();
+    let (first, last) = (spans[0], spans[spans.len() - 1]);
+    let all = first.join(last).unwrap();
+    assert_eq!(all.byte_range(), last.join(first).unwrap().byte_range());
+    unit(&format!("Line{}Column{}To{}", all.line(), all.column(), all.column() + all.byte_range().len()))
+}
+
 /// Reads a file of the package that calls it.
 #[proc_macro]
 pub fn reads(_: TokenStream) -> TokenStream {

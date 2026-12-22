@@ -414,7 +414,7 @@ test "rust.ext_safe the layout proves plain data and zero bytes" {
         // Zero bytes.
         .{ src ++ "struct H { a: bool, b: u64, c: *const H, d: (char, u8) } impl Zero for H {} fn f(h: H) { zero(h) }", null },
         .{ src ++ "struct H<T> { a: T, b: u8 } impl<T: Zero> Zero for H<T> {}", null },
-        .{ src ++ "enum E { A = 1, B(u8) = 0 } impl Zero for E {}", null },
+        .{ src ++ "#[repr(u8)] enum E { A = 1, B(u8) = 0 } impl Zero for E {}", null },
         .{ src ++ "enum E<'a> { None, Some(&'a u8) } impl<'a> Zero for E<'a> {}", null },
         .{ src ++ "enum E { A, B(bool) } impl Zero for E {}", null },
         .{ src ++ "struct H<'a> { a: &'a u8 } impl<'a> Zero for H<'a> {}", "field_is_not_zeroable" },
@@ -424,4 +424,20 @@ test "rust.ext_safe the layout proves plain data and zero bytes" {
     };
     try each(.rust2024, &both);
     try each(.blaze, &both);
+}
+
+test "rust.safety a function that became unsafe in 2024 is called as before by older source" {
+    const src =
+        \\#[rustc_deprecated_safe_2024(audit_that = "x")] unsafe fn late() {} unsafe fn always() {}
+        \\
+    ;
+    const older = [_]Case{
+        .{ src ++ "fn f() { late() }", null },
+        .{ src ++ "fn f() { unsafe { late() } }", null },
+        .{ src ++ "fn f() { always() }", "needs_unsafe" },
+        .{ src ++ "fn f() { let g = late; g() }", null },
+    };
+    try each(.rust2015, &older);
+    try each(.rust2021, &older);
+    try each(.rust2024, &.{.{ src ++ "fn f() { late() }", "needs_unsafe" }});
 }

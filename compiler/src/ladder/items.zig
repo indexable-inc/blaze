@@ -19,12 +19,12 @@ const Lane = struct {
     answers: std.heap.ArenaAllocator,
     answered: []usize,
     /// Definitions that a pass refused. A fault says why, unless it lies at something they use.
-    refused: std.ArrayList(rust.ids.Def) = .empty,
+    refused: std.ArrayList(struct { def: rust.ids.Def, why: ?rust.items.Fault }) = .empty,
     out_of_memory: bool = false,
 
     fn refuse(l: *Lane, d: rust.ids.Def, err: anyerror) void {
         if (err == error.OutOfMemory) l.out_of_memory = true;
-        l.refused.append(l.q.a, d) catch {
+        l.refused.append(l.q.a, .{ .def = d, .why = l.q.why }) catch {
             l.out_of_memory = true;
         };
     }
@@ -107,12 +107,11 @@ pub fn score(s: *rust.session.Session, db: *Database, keep: A, backing: A, targe
             for (targets, l.answered) |target, n| if (target) |r| {
                 r.answered += n;
             };
-            for (l.refused.items) |d| {
-                try targets[d.crate].?.rows.bad.append(keep, try keys.row(keep, d, .items, .blocked, "uses a refused item", null));
+            for (l.refused.items) |x| {
+                try targets[x.def.crate].?.rows.bad.append(keep, try keys.row(keep, x.def, .items, .blocked, try keys.waits(keep, x.why), null));
             }
             for (l.q.faults.items) |f| {
-                var buffer: [512]u8 = undefined;
-                const key = std.fmt.bufPrint(&buffer, "{s} ({s}/{s})", .{ f.reason, @tagName(l.q.kind(f.def)), @tagName(l.q.node(f.def)) }) catch return error.OversizedDiagnostic;
+                const key = try keys.cause(keep, f);
                 const row = try keys.row(keep, f.def, .items, .of(f.state), key, null);
                 if (targets[f.def.crate]) |r| try r.rows.bad.append(keep, row) else for (targets) |target| if (target) |r| try r.rows.bad.append(keep, row);
                 if (targets[f.def.crate]) |r| {

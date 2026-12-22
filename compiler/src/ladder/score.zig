@@ -99,6 +99,24 @@ pub const Report = struct {
     }
 };
 
+/// The goal: crates with nothing against them.
+fn whole(w: *Io.Writer, roots: *const ledger.Roots, stage: Stage) !void {
+    var scored: usize = 0;
+    var clean: std.EnumArray(Rung, usize) = .initFill(0);
+    var all: usize = 0;
+    for (roots.values()) |*root| {
+        if (root.age != 0) continue;
+        scored += 1;
+        for (rungs) |rung| clean.getPtr(rung).* += @intFromBool(root.clean(rung));
+        all += @intFromBool(passed(root, stage));
+    }
+    try w.print("whole crates of {d} scored:", .{scored});
+    for (rungs) |rung| if (names.covers(stage, rung)) try w.print(" {t} {d}", .{ rung, clean.get(rung) });
+    try w.print(", on all of these {d}", .{all});
+    if (scored != roots.count()) try w.print("; {d} more were whole when last scored", .{roots.count() - scored});
+    try w.writeByte('\n');
+}
+
 const Stage = names.Stage;
 
 /// Nothing is against it on any rung that `stage` measures.
@@ -108,46 +126,45 @@ fn passed(root: *const ledger.Root, stage: Stage) bool {
     return true;
 }
 
-/// What a partial score runs, in the order of `all`: each crate that did not pass last time or that is new, and a
-/// tenth of those that passed, the longest unscored first, so that ten rounds see everything.
-fn choose(a: A, since: *const ledger.Table, all: []const S, stage: Stage) ![]const S {
+/// What a partial score need not run while the inputs are the same: what passed last time. A tenth of that runs
+/// all the same, the longest unscored first, so that ten rounds see everything.
+fn choose(a: A, since: *const ledger.Table, all: []const S, stage: Stage) !std.StringHashMapUnmanaged(u64) {
     const Old = struct {
-        i: usize,
+        name: S,
+        inputs: u64,
         age: u32,
         hash: u64,
         fn before(_: void, x: @This(), y: @This()) bool {
             return if (x.age != y.age) x.age > y.age else x.hash < y.hash;
         }
     };
-    var run_it = try std.DynamicBitSetUnmanaged.initFull(a, all.len);
     var old: std.ArrayList(Old) = .empty;
-    for (all, 0..) |name, i| {
+    for (all) |name| {
         const root = since.getPtrConst(.corpus).getPtr(name) orelse continue;
-        if (!passed(root, stage)) continue;
-        run_it.unset(i);
-        try old.append(a, .{ .i = i, .age = root.age, .hash = std.hash.Wyhash.hash(0, name) });
+        if (root.inputs == 0 or !passed(root, stage)) continue;
+        try old.append(a, .{ .name = name, .inputs = root.inputs, .age = root.age, .hash = std.hash.Wyhash.hash(0, name) });
     }
     std.mem.sortUnstable(Old, old.items, {}, Old.before);
-    for (old.items[0 .. (old.items.len + 9) / 10]) |x| run_it.set(x.i);
-    var out: std.ArrayList(S) = .empty;
-    for (all, 0..) |name, i| if (run_it.isSet(i)) try out.append(a, name);
-    return out.items;
+    var out: std.StringHashMapUnmanaged(u64) = .empty;
+    for (old.items[(old.items.len + 9) / 10 ..]) |x| try out.put(a, x.name, x.inputs);
+    return out;
 }
 
-/// Adds the crates that did not run, one round older.
-fn carry(a: A, table: *ledger.Table, since: *const ledger.Table, all: []const S, w: *Io.Writer) !void {
+/// Fills in the crates that did not run, one round older.
+fn carry(table: *ledger.Table, since: *const ledger.Table, all: []const S, w: *Io.Writer) !void {
     var n: usize = 0;
     const roots = table.getPtr(.corpus);
     for (all) |name| {
-        if (roots.contains(name)) continue;
-        var root = since.getPtrConst(.corpus).get(name) orelse return error.IncompleteScore;
+        const root = roots.getPtr(name) orelse return error.IncompleteScore;
+        if (root.age == 0) continue;
+        root.* = since.getPtrConst(.corpus).get(name) orelse return error.IncompleteScore;
         root.age += 1;
-        try roots.put(a, name, root);
         if (n == 0) try w.writeAll("skipped:");
-        try w.print(" {s}", .{name});
+        if (n < 300) try w.print(" {s}", .{name});
         n += 1;
     }
-    if (n != 0) try w.print("\n{d} crates were skipped. They passed when last scored and count as nothing below.\n", .{n});
+    if (n > 300) try w.print(" and {d} more", .{n - 300});
+    if (n != 0) try w.print("\n{d} crates were skipped. They passed when last scored, from the same inputs, and count as nothing below.\n", .{n});
 }
 
 pub const Options = struct {
@@ -175,25 +192,25 @@ pub fn run(a: A, io: Io, opts: Options, w: *Io.Writer) !u8 {
     if (!try names.ranked(a, io, corpus, opts.limit, &packages) or packages.items.len != opts.limit) return error.IncompleteCorpus;
     const all = try a.alloc(S, packages.items.len);
     for (all, packages.items) |*name, pkg| name.* = std.fs.path.basename(pkg.root);
-    const todo = if (since) |*s| try choose(a, s, all, stage) else all;
 
     var report: Report = .{ .a = a };
     const start = now();
     const dir = try std.fmt.allocPrint(a, "{s}.part", .{file});
     try w.print("Until the end, {s}/journal has the crates that are done; --plan, --slow, --rows and --since read it.\n", .{dir});
     try w.flush();
-    var workers: parts.Workers = try .init(a, io, dir, stage, opts.seconds, todo.len, w);
-    try parts.score(a, &workers, packages.items[0].base, todo, opts.jobs, opts.seconds, w, &report.table);
+    var workers: parts.Workers = try .init(a, io, dir, stage, opts.seconds, all.len, w);
+    if (since) |*s| workers.unless = try choose(a, s, all, stage);
+    try parts.score(a, &workers, packages.items[0].base, all, opts.jobs, opts.seconds, w, &report.table);
     const wall = now() - start;
-    if (report.table.getPtr(.corpus).count() != todo.len) return error.IncompleteScore;
+    if (report.table.getPtr(.corpus).count() != all.len) return error.IncompleteScore;
     const libs = report.table.getPtr(.sysroot).count();
-    try w.print("{t}  {d} sysroot units  {d} of {d} roots  {d:.2} s wall", .{ builtin.mode, libs, todo.len, all.len, @as(f64, @floatFromInt(wall)) / std.time.ns_per_s });
+    try w.print("{t}  {d} sysroot units  {d} roots  {d:.2} s wall", .{ builtin.mode, libs, all.len, @as(f64, @floatFromInt(wall)) / std.time.ns_per_s });
     if (builtin.os.tag == .macos or builtin.os.tag == .linux) {
         const rss = std.posix.getrusage(std.posix.rusage.CHILDREN).maxrss;
         try w.print("  {d} MiB peak RSS", .{@divTrunc(rss, if (builtin.os.tag == .macos) 1048576 else 1024)});
     } else try w.writeAll("  peak RSS unavailable");
     try w.writeByte('\n');
-    if (since) |*s| try carry(a, &report.table, s, all, w);
+    if (since) |*s| try carry(&report.table, s, all, w);
     const cwd = Io.Dir.cwd();
     const replaced = try files.hasFile(io, file);
     const previous: ?ledger.Table = since orelse if (replaced) try ledger.load(a, io, file) else null;
@@ -204,6 +221,7 @@ pub fn run(a: A, io: Io, opts: Options, w: *Io.Writer) !u8 {
         _ = try @import("compare.zig").print(a, w, p, &report.table);
         try w.print("saved {s}; the previous score is {s}\n", .{ file, opts.since orelse old });
     } else try w.print("saved {s}\n", .{file});
+    try whole(w, report.table.getPtrConst(.corpus), stage);
     workers.remove();
     return 0;
 }
@@ -220,7 +238,7 @@ test "rust.session a partial score runs what failed and a tenth of the rest, the
         try all.append(a, name);
         // The last one is new.
         if (i == 22) continue;
-        var root: ledger.Root = .{ .dir = name };
+        var root: ledger.Root = .{ .dir = name, .inputs = i + 1 };
         for (rungs) |rung| root.cells.getPtr(rung).* = .{ .measured = true, .done = 1, .total = 1 };
         if (i == 3) try root.rows.bad.append(a, .{ .key = 1, .rung = .flow, .mark = .gap, .reason = "x" });
         if (i == 4) root.cells.getPtr(.code).done = 0;
@@ -229,19 +247,27 @@ test "rust.session a partial score runs what failed and a tenth of the rest, the
     }
     var seen: std.StringHashMapUnmanaged(void) = .empty;
     for (0..10) |round| {
-        const todo = try choose(a, &since, all.items, .score);
-        // 19 passed, so two of them; and four that did not or are new.
-        try t.expectEqual(6, todo.len);
+        const same = try choose(a, &since, all.items, .score);
+        // 19 passed, so two of them run; and four that did not or are new.
+        try t.expectEqual(17, same.count());
         var next: ledger.Table = .initFill(.empty);
-        for (todo) |name| {
-            try seen.put(a, name, {});
-            var root = since.getPtr(.corpus).get(name) orelse ledger.Root{ .dir = name };
+        for (all.items) |name| {
+            const old = since.getPtr(.corpus).get(name);
+            var root = old orelse ledger.Root{ .dir = name, .inputs = 1 };
             root.age = 0;
+            if (same.get(name)) |inputs| {
+                try t.expectEqual(old.?.inputs, inputs);
+                root = .{ .dir = name, .age = 1 };
+            } else try seen.put(a, name, {});
             try next.getPtr(.corpus).put(a, name, root);
         }
         var out = Io.Writer.Allocating.init(a);
-        try carry(a, &next, &since, all.items, &out.writer);
+        try carry(&next, &since, all.items, &out.writer);
         try t.expect(std.mem.indexOf(u8, out.written(), "\n17 crates were skipped.") != null);
+        out.clearRetainingCapacity();
+        try whole(&out.writer, next.getPtrConst(.corpus), .flow);
+        try t.expect(std.mem.endsWith(u8, out.written(), "; 17 more were whole when last scored\n"));
+        try t.expect(std.mem.startsWith(u8, out.written(), "whole crates of 6 scored: graph 5 lex 5 syntax 5 names 5 bodies 5 flow 4, "));
         try t.expectEqual(23, next.getPtr(.corpus).count());
         var report: Report = .{ .a = a, .table = next };
         try report.summarize(&out.writer, &since);
@@ -249,8 +275,8 @@ test "rust.session a partial score runs what failed and a tenth of the rest, the
         since = next;
     }
     try t.expectEqual(23, seen.count());
-    // Up to flow, c4 and c5 pass too: c3, the new one that was never whole, and three of 21.
-    try t.expectEqual(2 + 3, (try choose(a, &since, all.items[0..23], .flow)).len);
+    // Up to flow, c4 and c5 pass too: all but c3, the new one that was never whole, and three of 21.
+    try t.expectEqual(18, (try choose(a, &since, all.items, .flow)).count());
 }
 
 test "rust.session score counts gaps apart from errors and ranks single blockers" {

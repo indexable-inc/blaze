@@ -29,6 +29,8 @@ pub fn allows(cache: anytype, t: ty.Ty, fill: Fill) anyerror!bool {
             for (try cache.captures(t)) |x| if (!try allows(cache, x, fill)) return false;
             return true;
         },
+        // The rest of a frame is storage, which may hold anything.
+        .coroutine => return true,
         .adt => |x| {
             const def = try cache.items.adt(x.def);
             if (def.kind == .union_ or tagged or l.class == .vector) return true;

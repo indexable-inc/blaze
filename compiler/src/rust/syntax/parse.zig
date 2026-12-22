@@ -69,6 +69,11 @@ pub const Parser = struct {
             .stmt => return stmts.stmt(p),
             .block => return stmts.block(p, .plain, .none),
             .whole_expr => try expr.expr(p),
+            .called_expr => blk: {
+                const value = try expr.expr(p);
+                _ = p.eat(.semi);
+                break :blk value;
+            },
             .expr, .expr_2021 => {
                 if (entry == .expr_2021 and (p.word("_") or p.tag() == .kw_const)) return p.fail("expected 2021 expression");
                 return expr.expr(p);

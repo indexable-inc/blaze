@@ -115,6 +115,7 @@ const Set = struct {
                 inline .assoc_eq, .assoc_bound => |binding, tag| {
                     const name = src.tokens.text[@backingInt(binding.name)];
                     const m = try paths.member(q, d, tr, name);
+                    if (try paths.uninferred(q, d, m.args)) return q.gap(d, "constraint through a higher-ranked supertrait");
                     const args = try paths.args(q, d, c, m.def, binding.args, m.args);
                     if (tag == .assoc_eq) {
                         if (t.tag(binding.value) == .arg_const) return q.gap(d, "associated const equality");
@@ -170,8 +171,9 @@ const Set = struct {
         for (t.list(t.as(.generics, g).where_)) |n| switch (t.get(n)) {
             .where_bound => |b| {
                 if (super) {
-                    if (t.tag(b.ty) != .ty_path) continue;
-                    const p = try @import("paths.zig").resolved(q, d, t.as(.ty_path, b.ty).path, "unresolved where subject");
+                    const bounded = paths.unparen(t, b.ty);
+                    if (t.tag(bounded) != .ty_path) continue;
+                    const p = try paths.resolved(q, d, t.as(.ty_path, bounded).path, "unresolved where subject");
                     if (p.res != .self_type or p.unresolved != 0) continue;
                 }
                 var c: Context = .{ .regions = b.binder.len, .binder = b.binder };
@@ -217,7 +219,7 @@ pub fn predicates(q: anytype, d: Def) Error![]const ty.Pred {
     return s.preds.items;
 }
 
-fn traitBounds(q: anytype, d: Def) Error!tree.List {
+pub fn traitBounds(q: anytype, d: Def) Error!tree.List {
     return switch (q.node(d)) {
         .item_trait => |x| x.bounds,
         .item_trait_alias => |x| x.bounds,

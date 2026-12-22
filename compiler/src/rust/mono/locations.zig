@@ -34,8 +34,15 @@ pub const Locations = struct {
         const place = site.origin.place;
         // A method call reports the method's name: the receiver may start lines above.
         const node = home.ast(place.buffer).get(place.node);
-        const token = if (node == .expr_method) node.expr_method.name else site.origin.token;
-        const found = try input.position(home, place.buffer, @backingInt(token));
+        const token = @backingInt(if (node == .expr_method) node.expr_method.name else site.origin.token);
+        // A block is found by its brace, and one that makes a coroutine starts at the words before it.
+        const words: u32 = if (node == .block) switch (node.block.kind) {
+            .async_, .gen => 1,
+            .async_move, .async_gen, .gen_move => 2,
+            .async_gen_move => 3,
+            .const_, .unsafe_, .plain, .try_ => 0,
+        } else 0;
+        const found = try input.position(home, place.buffer, token - words);
         const lines = try self.lines.getOrPut(queue.a, .{ site.crate, found.buffer });
         if (!lines.found_existing) {
             errdefer _ = self.lines.remove(.{ site.crate, found.buffer });

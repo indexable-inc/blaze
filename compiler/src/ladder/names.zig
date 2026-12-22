@@ -104,6 +104,7 @@ pub const Result = struct {
     parsed: usize = 0,
     rows: ledger.Rows = .{},
     costs: std.ArrayList(ledger.Cost) = .empty,
+    inputs: u64 = 0,
     peak: u64 = 0,
     /// Where a scoring worker says which rung it is on.
     slot: ?*parts.Slot = null,
@@ -231,6 +232,10 @@ const Lane = struct {
     /// Counts what the arenas hold, in a scoring worker.
     budget: ?*items.Budget = null,
     team: Team = .{},
+    /// What other lanes built too. Null when there is one crate to score.
+    held: ?Shared.Held = null,
+    /// The inputs with which the next crate need not run.
+    unless: u64 = 0,
     scripts: ?Replay = null,
     stage: Stage,
     part: ?*parts.Part = null,
@@ -250,13 +255,20 @@ const Lane = struct {
         const doc = try Io.Dir.cwd().readFileAlloc(cache.io, file, a, .limited(16 << 20));
         const opts = try @import("graph.zig").docsOptions(a, doc, try cache.readPublished(pkg.root), defaults) orelse return;
         var retry: Result = .{ .docs_retry = true, .slot = r.slot };
+        const inputs = r.inputs;
         r.docs_retry = true;
+        l.unless = 0;
         try l.attempt(pkg, &retry, opts);
+        // The first attempt decides whether there is this one.
+        retry.inputs = inputs;
         r.* = retry;
     }
 
     fn measure(lane: *Lane, pkg: Package, result: *Result) void {
         _ = lane.scratch.reset(.{ .retain_with_limit = 8 << 20 });
+        if (lane.held) |*h| h.release();
+        // What the crate before it had is given back by now.
+        if (lane.budget) |b| b.high.store(b.used(), .monotonic);
         lane.planned(pkg, result) catch |err| {
             if (err == error.MissingRegistrySource and lane.cache.?.last_missing != null) {
                 const keep = lane.keep.allocator();
@@ -280,16 +292,18 @@ const Lane = struct {
     fn attempt(l: *Lane, pkg: Package, r: *Result, opts: graph.Options) !void {
         const a = l.scratch.allocator();
         const keep = l.keep.allocator();
-        var p = try project.Package.open(a, l.library, &l.cache.?, if (l.scripts) |*s| s else null, .{ .dir = pkg.root, .roots = &.{pkg.base}, .goal = .library, .graph = opts, .pool = l.team.pool });
+        var p = try project.Package.open(a, l.library, &l.cache.?, if (l.scripts) |*s| s else null, .{ .dir = pkg.root, .roots = &.{ pkg.base, l.cache.?.src_dir }, .goal = .library, .graph = opts, .pool = l.team.pool, .held = if (l.held) |*h| h else null, .unless = l.unless });
+        r.inputs = p.inputs;
         r.enter(.names);
         r.graph_ns = p.graph_ns;
         r.graph_instructions = p.graph_instructions;
         for (p.front.libraries) |lib| try r.waits(keep, lib.options.name, lib, false);
+        const starved = try wanting(a, &p.plan);
         for (p.plan.built, 0..) |built, i| {
             const c = built orelse continue;
             const missing = p.plan.missingOutput(i);
             if (i != p.root) {
-                try r.waits(keep, std.fs.path.basename(p.plan.units[i].package.dir), c, missing);
+                if (!starved[i]) try r.waits(keep, std.fs.path.basename(p.plan.units[i].package.dir), c, missing);
             } else if (missing) try r.whole(keep, .names, .gap, no_outputs);
         }
         const c = p.plan.built[p.root].?;
@@ -310,6 +324,22 @@ const Lane = struct {
     }
 };
 
+/// The crates that need one without its script's output. Their faults may be for want of it, and
+/// that crate has a row, so they are not named as a cause.
+fn wanting(a: A, plan: *const Session.Plan) ![]const bool {
+    const out = try a.alloc(bool, plan.units.len);
+    for (plan.units, out, 0..) |unit, *needs, i| {
+        needs.* = for (unit.dependencies) |dep| {
+            std.debug.assert(dep.unit < i);
+            if (out[dep.unit] or plan.built[dep.unit] != null and plan.missingOutput(dep.unit)) break true;
+        } else false;
+    }
+    for (out, 0..) |*needs, i| if (plan.missingOutput(i)) {
+        needs.* = false;
+    };
+    return out;
+}
+
 const Batch = struct {
     io: Io,
     packages: []const Package,
@@ -326,17 +356,19 @@ const Batch = struct {
         slot.beginCrate(i);
         defer slot.end();
         result.slot = slot;
-        const budget = lane.budget.?;
-        budget.high.store(budget.used(), .monotonic);
+        lane.unless = part.unless[i];
         lane.measure(self.packages[i], result);
-        if (result.failed) |err| if (err == error.OutOfMemory) {
+        if (result.failed) |err| if (err == error.Unchanged) {
+            var same: ledger.Root = .{ .dir = self.packages[i].root, .age = 1 };
+            return part.record(.corpus, &same) catch |e| part.fail(e);
+        } else if (err == error.OutOfMemory) {
             // The lane is full, and the row needs some.
             _ = lane.scratch.reset(.free_all);
             _ = lane.keep.reset(.free_all);
             result.* = .{ .slot = slot };
             result.whole(lane.keep.allocator(), slot.at(), .gap, "memory") catch |e| return part.fail(e);
         };
-        result.peak = budget.peak();
+        result.peak = lane.budget.?.peak();
         record(lane.keep.allocator(), part, .corpus, self.packages[i], result) catch |err| part.fail(err);
         // The journal has it all.
         result.* = .{};
@@ -349,6 +381,7 @@ pub fn run(a: A, io: Io, roots: []const []const u8, top: usize, names_root: ?[]c
 }
 
 const parts = @import("parts.zig");
+const Shared = @import("../project/shared.zig").Shared;
 const session_mod = @import("../rust/session.zig");
 const files = @import("../project/files.zig");
 const Library = @import("../project/library.zig").Library;
@@ -409,7 +442,7 @@ pub fn ranked(a: A, io: Io, dir: S, limit: usize, packages: *std.ArrayList(Packa
 
 fn record(a: A, part: *parts.Part, group: ledger.Group, pkg: Package, r: *Result) !void {
     if (r.failed) |err| try r.whole(a, if (r.graph_ns == 0) .graph else .names, .of(.of(err)), @errorName(err));
-    var root: ledger.Root = .{ .dir = pkg.root, .rows = r.rows, .costs = r.costs, .peak = r.peak };
+    var root: ledger.Root = .{ .dir = pkg.root, .rows = r.rows, .costs = r.costs, .peak = r.peak, .inputs = r.inputs };
     root.cells.set(.graph, .{ .measured = true, .done = @intFromBool(r.graph_ns != 0), .total = 1, .ns = r.graph_ns, .instructions = r.graph_instructions });
     if (r.ns != 0) for (std.enums.values(Rung)) |rung| {
         if (!covers(part.stage, rung)) continue;
@@ -495,6 +528,7 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
         @memset(results, .{});
         // By unit: the crates that are not whole among those it needs, and itself.
         const broken = try a.alloc(std.bit_set.DynamicBitSetUnmanaged, units.len);
+        const starved = try wanting(a, plan);
         for (units, 0..) |unit, index| {
             broken[index] = try .initEmpty(a, units.len);
             const c = plan.built[index] orelse continue;
@@ -515,7 +549,7 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
             r.total = c.total;
             if (missing) try r.whole(a, .names, .gap, no_outputs);
             var needs = broken[index].iterator(.{});
-            while (needs.next()) |i| if (i != index) {
+            while (needs.next()) |i| if (i != index and !starved[i]) {
                 try r.waits(a, units[i].package.name, plan.built[i].?, plan.missingOutput(i));
             };
             r.show_sites = part == null and (stage == .items or stage == .names);
@@ -572,17 +606,21 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
         lane.* = .{ .stage = stage, .part = part, .budget = b, .scratch = .init(from), .keep = .init(from), .outputs = .init(from), .registry = .init(from) };
     }
     const dir = corpus orelse try files.corpus(a);
-    for (lanes) |*lane| {
+    var shared: ?Shared = if (base_library != null and packages.items.len != 1) try .init(a, io, &base_library.?.front, 6_000_000_000) else null;
+    defer if (shared) |*s| s.deinit();
+    for (lanes, 0..) |*lane, i| {
         lane.unlocked = unlocked;
         // One package runs on the calling thread, so it may use the pool itself.
         lane.team = if (packages.items.len == 1) whole else .{};
         lane.library = base_library;
         lane.keys = known;
+        if (shared) |*s| lane.held = .{ .shared = s, .waits = if (part) |p| &p.slots[i].waits else null };
         if (dir_scripts) |home| lane.scripts = try Replay.open(lane.outputs.allocator(), io, home);
         lane.cache = .{ .a = lane.registry.allocator(), .io = io, .src_dir = if (corpus != null) packages.items[0].base else try path.join(a, &.{ dir, "src" }), .index_dir = try path.join(a, &.{ dir, "index" }) };
     }
     if (dir_scripts != null and lanes[0].scripts == null) try w.writeAll("no build script outputs with the keys of this source, so their crates are blocked; run: zig build host-scripts && zig-out/bin/blaze-ladder-dev --scripts ~/.blaze/corpus\n");
     defer for (lanes) |*lane| {
+        if (lane.held) |*h| h.deinit();
         if (lane.scripts) |*replay| replay.close();
         lane.scratch.deinit();
         lane.keep.deinit();
@@ -640,7 +678,7 @@ test "rust.session directory and explicit workspace select the same dependency c
     try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.lock", .data = "version = 4\n[[package]]\nname = \"extra\"\nversion = \"1.0.0\"\n[[package]]\nname = \"leaf\"\nversion = \"1.0.0\"\n[[package]]\nname = \"sysroot\"\nversion = \"1.0.0\"\ndependencies = [\"leaf\"]\n" });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "UPSTREAM", .data = "commit c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0\n" });
     inline for (.{ "sysroot", "leaf", "extra" }, 0..) |dir, i| {
-        const extra = if (i == 0) "[dependencies]\nleaf={path='../leaf'}\n" else "";
+        const extra = if (i == 0) "[features]\nbacktrace=[]\n[dependencies]\nleaf={path='../leaf'}\n" else "";
         try tmp.dir.writeFile(t.io, .{ .sub_path = dir ++ "/Cargo.toml", .data = "[package]\nname='" ++ dir ++ "'\nversion='1.0.0'\nedition='2021'\n" ++ extra });
         try tmp.dir.writeFile(t.io, .{ .sub_path = dir ++ "/src/lib.rs", .data = switch (i) {
             0 => "pub fn identity(x:leaf::T)->leaf::T{x}",
@@ -664,6 +702,18 @@ test "rust.session directory and explicit workspace select the same dependency c
         try t.expect(std.mem.indexOf(u8, waits.written(), text) != null);
     try tmp.dir.writeFile(t.io, .{ .sub_path = "leaf/src/lib.rs", .data = "pub type T=u8;" });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "sysroot/src/lib.rs", .data = "fn bad(_: Missing) {}" });
+    // `leaf` has a fault only for want of the output of `extra`, which is the cause named.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "leaf/Cargo.toml", .data = "[package]\nname='leaf'\nversion='1.0.0'\nedition='2021'\n[dependencies]\nextra={path='../extra'}\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.lock", .data = "version = 4\n[[package]]\nname = \"extra\"\nversion = \"1.0.0\"\n[[package]]\nname = \"leaf\"\nversion = \"1.0.0\"\ndependencies = [\"extra\"]\n[[package]]\nname = \"sysroot\"\nversion = \"1.0.0\"\ndependencies = [\"leaf\"]\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "extra/build.rs", .data = "fn main(){}" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "extra/src/lib.rs", .data = "" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "leaf/src/lib.rs", .data = "pub type T=extra::Absent;" });
+    var starved = Io.Writer.Allocating.init(a);
+    errdefer std.debug.print("{s}", .{starved.written()});
+    try t.expectEqual(1, try runStage(a, t.io, &.{root}, 5, null, 1, false, .names, true, &starved.writer));
+    try t.expect(std.mem.indexOf(u8, starved.written(), "blocked by names: gap: build outputs") != null);
+    try t.expect(std.mem.indexOf(u8, starved.written(), "blocked by names: unresolved_path") == null);
+    try tmp.dir.deleteFile(t.io, "extra/build.rs");
     var bad = Io.Writer.Allocating.init(a);
     try t.expectEqual(1, try runStage(a, t.io, &.{root}, 5, null, 1, false, .names, false, &bad.writer));
     try t.expect(std.mem.indexOf(u8, bad.written(), "lib.rs byte 10  ") != null);

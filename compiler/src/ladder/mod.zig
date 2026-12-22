@@ -20,7 +20,7 @@
 //! The crates and the functions that took the most instructions. See slow.zig.
 //! zig build ladder -- RUSTC/tests/ui --rung=reject [--ledger=FILE]
 //! Programs that rustc refuses: refused with the same code and line, or accepted. See reject.zig.
-//! zig build host-scripts && zig-out/bin/blaze-ladder-dev --scripts ~/.blaze/corpus [--all]
+//! zig build host-scripts && zig-out/bin/blaze-ladder-dev --scripts ~/.blaze/corpus [--all] [--no-macros]
 //! Run that first, for build-script outputs. See scripts.zig.
 //! --failures adds path, one-based line and zero-based byte offset per failure.
 //! From --rung=items on it lists every failing item: state, rung, reason, path, place, types.
@@ -124,11 +124,12 @@ fn faultAt(a: Allocator, kind: []const u8, src: []const u8, offset: u32) !Fault 
 
 const Cluster = struct { kind: []const u8, files: u32 = 0, crates: u32 = 0, sole: u32 = 0, last: u32 = std.math.maxInt(u32), path: []const u8, fault: Fault };
 
-pub const Options = struct { rung: Rung = .syntax, top: usize = 25, failures: bool = false, all_files: bool = false, jobs: u32 = 0, oracle: bool = false, unlocked: bool = false, twice: bool = false, names_root: ?[]const u8 = null, host_worker: ?[]const u8 = null, only: ?[]const u8 = null };
+pub const Options = struct { rung: Rung = .syntax, top: usize = 25, failures: bool = false, all_files: bool = false, jobs: u32 = 0, oracle: bool = false, unlocked: bool = false, twice: bool = false, names_root: ?[]const u8 = null, only: ?[]const u8 = null };
 
 pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u8 {
     if (args.len != 0 and std.mem.eql(u8, args[0], "--reduce")) return @import("reduce.zig").command(a, io, args[1..], w);
     if (args.len != 0 and std.mem.eql(u8, args[0], "--scripts-native")) return @import("native_scripts.zig").command(a, io, args[1..], w);
+    if (args.len != 0 and std.mem.eql(u8, args[0], "--macros-native")) return @import("native_macros.zig").command(a, io, args[1..], w);
     if (@import("code.zig").isWorker(args)) std.process.exit(try @import("code.zig").worker(a, args[1]));
     var opts: Options = .{};
     var roots: std.ArrayList([]const u8) = .empty;
@@ -138,6 +139,7 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
     var explicit_rung = false;
     var build_scripts = false;
     var ready = false;
+    var compiles_macros = true;
     var compare = false;
     var plan = false;
     var slow = false;
@@ -183,10 +185,10 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
             build_scripts = true;
         } else if (std.mem.eql(u8, arg, "--ready")) {
             ready = true;
+        } else if (std.mem.eql(u8, arg, "--no-macros")) {
+            compiles_macros = false;
         } else if (std.mem.startsWith(u8, arg, "--names-root=")) {
             opts.names_root = arg["--names-root=".len..];
-        } else if (std.mem.startsWith(u8, arg, "--host-worker=")) {
-            opts.host_worker = arg["--host-worker=".len..];
         } else if (std.mem.startsWith(u8, arg, "--only=")) {
             opts.only = arg["--only=".len..];
         } else if (std.mem.eql(u8, arg, "--twice")) {
@@ -251,14 +253,15 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
     }
     if (build_scripts) {
         if (roots.items.len != 1) return error.ExpectedOneCorpus;
-        return @import("scripts.zig").run(a, io, roots.items[0], if (all) 5000 else 300, opts.top, w);
+        return @import("scripts.zig").run(a, io, roots.items[0], if (all) 5000 else 300, compiles_macros, opts.top, w);
     }
+    if (!compiles_macros) return error.NoMacrosRequiresScripts;
     if (all) return error.AllRequiresScore;
     if (fetch) {
         if (roots.items.len > 1) return error.ExpectedOneCorpus;
         const graph = @import("graph.zig");
         if (roots.items.len == 0) try roots.append(a, try @import("../project/files.zig").corpus(a));
-        try graph.complete(a, io, roots.items[0], opts.unlocked, w);
+        try graph.complete(a, io, roots.items[0], w);
         opts.rung = .graph;
     }
     if (roots.items.len == 0) return error.MissingCorpus;

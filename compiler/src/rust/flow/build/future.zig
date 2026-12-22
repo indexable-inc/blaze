@@ -90,6 +90,42 @@ pub fn constructor(a: A, ts: ty.Types, h: *const hir.Body, record: *const typed.
     };
 }
 
+const machine = @import("../drops/coroutine.zig");
+
+/// How the coroutine `self`, which makes a `payload`, is resumed: `poll` for a task, `next` for `gen`.
+pub fn answer(a: A, ts: ty.Types, q: anytype, facts: *const Facts, self: T, payload: T, origin: hir.Origin) !machine.Answer {
+    const task = facts.context != null;
+    const yields = try if (task) variant(q, .Pending) else variant(q, .Some);
+    const returns = try if (task) variant(q, .Ready) else variant(q, .None);
+    if (yields.adt != returns.adt) return error.GapCoroutineAnswer;
+    const args: []const ty.Arg = switch ((try q.generics(yields.adt)).count()) {
+        0 => &.{},
+        1 => &.{.of(.ty, payload)},
+        else => return error.GapCoroutineAnswer,
+    };
+    const by = try ts.make(.{ .ref = .{ .ty = self, .mutability = .mut, .region = .re_erased } });
+    const pinned = if (task) try ts.make(.{ .adt = .{ .def = facts.pin orelse return error.GapPinLayout, .args = try ts.list(&.{.of(.ty, by)}) } }) else by;
+    const path: []const g.Projection = &.{ .{ .field = .{ .index = 0, .ty = by } }, .deref };
+    return .{
+        .ty = try ts.make(.{ .adt = .{ .def = yields.adt, .args = try ts.list(args) } }),
+        .yields = yields.variant,
+        .returns = returns.variant,
+        .carries = .{ .yielded = !task, .returned = task },
+        .receiver = pinned,
+        .path = try a.dupe(g.Projection, path[if (task) 0 else 1..]),
+        .context = facts.context,
+        .origin = origin,
+    };
+}
+
+const Named = struct { adt: ids.Def, variant: machine.Variant };
+fn variant(q: anytype, comptime item: query.LangItem) !Named {
+    const def = q.lang(item) orelse return error.GapCoroutineAnswer;
+    const adt = q.parent(def) orelse return error.GapCoroutineAnswer;
+    for ((try q.adt(adt)).variants, 0..) |v, i| if (v.def == def) return .{ .adt = adt, .variant = .{ .def = adt, .index = @intCast(i) } };
+    return error.GapCoroutineAnswer;
+}
+
 pub fn context(s: anytype, d: g.Place, t: T, o: hir.Origin) anyerror!void {
     if (s.facts.context != t) return error.GapTaskContextType;
     const p = try s.project(.of(s.context orelse return error.GapCoroutineContext), .deref);

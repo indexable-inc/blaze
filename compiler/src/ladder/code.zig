@@ -8,11 +8,10 @@ const ledger = @import("ledger.zig");
 const Keys = @import("keys.zig").Keys;
 const Spent = @import("keys.zig").Spent;
 const library = @import("../project/library.zig");
-const project = @import("../project/package.zig");
+const packages = @import("packages.zig");
+const oracle = @import("oracle.zig");
 const commands = @import("../project/commands.zig");
 const Image = @import("../codegen/executable.zig").Image;
-const Session = @import("../rust/session.zig").Session;
-const Dependency = @import("../rust/names/crate.zig").Dependency;
 const arm = @import("../codegen/aarch64.zig");
 const jit = @import("../codegen/jit.zig");
 const work = @import("../fast/work_pool.zig");
@@ -109,117 +108,158 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
         return names.runStage(a, io, roots, opts.top, opts.names_root, opts.jobs, opts.unlocked, if (opts.twice) .twice else .code, opts.failures, w);
     }
     if (!supported) return error.GapNativeTarget;
-    const lease = if (opts.jobs == 1) null else try work.acquirePool(io, opts.jobs);
-    defer if (lease) |l| l.release();
-    const pool = if (lease) |l| l.pool else null;
+    if (roots.len != 1) return error.GapConfinedRunner;
+    var jobs: std.ArrayList(Job) = .empty;
+    for (fixtures) |f| if (wanted(opts.only, f.file)) try jobs.append(a, .{ .name = f.file, .source = f.source, .kind = .fixture });
+    for (programs.whole ++ programs.all, 0..) |p, i| if (wanted(opts.only, p.name)) {
+        const source = if (i < programs.whole.len) p.body else try std.mem.concat(a, u8, &.{ programs.head, p.body, "\n" });
+        try jobs.append(a, .{ .name = p.name, .source = source, .kind = .library });
+    };
+    for (packages.all) |p| if (wanted(opts.only, p.name)) try jobs.append(a, .{ .name = p.name, .source = p.source, .kind = .package });
+    if (jobs.items.len == 0) return error.UnknownProgram;
+    const lease = try work.acquirePool(io, opts.jobs);
+    defer lease.release();
+    const start = now();
+    const lib = try library.Library.load(a, std.heap.smp_allocator, io, .{}, lease.pool);
+    const loaded = now() - start;
+    var batch: Batch = .{
+        .io = io,
+        .root = roots[0],
+        .jobs = jobs.items,
+        .lib = &lib,
+        .panic = try library_cfg.panic(),
+        .oracles = try .open(io, try std.fs.path.join(a, &.{ try @import("../project/files.zig").corpus(a), "oracle" })),
+        .w = w,
+    };
+    // One program runs on the calling thread, so it may use the pool itself.
+    if (jobs.items.len == 1) batch.one(0, lease.pool) else lease.pool.parallelForSteal(jobs.items.len, &batch, Batch.job);
+    if (batch.unwritten) |err| return err;
+    var failed: usize = 0;
     var stats: Stats = .{};
-    {
-        if (roots.len != 1) return error.GapConfinedRunner;
-        var failed: usize = 0;
-        var chosen: usize = 0;
-        for (fixtures) |sample| {
-            if (!wanted(opts.only, sample.file, &chosen)) continue;
-            const path = try std.fs.path.join(a, &.{ roots[0], sample.file });
-            const src = Io.Dir.cwd().readFileAlloc(io, path, a, .limited(sample.source.len + 1)) catch |err| switch (err) {
-                error.FileNotFound, error.StreamTooLong => return error.GapConfinedRunner,
-                else => return err,
-            };
-            if (!std.mem.eql(u8, src, sample.source)) return error.GapConfinedRunner;
-            const start = now();
-            var product: mono.Product = .{};
-            compile.single(a, sample.source, pool, &product) catch |err| {
-                failed += 1;
-                try w.print("run: {s} FAILED {s} at definition {d}\n", .{ sample.file, product.fault orelse @errorName(err), product.at.index });
-                continue;
-            };
-            var image: Image = .{ .aarch64_macos = try arm.compileModule(a, &product.module, .native, .native()) };
-            defer image.deinit(a);
-            stats.add(product, start);
-            try mono.native.compare(a, io, sample.source, &.{ try std.process.executablePathAlloc(io, a), flag, sample.file }, &image, product.entry, .abort);
-            try w.print("run: {s} JIT and executable match rustc\n", .{sample.file});
-        }
-        // The fixtures above have a core of their own, without a panic runtime.
-        const panic = try library_cfg.panic();
-        const lib = try library.Library.load(a, a, io, .{}, pool);
-        for (programs.whole ++ programs.all, 0..) |p, i| {
-            if (!wanted(opts.only, p.name, &chosen)) continue;
-            const source = if (i < programs.whole.len) p.body else try std.mem.concat(a, u8, &.{ programs.head, p.body, "\n" });
-            const start = now();
-            // One refused program says nothing about the next, so go on and fail at the end.
-            const made = try onLibrary(a, io, &lib, source, pool, w) orelse {
-                failed += 1;
-                try w.print("run: {s} FAILED\n", .{p.name});
-                continue;
-            };
-            stats.add(made.product, start);
-            // A JIT worker would load the whole library again for each program.
-            mono.native.compare(a, io, source, &.{}, &made.image, made.product.entry, panic) catch |err| {
-                failed += 1;
-                try w.print("run: {s} FAILED {t}\n", .{ p.name, err });
-                continue;
-            };
-            try w.print("run: {s} executable matches rustc\n", .{p.name});
-        }
-        for (programs.packaged) |p| {
-            if (!wanted(opts.only, p.package, &chosen)) continue;
-            const start = now();
-            const source = try std.mem.concat(a, u8, &.{ programs.head, programs.put, p.body, "\n" });
-            var unit: project.Unit = undefined;
-            const made = try onPackage(a, io, &lib, p, source, pool, &unit, w) orelse {
-                failed += 1;
-                try w.print("run: {s} FAILED\n", .{p.package});
-                continue;
-            };
-            stats.add(made.product, start);
-            const worker_path = opts.host_worker orelse try std.fs.path.join(a, &.{ try std.process.executableDirPathAlloc(io, a), "blaze-host-worker" });
-            const guard = Io.Dir.cwd().realPathFileAlloc(io, worker_path, a) catch |err| {
-                try w.print("no confined worker at {s}: zig build ladder-dev or ladder-score installs it\n", .{worker_path});
-                return err;
-            };
-            @import("../rust/host/compare.zig").compareConfined(a, io, guard, p.extern_name, unit, source, &made.image, made.product.entry, panic) catch |err| {
-                failed += 1;
-                try w.print("run: {s} FAILED {t}\n", .{ p.package, err });
-                continue;
-            };
-            try w.print("run: {s} confined executable matches rustc\n", .{p.package});
-        }
-        if (chosen == 0) return error.UnknownProgram;
-        try stats.print(w);
-        return @intFromBool(failed != 0);
+    for (jobs.items) |j| {
+        failed += @intFromBool(!j.same);
+        stats.count += j.stats.count;
+        stats.bytes += j.stats.bytes;
+        stats.chain = @max(stats.chain, j.stats.chain);
+        stats.ns += j.stats.ns;
     }
+    try stats.print(w);
+    try w.print("run: {d}/{d} programs match rustc, {d:.1}s, of which the library {d:.1}s\n", .{ jobs.items.len - failed, jobs.items.len, @as(f64, @floatFromInt(now() - start)) / 1e9, @as(f64, @floatFromInt(loaded)) / 1e9 });
+    return @intFromBool(failed != 0);
 }
 
+const Job = struct {
+    name: S,
+    source: S,
+    kind: enum { fixture, library, package },
+    same: bool = false,
+    text: S = "",
+    done: bool = false,
+    stats: Stats = .{},
+};
+
+const Batch = struct {
+    io: Io,
+    root: S,
+    jobs: []Job,
+    lib: *const library.Library,
+    panic: @import("../rust/package/cfg.zig").Panic,
+    oracles: oracle.Oracles,
+    w: *Io.Writer,
+    lock: Io.Mutex = .init,
+    /// Jobs whose text `w` has. The text comes in the order of the jobs.
+    written: usize = 0,
+    unwritten: ?anyerror = null,
+
+    fn job(b: *Batch, i: usize, _: *work.WorkerCtx) void {
+        b.one(i, null);
+    }
+
+    fn one(b: *Batch, i: usize, pool: ?*work.WorkPool) void {
+        const j = &b.jobs[i];
+        var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
+        defer arena.deinit();
+        var out: Io.Writer.Allocating = .init(std.heap.smp_allocator);
+        defer out.deinit();
+        // One program that cannot run says nothing about the next, so go on and fail at the end.
+        const failed: ?anyerror = if (b.attempt(arena.allocator(), j, pool, &out.writer)) |same| blk: {
+            j.same = same;
+            break :blk null;
+        } else |err| err;
+        const line = if (failed) |err| out.writer.print("run: {s} FAILED {t}\n", .{ j.name, err }) else out.writer.print("run: {s} {s}\n", .{ j.name, if (j.same) "matches rustc" else "FAILED" });
+        b.lock.lockUncancelable(b.io);
+        defer b.lock.unlock(b.io);
+        line catch |err| {
+            b.unwritten = err;
+        };
+        j.text = std.heap.smp_allocator.dupe(u8, out.written()) catch |err| blk: {
+            b.unwritten = err;
+            break :blk "";
+        };
+        j.done = true;
+        while (b.written < b.jobs.len and b.jobs[b.written].done) : (b.written += 1) {
+            b.w.writeAll(b.jobs[b.written].text) catch |err| {
+                b.unwritten = err;
+            };
+            std.heap.smp_allocator.free(b.jobs[b.written].text);
+        }
+        b.w.flush() catch |err| {
+            b.unwritten = err;
+        };
+    }
+
+    fn attempt(b: *Batch, a: A, j: *Job, pool: ?*work.WorkPool, w: *Io.Writer) !bool {
+        const io = b.io;
+        const start = now();
+        switch (j.kind) {
+            .fixture => {
+                const path = try std.fs.path.join(a, &.{ b.root, j.name });
+                const src = Io.Dir.cwd().readFileAlloc(io, path, a, .limited(j.source.len + 1)) catch |err| switch (err) {
+                    error.FileNotFound, error.StreamTooLong => return error.GapConfinedRunner,
+                    else => return err,
+                };
+                if (!std.mem.eql(u8, src, j.source)) return error.GapConfinedRunner;
+                var product: mono.Product = .{};
+                compile.single(a, j.source, pool, &product) catch |err| {
+                    try w.print("{s} at definition {d}\n", .{ product.fault orelse @errorName(err), product.at.index });
+                    return false;
+                };
+                const image: Image = .{ .aarch64_macos = try arm.compileModule(a, &product.module, .native, .native()) };
+                j.stats.add(product, start);
+                // A core of its own, without a panic runtime.
+                return oracle.compare(a, io, b.oracles, j.source, &.{ try std.process.executablePathAlloc(io, a), flag, j.name }, &image, product.entry, .abort, w);
+            },
+            .library => {
+                const made = try onLibrary(a, io, b.lib, j.source, pool, w) orelse return false;
+                j.stats.add(made.product, start);
+                // A JIT worker would load the whole library again for each program.
+                return oracle.compare(a, io, b.oracles, j.source, &.{}, &made.image, made.product.entry, b.panic, w);
+            },
+            .package => {
+                const own = if (pool == null) try work.acquirePool(io, 1) else null;
+                defer if (own) |l| l.release();
+                return packages.run(a, io, b.lib, b.oracles, j.name, j.source, b.panic, pool orelse own.?.pool, w);
+            },
+        }
+    }
+};
+
 /// `--only=a,b` runs the programs of those names.
-fn wanted(only: ?S, name: S, chosen: *usize) bool {
+fn wanted(only: ?S, name: S) bool {
     if (only) |text| {
         var names_ = std.mem.splitScalar(u8, text, ',');
         while (names_.next()) |n| {
             if (std.mem.eql(u8, n, name)) break;
         } else return false;
     }
-    chosen.* += 1;
     return true;
 }
 
 /// Each program sees only the library, never an earlier program. Null after `w` says why.
 fn onLibrary(a: A, io: Io, lib: *const library.Library, source: S, workers: ?*work.WorkPool, w: *Io.Writer) !?commands.Program {
     var front = try lib.program(a);
-    return onTop(a, io, &front, source, &.{}, workers, w);
-}
-
-/// The same with one published crate, which also comes back for the oracle.
-fn onPackage(a: A, io: Io, lib: *const library.Library, p: programs.Packaged, source: S, workers: ?*work.WorkPool, unit: *project.Unit, w: *Io.Writer) !?commands.Program {
-    var cache = try project.registry(a, io);
-    var pkg = try project.Package.open(a, lib, &cache, null, .{ .dir = try std.fs.path.join(a, &.{ cache.src_dir, p.package }), .goal = .library, .pool = workers });
-    unit.* = pkg.plan.units[pkg.root];
-    // rustc would run a build script or a macro unconfined.
-    if (unit.build_script != null or unit.dependencies.len != 0) return error.GapPackagedDependencies;
-    return onTop(a, io, &pkg.front, source, &.{.{ .name = p.extern_name, .crate = pkg.plan.built[pkg.root].? }}, workers, w);
-}
-
-fn onTop(a: A, io: Io, front: *Session, source: S, deps: []const Dependency, workers: ?*work.WorkPool, w: *Io.Writer) !?commands.Program {
     var refused: mono.Product = .{ .cfg = library_cfg.values };
-    const root = compile.add(front, source, &refused, .rust2024, deps) catch |err| {
+    const root = compile.add(&front, source, &refused, .rust2024, &.{}) catch |err| {
         try w.print("{s}\n", .{refused.fault orelse @errorName(err)});
         return null;
     };
@@ -234,6 +274,7 @@ pub fn isWorker(args: []const S) bool {
 pub const Counts = struct {
     total: usize = 0,
     offered: usize = 0,
+    compile_time: usize = 0,
     ns: u64 = 0,
     instructions: u64 = 0,
     stats: Stats = .{},
@@ -241,6 +282,7 @@ pub const Counts = struct {
     pub fn add(c: *Counts, o: Counts) void {
         c.total += o.total;
         c.offered += o.offered;
+        c.compile_time += o.compile_time;
         c.instructions += o.instructions;
         for (&c.failed.values, o.failed.values) |*n, more| n.* += more;
         c.stats.bytes += o.stats.bytes;
@@ -254,7 +296,8 @@ pub const Counts = struct {
         if (c.instructions != 0) try w.print("{d:.3} G instructions retired on this rung\n", .{@as(f64, @floatFromInt(c.instructions)) / 1e9});
         const f = c.failed;
         try w.print("{d} failed here, {d} blocked (items {d}, bodies {d}, flow {d})\n", .{ f.get(.code), f.get(.items) + f.get(.bodies) + f.get(.flow), f.get(.items), f.get(.bodies), f.get(.flow) });
-        if (c.offered != 0) try w.print("{d} functions not scored: they wrap a vendor intrinsic for other crates to use\n", .{c.offered});
+        if (c.compile_time != 0) try w.print("{d} functions not scored: they run only at compile time\n", .{c.compile_time});
+        if (c.offered != 0) try w.print("{d} functions not scored: they offer an operation of one processor to other crates\n", .{c.offered});
     }
 };
 
@@ -283,6 +326,7 @@ pub fn score(db: *@import("../rust/session.zig").Database, keep: A, scratch: A, 
         r.code.stats = .{ .count = coverage.done.items.len, .chain = out.chain, .bytes = root.bytes, .ns = now() - start };
         r.code.total = coverage.done.items.len + coverage.failures.items.len;
         r.code.offered = coverage.offered;
+        r.code.compile_time = coverage.compile_time;
         const spent = try a.alloc(Spent, coverage.spent.items.len);
         for (spent, coverage.spent.items) |*to, from| to.* = .{ .def = from.def, .rung = .code, .instructions = from.instructions };
         try keys.dearest(keep, a, &r.costs, spent);
@@ -290,7 +334,7 @@ pub fn score(db: *@import("../rust/session.zig").Database, keep: A, scratch: A, 
         var rows: std.AutoArrayHashMapUnmanaged(struct { def: Def, reason: [*]const u8, len: usize, step: mono.Step }, ledger.Row) = .empty;
         for (coverage.failures.items) |f| {
             r.code.failed.getPtr(f.step).* += 1;
-            const reason = try coverage.text(a, f);
+            const reason = if (f.why) |why| try coverage.shared(a, try keys.waits(a, why)) else try coverage.text(a, f);
             const slot = try rows.getOrPut(a, .{ .def = f.def, .reason = reason.ptr, .len = reason.len, .step = f.step });
             if (slot.found_existing) {
                 slot.value_ptr.n += 1;

@@ -191,14 +191,20 @@ pub const Variant = struct {
         return s.made.get(key);
     }
 
-    /// Nobody waits for a record that another makes. The first one stays, and both are the same.
+    /// Keeps a copy of `record`. Nobody waits for one that another makes: the first stays, and both are the same.
     fn publish(v: *Variant, key: T, record: *const Record) !*const Record {
-        const s = v.shard(key);
-        s.lock.lock();
-        defer s.lock.unlock();
-        const slot = try s.made.getOrPut(v.db.a, key);
-        if (!slot.found_existing) slot.value_ptr.* = record else if (std.debug.runtime_safety and !same(slot.value_ptr.*, record)) debugDiff(v.db, key, slot.value_ptr.*, record);
-        return slot.value_ptr.*;
+        const known = v.find(key) orelse new: {
+            const own = try v.db.a.create(Record);
+            own.* = try copy(v.db.a, record.*);
+            const s = v.shard(key);
+            s.lock.lock();
+            defer s.lock.unlock();
+            const slot = try s.made.getOrPut(v.db.a, key);
+            if (!slot.found_existing) slot.value_ptr.* = own;
+            break :new slot.value_ptr.*;
+        };
+        if (std.debug.runtime_safety) std.debug.assert(deep(known.*, record.*));
+        return known;
     }
 
     pub fn borrow(v: *Variant) !*Lane {
@@ -278,10 +284,8 @@ pub const Lane = struct {
             break :blk null;
         };
         if (failure) |err| if (err == error.OutOfMemory) return error.OutOfMemory;
-        const a = l.arena.allocator();
-        var w: Writer = .{ .a = a, .queue = queue };
-        const record = try a.create(Record);
-        record.* = if (queue.outside) private else blk: {
+        var w: Writer = .{ .a = l.scratch.allocator(), .queue = queue };
+        const record: Record = if (queue.outside) private else blk: {
             w.collect(&l.asks) catch |err| if (err == error.OutsideRecord) break :blk private else return err;
             if (failure) |err| break :blk .{ .needs = w.needs.items, .result = .{ .failed = .{
                 .err = err,
@@ -296,7 +300,7 @@ pub const Lane = struct {
             const written = w.code(done.id, done.function) catch |err| if (err == error.OutsideRecord) break :blk private else return err;
             break :blk .{ .needs = w.needs.items, .result = .{ .code = written } };
         };
-        return l.variant.publish(key, record);
+        return l.variant.publish(key, &record);
     }
     const private: Record = .{ .needs = &.{}, .result = .private };
 };
@@ -501,10 +505,6 @@ pub fn link(a: A, c: *const Code, numbers: []const u32) !ssa.Function {
     return f;
 }
 
-pub fn same(x: *const Record, y: *const Record) bool {
-    return deep(x.*, y.*);
-}
-
 /// Equal in content, whatever memory holds it.
 pub fn deep(x: anytype, y: @TypeOf(x)) bool {
     const V = @TypeOf(x);
@@ -546,28 +546,41 @@ pub fn deep(x: anytype, y: @TypeOf(x)) bool {
     }
 }
 
-fn debugDiff(db: *DB, key: T, x: *const Record, y: *const Record) void {
-    const w = db.worker(db.a, 0);
-    const nm = struct {
-        fn f(q: *const DB.Worker, k: T) []const u8 {
-            const t = q.types.get(k).fn_def;
-            const n = q.name(t.def);
-            return if (n == .none) @tagName(q.kind(t.def)) else q.text(n);
-        }
-    }.f;
-    std.debug.print("KEY {s} {d}\n", .{ nm(&w, key), key });
-    if (x.needs.len != 0) for (x.needs) |n| if (n == .function) std.debug.print("  x {s} {d}\n", .{ nm(&w, n.function.key), n.function.key });
-    for (y.needs) |n| if (n == .function) std.debug.print("  y {s} {d}\n", .{ nm(&w, n.function.key), n.function.key });
-    std.debug.print("RECORDS {t} {t} needs {d} {d}\n", .{ x.result, y.result, x.needs.len, y.needs.len });
-    for (0..@max(x.needs.len, y.needs.len)) |i| {
-        const p: ?Need = if (i < x.needs.len) x.needs[i] else null;
-        const q: ?Need = if (i < y.needs.len) y.needs[i] else null;
-        if (p != null and q != null and deep(p.?, q.?)) continue;
-        if (p) |v| std.debug.print("  {d} a {t}\n", .{ i, v });
-        if (q) |v| std.debug.print("  {d} b {t}\n", .{ i, v });
-        if (p != null and p.? == .function) std.debug.print("  a {any}\n", .{p.?.function});
-        if (q != null and q.? == .function) std.debug.print("  b {any}\n", .{q.?.function});
-        break;
+/// `x` with all that it points at in memory of `a`.
+fn copy(a: A, x: anytype) A.Error!@TypeOf(x) {
+    const V = @TypeOf(x);
+    if (V == ssa.Function) {
+        var f = x;
+        try mono.retain(a, &f);
+        f.name = try a.dupe(u8, f.name);
+        f.machine = try copy(a, f.machine);
+        return f;
     }
-    if (x.result == .failed and y.result == .failed) std.debug.print("  {any} {any} {any} {any} {?s} {?s} {s}|{s} {any} {any} {} {}\n", .{ x.result.failed.err, y.result.failed.err, x.result.failed.step, y.result.failed.step, x.result.failed.text, y.result.failed.text, x.result.failed.member, y.result.failed.member, x.result.failed.constant, y.result.failed.constant, x.result.failed.fault != null, y.result.failed.fault != null });
+    switch (@typeInfo(V)) {
+        .pointer => |p| {
+            const own = if (p.size == .slice) try a.alloc(p.child, x.len) else try a.create(p.child);
+            if (p.size == .slice) {
+                for (x, own) |from, *to| to.* = try copy(a, from);
+            } else own.* = try copy(a, x.*);
+            return own;
+        },
+        .optional => return if (x) |v| try copy(a, v) else null,
+        .@"union" => switch (x) {
+            inline else => |v, tag| return @unionInit(V, @tagName(tag), try copy(a, v)),
+        },
+        .@"struct" => |s| {
+            if (s.layout == .@"packed") return x;
+            var own: V = x;
+            inline for (comptime std.meta.fieldNames(V)) |name| if (comptime @typeInfo(@FieldType(V, name)) != .error_set) {
+                @field(own, name) = try copy(a, @field(x, name));
+            };
+            return own;
+        },
+        .array => {
+            var own = x;
+            for (&own) |*v| v.* = try copy(a, v.*);
+            return own;
+        },
+        else => return x,
+    }
 }

@@ -164,6 +164,8 @@ test "rust.mono constants and statics keep their memory from evaluation to nativ
         .{ "static COUNT: fn(i32) -> i32 = count; fn count(n: i32) -> i32 { match n { 0 => 3, _ => COUNT(n - 1) + 1 } } fn run() -> i32 { COUNT(4) }", 7 },
         .{ "macro_rules! fold { ($($n:literal)*) => { 0 $(+ step::<$n>() * 3 + step::<{ $n + 1 }>())* } } fn step<const N: i32>() -> i32 { N } fn run() -> i32 { fold!(1 2) }", 14 },
         .{ "struct W<const M: Mode>; impl<const M: Mode> W<M> { fn get(&self) -> i32 { read(M) } } const L: Mode = Mode::Level(16); fn run() -> i32 { W::<L>.get() * 100 + W::<{ Mode::Pair(1, 2) }>.get() }", 1603 },
+        // The body gives the constant its type and needs its value, inside a closure too.
+        .{ "struct S; impl S { fn m<const N: i32>(&self) -> i32 { N } } fn run() -> i32 { let c = |x: &S| x.m::<{ 1 + 2 }>(); c(&S) * 10 + S.m::<{ 2 + 2 }>() }", 34 },
     }) |case| {
         var arena = std.heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
@@ -177,12 +179,18 @@ test "rust.mono constants and statics keep their memory from evaluation to nativ
         try t.expectEqual(case[1], run());
     }
     // An address does not need the value behind it. A read does.
-    for ([_]S{ "static N: i32 = *&N;", "static M: i32 = N; static N: i32 = M;", "struct R(&'static R, i32); static M: R = R(&N, N.1); static N: R = R(&M, M.1);" }) |statics| {
+    for ([_]struct { anyerror, S }{
+        .{ error.ConstantCycle, "static N: i32 = *&N; fn run() -> i32 { let _x = &N; 1 }" },
+        .{ error.ConstantCycle, "static M: i32 = N; static N: i32 = M; fn run() -> i32 { let _x = &N; 1 }" },
+        .{ error.ConstantCycle, "struct R(&'static R, i32); static M: R = R(&N, N.1); static N: R = R(&M, M.1); fn run() -> i32 { let _x = &N; 1 }" },
+        // Its size is known only to the processor that runs it, so it is never laid out as the element that it names.
+        .{ error.GapScalableVector, "#[rustc_scalable_vector(4)] struct V(i32); fn lanes(v: V) -> i32 { 1 } fn run() -> i32 { lanes(V(1)) }" },
+    }) |case| {
         var arena = std.heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();
         var out: Product = .{};
-        try t.expectError(error.ConstantCycle, single(a, try std.mem.concat(a, u8, &.{ head, statics, " fn run() -> i32 { let _x = &N; 1 }" }), null, &out));
+        try t.expectError(case[0], single(a, try std.mem.concat(a, u8, &.{ head, case[1] }), null, &out));
     }
 }
 

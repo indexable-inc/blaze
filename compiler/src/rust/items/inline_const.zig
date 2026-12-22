@@ -115,7 +115,7 @@ fn arrayConstructor(q: anytype, d: Def, def: Def, input: ty.Ty, arg: Index) Erro
     var ctx: Context = .{};
     const len = switch (tr.get(value)) {
         .expr_array => |x| blk: {
-            for (tr.list(x.elems)) |e| if (tr.tag(e) == .expr_attrs) return null;
+            for (tr.list(x.elems)) |e| if (tr.tag(e) == .expr_attrs or tr.tag(e) == .expr_macro) return null;
             break :blk try q.types.make(.{ .ct_int = .{ .ty = .usize, .w0 = x.elems.len, .w1 = 0, .w2 = 0, .w3 = 0 } });
         },
         .expr_repeat => |x| try lower.constant(q, d, &ctx, x.len, .usize),
