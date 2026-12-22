@@ -1878,6 +1878,13 @@ test "rust.flow the size of a value rests on a projection whose impl asks for a 
     });
 }
 
+test "rust.flow a branch on a constant owes what the constant asks for" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'v,V:Vl<'v>>(x:&'v V)->u8 where G<V>:L<'v>{if <G<V>>::F{1}else{2}} trait L<'v>{const F:bool;} struct G<V>(V); trait Vl<'v>{}", 0 },
+        .{ "fn f<'v,'a>(x:&'a u8,y:&'v u8)->u8{if <G<&'a u8> as L<'v>>::F{1}else{2}} trait L<'v>{const F:bool;} struct G<V>(V); impl<'v> L<'v> for G<&'v u8>{const F:bool=true;}", 1 },
+    });
+}
+
 test "rust.flow a borrowed constant lives forever" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f()->&'static [i32] {const S:&[i32]=&[1,-2]; S}", 0 },
