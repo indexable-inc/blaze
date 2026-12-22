@@ -82,8 +82,8 @@ fn buildBlaze(b: *std.Build) void {
         // namespace so shared code does not run hardware tests in the PR gate.
         const correctness = comptime std.mem.eql(u8, step, "test");
         const selected: []const []const u8 = if (filters.len != 0) filters else if (correctness) &.{
-            "rust.", "ladder.", "check.", "backend_tests.", "store.", "tier0.", "fast.", "x86_64_tests.", "ir.", "main.", "codegen.aarch64.", "codegen.pe_coff_tests.", "codegen.executable_memory.", "l1_frontier.", "know.", "cli.", "deploy.",
-        } else &.{ "accel.", "codegen.neon_kernels", "valid_store.", "store benchmark" };
+            "rust.", "ladder.", "check.", "backend_tests.", "store.", "tier0.", "fast.", "x86_64_tests.", "ir.", "main.", "codegen.aarch64.", "codegen.x86_64.", "codegen.regalloc.", "codegen.macho.", "codegen.pe_coff_tests.", "codegen.executable_memory.", "l1_frontier.", "know.", "cli.", "deploy.", "cas.",
+        } else &.{ "accel.", "codegen.neon_kernels", "store benchmark" };
         const binary = b.addTest(.{
             .name = name,
             .root_module = tests,
