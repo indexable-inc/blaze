@@ -5,6 +5,8 @@ is for isolated declarations. The real ladder requires `rust.names`.
 
 ```sh
 zig build ladder -- "$library/core" --rung=items --failures
+# Until names lands, test its committed sources without changing the checkout.
+python3 src/ladder/items_snapshot.py rust/names-1221 "$library/core" --jobs=1
 python3 src/ladder/items_oracle.py "$library" "$scratch"
 zig build ladder -- --rung=items --oracle "$scratch"
 ```
