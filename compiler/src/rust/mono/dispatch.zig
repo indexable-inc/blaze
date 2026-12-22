@@ -553,7 +553,6 @@ pub fn linkName(a: std.mem.Allocator, q: *rust.session.Database.Worker, d: rust.
     return result orelse q.text(q.name(d));
 }
 
-<<<<<<< HEAD
 test "rust.code a framework import reaches the library its block names" {
     if (@import("builtin").os.tag != .macos or @import("builtin").cpu.arch != .aarch64) return error.SkipZigTest;
     const t = std.testing;
@@ -597,8 +596,6 @@ test "rust.code a framework import reaches the library its block names" {
         try t.expectEqual(65001, run());
     }
 }
-||||||| merged common ancestors
-=======
 // Code emits symbolic addresses as pool offsets. Classify them before
 // native caching so writable addresses always carry a global relocation.
 pub const Globals = struct {
@@ -660,4 +657,3 @@ pub const Globals = struct {
         }
     }
 };
->>>>>>> rust/mono-1221
