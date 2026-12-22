@@ -43,12 +43,13 @@ pub const View = struct {
         return i + 1 < tags.len and punctuation(tags[i + 1]) and self.adjacent(i);
     }
 
-    fn adjacent(self: View, i: u32) bool {
+    pub fn adjacent(self: View, i: u32) bool {
         const starts = self.tokens.starts orelse return false;
         const tags = self.tokens.tags;
         if (i + 1 >= tags.len) return false;
         const size = self.word(i).len + @as(usize, if (tags[i] == .raw_ident) 2 else 0);
-        return starts.at(i + 1) - starts.at(i) == size;
+        // A replaced body stands behind the end of its file, whose tokens then do not rise.
+        return starts.at(i + 1) -% starts.at(i) == size;
     }
 };
 

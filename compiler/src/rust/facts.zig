@@ -531,12 +531,18 @@ const Small = struct {
         return text;
     }
     /// `a` keeps all of it.
-    fn facts(a: A, source: []const u8) !Facts {
+    fn facts(a: A, source: []const u8, edited: ?[]const u8) !Facts {
         const Session = @import("session.zig").Session;
         text = source;
         const s = try a.create(Session);
         s.* = try .init(a, &.{});
-        _ = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .name = "small", .file = "file", .read = read, .edition = .rust2021 });
+        const c = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .name = "small", .file = "file", .read = read, .edition = .rust2021, .again = edited != null });
+        if (edited) |after| {
+            const splice = @import("names/splice.zig");
+            try splice.prepare(a, @constCast(c), &.empty);
+            var scratch: @import("scratch.zig").Scratch = .init(a);
+            _ = try splice.into(a, &scratch, @constCast(c), @fromBackingInt(0), after);
+        }
         const db = try a.create(Database);
         db.* = try s.queries(1);
         var q = db.worker(a, 0);
@@ -585,10 +591,10 @@ test "rust.facts an edit changes the parts that it is in and nothing else" {
         var arena: std.heap.ArenaAllocator = .init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();
-        const old = try Small.facts(a, base);
+        const old = try Small.facts(a, base, null);
         errdefer std.debug.print("{s} -> {s}\n", .{ case[0], case[1] });
         try t.expectEqual(1, std.mem.count(u8, base, case[0]));
-        const new = try Small.facts(a, try std.mem.replaceOwned(u8, a, base, case[0], case[1]));
+        const new = try Small.facts(a, try std.mem.replaceOwned(u8, a, base, case[0], case[1]), null);
         var out: std.ArrayList(u8) = .empty;
         var at: IdMap(u128, usize) = .empty;
         for (new.names, 0..) |name, i| try t.expect(try at.fetchPut(a, name, i) == null);
@@ -603,5 +609,68 @@ test "rust.facts an edit changes the parts that it is in and nothing else" {
         };
         for (new.names, new.db.definitions) |name, d| if (at.contains(name) and item(new.db.crates[0], d)) try out.print(a, " +{s}", .{try Small.path(a, new.db, d)});
         try t.expectEqualStrings(case[2], std.mem.trim(u8, out.items, " "));
+    }
+}
+
+test "rust.facts a crate with an edited body put in says the same as one that is read again" {
+    const t = std.testing;
+    const base =
+        \\#![no_core]
+        \\#[lang="sized"] trait Sized {} #[lang="copy"] trait Copy {}
+        \\macro_rules! twice { ($e:expr) => { ($e, $e) } }
+        \\mod inner { pub trait T { fn t(&self) -> u8 { 9 } const N: usize; } pub struct S { pub a: u8 } pub fn free() -> u8 { 1 } }
+        \\use inner::T;
+        \\impl T for u8 { fn t(&self) -> u8 { 1 } const N: usize = 3; }
+        \\fn one(a: u8, b: u8) -> (u8, u8) { let c = a; twice!(c) }
+        \\macro_rules! twice { ($e:expr) => { ($e, 1) } }
+        \\fn two<'x, L>(x: &'x L, n: [u8; 2]) -> &'x L { let f = |y: L| y; let g = |z: u8| [z; 4]; x }
+        \\/// Said.
+        \\async fn three(s: inner::S) -> u8 { let S = 1; loop { if S == 1 { break 'a'; } } S }
+        \\fn four() { fn five() {} five() }
+        \\fn six<X: T>(x: X) -> u8 { 6 }
+    ;
+    // The third says whether the edit can be put in.
+    for ([_]struct { []const u8, []const u8, bool }{
+        .{ "let c = a", "\n// said\nlet  c = a", true },
+        .{ "let c = a", "let c = b", true },
+        .{ "let c = a; twice!(c)", "let d = a; (d, twice!(d))", true },
+        .{ "twice!(c) }", "a }", true },
+        .{ "{ 9 }", "{ super::inner::free() }", true },
+        .{ "|z: u8| [z; 4]", "|z: u8| [z; { 4 + 1 }]", true },
+        .{ "|y: L| y", "|y: &'x L| y", true },
+        .{ "let S = 1;", "let S = s.a; let r: &'static u8 = &S;", true },
+        .{ "{ 6 }", "{ let y = &x; y.t() + X::N + <X as T>::N }", true },
+        .{ "// Said.", "// Said now.", true },
+        .{ "let f = |y: L| y;", "", false },
+        .{ "{ 6 }", "{ || 6 }", false },
+        .{ "{ 6 }", "{ missing }", false },
+        .{ "{ 6 }", "{ use inner::S; 6 }", false },
+        .{ "five() }", "five(); }", false },
+        .{ "a: u8, b: u8)", "a: u8, b: u16)", false },
+        .{ "{ 6 }", "{ 6 ) }", false },
+        .{ "{ 6 }", "{ 6 + ; }", false },
+    }) |case| {
+        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        errdefer std.debug.print("{s} -> {s}\n", .{ case[0], case[1] });
+        try t.expectEqual(1, std.mem.count(u8, base, case[0]));
+        const after = try std.mem.replaceOwned(u8, a, base, case[0], case[1]);
+        if (!case[2]) {
+            try t.expectError(error.NotSpliced, Small.facts(a, base, after));
+            continue;
+        }
+        const new = try Small.facts(a, after, null);
+        const put = try Small.facts(a, base, after);
+        try t.expectEqualSlices(u128, new.names, put.names);
+        try t.expectEqualSlices(u128, new.digests, put.digests);
+        const c = .{ new.db.crates[0], put.db.crates[0] };
+        try t.expectEqual(c[0].faults().len, c[1].faults().len);
+        for (new.db.definitions) |d| {
+            const x = try c[0].find(c[0].row(d).place, null);
+            const y = try c[1].find(c[1].row(d).place, null);
+            try t.expectEqual(x == null, y == null);
+            if (x) |spot| try t.expectEqual(spot.offset, y.?.offset);
+        }
     }
 }
