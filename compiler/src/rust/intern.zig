@@ -15,16 +15,19 @@ const Atomic = std.atomic.Value;
 /// `single` belongs to one thread at a time and has no locks.
 pub const Sharing = enum { shared, single };
 
-/// `known[i]` always has id `i`, so callers can switch on constants.
-pub fn Interner(comptime T: type, comptime known: []const []const T, comptime sharing: Sharing) type {
+/// `known[i]` always has id `i`, so callers can switch on constants. Ids have `id_bits` bits.
+pub fn Interner(comptime T: type, comptime id_bits: u5, comptime known: []const []const T, comptime sharing: Sharing) type {
     return struct {
         const Self = @This();
+        /// `NoNumbers`: every id is taken.
+        pub const Error = A.Error || error{NoNumbers};
         /// Words by which ids count. Items of words start at even ones, which leaves their owner a bit.
         const unit = if (T == u32) 2 else 1;
         const chunk_words = 1 << 14;
-        pub const chunk_ids = chunk_words / unit;
+        const chunk_ids = chunk_words / unit;
         const chunk_bits = std.math.log2_int(u32, chunk_ids);
-        const max_chunks = 1 << 15;
+        /// The directory is written whole by `init`, so it has no place that no id reaches.
+        pub const max_chunks = 1 << (id_bits - chunk_bits);
         const shard_bits = if (sharing == .shared) 6 else 0;
         const empty = std.math.maxInt(u32);
         comptime {
@@ -87,7 +90,7 @@ pub fn Interner(comptime T: type, comptime known: []const []const T, comptime sh
             return self.chunks[id >> chunk_bits].load(.monotonic).? + (id & (chunk_ids - 1)) * unit;
         }
 
-        pub fn intern(self: *Self, item: []const T) A.Error!u32 {
+        pub fn intern(self: *Self, item: []const T) Error!u32 {
             const h = hash(item);
             const s = self.shardOf(h);
             if (self.find(s, h, item)) |id| return id;
@@ -99,7 +102,7 @@ pub fn Interner(comptime T: type, comptime known: []const []const T, comptime sh
             return id;
         }
 
-        fn append(self: *Self, s: *Shard, item: []const T) A.Error!u32 {
+        fn append(self: *Self, s: *Shard, item: []const T) Error!u32 {
             const len = std.math.cast(u32, item.len) orelse return error.OutOfMemory;
             const need = std.mem.alignForward(usize, 1 + (std.math.divCeil(usize, item.len * @sizeOf(T), 4) catch unreachable), unit);
             const id = if (need > chunk_words)
@@ -121,11 +124,15 @@ pub fn Interner(comptime T: type, comptime known: []const []const T, comptime sh
         }
 
         /// The first id of `n` new chunks.
-        fn reserve(self: *Self, n: usize) A.Error!u32 {
-            if (n >= max_chunks) return error.OutOfMemory;
+        fn reserve(self: *Self, n: usize) Error!u32 {
+            var first = self.next_chunk.load(.monotonic);
+            if (n > max_chunks - first) return error.NoNumbers;
             const words = try self.arena.allocator().alloc(u32, n * chunk_words);
-            const first = self.next_chunk.fetchAdd(@intCast(n), .monotonic);
-            if (first > max_chunks - n) return error.OutOfMemory;
+            // Never past the end, because an image takes all chunks before `next_chunk`.
+            while (self.next_chunk.cmpxchgWeak(first, first + @as(u32, @intCast(n)), .monotonic, .monotonic)) |now| {
+                first = now;
+                if (n > max_chunks - first) return error.NoNumbers;
+            }
             for (self.chunks[first..][0..n], 0..) |*chunk, i| chunk.store(words.ptr + i * chunk_words, .monotonic);
             return first << chunk_bits;
         }
@@ -224,7 +231,7 @@ pub fn Interner(comptime T: type, comptime known: []const []const T, comptime sh
 
 test "rust.intern ids are stable across growth and threads" {
     const t = std.testing;
-    const Words = Interner(u32, &.{ &.{}, &.{ 7, 7 } }, .shared);
+    const Words = Interner(u32, 25, &.{ &.{}, &.{ 7, 7 } }, .shared);
     const words = try t.allocator.create(Words);
     defer t.allocator.destroy(words);
     try words.init(general);
@@ -251,7 +258,7 @@ test "rust.intern ids are stable across growth and threads" {
 test "rust.intern items of every length around a chunk survive later ones" {
     const t = std.testing;
     inline for (.{ Sharing.shared, Sharing.single }) |sharing| {
-        const Bytes = Interner(u8, &.{""}, sharing);
+        const Bytes = Interner(u8, 29, &.{""}, sharing);
         const bytes = try t.allocator.create(Bytes);
         defer t.allocator.destroy(bytes);
         try bytes.init(t.allocator);

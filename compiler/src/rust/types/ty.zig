@@ -284,7 +284,7 @@ pub inline fn tagOf(first: u32) Tag {
     return @fromBackingInt(@intCast(first & 0xff));
 }
 
-pub const Shared = Interner(u32, known, .shared);
+pub const Shared = Interner(u32, @ctz(moving_bit), known, .shared);
 
 pub const Global = struct {
     /// Points into this value. Whoever maps an image calls `mount`.
@@ -349,9 +349,7 @@ pub const Global = struct {
     }
 
     fn intern(self: *Global, at: u32, w: []const u32) Error!u32 {
-        const id = try self.layers[at >> layer_shift].intern(w);
-        if (id > place_bits) return error.GapTermSpace;
-        return id | at;
+        return at | (self.layers[at >> layer_shift].intern(w) catch |err| return refusal(err));
     }
 
     /// The layer of a term that names `d` alone.
@@ -359,7 +357,13 @@ pub const Global = struct {
         return if (d == Def.none) 0 else self.crates[d.crate];
     }
 };
-const Words = Interner(u32, &.{}, .single);
+fn refusal(err: Shared.Error) Error {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.NoNumbers => error.GapTermSpace,
+    };
+}
+const Words = Interner(u32, @ctz(moving_bit), &.{}, .single);
 
 /// The view a pass holds. Copy it freely; it is two pointers.
 pub const Types = struct {
@@ -511,8 +515,7 @@ pub const Types = struct {
 
     fn store(self: Types, f: Flags, layer: u32, w: []const u32) Error!Term {
         if (!f.has_infer) return @fromBackingInt(try self.global.intern(layer, w) | f.bits());
-        const id = try self.local.?.intern(w);
-        if (id > place_bits) return error.GapTermSpace;
+        const id = self.local.?.intern(w) catch |err| return refusal(err);
         return @fromBackingInt(id | local_bit | f.bits());
     }
 
@@ -606,7 +609,7 @@ test "rust.types a layer without numbers left says so and keeps what it has" {
     const ts: Types = .{ .global = global };
     const old = try ts.make(.{ .slice = .{ .elem = .bool } });
     // The first chunk beyond the last number. New shards need one each.
-    global.words.next_chunk.raw = (place_bits + 1) / Shared.chunk_ids;
+    global.words.next_chunk.raw = Shared.max_chunks;
     var full: usize = 0;
     for (0..200) |i| {
         if (ts.make(.{ .param = .{ .index = @intCast(i), .name = .empty } })) |x| try t.expectEqual(i, ts.field(x, .param, .index)) else |err| {
