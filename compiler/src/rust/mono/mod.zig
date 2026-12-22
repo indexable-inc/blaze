@@ -507,7 +507,6 @@ pub const Queue = struct {
             .weak => if (q.node(f.def).item_fn.body == .none) return error.GapLinkage,
             .other => return error.GapLinkage,
         }
-        if (has(q, f.def, "export_name")) return error.GapExportName;
         const forward = self.dispatch.forwards.get(key);
         const foreign = forward == null and q.node(f.def).item_fn.body == .none;
         const signature = try q.signature(f.def);
@@ -1330,7 +1329,7 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
                 3 => params[0].term() == T.i32 and queue.ts.tag(params[1].term()) == .ptr,
                 else => false,
             };
-            if (sig.abi == .empty or queue.follows(sig.abi) != queue.out.target or !has(&q, d, "no_mangle") or !plain or params[params.len - 1].term() != T.i32) return error.GapMainAbi;
+            if (sig.abi == .empty or queue.follows(sig.abi) != queue.out.target or !std.mem.eql(u8, if (adapters.exported(&q, d)) |name| q.text(name) else "", "main") or !plain or params[params.len - 1].term() != T.i32) return error.GapMainAbi;
             try queue.seed(d);
         } else {
             if (sig.abi != .empty or sig.flags.is_unsafe or params.len != 1) return error.InvalidMain;
@@ -1354,7 +1353,7 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
         for (root.rows.items(.kind), 0..) |kind, i| {
             if (kind != .fn_ and kind != .assoc_fn and kind != .static) continue;
             const exported = try Def.init(root.options.id, @intCast(i));
-            if (exported == d or !has(&q, exported, "no_mangle")) continue;
+            if (exported == d or adapters.exported(&q, exported) == null) continue;
             if (kind == .static) return error.GapStaticExport;
             if ((try q.generics(exported)).count() != 0) return error.GapGenericExport;
             try queue.seed(exported);
