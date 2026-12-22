@@ -261,11 +261,36 @@ fn part(c: *Crate, scope: ids.Def, v: tt.View, start: u32, end: u32, depth: usiz
     }
     if (path.items.len == 0 or last - i < 3 or tags[i] != .bang or v.mate[i + 1] != last - 1) return error.ExpectedFormatLiteral;
     if (path.items.len == 1 and !global and !collect.opaqueMark(c, site)) {
-        if (c.textual(scope, path.items[0])) |d| return eager(c, scope, d, v, first, i + 2, last - 1, depth, scalar);
+        // Item calls run during collection. Their module's own definition
+        // predates the textual declarations visible at the call.
+        const sym = path.items[0];
+        const local = if (c.row(scope).kind == .module)
+            c.emitted.lookup(c, scope, sym, c.current, c.atSite(.none, sym, c.current))
+        else
+            c.textual(scope, sym);
+        if (local) |d| return eager(c, scope, d, v, first, i + 2, last - 1, depth, scalar);
     }
     const r = collect.bangPath(c, c.scope(scope), site, path.items, global) orelse return error.UnresolvedEagerMacro;
     if (r.unresolved != 0 or r.res != .def) return error.UnresolvedEagerMacro;
     return eager(c, scope, r.res.def, v, first, i + 2, last - 1, depth, scalar);
+}
+
+pub const Variable = struct { key: Str, value: ?Str, diagnostic: ?Str };
+
+pub fn variable(c: *Crate, scope: ids.Def, v: tt.View, start: u32, end: u32, depth: usize, optional: bool) !Variable {
+    const last = if (end > start and v.tokens.tags[end - 1] == .comma) end - 1 else end;
+    if (start >= last) return error.MissingVariable;
+    const stop = try delimiter(v, start, last);
+    const key = try part(c, scope, v, start, stop, depth, false);
+    var diagnostic: ?Str = null;
+    if (stop < last) {
+        if (optional or try delimiter(v, stop + 1, last) != last) return error.ExpectedLiteral;
+        diagnostic = try part(c, scope, v, stop + 1, last, depth, false);
+    }
+    const value = for (c.options.env) |entry| {
+        if (std.mem.eql(u8, key, entry.key)) break entry.value;
+    } else null;
+    return .{ .key = key, .value = value, .diagnostic = diagnostic };
 }
 
 fn eager(c: *Crate, scope: ids.Def, d: ids.Def, v: tt.View, first: u32, begin: u32, stop: u32, nested: usize, scalar: bool) anyerror!Str {
@@ -290,9 +315,8 @@ fn eager(c: *Crate, scope: ids.Def, d: ids.Def, v: tt.View, first: u32, begin: u
     if (std.mem.eql(u8, name, "stringify")) return builtin.stringify(c.a, v, begin, stop);
     if (std.mem.eql(u8, name, "concat")) return join(c, scope, v, begin, stop, depth + 1);
     if (std.mem.eql(u8, name, "env")) {
-        const key_text = try part(c, scope, v, begin, stop, depth + 1, false);
-        for (c.options.env) |entry| if (std.mem.eql(u8, key_text, entry.key)) return entry.value;
-        return error.UndefinedEnvironmentVariable;
+        const resolved = try variable(c, scope, v, begin, stop, depth + 1, false);
+        return resolved.value orelse error.UndefinedEnvironmentVariable;
     }
     if (begin != stop) return error.UnsupportedEagerMacro;
     if (std.mem.eql(u8, name, "module_path")) return builtin.moduleName(c, c.table.enclosingModule(c.scope(scope)));
@@ -470,4 +494,37 @@ test "rust.builtin panic payloads obey the call edition and diagnostic identity"
         };
         try t.expectEqual(2, messages);
     }
+}
+
+test "rust.builtin environment arguments expand keys and diagnostics before lookup" {
+    const fixture = struct {
+        fn read(_: A, _: Str) !Str {
+            return
+            \\#[rustc_builtin_macro(env)] macro_rules! value {()=>{}}
+            \\#[rustc_builtin_macro(option_env)] macro_rules! maybe {()=>{}}
+            \\#[rustc_builtin_macro(concat)] macro_rules! join {()=>{}}
+            \\#[rustc_builtin_macro(compile_error)] macro_rules! reject {()=>{}}
+            \\enum Choice<T> { #[lang="Some"] Present(T), #[lang="None"] Missing }
+            \\reject!(value!(join!("a","b"),"unused",));
+            \\fn f(){
+            \\    let _=value!(join!("b","c"),join!("bad"," key"));
+            \\    let _=maybe!(join!("a","b"));
+            \\    let _=maybe!(join!("b","c"),);
+            \\}
+            ;
+        }
+    };
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const syms = try a.create(tt.Symbols);
+    try syms.init(a);
+    defer syms.deinit();
+    const c = try @import("../crate.zig").build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = "src/lib.rs", .read = fixture.read, .edition = .rust2024, .env = &.{.{ .key = "ab", .value = "found" }} });
+    for (c.faults()) |f| std.debug.print("{s}: {s}\n", .{ @tagName(f.code), f.text });
+    try t.expectEqual(2, c.faults().len);
+    try t.expectEqualStrings("found", c.faults()[0].text);
+    try t.expectEqualStrings("bad key", c.faults()[1].text);
+    try t.expectEqual(2, c.direct.count());
 }
