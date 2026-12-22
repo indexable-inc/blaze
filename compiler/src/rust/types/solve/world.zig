@@ -345,7 +345,7 @@ test "rust.types trait rules, projections, objects, higher ranked calls and recu
     try std.testing.expectEqual(before + 2, table.bounds.builds);
 }
 
-// zig build test -Doptimize=ReleaseFast -Dfilter='rust.types adapter'
+// BLAZE_TEST_JOBS=1 zig build test -j2 -Doptimize=ReleaseFast -Dfilter='rust.types adapter'
 test "rust.types adapter chain throughput and recursion limits" {
     const a = std.testing.allocator;
     var global: ty.Global = undefined;
@@ -389,7 +389,8 @@ test "rust.types adapter chain throughput and recursion limits" {
             try std.testing.expect((try s.prove(try w.goal(text))).status == .yes);
         }
         const ns = now() - parse_start;
-        std.debug.print("text parse + cache reset + solve bytes={d} ns={d}\n", .{ rounds * text.len, ns });
+        const rate = @as(f64, rounds * text.len * 1000) / @as(f64, @floatFromInt(ns));
+        std.debug.print("synthetic adapter parse + cache reset + solve bytes={d} ns={d} {d:.2} MB/s per core\n", .{ rounds * text.len, ns, rate });
         std.debug.print("adapter bytes={d} cold_ns={d} cached_ns={d} samples={d}\n", .{ text.len, cold, elapsed, n });
     }
     try std.testing.expect((try s.prove(try w.goal("Wi"))).status == .ambiguous);
@@ -397,8 +398,11 @@ test "rust.types adapter chain throughput and recursion limits" {
     const actual = try s.selectImpl(id('M'), ts.get(try w.goal("Mi")).is_trait.args);
     try std.testing.expectEqual(id(concrete), actual.?.def);
     var nested = try w.parse("t%m%i");
+    const rows = table.rows.len;
     try std.testing.expect((try s.normalize(&nested)).status == .yes);
     try std.testing.expectEqual(try w.parse("tmi"), nested);
+    try std.testing.expectEqual(rows, table.rows.len);
+    try std.testing.expectEqual(0, table.obligations.items.len);
     const builds = cache.normalizations.load(.monotonic);
     var again = try w.parse("t%m%i");
     var other = root.Solver(*World).init(&w, &table, &cache, .no_args);

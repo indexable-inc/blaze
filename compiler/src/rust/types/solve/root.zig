@@ -331,15 +331,18 @@ pub fn Solver(comptime Q: type) type {
             const cycles = s.cycles;
             if (@import("builtin").is_test) _ = s.cache.normalizations.fetchAdd(1, .monotonic);
             const snap = s.table.snapshot();
-            var success = false;
-            defer if (success) s.table.commit(snap) else s.table.rollback(snap);
-            var obligations: std.ArrayList(relate.Deferred) = .empty;
-            defer obligations.deinit(s.table.a);
+            var retain_bindings = false;
+            defer if (retain_bindings) s.table.commit(snap) else s.table.rollback(snap);
+            const obligations = &s.table.obligations;
+            const mark = obligations.items.len;
+            defer obligations.shrinkRetainingCapacity(mark);
             var value = t.*;
             for (0..96) |_| {
-                obligations.clearRetainingCapacity();
-                value = try relate.generalize(s.table, value, &obligations);
-                for (obligations.items) |o| {
+                obligations.shrinkRetainingCapacity(mark);
+                value = try relate.generalize(s.table, value, obligations);
+                // Recursive projections can relocate the shared buffer.
+                for (mark..obligations.items.len) |i| {
+                    const o = obligations.items[i];
                     if (s.ts.tag(o.alias) == .ct_unevaluated) {
                         const literal = try @import("constant.zig").literal(s.q, o.alias, s.ts) orelse return error.UnevaluatedConstant;
                         try s.table.bind(o.target, literal);
@@ -358,8 +361,9 @@ pub fn Solver(comptime Q: type) type {
                 }
                 value = try s.table.resolve(value);
                 if (!s.ts.flags(value).has_alias) {
-                    success = true;
-                    if (closed and !value.isLocal() and reads == s.closure_reads and cycles == s.cycles) slot.put(k, value);
+                    const independent = closed and !value.isLocal() and reads == s.closure_reads;
+                    retain_bindings = !independent;
+                    if (independent and cycles == s.cycles) slot.put(k, value);
                     t.* = value;
                     return yes;
                 }
