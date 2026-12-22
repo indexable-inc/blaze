@@ -1263,6 +1263,9 @@ test "rust.flow an auto trait rests on an impl of another trait that no lifetime
         .{ "fn f<'a>(x:&'a mut i32) {need(At(x))} fn need<T:Sy>(t:T){} auto trait Sy{} struct At<T>(T); impl<'p,T> Sy for At<T> where <Of<In<'p,T>> as Pr>::A:Sy{} struct In<'p,T>(&'p u8,T); struct Of<T>(T); trait Pr{type A;} impl<T> Pr for Of<T>{type A=T;}", 0 },
         .{ "fn f<'a>(x:&'a i32) {let c=At(W(x)); need(c)} fn need<T:Sy>(t:T){} auto trait Sy{} struct At<T>(T); impl<T:Pr> Sy for At<T>{} trait Pr{} struct W<'x>(&'x i32); impl<'x> Pr for W<'x>{}", 0 },
         .{ "fn f<'c,I,T>(p:I,v:&'c mut T) where I:It<O=T>{cw(v,|c|p.d(c))} struct Cs<'c,T>(&'c mut T); trait Cn<I>{type R;} impl<'c,T:'c> Cn<T> for Cs<'c,T>{type R=Cs<'c,T>;} trait It{type O; fn d<X:Cn<Self::O>>(self,c:X)->X::R;} fn cw<T,F:FnOnce(Cs<'_,T>)->Cs<'_,T>>(v:&mut T,f:F){}", 0 },
+        // No lifetime is written, so the repeated parameter is one type.
+        .{ "fn f(x:Li<Op<u8>,u8>,y:&u8) {let c=||{&x;y;}; need(c)} fn need<T:Sy>(t:T){} auto trait Sy{} struct Li<L,T>(*const u8,L,T); impl<L:Lk> Sy for Li<L,L::T> where L::T:Sy{} trait Lk{type T;} struct Op<T>(T); impl<T> Lk for Op<T>{type T=u8;} impl<'x,T:Sy> Sy for &'x T{}", 0 },
+        .{ "fn f<T>(x:Li<Op<T>,u8>,y:&u8) {let c=||{&x;y;}; need(c)} fn need<T:Sy>(t:T){} auto trait Sy{} struct Li<L,T>(*const u8,L,T); impl<L:Lk> Sy for Li<L,L::T> where L::T:Sy{} trait Lk{type T;} struct Op<T>(T); impl<T> Lk for Op<T>{type T=u8;} impl<'x,T:Sy> Sy for &'x T{}", 0 },
     });
     try sources(false, [_]struct { enum { refused }, []const u8, u16 }{
         .{ .refused, "fn f<'a>(x:&'a i32) {need(At(W(x)))} fn need<T:Sy>(t:T){} auto trait Sy{} struct At<T>(T); impl<'p,T> Sy for At<T> where <Of<In<'p,T>> as Pr>::A:Sy{} struct In<'p,T>(&'p u8,T); struct Of<T>(T); trait Pr{type A;} impl<T> Pr for Of<T>{type A=T;} struct W<'x>(&'x i32); impl Sy for W<'static>{}", 1 },
