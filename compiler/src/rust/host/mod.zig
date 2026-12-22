@@ -4,3 +4,130 @@ test {
     _ = directives;
     _ = bridge;
 }
+
+const std = @import("std");
+const builtin = @import("builtin");
+const Env = @import("../package/model.zig").Env;
+const Unit = @import("../package/units.zig").Unit;
+const S = []const u8;
+const A = std.mem.Allocator;
+
+pub const Output = struct {
+    out_dir: S,
+    ordered: []const directives.Directive,
+    stderr: S,
+
+    pub fn metadata(self: Output, a: A) ![]const Env {
+        var result: std.ArrayList(Env) = .empty;
+        for (self.ordered) |item| if (item == .metadata) try result.append(a, item.metadata);
+        return result.items;
+    }
+
+    pub fn apply(self: Output, a: A, unit: Unit) !Unit {
+        var cfgs: std.ArrayList(S) = .empty;
+        try cfgs.appendSlice(a, unit.cfgs);
+        var env: std.StringArrayHashMapUnmanaged(S) = .empty;
+        for (unit.env) |v| try env.put(a, v.name, v.value);
+        try env.put(a, "OUT_DIR", self.out_dir);
+        for (self.ordered) |item| switch (item) {
+            .cfg => |flag| try cfgs.append(a, flag),
+            .env => |v| try env.put(a, v.name, v.value),
+            .err => return error.BuildScriptDiagnostic,
+            .metadata, .rerun_path, .rerun_env, .warning, .check_cfg, .link_arg, .link_lib, .link_search => {},
+        };
+        var result = unit;
+        result.cfgs = cfgs.items;
+        const vars = try a.alloc(Env, env.count());
+        for (vars, env.keys(), env.values()) |*v, k, value| v.* = .{ .name = k, .value = value };
+        result.env = vars;
+        return result;
+    }
+};
+
+pub const Runner = struct {
+    io: std.Io,
+    worker: S,
+    diagnostic: S = "",
+
+    /// Trusted caller supplies canonical, private roots and a fresh output directory.
+    pub fn run(self: *Runner, a: A, image: S, source: S, out: S, env: []const Env) !Output {
+        const result = try self.spawn(a, image, source, out, env, .none);
+        const items = try directives.parse(a, result.stdout);
+        for (items) |item| if (item == .err) {
+            self.diagnostic = item.err;
+            return error.BuildScriptDiagnostic;
+        };
+        return .{ .ordered = items, .stderr = result.stderr, .out_dir = out };
+    }
+
+    fn spawn(self: *Runner, a: A, image: S, source: S, out: S, env: []const Env, timeout: std.Io.Timeout) !std.process.RunResult {
+        if (builtin.os.tag != .macos) return error.HostConfinementUnavailable;
+        self.diagnostic = "";
+        var args: std.ArrayList(S) = .empty;
+        for ([_]S{ self.worker, image, source, out }) |path| {
+            self.diagnostic = path;
+            if (path.len < 2 or !std.fs.path.isAbsolute(path) or std.mem.findScalar(u8, path, 0) != null) return error.InvalidHostPath;
+            const real = try std.Io.Dir.cwd().realPathFileAlloc(self.io, path, a);
+            if (!std.mem.eql(u8, path, real)) return error.NonCanonicalHostPath;
+            try args.append(a, path);
+        }
+        for ([_]S{ source, image, self.worker }) |path| {
+            if (std.mem.eql(u8, path, out) or (std.mem.startsWith(u8, path, out) and path[out.len] == '/')) return error.OverlappingHostPaths;
+        }
+        if (std.mem.startsWith(u8, out, source) and out[source.len] == '/') return error.OverlappingHostPaths;
+        for (env) |v| {
+            if (v.name.len == 0 or std.mem.findAny(u8, v.name, "=\x00") != null or std.mem.findScalar(u8, v.value, 0) != null) return error.InvalidScriptVariable;
+            try args.append(a, try std.fmt.allocPrint(a, "{s}={s}", .{ v.name, v.value }));
+        }
+        var clean = std.process.Environ.Map.init(a);
+        defer clean.deinit();
+        self.diagnostic = self.worker;
+        const result = try std.process.run(a, self.io, .{ .argv = args.items, .timeout = timeout, .environ_map = &clean, .stdout_limit = .limited(4 << 20), .stderr_limit = .limited(1 << 20) });
+        self.diagnostic = result.stderr;
+        switch (result.term) {
+            .exited => |code| switch (code) {
+                0 => {},
+                71 => return error.HostSupervisorFailed,
+                73 => return error.HostWallTimeExceeded,
+                74 => return error.HostMemoryExceeded,
+                else => return error.HostGuestFailed,
+            },
+            else => return error.HostSupervisorFailed,
+        }
+        return result;
+    }
+};
+
+/// Bind the installed worker, never an executable chosen by a package.
+/// mono passes the image and the two grants in that order.
+pub fn Confined(comptime worker: S) type {
+    return struct {
+        pub fn run(a: A, io: std.Io, argv: []const S, timeout: std.Io.Timeout) anyerror!std.process.RunResult {
+            if (argv.len != 3) return error.ExpectedHostImageSourceAndOutput;
+            var runner = Runner{ .io = io, .worker = worker };
+            return runner.spawn(a, argv[0], argv[1], argv[2], &.{}, timeout);
+        }
+    };
+}
+
+test "rust.host runner requires explicit grants" {
+    const callback: *const fn (A, std.Io, []const S, std.Io.Timeout) anyerror!std.process.RunResult = &Confined("/worker").run;
+    try std.testing.expectError(error.ExpectedHostImageSourceAndOutput, callback(std.testing.allocator, std.testing.io, &.{}, .none));
+}
+
+test "rust.host supervised fixture" {
+    const t = std.testing;
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const root = t.environ.getPosix("BLAZE_HOST_FIXTURE") orelse return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var runner = Runner{ .io = t.io, .worker = try std.fs.path.join(a, &.{ root, "worker" }) };
+    const image = try std.fs.path.join(a, &.{ root, "script.dylib" });
+    const src = try std.fs.path.join(a, &.{ root, "src" });
+    const out = try std.fs.path.join(a, &.{ root, "out" });
+    const result = try runner.run(a, image, src, out, &.{});
+    try t.expectEqualStrings("confined", result.ordered[0].cfg);
+    try t.expectError(error.HostMemoryExceeded, runner.run(a, image, src, out, &.{.{ .name = "CASE", .value = "memory" }}));
+    try t.expectError(error.HostWallTimeExceeded, runner.run(a, image, src, out, &.{.{ .name = "CASE", .value = "timeout" }}));
+}
