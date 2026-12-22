@@ -210,12 +210,21 @@ pub fn decide(c: anytype) !void {
     }
 }
 
+pub fn method(q: anytype, tr: @import("../../ids.zig").Def, name: []const u8) !@import("../../ids.zig").Def {
+    for ((try q.trait(tr)).items) |id| if (q.kind(id) == .assoc_fn and std.mem.eql(u8, q.text(q.name(id)), name)) return id;
+    return error.OperatorMethod;
+}
+
+/// The call that compares a string with a pattern.
+pub fn textual(ts: ty.Types, q: anytype) !@FieldType(@import("../typed.zig").Resolution, "item") {
+    const tr = q.lang(.eq) orelse return error.MissingOperatorTrait;
+    return .{ .def = try method(q, tr, "eq"), .args = try ts.list(&.{ .of(.ty, .prim(.str)), .of(.ty, .prim(.str)) }) };
+}
+
 fn apply(c: anytype, e: E, op: Operator, left: Operand, right: ?Operand) anyerror!T {
     const d = traitOf(c.q, op.trait) orelse return error.MissingOperatorTrait;
     const name = op.method orelse @tagName(op.trait);
-    const item = for ((try c.q.trait(d)).items) |candidate| {
-        if (c.q.kind(candidate) == .assoc_fn and std.mem.eql(u8, c.q.text(c.q.name(candidate)), name)) break candidate;
-    } else return error.OperatorMethod;
+    const item = try method(c.q, d, name);
     const own = try c.ts.list(if (right) |r| &.{ ty.Arg.of(.ty, left.ty), ty.Arg.of(.ty, r.ty) } else &.{ty.Arg.of(.ty, left.ty)});
     const args = try scope.arguments(c, e, d, d, item, own);
     var lhs = left;

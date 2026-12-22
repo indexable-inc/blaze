@@ -488,6 +488,7 @@ pub fn Solver(comptime Q: type) type {
             };
             var chosen: ?Instance = null;
             var refused: ?Result = null;
+            const reads = s.closure_reads;
             const r = try s.choose(tr, trait_args, neg, constness, &chosen, &refused);
             if (chosen) |inst| {
                 const uniform = !s.sensitive(g) or try s.takesAny(inst.def);
@@ -503,7 +504,8 @@ pub fn Solver(comptime Q: type) type {
                 const subst = if (from) |i| try concat(ts, ts.items(i.args), items[n..]) else args;
                 var value = try s.asCompared(try fold.subst(ts, try s.q.typeOf(if (from) |i| i.def else p.def), subst));
                 // An impl's region that nothing fixes matters only where the value names it.
-                if (value.isLocal() and !args.isLocal()) return ambiguous;
+                // A closure's signature brings variables of its own.
+                if (value.isLocal() and !args.isLocal() and reads == s.closure_reads) return ambiguous;
                 var expected = p.term.term();
                 // Learning the value compares nothing.
                 const learns = uniform and ts.tag(s.table.shallow(expected)) == .infer;

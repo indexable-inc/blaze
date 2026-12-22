@@ -8,6 +8,7 @@ const h = @import("../hir.zig");
 const t = @import("../typed.zig");
 const calls = @import("calls.zig");
 const ops = @import("ops.zig");
+const Join = @import("join.zig").Join;
 const pattern = @import("pattern.zig").pattern;
 const scope = @import("scope.zig");
 const comptime_check = @import("comptime.zig");
@@ -452,10 +453,11 @@ pub fn Context(comptime Q: type) type {
                         }
                         const first = try c.expr(x.then, null);
                         const second = try c.expr(other, null);
-                        const target = try ops.join(c, other, first, second);
-                        _ = try ops.coerce(c, x.then, first, target);
-                        _ = try ops.coerce(c, other, second, target);
-                        return target;
+                        var both: Join = .{ .ty = first };
+                        try both.add(c, other, second);
+                        _ = try ops.coerce(c, x.then, first, both.ty);
+                        _ = try ops.coerce(c, other, second, both.ty);
+                        return both.ty;
                     }
                     _ = try c.expr(x.then, .unit);
                     return .unit;
@@ -466,7 +468,7 @@ pub fn Context(comptime Q: type) type {
                 },
                 .match => |x| {
                     const v = try c.expr(x.value, null);
-                    var target: T = expected orelse .never;
+                    var joined: Join = .{};
                     const arms = c.b.list(x.arms);
                     var covered: @import("../unions.zig").Covered = .{};
                     for (arms) |arm| {
@@ -474,12 +476,12 @@ pub fn Context(comptime Q: type) type {
                         if (c.union_patterns) try covered.arm(c, arm);
                         if (arm.guard.unwrap()) |guard| _ = try c.expr(guard, .bool);
                         const value = try c.expr(arm.body, expected);
-                        if (expected == null) target = try ops.join(c, arm.body, target, value);
+                        if (expected == null) try joined.add(c, arm.body, value);
                     }
                     if (expected == null) for (arms) |arm| {
-                        _ = try ops.coerce(c, arm.body, c.expr_ty[@backingInt(arm.body)], target);
+                        _ = try ops.coerce(c, arm.body, c.expr_ty[@backingInt(arm.body)], joined.ty);
                     };
-                    return if (arms.len == 0) .never else target;
+                    return if (arms.len == 0) .never else expected orelse joined.ty;
                 },
                 .loop => |x| {
                     try c.loops.append(c.a, .{ .label = e, .ty = expected orelse try c.fresh(.general) });

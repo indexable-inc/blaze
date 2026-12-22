@@ -9,6 +9,7 @@ const h = @import("../hir.zig");
 const omitted = @import("expected.zig").omitted;
 const T = ty.Term;
 const operator = @import("operator.zig");
+const Join = @import("join.zig").Join;
 const calls = @import("calls.zig");
 const E = h.Expr;
 
@@ -51,43 +52,9 @@ fn unsizes(c: anytype, e: E, from: T, to: T) !bool {
     return accepted;
 }
 
-fn reifyClosure(c: anytype, v: T) !T {
-    const k = c.ts.get(c.table.shallow(v));
-    if (k != .closure) return v;
-    const cl = try c.lambda.get(k.closure.def);
-    if (cl.captures.len != 0 or c.lambda.mentioned.contains(k.closure.def)) return v;
-    return c.ts.make(.{ .fn_ptr = .{ .regions = cl.signature.regions, .sig = cl.signature.sig } });
-}
-
-// Without a concrete expectation, a later arm can force earlier function
-// items to reify or a mutable reference to become shared.
-pub fn join(c: anytype, e: E, first: T, second: T) !T {
-    if (first == second or second == T.never) return first;
-    if (first == T.never) return second;
-    const a = try outer(c, first);
-    const b = try outer(c, second);
-    const x = c.ts.get(c.table.shallow(a));
-    const y = c.ts.get(c.table.shallow(b));
-    if (x == .ref and y == .ref and c.ts.tag(x.ref.ty) == .array and c.ts.tag(y.ref.ty) == .array and !try eq(&c.table, x.ref.ty, y.ref.ty))
-        return c.fault(e, .mismatched_types, b, a);
-    if (x == .ptr and y == .ptr and x.ptr.mutability != y.ptr.mutability and try eq(&c.table, x.ptr.ty, y.ptr.ty))
-        return if (x.ptr.mutability == .not) a else b;
-    if (x == .ptr and y == .ref and (x.ptr.mutability == .not or y.ref.mutability == .mut) and try eq(&c.table, x.ptr.ty, y.ref.ty))
-        return a;
-    if (x == .ref and y == .ptr and (y.ptr.mutability == .not or x.ref.mutability == .mut) and try eq(&c.table, x.ref.ty, y.ptr.ty))
-        return b;
-    const both_callable = (x == .closure or x == .fn_ptr or x == .fn_def) and (y == .closure or y == .fn_ptr or y == .fn_def);
-    const left = if (both_callable) try reifyClosure(c, a) else a;
-    const right = if (both_callable) try reifyClosure(c, b) else b;
-    if (try @import("../../types/relate.zig").lub(&c.table, c.q, left, right)) |both| return both;
-    if (try operator.reaches(c, right, left)) return left;
-    if (try operator.reaches(c, left, right)) return right;
-    return c.fault(e, .mismatched_types, b, a);
-}
-
 // A coercion depends on both outer types. Comparing with a variable would
 // choose it, although a waiting goal can already say what it is.
-fn outer(c: anytype, term: T) !T {
+pub fn outer(c: anytype, term: T) !T {
     const t = try calls.known(c, term);
     switch (c.ts.get(t)) {
         inline .ref, .ptr => |r| _ = try calls.known(c, r.ty),
@@ -123,7 +90,8 @@ pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
             if (!mutable and m == .mut) break;
             v = c.table.shallow(r.ty);
             count += 1;
-            const unsize = try unsizes(c, e, v, target);
+            // Only the outermost reference unsizes: `&&[u8; 2]` is no `&[u8]`.
+            const unsize = count == 1 and try unsizes(c, e, v, target);
             if (!unsize and !try eq(&c.table, v, target)) continue;
             if (count == 1 and !unsize and y == .ref and m == .not and x.ref.mutability == .not) return b;
             var current = a;
@@ -358,10 +326,10 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
                 for (children) |child| _ = try c.expr(child, elem);
                 return array(c.ts, elem, r.len);
             }
-            var elem: T = if (r.len == 0) try c.fresh(.general) else .never;
-            for (children) |child| elem = try join(c, child, elem, try c.expr(child, null));
-            for (children) |child| _ = try coerce(c, child, c.expr_ty[@backingInt(child)], elem);
-            return array(c.ts, elem, r.len);
+            var elem: Join = .{ .ty = if (r.len == 0) try c.fresh(.general) else .never };
+            for (children) |child| try elem.add(c, child, try c.expr(child, null));
+            for (children) |child| _ = try coerce(c, child, c.expr_ty[@backingInt(child)], elem.ty);
+            return array(c.ts, elem.ty, r.len);
         },
         .member => |x| return @import("comptime.zig").member(c, e, x),
         .field => |x| return operator.field(c, e, x, try c.expr(x.value, null)),
