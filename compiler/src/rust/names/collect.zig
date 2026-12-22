@@ -35,7 +35,8 @@ pub fn run(c: *Crate, p: Place, items: tree.List) !void {
         const n = w.pending.items.len;
         for (0..n) |i| {
             const call = w.pending.items[i] orelse continue;
-            const res = c.table.resolve(call.ctx.scope, .macros, call.segments, call.global) orelse continue;
+            const x = c.ast(call.place.buffer).as(.item_macro_call, call.place.node);
+            const res = macroPath(c, call.ctx.scope, call.place, x.path, call.segments, call.global) orelse continue;
             if (res.unresolved != 0) continue;
             w.pending.items[i] = null;
             try w.expand(call, res.res.def);
@@ -327,6 +328,28 @@ fn invoke(c: *Crate, d: Def, p: Place, args: tree.Range, scope: Def) !@import(".
     return error.NoRuleMatched;
 }
 
+fn macroPath(c: *Crate, scope: Def, p: Place, n: tree.Index, seg: []const Symbol, global: bool) ?defs.Partial {
+    const t = c.ast(p.buffer);
+    const tok = t.token(t.list(t.as(.path, n).segments)[0]);
+    const ctx = @backingInt(c.view(p.buffer).tokens.context(@backingInt(tok)));
+    if (ctx != 0 and ctx <= c.contexts.items.len) {
+        const d = c.contexts.items[ctx - 1];
+        const h = c.home(d);
+        if (seg[0] == c.table.crate_kw and h != c) {
+            var root = h.table.root;
+            for (seg[1..], 1..) |name, i| {
+                const r = h.lookup(root, if (i + 1 == seg.len) .macros else .types, name) orelse return null;
+                if (r != .def) return null;
+                root = r.def;
+            }
+            return .{ .res = .{ .def = root } };
+        }
+        const at = h.row(d).place;
+        if (h.ast(at.buffer).tag(at.node) == .item_macro) return h.table.resolve(h.scope(d), .macros, seg, global);
+    }
+    return c.table.resolve(scope, .macros, seg, global);
+}
+
 pub fn expandBody(c: *Crate, owner: Def, p: Place, n: tree.Index, args: tree.Range, kind: @import("../syntax/entry.zig").Entry) !void {
     const t = c.ast(p.buffer);
     const path = Place{ .buffer = p.buffer, .node = n };
@@ -337,7 +360,7 @@ pub fn expandBody(c: *Crate, owner: Def, p: Place, n: tree.Index, args: tree.Ran
     const tokens = c.proc(p) orelse blk: {
         var target: ?Def = if (seg.len == 1 and q.global == .no) c.textual(owner, seg[0]) else null;
         if (target == null) {
-            if (c.table.resolve(c.scope(owner), .macros, seg, q.global == .yes)) |r| {
+            if (macroPath(c, c.scope(owner), p, n, seg, q.global == .yes)) |r| {
                 if (r.unresolved == 0) target = r.res.def;
             }
         }
