@@ -29,24 +29,8 @@ pub fn family(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: 
     var paid: Paid = .empty;
     const out = try members(a, ts, q, cache, h, t, declared, edition, checks, children, part, if (t.outlives.len == 0 or part == .instance) null else &paid);
     if (out == .fault or part == .instance) return out;
-    for (t.outlives) |o| {
-        if (paid.contains(.{ .def = o.def, .need = o.need, .args = o.args })) continue;
-        // An instance of a body can leave projections that the constraints resolve.
-        const types = @import("../types/mod.zig");
-        var table = types.infer.Table.init(a, ts);
-        table.erased = true;
-        var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, cache, .no_args);
-        if (t.args == ty.List.no_args) {
-            var ignored: @import("build/facts.zig").Facts = .{};
-            solver.env = try @import("build/facts.zig").copyBounds(&ignored, a, ts, q, h.owner);
-        }
-        var args = o.args;
-        var need = o.need;
-        const status = (try solver.normalize(if (need == .goal) &need.goal else &args)).status;
-        // Nobody checks lifetimes that this ignored, unless they were checked in the generic body.
-        const unchecked = t.args == ty.List.no_args and table.owed.items.len != 0;
-        if (status != .yes or unchecked or !paid.contains(.{ .def = o.def, .need = need, .args = args })) return error.GapOutlives;
-    }
+    var debts: @import("debts.zig").Debts(@TypeOf(q)) = .{ .a = a, .ts = ts, .q = q, .cache = cache, .paid = &paid, .generic = t.args == ty.List.no_args, .owner = h.owner };
+    for (t.outlives) |o| if (!try debts.settled(.{ .def = o.def, .need = o.need, .args = o.args })) return error.GapOutlives;
     return out;
 }
 fn members(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: *const hir.Body, t: *const typed.Typed, declared: ty.Ty, edition: ids.Edition, checks: bool, children: ?*std.ArrayList(g.Body), part: Part, paid: ?*Paid) !Result {
