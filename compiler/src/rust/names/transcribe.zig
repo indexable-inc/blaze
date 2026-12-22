@@ -160,7 +160,15 @@ const State = struct {
         }
         if (grouped) try s.append(.open_none, .empty, s.mark(i));
         var k = start;
+        var opaque_until: u32 = 0;
         while (k < end) : (k += 1) {
+            const tags = s.input.tokens.tags;
+            if (k >= opaque_until and k > start and tags[k - 1] == .bang and (tags[k] == .l_paren or tags[k] == .l_brace or tags[k] == .l_bracket)) opaque_until = s.input.mate[k];
+            if (!forwarded and k >= opaque_until and f.kind != .tt and matching.literalGroup(s.input, k)) {
+                try s.append(tags[k + 1], s.input.tokens.text[k + 1], s.input.origin(k + 1));
+                k += 2;
+                continue;
+            }
             try s.append(s.input.tokens.tags[k], s.input.tokens.text[k], s.input.origin(k));
         }
         if (grouped) try s.append(.close_none, .empty, s.mark(i));

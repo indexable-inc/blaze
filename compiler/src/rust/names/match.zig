@@ -268,6 +268,7 @@ pub const Matcher = struct {
     /// Pattern storage outlives all captures. Histories live in the call arena.
     pub fn match(self: Matcher, a: A, input: View, first: u32, last: u32, parse: ?Parser) !?Captures {
         if (first > last or last >= input.tokens.tags.len) return error.InvalidMatcher;
+        const projection = try Projection.init(a, input, first, last);
         const pattern = self.definition;
         const code = self.instructions;
         var events: std.ArrayList(Event) = .empty;
@@ -318,7 +319,7 @@ pub const Matcher = struct {
             if (fragment) |state| {
                 if (next.items.len != 0 or done != null) return error.Ambiguous;
                 const cap = code[state.pc].capture;
-                const finish = try consume(a, cap.kind, pattern.tokens.editionAt(cap.at), input, at, last, parse) orelse return null;
+                const finish = try consume(&projection, a, cap.kind, pattern.tokens.editionAt(cap.at), input, at, last, parse) orelse return null;
                 try next.append(a, try record(a, &events, state, at, finish));
                 at = finish;
             } else if (done) |state| {
@@ -372,22 +373,70 @@ fn canStart(kind: Fragment, t: Tag, input: View, at: u32, edition: ids.Edition) 
     };
 }
 
-fn consume(a: A, kind: Fragment, edition: ids.Edition, input: View, at: u32, last: u32, parse: ?Parser) !?u32 {
+// The matcher sees an opaque nonterminal. Syntax must see a literal to
+// distinguish a const argument from a type. Project once per invocation,
+// keeping capture positions in the original buffer.
+pub fn literalGroup(v: View, i: u32) bool {
+    return v.tokens.tags[i] == .open_none and v.mate[i] - i == 2 and isLiteral(v.tokens.tags[i + 1]);
+}
+
+const Projection = struct {
+    tokens_: tokens.Tokens,
+    first: u32 = 0,
+    forward: []const u32 = &.{},
+    back: []const u32 = &.{},
+
+    fn init(a: A, v: View, first: u32, last: u32) !Projection {
+        const raw: Projection = .{ .tokens_ = v.tokens };
+        if (v.tokens.origin == null) return raw;
+        var i = first;
+        while (i < last) : (i += 1) if (literalGroup(v, i)) break;
+        if (i == last) return raw;
+        const len = last - first + 1;
+        const forward = try a.alloc(u32, len);
+        const back = try a.alloc(u32, len);
+        const tags = try a.alloc(Tag, len);
+        const text = try a.alloc(Symbol, len);
+        const origins = try a.alloc(tokens.Tokens.Origin, len);
+        i = first;
+        var n: u32 = 0;
+        while (i < last) : (n += 1) {
+            const group = literalGroup(v, i);
+            const pos = i + @as(u32, @intFromBool(group));
+            const end = if (group) i + 3 else i + 1;
+            if (end > last) return error.InvalidFragment;
+            @memset(forward[i - first .. end - first], n);
+            back[n] = i;
+            tags[n] = v.tokens.tags[pos];
+            text[n] = v.tokens.text[pos];
+            origins[n] = v.origin(pos);
+            i = end;
+        }
+        forward[last - first] = n;
+        back[n] = last;
+        tags[n] = .eof;
+        text[n] = .empty;
+        origins[n] = v.origin(last);
+        return .{ .first = first, .forward = forward, .back = back[0 .. n + 1], .tokens_ = .{ .tags = tags[0 .. n + 1], .text = text[0 .. n + 1], .origin = origins[0 .. n + 1], .edition = v.tokens.edition } };
+    }
+};
+
+fn consume(projection: *const Projection, a: A, kind: Fragment, edition: ids.Edition, input: View, at: u32, last: u32, parse: ?Parser) !?u32 {
     if (input.tokens.tags[at] == .open_none) switch (kind) {
         .literal, .vis, .path, .meta, .block, .item, .stmt => {
             const close = input.mate[at];
             if (close >= last) return null;
             if (at + 1 == close) return if (kind == .vis) close + 1 else null;
             if (!canStart(kind, input.tokens.tags[at + 1], input, at + 1, edition)) return null;
-            const end = try consumePlain(a, kind, edition, input, at + 1, close, parse) orelse return null;
+            const end = try consumePlain(projection, a, kind, edition, input, at + 1, close, parse) orelse return null;
             return if (end == close) close + 1 else null;
         },
         else => {},
     };
-    return consumePlain(a, kind, edition, input, at, last, parse);
+    return consumePlain(projection, a, kind, edition, input, at, last, parse);
 }
 
-fn consumePlain(a: A, kind: Fragment, edition: ids.Edition, input: View, at: u32, last: u32, parse: ?Parser) !?u32 {
+fn consumePlain(projection: *const Projection, a: A, kind: Fragment, edition: ids.Edition, input: View, at: u32, last: u32, parse: ?Parser) !?u32 {
     const mode: entry.Entry = switch (kind) {
         .ident, .lifetime => return at + 1,
         .tt => switch (input.tokens.tags[at]) {
@@ -408,10 +457,13 @@ fn consumePlain(a: A, kind: Fragment, edition: ids.Edition, input: View, at: u32
         inline else => |k| @field(entry.Entry, @tagName(k)),
     };
     const parseFragment = parse orelse return error.FragmentParserUnavailable;
-    var parsed = try parseFragment(a, &input.tokens, mode, at);
+    const start = if (projection.forward.len == 0) at else projection.forward[at - projection.first];
+    var parsed = try parseFragment(a, &projection.tokens_, mode, start);
     defer parsed.tree.deinit(a);
-    if (parsed.tree.errors.items.len != 0 or parsed.end <= at or parsed.end > last) return error.InvalidFragment;
-    return parsed.end;
+    if (parsed.tree.errors.items.len != 0 or parsed.end <= start) return error.InvalidFragment;
+    const end = if (projection.back.len == 0) parsed.end else if (parsed.end < projection.back.len) projection.back[parsed.end] else return error.InvalidFragment;
+    if (end > last) return error.InvalidFragment;
+    return end;
 }
 
 test "rust.names NFA empty nested captures, separator forks and local ambiguity" {

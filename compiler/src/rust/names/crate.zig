@@ -521,6 +521,10 @@ test "rust.names block items hoist, preserve generic and module scope and stay p
             \\    pub struct A;
             \\    pub use u8 as Byte;
             \\    enum Choice { First }
+            \\    fn sized<const N: usize>() {}
+            \\    macro_rules! accept { ($e:expr) => { $e } }
+            \\    macro_rules! send { ($n:literal) => { accept!(sized::<$n>()) } }
+            \\    fn nested() { send!(4); }
             \\    fn make(b: Byte) -> Choice { Choice::from(b) }
             \\    macro_rules! declare { ($( $v:vis struct $n:ident; )+) => { $( $v struct $n; )+ } }
             \\    pub(crate) use declare;
@@ -552,7 +556,7 @@ test "rust.names block items hoist, preserve generic and module scope and stay p
     try std.testing.expectEqual(0, c.faults().len);
     const outer = c.table.resolve(c.table.root, .types, &.{try c.intern("outer")}, false).?.res.def;
     try std.testing.expect(c.table.resolve(outer, .types, &.{try c.intern("Local")}, false) == null);
-    try std.testing.expectEqual(5, c.sources().len);
+    try std.testing.expectEqual(7, c.sources().len);
 }
 
 test "rust.names explicit sysroot externs and hygienic macro roots preserve visibility" {
