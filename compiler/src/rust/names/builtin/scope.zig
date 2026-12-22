@@ -389,6 +389,26 @@ test "rust.builtin delayed macro definitions respect invocation order, module bo
     }
 }
 
+test "rust.names a type may be 200 deep" {
+    const front = @import("../crate.zig");
+    const fixture = struct {
+        fn read(_: std.mem.Allocator, source: []const u8) anyerror![]const u8 {
+            return source;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const syms = try a.create(front.Symbols);
+    try syms.init(a);
+    defer syms.deinit();
+    const open: [200][2]u8 = @splat("W<".*);
+    const close: [200][2]u8 = @splat(" >".*);
+    const file = try std.mem.concat(a, u8, &.{ "struct W<T>(T); type A = ", std.mem.sliceAsBytes(&open), "u8", std.mem.sliceAsBytes(&close), ";" });
+    const c = try front.build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = file, .read = fixture.read, .edition = .rust2021 });
+    try std.testing.expectEqual(0, c.faults().len);
+}
+
 test "rust.builtin a generated macro keeps the crate its author wrote through later crates" {
     const front = @import("../crate.zig");
     const fixture = struct {

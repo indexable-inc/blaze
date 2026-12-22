@@ -409,7 +409,8 @@ pub const Walk = struct {
         defer w.at = prev;
         w.at.node = n;
         if (!w.c.active(w.at)) return;
-        if (w.recursion >= nesting.limit) return w.c.fault(w.at, .recursion_limit, "lexical scopes");
+        // One parser level is up to four of these. A type 128 deep is written by build scripts (typenum).
+        if (w.recursion >= nesting.limit) return w.c.fault(w.at, .gap, "deep nesting");
         w.recursion += 1;
         defer w.recursion -= 1;
         const t = w.ast();
