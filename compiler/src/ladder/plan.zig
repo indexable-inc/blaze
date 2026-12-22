@@ -70,7 +70,8 @@ fn functions(a: A, w: *Io.Writer, roots: *const ledger.Roots, steps: usize) !voi
     }
 }
 
-pub fn print(a: A, w: *Io.Writer, table: *const ledger.Table, steps: usize) !void {
+/// `lost_to` gets a line for each crate with a row that does not say why. Returns how many there are.
+pub fn print(a: A, w: *Io.Writer, lost_to: *Io.Writer, table: *const ledger.Table, steps: usize) !usize {
     // A crate that a partial score skipped was whole once. That is no news, so it stands in no count but its own.
     var scored: ledger.Roots = .empty;
     for (table.getPtrConst(.corpus).keys(), table.getPtrConst(.corpus).values()) |name, root| if (root.age == 0) try scored.put(a, name, root);
@@ -103,9 +104,9 @@ pub fn print(a: A, w: *Io.Writer, table: *const ledger.Table, steps: usize) !voi
         }
         for (root.rows.bad.items) |row| if (std.mem.eql(u8, row.reason, unexplained)) {
             lost += 1;
-            try w.print("LOST CAUSE {s}: {t} {s} uses an item that was refused, and the row does not say why", .{ name, row.rung, row.path });
-            try row.place(w);
-            try w.writeByte('\n');
+            try lost_to.print("{s}: {t}", .{ name, row.rung });
+            try row.place(lost_to);
+            try lost_to.writeByte('\n');
             break;
         };
         if (open.count() != 0) {
@@ -118,7 +119,6 @@ pub fn print(a: A, w: *Io.Writer, table: *const ledger.Table, steps: usize) !voi
         }
     }
     try w.print("{d} of {d} crates are whole up to {t}. {d} causes stop {d}, {d} have no cause. A fix can show a hidden cause: counts are upper bounds.\n", .{ whole, roots.count(), last, causes.count(), crates.items.len, silent });
-    if (lost != 0) try w.print("{d} crates have a row whose cause is lost, so their causes can be too few.\n", .{lost});
     if (skipped != 0) try w.print("{d} more crates were not scored this time and are not counted: they were whole when last scored.\n", .{skipped});
     try functions(a, w, roots, steps);
     var fixed: usize = 0;
@@ -160,11 +160,18 @@ pub fn print(a: A, w: *Io.Writer, table: *const ledger.Table, steps: usize) !voi
             try w.print("\n        zig-out/bin/blaze-ladder {s} --rung={t} --failures\n", .{ c.dir, c.rung });
         }
     }
+    return lost;
 }
 
 pub fn run(a: A, io: Io, file: S, steps: usize, w: *Io.Writer) !u8 {
     const table = try ledger.load(a, io, file);
-    try print(a, w, &table, steps);
+    var lines = Io.Writer.Allocating.init(a);
+    const lost = try print(a, w, &lines.writer, &table, steps);
+    if (lost != 0) {
+        const to = try std.fmt.allocPrint(a, "{s}.lost", .{file});
+        try Io.Dir.cwd().writeFile(io, .{ .sub_path = to, .data = lines.written() });
+        try w.print("{d} crates have a row that waits for a refused item and does not say why, so their causes can be too few: {s}\n", .{ lost, to });
+    }
     return 0;
 }
 
@@ -190,15 +197,15 @@ test "rust.session plan takes the causes that finish the most crates" {
     try table.getPtr(.corpus).put(a, "skipped", .{ .dir = "/x", .age = 2 });
     var out = Io.Writer.Allocating.init(a);
     errdefer std.debug.print("{s}", .{out.written()});
-    try print(a, &out.writer, &table, 9);
+    var lost = Io.Writer.Allocating.init(a);
+    try t.expectEqual(1, try print(a, &out.writer, &lost.writer, &table, 9));
+    try t.expectEqualStrings("waiter: bodies  f", std.mem.trimEnd(u8, lost.written(), " \n"));
     for ([_]S{
         "NO CAUSE mute",
         "1 more crates were not scored this time",
         "1 of 8 crates are whole up to code. 6 causes stop 6, 1 have no cause.",
         "1. 1 fixes -> +3 crates, 4 whole after 1 fixes: a b waiter\n",
         "1 functions and crates are waited for:\n    1 crates, 1 of them only for this: flow: x",
-        "LOST CAUSE waiter: bodies f",
-        "1 crates have a row whose cause is lost",
         "wrong flow y (stops 3)",
         "7 whole after 6 fixes",
     }) |text| try t.expect(std.mem.indexOf(u8, out.written(), text) != null);
