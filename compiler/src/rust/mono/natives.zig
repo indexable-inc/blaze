@@ -390,7 +390,7 @@ const Link = struct {
                         // What is in the image needs no slot: the load of the address becomes an addition to it.
                         if (to != .import and low) {
                             if (w & 0xFFC0_0000 != 0xF940_0000) return error.GapObjectRelocation;
-                            std.mem.writeInt(u32, l.word(at), 0x9100_0000 | w & 0x3FF, .little);
+                            std.mem.writeInt(u32, l.word(at), 0x9100_0000 | (w & 0x3FF), .little);
                         }
                         switch (to) {
                             .code => |offset| {
