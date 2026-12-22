@@ -59,8 +59,3 @@ pub const Library = struct {
         return unit;
     }
 };
-
-pub fn text(a: A, name: S) !?S {
-    for (programs.all) |p| if (std.mem.eql(u8, p.name, name)) return try std.mem.concat(a, u8, &.{ programs.head, p.body, "\n" });
-    return null;
-}

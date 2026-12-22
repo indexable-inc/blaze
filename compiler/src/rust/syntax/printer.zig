@@ -68,6 +68,12 @@ const Printer = struct {
                 self.emit(first);
                 self.emit(first + 2);
             },
+            .expr_for => {
+                self.emit(first);
+                // `inline` follows the label and its colon.
+                const x = self.tree.as(.expr_for, n);
+                if (x.kind == .@"inline") if (x.label.unwrap()) |tok| self.emit(@backingInt(tok) + 2);
+            },
             .expr_yeet => {
                 self.emit(first);
                 self.emit(first + 1);

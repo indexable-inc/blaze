@@ -1,6 +1,8 @@
 //! Compiled build scripts on disk, one directory per module id:
 //!   HOME/tools                    compiler digest and tool digest, in hex
 //!   HOME/tools-<tools>/{worker,rustc}
+//!   HOME/library                  pinned library path and outputs digest
+//!   HOME/library-<outputs>/<unit> stdout of each library script
 //!   HOME/<module id>/program
 //!   HOME/<module id>/out-<tools and script environment>/
 //!   HOME/records/<transcript key>
@@ -13,6 +15,7 @@ const S = []const u8;
 const A = std.mem.Allocator;
 const Digest = [32]u8;
 const Dir = std.Io.Dir;
+const Library = @import("environment.zig").Library;
 const join = std.fs.path.join;
 
 fn hex(a: A, digest: Digest) !S {
@@ -32,6 +35,9 @@ pub const Store = struct {
     home: S,
     compiler: Digest,
     tools: S,
+    /// Set for scripts outside the library. A library script runs before the
+    /// library can be checked, so its compile probes have no answer.
+    library: ?Library = null,
 
     /// Null when nothing was ever built under this home.
     pub fn open(a: A, io: std.Io, home: S) !?Store {
@@ -43,6 +49,19 @@ pub const Store = struct {
         var compiler: Digest = undefined;
         _ = std.fmt.hexToBytes(&compiler, raw[0..64]) catch return error.CorruptHostStore;
         return .{ .io = io, .home = try Dir.cwd().realPathFileAlloc(io, home, a), .compiler = compiler, .tools = raw[65..129] };
+    }
+
+    /// The library that scripts outside it may probe, once published.
+    pub fn published(self: Store, a: A) !?Library {
+        const raw = Dir.cwd().readFileAlloc(self.io, try join(a, &.{ self.home, "library" }), a, .limited(8192)) catch |err| switch (err) {
+            error.FileNotFound => return null,
+            else => return err,
+        };
+        var lines = std.mem.splitScalar(u8, raw, '\n');
+        const root = lines.next() orelse return error.CorruptHostStore;
+        const digest = lines.next() orelse return error.CorruptHostStore;
+        if (digest.len != 64 or !std.fs.path.isAbsolute(root)) return error.CorruptHostStore;
+        return .{ .root = root, .outputs = try join(a, &.{ self.home, try std.mem.concat(a, u8, &.{ "library-", digest }) }) };
     }
 
     pub fn tool(self: Store, a: A, name: S) !S {
@@ -72,9 +91,15 @@ pub const Store = struct {
             cache.add(&h, v.name);
             cache.add(&h, v.value);
         }
+        if (self.library) |library| {
+            cache.add(&h, library.root);
+            cache.add(&h, library.outputs);
+        }
         const out = try std.mem.concat(a, u8, &.{ "out-", (try hex(a, cache.finish(&h)))[0..16] });
         const rustc = try self.tool(a, "rustc");
         var reads: std.ArrayList(S) = .empty;
+        try reads.appendSlice(a, try host.modules.siblings(a, self.io, unit));
+        if (self.library) |library| try reads.appendSlice(a, &.{ library.root, library.outputs });
         for (try closure(a, units, index), 0..) |used, i| {
             if (!used or i == index or std.mem.eql(u8, units[i].package.dir, unit.package.dir)) continue;
             for (reads.items) |dir| {
@@ -88,7 +113,7 @@ pub const Store = struct {
             .source = unit.package.dir,
             .program = .{ .rustc = rustc },
             // Only `rustc` exists. The sandbox lets the script start nothing else.
-            .runtime = .{ .out_dir = try join(a, &.{ self.home, try hex(a, id), out }), .cargo = try self.tool(a, "cargo"), .rustc_probe = rustc, .rustdoc = try self.tool(a, "rustdoc"), .jobs = 1, .debug_info = true, .opt_level = .@"0", .profile = .debug, .rustflags = &.{} },
+            .runtime = .{ .library = self.library, .out_dir = try join(a, &.{ self.home, try hex(a, id), out }), .cargo = try self.tool(a, "cargo"), .rustc_probe = rustc, .rustdoc = try self.tool(a, "rustdoc"), .jobs = 1, .debug_info = true, .opt_level = .@"0", .profile = .debug, .rustflags = &.{} },
         };
     }
 };
@@ -135,6 +160,39 @@ pub const Builder = struct {
         return .{ .store = store, .blaze = compiler };
     }
 
+    /// Publishes the library that later scripts may probe. A script that wrote
+    /// files is refused: the probe reads only what the script printed.
+    pub fn publish(self: *Builder, a: A, root: S, units: []const Unit, needed: []const bool, outputs: []const ?host.Output) !void {
+        const io = self.store.io;
+        const cwd = Dir.cwd();
+        const marker = try join(a, &.{ self.store.home, "library" });
+        self.store.library = null;
+        try cwd.deleteTree(io, marker);
+        const wanted = try cache.Cache.required(a, units, needed);
+        var h = std.crypto.hash.Blake3.init(.{});
+        for (units, wanted, outputs, 0..) |unit, want, output, i| {
+            if (!want or unit.target.kind != .build) continue;
+            self.diagnostic = unit.package.name;
+            const o = output orelse return error.MissingBuildScriptOutput;
+            var dir = try cwd.openDir(io, o.out_dir, .{ .iterate = true });
+            defer dir.close(io);
+            var it = dir.iterate();
+            if (try it.next(io) != null) return error.LibraryScriptWroteFiles;
+            cache.add(&h, try std.fmt.allocPrint(a, "{d}", .{i}));
+            cache.add(&h, o.stdout);
+        }
+        const digest = try hex(a, cache.finish(&h));
+        const text = try std.fmt.allocPrint(a, "{s}\n{s}\n", .{ try cwd.realPathFileAlloc(io, root, a), digest });
+        const dir = try join(a, &.{ self.store.home, try std.mem.concat(a, u8, &.{ "library-", digest }) });
+        try cwd.createDirPath(io, dir);
+        for (units, wanted, outputs, 0..) |unit, want, output, i| {
+            if (!want or unit.target.kind != .build) continue;
+            try replace(io, try std.fmt.allocPrint(a, "{s}/{d}", .{ dir, i }), output.?.stdout);
+        }
+        try replace(io, marker, text);
+        self.store.library = try self.store.published(a);
+    }
+
     /// Compiles the image unless it is stored, and makes its output directory.
     pub fn image(self: *Builder, a: A, units: []const Unit, index: usize, id: Digest) !cache.Image {
         const io = self.store.io;
@@ -179,7 +237,15 @@ pub const Builder = struct {
             if (unit.build_script != null) return error.BuildScriptDependencyHasScript;
             const dir = try std.fmt.allocPrint(a, "{s}/unit{d}", .{ work, i });
             try copy(a, io, unit.package.dir, try join(a, &.{ dir, "package" }));
-            const text = try std.Io.Dir.cwd().readFileAlloc(io, unit.root, a, .limited(16 << 20));
+            for (try host.modules.siblings(a, io, unit)) |from| {
+                try copy(a, io, from, try join(a, &.{ dir, std.fs.path.basename(from) }));
+            }
+            const source = try Dir.cwd().readFileAlloc(io, unit.root, a, .limited(16 << 20));
+            const text = if (i == index) try splice(a, io, unit, source) else source;
+            if (text.ptr != source.ptr) {
+                if (!std.mem.startsWith(u8, unit.root, unit.package.dir)) return error.OutsideSourceRoot;
+                try Dir.cwd().writeFile(io, .{ .sub_path = try std.mem.concat(a, u8, &.{ dir, "/package", unit.root[unit.package.dir.len..] }), .data = text });
+            }
             // The written manifest holds only the name and the version.
             var rest = text;
             while (std.mem.find(u8, rest, "env!(\"CARGO_PKG_")) |at| {
@@ -192,6 +258,27 @@ pub const Builder = struct {
         try Dir.cwd().writeFile(io, .{ .sub_path = try join(a, &.{ work, "Cargo.toml" }), .data = try manifest(a, units, index, true) });
     }
 };
+
+/// The older compiler loses the bodies of functions that `include!` brings in,
+/// so write the included items in place, which is what the macro means there.
+/// Only whole lines at the left margin count, so never a macro argument.
+fn splice(a: A, io: std.Io, unit: Unit, source: S) !S {
+    const start = "include!(\"";
+    const end = "\");";
+    if (std.mem.find(u8, source, "\n" ++ start) == null) return source;
+    var out: std.ArrayList(u8) = .empty;
+    var lines = std.mem.splitScalar(u8, source, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, start) and std.mem.endsWith(u8, line, end)) {
+            const name = line[start.len .. line.len - end.len];
+            if (std.fs.path.isAbsolute(name) or std.mem.find(u8, name, "..") != null or std.mem.findAny(u8, name, "\\\"") != null) return error.OutsideSourceRoot;
+            const file = try join(a, &.{ std.fs.path.dirname(unit.root).?, name });
+            try out.appendSlice(a, try Dir.cwd().readFileAlloc(io, file, a, .limited(16 << 20)));
+        } else try out.appendSlice(a, line);
+        try out.append(a, '\n');
+    }
+    return out.items;
+}
 
 fn manifest(a: A, units: []const Unit, index: usize, root: bool) !S {
     const unit = units[index];
@@ -287,6 +374,22 @@ test "rust.host image packages name every library and refuse macro crates" {
         try t.expect(std.mem.find(u8, root, part) != null);
     }
     try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "work/unit0/package/Cargo.toml", .{}));
+    // Sources outside the package and included items reach the written package.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/entry.rs", .data = "#[path = \"../shared/configure.rs\"]\nmod configure;\ninclude!(\"part.rs\");\nfn main() {}\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/part.rs", .data = "fn part() {}" });
+    try tmp.dir.createDirPath(t.io, "shared");
+    var planner = host.modules.Planner{ .a = a, .io = t.io, .compiler = @splat(0) };
+    var ids: [2]Digest = undefined;
+    for (&ids, [_]S{ "pub fn a() {}", "pub fn b() {}" }) |*id, data| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = "shared/configure.rs", .data = data });
+        id.* = try planner.next(units[1], &.{@splat(3)}, null);
+    }
+    try t.expect(!std.mem.eql(u8, &ids[0], &ids[1]));
+    try t.expectEqualStrings("shared", std.fs.path.basename((try store.image(a, &units, 1, @splat(2))).reads[0]));
+    try builder.materialize(a, &units, 1, work);
+    try tmp.dir.access(t.io, "work/unit1/shared/configure.rs", .{});
+    try t.expect(std.mem.find(u8, try tmp.dir.readFileAlloc(t.io, "work/unit1/package/entry.rs", a, .limited(4096)), "mod configure;\nfn part() {}\nfn main") != null);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "app/entry.rs", .data = "" });
     const made = try store.image(a, &units, 1, @splat(2));
     try t.expectEqual(1, made.reads.len);
     try t.expectEqualStrings(tool.package.dir, made.reads[0]);
