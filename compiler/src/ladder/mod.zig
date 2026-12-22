@@ -16,7 +16,7 @@ const now = @import("../accel/platform.zig").now;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
-pub const Rung = enum { lex, syntax, graph, names, items, bodies, flow };
+pub const Rung = enum { lex, syntax, graph, names, items, bodies, flow, code, run };
 
 const File = struct { crate: u32, edition: Edition, path: []const u8 };
 
@@ -105,6 +105,7 @@ const Cluster = struct { kind: []const u8, files: u32 = 0, crates: u32 = 0, sole
 pub const Options = struct { rung: Rung = .syntax, top: usize = 25, failures: bool = false, all_files: bool = false, jobs: u32 = 0, oracle: bool = false, unlocked: bool = false, names_root: ?[]const u8 = null };
 
 pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u8 {
+    if (@import("code.zig").isWorker(args)) std.process.exit(try @import("code.zig").worker(a));
     var opts: Options = .{};
     var roots: std.ArrayList([]const u8) = .empty;
     var fetch = false;
@@ -143,6 +144,7 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
 }
 
 pub fn run(a: Allocator, io: Io, roots: []const []const u8, opts: Options, w: *Io.Writer) !u8 {
+    if (opts.rung == .code or opts.rung == .run) return @import("code.zig").run(a, io, roots, opts, w);
     if (opts.rung == .bodies) return @import("bodies.zig").run(a, io, roots, opts, w);
     if (opts.rung == .flow) return @import("flow.zig").run(a, io, roots, opts, w);
     if (opts.rung == .names) return @import("names.zig").run(a, io, roots, opts.top, opts.names_root, opts.jobs, opts.unlocked, opts.failures, w);
