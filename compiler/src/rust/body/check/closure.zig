@@ -203,7 +203,20 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
 const eq = @import("../../types/relate.zig").eq;
 const Bound = struct { self: T, input: T, output: ?T, kind: ty.ClosureKind };
 
-pub fn bound(c: anytype, pred: T) ?Bound {
+// A call can instantiate a quantified environment predicate. Proving a
+// quantified obligation still requires the solver's rigid placeholders.
+pub fn useBound(c: anytype, pred: T) !?Bound {
+    if (bound(c, pred)) |b| return b;
+    const n = switch (c.ts.get(pred)) {
+        inline .is_trait, .is_projection => |p| p.regions,
+        else => return null,
+    };
+    if (n == 0) return null;
+    const inst = try @import("../../types/solve/root.zig").instantiate(c, pred, false);
+    return bound(c, try @import("../../types/fold.zig").eraseFree(c.ts, inst));
+}
+
+fn bound(c: anytype, pred: T) ?Bound {
     if (comptime !@hasDecl(@TypeOf(c.q.*), "lang")) return null;
     var output: ?T = null;
     var kind: ty.ClosureKind = .fn_once;
@@ -241,7 +254,7 @@ pub fn prove(c: anytype, pred: T) anyerror!?bool {
 fn expectations(c: anytype, self: T) ![]const ty.Arg {
     var found: ?Bound = null;
     for (c.pending.items) |goal| {
-        const b = bound(c, goal.pred) orelse continue;
+        const b = try useBound(c, goal.pred) orelse continue;
         if (self != b.self or c.ts.tag(b.input) != .tuple) continue;
         found = b;
         if (b.output != null) break;

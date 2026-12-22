@@ -166,6 +166,7 @@ test "rust.body expanded functions use item signatures" {
             \\struct Pair { x:u32, y:u32 }
             \\fn replace(p:Pair)->Pair { Pair { x:p.y, ..p } }
             \\fn apply<T,F:Invoke(T)->u32>(f:F,v:T)->u32 { f(v) }
+            \\fn borrowed<F:for<'a> Invoke(&'a u32)->u32>(f:F,v:&u32)->u32 { f(v) }
             \\fn use_it(p:Pair)->u32 { apply(|v| v.x,p) }
             \\#[lang="deref"] trait Project { #[lang="deref_target"] type View; fn deref(&self)->&Self::View; }
             \\struct Wrap(Pair);
@@ -211,5 +212,5 @@ test "rust.body expanded functions use item signatures" {
         try std.testing.expectEqual(0, result.faults.len);
         checked += 1;
     }
-    try std.testing.expectEqual(11, checked);
+    try std.testing.expectEqual(12, checked);
 }
