@@ -483,11 +483,27 @@ pub fn validate(c: anytype) !void {
                         try c.adjust(x.value, .reify_fn, reified);
                         continue;
                     }
+                    if ((left == .ptr or left == .ref) and right == .ptr) {
+                        const from_ty = if (left == .ptr) left.ptr.ty else left.ref.ty;
+                        const mut = if (left == .ptr) left.ptr.mutability else left.ref.mutability;
+                        const src = c.ts.get(from_ty);
+                        const dst = c.ts.get(right.ptr.ty);
+                        const widen = (src == .array and dst == .slice and src.array.elem == dst.slice.elem) or
+                            (dst == .dynamic and from_ty != right.ptr.ty);
+                        if ((widen or (left == .ref and from_ty == right.ptr.ty)) and (mut == .mut or right.ptr.mutability == .not)) {
+                            // Both types are written back. A cast to an inferred
+                            // pointer can now select the same coercion as a let.
+                            _ = try coerce(c, x.value, a, b);
+                            try @import("calls.zig").solve(c, true);
+                            continue;
+                        }
+                    }
                     if (try pointerCast(c, a, b)) {
                         if (left == .ref and right == .ptr and left.ref.ty != right.ptr.ty)
                             try c.adjust(x.value, .array_to_ptr, b);
                         continue;
                     }
+                    if (left == .ref and (integer(to) or right == .ptr)) return c.fault(e, .invalid_cast, a, b);
                     if (left == .adt and integer(to)) {
                         if (try enumCast(c, left.adt.def)) continue;
                         return c.fault(e, .non_primitive_cast, a, b);

@@ -21,6 +21,11 @@ test "rust.body source to erased columns and rustc UI codes" {
     try ts.local.?.init(a);
     const cases = [_]struct { []const u8, ?typed.Code }{
         .{ "fn f() {}", null },
+        .{ "fn f(x:&[u8;5])->*const [u8]{x as _}", null },
+        .{ "fn f(x:*mut [u8;5])->*const [u8]{x as *const [u8]}", null },
+        .{ "fn f(x:&u8)->usize{x as usize}", .invalid_cast },
+        .{ "fn f(x:&u8)->*mut u8{x as *mut u8}", .invalid_cast },
+        .{ "fn f(x:&u8)->*const i8{x as *const i8}", .invalid_cast },
         .{ "fn f()->u64{read(*b\"ABC\\0DEFG\")} fn read(x:[u8;8])->u64{0}", null },
         .{ "fn f(x:*const u8)->*const [u8]{x as _}", .thin_to_wide },
         .{ "fn f(x:[u8;2]){let [a]=x;}", .array_pattern_length },
@@ -173,6 +178,10 @@ test "rust.body source to erased columns and rustc UI codes" {
             if (std.mem.indexOf(u8, case[0], "&[u8;4]") != null) {
                 try t.expectEqual(1, out.adjusts.len);
                 try t.expect(out.adjusts[0].kind == .array_to_ptr);
+            }
+            if (std.mem.indexOf(u8, case[0], "[u8;5]") != null) {
+                try t.expect(out.adjusts.len >= 2);
+                try t.expect(out.adjusts[out.adjusts.len - 1].kind == .unsize);
             }
             if (std.mem.indexOf(u8, case[0], "&[&[u8]]") != null) {
                 try t.expectEqual(9, out.adjusts.len);
