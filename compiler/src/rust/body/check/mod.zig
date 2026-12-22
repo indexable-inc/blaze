@@ -484,13 +484,8 @@ pub fn Context(comptime Q: type) type {
         fn infer(c: *C, e: E, expected: ?T) anyerror!T {
             const i = @backingInt(e);
             switch (c.b.exprs[i]) {
-                .yield_ => |x| {
-                    if (x == .none and c.depth >= 2) {
-                        const parent = c.b.exprs[@backingInt(c.stack[c.depth - 2])];
-                        if (parent == .match and parent.match.source == .await_) return .unit;
-                    }
-                    return @import("coroutine.zig").yieldValue(c, e, x);
-                },
+                .yield_ => |x| return @import("coroutine.zig").yieldValue(c, e, x),
+                .suspend_ => return .unit,
                 .closure => |x| return @import("closure.zig").infer(c, e, x, expected),
                 .local => |l| {
                     if (c.lambda.scope) |closure| try closure.use(c, l, e);

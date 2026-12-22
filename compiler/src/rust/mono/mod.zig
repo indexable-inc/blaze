@@ -183,7 +183,7 @@ const Reveal = struct {
 };
 
 /// What item queries ask of the parts above them.
-pub const above: DB.Above = .{ .checked = &bodies.stored.compute, .closures = &bodies.stored.closures, .constant = &constantOf, .inert = &@import("../flow/build/promote.zig").inertConstant };
+pub const above: DB.Above = .{ .checked = &bodies.stored.compute, .closures = &bodies.stored.closures, .held = &@import("../flow/held.zig").compute, .hidden = &bodies.stored.hidden, .constant = &constantOf, .inert = &@import("../flow/build/promote.zig").inertConstant };
 
 fn constantOf(q: *DB.Worker, d: Def, args: T) A.Error!Answer {
     return (Queue.evaluator(q) catch return error.OutOfMemory).constant(d, args);

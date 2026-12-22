@@ -20,6 +20,7 @@
 //!   callable(def) Error!Callable
 //!   coroutine(def) Error!Coroutine
 //!   held(def) Error!List                      the types that a coroutine can hold while it is suspended
+//!   hidden(def) Error!ty.Ty                    the value of an opaque type, in its own parameters
 //!   adt(def) Error!*const Adt
 //!   trait(def) Error!*const Trait
 //!   impl(def) Error!*const Impl

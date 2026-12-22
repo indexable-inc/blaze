@@ -191,6 +191,9 @@ pub const World = struct {
     pub fn held(_: *World, _: Def) q.Error!ty.List {
         return .no_args;
     }
+    pub fn hidden(_: *World, _: Def) q.Error!ty.Ty {
+        return error.Reported;
+    }
     pub fn parent(_: *World, d: Def) ?Def {
         return if (d == id('@')) id('J') else if (d == id('=')) id('Q') else null;
     }

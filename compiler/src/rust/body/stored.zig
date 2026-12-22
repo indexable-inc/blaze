@@ -281,13 +281,56 @@ fn copy(a: A, v: anytype) A.Error!@TypeOf(v) {
     }
 }
 
+/// The checked body of `owner`, for a question that has no answer without it.
+pub fn sound(q: *Worker, owner: Def) query.Error!*const Checked.Body {
+    return switch ((try checked(q, owner)).*) {
+        .body => |*b| b,
+        .fault => |f| q.report(owner, f.code.state(), @tagName(f.code)),
+        .refused => |r| q.failed(owner, r.err),
+    };
+}
+
+/// The value of an opaque type, in the parameters of its own.
+pub fn hidden(q: *Worker, def: Def) query.Error!ty.Ty {
+    const owner = query.definer(q, def) orelse return q.fail(def, "opaque type without an owner");
+    if (q.kind(owner) != .type_alias) return (try valueOf(q, owner, def)).ty;
+    var known: ?ty.Ty = null;
+    for (q.opaqueOwners(owner)) |d| {
+        const value = try aliased(q, d, def);
+        if (known) |k| if (k != value) return q.gap(def, "an opaque type with two values");
+        known = value;
+    }
+    return known orelse q.fail(def, "opaque type without a value");
+}
+
+fn valueOf(q: *Worker, owner: Def, def: Def) query.Error!typed.Opaque {
+    for ((try sound(q, owner)).t.opaque_defs) |found| if (found.def == def) return found;
+    return q.fail(def, "opaque type without a value");
+}
+
+/// `owner` gives the value in its own parameters, and the names that it gave those of the alias say which is which.
+fn aliased(q: *Worker, owner: Def, def: Def) query.Error!ty.Ty {
+    const ts = q.db.types;
+    const found = try valueOf(q, owner, def);
+    const named = ts.items(found.args orelse return q.fail(def, "opaque type without its parameters"));
+    const given = ts.items(try q.identity(def));
+    if (named.len != given.len) return q.fail(def, "opaque type with other parameters");
+    const own = ts.items(try q.identity(owner));
+    const out = try q.a.alloc(ty.Arg, own.len);
+    defer q.a.free(out);
+    for (out, own) |*slot, param| {
+        // The body's check refused a value with a parameter that the alias does not name, so this one is not in it.
+        slot.* = if (param.sort == .region) .of(.region, .re_erased) else param;
+        if (param.sort != .region) for (named, given) |name, arg| if (name.term() == param.term()) {
+            slot.* = arg;
+        };
+    }
+    return @import("../types/fold.zig").subst(ts, found.ty, try ts.list(out)) catch |err| if (err == error.OutOfMemory) error.OutOfMemory else q.failed(def, err);
+}
+
 /// What items ask about closures: only the checked body of their owner knows it.
 pub fn closures(q: *Worker, owner: Def) query.Error![]const Closure {
-    const body = switch ((try checked(q, owner)).*) {
-        .body => |*b| b,
-        .fault => |f| return q.report(owner, f.code.state(), @tagName(f.code)),
-        .refused => |r| return q.failed(owner, r.err),
-    };
+    const body = try sound(q, owner);
     const out = try q.a.alloc(Closure, body.t.closures.len);
     for (body.t.closures, out) |cl, *slot| {
         const args = try q.a.alloc(ty.Arg, cl.captures.len);

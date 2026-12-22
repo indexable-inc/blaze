@@ -69,15 +69,15 @@ test "rust.flow coroutines are two machines over what they captured" {
     try std.testing.expectEqual(4, seen);
 }
 
+const tasks =
+    \\ #[lang="pin"] struct Pin<P>(P); #[lang="Context"] struct Cx<'a>(&'a u8); enum Poll<T>{#[lang="Ready"] Ready(T),#[lang="Pending"] Pending}
+    \\ #[lang="future_trait"] trait Future{#[lang="future_output"] type Output; #[lang="poll"] fn poll(s:Pin<&mut Self>,c:&mut Cx<'_>)->Poll<Self::Output>;}
+    \\ trait Into{type Output; type IntoFuture:Future<Output=Self::Output>; #[lang="into_future"] fn into_future(self)->Self::IntoFuture;}
+    \\ impl<F:Future> Into for F{type Output=F::Output; type IntoFuture=F; fn into_future(self)->F{self}}
+    \\ #[lang="iterator"] trait Iterator{type Item;} #[lang="drop_glue"] fn glue<T:?S>(x:&mut T){}
+    \\ struct V; impl D for V{fn release(&mut self){}} async fn tick(){} fn use_<T>(x:T){} fn look<T>(x:&T){}
+;
 test "rust.flow coroutine bodies obey the borrow checker across suspensions" {
-    const tasks =
-        \\ #[lang="pin"] struct Pin<P>(P); #[lang="Context"] struct Cx<'a>(&'a u8); enum Poll<T>{#[lang="Ready"] Ready(T),#[lang="Pending"] Pending}
-        \\ #[lang="future_trait"] trait Future{#[lang="future_output"] type Output; #[lang="poll"] fn poll(s:Pin<&mut Self>,c:&mut Cx<'_>)->Poll<Self::Output>;}
-        \\ trait Into{type Output; type IntoFuture:Future<Output=Self::Output>; #[lang="into_future"] fn into_future(self)->Self::IntoFuture;}
-        \\ impl<F:Future> Into for F{type Output=F::Output; type IntoFuture=F; fn into_future(self)->F{self}}
-        \\ #[lang="iterator"] trait Iterator{type Item;} #[lang="drop_glue"] fn glue<T:?S>(x:&mut T){}
-        \\ struct V; impl D for V{fn release(&mut self){}} async fn tick(){} fn use_<T>(x:T){} fn look<T>(x:&T){}
-    ;
     // What rustc 1.102 says of each, in edition 2024.
     const rows = .{
         .{ "async fn f(x:&mut u8,d:V)->u8 {let r=&mut *x; tick().await; *r=1; *r}", 0 },
@@ -110,4 +110,62 @@ test "rust.flow coroutine bodies obey the borrow checker across suspensions" {
     var cases: [rows.len]struct { []const u8, u16 } = undefined;
     inline for (rows, &cases) |row, *case| case.* = .{ row[0] ++ tasks, row[1] };
     try @import("../flow.zig").sources(false, cases);
+}
+
+test "rust.flow coroutine is Send when what it holds across a suspension is" {
+    const kinds =
+        \\ #[lang="sync"] unsafe auto trait Sync{} unsafe auto trait Send{} unsafe impl<T:Sync+?S> Send for &T{}
+        \\ struct N(u8); impl !Send for N{} struct L(u8); impl !Sync for L{} fn send<T:Send>(x:T){}
+        \\ async fn holds(){let n=N(1); tick().await; use_(n)} async fn plain(d:V){tick().await;}
+        \\ struct Z(N); impl D for Z{fn release(&mut self){}} enum R<A,B>{O(A),E(B)} fn two<A,B>(a:A,b:B)->R<A,B>{R::O(a)}
+        \\ fn get()->impl Future<Output=R<V,Z>>+Send {async {tick().await; two(V,Z(N(1)))}}
+    ;
+    // What rustc 1.102 says of each, in edition 2024.
+    const rows = .{
+        .{ "fn f(d:V) {send(async move {tick().await; use_(d)})}", 0 },
+        .{ "fn f(d:V) {send(async {let n=N(1); tick().await; look(&n)})}", 277 },
+        .{ "fn f(d:V) {send(async {let n=N(1); look(&n); tick().await;})}", 277 },
+        .{ "fn f(d:V) {send(async {{let n=N(1); look(&n);} tick().await;})}", 0 },
+        .{ "fn f(d:V) {send(async {let n=N(1); use_(n); tick().await;})}", 0 },
+        .{ "fn f(d:V) {send(async {let n=N(1); look(&n); use_(n); tick().await;})}", 277 },
+        .{ "fn f(n:N) {send(async move {let m=n; use_(m); tick().await;})}", 277 },
+        .{ "fn f(n:N) {send(async move {tick().await;})}", 0 },
+        .{ "fn f(n:N) {send(async move {tick().await; look(&n)})}", 277 },
+        .{ "fn f(n:L) {send(async {tick().await; look(&n)})}", 277 },
+        .{ "fn f(n:L) {send(async move {tick().await; use_(n)})}", 0 },
+        .{ "fn f(n:L) {send(async move {let r=&n; tick().await; look(r)})}", 277 },
+        .{ "fn f(d:V) {send(plain(d))}", 0 },
+        .{ "fn f(d:V) {send(async {plain(d).await; holds().await})}", 277 },
+        .{ "fn f(d:V) {let e=async {tick().await; look(&d)}; let g=async {e.await}; send(g)}", 0 },
+        .{ "fn f<T>(x:T) {send(async move {tick().await; use_(x)})}", 277 },
+        .{ "fn f<T:Send>(x:T) {send(async move {tick().await; use_(x)})}", 0 },
+        .{ "fn f<T:Send>(x:&T) {send(async move {tick().await; look(x)})}", 277 },
+        .{ "fn f<T:Send+Sync>(x:&T) {send(async move {tick().await; look(x)})}", 0 },
+        .{ "fn f(d:V)->impl Future<Output=()>+Send {async move {let n=N(1); tick().await; use_(d)}}", 0 },
+        .{ "fn f(d:V)->impl Future<Output=()>+Send {async move {N(1); tick().await; use_(d)}}", 0 },
+        .{ "fn f(d:V) {send(async {match N(1) {N(x)=>{tick().await; use_(x)}}})}", 0 },
+        .{ "fn f(d:V) {send(async {let x=N(1).0; tick().await; use_(x)})}", 0 },
+        .{ "fn f(d:V) {send(gen move {let n=N(1); yield 1u8; use_(n)})}", 277 },
+        .{ "fn f(d:V) {send(gen move {{let n=N(1); look(&n);} yield 1u8;})}", 0 },
+        .{ "fn f(d:V) {send(async {let n; if true {n=N(1); use_(n)} else {tick().await}; tick().await;})}", 0 },
+        .{ "fn f(c:bool) {send(async move {let n=N(1); if c {use_(n)}; tick().await;})}", 0 },
+        .{ "fn f(d:V) {let c=|| async {let n=N(1); tick().await; look(&n)}; send(c())}", 277 },
+        .{ "fn f(d:V) {send(async {loop {let n=N(1); if false {break} look(&n)} tick().await})}", 0 },
+        .{ "fn f(d:V) {send(async {let a=match two(1u8,N(1)) {R::O(v)=>v, R::E(e)=>return use_(e)}; tick().await; use_(a)})}", 0 },
+        .{ "fn f(d:V) {send(async {let a=match two(V,Z(N(1))) {R::O(v)=>v, R::E(e)=>return use_(e)}; tick().await; use_(a)})}", 0 },
+        .{ "fn f(d:V) {send(async {let a=match two(V,Z(N(1))) {R::O(v)=>v, R::E(e)=>return look(&e)}; tick().await; use_(a)})}", 0 },
+        .{ "fn f(d:V) {send(async {match two(V,Z(N(1))) {R::O(v)=>{tick().await; use_(v)}, R::E(e)=>use_(e)}})}", 277 },
+        .{ "fn f(d:V) {send(async {match &two(V,Z(N(1))) {R::O(v)=>{tick().await; use_(v)}, R::E(e)=>use_(e)}})}", 277 },
+        .{ "fn f(d:V) {send(async {let a=match get().await {R::O(v)=>v, R::E(e)=>return use_(e)}; tick().await; use_(a)})}", 0 },
+        .{ "fn f(d:V) {send(async {let a=get().await; use_(a); tick().await;})}", 0 },
+        .{ "fn f(d:V) {send(async {get().await; tick().await;})}", 0 },
+        .{ "fn f(d:V) {send(async {let a=match get().await {R::O(v)=>v, R::E(e)=>return look(&e)}; tick().await; use_(a)})}", 0 },
+        .{ "fn f(d:V) {send(async {match get().await {R::O(v)=>tick().await, R::E(e)=>use_(e)}})}", 277 },
+        .{ "fn f(d:V) {send(async {let a=W(V); tick().await; use_(a)})} trait Al{} impl Al for V{} struct W<A:Al>(A); unsafe impl<A:Al+Send> Send for W<A>{}", 0 },
+    };
+    var cases: [rows.len]struct { []const u8, u16 } = undefined;
+    inline for (rows, &cases) |row, *case| case.* = .{ row[0] ++ tasks ++ kinds, row[1] };
+    try @import("../flow.zig").sources(false, cases);
+    // Another body's coroutine is known when this one is checked.
+    try @import("../flow.zig").sources(false, [_]struct { void, []const u8, u16 }{.{ {}, "fn f(d:V) {send(holds())}" ++ tasks ++ kinds, 277 }});
 }

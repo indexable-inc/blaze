@@ -86,7 +86,7 @@ const Visit = struct {
                 };
                 try inner.optional(a, stack, x.tail);
             },
-            .task_context => {},
+            .task_context, .suspend_ => {},
             .pin_mut => |e| try v.push(a, stack, e),
             .borrow => |x| try stack.append(a, .{ .e = x.value, .grant = v.grant, .use = if (x.raw) .raw_address else .read }),
             .assign => |x| {
@@ -317,7 +317,7 @@ fn constness(c: anytype, t: *const typed.Typed, const_body: bool) !?Fault {
                     return .{ .code = .thread_local_in_constant, .origin = b.expr_origins[i] };
             },
             .format => |x| if (x.args.len != 0) return error.ConstFormatting,
-            .pin_mut, .task_context, .asm_, .yield_, .become_ => return error.ConstOperation,
+            .pin_mut, .task_context, .asm_, .yield_, .suspend_, .become_ => return error.ConstOperation,
             .cast => |x| {
                 const source = ts.tag(adjusted(t, x.value));
                 if ((source == .ptr or source == .fn_ptr) and ts.tag(t.expr_ty[i]) == .prim)

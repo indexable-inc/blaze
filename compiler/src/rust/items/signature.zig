@@ -229,15 +229,47 @@ pub fn coroutine(q: anytype, d: Def) Error!query.Coroutine {
     return (try closure(q, d)).coroutine orelse q.fail(d, "not a coroutine");
 }
 
+/// What a coroutine can hold while it is suspended, or why its graph could not be made.
+pub const Held = struct {
+    def: Def,
+    types: union(enum) { known: ty.List, refused: struct { state: @import("../state.zig").State, reason: []const u8 } },
+    pub fn before(_: void, l: Held, r: Held) bool {
+        return l.def.raw() < r.def.raw();
+    }
+};
+
+pub fn suspended(q: anytype, owner: Def) Error![]const Held {
+    const above = q.db.above orelse return q.fail(owner, "body source unavailable");
+    return above.held(q, owner);
+}
+
 pub fn held(q: anytype, d: Def) Error!ty.List {
-    return q.gap(d, "coroutine state requires body inference");
+    const found = try record(q, d, try q.suspended(try maker(q, d)));
+    return switch (found.types) {
+        .known => |list| list,
+        .refused => |r| q.report(d, r.state, r.reason),
+    };
+}
+
+/// The value of an opaque type, in the parameters of its own. The body that defines it is checked for this.
+pub fn hidden(q: anytype, d: Def) Error!ty.Ty {
+    const above = q.db.above orelse return q.fail(d, "body source unavailable");
+    return above.hidden(q, d);
 }
 
 /// The record of a closure, or of the coroutine that an `async fn` makes, which is known by that function.
 fn closure(q: anytype, d: Def) Error!Closure {
+    return record(q, d, try q.closures(try maker(q, d)));
+}
+
+/// Whose body makes the closure.
+fn maker(q: anytype, d: Def) Error!Def {
     var owner = d;
     while (q.kind(owner) == .closure) owner = q.parent(owner) orelse return q.fail(d, "closure owner");
-    const list = try q.closures(owner);
+    return owner;
+}
+
+fn record(q: anytype, d: Def, list: anytype) Error!@typeInfo(@TypeOf(list)).pointer.child {
     var lo: usize = 0;
     var hi = list.len;
     while (lo < hi) {

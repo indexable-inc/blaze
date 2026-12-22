@@ -31,6 +31,13 @@ pub fn family(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: 
     const out = try members(a, ts, q, cache, h, t, declared, edition, checks, children, part, if (t.outlives.len == 0 or part == .instance) null else &paid);
     if (out == .fault or part == .instance) return out;
     for (t.outlives) |o| {
+        if (try stalled(ts, q, o.need)) |goal| {
+            switch (try sends(a, ts, q, cache, h.owner, t, goal)) {
+                .yes => continue,
+                .no => return .{ .fault = .{ .code = .bound, .origin = h.expr_origins[@backingInt(o.at)] } },
+                .ambiguous, .overflow => return error.GapCoroutineTrait,
+            }
+        }
         if (paid.contains(.{ .def = o.def, .need = o.need, .args = o.args })) continue;
         // An instance of a body can leave projections that the constraints resolve.
         const types = @import("../types/mod.zig");
@@ -50,18 +57,82 @@ pub fn family(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: 
     }
     return out;
 }
+/// Whether a coroutine of this body has an auto trait, which its body check could not know.
+fn stalled(ts: ty.Types, q: anytype, need: @import("../types/outlives.zig").Need) !?ty.Term {
+    if (need != .goal or ts.tag(need.goal) != .is_trait) return null;
+    const goal = ts.get(need.goal).is_trait;
+    if (ts.tag(ts.items(goal.args)[0].term()) != .coroutine) return null;
+    return if (q.kind(goal.trait) == .trait and (try q.trait(goal.trait)).flags.auto) need.goal else null;
+}
+fn sends(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, owner: ids.Def, t: *const typed.Typed, goal: ty.Term) !@import("../types/solve/root.zig").Status {
+    if (comptime @TypeOf(q) == @TypeOf(null)) return .ambiguous;
+    const types = @import("../types/mod.zig");
+    var table = types.infer.Table.init(a, ts);
+    table.erased = true;
+    var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, cache, .no_args);
+    if (t.args == ty.List.no_args) {
+        var ignored: @import("build/facts.zig").Facts = .{};
+        solver.env = try @import("build/facts.zig").copyBounds(&ignored, a, ts, q, owner);
+    }
+    const status = (try solver.prove(goal)).status;
+    // Nobody has shown which lifetimes the values have, so an impl for some of them does not count.
+    if (status == .yes) {
+        const k = ts.get(goal).is_trait;
+        var known: IdMap(ty.Term, bool) = .empty;
+        var budget: u32 = 1 << 16;
+        const auto: @import("check/auto.zig").Auto(@TypeOf(q)) = .{ .a = a, .ts = ts, .q = q, .table = &table, .cache = cache, .env = solver.env, .known = &known, .budget = &budget };
+        if (!try auto.holds(k.trait, ts.items(k.args)[0].term(), 0)) return error.GapOutlives;
+    }
+    return status;
+}
+const Child = struct { record: *const typed.Closure, ty: ty.Ty, value: hir.Expr, expr: usize, depth: usize, out: anyerror!Made = error.GapClosureOrder };
+/// The closures and coroutines of a body in the order of the source.
+fn nested(a: std.mem.Allocator, q: anytype, h: *const hir.Body, t: *const typed.Typed, facts: @import("build/facts.zig").Facts, task: ?*const typed.Closure, output: ty.Ty) ![]Child {
+    var inner: std.ArrayList(Child) = .empty;
+    if (task) |record| try inner.append(a, .{ .record = record, .ty = output, .value = h.value, .expr = 0, .depth = 0 });
+    for (h.exprs, 0..) |node, i| if (node == .closure) {
+        var depth: usize = 0;
+        var up = node.closure.def;
+        while (up != h.owner) : (depth += 1) up = q.parent(up) orelse return error.GapClosureInfo;
+        const record = &t.closures[facts.closures.get(node.closure.def) orelse return error.GapClosureInfo];
+        try inner.append(a, .{ .record = record, .ty = t.expr_ty[i], .value = node.closure.body, .expr = i, .depth = depth });
+    };
+    return inner.items;
+}
+/// An `async fn` makes the coroutine that runs its body, and nothing else.
+fn taskOf(h: *const hir.Body, t: *const typed.Typed) ?*const typed.Closure {
+    return if (t.closures.len != 0 and t.closures[0].def == h.owner) &t.closures[0] else null;
+}
+pub const Suspended = struct { record: *const typed.Closure, body: anyerror!g.Body };
+/// The graph of each coroutine in a checked body, before any check of its own.
+pub fn suspended(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.Body, t: *const typed.Typed, edition: ids.Edition) ![]const Suspended {
+    var cache: Cache = .{};
+    var walk = try Reveal.of(a, ts, t);
+    const task = taskOf(h, t);
+    // Only a coroutine's own type and result matter to its graph.
+    const output = if (task != null) for (t.opaque_defs) |x| {
+        if (ts.tag(x.ty) == .coroutine and ts.get(x.ty).coroutine.def == h.owner) break try walk.erased(x.ty);
+    } else return error.GapClosureInfo else ty.Ty.unit;
+    var facts = try @import("build/facts.zig").collect(a, ts, q, &cache, h, t, output);
+    facts.part = .proof;
+    var out: std.ArrayList(Suspended) = .empty;
+    for (try nested(a, q, h, t, facts, task, output)) |c| if (c.record.coroutine != null) {
+        var own = facts;
+        const made = body: {
+            const result = walk.erased(c.record.return_ty) catch |err| break :body err;
+            break :body future.body(a, ts, q, h, t, c.record, c.ty, result, c.value, edition, false, &own);
+        };
+        _ = made catch |err| if (err == error.OutOfMemory) return error.OutOfMemory;
+        try out.append(a, .{ .record = c.record, .body = made });
+    };
+    return out.items;
+}
 fn members(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: *const hir.Body, t: *const typed.Typed, declared: ty.Ty, edition: ids.Edition, checks: bool, children: ?*std.ArrayList(g.Body), part: Part, paid: ?*Paid) !Result {
     // Evaluation never runs a closure, so what a constant checks is no concern of the closures in it.
     const inside = safe.proves(q, h.owner, edition);
     const overflow = checks or inside;
-    // An `async fn` makes the coroutine that runs its body, and nothing else.
-    const task: ?*const typed.Closure = if (t.closures.len != 0 and t.closures[0].def == h.owner) &t.closures[0] else null;
-    var walk: Reveal = .{ .a = a, .ts = ts };
-    for (t.opaque_defs) |def| {
-        const entry = try walk.defs.getOrPut(a, def.def);
-        if (entry.found_existing) return error.GapOpaqueInstantiation;
-        entry.value_ptr.* = def.ty;
-    }
+    const task = taskOf(h, t);
+    var walk = try Reveal.of(a, ts, t);
     const output = try walk.erased(declared);
     var facts = try @import("build/facts.zig").collect(a, ts, q, cache, h, t, output);
     facts.paid = paid;
@@ -76,26 +147,17 @@ fn members(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: *co
     // first. The outer one still speaks first.
     var needs: @import("check/constrain.zig").Needs = .empty;
     facts.needs = &needs;
-    const Child = struct { record: *const typed.Closure, ty: ty.Ty, value: hir.Expr, expr: usize, depth: usize, out: anyerror!Made = error.GapClosureOrder };
-    var inner: std.ArrayList(Child) = .empty;
-    for (h.exprs, 0..) |node, i| if (node == .closure) {
-        var depth: usize = 0;
-        var up = node.closure.def;
-        while (up != h.owner) : (depth += 1) up = q.parent(up) orelse return error.GapClosureInfo;
-        const record = &t.closures[facts.closures.get(node.closure.def) orelse return error.GapClosureInfo];
-        try inner.append(a, .{ .record = record, .ty = t.expr_ty[i], .value = node.closure.body, .expr = i, .depth = depth });
-    };
-    if (task) |record| try inner.insert(a, 0, .{ .record = record, .ty = output, .value = h.value, .expr = 0, .depth = 0 });
-    for (inner.items) |c| try needs.put(a, c.record.def, &.{});
-    const order = try a.alloc(u32, inner.items.len);
+    const inner = try nested(a, q, h, t, facts, task, output);
+    for (inner) |c| try needs.put(a, c.record.def, &.{});
+    const order = try a.alloc(u32, inner.len);
     for (order, 0..) |*slot, i| slot.* = @intCast(i);
-    std.mem.sort(u32, order, inner.items, struct {
+    std.mem.sort(u32, order, @as([]const Child, inner), struct {
         fn deeper(items: []const Child, x: u32, y: u32) bool {
             return items[x].depth > items[y].depth;
         }
     }.deeper);
     for (order) |i| {
-        const c = &inner.items[i];
+        const c = &inner[i];
         c.out = child: {
             const result = if (c.record.coroutine == null) ty.Ty.unit else walk.erased(c.record.return_ty) catch |err| break :child err;
             break :child closure(a, ts, q, h, t, c.*, result, edition, inside, facts);
@@ -104,7 +166,7 @@ fn members(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: *co
     }
     const parent = try finish(a, ts, &proved, q, facts);
     if (parent == .fault) return parent;
-    for (inner.items) |c| switch (try c.out) {
+    for (inner) |c| switch (try c.out) {
         .fault => |f| return .{ .fault = f },
         .bodies => |bodies| if (children) |list| try list.appendSlice(a, bodies),
     };
@@ -185,6 +247,16 @@ const Reveal = struct {
     defs: IdMap(ids.Def, ty.Ty) = .empty,
     cache: IdMap(ty.Ty, ty.Ty) = .empty,
     depth: usize = 0,
+
+    fn of(a: std.mem.Allocator, ts: ty.Types, t: *const typed.Typed) !Reveal {
+        var walk: Reveal = .{ .a = a, .ts = ts };
+        for (t.opaque_defs) |def| {
+            const entry = try walk.defs.getOrPut(a, def.def);
+            if (entry.found_existing) return error.GapOpaqueInstantiation;
+            entry.value_ptr.* = def.ty;
+        }
+        return walk;
+    }
 
     /// A signature can still name its own binder.
     fn erased(w: *Reveal, t: ty.Ty) !ty.Ty {

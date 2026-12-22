@@ -294,6 +294,12 @@ fn structural(s: anytype, req: Requirement, k: ty.Kind) anyerror!?Result {
             return try all(s, req, try s.asCompared(try fold.subst(s.ts, captures, c.args)));
         },
         .coroutine => |c| {
+            if (s.table.coroutines.contains(c.def)) {
+                // Its body is not checked to the end, so nobody knows yet what it holds. The proof comes with the graph.
+                s.closure_reads +%= 1;
+                try s.table.owed.append(s.table.a, .{ .def = .none, .need = .{ .goal = try s.traitGoal(req.tr, try s.ts.list(&.{.of(.ty, try s.ts.make(k))})) }, .args = .no_args });
+                return yes;
+            }
             const fields = try s.q.held(c.def);
             return try all(s, req, try s.asCompared(try fold.subst(s.ts, fields, c.args)));
         },
@@ -301,7 +307,14 @@ fn structural(s: anytype, req: Requirement, k: ty.Kind) anyerror!?Result {
         inline .array, .slice => |a| return try req.prove(s, a.elem),
         .prim, .arbitrary_int, .fn_ptr, .fn_def, .err => return yes,
         .infer => return maybe,
-        .alias => |a| return if (a.kind == .opaque_) error.OpaqueAutoTrait else null,
+        .alias => |a| {
+            if (a.kind != .opaque_) return null;
+            // The impl that `Self` selects gives this one its value.
+            const owner = query.definer(s.q, a.def) orelse return error.GapOpaqueDefinition;
+            if (s.q.parent(owner)) |p| if (s.q.kind(p) == .trait) return null;
+            const args = try query.front(s.q, s.ts, a.def, a.args);
+            return try req.prove(s, try s.asCompared(try fold.subst(s.ts, try s.q.hidden(a.def), args)));
+        },
         .dynamic, .foreign, .param, .placeholder => return null,
         else => return error.InvalidAutoSelf,
     }

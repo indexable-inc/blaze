@@ -977,6 +977,9 @@ test "rust.body method dereferences, probes, borrows and discharges bounds" {
         pub fn coroutine(_: *Self, _: Def) query.Error!query.Coroutine {
             return error.Reported;
         }
+        pub fn hidden(_: *Self, _: Def) query.Error!T {
+            return error.Reported;
+        }
         pub fn held(_: *Self, _: Def) query.Error!T {
             return error.Reported;
         }
