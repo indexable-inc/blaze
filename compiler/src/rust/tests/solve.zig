@@ -115,7 +115,7 @@ pub fn itemsIn(edition: Edition, source: []const u8) !?[]const u8 {
     return told(run(.coherence, .{ .edition = edition }, source));
 }
 /// The same with a crate that `source` depends on.
-fn itemsFrom(dep: []const u8, source: []const u8) !?[]const u8 {
+pub fn itemsFrom(dep: []const u8, source: []const u8) !?[]const u8 {
     return told(run(.coherence, .{ .dep = dep }, source));
 }
 
@@ -639,6 +639,24 @@ test "rust.body a type that a body writes meets the bounds of what it names" {
     t.row("fn f(){let x:&(str,u8)=any();}", .unsatisfied_bound);
     t.row("fn f(){let x:&(u8,str)=any();}", null);
     try t.end();
+}
+
+test "rust.body a destructor is neither called nor named" {
+    var t: Table = .{ .after = " #[lang=\"sized\"] trait Sized{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} struct A; impl Drop for A{fn drop(&mut self){}} trait Own{fn drop(&mut self);} impl Own for u8{fn drop(&mut self){}} fn c<F>(f:F){} fn drop<T>(x:T){}" };
+    // Every verdict is rustc's.
+    inline for (.{
+        "fn f(mut a:A){a.drop()}",               "fn f(mut a:A){Drop::drop(&mut a)}", "fn f(mut a:A){<A as Drop>::drop(&mut a)}",
+        "fn f(mut a:A){A::drop(&mut a)}",        "fn f(){let g=A::drop;}",            "fn f(mut a:A){(&mut a).drop()}",
+        "fn f<T:Drop>(mut a:T){a.drop()}",       "fn f<T:Drop>(){let g=T::drop;}",    "fn f(){c(<A as Drop>::drop)}",
+        "const F:fn(&mut A)=<A as Drop>::drop;",
+    }) |row| t.row(row, .named_destructor);
+    t.row("fn f(mut a:u8){Own::drop(&mut a); a.drop()}", null);
+    t.row("fn f(a:A){drop(a)}", null);
+    try t.end();
+    var own: Table = .{ .after = " #[lang=\"sized\"] trait Sized{} struct A;" };
+    own.row("#[lang=\"drop\"] trait Drop{fn drop(&mut self){unsafe{Drop::pin(self)}} fn pin(&mut self);}", null);
+    own.row("#[lang=\"drop\"] trait Drop{fn drop(&mut self); fn pin(&mut self);} impl Drop for A{fn drop(&mut self){unsafe{Drop::pin(self)}} fn pin(&mut self){}}", .named_destructor);
+    try own.end();
 }
 
 test "rust.body a path on an open type finds the traits in scope" {

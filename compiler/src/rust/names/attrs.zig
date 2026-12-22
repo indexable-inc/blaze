@@ -39,6 +39,7 @@ pub const Asked = enum {
     rustc_coherence_is_core,
     rustc_comptime,
     rustc_const_unstable,
+    rustc_default_body_unstable,
     rustc_deprecated_safe_2024,
     rustc_do_not_const_check,
     rustc_has_incoherent_inherent_impls,

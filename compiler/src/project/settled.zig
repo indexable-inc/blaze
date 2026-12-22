@@ -238,7 +238,7 @@ test "rust.check a package is settled until a file that its check read or missed
         const dir = try std.fs.path.join(a, &.{ root, "app" });
         const o: project.Options = .{ .dir = dir, .backing = t.allocator, .goal = .targets };
         const before: project.Ready = try .of(a, &cache, null, o);
-        const uses: Uses = if (case.asked) .{ .programs = &.{.{ .id = @splat(200), .by = .{ .native = @splat(1) } }} } else .{};
+        const uses: Uses = if (case.asked) .{ .programs = &.{.{ .id = @splat(200), .by = @as([32]u8, @splat(1)) }} } else .{};
         var witness: files.Witness = .{ .a = a, .io = t.io };
         var opened = try before.open(a, null, t.io, o, &witness);
         opened.release();
