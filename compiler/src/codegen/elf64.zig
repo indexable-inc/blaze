@@ -1,6 +1,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const x86_64 = @import("x86_64.zig");
+const thread_site = @import("x86_64/module.zig").thread_site;
 const ssa = @import("../ir/ssa/mod.zig");
 
 pub const BASE_VADDR: u64 = 0x400000;
@@ -161,11 +162,14 @@ pub const LinkInput = struct {
     extern_syms: []const []const u8 = &.{},
     /// In order of `at`. An image offset counts through `code` and then `rodata`.
     data_pointers: []const DataPointer = &.{},
+    threads: ssa.Threads = .{},
+    /// The offset is the first of the site's `x86_64.thread_site` bytes, the target a thread-local's number.
+    thread_patches: []const Patch = &.{},
 };
 pub const DataPointer = @import("common.zig").DataPointer;
 const interp = "/lib64/ld-linux-x86-64.so.2\x00";
 const libs = "\x00libc.so.6\x00libpthread.so.0\x00libm.so.6\x00";
-const strings = names ++ ".data\x00.interp\x00.dynstr\x00.dynsym\x00.hash\x00.rela.dyn\x00.got\x00.dynamic\x00";
+const strings = names ++ ".data\x00.interp\x00.dynstr\x00.dynsym\x00.hash\x00.rela.dyn\x00.got\x00.dynamic\x00.tdata\x00.tbss\x00";
 const limit = std.math.maxInt(i32);
 fn aligned(n: usize) usize {
     return std.mem.alignForward(usize, n, 8);
@@ -191,7 +195,10 @@ fn shdr(b: []u8, comptime name: []const u8, t: u32, f: u64, o: usize, n: usize, 
 fn record(b: anytype, o: usize, v: []const u8) !void {
     if (@TypeOf(b) == []u8) @memcpy(b[o..][0..v.len], v) else if (!std.mem.eql(u8, b[o..][0..v.len], v)) return error.InvalidMetadata;
 }
+/// The loader copies `template` bytes, the last of the data, below each thread's pointer and clears the rest.
+const Tls = struct { template: usize, size: usize, alignment: usize };
 const Layout = struct {
+    tls: ?Tls,
     ph: u16,
     text: usize,
     ro: usize,
@@ -211,11 +218,13 @@ const Layout = struct {
     count: u16,
     n: usize,
     len: usize,
-    fn init(code: usize, r: usize, ds: usize, n: usize, sz: usize) !Layout {
+    fn init(code: usize, r: usize, ds: usize, n: usize, sz: usize, tls: ?Tls) !Layout {
         if (code == 0) return error.EmptyImage;
         if (@max(code, r, ds, n, sz) > limit) return error.ImageTooLarge;
         const d = n != 0;
-        const ph: u16 = if (d) 4 else if (ds != 0) 2 else 1;
+        // Without a loader nobody sets up the thread pointer.
+        if (tls) |t| if (!d or t.template > ds or t.template > t.size or t.size > limit - 4096) return error.UnsupportedThreadLocal;
+        const ph: u16 = if (d) 4 + @as(u16, @intFromBool(tls != null)) else if (ds != 0) 2 else 1;
         const text: usize = std.mem.alignForward(usize, 64 + 56 * ph, 16);
         const ro = text + code;
         const ip = ro + r;
@@ -229,15 +238,15 @@ const Layout = struct {
         const dyn = got + 8 * n;
         const end = if (d) dyn + 192 else data + ds;
         const sh = aligned(end + strings.len);
-        const count: u16 = if (d) 12 else 5;
+        const count: u16 = if (tls != null) 14 else if (d) 12 else 5;
         const len = sh + 64 * count + 4;
         if (len > limit) return error.ImageTooLarge;
-        return .{ .ph = ph, .text = text, .ro = ro, .ip = ip, .str = str, .sz = sz, .sym = sym, .hash = hash, .rela = rela, .rx = rx, .data = data, .ds = ds, .got = got, .dyn = dyn, .end = end, .sh = sh, .count = count, .n = n, .len = len };
+        return .{ .tls = tls, .ph = ph, .text = text, .ro = ro, .ip = ip, .str = str, .sz = sz, .sym = sym, .hash = hash, .rela = rela, .rx = rx, .data = data, .ds = ds, .got = got, .dyn = dyn, .end = end, .sh = sh, .count = count, .n = n, .len = len };
     }
 };
 // Generate or compare the same canonical headers and loader records.
 fn metadata(b: anytype, l: Layout, entry: usize) !void {
-    var h = std.mem.zeroes([288]u8);
+    var h = std.mem.zeroes([352]u8);
     @memcpy(h[0..16], ident);
     put(u16, &h, 16, ET_EXEC);
     put(u16, &h, 18, EM_X86_64);
@@ -256,11 +265,17 @@ fn metadata(b: anytype, l: Layout, entry: usize) !void {
     program(h[load..], PT_LOAD, 5, 0, l.rx, 4096);
     if (l.ph > 1) program(h[load + 56 ..], PT_LOAD, 6, l.data, l.end - l.data, 4096);
     if (l.n != 0) program(h[232..], 2, 6, l.dyn, 192, 8);
+    const template = if (l.tls) |t| t.template else 0;
+    const tdata = l.data + l.ds - template;
+    if (l.tls) |t| {
+        program(h[288..], 7, PF_R, tdata, template, t.alignment);
+        put(u64, &h, 288 + 40, t.size);
+    }
     try record(b, 0, h[0..l.text]);
-    var s = std.mem.zeroes([768]u8);
+    var s = std.mem.zeroes([896]u8);
     shdr(s[64..], ".text", 1, 6, l.text, l.ro - l.text, 16, 0, 0, 0);
     shdr(s[128..], ".rodata", 1, 2, l.ro, l.ip - l.ro, 1, 0, 0, 0);
-    shdr(s[192..], ".data", 1, 3, l.data, l.ds, 1, 0, 0, 0);
+    shdr(s[192..], ".data", 1, 3, l.data, l.ds - template, 1, 0, 0, 0);
     shdr(s[64 * (l.count - 1) ..], ".shstrtab", 3, 0, l.end, strings.len, 1, 0, 0, 0);
     if (l.n != 0) {
         shdr(s[256..], ".interp", 1, 2, l.ip, interp.len, 1, 0, 0, 0);
@@ -270,6 +285,10 @@ fn metadata(b: anytype, l: Layout, entry: usize) !void {
         shdr(s[512..], ".rela.dyn", 4, 2, l.rela, 24 * l.n, 8, 24, 6, 9);
         shdr(s[576..], ".got", 1, 3, l.got, 8 * l.n, 8, 8, 0, 0);
         shdr(s[640..], ".dynamic", 6, 3, l.dyn, 192, 8, 16, 5, 0);
+        if (l.tls) |t| {
+            shdr(s[704..], ".tdata", 1, 0x403, tdata, template, t.alignment, 0, 0, 0);
+            shdr(s[768..], ".tbss", 8, 0x403, l.data + l.ds, t.size - template, 8, 0, 0, 0);
+        }
         try dynamic(b, l);
     }
     try record(b, l.end, strings);
@@ -337,7 +356,11 @@ pub fn emitLinkedExecutable(a: Allocator, input: LinkInput) ![]u8 {
         if ((try @import("../ir/ssa/mod.zig").Import.parse(name)).library != null) return error.UnsupportedLibrary;
         sz += name.len + 1;
     }
-    const l = try Layout.init(input.code.len, input.rodata.len, input.globals.len, input.extern_syms.len, sz);
+    const l = try Layout.init(input.code.len, input.rodata.len, input.globals.len, input.extern_syms.len, sz, if (input.threads.offsets.len == 0) null else .{
+        .template = try input.threads.template(input.globals.len),
+        .size = input.threads.size,
+        .alignment = input.threads.alignment,
+    });
     const b = try a.alloc(u8, l.len);
     errdefer a.free(b);
     @memset(b, 0);
@@ -357,6 +380,17 @@ pub fn emitLinkedExecutable(a: Allocator, input: LinkInput) ![]u8 {
             put(i32, b, o, @intCast(target - (o + 4)));
         }
     }
+    for (input.thread_patches) |p| {
+        const offset = try input.threads.offset(p.target);
+        const o = l.text + p.offset;
+        if (o + thread_site > l.ro) return error.InvalidPatch;
+        // An executable's block ends at the thread pointer, whose own word holds its address.
+        const below = std.mem.alignForward(usize, l.tls.?.size, l.tls.?.alignment) - offset;
+        const site = b[o..][0..thread_site];
+        @memcpy(site[0..12], "\x64\x48\x8b\x04\x25\x00\x00\x00\x00\x48\x8d\x80"); // mov rax, fs:0; lea rax, [rax - below]
+        put(i32, site, 12, -@as(i32, @intCast(below)));
+        @memcpy(site[16..], "\x66\x0f\x1f\x84\x00\x00\x00\x00\x00\x90"); // nop
+    }
     // The image always loads at its base, so the addresses are final.
     for (input.data_pointers) |p| {
         const base, const size, const offset = switch (p.target) {
@@ -374,11 +408,20 @@ pub fn emitLinkedExecutable(a: Allocator, input: LinkInput) ![]u8 {
 fn validateLinked(b: []const u8) !Elf64Info {
     const count = get(u16, b, 60);
     const sh = get(u64, b, 40);
-    if ((count != 5 and count != 12) or sh > b.len or b.len - sh != 64 * count + 4) return error.InvalidSections;
+    if ((count != 5 and count != 12 and count != 14) or sh > b.len or b.len - sh != 64 * count + 4) return error.InvalidSections;
     const s = b[sh..];
     const code = get(u64, s, 96);
-    const n = if (count == 12) get(u64, s, 544) / 24 else 0;
-    const l = try Layout.init(code, get(u64, s, 160), get(u64, s, 224), n, if (count == 12) get(u64, s, 352) else 0);
+    const n = if (count != 5) get(u64, s, 544) / 24 else 0;
+    var data = get(u64, s, 224);
+    var tls: ?Tls = null;
+    if (count == 14) {
+        const template = get(u64, s, 736);
+        const zeros = get(u64, s, 800);
+        if (@max(data, template, zeros) > limit) return error.InvalidSections;
+        data += template;
+        tls = .{ .template = template, .size = template + zeros, .alignment = get(u64, s, 752) };
+    }
+    const l = try Layout.init(code, get(u64, s, 160), data, n, if (count != 5) get(u64, s, 352) else 0, tls);
     const entry = get(u64, b, 24);
     if (l.len != b.len or entry < BASE_VADDR + l.text or entry >= BASE_VADDR + l.ro) return error.InvalidHeader;
     try metadata(b, l, entry - BASE_VADDR - l.text);
@@ -545,7 +588,7 @@ test "rust.code ELF allocated sections cover executable and dynamic loader paylo
         .{ .bytes = try emitLinkedExecutable(a, .{ .code = code, .rodata = "msg", .globals = "data", .extern_syms = &.{"exit"} }), .allocated = ".text .rodata .data .interp .dynstr .dynsym .hash .rela.dyn .got .dynamic" },
     };
     for (rows) |row| try expectAllocated(row.bytes, row.allocated);
-    try compiled.global_patches.append(a, .{ .word_idx = 0, .offset = 0, .rd = 0 });
+    try compiled.global_patches.append(a, .{ .word_idx = 0, .target = .{ .global = 0 }, .rd = 0 });
     try std.testing.expectError(error.UnresolvedGlobal, emitExecutable(a, &compiled, 0));
     compiled.global_patches.clearRetainingCapacity();
     try compiled.extern_patches.append(a, .{ .word_idx = 0, .sym_id = 0, .rd = 0 });
@@ -581,6 +624,89 @@ test "rust.code Linux x86 entry passes the compiled return value to exit_group" 
             defer jit.deinit();
             const run = try jit.getFn(*const fn () callconv(.c) i32, 0);
             try std.testing.expectEqual(row[1], run());
+        }
+    }
+}
+
+test "linked ELF and PE thread locals" {
+    const a = std.testing.allocator;
+    const pe = @import("pe_coff.zig");
+    var m: ssa.Module = .{};
+    defer m.deinit(a);
+    const shared = try m.addGlobal(a, &@as([16]u8, @splat(9)), 8);
+    try m.placeThreads(a, &.{
+        .{ .bytes = &@as([40]u8, @splat(0)), .alignment = 64 },
+        .{ .bytes = &@as([16]u8, @splat(0)), .alignment = 8, .linked = true },
+        .{ .bytes = "\x07", .alignment = 1 },
+    });
+    const block = m.threads;
+    try std.testing.expectEqualSlices(u32, &.{ 64, 0, 16 }, block.offsets);
+    try m.addDataPointer(a, .{ .at = shared, .target = .{ .global = shared + 8 } });
+    try m.addDataPointer(a, .{ .at = block.at + 8, .target = .{ .global = shared } });
+    for ([_]x86_64.CodegenMode{ .native, .native_win64 }) |mode| {
+        var b = try ssa.SsaBuilder.init(a, "main", &.{}, .u64);
+        defer b.deinit();
+        b.switchToBlock(try b.createBlock());
+        try b.ret(try b.add(try b.load64(try b.threadAddr(0), 0), try b.load64(try b.threadAddr(2), 0)));
+        var one: ssa.Module = .{};
+        defer one.deinit(a);
+        _ = try one.addFunction(a, try b.finish());
+        var c = try x86_64.compileModule(a, &one, mode);
+        defer c.deinit(a);
+        const pointers = try a.alloc(DataPointer, m.data_pointers.items.len);
+        defer a.free(pointers);
+        for (pointers, m.data_pointers.items) |*to, p| to.* = .{ .at = p.at, .target = .{ .global = p.target.global } };
+        var patches: [2]Patch = undefined;
+        try std.testing.expectEqual(2, c.global_patches.items.len);
+        for (&patches, c.global_patches.items) |*to, p| to.* = .{ .offset = p.word_idx, .target = p.target.thread };
+        var input: LinkInput = .{ .code = c.asBytes(), .globals = m.globals.items, .data_pointers = pointers, .threads = block, .thread_patches = &patches, .extern_syms = &.{"exit"} };
+        const image_bytes = if (mode == .native) try emitLinkedExecutable(a, input) else try pe.emitLinkedPe(a, input);
+        defer a.free(image_bytes);
+        if (mode == .native) {
+            const info = try validateElf64(image_bytes);
+            try std.testing.expectEqual(5, info.phnum);
+            const h = image_bytes[288..];
+            for ([_]u64{ 4096 + block.at, 24, 104, 64 }, [_]usize{ 8, 32, 40, 48 }) |want, at| try std.testing.expectEqual(want, get(u64, h, at));
+            try std.testing.expectEqual(7, get(u32, h, 0));
+            try std.testing.expectEqual(BASE_VADDR + 4096 + shared, get(u64, image_bytes, 4096 + block.at + 8));
+            // The block of 104 bytes ends 128 below the thread pointer's own word, for the alignment.
+            for (patches, [_]i32{ 64 - 128, 16 - 128 }) |p, below| {
+                const site = image_bytes[info.text_offset + p.offset ..];
+                try std.testing.expectEqualStrings("\x64\x48\x8b\x04\x25\x00\x00\x00\x00\x48\x8d\x80", site[0..12]);
+                try std.testing.expectEqual(below, @as(i32, @bitCast(get(u32, site, 12))));
+            }
+            input.extern_syms = &.{};
+            try std.testing.expectError(error.UnsupportedThreadLocal, emitLinkedExecutable(a, input));
+            input.extern_syms = &.{"exit"};
+        } else {
+            const info = try pe.verifyPe32Plus(image_bytes);
+            const optional = pe.PE_HEADER_OFFSET + 24;
+            const data = get(u32, image_bytes, optional + 240 + 100);
+            const rva = get(u32, image_bytes, optional + 184);
+            try std.testing.expectEqual(info.data_rva + block.at, rva);
+            const directory = image_bytes[data + block.at ..];
+            const start_at = pe.DEFAULT_IMAGE_BASE + rva + 64;
+            for ([_]u64{ start_at, start_at + 104, pe.DEFAULT_IMAGE_BASE + rva + 40, 0, 7 << 52 }, 0..) |want, k| try std.testing.expectEqual(want, get(u64, directory, 8 * k));
+            try std.testing.expectEqual(pe.DEFAULT_IMAGE_BASE + info.data_rva + shared, get(u64, directory, 64 + 8));
+            try std.testing.expectEqual(7, directory[64 + 16]);
+            const text = get(u32, image_bytes, optional + 240 + 20);
+            for (patches, [_]u32{ 64, 16 }) |p, offset| {
+                const site = image_bytes[text + p.offset ..];
+                try std.testing.expectEqual(rva + 40, info.text_rva + p.offset + 15 + get(u32, site, 11));
+                try std.testing.expectEqual(offset, get(u32, site, 22));
+            }
+            for ([_]usize{ optional + 184, data + block.at, data + block.at + 16, data + block.at + 24, data + block.at + 38 }) |at| {
+                image_bytes[at] ^= 8;
+                defer image_bytes[at] ^= 8;
+                if (pe.verifyPe32Plus(image_bytes)) |_| return error.AcceptedCorruption else |_| {}
+            }
+        }
+        for ([_]struct { Patch, anyerror }{
+            .{ .{ .offset = 0, .target = 3 }, error.InvalidThreadLocal },
+            .{ .{ .offset = @intCast(c.asBytes().len - 25), .target = 0 }, error.InvalidPatch },
+        }) |wrong| {
+            input.thread_patches = &.{wrong[0]};
+            try std.testing.expectError(wrong[1], if (mode == .native) emitLinkedExecutable(a, input) else pe.emitLinkedPe(a, input));
         }
     }
 }

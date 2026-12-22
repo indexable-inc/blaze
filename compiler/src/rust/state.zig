@@ -380,7 +380,6 @@ pub const Gap = error{
     GapTerminator,
     GapTestSignature,
     GapThreadLocal,
-    GapThreadStorage,
     GapThreeWayComparison,
     GapTraitOpaque,
     GapTupleConstantProjection,

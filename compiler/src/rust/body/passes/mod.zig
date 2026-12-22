@@ -311,6 +311,11 @@ fn constness(c: anytype, t: *const typed.Typed, const_body: bool) !?Fault {
         };
         switch (n) {
             .closure => {},
+            .path => if (comptime @hasDecl(@TypeOf(q.*), "attrs")) {
+                const r = t.resolution[i];
+                if (r == .item and q.kind(r.item.def) == .static and @import("../../items/data.zig").hasAttribute(q, r.item.def, "thread_local"))
+                    return .{ .code = .thread_local_in_constant, .origin = b.expr_origins[i] };
+            },
             .format => |x| if (x.args.len != 0) return error.ConstFormatting,
             .pin_mut, .task_context, .asm_, .yield_, .become_ => return error.ConstOperation,
             .cast => |x| {

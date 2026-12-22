@@ -502,9 +502,8 @@ pub const Walk = struct {
             .param_self => |p| {
                 if (p.by_ref == .yes) try w.lifetime(p.lifetime.unwrap());
                 try w.visit(p.ty);
-                var k = w.key(t.token(n), .local);
-                k.name = try w.c.symbols.intern("self");
-                try w.push(k, .{ .local = w.at });
+                // A macro may take the word `self` from its caller and write the `&` itself.
+                try w.push(w.key(p.name, .local), .{ .local = w.at });
             },
             .path => try w.path(n, .types),
             .segment => |p| try w.visit(p.args),

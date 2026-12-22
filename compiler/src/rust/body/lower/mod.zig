@@ -426,8 +426,17 @@ fn Builder(comptime Names: type) type {
             if (x.label != .none) try b.labels.put(b.a, b.placeOf(i), id);
             const mark = b.pending_stmts.items.len;
             defer b.pending_stmts.shrinkRetainingCapacity(mark);
+            var closed = false;
+            try b.splice(x.stmts, &b.pending_stmts, &closed, false);
+            // What follows the last expression may be a macro that expands to nothing.
             var tail: h.Opt(E) = .none;
-            try b.splice(x.stmts, &b.pending_stmts, &tail, true, false);
+            if (!closed and b.pending_stmts.items.len != mark) switch (b.pending_stmts.items[b.pending_stmts.items.len - 1]) {
+                .expr => |s| if (!s.semi) {
+                    tail = .of(s.value);
+                    _ = b.pending_stmts.pop();
+                },
+                .let, .item => {},
+            };
             const list = b.pending_stmts.items[mark..];
             const start = try reserve(h.Stmt, b.a, &b.stmts, @intCast(list.len));
             @memcpy(b.stmts.items[start..], list);
@@ -436,16 +445,21 @@ fn Builder(comptime Names: type) type {
         }
         // The expansion's braces are a parser container, not a lexical scope.
         // In particular let bindings must remain visible to later statements.
-        fn splice(b: *B, range: t.List, list: *List(h.Stmt), tail: *h.Opt(E), can_tail: bool, terminated: bool) Error!void {
+        // `closed` says whether a lone semicolon ended the statements so far.
+        fn splice(b: *B, range: t.List, list: *List(h.Stmt), closed: *bool, terminated: bool) Error!void {
             if (b.depth >= 256) return error.BodyDepth;
             b.depth += 1;
             defer b.depth -= 1;
             const tr = b.tree();
             const stmts = try b.active(range);
+            if (stmts.len == 0 and terminated) closed.* = true;
             for (stmts, 0..) |n, j| {
                 const last = j + 1 == stmts.len;
                 const stmt: h.Stmt = switch (tr.get(n)) {
-                    .stmt_empty => continue,
+                    .stmt_empty => {
+                        closed.* = true;
+                        continue;
+                    },
                     .stmt_let => |s| blk: {
                         var init = try b.opt(s.init);
                         if (s.is_super == .yes) if (init.unwrap()) |v| {
@@ -461,20 +475,17 @@ fn Builder(comptime Names: type) type {
                             defer b.buffer = saved;
                             const out = try b.expand(n);
                             if (b.tree().tag(out) == .block) {
-                                try b.splice(b.tree().as(.block, out).stmts, list, tail, can_tail and last, semi);
+                                try b.splice(b.tree().as(.block, out).stmts, list, closed, semi);
                                 continue;
                             }
                             break :expanded try b.expr(out);
                         } else try b.expr(tr.as(.stmt_expr, n).value);
-                        if (!semi and last and can_tail) {
-                            tail.* = .of(v);
-                            continue;
-                        }
                         break :blk .{ .expr = .{ .value = v, .semi = semi } };
                     },
                     else => .{ .item = try b.child(n) },
                 };
                 try list.append(b.a, stmt);
+                closed.* = false;
             }
         }
         fn label(b: *B, i: I, tok: t.OptToken) Error!E {

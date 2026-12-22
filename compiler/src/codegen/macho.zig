@@ -19,7 +19,10 @@ const CompiledModule = aarch64.CompiledModule;
 const FnId = ssa.FnId;
 
 const wire = @import("macho_layout.zig");
+const threads = @import("macho_threads.zig");
 pub const MachOError = wire.Imports.Error || error{
+    InvalidThreadLocal,
+    UnsupportedThreadLocal,
     WorkerPoolUnavailable,
     EmptyImage,
     InvalidEntryFn,
@@ -131,28 +134,41 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
     const code_len: u64 = @as(u64, compiled.code_words) * 4;
     const entry_rel: u64 = compiled.fn_byte_offsets.items[entry_fn];
 
-    const syms = compiled.extern_syms.items;
+    const plan: ?threads.Plan = try .of(compiled.threads, compiled.globals.len);
+    const thread_sections: ?wire.ThreadSections = if (plan) |p| p.sections() else null;
+    const syms = try allocator.alloc([]const u8, compiled.extern_syms.items.len + @intFromBool(plan != null));
+    defer allocator.free(syms);
+    if (plan != null) syms[syms.len - 1] = threads.bootstrap;
+    for (compiled.extern_syms.items, 0..) |symbol, k| syms[k] = symbol;
     const pointers = compiled.data_pointers;
     const has_got = syms.len != 0 or pointers.len != 0;
-    var imports = try wire.Imports.init(allocator, syms, compiled.globals.len != 0);
+    var imports = try wire.Imports.init(allocator, syms, compiled.globals.len != 0, thread_sections);
     defer imports.deinit(allocator);
     // ADRP uses 4 KiB PC pages. Match the page-aligned MAP_JIT base.
     if (!ssa.Module.validGlobalAlignment(compiled.globals_alignment)) return error.InvalidGlobalAlignment;
     if (compiled.globals.len > std.math.maxInt(u32)) return error.ImageTooLarge;
     const globals_size = wire.alignUp64(compiled.globals.len, wire.PAGE_SIZE);
-    const code_off = wire.payloadOffset(has_got, compiled.globals.len != 0, 4096);
-    const text_seg_size: u64 = wire.alignUp64(code_off + payload.len, wire.PAGE_SIZE);
+    const code_off = wire.payloadOffset(has_got, compiled.globals.len != 0, thread_sections, 4096);
+    const text_seg_size: u64 = wire.alignUp64(code_off + payload.len + if (plan) |p| p.codeSize() else 0, wire.PAGE_SIZE);
     if (text_seg_size > std.math.maxInt(u32)) return error.ImageTooLarge;
 
     // Chained binds have 24-bit ordinals and DYLD_CHAINED_IMPORT has 23-bit name offsets.
     if (syms.len > 1 << 24) return error.ImageTooLarge;
-    const got_file_size = wire.alignUp64(syms.len * 8, wire.PAGE_SIZE);
+    const got_file_size = wire.Image.linksSize(syms.len, thread_sections);
     var raw_bss: u64 = wire.PAGE_SIZE;
     if (@hasField(CompiledModule, "bss_size")) raw_bss = @max(raw_bss, @as(u64, compiled.bss_size));
     if (@hasField(CompiledModule, "globals_size")) raw_bss = @max(raw_bss, @as(u64, compiled.globals_size));
     for (compiled.global_patches.items) |gp| {
-        const needed = std.math.add(u64, gp.offset, 64) catch return error.ImageTooLarge;
-        raw_bss = @max(raw_bss, needed);
+        const offset = switch (gp.target) {
+            .global => |offset| offset,
+            .thread => |number| {
+                _ = try compiled.threads.offset(number);
+                continue;
+            },
+        };
+        // The thread-locals' zeros lie where the zeros after the globals would.
+        if (plan != null and offset > compiled.globals.len) return error.UnsupportedThreadLocal;
+        raw_bss = @max(raw_bss, @as(u64, offset) + 64);
     }
     const bss_size = wire.alignUp64Checked(@max(wire.PAGE_SIZE, raw_bss -| globals_size), wire.PAGE_SIZE) orelse return error.ImageTooLarge;
     const got_pages: u16 = @intCast(got_file_size / wire.PAGE_SIZE);
@@ -201,6 +217,7 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
         .globals_len = compiled.globals.len,
         .globals_alignment = compiled.globals_alignment,
         .symbols = syms.len,
+        .threads = thread_sections,
         .imports = &imports,
         .fixups_size = fixups_size,
         .signature = signature,
@@ -244,7 +261,10 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
     for (compiled.global_patches.items) |gp| {
         if (@as(u64, gp.word_idx) * 4 + 16 > payload.len) return error.ImageTooLarge;
         const pc_vm: u64 = wire.PAGEZERO_SIZE + code_off + @as(u64, gp.word_idx) * 4;
-        const target_vm = std.math.add(u64, globals_vmaddr, gp.offset) catch return error.ImageTooLarge;
+        const target_vm = switch (gp.target) {
+            .global => |offset| globals_vmaddr + offset,
+            .thread => |number| data_vmaddr + syms.len * 8 + try plan.?.descriptor(number),
+        };
         const pc_page: i64 = @intCast(pc_vm >> 12);
         const target_page: i64 = @intCast(target_vm >> 12);
         const page_delta = std.math.cast(i21, target_page - pc_page) orelse return error.AdrpOutOfRange;
@@ -252,11 +272,23 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
         const file_off: usize = @intCast(code_off + @as(u64, gp.word_idx) * 4);
         std.mem.writeInt(u32, img[file_off..][0..4], aarch64.enc.adrp(gp.rd, page_delta), .little);
         std.mem.writeInt(u32, img[file_off + 4 ..][0..4], aarch64.enc.addImm(gp.rd, gp.rd, page_off, false), .little);
-        std.mem.writeInt(u32, img[file_off + 8 ..][0..4], aarch64.enc.NOP, .little);
-        std.mem.writeInt(u32, img[file_off + 12 ..][0..4], aarch64.enc.NOP, .little);
+        const rest: [2]u32 = if (gp.target == .thread) threads.call else @splat(aarch64.enc.NOP);
+        for (rest, 2..) |word, k| std.mem.writeInt(u32, img[file_off + k * 4 ..][0..4], word, .little);
     }
+    if (plan) |p| try p.writeCode(img[@intCast(code_off + payload.len)..], wire.PAGEZERO_SIZE + code_off + payload.len, globals_vmaddr);
 
     if (has_got) {
+        // Every word that the loader fills, in order: imports, then what the thread-locals need, then pointers in the globals.
+        const Slot = threads.Slot;
+        const descriptors = if (plan) |p| p.slotCount() else 0;
+        const links = try allocator.alloc(Slot, syms.len + descriptors + pointers.len);
+        defer allocator.free(links);
+        for (links[0..syms.len], 0..) |*slot, k| slot.* = .{ .at = k * 8, .value = Slot.bind(k) };
+        if (plan) |p| p.writeDescriptors(img[@intCast(text_seg_size)..][0..@intCast(got_file_size)], links[syms.len..][0..descriptors], syms.len, code_off + payload.len, text_seg_size);
+        for (links[syms.len + descriptors ..], pointers) |*slot, p| slot.* = .{ .at = got_file_size + p.at, .value = switch (p.target) {
+            .image => |offset| code_off + offset,
+            .global => |offset| globals_vmaddr - wire.PAGEZERO_SIZE + offset,
+        } };
         w.pos = @intCast(fixups_off);
         w.u32Le(0); // fixups_version
         w.u32Le(starts_offset);
@@ -277,28 +309,20 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
         w.u64Le(text_seg_size);
         w.u32Le(0);
         w.u16Le(chained_pages);
-        for (0..got_pages) |_| w.u16Le(0); // first slot starts each page
         const starts = w.pos;
-        for (0..pointer_pages) |_| w.u16Le(0xffff); // no chain
-        for (pointers, 0..) |p, k| {
-            const same = k + 1 < pointers.len and pointers[k + 1].at / page == p.at / page;
-            const next: u64 = if (same) (pointers[k + 1].at - p.at) / 4 else 0;
-            const target: u64 = switch (p.target) {
-                .image => |offset| code_off + offset,
-                .global => |offset| globals_vmaddr - wire.PAGEZERO_SIZE + offset,
-            };
-            if (next >= 1 << 12 or target >= 1 << 36) return error.ImageTooLarge;
-            std.mem.writeInt(u64, img[@intCast(globals_off + p.at)..][0..8], next << 51 | target, .little);
-            if (k == 0 or pointers[k - 1].at / page != p.at / page) std.mem.writeInt(u16, img[starts + p.at / page * 2 ..][0..2], @intCast(p.at % page), .little);
+        for (0..chained_pages) |_| w.u16Le(0xffff); // no chain
+        for (links, 0..) |slot, k| {
+            const same = k + 1 < links.len and links[k + 1].at / page == slot.at / page;
+            const next: u64 = if (same) (links[k + 1].at - slot.at) / 4 else 0;
+            if (next >= 1 << 12 or slot.value & ~Slot.is_bind >= 1 << 36) return error.ImageTooLarge;
+            std.mem.writeInt(u64, img[@intCast(text_seg_size + slot.at)..][0..8], next << 51 | slot.value, .little);
+            if (k == 0 or links[k - 1].at / page != slot.at / page) std.mem.writeInt(u16, img[@intCast(starts + slot.at / page * 2)..][0..2], @intCast(slot.at % page), .little);
         }
 
-        var got: wire.Writer = .{ .buf = img, .pos = @intCast(text_seg_size) };
         var pool: wire.Writer = .{ .buf = img[@intCast(fixups_off + symbols_offset)..], .pos = 1 };
         w.pos = @intCast(fixups_off + imports_offset);
-        for (syms, imports.ordinals, 0..) |sym, ordinal, k| {
+        for (syms, imports.ordinals) |sym, ordinal| {
             const name = (try ssa.Import.parse(sym)).name;
-            const next: u64 = if (k + 1 < syms.len and (k + 1) % (wire.PAGE_SIZE / 8) != 0) 2 else 0;
-            got.u64Le((@as(u64, 1) << 63) | (next << 51) | k);
             w.u32Le((@as(u32, @intCast(pool.pos)) << 9) | ordinal);
             if (std.mem.startsWith(u8, name, "\x01")) {
                 pool.bytes(name[1..]);
@@ -317,7 +341,7 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
     }
 
     for (compiled.extern_patches.items) |ep| {
-        if (@as(u64, ep.word_idx) * 4 + 16 > payload.len or ep.sym_id >= syms.len) return error.ImageTooLarge;
+        if (@as(u64, ep.word_idx) * 4 + 16 > payload.len or ep.sym_id >= compiled.extern_syms.items.len) return error.ImageTooLarge;
         w.pos = @intCast(code_off + @as(u64, ep.word_idx) * 4);
         const pc_vm: u64 = wire.PAGEZERO_SIZE + w.pos;
         const target_vm = data_vmaddr + @as(u64, ep.sym_id) * 8;
@@ -562,7 +586,7 @@ test "rust.code Mach-O initialized writable globals after GOT preserve literals 
         try code.words.appendSlice(a, &.{ 0, 0, 0, 0, 0xd65f03c0, 0x12345678 });
         code.code_words = 5;
         try code.fn_byte_offsets.append(a, 0);
-        try code.global_patches.append(a, .{ .word_idx = 0, .offset = 16400, .rd = 0 });
+        try code.global_patches.append(a, .{ .word_idx = 0, .target = .{ .global = 16400 }, .rd = 0 });
         if (got) try code.extern_syms.append(a, try a.dupe(u8, "exit"));
         const image = try emitExecutable(a, &code, 0, "writable");
         defer a.free(image);
