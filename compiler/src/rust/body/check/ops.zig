@@ -239,7 +239,8 @@ pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
 /// Whether the language, not a trait, gives an operand its operators.
 fn builtin(ts: ty.Types, v: T) bool {
     return switch (ts.get(v)) {
-        .prim => |p| p != .str,
+        // `!` has the impls of the library.
+        .prim => |p| p != .str and p != .never,
         .infer => |x| x.kind != .general,
         else => false,
     };
@@ -345,6 +346,11 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
             const right = try calls.known(c, try c.expr(x.rhs, want));
             // The library's impl for raw pointers compares them with this same operator.
             const raw = comparison(x.op) and c.ts.tag(left) == .ptr and c.ts.tag(right) == .ptr;
+            // An operand that ends the function is a `bool` too.
+            if (logical and (left == T.never or right == T.never)) {
+                for ([_]T{ left, right }) |t| if (t != T.never and !try eq(&c.table, t, .bool)) return c.fault(e, .mismatched_types, t, .bool);
+                return .bool;
+            }
             if (!raw and (!builtin(c.ts, left) or !builtin(c.ts, right))) {
                 const out = try operator.binary(c, e, x, left, right, assign);
                 if (!assign and !comparison(x.op)) try throughReference(c, e, x.op, left, right, out);
@@ -711,6 +717,7 @@ pub fn validate(c: anytype) !void {
                 const rhs = class(c.ts, b);
                 // The right side coerced to the pointer when it was checked: `b` is what it was before.
                 if (comparison(x.op) and c.ts.tag(a) == .ptr) continue;
+                if (x.op == .and_ or x.op == .or_) if (a == T.never or b == T.never) continue;
                 if (k == .other or rhs == .other) return error.OverloadedBinary;
                 const valid = switch (x.op) {
                     .shl, .shr => integer(k) and integer(rhs),
