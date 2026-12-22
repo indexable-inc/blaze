@@ -18,9 +18,18 @@ fn fill(a: A, comptime V: type, n: usize, value: V) ![]V {
 }
 
 pub fn check(a: A, ts: ty.Types, q: anytype, b: *const h.Body, edition: ids.Edition) !t.Typed {
+    var c = try initContext(a, ts, q, b, edition);
+    c.run() catch |err| {
+        if (err != error.Reported or c.failure == null) return err;
+    };
+    if (c.failure) |f| return rejected(a, f);
+    return columns(&c);
+}
+
+fn initContext(a: A, ts: ty.Types, q: anytype, b: *const h.Body, edition: ids.Edition) !Context(@TypeOf(q)) {
     const n = b.exprs.len;
     const m = b.pats.len;
-    var c: Context(@TypeOf(q)) = .{
+    return .{
         .a = a,
         .ts = ts,
         .q = q,
@@ -37,10 +46,14 @@ pub fn check(a: A, ts: ty.Types, q: anytype, b: *const h.Body, edition: ids.Edit
         .pat_derefs = try fill(a, []const T, m, &.{}),
         .adjust_at = try fill(a, u32, n + 1, 0),
     };
-    c.run() catch |err| {
-        if (err != error.Reported or c.failure == null) return err;
-    };
-    if (c.failure) |f| return rejected(a, f);
+}
+
+fn columns(c: anytype) anyerror!t.Typed {
+    const a = c.a;
+    const b = c.b;
+    const n = b.exprs.len;
+    const ts = c.ts;
+    const q = c.q;
     const adjustments = try a.alloc(t.Adjust, c.changes.items.len);
     for (1..n + 1) |i| c.adjust_at[i] += c.adjust_at[i - 1];
     var k = c.changes.items.len;
@@ -110,6 +123,8 @@ pub fn Context(comptime Q: type) type {
         output: T = .err,
         stack: [256]E = undefined,
         suspension: ?@import("coroutine.zig").Frame = null,
+        nested: std.ArrayList(*C) = .empty,
+        nesting: u8 = 0,
         hidden: std.ArrayList(t.Opaque) = .empty,
         lambda: @import("closure.zig").State = .{},
         depth: u32 = 0,
@@ -155,7 +170,50 @@ pub fn Context(comptime Q: type) type {
                 const x = c.table.shallow(v);
                 if (c.ts.get(x) == .infer) try c.table.bind(x, if (c.edition == .rust2024 or c.edition == .blaze) .never else .unit);
             }
+            try c.writeback();
+        }
+
+        // Inline constants have separate locals and safety scopes, but their
+        // numeric variables must see constraints from later uses in the parent.
+        pub fn anonymous(c: *C, d: ids.Def, expected: ?T) anyerror!T {
+            if (c.nesting >= 64) return error.NestedConstDepth;
+            const b = try c.a.create(h.Body);
+            b.* = try @import("../lower/mod.zig").lower(c.a, c.q.db.crates[d.crate], d, c.q.db.symbols);
+            const child = try c.a.create(C);
+            child.* = try initContext(c.a, c.ts, c.q, b, c.edition);
+            child.nesting = c.nesting + 1;
+            child.output = expected orelse try c.fresh(.general);
+            child.table = c.table;
+            defer c.table = child.table;
+            errdefer if (child.failure) |f| {
+                c.failure = f;
+            };
+            _ = try child.expr(b.value, child.output);
+            try calls.solve(child, false);
+            try c.defaults.appendSlice(c.a, child.defaults.items);
+            try c.diverging.appendSlice(c.a, child.diverging.items);
+            try c.nested.append(c.a, child);
+            return child.output;
+        }
+
+        fn writeback(c: *C) anyerror!void {
             try calls.solve(c, true);
+            for (c.nested.items) |child| {
+                child.table = c.table;
+                defer c.table = child.table;
+                errdefer if (child.failure) |f| {
+                    c.failure = f;
+                };
+                try child.writeback();
+                const result = try columns(child);
+                if (result.faults.len != 0) {
+                    c.failure = result.faults[0];
+                    return error.Reported;
+                }
+                const p = c.q.row(child.b.owner).place;
+                if (p.buffer != c.q.row(c.b.owner).place.buffer) return error.ExpandedConstant;
+                try c.q.expectConst(c.b.owner, p.node, try child.finish(child.output));
+            }
             for ([_][]T{ c.expr_ty, c.pat_ty, c.local_ty, c.ty_nodes }) |col| for (col) |*v| {
                 v.* = try c.finish(v.*);
             };
@@ -289,6 +347,7 @@ pub fn Context(comptime Q: type) type {
                 },
                 .continue_ => return .never,
                 .return_ => |x| {
+                    if (c.nesting != 0 and c.lambda.scope == null) return error.ReturnFromConst;
                     try c.exitValue(e, x, c.output);
                     return .never;
                 },

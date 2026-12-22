@@ -221,11 +221,19 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
         },
         .use_temp => |child| return c.expr(child, expected),
         .assign_pat => return error.DestructuringAssignment,
-        .const_block => return error.InlineConst,
+        .const_block => |d| return c.anonymous(d, expected),
         .become_ => return error.TailCall,
         .yield_ => return error.CoroutineYield,
         .closure => return error.BodyExpressionDispatch,
-        .repeat => return error.ArrayRepeat,
+        .repeat => |x| {
+            const place_ = c.q.row(x.len).place;
+            if (place_.buffer != c.q.row(c.b.owner).place.buffer) return error.ExpandedArrayLength;
+            _ = try c.anonymous(x.len, .usize);
+            var context: @import("../../items/context.zig").Context = .{};
+            const len = try @import("../../items/lower.zig").constant(c.q, c.b.owner, &context, place_.node, .usize);
+            const elem = try c.expr(x.value, if (hint != null and hint.? == .array) hint.?.array.elem else null);
+            return c.ts.make(.{ .array = .{ .elem = elem, .len = len } });
+        },
         .struct_ => return error.RecordConstruction,
         .offset_of => return error.OffsetOf,
         .format => return error.FormatArguments,
@@ -279,6 +287,16 @@ pub fn validate(c: anytype) !void {
     for (c.b.exprs, 0..) |node, i| {
         const e: E = @fromBackingInt(@as(u32, @intCast(i)));
         switch (node) {
+            .repeat => |x| {
+                const arr = c.ts.get(c.expr_ty[i]).array;
+                const len = c.ts.get(arr.len);
+                if (len == .ct_int and len.ct_int.w0 <= 1 and len.ct_int.w1 | len.ct_int.w2 | len.ct_int.w3 == 0) continue;
+                const j = @backingInt(x.value);
+                if (c.b.exprs[j] == .const_block) continue;
+                const r = c.resolution[j];
+                if (r == .item and (c.q.kind(r.item.def) == .const_ or c.q.kind(r.item.def) == .assoc_const)) continue;
+                if (!try @import("closure.zig").copied(c, arr.elem)) return c.fault(e, .unsatisfied_bound, arr.elem, .err);
+            },
             .cast => |x| {
                 const a = c.expr_ty[@backingInt(x.value)];
                 const b = c.expr_ty[i];
