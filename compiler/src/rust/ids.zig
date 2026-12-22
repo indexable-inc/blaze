@@ -49,6 +49,7 @@ pub const Span = struct { buffer: Buffer, token: u32 };
 pub const Edition = @import("edition.zig").Edition;
 
 test "rust.ids definitions keep their crate and refuse overflow" {
+    _ = @import("edition.zig");
     const t = std.testing;
     const def = try Def.init(@fromBackingInt(3), 77);
     try t.expectEqual(3, @backingInt(def.owner()));

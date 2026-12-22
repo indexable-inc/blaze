@@ -22,12 +22,6 @@ names/defs.zig -> types/ty.zig
 names/format.zig -> body/hir.zig
 names/imports.zig -> types/ty.zig
 names/late.zig -> types/ty.zig
-names/match.zig -> ext/types/edition.zig
-package/build_inputs.zig -> ext/types/edition.zig
-package/targets.zig -> ext/types/edition.zig
-package/units.zig -> host/environment.zig
-symbols.zig -> syntax/lexer.zig
-syntax/parse.zig -> ext/types/edition.zig
 types/infer.zig -> body/typed.zig
 types/members.zig -> body/hir.zig
 types/outlives.zig -> body/hir.zig
