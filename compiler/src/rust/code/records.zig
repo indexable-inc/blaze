@@ -63,7 +63,7 @@ pub fn pair(ts: ty.Types, table: ?*const Table, t: ty.Ty, c: bool) !Record {
     if (record.compact()) {
         if (info.offsets.len != record.fields.len or info.offsets[0] != 0 or info.metadata != .none) return error.GapRecordLayout;
         for (record.fields, info.offsets) |field, offset| {
-            const size = if (record.singles()) @as(u8, 4) else @max(1, (try lower.Integer.of(ts, field)).bits / 8);
+            const size = if (record.singles()) @as(u8, 4) else if (@import("places.zig").pointer(ts, field)) try @import("places.zig").width(ts, field) else @max(1, (try lower.Integer.of(ts, field)).bits / 8);
             if ((size > 4 and record.fields.len != 1) or size > info.size or offset > info.size - size or offset % size != 0 or info.alignment < size) return error.GapRecordField;
         }
         return record;
@@ -491,4 +491,40 @@ test "rust.code tuple assignments read aliased fields before writing" {
     st[3].assign.value.binary.lhs.copy.path.len = 1;
     st[3].assign.value.binary.rhs.copy.path = .{ .start = 1, .len = 1 };
     try native.runCases(ts, &body, false);
+}
+
+test "rust.code borrowed captures dereference the projected pointer field" {
+    const native = @import("native_test.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const global = try a.create(ty.Global);
+    try global.init(a);
+    defer global.deinit();
+    const ts: ty.Types = .{ .global = global };
+    const ptr = try ts.make(.{ .ptr = .{ .ty = .i32, .mutability = .not } });
+    var table: Table = .{};
+    const rec = try sample(a, ts, &table, @splat(ptr));
+    var body = try native.parse(a, "2 i32 i32 i32 u64 u64 u64 u64; 3 copy 1; 4 copy 2; 5 copy 3; 6 copy 5; 0 add 6 6; ret");
+    const locals = try a.dupe(g.LocalInfo, body.locals);
+    body.locals = locals;
+    locals[3].ty = ptr;
+    locals[4].ty = ptr;
+    locals[5].ty = rec;
+    locals[6].ty = try ts.make(.{ .ptr = .{ .ty = rec, .mutability = .not } });
+    const stmts = try a.dupe(g.Statement, body.statements);
+    body.statements = stmts;
+    for ([_]u32{ 1, 2, 5 }, [_]usize{ 0, 1, 3 }) |id, i| stmts[i].assign.value = .{ .raw_ref = .{ .mutability = .not, .place = .of(@fromBackingInt(id)) } };
+    stmts[2].assign.value = .{ .aggregate = .{ .kind = .{ .adt = .{ .def = ts.get(rec).adt.def, .variant = 0, .args = .no_args } }, .fields = .{ .len = 2 } } };
+    body.operands = &.{ .{ .copy = .of(@fromBackingInt(3)) }, .{ .copy = .of(@fromBackingInt(4)) } };
+    body.projections = &.{ .deref, .{ .field = .{ .index = 0, .ty = ptr } }, .deref, .deref, .{ .field = .{ .index = 1, .ty = ptr } }, .deref };
+    stmts[4].assign.value.binary.lhs.copy.path.len = 3;
+    stmts[4].assign.value.binary.rhs.copy.path = .{ .start = 3, .len = 3 };
+    var module: @import("../../ir/ssa/mod.zig").Module = .{};
+    const id = try module.addFunction(a, try lower.lowerWith(a, ts, &body, .{ .records = &table }));
+    var code = try native.publish(a, &module);
+    defer code.deinit();
+    const run = try code.getFn(*const fn (u64, u64) callconv(.c) u64, id);
+    try std.testing.expectEqual(@as(u64, 37), run(34, 3));
+    try std.testing.expectEqual(@as(u128, 37), try lower.evaluator.program(a, ts, &body, &.{ 34, 3 }, &.{}, 100, .{ .table = &table }));
 }
