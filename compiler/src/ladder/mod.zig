@@ -16,7 +16,7 @@ const now = @import("../accel/platform.zig").now;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
-pub const Rung = enum { lex, syntax };
+pub const Rung = enum { lex, syntax, items };
 
 const File = struct { crate: u32, edition: Edition, path: []const u8 };
 
@@ -127,6 +127,12 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
 }
 
 pub fn run(a: Allocator, io: Io, roots: []const []const u8, opts: Options, w: *Io.Writer) !u8 {
+    if (opts.rung == .items) {
+        if (opts.all_files) return error.ItemsRequireCrateRoots;
+        const rust = @import("../rust/mod.zig");
+        if (!@hasDecl(rust, "names")) return error.NamesUnavailable;
+        return @import("items.zig").run(rust.names, a, io, roots, opts, w);
+    }
     var crates: std.ArrayList([]const u8) = .empty;
     var files: std.ArrayList(File) = .empty;
     for (roots) |root| {
@@ -324,4 +330,27 @@ fn collectAll(a: Allocator, io: Io, root: []const u8, crates: *std.ArrayList([]c
             return x.crate < y.crate;
         }
     }.before);
+}
+
+test {
+    _ = @import("items.zig");
+}
+
+test "rust.items ladder requires resolved names and reads library roots" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out = Io.Writer.Allocating.init(a);
+    if (!@hasDecl(@import("../rust/mod.zig"), "names")) {
+        try t.expectError(error.NamesUnavailable, command(a, t.io, &.{ "--rung=items", "." }, &out.writer));
+        return;
+    }
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data = "[package]\nname='example'\nedition='2024'\n[lib]\npath='root.rs'\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "root.rs", .data = "pub fn identity(x:u32)->u32{x}" });
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    try t.expectEqual(0, try command(a, t.io, &.{ "--rung=items", "--jobs=1", root }, &out.writer));
+    try t.expect(std.mem.startsWith(u8, out.written(), "items: 1/1 crates complete, 2/2 known definitions answered"));
 }
