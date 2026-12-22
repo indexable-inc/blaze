@@ -678,7 +678,7 @@ test "rust.check a program that uses std runs" {
     const file = try std.fs.path.join(a, &.{ dir, "hello" });
     const made = try make(a, t.io, dir, &lib, .{ .dir = try std.fs.path.join(a, &.{ dir, "hello.rs" }), .output = file, .target = host }, lease.pool, &out.writer);
     try t.expectEqual(0, made.status);
-    @import("../rust/flow/drops/audit.zig").allowStates();
+    @import("../rust/flow/drops/audit.zig").allow(.states);
     const got = try std.process.run(a, t.io, .{ .argv = &.{ file, "one", "two" } });
     try t.expectEqualStrings("", got.stderr);
     try t.expectEqualStrings("hello one+two\n328350 1.41\nSome(6) dropped with its thread\nErr(NotFound)\n", got.stdout);

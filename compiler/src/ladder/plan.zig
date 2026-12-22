@@ -151,9 +151,10 @@ fn functions(a: A, w: *Io.Writer, roots: *const ledger.Roots, steps: usize) !voi
 pub fn print(a: A, w: *Io.Writer, lost_to: *Io.Writer, table: *const ledger.Table, steps: usize) !usize {
     // A crate that a partial score skipped was whole once. That is no news, so it stands in no count but its own.
     var scored: ledger.Roots = .empty;
-    for (table.getPtrConst(.corpus).keys(), table.getPtrConst(.corpus).values()) |name, root| if (root.age == 0) try scored.put(a, name, root);
+    for (table.getPtrConst(.corpus).keys(), table.getPtrConst(.corpus).values()) |name, root| if (root.age == 0 and !root.class.apart()) try scored.put(a, name, root);
     const roots = &scored;
-    const skipped = table.getPtrConst(.corpus).count() - scored.count();
+    var skipped: usize = 0;
+    for (table.getPtrConst(.corpus).values()) |*root| skipped += @intFromBool(root.age != 0);
     var causes: std.StringArrayHashMapUnmanaged(Cause) = .empty;
     for (roots.values()) |*root| {
         var seen: std.AutoHashMapUnmanaged(usize, void) = .empty;

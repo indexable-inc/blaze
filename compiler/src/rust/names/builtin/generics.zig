@@ -28,7 +28,7 @@ const Emit = struct {
             // Preserve its precedence when the synthesized header is lexed.
             switch (e.v.tokens.tags[i]) {
                 .open_none, .close_none => |tag| {
-                    if (e.v.origin(i).forward_only or e.v.mate[i] < start or e.v.mate[i] >= end) continue;
+                    if (e.v.origin(i).forward_only or e.v.mate(i) < start or e.v.mate(i) >= end) continue;
                     try e.out.append(e.a, if (tag == .open_none) '(' else ')');
                 },
                 else => try e.token(i),
@@ -44,8 +44,8 @@ const Emit = struct {
         var extra: usize = 0;
         while (i < e.v.tokens.tags.len) : (i += 1) {
             switch (e.v.tokens.tags[i]) {
-                .l_paren, .l_brace, .l_bracket => i = e.v.mate[i],
-                .open_none => i = e.v.mate[i],
+                .l_paren, .l_brace, .l_bracket => i = e.v.mate(i),
+                .open_none => i = e.v.mate(i),
                 .lt, .l_arrow => angles += 1,
                 .shl => angles += 2,
                 .gt, .gt_eq, .shr, .shr_eq => |tag| {
@@ -138,14 +138,14 @@ pub fn predicates(c: *const Crate, p: Place, g: tree.Index, out: *Bytes) !void {
     const tags = e.v.tokens.tags;
     while (i < tags.len) : (i += 1) {
         switch (tags[i]) {
-            .l_paren, .l_bracket, .open_none => i = e.v.mate[i],
+            .l_paren, .l_bracket, .open_none => i = e.v.mate(i),
             .lt, .l_arrow => angles += 1,
             .shl => angles += 2,
             .gt => angles -|= 1,
             .shr => angles -|= 2,
             .l_brace => {
                 if (angles == 0 and tags[i - 1] != .bang) break;
-                i = e.v.mate[i];
+                i = e.v.mate(i);
             },
             .semi => break,
             .eof => return error.DeriveMissingWhereEnd,
@@ -211,7 +211,7 @@ const Projections = struct {
                 const segments = v.t.list(path.segments);
                 if (path.global == .no and path.qself == .none and segments.len > 1) {
                     const start = v.t.token(segments[0]);
-                    const name = v.e.v.tokens.text[@backingInt(start)];
+                    const name = v.e.v.tokens.text.at(@backingInt(start));
                     if (v.c.params.get(.{ .owner = v.d, .name = name })) |param| {
                         if (v.c.row(param).kind == .param_type) try v.emit(@backingInt(start), segments[segments.len - 1]);
                     }
@@ -307,7 +307,7 @@ test "rust.builtin derive header preserves nested bounds and excludes defaults" 
     const expected = try tt.lex(a, syms, "<'a,r#type:M+P+A<B<C>,X=u8>,const N:usize> M for S<'a,r#type,N> where r#type:D<'a,(Option<u32>)>,<X as F>::Y:D<u8>,r#type::Member<u8>:M+P,r#type::X:M+P", .rust2021);
     const actual = try tt.lex(a, syms, out.items, .rust2021);
     try std.testing.expectEqualSlices(@import("../../syntax/tokens.zig").Tag, expected.tokens.tags, actual.tokens.tags);
-    try std.testing.expectEqualSlices(@import("../../ids.zig").Symbol, expected.tokens.text, actual.tokens.text);
+    try std.testing.expectEqualSlices(@import("../../ids.zig").Symbol, expected.tokens.text.all, actual.tokens.text.all);
 }
 
 const ids_mod = @import("../../ids.zig");
@@ -355,7 +355,7 @@ pub fn pointee(c: *Crate, h: *const Crate, d: Def, p: Place, g: tree.Index, orig
     const result = try @import("../tt.zig").lex(a, c.symbols, out.items, origin.edition);
     const origins = try a.alloc(Tokens.Origin, result.tokens.tags.len);
     const target: ids_mod.Buffer = @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));
-    for (result.tokens.text, origins, 0..) |s, *o, i| {
+    for (result.tokens.text.all, origins, 0..) |s, *o, i| {
         o.* = origin;
         o.joint = result.origin(@intCast(i)).joint;
         if (result.tokens.tags[i] != .ident) continue;
@@ -364,7 +364,7 @@ pub fn pointee(c: *Crate, h: *const Crate, d: Def, p: Place, g: tree.Index, orig
             break;
         };
     }
-    return .{ .tags = result.tokens.tags, .text = result.tokens.text, .origin = origins, .edition = origin.edition };
+    return .{ .tags = result.tokens.tags, .text = result.tokens.text, .origin = .{ .loose = origins }, .edition = origin.edition };
 }
 
 test "rust.builtin coercion and const derive emit the oracle impl sets" {

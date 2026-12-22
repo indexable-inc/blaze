@@ -175,7 +175,7 @@ pub const Library = struct {
     }
 
     /// Bytes to reserve for a first image. Only those that it fills cost anything, and growing copies all of them again.
-    const usual: usize = if (@import("builtin").is_test) 0 else 256 << 20;
+    const usual: usize = if (@import("builtin").is_test) 0 else 128 << 20;
 
     /// Writes what this build found out for the next one. Returns the size of a new image.
     pub fn keep(l: *Library, backing: A) !?usize {

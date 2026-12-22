@@ -24,7 +24,7 @@ fn measure(m: anytype, ts: ty.Types, table: ?*const records.Table, t: ty.Ty) !Me
         .dynamic => return .{ .size = try m.header(.size), .alignment = try m.header(.alignment) },
         .slice => |s| s.elem,
         .prim => |p| if (p == .str) ty.Ty.prim(.u8) else null,
-        .adt, .tuple, .closure, .coroutine => {
+        .adt, .tuple, .closure, .coroutine, .coroutine_closure => {
             const rec = try records.lookup(table, t);
             if (rec.info.metadata != .none) {
                 const last = rec.fields.len - 1;
@@ -76,15 +76,15 @@ const Native = struct {
 };
 
 /// Where the object at the end of `rec` starts. `vtable` is its table.
-pub fn nativeTail(c: *lower.Context, rec: records.Record, start: u64, vtable: V) !V {
+pub fn nativeTail(c: *lower.Context, rec: *const records.Record, start: u64, vtable: V) !V {
     return begin(Native{ .b = c.b, .beside = vtable }, c.ts, c.records, rec, start);
 }
 
-pub fn evaluateTail(f: *eval.Frame, rec: records.Record, start: u64, vtable: @import("memory.zig").Pointer) !u64 {
+pub fn evaluateTail(f: *eval.Frame, rec: *const records.Record, start: u64, vtable: @import("memory.zig").Pointer) !u64 {
     return begin(Evaluated{ .frame = f, .vtable = vtable }, f.ts, f.table, rec, start);
 }
 
-fn begin(m: anytype, ts: ty.Types, table: ?*const records.Table, rec: records.Record, start: u64) !@TypeOf(m).Number {
+fn begin(m: anytype, ts: ty.Types, table: ?*const records.Table, rec: *const records.Record, start: u64) !@TypeOf(m).Number {
     var alignment = (try measure(m, ts, table, rec.fields[rec.fields.len - 1])).alignment;
     if (rec.pack) |most| alignment = try m.min(alignment, try m.number(most));
     return m.round(try m.number(start), alignment);

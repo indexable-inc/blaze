@@ -91,7 +91,8 @@ pub const Job = struct {
     external_signature: T = .err,
     key: T,
     depth: u32,
-    body: Body = undefined,
+    /// Gone when the job is done: scratch has it.
+    body: *const Body = undefined,
     foreign: ?ssa.convention.Target = null,
     failure: ?anyerror = null,
     linked: ?*const Linked = null,
@@ -233,6 +234,8 @@ pub const Queue = struct {
     records: code.records_api.Table = .empty,
     /// What `represent` answered. The instances with one list of arguments ask the same again and again.
     represented: IdMap(Question, T) = .empty,
+    /// Whether no panic leaves a function, whatever its arguments.
+    quieted: IdMap(Def, bool) = .empty,
     bodies: instancing.Bodies = .{},
     layout: layouts.Cache(*DB.Worker),
 
@@ -360,7 +363,7 @@ pub const Queue = struct {
 
     fn constCallable(self: *Queue, key: T) !bool {
         const f = self.ts.get(key).fn_def;
-        var table = types.infer.Table.codegen(self.a, self.ts);
+        var table = types.infer.Table.codegen(self.scratch, self.ts);
         defer table.deinit();
         var solver = types.solve.Solver(*DB.Worker).init(self.q, &table, &self.solve_cache, T.no_args);
         return (try types.solve.constItem(&solver, f.def, f.args, .const_, key)).status == .yes;
@@ -387,7 +390,7 @@ pub const Queue = struct {
         defer _ = self.evaluating.remove(key);
         const parent = self.q.parent(key.def);
         if (self.q.kind(key.def) == .assoc_const and parent != null and self.q.kind(parent.?) == .trait) {
-            var infer = types.infer.Table.codegen(self.a, self.ts);
+            var infer = types.infer.Table.codegen(self.scratch, self.ts);
             defer infer.deinit();
             var solver = types.solve.Solver(*DB.Worker).init(self.q, &infer, &self.solve_cache, T.no_args);
             const found = adapters.implementing(self, &solver, key.def, key.args) catch |err| return if (err == error.NonConcreteInstance) error.GapOpenInstance else err;
@@ -445,6 +448,7 @@ pub const Queue = struct {
                 try self.bind(own, depth);
                 return self.pool.statics.put(self.pool.allocator, d, self.pool.statics.get(own) orelse return error.GapForeignStatic);
             }
+            if (try self.globals.demand(self, try adapters.linkName(self.q, d), depth)) |id| return self.pool.statics.put(self.pool.allocator, d, try self.pool.code(self.jobs.items[id].key));
             const name = try adapters.importName(self, owner, d);
             const t = try self.represent(try self.q.typeOf(d), T.no_args);
             const opaque_type = self.ts.tag(t) == .foreign;
@@ -479,7 +483,7 @@ pub const Queue = struct {
             try self.bind(own, depth + 1);
             break :blk self.pool.statics.get(own) orelse return error.GapForeignStatic;
         } else blk: {
-            if (try self.globals.demand(self, try adapters.linkName(self.q, d), depth) != null) return error.GapLinkage;
+            if (try self.globals.demand(self, try adapters.linkName(self.q, d), depth)) |id| break :blk try self.pool.code(self.jobs.items[id].key);
             const name = try std.fmt.allocPrint(self.a, "{s}?", .{try adapters.importName(self, owner, d)});
             break :blk try self.pool.imported(try self.out.module.internExternSym(self.a, name), 0, 1);
         };
@@ -487,7 +491,7 @@ pub const Queue = struct {
         return self.pool.static(d, value, .none);
     }
 
-    pub fn staticLayout(self: *Queue, d: Def) !struct { size: u64, alignment: u32 } {
+    pub fn staticLayout(self: *Queue, d: Def) !Shape {
         const body = (try self.graph(try .closed(self, d, T.no_args))).body;
         const shape = try self.layout.get(try self.represent(body.locals[0].ty, T.no_args));
         return .{ .size = shape.size, .alignment = shape.alignment };
@@ -497,7 +501,7 @@ pub const Queue = struct {
     fn frozen(self: *Queue, t: T) !bool {
         if (self.ts.tag(t) == .prim) return true;
         const lang = self.q.lang(.freeze) orelse return if (self.q.lang(.unsafe_cell) == null) true else error.GapFreezeTrait;
-        var table = types.infer.Table.codegen(self.a, self.ts);
+        var table = types.infer.Table.codegen(self.scratch, self.ts);
         defer table.deinit();
         var solver = types.solve.Solver(*DB.Worker).init(self.q, &table, &self.solve_cache, T.no_args);
         const goal = try self.ts.make(.{ .is_trait = .{ .regions = 0, .polarity = .positive, .constness = .not, .trait = lang, .args = try self.ts.list(&.{.of(.ty, t)}) } });
@@ -527,7 +531,15 @@ pub const Queue = struct {
     pub fn represent(self: *Queue, term: T, args: T) anyerror!T {
         const key: Question = .{ .term = term, .args = if (self.ts.flags(term).has_param) args else T.no_args };
         if (self.represented.get(key)) |known| return known;
-        const t = try self.settled(try witness.represent(self.ts, try self.concrete(term, args)));
+        if (key.args == T.no_args) {
+            const t = try self.settled(try witness.represent(self.ts, try self.concrete(term, T.no_args)));
+            try self.represented.put(self.a, key, t);
+            return t;
+        }
+        // Many bodies and arguments come to one type, and only that type decides the rest.
+        const closed = try fold.subst(self.ts, term, args);
+        if (self.ts.flags(closed).has_param) return error.GapOpenInstance;
+        const t = try self.represent(closed, T.no_args);
         try self.represented.put(self.a, key, t);
         return t;
     }
@@ -592,7 +604,7 @@ pub const Queue = struct {
             var reveal: Reveal = .{ .queue = self };
             result = try reveal.visit(result);
             if (!ts.flags(result).has_alias) break;
-            var table = types.infer.Table.codegen(self.a, ts);
+            var table = types.infer.Table.codegen(self.scratch, ts);
             defer table.deinit();
             var solver = types.solve.Solver(*DB.Worker).init(self.q, &table, &self.solve_cache, T.no_args);
             if ((try solver.normalize(&result)).status != .yes or result == before) return adapters.missing(self, before, before, error.GapInstanceNormalization);
@@ -853,7 +865,7 @@ pub const Queue = struct {
         const key: ends.Ended = .{ .t = t, .end = end };
         if (self.drops.get(key)) |known| return known;
         const owes = end == .shell or owes: {
-            var table = types.infer.Table.codegen(self.a, self.ts);
+            var table = types.infer.Table.codegen(self.scratch, self.ts);
             defer table.deinit();
             var solver = types.solve.Solver(*DB.Worker).init(self.q, &table, &self.solve_cache, T.no_args);
             break :owes try types.select.needsDrop(&solver, t);
@@ -969,7 +981,7 @@ pub const Queue = struct {
         const opts = self.options(job);
         if (job.forward) |to| return adapters.forward(a, self.ts, self.ids.get(job.key).?.signature, if (to) |target| self.ids.get(target).? else null, opts);
         if (job.shim != null) return calls.shim(a, self.ts, self.ids.get(job.key).?, adapters.definitionSite(self.q, self.ts.get(job.key).fn_def.def), opts);
-        return if (job.external) |symbol| try adapters.thunk(a, self.ts, job.external_signature, symbol, opts) else try code.lowerWith(a, self.ts, &job.body, opts);
+        return if (job.external) |symbol| try adapters.thunk(a, self.ts, job.external_signature, symbol, opts) else try code.lowerWith(a, self.ts, job.body, opts);
     }
 
     fn seedConcrete(self: *Queue, d: Def) !void {
@@ -1016,7 +1028,9 @@ pub const Queue = struct {
         if (self.edges != .none) try self.landings(g, job.depth);
         const assertions = try adapters.assertions(self, g, job.depth);
         self.jobs.items[i].assertions = assertions;
-        self.jobs.items[i].body = g;
+        const body = try self.scratch.create(Body);
+        body.* = g;
+        self.jobs.items[i].body = body;
         try self.locations.body(self, &g, self.options(self.jobs.items[i]));
     }
 
@@ -1163,12 +1177,14 @@ pub const Queue = struct {
     pub fn quiet(self: *Queue, callee: T) !bool {
         const sig = switch (self.ts.get(callee)) {
             .fn_ptr => |p| p.sig,
-            .fn_def => |f| blk: {
+            .fn_def => |f| {
                 if (f.def.crate >= self.q.db.crates.len) return false;
+                if (self.quieted.get(f.def)) |known| return known;
                 const kind = self.q.kind(f.def);
-                if (kind != .fn_ and kind != .assoc_fn) return false;
-                if (has(self.q, f.def, "rustc_nounwind")) return true;
-                break :blk (try self.q.signature(f.def)).sig;
+                const held = (kind == .fn_ or kind == .assoc_fn) and
+                    (has(self.q, f.def, "rustc_nounwind") or self.c.holds(self.ts.get((try self.q.signature(f.def)).sig).sig.abi));
+                try self.quieted.put(self.a, f.def, held);
+                return held;
             },
             else => return false,
         };
@@ -1386,6 +1402,8 @@ pub fn retain(a: A, f: *ssa.Function) !void {
 }
 
 pub const Step = enum { items, bodies, flow, code };
+
+pub const Shape = struct { size: u64, alignment: u32 };
 
 pub const Coverage = struct {
     /// `why`: the fault of the item that is the cause.

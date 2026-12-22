@@ -217,12 +217,12 @@ const Walk = struct {
 pub fn uses(a: std.mem.Allocator, c: *const Crate, out: *std.ArrayList(Use)) !void {
     for (c.sources(), 0..) |*source, b| {
         const buffer: ids.Buffer = @fromBackingInt(@as(u32, @intCast(b)));
-        var dead = try std.DynamicBitSetUnmanaged.initEmpty(a, source.tree.rows.len);
-        for (0..source.tree.rows.len) |i| {
+        var dead = try std.DynamicBitSetUnmanaged.initEmpty(a, source.tree.len());
+        for (0..source.tree.len()) |i| {
             const at: defs.Place = .{ .buffer = buffer, .node = @fromBackingInt(@as(u32, @intCast(i))) };
             if (!c.active(at)) try bury(a, &source.tree, at.node, &dead);
         }
-        for (0..source.tree.rows.len) |i| {
+        for (0..source.tree.len()) |i| {
             const w: Walk = .{ .a = a, .c = c, .out = out, .at = .{ .buffer = buffer, .node = @fromBackingInt(@as(u32, @intCast(i))) } };
             if (!dead.isSet(i)) try w.judge();
         }

@@ -116,11 +116,16 @@ pub fn find(queue: anytype, key: T) anyerror!bool {
             const family = try queue.graph(try .complete(queue, owner, args));
             // The copies of an `inline for` share their closures, and only the arguments tell them apart.
             for (family.children) |*child| if (child.owner == f.def) {
+                // The machine of the future that an async closure returns has the closure's name.
+                if (child.frame != null) continue;
                 if (child.args == 0 or child.locals.len <= child.args) return error.InvalidClosureBody;
                 const receiver = ts.get(child.locals[1].ty);
                 const closure = if (receiver == .ref) ts.get(receiver.ref.ty) else receiver;
-                if (closure != .closure or closure.closure.def != f.def) return error.InvalidClosureReceiver;
-                if (try queue.concrete(closure.closure.args, args) != f.args) continue;
+                const own = switch (closure) {
+                    inline .closure, .coroutine_closure => |c| if (c.def == f.def) c.args else return error.InvalidClosureReceiver,
+                    else => return error.InvalidClosureReceiver,
+                };
+                if (try queue.concrete(own, args) != f.args) continue;
                 try queue.made.put(queue.a, key, .{ .body = child.*, .signature = try signature(queue, child, args, .{}) });
                 return true;
             };
@@ -157,15 +162,15 @@ pub fn find(queue: anytype, key: T) anyerror!bool {
             if (lang == .clone) return clone(queue, key);
             if (lang == .fn_ptr_trait) return address(queue, key);
             const kind: ty.ClosureKind = switch (lang) {
-                .@"fn" => .fn_,
-                .fn_mut => .fn_mut,
-                .fn_once => .fn_once,
+                .@"fn", .async_fn => .fn_,
+                .fn_mut, .async_fn_mut => .fn_mut,
+                .fn_once, .async_fn_once => .fn_once,
                 else => return false,
             };
             const args = ts.items(f.args);
             if (args.len != 2) return false;
             switch (ts.tag(args[0].term())) {
-                .closure, .fn_def, .fn_ptr => {},
+                .closure, .coroutine_closure, .fn_def, .fn_ptr => {},
                 else => return false,
             }
             try method(queue, key, kind, args[0].term(), args[1].term());
@@ -382,7 +387,7 @@ fn clone(queue: anytype, key: T) !bool {
     const t = args[0].term();
     const fields: []const T = switch (ts.get(t)) {
         .fn_def, .fn_ptr, .arbitrary_int, .pattern => &.{},
-        .closure => try queue.layout.captures(t),
+        .closure, .coroutine_closure => try queue.layout.captures(t),
         .tuple => |x| blk: {
             const out = try queue.scratch.alloc(T, ts.items(x.elems).len);
             for (out, ts.items(x.elems)) |*to, elem| to.* = elem.term();
@@ -419,7 +424,10 @@ fn clone(queue: anytype, key: T) !bool {
     }
     try b.operands.appendSlice(b.a, values);
     try b.statements.append(b.a, .{ .assign = .{ .place = .of(out), .value = .{ .aggregate = .{
-        .kind = if (ts.tag(t) == .tuple) .tuple else .{ .closure = .{ .def = ts.get(t).closure.def, .args = ts.get(t).closure.args } },
+        .kind = switch (ts.get(t)) {
+            inline .closure, .coroutine_closure => |c| .{ .closure = .{ .def = c.def, .args = c.args } },
+            else => .tuple,
+        },
         .fields = .{ .start = @intCast(fields.len), .len = @intCast(fields.len) },
     } } } });
     try b.end(.return_);
@@ -452,9 +460,12 @@ fn method(queue: anytype, key: T, wanted: ty.ClosureKind, callable: T, tuple: T)
     const callee: g.Operand = switch (ts.get(callable)) {
         .fn_ptr => .{ .copy = value },
         .fn_def => .{ .constant = .{ .ty = callable, .value = .zero_sized } },
-        .closure => |closure| blk: {
+        inline .closure, .coroutine_closure => |closure| blk: {
             const target = try ts.make(.{ .fn_def = .{ .def = closure.def, .args = closure.args } });
-            const kind = (try q.callable(closure.def)).kind;
+            const info = try q.callable(closure.def);
+            const kind = info.kind;
+            // The closure ends here, and the future would still borrow from it.
+            if (info.lends and wanted == .fn_once) return error.GapAsyncClosureByValue;
             const receiver: g.Operand = if (kind == wanted) .{ .move = .of(self) } else borrow: {
                 const mutable = kind == .fn_mut;
                 const l = try b.local(try ts.make(.{ .ref = .{ .ty = callable, .mutability = if (mutable) .mut else .not, .region = .re_erased } }));

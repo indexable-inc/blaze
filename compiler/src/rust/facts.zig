@@ -367,7 +367,7 @@ fn Walk(comptime To: type) type {
         fn token(w: *Self, p: Place, t: u32) void {
             const tokens = &w.c.sources()[@backingInt(p.buffer)].tokens;
             w.out.word(@backingInt(tokens.tags[t]));
-            const text = tokens.text[t];
+            const text = tokens.text.at(t);
             if (text != .empty) w.out.bytes(w.c.symbols.get(text));
             const edition = tokens.editionAt(t);
             if (edition != w.c.options.edition) {

@@ -267,7 +267,7 @@ fn Uses(comptime Q: type) type {
         small: [8]struct { name: ids.Symbol, value: Use } = undefined,
         len: usize = 0,
         spill: IdMap(ids.Symbol, Use) = .empty,
-        text: []const ids.Symbol = undefined,
+        text: @import("../syntax/tokens.zig").Tokens.Words = undefined,
         t: *const tree.Tree = undefined,
 
         fn get(self: *Self, name: ids.Symbol) ?*Use {
@@ -277,10 +277,10 @@ fn Uses(comptime Q: type) type {
 
         fn mark(self: *Self, tok: tree.Token, pos: Position) void {
             if (pos == .header) {
-                if (self.text[@backingInt(tok)] == @import("../symbols.zig").known("'_")) self.elided +|= 1;
+                if (self.text.at(@backingInt(tok)) == @import("../symbols.zig").known("'_")) self.elided +|= 1;
                 return;
             }
-            const value = self.get(self.text[@backingInt(tok)]) orelse return;
+            const value = self.get(self.text.at(@backingInt(tok))) orelse return;
             switch (pos) {
                 .input => value.input = true,
                 .output => value.output = true,
@@ -306,6 +306,14 @@ fn Uses(comptime Q: type) type {
             self.walk(f.generics, .predicate);
             for (try q.active(d, f.params)) |n| self.walk(n, .input);
             self.walk(f.ret, .output);
+            if (f.flags.is_async) self.everyOutput();
+        }
+
+        /// The result captures each lifetime, so one that no input names is chosen by the caller.
+        fn everyOutput(self: *Self) void {
+            for (self.small[0..self.len]) |*slot| slot.value.output = true;
+            var it = self.spill.iterator();
+            while (it.next()) |slot| slot.value_ptr.output = true;
         }
 
         fn list(self: *Self, nodes: tree.List, pos: Position) void {
@@ -363,7 +371,13 @@ fn Uses(comptime Q: type) type {
                 .ty_impl => |x| switch (pos) {
                     .header => {}, // an argument of its own
                     .input => self.list(x.bounds, .predicate),
-                    .output, .predicate => self.list(x.bounds, pos),
+                    .predicate => self.list(x.bounds, pos),
+                    .output => {
+                        self.list(x.bounds, pos);
+                        for (self.t.list(x.bounds)) |b| {
+                            if (self.t.tag(b) == .bound_use) break;
+                        } else if (lowering.capturesAll(self.worker, self.owner, self.worker.source(self.owner), n)) self.everyOutput();
+                    },
                 },
                 .ty_macro => self.expansion(n, pos),
                 .ty_path => |x| self.walk(x.path, pos),
