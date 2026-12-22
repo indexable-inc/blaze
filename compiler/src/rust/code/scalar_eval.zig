@@ -161,9 +161,16 @@ const layout = @import("../layout/mod.zig");
 pub const Int = struct {
     bytes: u8,
     signed: bool,
+    /// Bits at the top of the storage that repeat the sign, or are zero.
+    spare: u8 = 0,
 
     pub fn of(ts: ty.Types, whole: ty.Ty) !Int {
         const t = ts.bare(whole);
+        if (ts.tag(t) == .arbitrary_int) {
+            const v = ts.get(t).arbitrary_int.value;
+            const size: u8 = @intCast((try layout.widths.scalar(ts, t)).size);
+            return .{ .bytes = size, .signed = v.signed, .spare = size * 8 - v.bits };
+        }
         if (ts.tag(t) != .prim) return error.GapNonInteger;
         const p = ts.get(t).prim;
         const signed = switch (p) {
@@ -188,7 +195,45 @@ pub const Int = struct {
         return if (self.signed and bits & high != 0) bits | ~self.mask() else bits;
     }
 
+    /// The bits of the value itself, without what fills the storage.
+    pub fn low(self: Int, bits: u128) u128 {
+        return bits & (self.mask() >> @intCast(self.spare));
+    }
+
+    /// The low bits as the storage holds them.
+    pub fn word(self: Int, bits: u128) u128 {
+        const v = self.low(bits);
+        const sign = (self.mask() >> @intCast(self.spare)) +% 1 >> 1;
+        return if (self.signed and self.spare != 0 and v & sign != 0) (v | ~(sign - 1)) & self.mask() else v;
+    }
+
+    /// The nearest value to a value of the storage.
+    pub fn clamp(self: Int, bits: u128) u128 {
+        if (self.spare == 0 or self.word(bits) == bits) return bits;
+        const max = self.mask() >> @intCast(self.spare + @intFromBool(self.signed));
+        return if (self.signed and self.extend(bits) >> 127 != 0) ~max & self.mask() else max;
+    }
+
+    /// An odd width computes in 128 bits, where only a product can overflow.
+    fn odd(self: Int, op: graph.BinaryOp, x: u128, y: u128) !Result {
+        const width = self.bytes * 8 - self.spare;
+        const shift = op == .shl or op == .shr;
+        const a = self.extend(x);
+        const b = if (shift) y % width else self.extend(y);
+        const r = if (self.signed) try computeInteger(i128, op, a, b) else try computeInteger(u128, op, a, b);
+        switch (op) {
+            .eq, .ne, .lt, .le, .gt, .ge => return r,
+            .shl, .shr => return .{ .bits = self.word(r.bits), .overflow = y >= width },
+            .div, .rem => if (self.signed and b == std.math.maxInt(u128) and self.low(0 -% a) == self.low(a) and a != 0) return error.DivisionOverflow,
+            .add, .sub, .mul, .bit_and, .bit_or, .bit_xor => {},
+            .cmp, .offset => unreachable,
+        }
+        const bits = self.word(r.bits);
+        return .{ .bits = bits, .overflow = r.overflow or self.extend(bits) != r.bits };
+    }
+
     pub fn binary(self: Int, op: graph.BinaryOp, x: u128, y: u128) !Result {
+        if (self.spare != 0) return self.odd(op, x, y);
         switch (self.bytes) {
             inline 1, 2, 4, 8, 16 => |n| {
                 if (self.signed) return computeInteger(@Int(.signed, 8 * n), op, x, y);

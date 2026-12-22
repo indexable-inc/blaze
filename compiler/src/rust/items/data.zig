@@ -308,6 +308,18 @@ pub fn hasAttribute(q: anytype, d: Def, comptime name: []const u8) bool {
     return false;
 }
 
+/// The first attribute of `d` that `allowed` does not name. One with a path belongs to a tool.
+pub fn attributeOutside(q: anytype, d: Def, allowed: []const []const u8) ?[]const u8 {
+    for (q.attrs(d)) |p| {
+        const attr = Attribute.get(q, d, p) orelse continue;
+        const name = q.text(attr.name);
+        for (allowed) |x| {
+            if (std.mem.eql(u8, x, name)) break;
+        } else return name;
+    }
+    return null;
+}
+
 /// The feature without which no constant may use `d`.
 pub fn constFeature(q: anytype, d: Def) ?[]const u8 {
     return feature(q, d, "rustc_const_unstable");

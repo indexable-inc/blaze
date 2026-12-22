@@ -83,6 +83,7 @@ comptime {
     _ = @import("ladder/plan.zig");
     _ = @import("ladder/reject.zig");
     _ = @import("ladder/render.zig");
+    _ = @import("ladder/rows.zig");
     _ = @import("ladder/score.zig");
     _ = @import("project/commands.zig");
     _ = @import("project/confined.zig");
@@ -112,6 +113,7 @@ comptime {
     _ = @import("rust/code/slices.zig");
     _ = @import("rust/code/virtual.zig");
     _ = @import("rust/code/wide.zig");
+    _ = @import("rust/code/width_test.zig");
     _ = @import("rust/edition.zig");
     _ = @import("rust/flow/build/format.zig");
     _ = @import("rust/flow/build/quad.zig");
@@ -210,6 +212,7 @@ comptime {
     _ = @import("rust/tests/body/integers.zig");
     _ = @import("rust/tests/body/opaque.zig");
     _ = @import("rust/tests/body/operator.zig");
+    _ = @import("rust/tests/body/passes/naked.zig");
     _ = @import("rust/tests/body/passes/patterns.zig");
     _ = @import("rust/tests/body/pattern.zig");
     _ = @import("rust/tests/body/scope.zig");

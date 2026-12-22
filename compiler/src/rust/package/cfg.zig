@@ -150,6 +150,7 @@ const native = [_]S{
     "target_pointer_width=\"64\"",
 };
 // A stored build-script output is keyed by the flags in their order, so a flag that moves costs every output.
+const unwinds = [_]S{"panic=\"unwind\""};
 const aborts = [_]S{"panic=\"abort\""};
 const apple = [_]S{
     "target_env=\"\"",
@@ -211,7 +212,7 @@ const wasm = [_]S{
     "target_vendor=\"unknown\"",
 };
 const platforms = [_]struct { triple: S, cfg: []const S }{
-    .{ .triple = "aarch64-apple-darwin", .cfg = &(common ++ aborts ++ native ++ apple ++ [_]S{
+    .{ .triple = "aarch64-apple-darwin", .cfg = &(common ++ unwinds ++ native ++ apple ++ [_]S{
         "target_arch=\"aarch64\"",
         "target_feature=\"aes\"",
         "target_feature=\"crc\"",
@@ -321,7 +322,7 @@ test "rust.package every unit cfg round trips through target selection" {
     var buf: [160]u8 = undefined;
     for (platforms) |platform| {
         const cfg = try flags(platform.triple, .target);
-        try std.testing.expectEqual(Panic.abort, try panic(platform.triple, .target));
+        try std.testing.expectEqual(if (std.mem.eql(u8, platform.triple, "aarch64-apple-darwin")) Panic.unwind else .abort, try panic(platform.triple, .target));
         try std.testing.expectEqual(Panic.unwind, try panic(platform.triple, .host));
         // Only the panic strategy tells the sides apart.
         for (cfg, try flags(platform.triple, .host)) |x, y| {
