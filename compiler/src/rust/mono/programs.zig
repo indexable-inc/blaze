@@ -41,6 +41,16 @@ pub const whole = [_]Program{
     \\    println!("{} {}", &(Unit)  [1], & Unit
     \\        [1]);
     \\    println!("{} {} {:?} {:?}", line!(), pass!(column!()), numbers!(), tokens!((line!(), column!())));
+    \\    std::panic::set_hook(Box::new(|p| println!("{} {:?}", p.location().unwrap(), p.payload().downcast_ref::<&str>())));
+    \\    let n = std::env::args().count();
+    \\    let all: [fn(usize); 10] = [|_| panic!(), |_| panic!("plain"), |n| panic!("gone {n}"), |n| panic!("gone {}", n), |n| std::panic::panic_any(n),
+    \\        |n| assert!(n == 0), |n| assert!(n == 0, "said"), |n| assert!(n == 0, "said {n}"), |_| unreachable!(), |n| unreachable!("at {}", n)];
+    \\    for f in all { let _ = std::panic::catch_unwind(|| f(n)); }
+    \\    let _ = std::panic::catch_unwind(|| tokens!(panic!("through {}", n)));
+    \\    let _ = std::panic::catch_unwind(|| pass!(assert!(n == 0, "through")));
+    \\    let _ = std::panic::catch_unwind(|| { if n == 1 { todo!("later") } });
+    \\    let _ = std::panic::catch_unwind(|| assert_ne!(n, 1));
+    \\    let _ = std::panic::take_hook();
     \\    assert_eq!(line(), "x", "{}", line());
     \\}
     },
