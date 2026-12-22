@@ -215,9 +215,11 @@ pub const Imports = struct {
     /// Bytes of every symbol name and library path, with terminators.
     pool_size: u64,
 
-    pub const Error = error{ InvalidSymbol, ImageTooLarge, TooManyLibraries, TooManySections, UnsupportedLibrary, OutOfMemory };
+    pub const Error = error{ InvalidSymbol, ImageTooLarge, TooManyLibraries, TooManySections, UnsupportedSegment, UnsupportedLibrary, OutOfMemory };
 
     pub fn init(a: std.mem.Allocator, symbols: []const []const u8, initialized: bool, threads: ?ThreadSections, unwinds: bool, sections: []const ssa.Section) Error!Imports {
+        // The linker makes a segment for each other name, and `getsectiondata` finds sections by it.
+        for (sections) |s| if (s.len != 0 and !std.mem.eql(u8, s.segment, if (s.global) "__DATA" else "__TEXT")) return error.UnsupportedSegment;
         // The code starts on the second page.
         const commands = commandSize(symbols.len != 0, initialized, threads, unwinds, sections);
         if (commands > CS_PAGE_SIZE - mach_hdr_size) return error.TooManySections;
@@ -651,12 +653,20 @@ test "rust.code Mach-O imports name the library that holds each symbol" {
         try t.expectEqual(ordinal, value & 0x1ff);
         try t.expectEqualStrings("_shared", std.mem.sliceTo(names[value >> 9 ..], 0));
     }
+    // A name can have the mark that ends a library.
+    const odd = try ssa.Import.parse("!stop! now?");
+    try t.expect(odd.library == null and odd.weak);
+    try t.expectEqualStrings("stop! now", odd.name);
+    // One of the program's own segments, and a static that can change among the code.
+    for ([_][]const u8{ ".own", "__TEXT" }) |segment| {
+        try t.expectError(error.UnsupportedSegment, Imports.init(a, &.{}, true, null, false, &.{.{ .segment = segment, .name = "end", .global = true, .at = 0, .len = 8, .alignment = 8 }}));
+    }
     const long: [CS_PAGE_SIZE / 2]u8 = @splat('x');
     var buf: [3][]u8 = undefined;
     for (&buf, "abc") |*s, c| s.* = try std.fmt.allocPrint(a, "{c}/{s}!f", .{ c, long });
     defer for (buf) |s| a.free(s);
     try t.expectError(error.TooManyLibraries, Imports.init(a, &buf, false, null, false, &.{}));
-    for ([_][]const u8{ "", "?", "!f", "lib!", "lib!?", "a\x00b" }) |bad| try t.expectError(error.InvalidSymbol, Imports.init(a, &.{bad}, false, null, false, &.{}));
+    for ([_][]const u8{ "", "?", "!", "lib!", "lib!?", "a\x00b" }) |bad| try t.expectError(error.InvalidSymbol, Imports.init(a, &.{bad}, false, null, false, &.{}));
 }
 
 test "rust.code a library import runs in the JIT and in an executable" {

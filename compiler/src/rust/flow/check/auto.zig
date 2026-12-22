@@ -314,7 +314,10 @@ pub fn Auto(comptime Q: type) type {
                     defer w.depth -= 1;
                     return w.visit(x);
                 };
-                w.lost = outlives.mentions(ts, t);
+                // The item of a generic type stands for itself.
+                var self = ts.items(k.alias.args)[0].term();
+                while (ts.tag(self) == .alias and ts.get(self).alias.kind == .projection) self = ts.items(ts.get(self).alias.args)[0].term();
+                w.lost = ts.tag(self) != .param and outlives.mentions(ts, t);
                 return t;
             }
         };

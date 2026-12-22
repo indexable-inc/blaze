@@ -850,6 +850,7 @@ test "rust.names macros written in a loop use its label, given blocks end statem
         .{ "macro_rules! s { ($crate::$x:ident) => { 1 }; ($($t:tt)*) => { nope }; } fn f() { s!(crate::A); }", 1 },
         // A path from a call keeps the caller's names, in its arguments too.
         .{ "mod p { pub struct P<T, U>(T, U); impl<T, U> P<T, U> { pub fn parse(_: u8) -> u8 { 1 } } pub fn go<F>(_: F, x: u8) -> u8 { x } } macro_rules! T { [,] => { $crate::p::P<u8, u8> } } macro_rules! pm { ($t:ident as $y:ty) => { 1 }; ($t:ident with $q:path) => { match $crate::p::go($q, $t) { x => x } }; } use p::P; struct M; fn f(attr: u8) { let a = pm!(attr with P<M, T![,]>::parse); a; }", 0 },
+        .{ "struct A<T> { x: T } macro_rules! m { ($p:path, $f:ident) => { fn a<T>($p { .. }: A<T>) {} fn b<T>(v: A<T>) { let $p { $f: _, .. } = v; } fn c<T>(v: A<T>) { match v { $p { .. } => {} } } } } m!(A<T>, x);", 0 },
         .{ "struct P<T>(T); impl<T> P<T> { const N: usize = 1; } macro_rules! n { ($q:path, $r:path) => { [0; $q] == [0; $r] } } fn f() { n!(P<<u8 as I>::T>::N, P<[u8; (1 < 2) as usize]>::N); } trait I { type T; }", 0 },
         .{ "#[macro_use(x)] macro_rules! a { () => {} } a!();", 0 },
         .{ "#[macro_use(x)] mod a {}", 1 },
