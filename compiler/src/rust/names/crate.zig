@@ -124,6 +124,8 @@ pub const Crate = struct {
     foreign: List(?*const Crate) = .empty,
     matchers: Map(Arm, @import("match.zig").Matcher) = .empty,
     emitted: @import("builtin/scope.zig").Emitted = .{},
+    /// Where the walk that expands macros now is, for the macros that a builtin expands in its own arguments.
+    reader: @import("builtin/scope.zig").Reader = .items,
     current: Snapshot = .{},
     frames: List(Frame) = .empty,
     sites: List(Snapshot) = .empty,
