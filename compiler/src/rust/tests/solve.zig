@@ -2147,6 +2147,15 @@ test "rust.body a call through an AsyncFn bound returns a future of what the bou
     t.row("fn f(){let x:u8=h(async|n|n.n());}", null);
     t.row("fn f(){let x:N=h(async|n|n.n());}", true);
     t.row("fn f(){let x:u8=g(|n|async{n.n()});}", error.InferredMethodReceiver);
+    // Only what a later call asks of the future says what the closure's body gives.
+    const never = " trait Ro{type C;} fn m2<H:Ro,R>(h:H,f:impl AsyncFnOnce(W<H::C>)->W<R>)->impl Fu<Output=W<R>>{pe()} struct Pe<T>(T); impl<T> Fu for Pe<T>{type Output=T;} fn pe<T>()->Pe<T>{loop{}} struct W<R>(R); fn need(f:impl Fu<Output=W<u8>>){} fn m<R>(f:impl AsyncFnOnce(N)->W<R>)->impl Fu<Output=W<R>>{pe()} ";
+    t.row("fn f(){need(m(|_|pe()))}" ++ never, null);
+    t.row("fn f(){let x=m(|_|pe()); need(x);}" ++ never, null);
+    t.row("fn f(){let (n,x)=(1u8,m(|_|pe())); need(x);}" ++ never, null);
+    t.row("fn f<H:Ro>(h:H){let x=m2(h,|_|pe()); need(x);}" ++ never, null);
+    t.row("fn f(){need(m(|_|pe::<W<bool>>()))}" ++ never, true);
+    t.row("fn f(){need(m(p1))} fn p1<T>(n:N)->Pe<T>{loop{}}" ++ never, null);
+    t.row("fn f(){need(m(p1))} fn p1<T>(n:u8)->Pe<T>{loop{}}" ++ never, true);
     // An async closure is cloned and copied as its captures are.
     t.row("fn f(x:u8,d:D){cl(async move||{see(&d)}); cp(async move||{see(&x)}); cp(async||{see(&x)});}", null);
     t.row("fn f(d:D){let c=async move||{see(&d)}; let e=c.clone(); cl(c); cl(e);}", null);
