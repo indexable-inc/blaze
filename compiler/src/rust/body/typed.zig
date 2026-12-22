@@ -19,6 +19,7 @@ pub const Kind = union(enum) {
     borrow: struct { mutability: ty.Mutability, two_phase: bool },
     borrow_raw: ty.Mutability,
     reify_fn,
+    /// To another pointer type for the same function: an unsafe one, or one with fewer lifetimes in its binder.
     unsafe_fn,
     closure_fn: struct { is_unsafe: bool },
     mut_to_const_ptr,
