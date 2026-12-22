@@ -364,6 +364,7 @@ fn argument(ts: ty.Types, op: g.Operand) !u32 {
     return ts.get(op.constant.value.term).ct_int.w0;
 }
 
+/// For messages. `type_name.zig` has the text that a program sees.
 pub fn typeName(queue: anytype, t: T) ![]const u8 {
     var text: std.Io.Writer.Allocating = .init(queue.scratch);
     types.show.writePaths(&text.writer, queue.ts, queue.q, t) catch return error.OutOfMemory;
@@ -557,7 +558,7 @@ pub const Rewrite = struct {
                 const n = try constant(r.ts, wide, try types.digest.of(r.a, queue.a, r.ts, queue.q, &queue.type_names, t));
                 break :blk try r.transmute(queue, .{ .constant = .{ .ty = wide, .value = .{ .term = n } } }, dest);
             },
-            .type_name => .{ .use = try queue.string(try typeName(queue, generics[0].term()), dest) },
+            .type_name => .{ .use = try queue.string(try @import("type_name.zig").of(queue, generics[0].term()), dest) },
             inline .float_to_int, .int_to_int => |_, kind| .{ .cast = .{ .kind = @field(g.CastKind, @tagName(kind)), .value = args[0], .ty = dest } },
             .box_write => blk: {
                 const t = generics[0].term();

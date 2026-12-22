@@ -37,7 +37,7 @@ pub const Enum = struct {
         for (adt.variants, variants) |variant, *types| {
             if (variant.discriminant == .explicit) explicit = true;
             const elems = try cache.arena.alloc(ty.Ty, variant.fields.len);
-            for (variant.fields, elems) |id, *out| out.* = try @import("../types/fold.zig").eraseAll(ts, try cache.fieldType(id, a.args));
+            for (variant.fields, elems) |id, *out| out.* = try @import("../types/fold.zig").forCode(ts, try cache.fieldType(id, a.args));
             types.* = elems;
         }
         var result: Enum = .{ .count = @intCast(variants.len), .variants = variants, .info = try cache.get(t) };

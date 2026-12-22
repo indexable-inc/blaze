@@ -361,7 +361,7 @@ pub fn Cache(comptime Q: type) type {
             const out = try self.arena.alloc(ty.Ty, list.len);
             for (list, out) |capture, *slot| {
                 if (capture.sort != .ty) return error.InvalidCaptureType;
-                slot.* = try @import("../types/fold.zig").eraseAll(self.types, try self.normal(capture.term()));
+                slot.* = try @import("../types/fold.zig").forCode(self.types, try self.normal(capture.term()));
             }
             return out;
         }

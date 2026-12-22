@@ -156,6 +156,7 @@ const reflective =
     \\#[rustc_intrinsic] const unsafe fn transmute<T,U>(x:T)->U;
     \\#[rustc_intrinsic] unsafe fn float_to_int_unchecked<F,I>(x:F)->I;
     \\#[rustc_intrinsic] const fn fsub_algebraic<T>(a:T,b:T)->T;
+    \\trait First{type X;} trait Both:First<X=u8>{type Y;} struct N<const K:i8>;
     \\struct Id{data:[*const ();2]} struct Text{at:*const [u8;64],len:usize}
     \\const fn id<T:PointeeSized>()->u128{unsafe{transmute(type_id::<T>())}}
     \\trait Shape {} struct W<T>(T); struct V<T>(T); mod inner{pub struct Deep; pub fn work(){}}
@@ -177,6 +178,11 @@ test "rust.code types have identities and names" {
         "id::<(u8,u16)>()!=id::<(u16,u8)>() && id::<((u8,),u8)>()!=id::<(u8,(u8,))>() && id::<dyn Shape>()!=id::<W<u8>>()",
         // A lifetime that a pointer binds is part of its type.
         "id::<for<'a> fn(&'a u8)>()!=id::<fn(&'static u8)>() && id::<for<'a,'b> fn(&'a u8,&'b u8)>()!=id::<for<'a> fn(&'a u8,&'a u8)>()",
+        "id::<for<'a> fn(&'a u8,&'static u8)>()!=id::<for<'a> fn(&'static u8,&'a u8)>() && id::<W<for<'a> fn(&'a u8)->&'a u8>>()!=id::<W<for<'a> fn(&'a u8)->&'static u8>>()",
+        // Only the places of its lifetimes make a binder, not their names or order.
+        "id::<for<'a,'b> fn(&'a u8,&'b i8)>()==id::<for<'b,'a> fn(&'a u8,&'b i8)>() && id::<for<'a,'b> fn(&'a u8,&'b u8,&'a u8)>()!=id::<for<'a,'b> fn(&'a u8,&'b u8,&'b u8)>()",
+        // What a supertrait says is no part of the object's type.
+        "id::<dyn Both<X=u8,Y=i8>>()==id::<dyn Both<Y=i8>>() && id::<dyn Both<Y=u8>>()!=id::<dyn Both<Y=i8>>()",
         // Two items with one name, in two blocks of one function.
         "({struct L;id::<L>()})!=({struct L;id::<L>()})",
     }) |case| {
@@ -192,6 +198,9 @@ test "rust.code types have identities and names" {
         .{ "[*mut u8;3]", "[*mut u8; 3]" },
         .{ "fn(u8)", "fn(u8)" },
         .{ "&'static dyn Shape", "&dyn entry::Shape" },
+        .{ "for<'a> fn(&'a u8,&'static u8)->&'a i8", "fn(&'_ u8, &u8) -> &'_ i8" },
+        .{ "dyn Both<X=u8,Y=i8>", "dyn entry::Both<Y = i8>" },
+        .{ "N<{-3}>", "entry::N<-3>" },
     }) |case| {
         const call = "{let t:Text=unsafe{transmute(type_name::<{s}>())}; let want=b\"{s}\"; let mut i=0; let mut ok=t.len=={d}; while ok&&i<{d}{ok=unsafe{(*t.at)[i]==want[i]}; i+=1;} ok}";
         const body = try std.mem.replaceOwned(u8, a, try std.mem.replaceOwned(u8, a, call, "::<{s}>", try std.fmt.allocPrint(a, "::<{s}>", .{case[0]})), "{s}", case[1]);

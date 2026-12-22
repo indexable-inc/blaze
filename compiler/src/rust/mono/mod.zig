@@ -137,7 +137,7 @@ const Constants = struct {
         const value = try fold.mapChildren(q.ts, t, self);
         if (q.ts.tag(value) != .ct_unevaluated) return value;
         const ct = q.ts.get(value).ct_unevaluated;
-        const key: Item = .{ .def = ct.def, .args = try fold.eraseAll(q.ts, ct.args) };
+        const key: Item = .{ .def = ct.def, .args = try fold.forCode(q.ts, ct.args) };
         return q.structural(key);
     }
 };
@@ -273,6 +273,8 @@ pub const Queue = struct {
     asks: ?*record.Asks = null,
     /// In a lane: the instance depends on what only a program knows.
     outside: bool = false,
+    /// The crate of the program. A lane has none, and lets each program that reads a record look up its symbols again.
+    root: ?*const names.Crate = null,
 
     /// What asks a queue has its address, so it is where it stays by now.
     pub fn attach(self: *Queue) void {
@@ -612,7 +614,7 @@ pub const Queue = struct {
         var result = if (args == T.no_args) term else try fold.subst(ts, term, args);
         const open = ts.flags(result);
         if (open.has_param or open.has_infer or open.has_placeholder) {
-            result = try fold.eraseAll(ts, result);
+            result = try fold.forCode(ts, result);
             const left = ts.flags(result);
             if (left.has_param or left.has_infer or left.has_placeholder) return error.GapOpenInstance;
         }
@@ -625,7 +627,7 @@ pub const Queue = struct {
         while (ts.flags(result).has_alias) : (steps += 1) {
             if (steps == 128) return error.OpaqueReturnDepth;
             // `<V as Tr<'static>>::A`: the lifetimes in `V` are erased, and an impl can ask for the same one in both.
-            result = try fold.eraseAll(ts, result);
+            result = try fold.forCode(ts, result);
             const before = result;
             var reveal: Reveal = .{ .queue = self };
             result = try reveal.visit(result);
@@ -635,7 +637,7 @@ pub const Queue = struct {
             var solver = types.solve.Solver(*DB.Worker).init(self.q, &table, &self.solve_cache, T.no_args);
             if ((try solver.normalize(&result)).status != .yes or result == before) return adapters.missing(self, before, before, error.GapInstanceNormalization);
         }
-        result = try fold.eraseAll(ts, result);
+        result = try fold.forCode(ts, result);
         const f = ts.flags(result);
         if (f.has_err or f.has_infer or f.has_placeholder or f.has_param) return error.GapOpenInstance;
         if (f.has_alias) return adapters.missing(self, result, result, error.GapInstanceNormalization);
@@ -1305,9 +1307,14 @@ pub const Queue = struct {
         self.unwinding.ends.set(end, key);
     }
 
+    /// Whether `crate` is part of the program. A session holds the crates of many, and each can define the same symbol.
+    pub fn holds(self: *const Queue, crate: *const names.Crate) bool {
+        return (self.root orelse return true).sees(crate.options.id);
+    }
+
     /// Reads the `global_asm!` blocks of every crate. In a lane a block that fails defines nothing.
     pub fn assemblies(self: *Queue, coverage: ?*Coverage, lane: bool) !void {
-        for (self.q.db.crates) |crate| for (crate.rows.items(.kind), 0..) |kind, i| {
+        for (self.q.db.crates) |crate| if (self.holds(crate)) for (crate.rows.items(.kind), 0..) |kind, i| {
             if (kind != .global_asm) continue;
             const d = try Def.init(crate.options.id, @intCast(i));
             self.q.why = null;
@@ -1590,7 +1597,7 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
     if (measurement) |m| q.query_scratch = m.backing;
     const local = try a.create(tys.Types.Local);
     try local.init(a);
-    var queue: Queue = .{ .layout = .{ .arena = a, .types = q.types, .items = &q }, .a = a, .scratch = a, .q = &q, .out = out, .c = try .init(root, .intern), .tupled = try root.intern("rust-call"), .ts = .{ .global = db.types.global, .local = local }, .pool = .{ .allocator = a, .module = &out.module }, .panic = try root.options.cfg.panic() };
+    var queue: Queue = .{ .layout = .{ .arena = a, .types = q.types, .items = &q }, .a = a, .scratch = a, .q = &q, .out = out, .c = try .init(root, .intern), .tupled = try root.intern("rust-call"), .ts = .{ .global = db.types.global, .local = local }, .pool = .{ .allocator = a, .module = &out.module }, .panic = try root.options.cfg.panic(), .root = root };
     queue.attach();
     queue.solve_cache.wide = try .create(a);
     queue.compare = out.compare;

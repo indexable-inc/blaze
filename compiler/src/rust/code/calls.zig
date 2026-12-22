@@ -359,9 +359,9 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
             location = instance.location;
             break :blk instance.signature;
         },
-        .fn_ptr => |ptr| blk: {
+        .fn_ptr => blk: {
             callee = .{ .indirect = try c.operand(call.callee) };
-            break :blk ptr.sig;
+            break :blk try @import("../types/fold.zig").called(c.ts, t);
         },
         else => return error.GapCallee,
     };

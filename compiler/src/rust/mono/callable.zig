@@ -336,7 +336,7 @@ pub fn pointed(queue: anytype, closure: T, pointer: T) !T {
     extended[args.len] = .of(.ty, pointer);
     const key = try ts.make(.{ .fn_def = .{ .def = c.def, .args = try ts.list(extended) } });
     if (queue.made.contains(key)) return key;
-    const sig = ts.get(ts.get(pointer).fn_ptr.sig).sig;
+    const sig = ts.get(try @import("../types/fold.zig").called(ts, pointer)).sig;
     if (sig.flags.variadic or sig.abi != .empty) return error.InvalidClosurePointer;
     const types = ts.items(sig.tys);
     const n: u32 = @intCast(types.len - 1);

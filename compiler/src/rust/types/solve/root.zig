@@ -847,7 +847,7 @@ pub fn Solver(comptime Q: type) type {
         /// A declared term as this table compares it. The types of an instance keep no lifetime, not even
         /// a binder's own: `for<'a> fn(&'a u8)`.
         pub fn asCompared(s: *Self, t: Term) !Term {
-            if (s.cache.reveal != null) return fold.eraseAll(s.ts, t);
+            if (s.cache.reveal != null) return fold.forCode(s.ts, t);
             return if (s.table.erased) fold.eraseKnown(s.ts, t) else t;
         }
         /// Matching ignored each `'static` in the header.
@@ -1994,7 +1994,7 @@ pub fn Solver(comptime Q: type) type {
             };
             const vars = try s.ts.list(all);
             if (answer != .unsure) return .{ .result = yes, .args = vars };
-            const own = if (s.cache.reveal != null) try fold.eraseAll(s.ts, pattern) else if (s.table.erased) try fold.eraseStatic(s.ts, pattern) else pattern;
+            const own = if (s.cache.reveal != null) try fold.forCode(s.ts, pattern) else if (s.table.erased) try fold.eraseStatic(s.ts, pattern) else pattern;
             const header = try fold.subst(s.ts, own, vars);
             if (!s.ts.flags(header).has_alias) return if (try eq(s.table, header, args)) .{ .result = yes, .args = vars } else refuted;
             // In `impl<S: Tr> D<H<S>> for M<S::X>` the second argument says what S is, and `[T; 4 - 1]`

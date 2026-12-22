@@ -84,7 +84,7 @@ fn alone(q: anytype, d: Def) bool {
     if (q.kind(d) != .anon_const) return false;
     return switch (q.column(d, .const_context)) {
         .argument, .array_length, .parameter => !@import("../../items/data.zig").hasFeature(q, .{ .crate = d.crate, .index = 0 }, "generic_const_exprs"),
-        .repeat_count, .condition, .inline_body => false,
+        .repeat_count, .condition, .inline_body, .block => false,
     };
 }
 
