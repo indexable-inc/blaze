@@ -19,11 +19,14 @@ const Match = struct { args: T, sig: T, receiver: ?T = null };
 
 pub fn attempt(c: anytype, s: anytype, at: Expr, target: T, cand: Candidate, dot: bool, commit: bool) anyerror!?Match {
     var met: Met = .{};
+    var output: ?T = null;
     if (dot) {
         const declared = try c.q.signature(cand.item);
         if (!declared.has_self) return null;
         // Most candidates take another form of receiver than the one that is tried, and are refused by what is written.
         if (!commit and !try met.receiver(c, declared.sig, cand.item, target)) return null;
+        const tys = c.ts.items(c.ts.field(declared.sig, .sig, .tys));
+        output = tys[tys.len - 1].term();
     }
     const snap = c.table.snapshot();
     const n = c.pending.items.len;
@@ -73,6 +76,11 @@ pub fn attempt(c: anytype, s: anytype, at: Expr, target: T, cand: Candidate, dot
         for (c.table.owed.items[mark..]) |*o| o.at = at;
     }
     if (commit or !cand.is_trait) try calls.bounds(c, at, cand.parent, args);
+    // `Either::iter(&self) -> <&L as IntoIterator>::IntoIter`: rustc passes over a method of the type's own whose result
+    // cannot be, and tries what the type dereferences to. The method's other bounds are errors at the call.
+    if (!commit and !cand.is_trait) if (output) |out| if (c.ts.flags(out).has_alias) {
+        _ = try calls.deferProjections(c, at, try fold.substErase(c.ts, out, args));
+    };
     if (commit) {
         try calls.bounds(c, at, cand.item, args);
     } else if (cand.is_trait and comptime @hasField(@TypeOf(c.*), "method_goals")) {
@@ -91,24 +99,8 @@ pub fn attempt(c: anytype, s: anytype, at: Expr, target: T, cand: Candidate, dot
             .overflow => return error.MethodPredicateOverflow,
         }
     }
-    if (!commit and !cand.is_trait and !try returns(c, s, cand.item, args)) return null;
     accept = commit;
     return if (commit) .{ .args = args, .sig = sig, .receiver = receiver } else .{ .args = .no_args, .sig = .err };
-}
-
-/// Whether each associated type that an inherent function returns can have a value. As in rustc, one that has none
-/// passes the function over: `Either<Ref<S>, &S>::iter` gives way to `S::iter`. The function's other bounds do not.
-fn returns(c: anytype, s: anytype, item: Def, args: T) !bool {
-    if (c.q.kind(item) != .assoc_fn) return true;
-    const tys = c.ts.items(c.ts.field((try c.q.signature(item)).sig, .sig, .tys));
-    const written = tys[tys.len - 1].term();
-    if (!c.ts.flags(written).has_alias) return true;
-    var output = try fold.substErase(c.ts, written, args);
-    return switch ((try s.normalize(&output)).status) {
-        .no => false,
-        .yes, .ambiguous => true,
-        .overflow => error.MethodPredicateOverflow,
-    };
 }
 
 /// A method's declared receiver against the one that is tried, without making a term or a variable.
