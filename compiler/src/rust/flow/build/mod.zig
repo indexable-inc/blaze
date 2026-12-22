@@ -807,8 +807,8 @@ const Builder = struct {
             .block => |v| {
                 // They run where the constant is borrowed.
                 const stmts = if (s.forever) &.{} else s.h.list(v.stmts);
-                try adjust.outer(s, stmts);
-                const begin = s.active.items.len;
+                try adjust.outer(s, stmts, v.labelled);
+                var begin = s.active.items.len;
                 const exit = if (v.labelled) try s.block() else null;
                 if (exit) |x| s.labels[i] = .{ .exit = x, .head = null, .dest = d, .mark = begin };
                 for (stmts) |st| switch (st) {
@@ -818,11 +818,13 @@ const Builder = struct {
                         const at = s.h.pat_origins[@backingInt(l.pat)];
                         if (adjust.super(s, l)) |init| {
                             const base = s.active.items.len;
-                            var kept = base;
-                            const value = try adjust.initializer(s, l.pat, init, &kept);
-                            if (kept != base) return error.GapSuperLet;
+                            const value = try adjust.taken(s, l.pat, init);
+                            if (s.map[@backingInt(s.h.pats[@backingInt(l.pat)].bind.local)] == null) try s.declare(l.pat, at);
                             try s.initialize(l.pat, value, at);
-                            try s.end(base, at);
+                            if (s.active.items.len == base) continue;
+                            // The temporaries of the initializer belong to what the block is in.
+                            if (base != begin or v.labelled) return error.GapSuperLet;
+                            begin = s.active.items.len;
                             continue;
                         }
                         if (l.else_.unwrap()) |other| {
