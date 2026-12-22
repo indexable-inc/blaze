@@ -226,8 +226,8 @@ pub const Waits = struct {
     rooted: usize = 0,
 
     const end = std.math.maxInt(u32);
-    /// `ignores`: its proof ignored a lifetime.
-    const Slot = struct { goal: Goal, state: enum { ready, waiting, done }, ignores: bool = false };
+    /// `ignores`: its proof ignored a lifetime. `settled`: nothing that the body still learns can decide it.
+    const Slot = struct { goal: Goal, state: enum { ready, waiting, done }, ignores: bool = false, settled: bool = false };
 
     pub fn deinit(w: *Waits, a: std.mem.Allocator) void {
         inline for (.{ &w.slots, &w.links, &w.heads, &w.ready, &w.stalled, &w.readers, &w.restless, &w.first, &w.shared }) |list| list.deinit(a);
@@ -388,9 +388,13 @@ pub const Waits = struct {
     }
 
     fn stall(w: *Waits, c: anytype, i: u32, reader: bool) !void {
-        w.slots.items[i].state = .waiting;
+        const slot = &w.slots.items[i];
+        slot.state = .waiting;
+        const pred = try c.table.resolve(slot.goal.pred);
+        // An expansion would only split it into goals that say as little: twice as many each time, without end.
+        slot.settled = !reader and !pred.isLocal() and c.ts.tag(pred) == .is_trait;
+        if (slot.settled) return;
         try w.stalled.append(c.a, i);
-        const pred = try c.table.resolve(w.slots.items[i].goal.pred);
         var watch: Watch = .{ .w = w, .table = &c.table, .slot = i, .bodies = reader };
         defer watch.seen.deinit(c.a);
         _ = try watch.visit(pred);
