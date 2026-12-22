@@ -227,13 +227,15 @@ test "rust.items inline constants keep their syntactic expectation after expansi
     const Input = struct {
         fn read(_: std.mem.Allocator, _: []const u8) ![]const u8 {
             return
-            \\macro_rules! check { () => { 1 } }
+            \\macro_rules! check { () => { 1 }; (a) => { if false {} }; (b) => { { true } } }
             \\struct Wrapper<const N:usize>([u8; N]);
             \\fn custom<T,const B:bool>() {}
             \\const fn fill<const N:usize>() -> [u8; N] { [1; N] }
             \\type Bytes = [u8; ((5 - 2))];
             \\fn f() {
             \\    const { check!(); };
+            \\    let _ = const { check!(a) };
+            \\    let _ = const { check!(b) };
             \\    if const { true } {}
             \\    let _ = [0; const { 2 }];
             \\    let _ = const { 3 };
@@ -257,7 +259,7 @@ test "rust.items inline constants keep their syntactic expectation after expansi
     try t.expectEqual(0, cr.faults().len);
     var db = try items.Database(front.Crate).init(a, symbols, global, &.{&cr}, &.{cr.rows.len}, 1);
     var q = db.worker(a, 0);
-    const expected = [_]?ty.Term{ .unit, .bool, .usize, null, .bool, .prim(.u32) };
+    const expected = [_]?ty.Term{ .unit, .unit, .bool, .bool, .usize, null, .bool, .prim(.u32) };
     var count: usize = 0;
     for (db.definitions) |d| {
         if (q.kind(d) != .anon_const or q.kind(q.row(d).parent) != .fn_ or q.name(q.row(d).parent) != try q.symbol("f")) continue;

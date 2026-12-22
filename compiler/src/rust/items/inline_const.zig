@@ -37,7 +37,7 @@ fn declared(q: anytype, d: Def, path: Index) Error!?ty.Ty {
     return if (fixed(q, t)) t else null;
 }
 
-pub fn infer(q: anytype, d: Def, tail: Index) Error!?ty.Ty {
+fn infer(q: anytype, d: Def, tail: Index) Error!?ty.Ty {
     const tr = &q.source(d).tree;
     switch (tr.get(tail)) {
         .expr_path => |x| return declared(q, d, x.path),
@@ -208,4 +208,60 @@ fn groundArgs(q: anytype, d: Def, def: Def, path: Index) Error!?ty.List {
     var ctx: Context = .{};
     const actual = try paths.args(q, d, &ctx, def, args, .no_args);
     return if (fixed(q, actual)) actual else null;
+}
+
+// Only forms whose type is fixed without contextual body inference.
+pub fn inlineConstant(q: anytype, d: Def) Error!ty.Ty {
+    return blockType(q, d, q.row(d).place.node, 0);
+}
+
+fn expandedType(q: anytype, d: Def, n: Index, depth: u32) Error!ty.Ty {
+    if (depth >= 128) return q.fail(d, "inline constant expansion depth");
+    const out = q.db.crates[d.crate].output(.{ .buffer = q.bufferOf(d), .node = n }) orelse return q.fail(d, "inline constant macro tail");
+    const saved = q.expansion;
+    defer q.expansion = saved;
+    q.expansion = .{ .owner = d, .depth = q.stack.items.len, .buffer = out.buffer };
+    return tailType(q, d, out.node, depth + 1);
+}
+
+fn blockType(q: anytype, d: Def, n: Index, depth: u32) Error!ty.Ty {
+    const tr = &q.source(d).tree;
+    const stmts = tr.list(tr.as(.block, n).stmts);
+    if (stmts.len == 0) return .unit;
+    const last = stmts[stmts.len - 1];
+    const tail = switch (tr.get(last)) {
+        .stmt_expr => |s| if (s.attrs.len != 0) return q.fail(d, "conditional inline constant tail") else if (s.semi == .yes) return .unit else unparen(tr, s.value),
+        .stmt_macro => |s| if (s.attrs.len != 0) return q.fail(d, "conditional inline constant tail") else if (s.semi == .yes) return .unit else return expandedType(q, d, last, depth),
+        .stmt_empty, .stmt_let => return .unit,
+        else => return q.fail(d, "inline constant requires body inference"),
+    };
+    return tailType(q, d, tail, depth);
+}
+
+fn tailType(q: anytype, d: Def, n: Index, depth: u32) Error!ty.Ty {
+    const tr = &q.source(d).tree;
+    const tail = unparen(tr, n);
+    if (tail == .none) return q.fail(d, "missing inline constant tail");
+    switch (tr.get(tail)) {
+        .block => |b| if (b.kind == .plain and b.attrs.len == 0 and b.label.unwrap() == null) {
+            if (depth >= 128) return q.fail(d, "inline constant block depth");
+            return blockType(q, d, tail, depth + 1);
+        },
+        .expr_macro => return expandedType(q, d, tail, depth),
+        .expr_cast => |x| {
+            if (tr.tag(x.ty) == .ty_path) {
+                const p = q.path(d, tr.as(.ty_path, x.ty).path) orelse return q.fail(d, "inline cast type");
+                if (p.unresolved == 0 and p.res == .prim) return .prim(p.res.prim);
+            }
+        },
+        .expr_tuple => |x| if (x.elems.len == 0) return .unit,
+        .expr_if => |x| if (x.else_ == .none) return .unit,
+        .expr_binary => |x| switch (x.op) {
+            .eq, .ne, .lt, .le, .gt, .ge, .and_, .or_ => return .bool,
+            .add, .sub, .mul, .div, .rem, .bit_and, .bit_or, .bit_xor, .shl, .shr => {},
+        },
+        else => {},
+    }
+    if (try infer(q, d, tail)) |result| return result;
+    return q.fail(d, "inline constant requires body inference");
 }

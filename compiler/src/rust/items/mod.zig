@@ -166,7 +166,7 @@ pub fn Database(comptime Names: type) type {
                 return &q.db.crates[d.crate].sources()[@backingInt(p.buffer)];
             }
             // Child queries on the same definition start at its declaration.
-            fn bufferOf(q: *Q, d: Def) ids.Buffer {
+            pub fn bufferOf(q: *Q, d: Def) ids.Buffer {
                 if (q.expansion) |e| if (e.owner == d and e.depth == q.stack.items.len) return e.buffer;
                 return q.row(d).place.buffer;
             }
@@ -240,7 +240,7 @@ pub fn Database(comptime Names: type) type {
                 switch (q.row(d).const_context) {
                     .array_length => return .prim(.usize),
                     .condition => return .prim(.bool),
-                    .inline_body => return @import("lower.zig").inlineConstant(q, d),
+                    .inline_body => return @import("inline_const.zig").inlineConstant(q, d),
                     .parameter => |parameter_def| {
                         const declared = try q.typeOf(parameter_def);
                         const flags = q.types.flags(declared);
