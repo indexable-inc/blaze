@@ -281,14 +281,14 @@ pub fn evalOffset(frame: *eval.Frame, dst: eval.Slot, lhs: g.Operand, rhs: g.Ope
     const elem = try element(frame.ts, frame.table, dst.t);
     const src = try frame.pointerOperand(lhs);
     if (src.t != dst.t) return error.PointerTypeMismatch;
-    const base = try frame.mem.readPointer(src.address, 8);
+    const base = try frame.mem.readPointer(src.address, src.by(8));
     try frame.consume(lhs, src);
     const index = try frame.operand(rhs);
     if (!counts(index.t)) return error.PointerTypeMismatch;
     const word: u64 = @truncate(index.bits);
     const n: i128 = if (index.t == ty.Ty.prim(.isize)) @as(i64, @bitCast(word)) else word;
     const delta = std.math.cast(i64, n * (try frame.shape(elem)).size) orelse return error.PointerOffsetOverflow;
-    try frame.mem.writePointer(dst.address, 8, try frame.mem.offset(base, delta));
+    try frame.mem.writePointer(dst.address, dst.by(8), try frame.mem.offset(base, delta));
 }
 
 fn copyType(ts: ty.Types, table: ?*const places.records_api.Table, from: ty.Ty, to: ty.Ty, count: ty.Ty) !ty.Ty {
@@ -308,10 +308,10 @@ pub fn copyNonoverlapping(c: *C, op: Copy) !void {
 }
 pub fn evalCopy(frame: *eval.Frame, op: Copy) !void {
     const src = try frame.pointerOperand(op.from);
-    const from = try frame.mem.readPointer(src.address, 8);
+    const from = try frame.mem.readPointer(src.address, src.by(8));
     try frame.consume(op.from, src);
     const dst = try frame.pointerOperand(op.to);
-    const to = try frame.mem.readPointer(dst.address, 8);
+    const to = try frame.mem.readPointer(dst.address, dst.by(8));
     try frame.consume(op.to, dst);
     const n = try frame.operand(op.count);
     const elem = try copyType(frame.ts, frame.table, src.t, dst.t, n.t);
