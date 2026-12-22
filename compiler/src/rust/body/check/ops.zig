@@ -135,7 +135,7 @@ pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
         const target = c.ts.get(y.fn_ptr.sig).sig;
         var actual = c.ts.get(cl.signature.sig).sig;
         actual.flags.is_unsafe = target.flags.is_unsafe;
-        if (y.fn_ptr.regions != cl.signature.regions or !try eq(&c.table, try c.ts.make(.{ .sig = actual }), try fold.erase(c.ts, y.fn_ptr.sig))) return c.fault(e, .mismatched_types, a, b);
+        if ((cl.signature.regions == 0 and y.fn_ptr.regions != 0) or !try eq(&c.table, try c.ts.make(.{ .sig = actual }), try fold.erase(c.ts, y.fn_ptr.sig))) return c.fault(e, .mismatched_types, a, b);
         try c.adjust(e, .{ .closure_fn = .{ .is_unsafe = target.flags.is_unsafe } }, b);
         return b;
     }
@@ -145,10 +145,12 @@ pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
         return coerce(c, e, reified, b);
     }
     if (x == .fn_ptr and y == .fn_ptr) {
-        var sig = c.ts.get(x.fn_ptr.sig).sig;
-        if (!sig.flags.is_unsafe and c.ts.get(y.fn_ptr.sig).sig.flags.is_unsafe) {
-            sig.flags.is_unsafe = true;
-            if (try eq(&c.table, try c.ts.make(.{ .fn_ptr = .{ .regions = x.fn_ptr.regions, .sig = try c.ts.make(.{ .sig = sig }) } }), b)) {
+        var sig = c.ts.get(try fold.erase(c.ts, x.fn_ptr.sig)).sig;
+        const widens = !sig.flags.is_unsafe and c.ts.get(y.fn_ptr.sig).sig.flags.is_unsafe;
+        // `for<'a> fn(&'a u8)` serves as `fn(&'static u8)`. Flow asks whether the binders allow it.
+        if (widens or x.fn_ptr.regions != y.fn_ptr.regions) {
+            sig.flags.is_unsafe = sig.flags.is_unsafe or widens;
+            if (try eq(&c.table, try c.ts.make(.{ .sig = sig }), try fold.erase(c.ts, y.fn_ptr.sig))) {
                 try c.adjust(e, .unsafe_fn, b);
                 return b;
             }
