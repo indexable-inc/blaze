@@ -221,6 +221,8 @@ fn apply(in: *Inputs, op: ssa.Op) anyerror!?u32 {
     return switch (op) {
         // Part of every function here, or erased before code generation.
         .param, .ret, .block, .const_u64, .nop, .copy, .trap => return null,
+        // A landing pad is a whole graph: `regalloc_check_test.zig` builds one.
+        .unwind, .caught => return null,
         .phi, .jump, .branch => blk: {
             if (op != .branch) return null;
             const ways = [_]u32{ try b.createBlock(), try b.createBlock(), try b.createBlock() };
@@ -243,6 +245,7 @@ fn apply(in: *Inputs, op: ssa.Op) anyerror!?u32 {
         },
         .str_ptr => try b.strPtr(try m.addRodata(a, "text"), 4),
         .extern_addr => try b.externAddr(try m.internExternSym(a, "symbol")),
+        .thread_addr => try b.threadAddr(0),
         .global_addr => try b.globalAddr(try m.addGlobal(a, "global", 8)),
         .add, .sub, .mul, .udiv, .sdiv, .urem, .bit_and, .bit_or, .bit_xor, .shl, .lsr, .asr, .umulh, .adds_c, .subs_b, .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => if (ty != .u64) return null else try b.binop(op, ty, try in.x(), try in.y()),
         .fadd, .fsub, .fmul, .fdiv => if (!ty.isFloat()) return null else try b.binop(op, ty, try in.x(), try in.y()),

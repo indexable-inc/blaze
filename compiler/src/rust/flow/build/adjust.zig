@@ -10,31 +10,54 @@ const fold = @import("../../types/fold.zig");
 /// The place that `e` names, or a temporary with its value.
 pub fn initial(s: anytype, e: h.Expr) anyerror!g.Place {
     const i = @backingInt(e);
-    switch (s.h.exprs[i]) {
-        .local, .field, .downcast, .index => return s.rawPlace(e),
-        .path => if (s.t.resolution[i] == .local or static(s, e) != null) return s.rawPlace(e),
-        .unary => |v| if (v.op == .deref) return s.rawPlace(e),
-        else => {},
-    }
+    if (named(s, e)) return s.rawPlace(e);
     if (try s.promotions.place(s, e)) |p| return p;
     const o = s.h.expr_origins[i];
-    const temp = if (s.facts.lasting.contains(e)) blk: {
+    const temp = if (s.extended.get(e)) |l| g.Place.of(l) else if (s.facts.lasting.contains(e)) blk: {
         const l = try s.local(s.t.expr_ty[i], true, .empty, o);
         try s.emit(.{ .storage_live = l }, o);
         break :blk g.Place.of(l);
-    } else try s.temp(s.t.expr_ty[i], o);
+    } else {
+        const own = try s.temp(s.t.expr_ty[i], o);
+        try s.rawValue(e, own);
+        try s.settle(own.local, o);
+        return own;
+    };
     try s.rawValue(e, temp);
     return temp;
+}
+/// The expression names a place, so it needs no temporary.
+fn named(s: anytype, e: h.Expr) bool {
+    const i = @backingInt(e);
+    return switch (s.h.exprs[i]) {
+        .local, .field, .downcast, .index => true,
+        .path => s.t.resolution[i] == .local or static(s, e) != null,
+        .unary => |v| v.op == .deref,
+        else => false,
+    };
 }
 pub fn static(s: anytype, e: h.Expr) ?@import("../../ids.zig").Def {
     const r = s.t.resolution[@backingInt(e)];
     return if (r == .item and s.facts.statics.contains(r.item.def)) r.item.def else null;
 }
+/// A static whose address is one constant. Each thread has its own copy of the others.
+pub fn shared(s: anytype, e: h.Expr) ?@import("../../ids.zig").Def {
+    const def = static(s, e) orelse return null;
+    return if (s.facts.statics.get(def).?.thread) null else def;
+}
 pub fn address(s: anytype, e: h.Expr) anyerror!g.Place {
     const i = @backingInt(e);
     const o = s.h.expr_origins[i];
     const def = static(s, e) orelse return error.GapItemPlace;
-    const ptr = try s.ts.make(.{ .ptr = .{ .ty = s.t.expr_ty[i], .mutability = s.facts.statics.get(def).? } });
+    const info = s.facts.statics.get(def).?;
+    if (info.thread) {
+        // A reference, also to a `static mut`: borrows through a raw pointer could outlive the thread.
+        const ref = try s.ts.make(.{ .ref = .{ .region = .re_erased, .ty = s.t.expr_ty[i], .mutability = info.mutability } });
+        const tmp = try s.temp(ref, o);
+        try s.assign(tmp, .{ .thread_local = def }, o);
+        return s.project(tmp, .deref);
+    }
+    const ptr = try s.ts.make(.{ .ptr = .{ .ty = s.t.expr_ty[i], .mutability = info.mutability } });
     const tmp = try s.temp(ptr, o);
     try s.assign(tmp, .{ .use = .{ .constant = .{ .ty = ptr, .value = .{ .static = def } } } }, o);
     return s.project(tmp, .deref);
@@ -157,7 +180,8 @@ pub fn cast(s: anytype, value: h.Expr, d: g.Place, t: ty.Ty, o: h.Origin) anyerr
         return s.assign(d, .{ .cast = .{ .kind = .int_to_int, .ty = t, .value = .{ .copy = tag } } }, o);
     }
     // A coercion already made the value, so the cast changes no more than regions.
-    if (try fold.erase(s.ts, s.result(value)) == try fold.erase(s.ts, t)) {
+    // From one raw pointer to another it is still a cast: the two lifetimes need not agree.
+    if (from != .ptr and try fold.erase(s.ts, s.result(value)) == try fold.erase(s.ts, t)) {
         // `r as &mut T` borrows from `r` again and does not move it.
         if (from == .ref and from.ref.mutability == .mut) return borrow(s, .{ .raw = false, .mutability = from.ref.mutability }, try s.project(try s.place(value), .deref), d, o);
         return s.assign(d, .{ .use = try s.operand(value) }, o);
@@ -182,36 +206,51 @@ pub fn borrowed(s: anytype, e: h.Expr) anyerror!g.Place {
     return initial(s, e);
 }
 
-// Allocate the extending temporary before evaluating its operands. This
-// keeps those operands on the statement side of the cleanup boundary.
+/// Allocates the temporaries that live as long as the bindings before it evaluates anything, so
+/// that every other one is on the statement's side of the cleanup boundary.
 pub fn initializer(s: anytype, pat: h.Pat, e: h.Expr, mark: *usize) anyerror!g.Operand {
-    const i = @backingInt(e);
+    try extends(s, pat, e);
+    mark.* = s.active.items.len;
     const j = @backingInt(pat);
-    const first = s.active.items.len;
-    try extend(s, e, 0);
-    if (mark.* == first) mark.* = s.active.items.len;
-    if (s.t.pat_mode[j] == .ref) {
-        const p = try borrowed(s, e);
-        if (s.active.items.len > mark.* and s.active.items[mark.*] == p.local) mark.* += 1;
-        return s.read(s.result(e), p);
-    }
-    if (s.h.pats[j] != .bind) return @import("pattern.zig").scrutinee(s, e);
-    if (s.h.exprs[i] == .borrow) {
-        const b = s.h.exprs[i].borrow;
-        if (static(s, b.value) == null and @import("promote.zig").Promotions.eligible(s, b) == null) {
-            const p = try borrowed(s, b.value);
-            if (s.active.items.len > mark.* and s.active.items[mark.*] == p.local) mark.* += 1;
-            const o = s.h.expr_origins[i];
-            const d = try s.temp(s.t.expr_ty[i], o);
-            try borrow(s, b, p, d, o);
-            const steps = s.t.adjusts[s.t.adjust_at[i]..s.t.adjust_at[i + 1]];
-            if (steps.len == 0) return s.read(s.result(e), d);
-            const adjusted = try s.temp(s.result(e), o);
-            try applyTo(s, e, d, adjusted, steps);
-            return s.read(s.result(e), adjusted);
-        }
-    }
+    if (s.t.pat_mode[j] == .ref) return s.read(s.result(e), try borrowed(s, e));
+    if (s.h.pats[j] != .bind or s.h.pats[j].bind.sub != .none) return @import("pattern.zig").scrutinee(s, e);
     return s.operand(e);
+}
+
+/// Starts the temporaries that a `let` with this pattern gives the scope of its bindings.
+pub fn extends(s: anytype, pat: h.Pat, e: h.Expr) !void {
+    try extend(s, e, 0);
+    if (try lends(s, pat, 0)) try hold(s, e, 0);
+}
+/// The pattern says `ref` itself. A binding that borrows by its default mode does not count.
+fn lends(s: anytype, pat: h.Pat, depth: usize) anyerror!bool {
+    if (depth >= 128) return error.GapPatternDepth;
+    const list = switch (s.h.pats[@backingInt(pat)]) {
+        .bind => |b| return b.mode.by_ref or if (b.sub.unwrap()) |sub| try lends(s, sub, depth + 1) else false,
+        .struct_ => |x| {
+            for (s.h.list(x.fields)) |f| if (try lends(s, f.pat, depth + 1)) return true;
+            return false;
+        },
+        .tuple_struct => |x| x.elems,
+        inline .tuple, .slice, .or_ => |x| x,
+        .box => |x| return lends(s, x, depth + 1),
+        else => return false,
+    };
+    for (s.h.list(list)) |x| if (try lends(s, x, depth + 1)) return true;
+    return false;
+}
+/// Starts the temporary of each value that the place `e` is in, the innermost first: what
+/// borrows from another ends before it.
+fn hold(s: anytype, e: h.Expr, depth: usize) anyerror!void {
+    if (depth >= 128) return error.GapExpressionDepth;
+    const i = @backingInt(e);
+    switch (s.h.exprs[i]) {
+        inline .field, .index, .borrow => |x| try hold(s, x.value, depth + 1),
+        .unary => |u| if (u.op == .deref) try hold(s, u.value, depth + 1),
+        else => {},
+    }
+    if (!named(s, e) and !s.facts.promoted.base.contains(e) and !s.extended.contains(e))
+        try s.extended.put(s.a, e, (try s.temp(s.t.expr_ty[i], s.h.expr_origins[i])).local);
 }
 
 /// The initializer of a `super let`.
@@ -231,7 +270,9 @@ pub fn outer(s: anytype, stmts: []const h.Stmt) !void {
         const pat = s.h.pats[@backingInt(p)];
         if (pat != .bind or pat.bind.sub != .none or st.let.else_ != .none) return error.GapSuperLet;
         // The enclosing `let` started them already.
-        if (s.map[@backingInt(pat.bind.local)] == null) try s.declare(p, s.h.pat_origins[@backingInt(p)]);
+        if (s.map[@backingInt(pat.bind.local)] != null) continue;
+        try s.declare(p, s.h.pat_origins[@backingInt(p)]);
+        try extends(s, p, super(s, st.let).?);
     };
 }
 
@@ -244,7 +285,11 @@ fn extend(s: anytype, e: h.Expr, depth: usize) anyerror!void {
             if (b.tail.unwrap()) |tail| try extend(s, tail, depth + 1);
             return;
         },
-        .borrow => |b| return extend(s, b.value, depth + 1),
+        .borrow => |b| {
+            if (shared(s, b.value) != null or @import("promote.zig").Promotions.eligible(s, b) != null) return;
+            try extend(s, b.value, depth + 1);
+            return hold(s, b.value, 0);
+        },
         .cast => |c| return extend(s, c.value, depth + 1),
         .array, .tuple => |r| s.h.list(r),
         .call => |c| if (s.t.resolution[@backingInt(c.callee)] == .item and s.facts.constructors.contains(s.t.resolution[@backingInt(c.callee)].item.def)) s.h.list(c.args) else return,
@@ -255,6 +300,10 @@ fn extend(s: anytype, e: h.Expr, depth: usize) anyerror!void {
         .if_ => |x| {
             try extend(s, x.then, depth + 1);
             if (x.else_.unwrap()) |other| try extend(s, other, depth + 1);
+            return;
+        },
+        .match => |m| {
+            for (s.h.list(m.arms)) |arm| try extend(s, arm.body, depth + 1);
             return;
         },
         else => return,
@@ -278,15 +327,6 @@ pub const Annotations = struct {
     pub fn collect(self: *Annotations, s: anytype) !void {
         for (s.t.annotations) |ann| {
             if (unconstrained(s, ann)) continue;
-            // A projection without a lifetime in its text matters if what it stands for has one.
-            if (!s.ts.flags(ann.ty).has_region) {
-                const stands = switch (ann.on) {
-                    .pat => |p| s.t.pat_ty[@backingInt(p)],
-                    inline .expr, .args, .owner => |e| s.t.expr_ty[@backingInt(e)],
-                };
-                const flags = s.ts.flags(stands);
-                if (!flags.has_hidden and !flags.has_region) continue;
-            }
             switch (ann.on) {
                 .pat => |p| {
                     if (s.h.pats[@backingInt(p)] != .bind or s.t.pat_mode[@backingInt(p)] != .move) return error.GapPatternAnnotation;

@@ -23,6 +23,7 @@ pub const Emitted = struct {
     exit: usize,
     frame: u32,
     alignment: u32,
+    landings: []const common.Landing = &.{},
     pub const Edge = struct { end: usize, block: ?u32 };
 };
 
@@ -46,6 +47,7 @@ const sysv = check.Abi{
     .volatiles = vectors_lost | regs(&.{ RAX, RCX, RDX, RSI, RDI, 8, 9, 10, 11 }),
     .preserved = regs(&.{ RBX, RBP, 12, 13, 14, 15 }),
     .pinned = regs(&.{15}),
+    .thread = regs(&.{RCX}),
     .syscall_args = &.{ RDI, RSI, RDX, 10, 8, 9 },
     .syscall_number = RAX,
     .memchr = .{ RCX, 10, 11 },
@@ -98,12 +100,16 @@ pub fn input(a: std.mem.Allocator, f: *const ssa.Function, kind: Convention, loc
     var data: List = .empty;
     var globals: List = .empty;
     var externs: List = .empty;
-    // The reference names the displacement, after `e8` or `48 8d 05`.
+    var threads: List = .empty;
+    // The reference names the displacement, after `e8` or `48 8d 05`, except a thread-local's.
     for (refs) |ref| switch (ref) {
         .call => |p| try calls.append(a, .{ .pos = p.word_idx - 1, .value = p.callee }),
         .function => |p| try functions.append(a, .{ .pos = p.word_idx - 3, .rd = RAX, .value = p.target_fn }),
         .data => |p| try data.append(a, .{ .pos = p.word_idx - 3, .rd = RAX, .value = p.rodata_offset }),
-        .global => |p| try globals.append(a, .{ .pos = p.word_idx - 3, .rd = RAX, .value = p.offset }),
+        .global => |p| switch (p.target) {
+            .global => |offset| try globals.append(a, .{ .pos = p.word_idx - 3, .rd = RAX, .value = offset }),
+            .thread => |number| try threads.append(a, .{ .pos = p.word_idx, .rd = RAX, .value = number }),
+        },
         .external => |p| try externs.append(a, .{ .pos = p.word_idx - 3, .rd = RAX, .value = p.sym_id }),
     };
     // Realigning SP leaves a gap of unknown size. Any size but zero tells an
@@ -117,7 +123,8 @@ pub fn input(a: std.mem.Allocator, f: *const ssa.Function, kind: Convention, loc
         .marks = e.marks,
         .starts = starts,
         .jumps = jumps.items,
-        .patches = .{ .call = calls.items, .fn_ptr = functions.items, .str_ptr = data.items, .global_addr = globals.items, .extern_addr = externs.items },
+        .landings = e.landings,
+        .patches = .{ .call = calls.items, .fn_ptr = functions.items, .str_ptr = data.items, .global_addr = globals.items, .extern_addr = externs.items, .thread_addr = threads.items },
         .abi = abi,
         .entry_sp = top + link,
         .incoming = top + link + 8 + abi.shadow,

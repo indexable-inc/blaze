@@ -34,6 +34,7 @@ pub const Facts = struct {
     /// See `check/loans.zig`.
     args: ty.List = .no_args,
     paid: ?*@import("../check/constrain.zig").Paid = null,
+    needs: ?*@import("../check/constrain.zig").Needs = null,
     part: Part = .whole,
     captured: []const typed.Capture = &.{},
     mutable: []const bool = &.{},
@@ -53,7 +54,7 @@ pub const Facts = struct {
     behavior: IdMap(ty.Ty, Behavior) = .empty,
     /// Types that nothing proves `Sized`. Their values have no temporary.
     unsized: IdMap(ty.Ty, void) = .empty,
-    statics: IdMap(ids.Def, ty.Mutability) = .empty,
+    statics: IdMap(ids.Def, struct { mutability: ty.Mutability, thread: bool }) = .empty,
     constants: IdMap(ids.Def, void) = .empty,
     /// Expressions whose value is made once and lives forever.
     promoted: @import("promote.zig").Roots = .{},
@@ -534,11 +535,10 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
     };
     for (t.resolution) |r| if (r == .item) switch (q.kind(r.item.def)) {
         .static => {
-            // A borrow of it does not live forever.
-            if (@import("../../items/data.zig").hasAttribute(q, r.item.def, "thread_local")) return error.GapThreadLocal;
             const node = q.node(r.item.def);
             if (node != .item_static) return error.GapStaticOrigin;
-            try facts.statics.put(a, r.item.def, if (node.item_static.flags.is_mut) .mut else .not);
+            const thread = @import("../../items/data.zig").hasAttribute(q, r.item.def, "thread_local");
+            try facts.statics.put(a, r.item.def, .{ .mutability = if (node.item_static.flags.is_mut) .mut else .not, .thread = thread });
         },
         .const_, .assoc_const => try facts.constants.put(a, r.item.def, {}),
         else => {},
@@ -574,6 +574,10 @@ fn keep(facts: *Facts, a: std.mem.Allocator, h: *const hir.Body, t: *const typed
         .if_ => |x| {
             try keep(facts, a, h, t, x.then, depth + 1);
             return if (x.else_.unwrap()) |other| keep(facts, a, h, t, other, depth + 1);
+        },
+        .match => |m| {
+            for (h.list(m.arms)) |arm| try keep(facts, a, h, t, arm.body, depth + 1);
+            return;
         },
         .array, .tuple => |r| h.list(r),
         .call => |c| if (t.resolution[@backingInt(c.callee)] == .item and facts.constructors.contains(t.resolution[@backingInt(c.callee)].item.def)) h.list(c.args) else return,

@@ -28,9 +28,6 @@ test "rust.mono code rung scores shared demands once in a package" {
     const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
     var out = std.Io.Writer.Allocating.init(a);
     errdefer std.debug.print("{s}", .{out.written()});
-    // The rung emits for this host only, and refuses the others by name.
-    if (@import("builtin").os.tag != .macos or @import("builtin").cpu.arch != .aarch64)
-        return t.expectError(error.GapNativeTarget, ladder.command(a, t.io, &.{ root, "--rung=code", "--jobs=1" }, &out.writer));
     try t.expectEqual(0, try ladder.command(a, t.io, &.{ root, "--rung=code", "--jobs=1" }, &out.writer));
     try t.expect(std.mem.indexOf(u8, out.written(), "3 instances") != null);
     try tmp.dir.writeFile(t.io, .{ .sub_path = "root.rs", .data =
@@ -156,6 +153,9 @@ test "rust.mono recursion, repeated demands, scalar data and named failures" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     var out: Product = .{};
+    try t.expectError(error.BodyFault, single(arena.allocator(), try std.mem.concat(arena.allocator(), u8, &.{ prefix, "#[thread_local] static T:i32=9; static N:i32=T; fn leaf()->i32{ N }", entry }), null, &out));
+    try t.expectEqualStrings("thread_local_in_constant", out.fault.?);
+    out = .{};
     try t.expectError(error.GapStartRuntime, single(arena.allocator(), "fn main() {}", null, &out));
 }
 

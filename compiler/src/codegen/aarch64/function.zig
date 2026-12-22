@@ -53,6 +53,7 @@ pub fn compileFunction(
     rodata_patches: *std.ArrayListUnmanaged(RodataPatch),
     global_patches: *std.ArrayListUnmanaged(GlobalPatch),
     extern_patches: *std.ArrayListUnmanaged(ExternPatch),
+    landings: *std.ArrayListUnmanaged(types.Landing),
 ) CodegenError!u32 {
     if (original.machine) |m| {
         if (syscall_target.isSfi() or m.code.len % 4 != 0) return error.UnsupportedOp;
@@ -61,7 +62,7 @@ pub fn compileFunction(
             .call => |id| try call_patches.append(patch_allocator, .{ .word_idx = r.at / 4, .callee = id }),
             .function => |id| try fn_addr_patches.append(patch_allocator, .{ .word_idx = r.at / 4, .target_fn = id, .rd = r.register }),
             .rodata => |at| try rodata_patches.append(patch_allocator, .{ .word_idx = r.at / 4, .rodata_offset = at, .rd = r.register }),
-            .global => |at| try global_patches.append(patch_allocator, .{ .word_idx = r.at / 4, .offset = at, .rd = r.register }),
+            .global => |at| try global_patches.append(patch_allocator, .{ .word_idx = r.at / 4, .target = .{ .global = at }, .rd = r.register }),
             .external => |id| try extern_patches.append(patch_allocator, .{ .word_idx = r.at / 4, .sym_id = id, .rd = r.register }),
         };
         return m.frame;
@@ -122,7 +123,7 @@ pub fn compileFunction(
     var phi_moves: std.ArrayListUnmanaged(Move) = .empty;
 
     var marks: std.ArrayListUnmanaged(check.Mark) = .empty;
-    const calls: Calls = .{ .allocator = allocator, .code = code, .func = func, .mode = mode, .locs = locs };
+    const calls: Calls = .{ .allocator = allocator, .code = code, .func = func, .mode = mode, .locs = locs, .landings = landings, .landing_allocator = patch_allocator };
 
     for (func.blocks.items, 0..) |blk, b_idx_usize| {
         const b_idx: BlockId = @intCast(b_idx_usize);
@@ -240,7 +241,8 @@ pub fn compileFunction(
                 .block, .phi, .param, .argument_area, .stack_alloc, .nop => {},
                 .atomic_fence => {
                     if (mode == .sc_sfi_guard4g) return error.UnsupportedOp;
-                    if (func.insts.items(.aux)[i] != ssa.COMPILER_ONLY) try code.append(allocator, enc.dmbIsh());
+                    const kind = func.insts.items(.aux)[i];
+                    if (kind != ssa.COMPILER_ONLY) try code.append(allocator, if (kind == ssa.INSTRUCTIONS) enc.isbSy() else enc.dmbIsh());
                 },
                 .atomic_load, .atomic_store => {
                     if (mode.isSfi()) return error.UnconfinedMemForbiddenInSfi;
@@ -294,9 +296,16 @@ pub fn compileFunction(
                     if (op == .extern_addr) {
                         try extern_patches.append(allocator, .{ .word_idx = patch_idx, .sym_id = lhss[i], .rd = rd });
                     } else {
-                        try global_patches.append(allocator, .{ .word_idx = patch_idx, .offset = lhss[i], .rd = rd });
+                        try global_patches.append(allocator, .{ .word_idx = patch_idx, .target = .{ .global = lhss[i] }, .rd = rd });
                     }
                     if (dst.tag != .reg) try emitStoreToLoc(allocator, code, dst, rd);
+                },
+                .thread_addr => {
+                    if (mode.isSfi()) return error.UnconfinedMemForbiddenInSfi;
+                    const patch_idx: u32 = @intCast(code.items.len);
+                    try code.appendSlice(allocator, &.{ enc.NOP, enc.NOP, enc.NOP, enc.NOP });
+                    try global_patches.append(allocator, .{ .word_idx = patch_idx, .target = .{ .thread = lhss[i] }, .rd = 0 });
+                    try emitStoreToLoc(allocator, code, dst, 0);
                 },
                 .copy => {
                     const src_r = try emitLoadFromLoc(allocator, code, func, mode, locs[lhss[i]], SCR0);
@@ -420,7 +429,10 @@ pub fn compileFunction(
                 .call, .call_indirect => try calls.call(i, if (op == .call) .{ .direct = auxs[i] } else .{ .indirect = auxs[i] }, frame_size, scratch, &fuel_trap_patches, patch_allocator, call_patches),
                 .syscall => try calls.syscall(i, vectors, sum, syscall_target),
                 .memchr => try calls.memchr(i, page_safe),
-                .jump => {
+                // The unwinder put it in x0, which nothing before this has written.
+                .caught => if (dst.tag != .none) try emitStoreToLoc(allocator, code, dst, 0),
+                .jump, .unwind => {
+                    if (op == .unwind and mode.isSfi()) return error.UnsupportedOp;
                     const target = auxs[i];
                     try collectPhiMoves(scratch, func, b_idx, target, locs, &phi_moves);
                     try emitParallelMoves(allocator, code, func, mode, phi_moves.items);
@@ -516,6 +528,7 @@ pub fn compileFunction(
     }
 
     try frame.finish(allocator, code, mode, &allocation, div_trap_patches.items, fuel_trap_patches.items, branch_patches.items, block_word_off);
+    types.Landing.place(landings.items, block_word_off);
     const proved = if (check.on) try check.input(scratch, func, mode, &allocation, callee_clobbers, .{
         .code = code.items,
         .marks = marks.items,
@@ -528,11 +541,13 @@ pub fn compileFunction(
         .rodata = rodata_patches.items,
         .globals = global_patches.items,
         .externs = extern_patches.items,
+        .landings = landings.items,
     }, syscall_target == .linux_jit) else {};
     if (check.on) try check.verify(scratch, proved, code.items);
     if (mode != .native) return frame_size;
 
     const old: []const u32 = if (check.on) try scratch.dupe(u32, code.items) else &.{};
+    const old_landings: []const types.Landing = if (check.on) try scratch.dupe(types.Landing, landings.items) else &.{};
     const cuts: []u32 = if (check.on) try scratch.alloc(u32, old.len) else &.{};
     if (cold.len != 0) @import("branch.zig").hintCold(cold, code.items, branch_patches.items);
     const relocations: @import("peephole.zig").Patches = .{
@@ -542,12 +557,13 @@ pub fn compileFunction(
         .rodata = rodata_patches.items,
         .globals = global_patches.items,
         .externs = extern_patches.items,
+        .landings = landings.items,
         .cuts = cuts,
     };
     code.items.len = try @import("peephole.zig").optimize(scratch, code.items, .strict, relocations);
     if (check.on) try check.peephole_check.prove(scratch, .{
-        .old = .{ .words = old, .patches = proved.patches },
-        .new = .{ .words = code.items, .patches = try check.relocations(scratch, relocations) },
+        .old = .{ .words = old, .patches = proved.patches, .landings = old_landings },
+        .new = .{ .words = code.items, .patches = try check.relocations(scratch, relocations), .landings = landings.items },
         .calls = try check.calls(scratch, proved, old),
         .returned = check.returned(proved),
         .cuts = cuts,

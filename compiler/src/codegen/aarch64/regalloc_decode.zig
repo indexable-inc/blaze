@@ -40,6 +40,7 @@ pub const Emitted = struct {
     rodata: []const types.RodataPatch,
     globals: []const types.GlobalPatch,
     externs: []const types.ExternPatch,
+    landings: []const types.Landing = &.{},
 };
 
 fn regs(comptime list: []const u6) u64 {
@@ -49,6 +50,7 @@ fn regs(comptime list: []const u6) u64 {
 }
 
 const vectors_lost = @as(u64, 0xffff_ffff) << FP;
+const vectors_high = @as(u64, 0xffff_0000) << FP;
 const native = check.Abi{
     .args = &.{ 0, 1, 2, 3, 4, 5, 6, 7 },
     .sret = 8,
@@ -57,6 +59,7 @@ const native = check.Abi{
     .volatiles = vectors_lost | 0x7ffff | regs(&.{30}),
     .preserved = regs(&.{ 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30 }),
     .linker = regs(&.{ 16, 17, 30 }),
+    .thread = vectors_high | regs(&.{ 16, 17, 30 }),
     .syscall_args = &.{ 0, 1, 2, 3, 4, 5 },
     .syscall_number = 16,
     .memchr = .{ 0, 1, 2 },
@@ -141,6 +144,7 @@ pub fn input(a: std.mem.Allocator, f: *const ssa.Function, mode: types.CodegenMo
         .starts = e.starts,
         .jumps = jumps,
         .patches = try relocations(a, e),
+        .landings = e.landings,
         .masks = masks,
         .abi = abi,
         .entry_sp = allocation.frame_size,
@@ -157,9 +161,17 @@ pub fn relocations(a: std.mem.Allocator, e: anytype) !check.Patches {
         .call = try patches(a, e.calls, "callee"),
         .fn_ptr = try patches(a, e.functions, "target_fn"),
         .str_ptr = try patches(a, e.rodata, "rodata_offset"),
-        .global_addr = try patches(a, e.globals, "offset"),
+        .global_addr = try addresses(a, e.globals, .global),
+        .thread_addr = try addresses(a, e.globals, .thread),
         .extern_addr = try patches(a, e.externs, "sym_id"),
     };
+}
+
+const Target = @FieldType(types.GlobalPatch, "target");
+fn addresses(a: std.mem.Allocator, list: []const types.GlobalPatch, comptime kind: std.meta.Tag(Target)) ![]const check.Patch {
+    var out: std.ArrayListUnmanaged(check.Patch) = .empty;
+    for (list) |x| if (x.target == kind) try out.append(a, .{ .pos = x.word_idx, .rd = x.rd, .value = @field(x.target, @tagName(kind)) });
+    return out.items;
 }
 
 fn patches(a: std.mem.Allocator, list: anytype, comptime value: []const u8) ![]const check.Patch {

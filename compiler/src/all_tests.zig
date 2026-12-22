@@ -10,7 +10,6 @@ comptime {
     _ = @import("backend_tests/parallel.zig");
     _ = @import("backend_tests/pool.zig");
     _ = @import("backend_tests/sandbox.zig");
-    _ = @import("backend_tests/shallow.zig");
     _ = @import("backend_tests/targets.zig");
     _ = @import("cas.zig");
     _ = @import("cli/deploy_cmd.zig");
@@ -62,8 +61,6 @@ comptime {
     _ = @import("ir/opt/tests.zig");
     _ = @import("ir/opt/tests/control_flow.zig");
     _ = @import("ir/opt/tests/memory.zig");
-    _ = @import("ir/shallow_bridge.zig");
-    _ = @import("ir/verify_bundle.zig");
     _ = @import("ir/verify_packet.zig");
     _ = @import("know/mod.zig");
     _ = @import("l1_frontier.zig");
@@ -109,8 +106,6 @@ comptime {
     _ = @import("rust/flow/build/format.zig");
     _ = @import("rust/flow/build/quad.zig");
     _ = @import("rust/flow/check/init.zig");
-    _ = @import("rust/flow/check/origins.zig");
-    _ = @import("rust/flow/check/regions.zig");
     _ = @import("rust/flow/drops/coroutine.zig");
     _ = @import("rust/flow/drops/glue.zig");
     _ = @import("rust/flow/validate.zig");
@@ -241,6 +236,7 @@ comptime {
     _ = @import("rust/tests/types/solve_constant.zig");
     _ = @import("rust/tests/types/solve_root.zig");
     _ = @import("rust/tests/unions.zig");
+    _ = @import("rust/tests/unwinding.zig");
     _ = @import("rust/tests/witness.zig");
     _ = @import("rust/types/cache.zig");
     _ = @import("rust/types/fold.zig");

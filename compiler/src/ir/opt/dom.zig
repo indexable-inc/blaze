@@ -44,23 +44,13 @@ pub fn computeRpo(allocator: Allocator, func: *const Function, rpo_order: []u32,
     visited.set(0);
     var depth: usize = 1;
     var count: usize = 0;
-    const ops = func.insts.items(.op);
-    const rhss = func.insts.items(.rhs);
-    const auxs = func.insts.items(.aux);
     while (depth != 0) {
         const frame = &stack[depth - 1];
         const info = func.blocks.items[frame.block];
         if (info.inst_end > info.inst_start) {
-            const term = info.inst_end - 1;
-            const target = switch (ops[term]) {
-                .jump => if (frame.edge == 0) auxs[term] else NONE,
-                .branch => switch (frame.edge) {
-                    0 => rhss[term],
-                    1 => auxs[term],
-                    else => NONE,
-                },
-                else => NONE,
-            };
+            // Following the next block last places it first in the order.
+            const e = @import("cfg.zig").edges(func.insts.get(info.inst_end - 1));
+            const target = if (frame.edge == 2) NONE else if (e[1] == NONE) (if (frame.edge == 0) e[0] else NONE) else e[1 - frame.edge];
             if (target != NONE) {
                 frame.edge += 1;
                 if (target < n_blocks and !visited.get(target)) {

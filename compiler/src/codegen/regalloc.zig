@@ -121,9 +121,12 @@ pub fn For(comptime Config: type) type {
             break :blk bits;
         };
 
-        fn callMask(op: Op, target: u32, argc: usize, callee_clobbers: ?[]const u32) u16 {
+        fn callMask(func: *const Function, pos: usize, argc: usize, callee_clobbers: ?[]const u32) u16 {
+            if (func.insts.items(.op)[pos] == .thread_addr) return Config.THREAD_LOST orelse 0;
             const masks = callee_clobbers orelse return 0xffff;
-            if (op != .call or target >= masks.len) return 0xffff;
+            const target = func.insts.items(.aux)[pos];
+            // A mask says what survives a return, not what survives unwinding.
+            if (func.insts.items(.op)[pos] != .call or target >= masks.len or func.unwinds(pos)) return 0xffff;
             return @as(u16, @truncate(masks[target])) | argument_masks[@min(arg_regs.len, argc)];
         }
 
@@ -183,7 +186,7 @@ pub fn For(comptime Config: type) type {
                 const i: u32 = @intCast(idx);
                 uses.ends[i] = if (op.producesValue() and op != .stack_alloc) i else 0;
 
-                if (op == .argument_area or live.slowClobber(op)) return null;
+                if (op == .argument_area or op == .thread_addr or live.slowClobber(op)) return null;
                 switch (op.operands()) {
                     .none => if (op == .stack_alloc) {
                         locs[i] = try stackObject(&local_bytes, lhs[i], rhs[i]);
@@ -206,7 +209,7 @@ pub fn For(comptime Config: type) type {
                         if (count == calls.len or args.len > arg_regs.len) return null;
                         if (op == .call_indirect and !uses.record(aux[i], i)) return null;
                         for (args) |arg| if (!uses.record(arg, i)) return null;
-                        const mask = callMask(op, aux[i], args.len, callee_clobbers);
+                        const mask = callMask(func, i, args.len, callee_clobbers);
                         var killed: u32 = 0;
                         inline for (Config.NATIVE_CALLER_REGS) |r| {
                             if (mask & (@as(u16, 1) << @intCast(r)) != 0) killed |= preference[r];
@@ -302,6 +305,8 @@ pub fn For(comptime Config: type) type {
                     has_area = true;
                     if (func.insts.items(.aux)[i] == @backingInt(ssa.Area.outgoing)) outgoing_bytes = @max(outgoing_bytes, alignUp(lhss[i], 16));
                 }
+                // The link register, and the vectors from 16 up, are as lost as in a call.
+                if (ops[i] == .thread_addr and Config.THREAD_LOST != null) has_calls = true;
                 if (ops[i] == .call or ops[i] == .call_indirect) {
                     has_calls = true;
                     const argc = func.callArgsOf(i).len;

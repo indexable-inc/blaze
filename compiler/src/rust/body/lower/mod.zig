@@ -25,6 +25,7 @@ pub const Error = A.Error || error{
     UnresolvedPath,
     MissingBinding,
     MissingDefinition,
+    InvalidLegacyConsts,
     QualifiedPath,
     GenericArguments,
     UnexpandedMacro,
@@ -159,11 +160,12 @@ fn Builder(comptime Names: type) type {
         }
         pub fn child(b: *B, i: I) Error!ids.Def {
             if (!b.scope.indexed) {
-                for (b.names.children(b.scope.owner)) |d| try b.children.put(b.a, b.names.row(d).place, d);
+                // The items of a `const {}` block have a module at the place of the constant.
+                for (b.names.children(b.scope.owner)) |d| if (b.names.row(d).kind != .module) try b.children.put(b.a, b.names.row(d).place, d);
                 b.scope.indexed = true;
             }
             const place = b.placeOf(i);
-            if (b.children.get(place)) |d| if (b.names.row(d).kind != .module) return d;
+            if (b.children.get(place)) |d| return d;
             // A block with declarations has its own module in names.
             if (comptime @TypeOf(b.names.*) == @import("../../names/crate.zig").Crate) {
                 if (b.names.owners.get(place)) |d| if (b.names.row(d).kind != .module or b.tree().tag(i) == .item_mod) return d;
@@ -426,8 +428,17 @@ fn Builder(comptime Names: type) type {
             if (x.label != .none) try b.labels.put(b.a, b.placeOf(i), id);
             const mark = b.pending_stmts.items.len;
             defer b.pending_stmts.shrinkRetainingCapacity(mark);
+            var closed = false;
+            try b.splice(x.stmts, &b.pending_stmts, &closed, false);
+            // What follows the last expression may be a macro that expands to nothing.
             var tail: h.Opt(E) = .none;
-            try b.splice(x.stmts, &b.pending_stmts, &tail, true, false);
+            if (!closed and b.pending_stmts.items.len != mark) switch (b.pending_stmts.items[b.pending_stmts.items.len - 1]) {
+                .expr => |s| if (!s.semi) {
+                    tail = .of(s.value);
+                    _ = b.pending_stmts.pop();
+                },
+                .let, .item => {},
+            };
             const list = b.pending_stmts.items[mark..];
             const start = try reserve(h.Stmt, b.a, &b.stmts, @intCast(list.len));
             @memcpy(b.stmts.items[start..], list);
@@ -436,16 +447,21 @@ fn Builder(comptime Names: type) type {
         }
         // The expansion's braces are a parser container, not a lexical scope.
         // In particular let bindings must remain visible to later statements.
-        fn splice(b: *B, range: t.List, list: *List(h.Stmt), tail: *h.Opt(E), can_tail: bool, terminated: bool) Error!void {
+        // `closed` says whether a lone semicolon ended the statements so far.
+        fn splice(b: *B, range: t.List, list: *List(h.Stmt), closed: *bool, terminated: bool) Error!void {
             if (b.depth >= 256) return error.BodyDepth;
             b.depth += 1;
             defer b.depth -= 1;
             const tr = b.tree();
             const stmts = try b.active(range);
+            if (stmts.len == 0 and terminated) closed.* = true;
             for (stmts, 0..) |n, j| {
                 const last = j + 1 == stmts.len;
                 const stmt: h.Stmt = switch (tr.get(n)) {
-                    .stmt_empty => continue,
+                    .stmt_empty => {
+                        closed.* = true;
+                        continue;
+                    },
                     .stmt_let => |s| blk: {
                         var init = try b.opt(s.init);
                         if (s.is_super == .yes) if (init.unwrap()) |v| {
@@ -461,20 +477,17 @@ fn Builder(comptime Names: type) type {
                             defer b.buffer = saved;
                             const out = try b.expand(n);
                             if (b.tree().tag(out) == .block) {
-                                try b.splice(b.tree().as(.block, out).stmts, list, tail, can_tail and last, semi);
+                                try b.splice(b.tree().as(.block, out).stmts, list, closed, semi);
                                 continue;
                             }
                             break :expanded try b.expr(out);
                         } else try b.expr(tr.as(.stmt_expr, n).value);
-                        if (!semi and last and can_tail) {
-                            tail.* = .of(v);
-                            continue;
-                        }
                         break :blk .{ .expr = .{ .value = v, .semi = semi } };
                     },
                     else => .{ .item = try b.child(n) },
                 };
                 try list.append(b.a, stmt);
+                closed.* = false;
             }
         }
         fn label(b: *B, i: I, tok: t.OptToken) Error!E {
@@ -489,6 +502,32 @@ fn Builder(comptime Names: type) type {
             while (scope) |s| : (scope = s.parent) for (s.values) |l|
                 try b.capabilities.append(b.a, .{ .call = e, .value = try b.push(i, .{ .local = l }), .scope = s.depth });
             return e;
+        }
+        /// `f(v, 0)` where the callee's crate says that the 0 is `f::<0>(v)`.
+        fn legacyCall(b: *B, i: I, x: @FieldType(t.Node, "expr_call")) Error!?E {
+            var buf: [16]u8 = undefined;
+            const legacy = try @import("../../names/legacy.zig").of(b.names, b.placeOf(x.callee), &buf) orelse return null;
+            const nodes = b.tree().list(x.args);
+            const explicit = try b.a.alloc(h.Path.Arg, legacy.positions.len);
+            var filled: usize = 0;
+            for (legacy.positions) |j| if (j < nodes.len) {
+                explicit[filled] = .{ .const_ = try b.child(nodes[j]) };
+                filled += 1;
+            };
+            const callee = try b.expr(x.callee);
+            var path_ = b.exprs.items[@backingInt(callee)].path.*;
+            const groups = try b.a.alloc(h.Path.Args, 1);
+            groups[0] = .{ .segment = 0, .explicit = explicit[0..filled], .inferred_lifetimes = true };
+            path_.args = groups;
+            b.exprs.items[@backingInt(callee)] = .{ .path = try b.pathStore(path_) };
+            const start = try reserve(u32, b.a, &b.words, @intCast(nodes.len - filled));
+            var at: usize = start;
+            for (nodes, 0..) |n, j| if (!legacy.has(j)) {
+                const v = try b.expr(n);
+                b.words.items[at] = @backingInt(v);
+                at += 1;
+            };
+            return try b.call(i, .{ .call = .{ .callee = callee, .args = .{ .start = start, .len = @intCast(at - start) } } });
         }
         fn with(b: *B, i: I, x: @FieldType(t.Node, "expr_with")) Error!E {
             const tr = b.tree();
@@ -549,7 +588,10 @@ fn Builder(comptime Names: type) type {
                 .expr_assign_op => |x| .{ .assign_op = .{ .lhs = try b.expr(x.lhs), .rhs = try b.expr(x.rhs), .op = x.op } },
                 .expr_borrow => |x| .{ .borrow = .{ .value = try b.expr(x.value), .raw = x.raw != .not, .mutability = if (x.raw == .raw_mut or x.mutability == .mut) .mut else .not } },
                 .expr_cast => |x| .{ .cast = .{ .value = try b.expr(x.value), .ty = try b.tyNode(x.ty) } },
-                .expr_call => |x| return b.call(i, .{ .call = .{ .callee = try b.expr(x.callee), .args = try b.sequence(E, x.args, false) } }),
+                .expr_call => |x| {
+                    if (comptime @TypeOf(b.names.*) == @import("../../names/crate.zig").Crate) if (try b.legacyCall(i, x)) |e| return e;
+                    return b.call(i, .{ .call = .{ .callee = try b.expr(x.callee), .args = try b.sequence(E, x.args, false) } });
+                },
                 .expr_method => |x| return b.call(i, .{ .method = .{ .receiver = try b.expr(x.receiver), .name = b.text(x.name), .args_generic = if (x.generics == .none) null else &(try b.genericArgs(x.generics, 0))[0], .args = try b.sequence(E, x.args, false) } }),
                 .expr_field => |x| .{ .field = .{ .value = try b.expr(x.value), .name = try b.fieldName(x.name, x.part) } },
                 .expr_member => |x| .{ .member = .{ .value = try b.expr(x.value), .member = try b.expr(x.member) } },

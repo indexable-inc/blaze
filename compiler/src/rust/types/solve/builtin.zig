@@ -108,7 +108,7 @@ pub fn evaluate(s: anytype, goal: Term) anyerror!?Result {
         .coroutine, .future_trait, .iterator, .async_iterator => {
             if (k != .coroutine) return null;
             const c = k.coroutine;
-            const info = try s.q.coroutine(c.def);
+            const info = try s.coroutine(c.def);
             const expected: query.LangItem = switch (info.kind) {
                 .plain => .coroutine,
                 .future => .future_trait,
@@ -319,8 +319,7 @@ fn constClosure(s: anytype, closure: Def, args: Term, condition: ty.Constness) a
     const parent = s.q.parent(item) orelse return error.MissingMethodOwner;
     if (s.q.kind(parent) != .trait) return constBounds(s, parent, args, condition);
     if (!(try s.q.trait(parent)).flags.const_) return yes;
-    const own = s.ts.items(args)[0..(try s.q.generics(parent)).count()];
-    return s.prove(try s.ts.make(.{ .is_trait = .{ .trait = parent, .args = try s.ts.list(own), .regions = 0, .polarity = .positive, .constness = condition } }));
+    return s.prove(try s.ts.make(.{ .is_trait = .{ .trait = parent, .args = try query.front(s.q, s.ts, parent, args), .regions = 0, .polarity = .positive, .constness = condition } }));
 }
 /// The `[const]` bounds of an item, each as strong as the caller needs.
 fn constBounds(s: anytype, d: Def, args: Term, condition: ty.Constness) anyerror!Result {
@@ -359,11 +358,8 @@ pub fn constItem(s: anytype, d: Def, args: Term, condition: ty.Constness, goal: 
     }
     if (s.q.kind(d) != .assoc_fn) return check(false, goal);
     const parent = s.q.parent(d) orelse return error.MissingMethodOwner;
-    const own = s.ts.items(args);
-    const count = (try s.q.generics(parent)).count();
-    if (count > own.len) return error.MissingTraitArguments;
     var tr = parent;
-    var trait_args = try s.ts.list(own[0..count]);
+    var trait_args = try query.front(s.q, s.ts, parent, args);
     if (s.q.kind(parent) == .impl) {
         const header = (try s.q.impl(parent)).trait orelse return check(false, goal);
         if (header.constness != .const_) return check(false, goal);

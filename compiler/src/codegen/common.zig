@@ -9,8 +9,21 @@ const FnId = ssa.FnId;
 pub const DataPointer = struct { at: u32, target: union(enum) { image: u32, global: u32 } };
 pub const GlobalPatch = struct {
     word_idx: u32,
-    offset: u32,
+    target: union(enum) {
+        /// An offset in the globals.
+        global: u32,
+        /// The number of a thread-local. Each code generator says how long the site is and what it may change.
+        thread: u32,
+    },
     rd: u5,
+
+    /// For an image that has no place for thread-locals.
+    pub fn global(p: GlobalPatch) error{UnsupportedThreadLocal}!u32 {
+        return switch (p.target) {
+            .global => |offset| offset,
+            .thread => error.UnsupportedThreadLocal,
+        };
+    }
 };
 
 pub const ExternPatch = struct {
@@ -36,6 +49,18 @@ pub const Loc = struct {
 pub const CallPatch = struct {
     word_idx: u32,
     callee: FnId,
+};
+
+/// A call whose callee may unwind into this function, in code units (words on Arm, bytes on
+/// x86-64). The unwinder looks up the unit before `returns`, the return address.
+pub const Landing = struct {
+    returns: u32,
+    /// First unit of the landing pad. The emitter holds the block here until it has placed it.
+    pad: u32,
+
+    pub fn place(landings: []Landing, starts: anytype) void {
+        for (landings) |*l| l.pad = @intCast(starts[l.pad]);
+    }
 };
 
 pub const FnAddrPatch = struct {

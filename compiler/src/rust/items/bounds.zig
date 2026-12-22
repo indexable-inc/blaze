@@ -258,7 +258,7 @@ pub fn itemBounds(q: anytype, d: Def) Error![]const ty.Pred {
         return s.preds.items;
     }
     if (q.kind(d) != .opaque_type) return q.fail(d, "expected associated or opaque type");
-    const owner = q.parent(d) orelse return q.fail(d, "opaque without parent");
+    const owner = @import("../types/query.zig").definer(q, d) orelse return q.fail(d, "opaque without parent");
     const raw = try q.typeOf(d);
     const original = q.types.items(q.types.get(raw).alias.args);
     const count = if (q.kind(owner) == .fn_ or q.kind(owner) == .assoc_fn) (try q.signature(owner)).regions else 0;

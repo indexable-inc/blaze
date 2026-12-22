@@ -216,6 +216,10 @@ pub inline fn clrex() u32 {
     return 0xD503_3F5F;
 }
 
+pub inline fn isbSy() u32 {
+    return 0xD503_3FDF;
+}
+
 pub inline fn dmbIsh() u32 {
     return 0xD503_3BBF;
 }

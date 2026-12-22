@@ -276,6 +276,9 @@ pub const Target = struct {
 
     /// The register and symbol of an `adrp` whose `add` comes next.
     page: ?struct { rd: u5, symbol: u32 } = null,
+    /// The text counts bytes itself, or an address takes more of them than it counts.
+    counted: bool = false,
+    addressed: bool = false,
 
     pub fn directive(_: *Target, _: *Output, _: []const u8, _: []const u8) Error!void {
         return error.UnknownInstruction;
@@ -294,7 +297,10 @@ pub const Target = struct {
             if (after(s, ":lo12:")) |x| s = x else if (std.mem.endsWith(u8, s, "@pageoff")) s = s[0 .. s.len - 8] else return error.InvalidOperands;
             if (asmr.marked(s, asmr.symbol_mark) != page.symbol or try wide(ops[0]) != page.rd or try wide(ops[1]) != page.rd) return error.InvalidOperands;
             try o.refs.append(o.a, .{ .at = o.here() - 4, .symbol = page.symbol, .kind = .{ .address = page.rd } });
-            return o.word(0xd503201f);
+            // A loader may write a whole address here, which takes four instructions.
+            t.addressed = true;
+            for (0..3) |_| try o.word(0xd503201f);
+            return;
         }
         if (try t.branch(o, name, ops, written)) return;
         const w = try encode(name, ops) orelse return error.UnknownInstruction;
@@ -345,6 +351,7 @@ pub const Target = struct {
             const rd = try wide(ops[0]);
             if (isNumber(ops[1]) and !asmr.isLabel(ops[1])) {
                 const d = std.math.cast(i21, try number(ops[1])) orelse return error.ImmediateRange;
+                t.counted = true;
                 const bits: u21 = @bitCast(d);
                 try o.word(0x10000000 | @as(u32, bits & 3) << 29 | @as(u32, bits >> 2) << 5 | rd);
             } else try label(o, 0x10000000 | rd, .adr, written);
@@ -379,7 +386,7 @@ pub const Target = struct {
 
     /// The text is over: an `adrp` without its `add` stays unfinished.
     pub fn end(t: *const Target) Error!void {
-        if (t.page != null) return error.InvalidOperands;
+        if (t.page != null or (t.counted and t.addressed)) return error.InvalidOperands;
     }
 };
 
@@ -1385,11 +1392,14 @@ test "codegen.aarch64.asm branches, symbols and refusals" {
     try asmr.assemble(&o, "2: cbz x0, 3f // no\n b.ne 2b\n tbnz w1, #3, 3f\n adr x2, 2b\n b Done\n 3: bl \x011\n adrp x3, \x017\n add x3, x3, :lo12:\x017\nDone:", Target.comments, &target);
     try target.end();
     try o.finish();
-    const words = [_]u32{ 0xb40000a0, 0x54ffffe1, 0x37180061, 0x10ffffa2, 0x14000004, 0xd503201f, 0xd503201f, 0xd503201f };
+    const words = [_]u32{ 0xb40000a0, 0x54ffffe1, 0x37180061, 0x10ffffa2, 0x14000006, 0xd503201f, 0xd503201f, 0xd503201f, 0xd503201f, 0xd503201f };
     try t.expectEqualSlices(u8, std.mem.sliceAsBytes(&words), o.bytes.items);
     try t.expectEqual(2, o.refs.items.len);
     try t.expectEqual(asmr.Ref{ .at = 20, .symbol = 1, .kind = .call }, o.refs.items[0]);
     try t.expectEqual(asmr.Ref{ .at = 24, .symbol = 7, .kind = .{ .address = 3 } }, o.refs.items[1]);
+    // The address moves what a distance in bytes counts.
+    try asmr.assemble(&o, "adr x2, #12\n adrp x3, \x017\n add x3, x3, :lo12:\x017", Target.comments, &target);
+    try t.expectError(error.InvalidOperands, target.end());
     inline for (.{
         .{ "frobnicate x0", error.UnknownInstruction },  .{ "add x0, w1, x2", error.InvalidOperands }, .{ "mov x0, #0x12345", error.ImmediateRange },
         .{ "ldr x0, =5", error.InvalidOperands },        .{ "and x0, x1, #5", error.ImmediateRange },  .{ "add x0, x1, #4097", error.ImmediateRange },

@@ -1,6 +1,7 @@
 //! Probe with snapshots. Only definition ids survive a failed probe.
 const hir = @import("../hir.zig");
 const ids = @import("../../ids.zig");
+const query = @import("../../types/query.zig");
 const ty = @import("../../types/ty.zig");
 const fold = @import("../../types/fold.zig");
 const eq = @import("../../types/relate.zig").eq;
@@ -234,7 +235,8 @@ pub fn probe(c: anytype, s: anytype, at: Expr, name: ids.Symbol, base: T, receiv
         if (kind != .param and kind != .alias and kind != .infer) for (c.q.db.index.failedInherent(name)) |parent| {
             for (c.q.children(parent)) |item| {
                 if (c.q.name(item) != name or !isValue(c.q, item)) continue;
-                if (receiver == null or c.q.kind(item) == .assoc_fn) return error.IncompleteInherentImpl;
+                if (receiver != null and c.q.kind(item) != .assoc_fn) continue;
+                if (@import("../../items/coherence.zig").mayOwn(c.q, c.ts, parent, item, base)) return error.IncompleteInherentImpl;
             }
         };
     }
@@ -420,12 +422,11 @@ pub fn traitBound(c: anytype, at: Expr, parent: Def, args: T) !void {
 }
 
 fn traitGoal(c: anytype, parent: Def, args: T) !T {
-    const count = (try c.q.generics(parent)).count();
-    const all = c.ts.items(args);
-    if (count == 0 or count > all.len) return error.TraitMethodArguments;
+    const own = try query.front(c.q, c.ts, parent, args);
+    if (own == T.no_args) return error.TraitMethodArguments;
     return c.ts.make(.{ .is_trait = .{
         .trait = parent,
-        .args = try c.ts.list(all[0..count]),
+        .args = own,
         .regions = 0,
         .polarity = .positive,
         .constness = .not,
@@ -475,7 +476,7 @@ fn direct(c: anytype, e: Expr, def: Def, subject: ?T) !T {
         },
         else => {},
     }
-    try calls.bounds(c, e, def, args);
+    try if (c.q.kind(def) == .fn_) calls.named(c, e, def, args) else calls.bounds(c, e, def, args);
     return resolved(c, e, def, args);
 }
 

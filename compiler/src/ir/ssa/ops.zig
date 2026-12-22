@@ -1,4 +1,5 @@
 //! Opcode semantics and operand layout for columnar SSA.
+const std = @import("std");
 pub const IrType = enum(u8) {
     void = 0,
     i1 = 1,
@@ -236,6 +237,8 @@ pub const VectorOp = enum(u8) {
 
 /// `aux` of an `atomic_fence` that holds the compiler back and emits nothing.
 pub const COMPILER_ONLY: u32 = 1;
+/// `aux` of an `atomic_fence` that makes the processor fetch the instructions after it again, as `isb` does.
+pub const INSTRUCTIONS: u32 = 2;
 
 pub const Op = enum(u8) {
     // Constants, parameters, and rodata pointers
@@ -336,6 +339,34 @@ pub const Op = enum(u8) {
     reinterpret = 78,
     argument_area = 79,
     trap = 80,
+    /// lhs numbers a thread-local of the module. The address is the calling thread's copy.
+    thread_addr = 81,
+
+    /// Ends the block of the `call` or `call_indirect` right before it: `aux` runs when the call
+    /// returns, `rhs` when it unwinds. The result of the call exists only on the first edge.
+    unwind = 82,
+    /// The exception pointer. First instruction of a landing pad, the block an `unwind` names in
+    /// `rhs`. A pad has that one predecessor and no phis, so its edge never needs a move. `aux` is a
+    /// `Landing`: the unwinder must know before it unwinds whether the panic stops here.
+    caught = 83,
+
+    pub const Landing = enum(u32) { cleanup, catch_all };
+    pub const Terminator = enum { jump, branch, unwind, ret, trap };
+
+    /// Null for an instruction that does not end a block.
+    pub fn terminator(self: Op) ?Terminator {
+        return switch (self) {
+            .jump => .jump,
+            .branch => .branch,
+            .unwind => .unwind,
+            .ret => .ret,
+            .trap => .trap,
+            else => {
+                std.debug.assert(!self.isTerminator());
+                return null;
+            },
+        };
+    }
 
     // Only these positions carry ValueIds. All other fields are immediates
     // or indices into separate tables (phi inputs are visited by block).
@@ -346,16 +377,17 @@ pub const Op = enum(u8) {
 
     fn info(self: Op) Info {
         return switch (self) {
-            .jump, .trap => .{ .operands = .none, .kind = .terminator },
+            .jump, .trap, .unwind => .{ .operands = .none, .kind = .terminator },
             .branch, .ret => .{ .operands = .lhs, .kind = .terminator },
             .block, .atomic_fence => .{ .operands = .none, .kind = .statement },
             .store8, .store16, .store32, .store64, .sfi_store8, .sfi_store64, .atomic_store => .{ .operands = .pair, .kind = .statement },
             .atomic_load => .{ .operands = .lhs, .kind = .effectful },
+            .caught => .{ .operands = .none, .kind = .effectful },
             .atomic_rmw_add, .atomic_rmw_sub, .atomic_rmw_xchg, .atomic_rmw_and, .atomic_rmw_or, .atomic_rmw_xor => .{ .operands = .pair, .kind = .effectful },
             .atomic_cas => .{ .operands = .triple, .kind = .effectful },
             .call, .syscall => .{ .operands = .arguments, .kind = .effectful },
             .call_indirect => .{ .operands = .indirect, .kind = .effectful },
-            .const_u64, .str_ptr, .fn_ptr, .global_addr, .extern_addr => .{ .operands = .none, .kind = .pure },
+            .const_u64, .str_ptr, .fn_ptr, .global_addr, .extern_addr, .thread_addr => .{ .operands = .none, .kind = .pure },
             .reinterpret, .float_resize, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => .{ .operands = .lhs, .kind = .pure },
             .sub, .subs_b, .udiv, .sdiv, .urem, .shl, .lsr, .asr, .fadd, .fsub, .fmul, .fdiv => .{ .operands = .pair, .kind = .binary },
             .add, .mul, .umulh, .adds_c, .bit_and, .bit_or, .bit_xor => .{ .operands = .pair, .kind = .commutative },

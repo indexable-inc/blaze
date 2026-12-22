@@ -475,6 +475,11 @@ pub const SsaBuilder = struct {
         });
     }
 
+    pub fn instructionBarrier(self: *SsaBuilder) !void {
+        self.flushPendingStores();
+        _ = try self.emitBody(.{ .op = .atomic_fence, .ty = .void, .aux = ssa.INSTRUCTIONS });
+    }
+
     /// Orders memory for the optimizer alone, as a signal handler on this thread needs.
     pub fn compilerFence(self: *SsaBuilder) !void {
         self.flushPendingStores();
@@ -584,6 +589,10 @@ pub const SsaBuilder = struct {
 
     pub fn globalAddr(self: *SsaBuilder, byte_offset: u32) !ValueId {
         return self.emitBody(.{ .op = .global_addr, .ty = .ptr, .lhs = byte_offset });
+    }
+
+    pub fn threadAddr(self: *SsaBuilder, number: u32) !ValueId {
+        return self.emitBody(.{ .op = .thread_addr, .ty = .ptr, .lhs = number });
     }
 
     pub fn externAddr(self: *SsaBuilder, sym_id: u32) !ValueId {
@@ -718,6 +727,24 @@ pub const SsaBuilder = struct {
             .rhs = true_blk,
             .aux = false_blk,
         });
+    }
+
+    /// Ends the block after the call that was just emitted. `pad` must be new, get no other
+    /// predecessor and start with `caught`.
+    pub fn unwind(self: *SsaBuilder, normal: BlockId, pad: BlockId) !void {
+        const block = &self.blocks.items[self.current_block];
+        std.debug.assert(!block.terminated and self.pending_store.len == 0);
+        const last = self.insts.items(.op)[block.body.items[block.body.items.len - 1]];
+        std.debug.assert(last == .call or last == .call_indirect);
+        try self.addPred(normal, self.current_block);
+        try self.addPred(pad, self.current_block);
+        self.blocks.items[self.current_block].terminated = true;
+        _ = try self.emitBody(.{ .op = .unwind, .ty = .void, .rhs = pad, .aux = normal });
+    }
+
+    pub fn caught(self: *SsaBuilder, landing: Op.Landing) !ValueId {
+        std.debug.assert(self.blocks.items[self.current_block].body.items.len == 0);
+        return self.emitBody(.{ .op = .caught, .ty = .ptr, .aux = @backingInt(landing) });
     }
 
     pub fn trap(self: *SsaBuilder) !void {

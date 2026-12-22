@@ -17,6 +17,7 @@ pub const CompiledModule = struct {
     globals: []const u8 = &.{},
     globals_alignment: u32 = 1,
     owned_globals: []u8 = &.{},
+    threads: ssa.Threads = .{},
     global_patches: std.ArrayListUnmanaged(common.GlobalPatch) = .empty,
     extern_patches: std.ArrayListUnmanaged(common.ExternPatch) = .empty,
     extern_syms: std.ArrayListUnmanaged([]u8) = .empty,
@@ -24,6 +25,7 @@ pub const CompiledModule = struct {
     pub fn deinit(self: *CompiledModule, a: Allocator) void {
         a.free(self.owned_globals);
         a.free(self.data_pointers);
+        a.free(self.threads.offsets);
         self.global_patches.deinit(a);
         self.extern_patches.deinit(a);
         for (self.extern_syms.items) |name| a.free(name);
@@ -42,9 +44,13 @@ pub const CompiledModule = struct {
     }
 };
 
+/// The bytes that the address of a thread-local takes, whatever the system: Windows needs all of them.
+/// The code there may change rcx and the flags, and leaves the address in rax.
+pub const thread_site = 26;
+
 const Bytes = std.ArrayListUnmanaged(u8);
 // The patch index counts output elements (bytes here, u32 words on Arm).
-// For rel32 it names the first byte of the displacement.
+// For rel32 it names the first byte of the displacement, for a thread-local the first byte of `thread_site`.
 pub const Relocation = union(enum) { call: common.CallPatch, function: common.FnAddrPatch, data: common.RodataPatch, global: common.GlobalPatch, external: common.ExternPatch };
 
 // x86 measures rel32 from the end of the instruction, including its displacement.
@@ -58,6 +64,7 @@ pub fn patch(b: *Bytes, end: usize, target: usize) CodegenError!void {
 pub const FunctionCode = struct {
     bytes: Bytes = .empty,
     refs: std.ArrayListUnmanaged(Relocation) = .empty,
+    landings: std.ArrayListUnmanaged(common.Landing) = .empty,
     frame: CodegenError!u32 = undefined,
 };
 
@@ -78,6 +85,7 @@ const Batch = struct {
     fn emit(self: *const Batch, a: Allocator, i: usize) void {
         const result = &self.results[i];
         result.frame = self.lower(a, &self.module.functions.items[i], self.mode, result);
+        if (result.landings.items.len != 0) result.frame = if (result.frame) |_| error.NoUnwindTables else |err| err;
     }
 };
 
@@ -87,6 +95,7 @@ pub fn compile(a: Allocator, m: *const ssa.Module, mode: CodegenMode, lower: Com
     out.owned_globals = try a.dupe(u8, m.globals.items);
     out.globals = out.owned_globals;
     out.globals_alignment = m.globals_alignment;
+    out.threads = try m.threads.dupe(a);
     try out.extern_syms.ensureTotalCapacity(a, m.extern_syms.items.len);
     for (m.extern_syms.items) |name| out.extern_syms.appendAssumeCapacity(try a.dupe(u8, name));
     const count = m.functions.items.len;
@@ -101,6 +110,7 @@ pub fn compile(a: Allocator, m: *const ssa.Module, mode: CodegenMode, lower: Com
     defer for (results) |*result| {
         result.bytes.deinit(backing);
         result.refs.deinit(backing);
+        result.landings.deinit(backing);
     };
     const order = try a.alloc(usize, if (parallel) count else 0);
     defer a.free(order);

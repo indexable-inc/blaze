@@ -368,6 +368,29 @@ pub const Crate = struct {
         for (list, 0..) |n, i| buf[i] = c.symbol(p, t.token(n));
         return buf[0..list.len];
     }
+    /// The expansion that wrote a block's first token.
+    fn wrote(c: *const Crate, block: Def) ids.Context {
+        const at = c.row(block).place;
+        return c.view(at.buffer).tokens.context(@backingInt(c.ast(at.buffer).token(at.node)));
+    }
+    /// The name under which `scope` keeps what `token` declares or looks for. A name that an opaque
+    /// macro writes into its caller's block is seen only by the same expansion, so the caller never
+    /// meets it and two calls in one block do not collide. A block that the expansion wrote whole
+    /// needs no mark.
+    pub fn hygienic(c: *Crate, scope_id: Def, p: Place, token: tree.Token) !Symbol {
+        const name = c.symbol(p, token);
+        const ctx = c.view(p.buffer).tokens.context(@backingInt(token));
+        if (ctx == .root or @backingInt(ctx) > c.contexts.items.len or scope_id == c.table.root) return name;
+        const outer = c.row(scope_id);
+        if (outer.kind != .module or outer.name != .empty) return name;
+        if (@import("collect.zig").transparency(c, c.contexts.items[@backingInt(ctx) - 1]) != .@"opaque") return name;
+        if (c.wrote(scope_id) == ctx) return name;
+        var buf: [256]u8 = undefined;
+        const word = c.text(name);
+        // No source can write a space in a name.
+        const marked = std.fmt.bufPrint(&buf, "{s} {d}", .{ word, @backingInt(ctx) }) catch return c.intern(try std.fmt.allocPrint(c.a, "{s} {d}", .{ word, @backingInt(ctx) }));
+        return c.intern(marked);
+    }
     pub fn resolvePath(c: *Crate, owner: Def, p: Place, ns: defs.Namespace, first: ?defs.Res) !defs.Partial {
         try c.owners.put(c.a, p, c.ast(p.buffer).rows.len, owner);
         const t = c.ast(p.buffer);
@@ -388,15 +411,21 @@ pub const Crate = struct {
             const d = c.contexts.items[@backingInt(ctx) - 1];
             const h = c.home(d);
             if (@import("collect.zig").transparency(c, d) == .@"opaque") {
-                // Local declarations emitted in this expansion precede its definition site.
-                const block = c.row(scope_id);
-                const place = block.place;
-                const origin = c.ast(place.buffer).token(place.node);
-                if (!global and block.name == .empty and c.view(place.buffer).tokens.context(@backingInt(origin)) == ctx and c.table.blockBinding(scope_id, if (seg.len > 1) .types else ns, seg[0])) {
-                    if (c.table.resolve(scope_id, ns, seg, false)) |result| return result;
+                // What this expansion wrote into the blocks around precedes its definition site.
+                var around = scope_id;
+                while (!global and around != c.table.root and c.row(around).name == .empty) : (around = c.scope(c.row(around).parent)) {
+                    const written = seg[0];
+                    seg[0] = try c.hygienic(around, p, tok);
+                    defer seg[0] = written;
+                    const own = seg[0] != written or c.wrote(around) == ctx;
+                    if (own and c.table.blockBinding(around, if (seg.len > 1) .types else ns, seg[0])) {
+                        if (c.table.resolve(around, ns, seg, false)) |result| return result;
+                    }
                 }
                 if (first) |local| return .{ .res = local };
                 scope_id = h.scope(d);
+                if (!global and ns == .types and seg.len == 1 and c.table.resolve(scope_id, ns, seg, false) == null)
+                    if (std.meta.stringToEnum(defs.Prim, c.text(seg[0]))) |prim| if (prim != .never) return .{ .res = .{ .prim = prim } };
             }
         }
         if (ctx != .root and @backingInt(ctx) <= c.contexts.items.len and v.tokens.tags[@backingInt(tok)] == .kw_crate) {

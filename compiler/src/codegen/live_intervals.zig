@@ -156,7 +156,7 @@ pub fn slowClobber(op: Op) bool {
     return op == .syscall or op == .memchr or op == .atomic_cas or op == .atomic_rmw_add or op == .atomic_rmw_sub or op == .atomic_rmw_xchg or op == .atomic_rmw_and or op == .atomic_rmw_or or op == .atomic_rmw_xor;
 }
 
-pub fn analyze(scratch: Allocator, func: *const Function, native: bool, callee_clobbers: ?[]const u32, comptime callMask: fn (Op, u32, usize, ?[]const u32) u16) !Intervals {
+pub fn analyze(scratch: Allocator, func: *const Function, native: bool, callee_clobbers: ?[]const u32, comptime callMask: fn (*const Function, usize, usize, ?[]const u32) u16) !Intervals {
     const n_insts = func.insts.len;
     const n_blocks = func.blocks.items.len;
     const ops = func.insts.items(.op);
@@ -281,7 +281,7 @@ pub fn analyze(scratch: Allocator, func: *const Function, native: bool, callee_c
                 if (i > iv_end[i]) iv_end[i] = i;
             }
 
-            if (op == .call or op == .call_indirect or slowClobber(op)) try call_positions.append(scratch, i);
+            if (op == .call or op == .call_indirect or op == .thread_addr or slowClobber(op)) try call_positions.append(scratch, i);
             const operands = op.operands();
             switch (operands) {
                 .none => if (op == .phi) {
@@ -364,7 +364,7 @@ pub fn analyze(scratch: Allocator, func: *const Function, native: bool, callee_c
         const n = call_positions.items.len;
         const tree = try scratch.alloc(u16, 2 * n);
         for (call_positions.items, tree[n..]) |pos, *mask| {
-            mask.* = callMask(ops[pos], auxs[pos], if (ops[pos] == .call) func.callArgsOf(pos).len else 0, callee_clobbers);
+            mask.* = callMask(func, pos, if (ops[pos] == .call) func.callArgsOf(pos).len else 0, callee_clobbers);
         }
         var k = n;
         while (k > 1) {

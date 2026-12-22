@@ -12,6 +12,7 @@ pub const Patches = struct {
     rodata: []types.RodataPatch = &.{},
     globals: []types.GlobalPatch = &.{},
     externs: []types.ExternPatch = &.{},
+    landings: []types.Landing = &.{},
     /// Filled when as long as the words: where each old word went, NONE inside
     /// a rewrite whose middle has no counterpart. `peephole_check` reads it.
     cuts: []u32 = &.{},
@@ -192,6 +193,8 @@ pub fn optimize(allocator: std.mem.Allocator, words: []u32, rounding: Rounding, 
     defer allocator.free(entries);
     @memset(entries, .{});
     for (patches.last_use) |pc| entries[pc].last_use = true;
+    // The unwinder enters a landing pad without a branch word.
+    for (patches.landings) |l| entries[l.pad].incoming +|= 1;
     for (words, 0..) |w, i| {
         if (Branch.decode(w)) |br| {
             const dest = br.target(w, i);
@@ -296,5 +299,6 @@ pub fn optimize(allocator: std.mem.Allocator, words: []u32, rounding: Rounding, 
     inline for (.{ patches.calls, patches.functions, patches.rodata, patches.globals, patches.externs }) |list| {
         for (list) |*p| p.word_idx = map[p.word_idx];
     }
+    for (patches.landings) |*l| l.* = .{ .returns = map[l.returns - 1] + 1, .pad = map[l.pad] };
     return out;
 }

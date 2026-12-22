@@ -10,13 +10,19 @@ const fold = @import("../../types/fold.zig");
 const eq = @import("../../types/relate.zig").eq;
 const solver = @import("../../types/solve/root.zig");
 const outlives = @import("../../types/outlives.zig");
+const evidence = @import("../../types/solve/bounds.zig");
 const scope = @import("scope.zig");
 const given = @import("given.zig");
 const T = ty.Term;
 const Def = ids.Def;
 const Expr = hir.Expr;
 
-pub const Goal = struct { at: Expr, pred: T };
+pub const Goal = struct {
+    at: Expr,
+    pred: T,
+    /// False where another expression owes the same: what the proof ignored about lifetimes is dropped.
+    owes: bool = true,
+};
 
 pub fn environment(c: anytype) !T {
     if (comptime @hasField(@TypeOf(c.*), "env")) if (c.env) |saved| return saved;
@@ -49,7 +55,8 @@ pub fn environment(c: anytype) !T {
                 try list.append(c.a, .of(.ty, pred));
                 d = parent;
             },
-            .impl, .fn_, .assoc_fn, .anon_const => d = parent,
+            // A `const {}` can be in a closure and in the value of another constant.
+            .impl, .fn_, .assoc_fn, .assoc_const, .const_, .closure, .anon_const => d = parent,
             else => break,
         }
     } else return error.PredicateParentDepth;
@@ -72,13 +79,19 @@ fn staticSupers(c: anytype, list: *std.ArrayList(ty.Arg)) !void {
     for (list.items[0..direct]) |fact| try work.append(c.a, fact.term());
     while (work.pop()) |fact| {
         const k = c.ts.get(fact);
-        if (k != .is_trait or k.is_trait.regions != 0 or k.is_trait.polarity != .positive) continue;
+        if (k != .is_trait or k.is_trait.polarity != .positive) continue;
         if ((try seen.getOrPut(c.a, fact)).found_existing) continue;
         if (seen.count() > 1024) return error.BoundOverflow;
         for (try c.q.superPredicates(k.is_trait.trait)) |sup| switch (c.ts.get(sup)) {
-            .outlives_ty => |p| if (p.regions == 0 and p.region == T.re_static)
-                try list.append(c.a, .of(.ty, try c.ts.make(.{ .outlives_ty = .{ .regions = 0, .ty = try fold.eraseFree(c.ts, try fold.subst(c.ts, p.ty, k.is_trait.args)), .region = .re_static } }))),
-            .is_trait => try work.append(c.a, try fold.eraseFree(c.ts, try fold.subst(c.ts, sup, k.is_trait.args))),
+            .outlives_ty => |p| if (p.regions == 0) {
+                const subject = try fold.subst(c.ts, p.ty, k.is_trait.args);
+                if (c.ts.flags(subject).outer != 0) continue;
+                // What outlives a lifetime that a binder leaves open outlives all of them.
+                const region = try fold.subst(c.ts, p.region, k.is_trait.args);
+                if (region == T.re_static or c.ts.tag(region) == .re_bound)
+                    try list.append(c.a, .of(.ty, try c.ts.make(.{ .outlives_ty = .{ .regions = 0, .ty = try fold.eraseFree(c.ts, subject), .region = .re_static } })));
+            },
+            .is_trait => try work.append(c.a, try fold.eraseFree(c.ts, try evidence.implied(c.ts, k.is_trait, sup))),
             else => {},
         };
     }
@@ -92,7 +105,9 @@ pub fn owed(c: anytype) ![]const typed.Outlives {
     const env = try environment(c);
     for (list) |o| {
         // A region that is still free may be any region, so erasing it is exact.
-        const args = try fold.erase(c.ts, try c.table.resolve(o.args));
+        var args = try fold.erase(c.ts, try c.table.resolve(o.args));
+        // A method's arguments go on after those of its impl or trait, and only `def`'s own name the debt.
+        if (o.def != Def.none) args = try query.front(c.q, c.ts, o.def, args);
         if (args.isLocal()) return error.OutlivesUndecided;
         const index = switch (o.need) {
             .predicate => |i| i,
@@ -104,9 +119,14 @@ pub fn owed(c: anytype) ![]const typed.Outlives {
                 continue;
             },
             .result => {
-                for (try outlives.formed(c.ts, c.q, o.def, comptime @hasDecl(@TypeOf(c.q.*), "adt"))) |b| {
+                // An operator on a place that is changed calls the mutable method in the end (`operator.mutate`).
+                const def = if (o.at) |at| switch (c.b.exprs[@backingInt(at)]) {
+                    .index, .unary => if (c.resolution[@backingInt(at)] == .item) c.resolution[@backingInt(at)].item.def else o.def,
+                    else => o.def,
+                } else o.def;
+                for (try outlives.formed(c.ts, c.q, def, comptime @hasDecl(@TypeOf(c.q.*), "adt"))) |b| {
                     if (try outlives.judge(c.ts, c.q, env, &c.table.closures, try fold.subst(c.ts, b.subject, args), b.bound) == .proved) continue;
-                    try out.put(c.a, .{ .at = o.at orelse return error.OutlivesUnplaced, .def = o.def, .need = .result, .args = args, .subject = .err, .bound = .re_erased }, {});
+                    try out.put(c.a, .{ .at = o.at orelse return error.OutlivesUnplaced, .def = def, .need = .result, .args = args, .subject = .err, .bound = .re_erased }, {});
                     break;
                 }
                 continue;
@@ -280,7 +300,7 @@ fn settle(c: anytype, s: anytype, i: u32) !void {
     const g = c.waits.slots.items[i].goal;
     // What a proof owes belongs to this goal, however often it is proved.
     const mark = c.table.owed.items.len;
-    defer place(c, mark, g.at);
+    defer if (g.owes) place(c, mark, g.at) else c.table.owed.shrinkRetainingCapacity(mark);
     const reads = s.closure_reads;
     const special = try @import("closure.zig").prove(c, s, g.pred);
     if (special != null and special.?.status == .yes) try s.oweGoal(g.pred, false);
@@ -295,9 +315,8 @@ fn settle(c: anytype, s: anytype, i: u32) !void {
             if (c.ts.tag(g.pred) != .is_projection) return c.fault(g.at, .unsatisfied_bound, g.pred, failed);
             const p = c.ts.get(g.pred).is_projection;
             const tr = c.q.parent(p.def) orelse return error.MissingProjectionParent;
-            const n = (try c.q.generics(tr)).count();
             // Without the trait there is no value to disagree with.
-            var goal = c.ts.get(try s.traitGoal(tr, try c.ts.list(c.ts.items(p.args)[0..n]))).is_trait;
+            var goal = c.ts.get(try s.traitGoal(tr, try query.front(c.q, c.ts, tr, p.args))).is_trait;
             goal.regions = p.regions;
             const bound = try c.ts.make(.{ .is_trait = goal });
             const missing = (try s.prove(bound)).status == .no;
@@ -362,11 +381,11 @@ fn expand(c: anytype, s: anytype) !void {
         const g = slot.goal;
         goals.clearRetainingCapacity();
         const mark = c.table.owed.items.len;
-        defer place(c, mark, g.at);
+        defer if (g.owes) place(c, mark, g.at) else c.table.owed.shrinkRetainingCapacity(mark);
         const found = try s.expand(g.pred, &goals) orelse if (try s.split(g.pred, &goals)) solver.Expansion{} else continue;
         slot.state = .done;
         w.live -= 1;
-        for (goals.items) |pred| try c.pending.append(c.a, .{ .at = g.at, .pred = try fold.eraseFree(c.ts, pred) });
+        for (goals.items) |pred| try c.pending.append(c.a, .{ .at = g.at, .pred = try fold.eraseFree(c.ts, pred), .owes = g.owes });
         const value = found.value orelse continue;
         const actual = try deferProjections(c, g.at, try fold.eraseFree(c.ts, value));
         const wanted = try deferProjections(c, g.at, found.expected);
@@ -405,6 +424,26 @@ pub fn freshArgs(c: anytype, def: Def) !T {
 }
 
 pub fn bounds(c: anytype, at: Expr, def: Def, args: T) !void {
+    return demands(c, at, def, args, true);
+}
+
+/// `T: [const] Tr` binds whoever calls the function. Its name can be a value in a constant without it.
+pub fn named(c: anytype, at: Expr, def: Def, args: T) !void {
+    return demands(c, at, def, args, false);
+}
+
+fn calledConst(c: anytype, at: Expr, def: Def, args: T) !void {
+    if (comptime !@hasField(@TypeOf(c.*), "const_context")) return;
+    if (c.const_context == .not) return;
+    for (try c.q.predicates(def)) |pred| {
+        var k = c.ts.get(pred);
+        if (k != .is_trait or k.is_trait.constness != .maybe) continue;
+        k.is_trait.constness = c.const_context;
+        try c.pending.append(c.a, .{ .at = at, .pred = try fold.eraseFree(c.ts, try fold.subst(c.ts, try c.ts.make(k), args)) });
+    }
+}
+
+fn demands(c: anytype, at: Expr, def: Def, args: T, called: bool) !void {
     for (try c.q.predicates(def), 0..) |pred, i| {
         if (outlives.is(c.ts, pred)) {
             try c.table.owed.append(c.table.a, .{ .at = at, .def = def, .need = .{ .predicate = @intCast(i) }, .args = args });
@@ -414,7 +453,7 @@ pub fn bounds(c: anytype, at: Expr, def: Def, args: T) !void {
         if (comptime @hasField(@TypeOf(c.*), "const_context")) {
             var k = c.ts.get(goal);
             if (k == .is_trait and k.is_trait.constness == .maybe) {
-                k.is_trait.constness = c.const_context;
+                k.is_trait.constness = if (called) c.const_context else .not;
                 goal = try c.ts.make(k);
             }
         }
@@ -584,6 +623,7 @@ pub fn call(c: anytype, e: Expr, x: @FieldType(hir.Node, "call"), expected: ?T) 
             },
             .fn_def => |f| {
                 c.resolution[@backingInt(e)] = .{ .item = .{ .def = f.def, .args = f.args } };
+                try calledConst(c, e, f.def, f.args);
                 return arguments(c, e, x.args, try signature(c, f.def, f.args), false, try given.implicit(c, f.def), expected);
             },
             inline .closure, .coroutine_closure => |cl| {

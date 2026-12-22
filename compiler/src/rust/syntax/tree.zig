@@ -147,7 +147,7 @@ pub const Node = union(enum(u8)) {
     /// parameter names in edition 2015 has no pattern.
     param: struct { attrs: List, pat: Index, ty: Index },
     /// `self`, `mut self`, `&'a mut self` or `self: ty`.
-    param_self: struct { attrs: List, by_ref: enum(u32) { no, yes }, lifetime: OptToken, mutability: Mutability, ty: Index },
+    param_self: struct { attrs: List, by_ref: enum(u32) { no, yes }, lifetime: OptToken, mutability: Mutability, name: Token, ty: Index },
 
     /// Segments are `segment` nodes. `global` means a leading `::`.
     /// With `qself`, `<qself as a::b>::c` has the segments a, b, c and `trait_len` 2;

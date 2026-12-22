@@ -56,6 +56,8 @@ pub const Written = struct {
     /// `ty` has the first arguments of the item, or is the type before the member of an inherent impl.
     is: enum { args, owner },
 };
+/// The source gives `place` the type `ty`.
+pub const Claim = struct { place: Place, ty: ty.Ty, origin: Origin };
 pub const WrittenRange = struct { start: u32 = 0, len: u32 = 0 };
 
 pub const BorrowKind = enum { shared, fake, mutable, two_phase, unique_capture };
@@ -225,6 +227,8 @@ pub const Body = struct {
     asms: []const Asm,
     annotations: []const ty.Ty,
     written: []const Written = &.{},
+    /// Of a promoted constant, which has no statements that only the borrow check reads.
+    claims: []const Claim = &.{},
     /// Of a closure: the captures held by value whose binding is not `mut`.
     frozen: []const bool = &.{},
 

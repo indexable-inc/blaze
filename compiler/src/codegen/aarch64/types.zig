@@ -28,6 +28,8 @@ pub const CodegenError = error{
     FrameTooLarge,
     TooManyCallArgs,
     UnsupportedOp,
+    /// A call has a landing pad, and nothing writes the tables that lead the unwinder to it.
+    NoUnwindTables,
     UnallocatedValue,
     WrongAllocation,
     WrongPeephole,
@@ -90,10 +92,11 @@ pub const CompiledModule = struct {
     fn_frame_sizes: std.ArrayListUnmanaged(u32) = .empty,
     globals: []const u8 = &.{},
     globals_alignment: u32 = 1,
+    threads: ssa.Threads = .{},
     /// Sorted by slot. `image` counts bytes from the first instruction.
     data_pointers: []const common.DataPointer = &.{},
 
-    /// Patch sites for `.global_addr` (4 reserved instruction words each).
+    /// Patch sites for `.global_addr` and `.thread_addr` (4 reserved instruction words each).
     global_patches: std.ArrayListUnmanaged(GlobalPatch) = .empty,
     extern_syms: std.ArrayListUnmanaged([]u8) = .empty,
     extern_patches: std.ArrayListUnmanaged(ExternPatch) = .empty,
@@ -101,11 +104,25 @@ pub const CompiledModule = struct {
     pub fn copyGlobals(self: *CompiledModule, allocator: Allocator, module: *const ssa.Module) !void {
         self.globals = try allocator.dupe(u8, module.globals.items);
         self.globals_alignment = module.globals_alignment;
+        self.threads = try module.threads.dupe(allocator);
+    }
+
+    /// `fn_byte_offsets` are final. `rodata_at` is where the literals lie in the image.
+    pub fn linkData(self: *CompiledModule, allocator: Allocator, module: *const ssa.Module, rodata_at: usize) !void {
+        const pointers = try allocator.alloc(common.DataPointer, module.data_pointers.items.len);
+        allocator.free(self.data_pointers);
+        self.data_pointers = pointers;
+        for (pointers, module.data_pointers.items) |*to, from| to.* = .{ .at = from.at, .target = switch (from.target) {
+            .rodata => |offset| .{ .image = @intCast(rodata_at + offset) },
+            .global => |offset| .{ .global = offset },
+            .function => |id| .{ .image = if (id < self.fn_byte_offsets.items.len) self.fn_byte_offsets.items[id] else return error.InvalidFunctionReference },
+        } };
     }
 
     pub fn deinit(self: *CompiledModule, allocator: Allocator) void {
         allocator.free(self.globals);
         allocator.free(self.data_pointers);
+        allocator.free(self.threads.offsets);
         self.words.deinit(allocator);
         self.fn_byte_offsets.deinit(allocator);
         self.fn_frame_sizes.deinit(allocator);
@@ -129,6 +146,8 @@ pub const LocTag = common.LocTag;
 pub const Loc = common.Loc;
 
 pub const CallPatch = common.CallPatch;
+
+pub const Landing = common.Landing;
 
 pub const FnAddrPatch = common.FnAddrPatch;
 

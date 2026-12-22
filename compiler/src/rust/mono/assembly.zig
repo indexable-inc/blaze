@@ -26,6 +26,8 @@ pub fn call(queue: anytype, r: *Rewrite, index: usize, args: ty.List, depth: u32
     const a = r.a;
     const target = ssa.convention.host orelse return error.GapAssemblyTarget;
     if (x.options.att_syntax) return error.GapAttSyntax;
+    // The function made here has no unwind table.
+    if (x.options.may_unwind and queue.panic != .abort) return error.GapUnwindingAssembly;
 
     const inputs = try a.dupe(g.Operand, try code.range(g.Operand, r.operands.items, c.args));
     const fields = try a.alloc(ty.Arg, inputs.len);
