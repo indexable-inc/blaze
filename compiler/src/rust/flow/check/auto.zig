@@ -49,18 +49,22 @@ pub fn Auto(comptime Q: type) type {
             return s.ts.make(.{ .is_trait = .{ .trait = tr, .args = list, .regions = 0, .constness = .not, .polarity = .positive } });
         }
 
-        fn regardless(s: S, tr: Def, goal: T, list: T, depth: usize) !bool {
-            const t = s.ts.items(list)[0].term();
+        fn regardless(s: S, tr: Def, written: T, given: T, depth: usize) !bool {
             const auto = (try s.q.trait(tr)).flags.auto;
+            const flags = s.ts.flags(given);
+            var vague: Vague = .{ .ts = s.ts };
+            _ = try vague.visit(given);
+            // Every lifetime is `'static` or one that a type binds: nothing could change.
+            if (!vague.found and !flags.has_param and !flags.has_alias) return true;
+            const list = try fold.erase(s.ts, given);
+            const goal = try fold.erase(s.ts, written);
+            const t = s.ts.items(list)[0].term();
             if (!outlives.mentions(s.ts, list)) {
-                // Every lifetime below is `'static` or one that a type binds: nothing could change.
-                const flags = s.ts.flags(list);
-                if (!flags.has_param and !flags.has_alias) return true;
                 if (!auto) for (s.ts.items(s.env)) |p| if (try s.says(p.term(), goal, 0)) return true;
             }
             if (!auto) {
-                const known = try s.settled(list, depth) orelse return false;
-                if (known != list) return s.anyway(tr, known, depth);
+                const known = try s.settled(given, depth) orelse return false;
+                if (known != given) return s.anyway(tr, known, depth);
                 const free = for (s.ts.items(list)[1..]) |arg| {
                     if (outlives.mentions(s.ts, arg.term())) break false;
                 } else true;
@@ -76,7 +80,7 @@ pub fn Auto(comptime Q: type) type {
                 .refused => return false,
                 .none => {},
             }
-            if (!auto) return s.language(tr, list, depth);
+            if (!auto) return s.ts.tag(t) == .alias and try s.declares(s.ts.get(t).alias, goal) or try s.language(tr, list, depth);
             switch (s.ts.get(t)) {
                 .adt => |v| {
                     const info = try s.q.adt(v.def);
@@ -94,6 +98,22 @@ pub fn Auto(comptime Q: type) type {
                 else => return false,
             }
         }
+
+        /// Whether a term has a lifetime that nobody knows.
+        const Vague = struct {
+            ts: ty.Types,
+            found: bool = false,
+            pub fn visit(w: *Vague, t: T) anyerror!T {
+                const flags = w.ts.flags(t);
+                if (w.found or !flags.has_region and !flags.has_hidden) return t;
+                switch (w.ts.tag(t)) {
+                    .re_static, .re_bound => return t,
+                    .re_erased, .re_param, .re_infer, .re_placeholder => w.found = true,
+                    else => w.found = flags.has_hidden,
+                }
+                return if (w.found) t else fold.mapChildren(w.ts, t, w);
+            }
+        };
 
         /// The traits that the language itself gives a type.
         fn language(s: S, tr: Def, list: T, depth: usize) !bool {
@@ -168,7 +188,7 @@ pub fn Auto(comptime Q: type) type {
             for (try s.q.predicates(found.def)) |p| switch (s.ts.get(p)) {
                 .is_trait => |v| {
                     if (outlives.indifferent(s.q.langOf(v.trait))) continue;
-                    const inner = try fold.erase(s.ts, try fold.subst(s.ts, v.args, args));
+                    const inner = try fold.eraseVague(s.ts, try fold.subst(s.ts, v.args, args));
                     if (v.regions != 0 or !try s.anyway(v.trait, inner, depth)) return .refused;
                 },
                 // A parameter that only the value fixes takes whatever lifetimes the value has.
@@ -193,15 +213,18 @@ pub fn Auto(comptime Q: type) type {
             return true;
         }
 
+        fn declares(s: S, v: @FieldType(ty.Kind, "alias"), goal: T) !bool {
+            if (v.kind != .projection and v.kind != .opaque_) return false;
+            const args = try query.front(s.q, s.ts, v.def, v.args);
+            for (try s.q.itemBounds(v.def)) |p| if (try s.says(try fold.erase(s.ts, try fold.subst(s.ts, p, args)), goal, 0)) return true;
+            return false;
+        }
         /// A bound that the item declares holds for all of its arguments. One in scope can be about
         /// some lifetimes, unless the type has none.
         fn alias(s: S, tr: Def, t: T, v: @FieldType(ty.Kind, "alias"), depth: usize) !bool {
             if (!outlives.mentions(s.ts, t)) return true;
             const goal = try s.traitGoal(tr, try s.ts.list(&.{.of(.ty, t)}));
-            if (v.kind == .projection or v.kind == .opaque_) {
-                const args = try query.front(s.q, s.ts, v.def, v.args);
-                for (try s.q.itemBounds(v.def)) |p| if (try s.says(try fold.erase(s.ts, try fold.subst(s.ts, p, args)), goal, 0)) return true;
-            }
+            if (try s.declares(v, goal)) return true;
             for (s.ts.items(s.env)) |p| if (p.term() == goal) return false;
             if (v.kind == .projection) return s.holds(tr, try s.value(v, depth) orelse return false, depth);
             if (v.kind != .opaque_) return false;
@@ -259,7 +282,7 @@ pub fn Auto(comptime Q: type) type {
             if (!s.ts.flags(list).has_alias) return list;
             const args = try s.a.dupe(ty.Arg, s.ts.items(list));
             for (args, 0..) |*arg, i| {
-                const k = s.ts.get(arg.term());
+                const k = s.ts.get(try fold.erase(s.ts, arg.term()));
                 if (k != .alias or k.alias.kind != .projection) continue;
                 if (depth == 64) return null;
                 // A bound in scope can be about the projection itself.
