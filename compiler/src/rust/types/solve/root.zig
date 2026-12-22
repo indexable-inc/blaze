@@ -259,8 +259,8 @@ pub fn Solver(comptime Q: type) type {
         fn owe(s: *Self, def: Def, predicate: usize, pred: Term, args: Term) !void {
             const x = try outlives.instance(s.ts, pred, args);
             if (!x.binder) {
-                if (try outlives.judge(s.ts, s.env, {}, x.subject, x.bound) == .proved) return;
-                if (try outlives.implied(s.ts, s.q, def, pred)) return;
+                if (try outlives.judge(s.ts, s.q, s.env, {}, x.subject, x.bound) == .proved) return;
+                if (try outlives.implied(s.ts, s.q, def, pred, false)) return;
             }
             try s.table.owed.append(s.table.a, .{ .def = def, .predicate = @intCast(predicate), .args = args });
         }
@@ -275,7 +275,7 @@ pub fn Solver(comptime Q: type) type {
                     // Nobody would learn of this debt: callers record it with its declaration.
                     const subject = if (tag == .outlives_ty) p.ty else p.a;
                     const bound = if (tag == .outlives_ty) p.region else p.b;
-                    return switch (try outlives.judge(ts, s.env, {}, subject, bound)) {
+                    return switch (try outlives.judge(ts, s.q, s.env, {}, subject, bound)) {
                         .proved => yes,
                         .open => if (ts.tag(bound) == .re_infer or ts.tag(subject) == .re_infer) yes else ambiguous,
                         .owed => error.RegionObligation,
