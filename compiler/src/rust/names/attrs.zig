@@ -22,6 +22,7 @@ pub const Attrs = struct {
     deferred: bool = false,
     no_std: bool = false,
     no_core: bool = false,
+    arbitrary_ints: bool = false,
     no_implicit_prelude: bool = false,
     prelude_import: bool = false,
     macro_use: bool = false,
@@ -159,7 +160,10 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, at: Place, out: *Attrs) !void {
     const end = @backingInt(attr.args.end);
     const tags = v.tokens.tags;
     if (segments.len != 1 or path.global == .yes) {
-        if (isTool(name)) {
+        if (path.global == .no and attr.inner == .inner and segments.len == 2 and eq(name, "blaze") and eq(v.word(@backingInt(t.token(segments[1]))), "arbitrary_ints") and start == end) {
+            out.arbitrary_ints = true;
+            try c.record(.{ .buffer = at.buffer, .node = attr.path }, .{ .res = .tool });
+        } else if (isTool(name)) {
             try c.record(.{ .buffer = at.buffer, .node = attr.path }, .{ .res = .tool });
         } else if (c.proc(at) == null) {
             try c.fault(at, .gap, v.word(@backingInt(t.token(segments[segments.len - 1]))));
@@ -226,6 +230,11 @@ fn isInert(name: Str) bool {
 }
 
 const Inert = enum {
+    coverage,
+    needs_allocator,
+    needs_panic_runtime,
+    default_lib_allocator,
+    unstable_removed,
     cfg,
     allow,
     warn,

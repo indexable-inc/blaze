@@ -220,12 +220,16 @@ pub const Crate = struct {
             if (c.params.get(.{ .owner = d, .name = name })) |param| {
                 if ((c.row(param).kind == .param_const) == (ns == .values)) return .{ .def = param };
             }
-            if ((c.row(d).kind == .trait or c.row(d).kind == .impl) and std.mem.eql(u8, c.text(name), "Self"))
+            if (std.mem.eql(u8, c.text(name), "Self") and switch (c.row(d).kind) {
+                .trait, .impl, .struct_, .union_, .enum_ => true,
+                else => false,
+            })
                 return if (ns == .values) .{ .self_constructor = d } else .{ .self_type = d };
         }
         if (c.table.resolve(d, ns, &.{name}, false)) |r| return r.res;
         if (ns == .types and !std.mem.eql(u8, c.text(name), "never")) {
             if (std.meta.stringToEnum(@import("../types/ty.zig").Prim, c.text(name))) |prim| return .{ .prim = prim };
+            if (c.metadata.items[0].arbitrary_ints) return defs.integerName(c.text(name));
         }
         return null;
     }
@@ -280,7 +284,11 @@ pub const Crate = struct {
             }
         }
         if (c.table.resolve(scope_id, ns, seg, global)) |r| return r;
-        try c.fault(p, c.table.problem(scope_id, ns, seg, global) orelse .unresolved_path, c.text(seg[0]));
+        const problem = c.table.problem(scope_id, ns, seg, global);
+        if (problem == null and !global and seg.len > 1 and ns != .macros) {
+            if (std.meta.stringToEnum(@import("../types/ty.zig").Prim, c.text(seg[0]))) |prim| if (prim != .never) return .{ .res = .{ .prim = prim }, .unresolved = @intCast(seg.len - 1) };
+        }
+        try c.fault(p, problem orelse .unresolved_path, c.text(seg[0]));
         return .{ .res = .err };
     }
     pub fn add(c: *Crate, r: defs.Row, m: attrs_mod.Attrs) !Def {
@@ -516,7 +524,9 @@ test "rust.names block items hoist, preserve generic and module scope and stay p
     const fixture = struct {
         fn read(_: A, _: Str) anyerror!Str {
             return
+            \\#![blaze::arbitrary_ints]
             \\mod outer {
+            \\    struct Inner(*const Self, u24, i3);
             \\    pub struct A;
             \\    pub use u8 as Byte;
             \\    enum Choice { First }

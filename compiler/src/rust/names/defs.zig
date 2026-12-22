@@ -76,6 +76,7 @@ pub const Namespace = enum(u2) { types, values, macros };
 /// What a path or identifier means.
 pub const Res = union(enum) {
     def: Def,
+    arbitrary_int: struct { signed: bool, bits: u7 },
     prim: @import("../types/ty.zig").Prim,
     /// `Self` in a trait, or in an impl.
     self_type: Def,
@@ -101,6 +102,17 @@ pub const Res = union(enum) {
 /// A path resolves as far as modules, enums and traits reach. Bodies resolve the
 /// remaining segments, such as `T::Item` and `Vec::new`, from types.
 pub const Partial = struct { res: Res, unresolved: u32 = 0 };
+
+pub fn integerName(word: []const u8) ?Res {
+    if (word.len < 2 or word.len > 4 or (word[0] != 'u' and word[0] != 'i') or word[1] == '0') return null;
+    var bits: u16 = 0;
+    for (word[1..]) |ch| {
+        if (!std.ascii.isDigit(ch)) return null;
+        bits = bits * 10 + (ch - '0');
+    }
+    if (bits >= 128 or bits == 8 or bits == 16 or bits == 32 or bits == 64) return null;
+    return .{ .arbitrary_int = .{ .signed = word[0] == 'i', .bits = @intCast(bits) } };
+}
 
 pub const Fault = struct { place: Place, token: tree.Token, code: Code, text: []const u8 };
 pub const Code = enum {
