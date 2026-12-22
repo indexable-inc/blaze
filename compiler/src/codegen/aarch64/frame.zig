@@ -76,8 +76,8 @@ pub fn prologue(allocator: Allocator, scratch: Allocator, code: *std.ArrayListUn
     for (0..n_insts) |i| {
         if (ops[i] == .stack_alloc and auxs[i] != ssa.NONE) {
             const slot = locs[i];
-            const abi = ssa.RegisterSave.aapcs64;
-            if (mode.isSfi() or saved_args or auxs[i] != @backingInt(abi) or func.insts.items(.lhs)[i] != abi.size() or slot.tag != .stack_obj or slot.val % 16 != 0 or slot.val + abi.size() > frame_size) return error.UnsupportedOp;
+            const size = ssa.convention.of(.aapcs64).saved();
+            if (mode.isSfi() or saved_args or auxs[i] != @backingInt(ssa.convention.Target.aapcs64) or func.insts.items(.lhs)[i] != size or slot.tag != .stack_obj or slot.val % 16 != 0 or slot.val + size > frame_size) return error.UnsupportedOp;
             saved_args = true;
             try emit.emitAddImmLarge(allocator, code, types.SCR0, SP, slot.val);
             for (0..8) |j| {

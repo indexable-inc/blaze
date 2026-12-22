@@ -303,6 +303,10 @@ const Cluster = struct {
         if (x.faults != y.faults) return x.faults > y.faults;
         return std.mem.lessThan(u8, x.key, y.key);
     }
+    // Most roots fail the code rung for several reasons, so rank its causes by instances.
+    fn instances(_: void, x: Cluster, y: Cluster) bool {
+        return if (x.faults != y.faults) x.faults > y.faults else before({}, x, y);
+    }
 };
 
 pub fn summarize(a: A, packages: []const ladder.Package, results: []ladder.Result, elapsed: u64, workers: usize, stage: ladder.Stage, planned: bool, corpus: bool, exceeded: bool, top: usize, failures: bool, w: *Io.Writer) !u8 {
@@ -341,7 +345,7 @@ pub fn summarize(a: A, packages: []const ladder.Package, results: []ladder.Resul
             if (r.counts.count() == 1) e.value_ptr.sole += 1;
         }
     }
-    std.mem.sortUnstable(Cluster, clusters.values(), {}, Cluster.before);
+    if (stage == .code) std.mem.sortUnstable(Cluster, clusters.values(), {}, Cluster.instances) else std.mem.sortUnstable(Cluster, clusters.values(), {}, Cluster.before);
     if (stage == .code) try sum.code.print(passed, results.len, w) else if (stage == .bodies) try sum.bodies.print(w, elapsed, workers) else if (stage == .flow) try sum.flow.print(w, elapsed, workers) else {
         if (queries) try w.print("items: {d}/{d} crates complete, {d}/{d} known definitions answered, {d} crates measured\n", .{ passed, results.len, sum.resolved, sum.total, measured }) else try w.print("names: {d}/{d} crates fully expanded and resolved, {d}/{d} paths resolved in {d} measured crates (Apple silicon, {s})\n", .{ passed, results.len, sum.resolved, sum.total, measured, if (planned) "planned features" else "explicit packages" });
         try w.print("wall {d:.2} ms on {d} workers, {d} bytes", .{ @as(f64, @floatFromInt(elapsed)) / 1e6, workers, sum.bytes });

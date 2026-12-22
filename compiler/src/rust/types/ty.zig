@@ -94,6 +94,8 @@ pub const Kind = union(enum(u8)) {
     alias: struct { kind: AliasKind, def: Def, args: List },
     /// Missing endpoints are `no_args`. Alternatives are pattern types with the same base.
     pattern: struct { ty: Ty, kind: PatternKind, start: Const = .no_args, end: Const = .no_args, alternatives: List = .no_args },
+    /// The layout of `ty`, and the impls of the named impl `witness`.
+    via: struct { ty: Ty, witness: Def },
     infer: struct { kind: InferKind, id: u32 },
     /// Stands for any type while a binder is entered.
     placeholder: struct { universe: u32, id: u32 },
@@ -146,7 +148,7 @@ pub const Flags = packed struct(u32) {
     has_placeholder: bool = false,
     has_err: bool = false,
     has_unevaluated: bool = false,
-    _: u1 = 0,
+    has_via: bool = false,
     /// One more than the largest depth that escapes the term.
     outer: u16 = 0,
 
@@ -277,6 +279,7 @@ pub const Types = struct {
             .re_infer => .{ .has_region = true, .has_infer = true },
             .re_param => .{ .has_param = true, .has_region = true },
             .alias => .{ .has_alias = true },
+            .via => .{ .has_via = true },
             .placeholder => .{ .has_placeholder = true },
             .re_placeholder => .{ .has_placeholder = true, .has_region = true },
             .re_static => .{ .has_region = true },

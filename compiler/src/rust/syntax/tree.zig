@@ -4,6 +4,7 @@
 const std = @import("std");
 const tokens = @import("tokens.zig");
 const A = std.mem.Allocator;
+const Hazards = @import("../ext/safe/hazard.zig").Set;
 
 pub const Index = enum(u32) {
     /// Node 0 is the root, which nothing refers to. An absent child is 0.
@@ -44,7 +45,9 @@ pub const FnFlags = packed struct(u32) {
     is_default: bool = false,
     variadic: bool = false,
     is_final: bool = false,
-    _: u23 = 0,
+    /// `unsafe(ptr) fn`: the body is not one big unsafe block.
+    names_hazard: bool = false,
+    _: u22 = 0,
 };
 pub const ItemFlags = packed struct(u32) {
     is_unsafe: bool = false,
@@ -92,13 +95,14 @@ pub const Node = union(enum(u8)) {
     /// Members are `item_fn`, `item_static`, `item_type` or `item_macro_call`.
     item_foreign_mod: struct { attrs: List, flags: ItemFlags, abi: OptToken, items: List },
     /// `body` is a `block`, a `lazy_body`, or none for a declaration.
-    item_fn: struct { attrs: List, vis: Index, name: Token, flags: FnFlags, abi: OptToken, generics: Index, params: List, ret: Index, body: Index },
+    item_fn: struct { attrs: List, vis: Index, name: Token, flags: FnFlags, abi: OptToken, generics: Index, params: List, ret: Index, hazards: Hazards = .{}, effects: Range = .{ .start = @fromBackingInt(0), .end = @fromBackingInt(0) }, body: Index },
     item_struct: struct { attrs: List, vis: Index, name: Token, generics: Index, data: Index },
     item_union: struct { attrs: List, vis: Index, name: Token, generics: Index, data: Index },
     item_enum: struct { attrs: List, vis: Index, name: Token, generics: Index, variants: List },
     item_trait: struct { impl_vis: Index = .none, attrs: List, vis: Index, name: Token, flags: ItemFlags, generics: Index, bounds: List, items: List },
     item_trait_alias: struct { attrs: List, vis: Index, name: Token, generics: Index, bounds: List },
-    item_impl: struct { attrs: List, vis: Index, flags: ItemFlags, generics: Index, trait: Index, self: Index, items: List },
+    /// A named impl is a witness: `impl W: Trait for T`.
+    item_impl: struct { attrs: List, vis: Index, name: OptToken = .none, flags: ItemFlags, generics: Index, trait: Index, self: Index, items: List },
     /// Also associated types: `bounds` and an absent `ty` occur there.
     item_type: struct { attrs: List, vis: Index, name: Token, flags: ItemFlags, generics: Index, bounds: List, ty: Index },
     /// Also associated constants. The name may be `_`.
@@ -148,7 +152,8 @@ pub const Node = union(enum(u8)) {
     /// Segments are `segment` nodes. `global` means a leading `::`.
     /// With `qself`, `<qself as a::b>::c` has the segments a, b, c and `trait_len` 2;
     /// `<qself>::c` has `trait_len` 0.
-    path: struct { global: enum(u32) { no, yes }, qself: Index, trait_len: u32, segments: List },
+    /// With `expected`, the type is left out: `.c` has the segment c, `.{ .. }` has none.
+    path: struct { global: enum(u32) { no, yes, expected }, qself: Index, trait_len: u32, segments: List },
     /// The name is the node's token: an identifier, `self`, `Self`, `super`, `crate`,
     /// or `$crate` as the one token `kw_crate` with the macro's context.
     segment: struct { args: Index },
@@ -172,6 +177,7 @@ pub const Node = union(enum(u8)) {
     ty_slice: struct { elem: Index },
     ty_array: struct { elem: Index, len: Index },
     ty_tuple: struct { elems: List },
+    ty_union: struct { elems: List },
     ty_paren: struct { ty: Index },
     ty_never: struct {},
     ty_infer: struct {},
@@ -186,6 +192,8 @@ pub const Node = union(enum(u8)) {
     ty_unsafe_binder: struct { binder: List, ty: Index },
     /// `!null` is a pointer validity constraint, not the never pattern.
     ty_pattern: struct { ty: Index, pat: Index, non_null: OptToken = .none },
+    /// `T via W`. `witness` is a `path`.
+    ty_via: struct { ty: Index, witness: Index },
     ty_self_implicit: struct {},
 
     // Patterns
@@ -223,7 +231,8 @@ pub const Node = union(enum(u8)) {
 
     // Expressions
     /// The last `stmt_expr` without a semicolon is the tail.
-    block: struct { kind: BlockKind, label: OptToken, attrs: List, stmts: List },
+    /// `grant` is what an `unsafe_` block allows.
+    block: struct { kind: BlockKind, grant: Hazards = .{}, label: OptToken, attrs: List, stmts: List },
     /// A function body not parsed yet. `body` includes the braces.
     lazy_body: struct { body: Range },
     lit: struct {},

@@ -18,7 +18,8 @@ const enc = @import("enc.zig");
 
 const Clobbers = @import("regalloc.zig").Clobbers;
 
-const FULL_CALLER_SAVED: u32 = (1 << 19) - 1;
+// x18 belongs to the platform. Nothing may keep a value in it across a call.
+const FULL_CALLER_SAVED: u32 = ssa.convention.of(.aapcs64).clobbers.gp | 1 << 18;
 const computeArm64ClobberMask = @import("../../store/fn_summary.zig").computeArm64ClobberMask;
 
 const DepBuild = @import("../../store/dep_fn_cache.zig").Build;
@@ -195,6 +196,7 @@ fn emit(comptime fused: bool, comptime ipra: bool, allocator: Allocator, module:
     var out: CompiledModule = .{};
     errdefer out.deinit(allocator);
 
+    try out.copyGlobals(allocator, module);
     try out.extern_syms.ensureTotalCapacity(allocator, module.extern_syms.items.len);
     for (module.extern_syms.items) |sym| {
         out.extern_syms.appendAssumeCapacity(try allocator.dupe(u8, sym));

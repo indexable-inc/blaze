@@ -287,7 +287,12 @@ const Walk = struct {
                     if (m.macro_export) try c.table.define(c.table.root, .macros, name, d, .public);
                 }
             },
-            .use, .extern_crate, .field, .foreign_mod, .impl, .global_asm => {},
+            // Impls of one name are one witness, reached through the first.
+            .impl => if (name != .empty) {
+                const first = c.table.defined(scope, .types, name);
+                if (first == null or c.row(first.?).kind != .impl) try c.table.define(scope, .types, name, d, vis);
+            },
+            .use, .extern_crate, .field, .foreign_mod, .global_asm => {},
             .param_impl, .closure, .anon_const, .opaque_type, .constructor => unreachable,
         }
         if (generics != .none) try w.list(sub, p.buffer, c.ast(p.buffer).as(.generics, generics).params);

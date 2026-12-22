@@ -49,6 +49,7 @@ fn dispatch(state: *State, request: Buffer) callconv(.c) Buffer {
 
 pub fn expand(server: *Server, client: Client, scratch: []u8, globals: [3]b.Span, inputs: []const b.Stream) !?b.Stream {
     if (inputs.len != 1 and inputs.len != 2) return error.InvalidMacroArity;
+    server.call_site = globals[1];
     var state = State{ .server = server, .scratch = scratch };
     var w = b.Writer{ .rest = scratch };
     for (globals) |span| try w.handle(span);

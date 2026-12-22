@@ -35,13 +35,15 @@ pub fn checkCached(a: A, ts: ty.Types, q: anytype, b: *const h.Body, edition: id
 fn initContext(a: A, ts: ty.Types, q: anytype, b: *const h.Body, edition: ids.Edition, cache: *types.solve.Cache) !Context(@TypeOf(q)) {
     const n = b.exprs.len;
     const m = b.pats.len;
+    var table: types.infer.Table = .init(a, ts);
+    table.erased = true;
     return .{
         .a = a,
         .ts = ts,
         .q = q,
         .b = b,
         .edition = edition,
-        .table = .init(a, ts),
+        .table = table,
         .cache = cache,
         .expr_ty = try fill(a, T, n, .err),
         .pat_ty = try fill(a, T, m, .err),
@@ -85,17 +87,17 @@ fn columns(c: anytype) anyerror!t.Typed {
         .annotations = c.annotations.items,
         .closures = c.lambda.closures.items,
         .opaque_defs = c.hidden.items,
+        .outlives = try calls.owed(c),
         .faults = &.{},
     };
+    const listed = c.table.owed.items.len;
     if (try @import("../passes/mod.zig").checked(c, &result)) |f| return rejected(a, f);
+    if (c.table.owed.items.len != listed) return error.OutlivesUnplaced;
     return result;
 }
 
 fn rejected(a: A, f: t.Fault) !t.Typed {
-    var clean = f;
-    if (clean.a.isLocal()) clean.a = .err;
-    if (clean.b.isLocal()) clean.b = .err;
-    return .{ .expr_ty = &.{}, .pat_ty = &.{}, .local_ty = &.{}, .ty_nodes = &.{}, .resolution = &.{}, .pat_resolution = &.{}, .pat_mode = &.{}, .pat_derefs = &.{}, .adjust_at = &.{0}, .adjusts = &.{}, .annotations = &.{}, .closures = &.{}, .faults = try a.dupe(t.Fault, &.{clean}) };
+    return .{ .expr_ty = &.{}, .pat_ty = &.{}, .local_ty = &.{}, .ty_nodes = &.{}, .resolution = &.{}, .pat_resolution = &.{}, .pat_mode = &.{}, .pat_derefs = &.{}, .adjust_at = &.{0}, .adjusts = &.{}, .annotations = &.{}, .closures = &.{}, .faults = try a.dupe(t.Fault, &.{f}) };
 }
 
 pub fn Context(comptime Q: type) type {
@@ -125,7 +127,10 @@ pub fn Context(comptime Q: type) type {
         adjust_at: []u32,
         changes: std.ArrayList(struct { expr: E, adjustment: t.Adjust }) = .empty,
         annotations: std.ArrayList(t.Typed.Annotation) = .empty,
+        /// Goals since the last `calls.solve`; undecided ones move to `waits`.
         pending: std.ArrayList(calls.Goal) = .empty,
+        waits: calls.Waits = .{},
+        operators: std.ArrayList(@import("operator.zig").Use) = .empty,
         defaults: std.ArrayList(T) = .empty,
         diverging: std.ArrayList(T) = .empty,
         loops: std.ArrayList(struct { label: E, ty: T, used: bool = false }) = .empty,
@@ -140,9 +145,17 @@ pub fn Context(comptime Q: type) type {
         hidden: std.ArrayList(t.Opaque) = .empty,
         lambda: @import("closure.zig").State = .{},
         depth: u32 = 0,
+        /// Some pattern met an error union, so a match has members to narrow.
+        union_patterns: bool = false,
 
-        pub fn fault(c: *C, e: E, code: t.Code, left: T, right: T) error{Reported} {
-            c.failure = .{ .origin = c.b.expr_origins[@backingInt(e)], .code = code, .a = left, .b = right };
+        pub const Refused = @import("../../types/infer.zig").Error || error{Reported};
+        pub fn fault(c: *C, e: E, code: t.Code, left: T, right: T) Refused {
+            return c.report(c.b.expr_origins[@backingInt(e)], code, left, right);
+        }
+        /// Resolves now: the probe that fails here rolls back the variables it made.
+        pub fn report(c: *C, origin: anytype, code: t.Code, left: T, right: T) Refused {
+            const a = try c.table.resolve(left);
+            c.failure = .{ .origin = origin, .code = code, .a = a, .b = try c.table.resolve(right) };
             return error.Reported;
         }
         pub fn fresh(c: *C, kind: ty.InferKind) !T {
@@ -164,7 +177,7 @@ pub fn Context(comptime Q: type) type {
             switch (c.q.kind(c.b.owner)) {
                 .const_, .assoc_const, .static, .anon_const => {
                     c.const_context = true;
-                    c.output = try types.fold.erase(c.ts, try c.q.typeOf(c.b.owner));
+                    c.output = try @import("opaque.zig").constants(c, try types.fold.erase(c.ts, try c.q.typeOf(c.b.owner)));
                 },
                 .fn_, .assoc_fn => {
                     const s = try c.q.signature(c.b.owner);
@@ -201,6 +214,7 @@ pub fn Context(comptime Q: type) type {
             child.const_context = true;
             child.output = expected orelse try c.fresh(.general);
             child.table = c.table;
+            child.waits.seen = c.table.journal.items.len;
             defer c.table = child.table;
             errdefer if (child.failure) |f| {
                 c.failure = f;
@@ -230,6 +244,7 @@ pub fn Context(comptime Q: type) type {
                 const p = c.q.row(child.b.owner).place;
                 try c.q.expectConst(child.b.owner, p.node, try child.finish(child.output));
             }
+            try @import("operator.zig").decide(c);
             // Keep the origin columns cold until a variable escapes writeback.
             inline for (.{ c.expr_ty, c.pat_ty, c.local_ty, c.ty_nodes }, 0..) |col, column| for (col, 0..) |*v, i| {
                 v.* = c.finish(v.*) catch |err| {
@@ -242,6 +257,8 @@ pub fn Context(comptime Q: type) type {
                     };
                     return err;
                 };
+                if (column == 0 and c.ts.tag(v.*) == .arbitrary_int)
+                    try @import("../../ext/types/integers.zig").checkLiteral(c, @fromBackingInt(@as(u32, @intCast(i))), v.*);
             };
             for (c.changes.items) |*ch| ch.adjustment.target = try c.finish(ch.adjustment.target);
             for (c.pat_derefs) |ds| for (@constCast(ds)) |*v| {
@@ -294,7 +311,16 @@ pub fn Context(comptime Q: type) type {
             c.stack[c.depth] = e;
             c.depth += 1;
             defer c.depth -= 1;
-            const value = try c.infer(e, expected);
+            // An unbound result is the destination of the whole join.
+            // Binding it to the first arm would prevent function reification.
+            const hint = switch (c.b.exprs[@backingInt(e)]) {
+                .if_, .match => if (expected) |v| switch (c.ts.get(c.table.shallow(v))) {
+                    .infer => |x| if (x.kind == .general) null else expected,
+                    else => expected,
+                } else null,
+                else => expected,
+            };
+            const value = try c.infer(e, hint);
             c.expr_ty[@backingInt(e)] = value;
             return value;
         }
@@ -317,7 +343,7 @@ pub fn Context(comptime Q: type) type {
                     return v;
                 },
                 .struct_ => |x| return record(c, e, x, expected),
-                .path => |p| return calls.path(c, e, p),
+                .path => |p| return if (p.base == .expected) omitted.value(c, e, p.rest, expected) else calls.path(c, e, p),
                 .call => |x| return calls.call(c, e, x, expected),
                 .method => |x| return calls.method(c, e, x, expected),
                 .cast => |x| {
@@ -386,8 +412,10 @@ pub fn Context(comptime Q: type) type {
                     const v = try c.expr(x.value, null);
                     var target: T = expected orelse .never;
                     const arms = c.b.list(x.arms);
+                    var covered: @import("../../ext/types/unions.zig").Covered = .{};
                     for (arms) |arm| {
                         try pattern(c, arm.pat, v, .move);
+                        if (c.union_patterns) try covered.arm(c, arm);
                         if (arm.guard.unwrap()) |guard| _ = try c.expr(guard, .bool);
                         const value = try c.expr(arm.body, expected);
                         if (expected == null) target = try ops.join(c, arm.body, target, value);
@@ -474,6 +502,8 @@ pub fn project(c: anytype, e: E, v: T, name: ids.Symbol) !?T {
     return try fieldType(c, fs[i], adt.args);
 }
 
+const omitted = @import("../../ext/safe/expected.zig");
+
 fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anyerror!T {
     if (comptime !@hasDecl(@TypeOf(c.q.*), "name")) return error.RecordFacts;
     const path = x.path;
@@ -492,6 +522,10 @@ fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anye
         },
         .lang => |item| switch (item) {
             inline else => |l| c.q.lang(l) orelse return error.MissingLangItem,
+        },
+        .expected => blk: {
+            fixed = try omitted.adt(c, c.b.expr_origins[@backingInt(e)], path.rest, expected);
+            break :blk c.ts.get(fixed.?).adt.def;
         },
         else => return error.RecordQualification,
     };
@@ -535,7 +569,10 @@ fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anye
     }
     switch (x.base) {
         .none => if (adt.kind != .union_ and x.fields.len != fs.len) return c.fault(e, .missing_field, result, .err),
-        .rest => return error.DefaultFields,
+        .rest => {
+            if (adt.kind != .struct_) return error.VariantDefaultFields;
+            for (fs, seen) |f, explicit| if (!explicit and try omitted.default(c.q, f) == null) return c.fault(e, .missing_field, result, .err);
+        },
         .value => |base| {
             const original = try c.expr(base, null);
             const k = c.ts.get(original);

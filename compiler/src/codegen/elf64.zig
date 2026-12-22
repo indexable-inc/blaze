@@ -331,7 +331,7 @@ pub fn emitLinkedExecutable(a: Allocator, input: LinkInput) ![]u8 {
     var sz: usize = libs.len;
     for (input.extern_syms) |name| {
         if (name.len >= limit - sz) return error.ImageTooLarge;
-        if (name.len == 0 or std.mem.findScalar(u8, name, 0) != null) return error.InvalidSymbol;
+        if ((try @import("../ir/ssa/mod.zig").Import.parse(name)).library != null) return error.UnsupportedLibrary;
         sz += name.len + 1;
     }
     const l = try Layout.init(input.code.len, input.rodata.len, input.globals.len, input.extern_syms.len, sz);
@@ -411,6 +411,7 @@ test "fast.linked ELF64 dynamic GOT and loader metadata" {
         if (validateElf64(b)) |_| return error.AcceptedCorruption else |_| {}
     }
     try std.testing.expectError(error.InvalidPatch, emitLinkedExecutable(a, .{ .code = "abcd", .extern_patches = &.{.{ .offset = 0, .target = 0 }} }));
+    try std.testing.expectError(error.UnsupportedLibrary, emitLinkedExecutable(a, .{ .code = "abcd", .extern_syms = &.{"libz.so!crc32"} }));
 }
 
 test "fast.linked ELF64 libc only with internal call and no globals" {

@@ -36,8 +36,11 @@ pub fn evaluate(s: anytype, goal: Term) anyerror!?Result {
             .infer => return maybe,
             else => return null,
         };
-        if (lang == .@"fn" or lang == .fn_once or lang == .fn_mut) return error.ConstBuiltinCallable;
-        return null;
+        if (lang != .@"fn" and lang != .fn_once and lang != .fn_mut) return null;
+        // No closure is const yet, and a pointer forgets what it points to.
+        if (k != .fn_def) return null;
+        const answer = try constItem(s, k.fn_def.def, k.fn_def.args, p.is_trait.constness, goal);
+        return if (answer.status == .yes) callable(s, lang.?, k, goal, args) else answer;
     }
     if (lang) |item| switch (item) {
         .pointee_trait, .discriminant_kind => {
@@ -254,6 +257,37 @@ fn structural(s: anytype, req: Requirement, k: ty.Kind) anyerror!?Result {
         else => return error.InvalidAutoSelf,
     }
 }
+/// Whether constant evaluation may call this item. A `[const]` bound of the
+/// item must hold as strongly as the caller needs.
+pub fn constItem(s: anytype, d: Def, args: Term, condition: ty.Constness, goal: Term) anyerror!Result {
+    if (s.q.kind(d) == .constructor) return yes;
+    if ((try s.q.signature(d)).constness == .const_) {
+        for (try s.q.predicates(d)) |bound| {
+            var p = s.ts.get(bound);
+            if (p != .is_trait or p.is_trait.constness != .maybe) continue;
+            p.is_trait.constness = condition;
+            const answer = try s.prove(try fold.subst(s.ts, try s.ts.make(p), args));
+            if (answer.status != .yes) return answer;
+        }
+        return yes;
+    }
+    if (s.q.kind(d) != .assoc_fn) return check(false, goal);
+    const parent = s.q.parent(d) orelse return error.MissingMethodOwner;
+    const own = s.ts.items(args);
+    const count = (try s.q.generics(parent)).count();
+    if (count > own.len) return error.MissingTraitArguments;
+    var tr = parent;
+    var trait_args = try s.ts.list(own[0..count]);
+    if (s.q.kind(parent) == .impl) {
+        const header = (try s.q.impl(parent)).trait orelse return check(false, goal);
+        if (header.constness != .const_) return check(false, goal);
+        tr = header.def;
+        trait_args = try fold.subst(s.ts, header.args, trait_args);
+    }
+    if (s.q.kind(tr) != .trait or !(try s.q.trait(tr)).flags.const_) return check(false, goal);
+    return s.prove(try s.ts.make(.{ .is_trait = .{ .trait = tr, .args = trait_args, .regions = 0, .polarity = .positive, .constness = condition } }));
+}
+
 fn callable(s: anytype, item: query.LangItem, k: ty.Kind, goal: Term, args: []const ty.Arg) anyerror!?Result {
     if (args.len < 2) return error.InvalidTraitArguments;
     const async_call = item == .async_fn or item == .async_fn_mut or item == .async_fn_once;
@@ -290,8 +324,15 @@ fn callable(s: anytype, item: query.LangItem, k: ty.Kind, goal: Term, args: []co
     if (raw.flags.is_unsafe or raw.flags.variadic) return check(false, goal);
     const values = s.ts.items(raw.tys);
     if (values.len == 0) return error.InvalidSignature;
-    const input = try s.ts.make(.{ .tuple = .{ .elems = try s.ts.list(values[0 .. values.len - 1]) } });
-    if (!try relate.eq(s.table, args[1].term(), input)) return check(false, goal);
+    var input = try s.ts.make(.{ .tuple = .{ .elems = try s.ts.list(values[0 .. values.len - 1]) } });
+    const written = try s.normalize(&input);
+    if (written.status != .yes) return written;
+    // A closure's signature has no regions left. Its binder says whether
+    // it is general; flow checks the regions themselves.
+    const erased = k == .closure or k == .coroutine_closure;
+    const wanted = if (erased) try fold.erase(s.ts, args[1].term()) else args[1].term();
+    if (erased and sig.regions == 0 and s.ts.flags(args[1].term()).has_placeholder) return error.HigherRankedClosure;
+    if (!try relate.eq(s.table, wanted, input)) return check(false, goal);
     const out = values[values.len - 1].term();
     const p = s.ts.get(goal);
     if (async_call) {
@@ -309,7 +350,14 @@ fn callable(s: anytype, item: query.LangItem, k: ty.Kind, goal: Term, args: []co
             else => return error.UnknownAsyncItem,
         };
     }
-    if (p == .is_projection) return check(try relate.eq(s.table, p.is_projection.term.term(), out), goal);
+    if (p == .is_projection) {
+        // A function's written output can name an associated type.
+        var value = out;
+        const answer = try s.normalize(&value);
+        if (answer.status != .yes) return answer;
+        const target = p.is_projection.term.term();
+        return check(try relate.eq(s.table, if (erased) try fold.erase(s.ts, target) else target, value), goal);
+    }
     return yes;
 }
 

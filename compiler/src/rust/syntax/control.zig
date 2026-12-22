@@ -8,6 +8,7 @@ const paths = @import("paths.zig");
 const patterns = @import("patterns.zig");
 const stmts = @import("stmts.zig");
 const types = @import("types.zig");
+const hazard = @import("../ext/safe/hazard.zig");
 
 pub fn atom(p: *P, restricted: bool) E!t.Index {
     const at = p.at();
@@ -47,7 +48,7 @@ pub fn atom(p: *P, restricted: bool) E!t.Index {
         },
         .kw_unsafe => {
             _ = p.bump();
-            return stmts.block(p, .unsafe_, .none);
+            return stmts.granted(p, try hazard.grant(p) orelse .all);
         },
         .kw_const, .kw_async, .kw_gen, .kw_move, .kw_static, .pipe, .pipe_pipe => return closureOrBlock(p, restricted),
         else => {
@@ -74,7 +75,8 @@ fn optionalLabel(p: *P) t.OptToken {
 }
 
 fn optionalValue(p: *P, restricted: bool) E!t.Index {
-    return if (expr.starts(p, restricted)) expr.rhs(p, restricted, 0) else .none;
+    const omitted = p.tag() == .dot and p.tokens.editionAt(p.pos) == .blaze;
+    return if (omitted or expr.starts(p, restricted)) expr.rhs(p, restricted, 0) else .none;
 }
 
 fn ifExpr(p: *P) E!t.Index {
@@ -165,7 +167,7 @@ fn closureOrBlock(p: *P, restricted: bool) E!t.Index {
         const start = p.at();
         const outer = try attrs.attrs(p, false);
         const pat = try patterns.single(p);
-        const ty: t.Index = if (p.eat(.colon)) try types.ty(p) else .none;
+        const ty: t.Index = if (p.eat(.colon)) try types.closureParam(p) else .none;
         try p.push(try p.add(start, .{ .param = .{ .attrs = outer, .pat = pat, .ty = ty } }));
         if (!p.eat(.comma)) break;
     }

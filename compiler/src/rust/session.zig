@@ -166,6 +166,11 @@ pub const Session = struct {
             p.scripts = try cache.execute(a, compiler, p.units, p.needed, images);
         }
 
+        pub fn missingOutput(p: *const Plan, index: usize) bool {
+            const script = p.units[index].build_script orelse return false;
+            return script >= p.scripts.len or p.scripts[script] == null;
+        }
+
         pub fn next(p: *Plan, s: *Session, read: Read) !?*const Crate {
             while (p.cursor < p.units.len and !p.needed[p.cursor]) p.cursor += 1;
             if (p.cursor == p.units.len) return null;

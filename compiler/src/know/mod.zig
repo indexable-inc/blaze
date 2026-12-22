@@ -14,9 +14,14 @@ const max_file = 64 * 1024 * 1024;
 /// One condition on the tree, written `holds: <file> has|lacks `text``.
 pub const Check = struct {
     file: Bytes,
-    want: union(enum) { exists, has: Bytes, lacks: Bytes },
+    want: union(enum) { exists, has: Bytes, lacks: Bytes, tests: Bytes },
 
     fn parse(line: Bytes) !Check {
+        if (std.mem.endsWith(u8, line, " tests")) {
+            const file = line[0 .. line.len - " tests".len];
+            if (file.len == 0 or std.mem.findScalar(u8, file, ' ') != null) return error.BadCheck;
+            return .{ .file = file, .want = .{ .tests = "" } };
+        }
         const open = std.mem.findScalar(u8, line, '`') orelse {
             if (line.len == 0 or std.mem.findScalar(u8, line, ' ') != null) return error.BadCheck;
             return .{ .file = line, .want = .exists };
@@ -99,7 +104,7 @@ pub fn parse(a: Allocator, text: Bytes) !Facts {
         } else if (fact) |*open| if (body_start == null and line.len != 0) {
             if (field(line, "holds:")) |v| {
                 try checks.append(a, Check.parse(v) catch
-                    return .{ .list = &.{}, .problem = .{ .line = number, .what = "write `holds: <file>`, `holds: <file> has `text`` or `holds: <file> lacks `text``" } });
+                    return .{ .list = &.{}, .problem = .{ .line = number, .what = "write `holds: <file>`, `holds: <ledger> tests`, `holds: <file> has `text`` or `holds: <file> lacks `text``" } });
             } else if (field(line, "about:")) |v| {
                 var it = std.mem.tokenizeAny(u8, v, ", ");
                 while (it.next()) |p| try about.append(a, p);
@@ -148,11 +153,43 @@ pub const Tree = struct {
         return slot.value_ptr.*;
     }
 
+    fn linkedTest(tree: *Tree, file: Bytes, link: Bytes) !bool {
+        const sep = std.mem.find(u8, link, "](") orelse return false;
+        if (sep < 2 or link[0] != '[' or link[link.len - 1] != ')') return false;
+        const name = link[1..sep];
+        const target = link[sep + 2 .. link.len - 1];
+        const source = try std.fs.path.join(tree.a, &.{ std.fs.path.dirname(file) orelse ".", target });
+        const code = try tree.a.dupeSentinel(u8, try tree.read(source) orelse return false, 0);
+        var tokens = std.zig.Tokenizer.init(code);
+        while (true) {
+            const token = tokens.next();
+            if (token.tag == .eof) return false;
+            if (token.tag != .keyword_test) continue;
+            const literal = tokens.next();
+            if (literal.tag == .string_literal and std.mem.eql(u8, code[literal.loc.start + 1 .. literal.loc.end - 1], name)) return true;
+        }
+    }
+
     /// The first check that fails, or null when the fact holds.
     pub fn broken(tree: *Tree, fact: Fact) !?Check {
         for (fact.checks) |c| {
             const text = try tree.read(c.file) orelse return c;
             const ok = switch (c.want) {
+                .tests => {
+                    var rows = std.mem.tokenizeScalar(u8, text, '\n');
+                    while (rows.next()) |raw| {
+                        const line = std.mem.trim(u8, raw, " \t\r");
+                        if (line.len == 0 or line[0] != '|') continue;
+                        const row = if (line[line.len - 1] == '|') line[0 .. line.len - 1] else line;
+                        // Written forms can contain escaped pipes.
+                        var cells = std.mem.splitBackwardsScalar(u8, row, '|');
+                        const link = std.mem.trim(u8, cells.next().?, " \t");
+                        const state = std.mem.trim(u8, cells.next() orelse continue, " \t");
+                        if (std.mem.eql(u8, link, "done") or (std.mem.eql(u8, state, "done") and !try tree.linkedTest(c.file, link)))
+                            return .{ .file = c.file, .want = .{ .tests = row } };
+                    }
+                    continue;
+                },
                 .exists => true,
                 .has => |want| std.mem.find(u8, text, want) != null,
                 .lacks => |want| std.mem.find(u8, text, want) == null,
@@ -225,6 +262,7 @@ pub fn command(a: Allocator, io: Io, start: Io.Dir, args: []const Bytes, out: *I
     for (bad.items) |b| {
         try out.print("{s}:{d}: no longer holds: {s}\n  {s} ", .{ path, b.fact.line, b.fact.claim, b.check.file });
         switch (b.check.want) {
+            .tests => |row| if (row.len == 0) try out.writeAll("is gone") else try out.print("missing test for {s}", .{row}),
             .exists => try out.writeAll("is gone"),
             .has => |t| if (try tree.read(b.check.file) == null) try out.writeAll("is gone") else try out.print("no longer has `{s}`", .{t}),
             .lacks => |t| if (try tree.read(b.check.file) == null) try out.writeAll("is gone") else try out.print("now has `{s}`", .{t}),
@@ -310,4 +348,26 @@ test "every fact about this repository holds" {
     const code = try command(arena.allocator(), std.testing.io, .cwd(), &.{"--check"}, &out.writer);
     if (code != 0) std.debug.print("{s}", .{out.written()});
     try std.testing.expectEqual(@as(u8, 0), code);
+}
+
+test "rust.ext_types ledger requires exact Zig test declarations" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.zig", .data = "// test \"old\" {}\ntest \"current\" {}" });
+    const fact = (try parse(a, "## Tests\nholds: ledger.md tests\n")).list[0];
+    for ([_]struct { row: Bytes, broken: bool }{
+        .{ .row = "| A \\| B | done | [current](a.zig) |", .broken = false },
+        .{ .row = "| A | pending | — |", .broken = false },
+        .{ .row = "| A | done | [old](a.zig) |", .broken = true },
+        .{ .row = "| A | done | [current](gone.zig) |", .broken = true },
+        .{ .row = "| A | done | |", .broken = true },
+        .{ .row = "| A | done | — |", .broken = true },
+    }) |case| {
+        try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "ledger.md", .data = case.row });
+        var tree: Tree = .{ .a = a, .io = std.testing.io, .dir = tmp.dir };
+        try std.testing.expectEqual(case.broken, try tree.broken(fact) != null);
+    }
 }

@@ -1,6 +1,8 @@
 test {
     _ = @import("../scratch.zig");
     _ = @import("tt.zig");
+    _ = @import("../ext/types/integers.zig");
+    _ = @import("../ext/types/witness.zig");
     _ = @import("imports.zig");
     _ = @import("modules.zig");
     _ = @import("cfg.zig");
@@ -65,6 +67,8 @@ pub const Crate = struct {
     options: Options,
     symbols: *Symbols,
     table: imports.Table,
+    /// Some type here is `blaze::linear` or `blaze::must_handle`.
+    obligations: bool = false,
     bytes: usize = 0,
     total: usize = 0,
     resolved: usize = 0,
@@ -271,7 +275,7 @@ pub const Crate = struct {
         if (c.table.resolve(d, ns, &.{name}, false)) |r| return r.res;
         if (ns == .types and !std.mem.eql(u8, c.text(name), "never")) {
             if (std.meta.stringToEnum(@import("../types/ty.zig").Prim, c.text(name))) |prim| return .{ .prim = prim };
-            if (c.metadata.items[0].arbitrary_ints) return defs.integerName(c.text(name));
+            return defs.integerName(c.text(name));
         }
         return null;
     }
@@ -603,7 +607,7 @@ test "rust.names builtin dispatch uses declared keys and ignores local shadows" 
 test "rust.names explicit sysroot externs and hygienic macro roots preserve visibility" {
     const fixture = struct {
         fn read(_: A, file: Str) !Str {
-            if (std.mem.eql(u8, file, "legacy")) return "#![no_std] use provider::X; mod sub {use provider::X; fn f(_:X) {}}";
+            if (std.mem.eql(u8, file, "legacy")) return "#![no_std] use provider::X; mod sub {use provider::X; fn f(_:X, _:provider::X) {}}";
             if (std.mem.eql(u8, file, "provider")) return
             \\#![no_core] pub struct X; pub mod pre { pub mod rust_2015 {} pub mod rust_2021 {} }
             \\#[prelude_import] use crate::pre::rust_2021::*;
@@ -617,6 +621,11 @@ test "rust.names explicit sysroot externs and hygienic macro roots preserve visi
             \\    macro_rules! call { ($($_:tt)*) => { fn inside() { $crate::inner::local() } inside(); } }
             \\    fn check() { call!(1, 2); crate::lib::outer!(); }
             \\}
+            \\pub struct U<const N: isize>; const K: isize = 1;
+            \\macro_rules! one { ($n:ident $e:literal) => { type $n = U<$e>; } }
+            \\macro_rules! two { ($a:ident $b:ident $e:expr) => { type $a = U<$e>; one!($b $e); } }
+            \\macro_rules! any { ($n:ident $e:expr) => { type $n = U<$e>; } }
+            \\two!(A B -1); two!(C D 2); any!(E { 1 + 1 }); any!(F K);
             ;
         }
     };
@@ -630,5 +639,5 @@ test "rust.names explicit sysroot externs and hygienic macro roots preserve visi
     try std.testing.expectEqual(0, c.faults().len);
     const legacy = try build(a, .{ .symbols = syms, .id = @fromBackingInt(1), .name = "legacy", .file = "legacy", .read = fixture.read, .edition = .rust2015, .libraries = &.{&lib} });
     try std.testing.expectEqual(0, legacy.faults().len);
-    try std.testing.expectEqual(4, c.sources().len);
+    try std.testing.expectEqual(10, c.sources().len);
 }

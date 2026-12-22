@@ -10,7 +10,7 @@ const Def = ids.Def;
 const Expr = hir.Expr;
 
 const calls = @import("calls.zig");
-const Candidate = struct { parent: Def, item: Def, is_trait: bool };
+pub const Candidate = struct { parent: Def, item: Def, is_trait: bool };
 const Match = struct { args: T, sig: T };
 
 pub fn attempt(c: anytype, s: anytype, at: Expr, target: T, cand: Candidate, dot: bool, commit: bool) anyerror!?Match {
@@ -38,6 +38,11 @@ pub fn attempt(c: anytype, s: anytype, at: Expr, target: T, cand: Candidate, dot
     if (cand.is_trait) {
         if (!commit and !try possibleHead(c, s.env, cand.parent, c.table.shallow(c.ts.items(args)[0].term()))) return null;
         try traitBound(c, at, cand.parent, args);
+    }
+    if (commit and !cand.is_trait) {
+        const mark = c.table.owed.items.len;
+        try s.oweHeader(cand.parent, (try c.q.impl(cand.parent)).self, args);
+        for (c.table.owed.items[mark..]) |*o| o.at = at;
     }
     if (commit or !cand.is_trait) try calls.bounds(c, at, cand.parent, args);
     if (commit) {
@@ -73,6 +78,7 @@ fn numericCandidate(c: anytype, s: anytype, tr: Def, self: T, pred: T) !bool {
 
 fn possibleHead(c: anytype, env: T, tr: Def, self: T) !bool {
     const Key = @import("../../items/query.zig").SelfKey;
+    if (c.ts.tag(self) == .via) return true;
     const key = Key.of(c.ts, self);
     if (key == .dynamic or c.q.langOf(tr) != null or (try c.q.trait(tr)).flags.auto) return true;
     if (key == .any) {
@@ -277,7 +283,7 @@ fn instantiate(c: anytype, def: Def, args: T) !T {
     return fold.erase(c.ts, try fold.subst(c.ts, try c.q.typeOf(def), args));
 }
 
-fn resolved(c: anytype, e: Expr, def: Def, args: T) !T {
+pub fn resolved(c: anytype, e: Expr, def: Def, args: T) !T {
     c.resolution[@backingInt(e)] = .{ .item = .{ .def = def, .args = args } };
     return switch (c.q.kind(def)) {
         .fn_, .assoc_fn => c.ts.make(.{ .fn_def = .{ .def = def, .args = args } }),
@@ -286,7 +292,7 @@ fn resolved(c: anytype, e: Expr, def: Def, args: T) !T {
     };
 }
 
-fn constructor(c: anytype, e: Expr, owner: Def, args: T, name: ?ids.Symbol) !?T {
+pub fn constructor(c: anytype, e: Expr, owner: Def, args: T, name: ?ids.Symbol) !?T {
     const adt = try c.q.adt(owner);
     if ((name != null) != (adt.kind == .enum_)) return null;
     for (adt.variants) |v| {
@@ -324,7 +330,7 @@ fn typeBase(c: anytype, e: Expr, p: *const hir.Path) !T {
             },
             else => error.PathBaseResolution,
         },
-        .lang, .qualified => error.PathBaseKind,
+        .lang, .qualified, .expected => error.PathBaseKind,
     };
 }
 
@@ -437,7 +443,7 @@ fn lookup(c: anytype, e: Expr, p: *const hir.Path, name: ids.Symbol) anyerror!T 
     return resolved(c, e, candidate.item, m.args);
 }
 
-fn isValue(q: anytype, d: Def) bool {
+pub fn isValue(q: anytype, d: Def) bool {
     return q.kind(d) == .assoc_fn or q.kind(d) == .assoc_const;
 }
 

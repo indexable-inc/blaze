@@ -13,13 +13,15 @@ pub const CompiledModule = struct {
     fn_byte_offsets: std.ArrayListUnmanaged(u32) = .empty,
     fn_byte_lens: std.ArrayListUnmanaged(u32) = .empty,
     fn_frame_sizes: std.ArrayListUnmanaged(u32) = .empty,
-    /// The SSA module only carries offsets. The embedding linker supplies
-    /// the borrowed global initializer bytes, if any.
+    // Embedders can supply borrowed initializers for externally laid out globals.
     globals: []const u8 = &.{},
+    globals_alignment: u32 = 1,
+    owned_globals: []u8 = &.{},
     global_patches: std.ArrayListUnmanaged(common.GlobalPatch) = .empty,
     extern_patches: std.ArrayListUnmanaged(common.ExternPatch) = .empty,
     extern_syms: std.ArrayListUnmanaged([]u8) = .empty,
     pub fn deinit(self: *CompiledModule, a: Allocator) void {
+        a.free(self.owned_globals);
         self.global_patches.deinit(a);
         self.extern_patches.deinit(a);
         for (self.extern_syms.items) |name| a.free(name);
@@ -80,6 +82,9 @@ const Batch = struct {
 pub fn compile(a: Allocator, m: *const ssa.Module, mode: CodegenMode, lower: CompileFn) CodegenError!CompiledModule {
     var out: CompiledModule = .{};
     errdefer out.deinit(a);
+    out.owned_globals = try a.dupe(u8, m.globals.items);
+    out.globals = out.owned_globals;
+    out.globals_alignment = m.globals_alignment;
     try out.extern_syms.ensureTotalCapacity(a, m.extern_syms.items.len);
     for (m.extern_syms.items) |name| out.extern_syms.appendAssumeCapacity(try a.dupe(u8, name));
     const count = m.functions.items.len;

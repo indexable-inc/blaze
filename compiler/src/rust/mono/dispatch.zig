@@ -4,55 +4,84 @@ const rust = @import("../mod.zig");
 const T = rust.ty.Term;
 const Worker = rust.session.Database.Worker;
 const Solver = rust.types.solve.Solver(*Worker);
+const intrinsics = @import("intrinsics.zig");
+const Symbol = struct { name: rust.ids.Symbol, internal: bool };
 
 pub const Dispatch = struct {
     vtables: @import("../code/virtual.zig").Registry = .{},
     resolved: std.AutoHashMapUnmanaged(T, T) = .empty,
 
     intrinsics: @import("../code/intrinsics.zig").Table = .empty,
-    providers: std.AutoHashMapUnmanaged(rust.ids.Symbol, Def) = .empty,
+    rules: std.AutoHashMapUnmanaged(Def, ?intrinsics.Rule) = .empty,
+    providers: std.AutoHashMapUnmanaged(Symbol, Def) = .empty,
     indexed: bool = false,
 
     fn internal(self: *Dispatch, queue: anytype, key: T) anyerror!T {
         const q = queue.q;
         const has = @import("../items/data.zig").hasAttribute;
         const f = queue.ts.get(key).fn_def;
-        if (q.kind(f.def) != .fn_ or !has(q, f.def, "rustc_std_internal_symbol") or q.node(f.def).item_fn.body != .none) return key;
+        if (q.kind(f.def) != .fn_ or q.node(f.def) != .item_fn or q.node(f.def).item_fn.body != .none) return key;
+        const owner = q.parent(f.def) orelse return key;
+        if (q.kind(owner) != .foreign_mod or has(q, owner, "link") or has(q, f.def, "link_ordinal")) return key;
+        const compiler_symbol = has(q, f.def, "rustc_std_internal_symbol");
         if (!self.indexed) {
             for (q.db.crates) |crate| {
                 for (crate.rows.items(.kind), 0..) |kind, i| {
                     if (kind != .fn_) continue;
                     const d = try Def.init(crate.options.id, @intCast(i));
-                    if (!has(q, d, "rustc_std_internal_symbol") or q.node(d).item_fn.body == .none) continue;
-                    const slot = try self.providers.getOrPut(queue.a, q.name(d));
+                    if (q.node(d) != .item_fn or q.node(d).item_fn.body == .none) continue;
+                    const internal_symbol = has(q, d, "rustc_std_internal_symbol");
+                    if (!internal_symbol and !has(q, d, "no_mangle")) continue;
+                    const slot = try self.providers.getOrPut(queue.a, .{ .name = q.name(d), .internal = internal_symbol });
                     slot.value_ptr.* = if (slot.found_existing) Def.none else d;
                 }
             }
             self.indexed = true;
         }
-        const d = self.providers.get(q.name(f.def)) orelse return error.GapInternalSymbol;
+        const name = if (has(q, f.def, "link_name")) try q.symbol(try linkName(queue.scratch, q, f.def)) else q.name(f.def);
+        const d = self.providers.get(.{ .name = name, .internal = compiler_symbol }) orelse {
+            if (compiler_symbol) return error.GapInternalSymbol;
+            return key;
+        };
         if (d == Def.none) return error.DuplicateInternalSymbol;
         if (f.args != T.no_args or (try q.generics(d)).count() != 0) return error.GapGenericInternalSymbol;
         const decl = try queue.concrete((try q.signature(f.def)).sig, T.no_args);
         const impl = try queue.concrete((try q.signature(d)).sig, T.no_args);
-        if (decl != impl) return error.GapInternalSymbolAbi;
+        const a = queue.ts.get(decl).sig;
+        const b = queue.ts.get(impl).sig;
+        if (a.tys != b.tys or a.abi != b.abi or a.flags.variadic != b.flags.variadic) return error.GapInternalSymbolAbi;
         const result = try queue.ts.make(.{ .fn_def = .{ .def = d, .args = T.no_args } });
         try self.resolved.put(queue.a, key, result);
         return result;
     }
 
+    /// Reads a function item. Null for every callee that needs an instance.
+    pub fn rule(self: *Dispatch, queue: anytype, callee: g.Operand) !?intrinsics.Rule {
+        if (callee != .constant or queue.ts.tag(callee.constant.ty) != .fn_def) return null;
+        const d = queue.ts.get(callee.constant.ty).fn_def.def;
+        // Bounds and promotion items use a crate number past the session's.
+        if (d.crate >= queue.q.db.crates.len) return null;
+        const slot = try self.rules.getOrPut(queue.a, d);
+        if (slot.found_existing) return slot.value_ptr.*;
+        errdefer _ = self.rules.remove(d);
+        slot.value_ptr.* = intrinsics.find(queue.q, d) catch |err| {
+            if (err == error.GapIntrinsic) queue.out.fault = try std.fmt.allocPrint(queue.a, "GapIntrinsic {s}", .{queue.q.text(queue.q.name(d))});
+            return err;
+        };
+        return slot.value_ptr.*;
+    }
+
     pub fn intrinsic(self: *Dispatch, queue: anytype, key: T) !bool {
-        if (self.intrinsics.contains(key)) return true;
-        if (queue.closures.items.contains(key)) return false;
-        const q = queue.q;
-        const f = queue.ts.get(key).fn_def;
-        if (!@import("../items/data.zig").hasAttribute(q, f.def, "rustc_intrinsic")) return false;
-        const op = std.meta.stringToEnum(@import("../code/intrinsics.zig").Op, q.text(q.name(f.def))) orelse return error.GapIntrinsic;
-        switch (op) {
-            .rotate_left, .rotate_right => try self.intrinsics.put(queue.a, key, op),
-            .va_arg, .widen_add_pairs, .byte_sign_mask => return error.GapIntrinsicAbi,
-        }
+        const found = try self.rule(queue, .{ .constant = .{ .ty = key, .value = .zero_sized } }) orelse return false;
+        if (found == .symbol) return false;
+        if (try intrinsics.machine(queue.ts, found, key)) |op| try self.intrinsics.put(queue.a, key, op);
         return true;
+    }
+
+    /// The C library function that implements this item.
+    pub fn symbol(self: *Dispatch, d: Def) ?[]const u8 {
+        const found = (self.rules.get(d) orelse return null) orelse return null;
+        return if (found == .symbol) found.symbol else null;
     }
 
     pub fn resolve(self: *Dispatch, queue: anytype, key: T) !T {
@@ -71,6 +100,7 @@ pub const Dispatch = struct {
         }
         var infer = rust.types.infer.Table.init(queue.scratch, ts);
         defer infer.deinit();
+        infer.erased = true;
         var solver = Solver.init(queue.q, &infer, &queue.solve_cache, T.no_args);
         const selected = try rust.types.select.resolveInstance(&solver, f.def, f.args);
         const args = try queue.concrete(selected.args, T.no_args);
@@ -85,6 +115,7 @@ pub const Dispatch = struct {
         const ts = queue.ts;
         var infer = rust.types.infer.Table.init(queue.scratch, ts);
         defer infer.deinit();
+        infer.erased = true;
         var solver = Solver.init(queue.q, &infer, &queue.solve_cache, T.no_args);
         const slots = try rust.types.select.vtable(&solver, object);
         defer queue.scratch.free(slots);
@@ -97,7 +128,7 @@ pub const Dispatch = struct {
             const method = slot.method;
             const args = try queue.concrete(method.args, T.no_args);
             key.* = try ts.make(.{ .fn_def = .{ .def = method.def, .args = args } });
-            const signature = try queue.concrete((try queue.q.signature(method.def)).sig, args);
+            const signature = try queue.represent((try queue.q.signature(method.def)).sig, args);
             try registry.methods.put(queue.a, key.*, .{ .interface = object, .index = @intCast(i), .signature = signature });
         }
         try registry.interfaces.put(queue.a, object, keys);
@@ -229,6 +260,7 @@ const Child = struct { body: g.Body, signature: T };
 
 pub const Family = struct {
     items: std.AutoHashMapUnmanaged(T, Child) = .empty,
+    positions: std.AutoHashMapUnmanaged(T, []const u32) = .empty,
     envs: std.AutoHashMapUnmanaged(T, T) = .empty,
 
     pub fn add(self: *Family, queue: anytype, typed: *const rust.typed.Typed, children: []const g.Body) !void {
@@ -240,33 +272,53 @@ pub const Family = struct {
         for (children) |child| {
             if (child.args == 0 or child.locals.len <= child.args) return error.InvalidClosureBody;
             const receiver = ts.get(child.locals[1].ty);
-            if (receiver != .ref) return error.GapOwnedClosure;
-            const closure = ts.get(receiver.ref.ty);
+            const closure_ty = if (receiver == .ref) receiver.ref.ty else child.locals[1].ty;
+            const closure = ts.get(closure_ty);
             if (closure != .closure or closure.closure.def != child.owner) return error.InvalidClosureReceiver;
             const key = try ts.make(.{ .fn_def = .{ .def = child.owner, .args = closure.closure.args } });
             if (self.items.contains(key)) continue;
             const fields = captures.get(child.owner) orelse return error.GapClosureInfo;
             const env = switch (fields.len) {
                 0 => T.unit,
-                1 => fields[0].ty,
+                1 => try queue.represent(fields[0].ty, T.no_args),
                 else => blk: {
                     const types = try a.alloc(T, fields.len);
                     const layouts = try queue.scratch.alloc(rust.layout.Layout, fields.len);
                     defer queue.scratch.free(layouts);
                     for (fields, types, layouts) |field, *t, *layout| {
-                        if (field.mode != .by_value) return error.GapBorrowedRecordCapture;
-                        t.* = try queue.concrete(field.ty, T.no_args);
+                        t.* = try queue.represent(field.ty, T.no_args);
                         layout.* = try queue.layout.get(t.*);
                     }
                     const record = try ts.make(.{ .adt = .{ .def = child.owner, .args = closure.closure.args } });
-                    try queue.records.put(a, record, .{ .fields = types, .info = try rust.layout.record(a, layouts, .{}), .c = false });
+                    var info = try rust.layout.record(a, layouts, .{});
+                    // The backend packs register pairs in address order. Keep
+                    // Rust offsets while translating declaration indices.
+                    const order = try queue.scratch.alloc(u32, fields.len);
+                    defer queue.scratch.free(order);
+                    for (order, 0..) |*slot, i| slot.* = @intCast(i);
+                    std.mem.sort(u32, order, info.offsets, struct {
+                        fn less(offsets: []const u64, x: u32, y: u32) bool {
+                            return offsets[x] < offsets[y];
+                        }
+                    }.less);
+                    const offsets = try a.alloc(u64, fields.len);
+                    const physical_types = try a.alloc(T, fields.len);
+                    const positions = try a.alloc(u32, fields.len);
+                    for (order, 0..) |logical, i| {
+                        positions[logical] = @intCast(i);
+                        physical_types[i] = types[logical];
+                        offsets[i] = info.offsets[logical];
+                    }
+                    info.offsets = offsets;
+                    try self.positions.put(a, closure_ty, positions);
+                    try queue.records.put(a, record, .{ .fields = physical_types, .info = info, .c = false });
                     break :blk record;
                 },
             };
-            try self.envs.put(a, receiver.ref.ty, env);
+            try self.envs.put(a, closure_ty, env);
             const parts = try a.alloc(rust.ty.Arg, child.args + 1);
-            for (parts[0..child.args], child.locals[1..][0..child.args]) |*arg, local| arg.* = .of(.ty, try self.physical(ts, local.ty));
-            parts[child.args] = .of(.ty, try self.physical(ts, child.locals[0].ty));
+            for (parts[0..child.args], child.locals[1..][0..child.args]) |*arg, local| arg.* = .of(.ty, try queue.represent(try self.physical(ts, local.ty), T.no_args));
+            parts[child.args] = .of(.ty, try queue.represent(try self.physical(ts, child.locals[0].ty), T.no_args));
             const sig = try ts.make(.{ .sig = .{ .tys = try ts.list(parts), .flags = .{}, .abi = .empty } });
             // A scoring lane drops the parent's arena before visiting the child.
             var body = child;
@@ -275,12 +327,26 @@ pub const Family = struct {
                 const slice = @field(child, field);
                 @field(body, field) = try a.dupe(std.meta.Elem(@TypeOf(slice)), slice);
             }
-            const paths = try a.alloc(g.Projection, child.projections.len + 2);
+            const indices = self.positions.get(closure_ty) orelse &.{};
+            const paths = try a.alloc(g.Projection, child.projections.len + @max(1, indices.len) * 3);
             @memcpy(paths[0..child.projections.len], child.projections);
             @memset(paths[child.projections.len..], .deref);
+            for (indices, 0..) |idx, i| paths[child.projections.len + i * 3 + 1] = .{ .field = .{ .index = idx, .ty = fields[i].ty } };
             body.projections = paths;
             try self.items.put(a, key, .{ .body = body, .signature = sig });
         }
+    }
+
+    pub fn reorder(self: *Family, a: A, ts: rust.ty.Types, ag: @FieldType(g.Rvalue, "aggregate"), operands: []g.Operand) !void {
+        if (ag.kind != .closure or ag.fields.len < 2) return;
+        const cl = ag.kind.closure;
+        const ty = try ts.make(.{ .closure = .{ .def = cl.def, .args = cl.args } });
+        const positions = self.positions.get(ty) orelse return error.GapClosureInfo;
+        if (positions.len != ag.fields.len) return error.InvalidClosureLayout;
+        const values = operands[ag.fields.start..][0..ag.fields.len];
+        const source = try a.dupe(g.Operand, values);
+        defer a.free(source);
+        for (source, positions) |op, i| values[i] = op;
     }
 
     pub fn aggregate(self: *Family, ts: rust.ty.Types, ag: @FieldType(g.Rvalue, "aggregate")) !g.Rvalue {
@@ -304,17 +370,25 @@ pub const Family = struct {
     }
 
     pub fn place(self: *Family, ts: rust.ty.Types, b: g.Body, p: g.Place) !g.Place {
-        if (p.path.len < 2 or @backingInt(p.local) != 1 or b.args == 0) return p;
-        const r = ts.get(b.locals[1].ty);
-        if (r != .ref or !self.envs.contains(r.ref.ty)) return p;
-        if (ts.get(r.ref.ty).closure.def != b.owner) return p;
-        const env = ts.get(self.envs.get(r.ref.ty).?);
-        if (env == .adt and env.adt.def == b.owner) return p;
+        if (p.path.len == 0 or @backingInt(p.local) != 1 or b.args == 0) return p;
+        const receiver = b.locals[1].ty;
+        const r = ts.get(receiver);
+        const closure_ty = if (r == .ref) r.ref.ty else receiver;
+        if (!self.envs.contains(closure_ty) or ts.get(closure_ty).closure.def != b.owner) return p;
         const path = b.projection(p);
-        if (path[0] != .deref or path[1] != .field or path[1].field.index != 0) return error.GapCaptureProjection;
+        const first: u32 = @intFromBool(r == .ref);
+        if (first == 1 and path[0] != .deref) return error.GapCaptureProjection;
+        if (path.len == first) return p;
+        if (path[first] != .field) return error.GapCaptureProjection;
+        const field = path[first].field.index;
         var result = p;
-        if (path.len == 2) result.path.len = 1 else if (path[2] == .deref and path.len == 3) {
-            // Keep one dereference for the environment and one for the borrow.
+        if (self.positions.get(closure_ty)) |positions| {
+            if (field >= positions.len or path.len > first + 2 or (path.len == first + 2 and path[first + 1] != .deref)) return error.GapCaptureProjection;
+            result.path.start = @intCast(b.projections.len - (positions.len - field) * 3 + (1 - first));
+        } else if (field != 0) return error.GapCaptureProjection else if (first == 0) {
+            result.path.start += 1;
+            result.path.len -= 1;
+        } else if (path.len == 2) result.path.len = 1 else if (path[2] == .deref and path.len == 3) {
             result.path = .{ .start = @intCast(b.projections.len - 2), .len = 2 };
         } else return error.GapCaptureProjection;
         return result;
@@ -340,7 +414,7 @@ pub const Promotions = struct {
         if (init != .assign or ret != .assign or ret.assign.value != .ref or ret.assign.place.local != .ret or ret.assign.place.path.len != 0) return error.GapPromotionBody;
         const borrow = ret.assign.value.ref;
         if (borrow.kind != .shared or borrow.place.path.len != 0 or @backingInt(borrow.place.local) != 1 or !std.meta.eql(borrow.place, init.assign.place)) return error.GapPromotionBody;
-        const ty = try q.concrete(b.locals[1].ty, args);
+        const ty = try q.represent(b.locals[1].ty, args);
         if (q.ts.tag(ref) != .ref or q.ts.get(ref).ref.ty != ty) return error.InvalidPromotion;
         const info = try q.layout.get(ty);
         if (info.metadata != .none or info.size > std.math.maxInt(u32)) return error.GapPromotionLayout;
@@ -396,32 +470,82 @@ pub fn thunk(a: std.mem.Allocator, ts: rust.ty.Types, signature: rust.ty.Sig, sy
     const sig = ts.get(signature).sig;
     if (sig.abi == .empty or sig.abi != opts.c_abi) return error.GapAbi;
     if (sig.flags.variadic) return error.GapForeignVariadic;
-    if (opts.target != .apple_arm64) return error.GapForeignTarget;
     const types = ts.items(sig.tys);
     if (types.len == 0) return error.InvalidSignature;
     for (types) |arg| if (arg.sort != .ty) return error.InvalidSignature;
     const result = types[types.len - 1].term();
     var plan = try abi.Plan.init(ts, result, true, opts);
-    if (plan.indirect or plan.output.isPair()) return error.GapForeignReturn;
-    for (types[0 .. types.len - 1]) |param| {
-        try plan.add(ts, param.term());
-        // An incoming argument area belongs to the caller's frame.
-        if (plan.cursor.bytes != 0) return error.GapForeignStack;
-    }
+    for (types[0 .. types.len - 1]) |param| try plan.add(ts, param.term());
     const physical = plan.signature();
     var b = try ssa.SsaBuilder.init(a, "", physical.params, physical.result);
     defer b.deinit();
     b.switchToBlock(try b.createBlock());
+    // Both sides follow one convention, so every register passes through unread.
     var args: [ssa.MAX_PARAMS]ssa.ValueId = undefined;
-    for (physical.params, 0..) |_, i| args[i] = try b.param(@intCast(i));
+    const pair = physical.result.isPair();
+    if (pair) args[0] = try b.stackAlloc(16, 16);
+    const forwarded = args[@intFromBool(pair)..][0..physical.params.len];
+    for (forwarded, 0..) |*arg, i| arg.* = try b.param(@intCast(i));
+    // The callee owns its argument area, so it gets a copy and not the caller's.
+    if (plan.bytes() != 0) {
+        const size = std.mem.alignForward(u32, plan.bytes(), 8);
+        const in = try b.argumentArea(.incoming, size);
+        const out = try b.argumentArea(.outgoing, size);
+        var at: u32 = 0;
+        while (at < size) : (at += 8) try b.store64(out, try b.load64(in, at), at);
+    }
     const address = try b.externAddr(symbol);
-    const value = try b.invoke(.{ .indirect = address }, physical, args[0..physical.params.len]);
+    const value = try b.invoke(.{ .indirect = address }, physical, args[0 .. forwarded.len + @intFromBool(pair)]);
     if (result == rust.ty.Ty.never) {
         try b.trap();
     } else {
-        try b.ret(if (physical.result == .void) null else value);
+        try b.ret(if (physical.result == .void) null else if (pair) args[0] else value);
     }
     return b.finish();
+}
+
+/// The import spelling of a foreign item: `library!name` when its block links a framework.
+pub fn importName(a: std.mem.Allocator, q: *rust.session.Database.Worker, block: rust.ids.Def, d: rust.ids.Def) ![]const u8 {
+    const name = try linkName(a, q, d);
+    if (std.mem.findScalar(u8, name, '!') != null) return error.GapForeignName;
+    const framework = try linkedFramework(a, q, block) orelse return name;
+    return std.fmt.allocPrint(a, "/System/Library/Frameworks/{0s}.framework/{0s}!{1s}", .{ framework, name });
+}
+
+// A framework's install path follows from its name. Every other kind needs a library search.
+fn linkedFramework(a: std.mem.Allocator, q: *rust.session.Database.Worker, block: rust.ids.Def) !?[]const u8 {
+    var result: ?[]const u8 = null;
+    for (q.attrs(block)) |place| {
+        const home = q.db.crates[block.crate];
+        const tree = &q.src(block, place).tree;
+        if (tree.tag(place.node) != .attr) continue;
+        const attr = tree.as(.attr, place.node);
+        const segments = tree.list(tree.as(.path, attr.path).segments);
+        if (segments.len != 1) continue;
+        const v = home.view(place.buffer);
+        if (!std.mem.eql(u8, v.word(@backingInt(tree.token(segments[0]))), "link")) continue;
+        var i = @backingInt(attr.args.start);
+        const end = @backingInt(attr.args.end);
+        if (result != null or end - i < 2 or v.tokens.tags[i] != .l_paren or v.mate[i] + 1 != end) return error.GapLinkedLibrary;
+        i += 1;
+        var name: ?[]const u8 = null;
+        var framework = false;
+        while (i + 1 < end) : (i += 4) {
+            if (i + 3 >= end or v.tokens.tags[i + 1] != .eq) return error.GapLinkedLibrary;
+            const value = try @import("../names/builtin.zig").decode(a, v, i + 2);
+            const key = v.word(i);
+            if (std.mem.eql(u8, key, "name")) {
+                name = value;
+            } else if (std.mem.eql(u8, key, "kind") and std.mem.eql(u8, value, "framework")) {
+                framework = true;
+            } else return error.GapLinkedLibrary;
+            if (i + 4 < end and v.tokens.tags[i + 3] != .comma) return error.GapLinkedLibrary;
+        }
+        const found = name orelse return error.GapLinkedLibrary;
+        if (!framework or found.len == 0 or std.mem.findAny(u8, found, "/!\x00") != null) return error.GapLinkedLibrary;
+        result = found;
+    }
+    return result;
 }
 
 pub fn linkName(a: std.mem.Allocator, q: *rust.session.Database.Worker, d: rust.ids.Def) ![]const u8 {
@@ -443,3 +567,108 @@ pub fn linkName(a: std.mem.Allocator, q: *rust.session.Database.Worker, d: rust.
     }
     return result orelse q.text(q.name(d));
 }
+
+test "rust.code a framework import reaches the library its block names" {
+    if (@import("builtin").os.tag != .macos or @import("builtin").cpu.arch != .aarch64) return error.SkipZigTest;
+    const t = std.testing;
+    const head =
+        \\#![feature(no_core,lang_items)]
+        \\#![no_core]
+        \\#![no_main]
+        \\#[lang="pointee_sized"] pub trait PointeeSized {}
+        \\#[lang="meta_sized"] pub trait MetaSized: PointeeSized {}
+        \\#[lang="sized"] pub trait Sized: MetaSized {}
+        \\
+    ;
+    const tail =
+        \\ unsafe extern "C" { #[link_name="CFStringConvertEncodingToWindowsCodepage"] fn page(x:u32)->i32; }
+        \\#[unsafe(no_mangle)] pub extern "C" fn main()->i32 { unsafe { page(134217984) } }
+    ;
+    inline for (.{
+        .{ "#[link(name=\"CoreFoundation\", kind=\"framework\")]", null },
+        .{ "#[link(kind=\"framework\", name=\"CoreFoundation\",)]", null },
+        .{ "#[link(name=\"z\")]", error.GapLinkedLibrary },
+        .{ "#[link(name=\"CoreFoundation\", kind=\"static\")]", error.GapLinkedLibrary },
+        .{ "#[link(kind=\"framework\")]", error.GapLinkedLibrary },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const mono = @import("mod.zig");
+        var out: mono.Product = .{};
+        errdefer std.debug.print("{s}: {?s}\n", .{ case[0], out.fault });
+        const answer = mono.single(a, head ++ case[0] ++ tail, null, &out);
+        if (@as(?anyerror, case[1])) |fault| {
+            try t.expectError(fault, answer);
+            continue;
+        }
+        try answer;
+        try t.expectEqualStrings("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation!CFStringConvertEncodingToWindowsCodepage", out.module.extern_syms.items[0]);
+        var code = try @import("../../codegen/aarch64.zig").compileForTest(a, &out.module);
+        var image = try @import("../../codegen/jit.zig").JitArena.load(a, &code);
+        defer image.deinit();
+        const run = try image.getFn(*const fn () callconv(.c) i32, out.entry);
+        try t.expectEqual(65001, run());
+    }
+}
+// Code emits symbolic addresses as pool offsets. Classify them before
+// native caching so writable addresses always carry a global relocation.
+pub const Globals = struct {
+    const Init = struct { offset: u32, size: u32, bits: u64 };
+    entries: std.AutoArrayHashMapUnmanaged(u32, Init) = .empty,
+    end: u32 = 0,
+
+    pub fn bind(self: *Globals, queue: anytype, d: Def, depth: u32) anyerror!void {
+        const has = @import("../items/data.zig").hasAttribute;
+        if (has(queue.q, d, "thread_local")) return error.GapThreadLocal;
+        if (has(queue.q, d, "linkage")) return error.GapLinkage;
+        const node = queue.q.node(d);
+        if (node != .item_static or node.item_static.value == .none) return error.GapForeignStatic;
+        const writable = node.item_static.flags.is_mut;
+        if (writable and queue.program != null) return error.MutableStaticInConstant;
+        if (queue.pool.statics.contains(d)) return;
+        errdefer if (queue.out.constant == Def.none) {
+            queue.out.constant = d;
+        };
+        if (depth >= 128) return error.ConstantDepth;
+        const body = try queue.graph(d, T.no_args);
+        const bits = try queue.scalar(body, T.no_args, depth + 1);
+        const int = try rust.code.Integer.of(queue.ts, body.locals[0].ty);
+        const size: u32 = @max(1, int.bits / 8);
+        var bytes: [16]u8 = undefined;
+        std.mem.writeInt(u128, &bytes, bits, .little);
+        try queue.pool.immutable(d, bytes[0..size], size);
+        if (writable) {
+            const start = std.mem.alignForward(u64, self.end, size);
+            if (start + size > std.math.maxInt(u32)) return error.GlobalsTooLarge;
+            self.end = @intCast(start + size);
+            try self.entries.put(queue.a, queue.pool.statics.get(d).?.offset, .{ .offset = @intCast(start), .size = size, .bits = @truncate(bits) });
+        }
+    }
+
+    pub fn relocate(self: *const Globals, f: *ssa.Function) void {
+        if (self.end == 0) return;
+        for (f.insts.items(.op), f.insts.items(.lhs), f.insts.items(.rhs)) |*op, *lhs, *rhs| {
+            if (op.* != .str_ptr) continue;
+            const entry = self.entries.get(lhs.*) orelse continue;
+            op.* = .global_addr;
+            lhs.* = entry.offset;
+            rhs.* = ssa.NONE;
+        }
+    }
+
+    pub fn initialize(self: *const Globals, b: *ssa.SsaBuilder) !void {
+        for (self.entries.values()) |v| {
+            if (v.bits == 0) continue;
+            const ptr = try b.globalAddr(v.offset);
+            const val = try b.constU64(v.bits);
+            switch (v.size) {
+                1 => try b.store8(ptr, val, 0),
+                2 => try b.store16(ptr, val, 0),
+                4 => try b.store32(ptr, val, 0),
+                8 => try b.store64(ptr, val, 0),
+                else => return error.InvalidGlobalWidth,
+            }
+        }
+    }
+};
