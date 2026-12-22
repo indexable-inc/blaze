@@ -67,6 +67,10 @@ fn list(c: *Crate, walk: anytype, d: Def, at: Place, args: tree.Range, is_const:
     var segments: std.ArrayList(ids.Symbol) = .empty;
     while (i < end - 1) {
         segments.clearRetainingCapacity();
+        const outer = i;
+        while (i < end - 1 and tags[i] == .open_none) i += 1;
+        if (i == end - 1) return c.fault(at, .invalid_attribute, "derive path");
+        const inner = i;
         const global = tags[i] == .colon_colon;
         if (global) i += 1;
         while (true) {
@@ -77,6 +81,12 @@ fn list(c: *Crate, walk: anytype, d: Def, at: Place, args: tree.Range, is_const:
             i += 1;
         }
         const tok = i - 1;
+        var open = inner;
+        while (open > outer) {
+            open -= 1;
+            if (v.mate[open] != i) return c.fault(at, .invalid_attribute, "derive path");
+            i += 1;
+        }
         if (i < end - 1 and tags[i] != .comma) return c.fault(at, .invalid_attribute, "derive separator");
         i += 1;
         const r = c.table.resolve(scope, .macros, segments.items, global);

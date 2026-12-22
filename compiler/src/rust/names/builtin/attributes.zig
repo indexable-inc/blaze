@@ -335,7 +335,8 @@ test "rust.builtin attributes bind aliases and scope variant helpers to active d
             \\#[rustc_diagnostic_item="Default"] trait Init {fn make()->Self;}
             \\#[rustc_builtin_macro(Default,attributes(default))] pub macro Build($t:tt){}
             \\#[rustc_builtin_macro(derive)] pub macro apply($t:tt){}
-            \\#[crate::apply(Build)] enum Value {#[default] A,B}
+            \\macro_rules! tagged { ($d:ty)=>{#[crate::apply($d)] enum Value {#[default] A,B}} }
+            \\tagged!(Build);
             \\#[exists(Value)] #[mark(Later)] fn foo(){}
             \\type Later=u32;
             \\#[lang="alloc_layout"] struct Shape;
