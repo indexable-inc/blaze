@@ -1,7 +1,8 @@
-//! zig build ladder-dev && zig-out/bin/blaze-ladder-dev --macros-native DIR --out=OUT [--only=NAME] [--top=25] [--jobs=4] [--keep]
+//! zig build ladder-dev && zig-out/bin/blaze-ladder-dev --macros-native DIR --out=OUT [--only=NAME] [--top=25] [--jobs=4] [--keep] [--root=NAME-VERSION]
 //! Compiles the programs that run the macro crates of the first 300 roots of DIR/top5000.tsv with this compiler. Then
 //! it resolves the crates of each root and runs every macro call twice, confined: with that program and with the one
 //! the older compiler left in DIR/host. The answers must have the same bytes. Changes nothing in DIR.
+//! --root takes that directory of DIR/src instead of the first 300.
 //! --keep uses the programs of an earlier run in OUT, to compare again.
 //! OUT/NAME-ID: a program, or why there is none. OUT/report: a line for each macro crate, then the causes.
 const std = @import("std");
@@ -23,7 +24,7 @@ const S = []const u8;
 const A = std.mem.Allocator;
 const path = std.fs.path;
 
-const Options = struct { out: S = "", only: ?S = null, keep: bool = false, limit: usize = 300, top: usize = 25, jobs: u32 = 4 };
+const Options = struct { out: S = "", only: ?S = null, root: ?S = null, keep: bool = false, limit: usize = 300, top: usize = 25, jobs: u32 = 4 };
 
 const Row = struct {
     name: S,
@@ -215,6 +216,8 @@ pub fn command(gpa: A, io: Io, args: []const S, w: *Io.Writer) !u8 {
             o.out = arg["--out=".len..];
         } else if (std.mem.startsWith(u8, arg, "--only=")) {
             o.only = arg["--only=".len..];
+        } else if (std.mem.startsWith(u8, arg, "--root=")) {
+            o.root = arg["--root=".len..];
         } else if (std.mem.startsWith(u8, arg, "--top=")) {
             o.top = try std.fmt.parseInt(usize, arg["--top=".len..], 10);
         } else if (std.mem.startsWith(u8, arg, "--jobs=")) {
@@ -248,7 +251,10 @@ pub fn command(gpa: A, io: Io, args: []const S, w: *Io.Writer) !u8 {
     const workers = if (lease) |l| l.pool else null;
     const lib = try library.Library.load(keep, std.heap.smp_allocator, io, .{}, workers);
     var packages: std.ArrayList(names.Package) = .empty;
-    if (!try names.ranked(keep, io, dir, o.limit, &packages)) return error.ExpectedOneCorpus;
+    if (o.root) |name| {
+        const src = try path.join(keep, &.{ dir, "src" });
+        try packages.append(keep, .{ .root = try path.join(keep, &.{ src, name }), .base = src });
+    } else if (!try names.ranked(keep, io, dir, o.limit, &packages)) return error.ExpectedOneCorpus;
     var registry: graph.Cache = .{ .a = keep, .io = io, .src_dir = packages.items[0].base, .index_dir = try path.join(keep, &.{ dir, "index" }) };
     var live: Live = .{ .keep = keep, .io = io, .w = w, .o = o, .lib = &lib, .replay = &replay, .workers = workers, .records = records_dir };
     var scratch = std.heap.ArenaAllocator.init(gpa);
