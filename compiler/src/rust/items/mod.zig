@@ -17,6 +17,7 @@ const portable = @import("../types/portable.zig");
 pub const cache = @import("../types/cache.zig");
 const reads_mod = @import("../types/reads.zig");
 const Reads = reads_mod.Reads;
+const Keeps = reads_mod.Keeps;
 const Memo = @import("../types/solve/root.zig").Cache;
 
 /// The database over real crates; small tests bring a crate of their own.
@@ -30,6 +31,17 @@ pub const CrateDatabase = Database(@import("../names/crate.zig").Crate);
 pub fn Database(comptime Names: type) type {
     return struct {
         const DB = @This();
+        const keeps: Keeps = .{
+            // `index` keeps the shape of an impl's header, `instances` what code generation made, and no check asks for that.
+            .recorded = &.{ "memo", "expected", "index", "base" },
+            // Bodies that earlier programs checked. `body/stored.zig` does not look there while reads are recorded.
+            .unkept = &.{"records"},
+            // From the names, before the first question.
+            .nothing = &.{ "a", "scratch", "shared", "idle", "instances", "common", "told", "replays", "lock", "crates", "symbols", "types", "definitions", "offsets", "checks", "places", "langs", "reverse", "indexed", "above", "obligations" },
+        };
+        comptime {
+            keeps.names(DB);
+        }
         a: A,
         /// Backs what workers for programs above use while they compute.
         scratch: A,
@@ -188,6 +200,15 @@ pub fn Database(comptime Names: type) type {
 
         pub const Worker = struct {
             const Q = @This();
+            const keeps_worker: Keeps = .{
+                // `evaluator` takes all that it ever read for the source of each answer.
+                .recorded = &.{ "memo", "checker", "evaluator", "sans_io", "lent" },
+                .unkept = &.{"holding"},
+                .nothing = &.{ "db", "a", "types", "lane", "current", "program_limit", "deepest", "query_scratch", "faults", "stack", "expansion", "projection", "evaluator_scratch", "cycles", "reads", "trail", "heard", "why" },
+            };
+            comptime {
+                keeps_worker.names(Q);
+            }
             db: *DB,
             a: A,
             types: ty.Types,

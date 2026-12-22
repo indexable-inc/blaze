@@ -144,15 +144,8 @@ pub const Sources = struct {
     orders: [256]Ref,
     picks: [1024]Ref,
 
-    // An answer that is taken from a table without its sources is a read that no later check knows of.
     comptime {
-        for (@typeInfo(Cache).@"struct".field_names, @typeInfo(Cache).@"struct".field_types) |name, T| {
-            const table = switch (T) {
-                Variance, Orders => T,
-                else => if (@typeInfo(T) == .array) T else continue,
-            };
-            if (!@hasField(Sources, name)) @compileError("the table '" ++ name ++ "' of Cache, a " ++ @typeName(table) ++ ", needs a field of that name in Sources, and met() and made()");
-        }
+        for (Cache.keeps.recorded) |name| if (!@hasField(Sources, name) and !std.mem.eql(u8, name, "wide")) @compileError("the table '" ++ name ++ "' of Cache needs a field of that name in Sources, and met() and made()");
     }
 
     pub fn create(a: std.mem.Allocator, size: enum { small, wide }) error{OutOfMemory}!*Sources {
@@ -179,6 +172,14 @@ pub const Making = struct {
 };
 /// Its answers hold for one view of opaque types, so what looks through them has its own.
 pub const Cache = struct {
+    pub const keeps: recording.Keeps = .{
+        // `wide` has the places of `slots` and `forms`.
+        .recorded = &.{ "variance", "reach", "orders", "picks", "forms", "slots", "wide" },
+        .nothing = &.{ "reveal", "proved", "normalizations", "evaluations", "proofs", "settled", "sources" },
+    };
+    comptime {
+        keeps.names(Cache);
+    }
     /// Gives the value of an opaque type, erased. Null where its bounds are all that anyone may know.
     reveal: ?struct { context: *anyopaque, run: *const fn (*anyopaque, Term) anyerror!Term } = null,
     /// For the same body once it is proved: the cache that looks through opaque types.
