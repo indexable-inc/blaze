@@ -1,11 +1,12 @@
 //! Interpreter for monomorphic, lowered bodies on little-endian 64-bit targets.
-//! Only integer bit patterns cross the public boundary. Pointers stay in Memory.
+//! Only scalar bit patterns cross the public boundary. Pointers stay in Memory.
 const std = @import("std");
 const graph = @import("../flow/graph.zig");
 const ty = @import("../types/ty.zig");
 const layout = @import("../layout/mod.zig");
 const memory = @import("memory.zig");
 const Pointer = memory.Pointer;
+const Float = @import("float_eval.zig").Float;
 const A = std.mem.Allocator;
 
 const Int = struct {
@@ -21,6 +22,11 @@ const Int = struct {
             .str, .never, .f16, .f32, .f64, .f128 => return error.GapNonInteger,
         };
         return .{ .bytes = @intCast(layout.primitive(p).size), .signed = signed };
+    }
+
+    fn storage(ts: ty.Types, t: ty.Ty) !Int {
+        if (Float.of(t)) |float| return .{ .bytes = float.bytes(), .signed = false };
+        return of(ts, t);
     }
 
     fn mask(self: Int) u128 {
@@ -116,7 +122,7 @@ const Frame = struct {
             inline .ref, .ptr => |p| p.ty,
             else => return error.GapPointerType,
         };
-        _ = try Int.of(self.ts, elem);
+        _ = try Int.storage(self.ts, elem);
         return elem;
     }
 
@@ -134,7 +140,7 @@ const Frame = struct {
             const pair = try layout.record(stack.allocator(), &.{ info, layout.primitive(.bool) }, .{});
             return .{ .size = pair.size, .alignment = pair.alignment, .offsets = .{ @intCast(pair.offsets[0]), @intCast(pair.offsets[1]) } };
         }
-        _ = try Int.of(self.ts, t);
+        _ = try Int.storage(self.ts, t);
         const info = layout.primitive(self.ts.get(t).prim);
         return .{ .size = info.size, .alignment = info.alignment };
     }
@@ -168,14 +174,14 @@ const Frame = struct {
     }
 
     fn read(self: *Frame, slot: Slot) !u128 {
-        const int = try Int.of(self.ts, slot.t);
+        const int = try Int.storage(self.ts, slot.t);
         const bits = try self.mem.read(slot.address, int.bytes, int.bytes);
         try validate(slot.t, bits);
         return bits;
     }
 
     fn write(self: *Frame, slot: Slot, bits: u128) !void {
-        const int = try Int.of(self.ts, slot.t);
+        const int = try Int.storage(self.ts, slot.t);
         const value = bits & int.mask();
         try validate(slot.t, value);
         try self.mem.write(slot.address, int.bytes, int.bytes, value);
@@ -198,9 +204,10 @@ const Frame = struct {
                 if (c.value != .term) return error.GapConstant;
                 const term = self.ts.get(c.value.term);
                 if (term != .ct_int) return error.GapUnevaluatedConstant;
+                if (Float.of(c.ty) != null) return error.GapFloatConstant;
                 const n = term.ct_int;
                 const bits = @as(u128, n.w0) | @as(u128, n.w1) << 32 | @as(u128, n.w2) << 64 | @as(u128, n.w3) << 96;
-                const truncated = bits & (try Int.of(self.ts, c.ty)).mask();
+                const truncated = bits & (try Int.storage(self.ts, c.ty)).mask();
                 try validate(c.ty, truncated);
                 return .{ .bits = truncated, .t = c.ty };
             },
@@ -225,6 +232,11 @@ const Frame = struct {
             inline .binary, .unchecked, .checked => |b, kind| {
                 const x = try self.operand(b.lhs);
                 const y = try self.operand(b.rhs);
+                if (Float.of(x.t)) |float| {
+                    if (kind != .binary or x.t != y.t) return error.InvalidFloatOperation;
+                    return self.write(dst, try float.binary(b.op, x.bits, y.bits, dst.t));
+                }
+                if (Float.of(y.t) != null or Float.of(dst.t) != null) return error.InvalidFloatType;
                 const int = try Int.of(self.ts, x.t);
                 const result = try int.binary(b.op, x.bits, y.bits);
                 if (kind == .unchecked and result.overflow) return error.UncheckedOverflow;
@@ -237,6 +249,10 @@ const Frame = struct {
             },
             .unary => |u| {
                 const v = try self.operand(u.value);
+                if (Float.of(v.t)) |float| {
+                    if (u.op != .neg or dst.t != v.t) return error.InvalidFloatOperation;
+                    return self.write(dst, float.negate(v.bits));
+                }
                 try self.write(dst, switch (u.op) {
                     .neg => 0 -% v.bits,
                     .not => if (v.t == ty.Ty.bool) v.bits ^ 1 else ~v.bits,
@@ -244,9 +260,36 @@ const Frame = struct {
                 });
             },
             .cast => |c| {
-                if (c.kind != .int_to_int) return error.GapNonIntegerCast;
+                if (dst.t != c.ty) return error.InvalidCastTarget;
                 const v = try self.operand(c.value);
-                try self.write(dst, (try Int.of(self.ts, v.t)).extend(v.bits));
+                const bits = switch (c.kind) {
+                    .int_to_int => blk: {
+                        _ = try Int.of(self.ts, dst.t);
+                        break :blk (try Int.of(self.ts, v.t)).extend(v.bits);
+                    },
+                    .float_to_int => blk: {
+                        const from = Float.of(v.t) orelse return error.InvalidFloatType;
+                        const to = try Int.of(self.ts, dst.t);
+                        if (dst.t == ty.Ty.bool or dst.t == ty.Ty.prim(.char)) return error.InvalidCastTarget;
+                        break :blk try from.toInt(v.bits, to.bytes, to.signed);
+                    },
+                    .int_to_float => blk: {
+                        const from = try Int.of(self.ts, v.t);
+                        const to = Float.of(dst.t) orelse return error.InvalidFloatType;
+                        break :blk to.fromInt(from.extend(v.bits), from.signed);
+                    },
+                    .float_to_float => blk: {
+                        const from = Float.of(v.t) orelse return error.InvalidFloatType;
+                        const to = Float.of(dst.t) orelse return error.InvalidFloatType;
+                        break :blk from.convert(v.bits, to);
+                    },
+                    .transmute => blk: {
+                        if ((try Int.storage(self.ts, v.t)).bytes != (try Int.storage(self.ts, dst.t)).bytes) return error.InvalidTransmuteSize;
+                        break :blk v.bits;
+                    },
+                    .ptr_to_ptr, .fn_ptr_to_ptr, .expose_address, .with_exposed_provenance, .reify_fn, .unsafe_fn, .closure_fn, .unsize, .dyn_star => return error.GapNonIntegerCast,
+                };
+                try self.write(dst, bits);
             },
             inline .ref, .raw_ref => |r| {
                 const src = try self.place(r.place);

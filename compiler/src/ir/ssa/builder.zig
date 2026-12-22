@@ -343,6 +343,20 @@ pub const SsaBuilder = struct {
         return self.emitBody(.{ .op = .fsqrt, .ty = self.floatType(lhs), .lhs = self.resolve(lhs) });
     }
 
+    pub fn reinterpret(self: *SsaBuilder, value: ValueId, to: IrType) !ValueId {
+        return self.emitBody(.{ .op = .reinterpret, .ty = to, .lhs = self.resolve(value) });
+    }
+
+    pub fn convertFloat(self: *SsaBuilder, value: ValueId, to: IrType, signed: bool) !ValueId {
+        const v = self.resolve(value);
+        const from = self.insts.items(.ty)[v];
+        if (from == to) return v;
+        const op: Op = if (from.isFloat())
+            (if (to.isFloat()) .float_resize else if (signed) .f64_to_i64 else .f64_to_u64)
+        else if (signed) .i64_to_f64 else .u64_to_f64;
+        return self.emitBody(.{ .op = op, .ty = to, .lhs = v });
+    }
+
     pub fn u64ToF64(self: *SsaBuilder, lhs: ValueId) !ValueId {
         return self.emitBody(.{ .op = .u64_to_f64, .ty = .u64, .lhs = self.resolve(lhs) });
     }

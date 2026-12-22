@@ -9,6 +9,7 @@ const V = ssa.ValueId;
 const Builder = ssa.SsaBuilder;
 const limit: u32 = ssa.MAX_PARAMS;
 const lower = @import("lower.zig");
+const floats = @import("floats.zig");
 const Integer = lower.Integer;
 const Context = lower.Context;
 
@@ -24,7 +25,7 @@ pub const Options = struct {
 
 fn words(ts: ty.Types, t: ty.Ty, c: bool) !u2 {
     if (t == ty.Ty.unit) return 0;
-    if (ts.tag(t) == .fn_ptr) return 1;
+    if (floats.kind(t) != null or ts.tag(t) == .fn_ptr) return 1;
     if (lower.wide(t)) {
         if (c) return error.GapCWideInteger;
         return 2;
@@ -45,7 +46,12 @@ const Plan = struct {
     result: u2,
     c: bool,
     apple: bool,
-    stack_end: u16 = 64,
+    output: ssa.IrType,
+    stack_end: u16 = 0,
+    gp: u8 = 0,
+    fp: u8 = 0,
+    stack_word: u8 = 0,
+    packed_args: u32 = 0,
     logical: u32 = 0,
     positions: [limit]u8 = undefined,
     params: [limit]ssa.IrType = @splat(.u64),
@@ -53,7 +59,7 @@ const Plan = struct {
     fn init(ts: ty.Types, output: ty.Ty, c: bool, opts: Options) !Plan {
         const result = try words(ts, output, c);
         if (c and opts.target == null) return error.GapCTarget;
-        var plan: Plan = .{ .result = result, .c = c, .apple = c and opts.target == .apple_arm64 };
+        var plan: Plan = .{ .result = result, .c = c, .apple = c and opts.target == .apple_arm64, .output = if (result != 1) .void else if (c) floats.kind(output) orelse .u64 else .u64 };
         if (result == 2) {
             plan.params[0] = .ptr;
             plan.count = 1;
@@ -67,16 +73,26 @@ const Plan = struct {
             if (p.logical == limit) return error.GapCArgumentCount;
             // Darwin packs stack arguments at natural alignment. A word
             // home can hold several arguments, none straddles a word.
-            if (p.apple and p.logical >= 8) {
-                const size: u16 = if (ts.tag(t) == .fn_ptr) 8 else @max(1, (try Integer.of(ts, t)).bits / 8);
+            const f = floats.kind(t);
+            const used = if (f != null) &p.fp else &p.gp;
+            if (p.apple and used.* >= 8) {
+                const size: u16 = if (f) |ft| ft.byteWidth() else if (ts.tag(t) == .fn_ptr) 8 else @max(1, (try Integer.of(ts, t)).bits / 8);
                 const start = std.mem.alignForward(u16, p.stack_end, size);
-                p.positions[p.logical] = @intCast(start);
+                if (start % 8 == 0) {
+                    p.stack_word = @intCast(p.count);
+                    // The first component selects the exhausted register bank.
+                    p.params[p.count] = if (f != null) .f64 else .u64;
+                    p.count += 1;
+                }
+                p.positions[p.logical] = p.stack_word * 8 + @as(u8, @intCast(start % 8));
+                p.packed_args |= @as(u32, 1) << @intCast(p.logical);
                 p.stack_end = start + size;
-                p.count = (p.stack_end + 7) / 8;
             } else {
-                p.positions[p.logical] = @intCast(p.logical * 8);
+                p.positions[p.logical] = @intCast(p.count * 8);
+                p.params[p.count] = f orelse .u64;
                 p.count += 1;
             }
+            used.* += 1;
             p.logical += 1;
             return;
         }
@@ -87,7 +103,7 @@ const Plan = struct {
         }
     }
     pub fn signature(p: *const Plan) ssa.Signature {
-        return .{ .params = p.params[0..@min(p.count, limit)], .result = if (p.result == 1) .u64 else .void };
+        return .{ .params = p.params[0..@min(p.count, limit)], .result = p.output };
     }
     fn offset(p: *const Plan, i: u32) ?u32 {
         if (p.count <= limit or i < limit - 1) return null;
@@ -112,7 +128,7 @@ pub const Entry = struct {
         if (c.b.ret_type == .void) return c.b.ret(null);
         var v = try c.read(0);
         const t = c.body.locals[0].ty;
-        if (e.c_abi and c.ts.tag(t) != .fn_ptr) v = try (try Integer.of(c.ts, t)).extend(c.b, v);
+        if (floats.kind(t) != null) v = try floats.bits(c.b, v, c.b.ret_type) else if (e.c_abi and c.ts.tag(t) != .fn_ptr) v = try (try Integer.of(c.ts, t)).extend(c.b, v);
         try c.b.ret(v);
     }
 };
@@ -127,8 +143,8 @@ pub fn parameters(c: *Context, plan: *const Plan) !Entry {
             defer index += 1;
             const pos = if (plan.c) plan.positions[index] else 0;
             var v = if (plan.c) args[pos / 8] else if (plan.offset(index)) |off| try c.b.load64(args[limit - 1], off) else args[index];
-            if (pos % 8 != 0) v = try c.b.lsr(v, try c.b.constU64((pos % 8) * 8));
-            if (n == 1 and c.ts.tag(local.ty) != .fn_ptr) v = try (try Integer.of(c.ts, local.ty)).narrow(c.b, v);
+            if (pos % 8 != 0) v = try c.b.lsr(try floats.bits(c.b, v, .u64), try c.b.constU64((pos % 8) * 8));
+            if (floats.kind(local.ty)) |ft| v = try floats.bits(c.b, v, ft) else if (n == 1 and c.ts.tag(local.ty) != .fn_ptr) v = try (try Integer.of(c.ts, local.ty)).narrow(c.b, try floats.bits(c.b, v, .u64));
             try c.write(@intCast(i * 2 + j), v);
         }
     }
@@ -141,19 +157,23 @@ const Out = struct {
     plan: *const Plan,
     fn cArgument(o: *Out, c: *Context, item: ty.Ty, operand: g.Operand) !void {
         const pos = o.plan.positions[o.index];
+        const packed_arg = o.plan.packed_args & (@as(u32, 1) << @intCast(o.index)) != 0;
         o.index += 1;
         const b = c.b;
         var v = try c.operand(operand);
-        if (c.ts.tag(item) != .fn_ptr) {
+        if (floats.kind(item) != null) {
+            if (packed_arg) v = try floats.bits(b, v, .u64);
+        } else if (c.ts.tag(item) != .fn_ptr) {
             const int = try Integer.of(c.ts, item);
-            if (pos < 64 or !o.plan.apple) v = try int.extend(b, v);
+            if (!packed_arg) v = try int.extend(b, v);
             if (int.bits == 1) v = try int.narrow(b, v);
         }
         if (pos % 8 == 0) {
-            o.args[pos / 8] = v;
+            o.args[pos / 8] = try floats.bits(b, v, o.plan.params[pos / 8]);
         } else {
             const shifted = try b.shl(v, try b.constU64((pos % 8) * 8));
-            o.args[pos / 8] = try b.bitOr(o.args[pos / 8], shifted);
+            const prev = try floats.bits(b, o.args[pos / 8], .u64);
+            o.args[pos / 8] = try floats.bits(b, try b.bitOr(prev, shifted), o.plan.params[pos / 8]);
         }
     }
 
@@ -162,7 +182,7 @@ const Out = struct {
         if (o.plan.offset(o.index)) |off| {
             try b.store64(o.args[limit - 1], v, off);
         } else {
-            o.args[o.index] = if (b.insts.items(.ty)[v] == .i1) try b.bitAnd(v, try b.constU64(1)) else v;
+            o.args[o.index] = if (b.insts.items(.ty)[v] == .i1) try b.bitAnd(v, try b.constU64(1)) else if (b.insts.items(.ty)[v].isFloat()) try floats.bits(b, v, .u64) else v;
         }
     }
 };
@@ -234,7 +254,7 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
         try c.write(dest.id, try b.load64(out.args[0], 0));
         try c.write(dest.id + 1, try b.load64(out.args[0], 8));
     } else if (plan.result == 1) {
-        const bits = if (is_c and c.ts.tag(dest.t) != .fn_ptr) try (try Integer.of(c.ts, dest.t)).narrow(b, v) else v;
+        const bits = if (floats.kind(dest.t)) |ft| try floats.bits(b, v, ft) else if (is_c and c.ts.tag(dest.t) != .fn_ptr) try (try Integer.of(c.ts, dest.t)).narrow(b, v) else v;
         try c.write(dest.id, bits);
     }
     try b.jump(target);

@@ -63,28 +63,51 @@ pub fn prologue(allocator: Allocator, scratch: Allocator, code: *std.ArrayListUn
     }
 
     var entry_moves: std.ArrayListUnmanaged(Move) = .empty;
-    // Move incoming AAPCS64 parameters (x0..x7, then caller SP + 8 * (index - 8)) into their allocated locations immediately
-    // at function entry before any instruction can clobber `x0..x7`.
+    const Cursor = @import("calls.zig").Cursor;
+    var slots: [ssa.MAX_PARAMS]Cursor.Slot = undefined;
+    var cursor: Cursor = .{};
+    for (func.param_types[0..func.param_count], 0..) |ty, i| {
+        slots[i] = cursor.next(if (mode.isSfi()) .u64 else ty);
+    }
     for (0..n_insts) |i| {
-        if (ops[i] == .param) {
-            const index = auxs[i];
-            if (index >= ssa.MAX_PARAMS or (mode.isSfi() and index >= 8)) return error.TooManyCallArgs;
-            if (index >= 8) {
+        if (ops[i] != .param or locs[i].tag == .none) continue;
+        const index = auxs[i];
+        if (index >= func.param_count or (mode.isSfi() and index >= 8)) return error.TooManyCallArgs;
+        switch (slots[index]) {
+            .gp => |r| {
+                if (mode.isSfi()) {
+                    try emitStoreToLoc(allocator, code, locs[i], r);
+                } else if (locs[i].tag != .reg or locs[i].val != r) {
+                    try entry_moves.append(scratch, .{ .dst = locs[i], .src = .{ .tag = .reg, .val = r } });
+                }
+            },
+            .stack => |offset| if (func.param_types[index] != .f32) {
                 try entry_moves.append(scratch, .{
                     .dst = locs[i],
-                    .src = .{ .tag = .spill, .val = frame_size + (index - 8) * 8 },
+                    .src = .{ .tag = .spill, .val = frame_size + offset },
                 });
-                continue;
-            }
-            const p_reg: u5 = @intCast(index);
-            if (mode.isSfi()) {
-                try emitStoreToLoc(allocator, code, locs[i], p_reg);
-            } else if (locs[i].tag != .reg or locs[i].val != p_reg) {
-                try entry_moves.append(scratch, .{ .dst = locs[i], .src = .{ .tag = .reg, .val = p_reg } });
-            }
+            },
+            .fp => {},
         }
     }
     if (mode == .native) try emitParallelMoves(allocator, code, func, mode, entry_moves.items);
+    // A SIMD destination's GPR home may still contain a GP argument until
+    // the parallel move completes. Stack f32 has only four defined bytes.
+    if (cursor.fp != 0) for (0..n_insts) |i| {
+        if (ops[i] != .param or locs[i].tag == .none) continue;
+        const index = auxs[i];
+        const ty = func.param_types[index];
+        const dst = emit.dstRegOr(locs[i], types.SCR0);
+        switch (slots[index]) {
+            .gp => continue,
+            .fp => |r| try code.append(allocator, enc.precision(enc.fmovDToGpr(dst, r), ty == .f32)),
+            .stack => |offset| {
+                if (ty != .f32) continue;
+                try emit.emitLoadMem(allocator, code, .load32, dst, SP, frame_size + offset);
+            },
+        }
+        try emitStoreToLoc(allocator, code, locs[i], dst);
+    };
 }
 
 pub fn epilogue(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), mode: CodegenMode, allocation: *const regalloc.Allocation) CodegenError!void {

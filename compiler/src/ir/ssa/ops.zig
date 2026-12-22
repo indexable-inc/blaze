@@ -247,6 +247,8 @@ pub const Op = enum(u8) {
     atomic_fence = 74,
     load16 = 75,
     store16 = 76,
+    float_resize = 77,
+    reinterpret = 78,
 
     // Only these positions carry ValueIds. All other fields are immediates
     // or indices into separate tables (phi inputs are visited by block).
@@ -267,7 +269,7 @@ pub const Op = enum(u8) {
             .call, .syscall => .{ .operands = .arguments, .kind = .effectful },
             .call_indirect => .{ .operands = .indirect, .kind = .effectful },
             .const_u64, .str_ptr, .fn_ptr, .global_addr, .extern_addr => .{ .operands = .none, .kind = .pure },
-            .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => .{ .operands = .lhs, .kind = .pure },
+            .reinterpret, .float_resize, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => .{ .operands = .lhs, .kind = .pure },
             .sub, .subs_b, .udiv, .sdiv, .urem, .shl, .lsr, .asr, .fadd, .fsub, .fmul, .fdiv => .{ .operands = .pair, .kind = .binary },
             .add, .mul, .umulh, .adds_c, .bit_and, .bit_or, .bit_xor => .{ .operands = .pair, .kind = .commutative },
             .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule, .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le => .{ .operands = .pair, .kind = .comparison },

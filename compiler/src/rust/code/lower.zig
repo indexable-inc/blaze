@@ -7,6 +7,7 @@ pub const evaluator = @import("eval.zig");
 pub const eval = evaluator.eval;
 const ty = @import("../types/ty.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
+const floats = @import("floats.zig");
 const V = ssa.ValueId;
 const Builder = ssa.SsaBuilder;
 
@@ -173,7 +174,7 @@ pub const Context = struct {
         return switch (op) {
             .copy, .move => |p| blk: {
                 const s = try c.slot(p);
-                if (c.ts.tag(s.t) != .fn_ptr) _ = try Integer.of(c.ts, s.t);
+                if (floats.kind(s.t) == null and c.ts.tag(s.t) != .fn_ptr) _ = try Integer.of(c.ts, s.t);
                 break :blk c.read(s.id);
             },
             .constant => |k| switch (k.value) {
@@ -282,6 +283,7 @@ pub const Context = struct {
             try c.write(dest.id, pair_value.lo);
             return c.write(dest.id + 1, pair_value.hi);
         }
+        if (try floats.value(c, dest.t, r)) |v| return c.write(dest.id, v);
         const t = try Integer.of(c.ts, dest.t);
         const value = switch (r) {
             .use => |v| try c.operand(v),

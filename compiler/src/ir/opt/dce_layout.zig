@@ -253,7 +253,7 @@ pub fn compactAndDce(
                 mark(live, &worklist, canonical, rhss[id]);
                 mark(live, &worklist, canonical, auxs[id]);
             },
-            .atomic_load, .load8, .load16, .load32, .load64, .sfi_load8, .sfi_load64, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64, .branch, .ret, .copy => {
+            .atomic_load, .load8, .load16, .load32, .load64, .sfi_load8, .sfi_load64, .reinterpret, .float_resize, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64, .branch, .ret, .copy => {
                 mark(live, &worklist, canonical, lhss[id]);
             },
             .phi => {
@@ -446,7 +446,7 @@ fn emitCompact(allocator: Allocator, scratch: Allocator, func: *Function, hoiste
                 n_rhss[idx] = resolveNew(canonical, remap, n_rhss[idx]);
                 n_auxs[idx] = resolveNew(canonical, remap, n_auxs[idx]);
             },
-            .atomic_load, .load8, .load16, .load32, .load64, .sfi_load8, .sfi_load64, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64, .branch, .ret, .copy => {
+            .atomic_load, .load8, .load16, .load32, .load64, .sfi_load8, .sfi_load64, .reinterpret, .float_resize, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64, .branch, .ret, .copy => {
                 n_lhss[idx] = resolveNew(canonical, remap, n_lhss[idx]);
             },
             .phi => {

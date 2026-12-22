@@ -190,7 +190,7 @@ fn publish(a: A, module: *const ssa.Module) !jit.JitArena {
     return publishAbi(a, module, host_abi);
 }
 
-fn publishAbi(a: A, module: *const ssa.Module, comptime abi: Target) !jit.JitArena {
+pub fn publishAbi(a: A, module: *const ssa.Module, comptime abi: Target) !jit.JitArena {
     if (comptime jit.arm_host) {
         var image = try @import("../../codegen/aarch64.zig").compileForTest(a, module);
         defer image.deinit(a);
@@ -242,7 +242,15 @@ fn runCases(ts: ty.Types, body: *const g.Body, division: bool) !void {
         if (division and (y & mask == 0 or (x & mask == high and y & mask == mask))) y = 1;
         errdefer std.debug.print("inputs {x}, {x}\n", .{ x, y });
         const expected = try eval(scratch.allocator(), ts, body, &.{ x, y });
-        try t.expectEqual(expected, @as(u128, run(x, y)));
+        const actual = run(x, y);
+        if (@import("float_eval.zig").Float.of(body.locals[0].ty)) |ft| {
+            const both_nan = switch (ft) {
+                .single => std.math.isNan(@as(f32, @bitCast(@as(u32, @truncate(expected))))) and std.math.isNan(@as(f32, @bitCast(@as(u32, @truncate(actual))))),
+                .double => std.math.isNan(@as(f64, @bitCast(@as(u64, @truncate(expected))))) and std.math.isNan(@as(f64, @bitCast(actual))),
+            };
+            if (both_nan) continue;
+        }
+        try t.expectEqual(expected, @as(u128, actual));
     }
 }
 
@@ -302,7 +310,7 @@ test "rust.code graph text faults and lowering refusals" {
         .{ .source = "1 u64 u64; ret 1", .fault = error.ExtraOperand },
     }) |c| try t.expectError(c.fault, parse(a, c.source));
     for ([_]Case{
-        .{ .source = "1 f32 f32; 0 copy 1; ret", .fault = error.GapFloat },
+        .{ .source = "1 f16 f16; 0 copy 1; ret", .fault = error.GapFloat },
     }) |c| {
         const body = try parse(a, c.source);
         try t.expectError(c.fault, lower(t.allocator, ts, &body));
@@ -532,4 +540,45 @@ test "rust.code indirect C word calls cross the register boundary" {
         try t.expectEqual(@as(i16, x) +% y +% z +% @as(i16, @truncate(w)), run(0, 1, 2, 3, 4, 5, 6, 7, x, y, z, w));
     }
     try checkC(host_abi, .{ .global = global }, @intFromPtr(&cWords), &.{ .i64, .u64, .i64, .u64, .u64, .i64, .u64, .u64, .i64, .u64 }, 9834);
+}
+
+test "rust.code native float casts agree with the evaluator" {
+    const global = try t.allocator.create(ty.Global);
+    defer t.allocator.destroy(global);
+    try global.init(t.allocator);
+    defer global.deinit();
+    const ts: ty.Types = .{ .global = global };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]ty.Prim{ .f32, .f64 }) |float| {
+        for ([_]g.BinaryOp{ .add, .sub, .mul, .div, .eq, .ne, .lt, .le, .gt, .ge }) |op| {
+            const out = switch (op) {
+                .add, .sub, .mul, .div => float,
+                else => ty.Prim.bool,
+            };
+            const source = try std.fmt.allocPrint(a, "2 {s} {s} {s}; 0 {s} 1 2; ret", .{ @tagName(out), @tagName(float), @tagName(float), @tagName(op) });
+            errdefer std.debug.print("{s}\n", .{source});
+            const graph = try parse(a, source);
+            try runCases(ts, &graph, false);
+        }
+        for ([_]ty.Prim{ .i8, .u8, .i16, .u16, .i32, .u32, .i64, .u64, .f32, .f64 }) |other| {
+            for ([_]bool{ true, false }) |to_float| {
+                const src = if (to_float) other else float;
+                const dst = if (to_float) float else other;
+                if (src == dst or (float == .f64 and other == .f32)) continue;
+                var body = try parse(a, "2 u64 u64 u64; 0 cast 1; ret");
+                const locals = try a.dupe(g.LocalInfo, body.locals);
+                locals[0].ty = .prim(dst);
+                locals[1].ty = .prim(src);
+                body.locals = locals;
+                const stmt = try a.dupe(g.Statement, body.statements);
+                stmt[0].assign.value.cast.ty = locals[0].ty;
+                stmt[0].assign.value.cast.kind = if (other == .f32 or other == .f64) .float_to_float else if (to_float) .int_to_float else .float_to_int;
+                body.statements = stmt;
+                errdefer std.debug.print("{s} -> {s}\n", .{ @tagName(src), @tagName(dst) });
+                try runCases(ts, &body, false);
+            }
+        }
+    }
 }

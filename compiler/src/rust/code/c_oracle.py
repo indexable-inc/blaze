@@ -36,7 +36,7 @@ def oracle(work, abi):
     target = ["-target", "x86_64-macos" if x86 else "aarch64-macos"]
     attr = "__attribute__((ms_abi)) " if abi == "win64" else ""
     random = Random(0x1221)
-    header = ["typedef unsigned long long U;"]
+    header = ["typedef unsigned long long U;", "typedef float f32;", "typedef double f64;"]
     widths = [f"{s}{w}" for s in "iu" for w in (8, 16, 32, 64)]
     header.extend(f"typedef {'signed' if t[0]=='i' else 'unsigned'} {base} {t};"
                   for t, base in zip(widths, ["char", "short", "int", "long long"] * 2))
@@ -44,6 +44,7 @@ def oracle(work, abi):
     declarations = header.copy()
     zig = ['const std = @import("std");', 'const ty = @import("rust/types/ty.zig");',
            'const check = @import("rust/code/native_test.zig").checkC;',
+           'const mixed = @import("rust/code/float_oracle.zig").check;',
            'extern fn callee(i: usize) callconv(.c) usize;',
            'test "rust.code generated C signatures" {',
            'const global = try std.testing.allocator.create(ty.Global);',
@@ -54,14 +55,38 @@ def oracle(work, abi):
         n = i % 33
         types = random.choices(widths, k=n)
         args = ", ".join(f"{t} x{j}" for j, t in enumerate(types)) or "void"
-        names.append(f"f{i}")
-        signature = f"{attr}U f{i}({args})"
+        names.append(f"probe{i}")
+        signature = f"{attr}U probe{i}({args})"
         declarations.append(signature + ";")
         c.append(signature + " { U v=1;")
         c.extend(f"v=v*31+(U)x{j};" for j in range(n))
         c.append("return v; }")
         flags = ",".join("." + t for t in types)
         zig.append(f"try check(.{abi},.{{.global=global}},callee({i}),&.{{{flags}}},{i});")
+    signatures = [
+        ["f32"] * 32, ["f64"] * 32,
+        ["f32", "u8", "f64", "u16"] * 8,
+        ["u32"] * 10 + ["f64"] * 8,
+        ["f32"] * 10 + ["u64"] * 8,
+    ]
+    for n in range(1, 33):
+        signatures.append(random.choices(["u8", "u16", "u32", "u64", "f32", "f64"],
+                                         weights=[1, 1, 1, 1, 3, 3], k=n))
+    for types in signatures:
+        i = len(names)
+        result = "f32" if i % 2 == 0 else "f64"
+        names.append(f"probe{i}")
+        args = ", ".join(f"{t} x{j}" for j, t in enumerate(types))
+        signature = f"{attr}{result} probe{i}({args})"
+        declarations.append(signature + ";")
+        c.append(signature + " { U v=1;")
+        for j, kind in enumerate(types):
+            bits = f"__builtin_bit_cast(u{kind[1:]}, x{j})" if kind.startswith("f") else f"x{j}"
+            c.append(f"v=v*31+(U){bits};")
+        bits = "(u32)(v ^ (v >> 32))" if result == "f32" else "v"
+        c.append(f"return __builtin_bit_cast({result}, {bits}); }}")
+        flags = ",".join("." + t for t in types)
+        zig.append(f"try mixed(.{abi},.{{.global=global}},callee({i}),&.{{{flags}}},.{result},{i});")
     extra = []
     if abi == "aapcs64":
         extra = aapcs(work, c, names)

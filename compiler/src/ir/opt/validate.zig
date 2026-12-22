@@ -211,7 +211,7 @@ pub fn validateFuncWithScratch(scratch: Allocator, func: *const Function, module
                     }
                     if (op.isCompare() and ty != .i1) return error.TypeMismatch;
                 },
-                .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => {
+                .reinterpret, .float_resize, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => {
                     if (reachable) {
                         try checkUse(&dom, def_block, ops, i, b_idx, lhss[i]);
                         if (!tys[lhss[i]].isIntOrPtr() and !tys[lhss[i]].isFloat()) return error.TypeMismatch;

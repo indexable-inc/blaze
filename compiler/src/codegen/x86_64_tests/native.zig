@@ -45,6 +45,7 @@ test "x86 native module covers every SSA opcode and rebases address patches" {
             _ = try b.binop(op, .u64, n, d);
         }
     }
+    _ = try b.convertFloat(try b.reinterpret(n, .f64), .f32, false);
     _ = try b.fneg(n);
     _ = try b.fsqrt(n);
     _ = try b.i64ToF64(n);

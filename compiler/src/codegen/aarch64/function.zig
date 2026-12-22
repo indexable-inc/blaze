@@ -309,7 +309,7 @@ pub fn compileFunction(
                 .cmp_eq, .cmp_ne, .cmp_lt, .cmp_le, .cmp_ult, .cmp_ule => try arithmetic.compare(allocator, code, func, mode, locs, i),
                 .fadd, .fsub, .fmul, .fdiv => try arithmetic.floatBinary(allocator, code, func, mode, locs, i),
                 .fcmp_eq, .fcmp_ne, .fcmp_lt, .fcmp_le => try arithmetic.compare(allocator, code, func, mode, locs, i),
-                .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => try arithmetic.convert(allocator, code, func, mode, locs, i),
+                .reinterpret, .float_resize, .fneg, .fsqrt, .u64_to_f64, .i64_to_f64, .f64_to_u64, .f64_to_i64 => try arithmetic.convert(allocator, code, func, mode, locs, i),
                 .select => {
                     const user = if (mode == .native and use_count[i] == 1) allocation.single_user[i] else NONE;
                     try arithmetic.select(allocator, code, func, mode, locs, i, fused, user != NONE and ops[user] == .store8 and rhss[user] == i);
@@ -470,7 +470,9 @@ pub fn compileFunction(
                 .ret => {
                     if (lhss[i] != NONE) {
                         const rret = try emitLoadFromLoc(allocator, code, func, mode, locs[lhss[i]], 0);
-                        if (rret != 0) try code.append(allocator, enc.movReg(0, rret));
+                        if (mode == .native and func.ret_type.isFloat()) {
+                            try code.append(allocator, enc.precision(enc.fmovGprToD(0, rret), func.ret_type == .f32));
+                        } else if (rret != 0) try code.append(allocator, enc.movReg(0, rret));
                     }
                     try frame.epilogue(allocator, code, mode, &allocation);
                 },

@@ -32,6 +32,30 @@ func: *const Function,
 mode: CodegenMode,
 locs: []const types.Loc,
 
+// SSA uses GPR homes for the raw bits. SIMD registers are live only
+// between this boundary and the actual call or return.
+pub const Cursor = struct {
+    gp: u5 = 0,
+    fp: u5 = 0,
+    stack: u32 = 0,
+
+    pub const Slot = union(enum) { gp: u5, fp: u5, stack: u32 };
+
+    pub fn next(self: *Cursor, ty: ssa.IrType) Slot {
+        if (ty.isFloat()) {
+            if (self.fp < 8) {
+                defer self.fp += 1;
+                return .{ .fp = self.fp };
+            }
+        } else if (self.gp < 8) {
+            defer self.gp += 1;
+            return .{ .gp = self.gp };
+        }
+        defer self.stack += 8;
+        return .{ .stack = self.stack };
+    }
+};
+
 fn arguments(self: Calls, args: []const ValueId, indirect: ?ValueId) CodegenError!void {
     // x0..x7 and x17. No need to grow the block's phi move buffer.
     var moves: [9]Move = undefined;
@@ -64,14 +88,25 @@ pub fn call(self: Calls, i: ValueId, target: Target, frame_size: u32, scratch: A
     }
     // Store overflow arguments before shuffling registers. These slots are
     // disjoint from all sources and this keeps x17 free for indirect calls.
-    if (args.len > 8 + 4096) return error.TooManyCallArgs;
-    const register_count = @min(args.len, 8);
-    for (args[register_count..], 0..) |a, slot| {
-        const src = try emitLoadFromLoc(self.allocator, self.code, self.func, self.mode, self.locs[a], SCR0);
-        try self.code.append(self.allocator, enc.str64Imm(src, SP, @intCast(slot)));
+    if (args.len > ssa.MAX_PARAMS) return error.TooManyCallArgs;
+    var gp: [8]ValueId = undefined;
+    var cursor: Cursor = .{};
+    const tys = self.func.insts.items(.ty);
+    for (args) |arg| {
+        const ty = if (self.mode.isSfi()) .u64 else tys[arg];
+        switch (cursor.next(ty)) {
+            .gp => |r| gp[r] = arg,
+            .fp => |r| {
+                const src = try emitLoadFromLoc(self.allocator, self.code, self.func, self.mode, self.locs[arg], SCR0);
+                try self.code.append(self.allocator, enc.precision(enc.fmovGprToD(r, src), ty == .f32));
+            },
+            .stack => |offset| {
+                const src = try emitLoadFromLoc(self.allocator, self.code, self.func, self.mode, self.locs[arg], SCR0);
+                try self.code.append(self.allocator, enc.str64Imm(src, SP, @intCast(offset / 8)));
+            },
+        }
     }
-
-    try self.arguments(args[0..register_count], switch (target) {
+    try self.arguments(gp[0..cursor.gp], switch (target) {
         .direct => null,
         .indirect => |v| v,
     });
@@ -82,6 +117,12 @@ pub fn call(self: Calls, i: ValueId, target: Target, frame_size: u32, scratch: A
             try self.code.append(self.allocator, enc.NOP);
             try call_patches.append(patch_allocator, .{ .word_idx = patch_idx, .callee = callee });
         },
+    }
+    if (self.mode == .native and tys[i].isFloat()) {
+        if (self.locs[i].tag == .none) return;
+        const dst = dstRegOr(self.locs[i], SCR0);
+        try self.code.append(self.allocator, enc.precision(enc.fmovDToGpr(dst, 0), tys[i] == .f32));
+        return self.result(i, dst);
     }
     try self.result(i, 0);
 }
