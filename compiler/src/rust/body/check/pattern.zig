@@ -365,8 +365,20 @@ fn sequence(c: anytype, p: h.Pat, t: T, mode: Mode, children: []const h.Pat, dep
     const elem = switch (c.ts.get(t)) {
         .slice => |s| s.elem,
         .array => |arr| blk: {
-            const length = try c.table.resolve(arr.len);
+            var length = try c.table.resolve(arr.len);
+            if (c.ts.tag(length) == .ct_infer) {
+                try @import("calls.zig").solve(c, false);
+                length = try c.table.resolve(length);
+            }
+            // `let [a, b] = x.next_chunk()?`: the pattern says how many there are.
+            if (c.ts.tag(length) == .ct_infer and rest == null) {
+                const count = try c.ts.make(.{ .ct_int = .{ .ty = .usize, .w0 = @intCast(required), .w1 = 0, .w2 = 0, .w3 = 0 } });
+                if (!try eq(&c.table, length, count)) return error.ArrayPatternLength;
+                length = count;
+            }
             const n = c.ts.get(try @import("opaque.zig").declared(c, length));
+            if (n == .ct_param and rest == null) return report(c, p, .mismatched_types, t, .err);
+            if (n == .ct_infer or n == .ct_param) return report(c, p, .array_pattern_open, t, .err);
             if (n != .ct_int) return error.SymbolicArrayPattern;
             var size = n.ct_int;
             if (size.w1 | size.w2 | size.w3 != 0) return error.LargeArrayPattern;

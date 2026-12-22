@@ -36,6 +36,41 @@ test "rust.types.solve const trait calls require a const implementation or condi
     try t.expectEqual(.not_const, try check("const impl<T:A> W<T>{fn m(v:&T)->u8{v.n()}} struct W<T>(T);" ++ defs));
 }
 
+test "rust.types.solve the bodies of a const trait and its const impls run in constants" {
+    const t = std.testing;
+    const solve = @import("../solve.zig");
+    const defs = " #[lang=\"sized\"] trait S{} const trait A{fn n(&self)->u8;} struct V; struct W<T>(T); fn r()->u8{1} const fn c()->u8{1}" ++
+        " #[lang=\"deref\"] const trait Deref{#[lang=\"deref_target\"] type Target:?Sized; fn deref(&self)->&Self::Target;} struct D(V); struct E(V); impl V{const fn k(&self)->u8{1}}" ++
+        " const impl Deref for D{type Target=V;fn deref(&self)->&V{&self.0}} impl Deref for E{type Target=V;fn deref(&self)->&V{&self.0}}" ++
+        " const trait M{#[rustc_non_const_trait_method] fn n(&self)->u8{1} fn m(&self)->u8{1}} const impl M for V{} ";
+    const cases = [_]struct { []const u8, ?@import("../../body/typed.zig").Code }{
+        .{ "const impl A for V{fn n(&self)->u8{c()}}", null },
+        .{ "const impl A for V{fn n(&self)->u8{r()}}", .not_const },
+        .{ "impl A for V{fn n(&self)->u8{r()}}", null },
+        .{ "const impl<T:[const] A> A for W<T>{fn n(&self)->u8{self.0.n()}}", null },
+        .{ "const impl<T:A> A for W<T>{fn n(&self)->u8{self.0.n()}}", .not_const },
+        .{ "const impl B for V{fn m<T:[const] A>(&self,t:&T)->u8{t.n()}} const trait B{fn m<T:[const] A>(&self,t:&T)->u8;}", null },
+        .{ "const trait B{fn n(&self)->u8{self.m()} fn m(&self)->u8;}", null },
+        .{ "const trait B{fn n(&self)->u8{r()}}", .not_const },
+        .{ "trait B{fn n(&self)->u8{r()}}", null },
+        .{ "const trait B{#[rustc_non_const_trait_method] fn n(&self)->u8{r()}}", null },
+        // The impl's own body is checked all the same.
+        .{ "const impl B for V{fn n(&self)->u8{r()}} const trait B{#[rustc_non_const_trait_method] fn n(&self)->u8;}", .not_const },
+        .{ "const fn f(v:&V)->u8{M::m(v)}", null },
+        .{ "const fn f(v:&V)->u8{M::n(v)}", .not_const },
+        .{ "const fn f<T:[const] M>(v:&T)->u8{M::n(v)}", .not_const },
+        .{ "const fn f(d:&D)->u8{d.k()}", null },
+        .{ "const fn f(d:&E)->u8{d.k()}", .not_const },
+    };
+    inline for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        try t.expectEqual(case[1], try solve.check(case[0] ++ defs));
+    }
+    const block = "#[lang=\"sized\"] trait S{} struct V; const impl V{";
+    try t.expectEqual(null, try solve.items(block ++ "fn x()->u8{1}}"));
+    try t.expectEqualStrings("redundant const in a const impl", (try solve.items(block ++ "const fn x()->u8{1}}")).?);
+}
+
 test "rust.types.solve a const callable bound asks the signature of the function item" {
     const t = std.testing;
     const check = @import("../solve.zig").check;
@@ -53,6 +88,9 @@ test "rust.types.solve a const callable bound asks the signature of the function
         .{ "need((P,),P::n)", .unsatisfied_bound },
         .{ "need((V,),cond::<V>)", null },
         .{ "need((P,),cond::<P>)", .unsatisfied_bound },
+        // The arguments of the call say what `T` is.
+        .{ "need((V,),cond)", null },
+        .{ "need((P,),cond)", .unsatisfied_bound },
         .{ "need((0u8,),const |x| x)", null },
         .{ "need((0u8,),const |x| c(x))", null },
         .{ "need((0u8,),const |x| r(x))", .not_const },
