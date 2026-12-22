@@ -19,6 +19,9 @@ pub const Facts = struct {
     projected: std.AutoHashMapUnmanaged(ids.Def, ty.Mutability) = .empty,
     context: ?ty.Ty = null,
     generator: bool = false,
+    /// See `check/loans.zig`.
+    args: ty.List = .no_args,
+    paid: ?*@import("../check/constrain.zig").Paid = null,
     captured: []const typed.Capture = &.{},
     mutable: []const bool = &.{},
     pin: ?ids.Def = null,
@@ -194,7 +197,7 @@ fn copyBounds(facts: *Facts, a: std.mem.Allocator, ts: ty.Types, q: anytype, own
 }
 
 pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.solve.Cache, h: *const hir.Body, t: *const typed.Typed, output: ty.Ty) !Facts {
-    var facts: Facts = .{ .cache = cache, .missing_index = !q.db.indexed, .missing_copy = q.lang(.copy) == null, .missing_drop = q.lang(.drop) == null };
+    var facts: Facts = .{ .cache = cache, .args = t.args, .missing_index = !q.db.indexed, .missing_copy = q.lang(.copy) == null, .missing_drop = q.lang(.drop) == null };
     var table = types.infer.Table.init(a, ts);
     var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, cache, .no_args);
     const columns = [_][]const ty.Ty{ &.{output}, t.local_ty, t.expr_ty, t.pat_ty };

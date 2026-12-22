@@ -7,7 +7,7 @@ import tempfile
 
 fixtures = Path(__file__).with_name("test.zig").read_text()
 cases = re.findall(r'\.\{ \.\w+, "(fn f(?:[^"\\]|\\.)+)", (\d+), (\d+) \}', fixtures)
-cases.extend((source, "0", result) if source.startswith("fn f()") else (source, result, None) for source, result in re.findall(
+cases.extend((source, "0", result) if re.match(r"fn f\(\)(?!->&)", source) else (source, result, None) for source, result in re.findall(
     r'\.\{ "((?:fn f|impl<)(?:[^"\\]|\\.)+)", (\d+) \}', fixtures))
 cases.extend((source, code, None) for source, code in re.findall(
     r'\.\{ \.refused, "((?:fn f)(?:[^"\\]|\\.)+)", (\d+) \}', fixtures))
