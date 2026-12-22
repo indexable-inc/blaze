@@ -514,3 +514,101 @@ test "store.heap_image a mapped copy equals the original and can grow" {
         whole[i] ^= 1;
     }
 }
+
+/// The system as a process sees it that ends at its write or rename number `left`: a write is torn, and nothing after it
+/// happens, not even the removal of a temporary file.
+const Ending = struct {
+    var left: usize = 0;
+    var under: Io = undefined;
+    var table: Io.VTable = undefined;
+
+    fn io(real: Io, steps: usize) Io {
+        left = steps;
+        under = real;
+        table = real.vtable.*;
+        table.operate = operate;
+        table.dirCreateFileAtomic = create;
+        table.dirRename = rename;
+        table.dirDeleteFile = delete;
+        return .{ .userdata = real.userdata, .vtable = &table };
+    }
+
+    fn over() bool {
+        if (left == 0) return true;
+        left -= 1;
+        return false;
+    }
+
+    fn operate(data: ?*anyopaque, it: Io.Operation) Io.Cancelable!Io.Operation.Result {
+        if (it != .file_write_streaming) return under.vtable.operate(data, it);
+        if (left == 0) return .{ .file_write_streaming = error.NoSpaceLeft };
+        left -= 1;
+        if (left != 0) return under.vtable.operate(data, it);
+        const first = for (it.file_write_streaming.data) |part| {
+            if (part.len != 0) break part;
+        } else it.file_write_streaming.header;
+        const torn = try under.vtable.operate(data, .{ .file_write_streaming = .{ .file = it.file_write_streaming.file, .data = &.{first[0 .. first.len / 2]} } });
+        return .{ .file_write_streaming = if (torn.file_write_streaming) |_| error.NoSpaceLeft else |err| err };
+    }
+
+    fn create(data: ?*anyopaque, dir: Io.Dir, path: []const u8, o: Io.Dir.CreateFileAtomicOptions) Io.Dir.CreateFileAtomicError!Io.File.Atomic {
+        return if (over()) error.NoSpaceLeft else under.vtable.dirCreateFileAtomic(data, dir, path, o);
+    }
+
+    fn rename(data: ?*anyopaque, from: Io.Dir, old: []const u8, to: Io.Dir, new: []const u8) Io.Dir.RenameError!void {
+        return if (over()) error.NoSpaceLeft else under.vtable.dirRename(data, from, old, to, new);
+    }
+
+    fn delete(data: ?*anyopaque, dir: Io.Dir, path: []const u8) Io.Dir.DeleteFileError!void {
+        return if (over()) error.Unexpected else under.vtable.dirDeleteFile(data, dir, path);
+    }
+};
+
+test "store.heap_image a process that ends while it writes leaves the old image or the new one" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    const Root = struct { n: u64, part: []const u32 };
+    const It = Image(Root);
+    const key: Key = @splat(1);
+    const words: [100]u32 = @splat(3);
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]bool{ false, true }) |replaces| {
+        // The new image is found once it has its name, which happens at one step.
+        var found = false;
+        for (0..100) |steps| {
+            var tmp = t.tmpDir(.{});
+            defer tmp.cleanup();
+            const old: Root = .{ .n = 1, .part = &words };
+            if (replaces) _ = try It.save({}, t.allocator, t.io, tmp.dir, "i", key, &old, 0);
+            var ended = false;
+            {
+                const root: Root = .{ .n = 2, .part = &words };
+                _ = It.save({}, t.allocator, Ending.io(t.io, steps), tmp.dir, "i", key, &root, 0) catch |err| {
+                    try t.expectEqual(error.NoSpaceLeft, err);
+                    ended = true;
+                };
+            }
+            const image = try It.open(t.io, tmp.dir, "i", key, a);
+            if (image) |x| {
+                defer x.close();
+                try t.expect(x.root.n == 2 or (replaces and x.root.n == 1));
+                try t.expect(!found or x.root.n == 2);
+                found = x.root.n == 2;
+                try t.expectEqualSlices(u32, &words, x.root.part);
+            } else try t.expect(!replaces and !found);
+            // The next build is not in the way of what is left.
+            const next: Root = .{ .n = 3, .part = &words };
+            _ = try It.save({}, t.allocator, t.io, tmp.dir, "i", key, &next, 0);
+            const last = (try It.open(t.io, tmp.dir, "i", key, a)).?;
+            defer last.close();
+            try t.expectEqual(3, last.root.n);
+            if (!ended) {
+                // Two files, each created, written and renamed.
+                try t.expect(found and steps >= 6);
+                break;
+            }
+        } else return error.NeverEnds;
+    }
+}
