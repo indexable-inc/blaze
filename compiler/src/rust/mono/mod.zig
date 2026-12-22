@@ -285,7 +285,7 @@ pub const Queue = struct {
         const fault = self.out.fault;
         const step = self.out.step;
         const at = self.out.constant;
-        const prior = self.q.faults.items.len;
+        const mark = self.q.mark();
         const answer: Answer = if (self.structural(key)) |t| .{ .value = t } else |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.GapOpenInstance => .open,
@@ -294,9 +294,9 @@ pub const Queue = struct {
                 self.q.cycles += 1;
                 break :cycle .cycle;
             },
-            else => .{ .fault = if (self.q.faults.items.len > prior) .{ .state = self.q.faults.items[prior].state, .text = self.q.faults.items[prior].reason } else .{ .state = .of(err), .text = self.out.fault orelse @errorName(err) } },
+            else => .{ .fault = if (self.q.since(mark)) |f| .{ .state = f.state, .text = f.reason } else .{ .state = .of(err), .text = self.out.fault orelse @errorName(err) } },
         };
-        self.q.faults.shrinkRetainingCapacity(prior);
+        self.q.forget(mark);
         self.out.fault = fault;
         self.out.step = step;
         self.out.constant = at;
