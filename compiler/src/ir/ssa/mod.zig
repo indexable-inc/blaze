@@ -194,6 +194,20 @@ pub const Function = struct {
 
 pub const VtableEntry = struct { rodata_offset: u32, callee: FnId };
 
+/// An external symbol is spelled `library!name`, or `name` for the platform's own libraries.
+/// The library is part of the spelling so that interning, cache keys and images cannot lose it.
+pub const Import = struct {
+    library: ?[]const u8 = null,
+    name: []const u8,
+
+    pub fn parse(symbol: []const u8) error{InvalidSymbol}!Import {
+        if (symbol.len == 0 or std.mem.findScalar(u8, symbol, 0) != null) return error.InvalidSymbol;
+        const at = std.mem.findScalar(u8, symbol, '!') orelse return .{ .name = symbol };
+        if (at == 0 or at + 1 == symbol.len) return error.InvalidSymbol;
+        return .{ .library = symbol[0..at], .name = symbol[at + 1 ..] };
+    }
+};
+
 pub const Module = struct {
     functions: std.ArrayListUnmanaged(Function) = .empty,
     vtable_entries: std.ArrayListUnmanaged(VtableEntry) = .empty,

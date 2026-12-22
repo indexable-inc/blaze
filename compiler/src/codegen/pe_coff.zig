@@ -221,11 +221,11 @@ pub const Import = struct {
     group: usize,
     name: []const u8,
     pub fn parse(s: []const u8) !Import {
-        if (s.len == 0 or std.mem.findScalar(u8, s, 0) != null) return error.InvalidSymbol;
-        if (std.mem.findScalar(u8, s, '!')) |i| {
-            if (i + 1 < s.len) for (libraries, 0..) |lib, g| {
-                if (std.ascii.eqlIgnoreCase(lib, s[0..i])) return .{ .group = g, .name = s[i + 1 ..] };
-            };
+        const import = try @import("../ir/ssa/mod.zig").Import.parse(s);
+        if (import.library) |wanted| {
+            for (libraries, 0..) |lib, g| {
+                if (std.ascii.eqlIgnoreCase(lib, wanted)) return .{ .group = g, .name = import.name };
+            }
             return error.InvalidSymbol;
         }
         return .{ .group = if (std.ascii.isUpper(s[0])) 0 else 1, .name = s };

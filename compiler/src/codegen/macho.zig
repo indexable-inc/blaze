@@ -19,7 +19,7 @@ const CompiledModule = aarch64.CompiledModule;
 const FnId = ssa.FnId;
 
 const wire = @import("macho_layout.zig");
-pub const MachOError = error{
+pub const MachOError = wire.Imports.Error || error{
     WorkerPoolUnavailable,
     EmptyImage,
     InvalidEntryFn,
@@ -133,6 +133,8 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
 
     const syms = compiled.extern_syms.items;
     const has_got = syms.len != 0;
+    var imports = try wire.Imports.init(allocator, syms, compiled.globals.len != 0);
+    defer imports.deinit(allocator);
     // ADRP uses 4 KiB PC pages. Match the page-aligned MAP_JIT base.
     if (!ssa.Module.validGlobalAlignment(compiled.globals_alignment)) return error.InvalidGlobalAlignment;
     if (compiled.globals.len > std.math.maxInt(u32)) return error.ImageTooLarge;
@@ -160,11 +162,7 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
     const segment_size: u32 = 22 + 2 * @as(u32, got_pages);
     const imports_offset = wire.alignUp32(starts_offset + segment_offset + segment_size, 4);
     const symbols_offset = imports_offset + @as(u32, @intCast(syms.len)) * 4;
-    var pool_size: u64 = 1;
-    for (syms) |name| {
-        if (pool_size >= 1 << 23) return error.ImageTooLarge;
-        pool_size += name.len + @as(u64, if (std.mem.startsWith(u8, name, "\x01")) 0 else 2);
-    }
+    const pool_size = imports.pool_size;
     const fixups_size = if (has_got) wire.alignUp64(symbols_offset + pool_size, 8) else 0;
     const signature_start = wire.alignUp64(fixups_off + fixups_size, wire.CS_ALIGN);
     if (signature_start > std.math.maxInt(u32)) return error.ImageTooLarge;
@@ -199,6 +197,7 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
         .globals_len = compiled.globals.len,
         .globals_alignment = compiled.globals_alignment,
         .symbols = syms.len,
+        .imports = &imports,
         .fixups_size = fixups_size,
         .signature = signature,
     };
@@ -279,16 +278,22 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
         var got: wire.Writer = .{ .buf = img, .pos = @intCast(text_seg_size) };
         var pool: wire.Writer = .{ .buf = img[@intCast(fixups_off + symbols_offset)..], .pos = 1 };
         w.pos = @intCast(fixups_off + imports_offset);
-        for (syms, 0..) |name, k| {
+        for (syms, imports.ordinals, 0..) |sym, ordinal, k| {
+            const name = (try ssa.Import.parse(sym)).name;
             const next: u64 = if (k + 1 < syms.len and (k + 1) % (wire.PAGE_SIZE / 8) != 0) 2 else 0;
             got.u64Le((@as(u64, 1) << 63) | (next << 51) | k);
-            w.u32Le((@as(u32, @intCast(pool.pos)) << 9) | 1); // libSystem ordinal
+            w.u32Le((@as(u32, @intCast(pool.pos)) << 9) | ordinal);
             if (std.mem.startsWith(u8, name, "\x01")) {
                 pool.bytes(name[1..]);
             } else {
                 pool.u8Byte('_');
                 pool.bytes(name);
             }
+            pool.u8Byte(0);
+        }
+        // The UUID skips the header page, so it covers the load commands' paths through these copies.
+        for (imports.paths.keys()) |path| {
+            pool.bytes(path);
             pool.u8Byte(0);
         }
         std.debug.assert(pool.pos == pool_size);
