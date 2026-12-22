@@ -1,4 +1,4 @@
-//! Probe with snapshots. Only definition ids survive a failed probe.
+//! Calls and deferred obligations for the current body.
 const std = @import("std");
 const hir = @import("../hir.zig");
 const typed = @import("../typed.zig");
@@ -14,7 +14,7 @@ const Expr = hir.Expr;
 
 pub const Goal = struct { at: Expr, pred: T };
 
-fn environment(c: anytype) !T {
+pub fn environment(c: anytype) !T {
     var list: std.ArrayList(ty.Arg) = .empty;
     defer list.deinit(c.a);
     var d = c.b.owner;
@@ -41,6 +41,12 @@ pub fn solve(c: anytype, final: bool) anyerror!void {
         const before = c.pending.items.len;
         var left: usize = 0;
         for (c.pending.items) |g| {
+            if (comptime @hasField(@TypeOf(c.*), "lambda")) {
+                if (try @import("closure.zig").prove(c, g.pred)) |ok| {
+                    if (!ok) return c.fault(g.at, if (c.ts.tag(g.pred) == .is_projection) .projection_mismatch else .unsatisfied_bound, g.pred, .err);
+                    continue;
+                }
+            }
             const result = try s.prove(g.pred);
             switch (result.status) {
                 .yes => {},
@@ -80,32 +86,11 @@ pub fn bounds(c: anytype, at: Expr, def: Def, args: T) !void {
     }
 }
 
-pub fn path(c: anytype, e: Expr, p: *const hir.Path) anyerror!T {
-    if (p.rest.len != 0) return error.AssociatedPath;
-    if (p.args.len != 0) return error.ExplicitPathArguments;
-    const def = switch (p.base) {
-        .res => |r| switch (r) {
-            .def => |d| d,
-            else => return error.ValueResolution,
-        },
-        .lang => |item| if (comptime @hasDecl(@TypeOf(c.q.*), "lang")) switch (item) {
-            inline else => |l| c.q.lang(l) orelse return error.MissingLangItem,
-        } else return error.LanguageItemFacts,
-        else => return error.QualifiedPath,
-    };
-    const args = try freshArgs(c, def);
-    try bounds(c, e, def, args);
-    c.resolution[@backingInt(e)] = .{ .item = .{ .def = def, .args = args } };
-    return switch (c.q.kind(def)) {
-        .fn_ => c.ts.make(.{ .fn_def = .{ .def = def, .args = args } }),
-        .constructor, .const_, .static => fold.erase(c.ts, try fold.subst(c.ts, try c.q.typeOf(def), args)),
-        else => error.ValueItemKind,
-    };
-}
+const assoc = @import("associated.zig");
+pub const path = assoc.path;
 
-fn signature(c: anytype, def: Def, args: T) !T {
+pub fn signature(c: anytype, def: Def, args: T) !T {
     const s = try c.q.signature(def);
-    if (s.is_async) return error.AsyncCall;
     return fold.erase(c.ts, try fold.subst(c.ts, s.sig, args));
 }
 
@@ -120,6 +105,10 @@ fn deferProjections(c: anytype, at: Expr, term: T) !T {
             .alias => |a| a,
             else => return error.UnevaluatedArgument,
         };
+        if (alias.kind == .opaque_) {
+            try c.table.bind(o.target, o.alias);
+            continue;
+        }
         if (alias.kind != .projection) return error.UnnormalizedSignature;
         const pred = try c.ts.make(.{ .is_projection = .{ .regions = 0, .def = alias.def, .args = alias.args, .term = .of(.ty, o.target) } });
         try c.pending.append(c.a, .{ .at = at, .pred = pred });
@@ -156,10 +145,10 @@ pub fn call(c: anytype, e: Expr, x: @FieldType(hir.Node, "call"), expected: ?T) 
             c.resolution[@backingInt(e)] = .{ .item = .{ .def = f.def, .args = f.args } };
             return arguments(c, e, x.args, try signature(c, f.def, f.args), false, expected);
         },
-        .closure => |cl| {
+        inline .closure, .coroutine_closure => |cl| {
             const found = try c.lambda.get(cl.def);
             const m: ty.Mutability = if (found.kind == .fn_mut) .mut else .not;
-            try c.adjust(x.callee, .{ .borrow = .{ .mutability = m, .two_phase = m == .mut } }, try reference(c.ts, callee, m));
+            if (found.kind != .fn_once) try c.adjust(x.callee, .{ .borrow = .{ .mutability = m, .two_phase = m == .mut } }, try reference(c.ts, callee, m));
             c.resolution[@backingInt(e)] = .{ .item = .{ .def = cl.def, .args = cl.args } };
             return arguments(c, e, x.args, found.signature.sig, false, expected);
         },
@@ -173,86 +162,13 @@ pub fn call(c: anytype, e: Expr, x: @FieldType(hir.Node, "call"), expected: ?T) 
     return error.CallDerefDepth;
 }
 
-const Candidate = struct { parent: Def, item: Def, is_trait: bool };
-const Match = struct { args: T, sig: T };
 const Method = @FieldType(hir.Node, "method");
-
-fn attempt(c: anytype, s: anytype, at: Expr, target: T, cand: Candidate, commit: bool) anyerror!?Match {
-    if (!(try c.q.signature(cand.item)).has_self) return null;
-    const snap = c.table.snapshot();
-    const n = c.pending.items.len;
-    var accept = false;
-    defer {
-        if (accept) c.table.commit(snap) else {
-            c.table.rollback(snap);
-            c.pending.shrinkRetainingCapacity(n);
-        }
-    }
-    const args = try freshArgs(c, cand.item);
-    const sig = try signature(c, cand.item, args);
-    const tys = c.ts.items(c.ts.get(sig).sig.tys);
-    if (tys.len < 2) return error.MissingReceiver;
-    if (c.ts.flags(tys[0].term()).has_alias) return error.ReceiverAlias;
-    if (!try eq(&c.table, target, tys[0].term())) return null;
-    if (cand.is_trait) {
-        const count = (try c.q.generics(cand.parent)).count();
-        const all = c.ts.items(args);
-        if (count == 0 or count > all.len) return error.TraitMethodArguments;
-        const goal = try s.traitGoal(cand.parent, try c.ts.list(all[0..count]));
-        try c.pending.append(c.a, .{ .at = at, .pred = goal });
-    }
-    try bounds(c, at, cand.parent, args);
-    try bounds(c, at, cand.item, args);
-    for (c.pending.items[n..]) |g| switch ((try s.prove(g.pred)).status) {
-        .no => return null,
-        .yes, .ambiguous => {},
-        .overflow => return error.MethodPredicateOverflow,
-    };
-    accept = commit;
-    return if (commit) .{ .args = args, .sig = sig } else .{ .args = .no_args, .sig = .err };
-}
-
-fn probe(c: anytype, s: anytype, at: Expr, x: Method, base: T, target: T, hidden: *bool) !?Candidate {
-    const kind = c.ts.get(base);
-    const origin = c.b.expr_origins[@backingInt(at)];
-    for ([_]bool{ false, true }) |is_trait| {
-        var chosen: ?Candidate = null;
-        const parents = if (is_trait) c.q.traitsInScope(origin.place) else c.q.inherentImpls(.of(c.ts, base));
-        for (parents) |parent| {
-            const items = if (is_trait) blk: {
-                const tr = try c.q.trait(parent);
-                if (tr.flags.skip_array_method and kind == .array and (c.edition == .rust2015 or c.edition == .rust2018)) continue;
-                if (tr.flags.skip_boxed_slice_method and kind == .adt and c.edition != .rust2024 and c.edition != .blaze and c.q.lang(.owned_box) == kind.adt.def) {
-                    const args = c.ts.items(kind.adt.args);
-                    if (args.len != 0 and c.ts.tag(args[0].term()) == .slice) continue;
-                }
-                break :blk tr.items;
-            } else (try c.q.impl(parent)).items;
-            for (items) |item| {
-                if (c.q.kind(item) != .assoc_fn or c.q.name(item) != x.name) continue;
-                const candidate: Candidate = .{ .item = item, .parent = parent, .is_trait = is_trait };
-                if (try attempt(c, s, at, target, candidate, false) == null) continue;
-                if (!is_trait) {
-                    if (!try @import("../visibility.zig").visible(c.q, item, c.b.owner)) {
-                        hidden.* = true;
-                        continue;
-                    }
-                }
-                if (chosen) |other| if (other.item != item) return c.fault(at, .ambiguous_method, target, .err);
-                chosen = candidate;
-            }
-        }
-        if (chosen != null) return chosen;
-    }
-    return null;
-}
 
 const reference = @import("ops.zig").reference;
 
 pub fn method(c: anytype, e: Expr, x: Method, expected: ?T) anyerror!T {
     if (comptime !@hasDecl(@TypeOf(c.q.*), "inherentImpls")) return error.MethodFacts;
     if (comptime @hasField(@TypeOf(c.q.*), "db")) if (!c.q.db.indexed) return error.MissingImplIndex;
-    if (x.args_generic != null) return error.ExplicitMethodArguments;
     const initial = c.table.shallow(try c.expr(x.receiver, null));
     const sig = try select(c, e, x, initial);
     return arguments(c, e, x.args, sig, true, expected);
@@ -280,9 +196,10 @@ fn select(c: anytype, e: Expr, x: Method, initial: T) !T {
                 else
                     continue,
             };
-            const cand = try probe(c, &s, e, x, if (step == .const_ptr) target else base, target, &hidden) orelse continue;
+            const cand = try assoc.probe(c, &s, e, x.name, if (step == .const_ptr) target else base, target, &hidden) orelse continue;
             if (overloaded and (step == .mutable or (step == .value and kind == .ref and kind.ref.mutability == .mut))) return error.MutableTraitAutoderef;
-            const m = try attempt(c, &s, e, target, cand, true) orelse return error.MethodProbeChanged;
+            const m = try assoc.attempt(c, &s, e, target, cand, true, true) orelse return error.MethodProbeChanged;
+            if (x.args_generic) |syntax| try assoc.explicit(c, e, cand.item, m.args, syntax);
             switch (step) {
                 .value => if (kind == .ref) {
                     try c.adjust(x.receiver, .{ .deref = null }, kind.ref.ty);
@@ -340,26 +257,32 @@ test "rust.body method dereferences, probes, borrows and discharges bounds" {
         const func = Def.fromRaw(2);
         const tr = Def.fromRaw(3);
         const rule = Def.fromRaw(4);
+        const incomplete = Def.fromRaw(5);
+        const other = Def.fromRaw(6);
         inherent: query.Impl,
         impl_rule: query.Impl,
         sig: T,
         goals: [1]T,
         pub fn inherentImpls(_: *Self, key: query.SelfKey) []const Def {
-            return if (key == .prim and key.prim == .i32) &.{parent_def} else &.{};
+            return if (key == .prim and key.prim == .i32) &.{ incomplete, parent_def } else &.{};
+        }
+        pub fn children(_: *Self, d: Def) []const Def {
+            return if (d == parent_def) &.{func} else &.{other};
         }
         pub fn traitsInScope(_: *Self, _: defs.Place) []const Def {
             return &.{};
         }
         pub fn kind(_: *Self, d: Def) defs.Kind {
-            return if (d == func) .assoc_fn else .impl;
+            return if (d == func or d == other) .assoc_fn else .impl;
         }
-        pub fn name(_: *Self, _: Def) ids.Symbol {
-            return .empty;
+        pub fn name(_: *Self, d: Def) ids.Symbol {
+            return if (d == other) @fromBackingInt(1) else .empty;
         }
         pub fn visible(_: *Self, _: Def, _: Def) bool {
             return true;
         }
         pub fn impl(q: *Self, d: Def) query.Error!*const query.Impl {
+            if (d == incomplete) return error.Reported;
             return if (d == parent_def) &q.inherent else &q.impl_rule;
         }
         pub fn signature(q: *Self, _: Def) query.Error!query.Signature {
@@ -420,6 +343,9 @@ test "rust.body method dereferences, probes, borrows and discharges bounds" {
         adjusted: [2]typed.Kind = undefined,
         n: usize = 0,
         input: T,
+        pub fn written(_: *@This(), _: hir.TyNode, _: @FieldType(typed.Typed.Annotation, "on")) !T {
+            return error.UnexpectedAnnotation;
+        }
         pub fn expr(c: *@This(), _: Expr, _: ?T) anyerror!T {
             return c.input;
         }
@@ -464,4 +390,8 @@ test "rust.body method dereferences, probes, borrows and discharges bounds" {
     try std.testing.expectEqual(Q.func, c.resolution[0].item.def);
     try std.testing.expect(c.n == 2 and c.adjusted[0] == .deref and c.adjusted[1].borrow.two_phase);
     try std.testing.expectEqual(0, c.pending.items.len);
+    const p: hir.Path = .{ .base = .{ .res = .{ .prim = .i32 } }, .args = &.{}, .rest = &.{.empty} };
+    const item = try path(&c, e, &p);
+    try solve(&c, true);
+    try std.testing.expectEqual(Q.func, ts.get(item).fn_def.def);
 }

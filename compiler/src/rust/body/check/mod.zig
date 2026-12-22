@@ -66,6 +66,7 @@ pub fn check(a: A, ts: ty.Types, q: anytype, b: *const h.Body, edition: ids.Edit
         .adjusts = adjustments,
         .annotations = c.annotations.items,
         .closures = c.lambda.closures.items,
+        .opaque_defs = c.hidden.items,
         .faults = &.{},
     };
     if (try @import("../passes/mod.zig").run(a, ts, q, b, &result)) |f| return rejected(a, f);
@@ -108,6 +109,8 @@ pub fn Context(comptime Q: type) type {
         failure: ?t.Fault = null,
         output: T = .err,
         stack: [256]E = undefined,
+        suspension: ?@import("coroutine.zig").Frame = null,
+        hidden: std.ArrayList(t.Opaque) = .empty,
         lambda: @import("closure.zig").State = .{},
         depth: u32 = 0,
 
@@ -135,10 +138,9 @@ pub fn Context(comptime Q: type) type {
                 .const_, .assoc_const, .static, .anon_const => c.output = try types.fold.erase(c.ts, try c.q.typeOf(c.b.owner)),
                 .fn_, .assoc_fn => {
                     const s = try c.q.signature(c.b.owner);
-                    if (s.is_async) return error.AsyncReturn;
                     const args = c.ts.items(c.ts.get(try types.fold.erase(c.ts, s.sig)).sig.tys);
                     if (args.len != c.b.params.len + 1) return error.BodySignatureArity;
-                    c.output = args[args.len - 1].term();
+                    c.output = try @import("opaque.zig").output(c, args[args.len - 1].term(), s.is_async);
                     for (c.b.params, 0..) |p, i| try pattern(c, p, args[i].term(), .move);
                 },
                 else => return error.BodyOwner,
@@ -170,7 +172,11 @@ pub fn Context(comptime Q: type) type {
                 ann.ty = try c.table.resolve(ann.ty);
                 if (ann.ty.isLocal()) return error.UnresolvedAnnotation;
             }
+            for (c.hidden.items) |*x| x.ty = try c.finish(x.ty);
             for (c.lambda.closures.items) |*cl| {
+                cl.resume_ty = try c.finish(cl.resume_ty);
+                cl.return_ty = try c.finish(cl.return_ty);
+                cl.yield_ty = try c.finish(cl.yield_ty);
                 cl.signature.sig = try c.finish(cl.signature.sig);
                 for (@constCast(cl.captures)) |*cap| cap.ty = try c.finish(cap.ty);
             }
@@ -203,6 +209,7 @@ pub fn Context(comptime Q: type) type {
         fn infer(c: *C, e: E, expected: ?T) anyerror!T {
             const i = @backingInt(e);
             switch (c.b.exprs[i]) {
+                .yield_ => |x| return @import("coroutine.zig").yieldValue(c, e, x),
                 .closure => |x| return @import("closure.zig").infer(c, e, x, expected),
                 .local => |l| {
                     if (c.lambda.scope) |scope| try scope.use(c, l, e);
@@ -311,7 +318,7 @@ fn fields(c: anytype, d: ids.Def) ![]const ids.Def {
     return fs;
 }
 
-fn fieldType(c: anytype, d: ids.Def, args: T) !T {
+pub fn fieldType(c: anytype, d: ids.Def, args: T) !T {
     const value = try types.fold.erase(c.ts, try types.fold.subst(c.ts, try c.q.typeOf(d), args));
     if (c.ts.flags(value).has_alias) return error.FieldAlias;
     return value;
