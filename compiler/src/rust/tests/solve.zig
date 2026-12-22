@@ -1342,6 +1342,17 @@ test "rust.body what never ends takes the type its uses want, and a statement th
     try t.end();
 }
 
+test "rust.body the place of a raw pointer needs no mutable access" {
+    const P = "#[lang=\"sized\"] trait Z{} #[lang=\"deref\"] trait De{#[lang=\"deref_target\"] type Target:?Z; fn deref(&self)->&Self::Target;} #[lang=\"deref_mut\"] trait Dm:De{fn deref_mut(&mut self)->&mut Self::Target;} struct I<'a>{p:*mut u8,m:&'a mut u8} struct O<'a>(I<'a>); impl<'a> De for O<'a>{type Target=I<'a>; fn deref(&self)->&I<'a>{&self.0}} struct W<'a>(I<'a>); impl<'a> De for W<'a>{type Target=I<'a>; fn deref(&self)->&I<'a>{&self.0}} impl<'a> Dm for W<'a>{fn deref_mut(&mut self)->&mut I<'a>{&mut self.0}} ";
+    var t: Table = .{ .after = P };
+    t.row("fn f(o:&O){unsafe{*o.p=1}}", null);
+    t.row("fn f(o:&O)->*mut u8{unsafe{&raw mut *o.p}}", null);
+    t.row("fn f(o:&O)->*mut u8{unsafe{&raw mut *(*o).p}}", null);
+    t.row("fn f(w:&mut W){*w.m=1}", null);
+    t.row("fn f(w:&mut W){let m=&mut *(**w).m;}", null);
+    try t.end();
+}
+
 test "rust.types a higher-ranked bound's alias keeps the binder's lifetime in its value" {
     const P = "#[lang=\"sized\"] trait Z{} trait B{type V<'a>;type P;} impl B for u8{type V<'a>=&'a u8;type P=u16;} trait No<T>{} fn need<F:for<'a> No<&'a u8>>(f:F){} fn both<F:for<'a,'b> No<&'b &'a u8>>(f:F){} fn one<F:No<&'static u8>>(f:F){} fn plain<F:for<'a> No<&'a u16>>(f:F){} ";
     var t: Table = .{ .after = P };
