@@ -62,7 +62,7 @@ test "rust.ext_types edition" {
 test "rust.ext_types inherited edition and invalid versions" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const parse = @import("../../package/manifest.zig").parse;
+    const parse = @import("../../package/build_inputs.zig").parse;
     const pkg = "[package]\nname='sample'\n";
     const p = try parse(arena.allocator(), pkg ++ "edition.workspace=true", ".", "[workspace.package]\nedition='blaze-2026.11'");
     try std.testing.expectEqual(.blaze, p.edition);

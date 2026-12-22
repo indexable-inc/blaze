@@ -1,7 +1,7 @@
 //! Lexer keywords occupy one contiguous range in tag order.
 const std = @import("std");
 const Symbol = @import("ids.zig").Symbol;
-const Tag = @import("../front/lexer.zig").TokenTag;
+const Tag = @import("syntax/lexer.zig").TokenTag;
 const A = std.mem.Allocator;
 
 const first = @backingInt(Tag.kw_as);

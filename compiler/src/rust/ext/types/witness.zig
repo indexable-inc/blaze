@@ -293,6 +293,8 @@ test "rust.ext_types witnesses never meet another impl" {
         .{ "fn f(x:S via W){show(x)} impl<X:Ord> Show for X{fn show(&self){}}", null },
         .{ "fn f(x:T via N){show(x)} trait Name{} impl N:Name for T{} impl<X:Name> Show for X{fn show(&self){}}", null },
         .{ "fn f(x:S via W){show(x)} impl Show for S{fn show(&self){}}", null },
+        // The index has learned the header's shape, of S, before `S via W` asks.
+        .{ "fn f(x:S,y:S via W){show(x);show(y)} impl Show for S{fn show(&self){}}", null },
         .{ "fn f(x:S via W){copy(x)} impl Copy for S{} fn copy<X:Copy>(_:X){}", null },
         .{ "fn f(x:S via W){copy(x)} fn copy<X:Copy>(_:X){}", .unsatisfied_bound },
         // T's impl of a trait below or above the witness's could disagree.

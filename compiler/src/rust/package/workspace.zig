@@ -1,7 +1,7 @@
 //! Workspace selection and path sources. The caller owns the arena for the plan.
 const std = @import("std");
 const m = @import("model.zig");
-const manifest = @import("manifest.zig");
+const manifest = @import("build_inputs.zig");
 const targets = @import("targets.zig");
 const toml = @import("toml.zig");
 const A = std.mem.Allocator;

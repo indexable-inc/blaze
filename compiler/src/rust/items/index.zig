@@ -5,6 +5,7 @@ const ids = @import("../ids.zig");
 const query = @import("query.zig");
 const Def = ids.Def;
 const SelfKey = query.SelfKey;
+const Shape = @import("../types/match.zig").Shape;
 const A = std.mem.Allocator;
 
 const Key = struct {
@@ -43,19 +44,41 @@ const Key = struct {
 
 const Range = struct { start: u32, len: u32 };
 
+/// Shapes stand beside the candidates in one column: a scan touches eight
+/// bytes for each one it refuses. They fill on first use, because asking for
+/// every header while indexing would run into cycles.
+const Shapes = []std.atomic.Value(u64);
+
+const Bucket = struct { defs: []const Def = &.{}, shapes: Shapes = &.{} };
+
 pub const ImplIterator = struct {
-    exact: []const Def,
-    blanket: []const Def = &.{},
+    now: Bucket,
+    later: Bucket = .{},
+    at: usize = 0,
+    /// Candidates whose known shape excludes this one are skipped.
+    want: Shape = .{},
 
     pub fn next(it: *ImplIterator) ?Def {
-        if (it.exact.len == 0) {
-            it.exact = it.blanket;
-            it.blanket = &.{};
+        while (true) {
+            for (it.now.defs[it.at..], it.now.shapes[it.at..], it.at + 1..) |d, *shape, after| {
+                if (it.want.excludes(.{ .lanes = shape.load(.monotonic) })) continue;
+                it.at = after;
+                return d;
+            }
+            if (it.later.defs.len == 0) {
+                it.at = it.now.defs.len;
+                return null;
+            }
+            it.now = it.later;
+            it.later = .{};
+            it.at = 0;
         }
-        if (it.exact.len == 0) return null;
-        const result = it.exact[0];
-        it.exact = it.exact[1..];
-        return result;
+    }
+
+    /// Record the shape of the candidate that `next` returned last.
+    pub fn learn(it: *ImplIterator, shape: Shape) void {
+        const slot = &it.now.shapes[it.at - 1];
+        if (slot.load(.monotonic) == 0) slot.store(shape.lanes, .monotonic);
     }
 };
 
@@ -63,6 +86,7 @@ pub const Index = struct {
     base: ?*const Index = null,
     ranges: std.AutoHashMapUnmanaged(Key, Range) = .empty,
     defs: []const Def = &.{},
+    shapes: Shapes = &.{},
     unplaced: std.ArrayList(Def) = .empty,
 
     pub fn build(self: *Index, q: anytype, defs: []const Def) query.Error!void {
@@ -110,22 +134,30 @@ pub const Index = struct {
         self.* = try b.finish();
     }
 
+    fn bucket(self: *const Index, k: Key) Bucket {
+        const range = self.ranges.get(k) orelse return if (self.base) |base| base.bucket(k) else .{};
+        return .{ .defs = self.defs[range.start..][0..range.len], .shapes = self.shapes[range.start..][0..range.len] };
+    }
+
     fn get(self: *const Index, k: Key) []const Def {
-        const range = self.ranges.get(k) orelse return if (self.base) |base| base.get(k) else &.{};
-        return self.defs[range.start..][0..range.len];
+        return self.bucket(k).defs;
     }
 
     pub fn implsOf(self: *const Index, tr: Def, k: SelfKey) ImplIterator {
-        if (k == .any) return .{ .exact = self.get(.all(tr)) };
-        return .{ .exact = self.get(.keyed(tr, k)), .blanket = self.get(.keyed(tr, .any)) };
+        if (k == .any) return .{ .now = self.bucket(.all(tr)) };
+        return .{ .now = self.bucket(.keyed(tr, k)), .later = self.bucket(.keyed(tr, .any)) };
     }
 
     pub fn blanketImpls(self: *const Index, tr: Def) ImplIterator {
-        return .{ .exact = self.get(.keyed(tr, .any)) };
+        return .{ .now = self.bucket(.keyed(tr, .any)) };
     }
 
     pub fn witnesses(self: *const Index, parent: Def, name: ids.Symbol) []const Def {
         return self.get(.witness(parent, name));
+    }
+
+    pub fn witnessImpls(self: *const Index, parent: Def, name: ids.Symbol) ImplIterator {
+        return .{ .now = self.bucket(.witness(parent, name)) };
     }
 
     pub fn inherentImpls(self: *const Index, k: SelfKey) []const Def {
@@ -192,6 +224,8 @@ const Builder = struct {
             }
         }
         b.index.defs = out;
+        b.index.shapes = try b.a.alloc(std.atomic.Value(u64), out.len);
+        @memset(b.index.shapes, .init(0));
         return b.index;
     }
 };

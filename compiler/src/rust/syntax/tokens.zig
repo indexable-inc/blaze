@@ -3,7 +3,7 @@
 //! (`$e:expr`, `$t:ty`) sit between `open_none` and `close_none`.
 const std = @import("std");
 const ids = @import("../ids.zig");
-const lexer = @import("../../front/lexer.zig");
+const lexer = @import("lexer.zig");
 
 // Preserve the lexer prefix for bulk conversion.
 pub const Tag = blk: {
