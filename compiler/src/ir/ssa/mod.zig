@@ -22,6 +22,7 @@ pub const Op = opcodes.Op;
 pub const Neon = opcodes.Neon;
 pub const VectorOp = opcodes.VectorOp;
 pub const SMULH = opcodes.SMULH;
+pub const COMPILER_ONLY = opcodes.COMPILER_ONLY;
 pub const SsaBuilder = @import("builder.zig").SsaBuilder;
 
 /// Flat columnar SSA instruction.

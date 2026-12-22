@@ -47,6 +47,8 @@ pub const Root = struct { name: S, scalar: tys.Prim, arity: ?usize = null };
 pub const Product = struct {
     roots: []const Root = &.{},
     test_mode: bool = false,
+    /// What the target declares, for a file compiled on its own.
+    cfg: []const @import("../names/cfg.zig").Value = &.{},
     entry: ssa.FnId = 0,
     module: ssa.Module = .{},
     chain: u32 = 0,
@@ -392,7 +394,12 @@ pub const Queue = struct {
         const q = self.q;
         if (q.kind(f.def) != .fn_ and q.kind(f.def) != .assoc_fn) return error.GapCallableShim;
         if (q.node(f.def) != .item_fn) return error.GapBodyOrigin;
-        if (has(q, f.def, "linkage")) return error.GapLinkage;
+        switch (adapters.linkage(q, f.def)) {
+            .external => {},
+            // A weak declaration is null where nothing defines it, which a call cannot say.
+            .weak => if (q.node(f.def).item_fn.body == .none) return error.GapLinkage,
+            .other => return error.GapLinkage,
+        }
         if (has(q, f.def, "export_name")) return error.GapExportName;
         const forward = self.dispatch.forwards.get(key);
         const foreign = forward == null and q.node(f.def).item_fn.body == .none;

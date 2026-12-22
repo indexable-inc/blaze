@@ -213,6 +213,7 @@ comptime {
     _ = @import("rust/tests/linear.zig");
     _ = @import("rust/tests/mono.zig");
     _ = @import("rust/tests/mono/callable.zig");
+    _ = @import("rust/tests/mono/dispatch.zig");
     _ = @import("rust/tests/mono/intrinsics.zig");
     _ = @import("rust/tests/mono/vectors.zig");
     _ = @import("rust/tests/programs.zig");

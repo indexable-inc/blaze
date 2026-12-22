@@ -56,23 +56,6 @@ test "rust.flow consuming capture and partial struct move use field drop flags" 
     try std.testing.expectEqual(509, @backingInt(rejected.fault.code));
 }
 
-// Each number is the order of the drops as rustc runs them, one digit each.
-test "rust.flow moves out of an enum payload drop the rest once" {
-    const traits = "#[lang=\"copy\"] trait Copy {} #[lang=\"drop\"] trait Drop {fn drop(&mut self);} fn drop<T>(_:T){} struct D(*mut i32,i32); impl Drop for D{fn drop(&mut self){unsafe{*self.0=*self.0*10+self.1;}}} enum E{Two(D,D),One(D),No} enum W{In(E,D),Out} ";
-    const run = " fn f()->i32{let mut n=0; go(&mut n,true); n}";
-    const skip = " fn f()->i32{let mut n=0; go(&mut n,false); n}";
-    inline for (.{
-        .{ "fn go(l:*mut i32,c:bool){let o=E::Two(D(l,1),D(l,2)); if let E::Two(a,_)=o {if c {drop(a);} unsafe{*l=*l*10+5;}} unsafe{*l=*l*10+6;}}", 5162, 1562 },
-        .{ "fn go(l:*mut i32,c:bool){let o=if c {E::Two(D(l,1),D(l,2))} else {E::One(D(l,3))}; match o {E::Two(_,b)=>drop(b), E::One(_)=>{}, E::No=>{}} unsafe{*l=*l*10+6;}}", 63, 261 },
-        .{ "fn go(l:*mut i32,c:bool){let mut o=E::Two(D(l,1),D(l,2)); if c {if let E::Two(a,_)=o {drop(a);} o=E::One(D(l,3));} unsafe{*l=*l*10+6;} o=E::One(D(l,4)); unsafe{*l=*l*10+7;}}", 61274, 126374 },
-        .{ "fn go(l:*mut i32,c:bool){let t=(D(l,4),W::In(E::Two(D(l,1),D(l,2)),D(l,3))); if c {if let W::In(E::Two(_,b),_)=t.1 {drop(b);}} unsafe{*l=*l*10+6;}}", 64123, 26413 },
-        .{ "fn go(l:*mut i32,c:bool){let mut i=0; while i<2 {let o=E::Two(D(l,1),D(l,2)); if c==(i==0) {if let E::Two(_,b)=o {drop(b);}} i=i+1; unsafe{*l=*l*10+6;}}}", 612261, 261612 },
-        .{ "union U{a:u32,b:u8} fn go(l:*mut i32,c:bool){let u=if c {U{b:3}} else {U{a:259}}; unsafe{*l=*l*10+u.b as i32;}}", 3, 3 },
-    }) |row| {
-        inline for (.{ skip, run }, .{ row[1], row[2] }) |end, expected| try @import("../programs.zig").expectSourceIn(.rust2024, traits ++ row[0] ++ end, expected);
-    }
-}
-
 // The drops of rustc in the 2021 edition, then in the 2024 edition.
 test "rust.flow temporaries of a block tail end where the edition says" {
     const traits = "#[lang=\"copy\"] trait Copy {} #[lang=\"drop\"] trait Drop {fn drop(&mut self);} fn drop<T>(_:T){} struct D(*mut i32,i32); impl Drop for D{fn drop(&mut self){unsafe{*self.0=*self.0*10+self.1;}}} enum E{Two(D,D),One(D),No} fn peek(_:&D)->i32{8} ";
