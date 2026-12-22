@@ -23,6 +23,38 @@ pub fn libraryUnit(units: []const graph.Unit, root: []const u8) !usize {
     return error.MissingLibraryTarget;
 }
 
+// Only unconditional outputs reviewed against the exact script bytes.
+// Scoring still reports a missing output. Compilation requires the host.
+const ScriptFacts = struct {
+    digest: [64]u8,
+    cfgs: []const Str,
+    forward: []const struct { input: Str, output: Str },
+
+    const reviewed = ScriptFacts{
+        .digest = "f5510c905e126f1de772d73c02cacb7a5ed0a485a22fb99f395593b16a9de8b2".*,
+        .cfgs = &.{"backtrace_in_libstd"},
+        .forward = &.{.{ .input = "CARGO_CFG_TARGET_ARCH", .output = "STD_ENV_ARCH" }},
+    };
+
+    fn apply(facts: ScriptFacts, a: A, unit: *Unit, script: Unit, source: Str) !void {
+        var hash: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(source, &hash, .{});
+        if (!std.mem.eql(u8, &std.fmt.bytesToHex(hash, .lower), &facts.digest)) return;
+        const Env = std.meta.Child(@TypeOf(unit.env));
+        var env: std.ArrayList(Env) = .empty;
+        try env.appendSlice(a, unit.env);
+        for (facts.forward) |f| {
+            for (script.run_env) |v| {
+                if (!std.mem.eql(u8, v.name, f.input)) continue;
+                try env.append(a, .{ .name = f.output, .value = v.value });
+                break;
+            } else return error.MissingBuildScriptInput;
+        }
+        unit.env = env.items;
+        unit.cfgs = try std.mem.concat(a, Str, &.{ unit.cfgs, facts.cfgs });
+    }
+};
+
 pub const Session = struct {
     a: A,
     symbols: *names.Symbols,
@@ -76,23 +108,10 @@ pub const Session = struct {
 
     pub fn sysroot(a: A, io: std.Io, base: Str, read: Read) !Plan {
         const aggregate = try std.fs.path.join(a, &.{ base, "sysroot" });
-        const units = try a.dupe(Unit, try Session.vendored(a, io, base, aggregate, read));
-        // The pinned sysroot forwards this target value unconditionally. Keep
-        // build outputs incomplete, even when we can supply this one input.
-        for (units) |*unit| {
-            const script = units[unit.build_script orelse continue];
-            const source = try read(a, script.root);
-            if (!std.mem.containsAtLeast(u8, source, 1,
-                \\"cargo:rustc-env=STD_ENV_ARCH={}", env::var("CARGO_CFG_TARGET_ARCH").unwrap());
-            )) continue;
-            for (script.run_env) |var_| {
-                if (!std.mem.eql(u8, var_.name, "CARGO_CFG_TARGET_ARCH")) continue;
-                const Env = std.meta.Child(@TypeOf(unit.env));
-                unit.env = try std.mem.concat(a, Env, &.{ unit.env, &.{.{ .name = "STD_ENV_ARCH", .value = var_.value }} });
-                break;
-            }
-        }
-        return Plan.init(a, units, try libraryUnit(units, aggregate));
+        const units = try Session.vendored(a, io, base, aggregate, read);
+        var plan = try Plan.init(a, units, try libraryUnit(units, aggregate));
+        plan.reviewed = ScriptFacts.reviewed;
+        return plan;
     }
 
     pub fn queries(s: *Session, lanes: u32) !Database {
@@ -117,6 +136,7 @@ pub const Session = struct {
         expansions: []const []const names.Proc = &.{},
         // The ladder goes on without a script's output, and reports that crate as blocked.
         scoring: bool = false,
+        reviewed: ?ScriptFacts = null,
 
         pub fn init(a: A, units: []const Unit, root: usize) !Plan {
             if (root >= units.len) return error.InvalidBuildOrder;
@@ -144,7 +164,14 @@ pub const Session = struct {
             if (u.build_script) |index| {
                 if (index >= p.cursor or p.units[index].target.kind != .build) return error.InvalidBuildOrder;
                 const output = if (index < p.scripts.len) p.scripts[index] else null;
-                if (output) |o| u = try o.apply(s.a, u) else if (!p.scoring) return error.MissingBuildScriptOutput;
+                if (output) |o| {
+                    u = try o.apply(s.a, u);
+                } else if (!p.scoring) {
+                    return error.MissingBuildScriptOutput;
+                } else if (p.reviewed) |facts| {
+                    const script = p.units[index];
+                    try facts.apply(s.a, &u, script, try read(s.a, script.root));
+                }
             }
             const a = s.a;
             var deps: std.ArrayList(names.Dependency) = .empty;
@@ -200,6 +227,20 @@ test "rust.session plans host macros, skips unrelated targets and shares item qu
     };
     var units = [_]Unit{ Fixture.unit("unrelated"), Fixture.unit("input"), Fixture.unit("host") };
     units[0].target.kind = .build;
+    const facts: ScriptFacts = .{
+        .digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".*,
+        .cfgs = &.{"enabled"},
+        .forward = &.{.{ .input = "X", .output = "Y" }},
+    };
+    var example = units[1];
+    try facts.apply(a, &example, units[0], "abcd");
+    try t.expectEqual(0, example.cfgs.len);
+    try t.expectError(error.MissingBuildScriptInput, facts.apply(a, &example, units[0], "abc"));
+    units[0].run_env = &.{.{ .name = "X", .value = "supplied" }};
+    try facts.apply(a, &example, units[0], "abc");
+    try t.expectEqualStrings("enabled", example.cfgs[0]);
+    try t.expectEqualStrings("Y", example.env[0].name);
+    try t.expectEqualStrings("supplied", example.env[0].value);
     units[1].build_script = 0;
     var partial = try Session.Plan.init(a, &units, 1);
     var measured = try Session.init(a, &.{});
