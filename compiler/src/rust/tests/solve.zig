@@ -324,6 +324,12 @@ test "rust.body inference learns from every goal that has one answer" {
         \\ enum Flow<B,C>{Stop(B),Go(C)} trait Try{type Output;} impl<B,C> Try for Flow<B,C>{type Output=C;} impl<B,C> Flow<B,C>{fn stop(self)->Option<B>{loop{}}}
         \\ trait Mark{} impl Mark for u8{} impl Mark for u16{} trait Pick<A>{} impl<B:Mark> Pick<Flow<B,u8>> for Vec<u8>{} impl<B:Mark> Pick<Vec<B>> for Vec<u16>{} fn pick<I:Iterator,A>(i:I)->A where Vec<I::Item>:Pick<A>{loop{}}
         \\ struct Wrap<B>(B); trait Name{type Id;} impl<B:Mark> Name for Wrap<B>{type Id=Flow<B,u8>;} trait Pair<A>{} impl<B> Pair<Flow<B,u8>> for Vec<Flow<B,u8>>{} impl Pair<u8> for Vec<u8>{} fn pair<W:Name,A>(w:W)->A where Vec<W::Id>:Pair<A>{loop{}} fn wrap<B>()->Wrap<B>{loop{}}
+        \\ trait Len:Iterator{} struct Own<T>(T); impl<T> Iterator for Own<T>{type Item=T;} impl<T> Len for Own<T>{}
+        \\ trait Put<A,I>{fn put(&self,i:I);} impl<T,I:Iterator<Item=T>> Put<T,I> for Vec<T>{default fn put(&self,i:I){}} impl<T,I:Len<Item=T>> Put<T,I> for Vec<T>{default fn put(&self,i:I){}} impl<T> Put<T,Own<T>> for Vec<T>{fn put(&self,i:Own<T>){}}
+        \\ fn put<T,A,I>(v:&Vec<T>,i:I) where Vec<T>:Put<A,I>{} fn empty<T>()->Vec<T>{loop{}}
+        \\ trait Any<A>{fn any(&self);} impl<T,A> Any<A> for Vec<T>{default fn any(&self){}} impl<T> Any<u8> for Vec<T>{fn any(&self){}} fn any<T,A>(v:Vec<T>) where Vec<T>:Any<A>{}
+        \\ trait Two<A>{fn two(&self);} impl<T> Two<u8> for Vec<T>{default fn two(&self){}} impl<T> Two<u16> for Vec<T>{default fn two(&self){}} fn two<T,A>(v:Vec<T>) where Vec<T>:Two<A>{}
+        \\ trait Tag{type A;type B;} impl<T> Tag for Vec<T>{default type A=u32;default type B=u32;} impl<T:Copy> Tag for Vec<T>{default type A=u16;} impl Tag for Vec<u8>{}
         \\ fn drive<I:Iterator,F:FnMut<(I::Item,),Output=R>,R:Try<Output=()>>(i:I,f:F)->R{loop{}}
     ;
     const sound = [_][]const u8{
@@ -342,6 +348,14 @@ test "rust.body inference learns from every goal that has one answer" {
         "fn f<T,E:From<T>>(i:T)->Res<(T,Option<T>),E>{run(same((dig,opt(dig))),i)} enum Res<T,E>{Ok(T),Err(E)} trait Parser<I>{type Output;type Error;} impl<I,O,E,F:FnMut<(I,),Output=Res<(I,O),E>>> Parser<I> for F{type Output=O;type Error=E;} impl<I,E,A:Parser<I,Error=E>,B:Parser<I,Error=E>> Parser<I> for (A,B){type Output=(A::Output,B::Output);type Error=E;} struct Opt<F>(F); impl<I,F:Parser<I>> Parser<I> for Opt<F>{type Output=Option<F::Output>;type Error=F::Error;} fn dig<T,E:From<T>>(_:T)->Res<(T,T),E>{loop{}} fn opt<I,F:Parser<I>>(f:F)->impl Parser<I,Output=Option<F::Output>,Error=F::Error>{Opt(f)} fn same<I,O,E,F:Parser<I,Output=O,Error=E>>(f:F)->impl Parser<I,Output=O,Error=E>{f} fn run<I,P:Parser<I>>(_:P,_:I)->Res<P::Output,P::Error>{loop{}}",
         // An impl's header names an alias of the parameter that the result decides.
         "fn f<A:Ar>(s:&[A::Item])->Small<A>{small(s)} trait Ar{type Item;} struct Small<A:Ar>(A); impl<A:Ar> From<&[A::Item]> for Small<A>{} fn small<T,A:Ar>(t:T)->Small<A> where Small<A>:From<T>{loop{}}",
+        // Impls that specialize one another agree on what the general one teaches.
+        "fn f<I:Iterator>(i:I)->Vec<I::Item>{let v=empty(); put(&v,i); v}",
+        "fn f<I:Len>(i:I)->Vec<I::Item>{let v=empty(); put(&v,i); v}",
+        "fn f<T>(i:Own<T>)->Vec<T>{let v=empty(); put(&v,i); v}",
+        "fn f(v:Vec<u8>){any::<u8,u8>(v)}",
+        // An item that the chosen impl leaves out comes from the nearest one that has it.
+        "fn f(a:<Vec<u8> as Tag>::A)->u16{a}",
+        "fn f(b:<Vec<u8> as Tag>::B)->u32{b}",
     };
     const broken = [_][]const u8{
         "fn f(b:Bytes)->Vec<Option<u8>>{b.map(|_| Some(true)).collect()}",
@@ -349,6 +363,10 @@ test "rust.body inference learns from every goal that has one answer" {
         "fn f(b:Bytes)->Vec<bool>{b.map(|x| x.into()).collect()}",
         "fn f(b:Bytes){b.map(|x| x.into()).collect::<Vec<_>>();}",
         "fn f(b:Bytes)->Option<u8>{drive(b,|x| Flow::Go(x)).stop()}",
+        // The finer impl alone says u8, and two impls without an order say two things.
+        "fn f(v:Vec<u8>){any(v)}",
+        "fn f(v:Vec<u8>){two(v)}",
+        "fn f(a:<Vec<u8> as Tag>::A)->u32{a}",
     };
     inline for (.{ sound, broken }, .{ false, true }) |cases, refused| for (cases) |source| {
         const text = try std.mem.concat(std.testing.allocator, u8, &.{ source, decl });

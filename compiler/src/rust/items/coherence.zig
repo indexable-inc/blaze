@@ -7,6 +7,7 @@ const ty = @import("../types/ty.zig");
 const types = @import("../types/mod.zig");
 const Def = ids.Def;
 const witness = @import("../types/witness.zig");
+const specialize = @import("../types/solve/specialize.zig");
 const Error = query.Error;
 
 const hasAttribute = @import("data.zig").hasAttribute;
@@ -103,17 +104,6 @@ pub fn propagate(q: anytype, d: Def, err: anyerror) Error {
     };
 }
 
-fn instantiate(q: anytype, d: Def, table: *types.infer.Table) !ty.Term {
-    const g = try q.generics(d);
-    const args = try table.a.alloc(ty.Arg, g.count());
-    defer table.a.free(args);
-    for (args, 0..) |*a, n| {
-        const sort = g.at(@intCast(n)).sort;
-        a.* = .of(sort, try table.fresh(sort, .general));
-    }
-    return table.ts.list(args);
-}
-
 /// Whether an impl that is missing now stays missing: neither an upstream nor
 /// a downstream crate may add it. `args` are resolved.
 fn knowable(q: anytype, ts: ty.Types, d: Def, tr: Def, args: ty.List) Error!bool {
@@ -195,7 +185,7 @@ fn overlaps(q: anytype, first: Def, second: Def) anyerror!bool {
     var heads: [2]ty.Term = undefined;
     for (defs, 0..) |d, n| {
         const i = try q.impl(d);
-        substitutions[n] = try instantiate(q, d, &table);
+        substitutions[n] = try specialize.fresh(q, d, &table);
         const head = if (i.trait) |tr| tr.args else i.self;
         heads[n] = try types.fold.subst(ts, head, substitutions[n]);
     }
@@ -323,57 +313,8 @@ pub fn coherence(q: anytype, d: Def) Error!void {
     }
 }
 
-// Keep the child parameters rigid. Proving overlap with both sides fresh
-// only shows that the intersection is nonempty.
 fn specializes(q: anytype, child: Def, parent: Def) !bool {
-    const concrete = (try q.impl(child)).trait.?;
-    const general = (try q.impl(parent)).trait.?;
-    if (concrete.polarity != .positive or general.polarity != .positive) return false;
-    if (!q.types.flags(general.args).has_param) return false;
-    if (q.types.flags(general.args).has_alias or q.types.flags(concrete.args).has_alias) return false;
-    return try implies(q, child, parent) == .yes and try implies(q, parent, child) == .no;
-}
-
-const Implication = enum { yes, no, unknown };
-
-fn implies(q: anytype, child: Def, parent: Def) !Implication {
-    const concrete = (try q.impl(child)).trait.?;
-    const general = (try q.impl(parent)).trait.?;
-    var local: ty.Types.Local = undefined;
-    const a = q.query_scratch orelse q.types.allocator();
-    try local.init(a);
-    defer local.deinit();
-    const ts: ty.Types = .{ .global = q.types.global, .local = &local };
-    var table: types.infer.Table = .init(a, ts);
-    defer table.deinit();
-    const vars = try instantiate(q, parent, &table);
-    const pattern = try types.fold.subst(ts, general.args, vars);
-    if (!try types.relate.eq(&table, pattern, concrete.args)) {
-        if (ts.flags(pattern).has_region or ts.flags(concrete.args).has_region) {
-            if (try types.relate.eq(&table, try types.fold.eraseFree(ts, pattern), try types.fold.eraseFree(ts, concrete.args))) return .unknown;
-        }
-        return .no;
-    }
-    const args = try table.resolve(vars);
-    if (ts.flags(args).has_infer) return .unknown;
-    const facts = try q.predicates(child);
-    const env = try a.alloc(ty.Arg, facts.len);
-    defer a.free(env);
-    for (env, facts) |*arg, p| arg.* = .of(.ty, p);
-    var cache: types.solve.Cache = .{};
-    var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, &cache, try ts.list(env));
-    for (try q.predicates(parent)) |bound| {
-        const goal = try types.fold.subst(ts, bound, args);
-        switch (ts.tag(goal)) {
-            .outlives_region, .outlives_ty => if (std.mem.indexOfScalar(ty.Term, facts, goal) == null) return .unknown,
-            else => switch ((try solver.prove(goal)).status) {
-                .yes => {},
-                .no => return .no,
-                .ambiguous, .overflow => return .unknown,
-            },
-        }
-    }
-    return .yes;
+    return try specialize.order(q.query_scratch orelse q.types.allocator(), q.types.global, q, child, parent) == .yes;
 }
 
 fn overrides(q: anytype, child: *const query.Impl, parent: Def, general: *const query.Impl) Error!void {

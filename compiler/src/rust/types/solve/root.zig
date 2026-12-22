@@ -14,6 +14,7 @@ const outlives = @import("../outlives.zig");
 const eq = relate.eq;
 const bounds = @import("bounds.zig");
 const builtin = @import("builtin.zig");
+const specialize = @import("specialize.zig");
 pub const constItem = builtin.constItem;
 const integer = @import("integer.zig");
 const Term = ty.Term;
@@ -68,8 +69,29 @@ const Variance = struct {
         slot.bits = bits;
     }
 };
+/// Whether one impl specializes another, by the pair.
+const Orders = struct {
+    const Slot = struct { busy: std.atomic.Value(bool) = .init(false), finer: bool = false, key: u64 = std.math.maxInt(u64) };
+    slots: [256]Slot = @splat(.{}),
+    fn take(o: *Orders, key: u64) ?*Slot {
+        const slot = &o.slots[(key *% 0x9e3779b97f4a7c15) >> 56];
+        return if (slot.busy.cmpxchgStrong(false, true, .acquire, .monotonic) == null) slot else null;
+    }
+    fn get(o: *Orders, key: u64) ?bool {
+        const slot = o.take(key) orelse return null;
+        defer slot.busy.store(false, .release);
+        return if (slot.key == key) slot.finer else null;
+    }
+    fn put(o: *Orders, key: u64, finer: bool) void {
+        const slot = o.take(key) orelse return;
+        defer slot.busy.store(false, .release);
+        slot.key = key;
+        slot.finer = finer;
+    }
+};
 pub const Cache = struct {
     variance: Variance = .{},
+    orders: Orders = .{},
     normalizations: if (@import("builtin").is_test) std.atomic.Value(usize) else void = if (@import("builtin").is_test) .init(0) else {},
     forms: [1024]Normal = @splat(.{}),
     evaluations: if (@import("builtin").is_test) std.atomic.Value(usize) else void = if (@import("builtin").is_test) .init(0) else {},
@@ -165,6 +187,8 @@ pub fn Solver(comptime Q: type) type {
         regional: bool = false,
         /// Set by `evaluate` as it returns: this goal's own step ignored no lifetime.
         uniform: bool = false,
+        /// This solver compares two impls, so it must not ask which of two is the finer one.
+        ordering: bool = false,
         pub fn init(q: Q, table: *infer.Table, cache: *Cache, env: Term) Self {
             return .{ .ts = table.ts, .q = q, .table = table, .cache = cache, .env = env };
         }
@@ -845,7 +869,13 @@ pub fn Solver(comptime Q: type) type {
                     .overflow => return null,
                     .yes, .ambiguous => {},
                 }
-                if (only != null or header.polarity != .positive) return null;
+                if (header.polarity != .positive) return null;
+                if (only) |old| {
+                    // What a finer impl covers, the general one covers too, so its header and
+                    // conditions hold whichever is chosen in the end.
+                    if (try s.finer(id, old)) continue;
+                    if (!try s.finer(old, id)) return null;
+                }
                 only = id;
             }
             const id = only orelse return null;
@@ -893,7 +923,11 @@ pub fn Solver(comptime Q: type) type {
                     .ambiguous => return error.AmbiguousImpl,
                     .overflow => return error.SolverOverflow,
                 }
-                if (found != null) return error.AmbiguousImpl;
+                if (parent) |old| {
+                    // The nearest one that has the item.
+                    if (try s.finer(old, id)) continue;
+                    if (!try s.finer(id, old)) return error.AmbiguousImpl;
+                }
                 found = .{ .def = member, .args = a.args };
                 parent = id;
             }
@@ -902,6 +936,25 @@ pub fn Solver(comptime Q: type) type {
                 f.args = (try s.apply(parent.?, args, .not)).args;
             };
             return found;
+        }
+        /// Whether `child` specializes `parent`, as the impls declare it.
+        fn finer(s: *Self, child: Def, parent: Def) anyerror!bool {
+            if (comptime !@hasField(@TypeOf(s.q.*), "db")) return false;
+            if (s.ordering or !(try s.q.impl(parent)).has_defaults) return false;
+            const key = @as(u64, child.raw()) << 32 | parent.raw();
+            if (s.cache.orders.get(key)) |known| return known;
+            const answer = try specialize.order(s.table.a, s.ts.global, s.q, child, parent);
+            if (answer != .unknown) s.cache.orders.put(key, answer == .yes);
+            return answer == .yes;
+        }
+        /// What `args` become where the impl applies, whatever its variables are called.
+        fn taught(s: *Self, id: Def, args: Term, constness: ty.Constness) anyerror!Term {
+            const probe = s.table.snapshot();
+            defer s.table.rollback(probe);
+            _ = try s.apply(id, args, constness);
+            var names: Canonical = .{ .ts = s.ts };
+            defer names.ids.deinit(s.ts.allocator());
+            return names.visit(try s.table.resolve(args));
         }
         fn choose(s: *Self, tr: Def, args: Term, neg: bool, constness: ty.Constness, out: *?Instance, refused: *?Result) anyerror!?Result {
             const self = s.ts.items(args)[0].term();
@@ -935,6 +988,7 @@ pub fn Solver(comptime Q: type) type {
             // Shapes are of headers as written, for T and not for `T via W`.
             if (s.ts.tag(self) != .via) it.want = .of(s.table, args);
             var best: ?Instance = null;
+            var widest: Def = .none;
             var indebted = false;
             var uncertain = false;
             const reads = s.closure_reads;
@@ -969,19 +1023,26 @@ pub fn Solver(comptime Q: type) type {
                 };
                 if ((header.polarity == .negative) != neg) return if (args.isLocal()) ambiguous else no(try s.traitGoal(tr, args));
                 if (best) |old| {
-                    const prev = try s.q.impl(old.def);
-                    if (args.isLocal()) return ambiguous;
-                    if (prev.has_defaults == imp.has_defaults) {
-                        if (!(try s.q.trait(tr)).flags.marker) return ambiguous;
+                    // Two impls that fit known arguments overlap, which only a specialization may.
+                    const split = !args.isLocal() and (try s.q.impl(old.def)).has_defaults != imp.has_defaults;
+                    if (if (split) imp.has_defaults else try s.finer(old.def, id)) {
+                        if (try s.finer(widest, id)) widest = id;
                         continue;
                     }
-                    if (imp.has_defaults) continue;
-                }
+                    if (!split and !try s.finer(id, old.def)) {
+                        if (args.isLocal() or !(try s.q.trait(tr)).flags.marker) return ambiguous;
+                        continue;
+                    }
+                } else widest = id;
                 best = .{ .def = id, .args = a.args };
                 indebted = s.table.owed.items.len != probe.owed;
             }
             if (uncertain) return ambiguous;
             var inst = best orelse return null;
+            // The finer impl may teach the goal only what the general one does: more would be a guess.
+            if (args.isLocal() and widest != inst.def) {
+                if (try s.taught(widest, args, constness) != try s.taught(inst.def, args, constness)) return ambiguous;
+            }
             // Every trial was undone, and with it what one taught about a closure's signature.
             if (indebted or reads != s.closure_reads or args.isLocal() or inst.args.isLocal() or s.env.isLocal()) {
                 const a = try s.apply(inst.def, args, constness);
