@@ -89,7 +89,7 @@ const Index = struct {
 
 // Keep both binders closed until a matching goal is probed. Parent
 // regions follow the supertrait's own regions in the combined binder.
-fn implied(ts: ty.Types, parent: @FieldType(ty.Kind, "is_trait"), sup: Term) !Term {
+pub fn implied(ts: ty.Types, parent: @FieldType(ty.Kind, "is_trait"), sup: Term) !Term {
     if (parent.regions == 0) return fold.subst(ts, sup, parent.args);
     var k = ts.get(sup);
     switch (k) {
