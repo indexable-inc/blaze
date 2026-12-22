@@ -114,7 +114,7 @@ pub fn lowerWith(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body, op
             .return_ => try entry.finish(&c),
             .goto => |target| try b.jump(try c.blockId(target)),
             .switch_int => |sw| {
-                const n = if (wide(sw.ty)) try c.pair(sw.value) else Pair{ .lo = try c.operand(sw.value), .hi = ssa.NONE };
+                const n = if (wide(c.ts, sw.ty)) try c.pair(sw.value) else Pair{ .lo = try c.operand(sw.value), .hi = ssa.NONE };
                 const mask = if (n.hi == ssa.NONE) (try Integer.of(ts, sw.ty)).mask() else std.math.maxInt(u64);
                 const targets = try range(graph.Target, body.targets, sw.targets);
                 const names: ?enums.Enum = if (sw.names == .variants) try enums.get(c.records, (try c.slot(try enums.subject(body, block, sw.value))).t) else null;
@@ -168,10 +168,11 @@ pub fn range(comptime T: type, items: []const T, r: graph.Range) ![]const T {
 }
 
 /// Two whole words that together are one value.
-pub fn wide(t: ty.Ty) bool {
-    return t == ty.Ty.prim(.f128) or wideInteger(t);
+pub fn wide(ts: ty.Types, t: ty.Ty) bool {
+    return ts.bare(t) == ty.Ty.prim(.f128) or wideInteger(ts, t);
 }
-pub fn wideInteger(t: ty.Ty) bool {
+pub fn wideInteger(ts: ty.Types, whole: ty.Ty) bool {
+    const t = ts.bare(whole);
     return t == ty.Ty.prim(.u128) or t == ty.Ty.prim(.i128);
 }
 const limbs = @import("wide.zig");
@@ -253,7 +254,7 @@ pub const Context = struct {
     }
 
     pub fn pair(c: *Context, op: graph.Operand) !Pair {
-        if (!wide(try c.operandType(op))) return error.ExpectedWide;
+        if (!wide(c.ts, try c.operandType(op))) return error.ExpectedWide;
         switch (op) {
             .copy, .move => |p| {
                 const src = try c.slot(p);
@@ -300,7 +301,7 @@ pub const Context = struct {
             const x = r.checked;
             const lhs = try c.operandType(x.lhs);
             if (fields[0].term() != lhs) return error.InvalidCheckedType;
-            if (wide(lhs)) return limbs.checked(c, dest, x, lhs == ty.Ty.prim(.i128));
+            if (wide(c.ts, lhs)) return limbs.checked(c, dest, x, lhs == ty.Ty.prim(.i128));
             const t = try c.integer(x.lhs);
             const a = try c.operand(x.lhs);
             const y = try c.operand(x.rhs);
@@ -322,7 +323,7 @@ pub const Context = struct {
             return error.GapUnitValue;
         }
         if (try soft.assign(c, dest, r)) return;
-        if (wide(dest.t)) {
+        if (wide(c.ts, dest.t)) {
             return dest.writePair(c, try limbs.value(c, r, dest.t == ty.Ty.prim(.i128)));
         }
         if (slices.fat(c.ts, c.records, dest.t)) return slices.assign(c, dest, r);
@@ -333,8 +334,8 @@ pub const Context = struct {
             .use => |v| try c.operand(v),
             inline .binary, .unchecked => |x| blk: {
                 const left = try c.operandType(x.lhs);
-                if (wide(left)) break :blk try limbs.compare(b, x.op, try c.pair(x.lhs), try c.pair(x.rhs), left == ty.Ty.prim(.i128));
-                const rhs = if ((x.op == .shl or x.op == .shr) and wide(try c.operandType(x.rhs))) (try c.pair(x.rhs)).lo else try c.operand(x.rhs);
+                if (wide(c.ts, left)) break :blk try limbs.compare(b, x.op, try c.pair(x.lhs), try c.pair(x.rhs), left == ty.Ty.prim(.i128));
+                const rhs = if ((x.op == .shl or x.op == .shr) and wide(c.ts, try c.operandType(x.rhs))) (try c.pair(x.rhs)).lo else try c.operand(x.rhs);
                 break :blk try binary(b, try c.integer(x.lhs), x.op, try c.operand(x.lhs), rhs);
             },
             .checked => return error.InvalidCheckedType,
@@ -349,7 +350,7 @@ pub const Context = struct {
                     break :blk try t.narrow(b, try floats.bits(b, try c.operand(x.value), .u64));
                 }
                 if (x.kind != .int_to_int) return error.GapCast;
-                if (wide(try c.operandType(x.value))) break :blk try t.narrow(b, (try c.pair(x.value)).lo);
+                if (wide(c.ts, try c.operandType(x.value))) break :blk try t.narrow(b, (try c.pair(x.value)).lo);
                 const from = try c.integer(x.value);
                 break :blk try t.narrow(b, try from.extend(b, try c.operand(x.value)));
             },
