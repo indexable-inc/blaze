@@ -167,7 +167,7 @@ pub fn wide(t: ty.Ty) bool {
     return t == ty.Ty.prim(.u128) or t == ty.Ty.prim(.i128);
 }
 const limbs = @import("wide.zig");
-const Pair = limbs.Pair;
+pub const Pair = limbs.Pair;
 pub const Context = struct {
     ts: ty.Types,
     body: *const graph.Body,

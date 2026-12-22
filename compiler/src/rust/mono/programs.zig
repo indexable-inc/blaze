@@ -91,6 +91,95 @@ pub const all = [_]Program{
     \\    ((h ^ h >> 8 ^ h >> 16) & 255) as i32
     \\}
     },
+    .{ .name = "caller_generic", .body =
+    \\use core::panic::Location;
+    \\#[track_caller] fn item(x: u32) -> u32 { let l = Location::caller(); x ^ l.line().wrapping_mul(31) ^ l.column() }
+    \\struct S(u32);
+    \\impl From<u32> for S { #[track_caller] fn from(x: u32) -> S { S(item2(x)) } }
+    \\#[track_caller] fn item2(x: u32) -> u32 { item(x) }
+    \\fn once<F: FnOnce(u32) -> u32>(f: F) -> u32 { f(9) }
+    \\fn many<F: FnMut(u32) -> u32>(mut f: F) -> u32 { f(9) ^ f(4) << 3 }
+    \\fn by<F: Fn(u32) -> u32>(f: &F) -> u32 { f(9) ^ f(2) << 5 }
+    \\fn run() -> i32 {
+    \\    let mut h = once(item);
+    \\    h = h.wrapping_mul(7) ^ many(item);
+    \\    h = h.wrapping_mul(7) ^ by(&item);
+    \\    h = h.wrapping_mul(7) ^ once(item as fn(u32) -> u32);
+    \\    h = h.wrapping_mul(7) ^ match Some(9u32).map(item) { Some(x) => x, None => 0 };
+    \\    let s: Option<S> = Some(8u32).map(S::from);
+    \\    h = h.wrapping_mul(7) ^ match s { Some(S(x)) => x, None => 0 };
+    \\    ((h ^ h >> 8 ^ h >> 16) & 255) as i32
+    \\}
+    },
+    .{ .name = "callable", .body =
+    \\fn item(x: u32) -> u32 { x ^ 5 }
+    \\fn two(x: u32, y: u64) -> u64 { x as u64 ^ y << 3 }
+    \\fn seven() -> u32 { 7 }
+    \\fn wide(x: u128, y: u8) -> u128 { x ^ (y as u128) << 90 }
+    \\struct W(u32);
+    \\struct Bump<'a>(&'a mut u32, u32);
+    \\impl Drop for Bump<'_> { fn drop(&mut self) { *self.0 = *self.0 * 3 + self.1; } }
+    \\fn once<F: FnOnce(u32) -> u32>(f: F) -> u32 { f(9) }
+    \\fn many<F: FnMut(u32) -> u32>(mut f: F) -> u32 { f(9) ^ f(4) << 3 }
+    \\fn by<F: Fn(u32) -> u32>(f: F) -> u32 { f(9) ^ f(2) << 5 }
+    \\fn by2<F: Fn(u32, u64) -> u64>(f: F) -> u64 { f(9, 70) }
+    \\fn zero<F: Fn() -> u32>(f: &F) -> u32 { f() }
+    \\fn big<F: Fn(u128, u8) -> u128>(f: F) -> u128 { f(1 << 91 | 5, 3) }
+    \\fn object(d: &dyn Fn(u32) -> u32) -> u32 { d(8) ^ by(d) << 2 }
+    \\fn run() -> i32 {
+    \\    let mut h = by(item);
+    \\    let mut mix = |x: u32| h = h.wrapping_mul(31) ^ x;
+    \\    mix(many(item)); mix(by2(two) as u32); mix(zero(&seven)); mix(by(&item)); mix(once(&item));
+    \\    let p = item as fn(u32) -> u32;
+    \\    mix(once(p)); mix(by(p)); mix(by(&p)); mix(by2(two as fn(u32, u64) -> u64) as u32);
+    \\    let k = 6u32;
+    \\    let c = |x: u32| x ^ k;
+    \\    mix(by(&c)); mix(once(&c)); mix(many(c)); mix(object(&c)); mix(object(&item)); mix(object(&p));
+    \\    let d: &dyn Fn(u32) -> u32 = &item;
+    \\    mix(d(3));
+    \\    let mut n = 3u32;
+    \\    let mut add = |x: u32| { n = n.wrapping_add(x); n };
+    \\    mix(many(&mut add));
+    \\    let e: &mut dyn FnMut(u32) -> u32 = &mut add;
+    \\    mix(e(4)); mix(many(&mut *e));
+    \\    mix(n);
+    \\    let mut dropped = 1u32;
+    \\    { let b = Bump(&mut dropped, 5); mix(once(move |x| x ^ b.1)); }
+    \\    { let b = Bump(&mut dropped, 9); let f = move |x: u32| x ^ b.1; mix(object(&f)); }
+    \\    mix(dropped);
+    \\    mix(match Some(9u32).map(W) { Some(x) => x.0, None => 0 });
+    \\    let v = big(wide);
+    \\    mix((v >> 90) as u32 ^ v as u32);
+    \\    ((h ^ h >> 8 ^ h >> 16) & 255) as i32
+    \\}
+    },
+    .{ .name = "variadic", .body =
+    \\use core::ffi::{c_char, c_double, c_int};
+    \\unsafe extern "C" {
+    \\    fn snprintf(b: *mut c_char, n: usize, f: *const c_char, ...) -> c_int;
+    \\    fn sscanf(b: *const c_char, f: *const c_char, ...) -> c_int;
+    \\    fn strcmp(a: *const c_char, b: *const c_char) -> c_int;
+    \\    fn abs(x: c_int) -> c_int;
+    \\}
+    \\type Print = unsafe extern "C" fn(*mut c_char, usize, *const c_char, ...) -> c_int;
+    \\fn text<const N: usize>(b: &'static [u8; N]) -> *const c_char { b as *const [u8; N] as *const c_char }
+    \\fn run() -> i32 {
+    \\    let mut a = [0u8; 64];
+    \\    let to: *mut c_char = a.as_mut_ptr().cast();
+    \\    let print: Print = snprintf;
+    \\    let magnitude: unsafe extern "C" fn(c_int) -> c_int = abs;
+    \\    let half: c_double = 0.5;
+    \\    let (mut x, mut y) = (0i32, 0f64);
+    \\    unsafe {
+    \\        let n = snprintf(to, 64, text(b"%d %s %.3f %lld %d %d %d %d %.1f\0"), -5, text(b"ab\0"), 2.5, 1i64 << 40, 1, 2, 3, 4, 9.5);
+    \\        let first = strcmp(to, text(b"-5 ab 2.500 1099511627776 1 2 3 4 9.5\0")) == 0;
+    \\        let m = print(to, 64, text(b"%x-%.1f\0"), 77u32, half);
+    \\        let second = strcmp(to, text(b"4d-0.5\0")) == 0;
+    \\        let read = sscanf(to, text(b"%x-%lf\0"), &mut x, &mut y);
+    \\        (n ^ m << 1 ^ (first as i32) << 5 ^ (second as i32) << 6 ^ magnitude(-x) ^ read << 3 ^ ((y == 0.5) as i32) << 7) & 255
+    \\    }
+    \\}
+    },
     .{ .name = "bits", .body =
     \\macro_rules! mix { ($h:ident: $($t:ty),*) => { $({
     \\    let mut x = 1 as $t;

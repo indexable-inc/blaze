@@ -457,13 +457,12 @@ pub fn deferProjections(c: anytype, at: Expr, term: T) !T {
 /// The last `hidden` parameters come from the scope of the call.
 fn arguments(c: anytype, e: Expr, args: hir.Range(Expr), sig: T, receiver: bool, hidden: u32, expected: ?T) anyerror!T {
     const s = c.ts.get(try deferProjections(c, e, sig)).sig;
-    if (s.flags.variadic) return error.VariadicArguments;
     const all = c.ts.items(s.tys);
     if (all.len == 0) return error.EmptySignature;
     const out = all[all.len - 1].term();
-    if (all.len - 1 != @as(usize, args.len) + @as(usize, @intFromBool(receiver)) + hidden)
-        return c.fault(e, .argument_count, .err, .err);
     const inputs = all[@intFromBool(receiver) .. all.len - 1 - hidden];
+    if (if (s.flags.variadic) args.len < inputs.len else args.len != inputs.len)
+        return c.fault(e, if (s.flags.variadic) .variadic_argument_count else .argument_count, .err, .err);
     // The expected result only suggests argument types: the result itself
     // can still coerce, as `Box::new(f)` does for `Box<dyn Fn()>`.
     const hints = try c.a.alloc(T, inputs.len);
@@ -475,7 +474,8 @@ fn arguments(c: anytype, e: Expr, args: hir.Range(Expr), sig: T, receiver: bool,
             hint.* = try c.table.resolve(hint.*);
         };
     };
-    const values = c.b.list(args);
+    const passed = c.b.list(args);
+    const values = passed[0..inputs.len];
     var has_closures = false;
     for (values, inputs, hints) |a, param, hint| {
         if (comptime @hasField(@TypeOf(c.b.*), "exprs")) {
@@ -491,6 +491,18 @@ fn arguments(c: anytype, e: Expr, args: hir.Range(Expr), sig: T, receiver: bool,
         for (values, inputs, hints) |a, param, hint| if (c.b.exprs[@backingInt(a)] == .closure) {
             try argument(c, a, param.term(), hint);
         };
+    }
+    for (passed[inputs.len..]) |a| {
+        const t = try known(c, try c.expr(a, null));
+        const promoted = switch (c.ts.get(t)) {
+            .prim => |p| switch (p) {
+                .f16, .f32, .i8, .i16, .u8, .u16, .bool => false,
+                else => true,
+            },
+            .fn_def => false,
+            else => true,
+        };
+        if (!promoted) return c.fault(a, .unpromoted_variadic, t, .err);
     }
     try given.fill(c, e, all[all.len - 1 - hidden .. all.len - 1]);
     return out;

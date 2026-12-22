@@ -88,10 +88,14 @@ pub fn place(s: anytype, e: h.Expr, steps: []const typed.Adjust) anyerror!g.Plac
     return p;
 }
 pub fn apply(s: anytype, e: h.Expr, d: g.Place, steps: []const typed.Adjust) anyerror!void {
+    return applyTo(s, e, try initial(s, e), d, steps);
+}
+/// `from` holds the value of `e` before its adjustments.
+fn applyTo(s: anytype, e: h.Expr, from: g.Place, d: g.Place, steps: []const typed.Adjust) anyerror!void {
     const i = @backingInt(e);
     const o = s.h.expr_origins[i];
     var t = s.t.expr_ty[i];
-    var p = try initial(s, e);
+    var p = from;
     for (steps, 0..) |adj, j| {
         if (adj.kind == .deref) {
             p = try dereference(s, p, t, adj, o);
@@ -180,15 +184,19 @@ pub fn initializer(s: anytype, pat: h.Pat, e: h.Expr, mark: *usize) anyerror!g.O
         return s.read(s.result(e), p);
     }
     if (s.h.pats[j] != .bind) return @import("pattern.zig").scrutinee(s, e);
-    if (s.h.exprs[i] == .borrow and s.t.adjust_at[i] == s.t.adjust_at[i + 1]) {
+    if (s.h.exprs[i] == .borrow) {
         const b = s.h.exprs[i].borrow;
         if (static(s, b.value) == null and !Promotions.eligible(s, b)) {
             const p = try borrowed(s, b.value);
             if (s.active.items.len > mark.* and s.active.items[mark.*] == p.local) mark.* += 1;
             const o = s.h.expr_origins[i];
-            const d = try s.temp(s.result(e), o);
+            const d = try s.temp(s.t.expr_ty[i], o);
             try borrow(s, b, p, d, o);
-            return s.read(s.result(e), d);
+            const steps = s.t.adjusts[s.t.adjust_at[i]..s.t.adjust_at[i + 1]];
+            if (steps.len == 0) return s.read(s.result(e), d);
+            const adjusted = try s.temp(s.result(e), o);
+            try applyTo(s, e, d, adjusted, steps);
+            return s.read(s.result(e), adjusted);
         }
     }
     return s.operand(e);
