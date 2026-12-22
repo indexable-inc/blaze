@@ -14,7 +14,7 @@ const Error = A.Error || error{
     PatternProduct,
 };
 
-const Span = struct {
+pub const Span = struct {
     lo: i130,
     end: i130,
 };
@@ -62,7 +62,7 @@ fn endpoint(b: *const hir.Body, e: hir.Expr) Error!i130 {
     return literal(b, e);
 }
 
-fn irrefutable(b: *const hir.Body, p: hir.Pat, depth: u32) Error!bool {
+pub fn irrefutable(b: *const hir.Body, p: hir.Pat, depth: u32) Error!bool {
     if (depth > 256) return error.PatternDepth;
     switch (b.pats[@backingInt(p)]) {
         .wild, .rest => return true,
@@ -77,7 +77,7 @@ fn irrefutable(b: *const hir.Body, p: hir.Pat, depth: u32) Error!bool {
     }
 }
 
-const Matrix = struct {
+pub const Matrix = struct {
     a: A,
     b: *const hir.Body,
     bounds: ?Span,
@@ -207,114 +207,7 @@ pub fn run(a: A, ts: ty.Types, b: *const hir.Body, t: *const typed.Typed, q: any
     return null;
 }
 
-test "rust.body coverage partitions scalar endpoints and nested enum payloads" {
-    const t = std.testing;
-    const global = try t.allocator.create(ty.Global);
-    defer t.allocator.destroy(global);
-    try global.init(t.allocator);
-    defer global.deinit();
-    const ts: ty.Types = .{ .global = global };
-    const z: hir.Expr = @fromBackingInt(0);
-    const mid: hir.Expr = @fromBackingInt(1);
-    const last: hir.Expr = @fromBackingInt(2);
-    const path: hir.Path = .{ .base = .{ .res = .{ .def = .none } }, .args = &.{}, .rest = &.{} };
-    const b: hir.Body = .{
-        .owner = .none,
-        .exprs = &.{
-            .{ .lit = .{ .byte = 0 } },
-            .{ .lit = .{ .byte = 128 } },
-            .{ .lit = .{ .byte = 255 } },
-            .{ .lit = .{ .bool = true } },
-            .{ .lit = .{ .bool = false } },
-        },
-        .pats = &.{
-            .{ .range = .{ .start = .of(z), .end = .of(mid), .closed = false } },
-            .{ .range = .{ .start = .of(mid), .end = .of(last), .closed = true } },
-            .{ .value = mid },
-            .wild,
-            .{ .value = @fromBackingInt(3) },
-            .{ .value = @fromBackingInt(4) },
-            .{ .or_ = .{ .len = 2 } },
-            .{ .tuple_struct = .{ .path = &path, .elems = .{ .len = 1 } } },
-            .{ .tuple_struct = .{ .path = &path, .elems = .{ .start = 1, .len = 1 } } },
-            .{ .path = &path },
-        },
-        .expr_origins = &.{},
-        .pat_origins = &.{},
-        .ty_nodes = &.{},
-        .locals = &.{},
-        .arms = &.{},
-        .stmts = &.{},
-        .field_inits = &.{},
-        .field_pats = &.{},
-        .extra = &.{ 4, 5 },
-        .params = &.{},
-        .value = z,
-    };
-    const Case = struct {
-        ty_: ty.Ty,
-        indices: [3]u32,
-        guard_second: bool = false,
-        exhaustive: bool,
-        useful: [3]bool,
-    };
-    for ([_]Case{
-        .{ .ty_ = .prim(.u8), .indices = .{ 0, 1, 2 }, .exhaustive = true, .useful = .{ true, true, false } },
-        .{ .ty_ = .prim(.u8), .indices = .{ 0, 1, 2 }, .guard_second = true, .exhaustive = false, .useful = .{ true, true, true } },
-        .{ .ty_ = .prim(.u8), .indices = .{ 2, 1, 3 }, .exhaustive = true, .useful = .{ true, true, true } },
-        .{ .ty_ = .bool, .indices = .{ 4, 5, 3 }, .exhaustive = true, .useful = .{ true, true, false } },
-        .{ .ty_ = .bool, .indices = .{ 6, 5, 4 }, .exhaustive = true, .useful = .{ true, false, false } },
-        .{ .ty_ = .bool, .indices = .{ 5, 6, 5 }, .guard_second = true, .exhaustive = false, .useful = .{ true, true, false } },
-    }) |case| {
-        var arms: [3]hir.Arm = undefined;
-        var useful: [3]bool = undefined;
-        for (&arms, case.indices, 0..) |*arm, p, i| arm.* = .{
-            .pat = @fromBackingInt(p),
-            .body = z,
-            .guard = if (i == 1 and case.guard_second) .of(z) else .none,
-        };
-        try t.expectEqual(case.exhaustive, try analyze(t.allocator, ts, &b, case.ty_, &arms, &useful));
-        try t.expectEqualSlices(bool, &case.useful, &useful);
-    }
-    const Def = @import("../../ids.zig").Def;
-    const Adt = @import("../../items/query.zig").Adt;
-    var q = struct {
-        fn adt(_: *@This(), _: Def) !*const Adt {
-            return &.{ .kind = .enum_, .repr = .{}, .variants = &.{
-                .{ .def = .none, .constructor = .none, .shape = .tuple, .fields = &.{.none}, .discriminant = .previous_plus_one },
-                .{ .def = .none, .constructor = .none, .shape = .unit, .fields = &.{}, .discriminant = .previous_plus_one },
-            } };
-        }
-        pub fn name(_: *@This(), _: Def) @import("../../ids.zig").Symbol {
-            return .empty;
-        }
-    }{};
-    const e = try ts.make(.{ .adt = .{ .def = .none, .args = .no_args } });
-    const checked: typed.Typed = .{
-        .pat_ty = &.{ .err, .err, .err, e, .bool, .bool, .bool, e, e, e },
-        .pat_resolution = &.{ .builtin, .builtin, .builtin, .builtin, .builtin, .builtin, .builtin, .{ .variant = 0 }, .{ .variant = 0 }, .{ .variant = 1 } },
-        .pat_mode = &.{},
-        .pat_derefs = &.{},
-        .expr_ty = &.{},
-        .adjust_at = &.{},
-        .adjusts = &.{},
-        .resolution = &.{},
-        .local_ty = &.{},
-        .ty_nodes = &.{},
-        .closures = &.{},
-        .annotations = &.{},
-        .faults = &.{},
-    };
-    var arms: [4]hir.Arm = undefined;
-    for (&arms, [_]u32{ 7, 8, 9, 3 }) |*arm, i| arm.* = .{ .pat = @fromBackingInt(i), .body = z, .guard = .none };
-    var useful: [4]bool = undefined;
-    try t.expect(try coverage(t.allocator, ts, &b, &checked, &q, e, &arms, &useful));
-    try t.expectEqualSlices(bool, &.{ true, true, true, false }, &useful);
-    arms[1].guard = .of(z);
-    try t.expect(!try coverage(t.allocator, ts, &b, &checked, &q, e, arms[0..3], useful[0..3]));
-}
-
-fn bounds(ts: ty.Types, b: *const hir.Body, q: anytype, value: ty.Ty) !?Span {
+pub fn bounds(ts: ty.Types, b: *const hir.Body, q: anytype, value: ty.Ty) !?Span {
     var t = value;
     var borrowed = false;
     while (ts.tag(t) == .ref) {
@@ -337,7 +230,7 @@ fn bounds(ts: ty.Types, b: *const hir.Body, q: anytype, value: ty.Ty) !?Span {
     };
 }
 
-fn flat(m: *Matrix, ts: ty.Types, t: *const typed.Typed, p: hir.Pat, i: usize, depth: u32) Error!void {
+pub fn flat(m: *Matrix, ts: ty.Types, t: *const typed.Typed, p: hir.Pat, i: usize, depth: u32) Error!void {
     if (depth > 256) return error.PatternDepth;
     const b = m.b;
     const index = @backingInt(p);
@@ -377,191 +270,14 @@ fn flat(m: *Matrix, ts: ty.Types, t: *const typed.Typed, p: hir.Pat, i: usize, d
     try m.add(p, i, depth);
 }
 
-fn coverage(a: A, ts: ty.Types, b: *const hir.Body, t: *const typed.Typed, q: anytype, scrutinee: ty.Ty, arms: []const hir.Arm, useful: []bool) !bool {
+pub fn coverage(a: A, ts: ty.Types, b: *const hir.Body, t: *const typed.Typed, q: anytype, scrutinee: ty.Ty, arms: []const hir.Arm, useful: []bool) !bool {
     var m: Matrix = .{ .a = a, .b = b, .bounds = try bounds(ts, b, q, scrutinee) };
     defer m.pieces.deinit(a);
     defer m.cuts.deinit(a);
     for (arms, 0..) |arm, i| flat(&m, ts, t, arm.pat, i, 0) catch |err| {
         if (err != error.PatternProduct) return err;
-        var z: Product = .{ .a = a, .ts = ts, .b = b, .t = t, .scratch = .{ .a = a, .b = b, .bounds = null } };
+        var z: @import("product.zig").Product = .{ .a = a, .ts = ts, .b = b, .t = t, .scratch = .{ .a = a, .b = b, .bounds = null } };
         return z.solve(q, arms, useful);
     };
     return m.solve(arms, useful);
 }
-
-// For products, split only at endpoints observed in a projected field.
-// The same projection in different arms must share a coordinate. Fields
-// belonging to different variants can vary independently because each
-// test of a field is conjoined with its variant test.
-const Product = struct {
-    a: A,
-    ts: ty.Types,
-    b: *const hir.Body,
-    t: *const typed.Typed,
-    fields: std.AutoHashMapUnmanaged(Key, u32) = .empty,
-    cols: std.ArrayList(Column) = .empty,
-    code: std.ArrayList(Op) = .empty,
-    scratch: Matrix,
-
-    const Key = struct { base: u32, variant: u32, field: u64 };
-    const Column = struct { cuts: std.ArrayList(i130) = .empty, pos: usize = 0 };
-    const Op = union(enum) { test_: struct { col: u32, span: Span }, yes, no, and_, or_ };
-
-    fn project(z: *Product, base: u32, variant: u32, field: u64) !u32 {
-        const entry = try z.fields.getOrPut(z.a, .{ .base = base, .variant = variant, .field = field });
-        if (!entry.found_existing) {
-            entry.value_ptr.* = @intCast(z.cols.items.len);
-            try z.cols.append(z.a, .{});
-        }
-        return entry.value_ptr.*;
-    }
-
-    fn testField(z: *Product, col: u32, all: Span, s: Span) !void {
-        if (all.lo == all.end) return error.EmptyPatternField;
-        if (all.lo == s.lo and all.end == s.end) return z.code.append(z.a, .yes);
-        const cuts = &z.cols.items[col].cuts;
-        if (cuts.items.len == 0) try cuts.appendSlice(z.a, &.{ all.lo, all.end });
-        try cuts.appendSlice(z.a, &.{ s.lo, s.end });
-        try z.code.append(z.a, .{ .test_ = .{ .col = col, .span = s } });
-    }
-
-    fn children(z: *Product, q: anytype, col: u32, variant: u32, ps: []const hir.Pat, n: usize, fields: ?[]const @import("../../ids.zig").Def, depth: u32) anyerror!void {
-        var i: usize = 0;
-        for (ps) |p| {
-            if (z.b.pats[@backingInt(p)] == .rest) {
-                i += n + 1 - ps.len;
-                continue;
-            }
-            const field: u64 = if (fields) |fs| blk: {
-                if (comptime !@hasDecl(@TypeOf(q.*), "name")) return error.PatternFieldFacts;
-                const name = q.name(fs[i]);
-                break :blk if (name == .empty) (@as(u64, 1) << 32) + i else @backingInt(name);
-            } else @intCast(i);
-            try z.compile(q, p, try z.project(col, variant, field), depth + 1);
-            try z.code.append(z.a, .and_);
-            i += 1;
-        }
-    }
-
-    fn compile(z: *Product, q: anytype, p: hir.Pat, col: u32, depth: u32) anyerror!void {
-        if (depth > 256) return error.PatternDepth;
-        const i = @backingInt(p);
-        const n = z.b.pats[i];
-        const t = z.t.pat_ty[i];
-        switch (n) {
-            .wild, .rest => return z.code.append(z.a, .yes),
-            .never => return z.code.append(z.a, .no),
-            .ref => |x| return z.compile(q, x.pat, col, depth + 1),
-            .bind => |x| return if (x.sub.unwrap()) |s| z.compile(q, s, col, depth + 1) else z.code.append(z.a, .yes),
-            .or_ => |r| {
-                try z.code.append(z.a, .no);
-                for (z.b.list(r)) |s| {
-                    try z.compile(q, s, col, depth + 1);
-                    try z.code.append(z.a, .or_);
-                }
-            },
-            .tuple => |r| {
-                try z.code.append(z.a, .yes);
-                try z.children(q, col, 0, z.b.list(r), z.ts.items(z.ts.get(t).tuple.elems).len, null, depth);
-            },
-            .path, .tuple_struct, .struct_ => {
-                const v = z.t.pat_resolution[i].variant;
-                const all = (try bounds(z.ts, z.b, q, t)) orelse return error.PatternDomain;
-                try z.testField(col, all, .{ .lo = v, .end = @as(i130, v) + 1 });
-                if (n == .tuple_struct) {
-                    const fields = (try q.adt(z.ts.get(t).adt.def)).variants[v].fields;
-                    try z.children(q, col, v, z.b.list(n.tuple_struct.elems), fields.len, fields, depth);
-                }
-                if (n == .struct_) for (z.b.list(n.struct_.fields)) |f| {
-                    try z.compile(q, f.pat, try z.project(col, v, @backingInt(f.name)), depth + 1);
-                    try z.code.append(z.a, .and_);
-                };
-            },
-            .slice, .value, .range => {
-                const m = &z.scratch;
-                m.bounds = try bounds(z.ts, z.b, q, t);
-                m.pieces.clearRetainingCapacity();
-                m.cuts.clearRetainingCapacity();
-                try flat(m, z.ts, z.t, p, 0, depth);
-                if (m.pieces.items.len != 1) return error.PatternDomain;
-                try z.testField(col, m.bounds.?, m.pieces.items[0].span);
-            },
-            .deref, .box, .guard, .err => return error.PatternConstructor,
-        }
-    }
-
-    fn matches(z: *Product, ops: []const Op) !bool {
-        var stack: [258]bool = undefined;
-        var n: usize = 0;
-        for (ops) |op| {
-            if (n >= stack.len) return error.PatternDepth;
-            switch (op) {
-                .test_ => |x| {
-                    const c = z.cols.items[x.col];
-                    const v = c.cuts.items[c.pos];
-                    stack[n] = v >= x.span.lo and v < x.span.end;
-                    n += 1;
-                },
-                .yes, .no => {
-                    stack[n] = op == .yes;
-                    n += 1;
-                },
-                .and_, .or_ => {
-                    n -= 1;
-                    stack[n - 1] = if (op == .and_) stack[n - 1] and stack[n] else stack[n - 1] or stack[n];
-                },
-            }
-        }
-        return stack[0];
-    }
-
-    fn solve(z: *Product, q: anytype, arms: []const hir.Arm, useful: []bool) !bool {
-        defer z.fields.deinit(z.a);
-        defer z.code.deinit(z.a);
-        defer z.scratch.pieces.deinit(z.a);
-        defer z.scratch.cuts.deinit(z.a);
-        defer {
-            for (z.cols.items) |*c| c.cuts.deinit(z.a);
-            z.cols.deinit(z.a);
-        }
-        const ends = try z.a.alloc(usize, arms.len);
-        defer z.a.free(ends);
-        try z.cols.append(z.a, .{});
-        for (arms, ends) |arm, *end| {
-            try z.compile(q, arm.pat, 0, 0);
-            end.* = z.code.items.len;
-        }
-        var cells: usize = 1;
-        for (z.cols.items) |*c| {
-            if (c.cuts.items.len == 0) continue;
-            std.mem.sortUnstable(i130, c.cuts.items, {}, std.sort.asc(i130));
-            var n: usize = 0;
-            for (c.cuts.items) |v| {
-                if (n != 0 and c.cuts.items[n - 1] == v) continue;
-                c.cuts.items[n] = v;
-                n += 1;
-            }
-            c.cuts.shrinkRetainingCapacity(n);
-            cells *|= n - 1;
-        }
-        if (cells *| z.code.items.len > 2_000_000) return error.PatternProductLimit;
-        @memset(useful, false);
-        var complete = true;
-        for (0..cells) |_| {
-            var start: usize = 0;
-            for (arms, ends, 0..) |arm, end, i| {
-                const hit = try z.matches(z.code.items[start..end]);
-                start = end;
-                if (!hit) continue;
-                useful[i] = true;
-                if (arm.guard == .none) break;
-            } else complete = false;
-            for (z.cols.items) |*c| {
-                c.pos += 1;
-                if (c.pos + 1 < c.cuts.items.len) break;
-                c.pos = 0;
-            }
-        }
-        return complete;
-    }
-};

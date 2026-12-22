@@ -20,6 +20,9 @@ test "rust.body source to erased columns and rustc UI codes" {
     try ts.local.?.init(a);
     const cases = [_]struct { []const u8, ?typed.Code }{
         .{ "fn f() {}", null },
+        .{ "fn f(x:[bool;2]) {match x {[true,..] | [false,true] | [false,false]=>()}}", null },
+        .{ "fn f(x:&[bool]) {match x {[]=>(),[true,..]=>(),[..,false]=>(),[_,_,..]=>()}}", null },
+        .{ "fn f(x:&[bool]) {match x {[]=>(),[true,..]=>(),[..,false]=>()}}", .non_exhaustive },
         .{ "fn f(p:(bool,u8))->u8 {let g=||{let (_,last)=p;last};g()}", null },
         .{ "fn f(p:P)->u8 {let g=||{let P{last,..}=p;last};g()} struct P{first:bool,last:u8}", null },
         .{ "fn f(p:P)->fn(){move ||{let _=p;}} struct P;", .mismatched_types },
