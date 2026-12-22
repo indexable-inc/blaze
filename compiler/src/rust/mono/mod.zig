@@ -381,6 +381,18 @@ pub const Queue = struct {
         return err;
     }
 
+    /// rustc calls a function that stands for `F: FnOnce` through a shim, which reports where the library
+    /// declares `call_once`. A function held in a local without generics reports the call.
+    fn untracked(self: *Queue, generic: *const Checked, typed: *const rust.typed.Typed) !void {
+        if (self.program != null) return;
+        for (generic.h.exprs) |e| if (e == .call) {
+            const callee = @backingInt(e.call.callee);
+            const item = typed.expr_ty[callee];
+            if (self.ts.tag(generic.t.expr_ty[callee]) == .fn_def or self.ts.tag(item) != .fn_def) continue;
+            if (try adapters.tracked(self.q, self.ts.get(try self.dispatch.resolve(self, item)).fn_def.def)) return error.GapGenericCallerLocation;
+        };
+    }
+
     pub fn graph(self: *Queue, d: Def, args: T) anyerror!Body {
         if (self.closures.items.count() != 0) {
             const key = try self.ts.make(.{ .fn_def = .{ .def = d, .args = args } });
@@ -428,12 +440,14 @@ pub const Queue = struct {
         if (checked.h.unrolled == 0) {
             var typed = if (args == T.no_args) checked.t else try self.visit(checked.t, args, 0, null);
             typed.args = args;
+            if (args != T.no_args) try self.untracked(checked, &typed);
             return flow.body(&checked.h, &typed, &children);
         }
         const base = (try q.generics(d)).count();
         const instance = try unrolling.arguments(self.scratch, self.ts, args, base, checked.h.unrolled);
         var typed = try self.visit(checked.t, instance, 0, null);
         typed.args = instance;
+        if (args != T.no_args) try self.untracked(checked, &typed);
         const all = try unrolling.unroll(self, self.scratch, &checked.h, &typed, base, std.math.maxInt(u32));
         return flow.body(&all.h, &all.t, &children) catch |err| {
             if (err != error.FlowFault) return err;
@@ -501,10 +515,7 @@ pub const Queue = struct {
             if (stmt != .assign) continue;
             const r = stmt.assign.value;
             if (r == .cast and r.cast.kind == .reify_fn and self.program == null) {
-                const item = switch (r.cast.value) {
-                    .constant => |k| k.ty,
-                    .copy, .move => |p| if (p.path.len == 0) g.locals[@backingInt(p.local)].ty else return error.GapFunctionItem,
-                };
+                const item = try rust.graph.operandType(self.ts, g.locals, g.projections, r.cast.value);
                 try self.addressed(item, depth + 1);
             }
             if (r != .cast or r.cast.kind != .unsize) continue;
