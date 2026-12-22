@@ -41,6 +41,11 @@ pub const Counts = struct {
         }
     }
 
+    fn record(self: *Counts, keep: A, d: rust.ids.Def, reason: Str, x: Example) !void {
+        const line = x.text[0 .. std.mem.indexOfScalar(u8, x.text, '\n') orelse x.text.len];
+        try self.every.append(keep, try std.fmt.allocPrint(keep, "{x:0>12} {s} {s}:{d}: {s} [{s} / {s}]", .{ d.raw(), reason, x.path, x.line, line, x.left, x.right }));
+    }
+
     fn note(self: *Counts, keep: A, reason: Str, x: Example) !void {
         return self.noteMany(keep, reason, 1, x);
     }
@@ -238,15 +243,20 @@ const Lane = struct {
             return;
         }
         try r.count(keep, reason);
-        if (r.flow.typed != typed) return r.flow.note(keep, reason);
         const place = root.row(target.def).place;
+        if (r.flow.typed != typed) {
+            const x = if (r.flow.fault) |f| try excerpt(root, f.origin.place, null, target.x) else if (target.x.line != 0) target.x else try excerpt(root, place, null, target.x);
+            r.flow.fault = null;
+            try r.bodies.record(keep, target.def, reason, x);
+            return r.flow.note(keep, reason);
+        }
         var sample = if (fault) |f| try excerpt(root, f.origin.place, null, target.x) else if (target.x.line != 0) target.x else try excerpt(root, place, null, target.x);
         if (fault) |f| {
             if (f.a != ty.Term.err) sample.left = try label(l.scratch.allocator(), ts, &l.q, f.a);
             if (sample.left.len != 0 and f.b != ty.Term.err) sample.right = try label(l.scratch.allocator(), ts, &l.q, f.b);
         }
         try r.bodies.note(keep, reason, sample);
-        try r.bodies.every.append(keep, try std.fmt.allocPrint(keep, "{x:0>12} {s} {s}:{d}: {s} [{s} / {s}]", .{ target.def.raw(), reason, sample.path, sample.line, sample.text[0 .. std.mem.indexOfScalar(u8, sample.text, '\n') orelse sample.text.len], sample.left, sample.right }));
+        try r.bodies.record(keep, target.def, reason, sample);
     }
 };
 const Shared = struct { db: *DB, lanes: []Lane, targets: []const Target, flow: bool };
