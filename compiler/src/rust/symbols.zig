@@ -64,6 +64,7 @@ const words = blk: {
         "register_tool",
         "repr",
         "rust_analyzer",
+        "panic_runtime",
         "rustc_allocator",
         "rustc_allocator_zeroed",
         "rustc_allow_incoherent_impl",

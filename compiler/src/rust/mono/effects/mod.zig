@@ -48,8 +48,8 @@ pub fn check(queue: anytype) !void {
         sink.bits = 0;
         const d = queue.ts.get(job.key).fn_def.def;
         queue.out.at = d;
-        if (job.bounds != null or job.shim != null or queue.closures.items.contains(job.key)) {
-            names[i] = if (job.bounds != null) "<bounds>" else if (job.shim != null) "<fn pointer>" else "<closure>";
+        if (job.bounds != null or job.machine != null or job.shim != null or queue.closures.items.contains(job.key)) {
+            names[i] = if (job.bounds != null) "<bounds>" else if (job.machine != null) "<assembly>" else if (job.shim != null) "<fn pointer>" else "<closure>";
             allowed[i] = row.all;
         } else {
             names[i] = queue.q.text(queue.q.name(d));
@@ -64,6 +64,8 @@ pub fn check(queue: anytype) !void {
         }
         if (job.forward) |to| {
             if (to) |target| try sink.edges.append(a, queue.ids.get(target).?.id);
+        } else if (job.machine != null) {
+            sink.unknown();
         } else if (job.external != null) {
             sink.bits |= allowed[i];
         } else if (job.bounds) |target| {

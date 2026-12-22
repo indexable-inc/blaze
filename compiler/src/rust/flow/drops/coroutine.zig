@@ -174,7 +174,6 @@ const Machine = struct {
                 }
             },
             .tail_call => return error.GapCoroutineTailCall,
-            .asm_ => return error.GapCoroutineAsm,
             .false_edge, .false_unwind => return error.BorrowCheckArtifact,
             .unwind_resume, .unwind_terminate, .unreachable_ => {},
         }
@@ -265,7 +264,7 @@ fn checkCancellation(a: A, b: *const g.Body) !void {
             .call => |x| if (x.target) |to| try work.append(a, to),
             .yield => return error.SuspendingCancellation,
             .return_, .unreachable_, .unwind_resume, .unwind_terminate => {},
-            .tail_call, .asm_, .false_edge, .false_unwind => return error.GapCancellationTerminator,
+            .tail_call, .false_edge, .false_unwind => return error.GapCancellationTerminator,
         }
     }
 }

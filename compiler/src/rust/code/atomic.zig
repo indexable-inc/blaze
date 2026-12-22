@@ -50,7 +50,7 @@ pub const Spec = struct {
             return .{ .bits = 64 };
         }
         if (@import("soft.zig").within(ts, table, elem)) return error.GapAtomicType;
-        if (lower.wideInteger(elem)) return .{ .bits = 128, .signed = elem == ty.Ty.prim(.i128) };
+        if (lower.wideInteger(ts, elem)) return .{ .bits = 128, .signed = elem == ty.Ty.prim(.i128) };
         return lower.Integer.of(ts, elem);
     }
 

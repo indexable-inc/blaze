@@ -1,7 +1,7 @@
 const std = @import("std");
 const Bytes = []const u8;
 const bundle = @import("../store/bundle.zig");
-const common = @import("../cli/common.zig");
+const common = @import("../fast/command.zig");
 const eq = common.eq;
 pub const Transport = enum { http, ixtp01, ixtp01_full };
 

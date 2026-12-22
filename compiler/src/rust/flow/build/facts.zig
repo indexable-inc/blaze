@@ -67,6 +67,8 @@ pub const Facts = struct {
     lasting: IdMap(hir.Expr, void) = .empty,
     /// The body's own generic arguments, which a `const` block inside it shares.
     generics: ty.List = .no_args,
+    /// The `const` operands of inline assembly.
+    assembly: IdMap(ids.Def, @FieldType(@import("../graph.zig").Asm.Operand, "const_")) = .empty,
     floats: IdMap(ids.Symbol, []const u8) = .empty,
     /// What a pattern compares with, part by part, by its expression.
     values: IdMap(hir.Expr, ty.Term) = .empty,
@@ -523,9 +525,19 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
         if (res == .variant) try facts.variant(&solver, value, res.variant) else try facts.tested(&solver, h, t, i);
     }
     for (t.adjusts) |adj| _ = try facts.classify(&solver, adj.target, 0);
-    for (h.exprs) |node| if (node == .const_block) {
+    for (h.exprs) |node| if (node == .const_block or node == .asm_) {
         facts.generics = try types.fold.erase(ts, try q.identity(h.owner));
         break;
+    };
+    for (h.exprs) |node| if (node == .asm_) for (node.asm_.operands) |op| {
+        if (op != .const_) continue;
+        const d = op.const_;
+        try facts.assembly.put(a, d, switch (q.kind(d)) {
+            .param_const => .{ .term = try q.param(d) },
+            .anon_const => .{ .item = .{ .def = d, .args = facts.generics } },
+            .const_ => .{ .item = .{ .def = d, .args = .no_args } },
+            else => return error.InvalidConstant,
+        });
     };
     for (h.exprs) |node| if (node == .lit and node.lit == .float) {
         const sym = node.lit.float.text;

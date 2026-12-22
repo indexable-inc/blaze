@@ -5,8 +5,8 @@ const io = std.testing.io;
 const expect = std.testing.expect;
 const equal = std.testing.expectEqual;
 
-const ane = @import("../../codegen/ane/mod.zig");
-const ir_ssa = @import("../../ir/ssa/mod.zig");
+const ane = @import("../codegen/ane/mod.zig");
+const ir_ssa = @import("../ir/ssa/mod.zig");
 
 test "neural backend Rust CLI elementwise package" {
     var tmp = std.testing.tmpDir(.{});
@@ -18,7 +18,7 @@ test "neural backend Rust CLI elementwise package" {
     const path = try tmp.dir.realPathFileAlloc(io, "kernel.rs", a);
     const dest = try std.fmt.allocPrint(a, "{s}.mlpackage", .{path});
     var w: std.Io.Writer.Allocating = .init(a);
-    const cmd = @import("../../cli/gpu_cmd.zig");
+    const cmd = @import("../cli/gpu_cmd.zig");
     try equal(@as(u8, 0), try cmd.command(a, io, &.{ "emit", "--target=ane", path, dest }, &w.writer));
     for ([_][]const u8{ "program(1.3)", "func main<ios16>", "mul(", "add(" }) |s| try expect(std.mem.indexOf(u8, w.written(), s) != null);
     if (builtin.os.tag == .macos) {
@@ -70,8 +70,8 @@ test "neural backend SSA matrix multiply and elementwise CPU parity" {
 }
 
 test "neural backend poly dedup measures emitted AArch64 bytes and redirects calls" {
-    const poly = @import("../../ir/opt/poly_dedup.zig");
-    const arm = @import("../../codegen/aarch64.zig");
+    const poly = @import("../ir/opt/poly_dedup.zig");
+    const arm = @import("../codegen/aarch64.zig");
     var module: ir_ssa.Module = .{};
     defer module.deinit(allocator);
     for ([_][]const u8{ "Vec<u32>::len", "Vec<i32>::len", "Vec<usize>::len", "different", "main" }, 0..) |name, i| {
@@ -123,7 +123,7 @@ const KernelCase = struct {
         const path = try tmp.dir.realPathFileAlloc(io, case.file, a);
         const dest = try std.fmt.allocPrint(a, "{s}.mlpackage", .{path});
         var w: std.Io.Writer.Allocating = .init(a);
-        const cmd = @import("../../cli/gpu_cmd.zig");
+        const cmd = @import("../cli/gpu_cmd.zig");
         const flags = [_][]const u8{ "--target=ane", path } ++ case.flags;
         try equal(@as(u8, 0), try cmd.command(a, io, &([_][]const u8{"emit"} ++ flags), &w.writer));
         for (case.operations) |op| try expect(std.mem.indexOf(u8, w.written(), op) != null);
@@ -167,7 +167,7 @@ test "neural backend shape broadcasting, relu, maximum, division and cast" {
 }
 
 test "neural backend poly dedup pins observable function identities" {
-    const poly = @import("../../ir/opt/poly_dedup.zig");
+    const poly = @import("../ir/opt/poly_dedup.zig");
     var m: ir_ssa.Module = .{};
     defer m.deinit(allocator);
     for ([_][]const u8{ "A", "B", "C", "D", "E", "address" }, 0..) |name, i| {

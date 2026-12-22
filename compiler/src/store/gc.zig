@@ -1,7 +1,7 @@
 //! Snapshot policy is pure. Run filesystem operations on a maintenance
 //! thread or explicit CLI invocation. Slices borrow the caller's arena.
 const std = @import("std");
-const os_fast = @import("os_fast.zig");
+const os_fast = @import("../fast/os_fast.zig");
 const builtin = @import("builtin");
 const Io = std.Io;
 const Alloc = std.mem.Allocator;

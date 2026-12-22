@@ -377,6 +377,24 @@ test "rust.flow a pattern compares with a constant part by part" {
     }) |row| try run(row[0] ++ items, row[1]);
 }
 
+// The checks see a call: they read the inputs, then write the outputs and enter a label.
+test "rust.flow inline assembly reads its inputs and writes its outputs" {
+    // The function comes first, so a path names the macro.
+    const asm_ = " #[macro_export] #[rustc_builtin_macro] macro_rules! asm{()=>{}}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f()->i32 {let x:i32; unsafe{crate::asm!(\"{}\",in(reg) x);} 1}" ++ asm_, 381 },
+        .{ "fn f()->i32 {let x:i32; unsafe{crate::asm!(\"{}\",out(reg) x);} x}" ++ asm_, 0 },
+        .{ "fn f()->i32 {let x:i32; unsafe{crate::asm!(\"{}\",inout(reg) x);} x}" ++ asm_, 381 },
+        .{ "fn f()->i32 {let x:i32; unsafe{crate::asm!(\"{}\",inout(reg) 1=>_);} x}" ++ asm_, 381 },
+        .{ "fn f()->i32 {let x:i32=1; unsafe{crate::asm!(\"{}\",out(reg) x);} x}" ++ asm_, 384 },
+        .{ "fn f(mut x:i32)->i32 {let r=&x; unsafe{crate::asm!(\"{}\",out(reg) x);} *r}" ++ asm_, 506 },
+        .{ "fn f(mut x:i32)->i32 {let r=&mut x; unsafe{crate::asm!(\"{}\",in(reg) x);} *r}" ++ asm_, 503 },
+        .{ "fn f()->i32 {let x:i32; unsafe{crate::asm!(\"{}\",label{x=1;});} x}" ++ asm_, 381 },
+        .{ "fn f()->i32 {let x:i32; unsafe{crate::asm!(\"{}\",label{x=1;},options(noreturn));} x}" ++ asm_, 0 },
+        .{ "fn f()->i32 {unsafe{crate::asm!(\"\",options(noreturn));}}" ++ asm_, 0 },
+    });
+}
+
 test "rust.flow callable parameters take one argument tuple" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f<F:FnOnce(i32)->i32>(g:F)->i32 {g(1)}", 0 },
@@ -947,6 +965,18 @@ test "rust.flow a bound of a supertrait holds under a binder and through an asso
         .{ "fn g<T:Z>(x:T::O){K(x);} trait U{} trait Z{type O:U;} struct K<T:'static>(T);", 1 },
         .{ "fn f<'a>(x:*mut &'static i32)->*mut &'a i32{x as *mut &'a i32} ", 0 },
         .{ "fn f<'a>(x:*mut &'static i32)->*mut &'a i32{x} ", 1 },
+    });
+}
+
+test "rust.flow a projection that a bound keeps from its impl still has the lifetimes of its value" {
+    const items = "trait J{type O; fn b(&mut self)->Self::O;} trait K:J{fn e(&mut self)->Self::O;} struct I<'a>(&'a i32); impl<'a> J for I<'a>{type O=&'a i32; fn b(&mut self)->&'a i32{self.0}} fn same<X:J>(x:X,y:X::O){}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a>(mut i:I<'a>)-><I<'a> as J>::O where I<'a>:K{i.e()} " ++ items, 0 },
+        .{ "fn f<'a>(mut i:I<'a>,k:I<'a>) where I<'a>:K{let y=i.e(); same(k,y)} " ++ items, 0 },
+    });
+    try sources(false, [_]struct { enum { refused }, []const u8, u16 }{
+        .{ .refused, "fn f<'a,'b>(mut i:I<'a>)-><I<'b> as J>::O where I<'a>:K,I<'b>:K{i.e()} " ++ items, 1 },
+        .{ .refused, "fn f<'a,'b>(mut i:I<'a>,k:I<'b>) where I<'a>:K,I<'b>:K{let y=i.e(); same::<I<'b>>(k,y)} " ++ items, 1 },
     });
 }
 
