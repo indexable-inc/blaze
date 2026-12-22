@@ -177,12 +177,18 @@ test "rust.mono constants and statics keep their memory from evaluation to nativ
         try t.expectEqual(case[1], run());
     }
     // An address does not need the value behind it. A read does.
-    for ([_]S{ "static N: i32 = *&N;", "static M: i32 = N; static N: i32 = M;", "struct R(&'static R, i32); static M: R = R(&N, N.1); static N: R = R(&M, M.1);" }) |statics| {
+    for ([_]struct { anyerror, S }{
+        .{ error.ConstantCycle, "static N: i32 = *&N; fn run() -> i32 { let _x = &N; 1 }" },
+        .{ error.ConstantCycle, "static M: i32 = N; static N: i32 = M; fn run() -> i32 { let _x = &N; 1 }" },
+        .{ error.ConstantCycle, "struct R(&'static R, i32); static M: R = R(&N, N.1); static N: R = R(&M, M.1); fn run() -> i32 { let _x = &N; 1 }" },
+        // Its size is known only to the processor that runs it, so it is never laid out as the element that it names.
+        .{ error.GapScalableVector, "#[rustc_scalable_vector(4)] struct V(i32); fn lanes(v: V) -> i32 { 1 } fn run() -> i32 { lanes(V(1)) }" },
+    }) |case| {
         var arena = std.heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();
         var out: Product = .{};
-        try t.expectError(error.ConstantCycle, single(a, try std.mem.concat(a, u8, &.{ head, statics, " fn run() -> i32 { let _x = &N; 1 }" }), null, &out));
+        try t.expectError(case[0], single(a, try std.mem.concat(a, u8, &.{ head, case[1] }), null, &out));
     }
 }
 
