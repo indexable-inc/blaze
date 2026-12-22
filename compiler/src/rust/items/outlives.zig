@@ -66,6 +66,15 @@ pub fn check(q: anytype, d: Def) !?Reason {
     }
 }
 
+/// Whether the clauses of the type `d`, those that its fields imply among them, give `p` with `args`.
+pub fn follows(q: anytype, d: Def, p: Term, args: Term) !?Reason {
+    var c: Checker(@TypeOf(q)) = .{ .q = q, .ts = q.types, .owner = d };
+    defer c.facts.deinit(q.types.allocator());
+    try c.build();
+    for (try q.inferredOutlives(d)) |fact| try c.learn(fact);
+    return c.declared(p, args);
+}
+
 fn Checker(comptime Q: type) type {
     return struct {
         const Self = @This();

@@ -299,6 +299,7 @@ pub const LangItem = enum {
     offset_of,
     pointee_trait,
     drop,
+    async_drop,
     drop_glue,
     drop_with,
     manually_drop,
