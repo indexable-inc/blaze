@@ -60,6 +60,8 @@ pub const Facts = struct {
     constants: IdMap(ids.Def, void) = .empty,
     /// Expressions whose value is made once and lives forever.
     promoted: @import("promote.zig").Roots = .{},
+    /// Of a constant: see `promote.inertConstant`.
+    inert: bool = false,
     /// Borrowed expressions whose temporaries the value of a constant or static keeps.
     lasting: IdMap(hir.Expr, void) = .empty,
     /// The body's own generic arguments, which a `const` block inside it shares.

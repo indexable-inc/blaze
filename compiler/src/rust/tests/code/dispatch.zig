@@ -68,6 +68,10 @@ test "rust.code borrowed constants, struct updates and repeated constants run" {
         .{ "fn g(i:usize)->&'static i32{&[3,5][i]} fn f()->i32{*g(0)*10+*g(1)}", 35 },
         .{ "struct P{a:i32,b:i32} fn g()->&'static P{const N:P=P{a:1,b:2}; &P{a:N.b+40,..N}} fn f()->i32{let p=g(); p.a*10+p.b}", 422 },
         .{ "fn g()->&'static (i32,i32,bool){const N:i32=-7; &(N/2,-N%4,N<2)} fn f()->i32{let r=g(); if r.2{r.0*10+r.1}else{0}}", -27 },
+        // The statements run once for each borrow.
+        .{ "fn g(n:&mut i32)->&'static i32{&{*n+=1; 40}} fn f()->i32{let mut n=0; let a=*g(&mut n)+*g(&mut n); a+n}", 82 },
+        .{ "enum O{N,S(i32,W)} fn g()->&'static i32{const N:O=O::S(3,W(4)); match N{O::S(_,ref w)=>&w.0,O::N=>&9}} fn h()->&'static i32{let (ref a,b)=(5,6); a} fn f()->i32{*g()*10+*h()}", 45 },
+        .{ "impl Drop for W{fn drop(&mut self){}} enum O{N,S(W)} const N:O=if true{O::N}else{O::N}; fn g()->&'static O{&N} fn f()->i32{match g(){O::N=>7,O::S(w)=>w.0}}", 7 },
         .{ "impl W{fn n(&self)->&i32{&self.0}} fn g()->&'static i32{W(6).n()} fn f()->i32{*g()}", 6 },
     }) |row| try @import("../programs.zig").expectSource(prefix ++ row[0], row[1]);
 }
