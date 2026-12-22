@@ -441,7 +441,11 @@ pub fn build(a: A, o: Options) !Crate {
             const prelude_def = lib.table.prelude orelse continue;
             if (prelude_def.owner() != lib.options.id) continue;
             try c.borrow(lib);
-            try c.table.external(lib.row(lib.table.root).name, lib.table.root);
+            const provider = lib.row(lib.table.root).name;
+            try c.table.external(provider, lib.table.root);
+            // Edition 2015 use paths begin at the injected extern in the root.
+            if (o.edition == .rust2015 and flags.no_std == meta.no_core)
+                try c.table.define(root, .types, provider, lib.table.root, .{ .restricted = root });
             {
                 const parent = lib.row(prelude_def).parent;
                 const edition = try c.intern(try std.mem.concat(a, u8, &.{ "rust_", o.edition.name() }));
@@ -547,7 +551,10 @@ test "rust.names builtin dispatch uses declared keys and ignores local shadows" 
 test "rust.names explicit sysroot externs and hygienic macro roots preserve visibility" {
     const fixture = struct {
         fn read(_: A, file: Str) !Str {
+            if (std.mem.eql(u8, file, "legacy")) return "#![no_std] use provider::X; mod sub {use provider::X; fn f(_:X) {}}";
             if (std.mem.eql(u8, file, "provider")) return
+            \\#![no_core] pub struct X; pub mod pre { pub mod rust_2015 {} pub mod rust_2021 {} }
+            \\#[prelude_import] use crate::pre::rust_2021::*;
             \\#[macro_export] macro_rules! leaf { () => { 1 } }
             \\#[macro_export] macro_rules! outer { () => { $crate::leaf!() } }
             ;
@@ -569,5 +576,7 @@ test "rust.names explicit sysroot externs and hygienic macro roots preserve visi
     const lib = try build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "provider", .file = "provider", .read = fixture.read, .edition = .rust2021 });
     const c = try build(a, .{ .symbols = syms, .id = @fromBackingInt(1), .name = "client", .file = "client", .read = fixture.read, .edition = .rust2021, .libraries = &.{&lib} });
     try std.testing.expectEqual(0, c.faults().len);
+    const legacy = try build(a, .{ .symbols = syms, .id = @fromBackingInt(1), .name = "legacy", .file = "legacy", .read = fixture.read, .edition = .rust2015, .libraries = &.{&lib} });
+    try std.testing.expectEqual(0, legacy.faults().len);
     try std.testing.expectEqual(4, c.sources().len);
 }
