@@ -438,6 +438,8 @@ test "rust.items an object type says the value of each associated type" {
         .{ "trait H<T>{type Y;} trait I2<T>:H<T,Y=T>{} fn f(x:&dyn I2<u8>){}", null },
     });
 
+}
+
 // Every row was run through rustc, with std's names for these.
 test "rust.items a receiver leads to the type of its impl" {
     const more = receivers ++
@@ -465,6 +467,49 @@ test "rust.items a receiver leads to the type of its impl" {
         .{ more ++ "trait Id{type O;} impl<X> Id for X{type O=X;} impl S{fn m(self:&<S as Id>::O){}}", null },
         .{ more ++ "trait T{type O;fn m(self:Self::O);}", "E0307" },
         .{ more ++ "trait T:De{fn m(self:&Self::Target);}", "E0307" },
+
+// Every row was run through rustc.
+test "rust.items a program starts at a function that the runtime can call" {
+    const more = "#![feature(no_core)] #![no_core]\n#[lang=\"pointee_sized\"] trait PointeeSized{} #[lang=\"meta_sized\"] trait MetaSized:PointeeSized{} #[lang=\"sized\"] trait Sized:MetaSized{}" ++
+        " #[lang=\"termination\"] trait End{} impl End for (){} impl End for !{} struct R<T>(T); impl<T:End> End for R<T>{} trait C{} impl C for (){} impl C for u8{}\n";
+    for ([_]struct { []const u8, ?[]const u8 }{
+        .{ "fn main(){}", null },
+        .{ "", "E0601" },
+        .{ "mod m{pub fn main(){}}", "E0601" },
+        .{ "mod m{pub fn main(){}} use m::main;", null },
+        .{ "const main:u8=0;", "E0601" },
+        .{ "struct main;", "E0601" },
+        .{ "fn f(){fn main(){}}", "E0601" },
+        .{ "fn main<T>(){}", "E0131" },
+        .{ "fn main<'a>(){}", "E0131" },
+        .{ "fn main<>() where{}", null },
+        .{ "fn main() where u8:C{}", "E0646" },
+        .{ "async fn main() where u8:C{}", "E0752" },
+        .{ "fn main(_:&u8)->&(){loop{}}", "E0131" },
+        .{ "fn main(x:u8){}", "E0580" },
+        .{ "fn main(x:impl C){}", "E0580" },
+        .{ "unsafe fn main(){}", "E0580" },
+        .{ "extern \"C\" fn main(){}", "E0580" },
+        .{ "const fn main(){}", null },
+        .{ "fn main()->!{loop{}}", null },
+        .{ "fn main()->R<()>{loop{}}", null },
+        .{ "fn main()->R<u8>{loop{}}", "E0277" },
+        .{ "fn main(x:u8)->u8{0}", "E0277" },
+        .{ "fn main()->&'static u8{&0}", "E0277" },
+        .{ "fn main()->impl C{}", "E0277" },
+        .{ "fn main()->impl End{}", null },
+        .{ "#[track_caller] fn main(){}", "`main` has `#[track_caller]`" },
+        .{ "unsafe extern \"C\"{fn main();}", "`main` is declared in an `extern` block" },
+    }) |row| {
+        const got = @import("../solve.zig").itemsOfProgram(try std.mem.concat(std.heap.page_allocator, u8, &.{ more, row[0] })) catch |err| {
+            std.debug.print("row failed {s}\n", .{row[0]});
+            return err;
+        };
+        errdefer std.debug.print("row failed {s}: {s}\n", .{ row[0], got orelse "accepted" });
+        try std.testing.expectEqualStrings(row[1] orelse "accepted", got orelse "accepted");
+    }
+    try std.testing.expectEqual(null, try @import("../solve.zig").itemsOfProgram("#![no_main]" ++ more));
+    try std.testing.expectEqual(null, try items(more));
     });
 }
 }

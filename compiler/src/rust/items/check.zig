@@ -288,6 +288,7 @@ pub fn wellFormed(q: anytype, d: Def) Error!void {
         },
         .type_alias => try unused.alias(q, d),
         else => {},
+        .module => if (d.index == 0) try @import("entry.zig").check(q, d),
     }
     try @import("wf.zig").check(q, d);
     if (@import("outlives.zig").check(q, d) catch |err| return propagate(q, d, err)) |r| return q.report(d, r.state, r.text);

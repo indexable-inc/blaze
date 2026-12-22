@@ -477,6 +477,15 @@ pub fn Database(comptime Names: type) type {
                 q.read(d, .shell);
                 return q.db.crates[d.crate].askedOf(d);
             }
+            /// Whether the crate of `root` is built to a program with a `main` of its own.
+            pub fn program(q: *Q, root: Def) bool {
+                return if (comptime @hasDecl(Names, "main")) q.db.crates[root.crate].options.program else false;
+            }
+            /// What `main` names at the root of a crate.
+            pub fn main(q: *Q, root: Def) Error!?Def {
+                q.read(root, .scope);
+                return if (comptime @hasDecl(Names, "main")) q.db.crates[root.crate].main() else null;
+            }
             pub fn links(q: *Q, from: Def, item: Def) bool {
                 return if (comptime @hasDecl(Names, "links")) q.db.crates[from.crate].links(item) else true;
             }

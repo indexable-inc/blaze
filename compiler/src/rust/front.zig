@@ -531,6 +531,7 @@ pub const Plan = struct {
             .expander = if (p.macros) |m| try m.expander(a, p.units, p.built, index, u.env, given) else null,
             .name = u.crate_name,
             .harness = u.harness,
+            .program = (u.target.kind == .bin or u.target.kind == .build) and !u.harness,
         };
     }
 };

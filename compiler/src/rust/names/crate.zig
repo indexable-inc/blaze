@@ -67,6 +67,8 @@ pub const Options = struct {
     libraries: []const *const Crate = &.{},
     /// Built with `--test`: its `main` runs its tests.
     harness: bool = false,
+    /// Built to a program that starts at the crate's own `main`.
+    program: bool = false,
     /// Threads that read and parse this crate's files ahead of its walk.
     queue: ?*files_mod.Queue = null,
     cfg: @import("cfg.zig").Set = .{},
@@ -326,6 +328,11 @@ pub const Crate = struct {
     pub fn attrs(c: *const Crate, d: Def) []const Place {
         const h = c.home(d);
         return h.written.get(d.index) orelse h.metadata.items[d.index].places;
+    }
+    /// The definition that `main` names at the root, private or not.
+    pub fn main(c: *const Crate) !?Def {
+        const found = c.table.resolve(c.table.root, .values, &.{try c.intern("main")}, .scope) orelse return null;
+        return if (found.unresolved == 0 and found.res == .def) found.res.def else null;
     }
     pub fn askedOf(c: *const Crate, d: Def) attrs_mod.AskedSet {
         return c.home(d).metadata.items[d.index].asked;
