@@ -677,6 +677,8 @@ pub const Promotions = struct {
         for (all, out) |from, *to| {
             const body = try a.create(g.Body);
             body.* = try columns(a, from.*);
+            // The check is over by then, and only it reads them.
+            body.written = &.{};
             body.promoted = out;
             to.* = body;
         }
