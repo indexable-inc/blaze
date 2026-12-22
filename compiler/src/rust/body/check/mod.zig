@@ -391,9 +391,10 @@ pub fn Context(comptime Q: type) type {
             if (c.ts.tag(raw) != .infer) try c.annotate(raw, on);
             return c.ty_nodes[@backingInt(id)];
         }
-        /// Keeps the lifetimes that the source gives, which types erase.
+        /// Keeps the lifetimes that the source gives, which types erase. A projection can name some that its text does not show.
         pub fn annotate(c: *C, raw: T, on: @FieldType(t.Typed.Annotation, "on")) !void {
-            if (c.ts.flags(raw).has_region) try c.annotations.append(c.a, .{ .ty = raw, .on = on });
+            const flags = c.ts.flags(raw);
+            if (flags.has_region or flags.has_alias) try c.annotations.append(c.a, .{ .ty = raw, .on = on });
         }
         pub fn lifetime(c: *C, place: @import("../../names/defs.zig").Place) !T {
             var context: @import("../../items/context.zig").Context = .{ .output = .re_erased };

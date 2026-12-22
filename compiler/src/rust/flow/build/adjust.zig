@@ -277,7 +277,16 @@ pub const Annotations = struct {
 
     pub fn collect(self: *Annotations, s: anytype) !void {
         for (s.t.annotations) |ann| {
-            if (!s.ts.flags(ann.ty).has_region or unconstrained(s, ann)) continue;
+            if (unconstrained(s, ann)) continue;
+            // A projection without a lifetime in its text matters if what it stands for has one.
+            if (!s.ts.flags(ann.ty).has_region) {
+                const stands = switch (ann.on) {
+                    .pat => |p| s.t.pat_ty[@backingInt(p)],
+                    inline .expr, .args, .owner => |e| s.t.expr_ty[@backingInt(e)],
+                };
+                const flags = s.ts.flags(stands);
+                if (!flags.has_hidden and !flags.has_region) continue;
+            }
             switch (ann.on) {
                 .pat => |p| {
                     if (s.h.pats[@backingInt(p)] != .bind or s.t.pat_mode[@backingInt(p)] != .move) return error.GapPatternAnnotation;
