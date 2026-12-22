@@ -320,12 +320,18 @@ pub fn Solver(comptime Q: type) type {
         stack: ?*const Frame = null,
         /// Open goals that count as one with the goal above them.
         rewritten: usize = 0,
+        /// Whether a goal that is open is there only to be refuted.
+        refuting: bool = false,
         /// How many goals may be open.
         limit: usize = recursion.goals(recursion.default),
         depth: usize = 0,
         // Branching searches can exhaust work long before exhausting stack.
         goal_limit: usize = 8192,
         remaining: usize = 0,
+        /// Whether a goal was given up at `limit` or `goal_limit`. Whoever lowers them reads and clears it.
+        cut: bool = false,
+        /// Goals that no kept answer of the search settled at once.
+        questions: usize = 0,
         cycles: usize = 0,
         /// The lowest goal of the stack that the proofs since the last goal began rest on.
         low: usize = settled,
@@ -485,9 +491,12 @@ pub fn Solver(comptime Q: type) type {
                 }
             };
             if (comptime @hasField(@TypeOf(s.q.*), "deepest")) s.q.deepest = @max(s.q.deepest, s.depth - s.rewritten);
-            if (s.depth - s.rewritten >= s.limit or s.depth >= nesting.limit or s.remaining == 0) return overflow(g);
-            s.remaining -= 1;
-            const left = s.remaining;
+            if (s.depth - s.rewritten >= s.limit or s.depth >= nesting.limit) {
+                s.cut = true;
+                return overflow(g);
+            }
+            s.questions +%= 1;
+            const questions = s.questions;
             const key = if (s.ts.flags(g).has_infer) blk: {
                 var c: Canonical = .{ .ts = s.ts };
                 defer c.ids.deinit(s.ts.allocator());
@@ -556,6 +565,12 @@ pub fn Solver(comptime Q: type) type {
                 s.regional = s.regional or known.regional;
                 return yes;
             };
+            // Only a goal that opens is work: an answer that is there costs nothing.
+            if (s.remaining == 0) {
+                s.cut = true;
+                return overflow(g);
+            }
+            s.remaining -= 1;
             const above_asked = s.asked;
             s.asked = 0;
             defer s.asked |= above_asked;
@@ -663,7 +678,7 @@ pub fn Solver(comptime Q: type) type {
             // What every search shares needs no copy here.
             if (global and independent and !indebted and before == s.cycles and (result.status == .yes or result.failed == g)) return result;
             // An answer that asked nothing else is as cheap to find again.
-            if (again) |k2| if (before == s.cycles and left != s.remaining) {
+            if (again) |k2| if (before == s.cycles and questions != s.questions) {
                 const status: @FieldType(infer.Answer, "status") = switch (result.status) {
                     .yes => .yes,
                     .no => .no,
@@ -915,7 +930,13 @@ pub fn Solver(comptime Q: type) type {
             if (ts.flags(args).has_alias) {
                 var normalized = args;
                 const answer = try s.normalizeNamed(&normalized);
-                if (answer.status == .ambiguous and kind == .is_trait and kind.is_trait.polarity == .positive and try s.refutes(kind.is_trait)) return no(g);
+                if (answer.status == .ambiguous and kind == .is_trait and kind.is_trait.polarity == .positive) {
+                    const refuted = try s.refutes(kind.is_trait);
+                    if (refuted.status == .no) return no(g);
+                    // One that ran out says nothing. Were it ambiguous to the refutation that asks, that would try
+                    // its next impl, again down to the limit, and so would every one above it.
+                    if (refuted.status == .overflow and s.refuting) return refuted;
+                }
                 if (answer.status != .yes) return answer;
                 // What is left unchanged are aliases that nothing here defines.
                 if (normalized != try s.table.resolve(args)) {
@@ -1417,9 +1438,9 @@ pub fn Solver(comptime Q: type) type {
             }
             return try s.table.resolve(out);
         }
-        /// Whether a goal holds for no value of the associated types that it names:
+        /// `.no` where a goal holds for no value of the associated types that it names:
         /// `W<<?S as Tr>::X>: Iterator` is false for a `W` that no impl names.
-        fn refutes(s: *Self, goal: @FieldType(ty.Kind, "is_trait")) anyerror!bool {
+        fn refutes(s: *Self, goal: @FieldType(ty.Kind, "is_trait")) anyerror!Result {
             const snap = s.table.snapshot();
             defer s.table.rollback(snap);
             const regional = s.regional;
@@ -1428,9 +1449,12 @@ pub fn Solver(comptime Q: type) type {
             const mark = aliases.items.len;
             defer aliases.shrinkRetainingCapacity(mark);
             var open = goal;
-            open.args = relate.generalizeValues(s.table, goal.args, aliases, .refuse) catch |err| return if (err == error.EscapingAliasBinder) false else err;
-            if (aliases.items.len == mark) return false;
-            return (try s.prove(try s.ts.make(.{ .is_trait = open }))).status == .no;
+            open.args = relate.generalizeValues(s.table, goal.args, aliases, .refuse) catch |err| return if (err == error.EscapingAliasBinder) ambiguous else err;
+            if (aliases.items.len == mark) return ambiguous;
+            const outer = s.refuting;
+            s.refuting = true;
+            defer s.refuting = outer;
+            return s.prove(try s.ts.make(.{ .is_trait = open }));
         }
         fn valued(s: *Self, alias: @FieldType(ty.Kind, "alias"), value: Term) !Term {
             return s.ts.make(.{ .is_projection = .{ .regions = 0, .def = alias.def, .args = alias.args, .term = .of(.ty, value) } });

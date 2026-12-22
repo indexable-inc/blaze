@@ -235,11 +235,25 @@ fn overlaps(q: anytype, first: Def, second: Def) anyerror!bool {
     var unknowable = false;
     var overflowed = false;
     var passes: u32 = 0;
+    // One condition can ask for ever longer types while another tells the impls apart at once. So all get a short
+    // search first, and a long one only when that left no answer. One cut short refutes nothing.
+    const whole = .{ .limit = solver.limit, .goal_limit = solver.goal_limit };
+    var brief = true;
     // `F: Fun` can say what I is, and that can refute `I: Tr`, whichever impl comes first.
     while (true) : (passes += 1) {
         if (passes == 64) return error.OverlapOverflow;
         var left: usize = 0;
-        for (goals.items) |goal| switch ((try solver.prove(goal)).status) {
+        for (goals.items) |goal| switch (status: {
+            if (brief) {
+                solver.limit = @min(whole.limit, 16);
+                solver.goal_limit = @min(whole.goal_limit, 256);
+            }
+            defer {
+                solver.limit = whole.limit;
+                solver.goal_limit = whole.goal_limit;
+            }
+            break :status (try solver.prove(goal)).status;
+        }) {
             .yes => {},
             .no => {
                 if (try denied(q, &solver, first, goal, given)) return false;
@@ -261,7 +275,13 @@ fn overlaps(q: anytype, first: Def, second: Def) anyerror!bool {
             },
             // Division of `UInt<?A, ?B>` by a variable asks for ever longer numbers. Another
             // condition can still keep the impls apart.
-            .overflow => overflowed = true,
+            .overflow => if (brief) {
+                solver.cut = true;
+                goals.items[left] = try table.resolve(goal);
+                left += 1;
+            } else {
+                overflowed = true;
+            },
             .ambiguous => {
                 if (try solver.disjoint(goal, first) or try denied(q, &solver, first, goal, given)) return false;
                 const resolved = try table.resolve(goal);
@@ -273,7 +293,12 @@ fn overlaps(q: anytype, first: Def, second: Def) anyerror!bool {
         if (!try settle(q, &solver, first, &aliases)) return false;
         for (goals.items) |goal| {
             if (try table.resolve(goal) != goal) break;
-        } else break;
+        } else {
+            if (!brief or !solver.cut) break;
+            brief = false;
+            // What it kept can rest on a goal that was cut short.
+            cache = .{};
+        }
     }
     if (unknowable) return error.IntercrateOverlap;
     if (overflowed and !try contradictory(q, &solver, first, goals.items)) return error.OverlapOverflow;
