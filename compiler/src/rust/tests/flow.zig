@@ -360,6 +360,8 @@ test "rust.flow callable parameters take one argument tuple" {
         .{ " fn f()->usize {builtin # offset_of(R,b.1)} struct R{a:u8,b:(u8,i64)} #[rustc_intrinsic] #[lang=\"offset_of\"] const fn at<T>(v:u32,f:u32)->usize;", 0 },
         .{ " fn f()->usize {builtin # offset_of(R,c)} struct R{a:u8}", 609 },
         .{ " fn f()->usize {builtin # offset_of((u8,u8),2)}", 609 },
+        .{ "fn f(s:&mut (i32,(i32,i32)))->i32 {let mut k=||{s.1.0=1;}; s.1.1=2; k(); s.1.1}", 0 },
+        .{ "fn f(s:&mut (i32,(i32,i32)))->i32 {let mut k=||{s.1.0=1;}; s.1.0=2; k(); s.1.0}", 506 },
         .{ " fn f<'a>(mut p:P<&'a mut i32>) {g(*p)} fn g(_:&mut i32) {} #[lang=\"deref_mut\"] trait M:Deref{fn deref_mut(&mut self)->&mut Self::Target;} struct P<T>(T); impl<T> Deref for P<T>{type Target=T; fn deref(&self)->&T{&self.0}}", 596 },
         .{ " fn f(mut p:P<(i32,)>) {let (ref mut n,)=*p; *n=1;} #[lang=\"deref_mut\"] trait M:Deref{fn deref_mut(&mut self)->&mut Self::Target;} struct P<T>(T); impl<T> Deref for P<T>{type Target=T; fn deref(&self)->&T{&self.0}}", 596 },
         .{ "fn f<F:FnMut(i32,i32)->i32>(g:&mut F)->i32 {g(1,2)+g(3,4)}", 0 },
