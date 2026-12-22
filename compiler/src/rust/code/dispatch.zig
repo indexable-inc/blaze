@@ -261,6 +261,9 @@ test "rust.code assert shims and diverging calls have no return edge" {
 /// Add the coordinator's reduced program as a call to expectSource. Supply
 /// an f() -> i32 and any additional declarations its body needs.
 pub fn expectSource(source: []const u8, expected: i32) !void {
+    return expectSourceIn(.rust2024, source, expected);
+}
+pub fn expectSourceIn(edition: @import("../ids.zig").Edition, source: []const u8, expected: i32) !void {
     const mono = @import("../mono/mod.zig");
     const prefix = mono.fixture[0..comptime std.mem.indexOf(u8, mono.fixture, "fn leaf").?];
     const entry = "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{ f() }";
@@ -269,7 +272,7 @@ pub fn expectSource(source: []const u8, expected: i32) !void {
     const a = arena.allocator();
     var product: mono.Product = .{};
     errdefer std.debug.print("source {s} fault {?s}\n", .{ source, product.fault });
-    try mono.single(a, try std.mem.concat(a, u8, &.{ prefix, source, entry }), null, &product);
+    try mono.singleEdition(a, try std.mem.concat(a, u8, &.{ prefix, source, entry }), null, &product, edition);
     var code = try @import("native_test.zig").publish(a, &product.module);
     defer code.deinit();
     const run = try code.getFn(*const fn () callconv(.c) i32, 0);

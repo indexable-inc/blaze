@@ -568,6 +568,11 @@ const Walk = struct {
                 w.restore(checkpoint);
                 try w.visit(p.else_);
             },
+            .expr_with => |p| {
+                defer w.restore(checkpoint);
+                try w.many(p.entries);
+                try w.visit(p.body);
+            },
             .expr_let => |p| {
                 try w.visit(p.value);
                 try w.visit(p.pat);

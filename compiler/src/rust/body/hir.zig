@@ -111,7 +111,7 @@ pub const Node = union(enum) {
     let_: struct { pat: Pat, value: Expr },
     match: struct { value: Expr, arms: Range(Arm), source: MatchSource },
     loop: struct { body: Expr, source: LoopSource },
-    block: struct { stmts: Range(Stmt), tail: Opt(Expr), is_unsafe: bool, grant: @import("../ext/safe/hazard.zig").Set = .all, labelled: bool },
+    block: struct { stmts: Range(Stmt), tail: Opt(Expr), is_unsafe: bool, grant: @import("../ext/safe/hazard.zig").Set = .all, labelled: bool, with: ?*const With = null },
     /// `const { .. }`; a body of its own.
     const_block: Def,
     break_: struct { label: Label, value: Opt(Expr) },
@@ -141,6 +141,9 @@ pub const Node = union(enum) {
 
     pub const Base = union(enum) { none, rest, value: Expr };
 };
+
+/// What a `with` block puts in scope for its tail; its bindings are the statements before.
+pub const With = struct { witnesses: []const Def, values: []const Local };
 
 pub const MatchSource = enum { match, for_, question, await_, assign };
 pub const LoopSource = enum { loop, while_, for_ };

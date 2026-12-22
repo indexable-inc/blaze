@@ -9,6 +9,7 @@ const fold = @import("../../types/fold.zig");
 const eq = @import("../../types/relate.zig").eq;
 const solver = @import("../../types/solve/root.zig");
 const outlives = @import("../../types/outlives.zig");
+const scope = @import("../../ext/types/scope.zig");
 const T = ty.Term;
 const Def = ids.Def;
 const Expr = hir.Expr;
@@ -182,7 +183,7 @@ pub const Waits = struct {
     }
 
     /// New goals, then the ones whose variables moved.
-    fn refill(w: *Waits, c: anytype) !void {
+    pub fn refill(w: *Waits, c: anytype) !void {
         const before = w.seen;
         const journal = c.table.journal.items;
         while (w.seen < journal.len) : (w.seen += 1) {
@@ -195,6 +196,7 @@ pub const Waits = struct {
             w.restless.clearRetainingCapacity();
         }
         for (c.pending.items) |goal| {
+            if (comptime scope.supported(@TypeOf(c))) try c.scopes.record(c.a, goal);
             try w.ready.append(c.a, @intCast(w.slots.items.len));
             try w.slots.append(c.a, .{ .goal = goal, .state = .ready });
         }
@@ -322,7 +324,7 @@ fn expand(c: anytype, s: anytype) !void {
 
 // The result variable of one projection can be constrained by another
 // projection from the return type. Compare their values in the same environment.
-fn proveGoal(c: anytype, s: anytype, pred: T) anyerror!solver.Result {
+pub fn proveGoal(c: anytype, s: anytype, pred: T) anyerror!solver.Result {
     const first = try s.prove(pred);
     if (first.status == .yes or first.status == .overflow or c.ts.tag(pred) != .is_projection) return first;
     var goal = c.ts.get(pred).is_projection;
@@ -459,7 +461,8 @@ fn arguments(c: anytype, e: Expr, args: hir.Range(Expr), sig: T, receiver: bool,
 fn argument(c: anytype, a: Expr, param: T, hint: T) !void {
     if (comptime @hasDecl(@TypeOf(c.*), "hinted")) {
         const formal = try c.table.resolve(param);
-        if (try c.table.resolve(hint) != formal) {
+        // A bare variable expects nothing, and would hide the goals on `formal`.
+        if (c.ts.tag(c.table.shallow(hint)) != .infer and try c.table.resolve(hint) != formal) {
             // No argument has an unsized type, so such a hint is not a target.
             if (try unsized(c, hint)) {
                 _ = try @import("ops.zig").coerce(c, a, try c.hinted(a, c.table.shallow(hint)), formal);
@@ -673,6 +676,7 @@ fn select(c: anytype, e: Expr, x: Method, initial: T) !T {
                 },
                 .const_ptr => try c.adjust(x.receiver, .mut_to_const_ptr, target),
             }
+            if (m.receiver) |wrapped| try scope.receive(c, x.receiver, target, wrapped);
             c.resolution[@backingInt(e)] = .{ .item = .{ .def = cand.item, .args = m.args } };
             return m.sig;
         }

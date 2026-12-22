@@ -25,6 +25,7 @@ test {
     _ = body;
     _ = @import("body/check/calls.zig");
     _ = @import("types/outlives.zig");
+    _ = @import("ext/types/scope.zig");
     _ = @import("body/check/associated.zig");
     _ = @import("body/check/operator.zig");
     _ = layout;

@@ -455,6 +455,34 @@ fn Builder(comptime Names: type) type {
             if (r.res != .label) return error.LoopTarget;
             return b.labels.get(r.res.label) orelse error.LoopTarget;
         }
+        fn with(b: *B, i: I, x: @FieldType(t.Node, "expr_with")) Error!E {
+            const tr = b.tree();
+            const nodes = tr.list(x.entries);
+            const scope = try b.a.create(h.With);
+            const witnesses = try b.a.alloc(ids.Def, nodes.len);
+            const values = try b.a.alloc(h.Local, nodes.len);
+            const list = try b.a.alloc(h.Stmt, nodes.len);
+            var n: usize = 0;
+            for (nodes, 0..) |node, j| if (tr.tag(node) == .path) {
+                const r = try b.lookup(node);
+                if (r.unresolved != 0 or r.res != .def) return error.UnresolvedPath;
+                witnesses[j - n] = r.res.def;
+            } else {
+                const s = tr.as(.stmt_let, node);
+                const init = try b.expr(s.init);
+                const pat_ = try b.pat(s.pat, false);
+                // A constant's name is a pattern that binds nothing.
+                if (b.pats.items[@backingInt(pat_)] != .bind) return error.PatternSyntax;
+                values[n] = b.pats.items[@backingInt(pat_)].bind.local;
+                list[n] = .{ .let = .{ .pat = pat_, .ty = .none, .init = .of(init), .else_ = .none } };
+                n += 1;
+            };
+            const body = try b.expr(x.body);
+            scope.* = .{ .witnesses = witnesses[0 .. nodes.len - n], .values = values[0..n] };
+            const start = try reserve(h.Stmt, b.a, &b.stmts, @intCast(n));
+            @memcpy(b.stmts.items[start..][0..n], list[0..n]);
+            return b.push(i, .{ .block = .{ .stmts = .{ .start = start, .len = @intCast(n) }, .tail = .of(body), .is_unsafe = false, .labelled = false, .with = scope } });
+        }
         pub fn expr(b: *B, i: I) Error!E {
             if (b.depth >= 256) return error.BodyDepth;
             b.depth += 1;
@@ -529,6 +557,7 @@ fn Builder(comptime Names: type) type {
                     break :blk .{ .struct_ = .{ .path = try b.named(x.path), .fields = .{ .start = start, .len = @intCast(enabled.len) }, .base = if (x.base != .none) .{ .value = try b.expr(x.base) } else if (x.rest == .yes) .rest else .none } };
                 },
                 .expr_yeet => return error.YeetExpression,
+                .expr_with => |x| return b.with(i, x),
                 .expr_for => |x| try sugar.forLoop(b, i, x),
                 .expr_try => |x| try sugar.question(b, i, x.value),
                 .expr_await => |x| try sugar.awaitExpr(b, i, x.value),

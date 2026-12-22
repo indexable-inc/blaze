@@ -145,6 +145,12 @@ pub const Code = enum(u16) {
     // 60002 to 60004 are flow faults.
     write_the_type = 60005,
     no_such_member = 60006,
+    /// A `with` scope names an impl that a goal inside it does not use.
+    witness_unreached = 60007,
+    ambiguous_witness = 60008,
+    /// An opaque result type would hide the choice of a `with` scope.
+    witness_escapes = 60009,
+    not_a_witness = 60010,
     not_const = 15,
     other = 1,
 };
