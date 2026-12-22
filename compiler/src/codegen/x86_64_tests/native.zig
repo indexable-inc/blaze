@@ -79,6 +79,24 @@ test "x86 native module covers every SSA opcode and rebases address patches" {
     const fault_id = try m.addFunction(a, try fault.finish());
     var covered: std.EnumSet(ssa.Op) = .{};
     for (m.functions.items) |f| for (f.insts.items(.op)) |op| covered.insert(op);
+    // A landing pad compiles, but its module needs tables that nothing writes yet.
+    var pads: ssa.Module = .{};
+    defer pads.deinit(a);
+    var caller = try builder("caller");
+    defer caller.deinit();
+    const returned = try caller.call(0, .u64, &.{try caller.param(0)});
+    const normal = try caller.createBlock();
+    const pad = try caller.createBlock();
+    try caller.unwind(normal, pad);
+    try caller.sealBlock(normal);
+    try caller.sealBlock(pad);
+    caller.switchToBlock(normal);
+    try caller.ret(returned);
+    caller.switchToBlock(pad);
+    try caller.ret(try caller.reinterpret(try caller.caught(.cleanup), .u64));
+    _ = try pads.addFunction(a, try caller.finish());
+    for (pads.functions.items[0].insts.items(.op)) |op| covered.insert(op);
+    try std.testing.expectError(error.NoUnwindTables, x.compileModule(a, &pads, .native));
     try std.testing.expectEqual(std.EnumSet(ssa.Op).len, covered.count());
     var c = try x.compileModule(a, &m, .native);
     defer c.deinit(a);
@@ -118,9 +136,9 @@ test "x86 native module covers every SSA opcode and rebases address patches" {
     try expect(std.mem.allEqual(u8, c.asBytes()[thread.word_idx..][0..x_module.thread_site], 0x90));
     const ext = c.extern_patches.items[0];
     try expect(try global.global() == 24 and ext.sym_id == sym);
-    for ([_]u32{ global.word_idx, ext.word_idx }) |at| {
+    for ([_]u32{ global.word_idx, ext.word_idx }, [_][]const u8{ "\x48\x8d\x05\x00\x00\x00\x00", "\x48\x8b\x05\x00\x00\x00\x00" }) |at, site| {
         try expect(at >= c.fn_byte_offsets.items[id] + 3);
-        try std.testing.expectEqualSlices(u8, "\x48\x8d\x05\x00\x00\x00\x00", c.asBytes()[at - 3 ..][0..7]);
+        try std.testing.expectEqualSlices(u8, site, c.asBytes()[at - 3 ..][0..7]);
     }
 }
 

@@ -73,7 +73,7 @@ const Bodies = struct {
         var cost: rust.check.Cost = .{};
         return switch (try rust.check.body(b.a, ts, &b.q, &b.cache, d, if (b.flow) .flow else .types, &cost)) {
             .ok => null,
-            .typed => |faults| @tagName(faults[0].code),
+            .typed => |f| @tagName(f.code),
             .flow => |f| @tagName(f.code),
         };
     }
@@ -812,7 +812,7 @@ fn run(io: Io, root: S, item: S, opts: Options, w: *Io.Writer) !u8 {
     const lease = if (opts.jobs == 1) null else try pool.acquirePool(io, opts.jobs);
     defer if (lease) |l| l.release();
     const lib = try a.create(Library);
-    lib.* = try .load(a, a, io, if (lease) |l| l.pool else null);
+    lib.* = try .load(a, a, io, .{}, if (lease) |l| l.pool else null);
     const loaded = now();
 
     const lanes = try a.alloc(Lane, if (lease) |l| l.pool.threadCount() else 1);

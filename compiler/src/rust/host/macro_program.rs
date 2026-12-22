@@ -27,6 +27,14 @@ fn main() {
     let library = CString::new(library.into_vec()).unwrap();
     let out = std::env::var_os("OUT_DIR").unwrap();
     let packet = std::fs::read(std::path::Path::new(&out).join("requests")).unwrap();
+    // OUT_DIR held the packet. A macro shall see that of the crate that calls it, if any.
+    unsafe {
+        match std::env::var_os("BLAZE_MACRO_OUT") {
+            Some(own) => std::env::set_var("OUT_DIR", own),
+            None => std::env::remove_var("OUT_DIR"),
+        }
+        std::env::remove_var("BLAZE_MACRO_OUT");
+    }
     // RTLD_NOW. The library exports `Serve` under this name, and both slices
     // live throughout the call.
     let code = unsafe {

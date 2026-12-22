@@ -38,8 +38,11 @@ pub const packaged = [_]Packaged{
 
 /// Std is linked, but only what `main` reaches becomes code.
 pub const head = "#![no_main]\n#![feature(specialization, core_intrinsics, f16, f128)]\n#![allow(incomplete_features, internal_features)]\n#[unsafe(no_mangle)] pub extern \"C\" fn main(count: i32, _: *const *const u8) -> i32 { run() ^ (count - 1) }\n";
-/// The whole program as a person writes it: std's own start and `println!`.
-pub const hello = "fn main() { println!(\"hello\"); }\n";
+/// Whole programs as a person writes them, with std's own start.
+pub const whole = [_]Program{
+    .{ .name = "hello", .body = "fn main() { println!(\"hello\"); }\n" },
+    .{ .name = "panics", .body = "fn check(x: usize) { if x == 1 { panic!(\"stopped at {x}\"); } }\nfn main() { println!(\"before\"); check(std::env::args().count()); println!(\"after\"); }\n" },
+};
 pub const all = [_]Program{
     .{ .name = "unwrap_or", .body = "fn get(x: Option<i32>) -> i32 { x.unwrap_or(3) } fn run() -> i32 { get(Some(40)) - get(None) }" },
     .{ .name = "wrapping", .body = "fn run() -> i32 { (u32::MAX.wrapping_add(8).wrapping_mul(3) ^ 5u32.wrapping_sub(6)) as i32 & 127 }" },
@@ -454,6 +457,66 @@ pub const all = [_]Program{
     \\    let z: &mut dyn Marked = &mut *item;
     \\    end(z);
     \\    (h ^ unsafe { DROPPED }) & 255
+    \\}
+    },
+    .{ .name = "boxed_calls", .body =
+    \\struct Loud<'a>(&'a core::cell::Cell<u32>, u32);
+    \\impl Drop for Loud<'_> { fn drop(&mut self) { self.0.set(self.0.get().wrapping_mul(31) ^ self.1); } }
+    \\struct Wide([u64; 5], u8);
+    \\fn twice(x: u32) -> u32 { x.wrapping_mul(2) }
+    \\fn once(f: Box<dyn FnOnce(u32) -> u32 + '_>, x: u32) -> u32 { f(x) }
+    \\fn many(f: &dyn Fn(u32) -> u32, x: u32) -> u32 { f(f(x)) }
+    \\fn change(mut f: Box<dyn FnMut(u32) + '_>) { f(3); f(4); (*f)(5); }
+    \\fn wide(f: Box<dyn FnOnce(Wide, u8) -> Wide>) -> u64 { let w = f(Wide([1, 2, 3, 4, 5], 6), 7); w.0[0] ^ w.0[4] << 8 ^ (w.1 as u64) << 16 }
+    \\fn run() -> i32 {
+    \\    let log = core::cell::Cell::new(7u32);
+    \\    let mut h = 0u32;
+    \\    let loud = Loud(&log, 5);
+    \\    // The call consumes what the closure owns and frees the box.
+    \\    h = h.wrapping_mul(31) ^ once(Box::new(move |x| { let l = loud; x ^ l.1 << 4 }), 9);
+    \\    h = h.wrapping_mul(31) ^ log.get();
+    \\    { let kept = Loud(&log, 11); let _f: Box<dyn FnOnce(u32) -> u32 + '_> = Box::new(move |x| x ^ kept.1); }
+    \\    h = h.wrapping_mul(31) ^ log.get();
+    \\    // Without captures, the box owns no memory.
+    \\    h = h.wrapping_mul(31) ^ once(Box::new(|x| x.wrapping_add(40)), 1) ^ once(Box::new(twice), 21) << 3;
+    \\    let k = 6; let boxed: Box<dyn Fn(u32) -> u32 + '_> = Box::new(|x| x ^ k << 5);
+    \\    h = h.wrapping_mul(31) ^ many(&*boxed, 2) ^ many(&twice, 3) ^ boxed(1);
+    \\    let mut sum = 1u32; change(Box::new(|x| sum = sum.wrapping_mul(7) ^ x));
+    \\    h = h.wrapping_mul(31) ^ sum;
+    \\    let seed = [9u64, 8]; h = h.wrapping_mul(31) ^ wide(Box::new(move |mut w, b| { w.0[4] ^= seed[0] ^ b as u64; w.1 = b; w })) as u32;
+    \\    let unit: Box<dyn FnOnce()> = Box::new(|| ()); unit();
+    \\    let row: [Box<dyn FnOnce(u32) -> u32>; 2] = [Box::new(|x| x ^ 3), Box::new(move |x| x ^ h)];
+    \\    let mut out = 5; for f in row { out = f(out); }
+    \\    ((out ^ out >> 8 ^ out >> 16 ^ out >> 24) & 255) as i32
+    \\}
+    },
+    .{ .name = "c_enums", .body =
+    \\#[repr(i32)] #[derive(Clone, Copy)] enum Order { Less = -1, Same, More }
+    \\#[repr(u8)] #[derive(Clone, Copy)] enum Small { Low = 3, High = 250 }
+    \\#[repr(i8)] #[derive(Clone, Copy)] enum Signed { Down = -7, Up = 7 }
+    \\type Compare = extern "C" fn(*const i32, *const i32) -> Order;
+    \\unsafe extern "C" { fn qsort(base: *mut i32, count: usize, size: usize, by: Option<Compare>); }
+    \\extern "C" fn down(a: *const i32, b: *const i32) -> Order {
+    \\    let (a, b) = unsafe { (*a, *b) };
+    \\    if a > b { Order::Less } else if a == b { Order::Same } else { Order::More }
+    \\}
+    \\type Many = extern "C" fn(i64, i64, i64, i64, i64, i64, i64, Small, Signed, Small, Order, Option<&i32>, Signed) -> Signed;
+    \\extern "C" fn many(a: i64, _: i64, _: i64, _: i64, _: i64, _: i64, _: i64, h: Small, i: Signed, j: Small, k: Order, l: Option<&i32>, m: Signed) -> Signed {
+    \\    let n = a ^ h as i64 ^ (i as i64) << 3 ^ (j as i64) << 5 ^ (k as i64) << 7 ^ *l.unwrap_or(&9) as i64 ^ (m as i64) << 11;
+    \\    if n == 9827 { Signed::Down } else { Signed::Up }
+    \\}
+    \\type Plain = extern "C" fn(i64, i64, i64, i64, i64, i64, i64, u8, i8, u8, i32, *const i32, i8) -> i8;
+    \\fn run() -> i32 {
+    \\    let mut row = [4, 9, -3, 9, 1];
+    \\    unsafe { qsort(&raw mut row as *mut i32, 5, 4, Some(down)) };
+    \\    let [p, q, r, s, t] = row;
+    \\    let h = p ^ q << 1 ^ r << 2 ^ s << 3 ^ t << 4;
+    \\    let x = 400;
+    \\    let f: Many = many;
+    \\    let g: Plain = unsafe { core::mem::transmute(f) };
+    \\    let a = f(1, 2, 3, 4, 5, 6, 7, Small::High, Signed::Down, Small::High, Order::Less, Some(&x), Signed::Up);
+    \\    let b = g(1, 2, 3, 4, 5, 6, 7, 3, 7, 250, -1, core::ptr::null(), -7);
+    \\    (h ^ (a as i32) << 3 ^ b as i32) & 127
     \\}
     },
     .{ .name = "wide_floats", .body =

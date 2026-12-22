@@ -28,6 +28,12 @@ const Lane = struct {
         const insts = func.insts.slice();
         var refs: std.ArrayListUnmanaged(Ref) = .empty;
         self.addresses.clearRetainingCapacity();
+        if (func.machine) |m| for (m.refs) |r| try refs.append(a, switch (r.kind) {
+            .call => |id| .{ .call = id },
+            .function => |id| .{ .pointer = id },
+            .rodata => |off| .{ .span = .{ .off = off, .width = 1 } },
+            .global, .external => continue,
+        });
         for (insts.items(.op), 0..) |op, i| switch (op) {
             .call, .fn_ptr => try refs.append(a, if (op == .call) .{ .call = insts.items(.aux)[i] } else .{ .pointer = insts.items(.aux)[i] }),
             .str_ptr, .gep, .load8, .load16, .load32, .load64 => {
@@ -134,6 +140,7 @@ pub fn pruneUnreachableFunctions(allocator: Allocator, module: *Module, roots: [
     var queue = Queue{ .ids = try allocator.alloc(ssa.FnId, functions.len), .marks = remap };
     defer allocator.free(queue.ids);
     for (roots) |root| try queue.visit(root);
+    if (module.personality) |id| try queue.visit(id);
     // Nothing here follows data, so whatever it names stays.
     for (module.data_pointers.items) |p| if (p.target == .function) try queue.visit(p.target.function);
 
@@ -192,6 +199,7 @@ pub fn pruneUnreachableFunctions(allocator: Allocator, module: *Module, roots: [
     defer allocator.free(pinned);
     @memset(pinned, false);
     for (roots) |root| pinned[root] = true;
+    if (module.personality) |id| pinned[id] = true;
     for (module.data_pointers.items) |p| if (p.target == .function) {
         pinned[p.target.function] = true;
     };
@@ -249,6 +257,7 @@ pub fn pruneUnreachableFunctions(allocator: Allocator, module: *Module, roots: [
         kept += 1;
     }
     module.vtable_entries.items.len = kept;
+    if (module.personality) |*id| id.* = aliases[id.*];
     for (module.data_pointers.items) |*p| if (p.target == .function) {
         p.target.function = aliases[p.target.function];
     };

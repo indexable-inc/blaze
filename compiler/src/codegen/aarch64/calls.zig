@@ -31,6 +31,9 @@ code: *std.ArrayListUnmanaged(u32),
 func: *const Function,
 mode: CodegenMode,
 locs: []const types.Loc,
+/// Calls with a landing pad, for the caller's unwind tables.
+landings: *std.ArrayListUnmanaged(types.Landing),
+landing_allocator: Allocator,
 
 // SSA uses GPR homes for the raw bits. SIMD registers are live only
 // between this boundary and the actual call or return.
@@ -148,6 +151,9 @@ pub fn call(self: Calls, i: ValueId, target: Target, frame_size: u32, scratch: A
             try call_patches.append(patch_allocator, .{ .word_idx = patch_idx, .callee = callee });
         },
     }
+    if (self.func.unwinds(i)) {
+        try self.landings.append(self.landing_allocator, .of(self.func, i, @intCast(self.code.items.len)));
+    }
     if (pair) {
         if (tys[i] == .pair_ff) {
             try self.code.append(self.allocator, enc.fmovDToGpr(0, 0));
@@ -248,7 +254,7 @@ pub fn syscall(self: Calls, i: ValueId, vectors: []const u5, sum: Sum, syscall_t
     if (args.len > 6) return error.TooManyCallArgs;
 
     try self.arguments(args, null);
-    if (syscall_target == .linux_jit) {
+    if (syscall_target == .linux) {
         // The runtime helpers express traps in Darwin's numbering. Linux
         // takes the number in x8 and returns negative errors directly in x0.
         const runtime = @import("../runtime.zig");

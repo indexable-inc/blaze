@@ -8,6 +8,8 @@ const stdout_limit = 4 << 20;
 const stderr_limit = 1 << 20;
 const Header = [72]u8;
 
+pub const version = "host-transcript-v1";
+
 pub const Transcript = struct {
     generated: Digest,
     stdout: []const u8,
@@ -15,7 +17,7 @@ pub const Transcript = struct {
 
     fn checksum(self: Transcript, key: Digest) Digest {
         var h = std.crypto.hash.Blake3.init(.{});
-        cache.add(&h, "host-transcript-v1");
+        cache.add(&h, version);
         cache.add(&h, &key);
         cache.add(&h, &self.generated);
         cache.add(&h, self.stdout);

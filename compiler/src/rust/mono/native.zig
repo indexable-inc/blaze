@@ -5,6 +5,7 @@ const A = std.mem.Allocator;
 const Io = std.Io;
 const S = []const u8;
 const Result = std.process.RunResult;
+const Panic = @import("../package/cfg.zig").Panic;
 
 pub const Runner = struct {
     confined: ?*const fn (A, Io, []const S, Io.Timeout) anyerror!Result = null,
@@ -33,26 +34,44 @@ pub const Runner = struct {
 fn match(expected: Result, actual: Result) !void {
     if (!std.meta.eql(expected.term, actual.term)) return error.StatusMismatch;
     if (!std.mem.eql(u8, expected.stdout, actual.stdout)) return error.StdoutMismatch;
-    if (!std.mem.eql(u8, expected.stderr, actual.stderr)) return error.StderrMismatch;
+    if (!samePanics(expected.stderr, actual.stderr)) return error.StderrMismatch;
+}
+
+/// Equal text, but for the number of the thread in each panic message, which every run has anew.
+fn samePanics(expected: S, actual: S) bool {
+    const end = ") panicked at ";
+    var a = std.mem.splitSequence(u8, expected, end);
+    var b = std.mem.splitSequence(u8, actual, end);
+    while (a.next()) |x| {
+        const y = b.next() orelse return false;
+        const last = a.peek() == null;
+        if (last != (b.peek() == null)) return false;
+        if (last) return std.mem.eql(u8, x, y);
+        const i = std.mem.trimEnd(u8, x, "0123456789");
+        const j = std.mem.trimEnd(u8, y, "0123456789");
+        if (i.len == x.len or j.len == y.len or !std.mem.eql(u8, i, j)) return false;
+    }
+    unreachable;
 }
 
 /// The caller supplies a built-in source. An empty worker command skips the
 /// JIT and compares only the linked executable. No path from a package is allowed here.
-pub fn compare(a: A, io: Io, source: S, worker_argv: []const S, image: *const @import("../../codegen/aarch64.zig").CompiledModule, entry: u32) !void {
+/// `panic` is what the image does.
+pub fn compare(a: A, io: Io, source: S, worker_argv: []const S, image: *const Image, entry: u32, panic: Panic) !void {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const tmp = arena.allocator();
     const cwd = Io.Dir.cwd();
     const dir = try scratchDir(tmp, io);
     defer cwd.deleteTree(io, dir) catch |err| std.log.err("remove {s}: {t}", .{ dir, err });
-    const src = try std.fs.path.join(tmp, &.{ dir, "fixture.rs" });
+    const src = try std.fs.path.join(tmp, &.{ dir, "entry.rs" });
     const exe = try std.fs.path.join(tmp, &.{ dir, if (@import("builtin").os.tag == .windows) "oracle.exe" else "oracle" });
     try cwd.writeFile(io, .{ .sub_path = src, .data = source });
-    try rustc(tmp, io, &.{ "--edition=2024", "-lSystem", src, "-o", exe });
+    try rustc(tmp, io, panic, &.{ "--edition=2024", "-lSystem", try std.fmt.allocPrint(tmp, "--remap-path-prefix={s}/=", .{dir}), src, "-o", exe });
     const oracle = try Runner.fixture(tmp, io, &.{exe});
     if (worker_argv.len != 0) try match(oracle, try Runner.fixture(tmp, io, worker_argv));
     const linked = try std.fs.path.join(tmp, &.{ dir, "linked" });
-    try @import("../../codegen/macho.zig").writeExecutableFile(tmp, io, linked, image, entry, "fixture");
+    try image.write(tmp, io, linked, entry, "fixture");
     try match(oracle, try Runner.fixture(tmp, io, &.{linked}));
 }
 
@@ -67,8 +86,11 @@ pub fn scratchDir(a: A, io: Io) !S {
     return dir;
 }
 
-pub fn rustc(a: A, io: Io, args: []const S) !void {
-    const fixed = [_]S{ "rustc", "+nightly-2026-11-15", "-Cpanic=" ++ @tagName(@import("../package/cfg.zig").panic), "-Ccodegen-units=1" };
+pub fn rustc(a: A, io: Io, panic: Panic, args: []const S) !void {
+    const fixed = [_]S{ "rustc", "+nightly-2026-11-15", switch (panic) {
+        .abort => "-Cpanic=abort",
+        .unwind => "-Cpanic=unwind",
+    }, "-Ccodegen-units=1" };
     const build = try Runner.fixture(a, io, try std.mem.concat(a, S, &.{ &fixed, args }));
     if (build.term.success()) return;
     std.log.err("rustc {f}: {s}", .{ build.term, build.stderr });
@@ -91,14 +113,25 @@ test "rust.mono runner requires confinement and compares both streams and termin
     changed = original;
     changed.term = .{ .exited = 0 };
     try t.expectError(error.StatusMismatch, match(original, changed));
+    const panic = "\nthread 'main' (71) panicked at entry.rs:1:5:\nno\n";
+    try t.expect(samePanics(panic, "\nthread 'main' (9) panicked at entry.rs:1:5:\nno\n"));
+    for ([_]S{
+        "",
+        "\nthread 'main' (9) panicked at entry.rs:1:6:\nno\n",
+        "\nthread 'work' (71) panicked at entry.rs:1:5:\nno\n",
+        "\nthread 'main' () panicked at entry.rs:1:5:\nno\n",
+        panic ++ panic,
+    }) |other| try t.expect(!samePanics(panic, other));
 }
 
 const ssa = @import("../../ir/ssa/mod.zig");
-const dep = @import("../../store/dep_fn_cache.zig");
-const summary = @import("../../store/fn_summary.zig");
+const dep = @import("../../codegen/dep_fn_cache.zig");
+const summary = @import("../../codegen/fn_summary.zig");
 const artifact = @import("../../store/artifact_cache.zig");
 const arm = @import("../../codegen/aarch64/module.zig");
-const Image = @import("../../codegen/aarch64/types.zig").CompiledModule;
+const types = @import("../../codegen/aarch64/types.zig");
+const executable = @import("../../codegen/executable.zig");
+const Image = executable.Image;
 
 // Build.consider hashes the physical signature and every SSA column. Include
 // the remaining function metadata in the shard key. Bucket by code shape so
@@ -113,15 +146,25 @@ fn shard(f: *const ssa.Function) summary.FnValId {
     return key;
 }
 
-pub fn compile(a: A, io: std.Io, home: []const u8, module: *const ssa.Module, hits: *usize) !Image {
-    const compiler = summary.depKey(try artifact.compilerId(io), "rust.mono.aarch64-macos.native.v1", @splat(0), "", 0);
+/// `hits` counts functions that an earlier build left in the store. Only arm64 has one.
+pub fn compile(a: A, io: std.Io, home: []const u8, target: executable.Target, module: *const ssa.Module, hits: *usize) !Image {
+    return switch (target) {
+        .aarch64_macos => .{ .aarch64_macos = try leaves(a, io, home, .native, target.features(), module, hits) },
+        .aarch64_linux => .{ .aarch64_linux = try leaves(a, io, home, .linux, target.features(), module, hits) },
+        .x86_64_linux => .{ .x86_64_linux = try @import("../../codegen/x86_64.zig").compileModule(a, module, .native) },
+    };
+}
+
+fn leaves(a: A, io: std.Io, home: []const u8, mode: types.CodegenMode, cpu: types.CpuFeatures, module: *const ssa.Module, hits: *usize) !types.CompiledModule {
+    const compiler = summary.depKey(try artifact.compilerId(io), "rust.mono.aarch64.v1", @splat(0), "", 0);
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const scratch = arena.allocator();
     var cache: dep.Build = .{
         .store = .{ .io = io, .dir = try dep.openDir(io, home) },
         .compiler = compiler,
-        .cpu = .native(),
+        .mode = mode,
+        .cpu = cpu,
         .arena = scratch,
         .tier = 0,
     };
@@ -178,9 +221,9 @@ test "rust.mono native leaves survive renaming and reordering but invalidate on 
         if (case.first) _ = try m.addFunction(a, f);
         _ = try m.addFunction(a, try caller.finish());
         if (!case.first) _ = try m.addFunction(a, f);
-        const expected = try arm.compileModule(a, &m, .native, .native());
+        const expected = try arm.compileModule(a, &m, .native, executable.Target.aarch64_macos.features());
         var hits: usize = 0;
-        const actual = try compile(a, t.io, home, &m, &hits);
+        const actual = (try compile(a, t.io, home, .aarch64_macos, &m, &hits)).aarch64_macos;
         try t.expectEqual(case.hits, hits);
         try t.expectEqualStrings(case.name, m.functions.items[id].name);
         try t.expectEqualSlices(u32, expected.words.items, actual.words.items);

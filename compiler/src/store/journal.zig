@@ -98,7 +98,7 @@ fn replay(a: A, io: Io, file: Io.File, keys: []const Id, results: []?Id) !Head {
     var s: Head = .{ .next_slot = governs.next_slot };
     // The caller holds the inode lock through replay. Map only the
     // committed prefix and verify the entire chain before returning.
-    const os_fast = @import("os_fast.zig");
+    const os_fast = @import("../fast/os_fast.zig");
     const mapping = try os_fast.mapReadOnly(file, io, @intCast(limit));
     defer os_fast.releaseMapping(mapping);
     while (limit - s.end >= 80) {

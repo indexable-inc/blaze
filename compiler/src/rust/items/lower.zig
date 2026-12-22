@@ -295,7 +295,9 @@ pub fn constant(q: anytype, d: Def, c: *Context, n: Index, expected: ty.Ty) Erro
     }
     const target = q.find(d, outer) orelse q.find(d, n) orelse return q.fail(d, "unindexed constant expression");
     if (q.kind(target) != .anon_const) return q.fail(d, "constant expression definition");
-    return q.types.make(.{ .ct_unevaluated = .{ .def = target, .args = try q.identity(d) } });
+    // The default of a parameter can name only the ones before it.
+    const args = if (c.generics) |g| try @import("generics.zig").parameters(q, g) else try q.identity(d);
+    return q.types.make(.{ .ct_unevaluated = .{ .def = target, .args = args } });
 }
 
 fn literal(q: anytype, d: Def, n: Index, expected: ty.Ty, negative: bool) Error!ty.Const {
@@ -366,18 +368,23 @@ fn number(text: []const u8, expected: ty.Kind) error{ Overflow, InvalidCharacter
 const Captures = struct {
     names: IdMap(ids.Symbol, void) = .empty,
     precise: bool = false,
+    /// Inside `Fn(&T)` or `fn(&T)`, which name what they leave out themselves.
+    binds: bool = false,
 
     fn visit(self: *Captures, q: anytype, d: Def, n: Index) Error!void {
         const src = q.source(d);
         const tr = &src.tree;
         switch (tr.get(n)) {
-            .lifetime => try self.names.put(q.a, src.tokens.text[@backingInt(tr.token(n))], {}),
-            .bound_outlives => |x| try self.names.put(q.a, src.tokens.text[@backingInt(x.lifetime)], {}),
+            .lifetime => try self.add(q, src.tokens.text[@backingInt(tr.token(n))]),
+            .bound_outlives => |x| try self.add(q, src.tokens.text[@backingInt(x.lifetime)]),
             .ty_ref => |x| {
-                if (x.lifetime.unwrap()) |lt| try self.names.put(q.a, src.tokens.text[@backingInt(lt)], {});
+                try self.add(q, if (x.lifetime.unwrap()) |lt| src.tokens.text[@backingInt(lt)] else try q.symbol("'_"));
                 try self.visit(q, d, x.ty);
             },
-            inline .bound_use, .bound_trait, .path, .segment, .angle_args, .paren_args, .assoc_eq, .assoc_bound, .ty_path, .ty_ptr, .ty_slice, .ty_array, .ty_union, .ty_via, .ty_tuple, .ty_paren, .ty_impl, .ty_dyn, .ty_fn, .param => |x| {
+            inline .bound_use, .bound_trait, .path, .segment, .angle_args, .paren_args, .assoc_eq, .assoc_bound, .ty_path, .ty_ptr, .ty_slice, .ty_array, .ty_union, .ty_via, .ty_tuple, .ty_paren, .ty_impl, .ty_dyn, .ty_fn, .param => |x, tag| {
+                const binds = self.binds;
+                defer self.binds = binds;
+                if (tag == .paren_args or tag == .ty_fn) self.binds = true;
                 inline for (comptime std.meta.fieldNames(@TypeOf(x))) |field| {
                     const child = @field(x, field);
                     if (@TypeOf(child) == tree.List) {
@@ -390,16 +397,27 @@ const Captures = struct {
         }
     }
 
+    fn add(self: *Captures, q: anytype, text: ids.Symbol) Error!void {
+        if (self.binds and text == try q.symbol("'_")) return;
+        try self.names.put(q.a, text, {});
+    }
+
     fn has(self: Captures, name: ids.Symbol) bool {
         return self.names.contains(name);
     }
 };
 
+/// A method that a trait declares or an impl gives to one.
+fn ofTrait(q: anytype, d: Def) bool {
+    const owner = q.parent(d) orelse return false;
+    return q.kind(owner) == .trait or q.kind(owner) == .impl and q.node(owner).item_impl.trait != .none;
+}
+
 pub fn opaqueType(q: anytype, d: Def, c: *Context, target: Def) Error!ty.Ty {
     const src = q.source(target);
     const node = q.row(target).place.node;
     const edition = src.tokens.editionAt(@backingInt(src.tree.token(node)));
-    var all = edition == .rust2024 or edition == .blaze or q.kind(d) == .assoc_fn;
+    var all = edition == .rust2024 or edition == .blaze or q.kind(d) == .assoc_fn and ofTrait(q, d);
     var set: Captures = .{};
     defer set.names.deinit(q.a);
     switch (src.tree.get(node)) {
@@ -429,7 +447,7 @@ pub fn opaqueType(q: anytype, d: Def, c: *Context, target: Def) Error!ty.Ty {
     if (!all) {
         for (args[0..original.len]) |*arg| {
             if (arg.sort != .region) continue;
-            if (!(inferred and arg.term() == c.output.?) and !set.has(q.types.get(arg.term()).re_param.name)) arg.* = .of(.region, .re_erased);
+            if (!(inferred and arg.term() == c.output.?) and !set.has(q.types.get(arg.term()).re_param.name)) arg.* = .of(.region, .re_static);
         }
     }
     // Early parameters retain their indices. Late regions follow in binder order.

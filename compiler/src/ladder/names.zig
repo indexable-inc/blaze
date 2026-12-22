@@ -394,7 +394,7 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
     if (vendored or !@import("builtin").is_test) {
         const dir = if (vendored) base.? else try session_mod.pinned(a);
         const library = try a.create(Library);
-        library.* = try .open(a, backing, io, dir, dir_scripts, lease.pool);
+        library.* = try .open(a, backing, io, dir, .{}, dir_scripts, lease.pool);
         base_library = library;
         defer library.front.lane.deinit();
         const plan = &library.plan;
@@ -489,6 +489,7 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
         if (dir_scripts) |home| lane.scripts = try Replay.open(lane.keep.allocator(), io, home);
         lane.cache = .{ .a = lane.registry.allocator(), .io = io, .src_dir = if (corpus != null) packages.items[0].base else try path.join(a, &.{ dir, "src" }), .index_dir = try path.join(a, &.{ dir, "index" }) };
     }
+    if (dir_scripts != null and lanes[0].scripts == null) try w.writeAll("no build script outputs with the keys of this source, so their crates are blocked; run: zig build host-scripts && zig-out/bin/blaze-ladder-dev --scripts ~/.blaze/corpus\n");
     defer for (lanes) |*lane| {
         if (lane.scripts) |*replay| replay.close();
         lane.scratch.deinit();

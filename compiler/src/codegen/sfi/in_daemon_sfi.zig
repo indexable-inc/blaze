@@ -5,7 +5,7 @@ const builtin = @import("builtin");
 pub const supported = builtin.os.tag == .macos and builtin.cpu.arch == .aarch64;
 const active = 65536;
 const Mapping = []align(std.heap.page_size_min) u8;
-const encoding = @import("inproc_sfi_exec.zig");
+const encoding = @import("../../accel/inproc_sfi_exec.zig");
 const gate = encoding.gate;
 const leave = encoding.leave;
 pub const SfiVerifyError = error{ ReservedGate, EmptyCode, ForbiddenInstruction, ForbiddenRegisterClobber, UnconfinedMemoryAccess, BranchOutOfBounds, UnsupportedOpcode, Fallthrough };
@@ -255,7 +255,7 @@ comptime {
     );
 }
 
-const jit = @import("../tier0/tier0_aarch64.zig");
+const jit = @import("../tier0_aarch64.zig");
 pub const GuestHandle = struct {
     slab: Mapping,
     code: Mapping,
@@ -264,10 +264,10 @@ pub const GuestHandle = struct {
     fn init(comptime policy: Policy) !GuestHandle {
         if (!supported) return error.UnsupportedPlatform;
         const guard = if (policy == .batch) std.heap.pageSize() else 0;
-        const slab = try @import("../store/os_fast.zig").mmap(null, (1 << 32) + active + guard, .{}, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
-        errdefer @import("../store/os_fast.zig").munmap(slab);
+        const slab = try @import("../../fast/os_fast.zig").mmap(null, (1 << 32) + active + guard, .{}, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+        errdefer @import("../../fast/os_fast.zig").munmap(slab);
         const base = slab.ptr + guard;
-        if (@import("../store/os_fast.zig").mprotect(@ptrCast(@alignCast(base)), active, .{ .READ = true, .WRITE = true }) != 0) return error.GuestCommitFailed;
+        if (@import("../../fast/os_fast.zig").mprotect(@ptrCast(@alignCast(base)), active, .{ .READ = true, .WRITE = true }) != 0) return error.GuestCommitFailed;
         const code = try jit.mapJitSlab(active);
         return .{ .slab = slab, .code = code, .ctx = .{ .guest_base = base, .committed_len = active, .strict = @intFromBool(policy != .capabilities) } };
     }
@@ -276,8 +276,8 @@ pub const GuestHandle = struct {
     }
     pub fn deinit(self: *GuestHandle) void {
         if (!supported) return;
-        @import("../store/os_fast.zig").munmap(self.code);
-        @import("../store/os_fast.zig").munmap(self.slab);
+        @import("../../fast/os_fast.zig").munmap(self.code);
+        @import("../../fast/os_fast.zig").munmap(self.slab);
         self.* = undefined;
     }
     fn reset(self: *GuestHandle, reset_bytes: usize) void {
@@ -387,9 +387,9 @@ pub const SfiEngine = struct {
     }
 };
 
-const clock_gettime_nsec_np = @import("../store/os_fast.zig").clock_gettime_nsec_np;
-const posix_spawn = @import("../store/os_fast.zig").posix_spawn;
-const waitpid = @import("../store/os_fast.zig").waitpid;
+const clock_gettime_nsec_np = @import("../../fast/os_fast.zig").clock_gettime_nsec_np;
+const posix_spawn = @import("../../fast/os_fast.zig").posix_spawn;
+const waitpid = @import("../../fast/os_fast.zig").waitpid;
 pub fn benchPosixSpawnTrue(iters: usize) !u64 {
     if (!supported) return error.UnsupportedPlatform;
     if (iters == 0) return error.EmptyBenchmark;

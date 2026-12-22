@@ -114,7 +114,11 @@ fn term(types: ty.Types, p: G.Param, index: u32) E!ty.Term {
 }
 
 pub fn identity(q: anytype, d: Def) E!ty.List {
-    var g = try q.generics(d);
+    return parameters(q, try q.generics(d));
+}
+
+pub fn parameters(q: anytype, own: *const G) E!ty.List {
+    var g = own;
     const count = g.count();
     if (count == 0) return .no_args;
     var buf: [16]ty.Arg = undefined;

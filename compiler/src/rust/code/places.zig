@@ -165,7 +165,7 @@ pub const Slot = struct {
                 if (fields.len != 2 or field.index >= 2) return error.GapTupleField;
                 s.t = fields[field.index].term();
                 if (s.t != field.ty) return error.InvalidField;
-                if (lower.wide(fields[0].term())) {
+                if (lower.wide(c.ts, fields[0].term())) {
                     if (fields[1].term() != ty.Ty.bool) return error.GapNestedPair;
                     s.id += field.index * 2;
                 } else {
@@ -375,8 +375,8 @@ fn reservePlace(c: *C, a: std.mem.Allocator, p: g.Place) !void {
     if (c.ts.tag(t) == .fn_def or values.empty(t)) {
         // Even a zero-sized borrow requires a non-null address.
         homes[id].base = try c.b.stackAlloc(1, 1);
-    } else if (lower.wide(t) or slices.fat(c.ts, c.records, t)) {
-        const base = try c.b.stackAlloc(16, if (lower.wide(t)) 16 else 8);
+    } else if (lower.wide(c.ts, t) or slices.fat(c.ts, c.records, t)) {
+        const base = try c.b.stackAlloc(16, if (lower.wide(c.ts, t)) 16 else 8);
         homes[id] = .{ .base = base, .size = 8 };
         homes[id + 1] = .{ .base = base, .size = 8, .offset = 8 };
     } else if (records_api.nominal(c.ts, t)) {
@@ -418,6 +418,8 @@ pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
     const v = switch (r) {
         .thread_local => |def| try lower.constants.threadAddress(c, dest.t, def),
         inline .binary, .unchecked => |op| if (op.op == .offset) try arrays.offsetPointer(c, dest.t, op.lhs, op.rhs) else return error.GapPointerRvalue,
+        // The word of an object beside its address is a pointer too.
+        .unary => |x| if (x.op == .ptr_metadata) try slices.metadata(c, dest.t, x.value) else return error.GapPointerRvalue,
         .use => |op| blk: {
             if (try c.operandType(op) != dest.t) return error.PointerTypeMismatch;
             break :blk try c.operand(op);
@@ -427,8 +429,6 @@ pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
             if (try pointee(c.ts, dest.t) != src.t) return error.PointerTypeMismatch;
             break :blk try src.address(c);
         },
-        // The vtable word beside an object's address is itself a thin pointer.
-        .unary => |x| if (x.op == .ptr_metadata) try slices.metadata(c, dest.t, x.value) else return error.GapPointerRvalue,
         .cast => |x| blk: {
             const src = try c.operandType(x.value);
             if (x.kind == .reify_fn) {
@@ -439,7 +439,7 @@ pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
                 break :blk try @import("dispatch.zig").pointer(c, src);
             }
             if (x.kind == .with_exposed_provenance) {
-                if (lower.wide(src)) break :blk (try c.pair(x.value)).lo;
+                if (lower.wide(c.ts, src)) break :blk (try c.pair(x.value)).lo;
                 break :blk try (try c.integer(x.value)).extend(c.b, try c.operand(x.value));
             }
             if (x.kind != .ptr_to_ptr and x.kind != .fn_ptr_to_ptr and x.kind != .unsafe_fn) return error.GapPointerCast;

@@ -789,6 +789,7 @@ fn condition(s: anytype, e: hir.Expr, yes: g.Block, no: g.Block, legacy: ?*usize
 
 pub fn letElse(s: anytype, p: hir.Pat, value: hir.Expr, other: hir.Expr, o: hir.Origin) anyerror!void {
     const mark = s.active.items.len;
+    try @import("adjust.zig").extends(s, p, value);
     const subject = try Subject.evaluate(s, value);
     const enter = try s.block();
     const failure = try s.block();

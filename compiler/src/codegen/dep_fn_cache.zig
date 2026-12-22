@@ -5,8 +5,8 @@ const std = @import("std");
 const pool = @import("../fast/work_pool.zig");
 const jit = @import("jit_image.zig");
 const summary = @import("fn_summary.zig");
-const types = @import("../codegen/aarch64/types.zig");
-const enc = @import("../codegen/aarch64/enc.zig");
+const types = @import("aarch64/types.zig");
+const enc = @import("aarch64/enc.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Hash = summary.FnValId;
@@ -241,6 +241,8 @@ pub const Build = struct {
     store: Store,
     arena: Allocator,
     compiler: Hash,
+    /// Not in the shard key: only system calls depend on it, and no function with one is stored.
+    mode: types.CodegenMode,
     /// Read by both the shard key and compileWithDeps, so they cannot differ.
     cpu: types.CpuFeatures,
     tier: u8,
@@ -385,6 +387,7 @@ test "store.store_tests. BZFN batch keeps identical names in separate dependency
     }
     for (0..2) |pass| {
         var cache: Build = .{
+            .mode = .native,
             .cpu = .{},
             .arena = a,
             .compiler = @splat(1),

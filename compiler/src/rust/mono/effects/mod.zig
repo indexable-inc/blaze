@@ -22,10 +22,11 @@ const Sink = struct {
             .simple => |simple| switch (simple) {
                 .rotate_left, .rotate_right, .caller_location, .pointer_distance, .raw_equal, .value_size, .value_alignment, .vtable_size, .vtable_alignment => {},
                 .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store => self.seed(.state),
+                .catch_panic => self.unknown(),
                 .va_arg, .widen_add_pairs, .byte_sign_mask => error.GapIntrinsicAbi,
             },
             .vector => {},
-            .atomic, .transfer => self.seed(.state),
+            .atomic, .transfer, .barrier => self.seed(.state),
         };
         const target = self.ids.get(op.constant.ty) orelse return self.unknown();
         try self.edges.append(self.a, if (target.symbol != null) self.jobs + target.id else target.id);
@@ -47,8 +48,8 @@ pub fn check(queue: anytype) !void {
         sink.bits = 0;
         const d = queue.ts.get(job.key).fn_def.def;
         queue.out.at = d;
-        if (job.bounds != null or job.shim != null or queue.closures.items.contains(job.key)) {
-            names[i] = if (job.bounds != null) "<bounds>" else if (job.shim != null) "<fn pointer>" else "<closure>";
+        if (job.bounds != null or job.machine != null or job.shim != null or queue.closures.items.contains(job.key)) {
+            names[i] = if (job.bounds != null) "<bounds>" else if (job.machine != null) "<assembly>" else if (job.shim != null) "<fn pointer>" else "<closure>";
             allowed[i] = row.all;
         } else {
             names[i] = queue.q.text(queue.q.name(d));
@@ -63,6 +64,8 @@ pub fn check(queue: anytype) !void {
         }
         if (job.forward) |to| {
             if (to) |target| try sink.edges.append(a, queue.ids.get(target).?.id);
+        } else if (job.machine != null) {
+            sink.unknown();
         } else if (job.external != null) {
             sink.bits |= allowed[i];
         } else if (job.bounds) |target| {

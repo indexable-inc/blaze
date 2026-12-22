@@ -20,7 +20,7 @@ description: Load when changing compiler semantics, lowering or cache keys, inve
 
 Compare the inputs read on a miss with the key, varying each independently.
 [Key.valId](../../../compiler/src/store/artifact_cache.zig) identifies a dependency bundle
-regardless of compression or placement. [Config.key](../../../compiler/src/store/dep_fn_cache.zig)
+regardless of compression or placement. [Config.key](../../../compiler/src/codegen/dep_fn_cache.zig)
 adds function path, monomorphization, target and optimization tier.
 When splicing, preserve record order because calls and pointers index records.
 Keep borrows within the mapping lifetime. Change format identity for incompatible bytes.

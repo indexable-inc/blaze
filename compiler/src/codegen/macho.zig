@@ -19,6 +19,7 @@ const CompiledModule = aarch64.CompiledModule;
 const FnId = ssa.FnId;
 
 const wire = @import("macho_layout.zig");
+const macho_unwind = @import("macho_unwind.zig");
 const threads = @import("macho_threads.zig");
 pub const MachOError = wire.Imports.Error || error{
     InvalidThreadLocal,
@@ -141,15 +142,23 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
     if (plan != null) syms[syms.len - 1] = threads.bootstrap;
     for (compiled.extern_syms.items, 0..) |symbol, k| syms[k] = symbol;
     const pointers = compiled.data_pointers;
+    const unwinds = compiled.unwind.len != 0;
     const has_got = syms.len != 0 or pointers.len != 0;
-    var imports = try wire.Imports.init(allocator, syms, compiled.globals.len != 0, thread_sections);
+    var imports = try wire.Imports.init(allocator, syms, compiled.globals.len != 0, thread_sections, unwinds);
     defer imports.deinit(allocator);
     // ADRP uses 4 KiB PC pages. Match the page-aligned MAP_JIT base.
     if (!ssa.Module.validGlobalAlignment(compiled.globals_alignment)) return error.InvalidGlobalAlignment;
     if (compiled.globals.len > std.math.maxInt(u32)) return error.ImageTooLarge;
     const globals_size = wire.alignUp64(compiled.globals.len, wire.PAGE_SIZE);
-    const code_off = wire.payloadOffset(has_got, compiled.globals.len != 0, thread_sections, 4096);
-    const text_seg_size: u64 = wire.alignUp64(code_off + payload.len + if (plan) |p| p.codeSize() else 0, wire.PAGE_SIZE);
+    const code_off = wire.payloadOffset(has_got, compiled.globals.len != 0, thread_sections, unwinds, 4096);
+    const code_end = code_off + payload.len + if (plan) |p| p.codeSize() else 0;
+    const unwind: ?wire.UnwindSections = if (unwinds) .{
+        .index = wire.alignUp64(code_end, 4),
+        .index_size = macho_unwind.size(&compiled.unwind),
+        .frames = code_off + compiled.unwind.frames,
+        .frames_size = compiled.unwind.len,
+    } else null;
+    const text_seg_size: u64 = wire.alignUp64(if (unwind) |u| u.index + u.index_size else code_end, wire.PAGE_SIZE);
     if (text_seg_size > std.math.maxInt(u32)) return error.ImageTooLarge;
 
     // Chained binds have 24-bit ordinals and DYLD_CHAINED_IMPORT has 23-bit name offsets.
@@ -218,6 +227,7 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
         .globals_alignment = compiled.globals_alignment,
         .symbols = syms.len,
         .threads = thread_sections,
+        .unwind = unwind,
         .imports = &imports,
         .fixups_size = fixups_size,
         .signature = signature,
@@ -275,6 +285,7 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
         const rest: [2]u32 = if (gp.target == .thread) threads.call else @splat(aarch64.enc.NOP);
         for (rest, 2..) |word, k| std.mem.writeInt(u32, img[file_off + k * 4 ..][0..4], word, .little);
     }
+    if (unwind) |u| macho_unwind.write(&compiled.unwind, img[@intCast(u.index)..][0..@intCast(u.index_size)], @intCast(code_off), @intCast(code_off + code_len));
     if (plan) |p| try p.writeCode(img[@intCast(code_off + payload.len)..], wire.PAGEZERO_SIZE + code_off + payload.len, globals_vmaddr);
 
     if (has_got) {
@@ -385,46 +396,6 @@ fn emitImage(allocator: Allocator, compiled: *const CompiledModule, entry_fn: Fn
     return img;
 }
 
-/// Emits a signed Mach-O binary and writes it to `path` with executable permissions (`0o755`).
-pub fn writeExecutableFile(
-    allocator: Allocator,
-    io: std.Io,
-    path: []const u8,
-    compiled: *const CompiledModule,
-    entry_fn: FnId,
-    identifier: []const u8,
-) !void {
-    const bytes = try emitExecutable(allocator, compiled, entry_fn, identifier);
-    defer allocator.free(bytes);
-
-    try publishImage(allocator, io, path, bytes);
-}
-
-pub fn publishImage(allocator: Allocator, io: std.Io, path: []const u8, bytes: []const u8) !void {
-    // Write to a fresh sibling temporary file and atomically rename into `path`.
-    // This preserves any existing binary on failure AND guarantees a brand-new inode
-    // so macOS never reuses a stale kernel code-signature (`csblob`) cache entry.
-    const pid = @import("../store/gc.zig").processId();
-    const tmp_path = try std.fmt.allocPrint(allocator, "{s}.blaze-tmp.{d}", .{ path, pid });
-    defer allocator.free(tmp_path);
-
-    {
-        const file = try std.Io.Dir.createFileAbsolute(io, tmp_path, .{
-            .exclusive = true,
-            .permissions = if (@import("builtin").os.tag == .windows) .default_file else .fromMode(0o755),
-        });
-        errdefer std.Io.Dir.deleteFileAbsolute(io, tmp_path) catch {};
-        defer file.close(io);
-        try file.writeStreamingAll(io, bytes);
-        // Creation normally supplied the final mode. Only change metadata
-        // when the caller's umask removed permissions.
-        if (builtin.os.tag != .windows and (try file.stat(io)).permissions.toMode() & 0o7777 != 0o755)
-            try file.setPermissions(io, .fromMode(0o755));
-    }
-    errdefer std.Io.Dir.deleteFileAbsolute(io, tmp_path) catch {};
-    try std.Io.Dir.renameAbsolute(tmp_path, path, io);
-}
-
 /// Trusted metadata for one cold image and its descendants. Deltas retain
 /// the base UUID and all addresses. Relocation or data changes require a cold link.
 pub const DeltaLayout = struct {
@@ -442,11 +413,13 @@ pub const DeltaLayout = struct {
 };
 
 pub fn writeDeltaBase(allocator: Allocator, io: std.Io, path: []const u8, compiled: *const CompiledModule, entry_fn: FnId, identifier: []const u8) !DeltaLayout {
+    // A patch keeps every table of the base, and the frame of a changed function would no longer be in them.
+    if (compiled.unwind.len != 0) return error.NoUnwindTables;
     var layout: DeltaLayout = undefined;
     const bytes = try emitImage(allocator, compiled, entry_fn, identifier, &layout);
     defer allocator.free(bytes);
     errdefer layout.deinit(allocator);
-    try publishImage(allocator, io, path, bytes);
+    try @import("executable.zig").publish(allocator, io, path, bytes);
     return layout;
 }
 

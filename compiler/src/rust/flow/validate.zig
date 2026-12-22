@@ -65,6 +65,7 @@ fn operand(b: *const g.Body, op: g.Operand) !void {
                     }
                 },
                 .term => |t| try term(t),
+                .assembly => |i| if (i >= b.asms.len) return error.InvalidAsm,
                 .zero_sized, .static, .bytes => {},
             }
         },
@@ -243,11 +244,6 @@ fn terminator(b: *const g.Body, t: g.Terminator, cleanup: bool) !void {
             try onlyBuilt(b);
             try edge(b, f.real, cleanup);
             try unwind(b, f.unwind, cleanup);
-        },
-        .asm_ => |a| {
-            if (a.index >= b.asms.len) return error.InvalidAsm;
-            try targets(b, a.targets, cleanup);
-            try unwind(b, a.unwind, cleanup);
         },
     }
 }
