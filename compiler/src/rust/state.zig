@@ -433,7 +433,6 @@ pub const Gap = error{
     GapVirtualMethod,
     GapVtable,
     GapVtableMethod,
-    GapWideBitOperation,
     GapWideDiscriminant,
     GapWideInteger,
     GapWideRvalue,

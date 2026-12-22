@@ -51,7 +51,7 @@ pub const Product = struct {
     bytes: u64 = 0,
 };
 
-const Job = struct { bounds: ?ssa.FnId = null, shim: ?ssa.FnId = null, assertions: ?*const adapters.Assertions = null, external: ?u32 = null, foreign: T = .err, key: T, depth: u32, body: Body = undefined, c: bool, failure: ?anyerror = null };
+const Job = struct { forward: ??T = null, bounds: ?ssa.FnId = null, shim: ?ssa.FnId = null, assertions: ?*const adapters.Assertions = null, external: ?u32 = null, foreign: T = .err, key: T, depth: u32, body: Body = undefined, c: bool, failure: ?anyerror = null };
 const Checked = struct { h: rust.hir.Body, t: rust.typed.Typed };
 const Answer = @import("../types/solve/constant.zig").Answer;
 const Item = @FieldType(@FieldType(rust.graph.Constant, "value"), "item");
@@ -119,7 +119,8 @@ pub const Queue = struct {
 
     program: ?*Program = null,
     evaluating: IdMap(Item, void) = .empty,
-    /// Set when only types ask this queue. Nothing in scratch then outlives the outermost constant.
+    /// Set when only types ask this queue. Nothing in scratch then outlives the outermost constant,
+    /// except checked bodies, which stay in `a`: many constants call the same few functions.
     arena: ?*std.heap.ArenaAllocator = null,
     answers: IdMap(Item, Answer) = .empty,
 
@@ -160,7 +161,6 @@ pub const Queue = struct {
         self.out.step = step;
         self.out.constant = at;
         if (self.evaluating.count() == 0) if (self.arena) |arena| {
-            self.checked.clearRetainingCapacity();
             self.closures = .{};
             _ = arena.reset(.{ .retain_with_limit = 1 << 20 });
         };
@@ -375,7 +375,8 @@ pub const Queue = struct {
         if (q.node(f.def) != .item_fn) return error.GapBodyOrigin;
         if (has(q, f.def, "linkage")) return error.GapLinkage;
         if (has(q, f.def, "export_name")) return error.GapExportName;
-        const foreign = q.node(f.def).item_fn.body == .none;
+        const forward = self.dispatch.forwards.get(key);
+        const foreign = forward == null and q.node(f.def).item_fn.body == .none;
         const signature = try q.signature(f.def);
         if (signature.is_async) return error.GapAsyncBody;
         const sig = try self.represent(signature.sig, f.args);
@@ -400,7 +401,8 @@ pub const Queue = struct {
         } else null;
         const id = std.math.cast(u32, self.jobs.items.len) orelse return error.TooManyInstances;
         try self.ids.put(self.a, key, .{ .id = id, .signature = sig, .location = try adapters.tracked(q, f.def) });
-        try self.jobs.append(self.a, .{ .external = symbol, .foreign = c_sig, .key = key, .depth = depth, .c = abi == self.c });
+        try self.jobs.append(self.a, .{ .external = symbol, .foreign = c_sig, .key = key, .depth = depth, .c = abi == self.c, .forward = forward });
+        if (forward) |to| if (to) |provider| try self.demand(provider, depth + 1);
         self.out.chain = @max(self.out.chain, depth);
     }
 
@@ -454,8 +456,9 @@ pub const Queue = struct {
         const checked = if (self.checked.get(d)) |known| known orelse return self.refused(.bodies, error.BodyNeedsItself) else checked: {
             try self.checked.put(self.a, d, null);
             errdefer _ = self.checked.remove(d);
-            const h = rust.body.lower(self.scratch, home, d, home.symbols) catch |err| return self.refused(.bodies, err);
-            const t = rust.body.checkCached(self.scratch, self.ts, q, &h, home.options.edition, &self.solve_cache) catch |err| return self.refused(.bodies, err);
+            const keep = if (self.arena != null) self.a else self.scratch;
+            const h = rust.body.lower(keep, home, d, home.symbols) catch |err| return self.refused(.bodies, err);
+            const t = rust.body.checkCached(keep, self.ts, q, &h, home.options.edition, &self.solve_cache) catch |err| return self.refused(.bodies, err);
             if (t.faults.len != 0) {
                 const f = t.faults[0];
                 var text: std.Io.Writer.Allocating = .init(self.a);
@@ -468,7 +471,7 @@ pub const Queue = struct {
                 if (f.member) self.out.member = home.symbols.get(f.name);
                 return self.refused(.bodies, if (f.code.state() == .gap) error.GapBody else error.BodyFault);
             }
-            const done = try self.scratch.create(Checked);
+            const done = try keep.create(Checked);
             done.* = .{ .h = h, .t = t };
             self.checked.putAssumeCapacity(d, done);
             break :checked done;
@@ -660,6 +663,7 @@ pub const Queue = struct {
         const job = self.jobs.items[i];
         if (job.bounds) |target| return adapters.bounds(a, target, self.ids.get(job.key).?.location);
         const opts = self.options(job);
+        if (job.forward) |to| return adapters.forward(a, self.ts, self.ids.get(job.key).?.signature, job.c, if (to) |target| self.ids.get(target).? else null, opts);
         if (job.shim != null) return calls.shim(a, self.ts, self.ids.get(job.key).?, adapters.definitionSite(self.q, self.ts.get(job.key).fn_def.def), opts);
         return if (job.external) |symbol| try adapters.thunk(a, self.ts, job.foreign, symbol, opts) else try rust.code.lowerWith(a, self.ts, &job.body, opts);
     }
@@ -673,7 +677,7 @@ pub const Queue = struct {
 
     fn prepare(self: *Queue, i: usize) !void {
         const job = self.jobs.items[i];
-        if (job.external == null and job.bounds == null and job.shim == null) {
+        if (job.external == null and job.bounds == null and job.shim == null and job.forward == null) {
             const f = self.ts.get(job.key).fn_def;
             self.out.at = f.def;
             const g = try self.specialize(try self.graph(f.def, f.args), f.args, job.depth);
