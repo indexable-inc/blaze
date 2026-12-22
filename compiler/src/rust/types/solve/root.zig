@@ -394,7 +394,12 @@ pub fn Solver(comptime Q: type) type {
         }
         fn choose(s: *Self, tr: Def, args: Term, neg: bool, constness: ty.Constness, out: *?Instance) anyerror!?Result {
             const self = s.ts.items(args)[0].term();
-            var it = s.q.implsOf(tr, query.SelfKey.of(s.ts, self));
+            // A rigid parameter can match only blanket impls. Inference
+            // variables still need the unrestricted iterator.
+            var it = if (comptime @hasField(@TypeOf(s.q.*), "db")) switch (s.ts.tag(self)) {
+                .param, .placeholder => s.q.db.index.blanketImpls(tr),
+                else => s.q.implsOf(tr, query.SelfKey.of(s.ts, self)),
+            } else s.q.implsOf(tr, query.SelfKey.of(s.ts, self));
             var best: ?Instance = null;
             var failure: ?Result = null;
             var uncertain = false;
