@@ -10,6 +10,7 @@ pub const Behavior = enum { copy, move, drop };
 pub const Variant = struct { def: ids.Def, tag: ?ty.Ty, elems: ty.List };
 const Constructor = struct { index: u32, count: usize, owner: ids.Def };
 pub const Facts = struct {
+    deref: [2]?ids.Def = .{ null, null },
     projected: std.AutoHashMapUnmanaged(ids.Def, ty.Mutability) = .empty,
     context: ?ty.Ty = null,
     generator: bool = false,
@@ -194,6 +195,12 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.Bod
         const plan = try facts.formats.collect(a, ts, q, t, i, node.format);
         _ = try facts.classify(&solver, plan.array, 0);
     };
+    for (t.adjusts) |adj| {
+        if (adj.kind != .deref) continue;
+        const mut = adj.kind.deref orelse continue;
+        const slot = &facts.deref[@backingInt(mut)];
+        if (slot.* == null) slot.* = try @import("adjust.zig").method(ts, q, mut);
+    }
     var indexed: std.AutoHashMapUnmanaged(ids.Def, void) = .empty;
     for (h.exprs, t.expr_ty, t.resolution) |node, value, res| {
         if (res != .item) continue;
