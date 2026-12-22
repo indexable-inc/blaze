@@ -146,7 +146,6 @@ pub fn run(a: Allocator, io: Io, roots: []const []const u8, opts: Options, w: *I
     if (opts.rung == .bodies) return @import("bodies.zig").run(a, io, roots, opts, w);
     if (opts.rung == .flow) return @import("flow.zig").run(a, io, roots, opts, w);
     if (opts.rung == .names) return @import("names.zig").run(a, io, roots, opts.top, opts.names_root, opts.jobs, opts.unlocked, opts.failures, w);
-    if (opts.names_root != null) return error.UnknownFlag;
     if (opts.rung == .items) {
         if (opts.oracle) {
             if (roots.len != 1) return error.ExpectedOneCorpus;
@@ -156,6 +155,7 @@ pub fn run(a: Allocator, io: Io, roots: []const []const u8, opts: Options, w: *I
         const rust = @import("../rust/mod.zig");
         return @import("items.zig").run(rust.names, a, io, roots, opts, w);
     }
+    if (opts.names_root != null) return error.UnknownFlag;
     if (opts.rung == .graph) {
         if (roots.len != 1) return error.ExpectedOneCorpus;
         return @import("graph.zig").run(a, io, roots[0], opts.top, opts.oracle, opts.unlocked, w);

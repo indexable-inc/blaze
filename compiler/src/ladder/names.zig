@@ -1,11 +1,9 @@
 //! zig build ladder -- --rung=names <package|directory of packages>...
 //! Pass the directory containing top5000.tsv to plan each root offline in download order.
 //! For a ranked subset, copy the first rows of top5000.tsv and symlink src and index.
-//! --names-root=<dir> permits sibling modules confined to a shared source tree.
-//! Append the corpus after library packages to share their declared preludes.
-//! For a locked workspace with vendor/, put the aggregate package last.
-//! Its plan supplies dependencies and features. Otherwise only supplied
-//! path dependencies are available. Append a corpus to reuse this sysroot.
+//! Names, items, bodies and flow load the pinned sysroot once. A library
+//! workspace selects all reachable units. Subdirectories select individual
+//! results from that same plan. --names-root can specify the workspace.
 //! Planned roots reaching compile_error retry once with docs.rs features.
 //! The rate includes reading the crate. Discovery and clustering stay off
 //! the per-core clock. The denominator includes missing inputs.
@@ -18,8 +16,6 @@ const pool = @import("../fast/work_pool.zig");
 const now = @import("../accel/platform.zig").now;
 const graph = @import("../rust/package/mod.zig");
 const names = @import("../rust/names/crate.zig");
-const cfg = @import("../rust/names/cfg.zig");
-const Edition = @import("../rust/ids.zig").Edition;
 
 const Session = @import("../rust/session.zig").Session;
 const items = @import("items.zig");
@@ -105,6 +101,8 @@ fn collect(a: A, io: Io, root: []const u8, packages: *std.ArrayList(Package)) !v
 }
 
 pub const Result = struct {
+    bodies: @import("bodies.zig").Counts = .{},
+    flow: @import("flow.zig").Counts = .{},
     definitions: usize = 0,
     answered: usize = 0,
     query_ns: u64 = 0,
@@ -123,66 +121,6 @@ pub const Result = struct {
         } else try self.counts.put(keep, try keep.dupe(u8, key), 1);
     }
 
-    fn measure(self: *Result, a: A, keep: A, io: Io, pkg: Package, session: ?*Ordered, index: usize, queries: bool) !void {
-        const previous = current;
-        current = .{ .io = io, .base = pkg.base };
-        defer current = previous;
-        const doc = try Reader.read(a, try path.join(a, &.{ pkg.root, "Cargo.toml" }));
-        const m = try manifest.parse(a, doc);
-        if (m.package.name.len == 0) return error.MissingPackage;
-        if (m.package.inherits.contains(.edition)) return error.WorkspaceEdition;
-        const edition: Edition = if (m.package.edition.len == 0) .rust2015 else .fromString(m.package.edition);
-        if (m.package.edition.len != 0 and !std.mem.eql(u8, m.package.edition, edition.name())) return error.UnknownEdition;
-        const file = try path.join(a, &.{ pkg.root, m.lib_path orelse "src/lib.rs" });
-        const crate_name = try a.dupe(u8, m.lib_name orelse m.package.name);
-        std.mem.replaceScalar(u8, crate_name, '-', '_');
-        var isolated: Session = undefined;
-        if (session == null) isolated = try Session.init(a, &.{});
-        const frontend = if (session) |g| &g.frontend else &isolated;
-        var deps: std.ArrayList(names.Dependency) = .empty;
-        if (session) |g| {
-            for (m.dependencies.items) |d| {
-                if (d.optional or d.target != null) continue;
-                const relative = d.path orelse continue;
-                const target = try path.resolveAlloc(a, &.{ pkg.root, relative });
-                const id = g.indices.get(target) orelse continue;
-                const dep = g.visit(id) orelse continue;
-                const alias = try a.dupe(u8, d.name);
-                std.mem.replaceScalar(u8, alias, '-', '_');
-                try deps.append(a, .{ .name = alias, .crate = dep });
-                if (g.results[id].counts.count() != 0 or g.results[id].failed != null) try self.count(keep, "gap: incomplete dependency");
-                if (d.features.items.len != 0 or d.default_features and g.defaults[id]) try self.count(keep, "gap: dependency features");
-            }
-            g.defaults[index] = m.default_features.items.len != 0;
-        }
-        var preludes: std.ArrayList(*const names.Crate) = .empty;
-        for (deps.items) |dep| if (dep.crate.table.prelude != null) {
-            try preludes.append(a, dep.crate);
-        };
-        const start = now();
-        const c = try frontend.add(.{
-            .symbols = frontend.symbols,
-            .file = file,
-            .read = Reader.read,
-            .edition = edition,
-            .cfg = cfg.appleSilicon,
-            .id = @fromBackingInt(@as(u32, @intCast(frontend.crates.items.len))),
-            .deps = deps.items,
-            .libraries = preludes.items,
-            .name = crate_name,
-        });
-        self.ns = now() - start;
-        self.bytes = c.bytes;
-        self.resolved = c.resolved;
-        self.total = c.total;
-        if (session) |g| g.crates[index] = c;
-        if (m.dependencies.items.len != deps.items.len) try self.count(keep, "gap: dependency graph");
-        const scripted = if (m.package.build) |script| script.len != 0 else try hasFile(io, try path.join(a, &.{ pkg.root, "build.rs" }));
-        if (scripted) try self.count(keep, "gap: build outputs");
-        try self.report(keep, c);
-        if (queries and session == null) try items.score(frontend, keep, std.heap.smp_allocator, &.{self});
-    }
-
     fn report(self: *Result, keep: A, c: *const names.Crate) !void {
         self.definitions = c.rows.len;
         for (c.faults()) |fault| {
@@ -199,135 +137,6 @@ pub const Result = struct {
     }
 };
 
-const Ordered = struct {
-    a: A,
-    io: Io,
-    packages: []const Package,
-    results: []Result,
-    frontend: Session,
-    indices: std.StringHashMapUnmanaged(usize) = .empty,
-    crates: []?*const names.Crate,
-    defaults: []bool,
-    seen: []bool,
-    depth: usize = 0,
-
-    fn visit(g: *Ordered, i: usize) ?*const names.Crate {
-        if (!g.seen[i]) {
-            if (g.depth == 128) return null;
-            g.depth += 1;
-            defer g.depth -= 1;
-            g.seen[i] = true;
-            const r = &g.results[i];
-            r.* = .{};
-            r.measure(g.a, g.a, g.io, g.packages[i], g, i, false) catch |err| {
-                r.failed = err;
-            };
-        }
-        return g.crates[i];
-    }
-
-    // A vendored workspace carries its registry snapshot beside the lockfile.
-    // Use the requested aggregate's transitive plan, including host libraries.
-    fn vendored(g: *Ordered, queries: bool) ![]const *const names.Crate {
-        const a = g.a;
-        const base = g.packages[0].base;
-        const previous = current;
-        defer current = previous;
-        current = .{ .io = g.io, .base = base };
-        const aggregate = g.packages[g.packages.len - 1].root;
-        const units = try a.dupe(graph.Unit, try Session.vendored(a, g.io, base, aggregate, Reader.read));
-        // The pinned sysroot forwards this target value unconditionally. Keep
-        // build outputs incomplete, even when we can supply this one input.
-        for (units) |*unit| {
-            const script = units[unit.build_script orelse continue];
-            const source = try Reader.read(a, script.root);
-            if (!std.mem.containsAtLeast(u8, source, 1,
-                \\"cargo:rustc-env=STD_ENV_ARCH={}", env::var("CARGO_CFG_TARGET_ARCH").unwrap());
-            )) continue;
-            for (script.run_env) |var_| {
-                if (!std.mem.eql(u8, var_.name, "CARGO_CFG_TARGET_ARCH")) continue;
-                const Env = std.meta.Child(@TypeOf(unit.env));
-                unit.env = try std.mem.concat(a, Env, &.{ unit.env, &.{.{ .name = "STD_ENV_ARCH", .value = var_.value }} });
-                break;
-            }
-        }
-        const root = try libraryUnit(units, aggregate);
-        var plan = try Session.Plan.init(a, units, root);
-        const targets = try a.alloc(?*Result, units.len);
-        @memset(targets, null);
-        @memset(g.results, .{});
-        const blocked = try a.alloc(bool, units.len);
-        const scripted = try a.alloc(bool, units.len);
-        @memset(blocked, false);
-        @memset(scripted, false);
-        while (plan.cursor <= root) {
-            const start = now();
-            const c = try plan.next(&g.frontend, Reader.read) orelse return error.InvalidBuildOrder;
-            const elapsed = now() - start;
-            const unit = units[plan.cursor - 1];
-            const index = plan.cursor - 1;
-            scripted[index] = unit.build_script != null;
-            for (unit.dependencies) |dep| {
-                blocked[index] = blocked[index] or blocked[dep.unit];
-                scripted[index] = scripted[index] or scripted[dep.unit];
-            }
-            const incomplete = blocked[index];
-            blocked[index] = incomplete or c.faults().len != 0 or c.total != c.resolved;
-            if (c.table.prelude) |prelude| if (prelude.owner() == c.options.id) {
-                g.frontend.libraries = try std.mem.concat(a, *const names.Crate, &.{ g.frontend.libraries, &.{c} });
-            };
-            const i = g.indices.get(unit.package.dir) orelse continue;
-            const r = &g.results[i];
-            targets[@backingInt(c.options.id)] = r;
-            r.ns = elapsed;
-            r.bytes = c.bytes;
-            r.resolved = c.resolved;
-            r.total = c.total;
-            if (scripted[index]) try r.count(a, "gap: build outputs");
-            if (incomplete) try r.count(a, "gap: incomplete dependency");
-            try r.report(a, c);
-        }
-        for (g.results) |*r| if (r.ns == 0) {
-            r.failed = error.OutsideDependencyPlan;
-        };
-        if (queries) try items.score(&g.frontend, a, std.heap.smp_allocator, targets[0..g.frontend.crates.items.len]);
-        return g.frontend.crates.items;
-    }
-
-    fn runOrdered(a: A, io: Io, packages: []const Package, results: []Result, queries: bool, symbols: ?*names.Symbols) ![]const *const names.Crate {
-        if (packages.len > 2048) return error.TooManyCrates;
-        var g: Ordered = .{
-            .a = a,
-            .io = io,
-            .packages = packages,
-            .results = results,
-            .frontend = if (symbols) |syms| .{ .a = a, .symbols = syms, .libraries = &.{} } else try Session.init(a, &.{}),
-            .crates = try a.alloc(?*const names.Crate, packages.len),
-            .defaults = try a.alloc(bool, packages.len),
-            .seen = try a.alloc(bool, packages.len),
-        };
-        @memset(g.crates, null);
-        @memset(g.seen, false);
-        for (packages, 0..) |pkg, i| try g.indices.put(a, pkg.root, i);
-        if (try isVendored(a, io, packages[0].base)) return g.vendored(queries);
-        for (0..packages.len) |i| _ = g.visit(i);
-        if (queries) {
-            const by_id = try a.alloc(?*Result, g.frontend.crates.items.len);
-            @memset(by_id, null);
-            for (g.crates, results) |opt, *r| if (opt) |c| {
-                by_id[@backingInt(c.options.id)] = r;
-            };
-            try items.score(&g.frontend, a, std.heap.smp_allocator, by_id);
-        }
-        return g.frontend.crates.items;
-    }
-};
-
-fn libraryUnit(units: []const graph.Unit, root: []const u8) !usize {
-    for (units, 0..) |u, i| if (std.mem.eql(u8, u.package.dir, root) and (u.target.kind == .lib or u.target.kind == .proc_macro) and !u.harness) return i;
-    return error.MissingLibraryTarget;
-}
-
 const Database = @import("../rust/session.zig").Database;
 const Lane = struct {
     base: ?*const Database = null,
@@ -337,7 +146,7 @@ const Lane = struct {
     cache: ?graph.Cache = null,
     libraries: []const *const names.Crate = &.{},
     unlocked: bool = false,
-    queries: bool = false,
+    stage: Stage,
 
     fn planned(l: *Lane, pkg: Package, r: *Result) !void {
         const cache = &l.cache.?;
@@ -364,7 +173,7 @@ const Lane = struct {
         const keep = l.keep.allocator();
         const cache = &l.cache.?;
         const units = try graph.plan(a, cache, pkg.root, opts);
-        const root = try libraryUnit(units, pkg.root);
+        const root = try session_mod.libraryUnit(units, pkg.root);
         var plan = try Session.Plan.init(a, units, root);
         var frontend = try Session.init(a, l.libraries);
         frontend.base = l.base;
@@ -389,11 +198,12 @@ const Lane = struct {
             r.resolved = c.resolved;
             r.total = c.total;
             try r.report(keep, c);
-            if (l.queries) {
+            if (l.stage != .names) {
                 const targets = try a.alloc(?*Result, frontend.crates.items.len);
                 @memset(targets, null);
                 targets[targets.len - 1] = r;
-                try items.score(&frontend, keep, l.scratch.child_allocator, targets);
+                var db = try frontend.queries(1);
+                try items.score(&frontend, &db, keep, l.scratch.child_allocator, targets, l.stage);
             }
         }
     }
@@ -410,7 +220,7 @@ const Batch = struct {
         _ = lane.scratch.reset(.{ .retain_with_limit = 8 << 20 });
         const result = &self.results[i];
         result.* = .{};
-        if (lane.cache != null) {
+        {
             lane.planned(self.packages[i], result) catch |err| {
                 if (err == error.MissingRegistrySource and lane.cache.?.last_missing != null) {
                     const keep = lane.keep.allocator();
@@ -423,19 +233,24 @@ const Batch = struct {
                     };
                 } else result.failed = err;
             };
-            return;
         }
-        result.measure(lane.scratch.allocator(), lane.keep.allocator(), self.io, self.packages[i], null, 0, lane.queries) catch |err| {
-            result.failed = err;
-        };
     }
 };
 
 pub fn run(a: A, io: Io, roots: []const []const u8, top: usize, names_root: ?[]const u8, jobs: u32, unlocked: bool, failures: bool, w: *Io.Writer) !u8 {
-    return runStage(a, io, roots, top, names_root, jobs, unlocked, false, failures, w);
+    return runStage(a, io, roots, top, names_root, jobs, unlocked, .names, failures, w);
 }
 
-pub fn runStage(_: A, io: Io, roots: []const []const u8, top: usize, names_root: ?[]const u8, jobs: u32, unlocked: bool, queries: bool, failures: bool, w: *Io.Writer) !u8 {
+const session_mod = @import("../rust/session.zig");
+pub const Stage = enum { names, items, bodies, flow };
+const S = []const u8;
+
+pub fn runStage(_: A, io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlocked: bool, stage: Stage, failures: bool, w: *Io.Writer) !u8 {
+    return execute(io, roots, top, boundary, jobs, unlocked, stage, failures, w);
+}
+
+fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlocked: bool, stage: Stage, failures: bool, w: *Io.Writer) !u8 {
+    if (roots.len == 0) return error.EmptyCorpus;
     var budget = items.Budget.init(std.heap.smp_allocator, 6_000_000_000);
     const backing = budget.allocator();
     var arena = std.heap.ArenaAllocator.init(backing);
@@ -443,7 +258,7 @@ pub fn runStage(_: A, io: Io, roots: []const []const u8, top: usize, names_root:
     const a = arena.allocator();
     var packages: std.ArrayList(Package) = .empty;
     var corpus: ?[]const u8 = null;
-    if (roots.len == 1 or names_root != null) {
+    {
         const dir = try Io.Dir.cwd().realPathFileAlloc(io, roots[roots.len - 1], a);
         const tsv = try path.join(a, &.{ dir, "top5000.tsv" });
         if (try hasFile(io, tsv)) {
@@ -460,62 +275,106 @@ pub fn runStage(_: A, io: Io, roots: []const []const u8, top: usize, names_root:
             }
         }
     }
+    const explicit = roots[0 .. roots.len - @as(usize, @intFromBool(corpus != null))];
+    var base: ?S = if (boundary) |dir| try Io.Dir.cwd().realPathFileAlloc(io, dir, a) else null;
+    if (base == null and explicit.len != 0) {
+        const dir = try Io.Dir.cwd().realPathFileAlloc(io, explicit[0], a);
+        if (try isVendored(a, io, dir)) base = dir else if (path.dirname(dir)) |parent| {
+            if (try isVendored(a, io, parent)) base = parent;
+        }
+    }
+    const vendored = if (base) |dir| try isVendored(a, io, dir) else false;
+    const started = now();
+    const shared = try a.create(names.Symbols);
+    try shared.init(backing);
+    defer shared.deinit();
+    var libraries: []const *const names.Crate = &.{};
+    var prefix: ?*Database = null;
+    if (vendored or !@import("builtin").is_test) {
+        const dir = if (vendored) base.? else try session_mod.pinned(a);
+        const previous = current;
+        defer current = previous;
+        current = .{ .io = io, .base = dir };
+        var plan = try Session.sysroot(a, io, dir, Reader.read);
+        var front: Session = .{ .a = a, .symbols = shared, .libraries = &.{} };
+        var requested: std.StringHashMapUnmanaged(void) = .empty;
+        var all = corpus != null;
+        if (vendored) for (explicit) |root| {
+            const absolute = try Io.Dir.cwd().realPathFileAlloc(io, root, a);
+            if (std.mem.eql(u8, absolute, dir)) all = true else try requested.put(a, absolute, {});
+        };
+        const units = plan.units;
+        const results = try a.alloc(Result, units.len);
+        var pkgs: std.ArrayList(Package) = .empty;
+        const targets = try a.alloc(?*Result, units.len);
+        @memset(targets, null);
+        @memset(results, .{});
+        const blocked = try a.alloc(bool, units.len);
+        const scripted = try a.alloc(bool, units.len);
+        @memset(blocked, false);
+        @memset(scripted, false);
+        while (plan.cursor < units.len) {
+            const start = now();
+            const c = try plan.next(&front, Reader.read) orelse break;
+            const elapsed = now() - start;
+            const unit = units[plan.cursor - 1];
+            const index = plan.cursor - 1;
+            scripted[index] = unit.build_script != null;
+            for (unit.dependencies) |dep| {
+                blocked[index] = blocked[index] or blocked[dep.unit];
+                scripted[index] = scripted[index] or scripted[dep.unit];
+            }
+            const incomplete = blocked[index];
+            blocked[index] = incomplete or c.faults().len != 0 or c.total != c.resolved;
+            const selected = requested.remove(unit.package.dir);
+            if (!all and !selected) continue;
+            const r = &results[pkgs.items.len];
+            try pkgs.append(a, .{ .root = unit.package.dir, .base = dir });
+            targets[@backingInt(c.options.id)] = r;
+            r.ns = elapsed;
+            r.bytes = c.bytes;
+            r.resolved = c.resolved;
+            r.total = c.total;
+            if (scripted[index]) try r.count(a, "gap: build outputs");
+            if (incomplete) try r.count(a, "gap: incomplete dependency");
+            try r.report(a, c);
+        }
+        if (requested.count() != 0) return error.OutsideDependencyPlan;
+        libraries = front.crates.items;
+        const sys = results[0..pkgs.items.len];
+        if (stage != .names) {
+            const db = try a.create(Database);
+            db.* = try front.queries(1);
+            if (vendored and corpus == null) {
+                try items.score(&front, db, a, backing, targets[0..libraries.len], stage);
+            } else {
+                var q = db.worker(a, 0);
+                q.query_scratch = backing;
+                q.buildIndex() catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    error.Reported, error.Cycle => if (!db.indexed) return error.IncompleteLibraryIndex,
+                };
+                if (corpus != null) try w.print("sysroot index: {d} faults, {d} unplaced impls outside root counts\n", .{ q.faults.items.len, db.index.unplaced.items.len });
+            }
+            prefix = db;
+        }
+        if (vendored and corpus == null) return items.summarize(a, pkgs.items, sys, now() - started, 1, stage, true, false, budget.exceeded(), top, failures, w);
+    }
     if (corpus == null) for (roots) |root| {
         try collect(a, io, root, &packages);
     };
     if (packages.items.len == 0) return error.EmptyCorpus;
-
-    var lib_packages: std.ArrayList(Package) = .empty;
-    const shared = try a.create(names.Symbols);
-    try shared.init(backing);
-    defer shared.deinit();
-    var libraries: std.ArrayList(*const names.Crate) = .empty;
-    const ordered = names_root != null and corpus == null;
-    var planned = corpus != null;
-    if (names_root) |root| {
-        if (corpus != null) for (roots[0 .. roots.len - 1]) |dir| {
-            try collect(a, io, dir, &lib_packages);
-        };
-        const reader: Reader = .{ .io = io, .base = try Io.Dir.cwd().realPathFileAlloc(io, root, a) };
-        for (if (ordered) packages.items else lib_packages.items) |*pkg| {
-            if (!reader.contains(pkg.root) and !std.mem.eql(u8, reader.base, pkg.root)) return error.OutsideSourceRoot;
-            pkg.base = reader.base;
-        }
-        if (lib_packages.items.len != 0) {
-            const lib_results = try a.alloc(Result, lib_packages.items.len);
-            const libs = try Ordered.runOrdered(a, io, lib_packages.items, lib_results, false, shared);
-            var faults: usize = 0;
-            for (lib_results) |r| if (r.failed) |err| return err;
-            for (libs) |c| {
-                faults += c.faults().len;
-                try libraries.append(a, c);
-            }
-            try w.print("prelude inputs: {d} libraries with {d} faults outside root counts\n", .{ libs.len, faults });
-        }
-    }
-    var prefix: ?*Database = null;
-    if (queries and libraries.items.len != 0) {
-        var session = try Session.init(a, libraries.items);
-        const db = try a.create(Database);
-        db.* = try session.queries(1);
-        var q = db.worker(a, 0);
-        q.buildIndex() catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            error.Reported, error.Cycle => if (!db.indexed) return error.IncompleteLibraryIndex,
-        };
-        try w.print("sysroot index: {d} faults, {d} unplaced impls outside root counts\n", .{ q.faults.items.len, db.index.unplaced.items.len });
-        prefix = db;
-    }
     const lease = try pool.acquirePool(io, jobs);
     defer lease.release();
-    const lanes = try a.alloc(Lane, if (ordered) 1 else lease.pool.threadCount());
-    for (lanes) |*lane| lane.* = .{ .queries = queries, .scratch = .init(backing), .keep = .init(backing), .registry = .init(backing) };
-    if (corpus) |dir| for (lanes) |*lane| {
+    const lanes = try a.alloc(Lane, lease.pool.threadCount());
+    for (lanes) |*lane| lane.* = .{ .stage = stage, .scratch = .init(backing), .keep = .init(backing), .registry = .init(backing) };
+    const dir = corpus orelse try @import("graph.zig").defaultHome(a);
+    for (lanes) |*lane| {
         lane.unlocked = unlocked;
-        lane.libraries = libraries.items;
+        lane.libraries = libraries;
         lane.base = prefix;
-        lane.cache = .{ .a = lane.registry.allocator(), .io = io, .src_dir = packages.items[0].base, .index_dir = try path.join(a, &.{ dir, "index" }) };
-    };
+        lane.cache = .{ .a = lane.registry.allocator(), .io = io, .src_dir = if (corpus != null) packages.items[0].base else try path.join(a, &.{ dir, "src" }), .index_dir = try path.join(a, &.{ dir, "index" }) };
+    }
     defer for (lanes) |*lane| {
         lane.scratch.deinit();
         lane.keep.deinit();
@@ -524,13 +383,10 @@ pub fn runStage(_: A, io: Io, roots: []const []const u8, top: usize, names_root:
     const results = try a.alloc(Result, packages.items.len);
     const batch: Batch = .{ .io = io, .packages = packages.items, .results = results, .lanes = lanes };
     const start = now();
-    if (ordered) {
-        planned = try isVendored(a, io, packages.items[0].base);
-        _ = try Ordered.runOrdered(lanes[0].scratch.allocator(), io, packages.items, results, queries, null);
-    } else lease.pool.parallelForSteal(results.len, &batch, Batch.work);
+    lease.pool.parallelForSteal(results.len, &batch, Batch.work);
     const elapsed = now() - start;
 
-    return items.summarize(a, packages.items, results, elapsed, lanes.len, queries, planned, corpus != null, budget.exceeded(), top, failures, w);
+    return items.summarize(a, packages.items, results, elapsed, lanes.len, stage, true, corpus != null, budget.exceeded(), top, failures, w);
 }
 
 test "rust.names ladder restricts module reads to the corpus" {
@@ -578,4 +434,32 @@ test "rust.builtin root compile errors alone request one docs.rs replan" {
     try t.expect(std.mem.indexOf(u8, out.written(), "first-1.0.0 (docs.rs): resolved") != null);
     try t.expect(std.mem.indexOf(u8, out.written(), "second-1.0.0 (docs.rs): compile_error") != null);
     try t.expect(std.mem.indexOf(u8, out.written(), "  1 compile_error: blocked") != null);
+}
+
+test "rust.session directory and explicit workspace select the same dependency closure" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]S{ "vendor", "sysroot/src", "leaf/src", "extra/src" }) |dir| try tmp.dir.createDirPath(t.io, dir);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.toml", .data = "[workspace]\nmembers=['sysroot','leaf','extra']\n" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "Cargo.lock", .data = "version = 4\n" });
+    inline for (.{ "sysroot", "leaf", "extra" }, 0..) |dir, i| {
+        const extra = if (i == 0) "[dependencies]\nleaf={path='../leaf'}\n" else "";
+        try tmp.dir.writeFile(t.io, .{ .sub_path = dir ++ "/Cargo.toml", .data = "[package]\nname='" ++ dir ++ "'\nversion='1.0.0'\nedition='2021'\n" ++ extra });
+        try tmp.dir.writeFile(t.io, .{ .sub_path = dir ++ "/src/lib.rs", .data = switch (i) {
+            0 => "pub fn identity(x:leaf::T)->leaf::T{x}",
+            1 => "pub type T=u8;",
+            else => "fn ignored(_:Missing){}",
+        } });
+    }
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    for ([_]?S{ null, root }) |boundary| {
+        var out = Io.Writer.Allocating.init(a);
+        errdefer std.debug.print("{s}", .{out.written()});
+        try t.expectEqual(0, try runStage(a, t.io, &.{root}, 5, boundary, 1, false, .items, true, &out.writer));
+        try t.expect(std.mem.indexOf(u8, out.written(), "items: 2/2 crates complete, 4/4 known definitions answered") != null);
+    }
 }
