@@ -247,6 +247,13 @@ fn tailType(q: anytype, d: Def, n: Index, depth: u32) Error!ty.Ty {
             if (depth >= 128) return q.fail(d, "inline constant block depth");
             return blockType(q, d, tail, depth + 1);
         },
+        .expr_assign, .expr_assign_op, .expr_while, .expr_for => return .unit,
+        .expr_builtin => {
+            const cr = q.db.crates[d.crate];
+            if (comptime @hasField(@TypeOf(cr.*), "builtins")) {
+                if (cr.builtins.offsets.contains(.{ .buffer = q.bufferOf(d), .node = tail })) return .usize;
+            }
+        },
         .expr_macro => return expandedType(q, d, tail, depth),
         .expr_cast => |x| {
             if (tr.tag(x.ty) == .ty_path) {
