@@ -367,6 +367,10 @@ test "rust.body expanded functions use item signatures" {
             \\impl<T:'static> Lasting for T {}
             \\fn lasting<T:Lasting>(x:T)->T { x }
             \\fn lasts()->u32 { lasting(1u32) }
+            \\trait Seg {}
+            \\impl Seg for usize {}
+            \\impl<T:?S+Seg> Seg for &T {}
+            \\fn segments(a:&usize)->[&dyn Seg;2] { [a,&7] }
             ;
         }
     };
@@ -411,5 +415,5 @@ test "rust.body expanded functions use item signatures" {
         try std.testing.expectEqual(0, result.faults.len);
         checked += 1;
     }
-    try std.testing.expectEqual(56, checked);
+    try std.testing.expectEqual(57, checked);
 }
