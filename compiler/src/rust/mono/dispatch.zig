@@ -482,3 +482,65 @@ pub fn linkName(a: std.mem.Allocator, q: *rust.session.Database.Worker, d: rust.
     }
     return result orelse q.text(q.name(d));
 }
+
+// Code emits symbolic addresses as pool offsets. Classify them before
+// native caching so writable addresses always carry a global relocation.
+pub const Globals = struct {
+    const Init = struct { offset: u32, size: u32, bits: u64 };
+    entries: std.AutoArrayHashMapUnmanaged(u32, Init) = .empty,
+    end: u32 = 0,
+
+    pub fn bind(self: *Globals, queue: anytype, d: Def, depth: u32) anyerror!void {
+        const has = @import("../items/data.zig").hasAttribute;
+        if (has(queue.q, d, "thread_local")) return error.GapThreadLocal;
+        if (has(queue.q, d, "linkage")) return error.GapLinkage;
+        const node = queue.q.node(d);
+        if (node != .item_static or node.item_static.value == .none) return error.GapForeignStatic;
+        const writable = node.item_static.flags.is_mut;
+        if (writable and queue.program != null) return error.MutableStaticInConstant;
+        if (queue.pool.statics.contains(d)) return;
+        errdefer if (queue.out.constant == Def.none) {
+            queue.out.constant = d;
+        };
+        if (depth >= 128) return error.ConstantDepth;
+        const body = try queue.graph(d, T.no_args);
+        const bits = try queue.scalar(body, T.no_args, depth + 1);
+        const int = try rust.code.Integer.of(queue.ts, body.locals[0].ty);
+        const size: u32 = @max(1, int.bits / 8);
+        var bytes: [16]u8 = undefined;
+        std.mem.writeInt(u128, &bytes, bits, .little);
+        try queue.pool.immutable(d, bytes[0..size], size);
+        if (writable) {
+            const start = std.mem.alignForward(u64, self.end, size);
+            if (start + size > std.math.maxInt(u32)) return error.GlobalsTooLarge;
+            self.end = @intCast(start + size);
+            try self.entries.put(queue.a, queue.pool.statics.get(d).?.offset, .{ .offset = @intCast(start), .size = size, .bits = @truncate(bits) });
+        }
+    }
+
+    pub fn relocate(self: *const Globals, f: *ssa.Function) void {
+        if (self.end == 0) return;
+        for (f.insts.items(.op), f.insts.items(.lhs), f.insts.items(.rhs)) |*op, *lhs, *rhs| {
+            if (op.* != .str_ptr) continue;
+            const entry = self.entries.get(lhs.*) orelse continue;
+            op.* = .global_addr;
+            lhs.* = entry.offset;
+            rhs.* = ssa.NONE;
+        }
+    }
+
+    pub fn initialize(self: *const Globals, b: *ssa.SsaBuilder) !void {
+        for (self.entries.values()) |v| {
+            if (v.bits == 0) continue;
+            const ptr = try b.globalAddr(v.offset);
+            const val = try b.constU64(v.bits);
+            switch (v.size) {
+                1 => try b.store8(ptr, val, 0),
+                2 => try b.store16(ptr, val, 0),
+                4 => try b.store32(ptr, val, 0),
+                8 => try b.store64(ptr, val, 0),
+                else => return error.InvalidGlobalWidth,
+            }
+        }
+    }
+};
