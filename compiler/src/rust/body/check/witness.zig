@@ -8,7 +8,7 @@ const Term = ty.Term;
 const Bare = struct {
     ts: ty.Types,
 
-    pub fn visit(b: Bare, t: Term) std.mem.Allocator.Error!Term {
+    pub fn visit(b: Bare, t: Term) ty.Error!Term {
         if (!b.ts.flags(t).has_via) return t;
         const k = b.ts.get(t);
         return if (k == .via) b.visit(k.via.ty) else fold.mapChildren(b.ts, t, b);

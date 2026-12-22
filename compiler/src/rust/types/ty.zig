@@ -32,6 +32,8 @@ pub fn layerOf(t: Term) Layer {
     return @intCast((@backingInt(t) & layer_bits) >> layer_shift);
 }
 pub const Prim = @import("../names/defs.zig").Prim;
+/// `GapTermSpace`: a layer, or the terms of a lane, has no numbers left. Memory is not what is missing.
+pub const Error = A.Error || error{GapTermSpace};
 
 /// A term. The aliases below say which kinds a field holds; `Arg` carries the sort at run time.
 pub const Term = enum(u32) {
@@ -346,9 +348,9 @@ pub const Global = struct {
         return self.layers[layer].get(id & place_bits);
     }
 
-    fn intern(self: *Global, at: u32, w: []const u32) A.Error!u32 {
+    fn intern(self: *Global, at: u32, w: []const u32) Error!u32 {
         const id = try self.layers[at >> layer_shift].intern(w);
-        if (id > place_bits) return error.OutOfMemory;
+        if (id > place_bits) return error.GapTermSpace;
         return id | at;
     }
 
@@ -424,7 +426,7 @@ pub const Types = struct {
         return @ptrCast(w[1..]);
     }
 
-    pub fn list(self: Types, args: []const Arg) A.Error!List {
+    pub fn list(self: Types, args: []const Arg) Error!List {
         var f: Flags = .{};
         var layer: u32 = 0;
         for (args) |arg| {
@@ -444,7 +446,7 @@ pub const Types = struct {
         return self.store(f, layer, long);
     }
 
-    pub fn make(self: Types, kind: Kind) A.Error!Term {
+    pub fn make(self: Types, kind: Kind) Error!Term {
         switch (kind) {
             .list => |args| return self.list(args),
             .prim => |p| return .prim(p),
@@ -488,7 +490,7 @@ pub const Types = struct {
         return layouts[@backingInt(kind)].binds;
     }
     /// The term with these words, whose parts another term of the same kind had otherwise.
-    pub fn remade(self: Types, w: []u32) A.Error!Term {
+    pub fn remade(self: Types, w: []u32) Error!Term {
         const kind = tagOf(w[0]);
         const layout = &layouts[@backingInt(kind)];
         var f = layout.own;
@@ -507,10 +509,10 @@ pub const Types = struct {
         return self.store(f, layer, w);
     }
 
-    fn store(self: Types, f: Flags, layer: u32, w: []const u32) A.Error!Term {
+    fn store(self: Types, f: Flags, layer: u32, w: []const u32) Error!Term {
         if (!f.has_infer) return @fromBackingInt(try self.global.intern(layer, w) | f.bits());
         const id = try self.local.?.intern(w);
-        if (id > place_bits) return error.OutOfMemory;
+        if (id > place_bits) return error.GapTermSpace;
         return @fromBackingInt(id | local_bit | f.bits());
     }
 
@@ -593,4 +595,26 @@ test "rust.types terms are unique, carry their facts and stay local with inferen
         @memcpy(copy[0..w.len], w);
         if (Types.parts(ts.tag(made)) != 0) try t.expectEqual(made, try ts.remade(copy[0..w.len]));
     };
+}
+
+test "rust.types a layer without numbers left says so and keeps what it has" {
+    const t = std.testing;
+    const global = try t.allocator.create(Global);
+    defer t.allocator.destroy(global);
+    try global.init(t.allocator);
+    defer global.deinit();
+    const ts: Types = .{ .global = global };
+    const old = try ts.make(.{ .slice = .{ .elem = .bool } });
+    // The first chunk beyond the last number. New shards need one each.
+    global.words.next_chunk.raw = (place_bits + 1) / Shared.chunk_ids;
+    var full: usize = 0;
+    for (0..200) |i| {
+        if (ts.make(.{ .param = .{ .index = @intCast(i), .name = .empty } })) |x| try t.expectEqual(i, ts.field(x, .param, .index)) else |err| {
+            try t.expectEqual(error.GapTermSpace, err);
+            full += 1;
+        }
+    }
+    try t.expect(full > 100);
+    try t.expectEqual(old, try ts.make(.{ .slice = .{ .elem = .bool } }));
+    try t.expectEqual(Term.bool, ts.field(old, .slice, .elem));
 }

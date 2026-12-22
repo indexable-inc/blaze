@@ -34,7 +34,7 @@ const ids = @import("../ids.zig");
 const ty = @import("ty.zig");
 const Def = ids.Def;
 
-pub const Error = std.mem.Allocator.Error || error{
+pub const Error = @import("ty.zig").Error || error{
     /// A definition needs its own answer. The implementation recorded where.
     Cycle,
     /// The definition is wrong or uses a construct without support. Recorded.

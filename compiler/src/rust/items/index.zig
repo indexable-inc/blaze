@@ -129,7 +129,7 @@ pub const Index = struct {
                 }
                 // A failed self type may match any receiver for this trait.
                 const k: SelfKey = if (q.typeOf(d)) |t| SelfKey.of(q.types, t) else |err| switch (err) {
-                    error.OutOfMemory => return err,
+                    error.OutOfMemory, error.GapTermSpace => return err,
                     error.Cycle, error.Reported => .any,
                 };
                 if (tr == Def.none and k == .any) {

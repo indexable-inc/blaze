@@ -22,7 +22,7 @@ pub fn Interner(comptime T: type, comptime known: []const []const T, comptime sh
         /// Words by which ids count. Items of words start at even ones, which leaves their owner a bit.
         const unit = if (T == u32) 2 else 1;
         const chunk_words = 1 << 14;
-        const chunk_ids = chunk_words / unit;
+        pub const chunk_ids = chunk_words / unit;
         const chunk_bits = std.math.log2_int(u32, chunk_ids);
         const max_chunks = 1 << 15;
         const shard_bits = if (sharing == .shared) 6 else 0;

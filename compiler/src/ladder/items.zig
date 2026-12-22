@@ -77,7 +77,7 @@ pub fn score(s: *rust.session.Session, db: *Database, keep: A, backing: A, targe
         ready += 1;
     }
     lanes[0].q.buildIndex() catch |err| switch (err) {
-        error.OutOfMemory => return err,
+        error.OutOfMemory, error.GapTermSpace => return err,
         error.Cycle, error.Reported => {
             for (0..targets.len) |i| if (firstOf(targets, i)) |r| try r.count(keep, "incomplete impl index");
         },

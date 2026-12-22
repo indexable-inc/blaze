@@ -4,7 +4,7 @@ const IdMap = @import("../map.zig").Map;
 const ty = @import("ty.zig");
 const fold = @import("fold.zig");
 const Term = ty.Term;
-pub const Error = error{ OutOfMemory, TypeMismatch, OccursCheck, UniverseLeak, InferenceOverflow, MissingLocalInterner };
+pub const Error = ty.Error || error{ TypeMismatch, OccursCheck, UniverseLeak, InferenceOverflow, MissingLocalInterner };
 pub fn mismatch(err: anyerror) bool {
     return switch (err) {
         error.TypeMismatch, error.OccursCheck, error.UniverseLeak => true,

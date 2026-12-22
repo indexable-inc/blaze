@@ -235,7 +235,7 @@ const SelfBorrow = struct {
     found: bool = false,
     nesting: u32 = 0,
 
-    pub fn visit(w: *SelfBorrow, t: ty.Term) error{ OutOfMemory, TooDeep }!ty.Term {
+    pub fn visit(w: *SelfBorrow, t: ty.Term) (ty.Error || error{TooDeep})!ty.Term {
         if (t == w.self) {
             w.found = true;
             return t;
@@ -267,7 +267,7 @@ const SelfBorrow = struct {
 fn borrowed(q: anytype, d: Def, receiver: ty.Ty, said: Said) Error!?ty.Region {
     var borrow: SelfBorrow = .{ .ts = q.types, .self = try lower.selfType(q, d) };
     _ = borrow.visit(receiver) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
+        error.OutOfMemory, error.GapTermSpace => |e| return e,
         error.TooDeep => return q.gap(d, "elision nesting"),
     };
     return if (borrow.several) null else borrow.region orelse said.output();

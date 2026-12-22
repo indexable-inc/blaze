@@ -6,7 +6,7 @@ const Types = ty.Types;
 const Term = ty.Term;
 const Arg = ty.Arg;
 
-pub const Error = error{ OutOfMemory, MissingArgument, WrongArgumentSort, BinderOverflow, FoldOverflow, NotFreeVariable };
+pub const Error = ty.Error || error{ MissingArgument, WrongArgumentSort, BinderOverflow, FoldOverflow, NotFreeVariable };
 
 pub fn subst(ts: Types, t: Term, args: Term) Error!Term {
     var walk: Walk = .{ .ts = ts, .op = .{ .subst = args } };
@@ -257,7 +257,7 @@ const Walk = struct {
 
 fn Result(comptime C: type) type {
     const R = @TypeOf(@as(C, undefined).visit(@as(Term, undefined)));
-    return (std.mem.Allocator.Error || @typeInfo(R).error_union.error_set)!Term;
+    return (ty.Error || @typeInfo(R).error_union.error_set)!Term;
 }
 
 fn skips(ctx: anytype, t: Term) bool {

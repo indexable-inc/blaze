@@ -99,7 +99,7 @@ pub fn strip(ts: ty.Types, args: Term, via: Term) !Term {
 const Free = struct {
     ts: ty.Types,
 
-    pub fn visit(f: Free, t: Term) std.mem.Allocator.Error!Term {
+    pub fn visit(f: Free, t: Term) ty.Error!Term {
         if (!f.ts.flags(t).has_via) return t;
         return switch (f.ts.get(t)) {
             .via => |v| f.visit(v.ty),
@@ -116,11 +116,11 @@ pub fn free(ts: ty.Types, t: Term) !Term {
 
 /// A value's type in code. Types whose layout can depend on a witness's
 /// associated types keep it, as do closures, whose bodies select impls.
-pub fn represent(ts: ty.Types, t: Term) std.mem.Allocator.Error!Term {
+pub fn represent(ts: ty.Types, t: Term) ty.Error!Term {
     const Walk = struct {
         ts: ty.Types,
 
-        pub fn visit(w: @This(), x: Term) std.mem.Allocator.Error!Term {
+        pub fn visit(w: @This(), x: Term) ty.Error!Term {
             if (!w.ts.flags(x).has_via) return x;
             return switch (w.ts.get(x)) {
                 .via => |v| w.visit(v.ty),
