@@ -56,6 +56,22 @@ fn duty(ts: ty.Types, q: anytype, t: *const typed.Typed, node: hir.Node, i: usiz
     return .{ .contract = true };
 }
 
+/// A call written before the 2024 edition may name such a function without `unsafe`. rustc warns there.
+fn onceSafe(ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Typed, node: hir.Node, i: usize) !bool {
+    if (node != .call) return false;
+    const callee = if (t.resolution[i] == .item) t.resolution[i].item.def else switch (ts.get(adjusted(t, node.call.callee))) {
+        .fn_def => |f| f.def,
+        else => return false,
+    };
+    const written = @import("../written.zig");
+    if (comptime !written.known(@TypeOf(q))) return false;
+    if (!@import("../../items/data.zig").hasAttribute(q, callee, "rustc_deprecated_safe_2024")) return false;
+    return switch (written.edition(q, b.owner, b.expr_origins[@backingInt(node.call.callee)]) orelse return false) {
+        .rust2015, .rust2018, .rust2021 => true,
+        .rust2024, .blaze => false,
+    };
+}
+
 const Visit = struct {
     e: hir.Expr,
     grant: hazard.Set,
@@ -153,7 +169,7 @@ fn safety(a: A, ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Ty
     var any = false;
     for (b.exprs, 0..) |n, i| {
         hazards[i] = if (try signature(ts, q, t, n, i)) |sig|
-            (if (ts.get(sig.sig).sig.flags.is_unsafe) duty(ts, q, t, n, i) else .{})
+            (if (ts.get(sig.sig).sig.flags.is_unsafe and !try onceSafe(ts, q, b, t, n, i)) duty(ts, q, t, n, i) else .{})
         else switch (n) {
             .unary => |u| .{ .ptr = u.op == .deref and ts.tag(adjusted(t, u.value)) == .ptr },
             .field => |f| switch (ts.get(adjusted(t, f.value))) {
@@ -169,7 +185,7 @@ fn safety(a: A, ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Ty
                 }
                 break :blk .{};
             },
-            .asm_ => .{ .inline_asm = true },
+            .asm_ => |x| .{ .inline_asm = x.kind == .inline_ },
             else => .{},
         };
         any = any or !hazards[i].empty();
@@ -227,7 +243,7 @@ fn inherited(a: A, ts: ty.Types, q: anytype, d: ids.Def) !hazard.Set {
 
 /// Marks what constant evaluation can reach: the body itself if it is const,
 /// and the body of each `const` closure. Null when that is nothing.
-pub fn constParts(a: A, b: *const hir.Body, const_body: bool) !?[]const bool {
+pub fn constParts(a: A, b: *const hir.Body, const_body: bool) !?[]bool {
     var any = const_body;
     for (b.exprs) |n| any = any or (n == .closure and n.closure.is_const);
     if (!any) return null;
@@ -246,6 +262,97 @@ pub fn constParts(a: A, b: *const hir.Body, const_body: bool) !?[]const bool {
     };
     return parts;
 }
+
+/// Takes from `parts` what stands after an expression that never ends: rustc's rules for constants
+/// hold for what control flow reaches, whatever a condition's value is.
+fn dropUnreached(a: A, b: *const hir.Body, t: *const typed.Typed, parts: []bool) !void {
+    const known = try a.alloc(?bool, b.exprs.len);
+    defer a.free(known);
+    @memset(known, null);
+    var walk: Unreached = .{ .a = a, .b = b, .t = t, .known = known, .parts = parts };
+    defer walk.dropped.deinit(a);
+    for (b.exprs, 0..) |n, i| if (n == .block or n == .call or n == .method) {
+        _ = try walk.ends(@fromBackingInt(@as(u32, @intCast(i))));
+    };
+    while (walk.dropped.pop()) |v| {
+        const i = @backingInt(v.e);
+        parts[i] = false;
+        // A closure's body is a part of its own.
+        if (b.exprs[i] != .closure) try v.children(a, b, &walk.dropped, false);
+    }
+}
+
+const Unreached = struct {
+    a: A,
+    b: *const hir.Body,
+    t: *const typed.Typed,
+    known: []?bool,
+    parts: []bool,
+    dropped: std.ArrayList(Visit) = .empty,
+
+    /// Whether nothing runs after this expression. Asked once for each, with the operands before it.
+    fn ends(w: *Unreached, e: hir.Expr) std.mem.Allocator.Error!bool {
+        const i = @backingInt(e);
+        if (w.known[i]) |answer| return answer;
+        const never = w.t.expr_ty[i] == ty.Term.never;
+        const answer = switch (w.b.exprs[i]) {
+            .return_, .break_, .continue_, .become_ => true,
+            .loop => never,
+            // A type that the context expects hides that no arm ends, so the arms say it.
+            .if_ => |x| blk: {
+                const cut = try w.ends(x.cond);
+                const then = try w.next(cut, x.then);
+                break :blk if (x.else_.unwrap()) |v| try w.next(cut, v) and then else cut;
+            },
+            .match => |x| blk: {
+                const cut = try w.ends(x.value);
+                var all = true;
+                for (w.b.list(x.arms)) |arm| {
+                    if (arm.guard.unwrap()) |v| _ = try w.next(cut, v);
+                    all = try w.next(cut, arm.body) and all;
+                }
+                break :blk all;
+            },
+            .call => |x| try w.called(i, x.callee, x.args) or never,
+            .method => |x| try w.called(i, x.receiver, x.args) or never,
+            .block => |x| blk: {
+                var cut = false;
+                for (w.b.list(x.stmts)) |s| switch (s) {
+                    .item => {},
+                    .expr => |v| cut = try w.next(cut, v.value),
+                    .let => |l| {
+                        if (l.init.unwrap()) |v| cut = try w.next(cut, v);
+                        if (l.else_.unwrap()) |v| if (cut) try w.drop(v);
+                    },
+                };
+                if (x.tail.unwrap()) |v| cut = try w.next(cut, v);
+                // A `break` can leave a labelled block before its end.
+                break :blk never or cut and !x.labelled;
+            },
+            else => false,
+        };
+        w.known[i] = answer;
+        return answer;
+    }
+
+    fn called(w: *Unreached, i: usize, first: hir.Expr, args: hir.Range(hir.Expr)) !bool {
+        var cut = try w.ends(first);
+        for (w.b.list(args)) |arg| cut = try w.next(cut, arg);
+        if (cut) w.parts[i] = false;
+        return cut;
+    }
+
+    /// `cut` says whether something before `e` ends; the answer says it for what follows.
+    fn next(w: *Unreached, cut: bool, e: hir.Expr) !bool {
+        if (!cut) return w.ends(e);
+        try w.drop(e);
+        return true;
+    }
+
+    fn drop(w: *Unreached, e: hir.Expr) !void {
+        try w.dropped.append(w.a, .{ .e = e, .grant = .{} });
+    }
+};
 
 /// A constant can show only a `&str` when it panics.
 fn panicsWithOther(c: anytype, t: *const typed.Typed, n: hir.Node) !bool {
@@ -301,6 +408,7 @@ fn constness(c: anytype, t: *const typed.Typed, const_body: bool) !?Fault {
     const b = c.b;
     const parts = try constParts(c.a, b, const_body) orelse return null;
     defer c.a.free(parts);
+    try dropUnreached(c.a, b, t, parts);
     for (b.exprs, parts, 0..) |n, evaluated, i| {
         if (!evaluated) continue;
         const fault: Fault = .{ .code = .not_const, .origin = b.expr_origins[i] };
@@ -382,6 +490,7 @@ pub fn checked(c: anytype, t: *const typed.Typed) !?Fault {
     const b = c.b;
     if (try patterns.run(a, ts, b, t, q)) |fault| return fault;
     const owner = q.kind(b.owner);
+    if (comptime @hasDecl(@TypeOf(q.*), "attrs")) if (try @import("naked.zig").check(q, b)) |fault| return fault;
     const sig = if (owner == .fn_ or owner == .assoc_fn) try q.signature(b.owner) else null;
     // `unsafe(ptr) fn` states a duty of its callers. Its body still marks its own operations.
     const open = if (sig) |s| ts.get(s.sig).sig.flags.is_unsafe and !namesHazard(q, b.owner) else false;
@@ -496,7 +605,7 @@ test "rust.body call safety, constness and visibility use different facts" {
     nodes[2].block.is_unsafe = true;
     try t.expect(try run(t.allocator, ts, &q, &b, &output) == null);
     const block = nodes[2];
-    const label: hir.Asm = .{ .template = &.{}, .operands = &.{.{ .label = @fromBackingInt(1) }}, .clobber_abis = &.{}, .options = .{} };
+    const label: hir.Asm = .{ .kind = .inline_, .template = &.{}, .operands = &.{.{ .label = @fromBackingInt(1) }}, .clobber_abis = &.{}, .options = .{} };
     nodes[2] = .{ .asm_ = &label };
     try t.expectEqual(typed.Code.needs_unsafe, (try safety(t.allocator, ts, &q, &b, &output, .all)).?.code);
     nodes[2] = block;

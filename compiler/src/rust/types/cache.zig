@@ -11,7 +11,7 @@ const Def = @import("../ids.zig").Def;
 const A = std.mem.Allocator;
 const parking = std.Io.Threaded.global_single_threaded.io();
 
-pub const Topic = enum { generics, identity, param, predicates, superPredicates, itemBounds, typeOf, signature, callable, coroutine, suspended, hidden, adt, trait, impl, closures, scalar, unsizedTail, inert, objectSafe, checked };
+pub const Topic = enum { generics, identity, param, predicates, superPredicates, itemBounds, typeOf, signature, callable, coroutine, suspended, revealed, adt, trait, impl, closures, scalar, unsizedTail, inert, objectSafe, checked, graph, graphInConst };
 pub const Step = struct { def: Def, topic: Topic };
 pub const Fault = struct { def: Def, state: @import("../state.zig").State, reason: []const u8, path: []const Step = &.{} };
 
@@ -330,7 +330,10 @@ pub const Record = struct {
             inline for (comptime std.meta.fieldNames(Topic), 0..) |name, k| {
                 const pos = j * width + k;
                 w.words.items[pos] = std.math.cast(u32, w.words.items.len) orelse return error.RecordTooLarge;
-                if (comptime std.mem.eql(u8, name, "scalar") or std.mem.eql(u8, name, "checked")) continue;
+                // Bodies hold memory that a record of words cannot name.
+                if (comptime for ([_][]const u8{ "scalar", "checked", "graph", "graphInConst" }) |x| {
+                    if (std.mem.eql(u8, name, x)) break true;
+                } else false) continue;
                 const state = q.db.memo.slot(q.db.position(d), @fromBackingInt(k)).state.load(.acquire);
                 if (state != vacant) {
                     if (state != ready and state != noisy) return error.IncompleteRecord;

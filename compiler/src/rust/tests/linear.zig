@@ -4,7 +4,7 @@ const audit = @import("../flow/drops/audit.zig");
 const mono = rust.mono;
 
 const header = mono.reduced[0..std.mem.indexOf(u8, mono.reduced, "pub const fn identity").?] ++
-    \\#[lang="drop"] trait D { fn drop(&mut self); }
+    \\#[lang="drop"] trait D { fn drop(&mut self); } #[lang="drop_glue"] fn drop_glue<T>(_: &mut T) {}
     \\#[lang="manually_drop"] struct Keep<T> { value: T }
     \\#[lang="phantom_data"] struct Owns<T>;
     \\enum Option<T> { #[lang="None"] None, #[lang="Some"] Some(T) }

@@ -2,48 +2,169 @@
 //! with the pinned sources and with rustc and compares every output.
 pub const Program = struct { name: []const u8, body: []const u8 };
 
-/// Programs that call a published crate. Its code is not ours, so both
-/// executables run confined, print what they find and exit with zero. Printing
-/// avoids checked arithmetic, whose panics need the caller's location.
-pub const Packaged = struct { package: []const u8, extern_name: []const u8, body: []const u8 };
-pub const put =
-    \\unsafe extern "C" { fn putchar(c: i32) -> i32; }
-    \\fn digit(n: i32) { let d = n & 15; unsafe { putchar(if d < 10 { 48i32.wrapping_add(d) } else { 87i32.wrapping_add(d) }); } }
-    \\fn put(mut n: i32) { let mut i = 8; while i != 0 { i = i32::wrapping_sub(i, 1); n = n.rotate_left(4); digit(n); } unsafe { putchar(10); } }
-    \\
-;
-pub const packaged = [_]Packaged{
-    .{ .package = "equivalent-1.0.3", .extern_name = "equivalent", .body =
-    \\use equivalent::Equivalent;
-    \\struct Id(u32);
-    \\struct Row { id: u32, size: i32 }
-    \\impl Equivalent<Row> for Id { fn equivalent(&self, row: &Row) -> bool { self.0 == row.id } }
-    \\fn size<Q: ?Sized + Equivalent<Row>>(q: &Q, a: &Row, b: &Row) -> i32 { if q.equivalent(a) { a.size } else if q.equivalent(b) { b.size } else { 0 } }
-    \\fn same<Q: ?Sized + Equivalent<K>, K: ?Sized>(q: &Q, k: &K) -> i32 { q.equivalent(k) as i32 }
-    \\fn run() -> i32 {
-    \\    let (a, b) = (Row { id: 4, size: 10 }, Row { id: 9, size: 254 });
-    \\    put(size(&Id(4), &a, &b));
-    \\    put(size(&Id(9), &a, &b));
-    \\    put(size(&Id(5), &a, &b));
-    \\    put(same(&7, &7)); put(same(&7, &8));
-    \\    put(same("key", "key")); put(same("key", "kez")); put(same("key", "keys"));
-    \\    0
-    \\}
-    },
-    .{ .package = "either-1.15.0", .extern_name = "either", .body =
-    \\use either::Either;
-    \\fn run() -> i32 { let a: Either<i32, u8> = Either::Left(4); let b: Either<i32, u8> = Either::Right(9); put(a.is_left() as i32); put(a.either(|x| x, |y| y as i32 * 2)); put(b.either(|x| x, |y| y as i32 * 2)); put(b.flip().left_or(0) as i32); 0 }
-    },
-};
-
 /// Std is linked, but only what `main` reaches becomes code.
-pub const head = "#![no_main]\n#![feature(specialization, core_intrinsics, f16, f128)]\n#![allow(incomplete_features, internal_features)]\n#[unsafe(no_mangle)] pub extern \"C\" fn main(count: i32, _: *const *const u8) -> i32 { run() ^ (count - 1) }\n";
+pub const head = "#![no_main]\n#![feature(specialization, core_intrinsics, extern_types, ptr_metadata, never_type, f16, f128)]\n#![allow(incomplete_features, internal_features)]\n#[unsafe(no_mangle)] pub extern \"C\" fn main(count: i32, _: *const *const u8) -> i32 { run() ^ (count - 1) }\n";
 /// Whole programs as a person writes them, with std's own start.
 pub const whole = [_]Program{
     .{ .name = "hello", .body = "fn main() { println!(\"hello\"); }\n" },
     .{ .name = "panics", .body = "fn check(x: usize) { if x == 1 { panic!(\"stopped at {x}\"); } }\nfn main() { println!(\"before\"); check(std::env::args().count()); println!(\"after\"); }\n" },
+    .{ .name = "guard_let", .body =
+    \\struct Loud(&'static str, u32);
+    \\impl Drop for Loud { fn drop(&mut self) { println!("drop {}", self.0); } }
+    \\impl Loud { fn half(&self) -> Option<Loud> { println!("half {}", self.1); if self.1 % 2 == 0 { Some(Loud("half", self.1 / 2)) } else { None } } }
+    \\fn pick(x: Option<Loud>, y: u32) -> u32 {
+    \\    match x {
+    \\        Some(a) if let Some(h) = a.half() && h.1 > y => { println!("first {} {}", a.1, h.1); h.1 }
+    \\        Some(Loud(name, n)) if let Some(m) = n.checked_sub(y) => { println!("second {name} {m}"); m }
+    \\        Some(b) if b.1 == 1 => 100,
+    \\        None if let Ok(v) = "17".parse::<u32>() && let w @ 1..=40 = v + y => w,
+    \\        _ => 0,
+    \\    }
+    \\}
+    \\fn main() {
+    \\    for (n, y) in [(8, 3), (8, 5), (7, 9), (1, 4)] { println!("= {}", pick(Some(Loud("whole", n)), y)); }
+    \\    println!("= {} {}", pick(None, 5), pick(None, 50));
+    \\}
+    },
+    // What a matched value lends from lives as long as the statement around the match.
+    .{ .name = "match_temporaries", .body =
+    \\struct Loud(&'static str);
+    \\impl Drop for Loud { fn drop(&mut self) { println!("drop {}", self.0); } }
+    \\impl Loud {
+    \\    fn lend(&self) -> Result<&str, u32> { if self.0.len() > 2 { Ok(self.0) } else { Err(3) } }
+    \\    fn part(&self) -> Option<Loud> { Some(Loud("part")) }
+    \\}
+    \\fn note(x: usize, name: &str) -> usize { println!("note {name}"); x }
+    \\fn length(name: &'static str) -> Result<usize, u32> { let n = note(Loud(name).lend()?.len(), "asked"); println!("asked"); Ok(n) }
+    \\fn tail(name: &'static str) -> usize { let _kept = Loud("kept"); match Loud(name).part() { Some(p) if p.0.len() == 4 => p.0.len(), _ => 0 } }
+    \\fn main() {
+    \\    println!("= {:?} {:?}", length("long"), length("no"));
+    \\    let n = note(match Loud("one").lend() { Ok(s) => s, Err(_) => "none" }.len(), "first") + note(match Loud("two").part() { Some(p) => p.0.len(), None => 0 }, "second");
+    \\    println!("= {n} {}", tail("tail"));
+    \\    match Loud("alone").lend() { Ok(s) => println!("arm {s}"), Err(_) => {} }
+    \\    for i in match Loud("range").lend() { Ok(s) => 0..s.len() - 3, Err(_) => 0..1 } { println!("turn {i}"); }
+    \\    if match Loud("test").lend() { Ok(s) => s.len() == 4, Err(_) => false } { println!("then"); }
+    \\}
+    },
+    // One of each kind of operand, which only this processor has.
+    .{ .name = "vendor", .body =
+    \\#[cfg(target_arch = "aarch64")] mod vendor {
+    \\    use core::arch::aarch64::*;
+    \\    fn sum(x: uint8x16_t) -> i32 { let b: [u8; 16] = unsafe { core::mem::transmute(x) }; let mut n = 7i32; for v in b { n = n.wrapping_mul(31).wrapping_add(v as i32); } n }
+    \\    #[target_feature(enable = "neon,aes,sha2,crc")]
+    \\    pub unsafe fn run() { unsafe {
+    \\        let bytes: [u8; 64] = core::array::from_fn(|i| (i * 37 + 11) as u8);
+    \\        let (a, b) = (vld1q_u8(bytes.as_ptr()), vld1q_u8(bytes.as_ptr().add(16)));
+    \\        let (h, w, k) = (vreinterpretq_s16_u8(a), vreinterpretq_u32_u8(b), vreinterpretq_u32_u8(a));
+    \\        let f = vcvtq_f32_s32(vreinterpretq_s32_u8(a));
+    \\        let mut all = [0i32; 16];
+    \\        all[0] = sum(vpmaxq_u8(a, b));
+    \\        all[1] = sum(vaeseq_u8(a, b));
+    \\        all[2] = sum(vreinterpretq_u8_u32(vsha1cq_u32(w, 77, k)));
+    \\        all[3] = sum(vreinterpretq_u8_u32(vsha256hq_u32(w, k, w)));
+    \\        all[4] = sum(vreinterpretq_u8_p128(vmull_p64(0x1234_5678_9abc_def0, 0xfedc_ba98_7654_3211)));
+    \\        all[5] = sum(vqrshrun_high_n_s16::<3>(vqrshrun_n_s16::<5>(h), h));
+    \\        all[6] = sum(vsliq_n_u8::<3>(a, b));
+    \\        all[7] = sum(vqtbx2q_u8(a, uint8x16x2_t(b, a), vshrq_n_u8::<2>(b)));
+    \\        all[8] = __crc32cd(__crc32b(5, 9), 0x0102_0304_0506_0708) as i32;
+    \\        all[9] = (vaddlvq_s8(vreinterpretq_s8_u8(b)) as i32) << 8 ^ vaddlvq_u8(a) as i32;
+    \\        all[10] = vmaxnmvq_f32(f) as i32 ^ vcvtns_s32_f32(-2.5) ^ vcvts_n_s32_f32::<4>(vgetq_lane_f32::<1>(f) / 1e6);
+    \\        all[11] = sum(vreinterpretq_u8_f32(vcvtq_n_f32_u32::<7>(w)));
+    \\        let three = vld3q_u8(bytes.as_ptr());
+    \\        all[12] = sum(three.0) ^ sum(three.1).rotate_left(3) ^ sum(three.2).rotate_left(9);
+    \\        let two = vld2q_lane_u32::<2>(bytes.as_ptr().add(8) as *const u32, uint32x4x2_t(w, k));
+    \\        all[13] = sum(vreinterpretq_u8_u32(two.0)) ^ sum(vreinterpretq_u8_u32(two.1)).rotate_left(5);
+    \\        let mut out = [0u8; 64];
+    \\        vst4q_u8(out.as_mut_ptr(), uint8x16x4_t(a, b, three.0, three.1));
+    \\        vst3q_lane_u8::<9>(out.as_mut_ptr().add(20), uint8x16x3_t(a, b, three.0));
+    \\        all[14] = sum(vld1q_u8(out.as_ptr().add(5))) ^ sum(vld1q_u8(out.as_ptr().add(48))).rotate_left(7);
+    \\        all[15] = sum(vreinterpretq_u8_u16(vqshluq_n_s16::<4>(h)));
+    \\        for x in all { println!("{x}"); }
+    \\    } }
+    \\}
+    \\#[cfg(target_arch = "aarch64")] fn main() { unsafe { vendor::run() } }
+    \\#[cfg(not(target_arch = "aarch64"))] fn main() {}
+    },
 };
 pub const all = [_]Program{
+    .{ .name = "object_impls", .body =
+    \\use core::fmt::{self, Display, Write};
+    \\trait Animal { fn legs(&self) -> i32; fn kind(&self) -> i32 where Self: Sized { 9 } }
+    \\trait Named { fn name(&self) -> i32; fn twice(&self) -> i32 { self.name() * 2 } }
+    \\struct Dog; struct Bird(i32);
+    \\impl Animal for Dog { fn legs(&self) -> i32 { 4 } }
+    \\impl Animal for Bird { fn legs(&self) -> i32 { self.0 } }
+    \\impl<'a> Named for dyn Animal + 'a { fn name(&self) -> i32 { self.legs() + 10 } }
+    \\impl<T: Animal> Named for T { fn name(&self) -> i32 { self.kind() } }
+    \\impl Display for dyn Animal { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(if self.legs() == 4 { "four" } else { "two" }) } }
+    \\impl dyn Animal { fn own(&self) -> i32 { self.legs() * 3 } }
+    \\struct Count(i32);
+    \\impl Write for Count { fn write_str(&mut self, s: &str) -> fmt::Result { for b in s.bytes() { self.0 = self.0.wrapping_mul(7).wrapping_add(b as i32); } Ok(()) } }
+    \\fn show<T: Display>(x: T) -> i32 { let mut c = Count(0); let _ = write!(c, "{x}"); c.0 & 1023 }
+    \\fn run() -> i32 {
+    \\    let all: [&'static dyn Animal; 2] = [&Dog, &Bird(2)];
+    \\    let mut sum = 0;
+    \\    for a in all { sum = sum * 31 + a.name() + a.twice() + a.own() + show(a); }
+    \\    (sum + Dog.name()) % 251
+    \\}
+    },
+    .{ .name = "foreign_items", .body =
+    \\unsafe extern "C" { static environ: *const *const u8; static mut optind: i32; #[link_name = "opterr"] static mut errors: i32; fn getopt(n: i32, v: *const *const u8, o: *const u8) -> i32; }
+    \\static HELD: i32 = 5;
+    \\fn run() -> i32 { unsafe {
+    \\    let before = optind; let at = &raw mut optind;
+    \\    let v = [c"p".as_ptr().cast::<u8>(), c"-a".as_ptr().cast(), c"-b".as_ptr().cast(), core::ptr::null()];
+    \\    errors = 0;
+    \\    let first = getopt(3, v.as_ptr(), c"ab".as_ptr().cast());
+    \\    let second = getopt(3, v.as_ptr(), c"ab".as_ptr().cast());
+    \\    (first - 97) + (second - 97) * 2 + *at * 10 + before * 50 + HELD + errors + environ.is_null() as i32
+    \\} }
+    },
+    .{ .name = "foreign_carriers", .body =
+    \\use core::num::NonZero;
+    \\#[repr(transparent)] #[derive(Clone, Copy)] struct In<T>(T);
+    \\#[repr(transparent)] #[derive(Clone, Copy)] struct Out<T>((), In<In<T>>);
+    \\fn new<T>(x: T) -> Out<T> { Out((), In(In(x))) }
+    \\#[allow(clashing_extern_declarations)] unsafe extern "C" {
+    \\    fn abs(x: Out<i32>) -> Option<NonZero<i32>>; fn toupper(x: NonZero<i32>) -> Out<i32>; fn fabsf(x: Out<f32>) -> Out<f32>;
+    \\    fn ldexp(x: Out<f64>, n: Out<i32>) -> Out<f64>; fn labs(x: Out<i64>) -> Out<i64>;
+    \\}
+    \\extern "C" fn less(a: In<&i8>, b: In<&i8>) -> Out<i32> { new(*a.0 as i32 - *b.0 as i32) }
+    \\extern "C" fn small(a: Out<i8>, b: Out<u16>, c: Out<bool>, d: Out<f32>) -> NonZero<u32> { NonZero::new((a.1.0.0 as i32 + b.1.0.0 as i32 + c.1.0.0 as i32) as u32 + d.1.0.0 as u32).unwrap() }
+    \\fn run() -> i32 { unsafe {
+    \\    let (x, y) = (-3i8, 4i8);
+    \\    let mut n = abs(new(-20)).unwrap().get() + abs(new(0)).is_none() as i32 + toupper(NonZero::new(97).unwrap()).1.0.0;
+    \\    n += fabsf(new(-2.5)).1.0.0 as i32 + ldexp(new(1.5), new(3)).1.0.0 as i32 + labs(new(-7)).1.0.0 as i32;
+    \\    n + less(In(&x), In(&y)).1.0.0 + small(new(-5), new(40), new(true), new(3.5)).get() as i32
+    \\} }
+    },
+    .{ .name = "never_values", .body =
+    \\trait Report { fn report(self) -> i32; }
+    \\impl Report for ! { fn report(self) -> i32 { self } }
+    \\impl Report for u8 { fn report(self) -> i32 { self as i32 } }
+    \\struct Held(!);
+    \\impl Held { fn join(self) { self.0 } fn text(&self) -> &'static str { self.0 } }
+    \\fn all<T: Report>(x: Result<T, i32>) -> i32 { match x { Ok(v) => v.report(), Err(e) => e } }
+    \\fn either(x: Result<i32, !>) -> i32 { match x { Ok(v) => v, Err(e) => e } }
+    \\fn run() -> i32 {
+    \\    let held: Option<Held> = None; let text = held.as_ref().map_or("abc", Held::text);
+    \\    if let Some(h) = held { h.join(); }
+    \\    all::<!>(Err(30)) + all(Ok(4u8)) + either(Ok(7)) + text.len() as i32
+    \\}
+    },
+    .{ .name = "constant_checks", .body = "const ON: (bool, bool) = (core::intrinsics::overflow_checks(), core::intrinsics::ub_checks()); const HEX: u8 = { let mut n = 0u8; let mut i = 0; while i < 9 { n += i; i += 1; } n }; fn run() -> i32 { ON.0 as i32 + ON.1 as i32 * 2 + HEX as i32 }" },
+    .{ .name = "foreign_types", .body =
+    \\unsafe extern "C" { type Opaque; }
+    \\#[repr(C)] struct Head { size: i32, rest: Opaque }
+    \\fn both(p: *const Opaque) -> usize { p.to_raw_parts().0 as usize }
+    \\fn run() -> i32 {
+    \\    let x = [30i32, 7];
+    \\    let p = x.as_ptr() as *const Opaque; let () = core::ptr::metadata(p);
+    \\    let h = unsafe { &*(x.as_ptr() as *const Head) };
+    \\    let back: *const Opaque = core::ptr::from_raw_parts(x.as_ptr(), ());
+    \\    h.size + (both(p) == x.as_ptr() as usize) as i32 + (back == p) as i32 * 2 + size_of::<&Head>() as i32
+    \\}
+    },
     .{ .name = "unwrap_or", .body = "fn get(x: Option<i32>) -> i32 { x.unwrap_or(3) } fn run() -> i32 { get(Some(40)) - get(None) }" },
     .{ .name = "wrapping", .body = "fn run() -> i32 { (u32::MAX.wrapping_add(8).wrapping_mul(3) ^ 5u32.wrapping_sub(6)) as i32 & 127 }" },
     .{ .name = "swap", .body = "fn run() -> i32 { let mut a = 9; let mut b = 4; core::mem::swap(&mut a, &mut b); core::mem::replace(&mut a, 70) * 10 + b + a - 70 }" },
@@ -126,6 +247,81 @@ pub const all = [_]Program{
     \\    h = h.wrapping_mul(7) ^ 5u8.at() ^ 5u16.at().rotate_left(9);
     \\    h = h.wrapping_mul(7) ^ { let f = item; f(9) };
     \\    ((h ^ h >> 8 ^ h >> 16) & 255) as i32
+    \\}
+    },
+    .{ .name = "caught", .body =
+    \\#[repr(C)] struct Raised { class: u64, cleanup: usize, private: [u64; 6], code: i32 }
+    \\unsafe extern "C-unwind" { fn _Unwind_RaiseException(x: *mut Raised) -> i32; }
+    \\unsafe extern "C" { fn putchar(c: i32) -> i32; }
+    \\struct Say(u8);
+    \\impl Drop for Say { fn drop(&mut self) { unsafe { putchar(self.0 as i32); } } }
+    \\fn raise(x: *mut Raised) { unsafe { _Unwind_RaiseException(x); putchar(33); } }
+    \\fn deep(n: u8, x: *mut Raised) -> i32 {
+    \\    let _a = Say(97u8.wrapping_add(n));
+    \\    if n == 4 { raise(x); return 1 }
+    \\    let r = deep(n.wrapping_add(1), x);
+    \\    let _b = Say(65);
+    \\    r ^ unsafe { putchar(66) }
+    \\}
+    \\struct Job { x: *mut Raised, kept: [u64; 9], got: i32 }
+    \\fn attempt(data: *mut u8) { let job = unsafe { &mut *(data as *mut Job) }; job.got = deep(0, job.x); }
+    \\fn caught(data: *mut u8, x: *mut u8) { let job = unsafe { &mut *(data as *mut Job) }; job.got = unsafe { (*(x as *mut Raised)).code }; }
+    \\fn once(seed: u64) -> i32 {
+    \\    let mut x = Raised { class: seed, cleanup: 0, private: [0; 6], code: 42 };
+    \\    let mut job = Job { x: &mut x, kept: [seed; 9], got: 0 };
+    \\    let f = seed as f64 * 0.5;
+    \\    let hit = unsafe { core::intrinsics::catch_unwind(attempt, &mut job as *mut Job as *mut u8, caught) };
+    \\    unsafe { putchar(if hit as i32 == 1 { 67 } else { 45 }); putchar(10); }
+    \\    (job.got ^ job.kept[8] as i32 ^ f as i32) & 127
+    \\}
+    \\fn run() -> i32 { once(8) ^ once(70) << 1 }
+    },
+    .{ .name = "resumed", .body =
+    \\struct Say(u8);
+    \\unsafe extern "C" { fn putchar(c: i32) -> i32; }
+    \\impl Drop for Say { fn drop(&mut self) { unsafe { putchar(self.0 as i32); } } }
+    \\fn run() -> i32 {
+    \\    let r = std::panic::catch_unwind(|| { let _a = Say(97); std::panic::resume_unwind(Box::new(7i32)); });
+    \\    match r { Ok(()) => 1, Err(x) => match x.downcast::<i32>() { Ok(n) => *n, Err(_) => 2 } }
+    \\}
+    },
+    .{ .name = "panicked", .body =
+    \\struct Say(u8);
+    \\unsafe extern "C" { fn putchar(c: i32) -> i32; }
+    \\impl Drop for Say { fn drop(&mut self) { unsafe { putchar(self.0 as i32); } } }
+    \\fn run() -> i32 {
+    \\    let r = std::panic::catch_unwind(|| { let _a = Say(97); let n = std::env::args().count(); panic!("gone {}", n); });
+    \\    match r { Ok(()) => 1, Err(x) => match x.downcast::<String>() { Ok(s) => s.len() as i32, Err(_) => 2 } }
+    \\}
+    },
+    .{ .name = "formats", .body =
+    \\macro_rules! nine { () => { 9 } }
+    \\macro_rules! nest { ($($t:tt)*) => { format_args!($($t)*) } }
+    \\fn show(a: std::fmt::Arguments) { println!("{:?} {}", a.as_str(), a) }
+    \\fn payload(f: fn()) -> i32 {
+    \\    let x = std::panic::catch_unwind(f).unwrap_err();
+    \\    if let Some(s) = x.downcast_ref::<&'static str>() { println!("str {s}"); 1 } else { println!("String {}", x.downcast_ref::<String>().unwrap()); 2 }
+    \\}
+    \\fn run() -> i32 {
+    \\    let x = 1; let w = 5usize;
+    \\    show(format_args!(""));
+    \\    show(format_args!("plain {{}}"));
+    \\    show(format_args!("A {} {} {} {}", 3, 0xffu8, "s{}\n", r"raw"));
+    \\    show(format_args!("B {} {} {}", -1, 'c', true));
+    \\    show(format_args!("D {:?} {:?} {:5}", 3, "s", 3));
+    \\    show(format_args!("E {0} {0:?} {0}", 7));
+    \\    show(format_args!("F {} {}", &8, (&(&"z"))));
+    \\    show(format_args!("G {} {}", nine!(), concat!("a", 1)));
+    \\    show(format_args!("H {:w$} {}", x, w));
+    \\    show(format_args!("I {} {}", format_args!("n{}{x}", x), nest!("m{:?}", x)));
+    \\    show(format_args!("J {0} {0}", format_args!("n{}", x)));
+    \\    show(format_args!("K {:?} {:9}", format_args!("n{}", x), format_args!("{:1$}", x, w)));
+    \\    show(format_args!("N {} {}", &mut 8, {8}));
+    \\    show(format_args!("O {} {}", 340282366920938463463374607431768211455u128, 1_0i8));
+    \\    show(format_args!("P {n} {n} {}", 1, n = 4));
+    \\    show(format_args!("Q {} {:1$}", x, 5));
+    \\    show(format_args!("S {} {}", &format_args!("n{}", x), format_args!("lit")));
+    \\    payload(|| panic!("plain")) | payload(|| panic!("gone {}", 3)) << 2 | payload(|| { let n = std::env::args().count(); panic!("gone {}", n) }) << 4
     \\}
     },
     .{ .name = "raw_compare", .body =

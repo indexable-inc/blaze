@@ -30,8 +30,8 @@ fn unsizes(c: anytype, e: E, from: T, to: T) !bool {
     if (structural and try eq(&c.table, a, b)) return false;
     // `&1` is a `&dyn Debug` whichever integer it turns out to be.
     if ((y == .dynamic or structural or x == .param) and !(x == .infer and x.infer.kind == .general) and y != .infer and a != b) {
-        if (x == .param and y != .dynamic and y != .param and y != .slice and y != .adt) return false;
-        if (x == .param and y != .dynamic and c.q.lang(.unsize) == null) return false;
+        // Only a bound makes a parameter unsize to such a type. Without one, `&T` can still deref to it.
+        if (x == .param and y != .dynamic and !try @import("join.zig").proves(c, .unsize, a, b)) return false;
         const tr = c.q.lang(.unsize) orelse return error.MissingUnsize;
         const args = try c.ts.list(&.{ .of(.ty, a), .of(.ty, b) });
         const pred = try c.ts.make(.{ .is_trait = .{ .trait = tr, .args = args, .regions = 0, .constness = .not, .polarity = .positive } });
@@ -470,9 +470,11 @@ fn enumCast(c: anytype, d: @import("../../ids.zig").Def) !bool {
     return true;
 }
 
-fn knownThin(c: anytype, t: T) !bool {
+pub fn knownThin(c: anytype, t: T) !bool {
     if (thin(c.ts, t)) return true;
     if (lengthMetadata(c.ts, t) or c.ts.tag(t) == .dynamic) return false;
+    // Not `Sized`, and yet nothing stands beside its address.
+    if (c.ts.tag(try metadataTail(c, t)) == .foreign) return true;
     const tr = c.q.lang(.sized) orelse return error.MissingSized;
     const solver = @import("../../types/solve/root.zig");
     var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try calls.environment(c));
@@ -495,7 +497,7 @@ fn metadataTail(c: anytype, start: T) !T {
                 if (info.kind != .struct_) return t;
                 const fields = info.variants[0].fields;
                 if (fields.len == 0) return t;
-                t = try fold.erase(c.ts, try fold.subst(c.ts, try c.q.typeOf(fields[fields.len - 1]), a.args));
+                t = try calls.normalized(c, try fold.erase(c.ts, try fold.subst(c.ts, try c.q.typeOf(fields[fields.len - 1]), a.args)));
             },
             .tuple => |tup| {
                 const fields = c.ts.items(tup.elems);
@@ -523,7 +525,10 @@ fn pointerCast(c: anytype, a: T, b: T) !bool {
             if (x.ptr.ty == y.ptr.ty) return true;
             const dst = try metadataTail(c, y.ptr.ty);
             if (lengthMetadata(ts, dst)) return lengthMetadata(ts, try metadataTail(c, x.ptr.ty));
-            if ((ts.tag(dst) == .dynamic or ts.tag(dst) == .param) and try metadataTail(c, x.ptr.ty) == dst) return true;
+            switch (ts.tag(dst)) {
+                .dynamic, .param, .alias => if (try metadataTail(c, x.ptr.ty) == dst) return true,
+                else => {},
+            }
         }
         return (x == .ptr or integer(castClass(ts, a)) or x == .fn_ptr) and try knownThin(c, y.ptr.ty);
     }
@@ -603,8 +608,13 @@ pub fn validate(c: anytype) !void {
                         return c.fault(e, .invalid_cast, a, b);
                     if (left == .ptr and right == .ptr) {
                         const end = try metadataTail(c, right.ptr.ty);
-                        if ((lengthMetadata(c.ts, end) or c.ts.tag(end) == .param) and try knownThin(c, left.ptr.ty))
+                        const rigid = c.ts.tag(end) == .param or c.ts.tag(end) == .alias;
+                        if ((lengthMetadata(c.ts, end) or rigid) and try knownThin(c, left.ptr.ty))
                             return c.fault(e, .thin_to_wide, a, b);
+                        // Nobody knows the metadata of a type that no value replaces, so it is only its own.
+                        const start = try metadataTail(c, left.ptr.ty);
+                        const known = !c.ts.flags(start).has_infer and !c.ts.flags(end).has_infer and c.ts.tag(start) != .dynamic;
+                        if (known and (rigid or c.ts.tag(start) == .param or c.ts.tag(start) == .alias)) return c.fault(e, .invalid_cast, a, b);
                     }
                     return error.NonScalarCast;
                 }

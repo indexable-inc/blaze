@@ -5,10 +5,14 @@ const ledger = @import("ledger.zig");
 const bodies = @import("bodies.zig");
 const Def = rust.ids.Def;
 const Crate = rust.names.Crate;
+const Rung = @import("mod.zig").Rung;
 const Io = std.Io;
 const A = std.mem.Allocator;
 const S = []const u8;
 const hash = std.hash.Wyhash.hash;
+
+/// What one unit cost on one rung.
+pub const Spent = struct { def: Def, rung: Rung, instructions: u64 };
 
 /// The keys of a session's items: kind, name and parent, never a number that depends on other items.
 pub const Keys = struct {
@@ -63,7 +67,7 @@ pub const Keys = struct {
     pub const At = struct { place: rust.defs.Place, token: ?u32 = null };
 
     /// `at` is where the reason applies; without it, the item itself.
-    pub fn row(k: *Keys, a: A, d: Def, rung: @import("mod.zig").Rung, mark: ledger.Mark, reason: S, at: ?At) !ledger.Row {
+    pub fn row(k: *Keys, a: A, d: Def, rung: Rung, mark: ledger.Mark, reason: S, at: ?At) !ledger.Row {
         const c = k.crates[d.crate];
         const site: At = at orelse .{ .place = c.row(d).place };
         const x = try bodies.excerpt(c, site.place, site.token, .{});
@@ -77,6 +81,33 @@ pub const Keys = struct {
             .line = x.line,
             .detail = try a.dupe(u8, x.text[0..@min(x.text.len, 120)]),
         };
+    }
+
+    /// The dearest of `spent`, whose units of one function on one rung are one.
+    pub fn dearest(k: *Keys, a: A, scratch: A, out: *std.ArrayList(ledger.Cost), spent: []const Spent) !void {
+        const Unit = struct { def: Def, rung: Rung };
+        var sums: std.AutoArrayHashMapUnmanaged(Unit, struct { instructions: u64 = 0, n: u32 = 0 }) = .empty;
+        defer sums.deinit(scratch);
+        for (spent) |s| {
+            // Glue and shims belong to no crate. 0: this system has no counter.
+            if (s.instructions == 0 or s.def.crate >= k.crates.len) continue;
+            const slot = try sums.getOrPut(scratch, .{ .def = s.def, .rung = s.rung });
+            if (!slot.found_existing) slot.value_ptr.* = .{};
+            slot.value_ptr.instructions += s.instructions;
+            slot.value_ptr.n += 1;
+        }
+        const Order = struct {
+            values: @TypeOf(sums.values()),
+            pub fn lessThan(o: @This(), x: usize, y: usize) bool {
+                return o.values[x].instructions > o.values[y].instructions;
+            }
+        };
+        sums.sort(Order{ .values = sums.values() });
+        const n = @min(ledger.Cost.kept, sums.count());
+        for (sums.keys()[0..n], sums.values()[0..n]) |unit, sum| {
+            const at = try bodies.excerpt(k.crates[unit.def.crate], k.crates[unit.def.crate].row(unit.def).place, null, .{});
+            try out.append(a, .{ .rung = unit.rung, .path = try k.path(a, unit.def), .file = try a.dupe(u8, at.path), .line = at.line, .instructions = sum.instructions, .n = sum.n });
+        }
     }
 
     pub fn path(k: *const Keys, a: A, d: Def) !S {

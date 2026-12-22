@@ -23,6 +23,8 @@ pub const Error = A.Error || error{
     BodyDepth,
     BodyTooLarge,
     UnresolvedPath,
+    /// The names step already refused it.
+    RefusedName,
     MissingBinding,
     MissingDefinition,
     InvalidLegacyConsts,
@@ -36,7 +38,6 @@ pub const Error = A.Error || error{
     ExpressionSyntax,
     BuiltinExpression,
     BuiltinOperands,
-    StaticAssembly,
     AssemblyConstant,
     AssemblySymbol,
     YeetExpression,
@@ -57,12 +58,13 @@ pub fn lower(a: A, names: anytype, owner: ids.Def, symbols: *Symbols) Error!h.Bo
     const tr = b.tree();
     var params: []P = &.{};
     var deferred: h.Range(h.Stmt) = .{};
-    const n = if (row.kind == .anon_const) place.node else switch (tr.get(place.node)) {
+    const n = if (row.kind == .anon_const or row.kind == .global_asm) place.node else switch (tr.get(place.node)) {
         .item_fn => |x| blk: {
             if (x.flags.is_gen) return error.CoroutineFunction;
             if (x.flags.variadic) return error.VariadicParameter;
-            params = try a.alloc(P, x.params.len);
-            for (tr.list(x.params), params) |param, *dest| {
+            const nodes = try b.active(x.params);
+            params = try a.alloc(P, nodes.len);
+            for (nodes, params) |param, *dest| {
                 dest.* = switch (tr.get(param)) {
                     .param => |p| try b.pat(p.pat.unwrap() orelse return error.UnknownParameter, true),
                     .param_self => |p| try b.bindSelf(param, p.by_ref == .no and p.mutability == .mut),
@@ -70,7 +72,7 @@ pub fn lower(a: A, names: anytype, owner: ids.Def, symbols: *Symbols) Error!h.Bo
                 };
             }
             if (x.flags.is_async) deferred = try sugar.asyncParameters(&b, params);
-            const hidden = tr.hidden(x);
+            const hidden = tr.hidden(x, nodes);
             if (hidden != 0) {
                 const values = try a.alloc(h.Local, hidden);
                 for (params[params.len - hidden ..], values) |p, *l| l.* = b.pats.items[@backingInt(p)].bind.local;
@@ -204,7 +206,7 @@ fn Builder(comptime Names: type) type {
         }
         pub fn lookup(b: *B, i: I) Error!defs.Partial {
             const p = b.names.path(b.placeOf(i)) orelse return error.UnresolvedPath;
-            if (p.res == .err) return error.UnresolvedPath;
+            if (p.res == .err) return error.RefusedName;
             return p;
         }
         fn omitted(b: *B, i: I) bool {
@@ -259,6 +261,10 @@ fn Builder(comptime Names: type) type {
             for (segs, 0..) |seg, j| {
                 const suffix = tr.as(.segment, seg).args;
                 if (suffix == .none) continue;
+                if (base == .qualified and j + 1 == x.trait_len) {
+                    base.qualified.args = &(try b.genericArgs(suffix, @intCast(j)))[0];
+                    continue;
+                }
                 if (j + 2 < segs.len) return error.GenericArguments;
                 const owner = j + 1 != segs.len;
                 if (owner and b.generics.len < 2) b.generics = try b.a.alloc(h.Path.Args, 8);
@@ -327,18 +333,7 @@ fn Builder(comptime Names: type) type {
             return error.ExpansionRoot;
         }
         pub fn active(b: *B, list: t.List) Error![]const I {
-            const nodes = b.tree().list(list);
-            if (comptime !@hasDecl(@TypeOf(b.names.*), "active")) return nodes;
-            for (nodes, 0..) |n, i| {
-                if (b.names.active(b.placeOf(n))) continue;
-                var result: List(I) = .empty;
-                try result.appendSlice(b.a, nodes[0..i]);
-                for (nodes[i + 1 ..]) |entry| if (b.names.active(b.placeOf(entry))) {
-                    try result.append(b.a, entry);
-                };
-                return result.items;
-            }
-            return nodes;
+            return defs.active(b.a, b.names, b.buffer, b.tree().list(list));
         }
         fn sequence(b: *B, comptime T: type, list: t.List, param: bool) Error!h.Range(T) {
             const nodes = try b.active(list);

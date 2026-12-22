@@ -307,13 +307,11 @@ fn structural(s: anytype, req: Requirement, k: ty.Kind) anyerror!?Result {
         inline .array, .slice => |a| return try req.prove(s, a.elem),
         .prim, .arbitrary_int, .fn_ptr, .fn_def, .err => return yes,
         .infer => return maybe,
+        // Whether the type behind an `impl Trait` is `Send` is no secret.
         .alias => |a| {
             if (a.kind != .opaque_) return null;
-            // The impl that `Self` selects gives this one its value.
-            const owner = query.definer(s.q, a.def) orelse return error.GapOpaqueDefinition;
-            if (s.q.parent(owner)) |p| if (s.q.kind(p) == .trait) return null;
             const args = try query.front(s.q, s.ts, a.def, a.args);
-            return try req.prove(s, try s.asCompared(try fold.subst(s.ts, try s.q.hidden(a.def), args)));
+            return try req.prove(s, try s.asCompared(try fold.subst(s.ts, try s.q.revealed(a.def), args)));
         },
         .dynamic, .foreign, .param, .placeholder => return null,
         else => return error.InvalidAutoSelf,
@@ -430,9 +428,12 @@ fn callable(s: anytype, item: query.LangItem, k: ty.Kind, goal: Term, args: []co
     if (written.status != .yes) return written;
     // A closure's signature has no regions left. Its binder says whether
     // it is general; flow checks the regions themselves.
-    const erased = k == .closure or k == .coroutine_closure;
+    const closure = k == .closure or k == .coroutine_closure;
+    // Code generation erases a pointer's bound regions too, so a goal's region has no name to meet there.
+    // It alone reveals opaque types. A check of a body still has to tell `fn(&'x u8)` from `for<'a> fn(&'a u8)`.
+    const erased = closure or (k == .fn_ptr and s.cache.reveal != null);
     const wanted = if (erased) try fold.erase(s.ts, args[1].term()) else args[1].term();
-    if (erased and sig.regions == 0 and s.ts.flags(args[1].term()).has_placeholder) return error.HigherRankedClosure;
+    if (closure and sig.regions == 0 and s.ts.flags(args[1].term()).has_placeholder) return error.HigherRankedClosure;
     if (!try relate.eq(s.table, wanted, input)) return check(false, goal);
     const out = values[values.len - 1].term();
     const p = s.ts.get(goal);
@@ -456,8 +457,11 @@ fn callable(s: anytype, item: query.LangItem, k: ty.Kind, goal: Term, args: []co
         var value = out;
         const answer = try s.normalize(&value);
         if (answer.status != .yes) return answer;
-        const target = p.is_projection.term.term();
-        return check(try relate.eq(s.table, if (erased) try fold.erase(s.ts, target) else target, value), goal);
+        var target = p.is_projection.term.term();
+        if (erased) target = try fold.erase(s.ts, target);
+        const expected = try s.normalize(&target);
+        if (expected.status != .yes) return expected;
+        return check(try relate.eq(s.table, target, value), goal);
     }
     return yes;
 }

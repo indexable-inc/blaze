@@ -21,7 +21,7 @@ test "rust.code x86 JIT resolves external addresses and gives each image writabl
         try b.ret(if (index == 0) try b.globalAddr(offset) else try b.externAddr(sym));
         _ = try m.addFunction(a, try b.finish());
     }
-    var image = try x86.compileModule(a, &m, if (windows) .native_win64 else .native);
+    var image = try x86.compileModule(a, &m, if (windows) .native_windows else .native);
     defer image.deinit(a);
     var initial: [512]u8 = @splat(0);
     initial[offset] = 42;

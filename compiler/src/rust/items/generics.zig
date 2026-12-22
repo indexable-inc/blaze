@@ -248,7 +248,7 @@ fn Uses(comptime Q: type) type {
             }
             const f = q.node(d).item_fn;
             self.walk(f.generics, .predicate);
-            self.list(f.params, .input);
+            for (try q.active(d, f.params)) |n| self.walk(n, .input);
             self.walk(f.ret, .output);
         }
 

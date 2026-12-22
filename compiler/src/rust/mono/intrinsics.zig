@@ -63,6 +63,8 @@ pub const Rule = union(enum) {
     abort,
     caller_location,
     barrier: @import("../../ir/ssa/mod.zig").Barrier.Kind,
+    /// Another operation of one processor.
+    vendor,
     distance,
     raw_equal,
     /// An enum of one signed byte: -1, 0 or 1.
@@ -255,7 +257,7 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
 });
 
 /// Operations of one processor, which its vendor's headers and the library declare under these link names.
-const vendor = std.StaticStringMap(Rule).initComptime(rows: {
+const barriers = std.StaticStringMap(Rule).initComptime(rows: {
     const Barrier = @import("../../ir/ssa/mod.zig").Barrier;
     var out: [Barrier.rows.len]struct { []const u8, Rule } = undefined;
     for (Barrier.rows, &out) |row, *o| o.* = .{ row.link, .{ .barrier = row.kind } };
@@ -265,7 +267,7 @@ const vendor = std.StaticStringMap(Rule).initComptime(rows: {
 /// Null means an ordinary function, including an intrinsic whose library body is its definition.
 pub fn find(q: anytype, d: Def) !?Rule {
     if (q.kind(d) == .fn_) if (q.parent(d)) |owner| if (q.kind(owner) == .foreign_mod and std.mem.eql(u8, q.text(q.types.get((try q.signature(d)).sig).sig.abi), "llvm-intrinsic"))
-        return vendor.get(try @import("dispatch.zig").linkName(q.types.allocator(), q, d));
+        return barriers.get(try @import("dispatch.zig").linkName(q.types.allocator(), q, d)) orelse .vendor;
     if (q.kind(d) != .fn_ or !@import("../items/data.zig").hasAttribute(q, d, "rustc_intrinsic")) return null;
     if (rules.get(q.text(q.name(d)))) |rule| return rule;
     if (q.node(d) == .item_fn and q.node(d).item_fn.body != .none) return null;
@@ -295,7 +297,7 @@ pub fn machine(queue: anytype, rule: Rule, key: T) !?machine_ops.Binding {
         .unaligned_volatile_load => .unaligned_volatile_load,
         .unaligned_volatile_store => .unaligned_volatile_store,
         .transfer => |spec| return .{ .transfer = spec },
-        .value_fact => |fact| switch ((try queue.layout.get(ts.items(ts.get(key).fn_def.args)[0].term())).metadata) {
+        .value_fact => |fact| switch (try queue.layout.metadata(ts.items(ts.get(key).fn_def.args)[0].term())) {
             .none => return null,
             .length, .vtable => if (fact == .size) .value_size else .value_alignment,
             // Nothing says how large a foreign type is.
@@ -438,6 +440,8 @@ pub const Rewrite = struct {
     }
 
     pub fn call(r: *Rewrite, queue: anytype, index: usize, rule: Rule) !void {
+        // The evaluator has no processor.
+        if (rule == .vendor) return if (queue.program == null) @import("vendor.zig").call(queue, r, index, r.depth) else error.GapVendorIntrinsic;
         try r.start();
         const block = &r.blocks[index];
         const c: Call = block.terminator.call;
@@ -455,7 +459,7 @@ pub const Rewrite = struct {
         if (rule == .select_eval) return r.select(queue, block, c, args);
         const dest = try r.placeType(c.dest);
         const arity: usize = switch (rule) {
-            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance, .raw_equal, .table_fact, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .atomic, .barrier => return error.InvalidIntrinsic,
+            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance, .raw_equal, .table_fact, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .atomic, .barrier, .vendor => return error.InvalidIntrinsic,
             inline .bits, .vector => |op| op.arity(),
             .fact, .check, .valid, .type_id, .type_name => 0,
             .skip => args.len,
@@ -465,7 +469,7 @@ pub const Rewrite = struct {
         };
         if (args.len != arity) return error.CallArity;
         const value: ?g.Rvalue = switch (rule) {
-            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance, .raw_equal, .table_fact, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .atomic, .barrier => unreachable,
+            .unreachable_, .abort, .select_eval, .symbol, .caller_location, .distance, .raw_equal, .table_fact, .volatile_load, .volatile_store, .unaligned_volatile_load, .unaligned_volatile_store, .transfer, .atomic, .barrier, .vendor => unreachable,
             .vector => |op| {
                 try vectors.lower(r, queue, block, op, args, c.dest, dest);
                 return r.jump(block, c);
@@ -477,8 +481,8 @@ pub const Rewrite = struct {
             .fact => |kind| try r.fact(queue, kind, generics[0].term(), dest),
             .field_offset => try number(r.ts, dest, try r.fieldOffset(queue, generics[0].term(), args)),
             .value_fact => |kind| try r.fact(queue, if (kind == .size) .size else .alignment, generics[0].term(), dest),
-            // Constant evaluation always looks for undefined behaviour. The run tier has every check off.
-            .check => |kind| try number(r.ts, .bool, if (queue.program == null) 0 else if (kind == .ub) 1 else return error.GapConstantCheck),
+            // A constant has one value whatever the options of a crate, so there every check is on. The run tier has them off.
+            .check => try number(r.ts, .bool, if (queue.program == null) 0 else 1),
             .three_way => blk: {
                 var sides: [2]g.Operand = undefined;
                 for (&sides, [_]g.BinaryOp{ .gt, .lt }) |*side, op| {
@@ -638,7 +642,7 @@ pub const Rewrite = struct {
             inline .ref, .ptr => |x| x.ty,
             else => return null,
         };
-        return (try queue.layout.get(pointee)).metadata;
+        return try queue.layout.metadata(pointee);
     }
 
     fn panic(r: *Rewrite, queue: anytype, block: *g.BlockInfo, c: Call, text: []const u8) !void {
@@ -674,7 +678,7 @@ pub const Rewrite = struct {
             var table = types.infer.Table.init(r.a, r.ts);
             defer table.deinit();
             var solver = types.solve.Solver(@TypeOf(queue.q)).init(queue.q, &table, &queue.solve_cache, T.no_args);
-            return number(r.ts, dest, @intFromBool(try @import("../flow/drops/glue.zig").needsDrop(&solver, t)));
+            return number(r.ts, dest, @intFromBool(try types.select.needsDrop(&solver, t)));
         }
         if (kind == .variants) return number(r.ts, dest, if (r.ts.tag(t) == .adt) (try queue.q.adt(r.ts.get(t).adt.def)).variants.len else 0);
         if (kind == .variant or kind == .variant_value) {

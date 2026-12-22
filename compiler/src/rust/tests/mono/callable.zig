@@ -3,7 +3,7 @@ const std = @import("std");
 test "rust.code clone of tuples, closures and functions" {
     const dispatch = @import("../programs.zig");
     const prelude =
-        \\#[lang="copy"] trait Duplicable:Dup {} #[lang="drop"] trait Dispose {fn drop(&mut self);}
+        \\#[lang="copy"] trait Duplicable:Dup {} #[lang="drop"] trait Dispose {fn drop(&mut self);} #[lang="drop_glue"] fn drop_glue<T>(_: &mut T) {}
         \\#[lang="clone"] trait Dup:Sized {fn clone(&self)->Self; fn clone_from(&mut self,o:&Self){*self=o.clone()}}
         \\impl Dup for i32{fn clone(&self)->i32{*self}} impl Duplicable for i32{}
         \\struct N(i32); impl Dup for N{fn clone(&self)->N{N(self.0+1)}}
@@ -34,7 +34,7 @@ test "rust.code clone of tuples, closures and functions" {
 
 test "rust.code closures as function pointers" {
     const mono = @import("../../mono/mod.zig");
-    const prelude = mono.closure_fixture[0..comptime std.mem.indexOf(u8, mono.closure_fixture, "#[unsafe(no_mangle)]").?] ++ "#[lang=\"drop\"] trait Dispose {} ";
+    const prelude = mono.closure_fixture[0..comptime std.mem.indexOf(u8, mono.closure_fixture, "#[unsafe(no_mangle)]").?] ++ "#[lang=\"drop\"] trait Dispose {} #[lang=\"drop_glue\"] fn drop_glue<T>(_: &mut T) {} ";
     var failed: usize = 0;
     for ([_][]const u8{
         "fn f()->i32{let p:fn(i32)->i32=|x|x+1; p(36)}",
@@ -46,6 +46,8 @@ test "rust.code closures as function pointers" {
         "fn add(n:i32)->i32{n+1} const P:fn(i32)->i32=add; const C:fn(i32)->i32=|x|x+2; fn f()->i32{P(4)+C(30)}",
         // A captured field has the type that the body names, without the pointer's own lifetimes.
         "fn id<'a>(x:&'a i32)->&'a i32{x} fn f()->i32{let g:for<'a> fn(&'a i32)->&'a i32=id; let x=37; let c=move||*g(&x); c()}",
+        // An associated type that a general function pointer decides.
+        "trait Step{type By;} struct W<P>(P); impl<P:Fn(&i32)->i32> Step for W<P>{type By=i32;} trait Out{type O;} impl<S:Step> Out for S{type O=S::By;} fn g<G>(x:G)->G{x} fn t<S:Out>(x:S::O)->S::O{g::<S::O>(x)} fn f()->i32{t::<W<fn(&i32)->i32>>(37)}",
         // A closure that holds itself with other arguments.
         "fn wrap<F:Fn(i32)->i32>(f:F)->impl Fn(i32)->i32{move|n:i32|f(n)+5} fn f()->i32{wrap(wrap(|n:i32|n))(27)}",
     }) |case| @import("../programs.zig").expectProgram(prelude, case, 37) catch |err| {

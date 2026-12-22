@@ -492,6 +492,19 @@ const Builder = struct {
         defer s.depth -= 1;
         const adj = s.adjustments(e);
         if (adj.len != 0 and !(adj.len == 1 and adj[0].kind == .never_to_any)) return adjust.apply(s, e, d, adj);
+        const i = @backingInt(e);
+        const reads = switch (s.h.exprs[i]) {
+            .path, .local, .field, .index => true,
+            .unary => |u| u.op == .deref,
+            else => false,
+        };
+        if (adj.len != 0 and reads and s.t.expr_ty[i] == T.never) {
+            // Unlike a call or a loop, reading a value of `!` does not end the block by itself.
+            const o = s.h.expr_origins[i];
+            try s.rawValue(e, try s.temp(T.never, o));
+            s.finish(.unreachable_, o);
+            return s.start(try s.block());
+        }
         return s.rawValue(e, d);
     }
     pub fn dispatch(s: *Builder, i: usize, d: P, args: g.Range) anyerror!void {
@@ -501,6 +514,16 @@ const Builder = struct {
         const dest = if (diverges) try s.temp(T.never, s.h.expr_origins[i]) else d;
         const next = try s.block();
         s.finish(.{ .call = .{ .callee = .{ .constant = .{ .ty = ft, .value = .zero_sized, .written = s.annotations.of(i) } }, .args = args, .dest = dest, .target = if (diverges) null else next, .unwind = s.unwind(s.active.items.len) } }, s.h.expr_origins[i]);
+        s.start(next);
+    }
+    /// `e` names a place that holds a `t`.
+    fn readInto(s: *Builder, e: E, t: T, d: P, o: O) !void {
+        const value: g.Rvalue = .{ .use = try s.read(t, try s.rawPlace(e)) };
+        if (t != T.never or s.adjustments(e).len == 0) return s.assign(d, value, o);
+        // It stands for a value of another type, and no such value exists.
+        try s.assign(try s.temp(t, o), value, o);
+        const next = try s.block();
+        s.finish(.unreachable_, o);
         s.start(next);
     }
     pub fn rawValue(s: *Builder, e: E, d: P) anyerror!void {
@@ -516,7 +539,7 @@ const Builder = struct {
                 if (r == .item and s.facts.constants.contains(r.item.def)) return s.assign(d, .{ .use = .{ .constant = .{ .ty = t, .value = .{ .item = .{ .def = r.item.def, .args = r.item.args } }, .written = s.annotations.of(i) } } }, o);
                 if (r == .const_param) return s.assign(d, .{ .use = .{ .constant = .{ .ty = t, .value = .{ .term = r.const_param } } } }, o);
                 if (r == .item and s.ts.tag(t) == .fn_def) return s.assign(d, .{ .use = .{ .constant = .{ .ty = t, .value = .zero_sized, .written = s.annotations.of(i) } } }, o);
-                try s.assign(d, .{ .use = try s.read(t, try s.rawPlace(e)) }, o);
+                try s.readInto(e, t, d, o);
             },
             .const_block => |def| try s.assign(d, .{ .use = s.inlineConstant(t, def) }, o),
             .borrow => |b| {
@@ -532,7 +555,7 @@ const Builder = struct {
                 if (r == .item and u.op != .deref) return s.dispatch(i, d, try nominal.arguments(s, &.{u.value}));
                 if (r != .builtin and u.op != .deref) return error.GapOverloadedUnary;
                 switch (u.op) {
-                    .deref => try s.assign(d, .{ .use = try s.read(t, try s.rawPlace(e)) }, o),
+                    .deref => try s.readInto(e, t, d, o),
                     .neg => {
                         const n = s.h.exprs[@backingInt(u.value)];
                         if (n == .lit and n.lit == .int) return s.assign(d, .{ .use = try s.integer(t, 0 -% n.lit.int.value) }, o);

@@ -142,6 +142,15 @@ pub const Crate = struct {
     const Frame = struct { start: usize, caller: Snapshot };
     pub const Arm = struct { def: Def, at: u32 };
     const Change = struct { revision: usize, def: ?Def };
+
+    /// Has no definition. It stands for a number that a session does not use.
+    pub fn empty(a: A, symbols: *Symbols) !Crate {
+        return .{ .a = a, .scratch = undefined, .work = a, .files = undefined, .options = .{ .symbols = symbols, .file = "", .name = "", .id = @fromBackingInt(0), .read = unread, .edition = .rust2015 }, .symbols = symbols, .table = undefined };
+    }
+    fn unread(_: A, _: Str) anyerror!Str {
+        return error.NoSource;
+    }
+
     fn borrow(c: *Crate, other: *const Crate) !void {
         if (other.symbols != c.symbols or other.options.id == c.options.id) return error.InvalidDependency;
         const id = @backingInt(other.options.id);
@@ -164,6 +173,12 @@ pub const Crate = struct {
         if (other == c.options.id or (i < c.foreign.items.len and c.foreign.items[i] != null)) return true;
         for (c.options.libraries) |lib| if (lib.options.id == other) return true;
         return false;
+    }
+
+    /// Whether rustc would load the crate of `d` here. One session holds the crates of many programs, and their
+    /// impls for `[T]` or `str` are all in one index: a crate without `alloc` has no `to_vec`.
+    pub fn links(c: *const Crate, d: Def) bool {
+        return d.owner() == c.options.id or (d.crate < c.foreign.items.len and c.foreign.items[d.crate] != null);
     }
 
     pub fn externalCrate(c: *Crate, name: Symbol) !?Def {

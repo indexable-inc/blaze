@@ -12,6 +12,7 @@ const hasAttribute = @import("data.zig").hasAttribute;
 
 const witness = @import("../types/witness.zig");
 const overlap = @import("coherence.zig");
+const methods = @import("methods.zig");
 pub const orphan = overlap.orphan;
 pub const coherence = overlap.coherence;
 const Member = overlap.Member;
@@ -123,191 +124,6 @@ fn constrainProjections(q: anytype, d: Def, i: *const query.Impl, output: *Param
     }
 }
 
-fn openSignature(table: *types.infer.Table, tys: ty.List, count: u32, rigid: bool) !ty.List {
-    var buf: [16]ty.Arg = undefined;
-    const args = if (count <= buf.len) buf[0..count] else try table.a.alloc(ty.Arg, count);
-    defer if (count > buf.len) table.a.free(args);
-    const universe = if (rigid) try table.enter() else table.universe;
-    for (args, 0..) |*arg, i| arg.* = .of(.region, if (rigid)
-        try table.ts.make(.{ .re_placeholder = .{ .universe = universe, .index = @intCast(i) } })
-    else
-        try table.fresh(.region, .general));
-    return types.fold.open(table.ts, tys, try table.ts.list(args));
-}
-
-// For every trait lifetime, there must be an instantiation of the impl's
-// independent late regions. Repeated occurrences share the same variable.
-fn matchesBinder(table: *types.infer.Table, left: ty.List, actual: u32, right: ty.List, required_count: u32) !bool {
-    const expected = try openSignature(table, right, required_count, true);
-    const provided = try openSignature(table, left, actual, false);
-    if (!try types.relate.eq(table, provided, expected)) return false;
-    return try table.resolve(provided) == expected;
-}
-
-// Reveal the selected supertrait's final definition once. Its result may
-// itself be an abstract projection that both signatures use identically.
-fn SuperTypes(comptime Q: type) type {
-    return struct {
-        solver: *types.solve.Solver(Q),
-        self: ty.Ty,
-        seen: IdMap(ty.Term, ty.Term) = .empty,
-        depth: usize = 0,
-
-        pub fn visit(v: *@This(), t: ty.Term) anyerror!ty.Term {
-            const s = v.solver;
-            const ts = s.ts;
-            if (!ts.flags(t).has_alias) return t;
-            if (v.seen.get(t)) |prior| return prior;
-            if (v.depth >= 256) return error.FoldOverflow;
-            v.depth += 1;
-            defer v.depth -= 1;
-            const result = if (ts.tag(t) == .alias) try v.reveal(t) else try types.fold.mapChildren(ts, t, v);
-            try v.seen.put(s.table.a, t, result);
-            return result;
-        }
-
-        fn reveal(v: *@This(), t: ty.Term) anyerror!ty.Term {
-            const s = v.solver;
-            const ts = s.ts;
-            const p = ts.get(t).alias;
-            if (p.kind != .projection or ts.flags(p.args).outer != 0) return t;
-            const args = ts.items(p.args);
-            if (args.len == 0 or args[0].term() != v.self) return t;
-            const tr = s.q.parent(p.def) orelse return t;
-            if (args.len != (try s.q.generics(tr)).count()) return t;
-            const inst = s.selectImpl(tr, p.args) catch |err| switch (err) {
-                error.AmbiguousImpl => return t,
-                else => return err,
-            } orelse return t;
-            if (ts.flags(inst.args).has_infer) return t;
-            const imp = try s.q.impl(inst.def);
-            const member = imp.provides(s.q, p.def) orelse return t;
-            if (s.q.node(member).item_type.flags.is_default or s.q.node(inst.def).item_impl.flags.is_default) return t;
-            return types.fold.subst(ts, try s.q.typeOf(member), inst.args);
-        }
-    };
-}
-
-fn matchesMethod(q: anytype, owner: Def, left: ty.Term, actual: u32, right: ty.Term, required_count: u32) !bool {
-    var local: ty.Types.Local = undefined;
-    const a = q.query_scratch orelse q.types.allocator();
-    try local.init(a);
-    defer local.deinit();
-    var table: types.infer.Table = .init(a, .{ .global = q.types.global, .local = &local });
-    defer table.deinit();
-    if (actual != 0 and try matchesBinder(&table, left, actual, right, required_count)) return true;
-    if (!q.types.flags(left).has_alias and !q.types.flags(right).has_alias) return false;
-    if (actual == 0 and required_count == 0 and q.types.flags(left).has_alias) {
-        const snap = table.snapshot();
-        defer table.rollback(snap);
-        var obligations: std.ArrayList(types.relate.Deferred) = .empty;
-        defer obligations.deinit(a);
-        const shape = try types.relate.generalize(&table, left, &obligations, .keep);
-        if (try types.relate.eq(&table, shape, right)) {
-            for (obligations.items) |o| {
-                const target = table.shallow(o.target);
-                if (target.isLocal() or !try @import("inline_const.zig").equivalent(q, o.alias, target)) break;
-            } else return true;
-        }
-    }
-    var cache: types.solve.Cache = .{};
-    const predicates = try q.predicates(owner);
-    const env = try a.alloc(ty.Arg, predicates.len);
-    defer a.free(env);
-    for (env, predicates) |*arg, pred| arg.* = .of(.ty, pred);
-    var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, &cache, try table.ts.list(env));
-    var supers: SuperTypes(@TypeOf(q)) = .{ .solver = &solver, .self = (try q.impl(owner)).self };
-    defer supers.seen.deinit(a);
-    var lhs = try supers.visit(left);
-    var rhs = try supers.visit(right);
-    if (lhs == rhs) return true;
-    if ((try solver.normalize(&lhs)).status != .yes or (try solver.normalize(&rhs)).status != .yes) return error.MethodNormalization;
-    if (table.owed.items.len != 0) return error.MethodOutlives;
-    return lhs == rhs or (actual != 0 and try matchesBinder(&table, lhs, actual, rhs, required_count));
-}
-
-// An impl can name its own final associated type even when the global
-// solver cannot select a unique candidate under generic arguments.
-fn MethodTypes(comptime Q: type) type {
-    return struct {
-        q: Q,
-        owner: Def,
-        members: *const Members,
-        trait: Def,
-        args: ty.List,
-        seen: IdMap(ty.Term, ty.Term) = .empty,
-        depth: usize = 0,
-
-        pub fn visit(v: *@This(), t: ty.Term) Error!ty.Term {
-            const q = v.q;
-            if (!q.types.flags(t).has_alias) return t;
-            if (v.seen.get(t)) |result| return result;
-            if (v.depth == 256) return q.fail(v.trait, "method projection depth");
-            v.depth += 1;
-            defer v.depth -= 1;
-            if (q.types.tag(t) == .alias) {
-                const p = q.types.get(t).alias;
-                if (p.kind == .projection and p.args == v.args and q.parent(p.def) == v.trait) {
-                    if (v.members.get(Member.key(q, p.def))) |def| {
-                        if (!q.node(def).item_type.flags.is_default and (try q.generics(def)).own.len == 0) return q.typeOf(def);
-                    }
-                }
-            }
-            const result = try types.fold.mapChildren(q.types, t, v);
-            try v.seen.put(q.types.allocator(), t, result);
-            return result;
-        }
-    };
-}
-
-fn checkMethod(q: anytype, member: Def, decl: Def, args: ty.List, projections: anytype) Error!void {
-    const sig = try q.signature(member);
-    const expected = try q.signature(decl);
-    if (sig.has_self != expected.has_self) return q.fail(member, if (sig.has_self) "E0185" else "E0186");
-    const x = q.types.get(sig.sig).sig;
-    const y = q.types.get(expected.sig).sig;
-    if (q.types.items(x.tys).len != q.types.items(y.tys).len) return q.fail(member, "E0050");
-    if (sig.implicit != expected.implicit) return q.fail(member, "the trait and the impl hide different parameters behind `using`");
-    if (x.flags.is_unsafe != y.flags.is_unsafe or x.abi != y.abi or x.flags.variadic != y.flags.variadic) return q.fail(member, "E0053");
-    // The caller proves the hazards the trait names, and no others.
-    const named = q.node(decl).item_fn;
-    if (named.flags.names_hazard) {
-        const own = q.node(member).item_fn;
-        if (!own.flags.names_hazard or !own.hazards.within(named.hazards)) return q.fail(member, "E0053");
-    }
-    const g = try q.generics(member);
-    const required_g = try q.generics(decl);
-    if (g.own.len != required_g.own.len) return q.fail(member, "E0049");
-    for (g.own, required_g.own) |actual, formal| {
-        if (actual.sort != formal.sort) return q.fail(member, "E0049");
-        if (actual.synthetic != formal.synthetic) return q.fail(member, "E0643");
-    }
-    const own = q.types.items(try q.identity(member))[g.start..];
-    const subst = try types.solve.concat(q.types, q.types.items(args), own);
-    var expected_types = types.fold.subst(q.types, y.tys, subst) catch |err| return propagate(q, member, err);
-    if (witness.named(q, projections.owner)) {
-        // Only what converts freely may differ from the trait's view, `Self via W`.
-        const wanted = try witness.free(q.types, try projections.visit(expected_types));
-        const found = try witness.free(q.types, try projections.visit(x.tys));
-        if (found == wanted) return;
-        if (!q.types.flags(found).has_alias and !q.types.flags(wanted).has_alias and sig.regions == 0) return q.fail(member, "E0053");
-        if (matchesMethod(q, projections.owner, found, sig.regions, wanted, expected.regions) catch |err| return propagate(q, member, err)) return;
-        return q.fail(member, "E0053");
-    }
-    if (expected_types == x.tys) return;
-    if (q.types.flags(expected_types).has_alias) {
-        expected_types = try projections.visit(expected_types);
-        if (expected_types == x.tys) return;
-    }
-    const lhs = q.types.flags(x.tys);
-    const rhs = q.types.flags(expected_types);
-    if (lhs.has_alias or rhs.has_alias or sig.regions != 0) {
-        if (matchesMethod(q, projections.owner, x.tys, sig.regions, expected_types, expected.regions) catch |err| return propagate(q, member, err)) return;
-    }
-    if (lhs.has_region or rhs.has_region) return q.fail(member, "method signature variance");
-    return q.fail(member, "E0053");
-}
-
 fn checkImpl(q: anytype, d: Def) Error!void {
     const i = try q.impl(d);
     const a = q.types.allocator();
@@ -339,7 +155,7 @@ fn checkImpl(q: anytype, d: Def) Error!void {
     }
     if (!unsafe_ and trait.flags.unsafe_) return q.fail(d, "E0200");
     const args = if (witness.named(q, d)) try @import("witness.zig").header(q, d, i) else tr.args;
-    var projections: MethodTypes(@TypeOf(q)) = .{ .q = q, .owner = d, .trait = tr.def, .args = args, .members = &members };
+    var projections: methods.MethodTypes(@TypeOf(q)) = .{ .q = q, .owner = d, .trait = tr.def, .args = args, .members = &members };
     defer projections.seen.deinit(a);
     var inherited: Members = .empty;
     defer inherited.deinit(a);
@@ -358,7 +174,7 @@ fn checkImpl(q: anytype, d: Def) Error!void {
             continue;
         };
         if (q.kind(member) != q.kind(decl)) return q.fail(member, if (q.kind(member) == .assoc_fn) "E0324" else "E0323");
-        if (q.kind(member) == .assoc_fn) try checkMethod(q, member, decl, args, &projections);
+        if (q.kind(member) == .assoc_fn) try methods.check(q, member, decl, args, &projections);
     }
     for (trait.items) |decl| _ = members.remove(Member.key(q, decl));
     var rest = members.valueIterator();
@@ -412,26 +228,4 @@ pub fn wellFormed(q: anytype, d: Def) Error!void {
     }
     try @import("wf.zig").check(q, d);
     if (@import("outlives.zig").check(q, d) catch |err| return propagate(q, d, err)) |r| return q.report(d, r.state, r.text);
-}
-
-test "rust.items impl method lifetime instantiation preserves repeated and rigid regions" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const global = try a.create(ty.Global);
-    try global.init(a);
-    const local = try a.create(ty.Types.Local);
-    try local.init(a);
-    const ts: ty.Types = .{ .global = global, .local = local };
-    var table = types.infer.Table.init(a, ts);
-    defer table.deinit();
-    const r = try ts.make(.{ .re_bound = .{ .index = 0, .depth = 0 } });
-    const s = try ts.make(.{ .re_bound = .{ .index = 1, .depth = 0 } });
-    const fixed = try ts.make(.{ .re_param = .{ .index = 0, .name = .empty } });
-    const independent = try ts.list(&.{ .of(.region, r), .of(.region, s) });
-    const repeated = try ts.list(&.{ .of(.region, r), .of(.region, r) });
-    const mixed = try ts.list(&.{ .of(.region, r), .of(.region, fixed) });
-    try std.testing.expect(try matchesBinder(&table, independent, 2, mixed, 1));
-    try std.testing.expect(!try matchesBinder(&table, repeated, 1, mixed, 1));
-    try std.testing.expect(!try matchesBinder(&table, repeated, 1, independent, 2));
 }

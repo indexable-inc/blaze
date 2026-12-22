@@ -124,6 +124,8 @@ pub fn adt(q: anytype, d: Def) Error!Adt {
         var attr = Attribute.get(q, d, p) orelse continue;
         if (attr.is("fundamental")) out.flags.fundamental = true;
         if (attr.is("non_exhaustive")) out.flags.non_exhaustive = true;
+        // Only the processor knows its size.
+        if (attr.is("rustc_scalable_vector")) out.repr.scalable = true;
         if (attr.is("repr")) try attr.representation(q, d, &out.repr, &rust_repr);
     }
     const repr = out.repr;
@@ -306,6 +308,18 @@ pub fn hasAttribute(q: anytype, d: Def, comptime name: []const u8) bool {
         if (attr.is(name)) return true;
     }
     return false;
+}
+
+/// The first attribute of `d` that `allowed` does not name. One with a path belongs to a tool.
+pub fn attributeOutside(q: anytype, d: Def, allowed: []const []const u8) ?[]const u8 {
+    for (q.attrs(d)) |p| {
+        const attr = Attribute.get(q, d, p) orelse continue;
+        const name = q.text(attr.name);
+        for (allowed) |x| {
+            if (std.mem.eql(u8, x, name)) break;
+        } else return name;
+    }
+    return null;
 }
 
 /// The feature without which no constant may use `d`.

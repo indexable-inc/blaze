@@ -3,8 +3,8 @@
 //!                                 scripts have outputs, library path and outputs digest
 //!   HOME/tools-<tools>/{worker,rustc,macros}
 //!   HOME/library-<outputs>/<unit> stdout of each library script
-//!   HOME/<module id>/program
-//!   HOME/<module id>/out-<tools and script environment>/
+//!   HOME/<module id>/<Compiler.file>
+//!   HOME/<module id>/out-<compiler, tools and script environment>/
 //!   HOME/records/<transcript key>
 //! A reader never compiles or runs anything. Only the holder of HOME/lock writes.
 //! Checkouts share HOME. `ready` changes only once the outputs it names exist, and
@@ -34,6 +34,22 @@ fn exists(io: std.Io, path: S) !bool {
     return true;
 }
 
+/// What made a program. It names the program's file and output directory, and
+/// both are in the key of the output, so two compilers never share an answer.
+pub const Compiler = union(enum) {
+    /// The installed older compiler, which `Store.compiler` names.
+    older,
+    /// Our own back end, by the digest of everything that changes its code.
+    native: Digest,
+
+    fn file(self: Compiler, a: A) !S {
+        return switch (self) {
+            .older => "program",
+            .native => |digest| std.mem.concat(a, u8, &.{ "native-", (try hex(a, digest))[0..16] }),
+        };
+    }
+};
+
 pub const Store = struct {
     io: std.Io,
     home: S,
@@ -46,6 +62,10 @@ pub const Store = struct {
     published: ?Library = null,
     /// How many scripts have outputs.
     count: usize = 0,
+    /// How many roots, in download order, that run looked at.
+    roots: usize = 0,
+    /// Set when readers may use scripts that our own back end compiled.
+    native: ?Digest = null,
 
     /// Null when no run of this scheme finished yet.
     pub fn open(a: A, io: std.Io, home: S) !?Store {
@@ -65,6 +85,16 @@ pub const Store = struct {
             if (part[4].len != 64 or !std.fs.path.isAbsolute(part[3])) return error.CorruptHostStore;
             store.published = .{ .root = part[3], .outputs = try store.recorded(a, part[4]) };
         }
+        // Older checkouts write no such line.
+        const native = lines.next() orelse "";
+        if (native.len != 0) {
+            var digest: Digest = undefined;
+            if (native.len != 64) return error.CorruptHostStore;
+            _ = std.fmt.hexToBytes(&digest, native) catch return error.CorruptHostStore;
+            store.native = digest;
+        }
+        const roots = lines.next() orelse "";
+        if (roots.len != 0) store.roots = std.fmt.parseUnsigned(usize, roots, 10) catch return error.CorruptHostStore;
         return store;
     }
 
@@ -76,7 +106,7 @@ pub const Store = struct {
     /// Lets readers use this store from now on. The caller holds HOME/lock.
     pub fn commit(self: Store, a: A) !void {
         const library = self.published orelse Library{ .root = "", .outputs = "" };
-        const text = try std.fmt.allocPrint(a, "{s}\n{s}\n{d}\n{s}\n{s}\n", .{ try hex(a, self.compiler), self.tools, self.count, library.root, if (self.published == null) "" else library.outputs[library.outputs.len - 64 ..] });
+        const text = try std.fmt.allocPrint(a, "{s}\n{s}\n{d}\n{s}\n{s}\n{s}\n{d}\n", .{ try hex(a, self.compiler), self.tools, self.count, library.root, if (self.published == null) "" else library.outputs[library.outputs.len - 64 ..], if (self.native) |digest| try hex(a, digest) else "", self.roots });
         try replace(self.io, try join(a, &.{ self.home, try ready(a) }), text);
     }
 
@@ -84,8 +114,15 @@ pub const Store = struct {
         return join(a, &.{ self.home, try std.mem.concat(a, u8, &.{ "tools-", self.tools }), name });
     }
 
-    pub fn program(self: Store, a: A, id: Digest) !S {
-        return join(a, &.{ self.home, try hex(a, id), "program" });
+    pub fn program(self: Store, a: A, id: Digest, by: Compiler) !S {
+        return join(a, &.{ self.home, try hex(a, id), try by.file(a) });
+    }
+
+    /// The compiler whose program for `id` is used: the older one while it has one.
+    pub fn compiled(self: Store, a: A, id: Digest) !?Compiler {
+        if (try exists(self.io, try self.program(a, id, .older))) return .older;
+        const native = Compiler{ .native = self.native orelse return null };
+        return if (try exists(self.io, try self.program(a, id, native))) native else null;
     }
 
     fn scratch(self: Store, a: A, id: Digest) !S {
@@ -114,10 +151,20 @@ pub const Store = struct {
         };
     }
 
-    pub fn image(self: Store, a: A, units: []const Unit, index: usize, id: Digest) !cache.Image {
+    /// Null when nothing compiled the script yet.
+    pub fn image(self: Store, a: A, units: []const Unit, index: usize, id: Digest) !?cache.Image {
+        return try self.imageBy(a, units, index, id, try self.compiled(a, id) orelse return null);
+    }
+
+    /// The image of one compiler's program, for example to compare two of them.
+    pub fn imageBy(self: Store, a: A, units: []const Unit, index: usize, id: Digest, by: Compiler) !cache.Image {
         const unit = units[index];
         var h = std.crypto.hash.Blake3.init(.{});
         cache.add(&h, self.tools);
+        switch (by) {
+            .older => {},
+            .native => |digest| cache.add(&h, &digest),
+        }
         for (unit.run_env) |v| {
             cache.add(&h, v.name);
             cache.add(&h, v.value);
@@ -139,7 +186,7 @@ pub const Store = struct {
         }
         return .{
             .module_id = id,
-            .library = try self.program(a, id),
+            .library = try self.program(a, id, by),
             .reads = reads.items,
             .source = unit.package.dir,
             .program = .{ .rustc = rustc },
@@ -258,8 +305,7 @@ pub const Builder = struct {
     /// The stored image with its output directory. Null when nothing compiled it yet.
     pub fn image(self: *Builder, a: A, units: []const Unit, index: usize, id: Digest) !?cache.Image {
         self.diagnostic = "";
-        const result = try self.store.image(a, units, index, id);
-        if (!try exists(self.store.io, result.library)) return null;
+        const result = try self.store.image(a, units, index, id) orelse return null;
         try Dir.cwd().createDirPath(self.store.io, result.runtime.out_dir);
         return result;
     }
@@ -305,7 +351,7 @@ pub const Builder = struct {
             errdefer self.diagnostic = runner.diagnostic;
             const env = try std.mem.concat(a, @import("../package/model.zig").Env, &.{ unit.env, &.{.{ .name = "BLAZE_MACRO_HOST", .value = library }} });
             const packet = try host.batch.encode(a, requests, unit.package.dir, null, &.{}, unit.env);
-            const ran = try runner.expand(a, try self.store.program(a, id), unit.package.dir, out, env, packet);
+            const ran = try runner.expand(a, try self.store.program(a, id, .older), unit.package.dir, out, env, packet);
             const response = try host.batch.answers(a, ran.stdout, requests);
             var next: usize = 0;
             for (script.calls, answers) |call, *answer| {
@@ -358,7 +404,7 @@ pub const Builder = struct {
             };
             const built = try join(a, &.{ work, "program" });
             if (run.term == .exited and run.term.exited == 0 and try exists(io, built)) {
-                try cwd.rename(built, cwd, try self.store.program(a, id), io);
+                try cwd.rename(built, cwd, try self.store.program(a, id, .older), io);
                 return null;
             }
             const busy = for ([_]S{ "could not reserve CPU slots", "the plain store stopped while committing", "the code store failed" }) |text| {
@@ -370,6 +416,14 @@ pub const Builder = struct {
         return error.HostCompilerBusy;
     }
 
+    /// Takes a program that our own back end made at `path`, on the same volume.
+    /// Readers use it once `store.native` is its digest and `Store.commit` ran.
+    pub fn adopt(self: *const Builder, a: A, id: Digest, native: Digest, path: S) !void {
+        const to = try self.store.program(a, id, .{ .native = native });
+        try Dir.cwd().createDirPath(self.store.io, std.fs.path.dirname(to).?);
+        try Dir.cwd().rename(path, Dir.cwd(), to, self.store.io);
+    }
+
     /// The next attempt needs a fresh directory.
     pub fn discard(self: *Builder, out_dir: S) !void {
         try Dir.cwd().deleteTree(self.store.io, out_dir);
@@ -378,6 +432,13 @@ pub const Builder = struct {
     fn materialize(self: *Builder, a: A, units: []const Unit, index: usize, work: S, outputs: []const ?host.Output, keys: []const Digest) !void {
         const io = self.store.io;
         const used = try closure(a, units, index);
+        // The older compiler checks every body of a workspace member, borrows too,
+        // and has false borrow errors. A path outside the workspace it only compiles.
+        var outside = std.Io.Writer.Allocating.init(a);
+        try outside.writer.writeAll("[workspace]\nexclude = [");
+        for (used, 0..) |u, i| if (u and (i != index or units[i].target.kind == .proc_macro)) try outside.writer.print("\"unit{d}\", ", .{i});
+        try outside.writer.writeAll("]\n");
+        const workspace = outside.written();
         var identity: Identity = .{};
         for (used, 0..) |u, i| {
             if (!u) continue;
@@ -407,31 +468,34 @@ pub const Builder = struct {
                 if (!std.mem.startsWith(u8, rest, "NAME\"") and !std.mem.startsWith(u8, rest, "VERSION")) return error.UnsupportedScriptVariable;
             }
             if (i == index) identity = .of(text, unit);
-            if (unit.build_script != null or macro) {
-                const output = if (unit.build_script) |script| outputs[script] orelse return error.MissingBuildScriptOutput else null;
-                try Dir.cwd().writeFile(io, .{ .sub_path = try join(a, &.{ dir, "outputs.rs" }), .data = try repeat(a, io, output, dir, if (macro) "proc_macro" else null) });
-            }
-            try Dir.cwd().writeFile(io, .{ .sub_path = try join(a, &.{ dir, "Cargo.toml" }), .data = try manifest(a, units, i, null) });
+            // Each written script costs the older compiler 30 s, so one that says nothing stays out.
+            const output = if (unit.build_script) |script| outputs[script] orelse return error.MissingBuildScriptOutput else null;
+            const flag: ?S = if (macro and try asks(a, io, unit.package.dir, "proc_macro")) "proc_macro" else null;
+            const again = try repeat(a, io, output, dir, flag);
+            if (again) |script| try Dir.cwd().writeFile(io, .{ .sub_path = try join(a, &.{ dir, "outputs.rs" }), .data = script });
+            try Dir.cwd().writeFile(io, .{ .sub_path = try join(a, &.{ dir, "Cargo.toml" }), .data = try manifest(a, units, i, again != null, null, "") });
         }
         if (units[index].target.kind == .proc_macro) {
             try Dir.cwd().writeFile(io, .{ .sub_path = try join(a, &.{ work, "main.rs" }), .data = try macros.source(a, try defines(a, io, units, index, outputs)) });
             var out = std.Io.Writer.Allocating.init(a);
-            try out.writer.writeAll("[package]\nname = \"macro-program\"\nversion = \"0.0.0\"\nedition = \"2024\"\nbuild = false\nautobins = false\n[workspace]\n[[bin]]\nname = \"macro_program\"\npath = \"main.rs\"\n");
+            try out.writer.writeAll("[package]\nname = \"macro-program\"\nversion = \"0.0.0\"\nedition = \"2024\"\nbuild = false\nautobins = false\n");
+            try out.writer.writeAll(workspace);
+            try out.writer.writeAll("[[bin]]\nname = \"macro_program\"\npath = \"main.rs\"\n");
             try dependency(&out.writer, units, .{ .extern_name = "macros", .unit = index }, "");
             return Dir.cwd().writeFile(io, .{ .sub_path = try join(a, &.{ work, "Cargo.toml" }), .data = out.written() });
         }
         // The program itself is the root package, whose sources sit beside its manifest.
-        try Dir.cwd().writeFile(io, .{ .sub_path = try join(a, &.{ work, "Cargo.toml" }), .data = try manifest(a, units, index, identity) });
+        try Dir.cwd().writeFile(io, .{ .sub_path = try join(a, &.{ work, "Cargo.toml" }), .data = try manifest(a, units, index, false, identity, workspace) });
     }
 };
 
 /// A build script that prints the flags and variables of `output` again. The
 /// written package has another OUT_DIR, so its files are copied to `to` under
 /// numbers and written again. It links nothing, so linker directives are refused.
-/// `flag` is one that rustc itself would set.
-fn repeat(a: A, io: std.Io, ran: ?host.Output, to: S, flag: ?S) !S {
+/// `flag` is one that rustc itself would set. Null when nothing is left to say.
+fn repeat(a: A, io: std.Io, ran: ?host.Output, to: S, flag: ?S) !?S {
     const own: []const host.directives.Directive = if (flag) |f| &.{.{ .cfg = f }} else &.{};
-    const output = ran orelse return repeated(a, own, &.{});
+    const output = ran orelse return if (own.len == 0) null else try repeated(a, own, &.{});
     var dir = try Dir.cwd().openDir(io, output.out_dir, .{ .iterate = true, .follow_symlinks = false });
     defer dir.close(io);
     var walk = try dir.walk(a);
@@ -451,7 +515,48 @@ fn repeat(a: A, io: std.Io, ran: ?host.Output, to: S, flag: ?S) !S {
     for (paths.items, 0..) |path, i| {
         _ = try dir.updateFile(io, path, Dir.cwd(), try std.fmt.allocPrint(a, "{s}/files/{d}", .{ to, i }), .{});
     }
-    return repeated(a, try std.mem.concat(a, host.directives.Directive, &.{ own, output.ordered }), paths.items);
+    const ordered = try std.mem.concat(a, host.directives.Directive, &.{ own, output.ordered });
+    const text = try repeated(a, ordered, paths.items);
+    if (paths.items.len != 0) return text;
+    for (ordered) |item| switch (item) {
+        .cfg, .env => return text,
+        .err, .link_arg, .link_lib, .link_search, .metadata, .rerun_path, .rerun_env, .warning, .check_cfg => {},
+    };
+    return null;
+}
+
+/// Whether a condition in a source file of `dir` names `flag`. It may say yes
+/// for a comment or a string.
+fn asks(a: A, io: std.Io, path: S, flag: S) !bool {
+    var dir = try Dir.cwd().openDir(io, path, .{ .iterate = true, .follow_symlinks = false });
+    defer dir.close(io);
+    var walk = try dir.walk(a);
+    defer walk.deinit();
+    while (try walk.next(io)) |item| {
+        if (item.kind != .file or !std.mem.endsWith(u8, item.path, ".rs")) continue;
+        const text = try dir.readFileAlloc(io, item.path, a, .limited(16 << 20));
+        defer a.free(text);
+        var at: usize = 0;
+        while (std.mem.findPos(u8, text, at, "cfg")) |start| {
+            at = start + 3;
+            const open = std.mem.findScalarPos(u8, text, at, '(') orelse break;
+            var depth: usize = 1;
+            var end = open + 1;
+            while (end < text.len and depth != 0) : (end += 1) switch (text[end]) {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                else => {},
+            };
+            var rest = text[open..end];
+            while (std.mem.find(u8, rest, flag)) |i| {
+                const after = i + flag.len;
+                const word = (after < rest.len and (std.ascii.isAlphanumeric(rest[after]) or rest[after] == '_')) or std.ascii.isAlphanumeric(rest[i - 1]) or rest[i - 1] == '_';
+                if (!word) return true;
+                rest = rest[after - 1 ..];
+            }
+        }
+    }
+    return false;
 }
 
 fn repeated(a: A, ordered: []const host.directives.Directive, paths: []const S) !S {
@@ -529,7 +634,7 @@ fn splice(a: A, io: std.Io, unit: Unit, source: S) !S {
     return out.items;
 }
 
-fn manifest(a: A, units: []const Unit, index: usize, program: ?Identity) !S {
+fn manifest(a: A, units: []const Unit, index: usize, script: bool, program: ?Identity, workspace: S) !S {
     const unit = units[index];
     const root = program != null;
     const named = if (program) |p| p.named else true;
@@ -541,9 +646,9 @@ fn manifest(a: A, units: []const Unit, index: usize, program: ?Identity) !S {
     for ([_]S{ unit.package.name, unit.package.version, file, unit.crate_name }) |v| {
         if (std.mem.findAny(u8, v, "\"\\\r\n") != null) return error.InvalidScriptPackage;
     }
-    try w.print("[package]\nname = \"{s}\"\nversion = \"{s}\"\nedition = \"{s}\"\nbuild = {s}\nautobins = false\nautoexamples = false\nautotests = false\nautobenches = false\n", .{ if (named) unit.package.name else "build-script", if (named) unit.package.version else "0.0.0", unit.edition.name(), if (unit.build_script != null or unit.target.kind == .proc_macro) "\"outputs.rs\"" else "false" });
+    try w.print("[package]\nname = \"{s}\"\nversion = \"{s}\"\nedition = \"{s}\"\nbuild = {s}\nautobins = false\nautoexamples = false\nautotests = false\nautobenches = false\n", .{ if (named) unit.package.name else "build-script", if (named) unit.package.version else "0.0.0", unit.edition.name(), if (script) "\"outputs.rs\"" else "false" });
     if (root) {
-        try w.print("[workspace]\n[[bin]]\nname = \"{s}\"\npath = \"script/package/{s}\"\n", .{ unit.crate_name, file });
+        try w.print("{s}[[bin]]\nname = \"{s}\"\npath = \"script/package/{s}\"\n", .{ workspace, unit.crate_name, file });
     } else try w.print("[lib]\nname = \"{s}\"\npath = \"package/{s}\"\n", .{ unit.crate_name, file });
     try w.writeAll("[features]\n");
     if (root) {
@@ -643,12 +748,12 @@ test "rust.host image packages name every library and no macro crate" {
         id.* = try planner.next(units[1], &.{@splat(3)}, null);
     }
     try t.expect(!std.mem.eql(u8, &ids[0], &ids[1]));
-    try t.expectEqualStrings("shared", std.fs.path.basename((try store.image(a, &units, 1, @splat(2))).reads[0]));
+    try t.expectEqualStrings("shared", std.fs.path.basename((try store.imageBy(a, &units, 1, @splat(2), .older)).reads[0]));
     try builder.materialize(a, &units, 1, work, &.{ null, null }, &.{});
     try tmp.dir.access(t.io, "work/script/shared/configure.rs", .{});
     try t.expect(std.mem.find(u8, try tmp.dir.readFileAlloc(t.io, "work/script/package/entry.rs", a, .limited(4096)), "mod configure;\nfn part() {}\nfn main") != null);
     try tmp.dir.writeFile(t.io, .{ .sub_path = "app/entry.rs", .data = "" });
-    const made = try store.image(a, &units, 1, @splat(2));
+    const made = try store.imageBy(a, &units, 1, @splat(2), .older);
     try t.expectEqual(1, made.reads.len);
     try t.expectEqualStrings(tool.package.dir, made.reads[0]);
     // A script that cannot see its package shares the identity of all such scripts.
@@ -689,13 +794,14 @@ test "rust.host image packages name every library and no macro crate" {
     units[0].build_script = null;
     // A macro crate becomes a program of its own and leaves the script's package.
     units[0].target.kind = .proc_macro;
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "tool/entry.rs", .data = "#[proc_macro] pub fn m(i: S) -> S { i }" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "tool/entry.rs", .data = "#[proc_macro] pub fn m(i: S) -> S { i }\nconst C: bool = cfg!(all(x, proc_macro));" });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "app/entry.rs", .data = "fn main() {}" });
     for ([_]struct { usize, S, S, bool }{
         .{ 1, "Cargo.toml", "dependencies", false },
         .{ 0, "Cargo.toml", "[dependencies.macros]\npackage = \"a-tool\"\npath = \"unit0\"", true },
         .{ 0, "main.rs", "macros::r#m", true },
         .{ 0, "unit0/outputs.rs", "cargo:rustc-cfg=proc_macro", true },
+        .{ 0, "Cargo.toml", "[workspace]\nexclude = [\"unit0\", ]", true },
         .{ 0, "unit0/package/entry.rs", "extern crate proc_macro;", true },
     }) |case| {
         try tmp.dir.deleteTree(t.io, "work");
@@ -703,6 +809,12 @@ test "rust.host image packages name every library and no macro crate" {
         const text = try tmp.dir.readFileAlloc(t.io, try join(a, &.{ "work", case[1] }), a, .limited(16384));
         try t.expectEqual(case[3], std.mem.find(u8, text, case[2]) != null);
     }
+    // A script that would say nothing is not written.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "tool/entry.rs", .data = "#[proc_macro] pub fn m(i: S) -> S { i }\n#[cfg(proc_macro2)] fn proc_macro() {}" });
+    try tmp.dir.deleteTree(t.io, "work");
+    try builder.materialize(a, &units, 0, work, &.{ null, null }, &.{});
+    try t.expectError(error.FileNotFound, tmp.dir.access(t.io, "work/unit0/outputs.rs", .{}));
+    try t.expect(std.mem.find(u8, try tmp.dir.readFileAlloc(t.io, "work/unit0/Cargo.toml", a, .limited(4096)), "build = false") != null);
     var user = tool;
     user.dependencies = script.dependencies;
     units[1].dependencies = &.{.{ .extern_name = "user", .unit = 1 }};
@@ -715,11 +827,44 @@ test "rust.host image packages name every library and no macro crate" {
     try t.expect(try Store.open(a, t.io, base) == null);
     var done = store;
     done.tools = &@as([64]u8, @splat('2'));
-    done.count = 3;
+    done.count, done.roots = .{ 3, 300 };
     for ([_]?Library{ null, .{ .root = base, .outputs = try done.recorded(a, &@as([64]u8, @splat('3'))) } }) |library| {
         done.published = library;
         try done.commit(a);
         const read = (try Store.open(a, t.io, base)).?;
         try t.expectEqualDeep(done, read);
     }
+}
+
+test "rust.host two compilers never share a program or an output directory" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const id: Digest = @splat(1);
+    const native: Digest = @splat(2);
+    var store = Store{ .io = t.io, .home = home, .compiler = @splat(3), .tools = try hex(a, @splat(4)), .count = 5 };
+    try t.expectEqual(null, try store.compiled(a, id));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "made", .data = "native" });
+    try (Builder{ .store = store, .blaze = "" }).adopt(a, id, native, try join(a, &.{ home, "made" }));
+    // Readers have to be told of the second compiler.
+    try t.expectEqual(null, try store.compiled(a, id));
+    store.native = native;
+    try store.commit(a);
+    store = (try Store.open(a, t.io, home)).?;
+    try t.expectEqual(5, store.count);
+    try t.expectEqualDeep(Compiler{ .native = native }, try store.compiled(a, id));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = try join(a, &.{ try hex(a, id), "program" }), .data = "older" });
+    try t.expectEqualDeep(@as(Compiler, .older), try store.compiled(a, id));
+    try tmp.dir.createDirPath(t.io, "script");
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "script/build.rs", .data = "fn main() {}" });
+    const dir = try join(a, &.{ home, "script" });
+    const units = [_]Unit{.{ .package = .{ .dir = dir, .name = "s", .version = "1.0.0" }, .target = .{ .kind = .build, .name = "build", .path = "build.rs" }, .root = try join(a, &.{ dir, "build.rs" }), .crate_name = "build", .edition = .rust2021, .features = &.{}, .cfgs = &.{}, .env = &.{}, .run_env = &.{}, .dependencies = &.{}, .build_script = null, .host = true, .harness = false }};
+    const one = try store.imageBy(a, &units, 0, id, .older);
+    const two = try store.imageBy(a, &units, 0, id, .{ .native = native });
+    try t.expect(!std.mem.eql(u8, one.library, two.library));
+    try t.expect(!std.mem.eql(u8, one.runtime.out_dir, two.runtime.out_dir));
 }

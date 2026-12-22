@@ -57,12 +57,12 @@ pub const Path = struct {
         /// `<T>::..`, or `T::..` where T is a type or parameter.
         ty: TyNode,
         /// `<T as Trait<..>>::..`
-        qualified: struct { self: TyNode, trait: Def },
+        qualified: struct { self: TyNode, trait: Def, args: ?*const Args = null },
         lang: LangItem,
         /// `.Name`: the type is the one expected at that place.
         expected,
     },
-    /// Arguments per segment of the resolved part that takes any, and of `rest`.
+    /// Arguments of the last segment and of the one before it. Those of a `qualified` trait are in `base`.
     args: []const Args,
     rest: []const ids.Symbol,
 

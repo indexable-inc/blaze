@@ -188,11 +188,11 @@ pub const World = struct {
             else => return error.Reported,
         }, .resume_ty = .unit, .yield_ty = .i32, .output = .bool };
     }
+    pub fn revealed(_: *World, _: Def) q.Error!T {
+        return error.Reported;
+    }
     pub fn held(_: *World, _: Def) q.Error!ty.List {
         return .no_args;
-    }
-    pub fn hidden(_: *World, _: Def) q.Error!ty.Ty {
-        return error.Reported;
     }
     pub fn parent(_: *World, d: Def) ?Def {
         return if (d == id('@')) id('J') else if (d == id('=')) id('Q') else null;

@@ -35,7 +35,7 @@ pub fn signature(q: anytype, d: Def) Error!query.Signature {
                 }
             }
             var result = try function(q, d, &c, flags, try convention(q, owner, flags.is_extern, abi), f.params, f.ret);
-            result.implicit = q.source(d).tree.hidden(f);
+            result.implicit = q.source(d).tree.hidden(f, try q.active(d, f.params));
             return result;
         },
         .expr_closure => |f| {
@@ -43,7 +43,7 @@ pub fn signature(q: anytype, d: Def) Error!query.Signature {
             c.binder = f.binder;
             if (f.ret == .none) return (try q.callable(d)).signature;
             const tr = &q.source(d).tree;
-            for (tr.list(f.params)) |n| if (tr.as(.param, n).ty == .none) return (try q.callable(d)).signature;
+            for (try q.active(d, f.params)) |n| if (tr.as(.param, n).ty == .none) return (try q.callable(d)).signature;
             return function(q, d, &c, .{ .is_const = f.flags.is_const, .is_async = f.flags.is_async, .is_gen = f.flags.is_gen }, .empty, f.params, f.ret);
         },
         // An `async` or `gen` block. Its body says what it gives.
@@ -73,7 +73,7 @@ fn convention(q: anytype, d: Def, external: bool, abi: tree.OptToken) Error!ids.
 fn function(q: anytype, d: Def, c: *Context, flags: tree.FnFlags, abi: ids.Symbol, list: tree.List, ret: tree.Index) Error!query.Signature {
     if (flags.is_gen) return q.gap(d, "generator signature");
     const tr = &q.source(d).tree;
-    const params = tr.list(list);
+    const params = try q.active(d, list);
     const count = params.len - @as(usize, @intFromBool(flags.variadic));
     var buf: [16]ty.Arg = undefined;
     const args = if (count < buf.len) buf[0 .. count + 1] else try q.a.alloc(ty.Arg, count + 1);
@@ -219,6 +219,21 @@ pub fn checked(q: anytype, d: Def) Error!query.Stored {
     return above.checked(q, d);
 }
 
+pub fn graph(q: anytype, d: Def) Error!query.Stored {
+    const above = q.db.above orelse return q.fail(d, "body source unavailable");
+    return above.graph(q, d, false);
+}
+
+pub fn graphInConst(q: anytype, d: Def) Error!query.Stored {
+    const above = q.db.above orelse return q.fail(d, "body source unavailable");
+    return above.graph(q, d, true);
+}
+
+pub fn revealed(q: anytype, d: Def) Error!ty.Ty {
+    const above = q.db.above orelse return q.fail(d, "body source unavailable");
+    return above.revealed(q, d);
+}
+
 pub fn callable(q: anytype, d: Def) Error!query.Callable {
     if (@hasField(@TypeOf(q.*), "bodies")) return q.bodies.callable(d);
     return (try closure(q, d)).value;
@@ -252,11 +267,6 @@ pub fn held(q: anytype, d: Def) Error!ty.List {
 }
 
 /// The value of an opaque type, in the parameters of its own. The body that defines it is checked for this.
-pub fn hidden(q: anytype, d: Def) Error!ty.Ty {
-    const above = q.db.above orelse return q.fail(d, "body source unavailable");
-    return above.hidden(q, d);
-}
-
 /// The record of a closure, or of the coroutine that an `async fn` makes, which is known by that function.
 fn closure(q: anytype, d: Def) Error!Closure {
     return record(q, d, try q.closures(try maker(q, d)));
@@ -319,7 +329,7 @@ pub fn elidedOutput(q: anytype, d: Def, has_self: bool, inputs: []const ty.Arg) 
         // A by-value self parameter spells no lifetimes, even if expanding
         // Self would expose regions from the enclosing impl.
         const tr = &q.source(d).tree;
-        const first = tr.list(q.node(d).item_fn.params)[0];
+        const first = (try q.active(d, q.node(d).item_fn.params))[0];
         if (tr.tag(tr.as(.param_self, first).ty) == .ty_self_implicit) return outputRegion(q, d, inputs[1..]);
     }
     return outputRegion(q, d, inputs);

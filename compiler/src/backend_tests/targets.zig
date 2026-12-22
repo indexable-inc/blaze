@@ -99,7 +99,7 @@ test "backend x86_64-windows links a Win64 entry point" {
     const main = try mod.addFunction(gpa, try b.finish());
     _ = try opt.optimizeModule(gpa, &mod);
     try opt.validateModule(gpa, &mod);
-    var compiled = try x86_64.compileModule(gpa, &mod, .native_win64);
+    var compiled = try x86_64.compileModule(gpa, &mod, .native_windows);
     defer compiled.deinit(gpa);
     const pe = try @import("../codegen/pe_coff.zig").emitLinkedPe(gpa, .{ .code = compiled.functionBytes(main) });
     defer gpa.free(pe);

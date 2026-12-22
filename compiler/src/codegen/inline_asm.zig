@@ -327,28 +327,7 @@ const Maker = struct {
             if ((p.file == .gp and p.n == in_base) == last) try m.move(p, op.reg.in.?, in_base, true);
         };
 
-        var text: std.ArrayList(u8) = .empty;
-        for (m.b.template) |piece| switch (piece) {
-            .text => |s| {
-                // They mark symbols and labels below.
-                if (std.mem.findAny(u8, s, "\x01\x02") != null) return error.UnknownInstruction;
-                try text.appendSlice(m.o.a, s);
-            },
-            .operand => |x| switch (m.b.operands[x.index]) {
-                .reg => |r| try text.appendSlice(m.o.a, try m.operandName(r, m.places[x.index] orelse return error.UnknownRegister, x.modifier)),
-                .text => |s| try text.appendSlice(m.o.a, s),
-                .symbol => |n| try text.print(m.o.a, "{c}{d}", .{ asmr.symbol_mark, n }),
-                .label => |n| try text.print(m.o.a, "{c}{d}", .{ asmr.target_mark, n }),
-            },
-        };
-        if (m.arm) {
-            var t: arm.Target = .{};
-            try asmr.assemble(m.o, text.items, m.comments, &t);
-            try t.end();
-        } else {
-            var t: x86.Target = .{};
-            try asmr.assemble(m.o, text.items, m.comments, &t);
-        }
+        try m.write();
 
         const trap: []const u8 = if (m.arm) "brk #1" else "ud2";
         if (m.b.noreturn_) try m.say("{s}", .{trap});
@@ -374,6 +353,32 @@ const Maker = struct {
         return size;
     }
 
+    /// The text of the block.
+    fn write(m: *Maker) Error!void {
+        var text: std.ArrayList(u8) = .empty;
+        for (m.b.template) |piece| switch (piece) {
+            .text => |s| {
+                // They mark symbols and labels below.
+                if (std.mem.findAny(u8, s, "\x01\x02") != null) return error.UnknownInstruction;
+                try text.appendSlice(m.o.a, s);
+            },
+            .operand => |x| switch (m.b.operands[x.index]) {
+                .reg => |r| try text.appendSlice(m.o.a, try m.operandName(r, m.places[x.index] orelse return error.UnknownRegister, x.modifier)),
+                .text => |s| try text.appendSlice(m.o.a, s),
+                .symbol => |n| try text.print(m.o.a, "{c}{d}", .{ asmr.symbol_mark, n }),
+                .label => |n| try text.print(m.o.a, "{c}{d}", .{ asmr.target_mark, n }),
+            },
+        };
+        if (m.arm) {
+            var t: arm.Target = .{};
+            try asmr.assemble(m.o, text.items, m.comments, &t);
+            try t.end();
+        } else {
+            var t: x86.Target = .{};
+            try asmr.assemble(m.o, text.items, m.comments, &t);
+        }
+    }
+
     fn stack(m: *Maker, p: Place, at: u32, width: u8, sp: []const u8, load: bool) Error!void {
         const name = try m.registerName(p, if (p.file == .gp) 8 else width);
         if (m.arm) return m.say("{s} {s}, [{s}, #{d}]", .{ if (load) "ldr" else "str", name, sp, at });
@@ -382,11 +387,9 @@ const Maker = struct {
     }
 };
 
-/// Appends the function to `o`, whose `refs` then name symbols. Returns the size of its frame.
-/// After an error, `o.fault` is the statement that it is about, if any.
-pub fn make(o: *asmr.Output, target: convention.Target, block: Block) Error!u32 {
+fn maker(o: *asmr.Output, target: convention.Target, block: Block) Error!Maker {
     const isa_arm = target == .apple_arm64 or target == .aapcs64;
-    var m: Maker = .{
+    const m: Maker = .{
         .o = o,
         .b = block,
         .arm = isa_arm,
@@ -395,6 +398,22 @@ pub fn make(o: *asmr.Output, target: convention.Target, block: Block) Error!u32 
         .places = try o.a.alloc(?Place, block.operands.len),
     };
     @memset(m.places, null);
+    return m;
+}
+
+/// Appends the text alone: the body of a naked function, or with `o.global` the functions of a module.
+pub fn assembleText(o: *asmr.Output, target: convention.Target, template: []const Piece, operands: []const Operand) Error!void {
+    var m = try maker(o, target, .{ .template = template, .operands = operands });
+    try m.write();
+    // A function has to have a body even if the text is empty.
+    if (o.open or o.here() == 0) try m.say("{s}", .{if (m.arm) "brk #1" else "ud2"});
+    return o.finish();
+}
+
+/// Appends the function to `o`, whose `refs` then name symbols. Returns the size of its frame.
+/// After an error, `o.fault` is the statement that it is about, if any.
+pub fn make(o: *asmr.Output, target: convention.Target, block: Block) Error!u32 {
+    var m = try maker(o, target, block);
     return m.run();
 }
 

@@ -232,7 +232,7 @@ pub fn publishAbi(a: A, module: *const ssa.Module, comptime abi: Target) !jit.Ji
         return jit.JitArena.load(a, &image);
     }
     if (comptime host.cpu.arch == .x86_64) {
-        var image = try @import("../../codegen/x86_64.zig").compileModule(a, module, if (abi == .win64) .native_win64 else .native);
+        var image = try @import("../../codegen/x86_64.zig").compileModule(a, module, if (abi == .win64) .native_windows else .native);
         defer image.deinit(a);
         return jit.JitArena.load(a, &image);
     }
@@ -252,6 +252,10 @@ fn compare(ts: ty.Types, source: []const u8, division: bool) !void {
 }
 
 pub fn runCases(ts: ty.Types, body: *const g.Body, division: bool) !void {
+    return runSome(ts, body, division, 2048);
+}
+/// Every pair of edge values, then `count` random pairs.
+pub fn runSome(ts: ty.Types, body: *const g.Body, division: bool, count: usize) !void {
     var module: ssa.Module = .{};
     defer module.deinit(t.allocator);
     try module.functions.ensureUnusedCapacity(t.allocator, 1);
@@ -270,7 +274,7 @@ pub fn runCases(ts: ty.Types, body: *const g.Body, division: bool) !void {
     const high = @as(u64, 1) << @intCast(width - 1);
     const edges = [_]u64{ 0, 1, 2, 63, 64, 65, high, high - 1, mask };
     const boundary = edges.len * edges.len;
-    for (0..boundary + 2048) |i| {
+    for (0..boundary + count) |i| {
         defer _ = scratch.reset(.retain_capacity);
         const x = if (i < boundary) edges[i / edges.len] else rng.int(u64);
         var y = if (i < boundary) edges[i % edges.len] else rng.int(u64);
@@ -514,7 +518,7 @@ pub fn checkC(comptime convention: Target, ts: ty.Types, target: usize, kinds: [
     } };
     try t.expectError(error.GapAbi, lower(a, ts, &caller));
     var module: ssa.Module = .{};
-    const id = try module.addFunction(a, try api.lowerWith(a, ts, &caller, .{ .c_abi = .only(abi), .target = convention }));
+    const id = try module.addFunction(a, try api.lowerWith(a, ts, &caller, .{ .c_abi = .only(abi, "C"), .target = convention }));
     var code = try publishAbi(a, &module, convention);
     defer code.deinit();
     const run = try code.getFn(*const fn (usize, u64, u64) callconv(callerConvention(convention)) u64, id);
@@ -559,9 +563,9 @@ test "rust.code indirect C word calls cross the register boundary" {
     defer arena.deinit();
     const a = arena.allocator();
     const body = try parse(a, "12 i16 u64 u64 u64 u64 u64 u64 u64 u64 i8 u8 i16 i32 i16 i16; 0 cast 9; 13 cast 10; 0 add 0 13; 0 add 0 11; 14 cast 12; 0 add 0 14; ret");
-    try t.expectError(error.GapCTarget, api.lowerWith(a, ts, &body, .{ .export_c = true }));
+    try t.expectError(error.GapCTarget, api.lowerWith(a, ts, &body, .{ .export_c = .sysv }));
     var module: ssa.Module = .{};
-    const id = try module.addFunction(a, try api.lowerWith(a, ts, &body, .{ .export_c = true, .target = host_abi }));
+    const id = try module.addFunction(a, try api.lowerWith(a, ts, &body, .{ .export_c = host_abi, .target = host_abi }));
     var image = try publish(a, &module);
     defer image.deinit();
     const run = try image.getFn(*const fn (u64, u64, u64, u64, u64, u64, u64, u64, i8, u8, i16, i32) callconv(.c) i16, id);

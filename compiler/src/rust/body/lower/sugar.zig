@@ -111,8 +111,9 @@ pub fn closure(b: anytype, i: I, x: @FieldType(t.Node, "expr_closure")) Error!h.
     const def = try b.child(i);
     const saved = b.enter(def);
     defer b.scope = saved;
-    const params = try b.a.alloc(std.meta.Child(@FieldType(h.Closure, "params")), x.params.len);
-    for (b.tree().list(x.params), params) |n, *out| {
+    const nodes = try b.active(x.params);
+    const params = try b.a.alloc(std.meta.Child(@FieldType(h.Closure, "params")), nodes.len);
+    for (nodes, params) |n, *out| {
         const p = b.tree().as(.param, n);
         out.* = .{ .pat = try b.pat(p.pat, true), .ty = try b.optType(p.ty) };
     }

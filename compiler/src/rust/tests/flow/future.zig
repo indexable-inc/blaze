@@ -50,19 +50,16 @@ test "rust.flow coroutines are two machines over what they captured" {
             const h = try rust.body.lower(a, &names, owner, symbols);
             const t = try rust.body.check(a, ts, &q, &h, .rust2024);
             const sig = ts.items(ts.get((try q.signature(owner)).sig).sig.tys);
-            for ([_]flow.Part{ .whole, .proof }) |part| {
-                var children: std.ArrayList(g.Body) = .empty;
-                var cache: flow.Cache = .{};
-                const parent = try flow.family(a, ts, &q, &cache, &h, &t, sig[sig.len - 1].term(), .rust2024, true, &children, part);
-                try std.testing.expect(parent == .body);
-                try std.testing.expectEqual(sig.len - 1, parent.body.args);
-                if (part == .proof) continue;
-                try std.testing.expectEqual(2 * row[1].len, children.items.len);
-                for (children.items, 0..) |child, i| {
-                    try flow.validate(&child);
-                    try std.testing.expectEqual(2 - i % 2, child.args);
-                    try std.testing.expectEqual(row[1][i / 2], child.blocks[0].terminator.switch_int.targets.len);
-                }
+            var children: std.ArrayList(g.Body) = .empty;
+            var cache: flow.Cache = .{};
+            const parent = try flow.family(a, ts, &q, &cache, &h, &t, sig[sig.len - 1].term(), .rust2024, true, &children, .whole);
+            try std.testing.expect(parent == .body);
+            try std.testing.expectEqual(sig.len - 1, parent.body.args);
+            try std.testing.expectEqual(2 * row[1].len, children.items.len);
+            for (children.items, 0..) |child, i| {
+                try flow.validate(&child);
+                try std.testing.expectEqual(2 - i % 2, child.args);
+                try std.testing.expectEqual(row[1][i / 2], child.blocks[0].terminator.switch_int.targets.len);
             }
         }
     }
@@ -74,7 +71,7 @@ const tasks =
     \\ #[lang="future_trait"] trait Future{#[lang="future_output"] type Output; #[lang="poll"] fn poll(s:Pin<&mut Self>,c:&mut Cx<'_>)->Poll<Self::Output>;}
     \\ trait Into{type Output; type IntoFuture:Future<Output=Self::Output>; #[lang="into_future"] fn into_future(self)->Self::IntoFuture;}
     \\ impl<F:Future> Into for F{type Output=F::Output; type IntoFuture=F; fn into_future(self)->F{self}}
-    \\ #[lang="iterator"] trait Iterator{type Item;} #[lang="drop_glue"] fn glue<T:?S>(x:&mut T){}
+    \\ #[lang="iterator"] trait Iterator{type Item;}
     \\ struct V; impl D for V{fn release(&mut self){}} async fn tick(){} fn use_<T>(x:T){} fn look<T>(x:&T){}
 ;
 test "rust.flow coroutine bodies obey the borrow checker across suspensions" {

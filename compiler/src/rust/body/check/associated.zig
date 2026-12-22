@@ -236,7 +236,8 @@ pub fn probe(c: anytype, s: anytype, at: Expr, name: ids.Symbol, base: T, receiv
             for (c.q.children(parent)) |item| {
                 if (c.q.name(item) != name or !isValue(c.q, item)) continue;
                 if (receiver != null and c.q.kind(item) != .assoc_fn) continue;
-                if (@import("../../items/coherence.zig").mayOwn(c.q, c.ts, parent, item, base)) return error.IncompleteInherentImpl;
+                // The impl says why it failed.
+                if (@import("../../items/coherence.zig").mayOwn(c.q, c.ts, parent, item, base)) return error.Reported;
             }
         };
     }
@@ -269,7 +270,10 @@ pub fn probe(c: anytype, s: anytype, at: Expr, name: ids.Symbol, base: T, receiv
                         const args = c.ts.items(kind.adt.args);
                         if (args.len != 0 and c.ts.tag(args[0].term()) == .slice) continue;
                     }
-                } else if (!is_trait) _ = try c.q.impl(parent);
+                } else if (!is_trait) {
+                    if (comptime @hasDecl(@TypeOf(c.q.*), "links")) if (!c.q.links(c.b.owner, item)) continue;
+                    _ = try c.q.impl(parent);
+                }
                 const candidate: Candidate = .{ .item = item, .parent = parent, .is_trait = is_trait, .self = if (source == .bound) base else null };
                 if (try attempt(c, s, at, target, candidate, receiver != null, false) == null) continue;
                 if (!is_trait) {
@@ -486,25 +490,50 @@ fn ownerArgs(p: *const hir.Path) ?*const hir.Path.Args {
     return if (p.args.len != 0 and p.args[0].on_owner) &p.args[0] else null;
 }
 
+/// `<T as Tr>` gives omitted arguments their defaults; `Tr::f` infers them.
+const none: hir.Path.Args = .{ .segment = 0, .on_owner = true, .explicit = &.{}, .inferred_lifetimes = true };
+
 fn traitPath(c: anytype, e: Expr, tr: Def, name: ids.Symbol, subject: ?T, p: *const hir.Path) !T {
     for ((try c.q.trait(tr)).items) |d| {
         if (c.q.name(d) != name or !isValue(c.q, d)) continue;
         const result = try direct(c, e, d, subject);
         const args = c.resolution[@backingInt(e)].item.args;
-        // `<T as Tr>` gives omitted arguments their defaults; `Tr::f` infers them.
-        const none: hir.Path.Args = .{ .segment = 0, .on_owner = true, .explicit = &.{}, .inferred_lifetimes = true };
-        const syntax = ownerArgs(p) orelse if (p.base == .qualified) &none else return result;
+
+        const syntax = if (p.base == .qualified) p.base.qualified.args orelse &none else ownerArgs(p) orelse return result;
         try c.annotate(try explicit(c, e, tr, args, syntax), .{ .args = e });
         return result;
     }
     return error.TraitValueMember;
 }
 
-/// The type named by all segments of a value path but the last.
-fn chain(c: anytype, e: Expr, p: *const hir.Path) !Base {
+/// The type that `p` names through associated types, as in `Self::Reader { .. }`. Null when its last segment is a variant.
+pub fn record(c: anytype, e: Expr, p: *const hir.Path) !?T {
+    if (p.rest.len == 0) return null;
+    switch (p.base) {
+        .qualified, .ty => {},
+        .res => |r| switch (r) {
+            .self_type => |d| if (c.q.kind(d) == .impl) {
+                const own = c.ts.get(try c.q.typeOf(d));
+                if (own == .adt) for ((try c.q.adt(own.adt.def)).variants) |v| {
+                    if (c.q.kind(v.def) == .variant and c.q.name(v.def) == p.rest[0]) return null;
+                };
+            },
+            .def => |d| if (c.q.kind(d) != .param_type) return null,
+            else => return null,
+        },
+        .lang, .expected => return null,
+    }
+    const found = try chain(c, e, p, p.rest);
+    const known = try calls.known(c, try calls.deferProjections(c, e, found.ty));
+    if (c.ts.tag(known) != .adt) return error.RecordAssociated;
+    try given(c, e, found.raw);
+    return known;
+}
+
+/// The type that `names` lead to from the base of `p`. For a value they are all segments but the last.
+fn chain(c: anytype, e: Expr, p: *const hir.Path, names: []const ids.Symbol) !Base {
     if (comptime !@hasField(@TypeOf(c.q.*), "projection")) return error.ProjectionFacts;
     const paths = @import("../../items/paths.zig");
-    const names = p.rest[0 .. p.rest.len - 1];
     var trait: ?paths.TraitRef = null;
     var self_owner: ?Def = null;
     var named: ?paths.TraitRef = null;
@@ -513,6 +542,7 @@ fn chain(c: anytype, e: Expr, p: *const hir.Path) !Base {
             const self: Base = .{ .raw = try c.lowered(q.self), .ty = c.ty_nodes[@backingInt(q.self)] };
             const args = try calls.freshArgs(c, q.trait);
             if (!try eq(&c.table, c.ts.items(args)[0].term(), self.ty)) return error.TraitSubject;
+            try c.annotate(try explicit(c, e, q.trait, args, q.args orelse &none), .{ .args = e });
             trait = .{ .def = q.trait, .args = args };
             named = .{ .def = q.trait, .args = try replaced(c, args, &.{.of(.ty, self.raw)}) };
             break :blk self;
@@ -568,7 +598,7 @@ fn lookup(c: anytype, e: Expr, p: *const hir.Path, name: ids.Symbol) anyerror!T 
             else => return error.ExplicitPathOwner,
         }
     }
-    const written: Base = if (p.rest.len == 1) try typeBase(c, e, p) else try chain(c, e, p);
+    const written: Base = if (p.rest.len == 1) try typeBase(c, e, p) else try chain(c, e, p, p.rest[0 .. p.rest.len - 1]);
     const base = try calls.known(c, try calls.deferProjections(c, e, written.ty));
     switch (c.ts.get(base)) {
         .adt => |a| if (c.q.kind(a.def) == .enum_) {
@@ -577,7 +607,6 @@ fn lookup(c: anytype, e: Expr, p: *const hir.Path, name: ids.Symbol) anyerror!T 
                 return t;
             }
         },
-        .infer => |x| if (x.kind == .general) return error.InferredPathBase,
         else => {},
     }
     if (comptime @hasField(@TypeOf(c.q.*), "db")) if (!c.q.db.indexed) return error.MissingImplIndex;

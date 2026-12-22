@@ -33,7 +33,7 @@ pub const SsaBuilder = @import("builder.zig").SsaBuilder;
 /// - `str_ptr`: `lhs` = rodata byte offset, `rhs` = byte length
 /// - binary ops (`add`..`cmp_ule`): `lhs` = ValueId, `rhs` = ValueId
 /// - `select`: `lhs` = cond ValueId, `rhs` = true ValueId, `aux` = false ValueId
-/// - `argument_area`: lhs bytes at caller SP (after shadow), aux Area.
+/// - `argument_area`: lhs bytes at caller SP (after shadow), aux Area, rhs `convention.Choice` of an outgoing one.
 /// - `stack_alloc`: `lhs` = byte size, `rhs` = alignment (default 8)
 /// - `load8/16/32/64`: `lhs` = ptr ValueId, `rhs` = immediate byte offset
 /// - `store8/16/32/64`: `lhs` = ptr ValueId, `rhs` = val ValueId, `aux` = immediate byte offset
@@ -107,13 +107,15 @@ pub const Attributes = packed struct(u8) {
 
 pub const MAX_PARAMS: usize = 32;
 
-pub const Signature = struct { params: []const IrType, result: IrType, variadic: bool = false };
+pub const Signature = struct { params: []const IrType, result: IrType, variadic: bool = false, convention: convention.Choice = .system };
 pub const Callee = union(enum) { direct: FnId, indirect: ValueId };
 
 /// Code that already is machine code of the host, such as inline assembly with its register moves. It keeps the
-/// host's calling convention. No pass looks inside, so whatever it names is in `refs`.
+/// host's calling convention. No pass looks inside, so whatever it names is in `refs`. A call of one with
+/// neither parameters nor a result can pass and expect anything: its text alone knows its signature.
 pub const Machine = struct {
     code: []const u8,
+    alignment: u32 = 1,
     refs: []Ref,
     frame: u32,
 
@@ -149,7 +151,13 @@ pub const Function = struct {
     }
 
     pub fn signature(self: *const Function) Signature {
-        return .{ .params = self.param_types[0..self.param_count], .result = self.ret_type };
+        return .{ .params = self.param_types[0..self.param_count], .result = self.ret_type, .convention = self.convention };
+    }
+
+    /// The convention of call `i`. Only an indirect call can name one that is not the system's.
+    pub fn callConvention(self: *const Function, i: usize) convention.Choice {
+        if (self.insts.items(.op)[i] != .call_indirect) return .system;
+        return self.insts.items(.ty)[self.insts.items(.aux)[i]].convention();
     }
 
     // Bit i certifies that pointer parameter i is exclusive for the call.
@@ -161,6 +169,8 @@ pub const Function = struct {
     param_types: [MAX_PARAMS]IrType = @splat(.void),
     param_count: u8 = 0,
     ret_type: IrType = .u64,
+    /// No direct call reaches a function whose convention is not the system's.
+    convention: convention.Choice = .system,
 
     insts: std.MultiArrayList(Inst) = .{},
     blocks: std.ArrayListUnmanaged(BlockInfo) = .empty,

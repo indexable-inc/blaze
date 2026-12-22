@@ -10,9 +10,13 @@ pub fn known(comptime Q: type) bool {
     return @hasDecl(std.meta.Child(std.meta.Elem(@FieldType(Db, "crates"))), "view");
 }
 
-/// Whether the source at `o` was written in the blaze edition. A macro of an
-/// older crate keeps the rules of that crate.
+/// The edition in which the source at `o` was written. A macro of an older crate
+/// keeps the rules of that crate. Null for the crates of small tests.
+pub fn edition(q: anytype, owner: ids.Def, o: hir.Origin) ?ids.Edition {
+    if (comptime !known(@TypeOf(q))) return null;
+    return q.db.crates[owner.crate].view(o.place.buffer).tokens.editionAt(@backingInt(o.token));
+}
+
 pub fn blaze(q: anytype, owner: ids.Def, o: hir.Origin) bool {
-    if (comptime !known(@TypeOf(q))) return false;
-    return q.db.crates[owner.crate].view(o.place.buffer).tokens.editionAt(@backingInt(o.token)) == .blaze;
+    return edition(q, owner, o) == .blaze;
 }

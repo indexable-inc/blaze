@@ -149,7 +149,7 @@ pub const Frame = struct {
             var info: [2]layout.Layout = undefined;
             for (fields, 0..) |f, i| {
                 _ = try Int.storage(self.ts, f.term());
-                info[i] = layout.primitive(self.ts.get(self.ts.bare(f.term())).prim);
+                info[i] = try layout.widths.scalar(self.ts, f.term());
             }
             var scratch: [64]u8 align(8) = undefined;
             var stack = std.heap.FixedBufferAllocator.init(&scratch);
@@ -157,7 +157,7 @@ pub const Frame = struct {
             return .{ .size = pair.size, .alignment = pair.alignment, .offsets = .{ @intCast(pair.offsets[0]), @intCast(pair.offsets[1]) } };
         }
         _ = try Int.storage(self.ts, t);
-        const info = layout.primitive(self.ts.get(t).prim);
+        const info = try layout.widths.scalar(self.ts, t);
         return .{ .size = info.size, .alignment = info.alignment };
     }
 
@@ -248,12 +248,13 @@ pub const Frame = struct {
         const int = try Int.storage(self.ts, slot.t);
         const bits = try self.mem.read(slot.address, int.bytes, slot.by(int.bytes));
         try validate(slot.t, bits);
+        if (int.word(bits) != bits) return error.InvalidInteger;
         return bits;
     }
 
     pub fn write(self: *Frame, slot: Slot, bits: u128) !void {
         const int = try Int.storage(self.ts, slot.t);
-        const value = bits & int.mask();
+        const value = int.word(bits);
         try validate(slot.t, value);
         try self.mem.write(slot.address, int.bytes, slot.by(int.bytes), value);
     }
@@ -273,7 +274,7 @@ pub const Frame = struct {
             },
             .constant => |c| {
                 const bits = try constants.bits(self.ts, self.loaded.pool, c);
-                const truncated = bits & (try Int.storage(self.ts, c.ty)).mask();
+                const truncated = (try Int.storage(self.ts, c.ty)).word(bits);
                 try validate(c.ty, truncated);
                 return .{ .bits = truncated, .t = c.ty };
             },
@@ -281,7 +282,13 @@ pub const Frame = struct {
     }
 
     pub fn pointerOperand(self: *Frame, op: graph.Operand) anyerror!Slot {
-        const s = switch (op) {
+        const s = try self.slotOperand(op);
+        _ = try self.pointee(s.t);
+        return s;
+    }
+    /// Where the operand is, which for a constant is a new place.
+    pub fn slotOperand(self: *Frame, op: graph.Operand) anyerror!Slot {
+        return switch (op) {
             .copy, .move => |p| try self.place(p),
             .constant => |c| held: {
                 const s = try self.shape(c.ty);
@@ -291,8 +298,6 @@ pub const Frame = struct {
                 break :held held;
             },
         };
-        _ = try self.pointee(s.t);
-        return s;
     }
     pub fn consume(self: *Frame, op: graph.Operand, s: Slot) !void {
         if (op == .move) try self.mem.uninit(s.address, (try self.shape(s.t)).size);
@@ -333,7 +338,9 @@ pub const Frame = struct {
                 }
                 if (Float.of(y.t) != null or Float.of(dst.t) != null) return error.InvalidFloatType;
                 const int = try Int.of(self.ts, x.t);
-                const result = try int.binary(b.op, x.bits, y.bits);
+                // An amount is unsigned at the width of its own type.
+                const right = if (b.op == .shl or b.op == .shr) (try Int.of(self.ts, y.t)).low(y.bits) else y.bits;
+                const result = try int.binary(b.op, x.bits, right);
                 if (kind == .unchecked and result.overflow) return error.UncheckedOverflow;
                 if (kind == .checked) {
                     if (try self.checkedType(dst.t) != x.t) return error.InvalidCheckedType;
@@ -360,6 +367,12 @@ pub const Frame = struct {
                 if (c.kind == .reify_fn) return self.functions.reify(self, dst, c.value);
                 if (c.kind == .unsize or c.kind == .ptr_to_ptr) return slices.evalCast(self, dst, c);
                 if (c.kind == .transmute or c.kind == .witness) if (try self.reinterpret(dst, c.value)) return;
+                if (c.kind == .unsafe_fn or c.kind == .fn_ptr_to_ptr) {
+                    const src = try self.slotOperand(c.value);
+                    if (self.ts.tag(src.t) != .fn_ptr) return error.InvalidFunctionItem;
+                    try self.mem.writePointer(dst.address, dst.by(8), try self.mem.readPointer(src.address, src.by(8)));
+                    return self.consume(c.value, src);
+                }
                 if (c.kind == .expose_address) {
                     const src = try self.pointerOperand(c.value);
                     const p = try self.mem.readPointer(src.address, src.by(8));
@@ -384,7 +397,7 @@ pub const Frame = struct {
                         const from = Float.of(v.t) orelse return error.InvalidFloatType;
                         const to = try Int.of(self.ts, dst.t);
                         if (dst.t == ty.Ty.bool or dst.t == ty.Ty.prim(.char)) return error.InvalidCastTarget;
-                        break :blk try from.toInt(v.bits, to.bytes, to.signed);
+                        break :blk to.clamp(try from.toInt(v.bits, to.bytes, to.signed));
                     },
                     .int_to_float => blk: {
                         const from = try Int.of(self.ts, v.t);
@@ -545,7 +558,7 @@ pub const Frame = struct {
         if (call.target == null and dest.t != ty.Ty.never) return error.InvalidDivergingCall;
         if (dest.t != callee.locals[0].ty) return error.CallResultType;
         if (resolved) |v| {
-            if (try self.pointee(callee.locals[1].ty) != v.receiver.t) return error.InvalidVtableReceiver;
+            if ((try virtual.behind(self.ts, self.table, callee.locals[1].ty, v.declared)).from != v.receiver.t) return error.InvalidVtableReceiver;
             try self.callBody(callee, operands[1..], dest, v.receiver, false, bodies, fuel, depth);
         } else try self.callBody(callee, operands, dest, null, variadic, bodies, fuel, depth);
         return if (dest.t == ty.Ty.never) error.UnreachableExecuted else call.target.?;
@@ -553,7 +566,7 @@ pub const Frame = struct {
 
     fn drop(self: *Frame, d: @FieldType(graph.Terminator, "drop"), bodies: *const Bodies, fuel: *u64, depth: u8) anyerror!graph.Block {
         const place_to_drop = try self.place(d.place);
-        const glue = try dispatch.resolve(self.drops, place_to_drop.t);
+        const glue = try dispatch.resolve(self.drops, place_to_drop.t, d);
         if (glue == .item) {
             if (d.unwind != .unreachable_) return error.GapDropUnwind;
             const callee = try self.bodyOf(bodies, glue.item);
@@ -619,7 +632,7 @@ pub const Frame = struct {
                     const names: ?enums.Enum = if (s.names == .variants) try enums.get(self.table, (try self.place(try enums.subject(self.body, block, s.value))).t) else null;
                     for (try range(graph.Target, self.body.targets, s.targets)) |target| {
                         const value = if (names) |e| try e.value(target.value) else target.value;
-                        if (v.bits == (value & int.mask())) break :blk target.block;
+                        if (v.bits == int.word(value)) break :blk target.block;
                     }
                     break :blk s.otherwise orelse return error.UnreachableExecuted;
                 },
