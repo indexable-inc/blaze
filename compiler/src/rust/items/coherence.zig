@@ -6,7 +6,7 @@ const query = @import("../types/query.zig");
 const ty = @import("../types/ty.zig");
 const types = @import("../types/mod.zig");
 const Def = ids.Def;
-const witness = @import("../ext/types/witness.zig");
+const witness = @import("../types/witness.zig");
 const Error = query.Error;
 
 const hasAttribute = @import("data.zig").hasAttribute;

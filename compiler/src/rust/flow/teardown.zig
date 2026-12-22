@@ -4,11 +4,12 @@
 //! by hand never counts as a use of its context.
 const std = @import("std");
 const IdMap = @import("../map.zig").Map;
-const rust = @import("../mod.zig");
-const g = rust.graph;
-const ty = rust.ty;
+const ids = @import("../ids.zig");
+const query = @import("../types/query.zig");
+const g = @import("graph.zig");
+const ty = @import("../types/ty.zig");
 const Ty = ty.Ty;
-const Def = rust.ids.Def;
+const Def = ids.Def;
 const A = std.mem.Allocator;
 const Shapes = @import("check/shapes.zig").Shapes;
 
@@ -34,7 +35,7 @@ pub fn collect(solver: anytype, behavior: anytype, held: anytype, bindings: []co
         if (ts.tag(value) != .adt) continue;
         const id = held.find(value) orelse continue;
         if (!held.nodes.items[id].bits().linear) continue;
-        var impls = q.implsOf(tr, rust.items.query.SelfKey.of(ts, value));
+        var impls = q.implsOf(tr, query.SelfKey.of(ts, value));
         if (impls.next() == null) continue;
         try ends.put(a, value, {});
         for (bindings) |binding| {

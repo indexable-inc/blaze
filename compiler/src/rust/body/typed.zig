@@ -6,6 +6,8 @@ const hir = @import("hir.zig");
 const Def = ids.Def;
 
 /// Applied to an expression in order, after it is evaluated.
+const Table = @import("../types/infer.zig").Table;
+
 pub const Adjust = struct { kind: Kind, target: ty.Ty };
 pub const Kind = union(enum) {
     union_widen: Def,
@@ -55,6 +57,19 @@ pub const Closure = struct {
     yield_ty: ty.Ty = .unit,
     resume_ty: ty.Ty = .unit,
     return_ty: ty.Ty = .unit,
+
+    /// Lets the solver call it.
+    pub fn record(cl: Closure, table: *Table) !void {
+        var short: [8]ty.Arg = undefined;
+        const args = if (cl.captures.len <= short.len) short[0..cl.captures.len] else try table.a.alloc(ty.Arg, cl.captures.len);
+        defer if (cl.captures.len > short.len) table.a.free(args);
+        for (args, cl.captures) |*arg, cap| arg.* = .of(.ty, cap.ty);
+        try table.closures.put(table.a, cl.def, .{
+            .kind = cl.kind,
+            .signature = .{ .regions = cl.signature.regions, .sig = cl.signature.sig, .constness = cl.signature.constness, .has_self = false },
+            .captures = try table.ts.list(args),
+        });
+    }
 };
 
 pub const BindingMode = union(enum) { move, ref: ty.Mutability };
