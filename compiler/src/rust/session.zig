@@ -115,6 +115,8 @@ pub const Session = struct {
         cursor: usize = 0,
         scripts: []const ?@import("host/mod.zig").Output = &.{},
         expansions: []const []const names.Proc = &.{},
+        // The ladder goes on without a script's output, and reports that crate as blocked.
+        scoring: bool = false,
 
         pub fn init(a: A, units: []const Unit, root: usize) !Plan {
             if (root >= units.len) return error.InvalidBuildOrder;
@@ -141,9 +143,8 @@ pub const Session = struct {
             var u = p.units[p.cursor];
             if (u.build_script) |index| {
                 if (index >= p.cursor or p.units[index].target.kind != .build) return error.InvalidBuildOrder;
-                if (index >= p.scripts.len) return error.MissingBuildScriptOutput;
-                const output = p.scripts[index] orelse return error.MissingBuildScriptOutput;
-                u = try output.apply(s.a, u);
+                const output = if (index < p.scripts.len) p.scripts[index] else null;
+                if (output) |o| u = try o.apply(s.a, u) else if (!p.scoring) return error.MissingBuildScriptOutput;
             }
             const a = s.a;
             var deps: std.ArrayList(names.Dependency) = .empty;
