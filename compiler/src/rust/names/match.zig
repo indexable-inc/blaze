@@ -10,80 +10,55 @@ const Tag = tokens.Tag;
 const View = tt.View;
 const Symbol = ids.Symbol;
 const A = std.mem.Allocator;
-const Map = std.AutoHashMapUnmanaged;
 pub const Parser = *const fn (A, *const tokens.Tokens, entry.Entry, u32) A.Error!entry.Parsed;
 pub const Fragment = enum { ident, tt, lifetime, expr, expr_2021, ty, pat, pat_param, stmt, block, path, meta, vis, literal, item };
 const Capture = struct { start: u32, end: u32, kind: Fragment, tail: ?Tag = null };
 pub const Value = union(enum) { fragment: Capture, count: u32 };
 
-const Key = struct { parent: u32, group: u32 };
-const Index = struct { key: Key, index: u32 };
-const Binding = struct { parent: u32, name: Symbol };
+/// A named fragment and the repetitions around it, outermost first.
+const Slot = struct { name: Symbol, path: []const u32 };
 
+/// Instances of a repetition and of a fragment are numbered in matching order. All children of one parent
+/// instance are neighbours, so a repetition needs only the first child of each parent.
 pub const Captures = struct {
-    paths: Map(Symbol, []const u32) = .empty,
-    counts: Map(Key, u32) = .empty,
-    iterations: Map(Index, u32) = .empty,
-    values: Map(Binding, Capture) = .empty,
+    slots: []const Slot,
+    /// Per repetition: where its firsts begin. firsts[start + p] to firsts[start + p + 1] are the children of p.
+    groups: []const u32,
+    firsts: []const u32,
+    /// Per slot: where its fragments begin, one for each instance of its innermost repetition.
+    starts: []const u32,
+    values: []const Capture,
 
-    pub fn depth(self: Captures, name: Symbol) ?u32 {
-        return @intCast((self.paths.get(name) orelse return null).len);
+    /// Arms have a few names, all within one or two cache lines.
+    fn slot(self: *const Captures, name: Symbol) ?usize {
+        for (self.slots, 0..) |s, i| if (s.name == name) return i;
+        return null;
     }
 
-    pub fn get(self: Captures, name: Symbol, indices: []const u32) ?Value {
-        const path = self.paths.get(name) orelse return null;
-        var parent: u32 = 0;
-        for (path, 0..) |group, i| {
-            const key: Key = .{ .parent = parent, .group = group };
-            if (i == indices.len) return .{ .count = self.counts.get(key) orelse 0 };
-            parent = self.iterations.get(.{ .key = key, .index = indices[i] }) orelse return null;
-        }
-        return .{ .fragment = self.values.get(.{ .parent = parent, .name = name }) orelse return null };
+    pub fn depth(self: *const Captures, name: Symbol) ?u32 {
+        return @intCast(self.slots[self.slot(name) orelse return null].path.len);
     }
 
-    fn replay(self: *Captures, a: A, code: []const Op, events: []Event, end: u32) !void {
-        var i = end;
-        var next: u32 = 0;
-        while (i != 0) {
-            const at = &events[i - 1].prev;
-            const prev = at.*;
-            at.* = next;
-            next = i;
-            i = prev;
-        }
-        var stack: [max_depth]u32 = undefined;
-        var n: usize = 0;
+    pub fn get(self: *const Captures, name: Symbol, indices: []const u32) ?Value {
+        const s = self.slot(name) orelse return null;
         var parent: u32 = 0;
-        while (next != 0) {
-            const e = events[next - 1];
-            switch (code[e.pc]) {
-                .enter => {
-                    const key: Key = .{ .parent = parent, .group = e.pc };
-                    const count = try self.counts.getOrPut(a, key);
-                    if (!count.found_existing) count.value_ptr.* = 0;
-                    try self.iterations.put(a, .{ .key = key, .index = count.value_ptr.* }, next);
-                    count.value_ptr.* += 1;
-                    stack[n] = parent;
-                    n += 1;
-                    parent = next;
-                },
-                .exit => {
-                    n -= 1;
-                    parent = stack[n];
-                },
-                .capture => |c| if (c.name != .empty) try self.values.put(a, .{ .parent = parent, .name = c.name }, .{ .start = e.start, .end = e.end, .kind = c.kind, .tail = e.tail }),
-                .literal, .branch, .accept => unreachable,
-            }
-            next = e.prev;
+        for (self.slots[s].path, 0..) |group, i| {
+            const range = self.firsts[self.groups[group] + parent ..][0..2];
+            const count = range[1] - range[0];
+            if (i == indices.len) return .{ .count = count };
+            if (indices[i] >= count) return null;
+            parent = range[0] + indices[i];
         }
+        return .{ .fragment = self.values[self.starts[s] + parent] };
     }
 };
 
+const none = std.math.maxInt(u32);
 const Op = union(enum) {
     literal: u32,
-    capture: struct { name: Symbol, kind: Fragment, at: u32 },
+    capture: struct { slot: u32, kind: Fragment, at: u32 },
     branch: struct { left: u32, right: u32 },
-    enter,
+    enter: u32,
     exit,
     accept,
 };
@@ -97,10 +72,14 @@ pub fn terminalDollar(v: View, i: u32, end: u32) bool {
 
 const max_depth = 128;
 const Compile = struct {
+    /// Lives as long as the matcher. Everything else is scratch.
+    keep: A,
     a: A,
     pat: View,
     code: std.ArrayList(Op) = .empty,
-    captures: Captures = .{},
+    slots: std.ArrayList(Slot) = .empty,
+    /// The parent of each repetition. Zero is the whole arm.
+    parents: std.ArrayList(u32) = .empty,
     groups: [max_depth]u32 = undefined,
 
     fn pc(self: *Compile) u32 {
@@ -128,9 +107,10 @@ const Compile = struct {
                 if (last - i < 3 or tags[i + 1] != .colon) return error.InvalidMatcher;
                 const name: Symbol = if (std.mem.eql(u8, self.pat.word(i), "_")) .empty else try self.pat.symbols.intern(self.pat.word(i));
                 const kind = std.meta.stringToEnum(Fragment, self.pat.word(i + 2)) orelse return error.UnknownFragment;
-                if (self.captures.paths.contains(name)) return error.DuplicateBinding;
-                if (name != .empty) try self.captures.paths.put(self.a, name, try self.a.dupe(u32, self.groups[0..level]));
-                try self.emit(.{ .capture = .{ .name = name, .kind = kind, .at = i } });
+                for (self.slots.items) |s| if (s.name == name) return error.DuplicateBinding;
+                const slot: u32 = if (name == .empty) none else @intCast(self.slots.items.len);
+                if (slot != none) try self.slots.append(self.a, .{ .name = name, .path = try self.keep.dupe(u32, self.groups[0..level]) });
+                try self.emit(.{ .capture = .{ .slot = slot, .kind = kind, .at = i } });
                 i += 3;
                 if (kind != .vis) nullable = false;
                 continue;
@@ -148,8 +128,10 @@ const Compile = struct {
             const skip = self.pc();
             if (kleene != .plus) try self.emit(.accept);
             const enter = self.pc();
-            self.groups[level] = enter;
-            try self.emit(.enter);
+            const group: u32 = @intCast(self.parents.items.len);
+            try self.parents.append(self.a, if (level == 0) 0 else self.groups[level - 1]);
+            self.groups[level] = group;
+            try self.emit(.{ .enter = group });
             const empty = try self.sequence(i + 1, close, level + 1);
             if (empty and !sep and kleene != .question) return error.EmptyRepetition;
             if (!empty and kleene == .plus) nullable = false;
@@ -181,17 +163,23 @@ fn record(a: A, events: *std.ArrayList(Event), state: State, start: u32, end: u3
 }
 
 pub fn run(a: A, pattern: View, start: u32, end: u32, input: View, first: u32, last: u32, parse: ?Parser) !?Captures {
-    const matcher = try compile(a, pattern, start, end);
+    const matcher = try compile(a, a, pattern, start, end);
     return matcher.match(a, input, first, last, parse);
 }
 
-pub fn compile(a: A, pattern: View, start: u32, end: u32) !Matcher {
+pub fn compile(keep: A, a: A, pattern: View, start: u32, end: u32) !Matcher {
     if (start > end or end >= pattern.tokens.tags.len) return error.InvalidMatcher;
-    var c: Compile = .{ .a = a, .pat = pattern };
+    var c: Compile = .{ .keep = keep, .a = a, .pat = pattern };
+    try c.parents.append(a, none);
     _ = try c.sequence(start, end, 0);
     try c.emit(.accept);
     try checkFollowers(a, c.code.items, pattern);
-    return .{ .definition = pattern, .instructions = c.code.items, .paths = c.captures.paths };
+    return .{
+        .definition = pattern,
+        .instructions = try keep.dupe(Op, c.code.items),
+        .slots = try keep.dupe(Slot, c.slots.items),
+        .parents = try keep.dupe(u32, c.parents.items),
+    };
 }
 
 // rustc checks the token after a repetition and any explicit separator,
@@ -269,9 +257,10 @@ fn checkFollowers(a: A, code: []const Op, view: View) !void {
 pub const Matcher = struct {
     definition: View,
     instructions: []const Op,
-    paths: Map(Symbol, []const u32),
+    slots: []const Slot,
+    parents: []const u32,
 
-    /// Pattern storage outlives all captures. Histories live in the call arena.
+    /// Everything allocated, the captures too, is scratch of this one call.
     pub fn match(self: Matcher, a: A, input: View, first: u32, last: u32, parse: ?Parser) !?Captures {
         if (first > last or last >= input.tokens.tags.len) return error.InvalidMatcher;
         var projection = try Projection.init(a, input, first, last);
@@ -342,9 +331,7 @@ pub const Matcher = struct {
                 }
                 at = finish;
             } else if (done) |state| {
-                var captures: Captures = .{ .paths = self.paths };
-                try captures.replay(a, code, events.items, state.history);
-                return captures;
+                return try self.replay(a, events.items, state.history);
             } else if (at == last) return null else {
                 at += 1;
                 rest = null;
@@ -353,6 +340,73 @@ pub const Matcher = struct {
             std.mem.swap(States, &ready, &next);
         }
         return null;
+    }
+
+    fn replay(self: Matcher, a: A, events: []Event, end: u32) !Captures {
+        const code = self.instructions;
+        const counts = try a.alloc(u32, self.parents.len);
+        @memset(counts, 0);
+        counts[0] = 1;
+        // Turn the winning chain around, and count the instances of each repetition.
+        var i = end;
+        var next: u32 = 0;
+        while (i != 0) {
+            const e = &events[i - 1];
+            if (code[e.pc] == .enter) counts[code[e.pc].enter] += 1;
+            const prev = e.prev;
+            e.prev = next;
+            next = i;
+            i = prev;
+        }
+        const groups = try a.alloc(u32, counts.len);
+        const starts = try a.alloc(u32, self.slots.len);
+        var firsts_len: u32 = 0;
+        for (groups[1..], self.parents[1..]) |*g, parent| {
+            g.* = firsts_len;
+            firsts_len += counts[parent] + 1;
+        }
+        var values_len: u32 = 0;
+        for (starts, self.slots) |*start, s| {
+            start.* = values_len;
+            values_len += if (s.path.len == 0) 1 else counts[s.path[s.path.len - 1]];
+        }
+        const firsts = try a.alloc(u32, firsts_len);
+        @memset(firsts, 0);
+        // The winning chain passes every fragment of an instance once, so it writes every value.
+        const values = try a.alloc(Capture, values_len);
+        const seen = try a.alloc(u32, counts.len);
+        @memset(seen, 0);
+        var stack: [max_depth]u32 = undefined;
+        var n: usize = 0;
+        var parent: u32 = 0;
+        while (next != 0) {
+            const e = events[next - 1];
+            switch (code[e.pc]) {
+                .enter => |g| {
+                    stack[n] = parent;
+                    n += 1;
+                    const at = seen[g];
+                    seen[g] += 1;
+                    firsts[groups[g] + parent + 1] = seen[g];
+                    parent = at;
+                },
+                .exit => {
+                    n -= 1;
+                    parent = stack[n];
+                },
+                .capture => |c| if (c.slot != none) {
+                    values[starts[c.slot] + parent] = .{ .start = e.start, .end = e.end, .kind = c.kind, .tail = e.tail };
+                },
+                .literal, .branch, .accept => unreachable,
+            }
+            next = e.prev;
+        }
+        // A parent without children ends where the one before it ended.
+        for (groups[1..], self.parents[1..]) |g, p| {
+            const row = firsts[g..][0 .. counts[p] + 1];
+            for (row[1..], row[0 .. row.len - 1]) |*x, before| x.* = @max(x.*, before);
+        }
+        return .{ .slots = self.slots, .groups = groups, .firsts = firsts, .starts = starts, .values = values };
     }
 };
 
@@ -533,11 +587,11 @@ test "rust.names NFA empty nested captures, separator forks and local ambiguity"
     }
     for ([_][]const u8{ "$($e:expr)* @", "$p:pat |", "$x:ty $(,)? @" }) |src| {
         const invalid = try tt.lex(a, symbols, src, .rust2021);
-        try t.expectError(error.InvalidFragmentFollower, compile(a, invalid, 0, @intCast(invalid.tokens.tags.len - 1)));
+        try t.expectError(error.InvalidFragmentFollower, compile(a, a, invalid, 0, @intCast(invalid.tokens.tags.len - 1)));
     }
     const single = try tt.lex(a, symbols, "x", .rust2021);
     const expr = try tt.lex(a, symbols, "$x:expr", .rust2021);
-    const matcher = try compile(a, expr, 0, 4);
+    const matcher = try compile(a, a, expr, 0, 4);
     try t.expectError(error.FragmentParserUnavailable, matcher.match(a, single, 0, 1, null));
     const fixture = struct {
         fn parse(_: A, _: *const tokens.Tokens, mode: entry.Entry, at: u32) A.Error!entry.Parsed {
