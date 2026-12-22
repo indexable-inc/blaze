@@ -488,6 +488,22 @@ test "rust.items an opaque type written in a bound of another knows what their f
     try table.end();
 }
 
+test "rust.types the only impl names a goal's variables under a binder, behind a reference and for an object" {
+    var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} #[lang=\"unsize\"] trait Un<T:?Z>{} #[lang=\"coerce_unsized\"] trait CU<T>{} impl<'a,'b:'a,T:?Z+Un<U>,U:?Z> CU<&'a U> for &'b T{}" ++
+        " #[lang=\"deref\"] trait D{#[lang=\"deref_target\"] type Target:?Z; fn deref(&self)->&Self::Target;} impl<T:?Z> D for &T{type Target=T; fn deref(&self)->&T{*self}}" ++
+        " struct P<T>(*const T); trait S<'a>{type V;} impl<'a,T> S<'a> for P<T>{type V=T;} struct R<T>(*const T); impl<'a,T:'static> S<'a> for R<T>{type V=&'a T;} fn p<T>()->P<T>{loop{}} fn r<T>()->R<T>{loop{}} fn s<X,T>(x:X)->T where X:for<'a> S<'a,V=T>{loop{}}" ++
+        " trait A<T:?Z>{fn a(&self)->&T;} struct W; impl A<u8> for W{fn a(&self)->&u8{loop{}}} impl A<i8> for W{fn a(&self)->&i8{loop{}}}" ++
+        " trait F{type O;} struct N<T>(*const T); impl<T> F for N<T>{type O=T;} fn n<T>()->N<T>{loop{}} fn o<X:F>(x:X)->impl F<O=(X::O,u8)>{n()}" };
+    t.row("fn f()->u8{s(p())}", null);
+    t.row("fn f()->u8{s(r())}", true);
+    t.row("fn f(){s(p());}", .type_annotations_needed);
+    t.row("fn f(w:&W)->impl D<Target=u8>+'_{w.a()}", null);
+    t.row("fn f(w:&W)->impl D<Target=u16>+'_{w.a()}", true);
+    t.row("fn f(){let x:&dyn F<O=(i8,u8)>=&o(n());}", null);
+    t.row("fn f(){let x:&dyn F<O=(i8,i8)>=&o(n());}", true);
+    try t.end();
+}
+
 test "rust.body a path on an open type finds the traits in scope" {
     var table: Table = .{ .after = " #[lang=\"sized\"] trait Sized{} trait D{fn make()->Self;} struct Z; impl D for u8{fn make()->u8{0}} impl D for Z{fn make()->Z{Z}}" };
     // Every verdict is rustc's.
