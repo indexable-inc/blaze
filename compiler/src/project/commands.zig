@@ -396,6 +396,7 @@ test "rust.check build writes a program for every target from any machine" {
         \\#![no_main]
         \\#![feature(lang_items)]
         \\#[lang = "panic_cannot_unwind"] fn stuck() -> ! { loop {} }
+        \\#[lang = "eh_personality"] fn personality() {}
         \\unsafe extern "C" { fn abs(x: i32) -> i32; }
         \\#[cfg(target_os = "macos")] fn system() -> i32 { 1 }
         \\#[cfg(target_os = "linux")] fn system() -> i32 { 2 }
