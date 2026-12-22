@@ -1,0 +1,292 @@
+const std = @import("std");
+const h = @import("../hir.zig");
+const t = @import("../../syntax/tree.zig");
+const ids = @import("../../ids.zig");
+const defs = @import("../../names/defs.zig");
+const Symbols = @import("../../symbols.zig").Symbols;
+const I = t.Index;
+const A = std.mem.Allocator;
+const Place = defs.Place;
+const E = h.Expr;
+const P = h.Pat;
+const List = std.ArrayList;
+
+const mod = @import("mod.zig");
+const reserve = mod.reserve;
+const Error = mod.Error;
+const lower = mod.lower;
+const Lang = @import("../../items/query.zig").LangItem;
+
+fn lang(b: anytype, item: Lang) Error!*const h.Path {
+    return b.pathStore(.{ .base = .{ .lang = item }, .args = &.{}, .rest = &.{} });
+}
+fn call(b: anytype, i: I, item: Lang, v: E) Error!E {
+    const start = try reserve(u32, b.a, &b.words, 1);
+    b.words.items[start] = @backingInt(v);
+    return b.push(i, .{ .call = .{ .callee = try b.push(i, .{ .path = try lang(b, item) }), .args = .{ .start = start, .len = 1 } } });
+}
+fn variant(b: anytype, i: I, item: Lang, v: P) Error!P {
+    const start = try reserve(u32, b.a, &b.words, 1);
+    b.words.items[start] = @backingInt(v);
+    return b.pushPat(i, .{ .tuple_struct = .{ .path = try lang(b, item), .elems = .{ .start = start, .len = 1 } } });
+}
+fn twoArms(b: anytype, yes: P, a: E, no: P, c: E) Error!h.Range(h.Arm) {
+    const start = try reserve(h.Arm, b.a, &b.arms, 2);
+    b.arms.items[start] = .{ .pat = yes, .guard = .none, .body = a };
+    b.arms.items[start + 1] = .{ .pat = no, .guard = .none, .body = c };
+    return .{ .start = start, .len = 2 };
+}
+const Temp = struct { pat_id: P, value: E };
+fn temp(b: anytype, i: I, mutable: bool) Error!Temp {
+    const l = try b.addLocal(i, .empty, .temp);
+    return .{ .pat_id = try b.pushPat(i, .{ .bind = .{ .local = l, .mode = .{ .is_mut = mutable }, .sub = .none } }), .value = try b.push(i, .{ .local = l }) };
+}
+pub fn question(b: anytype, i: I, value: I) Error!h.Node {
+    const input = try call(b, i, .branch, try b.expr(value));
+    const success = try temp(b, i, false);
+    const residual = try temp(b, i, false);
+    const ret = try b.push(i, .{ .return_ = .of(try call(b, i, .from_residual, residual.value)) });
+    const arms = try twoArms(b, try variant(b, i, .Continue, success.pat_id), success.value, try variant(b, i, .Break, residual.pat_id), ret);
+    return .{ .match = .{ .value = input, .arms = arms, .source = .question } };
+}
+pub fn forLoop(b: anytype, i: I, x: @FieldType(t.Node, "expr_for")) Error!h.Node {
+    if (x.is_await == .yes) return error.ForAwait;
+    const input = try call(b, i, .into_iter, try b.push(i, .{ .use_temp = try b.expr(x.iter) }));
+    const iter = try temp(b, i, true);
+    const id = try b.push(i, .err);
+    if (x.label != .none) try b.labels.put(b.a, b.placeOf(i), id);
+    const old = b.scope.target;
+    b.scope.target = id;
+    defer b.scope.target = old;
+    const next = try call(b, i, .next, try b.push(i, .{ .borrow = .{ .value = iter.value, .raw = false, .mutability = .mut } }));
+    const yes = try variant(b, i, .Some, try b.pat(x.pat, false));
+    const no = try b.pushPat(i, .{ .path = try lang(b, .None) });
+    const exit = try b.push(i, .{ .break_ = .{ .label = id, .value = .none } });
+    const arms = try twoArms(b, yes, try b.expr(x.body), no, exit);
+    const body = try b.push(i, .{ .match = .{ .value = next, .arms = arms, .source = .for_ } });
+    b.exprs.items[@backingInt(id)] = .{ .loop = .{ .body = body, .source = .for_ } };
+    const start = try reserve(h.Arm, b.a, &b.arms, 1);
+    b.arms.items[start] = .{ .pat = iter.pat_id, .guard = .none, .body = id };
+    return .{ .match = .{ .value = input, .arms = .{ .start = start, .len = 1 }, .source = .for_ } };
+}
+pub fn rangeExpr(b: anytype, x: @FieldType(t.Node, "expr_range")) Error!h.Node {
+    const left = x.start != .none;
+    const right = x.end != .none;
+    if (!right and x.kind == .closed) return error.RangeExpression;
+    if (left and right and x.kind == .closed) {
+        const args = try reserve(u32, b.a, &b.words, 2);
+        const lo = try b.expr(x.start);
+        const hi = try b.expr(x.end);
+        b.words.items[args] = @backingInt(lo);
+        b.words.items[args + 1] = @backingInt(hi);
+        return .{ .call = .{ .callee = try b.push(x.start, .{ .path = try lang(b, .range_inclusive_new) }), .args = .{ .start = args, .len = 2 } } };
+    }
+    const which: Lang = if (left) (if (right) .Range else .RangeFrom) else if (!right) .RangeFull else if (x.kind == .closed) .RangeToInclusive else .RangeTo;
+    const len = @as(u32, @intFromBool(left)) + @intFromBool(right);
+    const start = try reserve(h.FieldInit, b.a, &b.fields, len);
+    if (left) {
+        const v = try b.expr(x.start);
+        b.fields.items[start] = .{ .name = try b.symbols.intern("start"), .value = v };
+    }
+    if (right) {
+        const v = try b.expr(x.end);
+        b.fields.items[start + len - 1] = .{ .name = try b.symbols.intern("end"), .value = v };
+    }
+    return .{ .struct_ = .{ .path = try lang(b, which), .fields = .{ .start = start, .len = len }, .base = .none } };
+}
+pub fn closure(b: anytype, i: I, x: @FieldType(t.Node, "expr_closure")) Error!h.Node {
+    if (x.binder.len != 0) return error.ClosureBinder;
+    if (x.flags.is_static or x.flags.is_const or x.flags.is_gen) return error.ClosureFlags;
+    const def = try b.child(i);
+    const saved = b.enter(def);
+    defer b.scope = saved;
+    const params = try b.a.alloc(std.meta.Child(@FieldType(h.Closure, "params")), x.params.len);
+    for (b.tree().list(x.params), params) |n, *out| {
+        const p = b.tree().as(.param, n);
+        out.* = .{ .pat = try b.pat(p.pat, true), .ty = try b.optType(p.ty) };
+    }
+    return store(b, .{ .def = def, .params = params, .ret = try b.optType(x.ret), .body = try b.expr(x.body), .by_move = x.flags.is_move, .kind = if (x.flags.is_async) .async_closure else .closure });
+}
+fn store(b: anytype, data: h.Closure) Error!h.Node {
+    if (b.closures.len == 0) b.closures = try b.a.alloc(h.Closure, 8);
+    const c = &b.closures[0];
+    b.closures = b.closures[1..];
+    c.* = data;
+    return .{ .closure = c };
+}
+
+pub fn coroutine(b: anytype, i: I, x: @FieldType(t.Node, "block")) Error!E {
+    const kind: @FieldType(h.Closure, "kind") = switch (x.kind) {
+        .async_, .async_move => .async_block,
+        .gen, .gen_move => .gen_block,
+        .async_gen, .async_gen_move => .async_gen_block,
+        .const_, .unsafe_, .plain, .try_ => return error.ExpressionSyntax,
+    };
+    const def = b.child(i) catch |err| switch (err) {
+        error.MissingDefinition => return error.CoroutineBlock,
+        else => return err,
+    };
+    if (b.names.row(def).kind != .closure) return error.CoroutineBlock;
+    const saved = b.enter(def);
+    defer b.scope = saved;
+    const body = try b.statements(i, x);
+    return b.push(i, try store(b, .{ .def = def, .params = &.{}, .ret = .none, .body = body, .by_move = x.kind == .async_move or x.kind == .gen_move or x.kind == .async_gen_move, .kind = kind }));
+}
+
+pub fn literal(a: A, symbols: *Symbols, src: *const defs.Source, tok: t.Token) Error!h.Lit {
+    const lexer = @import("../../../front/lexer.zig");
+    const tag = src.tokens.tags[@backingInt(tok)];
+    const sym = src.tokens.text[@backingInt(tok)];
+    const raw = symbols.get(sym);
+    switch (tag) {
+        .kw_true, .kw_false => return .{ .bool = tag == .kw_true },
+        .byte_lit => return .{ .byte = std.math.cast(u8, lexer.charValue(raw) orelse return error.InvalidLiteral) orelse return error.InvalidLiteral },
+        .char_lit => return .{ .char = std.math.cast(u21, lexer.charValue(raw) orelse return error.InvalidLiteral) orelse return error.InvalidLiteral },
+        .int_lit, .float_lit => {
+            const ty = @import("../../types/ty.zig");
+            const base: u8 = if (raw.len >= 2 and raw[0] == '0') switch (raw[1]) {
+                'x' => 16,
+                'o' => 8,
+                'b' => 2,
+                else => 10,
+            } else 10;
+            var suffix: ?ty.Prim = null;
+            var end = raw.len;
+            inline for (comptime std.meta.fieldNames(ty.Prim)) |s| {
+                if ((s[0] == 'i' or s[0] == 'u' or (s[0] == 'f' and base == 10)) and std.mem.endsWith(u8, raw, s)) {
+                    suffix = @field(ty.Prim, s);
+                    end = raw.len - s.len;
+                }
+            }
+            if (tag == .float_lit or (suffix != null and @tagName(suffix.?)[0] == 'f')) return .{ .float = .{ .text = if (end == raw.len) sym else try symbols.intern(raw[0..end]), .suffix = suffix } };
+            var value: u128 = 0;
+            var any = false;
+            for (raw[if (base == 10) @as(usize, 0) else 2..end]) |ch| {
+                if (ch == '_') continue;
+                const d = std.fmt.charToDigit(ch, base) catch return error.InvalidLiteral;
+                value = std.math.mul(u128, value, base) catch return error.InvalidLiteral;
+                value = std.math.add(u128, value, d) catch return error.InvalidLiteral;
+                any = true;
+            }
+            if (!any) return error.InvalidLiteral;
+            return .{ .int = .{ .value = value, .suffix = suffix } };
+        },
+        .str_lit, .raw_str_lit, .byte_str_lit, .raw_byte_str_lit, .c_str_lit, .raw_c_str_lit => {
+            const bytes = try lexer.unescapeStringLit(a, raw, @fromBackingInt(@backingInt(tag)));
+            const s = try symbols.intern(bytes);
+            return switch (tag) {
+                .str_lit, .raw_str_lit => .{ .str = s },
+                .byte_str_lit, .raw_byte_str_lit => .{ .byte_str = s },
+                else => .{ .c_str = s },
+            };
+        },
+        else => return error.InvalidLiteral,
+    }
+}
+
+const Fixture = struct {
+    src: defs.Source,
+    root: I,
+    nested: []const I = &.{},
+    const all = [_]ids.Def{ ids.Def.fromRaw(1), ids.Def.fromRaw(2) };
+    pub fn sources(self: *const @This()) []const defs.Source {
+        return @as(*const [1]defs.Source, @ptrCast(&self.src));
+    }
+    pub fn row(self: *const @This(), d: ids.Def) defs.Row {
+        const index = d.raw();
+        return .{
+            .name = .empty,
+            .kind = switch (index) {
+                0 => .fn_,
+                1 => .closure,
+                else => .anon_const,
+            },
+            .place = .{ .node = if (index == 0) self.root else self.nested[index - 1], .buffer = @fromBackingInt(0) },
+            .parent = if (index == 0) .none else ids.Def.fromRaw(index - 1),
+            .vis = .public,
+        };
+    }
+    pub fn children(self: *const @This(), d: ids.Def) []const ids.Def {
+        return if (d.raw() >= self.nested.len) &.{} else all[d.raw()..][0..1];
+    }
+    pub fn path(_: *const @This(), _: Place) ?defs.Partial {
+        return null;
+    }
+    pub fn expansion(_: *const @This(), _: Place) ?ids.Buffer {
+        return null;
+    }
+};
+test "rust.body loop and question sugar preserve origins and nested ranges" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const symbols = try a.create(Symbols);
+    try symbols.init(a);
+    const tokens = try @import("../../syntax/source.zig").lex(a, symbols, "fn f() { for _ in 0..3 { while true { break; } } (1?, 0xff_u8) }", .rust2024);
+    const parsed = try @import("../../syntax/parse.zig").parseFull(a, &tokens);
+    const tr = &parsed.tree;
+    try testing.expectEqual(0, tr.errors.items.len);
+    const names = Fixture{ .src = .{ .tokens = tokens, .tree = tr.*, .from = .{ .file = "lower.rs" } }, .root = tr.list(tr.as(.root, .none).items)[0] };
+    const body = try lower(a, &names, ids.Def.fromRaw(0), symbols);
+    try testing.expectEqual(body.exprs.len, body.expr_origins.len);
+    try testing.expectEqual(body.pats.len, body.pat_origins.len);
+    const block = body.exprs[@backingInt(body.value)].block;
+    try testing.expectEqual(1, block.stmts.len);
+    const outer = body.exprs[@backingInt(body.list(block.stmts)[0].expr.value)].match;
+    try testing.expectEqual(h.MatchSource.for_, outer.source);
+    try testing.expectEqual(h.LoopSource.for_, body.exprs[@backingInt(body.list(outer.arms)[0].body)].loop.source);
+    const pair = body.list(body.exprs[@backingInt(block.tail.unwrap().?)].tuple);
+    try testing.expectEqual(h.MatchSource.question, body.exprs[@backingInt(pair[0])].match.source);
+    try testing.expectEqual(255, body.exprs[@backingInt(pair[1])].lit.int.value);
+}
+
+fn tail(tr: *const t.Tree, block: I) I {
+    const stmts = tr.list(tr.as(.block, block).stmts);
+    return tr.as(.stmt_expr, stmts[stmts.len - 1]).value;
+}
+
+test "rust.body coroutine frames own nested const definitions" {
+    const testing = std.testing;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const symbols = try a.create(Symbols);
+    try symbols.init(a);
+    const Case = struct {
+        source: []const u8,
+        kind: @FieldType(h.Closure, "kind"),
+        by_move: bool,
+    };
+    for ([_]Case{
+        .{ .source = "fn f() { async move { const { 9 } } }", .kind = .async_block, .by_move = true },
+        .{ .source = "fn f() { gen { const { 9 } } }", .kind = .gen_block, .by_move = false },
+        .{ .source = "fn f() { async gen move { const { 9 } } }", .kind = .async_gen_block, .by_move = true },
+    }) |case| {
+        const tokens = try @import("../../syntax/source.zig").lex(a, symbols, case.source, .rust2024);
+        const parsed = try @import("../../syntax/parse.zig").parseFull(a, &tokens);
+        const tr = &parsed.tree;
+        try testing.expectEqual(0, tr.errors.items.len);
+        const root = tr.list(tr.as(.root, .none).items)[0];
+        const frame = tail(tr, tr.as(.item_fn, root).body);
+        const nested = [_]I{ frame, tail(tr, frame) };
+        var names = Fixture{
+            .src = .{ .tokens = tokens, .tree = tr.*, .from = .{ .file = "lower.rs" } },
+            .root = root,
+        };
+        const owner = ids.Def.fromRaw(0);
+        try testing.expectError(error.CoroutineBlock, lower(a, &names, owner, symbols));
+        names.nested = &nested;
+        const body = try lower(a, &names, owner, symbols);
+        const outside = body.exprs[@backingInt(body.value)].block.tail.unwrap().?;
+        const c = body.exprs[@backingInt(outside)].closure;
+        try testing.expectEqual(case.kind, c.kind);
+        try testing.expectEqual(case.by_move, c.by_move);
+        const inside = body.exprs[@backingInt(c.body)].block.tail.unwrap().?;
+        const d = body.exprs[@backingInt(inside)].const_block;
+        try testing.expectEqual(2, d.raw());
+        const ct = try lower(a, &names, d, symbols);
+        const value = ct.exprs[@backingInt(ct.value)].block.tail.unwrap().?;
+        try testing.expectEqual(9, ct.exprs[@backingInt(value)].lit.int.value);
+    }
+}
