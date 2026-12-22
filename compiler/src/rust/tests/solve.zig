@@ -867,3 +867,13 @@ test "rust.body a call may write const arguments among the values where the call
     table.row("fn f()->u8{one(1u8,0)} #[rustc_legacy_const_generics(1)] fn one<const N:i32>(a:u8)->u8{a}", .argument_count);
     try table.end();
 }
+
+test "rust.body an item that a macro declares in a caller's block belongs to that expansion" {
+    var table: Table = .{ .after = " #[lang=\"sized\"] trait Z{}" };
+    table.row("fn f()->u8{w!{a} w!{b} *a} macro w($n:ident){static D:u8=1; let $n=&D;}", null);
+    table.row("fn f()->u8{w!{D} D} macro w($n:ident){static $n:u8=1;}", null);
+    table.row("fn f()->u8{w!{} D} static D:u8=1; macro w(){static D:u16=1; let n:&u16=&D;}", null);
+    table.row("fn f()->u8{w!{}} macro w(){{static D:u8=1; struct S(u8); fn g(s:S)->u8{D} g(S(D))}}", null);
+    table.row("fn f()->u8{w!{a} D} macro w($n:ident){static D:u8=1; let $n=&D;}", error.NameFault);
+    try table.end();
+}

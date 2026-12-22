@@ -191,6 +191,7 @@ const Walk = struct {
         if (ctx.depth >= 512) return c.fault(p, .recursion_limit, "module or expansion");
         const node = c.ast(p.buffer).get(p.node);
         var name: Symbol = .empty;
+        var word: ?tree.Token = null;
         var vis_node: tree.Index = .none;
         var attrs_list: tree.List = .{};
         var generics: tree.Index = .none;
@@ -201,9 +202,8 @@ const Walk = struct {
                 if (@hasField(T, "vis")) vis_node = x.vis;
                 if (@hasField(T, "generics")) generics = x.generics;
                 if (@hasField(T, "name")) {
-                    if (@TypeOf(x.name) == tree.Token) name = c.symbol(p, x.name) else if (x.name.unwrap()) |tok| {
-                        name = c.symbol(p, tok);
-                    }
+                    word = if (@TypeOf(x.name) == tree.Token) x.name else x.name.unwrap();
+                    if (word) |tok| name = c.symbol(p, tok);
                 }
             },
         }
@@ -294,15 +294,20 @@ const Walk = struct {
         sub.parent = d;
         sub.depth += 1;
         const scope = if (parent.kind == .enum_ or parent.kind == .trait) ctx.parent else ctx.scope;
+        const shown = if (scope == c.table.root or c.row(scope).name != .empty or word == null) name else shown: {
+            const mark = c.view(p.buffer).tokens.context(@backingInt(word.?));
+            const def = definition(c, mark) orelse break :shown name;
+            break :shown if (lexical.transparency(c, def) == .@"opaque") try c.marked(name, mark) else name;
+        };
         switch (kind) {
             .module, .trait, .enum_ => {
                 try c.table.module(d, ctx.scope);
                 if (kind != .module) c.table.associated(d);
-                try c.table.define(scope, .types, name, d, vis);
+                try c.table.define(scope, .types, shown, d, vis);
             },
-            .struct_, .union_, .variant, .type_alias, .trait_alias, .foreign_type => try c.table.define(scope, .types, name, d, vis),
+            .struct_, .union_, .variant, .type_alias, .trait_alias, .foreign_type => try c.table.define(scope, .types, shown, d, vis),
             .fn_, .static, .const_ => {
-                try c.table.define(scope, .values, name, d, vis);
+                try c.table.define(scope, .values, shown, d, vis);
                 // Other crates import and call it by this name. What a call becomes is not known here.
                 if (kind == .fn_) if (m.procedural) |as| try c.table.define(scope, .macros, if (as == .empty) name else as, d, vis);
             },
@@ -367,7 +372,7 @@ const Walk = struct {
                 const data = c.ast(p.buffer).get(x.data);
                 if (data == .data_unit or data == .data_tuple) {
                     const ctor = try c.add(.{ .kind = .constructor, .name = name, .parent = d, .place = p, .vis = vis }, .{});
-                    try c.table.define(scope, .values, name, ctor, vis);
+                    try c.table.define(scope, .values, shown, ctor, vis);
                 }
                 switch (data) {
                     inline .data_record, .data_tuple => |f| try w.list(sub, p.buffer, f.fields),
