@@ -5,6 +5,7 @@ const ty = @import("../types/ty.zig");
 const g = @import("../flow/graph.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
 const layout = @import("../layout/mod.zig");
+const arrays = @import("arrays.zig");
 const lower = @import("lower.zig");
 const floats = @import("floats.zig");
 const C = lower.Context;
@@ -36,7 +37,7 @@ pub fn thin(ts: ty.Types, t: ty.Ty) !void {
     }
 }
 
-fn width(ts: ty.Types, t: ty.Ty) !u8 {
+pub fn width(ts: ty.Types, t: ty.Ty) !u8 {
     if (pointer(ts, t)) {
         try thin(ts, t);
         return 8;
@@ -52,7 +53,7 @@ pub const Home = struct {
     size: u8 = 0,
     float: ?ssa.IrType = null,
 
-    fn init(ts: ty.Types, t: ty.Ty, base: V, offset: u32) !Home {
+    pub fn init(ts: ty.Types, t: ty.Ty, base: V, offset: u32) !Home {
         return .{ .base = base, .offset = offset, .size = try width(ts, t), .float = floats.kind(t) };
     }
     fn address(h: Home, b: *B) !V {
@@ -84,6 +85,7 @@ pub const Slot = struct {
     id: u32,
     t: ty.Ty,
     derefs: u32 = 0,
+    index: ?arrays.Index = null,
 
     pub fn of(c: *C, p: g.Place) !Slot {
         const local = @backingInt(p.local);
@@ -109,13 +111,20 @@ pub const Slot = struct {
                     s.id += field.index;
                 }
             },
-            .index, .constant_index => return error.GapIndexProjection,
+            .index, .constant_index => {
+                s.index = try arrays.Index.of(c, s.t, proj);
+                s.t = c.ts.get(s.t).array.elem;
+            },
             .subslice => return error.GapSubslice,
             .downcast => return error.GapDowncast,
         };
         return s;
     }
-    fn address(s: Slot, c: *C) !V {
+    pub fn address(s: Slot, c: *C) !V {
+        const base = try s.baseAddress(c);
+        return if (s.index) |idx| idx.address(c, base, s.t) else base;
+    }
+    fn baseAddress(s: Slot, c: *C) !V {
         if (s.derefs == 0) {
             const homes = c.homes orelse return error.MissingHome;
             if (homes[s.id].base == ssa.NONE) return error.MissingHome;
@@ -126,16 +135,32 @@ pub const Slot = struct {
         return ptr;
     }
     pub fn get(s: Slot, c: *C) !V {
-        if (s.derefs == 0) return c.read(s.id);
+        if (s.derefs == 0 and s.index == null) return c.read(s.id);
         return (try Home.init(c.ts, s.t, try s.address(c), 0)).load(c.b);
     }
     pub fn put(s: Slot, c: *C, v: V) !void {
-        if (s.derefs == 0) return c.write(s.id, v);
+        if (s.derefs == 0 and s.index == null) return c.write(s.id, v);
         return (try Home.init(c.ts, s.t, try s.address(c), 0)).store(c.b, v);
     }
 };
 
+fn ensureHomes(c: *C, a: std.mem.Allocator) ![]Home {
+    if (c.homes == null) {
+        const homes = try a.alloc(Home, c.body.locals.len * lower.stride);
+        @memset(homes, .{});
+        c.homes = homes;
+    }
+    return c.homes.?;
+}
+
 pub fn reserve(c: *C, a: std.mem.Allocator) !void {
+    for (c.body.locals, 0..) |local, i| {
+        if (c.ts.tag(local.ty) != .array) continue;
+        const info = try arrays.shape(c.ts, local.ty);
+        if (info.size > std.math.maxInt(u24)) return error.FrameTooLarge;
+        const homes = try ensureHomes(c, a);
+        homes[i * lower.stride].base = try c.b.stackAlloc(@intCast(info.size), info.alignment);
+    }
     for (c.body.statements) |stmt| {
         if (stmt != .assign) continue;
         const p = switch (stmt.assign.value) {
@@ -144,12 +169,8 @@ pub fn reserve(c: *C, a: std.mem.Allocator) !void {
         };
         const s = try Slot.of(c, p);
         if (s.derefs != 0) continue;
-        if (c.homes == null) {
-            const homes = try a.alloc(Home, c.body.locals.len * lower.stride);
-            @memset(homes, .{});
-            c.homes = homes;
-        }
-        const homes = c.homes.?;
+        const homes = try ensureHomes(c, a);
+
         const id = @backingInt(p.local) * lower.stride;
         if (homes[id].base != ssa.NONE) continue;
         const t = c.body.locals[@backingInt(p.local)].ty;

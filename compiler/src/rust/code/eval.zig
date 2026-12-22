@@ -4,6 +4,7 @@ const std = @import("std");
 const graph = @import("../flow/graph.zig");
 const ty = @import("../types/ty.zig");
 const layout = @import("../layout/mod.zig");
+const arrays = @import("arrays.zig");
 const memory = @import("memory.zig");
 const Pointer = memory.Pointer;
 const Float = @import("float_eval.zig").Float;
@@ -98,7 +99,7 @@ fn range(comptime T: type, items: []const T, r: graph.Range) ![]const T {
 const Slot = struct { address: Pointer, t: ty.Ty };
 const Value = struct { bits: u128, t: ty.Ty };
 
-const Shape = struct { size: u64, alignment: u32, offsets: [2]i64 = .{ 0, 0 } };
+const Shape = struct { size: u64, alignment: u32, elements: u64 = 0, offsets: [2]i64 = .{ 0, 0 } };
 
 pub const Bodies = std.AutoHashMapUnmanaged(ty.Ty, *const graph.Body);
 
@@ -108,6 +109,34 @@ const Frame = struct {
     body: *const graph.Body,
     locals: []?Pointer,
     mem: memory.Memory = .{},
+    fuel: *u64,
+    elements: std.ArrayList(u128) = .empty,
+
+    const Array = struct {
+        elem: ty.Ty,
+        len: u64,
+        stride: u8,
+        shape: Shape,
+
+        fn at(arr: Array, mem: *memory.Memory, base: Pointer, index: u64) !Slot {
+            if (index >= arr.len) return error.OutOfBounds;
+            return .{ .t = arr.elem, .address = try mem.offset(base, @intCast(index * arr.stride)) };
+        }
+    };
+
+    fn array(self: *Frame, t: ty.Ty) !Array {
+        if (self.ts.tag(t) != .array) return error.GapArrayType;
+        const arr = self.ts.get(t).array;
+        const elem = try Int.storage(self.ts, arr.elem);
+        const len = try arrays.length(self.ts, arr.len);
+        const info = try layout.array(layout.primitive(self.ts.get(arr.elem).prim), len);
+        return .{ .elem = arr.elem, .len = len, .stride = elem.bytes, .shape = .{ .elements = len, .size = info.size, .alignment = info.alignment } };
+    }
+
+    fn charge(self: *Frame, len: u64) !void {
+        if (len > self.fuel.*) return error.EvalLimit;
+        self.fuel.* -= len;
+    }
 
     fn checkedType(self: *Frame, t: ty.Ty) !ty.Ty {
         if (self.ts.tag(t) != .tuple) return error.GapCheckedTuple;
@@ -122,11 +151,14 @@ const Frame = struct {
             inline .ref, .ptr => |p| p.ty,
             else => return error.GapPointerType,
         };
-        _ = try Int.storage(self.ts, elem);
+        if (self.ts.tag(elem) == .array) {
+            _ = try self.array(elem);
+        } else _ = try Int.storage(self.ts, elem);
         return elem;
     }
 
     fn shape(self: *Frame, t: ty.Ty) !Shape {
+        if (self.ts.tag(t) == .array) return (try self.array(t)).shape;
         if (t == ty.Ty.unit) return .{ .size = 0, .alignment = 1 };
         if (self.ts.tag(t) == .ptr or self.ts.tag(t) == .ref) {
             _ = try self.pointee(t);
@@ -149,6 +181,7 @@ const Frame = struct {
         if (i >= self.locals.len) return error.InvalidLocal;
         if (self.locals[i]) |old| try self.mem.free(old);
         const s = try self.shape(self.body.locals[i].ty);
+        try self.charge(s.elements);
         self.locals[i] = try self.mem.alloc(self.a, s.size, s.alignment);
     }
 
@@ -167,7 +200,19 @@ const Frame = struct {
                 slot.address = try self.mem.offset(slot.address, (try self.shape(slot.t)).offsets[f.index]);
                 slot.t = f.ty;
             },
-            .index, .constant_index, .subslice => return error.GapIndexProjection,
+            .index => |local| {
+                const id = @backingInt(local);
+                if (id >= self.locals.len) return error.InvalidLocal;
+                if (self.body.locals[id].ty != ty.Ty.prim(.usize)) return error.InvalidIndexType;
+                const n = try self.read(.{ .address = self.locals[id] orelse return error.DeadLocal, .t = .prim(.usize) });
+                slot = try (try self.array(slot.t)).at(&self.mem, slot.address, @intCast(n));
+            },
+            .constant_index => |ci| {
+                const arr = try self.array(slot.t);
+                if (ci.min_len > arr.len or ci.offset > arr.len) return error.OutOfBounds;
+                slot = try arr.at(&self.mem, slot.address, if (ci.from_end) arr.len - ci.offset else ci.offset);
+            },
+            .subslice => return error.GapIndexProjection,
             .downcast => return error.GapDowncast,
         };
         return slot;
@@ -221,6 +266,7 @@ const Frame = struct {
                     const src = try self.place(p);
                     if (dst.t != src.t) return error.InvalidAssignment;
                     const s = try self.shape(dst.t);
+                    try self.charge(s.elements);
                     try self.mem.copy(dst.address, src.address, s.size, s.alignment, false);
                     if (op == .move and !std.meta.eql(src.address, dst.address)) try self.mem.uninit(src.address, s.size);
                 },
@@ -298,10 +344,32 @@ const Frame = struct {
             },
             .size_of => |t| try self.write(dst, (try self.shape(t)).size),
             .align_of => |t| try self.write(dst, (try self.shape(t)).alignment),
-            .repeat => return error.GapArrayRepeat,
+            .repeat => |rep| {
+                const arr = try self.array(dst.t);
+                if (try arrays.length(self.ts, rep.len) != arr.len) return error.InvalidArrayLength;
+                try self.charge(arr.len);
+                const val = try self.operand(rep.value);
+                if (val.t != arr.elem) return error.InvalidArrayElement;
+                for (0..arr.len) |i| try self.write(try arr.at(&self.mem, dst.address, i), val.bits);
+            },
             .thread_local => return error.GapThreadLocal,
             .discriminant => return error.GapDiscriminant,
-            .aggregate => return error.GapAggregate,
+            .aggregate => |ag| {
+                if (ag.kind != .array) return error.GapAggregate;
+                const arr = try self.array(dst.t);
+                if (ag.kind.array != arr.elem) return error.InvalidArrayElement;
+                const fields = try range(graph.Operand, self.body.operands, ag.fields);
+                if (fields.len != arr.len) return error.InvalidArrayLength;
+                try self.charge(arr.len);
+                // A later operand may read the first destination element.
+                try self.elements.resize(self.a, fields.len);
+                for (fields, self.elements.items) |op, *bits| {
+                    const val = try self.operand(op);
+                    if (val.t != arr.elem) return error.InvalidArrayElement;
+                    bits.* = val.bits;
+                }
+                for (self.elements.items, 0..) |bits, i| try self.write(try arr.at(&self.mem, dst.address, i), bits);
+            },
             .runtime_check => return error.GapRuntimeCheck,
         }
     }
@@ -407,7 +475,8 @@ fn evaluate(a: A, ts: ty.Types, body: *const graph.Body, args: []const u128, bod
     const locals = try a.alloc(?Pointer, body.locals.len);
     defer a.free(locals);
     @memset(locals, null);
-    var frame: Frame = .{ .a = a, .ts = ts, .body = body, .locals = locals };
+    var frame: Frame = .{ .a = a, .ts = ts, .body = body, .locals = locals, .fuel = fuel };
+    defer frame.elements.deinit(a);
     defer frame.mem.deinit(a);
     for (locals, 0..) |_, i| try frame.live(i);
     for (args, 1..) |value, i| try frame.write(.{ .address = locals[i].?, .t = body.locals[i].ty }, value);

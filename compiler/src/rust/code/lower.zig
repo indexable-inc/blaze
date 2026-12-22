@@ -7,6 +7,7 @@ pub const evaluator = @import("eval.zig");
 pub const eval = evaluator.eval;
 const ty = @import("../types/ty.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
+const arrays = @import("arrays.zig");
 const places = @import("places.zig");
 const floats = @import("floats.zig");
 // Two limbs and a checked arithmetic flag.
@@ -71,6 +72,7 @@ pub fn lowerWith(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body, op
     defer if (direct) |d| a.free(d);
     if (direct) |d| @memset(d, ssa.NONE);
     var c: Context = .{ .ts = ts, .body = body, .b = &b, .direct = direct, .instances = opts.instances };
+    defer c.scratch.deinit(a);
     defer if (c.homes) |homes| a.free(homes);
     try places.reserve(&c, a);
     const entry = try calls.parameters(&c, &plan);
@@ -132,6 +134,7 @@ pub const Context = struct {
     body: *const graph.Body,
     b: *Builder,
     direct: ?[]V,
+    scratch: std.ArrayList(V) = .empty,
     homes: ?[]places.Home = null,
     instances: ?*const calls.Instances = null,
 
@@ -205,6 +208,7 @@ pub const Context = struct {
     fn assign(c: *Context, p: graph.Place, r: graph.Rvalue) !void {
         const dest = try c.slot(p);
         const b = c.b;
+        if (c.ts.tag(dest.t) == .array) return arrays.assign(c, dest, r);
         if (r == .aggregate and r.aggregate.kind == .tuple and r.aggregate.fields.len == 2) {
             if (p.path.len != 0 or c.ts.tag(dest.t) != .tuple) return error.GapNestedPair;
             const elements = c.ts.items(c.ts.get(dest.t).tuple.elems);
@@ -277,6 +281,7 @@ pub const Context = struct {
                 const l: layout.Layout = if (item == ty.Ty.unit) .{} else switch (c.ts.get(item)) {
                     .prim => |prim| layout.primitive(prim),
                     .fn_def => .{},
+                    .array => try arrays.shape(c.ts, item),
                     else => return error.GapLayoutQuery,
                 };
                 if (l.metadata != .none) return error.UnsizedLayoutQuery;

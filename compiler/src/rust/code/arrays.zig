@@ -1,0 +1,149 @@
+const std = @import("std");
+const ty = @import("../types/ty.zig");
+const g = @import("../flow/graph.zig");
+const layout = @import("../layout/mod.zig");
+const lower = @import("lower.zig");
+const places = @import("places.zig");
+const ssa = @import("../../ir/ssa/mod.zig");
+const C = lower.Context;
+const V = ssa.ValueId;
+pub const length = @import("../layout/query.zig").length;
+
+pub fn shape(ts: ty.Types, t: ty.Ty) !layout.Layout {
+    const arr = ts.get(t).array;
+    if (ts.tag(arr.elem) != .prim) return error.GapArrayElement;
+    _ = try places.width(ts, arr.elem);
+    return layout.array(layout.primitive(ts.get(arr.elem).prim), try length(ts, arr.len));
+}
+
+pub const Index = union(enum) {
+    dynamic: g.Local,
+    fixed: u64,
+
+    pub fn of(c: *C, t: ty.Ty, p: g.Projection) !Index {
+        if (c.ts.tag(t) != .array) return error.GapIndexProjection;
+        const arr = c.ts.get(t).array;
+        const n = try length(c.ts, arr.len);
+        _ = try shape(c.ts, t);
+        switch (p) {
+            .index => |local| {
+                if (@backingInt(local) >= c.body.locals.len or c.body.locals[@backingInt(local)].ty != ty.Ty.prim(.usize)) return error.InvalidIndex;
+                return .{ .dynamic = local };
+            },
+            .constant_index => |idx| {
+                if (idx.min_len > n or idx.offset > n) return error.InvalidIndex;
+                const off = if (idx.from_end) n - idx.offset else idx.offset;
+                if (off >= n) return error.InvalidIndex;
+                return .{ .fixed = off };
+            },
+            else => return error.InvalidIndex,
+        }
+    }
+    pub fn address(index: Index, c: *C, base: V, t: ty.Ty) !V {
+        const i = switch (index) {
+            .fixed => |i| try c.b.constU64(i),
+            .dynamic => |l| try c.read(@backingInt(l) * lower.stride),
+        };
+        const size = try places.width(c.ts, t);
+        return c.b.add(base, if (size == 1) i else try c.b.mul(i, try c.b.constU64(size)));
+    }
+};
+
+pub fn assign(c: *C, dest: places.Slot, r: g.Rvalue) !void {
+    const arr = c.ts.get(dest.t).array;
+    const n = try length(c.ts, arr.len);
+    const shape_info = try shape(c.ts, dest.t);
+    const base = try dest.address(c);
+    const b = c.b;
+    switch (r) {
+        .aggregate => |ag| {
+            if (ag.kind != .array or ag.kind.array != arr.elem or ag.fields.len != n) return error.InvalidArrayAggregate;
+            const fields = try lower.range(g.Operand, c.body.operands, ag.fields);
+            // Read every operand before any store: a permutation may alias its destination.
+            try c.scratch.resize(b.allocator, fields.len);
+            for (fields, c.scratch.items) |op, *v| {
+                if (try c.operandType(op) != arr.elem) return error.InvalidArrayElement;
+                v.* = try c.operand(op);
+            }
+            const size = try places.width(c.ts, arr.elem);
+            for (c.scratch.items, 0..) |v, i| {
+                if (i * size > std.math.maxInt(u24)) return error.ArrayOffsetTooLarge;
+                try (try places.Home.init(c.ts, arr.elem, base, @intCast(i * size))).store(b, v);
+            }
+        },
+        .repeat => |rep| {
+            if (try c.operandType(rep.value) != arr.elem or try length(c.ts, rep.len) != n) return error.InvalidRepeat;
+            const v = try c.operand(rep.value);
+            if (n != 0) try transfer(c, base, arr.elem, n, .{ .fill = v });
+        },
+        .use => |op| {
+            const src = switch (op) {
+                .copy, .move => |p| try c.slot(p),
+                .constant => return error.GapArrayConstant,
+            };
+            if (src.t != dest.t) return error.InvalidArrayAssignment;
+            if (shape_info.size != 0) try transfer(c, base, arr.elem, n, .{ .copy = try src.address(c) });
+        },
+        else => return error.GapArrayValue,
+    }
+}
+
+const Source = union(enum) { fill: V, copy: V };
+fn transfer(c: *C, dest: V, elem: ty.Ty, n: u64, source: Source) !void {
+    const b = c.b;
+    const size = try places.width(c.ts, elem);
+    const bytes = try b.constU64(n * size);
+    const step = try b.constU64(size);
+    const z = try b.constU64(0);
+    const head = try b.createBlock();
+    const exit = try b.createBlock();
+    const reverse = if (source == .copy) try b.cmp(.cmp_ult, source.copy, dest) else ssa.NONE;
+    const var_id: u32 = @intCast(c.body.locals.len * lower.stride);
+    try b.writeVar(var_id, b.current_block, z);
+    try b.jump(head);
+    b.switchToBlock(head);
+    const i = try b.readVar(var_id, head);
+    const next = try b.add(i, step);
+    const offset = if (reverse == ssa.NONE) i else try b.select(.u64, reverse, try b.sub(bytes, next), i);
+    const v = switch (source) {
+        .fill => |value| value,
+        .copy => |base| try (try places.Home.init(c.ts, elem, try b.add(base, offset), 0)).load(b),
+    };
+    try (try places.Home.init(c.ts, elem, try b.add(dest, offset), 0)).store(b, v);
+    try b.writeVar(var_id, head, next);
+    try b.branch(try b.cmp(.cmp_ult, next, bytes), head, exit);
+    b.switchToBlock(exit);
+}
+
+test "rust.code array aggregate repeat indexed mutation and copy" {
+    const native = @import("native_test.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const global = try a.create(ty.Global);
+    try global.init(a);
+    defer global.deinit();
+    const ts: ty.Types = .{ .global = global };
+    const len = try ts.make(.{ .ct_int = .{ .ty = .usize, .w0 = 2, .w1 = 0, .w2 = 0, .w3 = 0 } });
+    for ([_]ty.Prim{ .u8, .u16, .u32, .u64, .f32, .f64 }) |prim| {
+        const elem = ty.Ty.prim(prim);
+        const arr = try ts.make(.{ .array = .{ .elem = elem, .len = len } });
+        var body = try native.parse(a, "2 u64 u64 u64 bool usize u64 u64; 3 lt 1 2; 4 cast 3; 5 copy 1; 5 copy 2; 6 copy 5; 0 copy 6; ret");
+        const locals = try a.dupe(g.LocalInfo, body.locals);
+        body.locals = locals;
+        for (locals[0..3]) |*l| l.ty = elem;
+        locals[5].ty = arr;
+        locals[6].ty = arr;
+        const statements = try a.dupe(g.Statement, body.statements);
+        body.statements = statements;
+        body.projections = &.{ .{ .constant_index = .{ .min_len = 2, .offset = 1, .from_end = true } }, .{ .index = @fromBackingInt(4) } };
+        statements[2].assign.value = .{ .repeat = .{ .value = .{ .copy = .of(@fromBackingInt(1)) }, .len = len } };
+        statements[3].assign.place.path.len = 1;
+        statements[5].assign.value.use.copy.path = .{ .start = 1, .len = 1 };
+        try native.runCases(ts, &body, false);
+        body.operands = &.{ .{ .copy = .of(@fromBackingInt(2)) }, .{ .copy = .of(@fromBackingInt(1)) } };
+        statements[2].assign.value = .{ .aggregate = .{ .kind = .{ .array = elem }, .fields = .{ .len = 2 } } };
+        statements[3].assign.value.use.copy.local = @fromBackingInt(1);
+        try native.runCases(ts, &body, false);
+    }
+}

@@ -8,7 +8,7 @@ const layout = @import("mod.zig");
 const Layout = layout.Layout;
 const Metadata = @FieldType(Layout, "metadata");
 
-fn length(types: ty.Types, term: ty.Const) !u64 {
+pub fn length(types: ty.Types, term: ty.Const) !u64 {
     if (types.tag(term) != .ct_int) return error.GapArrayLength;
     const n = types.get(term).ct_int;
     if (n.w2 != 0 or n.w3 != 0) return error.ArrayLengthOverflow;
