@@ -219,7 +219,6 @@ pub const Gap = error{
     GapLateIntegerOperator,
     GapLayoutDepth,
     GapLayoutQuery,
-    GapLegacyTailDrop,
     GapLetChain,
     GapLinearCapture,
     GapLinearDiscriminant,

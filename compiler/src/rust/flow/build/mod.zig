@@ -49,8 +49,10 @@ const Builder = struct {
     operands: List(g.Operand) = .empty,
     targets: List(g.Target) = .empty,
     active: List(g.Local) = .empty,
-    /// Jumps out of a scope: how much was live, and how much stays so.
-    exits: List(struct { live: usize, mark: usize }) = .empty,
+    /// Block tails being lowered whose temporaries outlive locals with a destructor: where the tail begins.
+    tails: List(usize) = .empty,
+    /// Jumps out of such a tail. Which temporaries outlive the locals is known only at its end, so `hole` is filled last.
+    exits: List(struct { live: []g.Local, mark: usize, hole: g.Block, after: g.Block, origin: O }) = .empty,
     current: g.Block = .entry,
     first: u32 = 0,
     depth: u32 = 0,
@@ -170,28 +172,48 @@ const Builder = struct {
             try s.emit(.{ .storage_dead = s.active.items[i] }, o);
         }
     }
-    fn leave(s: *Builder, mark: usize, o: O) !void {
-        try s.exits.append(s.a, .{ .live = s.active.items.len, .mark = mark });
-        try s.deaths(mark, o);
+    /// Jumps to `to`, and ends on the way what is live above `mark`.
+    fn leave(s: *Builder, mark: usize, to: g.Terminator, o: O) !void {
+        const pending = for (s.tails.items) |tail| {
+            if (mark < tail and s.active.items.len > tail) break true;
+        } else false;
+        if (!pending) {
+            try s.deaths(mark, o);
+            return s.finish(to, o);
+        }
+        const hole = try s.block();
+        const after = try s.block();
+        try s.exits.append(s.a, .{ .live = try s.a.dupe(g.Local, s.active.items), .mark = mark, .hole = hole, .after = after, .origin = o });
+        s.finish(.{ .goto = hole }, o);
+        s.start(after);
+        s.finish(to, o);
+    }
+    fn fill(s: *Builder) !void {
+        for (s.exits.items) |x| {
+            s.start(x.hole);
+            s.active.items.len = 0;
+            for (x.live) |l| try s.activate(l, x.origin);
+            try s.deaths(x.mark, x.origin);
+            s.finish(.{ .goto = x.after }, x.origin);
+        }
     }
     /// Ends the locals of a block, `mark..tail`, below the temporaries of its
-    /// tail, which live on. An unwind out of the tail also ends the locals first.
+    /// tail, which live on. An unwind or a jump out of the tail also ends the locals first.
     fn outlive(s: *Builder, mark: usize, tail: usize, jumps: usize, o: O) !void {
         const all = try s.a.dupe(g.Local, s.active.items[mark..]);
         const locals = all[0 .. tail - mark];
         const temps = all[locals.len..];
         const entries = try s.a.alloc(?g.Block, temps.len);
-        var first: ?usize = null;
-        for (temps, entries, 0..) |l, *entry, i| {
-            entry.* = if (s.drops(l)) s.cleanup.items[@backingInt(l)] else null;
-            if (entry.* != null and first == null) first = i;
+        for (temps, entries) |l, *entry| entry.* = if (s.drops(l)) s.cleanup.items[@backingInt(l)] else null;
+        for (s.exits.items[jumps..]) |x| {
+            if (x.mark >= tail) continue;
+            var kept: usize = 0;
+            while (kept < temps.len and tail + kept < x.live.len and x.live[tail + kept] == temps[kept]) kept += 1;
+            std.mem.rotate(g.Local, x.live[mark .. tail + kept], locals.len);
         }
-        const ordered = first != null and for (locals) |l| {
+        const ordered = for (locals) |l| {
             if (s.drops(l)) break true;
         } else false;
-        if (ordered) for (s.exits.items[jumps..]) |x| {
-            if (x.mark < tail and x.live > tail + first.?) return error.GapLegacyTailDrop;
-        };
         s.active.items.len = mark;
         for (temps) |l| try s.activate(l, o);
         const kept = s.active.items.len;
@@ -566,8 +588,13 @@ const Builder = struct {
                 };
                 const tail = s.active.items.len;
                 const jumps = s.exits.items.len;
-                try s.optional(v.tail, d, o);
                 const legacy = s.edition != .rust2024 and s.edition != .blaze;
+                const waits = legacy and for (s.active.items[mark..]) |l| {
+                    if (s.drops(l)) break true;
+                } else false;
+                if (waits) try s.tails.append(s.a, tail);
+                try s.optional(v.tail, d, o);
+                if (waits) s.tails.items.len -= 1;
                 if (!legacy or s.active.items.len == tail) {
                     try s.end(mark, o);
                 } else {
@@ -594,20 +621,17 @@ const Builder = struct {
             .break_ => |v| {
                 const l = s.labels[@backingInt(v.label)] orelse return error.InvalidBreak;
                 try s.optional(v.value, l.dest, o);
-                try s.leave(l.mark, o);
-                s.finish(.{ .goto = l.exit }, o);
+                try s.leave(l.mark, .{ .goto = l.exit }, o);
                 s.start(try s.block());
             },
             .continue_ => |v| {
                 const l = s.labels[@backingInt(v)] orelse return error.InvalidContinue;
-                try s.leave(l.mark, o);
-                s.finish(.{ .goto = l.head orelse return error.InvalidContinue }, o);
+                try s.leave(l.mark, .{ .goto = l.head orelse return error.InvalidContinue }, o);
                 s.start(try s.block());
             },
             .return_ => |v| {
                 try s.optional(v, .of(.ret), o);
-                try s.leave(0, o);
-                s.finish(.return_, o);
+                try s.leave(0, .return_, o);
                 s.start(try s.block());
             },
             .closure => try closures.emit(s, t, d, o),
@@ -692,5 +716,6 @@ pub fn inner(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, outp
     try s.into(h.value, .of(.ret));
     try s.end(0, o);
     s.finish(.return_, o);
+    try s.fill();
     return .{ .phase = .built, .owner = h.owner, .args = @intCast(h.params.len + offset + facts.captured.len + @intFromBool(s.context != null)), .locals = s.locals.items, .blocks = s.blocks.items, .statements = s.statements.items, .statement_origins = s.origins.items, .projections = s.projections.items, .operands = s.operands.items, .targets = s.targets.items, .promoted = try s.promotions.finish(&s), .asms = &.{}, .annotations = s.annotations.types.items };
 }

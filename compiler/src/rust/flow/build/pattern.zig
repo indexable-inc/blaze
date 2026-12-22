@@ -611,12 +611,12 @@ pub fn conditional(s: anytype, e: hir.Expr, d: g.Place) anyerror!void {
     try condition(s, v.cond, yes, no, if (legacy) &keep else null, 0);
     s.start(yes);
     try s.into(v.then, d);
+    // Earlier editions keep what the scrutinee made in the enclosing statement.
     try s.end(keep, o);
-    try s.deaths(mark, o);
     s.finish(.{ .goto = join }, o);
     s.start(no);
     try s.optional(v.else_, d, o);
-    try s.end(mark, o);
+    try s.end(keep, o);
     s.finish(.{ .goto = join }, o);
     s.start(join);
 }
