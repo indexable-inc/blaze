@@ -36,6 +36,7 @@ pub fn find(queue: anytype, key: T) anyerror!bool {
             const owner = q.parent(f.def) orelse return error.MissingMethodOwner;
             const lang = q.langOf(owner) orelse return false;
             if (lang == .clone) return clone(queue, key);
+            if (lang == .fn_ptr_trait) return address(queue, key);
             const kind: ty.ClosureKind = switch (lang) {
                 .@"fn" => .fn_,
                 .fn_mut => .fn_mut,
@@ -134,6 +135,26 @@ fn constructor(queue: anytype, key: T) !void {
     } } } });
     try b.end(.return_);
     try b.finish(queue, key, n);
+}
+
+/// The methods of the function pointer trait that have no body: a pointer to code as an address, and back.
+fn address(queue: anytype, key: T) !bool {
+    const q = queue.q;
+    const ts = queue.ts;
+    const f = ts.get(key).fn_def;
+    if (q.node(f.def) != .item_fn or q.node(f.def).item_fn.body != .none) return false;
+    const types = ts.items(ts.get(try queue.concrete((try q.signature(f.def)).sig, f.args)).sig.tys);
+    if (types.len != 2) return error.InvalidCallArguments;
+    const from = types[0].term();
+    const to = types[1].term();
+    if ((ts.tag(from) == .fn_ptr) == (ts.tag(to) == .fn_ptr)) return error.InvalidCallArguments;
+    var b = try start(queue, key);
+    const out = try b.local(to);
+    const value = try b.local(from);
+    try b.statements.append(b.a, .{ .assign = .{ .place = .of(out), .value = .{ .cast = .{ .kind = .transmute, .ty = to, .value = .{ .move = .of(value) } } } } });
+    try b.end(.return_);
+    try b.finish(queue, key, 1);
+    return true;
 }
 
 /// `clone` of a type whose impl the language supplies. A tuple or closure clones its fields.
@@ -250,6 +271,7 @@ test "rust.code clone of tuples, closures and functions" {
         \\#[lang="clone"] trait Dup:Sized {fn clone(&self)->Self; fn clone_from(&mut self,o:&Self){*self=o.clone()}}
         \\impl Dup for i32{fn clone(&self)->i32{*self}} impl Duplicable for i32{}
         \\struct N(i32); impl Dup for N{fn clone(&self)->N{N(self.0+1)}}
+        \\#[lang="fn_ptr_trait"] trait Pointer:Duplicable {fn code(self)->Address; unsafe fn back(p:Address)->Self;} struct Address(*const u8); impl Dup for Address{fn clone(&self)->Address{*self}} impl Duplicable for Address{}
         \\fn twice<T:Dup>(x:&T)->T{let y=x.clone(); y.clone()}
         \\fn g()->i32{37}
         \\
@@ -265,6 +287,7 @@ test "rust.code clone of tuples, closures and functions" {
         "let n=33i32; let c=move|x:i32|n+x; twice(&c)(4)",
         "let p:fn()->i32=g; twice(&p)()",
         "twice(&g)()",
+        "let p:fn()->i32=g; let a=p.code(); if a.0 as usize==p as usize {let q:fn()->i32=unsafe{Pointer::back(a)}; q()} else {0}",
         "twice(&()); let mut t=(N(1),0i32); t.clone_from(&(N(35),1)); t.0.0+t.1",
     }) |case| dispatch.expectSource(try std.mem.concat(arena.allocator(), u8, &.{ prelude, "fn f()->i32{", case, "} " }), 37) catch |err| {
         std.debug.print("clone case {t}: {s}\n", .{ err, case });
