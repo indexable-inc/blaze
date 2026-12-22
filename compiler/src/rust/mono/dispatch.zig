@@ -1,5 +1,6 @@
 const abi = @import("../code/abi.zig");
 const std = @import("std");
+const IdMap = @import("../map.zig").Map;
 const rust = @import("../mod.zig");
 const T = rust.ty.Term;
 const Worker = rust.session.Database.Worker;
@@ -7,18 +8,37 @@ const Solver = rust.types.solve.Solver(*Worker);
 const intrinsics = @import("intrinsics.zig");
 const Symbol = struct { name: rust.ids.Symbol, internal: bool };
 
+const has = @import("../items/data.zig").hasAttribute;
+
+/// `#[track_caller]`, on the function or on the trait method it implements.
+pub fn tracked(q: *Worker, d: Def) !bool {
+    if (has(q, d, "track_caller")) return true;
+    const owner = q.parent(d) orelse return false;
+    if (q.kind(d) != .assoc_fn or q.kind(owner) != .impl) return false;
+    const implemented = (try q.impl(owner)).trait orelse return false;
+    for ((try q.trait(implemented.def)).items) |item| {
+        if (q.kind(item) == .assoc_fn and q.name(item) == q.name(d)) return has(q, item, "track_caller");
+    }
+    return false;
+}
+
+/// Where a function reports its caller when it is called through a pointer: its own first token after the attributes.
+pub fn definitionSite(q: *Worker, d: Def) rust.code.constants.Site {
+    const place = q.db.crates[d.crate].row(d).place;
+    return .{ .crate = d.crate, .origin = .{ .place = place, .token = q.src(d, place).tree.token(place.node) } };
+}
+
 pub const Dispatch = struct {
     vtables: @import("../code/virtual.zig").Registry = .{},
-    resolved: std.AutoHashMapUnmanaged(T, T) = .empty,
+    resolved: IdMap(T, T) = .empty,
 
     intrinsics: @import("../code/intrinsics.zig").Table = .empty,
-    rules: std.AutoHashMapUnmanaged(Def, ?intrinsics.Rule) = .empty,
-    providers: std.AutoHashMapUnmanaged(Symbol, Def) = .empty,
+    rules: IdMap(Def, ?intrinsics.Rule) = .empty,
+    providers: IdMap(Symbol, Def) = .empty,
     indexed: bool = false,
 
     fn internal(self: *Dispatch, queue: anytype, key: T) anyerror!T {
         const q = queue.q;
-        const has = @import("../items/data.zig").hasAttribute;
         const f = queue.ts.get(key).fn_def;
         if (q.kind(f.def) != .fn_ or q.node(f.def) != .item_fn or q.node(f.def).item_fn.body != .none) return key;
         const owner = q.parent(f.def) orelse return key;
@@ -73,8 +93,15 @@ pub const Dispatch = struct {
 
     pub fn intrinsic(self: *Dispatch, queue: anytype, key: T) !bool {
         const found = try self.rule(queue, .{ .constant = .{ .ty = key, .value = .zero_sized } }) orelse return false;
+        if (found == .symbol) return false;
         if (try intrinsics.machine(queue.ts, found, key)) |op| try self.intrinsics.put(queue.a, key, op);
         return true;
+    }
+
+    /// The C library function that implements this item.
+    pub fn symbol(self: *Dispatch, d: Def) ?[]const u8 {
+        const found = (self.rules.get(d) orelse return null) orelse return null;
+        return if (found == .symbol) found.symbol else null;
     }
 
     pub fn resolve(self: *Dispatch, queue: anytype, key: T) !T {
@@ -93,6 +120,7 @@ pub const Dispatch = struct {
         }
         var infer = rust.types.infer.Table.init(queue.scratch, ts);
         defer infer.deinit();
+        infer.erased = true;
         var solver = Solver.init(queue.q, &infer, &queue.solve_cache, T.no_args);
         const selected = try rust.types.select.resolveInstance(&solver, f.def, f.args);
         const args = try queue.concrete(selected.args, T.no_args);
@@ -107,6 +135,7 @@ pub const Dispatch = struct {
         const ts = queue.ts;
         var infer = rust.types.infer.Table.init(queue.scratch, ts);
         defer infer.deinit();
+        infer.erased = true;
         var solver = Solver.init(queue.q, &infer, &queue.solve_cache, T.no_args);
         const slots = try rust.types.select.vtable(&solver, object);
         defer queue.scratch.free(slots);
@@ -119,8 +148,8 @@ pub const Dispatch = struct {
             const method = slot.method;
             const args = try queue.concrete(method.args, T.no_args);
             key.* = try ts.make(.{ .fn_def = .{ .def = method.def, .args = args } });
-            const signature = try queue.concrete((try queue.q.signature(method.def)).sig, args);
-            try registry.methods.put(queue.a, key.*, .{ .interface = object, .index = @intCast(i), .signature = signature });
+            const signature = try queue.represent((try queue.q.signature(method.def)).sig, args);
+            try registry.methods.put(queue.a, key.*, .{ .interface = object, .index = @intCast(i), .signature = signature, .location = has(queue.q, method.def, "track_caller") });
         }
         try registry.interfaces.put(queue.a, object, keys);
         return keys;
@@ -149,6 +178,7 @@ pub const Dispatch = struct {
             const item = try ts.make(.{ .fn_def = .{ .def = f.def, .args = try ts.list(args) } });
             entry.* = try self.resolve(queue, item);
             try queue.demand(entry.*, depth + 1);
+            if (!self.vtables.methods.get(key).?.location) try queue.addressed(entry.*, depth + 1);
         }
         const module = &queue.out.module;
         try module.functions.resize(queue.a, queue.jobs.items.len);
@@ -167,11 +197,17 @@ pub fn assertions(queue: anytype, b: rust.graph.Body, depth: u32) !?*Assertions 
         const hook = switch (message) {
             .bounds => queue.q.lang(.panic_bounds_check),
             .misaligned => queue.q.lang(.panic_misaligned_pointer_dereference),
-            .div_by_zero, .rem_by_zero, .overflow, .overflow_neg => return error.GapArithmeticPanic,
-            .invalid_enum, .null_pointer => return error.GapInvalidValuePanic,
+            .null_pointer => queue.q.lang(.panic_null_pointer_dereference),
+            .div_by_zero => queue.q.lang(.panic_const_div_by_zero),
+            .rem_by_zero => queue.q.lang(.panic_const_rem_by_zero),
+            .overflow_neg => queue.q.lang(.panic_const_neg_overflow),
+            .overflow => |op| switch (op) {
+                inline .add, .sub, .mul, .div, .rem, .shl, .shr => |known| queue.q.lang(@field(@import("../items/query.zig").LangItem, "panic_const_" ++ @tagName(known) ++ "_overflow")),
+                .bit_xor, .bit_and, .bit_or, .eq, .lt, .le, .ne, .ge, .gt, .cmp, .offset => return error.InvalidOverflowCheck,
+            },
+            .invalid_enum => return error.GapInvalidValuePanic,
             .resumed_after_return, .resumed_after_drop, .resumed_after_panic => return error.GapResumePanic,
         } orelse return error.GapPanicRuntime;
-        if (@import("../items/data.zig").hasAttribute(queue.q, hook, "track_caller")) return error.GapCallerLocation;
         const ts = queue.ts;
         var key = try ts.make(.{ .fn_def = .{ .def = hook, .args = T.no_args } });
         try queue.demand(key, depth + (if (message == .bounds) @as(u32, 2) else 1));
@@ -182,7 +218,7 @@ pub fn assertions(queue: anytype, b: rust.graph.Body, depth: u32) !?*Assertions 
             key = try ts.make(.{ .fn_def = .{ .def = id, .args = T.no_args } });
             if (!queue.ids.contains(key)) {
                 const n = std.math.cast(u32, queue.jobs.items.len) orelse return error.TooManyInstances;
-                try queue.ids.put(queue.a, key, .{ .id = n, .signature = target.signature });
+                try queue.ids.put(queue.a, key, .{ .id = n, .signature = target.signature, .location = target.location });
                 try queue.jobs.append(queue.a, .{ .key = key, .depth = depth + 1, .bounds = target.id, .c = false });
                 queue.out.chain = @max(queue.out.chain, depth + 1);
             }
@@ -196,11 +232,13 @@ pub fn assertions(queue: anytype, b: rust.graph.Body, depth: u32) !?*Assertions 
     return result;
 }
 
-pub fn bounds(a: std.mem.Allocator, target: ssa.FnId) !ssa.Function {
-    var b = try ssa.SsaBuilder.init(a, "", &.{ .u64, .u64 }, .void);
+pub fn bounds(a: std.mem.Allocator, target: ssa.FnId, location: bool) !ssa.Function {
+    const n = 2 + @as(usize, @intFromBool(location));
+    var b = try ssa.SsaBuilder.init(a, "", (&[_]ssa.IrType{ .u64, .u64, .u64 })[0..n], .void);
     defer b.deinit();
     b.switchToBlock(try b.createBlock());
-    _ = try b.call(target, .void, &.{ try b.param(1), try b.param(0) });
+    const words = [_]ssa.ValueId{ try b.param(1), try b.param(0), if (location) try b.param(2) else ssa.NONE };
+    _ = try b.call(target, .void, words[0..n]);
     try b.trap();
     return b.finish();
 }
@@ -238,7 +276,8 @@ pub fn reachable(a: std.mem.Allocator, b: rust.graph.Body) ![]bool {
         inline .assert, .drop => |c| try v.add(c.target),
         .unreachable_, .return_, .tail_call => {},
         .asm_ => return error.GapAssembly,
-        .yield, .false_edge, .false_unwind, .unwind_resume, .unwind_terminate => return error.InvalidLoweredTerminator,
+        .unwind_terminate => {},
+        .yield, .false_edge, .false_unwind, .unwind_resume => return error.InvalidLoweredTerminator,
     };
     return live;
 }
@@ -250,14 +289,14 @@ const g = rust.graph;
 const Child = struct { body: g.Body, signature: T };
 
 pub const Family = struct {
-    items: std.AutoHashMapUnmanaged(T, Child) = .empty,
-    positions: std.AutoHashMapUnmanaged(T, []const u32) = .empty,
-    envs: std.AutoHashMapUnmanaged(T, T) = .empty,
+    items: IdMap(T, Child) = .empty,
+    positions: IdMap(T, []const u32) = .empty,
+    envs: IdMap(T, T) = .empty,
 
     pub fn add(self: *Family, queue: anytype, typed: *const rust.typed.Typed, children: []const g.Body) !void {
         const ts = queue.ts;
         const a = queue.a;
-        var captures: std.AutoHashMapUnmanaged(rust.ids.Def, []const rust.typed.Capture) = .empty;
+        var captures: IdMap(rust.ids.Def, []const rust.typed.Capture) = .empty;
         defer captures.deinit(a);
         for (typed.closures) |info| try captures.put(a, info.def, info.captures);
         for (children) |child| {
@@ -271,13 +310,13 @@ pub const Family = struct {
             const fields = captures.get(child.owner) orelse return error.GapClosureInfo;
             const env = switch (fields.len) {
                 0 => T.unit,
-                1 => fields[0].ty,
+                1 => try queue.represent(fields[0].ty, T.no_args),
                 else => blk: {
                     const types = try a.alloc(T, fields.len);
                     const layouts = try queue.scratch.alloc(rust.layout.Layout, fields.len);
                     defer queue.scratch.free(layouts);
                     for (fields, types, layouts) |field, *t, *layout| {
-                        t.* = try queue.concrete(field.ty, T.no_args);
+                        t.* = try queue.represent(field.ty, T.no_args);
                         layout.* = try queue.layout.get(t.*);
                     }
                     const record = try ts.make(.{ .adt = .{ .def = child.owner, .args = closure.closure.args } });
@@ -308,8 +347,8 @@ pub const Family = struct {
             };
             try self.envs.put(a, closure_ty, env);
             const parts = try a.alloc(rust.ty.Arg, child.args + 1);
-            for (parts[0..child.args], child.locals[1..][0..child.args]) |*arg, local| arg.* = .of(.ty, try self.physical(ts, local.ty));
-            parts[child.args] = .of(.ty, try self.physical(ts, child.locals[0].ty));
+            for (parts[0..child.args], child.locals[1..][0..child.args]) |*arg, local| arg.* = .of(.ty, try queue.represent(try self.physical(ts, local.ty), T.no_args));
+            parts[child.args] = .of(.ty, try queue.represent(try self.physical(ts, child.locals[0].ty), T.no_args));
             const sig = try ts.make(.{ .sig = .{ .tys = try ts.list(parts), .flags = .{}, .abi = .empty } });
             // A scoring lane drops the parent's arena before visiting the child.
             var body = child;
@@ -390,7 +429,7 @@ const Def = rust.ids.Def;
 const Item = @FieldType(@FieldType(g.Constant, "value"), "item");
 
 pub const Promotions = struct {
-    ids: std.AutoHashMapUnmanaged(Item, Def) = .empty,
+    ids: IdMap(Item, Def) = .empty,
 
     pub fn put(self: *Promotions, q: anytype, body: g.Body, ref: T, item: Item, args: T) anyerror!Def {
         var key = item;
@@ -405,7 +444,7 @@ pub const Promotions = struct {
         if (init != .assign or ret != .assign or ret.assign.value != .ref or ret.assign.place.local != .ret or ret.assign.place.path.len != 0) return error.GapPromotionBody;
         const borrow = ret.assign.value.ref;
         if (borrow.kind != .shared or borrow.place.path.len != 0 or @backingInt(borrow.place.local) != 1 or !std.meta.eql(borrow.place, init.assign.place)) return error.GapPromotionBody;
-        const ty = try q.concrete(b.locals[1].ty, args);
+        const ty = try q.represent(b.locals[1].ty, args);
         if (q.ts.tag(ref) != .ref or q.ts.get(ref).ref.ty != ty) return error.InvalidPromotion;
         const info = try q.layout.get(ty);
         if (info.metadata != .none or info.size > std.math.maxInt(u32)) return error.GapPromotionLayout;
@@ -461,30 +500,36 @@ pub fn thunk(a: std.mem.Allocator, ts: rust.ty.Types, signature: rust.ty.Sig, sy
     const sig = ts.get(signature).sig;
     if (sig.abi == .empty or sig.abi != opts.c_abi) return error.GapAbi;
     if (sig.flags.variadic) return error.GapForeignVariadic;
-    if (opts.target != .apple_arm64) return error.GapForeignTarget;
     const types = ts.items(sig.tys);
     if (types.len == 0) return error.InvalidSignature;
     for (types) |arg| if (arg.sort != .ty) return error.InvalidSignature;
     const result = types[types.len - 1].term();
     var plan = try abi.Plan.init(ts, result, true, opts);
-    if (plan.indirect or plan.output.isPair()) return error.GapForeignReturn;
-    for (types[0 .. types.len - 1]) |param| {
-        try plan.add(ts, param.term());
-        // An incoming argument area belongs to the caller's frame.
-        if (plan.cursor.bytes != 0) return error.GapForeignStack;
-    }
+    for (types[0 .. types.len - 1]) |param| try plan.add(ts, param.term());
     const physical = plan.signature();
     var b = try ssa.SsaBuilder.init(a, "", physical.params, physical.result);
     defer b.deinit();
     b.switchToBlock(try b.createBlock());
+    // Both sides follow one convention, so every register passes through unread.
     var args: [ssa.MAX_PARAMS]ssa.ValueId = undefined;
-    for (physical.params, 0..) |_, i| args[i] = try b.param(@intCast(i));
+    const pair = physical.result.isPair();
+    if (pair) args[0] = try b.stackAlloc(16, 16);
+    const forwarded = args[@intFromBool(pair)..][0..physical.params.len];
+    for (forwarded, 0..) |*arg, i| arg.* = try b.param(@intCast(i));
+    // The callee owns its argument area, so it gets a copy and not the caller's.
+    if (plan.bytes() != 0) {
+        const size = std.mem.alignForward(u32, plan.bytes(), 8);
+        const in = try b.argumentArea(.incoming, size);
+        const out = try b.argumentArea(.outgoing, size);
+        var at: u32 = 0;
+        while (at < size) : (at += 8) try b.store64(out, try b.load64(in, at), at);
+    }
     const address = try b.externAddr(symbol);
-    const value = try b.invoke(.{ .indirect = address }, physical, args[0..physical.params.len]);
+    const value = try b.invoke(.{ .indirect = address }, physical, args[0 .. forwarded.len + @intFromBool(pair)]);
     if (result == rust.ty.Ty.never) {
         try b.trap();
     } else {
-        try b.ret(if (physical.result == .void) null else value);
+        try b.ret(if (physical.result == .void) null else if (pair) args[0] else value);
     }
     return b.finish();
 }
@@ -596,64 +641,25 @@ test "rust.code a framework import reaches the library its block names" {
         try t.expectEqual(65001, run());
     }
 }
-// Code emits symbolic addresses as pool offsets. Classify them before
-// native caching so writable addresses always carry a global relocation.
-pub const Globals = struct {
-    const Init = struct { offset: u32, size: u32, bits: u64 };
-    entries: std.AutoArrayHashMapUnmanaged(u32, Init) = .empty,
-    end: u32 = 0,
 
-    pub fn bind(self: *Globals, queue: anytype, d: Def, depth: u32) anyerror!void {
-        const has = @import("../items/data.zig").hasAttribute;
-        if (has(queue.q, d, "thread_local")) return error.GapThreadLocal;
-        if (has(queue.q, d, "linkage")) return error.GapLinkage;
-        const node = queue.q.node(d);
-        if (node != .item_static or node.item_static.value == .none) return error.GapForeignStatic;
-        const writable = node.item_static.flags.is_mut;
-        if (writable and queue.program != null) return error.MutableStaticInConstant;
-        if (queue.pool.statics.contains(d)) return;
-        errdefer if (queue.out.constant == Def.none) {
-            queue.out.constant = d;
-        };
-        if (depth >= 128) return error.ConstantDepth;
-        const body = try queue.graph(d, T.no_args);
-        const bits = try queue.scalar(body, T.no_args, depth + 1);
-        const int = try rust.code.Integer.of(queue.ts, body.locals[0].ty);
-        const size: u32 = @max(1, int.bits / 8);
-        var bytes: [16]u8 = undefined;
-        std.mem.writeInt(u128, &bytes, bits, .little);
-        try queue.pool.immutable(d, bytes[0..size], size);
-        if (writable) {
-            const start = std.mem.alignForward(u64, self.end, size);
-            if (start + size > std.math.maxInt(u32)) return error.GlobalsTooLarge;
-            self.end = @intCast(start + size);
-            try self.entries.put(queue.a, queue.pool.statics.get(d).?.offset, .{ .offset = @intCast(start), .size = size, .bits = @truncate(bits) });
-        }
-    }
-
-    pub fn relocate(self: *const Globals, f: *ssa.Function) void {
-        if (self.end == 0) return;
-        for (f.insts.items(.op), f.insts.items(.lhs), f.insts.items(.rhs)) |*op, *lhs, *rhs| {
-            if (op.* != .str_ptr) continue;
-            const entry = self.entries.get(lhs.*) orelse continue;
-            op.* = .global_addr;
-            lhs.* = entry.offset;
-            rhs.* = ssa.NONE;
-        }
-    }
-
-    pub fn initialize(self: *const Globals, b: *ssa.SsaBuilder) !void {
-        for (self.entries.values()) |v| {
-            if (v.bits == 0) continue;
-            const ptr = try b.globalAddr(v.offset);
-            const val = try b.constU64(v.bits);
-            switch (v.size) {
-                1 => try b.store8(ptr, val, 0),
-                2 => try b.store16(ptr, val, 0),
-                4 => try b.store32(ptr, val, 0),
-                8 => try b.store64(ptr, val, 0),
-                else => return error.InvalidGlobalWidth,
-            }
-        }
-    }
-};
+/// Puts a static's initial bytes in module data.
+pub fn bind(queue: anytype, d: Def, depth: u32) anyerror!void {
+    if (has(queue.q, d, "thread_local")) return error.GapThreadLocal;
+    if (has(queue.q, d, "linkage")) return error.GapLinkage;
+    const node = queue.q.node(d);
+    if (node != .item_static or node.item_static.value == .none) return error.GapForeignStatic;
+    const writable = node.item_static.flags.is_mut;
+    if (writable and queue.program != null) return error.MutableStaticInConstant;
+    if (queue.pool.statics.contains(d)) return;
+    errdefer if (queue.out.constant == Def.none) {
+        queue.out.constant = d;
+    };
+    if (depth >= 128) return error.ConstantDepth;
+    const body = try queue.graph(d, T.no_args);
+    const bits = try queue.scalar(body, T.no_args, depth + 1);
+    const int = try rust.code.Integer.of(queue.ts, body.locals[0].ty);
+    const size: u32 = @max(1, int.bits / 8);
+    var bytes: [16]u8 = undefined;
+    std.mem.writeInt(u128, &bytes, bits, .little);
+    if (writable) try queue.pool.mutable(d, bytes[0..size], size) else try queue.pool.immutable(d, bytes[0..size], size);
+}

@@ -1,4 +1,5 @@
 const std = @import("std");
+const IdMap = @import("../map.zig").Map;
 const hir = @import("../body/hir.zig");
 const typed = @import("../body/typed.zig");
 const ty = @import("../types/ty.zig");
@@ -9,8 +10,10 @@ pub const build = @import("build/mod.zig").build;
 pub const validate = @import("validate.zig").validate;
 pub const Destructors = @import("build/facts.zig").Destructors;
 pub const Fault = @import("fault.zig").Fault;
+const safe = @import("../ext/safe/mod.zig");
 /// Answers of the trait solver. One thread keeps it for all of its bodies.
 pub const Cache = @import("../types/mod.zig").solve.Cache;
+const Paid = @import("check/constrain.zig").Paid;
 pub const Result = union(enum) { body: g.Body, fault: Fault };
 
 pub fn run(a: std.mem.Allocator, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, output: ty.Ty, edition: ids.Edition, overflow: bool) !Result {
@@ -20,11 +23,30 @@ pub fn run(a: std.mem.Allocator, ts: ty.Types, h: *const hir.Body, t: *const typ
 pub fn runWithItems(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: *const hir.Body, t: *const typed.Typed, output: ty.Ty, edition: ids.Edition, overflow: bool) !Result {
     return family(a, ts, q, cache, h, t, output, edition, overflow, null);
 }
-pub fn family(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: *const hir.Body, t: *const typed.Typed, declared: ty.Ty, edition: ids.Edition, overflow: bool, children: ?*std.ArrayList(g.Body)) !Result {
+pub fn family(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: *const hir.Body, t: *const typed.Typed, declared: ty.Ty, edition: ids.Edition, checks: bool, children: ?*std.ArrayList(g.Body)) !Result {
     if (t.faults.len != 0) return error.GapFaultedBody;
-    if (t.outlives.len != 0) return error.GapOutlives;
-    if (t.closures.len != 0 and t.closures[0].def == h.owner) return @import("build/future.zig").family(a, ts, q, cache, h, t, declared, edition, overflow, children);
-    const output = if (t.opaque_defs.len == 0) declared else blk: {
+    var paid: Paid = .empty;
+    const out = try members(a, ts, q, cache, h, t, declared, edition, checks, children, if (t.outlives.len == 0) null else &paid);
+    if (out == .fault) return out;
+    for (t.outlives) |o| {
+        if (paid.contains(.{ .def = o.def, .predicate = o.predicate, .args = o.args })) continue;
+        // An instance of a body can leave projections that the constraints resolve.
+        const types = @import("../types/mod.zig");
+        var table = types.infer.Table.init(a, ts);
+        table.erased = true;
+        var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, cache, .no_args);
+        var args = o.args;
+        const status = (try solver.normalize(&args)).status;
+        if (status != .yes or !paid.contains(.{ .def = o.def, .predicate = o.predicate, .args = args })) return error.GapOutlives;
+    }
+    return out;
+}
+fn members(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: *const hir.Body, t: *const typed.Typed, declared: ty.Ty, edition: ids.Edition, checks: bool, children: ?*std.ArrayList(g.Body), paid: ?*Paid) !Result {
+    const overflow = checks or safe.proves(q, h.owner, edition);
+    if (t.closures.len != 0 and t.closures[0].def == h.owner) return @import("build/future.zig").family(a, ts, q, cache, h, t, declared, edition, overflow, children, paid);
+    // A signature can still name its own binder here.
+    const erased = try @import("../types/mod.zig").fold.erase(ts, declared);
+    const output = if (t.opaque_defs.len == 0) erased else blk: {
         var walk: Reveal = .{ .a = a, .ts = ts };
         for (t.opaque_defs) |def| {
             const entry = try walk.defs.getOrPut(a, def.def);
@@ -33,9 +55,14 @@ pub fn family(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: 
         }
         break :blk try walk.visit(declared);
     };
-    const facts = try @import("build/facts.zig").collect(a, ts, q, cache, h, t, output);
+    var facts = try @import("build/facts.zig").collect(a, ts, q, cache, h, t, output);
+    facts.paid = paid;
     const b = try @import("build/mod.zig").withFacts(a, ts, h, t, output, edition, overflow, facts);
-    const parent = try finish(a, ts, &b, q, facts);
+    const proved = switch (try safe.guard(a, ts, q, h.owner, edition, &b)) {
+        .fault => |f| return .{ .fault = f },
+        .body => |x| x,
+    };
+    const parent = try finish(a, ts, &proved, q, facts);
     if (parent == .fault or t.closures.len == 0) return parent;
     for (h.exprs, 0..) |node, i| if (node == .closure) {
         if (ts.tag(t.expr_ty[i]) == .coroutine) {
@@ -43,7 +70,11 @@ pub fn family(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *Cache, h: 
             continue;
         }
         const child = try @import("build/closure.zig").child(a, ts, h, t, i, edition, overflow, facts);
-        const out = try finish(a, ts, &child, q, facts);
+        const inner = switch (try safe.guard(a, ts, q, h.owner, edition, &child)) {
+            .fault => |f| return .{ .fault = f },
+            .body => |x| x,
+        };
+        const out = try finish(a, ts, &inner, q, facts);
         if (out == .fault) return out;
         if (children) |list| try list.append(a, out.body);
     };
@@ -90,14 +121,24 @@ pub fn finish(a: std.mem.Allocator, ts: ty.Types, built: *const g.Body, q: anyty
         if (index >= c.args.len) return error.GapFormatSignature;
         try calls.put(a, i, .{ .argument = b.operands[c.args.start + index] });
     };
-    const proof = if (comptime @TypeOf(q) != @TypeOf(null)) try @import("check/loans.zig").prove(a, ts, q, b) else .conflict;
-    if (proof != .accepted) {
+    const proof: @import("check/loans.zig").Proof = if (comptime @TypeOf(q) != @TypeOf(null))
+        try @import("check/loans.zig").prove(a, ts, q, facts.cache orelse return error.MissingSolverCache, b, facts.args, facts.context != null or facts.generator, facts.paid)
+    else
+        .{ .loans = .conflict };
+    if (proof.loans != .accepted) {
         if (try @import("check/borrow.zig").check(a, b, ts, @TypeOf(q) != @TypeOf(null), calls, facts.formats.elem, facts.pin)) |f| return .{ .fault = f };
-        if (proof == .stored) return error.GapCallStoresLoan;
     }
-    if (comptime @TypeOf(q) != @TypeOf(null)) {
-        if (try regions.check(a, ts, q, b, calls)) |f| return .{ .fault = f };
-    }
+    if (comptime @TypeOf(q) != @TypeOf(null)) if (proof.lifetimes != .held or proof.loans == .stored) {
+        if (proof.fault) |f| if (proof.lifetimes == .broken or proof.loans == .stored) return .{ .fault = f };
+        if (proof.loans == .stored) return error.GapCallStoresLoan;
+        if (proof.lifetimes == .broken) return error.GapRegionConstraint;
+        // Exact for a returned reference and for annotations.
+        const found = regions.check(a, ts, q, b, calls) catch |err| {
+            return .{ .fault = proof.fault orelse return err };
+        };
+        if (found) |f| return .{ .fault = f };
+        if (ts.tag(b.locals[0].ty) != .ref) return if (proof.fault) |f| .{ .fault = f } else error.GapRegionConstraint;
+    };
     if (comptime @TypeOf(q) == @TypeOf(null)) {
         if (b.annotations.len != 0) return error.GapRegionSignature;
     }
@@ -123,8 +164,8 @@ test {
 const Reveal = struct {
     a: std.mem.Allocator,
     ts: ty.Types,
-    defs: std.AutoHashMapUnmanaged(ids.Def, ty.Ty) = .empty,
-    cache: std.AutoHashMapUnmanaged(ty.Ty, ty.Ty) = .empty,
+    defs: IdMap(ids.Def, ty.Ty) = .empty,
+    cache: IdMap(ty.Ty, ty.Ty) = .empty,
     depth: usize = 0,
 
     pub fn visit(w: *Reveal, t: ty.Ty) anyerror!ty.Ty {

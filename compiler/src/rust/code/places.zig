@@ -32,14 +32,11 @@ pub fn pointee(ts: ty.Types, t: ty.Ty) !ty.Ty {
 
 pub fn thinWith(ts: ty.Types, t: ty.Ty, table: ?*const records_api.Table) !void {
     if (ts.tag(t) == .fn_ptr) return;
-    const elem = try pointee(ts, t);
-    switch (ts.tag(elem)) {
-        .prim => if (elem == ty.Ty.prim(.str)) return error.GapMetadata,
-        .array, .ptr, .ref, .fn_ptr, .fn_def => {},
-        .tuple => if (elem != ty.Ty.unit and !values.registerTuple(ts, elem) and (try records_api.lookup(table, elem)).info.metadata != .none) return error.GapMetadata,
-        .adt => if ((try records_api.lookup(table, elem)).info.metadata != .none) return error.GapMetadata,
-        else => return error.GapMetadata,
-    }
+    _ = try pointee(ts, t);
+    return switch (try slices.meta(ts, table, t)) {
+        .none, .foreign => {},
+        .length, .vtable => error.GapMetadata,
+    };
 }
 
 pub fn width(ts: ty.Types, t: ty.Ty, table: ?*const records_api.Table) !u8 {
@@ -111,7 +108,7 @@ pub const Slot = struct {
             .deref => {
                 if (s.index != null or s.trim != null) return error.GapNestedDeref;
                 const at = p.path.start + @as(u32, @intCast(i));
-                if (slices.fat(c.ts, s.t)) {
+                if (slices.fat(c.ts, c.records, s.t)) {
                     if (s.projected()) {
                         if (s.indirect == null) s.indirect = .{ .root = s.t, .path = .{ .start = at, .len = 0 }, .before = s.derefs };
                         const start = s.indirect.?.path.start;
@@ -129,7 +126,8 @@ pub const Slot = struct {
                 if (s.index != null) return error.GapIndexedField;
                 if (s.projected() or try values.inMemory(c.ts, c.records, s.t)) {
                     const off = try fieldOffset(c, s.t, s.variant, field);
-                    if (s.indirect == null) s.indirect = .{ .root = s.t, .path = .{ .start = p.path.start + @as(u32, @intCast(i)), .len = 0 }, .before = s.derefs };
+                    // The path a later deref replays includes the downcast that names the variant.
+                    if (s.indirect == null) s.indirect = .{ .root = s.t, .path = .{ .start = p.path.start + @as(u32, @intCast(i)) - @intFromBool(s.variant != null), .len = 0 }, .before = s.derefs };
                     s.offset = std.math.add(u32, s.offset orelse 0, off) catch return error.FieldOffsetOverflow;
                     s.t = field.ty;
                     s.variant = null;
@@ -271,11 +269,9 @@ fn fieldOffset(c: *C, t: ty.Ty, variant: ?u32, field: @FieldType(g.Projection, "
     if (c.ts.tag(t) != .adt and c.ts.tag(t) != .tuple) return error.GapProjection;
     const record = try records_api.lookup(c.records, t);
     const off = if (record.enumeration) |e| blk: {
-        _ = try e.field(variant, field);
-        break :blk e.offset();
+        break :blk try e.fieldOffset(variant, field);
     } else blk: {
-        if (field.index >= record.fields.len or record.fields[field.index] != field.ty) return error.InvalidField;
-        break :blk record.info.offsets[field.index];
+        break :blk try record.offset(field);
     };
     return std.math.cast(u32, off) orelse error.FieldOffsetOverflow;
 }
@@ -322,7 +318,7 @@ fn reservePlace(c: *C, a: std.mem.Allocator, p: g.Place) !void {
     if (c.ts.tag(t) == .fn_def or t == ty.Ty.unit) {
         // Even a zero-sized borrow requires a non-null address.
         homes[id].base = try c.b.stackAlloc(1, 1);
-    } else if (lower.wide(t) or slices.fat(c.ts, t)) {
+    } else if (lower.wide(t) or slices.fat(c.ts, c.records, t)) {
         const base = try c.b.stackAlloc(16, if (lower.wide(t)) 16 else 8);
         homes[id] = .{ .base = base, .size = 8 };
         homes[id + 1] = .{ .base = base, .size = 8, .offset = 8 };
@@ -335,12 +331,10 @@ fn reservePlace(c: *C, a: std.mem.Allocator, p: g.Place) !void {
         if (info.enumeration) |e| {
             const base = try values.reserve(c, e.info);
             homes[id] = e.wordHome(base, 0);
-            // The reserved byte lets a value without bytes keep its register protocol.
-            if (e.info.size == 0) homes[id].size = 1;
             if (e.words() == 2) homes[id + 1] = e.wordHome(base, 1);
             return;
         }
-        const rec = try records_api.pair(c.ts, c.records, t, false);
+        const rec = try records_api.pair(c.ts, c.records, t);
         const base = try c.b.stackAlloc(@intCast(rec.info.size), rec.info.alignment);
         for (0..rec.fields.len) |i| homes[id + i] = try records_api.fieldHome(c, rec, base, i);
     } else if (c.ts.tag(t) == .tuple) {
@@ -384,10 +378,10 @@ pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
                 const map = c.instances orelse return error.GapInstance;
                 const instance = map.get(src) orelse return error.GapInstance;
                 if (c.ts.get(dest.t).fn_ptr.sig != instance.signature) return error.CallSignatureMismatch;
-                break :blk try c.b.fnPtr(instance.id);
+                break :blk try c.b.fnPtr(try instance.pointer());
             }
             if (x.kind != .ptr_to_ptr and x.kind != .fn_ptr_to_ptr and x.kind != .unsafe_fn) return error.GapPointerCast;
-            if (x.kind == .ptr_to_ptr and slices.fat(c.ts, src)) break :blk (try (try slices.source(c, x.value)).readPair(c)).lo;
+            if (x.kind == .ptr_to_ptr and slices.fat(c.ts, c.records, src)) break :blk (try (try slices.source(c, x.value)).readPair(c)).lo;
             try thinWith(c.ts, src, c.records);
             break :blk try c.operand(x.value);
         },

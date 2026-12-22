@@ -8,6 +8,7 @@ const paths = @import("paths.zig");
 const patterns = @import("patterns.zig");
 const stmts = @import("stmts.zig");
 const types = @import("types.zig");
+const hazard = @import("../ext/safe/hazard.zig");
 
 pub fn atom(p: *P, restricted: bool) E!t.Index {
     const at = p.at();
@@ -47,7 +48,7 @@ pub fn atom(p: *P, restricted: bool) E!t.Index {
         },
         .kw_unsafe => {
             _ = p.bump();
-            return stmts.block(p, .unsafe_, .none);
+            return stmts.granted(p, try hazard.grant(p) orelse .all);
         },
         .kw_const, .kw_async, .kw_gen, .kw_move, .kw_static, .pipe, .pipe_pipe => return closureOrBlock(p, restricted),
         else => {
@@ -74,7 +75,8 @@ fn optionalLabel(p: *P) t.OptToken {
 }
 
 fn optionalValue(p: *P, restricted: bool) E!t.Index {
-    return if (expr.starts(p, restricted)) expr.rhs(p, restricted, 0) else .none;
+    const omitted = p.tag() == .dot and p.tokens.editionAt(p.pos) == .blaze;
+    return if (omitted or expr.starts(p, restricted)) expr.rhs(p, restricted, 0) else .none;
 }
 
 fn ifExpr(p: *P) E!t.Index {
@@ -113,7 +115,7 @@ fn matchExpr(p: *P) E!t.Index {
     return p.add(at, .{ .expr_attrs = .{ .attrs = inner, .value = node } });
 }
 
-fn loop(p: *P) E!t.Index {
+pub fn loop(p: *P) E!t.Index {
     const at = p.at();
     const label = optionalLabel(p);
     if (label != .none) {
@@ -129,13 +131,15 @@ fn loop(p: *P) E!t.Index {
         const body = try stmts.block(p, .plain, .none);
         return p.add(at, .{ .expr_while = .{ .label = label, .cond = cond, .body = body } });
     }
+    const unrolled = p.word("inline");
+    if (unrolled) _ = p.bump();
     _ = try p.expect(.kw_for);
-    const is_await = p.eat(.kw_await);
+    const is_await = !unrolled and p.eat(.kw_await);
     const pat = try patterns.pat(p);
     _ = try p.expect(.kw_in);
     const iter = try expr.condition(p);
     const body = try stmts.block(p, .plain, .none);
-    return p.add(at, .{ .expr_for = .{ .label = label, .pat = pat, .iter = iter, .body = body, .is_await = if (is_await) .yes else .no } });
+    return p.add(at, .{ .expr_for = .{ .label = label, .pat = pat, .iter = iter, .body = body, .kind = if (unrolled) .@"inline" else if (is_await) .await else .plain } });
 }
 
 fn closureOrBlock(p: *P, restricted: bool) E!t.Index {

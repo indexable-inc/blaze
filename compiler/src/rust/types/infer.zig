@@ -1,5 +1,6 @@
 //! Local terms allocated after a snapshot cannot escape a rollback.
 const std = @import("std");
+const IdMap = @import("../map.zig").Map;
 const ty = @import("ty.zig");
 const fold = @import("fold.zig");
 const Term = ty.Term;
@@ -21,11 +22,18 @@ pub const Table = struct {
     obligations: std.ArrayList(@import("relate.zig").Deferred) = .empty,
     bounds: @import("solve/bounds.zig").Cache = .{},
     owed: std.ArrayList(@import("outlives.zig").Owed) = .empty,
-    closures: std.AutoHashMapUnmanaged(@import("../ids.zig").Def, @import("../items/query.zig").Callable) = .empty,
+    closures: IdMap(@import("../ids.zig").Def, @import("../items/query.zig").Callable) = .empty,
+    loops: @import("../ext/comptime/members.zig").Loops = .{},
+    /// The terms compared here lost their regions, as in a body. A declared
+    /// `'static` then compares as erased, and whoever relies on it owes it.
+    erased: bool = false,
     universe: u32 = 0,
     rows: std.MultiArrayList(Row) = .empty,
     log: std.ArrayList(Undo) = .empty,
     level: usize = 0,
+    /// Every variable whose row changed for good, oldest first. A reader keeps
+    /// its own position, so nested bodies that share the table miss nothing.
+    journal: std.ArrayList(u32) = .empty,
 
     pub fn init(a: std.mem.Allocator, ts: ty.Types) Table {
         return .{ .a = a, .ts = ts };
@@ -36,8 +44,10 @@ pub const Table = struct {
         self.bounds.deinit(self.a);
         self.owed.deinit(self.a);
         self.closures.deinit(self.a);
+        self.loops.items.deinit(self.a);
         self.rows.deinit(self.a);
         self.log.deinit(self.a);
+        self.journal.deinit(self.a);
         self.* = undefined;
     }
 
@@ -73,7 +83,10 @@ pub const Table = struct {
     pub fn commit(self: *Table, s: Snapshot) void {
         std.debug.assert(self.level == s.level);
         self.level -= 1;
-        if (self.level == 0) self.log.clearRetainingCapacity();
+        if (self.level != 0) return;
+        // `write` reserved the room.
+        for (self.log.items) |u| self.journal.appendAssumeCapacity(u.id);
+        self.log.clearRetainingCapacity();
     }
 
     pub fn enter(self: *Table) Error!u32 {
@@ -96,13 +109,14 @@ pub const Table = struct {
     }
 
     fn write(self: *Table, id: u32, row: Row) Error!void {
-        if (self.level != 0) try self.log.append(self.a, .{ .id = id, .old = self.rows.get(id) });
+        try self.journal.ensureUnusedCapacity(self.a, self.log.items.len + 1);
+        if (self.level != 0) try self.log.append(self.a, .{ .id = id, .old = self.rows.get(id) }) else self.journal.appendAssumeCapacity(id);
         self.rows.set(id, row);
     }
 
     // Rank bounds the walk even across rollbacks. Path compression
     // would require undo entries for ordinary reads in probes.
-    fn root(self: *const Table, t: Term) ?u32 {
+    pub fn root(self: *const Table, t: Term) ?u32 {
         if (!t.isLocal()) return null;
         var id = switch (self.ts.get(t)) {
             inline .infer, .re_infer, .ct_infer => |v| v.id,
@@ -213,7 +227,7 @@ const Walk = struct {
     keys: [8]Term = undefined,
     values: [8]Term = undefined,
     used: usize = 0,
-    memo: std.AutoHashMapUnmanaged(Term, Term) = .empty,
+    memo: IdMap(Term, Term) = .empty,
 
     pub fn visit(self: *Walk, t: Term) Error!Term {
         const tab = self.table;
@@ -288,7 +302,9 @@ test "rust.types inference nested probes, numeric constraints and universes" {
     for ([_]Term{ x, y, int, float }) |v| try t.expectEqual(v, tab.shallow(v));
     const signed24 = try ts.make(.{ .arbitrary_int = .{ .value = .{ .bits = 24, .signed = true } } });
     try t.expectError(error.TypeMismatch, tab.bind(float, signed24));
+    try t.expectEqual(0, tab.journal.items.len);
     try tab.bind(int, signed24);
+    try t.expectEqualSlices(u32, &.{tab.root(int).?}, tab.journal.items);
     try t.expectEqual(signed24, try tab.resolve(int));
 
     const region = try tab.fresh(.region, .general);

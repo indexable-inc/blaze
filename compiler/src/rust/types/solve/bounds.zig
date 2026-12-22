@@ -1,5 +1,6 @@
 //! Evidence provided by the caller, associated items and existential types.
 const std = @import("std");
+const IdMap = @import("../../map.zig").Map;
 const ty = @import("../ty.zig");
 const fold = @import("../fold.zig");
 const relate = @import("../relate.zig");
@@ -27,7 +28,7 @@ fn addObject(s: anytype, set: *Set, t: Term) anyerror!void {
 const Def = @import("../../ids.zig").Def;
 const A = std.mem.Allocator;
 pub const Cache = struct {
-    entries: std.AutoHashMapUnmanaged(Term, Index) = .empty,
+    entries: IdMap(Term, Index) = .empty,
     builds: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {},
     pub fn deinit(c: *Cache, a: A) void {
         var it = c.entries.valueIterator();
@@ -47,7 +48,7 @@ fn key(k: ty.Kind) ?Def {
 // Environment lists, aliases and objects have distinct interned ids.
 const Index = struct {
     const Row = struct { pred: Term, next: ?u32 };
-    heads: std.AutoHashMapUnmanaged(Def, u32) = .empty,
+    heads: IdMap(Def, u32) = .empty,
     rows: std.ArrayList(Row) = .empty,
 
     fn deinit(idx: *Index, a: A) void {
@@ -69,7 +70,7 @@ const Index = struct {
         const stable = !source.isLocal();
         while (i < set.count()) : (i += 1) {
             if (i == 1024) return error.BoundOverflow;
-            const p = set.keys()[i];
+            const p = try s.asCompared(set.keys()[i]);
             const k = s.ts.get(p);
             const def = key(k) orelse continue;
             const head = try idx.heads.getOrPut(a, def);
@@ -89,7 +90,7 @@ const Index = struct {
 
 // Keep both binders closed until a matching goal is probed. Parent
 // regions follow the supertrait's own regions in the combined binder.
-fn implied(ts: ty.Types, parent: @FieldType(ty.Kind, "is_trait"), sup: Term) !Term {
+pub fn implied(ts: ty.Types, parent: @FieldType(ty.Kind, "is_trait"), sup: Term) !Term {
     if (parent.regions == 0) return fold.subst(ts, sup, parent.args);
     var k = ts.get(sup);
     switch (k) {
@@ -170,6 +171,31 @@ fn lookup(s: anytype, g: Term, t: Term, env: Term) anyerror!?Result {
     return root.yes;
 }
 
+/// A declared bound can name an alias that another bound defines:
+/// `T: IntoIterator<Item = u8>` makes `T::IntoIter::Item` a u8.
+fn written(s: anytype, t: Term) anyerror!Term {
+    if (!s.ts.flags(t).has_alias) return t;
+    var value = t;
+    const r = s.normalize(&value) catch |err| switch (err) {
+        error.UnevaluatedConstant => return t,
+        else => return err,
+    };
+    return if (r.status == .yes) value else t;
+}
+
+fn arguments(s: anytype, goal: Term, candidate: Term) anyerror!bool {
+    if (goal == candidate) return true;
+    if (!s.ts.flags(candidate).has_alias) return relate.eq(s.table, goal, candidate);
+    const own = s.ts.items(candidate)[0].term();
+    if (!s.ts.flags(own).has_alias) {
+        const snap = s.table.snapshot();
+        defer s.table.rollback(snap);
+        if (!try relate.eq(s.table, s.ts.items(goal)[0].term(), own)) return false;
+    }
+    if (!s.ts.flags(goal).has_infer and try relate.eq(s.table, goal, candidate)) return true;
+    return relate.eq(s.table, goal, try written(s, candidate));
+}
+
 fn matches(s: anytype, g: Term, candidate: Term) anyerror!bool {
     if (g == candidate) return true;
     const c = s.ts.get(candidate);
@@ -177,11 +203,14 @@ fn matches(s: anytype, g: Term, candidate: Term) anyerror!bool {
         .is_trait => |p| {
             if (c != .is_trait or c.is_trait.trait != p.trait or c.is_trait.polarity != p.polarity) return false;
             if (p.constness != .not and c.is_trait.constness != .const_ and p.constness != c.is_trait.constness) return false;
-            return relate.eq(s.table, p.args, c.is_trait.args);
+            return arguments(s, p.args, c.is_trait.args);
         },
         .is_projection => |p| {
             if (c != .is_projection or c.is_projection.def != p.def) return false;
-            return relate.eq(s.table, g, candidate);
+            const x = c.is_projection;
+            if (p.regions != x.regions or p.term.sort != x.term.sort or !try arguments(s, p.args, x.args)) return false;
+            if (try s.table.resolve(p.term.term()) == x.term.term()) return true;
+            return relate.eq(s.table, p.term.term(), try written(s, x.term.term()));
         },
         else => return error.InvalidBoundGoal,
     }

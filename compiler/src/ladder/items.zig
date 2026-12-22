@@ -303,6 +303,10 @@ const Cluster = struct {
         if (x.faults != y.faults) return x.faults > y.faults;
         return std.mem.lessThan(u8, x.key, y.key);
     }
+    // Most roots fail the code rung for several reasons, so rank its causes by instances.
+    fn instances(_: void, x: Cluster, y: Cluster) bool {
+        return if (x.faults != y.faults) x.faults > y.faults else before({}, x, y);
+    }
 };
 
 pub fn summarize(a: A, packages: []const ladder.Package, results: []ladder.Result, elapsed: u64, workers: usize, stage: ladder.Stage, planned: bool, corpus: bool, exceeded: bool, top: usize, failures: bool, w: *Io.Writer) !u8 {
@@ -341,7 +345,7 @@ pub fn summarize(a: A, packages: []const ladder.Package, results: []ladder.Resul
             if (r.counts.count() == 1) e.value_ptr.sole += 1;
         }
     }
-    std.mem.sortUnstable(Cluster, clusters.values(), {}, Cluster.before);
+    if (stage == .code) std.mem.sortUnstable(Cluster, clusters.values(), {}, Cluster.instances) else std.mem.sortUnstable(Cluster, clusters.values(), {}, Cluster.before);
     if (stage == .code) try sum.code.print(passed, results.len, w) else if (stage == .bodies) try sum.bodies.print(w, elapsed, workers) else if (stage == .flow) try sum.flow.print(w, elapsed, workers) else {
         if (queries) try w.print("items: {d}/{d} crates complete, {d}/{d} known definitions answered, {d} crates measured\n", .{ passed, results.len, sum.resolved, sum.total, measured }) else try w.print("names: {d}/{d} crates fully expanded and resolved, {d}/{d} paths resolved in {d} measured crates (Apple silicon, {s})\n", .{ passed, results.len, sum.resolved, sum.total, measured, if (planned) "planned features" else "explicit packages" });
         try w.print("wall {d:.2} ms on {d} workers, {d} bytes", .{ @as(f64, @floatFromInt(elapsed)) / 1e6, workers, sum.bytes });
@@ -366,6 +370,13 @@ pub fn summarize(a: A, packages: []const ladder.Package, results: []ladder.Resul
     }
     for (clusters.values()[0..@min(top, clusters.count())]) |c| try w.print("{d} sole, {d} crates, {d} {s}: {s}\n    {s}\n", .{ c.sole, c.crates, c.faults, if (stage == .bodies or stage == .flow) "failures" else "faults", c.key, c.example });
     if (stage == .bodies or stage == .flow) for (results) |*r| try r.bodies.examples(w);
+    if (stage == .bodies and failures) {
+        try w.writeAll("every failing body: definition, reason, place, types\n");
+        for (results) |*r| {
+            std.mem.sortUnstable([]const u8, r.bodies.every.items, {}, @import("mod.zig").textLess);
+            for (r.bodies.every.items) |line| try w.print("{s}\n", .{line});
+        }
+    }
     if (stage == .code and failures) for (results) |*r| {
         for (r.code.examples.items) |line| try w.print("{s}\n", .{line});
     };

@@ -1,5 +1,6 @@
 //! Scratch and results share a body arena. Only the interners survive its reset.
 const std = @import("std");
+const IdMap = @import("../../map.zig").Map;
 const ids = @import("../../ids.zig");
 const types = @import("../../types/mod.zig");
 const ty = @import("../../types/ty.zig");
@@ -8,6 +9,7 @@ const t = @import("../typed.zig");
 const calls = @import("calls.zig");
 const ops = @import("ops.zig");
 const pattern = @import("pattern.zig").pattern;
+const comptime_check = @import("../../ext/comptime/check.zig");
 const A = std.mem.Allocator;
 const T = ty.Term;
 const E = h.Expr;
@@ -27,6 +29,7 @@ pub fn checkCached(a: A, ts: ty.Types, q: anytype, b: *const h.Body, edition: id
     var c = try initContext(a, ts, q, b, edition, cache);
     c.run() catch |err| {
         if (err != error.Reported or c.failure == null) return err;
+        comptime_check.blame(&c);
     };
     if (c.failure) |f| return rejected(a, f);
     return columns(&c);
@@ -35,13 +38,15 @@ pub fn checkCached(a: A, ts: ty.Types, q: anytype, b: *const h.Body, edition: id
 fn initContext(a: A, ts: ty.Types, q: anytype, b: *const h.Body, edition: ids.Edition, cache: *types.solve.Cache) !Context(@TypeOf(q)) {
     const n = b.exprs.len;
     const m = b.pats.len;
+    var table: types.infer.Table = .init(a, ts);
+    table.erased = true;
     return .{
         .a = a,
         .ts = ts,
         .q = q,
         .b = b,
         .edition = edition,
-        .table = .init(a, ts),
+        .table = table,
         .cache = cache,
         .expr_ty = try fill(a, T, n, .err),
         .pat_ty = try fill(a, T, m, .err),
@@ -101,7 +106,7 @@ fn rejected(a: A, f: t.Fault) !t.Typed {
 pub fn Context(comptime Q: type) type {
     return struct {
         const C = @This();
-        indexed: std.AutoHashMapUnmanaged(ids.Def, void) = .empty,
+        indexed: IdMap(ids.Def, void) = .empty,
         field_index: FieldMap = .empty,
         a: A,
         ts: ty.Types,
@@ -111,9 +116,10 @@ pub fn Context(comptime Q: type) type {
         table: types.infer.Table,
         cache: *types.solve.Cache,
         env: ?T = null,
-        scope: ?std.AutoHashMapUnmanaged(ids.Def, void) = null,
-        method_goals: std.AutoHashMapUnmanaged(T, bool) = .empty,
-        method_names: std.AutoHashMapUnmanaged(ids.Symbol, []const ids.Def) = .empty,
+        /// Traits in scope, by the list that names give the function or a block.
+        scope: IdMap([*]const ids.Def, IdMap(ids.Def, void)) = .empty,
+        method_goals: IdMap(T, bool) = .empty,
+        method_names: IdMap(struct { scope: ?[*]const ids.Def, name: ids.Symbol }, []const ids.Def) = .empty,
         expr_ty: []T,
         pat_ty: []T,
         local_ty: []T,
@@ -125,7 +131,10 @@ pub fn Context(comptime Q: type) type {
         adjust_at: []u32,
         changes: std.ArrayList(struct { expr: E, adjustment: t.Adjust }) = .empty,
         annotations: std.ArrayList(t.Typed.Annotation) = .empty,
+        /// Goals since the last `calls.solve`; undecided ones move to `waits`.
         pending: std.ArrayList(calls.Goal) = .empty,
+        waits: calls.Waits = .{},
+        operators: std.ArrayList(@import("operator.zig").Use) = .empty,
         defaults: std.ArrayList(T) = .empty,
         diverging: std.ArrayList(T) = .empty,
         loops: std.ArrayList(struct { label: E, ty: T, used: bool = false }) = .empty,
@@ -136,7 +145,7 @@ pub fn Context(comptime Q: type) type {
         nested: std.ArrayList(*C) = .empty,
         nesting: u8 = 0,
         const_context: bool = false,
-        castable: std.AutoHashMapUnmanaged(ids.Def, void) = .empty,
+        castable: IdMap(ids.Def, void) = .empty,
         hidden: std.ArrayList(t.Opaque) = .empty,
         lambda: @import("closure.zig").State = .{},
         depth: u32 = 0,
@@ -209,6 +218,7 @@ pub fn Context(comptime Q: type) type {
             child.const_context = true;
             child.output = expected orelse try c.fresh(.general);
             child.table = c.table;
+            child.waits.seen = c.table.journal.items.len;
             defer c.table = child.table;
             errdefer if (child.failure) |f| {
                 c.failure = f;
@@ -238,6 +248,7 @@ pub fn Context(comptime Q: type) type {
                 const p = c.q.row(child.b.owner).place;
                 try c.q.expectConst(child.b.owner, p.node, try child.finish(child.output));
             }
+            try @import("operator.zig").decide(c);
             // Keep the origin columns cold until a variable escapes writeback.
             inline for (.{ c.expr_ty, c.pat_ty, c.local_ty, c.ty_nodes }, 0..) |col, column| for (col, 0..) |*v, i| {
                 v.* = c.finish(v.*) catch |err| {
@@ -275,6 +286,7 @@ pub fn Context(comptime Q: type) type {
                 for (@constCast(cl.captures)) |*cap| cap.ty = try c.finish(cap.ty);
             }
             try ops.validate(c);
+            try comptime_check.contained(c);
         }
         pub fn written(c: *C, id: h.TyNode, on: @FieldType(t.Typed.Annotation, "on")) !T {
             const i = @backingInt(id);
@@ -313,7 +325,9 @@ pub fn Context(comptime Q: type) type {
                 } else null,
                 else => expected,
             };
-            const value = try c.infer(e, hint);
+            var value = c.table.shallow(try c.infer(e, hint));
+            // A declared type, such as a constant's, can name a projection.
+            if (c.ts.tag(value) == .alias) value = try calls.known(c, value);
             c.expr_ty[@backingInt(e)] = value;
             return value;
         }
@@ -336,7 +350,7 @@ pub fn Context(comptime Q: type) type {
                     return v;
                 },
                 .struct_ => |x| return record(c, e, x, expected),
-                .path => |p| return calls.path(c, e, p),
+                .path => |p| return if (p.base == .expected) omitted.value(c, e, p.rest, expected) else calls.path(c, e, p),
                 .call => |x| return calls.call(c, e, x, expected),
                 .method => |x| return calls.method(c, e, x, expected),
                 .cast => |x| {
@@ -435,6 +449,7 @@ pub fn Context(comptime Q: type) type {
                     }
                     return error.UnknownLoop;
                 },
+                .inline_for => |x| return comptime_check.loop(c, e, x),
                 .continue_ => return .never,
                 .return_ => |x| {
                     if (c.nesting != 0 and c.lambda.scope == null) return error.ReturnFromConst;
@@ -451,7 +466,7 @@ pub fn Context(comptime Q: type) type {
 }
 
 const FieldKey = struct { owner: ids.Def, name: ids.Symbol };
-const FieldMap = std.AutoHashMapUnmanaged(FieldKey, u32);
+const FieldMap = IdMap(FieldKey, u32);
 
 pub fn fields(c: anytype, d: ids.Def) ![]const ids.Def {
     const adt = try c.q.adt(d);
@@ -495,6 +510,8 @@ pub fn project(c: anytype, e: E, v: T, name: ids.Symbol) !?T {
     return try fieldType(c, fs[i], adt.args);
 }
 
+const omitted = @import("../../ext/safe/expected.zig");
+
 fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anyerror!T {
     if (comptime !@hasDecl(@TypeOf(c.q.*), "name")) return error.RecordFacts;
     const path = x.path;
@@ -513,6 +530,10 @@ fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anye
         },
         .lang => |item| switch (item) {
             inline else => |l| c.q.lang(l) orelse return error.MissingLangItem,
+        },
+        .expected => blk: {
+            fixed = try omitted.adt(c, c.b.expr_origins[@backingInt(e)], path.rest, expected);
+            break :blk c.ts.get(fixed.?).adt.def;
         },
         else => return error.RecordQualification,
     };
@@ -556,7 +577,10 @@ fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anye
     }
     switch (x.base) {
         .none => if (adt.kind != .union_ and x.fields.len != fs.len) return c.fault(e, .missing_field, result, .err),
-        .rest => return error.DefaultFields,
+        .rest => {
+            if (adt.kind != .struct_) return error.VariantDefaultFields;
+            for (fs, seen) |f, explicit| if (!explicit and try omitted.default(c.q, f) == null) return c.fault(e, .missing_field, result, .err);
+        },
         .value => |base| {
             const original = try c.expr(base, null);
             const k = c.ts.get(original);

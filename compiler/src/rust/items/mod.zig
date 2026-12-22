@@ -1,4 +1,5 @@
 const std = @import("std");
+const IdMap = @import("../map.zig").Map;
 const ids = @import("../ids.zig");
 const defs = @import("../names/defs.zig");
 const tree = @import("../syntax/tree.zig");
@@ -23,9 +24,9 @@ pub fn Database(comptime Names: type) type {
         offsets: []usize,
         memo: cache.Table,
         expected: []std.atomic.Value(u32),
-        places: std.AutoHashMapUnmanaged(struct { crate: u32, place: defs.Place }, Def) = .empty,
+        places: IdMap(struct { crate: u32, place: defs.Place }, Def) = .empty,
         langs: std.EnumArray(query.LangItem, ?Def) = .initFill(null),
-        reverse: std.AutoHashMapUnmanaged(Def, query.LangItem) = .empty,
+        reverse: IdMap(Def, query.LangItem) = .empty,
         index: idx.Index = .{},
         indexed: bool = false,
         /// Off in a program without linear types, which then pays nothing for them.
@@ -95,6 +96,7 @@ pub fn Database(comptime Names: type) type {
             stack: std.ArrayList(cache.Step) = .empty,
             expansion: ?struct { owner: Def, depth: usize, buffer: ids.Buffer } = null,
             projection: ?*const @import("paths.zig").Projection = null,
+            evaluator: ?*@import("../mono/mod.zig").Queue = null,
             holding: @import("../ext/effects/holding.zig").Holding = .{},
 
             pub fn fail(q: *Q, d: Def, reason: []const u8) Error {
@@ -147,7 +149,7 @@ pub fn Database(comptime Names: type) type {
             pub fn impl(q: *Q, d: Def) Error!*const query.Impl {
                 return (try cache.ask(q, d, .impl, query.Impl, @import("data.zig").impl));
             }
-            pub fn row(q: *Q, d: Def) defs.Row {
+            pub inline fn row(q: *Q, d: Def) defs.Row {
                 return q.db.crates[d.crate].row(d);
             }
             pub fn kind(q: *Q, d: Def) defs.Kind {
@@ -253,6 +255,7 @@ pub fn Database(comptime Names: type) type {
                     .argument => {},
                 }
                 const owner = q.parent(d) orelse return q.fail(d, "anonymous constant owner");
+                if (q.kind(owner) == .field) return q.typeOf(owner);
                 if (q.kind(owner) == .variant) {
                     const adt_def = q.parent(owner) orelse return q.fail(d, "discriminant owner");
                     return .prim((try q.adt(adt_def)).repr.int orelse .isize);

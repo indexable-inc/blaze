@@ -305,7 +305,8 @@ pub const Image = struct {
         const code_off = self.code_off;
         const code_len = self.code_len;
         const bss_size = self.bss_size;
-        const has_got = self.symbols != 0;
+        // Pointers in __data need the loader's fixups even when nothing is imported.
+        const has_got = self.symbols != 0 or self.fixups_size != 0;
         const got_file_size = alignUp64(self.symbols * 8, PAGE_SIZE);
         const initialized = self.globals_len != 0;
         const data_file_size = got_file_size + alignUp64(self.globals_len, PAGE_SIZE);

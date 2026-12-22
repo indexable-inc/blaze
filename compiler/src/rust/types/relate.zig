@@ -1,6 +1,7 @@
 //! Relations commit inference only on success. Callers discharge returned
 //! outlives and normalization obligations in the surrounding environment.
 const std = @import("std");
+const IdMap = @import("../map.zig").Map;
 const ty = @import("ty.zig");
 const fold = @import("fold.zig");
 const infer = @import("infer.zig");
@@ -224,7 +225,7 @@ const Generalizer = struct {
     out: *std.ArrayList(Deferred),
     small: [8]struct { Term, Term } = undefined,
     used: usize = 0,
-    seen: std.AutoHashMapUnmanaged(Term, Term) = .empty,
+    seen: IdMap(Term, Term) = .empty,
     depth: u32 = 0,
 
     pub fn visit(self: *Generalizer, t: Term) Error!Term {

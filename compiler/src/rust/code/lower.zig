@@ -85,10 +85,12 @@ pub fn lowerWith(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body, op
     defer if (c.homes) |homes| a.free(homes);
     try places.reserve(&c, a, opts.drops);
     const entry = try calls.parameters(&c, &plan);
+    c.location = entry.location;
     if (opts.variadic_definition) try @import("intrinsics.zig").start(&c, &plan);
     if (prologue) try b.jump(1);
     for (body.blocks, 0..) |block, i| {
         if (block.cleanup) return error.GapCleanup;
+        c.site = .{ .crate = body.owner.crate, .origin = block.origin };
         if (i != 0 or prologue) b.switchToBlock(@intCast(i + c.block_base));
         for (try range(graph.Statement, body.statements, block.statements)) |s| switch (s) {
             .assign => |x| try c.assign(x.place, x.value),
@@ -111,19 +113,21 @@ pub fn lowerWith(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body, op
                 const n = if (wide(sw.ty)) try c.pair(sw.value) else Pair{ .lo = try c.operand(sw.value), .hi = ssa.NONE };
                 const mask = if (n.hi == ssa.NONE) (try Integer.of(ts, sw.ty)).mask() else std.math.maxInt(u64);
                 const targets = try range(graph.Target, body.targets, sw.targets);
+                const names: ?enums.Enum = if (sw.names == .variants) try enums.get(c.records, (try c.slot(try enums.subject(body, block, sw.value))).t) else null;
                 const fallback = if (sw.otherwise) |other| try c.blockId(other) else try c.failure();
                 for (targets, 0..) |target, j| {
                     const next = if (j + 1 == targets.len) fallback else try b.createBlock();
                     const hit = try c.blockId(target.block);
-                    const literal = try b.constU64(@as(u64, @truncate(target.value)) & mask);
-                    const match = if (n.hi == ssa.NONE) try b.cmp(.cmp_eq, n.lo, literal) else try limbs.compare(&b, .eq, n, .{ .lo = literal, .hi = try b.constU64(@truncate(target.value >> 64)) }, false);
+                    const value = if (names) |e| try e.value(target.value) else target.value;
+                    const literal = try b.constU64(@as(u64, @truncate(value)) & mask);
+                    const match = if (n.hi == ssa.NONE) try b.cmp(.cmp_eq, n.lo, literal) else try limbs.compare(&b, .eq, n, .{ .lo = literal, .hi = try b.constU64(@truncate(value >> 64)) }, false);
                     try b.branch(match, hit, next);
                     if (j + 1 < targets.len) b.switchToBlock(next);
                 }
                 if (targets.len == 0) try b.jump(fallback);
             },
-            .unwind_resume, .unwind_terminate => return error.GapUnwind,
-            .unreachable_ => try b.trap(),
+            .unwind_resume => return error.GapUnwind,
+            .unwind_terminate, .unreachable_ => try b.trap(),
             .drop => |d| try @import("dispatch.zig").emit(&c, d, opts),
             .call => |call| try calls.emit(&c, call, opts),
             .tail_call => return error.GapTailCall,
@@ -180,7 +184,16 @@ pub const Context = struct {
     scratch: std.ArrayList(V) = .empty,
     homes: ?[]places.Home = null,
     instances: ?*const calls.Instances = null,
+    /// The hidden argument of a body that is `Instance.location`.
+    location: V = ssa.NONE,
+    /// The terminator of the block being lowered.
+    site: constants.Site = undefined,
 
+    /// The location that this block's terminator reports as its caller.
+    pub fn callerLocation(c: *Context) !V {
+        if (c.location != ssa.NONE) return c.location;
+        return constants.address(c.b, try constants.located(c.pool, c.site));
+    }
     fn failure(c: *Context) !ssa.BlockId {
         if (c.trap_block == null) c.trap_block = try c.b.createBlock();
         return c.trap_block.?;
@@ -221,7 +234,7 @@ pub const Context = struct {
         return switch (op) {
             .copy, .move => |p| blk: {
                 const s = try c.slot(p);
-                if (slices.fat(c.ts, s.t)) return error.GapScalarSlice;
+                if (slices.fat(c.ts, c.records, s.t)) return error.GapScalarSlice;
                 if (floats.kind(s.t) == null and !places.pointer(c.ts, s.t)) _ = try Integer.of(c.ts, s.t);
                 break :blk s.get(c);
             },
@@ -245,6 +258,7 @@ pub const Context = struct {
     fn assign(c: *Context, p: graph.Place, r: graph.Rvalue) !void {
         const dest = try c.slot(p);
         const b = c.b;
+        if (r == .cast and (r.cast.kind == .transmute or r.cast.kind == .witness)) return values.transmute(c, dest, r.cast.value);
         if (c.ts.tag(dest.t) == .adt) return records_api.assign(c, dest, r);
         if (c.ts.tag(dest.t) == .array) return arrays.assign(c, dest, r);
         if (dest.t != ty.Ty.unit and c.ts.tag(dest.t) == .tuple and r == .use) {
@@ -253,7 +267,10 @@ pub const Context = struct {
         }
         if (dest.t != ty.Ty.unit and c.ts.tag(dest.t) == .tuple and r == .aggregate) {
             if (r.aggregate.kind != .tuple) return error.InvalidPair;
-            if (!values.registerTuple(c.ts, dest.t)) return values.aggregate(c, dest, try range(graph.Operand, c.body.operands, r.aggregate.fields));
+            if (!values.registerTuple(c.ts, c.records, dest.t)) {
+                const rec = try records_api.lookup(c.records, dest.t);
+                return values.aggregate(c, dest, try range(graph.Operand, c.body.operands, r.aggregate.fields), rec.fields, rec.info.offsets);
+            }
             const elements = c.ts.items(c.ts.get(dest.t).tuple.elems);
             if (r.aggregate.fields.len != 2) return error.InvalidPair;
             const operands = try range(graph.Operand, c.body.operands, r.aggregate.fields);
@@ -297,7 +314,7 @@ pub const Context = struct {
         if (wide(dest.t)) {
             return dest.writePair(c, try limbs.value(c, r, dest.t == ty.Ty.prim(.i128)));
         }
-        if (slices.fat(c.ts, dest.t)) return slices.assign(c, dest, r);
+        if (slices.fat(c.ts, c.records, dest.t)) return slices.assign(c, dest, r);
         if (places.pointer(c.ts, dest.t)) return places.assign(c, dest, r);
         if (try floats.value(c, dest.t, r)) |v| return dest.put(c, v);
         const t = try Integer.of(c.ts, dest.t);
@@ -331,7 +348,7 @@ pub const Context = struct {
                     .fn_def => .{},
                     .fn_ptr => layout.primitive(.usize),
                     .ref, .ptr => blk_ptr: {
-                        if (slices.fat(c.ts, item)) break :blk_ptr .{ .size = 16, .alignment = 8 };
+                        if (slices.fat(c.ts, c.records, item)) break :blk_ptr .{ .size = 16, .alignment = 8 };
                         try places.thinWith(c.ts, item, c.records);
                         break :blk_ptr layout.primitive(.usize);
                     },

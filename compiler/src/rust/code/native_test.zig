@@ -454,7 +454,7 @@ test "rust.code direct calls pass word tails and return both limbs" {
 }
 
 const Target = @import("lower.zig").calls.Target;
-const host_abi: Target = if (host.cpu.arch == .aarch64) (if (host.os.tag.isDarwin()) .apple_arm64 else .aapcs64) else if (host.os.tag == .windows) .win64 else .sysv;
+const host_abi: Target = @import("abi.zig").convention.host orelse .sysv;
 
 // The external oracle links zig cc callees into a separate test root.
 // Keep the generated C, symbol table and object out of the normal build.
@@ -611,6 +611,8 @@ test {
 
 test {
     _ = @import("intrinsics_test.zig");
+    _ = @import("convention_test.zig");
+    _ = @import("location_test.zig");
     _ = @import("atomic_test.zig");
     _ = @import("constants.zig");
     _ = @import("records.zig");

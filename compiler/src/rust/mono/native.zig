@@ -5,6 +5,7 @@ const A = std.mem.Allocator;
 const Io = std.Io;
 const S = []const u8;
 const Result = std.process.RunResult;
+const host = @import("../host/mod.zig");
 
 pub const Runner = struct {
     confined: ?*const fn (A, Io, []const S, Io.Timeout) anyerror!Result = null,
@@ -36,37 +37,90 @@ fn match(expected: Result, actual: Result) !void {
     if (!std.mem.eql(u8, expected.stderr, actual.stderr)) return error.StderrMismatch;
 }
 
-/// The caller supplies a built-in source and either a worker command or a
-/// linked fixture. No path from a package is allowed here.
+/// The caller supplies a built-in source. An empty worker command skips the
+/// JIT and compares only the linked executable. No path from a package is allowed here.
 pub fn compare(a: A, io: Io, source: S, worker_argv: []const S, image: *const @import("../../codegen/aarch64.zig").CompiledModule, entry: u32) !void {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const tmp = arena.allocator();
     const cwd = Io.Dir.cwd();
-    const windows = @import("builtin").os.tag == .windows;
-    var nonce: [16]u8 = undefined;
-    try io.randomSecure(&nonce);
-    const dir = try std.fmt.allocPrint(tmp, "{s}blaze-oracle-{s}", .{
-        if (windows) ".\\" else "/tmp/", std.fmt.bytesToHex(nonce, .lower),
-    });
-    try cwd.createDir(io, dir, if (windows) .default_dir else .fromMode(0o700));
+    const dir = try scratchDir(tmp, io);
     defer cwd.deleteTree(io, dir) catch |err| std.log.err("remove {s}: {t}", .{ dir, err });
     const src = try std.fs.path.join(tmp, &.{ dir, "fixture.rs" });
-    const exe = try std.fs.path.join(tmp, &.{ dir, if (windows) "oracle.exe" else "oracle" });
+    const exe = try std.fs.path.join(tmp, &.{ dir, if (@import("builtin").os.tag == .windows) "oracle.exe" else "oracle" });
     try cwd.writeFile(io, .{ .sub_path = src, .data = source });
-    const build = try Runner.fixture(tmp, io, &.{
-        "rustc", "+nightly-2026-11-15", "--edition=2024", "-Cpanic=abort", "-Ccodegen-units=1", "-lSystem", src, "-o", exe,
-    });
-    if (!build.term.success()) {
-        std.log.err("rustc {f}: {s}", .{ build.term, build.stderr });
-        return error.OracleCompilationFailed;
-    }
+    try rustc(tmp, io, &.{ "--edition=2024", "-lSystem", src, "-o", exe });
     const oracle = try Runner.fixture(tmp, io, &.{exe});
-    const worker = try Runner.fixture(tmp, io, worker_argv);
-    try match(oracle, worker);
+    if (worker_argv.len != 0) try match(oracle, try Runner.fixture(tmp, io, worker_argv));
     const linked = try std.fs.path.join(tmp, &.{ dir, "linked" });
     try @import("../../codegen/macho.zig").writeExecutableFile(tmp, io, linked, image, entry, "fixture");
     try match(oracle, try Runner.fixture(tmp, io, &.{linked}));
+}
+
+fn scratchDir(a: A, io: Io) !S {
+    const windows = @import("builtin").os.tag == .windows;
+    var nonce: [16]u8 = undefined;
+    try io.randomSecure(&nonce);
+    // The confined runner takes canonical paths only, and /tmp is a link on macOS.
+    const root = if (windows) ".\\" else if (@import("builtin").os.tag == .macos) "/private/tmp/" else "/tmp/";
+    const dir = try std.fmt.allocPrint(a, "{s}blaze-oracle-{s}", .{ root, std.fmt.bytesToHex(nonce, .lower) });
+    try Io.Dir.cwd().createDir(io, dir, if (windows) .default_dir else .fromMode(0o700));
+    return dir;
+}
+
+fn rustc(a: A, io: Io, args: []const S) !void {
+    const fixed = [_]S{ "rustc", "+nightly-2026-11-15", "-Cpanic=abort", "-Ccodegen-units=1" };
+    const build = try Runner.fixture(a, io, try std.mem.concat(a, S, &.{ &fixed, args }));
+    if (build.term.success()) return;
+    std.log.err("rustc {f}: {s}", .{ build.term, build.stderr });
+    return error.OracleCompilationFailed;
+}
+
+/// `unit` is a published crate without a build script or dependencies, so
+/// rustc runs none of its code. Both executables run in the host sandbox.
+/// They are never loaded into this process, which rules out the JIT.
+pub fn compareConfined(a: A, io: Io, worker: S, name: S, unit: @import("../package/mod.zig").Unit, source: S, image: *const Image, entry: u32) !void {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const tmp = arena.allocator();
+    const cwd = Io.Dir.cwd();
+    const join = std.fs.path.join;
+    const dir = try scratchDir(tmp, io);
+    defer cwd.deleteTree(io, dir) catch |err| std.log.err("remove {s}: {t}", .{ dir, err });
+    const src = try join(tmp, &.{ dir, "source" });
+    try cwd.createDir(io, src, .fromMode(0o700));
+    const main = try join(tmp, &.{ src, "main.rs" });
+    try cwd.writeFile(io, .{ .sub_path = main, .data = source });
+    const lib = try join(tmp, &.{ dir, try std.fmt.allocPrint(tmp, "lib{s}.rlib", .{name}) });
+    var args: std.ArrayList(S) = .empty;
+    try args.appendSlice(tmp, &.{ "--crate-type=rlib", "--cap-lints=allow", "--crate-name", name, unit.root, "-o", lib, "--edition", switch (unit.edition) {
+        .rust2015 => "2015",
+        .rust2018 => "2018",
+        .rust2021 => "2021",
+        .rust2024 => "2024",
+        else => return error.GapPackagedEdition,
+    } });
+    for (unit.features) |feature| try args.appendSlice(tmp, &.{ "--cfg", try std.fmt.allocPrint(tmp, "feature=\"{s}\"", .{feature}) });
+    try rustc(tmp, io, args.items);
+    const oracle = try join(tmp, &.{ dir, "oracle" });
+    const linked = try join(tmp, &.{ dir, "linked" });
+    try rustc(tmp, io, &.{ "--edition=2024", "-lSystem", "--extern", try std.fmt.allocPrint(tmp, "{s}={s}", .{ name, lib }), main, "-o", oracle });
+    try @import("../../codegen/macho.zig").writeExecutableFile(tmp, io, linked, image, entry, "program");
+    var outputs: [2]S = undefined;
+    for ([_]S{ oracle, linked }, [_]S{ "oracle-out", "linked-out" }, &outputs) |exe, leaf, *text| {
+        const out = try join(tmp, &.{ dir, leaf });
+        try cwd.createDir(io, out, .fromMode(0o700));
+        var runner: host.Runner = .{ .io = io, .worker = worker, .program = .{} };
+        const result = runner.run(tmp, exe, src, out, &.{}) catch |err| {
+            std.log.err("{s}: {t}: {s}", .{ leaf, err, runner.diagnostic });
+            return err;
+        };
+        if (result.stderr.len != 0) return error.StderrMismatch;
+        text.* = result.stdout;
+    }
+    // Silence would match silence, so the program has to say something.
+    if (outputs[0].len == 0) return error.SilentProgram;
+    if (!std.mem.eql(u8, outputs[0], outputs[1])) return error.StdoutMismatch;
 }
 
 test "rust.mono runner requires confinement and compares both streams and termination" {
@@ -221,6 +275,9 @@ test "rust.mono code rung scores shared demands once in a package" {
     try t.expectEqual(1, try ladder.command(a, t.io, &.{ root, "--rung=code", "--jobs=1", "--failures" }, &out.writer));
     try t.expect(std.mem.indexOf(u8, out.written(), "4 demands, 3 instances") != null);
     try t.expect(std.mem.indexOf(u8, out.written(), "broken token") != null);
+    // The body rung refused it, so it is not a failure of this one.
+    try t.expect(std.mem.indexOf(u8, out.written(), "0 failed here, 1 blocked (items 0, bodies 1, flow 0)") != null);
+    try t.expect(std.mem.indexOf(u8, out.written(), "blocked by bodies: ") != null);
 }
 
 const mono = @import("mod.zig");
@@ -251,7 +308,7 @@ test "rust.mono reachable function items share dense ids and ignore dead bodies"
         out = .{};
     }
     try single(arena.allocator(), mono.mutable_fixture, null, &out);
-    try std.testing.expectEqual(2, out.entry);
+    try std.testing.expectEqual(37, std.mem.readInt(i32, out.module.globals.items[out.module.globals.items.len - 4 ..][0..4], .little));
     out = .{};
     try single(arena.allocator(), mono.closure_fixture, null, &out);
     try std.testing.expectEqual(2, out.module.functions.items.len);
@@ -372,9 +429,11 @@ test "rust.mono bounded parallel scoring retains only reached instances" {
     var out: Product = .{};
     var coverage: mono.Coverage = .{};
     try mono.fromDatabase(a, &db, root, lease.pool, &out, .{ .backing = t.allocator, .coverage = &coverage });
-    errdefer for (coverage.failures.keys()) |reason| std.debug.print("failure {s}\n", .{reason});
+    errdefer for (std.meta.tags(mono.Step)) |step| for (coverage.failures.get(step).keys()) |reason| std.debug.print("failure {s} {s}\n", .{ @tagName(step), reason });
     try t.expectEqual(11, coverage.done);
-    try t.expectEqual(1, coverage.failures.count());
+    var causes: usize = 0;
+    for (coverage.failures.values) |found| causes += found.count();
+    try t.expectEqual(1, causes);
     try t.expectEqual(2, out.chain);
 }
 pub fn tests(self: anytype, root: anytype, workers: ?*work.WorkPool) !void {
@@ -400,7 +459,6 @@ pub fn tests(self: anytype, root: anytype, workers: ?*work.WorkPool) !void {
     var b = try ssa.SsaBuilder.init(self.a, "", &.{}, .u64);
     defer b.deinit();
     b.switchToBlock(try b.createBlock());
-    try self.globals.initialize(&b);
     for (entries.items) |id| _ = try b.call(id, .void, &.{});
     try b.ret(try b.constU64(0));
     self.out.entry = try self.out.module.addFunction(self.a, try b.finish());

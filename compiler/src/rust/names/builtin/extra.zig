@@ -21,10 +21,10 @@ fn eq(x: Str, y: Str) bool {
     return std.mem.eql(u8, x, y);
 }
 
-fn hasName(t: *const tree.Tree, v: tt.View, x: Attr, key: Str) bool {
+fn hasName(t: *const tree.Tree, v: tt.View, x: Attr, comptime key: Str) bool {
     const q = t.as(.path, x.path);
     if (q.global == .yes or q.segments.len != 1) return false;
-    return eq(v.word(@backingInt(t.token(t.list(q.segments)[0]))), key);
+    return v.tokens.text[@backingInt(t.token(t.list(q.segments)[0]))] == @import("../../symbols.zig").known(key);
 }
 
 pub fn helper(c: *Crate, scope: Def, p: Place, at: Place) !bool {

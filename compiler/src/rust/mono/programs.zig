@@ -2,6 +2,36 @@
 //! with the pinned sources and with rustc and compares every output.
 const Program = struct { name: []const u8, body: []const u8 };
 
+/// Programs that call a published crate. Its code is not ours, so both
+/// executables run confined, print what they find and exit with zero. Printing
+/// avoids checked arithmetic, whose panics need the caller's location.
+pub const Packaged = struct { package: []const u8, extern_name: []const u8, body: []const u8 };
+pub const put =
+    \\unsafe extern "C" { fn putchar(c: i32) -> i32; }
+    \\fn digit(n: &mut i32, unit: i32) { let mut c = 48; while *n >= unit { *n = n.wrapping_sub(unit); c = 1i32.wrapping_add(c); } unsafe { putchar(c); } }
+    \\fn put(mut n: i32) { digit(&mut n, 100); digit(&mut n, 10); digit(&mut n, 1); unsafe { putchar(10); } }
+    \\
+;
+pub const packaged = [_]Packaged{
+    .{ .package = "equivalent-1.0.3", .extern_name = "equivalent", .body =
+    \\use equivalent::Equivalent;
+    \\struct Id(u32);
+    \\struct Row { id: u32, size: i32 }
+    \\impl Equivalent<Row> for Id { fn equivalent(&self, row: &Row) -> bool { self.0 == row.id } }
+    \\fn size<Q: ?Sized + Equivalent<Row>>(q: &Q, a: &Row, b: &Row) -> i32 { if q.equivalent(a) { a.size } else if q.equivalent(b) { b.size } else { 0 } }
+    \\fn same<Q: ?Sized + Equivalent<K>, K: ?Sized>(q: &Q, k: &K) -> i32 { q.equivalent(k) as i32 }
+    \\fn run() -> i32 {
+    \\    let (a, b) = (Row { id: 4, size: 10 }, Row { id: 9, size: 254 });
+    \\    put(size(&Id(4), &a, &b));
+    \\    put(size(&Id(9), &a, &b));
+    \\    put(size(&Id(5), &a, &b));
+    \\    put(same(&7, &7)); put(same(&7, &8));
+    \\    put(same("key", "key")); put(same("key", "kez")); put(same("key", "keys"));
+    \\    0
+    \\}
+    },
+};
+
 /// Std is linked, but only what `main` reaches becomes code.
 pub const head = "#![no_main]\n#[unsafe(no_mangle)] pub extern \"C\" fn main() -> i32 { run() }\n";
 pub const all = [_]Program{
@@ -11,6 +41,25 @@ pub const all = [_]Program{
     .{ .name = "checked", .body = "fn get(x: Option<u32>) -> i32 { match x { Some(v) => v as i32, None => 50 } } fn run() -> i32 { get(7u32.checked_add(8)) + get(u32::MAX.checked_add(1)) }" },
     .{ .name = "str_len", .body = "fn run() -> i32 { \"twelve bytes\".len() as i32 }" },
     .{ .name = "size_of", .body = "fn run() -> i32 { (size_of::<Option<Box<u8>>>() + size_of::<Result<u32, u8>>() * 2 + size_of::<Option<core::num::NonZeroI32>>() * 4 + size_of::<Option<core::time::Duration>>()) as i32 }" },
+    .{ .name = "caller", .body =
+    \\use core::panic::Location;
+    \\#[track_caller] fn line() -> &'static Location<'static> { Location::caller() }
+    \\#[track_caller] fn through() -> &'static Location<'static> { line() }
+    \\struct Unit;
+    \\impl Unit { #[track_caller] fn at(&self) -> &'static Location<'static> { Location::caller() } }
+    \\macro_rules! here { () => { line() } }
+    \\fn hash(l: &Location<'static>) -> u32 { l.line().wrapping_mul(31) ^ l.column() }
+    \\fn call(f: fn() -> &'static Location<'static>) -> u32 { hash(f()) }
+    \\fn run() -> i32 {
+    \\    let mut h = hash(line());
+    \\    h = h.wrapping_mul(7) ^ hash(/* é */ through());
+    \\    h = h.wrapping_mul(7) ^ hash(Unit
+    \\        .at());
+    \\    h = h.wrapping_mul(7) ^ hash(here!());
+    \\    h = h.wrapping_mul(7) ^ call(line);
+    \\    ((h ^ h >> 8 ^ h >> 16) & 255) as i32
+    \\}
+    },
     .{ .name = "bits", .body =
     \\macro_rules! mix { ($h:ident: $($t:ty),*) => { $({
     \\    let mut x = 1 as $t;

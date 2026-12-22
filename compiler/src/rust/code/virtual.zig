@@ -1,6 +1,7 @@
 //! The native module stores signed 32-bit displacements from method slots.
 //! The evaluator keeps vtable provenance separate from integer metadata.
 const std = @import("std");
+const IdMap = @import("../map.zig").Map;
 const ty = @import("../types/ty.zig");
 const g = @import("../flow/graph.zig");
 const lower = @import("lower.zig");
@@ -12,12 +13,18 @@ const places = @import("places.zig");
 const slices = @import("slices.zig");
 const A = std.mem.Allocator;
 const Key = struct { source: ty.Ty, interface: ty.Ty };
-pub const Method = struct { interface: ty.Ty, index: u32, signature: ty.Sig };
+pub const Method = struct {
+    interface: ty.Ty,
+    index: u32,
+    signature: ty.Sig,
+    /// The declaration is `#[track_caller]`, so every implementation is `Instance.location` and its slot takes the argument.
+    location: bool = false,
+};
 pub const Table = struct { offset: u32, entries: []const ty.Ty, key: Key };
 pub const Registry = struct {
-    methods: std.AutoHashMapUnmanaged(ty.Ty, Method) = .empty,
-    interfaces: std.AutoHashMapUnmanaged(ty.Ty, []const ty.Ty) = .empty,
-    tables: std.AutoHashMapUnmanaged(Key, Table) = .empty,
+    methods: IdMap(ty.Ty, Method) = .empty,
+    interfaces: IdMap(ty.Ty, []const ty.Ty) = .empty,
+    tables: IdMap(Key, Table) = .empty,
 
     pub fn deinit(self: *Registry, a: A) void {
         self.methods.deinit(a);
@@ -34,14 +41,16 @@ pub const Registry = struct {
         }
         const ids = try a.alloc(ssa.FnId, entries.len);
         defer a.free(ids);
-        for (entries, ids) |item, *id| {
+        for (entries, slots, ids) |item, slot, *id| {
             const instance = instances.get(item) orelse return error.GapInstance;
             if (instance.id >= module.functions.items.len or ts.tag(item) != .fn_def or ts.tag(instance.signature) != .sig) return error.InvalidVtable;
             const sig = ts.get(instance.signature).sig;
             const types = ts.items(sig.tys);
             for (types) |arg| if (arg.sort != .ty) return error.InvalidVtableSignature;
             if (sig.flags.variadic or sig.abi != .empty or types.len < 2 or try places.pointee(ts, types[0].term()) != concrete) return error.InvalidVtableSignature;
-            id.* = instance.id;
+            const m = self.methods.get(slot) orelse return error.GapVtableMethod;
+            if (m.location and !instance.location) return error.InvalidVtable;
+            id.* = if (m.location) instance.id else try instance.pointer();
         }
         for (slots, 0..) |name, index| {
             const m = self.methods.get(name) orelse return error.GapVtableMethod;
@@ -89,8 +98,8 @@ pub fn target(c: *lower.Context, m: Method, args: []const g.Operand) !ssa.ValueI
 
 pub const Loaded = struct {
     registry: ?*const Registry,
-    addresses: std.AutoHashMapUnmanaged(u32, mem.Pointer) = .empty,
-    tables: std.AutoHashMapUnmanaged(u32, Table) = .empty,
+    addresses: IdMap(u32, mem.Pointer) = .empty,
+    tables: IdMap(u32, Table) = .empty,
     pub fn deinit(self: *Loaded, a: A) void {
         self.addresses.deinit(a);
         self.tables.deinit(a);

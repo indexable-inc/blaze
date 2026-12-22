@@ -1,7 +1,8 @@
 #!/bin/bash
 # zig for many workers on one Mac. A heavy `zig build` waits for a machine-wide slot; everything else runs at once.
-# Two pools, so that a 10 s test build never waits behind a 3 min optimised one:
-#   test, test-bench, gate: HEAVY slots (default 2)     ladder, host-*, -Doptimize=: one slot
+# Pools, so that a short build never waits behind a long one:
+#   test, test-bench, gate: HEAVY slots (default 4)   ladder-dev: 3   ladder-score, host-*, -Doptimize=: 1
+# `ladder` holds its slot while it builds, not while the ladder runs.
 # export PATH=<checkout>/tools/bin:$PATH
 real=${ZIG_REAL:-$HOME/.local/zig/zig}
 pool=
@@ -9,12 +10,20 @@ if [ "$1" = build ]; then
   for a in "$@"; do
     case $a in
       --) break ;;
-      ladder | host-* | -Doptimize=*) pool=optimised n=1 ;;
-      test | test-bench | gate) [ -n "$pool" ] || pool=heavy n=${HEAVY:-2} ;;
+      ladder-score | host-* | -Doptimize=*) pool=optimised n=1 ;;
+      ladder) [ -n "$pool" ] || pool=ladder ;;
+      ladder-dev) pool=build n=3 ;;
+      test | test-bench | gate) [ -n "$pool" ] || pool=heavy n=${HEAVY:-4} ;;
     esac
   done
 fi
 if [ -z "$pool" ] || [ -n "$ZIG_SLOT" ] || ! command -v lockf >/dev/null; then exec "$real" "$@"; fi
+if [ "$pool" = ladder ]; then
+  while [ $# -gt 0 ] && [ "$1" != -- ]; do shift; done
+  shift
+  "$0" build ladder-dev || exit
+  exec zig-out/bin/blaze-ladder-dev "$@"
+fi
 export ZIG_SLOT=1
 wait=0
 while :; do

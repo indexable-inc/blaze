@@ -1,6 +1,7 @@
 //! Pattern expectations flow from the scrutinee. An inherited shared
 //! borrow stays shared through any number of mutable references.
 const std = @import("std");
+const IdMap = @import("../../map.zig").Map;
 const h = @import("../hir.zig");
 const typed = @import("../typed.zig");
 const ty = @import("../../types/ty.zig");
@@ -44,7 +45,9 @@ fn visit(c: anytype, p: h.Pat, input: T, inherited: Mode, depth: u32) anyerror!v
     if (depth >= 256) return error.PatternDepth;
     const index = @backingInt(p);
     const node = c.b.pats[index];
-    var t = c.table.shallow(input);
+    // Only these say nothing about the type that they match.
+    const open = node == .wild or node == .bind or node == .rest or node == .or_ or node == .guard;
+    var t = if (open) c.table.shallow(input) else try calls.known(c, input);
     var mode = inherited;
     if (adjusts(c.b, node) and c.ts.tag(t) == .ref) {
         var chain: std.ArrayList(T) = .empty;
@@ -53,14 +56,14 @@ fn visit(c: anytype, p: h.Pat, input: T, inherited: Mode, depth: u32) anyerror!v
             try chain.append(c.a, t);
             const r = c.ts.get(t).ref;
             if (mode == .move or r.mutability == .not) mode = .{ .ref = r.mutability };
-            t = c.table.shallow(r.ty);
+            t = try calls.known(c, r.ty);
         }
         c.pat_derefs[index] = chain.items;
     }
     if (c.ts.tag(t) == .adt and c.q.lang(.error_union) == c.ts.get(t).adt.def) {
         c.union_patterns = true;
         if (try named(c, p)) |path| {
-            const to = try target(c, path);
+            const to = try target(c, p, t, path);
             if (unions.memberOf(c.ts, t, to.owner)) |held| {
                 c.pat_derefs[index] = try std.mem.concat(c.a, T, &.{ c.pat_derefs[index], &.{t} });
                 t = held;
@@ -170,7 +173,7 @@ fn named(c: anytype, pat: h.Pat) !?*const h.Path {
 
 const Target = struct { variant: Def, owner: Def, fixed: ?T };
 
-fn target(c: anytype, path: *const h.Path) !Target {
+fn target(c: anytype, p: h.Pat, t: T, path: *const h.Path) !Target {
     if (comptime !@hasDecl(@TypeOf(c.q.*), "parent") or !@hasDecl(@TypeOf(c.q.*), "name")) return error.ConstructorFacts;
     if (path.args.len != 0) return error.ExplicitPatternArguments;
     const q = c.q;
@@ -190,6 +193,10 @@ fn target(c: anytype, path: *const h.Path) !Target {
         .lang => |item| switch (item) {
             inline else => |l| q.lang(l) orelse return error.MissingLangItem,
         },
+        .expected => blk: {
+            fixed = try @import("../../ext/safe/expected.zig").adt(c, c.b.pat_origins[@backingInt(p)], path.rest, t);
+            break :blk c.ts.get(fixed.?).adt.def;
+        },
         else => return error.QualifiedPattern,
     };
     const variant = if (q.kind(d) == .constructor) q.parent(d) orelse return error.ConstructorParent else d;
@@ -205,7 +212,7 @@ fn target(c: anytype, path: *const h.Path) !Target {
 
 fn constructor(c: anytype, p: h.Pat, t: T, mode: Mode, path: *const h.Path, depth: u32) anyerror!void {
     const q = c.q;
-    const to = try target(c, path);
+    const to = try target(c, p, t, path);
     const owner = to.owner;
     const variant = to.variant;
     const fixed = to.fixed;
@@ -254,7 +261,7 @@ fn constructor(c: anytype, p: h.Pat, t: T, mode: Mode, path: *const h.Path, dept
         .struct_ => |x| {
             if (foreign and !x.rest) return error.NonExhaustiveRecordPattern;
             _ = try @import("mod.zig").indexFields(c, v.def, v.fields);
-            var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
+            var seen: IdMap(u32, void) = .empty;
             defer seen.deinit(c.a);
             for (c.b.list(x.fields)) |field| {
                 const j = try @import("mod.zig").fieldIndex(c, v.def, v.fields, field.name) orelse return error.UnknownPatternField;

@@ -7,19 +7,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
-pub const RegisterSave = enum(u32) {
-    sysv = 1,
-    win64,
-    aapcs64,
-
-    pub fn size(self: RegisterSave) u32 {
-        return switch (self) {
-            .sysv => 176,
-            .win64 => 32,
-            .aapcs64 => 192,
-        };
-    }
-};
+pub const convention = @import("convention.zig");
 pub const Area = enum(u32) { incoming, outgoing };
 pub const ValueId = u32;
 pub const BlockId = u32;
@@ -208,6 +196,10 @@ pub const Import = struct {
     }
 };
 
+/// An eight-byte slot in `globals` that holds the address of module data.
+/// Only writable memory can hold one: the loader fills it before the entry runs.
+pub const DataPointer = struct { at: u32, target: union(enum) { rodata: u32, global: u32 } };
+
 pub const Module = struct {
     functions: std.ArrayListUnmanaged(Function) = .empty,
     vtable_entries: std.ArrayListUnmanaged(VtableEntry) = .empty,
@@ -215,6 +207,7 @@ pub const Module = struct {
     rodata_alignment: u32 = 1,
     globals: std.ArrayListUnmanaged(u8) = .empty,
     globals_alignment: u32 = 1,
+    data_pointers: std.ArrayListUnmanaged(DataPointer) = .empty,
     extern_syms: std.ArrayListUnmanaged([]u8) = .empty,
     extern_sym_map: std.StringHashMapUnmanaged(u32) = .empty,
 
@@ -225,6 +218,7 @@ pub const Module = struct {
         self.functions.deinit(allocator);
         self.rodata.deinit(allocator);
         self.globals.deinit(allocator);
+        self.data_pointers.deinit(allocator);
         self.vtable_entries.deinit(allocator);
         self.extern_sym_map.deinit(allocator);
         for (self.extern_syms.items) |name| allocator.free(name);
@@ -262,6 +256,23 @@ pub const Module = struct {
         @memcpy(self.globals.items[offset..], bytes);
         self.globals_alignment = @max(alignment, self.globals_alignment);
         return offset;
+    }
+
+    /// Slots of one global are added in ascending order, and a later global lies
+    /// higher, so the list stays sorted for the image's chains.
+    pub fn addDataPointer(self: *Module, allocator: Allocator, pointer: DataPointer) !void {
+        const list = self.data_pointers.items;
+        if (pointer.at % 8 != 0 or @as(u64, pointer.at) + 8 > self.globals.items.len or self.globals_alignment < 8) return error.InvalidDataPointer;
+        if (list.len != 0 and list[list.len - 1].at >= pointer.at) return error.InvalidDataPointer;
+        const end = switch (pointer.target) {
+            .rodata => self.rodata.items.len,
+            .global => self.globals.items.len,
+        };
+        const target = switch (pointer.target) {
+            inline else => |offset| offset,
+        };
+        if (target > end) return error.InvalidDataPointer;
+        try self.data_pointers.append(allocator, pointer);
     }
 
     pub fn addRodata(self: *Module, allocator: Allocator, bytes: []const u8) !u32 {

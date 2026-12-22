@@ -1,5 +1,6 @@
 //! Passes over frozen item answers. Overlap needs a complete impl index.
 const std = @import("std");
+const IdMap = @import("../map.zig").Map;
 const ids = @import("../ids.zig");
 const query = @import("query.zig");
 const ty = @import("../types/ty.zig");
@@ -227,7 +228,7 @@ pub const Member = struct {
         return .{ .name = q.name(d), .is_type = q.kind(d) == .assoc_type };
     }
 };
-pub const Members = std.AutoHashMapUnmanaged(Member, Def);
+pub const Members = IdMap(Member, Def);
 
 pub fn coherence(q: anytype, d: Def) Error!void {
     if (q.kind(d) != .impl) return;

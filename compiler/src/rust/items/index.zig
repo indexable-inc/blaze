@@ -1,6 +1,7 @@
 //! Index by the facts selection needs. A candidate whose arguments failed
 //! still reaches the solver, where asking for its header replays the error.
 const std = @import("std");
+const IdMap = @import("../map.zig").Map;
 const ids = @import("../ids.zig");
 const query = @import("query.zig");
 const Def = ids.Def;
@@ -84,7 +85,7 @@ pub const ImplIterator = struct {
 
 pub const Index = struct {
     base: ?*const Index = null,
-    ranges: std.AutoHashMapUnmanaged(Key, Range) = .empty,
+    ranges: IdMap(Key, Range) = .empty,
     defs: []const Def = &.{},
     shapes: Shapes = &.{},
     unplaced: std.ArrayList(Def) = .empty,

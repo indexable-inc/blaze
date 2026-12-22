@@ -66,6 +66,7 @@ fn parse(p: *P, r: bool, m: u8, stmt: bool) E!I {
         }
     }
 }
+// `.` is absent: after `return` and `break` it is a postfix, except in the blaze edition.
 pub fn starts(p: *P, r: bool) bool {
     return switch (p.tag()) {
         .l_brace => !r,
@@ -121,6 +122,7 @@ fn prefix(p: *P, r: bool) E!I {
         _ = p.bump();
         return p.add(at, .{ .expr_infer = .{} });
     }
+    if (p.word("inline") and p.peek(1) == .kw_for) return control.loop(p);
     if (p.word("yield") or p.word("become") or p.word("do")) return control.atom(p, r);
     if (p.word("builtin") and p.peek(1) == .pound) {
         _ = p.bump();
@@ -128,13 +130,14 @@ fn prefix(p: *P, r: bool) E!I {
         const name = try p.name();
         return p.add(at, .{ .expr_builtin = .{ .name = name, .args = try p.group() } });
     }
-    const path = try paths.path(p, .expr);
-    if (p.tag() == .bang) {
+    const omitted = p.tag() == .dot;
+    const path = if (omitted) try paths.omitted(p) else try paths.path(p, .expr);
+    if (p.tag() == .bang and !omitted) {
         _ = p.bump();
         const open = p.at();
         return p.add(at, .{ .expr_macro = .{ .path = path, .open = open, .args = try p.group() } });
     }
-    if (!r and p.tag() == .l_brace) return record(p, at, path);
+    if (p.tag() == .l_brace and (!r or (omitted and p.tree.as(.path, path).segments.len == 0))) return record(p, at, path);
     return p.add(at, .{ .expr_path = .{ .path = path } });
 }
 fn postfix(p: *P, at: t.Token, base: I) E!I {
@@ -156,6 +159,12 @@ fn postfix(p: *P, at: t.Token, base: I) E!I {
                 _ = p.bump();
                 if (p.eat(.kw_await)) {
                     lhs = try p.add(at, .{ .expr_await = .{ .value = lhs } });
+                    continue;
+                }
+                if (p.eat(.l_bracket)) {
+                    const member = try expr(p);
+                    _ = try p.expect(.r_bracket);
+                    lhs = try p.add(at, .{ .expr_member = .{ .value = lhs, .member = member } });
                     continue;
                 }
                 if (p.tag() == .float_lit) {

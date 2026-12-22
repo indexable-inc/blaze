@@ -62,6 +62,14 @@ This is a format contract. The checkout has [content keys](../../../crates/blaze
 and [local demand indices](../../../crates/blaze-lazy-demand/src/lib.rs). A local `ItemId(u32)`
 cannot serve as the persistent identity. The snapshot codec and round-trip proof remain open.
 
+## Omitted types
+
+Where the expected type is known, `.Foo`, `.Foo(x)`, `.Foo { a }` and `.{ a: 1, .. }` leave it out,
+in expressions and patterns. Only that type is searched: its variants, inherent constants and
+inherent functions that return it. An unknown type is refused, never guessed. The
+[Rust front end](../../../compiler/src/rust/ext/README.md) checks this in every edition; the
+older compiler still refuses it.
+
 ## Pipes and postfix match
 
 The [parser](../../../crates/parser/src/grammar/expressions.rs) and

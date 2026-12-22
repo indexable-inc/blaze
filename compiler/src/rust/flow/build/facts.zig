@@ -1,5 +1,6 @@
 //! Resolve each concrete nominal type once, before emitting storage edges.
 const std = @import("std");
+const IdMap = @import("../../map.zig").Map;
 const types = @import("../../types/mod.zig");
 const ty = @import("../../types/ty.zig");
 const typed = @import("../../body/typed.zig");
@@ -10,33 +11,45 @@ const linear = @import("../../ext/effects/linear.zig");
 pub const Behavior = enum { copy, move, drop };
 pub const Variant = struct { def: ids.Def, tag: ?ty.Ty, elems: ty.List };
 const Constructor = struct { index: u32, count: usize, owner: ids.Def };
-pub const Destructors = std.AutoHashMapUnmanaged(ty.Ty, void);
+pub const Destructors = IdMap(ty.Ty, void);
 pub const Facts = struct {
     pub const Linear = linear.Facts;
     cache: ?*types.solve.Cache = null,
     destructors: Destructors = .empty,
     deref: [2]?ids.Def = .{ null, null },
-    projected: std.AutoHashMapUnmanaged(ids.Def, ty.Mutability) = .empty,
+    projected: IdMap(ids.Def, ty.Mutability) = .empty,
     context: ?ty.Ty = null,
     generator: bool = false,
+    /// See `check/loans.zig`.
+    args: ty.List = .no_args,
+    paid: ?*@import("../check/constrain.zig").Paid = null,
     captured: []const typed.Capture = &.{},
     mutable: []const bool = &.{},
     pin: ?ids.Def = null,
     formats: @import("format.zig").Plans = .{},
     linear: linear.Facts = .{},
-    constructors: std.AutoHashMapUnmanaged(ids.Def, Constructor) = .empty,
-    field_index: std.AutoHashMapUnmanaged(struct { def: ids.Def, name: ids.Symbol }, u32) = .empty,
-    variants: std.AutoHashMapUnmanaged(struct { t: ty.Ty, index: u32 }, Variant) = .empty,
-    drop_fields: std.AutoHashMapUnmanaged(ty.Ty, ty.List) = .empty,
-    behavior: std.AutoHashMapUnmanaged(ty.Ty, Behavior) = .empty,
-    statics: std.AutoHashMapUnmanaged(ids.Def, ty.Mutability) = .empty,
-    constants: std.AutoHashMapUnmanaged(ids.Def, void) = .empty,
-    floats: std.AutoHashMapUnmanaged(ids.Symbol, []const u8) = .empty,
-    closures: std.AutoHashMapUnmanaged(ids.Def, usize) = .empty,
+    /// By expression: the constant for each field that `..` can fill.
+    defaults: IdMap(usize, []const ?g.Operand) = .empty,
+    constructors: IdMap(ids.Def, Constructor) = .empty,
+    field_index: IdMap(struct { def: ids.Def, name: ids.Symbol }, u32) = .empty,
+    /// The type of an enum's discriminant, for each enum matched or cast.
+    tags: IdMap(ty.Ty, ty.Ty) = .empty,
+    variants: IdMap(struct { t: ty.Ty, index: u32 }, Variant) = .empty,
+    drop_fields: IdMap(ty.Ty, ty.List) = .empty,
+    behavior: IdMap(ty.Ty, Behavior) = .empty,
+    statics: IdMap(ids.Def, ty.Mutability) = .empty,
+    constants: IdMap(ids.Def, void) = .empty,
+    floats: IdMap(ids.Symbol, []const u8) = .empty,
+    closures: IdMap(ids.Def, usize) = .empty,
     unions: @import("../../ext/types/unions_flow.zig").Facts = .{},
     missing_index: bool = false,
     missing_copy: bool = false,
     missing_drop: bool = false,
+
+    /// Parts that are initialized, moved and dropped one by one.
+    pub fn parts(f: *const Facts, ts: ty.Types, t: ty.Ty) ?ty.List {
+        return if (ts.tag(t) == .tuple) ts.get(t).tuple.elems else f.drop_fields.get(t);
+    }
 
     pub fn unknown(f: *const Facts, ts: ty.Types, t: ty.Ty) anyerror {
         const flags = ts.flags(t);
@@ -62,6 +75,7 @@ pub const Facts = struct {
         if (f.behavior.get(v)) |mode| return mode;
         if (depth >= 64) return null;
         const ts = solver.ts;
+        const debts = solver.table.owed.items.len;
         const mode: Behavior = switch (ts.get(v)) {
             .prim, .arbitrary_int, .fn_def, .fn_ptr, .ptr => .copy,
             // The bound can come through a supertrait.
@@ -141,10 +155,12 @@ pub const Facts = struct {
                     error.UnnormalizedDropType => try @import("../drops/glue.zig").needsDrop(solver, v),
                     else => return err,
                 };
-                if (needs) {
+                // A struct that owes a teardown for a field ends field by field too.
+                const owes = comptime @hasField(std.meta.Child(@TypeOf(solver.q)), "db");
+                if (needs or (owes and solver.q.db.obligations)) {
                     const adt = ts.get(v).adt;
                     const info = try solver.q.adt(adt.def);
-                    if (!info.flags.owned_box and try solver.selectImpl(solver.q.lang(.drop).?, args) != null) {
+                    if (needs and !info.flags.owned_box and try solver.selectImpl(solver.q.lang(.drop).?, args) != null) {
                         try f.destructors.put(solver.table.a, v, {});
                     } else if (info.kind == .struct_ and !info.flags.owned_box and !info.flags.manually_drop) {
                         const fields = info.variants[0].fields;
@@ -161,6 +177,8 @@ pub const Facts = struct {
             },
             else => return null,
         };
+        // `impl Copy for S<'static>` copies only some of these values.
+        if (mode == .copy and solver.table.owed.items.len != debts) return null;
         try f.behavior.put(solver.table.a, v, mode);
         return mode;
     }
@@ -194,8 +212,9 @@ fn copyBounds(facts: *Facts, a: std.mem.Allocator, ts: ty.Types, q: anytype, own
 }
 
 pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.solve.Cache, h: *const hir.Body, t: *const typed.Typed, output: ty.Ty) !Facts {
-    var facts: Facts = .{ .cache = cache, .missing_index = !q.db.indexed, .missing_copy = q.lang(.copy) == null, .missing_drop = q.lang(.drop) == null };
+    var facts: Facts = .{ .cache = cache, .args = t.args, .missing_index = !q.db.indexed, .missing_copy = q.lang(.copy) == null, .missing_drop = q.lang(.drop) == null };
     var table = types.infer.Table.init(a, ts);
+    table.erased = true;
     var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, cache, .no_args);
     const columns = [_][]const ty.Ty{ &.{output}, t.local_ty, t.expr_ty, t.pat_ty };
     scan: for (columns) |col| for (col) |v| {
@@ -239,8 +258,8 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
         if (args.len != 2 or args[1].sort != .ty or ts.tag(args[1].term()) != .tuple) continue;
         _ = try facts.classify(&solver, args[1].term(), 0);
     }
-    var indexed: std.AutoHashMapUnmanaged(ids.Def, void) = .empty;
-    for (h.exprs, t.expr_ty, t.resolution) |node, value, res| {
+    var indexed: IdMap(ids.Def, void) = .empty;
+    for (h.exprs, t.expr_ty, t.resolution, 0..) |node, value, res, i| {
         if (res != .item) continue;
         if (node == .index or (node == .unary and node.unary.op == .deref)) {
             const slot = try facts.projected.getOrPut(a, res.item.def);
@@ -257,6 +276,15 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
         const owner = if (node == .struct_) blk: {
             const k = ts.get(value);
             if (k != .adt) return error.GapRecordType;
+            if (node.struct_.base == .rest) {
+                const fields = (try q.adt(k.adt.def)).variants[0].fields;
+                const row = try a.alloc(?g.Operand, fields.len);
+                for (fields, row) |field, *op| op.* = if (try @import("../../ext/safe/expected.zig").default(q, field)) |d| .{ .constant = .{
+                    .ty = try types.fold.erase(ts, try types.fold.subst(ts, try q.typeOf(field), k.adt.args)),
+                    .value = .{ .item = .{ .def = d, .args = k.adt.args } },
+                } } else null;
+                try facts.defaults.put(a, i, row);
+            }
             break :blk k.adt.def;
         } else blk: {
             if (q.kind(res.item.def) != .constructor) continue;
@@ -266,8 +294,8 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
         if ((try indexed.getOrPut(a, owner)).found_existing) continue;
         const info = try q.adt(owner);
         if (info.kind == .union_) return error.GapUnionConstruction;
-        for (info.variants, 0..) |v, i| {
-            const entry: Constructor = .{ .index = @intCast(i), .count = v.fields.len, .owner = owner };
+        for (info.variants, 0..) |v, n| {
+            const entry: Constructor = .{ .index = @intCast(n), .count = v.fields.len, .owner = owner };
             try facts.constructors.put(a, v.def, entry);
             if (v.constructor) |ctor| try facts.constructors.put(a, ctor, entry);
             if (v.shape == .record) for (v.fields, 0..) |field, j| {
@@ -278,7 +306,13 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
     for (t.pat_derefs) |chain| for (try facts.unions.collect(a, q, &solver, chain)) |arg| {
         _ = try facts.classify(&solver, arg.term(), 0);
     };
-    var tags: std.AutoHashMapUnmanaged(ty.Ty, ty.Ty) = .empty;
+    for (h.exprs) |node| {
+        if (node != .cast) continue;
+        const from = t.expr_ty[@backingInt(node.cast.value)];
+        if (ts.tag(from) != .adt) continue;
+        const info = try q.adt(ts.get(from).adt.def);
+        if (info.kind == .enum_) try facts.tags.put(a, from, .prim(info.repr.int orelse .isize));
+    }
     for (t.pat_resolution, t.pat_ty) |res, value| {
         if (res != .variant) continue;
         const k = ts.get(value);
@@ -287,9 +321,8 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
         if (slot.found_existing) continue;
         const info = try q.adt(k.adt.def);
         if (info.kind == .union_ or res.variant >= info.variants.len) return error.GapVariantPattern;
-        const tag = try tags.getOrPut(a, value);
+        const tag = try facts.tags.getOrPut(a, value);
         if (!tag.found_existing) {
-            for (info.variants) |v| if (v.discriminant == .explicit) return error.GapExplicitDiscriminant;
             tag.value_ptr.* = .prim(info.repr.int orelse .isize);
         }
         const variant = info.variants[res.variant];
@@ -406,18 +439,22 @@ pub fn construct(s: anytype, i: usize, dest: g.Place) anyerror!bool {
             break :blk try operands(s, node.call.args, null);
         },
         .struct_ => |x| blk: {
-            if (x.base != .none) return error.GapRecordUpdate;
+            if (x.base == .value) return error.GapRecordUpdate;
             const at = std.math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
-            _ = try std.math.add(u32, at, x.fields.len);
-            _ = try s.operands.addManyAsSlice(s.a, x.fields.len);
+            const count: u32 = if (x.base == .rest) @intCast(ctor.count) else x.fields.len;
+            _ = try std.math.add(u32, at, count);
+            const slots = try s.operands.addManyAsSlice(s.a, count);
+            if (x.base == .rest) for (s.facts.defaults.get(i) orelse return error.MissingDefaultFields, slots) |op, *slot| {
+                if (op) |v| slot.* = v;
+            };
             // Evaluate in source order, but lay out operands in declaration order.
             for (s.h.list(x.fields)) |field| {
                 const j = s.facts.field_index.get(.{ .def = item, .name = field.name }) orelse return error.GapRecordField;
-                if (j >= x.fields.len) return error.InvalidRecordField;
+                if (j >= count) return error.InvalidRecordField;
                 const value = try s.operand(field.value);
                 s.operands.items[at + j] = value;
             }
-            break :blk .{ .start = at, .len = x.fields.len };
+            break :blk .{ .start = at, .len = count };
         },
         else => return false,
     };

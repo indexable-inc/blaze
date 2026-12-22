@@ -246,10 +246,10 @@ test "rust.code by-value array parameters and indirect returns share no writable
 const eval = @import("eval.zig");
 const Copy = @FieldType(g.Statement, "copy_nonoverlapping");
 
-fn element(ts: ty.Types, t: ty.Ty) !ty.Ty {
+fn element(ts: ty.Types, table: ?*const places.records_api.Table, t: ty.Ty) !ty.Ty {
     if (ts.tag(t) != .ptr) return error.ExpectedRawPointer;
     const elem = try places.pointee(ts, t);
-    if (@import("slices.zig").fat(ts, t)) return error.GapUnsizedElement;
+    if (@import("slices.zig").fat(ts, table, t)) return error.GapUnsizedElement;
     return elem;
 }
 fn stride(c: *C, elem: ty.Ty) !u64 {
@@ -257,20 +257,20 @@ fn stride(c: *C, elem: ty.Ty) !u64 {
         .prim => |p| layout.primitive(p).size,
         .array => (try shape(c.ts, elem)).size,
         .adt => (try places.records_api.lookup(c.records, elem)).info.size,
-        .ref, .ptr => if (@import("slices.zig").fat(c.ts, elem)) 16 else try places.width(c.ts, elem, c.records),
+        .ref, .ptr => if (@import("slices.zig").fat(c.ts, c.records, elem)) 16 else try places.width(c.ts, elem, c.records),
         .fn_ptr => 8,
         .tuple => if (elem == ty.Ty.unit) 0 else (try places.records_api.lookup(c.records, elem)).info.size,
         else => error.GapPointerStride,
     };
 }
 pub fn offsetPointer(c: *C, t: ty.Ty, lhs: g.Operand, rhs: g.Operand) !V {
-    const elem = try element(c.ts, t);
+    const elem = try element(c.ts, c.records, t);
     if (try c.operandType(lhs) != t or try c.operandType(rhs) != ty.Ty.prim(.isize)) return error.PointerTypeMismatch;
     const size = try c.b.constU64(try stride(c, elem));
     return c.b.add(try c.operand(lhs), try c.b.mul(size, try c.operand(rhs)));
 }
 pub fn evalOffset(frame: *eval.Frame, dst: eval.Slot, lhs: g.Operand, rhs: g.Operand) !void {
-    const elem = try element(frame.ts, dst.t);
+    const elem = try element(frame.ts, frame.table, dst.t);
     const src = try frame.pointerOperand(lhs);
     if (src.t != dst.t) return error.PointerTypeMismatch;
     const base = try frame.mem.readPointer(src.address, 8);
@@ -282,13 +282,13 @@ pub fn evalOffset(frame: *eval.Frame, dst: eval.Slot, lhs: g.Operand, rhs: g.Ope
     try frame.mem.writePointer(dst.address, 8, try frame.mem.offset(base, delta));
 }
 
-fn copyType(ts: ty.Types, from: ty.Ty, to: ty.Ty, count: ty.Ty) !ty.Ty {
-    const elem = try element(ts, from);
-    if (try element(ts, to) != elem or ts.get(to).ptr.mutability != .mut or count != ty.Ty.prim(.usize)) return error.InvalidCopy;
+fn copyType(ts: ty.Types, table: ?*const places.records_api.Table, from: ty.Ty, to: ty.Ty, count: ty.Ty) !ty.Ty {
+    const elem = try element(ts, table, from);
+    if (try element(ts, table, to) != elem or ts.get(to).ptr.mutability != .mut or count != ty.Ty.prim(.usize)) return error.InvalidCopy;
     return elem;
 }
 pub fn copyNonoverlapping(c: *C, op: Copy) !void {
-    const elem = try copyType(c.ts, try c.operandType(op.from), try c.operandType(op.to), try c.operandType(op.count));
+    const elem = try copyType(c.ts, c.records, try c.operandType(op.from), try c.operandType(op.to), try c.operandType(op.count));
     const size = try stride(c, elem);
     const b = c.b;
     const src = try c.operand(op.from);
@@ -306,7 +306,7 @@ pub fn evalCopy(frame: *eval.Frame, op: Copy) !void {
     const to = try frame.mem.readPointer(dst.address, 8);
     try frame.consume(op.to, dst);
     const n = try frame.operand(op.count);
-    const elem = try copyType(frame.ts, src.t, dst.t, n.t);
+    const elem = try copyType(frame.ts, frame.table, src.t, dst.t, n.t);
     const info = try frame.shape(elem);
     const bytes = try std.math.mul(u64, info.size, @intCast(n.bits));
     try frame.charge(bytes);

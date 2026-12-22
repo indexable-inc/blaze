@@ -1,4 +1,5 @@
 const std = @import("std");
+const IdMap = @import("../../map.zig").Map;
 const h = @import("../hir.zig");
 const t = @import("../../syntax/tree.zig");
 const ids = @import("../../ids.zig");
@@ -77,7 +78,7 @@ pub fn lower(a: A, names: anytype, owner: ids.Def, symbols: *Symbols) Error!h.Bo
     const body = n.unwrap() orelse return error.MissingBody;
     const inner = try b.expr(body);
     const value = if (deferred.len == 0) inner else try b.push(body, .{ .block = .{ .stmts = deferred, .tail = .of(inner), .is_unsafe = false, .labelled = false } });
-    return .{ .owner = owner, .params = params, .value = value, .exprs = b.exprs.items, .expr_origins = b.origins.items, .pats = b.pats.items, .pat_origins = b.pat_origins.items, .ty_nodes = b.types.items, .locals = b.locals.items, .arms = b.arms.items, .stmts = b.stmts.items, .field_inits = b.fields.items, .field_pats = b.pattern_fields.items, .extra = b.words.items };
+    return .{ .owner = owner, .params = params, .value = value, .exprs = b.exprs.items, .expr_origins = b.origins.items, .pats = b.pats.items, .pat_origins = b.pat_origins.items, .ty_nodes = b.types.items, .locals = b.locals.items, .arms = b.arms.items, .stmts = b.stmts.items, .field_inits = b.fields.items, .field_pats = b.pattern_fields.items, .extra = b.words.items, .unrolled = b.unrolled };
 }
 
 pub fn reserve(comptime T: type, a: A, items: *List(T), count: u32) Error!u32 {
@@ -108,9 +109,10 @@ fn Builder(comptime Names: type) type {
         fields: List(h.FieldInit) = .empty,
         pattern_fields: List(h.FieldPat) = .empty,
         words: List(u32) = .empty,
-        bindings: std.AutoHashMapUnmanaged(Place, h.Local) = .empty,
-        labels: std.AutoHashMapUnmanaged(Place, E) = .empty,
-        children: std.AutoHashMapUnmanaged(Place, ids.Def) = .empty,
+        bindings: IdMap(Place, h.Local) = .empty,
+        labels: IdMap(Place, E) = .empty,
+        children: IdMap(Place, ids.Def) = .empty,
+        unrolled: u32 = 0,
         builtins: builtin.State = .{},
         closures: []h.Closure = &.{},
         paths: []h.Path = &.{},
@@ -185,7 +187,20 @@ fn Builder(comptime Names: type) type {
             if (p.res == .err) return error.UnresolvedPath;
             return p;
         }
+        fn omitted(b: *B, i: I) bool {
+            const tr = b.tree();
+            return tr.tag(i) == .path and tr.as(.path, i).global == .expected;
+        }
+        fn named(b: *B, i: I) Error!*const h.Path {
+            if (!b.omitted(i)) return b.path(i, try b.lookup(i));
+            const tr = b.tree();
+            const segs = tr.list(tr.as(.path, i).segments);
+            const rest = try b.a.alloc(ids.Symbol, segs.len);
+            for (segs, rest) |seg, *dest| dest.* = b.text(tr.token(seg));
+            return b.pathStore(.{ .base = .expected, .args = &.{}, .rest = rest });
+        }
         fn pathExpr(b: *B, i: I) Error!h.Node {
+            if (b.omitted(i)) return .{ .path = try b.named(i) };
             const p = try b.lookup(i);
             if (p.res == .local and p.unresolved == 0) {
                 const tr = b.tree();
@@ -345,7 +360,7 @@ fn Builder(comptime Names: type) type {
                     const local = entry.value_ptr.*;
                     break :blk .{ .bind = .{ .local = local, .mode = x.flags, .sub = if (x.sub == .none) .none else .of(try b.pat(x.sub, param)) } };
                 },
-                .pat_path => |x| .{ .path = try b.path(x.path, try b.lookup(x.path)) },
+                .pat_path => |x| .{ .path = try b.named(x.path) },
                 .pat_lit => |x| .{ .value = try b.expr(x.value) },
                 .pat_range => |x| .{ .range = .{ .start = try b.endpoint(x.start), .end = try b.endpoint(x.end), .closed = x.kind == .closed } },
                 .pat_ref => |x| .{ .ref = .{ .mutability = @fromBackingInt(@backingInt(x.mutability)), .pat = try b.pat(x.pat, param) } },
@@ -355,7 +370,7 @@ fn Builder(comptime Names: type) type {
                 .pat_slice => |x| .{ .slice = try b.sequence(P, x.elems, param) },
                 .pat_or => |x| .{ .or_ = try b.sequence(P, x.alts, param) },
                 .pat_guard => |x| .{ .guard = .{ .pat = try b.pat(x.pat, param), .cond = try b.expr(x.cond) } },
-                .pat_tuple_struct => |x| .{ .tuple_struct = .{ .path = try b.path(x.path, try b.lookup(x.path)), .elems = try b.sequence(P, x.elems, param) } },
+                .pat_tuple_struct => |x| .{ .tuple_struct = .{ .path = try b.named(x.path), .elems = try b.sequence(P, x.elems, param) } },
                 .pat_struct => |x| blk: {
                     const enabled = try b.active(x.fields);
                     const start = try reserve(h.FieldPat, b.a, &b.pattern_fields, @intCast(enabled.len));
@@ -364,7 +379,7 @@ fn Builder(comptime Names: type) type {
                         const v = try b.pat(f.pat, param);
                         b.pattern_fields.items[j] = .{ .name = b.text(f.name), .pat = v };
                     }
-                    break :blk .{ .struct_ = .{ .path = try b.path(x.path, try b.lookup(x.path)), .fields = .{ .start = start, .len = @intCast(enabled.len) }, .rest = x.rest == .yes } };
+                    break :blk .{ .struct_ = .{ .path = try b.named(x.path), .fields = .{ .start = start, .len = @intCast(enabled.len) }, .rest = x.rest == .yes } };
                 },
                 else => return error.PatternSyntax,
             };
@@ -390,7 +405,7 @@ fn Builder(comptime Names: type) type {
             const list = b.pending_stmts.items[mark..];
             const start = try reserve(h.Stmt, b.a, &b.stmts, @intCast(list.len));
             @memcpy(b.stmts.items[start..], list);
-            b.exprs.items[@backingInt(id)] = .{ .block = .{ .stmts = .{ .start = start, .len = @intCast(list.len) }, .tail = tail, .is_unsafe = x.kind == .unsafe_, .labelled = x.label != .none } };
+            b.exprs.items[@backingInt(id)] = .{ .block = .{ .stmts = .{ .start = start, .len = @intCast(list.len) }, .tail = tail, .is_unsafe = x.kind == .unsafe_, .grant = x.grant, .labelled = x.label != .none } };
             return id;
         }
         // The expansion's braces are a parser container, not a lexical scope.
@@ -473,6 +488,7 @@ fn Builder(comptime Names: type) type {
                 .expr_call => |x| .{ .call = .{ .callee = try b.expr(x.callee), .args = try b.sequence(E, x.args, false) } },
                 .expr_method => |x| .{ .method = .{ .receiver = try b.expr(x.receiver), .name = b.text(x.name), .args_generic = if (x.generics == .none) null else &(try b.genericArgs(x.generics, 0))[0], .args = try b.sequence(E, x.args, false) } },
                 .expr_field => |x| .{ .field = .{ .value = try b.expr(x.value), .name = if (x.part == .whole) b.text(x.name) else return error.InvalidField } },
+                .expr_member => |x| .{ .member = .{ .value = try b.expr(x.value), .member = try b.expr(x.member) } },
                 .expr_index => |x| .{ .index = .{ .value = try b.expr(x.value), .index = try b.expr(x.index) } },
                 .expr_if => |x| .{ .if_ = .{ .cond = try b.expr(x.cond), .then = try b.expr(x.then), .else_ = try b.opt(x.else_) } },
                 .expr_let => |x| .{ .let_ = .{ .pat = try b.pat(x.pat, false), .value = try b.expr(x.value) } },
@@ -513,10 +529,10 @@ fn Builder(comptime Names: type) type {
                         const v = try b.expr(f.value);
                         b.fields.items[j] = .{ .name = b.text(f.name), .value = v };
                     }
-                    break :blk .{ .struct_ = .{ .path = try b.path(x.path, try b.lookup(x.path)), .fields = .{ .start = start, .len = @intCast(enabled.len) }, .base = if (x.base != .none) .{ .value = try b.expr(x.base) } else if (x.rest == .yes) .rest else .none } };
+                    break :blk .{ .struct_ = .{ .path = try b.named(x.path), .fields = .{ .start = start, .len = @intCast(enabled.len) }, .base = if (x.base != .none) .{ .value = try b.expr(x.base) } else if (x.rest == .yes) .rest else .none } };
                 },
                 .expr_yeet => return error.YeetExpression,
-                .expr_for => |x| try sugar.forLoop(b, i, x),
+                .expr_for => |x| if (x.kind == .@"inline") return @import("../../ext/comptime/lower.zig").loop(b, i, x) else try sugar.forLoop(b, i, x),
                 .expr_try => |x| try sugar.question(b, i, x.value),
                 .expr_await => |x| try sugar.awaitExpr(b, i, x.value),
                 .expr_builtin => |x| try builtin.lower(b, i, x),

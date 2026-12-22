@@ -1,4 +1,5 @@
 const std = @import("std");
+const IdMap = @import("../map.zig").Map;
 const g = @import("../flow/graph.zig");
 const ty = @import("../types/ty.zig");
 const ssa = @import("../../ir/ssa/mod.zig");
@@ -12,7 +13,7 @@ const Drop = @FieldType(g.Terminator, "drop");
 // Only the owner of the monomorphic instance graph knows which drops
 // have been proved trivial. An absent entry is never that proof.
 pub const Glue = union(enum) { trivial, item: ty.Ty };
-pub const Table = std.AutoHashMapUnmanaged(ty.Ty, Glue);
+pub const Table = IdMap(ty.Ty, Glue);
 
 pub fn resolve(table: ?*const Table, t: ty.Ty) !Glue {
     const map = table orelse return error.GapDrop;
@@ -27,6 +28,7 @@ pub fn emit(c: *lower.Context, d: Drop, opts: calls.Options) !void {
         if (d.unwind != .unreachable_) return error.GapDropUnwind;
         const instances = opts.instances orelse return error.GapInstance;
         const instance = instances.get(glue.item) orelse return error.GapInstance;
+        if (instance.location) return error.InvalidDropSignature;
         if (c.ts.tag(instance.signature) != .sig) return error.InvalidSignature;
         const sig = c.ts.get(instance.signature).sig;
         const types = c.ts.items(sig.tys);
@@ -47,8 +49,8 @@ pub fn checkReceiver(ts: ty.Types, t: ty.Ty, receiver: ty.Ty) !void {
 }
 
 pub const Functions = struct {
-    by_type: std.AutoHashMapUnmanaged(ty.Ty, memory.Pointer) = .empty,
-    by_address: std.AutoHashMapUnmanaged(u32, ty.Ty) = .empty,
+    by_type: IdMap(ty.Ty, memory.Pointer) = .empty,
+    by_address: IdMap(u32, ty.Ty) = .empty,
 
     pub fn deinit(f: *Functions, a: std.mem.Allocator) void {
         f.by_type.deinit(a);
@@ -167,7 +169,7 @@ test "rust.code drop glue observes fields and mutates the original pointee" {
 
 // Each cold shim owns the source location and static payload of one
 // assertion. Only the dynamic fields have to cross the call boundary.
-pub const Assertions = std.AutoHashMapUnmanaged(g.Block, ty.Ty);
+pub const Assertions = IdMap(g.Block, ty.Ty);
 pub fn assertion(c: *lower.Context, block: g.Block, check: @FieldType(g.Terminator, "assert"), opts: calls.Options) !void {
     if (check.unwind != .unreachable_) return error.GapAssertUnwind;
     const shims = opts.assertions orelse return error.GapAssert;
@@ -190,14 +192,16 @@ pub fn assertion(c: *lower.Context, block: g.Block, check: @FieldType(g.Terminat
     const failure = try b.createBlock();
     try b.branch(try c.operand(check.cond), if (check.expected) success else failure, if (check.expected) failure else success);
     b.switchToBlock(failure);
-    var words: [2]ssa.ValueId = undefined;
+    var words: [3]ssa.ValueId = undefined;
     for (args, 0..) |arg, i| {
         const t = try c.operandType(arg);
         if (types[i].sort != .ty or types[i].term() != t) return error.InvalidAssertSignature;
         _ = try lower.Integer.of(c.ts, t);
         words[i] = try c.operand(arg);
     }
-    _ = try b.invoke(.{ .direct = instance.id }, .{ .params = (&[_]ssa.IrType{ .u64, .u64 })[0..args.len], .result = .void }, words[0..args.len]);
+    if (instance.location) words[args.len] = try c.callerLocation();
+    const n = args.len + @intFromBool(instance.location);
+    _ = try b.invoke(.{ .direct = instance.id }, .{ .params = (&[_]ssa.IrType{ .u64, .u64, .u64 })[0..n], .result = .void }, words[0..n]);
     try b.trap();
 }
 

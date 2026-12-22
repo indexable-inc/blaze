@@ -1,4 +1,5 @@
 test {
+    _ = @import("../scratch.zig");
     _ = @import("tt.zig");
     _ = @import("../ext/types/integers.zig");
     _ = @import("../ext/types/witness.zig");
@@ -16,9 +17,12 @@ const defs = @import("defs.zig");
 const tt = @import("tt.zig");
 const imports = @import("imports.zig");
 const modules = @import("modules.zig");
+const files_mod = @import("files.zig");
 const attrs_mod = @import("attrs.zig");
 const builtin = @import("builtin.zig");
 const entry = @import("../syntax/entry.zig");
+const Lane = @import("../scratch.zig").Lane;
+const exact = @import("../scratch.zig").exact;
 const Tokens = @import("../syntax/tokens.zig").Tokens;
 const A = std.mem.Allocator;
 const Def = ids.Def;
@@ -43,12 +47,16 @@ pub const Options = struct {
     deps: []const Dependency = &.{},
     prelude: ?Def = null,
     libraries: []const *const Crate = &.{},
+    /// Threads that read and parse this crate's files ahead of its walk.
+    queue: ?*files_mod.Queue = null,
     cfg: @import("cfg.zig").Set = .{},
     env: []const builtin.Env = &.{},
     outputs: []const Proc = &.{},
+    /// Shared by the crates one thread builds in turn. A crate without one makes its own in its arena.
+    lane: ?*Lane = null,
 };
 const Item = struct { name: Symbol, def: Def };
-const Map = std.AutoHashMapUnmanaged;
+const Map = @import("../map.zig").Map;
 const List = std.ArrayList;
 const Slice = struct { start: usize = 0, len: usize = 0 };
 const Key = struct { owner: Def, name: Symbol };
@@ -56,6 +64,10 @@ const BufferData = struct { tokens: tt.View, src: Str };
 
 pub const Crate = struct {
     a: A,
+    /// Both are valid only while the crate is being built.
+    scratch: *@import("../scratch.zig").Scratch,
+    work: A,
+    files: *files_mod.Files,
     options: Options,
     symbols: *Symbols,
     table: imports.Table,
@@ -67,7 +79,8 @@ pub const Crate = struct {
     buffers: List(defs.Source) = .empty,
     data: List(BufferData) = .empty,
     rows: std.MultiArrayList(defs.Row) = .empty,
-    metadata: List(attrs_mod.Attrs) = .empty,
+    /// Most definitions share `plain`.
+    metadata: List(*attrs_mod.Attrs) = .empty,
     langs: List(Item) = .empty,
     diagnostics: List(Item) = .empty,
     issues: List(defs.Fault) = .empty,
@@ -81,7 +94,8 @@ pub const Crate = struct {
     edges: []Def = &.{},
     ranges: []Slice = &.{},
     traits: Map(Def, []const Def) = .empty,
-    foreign: Map(ids.Crate, *const Crate) = .empty,
+    /// By crate number: the crates whose definitions this one can name.
+    foreign: List(?*const Crate) = .empty,
     matchers: Map(Arm, @import("match.zig").Matcher) = .empty,
     emitted: @import("builtin/scope.zig").Emitted = .{},
     current: Snapshot = .{},
@@ -90,19 +104,24 @@ pub const Crate = struct {
     history: Map(Key, List(Change)) = .empty,
     contexts: List(Def) = .empty,
 
+    const plain: attrs_mod.Attrs = .{};
     pub const Snapshot = struct { end: usize = 0, parent: ?usize = null };
     const Frame = struct { start: usize, caller: Snapshot };
     pub const Arm = struct { def: Def, at: u32 };
     const Change = struct { revision: usize, def: ?Def };
     fn borrow(c: *Crate, other: *const Crate) !void {
         if (other.symbols != c.symbols or other.options.id == c.options.id) return error.InvalidDependency;
-        if (c.foreign.get(other.options.id)) |prev| {
+        const id = @backingInt(other.options.id);
+        if (id < c.foreign.items.len) if (c.foreign.items[id]) |prev| {
             if (prev != other) return error.InvalidDependency;
             return;
-        }
-        try c.foreign.put(c.a, other.options.id, other);
-        var it = other.foreign.iterator();
-        while (it.next()) |e| try c.foreign.put(c.a, e.key_ptr.*, e.value_ptr.*);
+        };
+        const len = @max(id + 1, c.foreign.items.len, other.foreign.items.len);
+        try c.foreign.appendNTimes(c.a, null, len - c.foreign.items.len);
+        c.foreign.items[id] = other;
+        for (other.foreign.items, 0..) |x, i| if (x) |crate| {
+            c.foreign.items[i] = crate;
+        };
         try c.table.borrow(&other.table);
     }
 
@@ -118,10 +137,10 @@ pub const Crate = struct {
     }
 
     pub fn mark(c: *Crate, boundary: Def, name: Symbol, d: ?Def) !void {
-        const e = try c.history.getOrPut(c.a, .{ .owner = boundary, .name = name });
+        const e = try c.history.getOrPut(c.work, .{ .owner = boundary, .name = name });
         if (!e.found_existing) e.value_ptr.* = .empty;
         c.current.end += 1;
-        try e.value_ptr.append(c.a, .{ .revision = c.current.end, .def = d });
+        try e.value_ptr.append(c.work, .{ .revision = c.current.end, .def = d });
     }
     pub fn textual(c: *const Crate, owner: Def, name: Symbol) ?Def {
         var pos = owner;
@@ -141,7 +160,7 @@ pub const Crate = struct {
     }
     pub fn reopen(c: *Crate, caller: Snapshot) !void {
         const frame = c.frames.items.len;
-        try c.frames.append(c.a, .{ .start = c.current.end, .caller = caller });
+        try c.frames.append(c.work, .{ .start = c.current.end, .caller = caller });
         c.current.parent = frame;
     }
     pub fn atSite(c: *const Crate, boundary: Def, name: Symbol, site: Snapshot) ?Def {
@@ -162,9 +181,10 @@ pub const Crate = struct {
         }
     }
     pub fn home(c: *const Crate, d: Def) *const Crate {
-        return if (d.owner() == c.options.id) c else c.foreign.get(d.owner()).?;
+        return if (d.owner() == c.options.id) c else c.foreign.items[d.crate].?;
     }
-    pub fn row(c: *const Crate, d: Def) defs.Row {
+    /// Inline, so that a caller which wants one column loads one column.
+    pub inline fn row(c: *const Crate, d: Def) defs.Row {
         return c.home(d).rows.get(d.index);
     }
     pub fn children(c: *const Crate, d: Def) []const Def {
@@ -328,9 +348,11 @@ pub const Crate = struct {
     }
     pub fn add(c: *Crate, r: defs.Row, m: attrs_mod.Attrs) !Def {
         const d = try Def.init(c.options.id, @intCast(c.rows.len));
-        try c.rows.append(c.a, r);
-        try c.sites.append(c.a, c.current);
-        try c.metadata.append(c.a, m);
+        try c.rows.append(c.work, r);
+        try c.sites.append(c.work, c.current);
+        const own: *attrs_mod.Attrs = if (std.meta.eql(m, plain)) @constCast(&plain) else try c.a.create(attrs_mod.Attrs);
+        if (own != &plain) own.* = m;
+        try c.metadata.append(c.work, own);
         if (m.lang) |s| try c.langs.append(c.a, .{ .name = s, .def = d });
         if (m.diagnostic) |s| try c.diagnostics.append(c.a, .{ .name = s, .def = d });
         try c.owners.put(c.a, r.place, c.ast(r.place.buffer).rows.len, d);
@@ -339,8 +361,11 @@ pub const Crate = struct {
     pub fn parse(c: *Crate, v: tt.View, src: Str, from: @FieldType(defs.Source, "from"), kind: entry.Entry) !Place {
         var tokens = v;
         tokens.buffer = @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));
+        const top = c.scratch.mark();
+        defer c.scratch.rewind(top);
+        const a = c.scratch.allocator();
         const parser = @import("../syntax/parse.zig");
-        var parsed = if (kind == .file or kind == .items or kind == .impl_items or kind == .trait_items or kind == .foreign_items) try parser.parseFull(c.a, &tokens.tokens) else try parser.parse(c.a, &tokens.tokens, kind, 0);
+        var parsed = if (kind == .file or kind == .items or kind == .impl_items or kind == .trait_items or kind == .foreign_items) try parser.parseFull(a, &tokens.tokens) else try parser.parse(a, &tokens.tokens, kind, 0);
         // Fragment parsing leaves nested functions as outlines. Complete their
         // bodies in the same tree so every place keeps its buffer and index.
         if (kind == .stmts or kind == .whole_expr or kind == .whole_ty or kind == .whole_pat) {
@@ -348,12 +373,12 @@ pub const Crate = struct {
                 const n: tree.Index = @fromBackingInt(@as(u32, @intCast(i)));
                 if (parsed.tree.tag(n) != .lazy_body) continue;
                 const range = parsed.tree.as(.lazy_body, n).body;
-                var state: parser.Parser = .{ .a = c.a, .tokens = &tokens.tokens, .tree = parsed.tree, .pos = @backingInt(range.start), .current = .l_brace, .full = true };
-                defer state.scratch.deinit(c.a);
+                var state: parser.Parser = .{ .a = a, .tokens = &tokens.tokens, .tree = parsed.tree, .pos = @backingInt(range.start), .current = .l_brace, .full = true };
+                defer state.scratch.deinit(a);
                 const body = @import("../syntax/stmts.zig").block(&state, .plain, .none) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.Syntax => {
-                        try state.tree.errors.append(c.a, .{ .token = state.at(), .message = state.message });
+                        try state.tree.errors.append(a, .{ .token = state.at(), .message = state.message });
                         parsed.tree = state.tree;
                         continue;
                     },
@@ -364,18 +389,42 @@ pub const Crate = struct {
                 parsed.tree = state.tree;
             }
         }
+        return c.source(.{ .view = tokens, .src = src, .tree = try parsed.tree.exact(c.a, attrs_mod.conditional(&parsed.tree, tokens)), .node = parsed.node }, from);
+    }
+    /// The next buffer of this crate.
+    pub fn source(c: *Crate, parsed: files_mod.Parsed, from: @FieldType(defs.Source, "from")) !Place {
+        var tokens = parsed.view;
+        tokens.buffer = @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));
+        const kept = parsed.tree;
+        const src = parsed.src;
         const p: Place = .{ .buffer = tokens.buffer, .node = parsed.node };
-        try c.buffers.append(c.a, .{ .tokens = tokens.tokens, .tree = parsed.tree, .from = from });
-        try c.data.append(c.a, .{ .tokens = tokens, .src = src });
-        try c.owners.addBuffer(c.a, parsed.tree.rows.len);
+        try c.buffers.append(c.work, .{ .tokens = tokens.tokens, .tree = kept, .from = from });
+        try c.data.append(c.work, .{ .tokens = tokens, .src = src });
+        try c.owners.addBuffer(c.a, kept.rows.capacity);
         c.bytes += src.len;
-        for (parsed.tree.errors.items) |e| try c.issues.append(c.a, .{ .place = p, .token = e.token, .code = .syntax, .text = e.message });
-        if (from == .call) try c.outputs.put(c.a, from.call, p);
+        for (kept.errors.items) |e| try c.issues.append(c.a, .{ .place = p, .token = e.token, .code = .syntax, .text = e.message });
+        if (from == .call) try c.outputs.put(c.work, from.call, p);
         return p;
+    }
+    /// Leave the lane: what later stages read moves to `c.a` at its exact size.
+    fn settle(c: *Crate) !void {
+        try c.table.settle(c.a);
+        c.rows = try exact(defs.Row, c.a, c.rows, 0);
+        c.metadata = .fromOwnedSlice(try c.a.dupe(*attrs_mod.Attrs, c.metadata.items));
+        c.buffers = .fromOwnedSlice(try c.a.dupe(defs.Source, c.buffers.items));
+        c.data = .fromOwnedSlice(try c.a.dupe(BufferData, c.data.items));
+        c.outputs = try c.outputs.clone(c.a);
+        c.params = try c.params.clone(c.a);
+        c.sites = .empty;
+        c.frames = .empty;
+        c.history = .empty;
+        c.scratch = undefined;
+        c.files = undefined;
+        c.work = undefined;
     }
     fn finish(c: *Crate) !void {
         // Blocks add definitions and imports while their bodies are walked.
-        var lexical = std.heap.ArenaAllocator.init(c.a);
+        var lexical = std.heap.ArenaAllocator.init(c.scratch.child);
         defer lexical.deinit();
         var next: usize = 0;
         while (next < c.rows.len) : (next += 1) {
@@ -436,7 +485,15 @@ pub const Crate = struct {
 /// All buffers and query results live in the caller's crate arena.
 pub fn build(a: A, o: Options) !Crate {
     const root = try Def.init(o.id, 0);
-    var c: Crate = .{ .a = a, .options = o, .symbols = o.symbols, .table = try .init(a, o.symbols, root, o.edition) };
+    var own: Lane = .init(a);
+    defer own.deinit();
+    const lane = o.lane orelse &own;
+    defer _ = lane.work.reset(.free_all);
+    const work = lane.work.allocator();
+    // Another thread may still hold a file of this crate when the crate is done.
+    const files = try a.create(files_mod.Files);
+    files.* = .{ .a = a, .symbols = o.symbols, .edition = o.edition, .cfg = o.cfg, .read = o.read, .queue = o.queue };
+    var c: Crate = .{ .a = a, .scratch = &lane.scratch, .work = work, .files = files, .options = o, .symbols = o.symbols, .table = try .init(work, o.symbols, root, o.edition) };
     c.table.prelude = o.prelude;
     for (o.deps) |dep| {
         const other = dep.crate;
@@ -444,9 +501,10 @@ pub fn build(a: A, o: Options) !Crate {
         try c.table.external(try c.intern(dep.name), other.table.root);
     }
     for (o.outputs) |*out| try c.provided.put(a, out.call, out);
-    const src = try o.read(a, o.file);
-    const v = try tt.lex(a, o.symbols, src, o.edition);
-    const p = try c.parse(v, src, .{ .file = o.file }, .file);
+    defer files.over.store(true, .monotonic);
+    const first = try files_mod.parse(a, c.scratch, o.symbols, try o.read(a, o.file), o.edition);
+    try files.ask(c.scratch, &first, .root(o.file));
+    const p = try c.source(first, .{ .file = o.file });
     if (c.ast(p.buffer).tag(p.node) != .root) return error.InvalidCrateRoot;
     const node = c.ast(p.buffer).as(.root, p.node);
     const m = try attrs_mod.read(&c, p, node.attrs);
@@ -477,6 +535,7 @@ pub fn build(a: A, o: Options) !Crate {
         try @import("collect.zig").run(&c, p, node.items);
     }
     try c.finish();
+    try c.settle();
     return c;
 }
 

@@ -1,5 +1,6 @@
 //! One immutable item database and interner per cache. Storage lives in the caller's arena.
 const std = @import("std");
+const IdMap = @import("../map.zig").Map;
 const ty = @import("../types/ty.zig");
 const Def = @import("../ids.zig").Def;
 const items_api = @import("../items/query.zig");
@@ -37,11 +38,11 @@ pub fn Cache(comptime Q: type) type {
         arena: std.mem.Allocator,
         types: ty.Types,
         items: Q,
-        answers: std.AutoHashMapUnmanaged(ty.Ty, ?Layout) = .empty,
-        tails: std.AutoHashMapUnmanaged(ty.Ty, ?Metadata) = .empty,
-        substitutions: std.AutoHashMapUnmanaged(Sub, ty.Term) = .empty,
+        answers: IdMap(ty.Ty, ?Layout) = .empty,
+        tails: IdMap(ty.Ty, ?Metadata) = .empty,
+        substitutions: IdMap(Sub, ty.Term) = .empty,
         depth: u32 = 0,
-        /// Evaluates the constants and aliases left in a field's type.
+        /// Evaluates the constants, aliases and witnesses left in a field's type.
         normalizer: ?Normalizer = null,
 
         const Self = @This();
@@ -136,25 +137,59 @@ pub fn Cache(comptime Q: type) type {
         }
 
         fn enumLayout(self: *Self, def: *const Adt, args: ty.List) anyerror!Layout {
+            return layout.enumeration(self.arena, try self.variantsOf(def, args), def.repr);
+        }
+
+        /// The first padding byte of a struct or union; see `layout.gap`.
+        pub fn gap(self: *Self, t: ty.Ty) anyerror!?u64 {
+            const a = self.types.get(t).adt;
+            const def = try self.items.adt(a.def);
+            if (def.kind == .enum_) return error.InvalidVariantCount;
+            const whole = try self.get(t);
+            return layout.gap(self.arena, whole, try self.fieldLayouts(def.variants[0].fields, a.args), def.kind == .union_);
+        }
+
+        /// The variant of an enum that zero bytes spell; see `atZero`.
+        pub fn zeroVariant(self: *Self, t: ty.Ty) anyerror!?usize {
+            const a = self.types.get(t).adt;
+            const def = try self.items.adt(a.def);
+            if (def.kind != .enum_) return error.InvalidVariantCount;
+            return layout.variants_api.atZero(try self.get(t), try self.variantsOf(def, a.args));
+        }
+
+        fn variantsOf(self: *Self, def: *const Adt, args: ty.List) anyerror![]const layout.variants_api.Variant {
             const variants = try self.arena.alloc(layout.variants_api.Variant, def.variants.len);
+            for (def.variants, try self.discriminants(def), variants) |variant, value, *out| {
+                out.* = .{ .fields = try self.fieldLayouts(variant.fields, args), .discriminant = value };
+            }
+            return variants;
+        }
+
+        /// The declared value of each variant.
+        pub fn discriminants(self: *Self, def: *const Adt) anyerror![]const i128 {
+            const values = try self.arena.alloc(i128, def.variants.len);
             var next: i128 = 0;
-            for (def.variants, variants) |variant, *out| {
+            for (def.variants, values) |variant, *out| {
                 if (variant.discriminant == .explicit) {
                     const term = try self.types.make(.{ .ct_unevaluated = .{ .def = variant.discriminant.explicit, .args = .no_args } });
                     const value = try self.normal(term);
                     if (self.types.tag(value) != .ct_int) return error.GapExplicitDiscriminant;
                     next = try signedInteger(self.types.get(value).ct_int);
                 }
-                out.* = .{ .fields = try self.fieldLayouts(variant.fields, args), .discriminant = next };
+                out.* = next;
                 next = try std.math.add(i128, next, 1);
             }
-            return layout.enumeration(self.arena, variants, def.repr);
+            return values;
         }
 
         fn pattern(self: *Self, t: ty.Ty) anyerror!Layout {
             const p = self.types.get(t).pattern;
             var out = try self.get(p.ty);
-            if (p.kind == .non_null) return layout.pointer(true, try self.metadata(self.types.get(p.ty).ptr.ty));
+            if (p.kind == .non_null) {
+                const base = self.types.get(p.ty);
+                if (base != .ptr) return error.InvalidPatternBase;
+                return layout.pointer(true, try self.metadata(base.ptr.ty));
+            }
             if (self.types.tag(p.ty) != .prim or out.size == 0) return error.InvalidPatternBase;
             const range = if (p.kind == .alternatives) try self.widest(p.alternatives, out) else try self.interval(t, out);
             out.niche = .{ .width = @intCast(out.size), .start = range.start, .end = range.end };
@@ -206,13 +241,13 @@ pub fn Cache(comptime Q: type) type {
 
         fn normal(self: *Self, t: ty.Term) anyerror!ty.Term {
             const f = self.types.flags(t);
-            if (!f.has_unevaluated and !f.has_alias) return t;
+            if (!f.has_unevaluated and !f.has_alias and !f.has_via) return t;
             const n = self.normalizer orelse return t;
             return n.run(n.context, t);
         }
 
         // Only follow the tail. Asking for the full pointee layout breaks recursive lists.
-        fn metadata(self: *Self, t: ty.Ty) anyerror!Metadata {
+        pub fn metadata(self: *Self, t: ty.Ty) anyerror!Metadata {
             if (self.depth >= 256) return error.GapLayoutDepth;
             const entry = try self.tails.getOrPut(self.arena, t);
             if (entry.found_existing) return entry.value_ptr.* orelse error.RecursiveLayout;

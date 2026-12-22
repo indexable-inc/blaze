@@ -68,7 +68,8 @@ pub const Outlives = struct {
     at: hir.Expr,
     /// Fn, impl, trait or type. For an opaque type, `predicate` indexes its `itemBounds`.
     def: Def,
-    predicate: u32,
+    /// Null: no predicate, but a `'static` in the header of impl `def`.
+    predicate: ?u32,
     /// All arguments of `def`, regions erased.
     args: ty.List,
     /// The instantiated left side: a type or a region, erased.
@@ -78,6 +79,8 @@ pub const Outlives = struct {
 };
 
 pub const Typed = struct {
+    /// What an instance replaced the owner's generics with.
+    args: ty.List = .no_args,
     expr_ty: []const ty.Ty,
     /// Range of `adjusts` for expression i is `adjust_at[i]..adjust_at[i + 1]`.
     adjust_at: []const u32,
@@ -105,7 +108,7 @@ pub const Typed = struct {
 };
 
 /// `a` and `b` can mention inference variables: read them only while the body's interner lives.
-pub const Fault = struct { origin: hir.Origin, code: Code, a: ty.Term = .err, b: ty.Term = .err, name: ids.Symbol = .empty };
+pub const Fault = struct { origin: hir.Origin, code: Code, a: ty.Term = .err, b: ty.Term = .err, name: ids.Symbol = .empty, member: bool = false };
 /// rustc's code where one exists. `gap` is legal Rust that blaze does not check yet.
 pub const Code = enum(u16) {
     gap = 0,
@@ -139,6 +142,13 @@ pub const Code = enum(u16) {
     integer_out_of_range = 10001,
     invalid_place = 70,
     needs_unsafe = 133,
+    // blaze edition rules have no rustc number.
+    wildcard_enum_arm = 60001,
+    // 60002 to 60004 are flow faults.
+    write_the_type = 60005,
+    no_such_member = 60006,
     not_const = 15,
+    /// A type that stands for the members of an `inline for` reaches code outside it.
+    member_escapes = 2,
     other = 1,
 };

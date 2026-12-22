@@ -4,6 +4,7 @@
 const std = @import("std");
 const tokens = @import("tokens.zig");
 const A = std.mem.Allocator;
+const Hazards = @import("../ext/safe/hazard.zig").Set;
 
 pub const Index = enum(u32) {
     /// Node 0 is the root, which nothing refers to. An absent child is 0.
@@ -44,7 +45,9 @@ pub const FnFlags = packed struct(u32) {
     is_default: bool = false,
     variadic: bool = false,
     is_final: bool = false,
-    _: u23 = 0,
+    /// `unsafe(ptr) fn`: the body is not one big unsafe block.
+    names_hazard: bool = false,
+    _: u22 = 0,
 };
 pub const ItemFlags = packed struct(u32) {
     is_unsafe: bool = false,
@@ -92,7 +95,7 @@ pub const Node = union(enum(u8)) {
     /// Members are `item_fn`, `item_static`, `item_type` or `item_macro_call`.
     item_foreign_mod: struct { attrs: List, flags: ItemFlags, abi: OptToken, items: List },
     /// `body` is a `block`, a `lazy_body`, or none for a declaration.
-    item_fn: struct { attrs: List, vis: Index, name: Token, flags: FnFlags, abi: OptToken, generics: Index, params: List, ret: Index, effects: Range = .{ .start = @fromBackingInt(0), .end = @fromBackingInt(0) }, body: Index },
+    item_fn: struct { attrs: List, vis: Index, name: Token, flags: FnFlags, abi: OptToken, generics: Index, params: List, ret: Index, hazards: Hazards = .{}, effects: Range = .{ .start = @fromBackingInt(0), .end = @fromBackingInt(0) }, body: Index },
     item_struct: struct { attrs: List, vis: Index, name: Token, generics: Index, data: Index },
     item_union: struct { attrs: List, vis: Index, name: Token, generics: Index, data: Index },
     item_enum: struct { attrs: List, vis: Index, name: Token, generics: Index, variants: List },
@@ -149,7 +152,8 @@ pub const Node = union(enum(u8)) {
     /// Segments are `segment` nodes. `global` means a leading `::`.
     /// With `qself`, `<qself as a::b>::c` has the segments a, b, c and `trait_len` 2;
     /// `<qself>::c` has `trait_len` 0.
-    path: struct { global: enum(u32) { no, yes }, qself: Index, trait_len: u32, segments: List },
+    /// With `expected`, the type is left out: `.c` has the segment c, `.{ .. }` has none.
+    path: struct { global: enum(u32) { no, yes, expected }, qself: Index, trait_len: u32, segments: List },
     /// The name is the node's token: an identifier, `self`, `Self`, `super`, `crate`,
     /// or `$crate` as the one token `kw_crate` with the macro's context.
     segment: struct { args: Index },
@@ -227,7 +231,8 @@ pub const Node = union(enum(u8)) {
 
     // Expressions
     /// The last `stmt_expr` without a semicolon is the tail.
-    block: struct { kind: BlockKind, label: OptToken, attrs: List, stmts: List },
+    /// `grant` is what an `unsafe_` block allows.
+    block: struct { kind: BlockKind, grant: Hazards = .{}, label: OptToken, attrs: List, stmts: List },
     /// A function body not parsed yet. `body` includes the braces.
     lazy_body: struct { body: Range },
     lit: struct {},
@@ -245,6 +250,8 @@ pub const Node = union(enum(u8)) {
     /// second half of the float token `0.1` is named by `part`.
     expr_field: struct { value: Index, name: Token, part: enum(u32) { whole, first, second } },
     expr_index: struct { value: Index, index: Index },
+    /// `x.[f]`: the field of `x` that the value `f` stands for.
+    expr_member: struct { value: Index, member: Index },
     expr_try: struct { value: Index },
     expr_await: struct { value: Index },
     /// `cond` may contain `expr_let` joined by `and_`.
@@ -253,7 +260,7 @@ pub const Node = union(enum(u8)) {
     expr_match: struct { value: Index, arms: List },
     arm: struct { attrs: List, pat: Index, guard: Index, body: Index },
     expr_while: struct { label: OptToken, cond: Index, body: Index },
-    expr_for: struct { label: OptToken, pat: Index, iter: Index, body: Index, is_await: enum(u32) { no, yes } },
+    expr_for: struct { label: OptToken, pat: Index, iter: Index, body: Index, kind: enum(u32) { plain, await, @"inline" } },
     expr_loop: struct { label: OptToken, body: Index },
     expr_break: struct { label: OptToken, value: Index },
     expr_continue: struct { label: OptToken },
@@ -299,6 +306,18 @@ pub const Tree = struct {
         self.extra.deinit(a);
         self.errors.deinit(a);
         self.* = undefined;
+    }
+
+    /// A copy at its exact size, for a tree built in scratch memory, with room for `paths` more
+    /// attributes of one segment.
+    pub fn exact(self: *const Tree, a: A, paths: usize) A.Error!Tree {
+        var extra: std.ArrayList(u32) = try .initCapacity(a, self.extra.items.len + paths * comptime (1 + words(@FieldType(Node, "path")) + words(@FieldType(Node, "attr"))));
+        extra.appendSliceAssumeCapacity(self.extra.items);
+        return .{
+            .rows = try @import("../scratch.zig").exact(Row, a, self.rows, 3 * paths),
+            .extra = extra,
+            .errors = .fromOwnedSlice(try a.dupe(Error, self.errors.items)),
+        };
     }
 
     pub fn tag(self: *const Tree, n: Index) Tag {

@@ -1,6 +1,7 @@
 //! An imported macro may emit textual declarations after its caller's module
 //! has closed. Order them by invocation site, never by expansion completion.
 const std = @import("std");
+const IdMap = @import("../../map.zig").Map;
 const ids = @import("../../ids.zig");
 const tt = @import("../tt.zig");
 const Crate = @import("../crate.zig").Crate;
@@ -9,7 +10,7 @@ const Snapshot = Crate.Snapshot;
 const Key = struct { scope: Def, name: ids.Symbol };
 
 pub const Emitted = struct {
-    names: std.AutoHashMapUnmanaged(Key, std.ArrayList(Def)) = .empty,
+    names: IdMap(Key, std.ArrayList(Def)) = .empty,
 
     fn earlier(c: *const Crate, left: Snapshot, right: Snapshot) bool {
         var a = left;
@@ -157,10 +158,13 @@ pub fn invoke(c: *Crate, d: Def, p: Place, args: tree.Range, scope: Def) !@impor
 pub fn declarative(c: *Crate, d: Def, source: tt.View, raw_first: u32, raw_last: u32) !@import("../../syntax/tokens.zig").Tokens {
     const h = c.home(d);
     const r = c.row(d);
-    const normalized = try tt.macroInput(c.a, source, raw_first, raw_last);
+    // Matching keeps nothing but the winning arm's output.
+    const mark = c.scratch.mark();
+    defer c.scratch.rewind(mark);
+    const scratch = c.scratch.allocator();
+    const normalized = try tt.macroInput(scratch, source, raw_first, raw_last);
     const input = normalized.view;
-    const first = normalized.start;
-    const last = normalized.end;
+    var whole: @import("../match.zig").Input = .{ .view = input, .first = normalized.start, .last = normalized.end };
     const v = h.view(r.place.buffer);
     const node = h.ast(r.place.buffer).get(r.place.node);
     const body = switch (node) {
@@ -183,19 +187,19 @@ pub fn declarative(c: *Crate, d: Def, source: tt.View, raw_first: u32, raw_last:
         if (rhs >= end or (!single and tags[close + 1] != .fat_arrow) or v.mate[rhs] <= rhs or v.mate[rhs] >= end) return error.InvalidTemplate;
         const key: Crate.Arm = .{ .def = d, .at = i };
         const matcher = c.matchers.get(key) orelse blk: {
-            const compiled = try @import("../match.zig").compile(c.a, v, i + 1, close);
+            const compiled = try @import("../match.zig").compile(c.a, scratch, v, i + 1, close);
             try c.matchers.put(c.a, key, compiled);
             break :blk compiled;
         };
-        if (try matcher.match(c.a, input, first, last, @import("../../syntax/parse.zig").parse)) |caps| {
+        if (try matcher.matchIn(scratch, &whole, @import("../../syntax/parse.zig").parse)) |caps| {
             try c.contexts.append(c.a, d);
-            const mark: ids.Context = @fromBackingInt(@as(u32, @intCast(c.contexts.items.len)));
+            const context: ids.Context = @fromBackingInt(@as(u32, @intCast(c.contexts.items.len)));
             const mode = transparency(c, d);
             const caller = source.tokens.context(raw_first -| 1);
-            return @import("../transcribe.zig").marked(c.a, v, rhs + 1, v.mate[rhs], input, caps, .{
-                .context = if (mode == .transparent) caller else mark,
-                .crate_keyword = if (mode == .@"opaque") mark else .root,
-                .dollar_crate = mark,
+            return @import("../transcribe.zig").marked(c.a, scratch, v, rhs + 1, v.mate[rhs], input, caps, .{
+                .context = if (mode == .transparent) caller else context,
+                .crate_keyword = if (mode == .@"opaque") context else .root,
+                .dollar_crate = context,
                 .foreign = if (h == c) null else .{ .from = h.contexts.items, .to = &c.contexts },
             });
         }

@@ -1,6 +1,7 @@
 //! Forward may-analysis. Unavailable, moved and assigned-since-storage-live
 //! are independent: a moved immutable binding still cannot be assigned twice.
 const std = @import("std");
+const IdMap = @import("../../map.zig").Map;
 const g = @import("../graph.zig");
 const Origin = @import("../../body/hir.zig").Origin;
 const Fault = @import("../fault.zig").Fault;
@@ -44,7 +45,7 @@ const Key = struct {
     }
 };
 const Paths = struct {
-    ids: std.AutoHashMapUnmanaged(Key, g.Local) = .empty,
+    ids: IdMap(Key, g.Local) = .empty,
     nodes: []Path = &.{},
 
     fn intern(self: *Paths, a: std.mem.Allocator, b: *const g.Body, p: g.Place) !void {
@@ -159,6 +160,12 @@ const Analysis = struct {
 
     fn partial(self: *Analysis, id: g.Local) bool {
         return self.paths.nodes.len != 0 and self.paths.nodes[@backingInt(id)].first != .ret;
+    }
+
+    fn divided(self: *Analysis, place: g.Place) bool {
+        var id = place.local;
+        for (self.body.projection(place)) |step| id = self.paths.ids.get(Key.of(id, step) orelse return false) orelse return false;
+        return self.partial(id);
     }
 
     fn unlink(self: *Analysis, id: g.Local) g.Local {
@@ -413,7 +420,7 @@ const Analysis = struct {
                     .ambiguous => self.owe(.linear_context),
                     .call => |c| {
                         self.plan.reached[@backingInt(id)] = true;
-                        if (self.partial(v.place.local) and self.fault == null) self.fault = .{ .origin = self.origin, .code = .moved };
+                        if (self.divided(v.place) and self.fault == null) self.fault = .{ .origin = self.origin, .code = .moved };
                         self.read(c.context);
                     },
                 } else {} else self.owe(owed);
