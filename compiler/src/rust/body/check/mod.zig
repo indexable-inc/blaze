@@ -291,6 +291,7 @@ pub fn Context(comptime Q: type) type {
                 if (column == 0 and c.ts.tag(v.*) == .arbitrary_int)
                     try @import("integers.zig").checkLiteral(c, @fromBackingInt(@as(u32, @intCast(i))), v.*);
             };
+            try c.sizes();
             for (c.changes.items) |*ch| ch.adjustment.target = try c.finish(ch.adjustment.target);
             for (c.pat_derefs) |ds| for (@constCast(ds)) |*v| {
                 v.* = try c.finish(v.*);
@@ -319,6 +320,30 @@ pub fn Context(comptime Q: type) type {
             }
             try ops.validate(c);
             try comptime_check.contained(c);
+        }
+        /// A binding holds its value, so its type has a known size.
+        fn sizes(c: *C) !void {
+            const sized = c.q.lang(.sized) orelse return;
+            var proven: std.AutoHashMapUnmanaged(T, void) = .empty;
+            var s = types.solve.Solver(Q).init(c.q, &c.table, c.cache, try calls.environment(c));
+            for (c.b.locals, c.local_ty) |local, v| {
+                // `items/wf.zig` checks a function's, by `unsized_fn_params`. Nothing checks a closure's yet.
+                if (local.kind == .param or local.kind == .self) continue;
+                switch (c.ts.get(v)) {
+                    .prim => |p| if (p != .str) continue,
+                    .ref, .ptr, .array, .fn_ptr, .fn_def, .closure, .arbitrary_int => continue,
+                    else => {},
+                }
+                if ((try proven.getOrPut(c.a, v)).found_existing) continue;
+                const goal = try s.traitGoal(sized, try c.ts.list(&.{.of(.ty, v)}));
+                const result = try s.prove(goal);
+                switch (result.status) {
+                    .yes => {},
+                    .no => return c.report(local.origin, .unsatisfied_bound, goal, result.failed orelse .err),
+                    .ambiguous => return error.GapBindingSize,
+                    .overflow => return error.ObligationOverflow,
+                }
+            }
         }
         pub fn written(c: *C, id: h.TyNode, on: @FieldType(t.Typed.Annotation, "on")) !T {
             const raw = try c.lowered(id);

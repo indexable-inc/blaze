@@ -312,6 +312,28 @@ test "rust.body arms without an expected type convert in the order they are writ
     }
 }
 
+test "rust.body a binding has a known size" {
+    const decl =
+        \\ #[lang="sized"] trait Sized{} #[lang="deref"] trait Deref{#[lang="deref_target"] type Target:?Sized; fn deref(&self)->&Self::Target;}
+        \\ trait D{} struct S<T:?Sized>(u8,T); trait P{type A:?Sized; type B;} fn any<T>()->T{loop{}}
+    ;
+    const cases = [_]struct { []const u8, ?typed.Code }{
+        .{ "fn f<X:?Sized>(x:&X){let _:X; let y=x; let ref z=*x;}", null },
+        .{ "fn f<X>(x:X){let y=x; let z:S<X>;}", null },
+        .{ "fn f<X:?Sized+P>(){let y:X::B; let z=(any::<X::B>(),1u8);}", null },
+        .{ "fn f<X:?Sized>(){let y:X;}", .unsatisfied_bound },
+        .{ "fn f<X:?Sized>(x:&X){let y=*x;}", .unsatisfied_bound },
+        .{ "fn f<X:?Sized>(){let (y,z):(S<X>,u8);}", .unsatisfied_bound },
+        .{ "fn f<X:P>(){let y:X::A;}", .unsatisfied_bound },
+        .{ "fn f(){let y:[u8];}", .unsatisfied_bound },
+        .{ "fn f(x:&dyn D){match *x{y=>{}}}", .unsatisfied_bound },
+    };
+    inline for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        try std.testing.expectEqual(case[1], try check(case[0] ++ decl));
+    }
+}
+
 test "rust.body inference learns from every goal that has one answer" {
     const decl =
         \\ #[lang="sized"] trait Sized{} #[lang="copy"] trait Copy{} impl Copy for u8{}
