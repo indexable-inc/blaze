@@ -346,6 +346,7 @@ pub fn Context(comptime Q: type) type {
                     try @import("integers.zig").checkLiteral(c, @fromBackingInt(@as(u32, @intCast(i))), v.*);
             };
             try c.sizes();
+            try c.objects();
             for (c.changes.items) |*ch| ch.adjustment.target = try c.finish(ch.adjustment.target);
             for (c.pat_derefs) |ds| for (@constCast(ds)) |*v| {
                 v.* = try c.finish(v.*);
@@ -379,6 +380,12 @@ pub fn Context(comptime Q: type) type {
             }
             try ops.validate(c);
             try comptime_check.contained(c);
+        }
+        /// Every object type in a body is one that it writes, or that an item with a check of its own names.
+        fn objects(c: *C) !void {
+            var seen: std.AutoHashMapUnmanaged(T, void) = .empty;
+            for (c.ty_nodes, c.b.ty_nodes) |v, origin|
+                if (try @import("../../items/object.zig").refused(c.q, c.a, c.ts, v, &seen) != null) return c.report(origin, .no_object, v, .err);
         }
         /// A binding holds its value, so its type has a known size.
         fn sizes(c: *C) !void {

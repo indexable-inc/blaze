@@ -211,6 +211,10 @@ pub fn Database(comptime Names: type) type {
             pub fn trait(q: *Q, d: Def) Error!*const query.Trait {
                 return (try cache.ask(q, d, .trait, query.Trait, @import("data.zig").trait));
             }
+            /// Whether `dyn d` can exist.
+            pub fn objectSafe(q: *Q, d: Def) Error!bool {
+                return (try cache.ask(q, d, .objectSafe, bool, @import("object.zig").compatible)).*;
+            }
             pub fn impl(q: *Q, d: Def) Error!*const query.Impl {
                 return (try cache.ask(q, d, .impl, query.Impl, @import("data.zig").impl));
             }
