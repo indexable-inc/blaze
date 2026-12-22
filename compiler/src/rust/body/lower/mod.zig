@@ -1,4 +1,5 @@
 const std = @import("std");
+const nesting = @import("../../nesting.zig");
 const IdMap = @import("../../map.zig").Map;
 const h = @import("../hir.zig");
 const t = @import("../../syntax/tree.zig");
@@ -381,7 +382,7 @@ fn Builder(comptime Names: type) type {
             return .{ .path = .{ .path = p, .value = if (lone) .none else .of(try b.push(i, .{ .path = p })) } };
         }
         pub fn pat(b: *B, i: I, param: bool) Error!P {
-            if (b.depth >= 256) return error.BodyDepth;
+            if (b.depth >= nesting.limit) return error.BodyDepth;
             b.depth += 1;
             defer b.depth -= 1;
             const tr = b.tree();
@@ -473,7 +474,7 @@ fn Builder(comptime Names: type) type {
         /// A macro that ends its statements gives the next round instead of a deeper one: `quote!` of some crates
         /// adds one token and calls itself for the others, which is flat code however long it is.
         fn spliced(b: *B, r: Rest, list: *List(h.Stmt), closed: *bool) Error!?Rest {
-            if (b.depth >= 256) return error.BodyDepth;
+            if (b.depth >= nesting.limit) return error.BodyDepth;
             b.depth += 1;
             defer b.depth -= 1;
             const tr = b.tree();
@@ -590,7 +591,7 @@ fn Builder(comptime Names: type) type {
             return b.push(i, .{ .block = .{ .stmts = .{ .start = start, .len = @intCast(n) }, .tail = .of(body), .is_unsafe = false, .labelled = false, .with = scope } });
         }
         pub fn expr(b: *B, i: I) Error!E {
-            if (b.depth >= 256) return error.BodyDepth;
+            if (b.depth >= nesting.limit) return error.BodyDepth;
             b.depth += 1;
             defer b.depth -= 1;
             const tr = b.tree();

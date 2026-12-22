@@ -104,15 +104,23 @@ fn whole(w: *Io.Writer, roots: *const ledger.Roots, stage: Stage) !void {
     var scored: usize = 0;
     var clean: std.EnumArray(Rung, usize) = .initFill(0);
     var all: usize = 0;
+    var without: usize = 0;
+    var unharmed: usize = 0;
     for (roots.values()) |*root| {
         if (root.age != 0) continue;
         scored += 1;
+        if (root.without.len != 0) {
+            without += 1;
+            unharmed += @intFromBool(passed(root, stage));
+            continue;
+        }
         for (rungs) |rung| clean.getPtr(rung).* += @intFromBool(root.clean(rung));
         all += @intFromBool(passed(root, stage));
     }
     try w.print("whole crates of {d} scored:", .{scored});
     for (rungs) |rung| if (names.covers(stage, rung)) try w.print(" {t} {d}", .{ rung, clean.get(rung) });
     try w.print(", on all of these {d}", .{all});
+    if (without != 0) try w.print("; apart from those, {d} without a system library of this machine, {d} of them with nothing else against them", .{ without, unharmed });
     if (scored != roots.count()) try w.print("; {d} more were whole when last scored", .{roots.count() - scored});
     try w.writeByte('\n');
 }
@@ -122,7 +130,7 @@ const Stage = names.Stage;
 /// Nothing is against it on any rung that `stage` measures.
 fn passed(root: *const ledger.Root, stage: Stage) bool {
     if (root.rows.bad.items.len != 0) return false;
-    for (rungs) |rung| if (names.covers(stage, rung) and !root.clean(rung)) return false;
+    for (rungs) |rung| if (names.covers(stage, rung) and !root.unharmed(rung)) return false;
     return true;
 }
 
@@ -310,6 +318,23 @@ test "rust.session a partial score runs what failed and a tenth of the rest, the
     try t.expectEqual(23, seen.count());
     // Up to flow, c4 and c5 pass too: all but c3, the new one that was never whole, and three of 21.
     try t.expectEqual(18, (try choose(a, &since, all.items, .flow)).count());
+}
+
+test "rust.session score counts a crate without its system library apart from the whole ones" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var roots: ledger.Roots = .empty;
+    for ([_]S{ "", "x >= 2 (x-sys)", "x >= 2 (x-sys)" }, [_]S{ "a", "b", "c" }) |without, name| {
+        var root: ledger.Root = .{ .dir = name, .without = without };
+        for (rungs) |rung| root.cells.getPtr(rung).* = .{ .measured = true, .done = 1, .total = 1 };
+        if (name[0] == 'c') root.cells.getPtr(.flow).done = 0;
+        try roots.put(a, name, root);
+    }
+    var out = Io.Writer.Allocating.init(a);
+    try whole(&out.writer, &roots, .flow);
+    try t.expectEqualStrings("whole crates of 3 scored: graph 1 lex 1 syntax 1 names 1 bodies 1 flow 1, on all of these 1; apart from those, 2 without a system library of this machine, 1 of them with nothing else against them\n", out.written());
 }
 
 test "rust.session score counts gaps apart from errors and ranks single blockers" {

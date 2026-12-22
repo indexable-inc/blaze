@@ -1,5 +1,6 @@
 //! Scratch and results share a body arena. Only the interners survive its reset.
 const std = @import("std");
+const nesting = @import("../../nesting.zig");
 const IdMap = @import("../../map.zig").Map;
 const ids = @import("../../ids.zig");
 const types = @import("../../types/mod.zig");
@@ -164,7 +165,7 @@ pub fn Context(comptime Q: type) type {
         loops: std.ArrayList(struct { label: E, ty: T, used: bool = false }) = .empty,
         failure: ?t.Fault = null,
         output: T = .err,
-        stack: [256]E = undefined,
+        stack: [nesting.limit]E = undefined,
         suspension: ?@import("coroutine.zig").Frame = null,
         nested: std.ArrayList(*C) = .empty,
         nesting: u8 = 0,
@@ -180,6 +181,8 @@ pub fn Context(comptime Q: type) type {
         union_patterns: bool = false,
         /// The pattern being checked has a `ref mut` binding.
         ref_mut: bool = false,
+        /// The pattern is that of a `let` without `else`, so it must match every value.
+        irrefutable: bool = false,
 
         pub const Refused = @import("../../types/infer.zig").Error || error{Reported};
         pub fn fault(c: *C, e: E, code: t.Code, left: T, right: T) Refused {
@@ -508,7 +511,7 @@ pub fn Context(comptime Q: type) type {
             return c.table.shallow(value);
         }
         pub fn hinted(c: *C, e: E, expected: ?T) anyerror!T {
-            if (c.depth >= 256) return error.BodyDepth;
+            if (c.depth >= nesting.limit) return error.BodyDepth;
             c.stack[c.depth] = e;
             c.depth += 1;
             defer c.depth -= 1;
@@ -562,8 +565,9 @@ pub fn Context(comptime Q: type) type {
                         return castInto(c, x.value, try c.hinted(x.value, target), target);
                     }
                     const source = try c.expr(x.value, null);
-                    const left = c.ts.get(c.table.shallow(source));
                     const right = c.ts.get(c.table.shallow(target));
+                    try ops.castLiteral(c, x.value, source, target);
+                    const left = c.ts.get(c.table.shallow(source));
                     if (right == .ptr and (c.ts.flags(target).has_infer or c.ts.flags(source).has_infer)) try c.casts.append(c.a, .{ source, target, c.b.expr_origins[@backingInt(e)] });
                     if (left == .infer or right == .infer) try c.late_casts.append(c.a, .{ .value = x.value, .source = source, .target = target });
                     return target;
@@ -581,6 +585,8 @@ pub fn Context(comptime Q: type) type {
                             const hint = if (l.ty.unwrap()) |id| try c.written(id, .{ .pat = l.pat }) else null;
                             const value = if (l.init.unwrap()) |init| try c.expr(init, hint) else hint orelse try c.fresh(.general);
                             if (l.else_.unwrap()) |alt| _ = try c.expr(alt, .never);
+                            c.irrefutable = l.else_ == .none;
+                            defer c.irrefutable = false;
                             if (l.init.unwrap()) |init| try scrutinee(c, l.pat, init, value) else try pattern(c, l.pat, value, .move);
                             if (c.lambda.scope) |closure| if (l.init.unwrap()) |init| {
                                 try closure.patterns.put(c.a, init, try c.a.dupe(h.Pat, &.{l.pat}));

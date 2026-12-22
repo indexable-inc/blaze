@@ -1,5 +1,6 @@
 //! Resolve each concrete nominal type once, before emitting storage edges.
 const std = @import("std");
+const nesting = @import("../../nesting.zig");
 const IdMap = @import("../../map.zig").Map;
 const types = @import("../../types/mod.zig");
 const ty = @import("../../types/ty.zig");
@@ -194,7 +195,7 @@ pub const Facts = struct {
 
     /// The variants that the parts of a constant have.
     fn spelled(f: *Facts, solver: anytype, v: ty.Term, depth: usize) anyerror!void {
-        if (depth >= 128) return error.GapPatternDepth;
+        if (depth >= nesting.limit) return error.GapPatternDepth;
         const ts = solver.ts;
         if (ts.tag(v) != .ct_tree) return;
         const x = ts.get(v).ct_tree;
@@ -570,11 +571,11 @@ pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.sol
 
 /// Finds the borrows that a `let` would extend to its own scope. A constant's value has no scope.
 fn keep(facts: *Facts, a: std.mem.Allocator, h: *const hir.Body, t: *const typed.Typed, e: hir.Expr, depth: usize) anyerror!void {
-    if (depth >= 128) return error.GapExpressionDepth;
+    if (depth >= nesting.limit) return error.GapExpressionDepth;
     const list = switch (h.exprs[@backingInt(e)]) {
         .borrow => |b| {
             var base = b.value;
-            for (0..128) |_| {
+            for (0..nesting.limit) |_| {
                 try facts.lasting.put(a, base, {});
                 base = switch (h.exprs[@backingInt(base)]) {
                     .field => |f| f.value,

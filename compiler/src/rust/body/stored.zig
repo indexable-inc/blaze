@@ -329,11 +329,8 @@ pub fn revealed(q: *Worker, def: Def) query.Error!ty.Ty {
 pub fn reveal(q: *Worker, def: Def) anyerror!ty.Ty {
     const owner = query.definer(q, def) orelse return error.GapOpaqueDefinition;
     switch (q.kind(owner)) {
-        .fn_, .assoc_fn => {
-            // The impl that `Self` selects declares its own.
-            if (q.parent(owner)) |p| if (q.kind(p) == .trait) return error.GapTraitOpaque;
-            return (try valueOf(q, owner, def)).ty;
-        },
+        // For a trait's method, what its own body gives: the impl that `Self` selects can have another.
+        .fn_, .assoc_fn => return (try valueOf(q, owner, def)).ty,
         .type_alias => {},
         else => return error.GapOpaqueDefinition,
     }

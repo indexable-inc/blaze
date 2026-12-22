@@ -407,9 +407,17 @@ pub fn Solver(comptime Q: type) type {
             s.regional = false;
             s.uniform = false;
             defer s.regional = s.regional or outside;
-            var result = s.evaluate(g) catch |err| switch (err) {
+            const last = global and s.concrete(g);
+            var result = s.evaluate(g, !last) catch |err| switch (err) {
                 error.InferenceOverflow, error.FoldOverflow, error.BinderOverflow => overflow(g),
                 else => return err,
+            };
+            if (last and result.status != .yes) if (try bounds.search(s, g, s.ts.items(s.ts.get(g).is_trait.args)[0].term())) |found| {
+                if (found.status == .yes) {
+                    s.table.owed.shrinkRetainingCapacity(snap.owed);
+                    s.uniform = false;
+                    result = found;
+                }
             };
             const inner = s.regional;
             const regional = result.status == .yes and (inner or (!s.uniform and s.sensitive(g)));
@@ -480,7 +488,7 @@ pub fn Solver(comptime Q: type) type {
             k.is_projection.term = .of(.ty, .err);
             return s.ts.make(k);
         }
-        fn ignored(s: *Self, g: Term) !void {
+        pub fn ignored(s: *Self, g: Term) !void {
             s.regional = true;
             if (s.depth == 0) try s.oweGoal(g, false);
         }
@@ -555,7 +563,21 @@ pub fn Solver(comptime Q: type) type {
             }
             try s.table.owed.append(s.table.a, .{ .def = def, .need = .{ .predicate = @intCast(predicate) }, .args = args });
         }
-        fn evaluate(s: *Self, input: Term) anyerror!Result {
+        /// Whether the bounds in scope are asked after the impls: `u8: Tr` names nothing that they are about.
+        /// To compare it with `<T as X>::Y: Tr` takes the value of `T::Y`, whose proof can need the same of
+        /// the next such type, and so on through all of them.
+        fn concrete(s: *Self, g: Term) bool {
+            if (s.env == Term.no_args) return false;
+            const k = s.ts.get(g);
+            if (k != .is_trait or k.is_trait.polarity != .positive or k.is_trait.regions != 0) return false;
+            const flags = s.ts.flags(k.is_trait.args);
+            return !(flags.has_param or flags.has_alias or flags.has_placeholder or flags.has_err) and switch (s.ts.tag(s.ts.items(k.is_trait.args)[0].term())) {
+                .dynamic => false,
+                else => true,
+            };
+        }
+        /// `in_scope`: ask the bounds in scope too.
+        fn evaluate(s: *Self, input: Term, in_scope: bool) anyerror!Result {
             const ts = s.ts;
             const g = try instantiate(s, input, true);
             if (ts.flags(g).has_err) return yes;
@@ -632,7 +654,7 @@ pub fn Solver(comptime Q: type) type {
                     return s.prove(try ts.make(kind));
                 }
             }
-            if (try bounds.search(s, g, t)) |r| return r;
+            if (in_scope) if (try bounds.search(s, g, t)) |r| return r;
             // Only the last field decides a size. The arguments' own values may need it:
             // `struct S(Cell<<*mut S as P>::X>)`, where `impl<T: Sized> P for *mut T`.
             if (kind == .is_trait and ts.flags(args).has_alias) if (s.q.langOf(kind.is_trait.trait)) |l| if (l == .sized or l == .meta_sized) switch (ts.tag(t)) {
@@ -704,14 +726,7 @@ pub fn Solver(comptime Q: type) type {
                     return yes;
                 }
                 const p = kind.is_projection;
-                const imp = try s.q.impl(inst.def);
-                const own = imp.provides(s.q, p.def);
-                const from: ?Instance = if (own) |d| .{ .def = d, .args = inst.args } else s.inherited(tr, trait_args, inst.def, p.def) catch |err| return if (err == error.AmbiguousImpl) ambiguous else err;
-                // A more special impl may still apply, but not replace an item that is given for good.
-                if (ts.flags(args).has_param and imp.has_defaults) {
-                    const giver = if (from) |i| s.q.parent(i.def) orelse return error.MissingImplParent else inst.def;
-                    if (!(try s.q.impl(giver)).settles(s.q, giver, if (from) |i| i.def else null)) return ambiguous;
-                }
+                const from = s.given(tr, trait_args, inst, p.def, args) catch |err| return if (err == error.AmbiguousImpl) ambiguous else err;
                 const subst = if (from) |i| try concat(ts, ts.items(i.args), items[ts.items(trait_args).len..]) else args;
                 var value = try s.asCompared(try fold.subst(ts, try s.q.typeOf(if (from) |i| i.def else p.def), subst));
                 // An impl's region that nothing fixes matters only where the value names it.
@@ -741,7 +756,7 @@ pub fn Solver(comptime Q: type) type {
             }
             // Every impl and builtin rule refused the goal as it stands. What inference
             // still learns only narrows it, unless the self type itself is open.
-            if (openSelf(ts, t)) return ambiguous;
+            if (openSelf(ts, t, s.q.langOf(tr) != null)) return ambiguous;
             return refused orelse no(g);
         }
         /// `T: Tr` alone says nothing about `T::X`, which then equals only itself.
@@ -881,6 +896,36 @@ pub fn Solver(comptime Q: type) type {
             const home = s.table.home orelse return true;
             return if (comptime @hasDecl(@TypeOf(s.q.*), "sees")) s.q.sees(home, id) else true;
         }
+        /// What the chosen impl has for the item `d` of `tr`. Null means the trait's default.
+        fn given(s: *Self, tr: Def, trait_args: Term, inst: Instance, d: Def, args: Term) anyerror!?Instance {
+            const imp = try s.q.impl(inst.def);
+            const from: ?Instance = if (imp.provides(s.q, d)) |own| .{ .def = own, .args = inst.args } else try s.inherited(tr, trait_args, inst.def, d);
+            // A more special impl may still apply, but not replace an item that is given for good.
+            if (s.ts.flags(args).has_param and imp.has_defaults) {
+                const giver = if (from) |i| s.q.parent(i.def) orelse return error.MissingImplParent else inst.def;
+                if (!(try s.q.impl(giver)).settles(s.q, giver, if (from) |i| i.def else null)) return error.AmbiguousImpl;
+            }
+            return from;
+        }
+        /// The body that a trait's method has for `args`, which can be open: an impl's or the trait's own.
+        /// Null where a bound, an object or the language implements the trait.
+        pub fn provider(s: *Self, method: Def, args: Term) anyerror!?Instance {
+            const ts = s.ts;
+            const tr = s.q.parent(method) orelse return error.NotTraitMethod;
+            const trait_args = try query.front(s.q, ts, tr, args);
+            const flags = ts.flags(trait_args);
+            // As in `rigid`, a bound hides every impl.
+            if (flags.has_param or flags.has_alias or flags.has_placeholder)
+                if (try bounds.search(s, try s.traitGoal(tr, trait_args), ts.items(trait_args)[0].term())) |bound| switch (bound.status) {
+                    .yes => return null,
+                    .no => {},
+                    .ambiguous => return error.AmbiguousImpl,
+                    .overflow => return error.SolverOverflow,
+                };
+            const inst = try s.selectImpl(tr, trait_args) orelse return null;
+            const from = try s.given(tr, trait_args, inst, method, args) orelse return .{ .def = method, .args = args };
+            return .{ .def = from.def, .args = try concat(ts, ts.items(from.args), ts.items(args)[ts.items(trait_args).len..]) };
+        }
         pub fn selectImpl(s: *Self, tr: Def, args: Term) anyerror!?Instance {
             var chosen: ?Instance = null;
             var refused: ?Result = null;
@@ -900,9 +945,10 @@ pub fn Solver(comptime Q: type) type {
             if (status == .ambiguous) return ambiguous;
             return if ((status == .yes) == (p.polarity == .positive)) yes else no(g);
         }
-        fn openSelf(ts: ty.Types, t: Term) bool {
+        fn openSelf(ts: ty.Types, t: Term, lang: bool) bool {
             return switch (ts.get(t)) {
-                .infer => true,
+                // The index lists every impl for a number, except those that the language supplies.
+                .infer => |v| v.kind == .general or lang,
                 // The goal's aliases are rewritten by now, so a projection
                 // without variables is one that nothing here defines. Its bounds
                 // are all that anyone but its own function knows of an opaque
@@ -1067,9 +1113,9 @@ pub fn Solver(comptime Q: type) type {
             g = try ts.make(kind);
             const items = ts.items(all);
             const self = items[0].term();
-            if (kind == .is_projection and ts.tag(self) != .infer) if (try bounds.pending(s, g, self)) |value| {
+            if (ts.tag(self) != .infer) if (try bounds.pending(s, g, self)) |found| {
                 if (s.sensitive(g)) try s.oweGoal(g, true);
-                return .{ .value = value, .expected = kind.is_projection.term.term() };
+                return found;
             };
             // A function has one signature, so what its aliases wait for does not matter.
             if (ts.tag(self) == .fn_def) if (s.q.langOf(tr)) |lang| if (lang == .@"fn" or lang == .fn_mut or lang == .fn_once) {
@@ -1099,7 +1145,7 @@ pub fn Solver(comptime Q: type) type {
                 // The language supplies impls that the index does not list.
                 else => |tag| if (s.q.langOf(tr)) |lang| switch (lang) {
                     .unsize, .index, .index_mut => {},
-                    .deref, .eq, .partial_ord, .add, .sub, .mul, .div, .rem, .bitand, .bitor, .bitxor, .shl, .shr => if (tag != .ref) return null,
+                    .deref, .eq, .partial_ord, .add, .sub, .mul, .div, .rem, .bitand, .bitor, .bitxor, .shl, .shr => if (tag != .ref and !((lang == .eq or lang == .partial_ord) and (tag == .array or tag == .slice))) return null,
                     .add_assign, .sub_assign, .mul_assign, .div_assign, .rem_assign, .bitand_assign, .bitor_assign, .bitxor_assign, .shl_assign, .shr_assign => if (tag != .ref) return null,
                     else => return null,
                 },

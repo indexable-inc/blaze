@@ -78,6 +78,14 @@ int main(int argc, char **argv) {
         snprintf(b, sizeof(b), "%s/answer/x.status", tools);
         return common("write", b);
     }
+    // As the scripts of bindings to a system library: the library decides a cfg, and docs.rs has no library.
+    if (!strcmp(what, "library") || !strcmp(what, "library-cfg") || !strcmp(what, "library-fails")) {
+        const char *docs = getenv("DOCS_RS");
+        if (docs && !strcmp(what, "library-fails")) return 1;
+        if (docs) return puts(what[7] ? "cargo:rustc-cfg=have_x" : "cargo:docs=1") < 0;
+        if (cc((char *[]){"pkg-config", "--libs", "x >= 2.9", NULL})) return 1;
+        return puts("cargo:rustc-link-lib=x\ncargo:rustc-cfg=have_x") < 0;
+    }
     if (!strcmp(what, "junk")) {
         snprintf(b, sizeof(b), "%s/ask/x.json", tools);
         int f = open(b, O_WRONLY | O_CREAT, 0600);

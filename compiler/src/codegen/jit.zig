@@ -296,6 +296,8 @@ pub const JitArena = struct {
             if (is_darwin and std.mem.startsWith(u8, name, "_")) name = name[1..];
         }
         if (name.len == 0 or std.mem.findScalar(u8, name, 0) != null) return error.UnresolvedExternSymbol;
+        // `dlopen` would search for it.
+        if (is_darwin and !import.found()) return error.UnresolvedExternSymbol;
         if (import.library == null) {
             if (os_fast.linuxGuestSymbol(name)) |address| return address;
             if (executable.live and std.mem.eql(u8, name, "fork")) return @intFromPtr(&executable.fork);

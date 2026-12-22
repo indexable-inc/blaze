@@ -12,6 +12,7 @@ const tokens = @import("../../syntax/tokens.zig");
 const Tokens = tokens.Tokens;
 const A = std.mem.Allocator;
 const Input = union(enum) { format: format.Input, assembly: assembly.Input };
+const proc = @import("../proc.zig");
 pub const Included = struct { file: Str, source: Str };
 const Diagnostic = struct { owner: ids.Crate, name: ids.Symbol };
 pub const State = struct {
@@ -120,7 +121,7 @@ pub fn expand(c: *Crate, h: *const Crate, scope: ids.Def, p: Place, key: anytype
     var b: Builder = .{ .c = c, .v = v, .target = target };
     switch (key) {
         .@"asm", .naked_asm, .global_asm => {
-            const x = try assembly.parseIn(.{ .c = c, .owner = scope }, c.a, v, start, end, if (key == .@"asm") .inline_ else if (key == .naked_asm) .naked else .global);
+            const x = try assembly.parseIn(.{ .c = c, .owner = scope, .place = p }, c.a, v, start, end, if (key == .@"asm") .inline_ else if (key == .naked_asm) .naked else .global);
             try b.input(start, .{ .assembly = x });
             if (key == .global_asm) {
                 if (c.ast(p.buffer).tag(p.node) != .item_macro_call) return error.ExpectedGlobalAssemblyItem;
@@ -130,7 +131,7 @@ pub fn expand(c: *Crate, h: *const Crate, scope: ids.Def, p: Place, key: anytype
                 return error.BuiltinReported;
             }
         },
-        .format_args, .format_args_nl, .const_format_args => try b.input(start, .{ .format = try formatted(c, scope, v, start, end, key == .format_args_nl) }),
+        .format_args, .format_args_nl, .const_format_args => try b.input(start, .{ .format = try formatted(c, scope, p, v, start, end, key == .format_args_nl) }),
         .assert, .core_panic, .std_panic, .unreachable_ => {
             // Use the invocation's edition, even when the message tokens
             // were forwarded from a different edition by a macro.
@@ -176,7 +177,7 @@ pub fn expand(c: *Crate, h: *const Crate, scope: ids.Def, p: Place, key: anytype
 
             const shown = if (key == .unreachable_) null else try displayed(c.a, v, msg, end);
             const callee = lang(c, h, if (plain) "panic" else if (shown != null) "panic_display" else "panic_fmt") orelse return error.MissingLanguageItem;
-            var args = if (plain or shown != null) null else try formatted(c, scope, v, msg, end, false);
+            var args = if (plain or shown != null) null else try formatted(c, scope, p, v, msg, end, false);
             if (args) |f| if (key == .unreachable_) {
                 const texts = try c.a.dupe(ids.Symbol, f.texts);
                 texts[0] = try c.intern(try std.mem.concat(c.a, u8, &.{ "internal error: entered unreachable code: ", c.text(texts[0]) }));
@@ -218,11 +219,11 @@ fn displayed(a: A, v: tt.View, msg: u32, end: u32) !?u32 {
     return if (last) parsed.end else null;
 }
 
-fn formatted(c: *Crate, scope: ids.Def, v: tt.View, start: u32, end: u32, newline: bool) !format.Input {
+fn formatted(c: *Crate, scope: ids.Def, p: Place, v: tt.View, start: u32, end: u32, newline: bool) !format.Input {
     return format.arguments(c.a, v, start, end, newline) catch |err| {
         if (err != error.ExpectedFormatLiteral) return err;
         const stop = try delimiter(v, start, end);
-        const text = try message(c, scope, v, start, stop);
+        const text = try message(c, scope, p, v, start, stop);
         return format.decoded(c.a, v, start, stop, end, text, newline, false);
     };
 }
@@ -240,22 +241,23 @@ pub fn delimiter(v: tt.View, start: u32, end: u32) !u32 {
     return i;
 }
 
-pub fn message(c: *Crate, scope: ids.Def, v: tt.View, start: u32, end: u32) !Str {
-    return part(c, scope, v, start, end, 0, false);
+/// The text that a builtin reads. `p` is the builtin's own call.
+pub fn message(c: *Crate, scope: ids.Def, p: Place, v: tt.View, start: u32, end: u32) !Str {
+    return part(c, scope, p, v, start, end, 0, false);
 }
 
-pub fn join(c: *Crate, scope: ids.Def, v: tt.View, start: u32, end: u32, depth: usize) anyerror!Str {
+pub fn join(c: *Crate, scope: ids.Def, p: Place, v: tt.View, start: u32, end: u32, depth: usize) anyerror!Str {
     var out: std.ArrayList(u8) = .empty;
     var i = start;
     while (i < end) {
         const stop = try delimiter(v, i, end);
-        try out.appendSlice(c.a, try part(c, scope, v, i, stop, depth, true));
+        try out.appendSlice(c.a, try part(c, scope, p, v, i, stop, depth, true));
         i = stop + 1;
     }
     return out.items;
 }
 
-fn part(c: *Crate, scope: ids.Def, v: tt.View, start: u32, end: u32, depth: usize, scalar: bool) anyerror!Str {
+fn part(c: *Crate, scope: ids.Def, p: Place, v: tt.View, start: u32, end: u32, depth: usize, scalar: bool) anyerror!Str {
     const tags = v.tokens.tags;
     var first = start;
     var last = end;
@@ -283,11 +285,11 @@ fn part(c: *Crate, scope: ids.Def, v: tt.View, start: u32, end: u32, depth: usiz
     }
     if (path.items.len == 0 or last - i < 3 or tags[i] != .bang or v.mate[i + 1] != last - 1) return error.ExpectedFormatLiteral;
     if (path.items.len == 1 and !global and !collect.opaqueMark(c, site)) {
-        if (c.reader.find(c, scope, path.items[0], v.tokens.context(first))) |d| return eager(c, scope, d, v, first, i + 2, last - 1, depth, scalar);
+        if (c.reader.find(c, scope, path.items[0], v.tokens.context(first))) |d| return eager(c, scope, p, d, v, first, i + 2, last - 1, depth, scalar);
     }
     const r = collect.bangPath(c, c.scope(scope), site, path.items, global) orelse return error.UnresolvedEagerMacro;
     if (r.unresolved != 0 or r.res != .def) return error.UnresolvedEagerMacro;
-    return eager(c, scope, r.res.def, v, first, i + 2, last - 1, depth, scalar);
+    return eager(c, scope, p, r.res.def, v, first, i + 2, last - 1, depth, scalar);
 }
 
 pub fn readInclude(a: A, read: @import("../modules.zig").Read, file: Str, path: Str, bytes: bool) !Included {
@@ -300,15 +302,15 @@ pub fn readInclude(a: A, read: @import("../modules.zig").Read, file: Str, path: 
 
 pub const Variable = struct { key: Str, value: ?Str, diagnostic: ?Str };
 
-pub fn variable(c: *Crate, scope: ids.Def, v: tt.View, start: u32, end: u32, depth: usize, optional: bool) !Variable {
+pub fn variable(c: *Crate, scope: ids.Def, p: Place, v: tt.View, start: u32, end: u32, depth: usize, optional: bool) !Variable {
     const last = if (end > start and v.tokens.tags[end - 1] == .comma) end - 1 else end;
     if (start >= last) return error.MissingVariable;
     const stop = try delimiter(v, start, last);
-    const key = try part(c, scope, v, start, stop, depth, false);
+    const key = try part(c, scope, p, v, start, stop, depth, false);
     var diagnostic: ?Str = null;
     if (stop < last) {
         if (optional or try delimiter(v, stop + 1, last) != last) return error.ExpectedLiteral;
-        diagnostic = try part(c, scope, v, stop + 1, last, depth, false);
+        diagnostic = try part(c, scope, p, v, stop + 1, last, depth, false);
     }
     const value = for (c.options.env) |entry| {
         if (std.mem.eql(u8, key, entry.key)) break entry.value;
@@ -316,7 +318,7 @@ pub fn variable(c: *Crate, scope: ids.Def, v: tt.View, start: u32, end: u32, dep
     return .{ .key = key, .value = value, .diagnostic = diagnostic };
 }
 
-fn eager(c: *Crate, scope: ids.Def, d: ids.Def, v: tt.View, first: u32, begin: u32, stop: u32, nested: usize, scalar: bool) anyerror!Str {
+fn eager(c: *Crate, scope: ids.Def, p: Place, d: ids.Def, v: tt.View, first: u32, begin: u32, stop: u32, nested: usize, scalar: bool) anyerror!Str {
     // Eager expansions have no source buffers of their own. Count the
     // enclosing calls once, then charge only further invocations, not literals.
     var depth = nested;
@@ -330,23 +332,26 @@ fn eager(c: *Crate, scope: ids.Def, d: ids.Def, v: tt.View, first: u32, begin: u
     }
     if (depth >= (c.builtins.attributes.recursion_limit orelse 128)) return error.EagerRecursionLimit;
     const key = c.home(d).metadata.items[d.index].builtin orelse {
-        const out = try @import("../collect.zig").declarative(c, d, v, begin, stop);
+        const out = if (proc.of(c, d, .function))
+            try proc.nested(c, c.options.expander orelse return error.MissingMacroOutput, d, p, v, first, begin, stop) orelse return error.BuiltinReported
+        else
+            try @import("../collect.zig").declarative(c, d, v, begin, stop);
         const expanded = try tt.index(c.a, c.symbols, out, v.buffer);
         // An expression takes one `;` after what a macro wrote.
         const end = out.tags.len - 1;
         const semi = end > 1 and out.tags[end - 1] == .semi;
-        return part(c, scope, expanded, 0, @intCast(end - @intFromBool(semi)), depth + 1, scalar);
+        return part(c, scope, p, expanded, 0, @intCast(end - @intFromBool(semi)), depth + 1, scalar);
     };
     const name = c.text(if (key == .empty) c.row(d).name else key);
     if (std.mem.eql(u8, name, "stringify")) return builtin.stringify(c.a, v, begin, stop);
-    if (std.mem.eql(u8, name, "concat")) return join(c, scope, v, begin, stop, depth + 1);
+    if (std.mem.eql(u8, name, "concat")) return join(c, scope, p, v, begin, stop, depth + 1);
     if (std.mem.eql(u8, name, "env")) {
-        const resolved = try variable(c, scope, v, begin, stop, depth + 1, false);
+        const resolved = try variable(c, scope, p, v, begin, stop, depth + 1, false);
         return resolved.value orelse error.UndefinedEnvironmentVariable;
     }
     if (std.mem.eql(u8, name, "include_str")) {
         const last = if (stop > begin and v.tokens.tags[stop - 1] == .comma) stop - 1 else stop;
-        const path = try part(c, scope, v, begin, last, depth + 1, false);
+        const path = try part(c, scope, p, v, begin, last, depth + 1, false);
         const file = try location(c, v.buffer, first, "file");
         return (try readInclude(c.a, c.options.read, file, path, false)).source;
     }
