@@ -226,6 +226,7 @@ comptime {
     _ = @import("rust/scratch.zig");
     _ = @import("rust/session.zig");
     _ = @import("rust/symbols.zig");
+    _ = @import("rust/syntax/attrs.zig");
     _ = @import("rust/syntax/expr.zig");
     _ = @import("rust/syntax/lexer.zig");
     _ = @import("rust/syntax/nfc.zig");
