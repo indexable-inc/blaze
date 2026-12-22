@@ -148,7 +148,12 @@ pub const Facts = struct {
         }
         return switch (info.kind) {
             .struct_ => try f.divide(solver, v, info, depth) orelse .drop,
-            .enum_ => .drop,
+            .enum_ => for (info.variants) |row| {
+                for (row.fields) |field| {
+                    if ((try f.classify(solver, try held(solver, field, ts.get(v).adt.args), depth + 1) orelse .drop) == .drop) break;
+                } else continue;
+                break .drop;
+            } else .move,
             // The language drops no field of a union.
             .union_ => .move,
         };
