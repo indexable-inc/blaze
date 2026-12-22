@@ -64,6 +64,7 @@ pub const Facts = struct {
     floats: IdMap(ids.Symbol, []const u8) = .empty,
     /// What a pattern compares with, part by part, by its expression.
     values: IdMap(hir.Expr, ty.Term) = .empty,
+    offset_of: ?ids.Def = null,
     /// Compares two strings.
     textual: ?@FieldType(typed.Resolution, "item") = null,
     closures: IdMap(ids.Def, usize) = .empty,
@@ -379,7 +380,7 @@ pub fn copyBounds(facts: *Facts, a: std.mem.Allocator, ts: ty.Types, q: anytype,
 }
 
 pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, cache: *types.solve.Cache, h: *const hir.Body, t: *const typed.Typed, output: ty.Ty) !Facts {
-    var facts: Facts = .{ .cache = cache, .args = t.args, .missing_index = !q.db.indexed, .missing_copy = q.lang(.copy) == null, .missing_drop = q.lang(.drop) == null };
+    var facts: Facts = .{ .cache = cache, .args = t.args, .missing_index = !q.db.indexed, .missing_copy = q.lang(.copy) == null, .missing_drop = q.lang(.drop) == null, .offset_of = q.lang(.offset_of) };
     var table = types.infer.Table.init(a, ts);
     table.erased = true;
     var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, cache, .no_args);

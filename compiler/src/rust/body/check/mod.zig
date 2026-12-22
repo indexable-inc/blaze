@@ -95,6 +95,7 @@ fn columns(c: anytype) anyerror!t.Typed {
         .ty_nodes = c.ty_nodes,
         .local_ty = c.local_ty,
         .resolution = c.resolution,
+        .offsets = c.offsets.items,
         .pat_resolution = c.pat_resolution,
         .pat_mode = c.pat_mode,
         .pat_derefs = c.pat_derefs,
@@ -142,6 +143,7 @@ pub fn Context(comptime Q: type) type {
         pat_mode: []t.BindingMode,
         pat_derefs: [][]const T,
         adjust_at: []u32,
+        offsets: std.ArrayList(t.Offset) = .empty,
         changes: std.ArrayList(struct { expr: E, adjustment: t.Adjust }) = .empty,
         spans: []Span,
         annotations: std.ArrayList(t.Typed.Annotation) = .empty,
@@ -313,6 +315,7 @@ pub fn Context(comptime Q: type) type {
                 .const_param => |*v| v.* = try c.finish(v.*),
                 else => {},
             };
+            for (c.offsets.items) |*x| x.ty = try c.finish(x.ty);
             for (c.annotations.items) |*ann| {
                 ann.ty = try c.table.resolve(ann.ty);
                 if (ann.ty.isLocal()) return error.UnresolvedAnnotation;

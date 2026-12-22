@@ -39,7 +39,12 @@ pub const Resolution = union(enum) {
     variant: u32,
     /// A const parameter.
     const_param: ty.Const,
+    /// The path of an `offset_of!`, a range of `offsets`.
+    offset: hir.Range(Offset),
 };
+
+/// One field on the path of an `offset_of!`, from the type that holds it.
+pub const Offset = struct { ty: ty.Ty, variant: u32, field: u32 };
 
 pub const CaptureMode = union(enum) { by_value, by_ref: enum { shared, unique_immutable, mutable } };
 pub const Capture = struct {
@@ -105,6 +110,7 @@ pub const Typed = struct {
     /// Arguments that calls take from their scope; by call, then by parameter.
     given: []const Given = &.{},
     resolution: []const Resolution,
+    offsets: []const Offset = &.{},
     pat_ty: []const ty.Ty,
     /// Implicit dereferences before the pattern, outermost first. An error union can come
     /// last: the pattern then applies to the member, or smaller union, `pat_ty` names.

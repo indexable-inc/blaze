@@ -27,6 +27,8 @@ pub const Rule = union(enum) {
     fact: enum { size, alignment, drops, variant, variant_value },
     /// The same about the value a pointer names, which a wide pointer decides at run time.
     value_fact: @import("../code/measure.zig").Fact,
+    /// Where a field of a variant of the type argument starts.
+    field_offset,
     check: @FieldType(g.Rvalue, "runtime_check"),
     read,
     write,
@@ -99,6 +101,7 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
     .{ "align_of", Rule{ .fact = .alignment } },
     .{ "size_of_val", Rule{ .value_fact = .size } },
     .{ "align_of_val", Rule{ .value_fact = .alignment } },
+    .{ "offset_of", .field_offset },
     .{ "needs_drop", Rule{ .fact = .drops } },
     .{ "blaze_variant_index", Rule{ .fact = .variant } },
     .{ "blaze_variant_discriminant", Rule{ .fact = .variant_value } },
@@ -399,7 +402,7 @@ pub const Rewrite = struct {
             .fact, .check, .valid, .type_id, .type_name => 0,
             .skip => args.len,
             .read, .transmute, .use, .value_fact, .discriminant, .metadata, .assume, .float_to_int => 1,
-            .binary, .unchecked, .checked, .write, .raw_ptr, .element, .swap, .three_way => 2,
+            .binary, .unchecked, .checked, .field_offset, .write, .raw_ptr, .element, .swap, .three_way => 2,
             .copy => 3,
         };
         if (args.len != arity) return error.CallArity;
@@ -414,6 +417,7 @@ pub const Rewrite = struct {
             .unchecked => |op| .{ .unchecked = .{ .op = op, .lhs = args[0], .rhs = args[1] } },
             .checked => |op| .{ .checked = .{ .op = op, .lhs = args[0], .rhs = args[1] } },
             .fact => |kind| try r.fact(queue, kind, generics[0].term(), dest),
+            .field_offset => try number(r.ts, dest, try r.fieldOffset(queue, generics[0].term(), args)),
             .value_fact => |kind| try r.fact(queue, if (kind == .size) .size else .alignment, generics[0].term(), dest),
             // Constant evaluation always looks for undefined behaviour. The run tier has every check off.
             .check => |kind| try number(r.ts, .bool, if (queue.program == null) 0 else if (kind == .ub) 1 else return error.GapConstantCheck),
@@ -555,6 +559,20 @@ pub const Rewrite = struct {
 
     fn jump(_: *Rewrite, block: *g.BlockInfo, c: Call) !void {
         block.terminator = .{ .goto = c.target orelse return error.InvalidDivergingCall };
+    }
+
+    fn fieldOffset(r: *Rewrite, queue: anytype, t: T, args: []const g.Operand) !u64 {
+        var at: [2]u32 = undefined;
+        for (&at, args) |*n, arg| {
+            // The compiler writes these calls, with the numbers in place.
+            if (arg != .constant or arg.constant.value != .term or r.ts.tag(arg.constant.value.term) != .ct_int) return error.GapFieldNumber;
+            n.* = r.ts.get(arg.constant.value.term).ct_int.w0;
+        }
+        const whole = try queue.layout.get(t);
+        const kind = if (r.ts.tag(t) == .adt) (try queue.q.adt(r.ts.get(t).adt.def)).kind else .struct_;
+        if (kind == .union_) return 0;
+        const offsets = if (kind == .enum_) (if (at[0] < whole.variants.len) whole.variants[at[0]].offsets else return error.InvalidIntrinsic) else whole.offsets;
+        return if (at[1] < offsets.len) offsets[at[1]] else error.InvalidIntrinsic;
     }
 
     fn fact(r: *Rewrite, queue: anytype, kind: @FieldType(Rule, "fact"), t: T, dest: T) !g.Rvalue {

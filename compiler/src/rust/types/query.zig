@@ -182,6 +182,7 @@ pub const LangItem = enum {
     error_union,
     error_union_widen,
     error_union_from,
+    offset_of,
     arbitrary_signed,
     int_from,
     int_try_from,

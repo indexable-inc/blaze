@@ -29,6 +29,17 @@ test "rust.code patterns with alternatives, nested bindings and slice rests run"
     }) |row| try @import("../programs.zig").expectSource(prefix ++ row[0], row[1]);
 }
 
+test "rust.code the offset of a nested field, of a variant's field and in a union" {
+    const prefix = "#![feature(no_core,lang_items,offset_of_enum)] #![no_core] #![no_main] #[lang=\"pointee_sized\"] pub trait PointeeSized {} #[lang=\"meta_sized\"] pub trait MetaSized: PointeeSized {} #[lang=\"sized\"] pub trait Sized: MetaSized {} " ++
+        "#[lang=\"copy\"] trait Copy{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} #[rustc_intrinsic] #[lang=\"offset_of\"] const fn offset_of<T:PointeeSized>(variant:u32,field:u32)->usize; ";
+    inline for (.{
+        .{ "#[repr(C)] struct B{x:u16,y:i64} #[repr(C)] struct R{a:u8,b:B} fn f()->i32{(builtin # offset_of(R,b.y)) as i32}", 16 },
+        .{ "#[repr(C)] struct R<T>(u8,T); fn g<T>()->usize{const{builtin # offset_of(R<T>,1)}} fn f()->i32{(g::<u8>()*100+g::<i64>()) as i32}", 108 },
+        .{ "enum O<T>{N(u8),S(u8,T)} fn f()->i32{(builtin # offset_of(O<i64>,S.1)) as i32}", 8 },
+        .{ "union U{a:u8,b:i64} #[repr(C)] struct R{a:u8,u:U} fn f()->i32{(builtin # offset_of(R,u.a)) as i32}", 8 },
+    }) |row| try @import("../programs.zig").expectProgram(prefix, row[0], row[1]);
+}
+
 test "rust.code closures over parts of a place run" {
     const prefix = "#[lang=\"drop\"] trait Dispose {} struct V{a:i32,b:(i32,i32)} fn once<F:FnOnce()->i32>(f:F)->i32{f()} ";
     const mono = @import("../../mono/mod.zig");

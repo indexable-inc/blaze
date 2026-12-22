@@ -166,6 +166,7 @@ pub const Gap = error{
     GapFakeBorrow,
     GapFaultedBody,
     GapFieldBytes,
+    GapFieldNumber,
     GapFloat,
     GapFloatCast,
     GapFloatLiteral,
