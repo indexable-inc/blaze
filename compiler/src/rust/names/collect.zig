@@ -55,6 +55,20 @@ fn settle(w: *Walk) anyerror!void {
         try c.fault(call.place, .gap, c.text(call.segments[call.segments.len - 1]));
     };
 }
+const Site = struct { def: Def, name: Symbol, context: ids.Context };
+
+pub fn localSite(c: *const Crate, ctx: ids.Context) ?Site {
+    if (ctx == .root or @backingInt(ctx) > c.contexts.items.len) return null;
+    const def = c.contexts.items[@backingInt(ctx) - 1];
+    if (def.owner() != c.options.id) return null;
+    const row = c.row(def);
+    const place = row.place;
+    const t = c.ast(place.buffer);
+    if (t.tag(place.node) != .item_macro_rules) return null;
+    const tok = t.as(.item_macro_rules, place.node).name;
+    return .{ .def = def, .name = row.name, .context = c.view(place.buffer).tokens.context(@backingInt(tok)) };
+}
+
 pub fn declaration(tag: tree.Tag) bool {
     return switch (tag) {
         .stmt_let, .stmt_expr, .stmt_empty, .stmt_macro, .item_macro_call => false,
@@ -83,7 +97,8 @@ pub fn block(c: *Crate, owner: Def, at: Place, list: tree.List) !Def {
     try c.table.block(d, outer);
     const ctx: Context = .{ .parent = d, .scope = d, .dir = Dir.root(c.sources()[@backingInt(source)].from.file) };
     var w: Walk = .{ .c = c, .boundary = d };
-    for (c.ast(buf).list(list)) |n| {
+    for (0..list.len) |i| {
+        const n = c.ast(buf).list(list)[i];
         if (declaration(c.ast(buf).tag(n))) try w.item(ctx, .{ .buffer = buf, .node = n });
     }
     try settle(&w);

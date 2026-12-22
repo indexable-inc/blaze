@@ -55,14 +55,11 @@ const Walk = struct {
     recursion: u32 = 0,
     canonical: ?struct { start: usize, end: usize } = null,
 
-    fn source(w: *Walk) *const d.Source {
-        return &w.c.sources()[@backingInt(w.at.buffer)];
-    }
     fn ast(w: *Walk) *const tree.Tree {
-        return &w.source().tree;
+        return w.c.ast(w.at.buffer);
     }
     fn key(w: *Walk, tok: Token, space: Space) Key {
-        return .{ .name = w.c.symbol(w.at, tok), .context = w.source().tokens.context(@backingInt(tok)), .space = space };
+        return .{ .name = w.c.symbol(w.at, tok), .context = w.c.view(w.at.buffer).tokens.context(@backingInt(tok)), .space = space };
     }
     // A local macro can capture locals visible where it was declared.
     // Walk back through definition contexts and exclude later shadows.
@@ -75,18 +72,12 @@ const Walk = struct {
                 if (i < limit) return w.stack.items[i].res;
                 id = w.stack.items[i].prev;
             }
-            if (k.context == .root or @backingInt(k.context) > w.c.contexts.items.len) return null;
-            const d_ = w.c.contexts.items[@backingInt(k.context) - 1];
-            if (d_.owner() != w.c.options.id) return null;
-            const place = w.c.row(d_).place;
-            const t = w.c.ast(place.buffer);
-            if (t.tag(place.node) != .item_macro_rules) return null;
-            const def_ctx = w.c.view(place.buffer).tokens.context(@backingInt(t.as(.item_macro_rules, place.node).name));
-            var macro = w.heads.get(.{ .space = .macro, .name = w.c.row(d_).name, .context = def_ctx });
+            const site = collect.localSite(w.c, k.context) orelse return null;
+            var macro = w.heads.get(.{ .space = .macro, .name = site.name, .context = site.context });
             while (macro) |i| {
-                if (i < limit and w.stack.items[i].res.def == d_) {
+                if (i < limit and w.stack.items[i].res.def == site.def) {
                     limit = i;
-                    k.context = def_ctx;
+                    k.context = site.context;
                     break;
                 }
                 macro = w.stack.items[i].prev;
@@ -316,20 +307,15 @@ const Walk = struct {
     }
 
     fn statements(w: *Walk, list: tree.List) anyerror!void {
-        const b = w.at.buffer;
         w.owner = try collect.block(w.c, w.owner, w.at, list);
-        for (w.ast().list(list)) |n| {
+        for (0..list.len) |i| {
+            const n = w.ast().list(list)[i];
             const tag = w.ast().tag(n);
-            if (!collect.declaration(tag)) {
-                try w.visit(n);
-            } else if (tag == .item_macro_rules) {
-                // Unlike items, textual macros are visible only after their definition.
-                const p: Place = .{ .buffer = b, .node = n };
-                if (w.c.owners.get(p)) |d_| {
-                    const name = w.ast().as(.item_macro_rules, n).name;
-                    try w.push(w.key(name, .macro), .{ .def = d_ });
-                }
-            }
+            if (!collect.declaration(tag)) try w.visit(n);
+            if (tag != .item_macro_rules) continue;
+            // Textual macros enter scope at their declaration.
+            const def = w.c.owners.get(.{ .buffer = w.at.buffer, .node = n }) orelse continue;
+            try w.push(w.key(w.ast().as(.item_macro_rules, n).name, .macro), .{ .def = def });
         }
     }
     fn nested(w: *Walk, n: Index, kind: d.Kind) !ids.Def {
