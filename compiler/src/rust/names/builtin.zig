@@ -419,6 +419,14 @@ pub fn expand(c: *Crate, h: *const Crate, scope: ids.Def, name: []const u8, p: P
         .core_panic, .std_panic, .unreachable_, .@"asm", .naked_asm, .global_asm, .format_args, .format_args_nl, .const_format_args => return input.expand(c, h, scope, p, key, start, end, target),
         else => {},
     }
+    if (key == .include or key == .include_str or key == .include_bytes) {
+        const last = if (start < end and v.tokens.tags[end - 1] == .comma) end - 1 else end;
+        if (last > start + 1) {
+            const path = try input.message(c, scope, v, start, last);
+            const file_arg = try string(c.a, v, start, path, false);
+            return run(c.a, name, try tt.index(c.a, c.symbols, file_arg, p.buffer), 0, 1, options);
+        }
+    }
     if (key == .concat) return string(c.a, v, start, try input.join(c, scope, v, start, end, 0), false);
     if (key == .assert) {
         const panic = lang(h, "panic") orelse return error.MissingLanguageItem;

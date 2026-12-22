@@ -1,5 +1,5 @@
-//! The tuple in the expansion tree gives late resolution exactly the operand
-//! expressions. Its opening token identifies the HIR input, including zero args.
+//! A builtin expression owns the HIR input. Resolve operands in a separate
+//! tuple so consumers cannot mistake their types for the expression result.
 const std = @import("std");
 const tt = @import("../tt.zig");
 const ids = @import("../../ids.zig");
@@ -49,7 +49,11 @@ const Builder = struct {
         try b.one(.comma, .empty, r.start);
     }
     fn input(b: *Builder, at: u32, x: Input) !void {
+        try b.one(.ident, try b.c.intern("builtin"), at);
+        try b.one(.pound, .empty, at);
         try b.c.builtins.inputs.put(b.c.a, b.mark(), x);
+        try b.one(.ident, try b.c.intern(@tagName(x)), at);
+        try b.one(.l_paren, .empty, at);
         try b.one(.l_paren, .empty, at);
         switch (x) {
             .format => |f| for (f.args) |arg| switch (arg) {
@@ -61,6 +65,7 @@ const Builder = struct {
             },
             .assembly => |s| for (s.ranges) |r| try b.operand(r),
         }
+        try b.one(.r_paren, .empty, at);
         try b.one(.r_paren, .empty, at);
     }
     fn finish(b: *Builder, at: u32) !Tokens {
@@ -202,6 +207,11 @@ fn part(c: *Crate, scope: ids.Def, v: tt.View, start: u32, end: u32, depth: u32,
     const name = c.text(if (key == .empty) c.row(d).name else key);
     if (std.mem.eql(u8, name, "stringify")) return builtin.stringify(c.a, v, i + 2, last - 1);
     if (std.mem.eql(u8, name, "concat")) return join(c, scope, v, i + 2, last - 1, depth + 1);
+    if (std.mem.eql(u8, name, "env")) {
+        const key_text = try part(c, scope, v, i + 2, last - 1, depth + 1, false);
+        for (c.options.env) |entry| if (std.mem.eql(u8, key_text, entry.key)) return entry.value;
+        return error.UndefinedEnvironmentVariable;
+    }
     return error.UnsupportedEagerMacro;
 }
 
@@ -229,7 +239,12 @@ pub fn pattern(a: A, v: tt.View, start: u32, end: u32) !Tokens {
 }
 
 pub fn expression(c: *Crate, p: Place, x: @FieldType(tree.Node, "expr_builtin")) !?Place {
-    const name = c.view(p.buffer).word(@backingInt(x.name));
+    const v = c.view(p.buffer);
+    if (c.builtins.inputs.contains(.{ .buffer = p.buffer, .token = @backingInt(x.name) })) {
+        const operands = try slice(c.a, v, @backingInt(x.args.start), @backingInt(x.args.end));
+        return try c.parse(try tt.index(c.a, c.symbols, operands, p.buffer), "", .{ .call = p }, .whole_expr);
+    }
+    const name = v.word(@backingInt(x.name));
     if (!std.mem.eql(u8, name, "offset_of")) {
         try c.fault(p, .gap, name);
         return null;

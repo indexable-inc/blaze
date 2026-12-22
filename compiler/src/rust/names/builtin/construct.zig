@@ -262,3 +262,43 @@ const Writer = struct {
         try w.put("}");
     }
 };
+
+test "rust.builtin packed copies and enum dispatch match expansion oracle" {
+    const fixture = struct {
+        fn read(_: std.mem.Allocator, _: Str) anyerror!Str {
+            return
+            \\#[repr(packed)] pub struct S<T>(T,u8);
+            \\#[repr(i16)] pub enum E { A=5,B(u32)=1 }
+            ;
+        }
+    };
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const symbols = try a.create(tt.Symbols);
+    try symbols.init(a);
+    defer symbols.deinit();
+    const c = try @import("../crate.zig").build(a, .{
+        .symbols = symbols,
+        .id = @fromBackingInt(0),
+        .name = "sample",
+        .file = "src/lib.rs",
+        .read = fixture.read,
+        .edition = .rust2024,
+    });
+    try t.expectEqual(0, c.faults().len);
+    for ([_]struct { Str, Kind, bool, Str }{
+        .{ "S", .clone, true, "Self(__Trait::call(&({self.0})),__Trait::call(&({self.1})),)" },
+        .{ "S", .default, true, "Self(__Trait::call(),__Trait::call(),)" },
+        .{ "S", .hash, true, "{__Trait::call(&({self.0}),__state);__Trait::call(&({self.1}),__state);}" },
+        .{ "S", .debug, true, "__Tuple(__fmt,\"S\",&[&&({self.0}),&&({self.1}),])" },
+        .{ "E", .equal, false, "match (self,other) {(Self::A,Self::A)=>true,(Self::B(__a_0,),Self::B(__b_0,))=>__a_0 == __b_0,_ => false,}" },
+        .{ "E", .clone, false, "match self {Self::A=>Self::A,Self::B(__a_0,)=>Self::B(__Trait::call(__a_0),),}" },
+    }) |case| {
+        const r = c.lookup(c.table.root, .types, try c.intern(case[0])) orelse return error.MissingTarget;
+        var out: std.ArrayList(u8) = .empty;
+        try write(&c, c.row(r.def).place, &out, case[1], case[2], "call");
+        try t.expectEqualStrings(case[3], out.items);
+    }
+}

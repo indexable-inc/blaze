@@ -63,11 +63,12 @@ pub fn write(c: *const Crate, p: Place, g: tree.Index, out: *Bytes, bound: Str, 
     const params = t.list(t.as(.generics, g).params);
     if (params.len == 0) return;
     const e: Emit = .{ .a = c.a, .v = c.view(p.buffer), .out = out };
-    try out.append(c.a, '<');
-    for (params, 0..) |n, i| {
-        if (i != 0) try out.append(c.a, ',');
+    var emitted = false;
+    for (params) |n| {
+        if (!c.active(.{ .buffer = p.buffer, .node = n })) continue;
+        try out.append(c.a, if (emitted) ',' else '<');
+        emitted = true;
         const start = @backingInt(t.token(n));
-        if (c.inactive.contains(.{ .buffer = p.buffer, .node = n })) return error.DeriveInactiveParameter;
         if (t.tag(n) != .param_type or (bound.len == 0 and packed_bound == null)) {
             try e.parameter(start);
             continue;
@@ -85,7 +86,7 @@ pub fn write(c: *const Crate, p: Place, g: tree.Index, out: *Bytes, bound: Str, 
             try e.parameter(@backingInt(t.token(t.list(x.bounds)[0])));
         }
     }
-    try out.append(c.a, '>');
+    if (emitted) try out.append(c.a, '>');
 }
 
 pub fn args(c: *const Crate, p: Place, g: tree.Index, out: *Bytes) !void {
@@ -94,16 +95,18 @@ pub fn args(c: *const Crate, p: Place, g: tree.Index, out: *Bytes) !void {
     const params = t.list(t.as(.generics, g).params);
     if (params.len == 0) return;
     const e: Emit = .{ .a = c.a, .v = c.view(p.buffer), .out = out };
-    try out.append(c.a, '<');
-    for (params, 0..) |n, i| {
-        if (i != 0) try out.append(c.a, ',');
+    var emitted = false;
+    for (params) |n| {
+        if (!c.active(.{ .buffer = p.buffer, .node = n })) continue;
+        try out.append(c.a, if (emitted) ',' else '<');
+        emitted = true;
         const name = switch (t.get(n)) {
             inline .param_lifetime, .param_type, .param_const => |x| x.name,
             else => return error.DeriveInvalidParameter,
         };
         try e.token(@backingInt(name));
     }
-    try out.append(c.a, '>');
+    if (emitted) try out.append(c.a, '>');
 }
 
 pub fn predicates(c: *const Crate, p: Place, g: tree.Index, out: *Bytes) !void {
