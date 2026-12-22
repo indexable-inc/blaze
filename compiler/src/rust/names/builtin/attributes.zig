@@ -7,11 +7,12 @@ const Place = @import("../defs.zig").Place;
 const A = std.mem.Allocator;
 const Str = []const u8;
 const Decision = enum { keep, remove, ordinary };
-const Key = enum { @"test", bench, test_case, cfg_eval, cfg_accessible, define_opaque, contract_test, global_allocator, alloc_error_handler, contracts_ensures, contracts_requires, eii, unsafe_eii, eii_declaration, autodiff_forward, autodiff_reverse, offload_kernel };
+const Key = enum { derive, derive_const, @"test", bench, test_case, cfg_eval, cfg_accessible, define_opaque, contract_test, global_allocator, alloc_error_handler, contracts_ensures, contracts_requires, eii, unsafe_eii, eii_declaration, autodiff_forward, autodiff_reverse, offload_kernel };
 const Pending = struct { item: Place, attr: Place, scope: ids.Def };
 pub const State = struct {
     allocator: ?Place = null,
     alloc_error: ?Place = null,
+    derives: std.AutoHashMapUnmanaged(Place, bool) = .empty,
     defaults: std.AutoHashMapUnmanaged(Place, void) = .empty,
     opaque_items: std.ArrayList(Pending) = .empty,
     opaque_defs: std.AutoHashMapUnmanaged(Place, []const ids.Def) = .empty,
@@ -45,6 +46,10 @@ pub fn attribute(c: *Crate, scope: ids.Def, place: Place, at: Place) !Decision {
     const kind = std.meta.stringToEnum(Key, name) orelse return .ordinary;
     try c.record(path, res);
     switch (kind) {
+        .derive, .derive_const => {
+            try c.builtins.attributes.derives.put(c.a, at, kind == .derive_const);
+            return .keep;
+        },
         .@"test", .bench, .test_case, .cfg_eval => {},
         .cfg_accessible => return accessible(c, scope, at, attr.args),
         .define_opaque => {
@@ -217,7 +222,8 @@ test "rust.builtin attributes bind aliases and scope variant helpers to active d
             \\#[rustc_builtin_macro(cfg_accessible)] pub macro exists($t:tt){}
             \\#[rustc_diagnostic_item="Default"] trait Init {fn make()->Self;}
             \\#[rustc_builtin_macro(Default,attributes(default))] pub macro Build($t:tt){}
-            \\#[derive(Build)] enum Value {#[default] A,B}
+            \\#[rustc_builtin_macro(derive)] pub macro apply($t:tt){}
+            \\#[crate::apply(Build)] enum Value {#[default] A,B}
             \\#[exists(Value)] #[mark(Later)] fn foo(){}
             \\type Later=u32;
             ;

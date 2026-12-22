@@ -32,6 +32,10 @@ pub fn attributes(c: *Crate, walk: anytype) !void {
             const t = c.ast(at.buffer);
             if (t.tag(at.node) != .attr or c.proc(at) != null) continue;
             const attr = t.as(.attr, at.node);
+            if (c.builtins.attributes.derives.get(at)) |is_const| {
+                try list(c, walk, d, at, attr.args, is_const);
+                continue;
+            }
             const path = t.as(.path, attr.path);
             if (path.segments.len != 1 or path.global == .yes) continue;
             const name = c.view(at.buffer).word(@backingInt(t.token(t.list(path.segments)[0])));
