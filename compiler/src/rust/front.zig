@@ -503,6 +503,7 @@ pub const Plan = struct {
             .edition = u.edition,
             .cfg = .{ .flags = flags.items, .values = values.items, .features = u.features },
             .deps = deps.items,
+            .without = if (given) |o| o.without else &.{},
             .env = env,
             .expander = if (p.macros) |m| try m.expander(a, p.units, p.built, index, u.env, given) else null,
             .name = u.crate_name,

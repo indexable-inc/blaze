@@ -120,6 +120,7 @@ pub fn writeFn(w: *std.Io.Writer, entry: FnEntry) !void {
 /// The globals before any address is in them: `JitArena.load` fills in the addresses of its own mapping,
 /// and only then makes the block of each thread from the last bytes.
 fn writeData(w: *std.Io.Writer, m: types.CompiledModule) !void {
+    if (ssa.Section.needLoader(m.sections)) return error.NeedsLoader;
     try writeSlice(w, m.globals);
     try put(w, m.globals_alignment);
     try put(w, m.data_pointers.len);

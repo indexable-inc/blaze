@@ -134,7 +134,15 @@ pub const Signature = struct {
     bound: ty.List = .no_args,
 };
 
-pub const Callable = struct { kind: ty.ClosureKind, signature: Signature, captures: ty.List };
+pub const Callable = struct {
+    kind: ty.ClosureKind,
+    signature: Signature,
+    captures: ty.List,
+    known: Known = .all,
+
+    /// A closure in the body being checked can wait for a type to know what it captures, and so its kind.
+    pub const Known = enum { signature, kind, all };
+};
 pub const Coroutine = struct {
     kind: Kind,
     resume_ty: ty.Term,

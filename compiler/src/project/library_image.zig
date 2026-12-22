@@ -113,7 +113,7 @@ test "rust.mono an image of the library gives later sessions the same programs" 
         \\
     ;
     const programs = [_]S{ "base::guarded(1)", "base::twice(&base::Square(base::STEP))", "{ let s = base::Square(3); let _w = base::WORD; base::Shape::area(&s) + base::guarded(5) }" };
-    const Run = struct { code: S, mapped: bool, bodies: u32, refused: ?anyerror };
+    const Run = struct { code: S, mapped: bool, bodies: u32, instances: usize, refused: ?anyerror };
     const run = struct {
         fn run(mem: A, root: S, lib: S, program: S) !Run {
             const place: Place = try .of(mem, t.io, root, lib, .{}, "");
@@ -132,7 +132,7 @@ test "rust.mono an image of the library gives later sessions the same programs" 
                 }
             };
             var l: Library = try .on(mem, mem, place, Maker{ .a = mem, .lib = lib }, 1);
-            var out: Run = .{ .code = "", .mapped = l.image != null, .bodies = 0, .refused = l.refused };
+            var out: Run = .{ .code = "", .mapped = l.image != null, .bodies = 0, .instances = 0, .refused = l.refused };
             defer l.close();
             var front = try l.program(mem);
             var product: mono.Product = .{ .target = @import("../codegen/executable.zig").Target.aarch64_macos.convention() };
@@ -145,6 +145,7 @@ test "rust.mono an image of the library gives later sessions the same programs" 
             try made.write(mem, t.io, file, product.entry, "program");
             out.code = try Io.Dir.cwd().readFileAlloc(t.io, file, mem, .unlimited);
             out.bodies = l.db.?.memo.bodies.load(.monotonic);
+            out.instances = mono.record.Store.fresh(l.db.?);
             // Nothing but the symbols changes in the layer below, or the one on it would point to something else.
             const lower = l.names.?;
             const file_name = blk: {
@@ -162,12 +163,13 @@ test "rust.mono an image of the library gives later sessions the same programs" 
     for (programs, &cold) |p, *c| {
         try tmp.dir.deleteTree(io, "home/.blaze");
         c.* = try run(a, home, dir, p);
-        try t.expect(!c.mapped and c.bodies != 0);
+        try t.expect(!c.mapped and c.bodies != 0 and c.instances != 0);
     }
     // The image of the last one lacks bodies that the others need. After each its image has them.
     for (0..2) |round| for (programs, cold, 0..) |p, c, i| {
         const again = try run(a, home, dir, p);
         try t.expect(again.mapped);
+        if (round == 1 or i == 2) try t.expectEqual(0, again.instances);
         if (round == 1 or i == 2) try t.expectEqual(0, again.bodies);
         try t.expectEqualSlices(u8, c.code, again.code);
     };

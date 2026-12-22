@@ -168,16 +168,29 @@ fn tree(a: A, io: Io, dir: S) !u128 {
     return sum;
 }
 
+/// The name that `Io.File.Atomic` gives a file until it is whole. A build that is killed leaves it.
+fn temporary(name: S) bool {
+    if (name.len != 16) return false;
+    for (name) |c| if (!std.ascii.isDigit(c) and (c < 'a' or c > 'f')) return false;
+    return true;
+}
+
+/// Keeps the newest images of one kind, and removes the files that killed builds left.
 pub fn prune(io: Io, dir: Io.Dir, kind: S) !void {
+    const today = Io.Clock.real.now(io).nanoseconds;
     var times: [kept]i96 = @splat(std.math.minInt(i96));
     for (0..2) |round| {
         var it = dir.iterate();
         while (try it.next(io)) |entry| {
-            if (!std.mem.endsWith(u8, entry.name, kind)) continue;
+            const left = round == 0 and temporary(entry.name);
+            if (!left and !std.mem.endsWith(u8, entry.name, kind)) continue;
             // Another build can remove it first.
             const stat = dir.statFile(io, entry.name, .{}) catch |err| if (err == error.FileNotFound) continue else return err;
             const time = stat.mtime.nanoseconds;
-            if (round == 0) {
+            if (left) {
+                // A younger one can belong to a build that still writes it.
+                if (today - time > std.time.ns_per_hour) dir.deleteFile(io, entry.name) catch |err| if (err != error.FileNotFound) return err;
+            } else if (round == 0) {
                 const oldest = std.mem.findMin(i96, &times);
                 times[oldest] = @max(times[oldest], time);
             } else if (time < std.mem.min(i96, &times)) {
@@ -199,12 +212,22 @@ test "rust.mono old images of the library are removed" {
         try tmp.dir.writeFile(t.io, .{ .sub_path = file, .data = "" });
         try tmp.dir.setTimestamps(t.io, file, .{ .modify_timestamp = .{ .new = .{ .nanoseconds = @as(i96, @intCast((i * 5) % 7)) * std.time.ns_per_s } } });
     }
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "other.names", .data = "" });
+    const today = Io.Clock.real.now(t.io).nanoseconds;
+    const rest = [_]struct { S, i96, bool }{
+        .{ "0123456789abcdef", 61, false }, .{ "0123456789abcde0", 59, true },
+        .{ "0123456789abcdeg", 61, true },  .{ "0123456789ABCDEF.old", 61, true },
+        .{ "other.names", 61, true },
+    };
+    for (rest) |x| {
+        try tmp.dir.writeFile(t.io, .{ .sub_path = x[0], .data = "" });
+        try tmp.dir.setTimestamps(t.io, x[0], .{ .modify_timestamp = .{ .new = .{ .nanoseconds = today - x[1] * std.time.ns_per_min } } });
+    }
     try prune(t.io, tmp.dir, ".library");
-    var n: usize = 0;
-    var it = tmp.dir.iterate();
-    while (try it.next(t.io)) |_| n += 1;
-    try t.expectEqual(kept + 1, n);
-    // The times 0 to 4.
-    for ([_]S{ "0.library", "3.library", "6.library" }) |old| try t.expectError(error.FileNotFound, tmp.dir.access(t.io, old, .{}));
+    for (rest) |x| if (x[2]) try tmp.dir.access(t.io, x[0], .{}) else try t.expectError(error.FileNotFound, tmp.dir.access(t.io, x[0], .{}));
+    // The times of the images are 0 5 3 1 6 4 2.
+    for (0..7) |i| {
+        var name: [16]u8 = undefined;
+        const file = try std.fmt.bufPrint(&name, "{d}.library", .{i});
+        if (i == 1 or i == 4) try tmp.dir.access(t.io, file, .{}) else try t.expectError(error.FileNotFound, tmp.dir.access(t.io, file, .{}));
+    }
 }

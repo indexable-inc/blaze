@@ -177,6 +177,12 @@ pub fn Auto(comptime Q: type) type {
                     if (v.regions != 0 or seen.sensitive and outlives.mentions(s.ts, try fold.subst(s.ts, p, args))) return .refused;
                 },
                 .const_has_type => {},
+                // A type without lifetimes outlives all of them.
+                .outlives_ty => |v| {
+                    const x = try fold.subst(s.ts, v.ty, args);
+                    const flags = s.ts.flags(x);
+                    if (v.regions != 0 or outlives.mentions(s.ts, x) or flags.has_param or flags.has_alias) return .refused;
+                },
                 else => return .refused,
             };
             return .{ .impl = .{ .def = found.def, .args = args } };
@@ -200,8 +206,16 @@ pub fn Auto(comptime Q: type) type {
             if (v.kind == .projection) return s.holds(tr, try s.value(v, depth) orelse return false, depth);
             if (v.kind != .opaque_) return false;
             const owner = query.definer(s.q, v.def) orelse return false;
-            if (s.q.parent(owner)) |p| if (s.q.kind(p) == .trait) return false;
             const args = try query.front(s.q, s.ts, v.def, v.args);
+            if (s.q.parent(owner)) |p| if (s.q.kind(p) == .trait) {
+                const snap = s.table.snapshot();
+                defer s.table.rollback(snap);
+                var solver = solve.Solver(Q).init(s.q, s.table, s.cache, s.env);
+                solver.ts = s.ts;
+                const found = @import("../../types/hidden.zig").find(&solver, owner, v.def, args) catch |err| return if (err == error.OutOfMemory) err else false;
+                const hidden = try s.table.resolve(found orelse return false);
+                return !s.ts.flags(hidden).has_infer and try s.holds(tr, try fold.erase(s.ts, hidden), depth);
+            };
             return s.holds(tr, try fold.erase(s.ts, try fold.subst(s.ts, try s.q.revealed(v.def), args)), depth);
         }
 
@@ -223,7 +237,8 @@ pub fn Auto(comptime Q: type) type {
                 .impl => |x| x,
                 .refused => return null,
                 .none => {
-                    if (!try s.language(parent, header, depth)) return null;
+                    // Without a lifetime a bound in scope can be about no others.
+                    if (outlives.mentions(s.ts, header) and !try s.language(parent, header, depth)) return null;
                     var out = try s.ts.make(.{ .alias = .{ .kind = v.kind, .def = v.def, .args = try solve.concat(s.ts, s.ts.items(header), own) } });
                     const before = out;
                     const snap = s.table.snapshot();

@@ -67,6 +67,7 @@ test "rust.host supervised fixture" {
     try t.expect(try plan.next(&session, Fixture.read) == null);
     plan = try Plan.init(a, &plan_units, &.{3});
     try t.expectError(error.HostPlanAlreadyStarted, plan.prepareHost(a, &fresh, &plan_images));
+    plan = try Plan.init(a, &plan_units, &.{3});
     const span: bridge.Span = @fromBackingInt(1);
     const loc = server.Location{ .start = 0, .end = 1, .file = "caller.rs", .local = null, .parent = null, .source = span, .line = 1, .column = 1, .text = "!", .context = 0 };
     const item = try expansion.fixtureInput(a, "pub struct Owner;");
@@ -99,5 +100,5 @@ test "rust.host supervised fixture" {
     try t.expectEqualStrings("confined", applied.cfgs[0]);
     try t.expectEqualStrings("confined", result.ordered[0].cfg);
     try t.expectError(error.HostMemoryExceeded, runner.run(a, image, src, out, &.{.{ .name = "CASE", .value = "memory" }}));
-    try t.expectError(error.HostWallTimeExceeded, runner.run(a, image, src, out, &.{.{ .name = "CASE", .value = "timeout" }}));
+    try t.expectError(error.HostTimeExceeded, runner.run(a, image, src, out, &.{.{ .name = "CASE", .value = "timeout" }}));
 }
