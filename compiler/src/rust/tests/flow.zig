@@ -1530,6 +1530,39 @@ test "rust.flow a guard in a closure relies on a pointer that the closure did no
     });
 }
 
+test "rust.flow a projection lasts as long as its arguments, whatever else was promised of it" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'f,F:T<'f>>(x:&'f F,d:R<'_,F::Id>) {d.r(x)} trait T<'a>{type Id;} struct R<'d,I>(&'d I); impl<'d,I> R<'d,I>{fn r<'f,G:T<'f,Id=I>>(&self,f:&'f G) where I:'f {}}", 0 },
+        .{ "fn f<'f,'g,F:T<'f>>(x:&'f F,g:P<'g>,d:R<'_,F::Id>) {d.r(g)} trait T<'a>{type Id;} struct R<'d,I>(&'d I); impl<'d,I> R<'d,I>{fn r<'f>(&self,f:P<'f>) where I:'f {}} struct P<'x>(*mut &'x i32);", 1 },
+        .{ "fn f<'f,'g:'f,F:T<'f>>(x:&'g F,g:P<'f>,d:R<'_,F::Id>) {d.r(g)} trait T<'a>{type Id;} struct R<'d,I>(&'d I); impl<'d,I> R<'d,I>{fn r<'f>(&self,f:P<'f>) where I:'f {}} struct P<'x>(*mut &'x i32);", 0 },
+        .{ "fn f<'a,T>(b:&'a [u8;Z::N],t:T)->Q<T,&'a [u8;Z::N]> {Q(t,b)} struct Q<T,U>(T,U); struct Z; impl Z{const N:usize=1;}", 0 },
+    });
+}
+
+test "rust.flow a lifetime that a signature inside an object needs is known" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a,I>(p:P<'a,I>) {n::<'a,I>()} struct P<'a,I> {m:&'a dyn Fn(&'a [I])->i32} fn n<'a:'a,T:'a>(){}", 0 },
+        .{ "fn f<'a,I>(p:&dyn Fn(&'a I)) {n::<'a,I>()} fn n<'a:'a,T:'a>(){}", 0 },
+        .{ "fn f<'a,I>(p:&dyn Fn(i32)->&'a I) {n::<'a,I>()} fn n<'a:'a,T:'a>(){}", 0 },
+        .{ "fn f<'a,I>(p:fn(&'a I)) {n::<'a,I>()} fn n<'a:'a,T:'a>(){}", 0 },
+        .{ "fn f<'a,I>(p:for<'x> fn(&'x &'a I)) {n::<'a,I>()} fn n<'a:'a,T:'a>(){}", 0 },
+        .{ "fn f<'a,I>(p:fn(&I),y:&'a i32) {n::<'a,I>()} fn n<'a:'a,T:'a>(){}", 1 },
+        .{ "fn f<'a,I>(p:&dyn Fn(I),y:&'a i32) {n::<'a,I>()} fn n<'a:'a,T:'a>(){}", 1 },
+    });
+}
+
+test "rust.flow a closure captures what a reference points at where another reference is asked for" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a>(x:&'a u8)->impl Fn()+'a {k(||{v(x);})} fn k<F:Fn()>(f:F)->F{f} fn v(x:&u8){}", 0 },
+        .{ "fn f<'a>(x:&'a u8)->impl Fn()+'a {k(||{let y:&u8=if true {x} else {&1};})} fn k<F:Fn()>(f:F)->F{f}", 0 },
+        .{ "fn f<'a>(x:&'a u8)->impl Fn()+'a {k(||{let y:(&u8,u8)=(x,1);})} fn k<F:Fn()>(f:F)->F{f}", 0 },
+        .{ "fn f<'a>(x:&'a u8)->impl Fn()+'a {k(||{let mut y=&3; y=x;})} fn k<F:Fn()>(f:F)->F{f}", 0 },
+        .{ "fn f<'a>(x:&'a u8)->impl Fn()+'a {k(||{v(x);})} fn k<F:Fn()>(f:F)->F{f} fn v<T>(x:T){}", 515 },
+        .{ "fn f<'a>(x:&'a u8)->impl Fn()+'a {k(||{let y=x;})} fn k<F:Fn()>(f:F)->F{f}", 515 },
+        .{ "fn f<'a>(x:u8)->impl Fn()+'a {k(||{v(&x);})} fn k<F:Fn()>(f:F)->F{f} fn v(x:&u8){}", 515 },
+    });
+}
+
 test "rust.flow a borrowed constant lives forever" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f()->&'static [i32] {const S:&[i32]=&[1,-2]; S}", 0 },

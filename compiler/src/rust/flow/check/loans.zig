@@ -643,14 +643,30 @@ fn Analysis(comptime Q: type) type {
 
         /// Whether rigid `j` outlives rigid `i`: by a promise, or because all
         /// that the arguments of a projection hold does.
-        fn outlives(s: *S, j: usize, i: usize, above: usize) bool {
+        fn outlives(s: *S, j: usize, i: usize, above: usize) error{OutOfMemory}!bool {
             if (s.promise(i)[j / 64] >> @truncate(j) & 1 != 0) return true;
             if (above == 8) return false;
-            const got = s.set(s.c.rigid.items[j].args orelse return false);
+            const args = s.c.rigid.items[j].args orelse return false;
+            if (try s.contents(args, j, i, above)) return true;
+            // What must outlive an argument also reaches it, the projection itself included. An argument
+            // that is one of the caller's lifetimes needs only that lifetime to outlive `i`.
+            for ([_][]const constrain.Edge{ s.c.hard.items, s.c.returned.items }) |edges| for (edges) |e| {
+                if (e.to != args or try s.contents(e.from, j, i, above)) continue;
+                for (s.c.rigid.items, 0..) |r, k| {
+                    const bit = s.loans.items.len + k;
+                    if (r.subject != null or r.args != null or r.placeholder or s.set(e.from)[bit / 64] >> @truncate(bit) & 1 == 0) continue;
+                    if (try s.outlives(k, i, above + 1) and (e.from == r.node or try s.proven(e.from, r.node) != null)) break;
+                } else return false;
+            };
+            return true;
+        }
+        /// Whether all that reaches `n` outlives rigid `i`. That `j` does is what is asked.
+        fn contents(s: *S, n: Node, j: usize, i: usize, above: usize) error{OutOfMemory}!bool {
+            const got = s.set(n);
             const loans = s.loans.items.len;
             for (0..loans + s.c.rigid.items.len) |bit| {
                 if (got[bit / 64] >> @truncate(bit) & 1 == 0) continue;
-                if (bit < loans or bit == loans + j or !s.outlives(bit - loans, i, above + 1)) return false;
+                if (bit < loans or bit == loans + j or !try s.outlives(bit - loans, i, above + 1)) return false;
             }
             return true;
         }
@@ -668,11 +684,11 @@ fn Analysis(comptime Q: type) type {
             // Only this closure knows `to`, a lifetime of one call. Whatever the body around it can
             // name and is known to outlive `to` is enough: each shortest one.
             var any = false;
-            for (rigid, 0..) |_, i| if (i != to and s.outlives(i, to, 0)) {
+            for (rigid, 0..) |_, i| if (i != to and try s.outlives(i, to, 0)) {
                 const y = s.outside(i) orelse continue;
                 for (rigid, 0..) |_, k| {
                     if (k == i or k == to or s.outside(k) == null) continue;
-                    if (s.outlives(i, k, 0) and s.outlives(k, to, 0) and (k < i or !s.outlives(k, i, 0))) break;
+                    if (try s.outlives(i, k, 0) and try s.outlives(k, to, 0) and (k < i or !try s.outlives(k, i, 0))) break;
                 } else {
                     try s.needs.put(s.a, .{ .from = x, .to = y, .guess = !sure }, {});
                     any = true;
@@ -693,13 +709,13 @@ fn Analysis(comptime Q: type) type {
 
         /// Whether a type outlives a lifetime because it outlives another that has to: `got` holds
         /// that one too, so it is checked on its own. Never the other way, or two could excuse each other.
-        fn follows(s: *S, j: usize, got: []const u64) bool {
+        fn follows(s: *S, j: usize, got: []const u64) !bool {
             const rigid = s.c.rigid.items;
             if (rigid[j].subject == null) return false;
             const loans = s.loans.items.len;
             for (rigid, 0..) |r, k| {
                 const bit = loans + k;
-                if (r.subject == null and got[bit / 64] >> @truncate(bit) & 1 != 0 and s.outlives(j, k, 0)) return true;
+                if (r.subject == null and got[bit / 64] >> @truncate(bit) & 1 != 0 and try s.outlives(j, k, 0)) return true;
             }
             return false;
         }
@@ -713,8 +729,8 @@ fn Analysis(comptime Q: type) type {
                 for (0..rigid.len) |j| {
                     const bit = loans + j;
                     if (got[bit / 64] >> @truncate(bit) & 1 == 0) continue;
-                    if (s.outlives(j, i, 0)) continue;
-                    if (s.follows(j, got)) continue;
+                    if (try s.outlives(j, i, 0)) continue;
+                    if (try s.follows(j, got)) continue;
                     if (try s.owe(j, i)) continue;
                     const to: constrain.Rigid = if (i == rigid.len) .{ .node = constrain.static } else rigid[i];
                     if (!rigid[j].placeholder and !to.placeholder) try s.blame(if (rigid[j].thread) .thread_borrow else .lifetime, rigid[j].node, to.node);
@@ -754,7 +770,7 @@ fn Analysis(comptime Q: type) type {
                 } else if (x.from[i] == constrain.static) rigid.len else continue;
                 for (0..rigid.len) |j| {
                     const bit = loans + j;
-                    if (got[bit / 64] >> @truncate(bit) & 1 == 0 or s.outlives(j, to, 0)) continue;
+                    if (got[bit / 64] >> @truncate(bit) & 1 == 0 or try s.outlives(j, to, 0)) continue;
                     worst = j;
                     continue :next;
                 }
