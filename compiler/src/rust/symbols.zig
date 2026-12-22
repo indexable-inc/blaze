@@ -105,6 +105,9 @@ const words = blk: {
     };
 };
 
+/// Every word that `known` takes has a smaller number.
+pub const count = words.len;
+
 pub inline fn known(comptime spelling: []const u8) Symbol {
     return comptime blk: {
         @setEvalBranchQuota(20000);

@@ -34,7 +34,19 @@ static START: extern "C" fn(i32, *const *const u8, *const *const u8) = {
     }
     start
 };
+// As defmt does: a segment of its own, and a name that no other linker would take.
+#[unsafe(link_section = ".words,end.X")]
+static mut OWN: [&str; 2] = ["own", "segment"];
+unsafe extern "C" {
+    fn _dyld_get_image_header(index: u32) -> *const u8;
+    fn getsectiondata(header: *const u8, segment: *const i8, section: *const i8, size: &mut usize) -> *const u8;
+}
 fn main() {
+    unsafe {
+        let mut size = 0;
+        println!("{:?}", *(&raw const OWN));
+        println!("{} {size}", getsectiondata(_dyld_get_image_header(0), c".words".as_ptr().cast(), c"end.X".as_ptr().cast(), &mut size) == (&raw const OWN).cast());
+    }
     let (first, last) = (&raw const FIRST as usize, &raw const LAST as usize);
     println!("{} words", (last - first) / 8);
     // The linker chooses the order.

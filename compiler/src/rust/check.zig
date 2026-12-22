@@ -194,7 +194,7 @@ const Lane = struct {
     fn body(l: *Lane, d: Def) !void {
         const c = l.q.db.crates[d.crate];
         l.q.current = c.options.id;
-        _ = l.scratch.reset(.{ .retain_with_limit = 1 << 20 });
+        _ = l.scratch.reset(.{ .retain_with_limit = @import("../fast/arena.zig").scratch_kept });
         var cost: Cost = .{};
         defer {
             l.typed_ns += cost.body_ns;
