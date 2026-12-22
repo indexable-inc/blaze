@@ -41,6 +41,18 @@ fn unsizes(c: anytype, e: E, a: T, b: T) !bool {
     return accepted;
 }
 
+// Without a concrete expectation, a later arm can force earlier function
+// items to reify or a mutable reference to become shared.
+pub fn join(c: anytype, e: E, a: T, b: T) !T {
+    if (a == b or b == T.never) return a;
+    if (a == T.never) return b;
+    const x = c.ts.get(c.table.shallow(a));
+    const y = c.ts.get(c.table.shallow(b));
+    if (x == .ref and y == .ref and c.ts.tag(x.ref.ty) == .array and c.ts.tag(y.ref.ty) == .array and !try eq(&c.table, x.ref.ty, y.ref.ty))
+        return c.fault(e, .mismatched_types, b, a);
+    return try @import("../../types/relate.zig").lub(&c.table, c.q, a, b) orelse c.fault(e, .mismatched_types, b, a);
+}
+
 pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
     const a = c.table.shallow(from);
     const b = c.table.shallow(to);

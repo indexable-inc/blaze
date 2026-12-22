@@ -349,9 +349,16 @@ pub fn Context(comptime Q: type) type {
                 .if_ => |x| {
                     _ = try c.expr(x.cond, .bool);
                     if (x.else_.unwrap()) |other| {
-                        const target = expected orelse try c.fresh(.general);
-                        _ = try c.expr(x.then, target);
-                        _ = try c.expr(other, target);
+                        if (expected) |target| {
+                            _ = try c.expr(x.then, target);
+                            _ = try c.expr(other, target);
+                            return target;
+                        }
+                        const first = try c.expr(x.then, null);
+                        const second = try c.expr(other, null);
+                        const target = try ops.join(c, other, first, second);
+                        _ = try ops.coerce(c, x.then, first, target);
+                        _ = try ops.coerce(c, other, second, target);
                         return target;
                     }
                     _ = try c.expr(x.then, .unit);
@@ -363,13 +370,18 @@ pub fn Context(comptime Q: type) type {
                 },
                 .match => |x| {
                     const v = try c.expr(x.value, null);
-                    const target = expected orelse try c.fresh(.general);
-                    for (c.b.list(x.arms)) |arm| {
+                    var target: T = expected orelse .never;
+                    const arms = c.b.list(x.arms);
+                    for (arms) |arm| {
                         try pattern(c, arm.pat, v, .move);
                         if (arm.guard.unwrap()) |guard| _ = try c.expr(guard, .bool);
-                        _ = try c.expr(arm.body, target);
+                        const value = try c.expr(arm.body, expected);
+                        if (expected == null) target = try ops.join(c, arm.body, target, value);
                     }
-                    return if (x.arms.len == 0) .never else target;
+                    if (expected == null) for (arms) |arm| {
+                        _ = try ops.coerce(c, arm.body, c.expr_ty[@backingInt(arm.body)], target);
+                    };
+                    return if (arms.len == 0) .never else target;
                 },
                 .loop => |x| {
                     try c.loops.append(c.a, .{ .label = e, .ty = expected orelse try c.fresh(.general) });
