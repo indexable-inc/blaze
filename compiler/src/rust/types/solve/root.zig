@@ -1341,7 +1341,14 @@ pub fn Solver(comptime Q: type) type {
                 if (k != .alias) return null;
                 switch (k.alias.kind) {
                     .opaque_ => try s.table.bind(o.target, o.alias),
-                    .projection => try goals.append(s.table.a, try s.valued(k.alias, o.target)),
+                    .projection => {
+                        // One that waits for no variable has its value now. As a goal, `<T as Tr>::X` of a parameter
+                        // would give itself back, and be parted again without end.
+                        var value = o.alias;
+                        if (!s.ts.flags(o.alias).has_infer and (try s.normalize(&value)).status == .yes) {
+                            try s.table.bind(o.target, value);
+                        } else try goals.append(s.table.a, try s.valued(k.alias, o.target));
+                    },
                     .inherent, .free => return null,
                 }
             }

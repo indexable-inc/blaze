@@ -552,7 +552,7 @@ fn privacy(ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Typed) 
                 for (adt.variants[0].fields) |field| {
                     // A union is made from one field. The others need no value, so nothing names them.
                     if (comptime @hasDecl(std.meta.Child(@TypeOf(q)), "name")) if (adt.kind == .union_ and q.name(field) != b.list(x.fields)[0].name) continue;
-                    if (!try @import("../visibility.zig").visible(q, field, b.owner)) return .{ .origin = b.expr_origins[i], .code = .private };
+                    if (!try @import("../visibility.zig").visible(q, field, b.owner)) return .{ .origin = b.expr_origins[i], .code = .private_member };
                 }
                 continue;
             },
@@ -560,7 +560,7 @@ fn privacy(ts: ty.Types, q: anytype, b: *const hir.Body, t: *const typed.Typed) 
             .path => |p| if (p.rest.len != 0 and r == .item) r.item.def else continue,
             else => continue,
         };
-        if (!try @import("../visibility.zig").visible(q, def, b.owner)) return .{ .origin = b.expr_origins[i], .code = .private };
+        if (!try @import("../visibility.zig").visible(q, def, b.owner)) return .{ .origin = b.expr_origins[i], .code = .private_item };
     }
     return null;
 }
@@ -703,5 +703,5 @@ test "rust.body call safety, constness and visibility use different facts" {
     try t.expectEqual(typed.Code.not_const, (try run(t.allocator, ts, &q, &b, &output)).?.code);
     q.sigs[1].constness = .const_;
     q.public = false;
-    try t.expectEqual(typed.Code.private, (try run(t.allocator, ts, &q, &b, &output)).?.code);
+    try t.expectEqual(typed.Code.private_item, (try run(t.allocator, ts, &q, &b, &output)).?.code);
 }

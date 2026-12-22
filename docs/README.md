@@ -56,6 +56,7 @@ How blaze is now. Kept true: CI checks their links, paths and settings against t
 
 Designs not (fully) built, newest first.
 
+- [plan/design/body-store.md](plan/design/body-store.md) (2026-12-22): One machine-wide store for verdicts of bodies, squeezed graphs and lowered instances. Says what a key must hold for each, which existing key it comes from, and what has to be tested before anything is stored.
 - [plan/design/contextual-traits.md](plan/design/contextual-traits.md) [partial] (2026-12-21): The package graph records target editions. Named impls, explicit witnesses and scoped selection remain planned.
 - [plan/design/pl-discuss.md](plan/design/pl-discuss.md) [unstarted] (2026-12-17): Five post-compile-loop PL proposals for the 2040 frontier require human sign-off before implementation.
 - [git-style-cli-split.md](git-style-cli-split.md) [partial] (2026-12-17): Split compiler execution from network, terminal and tool commands behind a sibling-only dispatcher.
