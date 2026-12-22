@@ -39,6 +39,11 @@ pub fn attempt(c: anytype, s: anytype, at: Expr, target: T, cand: Candidate, dot
         if (!commit and !try possibleHead(c, s.env, cand.parent, c.table.shallow(c.ts.items(args)[0].term()))) return null;
         try traitBound(c, at, cand.parent, args);
     }
+    if (commit and !cand.is_trait) {
+        const mark = c.table.owed.items.len;
+        try s.oweHeader(cand.parent, (try c.q.impl(cand.parent)).self, args);
+        for (c.table.owed.items[mark..]) |*o| o.at = at;
+    }
     if (commit or !cand.is_trait) try calls.bounds(c, at, cand.parent, args);
     if (commit) {
         try calls.bounds(c, at, cand.item, args);

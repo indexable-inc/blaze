@@ -148,6 +148,7 @@ const Queue = struct {
         if (ts.flags(result).has_alias) {
             var table = rust.types.infer.Table.init(self.a, ts);
             defer table.deinit();
+            table.erased = true;
             var solver = rust.types.solve.Solver(*DB.Worker).init(self.q, &table, &self.solve_cache, T.no_args);
             if ((try solver.normalize(&result)).status != .yes) return error.GapInstanceNormalization;
         }

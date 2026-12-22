@@ -93,6 +93,7 @@ pub const Dispatch = struct {
         }
         var infer = rust.types.infer.Table.init(queue.scratch, ts);
         defer infer.deinit();
+        infer.erased = true;
         var solver = Solver.init(queue.q, &infer, &queue.solve_cache, T.no_args);
         const selected = try rust.types.select.resolveInstance(&solver, f.def, f.args);
         const args = try queue.concrete(selected.args, T.no_args);
@@ -107,6 +108,7 @@ pub const Dispatch = struct {
         const ts = queue.ts;
         var infer = rust.types.infer.Table.init(queue.scratch, ts);
         defer infer.deinit();
+        infer.erased = true;
         var solver = Solver.init(queue.q, &infer, &queue.solve_cache, T.no_args);
         const slots = try rust.types.select.vtable(&solver, object);
         defer queue.scratch.free(slots);
