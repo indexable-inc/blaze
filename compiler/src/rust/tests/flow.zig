@@ -1038,6 +1038,54 @@ test "rust.flow a closure captures the parts of a place that it uses" {
     });
 }
 
+/// `V` holds one lifetime, `W` two.
+const opaques = " trait M{} struct V<'a>{x:&'a u8} impl<'a> M for V<'a>{} struct W<'a,'b>{x:&'a u8,y:&'b u8} impl<'a,'b> M for W<'a,'b>{} struct Own<T>(T);";
+
+test "rust.flow the value of an opaque type owes its bounds and has only lifetimes that the type captures" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a>(x:&'a u8)->impl M {V{x}}" ++ opaques, 0 },
+        .{ "fn f<'a>(x:&'a u8)->impl M+'a {V{x}}" ++ opaques, 0 },
+        .{ "fn f(x:&u8)->impl M+'_ {V{x}}" ++ opaques, 0 },
+        .{ "fn f(x:&'static u8)->impl M+'static {V{x}}" ++ opaques, 0 },
+        .{ "fn f<'a:'static>(x:&'a u8)->impl M+'static {V{x}}" ++ opaques, 0 },
+        .{ "fn f<'a,'b>(x:&'a u8,y:&'b u8)->impl M {W{x,y}}" ++ opaques, 0 },
+        .{ "fn f<'a,'b:'a>(x:&'a u8,y:&'b u8)->impl M+'a {let mut p=V{x}; p=V{x:y}; p}" ++ opaques, 0 },
+        .{ "fn f<'a,'b>(x:&'a i32,y:&'b i32)->impl Fn()->i32 {move|| *x+*y}", 0 },
+        // Inside another type, and inside the bound of another opaque type.
+        .{ "fn f<'a>(x:&'a u8)->Own<impl M+'a> {Own(V{x})}" ++ opaques, 0 },
+        .{ "fn f<'a>(x:&'a u8)->impl It<T=impl M+'a> {J(x)} trait It{type T;} struct J<'a>(&'a u8); impl<'a> It for J<'a>{type T=V<'a>;}" ++ opaques, 0 },
+    });
+    try sources(false, [_]struct { enum { refused }, []const u8, u16 }{
+        .{ .refused, "fn f<'a>(x:&'a u8)->impl M+'static {V{x}}" ++ opaques, 1 },
+        .{ .refused, "fn f(x:&u8)->Own<impl M+'static> {Own(V{x})}" ++ opaques, 1 },
+        .{ .refused, "fn f<'a>(x:&'a u8,y:&u8)->impl M+'a {V{x:y}}" ++ opaques, 1 },
+        .{ .refused, "fn f<'a>(x:&'a u8)->impl It<T=impl M+'static> {J(x)} trait It{type T;} struct J<'a>(&'a u8); impl<'a> It for J<'a>{type T=V<'a>;}" ++ opaques, 1 },
+        .{ .refused, "fn f(x:u8)->impl M {V{x:&x}}" ++ opaques, 515 },
+        .{ .refused, "fn f<'a>(x:&'a u8)->impl M+use<> {V{x}}" ++ opaques, 700 },
+        // One lifetime of the value would have to be both.
+        .{ .refused, "fn f<'a,'b>(x:&'a u8,y:&'b u8)->impl M {let mut p=V{x}; p=V{x:y}; p}" ++ opaques, 700 },
+    });
+}
+
+test "rust.flow an opaque type captures an elided lifetime wherever the result names it" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const symbols = try a.create(@import("../mod.zig").names.Symbols);
+    try symbols.init(a);
+    const ts = try types(a);
+    // Before 2024 only a lifetime that a bound names is captured.
+    for ([_]struct { bool, []const u8 }{
+        .{ true, "fn f(x:&u8)->impl M+'_ {V{x}}" ++ opaques },
+        .{ true, "fn f(x:&u8)->Own<impl M+'_> {Own(V{x})}" ++ opaques },
+        .{ false, "fn f(x:&u8)->Own<impl M> {Own(V{x})}" ++ opaques },
+    }) |row| {
+        errdefer std.debug.print("source: {s}\n", .{row[1]});
+        const r = try loweredIn(.rust2021, .whole, a, ts, symbols, try std.mem.concat(a, u8, &.{ row[1], " #[rustc_coinductive] #[lang=\"sized\"] trait S {} #[lang=\"copy\"] trait C {} #[lang=\"drop\"] trait D {fn release(&mut self);}" }));
+        if (row[0]) try t.expect(try r.out == .body) else if (r.out) |out| try t.expect(out == .fault) else |e| try t.expectEqual(error.GapRegionConstraint, e);
+    }
+}
+
 const callables =
     \\ #[lang="fn_once"] #[rustc_paren_sugar] trait FnOnce<A> {#[lang="fn_once_output"] type Output; fn call_once(self,a:A)->Self::Output;}
     \\ #[lang="fn_mut"] #[rustc_paren_sugar] trait FnMut<A>:FnOnce<A> {fn call_mut(&mut self,a:A)->Self::Output;}

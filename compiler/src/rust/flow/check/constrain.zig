@@ -55,6 +55,9 @@ const Row = struct { pred: T, def: Def, erased: T };
 const Sig = struct { inputs: []const Arg, output: T };
 const Part = struct { t: T, variant: u32, index: u32 };
 const Position = struct { node: Node, way: Way };
+/// A region of the value behind an opaque type. It has to be one of the lifetimes that
+/// the type captures, or `'static`: the caller sees no others.
+pub const Choice = struct { node: Node, from: []const Node };
 const max_depth = 48;
 
 pub fn Constraints(comptime Q: type) type {
@@ -87,6 +90,9 @@ pub fn Constraints(comptime Q: type) type {
         out: enum { hard, returned } = .hard,
         /// What the signature and its bounds promise about rigid nodes.
         known: std.ArrayList(Edge) = .empty,
+        choices: std.ArrayList(Choice) = .empty,
+        /// The value behind each opaque type that the body defines.
+        hidden_types: IdMap(Def, T) = .empty,
         locals: []T = &.{},
         /// The region that each borrow statement creates.
         borrows: []?Node = &.{},
@@ -525,6 +531,8 @@ pub fn Constraints(comptime Q: type) type {
             if (k == .via and p != .via) return s.relate(x, k.via.ty, w, depth);
             const elem = [2]?T{ element(p), element(k) };
             if (elem[0] != null and elem[1] != null) return s.relate(elem[0].?, elem[1].?, w, depth);
+            if (k == .alias and k.alias.kind == .opaque_ and !(p == .alias and p.alias.def == k.alias.def) and s.q.parent(k.alias.def) == s.b.owner)
+                return s.define(x, k.alias.def, k.alias.args);
             if (std.meta.activeTag(p) != std.meta.activeTag(k)) return s.differ(x, y);
             switch (p) {
                 .ref => |r| {
@@ -571,6 +579,57 @@ pub fn Constraints(comptime Q: type) type {
                 else => {},
             }
         }
+        /// `t` is the value of an opaque type that the body's own result declares.
+        fn define(s: *S, t: T, def: Def, args: ty.List) !void {
+            const entry = try s.hidden_types.getOrPut(s.a, def);
+            if (entry.found_existing) return s.equate(t, entry.value_ptr.*);
+            // A bound can name the type itself, so the value comes first.
+            entry.value_ptr.* = t;
+            const own_args = try query.front(s.q, s.ts, def, args);
+            var from: std.ArrayList(Node) = .empty;
+            for (s.ts.items(own_args)) |arg| if (arg.sort == .region) {
+                const n = try s.free(arg.term());
+                if (n != unknown) try from.append(s.a, n);
+            };
+            var choose: Choose = .{ .s = s, .from = from.items };
+            _ = try choose.visit(t);
+            var w: Defined = .{ .s = s };
+            for (try s.q.itemBounds(def), 0..) |bound, i| {
+                if (outlives.is(s.ts, bound)) if (s.paid) |paid|
+                    try paid.put(s.a, .{ .def = def, .need = .{ .predicate = @intCast(i) }, .args = try s.erase(own_args) }, {});
+                try s.prove(try w.visit(try fold.subst(s.ts, bound, own_args)), 0);
+            }
+        }
+        const Defined = struct {
+            s: *S,
+            pub fn visit(w: *Defined, t: T) anyerror!T {
+                const s = w.s;
+                if (!s.ts.flags(t).has_alias) return t;
+                const k = s.ts.get(t);
+                if (k == .alias) if (s.hidden_types.get(k.alias.def)) |known| return known;
+                return fold.mapChildren(s.ts, t, w);
+            }
+        };
+        const Choose = struct {
+            s: *S,
+            from: []const Node,
+            depth: u32 = 0,
+            pub fn visit(w: *Choose, t: T) anyerror!T {
+                const s = w.s;
+                if (try s.quiet(t)) return t;
+                if (w.depth == 128) return error.GapRegionDepth;
+                w.depth += 1;
+                defer w.depth -= 1;
+                switch (s.ts.get(t)) {
+                    .re_infer => |v| try s.choices.append(s.a, .{ .node = v.id, .from = w.from }),
+                    // The last hidden region joins all captures, and each of them chooses for itself.
+                    .closure => _ = try w.visit(try s.captured(t)),
+                    .alias => |v| _ = try w.visit(try query.front(s.q, s.ts, v.def, v.args)),
+                    else => return fold.mapChildren(s.ts, t, w),
+                }
+                return t;
+            }
+        };
         fn element(k: ty.Kind) ?T {
             return switch (k) {
                 inline .slice, .array => |v| v.elem,
@@ -1744,12 +1803,7 @@ pub fn Constraints(comptime Q: type) type {
                         return s.lose(&.{ret});
                     }
                     s.out = .returned;
-                    const output = tys[own_params].term();
-                    if (s.ts.tag(output) == .alias and s.ts.tag(ret) != .alias) {
-                        // The body's own opaque type. Its value has no regions.
-                        return s.lose(&.{ret});
-                    }
-                    try s.sub(ret, output);
+                    try s.sub(ret, tys[own_params].term());
                 },
                 .closure => {
                     // The language hands what fails here to the enclosing body.

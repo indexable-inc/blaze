@@ -687,6 +687,7 @@ fn Analysis(comptime Q: type) type {
                     return false;
                 }
             }
+            for (s.c.choices.items) |x| if (!try s.chooses(x)) return false;
             // A placeholder is any lifetime, so nothing older can depend on it.
             var last: usize = rigid.len;
             while (last != 0 and !rigid[last - 1].placeholder) last -= 1;
@@ -705,6 +706,28 @@ fn Analysis(comptime Q: type) type {
                 for (s.set(@intCast(n)), mask) |word, m| if (word & m != 0) return false;
             }
             return true;
+        }
+
+        /// Whether one lifetime of the choice, or `'static`, is outlived by all that reaches the node.
+        fn chooses(s: *S, x: constrain.Choice) !bool {
+            const rigid = s.c.rigid.items;
+            const loans = s.loans.items.len;
+            const got = s.set(x.node);
+            var worst: ?usize = null;
+            next: for (0..x.from.len + 1) |i| {
+                const to = if (i == x.from.len) rigid.len else for (rigid, 0..) |r, j| {
+                    if (r.node == x.from[i]) break j;
+                } else if (x.from[i] == constrain.static) rigid.len else continue;
+                for (0..rigid.len) |j| {
+                    const bit = loans + j;
+                    if (got[bit / 64] >> @truncate(bit) & 1 == 0 or s.outlives(j, to, 0)) continue;
+                    worst = j;
+                    continue :next;
+                }
+                return true;
+            }
+            if (worst) |j| try s.blame(.lifetime, rigid[j].node, x.node);
+            return false;
         }
 
         // Where each local is live.
