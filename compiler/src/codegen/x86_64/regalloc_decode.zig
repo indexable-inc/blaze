@@ -100,7 +100,7 @@ pub fn input(a: std.mem.Allocator, f: *const ssa.Function, kind: Convention, loc
     var globals: List = .empty;
     var externs: List = .empty;
     var threads: List = .empty;
-    // The reference names the displacement, after `e8` or `48 8d 05`, except a thread-local's.
+    // The reference names the displacement, after `e8`, `48 8d 05` or, for an import's slot, `48 8b 05`, except a thread-local's.
     for (refs) |ref| switch (ref) {
         .call => |p| try calls.append(a, .{ .pos = p.word_idx - 1, .value = p.callee }),
         .function => |p| try functions.append(a, .{ .pos = p.word_idx - 3, .rd = RAX, .value = p.target_fn }),
@@ -292,7 +292,7 @@ fn instruction(r: *Reader) ?Step {
             return if (rm == SP) .{ .kind = .sp_set, .a = reg } else .{ .kind = .move, .rd = rm, .a = reg };
         },
         0x88 => return m.store(reg, 1),
-        0x8b => return m.load(reg, if (width == 2) return null else width),
+        0x8b => return if (m.rip) (if (width == 8) .{ .kind = .op, .rd = reg } else null) else m.load(reg, if (width == 2) return null else width),
         0x8a => {
             // Only the low byte changes, so the old register is an input.
             var s = m.load(reg, 1) orelse return null;

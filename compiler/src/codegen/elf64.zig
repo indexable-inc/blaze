@@ -10,8 +10,8 @@ const ssa = @import("../ir/ssa/mod.zig");
 const elf = std.elf;
 
 pub const DataPointer = @import("common.zig").DataPointer;
-/// Where the code refers to something. On x86-64 `offset` names a trailing disp32, and a call through an
-/// import is FF 15, not E8. On arm64 it names the first of four instructions that leave an address in `rd`.
+/// Where the code refers to something. On x86-64 `offset` names a trailing disp32, and the instruction of
+/// an import reads its slot: 48 8B 05 or FF 15. On arm64 it names the first of four instructions that leave an address in `rd`.
 /// `target` is an offset in the globals, the number of an import or the number of a thread-local.
 /// For a thread-local on x86-64 `offset` names the first of `thread_site` bytes.
 pub const Patch = struct { offset: u32, target: u32, rd: u5 = 0 };
@@ -615,6 +615,11 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
             .thread => input.thread_patches,
         }) |p| {
             if (@as(usize, p.offset) + len > input.code.len) return error.InvalidPatch;
+            // Any other instruction would take the slot for the function.
+            if (site == .slot and machine == .x86_64) {
+                const before = input.code[0..p.offset];
+                if (!std.mem.endsWith(u8, before, "\x48\x8b\x05") and !std.mem.endsWith(u8, before, "\xff\x15")) return error.InvalidPatch;
+            }
             const target: i64 = switch (site) {
                 .data => if (p.target <= globals.len) @intCast(l.address(.data) + p.target) else return error.InvalidPatch,
                 .slot => if (p.target < input.extern_syms.len) @intCast(l.address(.got) + 8 * @as(u64, p.target)) else return error.InvalidPatch,

@@ -372,6 +372,6 @@ test "rust.check build writes a program for every target from any machine" {
             continue;
         }
         const got = try std.process.run(a, t.io, .{ .argv = &.{file} });
-        try t.expectEqual(std.process.Child.Term{ .exited = code }, got.term);
+        try @import("../backend_tests/linux.zig").expectExit(a, file, &.{}, got.term, code);
     }
 }
