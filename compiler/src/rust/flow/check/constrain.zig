@@ -1141,7 +1141,7 @@ pub fn Constraints(comptime Q: type) type {
             defer s.table.rollback(snap);
             var solver = Solver.init(s.q, &s.table, s.cache, s.erased_env);
             solver.ts = s.ts;
-            const inst = solver.selectImpl(tr, try s.erase(args)) catch |err| switch (err) {
+            const inst = solver.selection(tr, try s.erase(args), .ignored) catch |err| switch (err) {
                 error.OutOfMemory, error.Reported => return err,
                 // Lifetimes may decide between two impls.
                 else => {
@@ -1257,7 +1257,7 @@ pub fn Constraints(comptime Q: type) type {
             const snap = s.table.snapshot();
             defer s.table.rollback(snap);
             var solver = Solver.init(s.q, &s.table, s.cache, .no_args);
-            const found = solver.selectImpl(tr, erased) catch |err| if (err == error.OutOfMemory) return err else null;
+            const found = solver.selection(tr, erased, .ignored) catch |err| if (err == error.OutOfMemory) return err else null;
             const inst = found orelse return;
             const args = try s.table.resolve(inst.args);
             if (s.ts.flags(args).has_infer) return;
