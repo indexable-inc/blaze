@@ -227,6 +227,12 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
     if ((target == null) != (dest.t == ty.Ty.never)) return error.InvalidDivergingCall;
     const t = try c.operandType(call.callee);
     const operands = try lower.range(g.Operand, c.body.operands, call.args);
+    if (opts.intrinsics) |table| if (table.get(t)) |op| {
+        if (c.ts.tag(t) != .fn_def) return error.GapCallee;
+        try checkItem(call.callee);
+        try @import("intrinsics.zig").emit(c, op, dest, operands);
+        return c.b.jump(target orelse return error.InvalidDivergingCall);
+    };
     const method = try virtual.method(c.vtables, t);
     var callee: ssa.Callee = undefined;
     const sig_id = switch (c.ts.get(t)) {

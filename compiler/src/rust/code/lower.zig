@@ -84,6 +84,7 @@ pub fn lowerWith(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body, op
     defer if (c.homes) |homes| a.free(homes);
     try places.reserve(&c, a, opts.drops);
     const entry = try calls.parameters(&c, &plan);
+    if (opts.variadic_definition) try @import("intrinsics.zig").start(&c, &plan);
     if (prologue) try b.jump(1);
     for (body.blocks, 0..) |block, i| {
         if (block.cleanup) return error.GapCleanup;
@@ -168,6 +169,7 @@ pub const Context = struct {
     b: *Builder,
     direct: ?[]V,
     block_base: u32 = 0,
+    va_list: V = ssa.NONE,
     checks: ?calls.Checks = null,
     trap_block: ?ssa.BlockId = null,
     vtables: ?*const virtual.Registry = null,

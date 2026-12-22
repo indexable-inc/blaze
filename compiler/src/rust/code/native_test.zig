@@ -590,3 +590,9 @@ test "rust.code native float casts agree with the evaluator" {
 test {
     _ = @import("dispatch.zig");
 }
+
+test {
+    _ = @import("rotate_test.zig");
+    _ = @import("va_test.zig");
+    _ = @import("../../codegen/elf64.zig");
+}
