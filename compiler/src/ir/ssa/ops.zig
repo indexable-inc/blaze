@@ -137,6 +137,8 @@ pub const VectorOp = enum(u8) {
     vand128,
     vxor128,
     viota64,
+    vpaddl_u8x16,
+    vmask_u8x16,
     pub fn encode(self: VectorOp) u32 {
         return base + @as(u32, @backingInt(self));
     }
@@ -154,13 +156,13 @@ pub const VectorOp = enum(u8) {
     pub fn binary(self: VectorOp) bool {
         return switch (self) {
             .eq, .and_, .or_, .xor, .tbl, .pmax, .vstore128, .vadd_u64x2, .vmul_u64x2, .vadd_f64x2, .vmla_f64x2, .vadd_u32x4, .vmla_u32x4, .vand128, .vxor128 => true,
-            .load, .splat, .max, .min, .shrn, .sum, .rev16, .vload128, .vsplat64, .vsplat32, .vsum_u64x2, .viota64 => false,
+            .load, .splat, .max, .min, .shrn, .sum, .rev16, .vload128, .vsplat64, .vsplat32, .vsum_u64x2, .viota64, .vpaddl_u8x16, .vmask_u8x16 => false,
         };
     }
     pub fn vectorResult(self: VectorOp) bool {
         return switch (self) {
-            .max, .min, .shrn, .sum, .vstore128, .vsum_u64x2 => false,
-            .load, .splat, .eq, .and_, .or_, .xor, .tbl, .pmax, .rev16, .vload128, .vsplat64, .vsplat32, .vadd_u64x2, .vmul_u64x2, .vadd_f64x2, .vmla_f64x2, .vadd_u32x4, .vmla_u32x4, .vand128, .vxor128, .viota64 => true,
+            .max, .min, .shrn, .sum, .vstore128, .vsum_u64x2, .vmask_u8x16 => false,
+            .load, .splat, .eq, .and_, .or_, .xor, .tbl, .pmax, .rev16, .vload128, .vsplat64, .vsplat32, .vadd_u64x2, .vmul_u64x2, .vadd_f64x2, .vmla_f64x2, .vadd_u32x4, .vmla_u32x4, .vand128, .vxor128, .viota64, .vpaddl_u8x16 => true,
         };
     }
 };

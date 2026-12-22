@@ -451,6 +451,18 @@ pub extern "c" fn sandbox_init(profile_text: [*:0]const u8, flags: u64, message:
 pub extern "c" fn clock_gettime_nsec_np(clock: std.c.clockid_t) u64;
 pub extern "c" fn pthread_jit_write_protect_np(enabled: c_int) void;
 pub extern "c" fn sys_icache_invalidate(start: *anyopaque, len: usize) void;
+/// posix_spawn of Linux libc, which std lacks.
+pub const Spawn = struct {
+    pub const close = std.c.close;
+    pub const pid_t = c_int;
+    // Linux libc spawn.h uses the same storage on musl and glibc.
+    pub const posix_spawn_file_actions_t = extern struct { size: [2]c_int, actions: ?*anyopaque, padding: [16]c_int };
+    pub extern "c" fn posix_spawn_file_actions_init(*posix_spawn_file_actions_t) c_int;
+    pub extern "c" fn posix_spawn_file_actions_destroy(*posix_spawn_file_actions_t) c_int;
+    pub extern "c" fn posix_spawn_file_actions_adddup2(*posix_spawn_file_actions_t, c_int, c_int) c_int;
+    pub extern "c" fn posix_spawn(*pid_t, [*:0]const u8, *posix_spawn_file_actions_t, ?*anyopaque, [*]const ?[*:0]const u8, [*]const ?[*:0]const u8) c_int;
+};
+
 pub const IntervalTimer = extern struct {
     it_interval: std.c.timeval = .{ .sec = 0, .usec = 0 },
     it_value: std.c.timeval = .{ .sec = 0, .usec = 0 },

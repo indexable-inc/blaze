@@ -53,6 +53,7 @@ const Walk = struct {
     barrier: u32 = 0,
     depth: u32 = 0,
     recursion: u32 = 0,
+    macro_depth: u32 = 0,
     canonical: ?struct { start: usize, end: usize } = null,
 
     fn ast(w: *Walk) *const tree.Tree {
@@ -275,7 +276,9 @@ const Walk = struct {
         return w.missing(k.name);
     }
     fn expansion(w: *Walk, n: Index, args: tree.Range, kind: @import("../syntax/entry.zig").Entry) anyerror!void {
-        if (w.recursion >= 128) return w.c.fault(w.at, .recursion_limit, "macro call");
+        if (w.macro_depth >= (w.c.builtins.attributes.recursion_limit orelse 128)) return w.c.fault(w.at, .recursion_limit, "macro call");
+        w.macro_depth += 1;
+        defer w.macro_depth -= 1;
         if (w.c.output(w.at) == null) {
             const p = w.ast().as(.path, n);
             const key_ = if (p.segments.len == 1) w.key(w.ast().token(w.ast().list(p.segments)[0]), .macro) else null;

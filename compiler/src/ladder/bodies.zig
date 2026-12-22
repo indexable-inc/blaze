@@ -39,23 +39,32 @@ pub const Counts = struct {
     }
 
     fn note(self: *Counts, keep: A, reason: Str, x: Example) !void {
+        return self.noteMany(keep, reason, 1, x);
+    }
+
+    fn noteMany(self: *Counts, keep: A, reason: Str, n: usize, x: Example) !void {
         const key = if (self.faults.getIndex(reason)) |i| blk: {
-            self.faults.values()[i] += 1;
+            self.faults.values()[i] += n;
             break :blk self.faults.keys()[i];
         } else blk: {
             const copy = try keep.dupe(u8, reason);
-            try self.faults.put(keep, copy, 1);
+            try self.faults.put(keep, copy, n);
             break :blk copy;
         };
         if (x.text.len == 0) return;
         if (self.snippets.get(key)) |old| {
-            if (x.line == 0 or (old.line != 0 and old.text.len <= x.text.len)) return;
+            if (x.line == 0 or (old.line != 0 and !x.shorter(old))) return;
         }
         try self.snippets.put(keep, key, .{ .path = try keep.dupe(u8, x.path), .line = x.line, .left = try keep.dupe(u8, x.left), .right = try keep.dupe(u8, x.right), .text = try keep.dupe(u8, x.text[0..@min(x.text.len, 180)]) });
     }
 
     pub fn add(self: *Counts, other: Counts) void {
         inline for (.{ "functions", "checked", "no_call", "initializers", "initialized", "checked_no_call", "bytes", "lines", "ns", "success_ns" }) |f| @field(self, f) += @field(other, f);
+    }
+
+    pub fn join(self: *Counts, keep: A, part: *const Counts) !void {
+        self.add(part.*);
+        for (part.faults.keys(), part.faults.values()) |key, n| try self.noteMany(keep, key, n, part.snippets.get(key) orelse .{});
     }
 
     pub fn print(self: Counts, w: *std.Io.Writer, wall: u64, threads: usize) !void {
@@ -106,7 +115,24 @@ const names = @import("names.zig");
 const Str = []const u8;
 const Cache = @import("../rust/types/solve/root.zig").Cache;
 const DB = rust.session.Database;
-const Example = struct { path: Str = "", line: u32 = 0, text: Str = "", lines: u32 = 0, calls: bool = true, left: Str = "", right: Str = "" };
+const Team = @import("team.zig").Team;
+pub const Example = struct {
+    offset: u32 = 0,
+    path: Str = "",
+    line: u32 = 0,
+    text: Str = "",
+    lines: u32 = 0,
+    calls: bool = true,
+    left: Str = "",
+    right: Str = "",
+
+    // A total order, so that the choice does not depend on which lane came first.
+    fn shorter(x: Example, y: Example) bool {
+        if (x.text.len != y.text.len) return x.text.len < y.text.len;
+        if (x.line != y.line) return x.line < y.line;
+        return std.mem.lessThan(u8, x.path, y.path);
+    }
+};
 
 fn label(ts: ty.Types, q: *DB.Worker, t: ty.Term) Str {
     const k = ts.get(t);
@@ -121,28 +147,30 @@ fn label(ts: ty.Types, q: *DB.Worker, t: ty.Term) Str {
 
 // Expanded bodies have no source-byte throughput. Report the outer call site
 // without counting the invocation once per generated definition.
-fn excerpt(a: A, c: *const rust.names.Crate, indexes: []?[]Index, place: defs.Place, fallback: Example) !Example {
+pub fn excerpt(c: *const rust.names.Crate, place: defs.Place, first: ?u32, fallback: Example) !Example {
     var p = place;
+    var explicit = first;
     for (0..256) |_| {
         const i = @backingInt(p.buffer);
+        if (i >= c.sources().len) return fallback;
         const src = &c.sources()[i];
         if (src.from == .call) {
+            explicit = null;
             p = src.from.call;
             continue;
         }
         const starts = src.tokens.starts orelse return fallback;
         const bytes = c.data.items[i].src;
-        const token = @backingInt(src.tree.token(p.node));
+        const token = explicit orelse if (p.node != .none) @backingInt(src.tree.token(p.node)) else return fallback;
         if (token >= starts.len or starts[token] >= bytes.len) return fallback;
         const at = starts[token];
-        if (indexes[i] == null) indexes[i] = try positions(a, src, bytes);
+        // Start at the line, unless a generated file has it all on one.
         const start = at -| 72;
-        const prefix = bytes[start..at];
-        const begin = if (std.mem.lastIndexOfScalar(u8, prefix, '\n')) |j| start + j + 1 else start;
+        const begin = if (std.mem.lastIndexOfScalar(u8, bytes[start..at], '\n')) |j| start + j + 1 else start;
         const line = bytes[begin..@min(bytes.len, @as(usize, begin) + 180)];
         const text = std.mem.trim(u8, line[0 .. std.mem.indexOfScalar(u8, line, '\n') orelse line.len], " \t\r");
         if (text.len == 0) return fallback;
-        return .{ .path = src.from.file, .line = indexes[i].?[token].line, .text = text };
+        return .{ .path = src.from.file, .offset = at, .line = @intCast(1 + std.mem.countScalar(u8, bytes[0..at], '\n')), .text = text };
     }
     return error.ExpansionTraceDepth;
 }
@@ -164,22 +192,61 @@ fn example(a: A, c: *const rust.names.Crate, indexes: []?[]Index, p: defs.Place)
     return .{ .path = src.from.file, .line = pos[first].line, .text = bytes[starts[first] .. starts[close] + 1], .lines = pos[close].line - pos[first].line + 1, .calls = pos[close].calls != pos[open].calls };
 }
 
-pub fn score(s: *rust.session.Session, db: *DB, keep: A, scratch: A, targets: []const ?*names.Result, flow: bool) !void {
-    var q = db.worker(s.a, 0);
-    q.query_scratch = scratch;
-    var cache: Cache = .{};
-    const local = try scratch.create(ty.Types.Local);
-    defer scratch.destroy(local);
-    try local.init(scratch);
-    defer local.deinit();
-    const ts: ty.Types = .{ .global = db.types.global, .local = local };
-    var arena = std.heap.ArenaAllocator.init(scratch);
-    defer arena.deinit();
-    for (targets, db.crates) |target, root| {
-        const r = target orelse continue;
-        q.current = root.options.id;
-        var files = std.heap.ArenaAllocator.init(scratch);
-        defer files.deinit();
+const Target = struct { def: rust.ids.Def, x: Example, is_fn: bool };
+
+/// What one core owns while it checks bodies.
+const Lane = struct {
+    q: DB.Worker,
+    /// Query answers outlive the lane, in the session's arena.
+    answers: std.heap.ArenaAllocator,
+    scratch: std.heap.ArenaAllocator,
+    notes: std.heap.ArenaAllocator,
+    local: ty.Types.Local = undefined,
+    cache: Cache = .{},
+    results: []names.Result,
+    failed: ?anyerror = null,
+
+    fn check(lanes: *Shared, lane: usize, i: usize) void {
+        const l = &lanes.lanes[lane];
+        if (l.failed == null) l.body(lanes.db, lanes.targets[i], lanes.flow) catch |err| {
+            l.failed = err;
+        };
+    }
+
+    fn body(l: *Lane, db: *DB, target: Target, flow: bool) !void {
+        const keep = l.notes.allocator();
+        const root = db.crates[target.def.crate];
+        const r = &l.results[target.def.crate];
+        l.q.current = root.options.id;
+        _ = l.scratch.reset(.{ .retain_with_limit = 1 << 20 });
+        const prior = l.q.faults.items.len;
+        const typed = r.flow.typed;
+        const ts: ty.Types = .{ .global = db.types.global, .local = &l.local };
+        var fault: ?rust.typed.Fault = null;
+        const reason = one(&fault, l.scratch.allocator(), ts, &l.q, root, target.def, &l.cache, r, target.x, target.is_fn, flow) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => if (l.q.faults.items.len > prior) l.q.faults.items[prior].reason else @errorName(err),
+        } orelse return;
+        try r.count(keep, reason);
+        if (r.flow.typed != typed) return r.flow.note(keep, reason);
+        const place = root.row(target.def).place;
+        var sample = if (fault) |f| try excerpt(root, f.origin.place, null, target.x) else if (target.x.line != 0) target.x else try excerpt(root, place, null, target.x);
+        if (fault) |f| {
+            if (f.a != ty.Term.err) sample.left = label(ts, &l.q, f.a);
+            if (sample.left.len != 0 and f.b != ty.Term.err) sample.right = label(ts, &l.q, f.b);
+        }
+        try r.bodies.note(keep, reason, sample);
+    }
+};
+const Shared = struct { db: *DB, lanes: []Lane, targets: []const Target, flow: bool };
+
+pub fn score(s: *rust.session.Session, db: *DB, keep: A, backing: A, results: []const ?*names.Result, flow: bool, team: Team) !void {
+    var files = std.heap.ArenaAllocator.init(backing);
+    defer files.deinit();
+    var targets: std.ArrayList(Target) = .empty;
+    var namer = db.worker(s.a, 0);
+    for (results, db.crates) |result, root| {
+        const r = result orelse continue;
         const indexes = try files.allocator().alloc(?[]Index, root.sources().len);
         @memset(indexes, null);
         for (root.rows.items(.kind), 0..) |kind, i| {
@@ -196,34 +263,41 @@ pub fn score(s: *rust.session.Session, db: *DB, keep: A, scratch: A, targets: []
                     continue;
                 },
             }
-            const x = if (is_fn) try example(files.allocator(), root, indexes, p) else Example{ .text = root.text(q.name(d)), .path = root.options.file };
+            const x = if (is_fn) try example(files.allocator(), root, indexes, p) else Example{ .text = root.text(namer.name(d)), .path = root.options.file };
             if (is_fn) {
                 r.bodies.functions += 1;
                 r.bodies.no_call += @intFromBool(!x.calls);
             } else r.bodies.initializers += 1;
             if (flow) r.flow.known += 1;
-            _ = arena.reset(.{ .retain_with_limit = 1 << 20 });
-            const prior = q.faults.items.len;
-            const typed = r.flow.typed;
-            var fault: ?rust.typed.Fault = null;
-            const reason = one(&fault, arena.allocator(), ts, &q, root, d, &cache, r, x, is_fn, flow) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => if (q.faults.items.len > prior) q.faults.items[prior].reason else @errorName(err),
-            };
-            if (reason) |key| {
-                try r.count(keep, key);
-                if (r.flow.typed != typed) {
-                    try r.flow.note(keep, key);
-                } else {
-                    var sample = if (fault) |f| try excerpt(files.allocator(), root, indexes, f.origin.place, x) else if (x.line != 0) x else try excerpt(files.allocator(), root, indexes, p, x);
-                    if (fault) |f| {
-                        if (f.a != ty.Term.err) sample.left = label(ts, &q, f.a);
-                        if (sample.left.len != 0 and f.b != ty.Term.err) sample.right = label(ts, &q, f.b);
-                    }
-                    try r.bodies.note(keep, key, sample);
-                }
-            }
+            try targets.append(files.allocator(), .{ .def = d, .x = x, .is_fn = is_fn });
         }
+    }
+    const lanes = try files.allocator().alloc(Lane, team.size());
+    var ready: usize = 0;
+    defer for (lanes[0..ready]) |*l| {
+        l.local.deinit();
+        l.scratch.deinit();
+        l.notes.deinit();
+    };
+    for (lanes, 0..) |*l, i| {
+        l.* = .{
+            .q = undefined,
+            .answers = .init(s.a),
+            .scratch = .init(backing),
+            .notes = .init(backing),
+            .results = try files.allocator().alloc(names.Result, results.len),
+        };
+        @memset(l.results, .{});
+        l.q = db.worker(l.answers.allocator(), @intCast(i));
+        l.q.query_scratch = backing;
+        try l.local.init(backing);
+        ready += 1;
+    }
+    var shared: Shared = .{ .db = db, .lanes = lanes, .targets = targets.items, .flow = flow };
+    team.each(targets.items.len, &shared, Lane.check);
+    for (lanes) |*l| {
+        if (l.failed) |err| return err;
+        for (results, l.results) |result, *part| if (result) |r| try r.join(keep, part);
     }
 }
 
@@ -285,7 +359,7 @@ test "rust.body rust.session body and flow measurements share one database and s
     var worker = db.worker(a, 0);
     try worker.buildIndex();
     var r: names.Result = .{};
-    try score(&session, &db, a, t.allocator, &.{&r}, true);
+    try score(&session, &db, a, t.allocator, &.{&r}, true, .{});
     try t.expectEqual(2, r.bodies.total());
     try t.expectEqual(1, r.bodies.done());
     try t.expectEqual(1, r.bodies.faults.count());

@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 
 
 def aapcs(work, source, names):
-    # Keep the Linux compiler's leaf instructions. Only labels and section
+    # Keep the Linux compiler's instructions. Only labels and section
     # directives change for Mach-O. Reserve Darwin's platform register.
     (work / "leaf.c").write_text("\n".join(source))
     run(["zig", "cc", "-target", "aarch64-linux-gnu", "-O2", "-S", "-g0",
@@ -23,8 +23,9 @@ def aapcs(work, source, names):
         body = asm.split(f"\n{name}:", 1)[1].split(".Lfunc_end", 1)[0]
         instructions = [line.replace(".LBB","LBB") for line in body.splitlines()
                         if re.match(r"^(?:\s+[a-z]|\.LBB[0-9_]+:)", line)]
-        if not instructions or instructions[-1].strip() != "ret" or any(
-            re.search(r"\b(?:bl|blr|svc|x18|w18)\b|\.L", line) for line in instructions
+        calls = sum(bool(re.search(r"\bblr\b", line)) for line in instructions)
+        if calls != int(name == "invoke") or not instructions or instructions[-1].strip() != "ret" or any(
+            re.search(r"\b(?:bl|svc|x18|w18)\b|\.L", line) for line in instructions
         ):
             raise ValueError(body)
         text.extend([f".globl _{name}", f"_{name}:", *instructions])
@@ -41,7 +42,7 @@ def oracle(work, abi):
     widths = [f"{s}{w}" for s in "iu" for w in (8, 16, 32, 64)]
     header.extend(f"typedef {'signed' if t[0]=='i' else 'unsigned'} {base} {t};"
                   for t, base in zip(widths, ["char", "short", "int", "long long"] * 2))
-    pairs = [("u64","u64"),("f64","f64"),("u64","f64"),("f64","u64"),("u8","u8"),("u16","u16"),("u32","u32"),("u8","u32"),("u32","u16")]
+    pairs = [("u64","u64"),("f64","f64"),("u64","f64"),("f64","u64"),("u8","u8"),("u16","u16"),("u32","u32"),("u8","u32"),("u32","u16"),("f32","f32")]
     for k,(left,right) in enumerate(pairs):
         header.append(f"typedef struct {{ {left} a; {right} b; }} Pair{k};")
     for width in (3, 4, 7):
@@ -51,6 +52,7 @@ def oracle(work, abi):
     zig = ['const std = @import("std");', 'const ty = @import("rust/types/ty.zig");',
            'const check = @import("rust/code/native_test.zig").checkC;',
            'const mixed = @import("rust/code/float_oracle.zig").check;',
+           'extern fn invoke(ptr: usize, seed: u64, i: [*]const i32, d: [*]const f64) callconv(.c) u64;',
            'extern fn callee(i: usize) callconv(.c) usize;',
            'test "rust.code generated C signatures" {',
            'const global = try std.testing.allocator.create(ty.Global);',
@@ -99,10 +101,17 @@ def oracle(work, abi):
         for n in range(14):
             i = len(names)
             names.append(f"probe{i}")
-            args = ", ".join([f"U x{j}" for j in range(n)] + [f"Pair{k} p", "U y"])
+            prefix, last = ("f32", "u32") if left == "f32" else ("U", "U")
+            args = ", ".join([f"{prefix} x{j}" for j in range(n)] + [f"Pair{k} p", f"{last} y"])
             signature = f"{attr}Pair{k} probe{i}({args})"
             declarations.append(signature + ";")
             c.append(signature + " { U v=1;")
+            if left == "f32":
+                c.extend(f"v=v*31+__builtin_bit_cast(u32,x{j});" for j in range(n))
+                c.append("u32 a=__builtin_bit_cast(u32,p.a)+v, b=__builtin_bit_cast(u32,p.b)*3+y;")
+                c.append(f"return (Pair{k}){{__builtin_bit_cast(f32,a),__builtin_bit_cast(f32,b)}}; }}")
+                zig.append(f'try @import("rust/code/records.zig").check(.{abi},.{{.global=global}},callee({i}),{n},.{{.f32,.f32}});')
+                continue
             c.extend(f"v=v*31+x{j};" for j in range(n))
             if left in ("u8", "u16", "u32"):
                 c.append(f"return (Pair{k}){{p.a+v,p.b*3ULL+y}}; }}")
@@ -137,9 +146,14 @@ def oracle(work, abi):
         c.append(f"{va}_end(ap); return __builtin_bit_cast(double,v); }}")
         flags = ",".join("." + t for t in types)
         zig.append(f"try mixed(.{abi},.{{.global=global}},callee({i}),&.{{{flags}}},.f64,{i},true);")
+    c.append(f"typedef {attr}U (*Variadic)(U,...);")
+    c.append("U invoke(U p,U seed,const i32 *i,const double *d){"
+             "return ((Variadic)p)(seed,i[0],d[0],i[1],d[1],i[2],d[2],i[3],d[3],"
+             "i[4],d[4],i[5],d[5],d[6],d[7],d[8],i[6],d[9]);}")
+    zig.append(f'try @import("rust/code/intrinsics_test.zig").check(.{abi},&invoke);')
     extra = []
     if abi == "aapcs64":
-        extra = aapcs(work, c, names)
+        extra = aapcs(work, c, names + ["invoke"])
         c = declarations
     c.append("U callee(U i) { static const U table[] = {" +
              ",".join("(U)&" + name for name in names) + "}; return table[i]; }")
@@ -147,16 +161,16 @@ def oracle(work, abi):
     (work / "oracle.c").write_text("\n".join(c))
     (work / "oracle.zig").write_text("\n".join(zig))
     run(["zig", "cc", *target, "-O2", "-c", "oracle.c", "-o", "oracle.o"], cwd=work, check=True)
-    run(["zig", "test", *target, "--test-no-exec", "-femit-bin=oracle-test",
+    run(["zig", "test", "-j2", *target, "--test-no-exec", "-femit-bin=oracle-test",
          "oracle.zig", "oracle.o", *extra, "-lc", "--test-filter",
          "rust.code generated C signatures"], cwd=work, check=True)
     run([str(work / "oracle-test")], cwd=work, check=True)
-    print(f"{abi} {len(names)} signatures x 2048 passed", flush=True)
+    print(f"{abi} {len(names)} callees and one variadic caller x 2048 passed", flush=True)
 
 
 def x86_tests(work):
     (work / "x86.zig").write_text('test { _ = @import("rust/code/native_test.zig"); }')
-    run(["zig", "test", "-target", "x86_64-macos", "--test-no-exec",
+    run(["zig", "test", "-j2", "-target", "x86_64-macos", "--test-no-exec",
          "-femit-bin=x86-test", "x86.zig", "-lc", "--test-filter", "rust.code"],
         cwd=work, check=True)
     run([str(work / "x86-test")], cwd=work, check=True)

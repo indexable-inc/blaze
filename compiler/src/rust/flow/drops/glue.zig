@@ -20,6 +20,11 @@ pub fn expand(a: A, ts: ty.Types, q: anytype, b: *const g.Body) !g.Body {
     return b.*;
 }
 
+pub fn needsDrop(solver: anytype, t: ty.Ty) !bool {
+    var s = Glue{ .a = solver.table.a, .ts = solver.ts };
+    return !(try s.plan(solver, t, 0)).empty();
+}
+
 const Action = struct { place: g.Place, callee: ty.Ty, receiver: ty.Ty };
 const Field = struct { variant: u32 = 0, projection: g.Projection, t: ty.Ty };
 const Plan = struct {
@@ -84,7 +89,15 @@ const Glue = struct {
         entry.value_ptr.* = null;
         var p: Plan = .{};
         switch (s.ts.get(t)) {
-            .prim, .ref, .ptr, .fn_ptr, .fn_def, .foreign => {},
+            .prim, .arbitrary_int, .ref, .ptr, .fn_ptr, .fn_def, .foreign => {},
+            .alias => {
+                if (comptime !@hasDecl(@TypeOf(solver.*), "normalize")) return error.GapDropAlias;
+                var concrete = t;
+                if ((try solver.normalize(&concrete)).status != .yes or concrete == t) return error.GapDropAlias;
+                const nested = try s.plan(solver, concrete, depth + 1);
+                s.plans.getPtr(t).?.* = nested;
+                return nested;
+            },
             .tuple => |tuple| {
                 const fields = s.ts.items(tuple.elems);
                 p.fields = try s.reserve(fields.len);
@@ -339,6 +352,8 @@ fn apply(a: A, ts: ty.Types, solver: anytype, b: *const g.Body) !g.Body {
             },
             .subslice, .downcast => return error.GapDropProjection,
         };
+        // Keep the flag-guarded operation until substitution selects the glue.
+        if (ts.flags(t).has_param) continue;
         _ = try s.plan(solver, t, 0);
         path.clearRetainingCapacity();
         try path.appendSlice(a, b.projection(p));

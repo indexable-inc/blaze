@@ -19,6 +19,7 @@ const names = @import("../rust/names/crate.zig");
 
 const Session = @import("../rust/session.zig").Session;
 const items = @import("items.zig");
+const Team = @import("team.zig").Team;
 const Reader = struct {
     io: Io,
     base: []const u8,
@@ -106,6 +107,7 @@ pub const Result = struct {
     item_faults: usize = 0,
     source: ?*const names.Crate = null,
     bodies: @import("bodies.zig").Counts = .{},
+    code: @import("code.zig").Counts = .{},
     flow: @import("flow.zig").Counts = .{},
     definitions: usize = 0,
     answered: usize = 0,
@@ -118,11 +120,35 @@ pub const Result = struct {
     failed: ?anyerror = null,
     compile_error: bool = false,
     docs_retry: bool = false,
+    show_sites: bool = false,
+    sites: std.AutoHashMapUnmanaged(usize, S) = .empty,
+
+    pub fn countAt(self: *Result, keep: A, key: S, c: *const names.Crate, place: @import("../rust/names/defs.zig").Place, token: ?u32) !void {
+        const index = self.counts.count();
+        try self.count(keep, key);
+        if (!self.show_sites or index == self.counts.count()) return;
+        const x = try @import("bodies.zig").excerpt(c, place, token, .{});
+        if (x.text.len == 0) return;
+        const site = try std.fmt.allocPrint(keep, "{s} byte {d}  {s}", .{ x.path, x.offset, x.text });
+        for (site) |*ch| if (ch.* < 32 or ch.* == 127) {
+            ch.* = '?';
+        };
+        try self.sites.put(keep, index, site);
+    }
 
     pub fn count(self: *Result, keep: A, key: []const u8) !void {
         if (self.counts.getPtr(key)) |n| {
             n.* += 1;
         } else try self.counts.put(keep, try keep.dupe(u8, key), 1);
+    }
+
+    /// Adds what one lane measured of this package's bodies.
+    pub fn join(self: *Result, keep: A, part: *const Result) !void {
+        try self.bodies.join(keep, &part.bodies);
+        try self.flow.join(keep, &part.flow);
+        for (part.counts.keys(), part.counts.values()) |key, n| {
+            if (self.counts.getPtr(key)) |old| old.* += n else try self.counts.put(keep, try keep.dupe(u8, key), n);
+        }
     }
 
     fn report(self: *Result, keep: A, c: *const names.Crate) !void {
@@ -135,7 +161,7 @@ pub const Result = struct {
             for (label) |*ch| if (ch.* < 32 or ch.* == 127) {
                 ch.* = '?';
             };
-            try self.count(keep, label);
+            try self.countAt(keep, label, c, fault.place, @backingInt(fault.token));
         }
         if (self.counts.count() == 0 and self.total != self.resolved) return error.UnreportedPath;
     }
@@ -150,6 +176,7 @@ const Lane = struct {
     cache: ?graph.Cache = null,
     libraries: []const *const names.Crate = &.{},
     unlocked: bool = false,
+    team: Team = .{},
     stage: Stage,
     report: ?*scoring.Report = null,
 
@@ -212,8 +239,8 @@ const Lane = struct {
                 const targets = try a.alloc(?*Result, frontend.crates.items.len);
                 @memset(targets, null);
                 targets[targets.len - 1] = r;
-                var db = try frontend.queries(1);
-                try items.score(&frontend, &db, keep, l.scratch.child_allocator, targets, l.stage);
+                var db = try frontend.queries(l.team.size());
+                try items.score(&frontend, &db, keep, l.scratch.child_allocator, targets, l.stage, l.team);
             }
         }
     }
@@ -259,7 +286,7 @@ pub fn run(a: A, io: Io, roots: []const []const u8, top: usize, names_root: ?[]c
 
 const scoring = @import("score.zig");
 const session_mod = @import("../rust/session.zig");
-pub const Stage = enum { names, items, bodies, flow, score };
+pub const Stage = enum { names, items, bodies, flow, code, score };
 const S = []const u8;
 
 pub fn runStage(_: A, io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlocked: bool, stage: Stage, failures: bool, w: *Io.Writer) !u8 {
@@ -282,6 +309,7 @@ fn record(out: *scoring.Report, group: scoring.Group, pkg: Package, r: *Result) 
     try out.record(group, root, .items, r.answered, r.definitions, r.query_ns, reasons[r.name_faults..@max(r.name_faults, r.item_faults)]);
     try out.record(group, root, .bodies, r.bodies.done(), r.bodies.total(), r.bodies.ns, r.bodies.faults.keys());
     try out.record(group, root, .flow, r.flow.done(), r.flow.total(), r.flow.ns, r.flow.faults.keys());
+    try out.record(group, root, .code, r.code.stats.count, r.code.total, r.code.ns, r.code.faults.keys());
 }
 
 fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlocked: bool, stage: Stage, failures: bool, w: *Io.Writer, report: ?*scoring.Report, limit: usize) !u8 {
@@ -326,6 +354,9 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
     defer shared.deinit();
     var libraries: []const *const names.Crate = &.{};
     var prefix: ?*Database = null;
+    const lease = try pool.acquirePool(io, jobs);
+    defer lease.release();
+    const whole: Team = .{ .pool = lease.pool };
     if (vendored or !@import("builtin").is_test) {
         const dir = if (vendored) base.? else try session_mod.pinned(a);
         const previous = current;
@@ -376,6 +407,7 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
             r.total = c.total;
             if (scripted[index]) try r.count(a, "gap: build outputs");
             if (incomplete) try r.count(a, "gap: incomplete dependency");
+            r.show_sites = report == null and (stage == .items or stage == .names);
             try r.report(a, c);
             r.name_faults = r.counts.count();
         }
@@ -384,9 +416,9 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
         const sys = results[0..pkgs.items.len];
         if (stage != .names) {
             const db = try a.create(Database);
-            db.* = try front.queries(1);
+            db.* = try front.queries(whole.size());
             if (report != null or (vendored and corpus == null)) {
-                try items.score(&front, db, a, backing, targets[0..libraries.len], stage);
+                try items.score(&front, db, a, backing, targets[0..libraries.len], stage, whole);
             } else {
                 var q = db.worker(a, 0);
                 q.query_scratch = backing;
@@ -402,19 +434,19 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
             r.graph_ns = @max(1, graph_ns / sys.len);
             try record(out, .sysroot, pkg, r);
         };
-        if (vendored and corpus == null) return items.summarize(a, pkgs.items, sys, now() - started, 1, stage, true, false, budget.exceeded(), top, failures, w);
+        if (vendored and corpus == null) return items.summarize(a, pkgs.items, sys, now() - started, if (stage == .names) 1 else whole.size(), stage, true, false, budget.exceeded(), top, failures, w);
     }
     if (corpus == null) for (roots) |root| {
         try collect(a, io, root, &packages);
     };
     if (packages.items.len == 0) return error.EmptyCorpus;
-    const lease = try pool.acquirePool(io, jobs);
-    defer lease.release();
     const lanes = try a.alloc(Lane, lease.pool.threadCount());
     for (lanes) |*lane| lane.* = .{ .stage = stage, .report = report, .scratch = .init(backing), .keep = .init(backing), .registry = .init(backing) };
     const dir = corpus orelse try @import("graph.zig").defaultHome(a);
     for (lanes) |*lane| {
         lane.unlocked = unlocked;
+        // One package runs on the calling thread, so it may use the pool itself.
+        lane.team = if (packages.items.len == 1) whole else .{};
         lane.libraries = libraries;
         lane.base = prefix;
         lane.cache = .{ .a = lane.registry.allocator(), .io = io, .src_dir = if (corpus != null) packages.items[0].base else try path.join(a, &.{ dir, "src" }), .index_dir = try path.join(a, &.{ dir, "index" }) };
@@ -510,4 +542,8 @@ test "rust.session directory and explicit workspace select the same dependency c
         try t.expectEqual(0, try runStage(a, t.io, &.{root}, 5, boundary, 1, false, .items, true, &out.writer));
         try t.expect(std.mem.indexOf(u8, out.written(), "items: 2/2 crates complete, 4/4 known definitions answered") != null);
     }
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "sysroot/src/lib.rs", .data = "fn bad(_: Missing) {}" });
+    var bad = Io.Writer.Allocating.init(a);
+    try t.expectEqual(1, try runStage(a, t.io, &.{root}, 5, null, 1, false, .names, false, &bad.writer));
+    try t.expect(std.mem.indexOf(u8, bad.written(), "lib.rs byte 10  ") != null);
 }

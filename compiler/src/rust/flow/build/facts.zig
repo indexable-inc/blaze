@@ -10,6 +10,13 @@ pub const Behavior = enum { copy, move, drop };
 pub const Variant = struct { def: ids.Def, tag: ?ty.Ty, elems: ty.List };
 const Constructor = struct { index: u32, count: usize, owner: ids.Def };
 pub const Facts = struct {
+    projected: std.AutoHashMapUnmanaged(ids.Def, ty.Mutability) = .empty,
+    context: ?ty.Ty = null,
+    generator: bool = false,
+    captured: []const typed.Capture = &.{},
+    mutable: []const bool = &.{},
+    pin: ?ids.Def = null,
+    formats: @import("format.zig").Plans = .{},
     constructors: std.AutoHashMapUnmanaged(ids.Def, Constructor) = .empty,
     field_index: std.AutoHashMapUnmanaged(struct { def: ids.Def, name: ids.Symbol }, u32) = .empty,
     variants: std.AutoHashMapUnmanaged(struct { t: ty.Ty, index: u32 }, Variant) = .empty,
@@ -19,6 +26,26 @@ pub const Facts = struct {
     floats: std.AutoHashMapUnmanaged(ids.Symbol, []const u8) = .empty,
     closures: std.AutoHashMapUnmanaged(ids.Def, usize) = .empty,
     missing_index: bool = false,
+    missing_copy: bool = false,
+    missing_drop: bool = false,
+
+    pub fn unknown(f: *const Facts, ts: ty.Types, t: ty.Ty) anyerror {
+        const flags = ts.flags(t);
+        return switch (ts.tag(t)) {
+            .adt => if (f.missing_index) error.GapDropImplIndex else if (f.missing_copy) error.GapCopyLangItem else if (f.missing_drop) error.GapDropLangItem else if (flags.has_unevaluated) error.GapUnevaluatedAdt else if (flags.has_alias) error.GapAdtProjection else if (flags.has_param) error.GapGenericCopyProof else error.GapNominalOwnership,
+            .alias => switch (ts.get(t).alias.kind) {
+                .opaque_ => error.GapOpaqueOwnership,
+                .projection => error.GapProjectionOwnership,
+                .inherent => error.GapInherentOwnership,
+                .free => error.GapAliasOwnership,
+            },
+            .slice, .dynamic, .foreign => error.GapUnsizedOwnership,
+            .coroutine, .coroutine_closure => error.GapCoroutineOwnership,
+            .pattern => error.GapPatternOwnership,
+            .param => error.GapParameterOwnership,
+            else => error.GapCopyAndDropQuery,
+        };
+    }
 
     // A body can mention types whose storage it never owns. Leave incomplete
     // queries absent so only a use that needs their behavior reports a gap.
@@ -27,7 +54,8 @@ pub const Facts = struct {
         if (depth >= 64) return null;
         const ts = solver.ts;
         const mode: Behavior = switch (ts.get(v)) {
-            .prim, .fn_def, .fn_ptr, .ptr => .copy,
+            .prim, .arbitrary_int, .fn_def, .fn_ptr, .ptr => .copy,
+            .param => .drop,
             .ref => |r| if (r.mutability == .mut) .move else .copy,
             .tuple => |tuple| blk: {
                 var result: Behavior = .copy;
@@ -46,19 +74,56 @@ pub const Facts = struct {
                 const elem = try f.classify(solver, array.elem, depth + 1) orelse return null;
                 if (elem != .drop) break :blk elem;
                 const len = ts.get(array.len);
+                if (len == .ct_param) break :blk .drop;
                 if (len != .ct_int) return null;
                 const n = len.ct_int;
                 break :blk if (n.w0 | n.w1 | n.w2 | n.w3 == 0) .move else .drop;
             },
+            .alias => |alias| blk: {
+                if (alias.kind == .opaque_ or alias.kind == .inherent) return null;
+                var concrete = v;
+                if ((try solver.normalize(&concrete)).status == .yes and concrete != v)
+                    break :blk try f.classify(solver, concrete, depth + 1) orelse return null;
+                if (alias.kind != .projection or !ts.flags(v).has_param) return null;
+                const copy = solver.q.lang(.copy) orelse return null;
+                // A projection on an abstract receiver can only be copied
+                // using evidence from the caller or associated item bounds.
+                const args = ts.items(alias.args);
+                if (args.len == 0 or ts.tag(args[0].term()) != .param) return null;
+                const goal = try solver.traitGoal(copy, try ts.list(&.{.of(.ty, v)}));
+                const proof = try @import("../../types/solve/bounds.zig").search(solver, goal, v) orelse break :blk .drop;
+                break :blk switch (proof.status) {
+                    .yes => .copy,
+                    .no => .drop,
+                    .ambiguous, .overflow => return null,
+                };
+            },
             .adt => blk: {
                 if (f.missing_index) return null;
                 const flags = ts.flags(v);
-                if (flags.has_param or flags.has_alias or flags.has_infer or flags.has_placeholder or flags.has_err or flags.has_unevaluated) return null;
+                if (flags.has_infer or flags.has_placeholder or flags.has_err) return null;
+                if (flags.has_alias) {
+                    var normalized = v;
+                    if ((try solver.normalize(&normalized)).status != .yes or normalized == v) return null;
+                    break :blk try f.classify(solver, normalized, depth + 1) orelse return null;
+                }
+                if (flags.has_unevaluated) return null;
                 const copy = solver.q.lang(.copy) orelse return null;
                 if (solver.q.lang(.drop) == null) return null;
+                if (flags.has_param) {
+                    break :blk switch ((try solver.require(copy, v)).status) {
+                        .yes => .copy,
+                        .no => .drop,
+                        .ambiguous, .overflow => return null,
+                    };
+                }
                 const args = try ts.list(&.{.of(.ty, v)});
                 if (try solver.selectImpl(copy, args) != null) break :blk .copy;
-                break :blk if (try types.select.needsDrop(solver, v)) .drop else .move;
+                const needs = types.select.needsDrop(solver, v) catch |err| switch (err) {
+                    error.UnnormalizedDropType => try @import("../drops/glue.zig").needsDrop(solver, v),
+                    else => return err,
+                };
+                break :blk if (needs) .drop else .move;
             },
             else => return null,
         };
@@ -67,17 +132,83 @@ pub const Facts = struct {
     }
 };
 
+// Only an explicit positive bound licenses a copy before monomorphization.
+// Region erasure must not turn a lifetime-specific bound into a blanket one.
+fn copyBounds(facts: *Facts, a: std.mem.Allocator, ts: ty.Types, q: anytype, owner: ids.Def) !ty.List {
+    const copy = q.lang(.copy) orelse return .no_args;
+    var preds: std.ArrayList(ty.Arg) = .empty;
+    var d = owner;
+    for (0..64) |_| {
+        for (try q.predicates(d)) |pred| {
+            try preds.append(a, .of(.ty, try types.fold.eraseFree(ts, pred)));
+            const k = ts.get(pred);
+            if (k != .is_trait) continue;
+            const bound = k.is_trait;
+            if (bound.trait != copy or bound.polarity != .positive or bound.regions != 0) continue;
+            const args = ts.items(bound.args);
+            if (args.len != 1 or args[0].sort != .ty) return error.GapCopyPredicate;
+            const subject = args[0].term();
+            if (ts.tag(subject) == .param) try facts.behavior.put(a, subject, .copy);
+        }
+        d = q.parent(d) orelse break;
+        switch (q.kind(d)) {
+            .trait, .impl, .assoc_fn, .fn_ => {},
+            else => break,
+        }
+    } else return error.GapCopyPredicateDepth;
+    return ts.list(preds.items);
+}
+
 pub fn collect(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.Body, t: *const typed.Typed, output: ty.Ty) !Facts {
-    var facts: Facts = .{ .missing_index = !q.db.indexed };
+    var facts: Facts = .{ .missing_index = !q.db.indexed, .missing_copy = q.lang(.copy) == null, .missing_drop = q.lang(.drop) == null };
     var table = types.infer.Table.init(a, ts);
     var cache: types.solve.Cache = .{};
     var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, &cache, .no_args);
-    for ([_][]const ty.Ty{ &.{output}, t.local_ty, t.expr_ty, t.pat_ty }) |col| for (col) |v| {
+    const columns = [_][]const ty.Ty{ &.{output}, t.local_ty, t.expr_ty, t.pat_ty };
+    scan: for (columns) |col| for (col) |v| {
+        if (ts.flags(v).has_param) {
+            solver.env = try copyBounds(&facts, a, ts, q, h.owner);
+            break :scan;
+        }
+    };
+    for (columns) |col| for (col) |v| {
         _ = try facts.classify(&solver, v, 0);
+    };
+    for (h.exprs, 0..) |node, i| if (node == .closure and ts.tag(t.expr_ty[i]) == .coroutine) {
+        switch (node.closure.kind) {
+            .async_block, .gen_block => {
+                if (facts.mutable.len == 0 and h.locals.len != 0) {
+                    const mutable = try a.alloc(bool, h.locals.len);
+                    @memset(mutable, false);
+                    for (h.pats) |p| if (p == .bind) {
+                        mutable[@backingInt(p.bind.local)] = p.bind.mode.is_mut;
+                    };
+                    facts.mutable = mutable;
+                }
+                try facts.behavior.put(a, t.expr_ty[i], .move);
+            },
+            else => return error.GapCoroutineKind,
+        }
+    };
+    for (h.exprs, 0..) |node, i| if (node == .format) {
+        const plan = try facts.formats.collect(a, ts, q, t, i, node.format);
+        _ = try facts.classify(&solver, plan.array, 0);
     };
     var indexed: std.AutoHashMapUnmanaged(ids.Def, void) = .empty;
     for (h.exprs, t.expr_ty, t.resolution) |node, value, res| {
-        if (res != .item or (node != .struct_ and node != .path)) continue;
+        if (res != .item) continue;
+        if (node == .index or (node == .unary and node.unary.op == .deref)) {
+            const slot = try facts.projected.getOrPut(a, res.item.def);
+            if (slot.found_existing) continue;
+            const sig = try q.signature(res.item.def);
+            const terms = ts.items(ts.get(sig.sig).sig.tys);
+            if (terms.len < 2) return error.GapOperatorSignature;
+            const out = ts.get(terms[terms.len - 1].term());
+            if (out != .ref) return error.GapOperatorResult;
+            slot.value_ptr.* = out.ref.mutability;
+            continue;
+        }
+        if (node != .struct_ and node != .path) continue;
         const owner = if (node == .struct_) blk: {
             const k = ts.get(value);
             if (k != .adt) return error.GapRecordType;
@@ -208,4 +339,59 @@ pub fn construct(s: anytype, i: usize, dest: g.Place) anyerror!bool {
     const kind: g.Aggregate = .{ .adt = .{ .def = ctor.owner, .args = t.adt.args, .variant = ctor.index } };
     try s.assign(dest, .{ .aggregate = .{ .kind = kind, .fields = fields } }, s.h.expr_origins[i]);
     return true;
+}
+
+pub fn projectedPlace(s: anytype, i: usize, exprs: []const hir.Expr) anyerror!g.Place {
+    const item = s.t.resolution[i].item;
+    const mut = s.facts.projected.get(item.def) orelse return error.GapOperatorSignature;
+    const reference = try s.ts.make(.{ .ref = .{ .region = .re_erased, .mutability = mut, .ty = s.t.expr_ty[i] } });
+    const result = try s.temp(reference, s.h.expr_origins[i]);
+    try s.dispatch(i, result, try arguments(s, exprs));
+    return s.project(result, .deref);
+}
+
+test "rust.flow overloaded index returns a borrowed place and assignment reserves the receiver" {
+    const rust = @import("../../mod.zig");
+    const Fixture = struct {
+        fn read(_: std.mem.Allocator, _: []const u8) anyerror![]const u8 {
+            return
+            \\fn f<T:C>(mut x:V,y:T)->u32 { let _p=(y,y); x+=1u32; x[0u32] }
+            \\#[lang="sized"] trait S {}
+            \\#[lang="copy"] trait C {}
+            \\#[lang="drop"] trait D {}
+            \\#[lang="add_assign"] trait B<R> { fn add_assign(&mut self, r:R); }
+            \\#[lang="index"] trait I<R> { fn index(&self, r:R)->&u32; }
+            \\struct V(u32);
+            \\impl B<u32> for V { fn add_assign(&mut self,r:u32) {self.0+=r;} }
+            \\impl I<u32> for V { fn index(&self,i:u32)->&u32 {&self.0} }
+            ;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const symbols = try a.create(rust.names.Symbols);
+    try symbols.init(a);
+    const ts: ty.Types = .{ .global = try a.create(ty.Global), .local = try a.create(ty.Types.Local) };
+    try ts.global.init(a);
+    try ts.local.?.init(a);
+    const names = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "sample", .file = "flow.rs", .read = Fixture.read, .edition = .rust2024 });
+    var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{&names}, &.{names.rows.len}, 1);
+    var q = db.worker(a, 0);
+    try q.buildIndex();
+    const h = try rust.body.lower(a, &names, names.children(names.table.root)[0], symbols);
+    const checked = try rust.body.check(a, ts, &q, &h, .rust2024);
+    const facts = try collect(a, ts, &q, &h, &checked, .prim(.u32));
+    const built = try @import("mod.zig").withFacts(a, ts, &h, &checked, .prim(.u32), .rust2024, true, facts);
+    const out = try @import("../mod.zig").runWithItems(a, ts, &q, &h, &checked, .prim(.u32), .rust2024, true);
+    try std.testing.expect(out == .body);
+    var calls: usize = 0;
+    for (out.body.blocks) |block| {
+        if (block.terminator == .call) calls += 1;
+    }
+    try std.testing.expectEqual(2, calls);
+    for (built.statements) |st| {
+        if (st == .assign and st.assign.value == .ref and st.assign.value.ref.kind == .two_phase) return;
+    }
+    return error.MissingReservation;
 }

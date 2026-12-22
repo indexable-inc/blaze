@@ -25,7 +25,12 @@ const Symbol = ids.Symbol;
 const Str = []const u8;
 pub const Symbols = tt.Symbols;
 pub const Dependency = struct { name: Str, crate: *const Crate };
-pub const Proc = struct { call: Place, tokens: Tokens };
+pub const Proc = struct {
+    call: Place,
+    tokens: Tokens,
+    /// Non-null for additive derive outputs. Symbols belong to this session.
+    derive_helpers: ?[]const Symbol = null,
+};
 pub const Options = struct {
     symbols: *Symbols,
     file: Str,
@@ -65,8 +70,8 @@ pub const Crate = struct {
     builtins: builtin.State = .{},
     direct: Map(ids.Span, Def) = .empty,
     outputs: Map(Place, Place) = .empty,
-    provided: Map(Place, Tokens) = .empty,
-    inactive: Map(Place, void) = .empty,
+    provided: Map(Place, *const Proc) = .empty,
+    inactive: defs.Inactive = .empty,
     params: Map(Key, Def) = .empty,
     owners: defs.Places = .{},
     edges: []Def = &.{},
@@ -74,6 +79,7 @@ pub const Crate = struct {
     traits: Map(Def, []const Def) = .empty,
     foreign: Map(ids.Crate, *const Crate) = .empty,
     matchers: Map(Arm, @import("match.zig").Matcher) = .empty,
+    emitted: @import("builtin/scope.zig").Emitted = .{},
     current: Snapshot = .{},
     frames: List(Frame) = .empty,
     sites: List(Snapshot) = .empty,
@@ -126,7 +132,8 @@ pub const Crate = struct {
         return c.previous(.none, pos, name);
     }
     fn previous(c: *const Crate, boundary: Def, pos: Def, name: Symbol) ?Def {
-        return c.atSite(boundary, name, c.sites.items[pos.index]);
+        const site = c.sites.items[pos.index];
+        return c.emitted.lookup(c, c.scope(pos), name, site, c.atSite(boundary, name, site));
     }
     pub fn reopen(c: *Crate, caller: Snapshot) !void {
         const frame = c.frames.items.len;
@@ -192,7 +199,7 @@ pub const Crate = struct {
         return c.issues.items;
     }
     pub fn proc(c: *const Crate, p: Place) ?Tokens {
-        return c.provided.get(p);
+        return (c.provided.get(p) orelse return null).tokens;
     }
     pub fn active(c: *const Crate, p: Place) bool {
         return !c.inactive.contains(p);
@@ -432,7 +439,7 @@ pub fn build(a: A, o: Options) !Crate {
         try c.borrow(other);
         try c.table.external(try c.intern(dep.name), other.table.root);
     }
-    for (o.outputs) |out| try c.provided.put(a, out.call, out.tokens);
+    for (o.outputs) |*out| try c.provided.put(a, out.call, out);
     const src = try o.read(a, o.file);
     const v = try tt.lex(a, o.symbols, src, o.edition);
     const p = try c.parse(v, src, .{ .file = o.file }, .file);

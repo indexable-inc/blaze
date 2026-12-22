@@ -213,7 +213,7 @@ fn publishCertificate(init: std.process.Init, dir: Io.Dir, source: Bytes, model:
 fn execute(init: std.process.Init, cmd: Bytes, args: []const Bytes, stdout: anytype, stderr: *Io.Writer) !u8 {
     const gpa = init.gpa;
     const io = init.io;
-    if (eq(cmd, "mono")) return @import("ladder/code.zig").native(init.arena.allocator(), io, args, stdout);
+    if (eq(cmd, "mono")) return @import("ladder/code.zig").native(init.arena.allocator(), io, args, stdout, workspace.lookupEnv(init.minimal.environ, "HOME") orelse return error.MissingHome);
     if (eq(cmd, "--version") or eq(cmd, "-V") or eq(cmd, "version")) {
         try stdout.print("blaze {s}\n", .{@import("store/toolchain.zig").current_version});
         return 0;
@@ -337,7 +337,7 @@ const usage =
     \\  Build requires --verify, -o, --emit-bundle, --emit-ixtv, or --emit-ixtb unless N > 1 or --json-errors is set. Use distinct output paths. AArch64 --emit-ixtb with -o requires --sfi.
     \\  test accepts --timeout-ms <N> per JIT test (default 5000).
     \\  blaze verify --shallow <file.rs> [--emit-cert=<dir> [--target=<target>] [--store-cert]]
-    \\  blaze mono <source.rs> -o <executable>
+    \\  blaze mono [--test] <source.rs> -o <executable>
     \\  blaze check [--verify [--ix-bin <path>]] [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--dep name=path]... [--test] [--cargo-lock | --resolve-deps] [--jobs <N> | -j <N>] [--stats]
     \\  blaze test [--inc | --inc-cache <path> | --no-cache] [path|target|b3:<val_id>] [-q | --quiet] [-p <pkg> | --package <pkg>] [--bin <name>] [--dep name=path]... [--filter <pat>]... [--exact] [--ignored | --include-ignored] [--list] [--nocapture | --show-output] [--jobs <N> | -j <N>] [--release] [--stats]
     \\  blaze gpu emit --target=metal|ptx|spirv|wgsl FILE

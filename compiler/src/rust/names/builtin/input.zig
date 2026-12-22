@@ -140,18 +140,32 @@ pub fn expand(c: *Crate, h: *const Crate, scope: ids.Def, p: Place, key: anytype
                 if (diagnostic) |item| return legacyPanic(c, h, v, item, start, end);
             }
             var msg = start;
+            var predicate_end = start;
             if (key == .assert) {
                 if (start >= end) return error.MissingPredicate;
                 var parsed = try @import("../../syntax/parse.zig").parse(c.a, &v.tokens, .expr, start);
                 defer parsed.tree.deinit(c.a);
-                if (parsed.tree.errors.items.len != 0 or parsed.end >= end or v.tokens.tags[parsed.end] != .comma) return error.InvalidPredicate;
-                msg = parsed.end + 1;
+                if (parsed.tree.errors.items.len != 0 or parsed.end <= start or parsed.end > end or (parsed.end < end and v.tokens.tags[parsed.end] != .comma)) return error.InvalidPredicate;
+                predicate_end = parsed.end;
+                msg = if (predicate_end == end) end else predicate_end + 1;
                 try b.one(.kw_if, try c.intern("if"), start);
                 try b.one(.bang, .empty, start);
                 try b.one(.l_paren, .empty, start);
                 try b.copy(start, parsed.end);
                 try b.one(.r_paren, .empty, start);
                 try b.one(.l_brace, .empty, start);
+                // Before 2021 an assertion message may be an arbitrary payload.
+                if (msg != end and (edition == .rust2015 or edition == .rust2018)) {
+                    const provider = if (c.table.macro_prelude) |root| c.home(root) else h;
+                    const item = if (provider == h) "core_panic_2015_macro" else "std_panic_2015_macro";
+                    const expanded = try legacyPanic(c, provider, v, item, msg, end);
+                    const len = expanded.tags.len - 1;
+                    try b.tags.appendSlice(c.a, expanded.tags[0..len]);
+                    try b.text.appendSlice(c.a, expanded.text[0..len]);
+                    try b.origins.appendSlice(c.a, expanded.origin.?[0..len]);
+                    try b.one(.r_brace, .empty, start);
+                    return b.finish(end);
+                }
             }
             const plain = msg == end;
 
@@ -165,7 +179,12 @@ pub fn expand(c: *Crate, h: *const Crate, scope: ids.Def, p: Place, key: anytype
             try c.direct.put(c.a, b.mark(), callee);
             try b.one(.ident, c.row(callee).name, start);
             try b.one(.l_paren, .empty, start);
-            if (args) |f| try b.input(msg, .{ .format = f }) else try b.one(.str_lit, try c.intern(if (key == .unreachable_) "\"internal error: entered unreachable code\"" else "\"explicit panic\""), start);
+            if (args) |f| {
+                try b.input(msg, .{ .format = f });
+            } else if (key == .assert) {
+                const text = try std.mem.concat(c.a, u8, &.{ "assertion failed: ", try builtin.stringify(c.a, v, start, predicate_end) });
+                try b.one(.str_lit, try c.intern(try builtin.quote(c.a, text, false)), start);
+            } else try b.one(.str_lit, try c.intern(if (key == .unreachable_) "\"internal error: entered unreachable code\"" else "\"explicit panic\""), start);
             try b.one(.r_paren, .empty, start);
             if (key == .assert) try b.one(.r_brace, .empty, start);
         },
@@ -203,7 +222,7 @@ pub fn message(c: *Crate, scope: ids.Def, v: tt.View, start: u32, end: u32) !Str
     return part(c, scope, v, start, end, 0, false);
 }
 
-pub fn join(c: *Crate, scope: ids.Def, v: tt.View, start: u32, end: u32, depth: u32) anyerror!Str {
+pub fn join(c: *Crate, scope: ids.Def, v: tt.View, start: u32, end: u32, depth: usize) anyerror!Str {
     var out: std.ArrayList(u8) = .empty;
     var i = start;
     while (i < end) {
@@ -214,8 +233,7 @@ pub fn join(c: *Crate, scope: ids.Def, v: tt.View, start: u32, end: u32, depth: 
     return out.items;
 }
 
-fn part(c: *Crate, scope: ids.Def, v: tt.View, start: u32, end: u32, depth: u32, scalar: bool) anyerror!Str {
-    if (depth >= 64) return error.EagerRecursionLimit;
+fn part(c: *Crate, scope: ids.Def, v: tt.View, start: u32, end: u32, depth: usize, scalar: bool) anyerror!Str {
     const tags = v.tokens.tags;
     var first = start;
     var last = end;
@@ -250,7 +268,19 @@ fn part(c: *Crate, scope: ids.Def, v: tt.View, start: u32, end: u32, depth: u32,
     return eager(c, scope, r.res.def, v, first, i + 2, last - 1, depth, scalar);
 }
 
-fn eager(c: *Crate, scope: ids.Def, d: ids.Def, v: tt.View, first: u32, begin: u32, stop: u32, depth: u32, scalar: bool) anyerror!Str {
+fn eager(c: *Crate, scope: ids.Def, d: ids.Def, v: tt.View, first: u32, begin: u32, stop: u32, nested: usize, scalar: bool) anyerror!Str {
+    // Eager expansions have no source buffers of their own. Count the
+    // enclosing calls once, then charge only further invocations, not literals.
+    var depth = nested;
+    if (depth == 0) {
+        depth = 1;
+        var buffer = v.buffer;
+        while (c.sources()[@backingInt(buffer)].from == .call) {
+            buffer = c.sources()[@backingInt(buffer)].from.call.buffer;
+            depth += 1;
+        }
+    }
+    if (depth >= (c.builtins.attributes.recursion_limit orelse 128)) return error.EagerRecursionLimit;
     const key = c.home(d).metadata.items[d.index].builtin orelse {
         const out = try @import("../collect.zig").declarative(c, d, v, begin, stop);
         const expanded = try tt.index(c.a, c.symbols, out, v.buffer);
@@ -416,7 +446,10 @@ test "rust.builtin panic payloads obey the call edition and diagnostic identity"
             \\#[rustc_builtin_macro(std_panic)] pub macro stop($t:tt){}
             \\#[rustc_diagnostic_item="std_panic_2015_macro"] pub macro old($x:expr){$x}
             \\#[lang="panic_fmt"] fn report(x:&str)->!{loop{}}
-            \\fn f(s:&str){stop!(s);stop!("literal {absent}");}
+            \\#[lang="panic"] fn plain(x:&str)->!{loop{}}
+            \\#[rustc_builtin_macro(assert)] pub macro check($t:tt){}
+            \\#[rustc_diagnostic_item="core_panic_2015_macro"] pub macro payload($x:expr){{let _=$x;}}
+            \\fn f(s:&str){stop!(s);stop!("literal {absent}");check!(false,s);check!(false,"{absent}");check!(false,);check!(true);}
             ;
         }
     };
@@ -429,7 +462,12 @@ test "rust.builtin panic payloads obey the call edition and diagnostic identity"
     defer syms.deinit();
     for ([_]ids.Edition{ .rust2018, .rust2021 }) |edition| {
         const c = try @import("../crate.zig").build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = "lib.rs", .read = fixture.read, .edition = edition });
-        try t.expectEqual(@as(usize, if (edition == .rust2018) 0 else 2), c.faults().len);
-        try t.expectEqual(@as(usize, if (edition == .rust2018) 0 else 1), c.builtins.inputs.count());
+        try t.expectEqual(@as(usize, if (edition == .rust2018) 0 else 4), c.faults().len);
+        try t.expectEqual(@as(usize, if (edition == .rust2018) 0 else 2), c.builtins.inputs.count());
+        var messages: usize = 0;
+        for (c.sources()[1..]) |src| for (src.tokens.text) |sym| {
+            if (std.mem.startsWith(u8, c.text(sym), "\"assertion failed: ")) messages += 1;
+        };
+        try t.expectEqual(2, messages);
     }
 }

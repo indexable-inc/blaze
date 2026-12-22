@@ -227,13 +227,17 @@ test "rust.items inline constants keep their syntactic expectation after expansi
     const Input = struct {
         fn read(_: std.mem.Allocator, _: []const u8) ![]const u8 {
             return
-            \\macro_rules! check { () => { 1 } }
+            \\macro_rules! check { () => { 1 }; (a) => { if false {} }; (b) => { { true } } }
             \\struct Wrapper<const N:usize>([u8; N]);
             \\fn custom<T,const B:bool>() {}
             \\const fn fill<const N:usize>() -> [u8; N] { [1; N] }
             \\type Bytes = [u8; ((5 - 2))];
             \\fn f() {
             \\    const { check!(); };
+            \\    let _ = const { check!(a) };
+            \\    let _ = const { check!(b) };
+            \\    let _ = const { while false {} };
+            \\    let _ = const { builtin # offset_of(Wrapper<2>, 0) };
             \\    if const { true } {}
             \\    let _ = [0; const { 2 }];
             \\    let _ = const { 3 };
@@ -257,7 +261,7 @@ test "rust.items inline constants keep their syntactic expectation after expansi
     try t.expectEqual(0, cr.faults().len);
     var db = try items.Database(front.Crate).init(a, symbols, global, &.{&cr}, &.{cr.rows.len}, 1);
     var q = db.worker(a, 0);
-    const expected = [_]?ty.Term{ .unit, .bool, .usize, null, .bool, .prim(.u32) };
+    const expected = [_]?ty.Term{ .unit, .unit, .bool, .unit, .usize, .bool, .usize, null, .bool, .prim(.u32) };
     var count: usize = 0;
     for (db.definitions) |d| {
         if (q.kind(d) != .anon_const or q.kind(q.row(d).parent) != .fn_ or q.name(q.row(d).parent) != try q.symbol("f")) continue;
@@ -273,4 +277,262 @@ test "rust.items inline constants keep their syntactic expectation after expansi
         const len = q.types.get(try q.typeOf(d)).array.len;
         try t.expectEqual(.anon_const, q.kind(q.types.get(len).ct_unevaluated.def));
     };
+}
+
+test "rust.items associated type equalities constrain impl parameters in dependency order" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{
+        "impl<P,T,U> B for P where T:A<X=U>, P:A<X=(T,)> {}",
+        "impl<P,T,U> B for P where T:A<X=U>, U:A<X=T> {}",
+    }, 0..) |source, i| {
+        var db = try database(a, try std.mem.concat(a, u8, &.{
+            "#[lang=\"sized\"] trait S {} trait A { type X; } trait B {} ",
+            source,
+        }));
+        var q = db.worker(a, 0);
+        errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{f.reason});
+        try q.buildIndex();
+        const result = items.check.wellFormed(&q, db.crates[0].first(.impl));
+        if (i == 0) {
+            try result;
+        } else {
+            try t.expectError(error.Reported, result);
+            try t.expectEqualStrings("E0207", q.faults.items[0].reason);
+        }
+    }
+}
+
+test "rust.items disjoint impl heads need no array length evaluation" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var db = try database(a,
+        \\#[lang="sized"] trait S {}
+        \\trait A<T> {}
+        \\impl<T> A<T> for T {}
+        \\impl A<[u8; 1 + 2]> for u32 {}
+        \\impl A<u32> for [u8; 1 + 2] {}
+    );
+    var q = db.worker(a, 0);
+    errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{f.reason});
+    try q.buildIndex();
+    var count: usize = 0;
+    for (db.definitions) |d| {
+        if (q.kind(d) != .impl) continue;
+        try items.check.coherence(&q, d);
+        count += 1;
+    }
+    try t.expectEqual(3, count);
+}
+
+test "rust.items match closed constant arguments by resolved expression" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{ "2", "4" }, 0..) |arg, i| {
+        var db = try database(a, try std.mem.concat(a, u8, &.{
+            "#[lang=\"sized\"] trait S {} const fn f<T>(n:usize)->usize { n } trait A<T> { fn g(t:T); } ",
+            "impl A<[u8; {f::<u8>(2) / 2}]> for u32 { fn g(t:[u8; {f::<u8>(",
+            arg,
+            ") / 2}]) {} }",
+        }));
+        var q = db.worker(a, 0);
+        errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{f.reason});
+        try q.buildIndex();
+        const result = items.check.wellFormed(&q, db.crates[0].first(.impl));
+        if (i == 0) try result else try t.expectError(error.Reported, result);
+    }
+}
+
+test "rust.items normalize method signatures under impl projection bounds" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var db = try database(a,
+        \\#[lang="sized"] trait S {}
+        \\trait A { type X; }
+        \\trait B { fn f() -> u8; }
+        \\impl<T:A<X=u8>> B for T { fn f()->T::X { loop {} } }
+    );
+    var q = db.worker(a, 0);
+    errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{f.reason});
+    try q.buildIndex();
+    try items.check.wellFormed(&q, db.crates[0].first(.impl));
+}
+
+test "rust.items conditional const impl bounds permit ordinary overlap" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var db = try database(a,
+        \\#[lang="sized"] trait S {}
+        \\const trait A {}
+        \\impl A for u8 {}
+        \\const trait B {}
+        \\const impl<T: [const] A> B for T {}
+        \\impl B for u8 {}
+    );
+    var q = db.worker(a, 0);
+    try q.buildIndex();
+    try t.expectError(error.Reported, items.check.coherence(&q, db.definitions[db.definitions.len - 1]));
+    try t.expectEqualStrings("E0119", q.faults.items[0].reason);
+}
+
+test "rust.items strict specialization inherits methods and forbids final overrides" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var db = try database(a,
+        \\#[lang="sized"] trait S {}
+        \\trait A { fn f(); fn g(); }
+        \\impl<T> A for T { default fn f() {} fn g() {} }
+        \\impl A for u8 { fn f() {} }
+        \\impl A for u16 { fn g() {} }
+    );
+    var q = db.worker(a, 0);
+    errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{f.reason});
+    try q.buildIndex();
+    var count: usize = 0;
+    for (db.definitions) |d| {
+        if (q.kind(d) != .impl) continue;
+        try items.check.wellFormed(&q, d);
+        if (count == 2) {
+            try t.expectError(error.Reported, items.check.coherence(&q, d));
+            try t.expectEqualStrings("E0520", q.faults.items[0].reason);
+        } else try items.check.coherence(&q, d);
+        count += 1;
+    }
+    try t.expectEqual(3, count);
+}
+
+test "rust.items compare abstract projections through a supertrait impl" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var db = try database(a,
+        \\#[lang="sized"] trait S {}
+        \\trait A { type X; }
+        \\trait B: A { fn f(&self) -> Self::X; }
+        \\struct W<T>(T);
+        \\impl<T:A> A for W<T> { type X=T::X; }
+        \\impl<T:A> B for W<T> { fn f(&self) -> T::X { loop {} } }
+    );
+    var q = db.worker(a, 0);
+    errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{f.reason});
+    try q.buildIndex();
+    for (db.definitions) |d| {
+        if (q.kind(d) == .impl) try items.check.wellFormed(&q, d);
+    }
+}
+
+test "rust.items predicate specialization requires strict implication" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{ "B", "A" }, 0..) |bound, i| {
+        var db = try database(a, try std.mem.concat(a, u8, &.{
+            "#[lang=\"sized\"] trait S {} trait A {} trait B:A {} trait C { fn f(); fn g(); } ",
+            "struct W<T>(T); impl<T:A> C for W<T> { default fn f() {} fn g() {} } ",
+            "impl<U:",
+            bound,
+            "> C for W<U> { fn f() {} }",
+        }));
+        var q = db.worker(a, 0);
+        errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{f.reason});
+        try q.buildIndex();
+        var child = db.crates[0].first(.impl);
+        for (db.definitions) |d| {
+            if (q.kind(d) == .impl) child = d;
+        }
+        if (i == 0) {
+            try items.check.coherence(&q, child);
+            try items.check.wellFormed(&q, child);
+        } else try t.expectError(error.Reported, items.check.coherence(&q, child));
+    }
+}
+
+test "rust.items overlap respects upstream ownership after substitution" {
+    const Session = @import("../session.zig").Session;
+    const Input = struct {
+        fn read(_: std.mem.Allocator, file: []const u8) ![]const u8 {
+            if (std.mem.eql(u8, file, "a.rs")) return "#[lang=\"sized\"] pub trait S {} pub trait A {}";
+            return "trait B {} struct W; impl<T:dep::A> B for T {} impl B for W {} impl B for u8 {}";
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var s = try Session.init(a, &.{});
+    const dep = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .file = "a.rs", .name = "dep", .read = Input.read, .edition = .rust2021 });
+    const root = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(1), .file = "b.rs", .name = "input", .read = Input.read, .edition = .rust2021, .deps = &.{.{ .name = "dep", .crate = dep }} });
+    try t.expectEqual(0, root.faults().len);
+    var db = try s.queries(1);
+    var q = db.worker(a, 0);
+    errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{f.reason});
+    try q.buildIndex();
+    var count: usize = 0;
+    for (db.definitions) |d| {
+        if (q.kind(d) != .impl) continue;
+        if (count == 2) {
+            try t.expectError(error.Reported, items.check.coherence(&q, d));
+            try t.expectEqualStrings("IntercrateOverlap", q.faults.items[0].reason);
+        } else try items.check.coherence(&q, d);
+        count += 1;
+    }
+    try t.expectEqual(3, count);
+}
+
+test "rust.items infer inline constant types from the enclosing body" {
+    const Session = @import("../session.zig").Session;
+    const Input = struct {
+        fn read(_: std.mem.Allocator, _: []const u8) ![]const u8 {
+            return "fn f()->u16 { const { 3 } } fn g()->bool { const { 3 } }";
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var s = try Session.init(a, &.{});
+    const root = try s.add(.{ .symbols = s.symbols, .id = @fromBackingInt(0), .file = "input.rs", .name = "input", .read = Input.read, .edition = .rust2021 });
+    try t.expectEqual(0, root.faults().len);
+    var db = try s.queries(1);
+    var q = db.worker(a, 0);
+    errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{f.reason});
+    try q.buildIndex();
+    var count: usize = 0;
+    for (db.definitions) |d| {
+        if (q.kind(d) != .anon_const) continue;
+        if (count == 0) {
+            try t.expectEqual(ty.Term.prim(.u16), try q.typeOf(d));
+        } else try t.expectError(error.Reported, q.typeOf(d));
+        count += 1;
+    }
+    try t.expectEqual(2, count);
+}
+
+test "rust.items compiler attributes permit empty primitive impls only" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var db = try database(a,
+        \\#![feature(never_type, rustc_attrs)]
+        \\impl () {}
+        \\impl ! {}
+        \\impl u8 { #[rustc_allow_incoherent_impl] fn permitted() {} }
+        \\impl i8 { fn denied() {} }
+    );
+    var q = db.worker(a, 0);
+    errdefer for (q.faults.items) |f| std.debug.print("{s}\n", .{f.reason});
+    var count: usize = 0;
+    for (db.definitions) |d| {
+        if (q.kind(d) != .impl) continue;
+        if (count == 3) {
+            try t.expectError(error.Reported, items.check.orphan(&q, d));
+            try t.expectEqualStrings("E0390", q.faults.items[0].reason);
+        } else try items.check.orphan(&q, d);
+        count += 1;
+    }
+    try t.expectEqual(4, count);
 }
