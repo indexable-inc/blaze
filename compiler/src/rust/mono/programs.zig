@@ -180,6 +180,45 @@ pub const all = [_]Program{
     \\    }
     \\}
     },
+    .{ .name = "library_file", .body =
+    \\use core::panic::Location;
+    \\/// The part below the library's root: rustc names the root by its own installation.
+    \\fn below(f: &str) -> u32 {
+    \\    let (p, n) = (f.as_ptr(), f.len());
+    \\    let (mut i, mut last, mut h) = (0usize, 0u64, 0u32);
+    \\    while i < n {
+    \\        let c = unsafe { *p.wrapping_add(i) };
+    \\        h = h.wrapping_mul(31) ^ c as u32;
+    \\        last = last << 8 | c as u64;
+    \\        if last == u64::from_be_bytes(*b"library/") { h = 0; }
+    \\        i = i.wrapping_add(1);
+    \\    }
+    \\    h ^ h >> 9 ^ h >> 18
+    \\}
+    \\#[track_caller] fn seen(_: u32) -> u32 { below(Location::caller().file()) }
+    \\fn once<F: FnOnce(u32) -> u32>(f: F) -> u32 { f(9) }
+    \\fn run() -> i32 { (once(seen) ^ match Some(9u32).map(seen) { Some(x) => x << 1, None => 0 }) as i32 & 127 }
+    },
+    .{ .name = "wide_flag", .body =
+    \\fn hash(x: u128) -> u32 { (x ^ x >> 64) as u32 ^ (x >> 32 ^ x >> 96) as u32 }
+    \\fn both(r: (u128, bool)) -> u32 { hash(r.0) ^ if r.1 { 77 } else { 5 } }
+    \\fn twice<F: Fn(u128, u128) -> (u128, bool)>(f: F, x: u128, y: u128) -> (u128, bool) { let (v, c) = f(x, y); let (w, d) = f(v, y); (w, c != d) }
+    \\struct Held { small: u8, sum: (u128, bool) }
+    \\fn run() -> i32 {
+    \\    let big = u128::MAX - 9;
+    \\    let mut h = both(twice(u128::overflowing_add, big, 7));
+    \\    h = h.wrapping_mul(7) ^ both(twice(u128::overflowing_mul, 1 << 70, 1 << 40));
+    \\    h = h.wrapping_mul(7) ^ both(u128::overflowing_sub(3, 4));
+    \\    let s = (i128::MIN).overflowing_sub(1);
+    \\    h = h.wrapping_mul(7) ^ hash(s.0 as u128) ^ s.1 as u32;
+    \\    let mut held = Held { small: 3, sum: big.overflowing_add(12) };
+    \\    held.sum.0 ^= 1 << 90;
+    \\    h = h.wrapping_mul(7) ^ both(held.sum) ^ held.small as u32;
+    \\    h = h.wrapping_mul(7) ^ match big.checked_add(10) { Some(x) => hash(x), None => 9 };
+    \\    h = h.wrapping_mul(7) ^ match big.checked_mul(1) { Some(x) => hash(x), None => 9 };
+    \\    (h ^ h >> 7 ^ h >> 14 ^ h >> 21) as i32 & 127
+    \\}
+    },
     .{ .name = "bits", .body =
     \\macro_rules! mix { ($h:ident: $($t:ty),*) => { $({
     \\    let mut x = 1 as $t;
