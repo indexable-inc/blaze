@@ -3,16 +3,20 @@
 Run from `compiler/` with Zig 0.17.1.
 
 ```sh
-zig build check
-zig build test -Dfilter=rust.flow
+export PATH="$(git rev-parse --show-toplevel)/tools/bin:$PATH"
+export BLAZE_TEST_JOBS=2
+zig build check -j2
+zig build test -j2 -Dfilter=rust.flow
 python3 src/rust/flow/oracle.py
-zig build test -Dfilter=rust.flow.speed -Doptimize=ReleaseFast
-zig build ladder -- "$library/core" "$library/alloc" "$library/std" --rung=flow --jobs=3
-zig build ladder -- ~/.blaze/corpus --rung=flow --jobs=6
+zig build test -j2 -Dfilter=rust.flow.speed -Doptimize=ReleaseFast
+zig build ladder -j2 -- "$fixture" --rung=flow --jobs=1
 ```
 
+Use one small crate for `$fixture`. During coordinated rounds read the shared
+flow score for library and corpus results.
+
 The oracle reads literal fixture rows from `test.zig`. It checks parameterized
-functions as libraries and runs the zero-argument functions with expected
+functions and visitor impls as libraries and runs the zero-argument functions with expected
 results. It checks receiver reservations against two scalar method calls,
 runs a destructor fixture on normal and panic exits, and compares the order
 of scrutinee destruction and the else branch under Rust 2021 and 2024.
@@ -56,11 +60,27 @@ oracle distinguishes rustc's unnumbered lifetime diagnostic from numbered
 errors. Higher-ranked closure requirements and opaque member constraints
 remain open.
 
+Formatting evaluates the source expressions once, then constructs a slot
+per placeholder. Width and precision can share a count slot. The packet
+builder receives a byte template and a shared reference to the slots.
+The tests check the template and the call graph with synthetic language items.
+
+A generic body retains flag-guarded drops for parameter-dependent types.
+The instance builder reruns flow with concrete arguments. Ownership gaps
+distinguish missing language items, unresolved projections and unknown
+generic copy bounds so the ladder can report each cause separately.
+
 Tuple drop flags guard individual leaves. Glue expands supported destructors
 and fields on normal and unwind paths. Enums with consecutive implicit
 discriminants switch to the active fields. Array loops share the next index
 with their unwind path. Explicit discriminants and owned pointees remain open.
 `coroutine.pair` makes resume and cancellation graphs from checked yields.
-Source-level coroutine support requires typed bodies from the body checker.
+For an async function, `family` returns the constructor and appends resume
+and cancellation graphs in that order. The last resume input replaces the
+task context on each poll. The item fixture supplies the opaque definition
+required by the signature query. The names pass and native instance builder
+still need to support that path. Block tests use a closure definition for
+each generator or async block until the names pass supplies those children. Dropping suspended owned values, nested
+futures and loans live across suspension report gaps.
 Structural validation checks references, ranges, phase and cleanup invariants.
 It cannot prove the semantics of a graph.

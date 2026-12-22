@@ -46,7 +46,7 @@ pub fn Database(comptime Names: type) type {
             }
             const expected = try a.alloc(std.atomic.Value(u32), total);
             @memset(expected, .init(@backingInt(ty.Term.err)));
-            var db: DB = .{ .expected = expected, .crates = try a.dupe(*const Names, crates), .symbols = symbols, .types = .{ .global = global }, .definitions = try a.alloc(Def, total), .offsets = offsets, .memo = try .init(a, total, lanes) };
+            var db: DB = .{ .expected = expected, .crates = try a.dupe(*const Names, crates), .symbols = symbols, .types = .{ .global = global }, .definitions = try a.alloc(Def, total), .offsets = offsets, .memo = try .withPrefix(a, total, lanes, if (base) |b| b.definitions.len else 0) };
             if (base) |b| {
                 db.base = b;
                 db.index.base = &b.index;
@@ -166,7 +166,7 @@ pub fn Database(comptime Names: type) type {
                 return &q.db.crates[d.crate].sources()[@backingInt(p.buffer)];
             }
             // Child queries on the same definition start at its declaration.
-            fn bufferOf(q: *Q, d: Def) ids.Buffer {
+            pub fn bufferOf(q: *Q, d: Def) ids.Buffer {
                 if (q.expansion) |e| if (e.owner == d and e.depth == q.stack.items.len) return e.buffer;
                 return q.row(d).place.buffer;
             }
@@ -240,7 +240,7 @@ pub fn Database(comptime Names: type) type {
                 switch (q.row(d).const_context) {
                     .array_length => return .prim(.usize),
                     .condition => return .prim(.bool),
-                    .inline_body => return @import("lower.zig").inlineConstant(q, d),
+                    .inline_body => if (try @import("inline_const.zig").inlineConstant(q, d)) |result| return result,
                     .parameter => |parameter_def| {
                         const declared = try q.typeOf(parameter_def);
                         const flags = q.types.flags(declared);
@@ -254,9 +254,25 @@ pub fn Database(comptime Names: type) type {
                     return .prim((try q.adt(adt_def)).repr.int orelse .isize);
                 }
                 try q.answer(owner);
-                const raw = q.db.expected[q.db.offsets[d.crate] + d.index].load(.acquire);
+                const cell = &q.db.expected[q.db.offsets[d.crate] + d.index];
+                var raw = cell.load(.acquire);
+                if (raw == @backingInt(ty.Term.err) and q.db.indexed) {
+                    // The same checked body supplies closure signatures and
+                    // the types inferred for its anonymous constants.
+                    var root = owner;
+                    while (q.kind(root) == .closure or q.kind(root) == .anon_const)
+                        root = q.parent(root) orelse return q.fail(d, "anonymous constant enclosing body");
+                    switch (q.kind(root)) {
+                        .fn_, .assoc_fn, .const_, .assoc_const, .static => _ = try q.closures(root),
+                        else => {},
+                    }
+                    raw = cell.load(.acquire);
+                }
                 if (raw == @backingInt(ty.Term.err)) return q.fail(d, "anonymous constant expected type");
-                return @fromBackingInt(raw);
+                const result: ty.Ty = @fromBackingInt(raw);
+                if (q.row(d).const_context == .inline_body and q.types.flags(result).has_region)
+                    return q.fail(d, "inline constant erased regions");
+                return result;
             }
 
             pub fn answer(q: *Q, d: Def) Error!void {

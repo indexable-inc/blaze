@@ -13,7 +13,7 @@ const A = std.mem.Allocator;
 const Map = std.AutoHashMapUnmanaged;
 pub const Parser = *const fn (A, *const tokens.Tokens, entry.Entry, u32) A.Error!entry.Parsed;
 pub const Fragment = enum { ident, tt, lifetime, expr, expr_2021, ty, pat, pat_param, stmt, block, path, meta, vis, literal, item };
-const Capture = struct { start: u32, end: u32, kind: Fragment };
+const Capture = struct { start: u32, end: u32, kind: Fragment, tail: ?Tag = null };
 pub const Value = union(enum) { fragment: Capture, count: u32 };
 
 const Key = struct { parent: u32, group: u32 };
@@ -71,7 +71,7 @@ pub const Captures = struct {
                     n -= 1;
                     parent = stack[n];
                 },
-                .capture => |c| if (c.name != .empty) try self.values.put(a, .{ .parent = parent, .name = c.name }, .{ .start = e.start, .end = e.end, .kind = c.kind }),
+                .capture => |c| if (c.name != .empty) try self.values.put(a, .{ .parent = parent, .name = c.name }, .{ .start = e.start, .end = e.end, .kind = c.kind, .tail = e.tail }),
                 .literal, .branch, .accept => unreachable,
             }
             next = e.prev;
@@ -170,7 +170,7 @@ const Compile = struct {
     }
 };
 
-const Event = struct { pc: u32, prev: u32, start: u32, end: u32 };
+const Event = struct { pc: u32, prev: u32, start: u32, end: u32, tail: ?Tag = null };
 const State = struct { pc: u32, history: u32 };
 const States = std.ArrayList(State);
 
@@ -274,7 +274,7 @@ pub const Matcher = struct {
     /// Pattern storage outlives all captures. Histories live in the call arena.
     pub fn match(self: Matcher, a: A, input: View, first: u32, last: u32, parse: ?Parser) !?Captures {
         if (first > last or last >= input.tokens.tags.len) return error.InvalidMatcher;
-        const projection = try Projection.init(a, input, first, last);
+        var projection = try Projection.init(a, input, first, last);
         const pattern = self.definition;
         const code = self.instructions;
         var events: std.ArrayList(Event) = .empty;
@@ -285,6 +285,7 @@ pub const Matcher = struct {
         const visited = try a.alloc(u8, code.len);
         @memset(visited, 0);
         var at = first;
+        var rest: ?Tag = null;
         while (ready.items.len != 0) {
             var fragment: ?State = null;
             var done: ?State = null;
@@ -301,12 +302,12 @@ pub const Matcher = struct {
                         if (b.left != b.right) try ready.append(a, .{ .pc = b.right, .history = state.history });
                     },
                     .literal => |tok| {
-                        if (at < last and pattern.tokens.tags[tok] == input.tokens.tags[at] and pattern.tokens.text[tok] == input.tokens.text[at]) {
+                        if (at < last and pattern.tokens.tags[tok] == (rest orelse input.tokens.tags[at]) and (rest != null or pattern.tokens.text[tok] == input.tokens.text[at])) {
                             try next.append(a, .{ .pc = pc + 1, .history = state.history });
                         }
                     },
                     .capture => |cap| {
-                        const tag = if (at < last) input.tokens.tags[at] else Tag.eof;
+                        const tag = rest orelse if (at < last) input.tokens.tags[at] else Tag.eof;
                         if (canStart(cap.kind, tag, input, at, pattern.tokens.editionAt(cap.at))) {
                             if (fragment != null) return error.Ambiguous;
                             fragment = state;
@@ -325,14 +326,29 @@ pub const Matcher = struct {
             if (fragment) |state| {
                 if (next.items.len != 0 or done != null) return error.Ambiguous;
                 const cap = code[state.pc].capture;
+                if (rest != null) return error.SplitFragmentStart;
+                projection.remainder = null;
                 const finish = try consume(&projection, a, cap.kind, pattern.tokens.editionAt(cap.at), input, at, last, parse) orelse return null;
                 try next.append(a, try record(a, &events, state, at, finish));
+                rest = projection.remainder;
+                if (rest) |suffix| {
+                    if (finish >= last) return error.InvalidFragment;
+                    const event = &events.items[events.items.len - 1];
+                    event.tail = switch (input.tokens.tags[finish]) {
+                        .shr, .gt_eq => .gt,
+                        .shr_eq => if (suffix == .eq) .shr else .gt,
+                        else => return error.SplitFragmentEnd,
+                    };
+                }
                 at = finish;
             } else if (done) |state| {
                 var captures: Captures = .{ .paths = self.paths };
                 try captures.replay(a, code, events.items, state.history);
                 return captures;
-            } else if (at == last) return null else at += 1;
+            } else if (at == last) return null else {
+                at += 1;
+                rest = null;
+            }
             ready.clearRetainingCapacity();
             std.mem.swap(States, &ready, &next);
         }
@@ -388,6 +404,7 @@ pub fn literalGroup(v: View, i: u32) bool {
 
 const Projection = struct {
     tokens_: tokens.Tokens,
+    remainder: ?Tag = null,
     first: u32 = 0,
     forward: []const u32 = &.{},
     back: []const u32 = &.{},
@@ -442,7 +459,7 @@ const Projection = struct {
     }
 };
 
-fn consume(projection: *const Projection, a: A, kind: Fragment, edition: ids.Edition, input: View, at: u32, last: u32, parse: ?Parser) !?u32 {
+fn consume(projection: *Projection, a: A, kind: Fragment, edition: ids.Edition, input: View, at: u32, last: u32, parse: ?Parser) !?u32 {
     if ((kind == .item or kind == .stmt) and Projection.wrapper(input, at))
         return consumePlain(projection, a, kind, edition, input, at, last, parse);
     if (input.tokens.tags[at] == .open_none) switch (kind) {
@@ -459,7 +476,7 @@ fn consume(projection: *const Projection, a: A, kind: Fragment, edition: ids.Edi
     return consumePlain(projection, a, kind, edition, input, at, last, parse);
 }
 
-fn consumePlain(projection: *const Projection, a: A, kind: Fragment, edition: ids.Edition, input: View, at: u32, last: u32, parse: ?Parser) !?u32 {
+fn consumePlain(projection: *Projection, a: A, kind: Fragment, edition: ids.Edition, input: View, at: u32, last: u32, parse: ?Parser) !?u32 {
     const mode: entry.Entry = switch (kind) {
         .ident, .lifetime => return at + 1,
         .tt => switch (input.tokens.tags[at]) {
@@ -483,6 +500,7 @@ fn consumePlain(projection: *const Projection, a: A, kind: Fragment, edition: id
     const start = if (projection.forward.len == 0) at else projection.forward[at - projection.first];
     var parsed = try parseFragment(a, &projection.tokens_, mode, start);
     defer parsed.tree.deinit(a);
+    projection.remainder = parsed.remainder;
     if (parsed.tree.errors.items.len != 0 or parsed.end <= start) return error.InvalidFragment;
     const end = if (projection.back.len == 0) parsed.end else if (parsed.end < projection.back.len) projection.back[parsed.end] else return error.InvalidFragment;
     if (end > last) {

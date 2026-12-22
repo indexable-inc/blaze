@@ -107,9 +107,21 @@ pub fn readIn(c: *Crate, place: Place, list: tree.List, scope: ?ids.Def, gate: ?
         out_gate.* = try builtin_attrs.guard(c, scope.?, places.items, resolved);
         if (out_gate.* != null) return null;
     }
+    var helpers: std.AutoHashMapUnmanaged(ids.Symbol, void) = .empty;
+    defer helpers.deinit(c.a);
     var out: Attrs = .{};
     for (places.items, 0..) |at, i| {
         if (t.tag(at.node) == .doc) continue;
+        if (c.provided.count() != 0) {
+            if (c.provided.get(at)) |proc| {
+                if (proc.derive_helpers) |names| for (names) |name| try helpers.put(c.a, name, {});
+                continue;
+            }
+            if (helpers.count() != 0) {
+                const path = t.as(.path, t.as(.attr, at.node).path);
+                if (path.global == .no and path.segments.len == 1 and helpers.contains(c.symbol(at, t.token(t.list(path.segments)[0])))) continue;
+            }
+        }
         if (scope) |module| switch (try @import("builtin.zig").attribute(c, module, place, at, resolved[i])) {
             .keep => continue,
             .remove => return null,
@@ -185,10 +197,11 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
         return;
     }
     const transparency = eq(name, "rustc_macro_transparency");
-    if (transparency or eq(name, "path") or eq(name, "lang") or eq(name, "rustc_diagnostic_item")) {
+    const limit = eq(name, "recursion_limit") and @backingInt(place.buffer) == 0 and t.tag(place.node) == .root;
+    if (limit or transparency or eq(name, "path") or eq(name, "lang") or eq(name, "rustc_diagnostic_item")) {
         if (end <= start or tags[start] != .eq) return c.fault(at, .invalid_attribute, name);
         const r = (cfg.Range{ .start = start + 1, .end = end }).ungroup(v);
-        if (r.end - r.start != 1 and !transparency and !eq(name, "path")) {
+        if (r.end - r.start != 1 and !limit and !transparency and !eq(name, "path")) {
             out.deferred = true;
             return;
         }
@@ -198,7 +211,10 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
             error.OutOfMemory => return error.OutOfMemory,
             error.InvalidLiteral => return c.fault(at, .invalid_attribute, name),
         };
-        if (transparency) {
+        if (limit) {
+            const slot = &c.builtins.attributes.recursion_limit;
+            if (slot.* == null) slot.* = std.fmt.parseUnsigned(usize, value, 10) catch return c.fault(at, .invalid_attribute, name);
+        } else if (transparency) {
             if (out.transparency != null) return c.fault(at, .duplicate, name);
             out.transparency = std.meta.stringToEnum(Transparency, value) orelse return c.fault(at, .invalid_attribute, name);
         } else if (eq(name, "path")) {
@@ -261,7 +277,10 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, place: Place, at: Place, out: *
 }
 
 fn unresolved(c: *Crate, p: Place, at: Place, name: Str) !void {
-    if (c.ast(p.buffer).tag(p.node) == .item_foreign_mod) {
+    const tag = c.ast(p.buffer).tag(p.node);
+    if (tag == .item_struct or tag == .item_enum or tag == .item_union)
+        return c.builtins.attributes.unresolved.put(c.a, at, name);
+    if (tag == .item_foreign_mod) {
         const entry = try c.builtins.attributes.foreign_attrs.getOrPut(c.a, p);
         if (!entry.found_existing) entry.value_ptr.* = at;
     }

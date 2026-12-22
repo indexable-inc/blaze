@@ -27,7 +27,18 @@ pub fn evaluate(s: anytype, goal: Term) anyerror!?Result {
     const k = s.ts.get(t);
     const lang = s.q.langOf(tr);
     if (k == .infer and k.infer.kind == .general and lang != .pointee_sized and lang != .destruct and lang != .pointee_trait and lang != .discriminant_kind) return maybe;
-    if (!proj and p.is_trait.constness != .not) return error.UnsupportedConstBuiltin;
+    if (!proj and p.is_trait.constness != .not) {
+        if (lang == .destruct) return constDestruct(s, tr, t, k, p.is_trait.constness);
+        // Non-const impls cannot supply a const candidate. Only compiler
+        // generated impls remain after the explicit impl search.
+        if (lang == .clone) switch (k) {
+            .tuple, .closure, .fn_ptr, .fn_def => return error.ConstBuiltinClone,
+            .infer => return maybe,
+            else => return null,
+        };
+        if (lang == .@"fn" or lang == .fn_once or lang == .fn_mut) return error.ConstBuiltinCallable;
+        return null;
+    }
     if (lang) |item| switch (item) {
         .pointee_trait, .discriminant_kind => {
             if (!proj) return yes;
@@ -54,7 +65,7 @@ pub fn evaluate(s: anytype, goal: Term) anyerror!?Result {
             .prim => |v| return check(v != .str, goal),
             .arbitrary_int, .fn_ptr, .fn_def, .ptr => return yes,
             .ref => |r| return check(r.mutability == .not, goal),
-            .tuple, .array, .closure => return structural(s, tr, k),
+            .tuple, .array, .closure => return structural(s, .{ .tr = tr }, k),
             .infer => |v| return if (v.kind == .general) maybe else yes,
             else => return null,
         },
@@ -106,7 +117,7 @@ pub fn evaluate(s: anytype, goal: Term) anyerror!?Result {
         else => {},
     };
     if (lang == .unpin and k == .coroutine) return error.UnknownCoroutineMovability;
-    return structural(s, tr, k);
+    return structural(s, .{ .tr = tr }, k);
 }
 fn tail(s: anytype, k: ty.Kind) anyerror!?Term {
     switch (k) {
@@ -158,11 +169,46 @@ fn discriminant(s: anytype, k: ty.Kind) anyerror!?Term {
     }
 }
 
-fn all(s: anytype, tr: Def, args: Term) anyerror!Result {
+const Requirement = struct {
+    tr: Def,
+    constness: ty.Constness = .not,
+
+    fn prove(r: Requirement, s: anytype, t: Term) anyerror!Result {
+        if (r.constness == .not) return s.require(r.tr, t);
+        const args = try s.ts.list(&.{.of(.ty, t)});
+        return s.prove(try s.ts.make(.{ .is_trait = .{ .regions = 0, .args = args, .trait = r.tr, .constness = r.constness, .polarity = .positive } }));
+    }
+};
+
+fn constDestruct(s: anytype, tr: Def, t: Term, k: ty.Kind, condition: ty.Constness) anyerror!?Result {
+    const req: Requirement = .{ .tr = tr, .constness = condition };
+    switch (k) {
+        .ptr, .ref, .prim, .arbitrary_int, .fn_ptr, .fn_def => return yes,
+        .infer => |i| return if (i.kind == .general) maybe else yes,
+        .adt => |a| {
+            const adt = try s.q.adt(a.def);
+            if (adt.flags.manually_drop or adt.flags.phantom_data) return yes;
+            if (adt.flags.owned_box) return error.ConstOwnedPointeeDrop;
+            const drop = s.q.lang(.drop) orelse return error.MissingDropLangItem;
+            const args = try s.ts.list(&.{.of(.ty, t)});
+            if (try s.selectImpl(drop, args) != null) {
+                const destructor: Requirement = .{ .tr = drop, .constness = condition };
+                const answer = try destructor.prove(s, t);
+                if (answer.status != .yes) return answer;
+            }
+            if (adt.kind == .union_) return yes;
+        },
+        .coroutine => return error.ConstCoroutineDrop,
+        else => {},
+    }
+    return structural(s, req, k);
+}
+
+fn all(s: anytype, req: Requirement, args: Term) anyerror!Result {
     var result = yes;
     for (s.ts.items(args)) |arg| {
         if (arg.sort != .ty) continue;
-        const nested = try s.require(tr, arg.term());
+        const nested = try req.prove(s, arg.term());
         switch (nested.status) {
             .yes => {},
             .no, .overflow => return nested,
@@ -172,16 +218,16 @@ fn all(s: anytype, tr: Def, args: Term) anyerror!Result {
     return result;
 }
 
-fn structural(s: anytype, tr: Def, k: ty.Kind) anyerror!?Result {
+fn structural(s: anytype, req: Requirement, k: ty.Kind) anyerror!?Result {
     switch (k) {
         .adt => |a| {
             const adt = try s.q.adt(a.def);
-            if (adt.flags.phantom_data) return try all(s, tr, a.args);
+            if (adt.flags.phantom_data) return try all(s, req, a.args);
             var result = yes;
             for (adt.variants) |v| {
                 for (v.fields) |field| {
                     const value = try fold.subst(s.ts, try s.q.typeOf(field), a.args);
-                    const nested = try s.require(tr, value);
+                    const nested = try req.prove(s, value);
                     switch (nested.status) {
                         .yes => {},
                         .no, .overflow => return nested,
@@ -191,17 +237,17 @@ fn structural(s: anytype, tr: Def, k: ty.Kind) anyerror!?Result {
             }
             return result;
         },
-        .tuple => |x| return try all(s, tr, x.elems),
+        .tuple => |x| return try all(s, req, x.elems),
         inline .closure, .coroutine_closure => |c| {
-            const captures = (try s.q.callable(c.def)).captures;
-            return try all(s, tr, try fold.subst(s.ts, captures, c.args));
+            const captures = (try s.closure(c.def)).captures;
+            return try all(s, req, try fold.subst(s.ts, captures, c.args));
         },
         .coroutine => |c| {
             const fields = (try s.q.coroutine(c.def)).fields;
-            return try all(s, tr, try fold.subst(s.ts, fields, c.args));
+            return try all(s, req, try fold.subst(s.ts, fields, c.args));
         },
-        inline .ptr, .ref, .pattern => |p| return try s.require(tr, p.ty),
-        inline .array, .slice => |a| return try s.require(tr, a.elem),
+        inline .ptr, .ref, .pattern => |p| return try req.prove(s, p.ty),
+        inline .array, .slice => |a| return try req.prove(s, a.elem),
         .prim, .arbitrary_int, .fn_ptr, .fn_def, .err => return yes,
         .infer => return maybe,
         .alias, .dynamic, .foreign, .param, .placeholder => return null,
@@ -225,7 +271,7 @@ fn callable(s: anytype, item: query.LangItem, k: ty.Kind, goal: Term, args: []co
             break :blk try s.q.signature(f.def);
         },
         inline .closure, .coroutine_closure => |c| blk: {
-            const info = try s.q.callable(c.def);
+            const info = try s.closure(c.def);
             if (@backingInt(info.kind) > @backingInt(requested)) return check(false, goal);
             params = c.args;
             break :blk info.signature;
@@ -317,4 +363,11 @@ fn unsizeStruct(s: anytype, tr: Def, src: @FieldType(ty.Kind, "adt"), dst: @Fiel
         .constness = .not,
         .polarity = .positive,
     } }));
+}
+
+test "rust.types.solve closure captures determine structural bounds" {
+    const t = @import("std").testing;
+    const checkSource = @import("source_test.zig").check;
+    try t.expect(try checkSource("fn f(){need(|| 1u8)} #[lang=\"copy\"] trait C {} #[lang=\"sized\"] trait S {} fn need<F:C>(_:F){}") == null);
+    try t.expect(try checkSource("fn f(mut n:u8){need(|| n=2)} #[lang=\"copy\"] trait C {} #[lang=\"sized\"] trait S {} fn need<F:C>(_:F){}") == .unsatisfied_bound);
 }

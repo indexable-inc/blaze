@@ -2,7 +2,12 @@ const std = @import("std");
 const c = @import("client.zig");
 const b = @import("bridge.zig");
 const Server = @import("server.zig").Server;
-extern "c" fn clock_gettime_nsec_np(id: c_int) u64;
+
+fn now() u64 {
+    var t: std.c.timespec = undefined;
+    if (std.c.clock_gettime(.MONOTONIC, &t) != 0) unreachable;
+    return @as(u64, @intCast(t.sec)) * std.time.ns_per_s + @as(u64, @intCast(t.nsec));
+}
 
 export fn exercise(single: c.Client, pair: c.Client, generate: c.Client, pair_generate: c.Client, data: [*]const u8, len: usize) callconv(.c) c_int {
     run(single, pair, generate, pair_generate, data[0..len]) catch |err| {
@@ -30,9 +35,9 @@ fn run(single: c.Client, pair: c.Client, generate: c.Client, pair_generate: c.Cl
         @memset(trees, .{ .punct = .{ .ch = '+', .joint = false, .span = span } });
         const input = try s.input(trees);
         const inputs = [_]b.Stream{ try s.input(&.{}), input };
-        const start = clock_gettime_nsec_np(6);
+        const start = now();
         const output = try c.expand(&s, if (i % 2 == 0) single else pair, scratch, @splat(span), inputs[if (i % 2 == 0) @as(usize, 1) else 0..]) orelse return error.EmptyExpansion;
-        const elapsed = clock_gettime_nsec_np(6) - start;
+        const elapsed = now() - start;
         const result = try s.finish(output);
         if (result.len != n + 2) return error.WrongTokenCount;
         if (s.diagnostics.items.len != 2 or s.diagnostics.items[1].parent != 0 or s.diagnostics.items[0].level != .warning) return error.WrongDiagnostic;

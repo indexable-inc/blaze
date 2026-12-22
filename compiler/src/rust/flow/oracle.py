@@ -8,8 +8,8 @@ import tempfile
 fixtures = Path(__file__).with_name("test.zig").read_text()
 cases = re.findall(r'\.\{ \.\w+, "(fn f(?:[^"\\]|\\.)+)", (\d+), (\d+) \}', fixtures)
 cases.extend((source, "0", result) if source.startswith("fn f()") else (source, result, None) for source, result in re.findall(
-    r'\.\{ "(fn f(?:[^"\\]|\\.)+)", (\d+) \}', fixtures))
-rows = [line for line in fixtures.splitlines() if line.lstrip().startswith(".{") and '"fn f' in line]
+    r'\.\{ "((?:fn f|impl<)(?:[^"\\]|\\.)+)", (\d+) \}', fixtures))
+rows = [line for line in fixtures.splitlines() if line.lstrip().startswith(".{") and ('"fn f' in line or '"impl<' in line)]
 assert rows and len(cases) == len(rows), "unrecognized flow oracle row"
 # Mirror the two receiver-activation graphs. Both methods operate on a scalar.
 cases.extend([
@@ -21,7 +21,7 @@ with tempfile.TemporaryDirectory() as root:
         source = json.loads('"' + source + '"')
         target = Path(root) / "fixture"
         main = "" if int(code) or result is None else 'fn main(){println!("{}",f());}'
-        proc = subprocess.run(["rustc", "--edition=2024", "-Awarnings", "--crate-type",
+        proc = subprocess.run(["rustc", "-Ccodegen-units=1", "--edition=2024", "-Awarnings", "--crate-type",
                                "lib" if not main else "bin", "-", "-o", target],
                               input=source + main, capture_output=True, text=True)
         if code == "1":
@@ -51,7 +51,7 @@ fn main() {
     assert!(std::panic::catch_unwind(|| f(Marker(1), Marker(2), i32::MAX)).is_err());
 }
 """
-    subprocess.run(["rustc", "--edition=2024", "-Coverflow-checks=yes", "-Cpanic=unwind",
+    subprocess.run(["rustc", "-Ccodegen-units=1", "--edition=2024", "-Coverflow-checks=yes", "-Cpanic=unwind",
                     "-", "-o", target], input=drop_source, text=True, check=True)
     order = subprocess.check_output([target], text=True)
     assert order == "21 21", order
@@ -66,7 +66,7 @@ fn f(x:M) -> i32 {
 fn main() {assert_eq!(f(M(2)),2);}
 """
     for edition, expected in [("2021", "ED"), ("2024", "DE")]:
-        subprocess.run(["rustc", "--edition=" + edition, "-", "-o", target],
+        subprocess.run(["rustc", "-Ccodegen-units=1", "--edition=" + edition, "-", "-o", target],
                        input=scope_source, text=True, check=True)
         order = subprocess.check_output([target], text=True)
         assert order == expected, order

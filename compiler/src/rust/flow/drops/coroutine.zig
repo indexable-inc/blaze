@@ -213,13 +213,14 @@ const Machine = struct {
         s.blocks.items[0] = .{ .origin = o, .statements = .{}, .terminator = .{ .switch_int = .{ .value = .{ .copy = s.slots[0] }, .ty = state_ty, .targets = r, .otherwise = trap } } };
     }
 
-    fn dispatch(s: *Machine) !void {
+    fn dispatch(s: *Machine, task: bool) !void {
         const o = s.b.blocks[0].origin;
         const base = try index(s.targets.items.len);
         var start = try index(s.statements.items.len);
         // Mark running before executing any user code. Even an implicit
         // unwind out of a call leaves the frame poisoned.
         try s.set(2, o);
+        if (task) try s.write(s.slots[s.b.args + 1], .{ .move = .of(resume_input) }, o);
         try s.target(0, try s.finish(start, .{ .goto = relocated(.entry) }, o, false));
         start = try index(s.statements.items.len);
         const trap = try s.finish(start, .unreachable_, o, false);
@@ -275,6 +276,23 @@ pub const Pair = struct { resume_body: g.Body, drop_body: g.Body };
 /// Arguments must be dropless before the first resume; later suspensions
 /// use the checked graph's explicit on_drop targets.
 pub fn pair(a: A, ts: ty.Types, b: *const g.Body) !Pair {
+    return buildPair(a, ts, b, .inferred);
+}
+
+pub fn generator(a: A, ts: ty.Types, b: *const g.Body, payload: T) !Pair {
+    return buildPair(a, ts, b, .{ .generator = payload });
+}
+
+pub fn future(a: A, ts: ty.Types, b: *const g.Body) !Pair {
+    if (b.args == 0 or b.args >= b.locals.len) return error.GapTaskContextType;
+    const ctx = ts.get(b.locals[b.args].ty);
+    if (ctx != .ref or ctx.ref.mutability != .mut) return error.GapTaskContextType;
+    return buildPair(a, ts, b, .task);
+}
+
+const Protocol = union(enum) { inferred, generator: T, task };
+
+fn buildPair(a: A, ts: ty.Types, b: *const g.Body, protocol: Protocol) !Pair {
     try validate(b);
     try checkCancellation(a, b);
     for (b.locals[1..][0..b.args]) |l| {
@@ -284,20 +302,29 @@ pub fn pair(a: A, ts: ty.Types, b: *const g.Body) !Pair {
             else => return error.GapUnstartedFrameDrop,
         }
     }
-    return .{ .resume_body = try lower(a, ts, b, .resume_), .drop_body = try lower(a, ts, b, .cancel) };
+    return .{ .resume_body = try lower(a, ts, b, .resume_, protocol), .drop_body = try lower(a, ts, b, .cancel, protocol) };
 }
 
 pub fn transform(a: A, ts: ty.Types, b: *const g.Body) !g.Body {
-    return lower(a, ts, b, .standalone);
+    return lower(a, ts, b, .standalone, .inferred);
 }
 
-fn lower(a: A, ts: ty.Types, b: *const g.Body, mode: enum { standalone, resume_, cancel }) !g.Body {
+fn lower(a: A, ts: ty.Types, b: *const g.Body, mode: enum { standalone, resume_, cancel }, protocol: Protocol) !g.Body {
     if (b.phase != .checked) return error.ExpectedCheckedCoroutine;
     try validate(b);
     if (b.spread) return error.GapCoroutineSpread;
     if (b.blocks.len >= std.math.maxInt(u32) - 4 or b.locals.len >= std.math.maxInt(u32) - 2) return error.CoroutineTooLarge;
-    var input: ?T = null;
-    var output: ?T = null;
+    const task = protocol == .task;
+    var input: ?T = switch (protocol) {
+        .inferred => null,
+        .generator => T.unit,
+        .task => b.locals[b.args].ty,
+    };
+    var output: ?T = switch (protocol) {
+        .inferred => null,
+        .generator => |payload| payload,
+        .task => T.unit,
+    };
     for (b.blocks) |block| {
         if (block.terminator != .yield) continue;
         const y = block.terminator.yield;
@@ -312,7 +339,7 @@ fn lower(a: A, ts: ty.Types, b: *const g.Body, mode: enum { standalone, resume_,
         output = payload;
     }
     const arg = input orelse return error.MissingSuspension;
-    if (arg != T.unit and ts.tag(arg) != .prim) return error.GapCoroutineResumeDrop;
+    if (!task and arg != T.unit and ts.tag(arg) != .prim) return error.GapCoroutineResumeDrop;
     const o = b.blocks[0].origin;
     const slots = try a.alloc(g.Place, b.locals.len + 2);
     var s = Machine{ .a = a, .ts = ts, .b = b, .slots = slots };
@@ -342,7 +369,7 @@ fn lower(a: A, ts: ty.Types, b: *const g.Body, mode: enum { standalone, resume_,
         if (block.terminator == .yield) n += 1;
         _ = try s.finish(start, t, block.origin, block.cleanup);
     }
-    if (mode == .cancel) try s.cancel() else try s.dispatch();
+    if (mode == .cancel) try s.cancel() else try s.dispatch(task);
     var out = b.*;
     out.phase = .lowered;
     out.args = if (mode == .cancel) 1 else 2;

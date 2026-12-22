@@ -1,0 +1,176 @@
+//! The caller resolves intrinsic identities before lowering. Names alone cannot
+//! distinguish compiler operations from ordinary functions with the same name.
+const std = @import("std");
+const g = @import("../flow/graph.zig");
+const Ty = @import("../types/ty.zig").Ty;
+const ssa = @import("../../ir/ssa/mod.zig");
+const C = @import("lower.zig").Context;
+const Slot = @import("places.zig").Slot;
+const eval = @import("eval.zig");
+const wide = @import("wide.zig");
+const floats = @import("floats.zig");
+
+pub const Op = enum { va_arg, widen_add_pairs, byte_sign_mask, rotate_left, rotate_right };
+pub const Table = std.AutoHashMapUnmanaged(Ty, Op);
+
+pub fn start(c: *C, plan: *const @import("abi.zig").Plan) !void {
+    if (!plan.c) return error.GapVariadicDefinition;
+    const target = plan.target orelse return error.GapVariadicAbi;
+    c.va_target = target;
+    const b = c.b;
+    const cursor = plan.cursor;
+    const offset = std.mem.alignForward(u32, cursor.bytes, 8);
+    const incoming = try b.argumentArea(.incoming, try std.math.add(u32, offset, 8));
+    c.va_list = try b.stackAlloc(24, 8);
+    try b.store64(c.va_list, try b.add(incoming, try b.constU64(offset)), 8);
+    const saved = switch (target) {
+        .apple_arm64 => return,
+        .sysv => try b.registerSave(.sysv),
+        .win64 => try b.registerSave(.win64),
+        .aapcs64 => try b.registerSave(.aapcs64),
+    };
+    const gp_size: u32 = if (target == .aapcs64) 64 else 48;
+    try b.store32(c.va_list, try b.constU64(cursor.gp * 8), 0);
+    if (target != .win64) try b.store32(c.va_list, try b.constU64(gp_size + @as(u32, cursor.fp) * 16), 4);
+    try b.store64(c.va_list, saved, 16);
+}
+
+pub fn variadicSize(t: Ty) !u8 {
+    if (t == Ty.prim(.i32) or t == Ty.prim(.u32)) return 4;
+    if (t == Ty.prim(.f64) or t == Ty.prim(.i64) or t == Ty.prim(.u64)) return 8;
+    return error.GapVariadicType;
+}
+
+fn next(c: *C, dest: Slot) !void {
+    const b = c.b;
+    const list = c.va_list;
+    if (list == ssa.NONE) return error.MissingVariadicFrame;
+    const fp = dest.t == Ty.prim(.f64);
+    const small = try variadicSize(dest.t) == 4;
+    const target = c.va_target orelse return error.MissingVariadicFrame;
+    const stack = try b.load64(list, 8);
+    const after = try b.add(stack, try b.constU64(8));
+    const ptr = if (target == .apple_arm64) blk: {
+        try b.store64(list, after, 8);
+        break :blk stack;
+    } else blk: {
+        const xmm = fp and target != .win64;
+        const field: u32 = if (xmm) 4 else 0;
+        const limit: u32 = switch (target) {
+            .apple_arm64 => return error.InvalidVariadicFrame,
+            .sysv => if (xmm) 176 else 48,
+            .aapcs64 => if (xmm) 192 else 64,
+            .win64 => 32,
+        };
+        const offset = try b.load32(list, field);
+        const reg = try b.add(try b.load64(list, 16), offset);
+        const fits = try b.cmp(.cmp_ult, offset, try b.constU64(limit));
+        const advance = try b.add(offset, try b.constU64(if (xmm) 16 else 8));
+        try b.store32(list, try b.select(.u64, fits, advance, offset), field);
+        try b.store64(list, try b.select(.u64, fits, stack, after), 8);
+        break :blk try b.select(.u64, fits, reg, stack);
+    };
+    const v = if (small) try b.load32(ptr, 0) else try b.load64(ptr, 0);
+    try dest.put(c, if (fp) try floats.bits(b, v, .f64) else v);
+}
+
+fn rotation(result: Ty, x: Ty, n: Ty) !void {
+    if (result != x or (x != Ty.prim(.u128) and x != Ty.prim(.i128)) or n != Ty.prim(.u32)) return error.InvalidRotation;
+}
+
+pub fn emit(c: *C, op: Op, dest: Slot, args: []const g.Operand) !void {
+    switch (op) {
+        .widen_add_pairs, .byte_sign_mask => try lanes(c, op, dest, args),
+        .va_arg => {
+            if (args.len != 0) return error.CallArity;
+            try next(c, dest);
+        },
+        .rotate_left, .rotate_right => {
+            if (args.len != 2) return error.CallArity;
+            try rotation(dest.t, try c.operandType(args[0]), try c.operandType(args[1]));
+            const x = try c.pair(args[0]);
+            const n = try c.operand(args[1]);
+            const b = c.b;
+            const a = try wide.shiftPair(b, x, n, op == .rotate_right, false);
+            const d = try wide.shiftPair(b, x, try b.sub(try b.constU64(0), n), op == .rotate_left, false);
+            try dest.writePair(c, .{ .lo = try b.bitOr(a.lo, d.lo), .hi = try b.bitOr(a.hi, d.hi) });
+        },
+    }
+}
+
+pub fn evaluate(f: *eval.Frame, op: Op, dest: eval.Slot, args: []const g.Operand) !void {
+    switch (op) {
+        .widen_add_pairs, .byte_sign_mask => try evalLanes(f, op, dest, args),
+        .va_arg => {
+            if (args.len != 0) return error.CallArity;
+            const values = f.varargs orelse return error.MissingVariadicFrame;
+            if (values.len == 0) return error.VariadicExhausted;
+            if (values[0].t != dest.t) return error.VariadicTypeMismatch;
+            _ = try variadicSize(dest.t);
+            try f.write(dest, values[0].bits);
+            f.varargs = values[1..];
+        },
+        .rotate_left, .rotate_right => {
+            if (args.len != 2) return error.CallArity;
+            const x = try f.operand(args[0]);
+            const n = try f.operand(args[1]);
+            try rotation(dest.t, x.t, n.t);
+            const shift: u7 = @truncate(n.bits);
+            try f.write(dest, if (op == .rotate_left) std.math.rotl(u128, x.bits, shift) else std.math.rotr(u128, x.bits, shift));
+        },
+    }
+}
+
+fn source(args: []const g.Operand) !g.Place {
+    if (args.len != 1) return error.CallArity;
+    return switch (args[0]) {
+        .copy, .move => |p| p,
+        .constant => error.GapVectorConstant,
+    };
+}
+
+fn checkLanes(ts: @import("../types/ty.zig").Types, op: Op, input: Ty, result: Ty) !void {
+    const length = @import("arrays.zig").length;
+    if (ts.tag(input) != .array) return error.InvalidLaneType;
+    const arr = ts.get(input).array;
+    if (arr.elem != Ty.prim(.u8)) return error.InvalidLaneType;
+    const n = try length(ts, arr.len);
+    if (op == .byte_sign_mask) {
+        if (n != 32 or result != Ty.prim(.u32)) return error.InvalidLaneType;
+    } else {
+        if (n != 16 or ts.tag(result) != .array) return error.InvalidLaneType;
+        const out = ts.get(result).array;
+        if (out.elem != Ty.prim(.u16) or try length(ts, out.len) != 8) return error.InvalidLaneType;
+    }
+}
+
+fn lanes(c: *C, op: Op, dest: Slot, args: []const g.Operand) !void {
+    const src = try c.slot(try source(args));
+    try checkLanes(c.ts, op, src.t, dest.t);
+    const p = try src.address(c);
+    const b = c.b;
+    if (op == .widen_add_pairs) {
+        _ = try b.vector(.vpaddl_u8x16, p, ssa.NONE, try dest.address(c));
+    } else {
+        const shift = try b.constU64(16);
+        const lo = try b.vector(.vmask_u8x16, p, ssa.NONE, ssa.NONE);
+        const hi = try b.vector(.vmask_u8x16, try b.add(p, shift), ssa.NONE, ssa.NONE);
+        try dest.put(c, try b.bitOr(lo, try b.shl(hi, shift)));
+    }
+}
+
+fn evalLanes(f: *eval.Frame, op: Op, dest: eval.Slot, args: []const g.Operand) !void {
+    const src = try f.place(try source(args));
+    try checkLanes(f.ts, op, src.t, dest.t);
+    var bytes: [32]u8 = undefined;
+    const n: usize = if (op == .widen_add_pairs) 16 else 32;
+    for (bytes[0..n], 0..) |*v, i| v.* = @intCast(try f.mem.read(try f.mem.offset(src.address, @intCast(i)), 1, 1));
+    try f.consume(args[0], src);
+    if (op == .widen_add_pairs) {
+        for (0..8) |i| try f.mem.write(try f.mem.offset(dest.address, @intCast(i * 2)), 2, 2, @as(u16, bytes[2 * i]) + bytes[2 * i + 1]);
+    } else {
+        var result: u32 = 0;
+        for (bytes, 0..) |byte, i| result |= @as(u32, byte >> 7) << @intCast(i);
+        try f.write(dest, result);
+    }
+}

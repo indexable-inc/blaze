@@ -186,7 +186,7 @@ pub const Closure = struct {
 
 pub const Format = struct {
     /// Decoded text and placeholders in order.
-    pieces: []const union(enum) { text: ids.Symbol, arg: struct { index: u32, trait: Def, options: Options } },
+    pieces: []const union(enum) { text: ids.Symbol, arg: struct { index: u32, constructor: ids.Symbol, options: Options } },
     args: []const Expr,
     pub const Count = union(enum) { none, literal: u32, arg: u32 };
     pub const Options = struct { fill: u21 = ' ', alignment: enum { none, left, right, center } = .none, plus: bool = false, minus: bool = false, alternate: bool = false, zero: bool = false, debug_hex: enum { none, lower, upper } = .none, width: Count = .none, precision: Count = .none };

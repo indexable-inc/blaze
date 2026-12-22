@@ -300,15 +300,22 @@ pub fn impl(q: anytype, d: Def) Error!query.Impl {
 }
 
 pub fn hasAttribute(q: anytype, d: Def, name: []const u8) bool {
-    for (q.attrs(d)) |place| {
-        const source = q.src(d, place);
-        const tree = &source.tree;
-        if (tree.tag(place.node) != .attr) continue;
-        const path = tree.as(.attr, place.node).path;
-        const segments = tree.list(tree.as(.path, path).segments);
-        if (segments.len != 1) continue;
-        const token = tree.token(segments[0]);
-        if (std.mem.eql(u8, q.text(source.tokens.text[@backingInt(token)]), name)) return true;
+    for (q.attrs(d)) |p| {
+        const attr = Attribute.get(q, d, p) orelse continue;
+        if (attr.is(name)) return true;
+    }
+    return false;
+}
+
+pub fn hasFeature(q: anytype, root: Def, name: []const u8) bool {
+    for (q.attrs(root)) |p| {
+        var attr = Attribute.get(q, root, p) orelse continue;
+        if (!attr.is("feature") or !attr.eat(.l_paren)) continue;
+        while (!attr.eat(.r_paren)) {
+            const word = attr.word(q) orelse break;
+            if (std.mem.eql(u8, word, name)) return true;
+            if (!attr.eat(.comma)) break;
+        }
     }
     return false;
 }
