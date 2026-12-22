@@ -2,7 +2,6 @@
 //! cannot initialize an arm's locals.
 const hir = @import("../../body/hir.zig");
 const ty = @import("../../types/ty.zig");
-const std = @import("std");
 const g = @import("../graph.zig");
 const adjust = @import("adjust.zig");
 const Fakes = @import("fake.zig").Fakes;
@@ -118,7 +117,7 @@ const Subject = struct {
                     if (!mode.tested) return error.GapUntestedLetPattern;
                     return discharge(self, s, alts, o, depth + 1);
                 }
-                if (s.chosen.get(p)) |alt| return self.bind(s, alt, mode, depth + 1);
+                if (s.binding != .all) return self.bind(s, s.chosen.get(p).?, mode, depth + 1);
                 if (!mode.declared) try declare(s, alts[0], 0);
                 // The test before did not keep which alternative matched. It
                 // was one of them, so the last needs no second test.
@@ -174,7 +173,7 @@ const Subject = struct {
     fn discharge(self: Subject, s: anytype, alts: []const hir.Pat, o: hir.Origin, depth: usize) anyerror!void {
         if (depth >= 128) return error.GapPatternDepth;
         if (s.binding == .look or self.value == .constant or !s.facts.linear.holds(self.t)) return;
-        var flat: std.ArrayList(hir.Pat) = .empty;
+        var flat: @import("std").ArrayList(hir.Pat) = .empty;
         try flat.appendSlice(s.a, alts);
         var n: usize = 0;
         while (n < flat.items.len) switch (s.h.pats[@backingInt(flat.items[n])]) {
@@ -187,6 +186,7 @@ const Subject = struct {
             } else return,
             else => return,
         };
+        const std = @import("std");
         if (s.h.pats[@backingInt(flat.items[0])] != .tuple) {
             // One place takes one marker; each alternative must earn it.
             const before = s.statements.items.len;
@@ -226,7 +226,7 @@ const Subject = struct {
                 .copy, .move => |x| x,
                 .constant => return error.GapPatternConstantDeref,
             };
-            try same(s, o, place, self.t, v, no, 0);
+            try same(s, o, place, v, no, 0);
             return s.finish(.{ .goto = yes }, o);
         }
         if (patterns.textual(s.ts, self.t)) return self.text(s, o, e, yes, no);
@@ -239,7 +239,7 @@ const Subject = struct {
         const mark = s.active.items.len;
         const rhs = try s.operand(e);
         const flag = try s.temp(.bool, o);
-        const at = std.math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
+        const at = @import("std").math.cast(u32, s.operands.items.len) orelse return error.TooManyOperands;
         try s.operands.appendSlice(s.a, &.{ self.value, rhs });
         const next = try s.block();
         s.finish(.{ .call = .{
@@ -286,7 +286,7 @@ const Subject = struct {
                 try out.pointers(s, at);
                 if (nested(s, p)) |sub| try self.watch(s, sub, out, depth + 1);
             },
-            .value => |e| if (s.facts.values.get(e)) |v| try watchConstant(s, at, self.t, v, out, 0) else try out.add(s, at),
+            .value => |e| if (s.facts.values.get(e)) |v| try watchConstant(s, at, v, out, 0) else try out.add(s, at),
             .range => try out.add(s, at),
             .tuple => |r| {
                 var fields = try Fields.init(s, self, r);
@@ -295,7 +295,7 @@ const Subject = struct {
             .or_ => |r| for (s.h.list(r)) |alt| try self.watch(s, alt, out, depth + 1),
             .ref => |r| try (try self.through(s, s.t.pat_ty[@backingInt(r.pat)])).watch(s, r.pat, out, depth + 1),
             .path, .tuple_struct, .struct_, .slice => {
-                if (constant(s, p)) |e| return if (s.facts.values.get(e)) |v| watchConstant(s, at, self.t, v, out, 0) else out.add(s, at);
+                if (constant(s, p)) |e| return if (s.facts.values.get(e)) |v| watchConstant(s, at, v, out, 0) else out.add(s, at);
                 const res = s.t.pat_resolution[i];
                 const tested = if (node == .slice) s.ts.tag(self.t) == .slice else res == .variant and
                     if (s.facts.variants.get(.{ .t = self.t, .index = res.variant })) |info| info.tag != null else false;
@@ -371,20 +371,20 @@ const Subject = struct {
 };
 
 /// What `same` tests, for a guard.
-fn watchConstant(s: anytype, p: g.Place, declared: ty.Ty, v: ty.Term, out: *Fakes, depth: usize) anyerror!void {
+fn watchConstant(s: anytype, p: g.Place, v: ty.Term, out: *Fakes, depth: usize) anyerror!void {
     if (depth >= 128) return error.GapPatternDepth;
     try out.add(s, p);
     const k = s.ts.get(v);
     if (k != .ct_tree) return;
-    const t = if (s.ts.tag(declared) != .alias) declared else k.ct_tree.ty;
+    const t = k.ct_tree.ty;
     const parts = s.ts.items(k.ct_tree.fields);
     switch (s.ts.get(t)) {
         // Nothing behind a shared reference can change.
         .ref => {},
-        inline .array, .slice => |x| for (parts, 0..) |item, i|
-            try watchConstant(s, try s.project(p, .{ .constant_index = .{ .offset = @intCast(i), .min_len = @intCast(parts.len), .from_end = false } }), x.elem, item.term(), out, depth + 1),
+        inline .array, .slice => for (parts, 0..) |item, i|
+            try watchConstant(s, try s.project(p, .{ .constant_index = .{ .offset = @intCast(i), .min_len = @intCast(parts.len), .from_end = false } }), item.term(), out, depth + 1),
         .tuple => |x| for (s.ts.items(x.elems), parts, 0..) |elem, item, i|
-            try watchConstant(s, try s.project(p, .{ .field = .{ .index = @intCast(i), .ty = elem.term() } }), elem.term(), item.term(), out, depth + 1),
+            try watchConstant(s, try s.project(p, .{ .field = .{ .index = @intCast(i), .ty = elem.term() } }), item.term(), out, depth + 1),
         .adt => {
             const first = s.facts.variants.get(.{ .t = t, .index = 0 }) orelse return error.GapConstantPatternPart;
             const whole = first.tag == null;
@@ -392,7 +392,7 @@ fn watchConstant(s: anytype, p: g.Place, declared: ty.Ty, v: ty.Term, out: *Fake
             const info = s.facts.variants.get(.{ .t = t, .index = index }) orelse return error.GapConstantPatternPart;
             const down = if (whole) p else try s.project(p, .{ .downcast = index });
             for (s.ts.items(info.elems), parts[@intFromBool(!whole)..], 0..) |elem, item, i|
-                try watchConstant(s, try s.project(down, .{ .field = .{ .index = @intCast(i), .ty = elem.term() } }), elem.term(), item.term(), out, depth + 1);
+                try watchConstant(s, try s.project(down, .{ .field = .{ .index = @intCast(i), .ty = elem.term() } }), item.term(), out, depth + 1);
         },
         else => return error.GapConstantPatternPart,
     }
@@ -412,11 +412,12 @@ fn settle(s: anytype, o: hir.Origin, flag: g.Place, mark: usize, yes: g.Block, n
 }
 
 /// Goes on in the current block when the value at `p` has the parts of `v`.
-fn same(s: anytype, o: hir.Origin, p: g.Place, declared: ty.Ty, v: ty.Term, no: g.Block, depth: usize) anyerror!void {
+fn same(s: anytype, o: hir.Origin, p: g.Place, v: ty.Term, no: g.Block, depth: usize) anyerror!void {
     if (depth >= 128) return error.GapPatternDepth;
     const k = s.ts.get(v);
-    // A field declared as `T::Inner` has the type that its value has.
-    const t = if (s.ts.tag(declared) != .alias) declared else switch (k) {
+    // The value's own type is what `facts` knows its variants by. A field can be declared as
+    // `T::Inner`, or with lifetimes.
+    const t = switch (k) {
         inline .ct_int, .ct_tree => |x| x.ty,
         else => return error.GapConstantPatternPart,
     };
@@ -456,21 +457,21 @@ fn same(s: anytype, o: hir.Origin, p: g.Place, declared: ty.Ty, v: ty.Term, no: 
     if (k != .ct_tree) return error.GapConstantPatternPart;
     const parts = s.ts.items(k.ct_tree.fields);
     switch (s.ts.get(t)) {
-        .ref => |r| try same(s, o, try s.project(p, .deref), r.ty, parts[0].term(), no, depth + 1),
-        inline .array, .slice => |x, tag| {
-            const n = std.math.cast(u32, parts.len) orelse return error.GapConstantPatternPart;
+        .ref => try same(s, o, try s.project(p, .deref), parts[0].term(), no, depth + 1),
+        inline .array, .slice => |_, tag| {
+            const n = @import("std").math.cast(u32, parts.len) orelse return error.GapConstantPatternPart;
             if (tag == .slice) try measure(s, o, p, .eq, n, no);
-            for (parts, 0..) |item, i| try same(s, o, try s.project(p, .{ .constant_index = .{ .offset = @intCast(i), .min_len = n, .from_end = false } }), x.elem, item.term(), no, depth + 1);
+            for (parts, 0..) |item, i| try same(s, o, try s.project(p, .{ .constant_index = .{ .offset = @intCast(i), .min_len = n, .from_end = false } }), item.term(), no, depth + 1);
         },
         .tuple => |x| for (s.ts.items(x.elems), parts, 0..) |elem, item, i|
-            try same(s, o, try s.project(p, .{ .field = .{ .index = @intCast(i), .ty = elem.term() } }), elem.term(), item.term(), no, depth + 1),
+            try same(s, o, try s.project(p, .{ .field = .{ .index = @intCast(i), .ty = elem.term() } }), item.term(), no, depth + 1),
         .adt => {
             const whole = s.facts.variants.contains(.{ .t = t, .index = 0 }) and s.facts.variants.get(.{ .t = t, .index = 0 }).?.tag == null;
             const index: u32 = if (whole) 0 else s.ts.get(parts[0].term()).ct_int.w0;
             const info = s.facts.variants.get(.{ .t = t, .index = index }) orelse return error.GapConstantPatternPart;
             const down = try within(s, o, p, info, index, no);
             for (s.ts.items(info.elems), parts[@intFromBool(!whole)..], 0..) |elem, item, i|
-                try same(s, o, try s.project(down, .{ .field = .{ .index = @intCast(i), .ty = elem.term() } }), elem.term(), item.term(), no, depth + 1);
+                try same(s, o, try s.project(down, .{ .field = .{ .index = @intCast(i), .ty = elem.term() } }), item.term(), no, depth + 1);
         },
         else => return error.GapConstantPatternPart,
     }
@@ -712,35 +713,45 @@ fn declare(s: anytype, p: hir.Pat, depth: usize) anyerror!void {
     }
 }
 
-/// The ways to match `p` that bind from different places. The guard runs for each that matches.
-fn ways(s: anytype, p: hir.Pat) anyerror!usize {
-    if (!binds(s, p)) return 1;
-    const any = s.h.pats[@backingInt(p)] == .or_;
-    var n: usize = @intFromBool(!any);
-    var i: usize = 0;
-    while (part(s, p, i)) |child| : (i += 1) {
-        const k = try ways(s, child);
-        n = if (any) n + k else n * k;
-        if (n > 1024) return error.GapOrPatternGuard;
+/// A guard runs for each way that its pattern can match, in order: one alternative of every `|` that
+/// binds. A `|` inside an alternative that is not taken gives none.
+const Ways = struct {
+    digits: @import("std").ArrayList(struct { at: u32, of: u32 }) = .empty,
+    used: usize = 0,
+    count: usize = 0,
+
+    /// Writes the current way to `s.chosen`. Says whether there is a `|` at all.
+    fn choose(w: *Ways, s: anytype, p: hir.Pat) anyerror!bool {
+        w.used = 0;
+        w.count += 1;
+        if (w.count > 1024) return error.GapOrPatternGuard;
+        try w.walk(s, p, 0);
+        return w.digits.items.len != 0;
     }
-    return n;
-}
-/// Selects way `at` of the `ways` to match `p`.
-fn choose(s: anytype, p: hir.Pat, at: usize) anyerror!void {
-    if (!binds(s, p)) return;
-    var left = at;
-    var i: usize = 0;
-    while (part(s, p, i)) |child| : (i += 1) {
-        const k = try ways(s, child);
-        if (s.h.pats[@backingInt(p)] != .or_) {
-            try choose(s, child, left % k);
-            left /= k;
-        } else if (left < k) {
-            try s.chosen.put(s.a, p, child);
-            return choose(s, child, left);
-        } else left -= k;
+    fn walk(w: *Ways, s: anytype, p: hir.Pat, depth: usize) anyerror!void {
+        if (depth >= 128) return error.GapPatternDepth;
+        const node = s.h.pats[@backingInt(p)];
+        if (node == .or_ and binds(s, p)) {
+            const alts = s.h.list(node.or_);
+            if (w.used == w.digits.items.len) try w.digits.append(s.a, .{ .at = 0, .of = @intCast(alts.len) });
+            const alt = alts[w.digits.items[w.used].at];
+            w.used += 1;
+            try s.chosen.put(s.a, p, alt);
+            return w.walk(s, alt, depth + 1);
+        }
+        var i: usize = 0;
+        while (part(s, p, i)) |child| : (i += 1) try w.walk(s, child, depth + 1);
     }
-}
+    fn next(w: *Ways) bool {
+        while (w.digits.items.len != 0) {
+            const last = &w.digits.items[w.digits.items.len - 1];
+            last.at += 1;
+            if (last.at < last.of) return true;
+            w.digits.items.len -= 1;
+        }
+        return false;
+    }
+};
 
 /// The bits of a literal; null for a named constant and for a float.
 fn literal(s: anytype, t: ty.Ty, e: hir.Expr) !?u128 {
@@ -757,7 +768,7 @@ fn literal(s: anytype, t: ty.Ty, e: hir.Expr) !?u128 {
             .i128 => 128,
             else => return error.GapNonIntegerPattern,
         };
-        return (0 -% v.lit.int.value) & (@as(u128, std.math.maxInt(u128)) >> @intCast(128 - @as(u32, bits)));
+        return (0 -% v.lit.int.value) & (@as(u128, @import("std").math.maxInt(u128)) >> @intCast(128 - @as(u32, bits)));
     }
     if (node == .path or node == .const_block) return null;
     if (node != .lit) return error.GapPatternExpression;
@@ -771,73 +782,69 @@ fn literal(s: anytype, t: ty.Ty, e: hir.Expr) !?u128 {
     };
 }
 
-/// Tests a pattern and its guard, and binds for the arm.
-fn guarded(s: anytype, subject: Subject, p: hir.Pat, guard: hir.Expr, fakes: *const Fakes, next: g.Block) !void {
-    const o = s.h.expr_origins[@backingInt(guard)];
+/// Goes on in the current block, with what `p` binds, when it matches and `guard` holds.
+fn guarded(s: anytype, subject: Subject, p: hir.Pat, guard: hir.Expr, fakes: *Fakes, no: g.Block) anyerror!void {
+    const o = s.h.pat_origins[@backingInt(p)];
+    const go = s.h.expr_origins[@backingInt(guard)];
     const mark = s.active.items.len;
-    const count = try ways(s, p);
-    const body = if (count > 1) try s.block() else null;
-    var bound: []const g.Local = &.{};
-    const again = s.again;
-    defer s.again = again;
-    for (0..count) |way| {
-        if (count > 1) try choose(s, p, way);
+    var ways: Ways = .{};
+    const several = try ways.choose(s, p);
+    const mode: Subject.Mode = .{ .tested = true, .declared = several };
+    const body = try s.block();
+    var own: []const g.Local = &.{};
+    var map: @TypeOf(s.map) = &.{};
+    while (true) {
+        const more = ways.next();
+        const miss = if (more) try s.block() else no;
         const enter = try s.block();
-        const miss = if (way + 1 == count) next else try s.block();
         try subject.decide(s, p, enter, miss, 0);
         s.start(enter);
+        if (map.len != 0) {
+            // What the guard declares, it declares again.
+            @memcpy(s.map, map);
+            for (own) |l| try s.live(l, o);
+        } else if (several) {
+            try declare(s, p, 0);
+            own = try s.a.dupe(g.Local, s.active.items[mark..]);
+            map = try s.a.dupe(?g.Local, s.map);
+        }
         // A failed guard leaves the value whole, so it looks at what a binding will move where it is.
         s.binding = .look;
-        try subject.bind(s, p, .{ .tested = true }, 0);
+        try subject.bind(s, p, mode, 0);
         s.binding = .all;
         const success = try s.block();
         const failure = try s.block();
         const before = s.active.items.len;
-        const extended = s.extended.count() + s.coerced.count();
         try condition(s, guard, success, failure, null, 0);
         // What a `let` in the guard binds and borrows lives on in the arm.
         const kept = try s.a.dupe(g.Local, s.active.items[before..]);
-        s.active.items.len = before;
+        // Each way would leave its own.
+        if (several and kept.len != 0) return error.GapOrPatternGuard;
+        s.active.shrinkRetainingCapacity(before);
         s.start(failure);
-        try s.deaths(mark, o);
-        s.finish(.{ .goto = miss }, o);
+        try s.deaths(mark, go);
+        s.finish(.{ .goto = miss }, go);
         s.start(success);
-        try fakes.release(s, .match_guard, o);
+        try fakes.release(s, .match_guard, go);
         s.binding = .take;
-        try subject.bind(s, p, .{ .tested = true }, 0);
+        try subject.bind(s, p, mode, 0);
         s.binding = .all;
         // They end before the bindings of the pattern.
-        for (kept) |l| try s.activate(l, o);
-        const to = body orelse return;
-        // Each way has temporaries of its own, and only the bindings go on.
-        if (kept.len != 0 or s.extended.count() + s.coerced.count() != extended) return error.GapOrPatternGuard;
-        const mine = try s.a.dupe(g.Local, s.active.items[mark..]);
-        s.active.items.len = mark;
-        if (way == 0) {
-            var names: std.ArrayList(g.Local) = .empty;
-            for (mine) |l| if (named(s, p, l)) try names.append(s.a, l);
-            bound = names.items;
-        }
-        for (mine) |l| if (std.mem.findScalar(g.Local, bound, l) == null) try s.emit(.{ .storage_dead = l }, o);
-        s.finish(.{ .goto = to }, o);
+        for (kept) |l| try s.activate(l, go);
+        s.finish(.{ .goto = body }, o);
+        if (!more) break;
+        s.active.shrinkRetainingCapacity(mark);
         s.start(miss);
-        s.again = true;
+        _ = try ways.choose(s, p);
     }
-    s.start(body.?);
-    for (bound) |l| try s.activate(l, o);
-}
-fn named(s: anytype, p: hir.Pat, l: g.Local) bool {
-    const node = s.h.pats[@backingInt(p)];
-    if (node == .bind and s.map[@backingInt(node.bind.local)] == l) return true;
-    var i: usize = 0;
-    while (part(s, p, i)) |child| : (i += 1) if (named(s, child, l)) return true;
-    return false;
+    s.start(body);
 }
 
 pub fn match(s: anytype, e: hir.Expr, d: g.Place) anyerror!void {
     const i = @backingInt(e);
     const m = s.h.exprs[i].match;
     const o = s.h.expr_origins[i];
+    // What the matched value left lives until the enclosing statement ends, since an arm can lend from it.
     const subject = try Subject.evaluate(s, m.value);
     var fakes: Fakes = .{};
     for (s.h.list(m.arms)) |arm| {
@@ -850,9 +857,7 @@ pub fn match(s: anytype, e: hir.Expr, d: g.Place) anyerror!void {
     for (s.h.list(m.arms)) |arm| {
         const next = try s.block();
         const arm_mark = s.active.items.len;
-        if (arm.guard.unwrap()) |guard|
-            try guarded(s, subject, arm.pat, guard, &fakes, next)
-        else {
+        if (arm.guard.unwrap()) |guard| try guarded(s, subject, arm.pat, guard, &fakes, next) else {
             const enter = try s.block();
             try subject.decide(s, arm.pat, enter, next, 0);
             s.start(enter);

@@ -30,6 +30,7 @@ comptime {
     _ = @import("codegen/aarch64/tests/allocation.zig");
     _ = @import("codegen/aarch64/tests/extensions.zig");
     _ = @import("codegen/aarch64/tests/peephole.zig");
+    _ = @import("codegen/aarch64/vendor.zig");
     _ = @import("codegen/assembler.zig");
     _ = @import("codegen/debug_sidecar_tests.zig");
     _ = @import("codegen/dep_fn_cache.zig");
@@ -81,6 +82,7 @@ comptime {
     _ = @import("ladder/ledger.zig");
     _ = @import("ladder/mod.zig");
     _ = @import("ladder/names.zig");
+    _ = @import("ladder/packages.zig");
     _ = @import("ladder/parts.zig");
     _ = @import("ladder/plan.zig");
     _ = @import("ladder/reject.zig");
@@ -91,6 +93,8 @@ comptime {
     _ = @import("project/commands.zig");
     _ = @import("project/confined.zig");
     _ = @import("project/files.zig");
+    _ = @import("project/host_program.zig");
+    _ = @import("project/shared.zig");
     _ = @import("rust/body/check/calls.zig");
     _ = @import("rust/body/check/coroutine.zig");
     _ = @import("rust/body/check/ops.zig");
@@ -121,10 +125,10 @@ comptime {
     _ = @import("rust/flow/build/format.zig");
     _ = @import("rust/flow/build/quad.zig");
     _ = @import("rust/flow/check/init.zig");
-    _ = @import("rust/flow/drops/coroutine.zig");
     _ = @import("rust/flow/validate.zig");
     _ = @import("rust/host/batch.zig");
     _ = @import("rust/host/bridge.zig");
+    _ = @import("rust/host/cache.zig");
     _ = @import("rust/host/diagnostics.zig");
     _ = @import("rust/host/directives.zig");
     _ = @import("rust/host/environment.zig");
@@ -242,6 +246,7 @@ comptime {
     _ = @import("rust/tests/mono/assembly.zig");
     _ = @import("rust/tests/mono/callable.zig");
     _ = @import("rust/tests/mono/coerce.zig");
+    _ = @import("rust/tests/mono/coroutine.zig");
     _ = @import("rust/tests/mono/dispatch.zig");
     _ = @import("rust/tests/mono/intrinsics.zig");
     _ = @import("rust/tests/mono/vectors.zig");

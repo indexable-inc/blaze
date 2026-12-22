@@ -164,6 +164,10 @@ test "rust.items an associated type is looked up where its parameter or impl dec
         .{ "trait C{type X;} fn f<T:B>() where T::X:A{fn g<T:C>() where T::X:A{}}", null },
         .{ "trait C{type X;} fn f<T:B+C>() where T::X:A{}", "E0221" },
         .{ "trait C{} fn f<T:B>(){fn g<T:C>() where T::X:A{}}", "E0220" },
+        // A macro's `$t:ty` arrives in parentheses.
+        .{ "trait C{type X;} fn f<T>(x:T::X) where (T):C{}", null },
+        .{ "trait C{type X;} trait D where (Self):C{fn f(x:Self::X);}", null },
+        .{ "trait C{type X;} fn f<T,U>(x:T::X) where (U):C{}", "E0220" },
         // `Self` in an impl of a trait.
         .{ "trait C<R>{type X; fn f()->Self::X;} struct N<T>(T); impl<T:B> C<N<T>> for T{type X=u8; fn f()->Self::X{loop{}}}", null },
         .{ "trait C{fn f(x:&u8);} impl<T:B> C for T{fn f(x:&Self::X){}}", "E0220" },

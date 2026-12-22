@@ -425,3 +425,19 @@ test "rust.ext_safe the layout proves plain data and zero bytes" {
     try each(.rust2024, &both);
     try each(.blaze, &both);
 }
+
+test "rust.safety a function that became unsafe in 2024 is called as before by older source" {
+    const src =
+        \\#[rustc_deprecated_safe_2024(audit_that = "x")] unsafe fn late() {} unsafe fn always() {}
+        \\
+    ;
+    const older = [_]Case{
+        .{ src ++ "fn f() { late() }", null },
+        .{ src ++ "fn f() { unsafe { late() } }", null },
+        .{ src ++ "fn f() { always() }", "needs_unsafe" },
+        .{ src ++ "fn f() { let g = late; g() }", null },
+    };
+    try each(.rust2015, &older);
+    try each(.rust2021, &older);
+    try each(.rust2024, &.{.{ src ++ "fn f() { late() }", "needs_unsafe" }});
+}

@@ -6,6 +6,7 @@ const Io = std.Io;
 const S = []const u8;
 const Result = std.process.RunResult;
 const Panic = @import("../package/cfg.zig").Panic;
+const Env = @import("../package/model.zig").Env;
 
 pub const Runner = struct {
     confined: ?*const fn (A, Io, []const S, Io.Timeout) anyerror!Result = null,
@@ -16,7 +17,11 @@ pub const Runner = struct {
     }
 
     fn deadline(io: Io) Io.Timeout {
-        const timeout: Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } };
+        return after(io, 5);
+    }
+
+    fn after(io: Io, seconds: i64) Io.Timeout {
+        const timeout: Io.Timeout = .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(seconds) } };
         return timeout.toDeadline(io);
     }
 
@@ -31,7 +36,7 @@ pub const Runner = struct {
     }
 };
 
-fn match(expected: Result, actual: Result) !void {
+pub fn match(expected: Result, actual: Result) !void {
     if (!std.meta.eql(expected.term, actual.term)) return error.StatusMismatch;
     if (!std.mem.eql(u8, expected.stdout, actual.stdout)) return error.StdoutMismatch;
     if (!samePanics(expected.stderr, actual.stderr)) return error.StderrMismatch;
@@ -67,7 +72,7 @@ pub fn compare(a: A, io: Io, source: S, worker_argv: []const S, image: *const Im
     const src = try std.fs.path.join(tmp, &.{ dir, "entry.rs" });
     const exe = try std.fs.path.join(tmp, &.{ dir, if (@import("builtin").os.tag == .windows) "oracle.exe" else "oracle" });
     try cwd.writeFile(io, .{ .sub_path = src, .data = source });
-    try rustc(tmp, io, panic, &.{ "--edition=2024", "-lSystem", try std.fmt.allocPrint(tmp, "--remap-path-prefix={s}/=", .{dir}), src, "-o", exe });
+    try rustc(tmp, io, panic, &.{ "--edition=2024", "-lSystem", try std.fmt.allocPrint(tmp, "--remap-path-prefix={s}/=", .{dir}), src, "-o", exe }, &.{});
     const oracle = try Runner.fixture(tmp, io, &.{exe});
     if (worker_argv.len != 0) try match(oracle, try Runner.fixture(tmp, io, worker_argv));
     const linked = try std.fs.path.join(tmp, &.{ dir, "linked" });
@@ -90,12 +95,23 @@ pub fn scratchDir(a: A, io: Io) !S {
     return dir;
 }
 
-pub fn rustc(a: A, io: Io, panic: Panic, args: []const S) !void {
+/// `env` is what the source can read, beside this process's own.
+pub fn rustc(a: A, io: Io, panic: Panic, args: []const S, env: []const Env) !void {
     const fixed = [_]S{ "rustc", "+nightly-2026-11-15", switch (panic) {
         .abort => "-Cpanic=abort",
         .unwind => "-Cpanic=unwind",
     }, "-Ccodegen-units=1" };
-    const build = try Runner.fixture(a, io, try std.mem.concat(a, S, &.{ &fixed, args }));
+    var argv: std.ArrayList(S) = .empty;
+    if (env.len != 0) try argv.append(a, "/usr/bin/env");
+    for (env) |v| try argv.append(a, try std.fmt.allocPrint(a, "{s}={s}", .{ v.name, v.value }));
+    try argv.appendSlice(a, &fixed);
+    try argv.appendSlice(a, args);
+    const build = try std.process.run(a, io, .{
+        .argv = argv.items,
+        .timeout = Runner.after(io, 120),
+        .stdout_limit = .limited(1 << 20),
+        .stderr_limit = .limited(1 << 20),
+    });
     if (build.term.success()) return;
     std.log.err("rustc {f}: {s}", .{ build.term, build.stderr });
     return error.OracleCompilationFailed;

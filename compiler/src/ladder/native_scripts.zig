@@ -7,11 +7,9 @@ const std = @import("std");
 const host = @import("../rust/host/mod.zig");
 const environment = @import("../rust/host/environment.zig");
 const graph = @import("../rust/package/mod.zig");
-const cfg = @import("../rust/package/cfg.zig");
 const session = @import("../rust/session.zig");
-const files = @import("../project/files.zig");
+const host_program = @import("../project/host_program.zig");
 const library = @import("../project/library.zig");
-const commands = @import("../project/commands.zig");
 const Replay = @import("../project/scripts.zig").Replay;
 const names = @import("names.zig");
 const pool = @import("../fast/work_pool.zig");
@@ -24,38 +22,6 @@ const A = std.mem.Allocator;
 const path = std.fs.path;
 
 pub const Options = struct { out: S, only: ?S = null, limit: usize = 300, top: usize = 25, jobs: u32 = 2 };
-
-/// The program of script `index`, or null after `w` has the reason. `ready` has the outputs and macros that the
-/// script's own libraries need.
-pub fn compile(a: A, io: Io, lib: *const library.Library, home: S, ready: *const session.Session.Plan, index: usize, stored: S, to: S, workers: ?*pool.WorkPool, w: *Io.Writer) !bool {
-    const units = try a.dupe(Unit, ready.units[0 .. index + 1]);
-    // Cargo builds host crates to unwind. A program of ours does what its target does, and its code must say so too.
-    // Where that is an abort, a script that panics fails as a whole, and nothing takes its output.
-    const does = try std.fmt.allocPrint(a, "panic=\"{t}\"", .{try cfg.panic(commands.checked.triple(), .target)});
-    for (units) |*unit| {
-        const own = try a.dupe(S, unit.cfgs);
-        for (own) |*flag| if (std.mem.startsWith(u8, flag.*, "panic=")) {
-            flag.* = does;
-        };
-        unit.cfgs = own;
-    }
-    var plan = try session.Session.Plan.init(a, units, index);
-    plan.scripts = ready.scripts;
-    plan.macros = ready.macros;
-    var roots: std.ArrayList(S) = .empty;
-    try roots.append(a, stored);
-    for (plan.units, plan.needed) |unit, needed| if (needed) {
-        try roots.append(a, try Dir.cwd().realPathFileAlloc(io, unit.package.dir, a));
-        try roots.appendSlice(a, try host.modules.siblings(a, io, unit));
-    };
-    var front = try lib.program(a);
-    _ = try files.build(&plan, &front, .{ .io = io, .roots = roots.items }, workers);
-    const db = try a.create(session.Database);
-    db.* = try front.queries(if (workers) |p| @intCast(p.threadCount()) else 1);
-    const made = try commands.program(a, io, home, commands.checked, db, plan.built[index].?, workers, w) orelse return false;
-    try made.image.write(a, io, to, made.product.entry, plan.units[index].crate_name);
-    return true;
-}
 
 const Script = struct { name: S, roots: usize = 1, last: usize, says: S = "", ns: u64 = 0, good: bool = false };
 const Cause = struct { text: S, scripts: usize = 0, roots: usize = 0, first: S };
@@ -141,9 +107,9 @@ const Live = struct {
         const out = try path.join(a, &.{ dir, "out" });
         try Dir.cwd().createDirPath(l.io, out);
         const file = try path.join(a, &.{ dir, "program" });
-        var text = Io.Writer.Allocating.init(a);
-        if (!try compile(a, l.io, l.lib, l.o.out, plan, index, l.replay.store.home, file, l.workers, &text.writer)) {
-            try Dir.cwd().writeFile(l.io, .{ .sub_path = try path.join(a, &.{ dir, "refused" }), .data = text.written() });
+        const compiler: host_program.Compiler = .{ .io = l.io, .library = l.lib, .code = l.o.out, .stored = l.replay.store.home, .workers = l.workers };
+        if (try compiler.compile(a, plan.units, index, plan.scripts, plan.macros.?, file)) |why| {
+            try Dir.cwd().writeFile(l.io, .{ .sub_path = try path.join(a, &.{ dir, "refused" }), .data = why });
             return "does not compile";
         }
         const old = plan.scripts[index] orelse return "compiles; the older compiler gave no output to compare";
@@ -208,14 +174,7 @@ const Live = struct {
                 continue;
             }
             const text = try Dir.cwd().readFileAlloc(l.io, try std.fmt.allocPrint(a, "{s}/{s}-{s}/refused", .{ l.o.out, s.name, hex[0..8] }), a, .limited(16 << 20));
-            var lines = std.mem.tokenizeScalar(u8, text, '\n');
-            const head = lines.next() orelse return error.NoReason;
-            var some = false;
-            while (lines.next()) |line| if (line[0] != ' ') {
-                some = true;
-                try l.blame(s, line[(std.mem.findScalar(u8, line, ' ') orelse return error.NoReason) + 1 ..]);
-            };
-            if (!some) try l.blame(s, head[(std.mem.findPos(u8, head, 0, "`: ") orelse return error.NoReason) + 3 ..]);
+            for (try host_program.causes(a, text)) |cause| try l.blame(s, cause.name);
         };
         const scripts = l.scripts.values();
         var tried: usize = 0;

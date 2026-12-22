@@ -142,6 +142,19 @@ pub const Crate = struct {
     const Frame = struct { start: usize, caller: Snapshot };
     pub const Arm = struct { def: Def, at: u32 };
     const Change = struct { revision: usize, def: ?Def };
+
+    /// Has no definition. It stands for a number that a session does not use.
+    pub fn empty(a: A, symbols: *Symbols) !Crate {
+        return .{ .a = a, .scratch = undefined, .work = a, .files = undefined, .options = .{ .symbols = symbols, .file = "", .name = "", .id = @fromBackingInt(0), .read = unread, .edition = .rust2015 }, .symbols = symbols, .table = undefined };
+    }
+    /// The crate's own module. An empty crate has none.
+    pub fn rootModule(c: *const Crate) ?Def {
+        return if (c.rows.len == 0) null else c.table.root;
+    }
+    fn unread(_: A, _: Str) anyerror!Str {
+        return error.NoSource;
+    }
+
     fn borrow(c: *Crate, other: *const Crate) !void {
         if (other.symbols != c.symbols or other.options.id == c.options.id) return error.InvalidDependency;
         const id = @backingInt(other.options.id);

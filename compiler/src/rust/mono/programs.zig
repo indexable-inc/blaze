@@ -2,46 +2,89 @@
 //! with the pinned sources and with rustc and compares every output.
 pub const Program = struct { name: []const u8, body: []const u8 };
 
-/// Programs that call a published crate. Its code is not ours, so both
-/// executables run confined, print what they find and exit with zero. Printing
-/// avoids checked arithmetic, whose panics need the caller's location.
-pub const Packaged = struct { package: []const u8, extern_name: []const u8, body: []const u8 };
-pub const put =
-    \\unsafe extern "C" { fn putchar(c: i32) -> i32; }
-    \\fn digit(n: i32) { let d = n & 15; unsafe { putchar(if d < 10 { 48i32.wrapping_add(d) } else { 87i32.wrapping_add(d) }); } }
-    \\fn put(mut n: i32) { let mut i = 8; while i != 0 { i = i32::wrapping_sub(i, 1); n = n.rotate_left(4); digit(n); } unsafe { putchar(10); } }
-    \\
-;
-pub const packaged = [_]Packaged{
-    .{ .package = "equivalent-1.0.3", .extern_name = "equivalent", .body =
-    \\use equivalent::Equivalent;
-    \\struct Id(u32);
-    \\struct Row { id: u32, size: i32 }
-    \\impl Equivalent<Row> for Id { fn equivalent(&self, row: &Row) -> bool { self.0 == row.id } }
-    \\fn size<Q: ?Sized + Equivalent<Row>>(q: &Q, a: &Row, b: &Row) -> i32 { if q.equivalent(a) { a.size } else if q.equivalent(b) { b.size } else { 0 } }
-    \\fn same<Q: ?Sized + Equivalent<K>, K: ?Sized>(q: &Q, k: &K) -> i32 { q.equivalent(k) as i32 }
-    \\fn run() -> i32 {
-    \\    let (a, b) = (Row { id: 4, size: 10 }, Row { id: 9, size: 254 });
-    \\    put(size(&Id(4), &a, &b));
-    \\    put(size(&Id(9), &a, &b));
-    \\    put(size(&Id(5), &a, &b));
-    \\    put(same(&7, &7)); put(same(&7, &8));
-    \\    put(same("key", "key")); put(same("key", "kez")); put(same("key", "keys"));
-    \\    0
-    \\}
-    },
-    .{ .package = "either-1.15.0", .extern_name = "either", .body =
-    \\use either::Either;
-    \\fn run() -> i32 { let a: Either<i32, u8> = Either::Left(4); let b: Either<i32, u8> = Either::Right(9); put(a.is_left() as i32); put(a.either(|x| x, |y| y as i32 * 2)); put(b.either(|x| x, |y| y as i32 * 2)); put(b.flip().left_or(0) as i32); 0 }
-    },
-};
-
 /// Std is linked, but only what `main` reaches becomes code.
 pub const head = "#![no_main]\n#![feature(specialization, core_intrinsics, extern_types, ptr_metadata, never_type, f16, f128)]\n#![allow(incomplete_features, internal_features)]\n#[unsafe(no_mangle)] pub extern \"C\" fn main(count: i32, _: *const *const u8) -> i32 { run() ^ (count - 1) }\n";
 /// Whole programs as a person writes them, with std's own start.
 pub const whole = [_]Program{
     .{ .name = "hello", .body = "fn main() { println!(\"hello\"); }\n" },
     .{ .name = "panics", .body = "fn check(x: usize) { if x == 1 { panic!(\"stopped at {x}\"); } }\nfn main() { println!(\"before\"); check(std::env::args().count()); println!(\"after\"); }\n" },
+    .{ .name = "guard_let", .body =
+    \\struct Loud(&'static str, u32);
+    \\impl Drop for Loud { fn drop(&mut self) { println!("drop {}", self.0); } }
+    \\impl Loud { fn half(&self) -> Option<Loud> { println!("half {}", self.1); if self.1 % 2 == 0 { Some(Loud("half", self.1 / 2)) } else { None } } }
+    \\fn pick(x: Option<Loud>, y: u32) -> u32 {
+    \\    match x {
+    \\        Some(a) if let Some(h) = a.half() && h.1 > y => { println!("first {} {}", a.1, h.1); h.1 }
+    \\        Some(Loud(name, n)) if let Some(m) = n.checked_sub(y) => { println!("second {name} {m}"); m }
+    \\        Some(b) if b.1 == 1 => 100,
+    \\        None if let Ok(v) = "17".parse::<u32>() && let w @ 1..=40 = v + y => w,
+    \\        _ => 0,
+    \\    }
+    \\}
+    \\fn main() {
+    \\    for (n, y) in [(8, 3), (8, 5), (7, 9), (1, 4)] { println!("= {}", pick(Some(Loud("whole", n)), y)); }
+    \\    println!("= {} {}", pick(None, 5), pick(None, 50));
+    \\}
+    },
+    // What a matched value lends from lives as long as the statement around the match.
+    .{ .name = "match_temporaries", .body =
+    \\struct Loud(&'static str);
+    \\impl Drop for Loud { fn drop(&mut self) { println!("drop {}", self.0); } }
+    \\impl Loud {
+    \\    fn lend(&self) -> Result<&str, u32> { if self.0.len() > 2 { Ok(self.0) } else { Err(3) } }
+    \\    fn part(&self) -> Option<Loud> { Some(Loud("part")) }
+    \\}
+    \\fn note(x: usize, name: &str) -> usize { println!("note {name}"); x }
+    \\fn length(name: &'static str) -> Result<usize, u32> { let n = note(Loud(name).lend()?.len(), "asked"); println!("asked"); Ok(n) }
+    \\fn tail(name: &'static str) -> usize { let _kept = Loud("kept"); match Loud(name).part() { Some(p) if p.0.len() == 4 => p.0.len(), _ => 0 } }
+    \\fn main() {
+    \\    println!("= {:?} {:?}", length("long"), length("no"));
+    \\    let n = note(match Loud("one").lend() { Ok(s) => s, Err(_) => "none" }.len(), "first") + note(match Loud("two").part() { Some(p) => p.0.len(), None => 0 }, "second");
+    \\    println!("= {n} {}", tail("tail"));
+    \\    match Loud("alone").lend() { Ok(s) => println!("arm {s}"), Err(_) => {} }
+    \\    for i in match Loud("range").lend() { Ok(s) => 0..s.len() - 3, Err(_) => 0..1 } { println!("turn {i}"); }
+    \\    if match Loud("test").lend() { Ok(s) => s.len() == 4, Err(_) => false } { println!("then"); }
+    \\}
+    },
+    // One of each kind of operand, which only this processor has.
+    .{ .name = "vendor", .body =
+    \\#[cfg(target_arch = "aarch64")] mod vendor {
+    \\    use core::arch::aarch64::*;
+    \\    fn sum(x: uint8x16_t) -> i32 { let b: [u8; 16] = unsafe { core::mem::transmute(x) }; let mut n = 7i32; for v in b { n = n.wrapping_mul(31).wrapping_add(v as i32); } n }
+    \\    #[target_feature(enable = "neon,aes,sha2,crc")]
+    \\    pub unsafe fn run() { unsafe {
+    \\        let bytes: [u8; 64] = core::array::from_fn(|i| (i * 37 + 11) as u8);
+    \\        let (a, b) = (vld1q_u8(bytes.as_ptr()), vld1q_u8(bytes.as_ptr().add(16)));
+    \\        let (h, w, k) = (vreinterpretq_s16_u8(a), vreinterpretq_u32_u8(b), vreinterpretq_u32_u8(a));
+    \\        let f = vcvtq_f32_s32(vreinterpretq_s32_u8(a));
+    \\        let mut all = [0i32; 16];
+    \\        all[0] = sum(vpmaxq_u8(a, b));
+    \\        all[1] = sum(vaeseq_u8(a, b));
+    \\        all[2] = sum(vreinterpretq_u8_u32(vsha1cq_u32(w, 77, k)));
+    \\        all[3] = sum(vreinterpretq_u8_u32(vsha256hq_u32(w, k, w)));
+    \\        all[4] = sum(vreinterpretq_u8_p128(vmull_p64(0x1234_5678_9abc_def0, 0xfedc_ba98_7654_3211)));
+    \\        all[5] = sum(vqrshrun_high_n_s16::<3>(vqrshrun_n_s16::<5>(h), h));
+    \\        all[6] = sum(vsliq_n_u8::<3>(a, b));
+    \\        all[7] = sum(vqtbx2q_u8(a, uint8x16x2_t(b, a), vshrq_n_u8::<2>(b)));
+    \\        all[8] = __crc32cd(__crc32b(5, 9), 0x0102_0304_0506_0708) as i32;
+    \\        all[9] = (vaddlvq_s8(vreinterpretq_s8_u8(b)) as i32) << 8 ^ vaddlvq_u8(a) as i32;
+    \\        all[10] = vmaxnmvq_f32(f) as i32 ^ vcvtns_s32_f32(-2.5) ^ vcvts_n_s32_f32::<4>(vgetq_lane_f32::<1>(f) / 1e6);
+    \\        all[11] = sum(vreinterpretq_u8_f32(vcvtq_n_f32_u32::<7>(w)));
+    \\        let three = vld3q_u8(bytes.as_ptr());
+    \\        all[12] = sum(three.0) ^ sum(three.1).rotate_left(3) ^ sum(three.2).rotate_left(9);
+    \\        let two = vld2q_lane_u32::<2>(bytes.as_ptr().add(8) as *const u32, uint32x4x2_t(w, k));
+    \\        all[13] = sum(vreinterpretq_u8_u32(two.0)) ^ sum(vreinterpretq_u8_u32(two.1)).rotate_left(5);
+    \\        let mut out = [0u8; 64];
+    \\        vst4q_u8(out.as_mut_ptr(), uint8x16x4_t(a, b, three.0, three.1));
+    \\        vst3q_lane_u8::<9>(out.as_mut_ptr().add(20), uint8x16x3_t(a, b, three.0));
+    \\        all[14] = sum(vld1q_u8(out.as_ptr().add(5))) ^ sum(vld1q_u8(out.as_ptr().add(48))).rotate_left(7);
+    \\        all[15] = sum(vreinterpretq_u8_u16(vqshluq_n_s16::<4>(h)));
+    \\        for x in all { println!("{x}"); }
+    \\    } }
+    \\}
+    \\#[cfg(target_arch = "aarch64")] fn main() { unsafe { vendor::run() } }
+    \\#[cfg(not(target_arch = "aarch64"))] fn main() {}
+    },
 };
 pub const all = [_]Program{
     .{ .name = "object_impls", .body =
@@ -110,6 +153,24 @@ pub const all = [_]Program{
     \\}
     },
     .{ .name = "constant_checks", .body = "const ON: (bool, bool) = (core::intrinsics::overflow_checks(), core::intrinsics::ub_checks()); const HEX: u8 = { let mut n = 0u8; let mut i = 0; while i < 9 { n += i; i += 1; } n }; fn run() -> i32 { ON.0 as i32 + ON.1 as i32 * 2 + HEX as i32 }" },
+    // Loops far past one million statements, and large tables that take no loop at all.
+    .{ .name = "long_constants", .body =
+    \\const fn mix(x: u32) -> u32 { let mut c = x; let mut k = 0; while k < 8 { c = if c & 1 != 0 { c >> 1 ^ 0xEDB88320 } else { c >> 1 }; k += 1; } c }
+    \\static WIDE: [[u32; 256]; 16] = {
+    \\    let mut t = [[0u32; 256]; 16]; let mut i = 0;
+    \\    while i < 256 { t[0][i] = mix(i as u32); i += 1; }
+    \\    let mut j = 1;
+    \\    while j < 16 { let mut i = 0; while i < 256 { let p = t[j - 1][i]; t[j][i] = (p >> 8) ^ t[0][(p & 255) as usize]; i += 1; } j += 1; }
+    \\    t
+    \\};
+    \\static SUM: u64 = { let mut n = 0u64; let mut i = 0u64; while i < 300000 { n = n.wrapping_mul(31).wrapping_add(i ^ (n >> 7)); i += 1; } n };
+    \\static ZERO: [u8; 4 << 20] = [0; 4 << 20];
+    \\static PAIRS: [(u8, u16); 100000] = [(7, 300); 100000];
+    \\fn run() -> i32 {
+    \\    let h = WIDE[15][255] as u64 ^ SUM ^ ZERO[ZERO.len() - 1] as u64 ^ (PAIRS[99999].0 as u64) << 1 ^ PAIRS[50000].1 as u64;
+    \\    ((h ^ h >> 32 ^ h >> 48) & 255) as i32
+    \\}
+    },
     .{ .name = "foreign_types", .body =
     \\unsafe extern "C" { type Opaque; }
     \\#[repr(C)] struct Head { size: i32, rest: Opaque }
