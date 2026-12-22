@@ -471,7 +471,8 @@ fn typeBase(c: anytype, e: Expr, p: *const hir.Path) !Base {
                     if (c.q.kind(d) != .type_alias) try calls.bounds(c, e, d, args);
                     const t = try instantiate(c, d, args);
                     if (c.q.kind(d) == .type_alias and c.ts.tag(t) == .adt) try calls.bounds(c, e, c.ts.field(t, .adt, .def), c.ts.field(t, .adt, .args));
-                    break :blk .{ .ty = t, .raw = try fold.subst(c.ts, try c.q.typeOf(d), raw) };
+                    // `Flags::<T>::f`: a parameter's default, such as `T::Bits`, is behind its variable.
+                    break :blk .{ .ty = try c.table.resolve(t), .raw = try fold.subst(c.ts, try c.q.typeOf(d), raw) };
                 },
                 else => error.PathBaseKind,
             },

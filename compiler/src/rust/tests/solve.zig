@@ -1837,6 +1837,15 @@ test "rust.body a struct literal does not have the unsized type hoped for" {
     try t.end();
 }
 
+test "rust.body the default of an omitted argument chooses the impl of a path" {
+    var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} trait R{type N;} struct F<T,N=<T as R>::N>(T,N); impl<T> F<T,u8>{fn n(v:u8)->u8{0}} impl<T> F<T,u16>{fn n(v:u16)->u16{0}} struct A; impl R for A{type N=u16;}" };
+    t.row("fn f(){let x:u16=F::<A>::n(1u16);}", null);
+    t.row("fn f(){let x:u8=F::<A,u8>::n(1u8);}", null);
+    t.row("fn f(){let x:u8=F::<A>::n(1u8);}", .mismatched_types);
+    t.row("fn f<T:R>(){F::<T>::n(1u8);}", .no_method);
+    try t.end();
+}
+
 test "rust.body a raw pointer cast keeps the metadata of an associated type" {
     var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} trait K{type M:?Z; type N:?Z;} struct W<T:?Z+K>(u8,T::M); struct X<T:?Z+K>(u8,T::N); struct S; impl K for S{type M=[u8]; type N=u8;}" };
     t.row("fn f<T:?Z+K>(p:*mut W<T>)->*mut T::M{p as *mut T::M}", null);
