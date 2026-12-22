@@ -927,6 +927,38 @@ test "rust.flow a closure hands a lifetime that a generic type owes to the body 
         .{ "fn f<K>(k:&K) {go(k,|x| go(x,|y| keep(y)))}" ++ n, 1 },
         .{ "fn f<K:It>(k:&K::O) {go(k,|x| keep(x))} trait It{type O;}" ++ n, 1 },
     });
+    const w = " struct W<T>(T); fn map<X,Y,F:for<'x> FnOnce(&'x mut X)->&'x mut Y>(x:&mut X,f:F)->&mut Y{f(x)}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<T>(x:&mut W<T>)->&mut T {map(x,|y| &mut y.0)}" ++ w, 0 },
+        .{ "fn f<T>(x:&mut W<T>)->&mut T {map(x,g)} fn g<T>(x:&mut W<T>)->&mut T{&mut x.0}" ++ w, 0 },
+        .{ "fn f<T>(x:&mut W<T>)->&'static mut T {map(x,|y| &mut y.0)}" ++ w, 1 },
+        .{ "fn f<'a,R:It>(o:&'a mut u8,r:R)->R::O<'a> {R::O::of(o)} trait It{type S; type O<'a>:Of<&'a mut u8,Self::S>;} trait Of<A,S>:By<S>{fn of(a:A)->Self;} trait By<S>{fn by(s:S)->Self;}" ++ w, 0 },
+        .{ "fn f<'a,R:It>(o:&'a mut u8,s:R::S)->R::O<'a> {R::O::by(s)} trait It{type S; type O<'a>:Of<&'a mut u8,Self::S>;} trait Of<A,S>:By<S>{fn of(a:A)->Self;} trait By<S>{fn by(s:S)->Self;}" ++ w, 0 },
+        .{ "fn f<'a,R,V>(o:&'a mut V,r:R)-><R::S as Re<&'a mut V>>::T where R:Tr<S:Re<&'a mut V>> {if true{return Fr::fr(r.s());} Tr::of(o)} trait Tr:Fr<Self::S>{type O; type S; fn of(o:Self::O)->Self; fn s(self)->Self::S;} trait Fr<S>{fn fr(s:S)->Self;} trait Re<O>{type T:Tr<O=O,S=Self>;}" ++ w, 0 },
+    });
+}
+
+// Every row was run through rustc.
+test "rust.flow an object or fn pointer inside a binder names its lifetimes" {
+    const h = " fn h<T>(_:T){} trait W<'a>{fn g(&self)->&'a i32;}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<I:for<'x> Fn(&'x i32)->&'x (dyn W<'x>+'x)>(i:I) {let v=1; h(i(&v));}" ++ h, 0 },
+        .{ "fn f<I:for<'x> Fn(&'x i32)->&'x (dyn W<'x>+'x)>(i:I) {let t; {let v=1; t=i(&v).g();} h(t);}" ++ h, 597 },
+        .{ "fn f(i:for<'x> fn(&'x i32)->fn(&i32)->&'x i32) {let v=1; let t; {let w=2; t=i(&v)(&w);} h(t);}" ++ h, 0 },
+        .{ "fn f(i:for<'x> fn(&'x i32)->fn(&i32)->&'x i32) {let w=1; let t; {let v=2; t=i(&v)(&w);} h(t);}" ++ h, 597 },
+    });
+}
+
+// Every row was run through rustc.
+test "rust.flow a signature proves what the arguments of its projections need" {
+    const n = " fn need<'a,T:'a>(){} trait Id{type O;} impl<T> Id for T{type O=u8;} trait As<A>{type O;}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a,T>(x:<&'a T as Id>::O) {need::<'a,T>()}" ++ n, 0 },
+        .{ "fn f<'a,T,R:As<&'a T>>(x:R::O) {need::<'a,T>()}" ++ n, 0 },
+        .{ "fn f<'a,T,R:As<&'a T>>(x:R)->R::O {need::<'a,T>(); loop{}}" ++ n, 0 },
+        .{ "fn f<'a,T,R:As<&'a T>>(x:R) {need::<'a,T>()}" ++ n, 1 },
+        .{ "fn f<'a,'b,T,R:As<&'a T>>(x:R::O,y:&'b u8) {need::<'b,T>()}" ++ n, 1 },
+    });
 }
 
 // Every row was run through rustc.

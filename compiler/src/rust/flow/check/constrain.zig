@@ -1050,7 +1050,7 @@ pub fn Constraints(comptime Q: type) type {
                 return;
             }
             if (lang) |item| switch (item) {
-                .@"fn", .fn_mut, .fn_once => if (try s.callable(self, depth + 1)) |sig| return s.pass(items[1].term(), sig),
+                .@"fn", .fn_mut, .fn_once => if (try s.callable(self, .proven, depth + 1)) |sig| return s.pass(items[1].term(), sig),
                 .unsize, .coerce_unsized, .dispatch_from_dyn => if (items.len == 2) return s.unsize(self, items[1].term(), depth + 1),
                 else => {},
             };
@@ -1071,7 +1071,7 @@ pub fn Constraints(comptime Q: type) type {
             if (try s.select(tr, args, depth) != null) return;
             if (lang) |item| if (item == .copy or item == .clone) return s.parts(tr, self, depth + 1);
             // A proof that is no impl can only fix the trait's own arguments.
-            for (items[1..]) |arg| if (!try s.quiet(arg.term())) return s.lose(&.{args});
+            for (items[1..]) |arg| if ((try s.all(arg.term())).len != 0) return s.lose(&.{args});
         }
 
         /// A projection declared `?Sized` can have a size for some lifetimes only.
@@ -1221,7 +1221,7 @@ pub fn Constraints(comptime Q: type) type {
             const tr = s.q.parent(alias.def) orelse return error.MissingProjectionParent;
             const header = try query.front(s.q, s.ts, tr, alias.args);
             const count = s.ts.items(header).len;
-            if (s.q.langOf(tr)) |item| if (item == .fn_once) if (try s.callable(self, 0)) |sig| {
+            if (s.q.langOf(tr)) |item| if (item == .fn_once) if (try s.callable(self, .proven, 0)) |sig| {
                 try s.pass(items[1].term(), sig);
                 return sig.output;
             };
@@ -1249,14 +1249,18 @@ pub fn Constraints(comptime Q: type) type {
 
         // Calls.
 
+        /// A call owes that every type in the signature is well formed. A bound owes nothing about
+        /// the types that name its binder.
+        const Use = enum { called, proven };
         /// How a value of this type is called, with new nodes for its binder.
-        fn callable(s: *S, t: T, depth: usize) anyerror!?Sig {
+        fn callable(s: *S, t: T, use: Use, depth: usize) anyerror!?Sig {
             var hides_all = false;
             const terms = switch (s.ts.get(t)) {
                 .fn_ptr => |v| s.ts.get(try s.open(v.sig, v.regions, .fresh)).sig.tys,
                 .fn_def => |v| blk: {
                     try s.demand(v.def, v.args, depth);
                     const sig = try s.q.signature(v.def);
+                    if (use == .proven) try s.formed(try s.land(try fold.subst(s.ts, s.ts.get(sig.sig).sig.tys, v.args), .unknown), depth);
                     hides_all = sig.is_async;
                     const needs = if (s.paid != null) try outlives.formed(s.ts, s.q, v.def, true) else &.{};
                     if (needs.len == 0) {
@@ -1275,8 +1279,7 @@ pub fn Constraints(comptime Q: type) type {
             };
             const items = s.ts.items(terms);
             const sig: Sig = .{ .inputs = items[0 .. items.len - 1], .output = items[items.len - 1].term() };
-            // The caller owes that every type in the signature is well formed.
-            for (items) |x| try s.formed(x.term(), depth);
+            if (use == .called) for (items) |x| try s.formed(x.term(), depth);
             if (hides_all and s.ts.tag(sig.output) != .alias) try s.lose(&.{ terms, t });
             return sig;
         }
@@ -1304,14 +1307,14 @@ pub fn Constraints(comptime Q: type) type {
                 t = args[0];
                 while (s.ts.get(t) == .ref) t = s.ts.get(t).ref.ty;
                 given = args[1..];
-                const sig = try s.callable(t, 0) orelse return error.GapClosureCall;
+                const sig = try s.callable(t, .called, 0) orelse return error.GapClosureCall;
                 if (given.len == 1 and s.ts.tag(given[0]) == .tuple and (sig.inputs.len != 1 or s.ts.tag(sig.inputs[0].term()) != .tuple)) {
                     try s.pass(given[0], sig);
                     return s.sub(sig.output, into);
                 }
                 return s.apply(sig, given, into);
             }
-            const sig = try s.callable(t, 0) orelse return error.GapRegionCallee;
+            const sig = try s.callable(t, .called, 0) orelse return error.GapRegionCallee;
             try s.apply(sig, given, into);
         }
         fn apply(s: *S, sig: Sig, args: []const T, into: T) !void {
@@ -1546,7 +1549,7 @@ pub fn Constraints(comptime Q: type) type {
                     const to = s.ts.get(into);
                     if (to != .fn_ptr) return s.lose(&.{ from, into });
                     const wanted = s.ts.items(s.ts.get(try s.open(to.fn_ptr.sig, to.fn_ptr.regions, .every)).sig.tys);
-                    const sig = try s.callable(from, 0) orelse return s.lose(&.{ from, into });
+                    const sig = try s.callable(from, .proven, 0) orelse return s.lose(&.{ from, into });
                     if (wanted.len != sig.inputs.len + 1) return s.lose(&.{ from, into });
                     for (sig.inputs, wanted[0..sig.inputs.len]) |x, y| try s.sub(y.term(), x.term());
                     try s.sub(sig.output, wanted[sig.inputs.len].term());
@@ -1891,6 +1894,7 @@ pub fn Constraints(comptime Q: type) type {
                 },
                 .list => |args| for (args) |arg| try s.implied(arg.term(), depth),
                 .tuple => |v| try s.implied(v.elems, depth),
+                .alias => |v| try s.implied(v.args, depth),
                 inline .ptr, .pattern, .via => |v| try s.implied(v.ty, depth),
                 inline .slice, .array => |v| try s.implied(v.elem, depth),
                 else => {},
@@ -1912,6 +1916,9 @@ pub fn Constraints(comptime Q: type) type {
                     const own_params = params.len - @intFromBool(s.coroutine);
                     if (tys.len != own_params + 1) return error.GapRegionSignature;
                     for (tys) |t| try s.implied(t.term(), 0);
+                    // What an argument of a projection needs is known even where its value leaves it out.
+                    if (s.ts.flags(sig.sig).has_alias)
+                        try s.implied(s.ts.get(try fold.open(s.ts, try fold.subst(s.ts, sig.sig, s.generic), s.late)).sig.tys, 0);
                     for (tys[0..own_params], params[0..own_params]) |x, y| try s.equate(x.term(), y);
                     if (s.coroutine) {
                         try s.distinct(params[own_params]);
