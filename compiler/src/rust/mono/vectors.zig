@@ -51,8 +51,8 @@ fn kindOf(ts: ty.Types, t: T) Kind {
 
 /// The one operation native code runs for this call, or null to use the lanes.
 pub fn native(queue: anytype, op: Op, key: T) !?Native {
-    // The evaluator reads the lanes.
-    if (queue.program != null) return null;
+    // The evaluator reads the lanes. Memory is read and written lane by lane everywhere.
+    if (queue.program != null or op == .memory) return null;
     const ts = queue.ts;
     const generics = ts.items(ts.get(key).fn_def.args);
     if (generics.len == 0) return error.InvalidIntrinsic;
@@ -109,7 +109,7 @@ fn select(op: Op, size: u32, width: u32, elem: Kind) ?Native {
         .bitmask => if (size == 16 and width == 1 and elem != .float) .{ .direct = .vmask_u8x16 } else return null,
         // The baseline of x86-64 has no fused instruction.
         .fused => |f| if (f == .exact and elem == .float and width == 8 and @import("builtin").cpu.arch == .aarch64) .fused else return null,
-        .neg, .abs, .round, .sqrt, .cast, .shuffle, .extract, .insert, .select, .fold => return null,
+        .neg, .abs, .round, .sqrt, .cast, .shuffle, .extract, .insert, .select, .memory, .fold => return null,
     };
     return .{ .size = size, .lane = width, .kind = kind };
 }
@@ -267,7 +267,7 @@ fn Lanes(comptime R: type) type {
                 .round => |f| return l.round(f, s, x),
                 .sqrt => return error.GapVectorSqrt,
                 .cast => return l.cast(s.elem, out.elem, x),
-                .shuffle, .splat, .extract, .insert, .select, .bitmask, .fold, .fused => unreachable,
+                .shuffle, .splat, .extract, .insert, .select, .bitmask, .memory, .fold, .fused => unreachable,
             }
         }
 
@@ -292,6 +292,66 @@ fn Lanes(comptime R: type) type {
             return l.bin(T.bool, .ne, sum, try l.lit(s.elem, 0));
         }
 
+        /// Where lane `i` lives in memory if the mask has it, and its copy in `whole` if not. Both pointers lie
+        /// in an array and the mask is the index, so there is no branch and each pointer keeps its allocation.
+        fn target(l: L, s: Shape, whole: g.Place, i: usize, has: V, there: V) !V {
+            const ts = l.r.ts;
+            const t = try ts.make(.{ .ptr = .{ .ty = s.elem, .mutability = .mut } });
+            const here = try l.val(t, .{ .raw_ref = .{ .mutability = .mut, .place = (try l.lane(s, whole, i)).copy } });
+            const first: u32 = @intCast(l.r.operands.items.len);
+            try l.r.operands.appendSlice(l.r.a, &.{ here, there });
+            const both = try l.r.temporary(l.block, try ts.make(.{ .array = .{ .elem = t, .len = try l.r.integer(.prim(.usize), 2) } }), .{ .aggregate = .{ .kind = .{ .array = t }, .fields = .{ .start = first, .len = 2 } } });
+            const at = try l.r.temporary(l.block, .prim(.usize), .{ .use = has });
+            return .{ .copy = try l.r.extend(both, &.{.{ .index = at.local }}) };
+        }
+        fn memory(l: L, op: Op.Memory, args: []const V, place: g.Place) !void {
+            const ts = l.r.ts;
+            const usz: T = .prim(.usize);
+            const masked = op == .masked_load or op == .masked_store;
+            const value = args[if (masked) 2 else 0];
+            const vector = try l.r.typeOf(value);
+            const s = try Shape.of(l.queue, vector);
+            const mask_home = try l.r.home(l.block, args[if (masked) 0 else 2]);
+            const m = try Shape.of(l.queue, try l.r.typeOf(.{ .copy = mask_home }));
+            const kind = kindOf(ts, m.elem);
+            if (m.len != s.len or (kind != .signed and kind != .unsigned)) return error.InvalidVector;
+            const t = try ts.make(.{ .ptr = .{ .ty = s.elem, .mutability = .mut } });
+            // A store may write over its own operands.
+            const whole = try l.r.temporary(l.block, vector, .{ .use = value });
+            const mask_ = try l.r.temporary(l.block, try l.r.typeOf(.{ .copy = mask_home }), .{ .use = .{ .copy = mask_home } });
+            const from = try l.r.home(l.block, args[1]);
+            const from_type = try l.r.typeOf(.{ .copy = from });
+            const pointers: ?Shape = if (masked) null else try Shape.of(l.queue, from_type);
+            const pointer = if (pointers) |p| p.elem else from_type;
+            if (ts.tag(pointer) != .ptr or ts.get(pointer).ptr.ty != s.elem or (pointers != null and pointers.?.len != s.len)) return error.InvalidVector;
+            const start = try l.r.temporary(l.block, from_type, .{ .use = .{ .copy = from } });
+            // The lanes of a masked call may be unaligned, so they move as bytes.
+            const unit = if (masked) try ts.make(.{ .array = .{ .elem = .prim(.u8), .len = try l.r.integer(usz, s.width) } }) else s.elem;
+            const lanes = try l.r.a.alloc(V, s.len);
+            defer l.r.a.free(lanes);
+            for (lanes, 0..) |*out, i| {
+                const has = try l.cast(T.bool, usz, try l.bin(T.bool, .ne, try l.lane(m, mask_, i), try l.lit(m.elem, 0)));
+                const base = if (pointers) |p| try l.lane(p, start, i) else V{ .copy = start };
+                var there = if (pointer == t) base else try l.val(t, .{ .cast = .{ .kind = .ptr_to_ptr, .value = base, .ty = t } });
+                // A lane without its mask bit may lie outside the allocation, so its address is never formed.
+                if (masked) there = try l.val(t, .{ .binary = .{ .op = .offset, .lhs = there, .rhs = try l.bin(usz, .mul, has, try l.lit(usz, i)) } });
+                var chosen = try l.target(s, whole, i, has, there);
+                if (masked) {
+                    const bytes = try ts.make(.{ .ptr = .{ .ty = unit, .mutability = .mut } });
+                    chosen = try l.val(bytes, .{ .cast = .{ .kind = .ptr_to_ptr, .value = chosen, .ty = bytes } });
+                } else chosen = try l.val(t, .{ .use = chosen });
+                const cell = try l.r.extend(chosen.copy, &.{.deref});
+                if (op == .masked_store or op == .scatter) {
+                    const v = try l.lane(s, whole, i);
+                    try l.r.push(l.block, .{ .assign = .{ .place = cell, .value = if (masked) .{ .cast = .{ .kind = .transmute, .value = v, .ty = unit } } else .{ .use = v } } });
+                } else {
+                    const v = try l.val(unit, .{ .use = .{ .copy = cell } });
+                    out.* = if (masked) try l.same(s.elem, v) else v;
+                }
+            }
+            if (op == .masked_load or op == .gather) try l.build(s, place, lanes);
+        }
+
         /// Bit `i` is the sign of lane `i`.
         fn signs(l: L, s: Shape, x: g.Place, t: T) !V {
             const kind = kindOf(l.r.ts, t);
@@ -311,6 +371,7 @@ fn Lanes(comptime R: type) type {
 /// Writes `dest`. The caller ends the block.
 pub fn lower(r: anytype, queue: anytype, block: *g.BlockInfo, op: Op, args: []const g.Operand, place: g.Place, dest: T) !void {
     const l: Lanes(@TypeOf(r)) = .{ .r = r, .queue = queue, .block = block };
+    if (op == .memory) return l.memory(op.memory, args, place);
     const result: ?g.Operand = switch (op) {
         .extract => .{ .copy = try l.numbered(try Shape.of(queue, try r.typeOf(args[0])), try r.home(block, args[0]), args[1]) },
         .fold => |f| try l.fold(f, try Shape.of(queue, try r.typeOf(args[0])), try r.home(block, args[0]), if (args.len == 2) args[1] else null),

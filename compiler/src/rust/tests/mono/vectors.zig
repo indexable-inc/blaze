@@ -181,3 +181,41 @@ test "rust.code vector square roots, fused sums and rounding at the edges" {
     };
     try std.testing.expectEqual(0, failed);
 }
+
+test "rust.code masked and scattered vector memory" {
+    const dispatch = @import("../programs.zig");
+    const prelude =
+        \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {} #[lang="panic_bounds_check"] const fn bounds(i:usize,n:usize)->!{loop{}}
+        \\#[lang="structural_peq"] trait Structural {} impl Structural for Align {}
+        \\impl<T> Duplicable for *const T {} impl<T> Duplicable for *mut T {}
+        \\enum Align{Unaligned=0,Element=1,Vector=2}
+        \\#[rustc_intrinsic] const unsafe fn simd_masked_load<V,U,T,const ALIGN:Align>(mask:V,ptr:U,val:T)->T;
+        \\#[rustc_intrinsic] const unsafe fn simd_masked_store<V,U,T,const ALIGN:Align>(mask:V,ptr:U,val:T);
+        \\#[rustc_intrinsic] const unsafe fn simd_gather<T,U,V>(val:T,ptr:U,mask:V)->T;
+        \\#[rustc_intrinsic] const unsafe fn simd_scatter<T,U,V>(val:T,ptr:U,mask:V);
+        \\#[repr(simd)] struct S<E,const N:usize>([E;N]); impl<E,const N:usize> Duplicable for S<E,N> {}
+        \\
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Each `run` gives 37 when compiled and when evaluated.
+    var failed: usize = 0;
+    for ([_][]const u8{
+        // Only two values are readable: the lanes past them must not be touched.
+        "let a=[20i32,10]; let v=simd_masked_load::<_,_,_,{Align::Element}>(S([-1i32,-1,0,0]),&raw const a as *const i32,S([1i32,2,3,4])); v.0[0]+v.0[1]+v.0[2]+v.0[3]",
+        "let mut a=[1i64,2,3]; simd_masked_store::<_,_,_,{Align::Element}>(S([0i8,-1,-1,0]),&raw mut a as *mut i64,S([9i64,30,6,9])); (a[0]+a[1]+a[2]) as i32",
+        // The value is what the store writes over.
+        "let mut a=S([1i32,30,5,2]); simd_masked_store::<_,_,_,{Align::Vector}>(S([-1i32,-1,-1,0]),&raw mut a as *mut i32,a); let r=a.0; r[0]+r[1]+r[2]+r[3]-1",
+        "let a=30i32; let b=5i32; let v=simd_gather(S([0i32,2,0]),S([&raw const a,&raw const b,&raw const b]),S([-1i32,0,-1])); v.0[0]+v.0[1]+v.0[2]",
+        // The later of two stores to one place stays.
+        "let mut a=0i32; let mut b=7i32; let p=&raw mut a; let q=&raw mut b; simd_scatter(S([1i32,30,2,99]),S([p,p,q,q]),S([-1i32,-1,0,0])); a+b",
+    }) |case| dispatch.expectSource(try std.mem.concat(a, u8, &.{ prelude, "const fn run()->i32{unsafe{", case, "}} const K:i32=run(); fn f()->i32{if K==37 {run()} else {K+1000}} " }), 37) catch |err| {
+        std.debug.print("vector case {t}: {s}\n", .{ err, case });
+        failed += 1;
+    };
+    // One byte past an aligned word.
+    const unaligned = "fn f()->i32{unsafe{let a=[0u64,37<<8]; let p=(&raw const a as usize+9) as *const u32; let v=simd_masked_load::<_,_,_,{Align::Unaligned}>(S([-1i32,0]),p,S([1u32,0])); (v.0[0]+v.0[1]) as i32}}";
+    try dispatch.expectSource(prelude ++ unaligned, 37);
+    try std.testing.expectEqual(0, failed);
+}

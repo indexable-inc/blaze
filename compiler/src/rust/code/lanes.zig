@@ -41,8 +41,11 @@ pub const Op = union(enum) {
     insert,
     select,
     bitmask,
+    memory: Memory,
     fold: Fold,
 
+    /// The masked ones take (mask, pointer, value), the others (value, pointers, mask).
+    pub const Memory = enum { masked_load, masked_store, gather, scatter };
     pub const Round = enum { trunc, floor, ceil, away, even };
     pub const Fold = enum { add, mul, bit_and, bit_or, bit_xor, min, max, add_ordered, mul_ordered, all, any };
 
@@ -51,7 +54,7 @@ pub const Op = union(enum) {
             .bits => |b| b.arity(),
             .neg, .abs, .round, .sqrt, .cast, .splat, .bitmask => 1,
             .binary, .compare, .extract => 2,
-            .shuffle, .insert, .select, .fused => 3,
+            .shuffle, .insert, .select, .fused, .memory => 3,
             .fold => |f| if (f == .add_ordered or f == .mul_ordered) 2 else 1,
         };
     }
