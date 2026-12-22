@@ -2643,10 +2643,12 @@ pub fn Constraints(comptime Q: type) type {
 
         fn walk(s: *S) !void {
             const sizes = s.q.lang(.sized);
-            for (s.locals) |t| {
+            var owed: IdMap(T, void) = .empty;
+            for (s.locals, s.b.locals) |t, l| {
                 try s.sized(t, 0);
-                // Its well-formedness gives the lifetimes that the projections in its fields ask for.
-                if (s.paid != null) if (sizes) |tr| try s.pay(try s.traitGoal(tr, try s.ts.list(&.{.of(.ty, t)})));
+                // Its well-formedness gives the lifetimes that the projections in its fields ask for. What is paid
+                // names no lifetime, so two locals of one type pay the same.
+                if (s.paid != null and !(try owed.getOrPut(s.a, l.ty)).found_existing) if (sizes) |tr| try s.pay(try s.traitGoal(tr, try s.ts.list(&.{.of(.ty, t)})));
             }
             for (s.b.blocks) |block| {
                 const r = block.statements;
