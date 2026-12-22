@@ -289,7 +289,7 @@ pub fn score(db: *@import("../rust/session.zig").Database, keep: A, scratch: A, 
             } else {
                 const mark: ledger.Mark = if (f.step == .code) .of(f.state) else .blocked;
                 // Glue and shims belong to no crate, so they have no path that another run could find.
-                slot.value_ptr.* = if (f.def.crate < db.crates.len) try keys.row(keep, f.def, .code, mark, reason, null) else .{
+                slot.value_ptr.* = if (!f.def.isMade()) try keys.row(keep, f.def, .code, mark, reason, null) else .{
                     .key = std.hash.Wyhash.hash(0, reason),
                     .rung = .code,
                     .mark = mark,
@@ -302,7 +302,7 @@ pub fn score(db: *@import("../rust/session.zig").Database, keep: A, scratch: A, 
         try r.rows.bad.appendSlice(keep, rows.values());
         const ok = r.rows.ok.getPtr(.code);
         try ok.ensureUnusedCapacity(keep, coverage.done.items.len);
-        for (coverage.done.items) |d| if (d.crate < db.crates.len) ok.appendAssumeCapacity(try keys.of(d));
+        for (coverage.done.items) |d| if (!d.isMade()) ok.appendAssumeCapacity(try keys.of(d));
         if (first and r.name_faults != 0) try r.whole(keep, .code, .blocked, "blocked by names");
         if (r.name_faults == 0 and r.resolved != r.total) return error.UnreportedPath;
     }

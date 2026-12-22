@@ -294,4 +294,10 @@ test "rust.package scripts compile for host and query target" {
             }
         } else return error.MissingScriptVariable;
     }
+    // Neither the program of a script nor what it is told depends on the profile of the code that it is for.
+    var released = opts;
+    released.profile = .release;
+    const other = try emit(arena.allocator(), &nodes, released);
+    try std.testing.expectEqualDeep(result[0], other[0]);
+    try std.testing.expect(result[1].cfgs.len > other[1].cfgs.len);
 }

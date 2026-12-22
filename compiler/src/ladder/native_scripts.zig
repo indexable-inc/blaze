@@ -43,7 +43,7 @@ const Live = struct {
     pub fn image(l: *Live, units: []const Unit, index: usize, before: host.Cache.Before) !?host.Image {
         const id = before.keys[index];
         try l.keys.append(l.keep, .{ .unit = index, .id = id });
-        return l.replay.store.image(l.scratch, units, index, id);
+        return l.replay.store.image(l.scratch, units, index, id, before.outputs);
     }
 
     pub fn answers(l: *Live, _: []const Unit, _: usize, asks: [32]u8, _: host.Cache.Before) !?[32]u8 {
@@ -116,7 +116,7 @@ const Live = struct {
         }
         const old = plan.scripts[index] orelse return "compiles; the older compiler gave no output to compare";
         const unit = plan.units[index];
-        const at = try l.replay.store.imageBy(a, plan.units, index, id, .older);
+        const at = try l.replay.store.imageBy(a, plan.units, index, id, plan.scripts, .older);
         const metadata = try a.alloc(?[]const @import("../rust/package/model.zig").Env, index);
         for (metadata, plan.scripts[0..index]) |*m, given| m.* = if (given) |g| try g.metadata(a) else null;
         var runtime = at.runtime;

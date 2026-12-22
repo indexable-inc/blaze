@@ -100,9 +100,8 @@ fn nested(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.Body, t:
         while (up != h.owner) : (depth += 1) up = q.parent(up) orelse return error.GapClosureInfo;
         const record = &t.closures[facts.closures.get(node.closure.def) orelse return error.GapClosureInfo];
         try inner.append(a, .{ .record = record, .ty = t.expr_ty[i], .value = node.closure.body, .expr = i, .depth = depth });
-        if (record.task.len == 0) continue;
         const tys = ts.items(ts.get(record.signature.sig).sig.tys);
-        try inner.append(a, .{ .record = &record.task[0], .ty = tys[tys.len - 1].term(), .value = node.closure.body, .expr = i, .depth = depth, .binds = node.closure.params.len, .params = node.closure.params });
+        for (record.task) |*made| try inner.append(a, .{ .record = made, .ty = try ts.make(.{ .coroutine = .{ .def = made.def, .args = ts.get(tys[tys.len - 1].term()).coroutine.args } }), .value = node.closure.body, .expr = i, .depth = depth, .binds = node.closure.params.len, .params = node.closure.params });
     };
     return inner.items;
 }

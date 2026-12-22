@@ -374,7 +374,7 @@ fn missing(a: A, target: Target, db: *session.Database, root: *const names.Crate
     for (causes.values()) |c| {
         try w.print("{d} {s}\n", .{ c.n, c.reason });
         for (c.defs.keys()) |d| {
-            if (d.crate >= db.crates.len) {
+            if (d.isMade()) {
                 try w.writeAll("    in a function that the compiler makes\n");
                 continue;
             }

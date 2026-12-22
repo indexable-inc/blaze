@@ -322,7 +322,16 @@ pub fn Auto(comptime Q: type) type {
                 if (k != .alias or k.alias.kind != .projection) continue;
                 if (depth == 64) return null;
                 // A bound in scope can be about the projection itself.
-                arg.* = .of(.ty, try s.value(k.alias, depth + 1) orelse if (i == 0) return null else continue);
+                var x = try s.value(k.alias, depth + 1) orelse if (i == 0) return null else continue;
+                // The item can stand for one of another type.
+                for (depth + 1..64) |below| {
+                    const next = s.ts.get(x);
+                    if (next != .alias or next.alias.kind != .projection) break;
+                    const y = try s.value(next.alias, below) orelse break;
+                    if (y == x) break;
+                    x = y;
+                }
+                arg.* = .of(.ty, x);
             }
             return try s.ts.list(args);
         }
