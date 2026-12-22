@@ -115,9 +115,8 @@ const Reveal = struct {
         if (s.q.kind(owner) == .type_alias) {
             for (s.q.opaqueOwners(owner)) |d| _ = try s.checkedBody(d);
         } else switch (s.q.kind(owner)) {
-            // The impl that `Self` selects declares its own.
             .fn_, .assoc_fn => {
-                if (s.q.parent(owner)) |p| if (s.q.kind(p) == .trait) return error.GapTraitOpaque;
+                if (s.q.parent(owner)) |p| if (s.q.kind(p) == .trait) return @import("hidden.zig").find(s, owner, alias.def, try fold.eraseAll(s.ts, alias.args));
                 _ = try s.checkedBody(owner);
             },
             else => return error.GapOpaqueDefinition,
@@ -182,6 +181,8 @@ pub const Queue = struct {
     solve_cache: types.solve.Cache = .{},
     /// For the proof of a body as its source says it.
     proof_cache: types.solve.Cache = .{},
+    /// What each `impl Trait` of a trait's method is. See `hidden.zig`.
+    hidden: IdMap(T, T) = .empty,
     type_names: types.digest.Names = .{},
     records: code.records_api.Table = .empty,
     layout: layouts.Cache(*DB.Worker),
@@ -592,7 +593,7 @@ pub const Queue = struct {
     }
 
     /// The body of `d` as its source says it, with its types.
-    fn checkedBody(self: *Queue, d: Def) anyerror!*const bodies.stored.Checked.Body {
+    pub fn checkedBody(self: *Queue, d: Def) anyerror!*const bodies.stored.Checked.Body {
         const q = self.q;
         const prior = q.faults.items.len;
         const found = bodies.stored.checked(q, d) catch |err| return self.refused(.bodies, if (err == error.Cycle) error.BodyNeedsItself else err);
