@@ -46,11 +46,46 @@ pub fn attempt(c: anytype, s: anytype, at: Expr, target: T, cand: Candidate, dot
     return if (commit) .{ .args = args, .sig = sig } else .{ .args = .no_args, .sig = .err };
 }
 
+// Lookup needs only trait identities. The solver checks the instantiated
+// arguments, including multiple paths through the same supertrait.
+fn boundTraits(c: anytype, env: T, base: T, buf: []u8) ![]const Def {
+    const std = @import("std");
+    var fixed = std.heap.FixedBufferAllocator.init(buf);
+    const a = fixed.allocator();
+    var set: std.AutoArrayHashMapUnmanaged(Def, void) = .empty;
+    const kind = c.ts.get(base);
+    if (kind == .dynamic) {
+        for (c.ts.items(kind.dynamic.preds)) |entry| {
+            const pred = c.ts.get(entry.term());
+            if (pred == .exists_trait) set.put(a, pred.exists_trait.trait, {}) catch return error.MethodBoundLimit;
+        }
+    } else {
+        for (c.ts.items(env)) |entry| {
+            const pred = c.ts.get(entry.term());
+            if (pred != .is_trait or pred.is_trait.polarity != .positive) continue;
+            const args = c.ts.items(pred.is_trait.args);
+            if (args.len == 0 or args[0].term() != base) continue;
+            set.put(a, pred.is_trait.trait, {}) catch return error.MethodBoundLimit;
+        }
+    }
+    if (comptime @hasDecl(@TypeOf(c.q.*), "superPredicates")) {
+        var i: usize = 0;
+        while (i < set.count()) : (i += 1) {
+            for (try c.q.superPredicates(set.keys()[i])) |p| {
+                const pred = c.ts.get(p);
+                if (pred != .is_trait or pred.is_trait.polarity != .positive) continue;
+                set.put(a, pred.is_trait.trait, {}) catch return error.MethodBoundLimit;
+            }
+        }
+    }
+    return set.keys();
+}
+
 pub fn probe(c: anytype, s: anytype, at: Expr, name: ids.Symbol, base: T, receiver: ?T, hidden: *bool) !?Candidate {
     const target = receiver orelse base;
     const kind = c.ts.get(base);
     if (comptime @hasField(@TypeOf(c.q.*), "db")) {
-        if (kind != .param) for (c.q.db.index.failedInherent(name)) |parent| {
+        if (kind != .param and kind != .alias) for (c.q.db.index.failedInherent(name)) |parent| {
             for (c.q.children(parent)) |item| {
                 if (c.q.name(item) != name or !isValue(c.q, item)) continue;
                 if (receiver == null or c.q.kind(item) == .assoc_fn) return error.IncompleteInherentImpl;
@@ -62,24 +97,17 @@ pub fn probe(c: anytype, s: anytype, at: Expr, name: ids.Symbol, base: T, receiv
     const indexed = comptime @hasField(@TypeOf(c.*), "scope") and @hasDecl(@TypeOf(c.q.*), "traitsWithMember");
     const Source = enum { inherent, bound, scope };
     for ([_]Source{ .inherent, .bound, .scope }) |source| {
-        if (source == .inherent and kind == .param) continue;
-        if (source == .bound and kind != .param) continue;
+        if (source == .inherent and (kind == .param or kind == .alias)) continue;
+        if (source == .bound and kind != .param and kind != .dynamic) continue;
+        var buf: [2048]u8 = undefined;
         var chosen: ?Candidate = null;
         const is_trait = source != .inherent;
         const parents: []const Def = switch (source) {
             .inherent => c.q.inherentImpls(.of(c.ts, base)),
             .scope => if (indexed) c.q.traitsWithMember(name) else c.q.traitsInScope(c.b.expr_origins[@backingInt(at)].place),
-            .bound => &.{},
+            .bound => try boundTraits(c, s.env, base, &buf),
         };
-        const env: []const ty.Arg = if (source == .bound) c.ts.items(s.env) else &.{};
-        for (0..parents.len + env.len) |i| {
-            const parent = if (source == .bound) blk: {
-                const pred = c.ts.get(env[i].term());
-                if (pred != .is_trait or pred.is_trait.polarity != .positive) continue;
-                const args = c.ts.items(pred.is_trait.args);
-                if (args.len == 0 or args[0].term() != base) continue;
-                break :blk pred.is_trait.trait;
-            } else parents[i];
+        for (parents) |parent| {
             if (indexed and source == .scope) {
                 if (c.scope == null) {
                     c.scope = .empty;
@@ -408,6 +436,11 @@ test "rust.body method forwarding through fields" {
         .{ "trait A{type X;fn f(self)->Self::X;} fn g<T:A,U:A>(x:T)->U::X{x.f()}", .projection_mismatch },
         .{ "trait A{type X;fn f(self)->Self::X;} fn g<T:A<X=u8>>(x:T)->u8{x.f()}", null },
         .{ "trait A{type X;fn f(self)->Self::X;} fn g<T:A>(x:T){let _=x.f();}", null },
+        .{ "mod m{pub trait B{fn b(self);} pub trait A:B{}} fn g<T:m::A>(x:T){x.b()}", null },
+        .{ "mod m{pub trait B{fn b(self);} pub trait A{}} fn g<T:m::A,U:m::B>(x:T){x.b()}", .no_method },
+        .{ "mod m{pub trait B{fn b(&self);}} fn g(x:&dyn m::B){x.b()}", null },
+        .{ "trait B{fn b(self);} trait A{type X:B;fn f(self)->Self::X;} fn g<T:A>(x:T){x.f().b()}", null },
+        .{ "mod m{pub trait B{fn b(&self);}} fn g(x:&dyn m::B){x.other()}", .no_method },
         .{ qualified ++ "impl m::A for Q {fn f(&self)->u8{self.0.f()}}", null },
         .{ qualified ++ "fn g(x:Q)->u8{x.0.f()}", .no_method },
         .{ "struct P; struct Q(P); trait A{fn f(&self);} impl A for Q{fn f(&self){self.0.f()}}", .no_method },
