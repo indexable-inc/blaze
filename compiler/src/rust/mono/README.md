@@ -22,7 +22,7 @@ excludes worker startup, linking and oracle execution from throughput.
 The native command reuses relocation-free leaf code from the function store.
 Depth counts first demands including the root. Multiple roots can shorten the chain.
 Discovery and checking are serial. SSA emission uses the selected worker pool.
-The tier uses aborting panics and disables arithmetic overflow checks.
+A panic does what `package/cfg.zig` says for the target: it unwinds on Mach-O arm64 and aborts elsewhere. The tier disables arithmetic overflow checks.
 
 Only embedded programs enter the host runner. A directory can select them by exact file
 contents. External tests need a confined Runner. The reduced fixture contains one function

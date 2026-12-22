@@ -128,6 +128,51 @@ pub const all = [_]Program{
     \\    ((h ^ h >> 8 ^ h >> 16) & 255) as i32
     \\}
     },
+    .{ .name = "caught", .body =
+    \\#[repr(C)] struct Raised { class: u64, cleanup: usize, private: [u64; 6], code: i32 }
+    \\unsafe extern "C-unwind" { fn _Unwind_RaiseException(x: *mut Raised) -> i32; }
+    \\unsafe extern "C" { fn putchar(c: i32) -> i32; }
+    \\struct Say(u8);
+    \\impl Drop for Say { fn drop(&mut self) { unsafe { putchar(self.0 as i32); } } }
+    \\fn raise(x: *mut Raised) { unsafe { _Unwind_RaiseException(x); putchar(33); } }
+    \\fn deep(n: u8, x: *mut Raised) -> i32 {
+    \\    let _a = Say(97u8.wrapping_add(n));
+    \\    if n == 4 { raise(x); return 1 }
+    \\    let r = deep(n.wrapping_add(1), x);
+    \\    let _b = Say(65);
+    \\    r ^ unsafe { putchar(66) }
+    \\}
+    \\struct Job { x: *mut Raised, kept: [u64; 9], got: i32 }
+    \\fn attempt(data: *mut u8) { let job = unsafe { &mut *(data as *mut Job) }; job.got = deep(0, job.x); }
+    \\fn caught(data: *mut u8, x: *mut u8) { let job = unsafe { &mut *(data as *mut Job) }; job.got = unsafe { (*(x as *mut Raised)).code }; }
+    \\fn once(seed: u64) -> i32 {
+    \\    let mut x = Raised { class: seed, cleanup: 0, private: [0; 6], code: 42 };
+    \\    let mut job = Job { x: &mut x, kept: [seed; 9], got: 0 };
+    \\    let f = seed as f64 * 0.5;
+    \\    let hit = unsafe { core::intrinsics::catch_unwind(attempt, &mut job as *mut Job as *mut u8, caught) };
+    \\    unsafe { putchar(if hit as i32 == 1 { 67 } else { 45 }); putchar(10); }
+    \\    (job.got ^ job.kept[8] as i32 ^ f as i32) & 127
+    \\}
+    \\fn run() -> i32 { once(8) ^ once(70) << 1 }
+    },
+    .{ .name = "resumed", .body =
+    \\struct Say(u8);
+    \\unsafe extern "C" { fn putchar(c: i32) -> i32; }
+    \\impl Drop for Say { fn drop(&mut self) { unsafe { putchar(self.0 as i32); } } }
+    \\fn run() -> i32 {
+    \\    let r = std::panic::catch_unwind(|| { let _a = Say(97); std::panic::resume_unwind(Box::new(7i32)); });
+    \\    match r { Ok(()) => 1, Err(x) => match x.downcast::<i32>() { Ok(n) => *n, Err(_) => 2 } }
+    \\}
+    },
+    .{ .name = "panicked", .body =
+    \\struct Say(u8);
+    \\unsafe extern "C" { fn putchar(c: i32) -> i32; }
+    \\impl Drop for Say { fn drop(&mut self) { unsafe { putchar(self.0 as i32); } } }
+    \\fn run() -> i32 {
+    \\    let r = std::panic::catch_unwind(|| { let _a = Say(97); let n = std::env::args().count(); panic!("gone {}", n); });
+    \\    match r { Ok(()) => 1, Err(x) => match x.downcast::<String>() { Ok(s) => s.len() as i32, Err(_) => 2 } }
+    \\}
+    },
     .{ .name = "raw_compare", .body =
     \\trait Speak { fn id(&self) -> u8; }
     \\impl Speak for u8 { fn id(&self) -> u8 { *self } }
