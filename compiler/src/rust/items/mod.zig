@@ -134,6 +134,8 @@ pub fn Database(comptime Names: type) type {
                 return q.report(d, .gap, reason);
             }
             pub fn failed(q: *Q, d: Def, err: anyerror) Error {
+                // Its own fault says why already.
+                if (err == error.Reported) return error.Reported;
                 return q.report(d, .of(err), @errorName(err));
             }
             pub fn report(q: *Q, d: Def, state: State, reason: []const u8) Error {
