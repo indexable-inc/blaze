@@ -441,7 +441,10 @@ pub fn Solver(comptime Q: type) type {
             const independent = reads == s.closure_reads;
             // The cache has no room for a debt, so a proof that owes one runs again.
             const indebted = s.table.owed.items.len != snap.owed;
-            // Each cycle below came back to this goal or to one below it, so the answer is the same wherever it is asked.
+            // An answer may be kept only if it needs no goal that is still open above this one. `low` and `turns` name
+            // every goal that something below came back to: `low` where the cycle proved it, `turns` where it did not.
+            // If none is above this goal, then neither a yes nor a no can change with who asks: asked alone, the same
+            // cycles end at the same goals. What was asked on the way is not closed by this, and has its own test here.
             const closed = s.low >= place and s.turns & (bit(place) - 1) == 0;
             if (result.status != .yes) {
                 s.held.shrinkRetainingCapacity(inside);
@@ -467,7 +470,7 @@ pub fn Solver(comptime Q: type) type {
                 }
             }
             s.turns &= ~bit(place);
-            // A goal that stays open may still hold where a coinductive goal that it needs is above it.
+            // Without an answer nothing is kept: a coinductive goal above may still give one.
             if (closed) switch (result.status) {
                 .yes, .no => s.cycles = before,
                 .ambiguous, .overflow => {},
@@ -503,6 +506,7 @@ pub fn Solver(comptime Q: type) type {
             return result;
         }
         fn bit(place: usize) u128 {
+            comptime std.debug.assert(@typeInfo(@FieldType(Self, "stack")).array.len <= @bitSizeOf(@FieldType(Self, "turns")));
             return @as(u128, 1) << @intCast(place);
         }
         /// What was found while the goal at `place` was open says nothing after it.
