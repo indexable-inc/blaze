@@ -1381,3 +1381,18 @@ test "rust.body a shift through a reference has the type of its left side, and a
     object.row("fn f(b:N){let a=any(); let d:&dyn D=&a; same(a,b)}", .unsatisfied_bound);
     try object.end();
 }
+
+test "rust.body a variant behind a written type matches through a reference, and a closure for any lifetime can name one" {
+    var path: Table = .{ .after = " #[lang=\"sized\"] trait Z{} enum H{P,Q,V(u8)} type A=H; impl H{const K:u8=1;}" };
+    path.row("fn f(h:&H)->u8{match h{<H>::P=>1,<A>::Q=>2,_=>3}}", null);
+    path.row("fn f(h:H)->u8{match h{<H>::P=>1,_=>3}}", null);
+    path.row("fn f(h:u8)->u8{match h{<H>::K=>1,_=>3}}", null);
+    path.row("fn f(h:&u8)->u8{match h{<H>::K=>1,_=>3}}", .mismatched_types);
+    path.row("fn f(h:&u8)->u8{match h{<H>::P=>1,_=>3}}", .mismatched_types);
+    path.row("fn f(h:&H)->u8{match h{<H>::V(x)=>1,_=>3}}", true);
+    try path.end();
+    var closure: Table = .{ .after = " #[lang=\"sized\"] trait Z{} #[lang=\"tuple_trait\"] trait Tu{} #[lang=\"fn_once\"] #[rustc_paren_sugar] trait FnOnce<A:Tu>{#[lang=\"fn_once_output\"] type Output;} #[lang=\"fn_mut\"] #[rustc_paren_sugar] trait FnMut<A:Tu>:FnOnce<A>{} #[lang=\"fn\"] #[rustc_paren_sugar] trait Fn<A:Tu>:FnMut<A>{} fn g<'s,F:Fn(&u8,&'s u8)->&'s u8>(f:F){}" };
+    closure.row("fn f<'a>(s:&'a u8){g(|x:&u8,y:&'a u8|->&'a u8{s})}", null);
+    closure.row("fn f<'a>(s:&'a u8){g(|x:&u8,y:&'a u16|->&'a u8{s})}", .unsatisfied_bound);
+    try closure.end();
+}

@@ -373,7 +373,7 @@ pub fn Context(comptime Q: type) type {
                 cl.yield_ty = try c.finish(cl.yield_ty);
                 cl.signature.sig = try c.finish(cl.signature.sig);
                 // What inference or an annotation made different is not what the bound says.
-                const named = try c.table.resolve(cl.signature.bound);
+                const named = try valued(c, try c.table.resolve(cl.signature.bound));
                 cl.signature.bound = if (try @import("../../types/fold.zig").erase(c.ts, named) == c.ts.get(cl.signature.sig).sig.tys) named else .no_args;
                 for (@constCast(cl.captures)) |*cap| {
                     cap.ty = try c.finish(cap.ty);
@@ -384,6 +384,17 @@ pub fn Context(comptime Q: type) type {
             }
             try ops.validate(c);
             try comptime_check.contained(c);
+        }
+        /// A bound can say `&<I as Iterator>::Item`, whose value can name the binder's lifetimes.
+        fn valued(c: *C, bound: T) !T {
+            if (comptime !@hasField(@TypeOf(c.q.*), "db")) return bound;
+            if (!c.ts.flags(bound).has_alias) return bound;
+            var s = types.solve.Solver(Q).init(c.q, &c.table, c.cache, try calls.environment(c));
+            const mark = c.table.owed.items.len;
+            defer c.table.owed.shrinkRetainingCapacity(mark);
+            var out = bound;
+            const answer = s.normalize(&out) catch |err| return if (err == error.EscapingAliasBinder or err == error.UnevaluatedConstant) bound else err;
+            return if (answer.status == .yes) c.table.resolve(out) else bound;
         }
         /// Every object type in a body is one that it writes, or that an item with a check of its own names.
         fn objects(c: *C) !void {
