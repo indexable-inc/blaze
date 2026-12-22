@@ -31,11 +31,7 @@ test "rust.ext_effects instances and witnesses" {
         if (case[1]) |expected| {
             try std.testing.expectError(error.EffectViolation, result);
             try std.testing.expectEqualStrings(expected, out.fault.?);
-        } else result catch |err| {
-            // Effects are settled by then: only this host class can call a foreign function through a pointer.
-            const builtin = @import("builtin");
-            if (err != error.GapForeignTarget or (builtin.os.tag == .macos and builtin.cpu.arch == .aarch64)) return err;
-        };
+        } else try result;
     }
 }
 
