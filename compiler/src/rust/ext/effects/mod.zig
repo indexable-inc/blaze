@@ -21,6 +21,7 @@ const Sink = struct {
                 .rotate_left, .rotate_right, .caller_location => {},
                 .va_arg, .widen_add_pairs, .byte_sign_mask => error.GapIntrinsicAbi,
             },
+            .vector => {},
             .atomic => self.seed(.state),
         };
         const target = self.ids.get(op.constant.ty) orelse return self.unknown();

@@ -13,11 +13,15 @@ const floats = @import("floats.zig");
 const convention = @import("../../ir/ssa/convention.zig");
 
 pub const atomic = @import("atomic.zig");
+const vectors = @import("vectors.zig");
 pub const Op = enum { va_arg, widen_add_pairs, byte_sign_mask, rotate_left, rotate_right, caller_location };
-const Binding = union(enum) { simple: Op, atomic: atomic.Spec };
+pub const Binding = union(enum) { simple: Op, atomic: atomic.Spec, vector: vectors.Op };
 pub const Table = struct {
     entries: IdMap(Ty, Binding) = .empty,
     pub const empty: Table = .{};
+    pub fn bind(self: *Table, a: std.mem.Allocator, t: Ty, binding: Binding) !void {
+        try self.entries.put(a, t, binding);
+    }
     pub fn put(self: *Table, a: std.mem.Allocator, t: Ty, op: Op) !void {
         try self.entries.put(a, t, .{ .simple = op });
     }
@@ -91,6 +95,7 @@ fn rotation(result: Ty, x: Ty, n: Ty) !void {
 
 pub fn emit(c: *C, binding: Binding, dest: Slot, args: []const g.Operand) !void {
     if (binding == .atomic) return atomic.emit(c, binding.atomic, dest, args);
+    if (binding == .vector) return vectors.emit(c, binding.vector, dest, args);
     const op = binding.simple;
     switch (op) {
         .caller_location => {
@@ -118,6 +123,8 @@ pub fn emit(c: *C, binding: Binding, dest: Slot, args: []const g.Operand) !void 
 
 pub fn evaluate(f: *eval.Frame, binding: Binding, dest: eval.Slot, args: []const g.Operand) !void {
     if (binding == .atomic) return atomic.evaluate(f, binding.atomic, dest, args);
+    // A body for the evaluator has its lanes spelled out.
+    if (binding == .vector) return error.InvalidVectorEvaluation;
     const op = binding.simple;
     switch (op) {
         .caller_location => return error.GapCallerLocation,

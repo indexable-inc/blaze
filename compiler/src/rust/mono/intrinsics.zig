@@ -8,9 +8,11 @@ const g = rust.graph;
 const T = rust.ty.Term;
 const Def = rust.ids.Def;
 const bits = @import("bits.zig");
+const vectors = @import("vectors.zig");
 
 pub const Rule = union(enum) {
     bits: bits.Op,
+    vector: vectors.Op,
     binary: g.BinaryOp,
     unchecked: g.BinaryOp,
     checked: g.BinaryOp,
@@ -99,6 +101,52 @@ const rules = std.StaticStringMap(Rule).initComptime(.{
     .{ "const_eval_select", .select_eval },
     .{ "caller_location", .caller_location },
     .{ "compare_bytes", Rule{ .symbol = "memcmp" } },
+    .{ "simd_add", Rule{ .vector = .{ .binary = .add } } },
+    .{ "simd_sub", Rule{ .vector = .{ .binary = .sub } } },
+    .{ "simd_mul", Rule{ .vector = .{ .binary = .mul } } },
+    .{ "simd_div", Rule{ .vector = .{ .binary = .div } } },
+    .{ "simd_rem", Rule{ .vector = .{ .binary = .rem } } },
+    .{ "simd_shl", Rule{ .vector = .{ .binary = .shl } } },
+    .{ "simd_shr", Rule{ .vector = .{ .binary = .shr } } },
+    .{ "simd_and", Rule{ .vector = .{ .binary = .bit_and } } },
+    .{ "simd_or", Rule{ .vector = .{ .binary = .bit_or } } },
+    .{ "simd_xor", Rule{ .vector = .{ .binary = .bit_xor } } },
+    .{ "simd_eq", Rule{ .vector = .{ .compare = .eq } } },
+    .{ "simd_ne", Rule{ .vector = .{ .compare = .ne } } },
+    .{ "simd_lt", Rule{ .vector = .{ .compare = .lt } } },
+    .{ "simd_le", Rule{ .vector = .{ .compare = .le } } },
+    .{ "simd_gt", Rule{ .vector = .{ .compare = .gt } } },
+    .{ "simd_ge", Rule{ .vector = .{ .compare = .ge } } },
+    .{ "simd_bswap", Rule{ .vector = .{ .bits = .swap_bytes } } },
+    .{ "simd_bitreverse", Rule{ .vector = .{ .bits = .reverse_bits } } },
+    .{ "simd_ctlz", Rule{ .vector = .{ .bits = .leading_zeros } } },
+    .{ "simd_cttz", Rule{ .vector = .{ .bits = .trailing_zeros } } },
+    .{ "simd_ctpop", Rule{ .vector = .{ .bits = .count_ones } } },
+    .{ "simd_saturating_add", Rule{ .vector = .{ .bits = .saturating_add } } },
+    .{ "simd_saturating_sub", Rule{ .vector = .{ .bits = .saturating_sub } } },
+    .{ "simd_neg", Rule{ .vector = .neg } },
+    .{ "simd_fabs", Rule{ .vector = .abs } },
+    .{ "simd_cast", Rule{ .vector = .cast } },
+    .{ "simd_as", Rule{ .vector = .cast } },
+    .{ "simd_shuffle", Rule{ .vector = .shuffle } },
+    .{ "simd_splat", Rule{ .vector = .splat } },
+    .{ "simd_extract", Rule{ .vector = .extract } },
+    .{ "simd_extract_dyn", Rule{ .vector = .extract } },
+    .{ "simd_insert", Rule{ .vector = .insert } },
+    .{ "simd_insert_dyn", Rule{ .vector = .insert } },
+    .{ "simd_select", Rule{ .vector = .select } },
+    .{ "simd_bitmask", Rule{ .vector = .bitmask } },
+    .{ "simd_reduce_add_ordered", Rule{ .vector = .{ .fold = .add_ordered } } },
+    .{ "simd_reduce_mul_ordered", Rule{ .vector = .{ .fold = .mul_ordered } } },
+    .{ "simd_reduce_add_unordered", Rule{ .vector = .{ .fold = .add } } },
+    .{ "simd_reduce_mul_unordered", Rule{ .vector = .{ .fold = .mul } } },
+    .{ "simd_reduce_and", Rule{ .vector = .{ .fold = .bit_and } } },
+    .{ "simd_reduce_or", Rule{ .vector = .{ .fold = .bit_or } } },
+    .{ "simd_reduce_xor", Rule{ .vector = .{ .fold = .bit_xor } } },
+    .{ "simd_reduce_min", Rule{ .vector = .{ .fold = .min } } },
+    .{ "simd_reduce_max", Rule{ .vector = .{ .fold = .max } } },
+    .{ "simd_reduce_all", Rule{ .vector = .{ .fold = .all } } },
+    .{ "simd_reduce_any", Rule{ .vector = .{ .fold = .any } } },
 });
 
 /// Null means an ordinary function, including an intrinsic whose library body is its definition.
@@ -110,10 +158,12 @@ pub fn find(q: anytype, d: Def) !?Rule {
 }
 
 /// The back end's own operation for this item, if a rewrite does not cover it.
-pub fn machine(ts: rust.ty.Types, rule: Rule, key: T) !?@import("../code/intrinsics.zig").Op {
-    if (rule == .caller_location) return .caller_location;
+pub fn machine(queue: anytype, rule: Rule, key: T) !?@import("../code/intrinsics.zig").Binding {
+    const ts = queue.ts;
+    if (rule == .caller_location) return .{ .simple = .caller_location };
+    if (rule == .vector) return if (try vectors.native(queue, rule.vector, key)) |op| .{ .vector = op } else null;
     if (rule != .bits or !try bits.wideRotation(ts, rule.bits, ts.items(ts.get(key).fn_def.args)[0].term())) return null;
-    return if (rule.bits == .rotate_left) .rotate_left else .rotate_right;
+    return .{ .simple = if (rule.bits == .rotate_left) .rotate_left else .rotate_right };
 }
 
 fn constant(ts: rust.ty.Types, t: T, n: u128) !T {
@@ -155,7 +205,7 @@ pub const Rewrite = struct {
         };
     }
 
-    fn typeOf(r: *Rewrite, op: g.Operand) !T {
+    pub fn typeOf(r: *Rewrite, op: g.Operand) !T {
         const p = switch (op) {
             .constant => |k| return k.ty,
             .copy, .move => |p| p,
@@ -180,7 +230,7 @@ pub const Rewrite = struct {
         return t;
     }
 
-    fn extend(r: *Rewrite, p: g.Place, steps: []const g.Projection) !g.Place {
+    pub fn extend(r: *Rewrite, p: g.Place, steps: []const g.Projection) !g.Place {
         const at: u32 = @intCast(r.projections.items.len);
         try r.projections.ensureUnusedCapacity(r.a, p.path.len + steps.len);
         r.projections.appendSliceAssumeCapacity(r.projections.items[p.path.start..][0..p.path.len]);
@@ -189,7 +239,7 @@ pub const Rewrite = struct {
     }
 
     /// The operand's own place, or a new local that holds a constant.
-    fn home(r: *Rewrite, block: *g.BlockInfo, op: g.Operand) !g.Place {
+    pub fn home(r: *Rewrite, block: *g.BlockInfo, op: g.Operand) !g.Place {
         if (op != .constant) return if (op == .copy) op.copy else op.move;
         return r.temporary(block, op.constant.ty, .{ .use = op });
     }
@@ -205,7 +255,7 @@ pub const Rewrite = struct {
         return constant(r.ts, t, n);
     }
 
-    fn push(r: *Rewrite, block: *g.BlockInfo, st: g.Statement) !void {
+    pub fn push(r: *Rewrite, block: *g.BlockInfo, st: g.Statement) !void {
         const old = block.statements;
         if (old.start + old.len != r.statements.items.len) {
             const at: u32 = @intCast(r.statements.items.len);
@@ -239,7 +289,7 @@ pub const Rewrite = struct {
         const dest = try r.placeType(c.dest);
         const arity: usize = switch (rule) {
             .unreachable_, .abort, .select_eval, .symbol, .caller_location => return error.InvalidIntrinsic,
-            .bits => |op| op.arity(),
+            inline .bits, .vector => |op| op.arity(),
             .fact, .check, .inhabited => 0,
             .skip => args.len,
             .read, .transmute, .use, .value_fact, .discriminant, .metadata, .assume => 1,
@@ -249,6 +299,10 @@ pub const Rewrite = struct {
         if (args.len != arity) return error.CallArity;
         const value: ?g.Rvalue = switch (rule) {
             .unreachable_, .abort, .select_eval, .symbol, .caller_location => unreachable,
+            .vector => |op| {
+                try vectors.lower(r, queue, block, op, args, c.dest, dest);
+                return r.jump(block, c);
+            },
             .bits => |op| try bits.lower(r, block, op, args, generics[0].term(), dest),
             .binary => |op| .{ .binary = .{ .op = op, .lhs = args[0], .rhs = args[1] } },
             .unchecked => |op| .{ .unchecked = .{ .op = op, .lhs = args[0], .rhs = args[1] } },
