@@ -205,11 +205,13 @@ test "rust.items inline constants keep their syntactic expectation after expansi
             return
             \\macro_rules! check { () => { 1 } }
             \\struct Wrapper<const N:usize>([u8; N]);
+            \\fn custom<T,const B:bool>() {}
             \\fn f() {
             \\    const { check!(); };
             \\    if const { true } {}
             \\    let _ = [0; const { 2 }];
             \\    let _ = const { 3 };
+            \\custom::<_,{true}>();
             \\    let _ = const { 3 as u32 };
             \\    let _ = const { Wrapper([1, 2, 3]) };
             \\}
@@ -227,7 +229,7 @@ test "rust.items inline constants keep their syntactic expectation after expansi
     try t.expectEqual(0, cr.faults().len);
     var db = try items.Database(front.Crate).init(a, symbols, global, &.{&cr}, &.{cr.rows.len}, 1);
     var q = db.worker(a, 0);
-    const expected = [_]?ty.Term{ .unit, .bool, .usize, null, .prim(.u32) };
+    const expected = [_]?ty.Term{ .unit, .bool, .usize, null, .bool, .prim(.u32) };
     var count: usize = 0;
     for (db.definitions) |d| {
         if (q.kind(d) != .anon_const or q.kind(q.row(d).parent) != .fn_) continue;

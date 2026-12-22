@@ -205,6 +205,7 @@ const Walk = struct {
         if (w.phase == .input and (p.qself != .none or r.unresolved != 0)) w.phase = .projection;
         try w.visit(p.qself);
         try w.many(p.segments);
+        if (r.res == .def and r.unresolved < segments.len) d.constArguments(w.c, w.at, segments[segments.len - 1 - r.unresolved], r.res.def);
     }
     fn bind(w: *Walk, p: @FieldType(tree.Node, "pat_bind")) anyerror!void {
         const k = w.key(p.name, .local);
@@ -285,25 +286,8 @@ const Walk = struct {
         }
     }
 
-    // A single identifier parses as a type even when it denotes a const parameter.
     fn argument(w: *Walk, n: Index) anyerror!void {
-        const t = w.ast();
-        if (n == .none or t.tag(n) != .ty_path) return w.visit(n);
-        const i = t.as(.ty_path, n).path;
-        if (i == .none or t.tag(i) != .path) return w.visit(n);
-        const p = t.as(.path, i);
-        if (p.qself == .none and p.global == .no and p.segments.len == 1) {
-            const seg = t.list(p.segments)[0];
-            const name = w.c.symbol(w.at, t.token(seg));
-            if (w.c.candidate(w.owner, name, .types) == null) {
-                if (w.c.candidate(w.owner, name, .values)) |v| {
-                    if (v == .def) {
-                        const kind = w.c.row(v.def).kind;
-                        if (kind == .param_const or kind == .const_ or kind == .assoc_const) return w.path(i, .values);
-                    }
-                }
-            }
-        }
+        if (d.constPath(w.c, w.owner, .{ .buffer = w.at.buffer, .node = n })) |i| return w.path(i, .values);
         try w.visit(n);
     }
     fn enabled(w: *Walk, p: Place, l: tree.List) !bool {
