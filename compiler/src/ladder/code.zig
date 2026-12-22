@@ -137,8 +137,8 @@ pub fn run(a: A, io: Io, roots: []const S, opts: ladder.Options, w: *Io.Writer) 
         // The fixtures above have a core of their own, without a panic runtime.
         const panic = try library_cfg.panic();
         const lib = try library.Library.load(a, a, io, pool);
-        for ([_]programs.Program{.{ .name = "hello", .body = programs.hello }} ++ programs.all, 0..) |p, i| {
-            const source = if (i == 0) p.body else try std.mem.concat(a, u8, &.{ programs.head, p.body, "\n" });
+        for (programs.whole ++ programs.all, 0..) |p, i| {
+            const source = if (i < programs.whole.len) p.body else try std.mem.concat(a, u8, &.{ programs.head, p.body, "\n" });
             const start = now();
             // One refused program says nothing about the next, so go on and fail at the end.
             const made = try onLibrary(a, io, &lib, source, pool, w) orelse {
@@ -316,9 +316,6 @@ test "rust.mono code rung scores shared demands once in a package" {
     const root = try tmp.dir.realPathFileAlloc(t.io, ".", a);
     var out = std.Io.Writer.Allocating.init(a);
     errdefer std.debug.print("{s}", .{out.written()});
-    // The rung emits for this host only, and refuses the others by name.
-    if (@import("builtin").os.tag != .macos or @import("builtin").cpu.arch != .aarch64)
-        return t.expectError(error.GapNativeTarget, @import("mod.zig").command(a, t.io, &.{ root, "--rung=code", "--jobs=1" }, &out.writer));
     try t.expectEqual(0, try @import("mod.zig").command(a, t.io, &.{ root, "--rung=code", "--jobs=1" }, &out.writer));
     try t.expect(std.mem.indexOf(u8, out.written(), "3 instances") != null);
     try tmp.dir.writeFile(t.io, .{ .sub_path = "root.rs", .data =

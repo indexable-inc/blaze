@@ -118,10 +118,12 @@ comptime {
     _ = @import("rust/flow/drops/coroutine.zig");
     _ = @import("rust/flow/drops/glue.zig");
     _ = @import("rust/flow/validate.zig");
+    _ = @import("rust/host/batch.zig");
     _ = @import("rust/host/bridge.zig");
     _ = @import("rust/host/diagnostics.zig");
     _ = @import("rust/host/directives.zig");
     _ = @import("rust/host/environment.zig");
+    _ = @import("rust/host/expander.zig");
     _ = @import("rust/host/expansion.zig");
     _ = @import("rust/host/groups.zig");
     _ = @import("rust/host/images.zig");
@@ -166,6 +168,7 @@ comptime {
     _ = @import("rust/names/late.zig");
     _ = @import("rust/names/match.zig");
     _ = @import("rust/names/modules.zig");
+    _ = @import("rust/names/proc.zig");
     _ = @import("rust/names/transcribe.zig");
     _ = @import("rust/names/tt.zig");
     _ = @import("rust/package/build_inputs.zig");
