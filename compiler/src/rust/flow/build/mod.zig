@@ -536,7 +536,11 @@ const Builder = struct {
             },
             .struct_ => return error.GapStruct,
             .let_ => return error.GapLetChain,
-            .repeat => return error.GapRepeat,
+            .repeat => |v| {
+                const array = s.ts.get(t);
+                if (array != .array or !try s.copyable(array.array.elem, 0)) return error.GapNonCopyRepeat;
+                try s.assign(d, .{ .repeat = .{ .value = try s.operand(v.value), .len = array.array.len } }, o);
+            },
             .assign_pat => return error.GapAssignmentPattern,
             .become_ => return error.GapTailCall,
             .asm_ => return error.GapAssembly,

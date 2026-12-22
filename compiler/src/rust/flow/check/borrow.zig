@@ -239,7 +239,14 @@ const Analysis = struct {
                 .ptr_to_ptr, .fn_ptr_to_ptr, .expose_address, .with_exposed_provenance, .reify_fn, .unsafe_fn, .closure_fn, .int_to_float, .int_to_int, .float_to_float, .float_to_int => try s.operand(v.value),
             },
             .raw_ref => |v| try s.place(v.place, .read),
-            .repeat, .thread_local => return error.IndirectLoan,
+            .repeat => |r| {
+                switch (r.value) {
+                    .copy, .move => |p| s.locals[@backingInt(p.local)].stored = true,
+                    .constant => {},
+                }
+                try s.operand(r.value);
+            },
+            .thread_local => return error.IndirectLoan,
         }
         try s.place(dest, .write);
     }

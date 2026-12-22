@@ -43,7 +43,9 @@ and annotated bindings against signature and predicate bounds. Higher-ranked
 closure requirements and opaque member constraints remain open.
 
 Tuple drop flags guard individual leaves. Glue expands supported destructors
-and fields on normal and unwind paths. Variant-specific glue remains open.
+and fields on normal and unwind paths. Enums with consecutive implicit
+discriminants switch to the active fields. Array loops share the next index
+with their unwind path. Explicit discriminants and owned pointees remain open.
 `coroutine.pair` makes resume and cancellation graphs from checked yields.
 Source-level coroutine support requires typed bodies from the body checker.
 Structural validation checks references, ranges, phase and cleanup invariants.

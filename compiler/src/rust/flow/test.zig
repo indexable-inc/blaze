@@ -7,7 +7,7 @@ const ty = @import("../types/ty.zig");
 const flow = @import("mod.zig");
 const eval = @import("../code/eval.zig").eval;
 const A = std.mem.Allocator;
-const Case = enum { add, branch, binding, uninitialized, immutable, moved, conflict, nll, destructors, speed };
+const Case = enum { add, branch, binding, uninitialized, immutable, moved, conflict, nll, destructors, repeated, speed };
 const Body = struct { h: hir.Body, types: typed.Typed };
 
 fn origin(i: usize) hir.Origin {
@@ -101,6 +101,12 @@ const Fixture = struct {
                 _ = try f.bind(nominal, false, true, null);
                 _ = try f.bind(nominal, false, true, null);
                 return f.expr(.i32, .{ .binary = .{ .op = .add, .lhs = try f.literal(1), .rhs = try f.literal(2) } });
+            },
+            .repeated => {
+                const len = try ts.make(.{ .ct_int = .{ .ty = .usize, .w0 = @intCast(count), .w1 = 0, .w2 = 0, .w3 = 0 } });
+                const array = try ts.make(.{ .array = .{ .elem = .i32, .len = len } });
+                _ = try f.bind(array, false, false, try f.expr(array, .{ .repeat = .{ .value = try f.literal(7), .len = .fromRaw(1) } }));
+                return f.literal(1);
             },
             .speed => {
                 const x = try f.bind(.i32, true, false, try f.literal(4));
@@ -364,5 +370,23 @@ test "rust.flow closure environment and captured loan lifetime" {
             try t.expectEqual(checked.closures[0].def, children.items[0].owner);
             try t.expectEqual(.lowered, children.items[0].phase);
         }
+    }
+}
+
+test "rust.flow copy repeats keep the typed length without expanding operands" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ts = try types(a);
+    for ([_]usize{ 0, 1, 100000 }) |count| {
+        const b = try fixture(a, ts, .repeated, count);
+        const out = try flow.run(a, ts, &b.h, &b.types, .i32, .rust2024, true);
+        try t.expect(out == .body);
+        try t.expectEqual(0, out.body.operands.len);
+        for (out.body.statements) |st| {
+            if (st != .assign or st.assign.value != .repeat) continue;
+            try t.expectEqual(count, ts.get(st.assign.value.repeat.len).ct_int.w0);
+            break;
+        } else return error.MissingRepeat;
     }
 }
