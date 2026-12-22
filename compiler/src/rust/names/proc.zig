@@ -561,7 +561,6 @@ test "rust.names procedural macros run in batches, and see their input after cfg
         .{ "mod n { pub use ::m::derive; } mod k { use super::n::derive; #[derive(B!)] #[m::wrap] pub struct A; }", 2, &.{ "B ! => # [ m :: wrap ] pub struct A ;", "=> pub struct A ;" }, &.{} },
         .{ "mod n { pub use ::m::derive; } use n::*; mod k { use super::*; #[derive(B!)] struct A; }", 1, &.{"B ! => struct A ;"}, &.{} },
         .{ "use m::*; #[derive(B!)] struct A; mod k { #[derive(::m::Show)] struct A; }", 2, &.{ "B ! => struct A ;", "struct A ;" }, &.{} },
-        // `macro_use` binds it also in the modules before the `extern crate`.
         .{ "mod k { #[derive(B!)] struct A; } #[macro_use] extern crate m;", 1, &.{"B ! => struct A ;"}, &.{} },
         .{ "mod k { #[derive(::m::Show)] struct A; } extern crate m;", 1, &.{"struct A ;"}, &.{} },
         // A helper of a derive before it comes before a macro in scope, but not behind it.

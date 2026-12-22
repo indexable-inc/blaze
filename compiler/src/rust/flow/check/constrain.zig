@@ -90,6 +90,8 @@ const Row = struct { pred: T, def: Def, erased: T };
 const Sig = struct { inputs: []const Arg, output: T, awaited: ?T = null };
 const Part = struct { t: T, variant: u32, index: u32 };
 const Demand = struct { def: Def, args: T, thorough: u32 };
+/// `thorough` asks more of the same goal.
+const Goal = struct { pred: T, thorough: u32 };
 const Position = struct { node: Node, way: Way };
 /// A region of the value behind an opaque type. It has to be one of the lifetimes that
 /// the type captures, or `'static`: the caller sees no others.
@@ -161,7 +163,7 @@ pub fn Constraints(comptime Q: type) type {
         sources: IdMap(T, []const Row) = .empty,
         meanings: IdMap(T, T) = .empty,
         lasting: IdMap(T, []const T) = .empty,
-        goals: IdMap(T, void) = .empty,
+        goals: IdMap(Goal, void) = .empty,
         /// What `demand` has proved. A call names its function twice: as an operand, and for its signature.
         demanded: IdMap(Demand, void) = .empty,
         sealed: bool = false,
@@ -1419,15 +1421,10 @@ pub fn Constraints(comptime Q: type) type {
 
         fn prove(s: *S, pred: T, depth: usize) anyerror!void {
             if (s.outlives_only and !outlives.is(s.ts, pred)) return;
-            if ((try s.goals.getOrPut(s.a, pred)).found_existing) return;
+            if ((try s.goals.getOrPut(s.a, .{ .pred = pred, .thorough = @intFromBool(s.thorough) })).found_existing) return;
             try s.pay(pred);
             const f = s.ts.flags(pred);
             if (!s.thorough and !f.has_infer and !f.has_param and !f.has_region and try s.quiet(pred)) return;
-            // `T: Sized` is owed for each type parameter. Below, the goal would be made again with nodes, to end the same.
-            if (!s.thorough and !f.has_alias and !f.has_unevaluated and s.ts.tag(pred) == .is_trait) {
-                const p = s.ts.get(pred).is_trait;
-                if (p.regions == 0 and outlives.indifferent(s.q.langOf(p.trait))) return;
-            }
             try s.spend();
             const goal = try s.instantiate(pred, .every);
             switch (s.ts.get(goal)) {

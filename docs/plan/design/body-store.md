@@ -77,8 +77,10 @@ lie in one file for each crate, in `~/.blaze/store/bodies-1`:
   other found is made again. A build that made bodies which the file lacks writes it again with both.
 - The header has the key and a sum over the tables, and each body a sum of its own, checked when it is looked up. What
   does not match counts as absent, and the next writer writes the file whole.
-- A program on a layer that others share (`db.common`) cannot open the store: its graphs of dependencies may be
-  unproved.
+- A program on a layer that others share (`db.common`) uses the files like any other. The layer holds terms and
+  lowered instances, which are copies. Bodies and graphs stay with the program, so none outlives its mapping.
+- A plan has one unit where scripts or macros and the program compile a package the same. Two units with one key would
+  leave the crate and all that depend on it without a file.
 - Faults, refusals and bodies that name a function which the compiler made are not stored.
 - After a build wrote files, `prune` deletes those that were not mapped for longest, until at most 8 GiB are left and
   the disk has 10 GiB free. Mapping a file that is older than a day marks it used. What a killed writer left goes

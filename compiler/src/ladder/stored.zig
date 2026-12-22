@@ -30,6 +30,8 @@ pub const Store = struct {
     lock: Io.Mutex = .init,
     same: usize = 0,
     differs: usize = 0,
+    /// Ended before any function was made, so equal runs say nothing.
+    empty: usize = 0,
     sums: [3]u64 = @splat(0),
 
     pub fn init(a: A, io: Io, dir: S, library: []const *const rust.names.Crate, budget: *Budget, w: *Io.Writer) !Store {
@@ -43,9 +45,9 @@ pub const Store = struct {
     }
 
     pub fn end(s: *Store) !u8 {
-        try s.w.print("stored: {d} crates have the same code, {d} differ; {d:.1} G instructions from nothing, {d:.1} with the files of other crates, {d:.1} with all\n", .{ s.same, s.differs, giga(s.sums[0]), giga(s.sums[1]), giga(s.sums[2]) });
+        try s.w.print("stored: {d} crates have the same code, {d} differ, {d} ended with nothing to compare; {d:.1} G instructions from nothing, {d:.1} with the files of other crates, {d:.1} with all\n", .{ s.same, s.differs, s.empty, giga(s.sums[0]), giga(s.sums[1]), giga(s.sums[2]) });
         try s.w.flush();
-        return @intFromBool(s.differs != 0);
+        return @intFromBool(s.differs != 0 or s.empty != 0);
     }
 };
 
@@ -85,8 +87,11 @@ fn machineCode(a: A, f: *const ssa.Function) A.Error!u64 {
 }
 
 pub fn compare(s: *Store, a: A, backing: A, p: *Package, name: S, first: usize, root: *const rust.names.Crate, target: S, team: Team) !void {
-    // Records of instances would stand for the bodies.
-    p.front.common = null;
+    // The records of other programs would stand for the bodies. The run between the two gets a layer of its own, so a
+    // program on one writes files and one without reads them.
+    const shared = p.front.common;
+    const layer: ?*session.Common = if (shared != null) try .create(s.budget, std.math.maxInt(usize)) else null;
+    defer if (layer) |l| l.destroy();
     const all = try verdicts.keys(a, &p.plan, p.keys, .{ .home = s.dir, .base = s.base }, team);
     const own = try a.alloc(?verdicts.Key, p.front.crates.items.len - first);
     @memset(own, null);
@@ -102,6 +107,7 @@ pub fn compare(s: *Store, a: A, backing: A, p: *Package, name: S, first: usize, 
         run.* = .{ .digests = .{ .a = a, .of = &machineCode } };
         s.budget.begin(0);
         const held = s.budget.used();
+        p.front.common = if (i == 1) if (layer) |l| .{ .of = l, .own = shared.?.own } else null else null;
         var db = try p.front.queries(team.size());
         var bodies: ?Bodies = if (i == 0) null else try .open(a, s.io, s.dir, &db, first, s.base, own, team);
         defer if (bodies) |*b| b.close();
@@ -132,9 +138,10 @@ pub fn compare(s: *Store, a: A, backing: A, p: *Package, name: S, first: usize, 
     const same = runs[0].same(&runs[1]) and runs[0].same(&runs[2]);
     s.lock.lockUncancelable(s.io);
     defer s.lock.unlock(s.io);
-    if (same) s.same += 1 else s.differs += 1;
+    const empty = same and runs[0].err != null and runs[0].done == 0;
+    if (empty) s.empty += 1 else if (same) s.same += 1 else s.differs += 1;
     for (&s.sums, runs) |*sum, run| sum.* += run.instructions;
-    try s.w.print("stored: {s} {s} {d} instances", .{ name, if (same) "same" else "DIFFERS", runs[0].done });
+    try s.w.print("stored: {s} {s} {d} instances", .{ name, if (empty) "NOTHING MADE" else if (same) "same" else "DIFFERS", runs[0].done });
     for (runs) |run| try s.w.print(", {d:.2} G {d} bodies {d} MiB", .{ giga(run.instructions), run.bodies, run.peak >> 20 });
     try s.w.print(", wrote {d} files {d} kB", .{ files, bytes / 1000 });
     if (refused) |err| try s.w.print(", {t}", .{err});

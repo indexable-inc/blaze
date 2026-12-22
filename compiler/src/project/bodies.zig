@@ -34,8 +34,6 @@ pub const Bodies = struct {
     /// Puts the files of the crates of `db` in their place. `keys` are those of the crates from `first` on, by
     /// their number, and `base` names the library. `a` lives as long as the database.
     pub fn open(a: A, io: Io, home: []const u8, db: *session.Database, first: usize, base: Key, own: []const ?Key, team: Team) !Bodies {
-        // There a graph of a crate below the program is not proved, and nothing in the key says so.
-        if (db.common != null) return error.StoreOnSharedLayer;
         const parent = try Io.Dir.openDirAbsolute(io, home, .{});
         defer parent.close(io);
         const n = db.crates.len;
@@ -135,7 +133,7 @@ pub const Bodies = struct {
         while (try it.next(b.io)) |x| {
             // Another program can remove it first.
             const stat = dir.statFile(b.io, x.name, .{}) catch |err| if (err == error.FileNotFound) continue else return err;
-            if (library_names.temporary(x.name)) {
+            if (@import("image_room.zig").temporary(x.name)) {
                 // A younger one can belong to a program that still writes it.
                 if (now - stat.mtime.nanoseconds > std.time.ns_per_hour) try remove(b.io, dir, x.name);
                 continue;

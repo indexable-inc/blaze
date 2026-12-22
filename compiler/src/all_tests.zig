@@ -92,6 +92,7 @@ comptime {
     _ = @import("ladder/names.zig");
     _ = @import("ladder/oracle.zig");
     _ = @import("ladder/outputs.zig");
+    _ = @import("ladder/own_tests.zig");
     _ = @import("ladder/packages.zig");
     _ = @import("ladder/parts.zig");
     _ = @import("ladder/plan.zig");
@@ -111,6 +112,7 @@ comptime {
     _ = @import("project/dependencies.zig");
     _ = @import("project/files.zig");
     _ = @import("project/host_program.zig");
+    _ = @import("project/image_room.zig");
     _ = @import("project/library_image.zig");
     _ = @import("project/library_names.zig");
     _ = @import("project/replay.zig");
@@ -189,6 +191,7 @@ comptime {
     _ = @import("rust/items/tests.zig");
     _ = @import("rust/layout/mod.zig");
     _ = @import("rust/layout/query.zig");
+    _ = @import("rust/layout/shapes.zig");
     _ = @import("rust/layout/variants.zig");
     _ = @import("rust/layout/widths.zig");
     _ = @import("rust/map.zig");
@@ -205,6 +208,7 @@ comptime {
     _ = @import("rust/names/builtin/derive.zig");
     _ = @import("rust/names/builtin/extra.zig");
     _ = @import("rust/names/builtin/generics.zig");
+    _ = @import("rust/names/builtin/harness.zig");
     _ = @import("rust/names/builtin/input.zig");
     _ = @import("rust/names/builtin/scope.zig");
     _ = @import("rust/names/builtin/special.zig");
@@ -318,6 +322,7 @@ comptime {
     _ = @import("rust/types/cache.zig");
     _ = @import("rust/types/fold.zig");
     _ = @import("rust/types/infer.zig");
+    _ = @import("rust/types/learned.zig");
     _ = @import("rust/types/match.zig");
     _ = @import("rust/types/reads.zig");
     _ = @import("rust/types/relate.zig");

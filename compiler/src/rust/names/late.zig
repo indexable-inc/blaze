@@ -668,7 +668,7 @@ pub const Walk = struct {
             .lifetime => try w.lifetime(t.token(n)),
             .param => |p| {
                 try w.visit(p.ty);
-                // A function without a body binds nothing: its parameters may have the name of a constant.
+                // The names in a signature without a body bind nothing, so they meet no constant either.
                 if (w.pattern != null) try w.visit(p.pat);
             },
             .param_self => |p| {
@@ -987,6 +987,8 @@ test "rust.names macros written in a loop use its label, given blocks end statem
         .{ "macro_rules! m { ($t:ident) => { fn f(a: u8, $t: u8) {} } } m!(a);", 0 },
         .{ "macro m($t:ident) { fn f<T, $t>(a: T, b: $t) {} } m!(T);", 0 },
         .{ "trait R { fn f(a: u8, a: u8); } type F = fn(a: u8, a: u8);", 0 },
+        .{ "static X: u8 = 1; struct T(u8); trait R { fn f(X: u8, T: T); } type F = fn(X: u8, T: T) -> T; extern \"C\" { fn g(X: u8, T: T); }", 0 },
+        .{ "static X: u8 = 1; fn f() { |X: u8| 1; }", 1 },
         .{ "struct T(u8); const K: u8 = 1; static Z: u8 = 1; type F = fn(T: T, K: u8, Z: u8); trait R { fn f(T: T, K: u8, Z: u8); } extern \"C\" { fn g(T: u8, K: u8, Z: u8); }", 0 },
         .{ "fn f<T>(a: u8) { fn g<T>(a: u8) {} let a = a; let a = |a: u8| a; }", 0 },
         .{ "fn f(v: (u8, (u8, u8))) { match v { (x, (1, y) | (y, 1)) | (y, (x, _) | (_, x)) => {} (x, _) => {} } }", 0 },

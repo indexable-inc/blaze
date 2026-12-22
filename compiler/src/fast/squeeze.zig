@@ -42,11 +42,37 @@ fn points(comptime T: type) bool {
 /// Checked builds put this before each list and each value behind a pointer, so that a reader which is out of step stops
 /// there and says at which type.
 const marked = std.debug.runtime_safety;
+/// Of the shape and never the name: Zig numbers the types without one, and another program with the same sources, which
+/// reads the same store, has other numbers.
 fn mark(comptime T: type) u32 {
     return comptime blk: {
         @setEvalBranchQuota(100_000);
-        break :blk @truncate(std.hash.Wyhash.hash(@sizeOf(T), @typeName(T)));
+        const info = @typeInfo(T);
+        var h = std.hash.Wyhash.init(@sizeOf(T));
+        h.update(@tagName(info));
+        switch (info) {
+            .@"struct", .@"union" => for (std.meta.fieldNames(T)) |name| {
+                const F = @FieldType(T, name);
+                h.update(name);
+                h.update(@tagName(@typeInfo(F)));
+                h.update(&.{ @truncate(@sizeOf(F)), @truncate(@sizeOf(F) >> 8) });
+            },
+            .@"enum" => for (std.meta.fieldNames(T)) |name| h.update(name),
+            else => {},
+        }
+        break :blk @truncate(h.final());
     };
+}
+
+test "fast.squeeze the mark of a type is the same in every program" {
+    // Two of one shape stand for one type in two programs: they differ only in what Zig calls them.
+    const x = struct { path: []const union(enum) { deref, field: u32 } };
+    const y = struct { path: []const union(enum) { deref, field: u32 } };
+    const X = std.meta.Elem(@FieldType(x, "path"));
+    const Y = std.meta.Elem(@FieldType(y, "path"));
+    try std.testing.expect(!std.mem.eql(u8, @typeName(X), @typeName(Y)));
+    try std.testing.expectEqual(mark(X), mark(Y));
+    for ([_]u32{ mark(union(enum) { deref, field: u64 }), mark(union(enum) { deref, other: u32 }), mark(u32), mark(struct { u32 }) }) |other| try std.testing.expect(mark(X) != other);
 }
 
 /// Whether `By`, a pointer or `void`, gives a `T` another number.

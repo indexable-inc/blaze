@@ -177,7 +177,7 @@ pub const Flags = packed struct(u32) {
     /// One more than the largest depth that escapes the term.
     outer: u15 = 0,
 
-    fn of(first: u32) Flags {
+    pub inline fn of(first: u32) Flags {
         return @bitCast(first & ~@as(u32, 0xff));
     }
     fn join(a: Flags, b: Flags) Flags {
