@@ -59,6 +59,8 @@ test "rust.flow a constant runs no destructor of its own and keeps no borrow tha
         .{ "const fn f<T>(mut x: T) -> T { change(&mut x); x }", 0 },
         .{ "const fn f(mut x: S) -> S { change(&mut x); let y = x; y }", 0 },
         .{ "const fn f(mut x: S, c: bool) -> S { if c { change(&mut x) } else { change(&mut x) } x }", 0 },
+        // rustc refuses this one: see `untested` in ladder/reject.zig.
+        .{ "const fn f(mut x: S, c: bool) -> S { if c { let _r = &mut x; } x }", 0 },
         .{ "const fn f(mut x: S) { change(&mut x); }", 493 },
         .{ "const fn f(mut x: S) -> S { let _r = &mut x; x }", 493 },
         .{ "const fn f(mut x: (S, u8)) -> (S, u8) { let _r = &mut x.1; x }", 0 },
