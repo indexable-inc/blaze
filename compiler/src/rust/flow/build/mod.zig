@@ -789,10 +789,20 @@ const Builder = struct {
     pub fn rawValue(s: *Builder, e: E, d: P) anyerror!void {
         s.written = null;
         const rooted = s.rooted;
+        const o = s.h.expr_origins[@backingInt(e)];
+        const node = s.h.exprs[@backingInt(e)];
+        // What the head of a `for` made ends with the loop in every edition, also where the loop is a block's tail.
+        const loops = node == .match and node.match.source == .for_;
+        if (loops) s.root = e;
         s.rooted = s.root == e;
         defer s.rooted = rooted;
-        const o = s.h.expr_origins[@backingInt(e)];
-        switch (s.h.exprs[@backingInt(e)]) {
+        if (loops) {
+            const scope = s.open();
+            try s.make(e, d);
+            try s.release(0, o);
+            try s.end(scope.base, o);
+            try s.close(scope, o);
+        } else switch (node) {
             .if_, .loop, .block, .asm_, .repeat => {
                 const scope = s.open();
                 try s.make(e, d);
@@ -920,8 +930,8 @@ const Builder = struct {
             .block => |v| {
                 // They run where the constant is borrowed.
                 const stmts = if (s.forever) &.{} else s.h.list(v.stmts);
-                try adjust.outer(s, stmts);
-                const begin = s.active.items.len;
+                try adjust.outer(s, stmts, v.labelled);
+                var begin = s.active.items.len;
                 const exit = if (v.labelled) try s.block() else null;
                 if (exit) |x| s.labels[i] = .{ .exit = x, .head = null, .dest = d, .mark = begin };
                 for (stmts) |st| switch (st) {
@@ -931,11 +941,13 @@ const Builder = struct {
                         const at = s.h.pat_origins[@backingInt(l.pat)];
                         if (adjust.super(s, l)) |init| {
                             const base = s.active.items.len;
-                            var kept = base;
-                            const value = try adjust.initializer(s, l.pat, init, &kept);
-                            if (kept != base) return error.GapSuperLet;
+                            const value = try adjust.taken(s, l.pat, init);
+                            if (s.map[@backingInt(s.h.pats[@backingInt(l.pat)].bind.local)] == null) try s.declare(l.pat, at);
                             try s.initialize(l.pat, value, at);
-                            try s.end(base, at);
+                            if (s.active.items.len == base) continue;
+                            // The temporaries of the initializer belong to what the block is in.
+                            if (base != begin or v.labelled) return error.GapSuperLet;
+                            begin = s.active.items.len;
                             continue;
                         }
                         if (l.else_.unwrap()) |other| {

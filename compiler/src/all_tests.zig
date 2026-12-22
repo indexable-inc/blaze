@@ -57,6 +57,7 @@ comptime {
     _ = @import("deploy/args.zig");
     _ = @import("deploy/scripted.zig");
     _ = @import("deploy/wire.zig");
+    _ = @import("fast/budget.zig");
     _ = @import("fast/chase_lev.zig");
     _ = @import("fast/general.zig");
     _ = @import("fast/meter.zig");
@@ -95,6 +96,7 @@ comptime {
     _ = @import("ladder/score.zig");
     _ = @import("ladder/slow.zig");
     _ = @import("ladder/steady.zig");
+    _ = @import("ladder/system.zig");
     _ = @import("project/commands.zig");
     _ = @import("project/confined.zig");
     _ = @import("project/files.zig");

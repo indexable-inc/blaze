@@ -408,7 +408,7 @@ pub fn copyBounds(facts: *Facts, a: std.mem.Allocator, ts: ty.Types, q: anytype,
         switch (q.kind(d)) {
             // The bound on Self in a default body is implicit.
             .trait => try preds.append(a, .of(.ty, try ts.make(.{ .is_trait = .{ .regions = 0, .trait = d, .args = try types.fold.erase(ts, try q.identity(d)), .polarity = .positive, .constness = .not } }))),
-            .impl, .assoc_fn, .fn_ => {},
+            .impl, .assoc_fn, .fn_, .assoc_const => {},
             else => break,
         }
     } else return error.GapCopyPredicateDepth;

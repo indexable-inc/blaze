@@ -1732,6 +1732,23 @@ test "rust.flow an opaque type says what holds for its own items" {
     });
 }
 
+test "rust.flow an object serves each lifetime of its binder" {
+    const more = " trait G<X>{type O;fn g(&self,_:X)->Self::O;} impl<X,F:G<X>+?S> G<X> for &F{type O=F::O;fn g(&self,x:X)->F::O{(**self).g(x)}} fn go<F>(_:F) where F:for<'x> G<&'x i32,O=&'x i32>{} fn one<'a,F:G<&'a i32,O=&'a i32>>(_:&'a i32,_:F){}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(h:&dyn for<'x> G<&'x i32,O=&'x i32>){go(h)}" ++ more, 0 },
+        .{ "fn f<'a>(x:&'a i32,h:&dyn G<&'a i32,O=&'a i32>){one::<'a,_>(x,h)}" ++ more, 0 },
+        .{ "fn f<'a>(x:&'a i32,h:&dyn G<&'static i32,O=&'static i32>){one::<'a,_>(x,h)}" ++ more, 1 },
+    });
+}
+
+test "rust.flow an opaque type's bound gives its item, and what that outlives" {
+    const more = " trait P{type O;} trait Q:P<O=(Self::V,)>{type V;} impl<F:P<O=(X,)>,X> Q for F{type V=X;} trait M{fn m<'a,'b>(&'a self,_:&'b i32)->impl Q<V:'a>;} fn o<T:P>(_:&T)->T::O{loop{}} fn v<T:Q>(_:&T)->T::V{loop{}} fn sa<'a,T:'a>(_:&'a i32,_:T){}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a,'b,T:M>(m:&'a T,x:&'a i32,y:&'b i32){let q=m.m(y);sa::<'a,_>(x,v(&q));sa::<'a,_>(x,o(&q).0)}" ++ more, 0 },
+        .{ "fn f<'a,'b,T:M>(m:&'a T,y:&'b i32){let q=m.m(y);sa::<'b,_>(y,v(&q))}" ++ more, 1 },
+    });
+}
+
 test "rust.flow a nested type costs one proof for each level" {
     const m = " struct L<'a>(&'a i32); struct Cn<X,Y>(X,Y); trait It{type I;} impl<'a> It for L<'a>{type I=&'a i32;} impl<X:It,Y:It<I=X::I>> It for Cn<X,Y>{type I=X::I;} fn nx<T:It>(t:T)->T::I{loop{}}";
     const deep = comptime blk: {
@@ -2012,6 +2029,18 @@ test "rust.flow nested combinators cost one proof each" {
     });
 }
 
+test "rust.flow uses of one closed function pointer type share its lifetimes" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(i:usize)->fn(&u8)->&u8{static T:[fn(&u8)->&u8;4]=[g,h,g,h]; T[i]} fn g(x:&u8)->&u8{x} fn h(x:&u8)->&u8{let _=x; x}", 0 },
+    });
+}
+
+test "rust.flow a constant in a constant of an impl has the bounds of the impl" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<L:T0,R:T0>()->&'static <Ex<L::Pa,R::Pa> as P>::V{<Ex<L,R> as T0>::V} struct Ex<L,R>{l:L,r:R} trait P{type V:'static;} impl<L:P,R:P> P for Ex<L,R>{type V=Ex<&'static L::V,&'static R::V>;} trait T0{type Pa:P; const V:&'static <Self::Pa as P>::V;} impl<L:T0,R:T0> T0 for Ex<L,R>{type Pa=Ex<L::Pa,R::Pa>; const V:&'static <Self::Pa as P>::V=&const{Ex{l:L::V,r:R::V}};}", 0 },
+    });
+}
+
 test "rust.flow a borrowed constant lives forever" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f()->&'static [i32] {const S:&[i32]=&[1,-2]; S}", 0 },
@@ -2237,6 +2266,10 @@ test "rust.flow a super let lives as long as a temporary in its place" {
         .{ " fn f(x:Own)->i32 {let p=(1,{super let mut y=x; &mut y}); p.1.0} struct Own(i32);", 0 },
         .{ " fn f(x:Own)->i32 {g({super let y=x; &y})} fn g(x:&Own)->i32{x.0} struct Own(i32);", 0 },
         .{ " fn f(x:Own)->i32 {let p=g({super let y=x; &y}); p.0} fn g(x:&Own)->&Own{x} struct Own(i32);", 597 },
+        .{ " fn f()->i32 {match {super let mut y=g(&Own(1)); &mut y} {z=>h(z)}} fn g<'a>(x:&'a Own)->V<'a>{V(x)} fn h(x:&mut V)->i32{(x.0).0} struct V<'a>(&'a Own); struct Own(i32); impl D for Own{fn release(&mut self){}} impl D for V<'_>{fn release(&mut self){}}", 0 },
+        .{ " fn f()->i32 {h({super let mut y=g(&Own(1)); &mut y})} fn g<'a>(x:&'a Own)->V<'a>{V(x)} fn h(x:&mut V)->i32{(x.0).0} struct V<'a>(&'a Own); struct Own(i32); impl D for Own{fn release(&mut self){}} impl D for V<'_>{fn release(&mut self){}}", 0 },
+        .{ " fn f()->i32 {let z={super let mut y=g(&Own(1)); &mut y}; h(z)} fn g<'a>(x:&'a Own)->V<'a>{V(x)} fn h(x:&mut V)->i32{(x.0).0} struct V<'a>(&'a Own); struct Own(i32); impl D for Own{fn release(&mut self){}} impl D for V<'_>{fn release(&mut self){}}", 716 },
+        .{ " fn f()->i32 {let z=h({super let mut y=g(&Own(1)); &mut y}); z} fn g<'a>(x:&'a Own)->V<'a>{V(x)} fn h(x:&mut V)->i32{(x.0).0} struct V<'a>(&'a Own); struct Own(i32); impl D for Own{fn release(&mut self){}} impl D for V<'_>{fn release(&mut self){}}", 0 },
     });
 }
 

@@ -13,7 +13,7 @@ const Error = error{ OutOfMemory, TypeTooDeep, GapCrateIdentity };
 /// Each term is hashed once, from its children's digests, so shared parts cost nothing extra.
 /// `t` has its free lifetimes erased. `q` is the worker of an item query. `names` lives as long as `keep`.
 pub fn of(a: std.mem.Allocator, keep: std.mem.Allocator, ts: ty.Types, q: anytype, names: *Names, t: Term) !u128 {
-    if (names.crates.len != q.db.crates.len) names.crates = try crates(a, keep, q.db.crates);
+    try names.fill(a, keep, q.db.crates);
     var walk: Walk(@TypeOf(q)) = .{ .a = a, .keep = keep, .ts = ts, .q = q, .names = names };
     defer walk.known.deinit(a);
     return walk.term(t);
@@ -28,6 +28,17 @@ pub const Names = struct {
     repeats: IdMap(Def, u32) = .empty,
     /// Parents whose children `repeats` covers.
     counted: IdMap(Def, void) = .empty,
+
+    fn fill(names: *Names, a: std.mem.Allocator, keep: std.mem.Allocator, all: anytype) !void {
+        if (names.crates.len != all.len) names.crates = try crates(a, keep, all);
+    }
+
+    /// Whether two of the crates have one identity.
+    pub fn clash(names: *Names, a: std.mem.Allocator, keep: std.mem.Allocator, all: anytype) !bool {
+        try names.fill(a, keep, all);
+        for (names.crates) |c| if (c.shared) return true;
+        return false;
+    }
 
     const Crate = struct {
         id: u128,

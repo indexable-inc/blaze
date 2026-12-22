@@ -73,7 +73,7 @@ fn load(a: A, io: Io, shared: ?*const Library, given: S, target: Target, workers
     var lib: ?*Library = null;
     // A script that ran has loaded it.
     errdefer if (lib orelse if (scripts) |*s| s.making.loaded else null) |l| keep(l, w);
-    const o: project.Options = .{ .dir = dir, .file = file, .goal = .targets, .graph = options, .pool = workers };
+    const o: project.Options = .{ .dir = dir, .backing = backing, .file = file, .goal = .targets, .graph = options, .pool = workers };
     const ready: project.Ready = try .of(a, &cache, if (scripts) |*s| .{ .made = s } else null, o);
     var settling: ?Settling = null;
     const witness = try a.create(files.Witness);
@@ -98,6 +98,7 @@ fn load(a: A, io: Io, shared: ?*const Library, given: S, target: Target, workers
         if (lib.?.refused) |err| try w.print("the library is read again, because its image is refused: {t}\n", .{err});
     }
     var p = try ready.open(a, shared orelse lib, io, o, if (settling != null) witness else null);
+    errdefer p.release();
     if (p.plan.macros) |m| if (m.sawAll()) {
         settling = null;
     };
@@ -478,7 +479,8 @@ test "rust.check a crate is checked again when it, a file it includes or a depen
         try tmp.dir.writeFile(t.io, .{ .sub_path = "dep/src/lib.rs", .data = case[0] });
         try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data = case[1] });
         var cache = try project.registry(a, t.io);
-        var p = try project.Package.open(a, null, &cache, null, .{ .dir = try std.fs.path.join(a, &.{ root, "app" }), .goal = .targets, .pool = lease.pool });
+        var p = try project.Package.open(a, null, &cache, null, .{ .dir = try std.fs.path.join(a, &.{ root, "app" }), .backing = std.testing.allocator, .goal = .targets, .pool = lease.pool });
+        defer p.release();
         var db = try p.front.queries(@intCast(lease.pool.threadCount()));
         // The third field stands for another compiler or library.
         const at: verdicts.At = .{ .home = root, .base = @splat(case[2]) };

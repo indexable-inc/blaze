@@ -153,11 +153,12 @@ test "rust.check a package is settled until a file that its check read or missed
         errdefer std.debug.print("case {d}\n", .{i});
         var cache = try project.registry(a, t.io);
         const dir = try std.fs.path.join(a, &.{ root, "app" });
-        const o: project.Options = .{ .dir = dir, .goal = .targets };
+        const o: project.Options = .{ .dir = dir, .backing = t.allocator, .goal = .targets };
         const before: project.Ready = try .of(a, &cache, null, o);
         const uses: Uses = if (case.asked) .{ .programs = &.{.{ .id = @splat(200), .by = .{ .native = @splat(1) } }} } else .{};
         var witness: files.Witness = .{ .a = a, .io = t.io };
-        _ = try before.open(a, null, t.io, o, &witness);
+        var opened = try before.open(a, null, t.io, o, &witness);
+        opened.release();
         try (Settled.of(t.io, root, @splat(0), @splat(0), &before, dir, null)).keep(a, uses, &witness);
         if (case.write) |f| try tmp.dir.writeFile(t.io, .{ .sub_path = f[0], .data = f[1] });
         if (case.delete) |f| try tmp.dir.deleteFile(t.io, f);
