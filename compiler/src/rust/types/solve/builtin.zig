@@ -388,8 +388,7 @@ fn callable(s: anytype, item: query.LangItem, k: ty.Kind, goal: Term, args: []co
     if (written.status != .yes) return written;
     // A closure's signature has no regions left. Its binder says whether
     // it is general; flow checks the regions themselves.
-    // A body erases what a function pointer's binder names, too.
-    const erased = k == .closure or k == .coroutine_closure or (k == .fn_ptr and s.table.erased and sig.regions != 0);
+    const erased = k == .closure or k == .coroutine_closure;
     const wanted = if (erased) try fold.erase(s.ts, args[1].term()) else args[1].term();
     if (erased and sig.regions == 0 and s.ts.flags(args[1].term()).has_placeholder) return error.HigherRankedClosure;
     if (!try relate.eq(s.table, wanted, input)) return check(false, goal);

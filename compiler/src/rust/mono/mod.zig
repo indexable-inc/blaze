@@ -102,7 +102,7 @@ const Constants = struct {
         const value = try fold.mapChildren(q.ts, t, self);
         if (q.ts.tag(value) != .ct_unevaluated) return value;
         const ct = q.ts.get(value).ct_unevaluated;
-        const key: Item = .{ .def = ct.def, .args = try fold.erase(q.ts, ct.args) };
+        const key: Item = .{ .def = ct.def, .args = try fold.eraseAll(q.ts, ct.args) };
         return q.structural(key);
     }
 };
@@ -370,7 +370,7 @@ pub const Queue = struct {
         var result = if (args == T.no_args) term else try fold.subst(ts, term, args);
         const open = ts.flags(result);
         if (open.has_param or open.has_infer or open.has_placeholder) {
-            result = try fold.erase(ts, result);
+            result = try fold.eraseAll(ts, result);
             const left = ts.flags(result);
             if (left.has_param or left.has_infer or left.has_placeholder) return error.GapOpenInstance;
         }
@@ -385,7 +385,7 @@ pub const Queue = struct {
             var solver = types.solve.Solver(*DB.Worker).init(self.q, &table, &self.solve_cache, T.no_args);
             if ((try solver.normalize(&result)).status != .yes) return error.GapInstanceNormalization;
         }
-        result = try fold.erase(ts, result);
+        result = try fold.eraseAll(ts, result);
         const f = ts.flags(result);
         if (f.has_err or f.has_infer or f.has_placeholder or f.has_param) return error.GapOpenInstance;
         if (f.has_alias) return error.GapInstanceNormalization;
