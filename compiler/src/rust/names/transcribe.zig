@@ -1,0 +1,319 @@
+//! Transcribe one matched arm. Indices select children of the capture tree,
+//! lengths describe the template's loops, which can differ from the matcher.
+const std = @import("std");
+const ids = @import("../ids.zig");
+const tt = @import("tt.zig");
+const matching = @import("match.zig");
+const token = @import("../syntax/tokens.zig");
+const lexer = @import("../../front/lexer.zig");
+const Tag = token.Tag;
+const Tokens = token.Tokens;
+const A = std.mem.Allocator;
+const Symbol = ids.Symbol;
+const View = tt.View;
+const Row = struct { tag: Tag, text: Symbol, origin: Tokens.Origin };
+const Error = A.Error || error{
+    InvalidTemplate,
+    InconsistentRepetition,
+    UnconstrainedRepetition,
+    MetavariableStillRepeating,
+    UnknownMetavariable,
+    InvalidMetavariableDepth,
+    UnknownMetavariableExpression,
+    InvalidConcat,
+    TranscriptionLimit,
+};
+
+pub fn run(a: A, template: View, start: u32, end: u32, input: View, captures: matching.Captures, context: ids.Context) Error!Tokens {
+    if (start > end or end >= template.tokens.tags.len) return error.InvalidTemplate;
+    var state: State = .{ .a = a, .template = template, .input = input, .captures = captures, .context = context };
+    try state.emit(start, end, 0);
+    try state.append(.eof, .empty, state.mark(end));
+    return .{
+        .tags = state.rows.items(.tag),
+        .text = state.rows.items(.text),
+        .origin = state.rows.items(.origin),
+        .edition = template.tokens.edition,
+    };
+}
+
+const State = struct {
+    a: A,
+    template: View,
+    input: View,
+    captures: matching.Captures,
+    context: ids.Context,
+    rows: std.MultiArrayList(Row) = .empty,
+    indices: [128]u32 = undefined,
+    lengths: [128]u32 = undefined,
+    // Even an expansion made entirely of ignore expressions must terminate cheaply.
+    fuel: usize = 8 << 20,
+
+    fn charge(s: *State, cost: usize) Error!void {
+        s.fuel = std.math.sub(usize, s.fuel, cost) catch return error.TranscriptionLimit;
+    }
+
+    fn append(s: *State, tag: Tag, text: Symbol, origin: Tokens.Origin) Error!void {
+        try s.charge(1);
+        try s.rows.append(s.a, .{ .tag = tag, .text = text, .origin = origin });
+    }
+
+    fn mark(s: *State, i: u32) Tokens.Origin {
+        var origin = s.template.origin(i);
+        origin.context = s.context;
+        return origin;
+    }
+
+    fn literal(s: *State, i: u32) Error!void {
+        try s.append(s.template.tokens.tags[i], s.template.tokens.text[i], s.mark(i));
+    }
+
+    fn intern(s: *State, bytes: []const u8) Error!Symbol {
+        return try s.template.symbols.intern(bytes);
+    }
+
+    fn nameAt(s: *State, i: u32) Error!Symbol {
+        if (!tt.ident(s.template.tokens.tags[i])) return error.InvalidTemplate;
+        const name = s.template.tokens.text[i];
+        if (name != .empty) return name;
+        return s.intern(s.template.word(i));
+    }
+
+    fn emit(s: *State, first: u32, end: u32, depth: usize) Error!void {
+        const tags = s.template.tokens.tags;
+        try s.charge(end - first);
+        var i = first;
+        while (i < end) {
+            if (tags[i] != .dollar) {
+                try s.literal(i);
+                i += 1;
+                continue;
+            }
+            i += 1;
+            if (i == end) return error.InvalidTemplate;
+            switch (tags[i]) {
+                .dollar, .kw_crate => try s.literal(i),
+                .l_brace => {
+                    const close = s.template.mate[i];
+                    if (close >= end) return error.InvalidTemplate;
+                    try s.meta(i, close, depth);
+                    i = close;
+                },
+                .l_paren => {
+                    if (depth == s.indices.len) return error.TranscriptionLimit;
+                    const close = s.template.mate[i];
+                    if (close >= end or close + 1 >= end) return error.InvalidTemplate;
+                    const sep = close + 1;
+                    const op = switch (tags[sep]) {
+                        .star, .plus, .question => sep,
+                        else => sep + 1,
+                    };
+                    if (op >= end) return error.InvalidTemplate;
+                    const n = try s.iterations(i + 1, close, depth);
+                    switch (tags[op]) {
+                        .plus => if (n == 0) return error.InconsistentRepetition,
+                        .question => if (sep != op or n > 1) return error.InconsistentRepetition,
+                        .star => {},
+                        else => return error.InvalidTemplate,
+                    }
+                    s.lengths[depth] = n;
+                    for (0..n) |k| {
+                        if (k > 0 and sep != op) try s.literal(sep);
+                        s.indices[depth] = @intCast(k);
+                        try s.emit(i + 1, close, depth + 1);
+                    }
+                    i = op;
+                },
+                else => {
+                    const name = try s.nameAt(i);
+                    if (s.captures.get(name, s.indices[0..depth])) |value| {
+                        switch (value) {
+                            .fragment => |fragment| try s.splice(fragment, i),
+                            .count => return error.MetavariableStillRepeating,
+                        }
+                    } else {
+                        // Nested macro definitions can introduce fresh metavariables.
+                        try s.literal(i - 1);
+                        try s.literal(i);
+                    }
+                },
+            }
+            i += 1;
+        }
+    }
+
+    fn splice(s: *State, f: anytype, i: u32) Error!void {
+        // A visibility in front of an item is part of that item. In another
+        // macro's argument list it must still match as one nonterminal.
+        const opaque_group = switch (f.kind) {
+            .tt, .lifetime, .ident => false,
+            .vis => switch (s.template.tokens.tags[i + 1]) {
+                .kw_struct, .kw_enum, .kw_union, .kw_fn, .kw_mod, .kw_type, .kw_const, .kw_static, .kw_trait, .kw_use, .kw_unsafe, .kw_extern => false,
+                else => true,
+            },
+            .expr, .expr_2021, .ty, .pat, .pat_param, .stmt, .block, .path, .meta, .literal, .item => true,
+        };
+        if (opaque_group) try s.append(.open_none, .empty, s.mark(i));
+        var k = f.start;
+        while (k < f.end) : (k += 1) {
+            try s.append(s.input.tokens.tags[k], s.input.tokens.text[k], s.input.origin(k));
+        }
+        if (opaque_group) try s.append(.close_none, .empty, s.mark(i));
+    }
+
+    fn iterations(s: *State, first: u32, end: u32, depth: usize) Error!u32 {
+        const tags = s.template.tokens.tags;
+        var count: ?u32 = null;
+        var i = first;
+        while (i < end) : (i += 1) {
+            if (tags[i] != .dollar) continue;
+            i += 1;
+            if (i == end) return error.InvalidTemplate;
+            if (!tt.ident(tags[i])) continue;
+            const v = s.captures.get(try s.nameAt(i), s.indices[0..depth]) orelse continue;
+            if (v == .count) {
+                if (count != null and count.? != v.count) return error.InconsistentRepetition;
+                count = v.count;
+            }
+        }
+        return count orelse error.UnconstrainedRepetition;
+    }
+
+    fn number(s: *State, i: u32, n: u32) Error!void {
+        var buf: [10]u8 = undefined;
+        const bytes = std.fmt.bufPrint(&buf, "{d}", .{n}) catch unreachable;
+        try s.append(.int_lit, try s.intern(bytes), s.mark(i));
+    }
+
+    fn level(s: *State, first: u32, end: u32) Error!u32 {
+        if (first == end) return 0;
+        if (end - first != 1 or s.template.tokens.tags[first] != .int_lit) return error.InvalidMetavariableDepth;
+        return std.fmt.parseInt(u32, s.template.word(first), 10) catch error.InvalidMetavariableDepth;
+    }
+
+    fn meta(s: *State, open: u32, close: u32, depth: usize) Error!void {
+        const tags = s.template.tokens.tags;
+        if (close - open < 4 or tags[open + 2] != .l_paren or s.template.mate[open + 2] != close - 1) return error.InvalidTemplate;
+        const first = open + 3;
+        const end = close - 1;
+        const Op = enum { index, len, count, ignore, concat };
+        const op = std.meta.stringToEnum(Op, s.template.word(open + 1)) orelse return error.UnknownMetavariableExpression;
+        switch (op) {
+            .index, .len => {
+                const up = try s.level(first, end);
+                if (up >= depth) return error.InvalidMetavariableDepth;
+                const k = depth - up - 1;
+                try s.number(open, if (op == .index) s.indices[k] else s.lengths[k]);
+            },
+            .count, .ignore => {
+                if (end - first < 2 or tags[first] != .dollar) return error.InvalidTemplate;
+                const name = try s.nameAt(first + 1);
+                const layers = s.captures.depth(name) orelse return error.UnknownMetavariable;
+                if (op == .ignore) {
+                    if (end - first != 2) return error.InvalidTemplate;
+                    return;
+                }
+                const up = if (first + 2 == end) 0 else blk: {
+                    if (tags[first + 2] != .comma or first + 3 == end) return error.InvalidTemplate;
+                    break :blk try s.level(first + 3, end);
+                };
+                if (up >= layers or layers - up <= depth) return error.InvalidMetavariableDepth;
+                try s.number(open, try s.sum(name, depth, layers - up));
+            },
+            .concat => try s.concat(open, first, end, depth),
+        }
+    }
+
+    fn sum(s: *State, name: Symbol, depth: usize, target: usize) Error!u32 {
+        if (depth >= s.indices.len) return error.TranscriptionLimit;
+        const v = s.captures.get(name, s.indices[0..depth]) orelse return error.UnknownMetavariable;
+        if (v != .count) return error.InvalidMetavariableDepth;
+        if (depth + 1 == target) return v.count;
+        try s.charge(v.count);
+        var total: u32 = 0;
+        for (0..v.count) |k| {
+            s.indices[depth] = @intCast(k);
+            total = std.math.add(u32, total, try s.sum(name, depth + 1, target)) catch return error.TranscriptionLimit;
+        }
+        return total;
+    }
+
+    fn concat(s: *State, open: u32, first: u32, end: u32, depth: usize) Error!void {
+        var bytes: std.ArrayList(u8) = .empty;
+        defer bytes.deinit(s.a);
+        var i = first;
+        var parts: usize = 0;
+        while (i < end) {
+            var view = s.template;
+            var at = i;
+            if (view.tokens.tags[i] == .dollar) {
+                i += 1;
+                if (i == end) return error.InvalidConcat;
+                const value = s.captures.get(try s.nameAt(i), s.indices[0..depth]) orelse return error.UnknownMetavariable;
+                if (value != .fragment or value.fragment.end - value.fragment.start != 1) return error.InvalidConcat;
+                at = value.fragment.start;
+                view = s.input;
+            }
+            const tag = view.tokens.tags[at];
+            const part = view.word(at);
+            try s.charge(part.len);
+            if (tag == .str_lit or tag == .raw_str_lit) {
+                const raw = lexer.unescapeStringLit(s.a, part, @fromBackingInt(@backingInt(tag))) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return error.InvalidConcat,
+                };
+                defer s.a.free(raw);
+                try bytes.appendSlice(s.a, raw);
+            } else if (tt.ident(tag) or tag == .int_lit) {
+                try bytes.appendSlice(s.a, part);
+            } else return error.InvalidConcat;
+            parts += 1;
+            i += 1;
+            if (i == end) break;
+            if (s.template.tokens.tags[i] != .comma) return error.InvalidConcat;
+            i += 1;
+        }
+        if (parts < 2 or std.mem.eql(u8, bytes.items, "_")) return error.InvalidConcat;
+        var lexed = try lexer.lex(s.a, bytes.items);
+        defer lexed.deinit(s.a);
+        if (lexed.tokens.len != 2 or lexed.tokens.items(.len)[0] != bytes.items.len) return error.InvalidConcat;
+        const tag: Tag = @fromBackingInt(@backingInt(lexed.tokens.items(.tag)[0]));
+        if (!tt.ident(tag) or tag == .raw_ident) return error.InvalidConcat;
+        try s.append(tag, try s.intern(bytes.items), s.mark(open));
+    }
+};
+test "rust.names transcribe nested repetition, counts, identifier construction and contexts" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const symbols = try a.create(tt.Symbols);
+    try symbols.init(a);
+    defer symbols.deinit();
+
+    const p = try tt.lex(a, symbols, "$(($($x:ident),*))*", .rust2021);
+    const input = try tt.lex(a, symbols, "(a,b)()(c)()", .rust2018);
+    const captures = (try matching.run(a, p, 0, @intCast(p.tokens.tags.len - 1), input, 0, @intCast(input.tokens.tags.len - 1), null)).?;
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "${count($x)} ${count($x, 1)}", "3 4" },
+        .{ "$([${count($x)} $($x),*]);*", "[2 a,b];[0];[1 c];[0]" },
+        .{ "$($(${ignore($x)} ${index(1)} ${index()} ${len()} ${len(1)})*)*", "0 0 2 4 0 1 2 4 2 0 1 4" },
+        .{ "$($(${concat(\"ab\", $x, 42)})*)*", "aba42 abb42 abc42" },
+        .{ "$crate $$ $fresh", "crate $ $fresh" },
+    };
+    const context: ids.Context = @fromBackingInt(9);
+    for (cases) |case| {
+        const template = try tt.lex(a, symbols, case[0], .rust2021);
+        const got = try run(a, template, 0, @intCast(template.tokens.tags.len - 1), input, captures, context);
+        const want = try tt.lex(a, symbols, case[1], .rust2021);
+        try t.expectEqualSlices(Tag, want.tokens.tags, got.tags);
+        try t.expectEqualSlices(Symbol, want.tokens.text, got.text);
+        for (got.origin.?, got.text, got.tags) |origin, text, tag| {
+            const spliced = tag == .ident and symbols.get(text).len == 1;
+            try t.expectEqual(if (spliced) ids.Context.root else context, origin.context);
+            try t.expectEqual(if (spliced) ids.Edition.rust2018 else ids.Edition.rust2021, origin.edition);
+        }
+    }
+    const bad = try tt.lex(a, symbols, "$($x)*", .rust2021);
+    try t.expectError(error.MetavariableStillRepeating, run(a, bad, 0, @intCast(bad.tokens.tags.len - 1), input, captures, context));
+}
