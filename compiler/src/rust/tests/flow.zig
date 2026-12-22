@@ -542,6 +542,10 @@ test "rust.flow loans through calls, aggregates and stores" {
         // The arguments of a trait in the middle of a path are not those of the item at its end.
         .{ "fn f<'a,T:Fc<'a>>(x:&T)->u8 {<T as Fc<'a>>::D::text(1)} trait Fc<'a>{type D:Tx;} trait Tx{fn text(x:u8)->u8;}", 0 },
         .{ "fn f<'a,T:Fc<'a>>(x:&'a T)->&'a u8 {<T as Fc<'a>>::D::text(x)} trait Fc<'a>{type D:Tx;} trait Tx{fn text<'b,U>(x:&'b U)->&'b u8;}", 0 },
+        // A field's projection, fn pointer or object needs its arguments well formed, which bounds the type's own lifetimes.
+        .{ "fn f<'a,'b>(_:V<'a,'b>,y:&'b u8)->&'a u8 {y} struct V<'a,'b>(<&'a &'b u8 as P>::O); trait P{type O;} impl<T> P for T{type O=T;}", 0 },
+        .{ "fn f<'a,'b>(_:V<'a,'b>,y:&'b u8)->&'a u8 {y} struct V<'a,'b>(for<'x> fn(&'x &'b u8,&'a &'b u8));", 0 },
+        .{ "fn f<'a,'b>(_:V<'a,'b>,y:&'b u8)->&'a u8 {y} struct V<'a,'b>(&'static dyn P<&'a &'b u8>); trait P<X>{}", 0 },
         // A projection outlives what a signature, its declaration or its arguments say.
         .{ "fn f<'a,T:P>(x:&'a T)->&'a T::O {x.get()} trait P{type O; fn get(&self)->&Self::O;}", 0 },
         .{ "fn f<'a,T:P>(x:&'a T::O)->&'a T::O {g(x)} trait P{type O;} fn g<U>(x:&U)->&U {x}", 0 },
