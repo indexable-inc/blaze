@@ -8,8 +8,12 @@ root=$(realpath "$root")
 mkdir "$root/src" "$root/out"
 printf declared >"$root/src/input"
 zig cc -O2 src/rust/host/worker.c -o "$root/worker"
-rustc +nightly-2026-11-15 --crate-type cdylib src/rust/host/hostile.rs -o "$root/script.dylib"
+rustc +nightly-2026-11-15 -Ccodegen-units=1 --crate-type cdylib src/rust/host/hostile.rs -o "$root/script.dylib"
 export BLAZE_HOST_FIXTURE=$root
-zig build check
-zig build test -Dfilter=rust.host
-zig run -O ReleaseFast src/rust/host/bench.zig
+zig build check -j2
+BLAZE_TEST_JOBS=2 zig build test -j2 -Dfilter=rust.host
+zig run -j2 -O ReleaseFast src/rust/host/bench.zig
+cd src/rust/host
+zig build-obj -j2 -O ReleaseFast -fPIC -lc oracle.zig -femit-bin="$root/oracle.o"
+rustc +nightly-2026-11-15 -Ccodegen-units=1 -O --crate-type cdylib client.rs -Clink-arg="$root/oracle.o" -o "$root/client.dylib"
+env -i "$root/worker" "$root/client.dylib" "$root/src" "$root/out"

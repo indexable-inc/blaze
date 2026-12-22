@@ -83,6 +83,10 @@ pub const Server = struct {
         return s.expose(index);
     }
 
+    pub fn finish(s: *Server, id: b.Stream) ![]const b.Tree {
+        const index = try s.resolve(id, true);
+        return s.streams.items[index].items;
+    }
     fn resolve(s: *Server, id: b.Stream, consume: bool) !u32 {
         const n = @backingInt(id);
         if (n == 0 or n > s.handles.items.len) return error.UnknownBridgeStream;

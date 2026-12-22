@@ -1,0 +1,36 @@
+const std = @import("std");
+const c = @import("client.zig");
+const b = @import("bridge.zig");
+const Server = @import("server.zig").Server;
+extern "c" fn clock_gettime_nsec_np(id: c_int) u64;
+
+export fn exercise(single: c.Client, pair: c.Client) callconv(.c) c_int {
+    run(single, pair) catch |err| {
+        std.debug.print("oracle {s}\n", .{@errorName(err)});
+        return 1;
+    };
+    return 0;
+}
+
+fn run(single: c.Client, pair: c.Client) !void {
+    const span: b.Span = @fromBackingInt(1);
+    const n = 100000;
+    for (0..5) |i| {
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var s = Server{ .a = a, .spans = &.{.{ .start = 0, .end = 1, .file = "input", .local = null, .parent = null, .source = span, .line = 1, .column = 1, .text = "+" }} };
+        const scratch = try a.alloc(u8, 4 << 20);
+        const trees = try a.alloc(b.Tree, n);
+        @memset(trees, .{ .punct = .{ .ch = '+', .joint = false, .span = span } });
+        const input = try s.input(trees);
+        const inputs = [_]b.Stream{ try s.input(&.{}), input };
+        const start = clock_gettime_nsec_np(6);
+        const output = try c.expand(&s, if (i % 2 == 0) single else pair, scratch, @splat(span), inputs[if (i % 2 == 0) @as(usize, 1) else 0..]) orelse return error.EmptyExpansion;
+        const elapsed = clock_gettime_nsec_np(6) - start;
+        const result = try s.finish(output);
+        if (result.len != n) return error.WrongTokenCount;
+        for (result) |tree| if (tree != .punct or !std.meta.eql(tree.punct, trees[0].punct)) return error.WrongToken;
+        std.debug.print("{d} tokens {d} ns\n", .{ n, elapsed });
+    }
+}
