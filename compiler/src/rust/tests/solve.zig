@@ -477,6 +477,17 @@ test "rust.body the type behind an `impl Trait` is `Send` where its body says so
     try table.end();
 }
 
+test "rust.items an opaque type written in a bound of another knows what their function asks" {
+    var table: Table = .{ .after = " #[lang=\"sized\"] trait Sized{} trait I{type T;} trait P<X>{} struct N<X:C>(X); trait C{} struct O<X>(X); impl<X> I for O<X>{type T=X;} impl<X,Y> P<Y> for O<X>{}" };
+    table.items("fn f<X>(x:X)->impl I<T=impl P<X>>{O(O(x))}", null);
+    table.items("fn f<X:C>(x:X)->impl I<T=impl P<N<X>>>{O(O(x))}", null);
+    table.items("fn f<X>(x:X)->impl I<T=impl P<N<X>>>{O(O(x))}", null);
+    table.items("fn f<X>(x:X)->impl P<N<X>>{O(x)}", null);
+    table.items("fn f<X>(x:X)->impl I<T=N<X>>{O(loop{})}", "E0277");
+    table.items("fn f<X>(x:X,y:impl P<N<X>>){}", "E0277");
+    try table.end();
+}
+
 test "rust.body a path on an open type finds the traits in scope" {
     var table: Table = .{ .after = " #[lang=\"sized\"] trait Sized{} trait D{fn make()->Self;} struct Z; impl D for u8{fn make()->u8{0}} impl D for Z{fn make()->Z{Z}}" };
     // Every verdict is rustc's.
