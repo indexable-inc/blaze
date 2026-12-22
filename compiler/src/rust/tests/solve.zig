@@ -1023,6 +1023,7 @@ test "rust.body `[x; _]` takes its length from where it goes" {
     t.row("fn f(x:&u8)->[&u8;1]{[x;_]}", null);
     t.row("fn f(x:&mut u8)->[&mut u8;2]{[x;_]}", true);
     t.row("fn f<const N:usize>()->[u8;N]{[0;_]}", null);
+    t.row("fn f(x:M<3>)->usize{x.l()} struct M<const N:usize>; trait B{} struct I<const N:usize>; impl B for I<3>{} impl<const N:usize> M<{ N }> where I<{ N }>:B{fn l(self)->usize{N}}", null);
     try t.end();
 }
 test "rust.body a value unsizes from what the goals say it is, also where a bound says how" {
