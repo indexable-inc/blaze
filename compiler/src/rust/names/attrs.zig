@@ -333,9 +333,10 @@ test "rust.names forwarded meta and literal fragments in conditional attributes"
             return
             \\#[rustc_builtin_macro(stringify)] macro_rules! spelling { () => {} }
             \\#[rustc_builtin_macro(concat)] macro_rules! join { () => {} }
+            \\macro_rules! prefix { ($s:expr) => { join!("prefix", $s) } }
             \\#[lang = spelling!(example)]
             \\#[rustc_diagnostic_item = join!(spelling!(example), "_tag")]
-            \\fn tagged() {}
+            \\fn tagged() { let _ = prefix!("suffix"); }
             \\macro_rules! declare {
             \\    ($pred:meta, $width:literal, $key:literal) => {
             \\        #[cfg(all($pred, target_pointer_width = $width))]
@@ -455,7 +456,7 @@ fn evaluate(c: *Crate, d: ids.Def, v: tt.View, r: cfg.Range, depth: u32) anyerro
 
 // Delay nested expansion until the resolved builtin requests literals.
 // A builtin that consumes raw syntax must see the original token trees.
-fn eager(c: *Crate, d: ids.Def, v: tt.View, r: cfg.Range, depth: u32) !tt.View {
+pub fn eager(c: *Crate, d: ids.Def, v: tt.View, r: cfg.Range, depth: u32) !tt.View {
     const len = r.end - r.start + 1;
     const tags = try c.a.alloc(Tag, len);
     const text = try c.a.alloc(ids.Symbol, len);

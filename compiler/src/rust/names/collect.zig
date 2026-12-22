@@ -334,7 +334,15 @@ fn invoke(c: *Crate, d: Def, p: Place, args: tree.Range, scope: Def) !@import(".
     const raw_first = @backingInt(args.start);
     const raw_last = @backingInt(args.end);
     if (m.builtin) |key| {
-        return @import("builtin.zig").expand(c, h, scope, c.text(if (key == .empty) r.name else key), p, raw_first, raw_last);
+        const builtin = @import("builtin.zig");
+        const name = c.text(if (key == .empty) r.name else key);
+        return builtin.expand(c, h, c.table.enclosingModule(c.scope(scope)), name, p, raw_first, raw_last) catch |err| switch (err) {
+            error.ExpectedLiteral => {
+                const view = try attrs.eager(c, scope, c.view(p.buffer), .{ .start = raw_first, .end = raw_last }, 0);
+                return builtin.run(c.a, name, view, 0, @intCast(view.tokens.tags.len - 1), .{ .cfg = c.options.cfg, .env = c.options.env });
+            },
+            else => return err,
+        };
     }
     const normalized = try @import("tt.zig").macroInput(c.a, c.view(p.buffer), raw_first, raw_last);
     const input = normalized.view;
@@ -409,7 +417,7 @@ pub fn expandBody(c: *Crate, owner: Def, local: ?Def, p: Place, n: tree.Index, a
             return c.fault(p, .gap, c.text(seg[seg.len - 1]));
         };
         try c.record(path, .{ .res = .{ .def = d } });
-        break :blk try checked(c, d, p, args, c.table.enclosingModule(c.scope(owner))) orelse return;
+        break :blk try checked(c, d, p, args, owner) orelse return;
     };
     const v = tt.index(c.a, c.symbols, tokens, @fromBackingInt(0)) catch |err| return c.fault(p, .syntax, @errorName(err));
     _ = try c.parse(v, "", .{ .call = p }, kind);
