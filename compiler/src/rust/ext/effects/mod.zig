@@ -59,6 +59,13 @@ pub fn check(queue: anytype) !void {
             try sink.edges.append(a, target);
         } else {
             try @import("flow.zig").scan(a, &job.body, &sink);
+            if (job.assertions) |hooks| {
+                var it = hooks.valueIterator();
+                while (it.next()) |key| {
+                    const target = queue.ids.get(key.*) orelse return error.GapAssertInstance;
+                    try sink.edges.append(a, target.id);
+                }
+            }
         }
         local[i] = sink.bits;
     }

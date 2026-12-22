@@ -71,3 +71,13 @@ test "rust.ext_effects all three-function graphs agree with transitive closure" 
         }
     }
 }
+
+test "rust.ext_effects bounds assertions include the panic handler's foreign calls" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var out: mono.Product = .{};
+    const src = try std.mem.replaceOwned(u8, a, mono.bounds_fixture, "fn get(", "#[blaze::noalloc] fn get(");
+    try std.testing.expectError(error.EffectViolation, mono.single(a, src, null, &out));
+    try std.testing.expectEqualStrings("Forbidden effect alloc in get -> <bounds> -> failed -> exit", out.fault.?);
+}
