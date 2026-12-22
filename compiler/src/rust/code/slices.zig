@@ -129,7 +129,7 @@ pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
 const eval = @import("eval.zig");
 pub fn evalCast(self: *eval.Frame, dst: eval.Slot, c: @FieldType(g.Rvalue, "cast")) !void {
     const src = try self.pointerOperand(c.value);
-    const ptr = try self.mem.readPointer(src.address, 8);
+    const ptr = try self.mem.readPointer(src.address, src.by(8));
     var len: ?u64 = null;
     if (c.kind == .unsize) {
         const ends = try records.unsized(self.ts, self.table, try self.pointee(src.t), try self.pointee(dst.t));
@@ -138,8 +138,8 @@ pub fn evalCast(self: *eval.Frame, dst: eval.Slot, c: @FieldType(g.Rvalue, "cast
         if (self.ts.tag(to) == .dynamic) {
             const vtable = try self.vtables.metadata(self, from, to);
             try self.consume(c.value, src);
-            try self.mem.writePointer(dst.address, 8, ptr);
-            return self.mem.writePointer(try self.mem.offset(dst.address, 8), 8, vtable);
+            try self.mem.writePointer(dst.address, dst.by(8), ptr);
+            return self.mem.writePointer(try self.mem.offset(dst.address, 8), dst.by(8), vtable);
         }
         if (self.ts.tag(from) != .array or self.ts.tag(to) != .slice) return error.GapSliceCast;
         const arr = try self.array(from);
@@ -149,22 +149,22 @@ pub fn evalCast(self: *eval.Frame, dst: eval.Slot, c: @FieldType(g.Rvalue, "cast
         if (!fat(self.ts, self.table, src.t)) return error.InvalidSlice;
         try keeps(self.ts, self.table, try self.pointee(src.t), try self.pointee(dst.t));
         if (try meta(self.ts, self.table, dst.t) == .vtable) {
-            const vtable = try self.mem.readPointer(try self.mem.offset(src.address, 8), 8);
+            const vtable = try self.mem.readPointer(try self.mem.offset(src.address, 8), src.by(8));
             try self.consume(c.value, src);
-            try self.mem.writePointer(dst.address, 8, ptr);
-            return self.mem.writePointer(try self.mem.offset(dst.address, 8), 8, vtable);
+            try self.mem.writePointer(dst.address, dst.by(8), ptr);
+            return self.mem.writePointer(try self.mem.offset(dst.address, 8), dst.by(8), vtable);
         }
-        len = @intCast(try self.mem.read(try self.mem.offset(src.address, 8), 8, 8));
+        len = @intCast(try self.mem.read(try self.mem.offset(src.address, 8), 8, src.by(8)));
     }
     try self.consume(c.value, src);
-    try self.mem.writePointer(dst.address, 8, ptr);
-    if (len) |n| try self.mem.write(try self.mem.offset(dst.address, 8), 8, 8, n);
+    try self.mem.writePointer(dst.address, dst.by(8), ptr);
+    if (len) |n| try self.mem.write(try self.mem.offset(dst.address, 8), 8, dst.by(8), n);
 }
 pub fn evalLen(self: *eval.Frame, op: g.Operand) !u128 {
     const src = try self.pointerOperand(op);
     if (!fat(self.ts, self.table, src.t)) return error.GapPointerMetadata;
     if (try meta(self.ts, self.table, src.t) == .vtable) return error.GapDynMetadata;
-    const len = try self.mem.read(try self.mem.offset(src.address, 8), 8, 8);
+    const len = try self.mem.read(try self.mem.offset(src.address, 8), 8, src.by(8));
     try self.consume(op, src);
     return len;
 }
@@ -174,12 +174,12 @@ pub fn evalRaw(self: *eval.Frame, dst: eval.Slot, ag: @FieldType(g.Rvalue, "aggr
     const args = try lower.range(g.Operand, self.body.operands, ag.fields);
     const src = try self.pointerOperand(args[0]);
     if (self.ts.tag(src.t) != .ptr or fat(self.ts, self.table, src.t)) return error.InvalidRawPointer;
-    const data = try self.mem.readPointer(src.address, 8);
+    const data = try self.mem.readPointer(src.address, src.by(8));
     try self.consume(args[0], src);
     const len = try self.operand(args[1]);
     if (len.t != ty.Ty.prim(.usize)) return error.InvalidRawPointer;
-    try self.mem.writePointer(dst.address, 8, data);
-    try self.mem.write(try self.mem.offset(dst.address, 8), 8, 8, len.bits);
+    try self.mem.writePointer(dst.address, dst.by(8), data);
+    try self.mem.write(try self.mem.offset(dst.address, 8), 8, dst.by(8), len.bits);
 }
 test "rust.code array unsizing, slice metadata and indexed subslices" {
     const native = @import("native_test.zig");

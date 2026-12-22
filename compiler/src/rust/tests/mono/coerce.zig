@@ -90,3 +90,24 @@ test "rust.code pointers and integers behind a pattern" {
     };
     try std.testing.expectEqual(0, failed);
 }
+
+test "rust.code constants read and write packed fields" {
+    const prelude =
+        \\#[repr(C,packed)] struct P{a:u8,n:u32,w:u64} #[repr(C,packed(2))] struct Two{a:u8,n:u64,s:[u16;2]} #[repr(C,packed)] struct Refs<'a>{a:u8,r:&'a i32,s:&'a [i32]}
+        \\#[repr(C)] struct Whole{x:u32,y:u32} #[repr(C,packed)] struct Holds{a:u8,w:Whole,o:Maybe<u32>} enum Maybe<T>{No,Yes(T)}
+        \\
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var failed: usize = 0;
+    for ([_][]const u8{
+        "const fn run()->i32{let mut p=P{a:1,n:30,w:5}; p.n=p.n+1; p.n as i32+p.w as i32+p.a as i32}",
+        "const fn run()->i32{let mut p=Two{a:1,n:30,s:[2,3]}; p.s[1]=4; p.n as i32+p.s[0] as i32+p.s[1] as i32+p.a as i32}",
+        "const fn run()->i32{let x=30; let y=[1,7]; let p=Refs{a:1,r:&x,s:&y}; *p.r+p.s[1]}",
+        "const fn run()->i32{let mut p=Holds{a:1,w:Whole{x:1,y:2},o:Maybe::No}; p.w=Whole{x:20,y:10}; p.w.y=11; p.o=Maybe::Yes(5); match p.o{Maybe::Yes(n)=>p.w.x as i32+p.w.y as i32+n as i32+p.a as i32,Maybe::No=>0}}",
+    }) |case| @import("../programs.zig").expectSource(try std.mem.concat(arena.allocator(), u8, &.{ prelude, case, " const K:i32=run(); fn f()->i32{if K==37 {run()} else {K+1000}}" }), 37) catch |err| {
+        std.debug.print("case {t}: {s}\n", .{ err, case });
+        failed += 1;
+    };
+    try std.testing.expectEqual(0, failed);
+}

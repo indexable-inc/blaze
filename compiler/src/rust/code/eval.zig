@@ -23,7 +23,23 @@ fn range(comptime T: type, items: []const T, r: graph.Range) ![]const T {
     return items[r.start..][0..r.len];
 }
 
-pub const Slot = struct { address: Pointer, t: ty.Ty, len: ?u64 = null, vtable: ?Pointer = null, variant: ?u32 = null };
+pub const Slot = struct {
+    address: Pointer,
+    t: ty.Ty,
+    len: ?u64 = null,
+    vtable: ?Pointer = null,
+    variant: ?u32 = null,
+    /// The alignment that packed structs on the way here leave. A dereference starts anew.
+    most: u32 = free,
+
+    const free: u32 = 1 << 31;
+    pub fn by(s: Slot, alignment: u32) u32 {
+        return @min(s.most, alignment);
+    }
+    pub fn part(s: Slot, mem: *const memory.Memory, t: ty.Ty, offset: u64) !Slot {
+        return .{ .t = t, .address = try mem.offset(s.address, @intCast(offset)), .most = s.most };
+    }
+};
 pub const Value = struct { bits: u128, t: ty.Ty };
 
 const Shape = struct { size: u64, alignment: u32, elements: u64 = 0, offsets: [2]i64 = .{ 0, 0 } };
@@ -60,9 +76,9 @@ pub const Frame = struct {
         stride: u64,
         shape: Shape,
 
-        fn at(arr: Array, mem: *memory.Memory, base: Pointer, index: u64) !Slot {
+        fn at(arr: Array, mem: *memory.Memory, base: Slot, index: u64) !Slot {
             if (index >= arr.len) return error.OutOfBounds;
-            return .{ .t = arr.elem, .address = try mem.offset(base, @intCast(index * arr.stride)) };
+            return base.part(mem, arr.elem, index * arr.stride);
         }
     };
 
@@ -168,10 +184,11 @@ pub const Frame = struct {
             .deref => {
                 slot.len = null;
                 if (try slices.meta(self.ts, self.table, slot.t) == .vtable) {
-                    slot.vtable = try self.mem.readPointer(try self.mem.offset(slot.address, 8), 8);
-                } else if (slices.fat(self.ts, self.table, slot.t)) slot.len = @intCast(try self.mem.read(try self.mem.offset(slot.address, 8), 8, 8));
+                    slot.vtable = try self.mem.readPointer(try self.mem.offset(slot.address, 8), slot.by(8));
+                } else if (slices.fat(self.ts, self.table, slot.t)) slot.len = @intCast(try self.mem.read(try self.mem.offset(slot.address, 8), 8, slot.by(8)));
                 slot.t = try self.pointee(slot.t);
-                slot.address = try self.mem.readPointer(slot.address, 8);
+                slot.address = try self.mem.readPointer(slot.address, slot.by(8));
+                slot.most = Slot.free;
             },
             .field => |f| {
                 if (records.nominal(self.ts, slot.t)) {
@@ -185,6 +202,7 @@ pub const Frame = struct {
                     const begin = try rec.offset(f);
                     const at = if (begin.dynamic) try @import("measure.zig").evaluateTail(self, rec, begin.at, slot.vtable orelse return error.InvalidVtable) else begin.at;
                     slot.address = try self.mem.offset(slot.address, @intCast(at));
+                    if (rec.pack) |most| slot.most = slot.by(most);
                     slot.t = f.ty;
                     continue;
                 }
@@ -200,12 +218,12 @@ pub const Frame = struct {
                 if (id >= self.locals.len) return error.InvalidLocal;
                 if (self.body.locals[id].ty != ty.Ty.prim(.usize)) return error.InvalidIndexType;
                 const n = try self.read(.{ .address = self.locals[id] orelse return error.DeadLocal, .t = .prim(.usize) });
-                slot = try (try self.sequence(slot)).at(self.mem, slot.address, @intCast(n));
+                slot = try (try self.sequence(slot)).at(self.mem, slot, @intCast(n));
             },
             .constant_index => |ci| {
                 const arr = try self.sequence(slot);
                 if (ci.min_len > arr.len or ci.offset > arr.len) return error.OutOfBounds;
-                slot = try arr.at(self.mem, slot.address, if (ci.from_end) arr.len - ci.offset else ci.offset);
+                slot = try arr.at(self.mem, slot, if (ci.from_end) arr.len - ci.offset else ci.offset);
             },
             .subslice => |sub| {
                 const arr = try self.sequence(slot);
@@ -227,7 +245,7 @@ pub const Frame = struct {
 
     fn read(self: *Frame, slot: Slot) !u128 {
         const int = try Int.storage(self.ts, slot.t);
-        const bits = try self.mem.read(slot.address, int.bytes, int.bytes);
+        const bits = try self.mem.read(slot.address, int.bytes, slot.by(int.bytes));
         try validate(slot.t, bits);
         return bits;
     }
@@ -236,7 +254,7 @@ pub const Frame = struct {
         const int = try Int.storage(self.ts, slot.t);
         const value = bits & int.mask();
         try validate(slot.t, value);
-        try self.mem.write(slot.address, int.bytes, int.bytes, value);
+        try self.mem.write(slot.address, int.bytes, slot.by(int.bytes), value);
     }
 
     fn validate(t: ty.Ty, value: u128) !void {
@@ -286,7 +304,7 @@ pub const Frame = struct {
                     if (dst.t != src.t) return error.InvalidAssignment;
                     const s = try self.shape(dst.t);
                     try self.charge(s.elements);
-                    try self.mem.copy(dst.address, src.address, s.size, s.alignment, false);
+                    try self.mem.copy(dst.address, src.address, s.size, dst.by(src.by(s.alignment)), false);
                     if (op == .move and !std.meta.eql(src.address, dst.address)) try self.mem.uninit(src.address, s.size);
                 },
                 .constant => |c| {
@@ -319,7 +337,7 @@ pub const Frame = struct {
                 if (kind == .checked) {
                     if (try self.checkedType(dst.t) != x.t) return error.InvalidCheckedType;
                     const pair = try self.shape(dst.t);
-                    try self.write(.{ .address = try self.mem.offset(dst.address, pair.offsets[0]), .t = x.t }, result.bits);
+                    try self.write(try dst.part(self.mem, x.t, @intCast(pair.offsets[0])), result.bits);
                     try self.mem.write(try self.mem.offset(dst.address, pair.offsets[1]), 1, 1, @intFromBool(result.overflow));
                 } else try self.write(dst, result.bits);
             },
@@ -343,7 +361,7 @@ pub const Frame = struct {
                 if (c.kind == .transmute or c.kind == .witness) if (try self.reinterpret(dst, c.value)) return;
                 if (c.kind == .expose_address) {
                     const src = try self.pointerOperand(c.value);
-                    const p = try self.mem.readPointer(src.address, 8);
+                    const p = try self.mem.readPointer(src.address, src.by(8));
                     try self.consume(c.value, src);
                     // An allocation has no address yet.
                     if (p.id != 0) return error.GapExposedAddress;
@@ -355,7 +373,7 @@ pub const Frame = struct {
                     if ((try self.shape(dst.t)).size != n) return error.InvalidTransmuteSize;
                     return self.mem.write(dst.address, n, 1, v.bits);
                 }
-                if (c.kind == .with_exposed_provenance) return self.mem.writePointer(dst.address, 8, .{ .offset = @truncate((try Int.of(self.ts, v.t)).extend(v.bits)) });
+                if (c.kind == .with_exposed_provenance) return self.mem.writePointer(dst.address, dst.by(8), .{ .offset = @truncate((try Int.of(self.ts, v.t)).extend(v.bits)) });
                 const bits = switch (c.kind) {
                     .int_to_int => blk: {
                         _ = try Int.of(self.ts, dst.t);
@@ -388,12 +406,12 @@ pub const Frame = struct {
             inline .ref, .raw_ref => |r| {
                 const src = try self.place(r.place);
                 if (try self.pointee(dst.t) != src.t) return error.InvalidReference;
-                try self.mem.writePointer(dst.address, 8, src.address);
+                try self.mem.writePointer(dst.address, dst.by(8), src.address);
                 // A thin field inside a wide place takes no metadata with it.
                 switch (try slices.meta(self.ts, self.table, dst.t)) {
                     .none, .foreign => {},
-                    .length => try self.mem.write(try self.mem.offset(dst.address, 8), 8, 8, src.len orelse return error.InvalidSlice),
-                    .vtable => try self.mem.writePointer(try self.mem.offset(dst.address, 8), 8, src.vtable orelse return error.InvalidVtable),
+                    .length => try self.mem.write(try self.mem.offset(dst.address, 8), 8, dst.by(8), src.len orelse return error.InvalidSlice),
+                    .vtable => try self.mem.writePointer(try self.mem.offset(dst.address, 8), dst.by(8), src.vtable orelse return error.InvalidVtable),
                 }
             },
             .size_of => |t| try self.write(dst, (try self.shape(t)).size),
@@ -404,15 +422,15 @@ pub const Frame = struct {
                 try self.charge(arr.len);
                 if (self.ts.tag(arr.elem) != .prim) {
                     if (arr.len == 0) return;
-                    const first = try arr.at(self.mem, dst.address, 0);
+                    const first = try arr.at(self.mem, dst, 0);
                     if (rep.value == .constant and rep.value.constant.ty != first.t) return error.InvalidArrayElement;
                     try self.assign(first, .{ .use = rep.value });
-                    for (1..arr.len) |i| try self.mem.copy((try arr.at(self.mem, dst.address, i)).address, first.address, arr.stride, 1, true);
+                    for (1..arr.len) |i| try self.mem.copy((try arr.at(self.mem, dst, i)).address, first.address, arr.stride, 1, true);
                     return;
                 }
                 const val = try self.operand(rep.value);
                 if (val.t != arr.elem) return error.InvalidArrayElement;
-                for (0..arr.len) |i| try self.write(try arr.at(self.mem, dst.address, i), val.bits);
+                for (0..arr.len) |i| try self.write(try arr.at(self.mem, dst, i), val.bits);
             },
             .thread_local => |def| try self.loaded.threadAddressEval(self, dst, def),
             .discriminant => |src| try self.write(dst, try enums.evalDiscriminant(self, try self.place(src))),
@@ -444,7 +462,7 @@ pub const Frame = struct {
                     if (val.t != arr.elem) return error.InvalidArrayElement;
                     bits.* = val.bits;
                 }
-                for (self.elements.items, 0..) |bits, i| try self.write(try arr.at(self.mem, dst.address, i), bits);
+                for (self.elements.items, 0..) |bits, i| try self.write(try arr.at(self.mem, dst, i), bits);
             },
             .runtime_check => |kind| {
                 if (dst.t != ty.Ty.bool) return error.InvalidCheckType;
@@ -668,7 +686,7 @@ fn leaf(frame: *Frame, s: Slot) anyerror!ty.Term {
         .array, .slice => {
             const arr = try frame.sequence(s);
             for (0..std.math.cast(usize, arr.len) orelse return error.GapStructuralConstant) |i|
-                try out.append(frame.a, .of(.const_, try leaf(frame, try arr.at(frame.mem, s.address, i))));
+                try out.append(frame.a, .of(.const_, try leaf(frame, try arr.at(frame.mem, s, i))));
         },
         .tuple, .adt => if (s.t != ty.Ty.unit) {
             const rec = try records.lookup(frame.table, s.t);
@@ -681,13 +699,15 @@ fn leaf(frame: *Frame, s: Slot) anyerror!ty.Term {
                 fields = e.variants[variant];
                 offsets = if (fields.len == 0) &.{} else e.info.variants[variant].offsets;
             }
-            for (fields, offsets) |t, off| try out.append(frame.a, .of(.const_, try leaf(frame, .{ .t = t, .address = try frame.mem.offset(s.address, @intCast(off)) })));
+            var whole = s;
+            if (rec.pack) |most| whole.most = s.by(most);
+            for (fields, offsets) |t, off| try out.append(frame.a, .of(.const_, try leaf(frame, try whole.part(frame.mem, t, off))));
         },
         // Equal contents are equal values, wherever they are.
         .ref => |r| {
             if (r.mutability == .mut or r.ty == ty.Ty.prim(.str) or ts.tag(r.ty) == .dynamic) return error.GapStructuralReference;
-            const len: ?u64 = if (ts.tag(r.ty) == .slice) @intCast(try frame.mem.read(try frame.mem.offset(s.address, 8), 8, 8)) else null;
-            try out.append(frame.a, .of(.const_, try leaf(frame, .{ .t = r.ty, .address = try frame.mem.readPointer(s.address, 8), .len = len })));
+            const len: ?u64 = if (ts.tag(r.ty) == .slice) @intCast(try frame.mem.read(try frame.mem.offset(s.address, 8), 8, s.by(8))) else null;
+            try out.append(frame.a, .of(.const_, try leaf(frame, .{ .t = r.ty, .address = try frame.mem.readPointer(s.address, s.by(8)), .len = len })));
         },
         else => return error.GapStructuralConstant,
     }

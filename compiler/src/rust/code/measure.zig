@@ -101,19 +101,23 @@ pub fn emit(c: *lower.Context, fact: Fact, dest: places.Slot, args: []const g.Op
 const Evaluated = struct {
     const Number = u64;
     frame: *eval.Frame,
-    /// The address of the word beside the pointer, or that word when it is a known vtable.
-    beside: ?@import("memory.zig").Pointer = null,
+    /// The pointer to the measured value, or the vtable when that is known.
+    held: ?eval.Slot = null,
     vtable: ?@import("memory.zig").Pointer = null,
 
     fn number(_: Evaluated, n: u64) !u64 {
         return n;
     }
     fn header(m: Evaluated, fact: Fact) !u64 {
-        const info = (try m.frame.vtables.of(m.vtable orelse try m.frame.mem.readPointer(m.beside.?, 8))).info;
+        const info = (try m.frame.vtables.of(m.vtable orelse vtable: {
+            const held = m.held orelse return error.InvalidVtable;
+            break :vtable try m.frame.mem.readPointer(try m.frame.mem.offset(held.address, 8), held.by(8));
+        })).info;
         return if (fact == .size) info.size else info.alignment;
     }
     fn times(m: Evaluated, n: u64) !u64 {
-        return std.math.mul(u64, @intCast(try m.frame.mem.read(m.beside orelse return error.InvalidSlice, 8, 8)), n);
+        const held = m.held orelse return error.InvalidSlice;
+        return std.math.mul(u64, @intCast(try m.frame.mem.read(try m.frame.mem.offset(held.address, 8), 8, held.by(8))), n);
     }
     fn add(_: Evaluated, x: u64, y: u64) !u64 {
         return std.math.add(u64, x, y);
@@ -132,7 +136,7 @@ const Evaluated = struct {
 pub fn evaluate(f: *eval.Frame, fact: Fact, dest: eval.Slot, args: []const g.Operand) !void {
     if (args.len != 1) return error.CallArity;
     const src = try f.pointerOperand(args[0]);
-    const m = try measure(Evaluated{ .frame = f, .beside = try f.mem.offset(src.address, 8) }, f.ts, f.table, try f.pointee(src.t));
+    const m = try measure(Evaluated{ .frame = f, .held = src }, f.ts, f.table, try f.pointee(src.t));
     try f.consume(args[0], src);
     try f.write(dest, if (fact == .size) m.size else m.alignment);
 }

@@ -322,13 +322,16 @@ pub fn evalFields(self: *eval.Frame, dst: eval.Slot, ops: g.Range, fields: []con
     const operands = try lower.range(g.Operand, self.body.operands, ops);
     if (operands.len != fields.len) return error.InvalidRecord;
     const info = try self.shape(dst.t);
-    const temp = try self.mem.alloc(self.a, info.size, info.alignment);
+    var temp: eval.Slot = .{ .t = dst.t, .address = try self.mem.alloc(self.a, info.size, info.alignment) };
+    if (nominal(self.ts, dst.t)) if ((try lookup(self.table, dst.t)).pack) |most| {
+        temp.most = temp.by(most);
+    };
     for (operands, fields, offsets) |op, t, off| {
         if (op == .constant and op.constant.ty != t) return error.InvalidField;
-        try self.assign(.{ .t = t, .address = try self.mem.offset(temp, @intCast(off)) }, .{ .use = op });
+        try self.assign(try temp.part(self.mem, t, off), .{ .use = op });
     }
-    try self.mem.copy(dst.address, temp, info.size, info.alignment, true);
-    try self.mem.free(temp);
+    try self.mem.copy(dst.address, temp.address, info.size, dst.by(info.alignment), true);
+    try self.mem.free(temp.address);
 }
 
 test "rust.code record field projections preserve both words" {

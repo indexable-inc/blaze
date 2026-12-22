@@ -195,7 +195,7 @@ pub fn evaluate(f: *eval.Frame, s: Spec, dest: eval.Slot, args: []const g.Operan
     if (places.pointer(f.ts, elem)) return error.GapAtomicPointer;
     const t = try s.integer(f.ts, f.table, elem, dest.t);
     const bytes = t.bits / 8;
-    const address = try f.mem.readPointer(src.address, 8);
+    const address = try f.mem.readPointer(src.address, src.by(8));
     try f.consume(args[0], src);
     var values: [2]u128 = .{ 0, 0 };
     for (args[1..], 0..) |arg, i| {
@@ -224,6 +224,6 @@ pub fn evaluate(f: *eval.Frame, s: Spec, dest: eval.Slot, args: []const g.Operan
     if (new) |value| try f.mem.write(address, bytes, bytes, value & (@as(u128, std.math.maxInt(u128)) >> @intCast(128 - @as(u32, t.bits))));
     if (s.kind != .compare_exchange) return f.write(dest, old);
     const shape = try f.shape(dest.t);
-    try f.write(.{ .t = elem, .address = try f.mem.offset(dest.address, shape.offsets[0]) }, old);
-    try f.write(.{ .t = ty.Ty.bool, .address = try f.mem.offset(dest.address, shape.offsets[1]) }, @intFromBool(old == x));
+    try f.write(try dest.part(f.mem, elem, @intCast(shape.offsets[0])), old);
+    try f.write(try dest.part(f.mem, ty.Ty.bool, @intCast(shape.offsets[1])), @intFromBool(old == x));
 }
