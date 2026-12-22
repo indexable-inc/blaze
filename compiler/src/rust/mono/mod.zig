@@ -185,6 +185,7 @@ pub const Key = struct {
         return .{ .def = d, .args = args };
     }
 };
+const Question = struct { term: T, args: T };
 const Narrow = struct { key: Key, in_const: bool };
 pub const Queue = struct {
     a: A,
@@ -221,6 +222,8 @@ pub const Queue = struct {
     hidden: IdMap(T, T) = .empty,
     type_names: types.digest.Names = .{},
     records: code.records_api.Table = .empty,
+    /// What `represent` answered. The instances with one list of arguments ask the same again and again.
+    represented: IdMap(Question, T) = .empty,
     layout: layouts.Cache(*DB.Worker),
 
     panic: @import("../package/cfg.zig").Panic = .abort,
@@ -467,7 +470,11 @@ pub const Queue = struct {
     /// The type a value has in code. A function item keeps the name the program gives it, wherever it
     /// stands, so that one type has one form. `demand` finds what runs under that name.
     pub fn represent(self: *Queue, term: T, args: T) anyerror!T {
-        return self.settled(try witness.represent(self.ts, try self.concrete(term, args)));
+        const key: Question = .{ .term = term, .args = if (self.ts.flags(term).has_param) args else T.no_args };
+        if (self.represented.get(key)) |known| return known;
+        const t = try self.settled(try witness.represent(self.ts, try self.concrete(term, args)));
+        try self.represented.put(self.a, key, t);
+        return t;
     }
 
     /// Follows the parts `witness.represent` follows.
@@ -1112,7 +1119,8 @@ pub const Queue = struct {
             self.out.at = f.def;
             if (self.q.kind(f.def) != .closure and has(self.q, f.def, "naked")) {
                 if (self.asks != null) self.outside = true;
-                self.jobs.items[i].machine = try assembly.naked(self, try self.named(job.key), f.args, job.depth);
+                const machine = try assembly.naked(self, try self.named(job.key), f.args, job.depth);
+                self.jobs.items[i].machine = machine;
                 return;
             }
             if (try self.adopt(i)) return if (self.compare) self.confirm(i);
@@ -1495,7 +1503,8 @@ pub const Queue = struct {
             }
         } else for (self.jobs.items, 0..) |job, j| {
             self.out.at = self.ts.get(job.key).fn_def.def;
-            self.out.module.functions.items[j] = try self.lower(j, self.a);
+            const lowered = try self.lower(j, self.a);
+            self.out.module.functions.items[j] = lowered;
         }
         self.out.at = Def.none;
     }
@@ -1581,6 +1590,7 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
     try local.init(a);
     var queue: Queue = .{ .layout = .{ .arena = a, .types = q.types, .items = &q }, .a = a, .scratch = a, .q = &q, .out = out, .c = try .init(root, .intern), .tupled = try root.intern("rust-call"), .ts = .{ .global = db.types.global, .local = local }, .pool = .{ .allocator = a, .module = &out.module }, .panic = try root.options.cfg.panic() };
     queue.attach();
+    queue.solve_cache.wide = try .create(a);
     queue.compare = out.compare;
     queue.shared = try record.Store.open(db, .{ .panic = queue.panic, .target = out.target, .code = measurement == null or out.compare });
     defer if (queue.lane) |lane| queue.shared.?.giveBack(lane);

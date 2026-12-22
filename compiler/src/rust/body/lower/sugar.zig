@@ -97,11 +97,13 @@ pub fn rangeExpr(b: anytype, x: @FieldType(t.Node, "expr_range")) Error!h.Node {
     const start = try reserve(h.FieldInit, b.a, &b.fields, len);
     if (left) {
         const v = try b.expr(x.start);
-        b.fields.items[start] = .{ .name = try b.symbols.intern("start"), .value = v };
+        const first = try b.symbols.intern("start");
+        b.fields.items[start] = .{ .name = first, .value = v };
     }
     if (right) {
         const v = try b.expr(x.end);
-        b.fields.items[start + len - 1] = .{ .name = try b.symbols.intern("end"), .value = v };
+        const last = try b.symbols.intern("end");
+        b.fields.items[start + len - 1] = .{ .name = last, .value = v };
     }
     return .{ .struct_ = .{ .path = try lang(b, which), .fields = .{ .start = start, .len = len }, .base = .none } };
 }
@@ -229,8 +231,8 @@ const Fixture = struct {
     root: I,
     nested: []const I = &.{},
     const all = [_]ids.Def{ ids.Def.fromRaw(1), ids.Def.fromRaw(2) };
-    pub fn sources(self: *const @This()) []const defs.Source {
-        return @as(*const [1]defs.Source, @ptrCast(&self.src));
+    pub fn buffer(self: *const @This(), _: ids.Buffer) *const defs.Source {
+        return &self.src;
     }
     pub fn row(self: *const @This(), d: ids.Def) defs.Row {
         const index = d.raw();
@@ -267,7 +269,7 @@ test "rust.body loop and question sugar preserve origins and nested ranges" {
     const parsed = try @import("../../syntax/parse.zig").parseFull(a, &tokens);
     const tr = &parsed.tree;
     try testing.expectEqual(0, tr.errors.items.len);
-    const names = Fixture{ .src = .{ .tokens = tokens, .tree = tr.*, .from = .{ .file = "lower.rs" } }, .root = tr.list(tr.as(.root, .none).items)[0] };
+    const names = Fixture{ .src = .{ .tokens = tokens, .tree = tr.*, .mate = &.{}, .src = "", .from = .{ .file = "lower.rs" } }, .root = tr.list(tr.as(.root, .none).items)[0] };
     const body = try lower(a, &names, ids.Def.fromRaw(0), symbols);
     try testing.expectEqual(body.exprs.len, body.expr_origins.len);
     try testing.expectEqual(body.pats.len, body.pat_origins.len);
@@ -321,7 +323,7 @@ test "rust.body coroutine frames own nested const definitions" {
         const frame = if (tr.tag(outer_expr) == .expr_paren) tr.as(.expr_paren, outer_expr).value else outer_expr;
         const nested = [_]I{ frame, tail(tr, frame) };
         var names = Fixture{
-            .src = .{ .tokens = tokens, .tree = tr.*, .from = .{ .file = "lower.rs" } },
+            .src = .{ .tokens = tokens, .tree = tr.*, .mate = &.{}, .src = "", .from = .{ .file = "lower.rs" } },
             .root = root,
         };
         const owner = ids.Def.fromRaw(0);

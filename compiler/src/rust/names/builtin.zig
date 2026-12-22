@@ -178,9 +178,9 @@ fn select(a: A, v: tt.View, start: u32, end: u32, set: cfg.Set) !Tokens {
         i = arrow + 1;
         const block = tags[i] == .l_brace;
         const close = if (block) v.mate[i] else blk: {
-            var parsed = try @import("../syntax/parse.zig").parse(a, &v.tokens, .expr, i);
+            var parsed = try @import("../syntax/parse.zig").parse(a, &v.tokens, .arm_expr, i);
             defer parsed.tree.deinit(a);
-            if (parsed.tree.errors.items.len != 0 or parsed.end > end or (parsed.end < end and tags[parsed.end] != .comma)) return error.InvalidCfgArmExpression;
+            if (parsed.tree.errors.items.len != 0 or parsed.end > end) return error.InvalidCfgArmExpression;
             break :blk parsed.end;
         };
         if (close <= i or (block and close >= end)) return error.InvalidCfgArm;
@@ -358,6 +358,15 @@ test "rust.builtin values, selected token origins and expansion context" {
         try t.expectEqualStrings(case[2], symbols.get(out.text[0]));
         if (std.mem.eql(u8, case[0], "cfg_select")) try t.expectEqual(view.origin(10), out.origin.?[0]);
     }
+    // An arm that ends with a block needs no comma.
+    for ([_][]const u8{ "any() => if a { b } else { c } _ => d", "any() => match a {} all() => d, _ => e" }) |text| {
+        const view = try tt.lex(a, symbols, text, .rust2021);
+        const out = try run(a, "cfg_select", view, 0, @intCast(view.tokens.tags.len - 1), opts);
+        try t.expectEqual(2, out.tags.len);
+        try t.expectEqualStrings("d", symbols.get(out.text[0]));
+    }
+    const open = try tt.lex(a, symbols, "any() => a _ => d", .rust2021);
+    try t.expectError(error.InvalidCfgArmExpression, run(a, "cfg_select", open, 0, @intCast(open.tokens.tags.len - 1), opts));
     const empty = try tt.lex(a, symbols, "", .rust2024);
     try t.expectError(error.UnsupportedBuiltin, run(a, "unknown", empty, 0, 0, opts));
     const arg = try tt.lex(a, symbols, "\"{}\"", .rust2024);
@@ -393,9 +402,9 @@ pub fn expand(c: *Crate, h: *const Crate, scope: ids.Def, name: []const u8, p: P
 fn expandInner(c: *Crate, h: *const Crate, scope: ids.Def, name: []const u8, p: Place, start: u32, end: u32) !Tokens {
     const v = c.view(p.buffer);
     var at = p;
-    while (!c.builtins.files.contains(at.buffer) and c.sources()[@backingInt(at.buffer)].from == .call) at = c.sources()[@backingInt(at.buffer)].from.call;
-    const file = c.sources()[@backingInt(at.buffer)];
-    const loc = c.builtins.files.get(at.buffer) orelse input.Included{ .file = file.from.file, .source = c.data.items[@backingInt(at.buffer)].src };
+    while (!c.builtins.files.contains(at.buffer) and c.buffer(at.buffer).from == .call) at = c.buffer(at.buffer).from.call;
+    const file = c.buffer(at.buffer).*;
+    const loc = c.builtins.files.get(at.buffer) orelse input.Included{ .file = file.from.file, .source = c.buffer(at.buffer).src };
     const key = if (std.mem.eql(u8, name, "unreachable")) Key.unreachable_ else std.meta.stringToEnum(Key, name) orelse return @import("builtin/special.zig").expand(c, p, name, start, end);
     const target: ids.Buffer = @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));
     var options: Options = .{ .cfg = c.options.cfg, .file = loc.file, .source = loc.source, .offset = if (file.tokens.starts) |s| s[@backingInt(file.tree.token(at.node))] else null, .read = c.options.read };
@@ -506,7 +515,8 @@ test "rust.builtin resolved aliases keep derive methods, user operands and progr
     try std.testing.expectEqual(13, std.mem.countScalar(@import("defs.zig").Kind, c.rows.items(.kind), .impl));
     const field = try c.intern("__Packed");
     var copies: usize = 0;
-    for (c.sources(), 0..) |src, buffer| {
+    for (c.buffers.items, 0..) |*held, buffer| {
+        const src = held.get();
         if (src.from != .call) continue;
         for (src.tokens.text, 0..) |word, i| {
             if (word != field or c.direct.contains(.{ .buffer = @fromBackingInt(@as(u32, @intCast(buffer))), .token = @intCast(i) })) continue;

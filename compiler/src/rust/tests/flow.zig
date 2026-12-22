@@ -1089,6 +1089,20 @@ test "rust.flow a bound on a parameter hides the impls that its projection could
 }
 
 // Every row was run through rustc.
+test "rust.flow a promise about a projection is one about the lifetimes that it names" {
+    const m = " trait Cf{type F<'d>; fn eq<'a>(a:&Self::F<'a>,b:&Self::F<'a>)->bool;} struct Mo<C:Cf>{v:Op<C::F<'static>>} enum Op<T>{O(T),N} fn conv<T,U>(t:T)->U{loop{}} fn need<'a,T:'a>(t:&T,r:&'a u8){} fn val<C:Cf>(m:&Mo<C>)->Op<&C::F<'_>>{loop{}}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'d,C:Cf>(d:&'d C::F<'static>)->&'d C::F<'d>{conv::<&'d C::F<'static>,&'d C::F<'d>>(d)}" ++ m, 0 },
+        .{ "fn f<C:Cf>(m:&Mo<C>)->Op<&C::F<'_>>{match &m.v{Op::O(v)=>Op::O(conv::<&C::F<'static>,&C::F<'_>>(v)),Op::N=>Op::N}}" ++ m, 0 },
+        .{ "fn f<'d,C:Cf>(m:&'d Mo<C>,v:&C::F<'d>)->bool{match val(m){Op::O(o)=>C::eq(o,v),Op::N=>false}}" ++ m, 0 },
+        .{ "fn f<'a,'b,C:Cf>(d:&'a C::F<'a>,e:&'b C::F<'b>,r:&'b u8){need::<'b,C::F<'b>>(e,r)}" ++ m, 0 },
+        .{ "fn f<'a,'b,C:Cf>(d:&'a C::F<'a>,e:&'b C::F<'b>,r:&'b u8){need::<'b,C::F<'a>>(d,r)}" ++ m, 1 },
+        .{ "fn f<'a,'b,C:Cf>(d:&'a C::F<'static>,e:&'b C::F<'b>,r:&'b u8){need::<'b,C::F<'static>>(d,r)}" ++ m, 1 },
+        .{ "fn f<'a,'b,C:Cf>(d:&'a C::F<'a>,e:&'b C::F<'b>)->bool{C::eq(d,e)}" ++ m, 1 },
+    });
+}
+
+// Every row was run through rustc.
 test "rust.flow a bound that names a projection is a bound by its value" {
     const m = " trait M<A>{fn m(&self,a:A){}} trait G{type V;} fn need<T:for<'a> M<&'a T>>(t:&T){}";
     try sources(false, [_]struct { []const u8, u16 }{
@@ -1377,10 +1391,12 @@ test "rust.flow an auto trait rests on an impl of another trait that no lifetime
         .{ "fn f(x:Li<Op<u8>,u8>,y:&u8) {let c=||{&x;y;}; need(c)} fn need<T:Sy>(t:T){} auto trait Sy{} struct Li<L,T>(*const u8,L,T); impl<L:Lk> Sy for Li<L,L::T> where L::T:Sy{} trait Lk{type T;} struct Op<T>(T); impl<T> Lk for Op<T>{type T=u8;} impl<'x,T:Sy> Sy for &'x T{}", 0 },
         .{ "fn f<T>(x:Li<Op<T>,u8>,y:&u8) {let c=||{&x;y;}; need(c)} fn need<T:Sy>(t:T){} auto trait Sy{} struct Li<L,T>(*const u8,L,T); impl<L:Lk> Sy for Li<L,L::T> where L::T:Sy{} trait Lk{type T;} struct Op<T>(T); impl<T> Lk for Op<T>{type T=u8;} impl<'x,T:Sy> Sy for &'x T{}", 0 },
         .{ "fn f<'a,X>(x:&'a Ay<X>) {need(At(x,&raw const *x))} fn need<T:Sy>(t:T){} auto trait Sy{} struct Ay<T>(T); struct At<H,T>(H,*const Ay<T>); impl<H:Lends<Ay<T>>,T> Sy for At<H,T>{} trait Lends<T>{} impl<T> Lends<T> for &T{}", 0 },
+        .{ "fn f<'a>(x:&'a At<St<'a>>) {need(x)} fn need<T:Sy>(t:T){} auto trait Sy{} struct At<T:Gi>(T::V); trait Gi{type V;} struct St<'x>(&'x i32); impl<'x> Gi for St<'x>{type V=Pp<'x>;} struct Pp<'x>(&'x i32,*const i32); impl !Sy for *const i32{} impl<'x> Sy for Pp<'x>{}", 0 },
     });
     try sources(false, [_]struct { enum { refused }, []const u8, u16 }{
         .{ .refused, "fn f<'a>(x:&'a i32) {need(At(W(x)))} fn need<T:Sy>(t:T){} auto trait Sy{} struct At<T>(T); impl<'p,T> Sy for At<T> where <Of<In<'p,T>> as Pr>::A:Sy{} struct In<'p,T>(&'p u8,T); struct Of<T>(T); trait Pr{type A;} impl<T> Pr for Of<T>{type A=T;} struct W<'x>(&'x i32); impl Sy for W<'static>{}", 1 },
         .{ .refused, "fn f<'a>(x:&'a i32) {let c=At(W(x)); need(c)} fn need<T:Sy>(t:T){} auto trait Sy{} struct At<T>(T); impl<T:Pr> Sy for At<T>{} trait Pr{} struct W<'x>(&'x i32); impl Pr for W<'static>{}", 1 },
+        .{ .refused, "fn f<'a>(x:&'a At<St<'a>>) {need(x)} fn need<T:Sy>(t:T){} auto trait Sy{} struct At<T:Gi>(T::V); trait Gi{type V;} struct St<'x>(&'x i32); impl<'x> Gi for St<'x>{type V=Pp<'x>;} struct Pp<'x>(&'x i32,*const i32); impl !Sy for *const i32{} impl Sy for Pp<'static>{}", 1 },
     });
 }
 
@@ -1563,6 +1579,13 @@ test "rust.flow a closure captures what a reference points at where another refe
         .{ "fn f<'a>(x:&'a u8)->impl Fn()+'a {k(||{v(x);})} fn k<F:Fn()>(f:F)->F{f} fn v<T>(x:T){}", 515 },
         .{ "fn f<'a>(x:&'a u8)->impl Fn()+'a {k(||{let y=x;})} fn k<F:Fn()>(f:F)->F{f}", 515 },
         .{ "fn f<'a>(x:u8)->impl Fn()+'a {k(||{v(&x);})} fn k<F:Fn()>(f:F)->F{f} fn v(x:&u8){}", 515 },
+    });
+}
+
+test "rust.flow rust.flow bounds whose arguments are one through a projection give one value" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<'a,T:I<O=u8>+M<<T as I>::O,R=&'a u8>+M<<U as I>::O,R=&'a u8>,U:I<O=u8>>(x:<T as M<u8>>::R)->&'a u8{x} trait I{type O;} trait M<X>{type R;}", 0 },
+        .{ "fn f<'a,'b,T:I<O=u8>+M<<T as I>::O,R=&'a u8>+M<<U as I>::O,R=&'a u8>,U:I<O=u8>>(x:<T as M<u8>>::R,y:&'b u8)->&'b u8{x} trait I{type O;} trait M<X>{type R;}", 1 },
     });
 }
 

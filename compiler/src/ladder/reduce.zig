@@ -136,7 +136,7 @@ const Oracle = struct {
         var front: session.Session = undefined;
         const c = try o.crate(a, src, &front);
         var v: Verdict = .{ .faults = c.faults().len };
-        const starts = c.sources()[0].tokens.starts.?;
+        const starts = c.buffers.items[0].get().tokens.starts.?;
         const d = for (0..c.rows.len) |i| {
             const d = try Def.init(c.options.id, @intCast(i));
             const p = c.row(d).place;
@@ -576,7 +576,7 @@ const Reach = struct {
     fn home(r: *const Reach, d: Def) ?I {
         if (d == Def.none or d.owner() != r.c.options.id) return null;
         var p = r.c.row(d).place;
-        while (r.c.sources()[@backingInt(p.buffer)].from == .call) p = r.c.sources()[@backingInt(p.buffer)].from.call;
+        while (r.c.buffer(p.buffer).from == .call) p = r.c.buffer(p.buffer).from.call;
         // The crate's own tree has more nodes: attributes that cfg_attr made.
         if (p.node == .none or @backingInt(p.node) >= r.owner.len) return null;
         const n = if (isItem(r.tree.tag(p.node))) p.node else r.owner[@backingInt(p.node)];
@@ -665,9 +665,9 @@ const Whole = struct {
         var cache = try project.registry(a, io);
         var replay = try Replay.open(a, io, std.fs.path.dirname(cache.src_dir).?);
         defer if (replay) |*r| r.close();
-        const p = try project.Package.open(a, lib, &cache, if (replay) |*r| r else null, .{ .dir = dir, .roots = &.{ std.fs.path.dirname(dir) orelse dir, cache.src_dir }, .goal = .library });
+        const p = try project.Package.open(a, lib, &cache, if (replay) |*r| r else null, .{ .dir = dir, .roots = &.{ std.fs.path.dirname(dir) orelse dir, cache.src_dir }, .goal = .main });
         w.front = p.front;
-        w.root = p.plan.built[p.root].?;
+        w.root = p.plan.built[p.roots[0]].?;
         w.db = try a.create(session.Database);
         w.db.* = try w.front.queries(1);
     }
@@ -851,7 +851,7 @@ fn run(io: Io, root: S, item: S, opts: Options, w: *Io.Writer) !u8 {
         const d = try find(a, c, &b, item, w);
         const p = c.row(d).place;
         if (@backingInt(p.buffer) != 0) return error.GapItemInsideMacroOutput;
-        first = .{ .src = src, .at = c.sources()[0].tokens.starts.?[@backingInt(nameToken(c.ast(p.buffer), p.node).?)] };
+        first = .{ .src = src, .at = c.buffers.items[0].get().tokens.starts.?[@backingInt(nameToken(c.ast(p.buffer), p.node).?)] };
         o.want = try b.reason(d);
         name = try pathOf(a, c, d);
     } else {

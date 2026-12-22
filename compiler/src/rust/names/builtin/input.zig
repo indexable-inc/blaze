@@ -323,13 +323,13 @@ fn eager(c: *Crate, scope: ids.Def, d: ids.Def, v: tt.View, first: u32, begin: u
     if (depth == 0) {
         depth = 1;
         var buffer = v.buffer;
-        while (c.sources()[@backingInt(buffer)].from == .call) {
-            buffer = c.sources()[@backingInt(buffer)].from.call.buffer;
+        while (c.buffer(buffer).from == .call) {
+            buffer = c.buffer(buffer).from.call.buffer;
             depth += 1;
         }
     }
     if (depth >= (c.builtins.attributes.recursion_limit orelse 128)) return error.EagerRecursionLimit;
-    const key = c.home(d).metadata.items[d.index].builtin orelse {
+    const key = c.home(d).metadata.items(.rest)[d.index].builtin orelse {
         const out = try @import("../collect.zig").declarative(c, d, v, begin, stop);
         const expanded = try tt.index(c.a, c.symbols, out, v.buffer);
         return part(c, scope, expanded, 0, @intCast(out.tags.len - 1), depth + 1, scalar);
@@ -423,7 +423,7 @@ fn offset(c: *Crate, p: Place, start: u32, end: u32) !Offset {
                 if (s.len == 0 or std.mem.indexOfNone(u8, s, "0123456789") != null) return error.InvalidOffsetIndex;
                 try fields.append(c.a, try c.intern(s));
             }
-        } else if (tags[i] == .ident or tags[i] == .raw_ident) {
+        } else if (tokens.isIdentLike(tags[i])) {
             try fields.append(c.a, try c.intern(word));
         } else return error.InvalidOffsetField;
         need = false;
@@ -441,6 +441,8 @@ test "rust.builtin nested offset fields and pattern types" {
             \\type Positive=refined!(i32 is 1..);
             \\struct S<T>(T);
             \\fn f<T>() {let _=builtin # offset_of(S<(T,T)>,0.1);}
+            \\struct R{raw:u8}
+            \\fn g() {let _=builtin # offset_of(R,raw);}
             ;
         }
     };
@@ -454,8 +456,13 @@ test "rust.builtin nested offset fields and pattern types" {
     for (c.faults()) |f| std.debug.print("{s} {s}\n", .{ @tagName(f.code), f.text });
     try std.testing.expectEqual(0, c.faults().len);
     var it = c.builtins.offsets.valueIterator();
-    const value = it.next() orelse return error.MissingOffset;
-    try std.testing.expectEqualSlices(ids.Symbol, &.{ try c.intern("0"), try c.intern("1") }, value.fields);
+    var found: usize = 0;
+    // A weak keyword is a field's name too.
+    while (it.next()) |value| : (found += 1) switch (value.fields.len) {
+        1 => try std.testing.expectEqual(try c.intern("raw"), value.fields[0]),
+        else => try std.testing.expectEqualSlices(ids.Symbol, &.{ try c.intern("0"), try c.intern("1") }, value.fields),
+    };
+    try std.testing.expectEqual(2, found);
 }
 
 /// A token's place in a file, by `Crate.whence`.
@@ -479,8 +486,8 @@ pub const Position = struct {
 
 pub fn position(c: *const Crate, buf: ids.Buffer, at: u32) !Position {
     const w = try c.whence(buf, at);
-    const file = c.sources()[@backingInt(w.buffer)];
-    const loc = c.builtins.files.get(w.buffer) orelse Included{ .file = file.from.file, .source = c.data.items[@backingInt(w.buffer)].src };
+    const file = c.buffer(w.buffer).*;
+    const loc = c.builtins.files.get(w.buffer) orelse Included{ .file = file.from.file, .source = c.buffer(w.buffer).src };
     const starts = file.tokens.starts orelse return error.MissingLocation;
     if (w.token >= starts.len or starts[w.token] > loc.source.len) return error.InvalidOffset;
     return .{ .buffer = w.buffer, .file = loc.file, .source = loc.source, .byte = starts[w.token] };
@@ -532,7 +539,7 @@ test "rust.builtin panic payloads obey the call edition and diagnostic identity"
         try t.expectEqual(@as(usize, if (edition == .rust2018) 0 else 4), c.faults().len);
         try t.expectEqual(@as(usize, if (edition == .rust2018) 0 else 2), c.builtins.inputs.count());
         var messages: usize = 0;
-        for (c.sources()[1..]) |src| for (src.tokens.text) |sym| {
+        for (c.buffers.items[1..]) |*src| for (src.get().tokens.text) |sym| {
             if (std.mem.startsWith(u8, c.text(sym), "\"assertion failed: ")) messages += 1;
         };
         try t.expectEqual(2, messages);
@@ -572,4 +579,46 @@ test "rust.builtin environment arguments expand keys and diagnostics before look
     try t.expectEqualStrings("found", c.faults()[0].text);
     try t.expectEqualStrings("bad key", c.faults()[1].text);
     try t.expectEqual(2, c.direct.count());
+}
+
+test "rust.builtin an included file finds its modules beside itself" {
+    const Fixture = struct {
+        fn read(_: A, path: Str) !Str {
+            const rows = [_]struct { Str, Str }{
+                .{
+                    "src/lib.rs",
+                    \\#[rustc_builtin_macro(include)] macro_rules! include {()=>{}}
+                    \\macro_rules! indirect {()=>{ include!("gen/n.rs"); }}
+                    \\mod proto { include!("gen/m.rs"); mod own; pub use self::one::One; }
+                    \\mod q { indirect!{} }
+                    \\include!("../data/all.rs");
+                    \\fn f() { include!("gen/body.rs"); }
+                    \\use proto::One; use proto::inner::two::Two; use q::three::Three; use q::four::Four; use a::A;
+                },
+                .{ "src/gen/m.rs", "pub mod one; pub mod inner { pub mod two; }" },
+                .{ "src/gen/one.rs", "pub struct One;" },
+                .{ "src/gen/inner/two.rs", "pub struct Two;" },
+                .{ "src/proto/own.rs", "" },
+                .{ "src/gen/n.rs", "pub mod three; #[path=\"x.rs\"] pub mod four;" },
+                .{ "src/gen/three.rs", "pub struct Three;" },
+                .{ "src/gen/x.rs", "pub struct Four;" },
+                .{ "src/../data/all.rs", "#[path=\"macros/a.rs\"] mod a;" },
+                .{ "src/../data/macros/a.rs", "pub struct A;" },
+                .{ "src/gen/body.rs", "#[path=\"x.rs\"] mod local;" },
+            };
+            return for (rows) |row| {
+                if (std.mem.eql(u8, path, row[0])) break row[1];
+            } else error.FileNotFound;
+        }
+    };
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const syms = try a.create(tt.Symbols);
+    try syms.init(a);
+    defer syms.deinit();
+    const c = try @import("../crate.zig").build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = "src/lib.rs", .read = Fixture.read, .edition = .rust2024 });
+    for (c.faults()) |f| std.debug.print("{t}: {s}\n", .{ f.code, f.text });
+    try t.expectEqual(0, c.faults().len);
 }

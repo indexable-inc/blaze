@@ -15,7 +15,8 @@ fn complete(c: *const names.Crate, out: *Product) !void {
         return error.NameFault;
     }
     if (c.resolved != c.total) return error.UnresolvedNames;
-    for (c.sources()) |src| if (src.from == .file) {
+    for (c.buffers.items) |*held| if (held.get().from == .file) {
+        const src = held.get();
         const starts = src.tokens.starts orelse return error.MissingFileOffsets;
         out.bytes += starts[starts.len - 1];
     };

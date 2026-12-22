@@ -72,7 +72,7 @@ pub const State = struct {
 };
 
 pub fn of(c: *const Crate, d: Def, kind: Kind) bool {
-    const macro = c.home(d).metadata.items[d.index].procedural orelse return false;
+    const macro = c.home(d).metadata.items(.rest)[d.index].procedural orelse return false;
     return macro == kind;
 }
 
@@ -88,15 +88,15 @@ pub fn give(c: *Crate, by: Place, names: []const Symbol) !void {
 /// The helper attributes of `macro`. Null if it is no derive that this build can run.
 pub fn helpersOf(c: *const Crate, macro: Def) ?[]const Symbol {
     if (c.options.expander == null or !of(c, macro, .derive)) return null;
-    return c.home(macro).metadata.items[macro.index].procedural.?.derive.helpers;
+    return c.home(macro).metadata.items(.rest)[macro.index].procedural.?.derive.helpers;
 }
 
 /// Whether a derive on the item around `place` claims the attribute `name`.
 pub fn claimed(c: *const Crate, place: Place, name: Symbol) bool {
     if (c.macros.given.count() != 0) {
         var buffer = place.buffer;
-        while (c.sources()[@backingInt(buffer)].from == .call) {
-            const by = c.sources()[@backingInt(buffer)].from.call;
+        while (c.buffer(buffer).from == .call) {
+            const by = c.buffer(buffer).from.call;
             if (c.macros.given.contains(.{ .by = by, .name = name })) return true;
             buffer = by.buffer;
         }
@@ -200,7 +200,7 @@ pub fn single(c: *Crate, x: Expander, macro: Def, at: Place, args: tree.Range) !
 
 pub fn accept(c: *Crate, call: Call, answer: Answer) !?Tokens {
     // People know a derive by the name they write, not by its function.
-    const macro = c.home(call.macro).metadata.items[call.macro.index].procedural orelse return error.MissingMacro;
+    const macro = c.home(call.macro).metadata.items(.rest)[call.macro.index].procedural orelse return error.MissingMacro;
     const name = c.text(if (macro == .derive) macro.derive.name else c.row(call.macro).name);
     switch (answer) {
         .tokens => |tokens| return tokens,
@@ -397,6 +397,7 @@ pub const Fake = struct {
         \\#[proc_macro] pub fn again(i: S) -> S { i }
         \\#[proc_macro] pub fn broken(i: S) -> S { i }
         \\#[proc_macro_attribute] pub fn wrap(_: S, i: S) -> S { i }
+        \\#[proc_macro_attribute] pub fn derive(_: S, i: S) -> S { i }
         \\#[proc_macro_derive(Show, attributes(show, default))] pub fn derive_show(i: S) -> S { i }
     ;
     pub fn read(_: A, source: Str) anyerror!Str {
@@ -467,6 +468,11 @@ test "rust.names procedural macros run in batches, and see their input after cfg
         },
         .{ "fn f() { #[derive(m::Show)] #[m::wrap] enum E { #[show] A, #[default] B } }", 2, &.{ "=> enum E { # [ show ] A , # [ default ] B }", "# [ m :: wrap ] enum E { # [ show ] A , # [ default ] B }" }, &.{} },
         .{ "#[m::wrap] struct A { #[show] a: u8 }", 1, &.{"=> struct A { # [ show ] a : u8 }"}, &.{"show"} },
+        // A name in scope comes before the compiler's own `derive`.
+        .{ "use m::derive; #[derive(B!, Copy)] struct A;", 1, &.{"B ! , Copy => struct A ;"}, &.{} },
+        .{ "#[derive(Clone, X!)] struct A; #[cfg(no)] mod n {} use m::derive; mod k { #[derive()] struct B; }", 1, &.{"Clone , X ! => struct A ;"}, &.{} },
+        .{ "#[cfg(no)] use m::derive; #[derive(m::Show)] struct A;", 1, &.{"struct A ;"}, &.{} },
+        .{ "mod n { pub use ::m::derive; } mod k { use super::n::derive; #[derive(B!)] #[m::wrap] pub struct A; }", 2, &.{ "B ! => # [ m :: wrap ] pub struct A ;", "=> pub struct A ;" }, &.{} },
         .{ "m::broken!{}", 1, &.{""}, &.{"broken panicked: no"} },
         .{ "#![recursion_limit = \"3\"] m::again!{}", 4, &.{ "", "", "", "" }, &.{"item macro call"} },
     }) |case| {

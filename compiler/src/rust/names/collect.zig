@@ -137,14 +137,18 @@ fn bang(c: *const Crate, p: Place) struct { path: tree.Index, args: tree.Range }
     };
 }
 
-/// The file around the outermost call that made a buffer, and how many calls deep it is.
+/// The file that a buffer's items are in, which `include!` can have read, and how many calls deep the buffer is.
 fn written(c: *const Crate, buf: ids.Buffer) struct { file: []const u8, depth: u32 } {
     var depth: u32 = 0;
     var source = buf;
-    while (true) switch (c.sources()[@backingInt(source)].from) {
-        .file => |file| return .{ .file = file, .depth = depth },
+    var included: ?[]const u8 = null;
+    while (true) switch (c.buffer(source).from) {
+        .file => |file| return .{ .file = included orelse file, .depth = depth },
         .call => |call| {
             depth += 1;
+            if (included == null) if (c.builtins.files.get(source)) |x| {
+                included = x.file;
+            };
             source = call.buffer;
         },
     };
@@ -193,9 +197,16 @@ const Walk = struct {
     }
 
     fn list(w: *Walk, ctx: Context, b: ids.Buffer, l: tree.List) anyerror!void {
+        try w.noteImports(ctx, b, l);
         for (0..l.len) |i| try w.item(ctx, .{ .buffer = b, .node = w.c.ast(b).list(l)[i] });
     }
+    fn noteImports(w: *Walk, ctx: Context, b: ids.Buffer, l: tree.List) !void {
+        const t = w.c.ast(b);
+        for (t.list(l)) |n| if (t.tag(n) == .item_use)
+            try @import("builtin/attributes.zig").noteImports(w.c, ctx.scope, .{ .buffer = b, .node = t.as(.item_use, n).tree });
+    }
     fn statements(w: *Walk, ctx: Context, b: ids.Buffer, l: tree.List) anyerror!void {
+        try w.noteImports(ctx, b, l);
         for (0..l.len) |i| {
             const n = w.c.ast(b).list(l)[i];
             const tag = w.c.ast(b).tag(n);
@@ -479,7 +490,7 @@ const Walk = struct {
             var request: @import("imports.zig").Use = .{ .scope = scope, .root = root, .path = path, .global = absolute, .glob = u.kind == .glob, .alias = if (u.rename.unwrap()) |tok| try c.hygienic(scope, p, tok) else try w.imported(scope, p, u), .vis = vis, .place = p, .token = t.token(p.node) };
             if (!absolute and !request.glob and path.len == 1) {
                 if (w.lookup(path[0])) |d| {
-                    request.textual = .{ .def = d, .vis = if (c.metadata.items[d.index].macro_export) .public else .{ .restricted = c.table.root } };
+                    request.textual = .{ .def = d, .vis = if (c.metadata.items(.rest)[d.index].macro_export) .public else .{ .restricted = c.table.root } };
                 }
             }
             try c.table.add(request);
@@ -518,19 +529,21 @@ const Walk = struct {
         });
         const t = c.ast(out.buffer);
         if (t.tag(out.node) != .root) return c.fault(p, .gap, "item expansion root");
+        try w.list(made(c, ctx, out.buffer), out.buffer, t.as(.root, out.node).items);
+    }
+    /// For the items that a call makes. The modules of an included file are beside it.
+    fn made(c: *const Crate, ctx: Context, buffer: ids.Buffer) Context {
         var sub = ctx;
         sub.depth += 1;
         sub.macro_depth += 1;
-        try w.list(sub, out.buffer, t.as(.root, out.node).items);
+        if (c.builtins.files.get(buffer)) |file| sub.dir = Dir.root(file.file);
+        return sub;
     }
     fn expanded(w: *Walk, ctx: Context, out: Place) anyerror!void {
         const c = w.c;
         if (c.ast(out.buffer).tag(out.node) != .block) return;
         if (ctx.macro_depth >= (c.builtins.attributes.recursion_limit orelse 128)) return;
-        var sub = ctx;
-        sub.depth += 1;
-        sub.macro_depth += 1;
-        try w.statements(sub, out.buffer, c.ast(out.buffer).as(.block, out.node).stmts);
+        try w.statements(made(c, ctx, out.buffer), out.buffer, c.ast(out.buffer).as(.block, out.node).stmts);
     }
     fn expand(w: *Walk, call: Pending, d: Def) anyerror!void {
         const c = w.c;

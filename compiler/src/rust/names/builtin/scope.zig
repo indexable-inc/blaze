@@ -39,7 +39,7 @@ pub const Emitted = struct {
             const len = list.items.len;
             const size = len & (0 -% len);
             if (size > 1) std.mem.sortUnstable(Def, list.items[len - size ..], c, before);
-            if (scope == c.table.root or !c.metadata.items[scope.index].macro_use) break;
+            if (scope == c.table.root or !c.metadata.items(.rest)[scope.index].macro_use) break;
             scope = c.scope(c.row(scope).parent);
         }
     }
@@ -129,12 +129,12 @@ pub fn isOpaque(c: *Crate, p: Place, n: tree.Index) bool {
 pub fn transparency(c: *const Crate, d: Def) attrs.Transparency {
     const at = c.row(d).place;
     const h = c.home(d);
-    return h.metadata.items[d.index].transparency orelse if (h.ast(at.buffer).tag(at.node) == .item_macro) .@"opaque" else .semiopaque;
+    return h.metadata.items(.rest)[d.index].transparency orelse if (h.ast(at.buffer).tag(at.node) == .item_macro) .@"opaque" else .semiopaque;
 }
 
 pub fn opaqueMark(c: *Crate, site: ?Def) bool {
     const d = site orelse return false;
-    return c.home(d).metadata.items[d.index].local_inner_macros or transparency(c, d) == .@"opaque";
+    return c.home(d).metadata.items(.rest)[d.index].local_inner_macros or transparency(c, d) == .@"opaque";
 }
 
 pub fn macroPath(c: *Crate, scope: Def, p: Place, n: tree.Index, seg: []const Symbol, global: bool) ?defs.Partial {
@@ -146,7 +146,7 @@ pub fn bangPath(c: *Crate, scope: Def, site: ?Def, seg: []const Symbol, global: 
     if (!global and seg.len == 1) {
         if (site) |d| {
             const h = c.home(d);
-            if (h.metadata.items[d.index].local_inner_macros)
+            if (h.metadata.items(.rest)[d.index].local_inner_macros)
                 return c.table.fromRoot(scope, h.table.root, .macros, &.{ c.table.crate_kw, seg[0] });
         }
     }
@@ -166,7 +166,7 @@ pub fn invoke(c: *Crate, d: Def, p: Place, args: tree.Range, scope: Def) !@impor
     try @import("special.zig").trace(c, p, d);
     const h = c.home(d);
     const r = c.row(d);
-    const m = h.metadata.items[d.index];
+    const m = h.metadata.items(.rest)[d.index];
     const raw_first = @backingInt(args.start);
     const raw_last = @backingInt(args.end);
     if (m.builtin) |key| {
@@ -290,7 +290,7 @@ test "rust.names block items hoist, preserve generic and module scope and stay p
     try std.testing.expectEqual(0, c.faults().len);
     const outer = c.table.resolve(c.table.root, .types, &.{try c.intern("outer")}, false).?.res.def;
     try std.testing.expect(c.table.resolve(outer, .types, &.{try c.intern("Local")}, false) == null);
-    try std.testing.expectEqual(10, c.sources().len);
+    try std.testing.expectEqual(10, c.count());
 }
 
 test "rust.names statement macros declare for their whole block, once" {

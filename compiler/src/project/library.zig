@@ -119,7 +119,7 @@ pub const Library = struct {
     pub fn keep(l: *Library, backing: A) !?usize {
         const place = l.place orelse return null;
         if (l.image != null and l.db.?.memo.bodies.load(.monotonic) == 0) return null;
-        return try place.save(backing, .{ .global = l.front.global.?, .db = l.db.?, .crates = l.front.crates.items }, if (l.image) |x| x.memory.len else 0);
+        return try place.save(backing, .{ .global = l.front.global.?, .db = l.db.?, .crates = l.front.crates.items }, l.image);
     }
 
     /// One image is open at a time. A process that ends anyway saves itself the time that this takes.

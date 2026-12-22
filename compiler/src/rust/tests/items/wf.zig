@@ -176,6 +176,8 @@ test "rust.items an associated type is looked up where its parameter or impl dec
         // `Self` in an impl of a trait.
         .{ "trait C<R>{type X; fn f()->Self::X;} struct N<T>(T); impl<T:B> C<N<T>> for T{type X=u8; fn f()->Self::X{loop{}}}", null },
         .{ "trait C{fn f(x:&u8);} impl<T:B> C for T{fn f(x:&Self::X){}}", "E0220" },
+        .{ "trait C{type X; fn f()->Self::X;} struct Q; impl C for Q{type X=u8; fn f()-><Self>::X{loop{}}}", null },
+        .{ "trait C{type X; fn f()->Self::X;} struct Q; impl C for Q{type X=u8; fn f()-><(Self)>::X{loop{}}}", null },
     });
 }
 
