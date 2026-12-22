@@ -114,6 +114,8 @@ pub fn Context(comptime Q: type) type {
         cache: *types.solve.Cache,
         env: ?T = null,
         scope: ?std.AutoHashMapUnmanaged(ids.Def, void) = null,
+        method_goals: std.AutoHashMapUnmanaged(T, bool) = .empty,
+        method_names: std.AutoHashMapUnmanaged(ids.Symbol, []const ids.Def) = .empty,
         expr_ty: []T,
         pat_ty: []T,
         local_ty: []T,
