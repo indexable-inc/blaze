@@ -128,6 +128,7 @@ fn spelling(tag: Tag) []const u8 {
         .bang_eq => "!=",
         .lt => "<",
         .lt_eq => "<=",
+        .l_arrow => "<-",
         .shl => "<<",
         .shl_eq => "<<=",
         .gt => ">",
