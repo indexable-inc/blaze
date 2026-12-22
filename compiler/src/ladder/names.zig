@@ -101,6 +101,10 @@ fn collect(a: A, io: Io, root: []const u8, packages: *std.ArrayList(Package)) !v
 }
 
 pub const Result = struct {
+    graph_ns: u64 = 0,
+    name_faults: usize = 0,
+    item_faults: usize = 0,
+    source: ?*const names.Crate = null,
     bodies: @import("bodies.zig").Counts = .{},
     flow: @import("flow.zig").Counts = .{},
     definitions: usize = 0,
@@ -147,6 +151,7 @@ const Lane = struct {
     libraries: []const *const names.Crate = &.{},
     unlocked: bool = false,
     stage: Stage,
+    report: ?*scoring.Report = null,
 
     fn planned(l: *Lane, pkg: Package, r: *Result) !void {
         const cache = &l.cache.?;
@@ -172,8 +177,10 @@ const Lane = struct {
         const a = l.scratch.allocator();
         const keep = l.keep.allocator();
         const cache = &l.cache.?;
+        const start_graph = now();
         const units = try graph.plan(a, cache, pkg.root, opts);
         const root = try session_mod.libraryUnit(units, pkg.root);
+        r.graph_ns = @max(1, now() - start_graph);
         var plan = try Session.Plan.init(a, units, root);
         var frontend = try Session.init(a, l.libraries);
         frontend.base = l.base;
@@ -198,6 +205,8 @@ const Lane = struct {
             r.resolved = c.resolved;
             r.total = c.total;
             try r.report(keep, c);
+            r.name_faults = r.counts.count();
+            r.source = c;
             if (l.stage != .names) {
                 const targets = try a.alloc(?*Result, frontend.crates.items.len);
                 @memset(targets, null);
@@ -233,6 +242,12 @@ const Batch = struct {
                     };
                 } else result.failed = err;
             };
+            if (lane.report) |out| if (result.source) |c| {
+                out.source(.corpus, path.basename(self.packages[i].root), c) catch |err| {
+                    result.failed = err;
+                };
+            };
+            result.source = null;
         }
     }
 };
@@ -241,15 +256,34 @@ pub fn run(a: A, io: Io, roots: []const []const u8, top: usize, names_root: ?[]c
     return runStage(a, io, roots, top, names_root, jobs, unlocked, .names, failures, w);
 }
 
+const scoring = @import("score.zig");
 const session_mod = @import("../rust/session.zig");
-pub const Stage = enum { names, items, bodies, flow };
+pub const Stage = enum { names, items, bodies, flow, score };
 const S = []const u8;
 
 pub fn runStage(_: A, io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlocked: bool, stage: Stage, failures: bool, w: *Io.Writer) !u8 {
-    return execute(io, roots, top, boundary, jobs, unlocked, stage, failures, w);
+    return execute(io, roots, top, boundary, jobs, unlocked, stage, failures, w, null, std.math.maxInt(usize));
 }
 
-fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlocked: bool, stage: Stage, failures: bool, w: *Io.Writer) !u8 {
+pub fn score(_: A, io: Io, corpus: S, limit: usize, jobs: u32, report: *scoring.Report) !void {
+    var buffer: [512]u8 = undefined;
+    var discard = Io.Writer.Discarding.init(&buffer);
+    _ = try execute(io, &.{corpus}, 0, null, jobs, true, .score, false, &discard.writer, report, limit);
+}
+
+fn record(out: *scoring.Report, group: scoring.Group, pkg: Package, r: *Result) !void {
+    const root = path.basename(pkg.root);
+    const reasons = r.counts.keys();
+    const planned = r.graph_ns != 0;
+    try out.record(group, root, .graph, @intFromBool(planned), 1, r.graph_ns, if (planned) &.{} else reasons);
+    if (r.ns == 0) return;
+    try out.record(group, root, .names, r.resolved, r.total, r.ns, reasons[0..r.name_faults]);
+    try out.record(group, root, .items, r.answered, r.definitions, r.query_ns, reasons[r.name_faults..@max(r.name_faults, r.item_faults)]);
+    try out.record(group, root, .bodies, r.bodies.done(), r.bodies.total(), r.bodies.ns, r.bodies.faults.keys());
+    try out.record(group, root, .flow, r.flow.done(), r.flow.total(), r.flow.ns, r.flow.faults.keys());
+}
+
+fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlocked: bool, stage: Stage, failures: bool, w: *Io.Writer, report: ?*scoring.Report, limit: usize) !u8 {
     if (roots.len == 0) return error.EmptyCorpus;
     var budget = items.Budget.init(std.heap.smp_allocator, 6_000_000_000);
     const backing = budget.allocator();
@@ -267,6 +301,7 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
             const rows = try Io.Dir.cwd().readFileAlloc(io, tsv, a, .limited(16 << 20));
             var lines = std.mem.tokenizeAny(u8, rows, "\r\n");
             while (lines.next()) |line| {
+                if (packages.items.len == limit) break;
                 if (std.mem.indexOfAny(u8, line, "/\\") != null) return error.BadCorpusRow;
                 const first = std.mem.indexOfScalar(u8, line, '\t') orelse return error.BadCorpusRow;
                 const last = std.mem.lastIndexOfScalar(u8, line, '\t').?;
@@ -296,6 +331,7 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
         defer current = previous;
         current = .{ .io = io, .base = dir };
         var plan = try Session.sysroot(a, io, dir, Reader.read);
+        const graph_ns = now() - started;
         var front: Session = .{ .a = a, .symbols = shared, .libraries = &.{} };
         var requested: std.StringHashMapUnmanaged(void) = .empty;
         var all = corpus != null;
@@ -330,6 +366,7 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
             if (!all and !selected) continue;
             const r = &results[pkgs.items.len];
             try pkgs.append(a, .{ .root = unit.package.dir, .base = dir });
+            if (report) |out| try out.source(.sysroot, path.basename(unit.package.dir), c);
             targets[@backingInt(c.options.id)] = r;
             r.ns = elapsed;
             r.bytes = c.bytes;
@@ -338,6 +375,7 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
             if (scripted[index]) try r.count(a, "gap: build outputs");
             if (incomplete) try r.count(a, "gap: incomplete dependency");
             try r.report(a, c);
+            r.name_faults = r.counts.count();
         }
         if (requested.count() != 0) return error.OutsideDependencyPlan;
         libraries = front.crates.items;
@@ -345,7 +383,7 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
         if (stage != .names) {
             const db = try a.create(Database);
             db.* = try front.queries(1);
-            if (vendored and corpus == null) {
+            if (report != null or (vendored and corpus == null)) {
                 try items.score(&front, db, a, backing, targets[0..libraries.len], stage);
             } else {
                 var q = db.worker(a, 0);
@@ -358,6 +396,10 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
             }
             prefix = db;
         }
+        if (report) |out| for (pkgs.items, sys) |pkg, *r| {
+            r.graph_ns = @max(1, graph_ns / sys.len);
+            try record(out, .sysroot, pkg, r);
+        };
         if (vendored and corpus == null) return items.summarize(a, pkgs.items, sys, now() - started, 1, stage, true, false, budget.exceeded(), top, failures, w);
     }
     if (corpus == null) for (roots) |root| {
@@ -367,7 +409,7 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
     const lease = try pool.acquirePool(io, jobs);
     defer lease.release();
     const lanes = try a.alloc(Lane, lease.pool.threadCount());
-    for (lanes) |*lane| lane.* = .{ .stage = stage, .scratch = .init(backing), .keep = .init(backing), .registry = .init(backing) };
+    for (lanes) |*lane| lane.* = .{ .stage = stage, .report = report, .scratch = .init(backing), .keep = .init(backing), .registry = .init(backing) };
     const dir = corpus orelse try @import("graph.zig").defaultHome(a);
     for (lanes) |*lane| {
         lane.unlocked = unlocked;
@@ -386,6 +428,10 @@ fn execute(io: Io, roots: []const S, top: usize, boundary: ?S, jobs: u32, unlock
     lease.pool.parallelForSteal(results.len, &batch, Batch.work);
     const elapsed = now() - start;
 
+    if (report) |out| for (packages.items, results) |pkg, *r| {
+        if (r.failed) |err| try r.count(a, @errorName(err));
+        try record(out, .corpus, pkg, r);
+    };
     return items.summarize(a, packages.items, results, elapsed, lanes.len, stage, true, corpus != null, budget.exceeded(), top, failures, w);
 }
 

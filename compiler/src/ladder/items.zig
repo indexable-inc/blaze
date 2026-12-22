@@ -19,7 +19,7 @@ pub fn score(s: *rust.session.Session, db: *rust.session.Database, keep: A, scra
             for (targets) |target| if (target) |r| try r.count(keep, "incomplete impl index");
         },
     };
-    if (stage == .items) {
+    if (stage == .items or stage == .score) {
         for (db.definitions) |d| {
             const r = targets[d.crate] orelse continue;
             q.answer(d) catch |err| switch (err) {
@@ -53,7 +53,10 @@ pub fn score(s: *rust.session.Session, db: *rust.session.Database, keep: A, scra
             }
         }
     }
-    if (stage == .bodies or stage == .flow) try @import("bodies.zig").score(s, db, keep, scratch, targets, stage != .bodies);
+    for (targets) |target| if (target) |r| {
+        r.item_faults = r.counts.count();
+    };
+    if (stage == .bodies or stage == .flow or stage == .score) try @import("bodies.zig").score(s, db, keep, scratch, targets, stage != .bodies);
 }
 
 pub fn run(comptime _: type, a: A, io: Io, roots: []const Str, opts: Options, w: *Io.Writer) !u8 {
