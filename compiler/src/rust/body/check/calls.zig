@@ -99,7 +99,7 @@ pub fn owed(c: anytype) ![]const typed.Outlives {
         // A region that is still free may be any region, so erasing it is exact.
         var args = try fold.erase(c.ts, try c.table.resolve(o.args));
         // A method's arguments go on after those of its impl or trait, and only `def`'s own name the debt.
-        if (o.def != Def.none) args = try @import("../../types/query.zig").front(c.q, c.ts, o.def, args);
+        if (o.def != Def.none) args = try query.front(c.q, c.ts, o.def, args);
         if (args.isLocal()) return error.OutlivesUndecided;
         const index = switch (o.need) {
             .predicate => |i| i,
@@ -307,9 +307,8 @@ fn settle(c: anytype, s: anytype, i: u32) !void {
             if (c.ts.tag(g.pred) != .is_projection) return c.fault(g.at, .unsatisfied_bound, g.pred, failed);
             const p = c.ts.get(g.pred).is_projection;
             const tr = c.q.parent(p.def) orelse return error.MissingProjectionParent;
-            const n = (try c.q.generics(tr)).count();
             // Without the trait there is no value to disagree with.
-            var goal = c.ts.get(try s.traitGoal(tr, try c.ts.list(c.ts.items(p.args)[0..n]))).is_trait;
+            var goal = c.ts.get(try s.traitGoal(tr, try query.front(c.q, c.ts, tr, p.args))).is_trait;
             goal.regions = p.regions;
             const bound = try c.ts.make(.{ .is_trait = goal });
             const missing = (try s.prove(bound)).status == .no;

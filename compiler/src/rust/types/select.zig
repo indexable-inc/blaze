@@ -29,11 +29,10 @@ pub fn resolveInstance(s: anytype, method: Def, args: Term) !Instance {
         return error.NonConcreteInstance;
     const parent = s.q.parent(method) orelse return error.NotTraitMethod;
     if (s.q.kind(parent) != .trait or (s.q.kind(method) != .assoc_fn and s.q.kind(method) != .assoc_const)) return error.NotTraitMethod;
-    const n = (try s.q.generics(parent)).count();
     const all = ts.items(args);
-    if (n == 0 or n > all.len or all.len != (try s.q.generics(method)).count()) return error.InstanceArity;
+    const trait_args = try query.front(s.q, ts, parent, args);
+    if (trait_args == Term.no_args or all.len != (try s.q.generics(method)).count()) return error.InstanceArity;
     if (ts.tag(all[0].term()) == .dynamic) return error.VirtualDispatch;
-    const trait_args = try ts.list(all[0..n]);
     const chosen = try s.selectImpl(parent, trait_args) orelse {
         if (comptime !@hasDecl(std.meta.Child(@TypeOf(s)), "traitGoal")) return error.NoImplementingItem;
         // The language implements the trait, so its own body is the only one.
@@ -48,10 +47,10 @@ pub fn resolveInstance(s: anytype, method: Def, args: Term) !Instance {
     };
     const impl = try s.q.impl(chosen.def);
     if (impl.provides(s.q, method)) |id| {
-        return .{ .def = id, .args = try join(s.table.a, ts, ts.items(chosen.args), all[n..]) };
+        return .{ .def = id, .args = try join(s.table.a, ts, ts.items(chosen.args), all[ts.items(trait_args).len..]) };
     }
     if (comptime @hasDecl(std.meta.Child(@TypeOf(s)), "inherited")) if (try s.inherited(parent, trait_args, chosen.def, method)) |from| {
-        return .{ .def = from.def, .args = try join(s.table.a, ts, ts.items(from.args), all[n..]) };
+        return .{ .def = from.def, .args = try join(s.table.a, ts, ts.items(from.args), all[ts.items(trait_args).len..]) };
     };
     return .{ .def = method, .args = args };
 }
@@ -294,7 +293,7 @@ const Fixture = struct {
         fn adt(_: Q, _: Def) !*const query.Adt {
             return &.{ .kind = .struct_, .repr = .{}, .variants = &.{.{ .def = .none, .constructor = null, .shape = .tuple, .fields = &.{.none}, .discriminant = .previous_plus_one }} };
         }
-        fn typeOf(q: Q, _: Def) !Term {
+        pub fn typeOf(q: Q, _: Def) !Term {
             return q.ty_of;
         }
         fn callable(_: Q, _: Def) !query.Callable {
