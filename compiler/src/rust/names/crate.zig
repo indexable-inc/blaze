@@ -331,7 +331,8 @@ pub const Crate = struct {
         const bytes = c.data.items[@backingInt(at.buffer)].src;
         if (at.token >= starts.len or starts[at.token] >= bytes.len) return null;
         // An argument is where the person wrote it, whatever macro it went through.
-        const added = place.buffer != at.buffer and c.view(place.buffer).origin(token).context != .root;
+        const o = c.view(place.buffer).origin(token);
+        const added = place.buffer != at.buffer and (o.context != .root or o.span.buffer == place.buffer);
         return .{ .file = src.from.file, .bytes = bytes, .offset = starts[at.token], .len = c.view(at.buffer).word(at.token).len, .expanded = added };
     }
     pub fn faults(c: *const Crate) []const defs.Fault {

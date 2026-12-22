@@ -36,11 +36,15 @@ const Builder = struct {
     text: std.ArrayList(ids.Symbol) = .empty,
     origins: std.ArrayList(Tokens.Origin) = .empty,
 
+    /// A token of the builtin's own, resolved as the one at `at` is.
     fn one(b: *Builder, tag: tokens.Tag, sym: ids.Symbol, at: u32) !void {
+        const span = b.mark();
         try b.tags.append(b.c.a, tag);
         try b.text.append(b.c.a, sym);
         var o = b.v.origin(at);
         o.joint = false;
+        // Nobody wrote it, so its place is the call and not the argument.
+        o.span = span;
         try b.origins.append(b.c.a, o);
     }
     fn copy(b: *Builder, start: u32, end: u32) !void {
