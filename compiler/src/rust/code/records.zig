@@ -1,3 +1,4 @@
+const enums = @import("enums.zig");
 const std = @import("std");
 const ty = @import("../types/ty.zig");
 const g = @import("../flow/graph.zig");
@@ -14,11 +15,16 @@ pub const Record = struct {
     fields: []const ty.Ty,
     info: layout.Layout,
     c: bool,
+    enumeration: ?enums.Enum = null,
 
     pub fn query(cache: anytype, t: ty.Ty) !Record {
         if (cache.types.tag(t) != .adt) return error.ExpectedRecord;
         const a = cache.types.get(t).adt;
         const adt = try cache.items.adt(a.def);
+        if (adt.kind == .enum_) {
+            const e = try enums.Enum.query(cache, t);
+            return .{ .fields = &.{}, .info = e.info, .c = adt.repr.c, .enumeration = e };
+        }
         if (adt.kind != .struct_ or adt.variants.len != 1 or adt.repr.simd) return error.GapRecordKind;
         const ids = adt.variants[0].fields;
         const fields = try cache.arena.alloc(ty.Ty, ids.len);
@@ -58,6 +64,7 @@ pub fn read(c: *C, op: g.Operand) !Pair {
 }
 
 pub fn assign(c: *C, dest: Slot, r: g.Rvalue) !void {
+    if ((try lookup(c.records, dest.t)).enumeration) |e| return enums.assign(c, dest, e, r);
     if ((try lookup(c.records, dest.t)).info.size > 16) return assignLarge(c, dest, r);
     const rec = try pair(c.ts, c.records, dest.t, false);
     if (dest.derefs != 0) return error.GapNestedRecord;
@@ -173,6 +180,7 @@ pub fn check(comptime abi: lower.calls.Target, ts: ty.Types, target_address: usi
 const eval = @import("eval.zig");
 pub fn evalAggregate(self: *eval.Frame, dst: eval.Slot, ag: @FieldType(g.Rvalue, "aggregate")) !void {
     const rec = try lookup(self.table, dst.t);
+    if (rec.enumeration) |e| return enums.evalAggregate(self, dst, e, ag);
     if (ag.fields.len != rec.fields.len) return error.InvalidRecord;
     const adt = ag.kind.adt;
     const def = self.ts.get(dst.t).adt;
@@ -237,7 +245,7 @@ pub fn large(ts: ty.Types, table: ?*const Table, t: ty.Ty) !bool {
     if (ts.tag(t) != .adt) return false;
     const rec = try lookup(table, t);
     const info = rec.info;
-    if (info.size <= 16) return false;
+    if (rec.enumeration != null or info.size <= 16) return false;
     if (info.metadata != .none or info.alignment != 8 or info.size != rec.fields.len * 8 or info.size > std.math.maxInt(u24) or rec.fields.len != info.offsets.len) return error.GapRecordLayout;
     for (rec.fields, info.offsets, 0..) |field, offset, i| {
         if (offset != 8 * i or (try lower.Integer.of(ts, field)).bits != 64) return error.GapRecordField;

@@ -1,6 +1,7 @@
 //! Interpreter for monomorphic, lowered bodies on little-endian 64-bit targets.
 //! Only scalar bit patterns cross the public boundary. Pointers stay in Memory.
 const slices = @import("slices.zig");
+const enums = @import("enums.zig");
 const std = @import("std");
 const graph = @import("../flow/graph.zig");
 const ty = @import("../types/ty.zig");
@@ -18,7 +19,7 @@ fn range(comptime T: type, items: []const T, r: graph.Range) ![]const T {
     return items[r.start..][0..r.len];
 }
 
-pub const Slot = struct { address: Pointer, t: ty.Ty, len: ?u64 = null };
+pub const Slot = struct { address: Pointer, t: ty.Ty, len: ?u64 = null, variant: ?u32 = null };
 const Value = struct { bits: u128, t: ty.Ty };
 
 const Shape = struct { size: u64, alignment: u32, elements: u64 = 0, offsets: [2]i64 = .{ 0, 0 } };
@@ -83,6 +84,7 @@ pub const Frame = struct {
 
     fn shape(self: *Frame, t: ty.Ty) !Shape {
         if (self.ts.tag(t) == .adt) {
+            if ((try records.lookup(self.table, t)).enumeration) |e| return .{ .size = e.info.size, .alignment = e.info.alignment };
             const info = if (try records.large(self.ts, self.table, t)) (try records.lookup(self.table, t)).info else (try records.pair(self.ts, self.table, t, false)).info;
             return .{ .size = info.size, .alignment = info.alignment, .offsets = .{ 0, 8 } };
         }
@@ -137,6 +139,13 @@ pub const Frame = struct {
             .field => |f| {
                 if (self.ts.tag(slot.t) == .adt) {
                     const rec = try records.lookup(self.table, slot.t);
+                    if (rec.enumeration) |e| {
+                        _ = try e.field(slot.variant, f);
+                        slot.address = try self.mem.offset(slot.address, @intCast(e.offset()));
+                        slot.t = f.ty;
+                        slot.variant = null;
+                        continue;
+                    }
                     if (f.index >= rec.fields.len or rec.fields[f.index] != f.ty) return error.InvalidField;
                     slot.address = try self.mem.offset(slot.address, @intCast(rec.info.offsets[f.index]));
                     slot.t = f.ty;
@@ -168,7 +177,11 @@ pub const Frame = struct {
                 slot.address = try self.mem.offset(slot.address, @as(i64, sub.from) * arr.stride);
                 slot.len = end - sub.from;
             },
-            .downcast => return error.GapDowncast,
+            .downcast => |index| {
+                const e = try enums.get(self.table, slot.t);
+                if (slot.variant != null or index >= e.count) return error.InvalidVariant;
+                slot.variant = index;
+            },
         };
         return slot;
     }
@@ -322,7 +335,7 @@ pub const Frame = struct {
                 for (0..arr.len) |i| try self.write(try arr.at(self.mem, dst.address, i), val.bits);
             },
             .thread_local => return error.GapThreadLocal,
-            .discriminant => return error.GapDiscriminant,
+            .discriminant => |src| try self.write(dst, try enums.evalDiscriminant(self, try self.place(src))),
             .aggregate => |ag| {
                 if (ag.kind == .adt) return records.evalAggregate(self, dst, ag);
                 if (ag.kind == .raw_ptr) return slices.evalRaw(self, dst, ag);
@@ -356,7 +369,7 @@ pub const Frame = struct {
                 self.locals[i] = null;
             },
             .assume => |op| if ((try self.operand(op)).bits != 1) return error.AssumptionViolated,
-            .set_discriminant => return error.GapDiscriminant,
+            .set_discriminant => |d| try enums.evalSet(self, try self.place(d.place), d.variant),
             .copy_nonoverlapping => return error.GapCopyNonoverlapping,
             .fake_read, .ascribe, .mention => return error.NotLowered,
         }

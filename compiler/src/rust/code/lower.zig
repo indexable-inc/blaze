@@ -2,6 +2,7 @@
 //! operations sign extend at the use, including casts.
 pub const records_api = @import("records.zig");
 const slices = @import("slices.zig");
+const enums = @import("enums.zig");
 const std = @import("std");
 const layout = @import("../layout/mod.zig");
 const graph = @import("../flow/graph.zig");
@@ -86,7 +87,7 @@ pub fn lowerWith(a: std.mem.Allocator, ts: ty.Types, body: *const graph.Body, op
             // Stack slots live for the entire frame.
             .storage_dead, .storage_live => {},
             .assume => return error.GapAssume,
-            .set_discriminant => return error.GapDiscriminant,
+            .set_discriminant => |d| try enums.set(&c, try c.slot(d.place), d.variant),
             .copy_nonoverlapping => return error.GapMemoryCopy,
             .fake_read, .ascribe, .mention => return error.BorrowStatementAfterLowering,
         };
@@ -282,7 +283,7 @@ pub const Context = struct {
             .repeat, .aggregate => return error.GapAggregate,
             .ref, .raw_ref => return error.GapAddress,
             .thread_local => return error.GapThreadLocal,
-            .discriminant => return error.GapDiscriminant,
+            .discriminant => |src| try t.narrow(b, try enums.discriminant(c, src)),
             inline .size_of, .align_of => |item, kind| blk: {
                 const l: layout.Layout = if (item == ty.Ty.unit) .{} else switch (c.ts.get(item)) {
                     .prim => |prim| layout.primitive(prim),

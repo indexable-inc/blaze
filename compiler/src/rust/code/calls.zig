@@ -30,6 +30,10 @@ pub const Options = struct {
 
 fn words(ts: ty.Types, t: ty.Ty, c: bool, records: ?*const records_api.Table) !u2 {
     if (ts.tag(t) == .adt) {
+        if ((try records_api.lookup(records, t)).enumeration) |e| {
+            if (c) return error.GapCEnum;
+            return e.words();
+        }
         if (try records_api.large(ts, records, t)) {
             if (c and !(try records_api.lookup(records, t)).c) return error.GapCRepresentation;
             return 1;
@@ -187,7 +191,7 @@ const Plan = struct {
         const result = try words(ts, output, c, opts.records);
         if (c and opts.target == null) return error.GapCTarget;
         var plan: Plan = .{ .records = opts.records, .result = result, .c = c, .target = opts.target, .output = if (result != 1) .void else if (c) floats.kind(output) orelse .u64 else .u64 };
-        if (ts.tag(output) == .array or (ts.tag(output) == .adt and result == 1)) {
+        if (ts.tag(output) == .array or (ts.tag(output) == .adt and result == 1 and (try records_api.lookup(opts.records, output)).enumeration == null)) {
             plan.indirect = true;
             plan.output = .void;
             plan.params[0] = .u64;
@@ -328,6 +332,10 @@ pub fn parameters(c: *Context, plan: *const Plan) !Entry {
                 defer index += 1;
                 break :blk if (plan.offset(index)) |off| try c.b.load64(args[limit - 1], off) else args[index];
             };
+            if (c.ts.tag(local.ty) == .adt and (try records_api.lookup(c.records, local.ty)).enumeration != null) {
+                try c.write(@intCast(i * lower.stride + j), v);
+                continue;
+            }
             if (c.ts.tag(local.ty) == .array or (n == 1 and c.ts.tag(local.ty) == .adt)) {
                 try arrays.copy(c, local.ty, c.homes.?[i * lower.stride].base, v);
                 continue;
@@ -475,6 +483,16 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
             };
             try out.push(b, try floats.bits(b, try slot.address(c), .u64));
         } else if (c.ts.tag(item) == .adt) {
+            if ((try records_api.lookup(c.records, item)).enumeration) |e| {
+                const src = switch (op) {
+                    .copy, .move => |p| try c.slot(p),
+                    .constant => return error.GapEnumConstant,
+                };
+                if (src.derefs != 0) return error.GapNestedEnum;
+                try out.push(b, try c.read(src.id));
+                if (e.words() == 2) try out.push(b, try c.read(src.id + 1));
+                continue;
+            }
             const record = try records_api.read(c, op);
             try out.push(b, record.lo);
             try out.push(b, record.hi);

@@ -2,6 +2,7 @@
 //! then goes through that same home, including uses before a backedge.
 pub const records_api = @import("records.zig");
 const slices = @import("slices.zig");
+const enums = @import("enums.zig");
 const std = @import("std");
 const ty = @import("../types/ty.zig");
 const g = @import("../flow/graph.zig");
@@ -88,6 +89,7 @@ pub const Slot = struct {
     t: ty.Ty,
     derefs: u32 = 0,
     record_float: bool = false,
+    variant: ?u32 = null,
     offset: ?u32 = null,
     index: ?arrays.Index = null,
     trim: ?@FieldType(g.Projection, "subslice") = null,
@@ -107,6 +109,12 @@ pub const Slot = struct {
             .field => |field| {
                 if (c.ts.tag(s.t) == .adt and s.derefs == 0) {
                     const record = try records_api.lookup(c.records, s.t);
+                    if (record.enumeration) |e| {
+                        s.id += try e.field(s.variant, field);
+                        s.t = field.ty;
+                        s.variant = null;
+                        continue;
+                    }
                     if (record.info.size > 16) {
                         if (field.index >= record.fields.len or record.fields[field.index] != field.ty) return error.InvalidField;
                         s.offset = @intCast(record.info.offsets[field.index]);
@@ -145,7 +153,11 @@ pub const Slot = struct {
                 if (!sub.from_end and sub.to < sub.from) return error.InvalidSubslice;
                 s.trim = sub;
             },
-            .downcast => return error.GapDowncast,
+            .downcast => |index| {
+                const e = try enums.get(c.records, s.t);
+                if (s.variant != null or index >= e.count) return error.InvalidVariant;
+                s.variant = index;
+            },
         };
         return s;
     }
