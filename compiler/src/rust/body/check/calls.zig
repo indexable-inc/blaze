@@ -311,6 +311,15 @@ fn select(c: anytype, e: Expr, x: Method, initial: T) !T {
     var base = initial;
     var array: ?T = null;
     for (0..64) |_| {
+        // A reference can expose a projection that was never a call result.
+        // Bound-only projections still participate through their item bounds.
+        if (c.ts.tag(base) == .alias and c.ts.get(base).alias.kind == .projection) {
+            switch ((try s.normalize(&base)).status) {
+                .yes => base = c.table.shallow(base),
+                .no, .ambiguous => {},
+                .overflow => return error.MethodPredicateOverflow,
+            }
+        }
         const kind = c.ts.get(base);
         if (kind == .infer and kind.infer.kind == .general) return error.InferredMethodReceiver;
         const Step = enum { value, shared, mutable, const_ptr };

@@ -498,6 +498,12 @@ test "rust.body method forwarding through fields" {
     const cases = [_]struct { []const u8, ?@import("../typed.zig").Code }{
         .{ single, null },
         .{ noise.items, null },
+        .{ "struct P;impl P{fn read(&self)->u8{0}} trait A{type X;} fn g<T:A<X=P>>(x:&T::X)->u8{x.read()}", null },
+        .{ "struct P;impl P{fn read(&self)->u8{0}} struct Q;trait A{type X;} fn g<T:A<X=Q>>(x:&T::X)->u8{x.read()}", .no_method },
+        .{ "struct P;impl P{fn read(&self)->u8{0}} struct W;impl D for W{type T=P;} fn g(x:W)->u8{x.read()}", null },
+        .{ "struct P;impl P{fn read(&self)->u8{0}} struct W;fn g(x:W)->u8{x.read()}", .no_method },
+        .{ "trait A<V>{type E;fn make(x:V)->Self::E;} fn g<V,U:A<V>>(x:V)->U::E{U::make(x)}", null },
+        .{ "trait A<V>{type E;fn make(x:V)->Self::E;} fn g<V,U:A<V>>(x:V)->u8{U::make(x)}", .projection_mismatch },
         .{ "trait A{fn pick(self,v:Self)->Self;} impl A for u8{fn pick(self,v:u8)->u8{v}} impl A for u32{fn pick(self,v:u32)->u32{v}} fn g(v:u8)->u8{let x=1;x.pick(v)}", null },
         .{ "trait A{fn pick(self,v:Self)->Self;} impl A for f32{fn pick(self,v:f32)->f32{v}} fn g(v:f32){let x=1.0;let _=x.pick(v);}", null },
         .{ "trait A{fn pick(self,v:Self)->Self;} impl A for f32{fn pick(self,v:f32)->f32{v}} fn g(v:u8)->u8{let x=1;x.pick(v)}", .no_method },
