@@ -190,7 +190,7 @@ pub const Made = struct {
     dir: S = "",
     alone: bool = false,
     programs: []const S = &.{},
-    plan: ?session.Session.Plan = null,
+    plan: ?session.Plan = null,
     times: Times = .{},
     library: ?*Library = null,
 

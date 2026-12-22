@@ -63,7 +63,7 @@ const Live = struct {
     fn package(l: *Live, a: A, number: usize, units: []const Unit, roots: []const usize) !void {
         l.scratch = a;
         l.keys.clearRetainingCapacity();
-        var plan = try session.Session.Plan.init(a, units, roots);
+        var plan = try session.Plan.init(a, units, roots);
         plan.scoring = true;
         const found = try l.replay.cache.collect(a, plan.units, plan.needed, l);
         plan.scripts = found.outputs;
@@ -98,7 +98,7 @@ const Live = struct {
         }
     }
 
-    fn one(l: *Live, a: A, plan: *const session.Session.Plan, index: usize, id: [32]u8, s: *Script) !S {
+    fn one(l: *Live, a: A, plan: *const session.Plan, index: usize, id: [32]u8, s: *Script) !S {
         const hex = std.fmt.bytesToHex(id, .lower);
         const dir = try path.join(a, &.{ l.o.out, try std.fmt.allocPrint(a, "{s}-{s}", .{ s.name, hex[0..8] }) });
         try Dir.cwd().deleteTree(l.io, dir);

@@ -6,7 +6,7 @@ const S = []const u8;
 const path = std.fs.path;
 const now = @import("../accel/platform.zig").now;
 const Meter = @import("../fast/meter.zig").Meter;
-const Session = @import("../rust/session.zig").Session;
+const Front = @import("../rust/front.zig");
 const WorkPool = @import("../fast/work_pool.zig").WorkPool;
 
 pub const Reader = struct {
@@ -44,7 +44,7 @@ pub const Reader = struct {
 // the callback on a worker, and no result retains it.
 threadlocal var current: ?Reader = null;
 
-/// Readies a thread of `Session.Plan.all`.
+/// Readies a thread of `Plan.all`.
 const Entry = struct {
     reader: Reader,
     pub fn enter(e: Entry) void {
@@ -63,7 +63,7 @@ pub fn enter(reader: ?Reader) ?Reader {
 
 /// Builds every crate that the plan needs, in the plan's order when there is no pool.
 /// Returns the instructions that took; with a pool, also whatever else the process did meanwhile.
-pub fn build(plan: *Session.Plan, front: *Session, reader: Reader, pool: ?*WorkPool) !u64 {
+pub fn build(plan: *Front.Plan, front: anytype, reader: Reader, pool: ?*WorkPool) !u64 {
     const total = Meter.start(if (pool == null) .thread else .process);
     const previous = enter(reader);
     defer current = previous;

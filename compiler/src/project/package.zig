@@ -33,7 +33,7 @@ pub const Options = struct {
 };
 
 pub const Package = struct {
-    plan: session.Session.Plan,
+    plan: session.Plan,
     front: session.Session,
     /// `session.mainUnits` with `Options.goal` `.main`, otherwise every target.
     roots: []const usize,
@@ -56,7 +56,7 @@ pub const Package = struct {
                 break :blk all;
             },
         };
-        var plan = try session.Session.Plan.init(a, units, main);
+        var plan = try session.Plan.init(a, units, main);
         if (o.goal == .targets) {
             // Cargo runs rustc in the workspace's directory, so its own files have paths from there.
             plan.printed = .{ .dir = if (o.file == null) try graph.workspaceDir(a, cache, o.dir) else o.dir, .as = "" };

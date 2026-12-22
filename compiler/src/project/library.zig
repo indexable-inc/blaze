@@ -13,7 +13,7 @@ const A = std.mem.Allocator;
 const S = []const u8;
 
 /// What the library in `dir` is built from. Its missing script outputs are reported, not refused.
-pub fn plan(a: A, io: std.Io, dir: S, o: graph.Options) !session.Session.Plan {
+pub fn plan(a: A, io: std.Io, dir: S, o: graph.Options) !session.Plan {
     const previous = files.enter(.{ .io = io, .roots = &.{dir} });
     defer _ = files.enter(previous);
     var p = try session.Session.sysroot(a, io, dir, o, files.Reader.read);
@@ -24,7 +24,7 @@ pub fn plan(a: A, io: std.Io, dir: S, o: graph.Options) !session.Session.Plan {
 pub const Library = struct {
     front: session.Session,
     /// Null when the library came from an image.
-    plan: ?session.Session.Plan,
+    plan: ?session.Plan,
     image: ?library_image.Image = null,
     /// Where `keep` writes.
     place: ?library_image.Place = null,
@@ -64,7 +64,7 @@ pub const Library = struct {
     }
 
     /// The library that `units` describes. The outputs of its scripts are below `roots`, as its sources are.
-    pub fn build(a: A, backing: A, io: std.Io, given: session.Session.Plan, roots: []const S, pool: ?*WorkPool) !Library {
+    pub fn build(a: A, backing: A, io: std.Io, given: session.Plan, roots: []const S, pool: ?*WorkPool) !Library {
         var units = given;
         var front = try session.Session.init(a, &.{});
         front.lane = .init(backing);

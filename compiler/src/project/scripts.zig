@@ -1,7 +1,7 @@
 //! Outputs of build scripts that ran before, confined, and the macros of the plan.
 const std = @import("std");
 const host = @import("../rust/host/mod.zig");
-const session = @import("../rust/session.zig");
+const front = @import("../rust/front.zig");
 const Unit = @import("../rust/package/mod.zig").Unit;
 const Io = std.Io;
 const S = []const u8;
@@ -47,7 +47,7 @@ pub const Replay = struct {
         self.cache.store.?.close(self.store.io);
     }
 
-    pub fn outputs(self: *Replay, a: A, plan: *session.Session.Plan) !Uses {
+    pub fn outputs(self: *Replay, a: A, plan: *front.Plan) !Uses {
         const Supply = struct {
             a: A,
             store: host.images.Store,

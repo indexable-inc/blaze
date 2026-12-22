@@ -123,7 +123,7 @@ const Live = struct {
     /// crate. What this compiler cannot build is refused by its causes. `crates` are the keys of the macro crates.
     fn compile(l: *Live, units: []const Unit, index: usize, id: [32]u8, crates: []const ?[32]u8, outputs: []const ?host.Output, name: S, list: ?[]const host.macros.Macro) !void {
         const store = l.builder.store;
-        const plan = try session.Session.Plan.init(l.a, units, &.{index});
+        const plan = try session.Plan.init(l.a, units, &.{index});
         const needed_crates = try l.a.alloc(?[32]u8, index + 1);
         for (needed_crates, plan.needed, crates[0 .. index + 1], 0..) |*to, needed, key, i| {
             to.* = if (needed) key else null;
@@ -360,7 +360,7 @@ pub fn run(gpa: A, io: Io, home: S, limit: usize, programs: Programs, top: usize
                 queue.unplanned += 1;
                 continue;
             };
-            const plan = try session.Session.Plan.init(a, units, session.mainUnits(a, units, pkg.root) catch |err| switch (err) {
+            const plan = try session.Plan.init(a, units, session.mainUnits(a, units, pkg.root) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 error.NoTargets => {
                     queue.unplanned += 1;
