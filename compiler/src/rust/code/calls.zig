@@ -41,25 +41,71 @@ fn words(ts: ty.Types, t: ty.Ty, c: bool) !u2 {
     return 1;
 }
 
+const Stack = struct {
+    offset: u32,
+    size: u8,
+
+    fn load(slot: Stack, b: *Builder, base: V) !V {
+        return switch (slot.size) {
+            1 => b.load8(base, slot.offset),
+            2 => b.load16(base, slot.offset),
+            4 => b.load32(base, slot.offset),
+            8 => b.load64(base, slot.offset),
+            else => error.InvalidStackArgument,
+        };
+    }
+    fn store(slot: Stack, b: *Builder, base: V, v: V) !void {
+        return switch (slot.size) {
+            1 => b.store8(base, v, slot.offset),
+            2 => b.store16(base, v, slot.offset),
+            4 => b.store32(base, v, slot.offset),
+            8 => b.store64(base, v, slot.offset),
+            else => error.InvalidStackArgument,
+        };
+    }
+};
+
+// Walk twice so the full signature and frame are known before emitting
+// instructions. Only register arguments occupy the fixed SSA header.
+const Cursor = struct {
+    gp: u8 = 0,
+    fp: u8 = 0,
+    bytes: u32 = 0,
+
+    fn next(cur: *Cursor, target: Target, ts: ty.Types, t: ty.Ty) !?Stack {
+        const f = floats.kind(t);
+        const counter = if (f != null and target != .win64) &cur.fp else &cur.gp;
+        const capacity: u8 = switch (target) {
+            .win64 => 4,
+            .sysv => if (f != null) @as(u8, 8) else 6,
+            .apple_arm64, .aapcs64 => 8,
+        };
+        if (counter.* < capacity) {
+            counter.* += 1;
+            return null;
+        }
+        const size: u8 = if (f) |ft| ft.byteWidth() else if (ts.tag(t) == .fn_ptr) 8 else @max(1, (try Integer.of(ts, t)).bits / 8);
+        const stride = if (target == .apple_arm64) size else @as(u8, 8);
+        if (cur.bytes > std.math.maxInt(u24) - 16) return error.ArgumentAreaTooLarge;
+        const offset = std.mem.alignForward(u32, cur.bytes, stride);
+        cur.bytes = offset + stride;
+        return .{ .offset = offset, .size = size };
+    }
+};
+
 const Plan = struct {
     count: u32 = 0,
     result: u2,
     c: bool,
-    apple: bool,
+    target: ?Target,
     output: ssa.IrType,
-    stack_end: u16 = 0,
-    gp: u8 = 0,
-    fp: u8 = 0,
-    stack_word: u8 = 0,
-    packed_args: u32 = 0,
-    logical: u32 = 0,
-    positions: [limit]u8 = undefined,
+    cursor: Cursor = .{},
     params: [limit]ssa.IrType = @splat(.u64),
 
     fn init(ts: ty.Types, output: ty.Ty, c: bool, opts: Options) !Plan {
         const result = try words(ts, output, c);
         if (c and opts.target == null) return error.GapCTarget;
-        var plan: Plan = .{ .result = result, .c = c, .apple = c and opts.target == .apple_arm64, .output = if (result != 1) .void else if (c) floats.kind(output) orelse .u64 else .u64 };
+        var plan: Plan = .{ .result = result, .c = c, .target = opts.target, .output = if (result != 1) .void else if (c) floats.kind(output) orelse .u64 else .u64 };
         if (result == 2) {
             plan.output = .pair64;
             plan.params[0] = .ptr;
@@ -71,30 +117,10 @@ const Plan = struct {
         const n = try words(ts, t, p.c);
         if (n == 0 and p.c) return error.GapCUnitArgument;
         if (p.c) {
-            if (p.logical == limit) return error.GapCArgumentCount;
-            // Darwin packs stack arguments at natural alignment. A word
-            // home can hold several arguments, none straddles a word.
-            const f = floats.kind(t);
-            const used = if (f != null) &p.fp else &p.gp;
-            if (p.apple and used.* >= 8) {
-                const size: u16 = if (f) |ft| ft.byteWidth() else if (ts.tag(t) == .fn_ptr) 8 else @max(1, (try Integer.of(ts, t)).bits / 8);
-                const start = std.mem.alignForward(u16, p.stack_end, size);
-                if (start % 8 == 0) {
-                    p.stack_word = @intCast(p.count);
-                    // The first component selects the exhausted register bank.
-                    p.params[p.count] = if (f != null) .f64 else .u64;
-                    p.count += 1;
-                }
-                p.positions[p.logical] = p.stack_word * 8 + @as(u8, @intCast(start % 8));
-                p.packed_args |= @as(u32, 1) << @intCast(p.logical);
-                p.stack_end = start + size;
-            } else {
-                p.positions[p.logical] = @intCast(p.count * 8);
-                p.params[p.count] = f orelse .u64;
+            if (try p.cursor.next(p.target.?, ts, t) == null) {
+                p.params[p.count] = floats.kind(t) orelse .u64;
                 p.count += 1;
             }
-            used.* += 1;
-            p.logical += 1;
             return;
         }
         if (p.count > std.math.maxInt(u29) - @as(u32, n)) return error.ArgumentAreaTooLarge;
@@ -140,14 +166,17 @@ pub fn parameters(c: *Context, plan: *const Plan) !Entry {
     const first: u32 = @intFromBool(plan.result == 2);
     if (first == 1) args[0] = try c.b.stackAlloc(16, 16);
     for (first..@min(plan.count, limit)) |i| args[i] = try c.b.param(@intCast(i - first));
+    const area = if (plan.cursor.bytes != 0) try c.b.argumentArea(.incoming, plan.cursor.bytes) else ssa.NONE;
+    var cursor: Cursor = .{};
     var index: u32 = first;
     for (c.body.locals[1..][0..c.body.args], 1..) |local, i| {
         const n = try words(c.ts, local.ty, plan.c);
         for (0..n) |j| {
-            defer index += 1;
-            const pos = if (plan.c) plan.positions[index] else 0;
-            var v = if (plan.c) args[pos / 8] else if (plan.offset(index)) |off| try c.b.load64(args[limit - 1], off) else args[index];
-            if (pos % 8 != 0) v = try c.b.lsr(try floats.bits(c.b, v, .u64), try c.b.constU64((pos % 8) * 8));
+            const stack = if (plan.c) try cursor.next(plan.target.?, c.ts, local.ty) else null;
+            var v = if (stack) |slot| try slot.load(c.b, area) else blk: {
+                defer index += 1;
+                break :blk if (plan.offset(index)) |off| try c.b.load64(args[limit - 1], off) else args[index];
+            };
             if (floats.kind(local.ty)) |ft| v = try floats.bits(c.b, v, ft) else if (n == 1 and c.ts.tag(local.ty) != .fn_ptr) v = try (try Integer.of(c.ts, local.ty)).narrow(c.b, try floats.bits(c.b, v, .u64));
             try c.write(@intCast(i * 2 + j), v);
         }
@@ -159,26 +188,15 @@ const Out = struct {
     args: [limit]V = undefined,
     index: u32 = 0,
     plan: *const Plan,
+    cursor: Cursor = .{},
+    area: V = ssa.NONE,
     fn cArgument(o: *Out, c: *Context, item: ty.Ty, operand: g.Operand) !void {
-        const pos = o.plan.positions[o.index];
-        const packed_arg = o.plan.packed_args & (@as(u32, 1) << @intCast(o.index)) != 0;
-        o.index += 1;
         const b = c.b;
         var v = try c.operand(operand);
-        if (floats.kind(item) != null) {
-            if (packed_arg) v = try floats.bits(b, v, .u64);
-        } else if (c.ts.tag(item) != .fn_ptr) {
-            const int = try Integer.of(c.ts, item);
-            if (!packed_arg) v = try int.extend(b, v);
-            if (int.bits == 1) v = try int.narrow(b, v);
-        }
-        if (pos % 8 == 0) {
-            o.args[pos / 8] = try floats.bits(b, v, o.plan.params[pos / 8]);
-        } else {
-            const shifted = try b.shl(v, try b.constU64((pos % 8) * 8));
-            const prev = try floats.bits(b, o.args[pos / 8], .u64);
-            o.args[pos / 8] = try floats.bits(b, try b.bitOr(prev, shifted), o.plan.params[pos / 8]);
-        }
+        if (try o.cursor.next(o.plan.target.?, c.ts, item)) |slot| return slot.store(b, o.area, try floats.bits(b, v, .u64));
+        if (floats.kind(item) == null and c.ts.tag(item) != .fn_ptr) v = try (try Integer.of(c.ts, item)).extend(b, v);
+        o.args[o.index] = try floats.bits(b, v, o.plan.params[o.index]);
+        o.index += 1;
     }
 
     fn push(o: *Out, b: *Builder, v: V) !void {
@@ -229,6 +247,7 @@ pub fn emit(c: *Context, call: @FieldType(g.Terminator, "call"), opts: Options) 
     }
     const b = c.b;
     var out: Out = .{ .plan = &plan };
+    if (plan.cursor.bytes != 0) out.area = try b.argumentArea(.outgoing, plan.cursor.bytes);
     if (plan.count > limit) out.args[limit - 1] = try b.stackAlloc((plan.count - (limit - 1)) * 8, 8);
     if (plan.result == 2) try out.push(b, try b.stackAlloc(16, 16));
     for (operands, types[0..operands.len]) |op, arg| {

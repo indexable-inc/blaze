@@ -252,6 +252,7 @@ pub const Op = enum(u8) {
     store16 = 76,
     float_resize = 77,
     reinterpret = 78,
+    argument_area = 79,
 
     // Only these positions carry ValueIds. All other fields are immediates
     // or indices into separate tables (phi inputs are visited by block).
@@ -279,7 +280,7 @@ pub const Op = enum(u8) {
             .cmp_eq, .cmp_ne => .{ .operands = .pair, .kind = .equality },
             .gep => .{ .operands = .pair, .kind = .pure },
             .select => .{ .operands = .triple, .kind = .pure },
-            .param, .phi, .stack_alloc => .{ .operands = .none, .kind = .value },
+            .param, .phi, .argument_area, .stack_alloc => .{ .operands = .none, .kind = .value },
             .load8, .load16, .load32, .load64, .sfi_load8, .sfi_load64, .copy => .{ .operands = .lhs, .kind = .value },
             .memchr => .{ .operands = .triple, .kind = .value },
             .nop => .{ .operands = .none, .kind = .dead },

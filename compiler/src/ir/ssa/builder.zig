@@ -383,6 +383,11 @@ pub const SsaBuilder = struct {
         });
     }
 
+    pub fn argumentArea(self: *SsaBuilder, area: ssa.Area, size: u32) !ValueId {
+        self.flushPendingStores();
+        return self.emitBody(.{ .op = .argument_area, .ty = .ptr, .lhs = size, .aux = @backingInt(area) });
+    }
+
     pub fn stackAlloc(self: *SsaBuilder, size_bytes: u32, alignment: u32) !ValueId {
         self.flushPendingStores();
         return self.emitBody(.{

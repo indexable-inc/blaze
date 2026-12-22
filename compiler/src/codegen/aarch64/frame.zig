@@ -27,7 +27,9 @@ pub fn prologue(allocator: Allocator, scratch: Allocator, code: *std.ArrayListUn
     const saved_callee = allocation.saved_callee;
     const saved_callee_len = allocation.saved_callee_len;
     const has_calls = allocation.has_calls;
-    const outgoing_bytes = allocation.outgoing_bytes;
+    // Large argument areas exceed the signed pair-transfer displacement.
+    const split: u32 = if (allocation.outgoing_bytes > 400) allocation.outgoing_bytes else 0;
+    const outgoing_bytes = allocation.outgoing_bytes - split;
     const frame_size = allocation.frame_size;
     const lr_save_bytes = allocation.lr_save_bytes;
     if (mode.isSfi()) {
@@ -47,7 +49,7 @@ pub fn prologue(allocator: Allocator, scratch: Allocator, code: *std.ArrayListUn
             try code.append(allocator, enc.str64Imm(saved_callee[ci], SP, off_words));
         }
     } else {
-        if (frame_size != 0) try emitSubSp(allocator, code, frame_size);
+        if (frame_size != split) try emitSubSp(allocator, code, frame_size - split);
         if (has_calls) {
             try code.append(allocator, enc.stp64(FP, LR, SP, @intCast(outgoing_bytes / 8)));
             try code.append(allocator, enc.addImm(FP, SP, @intCast(outgoing_bytes), false));
@@ -62,6 +64,7 @@ pub fn prologue(allocator: Allocator, scratch: Allocator, code: *std.ArrayListUn
         }
     }
 
+    if (split != 0) try emitSubSp(allocator, code, split);
     var entry_moves: std.ArrayListUnmanaged(Move) = .empty;
     const Cursor = @import("calls.zig").Cursor;
     var slots: [ssa.MAX_PARAMS]Cursor.Slot = undefined;
@@ -114,7 +117,9 @@ pub fn epilogue(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), mode: 
     const saved_callee = allocation.saved_callee;
     const saved_callee_len = allocation.saved_callee_len;
     const has_calls = allocation.has_calls;
-    const outgoing_bytes = allocation.outgoing_bytes;
+    // Large argument areas exceed the signed pair-transfer displacement.
+    const split: u32 = if (allocation.outgoing_bytes > 400) allocation.outgoing_bytes else 0;
+    const outgoing_bytes = allocation.outgoing_bytes - split;
     const frame_size = allocation.frame_size;
     const lr_save_bytes = allocation.lr_save_bytes;
     if (mode.isSfi()) {
@@ -131,6 +136,7 @@ pub fn epilogue(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), mode: 
         try code.append(allocator, enc.RET);
     } else {
         // Emit epilogue: restore callee-saved regs, restore FP/LR, deallocate frame, ret.
+        if (split != 0) try emitAddSp(allocator, code, split);
         var rp_idx: usize = 0;
         while (rp_idx < saved_callee_len) : (rp_idx += 2) {
             const r1 = saved_callee[rp_idx];
@@ -139,7 +145,7 @@ pub fn epilogue(allocator: Allocator, code: *std.ArrayListUnmanaged(u32), mode: 
             try code.append(allocator, enc.ldp64(r1, r2, SP, off_words));
         }
         if (has_calls) try code.append(allocator, enc.ldp64(FP, LR, SP, @intCast(outgoing_bytes / 8)));
-        if (frame_size != 0) try emitAddSp(allocator, code, frame_size);
+        if (frame_size != split) try emitAddSp(allocator, code, frame_size - split);
         try code.append(allocator, enc.RET);
     }
 }

@@ -350,6 +350,10 @@ const Lower = struct {
         if (extra != 0) for (allocation.locs) |*loc| {
             if (loc.tag == .spill or loc.tag == .stack_obj) loc.val += extra;
         };
+        for (c.f.insts.items(.op), 0..) |op, i| {
+            if (op != .argument_area) continue;
+            allocation.locs[i].val = c.shadow() + if (c.f.insts.items(.aux)[i] == @backingInt(ssa.Area.incoming)) allocation.frame_size + extra + 16 else @as(u32, 0);
+        }
         c.save_offset = home + allocation.outgoing_bytes;
         c.use_count = allocation.use_count;
         c.loc = allocation.locs;
@@ -443,7 +447,7 @@ const Lower = struct {
                     if (fused != null) continue;
                 }
                 switch (x.op) {
-                    .block, .param, .nop, .stack_alloc, .phi => continue,
+                    .block, .param, .nop, .argument_area, .stack_alloc, .phi => continue,
                     .jump => try c.edge(id, x.aux),
                     .branch => {
                         var unordered_false: ?usize = null;

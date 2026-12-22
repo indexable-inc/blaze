@@ -348,7 +348,7 @@ pub fn optimizePass(comptime level: OptLevel, allocator: Allocator, func: *Funct
                         a.* = canonical[a.*];
                     }
                 },
-                .param, .stack_alloc, .block, .jump, .atomic_fence, .nop => {},
+                .param, .argument_area, .stack_alloc, .block, .jump, .atomic_fence, .nop => {},
             }
 
             const width = op.accessWidth();

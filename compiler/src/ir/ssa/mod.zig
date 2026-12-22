@@ -7,6 +7,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
+pub const Area = enum(u32) { incoming, outgoing };
 pub const ValueId = u32;
 pub const BlockId = u32;
 pub const FnId = u32;
@@ -30,6 +31,7 @@ pub const SsaBuilder = @import("builder.zig").SsaBuilder;
 /// - `str_ptr`: `lhs` = rodata byte offset, `rhs` = byte length
 /// - binary ops (`add`..`cmp_ule`): `lhs` = ValueId, `rhs` = ValueId
 /// - `select`: `lhs` = cond ValueId, `rhs` = true ValueId, `aux` = false ValueId
+/// - `argument_area`: lhs bytes at caller SP (after shadow), aux Area.
 /// - `stack_alloc`: `lhs` = byte size, `rhs` = alignment (default 8)
 /// - `load8/16/32/64`: `lhs` = ptr ValueId, `rhs` = immediate byte offset
 /// - `store8/16/32/64`: `lhs` = ptr ValueId, `rhs` = val ValueId, `aux` = immediate byte offset

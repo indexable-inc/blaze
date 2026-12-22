@@ -51,8 +51,8 @@ def oracle(work, abi):
            'defer std.testing.allocator.destroy(global);',
            'try global.init(std.testing.allocator); defer global.deinit();']
     names = []
-    for i in range(66):
-        n = i % 33
+    for i in range(69):
+        n = i % 33 if i < 66 else (33, 64, 129)[i - 66]
         types = random.choices(widths, k=n)
         args = ", ".join(f"{t} x{j}" for j, t in enumerate(types)) or "void"
         names.append(f"probe{i}")
@@ -64,7 +64,7 @@ def oracle(work, abi):
         flags = ",".join("." + t for t in types)
         zig.append(f"try check(.{abi},.{{.global=global}},callee({i}),&.{{{flags}}},{i});")
     signatures = [
-        ["f32"] * 32, ["f64"] * 32,
+        ["f64"] * 97, ["f32"] * 32, ["f64"] * 32,
         ["f32", "u8", "f64", "u16"] * 8,
         ["u32"] * 10 + ["f64"] * 8,
         ["f32"] * 10 + ["u64"] * 8,
