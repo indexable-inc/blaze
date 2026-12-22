@@ -179,7 +179,7 @@ pub const Loaded = struct {
             if (!d.writable) try frame.mem.freeze(entry.value_ptr.*);
         }
         try frame.mem.writePointer(dst.address, 8, entry.value_ptr.*);
-        if (slices.fat(frame.ts, k.ty)) {
+        if (slices.fat(frame.ts, frame.table, k.ty)) {
             if (k.value != .bytes or k.value.bytes.kind != .str or try places.pointee(frame.ts, k.ty) != ty.Ty.prim(.str)) return error.GapSliceConstant;
             try frame.mem.write(try frame.mem.offset(dst.address, 8), 8, 8, d.len);
         }
