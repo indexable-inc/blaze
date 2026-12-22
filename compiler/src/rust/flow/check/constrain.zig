@@ -89,6 +89,7 @@ const Row = struct { pred: T, def: Def, erased: T };
 /// `awaited`: of an async closure, what the future that it returns gives.
 const Sig = struct { inputs: []const Arg, output: T, awaited: ?T = null };
 const Part = struct { t: T, variant: u32, index: u32 };
+const Demand = struct { def: Def, args: T, thorough: u32 };
 const Position = struct { node: Node, way: Way };
 /// A region of the value behind an opaque type. It has to be one of the lifetimes that
 /// the type captures, or `'static`: the caller sees no others.
@@ -161,6 +162,8 @@ pub fn Constraints(comptime Q: type) type {
         meanings: IdMap(T, T) = .empty,
         lasting: IdMap(T, []const T) = .empty,
         goals: IdMap(T, void) = .empty,
+        /// What `demand` has proved. A call names its function twice: as an operand, and for its signature.
+        demanded: IdMap(Demand, void) = .empty,
         sealed: bool = false,
         autos: [2]IdMap(T, bool) = @splat(.empty),
         /// Structs whose fields `implied` has read.
@@ -1368,6 +1371,8 @@ pub fn Constraints(comptime Q: type) type {
         /// Everything declared on `def` and its parents, for these arguments.
         fn demand(s: *S, def: Def, args: T, depth: usize) anyerror!void {
             if (args == T.no_args and s.paid == null) return;
+            // `outlives_only` leaves out goals that a later demand has to prove.
+            if (!s.outlives_only and (try s.demanded.getOrPut(s.a, .{ .def = def, .args = args, .thorough = @intFromBool(s.thorough) })).found_existing) return;
             var d = def;
             for (0..64) |_| {
                 for (try s.q.predicates(d), 0..) |pred, i| {
