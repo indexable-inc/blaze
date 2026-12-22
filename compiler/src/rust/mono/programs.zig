@@ -2,8 +2,8 @@
 //! with the pinned sources and with rustc and compares every output.
 pub const Program = struct { name: []const u8, body: []const u8 };
 
-/// Std is linked, but only what `main` reaches becomes code.
-pub const head = "#![no_main]\n#![feature(specialization, core_intrinsics, extern_types, ptr_metadata, never_type, f16, f128)]\n#![allow(incomplete_features, internal_features)]\n#[unsafe(no_mangle)] pub extern \"C\" fn main(count: i32, _: *const *const u8) -> i32 { run() ^ (count - 1) }\n";
+/// What `all` uses beyond stable Rust.
+pub const features = "#![feature(specialization, core_intrinsics, extern_types, ptr_metadata, never_type, f16, f128)]\n#![allow(incomplete_features, internal_features)]\n";
 /// Whole programs as a person writes them, with std's own start.
 pub const whole = [_]Program{
     .{ .name = "hello", .body = "fn main() { println!(\"hello\"); }\n" },
