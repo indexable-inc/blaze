@@ -162,6 +162,7 @@ pub const Dispatch = struct {
             .name = if (has(q, f.def, "link_name")) try q.symbol(try linkName(q, f.def)) else q.name(f.def),
             .kind = if (has(q, f.def, "rustc_std_internal_symbol")) .internal else .exported,
         };
+        errdefer queue.outside = true;
         const provider = self.providers.get(wanted) orelse self.providers.get(try fallback(queue, wanted)) orelse return switch (wanted.kind) {
             .hook => error.GapRuntimeHook,
             .internal => if (std.mem.eql(u8, q.text(wanted.name), "__rust_no_alloc_shim_is_unstable_v2")) {
@@ -197,6 +198,10 @@ pub const Dispatch = struct {
         const d = queue.ts.get(callee.constant.ty).fn_def.def;
         // Bounds and promotion items use a crate number past the session's.
         if (d.crate >= queue.q.db.crates.len) return null;
+        return self.ruled(queue, d);
+    }
+
+    fn ruled(self: *Dispatch, queue: anytype, d: Def) !?intrinsics.Rule {
         const slot = try self.rules.getOrPut(queue.a, d);
         if (slot.found_existing) return slot.value_ptr.*;
         errdefer _ = self.rules.remove(d);
@@ -215,8 +220,8 @@ pub const Dispatch = struct {
     }
 
     /// The C library function that implements this item.
-    pub fn symbol(self: *Dispatch, d: Def) ?[]const u8 {
-        const found = (self.rules.get(d) orelse return null) orelse return null;
+    pub fn symbol(self: *Dispatch, queue: anytype, d: Def) !?[]const u8 {
+        const found = try self.ruled(queue, d) orelse return null;
         return if (found == .symbol) found.symbol else null;
     }
 
@@ -326,7 +331,10 @@ pub const Dispatch = struct {
         if (ts.tag(source) == .dynamic) {
             return self.recast(queue, source, object);
         }
+        if (queue.asks) |asks| try asks.add(.{ .table = .{ .source = source, .interface = object } });
         if (self.vtables.tables.contains(.{ .interface = object, .source = source })) return;
+        const asks = queue.mute();
+        defer queue.asks = asks;
         const shape = try self.interface(queue, object);
         const keys = shape.slots;
         const entries = try queue.a.alloc(T, keys.len);
@@ -377,21 +385,11 @@ pub fn assertions(queue: anytype, b: g.Body, depth: u32) !?*Assertions {
                 .gen_panicked => queue.q.lang(.panic_const_gen_fn_none_panic),
             },
         } orelse return error.GapPanicRuntime;
-        const ts = queue.ts;
-        var key = try ts.make(.{ .fn_def = .{ .def = hook, .args = T.no_args } });
-        try queue.demand(key, depth + (if (message == .bounds) @as(u32, 2) else 1));
-        const target = queue.ids.get(key).?;
-        if (message == .bounds) {
-            // The assertion ABI supplies length first. Rust expects index first.
-            const id = try ids.Def.init(@fromBackingInt(@intCast(queue.q.db.crates.len)), 0);
-            key = try ts.make(.{ .fn_def = .{ .def = id, .args = T.no_args } });
-            if (!queue.ids.contains(key)) {
-                const n = std.math.cast(u32, queue.jobs.items.len) orelse return error.TooManyInstances;
-                try queue.ids.put(queue.a, key, .{ .id = n, .signature = target.signature, .location = target.location });
-                try queue.jobs.append(queue.a, .{ .key = key, .depth = depth + 1, .bounds = target.id });
-                queue.out.chain = @max(queue.out.chain, depth + 1);
-            }
-        }
+        const key = if (message == .bounds) try boundsCheck(queue, depth) else key: {
+            const item = try queue.ts.make(.{ .fn_def = .{ .def = hook, .args = T.no_args } });
+            try queue.demand(item, depth + 1);
+            break :key item;
+        };
         if (result == null) {
             result = try queue.scratch.create(Assertions);
             result.?.* = .empty;
@@ -399,6 +397,29 @@ pub fn assertions(queue: anytype, b: g.Body, depth: u32) !?*Assertions {
         try result.?.put(queue.scratch, @fromBackingInt(@intCast(idx)), key);
     }
     return result;
+}
+
+/// The item of the function that a failed bounds check calls.
+pub fn boundsKey(queue: anytype) !T {
+    return queue.ts.make(.{ .fn_def = .{ .def = try ids.Def.init(@fromBackingInt(@intCast(queue.q.db.crates.len)), 0), .args = T.no_args } });
+}
+
+/// The assertion ABI supplies length first. Rust expects index first.
+pub fn boundsCheck(queue: anytype, depth: u32) !T {
+    if (queue.asks) |asks| try asks.add(.bounds);
+    const asks = queue.mute();
+    defer queue.asks = asks;
+    const hook = queue.q.lang(.panic_bounds_check) orelse return error.GapPanicRuntime;
+    const item = try queue.ts.make(.{ .fn_def = .{ .def = hook, .args = T.no_args } });
+    try queue.demand(item, depth + 2);
+    const key = try boundsKey(queue);
+    if (queue.ids.contains(key)) return key;
+    const target = queue.ids.get(item).?;
+    const n = std.math.cast(u32, queue.jobs.items.len) orelse return error.TooManyInstances;
+    try queue.ids.put(queue.a, key, .{ .id = n, .signature = target.signature, .location = target.location });
+    try queue.jobs.append(queue.a, .{ .key = key, .depth = depth + 1, .bounds = target.id });
+    queue.out.chain = @max(queue.out.chain, depth + 1);
+    return key;
 }
 
 pub fn bounds(a: std.mem.Allocator, target: ssa.FnId, location: bool) !ssa.Function {
