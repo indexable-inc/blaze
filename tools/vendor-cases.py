@@ -10,6 +10,7 @@ def shape(t):
     t = t.strip()
     if t.startswith("*"): return "p"
     if t in NAMED: return NAMED[t]
+    if m := re.fullmatch(r"__mmask(\d+)", t): return f"i{int(m[1]) // 8}"
     m = re.fullmatch(r"([iuf])(\d+)(?:x(\d+))?", t) or re.fullmatch(r"(bf)(16)(?:x(\d+))?", t)
     if not m: return "?" + re.sub(r"\W", "", t)
     size = int(m[2]) // 8
