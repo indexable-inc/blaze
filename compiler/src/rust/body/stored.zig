@@ -232,7 +232,7 @@ fn pack(a: A, scratch: A, ts: ty.Types, b: Checked.Body) A.Error!Checked.Kept {
 /// Whether `v` names a term of the check's own interner.
 pub fn lent(v: anytype) bool {
     const V = @TypeOf(v);
-    if (V == ty.Term) return @backingInt(v) & ty.local_bit != 0;
+    if (V == ty.Term) return v.isLocal();
     switch (@typeInfo(V)) {
         .pointer => |p| {
             if (comptime !terms(p.child)) return false;

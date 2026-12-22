@@ -14,20 +14,21 @@ const Interner = @import("../intern.zig").Interner;
 const A = std.mem.Allocator;
 const Def = ids.Def;
 
-pub const local_bit: u32 = 1 << 29;
 /// Something in the term can become something else: it has a parameter, an alias, a region, a placeholder or an
 /// unevaluated constant. Without this bit substituting, erasing and normalizing leave it as it is. Inference
-/// variables have `local_bit`.
-const moving_bit: u32 = 1 << 25;
-/// The term has an error or a hidden region. Terms with none of the three bits have no flags at all, so a question
-/// about them loads nothing. It is the higher bit: `quiet` in `flow/check/constrain.zig` takes what is below
+/// variables are `isLocal`.
+const moving_bit: u32 = 1 << 26;
+/// The term has an error or a hidden region. A term of a program with neither bit has no flags at all, so a
+/// question about it loads nothing. It is the higher bit: `quiet` in `flow/check/constrain.zig` takes what is below
 /// `re_static` for a term without regions, hidden ones included.
-const marked_bit: u32 = 1 << 26;
+const marked_bit: u32 = 1 << 27;
 const place_bits: u32 = moving_bit - 1;
 /// The bits of an id that say which of `Global.layers` has the term: the highest one that a part of it is in.
-const layer_shift = 27;
+/// Above them all is the interner of a lane, for terms with inference variables.
+const layer_shift = 28;
 const layer_bits: u32 = 3 << layer_shift;
-pub const Layer = std.math.IntFittingRange(0, layer_bits >> layer_shift);
+const local_layer = layer_bits >> layer_shift;
+pub const Layer = std.math.IntFittingRange(0, local_layer);
 pub fn layerOf(t: Term) Layer {
     return @intCast((@backingInt(t) & layer_bits) >> layer_shift);
 }
@@ -39,7 +40,7 @@ pub const Error = A.Error || error{GapTermSpace};
 pub const Term = enum(u32) {
     _,
     pub fn isLocal(self: Term) bool {
-        return @backingInt(self) & local_bit != 0;
+        return @backingInt(self) >= layer_bits;
     }
     pub inline fn isMoving(self: Term) bool {
         return @backingInt(self) & moving_bit != 0;
@@ -294,7 +295,7 @@ pub const Global = struct {
 
     words: Shared,
     /// The lowest one first, `words` is the last. The rest is undefined.
-    layers: [std.math.maxInt(Layer) + 1]*Shared,
+    layers: [local_layer]*Shared,
     own: Layer,
     /// The layer of each crate. Numbers that no crate has are in the own one.
     crates: [Numbers.bit_length]Layer,
@@ -310,7 +311,7 @@ pub const Global = struct {
     pub fn initAbove(self: *Global, a: A, base: *const Global, crates: usize) A.Error!void {
         try self.words.init(a);
         self.crates = base.crates;
-        self.own = base.own + 1;
+        self.own = above(base.own);
         @memset(self.crates[crates..], self.own);
         self.mount(base);
     }
@@ -318,7 +319,7 @@ pub const Global = struct {
     /// Puts this one on `base`, which can have moved since it was made.
     pub fn mount(self: *Global, base: ?*const Global) void {
         if (base) |b| self.layers = b.layers;
-        std.debug.assert(self.own == if (base) |b| b.own + 1 else 0);
+        std.debug.assert(self.own == if (base) |b| above(b.own) else 0);
         self.layers[self.own] = &self.words;
     }
 
@@ -326,11 +327,16 @@ pub const Global = struct {
     /// program that shares `layer` gives a crate there the same number.
     pub fn insert(self: *Global, layer: *Shared, kept: *const Numbers) void {
         self.layers[self.own] = layer;
-        self.own += 1;
+        self.own = above(self.own);
         self.layers[self.own] = &self.words;
         for (&self.crates, 0..) |*at, i| if (at.* == self.own - 1 and kept.isSet(i)) {
             at.* = self.own;
         };
+    }
+
+    fn above(layer: Layer) Layer {
+        std.debug.assert(layer + 1 < local_layer);
+        return layer + 1;
     }
 
     pub fn deinit(self: *Global) void {
@@ -379,11 +385,11 @@ pub const Types = struct {
 
     pub inline fn words(self: Types, t: Term) []const u32 {
         const id = @backingInt(t);
-        return if (id & local_bit != 0) self.local.?.get(id & place_bits) else self.global.get(id);
+        return if (t.isLocal()) self.local.?.get(id & place_bits) else self.global.get(id);
     }
 
     pub inline fn flags(self: Types, t: Term) Flags {
-        if (@backingInt(t) & (local_bit | moving_bit | marked_bit) == 0) return .{};
+        if (@backingInt(t) & (moving_bit | marked_bit) == 0 and !t.isLocal()) return .{};
         return .of(self.words(t)[0]);
     }
 
@@ -516,7 +522,7 @@ pub const Types = struct {
     fn store(self: Types, f: Flags, layer: u32, w: []const u32) Error!Term {
         if (!f.has_infer) return @fromBackingInt(try self.global.intern(layer, w) | f.bits());
         const id = self.local.?.intern(w) catch |err| return refusal(err);
-        return @fromBackingInt(id | local_bit | f.bits());
+        return @fromBackingInt(id | layer_bits | f.bits());
     }
 
     fn leaf(kind: Kind) Flags {
