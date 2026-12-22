@@ -25,12 +25,18 @@ pub fn shift(ts: Types, t: Term, amount: u32) Error!Term {
 }
 
 pub fn erase(ts: Types, t: Term) Error!Term {
-    var walk: Walk = .{ .ts = ts, .op = .{ .erase = true } };
+    var walk: Walk = .{ .ts = ts, .op = .{ .erase = .all } };
     return walk.run(t);
 }
 
 pub fn eraseFree(ts: Types, t: Term) Error!Term {
-    var walk: Walk = .{ .ts = ts, .op = .{ .erase = false } };
+    var walk: Walk = .{ .ts = ts, .op = .{ .erase = .free } };
+    return walk.run(t);
+}
+
+/// A goal's own `for<'a>` regions stay: `for<'a> <T as P<'a>>::S: R<'a>` relates the two.
+pub fn eraseKnown(ts: Types, t: Term) Error!Term {
+    var walk: Walk = .{ .ts = ts, .op = .{ .erase = .known } };
     return walk.run(t);
 }
 
@@ -65,7 +71,7 @@ const Walk = struct {
         subst: Term,
         open: Term,
         shift: u32,
-        erase: bool,
+        erase: enum { all, free, known },
         replace: struct { from: Term, to: Term, facts: ty.Flags },
     },
 
@@ -117,9 +123,10 @@ const Walk = struct {
                 if (b.depth == self.depth) return self.argument(args, b.index, .region);
                 return self.ts.make(.{ .re_bound = .{ .depth = b.depth - 1, .index = b.index } });
             },
-            .erase => |all| switch (kind) {
-                .re_static, .re_param, .re_infer, .re_placeholder => return .re_erased,
-                .re_bound => return if (all) .re_erased else t,
+            .erase => |which| switch (kind) {
+                .re_static, .re_param, .re_infer => return .re_erased,
+                .re_placeholder => return if (which == .known) t else .re_erased,
+                .re_bound => return if (which == .all) .re_erased else t,
                 else => {},
             },
             .replace => |r| if (t == r.from) return shift(self.ts, r.to, self.depth),

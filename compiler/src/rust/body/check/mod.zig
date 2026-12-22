@@ -579,7 +579,7 @@ fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anye
             for (fs, seen) |f, explicit| if (!explicit and try omitted.default(c.q, f) == null) return c.fault(e, .missing_field, result, .err);
         },
         .value => |base| {
-            const original = try c.expr(base, null);
+            const original = try c.expr(base, result);
             const k = c.ts.get(original);
             if (k != .adt or k.adt.def != d) return c.fault(base, .mismatched_types, original, result);
             for (fs, seen) |f, explicit| {

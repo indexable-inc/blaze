@@ -262,7 +262,7 @@ pub fn Solver(comptime Q: type) type {
         }
         /// A declared term as this table compares it.
         pub fn asCompared(s: *Self, t: Term) !Term {
-            return if (s.table.erased) fold.eraseFree(s.ts, t) else t;
+            return if (s.table.erased) fold.eraseKnown(s.ts, t) else t;
         }
         /// Matching ignored each `'static` in the header.
         pub fn oweHeader(s: *Self, id: Def, header: Term, args: Term) !void {
@@ -757,7 +757,12 @@ pub fn Solver(comptime Q: type) type {
                 break :blk .of(sort, try s.table.fresh(sort, .general));
             };
             const vars = try s.ts.list(all);
-            if (answer == .unsure and !try eq(s.table, try s.asCompared(try fold.subst(s.ts, pattern, vars)), args)) return null;
+            if (answer == .unsure) {
+                var header = try s.asCompared(try fold.subst(s.ts, pattern, vars));
+                // A header may compute a length: `impl<T> Tr for [T; 4 - 1]`.
+                if (s.ts.flags(header).has_unevaluated and (try s.normalize(&header)).status != .yes) return null;
+                if (!try eq(s.table, header, args)) return null;
+            }
             return vars;
         }
         fn conditions(s: *Self, id: Def, vars: Term, constness: ty.Constness) anyerror!Attempt {
@@ -797,7 +802,8 @@ pub fn Solver(comptime Q: type) type {
             }
             const args = try s.table.resolve(vars);
             if (owes) for (predicates, 0..) |p, i| if (outlives.is(s.ts, p)) try s.owe(id, i, p, args);
-            return .{ .result = yes, .args = args };
+            // `T: 'a` alone never binds 'a. Left free, it would make a settled impl look undecided.
+            return .{ .result = yes, .args = try s.asCompared(args) };
         }
     };
 }
