@@ -497,7 +497,7 @@ pub fn empty(ts: ty.Types, q: anytype, owner: Def, t: ty.Ty, depth: u32) anyerro
 
 test "rust.body coverage of open domains and constants" {
     const Code = typed.Code;
-    const check = @import("../../types/solve/source_test.zig").check;
+    const check = @import("../../tests/solve.zig").check;
     const defs = " #[lang=\"sized\"] trait S{} #[lang=\"copy\"] trait Copy{} impl Copy for usize{} impl Copy for u8{} #[lang=\"structural_peq\"] trait Same{} " ++
         "const A:u8=1; const B:u8=A+1; const Z:usize=0; const M:i8=-128; const T:&str=\"t\"; const L:&[u8;2]=b\"ab\"; const Y:&u8=&3; " ++
         "struct P(u8); impl Same for P{} impl P{const Q:P=P(1); const N:u8=7;} struct R(u8); const X:R=R(1); " ++
