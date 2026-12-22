@@ -70,7 +70,7 @@ const Set = struct {
         if (segments.len == 0) return q.fail(d, "empty trait path");
         const a = t.as(.segment, segments[segments.len - 1]).args;
         c.input = a != .none and t.tag(a) == .paren_args;
-        if (c.input) c.around = null;
+        if (c.input) c.shut = true;
         var tr = try paths.traitRef(q, d, &c, b.path, subject);
         if (b.flags.is_async) {
             tr.def = switch (q.langOf(tr.def) orelse return q.gap(d, "async bound")) {
