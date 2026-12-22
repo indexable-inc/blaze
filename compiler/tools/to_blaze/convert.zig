@@ -136,7 +136,8 @@ pub const Converter = struct {
         var out: std.ArrayList(u8) = .empty;
         try out.appendSlice(self.a, "crate");
         var it = std.mem.splitScalar(u8, file.path[0 .. file.path.len - 4], '/');
-        while (it.next()) |part| try out.print(self.a, "::{s}", .{try names.snake(self.a, part)});
+        // `x/mod.zig` is the module `x`.
+        while (it.next()) |part| if (it.peek() != null or !std.mem.eql(u8, part, "mod") or out.items.len == "crate".len) try out.print(self.a, "::{s}", .{try names.snake(self.a, part)});
         return out.items;
     }
     fn within(self: *Converter, file: *File, name: []const u8) Error![]const u8 {
