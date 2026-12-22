@@ -211,20 +211,22 @@ const Builder = struct {
                 try s.live(l, o);
                 if (v) |value| try s.assign(P.of(l), .{ .use = value }, o);
             },
-            .rest, .never, .path, .value, .range, .ref, .deref, .box, .tuple, .slice, .tuple_struct, .struct_, .or_, .guard, .err => return error.GapDestructuringBinding,
+            .tuple => try pattern.tupleBind(s, p, v orelse return error.GapUninitializedTuple, o),
+            .rest, .never, .path, .value, .range, .ref, .deref, .box, .slice, .tuple_struct, .struct_, .or_, .guard, .err => return error.GapDestructuringBinding,
         }
     }
     fn copyable(s: *Builder, t: T, depth: u32) anyerror!bool {
         if (depth > 64) return error.GapTypeDepth;
+        if (s.facts.behavior.get(t)) |mode| return mode == .copy;
         switch (s.ts.get(t)) {
             .prim, .ptr, .fn_def, .fn_ptr => return true,
             .ref => |r| return r.mutability == .not,
             .tuple => |v| {
-                for (s.ts.items(v.elems)) |item| if (!try s.copyable(item.term(), depth + 1)) return error.GapAggregateMove;
+                for (s.ts.items(v.elems)) |item| if (!try s.copyable(item.term(), depth + 1)) return false;
                 return true;
             },
             .array => |v| return if (try s.copyable(v.elem, depth + 1)) true else error.GapAggregateMove,
-            .adt => return (s.facts.behavior.get(t) orelse return error.GapCopyAndDropQuery) == .copy,
+            .adt => return if (s.facts.missing_index) error.GapDropImplIndex else error.GapCopyAndDropQuery,
             else => return error.GapCopyAndDropQuery,
         }
     }
@@ -234,7 +236,24 @@ const Builder = struct {
             .char => |x| x,
             .byte => |x| x,
             .int => |x| x.value,
-            .float => return error.GapFloatLiteral,
+            .float => |x| blk: {
+                const text = s.facts.floats.get(x.text) orelse return error.GapFloatLiteral;
+                switch (s.ts.get(t).prim) {
+                    inline .f16, .f32, .f64, .f128 => |k| {
+                        const F = switch (k) {
+                            .f16 => f16,
+                            .f32 => f32,
+                            .f64 => f64,
+                            .f128 => f128,
+                            else => unreachable,
+                        };
+                        const value = try std.fmt.parseFloat(F, text);
+                        if (!std.math.isFinite(value)) return error.GapFloatOverflow;
+                        break :blk @as(@Int(.unsigned, @bitSizeOf(F)), @bitCast(value));
+                    },
+                    else => return error.InvalidFloatType,
+                }
+            },
             inline .str, .byte_str, .c_str => |x, k| return .{ .constant = .{ .ty = t, .value = .{ .bytes = .{ .text = x, .kind = @field(@FieldType(@FieldType(@FieldType(g.Constant, "value"), "bytes"), "kind"), @tagName(k)) } } } },
         });
     }
@@ -246,7 +265,7 @@ const Builder = struct {
         const adj = s.adjustments(e);
         return if (adj.len == 0) s.t.expr_ty[@backingInt(e)] else adj[adj.len - 1].target;
     }
-    fn read(s: *Builder, t: T, p: P) !g.Operand {
+    pub fn read(s: *Builder, t: T, p: P) !g.Operand {
         return if (try s.copyable(t, 0)) .{ .copy = p } else .{ .move = p };
     }
     pub fn operand(s: *Builder, e: E) anyerror!g.Operand {
@@ -415,9 +434,10 @@ const Builder = struct {
                             const value = if (l.init.unwrap()) |init| try s.operand(init) else null;
                             const before = s.active.items.len;
                             try s.bind(l.pat, value, at);
-                            const binding = if (s.active.items.len > before) s.active.pop() else null;
+                            const bindings = s.active.items[before..];
+                            s.active.items.len = before;
                             try s.end(base, at);
-                            if (binding) |id| try s.activate(id, at);
+                            for (bindings) |id| try s.activate(id, at);
                         }
                     },
                 };
@@ -525,13 +545,17 @@ pub fn withFacts(a: A, ts: ty.Types, h: *const hir.Body, t: *const typed.Typed, 
                 const l = @backingInt(b.local);
                 s.map[l] = try s.local(t.local_ty[l], b.mode.is_mut, h.locals[l].name, h.pat_origins[i]);
             },
-            .wild => _ = try s.local(t.pat_ty[i], false, .empty, h.pat_origins[i]),
+            .wild, .tuple => _ = try s.local(t.pat_ty[i], false, .empty, h.pat_origins[i]),
             else => return error.GapParameterPattern,
         }
     }
     for (1..h.params.len + 1) |i| {
         const l: g.Local = @fromBackingInt(@as(u32, @intCast(i)));
         if (s.drops(l)) try s.activate(l, s.locals.items[i].origin);
+    }
+    for (h.params, 1..) |p, i| {
+        const j = @backingInt(p);
+        if (h.pats[j] == .tuple) try s.bind(p, try s.read(t.pat_ty[j], .of(@fromBackingInt(@as(u32, @intCast(i))))), h.pat_origins[j]);
     }
     try s.into(h.value, .of(.ret));
     try s.end(0, o);

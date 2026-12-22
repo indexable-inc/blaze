@@ -1,4 +1,4 @@
-//! Scalar decision graphs. Test before binding so a failed alternative
+//! Scalar and tuple decision graphs. Test before binding so a failed alternative
 //! cannot initialize an arm's locals.
 const hir = @import("../../body/hir.zig");
 const ty = @import("../../types/ty.zig");
@@ -12,17 +12,36 @@ const Subject = struct {
         const i = @backingInt(e);
         const t = s.t.expr_ty[i];
         if (s.t.adjust_at[i] != s.t.adjust_at[i + 1]) return error.GapAdjustedScrutinee;
+        if (s.ts.tag(t) == .tuple) return .{ .t = t, .value = try s.operand(e) };
         if (s.ts.tag(t) != .prim) return error.GapAggregatePattern;
+        try scalar(s, t);
+        return .{ .t = t, .value = try s.operand(e) };
+    }
+
+    fn scalar(s: anytype, t: ty.Ty) !void {
+        if (s.ts.tag(t) != .prim) return error.GapNonIntegerPattern;
         switch (s.ts.get(t).prim) {
             .bool, .char, .i8, .i16, .i32, .i64, .i128, .isize, .u8, .u16, .u32, .u64, .u128, .usize => {},
             .f16, .f32, .f64, .f128, .never, .str => return error.GapNonIntegerPattern,
         }
-        return .{ .t = t, .value = try s.operand(e) };
     }
 
-    fn bind(self: Subject, s: anytype, p: hir.Pat) anyerror!void {
+    fn bind(self: Subject, s: anytype, p: hir.Pat, tested: bool, depth: usize) anyerror!void {
+        if (depth >= 128) return error.GapPatternDepth;
         const i = @backingInt(p);
-        if (s.h.pats[i] == .bind) try s.bind(p, self.value, s.h.pat_origins[i]);
+        if (s.t.pat_derefs[i].len != 0) return error.GapPatternDeref;
+        switch (s.h.pats[i]) {
+            .bind => try s.bind(p, self.value, s.h.pat_origins[i]),
+            .wild => {},
+            .tuple => |r| {
+                var fields = try Fields.init(s, self, r);
+                while (try fields.next(s)) |field| {
+                    try field.subject.bind(s, field.pat, tested, depth + 1);
+                }
+            },
+            .range, .value, .or_ => if (!tested) return error.GapUntestedLetPattern,
+            .path, .guard, .ref, .deref, .box, .slice, .tuple_struct, .struct_, .rest, .never, .err => return error.GapDestructuringBinding,
+        }
     }
 
     fn compare(self: Subject, s: anytype, o: hir.Origin, op: g.BinaryOp, e: hir.Expr, yes: g.Block, no: g.Block) anyerror!void {
@@ -41,7 +60,7 @@ const Subject = struct {
         s.finish(.{ .goto = no }, o);
     }
 
-    fn decide(self: Subject, s: anytype, p: hir.Pat, yes: g.Block, no: g.Block, depth: usize) anyerror!void {
+    fn decide(self: Subject, s: anytype, p: hir.Pat, yes: g.Block, no: g.Block, depth: usize, alternative: bool) anyerror!void {
         if (depth == 128) return error.GapPatternDepth;
         const i = @backingInt(p);
         const o = s.h.pat_origins[i];
@@ -49,11 +68,16 @@ const Subject = struct {
         switch (s.h.pats[i]) {
             .wild => s.finish(.{ .goto = yes }, o),
             .bind => |b| {
-                if (depth != 0 or b.sub != .none or s.t.pat_mode[i] != .move) return error.GapNestedBinding;
+                if (alternative) return error.GapOrPatternBinding;
+                if (b.sub != .none or s.t.pat_mode[i] != .move) return error.GapNestedBinding;
                 s.finish(.{ .goto = yes }, o);
             },
-            .value => |e| try s.branch(self.value, self.t, try literal(s, e), yes, no, o),
+            .value => |e| {
+                try scalar(s, self.t);
+                try s.branch(self.value, self.t, try literal(s, e), yes, no, o);
+            },
             .range => |r| {
+                try scalar(s, self.t);
                 if (r.start.unwrap()) |lo| {
                     const pass = if (r.end == .none) yes else try s.block();
                     try self.compare(s, o, .ge, lo, pass, no);
@@ -61,22 +85,81 @@ const Subject = struct {
                 } else if (r.end == .none) return error.EmptyRangePattern;
                 if (r.end.unwrap()) |hi| try self.compare(s, o, if (r.closed) .le else .lt, hi, yes, no);
             },
+            .tuple => |r| {
+                var fields = try Fields.init(s, self, r);
+                while (try fields.next(s)) |field| {
+                    const pass = try s.block();
+                    try field.subject.decide(s, field.pat, pass, no, depth + 1, alternative);
+                    s.start(pass);
+                }
+                s.finish(.{ .goto = yes }, o);
+            },
             .or_ => |r| {
                 if (r.len == 0) return error.EmptyOrPattern;
                 for (s.h.list(r), 0..) |alt, j| {
                     const miss = if (j + 1 == r.len) no else try s.block();
-                    try self.decide(s, alt, yes, miss, depth + 1);
+                    try self.decide(s, alt, yes, miss, depth + 1, true);
                     if (miss != no) s.start(miss);
                 }
             },
             .path => return error.GapConstantPattern,
             .guard => return error.GapGuardPattern,
             .ref, .deref, .box => return error.GapPatternDeref,
-            .tuple, .slice, .tuple_struct, .struct_ => return error.GapAggregatePattern,
+            .slice, .tuple_struct, .struct_ => return error.GapAggregatePattern,
             .rest, .never, .err => return error.InvalidScalarPattern,
         }
     }
 };
+
+const Fields = struct {
+    parent: Subject,
+    elems: []const ty.Arg,
+    pats: []const hir.Pat,
+    pos: usize = 0,
+    index: usize = 0,
+    rest: bool = false,
+
+    const Field = struct { pat: hir.Pat, subject: Subject };
+
+    fn init(s: anytype, parent: Subject, r: hir.Range(hir.Pat)) !Fields {
+        const kind = s.ts.get(parent.t);
+        if (kind != .tuple) return error.ExpectedTuplePattern;
+        return .{ .parent = parent, .elems = s.ts.items(kind.tuple.elems), .pats = s.h.list(r) };
+    }
+
+    fn next(it: *Fields, s: anytype) anyerror!?Field {
+        while (it.pos < it.pats.len) {
+            const p = it.pats[it.pos];
+            it.pos += 1;
+            const node = s.h.pats[@backingInt(p)];
+            if (node == .rest) {
+                const tail = it.pats.len - it.pos;
+                if (it.rest or tail > it.elems.len - it.index) return error.InvalidTupleRest;
+                it.rest = true;
+                it.index = it.elems.len - tail;
+                continue;
+            }
+            if (it.index >= it.elems.len) return error.InvalidTupleArity;
+            const i = it.index;
+            it.index += 1;
+            if (node == .wild) continue;
+            const t = it.elems[i].term();
+            const place = switch (it.parent.value) {
+                .copy, .move => |v| v,
+                .constant => return error.GapTupleConstantProjection,
+            };
+            const field = try s.project(place, .{ .field = .{ .index = @intCast(i), .ty = t } });
+            return .{ .pat = p, .subject = .{ .t = t, .value = try s.read(t, field) } };
+        }
+        if (it.index != it.elems.len) return error.InvalidTupleArity;
+        return null;
+    }
+};
+
+pub fn tupleBind(s: anytype, p: hir.Pat, v: g.Operand, _: hir.Origin) anyerror!void {
+    const subject = Subject{ .t = s.t.pat_ty[@backingInt(p)], .value = v };
+    try subject.bind(s, p, false, 0);
+}
 
 fn literal(s: anytype, e: hir.Expr) !u128 {
     const node = s.h.exprs[@backingInt(e)];
@@ -101,10 +184,11 @@ pub fn match(s: anytype, e: hir.Expr, d: g.Place) anyerror!void {
         const enter = try s.block();
         const next = try s.block();
         const arm_mark = s.active.items.len;
-        try subject.decide(s, arm.pat, enter, next, 0);
+        try subject.decide(s, arm.pat, enter, next, 0, false);
         s.start(enter);
-        try subject.bind(s, arm.pat);
+        try subject.bind(s, arm.pat, true, 0);
         if (arm.guard.unwrap()) |guard| {
+            if (subject.value == .move) return error.GapGuardedMove;
             const go = s.h.expr_origins[@backingInt(guard)];
             const success = try s.block();
             const failure = try s.block();
@@ -136,12 +220,12 @@ pub fn condition(s: anytype, e: hir.Expr, yes: g.Block, no: g.Block) anyerror!vo
         const subject = try Subject.evaluate(s, l.value);
         const enter = try s.block();
         const failure = try s.block();
-        try subject.decide(s, l.pat, enter, failure, 0);
+        try subject.decide(s, l.pat, enter, failure, 0, false);
         s.start(failure);
         try s.deaths(mark, o);
         s.finish(.{ .goto = no }, o);
         s.start(enter);
-        try subject.bind(s, l.pat);
+        try subject.bind(s, l.pat, true, 0);
         s.finish(.{ .goto = yes }, o);
     } else {
         const cond = try s.operand(e);
@@ -163,7 +247,7 @@ pub fn letElse(s: anytype, p: hir.Pat, value: hir.Expr, other: hir.Expr, o: hir.
     const subject = try Subject.evaluate(s, value);
     const enter = try s.block();
     const failure = try s.block();
-    try subject.decide(s, p, enter, failure, 0);
+    try subject.decide(s, p, enter, failure, 0, false);
     s.start(failure);
     const saved = try s.a.dupe(@TypeOf(s.active.items[0]), s.active.items[mark..]);
     try s.end(mark, o);
@@ -172,5 +256,45 @@ pub fn letElse(s: anytype, p: hir.Pat, value: hir.Expr, other: hir.Expr, o: hir.
     try s.active.appendSlice(s.a, saved);
     s.finish(.unreachable_, o);
     s.start(enter);
-    try subject.bind(s, p);
+    try subject.bind(s, p, true, 0);
+}
+
+test "rust.flow tuple bindings retain both locals and select the declared fields" {
+    const std = @import("std");
+    const rust = @import("../../mod.zig");
+    const t = std.testing;
+    const Input = struct {
+        fn read(_: std.mem.Allocator, _: []const u8) anyerror![]const u8 {
+            return "fn f(pair:(u8,bool))->u8 {let (x,y)=pair; if y{x}else{0}}";
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const symbols = try a.create(rust.names.Symbols);
+    try symbols.init(a);
+    const ts: ty.Types = .{ .global = try a.create(ty.Global), .local = try a.create(ty.Types.Local) };
+    try ts.global.init(a);
+    try ts.local.?.init(a);
+    const names = try rust.names.build(a, .{ .symbols = symbols, .id = @fromBackingInt(0), .name = "sample", .file = "flow.rs", .read = Input.read, .edition = .rust2024 });
+    try t.expectEqual(0, names.faults().len);
+    var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{&names}, &.{names.rows.len}, 1);
+    var q = db.worker(a, 0);
+    try q.buildIndex();
+    const h = try rust.body.lower(a, &names, names.children(names.table.root)[0], symbols);
+    const checked = try rust.body.check(a, ts, &q, &h, .rust2024);
+    try t.expectEqual(0, checked.faults.len);
+    const result = try rust.flow.runWithItems(a, ts, &q, &h, &checked, .prim(.u8), .rust2024, true);
+    try t.expect(result == .body);
+    var fields: usize = 0;
+    for (result.body.statements) |stmt| {
+        if (stmt != .assign or stmt.assign.value != .use or stmt.assign.value.use != .copy) continue;
+        const path = result.body.projection(stmt.assign.value.use.copy);
+        if (path.len == 0) continue;
+        try t.expectEqual(1, path.len);
+        try t.expectEqual(fields, path[0].field.index);
+        try t.expectEqual(if (fields == 0) ty.Ty.prim(.u8) else ty.Ty.bool, path[0].field.ty);
+        fields += 1;
+    }
+    try t.expectEqual(2, fields);
 }
