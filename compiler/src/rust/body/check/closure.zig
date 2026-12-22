@@ -24,6 +24,7 @@ pub const State = struct {
     index: std.AutoHashMapUnmanaged(ids.Def, usize) = .empty,
     coroutines: std.AutoHashMapUnmanaged(ids.Def, @FieldType(@import("coroutine.zig").Frame, "kind")) = .empty,
     scope: ?*Scope = null,
+    mentioned: std.AutoHashMapUnmanaged(ids.Def, void) = .empty,
     copy_status: std.AutoHashMapUnmanaged(ids.Def, enum { active, yes, no }) = .empty,
 
     pub fn get(s: *State, d: ids.Def) !*t.Closure {
@@ -32,6 +33,7 @@ pub const State = struct {
 };
 
 pub const Scope = struct {
+    patterns: std.AutoHashMapUnmanaged(E, h.Pat) = .empty,
     locals: std.AutoHashMapUnmanaged(h.Local, void) = .empty,
     uses: std.ArrayList(Use) = .empty,
 
@@ -133,6 +135,12 @@ fn capture(c: anytype, s: *Scope, x: *const h.Closure, out: *t.Closure) anyerror
             continue;
         }
         const last = s.chain.items[use.start];
+        if (s.patterns.get(last)) |pat| {
+            if (!s.borrows.contains(last)) {
+                try places.destructure(c, id, pat, precise, indirect, x.by_move, out);
+                continue;
+            }
+        }
         var borrow = s.borrows.get(last);
         if (use.parent) |parent| switch (c.b.exprs[@backingInt(parent)]) {
             inline .assign, .assign_op => |op| if (op.lhs == last) {
@@ -151,6 +159,7 @@ fn capture(c: anytype, s: *Scope, x: *const h.Closure, out: *t.Closure) anyerror
         const access: Mode = if (moved) .value else if (!write) .shared else if (indirect) .unique else .mutable;
         places.record(id, out, access, x.by_move);
     }
+    if (s.uses.items.len != 0) try c.lambda.mentioned.put(c.a, x.def, {});
     out.captures = try places.emit(c, s.outer);
 }
 
@@ -316,6 +325,88 @@ const Places = struct {
         const node = &p.nodes.items[id];
         node.direct = true;
         if (@backingInt(mode) > @backingInt(node.mode)) node.mode = mode;
+    }
+
+    fn field(p: *Places, c: anytype, base: usize, child: h.Pat, index: u32, precise: bool, indirect: bool, by_move: bool, out: *t.Closure) anyerror!void {
+        const i = @backingInt(child);
+        if (c.b.pats[i] == .wild or c.b.pats[i] == .rest) return;
+        const value = if (c.pat_derefs[i].len != 0) c.pat_derefs[i][0] else c.pat_ty[i];
+        const id = if (precise) try p.intern(c.a, .{ .local = p.nodes.items[base].key.local, .parent = base, .field = index }, value) else base;
+        try p.destructure(c, id, child, precise, indirect, by_move, out);
+    }
+
+    // Pattern checking has already aligned rests and chosen binding modes.
+    // A wildcard never consumes the field, even in a move closure.
+    fn destructure(p: *Places, c: anytype, start: usize, pat: h.Pat, split: bool, through_ref: bool, by_move: bool, out: *t.Closure) anyerror!void {
+        const i = @backingInt(pat);
+        const node = c.b.pats[i];
+        var precise = split;
+        var indirect = through_ref;
+        var id = start;
+        const local = p.nodes.items[id].key.local;
+        for (c.pat_derefs[i]) |ref| {
+            if (precise and !by_move) {
+                id = try p.intern(c.a, .{ .local = local, .parent = id, .field = null }, c.ts.get(ref).ref.ty);
+            } else {
+                precise = false;
+                indirect = true;
+            }
+        }
+        const value = c.table.shallow(c.pat_ty[i]);
+        switch (node) {
+            .wild, .rest => {},
+            .bind => |b| {
+                const mode: Mode = switch (c.pat_mode[i]) {
+                    .move => if (try copied(c, value)) .shared else .value,
+                    .ref => |m| if (m == .not) .shared else if (indirect) .unique else .mutable,
+                };
+                p.record(id, out, mode, by_move);
+                if (b.sub.unwrap()) |child| try p.destructure(c, id, child, precise, indirect, by_move, out);
+            },
+            .ref => |r| {
+                const follow = precise and !by_move;
+                if (follow) id = try p.intern(c.a, .{ .local = local, .parent = id, .field = null }, c.ts.get(value).ref.ty);
+                try p.destructure(c, id, r.pat, follow, indirect or !follow, by_move, out);
+            },
+            .tuple, .tuple_struct, .struct_ => {
+                var count: usize = 0;
+                if (node == .tuple) {
+                    if (c.ts.tag(value) != .tuple) return error.CaptureTupleType;
+                    count = c.ts.items(c.ts.get(value).tuple.elems).len;
+                } else {
+                    const adt = try c.q.adt(c.ts.get(value).adt.def);
+                    precise = precise and adt.kind == .struct_ and adt.repr.pack == null;
+                    if (adt.kind == .enum_) p.record(id, out, .shared, by_move);
+                    const variant = adt.variants[c.pat_resolution[i].variant];
+                    count = variant.fields.len;
+                    if (node == .struct_) {
+                        for (c.b.list(node.struct_.fields)) |f| {
+                            const index = try @import("mod.zig").fieldIndex(c, variant.def, variant.fields, f.name) orelse return error.UnknownPatternField;
+                            try p.field(c, id, f.pat, index, precise, indirect, by_move, out);
+                        }
+                        return;
+                    }
+                }
+                const children = c.b.list(if (node == .tuple) node.tuple else node.tuple_struct.elems);
+                var index: usize = 0;
+                for (children) |child| {
+                    if (c.b.pats[@backingInt(child)] == .rest) {
+                        index += count + 1 - children.len;
+                        continue;
+                    }
+                    try p.field(c, id, child, @intCast(index), precise, indirect, by_move, out);
+                    index += 1;
+                }
+            },
+            .or_ => |children| for (c.b.list(children)) |child| try p.destructure(c, id, child, precise, indirect, by_move, out),
+            .slice => |children| {
+                p.record(id, out, .shared, by_move);
+                for (c.b.list(children)) |child| try p.destructure(c, id, child, false, indirect, by_move, out);
+            },
+            .value, .path, .range, .never => p.record(id, out, .shared, by_move),
+            .guard => |g| try p.destructure(c, id, g.pat, precise, indirect, by_move, out),
+            .box, .deref, .err => return error.CapturePattern,
+        }
     }
 
     fn emit(p: *Places, c: anytype, outer: ?*Scope) ![]const t.Capture {

@@ -321,6 +321,9 @@ pub fn Context(comptime Q: type) type {
                             const value = if (l.init.unwrap()) |init| try c.expr(init, hint) else hint orelse try c.fresh(.general);
                             if (l.else_.unwrap()) |alt| _ = try c.expr(alt, .never);
                             try pattern(c, l.pat, value, .move);
+                            if (c.lambda.scope) |scope| if (l.init.unwrap()) |init| {
+                                try scope.patterns.put(c.a, init, l.pat);
+                            };
                         },
                         .expr => |s| {
                             _ = try c.expr(s.value, if (s.semi) null else .unit);

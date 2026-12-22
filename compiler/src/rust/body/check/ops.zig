@@ -74,7 +74,7 @@ pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
     }
     if (x == .closure and y == .fn_ptr) {
         const cl = try c.lambda.get(x.closure.def);
-        if (cl.captures.len != 0) return c.fault(e, .mismatched_types, a, b);
+        if (cl.captures.len != 0 or c.lambda.mentioned.contains(x.closure.def)) return c.fault(e, .mismatched_types, a, b);
         const target = c.ts.get(y.fn_ptr.sig).sig;
         var actual = c.ts.get(cl.signature.sig).sig;
         actual.flags.is_unsafe = target.flags.is_unsafe;

@@ -20,6 +20,9 @@ test "rust.body source to erased columns and rustc UI codes" {
     try ts.local.?.init(a);
     const cases = [_]struct { []const u8, ?typed.Code }{
         .{ "fn f() {}", null },
+        .{ "fn f(p:(bool,u8))->u8 {let g=||{let (_,last)=p;last};g()}", null },
+        .{ "fn f(p:P)->u8 {let g=||{let P{last,..}=p;last};g()} struct P{first:bool,last:u8}", null },
+        .{ "fn f(p:P)->fn(){move ||{let _=p;}} struct P;", .mismatched_types },
         .{ "fn f()-><P as A>::X { 5u8 } trait A { type X; } struct P; impl A for P {type X=u8;}", null },
         .{ "fn f(mut a:u8,mut b:u8)->u8 {(a,b)=(b,a); _=b; a}", null },
         .{ "fn f(mut a:u8,x:[u8;3])->u8 { [_,..,a]=x; a }", null },
@@ -95,6 +98,12 @@ test "rust.body source to erased columns and rustc UI codes" {
                 try t.expectEqual(1, cl.captures[0].path.len);
                 try t.expectEqual(1, cl.captures[0].path[0].field.index);
                 try t.expect(cl.captures[0].mode.by_ref == .shared);
+            }
+            if (std.mem.indexOf(u8, case[0], "last") != null) {
+                const caps = out.closures[0].captures;
+                try t.expectEqual(1, caps.len);
+                try t.expectEqual(1, caps[0].path.len);
+                try t.expectEqual(1, caps[0].path[0].field.index);
             }
             if (std.mem.indexOf(u8, case[0], "mut inc") != null) {
                 try t.expectEqual(ty.ClosureKind.fn_mut, out.closures[0].kind);
