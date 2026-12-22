@@ -689,6 +689,17 @@ test "rust.body inference learns from every goal that has one answer" {
     try table.end();
 }
 
+test "rust.body a bound on an associated type is one on the parameter that it equals" {
+    var table: Table = .{ .after = " #[lang=\"sized\"] trait Sized{} trait De:Sized{fn read()->Self; fn go(&self){}} trait Own{type Owned;}" };
+    table.row("fn f<T:Own<Owned=U>,U>()->U where T::Owned:De{U::read()}", null);
+    table.row("fn f<T:Own<Owned=U>,U>()->U where T::Owned:De{T::Owned::read()}", null);
+    table.row("fn f<T:Own<Owned=U>,U>(u:U) where T::Owned:De{u.go()}", null);
+    table.row("fn f<T:Own<Owned=U>,U>(u:T::Owned) where T::Owned:De{u.go()}", null);
+    table.row("fn f<T:Own<Owned=U>,U,V>(v:V) where T::Owned:De{v.go()}", .no_method);
+    table.row("fn f<T:Own,U>(u:U) where T::Owned:De{u.go()}", .no_method);
+    try table.end();
+}
+
 test "rust.body bounds whose subjects are each other's associated types are not asked about in every order" {
     // Whether `<T as M>::O` is some other type leads through every such bound back to itself.
     const decl =
