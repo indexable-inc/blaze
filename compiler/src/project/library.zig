@@ -5,7 +5,7 @@ const files = @import("files.zig");
 const Replay = @import("scripts.zig").Replay;
 const WorkPool = @import("../fast/work_pool.zig").WorkPool;
 const now = @import("../accel/platform.zig").now;
-const Meter = @import("../accel/meter.zig").Meter;
+const Meter = @import("../fast/meter.zig").Meter;
 const A = std.mem.Allocator;
 const S = []const u8;
 

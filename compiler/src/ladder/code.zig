@@ -82,7 +82,7 @@ pub fn native(a: A, io: Io, argv: []const S, w: *Io.Writer, home: S) !u8 {
     return 0;
 }
 
-const Meter = @import("../accel/meter.zig").Meter;
+const Meter = @import("../fast/meter.zig").Meter;
 const Stats = struct {
     count: u64 = 0,
     bytes: u64 = 0,

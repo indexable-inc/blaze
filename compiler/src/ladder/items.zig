@@ -10,7 +10,7 @@ const Options = @import("mod.zig").Options;
 const ladder = @import("names.zig");
 const Keys = @import("keys.zig").Keys;
 
-const Meter = @import("../accel/meter.zig").Meter;
+const Meter = @import("../fast/meter.zig").Meter;
 const Database = rust.session.Database;
 const Team = @import("../fast/team.zig").Team;
 const Lane = struct {

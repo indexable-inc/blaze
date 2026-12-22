@@ -5,7 +5,7 @@ const A = std.mem.Allocator;
 const S = []const u8;
 const path = std.fs.path;
 const now = @import("../accel/platform.zig").now;
-const Meter = @import("../accel/meter.zig").Meter;
+const Meter = @import("../fast/meter.zig").Meter;
 const Session = @import("../rust/session.zig").Session;
 const WorkPool = @import("../fast/work_pool.zig").WorkPool;
 

@@ -69,6 +69,11 @@ fn buildBlaze(b: *std.Build) void {
         try_.addPrefixedArtifactArg("--host-worker=", worker);
         const tools = b.step("host-scripts", "Install blaze-ladder-dev with the worker and probe it needs for --scripts");
         for ([_]*std.Build.Step.Compile{ dev, worker, probe }) |tool| tools.dependOn(&b.addInstallArtifact(tool, .{}).step);
+        // Beside the programs, where --scripts looks for all three.
+        const macros = b.addLibrary(.{ .name = "blaze-macro-host", .linkage = .dynamic, .root_module = b.createModule(.{ .root_source_file = b.path("src/macro_host_main.zig"), .target = target, .optimize = .safe, .link_libc = true }) });
+        const beside = b.addInstallArtifact(macros, .{ .dest_dir = .{ .override = .bin } });
+        tools.dependOn(&beside.step);
+        b.step("host-macros", "Install the library that macro programs open").dependOn(&beside.step);
     }
 
     try_.addPassthruArgs();

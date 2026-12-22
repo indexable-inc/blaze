@@ -2,7 +2,6 @@
 //! a file only once something analysed imports it. Each suite shares one module.
 //! `lists.zig` writes this list.
 comptime {
-    _ = @import("accel/meter.zig");
     _ = @import("backend_tests/execution.zig");
     _ = @import("backend_tests/gpu.zig");
     _ = @import("backend_tests/instructions.zig");
@@ -45,6 +44,7 @@ comptime {
     _ = @import("fast/chase_lev.zig");
     _ = @import("fast/fast_tests/macho.zig");
     _ = @import("fast/fast_tests/workers.zig");
+    _ = @import("fast/meter.zig");
     _ = @import("fast/sync.zig");
     _ = @import("fast/team.zig");
     _ = @import("fast/work_pool.zig");
@@ -116,6 +116,7 @@ comptime {
     _ = @import("rust/host/expansion.zig");
     _ = @import("rust/host/groups.zig");
     _ = @import("rust/host/images.zig");
+    _ = @import("rust/host/macros.zig");
     _ = @import("rust/host/mod.zig");
     _ = @import("rust/host/modules.zig");
     _ = @import("rust/host/native_tool.zig");
@@ -212,6 +213,7 @@ comptime {
     _ = @import("rust/tests/flow/unions.zig");
     _ = @import("rust/tests/host/source.zig");
     _ = @import("rust/tests/items/source.zig");
+    _ = @import("rust/tests/items/wf.zig");
     _ = @import("rust/tests/items/written.zig");
     _ = @import("rust/tests/linear.zig");
     _ = @import("rust/tests/mono.zig");

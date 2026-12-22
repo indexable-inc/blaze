@@ -148,7 +148,7 @@ fn tail(s: anytype, k: ty.Kind) anyerror!?Term {
             if (adt.kind != .struct_) return null;
             const fields = adt.variants[0].fields;
             if (fields.len == 0) return null;
-            return try fold.subst(s.ts, try s.q.typeOf(fields[fields.len - 1]), a.args);
+            return try s.asCompared(try fold.subst(s.ts, try s.q.typeOf(fields[fields.len - 1]), a.args));
         },
         .pattern => |p| return p.ty,
         else => return null,
@@ -282,11 +282,11 @@ fn structural(s: anytype, req: Requirement, k: ty.Kind) anyerror!?Result {
         .tuple => |x| return try all(s, req, x.elems),
         inline .closure, .coroutine_closure => |c| {
             const captures = (try s.closure(c.def)).captures;
-            return try all(s, req, try fold.subst(s.ts, captures, c.args));
+            return try all(s, req, try s.asCompared(try fold.subst(s.ts, captures, c.args)));
         },
         .coroutine => |c| {
             const fields = (try s.q.coroutine(c.def)).fields;
-            return try all(s, req, try fold.subst(s.ts, fields, c.args));
+            return try all(s, req, try s.asCompared(try fold.subst(s.ts, fields, c.args)));
         },
         inline .ptr, .ref, .pattern => |p| return try req.prove(s, p.ty),
         inline .array, .slice => |a| return try req.prove(s, a.elem),
