@@ -143,6 +143,8 @@ test "rust.host supervised fixture" {
     _ = try cache.execute(a, &.{script}, &images);
     const result = (try cache.execute(a, &.{script}, &images))[0].?;
     try t.expectEqual(1, cache.executions);
+    const macro = try runner.spawn(a, try std.fs.path.join(a, &.{ root, "client.dylib" }), src, out, &.{}, .none);
+    try expansion.checkGenerated(a, macro.stdout);
     const applied = try result.apply(a, script);
     try t.expectEqualStrings("confined", applied.cfgs[0]);
     try t.expectEqualStrings("confined", result.ordered[0].cfg);
@@ -168,3 +170,4 @@ pub const modules = @import("modules.zig");
 test {
     _ = modules;
 }
+pub const expansion = @import("expansion.zig");

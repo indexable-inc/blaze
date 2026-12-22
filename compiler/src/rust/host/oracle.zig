@@ -4,23 +4,29 @@ const b = @import("bridge.zig");
 const Server = @import("server.zig").Server;
 extern "c" fn clock_gettime_nsec_np(id: c_int) u64;
 
-export fn exercise(single: c.Client, pair: c.Client) callconv(.c) c_int {
-    run(single, pair) catch |err| {
+export fn exercise(single: c.Client, pair: c.Client, generate: c.Client) callconv(.c) c_int {
+    run(single, pair, generate) catch |err| {
         std.debug.print("oracle {s}\n", .{@errorName(err)});
         return 1;
     };
     return 0;
 }
 
-fn run(single: c.Client, pair: c.Client) !void {
+fn run(single: c.Client, pair: c.Client, generate: c.Client) !void {
     const span: b.Span = @fromBackingInt(1);
     const n = 100000;
-    for (0..5) |i| {
+    for (0..6) |i| {
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
         const a = arena.allocator();
         var s = Server{ .a = a, .spans = &.{.{ .start = 0, .end = 1, .file = "input", .local = null, .parent = null, .source = span, .line = 1, .column = 1, .text = "+" }} };
         const scratch = try a.alloc(u8, 4 << 20);
+        if (i == 5) {
+            const id = try c.expand(&s, generate, scratch, @splat(span), &.{try s.input(&.{})}) orelse return error.EmptyExpansion;
+            const frame = try b.encode(scratch, try s.finish(id));
+            if (std.c.write(1, frame.ptr, frame.len) != frame.len) return error.WriteFailed;
+            return;
+        }
         const trees = try a.alloc(b.Tree, n);
         @memset(trees, .{ .punct = .{ .ch = '+', .joint = false, .span = span } });
         const input = try s.input(trees);
