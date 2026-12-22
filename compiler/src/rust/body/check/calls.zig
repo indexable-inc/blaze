@@ -570,6 +570,11 @@ fn expand(c: anytype, s: anytype) !void {
 }
 
 pub fn freshArgs(c: anytype, def: Def) !T {
+    return openArgs(c, def, &.{});
+}
+
+/// The arguments that are `known`, and a variable for each other parameter.
+pub fn openArgs(c: anytype, def: Def, known_args: []const ?ty.Arg) !T {
     const g = try c.q.generics(def);
     if (g.count() == 0) return .no_args;
     var small: [16]ty.Arg = undefined;
@@ -577,7 +582,7 @@ pub fn freshArgs(c: anytype, def: Def) !T {
     defer if (args.len > small.len) c.a.free(args);
     for (args, 0..) |*a, i| {
         const p = g.at(@intCast(i));
-        a.* = .of(p.sort, if (p.sort == .region) .re_erased else try c.table.fresh(p.sort, .general));
+        a.* = if (i < known_args.len and known_args[i] != null) known_args[i].? else .of(p.sort, if (p.sort == .region) .re_erased else try c.table.fresh(p.sort, .general));
     }
     return c.ts.list(args);
 }
