@@ -745,6 +745,12 @@ test "rust.names macros written in a loop use its label, given blocks end statem
             return source;
         }
     };
+    const sum = comptime blk: {
+        var text: [700][4]u8 = undefined;
+        @memset(&text, " + 1".*);
+        const done = text;
+        break :blk @as(*const [2800]u8, @ptrCast(&done));
+    };
     const deep = "mod a { pub mod a { pub mod a { pub fn q() {} } pub fn r() {} } pub fn s() {} } ";
     for ([_]struct { Str, usize }{
         // Names a `macro` writes into its caller's block: its own to see, and not shared by two calls.
@@ -778,7 +784,7 @@ test "rust.names macros written in a loop use its label, given blocks end statem
         .{ "struct P<T>(T); impl<T> P<T> { const N: usize = 1; } macro_rules! n { ($q:path, $r:path) => { [0; $q] == [0; $r] } } fn f() { n!(P<<u8 as I>::T>::N, P<[u8; (1 < 2) as usize]>::N); } trait I { type T; }", 0 },
         .{ "#[macro_use(x)] macro_rules! a { () => {} } a!();", 0 },
         .{ "#[macro_use(x)] mod a {}", 1 },
-        .{ "const N: usize = 0" ++ " + 1" ** 700 ++ " + nope;", 1 },
+        .{ "const N: usize = 0" ++ sum ++ " + nope;", 1 },
         // `?` around a name that repeats more than once writes each.
         .{ "macro_rules! q { ($($x:ident)*) => { fn f() { $($x();)? } }; } fn a() {} q!(a a);", 0 },
         // A captured statement needs no `;`, and is no item.
