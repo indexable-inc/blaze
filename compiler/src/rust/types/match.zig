@@ -68,6 +68,8 @@ fn visit(table: *const Table, declared: Term, right: Term, bound: []?Arg, depth:
         .re_infer, .ct_infer => return .unsure,
         else => {},
     }
+    // An instance's types lost their binders' lifetimes. The comparison knows whether this is one.
+    if (table.erased and pk == .re_bound and g == Term.re_erased) return .unsure;
     if (std.meta.activeTag(pk) != std.meta.activeTag(gk)) return .no;
     var out: Answer = .yes;
     switch (pk) {

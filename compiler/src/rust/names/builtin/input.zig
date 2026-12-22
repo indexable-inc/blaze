@@ -423,7 +423,7 @@ fn offset(c: *Crate, p: Place, start: u32, end: u32) !Offset {
                 if (s.len == 0 or std.mem.indexOfNone(u8, s, "0123456789") != null) return error.InvalidOffsetIndex;
                 try fields.append(c.a, try c.intern(s));
             }
-        } else if (tags[i] == .ident or tags[i] == .raw_ident) {
+        } else if (tokens.isIdentLike(tags[i])) {
             try fields.append(c.a, try c.intern(word));
         } else return error.InvalidOffsetField;
         need = false;
@@ -441,6 +441,8 @@ test "rust.builtin nested offset fields and pattern types" {
             \\type Positive=refined!(i32 is 1..);
             \\struct S<T>(T);
             \\fn f<T>() {let _=builtin # offset_of(S<(T,T)>,0.1);}
+            \\struct R{raw:u8}
+            \\fn g() {let _=builtin # offset_of(R,raw);}
             ;
         }
     };
@@ -454,8 +456,13 @@ test "rust.builtin nested offset fields and pattern types" {
     for (c.faults()) |f| std.debug.print("{s} {s}\n", .{ @tagName(f.code), f.text });
     try std.testing.expectEqual(0, c.faults().len);
     var it = c.builtins.offsets.valueIterator();
-    const value = it.next() orelse return error.MissingOffset;
-    try std.testing.expectEqualSlices(ids.Symbol, &.{ try c.intern("0"), try c.intern("1") }, value.fields);
+    var found: usize = 0;
+    // A weak keyword is a field's name too.
+    while (it.next()) |value| : (found += 1) switch (value.fields.len) {
+        1 => try std.testing.expectEqual(try c.intern("raw"), value.fields[0]),
+        else => try std.testing.expectEqualSlices(ids.Symbol, &.{ try c.intern("0"), try c.intern("1") }, value.fields),
+    };
+    try std.testing.expectEqual(2, found);
 }
 
 /// A token's place in a file, by `Crate.whence`.
@@ -572,4 +579,46 @@ test "rust.builtin environment arguments expand keys and diagnostics before look
     try t.expectEqualStrings("found", c.faults()[0].text);
     try t.expectEqualStrings("bad key", c.faults()[1].text);
     try t.expectEqual(2, c.direct.count());
+}
+
+test "rust.builtin an included file finds its modules beside itself" {
+    const Fixture = struct {
+        fn read(_: A, path: Str) !Str {
+            const rows = [_]struct { Str, Str }{
+                .{
+                    "src/lib.rs",
+                    \\#[rustc_builtin_macro(include)] macro_rules! include {()=>{}}
+                    \\macro_rules! indirect {()=>{ include!("gen/n.rs"); }}
+                    \\mod proto { include!("gen/m.rs"); mod own; pub use self::one::One; }
+                    \\mod q { indirect!{} }
+                    \\include!("../data/all.rs");
+                    \\fn f() { include!("gen/body.rs"); }
+                    \\use proto::One; use proto::inner::two::Two; use q::three::Three; use q::four::Four; use a::A;
+                },
+                .{ "src/gen/m.rs", "pub mod one; pub mod inner { pub mod two; }" },
+                .{ "src/gen/one.rs", "pub struct One;" },
+                .{ "src/gen/inner/two.rs", "pub struct Two;" },
+                .{ "src/proto/own.rs", "" },
+                .{ "src/gen/n.rs", "pub mod three; #[path=\"x.rs\"] pub mod four;" },
+                .{ "src/gen/three.rs", "pub struct Three;" },
+                .{ "src/gen/x.rs", "pub struct Four;" },
+                .{ "src/../data/all.rs", "#[path=\"macros/a.rs\"] mod a;" },
+                .{ "src/../data/macros/a.rs", "pub struct A;" },
+                .{ "src/gen/body.rs", "#[path=\"x.rs\"] mod local;" },
+            };
+            return for (rows) |row| {
+                if (std.mem.eql(u8, path, row[0])) break row[1];
+            } else error.FileNotFound;
+        }
+    };
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const syms = try a.create(tt.Symbols);
+    try syms.init(a);
+    defer syms.deinit();
+    const c = try @import("../crate.zig").build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = "src/lib.rs", .read = Fixture.read, .edition = .rust2024 });
+    for (c.faults()) |f| std.debug.print("{t}: {s}\n", .{ f.code, f.text });
+    try t.expectEqual(0, c.faults().len);
 }

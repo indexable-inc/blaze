@@ -91,7 +91,7 @@ pub const Room = struct {
         const room: *Room = if (q.checker) |known| @ptrCast(@alignCast(known)) else new: {
             const backing = q.query_scratch orelse q.a;
             const room = try q.a.create(Room);
-            room.solved = .{};
+            room.solved = .{ .wide = try .create(q.a) };
             room.arena = .init(backing);
             room.depth = 0;
             try room.local.init(backing);

@@ -129,6 +129,7 @@ const Search = struct {
         // A bound in scope comes before those that the alias declares, also where the goal has variables:
         // `where <X as Try>::Residual: Residual<B>` over `type Residual: Residual<Self::Output>`.
         if (m.choice != null and (s.ts.tag(t) == .alias or !s.ts.flags(g).has_infer)) return null;
+        if (s.ts.tag(t) == .alias and try defined(s, t)) return null;
         m.own = true;
         // `type A: Id<This: Copy>` declares the bound of `<A as Id>::This` on A.
         var of = t;
@@ -295,6 +296,17 @@ fn about(s: anytype, g: Term, candidate: Term) anyerror!bool {
     const snap = s.table.snapshot();
     defer s.table.rollback(snap);
     return relate.eq(s.table, try subject(s, g), try subject(s, candidate));
+}
+
+/// Whether an impl gives the projection's value. That value answers then, not what the trait declares: over
+/// `type C: Add<Self, Output = Self::U>; type U = <Self::C as Add<T>>::Output` the declaration leads back to U.
+fn defined(s: anytype, t: Term) anyerror!bool {
+    if (s.ts.get(t).alias.kind != .projection) return false;
+    const snap = s.table.snapshot();
+    defer s.table.rollback(snap);
+    const regional = s.regional;
+    defer s.regional = regional;
+    return try s.table.resolve((try written(s, t)).value) != try s.table.resolve(t);
 }
 
 /// A bound can name an alias that another bound defines:

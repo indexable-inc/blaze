@@ -185,6 +185,7 @@ pub const Key = struct {
         return .{ .def = d, .args = args };
     }
 };
+const Question = struct { term: T, args: T };
 const Narrow = struct { key: Key, in_const: bool };
 pub const Queue = struct {
     a: A,
@@ -221,6 +222,8 @@ pub const Queue = struct {
     hidden: IdMap(T, T) = .empty,
     type_names: types.digest.Names = .{},
     records: code.records_api.Table = .empty,
+    /// What `represent` answered. The instances with one list of arguments ask the same again and again.
+    represented: IdMap(Question, T) = .empty,
     layout: layouts.Cache(*DB.Worker),
 
     panic: @import("../package/cfg.zig").Panic = .abort,
@@ -419,7 +422,7 @@ pub const Queue = struct {
                 try self.bind(own, depth);
                 return self.pool.statics.put(self.pool.allocator, d, self.pool.statics.get(own) orelse return error.GapForeignStatic);
             }
-            const name = try adapters.importName(self.a, self.q, owner, d, self.out.target);
+            const name = try adapters.importName(self, owner, d);
             return self.pool.foreignStatic(d, try self.out.module.internExternSym(self.a, name));
         }
         errdefer if (self.out.constant == Def.none) {
@@ -467,7 +470,11 @@ pub const Queue = struct {
     /// The type a value has in code. A function item keeps the name the program gives it, wherever it
     /// stands, so that one type has one form. `demand` finds what runs under that name.
     pub fn represent(self: *Queue, term: T, args: T) anyerror!T {
-        return self.settled(try witness.represent(self.ts, try self.concrete(term, args)));
+        const key: Question = .{ .term = term, .args = if (self.ts.flags(term).has_param) args else T.no_args };
+        if (self.represented.get(key)) |known| return known;
+        const t = try self.settled(try witness.represent(self.ts, try self.concrete(term, args)));
+        try self.represented.put(self.a, key, t);
+        return t;
     }
 
     /// Follows the parts `witness.represent` follows.
@@ -595,7 +602,7 @@ pub const Queue = struct {
             break :blk try self.out.module.internExternSym(self.a, name);
         } else if (foreign) blk: {
             const owner = q.parent(f.def) orelse return error.GapExternalSymbol;
-            if (q.kind(owner) != .foreign_mod) return error.GapMethodDispatch;
+            if (q.kind(owner) != .foreign_mod) return adapters.unwritten(self, f.def, f.args, error.GapMethodDispatch);
             // Rust's own convention: a crate that uses this one can still define it, a C library cannot.
             if (foreign_abi == null) if (try self.globals.demand(self, try adapters.linkName(q, f.def), depth) != null) return error.GapForeignAbi;
             if (foreign_abi == null and !self.open) {
@@ -603,7 +610,7 @@ pub const Queue = struct {
                 return error.UndefinedRustSymbol;
             }
             if (has(q, f.def, "link_ordinal")) return error.GapForeignName;
-            break :blk try self.out.module.internExternSym(self.a, try adapters.importName(self.a, q, owner, f.def, self.out.target));
+            break :blk try self.out.module.internExternSym(self.a, try adapters.importName(self, owner, f.def));
         } else null;
         if (symbol != null and (foreign_abi != null or try self.dispatch.symbol(self, f.def) == null)) {
             const id = std.math.cast(u32, self.foreign.items.len) orelse return error.TooManyInstances;
@@ -1575,6 +1582,7 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
     try local.init(a);
     var queue: Queue = .{ .layout = .{ .arena = a, .types = q.types, .items = &q }, .a = a, .scratch = a, .q = &q, .out = out, .c = try .init(root, .intern), .tupled = try root.intern("rust-call"), .ts = .{ .global = db.types.global, .local = local }, .pool = .{ .allocator = a, .module = &out.module }, .panic = try root.options.cfg.panic() };
     queue.attach();
+    queue.solve_cache.wide = try .create(a);
     queue.compare = out.compare;
     queue.shared = try record.Store.open(db, .{ .panic = queue.panic, .target = out.target, .code = measurement == null or out.compare });
     defer if (queue.lane) |lane| queue.shared.?.giveBack(lane);

@@ -298,6 +298,7 @@ pub fn score(s: *rust.session.Session, db: *DB, keep: A, backing: A, results: []
         @memset(l.results, .{});
         l.q = db.worker(l.answers.allocator(), @intCast(i));
         l.q.query_scratch = backing;
+        l.cache.wide = try .create(files.allocator());
         try l.local.init(backing);
         ready += 1;
     }
