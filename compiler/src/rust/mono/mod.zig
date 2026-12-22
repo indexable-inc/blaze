@@ -17,6 +17,7 @@ const calls = rust.code.calls;
 pub const native = @import("native.zig");
 pub const foreign_fixture = @embedFile("foreign.rs");
 pub const start_fixture = @embedFile("start.rs");
+pub const closure_fixture = @embedFile("closure.rs");
 pub const bounds_fixture = @embedFile("bounds.rs");
 pub const virtual_fixture = @embedFile("virtual.rs");
 pub const fixture = @embedFile("entry.rs");
@@ -245,7 +246,10 @@ const Queue = struct {
             block.* = try self.visit(block.*, args, depth, body);
             const range = block.statements;
             for (statements[range.start..][0..range.len]) |*stmt| {
-                if (stmt.* == .assign and stmt.assign.value == .aggregate) try self.fields(body, operands, stmt.assign.value.aggregate.fields, args, depth);
+                if (stmt.* == .assign and stmt.assign.value == .aggregate) {
+                    try self.fields(body, operands, stmt.assign.value.aggregate.fields, args, depth);
+                    try self.closures.reorder(self.scratch, self.ts, stmt.assign.value.aggregate, operands);
+                }
                 stmt.* = try self.visit(stmt.*, args, depth, body);
             }
             switch (block.terminator) {

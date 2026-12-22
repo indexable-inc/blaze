@@ -229,6 +229,7 @@ const Child = struct { body: g.Body, signature: T };
 
 pub const Family = struct {
     items: std.AutoHashMapUnmanaged(T, Child) = .empty,
+    positions: std.AutoHashMapUnmanaged(T, []const u32) = .empty,
     envs: std.AutoHashMapUnmanaged(T, T) = .empty,
 
     pub fn add(self: *Family, queue: anytype, typed: *const rust.typed.Typed, children: []const g.Body) !void {
@@ -259,7 +260,28 @@ pub const Family = struct {
                         layout.* = try queue.layout.get(t.*);
                     }
                     const record = try ts.make(.{ .adt = .{ .def = child.owner, .args = closure.closure.args } });
-                    try queue.records.put(a, record, .{ .fields = types, .info = try rust.layout.record(a, layouts, .{}), .c = false });
+                    var info = try rust.layout.record(a, layouts, .{});
+                    // The backend packs register pairs in address order. Keep
+                    // Rust offsets while translating declaration indices.
+                    const order = try queue.scratch.alloc(u32, fields.len);
+                    defer queue.scratch.free(order);
+                    for (order, 0..) |*slot, i| slot.* = @intCast(i);
+                    std.mem.sort(u32, order, info.offsets, struct {
+                        fn less(offsets: []const u64, x: u32, y: u32) bool {
+                            return offsets[x] < offsets[y];
+                        }
+                    }.less);
+                    const offsets = try a.alloc(u64, fields.len);
+                    const physical_types = try a.alloc(T, fields.len);
+                    const positions = try a.alloc(u32, fields.len);
+                    for (order, 0..) |logical, i| {
+                        positions[logical] = @intCast(i);
+                        physical_types[i] = types[logical];
+                        offsets[i] = info.offsets[logical];
+                    }
+                    info.offsets = offsets;
+                    try self.positions.put(a, receiver.ref.ty, positions);
+                    try queue.records.put(a, record, .{ .fields = physical_types, .info = info, .c = false });
                     break :blk record;
                 },
             };
@@ -275,12 +297,26 @@ pub const Family = struct {
                 const slice = @field(child, field);
                 @field(body, field) = try a.dupe(std.meta.Elem(@TypeOf(slice)), slice);
             }
-            const paths = try a.alloc(g.Projection, child.projections.len + 2);
+            const indices = self.positions.get(receiver.ref.ty) orelse &.{};
+            const paths = try a.alloc(g.Projection, child.projections.len + @max(1, indices.len) * 2);
             @memcpy(paths[0..child.projections.len], child.projections);
             @memset(paths[child.projections.len..], .deref);
+            for (indices, 0..) |idx, i| paths[child.projections.len + i * 2 + 1] = .{ .field = .{ .index = idx, .ty = fields[i].ty } };
             body.projections = paths;
             try self.items.put(a, key, .{ .body = body, .signature = sig });
         }
+    }
+
+    pub fn reorder(self: *Family, a: A, ts: rust.ty.Types, ag: @FieldType(g.Rvalue, "aggregate"), operands: []g.Operand) !void {
+        if (ag.kind != .closure or ag.fields.len < 2) return;
+        const cl = ag.kind.closure;
+        const ty = try ts.make(.{ .closure = .{ .def = cl.def, .args = cl.args } });
+        const positions = self.positions.get(ty) orelse return error.GapClosureInfo;
+        if (positions.len != ag.fields.len) return error.InvalidClosureLayout;
+        const values = operands[ag.fields.start..][0..ag.fields.len];
+        const source = try a.dupe(g.Operand, values);
+        defer a.free(source);
+        for (source, positions) |op, i| values[i] = op;
     }
 
     pub fn aggregate(self: *Family, ts: rust.ty.Types, ag: @FieldType(g.Rvalue, "aggregate")) !g.Rvalue {
@@ -308,9 +344,12 @@ pub const Family = struct {
         const r = ts.get(b.locals[1].ty);
         if (r != .ref or !self.envs.contains(r.ref.ty)) return p;
         if (ts.get(r.ref.ty).closure.def != b.owner) return p;
-        const env = ts.get(self.envs.get(r.ref.ty).?);
-        if (env == .adt and env.adt.def == b.owner) return p;
         const path = b.projection(p);
+        if (self.positions.get(r.ref.ty)) |positions| {
+            if (path.len != 2 or path[0] != .deref or path[1] != .field or path[1].field.index >= positions.len) return error.GapCaptureProjection;
+            const start = b.projections.len - (positions.len - path[1].field.index) * 2;
+            return .{ .local = p.local, .path = .{ .start = @intCast(start), .len = 2 } };
+        }
         if (path[0] != .deref or path[1] != .field or path[1].field.index != 0) return error.GapCaptureProjection;
         var result = p;
         if (path.len == 2) result.path.len = 1 else if (path[2] == .deref and path.len == 3) {

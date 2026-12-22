@@ -247,6 +247,9 @@ test "rust.mono reachable function items share dense ids and ignore dead bodies"
         try std.testing.expectEqual(1, out.module.extern_syms.items.len);
         out = .{};
     }
+    try single(arena.allocator(), mono.closure_fixture, null, &out);
+    try std.testing.expectEqual(2, out.module.functions.items.len);
+    out = .{};
     try single(arena.allocator(), virtual_fixture, null, &out);
     try std.testing.expectEqual(1, out.module.vtable_entries.items.len);
     const offset = out.module.vtable_entries.items[0].rodata_offset;
