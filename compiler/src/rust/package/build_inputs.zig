@@ -138,7 +138,7 @@ pub fn parseTables(a: A, tables: []const Table, dir: S, workspace: ?[]const Tabl
     const ws = workspace orelse tables;
     const pkg = try packageTable(a, tables, ws);
     const edition = pkg.get("edition") orelse "2015";
-    const ed = @import("../ext/types/edition.zig").manifest(edition) orelse return error.ManifestEdition;
+    const ed = @import("../edition.zig").manifest(edition) orelse return error.ManifestEdition;
     var p: m.Package = .{
         .name = pkg.get("name") orelse return error.MissingPackageName,
         .dir = dir,
@@ -236,4 +236,14 @@ test "rust.package inherited and targeted manifest forms" {
     try t.expectEqual(2, alias.features.len);
     try t.expectEqual(.build, p.deps[2].kind);
     try t.expectEqualStrings("alias?/more", p.features[0].values[1]);
+}
+
+test "rust.ext_types inherited edition and invalid versions" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const pkg = "[package]\nname='sample'\n";
+    const p = try parse(arena.allocator(), pkg ++ "edition.workspace=true", ".", "[workspace.package]\nedition='blaze-2026.11'");
+    try std.testing.expectEqual(.blaze, p.edition);
+    try std.testing.expectEqual(3, p.resolver);
+    try std.testing.expectError(error.ManifestEdition, parse(arena.allocator(), pkg ++ "edition='blaze-2026.12'", ".", null));
 }

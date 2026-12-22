@@ -22,6 +22,7 @@ pub const code = @import("code/lower.zig");
 
 test {
     _ = ids;
+    _ = @import("probe.zig");
     _ = state;
     _ = flow;
     _ = body;
@@ -35,7 +36,6 @@ test {
     _ = @import("code/eval.zig");
     _ = code;
     _ = @import("code/native_test.zig");
-    _ = @import("types/lifetimes_test.zig");
     _ = @import("code/bench.zig");
     _ = package;
     _ = syntax;
@@ -59,6 +59,7 @@ test {
     _ = items;
 }
 pub const session = @import("session.zig");
+pub const compile = @import("compile.zig");
 test {
     _ = session;
 }

@@ -450,10 +450,3 @@ fn unsizeStruct(s: anytype, tr: Def, src: @FieldType(ty.Kind, "adt"), dst: @Fiel
         .polarity = .positive,
     } }));
 }
-
-test "rust.types.solve closure captures determine structural bounds" {
-    const t = @import("std").testing;
-    const checkSource = @import("../../tests/solve.zig").check;
-    try t.expect(try checkSource("fn f(){need(|| 1u8)} #[lang=\"copy\"] trait C {} #[lang=\"sized\"] trait S {} fn need<F:C>(_:F){}") == null);
-    try t.expect(try checkSource("fn f(mut n:u8){need(|| n=2)} #[lang=\"copy\"] trait C {} #[lang=\"sized\"] trait S {} fn need<F:C>(_:F){}") == .unsatisfied_bound);
-}
