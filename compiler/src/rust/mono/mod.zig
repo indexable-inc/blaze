@@ -39,6 +39,7 @@ const Sections = sections.Sections;
 const calls = code.calls;
 const unrolling = @import("expand.zig");
 pub const record = @import("record.zig");
+const digest = @import("digest.zig");
 const recursion = @import("../recursion.zig");
 const places = @import("../code/places.zig");
 const slices = @import("../code/slices.zig");
@@ -101,6 +102,8 @@ pub const Job = struct {
     foreign: ?ssa.convention.Target = null,
     failure: ?anyerror = null,
     linked: ?*const Linked = null,
+    /// Of its code, where `Coverage.digests` asks.
+    digest: u64 = 0,
 
     /// Whether the key alone says everything about the job.
     pub fn plain(job: *const Job) bool {
@@ -262,6 +265,8 @@ pub const Queue = struct {
     shared: record.Source.All = @splat(null),
     /// Makes every shared instance here as well and refuses a difference.
     compare: bool = false,
+    /// `Coverage.digests` while `measure` runs.
+    digests: ?*Digests = null,
     /// In a lane: what the body being prepared asks for. Null while something else runs that a record names whole.
     asks: ?*record.Asks = null,
     /// In a lane: the instance depends on what only a program knows.
@@ -1005,6 +1010,12 @@ pub const Queue = struct {
         return if (job.external) |symbol| try adapters.thunk(a, self.ts, job.external_signature, symbol, opts) else try code.lowerWith(a, self.ts, job.body, opts);
     }
 
+    /// Makes the code of a job and drops it.
+    fn tryLower(self: *Queue, i: usize, a: A) !void {
+        const f = try self.lower(i, a);
+        if (self.digests) |all| self.jobs.items[i].digest = try all.of(a, &f);
+    }
+
     fn seedConcrete(self: *Queue, d: Def) !void {
         const node = self.q.node(d);
         if (node != .item_fn) return error.GapBodyOrigin;
@@ -1303,7 +1314,7 @@ pub const Queue = struct {
             const meter = Meter.start(.thread);
             defer self.prices[n] += meter.spent();
             defer _ = arena.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
-            _ = self.queue.lower(i, arena.allocator()) catch |err| {
+            self.queue.tryLower(i, arena.allocator()) catch |err| {
                 self.queue.jobs.items[i].failure = err;
             };
         }
@@ -1352,6 +1363,10 @@ pub const Queue = struct {
         const ready = try self.a.alloc(usize, @max(1, lanes * 4));
         const prices = try self.a.alloc(u64, ready.len);
         var i: usize = 0;
+        self.digests = coverage.digests;
+        defer if (coverage.digests) |all| {
+            all.data = digest.data(&self.out.module);
+        };
         if (root) |crate| try self.seedAll(crate, coverage);
         var meter = Meter.start(.thread);
         while (true) {
@@ -1391,13 +1406,14 @@ pub const Queue = struct {
                 _ = meter.lap();
             } else if (count == 1) {
                 defer prices[0] += meter.lap();
-                _ = self.lower(ready[0], self.scratch) catch |err| {
+                self.tryLower(ready[0], self.scratch) catch |err| {
                     self.jobs.items[ready[0]].failure = err;
                 };
             }
             self.out.step = null;
             for (batch.ids, prices[0..count]) |idx, price| {
                 const job = self.jobs.items[idx];
+                if (coverage.digests) |all| try all.code.append(all.a, job.digest);
                 try coverage.spent.append(self.a, .{ .def = self.ts.get(job.key).fn_def.def, .instructions = price });
                 if (job.failure) |err| {
                     const d = self.ts.get(self.jobs.items[job.bounds orelse idx].key).fn_def.def;
@@ -1462,6 +1478,9 @@ pub const Step = enum { items, bodies, flow, code };
 
 pub const Shape = struct { size: u64, alignment: u32 };
 
+/// `of` gives the digest of a function. Its memory ends with the call.
+pub const Digests = struct { a: A, of: *const fn (A, *const ssa.Function) A.Error!u64, code: std.ArrayList(u64) = .empty, data: u64 = 0 };
+
 pub const Coverage = struct {
     /// `why`: the fault of the item that is the cause.
     pub const Failure = struct { def: Def, step: Step, state: @import("../state.zig").State, reason: []const u8, why: ?Fault = null };
@@ -1481,6 +1500,8 @@ pub const Coverage = struct {
     done: std.ArrayList(Def) = .empty,
     failures: std.ArrayList(Failure) = .empty,
     texts: std.StringHashMapUnmanaged([]const u8) = .empty,
+    /// Gets the digest of each instance's code, in the order in which they are demanded, and then that of the data.
+    digests: ?*Digests = null,
     /// What each instance took, failed or not.
     spent: std.ArrayList(struct { def: Def, instructions: u64 }) = .empty,
 

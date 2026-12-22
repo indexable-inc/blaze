@@ -47,6 +47,8 @@ pub const Stored = struct {
     body: *const anyopaque,
     /// False when a later question has to ask again.
     final: bool,
+    /// From the file of an earlier program.
+    mapped: bool = false,
 
     /// `w.above` knows the types.
     pub fn imaged(self: *const Stored, w: anytype, at: usize) @TypeOf(w.*).Error!void {
