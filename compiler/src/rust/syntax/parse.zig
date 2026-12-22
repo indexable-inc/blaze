@@ -1,4 +1,5 @@
 const std = @import("std");
+const nesting = @import("../nesting.zig");
 const toks = @import("tokens.zig");
 const Tag = toks.Tag;
 const t = @import("tree.zig");
@@ -97,7 +98,7 @@ pub const Parser = struct {
         return n;
     }
     pub fn enter(p: *Parser) Error!void {
-        if (p.depth >= 512) return p.fail("syntax nesting limit");
+        if (p.depth >= nesting.limit) return p.fail("syntax nesting limit");
         p.depth += 1;
     }
     pub fn leave(p: *Parser) void {

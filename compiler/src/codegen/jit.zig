@@ -218,6 +218,7 @@ pub const JitError = X86.Error || jit_threads.Error || error{
     UnsupportedPlatform,
     TimerFailed,
     EmptyImage,
+    NeedsLoader,
     InvalidGlobalAlignment,
     UnresolvedExternSymbol,
     LibraryOpenFailed,
@@ -295,6 +296,8 @@ pub const JitArena = struct {
             if (is_darwin and std.mem.startsWith(u8, name, "_")) name = name[1..];
         }
         if (name.len == 0 or std.mem.findScalar(u8, name, 0) != null) return error.UnresolvedExternSymbol;
+        // `dlopen` would search for it.
+        if (is_darwin and !import.found()) return error.UnresolvedExternSymbol;
         if (import.library == null) {
             if (os_fast.linuxGuestSymbol(name)) |address| return address;
             if (executable.live and std.mem.eql(u8, name, "fork")) return @intFromPtr(&executable.fork);
@@ -332,6 +335,7 @@ pub const JitArena = struct {
         var size: usize = if (lazy) |l| l.global_size else 256;
         const tail: usize = if (lazy != null) 64 else 0;
         size = @max(size, std.math.add(usize, compiled.globals.len, tail) catch return error.OutOfMemory);
+        if (ssa.Section.needLoader(compiled.sections)) return error.NeedsLoader;
         if (!ssa.Module.validGlobalAlignment(compiled.globals_alignment)) return error.InvalidGlobalAlignment;
         const gp_list: []const @import("common.zig").GlobalPatch = compiled.global_patches.items;
         const ep_list: []const @import("common.zig").ExternPatch = compiled.extern_patches.items;

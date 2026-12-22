@@ -61,7 +61,10 @@ fn readDep(a: A, t: Table, dir: S, inherited: ?*const Inherited) DepError!m.Dep 
     if (t.get("git") != null) return error.GitDependency;
     if (t.get("registry") != null or t.get("registry-index") != null) return error.AlternateRegistry;
     if (t.field("artifact") != null) return error.ArtifactDependency;
-    if (t.get("package")) |s| d.package = s;
+    if (t.get("package")) |s| {
+        d.package = s;
+        d.renamed = true;
+    }
     if (t.get("version")) |s| d.req = s;
     if (t.get("path")) |s| d.path = try std.fs.path.resolveAlloc(a, &.{ dir, s });
     if (!from_workspace and t.get("version") == null and d.path == null) return error.MissingDependencySource;

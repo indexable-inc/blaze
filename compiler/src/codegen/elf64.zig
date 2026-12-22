@@ -21,6 +21,8 @@ pub const LinkInput = struct {
     rodata: []const u8 = "",
     globals: []const u8 = "",
     globals_alignment: u32 = 1,
+    /// A Windows image does not keep the names: there all of them are parts of `.data`.
+    sections: []const ssa.Section = &.{},
     entry_offset: u32 = 0,
     global_patches: []const Patch = &.{},
     extern_patches: []const Patch = &.{},
@@ -447,6 +449,22 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
         if (p.at < globals.len) filled = @max(filled, end);
     }
 
+    // The header of .data covers what follows the named sections, and before them no header is needed.
+    var names: std.ArrayList(u8) = .empty;
+    defer names.deinit(a);
+    try names.appendSlice(a, section_names);
+    var named: u16 = 0;
+    var data_skip: usize = 0;
+    for (input.sections) |s| {
+        if (s.len == 0) continue;
+        const end = @as(usize, s.at) + s.len;
+        if (!s.global or s.at < data_skip or end > globals.len) return error.InvalidSection;
+        data_skip = end;
+        filled = @max(filled, end);
+        named = std.math.add(u16, named, 1) catch return error.InvalidSection;
+        try names.print(a, "{s}\x00", .{s.name});
+    }
+
     // The start code has the last import.
     const imports = if (linked) input.extern_syms.len + 1 else 0;
     var strings: std.ArrayList(u8) = .empty;
@@ -514,10 +532,12 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
     try l.add(.bss, globals.len - filled, 1);
     const loaded = l.end;
     if (loaded + globals.len > limit) return error.ImageTooLarge;
-    try l.add(.shstrtab, section_names.len, 1);
+    try l.add(.shstrtab, names.items.len, 1);
     var count: u16 = 1;
     var numbers: std.EnumArray(Section, u16) = .initFill(0);
     for (std.enums.values(Section)) |s| if (l.places.get(s).len != 0) {
+        // The table of the names is the last.
+        if (s == .shstrtab) count += named;
         numbers.set(s, count);
         count += 1;
     };
@@ -577,16 +597,27 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
         defer name += @intCast(row.name.len + 1);
         const p = l.places.get(s);
         if (p.len == 0) continue;
+        const skip = if (s == .data) data_skip else 0;
         record(b, table + 64 * @as(usize, numbers.get(s)), .{
             name,                                                row.kind,
-            row.flags,                                           l.address(s),
-            @as(u64, p.at),                                      @as(u64, p.len),
+            row.flags,                                           l.address(s) + skip,
+            @as(u64, p.at + skip),                               @as(u64, p.len - skip),
             @as(u32, if (row.link) |to| numbers.get(to) else 0),
             // The first symbol that is not local.
             @as(u32, @intFromBool(s == .dynsym)),
-            @as(u64, p.alignment),                               row.entry,
+            @as(u64, if (skip == 0) p.alignment else 1),         row.entry,
         });
     }
+    var number: usize = count - 1 - named;
+    for (input.sections) |s| if (s.len != 0) {
+        record(b, table + 64 * number, .{
+            name,                         @as(u32, elf.SHT_PROGBITS), @as(u64, elf.SHF_ALLOC | elf.SHF_WRITE), l.address(.data) + s.at,
+            @as(u64, l.at(.data) + s.at), @as(u64, s.len),            @as(u64, 0),                             @as(u64, s.alignment),
+            @as(u64, 0),
+        });
+        name += @intCast(s.name.len + 1);
+        number += 1;
+    };
 
     @memcpy(b[l.at(.start)..][0..code.len], code.bytes[0..code.len]);
     const text = b[l.at(.text)..][0 .. input.code.len + input.rodata.len];
@@ -594,7 +625,7 @@ pub fn emitLinkedElf(a: Allocator, machine: Machine, input: LinkInput) ![]u8 {
     @memcpy(text[input.code.len..], input.rodata);
     @memcpy(b[l.at(.data)..][0..filled], globals[0..filled]);
     if (tls) |t| @memcpy(b[l.at(.tdata)..][0..t.template], input.globals[globals.len..]);
-    @memcpy(b[l.at(.shstrtab)..][0..section_names.len], section_names);
+    @memcpy(b[l.at(.shstrtab)..][0..names.items.len], names.items);
     if (linked) {
         @memcpy(b[l.at(.interp)..][0..facts.loader.len], facts.loader);
         @memcpy(b[l.at(.dynstr)..][0..strings.items.len], strings.items);
@@ -683,6 +714,7 @@ pub fn emitExecutable(a: Allocator, compiled: Compiled, entry_fn: ssa.FnId) ![]u
                 .rodata = bytes[code_len..],
                 .globals = c.globals,
                 .globals_alignment = c.globals_alignment,
+                .sections = c.sections,
                 .entry_offset = c.fn_byte_offsets.items[entry_fn],
                 .global_patches = globals.items,
                 .extern_patches = externs,

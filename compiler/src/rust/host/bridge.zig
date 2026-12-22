@@ -56,6 +56,11 @@ pub const Error = error{
     BridgeStorageFull,
 };
 
+/// One message. It is address space: only what a message fills becomes memory, which the worker limits.
+pub const most_message = 1 << 30;
+/// What one run of a program may print.
+pub const most_output = 256 << 20;
+
 fn punctuation(ch: u8) Error!u8 {
     return switch (ch) {
         '=', '<', '>', '!', '~', '+', '-', '*', '/', '%', '^', '&', '|', '@', '.', ',', ';', ':', '#', '$', '?', '\'' => ch,
