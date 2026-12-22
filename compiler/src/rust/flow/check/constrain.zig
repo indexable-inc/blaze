@@ -1725,7 +1725,9 @@ pub fn Constraints(comptime Q: type) type {
                     try preds.append(s.a, bound);
                 }
                 if (s.q.kind(d) == .trait) {
-                    try preds.append(s.a, try s.traitGoal(d, try query.front(s.q, s.ts, d, s.generic)));
+                    const own_args = try query.front(s.q, s.ts, d, s.generic);
+                    try preds.append(s.a, try s.traitGoal(d, own_args));
+                    try erased.append(s.a, .of(.ty, try s.traitGoal(d, try s.erase(own_args))));
                 }
                 // An item inside a function body does not see the function's generics.
                 if ((try s.q.generics(d)).parent == null) break;
