@@ -27,6 +27,7 @@ pub fn emit(c: *lower.Context, d: Drop, opts: calls.Options) !void {
         if (d.unwind != .unreachable_) return error.GapDropUnwind;
         const instances = opts.instances orelse return error.GapInstance;
         const instance = instances.get(glue.item) orelse return error.GapInstance;
+        if (instance.location) return error.InvalidDropSignature;
         if (c.ts.tag(instance.signature) != .sig) return error.InvalidSignature;
         const sig = c.ts.get(instance.signature).sig;
         const types = c.ts.items(sig.tys);
@@ -190,14 +191,16 @@ pub fn assertion(c: *lower.Context, block: g.Block, check: @FieldType(g.Terminat
     const failure = try b.createBlock();
     try b.branch(try c.operand(check.cond), if (check.expected) success else failure, if (check.expected) failure else success);
     b.switchToBlock(failure);
-    var words: [2]ssa.ValueId = undefined;
+    var words: [3]ssa.ValueId = undefined;
     for (args, 0..) |arg, i| {
         const t = try c.operandType(arg);
         if (types[i].sort != .ty or types[i].term() != t) return error.InvalidAssertSignature;
         _ = try lower.Integer.of(c.ts, t);
         words[i] = try c.operand(arg);
     }
-    _ = try b.invoke(.{ .direct = instance.id }, .{ .params = (&[_]ssa.IrType{ .u64, .u64 })[0..args.len], .result = .void }, words[0..args.len]);
+    if (instance.location) words[args.len] = try c.callerLocation();
+    const n = args.len + @intFromBool(instance.location);
+    _ = try b.invoke(.{ .direct = instance.id }, .{ .params = (&[_]ssa.IrType{ .u64, .u64, .u64 })[0..n], .result = .void }, words[0..n]);
     try b.trap();
 }
 

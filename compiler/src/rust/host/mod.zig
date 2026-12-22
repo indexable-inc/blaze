@@ -224,10 +224,12 @@ test "rust.host supervised fixture" {
     const image = try std.fs.path.join(a, &.{ root, "script.dylib" });
     const src = try std.fs.path.join(a, &.{ root, "src" });
     const out = try std.fs.path.join(a, &.{ root, "out" });
+    const build_root = try std.fs.path.join(a, &.{ src, "build.rs" });
+    try std.Io.Dir.cwd().writeFile(t.io, .{ .sub_path = build_root, .data = "fn main() {}" });
     var records = t.tmpDir(.{});
     defer records.cleanup();
     var cache = Cache{ .arena = a, .runner = runner, .store = records.dir };
-    const script = Unit{ .package = .{ .dir = src, .name = "example", .version = "1.0.0" }, .target = .{ .name = "build", .path = "build.rs", .kind = .build }, .crate_name = "build", .root = "build.rs", .edition = .rust2021, .features = &.{}, .cfgs = &.{}, .env = &.{}, .run_env = &.{}, .dependencies = &.{}, .build_script = null, .host = true, .harness = false };
+    const script = Unit{ .package = .{ .dir = src, .name = "example", .version = "1.0.0" }, .target = .{ .name = "build", .path = "build.rs", .kind = .build }, .crate_name = "build", .root = build_root, .edition = .rust2021, .features = &.{}, .cfgs = &.{}, .env = &.{}, .run_env = &.{}, .dependencies = &.{}, .build_script = null, .host = true, .harness = false };
     const compiler: [32]u8 = @splat(1);
     var helper = script;
     helper.target.kind = .lib;

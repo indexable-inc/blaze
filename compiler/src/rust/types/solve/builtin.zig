@@ -46,6 +46,10 @@ pub fn evaluate(s: anytype, goal: Term) anyerror!?Result {
         .pointee_trait, .discriminant_kind => {
             if (!proj) return yes;
             const out = if (item == .pointee_trait) try metadata(s, t, 0) else try discriminant(s, k);
+            if (out == null and !t.isLocal()) switch (k) {
+                .param, .alias, .placeholder => return try s.itself(goal),
+                else => {},
+            };
             return check(try relate.eq(s.table, p.is_projection.term.term(), out orelse return maybe), goal);
         },
         .pointee_sized, .destruct => return yes,
@@ -70,6 +74,7 @@ pub fn evaluate(s: anytype, goal: Term) anyerror!?Result {
             return yes;
         },
         .tuple_trait => return check(k == .tuple, goal),
+        .plain_data, .zeroable => return bytes(s, tr, item == .plain_data, k, goal),
         .fn_ptr_trait => return check(k == .fn_ptr, goal),
         .copy, .clone => switch (k) {
             .prim => |v| return check(v != .str, goal),
@@ -228,6 +233,30 @@ fn all(s: anytype, req: Requirement, args: Term) anyerror!Result {
     return result;
 }
 
+/// `plain_data`: every byte pattern is a value and no byte is padding.
+/// `zeroable`: zero bytes are a value. A struct, enum or union has to ask with
+/// an impl, since its fields may keep a promise that raw bytes would break;
+/// `ext/safe/bytes.zig` proves that impl from the layout.
+fn bytes(s: anytype, tr: Def, plain: bool, k: ty.Kind, goal: Term) anyerror!?Result {
+    return switch (k) {
+        .prim => |p| check(switch (p) {
+            .str, .never => false,
+            .bool, .char => !plain,
+            else => true,
+        }, goal),
+        .infer => |v| if (v.kind == .general) maybe else yes,
+        .array => |a| try s.require(tr, a.elem),
+        .tuple => |x| if (x.elems == Term.no_args) yes else if (plain) check(false, goal) else try structural(s, .{ .tr = tr }, k),
+        .fn_def => yes,
+        .arbitrary_int => check(!plain, goal),
+        .ptr => |p| if (plain) check(false, goal) else try s.require(s.q.lang(.sized) orelse return error.MissingSized, p.ty),
+        .adt => |a| if ((try s.q.adt(a.def)).flags.phantom_data) yes else null,
+        .alias, .param, .placeholder, .err => null,
+        // A pattern type leaves out some values, and a capture list has no fixed layout.
+        else => check(false, goal),
+    };
+}
+
 fn structural(s: anytype, req: Requirement, k: ty.Kind) anyerror!?Result {
     switch (k) {
         .adt => |a| {
@@ -260,7 +289,8 @@ fn structural(s: anytype, req: Requirement, k: ty.Kind) anyerror!?Result {
         inline .array, .slice => |a| return try req.prove(s, a.elem),
         .prim, .arbitrary_int, .fn_ptr, .fn_def, .err => return yes,
         .infer => return maybe,
-        .alias, .dynamic, .foreign, .param, .placeholder => return null,
+        .alias => |a| return if (a.kind == .opaque_) error.OpaqueAutoTrait else null,
+        .dynamic, .foreign, .param, .placeholder => return null,
         else => return error.InvalidAutoSelf,
     }
 }

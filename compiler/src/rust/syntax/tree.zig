@@ -260,7 +260,7 @@ pub const Node = union(enum(u8)) {
     expr_match: struct { value: Index, arms: List },
     arm: struct { attrs: List, pat: Index, guard: Index, body: Index },
     expr_while: struct { label: OptToken, cond: Index, body: Index },
-    expr_for: struct { label: OptToken, pat: Index, iter: Index, body: Index, kind: enum(u32) { plain, @"await", @"inline" } },
+    expr_for: struct { label: OptToken, pat: Index, iter: Index, body: Index, kind: enum(u32) { plain, await, @"inline" } },
     expr_loop: struct { label: OptToken, body: Index },
     expr_break: struct { label: OptToken, value: Index },
     expr_continue: struct { label: OptToken },

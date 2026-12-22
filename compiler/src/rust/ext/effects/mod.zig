@@ -18,7 +18,7 @@ const Sink = struct {
         if (op != .constant) return self.unknown();
         if (self.intrinsics.get(op.constant.ty)) |intrinsic| return switch (intrinsic) {
             .simple => |simple| switch (simple) {
-                .rotate_left, .rotate_right => {},
+                .rotate_left, .rotate_right, .caller_location => {},
                 .va_arg, .widen_add_pairs, .byte_sign_mask => error.GapIntrinsicAbi,
             },
             .atomic => self.seed(.state),
@@ -41,8 +41,8 @@ pub fn check(queue: anytype) !void {
         sink.bits = 0;
         const d = queue.ts.get(job.key).fn_def.def;
         queue.out.at = d;
-        if (job.bounds != null or queue.closures.items.contains(job.key)) {
-            names[i] = if (job.bounds != null) "<bounds>" else "<closure>";
+        if (job.bounds != null or job.shim != null or queue.closures.items.contains(job.key)) {
+            names[i] = if (job.bounds != null) "<bounds>" else if (job.shim != null) "<fn pointer>" else "<closure>";
             allowed[i] = row.all;
         } else {
             names[i] = queue.q.text(queue.q.name(d));
@@ -59,6 +59,8 @@ pub fn check(queue: anytype) !void {
             sink.bits |= allowed[i];
         } else if (job.bounds) |target| {
             sink.seed(.panic);
+            try sink.edges.append(a, target);
+        } else if (job.shim) |target| {
             try sink.edges.append(a, target);
         } else {
             try @import("flow.zig").scan(a, &job.body, &sink);

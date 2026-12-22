@@ -136,6 +136,13 @@ pub fn apply(s: anytype, e: h.Expr, d: g.Place, steps: []const typed.Adjust) any
 pub fn cast(s: anytype, value: h.Expr, d: g.Place, t: ty.Ty, o: h.Origin) anyerror!void {
     const from = s.ts.get(s.result(value));
     const to = s.ts.get(t);
+    if (from == .adt and to == .prim) {
+        const tag = try s.temp(s.facts.tags.get(s.result(value)) orelse return error.GapPointerCast, o);
+        const whole = try s.temp(s.result(value), o);
+        try s.into(value, whole);
+        try s.assign(tag, .{ .discriminant = whole }, o);
+        return s.assign(d, .{ .cast = .{ .kind = .int_to_int, .ty = t, .value = .{ .copy = tag } } }, o);
+    }
     const k: g.CastKind = if (to == .ptr) switch (from) {
         .ptr, .ref => .ptr_to_ptr,
         .fn_ptr => .fn_ptr_to_ptr,

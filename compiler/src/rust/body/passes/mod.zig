@@ -198,7 +198,7 @@ fn constCall(c: anytype, resolution: typed.Resolution) !bool {
     const condition: ty.Constness = if (c.q.kind(c.b.owner) == .fn_ or c.q.kind(c.b.owner) == .assoc_fn) .maybe else .const_;
     const env = try @import("../check/calls.zig").environment(c);
     var solver = @import("../../types/solve/root.zig").Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, env);
-    const rule = @import("../../types/solve/builtin.zig").constItem;
+    const rule = @import("../../types/solve/root.zig").constItem;
     return switch ((try rule(&solver, item.def, item.args, condition, ty.Term.err)).status) {
         .yes => true,
         .no => false,

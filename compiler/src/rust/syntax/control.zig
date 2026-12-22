@@ -139,7 +139,7 @@ pub fn loop(p: *P) E!t.Index {
     _ = try p.expect(.kw_in);
     const iter = try expr.condition(p);
     const body = try stmts.block(p, .plain, .none);
-    return p.add(at, .{ .expr_for = .{ .label = label, .pat = pat, .iter = iter, .body = body, .kind = if (unrolled) .@"inline" else if (is_await) .@"await" else .plain } });
+    return p.add(at, .{ .expr_for = .{ .label = label, .pat = pat, .iter = iter, .body = body, .kind = if (unrolled) .@"inline" else if (is_await) .await else .plain } });
 }
 
 fn closureOrBlock(p: *P, restricted: bool) E!t.Index {

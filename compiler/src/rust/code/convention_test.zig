@@ -351,6 +351,12 @@ test "rust.code convention rows place arguments and results as their documents s
             .sysv = "g0+g1 g2+g3 g4+g5 [0:16] [16:1] [24:2] [32:2] [40:1]",
             .win64 = "*g0 *g1 *g2 *g3 [0:1] [8:2] [16:2] [24:1]",
         }) },
+        .{ .args = &.{ .Doubles, .Doubles, .Doubles, .Doubles, .Singles, .Singles, .f32 }, .expected = .init(.{
+            .apple_arm64 = "v0+v1 v2+v3 v4+v5 v6+v7 [0:8] [8:8] [16:4]",
+            .aapcs64 = "v0+v1 v2+v3 v4+v5 v6+v7 [0:8] [8:8] [16:4]",
+            .sysv = "v0+v1 v2+v3 v4+v5 v6+v7 [0:8] [8:8] [16:4]",
+            .win64 = "*g0 *g1 *g2 *g3 [0:8] [8:8] [16:4]",
+        }) },
         .{ .args = &.{ .u64, .i32, .f64, .i64 }, .named = 1, .expected = .init(.{
             .apple_arm64 = "g0 [0:4] [8:8] [16:8]",
             .aapcs64 = "g0 g1 v0 g2",
@@ -393,6 +399,15 @@ test "rust.code convention rows place arguments and results as their documents s
 
 fn agree(comptime target: Target, comptime s: Signature, a: A, types: *Types, built: *const Built, rng: std.Random) !bool {
     const ts = types.ts;
+    if (target == .sysv and host.zig_backend == .stage2_llvm) {
+        // Zig 0.17.1 through LLVM gives two floats on the stack 16 bytes. Clang and Zig's own x86
+        // backend give them 8, as the rows above do. Debug builds use LLVM on Windows, not on Linux.
+        var cursor: abi.Cursor = .{ .target = target, .gp = if (s.result == .Large or s.result == .Huge) 2 else 1 };
+        inline for (s.args) |kind| {
+            const passed = try cursor.next(ts, &types.table, try types.of(kind));
+            if (kind == .Singles and passed == .stack) return false;
+        }
+    }
     if (target == .aapcs64 and host.os.tag.isDarwin()) {
         // Zig cannot call AAPCS code here, so run what Apple places alike.
         var args: [arity + 1]ty.Ty = undefined;

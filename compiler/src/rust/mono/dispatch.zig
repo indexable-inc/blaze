@@ -7,6 +7,26 @@ const Solver = rust.types.solve.Solver(*Worker);
 const intrinsics = @import("intrinsics.zig");
 const Symbol = struct { name: rust.ids.Symbol, internal: bool };
 
+const has = @import("../items/data.zig").hasAttribute;
+
+/// `#[track_caller]`, on the function or on the trait method it implements.
+pub fn tracked(q: *Worker, d: Def) !bool {
+    if (has(q, d, "track_caller")) return true;
+    const owner = q.parent(d) orelse return false;
+    if (q.kind(d) != .assoc_fn or q.kind(owner) != .impl) return false;
+    const implemented = (try q.impl(owner)).trait orelse return false;
+    for ((try q.trait(implemented.def)).items) |item| {
+        if (q.kind(item) == .assoc_fn and q.name(item) == q.name(d)) return has(q, item, "track_caller");
+    }
+    return false;
+}
+
+/// Where a function reports its caller when it is called through a pointer: its own first token after the attributes.
+pub fn definitionSite(q: *Worker, d: Def) rust.code.constants.Site {
+    const place = q.db.crates[d.crate].row(d).place;
+    return .{ .crate = d.crate, .origin = .{ .place = place, .token = q.src(d, place).tree.token(place.node) } };
+}
+
 pub const Dispatch = struct {
     vtables: @import("../code/virtual.zig").Registry = .{},
     resolved: std.AutoHashMapUnmanaged(T, T) = .empty,
@@ -18,7 +38,6 @@ pub const Dispatch = struct {
 
     fn internal(self: *Dispatch, queue: anytype, key: T) anyerror!T {
         const q = queue.q;
-        const has = @import("../items/data.zig").hasAttribute;
         const f = queue.ts.get(key).fn_def;
         if (q.kind(f.def) != .fn_ or q.node(f.def) != .item_fn or q.node(f.def).item_fn.body != .none) return key;
         const owner = q.parent(f.def) orelse return key;
@@ -129,7 +148,7 @@ pub const Dispatch = struct {
             const args = try queue.concrete(method.args, T.no_args);
             key.* = try ts.make(.{ .fn_def = .{ .def = method.def, .args = args } });
             const signature = try queue.represent((try queue.q.signature(method.def)).sig, args);
-            try registry.methods.put(queue.a, key.*, .{ .interface = object, .index = @intCast(i), .signature = signature });
+            try registry.methods.put(queue.a, key.*, .{ .interface = object, .index = @intCast(i), .signature = signature, .location = has(queue.q, method.def, "track_caller") });
         }
         try registry.interfaces.put(queue.a, object, keys);
         return keys;
@@ -158,6 +177,7 @@ pub const Dispatch = struct {
             const item = try ts.make(.{ .fn_def = .{ .def = f.def, .args = try ts.list(args) } });
             entry.* = try self.resolve(queue, item);
             try queue.demand(entry.*, depth + 1);
+            if (!self.vtables.methods.get(key).?.location) try queue.addressed(entry.*, depth + 1);
         }
         const module = &queue.out.module;
         try module.functions.resize(queue.a, queue.jobs.items.len);
@@ -619,7 +639,6 @@ pub const Globals = struct {
     end: u32 = 0,
 
     pub fn bind(self: *Globals, queue: anytype, d: Def, depth: u32) anyerror!void {
-        const has = @import("../items/data.zig").hasAttribute;
         if (has(queue.q, d, "thread_local")) return error.GapThreadLocal;
         if (has(queue.q, d, "linkage")) return error.GapLinkage;
         const node = queue.q.node(d);

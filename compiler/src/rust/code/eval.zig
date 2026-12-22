@@ -28,6 +28,11 @@ pub const Value = struct { bits: u128, t: ty.Ty };
 const Shape = struct { size: u64, alignment: u32, elements: u64 = 0, offsets: [2]i64 = .{ 0, 0 } };
 
 pub const Bodies = std.AutoHashMapUnmanaged(ty.Ty, *const graph.Body);
+/// Makes the body of a call when the call runs, so that a branch not taken needs none.
+pub const Source = struct {
+    context: *anyopaque,
+    load: *const fn (*anyopaque, ty.Ty) anyerror!*const graph.Body,
+};
 
 pub const Frame = struct {
     a: A,
@@ -45,6 +50,7 @@ pub const Frame = struct {
     intrinsics: ?*const @import("intrinsics.zig").Table = null,
     checks: ?@import("calls.zig").Checks,
     fuel: *u64,
+    source: ?Source = null,
     elements: std.ArrayList(u128) = .empty,
 
     const Array = struct {
@@ -86,13 +92,9 @@ pub const Frame = struct {
             inline .ref, .ptr => |p| p.ty,
             else => return error.GapPointerType,
         };
-        if (slices.fat(self.ts, t)) return elem;
-        if (self.ts.tag(elem) == .tuple and elem != ty.Ty.unit) {
-            if (!@import("values.zig").registerTuple(self.ts, elem) and (try records.lookup(self.table, elem)).info.metadata != .none) return error.GapMetadata;
-            return elem;
-        }
-        if (self.ts.tag(elem) == .adt) {
-            if ((try records.lookup(self.table, elem)).info.metadata != .none) return error.GapMetadata;
+        if (slices.fat(self.ts, self.table, t)) return elem;
+        if ((self.ts.tag(elem) == .tuple and elem != ty.Ty.unit) or self.ts.tag(elem) == .adt) {
+            try @import("places.zig").thinWith(self.ts, t, self.table);
             return elem;
         }
         if (self.ts.tag(elem) == .ptr or self.ts.tag(elem) == .ref or self.ts.tag(elem) == .fn_def or self.ts.tag(elem) == .fn_ptr or elem == ty.Ty.unit) return elem;
@@ -102,8 +104,9 @@ pub const Frame = struct {
         return elem;
     }
 
-    fn tuple(self: *Frame, t: ty.Ty) ?records.Record {
-        return if (self.table) |table| table.get(t) else null;
+    fn tuple(self: *Frame, t: ty.Ty) !?records.Record {
+        const table = self.table orelse return null;
+        return if (table.contains(t)) try records.lookup(table, t) else null;
     }
 
     pub fn shape(self: *Frame, t: ty.Ty) !Shape {
@@ -115,7 +118,7 @@ pub const Frame = struct {
             return .{ .size = rec.info.size, .alignment = rec.info.alignment };
         }
         if (self.ts.tag(t) == .fn_ptr) return .{ .size = 8, .alignment = 8 };
-        if (slices.fat(self.ts, t)) return .{ .size = 16, .alignment = 8 };
+        if (slices.fat(self.ts, self.table, t)) return .{ .size = 16, .alignment = 8 };
         if (self.ts.tag(t) == .array) return (try self.array(t)).shape;
         if (t == ty.Ty.unit or t == ty.Ty.never or self.ts.tag(t) == .fn_def) return .{ .size = 0, .alignment = 1 };
         if (self.ts.tag(t) == .ptr or self.ts.tag(t) == .ref) {
@@ -124,7 +127,7 @@ pub const Frame = struct {
         }
         if (self.ts.tag(t) == .tuple) {
             const fields = self.ts.items(self.ts.get(t).tuple.elems);
-            if (self.tuple(t)) |rec| return .{ .size = rec.info.size, .alignment = rec.info.alignment, .offsets = if (fields.len == 2) .{ @intCast(rec.info.offsets[0]), @intCast(rec.info.offsets[1]) } else .{ 0, 0 } };
+            if (try self.tuple(t)) |rec| return .{ .size = rec.info.size, .alignment = rec.info.alignment, .offsets = if (fields.len == 2) .{ @intCast(rec.info.offsets[0]), @intCast(rec.info.offsets[1]) } else .{ 0, 0 } };
             if (fields.len != 2) return error.GapTupleLayout;
             var info: [2]layout.Layout = undefined;
             for (fields, 0..) |f, i| {
@@ -150,8 +153,8 @@ pub const Frame = struct {
     }
 
     fn sequence(self: *Frame, s: Slot) !Array {
-        if (s.len) |len| {
-            if (self.ts.tag(s.t) != .slice) return error.InvalidSlice;
+        if (self.ts.tag(s.t) == .slice) {
+            const len = s.len orelse return error.InvalidSlice;
             const t = self.ts.get(s.t).slice.elem;
             const elem = try Int.storage(self.ts, t);
             const info = try layout.array(layout.primitive(self.ts.get(t).prim), len);
@@ -165,9 +168,10 @@ pub const Frame = struct {
         var slot: Slot = .{ .address = self.locals[i] orelse return error.DeadLocal, .t = self.body.locals[i].ty };
         for (try range(graph.Projection, self.body.projections, p.path)) |proj| switch (proj) {
             .deref => {
-                if (self.ts.tag(try self.pointee(slot.t)) == .dynamic) {
+                slot.len = null;
+                if (try slices.meta(self.ts, self.table, slot.t) == .vtable) {
                     slot.vtable = try self.mem.readPointer(try self.mem.offset(slot.address, 8), 8);
-                } else if (slices.fat(self.ts, slot.t)) slot.len = @intCast(try self.mem.read(try self.mem.offset(slot.address, 8), 8, 8));
+                } else if (slices.fat(self.ts, self.table, slot.t)) slot.len = @intCast(try self.mem.read(try self.mem.offset(slot.address, 8), 8, 8));
                 slot.t = try self.pointee(slot.t);
                 slot.address = try self.mem.readPointer(slot.address, 8);
             },
@@ -180,15 +184,14 @@ pub const Frame = struct {
                         slot.variant = null;
                         continue;
                     }
-                    if (f.index >= rec.fields.len or rec.fields[f.index] != f.ty) return error.InvalidField;
-                    slot.address = try self.mem.offset(slot.address, @intCast(rec.info.offsets[f.index]));
+                    slot.address = try self.mem.offset(slot.address, @intCast(try rec.offset(f)));
                     slot.t = f.ty;
                     continue;
                 }
                 if (self.ts.tag(slot.t) != .tuple) return error.InvalidField;
                 const fields = self.ts.items(self.ts.get(slot.t).tuple.elems);
                 if (f.index >= fields.len or f.ty != fields[f.index].term()) return error.InvalidField;
-                const off = if (self.tuple(slot.t)) |rec| @as(i64, @intCast(rec.info.offsets[f.index])) else (try self.shape(slot.t)).offsets[f.index];
+                const off = if (try self.tuple(slot.t)) |rec| @as(i64, @intCast(rec.info.offsets[f.index])) else (try self.shape(slot.t)).offsets[f.index];
                 slot.address = try self.mem.offset(slot.address, off);
                 slot.t = f.ty;
             },
@@ -330,6 +333,7 @@ pub const Frame = struct {
                 if (dst.t != c.ty) return error.InvalidCastTarget;
                 if (c.kind == .reify_fn) return self.functions.reify(self, dst, c.value);
                 if (c.kind == .unsize or c.kind == .ptr_to_ptr) return slices.evalCast(self, dst, c);
+                if (c.kind == .transmute or c.kind == .witness) if (try self.reinterpret(dst, c.value)) return;
                 const v = try self.operand(c.value);
                 const bits = switch (c.kind) {
                     .int_to_int => blk: {
@@ -364,8 +368,12 @@ pub const Frame = struct {
                 const src = try self.place(r.place);
                 if (try self.pointee(dst.t) != src.t) return error.InvalidReference;
                 try self.mem.writePointer(dst.address, 8, src.address);
-                if (src.vtable) |v| try self.mem.writePointer(try self.mem.offset(dst.address, 8), 8, v);
-                if (src.len) |n| try self.mem.write(try self.mem.offset(dst.address, 8), 8, 8, n);
+                // A thin field inside a wide place takes no metadata with it.
+                switch (try slices.meta(self.ts, self.table, dst.t)) {
+                    .none, .foreign => {},
+                    .length => try self.mem.write(try self.mem.offset(dst.address, 8), 8, 8, src.len orelse return error.InvalidSlice),
+                    .vtable => try self.mem.writePointer(try self.mem.offset(dst.address, 8), 8, src.vtable orelse return error.InvalidVtable),
+                }
             },
             .size_of => |t| try self.write(dst, (try self.shape(t)).size),
             .align_of => |t| try self.write(dst, (try self.shape(t)).alignment),
@@ -405,6 +413,23 @@ pub const Frame = struct {
         }
     }
 
+    /// Bytes keep their provenance, so a pointer may pass through any layout.
+    /// False leaves two scalars to the checked path.
+    fn reinterpret(self: *Frame, dst: Slot, op: graph.Operand) !bool {
+        const p = switch (op) {
+            .copy, .move => |p| p,
+            .constant => return false,
+        };
+        const src = try self.place(p);
+        if (self.ts.tag(src.t) == .prim and self.ts.tag(dst.t) == .prim) return false;
+        const from = try self.shape(src.t);
+        const to = try self.shape(dst.t);
+        if (from.size != to.size) return error.InvalidTransmuteSize;
+        try self.mem.copy(dst.address, src.address, to.size, 1, false);
+        try self.consume(op, src);
+        return true;
+    }
+
     fn execute(self: *Frame, stmt: graph.Statement) !void {
         switch (stmt) {
             .assign => |s| try self.assign(try self.place(s.place), s.value),
@@ -437,6 +462,12 @@ pub const Frame = struct {
         return true;
     }
 
+    fn bodyOf(self: *Frame, bodies: *const Bodies, item: ty.Ty) !*const graph.Body {
+        if (bodies.get(item)) |found| return found;
+        const source = self.source orelse return error.GapInstance;
+        return source.load(source.context, item);
+    }
+
     fn invoke(self: *Frame, call: @FieldType(graph.Terminator, "call"), bodies: *const Bodies, fuel: *u64, depth: u8) anyerror!graph.Block {
         if (call.unwind != .unreachable_) return error.GapCallUnwind;
         const item = try self.functions.callee(self, call.callee);
@@ -447,7 +478,7 @@ pub const Frame = struct {
             return call.target orelse error.InvalidDivergingCall;
         };
         const resolved = if (try virtual.method(self.vtables.registry, item)) |m| try self.vtables.resolve(self, m, operands) else null;
-        const callee = bodies.get(if (resolved) |v| v.item else item) orelse return error.GapInstance;
+        const callee = try self.bodyOf(bodies, if (resolved) |v| v.item else item);
         if (operands.len < callee.args or callee.args >= callee.locals.len) return error.CallArity;
         const variadic = if (resolved == null) try self.variadicDefinition(item, callee) else false;
         if (!variadic and operands.len != callee.args) return error.CallArity;
@@ -466,7 +497,7 @@ pub const Frame = struct {
         const glue = try dispatch.resolve(self.drops, place_to_drop.t);
         if (glue == .item) {
             if (d.unwind != .unreachable_) return error.GapDropUnwind;
-            const callee = bodies.get(glue.item) orelse return error.GapInstance;
+            const callee = try self.bodyOf(bodies, glue.item);
             if (callee.args != 1 or callee.locals.len < 2 or callee.locals[0].ty != ty.Ty.unit) return error.InvalidDropSignature;
             try dispatch.checkReceiver(self.ts, place_to_drop.t, callee.locals[1].ty);
             try self.callBody(callee, &.{}, null, place_to_drop, false, bodies, fuel, depth);
@@ -481,7 +512,7 @@ pub const Frame = struct {
         const locals = try self.a.alloc(?Pointer, callee.locals.len);
         defer self.a.free(locals);
         @memset(locals, null);
-        var child: Frame = .{ .a = self.a, .ts = self.ts, .body = callee, .locals = locals, .mem = self.mem, .table = self.table, .loaded = self.loaded, .vtables = self.vtables, .drops = self.drops, .instances = self.instances, .intrinsics = self.intrinsics, .checks = self.checks, .functions = self.functions, .fuel = fuel };
+        var child: Frame = .{ .a = self.a, .ts = self.ts, .body = callee, .locals = locals, .mem = self.mem, .table = self.table, .loaded = self.loaded, .vtables = self.vtables, .drops = self.drops, .instances = self.instances, .intrinsics = self.intrinsics, .checks = self.checks, .functions = self.functions, .fuel = fuel, .source = self.source };
         defer child.elements.deinit(self.a);
         for (locals, 0..) |_, i| try child.live(i);
         // Copy provenance with the argument bytes. Allocation identities stay
@@ -526,8 +557,10 @@ pub const Frame = struct {
                 .switch_int => |s| blk: {
                     const v = try self.operand(s.value);
                     const int = try Int.of(self.ts, s.ty);
+                    const names: ?enums.Enum = if (s.names == .variants) try enums.get(self.table, (try self.place(try enums.subject(self.body, block, s.value))).t) else null;
                     for (try range(graph.Target, self.body.targets, s.targets)) |target| {
-                        if (v.bits == (target.value & int.mask())) break :blk target.block;
+                        const value = if (names) |e| try e.value(target.value) else target.value;
+                        if (v.bits == (value & int.mask())) break :blk target.block;
                     }
                     break :blk s.otherwise orelse return error.UnreachableExecuted;
                 },
@@ -560,7 +593,7 @@ pub fn evalProgram(a: A, ts: ty.Types, body: *const graph.Body, args: []const u1
     return program(a, ts, body, args, bodies, fuel, .{});
 }
 
-pub const Options = struct { instances: ?*const @import("abi.zig").Instances = null, varargs: ?[]const Value = null, intrinsics: ?*const @import("intrinsics.zig").Table = null, checks: ?@import("calls.zig").Checks = null, vtables: ?*const virtual.Registry = null, table: ?*const records.Table = null, pool: ?*const constants.Pool = null, drops: ?*const dispatch.Table = null };
+pub const Options = struct { source: ?Source = null, instances: ?*const @import("abi.zig").Instances = null, varargs: ?[]const Value = null, intrinsics: ?*const @import("intrinsics.zig").Table = null, checks: ?@import("calls.zig").Checks = null, vtables: ?*const virtual.Registry = null, table: ?*const records.Table = null, pool: ?*const constants.Pool = null, drops: ?*const dispatch.Table = null };
 pub fn program(a: A, ts: ty.Types, body: *const graph.Body, args: []const u128, bodies: *const Bodies, fuel: u64, opts: Options) !u128 {
     var vtables: virtual.Loaded = .{ .registry = opts.vtables };
     defer vtables.deinit(a);
@@ -578,7 +611,7 @@ pub fn program(a: A, ts: ty.Types, body: *const graph.Body, args: []const u128, 
     const locals = try a.alloc(?Pointer, body.locals.len);
     defer a.free(locals);
     @memset(locals, null);
-    var frame: Frame = .{ .a = a, .ts = ts, .body = body, .locals = locals, .fuel = &remaining, .mem = &mem, .table = opts.table, .loaded = &loaded, .vtables = &vtables, .drops = opts.drops, .instances = opts.instances, .varargs = opts.varargs, .intrinsics = opts.intrinsics, .checks = opts.checks, .functions = &functions };
+    var frame: Frame = .{ .a = a, .ts = ts, .body = body, .locals = locals, .fuel = &remaining, .mem = &mem, .table = opts.table, .loaded = &loaded, .vtables = &vtables, .drops = opts.drops, .instances = opts.instances, .varargs = opts.varargs, .intrinsics = opts.intrinsics, .checks = opts.checks, .functions = &functions, .source = opts.source };
     defer frame.elements.deinit(a);
 
     for (locals, 0..) |_, i| try frame.live(i);
