@@ -54,21 +54,14 @@ fn buildBlaze(b: *std.Build) void {
     const score_step = b.step("ladder-score", "Install the optimised, checked ladder that tools/round.sh runs");
     score_step.dependOn(&b.addInstallArtifact(ladder, .{}).step);
 
-    // Run by path inside the build-script sandbox; see src/rust/host/README.md.
-    // Checked, never .fast: a wrong answer here silently selects the wrong cfg.
-    const probe = b.addExecutable(.{ .name = "blaze-rustc", .root_module = b.createModule(.{
-        .root_source_file = b.path("src/host_rustc_main.zig"),
-        .target = target,
-        .optimize = .safe,
-        .link_libc = true,
-    }) });
-    b.step("host-rustc", "Install the compiler probe that confined build scripts call").dependOn(&b.addInstallArtifact(probe, .{}).step);
     if (target.result.os.tag == .macos) {
         const worker = b.addExecutable(.{ .name = "blaze-host-worker", .root_module = b.createModule(.{ .target = target, .optimize = .fast, .link_libc = true }) });
         worker.root_module.addCSourceFile(.{ .file = b.path("src/rust/host/worker.c") });
-        const tools = b.step("host-scripts", "Install the optimised ladder with the worker and probe it needs for --scripts");
+        const tools = b.step("host-scripts", "Install the optimised ladder with the worker and the tool shim it needs for --scripts");
+        // Runs inside the build-script sandbox; see src/rust/host/README.md.
         // It compiles programs, so an unoptimised one takes minutes for each.
-        for ([_]*std.Build.Step.Compile{ ladder, worker, probe }) |tool| tools.dependOn(&b.addInstallArtifact(tool, .{}).step);
+        const shim = b.addExecutable(.{ .name = "blaze-host-tool", .root_module = b.createModule(.{ .root_source_file = b.path("src/host_tool_main.zig"), .target = target, .optimize = .safe, .link_libc = true }) });
+        for ([_]*std.Build.Step.Compile{ ladder, worker, shim }) |tool| tools.dependOn(&b.addInstallArtifact(tool, .{}).step);
         // Beside the programs, where --scripts looks for all three.
         const macros = b.addLibrary(.{ .name = "blaze-macro-host", .linkage = .dynamic, .root_module = b.createModule(.{ .root_source_file = b.path("src/macro_host_main.zig"), .target = target, .optimize = .safe, .link_libc = true }) });
         const beside = b.addInstallArtifact(macros, .{ .dest_dir = .{ .override = .bin } });
@@ -81,7 +74,6 @@ fn buildBlaze(b: *std.Build) void {
     // Compile steps without output consumers use -fno-emit-bin.
     const check = b.step("check", "Typecheck blaze and both test suites without linking");
     check.dependOn(&b.addExecutable(.{ .name = "blaze", .root_module = main }).step);
-    check.dependOn(&b.addExecutable(.{ .name = "blaze-rustc", .root_module = probe.root_module }).step);
     // Converts Zig to Blaze: `-- convert src --out=DIR`, `-- count src`, `-- compare tools/to_blaze/cases --out=DIR --blaze=PROGRAM`.
     const to_blaze = b.createModule(.{ .root_source_file = b.path("tools/to_blaze/main.zig"), .target = target, .optimize = optimize });
     const converted = b.addRunArtifact(b.addExecutable(.{ .name = "to_blaze", .root_module = to_blaze }));

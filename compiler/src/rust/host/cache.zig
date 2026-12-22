@@ -100,7 +100,7 @@ test "rust.host an output is the same whichever tools ran the script" {
 
 const Transcript = @import("records.zig").Transcript;
 /// Raise it when `Cache.inputs`, `said` or `Store.image` puts other parts into a key.
-pub const version = "script-v2";
+pub const version = "script-v3";
 const Record = struct { result: host.Output, generated: Digest };
 pub const Cache = struct {
     arena: A,
@@ -129,7 +129,7 @@ pub const Cache = struct {
         return digest;
     }
 
-    fn inputs(self: *Cache, a: A, library: S, source: S, out: S, env: []const Env, pin: ?Digest) !Digest {
+    fn inputs(self: *Cache, a: A, library: S, source: S, out: S, env: []const Env) !Digest {
         var h = Hash.init(.{});
         for ([_]S{ self.runner.worker, library }) |path| {
             add(&h, path);
@@ -137,10 +137,11 @@ pub const Cache = struct {
         }
         if (self.runner.program) |program| {
             add(&h, "program");
-            for ([_]?S{ program.rustc, program.library }) |grant| if (grant) |path| {
+            if (program.library) |path| {
                 add(&h, path);
                 add(&h, &try self.hashed(a, path, .file));
-            };
+            }
+            if (program.tools) |tools| for ([_]S{ tools.zig, tools.shims, &tools.digest }) |part| add(&h, part);
         }
         add(&h, source);
         add(&h, &try self.hashed(a, source, .tree));
@@ -152,7 +153,6 @@ pub const Cache = struct {
             add(&h, &try self.hashed(a, path, .tree));
         }
         add(&h, out);
-        add(&h, if (pin) |id| &id else "");
         for (env) |v| {
             add(&h, v.name);
             add(&h, v.value);
@@ -178,14 +178,14 @@ pub const Cache = struct {
         var identity = Hash.init(.{});
         add(&identity, version);
         add(&identity, &image.module_id);
-        add(&identity, &try self.inputs(a, image.library, image.source, out, env, if (image.runtime.native) |native| native.pin else null));
+        add(&identity, &try self.inputs(a, image.library, image.source, out, env));
         const key = finish(&identity);
         if (self.records.get(key)) |record| {
             const generated = try snapshot(a, io, out);
             if (!std.mem.eql(u8, &generated, &record.generated)) return error.ChangedHostOutput;
             return record.result;
         }
-        const saved = if (self.store) |dir| try Transcript.load(self.arena, dir, io, key) else null;
+        const saved = if (self.store) |dir| try self.still(a, dir, key, out) else null;
         var result = if (saved) |entry| try self.runner.parse(self.arena, out, entry.stdout, entry.stderr) else blk: {
             if (self.replay) return error.MissingHostTranscript;
             var root = try Dir.cwd().openDir(io, out, .{ .iterate = true, .follow_symlinks = false });
@@ -200,12 +200,38 @@ pub const Cache = struct {
         if (saved) |entry| {
             if (!std.mem.eql(u8, &generated, &entry.generated)) return error.ChangedHostOutput;
         } else if (self.store) |dir| {
+            // Before the transcript, which counts only with them.
+            const asked = try questions(a, key);
+            if (self.runner.asked.len == 0) dir.deleteFile(io, asked) catch |err| {
+                if (err != error.FileNotFound) return err;
+            } else try dir.writeFile(io, .{ .sub_path = asked, .data = std.mem.sliceAsBytes(self.runner.asked) });
             const transcript = Transcript{ .generated = generated, .stdout = result.stdout, .stderr = result.stderr };
             try transcript.publish(dir, io, key);
         }
         result.digest = said(result.stdout, out, &generated);
         try self.records.put(self.arena, key, .{ .result = result, .generated = generated });
         return result;
+    }
+
+    fn questions(a: A, key: Digest) !S {
+        return std.mem.concat(a, u8, &.{ &std.fmt.bytesToHex(key, .lower), ".asked" });
+    }
+
+    /// The stored run, if `rustc` would answer all that it asked as it did then. Else `out` is emptied for another.
+    fn still(self: *Cache, a: A, dir: Dir, key: Digest, out: S) !?Transcript {
+        const io = self.runner.io;
+        const found = try Transcript.load(self.arena, dir, io, key) orelse return null;
+        // A reader takes what the last run left.
+        if (self.replay) return found;
+        const text = dir.readFileAlloc(io, try questions(a, key), a, .limited(1 << 20)) catch |err| switch (err) {
+            error.FileNotFound => return found,
+            else => return err,
+        };
+        if (text.len % @sizeOf(host.probes.Asked) != 0) return error.CorruptProbeRecord;
+        if (self.runner.probes) |probes| if (try probes.same(a, @ptrCast(text))) return found;
+        try Dir.cwd().deleteTree(io, out);
+        try Dir.cwd().createDirPath(io, out);
+        return null;
     }
 
     /// By unit. A macro crate has an identity once the scripts it needs ran.
@@ -221,8 +247,8 @@ pub const Cache = struct {
         while (index != 0) {
             index -= 1;
             const unit = units[index];
-            // The crates that call a macro crate need its identity.
-            if (targets[index] and unit.target.kind == .proc_macro) need[index] = true;
+            // The crates that call a macro crate need its identity. A run over all plans asks for scripts one by one.
+            if (targets[index] and (unit.target.kind == .proc_macro or unit.target.kind == .build)) need[index] = true;
             if (!need[index] and !targets[index]) continue;
             if (unit.build_script) |id| {
                 if (id >= index or units[id].target.kind != .build) return error.InvalidBuildOrder;
@@ -310,6 +336,17 @@ pub const Cache = struct {
         const image = try supply.image(units, index, keys, outputs) orelse return null;
         if (!std.mem.eql(u8, &keys[index], &image.module_id)) return error.StaleHostModule;
         if (!std.mem.eql(u8, unit.package.dir, image.source)) return error.ManifestGrantMismatch;
-        return try self.script(image, try @import("environment.zig").ofScript(a, unit, image.runtime, metadata[0..index]));
+        var granted = image;
+        // It gets these scripts' variables, and they name files that those wrote.
+        var reads: std.ArrayList(S) = .empty;
+        try reads.appendSlice(a, image.reads);
+        for (unit.metadata_sources) |src| {
+            const dir = outputs[src.script].?.out_dir;
+            for (reads.items) |read| {
+                if (std.mem.eql(u8, read, dir)) break;
+            } else try reads.append(a, dir);
+        }
+        granted.reads = reads.items;
+        return try self.script(granted, try @import("environment.zig").ofScript(a, unit, image.runtime, metadata[0..index]));
     }
 };

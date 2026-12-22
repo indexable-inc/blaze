@@ -215,6 +215,7 @@ const Walk = struct {
                 .gen, .gen_move, .async_gen, .async_gen_move => try w.needs(token, "gen_blocks"),
                 .plain, .unsafe_, .const_, .async_, .async_move => {},
             },
+            .stmt_let => |x| if (x.is_super == .yes) try w.needs(token, "super_let"),
             .stmt_expr => |x| if (x.semi == .no) for (t.list(x.attrs)) |n| {
                 if (t.tag(n) != .attr) continue;
                 const path = t.list(t.as(.path, t.as(.attr, n).path).segments);

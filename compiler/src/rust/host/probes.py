@@ -1,47 +1,40 @@
-"""Compare blaze-rustc with rustc on probe sources: probes.py [HOST_STORE] [WORD]
+"""Compare our answers to compiler probes with those of rustc: probes.py [WORD]
 
-Needs `zig build host-scripts` and a host store with a published library.
-Each block of probes.rs after a `//# name` line is one library crate.
+Needs `zig build ladder-score`. Each block of probes.rs after a `//# name` line is one library crate.
 """
 from concurrent.futures import ThreadPoolExecutor
-import os
+import json
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 
 here = Path(__file__).resolve().parent
-store = Path(sys.argv[1] if len(sys.argv) > 1 else Path.home() / ".blaze/corpus/host")
-word = sys.argv[2] if len(sys.argv) > 2 else ""
-ready = max(store.glob("ready-*"), key=lambda p: p.stat().st_mtime).read_text().split("\n")
-library, digest = ready[3:5]
+word = sys.argv[1] if len(sys.argv) > 1 else ""
 triple = "aarch64-apple-darwin"
-ours = here.parents[2] / "zig-out/bin/blaze-rustc"
-base = ["--edition=2021", "--crate-type=lib", "--emit=metadata", "--cap-lints=allow"]
-
-
-def ask(case):
-    name, text = case
-    with tempfile.TemporaryDirectory() as tmp:
-        source = Path(tmp) / "probe.rs"
-        source.write_text(text)
-        args = [*base, "--out-dir", tmp, str(source)]
-        theirs = subprocess.run(["rustc", "+nightly-2026-11-15", *args], capture_output=True, text=True, timeout=60)
-        env = {"OUT_DIR": tmp, "HOST": triple, "TARGET": triple, "BLAZE_LIBRARY": library, "BLAZE_LIBRARY_OUTPUTS": str(store / f"library-{digest}")}
-        mine = subprocess.run([ours, *args], capture_output=True, text=True, timeout=120, env=env)
-        gap = Path(tmp) / ".blaze-probe-gap"
-        reason = gap.read_text() if gap.exists() else mine.stderr.strip()
-        errors = [line for line in theirs.stderr.splitlines() if line.startswith("error")]
-        verdict = "gap" if gap.exists() else "same" if (mine.returncode == 0) == (theirs.returncode == 0) else "WRONG"
-        return name, verdict, reason[:200], (errors or ["accepted"])[0][:120]
-
-
+base = ["--edition=2021", "--crate-type=lib", "--emit=metadata", "--cap-lints=allow", "-"]
 cases = [block.split("\n", 1) for block in (here / "probes.rs").read_text().split("//# ")[1:]]
+cases = [case for case in cases if word in case[0]]
+
+
+def rustc(case):
+    with tempfile.TemporaryDirectory() as tmp:
+        return subprocess.run(["rustc", "+nightly-2026-11-15", "--out-dir", tmp, *base], input=case[1], capture_output=True, text=True, timeout=60)
+
+
+asked = "".join(json.dumps({"host": triple, "target": triple, "args": base, "files": [{"name": "-", "text": text}]}) + "\n" for _, text in cases)
+ours = subprocess.run([here.parents[2] / "zig-out/bin/blaze-ladder", "--probe"], input=asked, stdout=subprocess.PIPE, text=True, timeout=600, check=True)
 with ThreadPoolExecutor(2) as pool:
-    results = list(pool.map(ask, [c for c in cases if word in c[0]]))
-for name, verdict, reason, theirs in results:
+    theirs = list(pool.map(rustc, cases))
+count = dict.fromkeys(("same", "gap", "WRONG"), 0)
+answers = ours.stdout.splitlines()
+assert len(answers) == len(cases)
+for (name, _), line, real in zip(cases, answers, theirs):
+    [(kind, text)] = json.loads(line).items()
+    verdict = "gap" if kind == "gap" else "same" if (kind == "stdout") == (real.returncode == 0) else "WRONG"
+    count[verdict] += 1
     if verdict != "same":
-        print(f"{verdict} {name}\n  blaze: {reason or 'accepted'}\n  rustc: {theirs}")
-count = {v: sum(r[1] == v for r in results) for v in ("same", "gap", "WRONG")}
+        errors = [e for e in real.stderr.splitlines() if e.startswith("error")]
+        print(f"{verdict} {name}\n  blaze: {text[:200] or 'accepted'}\n  rustc: {(errors or ['accepted'])[0][:120]}")
 print(", ".join(f"{n} {v}" for v, n in count.items()))
 sys.exit(count["WRONG"] != 0)

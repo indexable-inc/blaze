@@ -24,13 +24,15 @@ pub const Context = struct {
     out_dir: S,
     read: @import("names/modules.zig").Read,
     libraries: []const *const names.Crate = &.{},
+    /// What the driver already knows of `libraries`.
+    base: ?*@import("session.zig").Database = null,
     cfg: @import("names/cfg.zig").Set = .{},
 };
 
 /// A rejected probe is a Rust error. A gap is Rust that this front end cannot
 /// judge, and names the item and place: it must never reach the caller's
 /// feature-detection branch. Infrastructure failures are errors.
-pub const Result = union(enum) { stdout: S, rejected: S, gap: S };
+pub const Result = @import("host/mod.zig").probes.Answer;
 
 /// Collects every fault before answering, since one gap anywhere makes the
 /// real errors beside it doubtful.
@@ -233,6 +235,7 @@ pub fn run(a: A, args: []const S, context: Context) !Result {
     var cfg = context.cfg;
     if (opts.flags.items.len != 0) cfg.flags = try std.mem.concat(mem, S, &.{ cfg.flags, opts.flags.items });
     var session = try Session.init(mem, context.libraries);
+    session.base = context.base;
     const id = std.math.cast(u32, context.libraries.len) orelse return error.TooManyProbeLibraries;
     const root = try session.add(.{
         .symbols = session.symbols,
