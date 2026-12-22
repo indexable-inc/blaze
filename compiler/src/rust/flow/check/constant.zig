@@ -39,6 +39,16 @@ fn uses(q: anytype, d: @import("../../ids.zig").Def, feature: []const u8) bool {
     return @import("../../items/data.zig").hasFeature(q, .{ .crate = d.crate, .index = 0 }, feature);
 }
 
+/// Whether drops are judged once those that never run are gone. A function that the library promises as const to every
+/// program must not depend on that, unless it says so.
+fn precise(q: anytype, d: @import("../../ids.zig").Def) bool {
+    const data = @import("../../items/data.zig");
+    const name = "const_precise_live_drops";
+    if (!uses(q, d, name)) return false;
+    if (!uses(q, d, "staged_api") or data.lists(q, d, "rustc_allow_const_fn_unstable", name)) return true;
+    return !data.has(q, d, "rustc_const_stable") and !data.has(q, d, "rustc_const_stable_indirect");
+}
+
 pub fn check(a: std.mem.Allocator, ts: ty.Types, q: anytype, known: Facts, b: *g.Body, pass: Pass) !?Fault {
     const owner = b.owner;
     const kind = q.kind(owner);
@@ -48,8 +58,7 @@ pub fn check(a: std.mem.Allocator, ts: ty.Types, q: anytype, known: Facts, b: *g
         .fn_, .assoc_fn => if (try @import("../../types/solve/builtin.zig").constBody(q, owner)) false else return null,
         else => return null,
     };
-    // Drops are judged once those that never run are gone.
-    const late = uses(q, owner, "const_precise_live_drops");
+    const late = precise(q, owner);
     if (pass == .elaborated and !late) return null;
 
     var facts = known;
@@ -69,6 +78,7 @@ pub fn check(a: std.mem.Allocator, ts: ty.Types, q: anytype, known: Facts, b: *g
         .states = undefined,
         .constant = constant and pass == .built,
         .drops = late == (pass == .elaborated),
+        .elaborated = pass == .elaborated,
         .destructs = uses(q, owner, "const_destruct"),
         .open = kind == .static and q.node(owner).item_static.flags.is_mut,
         .condition = if (constant) .const_ else .maybe,
@@ -147,6 +157,7 @@ fn Check(comptime Q: type) type {
         /// Of a constant or static, whose borrows are judged.
         constant: bool,
         drops: bool,
+        elaborated: bool,
         /// Whether a destructor may run here at all.
         destructs: bool,
         /// Of a `static mut`.
@@ -265,8 +276,10 @@ fn Check(comptime Q: type) type {
         }
         /// Whether a drop of the place is one that cannot run, for the value in it or for any.
         fn ends(c: *C, p: g.Place, any: bool) !bool {
-            if (c.destructs) return if (!any and p.path.len == 0) c.has(.stuck, p.local) else c.byType(.stuck, try c.place(p));
-            return if (!any and p.path.len == 0) c.has(.drop, p.local) else c.byType(.drop, try c.place(p));
+            // What is left of a value taken apart is judged by the value that was there.
+            const by = !any and (p.path.len == 0 or c.elaborated and c.direct(p));
+            if (c.destructs) return if (by) c.has(.stuck, p.local) and (p.path.len == 0 or try c.byType(.stuck, try c.place(p))) else c.byType(.stuck, try c.place(p));
+            return if (by) c.has(.drop, p.local) and (p.path.len == 0 or try c.byType(.drop, try c.place(p))) else c.byType(.drop, try c.place(p));
         }
         /// Whether the type has a destructor of its own.
         fn destructor(c: *C, d: @import("../../ids.zig").Def, args: ty.List) !bool {

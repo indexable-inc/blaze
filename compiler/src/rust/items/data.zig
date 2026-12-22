@@ -365,10 +365,20 @@ pub fn underTest(q: anytype, d: Def) bool {
     return false;
 }
 
+pub fn has(q: anytype, d: Def, comptime attribute: []const u8) bool {
+    for (q.attrs(d)) |p| if (Attribute.get(q, d, p)) |attr| if (attr.is(attribute)) return true;
+    return false;
+}
+
 pub fn hasFeature(q: anytype, root: Def, name: []const u8) bool {
-    for (q.attrs(root)) |p| {
-        var attr = Attribute.get(q, root, p) orelse continue;
-        if (!attr.is("feature") or !attr.eat(.l_paren)) continue;
+    return lists(q, root, "feature", name);
+}
+
+/// Whether `d` has `#[attribute(.., name, ..)]`.
+pub fn lists(q: anytype, d: Def, comptime attribute: []const u8, name: []const u8) bool {
+    for (q.attrs(d)) |p| {
+        var attr = Attribute.get(q, d, p) orelse continue;
+        if (!attr.is(attribute) or !attr.eat(.l_paren)) continue;
         while (!attr.eat(.r_paren)) {
             const word = attr.word(q) orelse break;
             if (std.mem.eql(u8, word, name)) return true;
