@@ -68,7 +68,7 @@ pub fn load(p: Place, below: library_names.Image, a: A, backing: A) !?Image {
     const image = try Image.open(p.io, dir, p.name(&buf), p.key, a) orelse return null;
     const root = image.root;
     below.root.symbols.* = root.symbols.it.*;
-    root.global.library = &root.global.words;
+    root.global.mount(null);
     root.db.scratch = backing;
     root.db.above = &@import("../rust/mono/mod.zig").above;
     return image;
@@ -137,7 +137,8 @@ test "rust.mono an image of the library gives later sessions the same programs" 
             var l: Library = try .on(mem, mem, place, Maker{ .a = mem, .lib = lib }, 1);
             var out: Run = .{ .code = "", .mapped = l.image != null, .bodies = 0, .instances = 0, .refused = l.refused };
             defer l.close();
-            var front = try l.program(mem);
+            var front = try l.program(mem, std.testing.allocator);
+            defer front.lane.deinit();
             var product: mono.Product = .{ .target = @import("../codegen/executable.zig").Target.aarch64_macos.convention() };
             errdefer std.debug.print("{s}: {?s}\n", .{ program, product.fault });
             const text = try std.mem.concat(mem, u8, &.{ "#![feature(no_core)] #![no_core] #![no_main] #[unsafe(no_mangle)] pub extern \"C\" fn main() -> i32 { ", program, " }" });

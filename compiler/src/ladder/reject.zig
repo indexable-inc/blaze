@@ -49,6 +49,8 @@ const Skip = enum {
     codegen,
     /// rustc's own tests say that the recorded answer is wrong.
     known_bug,
+    /// Only rustc's unfinished solver gives this answer; stable Rust may accept the program.
+    next_solver,
 };
 
 const Fault = struct {
@@ -163,6 +165,8 @@ const Directives = struct {
                 } else if (eql(u8, flag, "--target") or starts(u8, flag, "--target=")) {
                     d.skip = .target;
                     return;
+                } else if (eql(u8, flag, "-Znext-solver") or eql(u8, flag, "-Znext-solver=globally")) {
+                    d.skip = .next_solver;
                 } else for ([_]S{ "-C", "-A", "-O", "-g", "--crate-type=", "--crate-name=", "--check-cfg=", "-Znext-solver", "-Zdeduplicate-diagnostics", "-Zverbose-internals", "-Zwrite-long-types-to-disk", "-Zui-testing", "-Zunstable-options" }) |known| {
                     if (starts(u8, flag, known)) break;
                 } else d.skip = .flags;
@@ -287,7 +291,8 @@ const Checker = struct {
     /// Every fault of one program. Later stages do not run over names that did not resolve.
     fn check(c: *Checker, library: *const Library, case: Case) !void {
         const a = c.a;
-        var front = try library.program(a);
+        var front = try library.program(a, std.heap.smp_allocator);
+        defer front.lane.deinit();
         const root = front.add(.{
             .symbols = front.symbols,
             .id = @fromBackingInt(@as(u32, @intCast(front.crates.items.len))),
@@ -616,13 +621,14 @@ test "ladder.reject reads rustc's recorded errors and its tests' directives" {
     try t.expectEqual(2, found.len);
     try t.expectEqualDeep(Want{ .code = 502, .line = 24, .text = "cannot borrow" }, found[0]);
     try t.expectEqualDeep(Want{ .code = lifetime, .line = 9, .text = "lifetime may not live long enough" }, found[1]);
-    const source = "//@ revisions: old new\n//@[new] edition: 2024\n//@ edition:2018..2021\n//@ compile-flags: -Znext-solver --cfg fast\n//@[old] compile-flags: -Zpolonius\nfn main() {}\n";
+    const source = "//@ revisions: old new\n//@[new] edition: 2024\n//@ edition:2018..2021\n//@ compile-flags: -Znext-solver=coherence --cfg fast\n//@[old] compile-flags: -Zpolonius\nfn main() {}\n";
     const new = try Directives.read(a, "//@ edition:2018..2021\n" ++ source[0..], "new");
     try t.expectEqual(null, new.skip);
     try t.expectEqual(Edition.rust2018, new.edition);
     try t.expectEqual(2, new.cfgs.items.len);
     try t.expectEqual(Skip.flags, (try Directives.read(a, source, "old")).skip.?);
     try t.expectEqual(2, (try Directives.read(a, source, null)).revisions.len);
+    try t.expectEqual(Skip.next_solver, (try Directives.read(a, "//@[next] compile-flags: -Znext-solver\n", "next")).skip.?);
 }
 
 test "ladder.reject only a program without any fault is accepted" {

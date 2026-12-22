@@ -114,9 +114,25 @@ fn settle(c: anytype, e: E, a: *T, b: *T) !bool {
     return true;
 }
 
+fn undecided(c: anytype, t: T) bool {
+    const p = c.ts.get(t);
+    return p == .ref and c.ts.tag(c.table.shallow(p.ref.ty)) == .infer;
+}
+fn object(c: anytype, t: T) bool {
+    return switch (c.ts.get(t)) {
+        inline .ref, .ptr => |p| c.ts.tag(c.table.shallow(p.ty)) == .dynamic,
+        else => false,
+    };
+}
+
 pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
     var a = try outer(c, from);
     var b = try outer(c, to);
+    // `hasSize` reads goals by their variable, and `|x: &_|` has just made two into one.
+    if (undecided(c, a) and object(c, b)) {
+        try calls.solve(c, false);
+        a = try outer(c, a);
+    }
     if (a == ty.Term.never and a != b) {
         if (c.ts.tag(b) == .infer) try c.diverging.append(c.a, b);
         try c.adjust(e, .never_to_any, b);
@@ -146,7 +162,8 @@ pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
             const r = c.ts.get(v).ref;
             mutable = mutable and r.mutability == .mut;
             if (!mutable and m == .mut) break;
-            v = c.table.shallow(r.ty);
+            // `&unsafe { v.get_unchecked(0) }`: what the index gives is a variable until its goal is solved.
+            v = try calls.known(c, r.ty);
             count += 1;
             // Only the outermost reference unsizes: `&&[u8; 2]` is no `&[u8]`.
             const unsize = count == 1 and try unsizes(c, e, v, target);

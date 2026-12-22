@@ -4,9 +4,10 @@
 //! A term that mentions an inference variable lives in the interner of the
 //! body that made it and has the `local` bit. Every other term is global.
 //!
-//! Programs over one library share the interner of its terms. A term that names
-//! a definition above the library lives in its program's own and has the `own`
-//! bit. The content alone decides, so a term still has one id.
+//! The crates of a program lie in layers: the library, then those that it depends on,
+//! then its own. Each layer has an interner, and programs share the ones below their own,
+//! which come from this process or from a mapped image. A term lies in the layer of the
+//! highest crate that it names. The content alone decides, so a term still has one id.
 const std = @import("std");
 const ids = @import("../ids.zig");
 const Interner = @import("../intern.zig").Interner;
@@ -14,9 +15,13 @@ const A = std.mem.Allocator;
 const Def = ids.Def;
 
 pub const local_bit: u32 = 1 << 29;
-pub const own_bit: u32 = 1 << 28;
-/// Beside `own_bit`: the term names a crate above the dependencies, which have a database between the library and it.
-const upper_bit: u32 = 1 << 27;
+/// The bits of an id that say which of `Global.layers` has the term: the highest one that a part of it is in.
+const layer_shift = 27;
+const layer_bits: u32 = 3 << layer_shift;
+pub const Layer = std.math.IntFittingRange(0, layer_bits >> layer_shift);
+pub fn layerOf(t: Term) Layer {
+    return @intCast((@backingInt(t) & layer_bits) >> layer_shift);
+}
 pub const Prim = @import("../names/defs.zig").Prim;
 
 /// A term. The aliases below say which kinds a field holds; `Arg` carries the sort at run time.
@@ -199,38 +204,53 @@ fn head(tag: Tag, flags: Flags) u32 {
     return @bitCast(f);
 }
 
+pub const Shared = Interner(u32, known, .shared);
+
 pub const Global = struct {
-    /// Points into this value. Whoever maps an image sets it.
-    pub const unsaved = .{ "library", "middle" };
-    const Shared = Interner(u32, known, .shared);
+    /// Points into this value. Whoever maps an image calls `mount`.
+    pub const unsaved = .{"layers"};
+    /// By crate number.
+    pub const Numbers = std.StaticBitSet(1 << @bitSizeOf(@FieldType(Def, "crate")));
 
     words: Shared,
-    /// The interner of terms that only name the library: the one of `base`, or `words`.
-    library: *Shared,
-    /// The one of terms that name dependencies and nothing above them, when `base` lies on the library itself.
-    middle: ?*Shared = null,
-    /// Crates from this number on are above the library.
-    crates: u32,
-    /// Crates from this number on are above the dependencies too.
-    upper: u32 = std.math.maxInt(u32),
+    /// The lowest one first, `words` is the last. The rest is undefined.
+    layers: [std.math.maxInt(Layer) + 1]*Shared,
+    own: Layer,
+    /// The layer of each crate. Numbers that no crate has are in the own one.
+    crates: [Numbers.bit_length]Layer,
 
     pub fn init(self: *Global, a: A) A.Error!void {
         try self.words.init(a);
-        self.library = &self.words;
-        self.middle = null;
-        self.crates = std.math.maxInt(u32);
-        self.upper = std.math.maxInt(u32);
+        self.own = 0;
+        self.layers[0] = &self.words;
+        self.crates = @splat(0);
     }
 
     /// For a program on the first `crates` crates, which are those of `base`. `base` outlives it.
-    pub fn initAbove(self: *Global, a: A, base: *Global, crates: u32) A.Error!void {
-        std.debug.assert(base.middle == null);
+    pub fn initAbove(self: *Global, a: A, base: *const Global, crates: usize) A.Error!void {
         try self.words.init(a);
-        const direct = base.library == &base.words;
-        self.library = base.library;
-        self.middle = if (direct) null else &base.words;
-        self.crates = if (direct) crates else base.crates;
-        self.upper = if (direct) std.math.maxInt(u32) else crates;
+        self.crates = base.crates;
+        self.own = base.own + 1;
+        @memset(self.crates[crates..], self.own);
+        self.mount(base);
+    }
+
+    /// Puts this one on `base`, which can have moved since it was made.
+    pub fn mount(self: *Global, base: ?*const Global) void {
+        if (base) |b| self.layers = b.layers;
+        std.debug.assert(self.own == if (base) |b| b.own + 1 else 0);
+        self.layers[self.own] = &self.words;
+    }
+
+    /// Before any term is made: puts `layer` below the own one, for all own crates that are not in `kept`. Every
+    /// program that shares `layer` gives a crate there the same number.
+    pub fn insert(self: *Global, layer: *Shared, kept: *const Numbers) void {
+        self.layers[self.own] = layer;
+        self.own += 1;
+        self.layers[self.own] = &self.words;
+        for (&self.crates, 0..) |*at, i| if (at.* == self.own - 1 and kept.isSet(i)) {
+            at.* = self.own;
+        };
     }
 
     pub fn deinit(self: *Global) void {
@@ -242,25 +262,21 @@ pub const Global = struct {
     }
 
     inline fn get(self: *const Global, id: u32) []const u32 {
-        if (id & own_bit == 0) return self.library.get(id);
-        // The library was handed a term of a program above it.
-        std.debug.assert(self.library != &self.words);
-        if (self.middle) |m| if (id & upper_bit == 0) return m.get(id & ~own_bit);
-        std.debug.assert(self.middle != null or id & upper_bit == 0);
-        return self.words.get(id & ~(own_bit | upper_bit));
+        const layer = id >> layer_shift;
+        // A lower layer was handed a term of a program above it.
+        std.debug.assert(layer <= self.own);
+        return self.layers[layer].get(id & ~layer_bits);
     }
 
-    /// `level` joins the bits of the parts.
-    fn intern(self: *Global, level: u32, w: []const u32) A.Error!u32 {
-        const to = if (level == 0) self.library else if (level & upper_bit == 0) self.middle orelse &self.words else &self.words;
-        const id = try to.intern(w);
-        if (id >= if (level == 0) own_bit else upper_bit) return error.OutOfMemory;
-        return id | level;
+    fn intern(self: *Global, at: u32, w: []const u32) A.Error!u32 {
+        const id = try self.layers[at >> layer_shift].intern(w);
+        if (id >= 1 << layer_shift) return error.OutOfMemory;
+        return id | at;
     }
 
-    fn levelOf(self: *const Global, d: Def) u32 {
-        if (d == Def.none or d.crate < self.crates) return 0;
-        return if (d.crate < self.upper) own_bit else own_bit | upper_bit;
+    /// The layer of a term that names `d` alone.
+    pub fn layerOfDef(self: *const Global, d: Def) Layer {
+        return if (d == Def.none) 0 else self.crates[d.crate];
     }
 };
 const Words = Interner(u32, &.{}, .single);
@@ -320,22 +336,22 @@ pub const Types = struct {
 
     pub fn list(self: Types, args: []const Arg) A.Error!List {
         var f: Flags = .{};
-        var level: u32 = 0;
+        var layer: u32 = 0;
         for (args) |arg| {
             f = f.join(self.flags(arg.term()));
-            level |= @backingInt(arg.term()) & (own_bit | upper_bit);
+            layer = @max(layer, @backingInt(arg.term()) & layer_bits);
         }
         var buf: [33]u32 = undefined;
         if (args.len < buf.len) {
             buf[0] = head(.list, f);
             @memcpy(buf[1..][0..args.len], @as([]const u32, @ptrCast(args)));
-            return self.store(f, level, buf[0 .. args.len + 1]);
+            return self.store(f, layer, buf[0 .. args.len + 1]);
         }
         const long = try self.allocator().alloc(u32, args.len + 1);
         defer self.allocator().free(long);
         long[0] = head(.list, f);
         @memcpy(long[1..], @as([]const u32, @ptrCast(args)));
-        return self.store(f, level, long);
+        return self.store(f, layer, long);
     }
 
     pub fn make(self: Types, kind: Kind) A.Error!Term {
@@ -347,27 +363,27 @@ pub const Types = struct {
                 const names = comptime std.meta.fieldNames(P);
                 var w: [names.len + 1]u32 = undefined;
                 var f: Flags = leaf(kind);
-                var level: u32 = 0;
+                var layer: u32 = 0;
                 inline for (names, 1..) |name, i| {
                     const v = @field(payload, name);
                     w[i] = @as([1]u32, @bitCast(v))[0];
                     if (@TypeOf(v) == Term or @TypeOf(v) == Arg) {
                         const part = if (@TypeOf(v) == Arg) v.term() else v;
                         f = f.join(self.flags(part));
-                        level |= @backingInt(part) & (own_bit | upper_bit);
+                        layer = @max(layer, @backingInt(part) & layer_bits);
                     }
-                    if (@TypeOf(v) == Def) level |= self.global.levelOf(v);
+                    if (@TypeOf(v) == Def) layer = @max(layer, @as(u32, self.global.layerOfDef(v)) << layer_shift);
                 }
                 // Every binder kind counts its regions in a field of this name.
                 if (@hasField(P, "regions")) f.outer -|= 1;
                 w[0] = head(k, f);
-                return self.store(f, level, &w);
+                return self.store(f, layer, &w);
             },
         }
     }
 
-    fn store(self: Types, f: Flags, level: u32, w: []const u32) A.Error!Term {
-        if (!f.has_infer) return @fromBackingInt(try self.global.intern(level, w));
+    fn store(self: Types, f: Flags, layer: u32, w: []const u32) A.Error!Term {
+        if (!f.has_infer) return @fromBackingInt(try self.global.intern(layer, w));
         const id = try self.local.?.intern(w);
         if (id >= local_bit) return error.OutOfMemory;
         return @fromBackingInt(id | local_bit);

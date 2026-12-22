@@ -86,7 +86,8 @@ const Live = struct {
             try roots.append(a, try Dir.cwd().realPathFileAlloc(l.io, unit.package.dir, a));
             try roots.appendSlice(a, try host.modules.siblings(a, l.io, unit));
         };
-        var front = try l.lib.program(a);
+        var front = try l.lib.program(a, std.heap.smp_allocator);
+        defer front.lane.deinit();
         _ = files.build(&plan, &front, .{ .io = l.io, .roots = roots.items }, l.workers) catch |err| {
             if (err == error.OutOfMemory) return err;
             try l.w.print("{s} does not resolve: {t}\n", .{ units[main[0]].package.name, err });

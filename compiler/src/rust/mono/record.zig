@@ -1,10 +1,12 @@
-//! One instance of the library, made once for every program above it. A program names functions and data
+//! One instance, made once for every program that has the crates it names. A program names functions and data
 //! by number, and each program counts its own, so a record holds what it needs by name. `Queue.adopt`
 //! gives each need its number in the program, and `link` writes the numbers into a copy of the code.
 //!
-//! The library owns an instance whose name mentions no crate of a program (`ty.own_bit` is clear). An impl
-//! of such a crate has to name a type or trait of its own, so it answers no question about these. What a
-//! program can still choose is who defines a foreign or weak declaration: `Need.demanded` asks the program.
+//! The layer of its name (`ty.Global.layers`) says who can have an instance: every program on that layer. A layer
+//! is a database that programs lie on, of this process or from an image, or the `Common` of programs that have
+//! some crates of their own in common. An impl of another crate has to name a type or trait of its own, so it
+//! answers no question about these. What a program can still choose is who defines a foreign or weak declaration:
+//! `Need.demanded` asks the program.
 const std = @import("std");
 const IdMap = @import("../map.zig").Map;
 const ids = @import("../ids.zig");
@@ -19,6 +21,7 @@ const stored = @import("../body/stored.zig");
 const cache = @import("../items/mod.zig").cache;
 const DB = @import("../items/mod.zig").CrateDatabase;
 const Lock = @import("../../fast/sync.zig").Lock;
+const Budget = @import("../../fast/budget.zig").Budget;
 const Row = @import("../effect.zig").Row;
 const Panic = @import("../package/cfg.zig").Panic;
 const A = std.mem.Allocator;
@@ -60,7 +63,7 @@ pub const Asks = struct {
 
 /// A thing that a program has to have before it links the record.
 pub const Need = union(enum) {
-    /// An instance that the library owns too. `key` is what `Dispatch.resolve` found.
+    /// An instance of this layer or a lower one. `key` is what `Dispatch.resolve` found.
     function: Callee,
     /// The program finds out what runs under this name. Code depends on the form alone.
     demanded: struct { callee: Callee, symbol: bool },
@@ -132,19 +135,115 @@ pub const Record = struct {
 };
 
 /// What changes the code of every instance.
-pub const Options = struct { panic: Panic, target: ?ssa.convention.Target, code: bool };
+pub const Options = struct {
+    panic: Panic,
+    target: ?ssa.convention.Target,
+    code: bool,
+    /// `DB.obligations` of the layer. The library's own bodies never have them.
+    obligations: bool = false,
+};
 
-/// All records of one library.
+/// The layer below programs of one process, each with a database of its own. The crates in it keep their numbers as
+/// long as it is used, and a program that gives a number to something else has it in its own layer.
+pub const Common = struct {
+    pub const Numbers = ty.Global.Numbers;
+    /// Of every `Common` in the process, so that old ones count until their last program ends.
+    budget: *Budget,
+    /// Bytes above which programs keep new records to themselves. Terms cannot be refused, but `full` counts them.
+    room: usize,
+    words: ty.Shared,
+    arena: std.heap.ArenaAllocator,
+    store: Store = .{},
+    /// Programs, and the owner while new programs get this one.
+    users: usize = 1,
+
+    /// `budget` counts what `a` gives.
+    pub fn create(budget: *Budget, room: usize) !*Common {
+        const a = budget.allocator();
+        const c = try a.create(Common);
+        errdefer a.destroy(c);
+        c.* = .{ .budget = budget, .room = room, .words = undefined, .arena = .init(a) };
+        try c.words.init(a);
+        return c;
+    }
+
+    pub fn destroy(c: *Common) void {
+        c.words.deinit();
+        c.arena.deinit();
+        c.budget.allocator().destroy(c);
+    }
+
+    /// Whether the next program should start with an empty one: half of the room is for those that run.
+    pub fn full(c: *const Common) bool {
+        return c.budget.used() > c.room / 2;
+    }
+
+    /// Null where `db` cannot share: a crate above the library has language items.
+    fn open(db: *DB, options: Options) !?*Variant {
+        const c: *Common = @ptrCast(@alignCast(db.common orelse return null));
+        if (hasLangs(db, db.base orelse return null)) return null;
+        return c.store.variant(null, c, c.arena.allocator(), options);
+    }
+};
+
+/// A queue's access to the records of one layer.
+pub const Source = struct {
+    variant: *Variant,
+    lane: ?*Lane = null,
+
+    /// By layer. There is none for that of the program itself.
+    pub const All = [@typeInfo(@FieldType(ty.Global, "layers")).array.len]?Source;
+
+    /// `options` are those of `db`. `clash`: two crates of the program have one identity, which `TypeId` refuses, so
+    /// only the library is shared with a program that has one of them.
+    pub fn all(db: *DB, options: Options, clash: bool) !All {
+        var out: All = @splat(null);
+        var below = db.base;
+        while (below) |base| : (below = base.base) {
+            const layer = base.types.global.own;
+            if (clash and layer != 0) continue;
+            var own = options;
+            own.obligations = base.obligations;
+            if (try Store.open(db, base, own)) |v| out[layer] = .{ .variant = v };
+        }
+        if (!clash) if (try Common.open(db, options)) |v| {
+            out[db.types.global.own - 1] = .{ .variant = v };
+        };
+        return out;
+    }
+
+    pub fn find(s: *Source, queue: *Queue, key: T) !*const Record {
+        if (s.variant.find(key)) |known| return known;
+        const lane = s.lane orelse if (s.variant.db != null) try s.variant.borrow() else lane: {
+            const lane = try queue.a.create(Lane);
+            try lane.init(s.variant, queue.q.db, queue.q.query_scratch orelse queue.q.db.scratch, queue.a);
+            break :lane lane;
+        };
+        s.lane = lane;
+        return lane.make(key);
+    }
+
+    pub fn close(s: *Source) void {
+        const lane = s.lane orelse return;
+        if (s.variant.db != null) s.variant.giveBack(lane) else lane.deinit();
+        s.lane = null;
+    }
+};
+
+/// Whether a crate above `base` has language items. It then answers for `base` too.
+fn hasLangs(db: *const DB, base: *const DB) bool {
+    for (db.crates[base.crates.len..]) |crate| if (crate.langItems().len != 0) return true;
+    return false;
+}
+
+/// All records of one layer.
 pub const Store = struct {
     pub const unsaved = .{"lock"};
     lock: Lock = .{},
     variants: std.ArrayList(*Variant) = .empty,
 
-    /// Null where the library could not answer for the program: a crate above it has language items.
-    pub fn open(db: *DB, options: Options) !?*Variant {
-        if (db.base == null) return null;
-        const base = db.library();
-        for (db.crates[base.crates.len..]) |crate| if (crate.langItems().len != 0) return null;
+    fn open(db: *const DB, base: *DB, options: Options) !?*Variant {
+        if (hasLangs(db, base)) return null;
         base.lock.lock();
         const self: *Store = if (base.instances.store) |p| @ptrCast(@alignCast(p)) else blk: {
             errdefer base.lock.unlock();
@@ -154,12 +253,16 @@ pub const Store = struct {
             break :blk new;
         };
         base.lock.unlock();
+        return self.variant(base, null, base.a, options);
+    }
+
+    fn variant(self: *Store, db: ?*DB, common: ?*Common, a: A, options: Options) !*Variant {
         self.lock.lock();
         defer self.lock.unlock();
         for (self.variants.items) |v| if (std.meta.eql(v.options, options)) return v;
-        const v = try base.a.create(Variant);
-        v.* = .{ .db = base, .options = options };
-        try self.variants.append(base.a, v);
+        const v = try a.create(Variant);
+        v.* = .{ .a = a, .db = db, .common = common, .options = options };
+        try self.variants.append(a, v);
         return v;
     }
 
@@ -174,18 +277,18 @@ pub const Store = struct {
     /// No program above `db` runs any more.
     pub fn dismiss(db: *DB) void {
         const self: *Store = @ptrCast(@alignCast(db.instances.store orelse return));
-        for (self.variants.items) |v| for (v.idle.items) |lane| {
-            stored.release(&lane.worker);
-            lane.scratch.deinit();
-            lane.arena.deinit();
-        };
+        for (self.variants.items) |v| for (v.idle.items) |lane| lane.deinit();
         db.instances.store = null;
     }
 };
 
 pub const Variant = struct {
-    pub const unsaved = .{ "lock", "idle", "fresh" };
-    db: *DB,
+    pub const unsaved = .{ "common", "lock", "idle", "fresh" };
+    /// Holds the records. Every thread allocates here.
+    a: A,
+    /// The database whose records these are, or null for those of `common`.
+    db: ?*DB,
+    common: ?*Common = null,
     options: Options,
     lock: Lock = .{},
     idle: std.ArrayList(*Lane) = .empty,
@@ -211,48 +314,56 @@ pub const Variant = struct {
     }
 
     /// Keeps a copy of `record`. Nobody waits for one that another makes: the first stays, and both are the same.
-    fn publish(v: *Variant, key: T, record: *const Record) !*const Record {
+    /// Without room the copy is in `own_a`, the memory of the program.
+    fn publish(v: *Variant, key: T, record: *const Record, own_a: A) !*const Record {
         const known = v.find(key) orelse new: {
-            const own = try v.db.a.create(Record);
-            own.* = try copy(v.db.a, record.*);
+            const kept = if (v.common) |c| c.budget.used() < c.room else true;
+            const a = if (kept) v.a else own_a;
+            const own = try a.create(Record);
+            own.* = try copy(a, record.*);
+            if (!kept) return own;
             const s = v.shard(key);
             s.lock.lock();
             defer s.lock.unlock();
-            const slot = try s.made.getOrPut(v.db.a, key);
+            const slot = try s.made.getOrPut(v.a, key);
             if (!slot.found_existing) {
                 slot.value_ptr.* = own;
                 _ = v.fresh.fetchAdd(1, .monotonic);
-                // The image of the library lacks it.
-                _ = v.db.memo.bodies.fetchAdd(1, .monotonic);
+                // The image of the layer lacks it.
+                if (v.db) |db| _ = db.memo.bodies.fetchAdd(1, .monotonic);
             }
             break :new slot.value_ptr.*;
         };
-        if (std.debug.runtime_safety) std.debug.assert(deep(known.*, record.*));
+        if (std.debug.runtime_safety) std.debug.assert(known.result == .private or record.result == .private or deep(known.*, record.*));
         return known;
     }
 
-    pub fn borrow(v: *Variant) !*Lane {
+    fn borrow(v: *Variant) !*Lane {
+        const db = v.db.?;
         {
             v.lock.lock();
             defer v.lock.unlock();
             if (v.idle.pop()) |lane| return lane;
         }
-        const lane = try v.db.a.create(Lane);
-        try lane.init(v);
+        const lane = try db.a.create(Lane);
+        try lane.init(v, db, db.scratch, db.a);
         return lane;
     }
 
-    pub fn giveBack(v: *Variant, lane: *Lane) void {
+    fn giveBack(v: *Variant, lane: *Lane) void {
         v.lock.lock();
         defer v.lock.unlock();
         // Without room its records stay, and nobody uses it again.
-        v.idle.append(v.db.a, lane) catch {};
+        v.idle.append(v.a, lane) catch {};
     }
 };
 
-/// Makes records. It is a program without a root, and only the library's crates.
+/// Makes records. It is a program without a root. For a layer with a database it has only the crates of that, and
+/// serves many programs. For `Common` it runs on the database of the one program that made it.
 pub const Lane = struct {
     variant: *Variant,
+    /// The memory of the program whose lane this is, for records that nobody else gets.
+    keep: A,
     arena: std.heap.ArenaAllocator,
     scratch: std.heap.ArenaAllocator,
     worker: DB.Worker,
@@ -261,29 +372,48 @@ pub const Lane = struct {
     queue: Queue,
     asks: Asks,
 
-    fn init(l: *Lane, v: *Variant) !void {
-        const db = v.db;
+    fn init(l: *Lane, v: *Variant, db: *DB, backing: A, keep: A) !void {
         l.variant = v;
-        l.arena = .init(db.scratch);
-        l.scratch = .init(db.scratch);
+        l.keep = keep;
+        // `keep` can be an arena, which would hold what these give back.
+        l.arena = .init(backing);
+        l.scratch = .init(backing);
         l.worker = db.worker(db.a, try db.memo.join());
-        l.worker.query_scratch = db.scratch;
+        l.worker.query_scratch = backing;
+        try l.start();
+    }
+
+    /// Bytes after which a lane forgets the instances it met. What it made is in the store.
+    const most = 128 << 20;
+
+    fn start(l: *Lane) !void {
+        const v = l.variant;
         l.out = .{ .target = v.options.target };
         const a = l.arena.allocator();
         try l.local.init(a);
         l.asks = .{ .a = a };
-        l.queue = .{ .layout = .{ .arena = a, .types = l.worker.types, .items = &l.worker }, .a = a, .scratch = l.scratch.allocator(), .q = &l.worker, .out = &l.out, .c = try .init(&l.worker, .symbol), .tupled = try l.worker.symbol("rust-call"), .ts = .{ .global = db.types.global, .local = &l.local }, .pool = .{ .allocator = a, .module = &l.out.module, .traced = true }, .panic = v.options.panic };
+        l.queue = .{ .layout = .{ .arena = a, .types = l.worker.types, .items = &l.worker }, .a = a, .scratch = l.scratch.allocator(), .q = &l.worker, .out = &l.out, .c = try .init(&l.worker, .symbol), .tupled = try l.worker.symbol("rust-call"), .ts = .{ .global = l.worker.types.global, .local = &l.local }, .pool = .{ .allocator = a, .module = &l.out.module, .traced = true }, .panic = v.options.panic };
         l.queue.attach();
         // One that no assembler reads defines nothing. What it would have defined is then `demanded` in another form.
         try l.queue.assemblies(null, true);
         l.worker.faults.clearRetainingCapacity();
     }
 
-    /// The record of `key`, an instance that the library owns.
+    fn deinit(l: *Lane) void {
+        stored.release(&l.worker);
+        l.scratch.deinit();
+        l.arena.deinit();
+    }
+
+    /// The record of `key`, an instance of the layer.
     pub fn make(l: *Lane, key: T) anyerror!*const Record {
         const queue = &l.queue;
         const q = &l.worker;
         _ = l.scratch.reset(.{ .retain_with_limit = 1 << 20 });
+        if (l.arena.queryCapacity() > if (l.variant.common) |c| @min(c.room, most) else most) {
+            _ = l.arena.reset(.free_all);
+            try l.start();
+        }
         l.asks.list.clearRetainingCapacity();
         l.asks.roots.clearRetainingCapacity();
         q.faults.clearRetainingCapacity();
@@ -317,14 +447,17 @@ pub const Lane = struct {
                 .text = l.out.fault,
                 .member = l.out.member,
                 .constant = l.out.constant,
-                .fault = if (q.faults.items.len != 0) q.faults.items[0] else if (err == error.Reported and q.trail.items.len != 0) q.trail.items[0] else null,
+                .fault = q.behind(err),
             } } };
             const done = made.?;
             if (!l.variant.options.code) break :blk .{ .needs = w.needs.items, .result = .{ .code = null } };
             const written = w.code(done.id, done.function) catch |err| if (err == error.OutsideRecord) break :blk private else return err;
             break :blk .{ .needs = w.needs.items, .result = .{ .code = written } };
         };
-        return l.variant.publish(key, &record);
+        // An impl for a type that is refused could be one for any type. So a program can fail because of a crate that
+        // the next one lacks, and nothing in the record names it.
+        const own = l.variant.db == null and (record.result == .failed or !reaches(l.queue.ts.global, record));
+        return l.variant.publish(key, if (own) &private else &record, l.keep);
     }
     const private: Record = .{ .needs = &.{}, .result = .private };
 };
@@ -509,6 +642,34 @@ const Writer = struct {
         return .{ .needs = w.needs.items, .function = f, .sites = sites.items, .data = w.data.items, .calls = edges, .effects = own.bits, .made = queue.made.contains(queue.jobs.items[id].key) };
     }
 };
+
+/// Whether a record of `Common` names what every program there has. By the orphan rules it does, unless the program's
+/// own crate changes the answer, and then the record is the program's.
+fn reaches(global: *const ty.Global, x: anytype) bool {
+    const V = @TypeOf(x);
+    if (V == T) return ty.layerOf(x) != global.own;
+    if (V == ids.Def) return global.layerOfDef(x) != global.own;
+    if (V == ssa.Function) return true;
+    switch (@typeInfo(V)) {
+        .pointer => |p| if (p.size == .slice) {
+            if (p.child != u8) for (x) |y| if (!reaches(global, y)) return false;
+            return true;
+        } else return reaches(global, x.*),
+        .optional => return if (x) |y| reaches(global, y) else true,
+        .@"union" => switch (x) {
+            inline else => |y| return reaches(global, y),
+        },
+        .@"struct" => |s| {
+            if (s.layout != .@"packed") inline for (comptime std.meta.fieldNames(V)) |name| if (!reaches(global, @field(x, name))) return false;
+            return true;
+        },
+        .array => {
+            for (x) |y| if (!reaches(global, y)) return false;
+            return true;
+        },
+        else => return true,
+    }
+}
 
 /// Whether the program says what runs under this name: a foreign declaration, or a definition that gives way.
 fn declared(queue: *Queue, key: T) !bool {

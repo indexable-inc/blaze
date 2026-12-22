@@ -195,8 +195,13 @@ pub const Library = struct {
 
     /// One library is open at a time. A process that ends anyway saves itself the time that this takes.
     pub fn close(l: *Library) void {
+        const dismiss = @import("../rust/body/mod.zig").stored.dismiss;
+        if (l.dependencies) |d| {
+            dismiss(d.db);
+            if (d.image) |x| x.close();
+        }
+        if (l.db) |db| dismiss(db);
         l.front.lane.deinit();
-        if (l.dependencies) |d| if (d.image) |x| x.close();
         if (l.image) |x| x.close();
         if (l.names) |x| x.close();
         if (l.memory) |memory| {
@@ -207,9 +212,11 @@ pub const Library = struct {
         l.* = undefined;
     }
 
-    /// A session that sees the library and nothing that another program added.
-    pub fn program(l: *const Library, a: A) !session.Session {
+    /// A session that sees the library and nothing that another program added. `backing` takes back what is freed, as
+    /// an arena does not: the tables for one crate are often larger than the crate.
+    pub fn program(l: *const Library, a: A, backing: A) !session.Session {
         var front = try session.Session.init(a, l.front.crates.items);
+        front.lane = .init(backing);
         front.base = l.db;
         return front;
     }

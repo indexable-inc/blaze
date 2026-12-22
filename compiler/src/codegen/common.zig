@@ -5,8 +5,8 @@ const Function = ssa.Function;
 const BlockId = ssa.BlockId;
 const FnId = ssa.FnId;
 
-/// A slot in the initialized globals that holds an address in the image or in the globals.
-pub const DataPointer = struct { at: u32, target: union(enum) { image: u32, global: u32, external: u32 } };
+/// A slot in the initialized globals that holds an address in the image, in the globals or in an import.
+pub const DataPointer = struct { at: u32, target: union(enum) { image: u32, global: u32, external: ssa.ImportAddress } };
 pub const GlobalPatch = struct {
     word_idx: u32,
     target: union(enum) {

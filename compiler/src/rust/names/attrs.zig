@@ -701,6 +701,41 @@ test "rust.builtin registered tools, macro_escape and unregistered paths" {
     }
 }
 
+test "rust.names what only a procedural macro uses to run is not part of the program" {
+    const testing = std.testing;
+    const front = @import("crate.zig");
+    const fixture = struct {
+        fn read(_: A, source: Str) anyerror!Str {
+            return source;
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const syms = try a.create(front.Symbols);
+    try syms.init(a);
+    defer syms.deinit();
+    const Made = struct { name: Str, text: Str = "", deps: []const usize = &.{}, sees: ?bool = null };
+    const crates = [_]Made{
+        .{ .name = "used", .text = "pub struct S;" },
+        .{ .name = "macros", .text = "#[proc_macro] pub fn build(i: S) -> S { i }", .deps = &.{0}, .sees = true },
+        .{ .name = "plain", .deps = &.{0}, .sees = true },
+        .{ .name = "only", .deps = &.{1}, .sees = false },
+        .{ .name = "above", .deps = &.{3}, .sees = false },
+        .{ .name = "first", .deps = &.{ 1, 2 }, .sees = true },
+        .{ .name = "direct", .deps = &.{ 1, 0 }, .sees = true },
+        .{ .name = "last", .deps = &.{ 2, 4 }, .sees = true },
+    };
+    var built: [crates.len]Crate = undefined;
+    for (crates, &built, 0..) |x, *c, i| {
+        errdefer std.debug.print("{s}\n", .{x.name});
+        const deps = try a.alloc(front.Dependency, x.deps.len);
+        for (deps, x.deps) |*dep, at| dep.* = .{ .name = crates[at].name, .crate = &built[at] };
+        c.* = try front.build(a, .{ .symbols = syms, .id = @fromBackingInt(@as(u32, @intCast(i))), .name = x.name, .file = x.text, .read = fixture.read, .edition = .rust2021, .deps = deps });
+        if (x.sees) |want| try testing.expectEqual(want, c.sees(built[0].options.id));
+    }
+}
+
 test "rust.names a procedural macro is imported by name, and a call waits for its output" {
     const testing = std.testing;
     const front = @import("crate.zig");

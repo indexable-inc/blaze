@@ -41,6 +41,8 @@ pub fn Database(comptime Names: type) type {
         idle: std.ArrayList(*Worker) = .empty,
         /// The records of instances that programs above share.
         instances: Instances = .{},
+        /// The layer between `base` and this program, if one has no database: see `mono/record.zig`.
+        common: ?*anyopaque = null,
         /// The library's faults that this program has reported. Under `lock`, as is `idle`.
         told: IdMap(Told, void) = .empty,
         /// Whoever reads an answer that was refused reports its faults, whoever asked for it first, as for the library's.
@@ -66,7 +68,7 @@ pub fn Database(comptime Names: type) type {
         obligations: bool = false,
 
         /// Whoever maps an image sets `scratch` and `above`.
-        pub const unsaved = .{ "base", "idle", "told", "lock", "above" };
+        pub const unsaved = .{ "base", "common", "idle", "told", "lock", "above" };
         /// `mono/record.zig` gives them their type.
         pub const Instances = struct {
             store: ?*anyopaque = null,
@@ -141,11 +143,6 @@ pub fn Database(comptime Names: type) type {
             while (at.base) |b| : (at = b) if (d.crate >= b.crates.len) break;
             return at;
         }
-        pub fn library(db: *DB) *DB {
-            var at = db;
-            while (at.base) |b| at = b;
-            return at;
-        }
         pub fn hears(db: *const DB) bool {
             return db.base == null or db.shared or db.replays;
         }
@@ -202,7 +199,8 @@ pub fn Database(comptime Names: type) type {
             trail: std.ArrayList(cache.Fault) = .empty,
             /// Where the innermost question's part of `trail` starts.
             heard: usize = 0,
-            /// The fault behind the last refusal, also one that was reported before. Null when none is known.
+            /// The fault behind the last refusal, also one that was reported before: who reports it first is chance, so
+            /// `faults` does not say what a failure comes from. Null when none is known. Read it with `behind`.
             why: ?cache.Fault = null,
 
             pub fn reader(q: *Q) A.Error!*Worker {
@@ -275,6 +273,11 @@ pub fn Database(comptime Names: type) type {
             pub fn refuse(q: *Q, list: []const cache.Fault) A.Error!void {
                 try q.tell(list);
                 q.why = if (list.len != 0) list[0] else null;
+            }
+
+            /// What the failure `err` comes from, if that is a refused question.
+            pub fn behind(q: *const Q, err: anyerror) ?cache.Fault {
+                return if (err == error.Reported or err == error.Cycle) q.why else null;
             }
 
             pub const Mark = struct { faults: usize, trail: usize };

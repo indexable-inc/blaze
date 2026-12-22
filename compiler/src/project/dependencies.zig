@@ -127,7 +127,7 @@ pub const Dependencies = struct {
         }
         const lower = l.db.?;
         std.debug.assert(root.db.crates.len == lower.crates.len + count);
-        root.global.library = &on.root.global.words;
+        root.global.mount(on.root.global);
         root.db.base = lower;
         root.db.index.base = &lower.index;
         root.db.scratch = backing;
@@ -252,7 +252,8 @@ test "rust.mono an image of the dependencies answers as they do" {
             var l: Library = try .on(mem, mem, place, Maker{ .dir = dir }, 2);
             defer l.close();
             var cache: graph.Cache = .{ .a = mem, .io = t.io, .src_dir = try std.fs.path.join(mem, &.{ root, "src" }), .index_dir = root };
-            var p = try project.Package.open(mem, &l, &cache, null, .{ .dir = try std.fs.path.join(mem, &.{ root, "app" }), .goal = .targets, .pool = pool, .kept = if (kept_apart) .{ .library = &l, .published = cache.src_dir } else null });
+            var p = try project.Package.open(mem, &l, &cache, null, .{ .dir = try std.fs.path.join(mem, &.{ root, "app" }), .goal = .targets, .backing = t.allocator, .pool = pool, .kept = if (kept_apart) .{ .library = &l, .published = cache.src_dir } else null });
+            defer p.release();
             var db = try p.front.queries(2);
             const team: Team = .{ .pool = pool };
             const at: verdicts.At = .{ .home = root, .base = place.key };

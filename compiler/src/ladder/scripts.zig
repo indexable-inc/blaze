@@ -6,6 +6,7 @@
 //! So it does with the programs that run macro crates, which later rungs start;
 //! --no-macros leaves out those that do not exist yet and that no script calls. --only-macros makes them, and runs only the
 //! scripts that they need.
+//! --systems=LEDGER also runs them for the other systems that the crates of that score are for.
 //! Every later rung reads the stored outputs from DIR/host. Work already
 //! stored is not repeated. The scripts of all roots are collected first, and
 //! run in `lanes` processes, those that most roots wait for first: a script that
@@ -16,6 +17,8 @@ const host = @import("../rust/host/mod.zig");
 const graph = @import("../rust/package/mod.zig");
 const session = @import("../rust/session.zig");
 const names = @import("names.zig");
+const ledger = @import("ledger.zig");
+const system = @import("system.zig");
 const Queue = @import("script_queue.zig").Queue;
 const Spent = @import("script_queue.zig").Spent;
 const platform = @import("../accel/platform.zig");
@@ -36,10 +39,11 @@ const lanes = 4;
 
 /// What the parent tells a lane first, and what a lane answers to each task.
 const Setup = struct { home: S, tools: S, library: ?S, earlier: ?[32]u8, by: S, macros: bool };
-const Task = struct { root: S, unit: usize };
+const Task = struct { root: S, unit: usize, target: S };
 const Done = struct { good: bool, ran: []const S, checking: []const S, refused: []const Refusal, compiled: usize, executions: usize, spent: Spent };
 
 fn task(l: *Live, a: A, registry: *graph.Cache, t: Task) !Done {
+    try l.prepare(t.target);
     l.met.clearRetainingCapacity();
     l.ran.clearRetainingCapacity();
     const before: [2]usize = .{ l.compiled, l.cache.executions };
@@ -48,7 +52,7 @@ fn task(l: *Live, a: A, registry: *graph.Cache, t: Task) !Done {
     const own = platform.processor(.own).?;
     const children = platform.processor(.children).?;
     const running = l.cache.running;
-    const units = try graph.plan(a, registry, t.root, .{ .use_lock = false });
+    const units = try graph.plan(a, registry, t.root, .{ .use_lock = false, .target = t.target });
     if (t.unit >= units.len) return error.InvalidScriptTask;
     const targets = try a.alloc(bool, units.len);
     @memset(targets, false);
@@ -118,7 +122,28 @@ pub fn finished(a: A, io: Io, home: S, limit: usize, w: *Io.Writer) !u8 {
 
 pub const Programs = enum { all, scripts, macros };
 
-pub fn run(gpa: A, io: Io, home: S, limit: usize, programs: Programs, top: usize, w: *Io.Writer) !u8 {
+/// Adds the scripts of one root. `cache` and `registry` serve them all.
+fn enqueue(queue: *Queue, a: A, cache: *host.Cache, registry: *graph.Cache, root: S, options: graph.Options, programs: Programs) !void {
+    // The names rung reports what the graph rung could not plan.
+    const units = graph.plan(a, registry, root, options) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        queue.unplanned += 1;
+        return;
+    };
+    const plan = try session.Plan.init(a, units, session.mainUnits(a, units, root) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        error.NoTargets => {
+            queue.unplanned += 1;
+            return;
+        },
+    });
+    if (programs == .macros) for (plan.needed, plan.units) |*needed, unit| {
+        if (unit.target.kind != .proc_macro) needed.* = false;
+    };
+    try queue.add(a, cache, root, options.target, plan.units, plan.needed, programs != .scripts);
+}
+
+pub fn run(gpa: A, io: Io, home: S, limit: usize, programs: Programs, top: usize, systems: ?S, w: *Io.Writer) !u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const keep = arena.allocator();
@@ -167,24 +192,28 @@ pub fn run(gpa: A, io: Io, home: S, limit: usize, programs: Programs, top: usize
         var registry: graph.Cache = .{ .a = keep, .io = io, .src_dir = packages.items[0].base, .index_dir = try path.join(keep, &.{ dir, "index" }) };
         for (packages.items) |pkg| {
             _ = scratch.reset(.{ .retain_with_limit = 64 << 20 });
-            const a = scratch.allocator();
-            // The names rung reports what the graph rung could not plan.
-            const units = graph.plan(a, &registry, pkg.root, .{ .use_lock = false }) catch |err| {
-                if (err == error.OutOfMemory) return err;
-                queue.unplanned += 1;
-                continue;
-            };
-            const plan = try session.Plan.init(a, units, session.mainUnits(a, units, pkg.root) catch |err| switch (err) {
-                error.OutOfMemory => return err,
-                error.NoTargets => {
-                    queue.unplanned += 1;
-                    continue;
-                },
-            });
-            if (programs == .macros) for (plan.needed, plan.units) |*needed, unit| {
-                if (unit.target.kind != .proc_macro) needed.* = false;
-            };
-            try queue.add(a, &cache, pkg.root, plan.units, plan.needed, compiles_macros);
+            try enqueue(&queue, scratch.allocator(), &cache, &registry, pkg.root, .{ .use_lock = false }, programs);
+        }
+        if (systems) |ledger_file| {
+            const table = try ledger.load(keep, io, ledger_file);
+            const on_here = queue.plans.items.len;
+            var met: std.StringArrayHashMapUnmanaged(void) = .empty;
+            for (packages.items) |pkg| {
+                const root = table.getPtrConst(.corpus).getPtr(path.basename(pkg.root)) orelse continue;
+                _ = scratch.reset(.{ .retain_with_limit = 64 << 20 });
+                const a = scratch.allocator();
+                const manifest = try Io.Dir.cwd().readFileAlloc(io, try path.join(a, &.{ pkg.root, "Cargo.toml" }), a, .limited(16 << 20));
+                for (if (root.system.len != 0) &.{root.system} else try system.others(a, manifest, root)) |found| {
+                    const seen = try met.getOrPut(keep, found);
+                    if (!seen.found_existing) {
+                        seen.key_ptr.* = try keep.dupe(u8, found);
+                        try live.prepare(seen.key_ptr.*);
+                    }
+                    try enqueue(&queue, a, &cache, &registry, pkg.root, .{ .use_lock = false, .target = seen.key_ptr.* }, programs);
+                }
+            }
+            for (live.ran.keys(), live.ran.values()) |id, r| try queue.ran.put(keep, try std.fmt.allocPrint(keep, "{x}", .{&id}), r.checking);
+            try w.print("{d} more plans for {d} other systems\n", .{ queue.plans.items.len - on_here, met.count() });
         }
     }
     return queue.run(lanes, try std.fmt.allocPrint(keep, "{f}\n", .{std.json.fmt(setup, .{})}), top);

@@ -220,6 +220,7 @@ pub fn ask(q: anytype, d: Def, comptime topic: Topic, comptime compute: anytype)
                 errdefer publish(state, result);
                 const outer = q.begin();
                 defer q.heard = outer;
+                const before = q.why;
                 q.why = null;
                 try q.stack.append(q.a, step);
                 defer _ = q.stack.pop();
@@ -237,11 +238,12 @@ pub fn ask(q: anytype, d: Def, comptime topic: Topic, comptime compute: anytype)
                     // A program reports a fault when it meets it, so only the cause is kept.
                     list.* = if (q.db.hears()) try q.said() else if (q.why) |f| try q.a.dupe(Fault, &.{f}) else &.{};
                     slot.view.* = @ptrCast(list);
+                    q.why = if (list.*.len != 0) list.*[0] else null;
                     result = if (err == error.Cycle) cycle else reported;
                     return err;
                 };
-                // A failure that the computation dealt with explains nothing later.
-                q.why = null;
+                // A failure that the computation dealt with explains nothing later. An answer from before says nothing either.
+                q.why = before;
                 const list = try q.said();
                 const view: *T = if (list.len == 0) try q.a.create(T) else with: {
                     const pair = try q.a.create(Noisy(T));

@@ -73,7 +73,7 @@ fn load(a: A, io: Io, shared: ?*const Library, given: S, target: Target, workers
     var lib: ?*Library = null;
     // A script that ran has loaded it.
     errdefer if (lib orelse if (scripts) |*s| s.making.loaded else null) |l| keep(l, w);
-    const o: project.Options = .{ .dir = dir, .file = file, .goal = .targets, .graph = options, .pool = workers };
+    const o: project.Options = .{ .dir = dir, .backing = backing, .file = file, .goal = .targets, .graph = options, .pool = workers };
     const ready: project.Ready = try .of(a, &cache, if (scripts) |*s| .{ .made = s } else null, o);
     var settling: ?Settling = null;
     const witness = try a.create(files.Witness);
@@ -102,6 +102,7 @@ fn load(a: A, io: Io, shared: ?*const Library, given: S, target: Target, workers
         above.kept = .{ .library = l, .published = cache.src_dir };
     }
     var p = try ready.open(a, shared orelse lib, io, above, if (settling != null) witness else null);
+    errdefer p.release();
     if (p.plan.macros) |m| if (m.sawAll()) {
         settling = null;
     };
@@ -483,7 +484,8 @@ test "rust.check a crate is checked again when it, a file it includes or a depen
         try tmp.dir.writeFile(t.io, .{ .sub_path = "dep/src/lib.rs", .data = case[0] });
         try tmp.dir.writeFile(t.io, .{ .sub_path = "app/src/main.rs", .data = case[1] });
         var cache = try project.registry(a, t.io);
-        var p = try project.Package.open(a, null, &cache, null, .{ .dir = try std.fs.path.join(a, &.{ root, "app" }), .goal = .targets, .pool = lease.pool });
+        var p = try project.Package.open(a, null, &cache, null, .{ .dir = try std.fs.path.join(a, &.{ root, "app" }), .backing = std.testing.allocator, .goal = .targets, .pool = lease.pool });
+        defer p.release();
         var db = try p.front.queries(@intCast(lease.pool.threadCount()));
         // The third field stands for another compiler or library.
         const at: verdicts.At = .{ .home = root, .base = @splat(case[2]) };
@@ -629,6 +631,58 @@ test "rust.check build writes a program for every target from any machine" {
         const got = try std.process.run(a, t.io, .{ .argv = &.{file} });
         try @import("../fast/exits.zig").expect(a, file, &.{}, got.term, code);
     }
+}
+
+test "rust.check a program that uses std runs" {
+    const t = std.testing;
+    const host = Target.host orelse return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Elsewhere the ladder's run rung builds programs like this one, and this takes long without optimisation.
+    const named = @import("../fast/os_fast.zig").envVar("BLAZE_STD");
+    if (named == null and builtin.os.tag != .linux) return error.SkipZigTest;
+    const source = named orelse try session.pinned(a);
+    Io.Dir.cwd().access(t.io, source, .{}) catch |err| {
+        std.debug.print("no source of the standard library in {s}: name one in BLAZE_STD, as .github/workflows/ci.yml does\n", .{source});
+        return err;
+    };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "hello.rs", .data =
+        \\use std::{cell::RefCell, collections::HashMap, sync::mpsc, thread};
+        \\struct Last(mpsc::Sender<String>);
+        \\impl Drop for Last { fn drop(&mut self) { let _ = self.0.send("dropped with its thread".to_string()); } }
+        \\thread_local! { static LAST: RefCell<Option<Last>> = const { RefCell::new(None) }; }
+        \\fn main() {
+        \\    println!("hello {}", std::env::args().skip(1).collect::<Vec<_>>().join("+"));
+        \\    let squares: HashMap<u64, u64> = (0..100).map(|i| (i, i * i)).collect();
+        \\    println!("{} {:.2}", squares.values().sum::<u64>(), 2f64.sqrt());
+        \\    let (send, receive) = mpsc::channel();
+        \\    let named = thread::Builder::new().name("worker".into()).spawn(move || {
+        \\        LAST.with(|l| *l.borrow_mut() = Some(Last(send)));
+        \\        thread::current().name().map(str::len)
+        \\    });
+        \\    println!("{:?} {}", named.unwrap().join().unwrap(), receive.recv().unwrap());
+        \\    println!("{:?}", std::fs::read("/no/such/file").map_err(|e| e.kind()));
+        \\    std::process::exit(37);
+        \\}
+    });
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const lease = try pool.acquirePool(t.io, try threads());
+    defer lease.release();
+    var out = Io.Writer.Allocating.init(a);
+    errdefer std.debug.print("{s}", .{out.written()});
+    var lib = try Library.open(a, general, t.io, source, .{ .host = checked.triple(), .target = host.triple() }, null, lease.pool);
+    _ = try lib.index(a, general, @intCast(lease.pool.threadCount()));
+    const file = try std.fs.path.join(a, &.{ dir, "hello" });
+    const made = try make(a, t.io, dir, &lib, .{ .dir = try std.fs.path.join(a, &.{ dir, "hello.rs" }), .output = file, .target = host }, lease.pool, &out.writer);
+    try t.expectEqual(0, made.status);
+    @import("../rust/flow/drops/audit.zig").allowStates();
+    const got = try std.process.run(a, t.io, .{ .argv = &.{ file, "one", "two" } });
+    try t.expectEqualStrings("", got.stderr);
+    try t.expectEqualStrings("hello one+two\n328350 1.41\nSome(6) dropped with its thread\nErr(NotFound)\n", got.stdout);
+    try @import("../fast/exits.zig").expect(a, file, &.{ "one", "two" }, got.term, 37);
 }
 
 test "rust.session a program that needs a system library that is not here is refused by its name" {

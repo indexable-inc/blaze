@@ -47,26 +47,30 @@ pub const Checked = union(enum) {
         err: anyerror,
         /// The first fault that a query reported during the check.
         cause: ?memo.Fault,
-        /// Why, when that was reported before.
+        /// What the failure comes from, reported during the check or before.
         why: ?memo.Fault = null,
+
+        fn blame(r: Refused) ?memo.Fault {
+            return r.why orelse r.cause;
+        }
 
         /// Reports the cause again, unless this read ran the check and so has just reported it.
         /// `prior` is the number of faults before the read.
         pub fn recall(r: Refused, q: *Worker, prior: usize) A.Error!void {
             if (q.faults.items.len == prior) if (r.cause) |f| try q.note(f);
-            if (r.cause == null) q.why = r.why;
+            q.why = r.blame();
         }
 
         /// The refusal of a question about `owner` that its body answers.
         pub fn answer(r: Refused, q: *Worker, owner: Def) query.Error {
             const err = q.failed(owner, r.err);
-            if (r.err == error.Reported) q.why = r.cause orelse r.why;
+            if (r.err == error.Reported) q.why = r.blame();
             return err;
         }
 
         /// For a caller that shows every fault of the worker: the cause is among them once.
         pub fn list(r: Refused, q: *Worker) A.Error!void {
-            q.why = r.cause orelse r.why;
+            q.why = r.blame();
             const cause = r.cause orelse return;
             for (q.faults.items) |f| if (f.def == cause.def and f.state == cause.state and std.mem.eql(u8, f.reason, cause.reason)) return;
             try q.note(cause);
@@ -170,7 +174,7 @@ pub fn compute(q: *Worker, d: Def) query.Error!query.Stored {
         }
     } else |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        out.* = .{ .refused = .{ .err = err, .cause = q.since(mark), .why = q.why } };
+        out.* = .{ .refused = .{ .err = err, .cause = q.since(mark), .why = q.behind(err) } };
         final = q.cycles == cycles and err != error.Cycle;
     }
     // A failure that met a cycle depends on where the cycle was entered, so it is not remembered.

@@ -199,7 +199,6 @@ const Lane = struct {
         l.q.current = root.options.id;
         _ = l.scratch.reset(.{ .retain_with_limit = 1 << 20 });
         l.q.why = null;
-        const prior = l.q.faults.items.len;
         const typed = r.flow.typed;
         const paid = r.bodies.instructions + r.flow.instructions;
         defer l.spent.appendAssumeCapacity(.{ .def = target.def, .rung = .bodies, .instructions = r.bodies.instructions + r.flow.instructions - paid });
@@ -213,7 +212,7 @@ const Lane = struct {
             // Which body meets an item's fault first is chance, so all that need the item have the same row.
             // It is no `.blocked` row, because a score need not measure the items themselves.
             error.Reported, error.Cycle => blk: {
-                const why = if (l.q.faults.items.len > prior) l.q.faults.items[prior] else l.q.why;
+                const why = l.q.behind(err);
                 mark = if (why) |f| .of(f.state) else .blocked;
                 refused = if (why) |f| f.def else null;
                 break :blk try keys.waits(l.scratch.allocator(), why);
@@ -587,7 +586,7 @@ test "rust.body programs over one library share its answers and none of theirs" 
         var missing: usize = 0;
         for (q.faults.items) |f| missing += @intFromBool(f.def.crate == 0);
         try t.expectEqual(1, missing);
-        // The same term from either side has one id, and only a program's own has its bit.
+        // The same term from either side has one id, and only a program's own is in its layer.
         const mine = root.children(root.table.root);
         const pair = for (library.children(library.table.root)) |d| {
             if (std.mem.eql(u8, library.text(q.name(d)), "Pair")) break d;
@@ -598,8 +597,8 @@ test "rust.body programs over one library share its answers and none of theirs" 
         const own = for (mine) |d| {
             if (q.kind(d) == .struct_) break try q.typeOf(d);
         } else unreachable;
-        try t.expect(@backingInt(own) & rust.ty.own_bit != 0);
-        try t.expect(@backingInt(try q.types.make(.{ .ref = .{ .region = .re_erased, .ty = own, .mutability = .not } })) & rust.ty.own_bit != 0);
+        try t.expectEqual(1, rust.ty.layerOf(own));
+        try t.expectEqual(1, rust.ty.layerOf(try q.types.make(.{ .ref = .{ .region = .re_erased, .ty = own, .mutability = .not } })));
         // The library cannot ask about the program.
         const prior = w.faults.items.len;
         try t.expectError(error.Reported, w.typeOf(mine[1]));

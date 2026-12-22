@@ -1,7 +1,7 @@
 //! Coroutines as whole programs: their layout, how they are resumed and how one that waits ends.
 const programs = @import("../programs.zig");
 
-const prelude = programs.items ++
+pub const prelude = programs.items ++
     \\ #[lang="copy"] trait Copy {} impl Copy for i32{} impl Copy for bool{} impl<T:PointeeSized> Copy for *mut T{} impl<T:PointeeSized> Copy for &T{}
     \\ #[lang="drop"] trait Drop {fn drop(&mut self);} #[lang="drop_glue"] fn drop_glue<T>(_:&mut T){}
     \\ #[lang="pin"] struct Pin<P>(P); #[lang="Context"] struct Cx<'a>(&'a i32); enum Poll<T>{#[lang="Ready"] Ready(T),#[lang="Pending"] Pending}

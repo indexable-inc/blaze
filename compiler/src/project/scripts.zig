@@ -15,6 +15,7 @@ const host_program = @import("host_program.zig");
 const library = @import("library.zig");
 const pool = @import("../fast/work_pool.zig");
 const Prober = @import("prober.zig").Prober;
+const Options = @import("../rust/package/mod.zig").Options;
 const now = @import("../accel/platform.zig").now;
 const processor = @import("../accel/platform.zig").processor;
 const Unit = @import("../rust/package/mod.zig").Unit;
@@ -308,6 +309,8 @@ pub const Live = struct {
     outputs: []const ?host.Output = &.{},
     /// Whether the library has `outputs`, so that a source can be checked.
     probes: bool = false,
+    /// By the other systems that `prepare` met.
+    others: std.StringArrayHashMapUnmanaged(struct { outputs: []const ?host.Output, library: ?*const library.Library = null }) = .empty,
 
     /// `cache` runs what is missing. `prober` answers what a script asks `rustc`, and `by` names the program it is in.
     pub fn open(l: *Live, keep: A, io: Io, published: Place, own: ?Place, cache: *host.Cache, prober: *const Prober, by: [32]u8, w: *Io.Writer, compiles_macros: bool, workers: ?*pool.WorkPool) !void {
@@ -361,11 +364,16 @@ pub const Live = struct {
         l.held = null;
     }
 
-    pub fn probed(context: *anyopaque) !?*const library.Library {
+    pub fn probed(context: *anyopaque, target: S) !?*const library.Library {
         const l: *Live = @ptrCast(@alignCast(context));
         if (!l.probes) return null;
-        if (l.library == null) try l.load(l.outputs);
-        return l.library;
+        if (std.mem.eql(u8, target, (Options{}).target)) {
+            if (l.library == null) l.library = try l.load(.{}, l.outputs);
+            return l.library;
+        }
+        const other = l.others.getPtr(target) orelse return error.UnsupportedProbeTarget;
+        if (other.library == null) other.library = try l.load(.{ .target = target }, other.outputs);
+        return other.library;
     }
 
     pub fn image(l: *Live, units: []const Unit, index: usize, keys: []const [32]u8, outputs: []const ?host.Output) !?host.Image {
@@ -405,7 +413,7 @@ pub const Live = struct {
         var arena = std.heap.ArenaAllocator.init(std.heap.smp_allocator);
         defer arena.deinit();
         const a = arena.allocator();
-        if (l.library == null) try l.load(l.outputs);
+        if (l.library == null) l.library = try l.load(.{}, l.outputs);
         const start = now();
         const used = processor(.own) orelse 0;
         defer {
@@ -452,15 +460,15 @@ pub const Live = struct {
     }
 
     /// The library for the scripts to come, with the outputs of its own scripts once those ran.
-    pub fn load(l: *Live, outputs: []const ?host.Output) !void {
+    fn load(l: *Live, options: Options, outputs: []const ?host.Output) !*const library.Library {
         // Not `keep`: a probe can ask for the library while the script runs.
         const a = l.of_library.allocator();
-        var plan = try library.plan(a, l.io, l.base, .{});
+        var plan = try library.plan(a, l.io, l.base, options);
         plan.scripts = outputs;
         const lib = try a.create(library.Library);
         lib.* = try .build(a, std.heap.smp_allocator, l.io, plan, &.{ l.base, l.published.store.home }, l.workers);
         _ = try lib.index(a, std.heap.smp_allocator, if (l.workers) |p| @intCast(p.threadCount()) else 1);
-        l.library = lib;
+        return lib;
     }
 
     fn script(l: *Live, unit: Unit) !S {
@@ -500,6 +508,8 @@ pub const Live = struct {
         const r: Refusal = .{ .id = try std.fmt.allocPrint(l.keep, "{x}", .{&id}), .script = name, .err = @errorName(err), .detail = try gist(l.keep, detail) };
         try l.refusals.put(l.keep, id, r);
         try l.meet(index, r);
+        // The cache remembers how a run ended.
+        if (host.Final.of(err) != null) return;
         // Anything else can go another way next time, and so can what was compiled without it.
         if (err != error.HostProgramDoesNotCompile) l.passing = true;
         if (l.passing) return;
@@ -531,11 +541,24 @@ pub const Live = struct {
 
     /// Runs the library's own scripts. Later ones compile against, and probe, the library that their package will see.
     pub fn libraryScripts(l: *Live) !void {
-        const plan = try library.plan(l.keep, l.io, l.base, .{});
-        l.outputs = (try l.replay(l.keep, plan.units, plan.needed, try calledMacros(l.keep, plan.units, plan.needed))).outputs;
+        l.outputs = try l.libraryScriptsFor(.{});
         l.probes = true;
         l.library = null;
         _ = l.of_library.reset(.free_all);
+    }
+
+    /// Runs those that a crate for `target` reads, so that its scripts can probe that library. They are programs of
+    /// this machine all the same.
+    pub fn prepare(l: *Live, target: S) !void {
+        if (std.mem.eql(u8, target, (Options{}).target) or l.others.contains(target)) return;
+        const name = try l.keep.dupe(u8, target);
+        const outputs = try l.libraryScriptsFor(.{ .target = name });
+        try l.others.put(l.keep, name, .{ .outputs = outputs });
+    }
+
+    fn libraryScriptsFor(l: *Live, options: Options) ![]const ?host.Output {
+        const plan = try library.plan(l.keep, l.io, l.base, options);
+        return (try l.replay(l.keep, plan.units, plan.needed, try calledMacros(l.keep, plan.units, plan.needed))).outputs;
     }
 };
 
