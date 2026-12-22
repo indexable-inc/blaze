@@ -637,6 +637,20 @@ fn Analysis(comptime Q: type) type {
             return s.promised[i * s.span ..][0..s.span];
         }
 
+        /// Whether rigid `j` outlives rigid `i`: by a promise, or because all
+        /// that the arguments of a projection hold does.
+        fn outlives(s: *S, j: usize, i: usize, above: usize) bool {
+            if (s.promise(i)[j / 64] >> @truncate(j) & 1 != 0) return true;
+            if (above == 8) return false;
+            const got = s.set(s.c.rigid.items[j].args orelse return false);
+            const loans = s.loans.items.len;
+            for (0..loans + s.c.rigid.items.len) |bit| {
+                if (got[bit / 64] >> @truncate(bit) & 1 == 0) continue;
+                if (bit < loans or bit == loans + j or !s.outlives(bit - loans, i, above + 1)) return false;
+            }
+            return true;
+        }
+
         /// Whether the body around this closure can prove it instead.
         fn owe(s: *S, from: usize, to: usize) !bool {
             if (s.c.own_hidden.len == 0) return false;
@@ -663,7 +677,7 @@ fn Analysis(comptime Q: type) type {
                 for (0..rigid.len) |j| {
                     const bit = loans + j;
                     if (got[bit / 64] >> @truncate(bit) & 1 == 0) continue;
-                    if (s.promise(i)[j / 64] >> @truncate(j) & 1 != 0) continue;
+                    if (s.outlives(j, i, 0)) continue;
                     if (try s.owe(j, i)) continue;
                     const to: constrain.Rigid = if (i == rigid.len) .{ .node = constrain.static } else rigid[i];
                     if (!rigid[j].placeholder and !to.placeholder) try s.blame(if (rigid[j].thread) .thread_borrow else .lifetime, rigid[j].node, to.node);

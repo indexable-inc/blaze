@@ -476,6 +476,11 @@ test "rust.flow loans through calls, aggregates and stores" {
         // A pattern owes nothing for a value that is there.
         .{ "fn f<'a,B>(x:&Cw<'a,B>)->bool {match *x {Cw::A(_)=>true,Cw::O=>false}} enum Cw<'a,B:'a>{A(&'a B),O}", 0 },
         .{ "fn f<'a,B>(x:Pw<'a,B>)->bool {match x {Pw(Cw::A(_),_)=>true,Pw(Cw::O,b)=>b}} struct Pw<'a,B:'a>(Cw<'a,B>,bool); enum Cw<'a,B:'a>{A(&'a B),O}", 0 },
+        // A projection outlives what a signature, its declaration or its arguments say.
+        .{ "fn f<'a,T:P>(x:&'a T)->&'a T::O {x.get()} trait P{type O; fn get(&self)->&Self::O;}", 0 },
+        .{ "fn f<'a,T:P>(x:&'a T::O)->&'a T::O {g(x)} trait P{type O;} fn g<U>(x:&U)->&U {x}", 0 },
+        .{ "fn f<'a,T:P+'a>(x:T::O,y:&'a i32) {keep(x,y)} trait P{type O;} fn keep<'a,U:'a>(_:U,_:&'a i32){}", 0 },
+        .{ "fn f<T:P>(x:T::O) {keep(x)} trait P{type O:'static;} fn keep<U:'static>(_:U){}", 0 },
     });
     try sources(false, [_]struct { enum { refused }, []const u8, u16 }{
         .{ .refused, "fn f(mut x:i32)->i32 {let v=wrap(&x); x=2; *v.x} struct V<'a>{x:&'a i32} fn wrap<'a>(x:&'a i32)->V<'a>{V{x}}", 506 },
@@ -553,6 +558,8 @@ test "rust.flow loans through calls, aggregates and stores" {
         .{ .refused, "fn f<T>(x:&dyn P) {x.put::<T>();} trait P{} impl dyn P{fn put<T>(&self){}}", 521 },
         .{ .refused, "fn f(x:i32) {H{k:&x}.put(1)} struct H<K>{k:K} impl<K:'static> H<K>{fn put<T>(self,_:T){}}", 597 },
         .{ .refused, "fn f(x:i32)->i32 {let v=V(&x); match v {V(y)=>*y}} struct V<T:'static>(T);", 597 },
+        .{ .refused, "fn f<T:P>(x:T::O) {keep(x)} trait P{type O;} fn keep<U:'static>(_:U){}", 1 },
+        .{ .refused, "fn f<'a,'b,T:P>(x:&'a T::O,_y:&'b i32)->&'b T::O {x} trait P{type O;}", 1 },
         .{ .refused, "fn f(x:i32) {call(keep,&x);} fn keep(_:&'static i32){} fn call<A>(g:fn(A),a:A){g(a)}", 597 },
         .{ .refused, "fn f<'a>(x:&'a i32) {want(x);} fn want<T:'static>(_:T){}", 521 },
         .{ .refused, "fn f<'a>(x:&'a i32) {want::<&'a i32>(x);} fn want<T:'static>(_:T){}", 1 },

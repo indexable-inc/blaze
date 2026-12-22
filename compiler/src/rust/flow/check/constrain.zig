@@ -36,7 +36,8 @@ pub const Edge = struct { from: Node, to: Node, guess: bool = false, at: @FieldT
 /// A node with an identity of its own. A placeholder stands for every
 /// lifetime at once, so nothing made before it can depend on it. A `thread`
 /// one is the address of a thread-local: it outlives nothing but this body.
-pub const Rigid = struct { node: Node, placeholder: bool = false, thread: bool = false };
+/// A projection also outlives what everything that flows into `args` outlives.
+pub const Rigid = struct { node: Node, placeholder: bool = false, thread: bool = false, args: ?Node = null };
 /// The records of `typed.Outlives` whose edges exist.
 pub const Paid = IdMap(struct { def: Def, need: outlives.Need, args: T }, void);
 
@@ -96,6 +97,8 @@ pub fn Constraints(comptime Q: type) type {
         env: []const Row = &.{},
         erased_env: T = .no_args,
         subjects: IdMap(T, Node) = .empty,
+        /// The projections with a promise, as the promise wrote them, by their erased type.
+        promised: IdMap(T, T) = .empty,
         landed: IdMap(T, void) = .empty,
         quiets: IdMap(T, bool) = .empty,
         erasures: IdMap(T, T) = .empty,
@@ -449,9 +452,24 @@ pub fn Constraints(comptime Q: type) type {
 
         /// A generic type of the owner as something that must outlive.
         fn subject(s: *S, t: T) !Node {
-            const slot = try s.subjects.getOrPut(s.a, try s.erase(t));
-            if (!slot.found_existing) slot.value_ptr.* = try s.universal();
-            return slot.value_ptr.*;
+            const erased = try s.erase(t);
+            if (s.subjects.get(erased)) |n| return n;
+            const n = try s.universal();
+            try s.subjects.put(s.a, erased, n);
+            const k = s.ts.get(t);
+            if (k == .alias and k.alias.kind == .projection) {
+                const at = s.rigid.items.len - 1;
+                const args = try s.node();
+                s.rigid.items[at].args = args;
+                const out = s.out;
+                const guess = s.guess;
+                defer s.out = out;
+                defer s.guess = guess;
+                s.out = .hard;
+                s.guess = false;
+                try s.outlive(k.alias.args, args, 0);
+            }
+            return n;
         }
 
         // Relations.
@@ -601,7 +619,22 @@ pub fn Constraints(comptime Q: type) type {
                 .re_infer, .re_static, .re_erased => try s.edge(try s.free(t), r),
                 .param => try s.edge(try s.subject(t), r),
                 .alias => |v| {
-                    if (v.kind == .projection and s.subjects.contains(try s.erase(t))) return s.edge(try s.subject(t), r);
+                    if (v.kind == .projection) if (s.promised.get(try s.erase(t))) |same| {
+                        const guess = s.guess;
+                        defer s.guess = guess;
+                        s.guess = true;
+                        // The promise is about these lifetimes only.
+                        try s.equate(t, same);
+                        s.guess = guess;
+                        return s.edge(try s.subject(t), r);
+                    };
+                    const count = (try s.q.generics(v.def)).count();
+                    const own_args = try s.ts.list(s.ts.items(v.args)[0..count]);
+                    for (try s.q.itemBounds(v.def)) |p| {
+                        if (s.ts.tag(p) != .outlives_ty) continue;
+                        const bound = s.ts.get(try fold.subst(s.ts, p, own_args)).outlives_ty;
+                        if (bound.regions == 0 and try s.erase(bound.ty) == try s.erase(t)) return s.edge(try s.free(bound.region), r);
+                    }
                     try s.outlive(v.args, r, depth);
                 },
                 // Generics that no capture mentions do not matter.
@@ -1561,7 +1594,6 @@ pub fn Constraints(comptime Q: type) type {
             for (preds.items) |p| switch (s.ts.get(p)) {
                 .outlives_region => |v| if (v.regions == 0) try s.known.append(s.a, .{ .at = s.at, .from = try s.free(v.a), .to = try s.free(v.b) }),
                 .outlives_ty => |v| if (v.regions == 0) {
-                    if (s.ts.tag(v.ty) == .alias) _ = try s.subject(v.ty);
                     try s.promise(v.ty, try s.free(v.region), 0);
                 },
                 else => {},
@@ -1591,9 +1623,14 @@ pub fn Constraints(comptime Q: type) type {
                 .re_infer, .re_static => try s.known.append(s.a, .{ .at = s.at, .from = try s.free(t), .to = r }),
                 .param => try s.known.append(s.a, .{ .at = s.at, .from = try s.subject(t), .to = r }),
                 // Its arguments may live shorter than its value.
-                .alias => if (!s.subjects.contains(try s.erase(t))) {
+                .alias => |v| if (v.kind != .projection) {
                     s.vague = true;
-                } else try s.known.append(s.a, .{ .at = s.at, .from = try s.subject(t), .to = r }),
+                } else {
+                    const slot = try s.promised.getOrPut(s.a, try s.erase(t));
+                    if (!slot.found_existing) slot.value_ptr.* = t;
+                    // Two promises about lifetimes that may differ share one node.
+                    if (slot.value_ptr.* != t) s.vague = true else try s.known.append(s.a, .{ .at = s.at, .from = try s.subject(t), .to = r });
+                },
                 .ref => |v| {
                     try s.promise(v.region, r, above + 1);
                     try s.promise(v.ty, r, above + 1);
