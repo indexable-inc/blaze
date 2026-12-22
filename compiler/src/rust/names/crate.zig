@@ -195,7 +195,7 @@ pub const Crate = struct {
     /// Where the walk that expands macros now is, for the macros that a builtin expands in its own arguments.
     reader: @import("builtin/scope.zig").Reader = .items,
     current: Snapshot = .{},
-    /// What `sites` is to a definition, for each item that has none, and for the end of each module that is no block.
+    /// What `sites` is to a definition, for each item that has none, and for the end of each module that is no block and of each impl.
     /// Only for a crate that `options.again` keeps.
     stops: Map(Place, Snapshot) = .empty,
     ends: Map(Def, Snapshot) = .empty,

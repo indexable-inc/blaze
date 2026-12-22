@@ -56,6 +56,8 @@ pub const Reads = struct {
     pool_node: ?u30 = null,
 
     open_frames: std.ArrayList(Frame) = .empty,
+    /// Those inside the innermost of `open_frames` that found no memory. Then `broken` is set.
+    lost_frames: u32 = 0,
     pending: std.ArrayList(Ref) = .empty,
     serial: u32 = 0,
     recent: [1 << recent_bits]u64 = @splat(0),
@@ -111,10 +113,14 @@ pub const Reads = struct {
         r.serial +%= 1;
         // A number that comes again would hide reads.
         if (r.serial == 0) r.broken = true;
-        r.open_frames.append(r.a, .{ .start = @intCast(r.pending.items.len), .serial = r.serial }) catch @panic("out of memory for the reads of a check");
+        // Each `close` takes the frame of its `open`.
+        if (r.lost_frames == 0) if (r.open_frames.append(r.a, .{ .start = @intCast(r.pending.items.len), .serial = r.serial })) return else |_| {};
+        r.broken = true;
+        r.lost_frames += 1;
     }
     /// What was read since `open`. The caller tells the frame around it, if that depends on it.
     pub fn close(r: *Reads) Ref {
+        if (r.endLost()) return .faulty;
         const f = r.open_frames.pop().?;
         const list = r.pending.items[f.start..];
         defer r.pending.shrinkRetainingCapacity(f.start);
@@ -130,6 +136,11 @@ pub const Reads = struct {
         };
         return .{ .kind = .node, .index = id };
     }
+    fn endLost(r: *Reads) bool {
+        if (r.lost_frames == 0) return false;
+        r.lost_frames -= 1;
+        return true;
+    }
     fn node(r: *Reads) ?u30 {
         const id = std.math.cast(u30, r.nodes.items.len) orelse {
             r.broken = true;
@@ -143,13 +154,14 @@ pub const Reads = struct {
     }
     /// What the innermost open frame will have read when it closes, for an answer that is stored before that.
     pub fn here(r: *Reads) Ref {
-        if (r.open_frames.items.len == 0) return .faulty;
+        if (r.open_frames.items.len == 0 or r.lost_frames != 0) return .faulty;
         const f = &r.open_frames.items[r.open_frames.items.len - 1];
         if (f.id == null) f.id = r.node() orelse return .faulty;
         return .{ .kind = .node, .index = f.id.? };
     }
     /// Closes a frame of the evaluator of constants.
     pub fn pooled(r: *Reads) Ref {
+        if (r.endLost()) return .faulty;
         const f = r.open_frames.pop().?;
         defer r.pending.shrinkRetainingCapacity(f.start);
         std.debug.assert(f.id == null);
@@ -168,7 +180,7 @@ pub const Reads = struct {
     }
     /// After the last question of the lane.
     pub fn finish(r: *Reads) void {
-        std.debug.assert(r.open_frames.items.len == 0);
+        std.debug.assert(r.open_frames.items.len == 0 and r.lost_frames == 0);
         const id = r.pool_node orelse return;
         r.nodes.items[id] = .{ .start = @intCast(r.edges.items.len), .len = @intCast(r.pool.items.len) };
         r.edges.appendSlice(r.a, r.pool.items) catch {
@@ -251,4 +263,35 @@ test "rust.reads a frame holds each read once, and one that was named early is f
     r.finish();
     try t.expectEqual(2, r.of(r.pool_node.?).len);
     try t.expect(!r.broken);
+}
+
+test "rust.reads without memory every frame still closes and nothing may be kept" {
+    const t = std.testing;
+    const d: Def = .{ .crate = 1, .index = 2 };
+    var failed: usize = 0;
+    for (0..100) |n| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        var failing = std.testing.FailingAllocator.init(arena.allocator(), .{ .fail_index = n });
+        var r: Reads = .{ .a = failing.allocator(), .offsets = &.{ 0, 10 }, .below = 10, .width = 4 };
+        // Deep enough to grow the list of frames more than once.
+        for (0..40) |i| {
+            r.open();
+            r.step(d, i);
+            if (i % 3 == 0) _ = r.here();
+        }
+        for (0..39) |i| r.touch(if (i % 3 == 0) r.close() else inner: {
+            r.open();
+            r.fact(d, .shell);
+            _ = r.pooled();
+            break :inner r.close();
+        });
+        _ = r.close();
+        r.finish();
+        try t.expectEqual(0, r.pending.items.len);
+        try t.expectEqual(failing.has_induced_failure, r.broken);
+        failed += @intFromBool(r.broken);
+        if (!r.broken) break;
+    } else return error.NeverWhole;
+    try t.expect(failed > 5);
 }

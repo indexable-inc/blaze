@@ -300,11 +300,15 @@ fn edited(a: A, random: std.Random, kind: Edit, text: S, first: S) A.Error!?S {
             const to = itemFrom(text, at) orelse return null;
             // Few names, so that one is there twice now and then, and calls find one often.
             const name, const other = .{ random.uintLessThan(u32, 40), random.uintLessThan(u32, 40) };
-            return try put(a, text, to, to, try switch (random.uintLessThan(u8, 6)) {
+            return try put(a, text, to, to, try switch (random.uintLessThan(u8, 9)) {
                 0, 1 => std.fmt.allocPrint(a, "fn blaze_item_{d}() -> u32 {{ {d} }}\n", .{ name, other }),
                 2 => std.fmt.allocPrint(a, "/// Said.\npub fn blaze_item_{d}() -> u32 {{ blaze_item_{d}() }}\n", .{ name, other }),
                 3 => std.fmt.allocPrint(a, "pub(crate) fn blaze_item_{d}() -> u32 {{ let f = |x: u32| x + crate::blaze_item_{d}(); f(1) }}\n", .{ name, other }),
                 4 => std.fmt.allocPrint(a, "const fn blaze_item_{d}<T: Copy, const N: usize>(x: T) -> [T; N] {{ [x; N] }}\n", .{name}),
+                // Right only in an impl.
+                5 => std.fmt.allocPrint(a, "pub fn blaze_item_{d}(&self) -> u32 {{ {d} }}\n", .{ name, other }),
+                6 => std.fmt.allocPrint(a, "fn blaze_item_{d}(&self) -> u32 {{ self.blaze_item_{d}() }}\n", .{ name, other }),
+                7 => std.fmt.allocPrint(a, "fn blaze_item_{d}<'q>(&'q self) -> &'q Self {{ let _ = Self::blaze_item_{d}; self }}\n", .{ name, other }),
                 else => std.fmt.allocPrint(a, "fn blaze_item_{d}(x: &str) -> u32 {{ x }}\n", .{name}),
             });
         },
