@@ -670,7 +670,7 @@ pub fn validate(c: anytype) !void {
                 if (c.b.exprs[j] == .const_block) continue;
                 const r = c.resolution[j];
                 if (r == .item and (c.q.kind(r.item.def) == .const_ or c.q.kind(r.item.def) == .assoc_const)) continue;
-                if (!try @import("closure.zig").copied(c, arr.elem)) return c.fault(e, .unsatisfied_bound, arr.elem, .err);
+                if (!try @import("closure.zig").copied(c, arr.elem)) return c.fault(e, .unsatisfied_bound, .err, arr.elem);
             },
             .cast => |x| {
                 const a = c.expr_ty[@backingInt(x.value)];

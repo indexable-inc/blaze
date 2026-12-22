@@ -205,8 +205,12 @@ fn sentence(w: *Io.Writer, f: check.Fault) Io.Writer.Error!void {
                 .unpromoted_variadic => return if (one) w.print("C cannot pass a `{s}` to `...`: cast it to the wider type first", .{l}) else w.writeAll("C cannot pass this type to `...`: cast it to the wider type first"),
                 .wrong_generic_count => return w.writeAll("the wrong number of generic arguments is given"),
                 .not_a_struct_field => return w.writeAll("the struct has no field with this name"),
-                .unsatisfied_bound => return if (both) w.print("`{s}` does not implement `{s}`", .{ l, r }) else if (one) w.print("`{s}` does not implement a trait that is required here", .{l}) else w.writeAll("a trait that is required here is not implemented"),
-                .projection_mismatch => return if (both) w.print("this associated type is `{s}`, but `{s}` is required", .{ l, r }) else w.writeAll("an associated type is not the one that is required here"),
+                // The bound, and the one that it comes down to: `E: From<u64>` by an impl that asks `E: IntFrom<u64>`.
+                .unsatisfied_bound, .projection_mismatch => {
+                    if (!one) return if (r.len == 0) w.writeAll("a trait that is required here is not implemented") else w.print("`{s}` does not implement a trait that is required here", .{r});
+                    try w.print("`{s}` does not hold", .{l});
+                    if (r.len != 0 and !std.mem.eql(u8, l, r)) try w.print(", because `{s}` does not", .{r});
+                },
                 .type_annotations_needed => return if (one) w.print("the type `{s}` is not known here: write it", .{l}) else w.writeAll("the type is not known here: write it"),
                 .cast_to_bool => return w.writeAll("a number cannot be cast to `bool`: compare it with zero"),
                 .cast_to_char => return w.writeAll("only `u8` can be cast to `char`"),
@@ -370,4 +374,19 @@ fn rule(code: u16) S {
         785 => "an inherent impl for a trait object needs a trait of this crate",
         else => "this item breaks a rule of the language",
     };
+}
+
+test "project. a bound that does not hold is told with the one that it comes down to" {
+    for ([_][3]S{
+        .{ "E: From<u64>", "E: IntFrom<u64>", "`E: From<u64>` does not hold, because `E: IntFrom<u64>` does not" },
+        .{ "E: From<u64>", "E: From<u64>", "`E: From<u64>` does not hold" },
+        .{ "E: From<u64>", "", "`E: From<u64>` does not hold" },
+        .{ "", "[u8]", "`[u8]` does not implement a trait that is required here" },
+        .{ "", "", "a trait that is required here is not implemented" },
+    }) |row| {
+        var buffer: [200]u8 = undefined;
+        var w: Io.Writer = .fixed(&buffer);
+        try sentence(&w, .{ .cause = .{ .typed = .unsatisfied_bound }, .state = .wrong, .reason = "", .at = null, .left = row[0], .right = row[1] });
+        try std.testing.expectEqualStrings(row[2], w.buffered());
+    }
 }

@@ -476,7 +476,7 @@ pub fn close(c: anytype) anyerror!void {
     for (s.open.items) |*o| {
         var out = s.closures.items[o.index];
         try capture(c, o.at, o.scope, &changes, o.x, &out, &o.scope.given);
-        if (o.asked) |kind| if (@backingInt(out.kind) > @backingInt(kind)) return c.fault(o.at, .unsatisfied_bound, c.expr_ty[@backingInt(o.at)], .err);
+        if (o.asked) |kind| if (@backingInt(out.kind) > @backingInt(kind)) return c.fault(o.at, .unsatisfied_bound, .err, c.expr_ty[@backingInt(o.at)]);
         out.known = .all;
         try suspend_(c, o.at, o.scope, &changes, o.x, &out);
         s.closures.items[o.index] = out;
