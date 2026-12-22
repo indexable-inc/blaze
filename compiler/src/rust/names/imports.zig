@@ -199,8 +199,10 @@ pub const Table = struct {
         try t.changed(.{ .scope = .none, .name = name, .ns = .types });
     }
 
+    /// While items are collected: `settle` drops what it reads.
     pub fn defined(t: *const Table, scope: Def, ns: Ns, name: Symbol) ?Def {
-        const i = t.contributions.get(.{ .key = .{ .scope = scope, .name = name, .ns = ns }, .id = none }) orelse return null;
+        const slot = t.slots.get(.{ .scope = scope, .name = name, .ns = ns }) orelse return null;
+        const i = t.contributions.get(.{ .slot = slot, .id = none }) orelse return null;
         return t.candidates.items[i].binding.?.def;
     }
 
