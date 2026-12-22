@@ -5,7 +5,7 @@
 #   tools/fast.sh ladder ROOT --rung=bodies    run the ladder (any arguments of `zig build ladder --`)
 #   tools/fast.sh steady [PROGRAM.rs]          build it twice from nothing, compare every byte (ladder/steady.zig)
 #   tools/fast.sh random SECONDS [SEED]        edit a program at random and compare each check with one from nothing
-#   tools/fast.sh random SECONDS SEED DIR...   the same with copies of real packages, two minutes each in turn
+#   tools/fast.sh random SECONDS SEED DIR...   `blaze check` against `blaze check --fresh` on copies of real packages, two minutes each in turn
 # Zig's own x86_64 generator, under Rosetta: programs run 2-3 times slower than native, so score whole rounds with
 # `zig build ladder-dev` and land with `tools/gate.sh`. Tests of aarch64 code
 # generation are skipped here, and the ladder's run rung has no target. The code rung lowers for arm64 macOS as always.
@@ -53,16 +53,17 @@ elif [ "$what" = random ]; then
     [[ ${1:-} =~ ^[1-9][0-9]*$ ]] || { echo "usage: tools/fast.sh random SECONDS [SEED [PACKAGE...]]" >&2; exit 2; }
     renice -n 20 -p $$ >/dev/null
     if [ $# -gt 2 ]; then
-        # These need the optimised one, which other builds of this checkout replace.
-        "$root/tools/bin/zig" build ladder-score
-        cp zig-out/bin/blaze-ladder "$out/random.$$"
-        trap 'rm -f "$out/random.$$"' EXIT
+        # These need the optimised ones, which other builds of this checkout replace.
+        "$root/tools/bin/zig" build ladder-score user host-scripts
+        mkdir "$out/random.$$"
+        cp zig-out/bin/{blaze-ladder,blaze-user,blaze-host-tool,blaze-host-worker,libblaze-host-parents.dylib,libblaze-macro-host.dylib} "$out/random.$$"
+        trap 'rm -rf "$out/random.$$"' EXIT
         end=$((SECONDS + $1)); seed=$2; shift 2; bad=0
         while [ "$SECONDS" -lt "$end" ]; do
             for package in "$@"; do
                 [ "$SECONDS" -lt "$end" ] || break
                 # 1: a difference, which stays on disk. All others end the run.
-                "$out/random.$$" --edits "$package" 120 "$seed" || { code=$?; [ "$code" = 1 ] || exit "$code"; bad=1; }
+                "$out/random.$$/blaze-ladder" --edits "$out/random.$$/blaze-user" "$package" 120 "$seed" || { code=$?; [ "$code" = 1 ] || exit "$code"; bad=1; }
             done
             seed=$((seed + 1000))
         done

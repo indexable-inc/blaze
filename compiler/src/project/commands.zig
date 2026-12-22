@@ -57,8 +57,17 @@ fn threads() !u32 {
     return n;
 }
 
-/// `for_check` gives `error.Unchanged` when an earlier check found nothing and all is as it was then.
-fn load(a: A, io: Io, shared: ?*const Library, given: S, target: Target, workers: *pool.WorkPool, w: *Io.Writer, for_check: bool) !Loaded {
+/// What a command takes from earlier checks of the package.
+pub const From = enum {
+    /// `error.Unchanged` when an earlier one found nothing and all is as it was then.
+    kept,
+    /// Nothing, and it leaves nothing. The library and the published packages still come from their images.
+    fresh,
+    /// The verdicts on whole crates.
+    verdicts,
+};
+
+fn load(a: A, io: Io, shared: ?*const Library, given: S, target: Target, workers: *pool.WorkPool, w: *Io.Writer, from: From) !Loaded {
     const backing = general;
     const start = now();
     const real = try Io.Dir.cwd().realPathFileAlloc(io, given, a);
@@ -81,7 +90,7 @@ fn load(a: A, io: Io, shared: ?*const Library, given: S, target: Target, workers
     var settling: ?Settling = null;
     const witness = try a.create(files.Witness);
     witness.* = .{ .a = a, .io = io };
-    if (for_check and !builtin.is_test) {
+    if (from == .kept and !builtin.is_test) {
         const home = try userHome();
         const corpus = try files.corpus(a);
         const below: library_names.Place = try .of(a, io, home, try session.pinned(a), options, try @import("replay.zig").identity(a, io, corpus));
@@ -128,7 +137,7 @@ fn load(a: A, io: Io, shared: ?*const Library, given: S, target: Target, workers
         break :blk db;
     };
     const built = now();
-    const at: ?verdicts.At = if (lib) |l| (if (l.place) |place| .{ .home = place.home, .base = place.key, .contents = if (l.dependencies) |d| d.contents else &.{} } else null) else null;
+    const at: ?verdicts.At = if (from == .fresh) null else if (lib) |l| (if (l.place) |place| .{ .home = place.home, .base = place.key, .contents = if (l.dependencies) |d| d.contents else &.{} } else null) else null;
     const found = try verdicts.judge(a, backing, io, db, try p.crates(a), &p.plan, p.keys, at, if (above.program) |x| &x.own else null, .{ .pool = workers });
     const whole = now() - built;
     const share = @as(f64, @floatFromInt(found.flow_ns)) / @as(f64, @floatFromInt(@max(1, found.typed_ns + found.flow_ns)));
@@ -155,13 +164,13 @@ pub fn keep(l: *Library, w: *Io.Writer) void {
 pub const checked: Target = Target.host orelse .aarch64_macos;
 
 /// 0 when every body was checked, 1 for an error, 2 when something was skipped or a system library is not here.
-pub fn check(io: Io, dir: S, w: *Io.Writer) !u8 {
+pub fn check(io: Io, dir: S, from: From, w: *Io.Writer) !u8 {
     var arena = std.heap.ArenaAllocator.init(general);
     defer arena.deinit();
     const a = arena.allocator();
     const lease = try pool.acquirePool(io, try threads());
     defer lease.release();
-    const l = load(a, io, null, dir, checked, lease.pool, w, true) catch |err| {
+    const l = load(a, io, null, dir, checked, lease.pool, w, from) catch |err| {
         if (err == error.Unchanged) return 0;
         try w.print("not checked: {s}: {t}\n", .{ dir, err });
         return 2;
@@ -279,7 +288,7 @@ fn store(o: BuildOptions) !S {
 /// `home` holds the machine code of earlier builds. Without `lib`, for this machine, it loads the library.
 pub fn make(a: A, io: Io, home: S, lib: ?*const Library, o: BuildOptions, workers: *pool.WorkPool, w: *Io.Writer) !Made {
     const target = o.target orelse Target.host orelse return error.GapNativeTarget;
-    const l = load(a, io, lib, o.dir, target, workers, w, false) catch |err| {
+    const l = load(a, io, lib, o.dir, target, workers, w, .verdicts) catch |err| {
         try w.print("not built: {s}: {t}\n", .{ o.dir, err });
         return .{ .status = 2 };
     };
@@ -473,7 +482,7 @@ test "rust.check workspace checks all targets and dependencies, separating fault
         try tmp.dir.writeFile(t.io, .{ .sub_path = "dep/src/lib.rs", .data = case.src });
         var out = Io.Writer.Allocating.init(a);
         errdefer std.debug.print("{s}", .{out.written()});
-        try t.expectEqual(case.code, try check(t.io, root, &out.writer));
+        try t.expectEqual(case.code, try check(t.io, root, .kept, &out.writer));
         if (case.code != 0) {
             try t.expect(std.mem.indexOf(u8, out.written(), "lib.rs") != null);
             try t.expect(std.mem.indexOf(u8, out.written(), case.text) != null);
@@ -497,7 +506,7 @@ test "rust.check an impl that nobody can place hides no fault of a crate that do
     }
     var out = Io.Writer.Allocating.init(a);
     errdefer std.debug.print("{s}", .{out.written()});
-    try t.expectEqual(1, try check(t.io, root, &out.writer));
+    try t.expectEqual(1, try check(t.io, root, .kept, &out.writer));
     for ([_][]const u8{ "cannot find `Missing` here", "error[E0308]", "2 errors" }) |text| try t.expect(std.mem.indexOf(u8, out.written(), text) != null);
     try t.expect(std.mem.indexOf(u8, out.written(), "not checked") == null);
 }
@@ -576,7 +585,7 @@ test "rust.check a single file is a program" {
         try tmp.dir.writeFile(t.io, .{ .sub_path = case[0], .data = case[1] });
         var out = Io.Writer.Allocating.init(a);
         errdefer std.debug.print("{s}", .{out.written()});
-        try t.expectEqual(case[2], try check(t.io, try std.fs.path.join(a, &.{ dir, case[0] }), &out.writer));
+        try t.expectEqual(case[2], try check(t.io, try std.fs.path.join(a, &.{ dir, case[0] }), .kept, &out.writer));
         try t.expect(std.mem.indexOf(u8, out.written(), case[3]) != null);
     }
 }

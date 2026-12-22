@@ -100,7 +100,7 @@ fn judge(a: A, io: Io, blaze: S, dir: S, name: S, table: *const ledger.Table) !P
 }
 
 /// `time` counts the instructions of its own child, so the alarm is set before that child becomes the command.
-fn timed(a: A, io: Io, argv: []const S) !Ran {
+pub fn timed(a: A, io: Io, argv: []const S) !Ran {
     const front = [_]S{ "/usr/bin/time", "-l", "/usr/bin/perl", "-e", "alarm shift; exec @ARGV", seconds };
     const got = try std.process.run(a, io, .{ .argv = try std.mem.concat(a, S, &.{ &front, argv }), .stdout_limit = .limited(1 << 20), .stderr_limit = .limited(256 << 20) });
     return measured(got.stderr, if (got.term == .exited) got.term.exited else null);
@@ -120,7 +120,7 @@ fn measured(text: S, status: ?u8) !Ran {
 }
 
 /// Without the lines, all of them first, that tell what was compiled and run on the way.
-fn verdict(text: S) S {
+pub fn verdict(text: S) S {
     var rest = text;
     while (std.mem.startsWith(u8, rest, "  ")) rest = rest[(std.mem.indexOfScalar(u8, rest, '\n') orelse return "") + 1 ..];
     return rest;
