@@ -399,7 +399,7 @@ fn lang(c: *const Crate, comptime word: []const u8) ?ids.Def {
     return null;
 }
 
-fn moduleName(c: *const Crate, scope: ids.Def) ![]const u8 {
+pub fn moduleName(c: *const Crate, scope: ids.Def) ![]const u8 {
     var parts: std.ArrayList([]const u8) = .empty;
     var d = scope;
     while (d != ids.Def.none) : (d = c.row(d).parent) if (c.row(d).kind == .module) {
@@ -418,7 +418,7 @@ pub fn expand(c: *Crate, h: *const Crate, scope: ids.Def, name: []const u8, p: P
     const key = if (std.mem.eql(u8, name, "unreachable")) Key.unreachable_ else std.meta.stringToEnum(Key, name) orelse return @import("builtin/special.zig").expand(c, p, name, start, end);
     const target: ids.Buffer = @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));
     var options: Options = .{ .cfg = c.options.cfg, .env = c.options.env, .file = loc.file, .source = loc.source, .offset = if (file.tokens.starts) |s| s[@backingInt(file.tree.token(at.node))] else null, .read = c.options.read };
-    if (key == .module_path) options.module = try moduleName(c, scope);
+    if (key == .module_path) options.module = try moduleName(c, c.table.enclosingModule(c.scope(scope)));
     switch (key) {
         .compile_error => {
             const last = if (end > start and v.tokens.tags[end - 1] == .comma) end - 1 else end;

@@ -14,6 +14,7 @@ const Input = union(enum) { format: format.Input, assembly: assembly.Input };
 pub const Included = struct { file: Str, source: Str };
 pub const State = struct {
     attributes: @import("attributes.zig").State = .{},
+    lines: std.AutoHashMapUnmanaged(ids.Buffer, []const u32) = .empty,
     files: std.AutoHashMapUnmanaged(ids.Buffer, Included) = .empty,
     diagnostics: @import("special.zig").Diagnostics = .{},
     offsets: std.AutoHashMapUnmanaged(Place, Offset) = .empty,
@@ -99,7 +100,7 @@ pub fn expand(c: *Crate, h: *const Crate, scope: ids.Def, p: Place, key: anytype
     var b: Builder = .{ .c = c, .v = v, .target = target };
     switch (key) {
         .@"asm", .naked_asm, .global_asm => {
-            const x = try assembly.parse(c.a, v, start, end, if (key == .@"asm") .inline_ else if (key == .naked_asm) .naked else .global);
+            const x = try assembly.parseIn(.{ .c = c, .owner = scope }, c.a, v, start, end, if (key == .@"asm") .inline_ else if (key == .naked_asm) .naked else .global);
             try b.input(start, .{ .assembly = x });
             if (key == .global_asm) {
                 if (c.ast(p.buffer).tag(p.node) != .item_macro_call) return error.ExpectedGlobalAssemblyItem;
@@ -158,7 +159,7 @@ fn formatted(c: *Crate, scope: ids.Def, v: tt.View, start: u32, end: u32, newlin
     };
 }
 
-fn delimiter(v: tt.View, start: u32, end: u32) !u32 {
+pub fn delimiter(v: tt.View, start: u32, end: u32) !u32 {
     var i = start;
     while (i < end) : (i += 1) switch (v.tokens.tags[i]) {
         .comma => break,
@@ -201,7 +202,7 @@ fn part(c: *Crate, scope: ids.Def, v: tt.View, start: u32, end: u32, depth: u32,
         return builtin.decode(c.a, v, first);
     }
     var i = first;
-    var root = scope;
+    var root = c.scope(scope);
     const global = tags[i] == .colon_colon;
     if (global) i += 1;
     const context = @backingInt(v.tokens.context(i));
@@ -217,18 +218,32 @@ fn part(c: *Crate, scope: ids.Def, v: tt.View, start: u32, end: u32, depth: u32,
         i += 1;
     }
     if (path.items.len == 0 or last - i < 3 or tags[i] != .bang or v.mate[i + 1] != last - 1) return error.ExpectedFormatLiteral;
+    if (path.items.len == 1 and !global and root == c.scope(scope)) {
+        if (c.textual(scope, path.items[0])) |d| return eager(c, scope, d, v, first, i + 2, last - 1, depth, scalar);
+    }
     const r = c.table.resolve(root, .macros, path.items, global) orelse return error.UnresolvedEagerMacro;
     if (r.unresolved != 0 or r.res != .def) return error.UnresolvedEagerMacro;
-    const d = r.res.def;
-    const key = c.home(d).metadata.items[d.index].builtin orelse return error.NonBuiltinEagerMacro;
+    return eager(c, scope, r.res.def, v, first, i + 2, last - 1, depth, scalar);
+}
+
+fn eager(c: *Crate, scope: ids.Def, d: ids.Def, v: tt.View, first: u32, begin: u32, stop: u32, depth: u32, scalar: bool) anyerror!Str {
+    const key = c.home(d).metadata.items[d.index].builtin orelse {
+        const out = try @import("../collect.zig").declarative(c, d, v, begin, stop);
+        const expanded = try tt.index(c.a, c.symbols, out, v.buffer);
+        return part(c, scope, expanded, 0, @intCast(out.tags.len - 1), depth + 1, scalar);
+    };
     const name = c.text(if (key == .empty) c.row(d).name else key);
-    if (std.mem.eql(u8, name, "stringify")) return builtin.stringify(c.a, v, i + 2, last - 1);
-    if (std.mem.eql(u8, name, "concat")) return join(c, scope, v, i + 2, last - 1, depth + 1);
+    if (std.mem.eql(u8, name, "stringify")) return builtin.stringify(c.a, v, begin, stop);
+    if (std.mem.eql(u8, name, "concat")) return join(c, scope, v, begin, stop, depth + 1);
     if (std.mem.eql(u8, name, "env")) {
-        const key_text = try part(c, scope, v, i + 2, last - 1, depth + 1, false);
+        const key_text = try part(c, scope, v, begin, stop, depth + 1, false);
         for (c.options.env) |entry| if (std.mem.eql(u8, key_text, entry.key)) return entry.value;
         return error.UndefinedEnvironmentVariable;
     }
+    if (begin != stop) return error.UnsupportedEagerMacro;
+    if (std.mem.eql(u8, name, "module_path")) return builtin.moduleName(c, c.table.enclosingModule(c.scope(scope)));
+    if (std.mem.eql(u8, name, "file") or (scalar and (std.mem.eql(u8, name, "line") or std.mem.eql(u8, name, "column"))))
+        return location(c, v.buffer, first, name);
     return error.UnsupportedEagerMacro;
 }
 
@@ -334,4 +349,38 @@ test "rust.builtin nested offset fields and pattern types" {
     var it = c.builtins.offsets.valueIterator();
     const value = it.next() orelse return error.MissingOffset;
     try std.testing.expectEqualSlices(ids.Symbol, &.{ try c.intern("0"), try c.intern("1") }, value.fields);
+}
+
+pub fn location(c: *Crate, buf: ids.Buffer, at: u32, name: Str) !Str {
+    var b = buf;
+    var tok = at;
+    while (!c.builtins.files.contains(b) and c.sources()[@backingInt(b)].from == .call) {
+        const site = c.sources()[@backingInt(b)].from.call;
+        b = site.buffer;
+        tok = @backingInt(c.ast(b).token(site.node));
+    }
+    const file = c.sources()[@backingInt(b)];
+    const loc = c.builtins.files.get(b) orelse Included{ .file = file.from.file, .source = c.data.items[@backingInt(b)].src };
+    if (std.mem.eql(u8, name, "file")) return loc.file;
+    const starts = file.tokens.starts orelse return error.MissingLocation;
+    if (tok >= starts.len or starts[tok] > loc.source.len) return error.InvalidOffset;
+    const byte_pos = starts[tok];
+    const lines = try c.builtins.lines.getOrPut(c.a, b);
+    if (!lines.found_existing) {
+        var list: std.ArrayList(u32) = .empty;
+        try list.append(c.a, 0);
+        for (loc.source, 0..) |ch, i| if (ch == '\n') {
+            try list.append(c.a, @intCast(i + 1));
+        };
+        lines.value_ptr.* = list.items;
+    }
+    const indices = lines.value_ptr.*;
+    var lo: usize = 0;
+    var hi = indices.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (indices[mid] <= byte_pos) lo = mid + 1 else hi = mid;
+    }
+    const n = if (std.mem.eql(u8, name, "line")) lo else 1 + try std.unicode.utf8CountCodepoints(loc.source[indices[lo - 1]..byte_pos]);
+    return std.fmt.allocPrint(c.a, "{d}", .{n});
 }

@@ -181,9 +181,14 @@ test "rust.builtin lower consumes captures, repeated formatting, split assembly 
             \\struct Record(u32);
             \\impl Record {fn new_lower_hex<T:Show>(x:&T){}}
             \\fn target(){}
+            \\macro_rules! template { () => {"{0:e} {1} {2}"} }
+            \\#[rustc_builtin_macro(file)] pub macro source($t:tt){}
+            \\#[rustc_builtin_macro(line)] pub macro row($t:tt){}
+            \\#[rustc_builtin_macro(concat)] pub macro combine($t:tt){}
+            \\const TEXT:&str=combine!(source!(),":",row!());
             \\pub fn sample(mut v:u32){
             \\ let _=render!("{0} {v:?} {0}",v);
-            \\ let _=machine!("{0:e} {1} {2}",inlateout(reg) v => v, sym target, const 7);
+            \\ let _=machine!(template!(),inlateout(reg) v => v, sym target, const 7);
             \\ let _=builtin # offset_of(Record,0);
             \\}
             ;

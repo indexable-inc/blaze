@@ -375,9 +375,15 @@ fn invoke(c: *Crate, d: Def, p: Place, args: tree.Range, scope: Def) !@import(".
     if (m.builtin) |key| {
         const builtin = @import("builtin.zig");
         const name = c.text(if (key == .empty) r.name else key);
-        return builtin.expand(c, h, c.table.enclosingModule(c.scope(scope)), name, p, raw_first, raw_last);
+        return builtin.expand(c, h, scope, name, p, raw_first, raw_last);
     }
-    const normalized = try @import("tt.zig").macroInput(c.a, c.view(p.buffer), raw_first, raw_last);
+    return declarative(c, d, c.view(p.buffer), raw_first, raw_last);
+}
+
+pub fn declarative(c: *Crate, d: Def, source: tt.View, raw_first: u32, raw_last: u32) !@import("../syntax/tokens.zig").Tokens {
+    const h = c.home(d);
+    const r = c.row(d);
+    const normalized = try tt.macroInput(c.a, source, raw_first, raw_last);
     const input = normalized.view;
     const first = normalized.start;
     const last = normalized.end;

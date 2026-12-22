@@ -59,7 +59,9 @@ pub const Input = struct {
     }
 };
 
+const Context = struct { c: *@import("../crate.zig").Crate, owner: ids.Def };
 const Parser = struct {
+    context: ?Context,
     a: A,
     v: tt.View,
     i: u32,
@@ -96,6 +98,15 @@ const Parser = struct {
         if (t != .str_lit and t != .raw_str_lit) return error.ExpectedAsmString;
         defer p.i += 1;
         return lexer.unescapeStringLit(p.a, p.v.word(p.i), @fromBackingInt(@backingInt(t)));
+    }
+
+    fn templatePart(p: *Parser) ![]const u8 {
+        if (p.tag() == .str_lit or p.tag() == .raw_str_lit) return p.string();
+        const ctx = p.context orelse return error.ExpectedAsmString;
+        const input = @import("input.zig");
+        const stop = try input.delimiter(p.v, p.i, p.end);
+        defer p.i = stop;
+        return input.message(ctx.c, ctx.owner, p.v, p.i, stop);
     }
 
     fn expression(p: *Parser, mode: Mode) !Range {
@@ -260,10 +271,14 @@ const Parser = struct {
 };
 
 pub fn parse(a: A, v: tt.View, start: u32, end: u32, kind: Kind) !Input {
+    return parseIn(null, a, v, start, end, kind);
+}
+
+pub fn parseIn(ctx: ?Context, a: A, v: tt.View, start: u32, end: u32, kind: Kind) !Input {
     if (start >= end or end >= v.tokens.tags.len) return error.ExpectedAsmString;
-    var p: Parser = .{ .a = a, .v = v, .i = start, .end = end, .kind = kind };
+    var p: Parser = .{ .context = ctx, .a = a, .v = v, .i = start, .end = end, .kind = kind };
     var src: std.ArrayList(u8) = .empty;
-    try src.appendSlice(a, try p.string());
+    try src.appendSlice(a, try p.templatePart());
     var grouped = false;
     while (p.i < end) {
         if (!p.eat(.comma)) return error.ExpectedAsmComma;
@@ -273,9 +288,9 @@ pub fn parse(a: A, v: tt.View, start: u32, end: u32, kind: Kind) !Input {
             try p.group(p.word("clobber_abi"));
         } else if (grouped) {
             return error.OperandAfterAsmOptions;
-        } else if (p.ops.items.len == 0 and (p.tag() == .str_lit or p.tag() == .raw_str_lit)) {
+        } else if (p.ops.items.len == 0 and (p.tag() == .str_lit or p.tag() == .raw_str_lit or p.tag() == .open_none or p.tag() == .colon_colon or (p.i + 1 < end and (v.tokens.tags[p.i + 1] == .bang or v.tokens.tags[p.i + 1] == .colon_colon)))) {
             try src.append(a, '\n');
-            try src.appendSlice(a, try p.string());
+            try src.appendSlice(a, try p.templatePart());
         } else try p.operand();
     }
     try p.validate();
