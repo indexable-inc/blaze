@@ -252,6 +252,10 @@ fn compare(ts: ty.Types, source: []const u8, division: bool) !void {
 }
 
 pub fn runCases(ts: ty.Types, body: *const g.Body, division: bool) !void {
+    return runSome(ts, body, division, 2048);
+}
+/// Every pair of edge values, then `count` random pairs.
+pub fn runSome(ts: ty.Types, body: *const g.Body, division: bool, count: usize) !void {
     var module: ssa.Module = .{};
     defer module.deinit(t.allocator);
     try module.functions.ensureUnusedCapacity(t.allocator, 1);
@@ -270,7 +274,7 @@ pub fn runCases(ts: ty.Types, body: *const g.Body, division: bool) !void {
     const high = @as(u64, 1) << @intCast(width - 1);
     const edges = [_]u64{ 0, 1, 2, 63, 64, 65, high, high - 1, mask };
     const boundary = edges.len * edges.len;
-    for (0..boundary + 2048) |i| {
+    for (0..boundary + count) |i| {
         defer _ = scratch.reset(.retain_capacity);
         const x = if (i < boundary) edges[i / edges.len] else rng.int(u64);
         var y = if (i < boundary) edges[i % edges.len] else rng.int(u64);

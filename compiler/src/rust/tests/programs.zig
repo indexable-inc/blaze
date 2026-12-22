@@ -27,6 +27,8 @@ pub const Rows = struct {
 
 /// Add the coordinator's reduced program as a call to expectSource. Supply
 /// an f() -> i32 and any additional declarations its body needs.
+/// The lang items that `expectSource` declares.
+pub const items = mono.fixture[0..std.mem.indexOf(u8, mono.fixture, "fn leaf").?];
 pub fn expectSource(source: []const u8, expected: i32) !void {
     return expectSourceIn(.rust2024, source, expected);
 }
@@ -36,7 +38,7 @@ pub fn expectProgram(prefix: []const u8, source: []const u8, expected: i32) !voi
     return expectProgramIn(.rust2024, prefix, source, expected);
 }
 pub fn expectSourceIn(edition: @import("../ids.zig").Edition, source: []const u8, expected: i32) !void {
-    return expectProgramIn(edition, mono.fixture[0..comptime std.mem.indexOf(u8, mono.fixture, "fn leaf").?], source, expected);
+    return expectProgramIn(edition, items, source, expected);
 }
 fn expectProgramIn(edition: @import("../ids.zig").Edition, prefix: []const u8, source: []const u8, expected: i32) !void {
     const entry = "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32{ f() }";

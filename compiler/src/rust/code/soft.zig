@@ -6,6 +6,7 @@ const g = @import("../flow/graph.zig");
 const ty = @import("../types/ty.zig");
 const lower = @import("lower.zig");
 const floats = @import("floats.zig");
+const limbs = @import("wide.zig");
 const values = @import("values.zig");
 const abi = @import("abi.zig");
 const calls = @import("calls.zig");
@@ -179,8 +180,7 @@ fn toInteger(wide: bool, signed: bool) Routine {
 const Shape = struct { wide: bool, int: lower.Integer };
 fn integer(ts: ty.Types, t: T) !Shape {
     if (t == T.bool or t == T.prim(.char)) return error.InvalidCastTarget;
-    if (lower.wideInteger(ts, t)) return .{ .wide = true, .int = .{ .bits = 64, .signed = t == T.prim(.i128) } };
-    return .{ .wide = false, .int = try .of(ts, t) };
+    return .{ .wide = lower.wideInteger(ts, t), .int = try .any(ts, t) };
 }
 
 /// Every routine that `assign` calls for a binary operation or cast of `source`.
@@ -331,6 +331,6 @@ fn toInt(c: *lower.Context, v: Value, from: Format, dest: T) !Value {
     const inf = try b.constU64(0x7fff << 48);
     const zero = try b.constU64(0);
     const nan = try b.bitOr(try b.cmp(.cmp_ult, inf, top), try b.bitAnd(try b.cmp(.cmp_eq, inf, top), try b.cmp(.cmp_ne, v.pair.lo, zero)));
-    if (shape.wide) return .{ .pair = .{ .lo = try b.select(.u64, nan, zero, whole.pair.lo), .hi = try b.select(.u64, nan, zero, whole.pair.hi) } };
+    if (shape.wide) return .{ .pair = try limbs.clamp(b, shape.int, .{ .lo = try b.select(.u64, nan, zero, whole.pair.lo), .hi = try b.select(.u64, nan, zero, whole.pair.hi) }) };
     return .{ .word = try b.select(.u64, nan, zero, try floats.clamp(b, shape.int, whole.word)) };
 }

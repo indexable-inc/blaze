@@ -320,7 +320,7 @@ pub fn operand(c: *lower.Context, k: g.Constant) !ssa.ValueId {
     const v = try bits(c.ts, c.pool, k);
     if (floats.kind(k.ty)) |f| return c.b.reinterpret(try c.b.constU64(@truncate(v)), f);
     const int = try lower.Integer.of(c.ts, k.ty);
-    return c.b.constU64(@as(u64, @truncate(v)) & int.mask());
+    return c.b.constU64(int.word(@truncate(v)));
 }
 
 pub fn literalSlice(c: *lower.Context, k: g.Constant) !@import("wide.zig").Pair {

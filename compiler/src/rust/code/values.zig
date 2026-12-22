@@ -205,7 +205,7 @@ pub fn aggregate(c: *C, dest: places.Slot, ops: []const g.Operand, fields: []con
 pub fn layoutOf(ts: ty.Types, table: ?*const records.Table, t: ty.Ty) !layout.Layout {
     if (empty(t)) return .{};
     return switch (ts.get(ts.bare(t))) {
-        .prim => |p| layout.primitive(p),
+        .prim, .arbitrary_int => layout.widths.scalar(ts, t),
         .fn_def => .{},
         .array => arrays.shape(ts, table, t),
         .adt, .closure => (try records.lookup(table, t)).info,

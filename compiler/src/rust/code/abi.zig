@@ -243,7 +243,7 @@ pub const Cursor = struct {
             if (words_only) cur.bytes = std.mem.alignForward(u32, cur.bytes, 8);
             return .{ .stack = slot };
         }
-        const size: u8 = if (floats.kind(t)) |f| f.byteWidth() else if (places.pointer(ts, t)) 8 else @max(1, (try Integer.of(ts, t)).bits / 8);
+        const size: u8 = if (floats.kind(t)) |f| f.byteWidth() else if (places.pointer(ts, t)) 8 else (try Integer.of(ts, t)).bytes();
         return .{ .stack = try cur.push(size, size) };
     }
 };
