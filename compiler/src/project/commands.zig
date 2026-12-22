@@ -649,6 +649,9 @@ test "rust.check a program that uses std runs" {
         \\use std::{cell::RefCell, collections::HashMap, sync::mpsc, thread};
         \\struct Last(mpsc::Sender<String>);
         \\impl Drop for Last { fn drop(&mut self) { let _ = self.0.send("dropped with its thread".to_string()); } }
+        \\struct Loud(&'static str);
+        \\impl Drop for Loud { fn drop(&mut self) { println!("drop {}", self.0); } }
+        \\fn deep(n: usize, at: &[usize]) -> usize { let _l = Loud("deep"); if n == 0 { at[at.len()] } else { deep(n - 1, at) + 1 } }
         \\thread_local! { static LAST: RefCell<Option<Last>> = const { RefCell::new(None) }; }
         \\fn main() {
         \\    println!("hello {}", std::env::args().skip(1).collect::<Vec<_>>().join("+"));
@@ -661,6 +664,12 @@ test "rust.check a program that uses std runs" {
         \\    });
         \\    println!("{:?} {}", named.unwrap().join().unwrap(), receive.recv().unwrap());
         \\    println!("{:?}", std::fs::read("/no/such/file").map_err(|e| e.kind()));
+        \\    std::panic::set_hook(Box::new(|p| println!("panic at line {}", p.location().unwrap().line())));
+        \\    println!("{}", std::panic::catch_unwind(|| deep(2, &[7])).is_err());
+        \\    let e = thread::spawn(|| { let _l = Loud("thread"); panic!("told {}", std::env::args().count()) }).join().unwrap_err();
+        \\    println!("{:?}", e.downcast_ref::<String>());
+        \\    let again = std::panic::catch_unwind(|| { let _l = Loud("outer"); let e = std::panic::catch_unwind(|| panic!("in")).unwrap_err(); std::panic::resume_unwind(e) });
+        \\    println!("{:?}", again.unwrap_err().downcast_ref::<&str>());
         \\    std::process::exit(37);
         \\}
     });
@@ -677,7 +686,10 @@ test "rust.check a program that uses std runs" {
     @import("../rust/flow/drops/audit.zig").allow(.states);
     const got = try std.process.run(a, t.io, .{ .argv = &.{ file, "one", "two" } });
     try t.expectEqualStrings("", got.stderr);
-    try t.expectEqualStrings("hello one+two\n328350 1.41\nSome(6) dropped with its thread\nErr(NotFound)\n", got.stdout);
+    try t.expectEqualStrings("hello one+two\n328350 1.41\nSome(6) dropped with its thread\nErr(NotFound)\n" ++
+        "panic at line 6\ndrop deep\ndrop deep\ndrop deep\ntrue\n" ++
+        "panic at line 21\ndrop thread\nSome(\"told 3\")\n" ++
+        "panic at line 23\ndrop outer\nSome(\"in\")\n", got.stdout);
     try @import("../fast/exits.zig").expect(a, file, &.{ "one", "two" }, got.term, 37);
 }
 
