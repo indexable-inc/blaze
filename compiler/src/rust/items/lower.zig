@@ -137,6 +137,7 @@ pub fn lower(q: anytype, d: Def, c: *Context, n: Index) Error!ty.Ty {
         .ty_ptr => |x| return q.types.make(.{ .ptr = .{ .ty = try lower(q, d, c, x.ty), .mutability = if (x.mutability == .mut) .mut else .not } }),
         .ty_slice => |x| return q.types.make(.{ .slice = .{ .elem = try lower(q, d, c, x.elem) } }),
         .ty_array => |x| return q.types.make(.{ .array = .{ .elem = try lower(q, d, c, x.elem), .len = try constant(q, d, c, x.len, .usize) } }),
+        .ty_union => |x| return @import("../ext/types/unions.zig").lower(q, d, c, x.elems),
         .ty_tuple => |x| {
             if (x.elems.len == 0) return .unit;
             var buf: [12]ty.Arg = undefined;

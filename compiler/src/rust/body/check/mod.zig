@@ -242,6 +242,8 @@ pub fn Context(comptime Q: type) type {
                     };
                     return err;
                 };
+                if (column == 0 and c.ts.tag(v.*) == .arbitrary_int)
+                    try @import("../../ext/types/integers.zig").checkLiteral(c, @fromBackingInt(@as(u32, @intCast(i))), v.*);
             };
             for (c.changes.items) |*ch| ch.adjustment.target = try c.finish(ch.adjustment.target);
             for (c.pat_derefs) |ds| for (@constCast(ds)) |*v| {

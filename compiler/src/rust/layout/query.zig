@@ -82,7 +82,7 @@ pub fn Cache(comptime Q: type) type {
                 },
                 .coroutine => return error.GapCoroutineState,
                 .alias => return error.GapUnnormalizedAlias,
-                .arbitrary_int => return error.GapArbitraryIntegerLayout,
+                .arbitrary_int => |v| return @import("../ext/types/widths.zig").integer(v.value.bits, v.value.signed),
                 .pattern => return error.GapPatternNiche,
                 .param, .placeholder, .infer => return error.GapNonMonomorphicLayout,
                 .err => return error.Reported,
@@ -295,4 +295,8 @@ test "rust.layout generic substitution, recursive pointers and rejected cycles" 
     try t.expectError(error.GapForeignSize, cache.get(foreign_ty));
     try t.expectEqual(8, (try cache.get(address)).size);
     try t.expectError(error.GapNonMonomorphicLayout, cache.get(param));
+}
+
+test {
+    _ = @import("../ext/types/widths.zig");
 }

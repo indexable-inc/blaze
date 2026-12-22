@@ -10,12 +10,12 @@ applicable stages work and link the exact Zig test name to its file.
 | Feature | Written form | State | Test |
 |---|---|---|---|
 | Edition | `edition = "blaze-2026.11"` | done | [rust.ext_types edition](types/edition.zig) |
-| Error unions | `A \| B` | syntax, names | [rust.ext_types union boundaries](../syntax/types.zig) |
-| Union widening | `f()?` | pending | — |
+| Error unions | `A \| B` | syntax, names, items, body | [rust.ext_types canonical sets and injection paths](types/unions.zig) |
+| Union widening | `f()?`, coercion | body, flow | [rust.ext_types canonical sets and injection paths](types/unions.zig) |
 | Member match and remainder | `match e { A { .. } => a, rest => b }` | pending | — |
 | Pattern types | `T is 1..=3` | syntax, names, items (ranges) | [rust.items range pattern endpoints and alternatives](../items/lower.zig) |
 | Variant refinement | `T is T::A` | pending | — |
-| Arbitrary integers | `u1` through `u128` | names, items with `#![blaze::arbitrary_ints]` | [rust.session plans host macros, skips unrelated targets and shares item queries](../session.zig) |
+| Arbitrary integers | `u1` through `u128`, `5u3`, in every edition | names, items, body, layout; code refuses them | [rust.ext_types integer literals and shadowing](types/integers.zig) |
 | Packed bits | `#[blaze::bits]` | pending | — |
 | Capability parameters | `fn f() using a: A {}` | pending | — |
 | Capability bindings | `with a = value { f() }` | pending | — |

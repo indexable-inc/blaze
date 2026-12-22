@@ -235,6 +235,8 @@ pub const Parser = struct {
 
 test {
     _ = @import("printer.zig");
+    _ = @import("types.zig");
+    _ = @import("../ext/types/edition.zig");
 }
 
 test "rust.syntax lazy ranges reparse independently and enforce statement boundaries" {

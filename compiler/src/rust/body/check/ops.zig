@@ -161,6 +161,20 @@ pub fn coerce(c: anytype, e: E, from: T, to: T) anyerror!T {
             return c.table.shallow(right);
         }
     }
+    if (y == .adt and c.q.lang(.error_union) == y.adt.def) {
+        if (c.ts.flags(a).has_infer or c.ts.flags(a).has_param) return error.UnresolvedUnionSource;
+        if (try @import("../../ext/types/unions.zig").injection(c.ts, y.adt.def, b, a) == null)
+            return c.fault(e, .mismatched_types, a, b);
+        const widen = c.q.lang(.error_union_widen) orelse return error.MissingUnionWiden;
+        const args = try c.ts.list(&.{ .of(.ty, a), .of(.ty, b) });
+        const calls = @import("calls.zig");
+        const sig = c.ts.get(try calls.signature(c, widen, args)).sig;
+        const terms = c.ts.items(sig.tys);
+        if (sig.flags.is_unsafe or sig.flags.variadic or terms.len != 2 or terms[0].term() != a or terms[1].term() != b) return error.InvalidUnionWiden;
+        try calls.bounds(c, e, widen, args);
+        try c.adjust(e, .{ .union_widen = widen }, b);
+        return b;
+    }
     if (x == .adt and y == .adt and x.adt.def == y.adt.def) {
         if (c.q.lang(.coerce_unsized)) |tr| {
             const args = try c.ts.list(&.{ .of(.ty, a), .of(.ty, b) });
@@ -203,7 +217,7 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
             .bool => .bool,
             .char => .prim(.char),
             .byte => .prim(.u8),
-            .int => |x| if (x.suffix) |p| .prim(p) else try c.fresh(.int),
+            .int => |x| if (x.width) |w| try c.ts.make(.{ .arbitrary_int = .{ .value = .{ .bits = w.bits, .signed = w.signed } } }) else if (x.suffix) |p| .prim(p) else try c.fresh(.int),
             .float => |x| if (x.suffix) |p| .prim(p) else try c.fresh(.float),
             .str => try reference(c.ts, .prim(.str), .not),
             .byte_str => |s| blk: {
@@ -225,6 +239,7 @@ pub fn infer(c: anytype, e: E, expected: ?T) anyerror!T {
                 .prim => c.fault(e, .not_dereferencable, v, .err),
                 else => operator.unary(c, e, x, v),
             };
+            if (x.op == .neg and c.ts.tag(v) == .arbitrary_int and c.b.exprs[@backingInt(x.value)] == .lit) return v;
             if (c.ts.tag(v) != .prim and c.ts.tag(v) != .infer) return operator.unary(c, e, x, v);
             return v;
         },
@@ -530,6 +545,12 @@ pub fn validate(c: anytype) !void {
                 if (x.op == .deref) continue;
                 const a = c.expr_ty[@backingInt(x.value)];
                 const k = class(c.ts, a);
+                if (k == .other and c.ts.tag(a) == .arbitrary_int) {
+                    const operand = c.b.exprs[@backingInt(x.value)];
+                    // Its range was checked with the sign, which core's `Neg` could not do.
+                    if (x.op == .neg and operand == .lit) continue;
+                    return error.GapLateIntegerOperator;
+                }
                 if (k == .other) return error.OverloadedUnary;
                 if (x.op == .neg and (k == .signed or k == .float)) continue;
                 if (x.op == .not and (integer(k) or k == .bool)) continue;

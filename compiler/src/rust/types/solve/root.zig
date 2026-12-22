@@ -295,6 +295,15 @@ pub fn Solver(comptime Q: type) type {
             const trait_args = if (n == items.len) args else try ts.list(items[0..n]);
             const neg = kind == .is_trait and kind.is_trait.polarity == .negative;
             const constness = if (kind == .is_trait) kind.is_trait.constness else .not;
+            if (s.q.langOf(tr) == .error_union_from) {
+                if (items.len != 2 or items[1].sort != .ty) return error.InvalidUnionFrom;
+                const flags = ts.flags(args);
+                if (flags.has_infer or flags.has_param or flags.has_placeholder) return ambiguous;
+                const def = s.q.lang(.error_union) orelse return error.MissingErrorUnion;
+                const path = try @import("../../ext/types/unions.zig").injection(ts, def, t, items[1].term());
+                if (kind == .is_trait) return if ((path != null) != neg) yes else no(g);
+                return if (try eq(s.table, kind.is_projection.term.term(), path orelse return no(g))) yes else no(g);
+            }
             if (s.q.kind(tr) == .trait_alias) {
                 if (neg or kind != .is_trait or constness != .not) return error.UnsupportedTraitAliasGoal;
                 return (try s.conditions(tr, trait_args, constness)).result;

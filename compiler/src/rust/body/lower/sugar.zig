@@ -186,6 +186,7 @@ pub fn literal(a: A, symbols: *Symbols, src: *const defs.Source, tok: t.Token) E
                 }
             }
             if (tag == .float_lit or (suffix != null and @tagName(suffix.?)[0] == 'f')) return .{ .float = .{ .text = if (end == raw.len) sym else try symbols.intern(raw[0..end]), .suffix = suffix } };
+            const width = if (suffix == null) @import("../../ext/types/integers.zig").suffix(raw, &end) else null;
             var value: u128 = 0;
             var any = false;
             for (raw[if (base == 10) @as(usize, 0) else 2..end]) |ch| {
@@ -196,7 +197,7 @@ pub fn literal(a: A, symbols: *Symbols, src: *const defs.Source, tok: t.Token) E
                 any = true;
             }
             if (!any) return error.InvalidLiteral;
-            return .{ .int = .{ .value = value, .suffix = suffix } };
+            return .{ .int = .{ .value = value, .suffix = suffix, .width = width } };
         },
         .str_lit, .raw_str_lit, .byte_str_lit, .raw_byte_str_lit, .c_str_lit, .raw_c_str_lit => {
             const bytes = try lexer.unescapeStringLit(a, raw, @fromBackingInt(@backingInt(tag)));

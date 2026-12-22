@@ -8,6 +8,7 @@ const Def = ids.Def;
 /// Applied to an expression in order, after it is evaluated.
 pub const Adjust = struct { kind: Kind, target: ty.Ty };
 pub const Kind = union(enum) {
+    union_widen: Def,
     never_to_any,
     /// `*`; with `via` through `Deref` or `DerefMut`.
     deref: ?ty.Mutability,
@@ -113,6 +114,7 @@ pub const Code = enum(u16) {
     expected_sequence = 529,
     thin_to_wide = 607,
     invalid_operand = 369,
+    integer_out_of_range = 10001,
     invalid_place = 70,
     needs_unsafe = 133,
     not_const = 15,
