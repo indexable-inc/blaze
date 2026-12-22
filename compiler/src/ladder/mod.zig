@@ -274,7 +274,7 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
         if (score or roots.items.len != 3) return error.ExpectedBlazeLedgerAndOutput;
         return @import("commands.zig").run(a, io, roots.items[0], roots.items[1], roots.items[2], try @import("../project/files.zig").corpus(a), ranks orelse .{ .last = 30 }, w);
     }
-    if (ranks != null and ((!score and opts.rung != .tests) or all)) return error.RanksRequireScore;
+    if (ranks != null and ((!score and !ready and !build_scripts and opts.rung != .tests) or all)) return error.RanksRequireScore;
     // A ledger that is named after ranks says that it has all of them.
     if (crates != null and (!score or output == null)) return error.CratesRequireScoreAndLedger;
     if ((limit != null or (since != null and opts.rung != .tests)) and !score) return error.PartialRequiresScore;
@@ -309,11 +309,11 @@ pub fn command(a: Allocator, io: Io, args: []const []const u8, w: *Io.Writer) !u
     if (systems != null and !build_scripts) return error.SystemsRequireScripts;
     if (ready) {
         if (roots.items.len != 1) return error.ExpectedOneCorpus;
-        return @import("scripts.zig").finished(a, io, roots.items[0], if (all) 5000 else 300, opts.target, if (opts.jobs == 0) 4 else opts.jobs, w);
+        return @import("scripts.zig").finished(a, io, roots.items[0], ranks orelse .{ .last = if (all) 5000 else 300 }, opts.target, if (opts.jobs == 0) 4 else opts.jobs, w);
     }
     if (build_scripts) {
         if (roots.items.len != 1) return error.ExpectedOneCorpus;
-        return @import("scripts.zig").run(a, io, roots.items[0], if (all) 5000 else 300, programs, opts.top, opts.target, systems, if (opts.jobs == 0) @import("scripts.zig").usual_lanes else opts.jobs, w);
+        return @import("scripts.zig").run(a, io, roots.items[0], ranks orelse .{ .last = if (all) 5000 else 300 }, programs, opts.top, opts.target, systems, if (opts.jobs == 0) @import("scripts.zig").usual_lanes else opts.jobs, w);
     }
     if (programs != .all) return error.NoMacrosRequiresScripts;
     if (all) return error.AllRequiresScore;
