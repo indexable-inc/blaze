@@ -325,6 +325,8 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
     for (x.params, 0..) |p, i| {
         const said: ?Said = if (p.ty.unwrap()) |node| try annotation(c, node, .{ .pat = p.pat }) else null;
         const v = if (said) |w| w.value else if (expected.len != 0) expected[i].term() else try c.fresh(.general);
+        // `|m: HashMap<_, _>|` leaves the holes to the bound. A failure is reported where the closure is passed.
+        if (said != null and expected.len != 0) _ = try eq(&c.table, v, expected[i].term());
         args[i] = .of(.ty, v);
         quantified[i] = if (said) |w| .of(.ty, try fold.eraseFree(c.ts, try elided.visit(try fold.open(c.ts, w.raw, try c.ts.list(around))))) else args[i];
         raw[i] = .of(.ty, if (said) |w| w.raw else v);
@@ -339,7 +341,7 @@ pub fn infer(c: anytype, e: E, x: *const h.Closure, hint: ?T) anyerror!T {
         try c.closure_results.append(c.a, node);
         const said = c.ty_nodes[@backingInt(node)];
         // `fold(0, |n, c| -> usize { n.f() })`: the bound's result is also the type of an input. A failure is reported where the closure is passed.
-        if (expected.len != 0) _ = try @import("../../types/relate.zig").eq(&c.table, said, expected[x.params.len].term());
+        if (expected.len != 0) _ = try eq(&c.table, said, expected[x.params.len].term());
         break :blk said;
     } else if (expected.len != 0) expected[x.params.len].term() else try c.fresh(.general);
     const saved_frame = c.suspension;

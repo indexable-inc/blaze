@@ -1372,6 +1372,23 @@ test "rust.body a variable bound to a type with a constant expression meets the 
     try t.end();
 }
 
+test "rust.body a cast to a pointer whose pointee is open waits for the uses" {
+    var t: Table = .{ .after = "#[lang=\"sized\"] trait Z{} #[lang=\"unsize\"] trait Us<T:?Z>{} #[lang=\"coerce_unsized\"] trait Cu<T>{} #[lang=\"receiver\"] trait Rc{} struct B<T:?Z>(*const T); impl<T:?Z+Us<U>,U:?Z> Cu<B<U>> for B<T>{} impl<'a,'b:'a,T:?Z+Us<U>,U:?Z> Cu<&'a U> for &'b T{} fn b<T>(t:T)->B<T>{loop{}} struct W<T>(T); trait Tr{} impl Tr for u8{} fn no(x:B<bool>){} " };
+    t.row("fn f()->W<B<dyn Tr>>{let w=W(b(1u8) as B<_>); w}", null);
+    t.row("fn f(x:&u8)->W<&dyn Tr>{let w=W(x as &_); w}", null);
+    t.row("fn f(){no(b(true) as B<_>)}", null);
+    t.row("fn f(){no(b(1u8) as B<_>)}", .unsatisfied_bound);
+    try t.end();
+}
+
+test "rust.body what a closure writes with holes takes them from the bound" {
+    var t: Table = .{ .after = "#[lang=\"sized\"] trait Z{} #[lang=\"tuple_trait\"] trait Tu{} #[lang=\"fn_once\"] trait Fo<A:Tu>{#[lang=\"fn_once_output\"] type Output;} struct W<T>(T); fn s(x:&str)->u8{0} fn c<T,R,F:Fo<(T,),Output=R>>(t:T,f:F)->R{loop{}} " };
+    t.row("fn f(x:W<&&str>)->u8{c(x,|w:W<_>|s(w.0))}", null);
+    t.row("fn f(x:(u8,W<&&str>))->u8{c(x,|(_,w):(_,W<_>)|s(w.0))}", null);
+    t.row("fn f(x:W<u8>)->u8{c(x,|w:W<_>|s(w.0))}", .mismatched_types);
+    try t.end();
+}
+
 test "rust.types a higher-ranked bound's alias keeps the binder's lifetime in its value" {
     const P = "#[lang=\"sized\"] trait Z{} trait B{type V<'a>;type P;} impl B for u8{type V<'a>=&'a u8;type P=u16;} trait No<T>{} fn need<F:for<'a> No<&'a u8>>(f:F){} fn both<F:for<'a,'b> No<&'b &'a u8>>(f:F){} fn one<F:No<&'static u8>>(f:F){} fn plain<F:for<'a> No<&'a u16>>(f:F){} ";
     var t: Table = .{ .after = P };
