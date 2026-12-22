@@ -329,3 +329,29 @@ pub fn hasFeature(q: anytype, root: Def, name: []const u8) bool {
     }
     return false;
 }
+
+pub const FeatureSet = std.StringArrayHashMapUnmanaged(void);
+
+/// The names in `#![feature(..)]` on a crate root.
+pub fn enabledFeatures(q: anytype, a: std.mem.Allocator, root: Def, out: *FeatureSet) !void {
+    for (q.attrs(root)) |p| {
+        var attr = Attribute.get(q, root, p) orelse continue;
+        if (!attr.is("feature") or !attr.eat(.l_paren)) continue;
+        while (!attr.eat(.r_paren)) {
+            try out.put(a, attr.word(q) orelse break, {});
+            _ = attr.eat(.comma);
+        }
+    }
+}
+
+/// Removes every name that a stability attribute of `d` declares.
+pub fn declaredFeatures(q: anytype, d: Def, missing: *FeatureSet) void {
+    for (q.attrs(d)) |p| {
+        var attr = Attribute.get(q, d, p) orelse continue;
+        if (attr.is("cfg") or attr.is("cfg_attr")) continue;
+        while (attr.word(q)) |word| {
+            if (!std.mem.eql(u8, word, "feature") or !attr.eat(.eq)) continue;
+            _ = missing.swapRemove(std.mem.trim(u8, attr.word(q) orelse continue, "\""));
+        }
+    }
+}
