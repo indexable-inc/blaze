@@ -299,6 +299,8 @@ test "ladder edits cut whole items" {
     try t.expectEqualStrings("    pub fn f() -> [u8; 2] {\n        g();\n    }\n", text[from..itemEnd(text, from)]);
     try t.expectEqualStrings("impl X for Y {}\n", text[itemFrom(text, from + 1).?..]);
     var prng: std.Random.DefaultPrng = .init(1);
-    for (0..200) |i| if (try edited(t.allocator, prng.random(), @fromBackingInt(@as(u3, @intCast(i % 7))), text)) |new| t.allocator.free(new);
-    try t.expectEqual(null, try edited(t.allocator, prng.random(), .word, ""));
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    for (0..200) |i| _ = try edited(arena.allocator(), prng.random(), @fromBackingInt(@as(u3, @intCast(i % 7))), text);
+    try t.expectEqual(null, try edited(arena.allocator(), prng.random(), .word, ""));
 }

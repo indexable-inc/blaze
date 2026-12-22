@@ -320,7 +320,7 @@ pub const Queue = struct {
         self.out.step = step;
         self.out.constant = at;
         if (self.evaluating.count() == 0) if (self.arena) |arena| {
-            _ = arena.reset(.{ .retain_with_limit = 1 << 20 });
+            _ = arena.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
         };
         if (answer != .cycle) try self.answers.put(self.a, key, answer);
         return answer;
@@ -346,7 +346,7 @@ pub const Queue = struct {
 
         fn tracked(context: *anyopaque, d: Def) anyerror!bool {
             const p: *Program = @ptrCast(@alignCast(context));
-            return adapters.tracked(p.queue.q, d);
+            return p.queue.dispatch.tracks(p.queue, d);
         }
         fn located(context: *anyopaque, site: code.constants.Site) anyerror!code.constants.ImageId {
             const p: *Program = @ptrCast(@alignCast(context));
@@ -448,10 +448,10 @@ pub const Queue = struct {
         if (self.asks) |asks| try asks.add(.{ .static = d });
         const held = self.mute();
         defer self.asks = held;
-        const thread = has(self.q, d, "thread_local");
+        const thread = has(self.q, d, .thread_local);
         if (thread and self.program != null) return error.ThreadLocalInConstant;
         const linkage = adapters.linkage(self.q, d);
-        if (linkage != .extern_weak and has(self.q, d, "linkage")) return error.GapLinkage;
+        if (linkage != .extern_weak and has(self.q, d, .linkage)) return error.GapLinkage;
         const node = self.q.node(d);
         if (node != .item_static) return error.GapBodyOrigin;
         const mutable = node.item_static.flags.is_mut;
@@ -459,7 +459,7 @@ pub const Queue = struct {
         if (self.pool.statics.contains(d) or self.pool.threads.contains(d)) return;
         if (node.item_static.value == .none) {
             const owner = self.q.parent(d) orelse return error.GapExternalSymbol;
-            if (thread or self.q.kind(owner) != .foreign_mod or has(self.q, d, "link_ordinal")) return error.GapForeignStatic;
+            if (thread or self.q.kind(owner) != .foreign_mod or has(self.q, d, .link_ordinal)) return error.GapForeignStatic;
             errdefer self.outside = true;
             if (linkage == .extern_weak) return self.weakStatic(d, owner, depth);
             if (try Sections.bound(self, d.crate, adapters.symbolName(self.q, d))) |home| return self.pool.boundary(d, home);
@@ -660,7 +660,7 @@ pub const Queue = struct {
         const q = self.q;
         if (q.kind(f.def) != .fn_ and q.kind(f.def) != .assoc_fn) return error.GapCallableShim;
         if (q.node(f.def) != .item_fn) return error.GapBodyOrigin;
-        switch (adapters.linkage(q, f.def)) {
+        switch ((try self.dispatch.marksOf(self, f.def)).linkage) {
             .external => {},
             // A weak declaration is null where nothing defines it, which a call cannot say.
             .weak => if (q.node(f.def).item_fn.body == .none) return error.GapLinkage,
@@ -678,7 +678,7 @@ pub const Queue = struct {
             return error.GapVendorIntrinsic;
         }
         var c_sig = sig;
-        if (foreign) if (q.parent(f.def)) |owner| if (q.kind(owner) == .foreign_mod and foreign_abi != null and !has(q, owner, "link")) {
+        if (foreign) if (q.parent(f.def)) |owner| if (q.kind(owner) == .foreign_mod and foreign_abi != null and !has(q, owner, .link)) {
             if (try self.globals.demand(self, try adapters.linkName(q, f.def), depth)) |id| {
                 return self.ids.put(self.a, key, .{ .id = id, .signature = sig });
             }
@@ -697,7 +697,7 @@ pub const Queue = struct {
                 self.out.fault = try std.fmt.allocPrint(self.a, "UndefinedRustSymbol {s}", .{try adapters.linkName(q, f.def)});
                 return error.UndefinedRustSymbol;
             }
-            if (has(q, f.def, "link_ordinal")) return error.GapForeignName;
+            if (has(q, f.def, .link_ordinal)) return error.GapForeignName;
             break :blk try self.out.module.internExternSym(self.a, try adapters.importName(self, owner, f.def));
         } else null;
         if (symbol != null and (foreign_abi != null or try self.dispatch.symbol(self, f.def) == null)) {
@@ -706,7 +706,7 @@ pub const Queue = struct {
             return self.ids.put(self.a, key, .{ .id = id, .symbol = symbol, .signature = sig });
         }
         const id = std.math.cast(u32, self.jobs.items.len) orelse return error.TooManyInstances;
-        try self.ids.put(self.a, key, .{ .id = id, .signature = sig, .location = try adapters.tracked(q, f.def) });
+        try self.ids.put(self.a, key, .{ .id = id, .signature = sig, .location = try self.dispatch.tracks(self, f.def) });
         try self.jobs.append(self.a, .{ .external = symbol, .external_signature = c_sig, .key = key, .depth = depth, .foreign = foreign_abi, .forward = forward });
         if (forward) |to| if (to) |provider| try self.demand(provider, depth + 1);
         self.out.chain = @max(self.out.chain, depth);
@@ -722,8 +722,11 @@ pub const Queue = struct {
         if (self.asks) |asks| try asks.add(.{ .address = key });
         const asks = self.mute();
         defer self.asks = asks;
-        const target = try self.dispatch.resolve(self, key);
+        const chosen = try self.dispatch.resolve(self, key);
+        // Of an object's method this program has only slots, so a pointer needs a function that asks the table.
+        const target = if (self.dispatch.vtables.methods.contains(key)) try @import("callable.zig").indirect(self, key) else chosen;
         if (target != key) {
+            if (target != chosen) try self.demand(target, depth);
             try self.addressed(target, depth);
             if (self.ids.get(target)) |instance| try self.ids.put(self.a, key, instance);
             return;
@@ -1017,7 +1020,7 @@ pub const Queue = struct {
             if (self.q.db.crates[f.def.crate].metadata.items[f.def.index].link_section) |s| {
                 if (!try sections.plainCode(self.q.db.crates[f.def.crate], self.q.text(s))) return error.GapLinkSection;
             }
-            if (self.q.kind(f.def) != .closure and has(self.q, f.def, "naked")) {
+            if ((try self.dispatch.marksOf(self, f.def)).naked) {
                 if (self.asks != null) self.outside = true;
                 const machine = try assembly.naked(self, &(try self.named(job.key)).head, f.args, job.depth);
                 self.jobs.items[i].machine = machine;
@@ -1210,7 +1213,7 @@ pub const Queue = struct {
                 if (self.quieted.get(f.def)) |known| return known;
                 const kind = self.q.kind(f.def);
                 const held = (kind == .fn_ or kind == .assoc_fn) and
-                    (has(self.q, f.def, "rustc_nounwind") or self.c.holds(self.ts.get((try self.q.signature(f.def)).sig).sig.abi));
+                    (has(self.q, f.def, .rustc_nounwind) or self.c.holds(self.ts.get((try self.q.signature(f.def)).sig).sig.abi));
                 try self.quieted.put(self.a, f.def, held);
                 return held;
             },
@@ -1299,7 +1302,7 @@ pub const Queue = struct {
             const arena = &self.arenas[worker.worker_id];
             const meter = Meter.start(.thread);
             defer self.prices[n] += meter.spent();
-            defer _ = arena.reset(.{ .retain_with_limit = 1 << 20 });
+            defer _ = arena.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
             _ = self.queue.lower(i, arena.allocator()) catch |err| {
                 self.queue.jobs.items[i].failure = err;
             };
@@ -1316,7 +1319,7 @@ pub const Queue = struct {
         for (root.rows.items(.kind), 0..) |kind, i| {
             if (kind != .fn_ and kind != .assoc_fn) continue;
             const d = try Def.init(root.options.id, @intCast(i));
-            if (has(self.q, d, "rustc_comptime")) {
+            if (has(self.q, d, .rustc_comptime)) {
                 if (!coverage.inlined) coverage.compile_time += 1;
                 continue;
             }
@@ -1350,6 +1353,7 @@ pub const Queue = struct {
         const prices = try self.a.alloc(u64, ready.len);
         var i: usize = 0;
         if (root) |crate| try self.seedAll(crate, coverage);
+        var meter = Meter.start(.thread);
         while (true) {
             if (i == self.jobs.items.len) {
                 if (root == null or coverage.inlined) break;
@@ -1357,15 +1361,15 @@ pub const Queue = struct {
                 try self.seedAll(root.?, coverage);
                 continue;
             }
-            _ = arena.reset(.{ .retain_with_limit = 1 << 20 });
+            _ = arena.reset(.{ .retain_with_limit = @import("../../fast/arena.zig").scratch_kept });
             var count: usize = 0;
             const limit = @min(i + ready.len, self.jobs.items.len);
             while (i < limit) : (i += 1) {
                 self.q.why = null;
                 self.out.step = null;
-                const meter = Meter.start(.thread);
                 const prepared = self.prepare(i);
-                prices[count] = meter.spent();
+                // One that is lowered next on this thread takes one reading, after that.
+                prices[count] = if (ready.len == 1 and self.jobs.items[i].linked == null and !std.meta.isError(prepared)) 0 else meter.lap();
                 prepared catch |err| {
                     const d = self.ts.get(self.jobs.items[i].key).fn_def.def;
                     try coverage.spent.append(self.a, .{ .def = d, .instructions = prices[count] });
@@ -1384,9 +1388,9 @@ pub const Queue = struct {
             const batch: Batch = .{ .queue = self, .arenas = arenas, .ids = ready[0..count], .prices = prices };
             if (workers != null and count > 1) {
                 workers.?.parallelFor(count, &batch, Batch.lowerOne);
+                _ = meter.lap();
             } else if (count == 1) {
-                const meter = Meter.start(.thread);
-                defer prices[0] += meter.spent();
+                defer prices[0] += meter.lap();
                 _ = self.lower(ready[0], self.scratch) catch |err| {
                     self.jobs.items[ready[0]].failure = err;
                 };
@@ -1568,7 +1572,7 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
         }
         try queue.finish(workers);
         // Nothing here runs before the roots.
-        if (queue.sections.starts.len != 0) return error.GapLinkSection;
+        if (queue.sections.begins()) return error.GapLinkSection;
         return;
     }
     if (out.test_mode) return @import("test_program.zig").build(&queue, root, workers);
@@ -1586,7 +1590,7 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
 
         const params = queue.ts.items(sig.tys);
         if (sig.flags.variadic) return error.GapMainAbi;
-        if (has(&q, root.table.root, "no_main")) {
+        if (has(&q, root.table.root, .no_main)) {
             // The C runtime passes the arguments in any case.
             const plain = switch (params.len) {
                 1 => true,
@@ -1625,7 +1629,7 @@ pub fn fromDatabase(a: A, db: *DB, root: *const names.Crate, workers: ?*work.Wor
     }
     if (measurement) |m| return queue.measure(m.backing, m.coverage, workers, null);
     try queue.finish(workers);
-    if (wrap or queue.sections.starts.len != 0) {
+    if (wrap or queue.sections.begins()) {
         var b = try ssa.SsaBuilder.init(a, "", &.{ .u64, .u64 }, .u64);
         defer b.deinit();
         b.switchToBlock(try b.createBlock());

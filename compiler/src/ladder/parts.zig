@@ -8,9 +8,11 @@ const Rung = @import("mod.zig").Rung;
 const Work = @import("../fast/meter.zig").Work;
 const Budget = @import("../fast/budget.zig").Budget;
 const now = @import("../accel/platform.zig").now;
+const processor = @import("../accel/platform.zig").processor;
 const Io = std.Io;
 const A = std.mem.Allocator;
 const S = []const u8;
+const Wait = @import("../project/shared.zig").Shared.Wait;
 const path = std.fs.path;
 
 pub const Slot = extern struct {
@@ -19,8 +21,16 @@ pub const Slot = extern struct {
     rung: u32 = 0,
     /// 1: it did twice the work of the limit. 2: the worker died here. 3: it is over the limit and gets no memory.
     over: u32 = 0,
-    /// Not 0 while it waits for a crate that another lane builds.
-    waits: u32 = 0,
+    /// For crates that other lanes build.
+    wait: Wait = .{},
+    /// On all crates of this worker, with the waits.
+    busy_ns: u64 = 0,
+    since: u64 = 0,
+    /// Processor time, with that of the crate which it scores now taken off at its start.
+    ran_ns: u64 = 0,
+    /// How often `watch` looked, and how often the lane waited for something other than a core.
+    looks: u32 = 0,
+    blocked: u32 = 0,
     /// What the lane had done when it began.
     from: u64 = 0,
     work: u64 = 0,
@@ -34,6 +44,8 @@ pub const Slot = extern struct {
         s.from = work.done();
         s.over = 0;
         mine = s;
+        s.since = now();
+        s.ran_ns -%= Work.time();
         s.enter(.graph);
         @atomicStore(u32, &s.crate, crate, .release);
     }
@@ -53,6 +65,10 @@ pub const Slot = extern struct {
         return @atomicLoad(u32, &s.over, .monotonic) == 3;
     }
     pub fn end(s: *Slot) void {
+        if (s.doing() != idle) {
+            s.busy_ns += now() - s.since;
+            s.ran_ns +%= Work.time();
+        }
         @atomicStore(u32, &s.crate, idle, .release);
     }
     fn doing(s: *const Slot) u32 {
@@ -180,6 +196,10 @@ pub const Part = struct {
     fn mark(p: *Part) void {
         for (p.slots, 0..) |*s, lane| {
             const crate = s.doing();
+            if (crate != Slot.idle) if (@as(Work, @bitCast(s.work)).blocked()) |yes| {
+                s.looks += 1;
+                s.blocked += @intFromBool(yes);
+            };
             if (!Slot.isCrate(crate) or s.over == 1) continue;
             const work: Work = @bitCast(s.work);
             const spent = work.done() -| s.from;
@@ -198,7 +218,7 @@ pub const Part = struct {
     fn stuck(p: *const Part) bool {
         var any = false;
         for (p.slots) |*s| {
-            if (s.doing() == Slot.idle or @atomicLoad(u32, &s.waits, .acquire) != 0) continue;
+            if (s.doing() == Slot.idle or @atomicLoad(u32, &s.wait.on, .acquire) != 0) continue;
             if (s.over != 1) return false;
             any = true;
         }
@@ -235,6 +255,7 @@ pub const Workers = struct {
     /// What of the journal is read.
     end: u64 = 0,
     crates: usize = 0,
+    spent: Spent = .{},
     /// When the last line of progress was printed.
     said: u64,
 
@@ -294,6 +315,7 @@ pub const Workers = struct {
             at.* = try path.join(p.a, &.{ p.dir, name });
             try cwd.writeFile(p.io, .{ .sub_path = at.*, .data = text });
         }
+        const start = now();
         var child = try std.process.spawn(p.io, .{ .stdin = .ignore, .stdout = .ignore, .argv = &.{
             try std.process.executablePathAlloc(p.io, p.a),
             try std.fmt.allocPrint(p.a, "--part={s}", .{p.dir}),
@@ -332,6 +354,7 @@ pub const Workers = struct {
         const slots = try cwd.readFileAlloc(p.io, paths[1], p.a, .limited(slots_size + 1));
         if (slots.len != slots_size) return error.InvalidSlots;
         @memcpy(std.mem.asBytes(&end.slots), slots);
+        p.spent.add(&end.slots, start, jobs);
         return end;
     }
 
@@ -339,6 +362,40 @@ pub const Workers = struct {
     pub fn remove(p: *Workers) void {
         p.journal.close(p.io);
         Io.Dir.cwd().deleteTree(p.io, p.dir) catch {};
+    }
+};
+
+/// Where the time of the lanes went. A score takes long because of its work, because lanes stand still, because it
+/// began again, or because other programs had the processors, and only this tells which.
+const Spent = struct {
+    workers: usize = 0,
+    lanes_ns: u64 = 0,
+    busy_ns: u64 = 0,
+    waited_ns: u64 = 0,
+    /// Without the crates that a worker had not finished when it died.
+    ran_ns: u64 = 0,
+    blocked_ns: u64 = 0,
+
+    fn add(s: *Spent, slots: []const Slot, start: u64, lanes: u32) void {
+        const end = now();
+        s.workers += 1;
+        s.lanes_ns += (end - start) * lanes;
+        for (slots) |*slot| {
+            const busy = slot.busy_ns + if (slot.doing() == Slot.idle) 0 else end -| slot.since;
+            s.busy_ns += busy;
+            if (slot.doing() == Slot.idle) s.ran_ns += slot.ran_ns;
+            if (slot.looks != 0) s.blocked_ns += @trunc(@as(f64, @floatFromInt(busy)) * @as(f64, @floatFromInt(slot.blocked)) / @as(f64, @floatFromInt(slot.looks)));
+            s.waited_ns += slot.wait.ns;
+        }
+    }
+
+    pub fn print(s: Spent, w: *Io.Writer) !void {
+        const f = struct {
+            fn seconds(ns: u64) f64 {
+                return @as(f64, @floatFromInt(ns)) / std.time.ns_per_s;
+            }
+        }.seconds;
+        try w.print("{d} workers, lanes {d:.0} s: {d:.0} with a crate, which is {d:.0} running, {d:.0} blocked ({d:.0} of that for another lane's crate) and the rest without a core; processors in all {d:.0} s\n", .{ s.workers, f(s.lanes_ns), f(s.busy_ns), f(s.ran_ns), f(s.blocked_ns), f(s.waited_ns), f(processor(.children) orelse 0) });
     }
 };
 

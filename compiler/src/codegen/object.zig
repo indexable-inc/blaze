@@ -32,6 +32,8 @@ pub const Section = struct {
         /// Nothing writes to it, the loader neither.
         constant,
         data,
+        /// Addresses of functions to call before `main`, one after the other.
+        start,
         zero,
         /// For debuggers and unwinders. A C function has no landing pad, and a panic that meets one without a row
         /// in the unwind table ends the process, as it does at any `extern "C"` function.
@@ -162,6 +164,7 @@ const mach = struct {
                 if ((is(u8, s.segment, "__DATA") or is(u8, s.segment, "__DATA_CONST")) and !std.mem.startsWith(u8, s.name, "__objc_")) return .data;
             },
             1 => return .zero,
+            9 => return .start,
             else => {},
         };
         return r.refuse(error.GapObjectSection, "{s},{s} of kind {x}", .{ s.segment, s.name, s.flags & 0xFF });
@@ -357,7 +360,7 @@ fn elf(r: Reader, whole: bool) Error!Object {
         }
     };
     const sections = try r.a.alloc(Section, if (whole) heads.len else 0);
-    for (sections, heads) |*to, h| {
+    for (sections, heads[0..sections.len]) |*to, h| {
         const name = try r.text(names, h.name);
         // Not in memory: names, symbols, relocations, debug data. The rest of what is there is by its flags.
         const kind: Section.Kind = if (h.flags & 2 == 0 or std.mem.eql(u8, name, ".eh_frame")) .ignored else if (h.flags & 0x400 != 0 or std.mem.eql(u8, name, ".gcc_except_table"))
@@ -365,6 +368,8 @@ fn elf(r: Reader, whole: bool) Error!Object {
         else switch (h.kind) {
             1 => if (h.flags & 4 != 0) .code else if (h.flags & 1 != 0) .data else .constant,
             8 => .zero,
+            // One with a priority has it in its name, and the linker sorts them.
+            14 => if (std.mem.eql(u8, name, ".init_array")) .start else return r.refuse(error.GapObjectSection, "{s}", .{name}),
             // Notes, and what x86-64 may mark the unwind table with.
             7, 0x7000_0001 => .ignored,
             else => return r.refuse(error.GapObjectSection, "{s} of kind {x}", .{ name, h.kind }),

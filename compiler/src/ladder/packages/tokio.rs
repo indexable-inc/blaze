@@ -1,4 +1,4 @@
-//! tokio = { version = "=1.47.1", default-features = false, features = ["rt", "rt-multi-thread", "sync", "time"] }
+//! tokio = { version = "=1.47.1", features = ["full"] }
 use std::{sync::Arc, time::Duration};
 use tokio::{sync::{Mutex, Notify, broadcast, mpsc, oneshot}, task::JoinSet, time};
 

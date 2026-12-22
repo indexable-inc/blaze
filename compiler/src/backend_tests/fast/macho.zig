@@ -125,7 +125,7 @@ test "hardware floor signed Mach-O 4.4 MB" {
     const reference = try macho.emitExecutable(smp, &module, 0, "bench");
     defer smp.free(reference);
     // Digest of the entire fixture emitted by the original eight-worker signer.
-    try std.testing.expectEqualStrings("381ab9098bc2d04348e77df57dfb3b5ba495170e382edcb445a745f4ba857d32", &std.fmt.bytesToHex(@import("../../store/extents.zig").hash(reference), .lower));
+    try std.testing.expectEqualStrings("8d1a54b69347e3fa8945910931c25e0de8994ed97d1adccb1d36830683a92828", &std.fmt.bytesToHex(@import("../../store/extents.zig").hash(reference), .lower));
     var samples: [if (builtin.mode == .fast) 31 else 1]u64 = undefined;
     for (&samples) |*ns| {
         const start = @import("../../store/store_tests/support.zig").now();

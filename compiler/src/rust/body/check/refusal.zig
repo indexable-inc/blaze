@@ -14,10 +14,41 @@ pub const Refusal = struct { code: Code, left: T, right: T = .err };
 
 /// The bound `pred` at `e` does not hold, because `failed` does not when that is a type. Null when no more is to be said.
 pub fn of(c: anytype, e: h.Expr, pred: T, failed: T) !?Refusal {
+    if (try fixed(c, e, pred)) |own| return own;
     if (try operands(c, e, pred)) |own| return own;
     if (coercion(c, e, pred, failed)) |own| return own;
     if (failed != T.err) if (try callable(c, failed)) |own| return own;
     return callable(c, pred);
+}
+
+/// `Rc<T>` dereferences and `HashMap` indexes, though not to change what is there.
+fn fixed(c: anytype, e: h.Expr, pred: T) !?Refusal {
+    if (comptime !@hasField(@TypeOf(c.q.*), "db")) return null;
+    if (operator.beneath(c, e) == null) return null;
+    const goal = c.ts.get(try c.table.resolve(pred));
+    if (goal != .is_trait) return null;
+    const shared: Lang = for ([_][2]Lang{ .{ .deref_mut, .deref }, .{ .index_mut, .index } }) |pair| {
+        if (operator.traitOf(c.q, pair[0]) == goal.is_trait.trait) break pair[1];
+    } else return null;
+    var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try calls.environment(c));
+    var seen: @import("../../map.zig").Map(T, bool) = .empty;
+    const mark = c.table.owed.items.len;
+    defer c.table.owed.shrinkRetainingCapacity(mark);
+    if (!try s.mayApply(try s.traitGoal(operator.traitOf(c.q, shared) orelse return null, goal.is_trait.args), &seen)) return null;
+    return .{ .code = if (assigned(c, e)) .fixed_assignment else .fixed_borrow, .left = c.ts.items(goal.is_trait.args)[0].term() };
+}
+
+/// Whether an assignment writes to the place `e` or to a part of it. An operator with an impl borrows instead.
+fn assigned(c: anytype, e: h.Expr) bool {
+    for (c.b.exprs, c.resolution) |x, r| {
+        var place: ?h.Expr = switch (x) {
+            .assign => |a| a.lhs,
+            .assign_op => |a| if (r == .item) null else a.lhs,
+            else => null,
+        };
+        while (place) |p| : (place = operator.beneath(c, p)) if (p == e) return true;
+    }
+    return false;
 }
 
 /// The trait of the operator `e` has no impl for this left side, whatever the right one is. Another right side
@@ -46,12 +77,13 @@ fn operands(c: anytype, e: h.Expr, pred: T) !?Refusal {
     if (args.len == 1) return .{ .code = code, .left = left };
     if (comptime @hasField(@TypeOf(c.q.*), "db")) {
         var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try calls.environment(c));
-        // `map[k]` has its impl, which asks too much of `k`.
-        if (code == .not_indexable and try @import("associated.zig").headed(c, s.env, tr, left)) return null;
+        // `map[k]` has its impl, which asks too much of `k`. Whether it can also be changed there is another question.
+        const reads = operator.traitOf(c.q, traits[0].?) orelse tr;
+        if (code == .not_indexable and try @import("associated.zig").headed(c, s.env, reads, left)) return null;
         const mark = c.table.owed.items.len;
         defer c.table.owed.shrinkRetainingCapacity(mark);
         var seen: @import("../../map.zig").Map(T, bool) = .empty;
-        if (try s.mayApply(try operator.between(c, tr, left, try c.table.fresh(.ty, .general)), &seen)) return null;
+        if (try s.mayApply(try operator.between(c, reads, left, try c.table.fresh(.ty, .general)), &seen)) return null;
     }
     return .{ .code = code, .left = left, .right = args[1].term() };
 }
@@ -114,7 +146,7 @@ pub fn undecided(c: anytype) !?struct { h.Expr, Refusal } {
         const g = slot.goal;
         const code: Code = switch (c.ts.get(g.pred)) {
             .is_trait => |p| if (p.trait == c.q.lang(.sized)) .type_annotations_needed else if (chosenBySelf(c, g.at, p)) .undecided_self else .undecided_bound,
-            .is_projection => .undecided_projection,
+            .is_projection, .const_has_type => .undecided_projection,
             else => .type_annotations_needed,
         };
         if (code == .undecided_bound) if (resultFirst(c, g.at)) |of_result| return .{ g.at, .{ .code = .undecided_projection, .left = of_result } };

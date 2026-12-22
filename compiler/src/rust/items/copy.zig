@@ -28,7 +28,7 @@ fn field(q: anytype, d: Def, i: *const query.Impl) anyerror!?Def {
     for (env, facts) |*arg, fact| arg.* = .of(.ty, try types.fold.eraseFree(ts, fact));
     var solver = types.solve.Solver(@TypeOf(q)).init(q, &table, &memo, try ts.list(env));
     for ((try q.adt(self.def)).variants) |variant| for (variant.fields) |f| {
-        const t = try types.fold.eraseFree(ts, try types.fold.subst(ts, try q.typeOf(f), self.args));
+        const t = try types.fold.substEraseFree(ts, try q.typeOf(f), self.args);
         switch ((try solver.require(i.trait.?.def, t)).status) {
             .yes => {},
             .no => return f,

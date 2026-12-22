@@ -74,7 +74,7 @@ fn Judge(comptime Q: type) type {
                 for (try q.superPredicates(from.def)) |p| {
                     const x = c.ts.get(p);
                     if (x != .is_trait or x.is_trait.polarity == .negative or c.ts.items(x.is_trait.args)[0].term() != try c.self(from.def)) continue;
-                    const next: Ref = .{ .def = x.is_trait.trait, .args = try fold.erase(c.ts, try fold.subst(c.ts, x.is_trait.args, from.args)) };
+                    const next: Ref = .{ .def = x.is_trait.trait, .args = try fold.substErase(c.ts, x.is_trait.args, from.args) };
                     for (c.above.items) |known| {
                         if (known.def == next.def and known.args == next.args) break;
                     } else try c.above.append(c.a, next);

@@ -44,7 +44,7 @@ pub fn each(c: *Crate, walk: anytype, d: Def, places: []const Place) !void {
         const t = c.ast(at.buffer);
         if (t.tag(at.node) != .attr or c.proc(at) != null) continue;
         const attr = t.as(.attr, at.node);
-        const derived = c.builtins.attributes.derives.get(at) orelse try @import("attributes.zig").settleDerive(c, c.scope(d), c.row(d).place, at);
+        const derived = c.builtins.attributes.derives.get(at) orelse try @import("attributes.zig").settleDerive(c, c.scope(d), c.column(d, .place), at);
         if (derived) |is_const| {
             try list(c, walk, d, at, attr.args, is_const, &copy);
             continue;
@@ -147,7 +147,7 @@ fn list(c: *Crate, walk: anytype, d: Def, at: Place, args: tree.Range, is_const:
             try c.fault(at, .gap, v.word(tok));
             continue;
         };
-        const name = c.text(if (key == .empty) c.row(m).name else key);
+        const name = c.text(if (key == .empty) c.column(m, .name) else key);
         copy.* = copy.* or eq(name, "Copy");
         try found.append(c.a, .{ .tok = tok, .home = h, .name = name });
     }
@@ -158,7 +158,7 @@ fn list(c: *Crate, walk: anytype, d: Def, at: Place, args: tree.Range, is_const:
         if (row.kind == .foreign_type) {
             // An outer attribute receives the entire foreign block, including
             // its derives. Only its output can establish the actual target.
-            const block = c.row(row.parent).place;
+            const block = c.column(row.parent, .place);
             if (c.builtins.attributes.foreign_attrs.get(block)) |pending| {
                 const tree_at = c.ast(pending.buffer);
                 const path = tree_at.as(.path, tree_at.as(.attr, pending.node).path);
@@ -178,11 +178,11 @@ fn list(c: *Crate, walk: anytype, d: Def, at: Place, args: tree.Range, is_const:
 }
 
 fn diagnostic(h: *const Crate, name: Str) ?Def {
-    for (h.diagnosticItems()) |item| if (eq(h.text(item.name), name) and h.row(item.def).kind == .trait) return item.def;
+    for (h.diagnosticItems()) |item| if (eq(h.text(item.name), name) and h.column(item.def, .kind) == .trait) return item.def;
     return null;
 }
 fn required(h: *const Crate, d: Def) !Def {
-    const p = h.row(d).place;
+    const p = h.column(d, .place);
     const t = h.ast(p.buffer);
     const tr = t.as(.item_trait, p.node);
     for (t.list(tr.items)) |n| {
@@ -210,7 +210,7 @@ const check = "if false{const fn __is<T:__Trait+?__Sized>(_:&T){}";
 
 fn derive(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Origin, is_const: bool, copies: bool) !Tokens {
     const key = std.meta.stringToEnum(Key, name) orelse return error.UnsupportedDerive;
-    const p = c.row(d).place;
+    const p = c.column(d, .place);
     const t = c.ast(p.buffer);
     const g = switch (t.get(p.node)) {
         inline .item_struct, .item_enum, .item_union => |x| x.generics,
@@ -230,7 +230,7 @@ fn derive(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Origin, 
     var spans: construct.SourceMap = .empty;
     var out: Bytes = .empty;
     const a = c.a;
-    const ty = c.text(c.row(d).name);
+    const ty = c.text(c.column(d, .name));
     for (0..@as(usize, if (marker == Def.none) 1 else 2)) |i| {
         const structural = marker != Def.none and i == 0;
         const constant = is_const and !structural;
@@ -256,7 +256,7 @@ fn derive(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Origin, 
         .Copy, .ConstParamTy => {},
         .Clone, .PartialEq, .Default => {
             method = try required(h, trait);
-            const fun = c.text(c.row(method).name);
+            const fun = c.text(c.column(method, .name));
             try out.print(a, "fn {s}", .{fun});
             try out.appendSlice(a, switch (key) {
                 .Clone => "(&self)->Self {",
@@ -273,9 +273,9 @@ fn derive(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Origin, 
         },
         .Eq => {
             method = for (h.diagnosticItems()) |item| {
-                if (eq(h.text(item.name), "assert_receiver_is_total_eq") and h.row(item.def).parent == trait) break item.def;
+                if (eq(h.text(item.name), "assert_receiver_is_total_eq") and h.column(item.def, .parent) == trait) break item.def;
             } else return error.MissingEqualityCheck;
-            const fun = c.text(c.row(method).name);
+            const fun = c.text(c.column(method, .name));
             try out.print(a, "fn {s}(&self){{{s}", .{ fun, check });
             try construct.write(c, p, &out, &spans, .check, is_packed, fun);
             try out.appendSlice(a, "}}");
@@ -283,22 +283,22 @@ fn derive(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Origin, 
         .Debug => {
             method = try required(h, trait);
             helpers = try formatting(c, h, method);
-            const fun = c.text(c.row(method).name);
+            const fun = c.text(c.column(method, .name));
             try out.print(a, "fn {s}(&self,__fmt:&mut __Fmt<'_>)->__Return{{", .{fun});
-            try construct.writeDebug(c, p, &out, &spans, is_packed, h.text(h.row(helpers.record).name), h.text(h.row(helpers.tuple).name));
+            try construct.writeDebug(c, p, &out, &spans, is_packed, h.text(h.column(helpers.record, .name)), h.text(h.column(helpers.tuple, .name)));
             try out.append(a, '}');
         },
         .Hash => {
             method = try required(h, trait);
             state = try stateBound(h, method);
-            const fun = c.text(c.row(method).name);
+            const fun = c.text(c.column(method, .name));
             try out.print(a, "fn {s}<__H:__State>(&self,__state:&mut __H){{", .{fun});
             try construct.write(c, p, &out, &spans, .hash, is_packed, fun);
             try out.append(a, '}');
         },
         .Ord, .PartialOrd => {
             method = try required(h, trait);
-            const fun = c.text(c.row(method).name);
+            const fun = c.text(c.column(method, .name));
             ordering = lang(c, h, "Ordering") orelse return error.MissingOrdering;
             if (key == .PartialOrd) option = lang(c, h, "Option") orelse return error.MissingOption;
             try out.print(a, "fn {s}(&self,other:&Self)->", .{fun});
@@ -346,7 +346,7 @@ fn derive(c: *Crate, h: *const Crate, d: Def, name: Str, origin: Tokens.Origin, 
 }
 
 fn stateBound(h: *const Crate, method: Def) !Def {
-    const p = h.row(method).place;
+    const p = h.column(method, .place);
     const t = h.ast(p.buffer);
     const g = t.as(.item_fn, p.node).generics;
     if (g == .none) return error.HashState;
@@ -370,7 +370,7 @@ fn discriminant(c: *Crate, h: *const Crate) !Def {
     for (h.rows.items(.name), 0..) |s, i| {
         if (s != key) continue;
         const d = try Def.init(h.options.id, @intCast(i));
-        if (h.row(d).kind != .fn_) continue;
+        if (h.column(d, .kind) != .fn_) continue;
         for (h.attrs(d)) |at| {
             const t = h.ast(at.buffer);
             if (t.tag(at.node) != .attr) continue;
@@ -442,7 +442,7 @@ fn singlePath(h: *const Crate, owner: Def, p: Place, n: tree.Index) ?Def {
 fn formatting(c: *Crate, h: *const Crate, method: Def) !Helpers {
     if (h.builtins.helpers.get(h.options.id)) |x| return x;
     if (c.builtins.helpers.get(h.options.id)) |x| return x;
-    const p = h.row(method).place;
+    const p = h.column(method, .place);
     const f = h.ast(p.buffer).as(.item_fn, p.node);
     var result: Helpers = .{ .result = typePath(h, method, p, f.ret) orelse return error.MissingFormatResult };
     for (h.diagnosticItems()) |item| if (eq(h.text(item.name), "Formatter")) {
@@ -453,7 +453,7 @@ fn formatting(c: *Crate, h: *const Crate, method: Def) !Helpers {
     for (h.rows.items(.kind), 0..) |kind, i| {
         if (kind != .impl) continue;
         const owner = try Def.init(h.options.id, @intCast(i));
-        const place = h.row(owner).place;
+        const place = h.column(owner, .place);
         const t = h.ast(place.buffer);
         const impl = t.as(.item_impl, place.node);
         if (impl.trait != .none or typePath(h, owner, place, impl.self) != result.receiver) continue;
@@ -473,7 +473,7 @@ fn formatting(c: *Crate, h: *const Crate, method: Def) !Helpers {
             const def = h.owners.get(.{ .buffer = place.buffer, .node = n }) orelse continue;
             const bounds = t.list(t.as(.ty_dyn, t.as(.ty_ref, elem).ty).bounds);
             if (bounds.len != 1 or t.tag(bounds[0]) != .bound_trait) continue;
-            if (singlePath(h, def, place, t.as(.bound_trait, bounds[0]).path) != h.row(method).parent) continue;
+            if (singlePath(h, def, place, t.as(.bound_trait, bounds[0]).path) != h.column(method, .parent)) continue;
             if (typePath(h, def, place, fun.ret) != result.result) continue;
             const slot = if (params.len == 3) &result.tuple else &result.record;
             if (slot.* != Def.none) return error.AmbiguousFormatHelper;

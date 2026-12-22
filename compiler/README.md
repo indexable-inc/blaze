@@ -86,6 +86,29 @@ function. `blaze mono` runs every step on one file without std. `test`, `repl`, 
 
 Prefer making the general path handle a case over adding a special case for one std method.
 
+## What a Windows target needs
+
+`blaze build` has none: `Target` in `src/codegen/executable.zig` is macOS and Linux, and another triple is a usage error.
+The Windows CI runner runs the test suite, so only programs that a test links by hand run there. In order:
+
+1. A row in `Target`, with `codegen/pe_coff.zig` as its writer. `emitLinkedPe` imports from `kernel32.dll` and
+   `ucrtbase.dll` only; std needs more libraries.
+2. Start code that calls `main`, and the library's `sys/pal/windows` through the ladder.
+3. Unwinding. `personality` in `src/rust/mono/mod.zig` refuses win64 by name until all of this exists, and
+   `package/cfg.zig` says that Windows aborts. Remove both together with `no_runtime` in `src/rust/tests/unwinding.zig`.
+   - Tables: `.pdata` and `.xdata` for each function that calls, and data directory 3 of the PE header, which
+     `verifyLinked` must accept. `codegen/unwind_tables.zig` writes the DWARF form only. Code and constants move by
+     different distances from memory to file, so relative addresses between them change.
+   - A table's save offsets count up from the frame base, which lies at most 240 bytes below rbp. The prologue in
+     `codegen/x86_64.zig` saves registers further below, and win64 also keeps rsi, rdi and xmm6 to xmm15.
+   - Landing pads can stay as they are, with no funclets: a handler with the exception table of the other systems
+     finds the pad and calls `RtlUnwindEx`; the code after a cleanup goes on with `RtlUnwindEx` again.
+   - The pads run on the stack of the code that threw. `panic_unwind/src/seh.rs` keeps the exception there, so the
+     library needs its own version that puts it on the heap.
+   - `codegen/jit.zig` refuses landing pads, and would need `RtlAddFunctionTable`.
+
+The unwinding part is a design from reading the code and Windows' rules. None of it was tried.
+
 ## Trying real projects safely
 
 A compiler bug on a large project can consume all memory on the machine in under a minute.

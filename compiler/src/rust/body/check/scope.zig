@@ -158,7 +158,7 @@ pub fn arguments(c: anytype, e: E, tr: ?Def, parent: Def, item: Def, args: T) !T
     var t: Trace = .{ .a = c.a, .frame = active(c) orelse return args };
     if (tr) |d| _ = try prove(c, &t, try traitGoal(c, d, args));
     for ([_]Def{ parent, item }) |owner| for (try c.q.predicates(owner)) |pred| {
-        _ = try prove(c, &t, try fold.eraseFree(c.ts, try fold.subst(c.ts, pred, args)));
+        _ = try prove(c, &t, try fold.substEraseFree(c.ts, pred, args));
     };
     return if (t.found.items.len == 0) args else wrap(&t, c, e, args);
 }

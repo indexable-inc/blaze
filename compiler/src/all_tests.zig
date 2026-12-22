@@ -64,6 +64,7 @@ comptime {
     _ = @import("fast/meter.zig");
     _ = @import("fast/squeeze.zig");
     _ = @import("fast/sync.zig");
+    _ = @import("fast/system_exports.zig");
     _ = @import("fast/team.zig");
     _ = @import("fast/work_pool.zig");
     _ = @import("ir/opt.zig");
@@ -90,6 +91,7 @@ comptime {
     _ = @import("ladder/mod.zig");
     _ = @import("ladder/names.zig");
     _ = @import("ladder/oracle.zig");
+    _ = @import("ladder/outputs.zig");
     _ = @import("ladder/packages.zig");
     _ = @import("ladder/parts.zig");
     _ = @import("ladder/plan.zig");
@@ -111,6 +113,7 @@ comptime {
     _ = @import("project/library_names.zig");
     _ = @import("project/program_image.zig");
     _ = @import("project/replay.zig");
+    _ = @import("project/report.zig");
     _ = @import("project/scripts.zig");
     _ = @import("project/settled.zig");
     _ = @import("project/shared.zig");

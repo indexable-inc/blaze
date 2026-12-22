@@ -12,6 +12,10 @@ pub const Shape = union(enum) {
     pointer,
     /// The instruction holds the number.
     constant: i128,
+
+    pub fn eql(a: Shape, b: Shape) bool {
+        return std.meta.eql(a, b);
+    }
 };
 /// Text for the assembler. `in`: a register for each argument that is no constant; `out`: one for each result.
 pub const Call = struct { text: []const u8, in: []const []const u8, out: []const []const u8 };

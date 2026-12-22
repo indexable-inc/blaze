@@ -217,6 +217,26 @@ fn report(f: *const ssa.Function, in: Input, fault: Fault) void {
 
 pub const Error = error{ WrongAllocation, OutOfMemory };
 
+/// The proof of one function takes both ends of a call from the types there. Here they are the same:
+/// a word that the caller leaves in a general register is not read from a vector one.
+/// Every build asks, as it costs one look at each argument and a program that fails it computes with other values.
+pub fn signatures(m: *const ssa.Module) Error!void {
+    for (m.functions.items, 0..) |*f, caller| {
+        const types = f.insts.items(.ty);
+        for (f.insts.items(.op), f.insts.items(.aux), types, 0..) |op, aux, ty, i| {
+            if (op != .call or aux >= m.functions.items.len) continue;
+            const callee = &m.functions.items[aux];
+            if (callee.machine != null and callee.param_count == 0 and callee.ret_type == .void) continue;
+            const args = f.callArgsOf(@intCast(i))[@intFromBool(ty.isPair())..];
+            const wrong: usize = for (args, 0..) |v, k| {
+                if (k >= callee.param_count or !types[v].sameRegister(callee.param_types[k])) break k;
+            } else if (args.len != callee.param_count or (ty != .void and !ty.sameRegister(callee.ret_type))) args.len else continue;
+            std.debug.print("function {d} calls {d} at %{d}: argument {d} of {d} (the last is the result) is not in the register that the callee reads: {t} {t}\n", .{ caller, aux, i, wrong, args.len, if (wrong < args.len) types[args[wrong]] else ty, if (wrong < callee.param_count) callee.param_types[wrong] else callee.ret_type });
+            return error.WrongAllocation;
+        }
+    }
+}
+
 const Tag = enum(u4) { junk, in, id, temp, res, constant, addr, mem, entry, arg, object, undef, joined };
 /// `deps`: operands of the current group this value was computed from.
 pub const Cell = packed struct(u64) {

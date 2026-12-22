@@ -23,7 +23,7 @@ pub fn output(c: anytype, written: T, is_async: bool) anyerror!T {
     const a = value.alias;
     const item = c.q.lang(.future_output) orelse return error.MissingFutureOutput;
     for (try c.q.itemBounds(a.def)) |bound| {
-        const pred = c.ts.get(try fold.erase(c.ts, try fold.subst(c.ts, bound, a.args)));
+        const pred = c.ts.get(try fold.substErase(c.ts, bound, a.args));
         if (pred != .is_projection or pred.is_projection.def != item) continue;
         const p = pred.is_projection;
         const args = c.ts.items(p.args);
@@ -88,7 +88,7 @@ pub fn closed(c: anytype) !void {
         defer bounds.deinit(c.a);
         for (try c.q.itemBounds(x.def)) |p| {
             if (outlives.is(c.ts, p)) continue;
-            var k = c.ts.get(try fold.eraseFree(c.ts, try fold.subst(c.ts, p, args)));
+            var k = c.ts.get(try fold.substEraseFree(c.ts, p, args));
             switch (k) {
                 inline .is_trait, .is_projection => |*b| {
                     const items = c.ts.items(b.args);
@@ -102,7 +102,7 @@ pub fn closed(c: anytype) !void {
             }
             try bounds.append(c.a, try c.ts.make(k));
         }
-        const env = try fold.erase(c.ts, try fold.subst(c.ts, try @import("calls.zig").clauses(c, of), args));
+        const env = try fold.substErase(c.ts, try @import("calls.zig").clauses(c, of), args);
         try @import("../../items/wf.zig").given(c, env, x.ty, bounds.items);
     }
 }
@@ -164,7 +164,7 @@ fn Reveal(comptime C: type) type {
             if (w.reveal and k == .alias and k.alias.kind == .opaque_ and @import("../../types/query.zig").defines(c.q, c.b.owner, k.alias.def))
                 return w.define(t, k.alias);
             const v = if (w.reveal and k == .alias and k.alias.kind == .free)
-                try w.visit(try fold.erase(c.ts, try fold.subst(c.ts, try c.q.typeOf(k.alias.def), k.alias.args)))
+                try w.visit(try fold.substErase(c.ts, try c.q.typeOf(k.alias.def), k.alias.args))
             else
                 try fold.mapChildren(c.ts, t, w);
             try w.cache.put(c.a, t, v);
@@ -185,7 +185,7 @@ fn Reveal(comptime C: type) type {
                     try c.table.owed.append(c.table.a, .{ .at = c.b.value, .def = a.def, .need = .{ .predicate = @intCast(i) }, .args = a.args });
                     continue;
                 }
-                const p = try fold.eraseFree(c.ts, try fold.subst(c.ts, bound, a.args));
+                const p = try fold.substEraseFree(c.ts, bound, a.args);
                 const goal = try w.visit(p);
                 try c.pending.append(c.a, .{ .at = c.b.value, .pred = goal });
             }
