@@ -383,10 +383,17 @@ pub const Walk = struct {
         try w.sequence(list);
     }
     fn sequence(w: *Walk, list: tree.List) anyerror!void {
+        const given = w.c.emitted.given(w.c, w.owner, w.at.buffer);
+        var next: usize = 0;
         for (0..list.len) |i| {
             const n = w.ast().list(list)[i];
             const tag = w.ast().tag(n);
             if (!collect.declaration(tag)) try w.visit(n);
+            // An item begins after its attributes.
+            while (next < given.len and given[next].attr < @backingInt(w.ast().token(n))) : (next += 1) {
+                const def = given[next].macro;
+                try w.push(.{ .name = w.c.row(def).name, .context = .root, .space = .macro }, .{ .def = def });
+            }
             if (tag != .item_macro_rules) continue;
             // Textual macros enter scope at their declaration.
             const def = w.c.owners.get(.{ .buffer = w.at.buffer, .node = n }) orelse continue;

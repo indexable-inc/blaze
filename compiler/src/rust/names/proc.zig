@@ -463,7 +463,7 @@ pub const Fake = struct {
             try f.inputs.append(f.a, text.items);
             const name = c.text(c.row(call.macro).name);
             const out = if (call.kind == .derive)
-                try std.fmt.allocPrint(f.a, "mod derived{d} {{ pub struct Out; }}", .{f.inputs.items.len})
+                try std.fmt.allocPrint(f.a, "mod derived{d} {{ pub struct Out; }} macro_rules! made {{ () => {{ 7 }} }}", .{f.inputs.items.len})
             else if (std.mem.eql(u8, name, "again"))
                 "m::again!{}"
             else if (std.mem.eql(u8, name, "bind"))
@@ -503,6 +503,13 @@ test "rust.names procedural macros run in batches, and see their input after cfg
         .{ "#[rustc_builtin_macro(compile_error)] macro_rules! say {()=>{}} #[rustc_builtin_macro(concat)] macro_rules! join {()=>{}} macro_rules! same {($x:expr)=>{$x}} fn f() { say!(join!(\"a\", m::build!(\"b\"))); } say!(same!(m::build!(\"c\")));", 2, &.{ "\"c\"", "\"b\"" }, &.{ "c", "ab" } },
         .{ "#[rustc_builtin_macro(compile_error)] macro_rules! say {()=>{}} say!(m::broken!(1));", 1, &.{"1"}, &.{"broken panicked: no"} },
         .{ "fn f() { #[derive(m::Show)] struct Inner; let _: derived1::Out; }", 1, &.{"struct Inner ;"}, &.{} },
+        // As proc_macro_hack has it: the derive of an item writes the macro that the next line calls.
+        .{ "fn f() -> u8 { #[derive(m::Show)] enum I {} made!() }", 1, &.{"enum I { }"}, &.{} },
+        .{ "static X: u8 = { #[derive(m::Show)] enum I {} made!() };", 1, &.{"enum I { }"}, &.{} },
+        .{ "macro_rules! date { () => {{ #[derive(m::Show)] enum I {} made!() }} } fn f() -> u8 { date!() }", 1, &.{"enum I { }"}, &.{} },
+        .{ "fn f() -> u8 { #[cfg_attr(all(), derive(m::Show))] #[m::wrap] enum I {} { made!() } }", 2, &.{ "=> enum I { }", "# [ m :: wrap ] enum I { }" }, &.{} },
+        .{ "fn f() -> u8 { let x = made!(); #[derive(m::Show)] enum I {} x }", 1, &.{"enum I { }"}, &.{"made"} },
+        .{ "macro_rules! date { () => {{ #[derive(m::Show)] enum I {} made!() }} } static X: u8 = date!();", 1, &.{"enum I { }"}, &.{} },
         .{ "#[derive(m::Show)] struct A { #[other] a: u8 } struct B { #[show] b: u8 }", 1, &.{"struct A { # [ other ] a : u8 }"}, &.{ "other", "show" } },
         // The answer replaces the item, whose later attributes act on it. A cfg acts first.
         .{ "use m::wrap; #[wrap(a, b)] #[inline] /// Text\npub fn f() {}", 1, &.{"a , b => # [ inline ] # [ doc = \" Text\" ] pub fn f ( ) { }"}, &.{} },
