@@ -12,7 +12,7 @@ const Subject = struct {
         const i = @backingInt(e);
         const t = s.t.expr_ty[i];
         if (s.t.adjust_at[i] != s.t.adjust_at[i + 1]) return error.GapAdjustedScrutinee;
-        if (s.ts.tag(t) == .tuple) return .{ .t = t, .value = try s.operand(e) };
+        if (s.ts.tag(t) == .tuple) return .{ .t = t, .value = try scrutinee(s, e) };
         if (s.ts.tag(t) != .prim) return error.GapAggregatePattern;
         try scalar(s, t);
         return .{ .t = t, .value = try s.operand(e) };
@@ -211,10 +211,54 @@ pub fn match(s: anytype, e: hir.Expr, d: g.Place) anyerror!void {
     try s.end(mark, o);
 }
 
-pub fn condition(s: anytype, e: hir.Expr, yes: g.Block, no: g.Block) anyerror!void {
+pub fn scrutinee(s: anytype, e: hir.Expr) anyerror!g.Operand {
+    const i = @backingInt(e);
+    if (s.t.adjust_at[i] == s.t.adjust_at[i + 1]) switch (s.h.exprs[i]) {
+        .local, .field => return s.read(s.t.expr_ty[i], try s.place(e)),
+        .path => if (s.t.resolution[i] == .local) return s.read(s.t.expr_ty[i], try s.place(e)),
+        else => {},
+    };
+    return s.operand(e);
+}
+
+pub fn conditional(s: anytype, e: hir.Expr, d: g.Place) anyerror!void {
+    const i = @backingInt(e);
+    const v = s.h.exprs[i].if_;
+    const o = s.h.expr_origins[i];
+    const yes = try s.block();
+    const no = try s.block();
+    const join = try s.block();
+    const mark = s.active.items.len;
+    const legacy = s.edition != .rust2024 and s.edition != .blaze;
+    var keep = mark;
+    try condition(s, v.cond, yes, no, if (legacy) &keep else null, 0);
+    s.start(yes);
+    try s.into(v.then, d);
+    try s.end(keep, o);
+    try s.deaths(mark, o);
+    s.finish(.{ .goto = join }, o);
+    s.start(no);
+    try s.optional(v.else_, d, o);
+    try s.end(mark, o);
+    s.finish(.{ .goto = join }, o);
+    s.start(join);
+}
+fn condition(s: anytype, e: hir.Expr, yes: g.Block, no: g.Block, legacy: ?*usize, depth: usize) anyerror!void {
+    if (depth >= 256) return error.GapConditionDepth;
     const i = @backingInt(e);
     const o = s.h.expr_origins[i];
     const mark = s.active.items.len;
+    if (s.h.exprs[i] == .binary and s.h.exprs[i].binary.op == .and_ and legacy == null) {
+        const pair = s.h.exprs[i].binary;
+        const more = try s.block();
+        const failed = try s.block();
+        try condition(s, pair.lhs, more, no, null, depth + 1);
+        s.start(failed);
+        try s.deaths(mark, o);
+        s.finish(.{ .goto = no }, o);
+        s.start(more);
+        return condition(s, pair.rhs, yes, failed, null, depth + 1);
+    }
     if (s.h.exprs[i] == .let_) {
         const l = s.h.exprs[i].let_;
         const subject = try Subject.evaluate(s, l.value);
@@ -222,7 +266,9 @@ pub fn condition(s: anytype, e: hir.Expr, yes: g.Block, no: g.Block) anyerror!vo
         const failure = try s.block();
         try subject.decide(s, l.pat, enter, failure, 0, false);
         s.start(failure);
-        try s.deaths(mark, o);
+        if (legacy) |keep| {
+            keep.* = s.active.items.len;
+        } else try s.deaths(mark, o);
         s.finish(.{ .goto = no }, o);
         s.start(enter);
         try subject.bind(s, l.pat, true, 0);

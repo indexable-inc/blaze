@@ -152,7 +152,7 @@ const Builder = struct {
         try s.locals.append(s.a, .{ .ty = t, .mutable = mut, .name = name, .origin = o });
         return @fromBackingInt(id);
     }
-    fn place(s: *Builder, e: E) anyerror!P {
+    pub fn place(s: *Builder, e: E) anyerror!P {
         if (s.depth >= 256) return error.GapPlaceDepth;
         s.depth += 1;
         defer s.depth -= 1;
@@ -298,7 +298,7 @@ const Builder = struct {
         }
         return .{ .start = at, .len = count };
     }
-    fn optional(s: *Builder, e: hir.Opt(E), d: P, o: O) anyerror!void {
+    pub fn optional(s: *Builder, e: hir.Opt(E), d: P, o: O) anyerror!void {
         if (e.unwrap()) |v| return s.into(v, d);
         try s.assign(d, .{ .use = unit }, o);
     }
@@ -409,21 +409,7 @@ const Builder = struct {
                 try s.assign(d, .{ .aggregate = .{ .kind = kind, .fields = try s.fields(v, null) } }, o);
             },
             .match => try pattern.match(s, e, d),
-            .if_ => |v| {
-                const yes = try s.block();
-                const no = try s.block();
-                const join = try s.block();
-                try pattern.condition(s, v.cond, yes, no);
-                s.start(yes);
-                try s.into(v.then, d);
-                try s.end(mark, o);
-                s.finish(.{ .goto = join }, o);
-                s.start(no);
-                try s.optional(v.else_, d, o);
-                try s.end(mark, o);
-                s.finish(.{ .goto = join }, o);
-                s.start(join);
-            },
+            .if_ => try pattern.conditional(s, e, d),
             .block => |v| {
                 const exit = if (v.labelled) try s.block() else null;
                 if (exit) |x| s.labels[i] = .{ .exit = x, .head = null, .dest = d, .mark = mark };
@@ -445,7 +431,7 @@ const Builder = struct {
                                 continue;
                             }
                             const base = s.active.items.len;
-                            const value = if (l.init.unwrap()) |init| try s.operand(init) else null;
+                            const value = if (l.init.unwrap()) |init| (if (s.h.pats[@backingInt(l.pat)] == .tuple) try pattern.scrutinee(s, init) else try s.operand(init)) else null;
                             const before = s.active.items.len;
                             try s.bind(l.pat, value, at);
                             const bindings = s.active.items[before..];
