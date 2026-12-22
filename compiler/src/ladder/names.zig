@@ -574,7 +574,7 @@ test "rust.session directory and explicit workspace select the same dependency c
     var waits = Io.Writer.Allocating.init(a);
     errdefer std.debug.print("{s}", .{waits.written()});
     try t.expectEqual(1, try runStage(a, t.io, &.{root}, 5, null, 1, false, .items, true, &waits.writer));
-    for ([_]S{ "unresolved_path: Absent", "blocked names blocked by names: unresolved_path: Absent  leaf  ", "leaf" ++ std.fs.path.sep_str ++ "src" ++ std.fs.path.sep_str ++ "lib.rs:1: pub type T=Absent;" }) |text|
+    for ([_]S{ "unresolved_path: Absent", "blocked items refused name", "blocked names blocked by names: unresolved_path: Absent  leaf  ", "leaf" ++ std.fs.path.sep_str ++ "src" ++ std.fs.path.sep_str ++ "lib.rs:1: pub type T=Absent;" }) |text|
         try t.expect(std.mem.indexOf(u8, waits.written(), text) != null);
     try tmp.dir.writeFile(t.io, .{ .sub_path = "leaf/src/lib.rs", .data = "pub type T=u8;" });
     try tmp.dir.writeFile(t.io, .{ .sub_path = "sysroot/src/lib.rs", .data = "fn bad(_: Missing) {}" });

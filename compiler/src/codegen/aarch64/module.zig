@@ -266,8 +266,9 @@ fn emit(comptime fused: bool, comptime ipra: bool, allocator: Allocator, module:
         // Publish all offsets before workers copy. Each relocation only
         // writes its own function, so patch directly in the destination.
         var total: usize = 0;
-        for (results) |*result| {
+        for (results, module.functions.items) |*result, *f| {
             out.fn_frame_sizes.appendAssumeCapacity(try result.frame);
+            if (f.machine) |x| total = std.mem.alignForward(usize, total, @max(1, x.alignment / 4));
             out.fn_byte_offsets.appendAssumeCapacity(@intCast(total * 4));
             total += result.code().len;
             if (total > std.math.maxInt(u32) / 4) return error.AdrOutOfRange;
@@ -297,10 +298,12 @@ fn emit(comptime fused: bool, comptime ipra: bool, allocator: Allocator, module:
                     const result = &m.results[i];
                     const base = m.offsets[i] / 4;
                     @memcpy(m.words[base..][0..result.code().len], result.code());
+                    const end = if (i + 1 < m.offsets.len) m.offsets[i + 1] / 4 else m.words.len;
+                    @memset(m.words[base + result.code().len .. end], 0xd503201f); // NOP
                     for (result.calls.items) |cp| {
                         const at = base + cp.word_idx;
                         const delta = @as(i64, m.offsets[cp.callee] / 4) - at;
-                        m.words[at] = enc.bl(std.math.cast(i26, delta) orelse return error.BranchOutOfRange);
+                        m.words[at] = enc.relink(m.words[at], std.math.cast(i26, delta) orelse return error.BranchOutOfRange);
                     }
                     for (result.addresses.items) |fp| try patchAddress(m.words, base + fp.word_idx, fp.rd, m.offsets[fp.target_fn]);
                     for (result.rodata.items) |rp| try patchAddress(m.words, base + rp.word_idx, rp.rd, m.rodata + rp.rodata_offset);

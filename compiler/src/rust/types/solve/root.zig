@@ -896,7 +896,9 @@ pub fn Solver(comptime Q: type) type {
                 return .{ .value = try ts.make(.{ .tuple = .{ .elems = try ts.list(tys[0 .. tys.len - 1]) } }), .expected = items[1].term() };
             };
             switch (ts.tag(self)) {
-                .alias, .param, .placeholder, .dynamic => return null,
+                .param, .placeholder, .dynamic => return null,
+                // Only an impl for all types fits one, and its own bounds come first, below.
+                .alias => if (ts.get(self).alias.kind != .opaque_ or s.q.langOf(tr) != null) return null,
                 .adt => {},
                 // `n + x` with `x: u32` fits one impl, so a literal's `n` is that u32 and not
                 // the default. The language's own impls for `uN` take `uN` alone.

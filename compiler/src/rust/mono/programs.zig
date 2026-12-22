@@ -37,13 +37,59 @@ pub const packaged = [_]Packaged{
 };
 
 /// Std is linked, but only what `main` reaches becomes code.
-pub const head = "#![no_main]\n#![feature(specialization, core_intrinsics, f16, f128)]\n#![allow(incomplete_features, internal_features)]\n#[unsafe(no_mangle)] pub extern \"C\" fn main(count: i32, _: *const *const u8) -> i32 { run() ^ (count - 1) }\n";
+pub const head = "#![no_main]\n#![feature(specialization, core_intrinsics, extern_types, ptr_metadata, f16, f128)]\n#![allow(incomplete_features, internal_features)]\n#[unsafe(no_mangle)] pub extern \"C\" fn main(count: i32, _: *const *const u8) -> i32 { run() ^ (count - 1) }\n";
 /// Whole programs as a person writes them, with std's own start.
 pub const whole = [_]Program{
     .{ .name = "hello", .body = "fn main() { println!(\"hello\"); }\n" },
     .{ .name = "panics", .body = "fn check(x: usize) { if x == 1 { panic!(\"stopped at {x}\"); } }\nfn main() { println!(\"before\"); check(std::env::args().count()); println!(\"after\"); }\n" },
 };
 pub const all = [_]Program{
+    .{ .name = "object_impls", .body =
+    \\use core::fmt::{self, Display, Write};
+    \\trait Animal { fn legs(&self) -> i32; fn kind(&self) -> i32 where Self: Sized { 9 } }
+    \\trait Named { fn name(&self) -> i32; fn twice(&self) -> i32 { self.name() * 2 } }
+    \\struct Dog; struct Bird(i32);
+    \\impl Animal for Dog { fn legs(&self) -> i32 { 4 } }
+    \\impl Animal for Bird { fn legs(&self) -> i32 { self.0 } }
+    \\impl<'a> Named for dyn Animal + 'a { fn name(&self) -> i32 { self.legs() + 10 } }
+    \\impl<T: Animal> Named for T { fn name(&self) -> i32 { self.kind() } }
+    \\impl Display for dyn Animal { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(if self.legs() == 4 { "four" } else { "two" }) } }
+    \\impl dyn Animal { fn own(&self) -> i32 { self.legs() * 3 } }
+    \\struct Count(i32);
+    \\impl Write for Count { fn write_str(&mut self, s: &str) -> fmt::Result { for b in s.bytes() { self.0 = self.0.wrapping_mul(7).wrapping_add(b as i32); } Ok(()) } }
+    \\fn show<T: Display>(x: T) -> i32 { let mut c = Count(0); let _ = write!(c, "{x}"); c.0 & 1023 }
+    \\fn run() -> i32 {
+    \\    let all: [&'static dyn Animal; 2] = [&Dog, &Bird(2)];
+    \\    let mut sum = 0;
+    \\    for a in all { sum = sum * 31 + a.name() + a.twice() + a.own() + show(a); }
+    \\    (sum + Dog.name()) % 251
+    \\}
+    },
+    .{ .name = "foreign_items", .body =
+    \\unsafe extern "C" { static environ: *const *const u8; static mut optind: i32; #[link_name = "opterr"] static mut errors: i32; fn getopt(n: i32, v: *const *const u8, o: *const u8) -> i32; }
+    \\static HELD: i32 = 5;
+    \\fn run() -> i32 { unsafe {
+    \\    let before = optind; let at = &raw mut optind;
+    \\    let v = [c"p".as_ptr().cast::<u8>(), c"-a".as_ptr().cast(), c"-b".as_ptr().cast(), core::ptr::null()];
+    \\    errors = 0;
+    \\    let first = getopt(3, v.as_ptr(), c"ab".as_ptr().cast());
+    \\    let second = getopt(3, v.as_ptr(), c"ab".as_ptr().cast());
+    \\    (first - 97) + (second - 97) * 2 + *at * 10 + before * 50 + HELD + errors + environ.is_null() as i32
+    \\} }
+    },
+    .{ .name = "constant_checks", .body = "const ON: (bool, bool) = (core::intrinsics::overflow_checks(), core::intrinsics::ub_checks()); const HEX: u8 = { let mut n = 0u8; let mut i = 0; while i < 9 { n += i; i += 1; } n }; fn run() -> i32 { ON.0 as i32 + ON.1 as i32 * 2 + HEX as i32 }" },
+    .{ .name = "foreign_types", .body =
+    \\unsafe extern "C" { type Opaque; }
+    \\#[repr(C)] struct Head { size: i32, rest: Opaque }
+    \\fn both(p: *const Opaque) -> usize { p.to_raw_parts().0 as usize }
+    \\fn run() -> i32 {
+    \\    let x = [30i32, 7];
+    \\    let p = x.as_ptr() as *const Opaque; let () = core::ptr::metadata(p);
+    \\    let h = unsafe { &*(x.as_ptr() as *const Head) };
+    \\    let back: *const Opaque = core::ptr::from_raw_parts(x.as_ptr(), ());
+    \\    h.size + (both(p) == x.as_ptr() as usize) as i32 + (back == p) as i32 * 2 + size_of::<&Head>() as i32
+    \\}
+    },
     .{ .name = "unwrap_or", .body = "fn get(x: Option<i32>) -> i32 { x.unwrap_or(3) } fn run() -> i32 { get(Some(40)) - get(None) }" },
     .{ .name = "wrapping", .body = "fn run() -> i32 { (u32::MAX.wrapping_add(8).wrapping_mul(3) ^ 5u32.wrapping_sub(6)) as i32 & 127 }" },
     .{ .name = "swap", .body = "fn run() -> i32 { let mut a = 9; let mut b = 4; core::mem::swap(&mut a, &mut b); core::mem::replace(&mut a, 70) * 10 + b + a - 70 }" },
@@ -126,6 +172,81 @@ pub const all = [_]Program{
     \\    h = h.wrapping_mul(7) ^ 5u8.at() ^ 5u16.at().rotate_left(9);
     \\    h = h.wrapping_mul(7) ^ { let f = item; f(9) };
     \\    ((h ^ h >> 8 ^ h >> 16) & 255) as i32
+    \\}
+    },
+    .{ .name = "caught", .body =
+    \\#[repr(C)] struct Raised { class: u64, cleanup: usize, private: [u64; 6], code: i32 }
+    \\unsafe extern "C-unwind" { fn _Unwind_RaiseException(x: *mut Raised) -> i32; }
+    \\unsafe extern "C" { fn putchar(c: i32) -> i32; }
+    \\struct Say(u8);
+    \\impl Drop for Say { fn drop(&mut self) { unsafe { putchar(self.0 as i32); } } }
+    \\fn raise(x: *mut Raised) { unsafe { _Unwind_RaiseException(x); putchar(33); } }
+    \\fn deep(n: u8, x: *mut Raised) -> i32 {
+    \\    let _a = Say(97u8.wrapping_add(n));
+    \\    if n == 4 { raise(x); return 1 }
+    \\    let r = deep(n.wrapping_add(1), x);
+    \\    let _b = Say(65);
+    \\    r ^ unsafe { putchar(66) }
+    \\}
+    \\struct Job { x: *mut Raised, kept: [u64; 9], got: i32 }
+    \\fn attempt(data: *mut u8) { let job = unsafe { &mut *(data as *mut Job) }; job.got = deep(0, job.x); }
+    \\fn caught(data: *mut u8, x: *mut u8) { let job = unsafe { &mut *(data as *mut Job) }; job.got = unsafe { (*(x as *mut Raised)).code }; }
+    \\fn once(seed: u64) -> i32 {
+    \\    let mut x = Raised { class: seed, cleanup: 0, private: [0; 6], code: 42 };
+    \\    let mut job = Job { x: &mut x, kept: [seed; 9], got: 0 };
+    \\    let f = seed as f64 * 0.5;
+    \\    let hit = unsafe { core::intrinsics::catch_unwind(attempt, &mut job as *mut Job as *mut u8, caught) };
+    \\    unsafe { putchar(if hit as i32 == 1 { 67 } else { 45 }); putchar(10); }
+    \\    (job.got ^ job.kept[8] as i32 ^ f as i32) & 127
+    \\}
+    \\fn run() -> i32 { once(8) ^ once(70) << 1 }
+    },
+    .{ .name = "resumed", .body =
+    \\struct Say(u8);
+    \\unsafe extern "C" { fn putchar(c: i32) -> i32; }
+    \\impl Drop for Say { fn drop(&mut self) { unsafe { putchar(self.0 as i32); } } }
+    \\fn run() -> i32 {
+    \\    let r = std::panic::catch_unwind(|| { let _a = Say(97); std::panic::resume_unwind(Box::new(7i32)); });
+    \\    match r { Ok(()) => 1, Err(x) => match x.downcast::<i32>() { Ok(n) => *n, Err(_) => 2 } }
+    \\}
+    },
+    .{ .name = "panicked", .body =
+    \\struct Say(u8);
+    \\unsafe extern "C" { fn putchar(c: i32) -> i32; }
+    \\impl Drop for Say { fn drop(&mut self) { unsafe { putchar(self.0 as i32); } } }
+    \\fn run() -> i32 {
+    \\    let r = std::panic::catch_unwind(|| { let _a = Say(97); let n = std::env::args().count(); panic!("gone {}", n); });
+    \\    match r { Ok(()) => 1, Err(x) => match x.downcast::<String>() { Ok(s) => s.len() as i32, Err(_) => 2 } }
+    \\}
+    },
+    .{ .name = "formats", .body =
+    \\macro_rules! nine { () => { 9 } }
+    \\macro_rules! nest { ($($t:tt)*) => { format_args!($($t)*) } }
+    \\fn show(a: std::fmt::Arguments) { println!("{:?} {}", a.as_str(), a) }
+    \\fn payload(f: fn()) -> i32 {
+    \\    let x = std::panic::catch_unwind(f).unwrap_err();
+    \\    if let Some(s) = x.downcast_ref::<&'static str>() { println!("str {s}"); 1 } else { println!("String {}", x.downcast_ref::<String>().unwrap()); 2 }
+    \\}
+    \\fn run() -> i32 {
+    \\    let x = 1; let w = 5usize;
+    \\    show(format_args!(""));
+    \\    show(format_args!("plain {{}}"));
+    \\    show(format_args!("A {} {} {} {}", 3, 0xffu8, "s{}\n", r"raw"));
+    \\    show(format_args!("B {} {} {}", -1, 'c', true));
+    \\    show(format_args!("D {:?} {:?} {:5}", 3, "s", 3));
+    \\    show(format_args!("E {0} {0:?} {0}", 7));
+    \\    show(format_args!("F {} {}", &8, (&(&"z"))));
+    \\    show(format_args!("G {} {}", nine!(), concat!("a", 1)));
+    \\    show(format_args!("H {:w$} {}", x, w));
+    \\    show(format_args!("I {} {}", format_args!("n{}{x}", x), nest!("m{:?}", x)));
+    \\    show(format_args!("J {0} {0}", format_args!("n{}", x)));
+    \\    show(format_args!("K {:?} {:9}", format_args!("n{}", x), format_args!("{:1$}", x, w)));
+    \\    show(format_args!("N {} {}", &mut 8, {8}));
+    \\    show(format_args!("O {} {}", 340282366920938463463374607431768211455u128, 1_0i8));
+    \\    show(format_args!("P {n} {n} {}", 1, n = 4));
+    \\    show(format_args!("Q {} {:1$}", x, 5));
+    \\    show(format_args!("S {} {}", &format_args!("n{}", x), format_args!("lit")));
+    \\    payload(|| panic!("plain")) | payload(|| panic!("gone {}", 3)) << 2 | payload(|| { let n = std::env::args().count(); panic!("gone {}", n) }) << 4
     \\}
     },
     .{ .name = "raw_compare", .body =

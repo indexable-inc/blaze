@@ -443,6 +443,17 @@ test "rust.body an object type that a body writes names a trait that has objects
     try table.end();
 }
 
+test "rust.body a parameter that `cfg` removes is no parameter" {
+    var table: Table = .{ .after = " #[lang=\"sized\"] trait Sized{} #[lang=\"copy\"] trait Copy{} impl Copy for u8{} trait T{fn m(&self,#[cfg(no)] x:Missing,y:u8)->u8; fn r<'a>(#[cfg(no)] x:&'a u8,y:&u8)->&u8;}" };
+    table.row("fn f()->u8{g(#[cfg(no)] x,1)} fn g(#[cfg(no)] x:Missing,y:u8)->u8{y}", null);
+    table.row("fn f()->u8{g(2,1)} fn g(#[cfg(no)] x:u8,y:u8)->u8{y}", .argument_count);
+    table.row("fn f()->u8{g(1)} fn g(#[cfg(all())] x:u8,#[cfg(no)] y:u8)->u8{x}", null);
+    table.row("fn f(x:fn(#[cfg(no)] Missing,u8)->u8)->u8{x(1)}", null);
+    table.row("fn f()->u8{let c=|#[cfg(no)] x:Missing,y:u8|y; c(1)}", null);
+    table.row("fn f(x:u8)->u8{x.m(1)} impl T for u8{fn m(&self,y:u8,#[cfg(no)] x:Missing)->u8{y} fn r<'a>(y:&u8)->&u8{y}}", null);
+    try table.end();
+}
+
 test "rust.body inference learns from every goal that has one answer" {
     const decl =
         \\ #[lang="sized"] trait Sized{} #[lang="copy"] trait Copy{} impl Copy for u8{}
@@ -1124,4 +1135,54 @@ test "rust.body a method's type may hold associated types that wait, and a param
     own.row("fn f<T:A>(t:&T)->u16{t.r()} trait A{fn r(&self)->u8;}", true);
     own.row("fn f(t:&S)->u8{t.r()} trait A{fn r(&self)->u8;}", .ambiguous_method);
     try own.end();
+}
+
+test "rust.body what follows an expression that never ends need not be const" {
+    var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} fn g()->u8{1} fn k(x:u8,y:u8){} const fn die()->!{loop{}}" };
+    const cases = [_]struct { []const u8, ?bool }{
+        .{ "const fn f()->u8{loop{} g()}", null },
+        .{ "const fn f()->u8{if false{loop{} g()}else{1}}", null },
+        .{ "const fn f(b:bool)->u8{if b{return 1}else{return 2}; g()}", null },
+        .{ "const fn f(b:bool)->u8{if b{return 1}; g()}", true },
+        .{ "const fn f()->u8{die(); g()}", null },
+        .{ "const fn f()->u8{let x:u8=return 1; g()}", null },
+        .{ "const fn f(){k(loop{},g())}", null },
+        .{ "const fn f(){k(g(),loop{})}", true },
+        .{ "const fn f(b:bool)->u8{loop{if b{break}} g()}", true },
+        .{ "const fn f()->u8{{loop{} 5}; g()}", null },
+        .{ "const fn f(b:bool)->u8{'a:{if b{break 'a;} return 1;} g()}", true },
+        .{ "const fn f(b:bool)->u8{loop{if b{break} continue; g();} 1}", null },
+        .{ "const fn f(b:u8)->u8{match b{1=>return 1,_=>loop{}} g()}", null },
+        .{ "const fn f(b:u8)->u8{match b{1=>return 1,_=>{}} g()}", true },
+    };
+    for (cases) |case| if (case[1]) |_| t.row(case[0], .not_const) else t.row(case[0], null);
+    try t.end();
+}
+
+test "rust.body a path through a qualified trait keeps the trait's arguments, and an opaque type meets the impl for all types" {
+    var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} trait Fe<I>{fn mk(i:I)->Self;} trait Pa<I=u8>{type E:Fe<I>; fn n(&self)->I;} trait Q{type G<T>:Fe<T>;} impl Fe<u8> for u16{fn mk(i:u8)->u16{1}} struct S; impl Pa<u8> for S{type E=u16; fn n(&self)->u8{1}}" };
+    t.row("fn f<I,F:Pa<I>>(i:I)->F::E{<F as Pa<I>>::E::mk(i)}", null);
+    t.row("fn f<I,J,F:Pa<I>+Pa<J>>(i:I)-><F as Pa<I>>::E{<F as Pa<I>>::E::mk(i)}", null);
+    t.row("fn f<I,J,F:Pa<I>+Pa<J>>(i:I)-><F as Pa<I>>::E{<F as Pa<J>>::E::mk(i)}", true);
+    t.row("fn f(i:u8)->u16{<S as Pa>::E::mk(i)}", null);
+    t.row("fn f(i:u8)->u16{<S as Pa<u8>>::E::mk(i)}", null);
+    t.row("fn f(i:u8)->u16{<S as Pa<u16>>::E::mk(i)}", true);
+    t.row("fn f<T,F:Q>(i:T)->F::G<T>{<F as Q>::G::<T>::mk(i)}", null);
+    t.row("fn f(s:S)->u8{<S as Pa<u8>>::n(&s)}", null);
+    try t.end();
+
+    // A function's opaque result meets the impl for all functions, which says what its arguments are.
+    var own: Table = .{ .after = " #[lang=\"sized\"] trait Z{} trait En<I>{} trait Ca<A>{type O; fn go(&self,a:A)->Self::O;} trait P<I>{type E:En<I>; fn p(&self,i:I)->Self::E;} struct W<I,E>(I,E); impl<I,E> Ca<I> for W<I,E>{type O=E; fn go(&self,i:I)->E{loop{}}} impl<I,E:En<I>,F:Ca<I,O=E>> P<I> for F{type E=E; fn p(&self,i:I)->E{loop{}}} fn tag<I,E:En<I>>()->impl Ca<I,O=E>{W::<I,E>(loop{},loop{})}" };
+    own.row("fn f<T,E:En<T>>(i:T)->E{tag().p(i)}", null);
+    own.row("fn f<T,U,E:En<T>>(i:T,u:U)->U{tag().p(i)}", true);
+    try own.end();
+}
+
+test "rust.body a parameter unsizes to a slice only by a bound and else derefs" {
+    var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} #[lang=\"unsize\"] trait U<T:?Z>{} #[lang=\"deref\"] trait D{#[lang=\"deref_target\"] type Target:?Z; fn deref(&self)->&Self::Target;} trait Bs:D<Target=[u8]>{}" };
+    t.row("fn f<B:D<Target=[u8]>>(b:&B)->&[u8]{b}", null);
+    t.row("fn f<B:Bs>(b:&B)->&[u8]{b}", null);
+    t.row("fn f<B>(b:&B)->&[u8]{b}", .mismatched_types);
+    t.row("fn f<B:U<[u8]>>(b:&B)->&[u8]{b}", null);
+    try t.end();
 }
