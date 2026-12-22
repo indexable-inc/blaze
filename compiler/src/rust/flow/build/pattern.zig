@@ -85,20 +85,28 @@ const Subject = struct {
                 const value = if (self.value == .move and s.t.pat_mode[i] == .move) try s.read(self.t, self.value.move) else self.value;
                 const moved = value == .move and s.t.pat_mode[i] == .move;
                 const l = s.h.pats[i].bind.local;
-                switch (s.binding) {
-                    .all => {},
-                    .look => if (moved) return look(s, l, self.t, value.move, s.h.pat_origins[i]),
-                    .take => if (moved) {
-                        _ = s.looks.remove(l);
-                    } else return,
+                const o = s.h.pat_origins[i];
+                const sub = if (nested(s, p)) |v| if (binds(s, v)) v else null else null;
+                const now = s.binding == .all or moved == (s.binding == .take);
+                if (now and !mode.declared) try s.declare(p, o);
+                // The parts come first, so that `x @ P(y)` copies `y` and then moves the whole. Two that
+                // cannot both have the value are met in the order of the source, and `x` stays in use.
+                const clash = if (sub) |v| try clashes(s, v, if (moved) .owned else switch (s.t.pat_mode[i]) {
+                    .move => .copied,
+                    .ref => |mut| if (mut == .mut) .changed else .lent,
+                }, 0) else false;
+                if (clash and s.binding != .all) return error.GapNestedBinding;
+                if (sub != null and !clash) try self.bind(s, sub.?, mode, depth + 1);
+                if (s.binding == .look and moved) {
+                    try look(s, l, self.t, value.move, o);
+                } else if (now) {
+                    if (s.binding == .take) _ = s.looks.remove(l);
+                    try s.initialize(p, value, o);
                 }
-                if (!mode.declared) try s.declare(p, s.h.pat_origins[i]);
-                try s.initialize(p, value, s.h.pat_origins[i]);
-                const sub = nested(s, p) orelse return;
-                if (!binds(s, sub)) return;
-                // Bindings on both sides may only look at the value.
-                if (moved or !try looks(s, p, 0)) return error.GapNestedBinding;
-                try self.bind(s, sub, mode, depth + 1);
+                if (clash) {
+                    try self.bind(s, sub.?, mode, depth + 1);
+                    if (now) try s.emit(.{ .fake_read = .{ .cause = .let, .place = try s.bound(l) } }, o);
+                }
             },
             .ref => |r| try (try self.through(s, s.t.pat_ty[@backingInt(r.pat)])).bind(s, r.pat, mode, depth + 1),
             .wild => {},
@@ -689,17 +697,19 @@ fn look(s: anytype, l: hir.Local, t: ty.Ty, from: g.Place, o: hir.Origin) !void 
     try s.looks.put(s.a, l, try s.project(r, .deref));
 }
 
-/// Every binding copies or borrows shared.
-fn looks(s: anytype, p: hir.Pat, depth: usize) anyerror!bool {
+/// Whether a binding inside `p` cannot have its part while the binding around it has the whole.
+fn clashes(s: anytype, p: hir.Pat, whole: enum { copied, owned, lent, changed }, depth: usize) anyerror!bool {
     if (depth >= 128) return error.GapPatternDepth;
+    if (whole == .copied) return false;
     const at = @backingInt(p);
     if (s.h.pats[at] == .bind) switch (s.t.pat_mode[at]) {
-        .move => if (!try s.copyable(s.t.local_ty[@backingInt(s.h.pats[at].bind.local)], 0)) return false,
-        .ref => |mut| if (mut == .mut) return false,
+        // Two moves are a use after a move already.
+        .move => if (whole != .owned and !try s.copyable(s.t.local_ty[@backingInt(s.h.pats[at].bind.local)], 0)) return true,
+        .ref => |mut| if (whole != .lent or mut == .mut) return true,
     };
     var i: usize = 0;
-    while (part(s, p, i)) |child| : (i += 1) if (!try looks(s, child, depth + 1)) return false;
-    return true;
+    while (part(s, p, i)) |child| : (i += 1) if (try clashes(s, child, whole, depth + 1)) return true;
+    return false;
 }
 
 fn declare(s: anytype, p: hir.Pat, depth: usize) anyerror!void {

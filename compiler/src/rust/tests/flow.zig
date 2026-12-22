@@ -1442,6 +1442,22 @@ test "rust.flow a type that names no lifetime sends as its fields say" {
     });
 }
 
+test "rust.flow a binding around others takes the whole after they have their parts" {
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f(p:P)->(P,i32) {match p {x @ P(_,n)=>(x,n)}} struct P(V,i32); struct V;", 0 },
+        .{ "fn f(p:P)->P {match p {x @ P(_,n) if n==1=>x, P(s,n)=>P(s,n)}} struct P(V,i32); struct V;", 0 },
+        .{ "fn f(p:P)->i32 {let ref x @ P(ref y,n)=p; g(y); x.1+n} struct P(V,i32); struct V; fn g(s:&V){}", 0 },
+        .{ "fn f(mut p:P)->i32 {let ref mut x @ P(_,n)=p; x.1=2; n} struct P(V,i32); struct V;", 0 },
+        .{ "fn f(p:P) {let x @ P(y,_)=p;} struct P(V,i32); struct V;", 382 },
+        .{ "fn f(p:P) {let x @ P(ref y,_)=p;} struct P(V,i32); struct V;", 382 },
+        .{ "fn f(p:P) {let ref x @ P(y,_)=p;} struct P(V,i32); struct V;", 505 },
+        .{ "fn f(mut p:P) {let ref x @ P(ref mut y,_)=p;} struct P(V,i32); struct V;", 502 },
+        .{ "fn f(mut p:P) {let ref mut x @ P(ref mut y,_)=p;} struct P(V,i32); struct V;", 499 },
+        .{ "fn f(mut p:P) {let ref mut x @ P(ref y,_)=p;} struct P(V,i32); struct V;", 502 },
+        .{ "fn f(mut p:P) {let ref mut x @ P(y,_)=p;} struct P(V,i32); struct V;", 505 },
+    });
+}
+
 test "rust.flow a borrowed constant lives forever" {
     try sources(false, [_]struct { []const u8, u16 }{
         .{ "fn f()->&'static [i32] {const S:&[i32]=&[1,-2]; S}", 0 },
