@@ -385,12 +385,13 @@ pub fn given(c: anytype, e: Expr, raw: T) !void {
     try if (k == .adt) c.annotate(k.adt.args, .{ .args = e }) else c.annotate(raw, .{ .owner = e });
 }
 
-fn selfType(c: anytype, owner: Def) !T {
+/// What `Self` stands for: for `impl Tr for <u8 as Of>::It`, the type that this names.
+pub fn selfType(c: anytype, owner: Def) !T {
     if (c.q.kind(owner) == .trait) {
         if (comptime @hasDecl(@TypeOf(c.q.*), "param")) return c.q.param(owner);
         return error.TraitSelfFacts;
     }
-    return fold.erase(c.ts, try c.q.typeOf(owner));
+    return calls.normalized(c, try fold.erase(c.ts, try c.q.typeOf(owner)));
 }
 
 /// The same type twice: in `raw` it has the lifetimes that the source gives.
@@ -517,7 +518,7 @@ pub fn record(c: anytype, e: Expr, p: *const hir.Path) !?T {
         .qualified, .ty => {},
         .res => |r| switch (r) {
             .self_type => |d| if (c.q.kind(d) == .impl) {
-                const own = c.ts.get(try c.q.typeOf(d));
+                const own = c.ts.get(try selfType(c, d));
                 if (own == .adt) for ((try c.q.adt(own.adt.def)).variants) |v| {
                     if (c.q.kind(v.def) == .variant and c.q.name(v.def) == p.rest[0]) return null;
                 };
