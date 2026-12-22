@@ -272,6 +272,11 @@ test "rust.code a written cast adjusts its operand once" {
     try rows.end();
 }
 
+test "rust.code a comparison as an index fills the register that a failed check passes on" {
+    const items = "#[lang=\"panic_bounds_check\"] fn failed(i:usize,_:usize)->!{while i<9 {} loop{}} ";
+    try @import("../programs.zig").expectSource(items ++ "fn at(b:u16,a:[i32;2])->i32{a[(b==1) as usize]} fn f()->i32{at(1,[5,30])+at(2,[7,5])}", 37);
+}
+
 test "rust.code a whole and copies of its parts are bound together" {
     var rows: @import("../programs.zig").Rows = .{};
     const items = "#[lang=\"copy\"] trait Copy {} #[lang=\"panic_bounds_check\"] fn bounds(i:usize,n:usize)->!{loop{}} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} #[lang=\"drop_glue\"] unsafe fn glue<T:?Sized>(_:&mut T){} impl<T:?Sized> Copy for *mut T{} " ++

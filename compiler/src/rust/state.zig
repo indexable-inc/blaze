@@ -146,7 +146,6 @@ pub const Gap = error{
     GapExhaustive,
     GapExpectedPanic,
     GapExplicitDiscriminant,
-    GapExportName,
     GapExposedAddress,
     GapExpressionDepth,
     GapExternalAssemblySymbol,

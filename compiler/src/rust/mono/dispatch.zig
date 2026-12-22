@@ -37,7 +37,12 @@ pub fn linkage(q: *Worker, d: Def) enum { external, weak, other } {
 fn defined(q: *Worker, d: Def) !?Symbol {
     if (has(q, d, "panic_handler")) return .{ .name = try q.symbol("panic_impl"), .kind = .hook };
     if (has(q, d, "rustc_std_internal_symbol")) return .{ .name = q.name(d), .kind = .internal };
-    return if (has(q, d, "no_mangle")) .{ .name = q.name(d), .kind = .exported } else null;
+    return if (exported(q, d)) |name| .{ .name = name, .kind = .exported } else null;
+}
+
+/// The symbol that `#[export_name]` gives a definition, or `#[no_mangle]` leaves it.
+pub fn exported(q: *Worker, d: Def) ?ids.Symbol {
+    return q.db.crates[d.crate].metadata.items[d.index].export_name orelse if (has(q, d, "no_mangle")) q.name(d) else null;
 }
 
 /// `#[track_caller]`, on the function or on the trait method it implements.
