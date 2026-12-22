@@ -5,7 +5,9 @@ const typed = @import("../body/typed.zig");
 const ty = @import("../types/ty.zig");
 const ids = @import("../ids.zig");
 const g = @import("graph.zig");
+pub const stored = @import("stored.zig");
 pub const coroutine = @import("drops/coroutine.zig");
+pub const tidy = @import("drops/tidy.zig");
 pub const build = @import("build/mod.zig").build;
 pub const validate = @import("validate.zig").validate;
 pub const Part = @import("build/facts.zig").Part;
@@ -124,15 +126,15 @@ fn closure(a: std.mem.Allocator, ts: ty.Types, q: anytype, h: *const hir.Body, t
         .fault => |f| return .{ .fault = f },
         .body => |x| x,
     };
-    if (facts.coroutine == null or facts.part == .proof) return .{ .bodies = try a.dupe(g.Body, &.{done}) };
+    if (facts.coroutine == null) return .{ .bodies = try a.dupe(g.Body, &.{done}) };
     const owned = facts.behavior.get(done.locals[1].ty) == .drop;
     const pair = if (facts.coroutine.?.kind == .gen) try coroutine.generator(a, ts, &done, c.record.yield_ty, owned) else try coroutine.future(a, ts, &done, owned);
     return .{ .bodies = try a.dupe(g.Body, &.{ try expand(a, ts, q, facts, &pair.resume_body), try expand(a, ts, q, facts, &pair.drop_body) }) };
 }
+/// Every drop stays a question about its type. See `stored.zig`.
 fn expand(a: std.mem.Allocator, ts: ty.Types, q: anytype, facts: @import("build/facts.zig").Facts, b: *const g.Body) !g.Body {
-    const out = try @import("drops/glue.zig").expand(a, ts, q, facts.cache orelse return error.MissingSolverCache, b);
-    if (out.blocks.ptr != b.blocks.ptr) try validate(&out);
-    return out;
+    const lowered = try @import("drops/boxes.zig").lower(a, ts, q, facts.cache orelse return error.MissingSolverCache, b);
+    return tidy.tidy(a, lowered);
 }
 pub fn lower(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body) !Result {
     return finish(a, ts, b, null, .{});
@@ -140,7 +142,7 @@ pub fn lower(a: std.mem.Allocator, ts: ty.Types, b: *const g.Body) !Result {
 pub fn finish(a: std.mem.Allocator, ts: ty.Types, built: *const g.Body, q: anytype, proven: @import("build/facts.zig").Facts) !Result {
     try validate(built);
     const plan = try @import("linear.zig").plan(a, ts, built, proven);
-    // What an instance owes depends on its types, so this runs for each one.
+    // Where a linear obligation depends on the arguments, this runs again for each of them.
     if (try @import("check/init.zig").check(a, ts, built, plan)) |f| return .{ .fault = f };
     const settled = try @import("teardown.zig").settle(a, built, plan.reached);
     const b = &settled;
@@ -148,7 +150,6 @@ pub fn finish(a: std.mem.Allocator, ts: ty.Types, built: *const g.Body, q: anyty
     // What the graph drops depends on the values of opaque types, and nothing below is proved of them.
     var facts = proven;
     if (facts.cache) |c| facts.cache = c.proved orelse c;
-    if (facts.part == .proof) return .{ .body = b.* };
     const body = try @import("drops/mod.zig").elaborate(a, ts, q, b, facts);
     try validate(&body);
     if (facts.coroutine != null) return .{ .body = body };

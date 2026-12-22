@@ -64,6 +64,7 @@ pub const SsaBuilder = struct {
     param_types: [MAX_PARAMS]IrType = @splat(.void),
     param_count: u8 = 0,
     ret_type: IrType = .u64,
+    convention: ssa.convention.Choice = .system,
 
     insts: std.MultiArrayList(Inst) = .{},
     call_args: std.ArrayListUnmanaged(ValueId) = .empty,
@@ -91,6 +92,13 @@ pub const SsaBuilder = struct {
         for (params, 0..) |pt, i| {
             b.param_types[i] = pt;
         }
+        return b;
+    }
+
+    /// A function that is called with `sig`.
+    pub fn define(allocator: Allocator, name: []const u8, sig: ssa.Signature) !SsaBuilder {
+        var b = try init(allocator, name, sig.params, sig.result);
+        b.convention = sig.convention;
         return b;
     }
 
@@ -399,9 +407,9 @@ pub const SsaBuilder = struct {
         return self.emitBody(.{ .op = .stack_alloc, .ty = .ptr, .lhs = ssa.convention.of(target).saved(), .rhs = 16, .aux = @backingInt(target) });
     }
 
-    pub fn argumentArea(self: *SsaBuilder, area: ssa.Area, size: u32) !ValueId {
+    pub fn argumentArea(self: *SsaBuilder, area: ssa.Area, size: u32, follows: ssa.convention.Choice) !ValueId {
         self.flushPendingStores();
-        return self.emitBody(.{ .op = .argument_area, .ty = .ptr, .lhs = size, .aux = @backingInt(area) });
+        return self.emitBody(.{ .op = .argument_area, .ty = .ptr, .lhs = size, .rhs = @backingInt(follows), .aux = @backingInt(area) });
     }
 
     pub fn stackAlloc(self: *SsaBuilder, size_bytes: u32, alignment: u32) !ValueId {
@@ -612,7 +620,12 @@ pub const SsaBuilder = struct {
         for (args[first..], sig.params) |arg, expected| {
             if (arg >= self.insts.len or expected == .void or self.insts.items(.ty)[self.resolve(arg)] != expected) return error.CallArgumentType;
         }
-        if (sig.variadic) {
+        const kind: IrType = switch (sig.convention) {
+            .system => if (sig.variadic) .variadic_ptr else .ptr,
+            .sysv => .sysv_ptr,
+            .win64 => .win64_ptr,
+        };
+        if (kind != .ptr) {
             const fnptr = switch (callee) {
                 .direct => |id| try self.fnPtr(id),
                 .indirect => |ptr| ptr,
@@ -620,7 +633,7 @@ pub const SsaBuilder = struct {
             if (fnptr >= self.insts.len) return error.InvalidCallee;
             const t = self.insts.items(.ty)[self.resolve(fnptr)];
             if (t != .ptr and t != .u64) return error.InvalidCallee;
-            return self.callIndirect(try self.reinterpret(fnptr, .variadic_ptr), sig.result, args);
+            return self.callIndirect(try self.reinterpret(fnptr, kind), sig.result, args);
         }
         return switch (callee) {
             .direct => |id| self.call(id, sig.result, args),

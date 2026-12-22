@@ -215,7 +215,7 @@ pub const Dispatch = struct {
 
     pub fn resolve(self: *Dispatch, queue: anytype, key: T) !T {
         const ts = queue.ts;
-        if (ts.tag(key) != .fn_def or queue.closures.items.contains(key)) return key;
+        if (ts.tag(key) != .fn_def or queue.made.contains(key)) return key;
         const f = ts.get(key).fn_def;
         if (self.resolved.get(key)) |t| return t;
         if (queue.q.langOf(f.def) == .drop_glue) {
@@ -375,7 +375,7 @@ pub fn assertions(queue: anytype, b: g.Body, depth: u32) !?*Assertions {
             if (!queue.ids.contains(key)) {
                 const n = std.math.cast(u32, queue.jobs.items.len) orelse return error.TooManyInstances;
                 try queue.ids.put(queue.a, key, .{ .id = n, .signature = target.signature, .location = target.location });
-                try queue.jobs.append(queue.a, .{ .key = key, .depth = depth + 1, .bounds = target.id, .c = false });
+                try queue.jobs.append(queue.a, .{ .key = key, .depth = depth + 1, .bounds = target.id });
                 queue.out.chain = @max(queue.out.chain, depth + 1);
             }
         }
@@ -448,48 +448,12 @@ pub fn reachable(a: std.mem.Allocator, b: g.Body, unwinds: bool) ![]bool {
 // Empty and single-field environments retain closure identity only in function keys.
 
 const A = std.mem.Allocator;
-const Child = struct { body: g.Body, signature: T };
-
-/// The bodies that flow builds for the closures inside an item, found by the item a call names.
-pub const Family = struct {
-    items: IdMap(T, Child) = .empty,
-
-    pub fn add(self: *Family, queue: anytype, children: []const g.Body) !void {
-        const ts = queue.ts;
-        const a = queue.a;
-        for (children) |child| {
-            if (child.args == 0 or child.locals.len <= child.args) return error.InvalidClosureBody;
-            const receiver = ts.get(child.locals[1].ty);
-            const closure = if (receiver == .ref) ts.get(receiver.ref.ty) else receiver;
-            if (closure != .closure or closure.closure.def != child.owner) return error.InvalidClosureReceiver;
-            const key = try ts.make(.{ .fn_def = .{ .def = child.owner, .args = closure.closure.args } });
-            if (self.items.contains(key)) continue;
-            const parts = try a.alloc(ty.Arg, child.args + 1);
-            for (parts[0..child.args], child.locals[1..][0..child.args]) |*arg, local| arg.* = .of(.ty, try queue.represent(local.ty, T.no_args));
-            parts[child.args] = .of(.ty, try queue.represent(child.locals[0].ty, T.no_args));
-            const sig = try ts.make(.{ .sig = .{ .tys = try ts.list(parts), .flags = .{}, .abi = .empty } });
-            // A scoring lane drops the parent's arena before visiting the child.
-            const promote = @import("../flow/build/promote.zig");
-            var body = try promote.columns(a, child);
-            body.promoted = try promote.Promotions.dupe(a, child.promoted);
-            const asms = try a.dupe(g.Asm, child.asms);
-            for (asms) |*x| {
-                x.template = try a.dupe(std.meta.Elem(@TypeOf(x.template)), x.template);
-                x.clobber_abis = try a.dupe(ids.Symbol, x.clobber_abis);
-                x.operands = try a.dupe(g.Asm.Operand, x.operands);
-            }
-            body.asms = asms;
-            try self.items.put(a, key, .{ .body = body, .signature = sig });
-        }
-    }
-};
-
 const Def = ids.Def;
 
 /// Calls the function that defines a declared symbol. Both sides must use the same registers.
-pub fn forward(a: std.mem.Allocator, ts: ty.Types, declared: ty.Sig, c: bool, target: ?code.calls.Instance, opts: code.calls.Options) !ssa.Function {
-    const outer = try registers(a, ts, declared, c, opts);
-    var b = try ssa.SsaBuilder.init(a, "", outer.params, outer.result);
+pub fn forward(a: std.mem.Allocator, ts: ty.Types, declared: ty.Sig, target: ?code.calls.Instance, opts: code.calls.Options) !ssa.Function {
+    const outer = try registers(a, ts, declared, opts);
+    var b = try ssa.SsaBuilder.define(a, "", outer);
     defer b.deinit();
     b.switchToBlock(try b.createBlock());
     const to = target orelse {
@@ -497,7 +461,7 @@ pub fn forward(a: std.mem.Allocator, ts: ty.Types, declared: ty.Sig, c: bool, ta
         try b.ret(null);
         return b.finish();
     };
-    const inner = try registers(a, ts, to.signature, ts.get(to.signature).sig.abi != .empty, opts);
+    const inner = try registers(a, ts, to.signature, opts);
     if (to.location or !std.mem.eql(ssa.IrType, outer.params, inner.params) or outer.result != inner.result) return error.GapInternalSymbolAbi;
     var args: [ssa.MAX_PARAMS]ssa.ValueId = undefined;
     for (args[0..outer.params.len], 0..) |*arg, i| arg.* = try b.param(@intCast(i));
@@ -507,33 +471,35 @@ pub fn forward(a: std.mem.Allocator, ts: ty.Types, declared: ty.Sig, c: bool, ta
     return b.finish();
 }
 
-fn registers(a: std.mem.Allocator, ts: ty.Types, signature: ty.Sig, c: bool, opts: code.calls.Options) !ssa.Signature {
-    const types = ts.items(ts.get(signature).sig.tys);
-    var plan = try abi.Plan.init(ts, types[types.len - 1].term(), c, opts);
+fn registers(a: std.mem.Allocator, ts: ty.Types, signature: ty.Sig, opts: code.calls.Options) !ssa.Signature {
+    const sig = ts.get(signature).sig;
+    const types = ts.items(sig.tys);
+    const foreign = try opts.follows(sig.abi);
+    var plan = try abi.Plan.init(ts, types[types.len - 1].term(), foreign, opts);
     for (types[0 .. types.len - 1]) |t| {
         // The other signature may hold the bytes in a register, which has the same type as this address.
-        if (try code.calls.inMemory(ts, t.term(), c, opts)) return error.GapInternalSymbolAbi;
+        if (try code.calls.inMemory(ts, t.term(), foreign != null, opts)) return error.GapInternalSymbolAbi;
         try plan.add(ts, t.term());
     }
     const result = plan.signature();
     // Words past the registers and a result in memory need a copy.
     if (plan.bytes() != 0 or result.result.isPair() or plan.count != result.params.len) return error.GapInternalSymbolAbi;
-    return .{ .params = try a.dupe(ssa.IrType, result.params), .result = result.result };
+    return .{ .params = try a.dupe(ssa.IrType, result.params), .result = result.result, .convention = result.convention };
 }
 
 pub fn thunk(a: std.mem.Allocator, ts: ty.Types, signature: ty.Sig, symbol: u32, opts: code.calls.Options) !ssa.Function {
     if (ts.tag(signature) != .sig) return error.InvalidSignature;
     const sig = ts.get(signature).sig;
-    if (!(opts.c_abi orelse return error.GapAbi).has(sig.abi)) return error.GapAbi;
+    const foreign = try opts.follows(sig.abi) orelse return error.GapAbi;
     if (sig.flags.variadic) return error.GapForeignVariadic;
     const types = ts.items(sig.tys);
     if (types.len == 0) return error.InvalidSignature;
     for (types) |arg| if (arg.sort != .ty) return error.InvalidSignature;
     const result = types[types.len - 1].term();
-    var plan = try abi.Plan.init(ts, result, true, opts);
+    var plan = try abi.Plan.init(ts, result, foreign, opts);
     for (types[0 .. types.len - 1]) |param| try plan.add(ts, param.term());
     const physical = plan.signature();
-    var b = try ssa.SsaBuilder.init(a, "", physical.params, physical.result);
+    var b = try ssa.SsaBuilder.define(a, "", physical);
     defer b.deinit();
     b.switchToBlock(try b.createBlock());
     // Both sides follow one convention, so every register passes through unread.
@@ -545,8 +511,8 @@ pub fn thunk(a: std.mem.Allocator, ts: ty.Types, signature: ty.Sig, symbol: u32,
     // The callee owns its argument area, so it gets a copy and not the caller's.
     if (plan.bytes() != 0) {
         const size = std.mem.alignForward(u32, plan.bytes(), 8);
-        const in = try b.argumentArea(.incoming, size);
-        const out = try b.argumentArea(.outgoing, size);
+        const in = try b.argumentArea(.incoming, size, physical.convention);
+        const out = try b.argumentArea(.outgoing, size, physical.convention);
         var at: u32 = 0;
         while (at < size) : (at += 8) try b.store64(out, try b.load64(in, at), at);
     }

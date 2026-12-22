@@ -61,7 +61,7 @@ test "rust.code unsizing through structs, to slices and to objects" {
     const prelude =
         \\#![feature(no_core,lang_items)] #![no_core] #![no_main]
         \\#[lang="pointee_sized"] trait PointeeSized {} #[lang="meta_sized"] trait MetaSized:PointeeSized {} #[lang="sized"] trait Sized:MetaSized {}
-        \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {fn drop(&mut self);} #[lang="panic_bounds_check"] const fn bounds(i:usize,n:usize)->!{loop{}}
+        \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {fn drop(&mut self);} #[lang="drop_glue"] fn drop_glue<T>(_: &mut T) {} #[lang="panic_bounds_check"] const fn bounds(i:usize,n:usize)->!{loop{}}
         \\#[lang="unsize"] trait Unsize<T:PointeeSized>:PointeeSized {} #[lang="coerce_unsized"] trait CoerceUnsized<T:PointeeSized>:Sized {}
         \\impl<'a,'b:'a,T:PointeeSized+Unsize<U>,U:PointeeSized> CoerceUnsized<&'a U> for &'b T {}
         \\impl<T:PointeeSized+Unsize<U>,U:PointeeSized> CoerceUnsized<*const U> for *const T {}
@@ -102,7 +102,7 @@ test "rust.code unsizing through structs, to slices and to objects" {
 test "rust.code pointers and integers behind a pattern" {
     const dispatch = @import("../programs.zig");
     const prelude =
-        \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {} #[lang="panic_bounds_check"] const fn bounds(i:usize,n:usize)->!{loop{}}
+        \\#[lang="copy"] trait Duplicable {} #[lang="drop"] trait Dispose {} #[lang="drop_glue"] fn drop_glue<T>(_: &mut T) {} #[lang="panic_bounds_check"] const fn bounds(i:usize,n:usize)->!{loop{}}
         \\#[lang="unsize"] trait Unsize<T:PointeeSized>:PointeeSized {} #[lang="coerce_unsized"] trait CoerceUnsized<T:PointeeSized>:Sized {}
         \\impl<'a,'b:'a,T:PointeeSized+Unsize<U>,U:PointeeSized> CoerceUnsized<&'a U> for &'b T {}
         \\impl<T:PointeeSized> Duplicable for *const T {} impl<T:PointeeSized> Duplicable for &T {}
@@ -119,6 +119,8 @@ test "rust.code pointers and integers behind a pattern" {
     var failed: usize = 0;
     for ([_][]const u8{
         "const fn run()->i32{let x=[1,30,7]; let b=many(&x); let s=see(&b); s[1]+s[2]}",
+        // Both operands of an operator have their types read through the pointer inside a box.
+        "#[lang=\"owned_box\"] struct Own<T:PointeeSized>(Solid<T>,()); struct Held{m:Own<[i32;3]>} const fn run()->i32{let mut x=[1,30,7]; let mut h=Held{m:Own(Solid{p:unsafe{transmute(&mut x)}},())}; h.m[1]+=6; h.m[1]+1}",
         "const fn run()->i32{let x=Inner{a:1,code:37}; let b=solid(&x); let c=b; unsafe{(*transmute::<refined!(*const Inner is !null),&Inner>(c.0.p)).code}}",
         "const fn run()->i32{let x:Pos=unsafe{transmute(37u32)}; let m=Maybe::Yes(x); match m{Maybe::Yes(v)=>unsafe{transmute::<Pos,i32>(v)},Maybe::No=>0}}",
         "const fn run()->i32{let m:Maybe<Pos>=unsafe{transmute(0u32)}; match m{Maybe::Yes(_)=>0,Maybe::No=>37}}",
@@ -132,7 +134,7 @@ test "rust.code pointers and integers behind a pattern" {
 
 test "rust.code a niche of sixteen bytes marks the other variants" {
     const prelude =
-        \\#[lang="copy"] trait Copy{} #[lang="drop"] trait Drop{fn drop(&mut self);} #[rustc_intrinsic] const unsafe fn transmute<T,U>(x:T)->U;
+        \\#[lang="copy"] trait Copy{} #[lang="drop"] trait Drop{fn drop(&mut self);} #[lang="drop_glue"] fn drop_glue<T>(_: &mut T) {} #[rustc_intrinsic] const unsafe fn transmute<T,U>(x:T)->U;
         \\#[rustc_builtin_macro(pattern_type)] macro_rules! refined {($($t:tt)*)=>{}}
         \\struct Pos(refined!(u128 is 1..)); struct Low(refined!(u128 is 0..=0xffff_ffff_ffff_ffff_0000_0000_0000_0000)); struct Neg(refined!(i128 is ..=-1));
         \\enum Maybe<T>{No,Yes(T)} enum Four<T>{A,B,Yes(T),C}
@@ -168,7 +170,7 @@ test "rust.code a type may hold a pointer to an array of itself" {
 
 test "rust.code constants read and write packed fields" {
     const prelude =
-        \\#[lang="copy"] trait Copy {} #[lang="drop"] trait Drop {fn drop(&mut self);} #[lang="panic_bounds_check"] const fn bounds(i:usize,n:usize)->!{loop{}}
+        \\#[lang="copy"] trait Copy {} #[lang="drop"] trait Drop {fn drop(&mut self);} #[lang="drop_glue"] fn drop_glue<T>(_: &mut T) {} #[lang="panic_bounds_check"] const fn bounds(i:usize,n:usize)->!{loop{}}
         \\#[repr(C,packed)] struct P{a:u8,n:u32,w:u64} #[repr(C,packed(2))] struct Two{a:u8,n:u64,s:[u16;2]} #[repr(C,packed)] struct Refs<'a>{a:u8,r:&'a i32,s:&'a [i32]}
         \\#[repr(C)] struct Whole{x:u32,y:u32} #[repr(C,packed)] struct Holds{a:u8,w:Whole,o:Maybe<u32>} enum Maybe<T>{No,Yes(T)}
         \\
@@ -191,7 +193,7 @@ test "rust.code constants read and write packed fields" {
 // The results are the ones of rustc.
 test "rust.code matches constants that hold a pattern type or a raw pointer" {
     const prelude =
-        \\#[lang="copy"] trait Copy{} #[lang="drop"] trait Drop{fn drop(&mut self);} #[lang="structural_peq"] trait Same{} #[rustc_intrinsic] const unsafe fn transmute<T,U>(x:T)->U;
+        \\#[lang="copy"] trait Copy{} #[lang="drop"] trait Drop{fn drop(&mut self);} #[lang="drop_glue"] fn drop_glue<T>(_: &mut T) {} #[lang="structural_peq"] trait Same{} #[rustc_intrinsic] const unsafe fn transmute<T,U>(x:T)->U;
         \\#[rustc_builtin_macro(pattern_type)] macro_rules! refined {($($t:tt)*)=>{}}
         \\struct Inner(refined!(u32 is 1..)); trait Zeroable{type Inner;} impl Zeroable for u32{type Inner=Inner;} struct Nz<T:Zeroable>(T::Inner); struct Fault(Nz<u32>); struct Raw(*const i32,u8);
         \\impl Same for Inner{} impl<T:Zeroable> Same for Nz<T>{} impl Same for Fault{} impl Same for Raw{}

@@ -1990,9 +1990,11 @@ pub fn Constraints(comptime Q: type) type {
                         const first = s.nodes;
                         const wanted = try s.land(x.term(), .fresh);
                         for (try s.all(wanted)) |p| if (p.node >= first) try s.both(p.node, try s.universal());
+                        try s.implied(wanted, 0);
                         try s.equate(wanted, y);
                     }
                     const wanted = try s.land(tys[tys.len - 1].term(), .fresh);
+                    try s.implied(wanted, 0);
                     s.out = .returned;
                     try s.sub(ret, wanted);
                 },

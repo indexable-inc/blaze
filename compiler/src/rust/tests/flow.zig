@@ -358,7 +358,7 @@ test "rust.flow alternatives, nested bindings and the rest of a slice bind" {
 // The results are the ones of rustc.
 test "rust.flow a pattern compares with a constant part by part" {
     const run = @import("programs.zig").expectSource;
-    const items = " #[lang=\"copy\"] trait Copy{} impl Copy for E{} impl Copy for P{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} #[lang=\"structural_peq\"] trait Same{} #[lang=\"eq\"] trait Equal<R:?Sized=Self>{fn eq(&self,o:&R)->bool;} " ++
+    const items = " #[lang=\"copy\"] trait Copy{} impl Copy for E{} impl Copy for P{} #[lang=\"drop\"] trait Drop{fn drop(&mut self);} #[lang=\"drop_glue\"] fn drop_glue<T>(_: &mut T) {} #[lang=\"structural_peq\"] trait Same{} #[lang=\"eq\"] trait Equal<R:?Sized=Self>{fn eq(&self,o:&R)->bool;} " ++
         "impl Equal for str{fn eq(&self,o:&str)->bool{let a=unsafe{&*(self as *const str as *const [u8])}; let b=unsafe{&*(o as *const str as *const [u8])}; match (a,b){([],[])=>true,([x],[y])=>*x==*y,([x,v],[y,w])=>*x==*y&&*v==*w,_=>false}}} " ++
         "struct P{x:i8,y:(bool,f64)} impl Same for P{} enum E{F,G(u8,i32),H{a:&'static u8}} impl Same for E{} " ++
         "const P0:P=P{x:-3,y:(true,0.5)}; const E0:E=E::G(7,-9); const E1:E=E::H{a:&4}; const S:&[i16]=&[1,2]; const T:&str=\"ab\"; const Z:&u8=&3; const N:f32=-1.5; const A:[E;2]=[E::F,E::G(1,2)]; ";
@@ -995,6 +995,17 @@ test "rust.flow an auto trait can rest on a bound that names no lifetime" {
 }
 
 // Every row was run through rustc.
+test "rust.flow the signature of a closure proves its own bounds" {
+    const n = " fn id<T>(x:&mut T)->&mut T{x} fn d<T,F:FnOnce(&mut T)->&mut T>(f:F){} fn two<T,F:FnOnce(&mut T)->(&mut T,u8)>(f:F){} fn need<'a,T:'a>(x:&'a u8){}";
+    try sources(false, [_]struct { []const u8, u16 }{
+        .{ "fn f<T>() {d::<T,_>(|x|id(x))}" ++ n, 0 },
+        .{ "fn f<T>() {two::<T,_>(|x|(id(x),1))}" ++ n, 0 },
+        .{ "fn f<T>() {|x:&u8|need::<'_,T>(x);}" ++ n, 0 },
+        .{ "fn f<'a,T>(o:&'a u8) {||need::<'a,T>(o);}" ++ n, 1 },
+    });
+}
+
+// Every row was run through rustc.
 test "rust.flow a signature proves what the arguments of its projections need" {
     const n = " fn need<'a,T:'a>(){} trait Id{type O;} impl<T> Id for T{type O=u8;} trait As<A>{type O;}";
     try sources(false, [_]struct { []const u8, u16 }{
@@ -1507,7 +1518,7 @@ test "rust.flow an opaque type captures an elided lifetime wherever the result n
         .{ false, "fn f(x:&u8)->Own<impl M> {Own(V{x})}" ++ opaques },
     }) |row| {
         errdefer std.debug.print("source: {s}\n", .{row[1]});
-        const r = try loweredIn(.rust2021, .whole, a, ts, symbols, try std.mem.concat(a, u8, &.{ row[1], " #[rustc_coinductive] #[lang=\"sized\"] trait S {} #[lang=\"copy\"] trait C {} #[lang=\"drop\"] trait D {fn release(&mut self);}" }));
+        const r = try loweredIn(.rust2021, .whole, a, ts, symbols, try std.mem.concat(a, u8, &.{ row[1], " #[rustc_coinductive] #[lang=\"sized\"] trait S {} #[lang=\"copy\"] trait C {} #[lang=\"drop\"] trait D {fn release(&mut self);} #[lang=\"drop_glue\"] fn drop_glue<T>(_: &mut T) {}" }));
         if (row[0]) try t.expect(try r.out == .body) else if (r.out) |out| try t.expect(out == .fault) else |e| try t.expectEqual(error.GapRegionConstraint, e);
     }
 }
@@ -1584,7 +1595,7 @@ test "rust.flow an opaque result captures what its edition says, and one with a 
 }
 
 test "rust.flow tail temporaries outlive the locals of their block before edition 2024" {
-    const items = " #[lang=\"sized\"] trait S {} #[lang=\"copy\"] trait C {} #[lang=\"drop\"] trait D {fn release(&mut self);}" ++
+    const items = " #[lang=\"sized\"] trait S {} #[lang=\"copy\"] trait C {} #[lang=\"drop\"] trait D {fn release(&mut self);} #[lang=\"drop_glue\"] fn drop_glue<T>(_: &mut T) {}" ++
         " struct Own(i32); impl D for Own {fn release(&mut self){}} struct Held(i32); impl D for Held {fn release(&mut self){}}" ++
         " fn both(x:&Own,y:&Held)->i32{0}";
     var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -1604,7 +1615,7 @@ test "rust.flow tail temporaries outlive the locals of their block before editio
     }
 }
 
-/// The destructors called on the way from one block, and where the first
+/// The types of the values that end on the way from one block, and where the first
 /// unwinds to. Drop flags are set exactly from the one call of two arguments on.
 fn releases(ts: ty.Types, b: *const g.Body, from: ?g.Block) !struct { defs: [2]u32, unwind: g.Unwind } {
     var defs: [2]u32 = @splat(0);
@@ -1614,24 +1625,23 @@ fn releases(ts: ty.Types, b: *const g.Body, from: ?g.Block) !struct { defs: [2]u
     var at: g.Block = from orelse .entry;
     for (0..b.blocks.len + 1) |_| switch (b.blocks[@backingInt(at)].terminator) {
         .goto => |next| at = next,
-        .drop => |d| at = d.target,
+        .drop => |d| {
+            at = d.target;
+            if (n == 0) unwind = d.unwind;
+            defs[n] = ts.get(b.locals[@backingInt(d.place.local)].ty).adt.def.raw();
+            n += 1;
+        },
         .switch_int => |v| at = if (live) b.targets[v.targets.start].block else v.otherwise.?,
         .call => |c| {
             at = c.target.?;
-            if (c.args.len == 2) {
-                live = true;
-                continue;
-            }
-            if (n == 0) unwind = c.unwind;
-            defs[n] = ts.get(c.callee.constant.ty).fn_def.def.raw();
-            n += 1;
+            live = true;
         },
         else => return .{ .defs = defs, .unwind = unwind },
     };
     return error.CyclicDrops;
 }
 
-const markers = " #[rustc_coinductive] #[lang=\"sized\"] trait S {} #[lang=\"unsize\"] trait Unsize<X:?S> {} #[lang=\"copy\"] trait C {} #[lang=\"drop\"] trait D {fn release(&mut self);} #[lang=\"add\"] trait A<R>{fn add(self,r:R)->i32;} impl A<i32> for &i32{fn add(self,r:i32)->i32{*self+r}} #[lang=\"deref\"] trait Deref{#[lang=\"deref_target\"] type Target:?S; fn deref(&self)->&Self::Target;}" ++ callables;
+const markers = " #[rustc_coinductive] #[lang=\"sized\"] trait S {} #[lang=\"unsize\"] trait Unsize<X:?S> {} #[lang=\"copy\"] trait C {} #[lang=\"drop\"] trait D {fn release(&mut self);} #[lang=\"drop_glue\"] fn drop_glue<T>(_: &mut T) {} #[lang=\"add\"] trait A<R>{fn add(self,r:R)->i32;} impl A<i32> for &i32{fn add(self,r:i32)->i32{*self+r}} #[lang=\"deref\"] trait Deref{#[lang=\"deref_target\"] type Target:?S; fn deref(&self)->&Self::Target;}" ++ callables;
 
 /// Runs every row, and names each one that fails on a line of its own.
 pub fn sources(comptime execute: bool, cases: anytype) !void {

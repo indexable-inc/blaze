@@ -84,16 +84,20 @@ per placeholder. Width and precision can share a count slot. The packet
 builder receives a byte template and a shared reference to the slots.
 The tests check the template and the call graph with synthetic language items.
 
-A generic body retains flag-guarded drops for parameter-dependent types.
-The instance builder reruns flow with concrete arguments. Ownership gaps
+`stored.zig` keeps one graph per generic body, of the library and of every crate.
+A drop whose type depends on a parameter stays in it as a question. An instance
+answers it in `drops/tidy.zig`: a drop that ends nothing goes, with its flag. Only
+two bodies get a graph for their arguments, through the same record with a wider
+key: one with `inline for` and one whose linear obligations depend on them. Ownership gaps
 distinguish missing language items, unresolved projections and unknown
 generic copy bounds so the ladder can report each cause separately.
 
 Drop flags guard individual leaves of tuples, structural records and closure
 environments. A consuming call moves the environment into the child graph.
 Moving a field out of a concrete type with a destructor reports E0509.
-Glue expands supported destructors
-and fields on normal and unwind paths. Enums with consecutive implicit
+A drop calls the one drop function of its type, an instance like any other.
+`mono/glue.zig` builds it: the destructor, then one call per field, on normal and
+unwind paths. Enums with consecutive implicit
 discriminants switch to the active fields. Array loops share the next index
 with their unwind path. Explicit discriminants and owned pointees remain open.
 `coroutine.pair` makes resume and cancellation graphs from checked yields.

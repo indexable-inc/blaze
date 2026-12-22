@@ -54,28 +54,55 @@ pub const Checks = struct {
         };
     }
 };
-/// The names of C's convention. On every target here `system` is another name for it.
+/// The conventions that have a name in Rust, `Rust`'s own aside. A name that is missing here or that
+/// `follows` refuses has no code yet, or the system has no such convention.
 pub const Foreign = struct {
-    c: Symbol,
-    system: Symbol,
-    /// A panic may leave through these.
-    c_unwind: Symbol,
-    system_unwind: Symbol,
+    names: [table.len]Symbol,
     const Symbol = @import("../ids.zig").Symbol;
+    const Meaning = enum { c, sysv, win64, efi, windows };
+    /// A panic may leave through each name with `-unwind` after it. The two rows of a name are neighbours.
+    const table = blk: {
+        const plain = [_]struct { []const u8, Meaning }{ .{ "C", .c }, .{ "system", .c }, .{ "cdecl", .c }, .{ "sysv64", .sysv }, .{ "win64", .win64 }, .{ "efiapi", .efi }, .{ "stdcall", .windows }, .{ "fastcall", .windows } };
+        var all: [plain.len * 2]struct { []const u8, Meaning } = undefined;
+        for (plain, 0..) |x, i| all[2 * i ..][0..2].* = .{ .{ x[0], x[1] }, .{ x[0] ++ "-unwind", x[1] } };
+        break :blk all;
+    };
 
     pub fn init(from: anytype, comptime intern: @EnumLiteral()) !Foreign {
         const f = @field(@TypeOf(from.*), @tagName(intern));
-        return .{ .c = try f(from, "C"), .system = try f(from, "system"), .c_unwind = try f(from, "C-unwind"), .system_unwind = try f(from, "system-unwind") };
+        var out: Foreign = undefined;
+        inline for (table, &out.names) |x, *name| name.* = try f(from, x[0]);
+        return out;
     }
-    pub fn only(c: Symbol) Foreign {
-        return .{ .c = c, .system = c, .c_unwind = c, .system_unwind = c };
+    /// For a table without the other names: `symbol` spells `name`.
+    pub fn only(symbol: Symbol, comptime name: []const u8) Foreign {
+        var out: Foreign = .{ .names = @splat(.empty) };
+        out.names[
+            comptime for (table, 0..) |x, i| {
+                if (std.mem.eql(u8, x[0], name)) break i;
+            } else unreachable
+        ] = symbol;
+        return out;
     }
-    pub fn has(f: Foreign, abi: Symbol) bool {
-        return f.holds(abi) or abi == f.c_unwind or abi == f.system_unwind;
+    pub fn c(f: *const Foreign) Symbol {
+        return f.names[0];
+    }
+    /// The convention that `abi` names in code for `system`.
+    pub fn follows(f: *const Foreign, abi: Symbol, system: Target) ?Target {
+        const i = std.mem.findScalar(Symbol, &f.names, abi) orelse return null;
+        const intel = system == .sysv or system == .win64;
+        return switch (table[i][1]) {
+            .c => system,
+            .sysv => if (intel) .sysv else null,
+            .win64 => if (intel) .win64 else null,
+            .efi => if (intel) .win64 else system,
+            // Only 32-bit code tells these from C's.
+            .windows => if (system == .win64) system else null,
+        };
     }
     /// A panic that reaches the end of such a function ends the program.
-    pub fn holds(f: Foreign, abi: Symbol) bool {
-        return abi == f.c or abi == f.system;
+    pub fn holds(f: *const Foreign, abi: Symbol) bool {
+        return (std.mem.findScalar(Symbol, &f.names, abi) orelse return false) % 2 == 0;
     }
 };
 pub const Options = struct {
@@ -93,8 +120,17 @@ pub const Options = struct {
     variadic_definition: bool = false,
     /// The body itself is `Instance.location`.
     location: bool = false,
-    export_c: bool = false,
+    /// What the body follows, null for Rust's own convention.
+    export_c: ?Target = null,
+    /// The system's convention.
     target: ?Target = null,
+
+    /// What `sig` follows, null for Rust's own convention.
+    pub fn follows(o: *const Options, abi: @import("../ids.zig").Symbol) !?Target {
+        if (abi == .empty) return null;
+        const names = &(o.c_abi orelse return error.GapAbi);
+        return names.follows(abi, o.target orelse return error.GapCTarget) orelse error.GapAbi;
+    }
 };
 
 /// The type whose registers `t` travels in. Rust promises that a transparent wrapper is passed as its
@@ -341,18 +377,20 @@ pub const Plan = struct {
         cursor: Cursor,
     } = null,
     output: ssa.IrType,
+    convention: convention.Choice = .system,
     params: [limit]ssa.IrType = @splat(.u64),
 
-    pub fn init(ts: ty.Types, whole: ty.Ty, c: bool, opts: Options) !Plan {
-        const output = try carrier(ts, opts.records, whole, c);
-        const result = if (output == ty.Ty.never) @as(u2, 0) else try words(ts, output, c, opts.records);
+    /// `foreign` is null for Rust's own convention.
+    pub fn init(ts: ty.Types, whole: ty.Ty, foreign: ?Target, opts: Options) !Plan {
+        const output = try carrier(ts, opts.records, whole, foreign != null);
+        const result = if (output == ty.Ty.never) @as(u2, 0) else try words(ts, output, foreign != null, opts.records);
         var plan: Plan = .{ .records = opts.records, .result = result, .output = switch (result) {
             0 => .void,
             1 => .u64,
             else => .pair64,
         } };
         const memory = result != 0 and try values.inMemory(ts, opts.records, output);
-        if (!c) {
+        const target = foreign orelse {
             plan.indirect = memory;
             if (memory) plan.output = .void;
             if (memory or result == 2) {
@@ -360,8 +398,8 @@ pub const Plan = struct {
                 plan.count = 1;
             }
             return plan;
-        }
-        const target = opts.target orelse return error.GapCTarget;
+        };
+        plan.convention = convention.Choice.of(target, opts.target orelse return error.GapCTarget) orelse return error.GapCTarget;
         const row = convention.of(target);
         var start: Cursor = .{ .target = target };
         // A 128-bit integer result has a register rule of its own, which the code generator reads.
@@ -430,7 +468,7 @@ pub const Plan = struct {
         return p.output.isPair() or p.indirect or p.indirect_pair;
     }
     pub fn signature(p: *const Plan) ssa.Signature {
-        return .{ .params = p.params[@intFromBool(p.output.isPair())..@min(p.count, limit)], .result = p.output };
+        return .{ .params = p.params[@intFromBool(p.output.isPair())..@min(p.count, limit)], .result = p.output, .convention = p.convention };
     }
     pub fn offset(p: *const Plan, i: u32) ?u32 {
         if (p.count <= limit or i < limit - 1) return null;

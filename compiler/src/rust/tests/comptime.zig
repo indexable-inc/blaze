@@ -3,7 +3,7 @@ const rust = @import("../mod.zig");
 const mono = rust.mono;
 
 const header = mono.reduced[0..std.mem.indexOf(u8, mono.reduced, "pub const fn identity").?] ++
-    \\#[lang="drop"] trait D { fn drop(&mut self); }
+    \\#[lang="drop"] trait D { fn drop(&mut self); } #[lang="drop_glue"] fn drop_glue<T>(_: &mut T) {}
     \\#[lang="phantom_data"] struct Owns<T>;
     \\#[lang="add"] trait Add<R = Self> { type Output; fn add(self, r: R) -> Self::Output; }
     \\#[lang="eq"] trait Same<R = Self> { fn eq(&self, r: &R) -> bool; fn ne(&self, r: &R) -> bool; }
