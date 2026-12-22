@@ -1,4 +1,4 @@
-//! blaze ladder --rung=names <package|directory of packages>...
+//! zig build ladder -- --rung=names <package|directory of packages>...
 //! --names-root=<dir> permits sibling modules confined to a shared source tree.
 //! With that flag, path dependencies between the supplied packages are built
 //! first, sharing symbols. All other dependency edges remain explicit gaps.
@@ -153,7 +153,7 @@ const Result = struct {
         for (c.faults()) |fault| {
             const code = @tagName(fault.code);
             switch (fault.code) {
-                .gap, .syntax, .invalid_attribute, .no_rule_matched, .unresolved_macro => {
+                .unresolved_path, .unresolved_import, .gap, .syntax, .invalid_attribute, .no_rule_matched, .unresolved_macro => {
                     var buffer: [256]u8 = undefined;
                     const label = try std.fmt.bufPrint(&buffer, "{s}: {s}", .{ code, fault.text[0..@min(200, fault.text.len)] });
                     for (label) |*ch| if (ch.* < 32 or ch.* == 127) {
@@ -161,7 +161,7 @@ const Result = struct {
                     };
                     try self.count(keep, label);
                 },
-                .unresolved_path, .unresolved_import, .private, .duplicate, .ambiguous, .missing_file, .recursion_limit => try self.count(keep, code),
+                .private, .duplicate, .ambiguous, .missing_file, .recursion_limit => try self.count(keep, code),
             }
         }
         if (self.counts.count() == 0 and self.total != self.resolved) return error.UnreportedPath;

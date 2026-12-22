@@ -335,7 +335,11 @@ fn isLiteral(t: Tag) bool {
 
 fn canStart(kind: Fragment, t: Tag, input: View, at: u32, edition: ids.Edition) bool {
     if (t == .eof) return kind == .vis;
-    if (t == .r_paren or t == .r_brace or t == .r_bracket) return false;
+    if (t == .open_none) return switch (kind) {
+        .tt, .expr, .expr_2021, .ty, .pat, .pat_param, .stmt, .item, .block, .path, .meta, .literal => true,
+        else => false,
+    };
+    if (t == .close_none or t == .r_paren or t == .r_brace or t == .r_bracket) return false;
     const ident = tt.ident(t);
     const path = ident or t == .colon_colon;
     const ty = path or switch (t) {
@@ -368,7 +372,7 @@ fn consume(a: A, kind: Fragment, edition: ids.Edition, input: View, at: u32, las
     const mode: entry.Entry = switch (kind) {
         .ident, .lifetime => return at + 1,
         .tt => switch (input.tokens.tags[at]) {
-            .l_paren, .l_brace, .l_bracket => {
+            .l_paren, .l_brace, .l_bracket, .open_none => {
                 const close = input.mate[at];
                 return if (close > at and close < last) close + 1 else null;
             },

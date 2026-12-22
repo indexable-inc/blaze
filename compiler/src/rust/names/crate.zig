@@ -71,9 +71,11 @@ pub const Crate = struct {
     ranges: []Slice = &.{},
     traits: Map(Def, []const Def) = .empty,
     foreign: Map(ids.Crate, *const Crate) = .empty,
+    matchers: Map(Arm, @import("match.zig").Matcher) = .empty,
     history: Map(Symbol, List(Change)) = .empty,
     contexts: List(Def) = .empty,
 
+    pub const Arm = struct { def: Def, at: u32 };
     const Change = struct { pos: usize, def: ?Def };
     pub fn mark(c: *Crate, name: Symbol, d: ?Def) !void {
         const e = try c.history.getOrPut(c.a, name);
@@ -157,8 +159,11 @@ pub const Crate = struct {
     }
     pub fn record(c: *Crate, p: Place, r: defs.Partial) !void {
         const e = try c.results.getOrPut(c.a, p);
-        if (!e.found_existing) c.total += 1 else if (e.value_ptr.res != .err) c.resolved -= 1;
-        if (r.res != .err) c.resolved += 1;
+        const tag = c.ast(p.buffer).tag(p.node);
+        if (tag == .path or tag == .use_tree) {
+            if (!e.found_existing) c.total += 1 else if (e.value_ptr.res != .err) c.resolved -= 1;
+            if (r.res != .err) c.resolved += 1;
+        }
         e.value_ptr.* = r;
     }
     pub fn scope(c: *const Crate, d: Def) Def {
@@ -232,7 +237,7 @@ pub const Crate = struct {
         var tokens = v;
         tokens.buffer = @fromBackingInt(@as(u32, @intCast(c.buffers.items.len)));
         const parser = @import("../syntax/parse.zig");
-        const parsed = if (kind == .file or kind == .items) try parser.parseFull(c.a, &tokens.tokens) else try parser.parse(c.a, &tokens.tokens, kind, 0);
+        const parsed = if (kind == .file or kind == .items or kind == .impl_items or kind == .trait_items or kind == .foreign_items) try parser.parseFull(c.a, &tokens.tokens) else try parser.parse(c.a, &tokens.tokens, kind, 0);
         const p: Place = .{ .buffer = tokens.buffer, .node = parsed.node };
         try c.buffers.append(c.a, .{ .tokens = tokens.tokens, .tree = parsed.tree, .from = from });
         try c.data.append(c.a, .{ .tokens = tokens, .src = src });
@@ -263,6 +268,11 @@ pub const Crate = struct {
                     const res = c.table.resolve(d, .types, &.{key.name}, false) orelse continue;
                     if (res.res == .def and c.row(res.res.def).kind == .trait) try traits_list.append(c.a, res.res.def);
                 }
+                if (c.table.prelude) |prelude| for (c.table.names(prelude)) |key| {
+                    if (key.ns != .types) continue;
+                    const res = c.lookup(prelude, .types, key.name) orelse continue;
+                    if (c.row(res.def).kind == .trait and std.mem.indexOfScalar(Def, traits_list.items, res.def) == null) try traits_list.append(c.a, res.def);
+                };
                 try c.traits.put(c.a, d, traits_list.items);
             }
         }
@@ -318,7 +328,7 @@ test "rust.names crate resolves an expanded item in a signature and a parameter 
     try std.testing.expectEqual(0, c.faults().len);
     try std.testing.expectEqual(2, c.sources().len);
     try std.testing.expectEqual(3, c.children(c.table.root).len);
-    try std.testing.expectEqual(4, c.resolved);
+    try std.testing.expectEqual(3, c.resolved);
     const s = try c.intern("A");
     try std.testing.expectEqual(defs.Kind.struct_, c.row(c.lookup(c.table.root, .types, s).?.def).kind);
     try std.testing.expectEqual(defs.Kind.constructor, c.row(c.lookup(c.table.root, .values, s).?.def).kind);

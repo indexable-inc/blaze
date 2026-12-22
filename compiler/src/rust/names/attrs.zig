@@ -19,6 +19,7 @@ pub const Attrs = struct {
     path: ?Str = null,
     lang: ?ids.Symbol = null,
     diagnostic: ?ids.Symbol = null,
+    prelude_import: bool = false,
     macro_use: bool = false,
     macro_export: bool = false,
     builtin: ?ids.Symbol = null,
@@ -168,6 +169,10 @@ fn inspect(c: *Crate, t: *tree.Tree, v: tt.View, at: Place, out: *Attrs) !void {
             if (slot.* != null) return c.fault(at, .duplicate, name);
             slot.* = try c.symbols.intern(value);
         }
+        return;
+    }
+    if (eq(name, "prelude_import")) {
+        out.prelude_import = true;
         return;
     }
     if (eq(name, "rustc_builtin_macro")) {

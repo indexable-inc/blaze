@@ -26,6 +26,11 @@ pub fn run(c: *Crate, p: Place, items: tree.List) !void {
     try w.list(.{ .parent = root, .scope = root, .dir = Dir.root(c.options.file) }, p.buffer, items);
     while (true) {
         try c.table.solve();
+        if (w.prelude) |at| {
+            if (c.table.imported(at)) |r| if (r.res == .def) {
+                c.table.prelude = r.res.def;
+            };
+        }
         var progress = false;
         const n = w.pending.items.len;
         for (0..n) |i| {
@@ -46,6 +51,7 @@ pub fn run(c: *Crate, p: Place, items: tree.List) !void {
 }
 const Walk = struct {
     c: *Crate,
+    prelude: ?Place = null,
     pending: List(?Pending) = .empty,
     textual: std.AutoHashMapUnmanaged(Symbol, Def) = .empty,
     changes: List(Shadow) = .empty,
@@ -166,7 +172,11 @@ const Walk = struct {
         }
         if (generics != .none) try w.list(sub, p.buffer, c.ast(p.buffer).as(.generics, generics).params);
         switch (node) {
-            .item_use => |x| try w.useTree(ctx.scope, .{ .buffer = p.buffer, .node = x.tree }, vis, &.{}, false, 0),
+            .item_use => |x| {
+                const at: Place = .{ .buffer = p.buffer, .node = x.tree };
+                if (m.prelude_import) w.prelude = at;
+                try w.useTree(ctx.scope, at, vis, &.{}, false, 0);
+            },
             .item_extern_crate => |x| {
                 const target = if (name == c.table.self_kw) c.table.root else c.table.externs.get(name) orelse return c.fault(p, .unresolved_import, c.text(name));
                 const alias = if (x.rename.unwrap()) |tok| c.symbol(p, tok) else name;
@@ -297,7 +307,13 @@ fn invoke(c: *Crate, d: Def, p: Place, args: tree.Range) !@import("../syntax/tok
         if (close <= i or close >= end) return error.InvalidMatcher;
         const rhs = close + 1 + @as(u32, if (single) 0 else 1);
         if (rhs >= end or (!single and tags[close + 1] != .fat_arrow) or v.mate[rhs] <= rhs or v.mate[rhs] >= end) return error.InvalidTemplate;
-        if (try @import("match.zig").run(c.a, v, i + 1, close, input, first, last, @import("../syntax/parse.zig").parse)) |caps| {
+        const key: Crate.Arm = .{ .def = d, .at = i };
+        const matcher = c.matchers.get(key) orelse blk: {
+            const compiled = try @import("match.zig").compile(c.a, v, i + 1, close);
+            try c.matchers.put(c.a, key, compiled);
+            break :blk compiled;
+        };
+        if (try matcher.match(c.a, input, first, last, @import("../syntax/parse.zig").parse)) |caps| {
             try c.contexts.append(c.a, d);
             return @import("transcribe.zig").run(c.a, v, rhs + 1, v.mate[rhs], input, caps, @fromBackingInt(@as(u32, @intCast(c.contexts.items.len))));
         }
