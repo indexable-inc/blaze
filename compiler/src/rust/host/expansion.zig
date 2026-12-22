@@ -73,14 +73,30 @@ pub fn tokens(a: A, symbols: *tt.Symbols, frame: S, spans: []const Tokens.Origin
     const n = try r.number(u64);
     if (n > r.rest.len / 7 or n > 2_000_000) return error.InvalidMacroFrameSize;
     const count: usize = @intCast(n);
-    const origins = try a.alloc(Tokens.Origin, count + 1);
-    const tags = try a.alloc(TokenTag, count + 1);
-    const text = try a.alloc(ids.Symbol, count + 1);
+    const groups = @import("groups.zig");
+    try groups.validate(frame, spans.len);
+    var stack: groups.Stack = .{};
+    const origins = try a.alloc(Tokens.Origin, 2 * count + 1);
+    const tags = try a.alloc(TokenTag, 2 * count + 1);
+    const text = try a.alloc(ids.Symbol, 2 * count + 1);
     var scratch: std.ArrayList(u8) = .empty;
     defer scratch.deinit(a);
     var consumed: usize = 0;
     var written: usize = 0;
-    while (consumed < count) : (written += 1) {
+    while (true) : (written += 1) {
+        while (try stack.pop(consumed)) |end| {
+            origins[written] = try originFor(spans, end.close);
+            tags[written] = switch (end.delimiter) {
+                .paren => .r_paren,
+                .brace => .r_brace,
+                .bracket => .r_bracket,
+                .none => .close_none,
+            };
+            text[written] = .empty;
+            written += 1;
+        }
+        if (consumed == count) break;
+        const boundary = if (stack.depth == 0) count else stack.entries[stack.depth - 1].end;
         scratch.clearRetainingCapacity();
         const tree = try r.tree();
         consumed += 1;
@@ -103,7 +119,7 @@ pub fn tokens(a: A, symbols: *tt.Symbols, frame: S, spans: []const Tokens.Origin
             .punct => |v| {
                 var first = try originFor(spans, v.span);
                 if (v.ch == '\'') {
-                    if (!v.joint or consumed == count) return error.InvalidMacroLifetime;
+                    if (!v.joint or consumed == boundary) return error.InvalidMacroLifetime;
                     const next = try r.tree();
                     if (next != .ident) return error.InvalidMacroLifetime;
                     _ = try originFor(spans, next.ident.span);
@@ -127,7 +143,7 @@ pub fn tokens(a: A, symbols: *tt.Symbols, frame: S, spans: []const Tokens.Origin
                 var look = r;
                 var len: usize = 1;
                 var joint = v.joint;
-                while (joint and len < chars.len and consumed + len <= count) {
+                while (joint and len < chars.len and consumed + len <= boundary) {
                     const next = try look.tree();
                     if (next != .punct) break;
                     chars[len] = next.punct.ch;
@@ -147,7 +163,17 @@ pub fn tokens(a: A, symbols: *tt.Symbols, frame: S, spans: []const Tokens.Origin
                 tags[written] = @fromBackingInt(@backingInt(tok.tag));
                 text[written] = .empty;
             },
-            .group => return error.MissingMacroGroupFrame,
+            .group => |g| {
+                try stack.push(g, consumed, count);
+                origins[written] = try originFor(spans, g.open);
+                tags[written] = switch (g.delimiter) {
+                    .paren => .l_paren,
+                    .brace => .l_brace,
+                    .bracket => .l_bracket,
+                    .none => .open_none,
+                };
+                text[written] = .empty;
+            },
         }
     }
     if (r.rest.len != 0) return error.TrailingBridgeData;

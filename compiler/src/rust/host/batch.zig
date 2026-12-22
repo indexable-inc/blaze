@@ -56,13 +56,7 @@ pub fn encode(a: A, requests: []const Request) !S {
     return out.items;
 }
 
-fn stream(s: *api.Server, frame: S) !b.Stream {
-    var r = b.Reader{ .rest = frame };
-    const n = try r.number(u64);
-    if (n > frame.len / 7 or n > 2_000_000) return error.InvalidMacroFrameSize;
-    return s.input(try b.decode(frame, try s.a.alloc(b.Tree, @intCast(n))));
-}
-
+const groups = @import("groups.zig");
 pub const Registration = struct { entry: client.Client, attribute: bool };
 pub fn serve(a: A, registry: []const Registration, packet: S) !S {
     var r = b.Reader{ .rest = packet };
@@ -100,12 +94,11 @@ pub fn serve(a: A, registry: []const Registration, packet: S) !S {
         if (attr != reg.attribute) return error.InvalidMacroArity;
         var ids: [2]b.Stream = undefined;
         const args = ids[if (attr) @as(usize, 0) else 1..];
-        for (args) |*id| id.* = try stream(&s, try r.take(try r.number(u64)));
+        for (args) |*id| id.* = try groups.input(&s, try r.take(try r.number(u64)));
         const result = try client.expand(&s, reg.entry, scratch, globals, args);
         const diagnostics = try @import("diagnostics.zig").encode(mem, s.diagnostics.items);
         const trees = if (result) |id| try s.finish(id) else &.{};
-        for (trees) |tree| if (tree == .group and tree.group.stream != null) return error.MissingMacroGroupFrame;
-        const response = try b.encode(scratch, trees);
+        const response = try groups.encode(&s, scratch, trees);
         if (response.len + diagnostics.len + 16 + out.items.len > 4 << 20) return error.MacroBatchTooLarge;
         try blob(&out, a, response);
         try blob(&out, a, diagnostics);

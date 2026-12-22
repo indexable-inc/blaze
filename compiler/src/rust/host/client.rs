@@ -24,6 +24,14 @@ fn generate(_: TokenStream) -> TokenStream {
         ';',
         proc_macro::Spacing::Alone,
     ))]);
+    for name in ["fn", "nested"] {
+        tokens.extend([proc_macro::TokenTree::Ident(proc_macro::Ident::new(name, site))]);
+    }
+    let empty = proc_macro::Group::new(proc_macro::Delimiter::Parenthesis, TokenStream::new());
+    tokens.extend([proc_macro::TokenTree::Group(empty.clone())]);
+    let inner = TokenStream::from(proc_macro::TokenTree::Group(empty));
+    let body = proc_macro::Group::new(proc_macro::Delimiter::Brace, inner);
+    tokens.extend([proc_macro::TokenTree::Group(body)]);
     tokens
 }
 extern "C" {

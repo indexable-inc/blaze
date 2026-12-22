@@ -84,18 +84,7 @@ pub const Runner = struct {
         for (frames, requests, diagnostics) |*frame, req, *diags| {
             frame.* = try r.take(try r.number(u64));
             diags.* = try @import("diagnostics.zig").decode(a, try r.take(try r.number(u64)), req.spans.len);
-            var part = bridge.Reader{ .rest = frame.* };
-            const n = try part.number(u64);
-            if (n > part.rest.len / 7) return error.InvalidMacroFrameSize;
-            for (0..@as(usize, @intCast(n))) |_| {
-                const value = try part.tree();
-                const span = switch (value) {
-                    .group => return error.MissingMacroGroupFrame,
-                    inline else => |v| v.span,
-                };
-                if (@backingInt(span) > req.spans.len) return error.UnknownBridgeSpan;
-            }
-            if (part.rest.len != 0) return error.TrailingBridgeData;
+            try @import("groups.zig").validate(frame.*, req.spans.len);
         }
         if (r.rest.len != 0) return error.TrailingBridgeData;
         return .{ .frames = frames, .diagnostics = diagnostics };
