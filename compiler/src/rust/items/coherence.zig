@@ -96,7 +96,8 @@ pub fn orphan(q: anytype, d: Def) Error!void {
 }
 
 /// Reads the header of `i` once its projections have their values. The impl's own conditions are
-/// not used: `where L: Tr` hides the value that the impl of `Tr` for L gives.
+/// not used: `where L: Tr` hides the value that the impl of `Tr` for L gives. A projection keeps its
+/// value to itself where another crate may add the impl that gives it, as for `Box<T>` and `&T`.
 fn valued(q: anytype, d: Def, i: *const query.Impl) anyerror!void {
     const a = q.query_scratch orelse q.types.allocator();
     var local: ty.Types.Local = undefined;
@@ -111,7 +112,13 @@ fn valued(q: anytype, d: Def, i: *const query.Impl) anyerror!void {
     defer aliases.deinit(a);
     const open = try types.fold.eraseFree(ts, try types.fold.subst(ts, i.trait.?.args, try specialize.fresh(q, d, &table)));
     const head = try types.relate.generalize(&table, open, &aliases, .refuse);
-    if (!try settle(q, &solver, d, &aliases)) return error.HeaderWithoutValue;
+    // The first pass also takes projections apart that are asked of projections. Each later one needs a new value.
+    var pass: u32 = 0;
+    while (true) : (pass += 1) {
+        const left = aliases.items.len;
+        if (!try settle(q, &solver, d, &aliases, .fixed)) return error.HeaderWithoutValue;
+        if (aliases.items.len == 0 or pass != 0 and aliases.items.len >= left) break;
+    }
     return covered(q, ts, d, i, try table.resolve(head));
 }
 
@@ -167,8 +174,9 @@ fn knowable(q: anytype, ts: ty.Types, d: Def, tr: Def, args: ty.List) Error!bool
 }
 
 /// Compares each alias that has a value by now with what stands in its place.
-/// The rest stay in `aliases`. False when a value differs.
-fn settle(q: anytype, solver: anytype, d: Def, aliases: *std.ArrayList(types.relate.Deferred)) !bool {
+/// The rest stay in `aliases`. False when a value differs. `fixed`: only a value that no other
+/// crate can change counts.
+fn settle(q: anytype, solver: anytype, d: Def, aliases: *std.ArrayList(types.relate.Deferred), which: enum { any, fixed }) !bool {
     const table = solver.table;
     const ts = table.ts;
     var goals: std.ArrayList(ty.Term) = .empty;
@@ -180,12 +188,18 @@ fn settle(q: anytype, solver: anytype, d: Def, aliases: *std.ArrayList(types.rel
         const alias = aliases.items[i];
         var value = try table.resolve(alias.alias);
         if (value == try table.resolve(alias.target)) continue;
-        const known = switch ((try solver.normalize(&value)).status) {
+        if (which == .fixed and ts.tag(value) == .alias) {
+            var p = ts.get(value).alias;
+            p.args = try types.relate.generalize(table, p.args, aliases, .refuse);
+            value = try ts.make(.{ .alias = p });
+        }
+        const open = which == .fixed and !try fixed(q, ts, d, value);
+        const known = (if (open) null else switch ((try solver.normalize(&value)).status) {
             .yes => value,
             .no, .ambiguous => try onlyValue(q, solver, d, alias, &goals),
             .overflow => return error.OverlapOverflow,
-        } orelse {
-            aliases.items[left] = alias;
+        }) orelse {
+            aliases.items[left] = .{ .alias = if (open) value else alias.alias, .target = alias.target };
             left += 1;
             continue;
         };
@@ -197,17 +211,22 @@ fn settle(q: anytype, solver: anytype, d: Def, aliases: *std.ArrayList(types.rel
     return true;
 }
 
+/// Whether no other crate may add the impl that gives the alias `t` its value.
+fn fixed(q: anytype, ts: ty.Types, d: Def, t: ty.Term) !bool {
+    if (ts.tag(t) != .alias) return true;
+    const p = ts.get(t).alias;
+    if (p.kind != .projection) return true;
+    const tr = q.parent(p.def) orelse return error.MissingProjectionParent;
+    return knowable(q, ts, d, tr, try ts.list(ts.items(p.args)[0..(try q.generics(tr)).count()]));
+}
+
 /// The value of an alias whose arguments are still open, when one impl gives
 /// it for all of them and no other crate may add an impl.
 fn onlyValue(q: anytype, solver: anytype, d: Def, alias: types.relate.Deferred, goals: *std.ArrayList(ty.Term)) !?ty.Term {
     const ts = solver.ts;
     const term = try solver.table.resolve(alias.alias);
-    if (ts.tag(term) != .alias) return null;
+    if (ts.tag(term) != .alias or ts.get(term).alias.kind != .projection or !try fixed(q, ts, d, term)) return null;
     const p = ts.get(term).alias;
-    if (p.kind != .projection) return null;
-    const tr = q.parent(p.def) orelse return error.MissingProjectionParent;
-    const own = try ts.list(ts.items(p.args)[0..(try q.generics(tr)).count()]);
-    if (!try knowable(q, ts, d, tr, own)) return null;
     // That the impl's conditions hold is not asked: a header with this alias needs them anyway.
     goals.clearRetainingCapacity();
     const goal = try ts.make(.{ .is_projection = .{ .regions = 0, .def = p.def, .args = p.args, .term = .of(.ty, alias.target) } });
@@ -241,7 +260,7 @@ fn overlaps(q: anytype, first: Def, second: Def) anyerror!bool {
     // Different named regions cannot prove disjointness.
     for (&heads) |*head| head.* = try types.relate.generalize(&table, try types.fold.eraseFree(ts, head.*), &aliases, .refuse);
     if (!try types.relate.eq(&table, heads[0], heads[1])) return false;
-    if (!try settle(q, &solver, first, &aliases)) return false;
+    if (!try settle(q, &solver, first, &aliases, .any)) return false;
     var goals: std.ArrayList(ty.Term) = .empty;
     defer goals.deinit(a);
     for (defs, substitutions) |d, args| for (try q.predicates(d)) |bound| {
@@ -318,7 +337,7 @@ fn overlaps(q: anytype, first: Def, second: Def) anyerror!bool {
             },
         };
         goals.shrinkRetainingCapacity(left);
-        if (!try settle(q, &solver, first, &aliases)) return false;
+        if (!try settle(q, &solver, first, &aliases, .any)) return false;
         for (goals.items) |goal| {
             if (try table.resolve(goal) != goal) break;
         } else {
