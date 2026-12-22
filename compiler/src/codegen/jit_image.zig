@@ -98,6 +98,7 @@ fn readPatches(comptime T: type, a: Allocator, r: *std.Io.Reader, words: usize, 
             if (@field(p, field) >= limit) return error.Corrupt;
         }
         if (@hasField(T, "rd")) p.rd = std.math.cast(u5, try get(r)) orelse return error.Corrupt;
+        if (@hasField(T, "part")) p.part = .site; // No other is written.
     }
     return items;
 }
