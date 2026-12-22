@@ -12,8 +12,6 @@ const gc = @import("../store/gc.zig");
 const library_names = @import("library_names.zig");
 const Def = @import("../rust/ids.zig").Def;
 const Team = @import("../fast/team.zig").Team;
-const Table = @import("../rust/types/cache.zig").Table;
-const Topic = @import("../rust/types/cache.zig").Topic;
 const Io = std.Io;
 const A = std.mem.Allocator;
 const Key = portable.Key;
@@ -30,10 +28,24 @@ pub const Bodies = struct {
     maps: []?Io.File.MemoryMap,
     /// By crate, why its file was not used.
     refused: []?anyerror,
+    records: []?*portable.Record,
+    numbers: *const std.AutoHashMapUnmanaged(Key, u11),
+    past: *Past,
+
+    /// What the database reads beside `maps`.
+    const Past = struct {
+        /// Lives as long as the database.
+        a: A,
+        /// Bodies and graphs that no file has yet.
+        fresh: std.heap.ArenaAllocator,
+        /// Files that a newer one replaced while something was read from them.
+        maps: std.ArrayList(Io.File.MemoryMap) = .empty,
+    };
 
     /// Puts the files of the crates of `db` in their place. `keys` are those of the crates from `first` on, by
-    /// their number, and `base` names the library. `a` lives as long as the database.
-    pub fn open(a: A, io: Io, home: []const u8, db: *session.Database, first: usize, base: Key, own: []const ?Key, team: Team) !Bodies {
+    /// their number, and `base` names the library. `a` lives as long as the database, and so does what `backing` gives
+    /// until `close`. Threads use both.
+    pub fn open(a: A, backing: A, io: Io, home: []const u8, db: *session.Database, first: usize, base: Key, own: []const ?Key, team: Team) !Bodies {
         const parent = try Io.Dir.openDirAbsolute(io, home, .{});
         defer parent.close(io);
         const n = db.crates.len;
@@ -41,7 +53,8 @@ pub const Bodies = struct {
         @memset(keys, null);
         for (keys[0..first], 0..) |*to, i| to.* = digest(&.{ "library crate", &base, std.mem.asBytes(&@as(u64, i)) });
         for (keys[first..][0..own.len], own) |*to, key| to.* = key;
-        var numbers: std.AutoHashMapUnmanaged(Key, u11) = .empty;
+        const numbers = try a.create(std.AutoHashMapUnmanaged(Key, u11));
+        numbers.* = .empty;
         for (keys, 0..) |key, i| {
             const slot = try numbers.getOrPut(a, key orelse continue);
             if (slot.found_existing) keys[slot.value_ptr.*] = null else slot.value_ptr.* = @intCast(i);
@@ -53,37 +66,42 @@ pub const Bodies = struct {
         while (it.next()) |x| if (keys[x.value_ptr.*] == null) {
             x.value_ptr.* = nobody;
         };
-        const out: Bodies = .{ .io = io, .dir = try parent.createDirPathOpen(io, ".blaze/store/bodies-1", .{}), .db = db, .first = first, .keys = keys, .maps = try a.alloc(?Io.File.MemoryMap, n), .refused = try a.alloc(?anyerror, n) };
-        @memset(out.maps, null);
-        @memset(out.refused, null);
         const records = try a.alloc(?*portable.Record, n);
         @memset(records, null);
+        const past = try a.create(Past);
+        past.* = .{ .a = a, .fresh = .init(backing) };
+        const out: Bodies = .{ .records = records, .numbers = numbers, .past = past, .io = io, .dir = try parent.createDirPathOpen(io, ".blaze/store/bodies-1", .{}), .db = db, .first = first, .keys = keys, .maps = try a.alloc(?Io.File.MemoryMap, n), .refused = try a.alloc(?anyerror, n) };
+        @memset(out.maps, null);
+        @memset(out.refused, null);
         const Opening = struct {
             b: *const Bodies,
-            numbers: *const std.AutoHashMapUnmanaged(Key, u11),
-            records: []?*portable.Record,
             a: A,
             fn one(s: @This(), _: usize, i: usize) void {
-                s.records[i] = s.b.map(s.a, i, s.numbers) catch |err| none: {
+                s.b.records[i] = s.b.map(s.a, i) catch |err| none: {
                     s.b.refused[i] = err;
                     break :none null;
                 };
             }
         };
-        team.each(n, Opening{ .b = &out, .numbers = &numbers, .records = records, .a = a }, Opening.one);
+        team.each(n, Opening{ .b = &out, .a = a }, Opening.one);
         db.records = records;
+        db.passing = .{ .a = past.fresh.allocator(), .until = .file };
         return out;
     }
 
     /// No question runs any more.
     pub fn close(b: *Bodies) void {
         b.db.records = &.{};
+        b.db.passing = null;
+        for (b.past.maps.items) |*m| m.destroy(b.io);
+        b.past.maps.deinit(b.past.fresh.child_allocator);
+        b.past.fresh.deinit();
         for (b.maps) |*m| if (m.*) |*x| x.destroy(b.io);
         b.dir.close(b.io);
         b.* = undefined;
     }
 
-    fn map(b: *const Bodies, a: A, i: usize, numbers: *const std.AutoHashMapUnmanaged(Key, u11)) !?*portable.Record {
+    fn map(b: *const Bodies, a: A, i: usize) !?*portable.Record {
         if (i < b.first) return null;
         const key = b.named(i) orelse return null;
         const file = b.dir.openFile(b.io, &name(key), .{}) catch |err| return if (err == error.FileNotFound) null else err;
@@ -98,7 +116,7 @@ pub const Bodies = struct {
             error.AccessDenied, error.PermissionDenied, error.ReadOnlyFileSystem, error.FileBusy, error.FileNotFound => {},
             else => return err,
         };
-        const record = try portable.Record.open(a, @alignCast(m.memory), key, b.db.types, b.db.symbols, numbers);
+        const record = try portable.Record.open(a, @alignCast(m.memory), key, b.db.types, b.db.symbols, b.numbers);
         b.maps[i] = m;
         return record;
     }
@@ -158,6 +176,7 @@ pub const Bodies = struct {
     pub const Kept = struct { files: usize = 0, bytes: usize = 0 };
     /// Writes the files of the crates about which this program found out more than they have. No question runs meanwhile.
     pub fn keep(b: *const Bodies, backing: A, team: Team) !Kept {
+        std.debug.assert(b.db.passing.?.until == .file);
         const Writing = struct {
             b: *const Bodies,
             backing: A,
@@ -185,6 +204,66 @@ pub const Bodies = struct {
             out.bytes += size;
         }
         return out;
+    }
+
+    /// Writes the files as `keep` does, and has the database read from them what it holds itself so far, so that memory
+    /// has only what no file can have. No question runs meanwhile. After an error everything is still in memory.
+    pub fn settle(b: *const Bodies, backing: A, team: Team) !Kept {
+        const out = try b.keep(backing, team);
+        const past = b.past;
+        try past.maps.ensureUnusedCapacity(past.fresh.child_allocator, b.maps.len);
+        const Moving = struct {
+            b: *const Bodies,
+            backing: A,
+            before: []?Io.File.MemoryMap,
+            errors: []?anyerror,
+            fn one(s: @This(), _: usize, i: usize) void {
+                s.b.move(s.backing, i) catch |err| {
+                    s.errors[i] = err;
+                };
+            }
+        };
+        const before = try backing.dupe(?Io.File.MemoryMap, b.maps);
+        defer backing.free(before);
+        const errors = try backing.alloc(?anyerror, b.maps.len);
+        defer backing.free(errors);
+        @memset(errors, null);
+        team.each(b.maps.len, Moving{ .b = b, .backing = backing, .before = before, .errors = errors }, Moving.one);
+        for (before, b.maps) |old, new| if (old) |m| if (m.memory.ptr != new.?.memory.ptr) past.maps.appendAssumeCapacity(m);
+        for (errors) |err| if (err) |e| return e;
+        // Nothing points into it any more.
+        _ = past.fresh.reset(.free_all);
+        return out;
+    }
+
+    /// Takes everything of crate `i` that is in `Past.fresh` out of it.
+    fn move(b: *const Bodies, backing: A, i: usize) !void {
+        const db = b.db;
+        if (i < if (db.base) |x| x.crates.len else 0) return;
+        const id: @import("../rust/ids.zig").Crate = @fromBackingInt(@as(u32, @intCast(i)));
+        const count = db.crates[i].rows.len;
+        const some = for (0..count) |j| {
+            const x = kept(db.position(try .init(id, @intCast(j))), db) orelse continue;
+            if (x.fresh() != null) break true;
+        } else false;
+        // Another program can have removed the file. Then its answers stay in memory.
+        const record = if (some) try b.map(b.past.a, i) else null;
+        var scratch = std.heap.ArenaAllocator.init(backing);
+        defer scratch.deinit();
+        for (0..count) |j| {
+            defer _ = scratch.reset(.{ .retain_with_limit = 1 << 20 });
+            const item: u32 = @intCast(j);
+            const at = db.position(try .init(id, item));
+            try checked.settle(b.past.a, db, at, record, if (record) |r| if (r.find(item, .checked)) |found| found.rest else null else null);
+            inline for (.{ .graph, .graphInConst }, [_]bool{ false, true }) |topic, in_const| if (db.memo.found(topic, at)) |x| switch (@as(*flow.Graph, @ptrCast(@alignCast(@constCast(x.body)))).*) {
+                .family => |*f| {
+                    const file = if (record) |r| try flow.Family.read(r, scratch.allocator(), item, in_const) else null;
+                    try f.settle(b.past.a, if (file) |*y| y else null);
+                },
+                .fault, .refused => {},
+            };
+        }
+        if (record) |r| b.records[i] = r;
     }
 
     fn write(b: *const Bodies, backing: A, i: usize) !usize {
@@ -275,7 +354,7 @@ const All = struct {
 fn kept(at: usize, db: *const session.Database) ?All {
     var out: All = .{};
     inline for (.{ .checked, .graph, .graphInConst }, .{ "checked", "graph", "graph_in_const" }) |topic, field| {
-        const answer = db.memo.clean(topic, at * Table.width + @backingInt(@as(Topic, topic)));
+        const answer = db.memo.clean(topic, at);
         if (answer) |x| if (topic == .checked) switch (@as(*const checked.Checked, @ptrCast(@alignCast(x.body))).*) {
             .body => |b| out.checked = b,
             .fault, .refused => {},
@@ -306,7 +385,7 @@ fn name(key: Key) [32]u8 {
 fn shelf(a: A, p: *@import("../rust/tests/portable.zig").Program, home: []const u8) !Bodies {
     const own = try a.alloc(?Key, p.keys.len - 1);
     for (own, p.keys[1..]) |*to, k| to.* = k;
-    return .open(a, std.testing.io, home, &p.db, 1, @splat(9), own, .{});
+    return .open(a, std.testing.allocator, std.testing.io, home, &p.db, 1, @splat(9), own, .{});
 }
 
 test "rust.portable a file on disk gives the bodies back, and a flipped byte costs only the check" {
@@ -585,5 +664,36 @@ test "rust.portable the store drops what was not used for longest and what kille
         errdefer std.debug.print("{s}\n", .{f.name});
         const there = if (tmp.dir.access(t.io, f.name, .{})) true else |_| false;
         try t.expectEqual(f.stays, there);
+    }
+}
+
+test "rust.portable a program that reads its own bodies from the files goes on with the same answers" {
+    const t = std.testing;
+    const fixture = @import("../rust/tests/portable.zig");
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const whole = try (try fixture.Program.init(a, null, fixture.plain)).file(a);
+    // Without a key there is no file, so everything stays in memory.
+    for ([_]bool{ true, false }) |named| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        const home = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+        const p: *fixture.Program = try .init(a, fixture.filler, fixture.plain);
+        var b: Bodies = if (named) try shelf(a, p, home) else try .open(a, t.allocator, t.io, home, &p.db, 1, @splat(9), &.{}, .{});
+        defer b.close();
+        try p.check(a, 0);
+        try t.expect(b.past.fresh.queryCapacity() != 0);
+        try t.expectEqual(@intFromBool(named), (try b.settle(t.allocator, .{})).files);
+        try t.expectEqual(0, b.past.fresh.queryCapacity());
+        const made = p.db.memo.bodies.load(.monotonic);
+        try p.check(a, 0);
+        try t.expectEqual(made, p.db.memo.bodies.load(.monotonic));
+        // The rest comes while the first half is mapped, and the file that has both replaces it.
+        try t.expectEqualSlices(u8, whole, try p.file(a));
+        try t.expectEqual(@intFromBool(named), (try b.settle(t.allocator, .{})).files);
+        try t.expectEqual(0, b.past.fresh.queryCapacity());
+        try t.expectEqualSlices(u8, whole, try p.file(a));
+        try t.expectEqual(0, (try b.settle(t.allocator, .{})).files);
     }
 }

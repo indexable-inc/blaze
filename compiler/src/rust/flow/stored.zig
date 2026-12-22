@@ -14,6 +14,7 @@ const squeeze = @import("../../fast/squeeze.zig");
 const bodies = @import("../body/stored.zig");
 const flow = @import("mod.zig");
 const portable = @import("../types/portable.zig");
+const questions = @import("questions.zig");
 const Def = ids.Def;
 const Worker = @import("../items/mod.zig").CrateDatabase.Worker;
 const A = std.mem.Allocator;
@@ -29,9 +30,12 @@ pub const Family = struct {
     /// The closures inside, in the same parameters.
     children: []const Stored,
 
-    /// `Stored` in a file. The columns lie at `at` after the front.
-    const Part = struct { head: g.Body, lens: Lens, at: u32, len: u32 };
-    const Lens = struct { projections: u32, operands: u32, statements: u32, blocks: u32 };
+    /// `Stored` in a file. The columns lie at `at` after the front, and then the bytes of the questions.
+    const Part = struct { head: g.Body, lens: Lens, at: u32, len: u32, asks: ?Asks };
+    const Asks = struct { drops: []const questions.Drop, asked: Ends, once: Ends };
+    /// How long each is.
+    const Ends = std.enums.EnumFieldStruct(questions.Side, u32, null);
+    const Lens = struct { locals: u32, projections: u32, operands: u32, statements: u32, blocks: u32, targets: u32 };
     /// The promoted constants of a body are one list, which each of them holds too.
     const Whole = struct { body: Part, promoted: []const Part };
     const Front = struct { body: Whole, children: []const Whole };
@@ -68,7 +72,18 @@ pub const Family = struct {
             try rest.all(@field(opened, name));
         }
         const end = std.math.cast(u32, rest.bytes.items.len) orelse return error.GapBodySize;
-        return .{ .head = s.head, .lens = lens, .at = @intCast(at), .len = @intCast(end - at) };
+        var out: Part = .{ .head = s.head, .lens = lens, .at = @intCast(at), .len = @intCast(end - at), .asks = null };
+        const x = s.questions orelse return out;
+        var asks: Asks = .{ .drops = x.drops, .asked = undefined, .once = undefined };
+        inline for (.{ questions.Asked, questions.Once }, .{ "asked", "once" }) |V, name| {
+            inline for (@field(x, name), comptime std.meta.fieldNames(Ends)) |bytes, side| {
+                const from = rest.bytes.items.len;
+                try rest.one(V, &try x.unpack(scratch, V, bytes));
+                @field(@field(asks, name), side) = std.math.cast(u32, rest.bytes.items.len - from) orelse return error.GapBodySize;
+            }
+        }
+        out.asks = asks;
+        return out;
     }
 
     /// `a` lives as long as the answer, whose columns stay in the file.
@@ -92,20 +107,40 @@ pub const Family = struct {
         };
     }
 
+    /// Reads the graph from its file from now on, or keeps it in the memory of `a`. `file` is what `read` gave for it.
+    pub fn settle(f: *Family, a: A, file: ?*const Family) A.Error!void {
+        if (f.body.from != null) return;
+        try f.body.settle(a, if (file) |x| &x.body else null);
+        for (f.children, 0..) |*child, i| try @constCast(child).settle(a, if (file) |x| &x.children[i] else null);
+    }
+
     fn placedWhole(r: *portable.Record, a: A, w: *const Whole, bytes: []const u8) portable.Record.Error!Stored {
         const promoted = try a.alloc(*const Stored, w.promoted.len);
         for (w.promoted, promoted) |*x, *to| {
             const kept = try a.create(Stored);
-            kept.* = try placed(r, x, promoted, bytes);
+            kept.* = try placed(r, a, x, promoted, bytes);
             to.* = kept;
         }
-        return placed(r, &w.body, promoted, bytes);
+        return placed(r, a, &w.body, promoted, bytes);
     }
 
-    fn placed(r: *portable.Record, x: *const Part, promoted: []const *const Stored, bytes: []const u8) portable.Record.Error!Stored {
+    fn placed(r: *portable.Record, a: A, x: *const Part, promoted: []const *const Stored, bytes: []const u8) portable.Record.Error!Stored {
         if (x.at > bytes.len or x.len > bytes.len - x.at) return error.TornRecord;
         var out: Stored = .{ .head = x.head, .promoted = promoted, .bytes = bytes[x.at..][0..x.len], .lens = undefined, .from = r };
         inline for (Stored.columns, &out.lens) |name, *len| len.* = @field(x.lens, name);
+        const asks = x.asks orelse return out;
+        const kept = try a.create(questions.Questions);
+        kept.* = .{ .asked = undefined, .once = undefined, .drops = asks.drops, .from = r };
+        var rest = bytes[x.at..][x.len..];
+        inline for (.{ "asked", "once" }) |name| {
+            inline for (&@field(kept, name), comptime std.meta.fieldNames(Ends)) |*to, side| {
+                const len = @field(@field(asks, name), side);
+                if (len > rest.len) return error.TornRecord;
+                to.* = rest[0..len];
+                rest = rest[len..];
+            }
+        }
+        out.questions = kept;
         return out;
     }
 };
@@ -113,23 +148,26 @@ pub const Family = struct {
 /// A graph as it waits for its instances. Each needs columns of its own to put its answers into, so what they
 /// would copy is kept squeezed, in a tenth of the memory, and opened once per instance.
 pub const Stored = struct {
-    /// Without `promoted` and what `Columns` lists, which are empty here.
+    /// Without `promoted`, `statement_origins` and what `Columns` lists, which are empty here. Only `locals` has its
+    /// start, down to the last argument: that is the signature.
     head: g.Body,
     promoted: []const *const Stored,
     bytes: []const u8,
     lens: [columns.len]u32,
+    /// What the columns ask of the arguments. Null for a body that only one instance has.
+    questions: ?*const questions.Questions = null,
     /// The file that has `bytes`, with numbers of its own. No image has one.
     from: ?*portable.Record = null,
 
     pub const unsaved = .{"from"};
     const columns = std.meta.fieldNames(Columns);
-    pub const Columns = struct { projections: []g.Projection, operands: []g.Operand, statements: []g.Statement, blocks: []g.BlockInfo };
+    pub const Columns = struct { locals: []g.LocalInfo, projections: []g.Projection, operands: []g.Operand, statements: []g.Statement, blocks: []g.BlockInfo, targets: []g.Target };
 
-    /// The body in the memory of `a`.
-    pub fn of(a: A, scratch: A, whole: g.Body, promoted: []const *const Stored) !Stored {
+    /// The body in the memory of `a`, but for `bytes` in that of `passing`.
+    pub fn of(a: A, passing: A, scratch: A, whole: g.Body, promoted: []const *const Stored) !Stored {
         var out: Stored = .{ .head = whole, .promoted = promoted, .bytes = undefined, .lens = undefined };
         out.head.promoted = &.{};
-        out.head.questions = null;
+        out.head.statement_origins = &.{};
         var w: squeeze.Writer = .{ .by = {}, .a = scratch };
         inline for (columns, &out.lens) |name, *len| {
             const column = @field(whole, name);
@@ -137,9 +175,25 @@ pub const Stored = struct {
             try w.all(column);
             @field(out.head, name) = &.{};
         }
+        out.head.locals = whole.locals[0..@min(whole.locals.len, whole.args + 1)];
         out.head = try bodies.copy(a, out.head);
-        out.bytes = try a.dupe(u8, w.bytes.items);
+        out.bytes = try passing.dupe(u8, w.bytes.items);
         return out;
+    }
+
+    fn settle(s: *Stored, a: A, file: ?*const Stored) A.Error!void {
+        try s.move(a, file);
+        // The list is this graph's own, and each constant on it has the same one.
+        for (s.promoted, 0..) |x, i| try @constCast(x).move(a, if (file) |y| y.promoted[i] else null);
+    }
+
+    fn move(s: *Stored, a: A, file: ?*const Stored) A.Error!void {
+        if (file) |x| {
+            std.debug.assert(std.mem.eql(u32, &s.lens, &x.lens));
+            s.bytes = x.bytes;
+            s.from = x.from;
+        } else s.bytes = try a.dupe(u8, s.bytes);
+        if (s.questions) |x| try @constCast(x).settle(a, if (file) |y| y.questions.? else null);
     }
 
     pub fn open(s: *const Stored, a: A) !Columns {
@@ -174,10 +228,9 @@ pub const Stored = struct {
     }
 };
 
-/// `in_const`: with the overflow checks of a constant. Only a function whose own code has none has two graphs. `error.Cycle` when the graph of `d` is what asks.
+/// `in_const`: see `bodies.twice`. `error.Cycle` when the graph of `d` is what asks.
 pub fn graph(q: *Worker, d: Def, in_const: bool) query.Error!*const Graph {
-    const both = (q.kind(d) == .fn_ or q.kind(d) == .assoc_fn) and !flow.overflows(q, d);
-    return @ptrCast(@alignCast(if (both and in_const) try q.graphInConst(d) else try q.graph(d)));
+    return @ptrCast(@alignCast(if (in_const and bodies.twice(q, d)) try q.graphInConst(d) else try q.graph(d)));
 }
 
 /// What the body of `d` has to produce, as its item declares it.
@@ -231,13 +284,17 @@ pub fn compute(q: *Worker, d: Def, in_const: bool) query.Error!query.Stored {
         out.* = .{ .refused = .{ .err = err, .cause = q.since(mark), .why = q.behind(err) } };
         final = q.cycles == cycles and err != error.Cycle;
     }
+    if (final) switch ((try bodies.checked(q, d)).*) {
+        .body => |*b| b.leave(q.db, if (in_const and bodies.twice(q, d)) .graph_in_const else .graph),
+        .fault, .refused => {},
+    };
     return .{ .kind = .graph, .body = out, .final = final };
 }
 
 fn run(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *flow.Cache, in_const: bool) anyerror!Graph {
     // Its faults are reported by whoever asks for it, and they ask first.
     const body = switch ((try bodies.checked(q, d)).*) {
-        .body => |*b| try b.open(a),
+        .body => |*b| try b.open(a, if (in_const and bodies.twice(q, d)) .graph_in_const else .graph),
         .fault, .refused => return error.GapFaultedBody,
     };
     const checks = in_const or (q.kind(d) != .fn_ and q.kind(d) != .assoc_fn);
@@ -245,30 +302,30 @@ fn run(a: A, ts: ty.Types, q: *Worker, d: Def, solved: *flow.Cache, in_const: bo
     var children: std.ArrayList(g.Body) = .empty;
     return switch (try flow.family(a, ts, q, solved, &body.h, &body.t, output, q.db.crates[d.crate].options.edition, checks, &children, .whole)) {
         .fault => |f| .{ .fault = f },
-        .body => |b| .{ .family = try keep(q.a, a, .{ .global = ts.global }, q, b, children.items) },
+        .body => |b| .{ .family = try keep(q.a, if (q.db.passing) |p| if (p.until == .file) p.a else q.a else q.a, a, .{ .global = ts.global }, q, b, children.items) },
     };
 }
 
-/// The family in memory of its own, without what only the checks read. `ts` makes types that live as long.
-pub fn keep(a: A, scratch: A, ts: ty.Types, q: *Worker, body: g.Body, children: []const g.Body) !Family {
+/// The family in memory of its own, with its columns in that of `passing`, without what only the checks read. `ts` makes types that live as long.
+pub fn keep(a: A, passing: A, scratch: A, ts: ty.Types, q: *Worker, body: g.Body, children: []const g.Body) !Family {
     const rest = try a.alloc(Stored, children.len);
-    for (children, rest) |child, *slot| slot.* = try own(a, scratch, ts, q, child);
-    return .{ .body = try own(a, scratch, ts, q, body), .children = rest };
+    for (children, rest) |child, *slot| slot.* = try own(a, passing, scratch, ts, q, child);
+    return .{ .body = try own(a, passing, scratch, ts, q, body), .children = rest };
 }
 
-fn own(a: A, scratch: A, ts: ty.Types, q: *Worker, body: g.Body) !Stored {
+fn own(a: A, passing: A, scratch: A, ts: ty.Types, q: *Worker, body: g.Body) !Stored {
     // Every promoted constant can name every other one, so all of them hold the same list.
     const promoted = try a.alloc(*const Stored, body.promoted.len);
     for (body.promoted, promoted) |inner, *slot| {
         const kept = try a.create(Stored);
-        kept.* = try alone(a, scratch, ts, q, inner.*, promoted);
+        kept.* = try alone(a, passing, scratch, ts, q, inner.*, promoted);
         slot.* = kept;
     }
-    return alone(a, scratch, ts, q, body, promoted);
+    return alone(a, passing, scratch, ts, q, body, promoted);
 }
 
 /// The body in memory of its own, with its questions.
-pub fn alone(a: A, scratch: A, ts: ty.Types, q: *Worker, body: g.Body, promoted: []const *const Stored) !Stored {
+pub fn alone(a: A, passing: A, scratch: A, ts: ty.Types, q: *Worker, body: g.Body, promoted: []const *const Stored) !Stored {
     var out = body;
     out.annotations = &.{};
     out.written = &.{};
@@ -276,7 +333,9 @@ pub fn alone(a: A, scratch: A, ts: ty.Types, q: *Worker, body: g.Body, promoted:
     out.frozen = &.{};
     out.promoted = &.{};
     if (bodies.lent(out)) return error.GapUnsettledBody;
-    var stored = try Stored.of(a, scratch, out, promoted);
-    stored.head.questions = try @import("questions.zig").list(a, scratch, ts, q, &out);
+    var stored = try Stored.of(a, passing, scratch, out, promoted);
+    const asked = try a.create(questions.Questions);
+    asked.* = try .of(a, passing, scratch, &try questions.list(scratch, ts, q, &out));
+    stored.questions = asked;
     return stored;
 }

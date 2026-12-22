@@ -1801,11 +1801,12 @@ test "rust.body a path through an inferred type finds a trait's item" {
     try t.end();
 }
 
-test "rust.body a closure whose result names a projection of the caller's type fits a goal that names its value" {
-    var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} #[lang=\"fn_once\"] #[rustc_paren_sugar] trait FnOnce<A>{#[lang=\"fn_once_output\"] type Output;} trait Pa{type O; type E;} struct Tk<E>(E); impl<E> Pa for Tk<E>{type O=u8; type E=E;} struct Fm<F,G>(F,G);" ++
-        " impl<F:Pa,G,H> Pa for Fm<F,G> where G:FnOnce(<F as Pa>::O)->H,H:Pa<E=<F as Pa>::E>{type O=H::O; type E=F::E;} fn take<C,E>(c:C)->impl Pa<O=u8,E=E>{Tk(loop{})} fn fm<F:Pa,G,H>(f:F,g:G)->Fm<F,G> where G:FnOnce(F::O)->H,H:Pa<E=F::E>{Fm(f,g)}" };
-    t.row("fn f<X,F:Pa<E=X>>(f:F)->impl Pa<O=u8,E=X>{fm(f,|n|take(n))}", null);
-    t.row("fn f<X,Y,F:Pa<E=X>>(f:F)->impl Pa<O=u8,E=Y>{fm(f,|n|take(n))}", .projection_mismatch);
+test "rust.body a projection behind a variable in a closure's result has the value that the caller's bounds say" {
+    var t: Table = .{ .after = " #[lang=\"sized\"] trait Z{} #[lang=\"fn_once\"] #[rustc_paren_sugar] trait FnOnce<A>{#[lang=\"fn_once_output\"] type Output;}" ++
+        " trait Us{} trait Pa<I>{type O; type E; fn fm<G,H>(self,g:G)->Fm<Self,G> where G:FnOnce(Self::O)->H,H:Pa<I,E=Self::E>,Self:Z{loop{}}} struct Tk<E>(E); impl<I,E> Pa<I> for Tk<E>{type O=I; type E=E;} struct Fm<F,G>(F,G);" ++
+        " impl<I,F:Pa<I>,G:FnOnce(<F as Pa<I>>::O)->H,H:Pa<I,E=<F as Pa<I>>::E>> Pa<I> for Fm<F,G>{type O=H::O; type E=F::E;} fn take<C:Us,I,E>(c:C)->impl Pa<I,O=I,E=E>{Tk(loop{})}" };
+    t.row("fn f<I,X,F>(f:F)->impl Pa<I,O=I,E=X> where <F as Pa<I>>::O:Us,F:Pa<I,E=X>{f.fm(|n|take(n))}", null);
+    t.row("fn f<I,X,Y,F>(f:F)->impl Pa<I,O=I,E=Y> where <F as Pa<I>>::O:Us,F:Pa<I,E=X>{f.fm(|n|take(n))}", .projection_mismatch);
     try t.end();
 }
 

@@ -78,7 +78,19 @@ pub const Cost = struct { body_ns: u64 = 0, body_instructions: u64 = 0, flow_ns:
 pub const Outcome = union(enum) { ok, typed: bodies.stored.Checked.Fault, flow: flows.Fault };
 
 /// `graph` keeps the proof of `flow` for the code that follows, which would do all of it again.
-pub const Depth = enum { types, flow, graph };
+pub const Depth = enum {
+    types,
+    flow,
+    graph,
+
+    /// Whether `body` reads the stored body itself: see `Reader` in `body/stored.zig`.
+    pub fn opens(d: Depth) bool {
+        return switch (d) {
+            .types, .graph => false,
+            .flow => true,
+        };
+    }
+};
 
 /// One function, constant or static, from its tree to moves and borrows. `a` holds only scratch and the answer.
 pub fn body(a: A, ts: ty.Types, q: *Database.Worker, cache: *flows.Cache, d: Def, depth: Depth, cost: *Cost) !Outcome {
@@ -122,7 +134,8 @@ pub fn body(a: A, ts: ty.Types, q: *Database.Worker, cache: *flows.Cache, d: Def
         }
         return .ok;
     }
-    const checked = try kept.open(a);
+    std.debug.assert(depth.opens());
+    const checked = try kept.take(a, q.db, .judge);
     const t = &checked.t;
     const output = switch (q.kind(d)) {
         .fn_, .assoc_fn => blk: {

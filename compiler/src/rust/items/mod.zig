@@ -37,7 +37,7 @@ pub fn Database(comptime Names: type) type {
             // Bodies that earlier programs checked. `body/stored.zig` does not look there while reads are recorded.
             .unkept = &.{"records"},
             // From the names, before the first question.
-            .nothing = &.{ "a", "scratch", "shared", "idle", "instances", "common", "told", "replays", "lock", "crates", "symbols", "types", "definitions", "offsets", "checks", "places", "langs", "reverse", "indexed", "above", "obligations" },
+            .nothing = &.{ "a", "scratch", "shared", "idle", "instances", "common", "told", "replays", "lock", "crates", "symbols", "types", "definitions", "offsets", "checks", "places", "langs", "reverse", "indexed", "above", "obligations", "passing" },
         };
         comptime {
             keeps.names(DB);
@@ -63,6 +63,8 @@ pub fn Database(comptime Names: type) type {
         lock: Lock = .{},
         /// By crate, the file with the bodies and graphs that earlier programs made: see `project/bodies.zig`.
         records: []const ?*portable.Record = &.{},
+        /// Null where every body and graph stays, as an image needs it.
+        passing: ?Passing = null,
         crates: []const *const Names,
         symbols: *Symbols,
         types: ty.Types,
@@ -84,7 +86,18 @@ pub fn Database(comptime Names: type) type {
         obligations: bool = false,
 
         /// Whoever maps an image sets `scratch` and `above`.
-        pub const unsaved = .{ "base", "common", "idle", "told", "lock", "above", "records" };
+        pub const unsaved = .{ "base", "common", "idle", "told", "lock", "above", "records", "passing" };
+        /// Memory for what goes before the database does. All threads use it.
+        pub const Passing = struct {
+            a: A,
+            until: union(enum) {
+                /// Each checked body until the last of its readers has left, for a program that is read once: see `Reader` in
+                /// `body/stored.zig`. By crate, whether `check.body` goes through its bodies.
+                readers: []const bool,
+                /// Checked bodies and graphs until a file has them: see `Bodies.settle` in `project/bodies.zig`.
+                file,
+            },
+        };
         /// `mono/record.zig` gives them their type.
         pub const Instances = struct {
             store: ?*anyopaque = null,

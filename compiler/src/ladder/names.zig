@@ -458,6 +458,11 @@ const Lane = struct {
             return;
         }
         var db = try p.front.queries(l.team.size());
+        const judged = try a.alloc(bool, targets.len);
+        const opens = if (depthOf(l.stage)) |depth| depth.opens() else false;
+        for (targets, judged) |target, *one| one.* = target != null and opens;
+        db.passing = .{ .a = l.scratch.child_allocator, .until = .{ .readers = judged } };
+        defer @import("../rust/body/stored.zig").empty(&db);
         try items.score(&p.front, &db, keep, l.scratch.child_allocator, targets, l.stage, l.target, l.team, l.keys);
     }
 };
@@ -705,6 +710,13 @@ pub fn work(a: A, io: Io, corpus: S, dir: S, jobs: u32, stage: Stage, target: S)
 
 /// The exit code when no crate got as far as a plan, so that a run without a verdict cannot look like one.
 pub const nothing_checked: u8 = 2;
+
+/// How far a score at `stage` checks each body. Null: it checks none one by one.
+pub fn depthOf(stage: Stage) ?@import("../rust/check.zig").Depth {
+    if (covers(stage, .code)) return .graph;
+    if (covers(stage, .flow)) return .flow;
+    return if (covers(stage, .bodies)) .types else null;
+}
 
 /// Whether a score that stops at `stage` measures `rung`.
 pub fn covers(stage: Stage, rung: Rung) bool {

@@ -482,8 +482,8 @@ test "rust.body rust.mono scores, closures and instances check each body once" {
             \\#![no_core]
             \\#[lang="sized"] trait Sized {}
             \\#[lang="copy"] trait Copy {} impl Copy for i32 {}
-            \\const N: usize = 2;
             \\fn pair(x: i32) -> [i32; N] { [x, x] }
+            \\const N: usize = 2;
             \\fn id<T>(x: T) -> T { x }
             \\fn capture(y: i32) -> i32 { let f = move || y; y }
             \\fn first() -> i32 { id(1); id(2) }
@@ -491,39 +491,49 @@ test "rust.body rust.mono scores, closures and instances check each body once" {
             ;
         }
     };
-    var session = try rust.session.Session.init(a, &.{});
-    const root = try session.add(.{ .symbols = session.symbols, .id = @fromBackingInt(0), .name = "sample", .file = "lib.rs", .read = Source.read, .edition = .rust2021 });
-    try t.expectEqual(0, root.faults().len);
-    var db = try session.queries(1);
-    var worker = db.worker(a, 0);
-    defer rust.body.stored.release(&worker);
-    try worker.buildIndex();
-    var r: names.Result = .{};
-    var keys = try Keys.init(a, db.crates, &.{});
-    try keys.make(0);
-    try score(&session, &db, a, t.allocator, &.{&r}, .flow, .{}, &keys);
-    errdefer for (r.rows.bad.items) |row| std.debug.print("{s}: {s}\n", .{ row.path, row.reason });
-    try t.expectEqual(6, r.bodies.done());
-    var asked: usize = 0;
-    for (0..root.rows.len) |i| {
-        const d = try rust.ids.Def.init(root.options.id, @intCast(i));
-        if (worker.kind(d) == .fn_) asked += (try worker.closures(d)).len;
-    }
-    try t.expectEqual(1, asked);
-    var out: rust.mono.Product = .{};
-    var coverage: rust.mono.Coverage = .{ .root = root.options.id };
-    try rust.mono.fromDatabase(a, &db, root, null, &out, .{ .backing = t.allocator, .coverage = &coverage });
-    try t.expect(coverage.done.items.len != 0);
-    for (db.checks, 0..) |*n, i| {
-        const d = try rust.ids.Def.init(root.options.id, @intCast(i));
-        errdefer std.debug.print("{t} {d}\n", .{ worker.kind(d), i });
-        // Only a constant that something needs is checked.
-        if (worker.kind(d) == .anon_const and n.load(.monotonic) == 0) continue;
-        const expected: u32 = switch (worker.kind(d)) {
-            .fn_, .const_, .anon_const => 1,
-            else => 0,
-        };
-        try t.expectEqual(expected, n.load(.monotonic));
+    for (std.enums.values(rust.check.Depth)) |depth| {
+        var session = try rust.session.Session.init(a, &.{});
+        const root = try session.add(.{ .symbols = session.symbols, .id = @fromBackingInt(0), .name = "sample", .file = "lib.rs", .read = Source.read, .edition = .rust2021, .cfg = .{ .flags = &.{"overflow_checks"} } });
+        try t.expectEqual(0, root.faults().len);
+        var db = try session.queries(1);
+        db.passing = .{ .a = t.allocator, .until = .{ .readers = &.{depth.opens()} } };
+        defer rust.body.stored.empty(&db);
+        var worker = db.worker(a, 0);
+        defer rust.body.stored.release(&worker);
+        try worker.buildIndex();
+        var r: names.Result = .{};
+        var keys = try Keys.init(a, db.crates, &.{});
+        try keys.make(0);
+        try score(&session, &db, a, t.allocator, &.{&r}, depth, .{}, &keys);
+        errdefer for (r.rows.bad.items) |row| std.debug.print("{s}: {s}\n", .{ row.path, row.reason });
+        try t.expectEqual(6, r.bodies.done());
+        var asked: usize = 0;
+        for (0..root.rows.len) |i| {
+            const d = try rust.ids.Def.init(root.options.id, @intCast(i));
+            if (worker.kind(d) == .fn_) asked += (try worker.closures(d)).len;
+        }
+        try t.expectEqual(1, asked);
+        var out: rust.mono.Product = .{};
+        var coverage: rust.mono.Coverage = .{ .root = root.options.id };
+        try rust.mono.fromDatabase(a, &db, root, null, &out, .{ .backing = t.allocator, .coverage = &coverage });
+        try t.expect(coverage.done.items.len != 0);
+        for (0..root.rows.len) |i| {
+            const d = try rust.ids.Def.init(root.options.id, @intCast(i));
+            if (worker.kind(d) == .fn_) try t.expectEqual(0, (try rust.body.stored.sound(&worker, d)).bytes.len);
+            // Nobody told the constant of this reader, so it fails although the bytes are there.
+            if (worker.kind(d) == .const_) try t.expectError(error.GapPassedBody, (try rust.body.stored.sound(&worker, d)).open(a, .file));
+        }
+        for (db.checks, 0..) |*n, i| {
+            const d = try rust.ids.Def.init(root.options.id, @intCast(i));
+            errdefer std.debug.print("{t} {d}\n", .{ worker.kind(d), i });
+            // Only a constant that something needs is checked.
+            if (worker.kind(d) == .anon_const and n.load(.monotonic) == 0) continue;
+            const expected: u32 = switch (worker.kind(d)) {
+                .fn_, .const_, .anon_const => 1,
+                else => 0,
+            };
+            try t.expectEqual(expected, n.load(.monotonic));
+        }
     }
 }
 

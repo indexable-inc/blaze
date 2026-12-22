@@ -386,11 +386,10 @@ pub const Rewrite = struct {
     started: bool = false,
     locals: std.ArrayList(g.LocalInfo) = .empty,
     statements: std.ArrayList(g.Statement) = .empty,
-    origins: std.ArrayList(@import("../body/hir.zig").Origin) = .empty,
     projections: std.ArrayList(g.Projection) = .empty,
     operands: std.ArrayList(g.Operand) = .empty,
 
-    const columns = .{ .{ "locals", "locals" }, .{ "statements", "statements" }, .{ "origins", "statement_origins" }, .{ "projections", "projections" }, .{ "operands", "operands" } };
+    const columns = .{ .{ "locals", "locals" }, .{ "statements", "statements" }, .{ "projections", "projections" }, .{ "operands", "operands" } };
 
     pub fn start(r: *Rewrite) !void {
         if (r.started) return;
@@ -442,13 +441,10 @@ pub const Rewrite = struct {
         if (old.start + old.len != r.statements.items.len) {
             const at: u32 = @intCast(r.statements.items.len);
             try r.statements.ensureUnusedCapacity(r.a, old.len + 1);
-            try r.origins.ensureUnusedCapacity(r.a, old.len + 1);
             r.statements.appendSliceAssumeCapacity(r.statements.items[old.start..][0..old.len]);
-            r.origins.appendSliceAssumeCapacity(r.origins.items[old.start..][0..old.len]);
             block.statements.start = at;
         }
         try r.statements.append(r.a, st);
-        try r.origins.append(r.a, block.origin);
         block.statements.len += 1;
     }
 

@@ -279,6 +279,7 @@ pub const Gap = error{
     GapOwnedCallerLocation,
     GapPanicRuntime,
     GapParameterOwnership,
+    GapPassedBody,
     GapPatternAlternatives,
     GapPatternBound,
     GapPatternConstantDeref,
