@@ -38,9 +38,14 @@ pub const Def = packed struct(u32) {
 /// A token buffer in one crate: a source file or one macro expansion.
 pub const Buffer = enum(u32) { _ };
 
-/// Hygiene context of a token. Root tokens carry `root`. Each expansion adds
-/// one context whose parent is the context of the call.
+/// Hygiene context of a token. Root tokens carry `root`; another value is one
+/// more than the index of its `Mark` in the crate.
 pub const Context = enum(u32) { root = 0, _ };
+
+/// What one expansion of `macro` did to the tokens of its template that had the context
+/// `written`. A name keeps it, because another macro may have put the name into the template.
+/// `root` when the template is of another crate, whose contexts mean nothing here.
+pub const Mark = struct { macro: Def, written: Context = .root };
 
 /// Where a token came from. Expanded tokens keep the span they had in the
 /// macro definition or the call.
