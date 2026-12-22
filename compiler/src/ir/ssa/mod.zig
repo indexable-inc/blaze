@@ -7,6 +7,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
+pub const SYSV_SAVE: u32 = 1;
 pub const Area = enum(u32) { incoming, outgoing };
 pub const ValueId = u32;
 pub const BlockId = u32;

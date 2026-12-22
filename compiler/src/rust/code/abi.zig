@@ -41,6 +41,8 @@ pub const Options = struct {
     records: ?*const records_api.Table = null,
     instances: ?*const Instances = null,
     c_abi: ?@import("../ids.zig").Symbol = null,
+    intrinsics: ?*const @import("intrinsics.zig").Table = null,
+    variadic_definition: bool = false,
     export_c: bool = false,
     target: ?Target = null,
 };

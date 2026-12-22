@@ -13,7 +13,7 @@ pub const PF_W: u32 = 2;
 pub const PF_R: u32 = 4;
 pub const SYS_WRITE: u32 = 1;
 pub const SYS_EXIT_GROUP: u32 = 231;
-pub const Elf64Error = error{ EmptyImage, InvalidEntryFn, ImageTooLarge, OutOfMemory };
+pub const Elf64Error = error{ EmptyImage, InvalidEntryFn, ImageTooLarge, OutOfMemory, UnresolvedGlobal, UnresolvedImport };
 pub const Elf64Info = struct { entry: u64, phnum: u16, shnum: u16, text_offset: u64, text_size: u64, wx_clean: bool };
 
 const start = 64 + 56;
@@ -82,6 +82,8 @@ fn image(allocator: Allocator, prefix: []const u8, payload: []const u8, code_len
 }
 
 pub fn emitExecutable(allocator: Allocator, compiled: *const x86_64.CompiledModule, entry_fn: ssa.FnId) Elf64Error![]u8 {
+    if (compiled.global_patches.items.len != 0) return error.UnresolvedGlobal;
+    if (compiled.extern_patches.items.len != 0) return error.UnresolvedImport;
     const payload = compiled.asBytes();
     if (payload.len == 0 or compiled.code_len == 0) return error.EmptyImage;
     if (entry_fn >= compiled.fn_byte_offsets.items.len) return error.InvalidEntryFn;
@@ -481,7 +483,7 @@ test "rust.code ELF allocated sections cover executable and dynamic loader paylo
     const a = arena.allocator();
     var product: mono.Product = .{};
     try mono.single(a, prefix ++ "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32 { 37 }", null, &product);
-    const compiled = try x86_64.compileModule(a, &product.module, .native);
+    var compiled = try x86_64.compileModule(a, &product.module, .native);
     const plain = try emitExecutable(a, &compiled, 0);
     const info = try validateElf64(plain);
     const code = plain[info.text_offset..][0..info.text_size];
@@ -492,4 +494,42 @@ test "rust.code ELF allocated sections cover executable and dynamic loader paylo
         .{ .bytes = try emitLinkedExecutable(a, .{ .code = code, .rodata = "msg", .globals = "data", .extern_syms = &.{"exit"} }), .allocated = ".text .rodata .data .interp .dynstr .dynsym .hash .rela.dyn .got .dynamic" },
     };
     for (rows) |row| try expectAllocated(row.bytes, row.allocated);
+    try compiled.global_patches.append(a, .{ .word_idx = 0, .offset = 0, .rd = 0 });
+    try std.testing.expectError(error.UnresolvedGlobal, emitExecutable(a, &compiled, 0));
+    compiled.global_patches.clearRetainingCapacity();
+    try compiled.extern_patches.append(a, .{ .word_idx = 0, .sym_id = 0, .rd = 0 });
+    try std.testing.expectError(error.UnresolvedImport, emitExecutable(a, &compiled, 0));
+}
+
+test "rust.code Linux x86 entry passes the compiled return value to exit_group" {
+    const mono = @import("../rust/mono/mod.zig");
+    const prefix = mono.fixture[0..comptime std.mem.indexOf(u8, mono.fixture, "fn leaf").?];
+    const entry = "#[unsafe(no_mangle)] pub extern \"C\" fn main()->i32 { status() }";
+    const rows = [_]struct { []const u8, i32 }{
+        .{ "fn status()->i32 { 0 }", 0 },
+        .{ "fn status()->i32 { 7 }", 7 },
+        .{ "fn status()->i32 { let mut i=0; let mut n=0; while i<10 {i=i+1; n=n+i;} n }", 55 },
+    };
+    for (rows) |row| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var product: mono.Product = .{};
+        try mono.single(a, try std.mem.concat(a, u8, &.{ prefix, row[0], entry }), null, &product);
+        const compiled = try x86_64.compileModule(a, &product.module, .native);
+        const bytes = try emitExecutable(a, &compiled, 0);
+        const info = try validateElf64(bytes);
+        const stub = bytes[info.text_offset..][0..16];
+        try std.testing.expectEqual(@as(u8, 0xe8), stub[0]);
+        try std.testing.expectEqual(16 + compiled.fn_byte_offsets.items[0], 5 + get(u32, stub, 1));
+        try std.testing.expectEqualSlices(u8, "\x48\x89\xc7\xb8\xe7\x00\x00\x00\x0f\x05", stub[5..15]);
+        const payload = compiled.asBytes();
+        try std.testing.expectEqualSlices(u8, payload, bytes[info.text_offset + 16 ..][0..payload.len]);
+        if (comptime @import("builtin").cpu.arch == .x86_64 and @import("builtin").os.tag != .windows) {
+            var jit = try @import("jit.zig").JitArena.load(a, &compiled);
+            defer jit.deinit();
+            const run = try jit.getFn(*const fn () callconv(.c) i32, 0);
+            try std.testing.expectEqual(row[1], run());
+        }
+    }
 }

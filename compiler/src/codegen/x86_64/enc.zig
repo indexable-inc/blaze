@@ -247,6 +247,10 @@ pub fn storeBase64(b: Buf, a: Allocator, r: Reg, base: Reg, d: i32) !void {
 pub fn storeRsp64(b: Buf, a: Allocator, r: Reg, d: i32) !void {
     try mem(b, a, 64, 0x89, r, .rsp, d);
 }
+pub fn storeRspXmm(b: Buf, a: Allocator, index: u3, d: i32) !void {
+    try b.appendSlice(a, &.{ 0x0f, 0x11, 0x84 | (@as(u8, index) << 3), 0x24 });
+    try imm(b, a, d);
+}
 pub fn sfiStore64(b: Buf, a: Allocator, idx: Reg, r: Reg) !void {
     try indexed(b, a, true, 0x89, r, idx);
 }

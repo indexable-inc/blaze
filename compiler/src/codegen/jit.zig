@@ -134,6 +134,15 @@ pub const X86 = struct {
         target: union(enum) { image: u32, global: u32, external: u64 },
     };
 
+    // A RIP-relative load can reach an image slot even when the shared
+    // object or writable allocation lies more than 2 GiB away.
+    fn indirect(image: []u8, code_len: usize, at: usize, slot: usize, address: usize) Error!void {
+        if (at < 3 or at + 4 > code_len or !std.mem.eql(u8, image[at - 3 .. at], "\x48\x8d\x05")) return error.InvalidInstruction;
+        image[at - 2] = 0x8b;
+        try relative(image[at..][0..4], at, 4, slot);
+        std.mem.writeInt(u64, image[slot..][0..8], address, .little);
+    }
+
     pub fn trampoline(out: []u8, target: u64) Error!void {
         if (out.len < 12) return error.InvalidInstruction;
         out[0..2].* = .{ 0x48, 0xb8 };
@@ -255,28 +264,32 @@ pub const JitArena = struct {
         if (raw_bytes.len == 0) return error.EmptyImage;
         if (code_len > raw_bytes.len) return error.FnOutOfBounds;
 
-        const mem = try executable.map(if (lazy != null) Lazy.capacity else raw_bytes.len, .image);
+        const slots = if (x86) std.math.add(usize, compiled.global_patches.items.len, compiled.extern_patches.items.len) catch return error.OutOfMemory else 0;
+        const extra = std.math.mul(usize, slots, 8) catch return error.OutOfMemory;
+        const image_size = std.math.add(usize, raw_bytes.len, extra) catch return error.OutOfMemory;
+        const mem = try executable.map(if (lazy != null) Lazy.capacity else image_size, .image);
         errdefer std.heap.PageAllocator.unmap(mem);
 
         const offsets = try allocator.dupe(u32, compiled.fn_byte_offsets.items);
         errdefer allocator.free(offsets);
 
         var size: usize = if (lazy) |l| l.global_size else 256;
+        if (x86) size = @max(size, compiled.globals.len);
         if (!x86 and @hasField(CompiledModule, "globals_size")) {
             size = @max(size, @as(usize, compiled.globals_size));
         }
-        const gp_list: []const @import("common.zig").GlobalPatch = if (x86) &.{} else compiled.global_patches.items;
-        const ep_list: []const @import("common.zig").ExternPatch = if (x86) &.{} else compiled.extern_patches.items;
-        const names: []const []u8 = if (x86) &.{} else compiled.extern_syms.items;
+        const gp_list: []const @import("common.zig").GlobalPatch = compiled.global_patches.items;
+        const ep_list: []const @import("common.zig").ExternPatch = compiled.extern_patches.items;
+        const names: []const []u8 = compiled.extern_syms.items;
         for (ep_list) |ep| {
-            if ((@as(usize, ep.word_idx) + 4) * 4 > raw_bytes.len or ep.sym_id >= names.len) return error.FnOutOfBounds;
+            if ((!x86 and (@as(usize, ep.word_idx) + 4) * 4 > raw_bytes.len) or ep.sym_id >= names.len) return error.FnOutOfBounds;
         }
         for (patches) |p| switch (p.target) {
             .global => |i| size = @max(size, @as(usize, i) + 64),
             .image, .external => {},
         };
         for (gp_list) |gp| {
-            if ((@as(usize, gp.word_idx) + 4) * 4 > raw_bytes.len) return error.FnOutOfBounds;
+            if (!x86 and (@as(usize, gp.word_idx) + 4) * 4 > raw_bytes.len) return error.FnOutOfBounds;
             const needed = std.math.add(usize, gp.offset, 64) catch return error.OutOfMemory;
             size = @max(size, needed);
         }
@@ -284,28 +297,27 @@ pub const JitArena = struct {
         const globals = try allocator.alloc(u8, size);
         errdefer allocator.free(globals);
         @memset(globals, 0);
+        if (x86) @memcpy(globals[0..compiled.globals.len], compiled.globals);
 
         // Resolve before disabling write protection so lookup failures never leave JIT pages writable.
         const addresses = try allocator.alloc(usize, names.len);
         defer if (lazy == null) allocator.free(addresses);
         errdefer if (lazy != null) allocator.free(addresses);
-        if (!x86) for (names, addresses) |sym, *address| {
-            address.* = try lookup(allocator, sym);
-        };
+        for (names, addresses) |sym, *address| address.* = try lookup(allocator, sym);
 
         {
             executable.beginWrite();
-            defer if (executable.live) executable.endWrite(mem[0..raw_bytes.len]);
+            defer if (executable.live) executable.endWrite(mem[0..image_size]);
             @memcpy(mem[0..raw_bytes.len], raw_bytes);
             if (x86) try X86.apply(mem[0..raw_bytes.len], code_len, globals, patches);
-            for (gp_list) |gp| {
-                Arm.patchAddress(mem, gp.word_idx, gp.rd, @intFromPtr(globals.ptr) + gp.offset);
+            for (gp_list, 0..) |gp, i| {
+                if (x86) try X86.indirect(mem, code_len, gp.word_idx, raw_bytes.len + (i) * 8, @intFromPtr(globals.ptr) + gp.offset) else Arm.patchAddress(mem, gp.word_idx, gp.rd, @intFromPtr(globals.ptr) + gp.offset);
             }
-            for (ep_list) |ep| {
-                Arm.patchAddress(mem, ep.word_idx, ep.rd, addresses[ep.sym_id]);
+            for (ep_list, 0..) |ep, i| {
+                if (x86) try X86.indirect(mem, code_len, ep.word_idx, raw_bytes.len + (gp_list.len + i) * 8, addresses[ep.sym_id]) else Arm.patchAddress(mem, ep.word_idx, ep.rd, addresses[ep.sym_id]);
             }
         }
-        try executable.seal(mem, raw_bytes.len);
+        try executable.seal(mem, image_size);
 
         if (lazy) |l| {
             l.mem = mem;
@@ -627,3 +639,7 @@ pub const Lazy = struct {
         @atomicStore(usize, &slot.target, @intFromPtr(dest.ptr), .release);
     }
 };
+
+test {
+    _ = @import("x86_64/jit_data_test.zig");
+}
