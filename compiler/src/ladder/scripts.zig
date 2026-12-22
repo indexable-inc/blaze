@@ -205,7 +205,7 @@ pub fn run(gpa: A, io: Io, home: S, ranks: Ranks, programs: Programs, top: usize
     const setup: Setup = .{ .home = builder.store.home, .tools = builder.store.tools, .library = builder.store.library, .earlier = builder.store.earlier, .by = try std.fmt.allocPrint(keep, "{x}", .{&by}), .macros = compiles_macros };
     // Where the sources really lie.
     var src: S = undefined;
-    var queue = Queue{ .a = keep, .io = io, .w = w, .store = builder.store, .roots = if (ranks.first == 1) ranks.last else 0 };
+    var queue = Queue{ .a = keep, .io = io, .w = w, .store = builder.store, .roots = if (ranks.first == 1) ranks.last else 0, .abroad = !std.mem.eql(u8, target, (graph.Options{}).target) };
     {
         var live: Live = undefined;
         const lease = try pool.acquirePool(io, threads);
