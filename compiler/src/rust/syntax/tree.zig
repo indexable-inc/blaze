@@ -95,7 +95,7 @@ pub const Node = union(enum(u8)) {
     /// Members are `item_fn`, `item_static`, `item_type` or `item_macro_call`.
     item_foreign_mod: struct { attrs: List, flags: ItemFlags, abi: OptToken, items: List },
     /// `body` is a `block`, a `lazy_body`, or none for a declaration.
-    item_fn: struct { attrs: List, vis: Index, name: Token, flags: FnFlags, abi: OptToken, generics: Index, params: List, ret: Index, hazards: Hazards = .{}, effects: Range = .{ .start = @fromBackingInt(0), .end = @fromBackingInt(0) }, body: Index },
+    item_fn: struct { attrs: List, vis: Index, name: Token, flags: FnFlags, abi: OptToken, generics: Index, params: List, ret: Index, hazards: Hazards = .{}, effects: Range = .{ .start = @fromBackingInt(0), .end = @fromBackingInt(0) }, using: OptToken = .none, body: Index },
     item_struct: struct { attrs: List, vis: Index, name: Token, generics: Index, data: Index },
     item_union: struct { attrs: List, vis: Index, name: Token, generics: Index, data: Index },
     item_enum: struct { attrs: List, vis: Index, name: Token, generics: Index, variants: List },
@@ -268,6 +268,8 @@ pub const Node = union(enum(u8)) {
     expr_yield: struct { value: Index },
     expr_become: struct { value: Index },
     expr_yeet: struct { value: Index },
+    /// Each entry is the `path` of a witness, or a `stmt_let` for `name = value`.
+    expr_with: struct { entries: List, body: Index },
     expr_closure: struct { binder: List, flags: ClosureFlags, params: List, ret: Index, body: Index },
     expr_tuple: struct { elems: List },
     expr_array: struct { elems: List },
@@ -328,6 +330,13 @@ pub const Tree = struct {
         return self.rows.items(.token)[@backingInt(n)];
     }
 
+    /// How many of a function's last parameters its `using` clause declares.
+    pub fn hidden(self: *const Tree, f: @FieldType(Node, "item_fn")) u32 {
+        const using = f.using.unwrap() orelse return 0;
+        var n: u32 = 0;
+        for (self.list(f.params)) |param| n += @intFromBool(@backingInt(self.token(param)) > @backingInt(using));
+        return n;
+    }
     pub fn list(self: *const Tree, l: List) []const Index {
         return @ptrCast(self.extra.items[l.start..][0..l.len]);
     }

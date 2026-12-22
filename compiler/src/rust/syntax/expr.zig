@@ -21,7 +21,7 @@ pub fn rhs(p: *P, r: bool, m: u8) E!I {
 }
 pub fn withBlock(p: *P, n: I) bool {
     return switch (p.tree.tag(n)) {
-        .block, .expr_if, .expr_match, .expr_for, .expr_while, .expr_loop => true,
+        .block, .expr_if, .expr_match, .expr_for, .expr_while, .expr_loop, .expr_with => true,
         .expr_macro => p.tokens.tags[@backingInt(p.tree.as(.expr_macro, n).open)] == .l_brace,
         .expr_attrs => withBlock(p, p.tree.as(.expr_attrs, n).value),
         else => false,
@@ -123,7 +123,7 @@ fn prefix(p: *P, r: bool) E!I {
         return p.add(at, .{ .expr_infer = .{} });
     }
     if (p.word("inline") and p.peek(1) == .kw_for) return control.loop(p);
-    if (p.word("yield") or p.word("become") or p.word("do")) return control.atom(p, r);
+    if (p.word("yield") or p.word("become") or p.word("do") or control.atWith(p)) return control.atom(p, r);
     if (p.word("builtin") and p.peek(1) == .pound) {
         _ = p.bump();
         _ = p.bump();

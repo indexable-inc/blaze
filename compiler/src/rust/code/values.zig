@@ -158,6 +158,7 @@ pub fn store(c: *C, t: ty.Ty, at: V, offset: u64, value: Value) !void {
         .none => unreachable,
         .memory => |src| {
             const info = if (tag == .array) try arrays.shape(c.ts, c.records, t) else (try records.lookup(c.records, t)).info;
+            if (info.class == .vector) return @import("vectors.zig").copy(c, base, src, info.size);
             return arrays.copyBytes(c, base, src, info.size);
         },
         .word => |v| {
@@ -247,9 +248,13 @@ pub fn transmute(c: *C, dest: places.Slot, op: g.Operand) !void {
 pub fn reserve(c: *C, info: layout.Layout) !V {
     if (info.metadata != .none) return error.GapUnsizedLocal;
     if (info.size > std.math.maxInt(u24)) return error.FrameTooLarge;
-    if (info.alignment > 16) return error.GapStackAlignment;
     // A borrow of a zero-sized value still needs an address.
-    return c.b.stackAlloc(@intCast(@max(1, info.size)), info.alignment);
+    if (info.alignment <= 16) return c.b.stackAlloc(@intCast(@max(1, info.size)), info.alignment);
+    // The frame itself is only 16-byte aligned.
+    const spare: u64 = info.alignment - 16;
+    if (info.size + spare > std.math.maxInt(u24)) return error.FrameTooLarge;
+    const raw = try c.b.stackAlloc(@intCast(@max(1, info.size) + spare), 16);
+    return c.b.bitAnd(try c.b.add(raw, try c.b.constU64(info.alignment - 1)), try c.b.constU64(~@as(u64, info.alignment - 1)));
 }
 
 test "rust.code aggregates of every layout" {

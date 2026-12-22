@@ -5,13 +5,15 @@ const ty = @import("../../types/ty.zig");
 const fold = @import("../../types/fold.zig");
 const eq = @import("../../types/relate.zig").eq;
 const solver = @import("../../types/solve/root.zig");
+const scope = @import("scope.zig");
 const T = ty.Term;
 const Def = ids.Def;
 const Expr = hir.Expr;
 
 const calls = @import("calls.zig");
-pub const Candidate = struct { parent: Def, item: Def, is_trait: bool };
-const Match = struct { args: T, sig: T };
+/// `self` is the parameter or object whose bound names the trait: only that type has the method, not a `Box` of it.
+pub const Candidate = struct { parent: Def, item: Def, is_trait: bool, self: ?T = null };
+const Match = struct { args: T, sig: T, receiver: ?T = null };
 
 pub fn attempt(c: anytype, s: anytype, at: Expr, target: T, cand: Candidate, dot: bool, commit: bool) anyerror!?Match {
     if (dot and !(try c.q.signature(cand.item)).has_self) return null;
@@ -24,7 +26,7 @@ pub fn attempt(c: anytype, s: anytype, at: Expr, target: T, cand: Candidate, dot
             c.pending.shrinkRetainingCapacity(n);
         }
     }
-    const args = try calls.freshArgs(c, cand.item);
+    var args = try calls.freshArgs(c, cand.item);
 
     var sig: T = .err;
     const required = if (dot) blk: {
@@ -34,8 +36,22 @@ pub fn attempt(c: anytype, s: anytype, at: Expr, target: T, cand: Candidate, dot
         break :blk tys[0].term();
     } else if (cand.is_trait) c.ts.items(args)[0].term() else try fold.erase(c.ts, try fold.subst(c.ts, (try c.q.impl(cand.parent)).self, args));
     if (c.ts.flags(required).has_alias) return error.ReceiverAlias;
+    if (cand.self) |self| if (!try eq(&c.table, c.ts.items(args)[0].term(), self)) return null;
     if (!try eq(&c.table, target, required)) return null;
+    var receiver: ?T = null;
+    if (commit) {
+        const wrapped = try scope.arguments(c, at, if (cand.is_trait) cand.parent else null, cand.parent, cand.item, args);
+        if (c.ts.flags(wrapped).has_via and wrapped != try c.table.resolve(args)) {
+            args = wrapped;
+            if (dot) {
+                sig = try calls.signature(c, cand.item, args);
+                receiver = c.ts.items(c.ts.get(sig).sig.tys)[0].term();
+            }
+        }
+    }
     if (cand.is_trait) {
+        const scoped = if (commit) null else try scope.mayApply(c, try traitGoal(c, cand.parent, args));
+        if (scoped) |holds| return if (holds) .{ .args = .no_args, .sig = .err } else null;
         if (!commit and !try possibleHead(c, s.env, cand.parent, c.table.shallow(c.ts.items(args)[0].term()))) return null;
         try traitBound(c, at, cand.parent, args);
     }
@@ -59,7 +75,7 @@ pub fn attempt(c: anytype, s: anytype, at: Expr, target: T, cand: Candidate, dot
         .overflow => return error.MethodPredicateOverflow,
     };
     accept = commit;
-    return if (commit) .{ .args = args, .sig = sig } else .{ .args = .no_args, .sig = .err };
+    return if (commit) .{ .args = args, .sig = sig, .receiver = receiver } else .{ .args = .no_args, .sig = .err };
 }
 
 // Probe only the finite numeric family. Arguments and fallback still
@@ -127,9 +143,9 @@ fn inScope(c: anytype, at: Expr, name: ids.Symbol) ![]const Def {
     const parents = c.q.traitsWithMember(name);
     if (parents.len == 0) return parents;
     const traits = if (block.len != 0) block else c.q.traitsInScope(c.q.row(c.b.owner).place);
-    const scope = try c.scope.getOrPut(c.a, traits.ptr);
-    const set = scope.value_ptr;
-    if (!scope.found_existing) {
+    const entry = try c.scope.getOrPut(c.a, traits.ptr);
+    const set = entry.value_ptr;
+    if (!entry.found_existing) {
         set.* = .empty;
         try set.ensureTotalCapacity(c.a, @intCast(traits.len));
         for (traits) |tr| set.putAssumeCapacity(tr, {});
@@ -245,7 +261,7 @@ pub fn probe(c: anytype, s: anytype, at: Expr, name: ids.Symbol, base: T, receiv
                         if (args.len != 0 and c.ts.tag(args[0].term()) == .slice) continue;
                     }
                 } else if (!is_trait) _ = try c.q.impl(parent);
-                const candidate: Candidate = .{ .item = item, .parent = parent, .is_trait = is_trait };
+                const candidate: Candidate = .{ .item = item, .parent = parent, .is_trait = is_trait, .self = if (source == .bound) base else null };
                 if (try attempt(c, s, at, target, candidate, receiver != null, false) == null) continue;
                 if (!is_trait) {
                     if (!try @import("../visibility.zig").visible(c.q, item, c.b.owner)) {
@@ -374,17 +390,20 @@ fn typeBase(c: anytype, e: Expr, p: *const hir.Path) !T {
 }
 
 pub fn traitBound(c: anytype, at: Expr, parent: Def, args: T) !void {
+    try c.pending.append(c.a, .{ .at = at, .pred = try traitGoal(c, parent, args) });
+}
+
+fn traitGoal(c: anytype, parent: Def, args: T) !T {
     const count = (try c.q.generics(parent)).count();
     const all = c.ts.items(args);
     if (count == 0 or count > all.len) return error.TraitMethodArguments;
-    const goal = try c.ts.make(.{ .is_trait = .{
+    return c.ts.make(.{ .is_trait = .{
         .trait = parent,
         .args = try c.ts.list(all[0..count]),
         .regions = 0,
         .polarity = .positive,
         .constness = .not,
     } });
-    try c.pending.append(c.a, .{ .at = at, .pred = goal });
 }
 
 fn direct(c: anytype, e: Expr, def: Def, subject: ?T) !T {
@@ -593,6 +612,9 @@ test "rust.body method forwarding through fields" {
     const glob = "struct M; mod m{pub trait B{fn b(&self){}} pub trait C{fn c(&self){}} impl B for super::M{} impl C for super::M{} pub mod p{pub use super::B as _; pub use super::C as _;}} ";
     const rhs = "struct M; trait E<R:?S=Self>{fn e(&self,r:&R);} impl E for M{fn e(&self,r:&M){}} impl E<u8> for M{fn e(&self,r:&u8){}} trait R<X>{fn r(&self)->&X;} impl R<M> for M{fn r(&self)->&M{self}} impl R<u8> for M{fn r(&self)->&u8{loop{}}} ";
     const kind = "#[lang=\"discriminant_kind\"] trait K{type Q;} fn a<X>(x:&X)-><X as K>::Q{loop{}} ";
+    const fixed = "const trait A{fn a(&self);} const trait B:[const] A{fn b(&self);} const fn always<T:const A>(_:&T){} ";
+    const cow = "struct M; trait O{} impl O for str{} struct Cow<B:?S>(*const B); impl<B:?S+O> D for Cow<B>{type T=B;} trait F<X>{} impl F<&M> for Cow<str>{} impl F<&M> for Cow<u8>{} fn from<'a,B:?S>(m:&'a M)->Cow<B> where Cow<B>:F<&'a M>{loop{}} fn text(_:&str){} fn loose(_:&u8){} ";
+    const object = "struct W<X:?S>(*const X); impl<X:?S> D for W<X>{type T=X;} trait Shown{fn fmt(&self)->u8;} mod m{pub trait Debug{fn fmt(&self)->u16;}} trait Er:Shown+m::Debug{} impl<X:?S+Shown> Shown for W<X>{fn fmt(&self)->u8{0}} ";
     const copied = "trait I{type X;} struct It<'a>(&'a u8); impl<'a> I for It<'a>{type X=&'a u8;} struct C<J>(J); trait P{} impl P for u8{} trait Q{} impl<'a,J,T:'a> I for C<J> where J:I<X=&'a T>,T:P {type X=T;} fn need<J:I>(_:J) where J::X:P{} fn other<J:I>(_:J) where J::X:Q{} ";
     const special = "trait A{type X;fn n(&self)->Self::X;} impl<T> A for T{type X=u16; default fn n(&self)->u16{0}} impl A for u8{fn n(&self)->u16{1}} ";
     const both = "struct M; impl M{fn s(&self)->u8{0} fn m(&mut self)->u8{0}} impl<X> [X]{fn s(&self)->u8{0}} impl<X,const N:usize> [X;N]{fn a(&self)->u8{0}} impl u8{fn v(self)->u8{0}} " ++
@@ -606,6 +628,15 @@ test "rust.body method forwarding through fields" {
         .{ single, null },
         .{ noise.items, null },
         .{ copied ++ "fn g(x:C<It<'_>>){need(x)}", null },
+        .{ cow ++ "fn g(m:&M){text(&from(m))}", null },
+        .{ cow ++ "fn g(m:&M){loose(&from(m))}", .unsatisfied_bound },
+        .{ object ++ "fn g(b:&W<dyn Er>)->u8{b.fmt()}", null },
+        .{ object ++ "fn g(b:&dyn Er)->u8{b.fmt()}", .ambiguous_method },
+        .{ fixed ++ "const fn g<T:[const] B>(x:&T){x.a();x.b();A::a(x)}", null },
+        .{ fixed ++ "const fn g<T:B>(x:&T){x.a()}", .not_const },
+        .{ fixed ++ "const fn g<T:[const] B>(x:&T){always(x)}", .unsatisfied_bound },
+        .{ fixed ++ "fn g<T:const B>(x:&T){always(x)}", null },
+        .{ fixed ++ "fn g<T:B>(x:&T){x.a()}", null },
         .{ copied ++ "fn g(x:C<It<'_>>){other(x)}", .unsatisfied_bound },
         .{ special ++ "fn g(x:&u8)->u16{x.n()}", null },
         .{ special ++ "fn g(x:&u8)->u8{x.n()}", .mismatched_types },

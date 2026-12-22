@@ -31,9 +31,9 @@ test "native parallel emission preserves function order and fuses carry and imme
         try b.ret(try b.bitAnd(sum, mask));
         _ = try module.addFunction(a, try b.finish());
     }
-    var first = try compileModule(a, &module, .native);
+    var first = try compileModule(a, &module, .native, .native());
     defer first.deinit(a);
-    var second = try compileModule(a, &module, .native);
+    var second = try compileModule(a, &module, .native, .native());
     defer second.deinit(a);
     try std.testing.expectEqualSlices(u32, first.words.items, second.words.items);
     const offsets = first.fn_byte_offsets.items;
@@ -65,7 +65,7 @@ test "native frameless leaves extract across two registers in either shift order
         try b.ret(try b.bitOr(second, first));
         _ = try module.addFunction(a, try b.finish());
     }
-    var out = try compileModule(a, &module, .native);
+    var out = try compileModule(a, &module, .native, .native());
     defer out.deinit(a);
     for (out.fn_byte_offsets.items, out.fn_frame_sizes.items) |offset, frame| {
         try std.testing.expectEqual(@as(u32, 0), frame);
@@ -86,13 +86,13 @@ test "native frames beyond 64 KiB preserve both SP immediate chunks and SFI limi
     try b.ret(try b.load64(ptr, 65536));
     _ = try module.addFunction(a, try b.finish());
 
-    var out = try compileModule(a, &module, .native);
+    var out = try compileModule(a, &module, .native, .native());
     defer out.deinit(a);
     try std.testing.expectEqual(@as(u32, 65552), out.fn_frame_sizes.items[0]);
     const words = out.words.items;
     try std.testing.expectEqualSlices(u32, &.{ enc.subImm(SP, SP, 16, true), enc.subImm(SP, SP, 16, false) }, words[0..2]);
     try std.testing.expect(std.mem.indexOf(u32, words, &.{ enc.addImm(SP, SP, 16, true), enc.addImm(SP, SP, 16, false) }) != null);
-    try std.testing.expectError(error.FrameTooLarge, compileModule(a, &module, .sc_sfi_guard4g));
+    try std.testing.expectError(error.FrameTooLarge, compileModule(a, &module, .sc_sfi_guard4g, .native()));
 }
 
 test "small native branch falls through to true block" {
@@ -129,7 +129,7 @@ fn checkBranch(case: enum { small, large, compare }) !void {
     b.switchToBlock(no);
     try b.ret(try b.constU64(0));
     _ = try module.addFunction(a, try b.finish());
-    var out = try compileModule(a, &module, .native);
+    var out = try compileModule(a, &module, .native, .native());
     defer out.deinit(a);
     const words = out.words.items[0..out.code_words];
     for (words, 0..) |word, i| {
@@ -191,7 +191,7 @@ test "native select materializes a compare mask with CSETM" {
     const cond = try b.cmp(.cmp_eq, x, y);
     try b.ret(try b.select(.u64, cond, ones, zero));
     _ = try module.addFunction(a, try b.finish());
-    var out = try compileModule(a, &module, .native);
+    var out = try compileModule(a, &module, .native, .native());
     defer out.deinit(a);
     try expectWord(out.words.items, 0xffff_ffe0, 0xda9f_13e0);
 }
@@ -210,7 +210,7 @@ test "native unaligned, indexed and zero memory operations" {
     try b.store64(base, try b.constU64(0), 16);
     try b.ret(try b.load64(base, 5));
     _ = try module.addFunction(a, try b.finish());
-    var out = try compileModule(a, &module, .native);
+    var out = try compileModule(a, &module, .native, .native());
     defer out.deinit(a);
     const words = out.words.items;
     try expectWord(words, 0xffe0_fc00, 0xf860_7800);
@@ -232,7 +232,7 @@ test "native UBFX and shifted ORR absorb single-use shifts" {
     const field = try b.bitAnd(try b.lsr(x, try b.constU64(7)), mask);
     try b.ret(try b.bitOr(field, try b.shl(y, try b.constU64(9))));
     _ = try module.addFunction(a, try b.finish());
-    var out = try compileModule(a, &module, .native);
+    var out = try compileModule(a, &module, .native, .native());
     defer out.deinit(a);
     try expectWord(out.words.items, 0xffff_fc00, 0xd347_2c00);
     try expectWord(out.words.items, 0xffe0_fc00, 0xaa00_2400);
@@ -257,7 +257,7 @@ test "native complements and same-source shifted operands take one instruction" 
         });
         _ = try module.addFunction(a, try b.finish());
     }
-    var out = try compileModule(a, &module, .native);
+    var out = try compileModule(a, &module, .native, .native());
     defer out.deinit(a);
     const expected = [_]u32{
         0xaa29_03e0,
@@ -303,7 +303,7 @@ test "native byte fill preserves bounds, stride and final induction value" {
         try b.ret(i);
         _ = try module.addFunction(a, try b.finish());
         _ = try @import("../../ir/opt.zig").optimizeFunc(a, &module.functions.items[0]);
-        var image = try compileModule(a, &module, .native);
+        var image = try compileModule(a, &module, .native, .native());
         defer image.deinit(a);
         try std.testing.expectEqual(stride == 1, std.mem.findScalar(u32, image.words.items, enc.cmpImm(@import("types.zig").SCR1, 8)) != null);
         if (!native_jit.Lazy.supported_host) continue;

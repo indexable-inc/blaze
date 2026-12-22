@@ -371,7 +371,8 @@ fn apply(a: A, ts: ty.Types, solver: anytype, b: *const g.Body) !g.Body {
                 inline .slice, .array => |arr| t = arr.elem,
                 else => return error.GapDropIndex,
             },
-            .subslice, .downcast => return error.GapDropProjection,
+            .downcast => {},
+            .subslice => return error.GapDropProjection,
         };
         // Keep the flag-guarded operation until substitution selects the glue.
         if (ts.flags(t).has_param) continue;

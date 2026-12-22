@@ -8,6 +8,7 @@ const now = @import("../accel/platform.zig").now;
 const rust = @import("../rust/mod.zig");
 const Options = @import("mod.zig").Options;
 const ladder = @import("names.zig");
+const Keys = @import("keys.zig").Keys;
 
 const Database = rust.session.Database;
 const Team = @import("team.zig").Team;
@@ -16,7 +17,16 @@ const Lane = struct {
     /// Query answers outlive the lane, in the session's arena.
     answers: std.heap.ArenaAllocator,
     answered: []usize,
+    /// Definitions that a pass refused. A fault says why, unless it lies at something they use.
+    refused: std.ArrayList(rust.ids.Def) = .empty,
     out_of_memory: bool = false,
+
+    fn refuse(l: *Lane, d: rust.ids.Def, err: anyerror) void {
+        if (err == error.OutOfMemory) l.out_of_memory = true;
+        l.refused.append(l.q.a, d) catch {
+            l.out_of_memory = true;
+        };
+    }
 };
 const Shared = struct {
     db: *Database,
@@ -29,7 +39,7 @@ const Shared = struct {
         const d = self.db.definitions[self.first + i];
         if (self.targets[d.crate] == null) return;
         l.q.answer(d) catch |err| {
-            if (err == error.OutOfMemory) l.out_of_memory = true;
+            l.refuse(d, err);
             return;
         };
         l.answered[d.crate] += 1;
@@ -40,14 +50,12 @@ const Shared = struct {
         const d = self.db.definitions[self.first + i];
         if (self.targets[d.crate] == null) return;
         inline for (.{ rust.items.check.orphan, rust.items.check.coherence, rust.items.check.wellFormed }) |pass| {
-            pass(&l.q, d) catch |err| if (err == error.OutOfMemory) {
-                l.out_of_memory = true;
-            };
+            pass(&l.q, d) catch |err| l.refuse(d, err);
         }
     }
 };
 
-pub fn score(s: *rust.session.Session, db: *Database, keep: A, backing: A, targets: []const ?*ladder.Result, stage: ladder.Stage, team: Team) !void {
+pub fn score(s: *rust.session.Session, db: *Database, keep: A, backing: A, targets: []const ?*ladder.Result, stage: ladder.Stage, team: Team, known: []const ?[]const u64) !void {
     const start = now();
     const lanes = try s.a.alloc(Lane, team.size());
     for (lanes, 0..) |*l, i| {
@@ -62,6 +70,8 @@ pub fn score(s: *rust.session.Session, db: *Database, keep: A, backing: A, targe
             for (targets) |target| if (target) |r| try r.count(keep, "incomplete impl index");
         },
     };
+    var keys = try Keys.init(s.a, db.crates, known);
+    if (stage != .check) for (targets, 0..) |target, i| if (target != null) try keys.make(i);
     if (stage == .items or stage == .check or stage == .score) {
         var first = db.definitions.len;
         var end = first;
@@ -81,16 +91,26 @@ pub fn score(s: *rust.session.Session, db: *Database, keep: A, backing: A, targe
         for (targets) |target| if (target) |r| {
             r.query_ns = elapsed / count;
         };
+        if (stage != .check) for (targets, 0..) |target, i| if (target) |r| {
+            try r.rows.ok.getPtr(.items).appendSlice(keep, keys.made[i].?);
+        };
         for (lanes) |*l| {
             if (l.out_of_memory) return error.OutOfMemory;
             for (targets, l.answered) |target, n| if (target) |r| {
                 r.answered += n;
             };
+            if (stage != .check) for (l.refused.items) |d| {
+                try targets[d.crate].?.rows.bad.append(keep, try keys.row(keep, d, .items, .blocked, "uses a refused item", null));
+            };
             for (l.q.faults.items) |f| {
                 var buffer: [512]u8 = undefined;
                 const key = std.fmt.bufPrint(&buffer, "{s} ({s}/{s})", .{ f.reason, @tagName(l.q.kind(f.def)), @tagName(l.q.node(f.def)) }) catch return error.OversizedDiagnostic;
+                if (stage != .check) {
+                    const row = try keys.row(keep, f.def, .items, .of(f.state), key, null);
+                    if (targets[f.def.crate]) |r| try r.rows.bad.append(keep, row) else for (targets) |target| if (target) |r| try r.rows.bad.append(keep, row);
+                }
                 if (targets[f.def.crate]) |r| {
-                    if (f.reason.len < 5 or f.reason[0] != 'E' or !std.ascii.isDigit(f.reason[1])) r.incomplete = true;
+                    if (f.state == .gap) r.incomplete = true;
                     try r.countAt(keep, key, db.crates[f.def.crate], l.q.row(f.def).place, null);
                 } else {
                     for (targets) |target| if (target) |r| try r.count(keep, key);
@@ -101,8 +121,8 @@ pub fn score(s: *rust.session.Session, db: *Database, keep: A, backing: A, targe
     for (targets) |target| if (target) |r| {
         r.item_faults = r.counts.count();
     };
-    if (stage == .bodies or stage == .flow or stage == .check or stage == .score) try @import("bodies.zig").score(s, db, keep, backing, targets, stage != .bodies, team);
-    if (stage == .code or stage == .score) try @import("code.zig").score(db, keep, backing, targets, stage == .code, team.pool);
+    if (stage == .bodies or stage == .flow or stage == .check or stage == .score) try @import("bodies.zig").score(s, db, keep, backing, targets, stage != .bodies, team, &keys);
+    if (stage == .code or stage == .score) try @import("code.zig").score(db, keep, backing, targets, stage == .code, team.pool, &keys);
 }
 
 pub fn run(comptime _: type, a: A, io: Io, roots: []const Str, opts: Options, w: *Io.Writer) !u8 {
@@ -370,15 +390,9 @@ pub fn summarize(a: A, packages: []const ladder.Package, results: []ladder.Resul
     }
     for (clusters.values()[0..@min(top, clusters.count())]) |c| try w.print("{d} sole, {d} crates, {d} {s}: {s}\n    {s}\n", .{ c.sole, c.crates, c.faults, if (stage == .bodies or stage == .flow) "failures" else "faults", c.key, c.example });
     if (stage == .bodies or stage == .flow) for (results) |*r| try r.bodies.examples(w);
-    if ((stage == .bodies or stage == .flow) and failures) {
-        try w.writeAll("every failing body: definition, reason, place, types\n");
-        for (results) |*r| {
-            std.mem.sortUnstable([]const u8, r.bodies.every.items, {}, @import("mod.zig").textLess);
-            for (r.bodies.every.items) |line| try w.print("{s}\n", .{line});
-        }
-    }
-    if (stage == .code and failures) for (results) |*r| {
-        for (r.code.examples.items) |line| try w.print("{s}\n", .{line});
+    if (failures and stage != .names) for (results) |*r| {
+        try r.rows.settle(a);
+        for (r.rows.bad.items) |row| try row.print(w);
     };
     return @intFromBool(passed != results.len);
 }

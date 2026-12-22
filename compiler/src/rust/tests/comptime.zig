@@ -24,7 +24,7 @@ const header = mono.reduced[0..std.mem.indexOf(u8, mono.reduced, "pub const fn i
     \\#[rustc_intrinsic] fn discriminant_value<T>(v: &T) -> <T as Tagged>::Tag;
     \\#[rustc_intrinsic] const fn blaze_variant_index<V>() -> usize;
     \\#[rustc_intrinsic] const fn blaze_variant_discriminant<V, E>() -> <E as Tagged>::Tag;
-    \\#[rustc_intrinsic] unsafe fn transmute_unchecked<A, B>(a: A) -> B;
+    \\#[rustc_intrinsic] unsafe(transmute) fn transmute_unchecked<A, B>(a: A) -> B;
     \\enum Maybe<T> { No, Yes(T) }
     \\#[lang="blaze_variant"] trait Variant<Base: Enum>: Sized + Duplicable {
     \\  type View: Struct;
@@ -32,7 +32,7 @@ const header = mono.reduced[0..std.mem.indexOf(u8, mono.reduced, "pub const fn i
     \\  const TAG: <Base as Tagged>::Tag = blaze_variant_discriminant::<Self, Base>();
     \\  fn index(self) -> usize { Self::INDEX }
     \\  fn fields(self) -> Fields<Self::View> { fields_of::<Self::View>() }
-    \\  fn of(self, v: &Base) -> Maybe<&Self::View> { if unsafe { transmute_unchecked::<<Base as Tagged>::Tag, isize>(discriminant_value(v)) == transmute_unchecked::<<Base as Tagged>::Tag, isize>(Self::TAG) } { Maybe::Yes(unsafe { &*(v as *const Base as *const Self::View) }) } else { Maybe::No } }
+    \\  fn of(self, v: &Base) -> Maybe<&Self::View> { if unsafe(transmute) { transmute_unchecked::<<Base as Tagged>::Tag, isize>(discriminant_value(v)) == transmute_unchecked::<<Base as Tagged>::Tag, isize>(Self::TAG) } { Maybe::Yes(unsafe(ptr) { &*(v as *const Base as *const Self::View) }) } else { Maybe::No } }
     \\}
     \\fn variants_of<T: Enum>() -> Variants<T> { Variants { t: Owns } }
     \\pub enum Shape { Dot, Line(i32), Box { w: i32, solid: bool } }
@@ -77,6 +77,8 @@ const accepted = [_]Case{
     // A binding inside the body has another type in each copy.
     .{ 103, "", "let p = p(); let mut n = 0; inline for f in fields_of::<P>() { let v = &p.[f]; n += v.weigh(); } n" },
     .{ 103, "fn id<T>(t: &T) -> &T { t }", "let p = p(); let mut n = 0; inline for f in fields_of::<P>() { n += id(&p.[f]).weigh(); } n" },
+    // A call in the body takes its hidden argument in every copy.
+    .{ 107, "struct Log(i32); fn add(n: i32) -> i32 using log: &Log { n + log.0 }", "let p = p(); let mut n = 0; with log = Log(2) { inline for f in fields_of::<P>() { n += add(p.[f].weigh()); } } n" },
     // Each instance of a generic owner unrolls with its own arguments.
     .{ 103, "fn pick<const K: i32>(p: &P) -> i32 { let mut n = 0; inline for f in fields_of::<P>() { n += p.[f].weigh(); } n }", "let p = p(); pick::<1>(&p)" },
     // A loop in the body of a loop.
@@ -176,4 +178,21 @@ test "rust.ext_comptime refuses by name and names the field" {
         std.debug.print("{s}\n  expected {s} '{s}', got {s} '{s}'\n", .{ case[2], case[0], case[3], got, out.member });
     }
     try std.testing.expectEqual(0, failed);
+}
+
+test "rust.ext_types a member loop cannot hide an impl that its scope replaces" {
+    const impls = "impl Low: Weigh for i32 { fn weigh(&self) -> i32 { 0 } } fn weigh<T: Weigh>(t: &T) -> i32 { t.weigh() } trait Far {} impl Far for i32 {} impl Off: Far for i32 {}";
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "accepted", "let p = p(); with Off { inline for f in fields_of::<P>() { weigh(&p.[f]); } } 0" },
+        .{ "witness_unreached", "let p = p(); with Low { inline for f in fields_of::<P>() { weigh(&p.[f]); } } 0" },
+        .{ "witness_unreached", "let p = p(); with Low { inline for f in fields_of::<P>() { p.[f].weigh(); } } 0" },
+    }) |case| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var out: mono.Product = .{};
+        errdefer std.debug.print("{s}\n", .{case[1]});
+        const got = if (mono.singleEdition(a, try source(a, impls, case[1]), null, &out, .blaze)) |_| "accepted" else |err| out.fault orelse @errorName(err);
+        try std.testing.expectEqualStrings(case[0], got[0 .. std.mem.indexOfScalar(u8, got, ' ') orelse got.len]);
+    }
 }

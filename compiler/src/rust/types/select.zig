@@ -163,12 +163,11 @@ fn dropInner(s: anytype, t: Term, seen: *IdMap(Term, bool), depth: usize) anyerr
         .prim, .arbitrary_int, .fn_def, .fn_ptr, .ptr, .ref, .foreign => return false,
         .dynamic => return true,
         .array => |arr| {
-            const n = switch (ts.get(arr.len)) {
-                .ct_int => |n| n,
-                else => return error.UnknownArrayLength,
-            };
-            if (n.w0 | n.w1 | n.w2 | n.w3 == 0) return false;
-            return dropInner(s, arr.elem, seen, depth + 1);
+            // Elements without a destructor settle an array of any length.
+            const known = ts.get(arr.len);
+            if (known == .ct_int and known.ct_int.w0 | known.ct_int.w1 | known.ct_int.w2 | known.ct_int.w3 == 0) return false;
+            if (!try dropInner(s, arr.elem, seen, depth + 1)) return false;
+            return if (known == .ct_int) true else error.UnknownArrayLength;
         },
         .slice => |slice| return dropInner(s, slice.elem, seen, depth + 1),
         inline .pattern, .via => |p| return dropInner(s, p.ty, seen, depth + 1),
@@ -315,4 +314,7 @@ test "rust.types select method suffix, supertrait slots and transitive drop" {
     try t.expect(try needsDrop(&s, outer));
     const zero = try ts.make(.{ .ct_int = .{ .ty = .usize, .w0 = 0, .w1 = 0, .w2 = 0, .w3 = 0 } });
     try t.expect(!try needsDrop(&s, try ts.make(.{ .array = .{ .elem = outer, .len = zero } })));
+    const open = try ts.make(.{ .ct_param = .{ .index = 0, .name = .empty } });
+    try t.expect(!try needsDrop(&s, try ts.make(.{ .array = .{ .elem = .i32, .len = open } })));
+    try t.expectError(error.UnknownArrayLength, needsDrop(&s, try ts.make(.{ .array = .{ .elem = outer, .len = open } })));
 }

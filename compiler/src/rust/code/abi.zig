@@ -20,15 +20,22 @@ const floats = @import("floats.zig");
 const Integer = lower.Integer;
 
 pub const Instance = struct {
+    /// A function of the module, or with `symbol` a position in the list of foreign functions.
     id: ssa.FnId,
     signature: ty.Sig,
+    /// Another image defines it under C's convention: calls and pointers go straight to it.
+    symbol: ?u32 = null,
     /// Takes the address of its caller's location as a hidden last argument. The signature omits it.
     location: bool = false,
     /// A shim without the hidden argument, once something takes the function's address.
     address: ?ssa.FnId = null,
 
     pub fn pointer(self: Instance) !ssa.FnId {
+        if (self.symbol != null) return error.GapForeignPointer;
         return self.address orelse if (self.location) error.GapLocationShim else self.id;
+    }
+    pub fn callee(self: Instance, b: *ssa.SsaBuilder) !ssa.Callee {
+        return if (self.symbol) |s| .{ .indirect = try b.externAddr(s) } else .{ .direct = self.id };
     }
 };
 pub const Instances = IdMap(ty.Ty, Instance);

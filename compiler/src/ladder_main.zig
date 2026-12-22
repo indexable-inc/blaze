@@ -7,7 +7,8 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(a);
     var buffer: [4096]u8 = undefined;
     var out = std.Io.File.stdout().writerStreaming(init.io, &buffer);
-    // A score below the top is a result, not a failure.
-    _ = try @import("ladder/mod.zig").command(a, init.io, args[1..], &out.interface);
+    const code = try @import("ladder/mod.zig").command(a, init.io, args[1..], &out.interface);
     try out.interface.flush();
+    // A score below the top is a result, not a failure. A loss is one, and tools/round.sh stops on it.
+    for (args[1..]) |arg| if (std.mem.eql(u8, arg, "--compare")) std.process.exit(code);
 }
