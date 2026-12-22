@@ -841,7 +841,7 @@ fn run(io: Io, root: S, item: S, opts: Options, w: *Io.Writer) !u8 {
     for (lanes) |*l| l.* = .{ .arena = .init(std.heap.smp_allocator) };
     defer for (lanes) |*l| l.arena.deinit();
     const found = try std.process.run(a, io, .{ .argv = &.{ "rustc", "--print", "sysroot" }, .stdout_limit = .limited(4096), .stderr_limit = .limited(4096) });
-    const dir = try std.fmt.allocPrint(a, "/tmp/blaze-reduce-{d}", .{std.c.getpid()});
+    const dir = try std.fmt.allocPrint(a, "/tmp/blaze-reduce-{d}", .{@import("../store/gc.zig").processId()});
     try Io.Dir.cwd().createDirPath(io, dir);
     defer Io.Dir.cwd().deleteTree(io, dir) catch {};
     var o: Oracle = .{

@@ -163,7 +163,9 @@ pub const Roots = std.StringArrayHashMapUnmanaged(Root);
 pub const Table = std.EnumArray(Group, Roots);
 
 /// Layout: head, strings (length, bytes), roots. A row names its strings by number.
-const magic = "blaze ledger 1\n";
+const magic = "blaze ledger 2\n";
+/// The same without the reject rung, which is the last.
+const first_magic = "blaze ledger 1\n";
 
 const Pool = struct {
     a: A,
@@ -241,7 +243,9 @@ const Input = struct {
 };
 
 pub fn parse(a: A, bytes: S) !Table {
-    if (!std.mem.startsWith(u8, bytes, magic)) return error.InvalidLedger;
+    const first = std.mem.startsWith(u8, bytes, first_magic);
+    if (!first and !std.mem.startsWith(u8, bytes, magic)) return error.InvalidLedger;
+    const width = std.enums.values(Rung).len - @intFromBool(first);
     var in: Input = .{ .bytes = bytes[magic.len..] };
     const strings = try a.alloc(S, try in.count(4));
     for (strings) |*s| s.* = try in.take(try in.int(u32));
@@ -252,8 +256,8 @@ pub fn parse(a: A, bytes: S) !Table {
             if (slot.found_existing) return error.InvalidLedger;
             const root = slot.value_ptr;
             root.* = .{ .dir = try in.text(strings) };
-            for (&root.cells.values) |*c| c.* = .{ .measured = try in.int(u8) != 0, .done = try in.int(u64), .total = try in.int(u64), .ns = try in.int(u64) };
-            for (&root.rows.ok.values) |*ok| {
+            for (root.cells.values[0..width]) |*c| c.* = .{ .measured = try in.int(u8) != 0, .done = try in.int(u64), .total = try in.int(u64), .ns = try in.int(u64) };
+            for (root.rows.ok.values[0..width]) |*ok| {
                 const keys = try a.alloc(u64, try in.count(8));
                 for (keys) |*key| key.* = try in.int(u64);
                 ok.* = .fromOwnedSlice(keys);

@@ -402,6 +402,26 @@ pub fn field(c: anytype, e: E, x: @FieldType(h.Node, "field"), initial: T) anyer
     return error.FieldDerefDepth;
 }
 
+/// Whether dereferencing `from` arrives at what the shared reference `to` points at.
+pub fn reaches(c: anytype, from: T, to: T) anyerror!bool {
+    const dest = c.ts.get(to);
+    if (dest != .ref or dest.ref.mutability == .mut or c.ts.tag(from) != .ref) return false;
+    const target = c.table.shallow(dest.ref.ty);
+    if (c.ts.tag(target) == .infer) return false;
+    var s = solver.Solver(@TypeOf(c.q)).init(c.q, &c.table, c.cache, try calls.environment(c));
+    var base = from;
+    for (0..64) |_| {
+        base = switch (c.ts.get(base)) {
+            .ref => |r| c.table.shallow(r.ty),
+            .adt, .param, .dynamic => try deref(c, &s, base) orelse return false,
+            else => return false,
+        };
+        if (c.ts.tag(base) == .infer) return false;
+        if (try eq(&c.table, base, target)) return true;
+    }
+    return error.CoercionDepth;
+}
+
 pub fn coerceReference(c: anytype, e: E, from: T, to: T) anyerror!T {
     const dest = c.ts.get(to).ref;
     var base = from;

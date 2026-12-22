@@ -355,6 +355,14 @@ fn Builder(comptime Names: type) type {
                 else => return error.PatternSyntax,
             });
         }
+        fn unit(b: *B, i: I, p: *const h.Path) Error!h.PatNode {
+            const constructor = p.rest.len == 0 and p.base == .res and (p.base.res != .def or switch (b.names.row(p.base.res.def).kind) {
+                .const_, .assoc_const, .param_const => false,
+                else => true,
+            });
+            const lone = constructor or p.base == .expected or p.base == .lang;
+            return .{ .path = .{ .path = p, .value = if (lone) .none else .of(try b.push(i, .{ .path = p })) } };
+        }
         pub fn pat(b: *B, i: I, param: bool) Error!P {
             if (b.depth >= 256) return error.BodyDepth;
             b.depth += 1;
@@ -372,13 +380,13 @@ fn Builder(comptime Names: type) type {
                 .pat_never => .never,
                 .pat_bind => |x| blk: {
                     const r = try b.lookup(i);
-                    if (r.res != .local) break :blk .{ .path = try b.pathStore(.{ .base = .{ .res = r.res }, .args = &.{}, .rest = &.{} }) };
+                    if (r.res != .local) break :blk try b.unit(i, try b.pathStore(.{ .base = .{ .res = r.res }, .args = &.{}, .rest = &.{} }));
                     const entry = try b.bindings.getOrPut(b.a, r.res.local);
                     if (!entry.found_existing) entry.value_ptr.* = try b.addLocal(i, b.text(x.name), if (param) .param else .binding);
                     const local = entry.value_ptr.*;
                     break :blk .{ .bind = .{ .local = local, .mode = x.flags, .sub = if (x.sub == .none) .none else .of(try b.pat(x.sub, param)) } };
                 },
-                .pat_path => |x| .{ .path = try b.named(x.path) },
+                .pat_path => |x| try b.unit(i, try b.named(x.path)),
                 .pat_lit => |x| .{ .value = try b.expr(x.value) },
                 .pat_range => |x| .{ .range = .{ .start = try b.endpoint(x.start), .end = try b.endpoint(x.end), .closed = x.kind == .closed } },
                 .pat_ref => |x| .{ .ref = .{ .mutability = @fromBackingInt(@backingInt(x.mutability)), .pat = try b.pat(x.pat, param) } },

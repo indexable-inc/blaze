@@ -113,7 +113,7 @@ fn dead(pid: u32) !bool {
     return false;
 }
 
-fn processId() u32 {
+pub fn processId() u32 {
     if (builtin.os.tag == .windows) return std.os.windows.GetCurrentProcessId();
     return @intCast(std.c.getpid());
 }
