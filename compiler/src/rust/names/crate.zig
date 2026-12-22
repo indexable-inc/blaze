@@ -372,7 +372,7 @@ pub const Crate = struct {
                     for (c.table.names(prelude)) |key| {
                         if (key.ns != .types) continue;
                         const res = c.lookup(prelude, .types, key.name) orelse continue;
-                        if (c.row(res.def).kind == .trait and std.mem.indexOfScalar(Def, traits_list.items, res.def) == null) try traits_list.append(c.a, res.def);
+                        if (res == .def and c.row(res.def).kind == .trait and std.mem.indexOfScalar(Def, traits_list.items, res.def) == null) try traits_list.append(c.a, res.def);
                     }
                 }
                 try c.traits.put(c.a, d, traits_list.items);
@@ -417,6 +417,7 @@ pub fn build(a: A, o: Options) !Crate {
                 const parent = lib.row(prelude_def).parent;
                 const edition = try c.intern(try std.mem.concat(a, u8, &.{ "rust_", o.edition.name() }));
                 if (lib.lookup(parent, .types, edition)) |r| {
+                    if (r != .def) return error.InvalidPrelude;
                     c.table.prelude = r.def;
                     c.table.macro_prelude = lib.table.root;
                 } else try c.fault(p, .gap, "edition prelude");
@@ -499,7 +500,7 @@ test "rust.names builtin dispatch uses declared keys and ignores local shadows" 
     const c = try build(a, .{ .symbols = syms, .id = @fromBackingInt(0), .name = "sample", .file = "src/lib.rs", .read = fixture.read, .edition = .rust2024 });
     for (c.faults()) |f| std.debug.print("{s} {s}\n", .{ @tagName(f.code), f.text });
     try std.testing.expectEqual(0, c.faults().len);
-    try std.testing.expectEqual(5, c.sources().len);
+    try std.testing.expectEqual(3, c.sources().len);
     try std.testing.expectEqualStrings("\"sample::nested\"", c.view(@fromBackingInt(2)).word(0));
     var seen = false;
     var it = c.results.iterator();
@@ -518,6 +519,9 @@ test "rust.names block items hoist, preserve generic and module scope and stay p
             return
             \\mod outer {
             \\    pub struct A;
+            \\    pub use u8 as Byte;
+            \\    enum Choice { First }
+            \\    fn make(b: Byte) -> Choice { Choice::from(b) }
             \\    macro_rules! declare { ($( $v:vis struct $n:ident; )+) => { $( $v struct $n; )+ } }
             \\    pub(crate) use declare;
             \\    self::declare!(pub struct Extra;);

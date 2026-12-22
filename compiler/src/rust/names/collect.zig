@@ -195,6 +195,7 @@ const Walk = struct {
         switch (kind) {
             .module, .trait, .enum_ => {
                 try c.table.module(d, ctx.scope);
+                if (kind != .module) c.table.associated(d);
                 try c.table.define(scope, .types, name, d, vis);
             },
             .struct_, .union_, .variant, .type_alias, .trait_alias, .foreign_type => try c.table.define(scope, .types, name, d, vis),

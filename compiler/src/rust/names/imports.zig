@@ -28,12 +28,20 @@ pub const Use = struct {
 
 pub const Key = struct { scope: Def, ns: Ns, name: Symbol };
 const Module = struct {
+    associated: bool = false,
     parent: Def = .none,
     block: bool = false,
     keys: List(Key) = .empty,
     globs: List(u32) = .empty,
 };
+const Prim = @import("../types/ty.zig").Prim;
 const Binding = struct {
+    fn res(b: Binding) defs.Res {
+        if (b.primitive) |p| return .{ .prim = p };
+        return .{ .def = b.def };
+    }
+
+    primitive: ?Prim = null,
     def: Def,
     vis: Vis,
     problem: ?defs.Code = null,
@@ -55,6 +63,7 @@ const Pending = struct {
     use: Use,
     source: ?Def = null,
     resolved: ?Def = null,
+    primitive: ?Prim = null,
     problem: ?defs.Code = null,
     queued: bool = false,
 };
@@ -114,6 +123,10 @@ pub const Table = struct {
 
     pub fn module(t: *Table, def: Def, parent: Def) !void {
         (try t.ensureModule(def)).parent = parent;
+    }
+
+    pub fn associated(t: *Table, def: Def) void {
+        t.modules.getPtr(def).?.associated = true;
     }
 
     pub fn block(t: *Table, def: Def, parent: Def) !void {
@@ -254,7 +267,7 @@ pub const Table = struct {
             if (best == null or weak != c.glob) {
                 best = b;
                 weak = c.glob;
-            } else if (best.?.def != b.def) {
+            } else if (best.?.def != b.def or best.?.primitive != b.primitive) {
                 best.?.problem = if (weak) .ambiguous else .duplicate;
             } else if (t.wider(b.vis, best.?.vis)) best.?.vis = b.vis;
         }
@@ -330,6 +343,15 @@ pub const Table = struct {
                 key.scope = t.macro_prelude.?;
                 result = try t.read(key, null);
             }
+            if (result == null and i == 0 and lexical and ns == .types and q.use != null) {
+                const word = t.symbols.get(first);
+                if (std.meta.stringToEnum(Prim, word)) |prim| if (prim != .never) {
+                    result = .{ .def = .none, .primitive = prim, .vis = .public };
+                };
+            }
+            if (result == null and i > 0 and q.use == null and q.ns != .macros) {
+                if (t.home(scope).modules.get(scope)) |m| if (m.associated) return .{ .binding = found, .rest = @intCast(q.path.len - i) };
+            }
             found = result orelse return .{};
             if (found.problem) |issue| return .{ .problem = issue };
             if (!t.visible(found.vis, q.scope)) return .{ .problem = .private };
@@ -343,7 +365,7 @@ pub const Table = struct {
         const slot = t.home(scope).slots.get(.{ .scope = scope, .ns = ns, .name = name }) orelse return null;
         const b = slot.winner orelse return null;
         if (b.problem != null or b.vis != .public) return null;
-        return .{ .def = b.def };
+        return b.res();
     }
 
     fn query(t: *const Table, scope: Def, ns: Ns, path: []const Symbol, global: bool) Answer {
@@ -353,12 +375,12 @@ pub const Table = struct {
     // A hygienic crate prefix changes the search root, not the caller's visibility.
     pub fn fromRoot(t: *const Table, scope: Def, root: Def, ns: Ns, path: []const Symbol) ?defs.Partial {
         const a = t.search(.{ .scope = scope, .anchor = root, .ns = ns, .path = path, .global = false }) catch unreachable;
-        return .{ .res = .{ .def = (a.binding orelse return null).def }, .unresolved = a.rest };
+        return .{ .res = (a.binding orelse return null).res(), .unresolved = a.rest };
     }
 
     pub fn resolve(t: *const Table, scope: Def, ns: Ns, path: []const Symbol, global: bool) ?defs.Partial {
         const a = t.query(scope, ns, path, global);
-        return .{ .res = .{ .def = (a.binding orelse return null).def }, .unresolved = a.rest };
+        return .{ .res = (a.binding orelse return null).res(), .unresolved = a.rest };
     }
 
     pub fn problem(t: *const Table, scope: Def, ns: Ns, path: []const Symbol, global: bool) ?defs.Code {
@@ -368,7 +390,7 @@ pub const Table = struct {
     pub fn imported(t: *const Table, place: defs.Place) ?defs.Partial {
         const id = t.positions.get(place) orelse return null;
         const u = t.uses.items[id];
-        return .{ .res = if (u.resolved) |d| .{ .def = d } else .err };
+        return .{ .res = if (u.primitive) |p| .{ .prim = p } else if (u.resolved) |d| .{ .def = d } else .err };
     }
 
     fn spread(t: *Table, id: u32, key: Key) !void {
@@ -392,6 +414,7 @@ pub const Table = struct {
         p.queued = false;
         p.problem = null;
         p.resolved = null;
+        p.primitive = null;
         if (u.path.len == 0) return;
         const self_leaf = u.path.len > 1 and u.path[u.path.len - 1] == t.self_kw;
         const path = if (self_leaf) u.path[0 .. u.path.len - 1] else u.path;
@@ -407,8 +430,11 @@ pub const Table = struct {
                     if (u.glob) {
                         if (t.isModule(b.def) and b.def != u.scope) p.resolved = b.def;
                     } else {
-                        if (p.resolved == null) p.resolved = b.def;
-                        imported_binding = .{ .def = b.def, .vis = u.vis };
+                        if (p.resolved == null) {
+                            p.resolved = b.def;
+                            p.primitive = b.primitive;
+                        }
+                        imported_binding = .{ .def = b.def, .primitive = b.primitive, .vis = u.vis };
                         if (!t.wider(b.vis, u.vis)) {
                             imported_binding.?.vis = b.vis;
                             p.problem = .private;
