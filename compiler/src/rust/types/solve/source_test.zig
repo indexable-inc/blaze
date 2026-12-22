@@ -4,6 +4,10 @@ const ty = @import("../ty.zig");
 const typed = @import("../../body/typed.zig");
 
 pub fn check(source: []const u8) !?typed.Code {
+    return run(false, source);
+}
+
+fn run(comptime coherence: bool, source: []const u8) !(if (coherence) ?[]const u8 else ?typed.Code) {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -24,7 +28,23 @@ pub fn check(source: []const u8) !?typed.Code {
     var db = try rust.items.Database(rust.names.Crate).init(a, symbols, ts.global, &.{&names}, &.{names.rows.len}, 1);
     var q = db.worker(a, 0);
     try q.buildIndex();
+    if (coherence) {
+        for (db.definitions) |d| {
+            rust.items.check.coherence(&q, d) catch |err| switch (err) {
+                error.Reported => return q.faults.items[q.faults.items.len - 1].reason,
+                else => return err,
+            };
+        }
+        return null;
+    }
     const body = try rust.body.lower(a, &names, names.children(names.table.root)[0], symbols);
     const out = try rust.body.check(a, ts, &q, &body, .rust2024);
     return if (out.faults.len == 0) null else out.faults[0].code;
+}
+
+test "rust.types.solve overlap depends on whether downstream impls are possible" {
+    const t = std.testing;
+    const decl = " #[lang=\"sized\"] trait S{} trait A{} trait B{} struct V<T>(T); impl<T:A>B for T{} ";
+    try t.expect(try run(true, decl ++ "impl<T>B for V<T>{}") == null);
+    try t.expectEqualStrings("E0119", (try run(true, decl ++ "impl A for V<u8>{} impl B for V<u8>{}")).?);
 }
