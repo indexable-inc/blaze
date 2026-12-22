@@ -203,7 +203,7 @@ fn isConstant(c: anytype, path: *const h.Path) !bool {
             },
             .self_type, .self_constructor => |d| blk: {
                 if (c.q.kind(d) != .impl) return true;
-                const t = c.ts.get(try c.q.typeOf(d));
+                const t = c.ts.get(try calls.normalized(c, try c.q.typeOf(d)));
                 break :blk if (t == .adt) t.adt.def else return true;
             },
             .prim => return true,
@@ -274,7 +274,7 @@ fn target(c: anytype, p: h.Pat, t: T, path: *const h.Path) !Target {
             .self_type, .self_constructor => |item| blk: {
                 if (q.kind(item) != .impl) return error.AbstractSelfPattern;
                 raw = try q.typeOf(item);
-                const self = try fold.erase(c.ts, raw.?);
+                const self = try calls.normalized(c, try fold.erase(c.ts, raw.?));
                 if (c.ts.tag(self) != .adt) return error.NonAdtSelfPattern;
                 fixed = self;
                 break :blk c.ts.get(self).adt.def;

@@ -752,7 +752,7 @@ fn record(c: anytype, e: E, x: @FieldType(h.Node, "struct_"), expected: ?T) anye
             .def => |item| item,
             .self_type, .self_constructor => |impl| blk: {
                 if (c.q.kind(impl) != .impl) return error.AbstractSelfRecord;
-                fixed = try types.fold.erase(c.ts, try c.q.typeOf(impl));
+                fixed = try calls.normalized(c, try types.fold.erase(c.ts, try c.q.typeOf(impl)));
                 if (c.ts.tag(fixed.?) != .adt) return error.NonAdtSelfRecord;
                 try associated.given(c, e, try c.q.typeOf(impl));
                 break :blk c.ts.get(fixed.?).adt.def;
